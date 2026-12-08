@@ -17,6 +17,8 @@ base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 dregg-id = { path = "../../../identity/crates/dregg-id" }
+dregg-tab = { workspace = true, features = ["alloc"] }
+dreggference-wire = { workspace = true, features = ["alloc"] }
 dsig-agg.workspace = true
 dsig-certs.workspace = true
 dsig-field = { workspace = true, features = ["std"] }

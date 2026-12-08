@@ -1,36 +1,37 @@
-//! `DRGCHN01` inference-channel state signing (`TAG_SIGN_CHANNEL_STATE = 4`).
+//! `DRGTAB01` post-quantum `PayWord` inference-tab tick release (`TAG_RELEASE_TAB_TICK = 4`) and
+//! `OPEN_PQ_TAB` / `OPEN_ANON_POOL_TAB` term authorization, backed directly by [`dregg_tab`] and
+//! [`dreggference_wire::tab_escrow`].
 //!
 //! An agent that streams many delay-tolerant prompts to one bonded worker pays
-//! through an off-chain channel: after each response it needs the channel
-//! user's Ed25519 signature over the new cumulative state. This module is the
-//! closed grammar and the stateful policy under which the broker gives that
-//! signature.
+//! through a `DRGTAB01` post-quantum PayWord escrow: after each verified
+//! response it asks the broker to release the next `108 B` `DTIK0001` PayWord
+//! preimage (`H^{max_ticks - tick}(pay_seed)`). The agent never sees `pay_seed`
+//! (which would let a prompt-injected agent drain the entire escrow in one tick).
+//! This module is the closed grammar and the stateful policy under which the
+//! broker releases each tick preimage and validates escrow-opening terms.
 //!
 //! # Action grammar
 //!
-//! Canonical dCBOR (RFC 8949 §4.2), exactly this array and nothing else:
+//! Canonical dCBOR (RFC 8949 §4.2), exactly this 7-element array and nothing else:
 //!
 //! ```text
-//! [4, channel_id: bstr .size 32, seq: uint, cum_fee: uint, delta_fee: uint,
-//!  settled_mmr_root: bstr .size 32, receipt_leaf: bstr .size 32,
-//!  settled_freivalds_ok: 0 / 1]
+//! [4, tab_id: bstr .size 32, tick: uint (u32), delta_ticks: uint (u32),
+//!  cum_fee: uint (u64), delta_fee: uint (u64), settled_freivalds_ok: 0 / 1]
 //! ```
 //!
-//! The three byte strings are fixed-width digests in fixed positions. It is a
-//! separate grammar from [`crate::DcborTreeAut`], which keeps refusing every
-//! byte string, so neither signer accepts the other's actions.
+//! The fixed-width 32-byte `tab_id` byte string keeps this grammar strictly
+//! disjoint from [`crate::DcborTreeAut`], which refuses every byte string, so
+//! neither vault signer accepts the other's actions.
 //!
-//! # Signed message
+//! # Released payment frame (`dregg-tab` `DTIK0001`, `108 B`)
 //!
 //! ```text
-//! "DRGCHN/STATE/v1" || channel_id (32) || seq (u64 LE) || cum_fee (u64 LE)
-//!                   || settled_mmr_root (32) || receipt_leaf (32)
+//! "DTIK0001" || tab_id (32) || allowance_id (32) || tick (u32 LE) || preimage (32)
 //! ```
 //!
-//! 127 bytes. The first two bytes (`'D'`, `'R'`) read as a legacy Solana
-//! message header would claim 68 required signatures of which 82 are
-//! read-only, which message sanitization refuses, so this signature can never
-//! authorize a transaction.
+//! Zero per-tick Ed25519 signatures: the worker checks `H^{delta}(preimage)` in
+//! `dregg-tab` (`TabTickVerifier`) and settles checkpoints on chain via
+//! `CLAIM_PQ_TAB_TICKS` (`sol_keccak256`).
 //!
 //! # What the policy bounds, and what it does not
 //!
@@ -38,36 +39,41 @@
 //! response. The broker holds no weights or masks and cannot check it: the
 //! flag stops an honest client from paying for a response it has not settled,
 //! and nothing more. Against a hostile caller the bounds are the monotonic
-//! sequence, the exact cumulative-fee accounting, the per-prompt cap, the
-//! deposit cap and the sliding-window velocity cap.
+//! tick counter, the `max_ticks` chain length, the `MAX_TICK_STEP` step cap,
+//! exact `delta_ticks * unit_price` and cumulative-fee accounting, the
+//! per-prompt cap, the deposit cap, and the sliding-window velocity cap.
 
+pub use dregg_tab::{
+    TabTickFrame, TabTickVerifier, TabTickVoucher, TabVoucherError, MAX_ALLOWANCE_TICKS,
+    TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_WIRE_BYTES, TAB_VOUCHER_WIRE_MAGIC,
+};
+use dreggference_wire::protocol::NATIVE_SOL_MINT;
+use dreggference_wire::receipt::sha256;
+pub use dreggference_wire::tab_escrow::{
+    pool_tab_nonce, tab_chain_id, OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowError,
+    CHAIN_ID_DOMAIN, MAX_CLAIM_STEP_TICKS, MIN_CLAIM_GRACE_SLOTS, POOL_NONCE_DOMAIN, PQ_TAB_DISC,
+};
 use dsig_field::dcbor::{self, Cbor};
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use thiserror::Error;
 
-/// Action tag for signing a channel state.
-pub const TAG_SIGN_CHANNEL_STATE: u8 = 4;
-/// Longest canonical encoding of a channel-state action (every integer at its
-/// widest).
-pub const MAX_CHANNEL_ACTION_DCBOR_BYTES: usize = 132;
-/// Domain prefix of the signed channel state, shared with the on-chain program.
-pub const CHANNEL_STATE_DOMAIN: &[u8; 15] = b"DRGCHN/STATE/v1";
-/// `channel_id || seq || cum_fee || settled_mmr_root || receipt_leaf`.
-pub const CHANNEL_STATE_LEN: usize = 112;
-/// Length of the signed message: domain then state.
-pub const CHANNEL_STATE_MESSAGE_LEN: usize = CHANNEL_STATE_DOMAIN.len() + CHANNEL_STATE_LEN;
+/// Action tag for releasing a `DRGTAB01` (`DTIK0001`) PayWord tick preimage.
+pub const TAG_RELEASE_TAB_TICK: u8 = 4;
+/// Longest canonical dCBOR encoding of a [`TabTickRelease`] action (every
+/// integer at its widest: `1 + 1 + 34 + 5 + 5 + 9 + 9 + 1 = 65 B`).
+pub const MAX_TAB_ACTION_DCBOR_BYTES: usize = 65;
 /// Domain of the owner's signature over a [`ChannelPolicy`].
-pub const CHANNEL_POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/channel-policy/v1";
-/// Canonical encoded length of a [`ChannelPolicy`].
-pub const CHANNEL_POLICY_LEN: usize = 4 * 32 + 5 * 8 + 4;
-/// Canonical encoded length of a [`SignedChannelPolicy`].
+pub const CHANNEL_POLICY_SIGN_DOMAIN: &str = "keygate-solana-policy/drgtab-policy/v1";
+/// Canonical encoded length of a [`ChannelPolicy`] (`7 * 32 + 6 * 8 + 2 * 4 = 280 B`).
+pub const CHANNEL_POLICY_LEN: usize = 7 * 32 + 6 * 8 + 2 * 4;
+/// Canonical encoded length of a [`SignedChannelPolicy`] (`280 + 64 = 344 B`).
 pub const SIGNED_CHANNEL_POLICY_LEN: usize = CHANNEL_POLICY_LEN + 64;
 /// Longest velocity window an owner can ask for (one year).
 pub const MAX_WINDOW_SECS: u64 = 366 * 24 * 60 * 60;
-/// Largest forward jump of `seq` in one signature. Skipping is legitimate
-/// (a failed prompt is never signed); jumping to the end of the sequence space
-/// would leave the channel unable to sign again.
-pub const MAX_SEQ_STEP: u64 = 1 << 20;
+/// Largest forward jump of `tick` in one release, pinned to `DRGTAB01`'s on-chain
+/// `MAX_CLAIM_STEP_TICKS` (`4,096`) so one release never jumps past a single
+/// on-chain `CLAIM_PQ_TAB_TICKS` checkpoint.
+pub const MAX_TICK_STEP: u32 = MAX_CLAIM_STEP_TICKS;
 /// The velocity window is kept as this many buckets, which bounds the ledger.
 const WINDOW_BUCKETS: u64 = 64;
 /// Most buckets that can overlap one window.
@@ -75,28 +81,34 @@ pub const MAX_WINDOW_ENTRIES: usize = WINDOW_BUCKETS as usize + 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ChannelError {
-    #[error("channel action exceeds {MAX_CHANNEL_ACTION_DCBOR_BYTES} bytes")]
+    #[error("tab action exceeds {MAX_TAB_ACTION_DCBOR_BYTES} bytes")]
     PayloadTooLarge,
     #[error("malformed or non-canonical dCBOR encoding")]
     InvalidDcbor,
-    #[error("not a channel-state action: {0}")]
+    #[error("not a tab-tick release action: {0}")]
     Grammar(&'static str),
-    #[error("invalid channel policy: {0}")]
+    #[error("invalid tab policy: {0}")]
     InvalidPolicy(&'static str),
-    #[error("invalid owner Ed25519 signature on channel policy")]
+    #[error("invalid owner Ed25519 signature on tab policy")]
     InvalidOwnerSignature,
     #[error("policy update must strictly increase policy_version (got {got}, current {current})")]
     StalePolicyVersion { got: u64, current: u64 },
-    #[error("policy update changed the channel id, signing key or owner")]
+    #[error("policy update changed immutable tab identity or DRGTAB01 escrow terms")]
     PolicyIdentityMismatch,
-    #[error("action names a different channel")]
+    #[error("action names a different DRGTAB01 tab")]
     ChannelMismatch,
-    #[error("response is not settled (settled_freivalds_ok = false); refusing to pay for it")]
+    #[error("response is not settled (settled_freivalds_ok = false); refusing to release tick")]
     UnsettledResponse,
-    #[error("sequence must advance: got {got}, last signed {last}")]
-    SequenceNotAdvanced { got: u64, last: u64 },
-    #[error("sequence jumps too far: got {got}, last signed {last} (step limit {MAX_SEQ_STEP})")]
-    SequenceStepTooLarge { got: u64, last: u64 },
+    #[error("tick must advance: got {got}, last released {last}")]
+    TickNotAdvanced { got: u32, last: u32 },
+    #[error("tick {got} exceeds DRGTAB01 max_ticks {max_ticks}")]
+    TickExceedsMax { got: u32, max_ticks: u32 },
+    #[error("tick jump too large: got {got}, last released {last} (step limit {MAX_TICK_STEP})")]
+    TickStepTooLarge { got: u32, last: u32 },
+    #[error("delta_ticks must equal {expected}, got {got}")]
+    DeltaTicksMismatch { got: u32, expected: u32 },
+    #[error("delta_fee must equal delta_ticks * unit_price ({expected}), got {got}")]
+    DeltaFeeMismatch { got: u64, expected: u64 },
     #[error("per-prompt fee cap exceeded: {delta_fee} > {max_fee}")]
     PerPromptFeeExceeded { delta_fee: u64, max_fee: u64 },
     #[error("cumulative fee must equal {last} + {delta_fee}, got {got}")]
@@ -109,57 +121,60 @@ pub enum ChannelError {
         cap: u64,
         window_secs: u64,
     },
-    #[error("arithmetic overflow in channel accounting")]
+    #[error("DRGTAB01 open terms rejected: {0}")]
+    InvalidTabOpen(&'static str),
+    #[error("arithmetic overflow in tab accounting")]
     ArithmeticOverflow,
-    #[error("prepared update is stale; the channel moved on")]
+    #[error("prepared release is stale; the tab moved on")]
     StalePrepared,
-    #[error("invalid channel ledger: {0}")]
+    #[error("invalid tab ledger: {0}")]
     InvalidLedger(&'static str),
 }
 
-/// The one thing a channel caller can ask for: sign this next state.
+/// The one thing a tab caller can ask for: release the `DTIK0001` PayWord preimage at `tick`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelStateUpdate {
-    pub channel_id: [u8; 32],
-    pub seq: u64,
+pub struct TabTickRelease {
+    pub tab_id: [u8; 32],
+    pub tick: u32,
+    pub delta_ticks: u32,
     pub cum_fee: u64,
     pub delta_fee: u64,
-    pub settled_mmr_root: [u8; 32],
-    pub receipt_leaf: [u8; 32],
     pub settled_freivalds_ok: bool,
 }
 
-impl ChannelStateUpdate {
+impl TabTickRelease {
     pub fn to_dcbor_bytes(&self) -> Vec<u8> {
         dcbor::encode_to_vec(&Cbor::Array(vec![
-            Cbor::Uint(u64::from(TAG_SIGN_CHANNEL_STATE)),
-            Cbor::Bytes(self.channel_id.to_vec()),
-            Cbor::Uint(self.seq),
+            Cbor::Uint(u64::from(TAG_RELEASE_TAB_TICK)),
+            Cbor::Bytes(self.tab_id.to_vec()),
+            Cbor::Uint(u64::from(self.tick)),
+            Cbor::Uint(u64::from(self.delta_ticks)),
             Cbor::Uint(self.cum_fee),
             Cbor::Uint(self.delta_fee),
-            Cbor::Bytes(self.settled_mmr_root.to_vec()),
-            Cbor::Bytes(self.receipt_leaf.to_vec()),
             Cbor::Uint(u64::from(self.settled_freivalds_ok)),
         ]))
     }
 
-    /// Strict decoding: canonical dCBOR of exactly the documented shape.
+    /// Strict decoding: canonical dCBOR of exactly the documented 7-element shape.
     pub fn from_dcbor_bytes(bytes: &[u8]) -> Result<Self, ChannelError> {
-        if bytes.len() > MAX_CHANNEL_ACTION_DCBOR_BYTES {
+        if bytes.len() > MAX_TAB_ACTION_DCBOR_BYTES {
             return Err(ChannelError::PayloadTooLarge);
         }
         let Cbor::Array(items) = dcbor::decode(bytes).ok_or(ChannelError::InvalidDcbor)? else {
             return Err(ChannelError::Grammar("root is not an array"));
         };
-        let [tag, channel_id, seq, cum_fee, delta_fee, root, leaf, ok] = items.as_slice() else {
-            return Err(ChannelError::Grammar("arity is not 8"));
+        let [tag, tab_id, tick, delta_ticks, cum_fee, delta_fee, ok] = items.as_slice() else {
+            return Err(ChannelError::Grammar("arity is not 7"));
         };
-        if *tag != Cbor::Uint(u64::from(TAG_SIGN_CHANNEL_STATE)) {
+        if *tag != Cbor::Uint(u64::from(TAG_RELEASE_TAB_TICK)) {
             return Err(ChannelError::Grammar("tag is not 4"));
         }
         let uint = |node: &Cbor| match node {
             Cbor::Uint(v) => Ok(*v),
             _ => Err(ChannelError::Grammar("expected an unsigned integer")),
+        };
+        let uint32 = |node: &Cbor| {
+            u32::try_from(uint(node)?).map_err(|_| ChannelError::Grammar("u32 integer overflow"))
         };
         let digest = |node: &Cbor| match node {
             Cbor::Bytes(b) => <[u8; 32]>::try_from(b.as_slice())
@@ -167,12 +182,11 @@ impl ChannelStateUpdate {
             _ => Err(ChannelError::Grammar("expected a 32-byte string")),
         };
         Ok(Self {
-            channel_id: digest(channel_id)?,
-            seq: uint(seq)?,
+            tab_id: digest(tab_id)?,
+            tick: uint32(tick)?,
+            delta_ticks: uint32(delta_ticks)?,
             cum_fee: uint(cum_fee)?,
             delta_fee: uint(delta_fee)?,
-            settled_mmr_root: digest(root)?,
-            receipt_leaf: digest(leaf)?,
             settled_freivalds_ok: match uint(ok)? {
                 0 => false,
                 1 => true,
@@ -180,63 +194,56 @@ impl ChannelStateUpdate {
             },
         })
     }
-
-    /// The exact bytes the channel user signs.
-    pub fn signing_message(&self) -> [u8; CHANNEL_STATE_MESSAGE_LEN] {
-        channel_state_message(
-            &self.channel_id,
-            self.seq,
-            self.cum_fee,
-            &self.settled_mmr_root,
-            &self.receipt_leaf,
-        )
-    }
 }
 
-/// `"DRGCHN/STATE/v1" || channel_id || seq || cum_fee || root || leaf`.
-pub fn channel_state_message(
-    channel_id: &[u8; 32],
-    seq: u64,
-    cum_fee: u64,
-    settled_mmr_root: &[u8; 32],
-    receipt_leaf: &[u8; 32],
-) -> [u8; CHANNEL_STATE_MESSAGE_LEN] {
-    let mut out = [0u8; CHANNEL_STATE_MESSAGE_LEN];
-    out[..15].copy_from_slice(CHANNEL_STATE_DOMAIN);
-    out[15..47].copy_from_slice(channel_id);
-    out[47..55].copy_from_slice(&seq.to_le_bytes());
-    out[55..63].copy_from_slice(&cum_fee.to_le_bytes());
-    out[63..95].copy_from_slice(settled_mmr_root);
-    out[95..].copy_from_slice(receipt_leaf);
-    out
-}
-
-/// Owner-authored limits for one channel. Fees are in the channel's payment
-/// mint's base units.
+/// Owner-authored spend/velocity policy pinned to one `DRGTAB01` post-quantum PayWord escrow.
+/// Fees are in the escrow's payment mint's atomic units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelPolicy {
-    /// The identifier that appears in the signed state.
+    /// On-chain `DRGTAB01` escrow PDA (`tab_id`, `["pqtab", payer, nonce]`).
     pub channel_id: [u8; 32],
-    /// Selects the broker-held signing key.
+    /// `DRGTAB01` `allowance_id` carried in every `DTIK0001` frame (`chan_nym` for pool tabs).
+    pub allowance_id: [u8; 32],
+    /// `DRGTAB01` PayWord domain `SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)`.
+    pub chain_id: [u8; 32],
+    /// Committed `DRGTAB01` PayWord root `H^{max_ticks}(pay_seed)`, checked against the broker's
+    /// derived seed on install and boot.
+    pub pay_root: [u8; 32],
+    /// Selects the broker-held authority and PayWord seed derivation slot.
     pub key_id: [u8; 32],
     pub owner_pubkey: [u8; 32],
-    /// Public key of the broker-held channel signing key.
+    /// Public key of the broker-held tab authority for `key_id` (committed in `DRGDEL02` challenges).
     pub broker_pubkey: [u8; 32],
     pub policy_version: u64,
-    /// Ceiling on the cumulative fee: the channel's escrowed deposit.
+    /// `DRGTAB01` PayWord chain length (`1..=MAX_ALLOWANCE_TICKS`).
+    pub max_ticks: u32,
+    /// Atomic units of the payment mint per tick (`> 0`).
+    pub unit_price: u64,
+    /// Ceiling on cumulative fees released by the broker (may attenuate below `max_ticks * unit_price`).
     pub deposit_cap: u64,
     pub max_fee_per_prompt: u64,
     pub window_secs: u64,
-    /// Ceiling on fees newly signed within any `window_secs`.
+    /// Ceiling on fees newly released within any `window_secs`.
     pub window_fee_cap: u64,
-    /// The one peer uid that may ask for signatures on this channel.
+    /// The one peer uid that may ask for PayWord ticks on this tab.
     pub agent_uid: u32,
 }
 
 impl ChannelPolicy {
+    /// Full escrow deposit `max_ticks * unit_price` committed by `pay_root`.
+    #[inline]
+    pub const fn escrow_deposit(&self) -> Option<u64> {
+        (self.max_ticks as u64).checked_mul(self.unit_price)
+    }
+
     pub fn validate(&self) -> Result<(), ChannelError> {
         if self.channel_id == [0; 32] {
-            return Err(ChannelError::InvalidPolicy("zero channel_id"));
+            return Err(ChannelError::InvalidPolicy("zero tab_id / channel_id"));
+        }
+        if self.allowance_id == [0; 32] || self.chain_id == [0; 32] || self.pay_root == [0; 32] {
+            return Err(ChannelError::InvalidPolicy(
+                "zero allowance_id, chain_id, or pay_root",
+            ));
         }
         if self.owner_pubkey == [0; 32] || self.broker_pubkey == [0; 32] {
             return Err(ChannelError::InvalidPolicy("zero owner or broker pubkey"));
@@ -244,24 +251,108 @@ impl ChannelPolicy {
         if self.policy_version == 0 {
             return Err(ChannelError::InvalidPolicy("policy_version must be >= 1"));
         }
+        if self.max_ticks == 0 || self.max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err(ChannelError::InvalidPolicy("max_ticks out of range"));
+        }
+        if self.unit_price == 0 {
+            return Err(ChannelError::InvalidPolicy("unit_price must be >= 1"));
+        }
+        if self.escrow_deposit().is_none() {
+            return Err(ChannelError::InvalidPolicy("max_ticks * unit_price overflow"));
+        }
         if self.window_secs == 0 || self.window_secs > MAX_WINDOW_SECS {
             return Err(ChannelError::InvalidPolicy("window_secs out of range"));
         }
         Ok(())
     }
 
+    /// Authorize an on-chain `OPEN_PQ_TAB` body against this policy, enforcing exact `DRGTAB01`
+    /// term binding (`allowance_id`, `pay_root`, `max_ticks`, `unit_price`, derived `chain_id`),
+    /// `OpenPqTabArgs::validate`, and `deposit <= self.deposit_cap`.
+    pub fn authorize_open_pq_tab(
+        &self,
+        worker: &[u8; 32],
+        args: &OpenPqTabArgs,
+        now_slot: u64,
+        payment_mint: &[u8; 32],
+    ) -> Result<u64, ChannelError> {
+        self.validate()?;
+        let deposit = args
+            .validate(now_slot, payment_mint)
+            .map_err(|_| ChannelError::InvalidTabOpen("OpenPqTabArgs failed DRGTAB01 validation"))?;
+        if args.allowance_id != self.allowance_id {
+            return Err(ChannelError::InvalidTabOpen("allowance_id mismatch"));
+        }
+        if args.pay_root != self.pay_root {
+            return Err(ChannelError::InvalidTabOpen("pay_root mismatch"));
+        }
+        if args.max_ticks != self.max_ticks {
+            return Err(ChannelError::InvalidTabOpen("max_ticks mismatch"));
+        }
+        if args.unit_price != self.unit_price {
+            return Err(ChannelError::InvalidTabOpen("unit_price mismatch"));
+        }
+        let expected_chain = tab_chain_id(
+            sha256,
+            &self.channel_id,
+            &args.allowance_id,
+            &args.payer_pq_root,
+            worker,
+            &args.worker_ed448_id,
+        );
+        if expected_chain != self.chain_id {
+            return Err(ChannelError::InvalidTabOpen("derived DRGTAB01 chain_id mismatch"));
+        }
+        if deposit > self.deposit_cap {
+            return Err(ChannelError::DepositCapExceeded {
+                cum_fee: deposit,
+                deposit_cap: self.deposit_cap,
+            });
+        }
+        Ok(deposit)
+    }
+
+    /// Authorize compact `OPEN_ANON_POOL_TAB` [`PoolTabTerms`] against this policy: expands the
+    /// terms via [`PoolTabTerms::expand`] (binding `allowance_id = chan_nym`, `unit_price =
+    /// denomination / max_ticks`, and `nonce = pool_tab_nonce`), validates `OpenPqTabArgs` under
+    /// native SOL, and checks exact policy + spend-cap conformance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_open_anon_pool_tab(
+        &self,
+        worker: &[u8; 32],
+        worker_ed448_id: &[u8; 32],
+        refund_owner: &[u8; 32],
+        denomination: u64,
+        chan_nym: &[u8; 32],
+        terms: &PoolTabTerms,
+        now_slot: u64,
+    ) -> Result<OpenPqTabArgs, ChannelError> {
+        let expanded = terms
+            .expand(sha256, denomination, chan_nym, worker_ed448_id, refund_owner)
+            .ok_or(ChannelError::InvalidTabOpen(
+                "PoolTabTerms max_ticks does not divide pool denomination",
+            ))?;
+        self.authorize_open_pq_tab(worker, &expanded, now_slot, &NATIVE_SOL_MINT)?;
+        Ok(expanded)
+    }
+
     pub fn to_canonical_bytes(&self) -> [u8; CHANNEL_POLICY_LEN] {
         let mut out = [0u8; CHANNEL_POLICY_LEN];
         out[0..32].copy_from_slice(&self.channel_id);
-        out[32..64].copy_from_slice(&self.key_id);
-        out[64..96].copy_from_slice(&self.owner_pubkey);
-        out[96..128].copy_from_slice(&self.broker_pubkey);
-        out[128..136].copy_from_slice(&self.policy_version.to_le_bytes());
-        out[136..144].copy_from_slice(&self.deposit_cap.to_le_bytes());
-        out[144..152].copy_from_slice(&self.max_fee_per_prompt.to_le_bytes());
-        out[152..160].copy_from_slice(&self.window_secs.to_le_bytes());
-        out[160..168].copy_from_slice(&self.window_fee_cap.to_le_bytes());
-        out[168..172].copy_from_slice(&self.agent_uid.to_le_bytes());
+        out[32..64].copy_from_slice(&self.allowance_id);
+        out[64..96].copy_from_slice(&self.chain_id);
+        out[96..128].copy_from_slice(&self.pay_root);
+        out[128..160].copy_from_slice(&self.key_id);
+        out[160..192].copy_from_slice(&self.owner_pubkey);
+        out[192..224].copy_from_slice(&self.broker_pubkey);
+        out[224..232].copy_from_slice(&self.policy_version.to_le_bytes());
+        out[232..236].copy_from_slice(&self.max_ticks.to_le_bytes());
+        out[236..244].copy_from_slice(&self.unit_price.to_le_bytes());
+        out[244..252].copy_from_slice(&self.deposit_cap.to_le_bytes());
+        out[252..260].copy_from_slice(&self.max_fee_per_prompt.to_le_bytes());
+        out[260..268].copy_from_slice(&self.window_secs.to_le_bytes());
+        out[268..276].copy_from_slice(&self.window_fee_cap.to_le_bytes());
+        out[276..280].copy_from_slice(&self.agent_uid.to_le_bytes());
         out
     }
 
@@ -269,17 +360,24 @@ impl ChannelPolicy {
         let key = |at: usize| <[u8; 32]>::try_from(&bytes[at..at + 32]).expect("32");
         let word =
             |at: usize| u64::from_le_bytes(<[u8; 8]>::try_from(&bytes[at..at + 8]).expect("8"));
+        let half =
+            |at: usize| u32::from_le_bytes(<[u8; 4]>::try_from(&bytes[at..at + 4]).expect("4"));
         Self {
             channel_id: key(0),
-            key_id: key(32),
-            owner_pubkey: key(64),
-            broker_pubkey: key(96),
-            policy_version: word(128),
-            deposit_cap: word(136),
-            max_fee_per_prompt: word(144),
-            window_secs: word(152),
-            window_fee_cap: word(160),
-            agent_uid: u32::from_le_bytes(bytes[168..172].try_into().expect("4")),
+            allowance_id: key(32),
+            chain_id: key(64),
+            pay_root: key(96),
+            key_id: key(128),
+            owner_pubkey: key(160),
+            broker_pubkey: key(192),
+            policy_version: word(224),
+            max_ticks: half(232),
+            unit_price: word(236),
+            deposit_cap: word(244),
+            max_fee_per_prompt: word(252),
+            window_secs: word(260),
+            window_fee_cap: word(268),
+            agent_uid: half(276),
         }
     }
 
@@ -288,7 +386,8 @@ impl ChannelPolicy {
     }
 }
 
-/// A [`ChannelPolicy`] under its owner's Ed25519 signature.
+/// A [`ChannelPolicy`] under its owner's Ed25519 signature (or broker-derived custody-root key
+/// after conjunctive WebAuthn passkey + post-quantum `Baggy` verification).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedChannelPolicy {
     pub policy: ChannelPolicy,
@@ -342,15 +441,15 @@ impl SignedChannelPolicy {
     }
 }
 
-/// Everything the policy must remember between signatures. The broker makes
-/// it durable before releasing a signature.
+/// Everything the policy must remember between tick releases. The broker makes
+/// it durable before releasing a PayWord preimage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelLedger {
-    pub last_seq: u64,
+    pub last_tick: u32,
     pub last_cum_fee: u64,
     /// Latest time seen; the window never runs backwards from it.
     pub last_unix_s: u64,
-    /// `(bucket start, fees signed in the bucket)`, oldest first.
+    /// `(bucket start, fees released in the bucket)`, oldest first.
     pub window: Vec<(u64, u64)>,
 }
 
@@ -366,18 +465,18 @@ impl ChannelLedger {
     }
 }
 
-/// An admitted update and the ledger that results from signing it.
+/// An admitted tick release and the ledger that results from releasing it.
 #[derive(Clone, Debug)]
-pub struct PreparedChannelUpdate {
-    pub update: ChannelStateUpdate,
+pub struct PreparedTabRelease {
+    pub release: TabTickRelease,
     pub policy_version: u64,
     pub next: ChannelLedger,
-    base_seq: u64,
+    base_tick: u32,
     policy_hash: [u8; 32],
 }
 
-/// Deterministic stateful policy for one channel. Time is an argument; the
-/// broker supplies its own clock, never the caller's.
+/// Deterministic stateful policy for one `DRGTAB01` PayWord tab. Time is an
+/// argument; the broker supplies its own clock, never the caller's.
 #[derive(Clone, Debug)]
 pub struct ChannelPolicyEngine {
     signed: SignedChannelPolicy,
@@ -388,6 +487,11 @@ impl ChannelPolicyEngine {
     pub fn new(signed: SignedChannelPolicy, ledger: ChannelLedger) -> Result<Self, ChannelError> {
         signed.verify()?;
         ledger.validate()?;
+        if ledger.last_tick > signed.policy.max_ticks {
+            return Err(ChannelError::InvalidLedger(
+                "ledger last_tick exceeds policy max_ticks",
+            ));
+        }
         Ok(Self { signed, ledger })
     }
 
@@ -403,14 +507,20 @@ impl ChannelPolicyEngine {
         &self.ledger
     }
 
-    /// Check that `next` may replace the current policy.
+    /// Check that `next` may replace the current policy (keeping immutable `DRGTAB01` escrow
+    /// identity & PayWord chain parameters fixed).
     pub fn check_update(&self, next: &SignedChannelPolicy) -> Result<(), ChannelError> {
         next.verify()?;
         let current = &self.signed.policy;
         if next.policy.channel_id != current.channel_id
+            || next.policy.allowance_id != current.allowance_id
+            || next.policy.chain_id != current.chain_id
+            || next.policy.pay_root != current.pay_root
             || next.policy.key_id != current.key_id
             || next.policy.owner_pubkey != current.owner_pubkey
             || next.policy.broker_pubkey != current.broker_pubkey
+            || next.policy.max_ticks != current.max_ticks
+            || next.policy.unit_price != current.unit_price
         {
             return Err(ChannelError::PolicyIdentityMismatch);
         }
@@ -450,47 +560,69 @@ impl ChannelPolicyEngine {
         Ok(())
     }
 
-    /// Admit `update` at time `now_unix_s` without changing anything.
+    /// Admit `release` at time `now_unix_s` without changing anything.
     pub fn prepare(
         &self,
-        update: ChannelStateUpdate,
+        release: TabTickRelease,
         now_unix_s: u64,
-    ) -> Result<PreparedChannelUpdate, ChannelError> {
+    ) -> Result<PreparedTabRelease, ChannelError> {
         let policy = &self.signed.policy;
         let ledger = &self.ledger;
-        if update.channel_id != policy.channel_id {
+        if release.tab_id != policy.channel_id {
             return Err(ChannelError::ChannelMismatch);
         }
-        if !update.settled_freivalds_ok {
+        if !release.settled_freivalds_ok {
             return Err(ChannelError::UnsettledResponse);
         }
-        if update.seq <= ledger.last_seq {
-            return Err(ChannelError::SequenceNotAdvanced {
-                got: update.seq,
-                last: ledger.last_seq,
+        if release.tick <= ledger.last_tick {
+            return Err(ChannelError::TickNotAdvanced {
+                got: release.tick,
+                last: ledger.last_tick,
             });
         }
-        if update.seq - ledger.last_seq > MAX_SEQ_STEP {
-            return Err(ChannelError::SequenceStepTooLarge {
-                got: update.seq,
-                last: ledger.last_seq,
+        if release.tick > policy.max_ticks {
+            return Err(ChannelError::TickExceedsMax {
+                got: release.tick,
+                max_ticks: policy.max_ticks,
             });
         }
-        if update.delta_fee > policy.max_fee_per_prompt {
+        let delta_ticks = release.tick - ledger.last_tick;
+        if release.delta_ticks != delta_ticks {
+            return Err(ChannelError::DeltaTicksMismatch {
+                got: release.delta_ticks,
+                expected: delta_ticks,
+            });
+        }
+        if delta_ticks > MAX_TICK_STEP {
+            return Err(ChannelError::TickStepTooLarge {
+                got: release.tick,
+                last: ledger.last_tick,
+            });
+        }
+        let expected_delta_fee = u64::from(delta_ticks)
+            .checked_mul(policy.unit_price)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+        if release.delta_fee != expected_delta_fee {
+            return Err(ChannelError::DeltaFeeMismatch {
+                got: release.delta_fee,
+                expected: expected_delta_fee,
+            });
+        }
+        if release.delta_fee > policy.max_fee_per_prompt {
             return Err(ChannelError::PerPromptFeeExceeded {
-                delta_fee: update.delta_fee,
+                delta_fee: release.delta_fee,
                 max_fee: policy.max_fee_per_prompt,
             });
         }
         let cum_fee = ledger
             .last_cum_fee
-            .checked_add(update.delta_fee)
+            .checked_add(release.delta_fee)
             .ok_or(ChannelError::ArithmeticOverflow)?;
-        if update.cum_fee != cum_fee {
+        if release.cum_fee != cum_fee {
             return Err(ChannelError::CumulativeFeeMismatch {
-                got: update.cum_fee,
+                got: release.cum_fee,
                 last: ledger.last_cum_fee,
-                delta_fee: update.delta_fee,
+                delta_fee: release.delta_fee,
             });
         }
         if cum_fee > policy.deposit_cap {
@@ -513,7 +645,7 @@ impl ChannelPolicyEngine {
             .collect();
         let projected = window
             .iter()
-            .try_fold(update.delta_fee, |sum, &(_, fee)| sum.checked_add(fee))
+            .try_fold(release.delta_fee, |sum, &(_, fee)| sum.checked_add(fee))
             .ok_or(ChannelError::ArithmeticOverflow)?;
         if projected > policy.window_fee_cap {
             return Err(ChannelError::VelocityExceeded {
@@ -522,36 +654,36 @@ impl ChannelPolicyEngine {
                 window_secs: policy.window_secs,
             });
         }
-        if update.delta_fee > 0 {
+        if release.delta_fee > 0 {
             let start = now - now % width;
             match window.last_mut() {
                 Some((last, fee)) if *last >= start => {
                     *fee = fee
-                        .checked_add(update.delta_fee)
+                        .checked_add(release.delta_fee)
                         .ok_or(ChannelError::ArithmeticOverflow)?;
                 }
-                _ => window.push((start, update.delta_fee)),
+                _ => window.push((start, release.delta_fee)),
             }
         }
 
-        Ok(PreparedChannelUpdate {
-            update,
+        Ok(PreparedTabRelease {
+            release,
             policy_version: policy.policy_version,
             next: ChannelLedger {
-                last_seq: update.seq,
+                last_tick: release.tick,
                 last_cum_fee: cum_fee,
                 last_unix_s: now,
                 window,
             },
-            base_seq: ledger.last_seq,
+            base_tick: ledger.last_tick,
             policy_hash: policy.signing_digest(),
         })
     }
 
-    /// Advance to a prepared ledger. Refused if the channel or policy moved
+    /// Advance to a prepared ledger. Refused if the tab or policy moved
     /// since [`Self::prepare`].
-    pub fn commit(&mut self, prepared: &PreparedChannelUpdate) -> Result<(), ChannelError> {
-        if prepared.base_seq != self.ledger.last_seq
+    pub fn commit(&mut self, prepared: &PreparedTabRelease) -> Result<(), ChannelError> {
+        if prepared.base_tick != self.ledger.last_tick
             || prepared.policy_hash != self.signed.policy.signing_digest()
         {
             return Err(ChannelError::StalePrepared);
@@ -569,21 +701,46 @@ fn bucket_width(window_secs: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::{AgentVaultAction, SchemaError};
+    use dregg_tab::{keccak256_single_block, payword_input, CheckpointedTabPayer};
+    use dreggference_wire::tab_escrow::ClaimPqTabArgs;
 
-    const CHANNEL: [u8; 32] = [0xC1; 32];
+    const TAB: [u8; 32] = [0xC1; 32];
+    const ALLOWANCE: [u8; 32] = [0xA1; 32];
+    const WORKER: [u8; 32] = [0xD1; 32];
+    const WORKER_ED448: [u8; 32] = [0xE1; 32];
+    const PAYER_PQ_ROOT: [u8; 32] = [0xF1; 32];
     const T0: u64 = 1_800_000_000;
 
     fn owner() -> Ed25519KeyPair {
         Ed25519KeyPair::from_seed_unchecked(&[0x11; 32]).unwrap()
     }
 
+    fn test_chain_id() -> [u8; 32] {
+        tab_chain_id(
+            sha256,
+            &TAB,
+            &ALLOWANCE,
+            &PAYER_PQ_ROOT,
+            &WORKER,
+            &WORKER_ED448,
+        )
+    }
+
     fn policy() -> ChannelPolicy {
+        let chain_id = test_chain_id();
+        let (_, pay_root) =
+            CheckpointedTabPayer::new(TAB, ALLOWANCE, chain_id, 10_000, [0x99; 32]).unwrap();
         ChannelPolicy {
-            channel_id: CHANNEL,
+            channel_id: TAB,
+            allowance_id: ALLOWANCE,
+            chain_id,
+            pay_root,
             key_id: [0x0D; 32],
             owner_pubkey: owner().public_key().as_ref().try_into().unwrap(),
             broker_pubkey: [0x22; 32],
             policy_version: 1,
+            max_ticks: 10_000,
+            unit_price: 10,
             deposit_cap: 1_000,
             max_fee_per_prompt: 100,
             window_secs: 3_600,
@@ -597,67 +754,132 @@ mod tests {
         ChannelPolicyEngine::new(signed, ledger).unwrap()
     }
 
-    fn update(seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
-        ChannelStateUpdate {
-            channel_id: CHANNEL,
-            seq,
+    fn req(tick: u32, delta_ticks: u32, cum_fee: u64, delta_fee: u64) -> TabTickRelease {
+        TabTickRelease {
+            tab_id: TAB,
+            tick,
+            delta_ticks,
             cum_fee,
             delta_fee,
-            settled_mmr_root: [0xAA; 32],
-            receipt_leaf: [0xBB; 32],
             settled_freivalds_ok: true,
         }
     }
 
-    fn sign(
+    fn admit(
         engine: &mut ChannelPolicyEngine,
-        update: ChannelStateUpdate,
+        release: TabTickRelease,
         now: u64,
     ) -> Result<(), ChannelError> {
-        let prepared = engine.prepare(update, now)?;
+        let prepared = engine.prepare(release, now)?;
         engine.commit(&prepared)
     }
 
     #[test]
-    fn signed_message_layout_is_pinned() {
-        let message = channel_state_message(
-            &[0x01; 32],
-            0x0807_0605_0403_0201,
-            0x1817_1615_1413_1211,
-            &[0x02; 32],
-            &[0x03; 32],
+    fn authorize_open_pq_tab_and_anon_pool_tab_settle_on_drgtab01_escrow() {
+        let chain_id = test_chain_id();
+        let (mut payer, pay_root) =
+            CheckpointedTabPayer::new(TAB, ALLOWANCE, chain_id, 100, [0x77; 32]).unwrap();
+        let mut pol = policy();
+        pol.pay_root = pay_root;
+        pol.max_ticks = 100;
+        pol.unit_price = 10;
+        pol.deposit_cap = 1_000;
+
+        let args = OpenPqTabArgs {
+            nonce: [7; 32],
+            allowance_id: ALLOWANCE,
+            pay_root,
+            max_ticks: 100,
+            unit_price: 10,
+            expiry_slot: 5_000,
+            claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            payer_pq_root: PAYER_PQ_ROOT,
+            worker_ed448_id: WORKER_ED448,
+            model_id: 7,
+            payment_decimals: 9,
+        };
+        assert_eq!(
+            pol.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT),
+            Ok(1_000)
         );
-        let mut expected = b"DRGCHN/STATE/v1".to_vec();
-        expected.extend([0x01; 32]);
-        expected.extend([1, 2, 3, 4, 5, 6, 7, 8]);
-        expected.extend([0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]);
-        expected.extend([0x02; 32]);
-        expected.extend([0x03; 32]);
-        assert_eq!(message.as_slice(), expected.as_slice());
-        assert_eq!(message.len(), 127);
-        // Legacy Solana header: num_readonly_signed must be below
-        // num_required_signatures, so these bytes are not a message.
-        assert!(message[1] >= message[0]);
+        // Tampered pay_root or excessive deposit fails closed.
+        let bad_root = OpenPqTabArgs {
+            pay_root: [0x55; 32],
+            ..args
+        };
+        assert!(matches!(
+            pol.authorize_open_pq_tab(&WORKER, &bad_root, 100, &NATIVE_SOL_MINT),
+            Err(ChannelError::InvalidTabOpen(_))
+        ));
+        let tighter = ChannelPolicy {
+            deposit_cap: 999,
+            ..pol
+        };
+        assert!(matches!(
+            tighter.authorize_open_pq_tab(&WORKER, &args, 100, &NATIVE_SOL_MINT),
+            Err(ChannelError::DepositCapExceeded { .. })
+        ));
+
+        // PoolTabTerms expansion matches exact DRGTAB01 OPEN_ANON_POOL_TAB terms.
+        let pool_terms = PoolTabTerms {
+            pay_root,
+            payer_pq_root: PAYER_PQ_ROOT,
+            max_ticks: 100,
+            expiry_slot: 5_000,
+            claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+            model_id: 7,
+        };
+        let expanded = pol
+            .authorize_open_anon_pool_tab(
+                &WORKER,
+                &WORKER_ED448,
+                &[0x33; 32],
+                1_000,
+                &ALLOWANCE,
+                &pool_terms,
+                100,
+            )
+            .expect("pool terms authorize");
+        assert_eq!(expanded.nonce, pool_tab_nonce(sha256, &expanded, &[0x33; 32]));
+
+        // Frame emitted under this policy settles directly on TabEscrow::claim.
+        let mut escrow =
+            TabEscrow::opened(sha256, &TAB, [0x33; 32], WORKER, &expanded, NATIVE_SOL_MINT, 254, 0);
+        let frame = payer.issue_tick(5).unwrap();
+        let host_keccak = |i: &[u8; 104]| keccak256_single_block(i).unwrap();
+        assert_eq!(
+            escrow.claim(
+                &ClaimPqTabArgs {
+                    tick: frame.tick,
+                    preimage: frame.preimage
+                },
+                host_keccak
+            ),
+            Ok(50)
+        );
+        let _ = payword_input(&TAB, &chain_id, &frame.preimage);
     }
 
     #[test]
     fn dcbor_roundtrips_at_both_integer_extremes() {
-        for value in [0, 23, 24, u64::MAX] {
-            let wide = update(value, value, value);
+        for (t, f) in [(0u32, 0u64), (23, 23), (24, 24), (u32::MAX, u64::MAX)] {
+            let wide = req(t, t, f, f);
             let bytes = wide.to_dcbor_bytes();
-            assert!(bytes.len() <= MAX_CHANNEL_ACTION_DCBOR_BYTES);
-            assert_eq!(ChannelStateUpdate::from_dcbor_bytes(&bytes), Ok(wide));
+            assert!(bytes.len() <= MAX_TAB_ACTION_DCBOR_BYTES);
+            assert_eq!(TabTickRelease::from_dcbor_bytes(&bytes), Ok(wide));
         }
         assert_eq!(
-            update(u64::MAX, u64::MAX, u64::MAX).to_dcbor_bytes().len(),
-            MAX_CHANNEL_ACTION_DCBOR_BYTES
+            req(u32::MAX, u32::MAX, u64::MAX, u64::MAX)
+                .to_dcbor_bytes()
+                .len(),
+            MAX_TAB_ACTION_DCBOR_BYTES
         );
     }
 
     #[test]
     fn rejects_malformed_and_non_canonical_dcbor() {
-        let good = update(1, 5, 5).to_dcbor_bytes();
-        let decode = ChannelStateUpdate::from_dcbor_bytes;
+        let good = req(1, 1, 10, 10).to_dcbor_bytes();
+        let decode = TabTickRelease::from_dcbor_bytes;
 
         let mut trailing = good.clone();
         trailing.push(0);
@@ -685,7 +907,7 @@ mod tests {
         assert!(matches!(decode(&two), Err(ChannelError::Grammar(_))));
 
         assert_eq!(
-            decode(&[0u8; MAX_CHANNEL_ACTION_DCBOR_BYTES + 1]),
+            decode(&[0u8; MAX_TAB_ACTION_DCBOR_BYTES + 1]),
             Err(ChannelError::PayloadTooLarge)
         );
 
@@ -701,9 +923,9 @@ mod tests {
             &(|v: &mut Vec<Cbor>| v[0] = Cbor::Uint(0)) as &dyn Fn(&mut Vec<Cbor>),
             &|v| v[1] = Cbor::Bytes(vec![0xC1; 31]),
             &|v| v[1] = Cbor::Uint(1),
-            &|v| v[2] = Cbor::Nint(0),
-            &|v| v[5] = Cbor::Text(b"drain".to_vec()),
-            &|v| v[6] = Cbor::Array(vec![]),
+            &|v| v[2] = Cbor::Uint(u64::from(u32::MAX) + 1),
+            &|v| v[3] = Cbor::Nint(0),
+            &|v| v[4] = Cbor::Text(b"drain".to_vec()),
             &|v| {
                 v.pop();
             },
@@ -713,10 +935,10 @@ mod tests {
     }
 
     #[test]
-    fn vault_and_channel_grammars_refuse_each_other() {
-        let channel = update(1, 5, 5).to_dcbor_bytes();
+    fn vault_and_tab_grammars_refuse_each_other() {
+        let tab = req(1, 1, 10, 10).to_dcbor_bytes();
         assert_eq!(
-            AgentVaultAction::from_dcbor_bytes(&channel),
+            AgentVaultAction::from_dcbor_bytes(&tab),
             Err(SchemaError::FreeTextOrBytesForbidden)
         );
         let vault = AgentVaultAction::EmergencyPause {
@@ -725,49 +947,71 @@ mod tests {
         }
         .to_dcbor_bytes();
         assert!(matches!(
-            ChannelStateUpdate::from_dcbor_bytes(&vault),
+            TabTickRelease::from_dcbor_bytes(&vault),
             Err(ChannelError::Grammar(_))
         ));
     }
 
     #[test]
-    fn rejects_sequence_rollback_replay_and_exhaustion() {
-        let mut engine = engine_with(policy(), ChannelLedger::default());
+    fn rejects_tick_rollback_replay_step_cap_and_max_ticks() {
+        let mut p = policy();
+        p.deposit_cap = u64::MAX;
+        p.max_fee_per_prompt = u64::MAX;
+        p.window_fee_cap = u64::MAX;
+        let mut engine = engine_with(p, ChannelLedger::default());
         assert_eq!(
-            sign(&mut engine, update(0, 5, 5), T0),
-            Err(ChannelError::SequenceNotAdvanced { got: 0, last: 0 })
+            admit(&mut engine, req(0, 0, 0, 0), T0),
+            Err(ChannelError::TickNotAdvanced { got: 0, last: 0 })
         );
-        sign(&mut engine, update(7, 10, 10), T0).unwrap();
+        admit(&mut engine, req(7, 7, 70, 70), T0).unwrap();
         for stale in [7, 6, 1] {
             assert_eq!(
-                sign(&mut engine, update(stale, 20, 10), T0),
-                Err(ChannelError::SequenceNotAdvanced {
-                    got: stale,
-                    last: 7
-                })
+                admit(&mut engine, req(stale, 1, 80, 10), T0),
+                Err(ChannelError::TickNotAdvanced { got: stale, last: 7 })
             );
         }
         assert_eq!(
-            sign(&mut engine, update(u64::MAX, 20, 10), T0),
-            Err(ChannelError::SequenceStepTooLarge {
-                got: u64::MAX,
+            admit(&mut engine, req(10_001, 9_994, 100_010, 99_940), T0),
+            Err(ChannelError::TickExceedsMax {
+                got: 10_001,
+                max_ticks: 10_000
+            })
+        );
+        assert_eq!(
+            admit(
+                &mut engine,
+                req(7 + MAX_TICK_STEP + 1, MAX_TICK_STEP + 1, u64::from(7 + MAX_TICK_STEP + 1) * 10, u64::from(MAX_TICK_STEP + 1) * 10),
+                T0
+            ),
+            Err(ChannelError::TickStepTooLarge {
+                got: 7 + MAX_TICK_STEP + 1,
                 last: 7
             })
         );
-        sign(&mut engine, update(7 + MAX_SEQ_STEP, 20, 10), T0).unwrap();
+        admit(
+            &mut engine,
+            req(
+                7 + MAX_TICK_STEP,
+                MAX_TICK_STEP,
+                u64::from(7 + MAX_TICK_STEP) * 10,
+                u64::from(MAX_TICK_STEP) * 10,
+            ),
+            T0,
+        )
+        .unwrap();
     }
 
     #[test]
-    fn rejects_unsettled_response_and_other_channel() {
+    fn rejects_unsettled_response_and_other_tab() {
         let engine = engine_with(policy(), ChannelLedger::default());
-        let mut unsettled = update(1, 5, 5);
+        let mut unsettled = req(1, 1, 10, 10);
         unsettled.settled_freivalds_ok = false;
         assert_eq!(
             engine.prepare(unsettled, T0).unwrap_err(),
             ChannelError::UnsettledResponse
         );
-        let mut elsewhere = update(1, 5, 5);
-        elsewhere.channel_id = [0xC2; 32];
+        let mut elsewhere = req(1, 1, 10, 10);
+        elsewhere.tab_id = [0xC2; 32];
         assert_eq!(
             engine.prepare(elsewhere, T0).unwrap_err(),
             ChannelError::ChannelMismatch
@@ -780,17 +1024,30 @@ mod tests {
         roomy.window_fee_cap = u64::MAX;
         let mut engine = engine_with(roomy, ChannelLedger::default());
         assert_eq!(
-            sign(&mut engine, update(1, 101, 101), T0),
+            admit(&mut engine, req(11, 11, 110, 110), T0),
             Err(ChannelError::PerPromptFeeExceeded {
-                delta_fee: 101,
+                delta_fee: 110,
                 max_fee: 100
             })
         );
-        sign(&mut engine, update(1, 100, 100), T0).unwrap();
-        // Understating and overstating the cumulative fee both fail.
+        assert_eq!(
+            admit(&mut engine, req(10, 9, 100, 100), T0),
+            Err(ChannelError::DeltaTicksMismatch {
+                got: 9,
+                expected: 10
+            })
+        );
+        assert_eq!(
+            admit(&mut engine, req(10, 10, 90, 90), T0),
+            Err(ChannelError::DeltaFeeMismatch {
+                got: 90,
+                expected: 100
+            })
+        );
+        admit(&mut engine, req(10, 10, 100, 100), T0).unwrap();
         for claimed in [99, 100, 151, 0] {
             assert_eq!(
-                sign(&mut engine, update(2, claimed, 50), T0),
+                admit(&mut engine, req(15, 5, claimed, 50), T0),
                 Err(ChannelError::CumulativeFeeMismatch {
                     got: claimed,
                     last: 100,
@@ -798,32 +1055,30 @@ mod tests {
                 })
             );
         }
-        for seq in 2..=10 {
-            sign(&mut engine, update(seq, seq * 100, 100), T0).unwrap();
+        for step in 2..=10u32 {
+            admit(&mut engine, req(step * 10, 10, u64::from(step) * 100, 100), T0).unwrap();
         }
         assert_eq!(
-            sign(&mut engine, update(11, 1_001, 1), T0),
+            admit(&mut engine, req(101, 1, 1_010, 10), T0),
             Err(ChannelError::DepositCapExceeded {
-                cum_fee: 1_001,
+                cum_fee: 1_010,
                 deposit_cap: 1_000
             })
         );
-        // A zero-fee state at the cap is still signable.
-        sign(&mut engine, update(11, 1_000, 0), T0).unwrap();
 
         let mut unbounded = policy();
         unbounded.deposit_cap = u64::MAX;
         unbounded.max_fee_per_prompt = u64::MAX;
         unbounded.window_fee_cap = u64::MAX;
         let full = ChannelLedger {
-            last_seq: 1,
-            last_cum_fee: u64::MAX - 1,
+            last_tick: 1,
+            last_cum_fee: u64::MAX - 5,
             last_unix_s: T0,
             window: Vec::new(),
         };
         assert_eq!(
             engine_with(unbounded, full)
-                .prepare(update(2, 0, 2), T0)
+                .prepare(req(2, 1, 0, 10), T0)
                 .unwrap_err(),
             ChannelError::ArithmeticOverflow
         );
@@ -832,36 +1087,34 @@ mod tests {
     #[test]
     fn velocity_window_binds_expires_and_ignores_clock_rollback() {
         let mut engine = engine_with(policy(), ChannelLedger::default());
-        sign(&mut engine, update(1, 100, 100), T0).unwrap();
-        sign(&mut engine, update(2, 200, 100), T0 + 10).unwrap();
+        admit(&mut engine, req(10, 10, 100, 100), T0).unwrap();
+        admit(&mut engine, req(20, 10, 200, 100), T0 + 10).unwrap();
         let breach = Err(ChannelError::VelocityExceeded {
             projected: 300,
             cap: 250,
             window_secs: 3_600,
         });
-        assert_eq!(sign(&mut engine, update(3, 300, 100), T0 + 20), breach);
-        // Still inside the window one second before it closes.
-        assert_eq!(sign(&mut engine, update(3, 300, 100), T0 + 3_600), breach);
-        // A clock that steps back does not move the window.
-        assert_eq!(sign(&mut engine, update(3, 300, 100), 0), breach);
-        // Buckets are 57 s wide: expiry is late by less than one bucket.
-        sign(&mut engine, update(3, 300, 100), T0 + 3_600 + 70).unwrap();
+        assert_eq!(admit(&mut engine, req(30, 10, 300, 100), T0 + 20), breach);
+        assert_eq!(admit(&mut engine, req(30, 10, 300, 100), T0 + 3_600), breach);
+        assert_eq!(admit(&mut engine, req(30, 10, 300, 100), 0), breach);
+        admit(&mut engine, req(30, 10, 300, 100), T0 + 3_600 + 70).unwrap();
         assert!(engine.ledger().window.len() <= MAX_WINDOW_ENTRIES);
     }
 
     #[test]
     fn velocity_never_undercounts_and_the_ledger_stays_bounded() {
         let mut p = policy();
+        p.unit_price = 1;
         p.deposit_cap = u64::MAX;
         p.window_secs = 1_000;
         p.window_fee_cap = 50;
         let mut engine = engine_with(p, ChannelLedger::default());
         let mut accepted: Vec<u64> = Vec::new();
-        let (mut seq, mut cum) = (0u64, 0u64);
+        let (mut tick, mut cum) = (0u32, 0u64);
         for step in 0..5_000u64 {
             let now = T0 + step * 7;
-            if sign(&mut engine, update(seq + 1, cum + 1, 1), now).is_ok() {
-                seq += 1;
+            if admit(&mut engine, req(tick + 1, 1, cum + 1, 1), now).is_ok() {
+                tick += 1;
                 cum += 1;
                 accepted.push(now);
             }
@@ -873,17 +1126,17 @@ mod tests {
     }
 
     #[test]
-    fn prepared_updates_go_stale() {
+    fn prepared_releases_go_stale() {
         let mut engine = engine_with(policy(), ChannelLedger::default());
-        let first = engine.prepare(update(1, 5, 5), T0).unwrap();
-        let rival = engine.prepare(update(2, 5, 5), T0).unwrap();
+        let first = engine.prepare(req(1, 1, 10, 10), T0).unwrap();
+        let rival = engine.prepare(req(2, 2, 20, 20), T0).unwrap();
         engine.commit(&first).unwrap();
         assert_eq!(engine.commit(&rival), Err(ChannelError::StalePrepared));
 
-        let next = engine.prepare(update(2, 10, 5), T0).unwrap();
+        let next = engine.prepare(req(2, 1, 20, 10), T0).unwrap();
         let mut tighter = policy();
         tighter.policy_version = 2;
-        tighter.deposit_cap = 7;
+        tighter.deposit_cap = 15;
         engine
             .update_policy(SignedChannelPolicy::sign(tighter, &owner()).unwrap())
             .unwrap();
@@ -893,8 +1146,8 @@ mod tests {
     #[test]
     fn policy_updates_need_the_owner_and_keep_recorded_spend() {
         let mut engine = engine_with(policy(), ChannelLedger::default());
-        sign(&mut engine, update(1, 100, 100), T0).unwrap();
-        sign(&mut engine, update(2, 200, 100), T0).unwrap();
+        admit(&mut engine, req(10, 10, 100, 100), T0).unwrap();
+        admit(&mut engine, req(20, 10, 200, 100), T0).unwrap();
 
         let stranger = Ed25519KeyPair::from_seed_unchecked(&[0x99; 32]).unwrap();
         let mut forged = policy();
@@ -904,13 +1157,22 @@ mod tests {
             engine.update_policy(SignedChannelPolicy::sign(forged, &stranger).unwrap()),
             Err(ChannelError::PolicyIdentityMismatch)
         );
+        // Changing pay_root or unit_price is also rejected!
+        let mut changed_root = policy();
+        changed_root.policy_version = 2;
+        changed_root.pay_root[0] ^= 1;
+        assert_eq!(
+            engine.update_policy(SignedChannelPolicy::sign(changed_root, &owner()).unwrap()),
+            Err(ChannelError::PolicyIdentityMismatch)
+        );
+
         let signed = SignedChannelPolicy::sign(policy(), &owner()).unwrap();
         assert_eq!(
             engine.update_policy(signed),
             Err(ChannelError::StalePolicyVersion { got: 1, current: 1 })
         );
         let mut tampered = signed.to_bytes();
-        tampered[136] ^= 1;
+        tampered[244] ^= 1;
         assert_eq!(
             SignedChannelPolicy::from_bytes(&tampered),
             Err(ChannelError::InvalidOwnerSignature)
@@ -927,7 +1189,7 @@ mod tests {
             .update_policy(SignedChannelPolicy::sign(longer, &owner()).unwrap())
             .unwrap();
         assert!(matches!(
-            sign(&mut engine, update(3, 300, 100), T0 + 40_000),
+            admit(&mut engine, req(30, 10, 300, 100), T0 + 40_000),
             Err(ChannelError::VelocityExceeded { projected: 300, .. })
         ));
     }

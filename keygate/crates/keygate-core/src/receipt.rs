@@ -9,9 +9,10 @@
 //!
 //! The identity is a `dregg_id::node::NodeDescriptor` derived from the master
 //! key, so it is stable for the life of the state directory and needs no new
-//! custody file. Solana L1 vault and `DRGCHN01` channel signatures stay
-//! Ed25519; this key signs nothing that leaves the broker other than these
-//! receipts and its own descriptor.
+//! custody file. Solana L1 vault signatures stay Ed25519 while `DRGTAB01`
+//! inference tabs emit post-quantum `dregg-tab` Keccak-256 PayWord preimages;
+//! this key signs nothing that leaves the broker other than these receipts and
+//! its own descriptor.
 //!
 //! Signed body (154 bytes, all integers little-endian):
 //!

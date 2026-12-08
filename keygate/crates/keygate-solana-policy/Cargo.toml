@@ -12,8 +12,11 @@ unsafe_code = "deny"
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+dregg-tab = { workspace = true, features = ["alloc"] }
+dreggference-wire = { workspace = true, features = ["alloc"] }
 dsig-field = { workspace = true, features = ["std"] }
 panzk-passkey.workspace = true
+qsag-core.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
