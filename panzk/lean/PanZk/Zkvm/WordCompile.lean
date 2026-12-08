@@ -18,7 +18,7 @@ unsigned comparisons and equality (`ltu`, `notLower`, `eq`, `ne`) lower to **2**
 using a single full-word borrow/OR-prefix scan; `gamma` lowers to `1 + m` `WordAndRow`s via
 `sar 63` mask expansion; and 64-bit multiplication (`mul`) lowers to **1** `IntMul64Row`.
 
-Main verified theorems (standard Lean axioms only):
+Main verified theorems:
 * `word_region_eval`: soundness of `compileWordRegion r` for every `r.IsWord`.
 * `word_region_complete`: completeness (existence of a satisfying word trace for every input).
 * `word_compile_sound`: end-to-end soundness from `compileWordCircuit L p` to `Crep.evaluate`.

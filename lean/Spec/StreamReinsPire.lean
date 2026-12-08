@@ -10,7 +10,7 @@ Formalizes:
      with kernel-checked primality of every prime factor (`2, 5, 6553, 32771`),
    - `q_stream_lucas_base7_cert`: kernel-checked Lucas primitive-root witness at base `a = 7`,
    - `q_stream_is_prime`: full kernel-checked Pocklington primality proof `IsPrime Q_STREAM`
-     (`2 ≤ Q_STREAM ∧ ∀ d, d ∣ Q_STREAM → d = 1 ∨ d = Q_STREAM`) with zero `sorry`!
+     (`2 ≤ Q_STREAM ∧ ∀ d, d ∣ Q_STREAM → d = 1 ∨ d = Q_STREAM`).
 2. **Genuine Block-Negacyclic Ring Arithmetic in `ℤ[X]/(X^n + 1)`** (`negacyclicMul`, `negShift`),
    **Negative Floor 1 (`sharedA_negacyclic_leaks_plaintext_diff`)**, and **Positive Companion
    (`distinctA_blocks_rotation_cancellation`)** showing fresh per-query `A_p ≠ A_0` retains the
@@ -406,8 +406,7 @@ private theorem pairwise_lt_range_sp : ∀ n : Nat, (List.range n).Pairwise (· 
 
 /-- **Kernel-Checked Pocklington Primality Theorem for `Q_STREAM` (`2^58 - 9 * 2^28 + 1`):**
     Using the completely factored smooth prefix `F = 2^28 * 5 > √Q_STREAM` (`Q_STREAM < F^2`) and the
-    verified primitive-root base `a = 7` (`q_stream_lucas_base7_cert`), proves `IsPrime Q_STREAM`
-    with zero `sorry` and zero non-kernel axioms! -/
+    verified primitive-root base `a = 7` (`q_stream_lucas_base7_cert`), proves `IsPrime Q_STREAM`. -/
 theorem q_stream_is_prime : IsPrime Q_STREAM := by
   refine ⟨by decide, fun d hd => ?_⟩
   have hQPos : 0 < Q_STREAM := by decide

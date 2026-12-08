@@ -5,8 +5,7 @@ import Hfhss.TracedMatrixHss
 /-!
 # Deep Algebraic, Cryptanalytic & Hardware Soundness (`DeepSoundness.lean`)
 
-Standalone Lean 4 mechanization (`#print axioms ⊆ {propext, Classical.choice, Quot.sound}`,
-zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
+Standalone Lean 4 mechanization of:
 
 1. **`Y⁻¹`-Conjugated Trace-Slot Contraction (`T1b` / `T1c`)**:
    - Multiplicative inverse `Y * (-Y^{n-1}) = 1` and monomial inverse `Y^k * conjY(Y^k) = 1`

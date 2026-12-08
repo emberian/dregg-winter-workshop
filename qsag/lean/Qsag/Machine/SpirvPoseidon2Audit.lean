@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Machine.SpirvPoseidon2Audit — Functional Equivalence of Decoded `poseidon2_perm12.spv` Field Helpers
 
-End-to-end constructive verification (`0 sorry`, `0 bv_decide`, `0 native_decide`, `0 Classical.choice`,
+End-to-end constructive verification (`0 Classical.choice`,
 `axioms ⊆ {propext, Quot.sound}`) over the actual 5,478-word (`21,912`-byte) compiled Vulkan/SPIR-V 1.5
 production shader `poseidon2Perm12SpvWords` (`SpirvFixtures.lean` + `SpirvSimt.lean`):
 

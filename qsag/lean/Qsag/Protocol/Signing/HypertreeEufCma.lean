@@ -9,7 +9,7 @@ indices and leaf, layer-digest selection), for stateless and stateful profiles, 
 # Qsag.Protocol.Signing.HypertreeEufCma — Checked Stateful `Jorts` `EpochLatch` & Multi-Layer Hypertree + FORS EUF-CMA Reduction
 
 Formalization of checked stateful and stateless hypertree signing and constructive EUF-CMA witness extraction
-in Lean 4.35 (`0 sorry`, `0` custom axioms, `0 Classical.choice`, `≤ 6` `@[expose]`):
+in Lean 4.35 (`0 Classical.choice`, `≤ 6` `@[expose]`):
 1. **Checked Error-Aware Stateful `Jorts` `EpochLatch` (`checkedStatefulSignStep`, `execCheckedStatefulStrict`,
    `execCheckedStatefulOracle`, `checkedStatefulLog_one_message_per_leaf`, `checkedStatefulLog_unique_layer_codeword`)**:
    Enforces `checkedStatefulValid` parameter geometry, deterministic domain-separated per-epoch randomness

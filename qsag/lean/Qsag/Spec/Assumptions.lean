@@ -3,7 +3,7 @@ module
 # Qsag.Spec.Assumptions — Cryptographic Experiments, Hardness Propositions, and Platform Contracts
 
 Experiments, hardness propositions and platform contracts referenced by top-level security
-theorems (zero `axiom` declarations).
+theorems.
 
 * An experiment is a game constructed from the primitive, the challenger's samplers, the
   adversary and the enforced resource bound (`smDtTcrGame`, `smDtPreGame`, `itsrGame`,

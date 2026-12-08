@@ -14,7 +14,7 @@ fields `K m`, `Int`, and any abstract ring variable `R`.
    list `atoms : List R` (deduplicated up to definitional equality `isDefEq`).
 2. `RExpr.norm` reduces any AST to a canonical sparse multivariate polynomial `RPoly` (strictly
    sorted list of `(coeff : Int, mono : List Nat)` with `coeff ≠ 0` and sorted variable indices).
-3. `rexpr_eq_of_norm_eq` proves once and for all (zero `sorry`, standard axioms only) that
+3. `rexpr_eq_of_norm_eq` proves once and for all that
    syntactic equality of normal forms `e1.norm = e2.norm` implies `e1.eval env = e2.eval env`.
 4. `field_alg` closes the goal by a single kernel `rfl` check on `e1.norm = e2.norm`, eliminating
    brittle `add_assoc` / `add_comm` / `left_distrib` / `ac_rfl` rewrite walls.

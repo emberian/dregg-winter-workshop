@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Math.QuinticToom3 — 9-Triple Toom-3 `𝔽_{p^5} mod (u^5 - 3)` Interpolation Identity
 
-Constructive (`0 sorry`, `0 axiom`, `0 Classical.choice`, `0 native_decide`) formalization of the
+Constructive (`0 Classical.choice`) formalization of the
 production 9-triple Toom-3 `QuinticGoldilocks` (`𝔽_{p^5} = 𝔽_p[u] / (u^5 - 3)`) multiplication
 identity used by collaborative MPC `zk-Hem v2` (`crates/qsag-migrate/src/hem/collab/engine.rs:674-770`):
 * Evaluates 5-limb inputs at `{0, 1, -1, 2, -2, 3, -3, 4, ∞}` (`toom3Eval9`),

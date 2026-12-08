@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Protocol.Threshold.Rss256TernaryRound — `PassWeights` Batching & `b`-Bit Ternary Frobenius-Basis Round
 
-Constructive (`0 Classical.choice`, `0 sorry`) mechanization of the core algebraic components of
+Constructive (`0 Classical.choice`) mechanization of the core algebraic components of
 `product_proof` in `crates/qsag-core/src/rss256.rs` (`lines 45-81, 868-976, 2412-2574`):
 
 1. **`PassWeights` Half-Plane Batching (`passWeight_eq_towerPow`, `passBatching_false_bad_coins_le`)**:

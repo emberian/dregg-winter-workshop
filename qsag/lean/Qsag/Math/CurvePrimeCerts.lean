@@ -2,7 +2,7 @@ module
 /-
 # Qsag.Math.CurvePrimeCerts — Constructive Prime Certificates & Prime-Order Curve Subgroups
 
-Constructive (`0 sorry`, `0 axiom`, `0 Classical.choice`, `0 native_decide`) primality
+Constructive (`0 Classical.choice`) primality
 certification, prime residue fields, and binary projective/twisted-Edwards generator order
 verification for all deployed QSAG ownership-migration curves:
 
