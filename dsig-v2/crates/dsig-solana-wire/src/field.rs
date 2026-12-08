@@ -861,8 +861,8 @@ pub fn mle_u64_with_eq(mut word: u64, eq_j: &[Ext3]) -> Ext3 {
     acc
 }
 
-/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 16`).
-pub const MAX_COSET_D: usize = 16;
+/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 18`).
+pub const MAX_COSET_D: usize = 18;
 
 /// Zero-alloc Disjoint Affine Coset domain `beta + span(e_0, ..., e_{d - 1})` over `T_6 = GF(2^64)`.
 #[derive(Clone, Copy, Debug)]

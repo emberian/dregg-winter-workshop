@@ -13,9 +13,10 @@ crate-type = ["cdylib", "lib"]
 
 [features]
 default = []
-std = []
+std = ["dsig-solana-wire/std"]
 
 [dependencies]
+dsig-solana-wire = { path = "../dsig-solana-wire", default-features = false }
 pinocchio = { version = "0.12", default-features = false, features = ["account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 
