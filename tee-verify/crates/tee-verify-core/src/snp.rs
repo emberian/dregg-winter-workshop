@@ -290,6 +290,14 @@ pub enum SnpError {
     ReportedTcbNotCorroborated { report: TcbVersion, vcek: TcbVersion },
     #[error("SNP CHIP_ID does not match the VCEK hwID; refused")]
     ChipIdNotCorroborated,
+    #[error(
+        "SNP CURRENT_TCB {current:?} is below REPORTED_TCB {reported:?}: the platform runs \
+         firmware older than the TCB this report is signed for; refused"
+    )]
+    CurrentTcbBelowReported {
+        current: TcbVersion,
+        reported: TcbVersion,
+    },
     #[error("SNP guest policy {policy:#x} has reserved bit 17 clear; refused")]
     PolicyReservedBitClear { policy: u64 },
     #[error("SNP guest policy {policy:#x} sets bits this verifier cannot evaluate; refused")]
@@ -344,6 +352,14 @@ fn evaluate_snp_core(
     }
     if report.chip_id != vcek.hw_id || report.chip_id.iter().all(|&b| b == 0) {
         return Err(SnpError::ChipIdNotCorroborated);
+    }
+    // The firmware never reports a TCB above the one it is running. A report that says
+    // otherwise comes from a platform below the TCB its VCEK certifies.
+    if !report.current_tcb.meets(&report.reported_tcb) {
+        return Err(SnpError::CurrentTcbBelowReported {
+            current: report.current_tcb,
+            reported: report.reported_tcb,
+        });
     }
 
     // F2: launch policy, VMPL, guest SVN.
@@ -571,6 +587,7 @@ mod tests {
             } else {
                 HONEST_TCB
             },
+            current_tcb: None,
             chip_id: honest_chip_id(),
             measurement: [0xA0u8; MEASUREMENT_LEN],
             report_data: core::array::from_fn(|i| i as u8),
@@ -684,6 +701,37 @@ mod tests {
         let mut spoof_chip = f.clone();
         spoof_chip.chip_id[0] ^= 1;
         assert_eq!(v.verify_at(&proof_for(&b, &spoof_chip), NOW).unwrap_err(), SnpError::ChipIdNotCorroborated);
+
+        // CURRENT_TCB below REPORTED_TCB (in any one component) is refused although the VCEK
+        // corroborates the reported value; CURRENT_TCB above it is the ordinary case.
+        let mut rolled_back = f.clone();
+        rolled_back.current_tcb = Some(TcbVersion {
+            microcode: HONEST_TCB.microcode - 1,
+            ..HONEST_TCB
+        });
+        assert_eq!(
+            v.verify_at(&proof_for(&b, &rolled_back), NOW).unwrap_err(),
+            SnpError::CurrentTcbBelowReported {
+                current: rolled_back.current_tcb.unwrap(),
+                reported: HONEST_TCB,
+            }
+        );
+        let mut mixed = f.clone();
+        mixed.current_tcb = Some(TcbVersion {
+            microcode: HONEST_TCB.microcode + 5,
+            snp: HONEST_TCB.snp - 1,
+            ..HONEST_TCB
+        });
+        assert!(matches!(
+            v.verify_at(&proof_for(&b, &mixed), NOW),
+            Err(SnpError::CurrentTcbBelowReported { .. })
+        ));
+        let mut ahead = f.clone();
+        ahead.current_tcb = Some(TcbVersion {
+            microcode: HONEST_TCB.microcode + 5,
+            ..HONEST_TCB
+        });
+        assert_eq!(v.verify_at(&proof_for(&b, &ahead), NOW).unwrap().tcb, TcbStatus::MetPolicy);
 
         // Down-level TCB floor -> BelowPolicy.
         let high_floor = TcbVersion { microcode: 80, ..HONEST_TCB };

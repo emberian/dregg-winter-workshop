@@ -71,11 +71,13 @@ the fleet's products run in parallel (see below).
 
 ## Real workers and speculative verification
 
-`dragon_worker` is one strip worker as an OS process. It loads only the coded strips a client sends it
+`dragon_worker` is one strip worker as an OS process. It loads only the coded strips its operator sends it
 (one 147 KB strip per projection for SmolLM2-135M, none of the other strips), answers `q C_task` and signs
-every answer with its own Ed25519 key. Frames are `b"DRGWKR01"`-tagged over persistent `TCP_NODELAY`
-sockets; the client takes each worker's key from its hello message (trust on first use). Fault flags
-`--drop-prob`, `--corrupt-prob` and `--delay-ms` make a worker silent, Byzantine or slow.
+every answer with its own Ed448 key. Links are mutually authenticated `DRGNET01` channels: the client pins
+each worker's key, and the worker pins its operator (`--operator-pk`), the only client that may LOAD or
+QUERY. The strip store and per-query cost are capped. `--insecure-dev-open` drops client authentication
+for local experiments. Fault flags `--drop-prob`, `--corrupt-prob` and `--delay-ms` make a worker silent,
+Byzantine or slow.
 
 `TcpStripPool` is the client: it sends each droplet to all workers at once and gathers answers with a
 per-droplet deadline. Once it holds enough answers to decode it waits only a short grace period, and it

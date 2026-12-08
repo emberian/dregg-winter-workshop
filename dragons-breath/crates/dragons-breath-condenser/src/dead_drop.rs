@@ -50,6 +50,12 @@ pub enum DeadDropError {
     QueryLength { have: usize, want: usize },
     /// The retrieved slot does not hash to the address in the receipt.
     Integrity,
+    /// A write-once slot already holds a different entry.
+    SlotOccupied { slot: usize },
+    /// The request names an epoch other than the open one.
+    EpochMismatch { have: u64, want: u64 },
+    /// The open epoch is sealed for reconciliation and accepts no further public writes.
+    Sealed,
     Program(ProgramError),
 }
 
@@ -121,7 +127,38 @@ impl Receipt {
     }
 }
 
-/// One epoch's board: `n_slots` slots of `slot_bytes` bytes, filled in order. Unfilled slots are zero.
+/// Candidate placements a replicated poster tries for one payload before giving up on the epoch.
+/// At load factor `0.8` all `64` are taken with probability `< 2^-20`.
+pub const PLACEMENT_PROBES: u32 = 64;
+
+/// Slot `attempt` of the content-derived probe sequence for `address` in `epoch`.
+///
+/// Replicated posting pins every entry to a slot that is a function of its content, never of
+/// arrival order, so a write that reaches one replica only (a stray post, a timeout) occupies its
+/// own slot and shifts nobody else's. See [`Board::post_at`].
+pub fn placement_slot(epoch: u64, address: &[u8; 32], attempt: u32, n_slots: usize) -> usize {
+    let mut h = Sha256::new();
+    h.update(b"DRAGONSBREATH/DEADDROP/PLACE/v1");
+    h.update(epoch.to_le_bytes());
+    h.update(address);
+    h.update(attempt.to_le_bytes());
+    let d: [u8; 32] = h.finalize().into();
+    (u128::from_le_bytes(d[..16].try_into().expect("16 bytes")) % n_slots.max(1) as u128) as usize
+}
+
+/// What [`Board::merge_slot`] did with an entry offered by the peer replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotMerge {
+    /// The slot was empty here and now holds the peer's entry.
+    Adopted,
+    /// Both replicas already held the same entry.
+    Unchanged,
+    /// The replicas held different entries in one slot. Neither handed out a receipt for it
+    /// (a replicated poster needs identical receipts from both), so the slot is cleared on both.
+    Cleared,
+}
+
+/// One epoch's board: `n_slots` write-once slots of `slot_bytes` bytes. Empty slots are zero.
 #[derive(Clone, Debug)]
 pub struct Board {
     epoch: u64,
@@ -129,6 +166,8 @@ pub struct Board {
     slot_bytes: usize,
     data: Vec<u8>,
     filled: usize,
+    /// Lowest slot that may be empty; [`Board::post`] scans from here.
+    next_free: usize,
 }
 
 impl Board {
@@ -136,7 +175,7 @@ impl Board {
         if n_slots == 0 || slot_bytes <= SLOT_HEADER {
             return Err(DeadDropError::BadParams("board needs at least one slot larger than the header"));
         }
-        Ok(Board { epoch, n_slots, slot_bytes, data: vec![0; n_slots * slot_bytes], filled: 0 })
+        Ok(Board { epoch, n_slots, slot_bytes, data: vec![0; n_slots * slot_bytes], filled: 0, next_free: 0 })
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -159,22 +198,105 @@ impl Board {
     pub fn raw_bytes(&self) -> &[u8] {
         &self.data
     }
-    /// Publish `payload` into the next free slot.
-    pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+    /// Whether slot `i` holds no entry. A posted slot starts with its SHA-256 content address.
+    pub fn slot_is_empty(&self, i: usize) -> bool {
+        self.slot(i)[..32].iter().all(|&b| b == 0)
+    }
+
+    /// The bytes an entry for `payload` occupies in a slot of this board.
+    fn encode_slot(&self, payload: &[u8]) -> Result<(Vec<u8>, [u8; 32]), DeadDropError> {
         if payload.len() > self.max_payload() {
             return Err(DeadDropError::PayloadTooLarge { have: payload.len(), max: self.max_payload() });
         }
-        if self.filled == self.n_slots {
-            return Err(DeadDropError::BoardFull);
-        }
-        let slot = self.filled;
         let address = content_address(self.epoch, payload);
-        let s = &mut self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes];
+        let mut s = vec![0u8; self.slot_bytes];
         s[..32].copy_from_slice(&address);
         s[32..36].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         s[SLOT_HEADER..SLOT_HEADER + payload.len()].copy_from_slice(payload);
+        Ok((s, address))
+    }
+
+    fn write_slot(&mut self, slot: usize, raw: &[u8]) {
+        self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes].copy_from_slice(raw);
         self.filled += 1;
+    }
+
+    /// Publish `payload` into the lowest empty slot. Single-replica use only: the slot depends on
+    /// arrival order, so replicated posters use [`Self::post_at`] with [`placement_slot`].
+    pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        let (raw, address) = self.encode_slot(payload)?;
+        while self.next_free < self.n_slots && !self.slot_is_empty(self.next_free) {
+            self.next_free += 1;
+        }
+        if self.next_free == self.n_slots {
+            return Err(DeadDropError::BoardFull);
+        }
+        let slot = self.next_free;
+        self.write_slot(slot, &raw);
         Ok(Receipt { epoch: self.epoch, slot, address })
+    }
+
+    /// Publish `payload` into exactly `slot`, write-once. Re-posting the identical entry is
+    /// idempotent (same receipt), so a poster may retry either replica freely; a different entry
+    /// in the slot is [`DeadDropError::SlotOccupied`].
+    pub fn post_at(&mut self, slot: usize, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        if slot >= self.n_slots {
+            return Err(DeadDropError::IndexOutOfRange { index: slot, n_slots: self.n_slots });
+        }
+        let (raw, address) = self.encode_slot(payload)?;
+        if self.slot_is_empty(slot) {
+            self.write_slot(slot, &raw);
+        } else if self.slot(slot) != raw.as_slice() {
+            return Err(DeadDropError::SlotOccupied { slot });
+        }
+        Ok(Receipt { epoch: self.epoch, slot, address })
+    }
+
+    /// Per-slot entry hashes (`[0; 32]` for an empty slot): what two replicas compare before
+    /// freezing an epoch, at `32 B` per slot instead of the whole board.
+    pub fn slot_hashes(&self) -> Vec<[u8; 32]> {
+        (0..self.n_slots)
+            .map(|i| {
+                if self.slot_is_empty(i) {
+                    return [0u8; 32];
+                }
+                let mut h = Sha256::new();
+                h.update(b"DRAGONSBREATH/DEADDROP/SLOTHASH/v1");
+                h.update(self.slot(i));
+                h.finalize().into()
+            })
+            .collect()
+    }
+
+    /// Merge the peer replica's entry for `slot`. The entry must be a well-formed slot of this
+    /// epoch (its address is the content address of its payload), so a peer cannot inject bytes
+    /// that would not also pass [`open_slot`]. Applying the peer's entries on both sides leaves
+    /// both boards equal: adopted where one side was empty, cleared where they conflicted.
+    pub fn merge_slot(&mut self, slot: usize, raw: &[u8]) -> Result<SlotMerge, DeadDropError> {
+        if slot >= self.n_slots {
+            return Err(DeadDropError::IndexOutOfRange { index: slot, n_slots: self.n_slots });
+        }
+        if raw.len() != self.slot_bytes || raw.len() <= SLOT_HEADER {
+            return Err(DeadDropError::QueryLength { have: raw.len(), want: self.slot_bytes });
+        }
+        let len = u32::from_le_bytes(raw[32..36].try_into().expect("4 bytes")) as usize;
+        let payload = raw.get(SLOT_HEADER..SLOT_HEADER + len).ok_or(DeadDropError::Integrity)?;
+        if raw[..32] != content_address(self.epoch, payload)
+            || raw[SLOT_HEADER + len..].iter().any(|&b| b != 0)
+        {
+            return Err(DeadDropError::Integrity);
+        }
+        if self.slot_is_empty(slot) {
+            self.write_slot(slot, raw);
+            return Ok(SlotMerge::Adopted);
+        }
+        if self.slot(slot) == raw {
+            return Ok(SlotMerge::Unchanged);
+        }
+        self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes].fill(0);
+        self.filled -= 1;
+        self.next_free = self.next_free.min(slot);
+        Ok(SlotMerge::Cleared)
     }
     /// Digest of the whole board, for servers that want to confirm they hold the same replica.
     pub fn digest(&self) -> [u8; 32] {
@@ -286,6 +408,7 @@ pub struct EpochBoardManager {
     active: Board,
     frozen: BTreeMap<u64, Arc<FrozenEpochBoard>>,
     max_retained: usize,
+    sealed: bool,
 }
 
 impl EpochBoardManager {
@@ -300,6 +423,7 @@ impl EpochBoardManager {
             active: initial_board,
             frozen: BTreeMap::new(),
             max_retained: max_retained.max(1),
+            sealed: false,
         }
     }
 
@@ -310,12 +434,47 @@ impl EpochBoardManager {
     /// Post `payload` into the currently open epoch `E`. Never mutates or invalidates any frozen
     /// epoch (`E - 1`, etc.).
     pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        if self.sealed {
+            return Err(DeadDropError::Sealed);
+        }
         self.active.post(payload)
+    }
+
+    /// Replicated post: `payload` sealed for `epoch` into write-once `slot` of the open epoch.
+    /// A row for any other epoch is refused before it can occupy a slot it could never be opened
+    /// from.
+    pub fn post_at(&mut self, epoch: u64, slot: usize, payload: &[u8]) -> Result<Receipt, DeadDropError> {
+        if self.sealed {
+            return Err(DeadDropError::Sealed);
+        }
+        if epoch != self.active.epoch() {
+            return Err(DeadDropError::EpochMismatch { have: epoch, want: self.active.epoch() });
+        }
+        self.active.post_at(slot, payload)
+    }
+
+    /// Stop accepting public writes to the open epoch so replicas can reconcile it before
+    /// [`Self::rollover`]. Idempotent; cleared by the rollover.
+    pub fn seal(&mut self) {
+        self.sealed = true;
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Operator-only reconciliation write into the open epoch (see [`Board::merge_slot`]).
+    pub fn merge_slot(&mut self, epoch: u64, slot: usize, raw: &[u8]) -> Result<SlotMerge, DeadDropError> {
+        if epoch != self.active.epoch() {
+            return Err(DeadDropError::EpochMismatch { have: epoch, want: self.active.epoch() });
+        }
+        self.active.merge_slot(slot, raw)
     }
 
     /// Atomically freeze the active epoch `E` into an immutable [`FrozenEpochBoard`] for PIR
     /// pickup, and open an empty fresh board for epoch `E + 1`.
     pub fn rollover(&mut self) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
+        self.sealed = false;
         let next_epoch = self.active.epoch().checked_add(1).ok_or(DeadDropError::BadParams("epoch overflow"))?;
         let next_board = Board::new(next_epoch, self.active.n_slots(), self.active.slot_bytes())?;
         let prev_board = std::mem::replace(&mut self.active, next_board);
@@ -341,6 +500,35 @@ impl EpochBoardManager {
     pub fn frozen_epochs(&self) -> Vec<Arc<FrozenEpochBoard>> {
         self.frozen.values().cloned().collect()
     }
+}
+
+/// Make two replicas of one open epoch byte-identical before it freezes: compare
+/// [`Board::slot_hashes`], then hand each side the other's differing entries
+/// ([`Board::merge_slot`]). Returns the number of slots that differed.
+///
+/// Two-server PIR reconstructs `A(k0) xor B(k1)`, which equals the target slot only when the boards
+/// agree everywhere: one slot that differs corrupts every pickup with probability `1/2`. The network
+/// coordinator (`dead_drop_net::reconcile_replicated_with_admin_token`) runs this same exchange.
+pub fn reconcile_boards(a: &mut Board, b: &mut Board) -> Result<usize, DeadDropError> {
+    if (a.epoch, a.n_slots, a.slot_bytes) != (b.epoch, b.n_slots, b.slot_bytes) {
+        return Err(DeadDropError::BadParams("replicas disagree on the board shape"));
+    }
+    let (ha, hb) = (a.slot_hashes(), b.slot_hashes());
+    let diff: Vec<usize> = (0..a.n_slots).filter(|&i| ha[i] != hb[i]).collect();
+    let take = |board: &Board| -> Vec<(usize, Vec<u8>)> {
+        diff.iter().filter(|&&i| !board.slot_is_empty(i)).map(|&i| (i, board.slot(i).to_vec())).collect()
+    };
+    let (from_a, from_b) = (take(a), take(b));
+    for (i, raw) in &from_a {
+        b.merge_slot(*i, raw)?;
+    }
+    for (i, raw) in &from_b {
+        a.merge_slot(*i, raw)?;
+    }
+    if a.data != b.data {
+        return Err(DeadDropError::BadParams("replicas did not converge"));
+    }
+    Ok(diff.len())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3313,6 +3501,104 @@ mod tests {
         let d0 = b.digest();
         b.post(b"x").unwrap();
         assert_ne!(b.digest(), d0);
+    }
+
+    /// Post `payload` to both replicas the way `dead_drop_net::post_replicated` does: walk the
+    /// content-derived probe sequence until both accept the same slot.
+    fn post_both(a: &mut EpochBoardManager, b: &mut EpochBoardManager, payload: &[u8]) -> Receipt {
+        let epoch = a.active().epoch();
+        let address = content_address(epoch, payload);
+        for attempt in 0..PLACEMENT_PROBES {
+            let slot = placement_slot(epoch, &address, attempt, a.active().n_slots());
+            match (a.post_at(epoch, slot, payload), b.post_at(epoch, slot, payload)) {
+                (Ok(ra), Ok(rb)) if ra == rb => return ra,
+                _ => continue,
+            }
+        }
+        panic!("no common slot");
+    }
+
+    fn dpf_pick(fa: &FrozenEpochBoard, fb: &FrozenEpochBoard, r: &Receipt, x: &mut Xof) -> Result<Vec<u8>, DeadDropError> {
+        let [k0, k1] = dpf_gen(fa.n_slots(), r.slot, x)?;
+        open_slot(&xor_reconstruct(&fa.dpf_answer(&k0)?, &fb.dpf_answer(&k1)?), r)
+    }
+
+    #[test]
+    fn dd1_single_replica_writes_never_shift_slots_and_reconciled_epochs_pick_up_cleanly() {
+        let (n, sb) = (32usize, 256usize);
+        let mut a = EpochBoardManager::new(Board::new(40, n, sb).unwrap());
+        let mut b = EpochBoardManager::new(Board::new(40, n, sb).unwrap());
+        let mut honest = Vec::new();
+        for i in 0..6u8 {
+            let p = vec![i; 100 + i as usize];
+            honest.push((post_both(&mut a, &mut b, &p), p));
+        }
+        // Stray unauthenticated writes that reach replica A only (first-free and pinned), and one
+        // honest post whose second leg timed out so only B holds it.
+        a.post(b"stray junk on A only").unwrap();
+        a.post_at(40, 3, b"pinned junk on A").ok();
+        let half = b"timed out on A".to_vec();
+        let addr = content_address(40, &half);
+        let half_slot = (0..PLACEMENT_PROBES)
+            .map(|t| placement_slot(40, &addr, t, n))
+            .find(|&s| a.active().slot_is_empty(s) && b.active().slot_is_empty(s))
+            .unwrap();
+        b.post_at(40, half_slot, &half).unwrap();
+        // Later honest posts still get identical receipts from both replicas: nothing shifted.
+        for i in 6..12u8 {
+            let p = vec![i; 90 + i as usize];
+            honest.push((post_both(&mut a, &mut b, &p), p));
+        }
+        assert_ne!(a.active().slot_hashes(), b.active().slot_hashes());
+
+        // Control: freezing without reconciliation leaves pickups failing (XOR of unequal boards).
+        let mut x = Xof::new(&[b"dd1-control"]);
+        let (fa, fb) = (
+            FrozenEpochBoard::freeze(a.active().clone()),
+            FrozenEpochBoard::freeze(b.active().clone()),
+        );
+        let failures = (0..8)
+            .flat_map(|_| honest.iter())
+            .filter(|(r, _)| dpf_pick(&fa, &fb, r, &mut x).is_err())
+            .count();
+        assert!(failures > 0, "the divergence must be observable without reconciliation");
+
+        // Seal both, reconcile, freeze: every honest receipt opens, over many fresh key pairs.
+        a.seal();
+        b.seal();
+        assert_eq!(a.post(b"late"), Err(DeadDropError::Sealed));
+        let (mut ba, mut bb) = (a.active().clone(), b.active().clone());
+        assert!(reconcile_boards(&mut ba, &mut bb).unwrap() >= 2);
+        assert_eq!(ba.digest(), bb.digest());
+        let (fa, fb) = (FrozenEpochBoard::freeze(ba), FrozenEpochBoard::freeze(bb));
+        for _ in 0..8 {
+            for (r, p) in &honest {
+                assert_eq!(&dpf_pick(&fa, &fb, r, &mut x).unwrap(), p);
+            }
+        }
+    }
+
+    #[test]
+    fn dd1_conflicting_entries_in_one_slot_are_cleared_on_both_replicas() {
+        let mut a = Board::new(9, 8, 128).unwrap();
+        let mut b = Board::new(9, 8, 128).unwrap();
+        a.post_at(5, b"version a").unwrap();
+        b.post_at(5, b"version b").unwrap();
+        let keep = b.post_at(2, b"both").unwrap();
+        a.post_at(2, b"both").unwrap();
+        assert_eq!(a.post_at(5, b"version b"), Err(DeadDropError::SlotOccupied { slot: 5 }));
+        assert_eq!(a.post_at(5, b"version a").unwrap().slot, 5, "re-post of the same entry is idempotent");
+        assert_eq!(reconcile_boards(&mut a, &mut b).unwrap(), 1);
+        assert!(a.slot_is_empty(5) && b.slot_is_empty(5));
+        assert_eq!(open_slot(a.slot(2), &keep).unwrap(), b"both");
+        // A peer cannot inject a slot whose address is not the content address of its payload.
+        let mut forged = a.slot(2).to_vec();
+        forged[SLOT_HEADER] ^= 1;
+        assert_eq!(b.merge_slot(6, &forged), Err(DeadDropError::Integrity));
+        // Wrong-epoch replicated posts are refused before they occupy anything.
+        let mut m = EpochBoardManager::new(Board::new(9, 8, 128).unwrap());
+        assert_eq!(m.post_at(8, 1, b"stale"), Err(DeadDropError::EpochMismatch { have: 8, want: 9 }));
+        assert!(m.active().slot_is_empty(1));
     }
 
     #[test]

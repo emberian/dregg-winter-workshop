@@ -64,7 +64,7 @@ impl TestTriadPki {
     fn policy(&self, nonce: [u8; 32]) -> TriadPolicy {
         TriadPolicy {
             anchors: self.anchors.clone(),
-            verify_policy: VerifyPolicy::default(),
+            verify_policy: VerifyPolicy::chain_only_offline(),
             time: VerifyTime::at(unix_now()),
             allowed_measurements: PkiAttestor::default_test_measurements(),
             session_nonce: nonce,

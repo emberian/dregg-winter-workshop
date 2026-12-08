@@ -30,7 +30,7 @@
 //! [`Attestor`]; synthetic PKI testing (`PkiAttestor`) is strictly gated behind the non-default
 //! `insecure-synthetic-pki` feature.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -40,6 +40,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,16 +54,33 @@ use crate::program::{IMat, NodeId, Op, TensorProgram, FRAC, RANGE};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use crate::tee_triad::{report_data_binding, sha384, TrustAnchors, VerifyPolicy, VerifyTime};
 use crate::tee_triad::{EnclaveOffer, Evidence, NonceLedger, QuoteEnvelope, TriadPolicy, TriadSeed, Vendor};
+use dregg_id::ed448::{
+    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN,
+};
 use dregg_id::node::{NodeDescriptor, OperatorId, TeeVendorTag};
 use dregg_id::transport::ClientVerifyPolicy;
 
 use crate::wire::{self, os_random, Channel, Keypair, Reader, Writer};
 
 const HELLO: u8 = 1;
+/// Domain separation for a client's Ed448 signature over its `HELLO` nonce.
+const HELLO_SIGN_CTX: &[u8] = b"DRAGONSBREATH/CONDENSER/HELLO/v1";
+/// `HELLO ‖ nonce` or `HELLO ‖ nonce ‖ client_vk ‖ sig`.
+const HELLO_OPEN_LEN: usize = 1 + 32;
+const HELLO_SIGNED_LEN: usize = HELLO_OPEN_LEN + PUBLIC_KEY_LEN + SIGNATURE_LEN;
+/// `PEER ‖ index ‖ nonce`.
+const PEER_GREETING_LEN: usize = 1 + 1 + 32;
+/// Read deadline for the unauthenticated `HELLO` / `PEER` greeting, before any TEE quote or
+/// `DRGNET01` handshake is spent on the connection.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+/// Admitted `HELLO` nonces remembered so a captured signed `HELLO` cannot be replayed for quotes.
+const HELLO_REPLAY_WINDOW: usize = 4096;
 const OFFER: u8 = 2;
 const PEER: u8 = 4;
 const SETUP: u8 = 10;
 const DROPLETS: u8 = 11;
+/// Smallest encoding of one droplet share inside `DROPLETS`: `u64` length and the query header.
+const DROPLET_SHARE_MIN_BYTES: usize = 8 + dragons_breath_core::spray::HEADER_BYTES;
 const RESPONSES: u8 = 12;
 const DONE: u8 = 13;
 const FAILED: u8 = 14;
@@ -225,7 +243,7 @@ impl Attestor for PkiAttestor {
     fn policy(&self, nonce: [u8; 32]) -> TriadPolicy {
         TriadPolicy {
             anchors: self.anchors.clone(),
-            verify_policy: VerifyPolicy::default(),
+            verify_policy: VerifyPolicy::chain_only_offline(),
             time: VerifyTime::at(unix_now()),
             allowed_measurements: self.allowed_measurements.clone(),
             session_nonce: nonce,
@@ -1194,11 +1212,134 @@ impl ShardRunner {
     }
 }
 
+/// Read one greeting frame of at most `max` bytes (the generic [`wire::read_frame`] accepts up to
+/// 256 MiB, which an unauthenticated caller must not be able to make the shard buffer).
+fn read_greeting(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, NetError> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let n = u32::from_le_bytes(len) as usize;
+    if n > max {
+        return proto("greeting too long");
+    }
+    let mut b = vec![0u8; n];
+    stream.read_exact(&mut b)?;
+    Ok(b)
+}
+
+/// Encode a client `HELLO`, signed under [`HELLO_SIGN_CTX`] when `key` is given.
+fn hello_frame(nonce: &[u8; 32], key: Option<&Ed448SigningKey>) -> Result<Vec<u8>, NetError> {
+    let mut m = Writer::tagged(HELLO);
+    m.raw(nonce);
+    if let Some(k) = key {
+        let sig = k.sign_ctx(HELLO_SIGN_CTX, nonce).map_err(debug_err)?;
+        m.raw(k.verifying_key().as_bytes());
+        m.raw(sig.as_bytes());
+    }
+    Ok(m.0)
+}
+
+/// Admission in front of [`Attestor::offer`]: every `HELLO` costs the shard a fresh TEE quote, so
+/// it is admitted only after (optionally) authenticating the client and always within a token
+/// bucket. Refused greetings get no offer and no handshake.
+pub struct HelloGate {
+    /// `Some`: only `HELLO`s signed by one of these keys are answered.
+    admitted: Option<BTreeSet<Ed448VerifyingKey>>,
+    burst: u32,
+    refill: Duration,
+    tokens: u32,
+    last_refill: Instant,
+    seen: HashSet<[u8; 32]>,
+    seen_order: VecDeque<[u8; 32]>,
+}
+
+impl HelloGate {
+    /// Open admission (synthetic-PKI test triads), rate-limited to `burst` offers plus one every `refill`.
+    pub fn open(burst: u32, refill: Duration) -> Self {
+        HelloGate {
+            admitted: None,
+            burst,
+            refill,
+            tokens: burst,
+            last_refill: Instant::now(),
+            seen: HashSet::new(),
+            seen_order: VecDeque::new(),
+        }
+    }
+
+    /// Only clients holding one of `keys` may obtain an offer.
+    pub fn authenticated(
+        keys: impl IntoIterator<Item = Ed448VerifyingKey>,
+        burst: u32,
+        refill: Duration,
+    ) -> Self {
+        HelloGate { admitted: Some(keys.into_iter().collect()), ..Self::open(burst, refill) }
+    }
+
+    fn take_token(&mut self) -> bool {
+        if !self.refill.is_zero() {
+            let steps = self.last_refill.elapsed().as_nanos() / self.refill.as_nanos();
+            if steps > 0 {
+                let steps = u32::try_from(steps).unwrap_or(u32::MAX);
+                self.tokens = self.tokens.saturating_add(steps).min(self.burst);
+                self.last_refill += self.refill.saturating_mul(steps);
+            }
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+
+    /// Check one `HELLO` frame and return its session nonce if the shard should answer it.
+    pub fn admit(&mut self, hello: &[u8]) -> Result<[u8; 32], NetError> {
+        let mut r = expect_tag(hello, HELLO)?;
+        let nonce: [u8; 32] = r.array()?;
+        if let Some(admitted) = &self.admitted {
+            if hello.len() != HELLO_SIGNED_LEN {
+                return proto("HELLO must be signed by an admitted client");
+            }
+            let vk = Ed448VerifyingKey(r.array()?);
+            let sig = Ed448Signature(r.array()?);
+            if !admitted.contains(&vk) {
+                return proto("HELLO signer is not an admitted client");
+            }
+            vk.verify_ctx_strict(HELLO_SIGN_CTX, &nonce, &sig)
+                .map_err(|_| NetError::Protocol("bad HELLO signature".into()))?;
+            if self.seen.contains(&nonce) {
+                return proto("replayed HELLO");
+            }
+        } else if hello.len() != HELLO_OPEN_LEN && hello.len() != HELLO_SIGNED_LEN {
+            return proto("malformed HELLO");
+        }
+        if !self.take_token() {
+            return proto("TEE offer rate limit exceeded");
+        }
+        if self.seen.insert(nonce) {
+            self.seen_order.push_back(nonce);
+            if self.seen_order.len() > HELLO_REPLAY_WINDOW {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+        Ok(nonce)
+    }
+}
+
+impl Default for HelloGate {
+    /// Open admission, 16 offers of burst and 4 per second sustained.
+    fn default() -> Self {
+        HelloGate::open(16, Duration::from_millis(250))
+    }
+}
+
 /// One condenser shard process.
 pub struct Shard<A: Attestor> {
     listener: TcpListener,
     attestor: A,
     ledger: NonceLedger,
+    gate: HelloGate,
     corrupt_frame: Option<usize>,
     corrupt_contract_import: bool,
 }
@@ -1209,6 +1350,7 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
+            gate: HelloGate::default(),
             corrupt_frame: None,
             corrupt_contract_import: false,
         }
@@ -1221,6 +1363,7 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
+            gate: HelloGate::default(),
             corrupt_frame: Some(frame_idx),
             corrupt_contract_import: false,
         }
@@ -1234,9 +1377,16 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
+            gate: HelloGate::default(),
             corrupt_frame: None,
             corrupt_contract_import: true,
         }
+    }
+
+    /// Replace the [`HelloGate`] (client authentication and offer rate) in front of the attestor.
+    pub fn with_hello_gate(mut self, gate: HelloGate) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// Serve one session end to end. `transcript` receives every share this shard holds or is sent.
@@ -1244,9 +1394,10 @@ impl<A: Attestor> Shard<A> {
         let me = vendor_index(self.attestor.vendor());
         let (mut stream, _) = self.listener.accept()?;
         wire::configure(&stream)?;
-        let hello = wire::read_frame(&mut stream)?;
-        let mut r = expect_tag(&hello, HELLO)?;
-        let nonce: [u8; 32] = r.array()?;
+        stream.set_read_timeout(Some(GREETING_TIMEOUT))?;
+        let hello = read_greeting(&mut stream, HELLO_SIGNED_LEN)?;
+        let nonce = self.gate.admit(&hello)?;
+        wire::configure(&stream)?;
         let keys = Keypair::generate_for_session(&nonce);
         let offer = self.attestor.offer(&nonce, keys.public);
         let self_measurement = self
@@ -1424,14 +1575,26 @@ impl<A: Attestor> Shard<A> {
             )?;
             peers.push((j, ch));
         }
+        // Peer links share the public listener, so a stray or silent connection here is dropped
+        // after `GREETING_TIMEOUT` instead of failing the session or holding it for `IO_TIMEOUT`.
+        let peer_deadline = Instant::now() + wire::IO_TIMEOUT;
         for _ in me + 1..3 {
-            let mut s = wire::accept(&self.listener)?;
-            let hello = wire::read_frame(&mut s)?;
-            let mut p = expect_tag(&hello, PEER)?;
-            let j = p.u8()? as usize;
-            if j <= me || j >= 3 || p.array::<32>()? != nonce || peers.iter().any(|q| q.0 == j) {
-                return proto("unexpected peer");
-            }
+            let (s, j) = loop {
+                if Instant::now() >= peer_deadline {
+                    return proto("peers did not connect");
+                }
+                let mut s = wire::accept(&self.listener)?;
+                s.set_read_timeout(Some(GREETING_TIMEOUT))?;
+                let Ok(hello) = read_greeting(&mut s, PEER_GREETING_LEN) else { continue };
+                let Ok(mut p) = expect_tag(&hello, PEER) else { continue };
+                let (Ok(j), Ok(peer_nonce)) = (p.u8(), p.array::<32>()) else { continue };
+                let j = j as usize;
+                if j <= me || j >= 3 || peer_nonce != nonce || peers.iter().any(|q| q.0 == j) {
+                    continue;
+                }
+                wire::configure(&s)?;
+                break (s, j);
+            };
             let ch = keys.accept_enclave_channel(
                 s,
                 descriptor,
@@ -1586,7 +1749,51 @@ pub struct SessionOutput {
     pub rejected: u64,
 }
 
+/// Parse the three shards' `DROPLETS` messages and sum the query shares droplet by droplet.
+/// Returns `(node, w, trans, droplets)`.
+fn sum_droplet_shares(
+    prog: &TensorProgram,
+    msgs: &[Vec<u8>],
+) -> Result<(NodeId, NodeId, u8, Vec<Droplet>), NetError> {
+    let mut readers = msgs.iter().map(|m| expect_tag(m, DROPLETS)).collect::<io::Result<Vec<_>>>()?;
+    let mut heads = Vec::new();
+    for r in &mut readers {
+        heads.push((r.size()?, r.size()?, r.u8()?, r.size()?));
+    }
+    let Some(&(node, w, trans, count)) = heads.first() else {
+        return proto("no droplet shares");
+    };
+    let valid = heads.iter().all(|h| *h == heads[0])
+        && matches!(prog.ops.get(node), Some(Op::Contract { w: pw, trans_w, .. }) if *pw == w && *trans_w as u8 == trans);
+    if !valid {
+        return proto("shards disagree about the contraction");
+    }
+    // `count` is shard-chosen: every droplet costs at least a length prefix and a query header in
+    // each share, so check it against the bytes present before reserving `count` droplets.
+    let min_bytes = count.checked_mul(DROPLET_SHARE_MIN_BYTES);
+    if readers.iter().any(|r| min_bytes.is_none_or(|need| need > r.remaining())) {
+        return proto("droplet count exceeds the message");
+    }
+    let mut droplets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut sum: Option<Droplet> = None;
+        for r in &mut readers {
+            let d = Droplet::decode(r.bytes()?).map_err(debug_err)?;
+            match &mut sum {
+                None => sum = Some(d),
+                Some(s) if s.id == d.id && (s.query.r, s.query.c) == (d.query.r, d.query.c) => {
+                    s.query.add_assign(&d.query)
+                }
+                Some(_) => return proto("droplet shares do not line up"),
+            }
+        }
+        droplets.push(sum.expect("at least one share"));
+    }
+    Ok((node, w, trans, droplets))
+}
+
 /// Run `prog` on the triad at `shards` (in vendor order). `leaves` holds every `Input`, `Param` and `Public`.
+/// Sends an unsigned `HELLO`, which only shards with an open [`HelloGate`] answer.
 pub fn run_session(
     shards: [SocketAddr; 3],
     policy: impl Fn([u8; 32]) -> TriadPolicy,
@@ -1595,6 +1802,36 @@ pub fn run_session(
     outputs: &[NodeId],
     cfg: &SessionConfig,
     pool: &mut dyn Pool,
+) -> Result<SessionOutput, NetError> {
+    run_session_inner(shards, policy, prog, leaves, outputs, cfg, pool, None)
+}
+
+/// [`run_session`] with every `HELLO` signed by `client_key`, as shards behind
+/// [`HelloGate::authenticated`] require.
+#[allow(clippy::too_many_arguments)]
+pub fn run_session_authenticated(
+    shards: [SocketAddr; 3],
+    policy: impl Fn([u8; 32]) -> TriadPolicy,
+    prog: &TensorProgram,
+    leaves: &HashMap<NodeId, IMat>,
+    outputs: &[NodeId],
+    cfg: &SessionConfig,
+    pool: &mut dyn Pool,
+    client_key: &Ed448SigningKey,
+) -> Result<SessionOutput, NetError> {
+    run_session_inner(shards, policy, prog, leaves, outputs, cfg, pool, Some(client_key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_inner(
+    shards: [SocketAddr; 3],
+    policy: impl Fn([u8; 32]) -> TriadPolicy,
+    prog: &TensorProgram,
+    leaves: &HashMap<NodeId, IMat>,
+    outputs: &[NodeId],
+    cfg: &SessionConfig,
+    pool: &mut dyn Pool,
+    client_key: Option<&Ed448SigningKey>,
 ) -> Result<SessionOutput, NetError> {
     let mut program = Writer::default();
     put_program(&mut program, prog)?;
@@ -1611,13 +1848,12 @@ pub fn run_session(
     }
 
     let nonce = os_random();
+    let hello = hello_frame(&nonce, client_key)?;
     let mut streams = Vec::new();
     let mut offers = Vec::new();
     for addr in shards {
         let mut s = wire::connect(addr)?;
-        let mut m = Writer::tagged(HELLO);
-        m.raw(&nonce);
-        wire::write_frame(&mut s, &m.0)?;
+        wire::write_frame(&mut s, &hello)?;
         let o = wire::read_frame(&mut s)?;
         offers.push(get_offer(&mut expect_tag(&o, OFFER)?)?);
         streams.push(s);
@@ -1683,32 +1919,7 @@ pub fn run_session(
         }
         match msgs[0].first() {
             Some(&DROPLETS) => {
-                let mut readers = msgs.iter().map(|m| expect_tag(m, DROPLETS)).collect::<io::Result<Vec<_>>>()?;
-                let mut heads = Vec::new();
-                for r in &mut readers {
-                    heads.push((r.size()?, r.size()?, r.u8()?, r.size()?));
-                }
-                let (node, w, trans, count) = heads[0];
-                let valid = heads.iter().all(|h| *h == heads[0])
-                    && matches!(prog.ops.get(node), Some(Op::Contract { w: pw, trans_w, .. }) if *pw == w && *trans_w as u8 == trans);
-                if !valid {
-                    return proto("shards disagree about the contraction");
-                }
-                let mut droplets = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let mut sum: Option<Droplet> = None;
-                    for r in &mut readers {
-                        let d = Droplet::decode(r.bytes()?).map_err(debug_err)?;
-                        match &mut sum {
-                            None => sum = Some(d),
-                            Some(s) if s.id == d.id && (s.query.r, s.query.c) == (d.query.r, d.query.c) => {
-                                s.query.add_assign(&d.query)
-                            }
-                            Some(_) => return proto("droplet shares do not line up"),
-                        }
-                    }
-                    droplets.push(sum.expect("three shares"));
-                }
+                let (node, w, trans, droplets) = sum_droplet_shares(prog, &msgs)?;
                 let wm = leaves[&w].to_field();
                 let wm = if trans != 0 { wm.transpose() } else { wm };
                 sent += droplets.len() as u64;
@@ -1803,7 +2014,114 @@ mod tests {
     use super::*;
     use crate::program::{lora_step, run_clear, stencil};
     use dragons_breath_core::field::matmul;
-    use std::collections::BTreeSet;
+
+    fn one_contraction() -> (TensorProgram, NodeId, NodeId) {
+        let mut prog = TensorProgram::new();
+        let a = prog.add(Op::Input { r: 2, c: 4, bound: 8 }).unwrap();
+        let w = prog.add(Op::Public { r: 4, c: 3, bound: 8 }).unwrap();
+        let y = prog.add(Op::Contract { a, w, trans_w: false }).unwrap();
+        (prog, y, w)
+    }
+
+    fn droplets_msg(node: NodeId, w: NodeId, count: u64, shares: &[Droplet]) -> Vec<u8> {
+        let mut m = Writer::tagged(DROPLETS);
+        m.u64(node as u64);
+        m.u64(w as u64);
+        m.u8(0);
+        m.u64(count);
+        for d in shares {
+            m.bytes(&d.encode());
+        }
+        m.0
+    }
+
+    /// WP-4: a shard-chosen droplet count far beyond the bytes it sent is refused before the
+    /// client reserves `count` droplets (it used to `Vec::with_capacity(count)` and abort).
+    #[test]
+    fn droplet_count_beyond_message_bytes_is_refused_before_allocation() {
+        let (prog, y, w) = one_contraction();
+        let mut xof = Xof::new(&[b"wp4-droplets"]);
+        let mut share = |id| Droplet { id, query: Mat::rand(1, 2, &mut xof) };
+        let d0 = share(7);
+        let honest: Vec<Vec<u8>> = (0..3).map(|_| droplets_msg(y, w, 1, &[d0.clone()])).collect();
+        let (node, wn, trans, got) = sum_droplet_shares(&prog, &honest).unwrap();
+        assert_eq!((node, wn, trans, got.len()), (y, w, 0, 1));
+        assert_eq!(got[0].id, 7);
+
+        // 256 Mi droplets claimed (~14 GiB of `Droplet`s), one actually present.
+        let huge = (256u64 << 20) - 1;
+        let lying: Vec<Vec<u8>> = (0..3).map(|_| droplets_msg(y, w, huge, &[d0.clone()])).collect();
+        match sum_droplet_shares(&prog, &lying) {
+            Err(NetError::Protocol(m)) => assert_eq!(m, "droplet count exceeds the message"),
+            other => panic!("expected refusal, got {:?}", other.map(|t| t.3.len())),
+        }
+        // One droplet more than the bytes can hold is refused the same way.
+        let two: Vec<Vec<u8>> = (0..3).map(|_| droplets_msg(y, w, 2, &[d0.clone()])).collect();
+        assert!(matches!(sum_droplet_shares(&prog, &two), Err(NetError::Protocol(m)) if m == "droplet count exceeds the message"));
+    }
+
+    /// WP-3: the shard spends a TEE quote only on an admitted, fresh, rate-limited `HELLO`.
+    #[test]
+    fn hello_gate_requires_admitted_signer_refuses_replay_and_rate_limits_offers() {
+        use dregg_id::ed448::SECRET_KEY_LEN;
+        let client = Ed448SigningKey::from_seed([0x31u8; SECRET_KEY_LEN]);
+        let stranger = Ed448SigningKey::from_seed([0x32u8; SECRET_KEY_LEN]);
+        let mut gate = HelloGate::authenticated([client.verifying_key()], 2, Duration::from_secs(3600));
+
+        let n1 = [1u8; 32];
+        assert!(gate.admit(&hello_frame(&n1, None).unwrap()).is_err(), "unsigned HELLO admitted");
+        assert!(gate.admit(&hello_frame(&n1, Some(&stranger)).unwrap()).is_err(), "unknown signer admitted");
+        let mut forged = hello_frame(&n1, Some(&client)).unwrap();
+        forged[1] ^= 1; // nonce no longer matches the signature
+        assert!(gate.admit(&forged).is_err(), "signature over another nonce admitted");
+        // None of the refusals spent a token.
+        assert_eq!(gate.admit(&hello_frame(&n1, Some(&client)).unwrap()).unwrap(), n1);
+        assert!(gate.admit(&hello_frame(&n1, Some(&client)).unwrap()).is_err(), "replayed HELLO admitted");
+        let n2 = [2u8; 32];
+        assert_eq!(gate.admit(&hello_frame(&n2, Some(&client)).unwrap()).unwrap(), n2);
+        // Burst of 2 spent and no refill within the hour: the third fresh HELLO gets no offer.
+        let n3 = [3u8; 32];
+        match gate.admit(&hello_frame(&n3, Some(&client)).unwrap()) {
+            Err(NetError::Protocol(m)) => assert_eq!(m, "TEE offer rate limit exceeded"),
+            other => panic!("expected rate limit, got {other:?}"),
+        }
+
+        // Open gates (synthetic test triads) still rate-limit and refuse oversized greetings.
+        let mut open = HelloGate::open(1, Duration::from_secs(3600));
+        assert!(open.admit(&hello_frame(&n1, None).unwrap()).is_ok());
+        assert!(open.admit(&hello_frame(&n2, None).unwrap()).is_err());
+        let mut bad = hello_frame(&n3, None).unwrap();
+        bad.push(0);
+        assert!(HelloGate::open(4, Duration::ZERO).admit(&bad).is_err());
+    }
+
+    /// WP-3: a client that connects and never sends `HELLO` costs the shard `GREETING_TIMEOUT`,
+    /// not `IO_TIMEOUT`, and no TEE offer.
+    #[test]
+    fn silent_hello_is_dropped_after_greeting_timeout_without_an_offer() {
+        struct CountingAttestor(Arc<AtomicU64>);
+        impl Attestor for CountingAttestor {
+            fn vendor(&self) -> Vendor {
+                Vendor::AmdSevSnp
+            }
+            fn offer(&self, _nonce: &[u8; 32], _shard_pubkey: [u8; 32]) -> EnclaveOffer {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("offer must not be produced for a silent client")
+            }
+            fn policy(&self, _nonce: [u8; 32]) -> TriadPolicy {
+                unreachable!("no policy is needed before HELLO")
+            }
+        }
+        let offers = Arc::new(AtomicU64::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut shard = Shard::new(listener, CountingAttestor(offers.clone()));
+        let _silent = TcpStream::connect(addr).unwrap();
+        let t = Instant::now();
+        assert!(shard.serve_session(None).is_err());
+        assert!(t.elapsed() < GREETING_TIMEOUT + Duration::from_secs(3), "held for {:?}", t.elapsed());
+        assert_eq!(offers.load(Ordering::Relaxed), 0);
+    }
 
     fn run_dark3pc_local(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>) -> Vec<IMat> {
         let mut rng = Xof::new(&[b"dark3pc-condenser-test"]);
@@ -2040,7 +2358,7 @@ mod tests {
             [addrs[0], addrs[1], addrs[2]],
             |nonce| TriadPolicy {
                 anchors: anchors.clone(),
-                verify_policy: VerifyPolicy::default(),
+                verify_policy: VerifyPolicy::chain_only_offline(),
                 time: VerifyTime::at(unix_now()),
                 allowed_measurements: allowed.clone(),
                 session_nonce: nonce,
@@ -2103,7 +2421,7 @@ mod tests {
             [addrs[0], addrs[1], addrs[2]],
             |nonce| TriadPolicy {
                 anchors: anchors.clone(),
-                verify_policy: VerifyPolicy::default(),
+                verify_policy: VerifyPolicy::chain_only_offline(),
                 time: VerifyTime::at(unix_now()),
                 allowed_measurements: allowed.clone(),
                 session_nonce: nonce,

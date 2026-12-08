@@ -17,6 +17,7 @@ use dragons_breath_core::field::Xof;
 
 const BIN: &str = env!("CARGO_BIN_EXE_dragon_dead_drop");
 const SLOTS: usize = 64;
+const ADMIN_TOKEN_HEX: &str = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
 
 fn replica(scratch: &Scratch, tag: &str) -> Daemon {
     Daemon::spawn(Command::new(BIN).args([
@@ -31,6 +32,8 @@ fn replica(scratch: &Scratch, tag: &str) -> Daemon {
         scratch.path(&format!("{tag}.queries")).to_str().unwrap(),
         "--pid-file",
         scratch.path(&format!("{tag}.pid")).to_str().unwrap(),
+        "--rollover-admin-token",
+        ADMIN_TOKEN_HEX,
     ]))
 }
 
@@ -77,8 +80,16 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
     // `status` returns only once the submitter has exited
     assert!(submit.status().unwrap().success());
 
+    // A write that reached replica A only, before the epoch closes. Slots are content-derived
+    // and the operator rollover reconciles both replicas, so it shifts and breaks nothing.
+    post(a.addr, b"only on a").unwrap();
+    let mut roll = Command::new(BIN);
+    roll.args(["rollover", "--replica", &sa, "--replica", &sb, "--rollover-admin-token", ADMIN_TOKEN_HEX]);
+    assert!(roll.status().unwrap().success());
+
     let meta = epoch_meta(a.addr).unwrap();
-    assert_eq!((meta.epoch, meta.filled), (21, matches.len()));
+    assert_eq!(meta.epoch, 22);
+    assert_eq!(meta.frozen_epochs.iter().map(|f| f.epoch).collect::<Vec<_>>(), vec![21]);
     assert_eq!(meta, epoch_meta(b.addr).unwrap());
 
     // a fresh process per pickup, across DPF-XOR, StreamReinsPIRe-PIR, and raw XOR
@@ -172,8 +183,10 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
     assert!(rlwe.iter().all(|(k, q)| *k == 4 && q.len() == rlwe[0].1.len()));
     assert_ne!(rlwe[0].1, rlwe[1].1);
 
-    // replicas that diverge are reported, not silently mixed
-    post(a.addr, b"only on a").unwrap();
-    assert!(matches!(pickup_dpf_tcp(addrs, target, &mut rng), Err(DropError::ReplicaMismatch)));
-    assert!(matches!(pickup_xor_tcp(addrs, target, &mut rng), Err(DropError::ReplicaMismatch)));
+    // writes to one replica's open epoch never disturb pickups from the frozen epoch
+    post(a.addr, b"only on a, epoch 22").unwrap();
+    for t in &tickets {
+        assert!(pickup_dpf_tcp(addrs, &t.receipt, &mut rng).is_ok());
+        assert!(pickup_xor_tcp(addrs, &t.receipt, &mut rng).is_ok());
+    }
 }
