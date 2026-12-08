@@ -73,8 +73,8 @@ pub const SEED_SPINE_TIP: &[u8] = b"spine_tip";
 pub const SEED_SPINE_CHALLENGE: &[u8] = b"spine_challenge";
 pub const SEED_SPINE_PAYOUT_NF: &[u8] = b"spine_payout_nf";
 
-pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV01";
-pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT02";
+pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV02";
+pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT03";
 pub const SPINE_CHALLENGE_DISC: [u8; 8] = *b"DRGSPC01";
 pub const SPINE_PAYOUT_DISC: [u8; 8] = *b"DRGSPN01";
 
@@ -94,10 +94,33 @@ pub const SPINE_FINDER_BPS: u64 = 1_000;
 /// (`crate::protocol::MIN_DISPUTE_WINDOW_SLOTS`).
 pub const MIN_SPINE_WINDOW_SLOTS: u64 = crate::protocol::MIN_DISPUTE_WINDOW_SLOTS;
 
+/// Depth of the admitted lane verifying-key tree ([`SpineVaultRules::admitted_lane_vk_root`]):
+/// up to `256` admitted lane circuits.
+pub const ADMITTED_VK_DEPTH: usize = 8;
+/// Fewest lamports a vault's base asserter bond may be. The bond a tip escrows is the larger of
+/// the base and the tip's `payouts_total` ([`SpineVaultRules::tip_bond`]), so a fabricated tip
+/// always risks at least the value it tries to move.
+pub const MIN_ASSERTER_BOND_LAMPORTS: u64 = 100_000_000;
+/// Fewest lamports a challenger bond may be: above what one answer costs the asserter (staging
+/// the largest evidence, `HEADER_FOLD_EVIDENCE_LEN` bytes in about fifteen transactions, plus the
+/// answer and a proof stage), so that the up to `192` faults one tip can be challenged on cost
+/// the challengers at least what they cost the asserter.
+pub const MIN_CHALLENGER_RESPONSE_BOND: u64 = 10_000_000;
+
+/// Which outbox circuit and tree a vault pays through, pinned in [`SpineVaultRules::outbox_rail`].
+pub mod outbox_rail {
+    /// The pool-spend circuit over a depth-`POOL_QUAD_DEPTH` 4-ary note tree
+    /// ([`super::OutboxPayoutClaim`]).
+    pub const POOL_QUAD: u8 = 1;
+    /// The Lean prefix-spine `SLBC` circuit over a depth-`SPINE_OUTBOX_DEPTH` binary tree
+    /// ([`crate::spine_outbox::SpineOutboxClaim`]).
+    pub const PREFIX_SPINE_SLBC: u8 = 2;
+}
+
 /// Largest key of the nullifier tree.
 pub const NFT_KEY_MAX: [u8; 32] = [0xFF; 32];
 
-/// Instruction opcodes (`80..=89`).
+/// Instruction opcodes (`80..=90`).
 pub mod ix {
     pub const INIT_ZK_SPINE_VAULT: u8 = 80;
     pub const ASSERT_SPINE_TIP: u8 = 81;
@@ -105,6 +128,8 @@ pub mod ix {
     pub const RESPOND_SPINE_HEADER_FOLD: u8 = 83;
     pub const RESPOND_SPINE_NFT_GAP: u8 = 84;
     pub const RESPOND_SPINE_OBJECT_ZK: u8 = 85;
+    /// Answer to [`super::FaultKind::OutboxAppend`]; the evidence-account form of `83`/`84`.
+    pub const RESPOND_SPINE_OUTBOX_APPEND: u8 = 90;
     pub const SLASH_UNANSWERED_SPINE_TIP: u8 = 86;
     pub const FINALIZE_SPINE_TIP: u8 = 87;
     pub const CLAIM_ZK_SPINE_OUTBOX: u8 = 88;
@@ -187,10 +212,15 @@ pub enum SpineError {
 // Hashing
 // =================================================================================================
 
-const RULES_DOMAIN: &[u8] = b"DRGSPV01/RULES/v1";
-const TIP_DOMAIN: &[u8] = b"DRGSPT01/TIP/v1";
+const RULES_DOMAIN: &[u8] = b"DRGSPV02/RULES/v2";
+const TIP_DOMAIN: &[u8] = b"DRGSPT03/TIP/v3";
 const FOLD_DOMAIN: &[u8] = b"DRGSPT01/FOLD/v1";
-const LANE_DOMAIN: &[u8] = b"DRGSPT01/LANE/v1";
+const LANE_DOMAIN: &[u8] = b"DRGSPT03/LANE/v3";
+const ADMIT_LEAF_DOMAIN: &[u8] = b"DRGSPV02/ADMIT/LEAF/v1";
+const ADMIT_NODE_DOMAIN: &[u8] = b"DRGSPV02/ADMIT/NODE/v1";
+const LANE_BIND_DOMAIN: &[u8] = b"DRGSPT03/LANEBIND/v1";
+const PAYOUT_COMMIT_DOMAIN: &[u8] = b"DRGSPV02/PAYCOMMIT/v1";
+const OUTBOX_STATE_DOMAIN: &[u8] = b"DRGSPV02/OUTBOX/STATE/v1";
 const LANE_NODE_DOMAIN: &[u8] = b"DRGSPT01/NODE/v1";
 const NFT_LEAF_DOMAIN: &[u8] = b"DRGSPNFT/LEAF/v1";
 const NFT_NODE_DOMAIN: &[u8] = b"DRGSPNFT/NODE/v1";
@@ -198,9 +228,9 @@ const NFT_STATE_DOMAIN: &[u8] = b"DRGSPNFT/STATE/v1";
 const PAYOUT_SEED_DOMAIN: &[u8] = b"DRGSPV01/PAYOUT/v1";
 const PAYOUT_BINDING_DOMAIN: &[u8] = b"DRGSPV01/PAYBIND/v1";
 
-/// `keccak256(parts[0] || parts[1] || ...)` over at most `256` bytes, `sol_keccak256` on-chain.
+/// `keccak256(parts[0] || parts[1] || ...)` over at most `384` bytes, `sol_keccak256` on-chain.
 fn keccak_cat(parts: &[&[u8]]) -> [u8; 32] {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 384];
     let mut at = 0usize;
     for p in parts {
         buf[at..at + p.len()].copy_from_slice(p);
@@ -236,6 +266,96 @@ fn rd32u(b: &[u8], at: usize) -> u32 {
 }
 
 // =================================================================================================
+// Admitted lane keys, lane statements, payout commitments, outbox states
+// =================================================================================================
+
+/// Leaf of the admitted-key tree for `vk_digest`.
+pub fn admitted_vk_leaf(vk_digest: &[u8; 32]) -> [u8; 32] {
+    keccak_cat(&[ADMIT_LEAF_DOMAIN, vk_digest])
+}
+
+pub fn admitted_vk_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
+    keccak_cat(&[ADMIT_NODE_DOMAIN, l, r])
+}
+
+/// The admitted-key root a leaf at `index` reaches along `path` (leaf to root).
+pub fn admitted_vk_root_from_path(leaf: &[u8; 32], index: u8, path: &[[u8; 32]; ADMITTED_VK_DEPTH]) -> [u8; 32] {
+    let mut cur = *leaf;
+    let mut idx = index as usize;
+    for sib in path {
+        cur = if idx & 1 == 0 { admitted_vk_node(&cur, sib) } else { admitted_vk_node(sib, &cur) };
+        idx >>= 1;
+    }
+    cur
+}
+
+/// The statements root a lane's object proof must carry: the verifier's three-value statement
+/// layout ([`zk_statements_root`]) over `(prev_agent_state, post_agent_state, binding)`, where
+/// `binding = keccak(LANE_BIND_DOMAIN || vault || agent_bushel_id || agent_instance_id ||
+/// payout_lamports || payout_commitment || nullifier)`.
+///
+/// Every value the vault acts on is in it: the agent-state step the lane makes, the lamports it
+/// adds to the outbox and the payout they go to, and the nullifier it inserts, for this vault and
+/// this agent only. An admitted lane circuit publishes exactly this statement, so a proof for one
+/// lane, vault or agent is no answer for another.
+pub fn lane_statements_root(vault: &[u8; 32], rules: &SpineVaultRules, lane: &SpineLane) -> [u8; 32] {
+    zk_statements_root(&lane.prev_agent_state, &lane.post_agent_state, &lane_binding(vault, rules, lane))
+}
+
+/// The third public value of a lane's statement ([`lane_statements_root`]).
+pub fn lane_binding(vault: &[u8; 32], rules: &SpineVaultRules, lane: &SpineLane) -> [u8; 32] {
+    keccak_cat(&[
+        LANE_BIND_DOMAIN,
+        vault,
+        &rules.agent_bushel_id.to_le_bytes(),
+        &rules.agent_instance_id.to_le_bytes(),
+        &lane.payout_lamports.to_le_bytes(),
+        &lane.payout_commitment,
+        &lane.nullifier,
+    ])
+}
+
+/// `keccak(PAYOUT_COMMIT_DOMAIN || vault || recipient || amount || payout_nonce)`: what a paying
+/// lane carries for its payout, independent of the rail. The outbox leaf is derived from the same
+/// four values ([`outbox_leaf_append`]), so the leaf a lane appends pays exactly its lamports.
+pub fn payout_commitment(vault: &[u8; 32], recipient: &[u8; 32], amount_lamports: u64, payout_nonce: &[u8; 32]) -> [u8; 32] {
+    keccak_cat(&[PAYOUT_COMMIT_DOMAIN, vault, recipient, &amount_lamports.to_le_bytes(), payout_nonce])
+}
+
+/// `keccak(OUTBOX_STATE_DOMAIN || outbox_root || count_le8)`: an outbox tree and how many payouts
+/// it holds. Leaves `0..count` are payouts and every later slot is empty.
+pub fn outbox_state_digest(outbox_root: &[u8; 32], count: u64) -> [u8; 32] {
+    keccak_cat(&[OUTBOX_STATE_DOMAIN, outbox_root, &count.to_le_bytes()])
+}
+
+/// Payouts an outbox of `rail` holds, `None` for an unknown rail.
+pub fn outbox_capacity(rail: u8) -> Option<u64> {
+    match rail {
+        outbox_rail::POOL_QUAD => Some(1u64 << (2 * crate::pool_spend::POOL_QUAD_DEPTH)),
+        outbox_rail::PREFIX_SPINE_SLBC => Some(crate::spine_outbox::SPINE_OUTBOX_LEAVES as u64),
+        _ => None,
+    }
+}
+
+/// The `32 B` root of the empty outbox of `rail` (what a `SpineTip` carries as `outbox_root`).
+pub fn empty_outbox_root(rail: u8) -> Option<[u8; 32]> {
+    use crate::spine_outbox::{node_digest, outbox_root32, EMPTY_LEAF, SPINE_OUTBOX_DEPTH};
+    match rail {
+        outbox_rail::POOL_QUAD => {
+            Some(crate::pool_spend::POOL_QUAD_ZERO_HASHES[crate::pool_spend::POOL_QUAD_DEPTH])
+        }
+        outbox_rail::PREFIX_SPINE_SLBC => {
+            let mut cur = EMPTY_LEAF;
+            for _ in 0..SPINE_OUTBOX_DEPTH {
+                cur = node_digest(&cur, &cur);
+            }
+            Some(outbox_root32(&cur))
+        }
+        _ => None,
+    }
+}
+
+// =================================================================================================
 // Rules and vault
 // =================================================================================================
 
@@ -255,23 +375,48 @@ pub struct SpineVaultRules {
     pub challenger_bond_lamports: u64,
     /// The tip root of height `0`.
     pub genesis_tip_root: [u8; 32],
+    /// Root of the binary `keccak256` Merkle tree (depth [`ADMITTED_VK_DEPTH`], leaves
+    /// [`admitted_vk_leaf`]) of the verifier key digests a lane's object proof may be under. The
+    /// verifier's key registration is permissionless, so a key is only meaningful here: a lane
+    /// under any other key has no answer to [`FaultKind::ObjectLaneProof`].
+    pub admitted_lane_vk_root: [u8; 32],
+    /// The agent state the spine starts from; every lane's statement names the state it moves
+    /// from and to ([`lane_statements_root`]), chained from here.
+    pub genesis_agent_state_root: [u8; 32],
+    /// The vault's [`outbox_rail`]: which outbox tree its payouts are appended to and claimed from.
+    pub outbox_rail: u8,
 }
 
 impl SpineVaultRules {
-    pub const LEN: usize = 32 + 8 + 8 + 32 + 32 + 8 + 8 + 8 + 32;
+    pub const LEN: usize = 32 + 8 + 8 + 32 + 32 + 8 + 8 + 8 + 32 + 32 + 32 + 1;
 
     pub fn validate(&self) -> Result<(), SpineError> {
         if is_zero(&self.spine_id)
             || is_zero(&self.verifier_program)
             || is_zero(&self.outbox_vk_digest)
             || is_zero(&self.genesis_tip_root)
+            || is_zero(&self.admitted_lane_vk_root)
+            || is_zero(&self.genesis_agent_state_root)
+            || !matches!(self.outbox_rail, outbox_rail::POOL_QUAD | outbox_rail::PREFIX_SPINE_SLBC)
             || self.challenge_window_slots < MIN_SPINE_WINDOW_SLOTS
-            || self.asserter_bond_lamports < crate::protocol::BPS_DENOM / SPINE_FINDER_BPS
-            || self.challenger_bond_lamports == 0
+            || self.asserter_bond_lamports < MIN_ASSERTER_BOND_LAMPORTS
+            || self.challenger_bond_lamports < MIN_CHALLENGER_RESPONSE_BOND
         {
             return Err(SpineError::InvalidAccount);
         }
         Ok(())
+    }
+
+    /// The bond a tip moving `payouts_total` escrows: the larger of the base bond and the value
+    /// at risk.
+    pub fn tip_bond(&self, payouts_total: u64) -> u64 {
+        self.asserter_bond_lamports.max(payouts_total)
+    }
+
+    /// Whether `vk_digest` is a leaf of [`Self::admitted_lane_vk_root`] at `index` along `path`.
+    pub fn admits_lane_vk(&self, vk_digest: &[u8; 32], index: u8, path: &[[u8; 32]; ADMITTED_VK_DEPTH]) -> bool {
+        !is_zero(vk_digest)
+            && ct_eq(&admitted_vk_root_from_path(&admitted_vk_leaf(vk_digest), index, path), &self.admitted_lane_vk_root)
     }
 
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
@@ -285,6 +430,9 @@ impl SpineVaultRules {
         o[120..128].copy_from_slice(&self.asserter_bond_lamports.to_le_bytes());
         o[128..136].copy_from_slice(&self.challenger_bond_lamports.to_le_bytes());
         o[136..168].copy_from_slice(&self.genesis_tip_root);
+        o[168..200].copy_from_slice(&self.admitted_lane_vk_root);
+        o[200..232].copy_from_slice(&self.genesis_agent_state_root);
+        o[232] = self.outbox_rail;
         o
     }
 
@@ -302,6 +450,9 @@ impl SpineVaultRules {
             asserter_bond_lamports: rd64(b, 120),
             challenger_bond_lamports: rd64(b, 128),
             genesis_tip_root: rd32(b, 136),
+            admitted_lane_vk_root: rd32(b, 168),
+            genesis_agent_state_root: rd32(b, 200),
+            outbox_rail: b[232],
         })
     }
 
@@ -349,6 +500,10 @@ pub struct ZkSpineVault {
     pub finalized_outbox_root: [u8; 32],
     /// The nullifier-tree state ([`nft_state_digest`]) after the finalized block.
     pub finalized_nft_root: [u8; 32],
+    /// The agent state after the finalized block (the rules' genesis state at height `0`).
+    pub finalized_agent_state_root: [u8; 32],
+    /// Payouts in the finalized outbox (`finalized_outbox_root` holds leaves `0..count`).
+    pub finalized_outbox_count: u64,
     /// The last [`SPINE_OUTBOX_RING`] finalized outbox roots, newest at
     /// `finalized_height % SPINE_OUTBOX_RING`.
     pub outbox_ring: [[u8; 32]; SPINE_OUTBOX_RING],
@@ -365,16 +520,19 @@ pub struct ZkSpineVault {
 
 impl ZkSpineVault {
     pub const LEN: usize =
-        8 + SpineVaultRules::LEN + 8 + 32 * 3 + 32 * SPINE_OUTBOX_RING + 8 * 5 + 1;
+        8 + SpineVaultRules::LEN + 8 + 32 * 4 + 8 + 32 * SPINE_OUTBOX_RING + 8 * 5 + 1;
 
-    /// A fresh vault at height `0`.
-    pub fn genesis(rules: SpineVaultRules, bump: u8) -> Self {
-        Self {
+    /// A fresh vault at height `0`: the genesis tip and agent state, the empty outbox of its
+    /// rail, the genesis nullifier tree. `None` for an unknown rail.
+    pub fn genesis(rules: SpineVaultRules, bump: u8) -> Option<Self> {
+        Some(Self {
             rules,
             finalized_height: 0,
             finalized_tip_root: rules.genesis_tip_root,
-            finalized_outbox_root: [0u8; 32],
+            finalized_outbox_root: empty_outbox_root(rules.outbox_rail)?,
             finalized_nft_root: nft_genesis_state(),
+            finalized_agent_state_root: rules.genesis_agent_state_root,
+            finalized_outbox_count: 0,
             outbox_ring: [[0u8; 32]; SPINE_OUTBOX_RING],
             next_tip_seq: 1,
             pending_tip_seq: 0,
@@ -382,7 +540,12 @@ impl ZkSpineVault {
             total_paid_out: 0,
             total_slashed_in: 0,
             bump,
-        }
+        })
+    }
+
+    /// The outbox state ([`outbox_state_digest`]) after the finalized block.
+    pub fn finalized_outbox_state(&self) -> [u8; 32] {
+        outbox_state_digest(&self.finalized_outbox_root, self.finalized_outbox_count)
     }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
@@ -393,10 +556,17 @@ impl ZkSpineVault {
         at += SpineVaultRules::LEN;
         d[at..at + 8].copy_from_slice(&self.finalized_height.to_le_bytes());
         at += 8;
-        for r in [&self.finalized_tip_root, &self.finalized_outbox_root, &self.finalized_nft_root] {
+        for r in [
+            &self.finalized_tip_root,
+            &self.finalized_outbox_root,
+            &self.finalized_nft_root,
+            &self.finalized_agent_state_root,
+        ] {
             d[at..at + 32].copy_from_slice(r);
             at += 32;
         }
+        d[at..at + 8].copy_from_slice(&self.finalized_outbox_count.to_le_bytes());
+        at += 8;
         for r in &self.outbox_ring {
             d[at..at + 32].copy_from_slice(r);
             at += 32;
@@ -426,7 +596,9 @@ impl ZkSpineVault {
         let finalized_tip_root = rd32(src, at);
         let finalized_outbox_root = rd32(src, at + 32);
         let finalized_nft_root = rd32(src, at + 64);
-        at += 96;
+        let finalized_agent_state_root = rd32(src, at + 96);
+        let finalized_outbox_count = rd64(src, at + 128);
+        at += 136;
         let mut outbox_ring = [[0u8; 32]; SPINE_OUTBOX_RING];
         for r in outbox_ring.iter_mut() {
             *r = rd32(src, at);
@@ -439,6 +611,8 @@ impl ZkSpineVault {
             finalized_tip_root,
             finalized_outbox_root,
             finalized_nft_root,
+            finalized_agent_state_root,
+            finalized_outbox_count,
             outbox_ring,
             next_tip_seq: v(0),
             pending_tip_seq: v(1),
@@ -454,14 +628,31 @@ impl ZkSpineVault {
         !is_zero(root) && self.outbox_ring.iter().any(|r| ct_eq(r, root))
     }
 
-    /// Admit a tip at the next height: no tip is pending, and the vault's spendable lamports
-    /// cover its payouts on top of the liability already finalized.
+    /// Admit a tip at the next height: no tip is pending, it continues the finalized tip and
+    /// agent state and moves the agent state, its outbox holds no fewer payouts than the
+    /// finalized one and no more than the rail's tree, and the vault's spendable lamports cover
+    /// its payouts on top of the liability already finalized.
+    ///
+    /// A tip must move the agent state, so it carries at least one keyed lane, and that lane's
+    /// answer to fault 3 is a proof under an admitted key of the agent's own step: the agent
+    /// authenticates every tip. Without this, anyone could hold the single pending slot forever
+    /// with empty tips that finalize unslashed and return their bond.
+    ///
+    /// Everything else a tip claims (that its lanes chain the agent state, that each lane's proof
+    /// is under an admitted key for the lane's own statement, that its outbox is the finalized one
+    /// with exactly its lanes' payouts appended) is checked by the faults it can be challenged on.
     pub fn admit_tip(&self, fields: &SpineTipFields, spendable: u64) -> Result<(), SpineError> {
         let next = self.finalized_height.checked_add(1).ok_or(SpineError::Overflow)?;
+        let capacity = outbox_capacity(self.rules.outbox_rail).ok_or(SpineError::InvalidAccount)?;
         if self.pending_tip_seq != 0
             || fields.height != next
             || !ct_eq(&fields.prev_tip_root, &self.finalized_tip_root)
+            || !ct_eq(&fields.prev_agent_state_root, &self.finalized_agent_state_root)
             || is_zero(&fields.outbox_root)
+            || is_zero(&fields.agent_state_root)
+            || ct_eq(&fields.agent_state_root, &fields.prev_agent_state_root)
+            || fields.outbox_count < self.finalized_outbox_count
+            || fields.outbox_count > capacity
         {
             return Err(SpineError::InvalidTip);
         }
@@ -484,6 +675,8 @@ impl ZkSpineVault {
         self.finalized_tip_root = tip.fields.tip_root;
         self.finalized_outbox_root = tip.fields.outbox_root;
         self.finalized_nft_root = tip.fields.nft_root;
+        self.finalized_agent_state_root = tip.fields.agent_state_root;
+        self.finalized_outbox_count = tip.fields.outbox_count;
         self.outbox_ring[(tip.height % SPINE_OUTBOX_RING as u64) as usize] = tip.fields.outbox_root;
         self.outbox_liability = self
             .outbox_liability
@@ -517,11 +710,17 @@ pub struct SpineTipFields {
     pub nft_root: [u8; 32],
     pub receipts_commitment: [u8; 32],
     pub lane_vk_commitment: [u8; 32],
+    /// The vault's finalized agent state, which lane `0` moves from.
+    pub prev_agent_state_root: [u8; 32],
+    /// The agent state after the block: the seal's.
+    pub agent_state_root: [u8; 32],
     pub payouts_total: u64,
+    /// Payouts `outbox_root` holds: the finalized count plus one per paying lane.
+    pub outbox_count: u64,
 }
 
 impl SpineTipFields {
-    pub const LEN: usize = 8 + 32 * 6 + 8;
+    pub const LEN: usize = 8 + 32 * 8 + 8 + 8;
 
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut o = [0u8; Self::LEN];
@@ -533,13 +732,16 @@ impl SpineTipFields {
             &self.nft_root,
             &self.receipts_commitment,
             &self.lane_vk_commitment,
+            &self.prev_agent_state_root,
+            &self.agent_state_root,
         ]
         .into_iter()
         .enumerate()
         {
             o[8 + 32 * k..40 + 32 * k].copy_from_slice(r);
         }
-        o[200..208].copy_from_slice(&self.payouts_total.to_le_bytes());
+        o[264..272].copy_from_slice(&self.payouts_total.to_le_bytes());
+        o[272..280].copy_from_slice(&self.outbox_count.to_le_bytes());
         o
     }
 
@@ -555,7 +757,10 @@ impl SpineTipFields {
             nft_root: rd32(b, 104),
             receipts_commitment: rd32(b, 136),
             lane_vk_commitment: rd32(b, 168),
-            payouts_total: rd64(b, 200),
+            prev_agent_state_root: rd32(b, 200),
+            agent_state_root: rd32(b, 232),
+            payouts_total: rd64(b, 264),
+            outbox_count: rd64(b, 272),
         })
     }
 
@@ -563,39 +768,30 @@ impl SpineTipFields {
     pub fn root_matches(&self) -> bool {
         ct_eq(
             &self.tip_root,
-            &spine_tip_root(
-                &self.prev_tip_root,
-                self.height,
-                &self.receipts_commitment,
-                &self.lane_vk_commitment,
-                &self.outbox_root,
-                &self.nft_root,
-                self.payouts_total,
-            ),
+            &spine_tip_root(self),
         )
+    }
+
+    /// The outbox state ([`outbox_state_digest`]) the seal must end on.
+    pub fn outbox_state(&self) -> [u8; 32] {
+        outbox_state_digest(&self.outbox_root, self.outbox_count)
     }
 }
 
-/// `keccak(TIP_DOMAIN || prev_tip_root || height || receipts_commitment || lane_vk_commitment ||
-/// outbox_root || nft_root || payouts_total)`.
-pub fn spine_tip_root(
-    prev_tip_root: &[u8; 32],
-    height: u64,
-    receipts_commitment: &[u8; 32],
-    lane_vk_commitment: &[u8; 32],
-    outbox_root: &[u8; 32],
-    nft_root: &[u8; 32],
-    payouts_total: u64,
-) -> [u8; 32] {
+/// `keccak(TIP_DOMAIN || height || every field but tip_root, in encoding order)`.
+pub fn spine_tip_root(f: &SpineTipFields) -> [u8; 32] {
     keccak_cat(&[
         TIP_DOMAIN,
-        prev_tip_root,
-        &height.to_le_bytes(),
-        receipts_commitment,
-        lane_vk_commitment,
-        outbox_root,
-        nft_root,
-        &payouts_total.to_le_bytes(),
+        &f.prev_tip_root,
+        &f.height.to_le_bytes(),
+        &f.receipts_commitment,
+        &f.lane_vk_commitment,
+        &f.outbox_root,
+        &f.nft_root,
+        &f.prev_agent_state_root,
+        &f.agent_state_root,
+        &f.payouts_total.to_le_bytes(),
+        &f.outbox_count.to_le_bytes(),
     ])
 }
 
@@ -722,18 +918,24 @@ pub fn spine_slash_split(bond: u64) -> (u64, u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultKind {
     /// The lanes do not reproduce `receipts_commitment`, `lane_vk_commitment` and
-    /// `payouts_total`, or break the filler or seal rules.
+    /// `payouts_total`, do not chain the agent state from `prev_agent_state_root`, or break the
+    /// filler or seal rules.
     ReceiptHeaderFold,
     /// Step `step_idx` (`0..64`) of the nullifier chain is not a sorted-gap insertion.
     NullifierGapInsertion { step_idx: u8 },
-    /// Lane `lane_idx` (`0..63`) has no verified object proof.
+    /// Lane `lane_idx` (`0..63`) has no verified object proof under an admitted key for its
+    /// own statement ([`lane_statements_root`]).
     ObjectLaneProof { lane_idx: u8 },
+    /// Step `step_idx` (`0..64`) of the outbox chain is not the append of lane `step_idx`'s
+    /// payout to the previous lane's outbox (or, for a lane that pays nothing, a no-op).
+    OutboxAppend { step_idx: u8 },
 }
 
 impl FaultKind {
     pub const HEADER_FOLD: u8 = 1;
     pub const NFT_GAP: u8 = 2;
     pub const OBJECT_LANE: u8 = 3;
+    pub const OUTBOX_APPEND: u8 = 4;
 
     /// `(kind, index)`, the challenge account's last seed.
     pub fn code(&self) -> [u8; 2] {
@@ -741,6 +943,7 @@ impl FaultKind {
             Self::ReceiptHeaderFold => [Self::HEADER_FOLD, 0],
             Self::NullifierGapInsertion { step_idx } => [Self::NFT_GAP, step_idx],
             Self::ObjectLaneProof { lane_idx } => [Self::OBJECT_LANE, lane_idx],
+            Self::OutboxAppend { step_idx } => [Self::OUTBOX_APPEND, step_idx],
         }
     }
 
@@ -753,6 +956,7 @@ impl FaultKind {
             [Self::OBJECT_LANE, i] if (i as usize) < SPINE_SEAL_LANE => {
                 Some(Self::ObjectLaneProof { lane_idx: i })
             }
+            [Self::OUTBOX_APPEND, i] if (i as usize) < SPINE_LANES => Some(Self::OutboxAppend { step_idx: i }),
             _ => None,
         }
     }
@@ -814,32 +1018,56 @@ pub fn encode_challenge(fault: FaultKind) -> [u8; 3] {
 // =================================================================================================
 
 /// One lane of a block.
+///
+/// Three chains run through the lanes, each from the vault's finalized value to the seal's: the
+/// agent state (`prev_agent_state` to `post_agent_state`, checked by fault 1), the nullifier tree
+/// (`post_nft_state`, fault 2) and the outbox (`post_outbox_state`, fault 4). A keyed lane's
+/// object proof (fault 3) is for [`lane_statements_root`] of the lane itself, so the agent step,
+/// the payout and its commitment, and the nullifier are what the agent's admitted circuit proved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpineLane {
     /// Verifying-key digest of the lane's object proof; zero for a filler and for the seal.
     pub vk_digest: [u8; 32],
-    /// Statements root of the object proof; zero for a filler, the outbox root for the seal.
-    pub statements_root: [u8; 32],
     /// Nullifier the lane inserts, zero for none.
     pub nullifier: [u8; 32],
     /// Nullifier-tree state after this lane; the seal's is the block's `nft_root`.
     pub post_nft_state: [u8; 32],
+    /// Agent state before this lane: the previous lane's `post_agent_state` (the tip's
+    /// `prev_agent_state_root` for lane `0`).
+    pub prev_agent_state: [u8; 32],
+    /// Agent state after this lane; equal to `prev_agent_state` for a filler and the seal, and
+    /// the seal's is the tip's `agent_state_root`.
+    pub post_agent_state: [u8; 32],
+    /// [`payout_commitment`] of the lane's payout; zero exactly when `payout_lamports` is zero.
+    pub payout_commitment: [u8; 32],
+    /// Outbox state ([`outbox_state_digest`]) after this lane; the seal's is the tip's.
+    pub post_outbox_state: [u8; 32],
     /// Lamports the lane adds to the outbox; zero for a filler and for the seal.
     pub payout_lamports: u64,
 }
 
 impl SpineLane {
-    pub const LEN: usize = 32 * 4 + 8;
+    pub const LEN: usize = 32 * 7 + 8;
     /// A lane and its Merkle path.
     pub const OPENING_LEN: usize = Self::LEN + 32 * SPINE_LANE_DEPTH;
 
     pub fn to_bytes(&self) -> [u8; Self::LEN] {
         let mut o = [0u8; Self::LEN];
-        o[0..32].copy_from_slice(&self.vk_digest);
-        o[32..64].copy_from_slice(&self.statements_root);
-        o[64..96].copy_from_slice(&self.nullifier);
-        o[96..128].copy_from_slice(&self.post_nft_state);
-        o[128..136].copy_from_slice(&self.payout_lamports.to_le_bytes());
+        for (k, r) in [
+            &self.vk_digest,
+            &self.nullifier,
+            &self.post_nft_state,
+            &self.prev_agent_state,
+            &self.post_agent_state,
+            &self.payout_commitment,
+            &self.post_outbox_state,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            o[32 * k..32 * (k + 1)].copy_from_slice(r);
+        }
+        o[224..232].copy_from_slice(&self.payout_lamports.to_le_bytes());
         o
     }
 
@@ -849,10 +1077,13 @@ impl SpineLane {
         }
         Some(Self {
             vk_digest: rd32(b, 0),
-            statements_root: rd32(b, 32),
-            nullifier: rd32(b, 64),
-            post_nft_state: rd32(b, 96),
-            payout_lamports: rd64(b, 128),
+            nullifier: rd32(b, 32),
+            post_nft_state: rd32(b, 64),
+            prev_agent_state: rd32(b, 96),
+            post_agent_state: rd32(b, 128),
+            payout_commitment: rd32(b, 160),
+            post_outbox_state: rd32(b, 192),
+            payout_lamports: rd64(b, 224),
         })
     }
 
@@ -861,17 +1092,29 @@ impl SpineLane {
         keccak_cat(&[LANE_DOMAIN, &[lane_idx], &self.to_bytes()])
     }
 
-    /// The filler rule for an object lane: no key means no statement and no payout.
-    pub fn filler_ok(&self) -> bool {
-        !is_zero(&self.vk_digest) || (is_zero(&self.statements_root) && self.payout_lamports == 0)
+    /// A payout and its commitment come together: both zero or both set.
+    fn payout_shape_ok(&self) -> bool {
+        (self.payout_lamports == 0) == is_zero(&self.payout_commitment)
     }
 
-    /// The seal rule: no key, no payout, it names the outbox and carries the block's tree state.
-    pub fn seal_ok(&self, outbox_root: &[u8; 32], nft_root: &[u8; 32]) -> bool {
+    /// The object-lane rule: a lane without a key (a filler) pays nothing and leaves the agent
+    /// state alone; a lane with a key has a payout exactly when it has a commitment.
+    pub fn filler_ok(&self) -> bool {
+        self.payout_shape_ok()
+            && (!is_zero(&self.vk_digest)
+                || (self.payout_lamports == 0 && ct_eq(&self.prev_agent_state, &self.post_agent_state)))
+    }
+
+    /// The seal rule: no key, no payout, no agent step, and it ends all three chains where the
+    /// tip says they end.
+    pub fn seal_ok(&self, tip: &SpineTipFields) -> bool {
         is_zero(&self.vk_digest)
             && self.payout_lamports == 0
-            && ct_eq(&self.statements_root, outbox_root)
-            && ct_eq(&self.post_nft_state, nft_root)
+            && is_zero(&self.payout_commitment)
+            && ct_eq(&self.prev_agent_state, &self.post_agent_state)
+            && ct_eq(&self.post_agent_state, &tip.agent_state_root)
+            && ct_eq(&self.post_nft_state, &tip.nft_root)
+            && ct_eq(&self.post_outbox_state, &tip.outbox_state())
     }
 }
 
@@ -924,11 +1167,50 @@ impl LaneOpening {
     }
 }
 
-/// `RESPOND_SPINE_OBJECT_ZK` body: the lane's opening.
-pub fn encode_respond_object(opening: &LaneOpening) -> [u8; 1 + SpineLane::OPENING_LEN] {
-    let mut o = [0u8; 1 + SpineLane::OPENING_LEN];
+/// The answer to [`FaultKind::ObjectLaneProof`]: the lane's opening and, for a keyed lane, the
+/// path of its key in the vault's admitted-key tree (ignored for a filler).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectLaneAnswer {
+    pub opening: LaneOpening,
+    pub admit_index: u8,
+    pub admit_path: [[u8; 32]; ADMITTED_VK_DEPTH],
+}
+
+impl ObjectLaneAnswer {
+    pub const LEN: usize = SpineLane::OPENING_LEN + 1 + 32 * ADMITTED_VK_DEPTH;
+
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut o = [0u8; Self::LEN];
+        o[..SpineLane::OPENING_LEN].copy_from_slice(&self.opening.to_bytes());
+        o[SpineLane::OPENING_LEN] = self.admit_index;
+        for (k, s) in self.admit_path.iter().enumerate() {
+            let at = SpineLane::OPENING_LEN + 1 + 32 * k;
+            o[at..at + 32].copy_from_slice(s);
+        }
+        o
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN {
+            return None;
+        }
+        let mut admit_path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        for (k, s) in admit_path.iter_mut().enumerate() {
+            *s = rd32(b, SpineLane::OPENING_LEN + 1 + 32 * k);
+        }
+        Some(Self {
+            opening: LaneOpening::from_bytes(&b[..SpineLane::OPENING_LEN])?,
+            admit_index: b[SpineLane::OPENING_LEN],
+            admit_path,
+        })
+    }
+}
+
+/// `RESPOND_SPINE_OBJECT_ZK` body: the [`ObjectLaneAnswer`].
+pub fn encode_respond_object(answer: &ObjectLaneAnswer) -> [u8; 1 + ObjectLaneAnswer::LEN] {
+    let mut o = [0u8; 1 + ObjectLaneAnswer::LEN];
     o[0] = ix::RESPOND_SPINE_OBJECT_ZK;
-    o[1..].copy_from_slice(&opening.to_bytes());
+    o[1..].copy_from_slice(&answer.to_bytes());
     o
 }
 
@@ -991,24 +1273,23 @@ pub fn lane_commitments(
 pub const HEADER_FOLD_EVIDENCE_LEN: usize = SPINE_LANES * SpineLane::LEN;
 
 /// Fault 1: `evidence` (the lanes in order) reproduces both lane commitments of `tip`, its
-/// lanes obey the filler and seal rules, and their payouts sum to `payouts_total`.
+/// lanes obey the filler and seal rules, chain the agent state from `prev_agent_state_root`, and
+/// their payouts sum to `payouts_total`.
 pub fn verify_header_fold(tip: &SpineTipFields, evidence: &[u8]) -> Result<(), SpineError> {
     if evidence.len() != HEADER_FOLD_EVIDENCE_LEN {
         return Err(SpineError::InvalidResponse);
     }
     let mut acc = LaneAccumulator::new(&tip.prev_tip_root);
     let mut total = 0u64;
+    let mut agent = tip.prev_agent_state_root;
     for i in 0..SPINE_LANES {
         let lane = SpineLane::from_bytes(&evidence[i * SpineLane::LEN..(i + 1) * SpineLane::LEN])
             .ok_or(SpineError::InvalidResponse)?;
-        let ok = if i == SPINE_SEAL_LANE {
-            lane.seal_ok(&tip.outbox_root, &tip.nft_root)
-        } else {
-            lane.filler_ok()
-        };
-        if !ok {
+        let ok = if i == SPINE_SEAL_LANE { lane.seal_ok(tip) } else { lane.filler_ok() };
+        if !ok || !ct_eq(&lane.prev_agent_state, &agent) {
             return Err(SpineError::InvalidResponse);
         }
+        agent = lane.post_agent_state;
         total = total.checked_add(lane.payout_lamports).ok_or(SpineError::InvalidResponse)?;
         acc.push(&lane.leaf(i as u8)).ok_or(SpineError::InvalidResponse)?;
     }
@@ -1022,23 +1303,216 @@ pub fn verify_header_fold(tip: &SpineTipFields, evidence: &[u8]) -> Result<(), S
     Ok(())
 }
 
-/// Fault 3 without a proof: lane `lane_idx` opens under the tip and is a filler. A lane with a
-/// key returns its `(vk_digest, statements_root)`, which a verified receipt must then match.
+/// Fault 3 without a proof: lane `lane_idx` opens under the tip and is a filler, or its key is
+/// admitted by the vault's rules. A lane with a key returns `(vk_digest, statements_root)` with
+/// the statement derived from the lane itself ([`lane_statements_root`]), which a verified
+/// receipt must then match. A key the asserter registered for itself is not admitted, and a
+/// proof of any statement but the lane's (another payout, agent step, vault or agent) does not
+/// match, so a fabricated lane has no answer.
 pub fn object_lane_obligation(
+    vault: &[u8; 32],
+    rules: &SpineVaultRules,
     tip: &SpineTipFields,
     lane_idx: u8,
-    opening: &LaneOpening,
+    answer: &ObjectLaneAnswer,
 ) -> Result<Option<([u8; 32], [u8; 32])>, SpineError> {
+    let lane = &answer.opening.lane;
     if lane_idx as usize >= SPINE_SEAL_LANE
-        || !opening.opens(lane_idx, &tip.lane_vk_commitment)
-        || !opening.lane.filler_ok()
+        || !answer.opening.opens(lane_idx, &tip.lane_vk_commitment)
+        || !lane.filler_ok()
     {
         return Err(SpineError::InvalidResponse);
     }
-    if is_zero(&opening.lane.vk_digest) {
+    if is_zero(&lane.vk_digest) {
         return Ok(None);
     }
-    Ok(Some((opening.lane.vk_digest, opening.lane.statements_root)))
+    if !rules.admits_lane_vk(&lane.vk_digest, answer.admit_index, &answer.admit_path) {
+        return Err(SpineError::InvalidResponse);
+    }
+    Ok(Some((lane.vk_digest, lane_statements_root(vault, rules, lane))))
+}
+
+// =================================================================================================
+// Outbox chain
+// =================================================================================================
+
+/// Fault 4 evidence for a lane that pays nothing: lane `step_idx`'s opening, then lane
+/// `step_idx - 1`'s (zeros for step `0`).
+pub const OUTBOX_APPEND_EVIDENCE_NOOP_LEN: usize = 2 * SpineLane::OPENING_LEN;
+/// The payout fields of a paying lane's fault 4 evidence: `recipient || payout_nonce`.
+pub const OUTBOX_PAYOUT_FIELDS_LEN: usize = 64;
+/// Fault 4 append witness on [`outbox_rail::POOL_QUAD`]: `pre_root || pre_count_le8 ||` the three
+/// siblings of each of the `POOL_QUAD_DEPTH` levels of slot `pre_count`, leaf to root.
+pub const POOL_APPEND_WITNESS_LEN: usize = 32 + 8 + crate::pool_spend::POOL_QUAD_DEPTH * 3 * 32;
+/// Fault 4 append witness on [`outbox_rail::PREFIX_SPINE_SLBC`]: `pre_root50 || pre_count_le8 ||`
+/// the `SPINE_OUTBOX_DEPTH` sibling digests of slot `pre_count`, leaf to root.
+pub const SLBC_APPEND_WITNESS_LEN: usize =
+    50 + 8 + crate::spine_outbox::SPINE_OUTBOX_DEPTH * 50;
+
+/// Fault 4 evidence length for a paying lane on `rail`.
+pub fn outbox_append_evidence_len(rail: u8) -> Option<usize> {
+    let w = match rail {
+        outbox_rail::POOL_QUAD => POOL_APPEND_WITNESS_LEN,
+        outbox_rail::PREFIX_SPINE_SLBC => SLBC_APPEND_WITNESS_LEN,
+        _ => return None,
+    };
+    Some(OUTBOX_APPEND_EVIDENCE_NOOP_LEN + OUTBOX_PAYOUT_FIELDS_LEN + w)
+}
+
+/// The pool-rail outbox leaf of a payout ([`OutboxPayoutClaim::note`]'s leaf).
+pub fn pool_rail_leaf(vault: &[u8; 32], recipient: &[u8; 32], amount: u64, payout_nonce: &[u8; 32]) -> [u8; 32] {
+    OutboxPayoutClaim { vault: *vault, outbox_root: [0u8; 32], recipient: *recipient, amount_lamports: amount, payout_nonce: *payout_nonce }
+        .note()
+        .leaf
+}
+
+/// The quad-tree root a leaf at `index` reaches along `siblings` (three per level, in child
+/// order), the position at each level taken from `index` itself.
+fn pool_climb(leaf: &[u8; 32], index: u64, siblings: &[u8]) -> [u8; 32] {
+    use crate::pool_spend::{quad_node_hash, QuadStep};
+    let mut cur = *leaf;
+    let mut idx = index;
+    for level in siblings.chunks_exact(96) {
+        let step = QuadStep {
+            position: (idx & 3) as u8,
+            siblings: [rd32(level, 0), rd32(level, 32), rd32(level, 64)],
+        };
+        cur = quad_node_hash(&step.children(&cur));
+        idx >>= 2;
+    }
+    cur
+}
+
+/// The binary prefix-spine root a `50 B` leaf at `index` reaches along `siblings`.
+fn slbc_climb(leaf: &[u8; 50], index: u64, siblings: &[u8]) -> [u8; 50] {
+    use crate::spine_outbox::node_digest;
+    let mut cur = *leaf;
+    let mut idx = index;
+    for sib in siblings.chunks_exact(50) {
+        let sib: &[u8; 50] = sib.try_into().expect("50");
+        cur = if idx & 1 == 0 { node_digest(&cur, sib) } else { node_digest(sib, &cur) };
+        idx >>= 1;
+    }
+    cur
+}
+
+/// The outbox state after appending a payout of `amount` to `(recipient, payout_nonce)` to the
+/// outbox in `pre_state`, if `witness` shows slot `pre_count` of that outbox empty. Leaves
+/// `0..pre_count` keep their values (only the path of slot `pre_count` changes) and slots after
+/// it stay empty, so the outbox only ever grows by appends.
+pub fn outbox_leaf_append(
+    rail: u8,
+    vault: &[u8; 32],
+    recipient: &[u8; 32],
+    amount: u64,
+    payout_nonce: &[u8; 32],
+    pre_state: &[u8; 32],
+    witness: &[u8],
+) -> Option<[u8; 32]> {
+    use crate::spine_outbox::{outbox_root32, payout_leaf, EMPTY_LEAF};
+    let capacity = outbox_capacity(rail)?;
+    match rail {
+        outbox_rail::POOL_QUAD => {
+            if witness.len() != POOL_APPEND_WITNESS_LEN {
+                return None;
+            }
+            let (pre_root, pre_count, sibs) = (rd32(witness, 0), rd64(witness, 32), &witness[40..]);
+            if pre_count >= capacity
+                || !ct_eq(&outbox_state_digest(&pre_root, pre_count), pre_state)
+                || !ct_eq(&pool_climb(&crate::pool_spend::POOL_QUAD_ZERO_HASHES[0], pre_count, sibs), &pre_root)
+            {
+                return None;
+            }
+            let leaf = pool_rail_leaf(vault, recipient, amount, payout_nonce);
+            Some(outbox_state_digest(&pool_climb(&leaf, pre_count, sibs), pre_count + 1))
+        }
+        outbox_rail::PREFIX_SPINE_SLBC => {
+            if witness.len() != SLBC_APPEND_WITNESS_LEN {
+                return None;
+            }
+            let pre_root: [u8; 50] = witness[..50].try_into().ok()?;
+            let (pre_count, sibs) = (rd64(witness, 50), &witness[58..]);
+            if pre_count >= capacity
+                || !ct_eq(&outbox_state_digest(&outbox_root32(&pre_root), pre_count), pre_state)
+                || slbc_climb(&EMPTY_LEAF, pre_count, sibs) != pre_root
+            {
+                return None;
+            }
+            let leaf = payout_leaf(vault, recipient, amount, payout_nonce);
+            Some(outbox_state_digest(&outbox_root32(&slbc_climb(&leaf, pre_count, sibs)), pre_count + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Fault 4: step `step_idx` of `tip`'s outbox chain, from the previous lane's outbox state (the
+/// vault's finalized one for step `0`). A lane that pays nothing leaves the state unchanged. A
+/// paying lane names the payout its commitment opens to, and its state is the previous one with
+/// exactly that payout (vault, recipient, the lane's own `payout_lamports`, nonce) appended.
+/// The seal's state is the tip's.
+///
+/// With fault 1 (payouts sum to `payouts_total`, the seal ends on the tip's outbox) this makes
+/// the tip's outbox the finalized one plus exactly the block's payouts, so `payouts_total` is
+/// claimable in full and only by the payouts' recipients.
+pub fn verify_outbox_append_step(
+    vault: &[u8; 32],
+    rules: &SpineVaultRules,
+    tip: &SpineTipFields,
+    finalized_outbox_state: &[u8; 32],
+    step_idx: u8,
+    evidence: &[u8],
+) -> Result<(), SpineError> {
+    let bad = SpineError::InvalidResponse;
+    if step_idx as usize >= SPINE_LANES || evidence.len() < OUTBOX_APPEND_EVIDENCE_NOOP_LEN {
+        return Err(bad);
+    }
+    let cur = LaneOpening::from_bytes(&evidence[..SpineLane::OPENING_LEN]).ok_or(bad)?;
+    if !cur.opens(step_idx, &tip.lane_vk_commitment) || !cur.lane.payout_shape_ok() {
+        return Err(bad);
+    }
+    let pre_state = if step_idx == 0 {
+        *finalized_outbox_state
+    } else {
+        let prev = LaneOpening::from_bytes(&evidence[SpineLane::OPENING_LEN..OUTBOX_APPEND_EVIDENCE_NOOP_LEN])
+            .ok_or(bad)?;
+        if !prev.opens(step_idx - 1, &tip.lane_vk_commitment) {
+            return Err(bad);
+        }
+        prev.lane.post_outbox_state
+    };
+    if step_idx as usize == SPINE_SEAL_LANE && !ct_eq(&cur.lane.post_outbox_state, &tip.outbox_state()) {
+        return Err(bad);
+    }
+    let post = if cur.lane.payout_lamports == 0 {
+        if evidence.len() != OUTBOX_APPEND_EVIDENCE_NOOP_LEN {
+            return Err(bad);
+        }
+        pre_state
+    } else {
+        if Some(evidence.len()) != outbox_append_evidence_len(rules.outbox_rail) {
+            return Err(bad);
+        }
+        let at = OUTBOX_APPEND_EVIDENCE_NOOP_LEN;
+        let (recipient, nonce) = (rd32(evidence, at), rd32(evidence, at + 32));
+        let amount = cur.lane.payout_lamports;
+        if !ct_eq(&payout_commitment(vault, &recipient, amount, &nonce), &cur.lane.payout_commitment) {
+            return Err(bad);
+        }
+        outbox_leaf_append(
+            rules.outbox_rail,
+            vault,
+            &recipient,
+            amount,
+            &nonce,
+            &pre_state,
+            &evidence[at + OUTBOX_PAYOUT_FIELDS_LEN..],
+        )
+        .ok_or(bad)?
+    };
+    if !ct_eq(&post, &cur.lane.post_outbox_state) {
+        return Err(bad);
+    }
+    Ok(())
 }
 
 // =================================================================================================
@@ -1449,96 +1923,248 @@ impl SpineNftTree {
     }
 }
 
+/// One payout a lane appends to the outbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxPayout {
+    pub recipient: [u8; 32],
+    pub amount_lamports: u64,
+    pub payout_nonce: [u8; 32],
+}
+
+/// A host mirror of a vault's append-only outbox that can append a payout and witness the append
+/// for fault 4 ([`outbox_leaf_append`]).
+#[cfg(feature = "alloc")]
+pub trait SpineOutboxAppend {
+    /// The [`outbox_rail`] the mirror is a tree of.
+    fn rail(&self) -> u8;
+    /// The `32 B` root a `SpineTip` carries for the tree as it is.
+    fn root32(&self) -> [u8; 32];
+    /// Payouts appended so far.
+    fn count(&self) -> u64;
+    /// Append `payout` of vault `vault`, returning the rail's append witness (the tree before the
+    /// append, its count, and the siblings of the slot written); `None` when the tree is full.
+    fn append_payout(&mut self, vault: &[u8; 32], payout: &OutboxPayout) -> Option<Vec<u8>>;
+}
+
+#[cfg(feature = "alloc")]
+impl SpineOutboxAppend for crate::pool_spend::SparseQuadPoolTree {
+    fn rail(&self) -> u8 {
+        outbox_rail::POOL_QUAD
+    }
+
+    fn root32(&self) -> [u8; 32] {
+        self.root()
+    }
+
+    fn count(&self) -> u64 {
+        u64::from(self.len())
+    }
+
+    fn append_payout(&mut self, vault: &[u8; 32], p: &OutboxPayout) -> Option<Vec<u8>> {
+        if self.depth() != crate::pool_spend::POOL_QUAD_DEPTH {
+            return None;
+        }
+        let (pre_root, pre_count) = (self.root(), self.len());
+        let (index, _) = self.insert(pool_rail_leaf(vault, &p.recipient, p.amount_lamports, &p.payout_nonce))?;
+        // The slot's siblings do not depend on the slot, so the path after the append is the
+        // path of the empty slot before it.
+        let (path, _) = self.opening(index)?;
+        let mut w = Vec::with_capacity(POOL_APPEND_WITNESS_LEN);
+        w.extend_from_slice(&pre_root);
+        w.extend_from_slice(&u64::from(pre_count).to_le_bytes());
+        for step in &path {
+            for sib in &step.siblings {
+                w.extend_from_slice(sib);
+            }
+        }
+        Some(w)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl SpineOutboxAppend for crate::spine_outbox::SpineOutboxTree {
+    fn rail(&self) -> u8 {
+        outbox_rail::PREFIX_SPINE_SLBC
+    }
+
+    fn root32(&self) -> [u8; 32] {
+        crate::spine_outbox::outbox_root32(&self.root())
+    }
+
+    fn count(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn append_payout(&mut self, vault: &[u8; 32], p: &OutboxPayout) -> Option<Vec<u8>> {
+        let (pre_root, pre_count) = (self.root(), self.len());
+        let leaf = crate::spine_outbox::payout_leaf(vault, &p.recipient, p.amount_lamports, &p.payout_nonce);
+        let slot = self.push(leaf)?;
+        let sibs = self.siblings(slot)?;
+        let mut w = Vec::with_capacity(SLBC_APPEND_WITNESS_LEN);
+        w.extend_from_slice(&pre_root);
+        w.extend_from_slice(&(pre_count as u64).to_le_bytes());
+        for sib in &sibs {
+            w.extend_from_slice(sib);
+        }
+        Some(w)
+    }
+}
+
+/// The host side of [`SpineVaultRules::admitted_lane_vk_root`]: the admitted lane keys in slot
+/// order, empty slots zero.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdmittedLaneVks {
+    pub keys: Vec<[u8; 32]>,
+}
+
+#[cfg(feature = "alloc")]
+impl AdmittedLaneVks {
+    /// `None` for more than `2^ADMITTED_VK_DEPTH` keys or a zero key.
+    pub fn new(keys: &[[u8; 32]]) -> Option<Self> {
+        (keys.len() <= 1 << ADMITTED_VK_DEPTH && keys.iter().all(|k| !is_zero(k)))
+            .then(|| Self { keys: keys.to_vec() })
+    }
+
+    fn level0(&self) -> Vec<[u8; 32]> {
+        let mut row = alloc::vec![[0u8; 32]; 1 << ADMITTED_VK_DEPTH];
+        for (slot, k) in row.iter_mut().zip(&self.keys) {
+            *slot = admitted_vk_leaf(k);
+        }
+        row
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        let mut row = self.level0();
+        while row.len() > 1 {
+            row = row.chunks_exact(2).map(|p| admitted_vk_node(&p[0], &p[1])).collect();
+        }
+        row[0]
+    }
+
+    /// `(index, path)` of `vk_digest`, `None` if it is not admitted.
+    pub fn path(&self, vk_digest: &[u8; 32]) -> Option<(u8, [[u8; 32]; ADMITTED_VK_DEPTH])> {
+        let index = self.keys.iter().position(|k| k == vk_digest)?;
+        let mut row = self.level0();
+        let mut idx = index;
+        let mut path = [[0u8; 32]; ADMITTED_VK_DEPTH];
+        for p in path.iter_mut() {
+            *p = row[idx ^ 1];
+            row = row.chunks_exact(2).map(|q| admitted_vk_node(&q[0], &q[1])).collect();
+            idx >>= 1;
+        }
+        Some((index as u8, path))
+    }
+}
+
 /// An object lane as the spine produced it.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpineObject {
+    /// The lane's admitted key; zero for a filler.
     pub vk_digest: [u8; 32],
-    pub statements_root: [u8; 32],
     pub nullifier: [u8; 32],
-    pub payout_lamports: u64,
+    /// The agent state after the lane; zero keeps the state (a filler always keeps it).
+    pub post_agent_state: [u8; 32],
+    /// The payout the lane appends, if any.
+    pub payout: Option<OutboxPayout>,
 }
 
-/// A whole block, built against the finalized tip and nullifier tree, with everything a
-/// defender needs to answer any fault.
+/// A whole block, built against the vault's finalized state, with everything a defender needs
+/// to answer any fault.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct SpineBlock {
+    pub vault: [u8; 32],
     pub fields: SpineTipFields,
     pub lanes: [SpineLane; SPINE_LANES],
     /// The gap witness of every lane that inserts a nullifier.
     pub gap_witnesses: [Option<NftGapWitness>; SPINE_LANES],
+    /// For every paying lane, `recipient || payout_nonce || append witness` (fault 4's tail).
+    pub outbox_witnesses: [Option<Vec<u8>>; SPINE_LANES],
     leaves: [[u8; 32]; SPINE_LANES],
 }
 
 #[cfg(feature = "alloc")]
 impl SpineBlock {
-    /// Build height `height` after `prev_tip_root` from up to [`SPINE_SEAL_LANE`] object lanes
-    /// (the rest are fillers) and the seal nullifier, inserting the nullifiers into `nft` (which
-    /// must be the finalized tree). `None` if there are too many objects or a nullifier repeats.
+    /// Build the block after `finalized` (the vault at `vault`) from up to [`SPINE_SEAL_LANE`]
+    /// object lanes (the rest are fillers) and the seal nullifier, inserting the nullifiers into
+    /// `nft` and appending the payouts to `outbox` (both must mirror the finalized state). `None`
+    /// if there are too many objects, a nullifier repeats, a filler pays or the outbox is full.
     pub fn build(
-        height: u64,
-        prev_tip_root: &[u8; 32],
+        vault: &[u8; 32],
+        finalized: &ZkSpineVault,
         objects: &[SpineObject],
         seal_nullifier: &[u8; 32],
-        outbox_root: &[u8; 32],
         nft: &mut SpineNftTree,
+        outbox: &mut dyn SpineOutboxAppend,
     ) -> Option<Self> {
-        if objects.len() > SPINE_SEAL_LANE {
+        if objects.len() > SPINE_SEAL_LANE
+            || outbox.rail() != finalized.rules.outbox_rail
+            || outbox.root32() != finalized.finalized_outbox_root
+            || outbox.count() != finalized.finalized_outbox_count
+            || nft.state() != finalized.finalized_nft_root
+        {
             return None;
         }
+        let prev_tip_root = finalized.finalized_tip_root;
+        let mut agent = finalized.finalized_agent_state_root;
         let mut lanes = [SpineLane::default(); SPINE_LANES];
         let mut gap_witnesses = [None; SPINE_LANES];
+        let mut outbox_witnesses: [Option<Vec<u8>>; SPINE_LANES] = core::array::from_fn(|_| None);
         let mut payouts_total = 0u64;
         for i in 0..SPINE_LANES {
-            let (mut lane, nf) = if i == SPINE_SEAL_LANE {
-                let lane = SpineLane { statements_root: *outbox_root, ..SpineLane::default() };
-                (lane, *seal_nullifier)
-            } else if let Some(o) = objects.get(i) {
-                let lane = SpineLane {
-                    vk_digest: o.vk_digest,
-                    statements_root: o.statements_root,
-                    payout_lamports: o.payout_lamports,
-                    ..SpineLane::default()
-                };
-                (lane, o.nullifier)
+            let o = if i == SPINE_SEAL_LANE {
+                SpineObject { nullifier: *seal_nullifier, ..SpineObject::default() }
             } else {
-                (SpineLane::default(), [0u8; 32])
+                objects.get(i).copied().unwrap_or_default()
             };
-            if i != SPINE_SEAL_LANE && !lane.filler_ok() {
+            let keyed = !is_zero(&o.vk_digest);
+            if !keyed && o.payout.is_some() {
                 return None;
             }
-            if !is_zero(&nf) {
-                gap_witnesses[i] = Some(nft.insert(&nf)?);
+            let mut lane = SpineLane {
+                vk_digest: o.vk_digest,
+                nullifier: o.nullifier,
+                prev_agent_state: agent,
+                post_agent_state: if keyed && !is_zero(&o.post_agent_state) { o.post_agent_state } else { agent },
+                ..SpineLane::default()
+            };
+            if let Some(p) = o.payout.filter(|p| p.amount_lamports > 0) {
+                let mut tail = Vec::new();
+                tail.extend_from_slice(&p.recipient);
+                tail.extend_from_slice(&p.payout_nonce);
+                tail.extend_from_slice(&outbox.append_payout(vault, &p)?);
+                outbox_witnesses[i] = Some(tail);
+                lane.payout_lamports = p.amount_lamports;
+                lane.payout_commitment = payout_commitment(vault, &p.recipient, p.amount_lamports, &p.payout_nonce);
             }
-            lane.nullifier = nf;
+            if !is_zero(&o.nullifier) {
+                gap_witnesses[i] = Some(nft.insert(&o.nullifier)?);
+            }
             lane.post_nft_state = nft.state();
+            lane.post_outbox_state = outbox_state_digest(&outbox.root32(), outbox.count());
+            agent = lane.post_agent_state;
             payouts_total = payouts_total.checked_add(lane.payout_lamports)?;
             lanes[i] = lane;
         }
         let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
-        let (receipts_commitment, lane_vk_commitment) = lane_commitments(prev_tip_root, &leaves);
-        let nft_root = lanes[SPINE_SEAL_LANE].post_nft_state;
-        let tip_root = spine_tip_root(
+        let (receipts_commitment, lane_vk_commitment) = lane_commitments(&prev_tip_root, &leaves);
+        let mut fields = SpineTipFields {
+            height: finalized.finalized_height.checked_add(1)?,
             prev_tip_root,
-            height,
-            &receipts_commitment,
-            &lane_vk_commitment,
-            outbox_root,
-            &nft_root,
-            payouts_total,
-        );
-        let fields = SpineTipFields {
-            height,
-            prev_tip_root: *prev_tip_root,
-            tip_root,
-            outbox_root: *outbox_root,
-            nft_root,
+            tip_root: [0u8; 32],
+            outbox_root: outbox.root32(),
+            nft_root: lanes[SPINE_SEAL_LANE].post_nft_state,
             receipts_commitment,
             lane_vk_commitment,
+            prev_agent_state_root: finalized.finalized_agent_state_root,
+            agent_state_root: agent,
             payouts_total,
+            outbox_count: outbox.count(),
         };
-        Some(Self { fields, lanes, gap_witnesses, leaves })
+        fields.tip_root = spine_tip_root(&fields);
+        Some(Self { vault: *vault, fields, lanes, gap_witnesses, outbox_witnesses, leaves })
     }
 
     /// Lane `i` with its Merkle path.
@@ -1558,22 +2184,49 @@ impl SpineBlock {
         LaneOpening { lane: self.lanes[i], path }
     }
 
+    /// The fault 3 answer for lane `i`: its opening and its key's admission path (zeros for a
+    /// filler or a key `admitted` does not hold, which then has no answer).
+    pub fn object_answer(&self, i: usize, admitted: &AdmittedLaneVks) -> ObjectLaneAnswer {
+        let (admit_index, admit_path) =
+            admitted.path(&self.lanes[i].vk_digest).unwrap_or((0, [[0u8; 32]; ADMITTED_VK_DEPTH]));
+        ObjectLaneAnswer { opening: self.opening(i), admit_index, admit_path }
+    }
+
+    /// The statements root lane `i`'s object proof must carry under `rules`.
+    pub fn lane_statement(&self, rules: &SpineVaultRules, i: usize) -> [u8; 32] {
+        lane_statements_root(&self.vault, rules, &self.lanes[i])
+    }
+
     /// Fault 1 evidence.
     pub fn header_fold_evidence(&self) -> Vec<u8> {
         self.lanes.iter().flat_map(|l| l.to_bytes()).collect()
     }
 
-    /// Fault 2 evidence for step `i`.
-    pub fn nft_gap_evidence(&self, i: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(NFT_GAP_EVIDENCE_LEN);
+    fn step_openings(&self, i: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 * SpineLane::OPENING_LEN);
         out.extend_from_slice(&self.opening(i).to_bytes());
         if i == 0 {
             out.extend_from_slice(&[0u8; SpineLane::OPENING_LEN]);
         } else {
             out.extend_from_slice(&self.opening(i - 1).to_bytes());
         }
+        out
+    }
+
+    /// Fault 2 evidence for step `i`.
+    pub fn nft_gap_evidence(&self, i: usize) -> Vec<u8> {
+        let mut out = self.step_openings(i);
         if let Some(w) = &self.gap_witnesses[i] {
             out.extend_from_slice(&w.to_bytes());
+        }
+        out
+    }
+
+    /// Fault 4 evidence for step `i`.
+    pub fn outbox_append_evidence(&self, i: usize) -> Vec<u8> {
+        let mut out = self.step_openings(i);
+        if let Some(w) = &self.outbox_witnesses[i] {
+            out.extend_from_slice(w);
         }
         out
     }
@@ -1582,8 +2235,16 @@ impl SpineBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool_spend::{SparseQuadPoolTree, POOL_QUAD_DEPTH};
+    use crate::spine_outbox::SpineOutboxTree;
 
-    fn rules() -> SpineVaultRules {
+    const VAULT: [u8; 32] = [0x7A; 32];
+
+    fn admitted() -> AdmittedLaneVks {
+        AdmittedLaneVks::new(&[[0xA0; 32], [0xA1; 32], [0xA3; 32], [0xA4; 32]]).unwrap()
+    }
+
+    fn rules_on(rail: u8) -> SpineVaultRules {
         SpineVaultRules {
             spine_id: [0x51; 32],
             agent_bushel_id: 7,
@@ -1594,26 +2255,44 @@ mod tests {
             asserter_bond_lamports: 1_000_000_000,
             challenger_bond_lamports: 100_000_000,
             genesis_tip_root: [0x60; 32],
+            admitted_lane_vk_root: admitted().root(),
+            genesis_agent_state_root: [0x61; 32],
+            outbox_rail: rail,
         }
+    }
+
+    fn rules() -> SpineVaultRules {
+        rules_on(outbox_rail::POOL_QUAD)
+    }
+
+    fn pay(i: u8, amount: u64) -> Option<OutboxPayout> {
+        Some(OutboxPayout { recipient: [0xC0 + i; 32], amount_lamports: amount, payout_nonce: [0xD0 + i; 32] })
     }
 
     fn objects() -> Vec<SpineObject> {
         (0..5u8)
             .map(|i| SpineObject {
                 vk_digest: if i == 2 { [0; 32] } else { [0xA0 + i; 32] },
-                statements_root: if i == 2 { [0; 32] } else { [0xB0 + i; 32] },
                 nullifier: [0x30 + i * 7; 32],
-                payout_lamports: if i == 2 { 0 } else { 1_000 * (i as u64 + 1) },
+                post_agent_state: if i == 2 { [0; 32] } else { [0x70 + i; 32] },
+                payout: if i == 2 { None } else { pay(i, 1_000 * (i as u64 + 1)) },
             })
             .collect()
     }
 
-    fn block() -> (SpineBlock, [u8; 32]) {
+    fn filler_with_nf(nf: u8) -> SpineObject {
+        SpineObject { nullifier: [nf; 32], ..SpineObject::default() }
+    }
+
+    fn pool() -> SparseQuadPoolTree {
+        SparseQuadPoolTree::new(POOL_QUAD_DEPTH).unwrap()
+    }
+
+    fn block() -> (SpineBlock, ZkSpineVault) {
+        let v = ZkSpineVault::genesis(rules(), 1).unwrap();
         let mut nft = SpineNftTree::new();
-        let genesis = nft.state();
-        let b = SpineBlock::build(1, &[0x60; 32], &objects(), &[0x99; 32], &[0x0B; 32], &mut nft)
-            .unwrap();
-        (b, genesis)
+        let b = SpineBlock::build(&VAULT, &v, &objects(), &[0x99; 32], &mut nft, &mut pool()).unwrap();
+        (b, v)
     }
 
     #[test]
@@ -1623,14 +2302,16 @@ mod tests {
         let args = InitSpineVaultArgs { rules: r, initial_deposit: 5 };
         assert_eq!(InitSpineVaultArgs::decode(&args.encode()[1..]), Some(args));
 
-        let mut v = ZkSpineVault::genesis(r, 254);
+        let mut v = ZkSpineVault::genesis(r, 254).unwrap();
         v.outbox_ring[3] = [7; 32];
         v.total_slashed_in = 11;
+        v.finalized_outbox_count = 13;
         let mut buf = [0u8; ZkSpineVault::LEN];
         v.pack(&mut buf).unwrap();
         assert_eq!(ZkSpineVault::unpack(&buf), Some(v));
 
         let (b, _) = block();
+        assert_eq!(SpineTipFields::from_bytes(&b.fields.to_bytes()), Some(b.fields));
         let t = SpineTipAssertion {
             vault: [1; 32],
             seq: 3,
@@ -1651,7 +2332,7 @@ mod tests {
         let c = SpineChallenge {
             tip: [3; 32],
             challenger: [4; 32],
-            fault: FaultKind::NullifierGapInsertion { step_idx: 63 },
+            fault: FaultKind::OutboxAppend { step_idx: 63 },
             opened_slot: 1,
             respond_deadline_slot: 2,
             bond_lamports: 3,
@@ -1664,6 +2345,10 @@ mod tests {
         let w = b.gap_witnesses[0].unwrap();
         assert_eq!(NftGapWitness::from_bytes(&w.to_bytes()), Some(w));
         assert_eq!(LaneOpening::from_bytes(&b.opening(5).to_bytes()), Some(b.opening(5)));
+        let ans = b.object_answer(3, &admitted());
+        assert_eq!(ObjectLaneAnswer::from_bytes(&ans.to_bytes()), Some(ans));
+        // The object answer fits one transaction next to its eight accounts.
+        assert!(1 + ObjectLaneAnswer::LEN + 9 * 32 + 64 + 3 + 32 + 16 <= 1232);
     }
 
     #[test]
@@ -1674,6 +2359,8 @@ mod tests {
         assert_eq!(FaultKind::from_code([2, 64]), None);
         assert!(FaultKind::from_code([3, 62]).is_some());
         assert_eq!(FaultKind::from_code([3, 63]), None, "the seal has no object proof");
+        assert_eq!(FaultKind::from_code([4, 63]), Some(FaultKind::OutboxAppend { step_idx: 63 }));
+        assert_eq!(FaultKind::from_code([4, 64]), None);
         assert_eq!(FaultKind::from_code([0, 0]), None);
     }
 
@@ -1681,13 +2368,18 @@ mod tests {
     fn rules_refuse_degenerate_values_and_move_the_address_seed() {
         let r = rules();
         assert_eq!(r.validate(), Ok(()));
+        assert_eq!(rules_on(outbox_rail::PREFIX_SPINE_SLBC).validate(), Ok(()));
         for bad in [
             SpineVaultRules { verifier_program: [0; 32], ..r },
             SpineVaultRules { outbox_vk_digest: [0; 32], ..r },
             SpineVaultRules { genesis_tip_root: [0; 32], ..r },
+            SpineVaultRules { admitted_lane_vk_root: [0; 32], ..r },
+            SpineVaultRules { genesis_agent_state_root: [0; 32], ..r },
+            SpineVaultRules { outbox_rail: 0, ..r },
+            SpineVaultRules { outbox_rail: 3, ..r },
             SpineVaultRules { challenge_window_slots: MIN_SPINE_WINDOW_SLOTS - 1, ..r },
-            SpineVaultRules { asserter_bond_lamports: 9, ..r },
-            SpineVaultRules { challenger_bond_lamports: 0, ..r },
+            SpineVaultRules { asserter_bond_lamports: MIN_ASSERTER_BOND_LAMPORTS - 1, ..r },
+            SpineVaultRules { challenger_bond_lamports: MIN_CHALLENGER_RESPONSE_BOND - 1, ..r },
         ] {
             assert_eq!(bad.validate(), Err(SpineError::InvalidAccount));
             assert_ne!(bad.digest(), r.digest());
@@ -1695,46 +2387,191 @@ mod tests {
     }
 
     #[test]
-    fn an_honest_block_answers_every_fault() {
-        let (b, genesis) = block();
+    fn a_tip_bond_covers_the_value_it_moves() {
+        let r = rules();
+        assert_eq!(r.tip_bond(0), r.asserter_bond_lamports);
+        assert_eq!(r.tip_bond(r.asserter_bond_lamports - 1), r.asserter_bond_lamports);
+        assert_eq!(r.tip_bond(50 * r.asserter_bond_lamports), 50 * r.asserter_bond_lamports);
+        assert!(r.tip_bond(u64::MAX) >= MIN_ASSERTER_BOND_LAMPORTS.max(u64::MAX));
+    }
+
+    #[test]
+    fn an_honest_block_answers_every_fault_on_both_rails() {
+        let (b, v) = block();
         assert!(b.fields.root_matches());
         assert_eq!(b.fields.payouts_total, 1_000 + 2_000 + 4_000 + 5_000);
+        assert_eq!(b.fields.outbox_count, 4);
+        assert_eq!(b.fields.agent_state_root, [0x74; 32]);
         assert_eq!(verify_header_fold(&b.fields, &b.header_fold_evidence()), Ok(()));
         for i in 0..SPINE_LANES {
             assert_eq!(
-                verify_nft_gap_step(&b.fields, &genesis, i as u8, &b.nft_gap_evidence(i)),
+                verify_nft_gap_step(&b.fields, &v.finalized_nft_root, i as u8, &b.nft_gap_evidence(i)),
                 Ok(()),
                 "step {i}"
             );
+            assert_eq!(
+                verify_outbox_append_step(
+                    &VAULT,
+                    &v.rules,
+                    &b.fields,
+                    &v.finalized_outbox_state(),
+                    i as u8,
+                    &b.outbox_append_evidence(i)
+                ),
+                Ok(()),
+                "outbox step {i}"
+            );
         }
         for i in 0..SPINE_SEAL_LANE {
-            let ob = object_lane_obligation(&b.fields, i as u8, &b.opening(i)).unwrap();
+            let ob = object_lane_obligation(&VAULT, &v.rules, &b.fields, i as u8, &b.object_answer(i, &admitted())).unwrap();
             let lane = b.lanes[i];
             assert_eq!(ob.is_some(), lane.vk_digest != [0; 32], "lane {i}");
+            if let Some((vk, stmt)) = ob {
+                assert_eq!((vk, stmt), (lane.vk_digest, b.lane_statement(&v.rules, i)));
+            }
         }
+
+        // The prefix-spine rail: the same block appended to a binary 50 B tree.
+        let v = ZkSpineVault::genesis(rules_on(outbox_rail::PREFIX_SPINE_SLBC), 1).unwrap();
+        let mut tree = SpineOutboxTree::new();
+        assert_eq!(tree.root32(), v.finalized_outbox_root);
+        let b = SpineBlock::build(&VAULT, &v, &objects(), &[0x99; 32], &mut SpineNftTree::new(), &mut tree).unwrap();
+        for i in 0..SPINE_LANES {
+            assert_eq!(
+                verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &v.finalized_outbox_state(), i as u8, &b.outbox_append_evidence(i)),
+                Ok(()),
+                "slbc outbox step {i}"
+            );
+        }
+        assert_eq!(b.fields.outbox_root, tree.root32());
+    }
+
+    /// Review 2026-12-08 section 1.1: one lane under a key the asserter registered itself, an
+    /// outbox holding a note to the asserter, and `payouts_total` the vault's whole balance. Each
+    /// of the four bindings leaves that tip a fault it cannot answer.
+    #[test]
+    fn a_self_made_lane_key_and_self_paying_outbox_have_no_answer() {
+        let v = ZkSpineVault::genesis(rules(), 1).unwrap();
+        let thief = [0xEE; 32];
+        let self_made = [0x5E; 32];
+        let fake = [SpineObject {
+            vk_digest: self_made,
+            nullifier: [0x31; 32],
+            post_agent_state: [0x99; 32],
+            payout: Some(OutboxPayout { recipient: thief, amount_lamports: 900_000_000_000, payout_nonce: [1; 32] }),
+        }];
+        let b = SpineBlock::build(&VAULT, &v, &fake, &[0x98; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        // Internally consistent: faults 1, 2 and 4 all answer...
+        assert_eq!(verify_header_fold(&b.fields, &b.header_fold_evidence()), Ok(()));
+        // ...but the lane's key is not admitted, so fault 3 has no answer, whatever path is given.
+        let mut ans = b.object_answer(0, &admitted());
+        assert_eq!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 0, &ans), Err(SpineError::InvalidResponse));
+        let (idx, path) = admitted().path(&[0xA0; 32]).unwrap();
+        ans.admit_index = idx;
+        ans.admit_path = path;
+        assert_eq!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 0, &ans), Err(SpineError::InvalidResponse));
+        // A self-made tree that does admit it is another vault's rules.
+        let own = AdmittedLaneVks::new(&[self_made]).unwrap();
+        assert_ne!(own.root(), v.rules.admitted_lane_vk_root);
+
+        // Under an admitted key, the receipt must be for the lane's own statement: the same proof
+        // does not carry another vault's, agent's, payout's or agent step's statement.
+        let honest = SpineObject { vk_digest: [0xA0; 32], ..fake[0] };
+        let b = SpineBlock::build(&VAULT, &v, &[honest], &[0x98; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        let (_, stmt) = object_lane_obligation(&VAULT, &v.rules, &b.fields, 0, &b.object_answer(0, &admitted())).unwrap().unwrap();
+        let lane = b.lanes[0];
+        let other_agent = SpineVaultRules { agent_instance_id: 10, ..v.rules };
+        for (other, what) in [
+            (lane_statements_root(&[0x7B; 32], &v.rules, &lane), "vault"),
+            (lane_statements_root(&VAULT, &other_agent, &lane), "agent"),
+            (lane_statements_root(&VAULT, &v.rules, &SpineLane { payout_lamports: 1, ..lane }), "amount"),
+            (lane_statements_root(&VAULT, &v.rules, &SpineLane { payout_commitment: [3; 32], ..lane }), "payout"),
+            (lane_statements_root(&VAULT, &v.rules, &SpineLane { post_agent_state: [3; 32], ..lane }), "agent step"),
+            (lane_statements_root(&VAULT, &v.rules, &SpineLane { prev_agent_state: [3; 32], ..lane }), "lineage"),
+            (lane_statements_root(&VAULT, &v.rules, &SpineLane { nullifier: [3; 32], ..lane }), "nullifier"),
+        ] {
+            assert_ne!(other, stmt, "{what}");
+        }
+
+        // The maximal-liability pin: the lanes claim the payout but the outbox stays empty, every
+        // lane (and the seal, and the tip) naming the empty outbox. Fault 1 answers; the paying
+        // lane's fault 4 step has no answer, whatever witness is staged.
+        let mut pinned = b.clone();
+        let empty_state = v.finalized_outbox_state();
+        for lane in pinned.lanes.iter_mut() {
+            lane.post_outbox_state = empty_state;
+        }
+        pinned.leaves = core::array::from_fn(|i| pinned.lanes[i].leaf(i as u8));
+        let (rc, lc) = lane_commitments(&pinned.fields.prev_tip_root, &pinned.leaves);
+        pinned.fields = SpineTipFields {
+            outbox_root: v.finalized_outbox_root,
+            outbox_count: 0,
+            receipts_commitment: rc,
+            lane_vk_commitment: lc,
+            ..b.fields
+        };
+        pinned.fields.tip_root = spine_tip_root(&pinned.fields);
+        assert_eq!(verify_header_fold(&pinned.fields, &pinned.header_fold_evidence()), Ok(()));
+        assert_eq!(v.admit_tip(&pinned.fields, pinned.fields.payouts_total), Ok(()));
+        let tail = OUTBOX_APPEND_EVIDENCE_NOOP_LEN;
+        let mut ev = pinned.outbox_append_evidence(0);
+        assert_eq!(ev.len(), outbox_append_evidence_len(outbox_rail::POOL_QUAD).unwrap());
+        assert!(verify_outbox_append_step(&VAULT, &v.rules, &pinned.fields, &empty_state, 0, &ev).is_err());
+        assert!(verify_outbox_append_step(&VAULT, &v.rules, &pinned.fields, &empty_state, 0, &ev[..tail]).is_err());
+        for i in 1..SPINE_LANES {
+            assert_eq!(verify_outbox_append_step(&VAULT, &v.rules, &pinned.fields, &empty_state, i as u8, &pinned.outbox_append_evidence(i)), Ok(()));
+        }
+        // A note to someone else than the lane's commitment names.
+        let mut empty_ev = b.outbox_append_evidence(0);
+        empty_ev[tail..tail + 32].copy_from_slice(&[0xAB; 32]);
+        assert!(verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &v.finalized_outbox_state(), 0, &empty_ev).is_err());
+        ev = b.outbox_append_evidence(0);
+        assert_eq!(verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &empty_state, 0, &ev), Ok(()));
+        // A paying lane answered as a no-op.
+        assert!(verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &v.finalized_outbox_state(), 0, &b.outbox_append_evidence(0)[..tail]).is_err());
+
+        // Admission: a tip that starts from another agent state than the vault's is refused.
+        let spend = b.fields.payouts_total;
+        assert_eq!(v.admit_tip(&b.fields, spend), Ok(()));
+        let forked = SpineTipFields { prev_agent_state_root: [0x62; 32], ..b.fields };
+        assert_eq!(v.admit_tip(&forked, spend), Err(SpineError::InvalidTip));
     }
 
     #[test]
     fn a_fraudulent_block_cannot_answer_the_fault_it_commits() {
-        let (b, genesis) = block();
+        let (b, v) = block();
+        let genesis = v.finalized_nft_root;
         // Payouts above what the lanes add up to.
         let inflated = SpineTipFields { payouts_total: b.fields.payouts_total + 1, ..b.fields };
-        assert_eq!(
-            verify_header_fold(&inflated, &b.header_fold_evidence()),
-            Err(SpineError::InvalidResponse)
-        );
-        // Another outbox than the seal names.
+        assert_eq!(verify_header_fold(&inflated, &b.header_fold_evidence()), Err(SpineError::InvalidResponse));
+        // Another outbox than the seal ends on.
         let other_outbox = SpineTipFields { outbox_root: [0x0C; 32], ..b.fields };
         assert!(verify_header_fold(&other_outbox, &b.header_fold_evidence()).is_err());
+        let other_count = SpineTipFields { outbox_count: 5, ..b.fields };
+        assert!(verify_header_fold(&other_count, &b.header_fold_evidence()).is_err());
+        // Another agent state than the lanes end on, or start from.
+        let other_agent = SpineTipFields { agent_state_root: [0x0D; 32], ..b.fields };
+        assert!(verify_header_fold(&other_agent, &b.header_fold_evidence()).is_err());
+        let other_start = SpineTipFields { prev_agent_state_root: [0x0D; 32], ..b.fields };
+        assert!(verify_header_fold(&other_start, &b.header_fold_evidence()).is_err());
         // A tampered lane breaks both commitments.
         let mut ev = b.header_fold_evidence();
-        ev[3 * SpineLane::LEN + 128] ^= 1;
+        ev[3 * SpineLane::LEN + 224] ^= 1;
         assert!(verify_header_fold(&b.fields, &ev).is_err());
 
+        // A lineage break: lane 1 starting from another state than lane 0 ended on, with the
+        // commitments recomputed so only the chain is wrong.
+        let mut lanes = b.lanes;
+        lanes[1].prev_agent_state = [0x0E; 32];
+        let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
+        let (rc, lc) = lane_commitments(&b.fields.prev_tip_root, &leaves);
+        let broken = SpineTipFields { receipts_commitment: rc, lane_vk_commitment: lc, ..b.fields };
+        let ev: Vec<u8> = lanes.iter().flat_map(|l| l.to_bytes()).collect();
+        assert!(verify_header_fold(&broken, &ev).is_err());
+
         // Step 1 re-inserting step 0's nullifier: no live gap holds it.
-        let mut nft = SpineNftTree::new();
-        let dup = [SpineObject { nullifier: [0x44; 32], ..objects()[0] }; 2];
-        assert!(SpineBlock::build(1, &[0x60; 32], &dup, &[0x99; 32], &[0x0B; 32], &mut nft).is_none());
+        let dup = [SpineObject { nullifier: [0x44; 32], ..objects()[0] }, SpineObject { nullifier: [0x44; 32], payout: pay(9, 1), ..objects()[1] }];
+        assert!(SpineBlock::build(&VAULT, &v, &dup, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
         let mut t = SpineNftTree::new();
         t.insert(&[0x44; 32]).unwrap();
         assert!(t.contains(&[0x44; 32]));
@@ -1747,29 +2584,51 @@ mod tests {
 
         // A step whose witness starts from another state than the previous lane's.
         let mut ev = b.nft_gap_evidence(1);
-        ev[SpineLane::OPENING_LEN + 96] ^= 1;
+        ev[SpineLane::OPENING_LEN + 64] ^= 1;
         assert!(verify_nft_gap_step(&b.fields, &genesis, 1, &ev).is_err());
-        // Step 0 against a finalized state other than the one it was built on.
         assert!(verify_nft_gap_step(&b.fields, &[0x77; 32], 0, &b.nft_gap_evidence(0)).is_err());
+        // An outbox step from another outbox state than the vault's.
+        assert!(verify_outbox_append_step(&VAULT, &v.rules, &b.fields, &[0x77; 32], 0, &b.outbox_append_evidence(0)).is_err());
+        // An outbox step of another vault: the commitment names this one.
+        assert!(verify_outbox_append_step(&[0x7B; 32], &v.rules, &b.fields, &v.finalized_outbox_state(), 0, &b.outbox_append_evidence(0)).is_err());
 
-        // A filler that pays out has no answer.
-        let mut fake = b.opening(2);
-        fake.lane.payout_lamports = 1;
-        assert!(object_lane_obligation(&b.fields, 2, &fake).is_err());
+        // A filler that pays out or moves the agent state has no answer.
+        let fill = b.object_answer(2, &admitted());
+        let mut fake = fill;
+        fake.opening.lane.payout_lamports = 1;
+        assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 2, &fake).is_err());
+        let mut fake = fill;
+        fake.opening.lane.post_agent_state = [1; 32];
+        assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 2, &fake).is_err());
+        // A filler may not carry a payout either when built.
+        let filler_pays = [SpineObject { payout: pay(0, 5), ..SpineObject::default() }];
+        assert!(SpineBlock::build(&VAULT, &v, &filler_pays, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
         // An opening of another lane.
-        assert!(object_lane_obligation(&b.fields, 1, &b.opening(0)).is_err());
+        assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 1, &b.object_answer(0, &admitted())).is_err());
     }
 
     #[test]
-    fn tip_admission_and_finalization_track_height_and_liability() {
-        let (b, _) = block();
-        let mut v = ZkSpineVault::genesis(rules(), 1);
+    fn tip_admission_and_finalization_track_height_lineage_outbox_and_liability() {
+        let (b, mut v) = block();
         assert_eq!(v.finalized_nft_root, nft_genesis_state());
+        assert_eq!(v.finalized_outbox_root, empty_outbox_root(outbox_rail::POOL_QUAD).unwrap());
+        assert_eq!(v.finalized_agent_state_root, [0x61; 32]);
         let total = b.fields.payouts_total;
         assert_eq!(v.admit_tip(&b.fields, total - 1), Err(SpineError::InvalidTip));
         assert_eq!(v.admit_tip(&b.fields, total), Ok(()));
         assert!(v.admit_tip(&SpineTipFields { height: 2, ..b.fields }, total).is_err());
         assert!(v.admit_tip(&SpineTipFields { prev_tip_root: [1; 32], ..b.fields }, total).is_err());
+        assert!(v.admit_tip(&SpineTipFields { agent_state_root: [0; 32], ..b.fields }, total).is_err());
+        // An empty tip (no agent step) is refused: only the agent's proven steps hold the slot.
+        assert_eq!(
+            v.admit_tip(&SpineTipFields { agent_state_root: b.fields.prev_agent_state_root, ..b.fields }, total),
+            Err(SpineError::InvalidTip)
+        );
+        let fillers = SpineBlock::build(&VAULT, &v, &[filler_with_nf(0x55)], &[0x56; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        assert_eq!(verify_header_fold(&fillers.fields, &fillers.header_fold_evidence()), Ok(()));
+        assert_eq!(v.admit_tip(&fillers.fields, 0), Err(SpineError::InvalidTip));
+        let cap = outbox_capacity(outbox_rail::POOL_QUAD).unwrap();
+        assert!(v.admit_tip(&SpineTipFields { outbox_count: cap + 1, ..b.fields }, total).is_err());
 
         let tip = SpineTipAssertion {
             vault: [1; 32],
@@ -1789,17 +2648,54 @@ mod tests {
         let r = rules();
         assert_eq!(tip.finalizable(100 + r.challenge_window_slots), Err(SpineError::Window));
         assert_eq!(tip.finalizable(101 + r.challenge_window_slots), Ok(()));
-        assert_eq!(
-            SpineTipAssertion { open_challenges: 1, ..tip }.finalizable(u64::MAX),
-            Err(SpineError::Window)
-        );
+        assert_eq!(SpineTipAssertion { open_challenges: 1, ..tip }.finalizable(u64::MAX), Err(SpineError::Window));
         v.finalize(&tip).unwrap();
         assert_eq!((v.finalized_height, v.pending_tip_seq, v.outbox_liability), (1, 0, total));
-        assert!(v.knows_outbox_root(&[0x0B; 32]));
+        assert_eq!((v.finalized_agent_state_root, v.finalized_outbox_count), ([0x74; 32], 4));
+        assert!(v.knows_outbox_root(&b.fields.outbox_root));
         assert!(!v.knows_outbox_root(&[0; 32]));
+        // The next tip may not shrink the outbox.
+        let shrink = SpineTipFields { height: 2, prev_tip_root: b.fields.tip_root, prev_agent_state_root: [0x74; 32], agent_state_root: [0x75; 32], outbox_count: 3, payouts_total: 0, ..b.fields };
+        assert_eq!(v.admit_tip(&shrink, total), Err(SpineError::InvalidTip));
+        assert_eq!(v.admit_tip(&SpineTipFields { outbox_count: 4, ..shrink }, total), Ok(()));
         assert_eq!(v.book_payout(total + 1), Err(SpineError::LiabilityExceeded));
         v.book_payout(total).unwrap();
         assert_eq!((v.outbox_liability, v.total_paid_out), (0, total));
+    }
+
+    #[test]
+    fn a_second_block_appends_after_the_first_and_cannot_rewrite_it() {
+        let v0 = ZkSpineVault::genesis(rules(), 1).unwrap();
+        let mut nft = SpineNftTree::new();
+        let mut tree = pool();
+        let b1 = SpineBlock::build(&VAULT, &v0, &objects(), &[0x99; 32], &mut nft, &mut tree).unwrap();
+        let mut v1 = v0;
+        let tip = SpineTipAssertion {
+            vault: VAULT, seq: 1, asserter: [2; 32], height: 1, fields: b1.fields, asserted_slot: 0,
+            challenge_deadline_slot: 0, bond_lamports: 0, open_challenges: 0, status: tip_status::PENDING, bump: 0,
+        };
+        v1.pending_tip_seq = 1;
+        v1.finalize(&tip).unwrap();
+        let more = [SpineObject { vk_digest: [0xA1; 32], nullifier: [0x90; 32], post_agent_state: [0x91; 32], payout: pay(7, 77) }];
+        let b2 = SpineBlock::build(&VAULT, &v1, &more, &[0x92; 32], &mut nft, &mut tree).unwrap();
+        assert_eq!(b2.fields.outbox_count, 5);
+        assert_eq!(b2.fields.prev_agent_state_root, [0x74; 32]);
+        for i in [0usize, 1, 63] {
+            assert_eq!(
+                verify_outbox_append_step(&VAULT, &v1.rules, &b2.fields, &v1.finalized_outbox_state(), i as u8, &b2.outbox_append_evidence(i)),
+                Ok(())
+            );
+        }
+        // Block 2 built on a fresh (rewritten) outbox instead of block 1's: refused at build, and
+        // its step 0 does not start from the finalized outbox state.
+        assert!(SpineBlock::build(&VAULT, &v1, &more, &[0x92; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        let mut fresh_v = v1;
+        fresh_v.finalized_outbox_root = v0.finalized_outbox_root;
+        fresh_v.finalized_outbox_count = 0;
+        fresh_v.finalized_nft_root = nft.state();
+        let mut nft2 = nft.clone();
+        let rewritten = SpineBlock::build(&VAULT, &fresh_v, &[SpineObject { nullifier: [0x93; 32], ..more[0] }], &[0x94; 32], &mut nft2, &mut pool()).unwrap();
+        assert!(verify_outbox_append_step(&VAULT, &v1.rules, &rewritten.fields, &v1.finalized_outbox_state(), 0, &rewritten.outbox_append_evidence(0)).is_err());
     }
 
     #[test]
@@ -1820,7 +2716,6 @@ mod tests {
             status: tip_status::PENDING,
             bump: 0,
         };
-        // An answer on the last slot of the original window.
         let answered_at = 100 + w;
         tip.extend_after_answer(&r, answered_at).unwrap();
         tip.open_challenges -= 1;
@@ -1828,7 +2723,6 @@ mod tests {
         assert_eq!(tip.finalizable(100 + w + 1), Err(SpineError::Window), "the old window no longer finalizes it");
         assert_eq!(tip.finalizable(answered_at + w), Err(SpineError::Window));
         assert_eq!(tip.finalizable(answered_at + w + 1), Ok(()));
-        // An early answer never shortens a later deadline.
         tip.extend_after_answer(&r, 101).unwrap();
         assert_eq!(tip.challenge_deadline_slot, answered_at + w);
         assert_eq!(tip.extend_after_answer(&r, u64::MAX), Err(SpineError::Overflow));
@@ -1854,7 +2748,7 @@ mod tests {
         let program = [9u8; 32];
         let note = claim.note();
         assert_eq!(note, pool_note(&claim.payout_seed(), &[0; 32]));
-        // The same three public values as a pool open: the circuit cannot tell them apart.
+        assert_eq!(note.leaf, pool_rail_leaf(&[1; 32], &[3; 32], 4, &[5; 32]));
         let pool_claim = PoolOpenClaim {
             pool_id: [0; 32],
             depth: 10,
@@ -1880,12 +2774,8 @@ mod tests {
             assert_ne!(other.statements_root(&program), base);
         }
         assert_ne!(claim.statements_root(&[8; 32]), base);
-        // The leaf does not depend on the outbox root, so it survives later blocks.
         assert_eq!(OutboxPayoutClaim { outbox_root: [0x12; 32], ..claim }.note(), note);
         let enc = encode_claim_outbox(&claim);
-        assert_eq!(
-            decode_claim_outbox(&enc[1..]),
-            Some((claim.outbox_root, claim.amount_lamports, claim.payout_nonce))
-        );
+        assert_eq!(decode_claim_outbox(&enc[1..]), Some((claim.outbox_root, claim.amount_lamports, claim.payout_nonce)));
     }
 }
