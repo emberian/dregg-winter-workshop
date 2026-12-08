@@ -18,7 +18,7 @@ use pinocchio::{
     error::ProgramError,
     sysvars::{Sysvar, rent::Rent},
 };
-use pinocchio_system::instructions::CreateAccount;
+use pinocchio_system::instructions::{CreateAccountAllowPrefund, Funding};
 
 use crate::keccak::{Digest, Keccak256Oracle, SolKeccak256};
 use crate::mmr::{hash_stmt_leaf, mmr_append, mmr_init, mmr_verify_inclusion};
@@ -85,43 +85,15 @@ fn create_pda_funded_3(
         Seed::from(seeds[2]),
         Seed::from(&bump_arr),
     ];
-    CreateAccount {
-        from: payer,
+    CreateAccountAllowPrefund {
         to: target,
-        lamports,
         space: initial_size as u64,
         owner: id,
-    }
-    .invoke_signed(&[Signer::from(&signer_seeds)])
-}
-
-fn create_pda_funded_2(
-    id: &Address,
-    payer: &AccountView,
-    target: &AccountView,
-    seeds: [&[u8]; 2],
-    size: usize,
-) -> ProgramResult {
-    if !payer.is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    let (address, bump) = Address::find_program_address(&seeds, id);
-    if target.address() != &address
-        || !target.owned_by(&pinocchio_system::ID)
-        || target.data_len() != 0
-    {
-        return Err(ProgramError::InvalidSeeds);
-    }
-    let rent = Rent::get()?.try_minimum_balance(size)?;
-    let lamports = rent.saturating_sub(target.lamports());
-    let bump_arr = [bump];
-    let signer_seeds = [Seed::from(seeds[0]), Seed::from(seeds[1]), Seed::from(&bump_arr)];
-    CreateAccount {
-        from: payer,
-        to: target,
-        lamports,
-        space: size as u64,
-        owner: id,
+        funding: if lamports == 0 {
+            None
+        } else {
+            Some(Funding { from: payer, lamports })
+        },
     }
     .invoke_signed(&[Signer::from(&signer_seeds)])
 }
@@ -579,19 +551,25 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             close_and_refund(stage, writer)
         }
 
-        // OP_INIT_MMR: data = [namespace: 32 B][pinned_vk_digest: optional 32 B]
-        // Omitted/all-zero pinned VK = open namespace; nonzero = matching-VK appends only.
+        // OP_INIT_MMR: data = [namespace: 32 B][nonzero pinned_vk_digest: 32 B]
+        // The PDA commits to both, so another payer cannot squat a consumer's (namespace, VK).
         // accounts = [payer (signer, mut), mmr_pda (mut), system_program]
         (OP_INIT_MMR, [payer, mmr, system])
-            if (data.len() == 32 || data.len() == 64) && system.address() == &pinocchio_system::ID =>
+            if data.len() == 64 && system.address() == &pinocchio_system::ID =>
         {
             let namespace: &[u8; 32] = data[..32].try_into().unwrap();
-            let pinned_vk_digest: &Digest = if data.len() == 64 {
-                data[32..].try_into().unwrap()
-            } else {
-                &[0u8; 32]
-            };
-            create_pda_funded_2(id, payer, mmr, [MMR_SEED, namespace], MMR_BYTES)?;
+            let pinned_vk_digest: &Digest = data[32..].try_into().unwrap();
+            if pinned_vk_digest == &[0u8; 32] {
+                return Err(ProgramError::Custom(ERR_INVALID_MMR));
+            }
+            create_pda_funded_3(
+                id,
+                payer,
+                mmr,
+                [MMR_SEED, namespace, pinned_vk_digest],
+                MMR_BYTES,
+                MMR_BYTES,
+            )?;
             let mut m = mmr.try_borrow_mut()?;
             mmr_init(&SolKeccak256, &mut m, namespace, pinned_vk_digest)
                 .map_err(ProgramError::Custom)?;

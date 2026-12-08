@@ -11,8 +11,8 @@ use litesvm::{
 use qsag_core::{
     belt_latch::{BeltLatchFixedState, MemoryWal},
     jorts_keccak::{
-        EV80_N, JortsKeccakProfile, JortsKeccakRssSigner, JortsKeccakShamirQuorum, STD128_N,
-        WotsGuardStd128Key, jorts_keccak_keygen_mpc,
+        EV80_N, HostKeccak256, JortsKeccakProfile, JortsKeccakRssSigner, JortsKeccakShamirQuorum,
+        STD128_N, WotsGuardStd128Key, jorts_keccak_keygen_mpc,
     },
     keccak_mpc::run_dealerless_rss_dkg_2of3,
     preprocessing::PartyPrivateRng,
@@ -129,16 +129,11 @@ impl Treasury {
         AccountMeta::new(self.writer.pubkey(), true)
     }
 
-    /// Sends a single-instruction transaction with Solana's default 200,000 CU budget (no ComputeBudget ix!).
-    fn send(&mut self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> TransactionResult {
-        let ix = Instruction {
-            program_id: PROGRAM,
-            accounts,
-            data,
-        };
+    /// Sends a transaction with Solana's default per-instruction 200,000 CU budget.
+    fn send_ixs(&mut self, ixs: &[Instruction]) -> TransactionResult {
         self.svm.expire_blockhash();
         let tx = Transaction::new_signed_with_payer(
-            &[ix],
+            ixs,
             Some(&self.writer.pubkey()),
             &[&self.writer],
             self.svm.latest_blockhash(),
@@ -154,12 +149,45 @@ impl Treasury {
         res
     }
 
+    fn send(&mut self, accounts: Vec<AccountMeta>, data: Vec<u8>) -> TransactionResult {
+        self.send_ixs(&[Instruction {
+            program_id: PROGRAM,
+            accounts,
+            data,
+        }])
+    }
+
     fn spend_atomic_1tx(&mut self, to: Address, amount: u64, sig: &[u8]) -> TransactionResult {
         let mut ix = Vec::with_capacity(1 + 8 + sig.len());
         ix.push(SPEND_ATOMIC_1TX);
         ix.extend(amount.to_le_bytes());
         ix.extend(sig);
         self.send(vec![rw(self.vault), rw(to)], ix)
+    }
+
+    fn pool_spend_ix(
+        &self,
+        to: Address,
+        pool_id: &[u8; 32],
+        id_leaf: &[u8; 32],
+        amount: u64,
+        sig: &[u8],
+    ) -> Instruction {
+        let mut data = Vec::with_capacity(1 + POOL_BINDING_BYTES + 8 + sig.len());
+        data.push(SPEND_ATOMIC_1TX_POOL);
+        data.extend_from_slice(pool_id);
+        data.extend_from_slice(id_leaf);
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.extend_from_slice(sig);
+        Instruction {
+            program_id: PROGRAM,
+            accounts: vec![
+                rw(self.vault),
+                rw(to),
+                ro(pinocchio::sysvars::instructions::INSTRUCTIONS_ID),
+            ],
+            data,
+        }
     }
 
     fn open(&mut self, to: Address) {
@@ -334,6 +362,77 @@ fn everyday80_1tx_two_consecutive_reusable_spends_rss256_mode3b() {
         assert_eq!(t.balance(to), amount);
         assert_eq!(t.balance(t.writer.pubkey()), initial_writer - 5_000);
     }
+}
+
+#[test]
+fn pool_spend_requires_exact_trailing_deposit_and_never_burns_leaf_alone() {
+    let genesis = [18u8; 32];
+    let mut q =
+        JortsKeccakShamirQuorum::stage(JortsKeccakProfile::Ev80_1TX, [44; 32], 2, 3, 2).unwrap();
+    let pk_bytes = q.public_key().to_bytes();
+    let pk_seed = q.public_key().pk_seed.clone();
+    let pk_root = q.public_key().pk_root.clone();
+    let amount = AMOUNTS[0];
+    let pool_id = [0x33u8; 32];
+    let id_leaf = [0x44u8; 32];
+    let to = recipient(9);
+    let mut t = Treasury::new(genesis, VAULT_PROFILE_EV80_1TX, &pk_bytes, 100_000_000);
+    let domain = t.domain();
+    let mut binding = [0u8; POOL_BINDING_BYTES];
+    binding[..32].copy_from_slice(&pool_id);
+    binding[32..].copy_from_slice(&id_leaf);
+    let digest = pool_spend_digest_1tx_with(
+        &HostKeccak256,
+        &domain,
+        t.vault.as_array(),
+        VAULT_PROFILE_EV80_1TX,
+        &pk_seed,
+        &pk_root,
+        &binding,
+        to.as_array(),
+        amount,
+        0,
+    );
+    let (leaf, sig) = q.sign_quorum(&[0, 1], &[0, 1, 2], &digest).unwrap();
+    assert_eq!(leaf, 0);
+    let spend = t.pool_spend_ix(to, &pool_id, &id_leaf, amount, &sig.to_bytes());
+    let initial_vault = t.balance(t.vault);
+
+    // The mempool-copy attack: even with the instructions sysvar present, a standalone authentic
+    // spend has no following deposit and must fail before consuming its one-time leaf.
+    custom(t.send_ixs(&[spend.clone()]).unwrap_err(), ERR_POOL_DEPOSIT);
+
+    let sysvar = pinocchio::sysvars::instructions::INSTRUCTIONS_ID;
+    let pool = Address::find_program_address(&[b"anonpool", &pool_id], &SYSTEM).0;
+    let mut deposit_data = vec![18, 1];
+    deposit_data.extend_from_slice(&id_leaf);
+    let matching = Instruction {
+        program_id: SYSTEM,
+        accounts: vec![rw(pool), rw(to), ro(t.vault), ro(PROGRAM), ro(sysvar)],
+        data: deposit_data,
+    };
+
+    // A trailing instruction for another leaf is still the spend's fault (instruction 0), not the
+    // trailing program's. This proves the payload binding is checked rather than merely its presence.
+    let mut wrong_leaf = matching.clone();
+    wrong_leaf.data[2] ^= 1;
+    custom(
+        t.send_ixs(&[spend.clone(), wrong_leaf]).unwrap_err(),
+        ERR_POOL_DEPOSIT,
+    );
+
+    // Positive control for the forward guard: the exact matching instruction reaches instruction
+    // 1 (the system program rejects its test-only payload). The whole tx then rolls back the leaf
+    // latch and lamport transfer after QSAG has accepted the authentic spend. Production uses the
+    // pool program that owns its vault; using its system owner here isolates QSAG's half.
+    let reached_next = t.send_ixs(&[spend, matching]).unwrap_err();
+    assert!(
+        matches!(&reached_next.err, TransactionError::InstructionError(1, _)),
+        "exact matching deposit must get past QSAG: {reached_next:?}"
+    );
+    assert_eq!(t.next_leaf(), 0);
+    assert_eq!(t.balance(t.vault), initial_vault);
+    assert_eq!(t.balance(to), 0);
 }
 
 #[test]

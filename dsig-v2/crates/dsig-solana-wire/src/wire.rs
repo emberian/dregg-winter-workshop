@@ -129,7 +129,8 @@ pub const RECEIPT_BYTES: usize = RECEIPT_PROOF_LEN + 4;
 /// Fixed-size `1,648 B` `StatementMmrAccumulator` PDA layout (`O(1)` rent forever for up to `2^32` statements):
 /// `magic[8]="PQMMRA01" | namespace[32] | pinned_vk_digest[32] | leaf_count[8] | mmr_root[32]
 ///  | peaks[32 * 32] | recent_ring[16 * 32] = 1,648 B`.
-/// An all-zero `pinned_vk_digest` is open; otherwise only statements verified under that VK may append.
+/// The canonical PDA is `[MMR_SEED, namespace, pinned_vk_digest]`; the pin is nonzero and only
+/// statements verified under that VK may append. Open namespaces are rejected at initialization.
 pub const MMR_MAX_PEAKS: usize = 32;
 pub const MMR_RECENT_RING_LEN: usize = 16;
 pub const MMR_NAMESPACE: usize = 8;
