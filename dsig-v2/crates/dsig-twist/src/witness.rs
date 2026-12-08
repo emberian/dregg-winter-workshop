@@ -32,7 +32,7 @@ pub struct TwistWitness {
 impl TwistWitness {
     /// Run `cycles` on `init`; returns the witness and the final memory.
     pub fn execute(params: &TwistParams, init: &Init, cycles: &[Cycle]) -> Result<(Self, Vec<u64>), TwistError> {
-        init.check(params)?;
+        init.require_public(params)?;
         let (k, t) = (1usize << params.log_k, 1usize << params.log_t);
         if cycles.len() != t {
             return Err(TwistError::Shape);
@@ -62,7 +62,7 @@ impl TwistWitness {
     /// Run one operation per cycle. A read of cell `a` is the cycle that reads `a` and writes
     /// the value back; a write to `a` is the cycle that reads `a` and writes the new value.
     pub fn execute_ops(params: &TwistParams, init: &Init, ops: &[Op]) -> Result<(Self, Vec<u64>), TwistError> {
-        init.check(params)?;
+        init.require_public(params)?;
         let k = 1usize << params.log_k;
         let mut mem: Vec<u64> = (0..k).map(|i| init.cell(i)).collect();
         let mut cycles = Vec::with_capacity(ops.len());

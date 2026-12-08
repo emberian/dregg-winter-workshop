@@ -77,3 +77,87 @@ fn a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not() {
     let e = run(&layout, &co, &forged, &words).unwrap_err();
     assert!(e.starts_with("twist") || e.starts_with("finish"), "{e}");
 }
+
+#[test]
+fn umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper() {
+    use dsig_binfield::zk_ligero::BinZkProfile;
+    use dsig_slab::twist::{UmemChainError, prove_umem_chain, verify_umem_chain};
+    use dsig_slab::zk::ZkPcsMode;
+
+    // `log_k = 5` (`K = 32` cells -> 2048 blinding bits >= 1280 for 2-turn shared boundary root).
+    let p = params(5, LOG_T).unwrap();
+    let names: Vec<(String, usize)> = zk_segments(&p).iter().map(|(s, v)| (format!("ram/{s}"), *v)).collect();
+    let specs: Vec<(&str, usize)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let layout = Layout::new(&specs).unwrap();
+
+    let mem0: Vec<u64> = (0..32u64).map(|k| 0xABCD_0000 + k).collect();
+    let ops1: Vec<Op> = (0..(1 << LOG_T))
+        .map(|j| {
+            if j < 32 {
+                Op::Write(j as u32, 0x1111_0000_0000_0000 | (j as u64))
+            } else {
+                Op::Read((j % 32) as u32)
+            }
+        })
+        .collect();
+    let ops2: Vec<Op> = (0..(1 << LOG_T))
+        .map(|j| {
+            if j < 32 {
+                Op::Read(j as u32)
+            } else if j < 64 {
+                Op::Write((j - 32) as u32, 0x2222_0000_0000_0000 | (j as u64))
+            } else {
+                Op::Read((j % 32) as u32)
+            }
+        })
+        .collect();
+
+    let (w1, mem1) = TwistWitness::execute_ops(&p, &Init::Image(mem0.clone()), &ops1).unwrap();
+    let (w2, mem2) = TwistWitness::execute_ops(&p, &Init::Image(mem1.clone()), &ops2).unwrap();
+
+    let mut rng = XofRng::from_seed([0x55; 32]);
+    let chain = prove_umem_chain(
+        &layout,
+        "ram",
+        &p,
+        mem0.clone(),
+        &[w1.clone(), w2.clone()],
+        vec![mem1.clone(), mem2.clone()],
+        BinZkProfile::Everyday80,
+        ZkPcsMode::Ligero,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(chain.turns[0].boundary.final_root, chain.turns[1].boundary.init_root);
+    verify_umem_chain(&layout, "ram", &p, &chain, BinZkProfile::Everyday80, ZkPcsMode::Ligero).unwrap();
+
+    // Negative refuter 1: tamper 1 bit of memory between Turn 1 suspend and Turn 2 resume ->
+    // Turn 1's committed final memory disagrees with Turn 1's trace and MUST be rejected.
+    let mut mem1_tampered = mem1;
+    mem1_tampered[13] ^= 1 << 5;
+    let (w2_tampered, mem2_tampered) = TwistWitness::execute_ops(&p, &Init::Image(mem1_tampered.clone()), &ops2).unwrap();
+    let forged_chain = prove_umem_chain(
+        &layout,
+        "ram",
+        &p,
+        mem0,
+        &[w1, w2_tampered],
+        vec![mem1_tampered, mem2_tampered],
+        BinZkProfile::Everyday80,
+        ZkPcsMode::Ligero,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(
+        verify_umem_chain(&layout, "ram", &p, &forged_chain, BinZkProfile::Everyday80, ZkPcsMode::Ligero).is_err(),
+        "tampering 1 bit between Turn 1 suspend and Turn 2 resume must be rejected"
+    );
+
+    // Negative refuter 2: swapping Turn 2's `init_root` away from Turn 1's `final_root` rejects at boundary link check.
+    let mut broken_link = chain;
+    broken_link.turns[1].boundary.init_root = broken_link.roots[0];
+    assert_eq!(
+        verify_umem_chain(&layout, "ram", &p, &broken_link, BinZkProfile::Everyday80, ZkPcsMode::Ligero),
+        Err(UmemChainError::BoundaryLinkMismatch { turn: 1 })
+    );
+}

@@ -522,3 +522,347 @@ fn masked_sumchecks_are_simulated_from_claim_and_final_value() {
         assert!(mapped.polys.iter().map(|p| p.len() - 1).eq(degrees[i].iter().copied()));
     }
 }
+
+// ---- Joint `wa` blinding span & committed `umem` continuation chaining. ----
+
+#[test]
+fn wa_blinding_rank_and_lane_rank_enforce_joint_two_point_span() {
+    let mut rng = SplitMix64::new(0x5741);
+    let y10: Vec<E> = (0..10).map(|_| rand_e(&mut rng)).collect();
+    let z10: Vec<E> = (0..10).map(|_| rand_e(&mut rng)).collect();
+    assert_eq!(wa_blinding_rank(&eq_table(&y10), &eq_table(&z10)), WA_SPAN_RANK);
+    assert_eq!(wa_blinding_rank(&eq_table(&y10), &eq_table(&y10)), 320);
+
+    // Per-lane `zk_bitpcs` check requires `T / 64 >= 640`, i.e. `log_t >= 16`.
+    let y15: Vec<E> = (0..15).map(|_| rand_e(&mut rng)).collect();
+    let z15: Vec<E> = (0..15).map(|_| rand_e(&mut rng)).collect();
+    assert_eq!(wa_lane_blinding_rank(&y15, &z15), 512);
+    assert!(!wa_joint_blinding_spans(&y15, rand_e(&mut rng), &z15, rand_e(&mut rng)));
+
+    let y16: Vec<E> = (0..16).map(|_| rand_e(&mut rng)).collect();
+    let z16: Vec<E> = (0..16).map(|_| rand_e(&mut rng)).collect();
+    let b1 = rand_e(&mut rng);
+    let b2 = rand_e(&mut rng);
+    assert_eq!(wa_lane_blinding_rank(&y16, &z16), WA_SPAN_RANK);
+    assert!(wa_joint_blinding_spans(&y16, b1, &z16, b2));
+    // Coinciding word coordinates drop per-lane joint rank to 320 and fail.
+    let mut z16_same_hi = z16.clone();
+    z16_same_hi[6..].copy_from_slice(&y16[6..]);
+    assert_eq!(wa_lane_blinding_rank(&y16, &z16_same_hi), 320);
+    assert!(!wa_joint_blinding_spans(&y16, b1, &z16_same_hi, b2));
+    // Zero blinding coordinate fails.
+    assert!(!wa_joint_blinding_spans(&y16, E::ZERO, &z16, b2));
+    assert!(!wa_joint_blinding_spans(&y16, b1, &z16, E::ZERO));
+
+    // `prove_zk_with_span_mode(..., LaneRevealing)` refuses `log_t = 10` (`T / 64 = 16 < 640`).
+    let params = TwistParams::new(4, 10, 4).unwrap();
+    let (data, _) = TwistWitness::execute(&params, &Init::Zero, &random_cycles(&params, 31)).unwrap();
+    let w = blinded(&params, data, 32);
+    let r = prove_zk_with_span_mode(
+        &params,
+        &Init::Zero,
+        &w,
+        &random_masks(&params, 33),
+        ZkSpanMode::LaneRevealing,
+        &mut BinTranscript::new(b"lane-span"),
+    );
+    assert_eq!(r.err(), Some(TwistError::BlindingSpan));
+}
+
+#[test]
+fn boundary_blinding_rank_enforces_single_and_two_turn_thresholds() {
+    let mut rng = SplitMix64::new(0xB00D);
+    let l1: Vec<E> = (0..6).map(|_| rand_e(&mut rng)).collect();
+    let l2: Vec<E> = (0..6).map(|_| rand_e(&mut rng)).collect();
+
+    // `log_k = 3` (`K = 8` -> 512 blinding bits < 640) cannot even hide 1 turn.
+    let a3: Vec<E> = (0..3).map(|_| rand_e(&mut rng)).collect();
+    assert!(boundary_blinding_rank(&[(&l1, &a3)]) < BOUNDARY_SINGLE_SPAN_RANK);
+
+    // `log_k = 4` (`K = 16` -> 1024 bits): hides 1 turn (`640`), refuses 2 chained turns (`1280`).
+    let a4_1: Vec<E> = (0..4).map(|_| rand_e(&mut rng)).collect();
+    let a4_2: Vec<E> = (0..4).map(|_| rand_e(&mut rng)).collect();
+    assert_eq!(boundary_blinding_rank(&[(&l1, &a4_1)]), BOUNDARY_SINGLE_SPAN_RANK);
+    assert!(boundary_blinding_rank(&[(&l1, &a4_1), (&l2, &a4_2)]) < BOUNDARY_CHAIN_SPAN_RANK);
+
+    // `log_k = 5` (`K = 32` -> 2048 bits): hides 2 chained turns (`1280`), rejects coinciding claims.
+    let a5_1: Vec<E> = (0..5).map(|_| rand_e(&mut rng)).collect();
+    let a5_2: Vec<E> = (0..5).map(|_| rand_e(&mut rng)).collect();
+    assert_eq!(boundary_blinding_rank(&[(&l1, &a5_1), (&l2, &a5_2)]), BOUNDARY_CHAIN_SPAN_RANK);
+    assert_eq!(boundary_blinding_rank(&[(&l1, &a5_1), (&l1, &a5_1)]), BOUNDARY_SINGLE_SPAN_RANK);
+}
+
+#[test]
+fn committed_init_is_rejected_by_public_init_entry_points() {
+    let params = TwistParams::new(4, 10, 4).unwrap();
+    let root = UmemRoot::D32([0x42; 32]);
+    let committed = Init::Committed(root);
+    let cycles = random_cycles(&params, 1);
+    assert!(matches!(TwistWitness::execute(&params, &committed, &cycles), Err(TwistError::Params(_))));
+    let (data, _) = TwistWitness::execute(&params, &Init::Zero, &cycles).unwrap();
+    let w = blinded(&params, data.clone(), 2);
+    assert!(matches!(prove(&params, &committed, &data, &mut BinTranscript::new(b"t")), Err(TwistError::Params(_))));
+    assert!(matches!(
+        prove_zk(&params, &committed, &w, &random_masks(&params, 3), &mut BinTranscript::new(b"t")),
+        Err(TwistError::Params(_))
+    ));
+}
+
+#[test]
+fn zk_continuation_roundtrips_simulates_and_catches_tampering() {
+    let params = TwistParams::new(5, 10, 5).unwrap();
+    let init_img = random_init(&params, 41);
+    let Init::Image(init_words) = init_img.clone() else { unreachable!() };
+    let cycles = random_cycles(&params, 42);
+    let (data, final_words) = TwistWitness::execute(&params, &init_img, &cycles).unwrap();
+    let w = blinded(&params, data, 43);
+    let mut rng = SplitMix64::new(44);
+    let boundary = ZkBoundaryWitness::random(&params, init_words.clone(), final_words.clone(), || rng.next_u64());
+    let init_root = UmemRoot::D32([0x11; 32]);
+    let final_root = UmemRoot::D32([0x22; 32]);
+
+    // Both `Init::Zero` (genesis -> committed final) and `Init::Committed(init_root)` -> `final_root`.
+    for (label, init_spec, bw) in [
+        ("committed", Init::Committed(init_root), boundary.clone()),
+        ("image", init_img.clone(), boundary.clone()),
+    ] {
+        let masks = random_masks(&params, 45);
+        let (proof, trace_claims, bclaims, queries, rounds) = crate::zk::prove_zk_continuation_core(
+            &params,
+            &init_spec,
+            final_root,
+            &w,
+            &bw,
+            &masks,
+            ZkSpanMode::TracePacked,
+            &mut BinTranscript::new(b"cont-test"),
+        )
+        .unwrap();
+        let (v_trace, v_bclaims, v_queries) =
+            verify_zk_continuation(&params, &init_spec, final_root, &proof, &mut BinTranscript::new(b"cont-test"))
+                .unwrap();
+        assert_eq!((&trace_claims, &bclaims, &queries), (&v_trace, &v_bclaims, &v_queries), "{label}");
+        assert!(masks_match(&masks, &queries), "{label}");
+        assert!(trace_claims.iter().all(|c| zk_claim_holds(&params, &w, c)), "{label}");
+        assert!(boundary_claim_holds(params.log_k, &bw.final_data, &bw.final_blind, &bclaims.final_mem), "{label}");
+        // Unblinded final memory must NOT satisfy the blinded claim.
+        assert!(!boundary_claim_holds(params.log_k, &bw.final_data, &bw.final_data, &bclaims.final_mem), "{label}");
+        if init_spec.is_committed() {
+            let ic = bclaims.init.as_ref().expect("committed init emits init boundary claim");
+            assert!(boundary_claim_holds(params.log_k, &bw.init_data, &bw.init_blind, ic), "{label}");
+            assert!(!boundary_claim_holds(params.log_k, &bw.init_data, &bw.init_data, ic), "{label}");
+        } else {
+            assert!(bclaims.init.is_none(), "{label}");
+        }
+        // Canonical encoding round-trip.
+        let bytes = proof.to_bytes();
+        assert_eq!(
+            ZkContinuationProof::from_bytes(&params, init_spec.is_committed(), &bytes).as_ref(),
+            Some(&proof),
+            "{label}"
+        );
+
+        // Simulator bijection holds for all three masked sum-checks of the continuation proof.
+        let parts = [&proof.first, &proof.second, &proof.lanes];
+        let degrees = mask_degrees(&params);
+        for (i, (((part, q), real), mask)) in parts.iter().zip(&queries).zip(&rounds).zip(&masks).enumerate() {
+            let point = &q.point;
+            let rho = (part.rounds[0][0] + real[0][0]) * mask.polys[0][0].inverse();
+            let claim = real[0][0] + real[0][1];
+            let final_value = interpolate_at(real.last().unwrap(), *point.last().unwrap());
+            let dummy = zk_sumcheck::dummy_rounds(claim, final_value, &degrees[i], point);
+            let mapped = translated(mask, real, &dummy, rho, point);
+            let simulated = zk_sumcheck::simulate(claim, final_value, &degrees[i], rho, point, &mapped);
+            let sim_encoded: Vec<Vec<E>> = simulated.1.iter().map(|r| encode_round_evals(r)).collect();
+            assert_eq!((simulated.0, &sim_encoded, &simulated.2), (part.mask_sum, &part.rounds, &part.mask_evals));
+        }
+
+        // Every proof element is bound: flipping any field element rejects under verify + openings + masks.
+        for element in (0..bytes.len() / 40).step_by(7) {
+            let mut bad = bytes.clone();
+            bad[40 * element + (element % 40)] ^= 1 << (element % 8);
+            let tampered = ZkContinuationProof::from_bytes(&params, init_spec.is_committed(), &bad).unwrap();
+            let accepted = match verify_zk_continuation(
+                &params,
+                &init_spec,
+                final_root,
+                &tampered,
+                &mut BinTranscript::new(b"cont-test"),
+            ) {
+                Ok((tc, bc, qs)) => {
+                    tc.iter().all(|c| zk_claim_holds(&params, &w, c))
+                        && boundary_claim_holds(params.log_k, &bw.final_data, &bw.final_blind, &bc.final_mem)
+                        && bc.init.as_ref().is_none_or(|ic| {
+                            boundary_claim_holds(params.log_k, &bw.init_data, &bw.init_blind, ic)
+                        })
+                        && masks_match(&masks, &qs)
+                }
+                Err(_) => false,
+            };
+            assert!(!accepted, "{label}: element {element} not bound");
+        }
+    }
+
+    // Falsifier 1: flipping 1 bit of `final_data` is rejected by `verify_zk_continuation`.
+    let mut bad_final = boundary.clone();
+    bad_final.final_data[19] ^= 1 << 7;
+    let masks = random_masks(&params, 46);
+    let (bad_pf, _, _, _) = prove_zk_continuation(
+        &params,
+        &Init::Committed(init_root),
+        final_root,
+        &w,
+        &bad_final,
+        &masks,
+        &mut BinTranscript::new(b"bad-final"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_zk_continuation(
+            &params,
+            &Init::Committed(init_root),
+            final_root,
+            &bad_pf,
+            &mut BinTranscript::new(b"bad-final"),
+        )
+        .err(),
+        Some(TwistError::CycleSumcheck)
+    );
+
+    // Falsifier 2: flipping 1 bit of `init_data` (while keeping the trace on the real `init_words`) is rejected.
+    let mut bad_init = boundary;
+    bad_init.init_data[3] ^= 1;
+    let (bad_init_pf, _, _, _) = prove_zk_continuation(
+        &params,
+        &Init::Committed(init_root),
+        final_root,
+        &w,
+        &bad_init,
+        &masks,
+        &mut BinTranscript::new(b"bad-init"),
+    )
+    .unwrap();
+    assert!(
+        verify_zk_continuation(
+            &params,
+            &Init::Committed(init_root),
+            final_root,
+            &bad_init_pf,
+            &mut BinTranscript::new(b"bad-init"),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn umem_basefold_two_turn_chain_verifies_and_rejects_one_bit_handoff_tamper() {
+    use dsig_binfield::zk_ligero::BinZkProfile;
+    use dsig_field::rng::XofRng;
+
+    let params = TwistParams::new(5, 10, 5).unwrap();
+    let k = 1usize << params.log_k;
+    let mut rng = XofRng::from_seed([0xA1; 32]);
+    let mem0: Vec<u64> = (0..k).map(|i| 0x1000 + i as u64).collect();
+    let (w1_data, mem1) = TwistWitness::execute(&params, &Init::Image(mem0.clone()), &random_cycles(&params, 501)).unwrap();
+    let (w2_data, mem2) = TwistWitness::execute(&params, &Init::Image(mem1.clone()), &random_cycles(&params, 502)).unwrap();
+
+    let (r0, st0) = commit_umem_basefold(params.log_k, mem0.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+    let (r1, st1) = commit_umem_basefold(params.log_k, mem1.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+    let (r2, st2) = commit_umem_basefold(params.log_k, mem2.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+
+    let b1 = UmemBoundary { init_root: r0, final_root: r1 };
+    let b2 = UmemBoundary { init_root: r1, final_root: r2 };
+    assert_eq!(b1.final_root, b2.init_root);
+    assert_eq!(UmemBoundary::from_bytes(&b1.to_bytes()), Some(b1));
+
+    let bw1 = ZkBoundaryWitness {
+        init_data: st0.memory().data.clone(),
+        init_blind: st0.memory().blind.clone(),
+        final_data: st1.memory().data.clone(),
+        final_blind: st1.memory().blind.clone(),
+    };
+    let bw2 = ZkBoundaryWitness {
+        init_data: st1.memory().data.clone(),
+        init_blind: st1.memory().blind.clone(),
+        final_data: st2.memory().data.clone(),
+        final_blind: st2.memory().blind.clone(),
+    };
+    let w1 = blinded(&params, w1_data, 503);
+    let w2 = blinded(&params, w2_data, 504);
+
+    let (pf1, tc1, bc1, q1) = prove_zk_continuation(
+        &params,
+        &Init::Committed(b1.init_root),
+        b1.final_root,
+        &w1,
+        &bw1,
+        &random_masks(&params, 505),
+        &mut BinTranscript::new(b"umem-turn-1"),
+    )
+    .unwrap();
+    let (pf2, tc2, bc2, q2) = prove_zk_continuation(
+        &params,
+        &Init::Committed(b2.init_root),
+        b2.final_root,
+        &w2,
+        &bw2,
+        &random_masks(&params, 506),
+        &mut BinTranscript::new(b"umem-turn-2"),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_zk_continuation(&params, &Init::Committed(b1.init_root), b1.final_root, &pf1, &mut BinTranscript::new(b"umem-turn-1"))
+            .unwrap(),
+        (tc1, bc1.clone(), q1)
+    );
+    assert_eq!(
+        verify_zk_continuation(&params, &Init::Committed(b2.init_root), b2.final_root, &pf2, &mut BinTranscript::new(b"umem-turn-2"))
+            .unwrap(),
+        (tc2, bc2.clone(), q2)
+    );
+
+    // Open each committed memory ONCE (`r1` discharges BOTH Turn 1's final claim and Turn 2's init claim!).
+    let c0_claims = vec![bc1.init.unwrap()];
+    let c1_claims = vec![bc1.final_mem.clone(), bc2.init.clone().unwrap()];
+    let c2_claims = vec![bc2.final_mem];
+    let op0 = open_umem_basefold(st0, &c0_claims, &mut BinTranscript::new(b"open-0")).unwrap();
+    let op1 = open_umem_basefold(st1, &c1_claims, &mut BinTranscript::new(b"open-1")).unwrap();
+    let op2 = open_umem_basefold(st2, &c2_claims, &mut BinTranscript::new(b"open-2")).unwrap();
+
+    verify_umem_basefold(params.log_k, r0, &c0_claims, &op0, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-0")).unwrap();
+    verify_umem_basefold(params.log_k, r1, &c1_claims, &op1, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-1")).unwrap();
+    verify_umem_basefold(params.log_k, r2, &c2_claims, &op2, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-2")).unwrap();
+
+    // Negative refuter: tamper 1 bit of `mem1` before Turn 2 resume -> Turn 2's init claim fails to open under `r1`!
+    let mut mem1_tampered = mem1;
+    mem1_tampered[7] ^= 1;
+    let (r1_tampered, st1_tampered) =
+        commit_umem_basefold(params.log_k, mem1_tampered.clone(), BinZkProfile::Everyday80, &mut rng).unwrap();
+    assert_ne!(r1_tampered, r1);
+    let (w2_bad_data, mem2_bad) =
+        TwistWitness::execute(&params, &Init::Image(mem1_tampered.clone()), &random_cycles(&params, 502)).unwrap();
+    let (r2_bad, st2_bad) = commit_umem_basefold(params.log_k, mem2_bad, BinZkProfile::Everyday80, &mut rng).unwrap();
+    let bw2_bad = ZkBoundaryWitness {
+        init_data: st1_tampered.memory().data.clone(),
+        init_blind: st1_tampered.memory().blind.clone(),
+        final_data: st2_bad.memory().data.clone(),
+        final_blind: st2_bad.memory().blind.clone(),
+    };
+    let w2_bad = blinded(&params, w2_bad_data, 507);
+    let (_, _, bc2_bad, _) = prove_zk_continuation(
+        &params,
+        &Init::Committed(r1),
+        r2_bad,
+        &w2_bad,
+        &bw2_bad,
+        &random_masks(&params, 508),
+        &mut BinTranscript::new(b"umem-turn-2-bad"),
+    )
+    .unwrap();
+    // Claim derived from tampered `mem1_tampered` cannot open against Turn 1's honest `r1` commitment.
+    let bad_c1_claims = vec![bc1.final_mem, bc2_bad.init.unwrap()];
+    assert!(
+        verify_umem_basefold(params.log_k, r1, &bad_c1_claims, &op1, BinZkProfile::Everyday80, &mut BinTranscript::new(b"open-1"))
+            .is_err()
+    );
+}

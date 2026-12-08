@@ -680,9 +680,12 @@ Limits of the present crate, all OPEN:
 
 * One read and one write per cycle. Several read ports per cycle (two source registers) need
   one more batched read term per port; not implemented.
-* The initial memory is public to the verifier, who evaluates its extension in `O(K)`. A
-  committed initial memory, and the final memory as an output claim (for chaining segments),
-  are not implemented.
+* In the plain protocol (`prove` / `verify`) and legacy `prove_zk`, the initial memory is public
+  to the verifier (`O(K)` evaluation). In the zero-knowledge continuation variant
+  (`prove_zk_continuation` / `verify_zk_continuation`, section 8.5), both initial (`Init::Committed`)
+  and final memory are committed via hiding polylogarithmic-verifier `umem` commitments (`ZkBaseFold`
+  or `ZkBitPcs` over `6 + log K + 1` variables), giving `O(log K)` verifier time and segment
+  chaining (`Turn 1.final_root == Turn 2.init_root`) with zero in-circuit boundary hashing.
 * `prove` / `verify` are not zero-knowledge (`BinPcs` is not hiding and the sum-check messages
   are unmasked). `prove_zk` / `verify_zk` (section 8) are, for one-bit digits and traces long
   enough for the span condition; one-hot digits have no zero-knowledge variant.
@@ -789,10 +792,17 @@ sum-check value is a function of the final values and public coins. At `T = 512`
 refuses; at `T = 1024` random points reach 960 (and `r_2 = r_cycle` stops at 640).
 
 The address bit columns and `rv`, `wv` reveal nothing in Twist beyond the lanes their openings
-reveal (the digit and word values sent are functions of those lanes), so their span condition is
-the caller's. `zk_bitpcs::blinding_spans` checks one claim point; `wa` has two claims, at
-`(r_cycle, b*)` and `(r_2, beta*)`, and needs the joint rank 640 per lane over its `T / 64`
-blinding bits per lane (`T >= 40960`), which no code checks yet (OPEN, on the caller's side).
+reveal (the digit and word values sent are functions of those lanes). `wa` has two claims, at
+`(r_cycle, b*)` and `(r_2, beta*)`:
+
+* Under trace-packed / OTP-blinded openings (`ZkSlab`, `ZK-Ligero`, `ZkBaseFold`), which never
+  reveal individual lanes, `wa_blinding_rank(&eq_cycle, &eq_r2) == 640` (`T >= 640`, `log T >= 10`)
+  is enforced directly inside `prove_zk` / `prove_zk_continuation` (and also checked by
+  `dsig-slab`'s `check_regions`).
+* Under 64-lane `zk_bitpcs` openings, `ZkSpanMode::LaneRevealing` (`prove_zk_with_span_mode` /
+  `prove_zk_continuation_with_mode`) enforces `wa_joint_blinding_spans` (per-lane joint rank 640
+  over `wa`'s `T / 64` blinding bits per lane, `T >= 40960`, `log T >= 16`) directly inside the
+  prover, closing the caller-side footgun.
 
 ### 8.4 Implementation and tests
 
@@ -826,13 +836,36 @@ Tested (`crates/dsig-twist/src/zk_tests.rs`, `T = 1024` and `2048`):
   on the public `(H, f(r))` for the run's coins, under the mask the bijection
   (`char2_masked_sumcheck_simulator_bijection`) assigns to the prover's.
 
+### 8.5 Committed `Init -> Final` zero-knowledge `umem` continuations
+
+`prove_zk_continuation` / `verify_zk_continuation` (with `crates/dsig-twist/src/umem.rs` and
+`dsig_slab::twist::UmemTwistZk`) eliminate both the `O(K)` cleartext `Init` scan and any
+in-circuit boundary hashing:
+
+* Both `Init'` and `Final'` are blinded `6 + log K + 1`-variable bit tables (`M(u, k)` in `b = 0`,
+  uniform `B(u, k)` in `b = 1`), committed with hiding `ZkBaseFold` (`log K >= 3`, supporting
+  one-shot multi-claim openings across adjacent turns) or `ZkBitPcs` (`log K >= 11`, QROM-128).
+* In the first sum-check, `Val'(k, j, 1) = Init'(k, 1) + sum_{j' < j} inc'(j', 1)` so `Val'`
+  remains linear in the independent blinding halves `(B_init, B_inc)`.
+* After absorbing `v = Val'~(r_addr, r_cycle, b*)`, the verifier draws a batching challenge `h`
+  and runs ONE unified second sum-check over `(j', beta)` (claimed sum `v`, same `mask_degrees`,
+  zero extra rounds or claims on `wa`/`inc`):
+
+      sum eq(b*, beta) [ Z_0(j') Init'^(r_addr, beta) + LT~(j', r_cycle) inc'^(j', beta) ((1 + beta) prod_i WA_i' + beta) ]
+        + h (1 + beta) [ Z_0(j') (Final'^(r_addr, beta) + Init'^(r_addr, beta)) + inc'^(j', beta) prod_i WA_i' ]
+
+  Querying `Init'` and `Final'` ONLY at `(r_addr, beta*)` (never at both `b*` and `beta*`) avoids
+  any 2-point unblinding leak on `M_init~(r_addr)`, while `inc`'s independent `b* N` keeps `v`
+  jointly uniform with `Init'^(r_addr, beta*)`. The lane reduction batches `[rv, wv, inc1, inc2,
+  final (, init)]` into one 6-round sum-check, leaving `BoundaryClaim`s at `(lane, r_addr, beta*)`.
+* `boundary_blinding_rank` enforces full joint `GF(2)`-rank `640` (single turn, `log K >= 4`) and
+  `1280` (two chained turns opening one shared `R_1`, `log K >= 5`) before opening any commitment.
+
 OPEN:
 
 * the one-hot variant (orthogonality and link terms, the address bit columns' blinding);
 * a Lean statement of the composed simulator (the three masked sum-checks, the final values and
   the openings), and a test of a whole simulated proof: the simulation is checked per sum-check
   for fixed coins, not for the Fiat–Shamir proof;
-* the joint span check for `wa`'s two claims on the caller's side (above);
 * a prover without the dense tables of the cycle rounds, which hold `(5 + 2d) 2T` extension
-  elements at once;
-* no caller uses `prove_zk` yet (`crates/dsig-spine` runs the plain protocol).
+  elements at once.
