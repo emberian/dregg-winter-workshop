@@ -6,8 +6,9 @@
 //! |---|---|---|
 //! | `GET /epoch-meta` | | JSON [`EpochMeta`] (open epoch shape + `frozen_epochs`; no occupancy) |
 //! | `POST /post` | `DRGSLOT1 \|\| epoch_le8 \|\| slot_le8 \|\| payload` (replicated, write-once) or a bare payload (single replica), wrapped as `DRGDEP01 \|\| credential_len_le4 \|\| credential \|\| ...` when admission is configured | [`Receipt`] (48 bytes) into open epoch `E` |
-//! | `POST /seal`, `/sync-state`, `/sync-digests`, `/sync-fetch`, `/sync-merge` | `DRGROLL1 \|\| operator_token_32 \|\| ...` | operator-only replica reconciliation (see below) |
-//! | `POST /rollover` | `DRGROLL1 \|\| operator_token_32 [\|\| state_digest_32]` | JSON [`RolloverMeta`]; refuses `403` without the operator token, `409` when the fence digest differs |
+//! | `POST /seal`, `/sync-state`, `/sync-quarantine` | `DRGROLL1 \|\| admin_token_32 \|\| ...` | this replica's operator only: seal, state fence, quarantined conflicts |
+//! | `POST /sync-digests`, `/sync-fetch`, `/sync-merge` | `DRGROLL1 \|\| sync_token_32 \|\| ...` | reconciliation data plane; merges only while sealed |
+//! | `POST /rollover` | `DRGROLL1 \|\| admin_token_32 [\|\| state_digest_32]` | JSON [`RolloverMeta`]; refuses `403` without the admin token, `409` when the fence digest differs |
 //! | `POST /pir-dpf` | `epoch_le8 \|\| DpfKey` | board digest (32) + XOR of DPF-selected slots |
 //! | `POST /pir-dpf-batch` | `epoch_le8 \|\| Q_le4 \|\| [len_le2 \|\| DpfKey]*`, `Q <= MAX_PIR_BATCH_QUERIES` | digest (32) + `Q_le4` + L2-tiled answers |
 //! | `GET /hint-rlwe[?epoch=E]` | | compact 58-bit `StreamReinsPIRe-PIR` `(A_1, A_2)` hint (`~29 KiB` for `4 KiB` slots) |
@@ -16,7 +17,17 @@
 //!
 //! When the replica has deposit admission configured, every `/pir-*` request body is wrapped in
 //! the same `DRGDEP01` credential envelope as `/post`. PIR scans run on a bounded number of
-//! concurrent permits and connections are capped; requests past either cap get `503`.
+//! concurrent permits and connections are capped; requests past either cap get `503`. Every
+//! request runs under absolute wall-clock budgets ([`RequestDeadlines`]): one for the request
+//! line and headers, one for the body proportional to its declared length, so a client that
+//! dribbles bytes holds a connection for at most those budgets, not per read.
+//!
+//! ## Operator tokens
+//! Each replica has two distinct tokens: its own `admin` token (seal, rollover, state fence,
+//! quarantine) and a `sync` token for the reconciliation data plane. The peer's operator, or a
+//! coordinator acting for it, holds only the `sync` token, so it can diff, fetch and merge, but
+//! cannot seal or roll this replica over, and merges are refused unless this replica's own
+//! operator sealed the epoch.
 //!
 //! ## Replica agreement
 //! Two-server PIR reconstructs `A(k0) xor B(k1)`, the target slot only when both boards are equal
@@ -25,8 +36,10 @@
 //! two-server routes serve frozen epochs only; and [`rollover_replicated_with_admin_token`] seals
 //! both replicas, reconciles them slot by slot and bucket by bucket, and freezes both under one
 //! fence digest. A write that reached one replica only (a stray post, a timeout) is copied to the
-//! other or, if it conflicts, cleared on both; it never shifts another entry's slot, and no
-//! pickup is gated on a whole-board digest, so no single write can make an epoch unreadable.
+//! other or, if it conflicts, masked on both boards with each replica keeping its own entry in an
+//! operator-visible quarantine ([`quarantine_tcp`]); it never shifts another entry's slot, and no
+//! pickup is gated on a whole-board digest, so no single write can make an epoch unreadable or
+//! erase a receipted entry.
 //!
 //! ## Transport Anonymity & Reaction-Attack Closure
 //! Raw TCP reveals client IP, pickup timing, and retry behavior. Wrapping posts and pickups inside
@@ -87,12 +100,13 @@ use crate::dead_drop::discovery::{
 use crate::dead_drop::{
     content_address, dpf_depth_for, dpf_gen, open_slot, placement_slot, stream_pir_seed, xor_answer,
     xor_query, xor_reconstruct, Board, DeadDropError, DpfKey, EpochBoardManager, FrozenEpochBoard,
-    Receipt, StreamReinsPirePirClient, StreamReinsPirePirServer, StreamRlweHint, XorQuery,
-    PLACEMENT_PROBES,
+    QuarantinedSlot, Receipt, SlotMerge, StreamReinsPirePirClient, StreamReinsPirePirServer,
+    StreamRlweHint, XorQuery, PLACEMENT_PROBES,
 };
 use sha2::{Digest, Sha256};
 use crate::wire::os_random;
 
+/// Per-read timeout of the HTTP client side.
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEADER: u64 = 8 << 10;
 const MAX_RESPONSE: usize = 1 << 30;
@@ -108,6 +122,78 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 pub const DEFAULT_MAX_PIR_INFLIGHT: usize = 8;
 /// Idempotent re-sends of one replicated-post leg after a transport error.
 const POST_LEG_RETRIES: usize = 3;
+/// Requests that may wait for one RLWE server build at a time; more get `503`.
+pub const MAX_RLWE_BUILD_WAITERS: usize = 4;
+
+/// Absolute wall-clock budgets for one HTTP request on the replica. A per-read socket timeout is
+/// not a deadline (a byte every `timeout - 1` keeps it alive forever), so every read and write
+/// recomputes its timeout from the remaining budget and fails `TimedOut` once it is spent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestDeadlines {
+    /// Request line and headers, counted from accept.
+    pub head: Duration,
+    /// Body (and response) budget: `transfer_base + len / min_bytes_per_s`, at most `transfer_max`.
+    pub transfer_base: Duration,
+    pub min_bytes_per_s: u64,
+    pub transfer_max: Duration,
+}
+
+impl Default for RequestDeadlines {
+    fn default() -> Self {
+        RequestDeadlines {
+            head: Duration::from_secs(10),
+            transfer_base: Duration::from_secs(10),
+            min_bytes_per_s: 64 << 10,
+            transfer_max: Duration::from_secs(120),
+        }
+    }
+}
+
+impl RequestDeadlines {
+    fn transfer(&self, len: usize) -> Duration {
+        let rate = Duration::from_millis((len as u64).saturating_mul(1000) / self.min_bytes_per_s.max(1));
+        self.transfer_base.saturating_add(rate).min(self.transfer_max)
+    }
+}
+
+/// A reader over a socket that fails `TimedOut` once `deadline` has passed, and otherwise gives
+/// each `read` only the time that remains.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+fn deadline_remaining(deadline: Instant) -> io::Result<Duration> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(d) if !d.is_zero() => Ok(d),
+        _ => Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline expired")),
+    }
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(deadline_remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+/// `write_all` that gives up at `deadline` however slowly the peer drains the socket.
+fn write_all_by(stream: &mut TcpStream, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        stream.set_write_timeout(Some(deadline_remaining(deadline)?))?;
+        match stream.write(buf) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "peer closed")),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
 
 /// Reconciliation scopes of `/sync-*`: the board and the two directories.
 const SYNC_BOARD: u8 = 0;
@@ -194,7 +280,8 @@ fn lock_board<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, DeadDropE
 // ---------------------------------------------------------------------------------------------
 
 struct CachedRlwe {
-    filled: usize,
+    /// [`Board::revision`] the server was built from (frozen boards never change).
+    revision: u64,
     server: Arc<StreamReinsPirePirServer>,
     hint_bytes: Vec<u8>,
 }
@@ -210,14 +297,23 @@ pub enum DepositAdmission {
 /// while `epoch E` accepts `/post`s without ever rebuilding frozen hints or triggering `409`).
 pub struct Replica {
     manager: Mutex<EpochBoardManager>,
-    /// Remote rollover is refused unless this operator secret is explicitly configured.
-    rollover_admin_token: Option<[u8; 32]>,
+    /// This replica's own operator secret: `/seal`, `/rollover`, `/sync-state`,
+    /// `/sync-quarantine`. Every remote operator route is refused while unset.
+    admin_token: Option<[u8; 32]>,
+    /// The reconciliation secret the peer side presents: `/sync-digests`, `/sync-fetch`,
+    /// `/sync-merge`. Distinct from `admin_token`.
+    sync_token: Option<[u8; 32]>,
     deposit_admission: Option<DepositAdmission>,
     /// Immutable frozen-epoch `StreamReinsPIRe-PIR` servers keyed by epoch (built at most once!).
     rlwe_frozen: Mutex<BTreeMap<u64, Arc<CachedRlwe>>>,
-    /// Serializes cold-miss frozen RLWE precomputation so concurrent `/hint-rlwe` or `/pir-rlwe`
-    /// requests never stampede and build duplicate 256 MiB servers simultaneously.
-    rlwe_frozen_build: Mutex<()>,
+    /// One RLWE server build at a time (frozen or active). Requests that miss the cache wait
+    /// here holding no PIR permit, then re-check the cache, so concurrent cold requests for one
+    /// epoch share one build.
+    rlwe_build: Mutex<()>,
+    /// Requests waiting on or running `rlwe_build`, capped at [`MAX_RLWE_BUILD_WAITERS`].
+    rlwe_build_waiters: AtomicUsize,
+    /// RLWE servers built so far.
+    rlwe_builds: AtomicUsize,
     /// Active-epoch `StreamReinsPIRe-PIR` fallback (only when a client queries before rollover).
     rlwe_active: Mutex<Option<(u64, Arc<CachedRlwe>)>>,
     rlwe_params: StreamParams,
@@ -235,6 +331,17 @@ pub struct Replica {
     /// PIR scans running right now, capped at `max_pir_inflight`.
     pir_inflight: AtomicUsize,
     max_pir_inflight: usize,
+    deadlines: RequestDeadlines,
+}
+
+/// One admitted connection; gives its unit of `connections` back on drop, including on a panic
+/// in the handler or a failed thread spawn.
+struct ConnectionSlot(Arc<Replica>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// A held unit of a counting limit; released on drop.
@@ -288,12 +395,14 @@ impl DropDirectory {
     }
 }
 
-/// The HTTP status a board error maps to (`412` wrong epoch, `409` occupied, `503` sealed).
+/// The HTTP status a board error maps to (`412` wrong epoch, `409` occupied or not sealed for a
+/// merge, `503` sealed or busy).
 fn board_status(e: &DeadDropError) -> u16 {
     match e {
         DeadDropError::PayloadTooLarge { .. } => 413,
         DeadDropError::EpochMismatch { .. } => 412,
-        DeadDropError::Sealed => 503,
+        DeadDropError::Sealed | DeadDropError::Busy(_) => 503,
+        DeadDropError::NotSealed => 409,
         DeadDropError::SlotOccupied { .. } | DeadDropError::BoardFull => 409,
         _ => 400,
     }
@@ -327,10 +436,13 @@ impl Replica {
     ) -> Replica {
         Replica {
             manager: Mutex::new(EpochBoardManager::new(board)),
-            rollover_admin_token: None,
+            admin_token: None,
+            sync_token: None,
             deposit_admission: None,
             rlwe_frozen: Mutex::new(BTreeMap::new()),
-            rlwe_frozen_build: Mutex::new(()),
+            rlwe_build: Mutex::new(()),
+            rlwe_build_waiters: AtomicUsize::new(0),
+            rlwe_builds: AtomicUsize::new(0),
             rlwe_active: Mutex::new(None),
             rlwe_params,
             rlwe_max_precomputed_blocks: usize::MAX,
@@ -341,7 +453,14 @@ impl Replica {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             pir_inflight: AtomicUsize::new(0),
             max_pir_inflight: DEFAULT_MAX_PIR_INFLIGHT,
+            deadlines: RequestDeadlines::default(),
         }
+    }
+
+    /// Replace the per-request wall-clock budgets of [`Self::serve`].
+    pub fn with_request_deadlines(mut self, deadlines: RequestDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
     }
 
     /// Cap concurrently served connections (`503` past the cap) and concurrently running PIR
@@ -358,11 +477,19 @@ impl Replica {
         self
     }
 
-    /// Permit remote rollover only with this 32-byte operator token in the `DRGROLL1` request.
-    /// Without it, every network `/rollover` is refused; [`Self::rollover_direct`] remains local.
-    pub fn with_rollover_admin_token(mut self, token: [u8; 32]) -> Self {
-        self.rollover_admin_token = Some(token);
-        self
+    /// Enable the remote operator routes. `admin` is this replica's own operator secret (seal,
+    /// rollover, state fence, quarantine); `sync` is what the reconciliation coordinator presents
+    /// for the diff / fetch / merge data plane, and is the only token the peer side ever holds.
+    /// The two must differ, or the peer's token would also seal and roll this replica over.
+    /// Without this, every network operator route is refused; [`Self::rollover_direct`] remains
+    /// local.
+    pub fn with_admin_tokens(mut self, admin: [u8; 32], sync: [u8; 32]) -> Result<Self, DeadDropError> {
+        if admin == sync {
+            return Err(DeadDropError::BadParams("admin and sync tokens must differ"));
+        }
+        self.admin_token = Some(admin);
+        self.sync_token = Some(sync);
+        Ok(self)
     }
 
     /// Require one compact `DRGSTMP2` stamp per public HTTP `/post`.
@@ -377,9 +504,9 @@ impl Replica {
         self
     }
 
-    /// The operator request body after `DRGROLL1 || token`, if the token matches.
-    fn admin_body<'b>(&self, body: &'b [u8]) -> Option<&'b [u8]> {
-        let expected = self.rollover_admin_token.as_ref()?;
+    /// The operator request body after `DRGROLL1 || token`, if the token equals `expected`.
+    fn token_body<'b>(expected: Option<&[u8; 32]>, body: &'b [u8]) -> Option<&'b [u8]> {
+        let expected = expected?;
         let head = ROLLOVER_AUTH_MAGIC.len() + expected.len();
         if body.len() < head || &body[..ROLLOVER_AUTH_MAGIC.len()] != ROLLOVER_AUTH_MAGIC {
             return None;
@@ -622,9 +749,25 @@ impl Replica {
         Ok((frozen.digest(), frozen.dpf_answer_batch(keys)?))
     }
 
-    /// Retrieve (or build once for a frozen immutable epoch) the `StreamReinsPIRe-PIR` server & hint.
+    /// The cached RLWE server of `epoch` (newest frozen epoch when `None`): frozen epochs are
+    /// built once, the open epoch whenever its [`Board::revision`] moved.
+    fn rlwe_cached(&self, epoch: u64, active_revision: Option<u64>) -> Result<Option<Arc<CachedRlwe>>, DeadDropError> {
+        Ok(match active_revision {
+            None => lock_board(&self.rlwe_frozen)?.get(&epoch).cloned(),
+            Some(rev) => lock_board(&self.rlwe_active)?
+                .as_ref()
+                .filter(|(ep, entry)| *ep == epoch && entry.revision == rev)
+                .map(|(_, entry)| entry.clone()),
+        })
+    }
+
+    /// Retrieve (or build) the `StreamReinsPIRe-PIR` server & hint of `epoch`.
+    ///
+    /// A cache miss waits on the single build slot without holding a PIR permit; at most
+    /// [`MAX_RLWE_BUILD_WAITERS`] requests wait (`Busy` past that), and each re-checks the cache
+    /// once it holds the slot, so concurrent cold requests for one epoch cost one build.
     fn rlwe_for_epoch(&self, epoch: Option<u64>) -> Result<Arc<CachedRlwe>, DeadDropError> {
-        let (target_epoch, frozen_opt, active_board_opt) = {
+        let (target_epoch, frozen_opt, active_revision) = {
             let mgr = lock_board(&self.manager)?;
             let ep = match epoch {
                 Some(e) => e,
@@ -636,29 +779,22 @@ impl Replica {
             if let Some(f) = mgr.frozen_epoch(ep) {
                 (ep, Some(f), None)
             } else if mgr.active().epoch() == ep {
-                (ep, None, Some(mgr.active().clone()))
+                (ep, None, Some(mgr.active().revision()))
             } else {
                 return Err(DeadDropError::BadParams("requested epoch not found"));
             }
         };
-
-        // Fast immutable path: frozen epochs are built AT MOST ONCE and NEVER invalidated by /post!
-        if let Some(frozen) = frozen_opt {
-            {
-                let cache = lock_board(&self.rlwe_frozen)?;
-                if let Some(entry) = cache.get(&target_epoch) {
-                    return Ok(entry.clone());
-                }
-            }
-            // Serialize cold-miss builds and double-check cache so concurrent requests do not stampede.
-            let _build_guard = lock_board(&self.rlwe_frozen_build)?;
-            {
-                let cache = lock_board(&self.rlwe_frozen)?;
-                if let Some(entry) = cache.get(&target_epoch) {
-                    return Ok(entry.clone());
-                }
-            }
-            let b = frozen.board();
+        if let Some(hit) = self.rlwe_cached(target_epoch, active_revision)? {
+            return Ok(hit);
+        }
+        let Some(_waiting) = Permit::try_acquire(&self.rlwe_build_waiters, MAX_RLWE_BUILD_WAITERS) else {
+            return Err(DeadDropError::Busy("RLWE hint build capacity exhausted"));
+        };
+        let _build = lock_board(&self.rlwe_build)?;
+        if let Some(hit) = self.rlwe_cached(target_epoch, active_revision)? {
+            return Ok(hit);
+        }
+        let build = |b: &Board| -> Result<Arc<CachedRlwe>, DeadDropError> {
             let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
             let (srv, hint) = StreamReinsPirePirServer::new_with_max_precomputed_blocks(
                 b,
@@ -666,11 +802,12 @@ impl Replica {
                 self.rlwe_params,
                 self.rlwe_max_precomputed_blocks,
             )?;
-            let entry = Arc::new(CachedRlwe {
-                filled: b.filled(),
-                server: Arc::new(srv),
-                hint_bytes: hint.to_bytes(),
-            });
+            self.rlwe_builds.fetch_add(1, Ordering::Relaxed);
+            Ok(Arc::new(CachedRlwe { revision: b.revision(), server: Arc::new(srv), hint_bytes: hint.to_bytes() }))
+        };
+
+        if let Some(frozen) = frozen_opt {
+            let entry = build(frozen.board())?;
             let mut cache = lock_board(&self.rlwe_frozen)?;
             cache.insert(target_epoch, entry.clone());
             // Keep cache bounded alongside frozen epoch retention.
@@ -682,29 +819,17 @@ impl Replica {
             return Ok(entry);
         }
 
-        // Un-frozen active epoch fallback.
-        let Some(b) = active_board_opt else {
-            return Err(DeadDropError::BadParams("requested epoch not found"));
-        };
-        let mut cache = lock_board(&self.rlwe_active)?;
-        if let Some((ep, entry)) = cache.as_ref() {
-            if *ep == target_epoch && entry.filled == b.filled() {
-                return Ok(entry.clone());
+        // Open epoch: copy the board as it is now (its revision may have moved since the lookup)
+        // and key the cache on the revision actually built.
+        let board = {
+            let mgr = lock_board(&self.manager)?;
+            if mgr.active().epoch() != target_epoch {
+                return Err(DeadDropError::BadParams("requested epoch not found"));
             }
-        }
-        let seed = stream_pir_seed(b.epoch(), b.n_slots(), b.slot_bytes());
-        let (srv, hint) = StreamReinsPirePirServer::new_with_max_precomputed_blocks(
-            &b,
-            seed,
-            self.rlwe_params,
-            self.rlwe_max_precomputed_blocks,
-        )?;
-        let entry = Arc::new(CachedRlwe {
-            filled: b.filled(),
-            server: Arc::new(srv),
-            hint_bytes: hint.to_bytes(),
-        });
-        *cache = Some((target_epoch, entry.clone()));
+            mgr.active().clone()
+        };
+        let entry = build(&board)?;
+        *lock_board(&self.rlwe_active)? = Some((target_epoch, entry.clone()));
         Ok(entry)
     }
 
@@ -715,7 +840,14 @@ impl Replica {
         ksk_bytes: &[u8],
         query_bytes: &[u8],
     ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
-        let entry = self.rlwe_for_epoch(Some(epoch))?;
+        Self::rlwe_answer_with(&*self.rlwe_for_epoch(Some(epoch))?, ksk_bytes, query_bytes)
+    }
+
+    fn rlwe_answer_with(
+        entry: &CachedRlwe,
+        ksk_bytes: &[u8],
+        query_bytes: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>), DeadDropError> {
         let params = entry.server.params();
         let ksk = KskUpload::from_bytes(ksk_bytes, &params)
             .ok_or(DeadDropError::BadParams("invalid 58-bit KskUpload"))?;
@@ -723,6 +855,33 @@ impl Replica {
             .ok_or(DeadDropError::BadParams("invalid 58-bit StreamQuery"))?;
         let b_star = entry.server.answer(&query, &ksk)?;
         Ok((entry.server.board_digest(), pack_bits(&b_star, STREAM_Q_BITS)))
+    }
+
+    /// `/pir-rlwe`: the server is fetched (or built) before a PIR permit is taken, so a cold build
+    /// never holds scan capacity the DPF/XOR routes need; the permit covers the answer only.
+    fn pir_rlwe(&self, body: &[u8]) -> Reply {
+        let (Some(epoch), Some(ksk_len_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
+            return fail(400, "malformed StreamReinsPIRe-PIR request");
+        };
+        if let Err(e) = self.log(4, body) {
+            return fail(500, e);
+        }
+        let ksk_len = ksk_len_u32 as usize;
+        if ksk_len > body.len().saturating_sub(12) {
+            return fail(400, "truncated KskUpload in /pir-rlwe");
+        }
+        let entry = match self.rlwe_for_epoch(Some(epoch)) {
+            Ok(entry) => entry,
+            Err(e @ DeadDropError::Busy(_)) => return fail(503, e),
+            Err(e) => return fail(400, e),
+        };
+        let Some(_permit) = Permit::try_acquire(&self.pir_inflight, self.max_pir_inflight) else {
+            return fail(503, "PIR scan capacity exhausted");
+        };
+        match Self::rlwe_answer_with(&entry, &body[12..12 + ksk_len], &body[12 + ksk_len..]) {
+            Ok((digest, packed_b_star)) => ok([&digest[..], &packed_b_star].concat()),
+            Err(e) => fail(400, e),
+        }
     }
 
     fn log(&self, kind: u8, q: &[u8]) -> io::Result<()> {
@@ -783,13 +942,23 @@ impl Replica {
                 ok(v.to_string().into_bytes())
             }
             ("POST", "/post") => self.post_http(body),
-            ("POST", "/rollover" | "/seal" | "/sync-state" | "/sync-digests" | "/sync-fetch" | "/sync-merge") => {
-                match self.admin_body(body) {
+            ("POST", "/rollover" | "/seal" | "/sync-state" | "/sync-quarantine") => {
+                match Self::token_body(self.admin_token.as_ref(), body) {
                     Some(rest) => self.admin_route(path, rest),
-                    None => fail(403, "operator route requires the configured operator token"),
+                    None => fail(403, "operator route requires this replica's admin token"),
                 }
             }
-            ("POST", "/pir-xor" | "/pir-dpf" | "/pir-dpf-batch" | "/pir-rlwe") => {
+            ("POST", "/sync-digests" | "/sync-fetch" | "/sync-merge") => {
+                match Self::token_body(self.sync_token.as_ref(), body) {
+                    Some(rest) => self.admin_route(path, rest),
+                    None => fail(403, "reconciliation route requires the sync token"),
+                }
+            }
+            ("POST", "/pir-rlwe") => match self.admit(body) {
+                Ok(request) => self.pir_rlwe(request),
+                Err(reply) => reply,
+            },
+            ("POST", "/pir-xor" | "/pir-dpf" | "/pir-dpf-batch") => {
                 let request = match self.admit(body) {
                     Ok(r) => r,
                     Err(reply) => return reply,
@@ -799,15 +968,13 @@ impl Replica {
                 };
                 self.pir_route(path, q_epoch, request)
             }
-            ("GET", "/hint-rlwe") => {
-                let Some(_permit) = Permit::try_acquire(&self.pir_inflight, self.max_pir_inflight) else {
-                    return fail(503, "PIR scan capacity exhausted");
-                };
-                match self.rlwe_for_epoch(q_epoch) {
-                    Ok(entry) => ok(entry.hint_bytes.clone()),
-                    Err(e) => fail(404, e),
-                }
-            }
+            // A cached hint is a copy; a cold one is built under the bounded single-flight build
+            // slot, never under a PIR scan permit.
+            ("GET", "/hint-rlwe") => match self.rlwe_for_epoch(q_epoch) {
+                Ok(entry) => ok(entry.hint_bytes.clone()),
+                Err(e @ DeadDropError::Busy(_)) => fail(503, e),
+                Err(e) => fail(404, e),
+            },
             _ => fail(404, "no such route"),
         }
     }
@@ -840,6 +1007,7 @@ impl Replica {
                 };
             }
             "/seal" => self.seal_direct().map(|e| e.to_le_bytes().to_vec()),
+            "/sync-quarantine" => self.quarantine_direct().map(|q| encode_quarantine(&q)),
             "/sync-state" => (|| {
                 let epoch = lock_board(&self.manager)?.active().epoch();
                 Ok([&epoch.to_le_bytes()[..], &self.state_digest()?].concat())
@@ -881,6 +1049,12 @@ impl Replica {
             Ok(body) => ok(body),
             Err(e) => fail(board_status(&e), e),
         }
+    }
+
+    /// Board slots the replicas filled differently, with both entries, for the open and retained
+    /// frozen epochs.
+    pub fn quarantine_direct(&self) -> Result<Vec<QuarantinedSlot>, DeadDropError> {
+        Ok(lock_board(&self.manager)?.quarantine().to_vec())
     }
 
     /// Per-entry hashes of the open epoch of one reconciliation scope.
@@ -933,13 +1107,16 @@ impl Replica {
         }
     }
 
-    /// Merge the peer replica's open-epoch `entries` into one reconciliation scope.
+    /// Merge the peer replica's open-epoch `entries` into one reconciliation scope. A board slot
+    /// the two replicas filled differently is masked and quarantined ([`Self::quarantine_direct`]).
     pub fn sync_merge_direct(&self, kind: u8, epoch: u64, entries: &[(u32, Vec<u8>)]) -> Result<(), DeadDropError> {
         match kind {
             SYNC_BOARD => {
                 let mut mgr = lock_board(&self.manager)?;
                 for (i, raw) in entries.iter().filter(|(_, raw)| !raw.is_empty()) {
-                    mgr.merge_slot(epoch, *i as usize, raw)?;
+                    if let SlotMerge::Quarantined { .. } = mgr.merge_slot(epoch, *i as usize, raw)? {
+                        eprintln!("dead drop: epoch {epoch} slot {i}: replicas disagree; both entries quarantined");
+                    }
                 }
                 Ok(())
             }
@@ -1047,32 +1224,13 @@ impl Replica {
                     Err(e) => fail(400, e),
                 }
             }
-            "/pir-rlwe" => {
-                let (Some(epoch), Some(ksk_len_u32)) = (read_u64_le(body, 0), read_u32_le(body, 8)) else {
-                    return fail(400, "malformed StreamReinsPIRe-PIR request");
-                };
-                if let Err(e) = self.log(4, body) {
-                    return fail(500, e);
-                }
-                let ksk_len = ksk_len_u32 as usize;
-                if ksk_len > body.len().saturating_sub(12) {
-                    return fail(400, "truncated KskUpload in /pir-rlwe");
-                }
-                let ksk_bytes = &body[12..12 + ksk_len];
-                let query_bytes = &body[12 + ksk_len..];
-                match self.rlwe_answer_direct(epoch, ksk_bytes, query_bytes) {
-                    Ok((digest, packed_b_star)) => ok([&digest[..], &packed_b_star].concat()),
-                    Err(e) => fail(400, e),
-                }
-            }
             _ => fail(404, "no such route"),
         }
     }
 
     fn handle(&self, stream: TcpStream) -> io::Result<()> {
+        let accepted = Instant::now();
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
         let max_body = {
             let mgr = self
                 .manager
@@ -1081,18 +1239,28 @@ impl Replica {
             let b = mgr.active();
             (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes() + 64)
         };
-        let mut r = BufReader::new(stream.try_clone()?);
+        let mut r = BufReader::new(DeadlineReader {
+            stream: stream.try_clone()?,
+            deadline: accepted + self.deadlines.head,
+        });
         let reply = match read_head(&mut r) {
             Ok((line, len)) if len <= max_body => {
+                r.get_mut().deadline = Instant::now() + self.deadlines.transfer(len);
                 let mut body = vec![0; len];
-                r.read_exact(&mut body)?;
-                let mut parts = line.split_whitespace();
-                match (parts.next(), parts.next()) {
-                    (Some(m), Some(p)) => self.route(m, p, &body),
-                    _ => fail(400, "malformed request line"),
+                match r.read_exact(&mut body) {
+                    Ok(()) => {
+                        let mut parts = line.split_whitespace();
+                        match (parts.next(), parts.next()) {
+                            (Some(m), Some(p)) => self.route(m, p, &body),
+                            _ => fail(400, "malformed request line"),
+                        }
+                    }
+                    Err(e) if is_timeout(&e) => fail(408, "request body deadline expired"),
+                    Err(e) => return Err(e),
                 }
             }
             Ok(_) => fail(413, "request body too large"),
+            Err(e) if is_timeout(&e) => fail(408, "request head deadline expired"),
             Err(e) => fail(400, e),
         };
         let mut w = stream;
@@ -1101,14 +1269,33 @@ impl Replica {
             reply.status,
             reply.body.len()
         );
-        w.write_all(&[head.as_bytes(), &reply.body].concat())
+        let out = [head.as_bytes(), &reply.body].concat();
+        let deadline = Instant::now() + self.deadlines.transfer(out.len());
+        write_all_by(&mut w, &out, deadline)
     }
 
     /// Accept connections, one thread each, at most `max_connections` at a time; a connection
-    /// past the cap is closed unanswered.
+    /// past the cap is closed unanswered. Each admitted connection lives at most the
+    /// [`RequestDeadlines`] budgets plus the time its route runs.
     pub fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         for stream in listener.incoming() {
-            let stream = stream?;
+            let stream = match stream {
+                Ok(s) => s,
+                // Out of descriptors, or a connection that died in the backlog: keep serving.
+                Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
             let admitted = self
                 .connections
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.max_connections).then_some(n + 1))
@@ -1117,14 +1304,16 @@ impl Replica {
                 drop(stream);
                 continue;
             }
-            let me = self.clone();
-            std::thread::spawn(move || {
-                let result = me.handle(stream);
-                me.connections.fetch_sub(1, Ordering::AcqRel);
-                if let Err(e) = result {
+            let slot = ConnectionSlot(self.clone());
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let slot = slot;
+                if let Err(e) = slot.0.handle(stream) {
                     eprintln!("dead drop connection: {e}");
                 }
             });
+            if let Err(e) = spawned {
+                eprintln!("dead drop connection thread: {e}");
+            }
         }
         Ok(())
     }
@@ -1164,6 +1353,45 @@ fn decode_entries(buf: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
         let b = buf.get(off..off.checked_add(len)?)?;
         out.push((i, b.to_vec()));
         off += len;
+    }
+    (off == buf.len()).then_some(out)
+}
+
+/// `count_le4 || [epoch_le8 || slot_le8 || local_len_le4 || local || peer_len_le4 || peer]*`.
+fn encode_quarantine(q: &[QuarantinedSlot]) -> Vec<u8> {
+    let mut out = (q.len() as u32).to_le_bytes().to_vec();
+    for r in q {
+        out.extend_from_slice(&r.epoch.to_le_bytes());
+        out.extend_from_slice(&(r.slot as u64).to_le_bytes());
+        for b in [&r.local, &r.peer] {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+    }
+    out
+}
+
+fn decode_quarantine(buf: &[u8]) -> Option<Vec<QuarantinedSlot>> {
+    let count = read_u32_le(buf, 0)? as usize;
+    if count > buf.len() / 24 {
+        return None;
+    }
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    let take = |off: &mut usize| -> Option<Vec<u8>> {
+        let len = read_u32_le(buf, *off)? as usize;
+        *off += 4;
+        let b = buf.get(*off..off.checked_add(len)?)?.to_vec();
+        *off += len;
+        Some(b)
+    };
+    for _ in 0..count {
+        let epoch = read_u64_le(buf, off)?;
+        let slot = usize::try_from(read_u64_le(buf, off + 8)?).ok()?;
+        off += 16;
+        let local = take(&mut off)?;
+        let peer = take(&mut off)?;
+        out.push(QuarantinedSlot { epoch, slot, local, peer });
     }
     (off == buf.len()).then_some(out)
 }
@@ -1310,8 +1538,23 @@ fn both<A: Send, B: Send>(f0: impl FnOnce() -> A + Send, f1: impl FnOnce() -> B 
     })
 }
 
+/// The two secrets a coordinator holds for one replica: its `admin` token (seal, state fence,
+/// rollover, quarantine) and its `sync` token (diff, fetch, merge). See
+/// [`Replica::with_admin_tokens`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplicaTokens {
+    pub admin: [u8; 32],
+    pub sync: [u8; 32],
+}
+
 fn admin_request(addr: SocketAddr, path: &str, token: &[u8; 32], rest: &[u8]) -> Result<Vec<u8>, DropError> {
     request(addr, "POST", path, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, rest].concat())
+}
+
+/// The quarantined slot conflicts of one replica (its `admin` token).
+pub fn quarantine_tcp(addr: SocketAddr, admin_token: &[u8; 32]) -> Result<Vec<QuarantinedSlot>, DropError> {
+    decode_quarantine(&admin_request(addr, "/sync-quarantine", admin_token, &[])?)
+        .ok_or(DropError::Protocol("bad /sync-quarantine"))
 }
 
 fn rollover_request(addr: SocketAddr, body: &[u8]) -> Result<RolloverMeta, DropError> {
@@ -1346,13 +1589,14 @@ const SYNC_CHUNK_BYTES: usize = 1 << 20;
 
 /// Reconcile the open epoch of two replicas slot by slot (board) and bucket by bucket (both
 /// directories): diff the per-entry hashes, fetch each side's differing entries, and merge them
-/// into the other side. Returns the number of entries that differed. Seal both replicas first
-/// ([`rollover_replicated_with_admin_token`] does) or new writes can reopen the difference.
-pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &[u8; 32]) -> Result<usize, DropError> {
+/// into the other side, presenting each replica its own `sync` token. Returns the number of
+/// entries that differed. Both replicas must be sealed ([`rollover_replicated_with_admin_token`]
+/// seals them); merges into an unsealed replica are refused.
+pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], tokens: &[ReplicaTokens; 2]) -> Result<usize, DropError> {
     let mut differed = 0usize;
     for kind in [SYNC_BOARD, SYNC_NOTES, SYNC_HANDSHAKE] {
-        let digests = |addr| admin_request(addr, "/sync-digests", token, &[kind]);
-        let (da, db) = both(|| digests(replicas[0]), || digests(replicas[1]));
+        let digests = |r: usize| admin_request(replicas[r], "/sync-digests", &tokens[r].sync, &[kind]);
+        let (da, db) = both(|| digests(0), || digests(1));
         let (da, db) = match (da, db) {
             (Ok(a), Ok(b)) => (a, b),
             // Both replicas lack this directory: nothing to reconcile.
@@ -1373,8 +1617,9 @@ pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &
         }
         let diff: Vec<u32> = (0..ha.len() as u32).filter(|&i| ha[i as usize] != hb[i as usize]).collect();
         differed += diff.len();
-        // Fetch both sides' entries before merging either way, so conflicts clear on both.
-        let fetch = |addr: SocketAddr| -> Result<Vec<(u32, Vec<u8>)>, DropError> {
+        // Fetch both sides' entries before merging either way, so a conflict masks the slot on
+        // both and each side quarantines its own entry.
+        let fetch = |r: usize| -> Result<Vec<(u32, Vec<u8>)>, DropError> {
             let mut out = Vec::with_capacity(diff.len());
             for chunk in diff.chunks((SYNC_CHUNK_BYTES / 4096).max(1)) {
                 let mut rest = vec![kind];
@@ -1383,14 +1628,14 @@ pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &
                 for i in chunk {
                     rest.extend_from_slice(&i.to_le_bytes());
                 }
-                let raw = admin_request(addr, "/sync-fetch", token, &rest)?;
+                let raw = admin_request(replicas[r], "/sync-fetch", &tokens[r].sync, &rest)?;
                 out.extend(decode_entries(&raw).ok_or(DropError::Protocol("bad /sync-fetch"))?);
             }
             Ok(out)
         };
-        let (from_a, from_b) = both(|| fetch(replicas[0]), || fetch(replicas[1]));
+        let (from_a, from_b) = both(|| fetch(0), || fetch(1));
         let (from_a, from_b) = (from_a?, from_b?);
-        let merge = |addr: SocketAddr, entries: &[(u32, Vec<u8>)]| -> Result<(), DropError> {
+        let merge = |r: usize, entries: &[(u32, Vec<u8>)]| -> Result<(), DropError> {
             let mut start = 0usize;
             while start < entries.len() {
                 let mut end = start + 1;
@@ -1402,12 +1647,12 @@ pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &
                 let mut rest = vec![kind];
                 rest.extend_from_slice(&ea.to_le_bytes());
                 rest.extend_from_slice(&encode_entries(&entries[start..end]));
-                admin_request(addr, "/sync-merge", token, &rest)?;
+                admin_request(replicas[r], "/sync-merge", &tokens[r].sync, &rest)?;
                 start = end;
             }
             Ok(())
         };
-        let (ma, mb) = both(|| merge(replicas[0], &from_b), || merge(replicas[1], &from_a));
+        let (ma, mb) = both(|| merge(0, &from_b), || merge(1, &from_a));
         ma?;
         mb?;
     }
@@ -1425,30 +1670,31 @@ pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, Dr
     Ok(a)
 }
 
-/// The operator's replicated rollover: seal both replicas, reconcile them
+/// The operators' replicated rollover: seal both replicas, reconcile them
 /// ([`reconcile_replicated_with_admin_token`]), confirm they hold one state, and freeze both
-/// under that state as a fence. The frozen boards are then identical, which is what two-server
-/// PIR needs; a write that reached one replica only cannot make the epoch unreadable.
-pub fn rollover_replicated_with_admin_token(replicas: [SocketAddr; 2], token: &[u8; 32]) -> Result<RolloverMeta, DropError> {
+/// under that state as a fence. Each replica sees only its own tokens. The frozen boards are
+/// then identical, which is what two-server PIR needs; a write that reached one replica only
+/// cannot make the epoch unreadable, and a conflicting one is quarantined, not erased.
+pub fn rollover_replicated_with_admin_token(replicas: [SocketAddr; 2], tokens: &[ReplicaTokens; 2]) -> Result<RolloverMeta, DropError> {
     let (sa, sb) = both(
-        || admin_request(replicas[0], "/seal", token, &[]),
-        || admin_request(replicas[1], "/seal", token, &[]),
+        || admin_request(replicas[0], "/seal", &tokens[0].admin, &[]),
+        || admin_request(replicas[1], "/seal", &tokens[1].admin, &[]),
     );
     if sa? != sb? {
         return Err(DropError::ReplicaMismatch);
     }
-    reconcile_replicated_with_admin_token(replicas, token)?;
+    reconcile_replicated_with_admin_token(replicas, tokens)?;
     let (fa, fb) = both(
-        || admin_request(replicas[0], "/sync-state", token, &[]),
-        || admin_request(replicas[1], "/sync-state", token, &[]),
+        || admin_request(replicas[0], "/sync-state", &tokens[0].admin, &[]),
+        || admin_request(replicas[1], "/sync-state", &tokens[1].admin, &[]),
     );
     let (fa, fb) = (fa?, fb?);
     if fa != fb || fa.len() != 40 {
         return Err(DropError::ReplicaMismatch);
     }
     let fence = &fa[8..];
-    let fenced = |addr| rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, fence].concat());
-    let (a, b) = both(|| fenced(replicas[0]), || fenced(replicas[1]));
+    let fenced = |addr, token: &[u8; 32]| rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, fence].concat());
+    let (a, b) = both(|| fenced(replicas[0], &tokens[0].admin), || fenced(replicas[1], &tokens[1].admin));
     let (a, b) = (a?, b?);
     if a != b {
         return Err(DropError::ReplicaMismatch);
@@ -2797,7 +3043,16 @@ mod tests {
     use dregg_onion::conveyor::CohortSize;
     use dregg_onion::stamps::{PqStampMint, StampMsg, TierMintKeys};
 
-    const TEST_ADMIN_TOKEN: [u8; 32] = [0xA7; 32];
+    /// Distinct per-replica tokens: replica `i` accepts only `TEST_TOKENS[i]`.
+    const TEST_TOKENS: [ReplicaTokens; 2] = [
+        ReplicaTokens { admin: [0xA7; 32], sync: [0x5A; 32] },
+        ReplicaTokens { admin: [0xB7; 32], sync: [0x5B; 32] },
+    ];
+    const TEST_ADMIN_TOKEN: [u8; 32] = TEST_TOKENS[0].admin;
+
+    fn with_test_tokens(rep: Replica, i: usize) -> Replica {
+        rep.with_admin_tokens(TEST_TOKENS[i].admin, TEST_TOKENS[i].sync).unwrap()
+    }
 
     fn spawn_configured_replica(rep: Replica) -> (SocketAddr, Arc<Replica>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2814,16 +3069,16 @@ mod tests {
         spawn_configured_replica(Replica::with_rlwe_params(board, None, rlwe_params))
     }
 
-    fn spawn_admin_replica(board: Board, rlwe_params: StreamParams) -> (SocketAddr, Arc<Replica>) {
-        spawn_configured_replica(
-            Replica::with_rlwe_params(board, None, rlwe_params).with_rollover_admin_token(TEST_ADMIN_TOKEN),
-        )
+    fn spawn_admin_replica(board: Board, rlwe_params: StreamParams, i: usize) -> (SocketAddr, Arc<Replica>) {
+        spawn_configured_replica(with_test_tokens(Replica::with_rlwe_params(board, None, rlwe_params), i))
     }
 
-    fn spawn_full_admin_replica(epoch: u64) -> (SocketAddr, Arc<Replica>) {
+    fn spawn_full_admin_replica(epoch: u64, i: usize) -> (SocketAddr, Arc<Replica>) {
         spawn_configured_replica(
-            Replica::with_rlwe_params(Board::new(epoch, 32, 512).unwrap(), None, StreamParams::insecure_test(8))
-                .with_rollover_admin_token(TEST_ADMIN_TOKEN)
+            with_test_tokens(
+                Replica::with_rlwe_params(Board::new(epoch, 32, 512).unwrap(), None, StreamParams::insecure_test(8)),
+                i,
+            )
                 .with_discovery(16, 4)
                 .unwrap()
                 .with_handshake(8, 2)
@@ -2838,8 +3093,8 @@ mod tests {
     /// replica's open epoch mid-pickup.
     #[test]
     fn dd1_single_replica_writes_cannot_make_a_reconciled_epoch_unreadable() {
-        let (a, rep_a) = spawn_full_admin_replica(70);
-        let (b, rep_b) = spawn_full_admin_replica(70);
+        let (a, rep_a) = spawn_full_admin_replica(70, 0);
+        let (b, rep_b) = spawn_full_admin_replica(70, 1);
         let replicas = [a, b];
         let mut tickets = Vec::new();
         for i in 0..5u8 {
@@ -2855,7 +3110,7 @@ mod tests {
         }
         assert_ne!(rep_a.state_digest().unwrap(), rep_b.state_digest().unwrap());
 
-        let roll = rollover_replicated_with_admin_token(replicas, &TEST_ADMIN_TOKEN).unwrap();
+        let roll = rollover_replicated_with_admin_token(replicas, &TEST_TOKENS).unwrap();
         assert_eq!((roll.frozen_epoch, roll.active_epoch), (70, 71));
         let (ma, mb) = (epoch_meta(a).unwrap(), epoch_meta(b).unwrap());
         assert_eq!(ma.frozen_epochs, mb.frozen_epochs);
@@ -2896,7 +3151,7 @@ mod tests {
         let wrong_fence = [ROLLOVER_AUTH_MAGIC.as_slice(), &TEST_ADMIN_TOKEN, &[0u8; 32]].concat();
         assert!(matches!(rollover_request(a, &wrong_fence), Err(DropError::Http { status: 409, .. })));
         // Every operator route is refused without the token.
-        for route in ["/seal", "/sync-state", "/sync-digests", "/sync-fetch", "/sync-merge"] {
+        for route in ["/seal", "/sync-state", "/sync-quarantine", "/sync-digests", "/sync-fetch", "/sync-merge"] {
             assert!(matches!(request(b, "POST", route, &[0u8]), Err(DropError::Http { status: 403, .. })));
         }
     }
@@ -2929,6 +3184,176 @@ mod tests {
         assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(2, 2)).status, 503);
         drop(held);
         assert_eq!(rep.route("POST", "/pir-dpf-batch", &batch(2, 2)).status, 200);
+    }
+
+    /// Read a whole HTTP response (or what arrived before the server closed) within `limit`.
+    fn read_reply(s: &mut TcpStream, limit: Duration) -> (String, Duration) {
+        let t = Instant::now();
+        s.set_read_timeout(Some(limit)).unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        (String::from_utf8_lossy(&out).into_owned(), t.elapsed())
+    }
+
+    /// GLM A1 (+A8): a client that sends `POST /post HTTP/1.1\r\n` and then dribbles header
+    /// bytes, or a declared body, far faster than any per-read timeout is cut at the absolute
+    /// request deadline with `408`, its connection slot comes back, and the replica serves the
+    /// next client although both connection slots were taken by dribblers.
+    #[test]
+    fn glm_a1_dribbling_request_is_cut_at_the_absolute_deadline() {
+        let deadlines = RequestDeadlines {
+            head: Duration::from_millis(400),
+            transfer_base: Duration::from_millis(400),
+            min_bytes_per_s: 1 << 20,
+            transfer_max: Duration::from_secs(1),
+        };
+        let (addr, rep) = spawn_configured_replica(
+            Replica::with_rlwe_params(Board::new(1, 8, 128).unwrap(), None, StreamParams::insecure_test(8))
+                .with_limits(2, 1)
+                .with_request_deadlines(deadlines),
+        );
+        let dribble = |first: &'static [u8]| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(first).unwrap();
+            let mut w = s.try_clone().unwrap();
+            std::thread::spawn(move || {
+                // One byte per 100 ms: every single read returns well inside any timeout.
+                for _ in 0..100 {
+                    if w.write_all(b"X").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            s
+        };
+        let mut head = dribble(b"POST /post HTTP/1.1\r\n");
+        let mut body = dribble(b"POST /post HTTP/1.1\r\nContent-Length: 4096\r\n\r\n");
+        // Both connection slots are held by dribblers.
+        let t = Instant::now();
+        while rep.connections.load(Ordering::Acquire) < 2 {
+            assert!(t.elapsed() < Duration::from_secs(2), "dribblers were never admitted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (head_reply, head_took) = read_reply(&mut head, Duration::from_secs(5));
+        let (body_reply, body_took) = read_reply(&mut body, Duration::from_secs(5));
+        assert!(head_reply.starts_with("HTTP/1.1 408"), "{head_reply:?}");
+        assert!(body_reply.starts_with("HTTP/1.1 408"), "{body_reply:?}");
+        assert!(head_took < Duration::from_secs(2), "head held for {head_took:?}");
+        assert!(body_took < Duration::from_secs(2), "body held for {body_took:?}");
+        let t = Instant::now();
+        while rep.connections.load(Ordering::Acquire) != 0 && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rep.connections.load(Ordering::Acquire), 0, "connection slots leaked");
+        assert_eq!(epoch_meta(addr).unwrap().epoch, 1);
+        assert_eq!(post(addr, b"after the dribblers").unwrap().epoch, 1);
+    }
+
+    /// GLM A4: replica B is corrupt. After an entry X was receipted at slot `s` on both replicas,
+    /// B swaps its slot `s` for a different well-formed entry Y. The operators' reconcile masks
+    /// `s` on both boards, so the frozen boards still agree, and A keeps X in its quarantine,
+    /// where the receipt opens it. B's side of the tokens cannot seal or roll A over, and a merge
+    /// into A outside the sealed window is refused.
+    #[test]
+    fn glm_a4_corrupt_replica_cannot_erase_a_receipted_entry_or_drive_the_peer_operator_routes() {
+        let (a, rep_a) = spawn_full_admin_replica(80, 0);
+        let (b, rep_b) = spawn_full_admin_replica(80, 1);
+        let replicas = [a, b];
+        let x = submit(replicas, b"receipted X").unwrap();
+        let other = submit(replicas, b"an unrelated honest entry").unwrap();
+        let s = x.receipt.slot;
+        let honest_raw = rep_a.sync_fetch_direct(SYNC_BOARD, 80, &[s as u32]).unwrap()[0].1.clone();
+        rep_b.manager.lock().unwrap().active_mut_for_test().overwrite_slot_for_test(s, b"planted Y");
+        let planted_raw = rep_b.sync_fetch_direct(SYNC_BOARD, 80, &[s as u32]).unwrap()[0].1.clone();
+        assert_ne!(honest_raw, planted_raw);
+
+        let roll = rollover_replicated_with_admin_token(replicas, &TEST_TOKENS).unwrap();
+        assert_eq!((roll.frozen_epoch, roll.active_epoch), (80, 81));
+        assert_eq!(epoch_meta(a).unwrap().frozen_epochs, epoch_meta(b).unwrap().frozen_epochs);
+
+        // X survives on A, quarantined and recoverable with its receipt.
+        let qa = quarantine_tcp(a, &TEST_TOKENS[0].admin).unwrap();
+        assert_eq!(qa, vec![QuarantinedSlot { epoch: 80, slot: s, local: honest_raw.clone(), peer: planted_raw.clone() }]);
+        let recovered = open_slot(&qa[0].local, &x.receipt).unwrap();
+        assert_eq!(unseal(&x.key, 80, &recovered).unwrap(), b"receipted X");
+        let qb = quarantine_tcp(b, &TEST_TOKENS[1].admin).unwrap();
+        assert_eq!((qb[0].local.clone(), qb[0].peer.clone()), (planted_raw, honest_raw));
+        // The PIR slot is masked on both; every other receipt still picks up.
+        let mut rng = os_rng();
+        assert!(pickup_dpf_tcp(replicas, &x.receipt, &mut rng).is_err());
+        assert_eq!(unseal(&other.key, 80, &pickup_dpf_tcp(replicas, &other.receipt, &mut rng).unwrap()).unwrap(),
+            b"an unrelated honest entry");
+
+        // What B's side holds for A is A's sync token; it drives no operator route of A.
+        for token in [&TEST_TOKENS[0].sync, &TEST_TOKENS[1].admin, &TEST_TOKENS[1].sync] {
+            for route in ["/seal", "/rollover", "/sync-state", "/sync-quarantine"] {
+                assert!(
+                    matches!(admin_request(a, route, token, &[]), Err(DropError::Http { status: 403, .. })),
+                    "{route} accepted a token that is not A's admin token"
+                );
+            }
+        }
+        assert_eq!(epoch_meta(a).unwrap().epoch, 81);
+        let live = post(a, b"A still takes writes").expect("A was sealed by a peer token");
+        // The sync token reaches the data plane only, and merges need A's own seal.
+        let entry = rep_a.sync_fetch_direct(SYNC_BOARD, 81, &[live.slot as u32]).unwrap()[0].1.clone();
+        assert!(!entry.is_empty());
+        let free = (0..32u32).find(|&i| rep_a.sync_fetch_direct(SYNC_BOARD, 81, &[i]).unwrap()[0].1.is_empty()).unwrap();
+        let mut rest = vec![SYNC_BOARD];
+        rest.extend_from_slice(&81u64.to_le_bytes());
+        rest.extend_from_slice(&encode_entries(&[(free, entry)]));
+        assert!(matches!(admin_request(a, "/sync-merge", &TEST_TOKENS[1].sync, &rest), Err(DropError::Http { status: 403, .. })));
+        assert!(matches!(admin_request(a, "/sync-merge", &TEST_TOKENS[0].sync, &rest), Err(DropError::Http { status: 409, .. })));
+        // Equal admin and sync tokens are refused at configuration time.
+        assert!(Replica::new(Board::new(1, 4, 64).unwrap(), None).with_admin_tokens([1; 32], [1; 32]).is_err());
+    }
+
+    /// GLM A5: while an RLWE server build is running, cold `/hint-rlwe` requests wait for it
+    /// without holding any PIR scan permit, so `/pir-dpf` is still answered at
+    /// `.with_limits(_, 1)`; past the waiter cap a cold request gets `503` at once; the waiters
+    /// share one build; the open epoch's cache follows the board revision.
+    #[test]
+    fn glm_a5_cold_hint_builds_do_not_starve_pir_scans_and_share_one_build() {
+        let rep = Arc::new(
+            Replica::with_rlwe_params(Board::new(5, 64, 256).unwrap(), None, StreamParams::insecure_test(8))
+                .with_limits(8, 1),
+        );
+        rep.post_direct(b"x").unwrap();
+        rep.rollover_direct().unwrap();
+        let mut dpf = 5u64.to_le_bytes().to_vec();
+        let [k, _] = dpf_gen(64, 1, &mut os_rng()).unwrap();
+        dpf.extend_from_slice(&k.to_bytes());
+
+        let build_in_progress = rep.rlwe_build.lock().unwrap();
+        let hints: Vec<_> = (0..MAX_RLWE_BUILD_WAITERS)
+            .map(|_| {
+                let rep = rep.clone();
+                std::thread::spawn(move || {
+                    let r = rep.route("GET", "/hint-rlwe?epoch=5", &[]);
+                    (r.status, r.body)
+                })
+            })
+            .collect();
+        let t = Instant::now();
+        while rep.rlwe_build_waiters.load(Ordering::Acquire) < MAX_RLWE_BUILD_WAITERS {
+            assert!(t.elapsed() < Duration::from_secs(5), "hint requests never queued for the build");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rep.route("POST", "/pir-dpf", &dpf).status, 200, "cold hints starved the DPF scan");
+        assert_eq!(rep.route("GET", "/hint-rlwe?epoch=5", &[]).status, 503);
+        drop(build_in_progress);
+        let got: Vec<(u16, Vec<u8>)> = hints.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(got.iter().all(|(st, body)| *st == 200 && *body == got[0].1));
+        assert_eq!(rep.rlwe_builds.load(Ordering::Relaxed), 1, "concurrent cold requests built more than once");
+
+        // The open epoch rebuilds when its content changes and not otherwise.
+        assert_eq!(rep.route("GET", "/hint-rlwe?epoch=6", &[]).status, 200);
+        assert_eq!(rep.route("GET", "/hint-rlwe?epoch=6", &[]).status, 200);
+        assert_eq!(rep.rlwe_builds.load(Ordering::Relaxed), 2);
+        rep.post_direct(b"y").unwrap();
+        assert_eq!(rep.route("GET", "/hint-rlwe?epoch=6", &[]).status, 200);
+        assert_eq!(rep.rlwe_builds.load(Ordering::Relaxed), 3);
     }
 
     /// DD-4: the two shares are in flight at once. Each side waits for the other to have started;
@@ -2993,7 +3418,7 @@ mod tests {
         open_rep.rollover_direct().unwrap();
         assert_eq!(epoch_meta(open_addr).unwrap().epoch, 11);
 
-        let (admin_addr, _) = spawn_admin_replica(Board::new(20, 8, 64).unwrap(), params);
+        let (admin_addr, _) = spawn_admin_replica(Board::new(20, 8, 64).unwrap(), params, 0);
         let wrong = [0x11; 32];
         assert!(matches!(
             rollover_tcp_with_admin_token(admin_addr, &wrong),
@@ -3033,8 +3458,8 @@ mod tests {
         let b0 = Board::new(10, 64, 4096).unwrap();
         let b1 = Board::new(10, 64, 4096).unwrap();
         let params = StreamReinsPireProfile::Everyday80.params();
-        let (addr0, _r0) = spawn_admin_replica(b0, params);
-        let (addr1, _r1) = spawn_admin_replica(b1, params);
+        let (addr0, _r0) = spawn_admin_replica(b0, params, 0);
+        let (addr1, _r1) = spawn_admin_replica(b1, params, 1);
         let replicas = [addr0, addr1];
 
         // Post 20 4 KiB-class sealed payloads into epoch 10.
@@ -3049,7 +3474,7 @@ mod tests {
         }
 
         // Roll over epoch 10 -> frozen immutable epoch 10; open active epoch 11!
-        let roll = rollover_replicated_with_admin_token(replicas, &TEST_ADMIN_TOKEN).unwrap();
+        let roll = rollover_replicated_with_admin_token(replicas, &TEST_TOKENS).unwrap();
         assert_eq!((roll.frozen_epoch, roll.active_epoch, roll.filled), (10, 11, 20));
 
         // Legacy /hint and /pir-lwe routes are permanently removed (404).

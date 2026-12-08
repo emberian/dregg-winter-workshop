@@ -474,8 +474,12 @@ impl DiscoveryDirectoryManager {
         self.sealed = true;
     }
 
-    /// Operator-only reconciliation write into the open epoch.
+    /// Operator-only reconciliation write into the open epoch; refused unless sealed, like
+    /// [`super::EpochBoardManager::merge_slot`].
     pub fn merge_bucket(&mut self, epoch: u64, bucket: u32, rows: &[Vec<u8>]) -> Result<(), DeadDropError> {
+        if !self.sealed {
+            return Err(DeadDropError::NotSealed);
+        }
         if epoch != self.active.epoch() {
             return Err(DeadDropError::EpochMismatch { have: epoch, want: self.active.epoch() });
         }

@@ -438,8 +438,19 @@ pub const PREAUTH_MAX_STRIKES: u8 = 4;
 pub const PREAUTH_ID_LEN: usize = 8;
 /// Ticks either side of the relay clock for which circuit ids are indexed.
 const PREAUTH_TICK_WINDOW: u64 = 2;
-/// Most ticks indexed at once by a relay without an attached clock.
+/// Most ticks indexed at once.
 const PREAUTH_MAX_INDEXED_TICKS: usize = 4;
+/// Ticks a circuit may go without a packet passing its pre-screen before a full table evicts it to
+/// admit a new circuit.
+pub const PREAUTH_IDLE_TICKS: u64 = 32;
+
+/// Whether `t` is within [`PREAUTH_TICK_WINDOW`] of the relay tick `now`.
+fn preauth_tick_live(t: u64, now: u64) -> bool {
+    t.saturating_add(PREAUTH_TICK_WINDOW) >= now && t <= now.saturating_add(PREAUTH_TICK_WINDOW)
+}
+
+/// One key of [`PreauthTable::index`]: direction, tick, per-tick circuit id.
+type PreauthIndexKey = (u8, u64, [u8; PREAUTH_ID_LEN]);
 
 /// One circuit's revocable pre-screen state at one relay.
 struct PreauthCircuit {
@@ -448,6 +459,12 @@ struct PreauthCircuit {
     strikes: u8,
     tick: u64,
     decaps: u16,
+    /// Latest tick a packet passed this circuit's pre-screen (or its start tick, before any did),
+    /// never more than [`PREAUTH_TICK_WINDOW`] past the relay tick at the time.
+    last_use: u64,
+    /// This circuit's keys in the index: one per direction per indexed tick, so at most
+    /// `2 * PREAUTH_MAX_INDEXED_TICKS`. Dropping the circuit removes exactly these.
+    keys: Vec<PreauthIndexKey>,
 }
 
 /// Per-circuit pre-screen cookies replacing one epoch-wide cookie: a cookie learned from one
@@ -457,12 +474,22 @@ struct PreauthCircuit {
 /// The `16 B` field on the wire is `id || mac`: `id = BLAKE3(cookie, dir, tick)[..8]` changes every
 /// tick, so the field links no two ticks of a circuit for an observer; the relay finds the circuit
 /// through an index of the ids of the ticks around its clock.
+///
+/// Every index entry `key -> tag` is listed in `circuits[tag].keys`, so dropping a circuit costs
+/// its own keys rather than a scan of the index, and a rotation expiring `n` circuits costs `O(n)`
+/// under the relay's lock. Circuits are also ordered by `last_use`, so a full table evicts its least
+/// recently used circuit, once idle for [`PREAUTH_IDLE_TICKS`], in `O(log n)`.
 struct PreauthTable {
     circuits: HashMap<[u8; 16], PreauthCircuit>,
-    index: HashMap<(u8, u64, [u8; PREAUTH_ID_LEN]), [u8; 16]>,
+    index: HashMap<PreauthIndexKey, [u8; 16]>,
     indexed_ticks: BTreeSet<u64>,
+    /// `(last_use, tag)` of every circuit, least recently used first.
+    by_last_use: BTreeSet<(u64, [u8; 16])>,
     generation: u64,
     cap: usize,
+    /// Index entries visited while dropping circuits and ticks.
+    #[cfg(test)]
+    teardown_visits: u64,
 }
 
 impl PreauthTable {
@@ -471,8 +498,11 @@ impl PreauthTable {
             circuits: HashMap::new(),
             index: HashMap::new(),
             indexed_ticks: BTreeSet::new(),
+            by_last_use: BTreeSet::new(),
             generation: 0,
             cap,
+            #[cfg(test)]
+            teardown_visits: 0,
         }
     }
 
@@ -480,12 +510,25 @@ impl PreauthTable {
         c.generation + 1 >= self.generation
     }
 
-    fn drop_circuit(&mut self, tag: &[u8; 16]) -> bool {
-        let found = self.circuits.remove(tag).is_some();
-        if found {
-            self.index.retain(|_, t| t != tag);
+    /// Remove `key` from the index if it still names `tag`; a colliding id registered later by
+    /// another circuit keeps its entry.
+    fn unindex(index: &mut HashMap<PreauthIndexKey, [u8; 16]>, key: &PreauthIndexKey, tag: &[u8; 16]) {
+        if index.get(key) == Some(tag) {
+            index.remove(key);
         }
-        found
+    }
+
+    fn drop_circuit(&mut self, tag: &[u8; 16]) -> bool {
+        let Some(c) = self.circuits.remove(tag) else { return false };
+        self.by_last_use.remove(&(c.last_use, *tag));
+        #[cfg(test)]
+        {
+            self.teardown_visits += c.keys.len() as u64;
+        }
+        for key in &c.keys {
+            Self::unindex(&mut self.index, key, tag);
+        }
+        true
     }
 
     fn rotate(&mut self) {
@@ -497,41 +540,114 @@ impl PreauthTable {
         }
     }
 
-    fn register(&mut self, tag: [u8; 16], cookie: [u8; 32]) -> Result<(), HornetError> {
-        if self.circuits.len() >= self.cap {
+    /// Point `(dir, tick, id)` for both directions at `tag`, recording the keys in `keys`.
+    fn index_tick(
+        index: &mut HashMap<PreauthIndexKey, [u8; 16]>,
+        keys: &mut Vec<PreauthIndexKey>,
+        tag: [u8; 16],
+        cookie: &[u8; 32],
+        tick: u64,
+    ) {
+        for dir in 0..2u8 {
+            let key = (dir, tick, preauth_circuit_id(cookie, dir, tick));
+            index.insert(key, tag);
+            keys.push(key);
+        }
+    }
+
+    /// At cap, evict the least recently used circuit if it has been idle for more than
+    /// [`PREAUTH_IDLE_TICKS`] at relay tick `now`; `false` when the table is still full.
+    fn make_room(&mut self, now: u64) -> bool {
+        if self.circuits.len() < self.cap {
+            return true;
+        }
+        let Some(&(last_use, tag)) = self.by_last_use.first() else { return false };
+        if last_use.saturating_add(PREAUTH_IDLE_TICKS) >= now {
+            return false;
+        }
+        self.drop_circuit(&tag)
+    }
+
+    /// Admit circuit `tag` with `cookie` at relay tick `now`, for packets from tick `start` on.
+    fn register(&mut self, tag: [u8; 16], cookie: [u8; 32], now: u64, start: u64) -> Result<(), HornetError> {
+        // Re-registering a tag replaces it; its old keys go first so none is orphaned.
+        self.drop_circuit(&tag);
+        if !self.make_room(now) {
             return Err(HornetError::PreauthTableFull);
         }
+        let mut keys = Vec::with_capacity(2 * PREAUTH_MAX_INDEXED_TICKS);
         for &tick in &self.indexed_ticks {
-            for dir in 0..2u8 {
-                self.index.insert((dir, tick, preauth_circuit_id(&cookie, dir, tick)), tag);
-            }
+            Self::index_tick(&mut self.index, &mut keys, tag, &cookie, tick);
         }
         let generation = self.generation;
+        let last_use = start.clamp(now, now.saturating_add(PREAUTH_IDLE_TICKS));
+        self.by_last_use.insert((last_use, tag));
         self.circuits.insert(
             tag,
-            PreauthCircuit { cookie: Zeroizing::new(cookie), generation, strikes: 0, tick: 0, decaps: 0 },
+            PreauthCircuit {
+                cookie: Zeroizing::new(cookie),
+                generation,
+                strikes: 0,
+                tick: 0,
+                decaps: 0,
+                last_use,
+                keys,
+            },
         );
         Ok(())
     }
 
-    /// Index the ids of `tick`, dropping the indexed ticks outside `keep`.
-    fn ensure_indexed(&mut self, tick: u64, keep: impl Fn(u64) -> bool) {
+    /// Index the ids of `tick` at relay tick `now`, making room by dropping indexed ticks.
+    ///
+    /// With an attached clock (`clocked`) only ticks within [`PREAUTH_TICK_WINDOW`] of `now` reach
+    /// here, and every indexed tick outside it is dropped. Without one, `now` is the highest tick an
+    /// authenticated packet carried, and `tick` is unauthenticated: a tick away from `now` may only
+    /// replace another such tick, and ticks near `now` keep all but one slot, so a stream of
+    /// far-off ticks never evicts the ids the relay's live circuits are using.
+    fn ensure_indexed(&mut self, tick: u64, now: u64, clocked: bool) {
         if self.indexed_ticks.contains(&tick) {
             return;
         }
-        let stale: Vec<u64> = self.indexed_ticks.iter().copied().filter(|&t| !keep(t)).collect();
-        for t in stale {
-            self.indexed_ticks.remove(&t);
-            self.index.retain(|k, _| k.1 != t);
-        }
-        while self.indexed_ticks.len() >= PREAUTH_MAX_INDEXED_TICKS {
-            let Some(oldest) = self.indexed_ticks.pop_first() else { break };
-            self.index.retain(|k, _| k.1 != oldest);
-        }
-        for (tag, c) in &self.circuits {
-            for dir in 0..2u8 {
-                self.index.insert((dir, tick, preauth_circuit_id(&c.cookie, dir, tick)), *tag);
+        let (mut live, mut away): (Vec<u64>, Vec<u64>) =
+            self.indexed_ticks.iter().partition(|&&t| preauth_tick_live(t, now));
+        let mut dropped = Vec::new();
+        if clocked || !preauth_tick_live(tick, now) {
+            dropped.append(&mut away);
+        } else {
+            while live.len() >= PREAUTH_MAX_INDEXED_TICKS - 1 {
+                dropped.push(live.remove(0));
             }
+        }
+        while live.len() + away.len() >= PREAUTH_MAX_INDEXED_TICKS {
+            dropped.push(if away.is_empty() { live.remove(0) } else { away.remove(0) });
+        }
+        for t in &dropped {
+            self.indexed_ticks.remove(t);
+        }
+        // One pass over the circuits both unindexes the dropped ticks and indexes the new one.
+        let index = &mut self.index;
+        #[cfg(test)]
+        let mut visits = 0u64;
+        for (tag, c) in &mut self.circuits {
+            if !dropped.is_empty() {
+                c.keys.retain(|key| {
+                    if dropped.contains(&key.1) {
+                        #[cfg(test)]
+                        {
+                            visits += 1;
+                        }
+                        Self::unindex(index, key, tag);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            Self::index_tick(index, &mut c.keys, *tag, &c.cookie, tick);
+        }
+        #[cfg(test)]
+        {
+            self.teardown_visits += visits;
         }
         self.indexed_ticks.insert(tick);
     }
@@ -548,9 +664,16 @@ impl PreauthTable {
         Some((tag, *c.cookie, c.generation == generation))
     }
 
-    /// Charge one decapsulation to `tag` in `tick`; `false` once its budget for the tick is spent.
-    fn charge(&mut self, tag: &[u8; 16], tick: u64) -> bool {
+    /// Charge one decapsulation to `tag` in `tick` at relay tick `now`; `false` once its budget for
+    /// the tick is spent. A charged packet proved the cookie, so it also marks the circuit used.
+    fn charge(&mut self, tag: &[u8; 16], tick: u64, now: u64) -> bool {
         let Some(c) = self.circuits.get_mut(tag) else { return false };
+        let used = tick.min(now.saturating_add(PREAUTH_TICK_WINDOW));
+        if used > c.last_use {
+            self.by_last_use.remove(&(c.last_use, *tag));
+            c.last_use = used;
+            self.by_last_use.insert((used, *tag));
+        }
         if c.tick != tick {
             c.tick = tick;
             c.decaps = 0;
@@ -829,13 +952,10 @@ impl RelayNode {
     }
 
     /// Ticks whose circuit ids a packet of `tick` may be looked up under: around the attached
-    /// clock, or (without one) the last [`PREAUTH_MAX_INDEXED_TICKS`] ticks seen.
+    /// clock, or (without one) any tick, indexed without displacing the ticks around the highest
+    /// authenticated one (see `PreauthTable::ensure_indexed`).
     fn preauth_tick_ok(&self, tick: u64) -> bool {
-        if self.tick_clock.is_none() {
-            return true;
-        }
-        let now = self.current_tick();
-        tick + PREAUTH_TICK_WINDOW >= now && tick <= now + PREAUTH_TICK_WINDOW
+        self.tick_clock.is_none() || preauth_tick_live(tick, self.current_tick())
     }
 
     /// Total `ML-KEM-768` decapsulations executed inside `open_fs_wire` (shared across clones).
@@ -979,16 +1099,14 @@ impl RelayNode {
             let mut table = self.preauth.lock().unwrap_or_else(|e| e.into_inner());
             let tick_now = self.current_tick();
             let clocked = self.tick_clock.is_some();
-            table.ensure_indexed(tick_id, |t| {
-                !clocked || (t + PREAUTH_TICK_WINDOW >= tick_now && t <= tick_now + PREAUTH_TICK_WINDOW)
-            });
+            table.ensure_indexed(tick_id, tick_now, clocked);
             let Some((circuit_tag, cookie, current)) = table.lookup(dir, tick_id, &id) else {
                 drop(table);
                 return Err(reject());
             };
             let cookie = Zeroizing::new(cookie);
             let want = fs_wire_preauth_tag(&cookie, dir, tick_id, cohort_id, iv, body);
-            if !tags_equal_ct(&want, mac_in) || !table.charge(&circuit_tag, tick_id) {
+            if !tags_equal_ct(&want, mac_in) || !table.charge(&circuit_tag, tick_id, tick_now) {
                 drop(table);
                 return Err(reject());
             }
@@ -1155,7 +1273,7 @@ impl RelayNode {
         self.preauth
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .register(circuit_tag, preauth_key)?;
+            .register(circuit_tag, preauth_key, cur_tick, meta.t_start as u64)?;
         let mut reply_nonce = [0u8; 12];
         OsRng.fill_bytes(&mut reply_nonce);
         let mut reply_pt = Zeroizing::new([0u8; SETUP_REPLY_PT_LEN]);
@@ -4812,5 +4930,175 @@ mod tests {
         // A new tick restores the budget.
         let mut next = victim.build_forward(31, b"next-tick");
         relays[0].process_forward_in_place(&mut next, &mut TickDedupSet::with_capacity(16)).unwrap();
+    }
+
+    /// Every index entry is listed by the circuit it names, every listed key is indexed for an
+    /// indexed tick (ids do not collide here), and each circuit lists both directions of each tick.
+    fn assert_preauth_index_consistent(table: &PreauthTable) {
+        for (key, tag) in &table.index {
+            let c = table.circuits.get(tag).expect("index names a dropped circuit");
+            assert!(c.keys.contains(key), "index entry missing from its circuit's keys");
+            assert!(table.indexed_ticks.contains(&key.1), "index entry for an unindexed tick");
+        }
+        let listed: usize = table.circuits.values().map(|c| c.keys.len()).sum();
+        assert_eq!(listed, table.index.len());
+        assert_eq!(table.by_last_use.len(), table.circuits.len());
+        for (tag, c) in &table.circuits {
+            assert!(table.by_last_use.contains(&(c.last_use, *tag)), "circuit missing from the use order");
+        }
+        for c in table.circuits.values() {
+            assert_eq!(c.keys.len(), 2 * table.indexed_ticks.len());
+        }
+    }
+
+    fn preauth_cookie(i: u32) -> ([u8; 16], [u8; 32]) {
+        let mut tag = [0u8; 16];
+        tag[..4].copy_from_slice(&i.to_le_bytes());
+        (tag, *blake3::hash(&tag).as_bytes())
+    }
+
+    /// Register `n` circuits with 4 ticks indexed, then rotate twice so every one expires.
+    fn preauth_teardown_visits(n: u32) -> u64 {
+        let mut table = PreauthTable::new(PREAUTH_TABLE_CAP);
+        for tick in 0..PREAUTH_MAX_INDEXED_TICKS as u64 {
+            table.ensure_indexed(tick, 1, true);
+        }
+        for i in 0..n {
+            let (tag, cookie) = preauth_cookie(i);
+            table.register(tag, cookie, 1, 1).unwrap();
+        }
+        assert_eq!(table.index.len(), n as usize * 2 * PREAUTH_MAX_INDEXED_TICKS);
+        table.teardown_visits = 0;
+        table.rotate();
+        table.rotate();
+        assert!(table.circuits.is_empty() && table.index.is_empty());
+        table.teardown_visits
+    }
+
+    #[test]
+    fn preauth_index_stays_consistent_across_drops_rotations_strikes_and_ticks() {
+        let mut table = PreauthTable::new(PREAUTH_TABLE_CAP);
+        table.ensure_indexed(10, 12, true);
+        for i in 0..64 {
+            let (tag, cookie) = preauth_cookie(i);
+            table.register(tag, cookie, 12, 12).unwrap();
+        }
+        assert_preauth_index_consistent(&table);
+        // Ticks beyond the cap evict the oldest; with a clock, ticks off its window go first.
+        for tick in 11..=14 {
+            table.ensure_indexed(tick, 12, true);
+            assert_preauth_index_consistent(&table);
+        }
+        assert_eq!(table.indexed_ticks.iter().copied().collect::<Vec<_>>(), vec![11, 12, 13, 14]);
+        table.ensure_indexed(15, 14, true);
+        assert_eq!(table.indexed_ticks.iter().copied().collect::<Vec<_>>(), vec![12, 13, 14, 15]);
+        assert_preauth_index_consistent(&table);
+
+        // A circuit found through its id, struck out, leaves nothing behind.
+        let (victim, victim_cookie) = preauth_cookie(3);
+        let id = preauth_circuit_id(&victim_cookie, 1, 15);
+        assert_eq!(table.lookup(1, 15, &id).map(|(t, _, _)| t), Some(victim));
+        for _ in 0..PREAUTH_MAX_STRIKES {
+            table.strike(&victim);
+        }
+        assert!(table.lookup(1, 15, &id).is_none());
+        assert!(!table.circuits.contains_key(&victim));
+        assert_preauth_index_consistent(&table);
+
+        // Dropping and re-registering keep the index exact.
+        assert!(table.drop_circuit(&preauth_cookie(4).0));
+        assert!(!table.drop_circuit(&preauth_cookie(4).0));
+        let (tag, _) = preauth_cookie(5);
+        table.register(tag, [0x5a; 32], 14, 14).unwrap();
+        assert_preauth_index_consistent(&table);
+
+        // Circuits registered after the first rotation survive the second; the rest expire.
+        table.rotate();
+        for i in 100..110 {
+            let (tag, cookie) = preauth_cookie(i);
+            table.register(tag, cookie, 14, 14).unwrap();
+        }
+        table.rotate();
+        assert_preauth_index_consistent(&table);
+        assert_eq!(table.circuits.len(), 10);
+        table.rotate();
+        assert!(table.circuits.is_empty() && table.index.is_empty());
+    }
+
+    #[test]
+    fn preauth_rotation_teardown_is_linear_in_circuits() {
+        let small = preauth_teardown_visits(512);
+        let large = preauth_teardown_visits(2048);
+        // Each expired circuit costs its own `2 * PREAUTH_MAX_INDEXED_TICKS` keys.
+        assert_eq!(small, 512 * 2 * PREAUTH_MAX_INDEXED_TICKS as u64);
+        assert_eq!(large, 4 * small);
+    }
+
+    #[test]
+    fn preauth_full_table_evicts_only_idle_circuits_least_recently_used_first() {
+        const CAP: usize = 4;
+        let mut table = PreauthTable::new(CAP);
+        table.ensure_indexed(0, 0, true);
+        for i in 0..CAP as u32 {
+            let (tag, cookie) = preauth_cookie(i);
+            table.register(tag, cookie, 0, 0).unwrap();
+        }
+        // Full of circuits that have not been idle long enough: refuse.
+        let (fresh, fresh_cookie) = preauth_cookie(100);
+        assert_eq!(table.register(fresh, fresh_cookie, PREAUTH_IDLE_TICKS, 0), Err(HornetError::PreauthTableFull));
+
+        // Circuit 2 proves its cookie at tick 30; a far-future claim is clamped to the window.
+        let (busy, _) = preauth_cookie(2);
+        assert!(table.charge(&busy, 30, 30));
+        let (other, _) = preauth_cookie(3);
+        assert!(table.charge(&other, u64::MAX, 31));
+        assert_eq!(table.circuits[&other].last_use, 31 + PREAUTH_TICK_WINDOW);
+        assert_preauth_index_consistent(&table);
+
+        // Past the idle bound, each new circuit evicts the least recently used idle one.
+        let now = PREAUTH_IDLE_TICKS + 1;
+        table.register(fresh, fresh_cookie, now, now).unwrap();
+        assert!(!table.circuits.contains_key(&preauth_cookie(0).0));
+        let (fresh2, fresh2_cookie) = preauth_cookie(101);
+        table.register(fresh2, fresh2_cookie, now, now).unwrap();
+        assert!(!table.circuits.contains_key(&preauth_cookie(1).0));
+        assert_preauth_index_consistent(&table);
+        // What is left was used within the bound: the table is full again.
+        let (fresh3, fresh3_cookie) = preauth_cookie(102);
+        assert_eq!(table.register(fresh3, fresh3_cookie, now, now), Err(HornetError::PreauthTableFull));
+        assert!(table.circuits.contains_key(&busy) && table.circuits.contains_key(&other));
+        assert_eq!(table.circuits.len(), CAP);
+        assert_preauth_index_consistent(&table);
+    }
+
+    #[test]
+    fn preauth_unclocked_far_ticks_never_evict_the_live_ticks() {
+        let mut table = PreauthTable::new(PREAUTH_TABLE_CAP);
+        let now = 100;
+        for tick in [99, 100, 101] {
+            table.ensure_indexed(tick, now, false);
+        }
+        for i in 0..16 {
+            let (tag, cookie) = preauth_cookie(i);
+            table.register(tag, cookie, now, now).unwrap();
+        }
+        let (victim, victim_cookie) = preauth_cookie(7);
+        // Unauthenticated packets name far-off ticks on either side of the relay tick.
+        for far in (1_000..1_064).chain(0..8) {
+            table.ensure_indexed(far, now, false);
+            assert_preauth_index_consistent(&table);
+            for live in [99, 100, 101] {
+                assert!(table.indexed_ticks.contains(&live), "far tick {far} evicted live tick {live}");
+            }
+            assert!(table.indexed_ticks.len() <= PREAUTH_MAX_INDEXED_TICKS);
+        }
+        let id = preauth_circuit_id(&victim_cookie, 0, 100);
+        assert_eq!(table.lookup(0, 100, &id).map(|(t, _, _)| t), Some(victim));
+
+        // A live tick still slides the window, keeping one slot for a tick away from it.
+        table.ensure_indexed(102, 101, false);
+        assert_eq!(table.indexed_ticks.iter().filter(|&&t| preauth_tick_live(t, 101)).count(), 3);
+        assert!(table.indexed_ticks.len() <= PREAUTH_MAX_INDEXED_TICKS);
+        assert_preauth_index_consistent(&table);
     }
 }

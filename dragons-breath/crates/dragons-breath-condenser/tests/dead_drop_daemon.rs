@@ -17,9 +17,17 @@ use dragons_breath_core::field::Xof;
 
 const BIN: &str = env!("CARGO_BIN_EXE_dragon_dead_drop");
 const SLOTS: usize = 64;
-const ADMIN_TOKEN_HEX: &str = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
+/// Per-replica `(admin, sync)` tokens: each replica's operator secret differs from the other's.
+const TOKENS_A: (&str, &str) = (
+    "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+);
+const TOKENS_B: (&str, &str) = (
+    "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+    "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
+);
 
-fn replica(scratch: &Scratch, tag: &str) -> Daemon {
+fn replica(scratch: &Scratch, tag: &str, (admin, sync): (&str, &str)) -> Daemon {
     Daemon::spawn(Command::new(BIN).args([
         "serve",
         "--epoch",
@@ -32,8 +40,10 @@ fn replica(scratch: &Scratch, tag: &str) -> Daemon {
         scratch.path(&format!("{tag}.queries")).to_str().unwrap(),
         "--pid-file",
         scratch.path(&format!("{tag}.pid")).to_str().unwrap(),
-        "--rollover-admin-token",
-        ADMIN_TOKEN_HEX,
+        "--admin-token",
+        admin,
+        "--sync-token",
+        sync,
     ]))
 }
 
@@ -64,8 +74,8 @@ fn query_log(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
 #[test]
 fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
     let scratch = Scratch::new("drop");
-    let a = replica(&scratch, "a");
-    let b = replica(&scratch, "b");
+    let a = replica(&scratch, "a", TOKENS_A);
+    let b = replica(&scratch, "b", TOKENS_B);
     let addrs: [SocketAddr; 2] = [a.addr, b.addr];
     let (sa, sb) = (a.addr.to_string(), b.addr.to_string());
 
@@ -84,7 +94,8 @@ fn results_posted_by_a_departed_submitter_are_picked_up_privately() {
     // and the operator rollover reconciles both replicas, so it shifts and breaks nothing.
     post(a.addr, b"only on a").unwrap();
     let mut roll = Command::new(BIN);
-    roll.args(["rollover", "--replica", &sa, "--replica", &sb, "--rollover-admin-token", ADMIN_TOKEN_HEX]);
+    roll.args(["rollover", "--replica", &sa, "--replica", &sb]);
+    roll.args(["--admin-token", TOKENS_A.0, "--admin-token", TOKENS_B.0, "--sync-token", TOKENS_A.1, "--sync-token", TOKENS_B.1]);
     assert!(roll.status().unwrap().success());
 
     let meta = epoch_meta(a.addr).unwrap();

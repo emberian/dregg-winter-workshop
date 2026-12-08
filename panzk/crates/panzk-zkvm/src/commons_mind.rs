@@ -435,6 +435,176 @@ impl KeeperStepBundle {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sealed inbox batches: three-way HTTP fault split, poison quorum and binary split
+// ---------------------------------------------------------------------------------------------
+
+/// How the frontier provider answered the lease holder's attempt on a sealed batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpFault {
+    /// `401 / 403 / 429`: the keeper's credential. The batch is not consumed and the keeper
+    /// forfeits its lease fee.
+    Credential,
+    /// `5xx`: the provider. The batch is not consumed and nobody pays.
+    Transient,
+    /// `400 / 413 / 422`: the prompt. Counted once per keeper towards the poison quorum. The
+    /// caller reports it only from an attested exchange whose request used the pinned
+    /// `Authorization` header template, so a keeper cannot make one with a malformed header.
+    PromptRejected,
+}
+
+/// Why an action on a sealed batch was refused. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseRefusal {
+    /// `lo > hi`, or a poison quorum of zero keepers.
+    BadBatch,
+    /// The batch was executed or quarantined.
+    Resolved,
+    /// Another lease is live.
+    LeaseHeld,
+    /// The keeper already attested a prompt rejection of this batch: it has nothing new to say
+    /// about it, and leasing it again would only keep others out.
+    AlreadyAttested400,
+    /// The poison quorum is reached: the batch waits for [`SealedInboxBatch::resolve_400_quorum`],
+    /// and no lease may delay that.
+    PoisonQuorumReached,
+    /// The caller does not hold the lease.
+    NotLeaseHolder,
+    /// Fewer keepers than the quorum attested a prompt rejection, or a lease is live.
+    QuorumNotReached,
+}
+
+/// What a resolved poison quorum did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuorumResolution {
+    /// The batch was narrowed to its lower half `[lo, hi]`; the rest returns to the queue.
+    Split { lo: u64, hi: u64 },
+    /// The batch was one message: it is refused as poison.
+    Quarantined { mail: u64 },
+}
+
+/// How a batch ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchEnd {
+    Executed { lo: u64, hi: u64 },
+    Quarantined { mail: u64 },
+}
+
+/// A sealed span `[lo, hi]` of queued mail with its lease and its prompt-rejection attestations
+/// (`veil/CommonsMind/HttpFaultBinarySplit.lean`).
+///
+/// A lease is refused to a keeper that already attested a rejection of the batch, and to
+/// everyone once `poison_quorum_m` keepers have. Without the first rule one keeper re-leases and
+/// re-attests forever while the count stands still; without the second, leases taken after the
+/// quorum keep `resolve_400_quorum` (which needs the lease free) from ever running. The model
+/// checker found both as lassos, and with both rules proves that a batch with a poison message
+/// reaches its quarantine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedInboxBatch {
+    lo: u64,
+    hi: u64,
+    poison_quorum_m: u32,
+    lease_holder: Option<PrincipalId>,
+    obs400_keepers: std::collections::BTreeSet<PrincipalId>,
+    end: Option<BatchEnd>,
+}
+
+impl SealedInboxBatch {
+    /// Seal the queued mail `[lo, hi]`; `poison_quorum_m >= 1` keepers must attest a prompt
+    /// rejection before the batch splits.
+    pub fn seal(lo: u64, hi: u64, poison_quorum_m: u32) -> Result<Self, LeaseRefusal> {
+        if lo > hi || poison_quorum_m == 0 {
+            return Err(LeaseRefusal::BadBatch);
+        }
+        Ok(Self { lo, hi, poison_quorum_m, lease_holder: None, obs400_keepers: Default::default(), end: None })
+    }
+
+    pub fn span(&self) -> (u64, u64) {
+        (self.lo, self.hi)
+    }
+
+    pub fn lease_holder(&self) -> Option<PrincipalId> {
+        self.lease_holder
+    }
+
+    pub fn end(&self) -> Option<BatchEnd> {
+        self.end
+    }
+
+    /// The keepers that attested a prompt rejection of the batch as it is now.
+    pub fn obs400_keepers(&self) -> impl Iterator<Item = PrincipalId> + '_ {
+        self.obs400_keepers.iter().copied()
+    }
+
+    fn quorum_reached(&self) -> bool {
+        self.obs400_keepers.len() >= self.poison_quorum_m as usize
+    }
+
+    fn live(&self) -> Result<(), LeaseRefusal> {
+        if self.end.is_some() { Err(LeaseRefusal::Resolved) } else { Ok(()) }
+    }
+
+    fn holder(&self, keeper: PrincipalId) -> Result<(), LeaseRefusal> {
+        self.live()?;
+        if self.lease_holder == Some(keeper) { Ok(()) } else { Err(LeaseRefusal::NotLeaseHolder) }
+    }
+
+    /// `acquire_lease`.
+    pub fn acquire_lease(&mut self, keeper: PrincipalId) -> Result<(), LeaseRefusal> {
+        self.live()?;
+        if self.lease_holder.is_some() {
+            return Err(LeaseRefusal::LeaseHeld);
+        }
+        if self.obs400_keepers.contains(&keeper) {
+            return Err(LeaseRefusal::AlreadyAttested400);
+        }
+        if self.quorum_reached() {
+            return Err(LeaseRefusal::PoisonQuorumReached);
+        }
+        self.lease_holder = Some(keeper);
+        Ok(())
+    }
+
+    /// The lease holder's attempt failed with `fault`: the lease is released and the batch is
+    /// not consumed. Returns whether the keeper forfeits its lease fee.
+    pub fn report_fault(&mut self, keeper: PrincipalId, fault: HttpFault) -> Result<bool, LeaseRefusal> {
+        self.holder(keeper)?;
+        self.lease_holder = None;
+        if fault == HttpFault::PromptRejected {
+            self.obs400_keepers.insert(keeper);
+        }
+        Ok(fault == HttpFault::Credential)
+    }
+
+    /// `http_200_execute`: the lease holder's attempt succeeded and the batch is consumed.
+    pub fn execute(&mut self, keeper: PrincipalId) -> Result<BatchEnd, LeaseRefusal> {
+        self.holder(keeper)?;
+        self.lease_holder = None;
+        self.obs400_keepers.clear();
+        let end = BatchEnd::Executed { lo: self.lo, hi: self.hi };
+        self.end = Some(end);
+        Ok(end)
+    }
+
+    /// `resolve_400_quorum`: with the quorum reached and no lease live, a batch of several
+    /// messages narrows to its lower half with a fresh attestation set, and a batch of one is
+    /// quarantined. Anyone may call it.
+    pub fn resolve_400_quorum(&mut self) -> Result<QuorumResolution, LeaseRefusal> {
+        self.live()?;
+        if self.lease_holder.is_some() || !self.quorum_reached() {
+            return Err(LeaseRefusal::QuorumNotReached);
+        }
+        self.obs400_keepers.clear();
+        if self.lo < self.hi {
+            self.hi = self.lo + (self.hi - self.lo) / 2;
+            Ok(QuorumResolution::Split { lo: self.lo, hi: self.hi })
+        } else {
+            self.end = Some(BatchEnd::Quarantined { mail: self.lo });
+            Ok(QuorumResolution::Quarantined { mail: self.lo })
+        }
+    }
+}
+
 pub trait CommonsMindCognitionVerifier {
     fn verify_cognition(
         &self,
@@ -467,6 +637,90 @@ mod tests {
                 PrefixRadixUmem::Leaf(UmemRegionSlot::RoShoutPage { log_words: 8, table_commit: [0x33; 50] }),
             ),
         )
+    }
+
+    /// The two lassos of `veil/CommonsMind/HttpFaultBinarySplit.lean`, and the run to quarantine.
+    #[test]
+    fn keepers_that_attested_400_cannot_lease_again_and_a_quorum_closes_leasing() {
+        use HttpFault::{Credential, PromptRejected, Transient};
+        assert_eq!(SealedInboxBatch::seal(3, 2, 2), Err(LeaseRefusal::BadBatch));
+        assert_eq!(SealedInboxBatch::seal(0, 3, 0), Err(LeaseRefusal::BadBatch));
+        // Mail 0 is poison in the batch [0, 3]; the quorum is two keepers.
+        let mut b = SealedInboxBatch::seal(0, 3, 2).unwrap();
+        b.acquire_lease(1).unwrap();
+        assert_eq!(b.acquire_lease(2), Err(LeaseRefusal::LeaseHeld));
+        assert_eq!(b.report_fault(2, PromptRejected), Err(LeaseRefusal::NotLeaseHolder));
+        assert_eq!(b.resolve_400_quorum(), Err(LeaseRefusal::QuorumNotReached));
+        assert_eq!(b.report_fault(1, PromptRejected), Ok(false));
+
+        // Lasso 1: keeper 1 leases and attests again and again; the count stays at one.
+        assert_eq!(b.acquire_lease(1), Err(LeaseRefusal::AlreadyAttested400));
+        assert_eq!(b.obs400_keepers().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(b.resolve_400_quorum(), Err(LeaseRefusal::QuorumNotReached));
+
+        // Credential and transient faults release the lease, count nothing, and only the first
+        // costs the keeper its fee.
+        b.acquire_lease(3).unwrap();
+        assert_eq!(b.report_fault(3, Credential), Ok(true));
+        b.acquire_lease(3).unwrap();
+        assert_eq!(b.report_fault(3, Transient), Ok(false));
+        assert_eq!(b.obs400_keepers().count(), 1);
+
+        b.acquire_lease(2).unwrap();
+        assert_eq!(b.resolve_400_quorum(), Err(LeaseRefusal::QuorumNotReached));
+        b.report_fault(2, PromptRejected).unwrap();
+
+        // Lasso 2: with the quorum reached, a lease by anyone (attested or fresh) would hold
+        // off the resolution.
+        for keeper in [1, 2, 3, 4] {
+            assert!(matches!(b.acquire_lease(keeper), Err(LeaseRefusal::AlreadyAttested400 | LeaseRefusal::PoisonQuorumReached)));
+        }
+        assert_eq!(b.acquire_lease(4), Err(LeaseRefusal::PoisonQuorumReached));
+        assert_eq!(b.lease_holder(), None);
+        assert_eq!(b.resolve_400_quorum(), Ok(QuorumResolution::Split { lo: 0, hi: 1 }));
+
+        // The narrowed batch starts with no attestation: the same keepers may lease it.
+        assert_eq!(b.obs400_keepers().count(), 0);
+        for (level, expected) in [QuorumResolution::Split { lo: 0, hi: 0 }, QuorumResolution::Quarantined { mail: 0 }].into_iter().enumerate() {
+            for keeper in [1, 2] {
+                b.acquire_lease(keeper).unwrap();
+                b.report_fault(keeper, PromptRejected).unwrap();
+                assert_eq!(b.acquire_lease(keeper), Err(LeaseRefusal::AlreadyAttested400), "level {level}");
+            }
+            assert_eq!(b.resolve_400_quorum(), Ok(expected));
+        }
+        assert_eq!(b.end(), Some(BatchEnd::Quarantined { mail: 0 }));
+        assert_eq!(b.acquire_lease(4), Err(LeaseRefusal::Resolved));
+        assert_eq!(b.resolve_400_quorum(), Err(LeaseRefusal::Resolved));
+
+        // Every schedule ends: each keeper attests a batch at most once, so a batch of `n`
+        // messages sees at most `m` attestations per level and `1 + log2(n)` levels. Here every
+        // keeper retries greedily on a batch whose every prefix is rejected.
+        let (m, keepers) = (3u32, 5u64);
+        let mut b = SealedInboxBatch::seal(0, 1023, m).unwrap();
+        let (mut attestations, mut resolutions) = (0u32, 0u32);
+        while b.end().is_none() {
+            let before = attestations;
+            for keeper in 0..keepers {
+                if b.acquire_lease(keeper).is_ok() {
+                    b.report_fault(keeper, PromptRejected).unwrap();
+                    attestations += 1;
+                }
+            }
+            if b.resolve_400_quorum().is_ok() {
+                resolutions += 1;
+            }
+            assert!(attestations > before || b.end().is_some(), "no progress");
+        }
+        assert_eq!((resolutions, attestations), (11, 11 * m));
+        assert_eq!(b.end(), Some(BatchEnd::Quarantined { mail: 0 }));
+
+        // An honest batch executes for its lease holder alone.
+        let mut b = SealedInboxBatch::seal(4, 9, 2).unwrap();
+        assert_eq!(b.execute(1), Err(LeaseRefusal::NotLeaseHolder));
+        b.acquire_lease(1).unwrap();
+        assert_eq!(b.execute(1), Ok(BatchEnd::Executed { lo: 4, hi: 9 }));
+        assert_eq!(b.acquire_lease(2), Err(LeaseRefusal::Resolved));
     }
 
     #[test]

@@ -97,6 +97,7 @@ pub use dregg_tab::{
 };
 
 mod agent;
+pub mod identity;
 mod op_bond;
 mod pay_vault;
 mod snapshot;
@@ -318,6 +319,50 @@ impl AuthGrant {
     pub fn slice_disjoint(&self, other: &AuthGrant) -> bool {
         let end = |g: &AuthGrant| g.offset as u128 + g.cap as u128;
         end(self) <= other.offset as u128 || end(other) <= self.offset as u128
+    }
+
+    /// `UmemPcm.SlicesAdjacent`: one slice ends exactly where the other starts, both fit a
+    /// word, and so does the sum of the caps.
+    pub fn slices_adjacent(&self, other: &AuthGrant) -> bool {
+        let (Some(end), Some(other_end)) = (self.slice_end(), other.slice_end()) else {
+            return false;
+        };
+        (end == other.offset || other_end == self.offset) && self.cap.checked_add(other.cap).is_some()
+    }
+
+    /// `UmemPcm.combineGrant` under the side conditions of `says_sep_combine`: the one grant
+    /// two grants of one root to one holder amount to, when their slices are adjacent and their
+    /// scopes meet. The merged slice is exactly the union of the two (no unit is gained, none
+    /// lost), the scope is the meet, the mask the intersection, the expiry the earlier one, and
+    /// every caveat of both is kept.
+    ///
+    /// `None` for slices with a gap or an overlap: the convex hull of `[0, 30)` and `[50, 80)`
+    /// holds unit `35`, which neither grant does (`tooth_gapped_slice_hull_forges_units`), and
+    /// overlapping slices would count their common units once while both were spendable.
+    pub fn combine_adjacent(&self, other: &AuthGrant) -> Option<AuthGrant> {
+        if self.root != other.root || self.holder != other.holder || !self.slices_adjacent(other) {
+            return None;
+        }
+        let scope = if self.scope.narrows(&other.scope) {
+            self.scope
+        } else if other.scope.narrows(&self.scope) {
+            other.scope
+        } else {
+            return None;
+        };
+        let offset = if self.slice_end() == Some(other.offset) { self.offset } else { other.offset };
+        let mut caveats = self.caveats.clone();
+        caveats.extend(other.caveats.iter().copied());
+        Some(AuthGrant {
+            root: self.root,
+            holder: self.holder,
+            scope,
+            ops_mask: self.ops_mask & other.ops_mask,
+            offset,
+            cap: self.cap.checked_add(other.cap)?,
+            expiry_era: self.expiry_era.min(other.expiry_era),
+            caveats,
+        })
     }
 
     /// `AuthGrant.discharged`: every caveat is answered for `holder` on `target` by one of the
@@ -601,6 +646,11 @@ pub enum AuthFailure {
     TargetMismatch,
     /// The caller's slot is empty, or holds no capability to the call's root.
     NoCapability,
+    /// On a content-addressed host: the caller, the root or the target has no bound identity.
+    UnboundIdentity,
+    /// On a content-addressed host: the object being created is not the one its identity's
+    /// genesis commits to (another class key or another initial state).
+    GenesisMismatch,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1042,6 +1092,9 @@ pub fn prove_class_turn(
 pub enum ClassTurnRefusal {
     UnknownClass,
     Frozen,
+    /// On a content-addressed host: the instance has no bound identity, or its genesis commits
+    /// to another initial state.
+    GenesisMismatch,
     /// `under_vk` is neither the current table nor a registered floor table of the class.
     TableNotAdmitted,
     /// The method is not in the table the turn names.
@@ -1820,6 +1873,11 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     zk_profile: BinZkProfile,
     /// The one commitment backend this host verifies class-turn proofs under.
     zk_pcs_mode: ZkPcsMode,
+    /// The genesis bound to each principal, bushel and instance index ([`identity`]).
+    identities: identity::IdentityRegistry,
+    /// Whether indices must be those of bound genesis commitments
+    /// ([`Self::with_content_addressed_ids`]).
+    content_addressed: bool,
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
@@ -1863,6 +1921,69 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             host_id: DEFAULT_LOCAL_HOST_ID,
             zk_profile: BinZkProfile::Standard128,
             zk_pcs_mode: ZkPcsMode::Ligero,
+            identities: identity::IdentityRegistry::default(),
+            content_addressed: false,
+        }
+    }
+
+    /// This host with content-addressed identities ([`identity`]): a call is taken only from a
+    /// caller, for a root and on a target whose genesis is bound, its tag covers their `50 B`
+    /// commitments ([`Self::call_signing_message`]), and a bushel or an instance is created only
+    /// as its genesis commits. Set it before the first call.
+    pub fn with_content_addressed_ids(mut self) -> Self {
+        self.content_addressed = true;
+        self
+    }
+
+    pub fn identities(&self) -> &identity::IdentityRegistry {
+        &self.identities
+    }
+
+    /// Bind a principal at the index of its commitment. Anyone may: the index is the
+    /// commitment's, and the key that tags for it is the authenticator's business.
+    pub fn bind_principal_identity(&mut self, genesis: identity::PrincipalGenesis) -> Result<PrincipalId, identity::IdRefusal> {
+        self.identities.bind_principal(genesis)
+    }
+
+    pub fn bind_bushel_identity(&mut self, genesis: identity::BushelGenesis) -> Result<BushelId, identity::IdRefusal> {
+        self.identities.bind_bushel(genesis)
+    }
+
+    pub fn bind_instance_identity(&mut self, bushel_id: BushelId, genesis: identity::InstanceGenesis) -> Result<InstanceId, identity::IdRefusal> {
+        self.identities.bind_instance(bushel_id, genesis)
+    }
+
+    /// The message of `call` this host authenticates: [`SignedCall::message`], and on a
+    /// content-addressed host that message bound to the commitments of the call's caller, root,
+    /// bushel and target.
+    fn call_message(&self, call: &SignedCall<A::Folded>) -> Result<Digest50, AuthFailure> {
+        let message = call.message();
+        if !self.content_addressed {
+            return Ok(message);
+        }
+        let ids = self
+            .identities
+            .call_binding(call.caller, call.root, call.bushel_id, call.instance_id)
+            .ok_or(AuthFailure::UnboundIdentity)?;
+        Ok(identity::call_binding(&message, &ids))
+    }
+
+    /// The bytes `call`'s caller tags so that this host takes the call: `None` on a
+    /// content-addressed host when the caller, the root or the target is not bound.
+    pub fn call_signing_message(&self, call: &SignedCall<A::Folded>) -> Option<Digest50> {
+        self.call_message(call).ok().map(|m| self.signing_message(&m))
+    }
+
+    /// On a content-addressed host, whether the object `(bushel_id, instance_id)` being created
+    /// with initial state commitment `init` is the one its bound genesis commits to.
+    fn genesis_admits(&self, bushel_id: BushelId, instance_id: InstanceId, spec_vk: Option<&Digest50>, init: &Digest50) -> bool {
+        if !self.content_addressed {
+            return true;
+        }
+        if bushel_id == META_BUSHEL_ID {
+            self.identities.bushel(instance_id).is_some_and(|g| Some(&g.spec_vk_digest) == spec_vk && g.init_state_commit == *init)
+        } else {
+            self.identities.instance(bushel_id, instance_id).is_some_and(|g| g.init_state_commit == *init)
         }
     }
 
@@ -2218,7 +2339,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         expiry_eval_era: u64,
         zkml_receipts: &[((PrincipalId, u64), &crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
     ) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
-        if !self.verify_tag(call.caller, &call.message(), &call.tag) {
+        let message = self.call_message(call)?;
+        if !self.verify_tag(call.caller, &message, &call.tag) {
             return Err(AuthFailure::BadCallTag);
         }
         if call.seq != seq {
@@ -2234,7 +2356,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             CallAuthority::Folded(proof) => {
                 let grant = self
                     .auth
-                    .verify_folded(call.root, call.caller, &self.signing_message(&call.message()), proof)
+                    .verify_folded(call.root, call.caller, &self.signing_message(&message), proof)
                     .ok_or(AuthFailure::BadAuthorityProof)?;
                 if !grant.attenuates(&AuthGrant::own(call.root)) {
                     return Err(AuthFailure::BadAuthorityProof);
@@ -2405,6 +2527,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     Some(Refusal::Register(RegisterRefusal::VkNotTableDigest))
                 } else if !self.floor.check(&genesis.vk, &genesis.floor_spec, cert) {
                     Some(Refusal::Register(RegisterRefusal::FloorRegression))
+                } else if !self.genesis_admits(b, i, Some(&genesis.vk), &identity::class_init_commit(genesis)) {
+                    Some(Refusal::Auth(AuthFailure::GenesisMismatch))
                 } else {
                     None
                 };
@@ -2440,6 +2564,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 }
                 if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
                     return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                }
+                if !self.genesis_admits(b, i, None, &identity::tab_init_commit(p)) {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::GenesisMismatch));
                 }
                 let ts = TabState {
                     asset: p.asset,
@@ -3274,6 +3401,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         if self.frozen(bushel_id) {
             return Err(ClassTurnRefusal::Frozen);
+        }
+        if !self.genesis_admits(bushel_id, instance_id, None, &genesis) {
+            return Err(ClassTurnRefusal::GenesisMismatch);
         }
         match self.class_instances.entry((bushel_id, instance_id)) {
             std::collections::btree_map::Entry::Occupied(_) => Err(ClassTurnRefusal::Replayed),
@@ -5520,6 +5650,152 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Content-addressed identities: indices are those of bound genesis commitments, tags
+    /// cover the commitments, and an index cannot be taken for another class or state.
+    #[test]
+    fn content_addressed_ids_bind_calls_and_refuse_squatting() {
+        use identity::{BushelGenesis, IdRefusal, InstanceGenesis, PrincipalGenesis, call_binding, tab_init_commit};
+        let key = |n: u8| [n; 32];
+        let (admin_g, payer_g, payee_g) = (PrincipalGenesis::of_key(&key(1)), PrincipalGenesis::of_key(&key(2)), PrincipalGenesis::of_key(&key(3)));
+        let (admin, payer, payee) = (admin_g.id(), payer_g.id(), payee_g.id());
+        let mut k = MacKeyring::new();
+        for (p, n) in [(admin, 1), (payer, 2), (payee, 3)] {
+            k.enroll(p, key(n));
+        }
+        let class = |controller: PrincipalId| MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [3u8; 50],
+            controller,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let meta = class(admin);
+        let mut host = BushelHost::new(k.clone(), AnyFloor, meta.clone(), AnchorView { root_era: 0, now_era: 0 }).with_content_addressed_ids();
+        let call = |host: &BushelHost<MacKeyring, AnyFloor>, caller: PrincipalId, target: Target, seq: u64, op: HostOp| {
+            let mut c: SignedCall = SignedCall {
+                caller,
+                root: caller,
+                authority: CallAuthority::Chain(Vec::new()),
+                evidence: CallEvidence::default(),
+                bushel_id: target.0,
+                instance_id: target.1,
+                seq,
+                op,
+                tag: Vec::new(),
+            };
+            // A caller that cannot name the bound identities tags the bare message.
+            let m = host.call_signing_message(&c).unwrap_or_else(|| host.signing_message(&c.message()));
+            c.tag = k.tag(caller, &m).unwrap();
+            c
+        };
+        let refusal = |s: Submitted| s.refusal();
+
+        let bushel_g = BushelGenesis::of_class(&meta, [7; 32]);
+        let bushel = bushel_g.id();
+        let register = HostOp::Register { genesis: meta.clone(), cert: vec![3u8; 50] };
+
+        // Nothing is bound: the call is not taken.
+        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::UnboundIdentity)));
+        for g in [admin_g, payer_g, payee_g] {
+            assert_eq!(host.bind_principal_identity(g), Ok(g.id()));
+        }
+        assert_eq!(host.bind_principal_identity(admin_g), Ok(admin));
+        // The principal is bound, the bushel is not.
+        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::UnboundIdentity)));
+        assert_eq!(host.bind_bushel_identity(bushel_g), Ok(bushel));
+
+        // A tag over the bare index message is refused: the tag must cover the commitments.
+        let mut bare = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register.clone());
+        bare.tag = k.tag(admin, &host.signing_message(&bare.message())).unwrap();
+        assert_eq!(refusal(host.submit(&bare).unwrap()), Some(Refusal::Auth(AuthFailure::BadCallTag)));
+
+        // Squatting the index with another class: the genesis commits to this class state.
+        let mut other = meta.clone();
+        other.layout = [2u8; 50];
+        let squat = call(&host, admin, (META_BUSHEL_ID, bushel), 0, HostOp::Register { genesis: other.clone(), cert: vec![3u8; 50] });
+        assert_eq!(refusal(host.submit(&squat).unwrap()), Some(Refusal::Auth(AuthFailure::GenesisMismatch)));
+        // The other class has its own commitment, hence its own index.
+        assert_ne!(BushelGenesis::of_class(&other, [7; 32]).id(), bushel);
+        assert_ne!(BushelGenesis::of_class(&meta, [8; 32]).id(), bushel);
+        let c = call(&host, admin, (META_BUSHEL_ID, bushel), 0, register);
+        assert!(host.submit(&c).unwrap().accepted().is_some());
+
+        // An instance: bound to its bushel's commitment and its opening parameters.
+        let params = TabParams { asset: bushel, budget: 1000, grace: 10, expiry: 100, payer, payee };
+        let inst_g = InstanceGenesis { bushel: bushel_g.commit(), genesis_nonce: [1; 32], init_state_commit: tab_init_commit(&params) };
+        let inst = inst_g.id();
+        let stranger = InstanceGenesis { bushel: [9; 50], ..inst_g };
+        assert_eq!(host.bind_instance_identity(bushel, stranger), Err(IdRefusal::UnknownBushel));
+        assert_eq!(host.bind_instance_identity(bushel, inst_g), Ok(inst));
+        // Opening it with other parameters (a smaller budget) is not the committed instance.
+        let c = call(&host, payer, (bushel, inst), 0, HostOp::OpenTab(TabParams { budget: 1, ..params }));
+        assert_eq!(refusal(host.submit(&c).unwrap()), Some(Refusal::Auth(AuthFailure::GenesisMismatch)));
+        let open = call(&host, payer, (bushel, inst), 0, HostOp::OpenTab(params));
+        assert!(host.submit(&open).unwrap().accepted().is_some());
+        assert_eq!(host.tab(bushel, inst).unwrap().budget, 1000);
+
+        // A replica of the same deployment that bound another principal at the payer's index
+        // does not take the payer's tag: the tag names the payer's commitment.
+        let ids = host.identities().call_binding(payer, payer, bushel, inst).unwrap();
+        let mut swapped = ids;
+        swapped[0] = PrincipalGenesis::of_key(&key(9)).commit();
+        assert_ne!(call_binding(&open.message(), &ids), call_binding(&open.message(), &swapped));
+        assert!(!k.verify(payer, &host.signing_message(&call_binding(&open.message(), &swapped)), &open.tag));
+
+        // Class instances open only at their committed initial state.
+        let ci_g = InstanceGenesis { bushel: bushel_g.commit(), genesis_nonce: [2; 32], init_state_commit: [5; 50] };
+        assert_eq!(host.open_class_instance(bushel, ci_g.id(), [5; 50]), Err(ClassTurnRefusal::GenesisMismatch));
+        host.bind_instance_identity(bushel, ci_g).unwrap();
+        assert_eq!(host.open_class_instance(bushel, ci_g.id(), [6; 50]), Err(ClassTurnRefusal::GenesisMismatch));
+        assert_eq!(host.open_class_instance(bushel, ci_g.id(), [5; 50]), Ok(()));
+
+        // An index held by one commitment is refused to any other (shown on the registry with a
+        // forced collision: two geneses cannot be made to collide here).
+        let mut reg = identity::IdentityRegistry::default();
+        assert_eq!(reg.bind_principal(admin_g), Ok(admin));
+        assert_eq!(reg.principal_commit(admin), Some(admin_g.commit()));
+        assert_eq!(reg.principal_commit(payer), None);
+        assert!(host.verify_log());
+    }
+
+    #[test]
+    fn grant_slices_merge_only_when_exactly_adjacent() {
+        let g = |offset: u64, cap: u64| AuthGrant { root: 1, holder: 2, scope: GrantScope::Bushel(7), ops_mask: 0b11, offset, cap, expiry_era: 100, caveats: Vec::new() };
+        // Adjacent in either order: the union, unit for unit.
+        for (a, b) in [(g(0, 30), g(30, 50)), (g(30, 50), g(0, 30))] {
+            let m = a.combine_adjacent(&b).unwrap();
+            assert_eq!((m.offset, m.cap), (0, 80));
+            assert!(a.attenuates(&m) && b.attenuates(&m));
+        }
+        // `tooth_gapped_slice_hull_forges_units`: [0, 30) and [50, 80) are disjoint but their hull
+        // [0, 80) holds unit 35, which neither grant does.
+        let (a, b) = (g(0, 30), g(50, 30));
+        assert!(a.slice_disjoint(&b) && !a.slices_adjacent(&b));
+        assert_eq!(a.combine_adjacent(&b), None);
+        assert_eq!(b.combine_adjacent(&a), None);
+        // Overlapping slices, a wrapping slice, and caps whose sum does not fit a word.
+        assert_eq!(g(0, 30).combine_adjacent(&g(29, 10)), None);
+        assert_eq!(g(0, 30).combine_adjacent(&g(0, 30)), None);
+        assert_eq!(g(u64::MAX - 5, 5).combine_adjacent(&g(u64::MAX, 1)), None);
+        assert_eq!(g(u64::MAX - 5, 5).combine_adjacent(&g(0, u64::MAX - 5)), None);
+        // Another root, another holder, scopes that do not meet.
+        let other_root = AuthGrant { root: 9, ..g(30, 50) };
+        let other_holder = AuthGrant { holder: 9, ..g(30, 50) };
+        let other_scope = AuthGrant { scope: GrantScope::Bushel(8), ..g(30, 50) };
+        for b in [other_root, other_holder, other_scope] {
+            assert_eq!(g(0, 30).combine_adjacent(&b), None);
+        }
+        // The merge never widens: narrower scope, intersected mask, earlier expiry, all caveats.
+        let c = ThirdPartyCaveat { verifier: 5, caveat_id: 1 };
+        let narrow = AuthGrant { scope: GrantScope::Object(7, 3), ops_mask: 0b01, expiry_era: 40, caveats: vec![c], ..g(30, 50) };
+        let m = g(0, 30).combine_adjacent(&narrow).unwrap();
+        assert_eq!((m.scope, m.ops_mask, m.expiry_era, m.caveats.clone()), (GrantScope::Object(7, 3), 0b01, 40, vec![c]));
+    }
 
     #[derive(Clone, Copy)]
     struct AnyFloor;
