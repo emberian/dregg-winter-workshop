@@ -1,6 +1,23 @@
 //! Owner delegation of a channel key by one WebAuthn tap — verified either directly via a
 //! scoped P-256 WebAuthn assertion or in zero knowledge via a `panzk-passkey` `DRGDEL02`
-//! [`DelegationBundle`].
+//! [`DelegationBundle`] — conjoined with a post-quantum signature over the same action.
+//!
+//! A pinned passkey is a custody root: enrolling a channel under it, or moving a channel to a
+//! later epoch, mints the owner-signed channel policy that authorizes spending up to
+//! `deposit_cap`. No such root action rests on P-256 alone. Every pin carries a
+//! [`RequireConjunctivePqSignature`] policy naming a `Baggy` (`qsag-core`, hash-based,
+//! [`ROOT_PQ_PARAMS`]) verifying key, and [`verify_root_authorization`] admits a root action
+//! only when both legs verify over the same action digest (the delegation `challenge` below):
+//!
+//! ```text
+//! pq_message = "DRGCHN/ROOT-PQ-LEG/v1" || root_id (32) || challenge (32)
+//! root_id    = SHA-256("DRGCHN/CUSTODY-ROOT/v1" || credential_pubkey (65) || pq_key_identity (32))
+//! ```
+//!
+//! `root_id` ([`PasskeyOwnerPin::id`]) commits to both verifying keys, so the PQ key is fixed
+//! when the root is pinned: a forged P-256 assertion cannot be paired with a substituted PQ
+//! key, and a PQ signature made for one root or one action does not verify for another.
+//! An action presented with the passkey leg only is refused with [`PasskeyError::PqLegMissing`].
 //!
 //! Every delegation commits cryptographically to the channel key, epoch, and explicit channel
 //! scope `(channel_id, spend_cap, expiry_epoch)`:
@@ -30,14 +47,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 pub use panzk_passkey::delegation::{
     blake3_pair, blinded_key_commitment, channel_key_commitment, delegation_challenge,
-    derive_commitment_blind, derive_nullifier_key, derive_pool_nullifier_key, es256_cose_key,
-    pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
-    redelegation_ticket_nonce, spend_ticket_nonce, ChannelDelegationScope, DelegationBundle,
-    PoolDelegationBundle, PoolStatement, PoolWitness, UnifiedDelegationBundle, DEFAULT_POOL_DEPTH,
-    DEFAULT_STATEMENT_BASE, DELEGATE_DOMAIN, FAST_POOL_DEPTH, KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH,
+    derive_commitment_blind, derive_nullifier_key, derive_pool_nullifier_key, drgtab_chain_id,
+    es256_cose_key, pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
+    pool_pq_bind, redelegation_ticket_nonce, spend_ticket_nonce, ChannelDelegationScope,
+    DelegationBundle, PoolDelegationBundle, PoolStatement, PoolWitness, TabVoucherBinding,
+    UnifiedDelegationBundle, DEFAULT_POOL_DEPTH, DEFAULT_STATEMENT_BASE, DELEGATE_DOMAIN,
+    FAST_POOL_DEPTH, KEY_COMMIT_DOMAIN, MAX_POOL_DEPTH, TAB_VOUCHER_BINDING_LEN,
 };
 use panzk_passkey::glue_gen::MAX_CDJ_LEN as MAX_ZK_CDJ_LEN;
 use panzk_passkey::zk_passkey::PasskeyProfile;
+use qsag_core::baggy::{baggy_verify, BaggyKeyBinding, BaggyParams, BaggyPublicKey, BaggySig};
 use ring::digest;
 use ring::signature;
 use serde::Deserialize;
@@ -53,6 +72,91 @@ pub const MAX_ZK_BUNDLE_BYTES: usize = 768 << 10;
 const FLAG_USER_PRESENT: u8 = 0x01;
 const FLAG_USER_VERIFIED: u8 = 0x04;
 
+/// Parameter set of the conjunctive post-quantum root leg (`h = 32`, `d = 16`, at most
+/// 71,654-byte signatures). Fixed: a pin cannot name weaker parameters.
+pub const ROOT_PQ_PARAMS: BaggyParams = BaggyParams::SHA3_128F;
+/// Domain of the message the post-quantum root leg signs.
+pub const ROOT_PQ_LEG_DOMAIN: &[u8] = b"DRGCHN/ROOT-PQ-LEG/v1";
+/// Domain of the message the anonymous-pool conjunctive post-quantum leg signs.
+pub const ANON_POOL_PQ_LEG_DOMAIN: &[u8] = b"DRGPOOL/ANON-PQ-LEG/v1";
+/// Domain of [`PasskeyOwnerPin::id`].
+pub const CUSTODY_ROOT_DOMAIN: &[u8] = b"DRGCHN/CUSTODY-ROOT/v1";
+
+/// Custody-root policy: every root action needs the P-256 passkey leg AND a `Baggy` signature
+/// under `pq_key` over [`root_pq_leg_message`] of the same root and action digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequireConjunctivePqSignature {
+    /// The post-quantum verifying key enrolled with the root, under [`ROOT_PQ_PARAMS`].
+    pub pq_key: BaggyPublicKey,
+}
+
+impl RequireConjunctivePqSignature {
+    /// [`BaggyKeyBinding::identity`] of `pq_key` under [`ROOT_PQ_PARAMS`].
+    pub fn key_identity(&self) -> [u8; 32] {
+        BaggyKeyBinding::new(&ROOT_PQ_PARAMS, &self.pq_key).identity()
+    }
+
+    /// Verify the post-quantum leg for `action_digest` under the root `root_id`.
+    pub fn verify(
+        &self,
+        root_id: &[u8; 32],
+        action_digest: &[u8; 32],
+        pq_signature: Option<&[u8]>,
+    ) -> Result<(), PasskeyError> {
+        let raw = pq_signature.ok_or(PasskeyError::PqLegMissing)?;
+        let sig =
+            BaggySig::from_wire_bytes(&ROOT_PQ_PARAMS, raw).ok_or(PasskeyError::PqLegMalformed)?;
+        if !baggy_verify(
+            &ROOT_PQ_PARAMS,
+            &self.pq_key,
+            &root_pq_leg_message(root_id, action_digest),
+            &sig,
+        ) {
+            return Err(PasskeyError::PqLegBadSignature);
+        }
+        Ok(())
+    }
+}
+
+/// `SHA-256(CUSTODY_ROOT_DOMAIN || credential_pubkey || policy.key_identity())`.
+pub fn custody_root_id(
+    credential_pubkey: &[u8; 65],
+    policy: &RequireConjunctivePqSignature,
+) -> [u8; 32] {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(CUSTODY_ROOT_DOMAIN);
+    ctx.update(credential_pubkey);
+    ctx.update(&policy.key_identity());
+    ctx.finish().as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// `ROOT_PQ_LEG_DOMAIN || root_id || action_digest`: what the post-quantum root leg signs.
+pub fn root_pq_leg_message(root_id: &[u8; 32], action_digest: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(ROOT_PQ_LEG_DOMAIN.len() + 64);
+    m.extend_from_slice(ROOT_PQ_LEG_DOMAIN);
+    m.extend_from_slice(root_id);
+    m.extend_from_slice(action_digest);
+    m
+}
+
+/// `ANON_POOL_PQ_LEG_DOMAIN || pool_id || pq_key_id || nullifier || action_digest`:
+/// what the per-deposit conjunctive `Baggy` (`ROOT_PQ_PARAMS`) post-quantum leg signs for an
+/// anonymous-pool spend or re-delegation.
+pub fn anon_pool_pq_leg_message(
+    pool_id: &[u8; 32],
+    pq_key_id: &[u8; 32],
+    nullifier: &[u8; 32],
+    action_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(ANON_POOL_PQ_LEG_DOMAIN.len() + 128);
+    m.extend_from_slice(ANON_POOL_PQ_LEG_DOMAIN);
+    m.extend_from_slice(pool_id);
+    m.extend_from_slice(pq_key_id);
+    m.extend_from_slice(nullifier);
+    m.extend_from_slice(action_digest);
+    m
+}
+
 /// Ceilings an enrolled channel may not exceed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasskeyCeilings {
@@ -62,7 +166,8 @@ pub struct PasskeyCeilings {
     pub window_fee_cap: u64,
 }
 
-/// The owner's pinned credential and the relying party it signs for.
+/// The owner's custody root: pinned credential, the relying party it signs for, and the
+/// post-quantum key every root action must also be signed with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasskeyOwnerPin {
     /// Uncompressed SEC1 P-256 point, `0x04 || x || y`.
@@ -72,15 +177,14 @@ pub struct PasskeyOwnerPin {
     /// The exact `origin` string `clientDataJSON` must carry.
     pub origin: String,
     pub ceilings: PasskeyCeilings,
+    pub root_custody: RequireConjunctivePqSignature,
 }
 
 impl PasskeyOwnerPin {
-    /// Stable identifier of the pinned credential: `SHA-256(credential_pubkey)`.
+    /// Stable identifier of the custody root, committing to both verifying keys:
+    /// `SHA-256(CUSTODY_ROOT_DOMAIN || credential_pubkey || root_custody.key_identity())`.
     pub fn id(&self) -> [u8; 32] {
-        digest::digest(&digest::SHA256, &self.credential_pubkey)
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 is 32 bytes")
+        custody_root_id(&self.credential_pubkey, &self.root_custody)
     }
 
     /// Extract the `(qx, qy)` 32-byte coordinates of the pinned uncompressed SEC1 P-256 key.
@@ -247,7 +351,7 @@ impl AnonPoolPolicy {
     }
 }
 
-/// Verified anonymous-pool delegation output (`pool_id` + `chan_nym` + `nullifier` + `pool_root`).
+/// Verified anonymous-pool delegation output (`pool_id` + `chan_nym` + `nullifier` + `pool_root` + `pq_key_id`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPoolDelegation {
     pub pool_id: [u8; 32],
@@ -255,6 +359,7 @@ pub struct VerifiedPoolDelegation {
     pub nullifier: [u8; 32],
     pub pool_root: [u8; 32],
     pub ticket_nonce: [u8; 32],
+    pub pq_key_id: [u8; 32],
     pub bundle: PoolDelegationBundle,
 }
 
@@ -327,6 +432,12 @@ pub enum PasskeyError {
     CrossOrigin,
     #[error("the assertion signature does not verify under the pinned credential")]
     BadSignature,
+    #[error("root action carries no post-quantum signature; a passkey assertion alone does not authorize it")]
+    PqLegMissing,
+    #[error("post-quantum root signature is malformed")]
+    PqLegMalformed,
+    #[error("post-quantum root signature does not verify under the enrolled key for this root and action")]
+    PqLegBadSignature,
 }
 
 #[derive(Deserialize)]
@@ -355,9 +466,9 @@ fn validate_scope(epoch: u64, scope: &ChannelDelegationScope) -> Result<(), Pass
     Ok(())
 }
 
-/// Verify a direct WebAuthn P-256 assertion that the pinned owner passkey delegated
-/// `(pk_chan, epoch, scope)`.
-pub fn verify_passkey_delegation(
+/// The P-256 leg alone, direct form: a WebAuthn assertion that the pinned owner passkey
+/// delegated `(pk_chan, epoch, scope)`. Root actions go through [`verify_root_authorization`].
+fn verify_passkey_delegation(
     pin: &PasskeyOwnerPin,
     pk_chan: &[u8; 32],
     epoch: u64,
@@ -406,11 +517,12 @@ pub fn verify_passkey_delegation(
         .map_err(|_| PasskeyError::BadSignature)
 }
 
-/// Verify a zero-knowledge `panzk-passkey` `DRGDEL02` [`DelegationBundle`] directly inside
-/// `keygate`, opening its channel-salted `key_commitment` against `pin.credential_pubkey` via
+/// The P-256 leg alone, zero-knowledge form: a `panzk-passkey` `DRGDEL02` [`DelegationBundle`],
+/// opening its channel-salted `key_commitment` against `pin.credential_pubkey` via
 /// `commitment_blind` and enforcing exact `(pk_chan, epoch, channel_id, spend_cap, expiry_epoch)`
-/// binding plus full `ZkPasskeySystem` verification.
-pub fn verify_passkey_zk_bundle(
+/// binding plus full `ZkPasskeySystem` verification. Root actions go through
+/// [`verify_root_authorization`].
+fn verify_passkey_zk_bundle(
     pin: &PasskeyOwnerPin,
     pk_chan: &[u8; 32],
     epoch: u64,
@@ -474,29 +586,25 @@ pub fn verify_passkey_zk_bundle(
     }
 
     bundle
-        .verify_with(|pk, msg, sig| {
-            signature::UnparsedPublicKey::new(&signature::ED25519, pk)
-                .verify(msg, sig)
-                .is_ok()
-        })
+        .verify()
         .map_err(|e| PasskeyError::ZkProofRejected(format!("{e:?}")))?;
 
     Ok(bundle)
 }
 
-/// Verify a known-key-unlinkable anonymous Merkle-pool `DRGDEL02` v3 [`PoolDelegationBundle`]
-/// against `policy` (without knowing or pinning `(qx, qy)`), enforcing:
-/// * non-zero `policy.pool_id` matching `bundle.pool.pool_id`, and valid `policy.expected_depth`
-///   matching `bundle.pool.depth`;
-/// * pinned `bundle.base == DEFAULT_STATEMENT_BASE`, `1 <= bundle.cdj_len <= MAX_ZK_CDJ_LEN`, and
-///   canonical `bundle.stored_sign_count == 0` (preventing prover-chosen parameter leakage);
-/// * `pool.pool_root` present in `policy.valid_pool_roots`, non-zero `chan_nym` and `nullifier`,
-///   `pool.channel_pda == scope.channel_id`, and **mandatory**
-///   `pool.ticket_nonce == *expected_ticket_nonce` (`spend_ticket_nonce(&policy.pool_id)` for
-///   initial pool spend or `redelegation_ticket_nonce(&policy.pool_id, &scope.channel_id, epoch)`
-///   for channel re-delegation, plus `ticket_nonce != channel_pda` defense-in-depth);
-/// * `rp_id_hash`, `origin`, `require_uv == true`, shipping `Everyday80`/`Standard128` profile,
-///   and full `PoolDelegationBundle::verify_with(policy.expected_depth, &policy.pool_id, ...)`.
+/// Verify a known-key-unlinkable anonymous Merkle-pool `DRGDEL02` v4 [`PoolDelegationBundle`]
+/// conjoined with its per-deposit post-quantum `Baggy` (`ROOT_PQ_PARAMS`) signature against
+/// `policy` (without knowing or pinning `(qx, qy)`), enforcing:
+/// * mandatory `pq_key` and `pq_signature` (refusing P-256-only requests with
+///   [`PasskeyError::PqLegMissing`] BEFORE any ZK proof verification);
+/// * `BaggyKeyBinding::new(&ROOT_PQ_PARAMS, pq_key).identity() == bundle.pool.pq_key_id` and
+///   `baggy_verify` over [`anon_pool_pq_leg_message`];
+/// * non-zero `policy.pool_id` matching `bundle.pool.pool_id`, valid `policy.expected_depth`
+///   matching `bundle.pool.depth`, `pool.pool_root` present in `policy.valid_pool_roots`,
+///   non-zero `chan_nym`, `nullifier`, and `pq_key_id`, `pool.channel_pda == scope.channel_id`,
+///   and mandatory `pool.ticket_nonce == *expected_ticket_nonce`;
+/// * full `PoolDelegationBundle::verify(policy.expected_depth, &policy.pool_id)`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_anon_pool_zk_bundle(
     policy: &AnonPoolPolicy,
     pk_chan: &[u8; 32],
@@ -504,7 +612,13 @@ pub fn verify_anon_pool_zk_bundle(
     scope: &ChannelDelegationScope,
     expected_ticket_nonce: &[u8; 32],
     bundle_bytes: &[u8],
+    pq_key: Option<&BaggyPublicKey>,
+    pq_signature: Option<&[u8]>,
 ) -> Result<VerifiedPoolDelegation, PasskeyError> {
+    let pq_key = pq_key.ok_or(PasskeyError::PqLegMissing)?;
+    let raw_pq_sig = pq_signature.ok_or(PasskeyError::PqLegMissing)?;
+    let pq_sig =
+        BaggySig::from_wire_bytes(&ROOT_PQ_PARAMS, raw_pq_sig).ok_or(PasskeyError::PqLegMalformed)?;
     validate_scope(epoch, scope)?;
     if policy.pool_id == [0u8; 32] {
         return Err(PasskeyError::ZeroPoolIdentifier("pool_id"));
@@ -554,6 +668,9 @@ pub fn verify_anon_pool_zk_bundle(
     if bundle.pool.nullifier == [0u8; 32] {
         return Err(PasskeyError::ZeroPoolIdentifier("nullifier"));
     }
+    if bundle.pool.pq_key_id == [0u8; 32] {
+        return Err(PasskeyError::ZeroPoolIdentifier("pq_key_id"));
+    }
     if bundle.pool.channel_pda != scope.channel_id {
         return Err(PasskeyError::ScopeMismatch("channel_pda"));
     }
@@ -591,12 +708,25 @@ pub fn verify_anon_pool_zk_bundle(
         return Err(PasskeyError::ScopeMismatch("expiry_epoch"));
     }
 
+    // Conjunctive post-quantum leg: verify Baggy key identity matches leaf-committed `pq_key_id`
+    // and verify the Baggy signature over `(pool_id, pq_key_id, nullifier, delegation_challenge)`.
+    let presented_pq_id = BaggyKeyBinding::new(&ROOT_PQ_PARAMS, pq_key).identity();
+    if presented_pq_id != bundle.pool.pq_key_id {
+        return Err(PasskeyError::PqLegBadSignature);
+    }
+    let action_digest = delegation_challenge(pk_chan, epoch, scope);
+    let pq_msg = anon_pool_pq_leg_message(
+        &policy.pool_id,
+        &bundle.pool.pq_key_id,
+        &bundle.pool.nullifier,
+        &action_digest,
+    );
+    if !baggy_verify(&ROOT_PQ_PARAMS, pq_key, &pq_msg, &pq_sig) {
+        return Err(PasskeyError::PqLegBadSignature);
+    }
+
     bundle
-        .verify_with(policy.expected_depth, &policy.pool_id, |pk, msg, sig| {
-            signature::UnparsedPublicKey::new(&signature::ED25519, pk)
-                .verify(msg, sig)
-                .is_ok()
-        })
+        .verify(policy.expected_depth, &policy.pool_id)
         .map_err(|e| PasskeyError::ZkProofRejected(format!("{e:?}")))?;
 
     Ok(VerifiedPoolDelegation {
@@ -605,27 +735,63 @@ pub fn verify_anon_pool_zk_bundle(
         nullifier: bundle.pool.nullifier,
         pool_root: bundle.pool.pool_root,
         ticket_nonce: bundle.pool.ticket_nonce,
+        pq_key_id: bundle.pool.pq_key_id,
         bundle,
     })
 }
 
-/// Verify an initial single-spend anonymous-pool `DRGDEL02` v3 bundle by pinning
-/// `expected_ticket_nonce = spend_ticket_nonce(&policy.pool_id)`.
+/// Verify an initial single-spend anonymous-pool `DRGDEL02` v4 bundle + conjunctive `Baggy` PQ leg
+/// by pinning `expected_ticket_nonce = spend_ticket_nonce(&policy.pool_id)`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_anon_pool_spend_zk_bundle(
     policy: &AnonPoolPolicy,
     pk_chan: &[u8; 32],
     epoch: u64,
     scope: &ChannelDelegationScope,
     bundle_bytes: &[u8],
+    pq_key: Option<&BaggyPublicKey>,
+    pq_signature: Option<&[u8]>,
 ) -> Result<VerifiedPoolDelegation, PasskeyError> {
     let expected_nonce = spend_ticket_nonce(&policy.pool_id);
-    verify_anon_pool_zk_bundle(policy, pk_chan, epoch, scope, &expected_nonce, bundle_bytes)
+    verify_anon_pool_zk_bundle(
+        policy,
+        pk_chan,
+        epoch,
+        scope,
+        &expected_nonce,
+        bundle_bytes,
+        pq_key,
+        pq_signature,
+    )
 }
 
-/// Verify either a zero-knowledge `DRGDEL02` delegation bundle or a channel-scoped direct
-/// WebAuthn P-256 assertion. Returns `Ok(Some(key_commitment))` for a verified ZK bundle and
-/// `Ok(None)` for a verified direct assertion.
-pub fn verify_passkey_proof(
+/// Authorize the root action `(pk_chan, epoch, scope)` under the custody root `pin`: the P-256
+/// leg (a zero-knowledge `DRGDEL02` bundle or a direct WebAuthn assertion) AND the
+/// post-quantum leg `pq_signature`, both over `delegation_challenge(pk_chan, epoch, scope)`.
+/// A missing `pq_signature` is refused with [`PasskeyError::PqLegMissing`] before any
+/// verification work. Returns `Ok(Some(key_commitment))` for a ZK bundle and `Ok(None)` for a
+/// direct assertion.
+pub fn verify_root_authorization(
+    pin: &PasskeyOwnerPin,
+    pk_chan: &[u8; 32],
+    epoch: u64,
+    scope: &ChannelDelegationScope,
+    proof: &PasskeyProof,
+    pq_signature: Option<&[u8]>,
+) -> Result<Option<[u8; 32]>, PasskeyError> {
+    if pq_signature.is_none() {
+        return Err(PasskeyError::PqLegMissing);
+    }
+    let key_commitment = verify_passkey_leg(pin, pk_chan, epoch, scope, proof)?;
+    pin.root_custody.verify(
+        &pin.id(),
+        &delegation_challenge(pk_chan, epoch, scope),
+        pq_signature,
+    )?;
+    Ok(key_commitment)
+}
+
+fn verify_passkey_leg(
     pin: &PasskeyOwnerPin,
     pk_chan: &[u8; 32],
     epoch: u64,
@@ -662,7 +828,9 @@ pub mod testing {
     use panzk_passkey::delegation::DEFAULT_STATEMENT_BASE;
     use panzk_passkey::statement::{Assertion, Statement};
     use panzk_passkey::zk_passkey::ZkPasskeySystem;
-    use ring::rand::SystemRandom;
+    use qsag_core::baggy::{baggy_reference_keygen, baggy_reference_sign};
+    use qsag_core::tsw_baggy::PqSecretKey;
+    use ring::rand::{SecureRandom, SystemRandom};
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
     pub const RP_ID: &str = "keys.example.test";
@@ -689,12 +857,84 @@ pub mod testing {
         (r, s)
     }
 
+    /// A single-party `Baggy` key under [`ROOT_PQ_PARAMS`], derived from a fixed seed.
+    pub struct SoftPqKey {
+        sk: PqSecretKey,
+        pub pk: BaggyPublicKey,
+    }
+
+    impl SoftPqKey {
+        pub fn from_seed(seed: [u8; 32]) -> Self {
+            let part = |tag: u8| {
+                let mut ctx = digest::Context::new(&digest::SHA256);
+                ctx.update(b"keygate test root pq key");
+                ctx.update(&[tag]);
+                ctx.update(&seed);
+                <[u8; 32]>::try_from(ctx.finish().as_ref()).unwrap()
+            };
+            let sk = PqSecretKey {
+                sk_seed: part(0),
+                sk_prf: part(1),
+                pk_seed: part(2),
+            };
+            let pk = baggy_reference_keygen(&ROOT_PQ_PARAMS, &sk).unwrap();
+            Self { sk, pk }
+        }
+
+        pub fn policy(&self) -> RequireConjunctivePqSignature {
+            RequireConjunctivePqSignature { pq_key: self.pk }
+        }
+
+        pub fn key_id(&self) -> [u8; 32] {
+            self.policy().key_identity()
+        }
+
+        /// Wire-encoded signature over [`root_pq_leg_message`]`(root_id, action_digest)`.
+        pub fn sign(&self, root_id: &[u8; 32], action_digest: &[u8; 32]) -> Vec<u8> {
+            baggy_reference_sign(
+                &ROOT_PQ_PARAMS,
+                &self.sk,
+                &self.pk,
+                &root_pq_leg_message(root_id, action_digest),
+            )
+            .unwrap()
+            .to_wire_bytes()
+        }
+
+        /// Wire-encoded conjunctive signature over [`anon_pool_pq_leg_message`].
+        pub fn sign_anon_pool(
+            &self,
+            pool_id: &[u8; 32],
+            nullifier: &[u8; 32],
+            action_digest: &[u8; 32],
+        ) -> Vec<u8> {
+            let pq_key_id = self.key_id();
+            baggy_reference_sign(
+                &ROOT_PQ_PARAMS,
+                &self.sk,
+                &self.pk,
+                &anon_pool_pq_leg_message(pool_id, &pq_key_id, nullifier, action_digest),
+            )
+            .unwrap()
+            .to_wire_bytes()
+        }
+    }
+
+    /// A software custody root: a P-256 platform authenticator plus its enrolled PQ key.
     pub struct SoftPasskey {
         key: EcdsaKeyPair,
+        pub pq: SoftPqKey,
     }
 
     impl SoftPasskey {
         pub fn generate() -> Self {
+            let rng = SystemRandom::new();
+            let mut pq_seed = [0u8; 32];
+            rng.fill(&mut pq_seed).unwrap();
+            Self::generate_with_pq(SoftPqKey::from_seed(pq_seed))
+        }
+
+        pub fn generate_with_pq(pq: SoftPqKey) -> Self {
             let rng = SystemRandom::new();
             let pkcs8 =
                 EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
@@ -705,6 +945,7 @@ pub mod testing {
                     &rng,
                 )
                 .unwrap(),
+                pq,
             }
         }
 
@@ -717,7 +958,22 @@ pub mod testing {
                     .unwrap(),
                 origin: ORIGIN.into(),
                 ceilings,
+                root_custody: self.pq.policy(),
             }
+        }
+
+        /// The post-quantum root leg for `(pk_chan, epoch, scope)` under this root.
+        pub fn pq_authorize(
+            &self,
+            pk_chan: &[u8; 32],
+            epoch: u64,
+            scope: &ChannelDelegationScope,
+        ) -> Vec<u8> {
+            let credential: [u8; 65] = self.key.public_key().as_ref().try_into().unwrap();
+            self.pq.sign(
+                &custody_root_id(&credential, &self.pq.policy()),
+                &delegation_challenge(pk_chan, epoch, scope),
+            )
         }
 
         /// An assertion over `challenge` with the given authenticator flags and client data.
@@ -832,7 +1088,8 @@ pub mod testing {
             )
         }
 
-        /// Prove a real `panzk-passkey` anonymous Merkle-pool `DRGDEL02` v3 bundle.
+        /// Prove a real `panzk-passkey` anonymous Merkle-pool `DRGDEL02` v4 bundle bound to
+        /// `pq_key.key_id()`, returning `(bundle, pq_signature)`.
         #[allow(clippy::too_many_arguments)]
         pub fn delegate_anon_pool_zk(
             &self,
@@ -842,9 +1099,10 @@ pub mod testing {
             pool_id: [u8; 32],
             pool_root: [u8; 32],
             ticket_nonce: [u8; 32],
+            pq_key: &SoftPqKey,
             pool_witness: &PoolWitness,
             seed: [u8; 32],
-        ) -> PoolDelegationBundle {
+        ) -> (PoolDelegationBundle, Vec<u8>) {
             let (qx, qy) = self.pubkey_xy();
             let cose = es256_cose_key(&qx, &qy).to_vec();
             let assertion = self.delegate(pk_chan, epoch, scope);
@@ -857,7 +1115,7 @@ pub mod testing {
                 sig_r,
                 sig_s,
             };
-            PoolDelegationBundle::prove(
+            let bundle = PoolDelegationBundle::prove(
                 PasskeyProfile::Everyday80,
                 DEFAULT_STATEMENT_BASE,
                 RP_ID.as_bytes().to_vec(),
@@ -870,12 +1128,19 @@ pub mod testing {
                 pool_id,
                 pool_root,
                 ticket_nonce,
+                pq_key.key_id(),
                 &zk_assertion,
                 pool_witness,
                 seed,
                 None,
             )
-            .expect("prove anonymous pool bundle")
+            .expect("prove anonymous pool bundle");
+            let pq_sig = pq_key.sign_anon_pool(
+                &pool_id,
+                &bundle.pool.nullifier,
+                &delegation_challenge(pk_chan, epoch, scope),
+            );
+            (bundle, pq_sig)
         }
     }
 }
@@ -1187,10 +1452,12 @@ mod tests {
     #[test]
     fn anon_pool_zk_bundle_verifies_chan_nym_and_nullifier_and_rejects_forgeries() {
         let pk = SoftPasskey::generate();
+        let dep_pq = SoftPqKey::from_seed([0x61; 32]);
+        let wrong_pq = SoftPqKey::from_seed([0x62; 32]);
         let (qx, qy) = pk.pubkey_xy();
         let pool_id = [0xA0; 32];
         let nk = derive_pool_nullifier_key(&[0x6Cu8; 32], &pool_id);
-        let id_leaf = pool_id_leaf(&qx, &qy, &nk);
+        let id_leaf = pool_id_leaf(&qx, &qy, &dep_pq.key_id(), &nk);
 
         let depth = FAST_POOL_DEPTH;
         let sibs: Vec<[u8; 32]> = (0..depth)
@@ -1218,48 +1485,125 @@ mod tests {
 
         let pk_chan = [0x42; 32];
         let ticket_nonce = spend_ticket_nonce(&pool_id);
-        let bundle = pk.delegate_anon_pool_zk(
+        let (bundle, pq_sig) = pk.delegate_anon_pool_zk(
             &pk_chan,
             3,
             &SCOPE,
             pool_id,
             pool_root,
             ticket_nonce,
+            &dep_pq,
             &witness,
             [0x33; 32],
         );
         let raw = bundle.to_bytes();
 
-        let verified = verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &raw)
-            .expect("honest anonymous pool bundle verifies");
+        // Missing PQ key or missing PQ signature MUST be refused fail-closed (PqLegMissing)!
+        assert_eq!(
+            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &raw, None, Some(&pq_sig)),
+            Err(PasskeyError::PqLegMissing)
+        );
+        assert_eq!(
+            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &raw, Some(&dep_pq.pk), None),
+            Err(PasskeyError::PqLegMissing)
+        );
+        // Malformed PQ signature -> PqLegMalformed!
+        assert_eq!(
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&pq_sig[..pq_sig.len() - 1]),
+            ),
+            Err(PasskeyError::PqLegMalformed)
+        );
+        // Wrong PQ key (even signing the exact message) does not match leaf-committed pq_key_id!
+        let wrong_sig = wrong_pq.sign_anon_pool(
+            &pool_id,
+            &bundle.pool.nullifier,
+            &delegation_challenge(&pk_chan, 3, &SCOPE),
+        );
+        assert_eq!(
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &raw,
+                Some(&wrong_pq.pk),
+                Some(&wrong_sig),
+            ),
+            Err(PasskeyError::PqLegBadSignature)
+        );
+        // PQ signature signed for a different action digest is rejected!
+        let wrong_action_sig = dep_pq.sign_anon_pool(
+            &pool_id,
+            &bundle.pool.nullifier,
+            &delegation_challenge(&[0x99; 32], 3, &SCOPE),
+        );
+        assert_eq!(
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&wrong_action_sig),
+            ),
+            Err(PasskeyError::PqLegBadSignature)
+        );
+
+        let verified = verify_anon_pool_spend_zk_bundle(
+            &policy,
+            &pk_chan,
+            3,
+            &SCOPE,
+            &raw,
+            Some(&dep_pq.pk),
+            Some(&pq_sig),
+        )
+        .expect("honest anonymous pool bundle + Baggy PQ leg verifies");
         assert_eq!(verified.pool_id, pool_id);
         assert_eq!(verified.chan_nym, pool_chan_nym(&nk, &SCOPE.channel_id));
         assert_eq!(verified.nullifier, pool_nullifier(&nk, &ticket_nonce));
         assert_eq!(verified.pool_root, pool_root);
+        assert_eq!(verified.pq_key_id, dep_pq.key_id());
 
-        // Redelegation proof for a second channel is REJECTED by spend verifier (B-P0-1)!
+        // Redelegation proof for a second channel is REJECTED by spend verifier!
         let scope_b = ChannelDelegationScope {
             channel_id: [0xD5; 32],
             spend_cap: 500_000,
             expiry_epoch: 10,
         };
         let ticket_b = redelegation_ticket_nonce(&pool_id, &scope_b.channel_id, 3);
-        let bundle_b = pk.delegate_anon_pool_zk(
+        let (bundle_b, pq_sig_b) = pk.delegate_anon_pool_zk(
             &[0x43; 32],
             3,
             &scope_b,
             pool_id,
             pool_root,
             ticket_b,
+            &dep_pq,
             &witness,
             [0x34; 32],
         );
         let raw_b = bundle_b.to_bytes();
         assert_eq!(
-            verify_anon_pool_spend_zk_bundle(&policy, &[0x43; 32], 3, &scope_b, &raw_b),
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &[0x43; 32],
+                3,
+                &scope_b,
+                &raw_b,
+                Some(&dep_pq.pk),
+                Some(&pq_sig_b),
+            ),
             Err(PasskeyError::TicketNonceMismatch)
         );
-        // Explicitly verifying re-delegation with the exact redelegation nonce succeeds and is unlinkable!
         let verified_b = verify_anon_pool_zk_bundle(
             &policy,
             &[0x43; 32],
@@ -1267,93 +1611,170 @@ mod tests {
             &scope_b,
             &ticket_b,
             &raw_b,
+            Some(&dep_pq.pk),
+            Some(&pq_sig_b),
         )
         .unwrap();
         assert_ne!(verified.chan_nym, verified_b.chan_nym);
         assert_ne!(verified.nullifier, verified_b.nullifier);
 
-        // Wrong pool_id policy -> PoolIdMismatch (B-P1-2 / A-P1-2).
+        // Wrong pool_id policy -> PoolIdMismatch.
         let wrong_pool = AnonPoolPolicy {
             pool_id: [0xA1; 32],
             ..policy.clone()
         };
         assert_eq!(
-            verify_anon_pool_zk_bundle(&wrong_pool, &pk_chan, 3, &SCOPE, &ticket_nonce, &raw),
+            verify_anon_pool_zk_bundle(
+                &wrong_pool,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &ticket_nonce,
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::PoolIdMismatch)
         );
 
-        // Non-canonical base, cdj_len, or stored_sign_count -> rejected (B-P2-6)!
         let mut bad_base = bundle.clone();
         bad_base.base = DEFAULT_STATEMENT_BASE * 2;
         assert_eq!(
-            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bad_base.to_bytes()),
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &bad_base.to_bytes(),
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::InvalidStatementBase)
         );
         let mut bad_cdj = bundle.clone();
         bad_cdj.cdj_len = MAX_ZK_CDJ_LEN + 1;
         assert_eq!(
-            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bad_cdj.to_bytes()),
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &bad_cdj.to_bytes(),
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::InvalidClientDataLen)
         );
         let mut bad_ctr = bundle.clone();
         bad_ctr.stored_sign_count = 7;
         assert_eq!(
-            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bad_ctr.to_bytes()),
+            verify_anon_pool_spend_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &bad_ctr.to_bytes(),
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::InvalidStoredSignCount)
         );
 
-        // Expired/unknown pool_root -> UnknownPoolRoot.
         let stale_policy = AnonPoolPolicy {
             valid_pool_roots: vec![[0x11; 32]],
             ..policy.clone()
         };
         assert_eq!(
-            verify_anon_pool_zk_bundle(&stale_policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &raw),
+            verify_anon_pool_zk_bundle(
+                &stale_policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &ticket_nonce,
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::UnknownPoolRoot)
         );
 
-        // Wrong depth -> InvalidPoolDepth.
         let wrong_depth = AnonPoolPolicy {
             expected_depth: DEFAULT_POOL_DEPTH,
             ..policy.clone()
         };
         assert_eq!(
-            verify_anon_pool_zk_bundle(&wrong_depth, &pk_chan, 3, &SCOPE, &ticket_nonce, &raw),
+            verify_anon_pool_zk_bundle(
+                &wrong_depth,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &ticket_nonce,
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::InvalidPoolDepth {
                 expected: DEFAULT_POOL_DEPTH,
                 got: depth,
             })
         );
 
-        // Wrong expected_ticket_nonce -> TicketNonceMismatch.
         assert_eq!(
-            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &[0x79; 32], &raw),
+            verify_anon_pool_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &[0x79; 32],
+                &raw,
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::TicketNonceMismatch)
         );
 
-        // Tampered chan_nym or nullifier inside bundle -> ZkProofRejected!
         let mut tampered_nym = bundle.clone();
         tampered_nym.pool.chan_nym[0] ^= 1;
         assert!(matches!(
-            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &tampered_nym.to_bytes()),
+            verify_anon_pool_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &ticket_nonce,
+                &tampered_nym.to_bytes(),
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
             Err(PasskeyError::ZkProofRejected(_))
         ));
 
+        // Tampered nullifier breaks BOTH PQ signature binding AND ZK proof!
         let mut tampered_null = bundle;
         tampered_null.pool.nullifier[0] ^= 1;
-        assert!(matches!(
-            verify_anon_pool_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &ticket_nonce, &tampered_null.to_bytes()),
-            Err(PasskeyError::ZkProofRejected(_))
-        ));
+        assert_eq!(
+            verify_anon_pool_zk_bundle(
+                &policy,
+                &pk_chan,
+                3,
+                &SCOPE,
+                &ticket_nonce,
+                &tampered_null.to_bytes(),
+                Some(&dep_pq.pk),
+                Some(&pq_sig),
+            ),
+            Err(PasskeyError::PqLegBadSignature)
+        );
     }
 
     #[test]
     fn anon_pool_policy_syncs_and_accepts_both_drgpool2_fast_and_checkpoint_rings() {
         let pk = SoftPasskey::generate();
+        let dep_pq = SoftPqKey::from_seed([0x63; 32]);
         let (qx, qy) = pk.pubkey_xy();
         let pool_id = [0xB7; 32];
         let nk = derive_pool_nullifier_key(&[0x7Du8; 32], &pool_id);
-        let id_leaf = pool_id_leaf(&qx, &qy, &nk);
+        let id_leaf = pool_id_leaf(&qx, &qy, &dep_pq.key_id(), &nk);
 
         let depth = FAST_POOL_DEPTH;
         let sibs_ckpt: Vec<[u8; 32]> = (0..depth)
@@ -1368,10 +1789,6 @@ mod tests {
         let dirs_fast: Vec<bool> = (0..depth).map(|lvl| (lvl & 1) == 1).collect();
         let fast_root = pool_merkle_root(&id_leaf, &sibs_fast, &dirs_fast);
 
-        // Construct a packed 9,974 B DRGPOOL2 account after 260 deposits:
-        // - fast ring holds 224 slots (`fast_root` in slot 260 % 224 = 36),
-        // - checkpoint ring holds 4 slots (64, 128, 192, 256), with `checkpoint_root` in slot 0
-        //   (already evicted from the 224-slot fast ring!).
         assert_eq!(DRGPOOL2_STATE_LEN, 9_974);
         let mut acct = vec![0u8; DRGPOOL2_STATE_LEN];
         acct[0..8].copy_from_slice(&DRGPOOL2_DISC);
@@ -1389,9 +1806,7 @@ mod tests {
             acct[recent_off + i * 32..recent_off + (i + 1) * 32].copy_from_slice(&r);
         }
         acct[recent_off + 36 * 32..recent_off + 37 * 32].copy_from_slice(&fast_root);
-        // Checkpoint 0 (64th deposit) holds `checkpoint_root` (NOT in fast ring!).
         acct[ckpt_off..ckpt_off + 32].copy_from_slice(&checkpoint_root);
-        // Unwritten checkpoint slot 4 must be IGNORED even if poisoned!
         let poisoned_unwritten = [0xEE; 32];
         acct[ckpt_off + 4 * 32..ckpt_off + 5 * 32].copy_from_slice(&poisoned_unwritten);
 
@@ -1414,16 +1829,16 @@ mod tests {
         assert!(!policy.is_known_root(&poisoned_unwritten));
         assert!(!policy.is_known_root(&[0u8; 32]));
 
-        // Both a checkpoint-ring ZK bundle AND a fast-ring ZK bundle verify against the synced policy!
         let pk_chan = [0x45; 32];
         let ticket_nonce = spend_ticket_nonce(&pool_id);
-        let bundle_ckpt = pk.delegate_anon_pool_zk(
+        let (bundle_ckpt, pq_ckpt) = pk.delegate_anon_pool_zk(
             &pk_chan,
             3,
             &SCOPE,
             pool_id,
             checkpoint_root,
             ticket_nonce,
+            &dep_pq,
             &PoolWitness {
                 nk,
                 merkle_sibs: sibs_ckpt,
@@ -1431,18 +1846,26 @@ mod tests {
             },
             [0x41; 32],
         );
-        let v_ckpt =
-            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bundle_ckpt.to_bytes())
-                .expect("checkpoint-ring root must verify");
+        let v_ckpt = verify_anon_pool_spend_zk_bundle(
+            &policy,
+            &pk_chan,
+            3,
+            &SCOPE,
+            &bundle_ckpt.to_bytes(),
+            Some(&dep_pq.pk),
+            Some(&pq_ckpt),
+        )
+        .expect("checkpoint-ring root must verify");
         assert_eq!(v_ckpt.pool_root, checkpoint_root);
 
-        let bundle_fast = pk.delegate_anon_pool_zk(
+        let (bundle_fast, pq_fast) = pk.delegate_anon_pool_zk(
             &pk_chan,
             3,
             &SCOPE,
             pool_id,
             fast_root,
             ticket_nonce,
+            &dep_pq,
             &PoolWitness {
                 nk,
                 merkle_sibs: sibs_fast,
@@ -1450,9 +1873,16 @@ mod tests {
             },
             [0x42; 32],
         );
-        let v_fast =
-            verify_anon_pool_spend_zk_bundle(&policy, &pk_chan, 3, &SCOPE, &bundle_fast.to_bytes())
-                .expect("fast-ring root must verify");
+        let v_fast = verify_anon_pool_spend_zk_bundle(
+            &policy,
+            &pk_chan,
+            3,
+            &SCOPE,
+            &bundle_fast.to_bytes(),
+            Some(&dep_pq.pk),
+            Some(&pq_fast),
+        )
+        .expect("fast-ring root must verify");
         assert_eq!(v_fast.pool_root, fast_root);
 
         // Wrong pool_id or discriminator fails closed!
@@ -1464,6 +1894,55 @@ mod tests {
         assert_eq!(
             policy.sync_from_drgpool2_account(&wrong_pid),
             Err(PasskeyError::PoolIdMismatch)
+        );
+    }
+
+    #[test]
+    fn root_action_requires_conjunctive_pq_leg_over_the_same_digest() {
+        let pk = SoftPasskey::generate_with_pq(SoftPqKey::from_seed([0x51; 32]));
+        let pin = pk.pin(CEIL);
+        let chan = [0x42; 32];
+        let direct = PasskeyProof::DirectAssertion(pk.delegate(&chan, 3, &SCOPE));
+        let pq = pk.pq_authorize(&chan, 3, &SCOPE);
+
+        assert_eq!(
+            verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, Some(&pq)),
+            Ok(None)
+        );
+
+        // The passkey leg alone does not authorize a root action.
+        assert_eq!(
+            verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, None),
+            Err(PasskeyError::PqLegMissing)
+        );
+
+        // A PQ signature over a different action digest does not pair with this assertion.
+        let other_scope = ChannelDelegationScope { spend_cap: SCOPE.spend_cap + 1, ..SCOPE };
+        let pq_other_action = pk.pq_authorize(&chan, 3, &other_scope);
+        assert_eq!(
+            verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, Some(&pq_other_action)),
+            Err(PasskeyError::PqLegBadSignature)
+        );
+
+        // A PQ key that was not enrolled with this root is refused, even over the right message.
+        let stranger = SoftPqKey::from_seed([0x52; 32]);
+        let action = delegation_challenge(&chan, 3, &SCOPE);
+        let pq_stranger = stranger.sign(&pin.id(), &action);
+        assert_eq!(
+            verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, Some(&pq_stranger)),
+            Err(PasskeyError::PqLegBadSignature)
+        );
+        // Substituting the stranger's key into the pin names a different custody root.
+        let substituted = PasskeyOwnerPin { root_custody: stranger.policy(), ..pin.clone() };
+        assert_ne!(substituted.id(), pin.id());
+        assert_eq!(
+            verify_root_authorization(&substituted, &chan, 3, &SCOPE, &direct, Some(&pq_stranger)),
+            Err(PasskeyError::PqLegBadSignature)
+        );
+
+        assert_eq!(
+            verify_root_authorization(&pin, &chan, 3, &SCOPE, &direct, Some(&pq[..pq.len() - 1])),
+            Err(PasskeyError::PqLegMalformed)
         );
     }
 }

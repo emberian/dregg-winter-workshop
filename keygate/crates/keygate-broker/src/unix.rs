@@ -428,6 +428,16 @@ async fn channel_request(
             let pubkey = broker.channel_public_key(&key_id)?;
             Ok(Response::ChannelKey { pubkey })
         }
+        Request::TabPayRoot {
+            key_id,
+            tab_id,
+            chain_id,
+            max_ticks,
+        } => {
+            operator?;
+            let pay_root = broker.tab_pay_root(&key_id, &tab_id, &chain_id, max_ticks)?;
+            Ok(Response::TabPayRoot { pay_root })
+        }
         Request::ChannelSetPolicy { signed_policy } => {
             operator?;
             let signed = keygate_solana_policy::SignedChannelPolicy::from_bytes(&signed_policy)
@@ -445,6 +455,8 @@ async fn channel_request(
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
+            pq_pk_seed,
+            pq_pk_root,
         } => {
             operator?;
             let credential_pubkey: [u8; 65] = credential_pubkey.try_into().map_err(|_| {
@@ -462,6 +474,12 @@ async fn channel_request(
                     max_window_secs,
                     window_fee_cap,
                 },
+                root_custody: keygate_solana_policy::RequireConjunctivePqSignature {
+                    pq_key: qsag_core::baggy::BaggyPublicKey {
+                        pk_seed: pq_pk_seed,
+                        pk_root: pq_pk_root,
+                    },
+                },
             };
             let passkey_id = broker.disk(move |b| b.pin_channel_passkey(pin, caller)).await?;
             Ok(Response::ChannelPasskey { passkey_id })
@@ -469,10 +487,14 @@ async fn channel_request(
         Request::ChannelPasskeyEnroll {
             passkey_id,
             channel_id,
+            allowance_id,
+            chain_id,
             key_id,
             agent_uid,
             epoch,
             expiry_epoch,
+            max_ticks,
+            unit_price,
             deposit_cap,
             max_fee_per_prompt,
             window_secs,
@@ -482,6 +504,7 @@ async fn channel_request(
             signature,
             zk_bundle,
             commitment_blind,
+            pq_signature,
         } => {
             operator?;
             let has_direct = !authenticator_data.is_empty()
@@ -511,30 +534,40 @@ async fn channel_request(
             let enrollment = crate::channel_vault::PasskeyEnrollment {
                 passkey_id,
                 channel_id,
+                allowance_id,
+                chain_id,
                 key_id,
                 agent_uid,
                 epoch,
                 expiry_epoch,
+                max_ticks,
+                unit_price,
                 deposit_cap,
                 max_fee_per_prompt,
                 window_secs,
                 window_fee_cap,
                 proof,
+                pq_signature,
             };
             broker
                 .disk(move |b| b.enroll_passkey_channel(enrollment, caller))
                 .await?;
             Ok(Response::Ok)
         }
-        Request::ChannelSign { action } => {
+        Request::TabTickRelease { action } => {
             broker.admit_channel_caller(caller, &action)?;
-            let signed = broker
-                .disk(move |b| b.sign_channel_state(caller, &action))
+            let released = broker
+                .disk(move |b| b.release_tab_tick(caller, &action))
                 .await?;
-            Ok(Response::ChannelSigned {
-                signer_pubkey: signed.signer_pubkey,
-                message: signed.message.to_vec(),
-                signature: signed.signature,
+            Ok(Response::TabTickReleased {
+                tab_id: released.release.tab_id,
+                allowance_id: released.allowance_id,
+                chain_id: released.chain_id,
+                pay_root: released.pay_root,
+                tick: released.release.tick,
+                max_ticks: released.max_ticks,
+                unit_price: released.unit_price,
+                frame_wire: released.frame_wire.to_vec(),
             })
         }
         Request::ChannelStatus { channel_id } => {
@@ -545,12 +578,17 @@ async fn channel_request(
             {
                 return Err(crate::channel_vault::ChannelVaultError::NotYourChannel.into());
             }
-            // Takes the channel's lock, which a signature holds across disk.
+            // Takes the tab's lock, which a tick release holds across disk.
             let status = broker.disk(move |b| b.channel_status(&channel_id)).await?;
             Ok(Response::Channel {
                 signer_pubkey: status.policy.broker_pubkey,
+                allowance_id: status.policy.allowance_id,
+                chain_id: status.policy.chain_id,
+                pay_root: status.policy.pay_root,
                 policy_version: status.policy.policy_version,
-                last_seq: status.last_seq,
+                last_tick: status.last_tick,
+                max_ticks: status.policy.max_ticks,
+                unit_price: status.policy.unit_price,
                 last_cum_fee: status.last_cum_fee,
                 deposit_cap: status.policy.deposit_cap,
                 max_fee_per_prompt: status.policy.max_fee_per_prompt,
@@ -834,10 +872,11 @@ where
             .await;
         }
         request @ (Request::ChannelKey { .. }
+        | Request::TabPayRoot { .. }
         | Request::ChannelSetPolicy { .. }
         | Request::ChannelPasskeyPin { .. }
         | Request::ChannelPasskeyEnroll { .. }
-        | Request::ChannelSign { .. }
+        | Request::TabTickRelease { .. }
         | Request::ChannelStatus { .. }) => {
             let result = channel_request(&broker, caller, is_op, operator(), request).await;
             drop(broker);

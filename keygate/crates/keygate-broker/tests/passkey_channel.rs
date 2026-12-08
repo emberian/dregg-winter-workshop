@@ -2,17 +2,19 @@
 //! ceilings, channel-scoped direct assertions AND zero-knowledge `panzk-passkey` `DRGDEL02`
 //! bundles binding `(channel_id, deposit_cap, expiry_epoch)`, unlinkable per-channel
 //! `key_commitment`s, epochs that only move forward, durable restart, and the Unix socket.
+//! Every enrollment is a root custody action and carries the root's post-quantum leg.
 
+use dregg_tab::TabTickVerifier;
 use keygate_broker::client::Client;
-use keygate_broker::solana_policy::passkey::testing::SoftPasskey;
+use keygate_broker::solana_policy::passkey::testing::{SoftPasskey, SoftPqKey};
 use keygate_broker::solana_policy::{
-    ChannelDelegationScope, ChannelError, ChannelPolicy, ChannelStateUpdate, PasskeyCeilings,
-    PasskeyError, PasskeyProof, SignedChannelPolicy,
+    ChannelDelegationScope, ChannelError, ChannelPolicy, PasskeyCeilings, PasskeyError,
+    PasskeyProof, SignedChannelPolicy, TabTickRelease,
 };
 use keygate_broker::{Broker, BrokerOptions, Caller, ChannelVaultError, Listeners, PasskeyEnrollment};
 use keygate_core::config::Config;
 use keygate_core::proto::{Code, Request, Response};
-use ring::signature::{self, Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -20,8 +22,12 @@ use tempfile::TempDir;
 const AGENT: u32 = 4242;
 const CHANNEL: [u8; 32] = [0xC4; 32];
 const CHANNEL_2: [u8; 32] = [0xD5; 32];
+const ALLOWANCE: [u8; 32] = [0xA4; 32];
+const CHAIN_ID: [u8; 32] = [0xB4; 32];
 const KEY_ID: [u8; 32] = [0x1D; 32];
 const KEY_ID_2: [u8; 32] = [0x2E; 32];
+const MAX_TICKS: u32 = 2_000;
+const UNIT_PRICE: u64 = 1;
 const EXPIRY_EPOCH: u64 = 10;
 const CEIL: PasskeyCeilings = PasskeyCeilings {
     deposit_cap: 1_000_000,
@@ -81,15 +87,20 @@ fn enrollment_scoped(
     PasskeyEnrollment {
         passkey_id: pin.id(),
         channel_id,
+        allowance_id: ALLOWANCE,
+        chain_id: CHAIN_ID,
         key_id,
         agent_uid,
         epoch,
         expiry_epoch,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         proof: PasskeyProof::DirectAssertion(pk.delegate(&pk_chan, epoch, &scope)),
+        pq_signature: Some(pk.pq_authorize(&pk_chan, epoch, &scope)),
     }
 }
 
@@ -120,10 +131,14 @@ fn enrollment_zk(
     let enrollment = PasskeyEnrollment {
         passkey_id: pin.id(),
         channel_id,
+        allowance_id: ALLOWANCE,
+        chain_id: CHAIN_ID,
         key_id,
         agent_uid,
         epoch,
         expiry_epoch,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
@@ -132,24 +147,24 @@ fn enrollment_zk(
             bundle_bytes: bundle.to_bytes(),
             commitment_blind,
         },
+        pq_signature: Some(pk.pq_authorize(&pk_chan, epoch, &scope)),
     };
     (enrollment, key_commitment)
 }
 
-fn update_for(channel_id: [u8; 32], seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
-    ChannelStateUpdate {
-        channel_id,
-        seq,
+fn update_for(tab_id: [u8; 32], tick: u32, delta_ticks: u32, cum_fee: u64, delta_fee: u64) -> TabTickRelease {
+    TabTickRelease {
+        tab_id,
+        tick,
+        delta_ticks,
         cum_fee,
         delta_fee,
-        settled_mmr_root: [seq as u8; 32],
-        receipt_leaf: [0xEE; 32],
         settled_freivalds_ok: true,
     }
 }
 
-fn update(seq: u64, cum_fee: u64, delta_fee: u64) -> ChannelStateUpdate {
-    update_for(CHANNEL, seq, cum_fee, delta_fee)
+fn update(tick: u32, delta_ticks: u32, cum_fee: u64, delta_fee: u64) -> TabTickRelease {
+    update_for(CHANNEL, tick, delta_ticks, cum_fee, delta_fee)
 }
 
 #[test]
@@ -174,18 +189,27 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
     assert_eq!(status.policy.deposit_cap, 800_000);
 
     let agent = Caller { uid: Some(AGENT) };
-    let signed = broker.sign_channel_state(agent, &update(1, 40, 40).to_dcbor_bytes()).unwrap();
-    assert_eq!(signed.signer_pubkey, pk_chan);
-    assert!(signed.verify());
-    signature::UnparsedPublicKey::new(&signature::ED25519, &pk_chan)
-        .verify(&signed.message, &signed.signature)
+    let released = broker
+        .release_tab_tick(agent, &update(40, 40, 40, 40).to_dcbor_bytes())
         .unwrap();
+    assert!(released.verify());
+    let mut verifier = TabTickVerifier::new(
+        CHANNEL,
+        ALLOWANCE,
+        CHAIN_ID,
+        status.policy.pay_root,
+        MAX_TICKS,
+        UNIT_PRICE,
+        4_096,
+    )
+    .unwrap();
+    assert_eq!(verifier.verify_wire_tick(&released.frame_wire).unwrap(), 40);
     assert!(matches!(
-        broker.sign_channel_state(agent, &update(2, 40 + 101, 101).to_dcbor_bytes()),
+        broker.release_tab_tick(agent, &update(141, 101, 40 + 101, 101).to_dcbor_bytes()),
         Err(ChannelVaultError::Channel(ChannelError::PerPromptFeeExceeded { .. }))
     ));
 
-    // Restart preserves the pin, channel, and ledger; a later epoch with its own bound deposit_cap moves the policy.
+    // Restart preserves the pin, tab, and ledger; a later epoch with its own bound deposit_cap moves the policy.
     drop(broker);
     let broker = open(&state);
     assert_eq!(broker.channel_status(&CHANNEL).unwrap().last_cum_fee, 40);
@@ -196,7 +220,58 @@ fn one_tap_enrolls_a_durable_channel_key_that_signs_within_the_pinned_limits() {
         (status.policy.policy_version, status.policy.deposit_cap, status.last_cum_fee),
         (2, 900_000, 40)
     );
-    broker.sign_channel_state(agent, &update(2, 80, 40).to_dcbor_bytes()).unwrap();
+    let r2 = broker
+        .release_tab_tick(agent, &update(80, 40, 80, 40).to_dcbor_bytes())
+        .unwrap();
+    assert_eq!(verifier.verify_wire_tick(&r2.frame_wire).unwrap(), 40);
+}
+
+#[test]
+fn root_enrollment_needs_the_enrolled_pq_leg_over_the_same_challenge() {
+    let (_dir, state) = init();
+    let broker = open(&state);
+    let pk = SoftPasskey::generate_with_pq(SoftPqKey::from_seed([0x61; 32]));
+    let id = broker.pin_channel_passkey(pk.pin(CEIL), operator()).unwrap();
+
+    // Passkey only: refused with a typed error, and nothing is enrolled.
+    let mut passkey_only = enrollment(&broker, &pk, 1, AGENT);
+    passkey_only.pq_signature = None;
+    assert!(matches!(
+        broker.enroll_passkey_channel(passkey_only, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::PqLegMissing))
+    ));
+    assert!(broker.channel_status(&CHANNEL).is_err());
+
+    // A PQ signature for another action (a different deposit_cap) does not pair with this tap.
+    let pk_chan = broker.channel_public_key(&KEY_ID).unwrap();
+    let mut mixed = enrollment(&broker, &pk, 1, AGENT);
+    let other = ChannelDelegationScope { channel_id: CHANNEL, spend_cap: 900_000, expiry_epoch: EXPIRY_EPOCH };
+    mixed.pq_signature = Some(pk.pq_authorize(&pk_chan, 1, &other));
+    assert!(matches!(
+        broker.enroll_passkey_channel(mixed, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::PqLegBadSignature))
+    ));
+
+    // A PQ key that was not enrolled with the root is refused.
+    let stranger = SoftPqKey::from_seed([0x62; 32]);
+    let mut wrong_key = enrollment(&broker, &pk, 1, AGENT);
+    let challenge = keygate_broker::solana_policy::delegation_challenge(
+        &pk_chan,
+        1,
+        &wrong_key.scope(),
+    );
+    wrong_key.pq_signature = Some(stranger.sign(&id, &challenge));
+    assert!(matches!(
+        broker.enroll_passkey_channel(wrong_key, operator()),
+        Err(ChannelVaultError::Passkey(PasskeyError::PqLegBadSignature))
+    ));
+    assert!(broker.channel_status(&CHANNEL).is_err());
+
+    // Both legs over the same challenge enroll, and the PQ key survives restart with the pin.
+    drop(broker);
+    let broker = open(&state);
+    broker.enroll_passkey_channel(enrollment(&broker, &pk, 1, AGENT), operator()).unwrap();
+    assert_eq!(broker.channel_status(&CHANNEL).unwrap().policy.policy_version, 1);
 }
 
 #[test]
@@ -376,11 +451,15 @@ fn zk_panzk_passkey_drgdel02_enrolls_unlinkable_channels_and_rejects_replay() {
     broker.enroll_passkey_channel(e2, operator()).unwrap();
 
     let agent = Caller { uid: Some(AGENT) };
-    let s1 = broker.sign_channel_state(agent, &update_for(CHANNEL, 1, 50, 50).to_dcbor_bytes()).unwrap();
-    let s2 = broker.sign_channel_state(agent, &update_for(CHANNEL_2, 1, 60, 60).to_dcbor_bytes()).unwrap();
-    assert!(s1.verify());
-    assert!(s2.verify());
-    assert_ne!(s1.signer_pubkey, s2.signer_pubkey);
+    let r1 = broker
+        .release_tab_tick(agent, &update_for(CHANNEL, 50, 50, 50, 50).to_dcbor_bytes())
+        .unwrap();
+    let r2 = broker
+        .release_tab_tick(agent, &update_for(CHANNEL_2, 60, 60, 60, 60).to_dcbor_bytes())
+        .unwrap();
+    assert!(r1.verify());
+    assert!(r2.verify());
+    assert_ne!(r1.pay_root, r2.pay_root);
 
     // Restart broker: consumed `key_commitment` set persists durably!
     drop(broker);
@@ -399,10 +478,17 @@ fn a_passkey_cannot_take_over_a_channel_another_owner_installed() {
     let owner = Ed25519KeyPair::from_seed_unchecked(&[0x31; 32]).unwrap();
     let policy = ChannelPolicy {
         channel_id: CHANNEL,
+        allowance_id: ALLOWANCE,
+        chain_id: CHAIN_ID,
+        pay_root: broker
+            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, MAX_TICKS)
+            .unwrap(),
         key_id: KEY_ID,
         owner_pubkey: owner.public_key().as_ref().try_into().unwrap(),
         broker_pubkey: broker.channel_public_key(&KEY_ID).unwrap(),
         policy_version: 1,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 1_000,
         max_fee_per_prompt: 10,
         window_secs: 60,
@@ -442,6 +528,8 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
             max_fee_per_prompt: CEIL.max_fee_per_prompt,
             max_window_secs: CEIL.max_window_secs,
             window_fee_cap: CEIL.window_fee_cap,
+            pq_pk_seed: pin.root_custody.pq_key.pk_seed,
+            pq_pk_root: pin.root_custody.pq_key.pk_root,
         })
         .await
         .unwrap()
@@ -467,10 +555,14 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
     let make_req = |bytes: Vec<u8>, blind: [u8; 32]| Request::ChannelPasskeyEnroll {
         passkey_id: e_zk.passkey_id,
         channel_id: e_zk.channel_id,
+        allowance_id: e_zk.allowance_id,
+        chain_id: e_zk.chain_id,
         key_id: e_zk.key_id,
         agent_uid: e_zk.agent_uid,
         epoch: e_zk.epoch,
         expiry_epoch: e_zk.expiry_epoch,
+        max_ticks: e_zk.max_ticks,
+        unit_price: e_zk.unit_price,
         deposit_cap: e_zk.deposit_cap,
         max_fee_per_prompt: e_zk.max_fee_per_prompt,
         window_secs: e_zk.window_secs,
@@ -480,6 +572,7 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
         signature: Vec::new(),
         zk_bundle: Some(bytes),
         commitment_blind: Some(blind),
+        pq_signature: e_zk.pq_signature.clone(),
     };
 
     // A tampered ZK bundle is a refusal, not a transport error.
@@ -500,17 +593,32 @@ async fn pin_and_enroll_zk_drgdel02_over_the_socket_then_the_agent_signs() {
         client.call(&make_req(bundle_bytes, commitment_blind)).await.unwrap(),
         Response::Ok
     ));
+    let _ = pubkey;
 
-    let next = update(1, 25, 25);
-    let Response::ChannelSigned { signer_pubkey, message, signature: sig } =
-        client.call(&Request::ChannelSign { action: next.to_dcbor_bytes() }).await.unwrap()
+    let next = update(25, 25, 25, 25);
+    let Response::TabTickReleased {
+        tab_id,
+        allowance_id,
+        chain_id,
+        pay_root,
+        tick,
+        max_ticks,
+        unit_price,
+        frame_wire,
+    } = client
+        .call(&Request::TabTickRelease {
+            action: next.to_dcbor_bytes(),
+        })
+        .await
+        .unwrap()
     else {
-        panic!("signed")
+        panic!("released")
     };
-    assert_eq!(signer_pubkey, pubkey);
-    signature::UnparsedPublicKey::new(&signature::ED25519, &pubkey)
-        .verify(&message, &sig)
-        .unwrap();
+    assert_eq!((tab_id, allowance_id, chain_id, tick, max_ticks, unit_price), (CHANNEL, ALLOWANCE, CHAIN_ID, 25, MAX_TICKS, UNIT_PRICE));
+    let mut verifier =
+        TabTickVerifier::new(CHANNEL, ALLOWANCE, CHAIN_ID, pay_root, MAX_TICKS, UNIT_PRICE, 4_096)
+            .unwrap();
+    assert_eq!(verifier.verify_wire_tick(&frame_wire).unwrap(), 25);
 }
 
 #[test]
@@ -527,14 +635,16 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     let (_dir, state) = init();
     let broker = open(&state);
     let pk = SoftPasskey::generate();
+    let dep_pq_a = SoftPqKey::from_seed([0xA1; 32]);
+    let dep_pq_b = SoftPqKey::from_seed([0xB2; 32]);
     let (qx, qy) = pk.pubkey_xy();
     let prf = [0x55; 32];
     let pool_id_a = [0xA1; 32];
     let pool_id_b = [0xB2; 32];
     let nk_a = derive_pool_nullifier_key(&prf, &pool_id_a);
     let nk_b = derive_pool_nullifier_key(&prf, &pool_id_b);
-    let id_leaf_a = pool_id_leaf(&qx, &qy, &nk_a);
-    let id_leaf_b = pool_id_leaf(&qx, &qy, &nk_b);
+    let id_leaf_a = pool_id_leaf(&qx, &qy, &dep_pq_a.key_id(), &nk_a);
+    let id_leaf_b = pool_id_leaf(&qx, &qy, &dep_pq_b.key_id(), &nk_b);
     assert_ne!(id_leaf_a, id_leaf_b);
 
     let depth = FAST_POOL_DEPTH;
@@ -586,13 +696,14 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         expiry_epoch: EXPIRY_EPOCH,
     };
     let spend_nonce_a = spend_ticket_nonce(&pool_id_a);
-    let bundle = pk.delegate_anon_pool_zk(
+    let (bundle, pq_sig_a) = pk.delegate_anon_pool_zk(
         &pk_chan,
         1,
         &scope,
         pool_id_a,
         pool_root_a,
         spend_nonce_a,
+        &dep_pq_a,
         &pw_a,
         [0x12; 32],
     );
@@ -600,17 +711,22 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     let enroll_req = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(pq_sig_a),
     };
-    // Enrolling against an unpinned pool MUST fail closed (B-P2-5)!
+    // Enrolling against an unpinned pool MUST fail closed!
     assert!(matches!(
         broker.enroll_anon_pool_channel(enroll_req.clone(), operator()),
         Err(ChannelVaultError::UnknownAnonPool)
@@ -620,10 +736,35 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     assert_eq!(broker.pin_anon_pool(policy_a.clone(), operator()).unwrap(), pool_id_a);
     assert_eq!(broker.pin_anon_pool(policy_b.clone(), operator()).unwrap(), pool_id_b);
 
+    // P-256-only anonymous-pool enrollment (missing PQ leg or mismatched PQ key) MUST fail closed
+    // WITHOUT burning any nullifier!
+    assert!(matches!(
+        broker.enroll_anon_pool_channel(
+            AnonPoolEnrollment {
+                pq_signature: None,
+                ..enroll_req.clone()
+            },
+            operator(),
+        ),
+        Err(ChannelVaultError::Passkey(PasskeyError::PqLegMissing))
+    ));
+    assert!(matches!(
+        broker.enroll_anon_pool_channel(
+            AnonPoolEnrollment {
+                pq_key: Some(dep_pq_b.pk),
+                ..enroll_req.clone()
+            },
+            operator(),
+        ),
+        Err(ChannelVaultError::Passkey(PasskeyError::PqLegBadSignature))
+    ));
+    assert_eq!(broker.nullifier_log_floor().count, 0);
+
     let verified = broker
         .enroll_anon_pool_channel(enroll_req.clone(), operator())
         .expect("anonymous pool enrollment");
     assert_eq!(verified.pool_id, pool_id_a);
+    assert_eq!(verified.pq_key_id, dep_pq_a.key_id());
     assert_eq!(verified.chan_nym, pool_chan_nym(&nk_a, &CHANNEL));
     assert_eq!(verified.nullifier, pool_nullifier(&nk_a, &spend_nonce_a));
     let floor_after_1 = broker.nullifier_log_floor();
@@ -646,118 +787,139 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         expiry_epoch: EXPIRY_EPOCH,
     };
     let redel_nonce = redelegation_ticket_nonce(&pool_id_a, &CHANNEL_2, 1);
-    let second_bundle = pk.delegate_anon_pool_zk(
+    let (second_bundle, second_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_2,
         pool_id_a,
         pool_root_a,
         redel_nonce,
+        &dep_pq_a,
         &pw_a,
         [0x13; 32],
     );
     let second_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: second_bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(second_pq_sig),
     };
     assert!(matches!(
         broker.enroll_anon_pool_channel(second_enroll, operator()),
         Err(ChannelVaultError::Passkey(PasskeyError::TicketNonceMismatch))
     ));
-    // And trying CHANNEL_2 with the canonical `spend_ticket_nonce(&pool_id_a)` hits SpentNullifier!
-    let same_nonce_ch2 = pk.delegate_anon_pool_zk(
+    let (same_nonce_ch2, same_nonce_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_2,
         pool_id_a,
         pool_root_a,
         spend_nonce_a,
+        &dep_pq_a,
         &pw_a,
         [0x14; 32],
     );
     let same_nonce_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: same_nonce_ch2.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(same_nonce_pq_sig),
     };
     assert!(matches!(
         broker.enroll_anon_pool_channel(same_nonce_enroll, operator()),
         Err(ChannelVaultError::SpentNullifier)
     ));
 
-    // Cross-pool independence (A-P1-2 / B-P1-2): the EXACT SAME passkey spending a deposit in
-    // Pool B (`pool_id_b`) succeeds cleanly with a distinct pool-scoped nullifier (zero lockout)!
     let spend_nonce_b = spend_ticket_nonce(&pool_id_b);
-    let pool_b_bundle = pk.delegate_anon_pool_zk(
+    let (pool_b_bundle, pool_b_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_2,
         pool_id_b,
         pool_root_b,
         spend_nonce_b,
+        &dep_pq_b,
         &pw_b,
         [0x19; 32],
     );
     let pool_b_enroll = AnonPoolEnrollment {
         pool_id: pool_id_b,
         channel_id: CHANNEL_2,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: pool_b_bundle.to_bytes(),
+        pq_key: Some(dep_pq_b.pk),
+        pq_signature: Some(pool_b_pq_sig),
     };
     let verified_b = broker
         .enroll_anon_pool_channel(pool_b_enroll, operator())
         .expect("second pool deposit from same passkey must succeed without lockout");
     assert_ne!(verified_b.nullifier, verified.nullifier);
     assert_ne!(verified_b.chan_nym, verified.chan_nym);
+    assert_ne!(verified_b.pq_key_id, verified.pq_key_id);
 
-    // Re-delegating EXISTING `CHANNEL` to epoch 2 using `redelegation_ticket_nonce` succeeds!
     let redel_ep2_nonce = redelegation_ticket_nonce(&pool_id_a, &CHANNEL, 2);
-    let redel_ep2_bundle = pk.delegate_anon_pool_zk(
+    let (redel_ep2_bundle, redel_ep2_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan,
         2,
         &scope,
         pool_id_a,
         pool_root_a,
         redel_ep2_nonce,
+        &dep_pq_a,
         &pw_a,
         [0x1A; 32],
     );
     let redel_ep2_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 2,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: redel_ep2_bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(redel_ep2_pq_sig),
     };
     let verified_ep2 = broker
         .enroll_anon_pool_channel(redel_ep2_enroll, operator())
@@ -771,45 +933,46 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     assert_eq!(raw0.len(), BELT_LATCH_IDLE_BYTES);
     assert_eq!(&raw0[..8], b"QSAGBLT1");
 
-    // Arm Phase 1 (`begin_channel_sign_latched`): produces exact 125 B latched QSAGBLT1 record!
+    // Arm Phase 1 (`begin_tab_release_latched`): produces exact 125 B latched QSAGBLT1 record!
     let agent = Caller { uid: Some(AGENT) };
     let stranger = Caller { uid: Some(AGENT + 1) };
     let no_cred = Caller { uid: None };
-    let u1 = update(1, 50, 50);
-    // External monotone floor above seq=1 is rejected!
+    let u1 = update(50, 50, 50, 50);
+    // External monotone floor above tick=50 is rejected!
     assert!(matches!(
-        broker.begin_channel_sign_latched(agent, &u1.to_dcbor_bytes(), Some(2)),
-        Err(ChannelVaultError::MonotoneFloorViolation { got: 1, floor: 2 })
+        broker.begin_tab_release_latched(agent, &u1.to_dcbor_bytes(), Some(51)),
+        Err(ChannelVaultError::MonotoneFloorViolation { got: 50, floor: 51 })
     ));
 
     let attempt1 = broker
-        .begin_channel_sign_latched(agent, &u1.to_dcbor_bytes(), Some(1))
+        .begin_tab_release_latched(agent, &u1.to_dcbor_bytes(), Some(50))
         .expect("arm QSAGBLT1 latch");
     assert!(!attempt1.was_idempotent_retry);
     assert_eq!(attempt1.qsagblt1_latched.len(), BELT_LATCH_LATCHED_BYTES);
     assert_eq!(&attempt1.qsagblt1_latched[..8], b"QSAGBLT1");
-    assert!(attempt1.signed.verify());
+    assert!(attempt1.released.verify());
+    assert_eq!(attempt1.released.allowance_id, verified.chan_nym);
     let ckpt_latched = attempt1.wal_checkpoint;
     let nf_floor_before_restart = broker.nullifier_log_floor();
     assert_eq!(nf_floor_before_restart.count, 3);
 
-    // A-P1-3 authentication check on `commit_channel_sign_latched`:
+    // A-P1-3 authentication check on `commit_tab_release_latched`:
     // missing peer creds and wrong agent uid MUST BE REJECTED!
     assert!(matches!(
-        broker.commit_channel_sign_latched(no_cred, &CHANNEL, 1, &attempt1.msg_digest),
+        broker.commit_tab_release_latched(no_cred, &CHANNEL, 50, &attempt1.msg_digest),
         Err(ChannelVaultError::CallerDenied(_))
     ));
     assert!(matches!(
-        broker.commit_channel_sign_latched(stranger, &CHANNEL, 1, &attempt1.msg_digest),
+        broker.commit_tab_release_latched(stranger, &CHANNEL, 50, &attempt1.msg_digest),
         Err(ChannelVaultError::NotYourChannel)
     ));
 
     // Simulate mid-crash restart BEFORE Phase 2 commit, AND simulate crash between WAL persist
-    // and JSON persist (`json` still at `last_seq = 0`, `.belt.wal` armed at `seq = 1`) (A-P1-3)!
+    // and JSON persist (`json` still at `last_tick = 0`, `.belt.wal` armed at `tick = 50`) (A-P1-3)!
     let json_path = state.join("channels").join(format!("{}.json", hex::encode(CHANNEL)));
-    let json_at_seq1 = std::fs::read(&json_path).unwrap();
-    let mut json_val: serde_json::Value = serde_json::from_slice(&json_at_seq1).unwrap();
-    json_val["last_seq"] = serde_json::json!(0);
+    let json_at_tick50 = std::fs::read(&json_path).unwrap();
+    let mut json_val: serde_json::Value = serde_json::from_slice(&json_at_tick50).unwrap();
+    json_val["last_tick"] = serde_json::json!(0);
     json_val["last_cum_fee"] = serde_json::json!(0);
     json_val["last_unix_s"] = serde_json::json!(0);
     json_val["window"] = serde_json::json!([]);
@@ -829,18 +992,18 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     )
     .expect("reopen at latched checkpoint with lagging JSON");
 
-    // A-P1-3 guard: calling `commit_channel_sign_latched` or `abandon_channel_belt_latch` while
-    // JSON `last_seq (0) < seq (1)` MUST BE REFUSED so `.belt.wal` can NEVER advance ahead of `.json`!
+    // A-P1-3 guard: calling `commit_tab_release_latched` or `abandon_channel_belt_latch` while
+    // JSON `last_tick (0) < tick (50)` MUST BE REFUSED so `.belt.wal` can NEVER advance ahead of `.json`!
     assert!(matches!(
-        broker.commit_channel_sign_latched(agent, &CHANNEL, 1, &attempt1.msg_digest),
-        Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
+        broker.commit_tab_release_latched(agent, &CHANNEL, 50, &attempt1.msg_digest),
+        Err(ChannelVaultError::BeltLatchConflict { seq: 50 })
     ));
     assert!(matches!(
-        broker.abandon_channel_belt_latch(agent, &CHANNEL, 1),
-        Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
+        broker.abandon_channel_belt_latch(agent, &CHANNEL, 50),
+        Err(ChannelVaultError::BeltLatchConflict { seq: 50 })
     ));
 
-    // Spent nullifier persists across restart: a fresh new channel `CHANNEL_3` attempting to
+    // Spent nullifier persists across restart: a fresh new tab `CHANNEL_3` attempting to
     // spend the same Pool A deposit hits `SpentNullifier`, and replaying `enroll_req` against
     // existing `CHANNEL` hits `TicketNonceMismatch`!
     assert!(matches!(
@@ -853,98 +1016,104 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         spend_cap: 800_000,
         expiry_epoch: EXPIRY_EPOCH,
     };
-    let replay_ch3_bundle = pk.delegate_anon_pool_zk(
+    let (replay_ch3_bundle, replay_ch3_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_2,
         1,
         &scope_3,
         pool_id_a,
         pool_root_a,
         spend_nonce_a,
+        &dep_pq_a,
         &pw_a,
         [0x17; 32],
     );
     let replay_ch3_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: channel_3,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: replay_ch3_bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(replay_ch3_pq_sig),
     };
     assert!(matches!(
         broker.enroll_anon_pool_channel(replay_ch3_enroll, operator()),
         Err(ChannelVaultError::SpentNullifier)
     ));
 
-    // Conflicting equivocating retry at seq=1 with different mmr_root MUST FAIL!
+    // Conflicting equivocating retry at tick=50 with altered cum_fee MUST FAIL!
     let mut equiv = u1;
-    equiv.settled_mmr_root[0] ^= 0xFF;
+    equiv.cum_fee += 1;
     assert!(matches!(
-        broker.begin_channel_sign_latched(agent, &equiv.to_dcbor_bytes(), Some(1)),
-        Err(ChannelVaultError::BeltLatchConflict { seq: 1 })
+        broker.begin_tab_release_latched(agent, &equiv.to_dcbor_bytes(), Some(50)),
+        Err(ChannelVaultError::BeltLatchConflict { seq: 50 })
     ));
 
-    // Idempotent retry of the EXACT same seq=1 update brings `.json` to `last_seq = 1` and returns
-    // IDENTICAL retry_salt, aead_nonce, and signature!
+    // Idempotent retry of the EXACT same tick=50 release brings `.json` to `last_tick = 50` and returns
+    // IDENTICAL retry_salt, aead_nonce, and DTIK0001 PayWord frame!
     let retry1 = broker
-        .begin_channel_sign_latched(agent, &u1.to_dcbor_bytes(), Some(1))
+        .begin_tab_release_latched(agent, &u1.to_dcbor_bytes(), Some(50))
         .expect("idempotent retry after crash");
     assert!(retry1.was_idempotent_retry);
     assert_eq!(retry1.retry_salt, attempt1.retry_salt);
     assert_eq!(retry1.aead_nonce, attempt1.aead_nonce);
-    assert_eq!(retry1.signed.signature, attempt1.signed.signature);
+    assert_eq!(retry1.released.frame_wire, attempt1.released.frame_wire);
     assert_eq!(retry1.qsagblt1_latched, attempt1.qsagblt1_latched);
 
-    // Phase 2 commit now succeeds cleanly (because `.json` reached `last_seq == 1`)!
+    // Phase 2 commit now succeeds cleanly (because `.json` reached `last_tick == 50`)!
     let (idle_bytes, ckpt_committed) = broker
-        .commit_channel_sign_latched(agent, &CHANNEL, 1, &retry1.msg_digest)
+        .commit_tab_release_latched(agent, &CHANNEL, 50, &retry1.msg_digest)
         .expect("commit latch to idle");
     assert_eq!(idle_bytes.len(), BELT_LATCH_IDLE_BYTES);
     assert_eq!(&idle_bytes[..8], b"QSAGBLT1");
     assert!(ckpt_committed.generation > ckpt_latched.generation);
 
-    // B-P2-4 safe abandon path: arm seq=2, reject unauthorized abandon, abandon as agent ->
-    // seq=2 stays permanently burned while seq=3 proceeds cleanly!
-    let u2 = update(2, 100, 50);
+    // B-P2-4 safe abandon path: arm tick=100, reject unauthorized abandon, abandon as agent ->
+    // tick=100 stays permanently burned while tick=150 proceeds cleanly!
+    let u2 = update(100, 50, 100, 50);
     let _attempt2 = broker
-        .begin_channel_sign_latched(agent, &u2.to_dcbor_bytes(), Some(2))
-        .expect("arm seq=2");
+        .begin_tab_release_latched(agent, &u2.to_dcbor_bytes(), Some(100))
+        .expect("arm tick=100");
     assert!(matches!(
-        broker.abandon_channel_belt_latch(stranger, &CHANNEL, 2),
+        broker.abandon_channel_belt_latch(stranger, &CHANNEL, 100),
         Err(ChannelVaultError::NotYourChannel)
     ));
     let (idle_abandoned, ckpt_abandoned) = broker
-        .abandon_channel_belt_latch(agent, &CHANNEL, 2)
-        .expect("agent abandons stuck seq=2 latch safely");
+        .abandon_channel_belt_latch(agent, &CHANNEL, 100)
+        .expect("agent abandons stuck tick=100 latch safely");
     assert_eq!(idle_abandoned.len(), BELT_LATCH_IDLE_BYTES);
     assert!(ckpt_abandoned.generation > ckpt_committed.generation);
     assert!(broker
-        .begin_channel_sign_latched(agent, &u2.to_dcbor_bytes(), Some(2))
+        .begin_tab_release_latched(agent, &u2.to_dcbor_bytes(), Some(100))
         .is_err());
 
-    // Snapshot-rollback test: save the current WAL + JSON, advance to seq=3, then restore the old
+    // Snapshot-rollback test: save the current WAL + JSON, advance to tick=150, then restore the old
     // WAL bytes while keeping the higher external `LedgerCheckpoint` floor -> Broker::open MUST FAIL!
     let wal_path = state.join("channels").join(format!("{}.belt.wal", hex::encode(CHANNEL)));
     let old_wal = std::fs::read(&wal_path).unwrap();
     let old_json = std::fs::read(&json_path).unwrap();
 
     broker
-        .sign_channel_state(agent, &update(3, 150, 50).to_dcbor_bytes())
-        .expect("advance to seq 3");
-    let ckpt_seq2 = broker.channel_belt_checkpoint(&CHANNEL).unwrap();
-    assert!(ckpt_seq2.generation > ckpt_abandoned.generation);
+        .release_tab_tick(agent, &update(150, 50, 150, 50).to_dcbor_bytes())
+        .expect("advance to tick 150");
+    let ckpt_tick150 = broker.channel_belt_checkpoint(&CHANNEL).unwrap();
+    assert!(ckpt_tick150.generation > ckpt_abandoned.generation);
     drop(broker);
 
-    // Roll back disk files to seq 1 while external monotone anchor holds seq 2's checkpoint!
+    // Roll back disk files to tick 100 while external monotone anchor holds tick 150's checkpoint!
     std::fs::write(&wal_path, &old_wal).unwrap();
     std::fs::write(&json_path, &old_json).unwrap();
     let mut seq2_floors = BTreeMap::new();
-    seq2_floors.insert(CHANNEL, ckpt_seq2);
+    seq2_floors.insert(CHANNEL, ckpt_tick150);
     assert!(
         Broker::open(
             &state,
@@ -959,38 +1128,38 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     );
 
     // Crash-recovery & idempotent-retry test (B-P1-4 + A-P1-4):
-    // If persisting the channel policy/WAL fails AFTER the nullifier append (read-only `channels/`),
-    // the nullifier is durably recorded for `(pool_id_a, nullifier, CHANNEL)`:
-    //   1. Trying to claim the burned nullifier for a DIFFERENT `CHANNEL_2` MUST fail (`SpentNullifier`).
-    //   2. Retrying the EXACT same `(pool_id_a, nullifier, CHANNEL)` after fixing `channels/` MUST
-    //      succeed idempotently (no stranded user deposit!).
-    //   3. Replaying it a SECOND time after channel creation MUST fail (`SpentNullifier`).
     let (_dir2, state2) = init();
     let broker2 = open(&state2);
     broker2.pin_anon_pool(policy_a.clone(), operator()).unwrap();
     let pk_chan_c = broker2.channel_public_key(&KEY_ID).unwrap();
-    let crash_bundle = pk.delegate_anon_pool_zk(
+    let (crash_bundle, crash_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_c,
         1,
         &scope,
         pool_id_a,
         pool_root_a,
         spend_nonce_a,
+        &dep_pq_a,
         &pw_a,
         [0x15; 32],
     );
     let crash_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: crash_bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(crash_pq_sig),
     };
     let channels_dir = state2.join("channels");
     std::fs::set_permissions(&channels_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1002,33 +1171,36 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     );
     drop(broker2);
 
-    // Also test A-P1-4: plant an orphaned pure-genesis `.belt.wal` for `CHANNEL` (simulating a
-    // crash AFTER `provision_genesis` and BEFORE `persist(json)`), restart, and prove retry adopts it!
     let broker2 = open(&state2);
-    // Claiming the burned nullifier for a DIFFERENT channel_id (`CHANNEL_2`) MUST FAIL!
     let pk_chan_c2 = broker2.channel_public_key(&KEY_ID_2).unwrap();
-    let hijack_bundle = pk.delegate_anon_pool_zk(
+    let (hijack_bundle, hijack_pq_sig) = pk.delegate_anon_pool_zk(
         &pk_chan_c2,
         1,
         &scope_2,
         pool_id_a,
         pool_root_a,
         spend_nonce_a,
+        &dep_pq_a,
         &pw_a,
         [0x16; 32],
     );
     let hijack_enroll = AnonPoolEnrollment {
         pool_id: pool_id_a,
         channel_id: CHANNEL_2,
+        chain_id: CHAIN_ID,
         key_id: KEY_ID_2,
         agent_uid: AGENT,
         epoch: 1,
         expiry_epoch: EXPIRY_EPOCH,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,
         window_fee_cap: 500,
         bundle_bytes: hijack_bundle.to_bytes(),
+        pq_key: Some(dep_pq_a.pk),
+        pq_signature: Some(hijack_pq_sig),
     };
     assert!(matches!(
         broker2.enroll_anon_pool_channel(hijack_enroll.clone(), operator()),
@@ -1049,8 +1221,8 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
         Err(ChannelVaultError::SpentNullifier)
     ));
     // Verify orphan genesis `.belt.wal` adoption (A-P1-4): delete `CHANNEL`'s `.json` while its
-    // `.belt.wal` is still pure genesis (`generation == 0`), reopen broker, and re-enroll via
-    // `set_channel_policy` (or re-create channel) — must adopt pure genesis WAL without O_EXCL wedge!
+    // `.belt.wal` is still pure genesis (`generation == 1`), reopen broker, and re-enroll via
+    // `set_channel_policy` — must adopt pure genesis WAL without O_EXCL wedge!
     let ch_json = state2.join("channels").join(format!("{}.json", hex::encode(CHANNEL)));
     let ch_wal = state2.join("channels").join(format!("{}.belt.wal", hex::encode(CHANNEL)));
     assert!(ch_wal.exists());
@@ -1061,10 +1233,17 @@ fn anon_pool_enrollment_and_fs_belt_wal_crash_safe_retry_and_anti_rollback() {
     let owner_kp = Ed25519KeyPair::from_seed_unchecked(&[0x88; 32]).unwrap();
     let pol_orphan = ChannelPolicy {
         channel_id: CHANNEL,
+        allowance_id: ALLOWANCE,
+        chain_id: CHAIN_ID,
+        pay_root: broker3
+            .tab_pay_root(&KEY_ID, &CHANNEL, &CHAIN_ID, MAX_TICKS)
+            .unwrap(),
         key_id: KEY_ID,
         owner_pubkey: owner_kp.public_key().as_ref().try_into().unwrap(),
         broker_pubkey: broker3.channel_public_key(&KEY_ID).unwrap(),
         policy_version: 1,
+        max_ticks: MAX_TICKS,
+        unit_price: UNIT_PRICE,
         deposit_cap: 800_000,
         max_fee_per_prompt: 100,
         window_secs: 3_600,

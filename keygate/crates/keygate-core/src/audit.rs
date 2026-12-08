@@ -77,22 +77,22 @@ pub enum AuditEvent<'a> {
     },
 }
 
-/// `Admin` actions that record an agent's signing request being admitted.
+/// `Admin` actions that record an agent's signing or PayWord tick-release request being admitted.
 pub const ACTION_SOLANA_VAULT_SIGN: &str = "solana_vault_sign";
-pub const ACTION_CHANNEL_STATE_SIGN: &str = "channel_state_sign";
+pub const ACTION_TAB_TICK_RELEASE: &str = "tab_tick_release";
 
 fn uid_bytes(uid: Option<u32>) -> Vec<u8> {
     uid.map(|u| u.to_le_bytes().to_vec()).unwrap_or_default()
 }
 
 impl AuditEvent<'_> {
-    /// `Begin` and the vault and channel signing records are admissions of
+    /// `Begin` and the vault signing and `DRGTAB01` tick-release records are admissions of
     /// an agent's effect; every other record is an audit record.
     pub fn receipt_kind(&self) -> ReceiptKind {
         match self {
             AuditEvent::Begin { .. } => ReceiptKind::Admission,
             AuditEvent::Admin { action, .. }
-                if *action == ACTION_SOLANA_VAULT_SIGN || *action == ACTION_CHANNEL_STATE_SIGN =>
+                if *action == ACTION_SOLANA_VAULT_SIGN || *action == ACTION_TAB_TICK_RELEASE =>
             {
                 ReceiptKind::Admission
             }

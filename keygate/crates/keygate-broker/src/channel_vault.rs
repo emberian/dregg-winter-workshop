@@ -1,22 +1,23 @@
-//! Non-possession signing of inference-channel states
-//! ([`keygate_solana_policy::channel`]).
+//! Non-possession release of `DRGTAB01` (`dregg-tab` `DTIK0001`) post-quantum PayWord
+//! inference-tab ticks ([`keygate_solana_policy::channel`]).
 //!
-//! The channel signing key is derived inside the broker from the master key
-//! and the owner's `key_id`; it is never imported, exported or written down.
-//! The agent submits one canonical dCBOR action and gets back a signature over
-//! the 127-byte channel state message, or a refusal.
+//! Each tab's PayWord `pay_seed` is derived inside the broker from the master
+//! key, `key_id`, `tab_id`, and `chain_id`; it is never imported, exported, or
+//! written down. The agent submits one canonical dCBOR `TAG_RELEASE_TAB_TICK`
+//! (`4`) action and gets back the canonical `108 B` `DTIK0001` PayWord tick
+//! frame (`H^{max_ticks - tick}(pay_seed)`), or a refusal.
 //!
-//! For each signature, in this order:
+//! For each tick release, in this order:
 //!
-//! 1. the stateful policy admits the update against the broker's own clock;
-//! 2. an audit record carrying the exact message is `fdatasync`ed;
-//! 3. the channel's new ledger replaces the old one on disk, durably;
-//! 4. only then is the message signed.
+//! 1. the stateful policy admits the release against the broker's own clock;
+//! 2. an audit record committing to the exact release digest is `fdatasync`ed;
+//! 3. `FsBeltWal` (`QSAGBLT1`) and the tab's new ledger replace the old ones on disk, durably;
+//! 4. only then is the `DTIK0001` PayWord preimage released.
 //!
-//! A failure at 2 or 3 releases no signature. A crash after 3 loses the
-//! signature but keeps the spend: the caller reads the ledger back and signs
-//! the next sequence number, whose cumulative fee covers the lost one. The
-//! broker never signs two different states under one sequence number.
+//! A failure at 2 or 3 releases no preimage. A crash after 3 can be recovered
+//! idempotently via `begin_release_latched` / `commit_release_latched`, or the
+//! caller reads the ledger back and advances to the next tick, whose hash-chain
+//! preimage covers the lost one.
 
 use keygate_core::audit::{AuditEvent, AuditLog};
 use keygate_core::proto::{Code, Refusal};
@@ -24,18 +25,20 @@ use keygate_core::seal::{create_dir_all_0700_synced, write_atomic, MasterKey};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
     redelegation_ticket_nonce, spend_ticket_nonce, verify_anon_pool_zk_bundle,
-    verify_passkey_proof, AnonPoolPolicy, ChannelDelegationScope, ChannelError, ChannelLedger,
-    ChannelPolicy, ChannelPolicyEngine, ChannelStateUpdate, PasskeyCeilings, PasskeyError,
-    PasskeyOwnerPin, PasskeyProof, SignedChannelPolicy, VerifiedPoolDelegation,
-    CHANNEL_STATE_MESSAGE_LEN, MAX_POOL_DEPTH, MAX_WINDOW_SECS,
+    verify_root_authorization, AnonPoolPolicy, ChannelDelegationScope, ChannelError,
+    ChannelLedger, ChannelPolicy, ChannelPolicyEngine, PasskeyCeilings, PasskeyError,
+    PasskeyOwnerPin, PasskeyProof, RequireConjunctivePqSignature, SignedChannelPolicy,
+    TabTickFrame, TabTickRelease, TabTickVoucher, VerifiedPoolDelegation, MAX_ALLOWANCE_TICKS,
+    MAX_POOL_DEPTH, MAX_WINDOW_SECS, TAB_TICK_WIRE_BYTES,
 };
+use qsag_core::baggy::BaggyPublicKey;
 use qsag_core::belt_latch::{
     BeltLatchFixedState, BeltLatchRecord, BeltLatchState, DurableWal, FsBeltWal,
     BELT_LATCH_MAX_STATE_BYTES, BELT_LATCH_MIN_STATE_BYTES,
 };
 use qsag_core::LedgerCheckpoint;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{self, Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -46,12 +49,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-/// Directory under the state directory holding one file per channel.
+/// Directory under the state directory holding one file per tab.
 pub const CHANNELS_DIR: &str = "channels";
 /// Directory under the state directory holding one file per pinned owner passkey.
 pub const PASSKEYS_DIR: &str = "passkeys";
 const PASSKEY_OWNER_CONTEXT: &[u8] = b"keygate 2026-12 passkey channel owner v1";
 const ANON_POOL_OWNER_CONTEXT: &[u8] = b"keygate 2026-12 anon pool chan_nym owner v1";
+const TAB_PAY_SEED_CONTEXT: &[u8] = b"keygate 2026-12 drgtab01 payword seed v1";
+const TAB_RELEASE_DIGEST_CONTEXT: &[u8] = b"keygate 2026-12 drgtab01 release digest v1";
 const BELT_WAL_KEY_CONTEXT: &[u8] = b"keygate 2026-12 channel belt wal v1";
 const BELT_NONCE_CONTEXT: &[u8] = b"keygate 2026-12 belt retry aead nonce v2";
 const POOL_NULLIFIER_CHAIN_CONTEXT: &[u8] = b"keygate 2026-12 pool nullifier chain v2";
@@ -94,8 +99,10 @@ pub enum ChannelVaultError {
     Channel(#[from] ChannelError),
     #[error("caller may not use this channel: {0}")]
     CallerDenied(String),
-    #[error("policy broker_pubkey is not the broker's channel key for this key_id")]
+    #[error("policy broker_pubkey is not the broker's tab authority key for this key_id")]
     BrokerPubkeyMismatch,
+    #[error("policy pay_root does not match the broker's derived DRGTAB01 PayWord root")]
+    PayRootMismatch,
     #[error("the broker already holds {MAX_CHANNELS} channels")]
     TooManyChannels,
     #[error("no such pinned owner passkey")]
@@ -171,7 +178,8 @@ impl From<ChannelVaultError> for Refusal {
             | ChannelVaultError::NoInFlightBeltLatch { .. }
             | ChannelVaultError::NotYourChannel
             | ChannelVaultError::CallerDenied(_)
-            | ChannelVaultError::BrokerPubkeyMismatch => Code::Denied,
+            | ChannelVaultError::BrokerPubkeyMismatch
+            | ChannelVaultError::PayRootMismatch => Code::Denied,
             ChannelVaultError::TooManyChannels
             | ChannelVaultError::TooManyPasskeys
             | ChannelVaultError::TooManyAnonPools => Code::TooLarge,
@@ -187,42 +195,62 @@ impl From<ChannelVaultError> for Refusal {
     }
 }
 
-/// A signed channel state, ready to send to the worker.
+/// A released `DRGTAB01` (`DTIK0001`) PayWord tick frame, ready to send to the worker and settle
+/// on chain via `CLAIM_PQ_TAB_TICKS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedChannelState {
-    pub update: ChannelStateUpdate,
-    /// The channel user's public key.
-    pub signer_pubkey: [u8; 32],
-    pub message: [u8; CHANNEL_STATE_MESSAGE_LEN],
-    pub signature: [u8; 64],
+pub struct ReleasedTabTick {
+    pub release: TabTickRelease,
+    pub allowance_id: [u8; 32],
+    pub chain_id: [u8; 32],
+    pub pay_root: [u8; 32],
+    pub max_ticks: u32,
+    pub unit_price: u64,
+    pub frame: TabTickFrame,
+    /// Exact canonical `108 B` `DTIK0001` wire frame.
+    pub frame_wire: [u8; TAB_TICK_WIRE_BYTES],
 }
 
-impl SignedChannelState {
-    /// Check that `message` is the update's canonical message and that the
-    /// signature verifies over it.
+impl ReleasedTabTick {
+    /// Corresponding `108 B` `DVCH0001` settlement voucher for on-chain `CLAIM_PQ_TAB_TICKS`.
+    #[inline]
+    pub const fn voucher(&self) -> TabTickVoucher {
+        TabTickVoucher {
+            tab_id: self.frame.tab_id,
+            allowance_id: self.frame.allowance_id,
+            tick: self.frame.tick,
+            preimage: self.frame.preimage,
+        }
+    }
+
+    /// Check canonical `DTIK0001` wire encoding, tab/allowance/tick binding, and `dregg-tab`
+    /// PayWord root verification (`H^{tick}(preimage) == pay_root`).
     pub fn verify(&self) -> bool {
-        self.message == self.update.signing_message()
-            && signature::UnparsedPublicKey::new(&signature::ED25519, &self.signer_pubkey)
-                .verify(&self.message, &self.signature)
+        TabTickFrame::from_wire_bytes(&self.frame_wire) == Ok(self.frame)
+            && self.frame.tab_id == self.release.tab_id
+            && self.frame.allowance_id == self.allowance_id
+            && self.frame.tick == self.release.tick
+            && self
+                .voucher()
+                .verify_against_root(&self.chain_id, &self.pay_root, self.max_ticks)
                 .is_ok()
     }
 }
 
-/// What a caller may learn about a channel.
+/// What a caller may learn about a `DRGTAB01` tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelStatus {
     pub policy: ChannelPolicy,
-    pub last_seq: u64,
+    pub last_tick: u32,
     pub last_cum_fee: u64,
 }
 
-/// Crash-safe pre-commit channel signing attempt armed in `FsBeltWal` with a `125 B` latched
-/// `QSAGBLT1` [`BeltLatchFixedState`] record. Restarting after a mid-write crash and retrying
-/// the exact same `(seq, msg_digest)` replays the identical persisted `retry_salt`, deterministic
-/// `aead_nonce`, and Ed25519 voucher without equivocation.
+/// Crash-safe pre-commit `DRGTAB01` tick release attempt armed in `FsBeltWal` with a `125 B`
+/// latched `QSAGBLT1` [`BeltLatchFixedState`] record. Restarting after a mid-write crash and
+/// retrying the exact same `(tick, msg_digest)` replays the identical persisted `retry_salt`,
+/// deterministic `aead_nonce`, and `DTIK0001` PayWord frame without equivocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LatchedChannelSignAttempt {
-    pub signed: SignedChannelState,
+pub struct LatchedTabReleaseAttempt {
+    pub released: ReleasedTabTick,
     pub msg_digest: [u8; 32],
     pub retry_salt: [u8; 32],
     pub aead_nonce: [u8; 12],
@@ -255,15 +283,24 @@ pub struct NullifierLogFloor {
 pub struct AnonPoolEnrollment {
     pub pool_id: [u8; 32],
     pub channel_id: [u8; 32],
+    pub chain_id: [u8; 32],
     pub key_id: [u8; 32],
     pub agent_uid: u32,
     pub epoch: u64,
     pub expiry_epoch: u64,
+    pub max_ticks: u32,
+    pub unit_price: u64,
     pub deposit_cap: u64,
     pub max_fee_per_prompt: u64,
     pub window_secs: u64,
     pub window_fee_cap: u64,
     pub bundle_bytes: Vec<u8>,
+    /// Per-deposit `Baggy` (`ROOT_PQ_PARAMS`) verifying key whose identity matches
+    /// `bundle.pool.pq_key_id`. Omitting it is refused with [`PasskeyError::PqLegMissing`].
+    pub pq_key: Option<BaggyPublicKey>,
+    /// Conjunctive `Baggy` signature over [`keygate_solana_policy::anon_pool_pq_leg_message`].
+    /// Omitting it is refused with [`PasskeyError::PqLegMissing`].
+    pub pq_signature: Option<Vec<u8>>,
 }
 
 impl AnonPoolEnrollment {
@@ -516,7 +553,7 @@ fn decode_spent_nullifiers(
 #[serde(deny_unknown_fields)]
 struct ChannelFile {
     signed_policy: String,
-    last_seq: u64,
+    last_tick: u32,
     last_cum_fee: u64,
     last_unix_s: u64,
     window: Vec<(u64, u64)>,
@@ -525,7 +562,7 @@ struct ChannelFile {
 fn encode_file(signed: &SignedChannelPolicy, ledger: &ChannelLedger) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&ChannelFile {
         signed_policy: hex::encode(signed.to_bytes()),
-        last_seq: ledger.last_seq,
+        last_tick: ledger.last_tick,
         last_cum_fee: ledger.last_cum_fee,
         last_unix_s: ledger.last_unix_s,
         window: ledger.window.clone(),
@@ -537,7 +574,7 @@ fn decode_file(bytes: &[u8]) -> Result<ChannelPolicyEngine, String> {
     let policy = hex::decode(&file.signed_policy).map_err(|e| e.to_string())?;
     let signed = SignedChannelPolicy::from_bytes(&policy).map_err(|e| e.to_string())?;
     let ledger = ChannelLedger {
-        last_seq: file.last_seq,
+        last_tick: file.last_tick,
         last_cum_fee: file.last_cum_fee,
         last_unix_s: file.last_unix_s,
         window: file.window,
@@ -555,6 +592,10 @@ struct PasskeyFile {
     max_fee_per_prompt: u64,
     max_window_secs: u64,
     window_fee_cap: u64,
+    /// `Baggy` `pk_seed` of the conjunctive post-quantum root key.
+    pq_pk_seed: String,
+    /// `Baggy` `pk_root` of the conjunctive post-quantum root key.
+    pq_pk_root: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     used_commitments: Vec<String>,
 }
@@ -575,6 +616,8 @@ fn encode_passkey_record(rec: &PasskeyRecord) -> io::Result<Vec<u8>> {
         max_fee_per_prompt: pin.ceilings.max_fee_per_prompt,
         max_window_secs: pin.ceilings.max_window_secs,
         window_fee_cap: pin.ceilings.window_fee_cap,
+        pq_pk_seed: hex::encode(pin.root_custody.pq_key.pk_seed),
+        pq_pk_root: hex::encode(pin.root_custody.pq_key.pk_root),
         used_commitments: rec.used_commitments.iter().map(hex::encode).collect(),
     })?)
 }
@@ -585,6 +628,10 @@ fn decode_passkey_record(bytes: &[u8]) -> Result<PasskeyRecord, String> {
     hex::decode_to_slice(&f.credential_pubkey, &mut credential_pubkey).map_err(|e| e.to_string())?;
     let mut rp_id_hash = [0u8; 32];
     hex::decode_to_slice(&f.rp_id_hash, &mut rp_id_hash).map_err(|e| e.to_string())?;
+    let mut pk_seed = [0u8; 32];
+    hex::decode_to_slice(&f.pq_pk_seed, &mut pk_seed).map_err(|e| e.to_string())?;
+    let mut pk_root = [0u8; 32];
+    hex::decode_to_slice(&f.pq_pk_root, &mut pk_root).map_err(|e| e.to_string())?;
     let pin = PasskeyOwnerPin {
         credential_pubkey,
         rp_id_hash,
@@ -594,6 +641,9 @@ fn decode_passkey_record(bytes: &[u8]) -> Result<PasskeyRecord, String> {
             max_fee_per_prompt: f.max_fee_per_prompt,
             max_window_secs: f.max_window_secs,
             window_fee_cap: f.window_fee_cap,
+        },
+        root_custody: RequireConjunctivePqSignature {
+            pq_key: BaggyPublicKey { pk_seed, pk_root },
         },
     };
     validate_pin(&pin).map_err(|e| e.to_string())?;
@@ -619,6 +669,10 @@ fn validate_pin(pin: &PasskeyOwnerPin) -> Result<(), ChannelVaultError> {
     }
     if pin.ceilings.max_window_secs == 0 || pin.ceilings.max_window_secs > MAX_WINDOW_SECS {
         return Err(bad("max_window_secs out of range"));
+    }
+    let pq = &pin.root_custody.pq_key;
+    if pq.pk_seed == [0u8; 32] || pq.pk_root == [0u8; 32] {
+        return Err(bad("post-quantum root key must be non-zero"));
     }
     Ok(())
 }
@@ -704,29 +758,39 @@ fn anon_pool_file_path(passkey_dir: &Path, pool_id: &[u8; 32]) -> PathBuf {
     passkey_dir.join(format!("pool_{}.json", hex::encode(pool_id)))
 }
 
-/// What the owner's tap enrolls: a channel under a pinned passkey, bound to
-/// `(channel_id, deposit_cap, expiry_epoch)` at `epoch`.
+/// What the owner authorizes: a `DRGTAB01` PayWord tab under a pinned custody root, bound to
+/// `(channel_id, deposit_cap, expiry_epoch)` at `epoch`, by one passkey tap AND one
+/// post-quantum signature over the same delegation challenge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PasskeyEnrollment {
-    /// `SHA-256` of the pinned credential public key ([`PasskeyOwnerPin::id`]).
+    /// The custody root id ([`PasskeyOwnerPin::id`]).
     pub passkey_id: [u8; 32],
     pub channel_id: [u8; 32],
+    pub allowance_id: [u8; 32],
+    pub chain_id: [u8; 32],
     pub key_id: [u8; 32],
     pub agent_uid: u32,
-    /// The epoch the assertion/bundle commits to; becomes the channel's `policy_version`.
+    /// The epoch the assertion/bundle commits to; becomes the tab's `policy_version`.
     pub epoch: u64,
     /// Inclusive final epoch authorized by this delegation (`expiry_epoch >= epoch`).
     pub expiry_epoch: u64,
+    /// `DRGTAB01` PayWord chain length (`1..=MAX_ALLOWANCE_TICKS`).
+    pub max_ticks: u32,
+    /// Atomic units per PayWord tick (`> 0`).
+    pub unit_price: u64,
     /// Cumulative spend cap (lamports / base units), bound into the delegation challenge.
     pub deposit_cap: u64,
     pub max_fee_per_prompt: u64,
     pub window_secs: u64,
     pub window_fee_cap: u64,
     pub proof: PasskeyProof,
+    /// Wire-encoded `Baggy` signature by the root's enrolled post-quantum key over
+    /// `root_pq_leg_message(passkey_id, delegation_challenge)`. `None` is refused.
+    pub pq_signature: Option<Vec<u8>>,
 }
 
 impl PasskeyEnrollment {
-    /// The exact channel scope bound into the passkey delegation challenge.
+    /// The exact tab scope bound into the passkey delegation challenge.
     pub const fn scope(&self) -> ChannelDelegationScope {
         ChannelDelegationScope {
             channel_id: self.channel_id,
@@ -745,12 +809,12 @@ struct State {
 }
 
 struct Channel {
-    seed: SecretBytes,
-    pubkey: [u8; 32],
+    /// Derived `DRGTAB01` PayWord root seed (`32 B`, never exported, zeroized on drop).
+    pay_seed: SecretBytes,
     wal_key: SecretBytes,
     path: PathBuf,
     /// Mirrors the policy so a stranger is refused without waiting on `state`,
-    /// which a signature holds across disk writes.
+    /// which a tick release holds across disk writes.
     agent_uid: AtomicU32,
     state: Mutex<State>,
 }
@@ -850,11 +914,22 @@ impl ChannelVault {
             if policy.channel_id != channel_id {
                 return Err(bad("file name does not match its channel_id".into()));
             }
-            let (seed, pubkey) = vault
+            let (_, pubkey) = vault
                 .derive_key(&policy.key_id)
                 .map_err(|e| bad(e.to_string()))?;
             if policy.broker_pubkey != pubkey {
                 return Err(bad("policy names a different broker key".into()));
+            }
+            let (pay_seed, derived_pay_root) = vault
+                .derive_pay_root_and_seed(
+                    &policy.key_id,
+                    &policy.channel_id,
+                    &policy.chain_id,
+                    policy.max_ticks,
+                )
+                .map_err(|e| bad(e.to_string()))?;
+            if policy.pay_root != derived_pay_root {
+                return Err(bad("policy pay_root disagrees with broker-derived DRGTAB01 PayWord root".into()));
             }
             let wal_key_secret = vault
                 .derive_wal_key(&channel_id)
@@ -876,19 +951,18 @@ impl ChannelVault {
                 .ok_or_else(|| bad("FsBeltWal QSAGBLT1 decode failed".into()))?;
             // Anti-rollback consistency check: an idle WAL must never be ahead of the JSON ledger.
             if !belt.has_in_flight && belt.next_epoch > 0 {
-                let committed_seq = belt.next_epoch - 1;
-                if engine.ledger().last_seq < committed_seq {
+                let committed_tick = belt.next_epoch - 1;
+                if u64::from(engine.ledger().last_tick) < committed_tick {
                     return Err(bad(format!(
-                        "channel ledger last_seq {} rolled back below FsBeltWal committed seq {committed_seq}",
-                        engine.ledger().last_seq
+                        "tab ledger last_tick {} rolled back below FsBeltWal committed tick {committed_tick}",
+                        engine.ledger().last_tick
                     )));
                 }
             }
             channels.insert(
                 channel_id,
                 Arc::new(Channel {
-                    seed,
-                    pubkey,
+                    pay_seed,
                     wal_key: wal_key_secret,
                     path: path.clone(),
                     agent_uid: AtomicU32::new(policy.agent_uid),
@@ -1228,6 +1302,15 @@ impl ChannelVault {
         if policy.broker_pubkey != pubkey {
             return Err(ChannelVaultError::BrokerPubkeyMismatch);
         }
+        let derived_pay_root = self.tab_pay_root(
+            &policy.key_id,
+            &policy.channel_id,
+            &policy.chain_id,
+            policy.max_ticks,
+        )?;
+        if policy.pay_root != derived_pay_root {
+            return Err(ChannelVaultError::PayRootMismatch);
+        }
         let existing = self.map().get(&policy.channel_id).cloned();
         if let Some(channel) = existing {
             let state = channel.lock()?;
@@ -1283,8 +1366,8 @@ impl ChannelVault {
     }
 
     /// The Ed25519 key that signs, inside the broker, the policies of channels enrolled under
-    /// one pinned passkey. It exists so a passkey owner fits the Ed25519 policy format; the
-    /// passkey assertion is what authorizes each use.
+    /// one pinned custody root. It exists so a passkey owner fits the Ed25519 policy format;
+    /// the conjunctive passkey + post-quantum authorization is what authorizes each use.
     fn passkey_owner_key(&self, passkey_id: &[u8; 32]) -> Result<Ed25519KeyPair, ChannelVaultError> {
         let root: &[u8; 32] = self.key_root.expose().try_into().map_err(|_| ChannelVaultError::Crypto)?;
         let mut msg = PASSKEY_OWNER_CONTEXT.to_vec();
@@ -1295,8 +1378,10 @@ impl ChannelVault {
         key
     }
 
-    /// Pin an owner passkey and the ceilings channels enrolled under it stay inside. Pins are
-    /// immutable: pinning the same credential with different terms is refused.
+    /// Pin an owner custody root: the passkey credential, the post-quantum key every root
+    /// action must also be signed with, and the ceilings channels enrolled under it stay inside.
+    /// The root id commits to both keys, and pins are immutable: pinning the same root with
+    /// different terms is refused.
     pub(crate) fn pin_passkey(
         &self,
         pin: PasskeyOwnerPin,
@@ -1340,9 +1425,10 @@ impl ChannelVault {
         Ok(id)
     }
 
-    /// Enroll a channel, or move it to a later epoch, on the strength of the pinned owner's
-    /// zero-knowledge `panzk-passkey` `DRGDEL02` bundle or channel-scoped direct WebAuthn
-    /// assertion over `(broker channel key, epoch, channel_id, deposit_cap, expiry_epoch)`.
+    /// Enroll a channel, or move it to a later epoch: a root custody action. It needs the
+    /// pinned owner's zero-knowledge `panzk-passkey` `DRGDEL02` bundle or channel-scoped direct
+    /// WebAuthn assertion over `(broker channel key, epoch, channel_id, deposit_cap, expiry_epoch)`
+    /// AND the enrolled post-quantum key's signature over the same challenge.
     /// Limits must sit inside the pin's ceilings, and every ZK bundle must carry a fresh
     /// unlinkable `key_commitment` never previously consumed under this passkey.
     pub(crate) fn enroll_passkey_channel(
@@ -1358,7 +1444,14 @@ impl ChannelVault {
             .ok_or(ChannelVaultError::UnknownPasskey)?;
         let (_, pk_chan) = self.derive_key(&e.key_id)?;
         let scope = e.scope();
-        let zk_commitment = verify_passkey_proof(&pin, &pk_chan, e.epoch, &scope, &e.proof)?;
+        let zk_commitment = verify_root_authorization(
+            &pin,
+            &pk_chan,
+            e.epoch,
+            &scope,
+            &e.proof,
+            e.pq_signature.as_deref(),
+        )?;
         let c = pin.ceilings;
         if e.deposit_cap > c.deposit_cap {
             return Err(ChannelVaultError::AboveCeiling("deposit_cap"));
@@ -1373,8 +1466,12 @@ impl ChannelVault {
             return Err(ChannelVaultError::AboveCeiling("window_fee_cap"));
         }
         let owner = self.passkey_owner_key(&e.passkey_id)?;
+        let pay_root = self.tab_pay_root(&e.key_id, &e.channel_id, &e.chain_id, e.max_ticks)?;
         let policy = ChannelPolicy {
             channel_id: e.channel_id,
+            allowance_id: e.allowance_id,
+            chain_id: e.chain_id,
+            pay_root,
             key_id: e.key_id,
             owner_pubkey: owner
                 .public_key()
@@ -1383,6 +1480,8 @@ impl ChannelVault {
                 .map_err(|_| ChannelVaultError::Crypto)?,
             broker_pubkey: pk_chan,
             policy_version: e.epoch,
+            max_ticks: e.max_ticks,
+            unit_price: e.unit_price,
             deposit_cap: e.deposit_cap,
             max_fee_per_prompt: e.max_fee_per_prompt,
             window_secs: e.window_secs,
@@ -1404,8 +1503,8 @@ impl ChannelVault {
         }
         self.precheck_policy_locked(&admin, &signed)?;
         let proof_mode = match &e.proof {
-            PasskeyProof::ZkBundle { .. } => "zk_drgdel02",
-            PasskeyProof::DirectAssertion(_) => "direct_p256",
+            PasskeyProof::ZkBundle { .. } => "zk_drgdel02+baggy",
+            PasskeyProof::DirectAssertion(_) => "direct_p256+baggy",
         };
         audit
             .append(&AuditEvent::Admin {
@@ -1554,6 +1653,8 @@ impl ChannelVault {
             &scope,
             &expected_nonce,
             &e.bundle_bytes,
+            e.pq_key.as_ref(),
+            e.pq_signature.as_deref(),
         )?;
         let c = policy.ceilings;
         if e.deposit_cap > c.deposit_cap {
@@ -1569,8 +1670,12 @@ impl ChannelVault {
             return Err(ChannelVaultError::AboveCeiling("window_fee_cap"));
         }
         let owner = self.anon_pool_owner_key(&verified.chan_nym)?;
+        let pay_root = self.tab_pay_root(&e.key_id, &e.channel_id, &e.chain_id, e.max_ticks)?;
         let chan_policy = ChannelPolicy {
             channel_id: e.channel_id,
+            allowance_id: verified.chan_nym,
+            chain_id: e.chain_id,
+            pay_root,
             key_id: e.key_id,
             owner_pubkey: owner
                 .public_key()
@@ -1579,6 +1684,8 @@ impl ChannelVault {
                 .map_err(|_| ChannelVaultError::Crypto)?,
             broker_pubkey: pk_chan,
             policy_version: e.epoch,
+            max_ticks: e.max_ticks,
+            unit_price: e.unit_price,
             deposit_cap: e.deposit_cap,
             max_fee_per_prompt: e.max_fee_per_prompt,
             window_secs: e.window_secs,
@@ -1656,6 +1763,62 @@ impl ChannelVault {
         self.derive_key(key_id).map(|(_, pubkey)| pubkey)
     }
 
+    fn derive_pay_seed(
+        &self,
+        key_id: &[u8; 32],
+        tab_id: &[u8; 32],
+        chain_id: &[u8; 32],
+    ) -> Result<SecretBytes, ChannelVaultError> {
+        let root: &[u8; 32] = self
+            .key_root
+            .expose()
+            .try_into()
+            .map_err(|_| ChannelVaultError::Crypto)?;
+        let mut msg = Vec::with_capacity(TAB_PAY_SEED_CONTEXT.len() + 96);
+        msg.extend_from_slice(TAB_PAY_SEED_CONTEXT);
+        msg.extend_from_slice(key_id);
+        msg.extend_from_slice(tab_id);
+        msg.extend_from_slice(chain_id);
+        let mut out = *blake3::keyed_hash(root, &msg).as_bytes();
+        let seed = SecretBytes::new(out.to_vec());
+        out.zeroize();
+        Ok(seed)
+    }
+
+    fn derive_pay_root_and_seed(
+        &self,
+        key_id: &[u8; 32],
+        tab_id: &[u8; 32],
+        chain_id: &[u8; 32],
+        max_ticks: u32,
+    ) -> Result<(SecretBytes, [u8; 32]), ChannelVaultError> {
+        if *tab_id == [0u8; 32] || *chain_id == [0u8; 32] {
+            return Err(ChannelError::InvalidPolicy("zero tab_id or chain_id").into());
+        }
+        if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err(ChannelError::InvalidPolicy("max_ticks out of range").into());
+        }
+        let pay_seed = self.derive_pay_seed(key_id, tab_id, chain_id)?;
+        let mut seed_arr = [0u8; 32];
+        seed_arr.copy_from_slice(pay_seed.expose());
+        let pay_root = dregg_tab::payword_iterate(tab_id, chain_id, seed_arr, max_ticks);
+        seed_arr.zeroize();
+        Ok((pay_seed, pay_root))
+    }
+
+    /// Derive the deterministic `DRGTAB01` PayWord `pay_root = H^{max_ticks}(pay_seed)` for
+    /// `(key_id, tab_id, chain_id, max_ticks)` without exporting `pay_seed`.
+    pub(crate) fn tab_pay_root(
+        &self,
+        key_id: &[u8; 32],
+        tab_id: &[u8; 32],
+        chain_id: &[u8; 32],
+        max_ticks: u32,
+    ) -> Result<[u8; 32], ChannelVaultError> {
+        self.derive_pay_root_and_seed(key_id, tab_id, chain_id, max_ticks)
+            .map(|(_, pay_root)| pay_root)
+    }
+
     fn map(&self) -> MutexGuard<'_, BTreeMap<[u8; 32], Arc<Channel>>> {
         self.channels.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1695,9 +1858,18 @@ impl ChannelVault {
     ) -> Result<(), ChannelVaultError> {
         signed.verify()?;
         let policy = signed.policy;
-        let (seed, pubkey) = self.derive_key(&policy.key_id)?;
+        let (_, pubkey) = self.derive_key(&policy.key_id)?;
         if policy.broker_pubkey != pubkey {
             return Err(ChannelVaultError::BrokerPubkeyMismatch);
+        }
+        let (pay_seed, derived_pay_root) = self.derive_pay_root_and_seed(
+            &policy.key_id,
+            &policy.channel_id,
+            &policy.chain_id,
+            policy.max_ticks,
+        )?;
+        if policy.pay_root != derived_pay_root {
+            return Err(ChannelVaultError::PayRootMismatch);
         }
         let target = hex::encode(policy.channel_id);
         let record = || {
@@ -1762,8 +1934,7 @@ impl ChannelVault {
         };
         let belt = BeltLatchFixedState::new_empty();
         let channel = Channel {
-            seed,
-            pubkey,
+            pay_seed,
             wal_key: wal_key_secret,
             path: self.dir.join(format!("{target}.json")),
             agent_uid: AtomicU32::new(policy.agent_uid),
@@ -1784,13 +1955,13 @@ impl ChannelVault {
         Ok(())
     }
 
-    /// The channel's limits and position.
+    /// The tab's limits and position.
     pub(crate) fn status(&self, channel_id: &[u8; 32]) -> Result<ChannelStatus, ChannelVaultError> {
         let channel = self.get(channel_id)?;
         let state = channel.lock()?;
         Ok(ChannelStatus {
             policy: *state.engine.policy(),
-            last_seq: state.engine.ledger().last_seq,
+            last_tick: state.engine.ledger().last_tick,
             last_cum_fee: state.engine.ledger().last_cum_fee,
         })
     }
@@ -1818,36 +1989,88 @@ impl ChannelVault {
         Ok((state.belt, encoded))
     }
 
-    /// Phase 1 of crash-safe channel signing: arm a `125 B` latched `QSAGBLT1` record in
-    /// `FsBeltWal` BEFORE releasing the Ed25519 voucher (or replay the identical persisted
-    /// `retry_salt` + `aead_nonce` + signature on mid-crash idempotent retry; strictly reject
-    /// conflicting equivocating retries at the same sequence!).
-    pub(crate) fn begin_sign_latched(
+    fn build_released_tick(
+        policy: &ChannelPolicy,
+        pay_seed: &SecretBytes,
+        release: TabTickRelease,
+    ) -> Result<(ReleasedTabTick, [u8; 32]), ChannelVaultError> {
+        if release.tick == 0 || release.tick > policy.max_ticks {
+            return Err(ChannelError::TickExceedsMax {
+                got: release.tick,
+                max_ticks: policy.max_ticks,
+            }
+            .into());
+        }
+        let mut seed_arr = [0u8; 32];
+        if pay_seed.expose().len() != 32 {
+            return Err(ChannelVaultError::Crypto);
+        }
+        seed_arr.copy_from_slice(pay_seed.expose());
+        let preimage = dregg_tab::payword_iterate(
+            &policy.channel_id,
+            &policy.chain_id,
+            seed_arr,
+            policy.max_ticks - release.tick,
+        );
+        seed_arr.zeroize();
+        let frame = TabTickFrame {
+            tab_id: policy.channel_id,
+            allowance_id: policy.allowance_id,
+            tick: release.tick,
+            preimage,
+        };
+        let frame_wire = frame.to_wire_bytes();
+        let dcbor = release.to_dcbor_bytes();
+        let mut digest_in =
+            Vec::with_capacity(TAB_RELEASE_DIGEST_CONTEXT.len() + dcbor.len() + TAB_TICK_WIRE_BYTES);
+        digest_in.extend_from_slice(TAB_RELEASE_DIGEST_CONTEXT);
+        digest_in.extend_from_slice(&dcbor);
+        digest_in.extend_from_slice(&frame_wire);
+        let msg_digest = *blake3::hash(&digest_in).as_bytes();
+        let released = ReleasedTabTick {
+            release,
+            allowance_id: policy.allowance_id,
+            chain_id: policy.chain_id,
+            pay_root: policy.pay_root,
+            max_ticks: policy.max_ticks,
+            unit_price: policy.unit_price,
+            frame,
+            frame_wire,
+        };
+        debug_assert!(released.verify());
+        Ok((released, msg_digest))
+    }
+
+    /// Phase 1 of crash-safe `DRGTAB01` PayWord tick release: arm a `125 B` latched `QSAGBLT1`
+    /// record in `FsBeltWal` BEFORE releasing the `108 B` `DTIK0001` PayWord frame (or replay the
+    /// identical persisted `retry_salt` + `aead_nonce` + frame on mid-crash idempotent retry;
+    /// strictly reject conflicting equivocating retries at the same tick!).
+    pub(crate) fn begin_release_latched(
         &self,
-        update: ChannelStateUpdate,
+        release: TabTickRelease,
         now_unix_s: u64,
         audit: &AuditLog,
         uid: u32,
-        external_seq_floor: Option<u64>,
-    ) -> Result<LatchedChannelSignAttempt, ChannelVaultError> {
-        let channel = self.get(&update.channel_id)?;
+        external_tick_floor: Option<u64>,
+    ) -> Result<LatchedTabReleaseAttempt, ChannelVaultError> {
+        let channel = self.get(&release.tab_id)?;
         let mut state = channel.lock()?;
         // Checked under the lock: a policy change cannot slip in between.
         if state.engine.policy().agent_uid != uid {
             return Err(ChannelVaultError::CallerDenied(format!(
-                "uid {uid} is not the channel's agent"
+                "uid {uid} is not the tab's agent"
             )));
         }
-        if let Some(floor) = external_seq_floor {
-            if update.seq < floor {
+        let tick_u64 = u64::from(release.tick);
+        if let Some(floor) = external_tick_floor {
+            if tick_u64 < floor {
                 return Err(ChannelVaultError::MonotoneFloorViolation {
-                    got: update.seq,
+                    got: tick_u64,
                     floor,
                 });
             }
         }
-        let message = update.signing_message();
-        let msg_digest = *blake3::hash(&message).as_bytes();
+        let policy = *state.engine.policy();
         let wal_key: &[u8; 32] = channel
             .wal_key
             .expose()
@@ -1856,13 +2079,15 @@ impl ChannelVault {
 
         // Check armed `QSAGBLT1` latch for crash-safe idempotent retry vs conflicting equivocation!
         if state.belt.has_in_flight {
-            if state.belt.record.epoch == update.seq {
+            if state.belt.record.epoch == tick_u64 {
+                let (released, msg_digest) =
+                    Self::build_released_tick(&policy, &channel.pay_seed, release)?;
                 if state.belt.record.msg_digest != msg_digest {
-                    return Err(ChannelVaultError::BeltLatchConflict { seq: update.seq });
+                    return Err(ChannelVaultError::BeltLatchConflict { seq: tick_u64 });
                 }
                 // Idempotent retry: bring JSON ledger in sync if crash happened before JSON persist.
-                if state.engine.ledger().last_seq < update.seq {
-                    let prepared = state.engine.prepare(update, now_unix_s)?;
+                if state.engine.ledger().last_tick < release.tick {
+                    let prepared = state.engine.prepare(release, now_unix_s)?;
                     let signed_policy = *state.engine.signed_policy();
                     persist(&channel.path, &mut state, &signed_policy, &prepared.next)?;
                     state.engine.commit(&prepared)?;
@@ -1870,26 +2095,15 @@ impl ChannelVault {
                 let retry_salt = state.belt.record.retry_salt;
                 let aead_nonce = derive_belt_aead_nonce(
                     wal_key,
-                    &update.channel_id,
-                    update.seq,
+                    &release.tab_id,
+                    tick_u64,
                     &msg_digest,
                     &retry_salt,
                 );
                 let qsagblt1_latched = encode_belt_fixed(&state.belt)?;
                 debug_assert_eq!(qsagblt1_latched.len(), BELT_LATCH_LATCHED_BYTES);
-                let signature = Ed25519KeyPair::from_seed_unchecked(channel.seed.expose())
-                    .map_err(|_| ChannelVaultError::Crypto)?
-                    .sign(&message)
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| ChannelVaultError::Crypto)?;
-                return Ok(LatchedChannelSignAttempt {
-                    signed: SignedChannelState {
-                        update,
-                        signer_pubkey: channel.pubkey,
-                        message,
-                        signature,
-                    },
+                return Ok(LatchedTabReleaseAttempt {
+                    released,
                     msg_digest,
                     retry_salt,
                     aead_nonce,
@@ -1898,26 +2112,29 @@ impl ChannelVault {
                     was_idempotent_retry: true,
                 });
             }
-            return Err(ChannelVaultError::BeltLatchConflict { seq: update.seq });
+            return Err(ChannelVaultError::BeltLatchConflict { seq: tick_u64 });
         }
 
-        let prepared = state.engine.prepare(update, now_unix_s)?;
-        if update.seq < state.belt.next_epoch {
-            return Err(ChannelVaultError::BeltLatchConflict { seq: update.seq });
+        let prepared = state.engine.prepare(release, now_unix_s)?;
+        if tick_u64 < state.belt.next_epoch {
+            return Err(ChannelVaultError::BeltLatchConflict { seq: tick_u64 });
         }
+        let (released, msg_digest) =
+            Self::build_released_tick(&policy, &channel.pay_seed, release)?;
         audit
             .append(&AuditEvent::Admin {
-                action: keygate_core::audit::ACTION_CHANNEL_STATE_SIGN,
+                action: keygate_core::audit::ACTION_TAB_TICK_RELEASE,
                 uid: Some(uid),
                 namespace: None,
-                target: &hex::encode(update.channel_id),
+                target: &hex::encode(release.tab_id),
                 detail: &format!(
-                    "seq={} cum_fee={} delta_fee={} policy_version={} message={}",
-                    update.seq,
-                    update.cum_fee,
-                    update.delta_fee,
+                    "tick={} delta_ticks={} cum_fee={} delta_fee={} policy_version={} frame_digest={}",
+                    release.tick,
+                    release.delta_ticks,
+                    release.cum_fee,
+                    release.delta_fee,
                     prepared.policy_version,
-                    hex::encode(message),
+                    hex::encode(msg_digest),
                 ),
             })
             .map_err(|e| ChannelVaultError::AuditFailed(e.to_string()))?;
@@ -1928,12 +2145,11 @@ impl ChannelVault {
             .fill(&mut retry_salt)
             .map_err(|_| ChannelVaultError::Crypto)?;
         let mut next_belt = BeltLatchFixedState::new_empty();
-        next_belt.next_epoch = update
-            .seq
+        next_belt.next_epoch = tick_u64
             .checked_add(1)
-            .ok_or(ChannelVaultError::BeltLatchConflict { seq: update.seq })?;
+            .ok_or(ChannelVaultError::BeltLatchConflict { seq: tick_u64 })?;
         next_belt.has_in_flight = true;
-        next_belt.record.epoch = update.seq;
+        next_belt.record.epoch = tick_u64;
         next_belt.record.msg_digest = msg_digest;
         next_belt.record.retry_salt = retry_salt;
         next_belt.record.digits.len = 0;
@@ -1952,26 +2168,15 @@ impl ChannelVault {
         persist(&channel.path, &mut state, &signed_policy, &prepared.next)?;
         state.engine.commit(&prepared)?;
 
-        let signature = Ed25519KeyPair::from_seed_unchecked(channel.seed.expose())
-            .map_err(|_| ChannelVaultError::Crypto)?
-            .sign(&message)
-            .as_ref()
-            .try_into()
-            .map_err(|_| ChannelVaultError::Crypto)?;
         let aead_nonce = derive_belt_aead_nonce(
             wal_key,
-            &update.channel_id,
-            update.seq,
+            &release.tab_id,
+            tick_u64,
             &msg_digest,
             &retry_salt,
         );
-        Ok(LatchedChannelSignAttempt {
-            signed: SignedChannelState {
-                update,
-                signer_pubkey: channel.pubkey,
-                message,
-                signature,
-            },
+        Ok(LatchedTabReleaseAttempt {
+            released,
             msg_digest,
             retry_salt,
             aead_nonce,
@@ -1981,13 +2186,13 @@ impl ChannelVault {
         })
     }
 
-    /// Phase 2 of crash-safe channel signing: clear the in-flight `125 B` `QSAGBLT1` latch back
-    /// to `49 B` idle once the channel's authorized `agent_uid` acknowledges `(seq, msg_digest)`
-    /// AND the JSON ledger has durably reached `last_seq >= seq` (preventing A-P1-3 boot bricks).
-    pub(crate) fn commit_sign_latched(
+    /// Phase 2 of crash-safe `DRGTAB01` tick release: clear the in-flight `125 B` `QSAGBLT1` latch
+    /// back to `49 B` idle once the tab's authorized `agent_uid` acknowledges `(tick, msg_digest)`
+    /// AND the JSON ledger has durably reached `last_tick >= tick`.
+    pub(crate) fn commit_release_latched(
         &self,
         channel_id: &[u8; 32],
-        seq: u64,
+        tick: u64,
         msg_digest: &[u8; 32],
         uid: u32,
     ) -> Result<(Vec<u8>, LedgerCheckpoint), ChannelVaultError> {
@@ -1995,17 +2200,17 @@ impl ChannelVault {
         let mut state = channel.lock()?;
         if state.engine.policy().agent_uid != uid {
             return Err(ChannelVaultError::CallerDenied(format!(
-                "uid {uid} is not the channel's agent"
+                "uid {uid} is not the tab's agent"
             )));
         }
         if !state.belt.has_in_flight
-            || state.belt.record.epoch != seq
+            || state.belt.record.epoch != tick
             || state.belt.record.msg_digest != *msg_digest
         {
-            return Err(ChannelVaultError::NoInFlightBeltLatch { seq });
+            return Err(ChannelVaultError::NoInFlightBeltLatch { seq: tick });
         }
-        if state.engine.ledger().last_seq < seq {
-            return Err(ChannelVaultError::BeltLatchConflict { seq });
+        if u64::from(state.engine.ledger().last_tick) < tick {
+            return Err(ChannelVaultError::BeltLatchConflict { seq: tick });
         }
         let mut idle_belt = BeltLatchFixedState::new_empty();
         idle_belt.next_epoch = state.belt.next_epoch;
@@ -2023,15 +2228,14 @@ impl ChannelVault {
     }
 
     /// Safely abandon an in-flight `QSAGBLT1` belt latch when the caller lost the original
-    /// `msg_digest` or cannot retry under a later clock/policy (B-P2-4).
+    /// `msg_digest` or cannot retry under a later clock/policy.
     ///
-    /// Preserves zero-equivocation: only succeeds once `ledger().last_seq >= seq`, leaving
-    /// `next_epoch = seq + 1` so `seq` is permanently burned and can NEVER be re-signed with a
-    /// different message while unblocking `seq + 1`.
+    /// Preserves zero-equivocation: only succeeds once `ledger().last_tick >= tick`, leaving
+    /// `next_epoch = tick + 1` so `tick` is permanently burned while unblocking `tick + 1`.
     pub(crate) fn abandon_in_flight_latch(
         &self,
         channel_id: &[u8; 32],
-        seq: u64,
+        tick: u64,
         audit: &AuditLog,
         uid: u32,
     ) -> Result<(Vec<u8>, LedgerCheckpoint), ChannelVaultError> {
@@ -2039,14 +2243,14 @@ impl ChannelVault {
         let mut state = channel.lock()?;
         if state.engine.policy().agent_uid != uid {
             return Err(ChannelVaultError::CallerDenied(format!(
-                "uid {uid} is not the channel's agent"
+                "uid {uid} is not the tab's agent"
             )));
         }
-        if !state.belt.has_in_flight || state.belt.record.epoch != seq {
-            return Err(ChannelVaultError::NoInFlightBeltLatch { seq });
+        if !state.belt.has_in_flight || state.belt.record.epoch != tick {
+            return Err(ChannelVaultError::NoInFlightBeltLatch { seq: tick });
         }
-        if state.engine.ledger().last_seq < seq {
-            return Err(ChannelVaultError::BeltLatchConflict { seq });
+        if u64::from(state.engine.ledger().last_tick) < tick {
+            return Err(ChannelVaultError::BeltLatchConflict { seq: tick });
         }
         audit
             .append(&AuditEvent::Admin {
@@ -2055,8 +2259,8 @@ impl ChannelVault {
                 namespace: None,
                 target: &hex::encode(channel_id),
                 detail: &format!(
-                    "seq={} burned_next_epoch={} msg_digest={}",
-                    seq,
+                    "tick={} burned_next_epoch={} msg_digest={}",
+                    tick,
                     state.belt.next_epoch,
                     hex::encode(state.belt.record.msg_digest),
                 ),
@@ -2077,16 +2281,21 @@ impl ChannelVault {
         Ok((qsagblt1_idle, state.wal.checkpoint()))
     }
 
-    pub(crate) fn sign(
+    pub(crate) fn release_tick(
         &self,
-        update: ChannelStateUpdate,
+        release: TabTickRelease,
         now_unix_s: u64,
         audit: &AuditLog,
         uid: u32,
-    ) -> Result<SignedChannelState, ChannelVaultError> {
-        let attempt = self.begin_sign_latched(update, now_unix_s, audit, uid, None)?;
-        let _ = self.commit_sign_latched(&update.channel_id, update.seq, &attempt.msg_digest, uid)?;
-        Ok(attempt.signed)
+    ) -> Result<ReleasedTabTick, ChannelVaultError> {
+        let attempt = self.begin_release_latched(release, now_unix_s, audit, uid, None)?;
+        let _ = self.commit_release_latched(
+            &release.tab_id,
+            u64::from(release.tick),
+            &attempt.msg_digest,
+            uid,
+        )?;
+        Ok(attempt.released)
     }
 }
 

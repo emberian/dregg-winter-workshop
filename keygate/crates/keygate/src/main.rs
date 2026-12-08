@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use keygate_broker::client::{Client, ExpectedBroker};
 use keygate_broker::engine::CONFIG_FILE;
 use keygate_broker::harden;
-use keygate_broker::solana_policy::{ChannelPolicy, ChannelStateUpdate, SignedChannelPolicy};
+use keygate_broker::solana_policy::{ChannelPolicy, SignedChannelPolicy, TabTickRelease};
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
 use keygate_core::macaroon::{Caveat, GuardrailPolicy, MacaroonV1};
@@ -139,12 +139,23 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ChannelCommand {
-    /// Operator: print the broker's channel public key for a key id.
+    /// Operator: print the broker's tab authority public key for a key id.
     Key {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         key_id: [u8; 32],
     },
-    /// Offline, owner: sign a channel policy with the owner's Ed25519 seed,
+    /// Operator: derive the deterministic `DRGTAB01` PayWord `pay_root` for `(key_id, tab_id, chain_id, max_ticks)`.
+    PayRoot {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        key_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        tab_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        chain_id: [u8; 32],
+        #[arg(long)]
+        max_ticks: u32,
+    },
+    /// Offline, owner: sign a `DRGTAB01` tab policy with the owner's Ed25519 seed,
     /// read from stdin as 64 hex digits. Prints the signed policy as hex.
     SignPolicy(PolicyArgs),
     /// Operator: install or replace a signed policy (hex, file or `-`).
@@ -152,8 +163,9 @@ enum ChannelCommand {
         #[arg(long)]
         policy_file: PathBuf,
     },
-    /// Operator: pin an owner passkey (WebAuthn P-256 credential) and the ceilings channels
-    /// enrolled under it stay inside. Prints the passkey id.
+    /// Operator: pin an owner custody root (WebAuthn P-256 passkey credential plus the
+    /// post-quantum `Baggy` key every root action must also be signed with) and the ceilings
+    /// channels enrolled under it stay inside. Prints the root id.
     PasskeyPin {
         /// Uncompressed SEC1 point, `04 || x || y`, as 130 hex digits.
         #[arg(long, value_name = "HEX130")]
@@ -171,14 +183,25 @@ enum ChannelCommand {
         max_window_secs: u64,
         #[arg(long)]
         window_fee_cap: u64,
+        /// `pk_seed` of the root's post-quantum `Baggy` key.
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        pq_pk_seed: [u8; 32],
+        /// `pk_root` of the root's post-quantum `Baggy` key.
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        pq_pk_root: [u8; 32],
     },
-    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on
-    /// either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle or a scoped WebAuthn assertion.
+    /// Operator: enroll a `DRGTAB01` tab under a pinned custody root, or move it to a later epoch,
+    /// on either a zero-knowledge `panzk-passkey` `DRGDEL02` bundle or a scoped WebAuthn assertion,
+    /// together with the root's post-quantum signature over the same delegation challenge.
     PasskeyEnroll {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         passkey_id: [u8; 32],
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         channel_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        allowance_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        chain_id: [u8; 32],
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         key_id: [u8; 32],
         #[arg(long)]
@@ -188,6 +211,10 @@ enum ChannelCommand {
         /// Inclusive final epoch authorized by this delegation (`>= epoch`).
         #[arg(long)]
         expiry_epoch: u64,
+        #[arg(long)]
+        max_ticks: u32,
+        #[arg(long)]
+        unit_price: u64,
         #[arg(long)]
         deposit_cap: u64,
         #[arg(long)]
@@ -199,7 +226,7 @@ enum ChannelCommand {
         /// Path to a binary `DRGDEL02` zero-knowledge delegation bundle file (or `-` for stdin).
         #[arg(long, requires = "commitment_blind")]
         zk_bundle_file: Option<PathBuf>,
-        /// 32-byte per-channel `commitment_blind` as 64 hex digits (paired with `--zk-bundle-file`).
+        /// 32-byte per-tab `commitment_blind` as 64 hex digits (paired with `--zk-bundle-file`).
         #[arg(long, value_name = "HEX64", value_parser = hex32, requires = "zk_bundle_file")]
         commitment_blind: Option<[u8; 32]>,
         /// `authenticatorData` as hex (direct assertion mode).
@@ -211,27 +238,29 @@ enum ChannelCommand {
         /// ASN.1 DER signature as hex (direct assertion mode).
         #[arg(long, conflicts_with = "zk_bundle_file")]
         signature: Option<String>,
-    },
-    /// Agent: sign the next channel state.
-    Sign {
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        channel_id: [u8; 32],
+        /// Path to the binary wire-encoded `Baggy` signature by the root's post-quantum key over
+        /// `"DRGCHN/ROOT-PQ-LEG/v1" || root_id || delegation_challenge`.
         #[arg(long)]
-        seq: u64,
+        pq_signature_file: PathBuf,
+    },
+    /// Agent: release the next `DRGTAB01` (`DTIK0001`) PayWord tick preimage.
+    ReleaseTick {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        tab_id: [u8; 32],
+        #[arg(long)]
+        tick: u32,
+        #[arg(long)]
+        delta_ticks: u32,
         #[arg(long)]
         cum_fee: u64,
         #[arg(long)]
         delta_fee: u64,
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        mmr_root: [u8; 32],
-        #[arg(long, value_name = "HEX64", value_parser = hex32)]
-        receipt_leaf: [u8; 32],
         /// State that the response being paid for passed verification. The
         /// broker refuses without it and cannot check it.
         #[arg(long)]
         settled_freivalds_ok: bool,
     },
-    /// Agent or operator: show a channel's limits and position.
+    /// Agent or operator: show a `DRGTAB01` tab's limits and position.
     Status {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
         channel_id: [u8; 32],
@@ -243,12 +272,23 @@ struct PolicyArgs {
     #[arg(long, value_name = "HEX64", value_parser = hex32)]
     channel_id: [u8; 32],
     #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    allowance_id: [u8; 32],
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    chain_id: [u8; 32],
+    /// The broker's derived `DRGTAB01` `pay_root` from `channel pay-root`.
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    pay_root: [u8; 32],
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
     key_id: [u8; 32],
     /// The broker's key for `key_id`, from `channel key`.
     #[arg(long, value_name = "HEX64", value_parser = hex32)]
     broker_pubkey: [u8; 32],
     #[arg(long)]
     policy_version: u64,
+    #[arg(long)]
+    max_ticks: u32,
+    #[arg(long)]
+    unit_price: u64,
     #[arg(long)]
     deposit_cap: u64,
     #[arg(long)]
@@ -257,7 +297,7 @@ struct PolicyArgs {
     window_secs: u64,
     #[arg(long)]
     window_fee_cap: u64,
-    /// The one uid that may ask for signatures.
+    /// The one uid that may ask for PayWord ticks.
     #[arg(long)]
     agent_uid: u32,
 }
@@ -275,10 +315,15 @@ impl PolicyArgs {
         let owner = owner.map_err(|_| "owner seed rejected")?;
         let policy = ChannelPolicy {
             channel_id: self.channel_id,
+            allowance_id: self.allowance_id,
+            chain_id: self.chain_id,
+            pay_root: self.pay_root,
             key_id: self.key_id,
             owner_pubkey: owner.public_key().as_ref().try_into()?,
             broker_pubkey: self.broker_pubkey,
             policy_version: self.policy_version,
+            max_ticks: self.max_ticks,
+            unit_price: self.unit_price,
             deposit_cap: self.deposit_cap,
             max_fee_per_prompt: self.max_fee_per_prompt,
             window_secs: self.window_secs,
@@ -296,6 +341,17 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             return Ok(());
         }
         ChannelCommand::Key { key_id } => Request::ChannelKey { key_id },
+        ChannelCommand::PayRoot {
+            key_id,
+            tab_id,
+            chain_id,
+            max_ticks,
+        } => Request::TabPayRoot {
+            key_id,
+            tab_id,
+            chain_id,
+            max_ticks,
+        },
         ChannelCommand::SetPolicy { policy_file } => Request::ChannelSetPolicy {
             signed_policy: hex::decode(read_source(&policy_file)?.trim_ascii())?,
         },
@@ -307,6 +363,8 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
+            pq_pk_seed,
+            pq_pk_root,
         } => Request::ChannelPasskeyPin {
             credential_pubkey: hex::decode(credential_pubkey.trim())?,
             rp_id_hash,
@@ -315,14 +373,20 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             max_fee_per_prompt,
             max_window_secs,
             window_fee_cap,
+            pq_pk_seed,
+            pq_pk_root,
         },
         ChannelCommand::PasskeyEnroll {
             passkey_id,
             channel_id,
+            allowance_id,
+            chain_id,
             key_id,
             agent_uid,
             epoch,
             expiry_epoch,
+            max_ticks,
+            unit_price,
             deposit_cap,
             max_fee_per_prompt,
             window_secs,
@@ -332,7 +396,9 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             authenticator_data,
             client_data_json,
             signature,
+            pq_signature_file,
         } => {
+            let pq_signature = Some(read_source(&pq_signature_file)?);
             let (authenticator_data, client_data_json, signature, zk_bundle, commitment_blind) =
                 match (zk_bundle_file, commitment_blind) {
                     (Some(path), Some(blind)) => {
@@ -358,10 +424,14 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
             Request::ChannelPasskeyEnroll {
                 passkey_id,
                 channel_id,
+                allowance_id,
+                chain_id,
                 key_id,
                 agent_uid,
                 epoch,
                 expiry_epoch,
+                max_ticks,
+                unit_price,
                 deposit_cap,
                 max_fee_per_prompt,
                 window_secs,
@@ -371,24 +441,23 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
                 signature,
                 zk_bundle,
                 commitment_blind,
+                pq_signature,
             }
         }
-        ChannelCommand::Sign {
-            channel_id,
-            seq,
+        ChannelCommand::ReleaseTick {
+            tab_id,
+            tick,
+            delta_ticks,
             cum_fee,
             delta_fee,
-            mmr_root,
-            receipt_leaf,
             settled_freivalds_ok,
-        } => Request::ChannelSign {
-            action: ChannelStateUpdate {
-                channel_id,
-                seq,
+        } => Request::TabTickRelease {
+            action: TabTickRelease {
+                tab_id,
+                tick,
+                delta_ticks,
                 cum_fee,
                 delta_fee,
-                settled_mmr_root: mmr_root,
-                receipt_leaf,
                 settled_freivalds_ok,
             }
             .to_dcbor_bytes(),

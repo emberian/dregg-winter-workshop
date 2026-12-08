@@ -845,11 +845,11 @@ fn tooth_real_multi_uid_separation() {
     assert!(stdout.matches("PASS:").count() >= 5, "{stdout}");
 }
 
-/// An owner signs a channel policy offline, the operator installs
-/// it in a running daemon, and the agent gets a signature without ever being
-/// handed a key; a rollback is refused.
+/// An owner signs a `DRGTAB01` tab policy offline, the operator installs
+/// it in a running daemon, and the agent gets a `108 B` `DTIK0001` PayWord tick
+/// frame without ever being handed `pay_seed`; a rollback is refused.
 #[test]
-fn cli_channel_agent_signs_without_the_key_and_cannot_replay() {
+fn cli_channel_agent_releases_ticks_without_pay_seed_and_cannot_replay() {
     let (origin, _heads) = upstream();
     let dir = private_tempdir();
     let state = dir.path().join("state");
@@ -879,6 +879,8 @@ fn cli_channel_agent_signs_without_the_key_and_cannot_replay() {
     }
     let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&state).unwrap()).to_string();
     let channel = "c4".repeat(32);
+    let allowance = "a4".repeat(32);
+    let chain_id = "b4".repeat(32);
     let key_id = "1d".repeat(32);
     let json = |text: String| -> serde_json::Value { serde_json::from_str(&text).unwrap() };
 
@@ -887,17 +889,43 @@ fn cli_channel_agent_signs_without_the_key_and_cannot_replay() {
         "",
     ));
     let pubkey = key["pubkey"].as_str().unwrap().to_owned();
+    let pr = json(ok(
+        keygate(&state).args([
+            "channel",
+            "pay-root",
+            "--key-id",
+            &key_id,
+            "--tab-id",
+            &channel,
+            "--chain-id",
+            &chain_id,
+            "--max-ticks",
+            "1000",
+        ]),
+        "",
+    ));
+    let pay_root = pr["pay_root"].as_str().unwrap().to_owned();
     let signed_policy = ok(
         keygate(&state).args([
             "channel",
             "sign-policy",
             "--channel-id",
             &channel,
+            "--allowance-id",
+            &allowance,
+            "--chain-id",
+            &chain_id,
+            "--pay-root",
+            &pay_root,
             "--key-id",
             &key_id,
             "--broker-pubkey",
             &pubkey,
             "--policy-version",
+            "1",
+            "--max-ticks",
+            "1000",
+            "--unit-price",
             "1",
             "--deposit-cap",
             "1000",
@@ -919,38 +947,37 @@ fn cli_channel_agent_signs_without_the_key_and_cannot_replay() {
         ))["type"],
         "ok"
     );
-    let digest = "ab".repeat(32);
-    let sign = [
+    let release = [
         "channel",
-        "sign",
-        "--channel-id",
+        "release-tick",
+        "--tab-id",
         &channel,
-        "--seq",
-        "1",
+        "--tick",
+        "7",
+        "--delta-ticks",
+        "7",
         "--cum-fee",
         "7",
         "--delta-fee",
         "7",
-        "--mmr-root",
-        &digest,
-        "--receipt-leaf",
-        &digest,
     ];
-    let unsettled = run(keygate(&state).args(sign), "");
+    let unsettled = run(keygate(&state).args(release), "");
     assert!(!unsettled.status.success());
     assert!(String::from_utf8_lossy(&unsettled.stderr).contains("not settled"));
-    let signed = json(ok(
-        keygate(&state).args(sign).arg("--settled-freivalds-ok"),
+    let released = json(ok(
+        keygate(&state).args(release).arg("--settled-freivalds-ok"),
         "",
     ));
-    assert_eq!(signed["signer_pubkey"], pubkey.as_str());
-    assert_eq!(signed["signature"].as_str().unwrap().len(), 128);
-    let replay = run(keygate(&state).args(sign).arg("--settled-freivalds-ok"), "");
+    assert_eq!(released["pay_root"], pay_root.as_str());
+    assert_eq!(released["tick"], 7);
+    assert!(!released["frame_wire"].as_str().unwrap().is_empty());
+    let replay = run(keygate(&state).args(release).arg("--settled-freivalds-ok"), "");
     assert!(!replay.status.success());
-    assert!(String::from_utf8_lossy(&replay.stderr).contains("sequence must advance"));
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("tick must advance"));
     let status = json(ok(
         keygate(&state).args(["channel", "status", "--channel-id", &channel]),
         "",
     ));
+    assert_eq!(status["last_tick"], 7);
     assert_eq!(status["last_cum_fee"], 7);
 }

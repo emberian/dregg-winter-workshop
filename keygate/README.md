@@ -16,29 +16,35 @@ Agents never hold raw API secrets or private signing keys and never assemble arb
 - **Owner-signed limits (`PolicyEngine`):** Bound to `(vault_id, owner_pubkey, broker_pubkey)`, enforcing pinned DEX pool allowlists, exact integer slippage floors (`ceil_bps_floor`), monotonic high-water-mark cumulative drawdown floors, per-action notional caps (`div_ceil` USD rounding), sliding-window slot velocity caps, epoch spend caps, and per-asset concentration bounds in overflow-safe `i128` arithmetic.
 - **Policy-rotation lock & audit-before-effect (`SolanaVaultSigner`):** `PreparedAction` pins `policy_version`, `policy_hash`, pre-balances, oracle prices, and `executed_amount_out` so `commit()` refuses stale actions after a policy update. Every signature is released only after persisting an `fdatasync`ed record to the `0600` audit log.
 
-### Off-Chain Inference-Channel Signing (`TAG_SIGN_CHANNEL_STATE = 4`)
-An agent paying a worker across many prompts through a [`dreggference`](https://github.com/emberian/dreggference) `DRGCHN01` channel needs the user's Ed25519 signature on each state update. `keygate` derives and retains that key internally and signs only the 127-byte channel state message `"DRGCHN/STATE/v1" || channel_id || seq || cum_fee || settled_mmr_root || receipt_leaf` (which cannot parse as a Solana transaction message).
+### Off-Chain Inference-Tab PayWord Tick Release (`TAG_RELEASE_TAB_TICK = 4`)
+An agent paying a worker across many prompts through a [`dreggference`](https://github.com/emberian/dreggference) `DRGTAB01` (`dregg-tab`) post-quantum PayWord escrow needs the next `108 B` `DTIK0001` hash-chain preimage (`H^{max_ticks - tick}(pay_seed)`) for each settled tick. `keygate` derives and retains the tab's `pay_seed` internally (never exporting it) and releases only canonical `DTIK0001` / `DVCH0001` PayWord frames bound to the escrow's `chain_id` and `pay_root` (zero per-tick Ed25519 signatures).
 
-Over a Unix socket, the broker checks the owner-signed channel policy (including the single authorized caller UID) and refuses unless:
-- `seq` strictly advances (`1 <= seq - last_seq <= 2^20`);
-- `cum_fee == last_cum_fee + delta_fee <= deposit_cap` and `delta_fee <= max_fee_per_prompt`;
-- cumulative fees signed within `window_secs` on the broker's clock stay within `window_fee_cap`;
+Over a Unix socket, the broker checks the owner-signed `DRGTAB01` tab policy (including the single authorized caller UID) and refuses unless:
+- `tick` strictly advances (`1 <= delta_ticks == tick - last_tick <= 4096`) and stays within `max_ticks`;
+- `delta_fee == delta_ticks * unit_price <= max_fee_per_prompt` and `cum_fee == last_cum_fee + delta_fee <= deposit_cap`;
+- cumulative fees released within `window_secs` on the broker's clock stay within `window_fee_cap`;
 - `settled_freivalds_ok` is set.
 
-Each signature waits for an `fdatasync`ed audit entry and durable ledger replacement so restarts preserve state.
+Each tick release waits for an `fdatasync`ed audit entry, a durable `FsBeltWal` (`QSAGBLT1`) latch write, and atomic ledger replacement so restarts preserve monotonic state.
 
 ```sh
-keygate channel key --key-id "$KEY_ID"                      # operator: channel user pubkey
-keygate channel sign-policy ... < owner-seed.hex            # owner, offline
-keygate channel set-policy --policy-file policy.hex         # operator
-# Or authorize with a WebAuthn passkey instead of an Ed25519 owner seed (SPEC 1.7):
+keygate channel key --key-id "$KEY_ID"                                          # operator: broker tab authority pubkey
+keygate channel pay-root --key-id "$KEY_ID" --tab-id "$ID" --chain-id "$CHAIN" --max-ticks 1000  # operator: PayWord root
+keygate channel sign-policy ... < owner-seed.hex                                # owner, offline
+keygate channel set-policy --policy-file policy.hex                             # operator
+# Or authorize with a WebAuthn passkey AND a post-quantum Baggy key instead of an Ed25519 owner seed
+# (SPEC 1.7). The passkey alone never authorizes an enrollment:
 keygate channel passkey-pin --credential-pubkey "$P256_HEX" --rp-id-hash "$RP_HASH" --origin "$ORIGIN" \
+  --pq-pk-seed "$BAGGY_PK_SEED" --pq-pk-root "$BAGGY_PK_ROOT" \
   --deposit-cap 1000000 --max-fee-per-prompt 100 --max-window-secs 3600 --window-fee-cap 500   # operator, once
-keygate channel passkey-enroll --passkey-id "$PID" --channel-id "$ID" --key-id "$KEY_ID" --agent-uid "$UID" \
-  --epoch 1 --deposit-cap 800000 --max-fee-per-prompt 100 --window-secs 3600 --window-fee-cap 500 \
-  --authenticator-data "$AUTH_HEX" --client-data-json "$CDJ_HEX" --signature "$SIG_HEX"          # operator, per tap
-keygate channel sign --channel-id "$ID" --seq 1 --cum-fee 7 --delta-fee 7 \
-  --mmr-root "$ROOT" --receipt-leaf "$LEAF" --settled-freivalds-ok  # agent
+keygate channel passkey-enroll --passkey-id "$ROOT_ID" --channel-id "$ID" --allowance-id "$ALLOW" \
+  --chain-id "$CHAIN" --key-id "$KEY_ID" --agent-uid "$UID" --epoch 1 --expiry-epoch 10 \
+  --max-ticks 1000 --unit-price 10 --deposit-cap 800000 --max-fee-per-prompt 100 \
+  --window-secs 3600 --window-fee-cap 500 \
+  --authenticator-data "$AUTH_HEX" --client-data-json "$CDJ_HEX" --signature "$SIG_HEX" \
+  --pq-signature-file pq.sig                                                    # operator, per tap
+keygate channel release-tick --tab-id "$ID" --tick 1 --delta-ticks 1 \
+  --cum-fee 10 --delta-fee 10 --settled-freivalds-ok                            # agent
 ```
 
 ### `< 17 ms` Post-Quantum `AKIA` Guardrails (`keygate-broker::guardrail`)
@@ -63,7 +69,7 @@ keygate channel sign --channel-id "$ID" --seq 1 --cum-fee 7 --delta-fee 7 \
 ## Run Locally
 
 ```sh
-# 1. Closed-action Solana vault and DRGCHN01 channel signing tests
+# 1. Closed-action Solana vault and DRGTAB01 PayWord tab release tests
 cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault --test channel_vault --test passkey_channel
 
 # 2. Post-quantum AKIA NFA-absence + XMSS guardrail admission tests
@@ -79,15 +85,15 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 
 | Path | Role |
 | --- | --- |
-| `crates/keygate-solana-policy/` | Closed dCBOR `DcborTreeAut`, owner-signed spend/velocity/drawdown/allowlist `PolicyEngine`, and `DRGCHN01` channel state grammar |
-| `crates/keygate-broker/` | Async broker engine, `SolanaVaultSigner`, durable channel signer, `PqGuardrailVerifier` (`KGR1`), HTTP/Unix gateways, OS hardening |
+| `crates/keygate-solana-policy/` | Closed dCBOR `DcborTreeAut`, owner-signed spend/velocity/drawdown/allowlist `PolicyEngine`, and `DRGTAB01` (`dregg-tab`) PayWord tab grammar |
+| `crates/keygate-broker/` | Async broker engine, `SolanaVaultSigner`, durable `DRGTAB01` PayWord tab releaser, `PqGuardrailVerifier` (`KGR1`), HTTP/Unix gateways, OS hardening |
 | `crates/keygate-core/` | Secret sealing, `SecretBytes`, attenuated macaroons (`GuardrailPolicy`), suffix-automaton response guard, ticket journal, `0600` audit log |
 | `crates/keygate/` | `keygate` CLI (`init`, `serve`, `set`, `mint`, `revoke`, `forget`, `channel`) and `keygate-worker` Bubblewrap/Seatbelt supervisor |
 | `SPEC.md`, `HARDENING.md` | Full operational specification, security review records, and benchmark details |
 
 ## Assumptions & Scope
 
-- **Off-chain signing boundary:** `keygate-solana-policy` and `SolanaVaultSigner` enforce policy and produce signatures inside the broker process; callers supply authenticated balance/price snapshots and handle Solana RPC submission. On `DRGCHN01` channels, a compromised agent cannot extract the key, but can request channel updates up to the configured per-prompt, velocity, and deposit caps (`settled_freivalds_ok` is caller-asserted).
+- **Off-chain signing & PayWord release boundary:** `keygate-solana-policy` and `SolanaVaultSigner` enforce policy and produce signatures inside the broker process; callers supply authenticated balance/price snapshots and handle Solana RPC submission. On `DRGTAB01` tabs, a compromised agent cannot extract `pay_seed`, but can request PayWord tick preimages up to the configured per-prompt, velocity, and deposit caps (`settled_freivalds_ok` is caller-asserted).
 - **Dedicated OS user:** Run `keygate serve` under its own OS user (`deployment = "separated"`, the default). Any process sharing the broker UID can read the master key; `separated` mode rejects co-UID callers and plain-HTTP upstreams (`deployment = "development"` is for local testing only).
 - **Verbatim-hygiene guardrail scope:** The single-window `AKIA` circuit checks bodies up to `128 B` and matches literal public prefixes (`AKIA`). It catches accidental verbatim leaks without showing plaintext to an auditor, not adversarial re-encoding or splitting; credential non-exfiltration comes from non-possession.
 - **Response guard, metering & retries:** The suffix automaton is defense in depth (catches `>= 16`-byte literal runs and fixed URL/JSON encodings; shorter fragments or arbitrary encodings pass). Spend metering applies to text-only requests across Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses. Exact retries of `Uncertain` operations require retaining the original token and request ID; see [`SPEC.md`](SPEC.md).
@@ -96,7 +102,7 @@ On Linux, `scripts/multiuid-acceptance.sh ./target/release/keygate` exercises un
 
 | Repository | Role | Live Page |
 | --- | --- | --- |
-| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference channels (`DRGCHN01`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference tabs (`DRGTAB01`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
 | [**`hfhss`**](https://github.com/emberian/hfhss) | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` / `LPN-PoUW`, `Ext2` 3PC, VDPF splines, `C127` GLU, and `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
 | [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE, `LPN-PoUW`, and zero-custodian RLWE over 27B ternary models | — |
 | [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Native `Circle-P256`, `GF(2^64)` binary spine, `WRegion`/Law #1 coprocessors, `Radix8-Ajtai`/`TTRP-PikkuFold`, and Shielded Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
