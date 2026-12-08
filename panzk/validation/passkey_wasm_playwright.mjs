@@ -1,7 +1,7 @@
 // Live end-to-end check: a real Chromium CTAP2 virtual authenticator (`hasPrf: true`) signs, and
 // panzk_passkey.wasm proves, verifies, seals/recovers structured DRGSNAP1 session snapshots, and
-// packs/verifies DRGDEL01 DelegationBundles inside a Web Worker, plus inspects live Solana Devnet
-// accounts on Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En.
+// packs/verifies DRGDEL02 DelegationBundles with 184 B DRGTAB01 (DVCH0001 PayWord) vouchers inside
+// a Web Worker, plus inspects live Solana Devnet accounts on Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En.
 //
 // Run:
 //   PLAYWRIGHT_PATH=/path/to/playwright node validation/passkey_wasm_playwright.mjs [Everyday80|Standard128|both]
@@ -104,19 +104,19 @@ const tapOnce = async (n, tierName) => {
 const tap1Tier = tiers[0];
 const tap2Tier = tiers[tiers.length - 1];
 
-// Tap #1: delegate pk_chan, sign monotonic DRGCHN01 states (seq 1..3, cum_fee 7500), seal DRGSNAP1, export DRGDEL01.
+// Tap #1: delegate pk_chan, emit monotonic DRGTAB01 ticks (tick 1..3, cum_fee 7500), seal DRGSNAP1, export DRGDEL02.
 const first = await tapOnce(1, tap1Tier);
 check(first.returning === false, "Tap #1 opens a fresh delegation epoch");
 check(first.prfBytes === 32, "CTAP2 virtual authenticator returned a 32-byte prf output");
-check(first.seq === 3 && first.cumFee === 7500 && first.rollbackRejected === true, "Tap #1 signed monotonic DRGCHN01 seq=1..3 (cum_fee=7500) and refused seq replay");
-check(first.voucherMessageBytes === 127 && first.voucherVerified === true && first.voucherWrongKeyAccepted === false, "127 B DRGCHN/STATE/v1 voucher verifies strictly under pk_chan");
-check(first.signUsEach < 1000, `10,000 DRGCHN01 vouchers signed in WASM at ${first.signUsEach.toFixed(1)} µs/sign`);
+check(first.tick === 3 && first.cumFee === 7500 && first.rollbackRejected === true, "Tap #1 emitted monotonic DRGTAB01 tick=1..3 (cum_fee=7500) and refused tick replay");
+check(first.frameBytes === 108 && first.voucherBindingBytes === 184 && first.voucherVerified === true && first.voucherWrongRootAccepted === false, "108 B DTIK0001 / 184 B DVCH0001 DRGTAB01 PayWord voucher verifies against pay_root");
+check(first.emitUsEach < 1000, `10,000 DRGTAB01 PayWord ticks emitted in WASM at ${first.emitUsEach.toFixed(1)} µs/tick`);
 check(first.vaultRoundtrip === true && first.vaultTamperRejected === true && first.snapshotRevision === 1, "DRGSNAP1 v1 snapshot seals, reopens, and rejects bit-flip tampering");
-check(first.delegationVerified === true && first.bundleVerified === true, `Tap #1 ${tap1Tier} DRGDEL01 DelegationBundle (${(first.bundleBytes / 1024).toFixed(1)} KB) verifies`);
-check(first.bundleEpochTamperRejected === true && first.bundleVoucherTamperRejected === true, "DRGDEL01 rejects epoch splicing and voucher signature tampering");
+check(first.delegationVerified === true && first.bundleVerified === true, `Tap #1 ${tap1Tier} DRGDEL02 DelegationBundle (${(first.bundleBytes / 1024).toFixed(1)} KB) verifies`);
+check(first.bundleEpochTamperRejected === true && first.bundleVoucherTamperRejected === true, "DRGDEL02 rejects epoch splicing and PayWord voucher tampering");
 
 // Simulate browser close / device switch: wipe WASM linear memory AND overwrite UI steering fields
-// so Tap #2 must genuinely recover steering + channel checkpoint from the PRF-sealed ciphertext!
+// so Tap #2 must genuinely recover steering + tab checkpoint from the PRF-sealed ciphertext!
 await page.click("#studio-clear-mem");
 await page.waitForFunction(() => window.passkeyStudio.memoryCleared === true, null, { timeout: 30000 });
 const cleared = await page.evaluate(() => ({
@@ -132,11 +132,11 @@ await page.fill("#studio-steer-gain", "0.10");
 await page.fill("#studio-steer-label", "overwritten-dom-value");
 await page.fill("#studio-steer-coords", "1,2");
 
-// Tap #2: recover exact (channel_pda, seq=3, cum_fee=7500) + steering vector + KV prefix HMAC hit, advance to seq=4, prove ZK!
+// Tap #2: recover exact (tab_id, tick=3, cum_fee=7500) + steering vector + KV prefix HMAC hit, advance to tick=4, prove ZK!
 const second = await tapOnce(2, tap2Tier);
-check(second.returning === true && second.pk === first.pk && second.epoch === first.epoch, "Tap #2 restores the exact delegated channel key from wrapped ciphertext");
-check(second.recoveredChannelPdaHex === first.channelPdaHex && second.recoveredSeq === 3 && second.recoveredCumFee === 7500, "Tap #2 recovers exact unpaid/open DRGCHN01 (channel_pda, seq=3, cum_fee=7500)");
-check(second.rollbackRejected === true && second.seq === 4 && second.cumFee === 10000, "Tap #2 enforces monotonic anti-rollback and advances channel to seq=4, cum_fee=10000");
+check(second.returning === true && second.pk === first.pk && second.epoch === first.epoch, "Tap #2 restores the exact delegated session key from wrapped ciphertext");
+check(second.recoveredTabIdHex === first.tabIdHex && second.recoveredTick === 3 && second.recoveredCumFee === 7500, "Tap #2 recovers exact unpaid/open DRGTAB01 (tab_id, tick=3, cum_fee=7500)");
+check(second.rollbackRejected === true && second.tick === 4 && second.cumFee === 10000, "Tap #2 enforces monotonic anti-rollback and advances tab to tick=4, cum_fee=10000");
 check(
   second.recoveredSteering &&
     second.recoveredSteering.layerIdx === 20 &&
@@ -150,7 +150,7 @@ check(second.delegationVerified === true && second.bundleVerified === true && se
 
 await page.click("#studio-verify-bundle");
 const reVerified = await page.evaluate(() => window.passkeyStudio.bundle && window.passkeyStudio.bundle.verified);
-check(reVerified === true, "Exported DRGDEL01 DelegationBundle re-verifies in WASM");
+check(reVerified === true, "Exported DRGDEL02 DelegationBundle re-verifies in WASM");
 
 // Read-only Solana Devnet inspector checks (Mainnet-Beta block + live Devnet Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En sync):
 await page.fill("#devnet-rpc-url", "https://api.mainnet-beta.solana.com");

@@ -20,24 +20,77 @@
 //!   [`BushelHost::verify_log`] recomputes the chain.
 //!
 //! **Authority.** A step takes an [`AuthCtx`], and an `AuthCtx` can only be made by
-//! [`BushelHost`] from a [`SignedCall`]: the caller's tag on the call is checked, every link of
-//! the delegation chain is checked to be issued by the previous holder and to attenuate the
-//! previous grant, and the grant must not have expired at the verified era. The verified era is
+//! [`BushelHost`] from a [`SignedCall`]: the caller's tag on the call is checked, the call's
+//! [`CallAuthority`] yields its grant, and the grant must not have expired at the verified era.
+//! The context names the object the call is on, and a grant counts only on an object its
+//! [`GrantScope`] covers: an allowance on one escrow is nothing on its sibling, and nothing on a
+//! class object, whatever its operation bits say. A grant's budget is the interval
+//! `[offset, offset + cap)` of its root's units, and a child's interval lies inside its
+//! parent's, so children with disjoint intervals never spend the same unit. A grant may wait on
+//! third parties ([`ThirdPartyCaveat`]); it counts only when the call carries each verifier's
+//! [`SignedDischarge`] for the caller. One thing widens what a caller may do, as its root
+//! declared: a root-tagged [`AmplifyRule`] lets a caller holding the rule's `sealer` and
+//! presenting a second grant with its `unsealer` do the operation the rule `yields`
+//! ([`CallEvidence`]).
+//! A [`CallAuthority::Chain`] shows every link, each checked to be issued by the previous holder
+//! and to attenuate the previous grant. A [`CallAuthority::Folded`] shows none: the
+//! authenticator checks a proof that the chain exists ([`CallAuthenticator::verify_folded`]);
+//! with the `cap-fold` feature, `bushel_cap_fold::ZkCapFoldAuthenticator` checks a
+//! zero-knowledge folded capability presentation that hides every intermediate holder, caveat,
+//! registry slot and the hop count. The verified era is
 //! the era of the anchor root the host holds for the bushel's ordering domain
 //! ([`OrderingDomain::judge`]); no call carries an era.
 //!
+//! **Off-spine sessions.** The two parties of an escrow can hold it off-spine
+//! ([`HostOp::Hold`]) and then step it on their own hosts, touching no anchor: one party makes a
+//! step ([`BushelHost::offspine_propose`]) and hands the other a [`PeerTurn`], which the other
+//! checks against its own copy and applies ([`BushelHost::offspine_accept`]). A turn may carry a
+//! `ZkSlab` proof of the step and a filled residual membrane
+//! ([`crate::residual_membrane`]) the session has pinned. Only calls that need no anchor
+//! ([`tab_needs_anchor`], the transcription of `PubLeg.needsAnchor`) are stepped this way. The
+//! session folds into one [`Settlement`] that both parties sign; the anchor checks the
+//! signatures and the escrow's invariant and applies it as one entry
+//! ([`BushelHost::settle_offspine`]). Without the other party's signature, either one exits by
+//! showing the anchor the signed calls of the chain ([`BushelHost::exit_contested`]); a shorter
+//! chain is a prefix, and the rest can be shown after it. While an instance is held the anchor
+//! takes nothing else on it but a call that reads a deadline.
+//!
+//! **Leaving a live anchor.** A bushel moves between two hosts in two phases, the transcription
+//! of `PanZk.Bushel.migStep`: [`HostOp::Freeze`] on the source, after which the source refuses
+//! every call on the bushel and has a [`FinalityReceipt`]; then
+//! [`BushelHost::activate_on_target`] on the host whose home is the receipt's target, which asks
+//! a [`FinalityOracle`] whether the source issued the receipt and refuses an epoch it has seen.
+//! How a target learns that a source is final is the oracle's business; the one here reads the
+//! source host.
+//!
 //! What this file does not do. Tags are checked through [`CallAuthenticator`]; the one
 //! implementation here, [`MacKeyring`], is a keyed hash whose keys the host holds, so its tags
-//! convince this host and nobody else. The delegation chain is checked in the clear. The floor
-//! check of an upgrade is a [`FloorChecker`] the embedder supplies. Only the tab escrow has a
+//! convince this host and nobody else, and it accepts no folded proof. The floor
+//! check of an upgrade is a [`FloorChecker`] the embedder supplies: it answers for the new code
+//! refining the floor, for the new code leaving no live instance without a way on, and for a
+//! new layout reading every commitment the old one reads. Only the tab escrow has a
 //! circuit: when [`BushelHost::set_tab_circuit`] has loaded the `WPRG` bytes Lean emits for
 //! `PanZk.Bushel.Examples.tabProg`, every tab call is also run through that circuit and the
 //! host refuses to proceed if the circuit and [`tab_step`] disagree. The circuit reports accept
 //! or refuse and the cells; the typed reason of a refusal is the host's.
 
-use crate::bundle::{WordBundle, WordBundleSpec};
+use crate::bundle::{
+    BinZkProfile, WordBundle, WordBundleSpec, WordBundleStatement, WordBundleZkProof,
+    prove_word_bundle_zk, prove_word_bundle_zk_with_context, verify_word_bundle_zk,
+    verify_word_bundle_zk_with_context,
+};
+use crate::residual_membrane::{MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill};
 use dsig_field::keccak::turboshake256;
-use std::collections::BTreeMap;
+use dsig_realcrypto::sha256::sha256;
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+pub use dregg_tab::{
+    AllowanceId as PaywordAllowanceId, DEFAULT_MAX_STEP_TICKS as PAYWORD_DEFAULT_MAX_STEP_TICKS,
+    Digest32 as PaywordDigest32, MAX_ALLOWANCE_TICKS as PAYWORD_MAX_ALLOWANCE_TICKS,
+    TAB_VOUCHER_WIRE_BYTES, TAB_VOUCHER_WIRE_MAGIC, TabId as PaywordTabId, TabTickVoucher,
+};
 
 pub type PrincipalId = u64;
 pub type BushelId = u64;
@@ -57,7 +110,7 @@ pub const META_MIGRATE_BIT: u32 = 1;
 const HASH_DOMAIN: u8 = 0x1F;
 
 /// `TurboSHAKE256` over a label and length-prefixed parts, 50 bytes.
-fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
+pub(crate) fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
     let mut data = Vec::with_capacity(16 + label.len() + parts.iter().map(|p| p.len() + 8).sum::<usize>());
     data.extend_from_slice(&(label.len() as u64).to_le_bytes());
     data.extend_from_slice(label);
@@ -70,7 +123,7 @@ fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
     out
 }
 
-fn words_bytes(words: &[u64]) -> Vec<u8> {
+pub(crate) fn words_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
@@ -78,36 +131,256 @@ fn words_bytes(words: &[u64]) -> Vec<u8> {
 // Authmesh
 // ---------------------------------------------------------------------------------------------
 
-/// The public statement of an authority proof (`PanZk.Bushel.AuthGrant`).
+/// The object a call is on (`PanZk.Bushel.Target`).
+pub type Target = (BushelId, InstanceId);
+
+/// The objects a grant is about (`PanZk.Bushel.GrantScope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantScope {
+    /// Every object: the scope of the grant a principal holds on itself.
+    Any,
+    /// Every instance of one bushel.
+    Bushel(BushelId),
+    /// One instance of one bushel. The class object of bushel `b` is `Object(META_BUSHEL_ID, b)`.
+    Object(BushelId, InstanceId),
+}
+
+impl GrantScope {
+    /// `GrantScope.covers`.
+    pub fn covers(&self, target: Target) -> bool {
+        match *self {
+            GrantScope::Any => true,
+            GrantScope::Bushel(b) => target.0 == b,
+            GrantScope::Object(b, i) => target == (b, i),
+        }
+    }
+
+    /// `GrantScope.narrows`: this scope contains no target `parent` does not.
+    pub fn narrows(&self, parent: &GrantScope) -> bool {
+        match (*self, *parent) {
+            (_, GrantScope::Any) => true,
+            (GrantScope::Bushel(b), GrantScope::Bushel(p)) => b == p,
+            (GrantScope::Object(b, _), GrantScope::Bushel(p)) => b == p,
+            (GrantScope::Object(b, i), GrantScope::Object(p, j)) => (b, i) == (p, j),
+            _ => false,
+        }
+    }
+
+    fn bytes(&self) -> [u8; 17] {
+        let (tag, b, i) = match *self {
+            GrantScope::Any => (0u8, 0, 0),
+            GrantScope::Bushel(b) => (1, b, 0),
+            GrantScope::Object(b, i) => (2, b, i),
+        };
+        let mut out = [tag; 17];
+        out[1..9].copy_from_slice(&b.to_le_bytes());
+        out[9..].copy_from_slice(&i.to_le_bytes());
+        out
+    }
+}
+
+/// A condition a grant waits on (`PanZk.Bushel.ThirdPartyCaveat`): `verifier` must have
+/// discharged `caveat_id` for the holder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThirdPartyCaveat {
+    pub verifier: PrincipalId,
+    pub caveat_id: u64,
+}
+
+/// A verifier's word that it discharged a caveat for `subject` on targets covered by
+/// `target_scope`, identified by one-shot `discharge_nonce`, optionally bound to a specific call
+/// action digest (`call_bind`), good until `expiry_era` (`PanZk.Bushel.DischargeToken`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DischargeToken {
+    pub verifier: PrincipalId,
+    pub caveat_id: u64,
+    pub subject: PrincipalId,
+    /// Targets this discharge applies to (`DischargeToken.targetScope`).
+    pub target_scope: GrantScope,
+    /// Per-discharge one-shot nonce tracked as consumed by [`BushelHost`] (`dischargeNonce`).
+    pub discharge_nonce: u64,
+    /// Optional cryptographic binding to [`SignedCall::action_digest`] (`callBind`).
+    pub call_bind: Option<Digest50>,
+    pub expiry_era: u64,
+}
+
+impl DischargeToken {
+    /// Replay-tracking key `(verifier, discharge_nonce)` (`DischargeToken.key`).
+    pub fn key(&self) -> (PrincipalId, u64) {
+        (self.verifier, self.discharge_nonce)
+    }
+
+    /// `DischargeToken.discharges`: matches verifier, caveat id, holder, target scope, and
+    /// optional call action digest.
+    pub fn discharges(
+        &self,
+        caveat: &ThirdPartyCaveat,
+        holder: PrincipalId,
+        target: Target,
+        call_digest: Option<&Digest50>,
+    ) -> bool {
+        self.verifier == caveat.verifier
+            && self.caveat_id == caveat.caveat_id
+            && self.subject == holder
+            && self.target_scope.covers(target)
+            && self.call_bind.as_ref().is_none_or(|b| call_digest == Some(b))
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut v = words_bytes(&[self.verifier, self.caveat_id, self.subject, self.discharge_nonce, self.expiry_era]);
+        v.extend_from_slice(&self.target_scope.bytes());
+        match &self.call_bind {
+            Some(b) => {
+                v.push(1);
+                v.extend_from_slice(b);
+            }
+            None => v.push(0),
+        }
+        v
+    }
+}
+
+/// The message a verifier tags to issue a discharge.
+pub fn discharge_message(token: &DischargeToken) -> Digest50 {
+    digest50(b"bushel.authmesh.discharge", &[&token.bytes()])
+}
+
+/// A discharge as a call carries it: the token, tagged by its verifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedDischarge {
+    pub token: DischargeToken,
+    pub tag: Vec<u8>,
+}
+
+/// The public statement of an authority proof (`PanZk.Bushel.AuthGrant`): on the targets of
+/// `scope`, `holder` may act for `root` on the operations of `ops_mask`, spending the units
+/// `[offset, offset + cap)`, until `expiry_era`, once every caveat is discharged.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthGrant {
     pub root: PrincipalId,
     pub holder: PrincipalId,
+    pub scope: GrantScope,
     pub ops_mask: u64,
-    pub budget: u64,
+    pub offset: u64,
+    pub cap: u64,
     pub expiry_era: u64,
+    pub caveats: Vec<ThirdPartyCaveat>,
 }
 
 impl AuthGrant {
     /// The grant a principal holds on itself.
     pub fn own(p: PrincipalId) -> Self {
-        Self { root: p, holder: p, ops_mask: u64::MAX, budget: u64::MAX, expiry_era: u64::MAX }
+        Self { root: p, holder: p, scope: GrantScope::Any, ops_mask: u64::MAX, offset: 0, cap: u64::MAX, expiry_era: u64::MAX, caveats: Vec::new() }
     }
 
     pub fn permits(&self, bit: u32) -> bool {
         bit < 64 && (self.ops_mask >> bit) & 1 == 1
     }
 
-    /// `PanZk.Bushel.Attenuates self parent`.
-    pub fn attenuates(&self, parent: &AuthGrant) -> bool {
-        self.root == parent.root
-            && self.ops_mask & parent.ops_mask == self.ops_mask
-            && self.budget <= parent.budget
-            && self.expiry_era <= parent.expiry_era
+    /// One past the last unit of the slice (`AuthGrant.sliceHi`), or `None` when it does not
+    /// fit a word.
+    pub fn slice_end(&self) -> Option<u64> {
+        self.offset.checked_add(self.cap)
     }
 
+    /// `PanZk.Bushel.Attenuates self parent`: same root, a scope no wider, a sub-mask, a slice
+    /// inside the parent's, no later expiry, no caveat dropped. A slice that does not fit a
+    /// word attenuates nothing.
+    pub fn attenuates(&self, parent: &AuthGrant) -> bool {
+        let (Some(end), Some(parent_end)) = (self.slice_end(), parent.slice_end()) else {
+            return false;
+        };
+        self.root == parent.root
+            && self.scope.narrows(&parent.scope)
+            && self.ops_mask & parent.ops_mask == self.ops_mask
+            && parent.offset <= self.offset
+            && end <= parent_end
+            && self.expiry_era <= parent.expiry_era
+            && parent.caveats.iter().all(|c| self.caveats.contains(c))
+    }
+
+    /// `PanZk.Bushel.SliceDisjoint`: the two slices share no unit.
+    pub fn slice_disjoint(&self, other: &AuthGrant) -> bool {
+        let end = |g: &AuthGrant| g.offset as u128 + g.cap as u128;
+        end(self) <= other.offset as u128 || end(other) <= self.offset as u128
+    }
+
+    /// `AuthGrant.discharged`: every caveat is answered for `holder` on `target` by one of the
+    /// tokens (respecting any call action binding).
+    pub fn discharged(
+        &self,
+        holder: PrincipalId,
+        target: Target,
+        call_digest: Option<&Digest50>,
+        discharges: &[DischargeToken],
+    ) -> bool {
+        self.caveats.iter().all(|c| discharges.iter().any(|d| d.discharges(c, holder, target, call_digest)))
+    }
+
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut v = words_bytes(&[self.root, self.holder, self.ops_mask, self.offset, self.cap, self.expiry_era]);
+        v.extend_from_slice(&self.scope.bytes());
+        v.extend_from_slice(&(self.caveats.len() as u64).to_le_bytes());
+        for c in &self.caveats {
+            v.extend_from_slice(&words_bytes(&[c.verifier, c.caveat_id]));
+        }
+        v
+    }
+}
+
+/// A rule its root declares (`PanZk.Bushel.AmplifyRule`): a caller who holds a grant from
+/// `root` permitting `sealer` and presents a second grant from `root` permitting `unsealer`
+/// may do `yields` for the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmplifyRule {
+    pub root: PrincipalId,
+    pub sealer: u32,
+    pub unsealer: u32,
+    pub yields: u32,
+}
+
+/// The message a root tags to declare a rule.
+pub fn rule_message(rule: &AmplifyRule) -> Digest50 {
+    digest50(b"bushel.authmesh.rule", &[&words_bytes(&[rule.root, rule.sealer as u64, rule.unsealer as u64, rule.yields as u64])])
+}
+
+/// A rule as a call carries it: tagged by its root, with the chain of the second grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Amplification {
+    pub rule: AmplifyRule,
+    pub rule_tag: Vec<u8>,
+    /// The delegation chain, from the call's root to the caller, of the companion grant.
+    pub companion: Vec<DelegationLink>,
+}
+
+/// What a call presents besides the authority of its grant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallEvidence {
+    pub amplifier: Option<Amplification>,
+    pub discharges: Vec<SignedDischarge>,
+}
+
+impl CallEvidence {
     fn bytes(&self) -> Vec<u8> {
-        words_bytes(&[self.root, self.holder, self.ops_mask, self.budget, self.expiry_era])
+        let mut v = Vec::new();
+        match &self.amplifier {
+            None => v.push(0u8),
+            Some(a) => {
+                v.push(1);
+                v.extend_from_slice(&rule_message(&a.rule));
+                v.extend_from_slice(&(a.companion.len() as u64).to_le_bytes());
+                for l in &a.companion {
+                    let g = l.grant.bytes();
+                    v.extend_from_slice(&(g.len() as u64).to_le_bytes());
+                    v.extend_from_slice(&g);
+                }
+            }
+        }
+        v.extend_from_slice(&(self.discharges.len() as u64).to_le_bytes());
+        for d in &self.discharges {
+            v.extend_from_slice(&d.token.bytes());
+        }
+        v
     }
 }
 
@@ -123,9 +396,19 @@ pub fn link_message(parent: &AuthGrant, child: &AuthGrant) -> Digest50 {
     digest50(b"bushel.authmesh.link", &[&parent.bytes(), &child.bytes()])
 }
 
-/// Checks a principal's tag on a message.
+/// Checks a principal's tag on a message, and the folded authority proofs it understands.
 pub trait CallAuthenticator {
+    /// A proof that a root granted a caller some grant through hops it does not show
+    /// ([`CallAuthority::Folded`]). An authenticator without one uses
+    /// [`core::convert::Infallible`], so no folded call can be built for it.
+    type Folded;
+
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool;
+
+    /// The grant `root` gave `caller`, if `proof` proves it for the call message `message`
+    /// ([`SignedCall::message`]); `None` if it does not.
+    fn verify_folded(&self, root: PrincipalId, caller: PrincipalId, message: &Digest50, proof: &Self::Folded)
+    -> Option<AuthGrant>;
 }
 
 /// A keyed-hash authenticator: the host holds one key per principal. Its tags convince this
@@ -152,6 +435,12 @@ impl MacKeyring {
 }
 
 impl CallAuthenticator for MacKeyring {
+    type Folded = core::convert::Infallible;
+
+    fn verify_folded(&self, _: PrincipalId, _: PrincipalId, _: &Digest50, proof: &Self::Folded) -> Option<AuthGrant> {
+        match *proof {}
+    }
+
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
         match self.tag(principal, message) {
             // Constant-time comparison of equal-length tags.
@@ -161,12 +450,18 @@ impl CallAuthenticator for MacKeyring {
     }
 }
 
-/// A verified call context (`PanZk.Bushel.AuthCtx`). Only [`BushelHost`] constructs one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A verified call context (`PanZk.Bushel.AuthCtx`): the caller, the object the call is on, the
+/// grant the caller holds, what it presented with it, and the era all of it was checked
+/// against. Only [`BushelHost`] constructs one.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthCtx {
     caller: PrincipalId,
     grant: AuthGrant,
+    target: Target,
     verified_era: u64,
+    amplifier: Option<(AmplifyRule, AuthGrant)>,
+    discharges: Vec<DischargeToken>,
+    call_digest: Option<Digest50>,
 }
 
 impl AuthCtx {
@@ -178,13 +473,61 @@ impl AuthCtx {
         &self.grant
     }
 
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn verified_era(&self) -> u64 {
         self.verified_era
     }
 
-    /// The principal operation `bit` is done for (`AuthCtx.actsFor`).
+    pub fn call_digest(&self) -> Option<Digest50> {
+        self.call_digest
+    }
+
+    /// The word one past the last unit of the grant's slice (`AuthCtx.sliceEnd`). The slice of
+    /// a context's grant fits a word: the host builds no context from one that does not.
+    pub fn slice_end(&self) -> u64 {
+        self.grant.offset.wrapping_add(self.grant.cap)
+    }
+
+    /// `AuthCtx.applies`: the scope of `grant` covers `target` and each of its caveats is
+    /// discharged for the caller on `target` (respecting any call action binding).
+    fn applies(&self, grant: &AuthGrant, target: Target) -> bool {
+        grant.scope.covers(target) && grant.discharged(self.caller, target, self.call_digest.as_ref(), &self.discharges)
+    }
+
+    /// `AuthCtx.amplified`.
+    fn amplified(&self, target: Target, bit: u32) -> bool {
+        self.amplifier.as_ref().is_some_and(|(rule, companion)| {
+            rule.yields == bit
+                && rule.root == self.grant.root
+                && companion.root == self.grant.root
+                && self.grant.permits(rule.sealer)
+                && companion.permits(rule.unsealer)
+                && self.applies(&self.grant, target)
+                && self.applies(companion, target)
+        })
+    }
+
+    /// The principal operation `bit` on `target` is done for (`AuthCtx.actsForOn`): the root of
+    /// the grant when the grant confers the operation on that target, directly or by
+    /// amplification; the caller otherwise.
+    pub fn acts_for_on(&self, target: Target, bit: u32) -> PrincipalId {
+        let direct = self.applies(&self.grant, target) && self.grant.permits(bit);
+        if direct || self.amplified(target, bit) { self.grant.root } else { self.caller }
+    }
+
+    /// The principal operation `bit` is done for on the object the call is on
+    /// (`AuthCtx.actsFor`).
     pub fn acts_for(&self, bit: u32) -> PrincipalId {
-        if self.grant.permits(bit) { self.grant.root } else { self.caller }
+        self.acts_for_on(self.target, bit)
+    }
+
+    /// Self-bound authority check (`AuthCtx.actsForSelf`): confers authority on `self_target`
+    /// only when `self.target == self_target`, refusing spoofed contexts.
+    pub fn acts_for_self(&self, self_target: Target, bit: u32) -> PrincipalId {
+        if self.target == self_target { self.acts_for_on(self_target, bit) } else { self.caller }
     }
 }
 
@@ -200,6 +543,19 @@ pub enum AuthFailure {
     /// The host holds no usable anchor root for the target's ordering domain.
     AnchorExpired,
     UnknownTarget,
+    /// A folded authority proof the authenticator does not accept.
+    BadAuthorityProof,
+    /// An amplification rule that is not the call's root's, or not tagged by it.
+    BadRuleTag,
+    /// A discharge its verifier did not tag.
+    BadDischargeTag,
+    DischargeExpired,
+    /// A one-shot discharge `(verifier, discharge_nonce)` was already consumed or duplicated.
+    DischargeReplayed,
+    /// Context target did not match the invoked object's own target identity.
+    TargetMismatch,
+    /// The caller's slot is empty, or holds no capability to the call's root.
+    NoCapability,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -332,14 +688,15 @@ impl TabOp {
         }
     }
 
-    /// The argument words of the call (`tabArgs`): tag, operand, caller, actor, cap, era.
-    pub fn args(&self, ctx: &AuthCtx) -> [u64; 6] {
+    /// The argument words of the call (`tabArgs`): tag, operand, caller, actor, the first unit
+    /// and the end of the slice of the caller's grant, era.
+    pub fn args(&self, ctx: &AuthCtx) -> [u64; TAB_NARGS] {
         let (tag, x) = match self {
             TabOp::Settle { tick } => (0, *tick),
             TabOp::Roll { new_expiry } => (1, *new_expiry),
             TabOp::Expire => (2, 0),
         };
-        [tag, x, ctx.caller, ctx.acts_for(self.bit()), ctx.grant.budget, ctx.verified_era]
+        [tag, x, ctx.caller, ctx.acts_for(self.bit()), ctx.grant.offset, ctx.slice_end(), ctx.verified_era]
     }
 }
 
@@ -368,7 +725,8 @@ pub fn tab_step(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> StepOutcome<(TabStat
             if s.settled >= tick {
                 return Refused(TabRefusal::StaleTick);
             }
-            if !(tick <= s.budget && tick <= ctx.grant.budget) {
+            // The units drawn, `settled .. tick - 1`, are within the budget and all in the slice.
+            if !(tick <= s.budget && ctx.grant.offset <= s.settled && tick <= ctx.slice_end()) {
                 return Refused(TabRefusal::BudgetExceeded);
             }
             let delta = 0u64.wrapping_sub(tick.wrapping_sub(s.settled));
@@ -403,6 +761,20 @@ pub fn tab_step(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> StepOutcome<(TabStat
     }
 }
 
+/// Self-bound tab step (`TabEscrowBushel.stepOn`): refuses any context whose `target` does not
+/// equal `self_target` before executing [`tab_step`].
+pub fn tab_step_on(
+    self_target: Target,
+    ctx: &AuthCtx,
+    s: &TabState,
+    op: &TabOp,
+) -> StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal> {
+    if ctx.target() != self_target {
+        return StepOutcome::Refused(TabRefusal::UnauthorizedCaller);
+    }
+    tab_step(ctx, s, op)
+}
+
 /// One method of a class (`MethodEntry`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MethodEntry {
@@ -432,6 +804,10 @@ pub struct MetaState {
     pub controller: PrincipalId,
     pub anchor_domain: OrderingDomain,
     pub method_table: Vec<MethodEntry>,
+    /// The digest of the schema the states of the class's instances are committed under.
+    pub layout: Digest50,
+    /// How many times the layout has changed.
+    pub layout_epoch: u64,
 }
 
 impl MetaState {
@@ -442,13 +818,16 @@ impl MetaState {
         v.extend_from_slice(&self.controller.to_le_bytes());
         v.extend_from_slice(&self.anchor_domain.bytes());
         v.extend_from_slice(&table_digest(&self.method_table));
+        v.extend_from_slice(&self.layout);
+        v.extend_from_slice(&self.layout_epoch.to_le_bytes());
         v
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetaOp {
-    UpgradeVk { new_table: Vec<MethodEntry>, cert: Vec<u8> },
+    /// Replace the method table and name the layout its instances are committed under.
+    UpgradeVk { new_table: Vec<MethodEntry>, new_layout: Digest50, cert: Vec<u8> },
     Migrate { to: OrderingDomain },
 }
 
@@ -456,18 +835,33 @@ pub enum MetaOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaRefusal {
     UnauthorizedCaller,
+    /// The certificate does not show that the new code refines the floor and keeps it live.
     FloorRegression,
+    /// The upgrade names another layout and the certificate does not show that it reads every
+    /// commitment the current one reads, or the layout epoch is exhausted.
+    LayoutIncompatible,
 }
 
-/// Decides whether a certificate shows that code `vk` refines the floor (`FloorTheory.check`).
+/// The certificate checks of a class upgrade (`PanZk.Bushel.FloorTheory`).
 pub trait FloorChecker {
+    /// `FloorTheory.check`: the certificate shows that code `vk` refines the floor (every
+    /// behaviour of the code is one the floor permits) and keeps it live (out of every
+    /// situation the floor counts as live, the code admits a behaviour that makes progress).
+    /// Refinement alone is not enough to return `true`: code that refuses every call refines
+    /// every floor, and accepting it strands every instance.
     fn check(&self, vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool;
+
+    /// `FloorTheory.checkLayout`: the certificate shows that layout `new` reads every state
+    /// commitment layout `old` reads. A checker that certifies no layout change says `false`.
+    fn check_layout(&self, _old: &Digest50, _new: &Digest50, _cert: &[u8]) -> bool {
+        false
+    }
 }
 
 /// `PanZk.Bushel.metaStep`.
 pub fn meta_step<F: FloorChecker>(floor: &F, ctx: &AuthCtx, s: &MetaState, op: &MetaOp) -> StepOutcome<MetaState, MetaRefusal> {
     match op {
-        MetaOp::UpgradeVk { new_table, cert } => {
+        MetaOp::UpgradeVk { new_table, new_layout, cert } => {
             if ctx.acts_for(META_UPGRADE_BIT) != s.controller {
                 return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
             }
@@ -475,7 +869,16 @@ pub fn meta_step<F: FloorChecker>(floor: &F, ctx: &AuthCtx, s: &MetaState, op: &
             if !floor.check(&vk, &s.floor_spec, cert) {
                 return StepOutcome::Refused(MetaRefusal::FloorRegression);
             }
-            StepOutcome::Accepted(MetaState { vk, method_table: new_table.clone(), ..s.clone() })
+            // The epoch advances exactly when the layout changes (`MetaState.upgraded`).
+            let layout_epoch = if *new_layout == s.layout {
+                s.layout_epoch
+            } else {
+                match s.layout_epoch.checked_add(1) {
+                    Some(next) if floor.check_layout(&s.layout, new_layout, cert) => next,
+                    _ => return StepOutcome::Refused(MetaRefusal::LayoutIncompatible),
+                }
+            };
+            StepOutcome::Accepted(MetaState { vk, method_table: new_table.clone(), layout: *new_layout, layout_epoch, ..s.clone() })
         }
         MetaOp::Migrate { to } => {
             if ctx.acts_for(META_MIGRATE_BIT) != s.controller {
@@ -486,9 +889,133 @@ pub fn meta_step<F: FloorChecker>(floor: &F, ctx: &AuthCtx, s: &MetaState, op: &
     }
 }
 
+/// Self-bound meta step (`MetaBushel.stepOn`): refuses any context whose `target` does not
+/// equal `self_target` before executing [`meta_step`].
+pub fn meta_step_on<F: FloorChecker>(
+    floor: &F,
+    self_target: Target,
+    ctx: &AuthCtx,
+    s: &MetaState,
+    op: &MetaOp,
+) -> StepOutcome<MetaState, MetaRefusal> {
+    if ctx.target() != self_target {
+        return StepOutcome::Refused(MetaRefusal::UnauthorizedCaller);
+    }
+    meta_step(floor, ctx, s, op)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Calls and receipts
 // ---------------------------------------------------------------------------------------------
+
+/// Canonical 32-byte PayWord `chain_id` for a `BushelHost` tab escrow, domain-separated from
+/// Solana `DRGTAB/CHAIN/v1` while using the exact same `dregg-tab` `DVCH0001` voucher wire format.
+/// Callers bridging Solana `DRGTAB01` vouchers directly onto `BushelHost` may pass the exact
+/// `DRGTAB/CHAIN/v1` `chain_id` in [`TabPaywordParams::chain_id`].
+pub fn bushel_tab_chain_id(
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    payword_id: &PaywordTabId,
+    allowance_id: &PaywordAllowanceId,
+    payer: PrincipalId,
+    worker: PrincipalId,
+) -> PaywordDigest32 {
+    let mut pre = Vec::with_capacity(16 + 16 + 32 + 32 + 16);
+    pre.extend_from_slice(b"DRGTAB/BUSHEL/v1");
+    pre.extend_from_slice(&bushel_id.to_le_bytes());
+    pre.extend_from_slice(&instance_id.to_le_bytes());
+    pre.extend_from_slice(payword_id);
+    pre.extend_from_slice(allowance_id);
+    pre.extend_from_slice(&payer.to_le_bytes());
+    pre.extend_from_slice(&worker.to_le_bytes());
+    sha256(&pre)
+}
+
+/// Parameters pinning a `dregg-tab` 24-round `Keccak-256` PayWord stream onto an open `Tab`
+/// escrow on [`BushelHost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabPaywordParams {
+    /// 32-byte `PayWord` `tab_id` carried in every `DTIK0001` / `DVCH0001` frame.
+    pub payword_id: PaywordTabId,
+    /// 32-byte `allowance_id` carried in every `DTIK0001` / `DVCH0001` frame.
+    pub allowance_id: PaywordAllowanceId,
+    /// 32-byte domain `chain_id` used inside `H(x) = Keccak256("DTABPW01" || payword_id || chain_id || x)`.
+    pub chain_id: PaywordDigest32,
+    /// Commitment root `H^{max_ticks}(pay_seed)`.
+    pub pay_root: PaywordDigest32,
+    /// Total ticks funded by this PayWord chain (`1..=PAYWORD_MAX_ALLOWANCE_TICKS`).
+    pub max_ticks: u32,
+    /// Atomic units paid per PayWord tick (`max_ticks * fee_per_tick <= remaining tab budget`).
+    pub fee_per_tick: u64,
+    /// Per-claim DoS bound on `delta = tick - settled_ticks` (`>= 1`).
+    pub max_step_ticks: u32,
+    /// Worker receiving `delta * fee_per_tick` (must equal `tab.payee`).
+    pub worker: PrincipalId,
+}
+
+impl TabPaywordParams {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 * 4 + 4 + 8 + 4 + 8);
+        out.extend_from_slice(&self.payword_id);
+        out.extend_from_slice(&self.allowance_id);
+        out.extend_from_slice(&self.chain_id);
+        out.extend_from_slice(&self.pay_root);
+        out.extend_from_slice(&self.max_ticks.to_le_bytes());
+        out.extend_from_slice(&self.fee_per_tick.to_le_bytes());
+        out.extend_from_slice(&self.max_step_ticks.to_le_bytes());
+        out.extend_from_slice(&self.worker.to_le_bytes());
+        out
+    }
+}
+
+/// Live `dregg-tab` `DVCH0001` PayWord checkpoint state anchored to a `Tab` escrow on [`BushelHost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabPaywordAnchor {
+    pub payword_id: PaywordTabId,
+    pub allowance_id: PaywordAllowanceId,
+    pub chain_id: PaywordDigest32,
+    pub pay_root: PaywordDigest32,
+    /// Last settled tip preimage (`pay_root` while `settled_ticks == 0`).
+    pub last_tip: PaywordDigest32,
+    pub settled_ticks: u32,
+    pub max_ticks: u32,
+    pub fee_per_tick: u64,
+    pub max_step_ticks: u32,
+    pub worker: PrincipalId,
+}
+
+impl TabPaywordAnchor {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 * 5 + 4 + 4 + 8 + 4 + 8);
+        out.extend_from_slice(&self.payword_id);
+        out.extend_from_slice(&self.allowance_id);
+        out.extend_from_slice(&self.chain_id);
+        out.extend_from_slice(&self.pay_root);
+        out.extend_from_slice(&self.last_tip);
+        out.extend_from_slice(&self.settled_ticks.to_le_bytes());
+        out.extend_from_slice(&self.max_ticks.to_le_bytes());
+        out.extend_from_slice(&self.fee_per_tick.to_le_bytes());
+        out.extend_from_slice(&self.max_step_ticks.to_le_bytes());
+        out.extend_from_slice(&self.worker.to_le_bytes());
+        out
+    }
+}
+
+/// Typed refusals for `dregg-tab` `DVCH0001` PayWord anchoring and voucher settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaywordRefusal {
+    InvalidParams,
+    AlreadyPinned,
+    NotPinned,
+    MalformedVoucher,
+    TabIdMismatch,
+    AllowanceIdMismatch,
+    StaleOrOutOfRange,
+    StepTooLarge,
+    InvalidPreimage,
+    BudgetExceeded,
+    AlreadyClosed,
+}
 
 /// What a call asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -499,30 +1026,59 @@ pub enum HostOp {
     /// Create an escrow instance of the target bushel.
     OpenTab(TabParams),
     Tab(TabOp),
+    /// Hold the target escrow off-spine. One of its two parties asks.
+    Hold,
+    /// Phase one of leaving this anchor: stop ordering the target bushel and release it to `to`.
+    Freeze { to: OrderingDomain },
+    /// Pin a `dregg-tab` 24-round `Keccak-256` PayWord root onto an open tab escrow.
+    PinPayword(TabPaywordParams),
+    /// Settle an aggregated `108 B` `DVCH0001` PayWord voucher on a PayWord-anchored tab escrow.
+    SettlePaywordVoucher { voucher_bytes: [u8; TAB_VOUCHER_WIRE_BYTES] },
 }
 
 impl HostOp {
     fn bytes(&self) -> Vec<u8> {
         match self {
             HostOp::Register { genesis, cert } => [&[0u8][..], &genesis.bytes(), cert].concat(),
-            HostOp::Meta(MetaOp::UpgradeVk { new_table, cert }) => [&[1u8][..], &table_digest(new_table), cert].concat(),
+            HostOp::Meta(MetaOp::UpgradeVk { new_table, new_layout, cert }) => [&[1u8][..], &table_digest(new_table), new_layout, cert].concat(),
             HostOp::Meta(MetaOp::Migrate { to }) => [&[2u8][..], &to.bytes()].concat(),
             HostOp::OpenTab(p) => [&[3u8][..], &words_bytes(&[p.asset, p.budget, p.grace, p.expiry, p.payer, p.payee])].concat(),
             HostOp::Tab(TabOp::Settle { tick }) => [&[4u8][..], &tick.to_le_bytes()].concat(),
             HostOp::Tab(TabOp::Roll { new_expiry }) => [&[5u8][..], &new_expiry.to_le_bytes()].concat(),
             HostOp::Tab(TabOp::Expire) => vec![6u8],
+            HostOp::Hold => vec![7u8],
+            HostOp::Freeze { to } => [&[8u8][..], &to.bytes()].concat(),
+            HostOp::PinPayword(p) => [&[9u8][..], &p.bytes()].concat(),
+            HostOp::SettlePaywordVoucher { voucher_bytes } => [&[10u8][..], &voucher_bytes[..]].concat(),
         }
     }
 }
 
-/// A call as it arrives: who, on what, at which sequence number of the target, with what
-/// delegation chain, tagged by the caller.
+/// How a call shows the authority it acts under.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedCall {
+pub enum CallAuthority<P> {
+    /// A delegation chain in the clear, each link tagged by the holder of the grant before it.
+    /// Empty: the caller acts on its own authority.
+    Chain(Vec<DelegationLink>),
+    /// A proof, checked by [`CallAuthenticator::verify_folded`], that the root granted the caller
+    /// a grant through hops it does not show. It proves over [`SignedCall::message`], which
+    /// commits to the mode but not to the proof.
+    Folded(P),
+    /// The capability in this slot of the caller's node in the host's [`CapTable`]. The host put
+    /// it there on a turn it checked, so the call shows no chain.
+    Slot(u32),
+}
+
+/// A call as it arrives: who, on what, at which sequence number of the target, under what
+/// authority, tagged by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedCall<P = core::convert::Infallible> {
     pub caller: PrincipalId,
-    /// The root authority the chain starts from. With an empty chain this is the caller.
+    /// The root authority the grant comes from. With an empty chain this is the caller.
     pub root: PrincipalId,
-    pub chain: Vec<DelegationLink>,
+    pub authority: CallAuthority<P>,
+    /// A rule with a second grant, and the discharges of the caveats the grants wait on.
+    pub evidence: CallEvidence,
     pub bushel_id: BushelId,
     pub instance_id: InstanceId,
     /// The sequence number of the target this call is for. A call is good for one state.
@@ -531,17 +1087,41 @@ pub struct SignedCall {
     pub tag: Vec<u8>,
 }
 
-impl SignedCall {
+impl<P> SignedCall<P> {
+    /// Canonical 50-byte digest of the call's action core `(caller, root, target, seq, op)`,
+    /// independent of `evidence` and `tag`, so a verifier can bind a [`DischargeToken::call_bind`]
+    /// to this exact call without a hash cycle.
+    pub fn action_digest(&self) -> Digest50 {
+        digest50(
+            b"bushel.authmesh.call_action",
+            &[&words_bytes(&[self.caller, self.root, self.bushel_id, self.instance_id, self.seq]), &self.op.bytes()],
+        )
+    }
+
     /// The message the caller tags.
     pub fn message(&self) -> Digest50 {
-        let mut chain = Vec::new();
-        for l in &self.chain {
-            chain.extend_from_slice(&l.grant.bytes());
-        }
+        let authority = match &self.authority {
+            CallAuthority::Chain(links) => {
+                let mut bytes = vec![0u8];
+                for l in links {
+                    bytes.extend_from_slice(&l.grant.bytes());
+                }
+                bytes
+            }
+            CallAuthority::Folded(_) => vec![1u8],
+            CallAuthority::Slot(slot) => [&[2u8][..], &slot.to_le_bytes()].concat(),
+        };
         digest50(
             b"bushel.authmesh.call",
-            &[&words_bytes(&[self.caller, self.root, self.bushel_id, self.instance_id, self.seq]), &chain, &self.op.bytes()],
+            &[&words_bytes(&[self.caller, self.root, self.bushel_id, self.instance_id, self.seq]), &authority, &self.evidence.bytes(), &self.op.bytes()],
         )
+    }
+
+    /// The same call under another authority of the same mode leaves [`Self::message`] as it
+    /// was; a folded proof is made over the message of a draft call and then put in.
+    pub fn with_authority<Q>(self, authority: CallAuthority<Q>) -> SignedCall<Q> {
+        let Self { caller, root, evidence, bushel_id, instance_id, seq, op, tag, .. } = self;
+        SignedCall { caller, root, authority, evidence, bushel_id, instance_id, seq, op, tag }
     }
 }
 
@@ -553,6 +1133,9 @@ pub enum Refusal {
     Meta(MetaRefusal),
     /// Registration of an id that is taken, or of a genesis whose code does not refine its floor.
     Register(RegisterRefusal),
+    OffSpine(OffSpineRefusal),
+    Migration(MigrationRefusal),
+    Payword(PaywordRefusal),
 }
 
 impl Refusal {
@@ -563,6 +1146,9 @@ impl Refusal {
             Refusal::Tab(r) => [1, *r as u8],
             Refusal::Meta(r) => [2, *r as u8],
             Refusal::Register(r) => [3, *r as u8],
+            Refusal::OffSpine(r) => [4, *r as u8],
+            Refusal::Migration(r) => [5, *r as u8],
+            Refusal::Payword(r) => [6, *r as u8],
         }
     }
 }
@@ -600,10 +1186,30 @@ pub struct RefusalReceipt {
     pub reason: Refusal,
 }
 
+/// What an accepted capability turn publishes in the host's hash-chained audit log
+/// (`PanZk.Bushel.CapSys.CapLogEntry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapTurnReceipt {
+    pub actor: PrincipalId,
+    pub seq: u64,
+    pub turn: CapTurn,
+    /// The node whose slot tree changed (`actor` for `Mint`/`Revoke`/`Drop`; recipient for `Delegate`).
+    pub affected_node: PrincipalId,
+    /// Commitment before the turn (`node_root(affected_node)`, or `table_root()` for `Revoke`).
+    pub pre_root: Digest50,
+    /// Commitment after the turn (`node_root(affected_node)`, or `table_root()` for `Revoke`).
+    pub post_root: Digest50,
+    /// Digest of the placed capability (`Mint`/`Delegate`) or revoked parent capability (`Revoke`).
+    pub cap_digest: Option<Digest50>,
+    /// Number of descendant slots emptied (non-zero on `Revoke` when derivations existed).
+    pub revoked_count: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogEntry {
     Accepted(AcceptedReceipt),
     Refused(RefusalReceipt),
+    CapTurn(CapTurnReceipt),
 }
 
 impl LogEntry {
@@ -625,6 +1231,19 @@ impl LogEntry {
                 b"bushel.log.refused",
                 &[&words_bytes(&[r.bushel_id, r.instance_id, r.caller, r.era]), &r.commit, &r.reason.code()],
             ),
+            LogEntry::CapTurn(r) => {
+                let cap_d = r.cap_digest.map_or(vec![0u8], |d| [&[1u8][..], &d[..]].concat());
+                digest50(
+                    b"bushel.log.cap_turn",
+                    &[
+                        &words_bytes(&[r.actor, r.seq, r.affected_node, r.revoked_count as u64]),
+                        &cap_turn_body(&r.turn),
+                        &r.pre_root,
+                        &r.post_root,
+                        &cap_d,
+                    ],
+                )
+            }
         }
     }
 }
@@ -643,9 +1262,29 @@ fn vacant_commit(bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
 // The compiled circuit of the tab escrow
 // ---------------------------------------------------------------------------------------------
 
-const TAB_NARGS: usize = 6;
+/// `tag x caller actor floor ceil era` (`tabSg`).
+pub const TAB_NARGS: usize = 7;
 const TAB_NCELLS: usize = 10;
 const TAB_FUEL: u64 = 4;
+
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabProg` (`645,622 B`),
+/// emitted by `panzk-zkvm-emit bushel-tab`.
+pub const TAB_ESCROW_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_escrow.wprog");
+
+/// Pinned SHA-256 hex digest of [`TAB_ESCROW_WPROG_BYTES`].
+pub const TAB_ESCROW_WPROG_SHA256: &str =
+    "f462638668cfd194fec939b386f4d3ea22e88144414ddc59c4b1e12cd5f07262";
+
+static DEFAULT_TAB_CIRCUIT: OnceLock<TabCircuit> = OnceLock::new();
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// The `WPRG` circuit Lean emits for `tabProg`, with the port layout of
 /// `PanZk.Compile.encodeP`: variable slots, memory cells, clock, ok, ret, rv, brk, cnt.
@@ -653,6 +1292,7 @@ const TAB_FUEL: u64 = 4;
 pub struct TabCircuit {
     bundle: WordBundle,
     nvars: usize,
+    out_off: usize,
 }
 
 /// Why a host operation could not be carried out. None of these is a refusal: nothing is
@@ -664,9 +1304,26 @@ pub enum HostError {
     CircuitDisagrees { what: &'static str },
     /// The call is not of the kind the method takes.
     WrongOp,
+    /// A turn a peer handed over is not what this host computes or cannot be checked here.
+    PeerDisagrees { what: &'static str },
 }
 
 impl TabCircuit {
+    /// Load and SHA-256-verify the canonical Lean-emitted `tab_escrow.wprog` circuit.
+    pub fn default_pinned() -> Result<Self, HostError> {
+        let got_sha = hex_lower(&sha256(TAB_ESCROW_WPROG_BYTES));
+        if got_sha != TAB_ESCROW_WPROG_SHA256 {
+            return Err(HostError::Circuit(format!(
+                "tab_escrow.wprog SHA-256 mismatch: expected {TAB_ESCROW_WPROG_SHA256}, got {got_sha}"
+            )));
+        }
+        if let Some(cached) = DEFAULT_TAB_CIRCUIT.get() {
+            return Ok(cached.clone());
+        }
+        let parsed = Self::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES)?;
+        Ok(DEFAULT_TAB_CIRCUIT.get_or_init(|| parsed).clone())
+    }
+
     /// Load the Lean-emitted `WPRG` v1 bytes (36-byte header).
     pub fn from_wprg_bytes(bytes: &[u8]) -> Result<Self, HostError> {
         if bytes.len() < 36 || &bytes[0..4] != b"WPRG" {
@@ -685,17 +1342,34 @@ impl TabCircuit {
             muls: Vec::new(),
         };
         let bundle = WordBundle::from_wprg_bytes(spec, bytes).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
-        Ok(Self { bundle, nvars: inputs - TAB_NCELLS - 6 })
+        Ok(Self { bundle, nvars: inputs - TAB_NCELLS - 6, out_off })
     }
 
-    /// Run the circuit on a call and return its accept word and its ten output cells.
-    pub fn run(&self, args: &[u64; 6], cells: &[u64; TAB_NCELLS]) -> Result<(u64, [u64; TAB_NCELLS]), HostError> {
+    /// Number of variable slots (`nargs + ntmp`) in the compiled circuit layout.
+    pub fn nvars(&self) -> usize {
+        self.nvars
+    }
+
+    /// Underlying [`WordBundle`] decoded from `tab_escrow.wprog`.
+    pub fn bundle(&self) -> &WordBundle {
+        &self.bundle
+    }
+
+    /// Assemble the canonical `encodeP` input port vector for `(args, cells)` at `clock = TAB_FUEL`.
+    pub fn input_vector(&self, args: &[u64; TAB_NARGS], cells: &[u64; TAB_NCELLS]) -> Vec<u64> {
         let nports = self.nvars + TAB_NCELLS + 2;
         let mut input = vec![0u64; nports + 4];
         input[..TAB_NARGS].copy_from_slice(args);
         input[self.nvars..self.nvars + TAB_NCELLS].copy_from_slice(cells);
         input[self.nvars + TAB_NCELLS] = TAB_FUEL;
         input[self.nvars + TAB_NCELLS + 1] = 1;
+        input
+    }
+
+    /// Run the circuit on a call and return its accept word and its ten output cells.
+    pub fn run(&self, args: &[u64; TAB_NARGS], cells: &[u64; TAB_NCELLS]) -> Result<(u64, [u64; TAB_NCELLS]), HostError> {
+        let nports = self.nvars + TAB_NCELLS + 2;
+        let input = self.input_vector(args, cells);
         let (_, out) = self.bundle.evaluate(&input, &[]).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
         if out[self.nvars + TAB_NCELLS] != 0 || out[self.nvars + TAB_NCELLS + 1] != 1 {
             return Err(HostError::CircuitDisagrees { what: "clock or ok flag" });
@@ -704,10 +1378,116 @@ impl TabCircuit {
         cells_out.copy_from_slice(&out[self.nvars..self.nvars + TAB_NCELLS]);
         Ok((out[nports + 1], cells_out))
     }
+
+    /// Evaluate and generate a hiding `ZkSlab` [`WordBundleZkProof`] for one `TabEscrowBushel` step.
+    pub fn prove_step_zk(
+        &self,
+        args: &[u64; TAB_NARGS],
+        cells: &[u64; TAB_NCELLS],
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(u64, [u64; TAB_NCELLS], WordBundleStatement, WordBundleZkProof), HostError> {
+        let nports = self.nvars + TAB_NCELLS + 2;
+        let input = self.input_vector(args, cells);
+        let (wit, out) = self.bundle.evaluate(&input, &[]).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
+        if out[self.nvars + TAB_NCELLS] != 0 || out[self.nvars + TAB_NCELLS + 1] != 1 {
+            return Err(HostError::CircuitDisagrees { what: "clock or ok flag" });
+        }
+        let mut cells_out = [0u64; TAB_NCELLS];
+        cells_out.copy_from_slice(&out[self.nvars..self.nvars + TAB_NCELLS]);
+        let rv = out[nports + 1];
+        let stmt = WordBundleStatement { pub_inputs: input, pub_outputs: out };
+        let proof = prove_word_bundle_zk(&self.bundle, &stmt, &wit, profile, seed)
+            .map_err(|e| HostError::Circuit(format!("zk prove: {e:?}")))?;
+        Ok((rv, cells_out, stmt, proof))
+    }
+
+    /// Verify a hiding `ZkSlab` [`WordBundleZkProof`] asserting that `(args, cells_in)` steps
+    /// through the pinned `tab_escrow.wprog` circuit to `(expected_rv, expected_cells_out)` with
+    /// exact public fuel consumption (`clock: TAB_FUEL -> 0, ok: 1 -> 1`).
+    pub fn verify_step_zk(
+        &self,
+        args: &[u64; TAB_NARGS],
+        cells_in: &[u64; TAB_NCELLS],
+        expected_rv: u64,
+        expected_cells_out: &[u64; TAB_NCELLS],
+        stmt: &WordBundleStatement,
+        profile: BinZkProfile,
+        proof: &WordBundleZkProof,
+    ) -> Result<(), HostError> {
+        let nports = self.nvars + TAB_NCELLS + 2;
+        let expected_in = self.input_vector(args, cells_in);
+        if stmt.pub_inputs != expected_in || stmt.pub_outputs.len() != nports + 4 {
+            return Err(HostError::Circuit("statement port vector mismatch".into()));
+        }
+        if stmt.pub_outputs[self.nvars + TAB_NCELLS] != 0 || stmt.pub_outputs[self.nvars + TAB_NCELLS + 1] != 1 {
+            return Err(HostError::CircuitDisagrees { what: "clock or ok flag" });
+        }
+        if stmt.pub_outputs[nports + 1] != expected_rv {
+            return Err(HostError::CircuitDisagrees { what: "accept word" });
+        }
+        if &stmt.pub_outputs[self.nvars..self.nvars + TAB_NCELLS] != expected_cells_out {
+            return Err(HostError::CircuitDisagrees { what: "cells" });
+        }
+        verify_word_bundle_zk(&self.bundle, stmt, profile, proof)
+            .map_err(|e| HostError::Circuit(format!("zk verify: {e:?}")))
+    }
+
+    /// Build a hiding sparse [`WordBundle`] over the pinned `tab_escrow.wprog` [`WordSystem`]
+    /// whose public I/O exposes ONLY:
+    /// - input args selected by `revealed_arg_mask` (all other args + `tmp` slots live in
+    ///   `sec_input_words` and remain hidden inside the ZK proof!),
+    /// - the `TAB_NCELLS` opened input cells and canonical control inputs `(clock, ok, ret, rv, brk, cnt)`,
+    /// - the `TAB_WRITTEN_CELLS` output cells plus `(clock_out, ok_out, rv_out)`.
+    fn sparse_word_bundle(&self, revealed_arg_mask: u64) -> Result<WordBundle, HostError> {
+        if (revealed_arg_mask >> TAB_NARGS) != 0 {
+            return Err(HostError::Circuit("revealed_arg_mask exceeds TAB_NARGS".into()));
+        }
+        let nports = self.nvars + TAB_NCELLS + 2;
+        let mut pub_input_words = Vec::with_capacity(TAB_NARGS + TAB_NCELLS + 6);
+        let mut sec_input_words = Vec::with_capacity(self.nvars);
+        for i in 0..TAB_NARGS {
+            if (revealed_arg_mask >> i) & 1 == 1 {
+                pub_input_words.push(i);
+            } else {
+                sec_input_words.push(i);
+            }
+        }
+        // Temporary scratch variables remain private inputs (never leaked in Wiring).
+        for i in TAB_NARGS..self.nvars {
+            sec_input_words.push(i);
+        }
+        // Opened input cells and canonical machine control ports are public inputs.
+        for k in 0..TAB_NCELLS {
+            pub_input_words.push(self.nvars + k);
+        }
+        for c in 0..6 {
+            pub_input_words.push(self.nvars + TAB_NCELLS + c);
+        }
+        // Only the written output cells + (clock_out, ok_out, rv_out) are public outputs;
+        // output copies of hidden args and intermediate `tmp` registers stay completely hidden!
+        let mut pub_output_words = Vec::with_capacity(TAB_WRITTEN_CELLS.len() + 3);
+        for &j in &TAB_WRITTEN_CELLS {
+            pub_output_words.push(self.out_off + self.nvars + j);
+        }
+        pub_output_words.push(self.out_off + self.nvars + TAB_NCELLS);
+        pub_output_words.push(self.out_off + self.nvars + TAB_NCELLS + 1);
+        pub_output_words.push(self.out_off + nports + 1);
+
+        let spec = WordBundleSpec {
+            name: format!("tab_escrow_sparse_m{revealed_arg_mask:02x}"),
+            pub_input_words,
+            sec_input_words,
+            pub_output_words,
+            muls: Vec::new(),
+        };
+        WordBundle::from_system(spec, self.bundle.system.clone())
+            .map_err(|e| HostError::Circuit(format!("sparse bundle: {e:?}")))
+    }
 }
 
 /// The ten cells of a step's image: the state, then the delta port (`deltaPort`).
-fn tab_image_cells(state: &TabState, deltas: &[AssetDelta]) -> [u64; TAB_NCELLS] {
+pub fn tab_image_cells(state: &TabState, deltas: &[AssetDelta]) -> [u64; TAB_NCELLS] {
     let mut cells = [0u64; TAB_NCELLS];
     cells[..8].copy_from_slice(&state.cells());
     if let [d] = deltas {
@@ -732,19 +1512,27 @@ impl Submitted {
     pub fn accepted(&self) -> Option<&AcceptedReceipt> {
         match &self.entry {
             LogEntry::Accepted(r) => Some(r),
-            LogEntry::Refused(_) => None,
+            LogEntry::Refused(_) | LogEntry::CapTurn(_) => None,
         }
     }
 
     pub fn refusal(&self) -> Option<Refusal> {
         match &self.entry {
-            LogEntry::Accepted(_) => None,
             LogEntry::Refused(r) => Some(r.reason),
+            LogEntry::Accepted(_) | LogEntry::CapTurn(_) => None,
+        }
+    }
+
+    pub fn cap_turn(&self) -> Option<&CapTurnReceipt> {
+        match &self.entry {
+            LogEntry::CapTurn(r) => Some(r),
+            LogEntry::Accepted(_) | LogEntry::Refused(_) => None,
         }
     }
 }
 
 /// Class objects, escrow instances and their journal.
+#[derive(Clone)]
 pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     auth: A,
     floor: F,
@@ -754,14 +1542,170 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     tab_circuit: Option<TabCircuit>,
     log: Vec<LogEntry>,
     heads: Vec<Digest50>,
+    /// The escrows held off-spine, with what this host has seen of each session.
+    holds: BTreeMap<(BushelId, InstanceId), OffSpineSession>,
+    /// The migration epoch and phase of each bushel on this host.
+    anchors: BTreeMap<BushelId, AnchorSlot>,
+    /// The ordering domain this host is the anchor of.
+    home: OrderingDomain,
+    /// The capabilities each object holds in its slots.
+    caps: CapTable,
+    /// One-shot caveat discharge keys `(verifier, discharge_nonce)` already consumed by accepted calls.
+    consumed_discharges: BTreeSet<(PrincipalId, u64)>,
+    /// Optional `dregg-tab` `DVCH0001` PayWord anchors pinned to open tab escrows.
+    paywords: BTreeMap<(BushelId, InstanceId), TabPaywordAnchor>,
+    /// Lean-emitted `LoadedSlabCircuit` bytecodes indexed by canonical 50-byte `digest50()`,
+    /// serving parametric `MetaBushel`-registered `CoReceipt` legs.
+    method_circuits: BTreeMap<Digest50, LoadedSlabCircuit>,
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// A host whose only class object is `MetaBushel`'s own: instance `0` of bushel `0`.
+    /// Loads [`TabCircuit::default_pinned`] automatically so every `TabEscrowBushel` step is
+    /// cross-checked against the real Lean-emitted `tab_escrow.wprog` bytes.
     pub fn new(auth: A, floor: F, meta_genesis: MetaState, anchor: AnchorView) -> Self {
         let mut classes = BTreeMap::new();
         classes.insert(META_BUSHEL_ID, (meta_genesis, 0));
-        Self { auth, floor, classes, tabs: BTreeMap::new(), anchor, tab_circuit: None, log: Vec::new(), heads: Vec::new() }
+        let tab_circuit = Some(
+            TabCircuit::default_pinned()
+                .expect("pinned Lean-emitted tab_escrow.wprog artifact must decode and match SHA-256"),
+        );
+        Self {
+            auth,
+            floor,
+            classes,
+            tabs: BTreeMap::new(),
+            anchor,
+            tab_circuit,
+            log: Vec::new(),
+            heads: Vec::new(),
+            holds: BTreeMap::new(),
+            anchors: BTreeMap::new(),
+            home: OrderingDomain::LocalPeer,
+            caps: CapTable::new(),
+            consumed_discharges: BTreeSet::new(),
+            paywords: BTreeMap::new(),
+            method_circuits: BTreeMap::new(),
+        }
+    }
+
+    /// Register a Lean-emitted `SLBC` circuit bytecode by its canonical 50-byte `digest50()` so
+    /// any bushel whose `MetaState.method_table` authorizes that `vk` can use it as a parametric
+    /// [`crate::co_receipt::CoReceipt`] / [`crate::co_receipt::CounterpartyFill`] leg.
+    pub fn register_method_circuit(&mut self, circuit: LoadedSlabCircuit) -> Digest50 {
+        let vk = *circuit.digest50();
+        self.method_circuits.insert(vk, circuit);
+        vk
+    }
+
+    /// Look up a registered `SLBC` circuit by its canonical 50-byte `vk` digest.
+    pub fn method_circuit(&self, vk: &Digest50) -> Option<&LoadedSlabCircuit> {
+        self.method_circuits.get(vk)
+    }
+
+    /// Resolve a `CoReceipt` leg circuit `vk` for `bushel_id`:
+    /// * When `bushel_id` has a registered `MetaState` with a non-empty `method_table`, `vk` MUST
+    ///   appear in `MetaState.method_table` (`MethodEntry.circuit == *vk`), and its bytecode is
+    ///   resolved from `self.method_circuits` (or the canonical pinned buyer/seller defaults if
+    ///   their exact `digest50()` matches `vk`).
+    /// * Otherwise (legacy/test bushels with empty `method_table`), only the canonical pinned
+    ///   default `BUYER_LEG_SLBC` / `SELLER_LEG_SLBC` circuits matching their exact `digest50()`
+    ///   are permitted.
+    pub fn resolve_bushel_leg_circuit(
+        &self,
+        bushel_id: BushelId,
+        vk: &Digest50,
+    ) -> Result<&LoadedSlabCircuit, HostError> {
+        let has_method_table = self
+            .classes
+            .get(&bushel_id)
+            .is_some_and(|(ms, _)| !ms.method_table.is_empty());
+        if has_method_table {
+            let ms = &self.classes.get(&bushel_id).unwrap().0;
+            if !ms.method_table.iter().any(|m| &m.circuit == vk) {
+                return Err(HostError::PeerDisagrees {
+                    what: "co-receipt leg vk not registered in bushel MetaState",
+                });
+            }
+            if let Some(c) = self.method_circuits.get(vk) {
+                return Ok(c);
+            }
+            if let Ok(buyer) = crate::co_receipt::pinned_buyer_leg_circuit() {
+                if buyer.digest50() == vk {
+                    return Ok(buyer);
+                }
+            }
+            if let Ok(seller) = crate::co_receipt::pinned_seller_leg_circuit() {
+                if seller.digest50() == vk {
+                    return Ok(seller);
+                }
+            }
+            return Err(HostError::PeerDisagrees {
+                what: "co-receipt leg circuit bytecode not loaded on host",
+            });
+        }
+        // Empty method table: accept only canonical pinned buyer/seller defaults.
+        if let Ok(buyer) = crate::co_receipt::pinned_buyer_leg_circuit() {
+            if buyer.digest50() == vk {
+                return Ok(buyer);
+            }
+        }
+        if let Ok(seller) = crate::co_receipt::pinned_seller_leg_circuit() {
+            if seller.digest50() == vk {
+                return Ok(seller);
+            }
+        }
+        Err(HostError::PeerDisagrees {
+            what: "unregistered custom co-receipt leg vk requires MetaState method_table entry",
+        })
+    }
+
+    /// Inspect the pinned `dregg-tab` PayWord anchor on an open tab escrow, if any.
+    pub fn tab_payword(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&TabPaywordAnchor> {
+        self.paywords.get(&(bushel_id, instance_id))
+    }
+
+    fn tab_commit_bytes(&self, bushel_id: BushelId, instance_id: InstanceId, ts: &TabState) -> Vec<u8> {
+        let mut bytes = words_bytes(&ts.cells());
+        if let Some(pw) = self.paywords.get(&(bushel_id, instance_id)) {
+            bytes.extend_from_slice(&pw.bytes());
+        }
+        bytes
+    }
+
+    /// Whether a one-shot caveat discharge `(verifier, discharge_nonce)` has already been consumed.
+    pub fn discharge_consumed(&self, verifier: PrincipalId, discharge_nonce: u64) -> bool {
+        self.consumed_discharges.contains(&(verifier, discharge_nonce))
+    }
+
+    /// Access the currently attached Lean-emitted tab escrow circuit, if any.
+    pub fn tab_circuit(&self) -> Option<&TabCircuit> {
+        self.tab_circuit.as_ref()
+    }
+
+    /// Authenticate a [`SignedCall`] against the host's current state without mutating state.
+    pub fn authenticate_call(&self, call: &SignedCall<A::Folded>) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
+        let (seq, _) = self.target(call);
+        let domain = self.domain_of(call);
+        self.authenticate(call, seq, &domain)
+    }
+
+    /// Current commitment digest of a target `(bushel_id, instance_id)` at its live sequence number.
+    pub fn target_commit(&self, bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
+        if bushel_id == META_BUSHEL_ID {
+            if let Some((ms, seq)) = self.classes.get(&instance_id) {
+                return state_commit(bushel_id, instance_id, *seq, &ms.bytes());
+            }
+        } else if let Some((ts, seq)) = self.tabs.get(&(bushel_id, instance_id)) {
+            return state_commit(bushel_id, instance_id, *seq, &self.tab_commit_bytes(bushel_id, instance_id, ts));
+        }
+        vacant_commit(bushel_id, instance_id)
+    }
+
+    /// The authenticator, for an embedder to update what it trusts (keys, pinned roots, the
+    /// registry root of folded proofs).
+    pub fn authenticator_mut(&mut self) -> &mut A {
+        &mut self.auth
     }
 
     /// Check every later tab call against the Lean-compiled circuit as well.
@@ -819,14 +1763,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// The current sequence number and commitment of a call's target.
-    fn target(&self, call: &SignedCall) -> (u64, Digest50) {
+    fn target(&self, call: &SignedCall<A::Folded>) -> (u64, Digest50) {
         let (b, i) = (call.bushel_id, call.instance_id);
         if b == META_BUSHEL_ID {
             if let Some((ms, seq)) = self.classes.get(&i) {
                 return (*seq, state_commit(b, i, *seq, &ms.bytes()));
             }
         } else if let Some((ts, seq)) = self.tabs.get(&(b, i)) {
-            return (*seq, state_commit(b, i, *seq, &words_bytes(&ts.cells())));
+            return (*seq, state_commit(b, i, *seq, &self.tab_commit_bytes(b, i, ts)));
         }
         (0, vacant_commit(b, i))
     }
@@ -834,7 +1778,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// The ordering domain a call on this target is verified against: the class's own for an
     /// upgrade, the bushel's for one of its instances, and the host's own log for a registration
     /// and for a migration. Leaving a domain never waits on the domain being left.
-    fn domain_of(&self, call: &SignedCall) -> OrderingDomain {
+    fn domain_of(&self, call: &SignedCall<A::Folded>) -> OrderingDomain {
         if matches!(call.op, HostOp::Register { .. } | HostOp::Meta(MetaOp::Migrate { .. })) {
             return OrderingDomain::LocalPeer;
         }
@@ -842,8 +1786,21 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.classes.get(&class).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain)
     }
 
-    /// Build the verified context of a call, or say why there is none.
-    fn authenticate(&self, call: &SignedCall, seq: u64, domain: &OrderingDomain) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
+    /// Build the verified context of a call at the live anchor era, or say why there is none.
+    fn authenticate(&self, call: &SignedCall<A::Folded>, seq: u64, domain: &OrderingDomain) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
+        self.authenticate_at_era(call, seq, domain, self.anchor.root_era)
+    }
+
+    /// Build the verified context of a call, evaluating grant / companion / discharge expiry
+    /// against `expiry_eval_era` (the live `anchor.root_era` for normal calls, or the frozen
+    /// hold/contest initiation era for [`Self::exit_contested`]).
+    fn authenticate_at_era(
+        &self,
+        call: &SignedCall<A::Folded>,
+        seq: u64,
+        domain: &OrderingDomain,
+        expiry_eval_era: u64,
+    ) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
         if !self.auth.verify(call.caller, &call.message(), &call.tag) {
             return Err(AuthFailure::BadCallTag);
         }
@@ -855,29 +1812,88 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Freshness::Stale { lag_eras } => Some(lag_eras),
             Freshness::Expired => return Err(AuthFailure::AnchorExpired),
         };
-        let mut grant = AuthGrant::own(call.root);
-        for link in &call.chain {
+        let grant = match &call.authority {
+            CallAuthority::Chain(links) => self.walk_chain(call.root, links)?,
+            CallAuthority::Folded(proof) => {
+                let grant = self
+                    .auth
+                    .verify_folded(call.root, call.caller, &call.message(), proof)
+                    .ok_or(AuthFailure::BadAuthorityProof)?;
+                if !grant.attenuates(&AuthGrant::own(call.root)) {
+                    return Err(AuthFailure::BadAuthorityProof);
+                }
+                grant
+            }
+            CallAuthority::Slot(slot) => {
+                let cap = self.caps.slot(call.caller, *slot).ok_or(AuthFailure::NoCapability)?;
+                if cap.grant.root != call.root {
+                    return Err(AuthFailure::NoCapability);
+                }
+                cap.grant.clone()
+            }
+        };
+        if grant.holder != call.caller {
+            return Err(AuthFailure::BadLinkTag);
+        }
+        let verified_era = expiry_eval_era;
+        if verified_era > grant.expiry_era {
+            return Err(AuthFailure::GrantExpired);
+        }
+        let amplifier = match &call.evidence.amplifier {
+            None => None,
+            Some(a) => {
+                if a.rule.root != call.root || !self.auth.verify(a.rule.root, &rule_message(&a.rule), &a.rule_tag) {
+                    return Err(AuthFailure::BadRuleTag);
+                }
+                let companion = self.walk_chain(call.root, &a.companion)?;
+                if companion.holder != call.caller {
+                    return Err(AuthFailure::BadLinkTag);
+                }
+                if verified_era > companion.expiry_era {
+                    return Err(AuthFailure::GrantExpired);
+                }
+                Some((a.rule, companion))
+            }
+        };
+        let mut discharges = Vec::with_capacity(call.evidence.discharges.len());
+        let mut seen_discharges = BTreeSet::new();
+        for d in &call.evidence.discharges {
+            if !self.auth.verify(d.token.verifier, &discharge_message(&d.token), &d.tag) {
+                return Err(AuthFailure::BadDischargeTag);
+            }
+            if verified_era > d.token.expiry_era {
+                return Err(AuthFailure::DischargeExpired);
+            }
+            let key = d.token.key();
+            if self.consumed_discharges.contains(&key) || !seen_discharges.insert(key) {
+                return Err(AuthFailure::DischargeReplayed);
+            }
+            discharges.push(d.token);
+        }
+        let target = (call.bushel_id, call.instance_id);
+        let call_digest = Some(call.action_digest());
+        Ok((AuthCtx { caller: call.caller, grant, target, verified_era, amplifier, discharges, call_digest }, stale))
+    }
+
+    /// The grant a delegation chain from `root` ends in: each link is tagged by the holder of
+    /// the grant before it and attenuates that grant (`chainValid`).
+    fn walk_chain(&self, root: PrincipalId, links: &[DelegationLink]) -> Result<AuthGrant, AuthFailure> {
+        let mut grant = AuthGrant::own(root);
+        for link in links {
             if !self.auth.verify(grant.holder, &link_message(&grant, &link.grant), &link.tag) {
                 return Err(AuthFailure::BadLinkTag);
             }
             if !link.grant.attenuates(&grant) {
                 return Err(AuthFailure::NotAnAttenuation);
             }
-            grant = link.grant;
+            grant = link.grant.clone();
         }
-        if grant.holder != call.caller {
-            return Err(AuthFailure::BadLinkTag);
-        }
-        let verified_era = self.anchor.root_era;
-        if verified_era > grant.expiry_era {
-            return Err(AuthFailure::GrantExpired);
-        }
-        Ok((AuthCtx { caller: call.caller, grant, verified_era }, stale))
+        Ok(grant)
     }
 
     /// Submit a call. Exactly one journal entry is appended, accepted or refused, unless the
     /// compiled circuit disagrees with the host's step, in which case nothing happens.
-    pub fn submit(&mut self, call: &SignedCall) -> Result<Submitted, HostError> {
+    pub fn submit(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         let (seq, commit) = self.target(call);
         let domain = self.domain_of(call);
         let (b, i) = (call.bushel_id, call.instance_id);
@@ -890,7 +1906,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Err(f) => return refuse(self, call.caller, root_era, Refusal::Auth(f)),
         };
         let era = ctx.verified_era;
+        if self.frozen(if b == META_BUSHEL_ID { i } else { b }) {
+            return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::Frozen));
+        }
+        let presented_discharges: Vec<(PrincipalId, u64)> = ctx.discharges.iter().map(DischargeToken::key).collect();
         let accept = |host: &mut Self, next_commit, deltas, domain| {
+            for key in &presented_discharges {
+                host.consumed_discharges.insert(*key);
+            }
             Ok(host.append(LogEntry::Accepted(AcceptedReceipt {
                 bushel_id: b,
                 instance_id: i,
@@ -907,7 +1930,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     Some(Refusal::Auth(AuthFailure::UnknownTarget))
                 } else if self.classes.contains_key(&i) {
                     Some(Refusal::Register(RegisterRefusal::IdTaken))
-                } else if ctx.acts_for(META_UPGRADE_BIT) != genesis.controller {
+                } else if ctx.acts_for_self((META_BUSHEL_ID, i), META_UPGRADE_BIT) != genesis.controller {
                     Some(Refusal::Register(RegisterRefusal::NotController))
                 } else if genesis.vk != table_digest(&genesis.method_table) {
                     Some(Refusal::Register(RegisterRefusal::VkNotTableDigest))
@@ -927,7 +1950,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID) else {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
-                match meta_step(&self.floor, &ctx, ms, op) {
+                match meta_step_on(&self.floor, (META_BUSHEL_ID, i), &ctx, ms, op) {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
                         let next = state_commit(b, i, seq + 1, &ms2.bytes());
@@ -942,7 +1965,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if b == META_BUSHEL_ID || !self.classes.contains_key(&b) || self.tabs.contains_key(&(b, i)) {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
-                if ctx.acts_for(TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
+                if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
                     return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
                 }
                 let ts = TabState {
@@ -959,28 +1982,110 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 self.tabs.insert((b, i), (ts, 1));
                 accept(self, next, vec![AssetDelta { asset: p.asset, delta: p.budget }], domain)
             }
+            HostOp::Hold => {
+                let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                };
+                if !(ctx.caller == ts.payer || ctx.caller == ts.payee) {
+                    return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                }
+                if self.holds.contains_key(&(b, i)) {
+                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
+                }
+                // The state is as it was at the next sequence number, so the call is good once.
+                // Record `era` so any contested exit evaluates expiry against hold initiation era.
+                let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &ts));
+                self.tabs.insert((b, i), (ts, seq + 1));
+                self.holds.insert((b, i), OffSpineSession::at(seq + 1, next, era));
+                accept(self, next, Vec::new(), domain)
+            }
+            HostOp::Freeze { to } => {
+                let Some((ms, _)) = self.classes.get(&i).filter(|_| b == META_BUSHEL_ID && i != META_BUSHEL_ID) else {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                };
+                if ctx.acts_for_self((META_BUSHEL_ID, i), META_MIGRATE_BIT) != ms.controller {
+                    return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
+                }
+                let ms = ms.clone();
+                let next = state_commit(b, i, seq + 1, &ms.bytes());
+                let dom = ms.anchor_domain;
+                self.classes.insert(i, (ms, seq + 1));
+                self.anchors.entry(i).or_default().frozen_to = Some(*to);
+                accept(self, next, Vec::new(), dom)
+            }
+            HostOp::PinPayword(p) => {
+                let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
+                    return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
+                };
+                if self.holds.contains_key(&(b, i)) {
+                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
+                }
+                if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != ts.payer {
+                    return refuse(self, ctx.caller, era, Refusal::Tab(TabRefusal::UnauthorizedCaller));
+                }
+                if ts.closed != 0 {
+                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyClosed));
+                }
+                if self.paywords.contains_key(&(b, i)) {
+                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
+                }
+                let total_cost = u64::from(p.max_ticks).checked_mul(p.fee_per_tick);
+                let fits_budget = total_cost
+                    .and_then(|c| ts.settled.checked_add(c))
+                    .is_some_and(|end| end <= ts.budget);
+                if p.payword_id == [0u8; 32]
+                    || p.allowance_id == [0u8; 32]
+                    || p.chain_id == [0u8; 32]
+                    || p.pay_root == [0u8; 32]
+                    || p.max_ticks == 0
+                    || p.max_ticks > PAYWORD_MAX_ALLOWANCE_TICKS
+                    || p.fee_per_tick == 0
+                    || p.max_step_ticks == 0
+                    || p.worker != ts.payee
+                    || !fits_budget
+                {
+                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::InvalidParams));
+                }
+                let anchor = TabPaywordAnchor {
+                    payword_id: p.payword_id,
+                    allowance_id: p.allowance_id,
+                    chain_id: p.chain_id,
+                    pay_root: p.pay_root,
+                    last_tip: p.pay_root,
+                    settled_ticks: 0,
+                    max_ticks: p.max_ticks,
+                    fee_per_tick: p.fee_per_tick,
+                    max_step_ticks: p.max_step_ticks,
+                    worker: p.worker,
+                };
+                self.paywords.insert((b, i), anchor);
+                let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &ts));
+                self.tabs.insert((b, i), (ts, seq + 1));
+                accept(self, next, Vec::new(), domain)
+            }
+            HostOp::SettlePaywordVoucher { voucher_bytes } => {
+                match self.apply_payword_voucher_inner(b, i, ctx.caller, voucher_bytes, stale, domain)? {
+                    Ok(sub) => {
+                        for key in &presented_discharges {
+                            self.consumed_discharges.insert(*key);
+                        }
+                        Ok(sub)
+                    }
+                    Err(reason) => refuse(self, ctx.caller, era, reason),
+                }
+            }
             HostOp::Tab(op) => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 };
-                let outcome = tab_step(&ctx, &ts, op);
-                if let Some(circuit) = &self.tab_circuit {
-                    let (rv, cells) = circuit.run(&op.args(&ctx), &tab_image_cells(&ts, &[]))?;
-                    let (want_rv, want_cells) = match &outcome {
-                        StepOutcome::Accepted((s2, ds)) => (1, tab_image_cells(s2, ds)),
-                        StepOutcome::Refused(_) => (0, tab_image_cells(&ts, &[])),
-                    };
-                    if rv != want_rv {
-                        return Err(HostError::CircuitDisagrees { what: "accept word" });
-                    }
-                    if cells != want_cells {
-                        return Err(HostError::CircuitDisagrees { what: "cells" });
-                    }
+                if self.holds.contains_key(&(b, i)) && !matches!(op, TabOp::Expire) {
+                    return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
+                let outcome = self.checked_tab_step_on((b, i), &ctx, &ts, op)?;
                 match outcome {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Tab(r)),
                     StepOutcome::Accepted((s2, deltas)) => {
-                        let next = state_commit(b, i, seq + 1, &words_bytes(&s2.cells()));
+                        let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &s2));
                         self.tabs.insert((b, i), (s2, seq + 1));
                         accept(self, next, deltas, domain)
                     }
@@ -990,7 +2095,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Register a new bushel: create its class object as an instance of `MetaBushel`.
-    pub fn register_bushel(&mut self, call: &SignedCall) -> Result<Submitted, HostError> {
+    pub fn register_bushel(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         match call.op {
             HostOp::Register { .. } => self.submit(call),
             _ => Err(HostError::WrongOp),
@@ -999,7 +2104,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// Replace a bushel's method table. The bushel's id, and so the id of its assets and the
     /// membership of its instances, are untouched.
-    pub fn upgrade_bushel_vk(&mut self, call: &SignedCall) -> Result<Submitted, HostError> {
+    pub fn upgrade_bushel_vk(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         match call.op {
             HostOp::Meta(MetaOp::UpgradeVk { .. }) => self.submit(call),
             _ => Err(HostError::WrongOp),
@@ -1007,11 +2112,1953 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     }
 
     /// Move a bushel to another ordering domain.
-    pub fn migrate_bushel(&mut self, call: &SignedCall) -> Result<Submitted, HostError> {
+    pub fn migrate_bushel(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
         match call.op {
             HostOp::Meta(MetaOp::Migrate { .. }) => self.submit(call),
             _ => Err(HostError::WrongOp),
         }
+    }
+
+    /// Permissionlessly settle a canonical `108 B` `dregg-tab` `DVCH0001` PayWord voucher against
+    /// a PayWord-anchored `Tab` escrow `(bushel_id, instance_id)`:
+    /// verifies `H^delta(tip_preimage) == last_tip` (24-round `Keccak-256`, byte-identical to
+    /// Solana `sol_keccak256` `DRGTAB01`), advances `TabState.settled` by `delta * fee_per_tick`
+    /// (cross-checked against Lean's `tab_escrow.wprog`), and emits the exact payout delta to
+    /// `worker`.
+    pub fn settle_payword_voucher(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        voucher_bytes: &[u8; TAB_VOUCHER_WIRE_BYTES],
+    ) -> Result<Submitted, HostError> {
+        let commit = self.target_commit(bushel_id, instance_id);
+        let caller = self.paywords.get(&(bushel_id, instance_id)).map_or(0, |a| a.worker);
+        if self.frozen(bushel_id) {
+            return Ok(self.refused(bushel_id, instance_id, commit, caller, Refusal::Migration(MigrationRefusal::Frozen)));
+        }
+        let domain = self.classes.get(&bushel_id).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
+            Freshness::Fresh => None,
+            Freshness::Stale { lag_eras } => Some(lag_eras),
+            Freshness::Expired => {
+                return Ok(self.refused(bushel_id, instance_id, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)));
+            }
+        };
+        match self.apply_payword_voucher_inner(bushel_id, instance_id, caller, voucher_bytes, stale, domain)? {
+            Ok(sub) => Ok(sub),
+            Err(reason) => Ok(self.refused(bushel_id, instance_id, commit, caller, reason)),
+        }
+    }
+
+    fn apply_payword_voucher_inner(
+        &mut self,
+        b: BushelId,
+        i: InstanceId,
+        _caller: PrincipalId,
+        voucher_bytes: &[u8; TAB_VOUCHER_WIRE_BYTES],
+        stale: Option<u64>,
+        domain: OrderingDomain,
+    ) -> Result<Result<Submitted, Refusal>, HostError> {
+        let Some((ts, seq)) = self.tabs.get(&(b, i)).copied() else {
+            return Ok(Err(Refusal::Auth(AuthFailure::UnknownTarget)));
+        };
+        if self.holds.contains_key(&(b, i)) {
+            return Ok(Err(Refusal::OffSpine(OffSpineRefusal::HeldOffSpine)));
+        }
+        if ts.closed != 0 {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::AlreadyClosed)));
+        }
+        let Some(anchor) = self.paywords.get(&(b, i)).copied() else {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::NotPinned)));
+        };
+        let Ok(voucher) = TabTickVoucher::from_wire_bytes(voucher_bytes) else {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::MalformedVoucher)));
+        };
+        if !dregg_tab::ct_eq_32(&voucher.tab_id, &anchor.payword_id) {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::TabIdMismatch)));
+        }
+        if !dregg_tab::ct_eq_32(&voucher.allowance_id, &anchor.allowance_id) {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::AllowanceIdMismatch)));
+        }
+        if voucher.tick <= anchor.settled_ticks || voucher.tick > anchor.max_ticks {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::StaleOrOutOfRange)));
+        }
+        let delta = voucher.tick - anchor.settled_ticks;
+        if delta > anchor.max_step_ticks {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::StepTooLarge)));
+        }
+        // Single-block 24-round Keccak-256 PayWord verification: H^delta(preimage) == last_tip.
+        let reached = dregg_tab::payword_iterate(&anchor.payword_id, &anchor.chain_id, voucher.preimage, delta);
+        if !dregg_tab::ct_eq_32(&reached, &anchor.last_tip) {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::InvalidPreimage)));
+        }
+        let Some(payout) = u64::from(delta).checked_mul(anchor.fee_per_tick) else {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::BudgetExceeded)));
+        };
+        let Some(new_settled) = ts.settled.checked_add(payout) else {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::BudgetExceeded)));
+        };
+        if new_settled > ts.budget {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::BudgetExceeded)));
+        }
+        // The verified PayWord preimage acts as the payer's bearer authorization for `worker`
+        // (`ts.payee`) to draw `[ts.settled, new_settled)`; cross-check through Lean's `tab_escrow.wprog`.
+        let synth_grant = AuthGrant {
+            root: ts.payer,
+            holder: anchor.worker,
+            scope: GrantScope::Object(b, i),
+            ops_mask: 1u64 << TAB_SETTLE_BIT,
+            offset: ts.settled,
+            cap: payout,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let synth_ctx = AuthCtx {
+            caller: anchor.worker,
+            grant: synth_grant,
+            target: (b, i),
+            verified_era: self.anchor.root_era,
+            amplifier: None,
+            discharges: Vec::new(),
+            call_digest: None,
+        };
+        let op = TabOp::Settle { tick: new_settled };
+        match self.checked_tab_step_on((b, i), &synth_ctx, &ts, &op)? {
+            StepOutcome::Refused(r) => Ok(Err(Refusal::Tab(r))),
+            StepOutcome::Accepted((s2, deltas)) => {
+                let commit = state_commit(b, i, seq, &self.tab_commit_bytes(b, i, &ts));
+                let updated_anchor = TabPaywordAnchor {
+                    last_tip: voucher.preimage,
+                    settled_ticks: voucher.tick,
+                    ..anchor
+                };
+                self.paywords.insert((b, i), updated_anchor);
+                let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &s2));
+                self.tabs.insert((b, i), (s2, seq + 1));
+                Ok(Ok(self.append(LogEntry::Accepted(AcceptedReceipt {
+                    bushel_id: b,
+                    instance_id: i,
+                    nullifier: commit,
+                    next_commit: next,
+                    deltas,
+                    domain,
+                    stale_lag_eras: stale,
+                }))))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Off-spine sessions of a bonded cohort
+// ---------------------------------------------------------------------------------------------
+
+/// `PubLeg.needsAnchor` of a tab call. Every tab operation is ordered, so a call needs the
+/// anchor when its caller is outside the escrow's two parties or the operation reads the
+/// verified era.
+pub fn tab_needs_anchor(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> bool {
+    !(ctx.caller == s.payer || ctx.caller == s.payee) || matches!(op, TabOp::Expire)
+}
+
+/// Why an off-spine step, a settlement or an exit was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffSpineRefusal {
+    /// The call is a stranger's or reads a deadline.
+    NeedsAnchor,
+    /// The escrow is held off-spine: the anchor takes a settlement, an exit or a deadline call.
+    HeldOffSpine,
+    NotHeld,
+    /// A party's signature on the settlement is missing or wrong.
+    NotUnanimous,
+    /// The settlement does not start at this host's commitment, does not fold to the state it
+    /// names, or leaves the escrow's invariant.
+    BrokenChain,
+}
+
+/// Why a call on a migrating bushel, or an activation, was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationRefusal {
+    /// This anchor has released the bushel.
+    Frozen,
+    /// The source did not issue the receipt.
+    NoFinality,
+    /// This host has seen the receipt's epoch.
+    StaleEpoch,
+    /// The snapshot is not the one the receipt commits to.
+    SnapshotMismatch,
+    /// The receipt names another anchor.
+    WrongTarget,
+}
+
+fn tab_commit(bushel_id: BushelId, instance_id: InstanceId, seq: u64, state: &TabState) -> Digest50 {
+    state_commit(bushel_id, instance_id, seq, &words_bytes(&state.cells()))
+}
+
+fn deltas_bytes(deltas: &[AssetDelta]) -> Vec<u8> {
+    deltas.iter().flat_map(|d| [d.asset.to_le_bytes(), d.delta.to_le_bytes()].concat()).collect()
+}
+
+/// The net change of each asset, in asset order. An asset that nets to zero is left out.
+fn net_deltas(deltas: &[AssetDelta]) -> Vec<AssetDelta> {
+    let mut net: BTreeMap<BushelId, u64> = BTreeMap::new();
+    for d in deltas {
+        let e = net.entry(d.asset).or_insert(0);
+        *e = e.wrapping_add(d.delta);
+    }
+    net.into_iter().filter(|(_, delta)| *delta != 0).map(|(asset, delta)| AssetDelta { asset, delta }).collect()
+}
+
+/// The residual membrane a session's turns may fill.
+#[derive(Clone)]
+struct PinnedMembrane {
+    vk: ResidualCircuitVk,
+    c_membrane: Digest50,
+    profile: BinZkProfile,
+}
+
+/// What a host has seen of a session: where it started, the frozen hold/contest era, and the fold
+/// of its steps so far.
+#[derive(Clone)]
+struct OffSpineSession {
+    base_seq: u64,
+    base_commit: Digest50,
+    /// Verified anchor era at which `HostOp::Hold` was accepted (freezes contested-exit expiry!).
+    held_at_era: u64,
+    /// Anchor era at which a contested exit was first initiated on this held session, if any.
+    contest_initiated_era: Option<u64>,
+    deltas: Vec<AssetDelta>,
+    turns: u64,
+    /// The hash chain of the session's receipts and membrane fills.
+    chain: Digest50,
+    membrane: Option<PinnedMembrane>,
+}
+
+impl OffSpineSession {
+    fn at(base_seq: u64, base_commit: Digest50, held_at_era: u64) -> Self {
+        Self {
+            base_seq,
+            base_commit,
+            held_at_era,
+            contest_initiated_era: None,
+            deltas: Vec::new(),
+            turns: 0,
+            chain: [0u8; 50],
+            membrane: None,
+        }
+    }
+}
+
+/// One step of an off-spine session, as the party that made it hands it to the other: the call,
+/// the receipt its own host journaled, and what rides on the turn.
+#[derive(Clone, Debug)]
+pub struct PeerTurn<P = core::convert::Infallible> {
+    pub call: SignedCall<P>,
+    pub receipt: AcceptedReceipt,
+    /// A `ZkSlab` proof of the step through the compiled circuit.
+    pub step_proof: Option<(BinZkProfile, WordBundleStatement, WordBundleZkProof)>,
+    /// A fill of the session's pinned residual membrane.
+    pub membrane: Option<(MembraneFillStatement, MembraneFillProof)>,
+}
+
+/// The one entry an off-spine session folds into (`BushelSpec.settlement`): the commitment the
+/// session started from, the commitment and state it ended in, and the net deltas of its steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settlement {
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
+    pub nullifier: Digest50,
+    pub next_commit: Digest50,
+    pub base_seq: u64,
+    pub turns: u64,
+    pub final_state: TabState,
+    pub deltas: Vec<AssetDelta>,
+    pub chain: Digest50,
+}
+
+impl Settlement {
+    /// The message each party signs.
+    pub fn message(&self) -> Digest50 {
+        digest50(
+            b"bushel.offspine.settlement",
+            &[
+                &words_bytes(&[self.bushel_id, self.instance_id, self.base_seq, self.turns]),
+                &self.nullifier,
+                &self.next_commit,
+                &words_bytes(&self.final_state.cells()),
+                &deltas_bytes(&self.deltas),
+                &self.chain,
+            ],
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Leaving a live anchor
+// ---------------------------------------------------------------------------------------------
+
+/// `PanZk.Bushel.AnchorSlot`: the migration epoch this host last saw of a bushel, and whether it
+/// has released the bushel and to whom. A live bushel has `frozen_to == None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AnchorSlot {
+    epoch: u64,
+    frozen_to: Option<OrderingDomain>,
+}
+
+/// `PanZk.Bushel.FinalityReceipt`: what a frozen anchor issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalityReceipt {
+    pub bushel_id: BushelId,
+    pub source: OrderingDomain,
+    pub target: OrderingDomain,
+    /// The commitment of the frozen bushel: its class object and every instance.
+    pub commit: Digest50,
+    pub epoch: u64,
+}
+
+/// A bushel as it leaves an anchor: the class object and its instances, each with its sequence
+/// number and whether it is held off-spine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BushelSnapshot {
+    pub class: MetaState,
+    pub class_seq: u64,
+    pub tabs: Vec<(InstanceId, TabState, u64, bool)>,
+}
+
+impl BushelSnapshot {
+    pub fn commit(&self, bushel_id: BushelId) -> Digest50 {
+        let mut tabs = Vec::new();
+        for (instance_id, state, seq, held) in &self.tabs {
+            tabs.extend_from_slice(&words_bytes(&[*instance_id, *seq, *held as u64]));
+            tabs.extend_from_slice(&words_bytes(&state.cells()));
+        }
+        digest50(b"bushel.migrate.snapshot", &[&words_bytes(&[bushel_id, self.class_seq]), &self.class.bytes(), &tabs])
+    }
+}
+
+/// Whether a source anchor issued a finality receipt. This is the one thing a target cannot
+/// check from the receipt itself.
+pub trait FinalityOracle {
+    fn finalized(&self, receipt: &FinalityReceipt) -> bool;
+}
+
+/// A host answers for itself: the receipt is the one its frozen slot has now.
+impl<A: CallAuthenticator, F: FloorChecker> FinalityOracle for BushelHost<A, F> {
+    fn finalized(&self, receipt: &FinalityReceipt) -> bool {
+        self.finality_receipt(receipt.bushel_id) == Some(*receipt)
+    }
+}
+
+impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
+    /// Say which ordering domain this host is the anchor of.
+    pub fn set_home(&mut self, home: OrderingDomain) {
+        self.home = home;
+    }
+
+    pub fn home(&self) -> OrderingDomain {
+        self.home
+    }
+
+    /// The number of accepted journal entries on a domain other than a party's own log
+    /// (`spineTouches`).
+    pub fn spine_touches(&self) -> usize {
+        self.log.iter().filter(|e| matches!(e, LogEntry::Accepted(r) if r.domain != OrderingDomain::LocalPeer)).count()
+    }
+
+    pub fn is_held(&self, bushel_id: BushelId, instance_id: InstanceId) -> bool {
+        self.holds.contains_key(&(bushel_id, instance_id))
+    }
+
+    /// Anchor era at which a held escrow's off-spine session began (the frozen clock used for
+    /// grant/discharge expiry during [`Self::exit_contested`]).
+    pub fn hold_era(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
+        self.holds.get(&(bushel_id, instance_id)).map(|s| s.held_at_era)
+    }
+
+    /// Anchor era at which a contested exit was first initiated on a held escrow, if any.
+    pub fn contest_initiated_era(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
+        self.holds.get(&(bushel_id, instance_id)).and_then(|s| s.contest_initiated_era)
+    }
+
+    /// Explicitly record contest initiation on a held escrow (idempotent: once recorded, later
+    /// calls keep the earlier initiation era). Returns the frozen expiry-evaluation era.
+    pub fn initiate_contested_exit(&mut self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
+        let now_era = self.anchor.root_era;
+        let session = self.holds.get_mut(&(bushel_id, instance_id))?;
+        let init_era = *session.contest_initiated_era.get_or_insert(now_era);
+        Some(session.held_at_era.min(init_era).min(now_era))
+    }
+
+    fn frozen(&self, bushel_id: BushelId) -> bool {
+        self.anchors.get(&bushel_id).is_some_and(|a| a.frozen_to.is_some())
+    }
+
+    fn refused(&mut self, bushel_id: BushelId, instance_id: InstanceId, commit: Digest50, caller: PrincipalId, reason: Refusal) -> Submitted {
+        let era = self.anchor.root_era;
+        self.append(LogEntry::Refused(RefusalReceipt { bushel_id, instance_id, commit, caller, era, reason }))
+    }
+
+    /// Self-bound [`tab_step_on`], checked against the compiled circuit when one is attached.
+    fn checked_tab_step_on(&self, self_target: Target, ctx: &AuthCtx, ts: &TabState, op: &TabOp) -> Result<StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal>, HostError> {
+        let outcome = tab_step_on(self_target, ctx, ts, op);
+        if let Some(circuit) = &self.tab_circuit {
+            let (rv, cells) = circuit.run(&op.args(ctx), &tab_image_cells(ts, &[]))?;
+            let (want_rv, want_cells) = match &outcome {
+                StepOutcome::Accepted((s2, ds)) => (1, tab_image_cells(s2, ds)),
+                StepOutcome::Refused(_) => (0, tab_image_cells(ts, &[])),
+            };
+            if rv != want_rv {
+                return Err(HostError::CircuitDisagrees { what: "accept word" });
+            }
+            if cells != want_cells {
+                return Err(HostError::CircuitDisagrees { what: "cells" });
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// What an off-spine step of `call` would do on this host, without doing it: the new state,
+    /// its sequence number and the receipt, or the commitment and reason of a refusal. The call
+    /// is verified against the parties' own log, so no anchor root is consulted.
+    #[allow(clippy::type_complexity)]
+    fn offspine_check(&self, call: &SignedCall<A::Folded>) -> Result<Result<(TabState, u64, AcceptedReceipt), (Digest50, Refusal)>, HostError> {
+        let (b, i) = (call.bushel_id, call.instance_id);
+        let (seq, commit) = self.target(call);
+        let HostOp::Tab(op) = &call.op else {
+            return Err(HostError::WrongOp);
+        };
+        let ctx = match self.authenticate(call, seq, &OrderingDomain::LocalPeer) {
+            Ok((ctx, _)) => ctx,
+            Err(f) => return Ok(Err((commit, Refusal::Auth(f)))),
+        };
+        let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
+            return Ok(Err((commit, Refusal::Auth(AuthFailure::UnknownTarget))));
+        };
+        if self.frozen(b) {
+            return Ok(Err((commit, Refusal::Migration(MigrationRefusal::Frozen))));
+        }
+        if !self.holds.contains_key(&(b, i)) {
+            return Ok(Err((commit, Refusal::OffSpine(OffSpineRefusal::NotHeld))));
+        }
+        if tab_needs_anchor(&ctx, &ts, op) {
+            return Ok(Err((commit, Refusal::OffSpine(OffSpineRefusal::NeedsAnchor))));
+        }
+        match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
+            StepOutcome::Refused(r) => Ok(Err((commit, Refusal::Tab(r)))),
+            StepOutcome::Accepted((s2, deltas)) => {
+                let receipt = AcceptedReceipt {
+                    bushel_id: b,
+                    instance_id: i,
+                    nullifier: commit,
+                    next_commit: tab_commit(b, i, seq + 1, &s2),
+                    deltas,
+                    domain: OrderingDomain::LocalPeer,
+                    stale_lag_eras: None,
+                };
+                Ok(Ok((s2, seq + 1, receipt)))
+            }
+        }
+    }
+
+    /// Apply a checked off-spine step: the state, consumed discharges, the session's fold, and the journal.
+    fn offspine_commit(
+        &mut self,
+        state: TabState,
+        seq: u64,
+        receipt: AcceptedReceipt,
+        discharges: &[SignedDischarge],
+        fill: Option<&MembraneFillStatement>,
+    ) -> Submitted {
+        let key = (receipt.bushel_id, receipt.instance_id);
+        self.tabs.insert(key, (state, seq));
+        for d in discharges {
+            self.consumed_discharges.insert(d.token.key());
+        }
+        let entry = LogEntry::Accepted(receipt);
+        if let Some(session) = self.holds.get_mut(&key) {
+            session.chain = digest50(b"bushel.offspine.chain", &[&session.chain, &entry.digest()]);
+            if let Some(stmt) = fill {
+                session.chain = digest50(b"bushel.offspine.fill", &[&session.chain, &stmt.to_bytes()]);
+            }
+            if let LogEntry::Accepted(r) = &entry {
+                session.deltas.extend_from_slice(&r.deltas);
+            }
+            session.turns += 1;
+        }
+        self.append(entry)
+    }
+
+    /// Check a fill of the membrane the session has pinned.
+    fn check_fill(&self, key: (BushelId, InstanceId), stmt: &MembraneFillStatement, proof: &MembraneFillProof) -> Result<(), HostError> {
+        let Some(pinned) = self.holds.get(&key).and_then(|s| s.membrane.as_ref()) else {
+            return Err(HostError::PeerDisagrees { what: "no membrane is pinned" });
+        };
+        if stmt.c_membrane != pinned.c_membrane {
+            return Err(HostError::PeerDisagrees { what: "membrane commitment" });
+        }
+        verify_membrane_fill(&pinned.vk, stmt, pinned.profile, proof).map_err(|_| HostError::PeerDisagrees { what: "membrane fill proof" })
+    }
+
+    /// Pin the residual membrane the turns of a held session may fill: its circuit and the
+    /// commitment of the owner's hidden state. Returns whether the escrow is held.
+    pub fn pin_membrane(&mut self, bushel_id: BushelId, instance_id: InstanceId, vk: ResidualCircuitVk, c_membrane: Digest50, profile: BinZkProfile) -> bool {
+        match self.holds.get_mut(&(bushel_id, instance_id)) {
+            Some(session) => {
+                session.membrane = Some(PinnedMembrane { vk, c_membrane, profile });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Prove the step `call` is about to take through the compiled circuit. Call it before
+    /// [`Self::offspine_propose`] and put the result in the turn.
+    pub fn offspine_prove_step(&self, call: &SignedCall<A::Folded>, profile: BinZkProfile, seed: [u8; 32]) -> Result<(BinZkProfile, WordBundleStatement, WordBundleZkProof), HostError> {
+        let (seq, _) = self.target(call);
+        let (HostOp::Tab(op), Some(circuit), Some((ts, _))) = (&call.op, &self.tab_circuit, self.tabs.get(&(call.bushel_id, call.instance_id))) else {
+            return Err(HostError::WrongOp);
+        };
+        let (ctx, _) = self.authenticate(call, seq, &OrderingDomain::LocalPeer).map_err(|_| HostError::WrongOp)?;
+        let (_, _, stmt, proof) = circuit.prove_step_zk(&op.args(&ctx), &tab_image_cells(ts, &[]), profile, seed)?;
+        Ok((profile, stmt, proof))
+    }
+
+    /// Take one step of a held escrow on this host, touching no anchor. One journal entry is
+    /// appended. An accepted step also returns the [`PeerTurn`] to hand the other party.
+    #[allow(clippy::type_complexity)]
+    pub fn offspine_propose(
+        &mut self,
+        call: &SignedCall<A::Folded>,
+        membrane: Option<(MembraneFillStatement, MembraneFillProof)>,
+    ) -> Result<(Submitted, Option<PeerTurn<A::Folded>>), HostError>
+    where
+        A::Folded: Clone,
+    {
+        let key = (call.bushel_id, call.instance_id);
+        match self.offspine_check(call)? {
+            Err((commit, reason)) => Ok((self.refused(key.0, key.1, commit, call.caller, reason), None)),
+            Ok((state, seq, receipt)) => {
+                if let Some((stmt, proof)) = &membrane {
+                    self.check_fill(key, stmt, proof)?;
+                }
+                let submitted = self.offspine_commit(
+                    state,
+                    seq,
+                    receipt.clone(),
+                    &call.evidence.discharges,
+                    membrane.as_ref().map(|m| &m.0),
+                );
+                Ok((submitted, Some(PeerTurn { call: call.clone(), receipt, step_proof: None, membrane })))
+            }
+        }
+    }
+
+    /// Apply a turn the other party made. The call is authenticated and stepped on this host's
+    /// own copy, and the receipt must be the one the turn carries; a step proof and a membrane
+    /// fill, when present, must verify. If anything differs nothing changes and nothing is
+    /// journaled.
+    pub fn offspine_accept(&mut self, turn: &PeerTurn<A::Folded>) -> Result<Submitted, HostError> {
+        let key = (turn.call.bushel_id, turn.call.instance_id);
+        let Ok((state, seq, receipt)) = self.offspine_check(&turn.call)? else {
+            return Err(HostError::PeerDisagrees { what: "the step is refused here" });
+        };
+        if receipt != turn.receipt {
+            return Err(HostError::PeerDisagrees { what: "receipt" });
+        }
+        if let Some((profile, stmt, proof)) = &turn.step_proof {
+            let (HostOp::Tab(op), Some(circuit), Some((ts, _))) = (&turn.call.op, &self.tab_circuit, self.tabs.get(&key)) else {
+                return Err(HostError::PeerDisagrees { what: "a step proof needs the circuit" });
+            };
+            let (ctx, _) = self
+                .authenticate(&turn.call, seq - 1, &OrderingDomain::LocalPeer)
+                .map_err(|_| HostError::PeerDisagrees { what: "call authority" })?;
+            circuit
+                .verify_step_zk(&op.args(&ctx), &tab_image_cells(ts, &[]), 1, &tab_image_cells(&state, &receipt.deltas), stmt, *profile, proof)
+                .map_err(|_| HostError::PeerDisagrees { what: "step proof" })?;
+        }
+        if let Some((stmt, proof)) = &turn.membrane {
+            self.check_fill(key, stmt, proof)?;
+        }
+        Ok(self.offspine_commit(
+            state,
+            seq,
+            receipt,
+            &turn.call.evidence.discharges,
+            turn.membrane.as_ref().map(|m| &m.0),
+        ))
+    }
+
+    /// Verify and journal an asynchronously assembled 2-party [`crate::co_receipt::AssembledCoReceipt`]
+    /// (`PanZk.Bushel.CoReceipt`): checks mortal expiry against the host's verified anchor era,
+    /// verifies the two-prover `BlindedPortZk` composition + `1st Futamura` residual membrane fill +
+    /// exact `MixedJoint` delta cancellation (`Σδ = 0`), atomically applies and journals any bound
+    /// [`crate::co_receipt::CapHandoff`] delegation into Party B's slot, and appends an
+    /// [`AcceptedReceipt`] to the hash-chained journal.
+    pub fn accept_co_receipt(
+        &mut self,
+        assembled: &crate::co_receipt::AssembledCoReceipt,
+    ) -> Result<Submitted, HostError> {
+        let co = &assembled.co_receipt;
+        let fill = &assembled.fill;
+        if let Some(exp) = co.expiry_era {
+            if self.anchor.root_era > exp {
+                return Err(HostError::PeerDisagrees { what: "co-receipt expired" });
+            }
+        }
+        if self.frozen(co.bushel_id) {
+            return Err(HostError::PeerDisagrees { what: "bushel frozen" });
+        }
+        let leg_a_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &co.leg_a_vk)?;
+        let leg_b_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &fill.leg_b_vk)?;
+        crate::co_receipt::verify_co_receipt_pair_with_circuits(co, fill, leg_a_circuit, leg_b_circuit)
+            .map_err(|_| HostError::PeerDisagrees { what: "co-receipt proof or balance" })?;
+
+        // Pre-validate optional CapHandoff before mutating any state or journal (all-or-nothing atomicity).
+        if let Some(handoff) = &co.cap_handoff {
+            if handoff.child.holder != fill.owner_b {
+                return Err(HostError::PeerDisagrees { what: "cap handoff recipient mismatch" });
+            }
+            let turn = handoff.as_cap_turn();
+            if !self.auth.verify(co.owner_a, &cap_turn_message(co.owner_a, handoff.cap_turn_seq, &turn), &handoff.cap_turn_tag) {
+                return Err(HostError::PeerDisagrees { what: "cap handoff turn tag" });
+            }
+            if self.cap_turn_seq(co.owner_a) != handoff.cap_turn_seq {
+                return Err(HostError::PeerDisagrees { what: "cap handoff sequence" });
+            }
+            self.caps
+                .check_delegate_slot(co.owner_a, handoff.cap_slot, handoff.via_slot, &handoff.child, handoff.dst_slot)
+                .map_err(|_| HostError::PeerDisagrees { what: "cap handoff delegation refused" })?;
+        }
+
+        // Atomically apply & journal the capability slot introduction alongside the payment receipt.
+        if let Some(handoff) = &co.cap_handoff {
+            let turn = handoff.as_cap_turn();
+            self.cap_turn_logged(co.owner_a, handoff.cap_turn_seq, &turn, &handoff.cap_turn_tag)
+                .map_err(|_| HostError::PeerDisagrees { what: "cap handoff apply failed" })?;
+        }
+
+        let mut combined = Vec::with_capacity(co.delta_a.len() + fill.delta_b.len());
+        combined.extend_from_slice(&co.delta_a);
+        combined.extend_from_slice(&fill.delta_b);
+        let receipt = AcceptedReceipt {
+            bushel_id: co.bushel_id,
+            instance_id: co.instance_id,
+            nullifier: co.pre_commit_a,
+            next_commit: co.post_commit_a,
+            deltas: net_deltas(&combined),
+            domain: self.home,
+            stale_lag_eras: None,
+        };
+        Ok(self.append(LogEntry::Accepted(receipt)))
+    }
+
+    /// The settlement of the session this host has seen on a held escrow.
+    pub fn fold_settlement(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<Settlement> {
+        let session = self.holds.get(&(bushel_id, instance_id))?;
+        let (state, seq) = self.tabs.get(&(bushel_id, instance_id))?;
+        Some(Settlement {
+            bushel_id,
+            instance_id,
+            nullifier: session.base_commit,
+            next_commit: tab_commit(bushel_id, instance_id, *seq, state),
+            base_seq: session.base_seq,
+            turns: session.turns,
+            final_state: *state,
+            deltas: net_deltas(&session.deltas),
+            chain: session.chain,
+        })
+    }
+
+    /// Apply a settlement both parties signed, and release the hold. One journal entry is
+    /// appended, accepted or refused; the caller of a refusal is the first signer.
+    ///
+    /// On a host still at the commitment the session started from (the anchor), the final state
+    /// is installed after checking that it is the state the settlement commits to and that it
+    /// keeps the escrow's invariant: the fixed fields are unchanged, the escrow is open, the
+    /// expiry and the amount settled did not move back, the amount settled is within the budget,
+    /// and the deltas pay out exactly the difference. The signatures are the authority for the
+    /// steps in between; the invariant is checked whoever signed. On a host that took the steps
+    /// itself, the settlement only releases the hold.
+    pub fn settle_offspine(&mut self, s: &Settlement, cosigs: &[(PrincipalId, Vec<u8>)]) -> Submitted {
+        let (b, i) = (s.bushel_id, s.instance_id);
+        let commit = self.target_commit(b, i);
+        let caller = cosigs.first().map_or(0, |c| c.0);
+        let Some((ts, seq)) = self.tabs.get(&(b, i)).copied() else {
+            return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget));
+        };
+        if self.frozen(b) {
+            return self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen));
+        }
+        let Some(base_commit) = self.holds.get(&(b, i)).map(|session| session.base_commit) else {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld));
+        };
+        let message = s.message();
+        let unanimous = [ts.payer, ts.payee].iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.auth.verify(*p, &message, tag)));
+        if !unanimous {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
+        }
+        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
+            Freshness::Fresh => None,
+            Freshness::Stale { lag_eras } => Some(lag_eras),
+            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+        };
+        let f = &s.final_state;
+        let installs = commit == s.nullifier;
+        let ok = if installs {
+            let paid = f.settled.wrapping_sub(ts.settled);
+            let want = if paid == 0 { Vec::new() } else { vec![AssetDelta { asset: ts.asset, delta: 0u64.wrapping_sub(paid) }] };
+            s.base_seq == seq
+                && seq.checked_add(s.turns).is_some_and(|end| tab_commit(b, i, end, f) == s.next_commit)
+                && (f.asset, f.budget, f.grace, f.payer, f.payee) == (ts.asset, ts.budget, ts.grace, ts.payer, ts.payee)
+                && ts.closed == 0
+                && f.closed == 0
+                && ts.expiry <= f.expiry
+                && ts.settled <= f.settled
+                && f.settled <= f.budget
+                && s.deltas == want
+        } else {
+            commit == s.next_commit && base_commit == s.nullifier && *f == ts
+        };
+        if !ok {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
+        }
+        if installs {
+            self.tabs.insert((b, i), (*f, seq + s.turns));
+        }
+        self.holds.remove(&(b, i));
+        self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: b,
+            instance_id: i,
+            nullifier: s.nullifier,
+            next_commit: s.next_commit,
+            deltas: s.deltas.clone(),
+            domain,
+            stale_lag_eras: stale,
+        }))
+    }
+
+    /// Leave a session without the other party: show the anchor the signed calls of the chain,
+    /// in order, from its current sequence number. Each is authenticated and stepped here, and
+    /// each must be a step that needs no anchor. All of them are applied as one journal entry,
+    /// or none is. The hold stays, rebased on the new state, so a longer chain is shown by
+    /// showing the rest.
+    pub fn exit_contested(&mut self, calls: &[SignedCall<A::Folded>]) -> Result<Submitted, HostError> {
+        let Some(first) = calls.first() else {
+            return Err(HostError::WrongOp);
+        };
+        let (b, i) = (first.bushel_id, first.instance_id);
+        if calls.iter().any(|c| (c.bushel_id, c.instance_id) != (b, i) || !matches!(c.op, HostOp::Tab(_))) {
+            return Err(HostError::WrongOp);
+        }
+        let commit = self.target_commit(b, i);
+        let caller = first.caller;
+        let Some((ts0, seq0)) = self.tabs.get(&(b, i)).copied() else {
+            return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget)));
+        };
+        if self.frozen(b) {
+            return Ok(self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen)));
+        }
+        let Some(session_snapshot) = self.holds.get(&(b, i)) else {
+            return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld)));
+        };
+        // Contested-exit clock freeze (`PanZk.Bushel.contestedExit_clockFreeze_griefRepellent`):
+        // evaluate grant/companion/discharge expiry against the frozen hold/contest initiation era
+        // rather than finalization era so a silent counterparty cannot stall past `expiry_era` to
+        // brick an honest exit. Grants already expired before `held_at_era` are still refused.
+        let freeze_era = session_snapshot
+            .contest_initiated_era
+            .map_or(session_snapshot.held_at_era, |c| session_snapshot.held_at_era.min(c))
+            .min(self.anchor.root_era);
+        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let (mut ts, mut seq, mut deltas, mut stale) = (ts0, seq0, Vec::new(), None);
+        let mut pending_discharges = BTreeSet::new();
+        for call in calls {
+            let ctx = match self.authenticate_at_era(call, seq, &domain, freeze_era) {
+                Ok((ctx, lag)) => {
+                    stale = lag;
+                    ctx
+                }
+                Err(f) => return Ok(self.refused(b, i, commit, caller, Refusal::Auth(f))),
+            };
+            for d in &ctx.discharges {
+                if !pending_discharges.insert(d.key()) {
+                    return Ok(self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::DischargeReplayed)));
+                }
+            }
+            let HostOp::Tab(op) = &call.op else {
+                return Err(HostError::WrongOp);
+            };
+            if tab_needs_anchor(&ctx, &ts, op) {
+                return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NeedsAnchor)));
+            }
+            match self.checked_tab_step_on((b, i), &ctx, &ts, op)? {
+                StepOutcome::Refused(r) => return Ok(self.refused(b, i, commit, caller, Refusal::Tab(r))),
+                StepOutcome::Accepted((s2, ds)) => {
+                    ts = s2;
+                    seq += 1;
+                    deltas.extend(ds);
+                }
+            }
+        }
+        let next_commit = state_commit(b, i, seq, &self.tab_commit_bytes(b, i, &ts));
+        self.tabs.insert((b, i), (ts, seq));
+        self.consumed_discharges.extend(pending_discharges);
+        if let Some(session) = self.holds.get_mut(&(b, i)) {
+            let membrane = session.membrane.take();
+            let held_at_era = session.held_at_era;
+            let contest_initiated_era = session.contest_initiated_era.or(Some(self.anchor.root_era));
+            *session = OffSpineSession::at(seq, next_commit, held_at_era);
+            session.contest_initiated_era = contest_initiated_era;
+            session.membrane = membrane;
+        }
+        Ok(self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: b,
+            instance_id: i,
+            nullifier: commit,
+            next_commit,
+            deltas: net_deltas(&deltas),
+            domain,
+            stale_lag_eras: stale,
+        })))
+    }
+
+    /// The migration epoch this host last saw of a bushel.
+    pub fn anchor_epoch(&self, bushel_id: BushelId) -> u64 {
+        self.anchors.get(&bushel_id).map_or(0, |a| a.epoch)
+    }
+
+    /// Whether this host has released the bushel.
+    pub fn is_frozen(&self, bushel_id: BushelId) -> bool {
+        self.frozen(bushel_id)
+    }
+
+    fn snapshot(&self, bushel_id: BushelId) -> Option<BushelSnapshot> {
+        let (class, class_seq) = self.classes.get(&bushel_id)?;
+        let tabs = self
+            .tabs
+            .range((bushel_id, 0)..=(bushel_id, u64::MAX))
+            .map(|(&(_, instance_id), &(state, seq))| (instance_id, state, seq, self.holds.contains_key(&(bushel_id, instance_id))))
+            .collect();
+        Some(BushelSnapshot { class: class.clone(), class_seq: *class_seq, tabs })
+    }
+
+    /// The finality receipt of a bushel this host has frozen (`AnchorWorld.finality`); `None`
+    /// while the bushel is live here.
+    pub fn finality_receipt(&self, bushel_id: BushelId) -> Option<FinalityReceipt> {
+        let slot = self.anchors.get(&bushel_id)?;
+        let target = slot.frozen_to?;
+        let snapshot = self.snapshot(bushel_id)?;
+        Some(FinalityReceipt { bushel_id, source: snapshot.class.anchor_domain, target, commit: snapshot.commit(bushel_id), epoch: slot.epoch })
+    }
+
+    /// The state of a bushel this host has frozen, to carry to the target with the receipt.
+    pub fn frozen_snapshot(&self, bushel_id: BushelId) -> Option<BushelSnapshot> {
+        if self.frozen(bushel_id) { self.snapshot(bushel_id) } else { None }
+    }
+
+    /// Phase two of a migration (`migStep` of `activateOnTarget`): start ordering a bushel a
+    /// source has frozen for this host. The receipt must name this host's home, the source must
+    /// have issued it, this host must not have seen its epoch, and the snapshot must be the one
+    /// it commits to. One journal entry is appended, accepted or refused; the caller of a
+    /// refusal is the snapshot's controller.
+    pub fn activate_on_target<O: FinalityOracle>(&mut self, receipt: &FinalityReceipt, snapshot: &BushelSnapshot, source: &O) -> Submitted {
+        let b = receipt.bushel_id;
+        let commit = self.target_commit(META_BUSHEL_ID, b);
+        let reason = if b == META_BUSHEL_ID || receipt.target != self.home {
+            Some(MigrationRefusal::WrongTarget)
+        } else if !source.finalized(receipt) {
+            Some(MigrationRefusal::NoFinality)
+        } else if self.anchor_epoch(b) > receipt.epoch {
+            Some(MigrationRefusal::StaleEpoch)
+        } else if snapshot.commit(b) != receipt.commit || snapshot.class.anchor_domain != receipt.source {
+            Some(MigrationRefusal::SnapshotMismatch)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return self.refused(META_BUSHEL_ID, b, commit, snapshot.class.controller, Refusal::Migration(reason));
+        }
+        let class = MetaState { anchor_domain: receipt.target, ..snapshot.class.clone() };
+        let seq = snapshot.class_seq + 1;
+        let next_commit = state_commit(META_BUSHEL_ID, b, seq, &class.bytes());
+        let old: Vec<(BushelId, InstanceId)> = self.tabs.range((b, 0)..=(b, u64::MAX)).map(|(key, _)| *key).collect();
+        for key in old {
+            self.tabs.remove(&key);
+            self.holds.remove(&key);
+        }
+        for &(instance_id, state, tab_seq, held) in &snapshot.tabs {
+            self.tabs.insert((b, instance_id), (state, tab_seq));
+            if held {
+                self.holds.insert(
+                    (b, instance_id),
+                    OffSpineSession::at(tab_seq, tab_commit(b, instance_id, tab_seq, &state), self.anchor.root_era),
+                );
+            }
+        }
+        self.classes.insert(b, (class, seq));
+        self.anchors.insert(b, AnchorSlot { epoch: receipt.epoch + 1, frozen_to: None });
+        self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: META_BUSHEL_ID,
+            instance_id: b,
+            nullifier: receipt.commit,
+            next_commit,
+            deltas: Vec::new(),
+            domain: receipt.target,
+            stale_lag_eras: None,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sparse objects: a compiled operation over a few cells of a tree of `2 ^ depth`
+// ---------------------------------------------------------------------------------------------
+
+/// The deepest cell tree a [`SparseMerkleObject`] commits.
+pub const SPARSE_MAX_DEPTH: u32 = 40;
+
+/// The cells `writtenCells tabSg tabProg` lists (`tab_written_cells`): `expiry`, `settled`,
+/// `closed` and the two delta cells.
+pub const TAB_WRITTEN_CELLS: [usize; 5] = [3, 4, 5, 8, 9];
+
+/// `PanZk.Bushel.tabCellMap16`: where the ten cells of the escrow operation sit in an object
+/// of `2 ^ 16` cells.
+pub const TAB_CELL_MAP_16: [u64; TAB_NCELLS] = [5, 1000, 4097, 9000, 12345, 20000, 32768, 40000, 50001, 65535];
+
+/// `PanZk.Bushel.tabCellMap20`: the same in an object of `2 ^ 20` cells.
+pub const TAB_CELL_MAP_20: [u64; TAB_NCELLS] = [7, 65536, 100003, 262144, 300000, 524287, 524288, 700001, 999999, 1048575];
+
+/// The leaf hash of a cell (`leaf` of `PanZk.Bushel.mroot`).
+fn cell_leaf(value: u64) -> Digest50 {
+    digest50(b"bushel.cell.leaf", &[&value.to_le_bytes()])
+}
+
+/// The node hash of two subtree roots (`node` of `PanZk.Bushel.mroot`).
+fn cell_node(left: &Digest50, right: &Digest50) -> Digest50 {
+    digest50(b"bushel.cell.node", &[left, right])
+}
+
+/// `PanZk.Bushel.mfold`: the root a cell, its word and a path determine. The path lists the
+/// sibling roots from the top down. `None` when the path has the wrong length or the cell is
+/// not one of the tree's.
+pub fn sparse_fold(depth: u32, index: u64, value: u64, path: &[Digest50]) -> Option<Digest50> {
+    if depth > SPARSE_MAX_DEPTH || path.len() != depth as usize || index >> depth != 0 {
+        return None;
+    }
+    let mut h = cell_leaf(value);
+    for (height, sibling) in path.iter().rev().enumerate() {
+        h = if (index >> height) & 1 == 0 { cell_node(&h, sibling) } else { cell_node(sibling, &h) };
+    }
+    Some(h)
+}
+
+/// One cell opened against a root: its word and its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseOpening {
+    pub value: u64,
+    pub path: Vec<Digest50>,
+}
+
+/// One entry of a partial update (`updateFields`): `old` opens at `index` against the running
+/// root, which then advances to the root `new` and the same path determine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseUpdate {
+    pub index: u64,
+    pub old: u64,
+    pub new: u64,
+    pub path: Vec<Digest50>,
+}
+
+/// What the holder of an object hands a verifier for one turn: an opening for each cell the
+/// operation touches, in the order of the cell map, and an update for each cell it writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseTurn {
+    pub openings: Vec<SparseOpening>,
+    pub updates: Vec<SparseUpdate>,
+}
+
+/// Why a verifier did not advance the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseRefusal {
+    /// The cell map is not `ncells` distinct cells of the tree.
+    BadCellMap,
+    /// The opening of this slot of the operation does not verify against the root.
+    BadOpening { slot: usize },
+    /// The operation refused the call on the opened cells. The root stays.
+    StepRefused,
+    /// The updates are not exactly the cells the operation writes, with the words it left.
+    WrongUpdates,
+    /// This update does not open its old word against the running root.
+    BadUpdate { entry: usize },
+    /// The folded updates produced a root distinct from `SparseZkTurn::post_root`.
+    PostRootMismatch,
+    /// The hiding `WPRG` ZK proof, revealed arguments, or profile failed verification.
+    BadZkProof,
+}
+
+/// A compiled operation over `ncells` cells (`compileBushelProg`).
+pub trait CellCircuit {
+    fn ncells(&self) -> usize;
+    /// `writtenCells`, ascending.
+    fn written_cells(&self) -> &[usize];
+    /// The accept word and the output cells of the circuit on a call.
+    fn run_cells(&self, args: &[u64], cells: &[u64]) -> Result<(u64, Vec<u64>), HostError>;
+}
+
+/// A compiled operation supporting hiding `ZkSlab` `WPRG` proofs over sparse cell openings,
+/// keeping unrevealed arguments, `tmp` registers, and interior wires hidden from the verifier.
+pub trait ZkCellCircuit: CellCircuit {
+    /// Number of operation argument words.
+    fn nargs(&self) -> usize;
+
+    /// Canonical public asset deltas emitted from the `written_cells` output words.
+    fn extract_deltas(&self, _written_cells_out: &[u64]) -> Vec<AssetDelta> {
+        Vec::new()
+    }
+
+    /// Generate a hiding `WordBundleZkProof` bound to `context` over `(args, cells_in)`, exposing
+    /// only the arguments selected by `revealed_arg_mask`, the opened input cells, the written
+    /// output cells, and the accept/control ports.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_sparse_cells_zk(
+        &self,
+        args: &[u64],
+        revealed_arg_mask: u64,
+        cells_in: &[u64],
+        context: &[u8],
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(u64, Vec<u64>, WordBundleZkProof), HostError>;
+
+    /// Verify a hiding `WordBundleZkProof` bound to `context` without ever running the circuit
+    /// in the clear or seeing unrevealed arguments or interior witness wires.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sparse_cells_zk(
+        &self,
+        revealed_args: &[u64],
+        revealed_arg_mask: u64,
+        cells_in: &[u64],
+        written_cells_out: &[u64],
+        expected_rv: u64,
+        context: &[u8],
+        profile: BinZkProfile,
+        proof: &WordBundleZkProof,
+    ) -> Result<(), HostError>;
+}
+
+impl CellCircuit for TabCircuit {
+    fn ncells(&self) -> usize {
+        TAB_NCELLS
+    }
+
+    fn written_cells(&self) -> &[usize] {
+        &TAB_WRITTEN_CELLS
+    }
+
+    fn run_cells(&self, args: &[u64], cells: &[u64]) -> Result<(u64, Vec<u64>), HostError> {
+        let args: &[u64; TAB_NARGS] = args.try_into().map_err(|_| HostError::Circuit("argument count".into()))?;
+        let cells: &[u64; TAB_NCELLS] = cells.try_into().map_err(|_| HostError::Circuit("cell count".into()))?;
+        let (rv, out) = self.run(args, cells)?;
+        Ok((rv, out.to_vec()))
+    }
+}
+
+impl ZkCellCircuit for TabCircuit {
+    fn nargs(&self) -> usize {
+        TAB_NARGS
+    }
+
+    fn extract_deltas(&self, written_cells_out: &[u64]) -> Vec<AssetDelta> {
+        // `TAB_WRITTEN_CELLS = [3, 4, 5, 8, 9]` -> indices 3 and 4 are `dAsset` and `dDelta`.
+        if written_cells_out.len() == TAB_WRITTEN_CELLS.len() && (written_cells_out[3] != 0 || written_cells_out[4] != 0) {
+            vec![AssetDelta { asset: written_cells_out[3], delta: written_cells_out[4] }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn prove_sparse_cells_zk(
+        &self,
+        args: &[u64],
+        revealed_arg_mask: u64,
+        cells_in: &[u64],
+        context: &[u8],
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<(u64, Vec<u64>, WordBundleZkProof), HostError> {
+        let args: &[u64; TAB_NARGS] = args.try_into().map_err(|_| HostError::Circuit("argument count".into()))?;
+        let cells_in: &[u64; TAB_NCELLS] = cells_in.try_into().map_err(|_| HostError::Circuit("cell count".into()))?;
+        let sparse_bundle = self.sparse_word_bundle(revealed_arg_mask)?;
+        let mut pub_inputs = Vec::with_capacity(TAB_NARGS + TAB_NCELLS + 6);
+        let mut sec_inputs = Vec::with_capacity(self.nvars);
+        for (i, &val) in args.iter().enumerate() {
+            if (revealed_arg_mask >> i) & 1 == 1 {
+                pub_inputs.push(val);
+            } else {
+                sec_inputs.push(val);
+            }
+        }
+        // `tmp` scratchpad slots initialized to 0 in private inputs.
+        sec_inputs.resize(sec_inputs.len() + (self.nvars - TAB_NARGS), 0);
+        pub_inputs.extend_from_slice(cells_in);
+        pub_inputs.extend_from_slice(&[TAB_FUEL, 1, 0, 0, 0, 0]);
+
+        let (wit, pub_outputs) = sparse_bundle
+            .evaluate(&pub_inputs, &sec_inputs)
+            .map_err(|e| HostError::Circuit(format!("sparse eval: {e:?}")))?;
+        let wlen = TAB_WRITTEN_CELLS.len();
+        if pub_outputs.len() != wlen + 3 || pub_outputs[wlen] != 0 || pub_outputs[wlen + 1] != 1 {
+            return Err(HostError::CircuitDisagrees { what: "clock or ok flag" });
+        }
+        let rv = pub_outputs[wlen + 2];
+        let written_out = pub_outputs[..wlen].to_vec();
+        let stmt = WordBundleStatement { pub_inputs, pub_outputs };
+        let proof = prove_word_bundle_zk_with_context(&sparse_bundle, &stmt, &wit, context, profile, seed)
+            .map_err(|e| HostError::Circuit(format!("sparse zk prove: {e:?}")))?;
+        Ok((rv, written_out, proof))
+    }
+
+    fn verify_sparse_cells_zk(
+        &self,
+        revealed_args: &[u64],
+        revealed_arg_mask: u64,
+        cells_in: &[u64],
+        written_cells_out: &[u64],
+        expected_rv: u64,
+        context: &[u8],
+        profile: BinZkProfile,
+        proof: &WordBundleZkProof,
+    ) -> Result<(), HostError> {
+        let cells_in: &[u64; TAB_NCELLS] = cells_in.try_into().map_err(|_| HostError::Circuit("cell count".into()))?;
+        if (revealed_arg_mask >> TAB_NARGS) != 0
+            || revealed_args.len() != revealed_arg_mask.count_ones() as usize
+            || written_cells_out.len() != TAB_WRITTEN_CELLS.len()
+        {
+            return Err(HostError::Circuit("sparse zk statement shape mismatch".into()));
+        }
+        let sparse_bundle = self.sparse_word_bundle(revealed_arg_mask)?;
+        let mut pub_inputs = Vec::with_capacity(revealed_args.len() + TAB_NCELLS + 6);
+        pub_inputs.extend_from_slice(revealed_args);
+        pub_inputs.extend_from_slice(cells_in);
+        pub_inputs.extend_from_slice(&[TAB_FUEL, 1, 0, 0, 0, 0]);
+
+        let mut pub_outputs = Vec::with_capacity(TAB_WRITTEN_CELLS.len() + 3);
+        pub_outputs.extend_from_slice(written_cells_out);
+        pub_outputs.extend_from_slice(&[0, 1, expected_rv]);
+
+        let stmt = WordBundleStatement { pub_inputs, pub_outputs };
+        verify_word_bundle_zk_with_context(&sparse_bundle, &stmt, context, profile, proof)
+            .map_err(|e| HostError::Circuit(format!("sparse zk verify: {e:?}")))
+    }
+}
+
+/// Canonical transcript binding bytes for a ZK-verified sparse Merkle turn: commits to `depth`,
+/// `cell_map`, `pre_root`, `post_root`, public `deltas`, and `revealed_arg_mask` before round-0
+/// challenges so proofs cannot be transplanted across objects, depths, or delta statements.
+pub fn sparse_zk_context(
+    depth: u32,
+    cell_map: &[u64],
+    pre_root: &Digest50,
+    post_root: &Digest50,
+    deltas: &[AssetDelta],
+    revealed_arg_mask: u64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"bushel.sparse.zk.v1");
+    out.extend_from_slice(&depth.to_le_bytes());
+    out.extend_from_slice(&(cell_map.len() as u64).to_le_bytes());
+    out.extend_from_slice(&words_bytes(cell_map));
+    out.extend_from_slice(pre_root);
+    out.extend_from_slice(post_root);
+    out.extend_from_slice(&deltas_bytes(deltas));
+    out.extend_from_slice(&revealed_arg_mask.to_le_bytes());
+    out
+}
+
+/// A ZK-verified sparse Merkle turn (`PanZk.Bushel.sparseVerifyZk` + `SparseZkWitness`):
+/// opens the touched cells against `pre_root`, provides updates for `written_cells` advancing to
+/// `post_root`, exposes only `revealed_args` selected by `revealed_arg_mask` (keeping unrevealed
+/// arguments, `tmp` registers, and interior circuit wires private), and carries a hiding `ZkSlab`
+/// [`WordBundleZkProof`] over the compiled `WPRG` [`WordSystem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseZkTurn {
+    pub openings: Vec<SparseOpening>,
+    pub updates: Vec<SparseUpdate>,
+    pub post_root: Digest50,
+    pub revealed_arg_mask: u64,
+    pub revealed_args: Vec<u64>,
+    pub deltas: Vec<AssetDelta>,
+    pub profile: BinZkProfile,
+    pub proof: WordBundleZkProof,
+}
+
+/// `SparseBushelOp.hLen`, `hLt`, `hNodup`: `ncells` distinct cells of a tree of `2 ^ depth`.
+fn cell_map_ok(ncells: usize, depth: u32, cell_map: &[u64]) -> bool {
+    if depth > SPARSE_MAX_DEPTH || cell_map.len() != ncells {
+        return false;
+    }
+    let mut sorted = cell_map.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|w| w[0] != w[1]) && cell_map.iter().all(|&k| k >> depth == 0)
+}
+
+/// The state of an object of `2 ^ depth` word cells, committed by the Merkle root of
+/// `PanZk.Bushel.mroot` under `TurboSHAKE256`. Cells never written are zero and cost nothing:
+/// the object stores one root for each subtree that is not all zero.
+#[derive(Clone, Debug)]
+pub struct SparseMerkleObject {
+    depth: u32,
+    cells: BTreeMap<u64, u64>,
+    /// The roots of the subtrees that were written, by height above the cells and position.
+    nodes: BTreeMap<(u32, u64), Digest50>,
+    /// `zero[h]`: the root of a subtree of height `h` whose cells are all zero.
+    zero: Vec<Digest50>,
+}
+
+impl SparseMerkleObject {
+    /// An object whose cells are all zero. `None` past [`SPARSE_MAX_DEPTH`].
+    pub fn new(depth: u32) -> Option<Self> {
+        if depth > SPARSE_MAX_DEPTH {
+            return None;
+        }
+        let mut zero = vec![cell_leaf(0)];
+        for h in 0..depth as usize {
+            let z = cell_node(&zero[h], &zero[h]);
+            zero.push(z);
+        }
+        Some(Self { depth, cells: BTreeMap::new(), nodes: BTreeMap::new(), zero })
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// The word of a cell.
+    pub fn get(&self, index: u64) -> u64 {
+        self.cells.get(&index).copied().unwrap_or(0)
+    }
+
+    fn node(&self, height: u32, pos: u64) -> Digest50 {
+        self.nodes.get(&(height, pos)).copied().unwrap_or(self.zero[height as usize])
+    }
+
+    /// The commitment of the object (`mroot`).
+    pub fn root(&self) -> Digest50 {
+        self.node(self.depth, 0)
+    }
+
+    /// Write one cell (`upd`), rehashing its path only. `false` for a cell the tree lacks.
+    pub fn set(&mut self, index: u64, value: u64) -> bool {
+        if index >> self.depth != 0 {
+            return false;
+        }
+        if value == 0 {
+            self.cells.remove(&index);
+        } else {
+            self.cells.insert(index, value);
+        }
+        self.nodes.insert((0, index), cell_leaf(value));
+        for height in 0..self.depth {
+            let pos = index >> (height + 1);
+            let h = cell_node(&self.node(height, 2 * pos), &self.node(height, 2 * pos + 1));
+            self.nodes.insert((height + 1, pos), h);
+        }
+        true
+    }
+
+    /// The opening of a cell (`mpath`): the sibling roots, from the top down.
+    pub fn path(&self, index: u64) -> Option<Vec<Digest50>> {
+        if index >> self.depth != 0 {
+            return None;
+        }
+        Some((0..self.depth).rev().map(|height| self.node(height, (index >> height) ^ 1)).collect())
+    }
+
+    /// A cell's word with its path.
+    pub fn open(&self, index: u64) -> Option<SparseOpening> {
+        Some(SparseOpening { value: self.get(index), path: self.path(index)? })
+    }
+
+    /// The holder's side of a turn (`openCells`, `sparseEntries`): open the cells of
+    /// `cell_map`, run `circuit` on their words and, when it accepts, write the cells it can
+    /// write, each with its path against the object as the earlier writes left it. A refused
+    /// call returns its openings and no update. `None` when `cell_map` is not `ncells` distinct
+    /// cells of this object.
+    pub fn execute_turn<C: CellCircuit>(&mut self, circuit: &C, cell_map: &[u64], args: &[u64]) -> Result<Option<SparseTurn>, HostError> {
+        if !cell_map_ok(circuit.ncells(), self.depth, cell_map) {
+            return Ok(None);
+        }
+        let openings: Vec<SparseOpening> = cell_map.iter().filter_map(|&k| self.open(k)).collect();
+        let cells: Vec<u64> = openings.iter().map(|o| o.value).collect();
+        let (rv, out) = circuit.run_cells(args, &cells)?;
+        if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+            return Err(HostError::CircuitDisagrees { what: "cell count" });
+        }
+        let mut updates = Vec::new();
+        if rv == 1 {
+            for &j in circuit.written_cells() {
+                let index = cell_map[j];
+                let (old, path) = (self.get(index), self.path(index).unwrap_or_default());
+                self.set(index, out[j]);
+                updates.push(SparseUpdate { index, old, new: out[j], path });
+            }
+        }
+        Ok(Some(SparseTurn { openings, updates }))
+    }
+
+    /// Holder's side of a ZK-verified sparse turn: opens `cell_map`, computes the updates and
+    /// `post_root`, and produces a hiding [`WordBundleZkProof`] binding `(depth, cell_map,
+    /// pre_root, post_root, deltas, revealed_arg_mask)` while keeping unrevealed arguments and
+    /// interior witness wires private. Refused calls leave the object untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_turn_zk<C: ZkCellCircuit>(
+        &mut self,
+        circuit: &C,
+        cell_map: &[u64],
+        args: &[u64],
+        revealed_arg_mask: u64,
+        profile: BinZkProfile,
+        seed: [u8; 32],
+    ) -> Result<Result<SparseZkTurn, SparseRefusal>, HostError> {
+        if !cell_map_ok(circuit.ncells(), self.depth, cell_map) {
+            return Ok(Err(SparseRefusal::BadCellMap));
+        }
+        if args.len() != circuit.nargs() || (circuit.nargs() < 64 && (revealed_arg_mask >> circuit.nargs()) != 0) {
+            return Ok(Err(SparseRefusal::BadZkProof));
+        }
+        let pre_root = self.root();
+        let openings: Vec<SparseOpening> = cell_map.iter().filter_map(|&k| self.open(k)).collect();
+        let cells_in: Vec<u64> = openings.iter().map(|o| o.value).collect();
+        let (rv, out) = circuit.run_cells(args, &cells_in)?;
+        if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+            return Err(HostError::CircuitDisagrees { what: "cell count" });
+        }
+        if rv != 1 {
+            return Ok(Err(SparseRefusal::StepRefused));
+        }
+        // Apply updates on a staged copy first so any proving error leaves `self` untouched.
+        let mut staged = self.clone();
+        let mut updates = Vec::with_capacity(circuit.written_cells().len());
+        let mut written_out = Vec::with_capacity(circuit.written_cells().len());
+        for &j in circuit.written_cells() {
+            let index = cell_map[j];
+            let (old, path) = (staged.get(index), staged.path(index).unwrap_or_default());
+            staged.set(index, out[j]);
+            updates.push(SparseUpdate { index, old, new: out[j], path });
+            written_out.push(out[j]);
+        }
+        let post_root = staged.root();
+        let deltas = circuit.extract_deltas(&written_out);
+        let context = sparse_zk_context(self.depth, cell_map, &pre_root, &post_root, &deltas, revealed_arg_mask);
+        let (zk_rv, zk_written, proof) =
+            circuit.prove_sparse_cells_zk(args, revealed_arg_mask, &cells_in, &context, profile, seed)?;
+        if zk_rv != 1 || zk_written != written_out {
+            return Err(HostError::CircuitDisagrees { what: "sparse zk witness" });
+        }
+        let revealed_args: Vec<u64> = args
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| (revealed_arg_mask >> i) & 1 == 1)
+            .map(|(_, &v)| v)
+            .collect();
+        *self = staged;
+        Ok(Ok(SparseZkTurn {
+            openings,
+            updates,
+            post_root,
+            revealed_arg_mask,
+            revealed_args,
+            deltas,
+            profile,
+            proof,
+        }))
+    }
+}
+
+/// The ZK verifier of a sparse turn (`PanZk.Bushel.sparseVerifyZk` + `sparseBushelOp_zk_turn_sound`).
+///
+/// Unlike [`apply_sparse_merkle_turn`], this verifier **never calls `CellCircuit::run_cells`** and
+/// never sees unrevealed arguments or interior circuit wires. It folds the `O(k · depth)` Merkle
+/// openings and updates from `pre_root` to `post_root`, checks the written cell indices and public
+/// deltas, and verifies the hiding `WordBundleZkProof` bound to `(depth, cell_map, pre_root,
+/// post_root, deltas, expected_revealed_mask)`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_sparse_merkle_turn_zk<C: ZkCellCircuit>(
+    circuit: &C,
+    depth: u32,
+    cell_map: &[u64],
+    pre_root: &Digest50,
+    expected_revealed_mask: u64,
+    expected_revealed_args: &[u64],
+    expected_profile: BinZkProfile,
+    turn: &SparseZkTurn,
+) -> Result<Result<Digest50, SparseRefusal>, HostError> {
+    if !cell_map_ok(circuit.ncells(), depth, cell_map) || turn.openings.len() != cell_map.len() {
+        return Ok(Err(SparseRefusal::BadCellMap));
+    }
+    if (circuit.nargs() < 64 && (expected_revealed_mask >> circuit.nargs()) != 0)
+        || expected_revealed_args.len() != expected_revealed_mask.count_ones() as usize
+        || turn.profile != expected_profile
+        || turn.revealed_arg_mask != expected_revealed_mask
+        || turn.revealed_args != expected_revealed_args
+    {
+        return Ok(Err(SparseRefusal::BadZkProof));
+    }
+    for (slot, (index, o)) in cell_map.iter().zip(&turn.openings).enumerate() {
+        if sparse_fold(depth, *index, o.value, &o.path).as_ref() != Some(pre_root) {
+            return Ok(Err(SparseRefusal::BadOpening { slot }));
+        }
+    }
+    let written = circuit.written_cells();
+    if turn.updates.len() != written.len()
+        || written.iter().zip(&turn.updates).any(|(&j, u)| u.index != cell_map[j])
+    {
+        return Ok(Err(SparseRefusal::WrongUpdates));
+    }
+    let written_out: Vec<u64> = turn.updates.iter().map(|u| u.new).collect();
+    if turn.deltas != circuit.extract_deltas(&written_out) {
+        return Ok(Err(SparseRefusal::WrongUpdates));
+    }
+    let mut root = *pre_root;
+    for (entry, u) in turn.updates.iter().enumerate() {
+        if sparse_fold(depth, u.index, u.old, &u.path) != Some(root) {
+            return Ok(Err(SparseRefusal::BadUpdate { entry }));
+        }
+        match sparse_fold(depth, u.index, u.new, &u.path) {
+            Some(next) => root = next,
+            None => return Ok(Err(SparseRefusal::BadUpdate { entry })),
+        }
+    }
+    if root != turn.post_root {
+        return Ok(Err(SparseRefusal::PostRootMismatch));
+    }
+    let cells_in: Vec<u64> = turn.openings.iter().map(|o| o.value).collect();
+    let context = sparse_zk_context(depth, cell_map, pre_root, &root, &turn.deltas, expected_revealed_mask);
+    if circuit
+        .verify_sparse_cells_zk(
+            expected_revealed_args,
+            expected_revealed_mask,
+            &cells_in,
+            &written_out,
+            1,
+            &context,
+            expected_profile,
+            &turn.proof,
+        )
+        .is_err()
+    {
+        return Ok(Err(SparseRefusal::BadZkProof));
+    }
+    Ok(Ok(root))
+}
+
+/// The verifier of a sparse turn (`PanZk.Bushel.sparseVerify`). It holds the root of an object
+/// and none of its cells. Each cell of `cell_map` is opened against `pre_root`; `circuit` runs
+/// on the opened words; the updates must name exactly the cells the operation writes, with the
+/// words the circuit left; the root then advances update by update. By
+/// `sparseBushelOp_wprg_merkle_sound` the root returned is the root of the object with the
+/// operation's result written at `cell_map` and every other cell as it was, or two inputs of
+/// the hash collide. The work is one path for each opened cell and two for each written cell,
+/// whatever the size of the object.
+pub fn apply_sparse_merkle_turn<C: CellCircuit>(
+    circuit: &C,
+    depth: u32,
+    cell_map: &[u64],
+    pre_root: &Digest50,
+    args: &[u64],
+    turn: &SparseTurn,
+) -> Result<Result<Digest50, SparseRefusal>, HostError> {
+    if !cell_map_ok(circuit.ncells(), depth, cell_map) || turn.openings.len() != cell_map.len() {
+        return Ok(Err(SparseRefusal::BadCellMap));
+    }
+    for (slot, (index, o)) in cell_map.iter().zip(&turn.openings).enumerate() {
+        if sparse_fold(depth, *index, o.value, &o.path).as_ref() != Some(pre_root) {
+            return Ok(Err(SparseRefusal::BadOpening { slot }));
+        }
+    }
+    let cells: Vec<u64> = turn.openings.iter().map(|o| o.value).collect();
+    let (rv, out) = circuit.run_cells(args, &cells)?;
+    if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+        return Err(HostError::CircuitDisagrees { what: "cell count" });
+    }
+    if rv != 1 {
+        return Ok(Err(SparseRefusal::StepRefused));
+    }
+    let written = circuit.written_cells();
+    if turn.updates.len() != written.len() || written.iter().zip(&turn.updates).any(|(&j, u)| u.index != cell_map[j] || u.new != out[j]) {
+        return Ok(Err(SparseRefusal::WrongUpdates));
+    }
+    let mut root = *pre_root;
+    for (entry, u) in turn.updates.iter().enumerate() {
+        if sparse_fold(depth, u.index, u.old, &u.path) != Some(root) {
+            return Ok(Err(SparseRefusal::BadUpdate { entry }));
+        }
+        match sparse_fold(depth, u.index, u.new, &u.path) {
+            Some(next) => root = next,
+            None => return Ok(Err(SparseRefusal::BadUpdate { entry })),
+        }
+    }
+    Ok(Ok(root))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capabilities in slots (`PanZk.Bushel.CapGraph`)
+// ---------------------------------------------------------------------------------------------
+
+/// The depth of the cell tree that commits a node's slots.
+pub const CAP_NODE_DEPTH: u32 = 16;
+
+/// The cells one slot occupies: 256 bits of the digest of its capability.
+const CAP_SLOT_WORDS: usize = 4;
+
+/// The slots of a node.
+pub const CAP_NODE_SLOTS: u32 = 1 << (CAP_NODE_DEPTH - 2);
+
+/// A capability in a slot (`PanZk.Bushel.CapSlot`): the grant, the identity of this derivation
+/// and the identities of the capabilities it was derived from. The object the capability
+/// points to is the root of the grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapSlot {
+    pub id: u64,
+    pub ancestors: Vec<u64>,
+    pub grant: AuthGrant,
+}
+
+/// The digest a slot commits to.
+pub fn cap_digest(cap: &CapSlot) -> Digest50 {
+    digest50(b"bushel.cap.slot", &[&cap.id.to_le_bytes(), &words_bytes(&cap.ancestors), &cap.grant.bytes()])
+}
+
+/// The words of a slot's cells: zero when empty, else the first 256 bits of its digest.
+fn cap_cells(cap: Option<&CapSlot>) -> [u64; CAP_SLOT_WORDS] {
+    let mut words = [0u64; CAP_SLOT_WORDS];
+    if let Some(cap) = cap {
+        let d = cap_digest(cap);
+        for (i, w) in words.iter_mut().enumerate() {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&d[8 * i..8 * i + 8]);
+            *w = u64::from_le_bytes(b);
+        }
+    }
+    words
+}
+
+/// The slots of one object (`PanZk.Bushel.CapNode`). Slot `s` is committed in cells
+/// `4 s .. 4 s + 3` of a [`SparseMerkleObject`], so a holder shows one capability against the
+/// node's root with four paths.
+#[derive(Clone, Debug)]
+pub struct CapNode {
+    slots: BTreeMap<u32, CapSlot>,
+    cells: SparseMerkleObject,
+}
+
+impl CapNode {
+    fn new() -> Self {
+        let cells = SparseMerkleObject::new(CAP_NODE_DEPTH).expect("the node depth is within the supported depth");
+        Self { slots: BTreeMap::new(), cells }
+    }
+
+    fn write(&mut self, slot: u32, cap: Option<CapSlot>) {
+        for (i, w) in cap_cells(cap.as_ref()).iter().enumerate() {
+            self.cells.set((CAP_SLOT_WORDS as u64) * slot as u64 + i as u64, *w);
+        }
+        match cap {
+            Some(c) => {
+                self.slots.insert(slot, c);
+            }
+            None => {
+                self.slots.remove(&slot);
+            }
+        }
+    }
+
+    /// The commitment of the node's slots.
+    pub fn root(&self) -> Digest50 {
+        self.cells.root()
+    }
+
+    pub fn slot(&self, slot: u32) -> Option<&CapSlot> {
+        self.slots.get(&slot)
+    }
+
+    /// The openings of a slot's cells.
+    pub fn open_slot(&self, slot: u32) -> Option<Vec<SparseOpening>> {
+        if slot >= CAP_NODE_SLOTS {
+            return None;
+        }
+        (0..CAP_SLOT_WORDS as u64).map(|i| self.cells.open((CAP_SLOT_WORDS as u64) * slot as u64 + i)).collect()
+    }
+}
+
+/// Check that the node committed by `node_root` holds `cap` in `slot`.
+pub fn verify_cap_slot(node_root: &Digest50, slot: u32, cap: &CapSlot, openings: &[SparseOpening]) -> bool {
+    let words = cap_cells(Some(cap));
+    slot < CAP_NODE_SLOTS
+        && openings.len() == CAP_SLOT_WORDS
+        && openings.iter().zip(words).enumerate().all(|(i, (o, w))| {
+            o.value == w && sparse_fold(CAP_NODE_DEPTH, (CAP_SLOT_WORDS as u64) * slot as u64 + i as u64, o.value, &o.path).as_ref() == Some(node_root)
+        })
+}
+
+/// A turn on the capability table (`PanZk.Bushel.CapTurn`), taken by one object on what its own
+/// node holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapTurn {
+    /// Put the grant the actor holds on itself in an empty slot of its own.
+    Mint { slot: u32 },
+    /// Put `child`, an attenuation of the capability in `cap_slot`, in the empty `dst_slot` of
+    /// the object the capability in `via_slot` points to.
+    Delegate { cap_slot: u32, via_slot: u32, child: AuthGrant, dst_slot: u32 },
+    /// Empty every slot, of every node, derived from the capability in `slot`.
+    Revoke { slot: u32 },
+    /// Empty one of the actor's own slots.
+    Drop { slot: u32 },
+}
+
+/// Canonical serialization of a [`CapTurn`] body (shared by [`cap_turn_message`] and journal digests).
+fn cap_turn_body(turn: &CapTurn) -> Vec<u8> {
+    match turn {
+        CapTurn::Mint { slot } => [&[0u8][..], &slot.to_le_bytes()].concat(),
+        CapTurn::Delegate { cap_slot, via_slot, child, dst_slot } => {
+            [&[1u8][..], &cap_slot.to_le_bytes(), &via_slot.to_le_bytes(), &dst_slot.to_le_bytes(), &child.bytes()].concat()
+        }
+        CapTurn::Revoke { slot } => [&[2u8][..], &slot.to_le_bytes()].concat(),
+        CapTurn::Drop { slot } => [&[3u8][..], &slot.to_le_bytes()].concat(),
+    }
+}
+
+/// The message an actor tags to take its `seq`-th turn.
+pub fn cap_turn_message(actor: PrincipalId, seq: u64, turn: &CapTurn) -> Digest50 {
+    digest50(b"bushel.cap.turn", &[&words_bytes(&[actor, seq]), &cap_turn_body(turn)])
+}
+
+/// Why a turn or an invocation was refused. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapRefusal {
+    SlotEmpty,
+    SlotTaken,
+    SlotOutOfRange,
+    NotAnAttenuation,
+    /// The capability in the slot is not the actor's.
+    NotHolder,
+    /// The child names a holder other than the object the `via` capability points to.
+    WrongRecipient,
+    NotPermitted,
+    OutOfScope,
+    BadTurnTag,
+    WrongSequence,
+}
+
+/// The slots of every object (`PanZk.Bushel.CapSys`). After [`CapTable::genesis`] it changes
+/// by turns only, and a turn puts a capability in another object's slot only by
+/// [`CapTable::delegate_slot`], which takes a capability to that object: an object with no path
+/// to a target in the graph of [`CapTable::edge`] never comes to hold a capability to it
+/// (`only_connectivity_begets_connectivity`, `isolated_component_never_connects`).
+#[derive(Clone, Debug, Default)]
+pub struct CapTable {
+    nodes: BTreeMap<PrincipalId, CapNode>,
+    next: u64,
+    /// The turns each actor has had authenticated.
+    turns: BTreeMap<PrincipalId, u64>,
+}
+
+impl CapTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The capabilities objects hold before any turn: each grant in a slot of its holder.
+    /// `None` when a grant is not its node's or two share a slot.
+    pub fn genesis(endowments: &[(PrincipalId, u32, AuthGrant)]) -> Option<Self> {
+        let mut table = Self::new();
+        for (holder, slot, grant) in endowments {
+            if grant.holder != *holder || *slot >= CAP_NODE_SLOTS || table.slot(*holder, *slot).is_some() {
+                return None;
+            }
+            table.put(*holder, *slot, Vec::new(), grant.clone());
+        }
+        Some(table)
+    }
+
+    fn untouched(&self) -> bool {
+        self.nodes.is_empty() && self.next == 0 && self.turns.is_empty()
+    }
+
+    fn put(&mut self, node: PrincipalId, slot: u32, ancestors: Vec<u64>, grant: AuthGrant) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.nodes.entry(node).or_insert_with(CapNode::new).write(slot, Some(CapSlot { id, ancestors, grant }));
+        id
+    }
+
+    pub fn node(&self, node: PrincipalId) -> Option<&CapNode> {
+        self.nodes.get(&node)
+    }
+
+    pub fn slot(&self, node: PrincipalId, slot: u32) -> Option<&CapSlot> {
+        self.nodes.get(&node)?.slots.get(&slot)
+    }
+
+    /// The commitment of a node's slots.
+    pub fn node_root(&self, node: PrincipalId) -> Digest50 {
+        self.nodes.get(&node).map_or_else(|| CapNode::new().root(), CapNode::root)
+    }
+
+    /// Canonical commitment across every non-empty node in the capability table.
+    pub fn table_root(&self) -> Digest50 {
+        let empty = CapNode::new().root();
+        let mut buf = Vec::new();
+        for (&node_id, node) in &self.nodes {
+            let r = node.root();
+            if r != empty {
+                buf.extend_from_slice(&node_id.to_le_bytes());
+                buf.extend_from_slice(&r);
+            }
+        }
+        digest50(b"bushel.cap.table", &[&buf])
+    }
+
+    /// Check whether [`Self::delegate_slot`] would succeed without mutating the table.
+    pub fn check_delegate_slot(
+        &self,
+        actor: PrincipalId,
+        cap_slot: u32,
+        via_slot: u32,
+        child: &AuthGrant,
+        dst_slot: u32,
+    ) -> Result<PrincipalId, CapRefusal> {
+        let c = self.slot(actor, cap_slot).ok_or(CapRefusal::SlotEmpty)?;
+        let v = self.slot(actor, via_slot).ok_or(CapRefusal::SlotEmpty)?;
+        if !child.attenuates(&c.grant) {
+            return Err(CapRefusal::NotAnAttenuation);
+        }
+        if c.grant.holder != actor {
+            return Err(CapRefusal::NotHolder);
+        }
+        let dst = v.grant.root;
+        if child.holder != dst {
+            return Err(CapRefusal::WrongRecipient);
+        }
+        if dst_slot >= CAP_NODE_SLOTS {
+            return Err(CapRefusal::SlotOutOfRange);
+        }
+        if self.slot(dst, dst_slot).is_some() {
+            return Err(CapRefusal::SlotTaken);
+        }
+        Ok(dst)
+    }
+
+    /// `CapSys.edge`: `a` holds a capability to `b`.
+    pub fn edge(&self, a: PrincipalId, b: PrincipalId) -> bool {
+        self.nodes.get(&a).is_some_and(|n| n.slots.values().any(|c| c.grant.root == b))
+    }
+
+    /// `CapSys.mintSlot`. Returns the identity of the new capability.
+    pub fn mint_slot(&mut self, actor: PrincipalId, slot: u32) -> Result<u64, CapRefusal> {
+        if slot >= CAP_NODE_SLOTS {
+            return Err(CapRefusal::SlotOutOfRange);
+        }
+        if self.slot(actor, slot).is_some() {
+            return Err(CapRefusal::SlotTaken);
+        }
+        Ok(self.put(actor, slot, Vec::new(), AuthGrant::own(actor)))
+    }
+
+    /// `CapSys.delegateSlot`. Returns the identity of the new capability.
+    pub fn delegate_slot(&mut self, actor: PrincipalId, cap_slot: u32, via_slot: u32, child: &AuthGrant, dst_slot: u32) -> Result<u64, CapRefusal> {
+        let c = self.slot(actor, cap_slot).ok_or(CapRefusal::SlotEmpty)?;
+        let v = self.slot(actor, via_slot).ok_or(CapRefusal::SlotEmpty)?;
+        if !child.attenuates(&c.grant) {
+            return Err(CapRefusal::NotAnAttenuation);
+        }
+        if c.grant.holder != actor {
+            return Err(CapRefusal::NotHolder);
+        }
+        let dst = v.grant.root;
+        if child.holder != dst {
+            return Err(CapRefusal::WrongRecipient);
+        }
+        if dst_slot >= CAP_NODE_SLOTS {
+            return Err(CapRefusal::SlotOutOfRange);
+        }
+        let mut ancestors = vec![c.id];
+        ancestors.extend_from_slice(&c.ancestors);
+        if self.slot(dst, dst_slot).is_some() {
+            return Err(CapRefusal::SlotTaken);
+        }
+        Ok(self.put(dst, dst_slot, ancestors, child.clone()))
+    }
+
+    /// `CapSys.revokeSlot`. Returns the number of slots emptied. The actor's own capability
+    /// stays.
+    pub fn revoke_slot(&mut self, actor: PrincipalId, slot: u32) -> Result<usize, CapRefusal> {
+        let id = self.slot(actor, slot).ok_or(CapRefusal::SlotEmpty)?.id;
+        let mut emptied = 0;
+        for node in self.nodes.values_mut() {
+            let dead: Vec<u32> = node.slots.iter().filter(|(_, c)| c.ancestors.contains(&id)).map(|(s, _)| *s).collect();
+            for s in dead {
+                node.write(s, None);
+                emptied += 1;
+            }
+        }
+        Ok(emptied)
+    }
+
+    /// `CapSys.dropSlot`.
+    pub fn drop_slot(&mut self, actor: PrincipalId, slot: u32) -> Result<(), CapRefusal> {
+        match self.nodes.get_mut(&actor) {
+            Some(node) if node.slots.contains_key(&slot) => {
+                node.write(slot, None);
+                Ok(())
+            }
+            _ => Err(CapRefusal::SlotEmpty),
+        }
+    }
+
+    /// `CapSys.invokeViaSlot`: the grant in `actor`'s `slot`, when it is `actor`'s, permits
+    /// operation `bit` and covers `target`.
+    pub fn invoke_via_slot(&self, actor: PrincipalId, slot: u32, target: Target, bit: u32) -> Result<&AuthGrant, CapRefusal> {
+        let c = self.slot(actor, slot).ok_or(CapRefusal::SlotEmpty)?;
+        if c.grant.holder != actor {
+            return Err(CapRefusal::NotHolder);
+        }
+        if !c.grant.permits(bit) {
+            return Err(CapRefusal::NotPermitted);
+        }
+        if !c.grant.scope.covers(target) {
+            return Err(CapRefusal::OutOfScope);
+        }
+        Ok(&c.grant)
+    }
+
+    /// `CapSys.step`, with the reason when the turn is not allowed.
+    pub fn turn(&mut self, actor: PrincipalId, turn: &CapTurn) -> Result<(), CapRefusal> {
+        match turn {
+            CapTurn::Mint { slot } => self.mint_slot(actor, *slot).map(|_| ()),
+            CapTurn::Delegate { cap_slot, via_slot, child, dst_slot } => self.delegate_slot(actor, *cap_slot, *via_slot, child, *dst_slot).map(|_| ()),
+            CapTurn::Revoke { slot } => self.revoke_slot(actor, *slot).map(|_| ()),
+            CapTurn::Drop { slot } => self.drop_slot(actor, *slot),
+        }
+    }
+
+    /// A slot's capability with the openings of its cells against [`Self::node_root`].
+    pub fn open_slot(&self, node: PrincipalId, slot: u32) -> Option<(CapSlot, Vec<SparseOpening>)> {
+        let n = self.nodes.get(&node)?;
+        Some((n.slot(slot)?.clone(), n.open_slot(slot)?))
+    }
+}
+
+impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
+    /// The capability table.
+    pub fn caps(&self) -> &CapTable {
+        &self.caps
+    }
+
+    /// Install the capabilities objects hold before any turn. Only a table no turn has touched
+    /// takes one.
+    pub fn install_cap_genesis(&mut self, table: CapTable) -> bool {
+        if !self.caps.untouched() {
+            return false;
+        }
+        self.caps = table;
+        true
+    }
+
+    /// The sequence number of `actor`'s next capability turn.
+    pub fn cap_turn_seq(&self, actor: PrincipalId) -> u64 {
+        self.caps.turns.get(&actor).copied().unwrap_or(0)
+    }
+
+    /// Take a capability turn for `actor`, who tagged [`cap_turn_message`] at its current turn
+    /// sequence number, and journal every accepted capability transition (`Mint`, `Delegate`,
+    /// `Revoke`, `Drop`) into the host's hash-chained audit log (`verify_log`). An authenticated
+    /// turn uses up its number whether or not it is allowed, so no tagged turn is ever taken twice.
+    pub fn cap_turn_logged(
+        &mut self,
+        actor: PrincipalId,
+        seq: u64,
+        turn: &CapTurn,
+        tag: &[u8],
+    ) -> Result<Submitted, CapRefusal> {
+        if !self.auth.verify(actor, &cap_turn_message(actor, seq, turn), tag) {
+            return Err(CapRefusal::BadTurnTag);
+        }
+        let current = self.caps.turns.entry(actor).or_insert(0);
+        if *current != seq {
+            return Err(CapRefusal::WrongSequence);
+        }
+        *current += 1;
+        let receipt = match turn {
+            CapTurn::Mint { slot } => {
+                let pre_root = self.caps.node_root(actor);
+                self.caps.mint_slot(actor, *slot)?;
+                let post_root = self.caps.node_root(actor);
+                let cap_digest = self.caps.slot(actor, *slot).map(cap_digest);
+                CapTurnReceipt {
+                    actor,
+                    seq,
+                    turn: turn.clone(),
+                    affected_node: actor,
+                    pre_root,
+                    post_root,
+                    cap_digest,
+                    revoked_count: 0,
+                }
+            }
+            CapTurn::Delegate { cap_slot, via_slot, child, dst_slot } => {
+                let dst = child.holder;
+                let pre_root = self.caps.node_root(dst);
+                self.caps.delegate_slot(actor, *cap_slot, *via_slot, child, *dst_slot)?;
+                let post_root = self.caps.node_root(dst);
+                let cap_digest = self.caps.slot(dst, *dst_slot).map(cap_digest);
+                CapTurnReceipt {
+                    actor,
+                    seq,
+                    turn: turn.clone(),
+                    affected_node: dst,
+                    pre_root,
+                    post_root,
+                    cap_digest,
+                    revoked_count: 0,
+                }
+            }
+            CapTurn::Revoke { slot } => {
+                let pre_root = self.caps.table_root();
+                let parent_digest = self.caps.slot(actor, *slot).map(cap_digest);
+                let revoked_count = self.caps.revoke_slot(actor, *slot)?;
+                let post_root = self.caps.table_root();
+                CapTurnReceipt {
+                    actor,
+                    seq,
+                    turn: turn.clone(),
+                    affected_node: actor,
+                    pre_root,
+                    post_root,
+                    cap_digest: parent_digest,
+                    revoked_count,
+                }
+            }
+            CapTurn::Drop { slot } => {
+                let pre_root = self.caps.node_root(actor);
+                self.caps.drop_slot(actor, *slot)?;
+                let post_root = self.caps.node_root(actor);
+                CapTurnReceipt {
+                    actor,
+                    seq,
+                    turn: turn.clone(),
+                    affected_node: actor,
+                    pre_root,
+                    post_root,
+                    cap_digest: None,
+                    revoked_count: 0,
+                }
+            }
+        };
+        Ok(self.append(LogEntry::CapTurn(receipt)))
+    }
+
+    /// Take a capability turn for `actor`, journaling accepted transitions in the host's audit log.
+    pub fn cap_turn(&mut self, actor: PrincipalId, seq: u64, turn: &CapTurn, tag: &[u8]) -> Result<(), CapRefusal> {
+        self.cap_turn_logged(actor, seq, turn, tag).map(|_| ())
     }
 }
 
@@ -1019,11 +4066,56 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy)]
     struct AnyFloor;
     impl FloorChecker for AnyFloor {
         /// A certificate is the floor digest itself.
         fn check(&self, _vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
             cert == floor
+        }
+    }
+
+    /// A floor that pins one exit circuit. Code is live under it while its table has a method
+    /// running that circuit, so a table without one has no certificate. A certificate is the
+    /// table's methods, then the fields a new layout appends to the current one.
+    struct ExitFloor;
+
+    fn exit_floor(exit_circuit: &Digest50) -> Digest50 {
+        digest50(b"test.floor.exit", &[exit_circuit])
+    }
+
+    fn appended_layout(old: &Digest50, fields: &[u8]) -> Digest50 {
+        digest50(b"test.layout.append", &[old, fields])
+    }
+
+    fn exit_cert(table: &[MethodEntry], appended: &[u8]) -> Vec<u8> {
+        let mut v = (table.len() as u32).to_le_bytes().to_vec();
+        for m in table {
+            v.extend_from_slice(&m.selector.to_le_bytes());
+            v.extend_from_slice(&m.circuit);
+        }
+        v.extend_from_slice(appended);
+        v
+    }
+
+    fn exit_cert_parts(cert: &[u8]) -> Option<(Vec<MethodEntry>, &[u8])> {
+        let (n, mut rest) = cert.split_at_checked(4)?;
+        let mut table = Vec::new();
+        for _ in 0..u32::from_le_bytes(n.try_into().ok()?) {
+            let (e, tail) = rest.split_at_checked(58)?;
+            rest = tail;
+            table.push(MethodEntry { selector: u64::from_le_bytes(e[..8].try_into().ok()?), circuit: e[8..].try_into().ok()?, confluent: false, reads_era: false });
+        }
+        Some((table, rest))
+    }
+
+    impl FloorChecker for ExitFloor {
+        fn check(&self, vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
+            exit_cert_parts(cert).is_some_and(|(table, _)| table_digest(&table) == *vk && table.iter().any(|m| exit_floor(&m.circuit) == *floor))
+        }
+
+        fn check_layout(&self, old: &Digest50, new: &Digest50, cert: &[u8]) -> bool {
+            exit_cert_parts(cert).is_some_and(|(_, appended)| !appended.is_empty() && appended_layout(old, appended) == *new)
         }
     }
 
@@ -1042,20 +4134,53 @@ mod tests {
     }
 
     fn class(table: Vec<MethodEntry>) -> MetaState {
-        MetaState { vk: table_digest(&table), floor_spec: [3u8; 50], controller: ADMIN, anchor_domain: OrderingDomain::LocalPeer, method_table: table }
+        MetaState {
+            vk: table_digest(&table),
+            floor_spec: [3u8; 50],
+            controller: ADMIN,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: table,
+            layout: LAYOUT,
+            layout_epoch: 0,
+        }
     }
 
-    fn signed(k: &MacKeyring, caller: PrincipalId, root: PrincipalId, chain: Vec<DelegationLink>, target: (BushelId, InstanceId), seq: u64, op: HostOp) -> SignedCall {
-        let mut c = SignedCall { caller, root, chain, bushel_id: target.0, instance_id: target.1, seq, op, tag: Vec::new() };
+    const LAYOUT: Digest50 = [1u8; 50];
+
+    #[allow(clippy::too_many_arguments)]
+    fn signed_with(
+        k: &MacKeyring,
+        caller: PrincipalId,
+        root: PrincipalId,
+        chain: Vec<DelegationLink>,
+        evidence: CallEvidence,
+        target: (BushelId, InstanceId),
+        seq: u64,
+        op: HostOp,
+    ) -> SignedCall {
+        let mut c = SignedCall { caller, root, authority: CallAuthority::Chain(chain), evidence, bushel_id: target.0, instance_id: target.1, seq, op, tag: Vec::new() };
         c.tag = k.tag(caller, &c.message()).unwrap();
         c
     }
 
-    /// The payer's allowance to the payee: `settle` only, capped.
+    fn signed(k: &MacKeyring, caller: PrincipalId, root: PrincipalId, chain: Vec<DelegationLink>, target: (BushelId, InstanceId), seq: u64, op: HostOp) -> SignedCall {
+        signed_with(k, caller, root, chain, CallEvidence::default(), target, seq, op)
+    }
+
+    /// A link to `grant`, tagged by the holder of `parent`.
+    fn link(k: &MacKeyring, parent: &AuthGrant, grant: AuthGrant) -> DelegationLink {
+        let tag = k.tag(parent.holder, &link_message(parent, &grant)).unwrap();
+        DelegationLink { grant, tag }
+    }
+
+    /// A grant from the payer to the payee on escrow `1`, with the slice `[offset, offset + cap)`.
+    fn payee_grant(ops_mask: u64, offset: u64, cap: u64) -> AuthGrant {
+        AuthGrant { root: PAYER, holder: PAYEE, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() }
+    }
+
+    /// The payer's allowance to the payee on escrow `1`: `settle` only, the units `[0, cap)`.
     fn allowance(k: &MacKeyring, cap: u64) -> Vec<DelegationLink> {
-        let parent = AuthGrant::own(PAYER);
-        let grant = AuthGrant { root: PAYER, holder: PAYEE, ops_mask: 1 << TAB_SETTLE_BIT, budget: cap, expiry_era: u64::MAX };
-        vec![DelegationLink { grant, tag: k.tag(PAYER, &link_message(&parent, &grant)).unwrap() }]
+        vec![link(k, &AuthGrant::own(PAYER), payee_grant(1 << TAB_SETTLE_BIT, 0, cap))]
     }
 
     fn host_with_tab(era: u64) -> (BushelHost<MacKeyring, AnyFloor>, MacKeyring) {
@@ -1101,14 +4226,16 @@ mod tests {
         let (mut h, k) = host_with_tab(0);
         // A link tagged by the payee instead of the payer.
         let parent = AuthGrant::own(PAYER);
-        let grant = AuthGrant { root: PAYER, holder: PAYEE, ops_mask: 1, budget: 1000, expiry_era: u64::MAX };
-        let forged = vec![DelegationLink { grant, tag: k.tag(PAYEE, &link_message(&parent, &grant)).unwrap() }];
+        let grant = payee_grant(1, 0, 1000);
+        let tag = k.tag(PAYEE, &link_message(&parent, &grant)).unwrap();
+        let forged = vec![DelegationLink { grant, tag }];
         let c = signed(&k, PAYEE, PAYER, forged, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadLinkTag)));
         // A second hop that widens the first: the payee re-delegates `expire`, which it never had.
         let mut chain = allowance(&k, 500);
-        let wide = AuthGrant { root: PAYER, holder: STRANGER, ops_mask: 1 << TAB_EXPIRE_BIT, budget: 500, expiry_era: u64::MAX };
-        chain.push(DelegationLink { grant: wide, tag: k.tag(PAYEE, &link_message(&chain[0].grant, &wide)).unwrap() });
+        let wide = AuthGrant { holder: STRANGER, ..payee_grant(1 << TAB_EXPIRE_BIT, 0, 500) };
+        let hop = link(&k, &chain[0].grant, wide);
+        chain.push(hop);
         let c = signed(&k, STRANGER, PAYER, chain, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Expire));
         assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
         // A replayed call: its sequence number is the target's old one.
@@ -1124,7 +4251,7 @@ mod tests {
         assert_eq!(r.refusal(), Some(Refusal::Tab(TabRefusal::GraceNotElapsed)));
         match &r.entry {
             LogEntry::Refused(rr) => assert_eq!((rr.caller, rr.era), (PAYER, 109)),
-            LogEntry::Accepted(_) => unreachable!(),
+            LogEntry::Accepted(_) | LogEntry::CapTurn(_) => unreachable!(),
         }
         h.set_anchor(AnchorView { root_era: 110, now_era: 110 });
         let r = h.submit(&c).unwrap();
@@ -1140,14 +4267,14 @@ mod tests {
         let old_vk = h.class(TAB_BUSHEL).unwrap().vk;
         let table = vec![MethodEntry { selector: 0, circuit: [8u8; 50], confluent: false, reads_era: false }];
         // Not the controller.
-        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), cert: vec![3u8; 50] }));
+        let c = signed(&k, STRANGER, STRANGER, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: LAYOUT, cert: vec![3u8; 50] }));
         assert_eq!(h.upgrade_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
         // The controller without a certificate for the floor.
-        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), cert: vec![4u8; 50] }));
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: LAYOUT, cert: vec![4u8; 50] }));
         assert_eq!(h.upgrade_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::FloorRegression)));
         assert_eq!(h.class(TAB_BUSHEL).unwrap().vk, old_vk);
         // The controller with one.
-        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), cert: vec![3u8; 50] }));
+        let c = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: LAYOUT, cert: vec![3u8; 50] }));
         assert!(h.upgrade_bushel_vk(&c).unwrap().accepted().is_some());
         assert_ne!(h.class(TAB_BUSHEL).unwrap().vk, old_vk);
         assert_eq!(h.class(TAB_BUSHEL).unwrap().vk, table_digest(&table));
@@ -1175,5 +4302,1390 @@ mod tests {
         assert_eq!(h.migrate_bushel(&c).unwrap().accepted().unwrap().domain, OrderingDomain::LocalPeer);
         let c = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Roll { new_expiry: 300 }));
         assert_eq!(h.submit(&c).unwrap().accepted().unwrap().stale_lag_eras, None);
+    }
+
+    #[test]
+    fn default_pinned_tab_circuit_matches_tab_step_and_proves_zk() {
+        let circuit = TabCircuit::default_pinned().expect("load pinned Lean tab_escrow.wprog");
+        assert_eq!(circuit.nvars(), 20);
+        assert_eq!(circuit.bundle().system.word_count, 9_935);
+        assert_eq!(circuit.bundle().system.num_rows(), 9_899);
+
+        let (mut h, k) = host_with_tab(0);
+        assert!(h.tab_circuit().is_some());
+
+        // Settle through the real Lean-emitted circuit and verify full hiding ZkSlab proof.
+        let ts_before = *h.tab(TAB_BUSHEL, 1).unwrap();
+        let settle_call = signed(&k, PAYEE, PAYER, allowance(&k, 500), (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 250 }));
+        let (ctx, _) = h.authenticate_call(&settle_call).unwrap();
+        let op = TabOp::Settle { tick: 250 };
+        let args = op.args(&ctx);
+        let cells_in = tab_image_cells(&ts_before, &[]);
+        let (rv, cells_out, stmt, zk_proof) = circuit
+            .prove_step_zk(&args, &cells_in, BinZkProfile::Everyday80, [0xA5; 32])
+            .expect("prove Lean tab_escrow.wprog step in ZkSlab");
+        assert_eq!(rv, 1);
+
+        let submitted = h.submit(&settle_call).unwrap();
+        let accepted = submitted.accepted().unwrap();
+        let ts_after = *h.tab(TAB_BUSHEL, 1).unwrap();
+        assert_eq!(cells_out, tab_image_cells(&ts_after, &accepted.deltas));
+        circuit
+            .verify_step_zk(&args, &cells_in, 1, &cells_out, &stmt, BinZkProfile::Everyday80, &zk_proof)
+            .expect("verify Lean tab_escrow.wprog ZkSlab proof");
+
+        // Tampering the expected output cells MUST fail verification!
+        let mut bad_cells = cells_out;
+        bad_cells[4] += 1;
+        assert!(
+            circuit
+                .verify_step_zk(&args, &cells_in, 1, &bad_cells, &stmt, BinZkProfile::Everyday80, &zk_proof)
+                .is_err()
+        );
+
+        // Unauthorized call returns rv == 0 and leaves all 10 memory cells unchanged.
+        let unauth_call = signed(&k, STRANGER, STRANGER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 300 }));
+        let (uctx, _) = h.authenticate_call(&unauth_call).unwrap();
+        let (urv, ucells) = circuit.run(&TabOp::Settle { tick: 300 }.args(&uctx), &tab_image_cells(&ts_after, &[])).unwrap();
+        assert_eq!(urv, 0);
+        assert_eq!(ucells, tab_image_cells(&ts_after, &[]));
+        assert_eq!(h.submit(&unauth_call).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::UnauthorizedCaller)));
+    }
+
+    #[test]
+    fn an_allowance_on_one_escrow_is_nothing_on_its_sibling_or_on_the_class() {
+        let (mut h, k) = host_with_tab(0);
+        // A second escrow of the same bushel, with the same payer and payee.
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 0, HostOp::OpenTab(params));
+        assert!(h.submit(&open).unwrap().accepted().is_some());
+        // The allowance is on escrow 1. Presented on escrow 2 it settles nothing.
+        let c = signed(&k, PAYEE, PAYER, allowance(&k, 500), (TAB_BUSHEL, 2), 1, HostOp::Tab(TabOp::Settle { tick: 5 }));
+        assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::UnauthorizedCaller)));
+        assert_eq!(h.tab(TAB_BUSHEL, 2).unwrap().settled, 0);
+        let c = signed(&k, PAYEE, PAYER, allowance(&k, 500), (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }));
+        assert!(h.submit(&c).unwrap().accepted().is_some());
+        // A link cannot widen the scope from one escrow to the bushel.
+        let narrow = payee_grant(1 << TAB_SETTLE_BIT, 0, 500);
+        let widened = AuthGrant { holder: STRANGER, scope: GrantScope::Bushel(TAB_BUSHEL), ..narrow.clone() };
+        let chain = vec![link(&k, &AuthGrant::own(PAYER), narrow.clone()), link(&k, &narrow, widened)];
+        let c = signed(&k, STRANGER, PAYER, chain, (TAB_BUSHEL, 2), 1, HostOp::Tab(TabOp::Settle { tick: 5 }));
+        assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+
+        // Bit 0 is `settle` on an escrow and `upgradeVk` on a class object. The controller's
+        // grant of bit 0 on the bushel's instances is no authority over the bushel's class.
+        assert_eq!(TAB_SETTLE_BIT, META_UPGRADE_BIT);
+        let table = vec![MethodEntry { selector: 0, circuit: [8u8; 50], confluent: false, reads_era: false }];
+        let upgrade = HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: LAYOUT, cert: vec![3u8; 50] });
+        let on_instances = AuthGrant {
+            root: ADMIN,
+            holder: STRANGER,
+            scope: GrantScope::Bushel(TAB_BUSHEL),
+            ops_mask: 1 << META_UPGRADE_BIT,
+            offset: 0,
+            cap: 0,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let chain = vec![link(&k, &AuthGrant::own(ADMIN), on_instances.clone())];
+        let c = signed(&k, STRANGER, ADMIN, chain, (META_BUSHEL_ID, TAB_BUSHEL), 1, upgrade.clone());
+        assert_eq!(h.upgrade_bushel_vk(&c).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
+        assert!(h.class(TAB_BUSHEL).unwrap().method_table.is_empty());
+        // The same bit on the class object itself is.
+        let on_class = AuthGrant { scope: GrantScope::Object(META_BUSHEL_ID, TAB_BUSHEL), ..on_instances };
+        let chain = vec![link(&k, &AuthGrant::own(ADMIN), on_class)];
+        let c = signed(&k, STRANGER, ADMIN, chain, (META_BUSHEL_ID, TAB_BUSHEL), 1, upgrade);
+        assert!(h.upgrade_bushel_vk(&c).unwrap().accepted().is_some());
+        assert_eq!(h.class(TAB_BUSHEL).unwrap().method_table, table);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn disjoint_slices_of_an_allowance_never_draw_the_same_unit() {
+        let (mut h, k) = host_with_tab(0);
+        let slice = |offset: u64, cap: u64| vec![link(&k, &AuthGrant::own(PAYER), payee_grant(1 << TAB_SETTLE_BIT, offset, cap))];
+        let settle = |h: &mut BushelHost<MacKeyring, AnyFloor>, chain: Vec<DelegationLink>, seq: u64, tick: u64| {
+            h.submit(&signed(&k, PAYEE, PAYER, chain, (TAB_BUSHEL, 1), seq, HostOp::Tab(TabOp::Settle { tick }))).unwrap()
+        };
+        let over = Some(Refusal::Tab(TabRefusal::BudgetExceeded));
+        assert!(payee_grant(1, 0, 300).slice_disjoint(&payee_grant(1, 300, 200)));
+        assert!(!payee_grant(1, 0, 300).slice_disjoint(&payee_grant(1, 0, 300)));
+        // `[300, 500)` does not hold unit 0.
+        assert_eq!(settle(&mut h, slice(300, 200), 1, 1).refusal(), over);
+        // `[0, 300)` draws its 300 units and not one more.
+        assert!(settle(&mut h, slice(0, 300), 1, 300).accepted().is_some());
+        assert_eq!(settle(&mut h, slice(0, 300), 2, 301).refusal(), over);
+        // Now `[300, 500)` draws its own 200, and not one more.
+        assert!(settle(&mut h, slice(300, 200), 2, 500).accepted().is_some());
+        assert_eq!(settle(&mut h, slice(300, 200), 3, 501).refusal(), over);
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 500);
+
+        // A child's slice lies inside its parent's: `[400, 600)` is not inside `[0, 500)`.
+        let parent = payee_grant(1 << TAB_SETTLE_BIT, 0, 500);
+        let outside = AuthGrant { holder: STRANGER, offset: 400, cap: 200, ..parent.clone() };
+        let chain = vec![link(&k, &AuthGrant::own(PAYER), parent.clone()), link(&k, &parent, outside)];
+        let c = signed(&k, STRANGER, PAYER, chain, (TAB_BUSHEL, 1), 3, HostOp::Tab(TabOp::Settle { tick: 501 }));
+        assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+        // A slice that does not fit a word is no slice.
+        assert_eq!(settle(&mut h, slice(u64::MAX, 2), 3, 501).refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn an_amplified_operation_takes_both_grants_under_the_roots_rule() {
+        let (mut h, k) = host_with_tab(0);
+        // The payer's rule: a holder of operation 3 who presents operation 4 may `roll`.
+        // Neither grant permits `roll`.
+        let rule = AmplifyRule { root: PAYER, sealer: 3, unsealer: 4, yields: TAB_ROLL_BIT };
+        let own = AuthGrant::own(PAYER);
+        let chain = |mask: u64| vec![link(&k, &own, payee_grant(mask, 0, 0))];
+        let amplifier = |tagger: PrincipalId, companion: Vec<DelegationLink>| CallEvidence {
+            amplifier: Some(Amplification { rule, rule_tag: k.tag(tagger, &rule_message(&rule)).unwrap(), companion }),
+            discharges: Vec::new(),
+        };
+        let call = |evidence: CallEvidence, seq: u64, op: TabOp| signed_with(&k, PAYEE, PAYER, chain(1 << 3), evidence, (TAB_BUSHEL, 1), seq, HostOp::Tab(op));
+        let roll = TabOp::Roll { new_expiry: 200 };
+        let unauthorized = Some(Refusal::Tab(TabRefusal::UnauthorizedCaller));
+        // The sealer alone.
+        assert_eq!(h.submit(&call(CallEvidence::default(), 1, roll)).unwrap().refusal(), unauthorized);
+        // The sealer twice: the companion does not hold the unsealer.
+        assert_eq!(h.submit(&call(amplifier(PAYER, chain(1 << 3)), 1, roll)).unwrap().refusal(), unauthorized);
+        // A rule the root did not tag.
+        assert_eq!(h.submit(&call(amplifier(PAYEE, chain(1 << 4)), 1, roll)).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadRuleTag)));
+        // A companion grant that is somebody else's.
+        let foreign = vec![link(&k, &own, AuthGrant { holder: STRANGER, ..payee_grant(1 << 4, 0, 0) })];
+        assert_eq!(h.submit(&call(amplifier(PAYER, foreign), 1, roll)).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadLinkTag)));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().expiry, 100);
+        // Both, under the root's rule.
+        assert!(h.submit(&call(amplifier(PAYER, chain(1 << 4)), 1, roll)).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().expiry, 200);
+        // The rule yields `roll` and nothing else.
+        assert_eq!(h.submit(&call(amplifier(PAYER, chain(1 << 4)), 2, TabOp::Expire)).unwrap().refusal(), unauthorized);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_grant_with_a_third_party_caveat_waits_for_the_verifiers_discharge() {
+        let (mut h, k) = host_with_tab(5);
+        // The allowance waits on the administrator's discharge of caveat 77.
+        let grant = AuthGrant { caveats: vec![ThirdPartyCaveat { verifier: ADMIN, caveat_id: 77 }], ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500) };
+        let own = AuthGrant::own(PAYER);
+        let discharge = |tagger: PrincipalId, subject: PrincipalId, nonce: u64, expiry_era: u64| {
+            let token = DischargeToken {
+                verifier: ADMIN,
+                caveat_id: 77,
+                subject,
+                target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+                discharge_nonce: nonce,
+                call_bind: None,
+                expiry_era,
+            };
+            SignedDischarge { token, tag: k.tag(tagger, &discharge_message(&token)).unwrap() }
+        };
+        let settle = |discharges: Vec<SignedDischarge>| {
+            let evidence = CallEvidence { amplifier: None, discharges };
+            signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }))
+        };
+        let unauthorized = Some(Refusal::Tab(TabRefusal::UnauthorizedCaller));
+        // No discharge.
+        assert_eq!(h.submit(&settle(Vec::new())).unwrap().refusal(), unauthorized);
+        // A discharge the verifier issued to somebody else.
+        assert_eq!(h.submit(&settle(vec![discharge(ADMIN, STRANGER, 1, 9)])).unwrap().refusal(), unauthorized);
+        // A discharge the holder wrote for itself.
+        assert_eq!(h.submit(&settle(vec![discharge(PAYEE, PAYEE, 2, 9)])).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
+        // A discharge that expired at era 4; the anchor is at era 5.
+        assert_eq!(h.submit(&settle(vec![discharge(ADMIN, PAYEE, 3, 4)])).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeExpired)));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+        // The verifier's discharge for the holder.
+        assert!(h.submit(&settle(vec![discharge(ADMIN, PAYEE, 4, 9)])).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
+        assert!(h.discharge_consumed(ADMIN, 4));
+        // A delegate cannot shed the caveat.
+        let shed = AuthGrant { holder: STRANGER, caveats: Vec::new(), ..grant.clone() };
+        let chain = vec![link(&k, &own, grant.clone()), link(&k, &grant, shed)];
+        let c = signed(&k, STRANGER, PAYER, chain, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
+        assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_discharge_is_target_scoped_call_bound_and_non_replayable() {
+        let (mut h, k) = host_with_tab(5);
+        // Open a sibling escrow (TAB_BUSHEL, 2) with the same payer and payee.
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open2 = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 2), 0, HostOp::OpenTab(params));
+        assert!(h.submit(&open2).unwrap().accepted().is_some());
+
+        // Bushel-wide grant waiting on verifier ADMIN for caveat 88.
+        let bus_grant = AuthGrant {
+            root: PAYER,
+            holder: PAYEE,
+            scope: GrantScope::Bushel(TAB_BUSHEL),
+            ops_mask: 1 << TAB_SETTLE_BIT,
+            offset: 0,
+            cap: 500,
+            expiry_era: u64::MAX,
+            caveats: vec![ThirdPartyCaveat { verifier: ADMIN, caveat_id: 88 }],
+        };
+        let own = AuthGrant::own(PAYER);
+        let chain = vec![link(&k, &own, bus_grant)];
+        let mk_discharge = |scope: GrantScope, nonce: u64, call_bind: Option<Digest50>| {
+            let token = DischargeToken {
+                verifier: ADMIN,
+                caveat_id: 88,
+                subject: PAYEE,
+                target_scope: scope,
+                discharge_nonce: nonce,
+                call_bind,
+                expiry_era: 20,
+            };
+            SignedDischarge { token, tag: k.tag(ADMIN, &discharge_message(&token)).unwrap() }
+        };
+        let settle_on = |inst: InstanceId, seq: u64, tick: u64, discharges: Vec<SignedDischarge>| {
+            signed_with(
+                &k,
+                PAYEE,
+                PAYER,
+                chain.clone(),
+                CallEvidence { amplifier: None, discharges },
+                (TAB_BUSHEL, inst),
+                seq,
+                HostOp::Tab(TabOp::Settle { tick }),
+            )
+        };
+
+        // 1. Cross-target refusal: a discharge scoped to escrow 1 CANNOT settle sibling escrow 2!
+        let d_obj1 = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1001, None);
+        assert_eq!(
+            h.submit(&settle_on(2, 1, 10, vec![d_obj1.clone()])).unwrap().refusal(),
+            Some(Refusal::Tab(TabRefusal::UnauthorizedCaller))
+        );
+        assert_eq!(h.tab(TAB_BUSHEL, 2).unwrap().settled, 0);
+        // Refused call did NOT consume the discharge; it still works ONCE on escrow 1.
+        assert!(!h.discharge_consumed(ADMIN, 1001));
+        assert!(h.submit(&settle_on(1, 1, 10, vec![d_obj1.clone()])).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 10);
+        assert!(h.discharge_consumed(ADMIN, 1001));
+
+        // 2. Non-replayable: presenting the SAME discharge again on escrow 1 at seq 2 is refused!
+        assert_eq!(
+            h.submit(&settle_on(1, 2, 20, vec![d_obj1.clone()])).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::DischargeReplayed))
+        );
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 10);
+
+        // 3. Duplicate nonce within a single call is refused!
+        let d_dup = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1002, None);
+        assert_eq!(
+            h.submit(&settle_on(1, 2, 20, vec![d_dup.clone(), d_dup])).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::DischargeReplayed))
+        );
+
+        // 4. Call-bound discharge: bound to the exact action_digest of `(escrow 1, seq 2, tick 25)`.
+        let draft_tick25 = settle_on(1, 2, 25, Vec::new());
+        let bind_digest = draft_tick25.action_digest();
+        let d_call = mk_discharge(GrantScope::Object(TAB_BUSHEL, 1), 1003, Some(bind_digest));
+        // Wrong tick (30 instead of 25) on the SAME escrow & seq is refused!
+        assert_eq!(
+            h.submit(&settle_on(1, 2, 30, vec![d_call.clone()])).unwrap().refusal(),
+            Some(Refusal::Tab(TabRefusal::UnauthorizedCaller))
+        );
+        // Exact bound call succeeds ONCE, then replays fail with DischargeReplayed!
+        assert!(h.submit(&settle_on(1, 2, 25, vec![d_call.clone()])).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 25);
+        assert_eq!(
+            h.submit(&settle_on(1, 3, 30, vec![d_call])).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::DischargeReplayed))
+        );
+
+        // 5. Self-bound target check (Open Item #3): a context whose `target` names escrow 1
+        //    is refused when dispatched directly onto sibling escrow 2 or onto the class object.
+        let ctx_obj1 = payee_ctx(500);
+        assert_eq!(ctx_obj1.acts_for_self((TAB_BUSHEL, 1), TAB_SETTLE_BIT), PAYER);
+        assert_eq!(ctx_obj1.acts_for_self((TAB_BUSHEL, 2), TAB_SETTLE_BIT), PAYEE);
+        assert_eq!(
+            tab_step_on((TAB_BUSHEL, 2), &ctx_obj1, &open_tab_state(), &TabOp::Settle { tick: 10 }),
+            StepOutcome::Refused(TabRefusal::UnauthorizedCaller)
+        );
+        assert_eq!(
+            meta_step_on(&AnyFloor, (META_BUSHEL_ID, TAB_BUSHEL), &ctx_obj1, &class(Vec::new()), &MetaOp::Migrate { to: OrderingDomain::LocalPeer }),
+            StepOutcome::Refused(MetaRefusal::UnauthorizedCaller)
+        );
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn an_upgrade_that_bricks_instances_or_orphans_their_commitments_is_refused() {
+        let k = keyring();
+        let method = |selector: u64, circuit: Digest50| MethodEntry { selector, circuit, confluent: false, reads_era: false };
+        let exit = [0xE1u8; 50];
+        let genesis_table = vec![method(0, [0x51; 50]), method(9, exit)];
+        let genesis = MetaState { vk: table_digest(&genesis_table), floor_spec: exit_floor(&exit), method_table: genesis_table.clone(), ..class(Vec::new()) };
+        let mut h = BushelHost::new(k.clone(), ExitFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: genesis.clone(), cert: exit_cert(&genesis_table, &[]) });
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+        let upgrade = |seq: u64, table: &[MethodEntry], new_layout: Digest50, appended: &[u8]| {
+            let op = MetaOp::UpgradeVk { new_table: table.to_vec(), new_layout, cert: exit_cert(table, appended) };
+            signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), seq, HostOp::Meta(op))
+        };
+        let regression = Some(Refusal::Meta(MetaRefusal::FloorRegression));
+        let incompatible = Some(Refusal::Meta(MetaRefusal::LayoutIncompatible));
+
+        // A table with no method refuses every call. The controller cannot install it.
+        assert_eq!(h.upgrade_bushel_vk(&upgrade(1, &[], LAYOUT, &[])).unwrap().refusal(), regression);
+        // Nor a table that drops the exit and keeps something else.
+        assert_eq!(h.upgrade_bushel_vk(&upgrade(1, &[method(0, [0x52; 50])], LAYOUT, &[])).unwrap().refusal(), regression);
+        assert_eq!(h.class(TAB_BUSHEL), Some(&genesis));
+        // New code that keeps the exit is installed; the layout and its epoch stay.
+        let live = [method(0, [0x52; 50]), method(9, exit)];
+        assert!(h.upgrade_bushel_vk(&upgrade(1, &live, LAYOUT, &[])).unwrap().accepted().is_some());
+        let class_now = h.class(TAB_BUSHEL).unwrap();
+        assert_eq!((class_now.vk, class_now.layout, class_now.layout_epoch), (table_digest(&live), LAYOUT, 0));
+
+        // Another layout that the certificate does not derive from the current one.
+        assert_eq!(h.upgrade_bushel_vk(&upgrade(2, &live, [2u8; 50], &[])).unwrap().refusal(), incompatible);
+        assert_eq!(h.upgrade_bushel_vk(&upgrade(2, &live, [2u8; 50], b"memo")).unwrap().refusal(), incompatible);
+        assert_eq!(h.class(TAB_BUSHEL).unwrap().layout_epoch, 0);
+        // The current layout with a field appended: every old commitment still reads.
+        let next = appended_layout(&LAYOUT, b"memo");
+        assert!(h.upgrade_bushel_vk(&upgrade(2, &live, next, b"memo")).unwrap().accepted().is_some());
+        assert_eq!((h.class(TAB_BUSHEL).unwrap().layout, h.class(TAB_BUSHEL).unwrap().layout_epoch), (next, 1));
+        // An upgrade that keeps the layout keeps the epoch.
+        assert!(h.upgrade_bushel_vk(&upgrade(3, &live, next, &[])).unwrap().accepted().is_some());
+        assert_eq!(h.class(TAB_BUSHEL).unwrap().layout_epoch, 1);
+        assert!(h.verify_log());
+    }
+
+    const SPINE: OrderingDomain = OrderingDomain::CheckpointSpine { domain_id: [0xA1; 50] };
+    const FED: OrderingDomain = OrderingDomain::Federation { root_id: [5u8; 50], stale_grace_eras: 3 };
+
+    fn class_on(domain: OrderingDomain) -> MetaState {
+        MetaState { anchor_domain: domain, ..class(Vec::new()) }
+    }
+
+    /// A host that is the anchor of `domain`, with the tab bushel registered on it and escrow
+    /// `1` open at sequence number `1`.
+    fn host_on(domain: OrderingDomain) -> (BushelHost<MacKeyring, AnyFloor>, MacKeyring) {
+        let k = keyring();
+        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        h.set_home(domain);
+        let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class_on(domain), cert: vec![3u8; 50] });
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        assert!(h.submit(&open).unwrap().accepted().is_some());
+        (h, k)
+    }
+
+    /// [`host_on`], with the escrow held off-spine at sequence number `2`. Every host built this
+    /// way has journaled the same three calls.
+    fn held_host() -> (BushelHost<MacKeyring, AnyFloor>, MacKeyring) {
+        let (mut h, k) = host_on(SPINE);
+        let hold = signed(&k, PAYEE, PAYEE, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::Hold);
+        assert!(h.submit(&hold).unwrap().accepted().is_some());
+        assert!(h.is_held(TAB_BUSHEL, 1));
+        (h, k)
+    }
+
+    fn settle_call(k: &MacKeyring, seq: u64, tick: u64) -> SignedCall {
+        signed(k, PAYEE, PAYER, allowance(k, 500), (TAB_BUSHEL, 1), seq, HostOp::Tab(TabOp::Settle { tick }))
+    }
+
+    fn roll_call(k: &MacKeyring, seq: u64, new_expiry: u64) -> SignedCall {
+        signed(k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), seq, HostOp::Tab(TabOp::Roll { new_expiry }))
+    }
+
+    fn paid(amount: u64) -> Vec<AssetDelta> {
+        vec![AssetDelta { asset: TAB_BUSHEL, delta: 0u64.wrapping_sub(amount) }]
+    }
+
+    #[test]
+    fn two_sovereign_hosts_run_a_session_off_spine_and_settle_in_one_touch() {
+        let (mut anchor, k) = held_host();
+        let (mut payer_host, _) = held_host();
+        let (mut payee_host, _) = held_host();
+        // Registration, opening and the hold: three anchored entries on every host.
+        let touches = anchor.spine_touches();
+        assert_eq!(touches, 3);
+        let anchor_entries = anchor.log().len();
+
+        // The payee draws five ticks; the first turn carries a ZkSlab proof of its step.
+        let mut seq = 2;
+        for tick in [100u64, 250, 300, 420, 500] {
+            let call = settle_call(&k, seq, tick);
+            let proof = (tick == 100).then(|| payee_host.offspine_prove_step(&call, BinZkProfile::Everyday80, [0xA5; 32]).unwrap());
+            let (made, turn) = payee_host.offspine_propose(&call, None).unwrap();
+            assert_eq!(made.accepted().unwrap().domain, OrderingDomain::LocalPeer);
+            let mut turn = turn.unwrap();
+            turn.step_proof = proof;
+            assert_eq!(payer_host.offspine_accept(&turn).unwrap().accepted(), Some(&turn.receipt));
+            seq += 1;
+        }
+        // The payer extends the lease, the other way round.
+        let (_, turn) = payer_host.offspine_propose(&roll_call(&k, seq, 400), None).unwrap();
+        let turn = turn.unwrap();
+        // A turn whose receipt claims another state is not applied.
+        let mut lying = turn.clone();
+        lying.receipt.next_commit = [9u8; 50];
+        assert_eq!(payee_host.offspine_accept(&lying), Err(HostError::PeerDisagrees { what: "receipt" }));
+        assert_eq!(payee_host.tab_seq(TAB_BUSHEL, 1), Some(7));
+        assert!(payee_host.offspine_accept(&turn).unwrap().accepted().is_some());
+
+        // Six steps, and no anchor saw any of them.
+        assert_eq!(anchor.log().len(), anchor_entries);
+        assert_eq!((payer_host.spine_touches(), payee_host.spine_touches()), (touches, touches));
+        assert_eq!(payer_host.tab(TAB_BUSHEL, 1), payee_host.tab(TAB_BUSHEL, 1));
+        assert_eq!(anchor.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+
+        // Both parties fold the same settlement.
+        let s = payee_host.fold_settlement(TAB_BUSHEL, 1).unwrap();
+        assert_eq!(payer_host.fold_settlement(TAB_BUSHEL, 1).as_ref(), Some(&s));
+        assert_eq!((s.turns, s.final_state.settled, s.final_state.expiry), (6, 500, 400));
+        assert_eq!(s.deltas, paid(500));
+        let cosign = |s: &Settlement, p: PrincipalId| (p, k.tag(p, &s.message()).unwrap());
+
+        // One party is not the cohort.
+        assert_eq!(anchor.settle_offspine(&s, &[cosign(&s, PAYEE)]).refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NotUnanimous)));
+        // A signature on another settlement is not a signature on this one.
+        let mut other = s.clone();
+        other.turns = 7;
+        assert_eq!(
+            anchor.settle_offspine(&s, &[cosign(&s, PAYEE), cosign(&other, PAYER)]).refusal(),
+            Some(Refusal::OffSpine(OffSpineRefusal::NotUnanimous))
+        );
+        // Both parties signing a state beyond the budget does not move the anchor.
+        let mut greedy = s.clone();
+        greedy.final_state.settled = 2000;
+        greedy.next_commit = tab_commit(TAB_BUSHEL, 1, 8, &greedy.final_state);
+        greedy.deltas = paid(2000);
+        assert_eq!(
+            anchor.settle_offspine(&greedy, &[cosign(&greedy, PAYER), cosign(&greedy, PAYEE)]).refusal(),
+            Some(Refusal::OffSpine(OffSpineRefusal::BrokenChain))
+        );
+        assert_eq!(anchor.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+
+        // The settlement: one anchored entry for the whole session.
+        let cosigs = [cosign(&s, PAYER), cosign(&s, PAYEE)];
+        let settled = anchor.settle_offspine(&s, &cosigs);
+        assert_eq!(settled.accepted().map(|r| (r.deltas.clone(), r.domain)), Some((paid(500), SPINE)));
+        assert_eq!(anchor.spine_touches(), touches + 1);
+        assert_eq!(anchor.tab(TAB_BUSHEL, 1), payee_host.tab(TAB_BUSHEL, 1));
+        assert_eq!(anchor.tab_seq(TAB_BUSHEL, 1), payee_host.tab_seq(TAB_BUSHEL, 1));
+        // It is good once.
+        assert_eq!(anchor.settle_offspine(&s, &cosigs).refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NotHeld)));
+        // The parties release their own holds with it, and the escrow is an ordinary one again.
+        assert!(payer_host.settle_offspine(&s, &cosigs).accepted().is_some());
+        assert!(payee_host.settle_offspine(&s, &cosigs).accepted().is_some());
+        assert!(!payee_host.is_held(TAB_BUSHEL, 1));
+        assert!(anchor.submit(&roll_call(&k, 8, 500)).unwrap().accepted().is_some());
+        assert!(anchor.verify_log() && payer_host.verify_log() && payee_host.verify_log());
+    }
+
+    #[test]
+    fn a_contested_exit_folds_the_chain_and_a_stale_exit_is_only_a_prefix() {
+        let (mut anchor, k) = held_host();
+        let (mut payee_host, _) = held_host();
+        let calls: Vec<SignedCall> = [100u64, 250, 400].iter().enumerate().map(|(n, &tick)| settle_call(&k, 2 + n as u64, tick)).collect();
+        for call in &calls {
+            assert!(payee_host.offspine_propose(call, None).unwrap().1.is_some());
+        }
+
+        // While the escrow is held the anchor takes no single step that needs no anchor.
+        assert_eq!(anchor.submit(&calls[0]).unwrap().refusal(), Some(Refusal::OffSpine(OffSpineRefusal::HeldOffSpine)));
+        // A deadline is not read off-spine.
+        let expire = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 5, HostOp::Tab(TabOp::Expire));
+        assert_eq!(payee_host.offspine_propose(&expire, None).unwrap().0.refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NeedsAnchor)));
+        // A stranger's call is not a step of the cohort.
+        let stranger = signed(&k, STRANGER, STRANGER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 5 }));
+        assert_eq!(anchor.exit_contested(&[stranger]).unwrap().refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NeedsAnchor)));
+        // A chain with a call left out is not a chain, and none of it is applied.
+        let gap = [calls[0].clone(), calls[2].clone()];
+        assert_eq!(anchor.exit_contested(&gap).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::WrongSequence)));
+        assert_eq!((anchor.tab(TAB_BUSHEL, 1).unwrap().settled, anchor.tab_seq(TAB_BUSHEL, 1)), (0, Some(2)));
+
+        // An exit with only the first call is accepted: it is a prefix of the chain.
+        let touches = anchor.spine_touches();
+        assert_eq!(anchor.exit_contested(&calls[..1]).unwrap().accepted().unwrap().deltas, paid(100));
+        // The payee shows the rest, and nothing is lost.
+        assert_eq!(anchor.exit_contested(&calls[1..]).unwrap().accepted().unwrap().deltas, paid(300));
+        assert_eq!(anchor.spine_touches(), touches + 2);
+        assert_eq!(anchor.tab(TAB_BUSHEL, 1), payee_host.tab(TAB_BUSHEL, 1));
+        assert_eq!(anchor.tab_seq(TAB_BUSHEL, 1), payee_host.tab_seq(TAB_BUSHEL, 1));
+        // A call of the chain is good once.
+        assert_eq!(anchor.exit_contested(&calls[..1]).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::WrongSequence)));
+        // The deadline call still goes to the anchor, and is refused before the grace has passed.
+        assert_eq!(anchor.submit(&expire).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::GraceNotElapsed)));
+        assert!(anchor.verify_log());
+    }
+
+    #[test]
+    fn a_filled_membrane_rides_an_off_spine_turn() {
+        use crate::residual_membrane::{canonical_vault_caveat_spec, capture_membrane, prove_membrane_fill};
+        let (mut payer_host, k) = held_host();
+        let (mut payee_host, _) = held_host();
+        // The payer's vault state stays with the payer: the payee gets the residual circuit and
+        // a commitment.
+        let (tables, spec) = canonical_vault_caveat_spec();
+        let captured = capture_membrane(&tables, &spec, &[0, 0x3, 100], &[1000, 2], [9, 8, 7, 6]).unwrap();
+        for host in [&mut payer_host, &mut payee_host] {
+            assert!(host.pin_membrane(TAB_BUSHEL, 1, captured.vk_residual.clone(), captured.c_membrane, BinZkProfile::Everyday80));
+        }
+        // The payee's holes, filled by the payer and proved.
+        let (stmt, proof) = prove_membrane_fill(&captured, &[100, 1, 2], BinZkProfile::Everyday80, [7u8; 32]).unwrap();
+        assert_eq!(stmt.outputs, vec![1, 325]);
+        let (_, turn) = payer_host.offspine_propose(&roll_call(&k, 2, 400), Some((stmt, proof))).unwrap();
+        let turn = turn.unwrap();
+
+        // A fill with another output is not the one proved.
+        let mut forged = turn.clone();
+        forged.membrane.as_mut().unwrap().0.outputs[1] = 1;
+        assert_eq!(payee_host.offspine_accept(&forged), Err(HostError::PeerDisagrees { what: "membrane fill proof" }));
+        assert_eq!(payee_host.tab_seq(TAB_BUSHEL, 1), Some(2));
+        assert!(payee_host.offspine_accept(&turn).unwrap().accepted().is_some());
+        // The fill is part of what both parties sign.
+        let s = payer_host.fold_settlement(TAB_BUSHEL, 1).unwrap();
+        assert_eq!(payee_host.fold_settlement(TAB_BUSHEL, 1).as_ref(), Some(&s));
+
+        // The same step without the fill folds to another chain.
+        let (mut bare, _) = held_host();
+        assert!(bare.offspine_propose(&roll_call(&k, 2, 400), None).unwrap().1.is_some());
+        let t = bare.fold_settlement(TAB_BUSHEL, 1).unwrap();
+        assert_eq!((t.next_commit, t.final_state), (s.next_commit, s.final_state));
+        assert_ne!(t.chain, s.chain);
+        // No membrane pinned, no fill accepted.
+        let (mut unpinned, _) = held_host();
+        assert_eq!(unpinned.offspine_accept(&turn), Err(HostError::PeerDisagrees { what: "no membrane is pinned" }));
+    }
+
+    #[test]
+    fn two_phase_migration_leaves_no_window_in_which_both_anchors_accept() {
+        let (mut src, k) = host_on(SPINE);
+        let mut dst = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        dst.set_home(FED);
+        let freeze = |caller: PrincipalId, seq: u64, to: OrderingDomain| signed(&k, caller, caller, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), seq, HostOp::Freeze { to });
+
+        // A live source has no finality receipt, and a made-up one activates nothing.
+        assert_eq!(src.finality_receipt(TAB_BUSHEL), None);
+        let made_up = FinalityReceipt { bushel_id: TAB_BUSHEL, source: SPINE, target: FED, commit: [0u8; 50], epoch: 0 };
+        let live = BushelSnapshot { class: src.class(TAB_BUSHEL).unwrap().clone(), class_seq: 1, tabs: Vec::new() };
+        assert_eq!(dst.activate_on_target(&made_up, &live, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::NoFinality)));
+        assert!(src.submit(&roll_call(&k, 1, 150)).unwrap().accepted().is_some());
+
+        // Phase one, by the controller only.
+        assert_eq!(src.submit(&freeze(STRANGER, 1, FED)).unwrap().refusal(), Some(Refusal::Meta(MetaRefusal::UnauthorizedCaller)));
+        assert!(src.submit(&freeze(ADMIN, 1, FED)).unwrap().accepted().is_some());
+        let receipt = src.finality_receipt(TAB_BUSHEL).unwrap();
+        let snapshot = src.frozen_snapshot(TAB_BUSHEL).unwrap();
+        assert_eq!((receipt.source, receipt.target, receipt.epoch), (SPINE, FED, 0));
+
+        // Between the phases neither anchor takes the next call.
+        let next = roll_call(&k, 2, 200);
+        assert_eq!(src.submit(&next).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
+        assert!(dst.submit(&next).unwrap().accepted().is_none());
+
+        // The receipt activates the snapshot it commits to, on the anchor it names.
+        let mut altered = snapshot.clone();
+        altered.tabs[0].1.settled = 999;
+        assert_eq!(dst.activate_on_target(&receipt, &altered, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::SnapshotMismatch)));
+        let mut elsewhere = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        assert_eq!(elsewhere.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::WrongTarget)));
+
+        // Phase two. Now the target takes the call and the source still does not.
+        assert!(dst.activate_on_target(&receipt, &snapshot, &src).accepted().is_some());
+        assert_eq!((dst.class(TAB_BUSHEL).unwrap().anchor_domain, dst.anchor_epoch(TAB_BUSHEL)), (FED, 1));
+        assert_eq!(dst.tab(TAB_BUSHEL, 1), src.tab(TAB_BUSHEL, 1));
+        assert_eq!(src.submit(&next).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
+        assert!(dst.submit(&next).unwrap().accepted().is_some());
+        // The receipt activates once.
+        assert_eq!(dst.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::StaleEpoch)));
+
+        // And back again, at the next epoch.
+        assert!(dst.submit(&freeze(ADMIN, 3, SPINE)).unwrap().accepted().is_some());
+        let back = dst.finality_receipt(TAB_BUSHEL).unwrap();
+        assert_eq!((back.source, back.target, back.epoch), (FED, SPINE, 1));
+        assert!(src.activate_on_target(&back, &dst.frozen_snapshot(TAB_BUSHEL).unwrap(), &dst).accepted().is_some());
+        assert_eq!((src.anchor_epoch(TAB_BUSHEL), src.is_frozen(TAB_BUSHEL), dst.is_frozen(TAB_BUSHEL)), (2, false, true));
+        // The first receipt does not bring the target back: its source is live again.
+        assert_eq!(dst.activate_on_target(&receipt, &snapshot, &src).refusal(), Some(Refusal::Migration(MigrationRefusal::NoFinality)));
+        let after = roll_call(&k, 3, 300);
+        assert_eq!(dst.submit(&after).unwrap().refusal(), Some(Refusal::Migration(MigrationRefusal::Frozen)));
+        assert!(src.submit(&after).unwrap().accepted().is_some());
+        assert!(src.verify_log() && dst.verify_log());
+    }
+
+    // --- sparse objects ------------------------------------------------------------------
+
+    /// `PanZk.Bushel.mroot` over a dense array of `2 ^ depth` cells.
+    fn dense_mroot(cells: &[u64]) -> Digest50 {
+        if cells.len() == 1 {
+            return cell_leaf(cells[0]);
+        }
+        let (l, r) = cells.split_at(cells.len() / 2);
+        cell_node(&dense_mroot(l), &dense_mroot(r))
+    }
+
+    fn payee_ctx(cap: u64) -> AuthCtx {
+        AuthCtx {
+            caller: PAYEE,
+            grant: payee_grant(1 << TAB_SETTLE_BIT, 0, cap),
+            target: (TAB_BUSHEL, 1),
+            verified_era: 0,
+            amplifier: None,
+            discharges: Vec::new(),
+            call_digest: None,
+        }
+    }
+
+    fn open_tab_state() -> TabState {
+        TabState { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, settled: 0, closed: 0, payer: PAYER, payee: PAYEE }
+    }
+
+    /// An object of `2 ^ depth` cells with an escrow at `cell_map` and other cells in use.
+    fn sparse_object_with_tab(depth: u32, cell_map: &[u64; TAB_NCELLS]) -> SparseMerkleObject {
+        let mut obj = SparseMerkleObject::new(depth).unwrap();
+        for (k, v) in cell_map.iter().zip(tab_image_cells(&open_tab_state(), &[])) {
+            assert!(obj.set(*k, v));
+        }
+        for (i, k) in [0u64, 6, 999, 12346, (1 << depth) - 2].into_iter().enumerate() {
+            assert!(!cell_map.contains(&k));
+            assert!(obj.set(k, 0xA000 + i as u64));
+        }
+        obj
+    }
+
+    #[test]
+    fn a_sparse_object_commits_the_dense_merkle_root_and_opens_one_cell_by_one_path() {
+        let mut obj = SparseMerkleObject::new(4).unwrap();
+        let mut dense = [0u64; 16];
+        assert_eq!(obj.root(), dense_mroot(&dense));
+        for (k, v) in [(0u64, 7u64), (5, 11), (15, 13), (5, 0), (9, 3)] {
+            assert!(obj.set(k, v));
+            dense[k as usize] = v;
+            assert_eq!(obj.root(), dense_mroot(&dense));
+        }
+        assert!(!obj.set(16, 1));
+        for k in 0..16u64 {
+            let o = obj.open(k).unwrap();
+            assert_eq!(o.value, dense[k as usize]);
+            assert_eq!(sparse_fold(4, k, o.value, &o.path), Some(obj.root()));
+            assert_ne!(sparse_fold(4, k, o.value ^ 1, &o.path), Some(obj.root()));
+            // The same word and path at the neighbouring cell verify only when the neighbour
+            // holds that word too.
+            assert_eq!(sparse_fold(4, k ^ 1, o.value, &o.path) == Some(obj.root()), dense[(k ^ 1) as usize] == o.value);
+        }
+        assert_eq!(sparse_fold(4, 16, 0, &obj.path(0).unwrap()), None);
+    }
+
+    fn sparse_settle_runs(depth: u32, cell_map: &[u64; TAB_NCELLS]) {
+        let circuit = TabCircuit::default_pinned().unwrap();
+        let mut obj = sparse_object_with_tab(depth, cell_map);
+        let before = obj.clone();
+        let pre_root = obj.root();
+        let ctx = payee_ctx(1000);
+        let op = TabOp::Settle { tick: 300 };
+        let args = op.args(&ctx);
+
+        let turn = obj.execute_turn(&circuit, cell_map, &args).unwrap().unwrap();
+        assert_eq!(turn.openings.len(), TAB_NCELLS);
+        assert!(turn.openings.iter().all(|o| o.path.len() == depth as usize));
+        assert_eq!(turn.updates.len(), TAB_WRITTEN_CELLS.len());
+
+        // The verifier holds the root only.
+        let post_root = apply_sparse_merkle_turn(&circuit, depth, cell_map, &pre_root, &args, &turn).unwrap().unwrap();
+        assert_eq!(post_root, obj.root());
+        assert_ne!(post_root, pre_root);
+
+        // The cells of the escrow are those of the host's own step.
+        let StepOutcome::Accepted((s2, ds)) = tab_step(&ctx, &open_tab_state(), &op) else { panic!("the step is accepted") };
+        assert_eq!(s2.settled, 300);
+        for (k, v) in cell_map.iter().zip(tab_image_cells(&s2, &ds)) {
+            assert_eq!(obj.get(*k), v);
+        }
+        // Every other cell is as it was.
+        for k in [0u64, 6, 999, 12346, (1 << depth) - 2, 1, 2, 3] {
+            assert_eq!(obj.get(k), before.get(k));
+        }
+
+        // The same turn does not apply twice: its openings are of the old root.
+        assert_eq!(apply_sparse_merkle_turn(&circuit, depth, cell_map, &post_root, &args, &turn).unwrap(), Err(SparseRefusal::BadOpening { slot: 0 }));
+
+        // A call the operation refuses moves nothing.
+        let stale = TabOp::Settle { tick: 200 }.args(&ctx);
+        let refused = obj.execute_turn(&circuit, cell_map, &stale).unwrap().unwrap();
+        assert!(refused.updates.is_empty());
+        assert_eq!(obj.root(), post_root);
+        assert_eq!(apply_sparse_merkle_turn(&circuit, depth, cell_map, &post_root, &stale, &refused).unwrap(), Err(SparseRefusal::StepRefused));
+    }
+
+    #[test]
+    fn a_sparse_turn_runs_the_pinned_escrow_circuit_over_ten_cells_of_2_16() {
+        sparse_settle_runs(16, &TAB_CELL_MAP_16);
+    }
+
+    #[test]
+    fn a_sparse_turn_runs_the_pinned_escrow_circuit_over_ten_cells_of_2_20() {
+        sparse_settle_runs(20, &TAB_CELL_MAP_20);
+    }
+
+    #[test]
+    fn a_forged_path_a_repeated_cell_and_a_stale_leaf_are_refused() {
+        let circuit = TabCircuit::default_pinned().unwrap();
+        let (depth, cell_map) = (16, TAB_CELL_MAP_16);
+        let mut obj = sparse_object_with_tab(depth, &cell_map);
+        let pre_root = obj.root();
+        let ctx = payee_ctx(1000);
+        let args = TabOp::Settle { tick: 300 }.args(&ctx);
+        let verify = |map: &[u64], root: &Digest50, t: &SparseTurn| apply_sparse_merkle_turn(&circuit, depth, map, root, &args, t).unwrap();
+
+        let mut holder = obj.clone();
+        let turn = holder.execute_turn(&circuit, &cell_map, &args).unwrap().unwrap();
+        assert_eq!(verify(&cell_map, &pre_root, &turn), Ok(holder.root()));
+
+        // A forged sibling on the path of an opened cell.
+        let mut forged = turn.clone();
+        forged.openings[6].path[2][0] ^= 1;
+        assert_eq!(verify(&cell_map, &pre_root, &forged), Err(SparseRefusal::BadOpening { slot: 6 }));
+
+        // A forged sibling on the path of a written cell.
+        let mut forged = turn.clone();
+        forged.updates[1].path[15][7] ^= 0x80;
+        assert_eq!(verify(&cell_map, &pre_root, &forged), Err(SparseRefusal::BadUpdate { entry: 1 }));
+
+        // Two slots of the operation mapped to one cell.
+        let mut repeated = cell_map;
+        repeated[7] = repeated[6];
+        assert_eq!(verify(&repeated, &pre_root, &turn), Err(SparseRefusal::BadCellMap));
+        assert!(holder.clone().execute_turn(&circuit, &repeated, &args).unwrap().is_none());
+        let mut outside = cell_map;
+        outside[9] = 1 << depth;
+        assert_eq!(verify(&outside, &pre_root, &turn), Err(SparseRefusal::BadCellMap));
+
+        // A budget the object does not hold: the word no longer opens.
+        let mut rich = turn.clone();
+        rich.openings[1].value = 1_000_000;
+        assert_eq!(verify(&cell_map, &pre_root, &rich), Err(SparseRefusal::BadOpening { slot: 1 }));
+
+        // A stale leaf: the object moved on (`settled` is now 100) and the turn was made from
+        // the state before.
+        let first = obj.execute_turn(&circuit, &cell_map, &TabOp::Settle { tick: 100 }.args(&ctx)).unwrap().unwrap();
+        assert_eq!(first.updates.len(), TAB_WRITTEN_CELLS.len());
+        assert_eq!(verify(&cell_map, &obj.root(), &turn), Err(SparseRefusal::BadOpening { slot: 0 }));
+        // A turn made from the current state, but with the old `settled` as the leaf it replaces.
+        let mut current = obj.clone();
+        let fresh = current.execute_turn(&circuit, &cell_map, &args).unwrap().unwrap();
+        assert_eq!(verify(&cell_map, &obj.root(), &fresh), Ok(current.root()));
+        let mut stale_leaf = fresh.clone();
+        assert_eq!(stale_leaf.updates[1].old, 100);
+        stale_leaf.updates[1].old = 0;
+        assert_eq!(verify(&cell_map, &obj.root(), &stale_leaf), Err(SparseRefusal::BadUpdate { entry: 1 }));
+
+        // Updates that leave out a written cell, or write a word the circuit did not leave.
+        let mut short = turn.clone();
+        short.updates.pop();
+        assert_eq!(verify(&cell_map, &pre_root, &short), Err(SparseRefusal::WrongUpdates));
+        let mut other = turn.clone();
+        other.updates[1].new = 999;
+        assert_eq!(verify(&cell_map, &pre_root, &other), Err(SparseRefusal::WrongUpdates));
+    }
+
+    fn sparse_zk_settle_runs(depth: u32, cell_map: &[u64; TAB_NCELLS], seed: [u8; 32]) {
+        let circuit = TabCircuit::default_pinned().unwrap();
+        let mut obj = sparse_object_with_tab(depth, cell_map);
+        let before = obj.clone();
+        let pre_root = obj.root();
+        let ctx = payee_ctx(500);
+        let op = TabOp::Settle { tick: 300 };
+        let args = op.args(&ctx);
+
+        // Reveal `(tag=0, x=1, caller=2, actor=3, era=6)` while keeping grant slice bounds
+        // `(floor=4, ceil=5)` completely hidden inside the ZK witness!
+        let revealed_mask: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6);
+        let revealed_args = vec![args[0], args[1], args[2], args[3], args[6]];
+        let profile = BinZkProfile::Everyday80;
+
+        let turn = obj
+            .execute_turn_zk(&circuit, cell_map, &args, revealed_mask, profile, seed)
+            .unwrap()
+            .expect("ZK sparse turn succeeds");
+        assert_eq!(turn.openings.len(), TAB_NCELLS);
+        assert_eq!(turn.updates.len(), TAB_WRITTEN_CELLS.len());
+        assert_eq!(turn.post_root, obj.root());
+        assert_eq!(turn.revealed_args, revealed_args);
+        assert_eq!(turn.deltas, vec![AssetDelta { asset: TAB_BUSHEL, delta: 0u64.wrapping_sub(300) }]);
+
+        // Verifier holds ONLY `pre_root` and `revealed_args` (NEVER sees `floor=0, ceil=500` or runs `run_cells`).
+        let verified_root = apply_sparse_merkle_turn_zk(
+            &circuit,
+            depth,
+            cell_map,
+            &pre_root,
+            revealed_mask,
+            &revealed_args,
+            profile,
+            &turn,
+        )
+        .unwrap()
+        .expect("ZK sparse turn verifies");
+        assert_eq!(verified_root, obj.root());
+        assert_ne!(verified_root, pre_root);
+
+        // Untouched cells remain untouched.
+        for k in [0u64, 6, 999, 12346, (1 << depth) - 2] {
+            assert_eq!(obj.get(k), before.get(k));
+        }
+
+        // Tamper 1a: flip the wiring ZK sumcheck claimed value -> BadZkProof.
+        let mut bad_wiring = turn.clone();
+        bad_wiring.proof.wiring.value += dsig_binfield::BinExt::ONE;
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &bad_wiring,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+        // Tamper 1b: flip the word-ops ZK segment evaluation -> BadZkProof.
+        let mut bad_word = turn.clone();
+        bad_word.proof.word.seg_val += dsig_binfield::BinExt::ONE;
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &bad_word,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+        // Tamper 1c: profile downgrade (Everyday80 proof offered to Standard128 verifier) -> BadZkProof.
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                BinZkProfile::Standard128,
+                &turn,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+        // Tamper 1d: mismatched revealed argument (tampered era) -> BadZkProof.
+        let mut bad_arg_turn = turn.clone();
+        let mut bad_revealed = revealed_args.clone();
+        bad_revealed[4] = 99; // tampered era
+        bad_arg_turn.revealed_args = bad_revealed.clone();
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &bad_revealed,
+                profile,
+                &bad_arg_turn,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+
+        // Tamper 2: forge an output update word WITH a valid recomputed Merkle path & post_root -> BadZkProof!
+        let mut forged_obj = before.clone();
+        let mut forged_turn = turn.clone();
+        forged_turn.updates.clear();
+        for (idx_u, &j) in TAB_WRITTEN_CELLS.iter().enumerate() {
+            let cell_idx = cell_map[j];
+            let old = forged_obj.get(cell_idx);
+            let path = forged_obj.path(cell_idx).unwrap();
+            let new_val = if idx_u == 1 { turn.updates[idx_u].new + 1 } else { turn.updates[idx_u].new };
+            forged_obj.set(cell_idx, new_val);
+            forged_turn.updates.push(SparseUpdate { index: cell_idx, old, new: new_val, path });
+        }
+        forged_turn.post_root = forged_obj.root();
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &forged_turn,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+
+        // Tamper 3: wrong deltas -> WrongUpdates.
+        let mut bad_delta = turn.clone();
+        bad_delta.deltas[0].delta = bad_delta.deltas[0].delta.wrapping_add(1);
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &bad_delta,
+            )
+            .unwrap(),
+            Err(SparseRefusal::WrongUpdates)
+        );
+
+        // Tamper 4: wrong post_root -> PostRootMismatch.
+        let mut bad_post = turn.clone();
+        bad_post.post_root[0] ^= 0xFF;
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                cell_map,
+                &pre_root,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &bad_post,
+            )
+            .unwrap(),
+            Err(SparseRefusal::PostRootMismatch)
+        );
+
+        // Tamper 5: cross-object transplant to a DIFFERENT cell_map with IDENTICAL opened cell values -> BadZkProof!
+        let mut alt_map = *cell_map;
+        alt_map[0] = 1; // unused cell in `before`, distinct from `cell_map`
+        let mut alt_obj = sparse_object_with_tab(depth, &alt_map);
+        let alt_pre = alt_obj.root();
+        let alt_openings: Vec<SparseOpening> = alt_map.iter().map(|&k| alt_obj.open(k).unwrap()).collect();
+        let mut alt_updates = Vec::new();
+        for (idx_u, &j) in TAB_WRITTEN_CELLS.iter().enumerate() {
+            let cell_idx = alt_map[j];
+            let old = alt_obj.get(cell_idx);
+            let path = alt_obj.path(cell_idx).unwrap();
+            let new_val = turn.updates[idx_u].new;
+            alt_obj.set(cell_idx, new_val);
+            alt_updates.push(SparseUpdate { index: cell_idx, old, new: new_val, path });
+        }
+        let transplanted = SparseZkTurn {
+            openings: alt_openings,
+            updates: alt_updates,
+            post_root: alt_obj.root(),
+            ..turn.clone()
+        };
+        assert_eq!(
+            apply_sparse_merkle_turn_zk(
+                &circuit,
+                depth,
+                &alt_map,
+                &alt_pre,
+                revealed_mask,
+                &revealed_args,
+                profile,
+                &transplanted,
+            )
+            .unwrap(),
+            Err(SparseRefusal::BadZkProof)
+        );
+
+        // Refused step (tick past hidden slice ceil=500!) returns StepRefused and leaves object untouched.
+        let over_args = TabOp::Settle { tick: 600 }.args(&ctx);
+        let root_before_refusal = obj.root();
+        assert_eq!(
+            obj.execute_turn_zk(&circuit, cell_map, &over_args, revealed_mask, profile, seed).unwrap(),
+            Err(SparseRefusal::StepRefused)
+        );
+        assert_eq!(obj.root(), root_before_refusal);
+    }
+
+    #[test]
+    fn sparse_merkle_zk_turn_proves_and_verifies_tab_escrow_over_depth_16() {
+        sparse_zk_settle_runs(16, &TAB_CELL_MAP_16, [0x41; 32]);
+    }
+
+    #[test]
+    fn sparse_merkle_zk_turn_proves_and_verifies_tab_escrow_over_depth_20() {
+        sparse_zk_settle_runs(20, &TAB_CELL_MAP_20, [0x42; 32]);
+    }
+
+    // --- capabilities in slots -------------------------------------------------------------
+
+    const ALICE: PrincipalId = 21;
+    const BOB: PrincipalId = 22;
+    const CAROL: PrincipalId = 23;
+    const DAVE: PrincipalId = 24;
+
+    fn bob_tab_grant(holder: PrincipalId, cap: u64) -> AuthGrant {
+        AuthGrant { root: BOB, holder, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask: 1 << TAB_SETTLE_BIT, offset: 0, cap, expiry_era: u64::MAX, caveats: Vec::new() }
+    }
+
+    /// A capability that only points: no operation, no unit.
+    fn pointer(root: PrincipalId, holder: PrincipalId) -> AuthGrant {
+        AuthGrant { root, holder, scope: GrantScope::Any, ops_mask: 0, offset: 0, cap: 0, expiry_era: u64::MAX, caveats: Vec::new() }
+    }
+
+    /// Bob pays Carol through escrow `1`. Alice holds Bob's allowance of 500 units on it and a
+    /// pointer to Carol. Carol and Dave hold nothing.
+    fn cap_host() -> (BushelHost<MacKeyring, AnyFloor>, MacKeyring) {
+        let mut k = MacKeyring::new();
+        for p in [ADMIN, ALICE, BOB, CAROL, DAVE] {
+            k.enroll(p, [p as u8; 32]);
+        }
+        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class(Vec::new()), cert: vec![3u8; 50] });
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: BOB, payee: CAROL };
+        let open = signed(&k, BOB, BOB, Vec::new(), (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        assert!(h.submit(&open).unwrap().accepted().is_some());
+        let genesis = CapTable::genesis(&[(ALICE, 0, bob_tab_grant(ALICE, 500)), (ALICE, 1, pointer(CAROL, ALICE))]).unwrap();
+        assert!(h.install_cap_genesis(genesis));
+        (h, k)
+    }
+
+    fn slot_settle(h: &BushelHost<MacKeyring, AnyFloor>, k: &MacKeyring, caller: PrincipalId, slot: u32, tick: u64) -> SignedCall {
+        let seq = h.tab_seq(TAB_BUSHEL, 1).unwrap();
+        let mut c = SignedCall {
+            caller,
+            root: BOB,
+            authority: CallAuthority::Slot(slot),
+            evidence: CallEvidence::default(),
+            bushel_id: TAB_BUSHEL,
+            instance_id: 1,
+            seq,
+            op: HostOp::Tab(TabOp::Settle { tick }),
+            tag: Vec::new(),
+        };
+        c.tag = k.tag(caller, &c.message()).unwrap();
+        c
+    }
+
+    fn take(h: &mut BushelHost<MacKeyring, AnyFloor>, k: &MacKeyring, actor: PrincipalId, turn: CapTurn) -> Result<(), CapRefusal> {
+        let seq = h.cap_turn_seq(actor);
+        let tag = k.tag(actor, &cap_turn_message(actor, seq, &turn)).unwrap();
+        h.cap_turn(actor, seq, &turn, &tag)
+    }
+
+    #[test]
+    fn alice_introduces_carol_to_a_slice_of_bobs_escrow_and_dave_is_refused() {
+        let (mut h, k) = cap_host();
+        let no_cap = Some(Refusal::Auth(AuthFailure::NoCapability));
+
+        // Before the introduction Carol holds nothing on Bob.
+        assert!(!h.caps().edge(CAROL, BOB) && !h.caps().edge(BOB, CAROL));
+        let early = slot_settle(&h, &k, CAROL, 0, 60);
+        assert_eq!(h.submit(&early).unwrap().refusal(), no_cap);
+
+        // Alice hands Carol the units `[0, 100)` of the 500 she holds. Bob takes no turn.
+        let bob_before = h.caps().node_root(BOB);
+        let introduce = CapTurn::Delegate { cap_slot: 0, via_slot: 1, child: bob_tab_grant(CAROL, 100), dst_slot: 0 };
+        assert_eq!(take(&mut h, &k, ALICE, introduce.clone()), Ok(()));
+        assert!(h.caps().edge(CAROL, BOB) && !h.caps().edge(BOB, CAROL));
+        assert_eq!(h.caps().node_root(BOB), bob_before);
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 1), TAB_SETTLE_BIT).map(|g| g.cap), Ok(100));
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 1), TAB_ROLL_BIT), Err(CapRefusal::NotPermitted));
+        assert_eq!(h.caps().invoke_via_slot(CAROL, 0, (TAB_BUSHEL, 2), TAB_SETTLE_BIT), Err(CapRefusal::OutOfScope));
+
+        // Carol invokes Bob's escrow through her slot, within the slice.
+        let settle = slot_settle(&h, &k, CAROL, 0, 60);
+        assert!(h.submit(&settle).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
+        // Past the slice the escrow refuses her: the slot confers 100 units, not Alice's 500.
+        let over = slot_settle(&h, &k, CAROL, 0, 150);
+        assert!(matches!(h.submit(&over).unwrap().refusal(), Some(Refusal::Tab(_))));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
+
+        // Carol shows the capability in her slot against the commitment of her node.
+        let carol_root = h.caps().node_root(CAROL);
+        let (cap, openings) = h.caps().open_slot(CAROL, 0).unwrap();
+        assert_eq!(cap.ancestors, vec![h.caps().slot(ALICE, 0).unwrap().id]);
+        assert!(verify_cap_slot(&carol_root, 0, &cap, &openings));
+        let mut wider = cap.clone();
+        wider.grant.cap = 500;
+        assert!(!verify_cap_slot(&carol_root, 0, &wider, &openings));
+        assert!(!verify_cap_slot(&carol_root, 1, &cap, &openings));
+
+        // She cannot widen it, nor hand on more than she holds.
+        assert_eq!(take(&mut h, &k, CAROL, CapTurn::Mint { slot: 5 }), Ok(()));
+        let widen = CapTurn::Delegate { cap_slot: 0, via_slot: 5, child: bob_tab_grant(CAROL, 500), dst_slot: 6 };
+        assert_eq!(take(&mut h, &k, CAROL, widen), Err(CapRefusal::NotAnAttenuation));
+
+        // Dave has no path to Bob: no slot, nothing to delegate from, and nobody who holds Bob
+        // holds Dave.
+        let dave = slot_settle(&h, &k, DAVE, 0, 70);
+        assert_eq!(h.submit(&dave).unwrap().refusal(), no_cap);
+        let grab = CapTurn::Delegate { cap_slot: 0, via_slot: 0, child: bob_tab_grant(DAVE, 100), dst_slot: 0 };
+        assert_eq!(take(&mut h, &k, DAVE, grab.clone()), Err(CapRefusal::SlotEmpty));
+        assert_eq!(take(&mut h, &k, DAVE, CapTurn::Mint { slot: 0 }), Ok(()));
+        assert_eq!(take(&mut h, &k, DAVE, grab), Err(CapRefusal::NotAnAttenuation));
+        assert_eq!(take(&mut h, &k, DAVE, CapTurn::Revoke { slot: 0 }), Ok(()));
+        // Carol cannot hand hers to Dave either: she holds no capability to him.
+        let leak = CapTurn::Delegate { cap_slot: 0, via_slot: 5, child: bob_tab_grant(DAVE, 50), dst_slot: 1 };
+        assert_eq!(take(&mut h, &k, CAROL, leak), Err(CapRefusal::WrongRecipient));
+        assert!(!h.caps().edge(DAVE, BOB));
+        let dave = slot_settle(&h, &k, DAVE, 0, 70);
+        assert_eq!(h.submit(&dave).unwrap().refusal(), no_cap);
+        // A turn tagged by someone else is not Dave's to take for Alice.
+        let forged_tag = k.tag(DAVE, &cap_turn_message(ALICE, h.cap_turn_seq(ALICE), &introduce)).unwrap();
+        assert_eq!(h.cap_turn(ALICE, h.cap_turn_seq(ALICE), &introduce, &forged_tag), Err(CapRefusal::BadTurnTag));
+
+        // Alice revokes. Carol's slot is empty, her old opening is of a node that is gone, and
+        // a replay of the introduction is refused.
+        assert_eq!(take(&mut h, &k, ALICE, CapTurn::Revoke { slot: 0 }), Ok(()));
+        assert!(h.caps().slot(ALICE, 0).is_some() && h.caps().slot(CAROL, 0).is_none());
+        assert!(!h.caps().edge(CAROL, BOB));
+        assert!(!verify_cap_slot(&h.caps().node_root(CAROL), 0, &cap, &openings));
+        let late = slot_settle(&h, &k, CAROL, 0, 80);
+        assert_eq!(h.submit(&late).unwrap().refusal(), no_cap);
+        let replay_tag = k.tag(ALICE, &cap_turn_message(ALICE, 0, &introduce)).unwrap();
+        assert_eq!(h.cap_turn(ALICE, 0, &introduce, &replay_tag), Err(CapRefusal::WrongSequence));
+        assert!(h.caps().slot(CAROL, 0).is_none());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_capability_table_takes_its_genesis_once_and_a_slot_once() {
+        let (mut h, k) = cap_host();
+        assert!(!h.install_cap_genesis(CapTable::new()));
+        assert!(CapTable::genesis(&[(ALICE, 0, bob_tab_grant(CAROL, 1))]).is_none());
+        assert!(CapTable::genesis(&[(ALICE, 0, pointer(BOB, ALICE)), (ALICE, 0, pointer(CAROL, ALICE))]).is_none());
+        // A recipient's slot that is taken is not overwritten.
+        let first = CapTurn::Delegate { cap_slot: 0, via_slot: 1, child: bob_tab_grant(CAROL, 100), dst_slot: 0 };
+        let second = CapTurn::Delegate { cap_slot: 0, via_slot: 1, child: bob_tab_grant(CAROL, 400), dst_slot: 0 };
+        assert_eq!(take(&mut h, &k, ALICE, first), Ok(()));
+        assert_eq!(take(&mut h, &k, ALICE, second), Err(CapRefusal::SlotTaken));
+        assert_eq!(h.caps().slot(CAROL, 0).unwrap().grant.cap, 100);
+        // Carol drops it; the slot is free again and her node commits to nothing.
+        let empty = CapTable::new().node_root(CAROL);
+        assert_ne!(h.caps().node_root(CAROL), empty);
+        assert_eq!(take(&mut h, &k, CAROL, CapTurn::Drop { slot: 0 }), Ok(()));
+        assert_eq!(h.caps().node_root(CAROL), empty);
+        assert_eq!(take(&mut h, &k, CAROL, CapTurn::Drop { slot: 0 }), Err(CapRefusal::SlotEmpty));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn capability_turns_are_journaled_in_the_hash_chained_audit_log() {
+        let (mut h, k) = cap_host();
+        let take_logged = |h: &mut BushelHost<MacKeyring, AnyFloor>, actor: PrincipalId, turn: CapTurn| {
+            let seq = h.cap_turn_seq(actor);
+            let tag = k.tag(actor, &cap_turn_message(actor, seq, &turn)).unwrap();
+            h.cap_turn_logged(actor, seq, &turn, &tag)
+        };
+
+        // 1. Mint
+        let carol_pre = h.caps().node_root(CAROL);
+        let mint_sub = take_logged(&mut h, CAROL, CapTurn::Mint { slot: 5 }).unwrap();
+        let mint_r = mint_sub.cap_turn().expect("Mint journaled as CapTurnReceipt");
+        assert_eq!((mint_r.actor, mint_r.seq, mint_r.affected_node, mint_r.revoked_count), (CAROL, 0, CAROL, 0));
+        assert_eq!(mint_r.pre_root, carol_pre);
+        assert_eq!(mint_r.post_root, h.caps().node_root(CAROL));
+        assert_eq!(mint_r.cap_digest, h.caps().slot(CAROL, 5).map(cap_digest));
+
+        // 2. Delegate
+        let carol_before_del = h.caps().node_root(CAROL);
+        let del = CapTurn::Delegate { cap_slot: 0, via_slot: 1, child: bob_tab_grant(CAROL, 100), dst_slot: 0 };
+        let del_sub = take_logged(&mut h, ALICE, del).unwrap();
+        let del_r = del_sub.cap_turn().expect("Delegate journaled as CapTurnReceipt");
+        assert_eq!((del_r.actor, del_r.affected_node, del_r.revoked_count), (ALICE, CAROL, 0));
+        assert_eq!(del_r.pre_root, carol_before_del);
+        assert_eq!(del_r.post_root, h.caps().node_root(CAROL));
+        assert_eq!(del_r.cap_digest, h.caps().slot(CAROL, 0).map(cap_digest));
+
+        // 3. Revoke
+        let table_before_rev = h.caps().table_root();
+        let rev_sub = take_logged(&mut h, ALICE, CapTurn::Revoke { slot: 0 }).unwrap();
+        let rev_r = rev_sub.cap_turn().expect("Revoke journaled as CapTurnReceipt");
+        assert_eq!((rev_r.actor, rev_r.affected_node, rev_r.revoked_count), (ALICE, ALICE, 1));
+        assert_eq!(rev_r.pre_root, table_before_rev);
+        assert_eq!(rev_r.post_root, h.caps().table_root());
+        assert_ne!(rev_r.pre_root, rev_r.post_root);
+
+        // 4. Drop
+        let carol_before_drop = h.caps().node_root(CAROL);
+        let drop_sub = take_logged(&mut h, CAROL, CapTurn::Drop { slot: 5 }).unwrap();
+        let drop_r = drop_sub.cap_turn().expect("Drop journaled as CapTurnReceipt");
+        assert_eq!((drop_r.actor, drop_r.affected_node, drop_r.cap_digest), (CAROL, CAROL, None));
+        assert_eq!(drop_r.pre_root, carol_before_drop);
+        assert_eq!(drop_r.post_root, h.caps().node_root(CAROL));
+        assert!(h.verify_log());
+
+        // Tampering ANY journaled CapTurnReceipt breaks verify_log()!
+        let mut tampered = h.clone();
+        if let LogEntry::CapTurn(ref mut r) = tampered.log[del_sub.index] {
+            r.revoked_count = 99;
+        } else {
+            panic!("expected CapTurn entry");
+        }
+        assert!(!tampered.verify_log());
+    }
+
+    #[test]
+    fn dvch0001_payword_voucher_settles_incrementally_on_bushel_host_and_rejects_forgeries() {
+        use dregg_tab::{CheckpointedTabPayer, TabTickVerifier};
+
+        let (mut h, k) = host_with_tab(10);
+        let payword_id = [0x42u8; 32];
+        let allowance_id = [0xA1u8; 32];
+        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let max_ticks = 200u32;
+        let fee_per_tick = 5u64; // 200 * 5 = 1000 == tab.budget
+
+        let (mut payer_stream, pay_root) =
+            CheckpointedTabPayer::new(payword_id, allowance_id, chain_id, max_ticks, [0x77u8; 32]).unwrap();
+        let mut verifier = TabTickVerifier::new(
+            payword_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            fee_per_tick,
+            32,
+        )
+        .unwrap();
+
+        let pw_params = TabPaywordParams {
+            payword_id,
+            allowance_id,
+            chain_id,
+            pay_root,
+            max_ticks,
+            fee_per_tick,
+            max_step_ticks: 32,
+            worker: PAYEE,
+        };
+
+        // Stranger cannot pin PayWord root onto payer's escrow.
+        let bad_pin = signed(&k, STRANGER, STRANGER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pw_params));
+        assert_eq!(h.submit(&bad_pin).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::UnauthorizedCaller)));
+
+        // Payer pins `pay_root` onto open Tab escrow `(TAB_BUSHEL, 1)`.
+        let pin = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pw_params));
+        assert!(h.submit(&pin).unwrap().accepted().is_some());
+        assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().last_tip, pay_root);
+
+        // Stream 10 ticks through `TabTickVerifier` and settle the single `108 B` `DVCH0001` voucher!
+        for _ in 0..10 {
+            verifier.verify_tick(&payer_stream.next_tick().unwrap()).unwrap();
+        }
+        let v10 = verifier.current_voucher();
+        let v10_wire = v10.to_wire_bytes();
+        assert_eq!(&v10_wire[0..8], &TAB_VOUCHER_WIRE_MAGIC);
+        assert_eq!(v10_wire.len(), TAB_VOUCHER_WIRE_BYTES);
+
+        // Tampered magic, tampered preimage, and wrong tab_id MUST all be refused!
+        let mut bad_magic = v10_wire;
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_magic).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::MalformedVoucher))
+        );
+        let mut bad_pre = v10_wire;
+        bad_pre[90] ^= 1;
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_pre).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::InvalidPreimage))
+        );
+        let mut bad_tid = v10_wire;
+        bad_tid[10] ^= 1;
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_tid).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::TabIdMismatch))
+        );
+
+        // Honest `108 B` `DVCH0001` settlement advances `settled` by `10 * 5 = 50` and emits `-50` delta!
+        let sub10 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire).unwrap();
+        assert_eq!(sub10.accepted().unwrap().deltas, paid(50));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 50);
+        assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 10);
+        assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().last_tip, v10.preimage);
+
+        // Replaying the same `v10` voucher is refused (`StaleOrOutOfRange`).
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::StaleOrOutOfRange))
+        );
+
+        // Advance 40 more ticks (to tick 50): single jump `delta = 40 > max_step_ticks = 32` is
+        // refused BEFORE hashing (`StepTooLarge`), while an intermediate checkpoint at tick 35
+        // followed by tick 50 succeeds!
+        let mut v35_wire = [0u8; TAB_VOUCHER_WIRE_BYTES];
+        for t in 11..=50u32 {
+            verifier.verify_tick(&payer_stream.next_tick().unwrap()).unwrap();
+            if t == 35 {
+                v35_wire = verifier.current_voucher().to_wire_bytes();
+            }
+        }
+        let v50_wire = verifier.current_voucher().to_wire_bytes();
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::StepTooLarge))
+        );
+        let sub35 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v35_wire).unwrap();
+        assert_eq!(sub35.accepted().unwrap().deltas, paid(25 * fee_per_tick));
+        let sub50 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire).unwrap();
+        assert_eq!(sub50.accepted().unwrap().deltas, paid(15 * fee_per_tick));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 50 * fee_per_tick);
+        assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 50);
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn contested_exit_clock_freeze_beats_counterparty_stalling_but_rejects_pre_hold_expired_grants() {
+        // Hold is initiated at era 10; payer gave payee a grant expiring at era 15.
+        let (mut anchor, k) = host_on(SPINE);
+        anchor.set_anchor(AnchorView { root_era: 10, now_era: 10 });
+        let hold = signed(&k, PAYEE, PAYEE, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::Hold);
+        assert!(anchor.submit(&hold).unwrap().accepted().is_some());
+        assert_eq!(anchor.hold_era(TAB_BUSHEL, 1), Some(10));
+
+        // Grant expiring at era 15 (live at hold era 10!), plus a second grant that had ALREADY
+        // expired at era 9 (before hold era 10!).
+        let own = AuthGrant::own(PAYER);
+        let grant_exp15 = AuthGrant { expiry_era: 15, ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500) };
+        let chain_exp15 = vec![link(&k, &own, grant_exp15)];
+        let grant_exp9 = AuthGrant { expiry_era: 9, ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500) };
+        let chain_exp9 = vec![link(&k, &own, grant_exp9)];
+
+        let call1 = signed(&k, PAYEE, PAYER, chain_exp15.clone(), (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 150 }));
+        let call2 = signed(&k, PAYEE, PAYER, chain_exp15, (TAB_BUSHEL, 1), 3, HostOp::Tab(TabOp::Settle { tick: 350 }));
+        let pre_expired = signed(&k, PAYEE, PAYER, chain_exp9, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 50 }));
+
+        // Silent counterparty stalls well past grant expiry (era 15) all the way to era 40!
+        anchor.set_anchor(AnchorView { root_era: 40, now_era: 40 });
+
+        // 1. A grant that was ALREADY expired BEFORE the hold began (`9 < 10`) is STILL refused!
+        assert_eq!(
+            anchor.exit_contested(&[pre_expired]).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::GrantExpired))
+        );
+
+        // 2. Honest contested exit (even split into prefix + suffix at eras 40 and 45!) SUCCEEDS
+        //    because expiry is evaluated against the frozen hold era `10 <= 15`, NOT era `40`/`45`!
+        let r1 = anchor.exit_contested(&[call1]).unwrap();
+        assert_eq!(r1.accepted().unwrap().deltas, paid(150));
+        assert_eq!(anchor.hold_era(TAB_BUSHEL, 1), Some(10));
+        assert_eq!(anchor.contest_initiated_era(TAB_BUSHEL, 1), Some(40));
+
+        anchor.set_anchor(AnchorView { root_era: 45, now_era: 45 });
+        let r2 = anchor.exit_contested(&[call2]).unwrap();
+        assert_eq!(r2.accepted().unwrap().deltas, paid(200));
+        assert_eq!(anchor.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
+        assert!(anchor.verify_log());
     }
 }

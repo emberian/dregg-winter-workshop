@@ -22,11 +22,23 @@ refusals and receipts like any other.
   the id of every asset it issues, where it was (`upgrade_keeps_identity`); every object that was
   an instance of the bushel still is (`upgrade_keeps_instances`). An id computed from `vk` could
   not do this: `vk_derived_id_forks`.
-* **Upgrades are gated twice.** By authority: the caller must act for the policy's controller
-  (`meta_unauthorized_refused`). By non-regression: the new code must come with a certificate the
-  `FloorTheory` checks, and a checked certificate means every behaviour of the new code is one the
-  floor permits (`upgrade_accepted_refines_floor`). So the code of every reachable class object
-  refines its floor, and the floor never changes (`meta_floor_invariant`).
+* **Upgrades are gated three times.** By authority: the caller must act for the policy's
+  controller on this class object (`meta_unauthorized_refused`); a grant scoped to the bushel's
+  instances is not a grant on its class object (`tooth_tab_grant_cannot_upgrade_class`). By the
+  floor: the new code must come with a certificate the `FloorTheory` checks, and a checked
+  certificate means two things. Every behaviour of the new code is one the floor permits
+  (`upgrade_accepted_refines_floor`), and in every situation the floor counts as live the new
+  code admits a behaviour that makes progress out of it (`FloorTheory.FloorLive`). The second
+  half is what the first cannot say: code that refuses every call shows no behaviour, so it
+  refines every floor (`dead_code_refines_every_floor`), and it would leave every instance
+  where it stands for good. No certificate checks for it (`dead_code_has_no_certificate`), so
+  the upgrade is refused (`tooth_dead_upgrade_refused_by_metaStep`). The code of every
+  reachable class object refines its floor and keeps it live, and the floor never changes
+  (`meta_floor_invariant`, `upgrade_never_bricks`). By the layout: instance states are committed
+  under the class's `layout`, and an upgrade that names another layout needs the certificate to
+  show that every commitment the old one reads the new one reads
+  (`upgrade_keeps_commitments_readable`, `tooth_incompatible_layout_refused`). Each change of
+  layout advances `layoutEpoch` by one (`layout_change_advances_epoch`).
 * **Ordering domains are plural and can be left.** `migrate` moves a class to another
   `OrderingDomain` on the controller's authority, from any domain to any domain
   (`no_domain_inescapable`), and changes neither identity nor code (`migrate_keeps_code`).
@@ -35,8 +47,22 @@ refusals and receipts like any other.
   reported as a warning (`federation_stale_within_grace`), and refused after that; a local log is
   never stale; a checkpoint chain has no grace.
 
-What `FloorTheory` leaves abstract: what a behaviour is, and how a certificate is checked. The
-theorems hold for every such theory; none is instantiated here. -/
+* **Leaving a live anchor takes two phases.** `migrate` says where a class is anchored; the
+  anchors themselves move an object by `freezeOnSource`, a `FinalityReceipt` of the frozen slot,
+  and `activateOnTarget` (`migStep`). A frozen slot accepts no transition
+  (`frozen_source_refuses`), a target activates only on the receipt of a slot that is frozen for
+  it (`activate_needs_freeze`), and a receipt activates once (`receipt_single_use`). In every
+  world reached from one live anchor by any events in any order, refused ones included, at most
+  one anchor accepts a transition: `no_dual_spend_window_across_anchors`. The protocol completes
+  (`two_phase_moves_commitment`), and an accepted `migrate` is carried out by it
+  (`migrate_two_phase`). Activating without freezing leaves both anchors live
+  (`one_phase_migration_double_spends`).
+
+What `FloorTheory` leaves abstract: what a behaviour, a situation and progress are, what a
+layout reads, and how a certificate is checked. The theorems hold for every such theory;
+`PanZk.Bushel.TabFloorInstance` gives one, for the tab escrow. What the two-phase protocol
+assumes: an anchor can check that a `FinalityReceipt` is the one its source issued; `migStep`
+reads the source slot for that. -/
 
 namespace PanZk.Bushel
 
@@ -71,20 +97,41 @@ structure MetaState where
   upgradePolicy : AuthPolicy
   anchorDomain : OrderingDomain
   methodTable : List MethodEntry
+  /-- The digest of the schema the states of the class's instances are committed under. -/
+  layout : Digest50
+  /-- How many times the layout has changed. -/
+  layoutEpoch : Nat
 
 /-- The id of `MetaBushel`, the bushel whose instances are bushels. -/
 def metaBushelId : BushelId := 0#64
 
-/-- What "code refines a floor" means, and how it is certified. -/
+/-- What "code refines a floor and keeps it live" means, what a layout reads, and how both are
+certified. -/
 structure FloorTheory where
   Behaviour : Type
   /-- The behaviours a digest admits: of code, the ones it can show; of a floor, the ones it
   permits. -/
   admits : Digest50 → Behaviour → Prop
+  /-- The situations an instance can stand in. -/
+  Situation : Type
+  /-- The floor counts the situation as live: an instance standing in it still holds something
+  its owners must be able to move. -/
+  liveAt : Digest50 → Situation → Prop
+  /-- The behaviour makes progress out of the situation: an exit, or a step toward one. -/
+  progress : Situation → Behaviour → Prop
   Cert : Type
   check : (vk floor : Digest50) → Cert → Bool
   /-- A checked certificate is a refinement. -/
   sound : ∀ vk floor cert, check vk floor cert = true → ∀ b, admits vk b → admits floor b
+  /-- A checked certificate shows the code leaves no live situation without a way on. -/
+  live : ∀ vk floor cert, check vk floor cert = true →
+    ∀ σ, liveAt floor σ → ∃ b, progress σ b ∧ admits vk b
+  /-- The state commitments a layout can read. -/
+  reads : (layout commit : Digest50) → Prop
+  checkLayout : (old new : Digest50) → Cert → Bool
+  /-- A checked layout change loses no commitment. -/
+  layout_sound : ∀ old new cert, checkLayout old new cert = true →
+    ∀ commit, reads old commit → reads new commit
   /-- The digest of a method table. -/
   tableDigest : List MethodEntry → Digest50
 
@@ -92,31 +139,78 @@ structure FloorTheory where
 def FloorTheory.Refines (T : FloorTheory) (vk floor : Digest50) : Prop :=
   ∀ b, T.admits vk b → T.admits floor b
 
+/-- The code admits a behaviour that makes progress out of the situation. -/
+def FloorTheory.canExit (T : FloorTheory) (vk : Digest50) (σ : T.Situation) : Prop :=
+  ∃ b, T.progress σ b ∧ T.admits vk b
+
+/-- The code leaves no situation the floor counts as live without a way on. -/
+def FloorTheory.FloorLive (T : FloorTheory) (vk floor : Digest50) : Prop :=
+  ∀ σ, T.liveAt floor σ → T.canExit vk σ
+
+/-- The code admits no behaviour: it refuses every call. -/
+def FloorTheory.Dead (T : FloorTheory) (vk : Digest50) : Prop := ∀ b, ¬ T.admits vk b
+
+/-- **Refinement alone admits dead code.** Code with no behaviour refines every floor, so a gate
+that asks only for refinement lets an upgrade replace a class's methods with ones that refuse
+every call. -/
+theorem dead_code_refines_every_floor (T : FloorTheory) (vk floor : Digest50) (h : T.Dead vk) :
+    T.Refines vk floor :=
+  fun b hb => absurd hb (h b)
+
+/-- Dead code keeps no floor live that has a live situation. -/
+theorem dead_code_not_live (T : FloorTheory) (vk floor : Digest50) (h : T.Dead vk)
+    (σ : T.Situation) (hσ : T.liveAt floor σ) : ¬ T.FloorLive vk floor :=
+  fun hl => let ⟨b, _, hb⟩ := hl σ hσ; h b hb
+
+/-- **No certificate checks for dead code** under a floor that has a live situation. -/
+theorem dead_code_has_no_certificate (T : FloorTheory) (vk floor : Digest50) (cert : T.Cert)
+    (h : T.Dead vk) (σ : T.Situation) (hσ : T.liveAt floor σ) : T.check vk floor cert = false := by
+  cases hc : T.check vk floor cert with
+  | false => rfl
+  | true => exact absurd (T.live vk floor cert hc) (dead_code_not_live T vk floor h σ hσ)
+
 /-- The operations on a class. -/
 inductive MetaOp (T : FloorTheory) where
-  /-- Replace the method table, with a certificate that the new code refines the floor. -/
-  | upgradeVk (newTable : List MethodEntry) (cert : T.Cert)
+  /-- Replace the method table and name the layout its instances are committed under, with a
+  certificate that the new code refines the floor and keeps it live and, when the layout is not
+  the current one, that it reads every commitment the current one reads. -/
+  | upgradeVk (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
   /-- Leave the current ordering domain for another. -/
   | migrate (to : OrderingDomain)
 
 /-- Why a class refuses a meta-operation. -/
 inductive MetaRefusal where
   | unauthorizedCaller
-  /-- The certificate does not show that the new code refines the floor. -/
+  /-- The certificate does not show that the new code refines the floor and keeps it live. -/
   | floorRegression
+  /-- The upgrade names another layout and the certificate does not show that it reads every
+  commitment the current one reads. -/
+  | layoutIncompatible
   deriving DecidableEq, Repr
 
 /-- The bit of a meta-operation in the mask of a grant. -/
 def metaBit {T : FloorTheory} : MetaOp T → Nat
-  | .upgradeVk _ _ => 0
+  | .upgradeVk _ _ _ => 0
   | .migrate _ => 1
+
+/-- The class after an upgrade to `newTable` under `newLayout`: the epoch advances exactly when
+the layout changes. -/
+def MetaState.upgraded (T : FloorTheory) (s : MetaState) (newTable : List MethodEntry)
+    (newLayout : Digest50) : MetaState :=
+  { s with
+    vk := T.tableDigest newTable
+    methodTable := newTable
+    layout := newLayout
+    layoutEpoch := if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1 }
 
 def metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState) :
     MetaOp T → StepOutcome MetaRefusal (MetaState × DeltaVec)
-  | .upgradeVk newTable cert =>
+  | .upgradeVk newTable newLayout cert =>
     if s.upgradePolicy.allows c 0 then
       if T.check (T.tableDigest newTable) s.floorSpec cert = true then
-        .accepted ({ s with vk := T.tableDigest newTable, methodTable := newTable }, [])
+        if newLayout = s.layout ∨ T.checkLayout s.layout newLayout cert = true then
+          .accepted (s.upgraded T newTable newLayout, [])
+        else .refused .layoutIncompatible
       else .refused .floorRegression
     else .refused .unauthorizedCaller
   | .migrate to =>
@@ -124,17 +218,21 @@ def metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState) :
     else .refused .unauthorizedCaller
 
 theorem metaStep_upgrade_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
-    {newTable : List MethodEntry} {cert : T.Cert} {ds : DeltaVec}
-    (h : metaStep T c s (.upgradeVk newTable cert) = .accepted (s', ds)) :
+    {newTable : List MethodEntry} {newLayout : Digest50} {cert : T.Cert} {ds : DeltaVec}
+    (h : metaStep T c s (.upgradeVk newTable newLayout cert) = .accepted (s', ds)) :
     s.upgradePolicy.allows c 0 ∧ T.check (T.tableDigest newTable) s.floorSpec cert = true ∧
-      s' = { s with vk := T.tableDigest newTable, methodTable := newTable } ∧ ds = [] := by
+      (newLayout = s.layout ∨ T.checkLayout s.layout newLayout cert = true) ∧
+      s' = s.upgraded T newTable newLayout ∧ ds = [] := by
   simp only [metaStep] at h
   split at h
   · rename_i ha
     split at h
     · rename_i hc
-      obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
-      exact ⟨ha, hc, e1.symm, e2.symm⟩
+      split at h
+      · rename_i hl
+        obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
+        exact ⟨ha, hc, hl, e1.symm, e2.symm⟩
+      · cases h
     · cases h
   · cases h
 
@@ -149,29 +247,81 @@ theorem metaStep_migrate_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaSt
     exact ⟨ha, e1.symm, e2.symm⟩
   · cases h
 
-/-- A genesis class descriptor: its code refines its floor and its `vk` is the digest of its
-method table. -/
+/-- A genesis class descriptor: its code refines its floor and keeps it live, and its `vk` is the
+digest of its method table. -/
 structure MetaGenesis (T : FloorTheory) where
   state : MetaState
   refines : T.Refines state.vk state.floorSpec
+  live : T.FloorLive state.vk state.floorSpec
   digest : state.vk = T.tableDigest state.methodTable
 
-/-- The floor is the genesis floor, the code refines it, and `vk` is the digest of the table. -/
+/-- The floor is the genesis floor, the code refines it and keeps it live, `vk` is the digest of
+the table, the layout reads every commitment the genesis layout reads, and the layout epoch has
+not gone back. -/
 def MetaInv (T : FloorTheory) (g : MetaGenesis T) (s : MetaState) : Prop :=
-  s.floorSpec = g.state.floorSpec ∧ T.Refines s.vk s.floorSpec ∧
-    s.vk = T.tableDigest s.methodTable
+  s.floorSpec = g.state.floorSpec ∧ T.Refines s.vk s.floorSpec ∧ T.FloorLive s.vk s.floorSpec ∧
+    s.vk = T.tableDigest s.methodTable ∧
+    (∀ commit, T.reads g.state.layout commit → T.reads s.layout commit) ∧
+    g.state.layoutEpoch ≤ s.layoutEpoch
+
+/-- **An accepted upgrade loses no commitment.** Every state commitment the layout before the
+upgrade reads, the layout after it reads. -/
+theorem upgrade_keeps_commitments_readable (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.upgradeVk newTable newLayout cert) = .accepted (s', ds)) :
+    ∀ commit, T.reads s.layout commit → T.reads s'.layout commit := by
+  obtain ⟨_, _, hl, rfl, _⟩ := metaStep_upgrade_accepted h
+  intro commit hr
+  show T.reads newLayout commit
+  rcases hl with e | hk
+  · rw [e]
+    exact hr
+  · exact T.layout_sound _ _ cert hk commit hr
+
+/-- **A change of layout advances the epoch by one; an upgrade that keeps the layout keeps the
+epoch.** -/
+theorem layout_change_advances_epoch (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.upgradeVk newTable newLayout cert) = .accepted (s', ds)) :
+    s'.layout = newLayout ∧ (newLayout = s.layout → s'.layoutEpoch = s.layoutEpoch) ∧
+      (newLayout ≠ s.layout → s'.layoutEpoch = s.layoutEpoch + 1) := by
+  obtain ⟨_, _, _, rfl, _⟩ := metaStep_upgrade_accepted h
+  refine ⟨rfl, fun e => ?_, fun e => ?_⟩
+  · show (if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1) = s.layoutEpoch
+    simp [e]
+  · show (if newLayout = s.layout then s.layoutEpoch else s.layoutEpoch + 1) = s.layoutEpoch + 1
+    simp [e]
+
+/-- The layout epoch never goes back. -/
+theorem layout_epoch_monotone (T : FloorTheory) (c : AuthCtx) (s s' : MetaState) (o : MetaOp T)
+    (ds : DeltaVec) (h : metaStep T c s o = .accepted (s', ds)) :
+    s.layoutEpoch ≤ s'.layoutEpoch := by
+  cases o with
+  | upgradeVk newTable newLayout cert =>
+    obtain ⟨_, he, hne⟩ := layout_change_advances_epoch T c s s' newTable newLayout cert ds h
+    by_cases e : newLayout = s.layout
+    · rw [he e]
+      exact Nat.le_refl _
+    · rw [hne e]
+      exact Nat.le_succ _
+  | migrate to =>
+    obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
+    exact Nat.le_refl _
 
 theorem metaInv_step (T : FloorTheory) (c : AuthCtx) (g : MetaGenesis T) (s : MetaState)
     (o : MetaOp T) (s' : MetaState) (ds : DeltaVec) (hi : MetaInv T g s)
     (h : metaStep T c s o = .accepted (s', ds)) : MetaInv T g s' := by
-  obtain ⟨h1, h2, h3⟩ := hi
+  obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hi
+  have hep := layout_epoch_monotone T c s s' o ds h
   cases o with
-  | upgradeVk newTable cert =>
-    obtain ⟨_, hc, rfl, _⟩ := metaStep_upgrade_accepted h
-    exact ⟨h1, T.sound _ _ cert hc, rfl⟩
+  | upgradeVk newTable newLayout cert =>
+    have hrd := upgrade_keeps_commitments_readable T c s s' newTable newLayout cert ds h
+    obtain ⟨_, hc, _, rfl, _⟩ := metaStep_upgrade_accepted h
+    exact ⟨h1, T.sound _ _ cert hc, T.live _ _ cert hc, rfl,
+      fun commit hr => hrd commit (h5 commit hr), Nat.le_trans h6 hep⟩
   | migrate to =>
     obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
-    exact ⟨h1, h2, h3⟩
+    exact ⟨h1, h2, h3, h4, h5, h6⟩
 
 /-- **The bushel of bushels.** Its instances are class objects; its operations change a class. -/
 def MetaBushel (T : FloorTheory) : BushelSpec where
@@ -183,7 +333,7 @@ def MetaBushel (T : FloorTheory) : BushelSpec where
   step := fun c _ s o => metaStep T c s o
   cohort := fun _ s => [s.upgradePolicy.controller]
   Inv := MetaInv T
-  inv_init := fun g => ⟨rfl, g.refines, g.digest⟩
+  inv_init := fun g => ⟨rfl, g.refines, g.live, g.digest, fun _ h => h, Nat.le_refl _⟩
   inv_step := fun c g s o s' ds hi h => metaInv_step T c g s o s' ds hi h
 
 /-! ## Identity -/
@@ -229,10 +379,10 @@ theorem upgrade_keeps_instances (H : MetaState → Digest50) (id : BushelId) (ms
 
 /-- An accepted upgrade to a different table digest does change the code. -/
 theorem upgrade_changes_vk (T : FloorTheory) (c : AuthCtx) (ms ms' : MetaState)
-    (newTable : List MethodEntry) (cert : T.Cert) (ds : DeltaVec)
-    (h : metaStep T c ms (.upgradeVk newTable cert) = .accepted (ms', ds)) :
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c ms (.upgradeVk newTable newLayout cert) = .accepted (ms', ds)) :
     ms'.vk = T.tableDigest newTable := by
-  obtain ⟨_, _, rfl, _⟩ := metaStep_upgrade_accepted h
+  obtain ⟨_, _, _, rfl, _⟩ := metaStep_upgrade_accepted h
   rfl
 
 /-- **An id computed from the code forks on upgrade.** If the id of a bushel were an injective
@@ -240,13 +390,13 @@ function of its `vk`, an accepted upgrade to different code would give the bushe
 asset it issues, a different id. -/
 theorem vk_derived_id_forks (T : FloorTheory) (idOf : Digest50 → BushelId)
     (hinj : ∀ a b, idOf a = idOf b → a = b) (c : AuthCtx) (ms ms' : MetaState)
-    (newTable : List MethodEntry) (cert : T.Cert) (ds : DeltaVec)
-    (h : metaStep T c ms (.upgradeVk newTable cert) = .accepted (ms', ds))
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c ms (.upgradeVk newTable newLayout cert) = .accepted (ms', ds))
     (hne : T.tableDigest newTable ≠ ms.vk) : idOf ms'.vk ≠ idOf ms.vk := by
-  rw [upgrade_changes_vk T c ms ms' newTable cert ds h]
+  rw [upgrade_changes_vk T c ms ms' newTable newLayout cert ds h]
   exact fun e => hne (hinj _ _ e)
 
-/-! ## The two gates -/
+/-! ## The gates -/
 
 /-- **An unauthorized caller changes no class.** -/
 theorem meta_unauthorized_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState) (o : MetaOp T)
@@ -260,25 +410,89 @@ theorem meta_stranger_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState) (o
     metaStep T c s o = .refused .unauthorizedCaller :=
   meta_unauthorized_refused T c s o (c.actsFor_ne _ _ hc hr)
 
+/-- **A grant on a bushel's instances is no authority over its class.** Bit `0` is `settle` on
+an escrow and `upgradeVk` on a class object, and bit `1` is `roll` and `migrate`. A caller who
+is not the controller, holding a grant scoped to the instances of a bushel other than
+`MetaBushel` or to one of them, is refused every meta-operation on every class object, whatever
+the grant's root and mask. -/
+theorem tooth_tab_grant_cannot_upgrade_class (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (o : MetaOp T) (b : BushelId)
+    (hs : c.grant.scope = .bushel b ∨ ∃ i, c.grant.scope = .object b i) (hb : b ≠ metaBushelId)
+    (ht : c.target.bushelId = metaBushelId) (hc : c.caller ≠ s.upgradePolicy.controller) :
+    metaStep T c s o = .refused .unauthorizedCaller := by
+  refine meta_unauthorized_refused T c s o fun h => hc ?_
+  have hout : c.actsFor (metaBit o) = c.caller :=
+    c.bushel_grant_cannot_cross_class b c.target (metaBit o) hs (by rw [ht]; exact Ne.symm hb)
+  exact hout.symm.trans h
+
+/-- **Self-bound class refusal (no trusted `c.target` hypothesis).** Dispatching a meta-operation
+to the class object `⟨metaBushelId, b⟩` under a grant scoped to bushel `b`'s instances is refused
+unconditionally, even if `c.target` was spoofed to match the grant's scope. -/
+theorem tooth_tab_grant_cannot_upgrade_class_selfBound (T : FloorTheory) (c : AuthCtx)
+    (g : MetaGenesis T) (s : MetaState) (o : MetaOp T) (b : BushelId)
+    (hs : c.grant.scope = .bushel b ∨ ∃ i, c.grant.scope = .object b i) (hb : b ≠ metaBushelId)
+    (hc : c.caller ≠ s.upgradePolicy.controller) :
+    (MetaBushel T).stepOn ⟨metaBushelId, b⟩ c g s o = none := by
+  by_cases ht : c.target = ⟨metaBushelId, b⟩
+  · rw [(MetaBushel T).stepOn_eq_step?_of_eq ⟨metaBushelId, b⟩ c g s o ht]
+    show (metaStep T c s o).toOption = none
+    rw [tooth_tab_grant_cannot_upgrade_class T c s o b hs hb (by rw [ht]) hc]
+    rfl
+  · exact (MetaBushel T).stepOn_refuses_spoofed_target ⟨metaBushelId, b⟩ c g s o ht
+
 /-- **An accepted upgrade refines the floor.** -/
 theorem upgrade_accepted_refines_floor (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
-    (newTable : List MethodEntry) (cert : T.Cert) (ds : DeltaVec)
-    (h : metaStep T c s (.upgradeVk newTable cert) = .accepted (s', ds)) :
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.upgradeVk newTable newLayout cert) = .accepted (s', ds)) :
     T.Refines s'.vk s.floorSpec := by
-  obtain ⟨_, hc, rfl, _⟩ := metaStep_upgrade_accepted h
+  obtain ⟨_, hc, _, rfl, _⟩ := metaStep_upgrade_accepted h
   exact T.sound _ _ cert hc
+
+/-- **An accepted upgrade keeps the floor safe and live.** The new code shows only behaviours
+the floor permits, and out of every situation the floor counts as live it admits a behaviour
+that makes progress. -/
+theorem upgrade_preserves_liveness_and_safety (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert) (ds : DeltaVec)
+    (h : metaStep T c s (.upgradeVk newTable newLayout cert) = .accepted (s', ds)) :
+    T.Refines s'.vk s.floorSpec ∧ T.FloorLive s'.vk s.floorSpec := by
+  obtain ⟨_, hc, _, rfl, _⟩ := metaStep_upgrade_accepted h
+  exact ⟨T.sound _ _ cert hc, T.live _ _ cert hc⟩
 
 /-- An upgrade without a checked certificate is refused, whoever asks. -/
 theorem upgrade_without_cert_not_accepted (T : FloorTheory) (c : AuthCtx) (s : MetaState)
-    (newTable : List MethodEntry) (cert : T.Cert)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
     (hbad : T.check (T.tableDigest newTable) s.floorSpec cert = false) :
-    (metaStep T c s (.upgradeVk newTable cert)).toOption = none := by
-  cases h : metaStep T c s (.upgradeVk newTable cert) with
+    (metaStep T c s (.upgradeVk newTable newLayout cert)).toOption = none := by
+  cases h : metaStep T c s (.upgradeVk newTable newLayout cert) with
   | refused r => rfl
   | accepted r =>
     have hc := (metaStep_upgrade_accepted (s' := r.1) (ds := r.2) h).2.1
     rw [hbad] at hc
     cases hc
+
+/-- **A dead upgrade is refused.** A method table whose code admits no behaviour, offered to a
+class whose floor has a live situation, is accepted from nobody with any certificate; from the
+controller the refusal is `floorRegression`. -/
+theorem tooth_dead_upgrade_refused_by_metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
+    (hdead : T.Dead (T.tableDigest newTable)) (σ : T.Situation) (hσ : T.liveAt s.floorSpec σ) :
+    (metaStep T c s (.upgradeVk newTable newLayout cert)).toOption = none ∧
+      (s.upgradePolicy.allows c 0 →
+        metaStep T c s (.upgradeVk newTable newLayout cert) = .refused .floorRegression) := by
+  have hbad := dead_code_has_no_certificate T _ s.floorSpec cert hdead σ hσ
+  refine ⟨upgrade_without_cert_not_accepted T c s newTable newLayout cert hbad, fun ha => ?_⟩
+  simp only [metaStep, ha, hbad, ↓reduceIte, Bool.false_eq_true]
+
+/-- **An upgrade to a layout that drops commitments is refused.** The controller, with a
+certificate that checks for the code, naming a layout other than the current one that the
+certificate does not show compatible, is refused as `layoutIncompatible`. -/
+theorem tooth_incompatible_layout_refused (T : FloorTheory) (c : AuthCtx) (s : MetaState)
+    (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
+    (ha : s.upgradePolicy.allows c 0)
+    (hc : T.check (T.tableDigest newTable) s.floorSpec cert = true) (hne : newLayout ≠ s.layout)
+    (hbad : T.checkLayout s.layout newLayout cert = false) :
+    metaStep T c s (.upgradeVk newTable newLayout cert) = .refused .layoutIncompatible := by
+  simp only [metaStep, ha, hc, hne, hbad, ↓reduceIte, Bool.false_eq_true, or_self]
 
 /-- **The floor holds along every history.** In every state a class reaches from its genesis by
 accepted meta-operations, the floor is the genesis floor and the code refines it. -/
@@ -288,6 +502,25 @@ theorem meta_floor_invariant (T : FloorTheory) (g : MetaGenesis T)
     s'.floorSpec = g.state.floorSpec ∧ T.Refines s'.vk g.state.floorSpec := by
   obtain ⟨h1, h2, _⟩ := (MetaBushel T).inv_reachable g os s' ds h
   exact ⟨h1, h1 ▸ h2⟩
+
+/-- **No history of upgrades bricks a class.** In every state a class reaches from its genesis
+by accepted meta-operations, out of every situation the genesis floor counts as live the code
+admits a behaviour that makes progress. -/
+theorem upgrade_never_bricks (T : FloorTheory) (g : MetaGenesis T)
+    (os : List (MetaBushel T).Call) (s' : MetaState) (ds : DeltaVec)
+    (h : (MetaBushel T).run g ((MetaBushel T).init g) os = some (s', ds))
+    (σ : T.Situation) (hσ : T.liveAt g.state.floorSpec σ) : T.canExit s'.vk σ := by
+  obtain ⟨h1, _, h3, _⟩ := (MetaBushel T).inv_reachable g os s' ds h
+  exact h3 σ (h1 ▸ hσ)
+
+/-- **No history of upgrades loses a commitment or turns the layout epoch back.** -/
+theorem meta_layout_invariant (T : FloorTheory) (g : MetaGenesis T)
+    (os : List (MetaBushel T).Call) (s' : MetaState) (ds : DeltaVec)
+    (h : (MetaBushel T).run g ((MetaBushel T).init g) os = some (s', ds)) :
+    (∀ commit, T.reads g.state.layout commit → T.reads s'.layout commit) ∧
+      g.state.layoutEpoch ≤ s'.layoutEpoch := by
+  obtain ⟨_, _, _, _, h5, h6⟩ := (MetaBushel T).inv_reachable g os s' ds h
+  exact ⟨h5, h6⟩
 
 /-! ## Ordering domains: freshness and exit -/
 
@@ -339,12 +572,372 @@ theorem no_domain_inescapable (T : FloorTheory) (c : AuthCtx) (s : MetaState)
   simp only [metaStep, h, ↓reduceIte]
 
 /-- A migration changes where a class is anchored and nothing else: not its code, its floor, its
-policy or its methods. -/
+policy or its methods (nor its layout: `migrate_keeps_layout`). -/
 theorem migrate_keeps_code (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
     (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T c s (.migrate to) = .accepted (s', ds)) :
     s'.vk = s.vk ∧ s'.floorSpec = s.floorSpec ∧ s'.upgradePolicy = s.upgradePolicy ∧
       s'.methodTable = s.methodTable ∧ s'.anchorDomain = to := by
   obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- A migration keeps the layout and its epoch. -/
+theorem migrate_keeps_layout (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T c s (.migrate to) = .accepted (s', ds)) :
+    s'.layout = s.layout ∧ s'.layoutEpoch = s.layoutEpoch := by
+  obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
+  exact ⟨rfl, rfl⟩
+
+/-! ## Leaving a live anchor: freeze, finality receipt, activate -/
+
+/-- What one anchor holds of an object. -/
+inductive AnchorPhase where
+  /-- The object is not anchored here. -/
+  | idle
+  /-- The anchor orders the object; `commit` is its current state commitment. -/
+  | live (commit : Digest50)
+  /-- The anchor has stopped ordering the object at `commit` and released it to `to`. -/
+  | frozen (commit : Digest50) (to : OrderingDomain)
+  deriving DecidableEq
+
+/-- An anchor's record of an object: the migration epoch it last saw, and the phase. -/
+structure AnchorSlot where
+  epoch : Nat
+  phase : AnchorPhase
+
+/-- The records of one object on every anchor. -/
+abbrev AnchorWorld := OrderingDomain → AnchorSlot
+
+/-- What a frozen anchor issues: which anchor froze, for whom, at what commitment and epoch. -/
+structure FinalityReceipt where
+  source : OrderingDomain
+  target : OrderingDomain
+  commit : Digest50
+  epoch : Nat
+  deriving DecidableEq
+
+namespace AnchorWorld
+
+/-- Replace the record of one anchor. -/
+def set (w : AnchorWorld) (d : OrderingDomain) (x : AnchorSlot) : AnchorWorld :=
+  fun d' => if d' = d then x else w d'
+
+@[simp] theorem set_same (w : AnchorWorld) (d : OrderingDomain) (x : AnchorSlot) :
+    w.set d x d = x := by simp [set]
+
+theorem set_other (w : AnchorWorld) {d d' : OrderingDomain} (x : AnchorSlot) (h : d' ≠ d) :
+    w.set d x d' = w d' := by simp [set, h]
+
+/-- The finality receipt of `src`, when `src` is frozen. -/
+def finality (w : AnchorWorld) (src : OrderingDomain) : Option FinalityReceipt :=
+  match (w src).phase with
+  | .frozen c to => some ⟨src, to, c, (w src).epoch⟩
+  | _ => none
+
+theorem finality_some {w : AnchorWorld} {src : OrderingDomain} {r : FinalityReceipt}
+    (h : w.finality src = some r) :
+    (w src).phase = .frozen r.commit r.target ∧ r.source = src ∧ r.epoch = (w src).epoch := by
+  unfold finality at h
+  split at h
+  · rename_i c to hp
+    cases h
+    exact ⟨hp, rfl, rfl⟩
+  · cases h
+
+end AnchorWorld
+
+/-- What can be submitted to the anchors. -/
+inductive MigEvent where
+  /-- An ordinary transition on `dom`, consuming `nullifier` and creating `commitment`. -/
+  | transition (dom : OrderingDomain) (nullifier commitment : Digest50)
+  /-- Phase one: `src` stops ordering the object and releases it to `to`. -/
+  | freezeOnSource (src to : OrderingDomain)
+  /-- Phase two: the target of a finality receipt starts ordering the object. -/
+  | activateOnTarget (r : FinalityReceipt)
+
+/-- One event. `none` is a refusal. A transition needs a live slot at the commitment it
+consumes. A freeze needs a live slot. An activation needs the receipt to be the finality receipt
+of its source, and the target not to have seen the receipt's epoch. -/
+def migStep (w : AnchorWorld) : MigEvent → Option AnchorWorld
+  | .transition d n c =>
+    if (w d).phase = .live n then some (w.set d ⟨(w d).epoch, .live c⟩) else none
+  | .freezeOnSource src to =>
+    match (w src).phase with
+    | .live c => some (w.set src ⟨(w src).epoch, .frozen c to⟩)
+    | _ => none
+  | .activateOnTarget r =>
+    if w.finality r.source = some r ∧ (w r.target).epoch ≤ r.epoch then
+      some (w.set r.target ⟨r.epoch + 1, .live r.commit⟩)
+    else none
+
+theorem migStep_transition {w w' : AnchorWorld} {d : OrderingDomain} {n c : Digest50}
+    (h : migStep w (.transition d n c) = some w') :
+    (w d).phase = .live n ∧ w' = w.set d ⟨(w d).epoch, .live c⟩ := by
+  simp only [migStep] at h
+  split at h
+  · rename_i hp
+    exact ⟨hp, (Option.some.inj h).symm⟩
+  · cases h
+
+theorem migStep_freeze {w w' : AnchorWorld} {src to : OrderingDomain}
+    (h : migStep w (.freezeOnSource src to) = some w') :
+    ∃ c, (w src).phase = .live c ∧ w' = w.set src ⟨(w src).epoch, .frozen c to⟩ := by
+  simp only [migStep] at h
+  split at h
+  · rename_i c hp
+    exact ⟨c, hp, (Option.some.inj h).symm⟩
+  · cases h
+
+theorem migStep_activate {w w' : AnchorWorld} {r : FinalityReceipt}
+    (h : migStep w (.activateOnTarget r) = some w') :
+    (w r.source).phase = .frozen r.commit r.target ∧ r.epoch = (w r.source).epoch ∧
+      (w r.target).epoch ≤ r.epoch ∧ w' = w.set r.target ⟨r.epoch + 1, .live r.commit⟩ := by
+  simp only [migStep] at h
+  split at h
+  · rename_i hc
+    obtain ⟨hp, _, he⟩ := AnchorWorld.finality_some hc.1
+    exact ⟨hp, he, hc.2, (Option.some.inj h).symm⟩
+  · cases h
+
+/-- An anchor holds the object when it is live, or frozen with a receipt its target has not yet
+used. -/
+def Holder (w : AnchorWorld) (d : OrderingDomain) : Prop :=
+  (∃ c, (w d).phase = .live c) ∨
+    ∃ c to, (w d).phase = .frozen c to ∧ (w to).epoch ≤ (w d).epoch
+
+/-- Exactly one anchor holds the object, and no anchor has seen a later epoch than the holder. -/
+def MigInv (w : AnchorWorld) : Prop :=
+  ∃ h, Holder w h ∧ (∀ d, Holder w d → d = h) ∧ ∀ d, (w d).epoch ≤ (w h).epoch
+
+/-- A change of one slot that keeps every epoch, and keeps the slot a holder, moves no holder. -/
+theorem holder_congr {w w' : AnchorWorld} {d : OrderingDomain}
+    (hep : ∀ x, (w' x).epoch = (w x).epoch) (hph : ∀ x, x ≠ d → (w' x).phase = (w x).phase)
+    (hd : Holder w d) (hd' : Holder w' d) (x : OrderingDomain) : Holder w' x ↔ Holder w x := by
+  by_cases hx : x = d
+  · subst hx
+    exact ⟨fun _ => hd, fun _ => hd'⟩
+  · unfold Holder
+    rw [hph x hx, hep x]
+    constructor
+    · rintro (h | ⟨c, to, h1, h2⟩)
+      · exact .inl h
+      · exact .inr ⟨c, to, h1, by rw [← hep to]; exact h2⟩
+    · rintro (h | ⟨c, to, h1, h2⟩)
+      · exact .inl h
+      · exact .inr ⟨c, to, h1, by rw [hep to]; exact h2⟩
+
+theorem migInv_of_congr {w w' : AnchorWorld} {d : OrderingDomain} (hi : MigInv w)
+    (hep : ∀ x, (w' x).epoch = (w x).epoch) (hph : ∀ x, x ≠ d → (w' x).phase = (w x).phase)
+    (hd : Holder w d) (hd' : Holder w' d) : MigInv w' := by
+  obtain ⟨h, hh, huniq, hbound⟩ := hi
+  have hiff := holder_congr hep hph hd hd'
+  refine ⟨h, (hiff h).mpr hh, fun x hx => huniq x ((hiff x).mp hx), fun x => ?_⟩
+  rw [hep x, hep h]
+  exact hbound x
+
+/-- **Every event keeps exactly one holder.** -/
+theorem migInv_step (w w' : AnchorWorld) (ev : MigEvent) (hi : MigInv w)
+    (h : migStep w ev = some w') : MigInv w' := by
+  cases ev with
+  | transition d n c =>
+    obtain ⟨hp, rfl⟩ := migStep_transition h
+    have hep : ∀ x, ((w.set d ⟨(w d).epoch, .live c⟩) x).epoch = (w x).epoch := fun x => by
+      by_cases hx : x = d
+      · subst hx; simp
+      · rw [AnchorWorld.set_other w _ hx]
+    exact migInv_of_congr hi hep (fun x hx => by rw [AnchorWorld.set_other w _ hx])
+      (.inl ⟨n, hp⟩) (.inl ⟨c, by simp⟩)
+  | freezeOnSource src to =>
+    obtain ⟨c, hp, rfl⟩ := migStep_freeze h
+    have hep : ∀ x, ((w.set src ⟨(w src).epoch, .frozen c to⟩) x).epoch = (w x).epoch :=
+      fun x => by
+        by_cases hx : x = src
+        · subst hx; simp
+        · rw [AnchorWorld.set_other w _ hx]
+    have hsrc : Holder w src := .inl ⟨c, hp⟩
+    obtain ⟨hh, _, huniq, hbound⟩ := hi
+    have hbound' : (w to).epoch ≤ (w src).epoch := by
+      rw [huniq src hsrc]
+      exact hbound to
+    exact migInv_of_congr ⟨hh, ‹_›, huniq, hbound⟩ hep
+      (fun x hx => by rw [AnchorWorld.set_other w _ hx]) hsrc
+      (.inr ⟨c, to, by simp, by rw [hep to, hep src]; exact hbound'⟩)
+  | activateOnTarget r =>
+    obtain ⟨hp, he, hle, rfl⟩ := migStep_activate h
+    obtain ⟨hh, _, huniq, hbound⟩ := hi
+    have hsrc : Holder w r.source := .inr ⟨r.commit, r.target, hp, by rw [← he]; exact hle⟩
+    have hb : ∀ d, (w d).epoch ≤ r.epoch := fun d => by
+      rw [he, huniq r.source hsrc]
+      exact hbound d
+    refine ⟨r.target, .inl ⟨r.commit, by simp⟩, fun x hx => ?_, fun d => ?_⟩
+    · by_cases hxt : x = r.target
+      · exact hxt
+      · exfalso
+        unfold Holder at hx
+        rw [AnchorWorld.set_other w _ hxt] at hx
+        rcases hx with ⟨c', hc'⟩ | ⟨c', t', hc', hle'⟩
+        · have hxs : x = r.source := (huniq x (.inl ⟨c', hc'⟩)).trans (huniq r.source hsrc).symm
+          rw [hxs, hp] at hc'
+          cases hc'
+        · by_cases ht : t' = r.target
+          · rw [ht, AnchorWorld.set_same] at hle'
+            have := hb x
+            simp only at hle'
+            omega
+          · rw [AnchorWorld.set_other w _ ht] at hle'
+            have hxs : x = r.source :=
+              (huniq x (.inr ⟨c', t', hc', hle'⟩)).trans (huniq r.source hsrc).symm
+            rw [hxs, hp] at hc'
+            cases hc'
+            exact ht rfl
+    · by_cases hd : d = r.target
+      · rw [hd]
+        exact Nat.le_refl _
+      · rw [AnchorWorld.set_other w _ hd, AnchorWorld.set_same]
+        have := hb d
+        simp only
+        omega
+
+/-- With one holder, at most one anchor is live. -/
+theorem migInv_one_live {w : AnchorWorld} (hi : MigInv w) {d₁ d₂ : OrderingDomain}
+    {c₁ c₂ : Digest50} (h₁ : (w d₁).phase = .live c₁) (h₂ : (w d₂).phase = .live c₂) : d₁ = d₂ := by
+  obtain ⟨h, _, huniq, _⟩ := hi
+  exact (huniq d₁ (.inl ⟨c₁, h₁⟩)).trans (huniq d₂ (.inl ⟨c₂, h₂⟩)).symm
+
+/-- The world after an event; a refused event changes nothing. -/
+def migNext (w : AnchorWorld) (ev : MigEvent) : AnchorWorld := (migStep w ev).getD w
+
+/-- The world after a list of events, each accepted or refused. -/
+def migRun (w : AnchorWorld) (evs : List MigEvent) : AnchorWorld := evs.foldl migNext w
+
+theorem migInv_next (w : AnchorWorld) (ev : MigEvent) (hi : MigInv w) : MigInv (migNext w ev) := by
+  unfold migNext
+  cases h : migStep w ev with
+  | none => exact hi
+  | some w' => exact migInv_step w w' ev hi h
+
+theorem migInv_run : ∀ (evs : List MigEvent) (w : AnchorWorld), MigInv w → MigInv (migRun w evs)
+  | [], _, hi => hi
+  | ev :: evs, w, hi => migInv_run evs (migNext w ev) (migInv_next w ev hi)
+
+/-- The object anchored on `d₀` alone, at commitment `c₀`. -/
+def genesisWorld (d₀ : OrderingDomain) (c₀ : Digest50) : AnchorWorld :=
+  fun d => if d = d₀ then ⟨0, .live c₀⟩ else ⟨0, .idle⟩
+
+theorem genesis_migInv (d₀ : OrderingDomain) (c₀ : Digest50) : MigInv (genesisWorld d₀ c₀) := by
+  refine ⟨d₀, .inl ⟨c₀, by simp [genesisWorld]⟩, fun d hd => ?_, fun d => ?_⟩
+  · by_cases hdd : d = d₀
+    · exact hdd
+    · exfalso
+      rcases hd with ⟨c, hc⟩ | ⟨c, to, hc, _⟩ <;> simp [genesisWorld, hdd] at hc
+  · by_cases hdd : d = d₀ <;> simp [genesisWorld, hdd]
+
+/-- **No dual-spend window across anchors.** Start from an object anchored on one domain and
+submit any events to any anchors in any order: transitions, freezes, activations with any
+receipts, accepted or refused. In the world reached, two transitions are never both acceptable
+on two different anchors. There is no moment at which the object can be spent under both. -/
+theorem no_dual_spend_window_across_anchors (d₀ : OrderingDomain) (c₀ : Digest50)
+    (evs : List MigEvent) (d₁ d₂ : OrderingDomain) (n₁ n₂ c₁ c₂ : Digest50)
+    (h₁ : (migStep (migRun (genesisWorld d₀ c₀) evs) (.transition d₁ n₁ c₁)).isSome = true)
+    (h₂ : (migStep (migRun (genesisWorld d₀ c₀) evs) (.transition d₂ n₂ c₂)).isSome = true) :
+    d₁ = d₂ := by
+  have hi := migInv_run evs _ (genesis_migInv d₀ c₀)
+  obtain ⟨w₁, e₁⟩ := Option.isSome_iff_exists.mp h₁
+  obtain ⟨w₂, e₂⟩ := Option.isSome_iff_exists.mp h₂
+  exact migInv_one_live hi (migStep_transition e₁).1 (migStep_transition e₂).1
+
+/-- A frozen anchor accepts no transition, from any commitment. -/
+theorem frozen_source_refuses (w : AnchorWorld) (d to : OrderingDomain) (c n c' : Digest50)
+    (h : (w d).phase = .frozen c to) : migStep w (.transition d n c') = none := by
+  simp [migStep, h]
+
+/-- A target activates only on the finality receipt of a source frozen for it. -/
+theorem activate_needs_freeze (w w' : AnchorWorld) (r : FinalityReceipt)
+    (h : migStep w (.activateOnTarget r) = some w') :
+    (w r.source).phase = .frozen r.commit r.target :=
+  (migStep_activate h).1
+
+/-- A live source has no finality receipt, so nothing activates from it. -/
+theorem activate_from_live_refused (w : AnchorWorld) (r : FinalityReceipt) (c : Digest50)
+    (h : (w r.source).phase = .live c) : migStep w (.activateOnTarget r) = none := by
+  cases hs : migStep w (.activateOnTarget r) with
+  | none => rfl
+  | some w' =>
+    have := (migStep_activate hs).1
+    rw [h] at this
+    cases this
+
+/-- **A receipt activates once.** After an activation the same receipt is refused. -/
+theorem receipt_single_use (w w' : AnchorWorld) (r : FinalityReceipt)
+    (h : migStep w (.activateOnTarget r) = some w') : migStep w' (.activateOnTarget r) = none := by
+  obtain ⟨_, _, _, rfl⟩ := migStep_activate h
+  cases hs : migStep (w.set r.target ⟨r.epoch + 1, .live r.commit⟩) (.activateOnTarget r) with
+  | none => rfl
+  | some w'' =>
+    have hle := (migStep_activate hs).2.2.1
+    rw [AnchorWorld.set_same] at hle
+    simp only at hle
+    omega
+
+/-- **The two phases move the commitment.** From a live source, the freeze is accepted, the
+frozen source has a finality receipt, the activation on that receipt is accepted, and afterwards
+the target is live at the commitment the source was frozen at and no other anchor is live. -/
+theorem two_phase_moves_commitment (w : AnchorWorld) (hi : MigInv w) (src to : OrderingDomain)
+    (c : Digest50) (hlive : (w src).phase = .live c) :
+    ∃ w₁ w₂ r, migStep w (.freezeOnSource src to) = some w₁ ∧ w₁.finality src = some r ∧
+      migStep w₁ (.activateOnTarget r) = some w₂ ∧ (w₂ to).phase = .live c ∧
+      ∀ d c', (w₂ d).phase = .live c' → d = to := by
+  have hto : (w to).epoch ≤ (w src).epoch := by
+    obtain ⟨h, _, huniq, hbound⟩ := hi
+    rw [huniq src (.inl ⟨c, hlive⟩)]
+    exact hbound to
+  have hfreeze : migStep w (.freezeOnSource src to) =
+      some (w.set src ⟨(w src).epoch, .frozen c to⟩) := by
+    simp [migStep, hlive]
+  have hfin : (w.set src ⟨(w src).epoch, .frozen c to⟩).finality src =
+      some ⟨src, to, c, (w src).epoch⟩ := by
+    simp [AnchorWorld.finality]
+  have hto₁ : ((w.set src ⟨(w src).epoch, .frozen c to⟩) to).epoch ≤ (w src).epoch := by
+    by_cases hts : to = src
+    · rw [hts, AnchorWorld.set_same]
+      exact Nat.le_refl _
+    · rw [AnchorWorld.set_other w _ hts]
+      exact hto
+  have hact : migStep (w.set src ⟨(w src).epoch, .frozen c to⟩)
+      (.activateOnTarget ⟨src, to, c, (w src).epoch⟩) =
+      some ((w.set src ⟨(w src).epoch, .frozen c to⟩).set to ⟨(w src).epoch + 1, .live c⟩) := by
+    simp only [migStep, hfin, hto₁, and_self, ↓reduceIte]
+  have hi₂ := migInv_step _ _ _ (migInv_step _ _ _ hi hfreeze) hact
+  have hlive₂ : (((w.set src ⟨(w src).epoch, .frozen c to⟩).set to
+      ⟨(w src).epoch + 1, .live c⟩) to).phase = .live c := by simp
+  exact ⟨_, _, _, hfreeze, hfin, hact, hlive₂, fun d c' hd => migInv_one_live hi₂ hd hlive₂⟩
+
+/-- **An accepted `migrate` is carried out in two phases.** When the class's declared domain
+holds the object live, the freeze and the activation move it to the domain `migrate` names. -/
+theorem migrate_two_phase (T : FloorTheory) (cx : AuthCtx) (s s' : MetaState)
+    (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T cx s (.migrate to) = .accepted (s', ds))
+    (w : AnchorWorld) (hi : MigInv w) (c : Digest50) (hlive : (w s.anchorDomain).phase = .live c) :
+    ∃ w₁ w₂ r, migStep w (.freezeOnSource s.anchorDomain s'.anchorDomain) = some w₁ ∧
+      w₁.finality s.anchorDomain = some r ∧ migStep w₁ (.activateOnTarget r) = some w₂ ∧
+      (w₂ s'.anchorDomain).phase = .live c := by
+  rw [(migrate_keeps_code T cx s s' to ds h).2.2.2.2]
+  obtain ⟨w₁, w₂, r, h1, h2, h3, h4, _⟩ := two_phase_moves_commitment w hi s.anchorDomain to c hlive
+  exact ⟨w₁, w₂, r, h1, h2, h3, h4⟩
+
+/-- **One phase is not enough.** Let a target start ordering the object without the source
+freezing: both anchors then accept a transition from the same commitment. -/
+theorem one_phase_migration_double_spends (d₀ to : OrderingDomain) (hne : to ≠ d₀)
+    (c₀ c₁ c₂ : Digest50) :
+    let w := (genesisWorld d₀ c₀).set to ⟨1, .live c₀⟩
+    (migStep w (.transition d₀ c₀ c₁)).isSome = true ∧
+      (migStep w (.transition to c₀ c₂)).isSome = true := by
+  intro w
+  have h0 : (w d₀).phase = .live c₀ := by
+    show (((genesisWorld d₀ c₀).set to ⟨1, .live c₀⟩) d₀).phase = _
+    rw [AnchorWorld.set_other _ _ (Ne.symm hne)]
+    simp [genesisWorld]
+  have h1 : (w to).phase = .live c₀ := by
+    show (((genesisWorld d₀ c₀).set to ⟨1, .live c₀⟩) to).phase = _
+    simp
+  simp [migStep, h0, h1]
 
 end PanZk.Bushel

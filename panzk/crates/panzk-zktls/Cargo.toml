@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
+dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }
 panzk-voleith = { path = "../panzk-voleith" }

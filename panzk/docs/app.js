@@ -150,7 +150,7 @@
     crep: {
       title: "Stage 02 · crepLang, RVSDG Region.theta & O(1) TwistRam",
       body: "Ports CakeML's pan_to_crep pass (compile_prog_correct) and lowers structured loops to Region.theta with per-loop tight bounds (up to 213.9x smaller on nested loops). TwistRam.twistRegion replaces O(ncells^2) memory mux trees with O(1) (live, isWrite, addr, val) event ports proved against Dsig.Piop.Twist.twist_identities_iff.",
-      badges: ["CompileProof.lean", "TwistRam.lean", "ToRegion.lean", "panzk-prove native_witness"],
+      badges: ["CompileProof.lean", "TwistRam.lean", "ToRegion.lean", "panzk-zkvm ProgramBundle"],
       note: "Limit: General .sexp System::wiring emission remains open; slice and zkTLS wirings are authored and falsifier-tested in Rust.",
     },
     desc: {

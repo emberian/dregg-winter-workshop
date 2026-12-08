@@ -3,7 +3,7 @@ import PanZk.Bushel.Examples
 /-! # `PanZk.Bushel.Footprint` — openable state and the fields an operation touches
 
 The state of an object is committed field by field, so that a holder can open some fields
-without the rest, and an operation declares which fields it reads or writes.
+without the rest, and an operation declares which fields it reads and which it writes.
 
 * **A keyed commitment.** `mroot` is a binary Merkle root over `2 ^ depth` word cells, for any
   leaf and node hash. `mpath` is the opening of one cell and `mfold` recomputes a root from a
@@ -14,20 +14,27 @@ without the rest, and an operation declares which fields it reads or writes.
 * **`StateLayout B`** places the fields of `B`'s state in cells. `openFields` opens a list of
   fields against `commit`, and `updateFields` is the verifier's side of a partial update: each
   entry is checked against the running root and advances it. `openFields_verify` and
-  `updateFields_proveUpdates` are their completeness; `updateFields_sound_step` is the soundness
-  of one update against a committed store.
-* **`Footprint B L`** gives each operation a list of fields with two proofs: fields outside it
-  are unchanged, and the fields inside it after the call depend only on the fields inside it
-  before. A field an operation only reads is in its footprint.
+  `updateFields_proveUpdates` are their completeness; `updateFields_sound` is the soundness of a
+  batch of any length against a committed store: an accepted batch is the honest prover's batch
+  for the writes it names, entry for entry, and ends at the root of the written store, or the
+  hashes collide.
+* **`Footprint B L`** gives each operation two lists of fields, `reads` and `writes`, with two
+  proofs: fields outside the writes are unchanged, and the written fields after the call depend
+  only on the read fields before. A field an operation may leave as it was or overwrite is in
+  both.
 * **`instanceTurn_confined`**: the call of an object placed at `base` in a keyed store is
-  `Necessity.Confined` to the keys of its footprint. So
-  **`disjoint_bushel_footprints_commute`**: two calls, of any two bushels, whose footprints are
-  disjoint as key sets commute as store transformers. `revoke_distinct_limbs_commute` is the
-  instance inside one object and `distinct_instances_commute` the instance across two objects,
-  where every operation commutes with every operation of the other.
+  `Necessity.ConfinedRW` on the keys of its reads and writes. So
+  **`disjoint_rw_footprints_commute`**: two calls, of any two bushels, commute as store
+  transformers when neither writes a key the other reads or writes. Two calls that read a key
+  in common and write apart commute. `disjoint_bushel_footprints_commute` is the case where the
+  calls touch no key in common, `revoke_distinct_limbs_commute` the instance inside one object
+  and `distinct_instances_commute` the instance across two objects, where every operation
+  commutes with every operation of the other.
 
-The escrow's own operations do not have pairwise disjoint footprints: `settle`, `roll` and
-`expire` all read `closed`. That is the fact, not a gap in the footprints. -/
+`settle` and `roll` of the escrow both read `closed`, `payer` and nothing the other writes:
+`tab_settle_roll_commute`. With one list per operation their footprints would meet at `closed`
+(`tab_settle_roll_share_a_read`) and say nothing. `expire` writes `closed`, which both read, so
+it commutes with neither by footprint; that is the fact, not a gap in the footprints. -/
 
 namespace PanZk.Bushel
 
@@ -232,22 +239,51 @@ theorem updateFields_proveUpdates (d : Nat) : ∀ (kvs : List (Nat × BitVec 64)
       mfold_update leaf node d w k v hk, ↓reduceIte]
     exact updateFields_proveUpdates d r _ fun e he => h e (List.mem_cons_of_mem _ he)
 
-/-- **One accepted update is the update of the committed store**, or the hashes collide: if the
-verifier accepts `(k, old, new, path)` against the root of `w`, then `old` is `w k` and the new
-root is the root of `w` with `new` at `k`. -/
-theorem updateFields_sound_step (d : Nat) (w : Nat → BitVec 64) (k : Nat) (old new : BitVec 64)
-    (path : List D) (root' : D) (hk : k < 2 ^ d)
-    (h : updateFields leaf node d (mroot leaf node d w) [(k, old, new, path)] = some root') :
-    (old = w k ∧ root' = mroot leaf node d (upd w k new)) ∨ MerkleCollision leaf node := by
-  simp only [updateFields] at h
-  split at h
-  · rename_i ho
-    rcases mfold_binding leaf node d w k old path hk ho with ⟨hv, hp⟩ | hc
-    · rw [hp, mfold_update leaf node d w k new hk] at h
-      simp only [Option.some.injEq] at h
-      exact .inl ⟨hv, h.symm⟩
-    · exact .inr hc
-  · cases h
+/-- **An accepted batch is the batch of the committed store**, or the hashes collide. If the
+verifier accepts a list of entries of any length against the root of `w`, then the entries are
+exactly what the honest prover sends for the writes they name (each old value is the value in
+the store as the earlier writes left it, each path is that store's path) and the final root is
+the root of `w` with those writes applied in order. -/
+theorem updateFields_sound (d : Nat) :
+    ∀ (entries : List (Nat × BitVec 64 × BitVec 64 × List D)) (w : Nat → BitVec 64) (root' : D),
+    (∀ e ∈ entries, e.1 < 2 ^ d) →
+    updateFields leaf node d (mroot leaf node d w) entries = some root' →
+    (entries = proveUpdates leaf node d w (entries.map fun e => (e.1, e.2.2.1)) ∧
+        root' = mroot leaf node d (updAll w (entries.map fun e => (e.1, e.2.2.1)))) ∨
+      MerkleCollision leaf node
+  | [], w, root', _, h => by
+    simp only [updateFields, Option.some.injEq] at h
+    exact .inl ⟨rfl, h.symm⟩
+  | (k, old, new, path) :: rest, w, root', hk, h => by
+    have hk0 : k < 2 ^ d := hk (k, old, new, path) List.mem_cons_self
+    simp only [updateFields] at h
+    split at h
+    · rename_i ho
+      rcases mfold_binding leaf node d w k old path hk0 ho with ⟨hv, hp⟩ | hc
+      · rw [hp, mfold_update leaf node d w k new hk0] at h
+        have h' : updateFields leaf node d (mroot leaf node d (upd w k new)) rest = some root' := h
+        rcases updateFields_sound d rest (upd w k new) root'
+            (fun e he => hk e (List.mem_cons_of_mem _ he)) h' with ⟨he, hr⟩ | hc
+        · refine .inl ⟨?_, hr⟩
+          show (k, old, new, path) :: rest =
+            (k, w k, new, mpath leaf node d w k) ::
+              proveUpdates leaf node d (upd w k new) (rest.map fun e => (e.1, e.2.2.1))
+          rw [hv, hp, ← he]
+        · exact .inr hc
+      · exact .inr hc
+    · cases h
+
+/-- The old values of an accepted batch are the values of the committed store: the first entry
+reads `w`, or the hashes collide. -/
+theorem updateFields_sound_head (d : Nat) (w : Nat → BitVec 64) (k : Nat) (old new : BitVec 64)
+    (path : List D) (rest : List (Nat × BitVec 64 × BitVec 64 × List D)) (root' : D)
+    (hk : ∀ e ∈ (k, old, new, path) :: rest, e.1 < 2 ^ d)
+    (h : updateFields leaf node d (mroot leaf node d w) ((k, old, new, path) :: rest) =
+      some root') :
+    old = w k ∨ MerkleCollision leaf node := by
+  rcases updateFields_sound leaf node d _ w root' hk h with ⟨he, _⟩ | hc
+  · exact .inl (congrArg (fun e => e.2.1) (List.cons.inj he).1)
+  · exact .inr hc
 
 end Merkle
 
@@ -300,21 +336,30 @@ end StateLayout
 
 /-! ## Footprints -/
 
-/-- The fields each operation of `B` reads or writes, with the two proofs that make the list
-mean that. -/
+/-- The fields each operation of `B` reads and the fields it writes, with the two proofs that
+make the lists mean that. -/
 structure Footprint (B : BushelSpec) (L : StateLayout B) where
-  mask : B.Op → List Nat
-  mask_lt : ∀ o k, k ∈ mask o → k < L.n
-  /-- Fields outside the footprint are unchanged. -/
-  frame : ∀ (x : B.Call) p s k, k ∉ mask x.2 → L.get (B.next p x s) k = L.get s k
-  /-- The fields inside the footprint after the call depend only on those fields before. -/
-  local_ : ∀ (x : B.Call) p s₁ s₂, (∀ k ∈ mask x.2, L.get s₁ k = L.get s₂ k) →
-    ∀ k ∈ mask x.2, L.get (B.next p x s₁) k = L.get (B.next p x s₂) k
+  reads : B.Op → List Nat
+  writes : B.Op → List Nat
+  reads_lt : ∀ o k, k ∈ reads o → k < L.n
+  writes_lt : ∀ o k, k ∈ writes o → k < L.n
+  /-- Fields outside the writes are unchanged. -/
+  frame : ∀ (x : B.Call) p s k, k ∉ writes x.2 → L.get (B.next p x s) k = L.get s k
+  /-- The written fields after the call depend only on the read fields before. -/
+  local_ : ∀ (x : B.Call) p s₁ s₂, (∀ k ∈ reads x.2, L.get s₁ k = L.get s₂ k) →
+    ∀ k ∈ writes x.2, L.get (B.next p x s₁) k = L.get (B.next p x s₂) k
 
-/-- Every operation touches at most every field: the footprint any layout has. -/
+/-- The fields an operation reads or writes. -/
+def Footprint.touched {B : BushelSpec} {L : StateLayout B} (F : Footprint B L) (o : B.Op) :
+    List Nat :=
+  F.reads o ++ F.writes o
+
+/-- Every operation reads and writes at most every field: the footprint any layout has. -/
 def Footprint.full {B : BushelSpec} (L : StateLayout B) : Footprint B L where
-  mask := fun _ => List.range L.n
-  mask_lt := fun _ _ hk => List.mem_range.mp hk
+  reads := fun _ => List.range L.n
+  writes := fun _ => List.range L.n
+  reads_lt := fun _ _ hk => List.mem_range.mp hk
+  writes_lt := fun _ _ hk => List.mem_range.mp hk
   frame := fun x p s k hk => by
     have hge : L.n ≤ k := Nat.le_of_not_lt fun h => hk (List.mem_range.mpr h)
     rw [L.get_out _ k hge, L.get_out _ k hge]
@@ -335,19 +380,19 @@ def instanceTurn {B : BushelSpec} (L : StateLayout B) (base : Nat) (p : B.Params
       L.get (B.next p x (L.put fun k => w (base + k))) (key - base)
     else w key
 
-/-- **A call is confined to its footprint.** Keys outside the footprint are unchanged, and the
-keys inside it after the call depend only on the keys inside it before. -/
+/-- **A call is confined to its footprint.** Keys outside its writes are unchanged, and the keys
+it writes depend, after the call, only on the keys it reads before. -/
 theorem instanceTurn_confined {B : BushelSpec} (L : StateLayout B) (F : Footprint B L)
     (base : Nat) (p : B.Params) (x : B.Call) :
-    Necessity.Confined (fun key => ∃ k ∈ F.mask x.2, key = base + k)
-      (instanceTurn L base p x) where
+    Necessity.ConfinedRW (fun key => ∃ k ∈ F.reads x.2, key = base + k)
+      (fun key => ∃ k ∈ F.writes x.2, key = base + k) (instanceTurn L base p x) where
   frame := by
     intro w key hP
     show (if base ≤ key ∧ key < base + L.n then
         L.get (B.next p x (L.put fun k => w (base + k))) (key - base) else w key) = w key
     split
     · rename_i hr
-      have hk : key - base ∉ F.mask x.2 := fun hm => hP ⟨key - base, hm, by omega⟩
+      have hk : key - base ∉ F.writes x.2 := fun hm => hP ⟨key - base, hm, by omega⟩
       rw [F.frame x p _ _ hk, L.get_put _ _ (by omega)]
       show w (base + (key - base)) = w key
       rw [show base + (key - base) = key by omega]
@@ -355,7 +400,7 @@ theorem instanceTurn_confined {B : BushelSpec} (L : StateLayout B) (F : Footprin
   local_ := by
     intro w w' hag key hP
     obtain ⟨k, hk, rfl⟩ := hP
-    have hn := F.mask_lt x.2 k hk
+    have hn := F.writes_lt x.2 k hk
     have hr : base ≤ base + k ∧ base + k < base + L.n := ⟨by omega, by omega⟩
     show (if base ≤ base + k ∧ base + k < base + L.n then
         L.get (B.next p x (L.put fun j => w (base + j))) (base + k - base) else w (base + k)) =
@@ -363,23 +408,40 @@ theorem instanceTurn_confined {B : BushelSpec} (L : StateLayout B) (F : Footprin
         L.get (B.next p x (L.put fun j => w' (base + j))) (base + k - base) else w' (base + k))
     rw [ite_pos' hr, ite_pos' hr, Nat.add_sub_cancel_left]
     refine F.local_ x p _ _ (fun j hj => ?_) k hk
-    rw [L.get_put _ _ (F.mask_lt _ _ hj), L.get_put _ _ (F.mask_lt _ _ hj)]
+    rw [L.get_put _ _ (F.reads_lt _ _ hj), L.get_put _ _ (F.reads_lt _ _ hj)]
     exact hag (base + j) ⟨j, hj, rfl⟩
 
-/-- **Calls with disjoint footprints commute.** Two calls, of any two bushels, placed anywhere
-in a keyed store, whose footprints share no key, give the same store in either order. -/
+/-- **Calls commute when neither writes what the other reads or writes.** Two calls, of any two
+bushels, placed anywhere in a keyed store, give the same store in either order as soon as no
+key written by one is read or written by the other. Keys both only read do not matter. -/
+theorem disjoint_rw_footprints_commute {B₁ B₂ : BushelSpec} (L₁ : StateLayout B₁)
+    (L₂ : StateLayout B₂) (F₁ : Footprint B₁ L₁) (F₂ : Footprint B₂ L₂) (b₁ b₂ : Nat)
+    (p₁ : B₁.Params) (p₂ : B₂.Params) (x₁ : B₁.Call) (x₂ : B₂.Call)
+    (h₁ : ∀ k₁ ∈ F₁.writes x₁.2, ∀ k₂ ∈ F₂.touched x₂.2, b₁ + k₁ ≠ b₂ + k₂)
+    (h₂ : ∀ k₂ ∈ F₂.writes x₂.2, ∀ k₁ ∈ F₁.touched x₁.2, b₁ + k₁ ≠ b₂ + k₂) (w : Store) :
+    instanceTurn L₁ b₁ p₁ x₁ (instanceTurn L₂ b₂ p₂ x₂ w) =
+      instanceTurn L₂ b₂ p₂ x₂ (instanceTurn L₁ b₁ p₁ x₁ w) :=
+  Necessity.rw_disjoint_turns_commute (instanceTurn_confined L₁ F₁ b₁ p₁ x₁)
+    (instanceTurn_confined L₂ F₂ b₂ p₂ x₂)
+    (fun _ hw =>
+      let ⟨k₁, hk₁, e₁⟩ := hw
+      ⟨fun ⟨k₂, hk₂, e₂⟩ => h₁ k₁ hk₁ k₂ (List.mem_append_left _ hk₂) (e₁.symm.trans e₂),
+        fun ⟨k₂, hk₂, e₂⟩ => h₁ k₁ hk₁ k₂ (List.mem_append_right _ hk₂) (e₁.symm.trans e₂)⟩)
+    (fun _ hw =>
+      let ⟨k₂, hk₂, e₂⟩ := hw
+      ⟨fun ⟨k₁, hk₁, e₁⟩ => h₂ k₂ hk₂ k₁ (List.mem_append_left _ hk₁) (e₁.symm.trans e₂),
+        fun ⟨k₁, hk₁, e₁⟩ => h₂ k₂ hk₂ k₁ (List.mem_append_right _ hk₁) (e₁.symm.trans e₂)⟩) w
+
+/-- **Calls that touch no key in common commute.** -/
 theorem disjoint_bushel_footprints_commute {B₁ B₂ : BushelSpec} (L₁ : StateLayout B₁)
     (L₂ : StateLayout B₂) (F₁ : Footprint B₁ L₁) (F₂ : Footprint B₂ L₂) (b₁ b₂ : Nat)
     (p₁ : B₁.Params) (p₂ : B₂.Params) (x₁ : B₁.Call) (x₂ : B₂.Call)
-    (hdisj : ∀ k₁ ∈ F₁.mask x₁.2, ∀ k₂ ∈ F₂.mask x₂.2, b₁ + k₁ ≠ b₂ + k₂) (w : Store) :
+    (hdisj : ∀ k₁ ∈ F₁.touched x₁.2, ∀ k₂ ∈ F₂.touched x₂.2, b₁ + k₁ ≠ b₂ + k₂) (w : Store) :
     instanceTurn L₁ b₁ p₁ x₁ (instanceTurn L₂ b₂ p₂ x₂ w) =
       instanceTurn L₂ b₂ p₂ x₂ (instanceTurn L₁ b₁ p₁ x₁ w) :=
-  Necessity.disjoint_turns_commute (instanceTurn_confined L₁ F₁ b₁ p₁ x₁)
-    (instanceTurn_confined L₂ F₂ b₂ p₂ x₂)
-    (fun _ h₁ h₂ => by
-      obtain ⟨k₁, hk₁, e₁⟩ := h₁
-      obtain ⟨k₂, hk₂, e₂⟩ := h₂
-      exact hdisj k₁ hk₁ k₂ hk₂ (e₁.symm.trans e₂)) w
+  disjoint_rw_footprints_commute L₁ L₂ F₁ F₂ b₁ b₂ p₁ p₂ x₁ x₂
+    (fun k₁ h₁ k₂ h₂ => hdisj k₁ (List.mem_append_right _ h₁) k₂ h₂)
+    (fun k₂ h₂ k₁ h₁ => hdisj k₁ h₁ k₂ (List.mem_append_right _ h₂)) w
 
 /-- **Calls on distinct objects commute.** Two objects whose fields occupy disjoint key ranges:
 every call of one commutes with every call of the other, whatever the operations. -/
@@ -390,7 +452,8 @@ theorem distinct_instances_commute {B₁ B₂ : BushelSpec} (L₁ : StateLayout 
       instanceTurn L₂ b₂ p₂ x₂ (instanceTurn L₁ b₁ p₁ x₁ w) :=
   disjoint_bushel_footprints_commute L₁ L₂ (Footprint.full L₁) (Footprint.full L₂) b₁ b₂ p₁ p₂
     x₁ x₂ (fun k₁ h₁ k₂ _ => by
-      have := List.mem_range.mp h₁
+      have : k₁ < L₁.n := by
+        rcases List.mem_append.mp h₁ with h | h <;> exact List.mem_range.mp h
       omega) w
 
 /-! ## The revocation set: one field per limb -/
@@ -414,8 +477,13 @@ def revLayout : StateLayout RevocationSetBushel where
 
 /-- `revoke` touches the one limb it names. -/
 def revFootprint : Footprint RevocationSetBushel revLayout where
-  mask := fun o => [o.limb.val]
-  mask_lt := fun o k hk => by
+  reads := fun o => [o.limb.val]
+  writes := fun o => [o.limb.val]
+  reads_lt := fun o k hk => by
+    have e : k = o.limb.val := by simpa using hk
+    subst e
+    exact o.limb.isLt
+  writes_lt := fun o k hk => by
     have e : k = o.limb.val := by simpa using hk
     subst e
     exact o.limb.isLt
@@ -445,8 +513,8 @@ theorem revoke_distinct_limbs_commute (base : Nat) (x y : RevocationSetBushel.Ca
       instanceTurn revLayout base () y (instanceTurn revLayout base () x w) :=
   disjoint_bushel_footprints_commute revLayout revLayout revFootprint revFootprint base base () ()
     x y (fun k₁ h₁ k₂ h₂ e => by
-      have e₁ : k₁ = x.2.limb.val := by simpa [revFootprint] using h₁
-      have e₂ : k₂ = y.2.limb.val := by simpa [revFootprint] using h₂
+      have e₁ : k₁ = x.2.limb.val := by simpa [revFootprint, Footprint.touched] using h₁
+      have e₂ : k₂ = y.2.limb.val := by simpa [revFootprint, Footprint.touched] using h₂
       exact h (Fin.ext (by omega))) w
 
 /-! ## The tab escrow: eight fields -/
@@ -494,8 +562,221 @@ theorem tab_instances_commute (p₁ p₂ : TabParams) (x₁ x₂ : TabEscrowBush
       instanceTurn tabLayout 8 p₂ x₂ (instanceTurn tabLayout 0 p₁ x₁ w) :=
   distinct_instances_commute tabLayout tabLayout 0 8 (by decide) p₁ p₂ x₁ x₂ w
 
-#print axioms disjoint_bushel_footprints_commute
+/-! ### The escrow's reads and writes -/
+
+/-- The fields each escrow operation reads: `settle` reads `budget`, `settled`, `closed`,
+`payer` and `payee`; `roll` reads `expiry`, `closed` and `payer`; `expire` reads `grace`,
+`expiry`, `closed` and `payer`. -/
+def tabReads : TabOp → List Nat
+  | .settle _ => [1, 4, 5, 6, 7]
+  | .roll _ => [3, 5, 6]
+  | .expire => [2, 3, 5, 6]
+
+/-- The one field each escrow operation writes: `settled`, `expiry`, `closed`. -/
+def tabWrites : TabOp → List Nat
+  | .settle _ => [4]
+  | .roll _ => [3]
+  | .expire => [5]
+
+/-- What `settle` leaves in `settled`, from the fields it reads. -/
+def tabSettleNew (c : AuthCtx) (tick budget settled closed payer payee : BitVec 64) : BitVec 64 :=
+  if c.caller = payee ∧ c.actsFor 0 = payer then
+    if closed = 0#64 then
+      if settled.toNat < tick.toNat then
+        if tick.toNat ≤ budget.toNat ∧ c.grant.offset.toNat ≤ settled.toNat ∧
+            tick.toNat ≤ c.sliceEnd.toNat then tick
+        else settled
+      else settled
+    else settled
+  else settled
+
+/-- What `roll` leaves in `expiry`, from the fields it reads. -/
+def tabRollNew (c : AuthCtx) (e expiry closed payer : BitVec 64) : BitVec 64 :=
+  if c.actsFor 1 = payer then
+    if closed = 0#64 then
+      if expiry.toNat ≤ e.toNat then e else expiry
+    else expiry
+  else expiry
+
+/-- What `expire` leaves in `closed`, from the fields it reads. -/
+def tabExpireNew (c : AuthCtx) (grace expiry closed payer : BitVec 64) : BitVec 64 :=
+  if c.actsFor 2 = payer then
+    if closed = 0#64 then
+      if expiry.toNat ≤ c.verifiedEra.toNat ∧ grace.toNat ≤ (c.verifiedEra - expiry).toNat then
+        1#64
+      else closed
+    else closed
+  else closed
+
+theorem tab_next_settle (p : TabParams) (c : AuthCtx) (s : TabState) (tick : BitVec 64) :
+    TabEscrowBushel.next p (c, .settle tick) s =
+      { s with settled := tabSettleNew c tick s.budget s.settled s.closed s.payer s.payee } := by
+  obtain ⟨asset, budget, grace, expiry, settled, closed, payer, payee⟩ := s
+  show stepNext tabStepP p (c, .settle tick) _ = _
+  simp only [stepNext, tabStepP, tabStep, tabSettleNew]
+  by_cases h1 : c.caller = payee ∧ c.actsFor 0 = payer
+  · simp only [ite_pos' h1]
+    by_cases h2 : closed = 0#64
+    · simp only [ite_pos' h2]
+      by_cases h3 : settled.toNat < tick.toNat
+      · simp only [ite_pos' h3]
+        by_cases h4 : tick.toNat ≤ budget.toNat ∧ c.grant.offset.toNat ≤ settled.toNat ∧
+            tick.toNat ≤ c.sliceEnd.toNat
+        · simp only [ite_pos' h4]
+        · simp only [ite_neg' h4]
+      · simp only [ite_neg' h3]
+    · simp only [ite_neg' h2]
+  · simp only [ite_neg' h1]
+
+theorem tab_next_roll (p : TabParams) (c : AuthCtx) (s : TabState) (e : BitVec 64) :
+    TabEscrowBushel.next p (c, .roll e) s =
+      { s with expiry := tabRollNew c e s.expiry s.closed s.payer } := by
+  obtain ⟨asset, budget, grace, expiry, settled, closed, payer, payee⟩ := s
+  show stepNext tabStepP p (c, .roll e) _ = _
+  simp only [stepNext, tabStepP, tabStep, tabRollNew]
+  by_cases h1 : c.actsFor 1 = payer
+  · simp only [ite_pos' h1]
+    by_cases h2 : closed = 0#64
+    · simp only [ite_pos' h2]
+      by_cases h3 : expiry.toNat ≤ e.toNat
+      · simp only [ite_pos' h3]
+      · simp only [ite_neg' h3]
+    · simp only [ite_neg' h2]
+  · simp only [ite_neg' h1]
+
+theorem tab_next_expire (p : TabParams) (c : AuthCtx) (s : TabState) :
+    TabEscrowBushel.next p (c, .expire) s =
+      { s with closed := tabExpireNew c s.grace s.expiry s.closed s.payer } := by
+  obtain ⟨asset, budget, grace, expiry, settled, closed, payer, payee⟩ := s
+  show stepNext tabStepP p (c, .expire) _ = _
+  simp only [stepNext, tabStepP, tabStep, tabExpireNew]
+  by_cases h1 : c.actsFor 2 = payer
+  · simp only [ite_pos' h1]
+    by_cases h2 : closed = 0#64
+    · simp only [ite_pos' h2]
+      by_cases h3 : expiry.toNat ≤ c.verifiedEra.toNat ∧
+          grace.toNat ≤ (c.verifiedEra - expiry).toNat
+      · simp only [ite_pos' h3]
+      · simp only [ite_neg' h3]
+    · simp only [ite_neg' h2]
+  · simp only [ite_neg' h1]
+
+/-- The escrow's footprint: each operation writes one field and reads the few its guard and its
+new value depend on. -/
+def tabFootprint : Footprint TabEscrowBushel tabLayout where
+  reads := tabReads
+  writes := tabWrites
+  reads_lt := fun o k hk => by
+    show k < 8
+    cases o <;> simp [tabReads] at hk <;> omega
+  writes_lt := fun o k hk => by
+    show k < 8
+    cases o <;> simp [tabWrites] at hk <;> omega
+  frame := by
+    rintro ⟨c, o⟩ p s k hk
+    cases o with
+    | settle tick =>
+      have hne : k ≠ 4 := fun e => hk (by rw [e]; exact List.mem_singleton.mpr rfl)
+      rw [tab_next_settle]
+      match k, hne with
+      | 0, _ => rfl
+      | 1, _ => rfl
+      | 2, _ => rfl
+      | 3, _ => rfl
+      | 4, h => exact absurd rfl h
+      | 5, _ => rfl
+      | 6, _ => rfl
+      | 7, _ => rfl
+      | _ + 8, _ => rfl
+    | roll e =>
+      have hne : k ≠ 3 := fun e => hk (by rw [e]; exact List.mem_singleton.mpr rfl)
+      rw [tab_next_roll]
+      match k, hne with
+      | 0, _ => rfl
+      | 1, _ => rfl
+      | 2, _ => rfl
+      | 3, h => exact absurd rfl h
+      | 4, _ => rfl
+      | 5, _ => rfl
+      | 6, _ => rfl
+      | 7, _ => rfl
+      | _ + 8, _ => rfl
+    | expire =>
+      have hne : k ≠ 5 := fun e => hk (by rw [e]; exact List.mem_singleton.mpr rfl)
+      rw [tab_next_expire]
+      match k, hne with
+      | 0, _ => rfl
+      | 1, _ => rfl
+      | 2, _ => rfl
+      | 3, _ => rfl
+      | 4, _ => rfl
+      | 5, h => exact absurd rfl h
+      | 6, _ => rfl
+      | 7, _ => rfl
+      | _ + 8, _ => rfl
+  local_ := by
+    rintro ⟨c, o⟩ p s₁ s₂ hag k hk
+    cases o with
+    | settle tick =>
+      have e : k = 4 := List.mem_singleton.mp hk
+      subst e
+      have h1 : s₁.budget = s₂.budget := hag 1 (by simp [tabReads])
+      have h4 : s₁.settled = s₂.settled := hag 4 (by simp [tabReads])
+      have h5 : s₁.closed = s₂.closed := hag 5 (by simp [tabReads])
+      have h6 : s₁.payer = s₂.payer := hag 6 (by simp [tabReads])
+      have h7 : s₁.payee = s₂.payee := hag 7 (by simp [tabReads])
+      rw [tab_next_settle, tab_next_settle]
+      show tabSettleNew c tick s₁.budget s₁.settled s₁.closed s₁.payer s₁.payee =
+        tabSettleNew c tick s₂.budget s₂.settled s₂.closed s₂.payer s₂.payee
+      rw [h1, h4, h5, h6, h7]
+    | roll e =>
+      have e' : k = 3 := List.mem_singleton.mp hk
+      subst e'
+      have h3 : s₁.expiry = s₂.expiry := hag 3 (by simp [tabReads])
+      have h5 : s₁.closed = s₂.closed := hag 5 (by simp [tabReads])
+      have h6 : s₁.payer = s₂.payer := hag 6 (by simp [tabReads])
+      rw [tab_next_roll, tab_next_roll]
+      show tabRollNew c e s₁.expiry s₁.closed s₁.payer = tabRollNew c e s₂.expiry s₂.closed s₂.payer
+      rw [h3, h5, h6]
+    | expire =>
+      have e : k = 5 := List.mem_singleton.mp hk
+      subst e
+      have h2 : s₁.grace = s₂.grace := hag 2 (by simp [tabReads])
+      have h3 : s₁.expiry = s₂.expiry := hag 3 (by simp [tabReads])
+      have h5 : s₁.closed = s₂.closed := hag 5 (by simp [tabReads])
+      have h6 : s₁.payer = s₂.payer := hag 6 (by simp [tabReads])
+      rw [tab_next_expire, tab_next_expire]
+      show tabExpireNew c s₁.grace s₁.expiry s₁.closed s₁.payer =
+        tabExpireNew c s₂.grace s₂.expiry s₂.closed s₂.payer
+      rw [h2, h3, h5, h6]
+
+/-- Both `settle` and `roll` read `closed`: with one list of fields per operation, their
+footprints meet. -/
+theorem tab_settle_roll_share_a_read (tick e : BitVec 64) :
+    5 ∈ tabFootprint.touched (.settle tick) ∧ 5 ∈ tabFootprint.touched (.roll e) := by
+  constructor <;> simp [Footprint.touched, tabFootprint, tabReads, tabWrites]
+
+/-- **A settlement and a lease extension on one escrow commute.** They read `closed` and `payer`
+in common; `settle` writes `settled`, which `roll` does not read, and `roll` writes `expiry`,
+which `settle` does not read. Whoever calls them, in any store and at any base, the order does
+not matter. -/
+theorem tab_settle_roll_commute (base : Nat) (p : TabParams) (c₁ c₂ : AuthCtx)
+    (tick e : BitVec 64) (w : Store) :
+    instanceTurn tabLayout base p (c₁, .settle tick) (instanceTurn tabLayout base p (c₂, .roll e) w) =
+      instanceTurn tabLayout base p (c₂, .roll e)
+        (instanceTurn tabLayout base p (c₁, .settle tick) w) :=
+  disjoint_rw_footprints_commute tabLayout tabLayout tabFootprint tabFootprint base base p p
+    (c₁, .settle tick) (c₂, .roll e)
+    (fun k₁ h₁ k₂ h₂ => by
+      simp [Footprint.touched, tabFootprint, tabReads, tabWrites] at h₁ h₂
+      omega)
+    (fun k₂ h₂ k₁ h₁ => by
+      simp [Footprint.touched, tabFootprint, tabReads, tabWrites] at h₁ h₂
+      omega) w
+
+#print axioms disjoint_rw_footprints_commute
 #print axioms mfold_binding
-#print axioms updateFields_sound_step
+#print axioms updateFields_sound
+#print axioms tab_settle_roll_commute
 
 end PanZk.Bushel

@@ -20,13 +20,14 @@ pub use dsig_binfield::BinZkProfile;
 use dsig_binfield::zk_sumcheck::{Char2Mask, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::rng::XofRng;
+use dsig_realcrypto::sha256::sha256;
 use dsig_slab::Layout;
 use dsig_slab::intmul::{
     IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof, clamp_poly1305_r, poly1305_steps,
 };
 use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
 use dsig_slab::word_ops::{
-    BitAndEntry, ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordSystem, add32_pair_witness,
+    ShiftOp, WordAndZkCo, WordAndZkProof, WordSystem, WordSystemComposer, add32_pair_witness,
 };
 use dsig_slab::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
 use panzk_voleith::{Params, Proof as VoleProof, VoleError};
@@ -1724,6 +1725,74 @@ const INTMUL_OFF_C: usize = 260;
 const INTMUL_BASE_PROD_VARS: usize = 8;
 const INTMUL_MUL_PROD_VARS: usize = 9;
 
+/// Lean-emitted RFC 8439 ChaCha20 block-0 OTK CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.chacha20OtkProg`).
+pub const CHACHA20_OTK_WPROG: &[u8] = include_bytes!("../artifacts/chacha20_otk.wprog");
+pub const CHACHA20_OTK_SHA256: &str = "563612df0366692a9f2520486711429d58c99a246a75227b99b70e05e756a557";
+
+/// Lean-emitted RFC 8439 ChaCha20 encryption block CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlockProg`).
+pub const CHACHA20_ENC_BLOCK_WPROG: &[u8] = include_bytes!("../artifacts/chacha20_enc_block.wprog");
+pub const CHACHA20_ENC_BLOCK_SHA256: &str = "06b20958f5a67748c6aeac727fd251bdea270e2ffe63a659321668ee732f3db6";
+
+/// Lean-emitted Poly1305 step-0 reduction CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.poly1305Step0Prog`).
+pub const POLY1305_STEP0_WPROG: &[u8] = include_bytes!("../artifacts/poly1305_step0.wprog");
+pub const POLY1305_STEP0_SHA256: &str = "3f35200daf846e1afa02955c5b8c11dcf2edf2d69434e038a583da4c7d061e2b";
+
+/// Lean-emitted Poly1305 data-independent step CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.poly1305StepProg`).
+pub const POLY1305_STEP_WPROG: &[u8] = include_bytes!("../artifacts/poly1305_step.wprog");
+pub const POLY1305_STEP_SHA256: &str = "6b5b80efc8578f8ad7265dedec17988cca5578ad77450289e8019e2986310557";
+
+/// Lean-emitted Poly1305 canonical finalization + tag CSR `WPRG` v1 (`PanZk.ZkTls.ChaChaPolyEmit.poly1305FinalizeProg`).
+pub const POLY1305_FINALIZE_WPROG: &[u8] = include_bytes!("../artifacts/poly1305_finalize.wprog");
+pub const POLY1305_FINALIZE_SHA256: &str = "1f8077e5c61b94e549ec88b241fa0bfe4b78a0b43cbd721dfaa9fec65db68e31";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn load_pinned_wprg(bytes: &[u8], expected_sha256: &str, expected_words: usize, expected_rows: usize, label: &str) -> WordSystem {
+    assert_eq!(
+        sha256_hex(bytes),
+        expected_sha256,
+        "pinned Lean WPRG artifact '{label}' SHA-256 mismatch"
+    );
+    let sys = WordSystem::from_bytes(bytes)
+        .unwrap_or_else(|e| panic!("pinned Lean WPRG artifact '{label}' failed decode: {e:?}"));
+    assert_eq!(sys.word_count, expected_words, "pinned Lean WPRG '{label}' word_count mismatch");
+    assert_eq!(sys.num_rows(), expected_rows, "pinned Lean WPRG '{label}' row count mismatch");
+    sys
+}
+
+struct PinnedChaChaPolyGadgets {
+    chacha20_otk: WordSystem,
+    chacha20_enc_block: WordSystem,
+    poly1305_step0: WordSystem,
+    poly1305_step: WordSystem,
+    poly1305_finalize: WordSystem,
+}
+
+fn pinned_chacha_poly_gadgets() -> &'static PinnedChaChaPolyGadgets {
+    static GADGETS: OnceLock<PinnedChaChaPolyGadgets> = OnceLock::new();
+    GADGETS.get_or_init(|| PinnedChaChaPolyGadgets {
+        chacha20_otk: load_pinned_wprg(CHACHA20_OTK_WPROG, CHACHA20_OTK_SHA256, 170, 164, "chacha20_otk"),
+        chacha20_enc_block: load_pinned_wprg(
+            CHACHA20_ENC_BLOCK_WPROG,
+            CHACHA20_ENC_BLOCK_SHA256,
+            182,
+            168,
+            "chacha20_enc_block",
+        ),
+        poly1305_step0: load_pinned_wprg(POLY1305_STEP0_WPROG, POLY1305_STEP0_SHA256, 15, 14, "poly1305_step0"),
+        poly1305_step: load_pinned_wprg(POLY1305_STEP_WPROG, POLY1305_STEP_SHA256, 29, 25, "poly1305_step"),
+        poly1305_finalize: load_pinned_wprg(
+            POLY1305_FINALIZE_WPROG,
+            POLY1305_FINALIZE_SHA256,
+            13,
+            10,
+            "poly1305_finalize",
+        ),
+    })
+}
+
 /// Post-quantum zero-knowledge native word-spine receipt for an RFC 8439 / TLS 1.3
 /// `ChaCha20-Poly1305` record, composing:
 /// * [`WordAndZkCo`]: 64-bit word-level ChaCha20 (176 rows/block) + Poly1305 `mod (2^130 - 5)`
@@ -1951,78 +2020,6 @@ fn read_intmul_zk_proof(r: &mut ByteReader<'_>) -> Result<IntMulZkProof, ZkTlsEr
     })
 }
 
-fn word_apply_rotr32(l: &WordLin, r: u8) -> WordLin {
-    let r = r & 31;
-    let mut out = WordLin {
-        terms: Vec::with_capacity(l.terms.len()),
-        constant: ShiftOp::Rotr32(r).apply(l.constant),
-    };
-    for &(w, op) in &l.terms {
-        let next = match op {
-            ShiftOp::Id => ShiftOp::Rotr32(r),
-            ShiftOp::Rotr32(k) => ShiftOp::Rotr32((k + r) & 31),
-            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
-                ShiftOp::LaneRot32 { src_hi, dst_hi, rotr: (rotr + r) & 31, sll1: false }
-            }
-            other => panic!("unsupported Rotr32({r}) composition on {other:?}"),
-        };
-        out.terms.push((w, next));
-    }
-    out.xor_with(&WordLin::zero())
-}
-
-fn word_apply_sll32_one(l: &WordLin) -> WordLin {
-    let mut terms = Vec::with_capacity(l.terms.len() * 2);
-    for &(w, op) in &l.terms {
-        match op {
-            ShiftOp::Id => terms.push((w, ShiftOp::Sll32(1))),
-            ShiftOp::Rotr32(k) => {
-                terms.push((w, ShiftOp::LaneRot32 { src_hi: false, dst_hi: false, rotr: k, sll1: true }));
-                terms.push((w, ShiftOp::LaneRot32 { src_hi: true, dst_hi: true, rotr: k, sll1: true }));
-            }
-            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
-                terms.push((w, ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: true }));
-            }
-            other => panic!("unsupported Sll32(1) composition on {other:?}"),
-        }
-    }
-    WordLin { terms, constant: ShiftOp::Sll32(1).apply(l.constant) }.xor_with(&WordLin::zero())
-}
-
-fn word_lane_move(l: &WordLin, from_hi: bool, to_hi: bool) -> WordLin {
-    let lane_const = if from_hi { (l.constant >> 32) as u32 } else { l.constant as u32 };
-    let constant = if to_hi { (lane_const as u64) << 32 } else { lane_const as u64 };
-    let mut terms = Vec::with_capacity(l.terms.len());
-    for &(w, op) in &l.terms {
-        match op {
-            ShiftOp::Id => {
-                terms.push((w, ShiftOp::LaneRot32 { src_hi: from_hi, dst_hi: to_hi, rotr: 0, sll1: false }))
-            }
-            ShiftOp::Rotr32(k) => {
-                terms.push((w, ShiftOp::LaneRot32 { src_hi: from_hi, dst_hi: to_hi, rotr: k, sll1: false }))
-            }
-            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
-                if dst_hi == from_hi {
-                    terms.push((w, ShiftOp::LaneRot32 { src_hi, dst_hi: to_hi, rotr, sll1: false }));
-                }
-            }
-            other => panic!("unsupported lane_move on {other:?}"),
-        }
-    }
-    WordLin { terms, constant }.xor_with(&WordLin::zero())
-}
-
-fn add32_single_entry_lin(a: &WordLin, b: &WordLin, sum: &WordLin) -> BitAndEntry {
-    let a_xor_s = a.xor_with(sum);
-    let b_xor_s = b.xor_with(sum);
-    let cin = a.xor_with(b).xor_with(sum);
-    BitAndEntry {
-        a: word_apply_sll32_one(&b_xor_s),
-        b: word_apply_sll32_one(&a_xor_s),
-        c: word_apply_sll32_one(&cin).xor_with(&cin),
-    }
-}
-
 fn add64_witness(a: u64, b: u64, cin_bit: bool) -> (u64, u64) {
     let sum = a.wrapping_add(b).wrapping_add(cin_bit as u64);
     let cin = a ^ b ^ sum;
@@ -2030,66 +2027,24 @@ fn add64_witness(a: u64, b: u64, cin_bit: bool) -> (u64, u64) {
     (sum, carry)
 }
 
-fn push_add64_carry(
-    entries: &mut Vec<BitAndEntry>,
-    a: &WordLin,
-    b: &WordLin,
-    cin_bit0: &WordLin,
-    sum: &WordLin,
-    carry_w: usize,
-) {
-    let cin = WordLin::shifted(carry_w, ShiftOp::Sll(1)).xor_with(cin_bit0);
-    entries.push(BitAndEntry {
-        a: a.xor_with(&cin),
-        b: b.xor_with(&cin),
-        c: cin.xor_with(&WordLin::word(carry_w)),
-    });
-    entries.push(BitAndEntry {
-        a: WordLin::zero(),
-        b: WordLin::zero(),
-        c: a.xor_with(b).xor_with(&cin).xor_with(sum),
-    });
-}
-
-fn push_add64_carry_free_no_ovf(
-    entries: &mut Vec<BitAndEntry>,
-    a: &WordLin,
-    b: &WordLin,
-    cin_bit0: &WordLin,
-    sum: &WordLin,
-    k_srl1: &WordLin,
-) {
-    let k = a.xor_with(b).xor_with(sum);
-    entries.push(BitAndEntry {
-        a: b.xor_with(sum),
-        b: a.xor_with(sum),
-        c: k.xor_with(k_srl1),
-    });
-    entries.push(BitAndEntry {
-        a: k.xor_with(cin_bit0),
-        b: WordLin::from_const(1),
-        c: WordLin::zero(),
-    });
-}
-
-fn push_linear_zero(entries: &mut Vec<BitAndEntry>, c: WordLin) {
-    entries.push(BitAndEntry { a: WordLin::zero(), b: WordLin::zero(), c });
-}
-
 struct EncBlockLayout {
-    pt_words: Vec<usize>,
-    ct_words: Vec<usize>,
+    ctr_nonce0: usize,
+    pt_words: [usize; 8],
+    ct_words: [usize; 8],
     intermediates: Vec<usize>,
 }
 
 struct PolyStepPreAdd {
-    sc_mask: usize,
-    b_eff_words: [Option<usize>; 3],
-    blk: [u64; 3],
-    b_plus_5: [u64; 3],
+    blk_words: [usize; 2],
+    blk_pinned: bool,
+    blk: [u64; 2],
+    sc: usize,
+    pc0: usize,
+    ac0: usize,
+    pc1: usize,
+    ac1: usize,
+    ac1_bit: usize,
     sum: [usize; 3],
-    ac: [usize; 2],
-    sum2_ext: usize,
 }
 
 struct PolyStepLayout {
@@ -2113,78 +2068,7 @@ struct WordChaChaPolyLayout {
     canon_u: [usize; 3],
     canon_uc: [usize; 2],
     tag_words: [usize; 2],
-    tag_tc: [usize; 2],
-}
-
-fn emit_chacha20_rounds(
-    init: &[WordLin; 8],
-    alloc: &mut dyn FnMut() -> usize,
-    entries: &mut Vec<BitAndEntry>,
-) -> ([WordLin; 8], Vec<usize>) {
-    let mut intermediates = Vec::with_capacity(160);
-    let mut st = init.clone();
-    let qr_pair = |a: &mut WordLin,
-                   b: &mut WordLin,
-                   c: &mut WordLin,
-                   d: &mut WordLin,
-                   alloc: &mut dyn FnMut() -> usize,
-                   intermediates: &mut Vec<usize>,
-                   entries: &mut Vec<BitAndEntry>| {
-        let a1 = alloc();
-        intermediates.push(a1);
-        entries.push(add32_single_entry_lin(a, b, &WordLin::word(a1)));
-        *a = WordLin::word(a1);
-        *d = word_apply_rotr32(&d.xor_with(a), 16);
-
-        let c1 = alloc();
-        intermediates.push(c1);
-        entries.push(add32_single_entry_lin(c, d, &WordLin::word(c1)));
-        *c = WordLin::word(c1);
-        *b = word_apply_rotr32(&b.xor_with(c), 20);
-
-        let a2 = alloc();
-        intermediates.push(a2);
-        entries.push(add32_single_entry_lin(a, b, &WordLin::word(a2)));
-        *a = WordLin::word(a2);
-        *d = word_apply_rotr32(&d.xor_with(a), 24);
-
-        let c2 = alloc();
-        intermediates.push(c2);
-        entries.push(add32_single_entry_lin(c, d, &WordLin::word(c2)));
-        *c = WordLin::word(c2);
-        *b = word_apply_rotr32(&b.xor_with(c), 25);
-    };
-    let rot_row_left1 = |x0: &WordLin, x1: &WordLin| -> (WordLin, WordLin) {
-        (
-            word_lane_move(x0, true, false).xor_with(&word_lane_move(x1, false, true)),
-            word_lane_move(x1, true, false).xor_with(&word_lane_move(x0, false, true)),
-        )
-    };
-    let rot_row_right1 = |x0: &WordLin, x1: &WordLin| -> (WordLin, WordLin) {
-        (
-            word_lane_move(x1, true, false).xor_with(&word_lane_move(x0, false, true)),
-            word_lane_move(x0, true, false).xor_with(&word_lane_move(x1, false, true)),
-        )
-    };
-
-    for _ in 0..10 {
-        let [mut r00, mut r01, mut r10, mut r11, mut r20, mut r21, mut r30, mut r31] = st;
-        qr_pair(&mut r00, &mut r10, &mut r20, &mut r30, alloc, &mut intermediates, entries);
-        qr_pair(&mut r01, &mut r11, &mut r21, &mut r31, alloc, &mut intermediates, entries);
-
-        let (mut d10, mut d11) = rot_row_left1(&r10, &r11);
-        let (mut d20, mut d21) = (r21, r20);
-        let (mut d30, mut d31) = rot_row_right1(&r30, &r31);
-
-        qr_pair(&mut r00, &mut d10, &mut d20, &mut d30, alloc, &mut intermediates, entries);
-        qr_pair(&mut r01, &mut d11, &mut d21, &mut d31, alloc, &mut intermediates, entries);
-
-        let (u10, u11) = rot_row_right1(&d10, &d11);
-        let (u20, u21) = (d21, d20);
-        let (u30, u31) = rot_row_left1(&d30, &d31);
-        st = [r00, r01, u10, u11, u20, u21, u30, u31];
-    }
-    (st, intermediates)
+    tag_tc0: usize,
 }
 
 fn eval_chacha20_rounds(init: [u64; 8]) -> ([u64; 8], Vec<u64>) {
@@ -2231,275 +2115,145 @@ fn eval_chacha20_rounds(init: [u64; 8]) -> ([u64; 8], Vec<u64>) {
 }
 
 fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaChaPolyLayout) {
-    let mut next_word = 0usize;
-    let mut alloc = || {
-        let id = next_word;
-        next_word += 1;
-        id
-    };
-    let mut entries = Vec::new();
+    let g = pinned_chacha_poly_gadgets();
+    let mut comp = WordSystemComposer::empty();
 
-    let key = [alloc(), alloc(), alloc(), alloc()];
-    let nonce_w = [alloc(), alloc()];
+    let key = comp.alloc_words::<4>();
+    let nonce_w = comp.alloc_words::<2>();
 
-    // Block 0 (`counter = 0`): generates the 32-byte Poly1305 OTK `r_raw || s` in `otk[0..4]`.
-    let init0: [WordLin; 8] = [
-        WordLin::from_const(CHACHA_CONST_0),
-        WordLin::from_const(CHACHA_CONST_1),
-        WordLin::word(key[0]),
-        WordLin::word(key[1]),
-        WordLin::word(key[2]),
-        WordLin::word(key[3]),
-        WordLin::word(nonce_w[0]),
-        WordLin::word(nonce_w[1]),
-    ];
-    let (st0, otk_intermediates) = emit_chacha20_rounds(&init0, &mut alloc, &mut entries);
-    let otk: [usize; 4] = core::array::from_fn(|i| {
-        let w = alloc();
-        entries.push(add32_single_entry_lin(&st0[i], &init0[i], &WordLin::word(w)));
-        w
-    });
+    // Block 0 (`counter = 0`): Lean-emitted `chacha20_otk.wprog` generates `r_raw || s` in `otk[0..4]`.
+    let otk_intermediates = comp.alloc_vec(160);
+    let otk = comp.alloc_words::<4>();
+    let mut otk_map = Vec::with_capacity(170);
+    otk_map.extend_from_slice(&key);
+    otk_map.extend_from_slice(&nonce_w);
+    otk_map.extend_from_slice(&otk_intermediates);
+    otk_map.extend_from_slice(&otk);
+    comp.embed(&g.chacha20_otk, &otk_map).expect("embed chacha20_otk");
 
-    // Data blocks `1..=n_enc` (`counter = b as u32`): encrypt each 64-byte plaintext chunk.
+    // Encryption blocks `1..=n_enc`: Lean-emitted `chacha20_enc_block.wprog` per 64-byte chunk.
     let n_enc = ct.len().div_ceil(64);
     let mut enc_blocks = Vec::with_capacity(n_enc);
-    for blk_idx in 0..n_enc {
-        let counter = (blk_idx + 1) as u32;
-        let chunk_bytes = (ct.len() - 64 * blk_idx).min(64);
-        let chunk_words = chunk_bytes.div_ceil(8);
-        let pt_words: Vec<usize> = (0..chunk_words).map(|_| alloc()).collect();
-        let ct_words: Vec<usize> = (0..chunk_words).map(|_| alloc()).collect();
-        let init_b: [WordLin; 8] = [
-            WordLin::from_const(CHACHA_CONST_0),
-            WordLin::from_const(CHACHA_CONST_1),
-            WordLin::word(key[0]),
-            WordLin::word(key[1]),
-            WordLin::word(key[2]),
-            WordLin::word(key[3]),
-            WordLin::word(nonce_w[0]).xor_with(&WordLin::from_const(counter as u64)),
-            WordLin::word(nonce_w[1]),
-        ];
-        let (st_b, intermediates) = emit_chacha20_rounds(&init_b, &mut alloc, &mut entries);
-        for i in 0..chunk_words {
-            let ks_lin = WordLin::word(ct_words[i]).xor_with(&WordLin::word(pt_words[i]));
-            entries.push(add32_single_entry_lin(&st_b[i], &init_b[i], &ks_lin));
-        }
-        enc_blocks.push(EncBlockLayout { pt_words, ct_words, intermediates });
+    for _ in 0..n_enc {
+        let ctr_nonce0 = comp.alloc_word();
+        let intermediates = comp.alloc_vec(160);
+        let pt_words = comp.alloc_words::<8>();
+        let ct_words = comp.alloc_words::<8>();
+        let mut enc_map = Vec::with_capacity(182);
+        enc_map.extend_from_slice(&key);
+        enc_map.push(ctr_nonce0);
+        enc_map.push(nonce_w[1]);
+        enc_map.extend_from_slice(&intermediates);
+        enc_map.extend_from_slice(&pt_words);
+        enc_map.extend_from_slice(&ct_words);
+        comp.embed(&g.chacha20_enc_block, &enc_map).expect("embed chacha20_enc_block");
+        enc_blocks.push(EncBlockLayout { ctr_nonce0, pt_words, ct_words, intermediates });
     }
 
     // Poly1305 steps over `mac_data = pad16(aad) || pad16(ct) || len(aad) || len(ct)`.
-    let (mac_data, _) = aead_poly1305_data(aad, ct);
+    let (mac_data, ct_offset) = aead_poly1305_data(aad, ct);
     let n_poly = mac_data.len() / 16;
     let mut poly_steps = Vec::with_capacity(n_poly);
     let mut prev_an: Option<[usize; 3]> = None;
 
     for step_idx in 0..n_poly {
-        let chunk = &mac_data[16 * step_idx..16 * step_idx + 16];
+        let step_byte = 16 * step_idx;
+        let chunk = &mac_data[step_byte..step_byte + 16];
         let blk = [
             u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
             u64::from_le_bytes(chunk[8..16].try_into().unwrap()),
-            1u64,
         ];
 
-        // Equation A (`step_idx >= 1`): `acc + blk + 5 * sc == sum + 2^130 * sc`, `sum < 2^130`.
-        // (For `step_idx == 0`, `acc == 0` so `sum == blk` is pinned directly in `Wiring` on `IntMulZkCo`.)
-        let pre = if let Some(acc) = prev_an {
-            let sc_mask = alloc();
-            push_linear_zero(
-                &mut entries,
-                WordLin::word(sc_mask).xor_with(&WordLin::shifted(sc_mask, ShiftOp::Rotr64(1))),
-            );
-            let (b0_p5, c0) = blk[0].overflowing_add(5);
-            let (b1_p5, c1) = blk[1].overflowing_add(c0 as u64);
-            let b2_p5 = blk[2] + (c1 as u64);
-            let b_plus_5 = [b0_p5, b1_p5, b2_p5];
-            let mut b_eff_words = [None; 3];
-            let mut b_eff_lin = [WordLin::zero(), WordLin::zero(), WordLin::zero()];
-            let mut b_eff_srl1 = [WordLin::zero(), WordLin::zero(), WordLin::zero()];
-            for i in 0..3 {
-                let diff = blk[i] ^ b_plus_5[i];
-                if diff == 0 {
-                    b_eff_lin[i] = WordLin::from_const(blk[i]);
-                    b_eff_srl1[i] = WordLin::from_const(blk[i] >> 1);
+        let (pre, p, q, fq, fqc0, an, pc) = if let Some(acc) = prev_an {
+            // Reuse `ct_words` directly for full 16-byte aligned ciphertext blocks; otherwise allocate
+            // and pin the public `mac_data` chunk words via `Wiring::fix_word`.
+            let (blk_words, blk_pinned) =
+                if step_byte >= ct_offset && step_byte + 16 <= ct_offset + ct.len() {
+                    let ct_rel = step_byte - ct_offset;
+                    let enc_blk = ct_rel / 64;
+                    let w_in_blk = (ct_rel % 64) / 8;
+                    (
+                        [enc_blocks[enc_blk].ct_words[w_in_blk], enc_blocks[enc_blk].ct_words[w_in_blk + 1]],
+                        false,
+                    )
                 } else {
-                    let w = alloc();
-                    b_eff_words[i] = Some(w);
-                    entries.push(BitAndEntry {
-                        a: WordLin::word(sc_mask),
-                        b: WordLin::from_const(diff),
-                        c: WordLin::from_const(blk[i]).xor_with(&WordLin::word(w)),
-                    });
-                    b_eff_lin[i] = WordLin::word(w);
-                    b_eff_srl1[i] = WordLin::shifted(w, ShiftOp::Srl(1));
-                }
-            }
-            let sum = [alloc(), alloc(), alloc()];
-            push_linear_zero(&mut entries, WordLin::shifted(sum[2], ShiftOp::Srl(2)));
-            let ac = [alloc(), alloc()];
-            push_add64_carry(
-                &mut entries,
-                &WordLin::word(acc[0]),
-                &b_eff_lin[0],
-                &WordLin::zero(),
-                &WordLin::word(sum[0]),
-                ac[0],
-            );
-            push_add64_carry(
-                &mut entries,
-                &WordLin::word(acc[1]),
-                &b_eff_lin[1],
-                &WordLin::shifted(ac[0], ShiftOp::Srl(63)),
-                &WordLin::word(sum[1]),
-                ac[1],
-            );
-            let sum2_ext = alloc();
-            entries.push(BitAndEntry {
-                a: WordLin::word(sc_mask),
-                b: WordLin::from_const(4),
-                c: WordLin::word(sum[2]).xor_with(&WordLin::word(sum2_ext)),
-            });
-            let k_srl1 = WordLin::shifted(acc[2], ShiftOp::Srl(1))
-                .xor_with(&b_eff_srl1[2])
-                .xor_with(&WordLin::shifted(sum2_ext, ShiftOp::Srl(1)));
-            push_add64_carry_free_no_ovf(
-                &mut entries,
-                &WordLin::word(acc[2]),
-                &b_eff_lin[2],
-                &WordLin::shifted(ac[1], ShiftOp::Srl(63)),
-                &WordLin::word(sum2_ext),
-                &k_srl1,
-            );
-            Some(PolyStepPreAdd { sc_mask, b_eff_words, blk, b_plus_5, sum, ac, sum2_ext })
+                    (comp.alloc_words::<2>(), true)
+                };
+            let sc = comp.alloc_word();
+            let pc0 = comp.alloc_word();
+            let ac0 = comp.alloc_word();
+            let pc1 = comp.alloc_word();
+            let ac1 = comp.alloc_word();
+            let ac1_bit = comp.alloc_word();
+            let sum = comp.alloc_words::<3>();
+            let p = comp.alloc_words::<4>();
+            let q = comp.alloc_words::<2>();
+            let fq = comp.alloc_words::<2>();
+            let fqc0 = comp.alloc_word();
+            let an = comp.alloc_words::<3>();
+            let pc = comp.alloc_words::<3>();
+            let step_map: [usize; 29] = [
+                acc[0], acc[1], acc[2],
+                blk_words[0], blk_words[1],
+                sc, pc0, ac0, pc1, ac1, ac1_bit,
+                sum[0], sum[1], sum[2],
+                p[0], p[1], p[2], p[3],
+                q[0], q[1],
+                fq[0], fq[1], fqc0,
+                an[0], an[1], an[2],
+                pc[0], pc[1], pc[2],
+            ];
+            comp.embed(&g.poly1305_step, &step_map).expect("embed poly1305_step");
+            (
+                Some(PolyStepPreAdd { blk_words, blk_pinned, blk, sc, pc0, ac0, pc1, ac1, ac1_bit, sum }),
+                p,
+                q,
+                fq,
+                fqc0,
+                an,
+                pc,
+            )
         } else {
-            None
+            // Step 0 (`acc_0 = 0`): Lean-emitted `poly1305_step0.wprog`.
+            let p = comp.alloc_words::<4>();
+            let q = comp.alloc_words::<2>();
+            let fq = comp.alloc_words::<2>();
+            let fqc0 = comp.alloc_word();
+            let an = comp.alloc_words::<3>();
+            let pc = comp.alloc_words::<3>();
+            let step0_map: [usize; 15] = [
+                p[0], p[1], p[2], p[3],
+                q[0], q[1],
+                fq[0], fq[1], fqc0,
+                an[0], an[1], an[2],
+                pc[0], pc[1], pc[2],
+            ];
+            comp.embed(&g.poly1305_step0, &step0_map).expect("embed poly1305_step0");
+            (None, p, q, fq, fqc0, an, pc)
         };
-
-        // Equation B: `prod + 5 * q == acc_next + 2^130 * q` with `q < 2^124`, `acc_next < 2^130`.
-        let p = [alloc(), alloc(), alloc(), alloc()];
-        let q = [alloc(), alloc()];
-        push_linear_zero(&mut entries, WordLin::shifted(q[1], ShiftOp::Srl(60)));
-        let fq = [alloc(), alloc()];
-        let fqc0 = alloc();
-        push_add64_carry(
-            &mut entries,
-            &WordLin::word(q[0]),
-            &WordLin::shifted(q[0], ShiftOp::Sll(2)),
-            &WordLin::zero(),
-            &WordLin::word(fq[0]),
-            fqc0,
-        );
-        let b_fq1 = WordLin::shifted(q[0], ShiftOp::Srl(62)).xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(2)));
-        let k_fq1_srl1 = WordLin::shifted(q[1], ShiftOp::Srl(1))
-            .xor_with(&WordLin::shifted(q[0], ShiftOp::Srl(63)))
-            .xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(1)))
-            .xor_with(&WordLin::shifted(fq[1], ShiftOp::Srl(1)));
-        push_add64_carry_free_no_ovf(
-            &mut entries,
-            &WordLin::word(q[1]),
-            &b_fq1,
-            &WordLin::shifted(fqc0, ShiftOp::Srl(63)),
-            &WordLin::word(fq[1]),
-            &k_fq1_srl1,
-        );
-
-        let an = [alloc(), alloc(), alloc()];
-        push_linear_zero(&mut entries, WordLin::shifted(an[2], ShiftOp::Srl(2)));
-        let pc = [alloc(), alloc(), alloc()];
-        push_add64_carry(
-            &mut entries,
-            &WordLin::word(p[0]),
-            &WordLin::word(fq[0]),
-            &WordLin::zero(),
-            &WordLin::word(an[0]),
-            pc[0],
-        );
-        push_add64_carry(
-            &mut entries,
-            &WordLin::word(p[1]),
-            &WordLin::word(fq[1]),
-            &WordLin::shifted(pc[0], ShiftOp::Srl(63)),
-            &WordLin::word(an[1]),
-            pc[1],
-        );
-        let lhs2 = WordLin::word(an[2]).xor_with(&WordLin::shifted(q[0], ShiftOp::Sll(2)));
-        push_add64_carry(
-            &mut entries,
-            &WordLin::word(p[2]),
-            &WordLin::zero(),
-            &WordLin::shifted(pc[1], ShiftOp::Srl(63)),
-            &lhs2,
-            pc[2],
-        );
-        let lhs3 = WordLin::shifted(q[0], ShiftOp::Srl(62)).xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(2)));
-        let k_p3_srl1 = WordLin::shifted(p[3], ShiftOp::Srl(1))
-            .xor_with(&WordLin::shifted(q[0], ShiftOp::Srl(63)))
-            .xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(1)));
-        push_add64_carry_free_no_ovf(
-            &mut entries,
-            &WordLin::word(p[3]),
-            &WordLin::zero(),
-            &WordLin::shifted(pc[2], ShiftOp::Srl(63)),
-            &lhs3,
-            &k_p3_srl1,
-        );
 
         prev_an = Some(an);
         poly_steps.push(PolyStepLayout { pre, p, q, fq, fqc0, an, pc });
     }
 
-    // Equation C: Canonical final accumulator `acc_final + 5 < 2^130` (`acc_final < 2^130 - 5`).
+    // Final canonical check (`af < 2^130 - 5`) and tag addition (`tag = (af + s) mod 2^128`):
+    // Lean-emitted `poly1305_finalize.wprog`.
     let af = prev_an.expect("at least one Poly1305 step");
-    let canon_u = [alloc(), alloc(), alloc()];
-    let canon_uc = [alloc(), alloc()];
-    push_add64_carry(
-        &mut entries,
-        &WordLin::word(af[0]),
-        &WordLin::from_const(5),
-        &WordLin::zero(),
-        &WordLin::word(canon_u[0]),
-        canon_uc[0],
-    );
-    push_add64_carry(
-        &mut entries,
-        &WordLin::word(af[1]),
-        &WordLin::zero(),
-        &WordLin::shifted(canon_uc[0], ShiftOp::Srl(63)),
-        &WordLin::word(canon_u[1]),
-        canon_uc[1],
-    );
-    let k_u2_srl1 =
-        WordLin::shifted(af[2], ShiftOp::Srl(1)).xor_with(&WordLin::shifted(canon_u[2], ShiftOp::Srl(1)));
-    push_add64_carry_free_no_ovf(
-        &mut entries,
-        &WordLin::word(af[2]),
-        &WordLin::zero(),
-        &WordLin::shifted(canon_uc[1], ShiftOp::Srl(63)),
-        &WordLin::word(canon_u[2]),
-        &k_u2_srl1,
-    );
-    push_linear_zero(&mut entries, WordLin::shifted(canon_u[2], ShiftOp::Srl(2)));
+    let canon_u = comp.alloc_words::<3>();
+    let canon_uc = comp.alloc_words::<2>();
+    let tag_words = comp.alloc_words::<2>();
+    let tag_tc0 = comp.alloc_word();
+    let fin_map: [usize; 13] = [
+        af[0], af[1], af[2],
+        otk[2], otk[3],
+        canon_u[0], canon_u[1], canon_u[2],
+        canon_uc[0], canon_uc[1],
+        tag_words[0], tag_words[1],
+        tag_tc0,
+    ];
+    comp.embed(&g.poly1305_finalize, &fin_map).expect("embed poly1305_finalize");
 
-    // Equation D: Final Poly1305 tag `tag == (acc_final[0..128] + s) mod 2^128` (`s = otk[2..4]`).
-    let tag_words = [alloc(), alloc()];
-    let tag_tc = [alloc(), alloc()];
-    push_add64_carry(
-        &mut entries,
-        &WordLin::word(af[0]),
-        &WordLin::word(otk[2]),
-        &WordLin::zero(),
-        &WordLin::word(tag_words[0]),
-        tag_tc[0],
-    );
-    push_add64_carry(
-        &mut entries,
-        &WordLin::word(af[1]),
-        &WordLin::word(otk[3]),
-        &WordLin::shifted(tag_tc[0], ShiftOp::Srl(63)),
-        &WordLin::word(tag_words[1]),
-        tag_tc[1],
-    );
-
-    let sys = WordSystem::from_entries(next_word, entries);
+    let sys = comp.finish().expect("composed word ChaCha20-Poly1305 system valid");
     let layout = WordChaChaPolyLayout {
         key,
         nonce_w,
@@ -2511,7 +2265,7 @@ fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaC
         canon_u,
         canon_uc,
         tag_words,
-        tag_tc,
+        tag_tc0,
     };
     (sys, layout)
 }
@@ -2527,12 +2281,17 @@ fn build_word_chacha_poly_wiring(
 ) -> Wiring {
     let mut w = Wiring::default();
 
-    // 1. Public nonce (`nonce_w[0] = (0u32, nonce[0])`, `nonce_w[1] = (nonce[1], nonce[2])`).
+    // 1. Public nonce (`nonce_w[0] = (0u32, nonce[0])`, `nonce_w[1] = (nonce[1], nonce[2])`)
+    //    and per-encryption-block counter words `ctr_nonce0 = (counter, nonce[0])`.
     let n0 = u32::from_le_bytes(nonce[0..4].try_into().unwrap()) as u64;
     let n1 = u32::from_le_bytes(nonce[4..8].try_into().unwrap()) as u64;
     let n2 = u32::from_le_bytes(nonce[8..12].try_into().unwrap()) as u64;
     w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[0], 0), n0 << 32, 64);
     w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[1], 0), n1 | (n2 << 32), 64);
+    for (blk_idx, enc_blk) in wlayout.enc_blocks.iter().enumerate() {
+        let counter = (blk_idx + 1) as u32 as u64;
+        w.fix_word(word_co.bit_position(spine_layout, enc_blk.ctr_nonce0, 0), counter | (n0 << 32), 64);
+    }
 
     // 2. Public ciphertext bytes on ChaCha20 encryption blocks `1..=n_enc`.
     for (byte_idx, &cb) in ct.iter().enumerate() {
@@ -2555,9 +2314,14 @@ fn build_word_chacha_poly_wiring(
     w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 128), false);
     w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 129), false);
 
-    // 4. Wire every Poly1305 step's `sum` (`b[k]`) and `prod` (`c[k]`) between `WordAndZkCo` and `IntMulZkCo`.
+    // 4. Wire every Poly1305 step's public block words (when not aliased to `ct_words`),
+    //    `sum` (`b[k]`), and `prod` (`c[k]`) between `WordAndZkCo` and `IntMulZkCo`.
     for (step_idx, step) in wlayout.poly_steps.iter().enumerate() {
         if let Some(pre) = &step.pre {
+            if pre.blk_pinned {
+                w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[0], 0), pre.blk[0], 64);
+                w.fix_word(word_co.bit_position(spine_layout, pre.blk_words[1], 0), pre.blk[1], 64);
+            }
             for j in 0..64 {
                 w.equal(
                     word_co.bit_position(spine_layout, pre.sum[0], j),
@@ -2701,6 +2465,8 @@ pub fn prove_tls_record_word_spine(
     // Encryption blocks `1..=n_enc`:
     for (blk_idx, blk_lay) in wlayout.enc_blocks.iter().enumerate() {
         let counter = (blk_idx + 1) as u32;
+        let ctr_nonce0 = nonce_w0 ^ (counter as u64);
+        words[blk_lay.ctr_nonce0] = ctr_nonce0;
         let init_b = [
             CHACHA_CONST_0,
             CHACHA_CONST_1,
@@ -2708,7 +2474,7 @@ pub fn prove_tls_record_word_spine(
             key_w[1],
             key_w[2],
             key_w[3],
-            nonce_w0 ^ (counter as u64),
+            ctr_nonce0,
             nonce_w1,
         ];
         let (st_b, inter_b) = eval_chacha20_rounds(init_b);
@@ -2719,7 +2485,7 @@ pub fn prove_tls_record_word_spine(
         let chunk_bytes = (pt.len() - start).min(64);
         let mut pt_buf = [0u8; 64];
         pt_buf[..chunk_bytes].copy_from_slice(&pt[start..start + chunk_bytes]);
-        for i in 0..blk_lay.pt_words.len() {
+        for i in 0..8 {
             let pt_w = u64::from_le_bytes(pt_buf[8 * i..8 * i + 8].try_into().unwrap());
             let ks_w = add32_pair_witness(st_b[i], init_b[i]).0;
             words[blk_lay.pt_words[i]] = pt_w;
@@ -2737,26 +2503,34 @@ pub fn prove_tls_record_word_spine(
     for (step_lay, step) in wlayout.poly_steps.iter().zip(&steps) {
         intmul_insts.push(step.to_intmul_instance(r_clamped));
         if let Some(pre) = &step_lay.pre {
-            let sc_mask = if step.sum_carry { u64::MAX } else { 0u64 };
-            words[pre.sc_mask] = sc_mask;
-            let mut b_eff = [0u64; 3];
-            for i in 0..3 {
-                b_eff[i] = if step.sum_carry { pre.b_plus_5[i] } else { pre.blk[i] };
-                if let Some(w_idx) = pre.b_eff_words[i] {
-                    words[w_idx] = b_eff[i];
-                }
+            if pre.blk_pinned {
+                words[pre.blk_words[0]] = pre.blk[0];
+                words[pre.blk_words[1]] = pre.blk[1];
+            } else {
+                debug_assert_eq!(words[pre.blk_words[0]], pre.blk[0]);
+                debug_assert_eq!(words[pre.blk_words[1]], pre.blk[1]);
             }
-            let (s0, ac0) = add64_witness(step.acc[0], b_eff[0], false);
-            let (s1, ac1) = add64_witness(step.acc[1], b_eff[1], (ac0 >> 63) == 1);
-            let sum2_ext = step.sum_mod_p[2] | ((step.sum_carry as u64) << 2);
+            let sc = step.sum_carry as u64;
+            let m5 = sc | (sc << 2);
+            let pc0 = ((step.acc[0] ^ m5) & (pre.blk[0] ^ m5)) ^ m5;
+            let ps0 = step.acc[0] ^ pre.blk[0] ^ m5;
+            let (s0, ac0) = add64_witness(ps0, pc0 << 1, false);
+            let u1 = pc0 >> 63;
+            let pc1 = ((step.acc[1] ^ u1) & (pre.blk[1] ^ u1)) ^ u1;
+            let ps1 = step.acc[1] ^ pre.blk[1] ^ u1;
+            let (s1, ac1) = add64_witness(ps1, pc1 << 1, (ac0 >> 63) == 1);
+            let ac1_bit = ac1 >> 63;
             debug_assert_eq!(s0, step.sum_mod_p[0]);
             debug_assert_eq!(s1, step.sum_mod_p[1]);
+            words[pre.sc] = sc;
+            words[pre.pc0] = pc0;
+            words[pre.ac0] = ac0;
+            words[pre.pc1] = pc1;
+            words[pre.ac1] = ac1;
+            words[pre.ac1_bit] = ac1_bit;
             words[pre.sum[0]] = step.sum_mod_p[0];
             words[pre.sum[1]] = step.sum_mod_p[1];
             words[pre.sum[2]] = step.sum_mod_p[2];
-            words[pre.ac[0]] = ac0;
-            words[pre.ac[1]] = ac1;
-            words[pre.sum2_ext] = sum2_ext;
         }
         debug_assert_eq!(step.product[4], 0);
         debug_assert_eq!(step.quotient[2], 0);
@@ -2799,11 +2573,10 @@ pub fn prove_tls_record_word_spine(
     let s0 = words[wlayout.otk[2]];
     let s1 = words[wlayout.otk[3]];
     let (t0, tc0) = add64_witness(af[0], s0, false);
-    let (t1, tc1) = add64_witness(af[1], s1, (tc0 >> 63) == 1);
+    let (t1, _) = add64_witness(af[1], s1, (tc0 >> 63) == 1);
     words[wlayout.tag_words[0]] = t0;
     words[wlayout.tag_words[1]] = t1;
-    words[wlayout.tag_tc[0]] = tc0;
-    words[wlayout.tag_tc[1]] = tc1;
+    words[wlayout.tag_tc0] = tc0;
 
     if !word_sys.eval_check(&words) {
         return Err(ZkTlsError::Witness("word-spine ChaCha20-Poly1305 constraints failed".into()));

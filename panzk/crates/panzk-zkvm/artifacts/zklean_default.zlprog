@@ -1,6 +1,6 @@
 ZLPROG 2
-shape 1 7 8 2 38 3
-layout 8 1032 5384 5446 8006 31 20 254 73030
+shape 1 7 7 2 38 3
+layout 8 1288 3464 3526 12742 31 72 267 46918
 prog lvl 2 0 0 7
 read 0 f 1
 read 0 f 2
@@ -43,38 +43,66 @@ atom lt f 2 me
 atom le c 1 rd 1 3
 atom le rd 0 3 rd 1 3
 atom eq f 3 rd 1 3
-prog expr 0 0 0 10
-kind 1
+prog expr 3 1 0 10
+read 1 f 2
+read 1 f 3
+read 1 f 4
+kind 2
 atom eq f 0 c 0
-kind 1
+atom lt f 1 f 8
+kind 2
 atom eq f 0 c 1
+atom lt f 1 f 9
 kind 1
 atom eq f 0 c 2
 kind 1
 atom eq f 0 c 3
 kind 1
 atom eq f 0 c 8
-kind 3
+kind 7
 atom eq f 0 c 4
 atom lt f 2 me
 atom lt f 3 me
-kind 3
+atom le rd 0 8 f 8
+atom le rd 0 9 f 9
+atom le rd 1 8 f 8
+atom le rd 1 9 f 9
+kind 8
 atom eq f 0 c 5
 atom lt f 2 me
 atom lt f 3 me
-kind 3
+atom le rd 0 8 f 8
+atom le rd 0 9 f 9
+atom add f 8 c 1 ra 0
+atom le rd 1 8 ra 0
+atom le rd 1 9 f 9
+kind 8
 atom eq f 0 c 6
 atom lt f 2 me
 atom lt f 3 me
-kind 4
+atom le rd 0 8 f 8
+atom le rd 0 9 f 9
+atom add f 8 c 1 ra 0
+atom le rd 1 8 ra 0
+atom le rd 1 9 f 9
+kind 11
 atom eq f 0 c 7
 atom lt f 2 me
 atom lt f 3 me
 atom lt f 4 me
-kind 2
+atom le rd 0 8 f 8
+atom le rd 0 9 f 9
+atom le rd 1 8 f 8
+atom le rd 1 9 f 9
+atom add f 8 c 1 ra 0
+atom le rd 2 8 ra 0
+atom le rd 2 9 f 9
+kind 4
 atom eq f 0 c 9
 atom lt f 2 me
-prog fact 14 6 8 51
+atom le rd 0 8 f 8
+atom le rd 0 9 f 9
+prog fact 14 6 8 53
 read 2 f 1
 read 2 f 2
 read 2 f 3
@@ -736,6 +764,18 @@ atom eq rd 9 0 c 4
 atom eq rd 9 2 rd 2 10
 atom eq rd 9 3 f 12
 atom eq f 9 rd 2 9
+kind 5
+atom eq f 0 c 4
+atom eq ra 0 f 9
+atom le f 13 c 1
+atom le rd 8 8 f 15
+atom eq f 10 f 9
+kind 5
+atom eq f 0 c 4
+atom eq ra 0 f 9
+atom eq f 13 c 2
+atom le rd 8 9 f 14
+atom eq f 10 f 9
 prog goal 14 6 8 1
 read 2 f 1
 read 2 f 2

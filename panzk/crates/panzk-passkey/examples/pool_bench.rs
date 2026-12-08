@@ -130,7 +130,8 @@ fn main() {
         0x0000_0000_5555_6666,
     ]));
     let nk = derive_nullifier_key(&[0x7Eu8; 32]);
-    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &nk);
+    let pq_key_id = [0x5Cu8; 32];
+    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &pq_key_id, &nk);
     let scope = ChannelDelegationScope { channel_id: [0xA1u8; 32], spend_cap: 500_000, expiry_epoch: 20 };
     let challenge = delegation_challenge(&[0x11u8; 32], 1, &scope);
     let (stmt, assertion) = key.sign_assertion(
@@ -157,6 +158,7 @@ fn main() {
             ticket_nonce,
             chan_nym: pool_chan_nym(&nk, &scope.channel_id),
             nullifier: pool_nullifier(&nk, &ticket_nonce),
+            pq_key_id,
         };
         let pw = PoolWitness { nk, merkle_sibs: sibs, merkle_dirs: dirs };
         for rep in 0..reps {

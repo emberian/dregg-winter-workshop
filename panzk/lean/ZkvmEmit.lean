@@ -1,13 +1,17 @@
 import PanZk.Zkvm.Slice
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Zkvm.WordCompile
+import PanZk.Zkvm.SemVmRegionsEmit
+import PanZk.Zkvm.SortedGapNftSlabEmit
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.ProgramBundle
 import PanZk.Zkvm.ProgramSexp
 import PanZk.Compile.Recognize
 import PanZk.Pancake.Codec
 import PanZk.Layerless.WprgEmit
+import PanZk.Layerless.PermutedConservationSlab
 import PanZk.Bushel.CompiledExamples
+import PanZk.ZkTls.ChaChaPolyEmit
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -36,9 +40,24 @@ open Dsig.Compiler.RegionDescriptor
 * `panzk-zkvm-emit layerless-conservation OUT.wprog`:
   write the compiled `K = 4` multi-asset conservation kernel (`PanZk.Layerless.WprgEmit`)
   as `WPRG` v1 bytes; `conservationWprg_sound_iff` and `conservationKernelWprg_decode` cover them.
+* `panzk-zkvm-emit layerless-permuted-conservation OUT.slbc`:
+  write the `2K = 8`-leg multiset-permuted conservation circuit (`PanZk.Layerless.PermutedConservation`)
+  as `SLBC` v1 bytes; `permutedConservationSlab_sat_iff` and `permutedConservationSlab_roundtrip` cover them.
 * `panzk-zkvm-emit bushel-tab OUT.wprog`:
   write the compiled circuit of the tab escrow (`PanZk.Bushel.Examples.tabProg`, through
   `PanZk.Bushel.Compiler`) as `WPRG` v1 bytes; `tabProgCert` and `tab_prog_fits` cover them.
+* `panzk-zkvm-emit sorted-gap-nft-artifacts OUT_DIR`:
+  write the sorted-gap nullifier tree circuits (`PanZk.Zkvm.SortedGapNftSlabEmit`) as `SLBC`:
+  `gap_frame.slbc`, `gap_bridge_{leaf,node}.slbc` and `gap_lane_d{1..40}.slbc`;
+  `gapLane_sat_implies_update`, `gapFrame_sound` and `gapBridge_sound` cover them.
+* `panzk-zkvm-emit sem-vm-artifacts OUT_DIR`:
+  write all 8 fixed `SemVm` infrastructure `.wprog` circuits (`port_bridge_{3,13}`,
+  `keccak256_64b`, `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
+  `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`.
+* `panzk-zkvm-emit zktls-chacha-poly-artifacts OUT_DIR`:
+  write all 5 `ChaCha20-Poly1305` word-spine CSR `WPRG` v1 sub-circuits (`chacha20_otk.wprog`,
+  `chacha20_enc_block.wprog`, `poly1305_step0.wprog`, `poly1305_step.wprog`, `poly1305_finalize.wprog`)
+  from `PanZk.ZkTls.ChaChaPolyEmit` into `OUT_DIR`.
 * `panzk-zkvm-emit (bundle-wiring | bundle-gates | bundle-xorand | bundle-pancake) PROGRAM.sexp`:
   print a single bundle artifact to stdout. -/
 
@@ -174,11 +193,26 @@ def main (args : List String) : IO UInt32 := do
     IO.FS.writeBinFile outPath bytes
     IO.println s!"LAYERLESS-CONSERVATION -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, bytes={bytes.size})"
     return 0
+  | ["layerless-permuted-conservation", outPath] =>
+    let bytes := PanZk.Layerless.PermutedConservation.permutedConservationSlbc
+    let sc := PanZk.Layerless.PermutedConservation.permutedConservationSlab
+    IO.FS.writeBinFile outPath bytes
+    IO.println s!"LAYERLESS-PERMUTED-CONSERVATION -> {outPath} (words={sc.numWords}, pubIo={sc.pubIoWords.length}, andRows={sc.andRows.length}, mulRows={sc.mulRows.length}, tables={sc.shoutTables.length}, reads={sc.shoutReads.length}, bytes={bytes.size})"
+    return 0
   | ["bushel-tab", outPath] =>
     let src := PanZk.Bushel.Examples.tabProgSrc
     let wc := PanZk.Bushel.opCircuit src PanZk.Bushel.Examples.tabProgBody
     IO.FS.writeBinFile outPath PanZk.Bushel.Examples.tabWprg
     IO.println s!"BUSHEL-TAB -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputOffset={wc.outputOffset}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, nvars={src.L.nvars}, ncells={src.L.ncells})"
+    return 0
+  | ["sorted-gap-nft-artifacts", outDir] =>
+    PanZk.Zkvm.SortedGapNftSlabEmit.writeArtifacts outDir
+    return 0
+  | ["sem-vm-artifacts", outDir] =>
+    PanZk.Zkvm.SemVmRegionsEmit.emitAllSemVmArtifacts outDir
+    return 0
+  | ["zktls-chacha-poly-artifacts", outDir] =>
+    PanZk.ZkTls.ChaChaPolyEmit.writeChaChaPolyArtifacts outDir
     return 0
   | ["bundle-wprog", path, outPath] =>
     match ← loadCheckedProgram path with

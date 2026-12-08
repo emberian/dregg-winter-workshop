@@ -3,11 +3,12 @@ import PanZk.Passkey.ZkPasskeySound
 /-! # Unlinkable Channel-Scoped Passkey Delegation (`DRGDEL02`) & Non-Vacuous Commitment Hiding
 
 Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`), `keygate`, and off-chain
-`DRGCHN01` Ed25519 payment-channel state vouchers (`crates/panzk-passkey/src/delegation.rs`,
-`crates/panzk-passkey-wasm/src/chan.rs`, `keygate/crates/keygate-solana-policy/src/passkey.rs`):
+`DRGTAB01` (`dregg-tab` `DVCH0001` PayWord) post-quantum tab vouchers
+(`crates/panzk-passkey/src/delegation.rs`, `crates/panzk-passkey-wasm/src/chan.rs`,
+`keygate/crates/keygate-solana-policy/src/passkey.rs`):
 
 1. **Exact Channel-Scoped Wire Codecs & Bijections (`delegationPreimage`, `channelBlindPreimage`,
-   `encodeStateMessage`, `decodeStateMessage`):**
+   `encodeTabVoucherBinding`, `decodeTabVoucherBinding`):**
    - `delegationChallenge pkChan epoch scope = SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" ‖ pkChan ‖
      leBytes 8 epoch ‖ scope.channelId ‖ leBytes 8 scope.spendCap ‖ leBytes 8 scope.expiryEpoch)`
      (`114`-byte domain-separated preimage, injective in all 5 fields);
@@ -16,21 +17,21 @@ Mechanizes the composition between `panzk-passkey` (`ZkPasskeySystem`), `keygate
      (`137`-byte domain-separated preimage, injective in all 6 fields) feeding
      `blindedKeyCommitment qx qy blind = SHA-256(es256Template qx qy ‖ blind)` (`109`-byte circuit
      input);
-   - `encodeStateMessage` / `decodeStateMessage` for the `127`-byte `DRGCHN/STATE/v1` voucher,
-     proved bijective, domain-disjoint from `delegationPreimage` (`127 ≠ 114`), and non-confusable
-     with any Solana legacy or v0 transaction message.
+   - `encodeTabVoucherBinding` / `decodeTabVoucherBinding` for the `184`-byte `DVCH0001`
+     `TabVoucherBinding`, proved bijective, domain-disjoint from `delegationPreimage` (`184 ≠ 114`),
+     and non-confusable with any Solana legacy or v0 transaction message.
 2. **Client-Data Challenge Uniqueness (`base64url_inj`, `clientDataOk_challenge_unique`):**
    - Proves `base64url` injective on all `List UInt8` and deduces that any `clientDataJSON` passing
      `clientDataOk` binds a *unique* challenge byte string `c`; hence any attempt to reuse an
      assertion across distinct `(pkChan, epoch, channelId, spendCap, expiryEpoch)` tuples requires
      an explicit 114-byte SHA-256 collision.
-3. **End-to-End Scoped Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`,
+3. **End-to-End Scoped Passkey-to-Tab Delegation Soundness (`passkey_channel_delegation_sound`,
    `passkey_channel_delegation_rbr_sound_qromS`):**
    - Composes `ZkPasskeySound.zk_passkey_sound` (and `zk_passkey_rbr_sound_qromS` at `B = 265`,
-     `3 × GF(2^128)` `MacLink`) with `verifyScopedVoucher` under `pkChan` and `scope`: an accepted
-     `DRGDEL02` bundle binds `(channel, seq, cumFee ≤ spendCap, mmrRoot, receiptLeaf)` and
-     `epoch ≤ expiryEpoch` to a valid WebAuthn §7.2 P-256 ECDSA assertion from the exact ES256
-     credential `(qx, qy)` committed behind `pkCommit`.
+     `3 × GF(2^128)` `MacLink`) with `verifyScopedTabVoucher` under `scope`: an accepted
+     `DRGDEL02` bundle binds `(tabId, allowanceId, tick ≤ maxTicks, preimage, chainId, payRoot,
+     maxTicks * unitPrice ≤ spendCap)` and `epoch ≤ expiryEpoch` to a valid WebAuthn §7.2 P-256
+     ECDSA assertion from the exact ES256 credential `(qx, qy)` committed behind `pkCommit`.
 4. **Non-Vacuous Commitment-Blinding Witness-Indistinguishability, Cross-Channel Unlinkability &
    Negative Floor Checks (`salted_commitment_witness_indistinguishable`,
    `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`,
@@ -115,6 +116,12 @@ theorem leBytes_inj (k a b : Nat) (ha : a < 256 ^ k) (hb : b < 256 ^ k)
   have := congrArg leNat h
   rw [leNat_leBytes k a ha, leNat_leBytes k b hb] at this
   exact this
+
+theorem u32_lt_pow4 (x : UInt32) : x.toNat < 256 ^ 4 := by
+  simpa using x.toNat_lt_size
+
+theorem u32_leBytes_inj (x y : UInt32) (h : leBytes 4 x.toNat = leBytes 4 y.toNat) : x = y :=
+  UInt32.toNat_inj.mp (leBytes_inj 4 x.toNat y.toNat (u32_lt_pow4 x) (u32_lt_pow4 y) h)
 
 theorem u64_lt_pow8 (x : UInt64) : x.toNat < 256 ^ 8 := by
   simpa using x.toNat_lt_size
@@ -523,49 +530,63 @@ theorem channelKeyCommitment_distinct_or_collision
     · exact h3 hsc
   · exact Or.inr hcommitCol
 
-/-! ## 4. `DRGCHN01` 127-byte channel state voucher codec & domain separation -/
+/-! ## 4. `DRGTAB01` (`DVCH0001` PayWord) 184-byte tab voucher binding codec & domain separation -/
 
-/-- Domain tag `"DRGCHN/STATE/v1"` (`15` bytes), matching `chan::STATE_DOMAIN` and `dreggference`. -/
-def stateDomain : List UInt8 := asciiBytes "DRGCHN/STATE/v1"
+/-- Wire magic `"DVCH0001"` (`8` bytes), matching `dregg_tab::TAB_VOUCHER_WIRE_MAGIC`. -/
+def tabVoucherMagic : List UInt8 := asciiBytes "DVCH0001"
 
-#guard stateDomain == ascii "DRGCHN/STATE/v1"
+#guard tabVoucherMagic == ascii "DVCH0001"
 
-@[simp] theorem length_stateDomain : stateDomain.length = 15 := rfl
+@[simp] theorem length_tabVoucherMagic : tabVoucherMagic.length = 8 := rfl
 
-/-- Decoded payload of a `127`-byte `DRGCHN01` channel state voucher. -/
-structure ChannelVoucherPayload where
-  channel : Vector UInt8 32
-  seq : UInt64
-  cumFee : UInt64
-  mmrRoot : Vector UInt8 32
-  receiptLeaf : Vector UInt8 32
+/-- Maximum ticks per PayWord allowance (`1 << 20`), matching `dregg_tab::MAX_ALLOWANCE_TICKS`. -/
+def maxAllowanceTicks : Nat := 1048576
+
+/-- Decoded payload of a `184`-byte `DRGTAB01` (`DVCH0001` PayWord) tab voucher binding, matching
+`panzk_passkey::delegation::TabVoucherBinding`. -/
+structure TabVoucherBinding where
+  tabId : Vector UInt8 32
+  allowanceId : Vector UInt8 32
+  tick : UInt32
+  preimage : Vector UInt8 32
+  chainId : Vector UInt8 32
+  payRoot : Vector UInt8 32
+  maxTicks : UInt32
+  unitPrice : UInt64
   deriving DecidableEq, Repr
 
-/-- Canonical `127`-byte `DRGCHN/STATE/v1` encoding matching `chan::state_message`,
-`dreggference_wire::channel::ChannelState::message`, and `keygate` `TAG_SIGN_CHANNEL_STATE = 4`. -/
-def encodeStateMessage (v : ChannelVoucherPayload) : List UInt8 :=
-  stateDomain ++ v.channel.toList ++ leBytes 8 v.seq.toNat ++ leBytes 8 v.cumFee.toNat ++
-    v.mmrRoot.toList ++ v.receiptLeaf.toList
+/-- Canonical `184`-byte `DRGTAB01` (`DVCH0001`) encoding matching `TabVoucherBinding::encode`,
+`dregg_tab::TabTickVoucher::encode`, and `keygate` `TAG_RELEASE_TAB_TICK = 4`. -/
+def encodeTabVoucherBinding (v : TabVoucherBinding) : List UInt8 :=
+  tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++ leBytes 4 v.tick.toNat ++
+    v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList ++
+    leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat
 
-@[simp] theorem length_encodeStateMessage (v : ChannelVoucherPayload) :
-    (encodeStateMessage v).length = 127 := by
-  simp [encodeStateMessage, Vector.length_toList]
+@[simp] theorem length_encodeTabVoucherBinding (v : TabVoucherBinding) :
+    (encodeTabVoucherBinding v).length = 184 := by
+  simp [encodeTabVoucherBinding, Vector.length_toList]
 
-/-- Strict parser for a `127`-byte `DRGCHN/STATE/v1` state voucher. -/
-def decodeStateMessage (bs : List UInt8) : Option ChannelVoucherPayload :=
-  if hlen : bs.length = 127 then
-    if bs.take 15 == stateDomain then
-      let ch := (bs.drop 15).take 32
-      let sq := (bs.drop 47).take 8
-      let cf := (bs.drop 55).take 8
-      let mr := (bs.drop 63).take 32
-      let rl := (bs.drop 95).take 32
+/-- Strict parser for a `184`-byte `DRGTAB01` (`DVCH0001`) tab voucher binding. -/
+def decodeTabVoucherBinding (bs : List UInt8) : Option TabVoucherBinding :=
+  if hlen : bs.length = 184 then
+    if bs.take 8 == tabVoucherMagic then
+      let tid := (bs.drop 8).take 32
+      let aid := (bs.drop 40).take 32
+      let tk := (bs.drop 72).take 4
+      let pre := (bs.drop 76).take 32
+      let cid := (bs.drop 108).take 32
+      let pr := (bs.drop 140).take 32
+      let mt := (bs.drop 172).take 4
+      let up := (bs.drop 176).take 8
       some {
-        channel := ⟨ch.toArray, by simp [ch, hlen]⟩
-        seq := UInt64.ofNat (leNat sq)
-        cumFee := UInt64.ofNat (leNat cf)
-        mmrRoot := ⟨mr.toArray, by simp [mr, hlen]⟩
-        receiptLeaf := ⟨rl.toArray, by simp [rl, hlen]⟩
+        tabId := ⟨tid.toArray, by simp [tid, hlen]⟩
+        allowanceId := ⟨aid.toArray, by simp [aid, hlen]⟩
+        tick := UInt32.ofNat (leNat tk)
+        preimage := ⟨pre.toArray, by simp [pre, hlen]⟩
+        chainId := ⟨cid.toArray, by simp [cid, hlen]⟩
+        payRoot := ⟨pr.toArray, by simp [pr, hlen]⟩
+        maxTicks := UInt32.ofNat (leNat mt)
+        unitPrice := UInt64.ofNat (leNat up)
       }
     else none
   else none
@@ -575,147 +596,219 @@ private theorem drop_take_mid (a b c : List UInt8) (na nb : Nat)
     ((a ++ (b ++ c)).drop na).take nb = b := by
   rw [List.drop_left' ha, List.take_left' hb]
 
-/-- **Roundtrip: `decodeStateMessage` recovers every `ChannelVoucherPayload` identically.** -/
-theorem decodeStateMessage_encodeStateMessage (v : ChannelVoucherPayload) :
-    decodeStateMessage (encodeStateMessage v) = some v := by
-  have hlen : (encodeStateMessage v).length = 127 := length_encodeStateMessage v
-  have hdom : (encodeStateMessage v).take 15 = stateDomain := by
-    have eq : encodeStateMessage v = stateDomain ++
-        (v.channel.toList ++ leBytes 8 v.seq.toNat ++ leBytes 8 v.cumFee.toNat ++
-          v.mmrRoot.toList ++ v.receiptLeaf.toList) := by simp [encodeStateMessage, List.append_assoc]
-    rw [eq, List.take_left' length_stateDomain]
-  have hch : ((encodeStateMessage v).drop 15).take 32 = v.channel.toList := by
-    have eq : encodeStateMessage v = stateDomain ++ (v.channel.toList ++
-        (leBytes 8 v.seq.toNat ++ leBytes 8 v.cumFee.toNat ++
-          v.mmrRoot.toList ++ v.receiptLeaf.toList)) := by simp [encodeStateMessage, List.append_assoc]
+/-- **Roundtrip: `decodeTabVoucherBinding` recovers every `TabVoucherBinding` identically.** -/
+theorem decodeTabVoucherBinding_encodeTabVoucherBinding (v : TabVoucherBinding) :
+    decodeTabVoucherBinding (encodeTabVoucherBinding v) = some v := by
+  have hlen : (encodeTabVoucherBinding v).length = 184 := length_encodeTabVoucherBinding v
+  have hdom : (encodeTabVoucherBinding v).take 8 = tabVoucherMagic := by
+    have eq : encodeTabVoucherBinding v = tabVoucherMagic ++
+        (v.tabId.toList ++ v.allowanceId.toList ++ leBytes 4 v.tick.toNat ++
+          v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList ++
+          leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat) := by
+      simp [encodeTabVoucherBinding, List.append_assoc]
+    rw [eq, List.take_left' length_tabVoucherMagic]
+  have htid : ((encodeTabVoucherBinding v).drop 8).take 32 = v.tabId.toList := by
+    have eq : encodeTabVoucherBinding v = tabVoucherMagic ++ (v.tabId.toList ++
+        (v.allowanceId.toList ++ leBytes 4 v.tick.toNat ++
+          v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList ++
+          leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
-    exact drop_take_mid _ _ _ 15 32 length_stateDomain (by simp [Vector.length_toList])
-  have hsq : ((encodeStateMessage v).drop 47).take 8 = leBytes 8 v.seq.toNat := by
-    let pfx := stateDomain ++ v.channel.toList
-    have eq : encodeStateMessage v = pfx ++ (leBytes 8 v.seq.toNat ++
-        (leBytes 8 v.cumFee.toNat ++ v.mmrRoot.toList ++ v.receiptLeaf.toList)) := by
-      simp [pfx, encodeStateMessage, List.append_assoc]
+    exact drop_take_mid _ _ _ 8 32 length_tabVoucherMagic (by simp [Vector.length_toList])
+  have haid : ((encodeTabVoucherBinding v).drop 40).take 32 = v.allowanceId.toList := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList
+    have eq : encodeTabVoucherBinding v = pfx ++ (v.allowanceId.toList ++
+        (leBytes 4 v.tick.toNat ++ v.preimage.toList ++ v.chainId.toList ++
+          v.payRoot.toList ++ leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
-    exact drop_take_mid pfx _ _ 47 8 (by simp [pfx, Vector.length_toList]) (length_leBytes 8 _)
-  have hcf : ((encodeStateMessage v).drop 55).take 8 = leBytes 8 v.cumFee.toNat := by
-    let pfx := stateDomain ++ v.channel.toList ++ leBytes 8 v.seq.toNat
-    have eq : encodeStateMessage v = pfx ++ (leBytes 8 v.cumFee.toNat ++
-        (v.mmrRoot.toList ++ v.receiptLeaf.toList)) := by
-      simp [pfx, encodeStateMessage, List.append_assoc]
+    exact drop_take_mid pfx _ _ 40 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
+  have htk : ((encodeTabVoucherBinding v).drop 72).take 4 = leBytes 4 v.tick.toNat := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList
+    have eq : encodeTabVoucherBinding v = pfx ++ (leBytes 4 v.tick.toNat ++
+        (v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList ++
+          leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
-    exact drop_take_mid pfx _ _ 55 8 (by simp [pfx, Vector.length_toList]) (length_leBytes 8 _)
-  have hmr : ((encodeStateMessage v).drop 63).take 32 = v.mmrRoot.toList := by
-    let pfx := stateDomain ++ v.channel.toList ++ leBytes 8 v.seq.toNat ++ leBytes 8 v.cumFee.toNat
-    have eq : encodeStateMessage v = pfx ++ (v.mmrRoot.toList ++ v.receiptLeaf.toList) := by
-      simp [pfx, encodeStateMessage, List.append_assoc]
+    exact drop_take_mid pfx _ _ 72 4 (by simp [pfx, Vector.length_toList]) (length_leBytes 4 _)
+  have hpre : ((encodeTabVoucherBinding v).drop 76).take 32 = v.preimage.toList := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++ leBytes 4 v.tick.toNat
+    have eq : encodeTabVoucherBinding v = pfx ++ (v.preimage.toList ++
+        (v.chainId.toList ++ v.payRoot.toList ++
+          leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
-    exact drop_take_mid pfx _ _ 63 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
-  have hrl : ((encodeStateMessage v).drop 95).take 32 = v.receiptLeaf.toList := by
-    let pfx := stateDomain ++ v.channel.toList ++ leBytes 8 v.seq.toNat ++
-      leBytes 8 v.cumFee.toNat ++ v.mmrRoot.toList
-    have eq : encodeStateMessage v = pfx ++ (v.receiptLeaf.toList ++ []) := by
-      simp [pfx, encodeStateMessage, List.append_assoc]
+    exact drop_take_mid pfx _ _ 76 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
+  have hcid : ((encodeTabVoucherBinding v).drop 108).take 32 = v.chainId.toList := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++
+      leBytes 4 v.tick.toNat ++ v.preimage.toList
+    have eq : encodeTabVoucherBinding v = pfx ++ (v.chainId.toList ++
+        (v.payRoot.toList ++ leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
     rw [eq]
-    exact drop_take_mid pfx _ [] 95 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
-  have hseqVal : UInt64.ofNat (leNat (leBytes 8 v.seq.toNat)) = v.seq := by
-    rw [leNat_leBytes 8 v.seq.toNat (u64_lt_pow8 v.seq), UInt64.ofNat_toNat]
-  have hcfVal : UInt64.ofNat (leNat (leBytes 8 v.cumFee.toNat)) = v.cumFee := by
-    rw [leNat_leBytes 8 v.cumFee.toNat (u64_lt_pow8 v.cumFee), UInt64.ofNat_toNat]
-  have hdomB : ((encodeStateMessage v).take 15 == stateDomain) = true := beq_iff_eq.mpr hdom
-  simp only [decodeStateMessage, hlen, dite_true, hdomB, ite_true, Option.some.injEq]
+    exact drop_take_mid pfx _ _ 108 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
+  have hpr : ((encodeTabVoucherBinding v).drop 140).take 32 = v.payRoot.toList := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++
+      leBytes 4 v.tick.toNat ++ v.preimage.toList ++ v.chainId.toList
+    have eq : encodeTabVoucherBinding v = pfx ++ (v.payRoot.toList ++
+        (leBytes 4 v.maxTicks.toNat ++ leBytes 8 v.unitPrice.toNat)) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
+    rw [eq]
+    exact drop_take_mid pfx _ _ 140 32 (by simp [pfx, Vector.length_toList]) (by simp [Vector.length_toList])
+  have hmt : ((encodeTabVoucherBinding v).drop 172).take 4 = leBytes 4 v.maxTicks.toNat := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++
+      leBytes 4 v.tick.toNat ++ v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList
+    have eq : encodeTabVoucherBinding v = pfx ++ (leBytes 4 v.maxTicks.toNat ++
+        leBytes 8 v.unitPrice.toNat) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
+    rw [eq]
+    exact drop_take_mid pfx _ _ 172 4 (by simp [pfx, Vector.length_toList]) (length_leBytes 4 _)
+  have hup : ((encodeTabVoucherBinding v).drop 176).take 8 = leBytes 8 v.unitPrice.toNat := by
+    let pfx := tabVoucherMagic ++ v.tabId.toList ++ v.allowanceId.toList ++
+      leBytes 4 v.tick.toNat ++ v.preimage.toList ++ v.chainId.toList ++ v.payRoot.toList ++
+      leBytes 4 v.maxTicks.toNat
+    have eq : encodeTabVoucherBinding v = pfx ++ (leBytes 8 v.unitPrice.toNat ++ []) := by
+      simp [pfx, encodeTabVoucherBinding, List.append_assoc]
+    rw [eq]
+    exact drop_take_mid pfx _ [] 176 8 (by simp [pfx, Vector.length_toList]) (length_leBytes 8 _)
+  have htkVal : UInt32.ofNat (leNat (leBytes 4 v.tick.toNat)) = v.tick := by
+    rw [leNat_leBytes 4 v.tick.toNat (u32_lt_pow4 v.tick), UInt32.ofNat_toNat]
+  have hmtVal : UInt32.ofNat (leNat (leBytes 4 v.maxTicks.toNat)) = v.maxTicks := by
+    rw [leNat_leBytes 4 v.maxTicks.toNat (u32_lt_pow4 v.maxTicks), UInt32.ofNat_toNat]
+  have hupVal : UInt64.ofNat (leNat (leBytes 8 v.unitPrice.toNat)) = v.unitPrice := by
+    rw [leNat_leBytes 8 v.unitPrice.toNat (u64_lt_pow8 v.unitPrice), UInt64.ofNat_toNat]
+  have hdomB : ((encodeTabVoucherBinding v).take 8 == tabVoucherMagic) = true := beq_iff_eq.mpr hdom
+  simp only [decodeTabVoucherBinding, hlen, dite_true, hdomB, ite_true, Option.some.injEq]
   cases v with
-  | mk channel seq cumFee mmrRoot receiptLeaf =>
-    simp only [hch, hsq, hcf, hmr, hrl, hseqVal, hcfVal, ChannelVoucherPayload.mk.injEq, true_and]
-    exact ⟨Vector.toList_inj.mp rfl, Vector.toList_inj.mp rfl, Vector.toList_inj.mp rfl⟩
+  | mk tabId allowanceId tick preimage chainId payRoot maxTicks unitPrice =>
+    simp only [htid, haid, htk, hpre, hcid, hpr, hmt, hup, htkVal, hmtVal, hupVal,
+      TabVoucherBinding.mk.injEq, true_and, and_true]
+    exact ⟨Vector.toList_inj.mp rfl, Vector.toList_inj.mp rfl,
+      Vector.toList_inj.mp rfl, Vector.toList_inj.mp rfl, Vector.toList_inj.mp rfl⟩
 
-private theorem slice_partition_127 (bs : List UInt8) (hlen : bs.length = 127) :
-    bs = bs.take 15 ++ (bs.drop 15).take 32 ++ (bs.drop 47).take 8 ++
-      (bs.drop 55).take 8 ++ (bs.drop 63).take 32 ++ (bs.drop 95).take 32 := by
-  have s6 : bs.drop 95 = (bs.drop 95).take 32 :=
+private theorem slice_partition_184 (bs : List UInt8) (hlen : bs.length = 184) :
+    bs = bs.take 8 ++ (bs.drop 8).take 32 ++ (bs.drop 40).take 32 ++
+      (bs.drop 72).take 4 ++ (bs.drop 76).take 32 ++ (bs.drop 108).take 32 ++
+      (bs.drop 140).take 32 ++ (bs.drop 172).take 4 ++ (bs.drop 176).take 8 := by
+  have s9 : bs.drop 176 = (bs.drop 176).take 8 :=
     (List.take_of_length_le (by simp [hlen])).symm
-  have s5 : bs.drop 63 = (bs.drop 63).take 32 ++ (bs.drop 95).take 32 :=
-    (List.take_append_drop 32 (bs.drop 63)).symm.trans
-      (congrArg ((bs.drop 63).take 32 ++ ·) ((by simp [List.drop_drop] : (bs.drop 63).drop 32 = bs.drop 95).trans s6))
-  have s4 : bs.drop 55 = (bs.drop 55).take 8 ++ ((bs.drop 63).take 32 ++ (bs.drop 95).take 32) :=
-    (List.take_append_drop 8 (bs.drop 55)).symm.trans
-      (congrArg ((bs.drop 55).take 8 ++ ·) ((by simp [List.drop_drop] : (bs.drop 55).drop 8 = bs.drop 63).trans s5))
-  have s3 : bs.drop 47 = (bs.drop 47).take 8 ++ ((bs.drop 55).take 8 ++ ((bs.drop 63).take 32 ++ (bs.drop 95).take 32)) :=
-    (List.take_append_drop 8 (bs.drop 47)).symm.trans
-      (congrArg ((bs.drop 47).take 8 ++ ·) ((by simp [List.drop_drop] : (bs.drop 47).drop 8 = bs.drop 55).trans s4))
-  have s2 : bs.drop 15 = (bs.drop 15).take 32 ++ ((bs.drop 47).take 8 ++ ((bs.drop 55).take 8 ++ ((bs.drop 63).take 32 ++ (bs.drop 95).take 32))) :=
-    (List.take_append_drop 32 (bs.drop 15)).symm.trans
-      (congrArg ((bs.drop 15).take 32 ++ ·) ((by simp [List.drop_drop] : (bs.drop 15).drop 32 = bs.drop 47).trans s3))
-  have s1 : bs = bs.take 15 ++ ((bs.drop 15).take 32 ++ ((bs.drop 47).take 8 ++ ((bs.drop 55).take 8 ++ ((bs.drop 63).take 32 ++ (bs.drop 95).take 32)))) :=
-    (List.take_append_drop 15 bs).symm.trans (congrArg (bs.take 15 ++ ·) s2)
+  have s8 : bs.drop 172 = (bs.drop 172).take 4 ++ (bs.drop 176).take 8 :=
+    (List.take_append_drop 4 (bs.drop 172)).symm.trans
+      (congrArg ((bs.drop 172).take 4 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 172).drop 4 = bs.drop 176).trans s9))
+  have s7 : bs.drop 140 = (bs.drop 140).take 32 ++ ((bs.drop 172).take 4 ++ (bs.drop 176).take 8) :=
+    (List.take_append_drop 32 (bs.drop 140)).symm.trans
+      (congrArg ((bs.drop 140).take 32 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 140).drop 32 = bs.drop 172).trans s8))
+  have s6 : bs.drop 108 = (bs.drop 108).take 32 ++
+      ((bs.drop 140).take 32 ++ ((bs.drop 172).take 4 ++ (bs.drop 176).take 8)) :=
+    (List.take_append_drop 32 (bs.drop 108)).symm.trans
+      (congrArg ((bs.drop 108).take 32 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 108).drop 32 = bs.drop 140).trans s7))
+  have s5 : bs.drop 76 = (bs.drop 76).take 32 ++ ((bs.drop 108).take 32 ++
+      ((bs.drop 140).take 32 ++ ((bs.drop 172).take 4 ++ (bs.drop 176).take 8))) :=
+    (List.take_append_drop 32 (bs.drop 76)).symm.trans
+      (congrArg ((bs.drop 76).take 32 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 76).drop 32 = bs.drop 108).trans s6))
+  have s4 : bs.drop 72 = (bs.drop 72).take 4 ++ ((bs.drop 76).take 32 ++ ((bs.drop 108).take 32 ++
+      ((bs.drop 140).take 32 ++ ((bs.drop 172).take 4 ++ (bs.drop 176).take 8)))) :=
+    (List.take_append_drop 4 (bs.drop 72)).symm.trans
+      (congrArg ((bs.drop 72).take 4 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 72).drop 4 = bs.drop 76).trans s5))
+  have s3 : bs.drop 40 = (bs.drop 40).take 32 ++ ((bs.drop 72).take 4 ++ ((bs.drop 76).take 32 ++
+      ((bs.drop 108).take 32 ++ ((bs.drop 140).take 32 ++ ((bs.drop 172).take 4 ++ (bs.drop 176).take 8))))) :=
+    (List.take_append_drop 32 (bs.drop 40)).symm.trans
+      (congrArg ((bs.drop 40).take 32 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 40).drop 32 = bs.drop 72).trans s4))
+  have s2 : bs.drop 8 = (bs.drop 8).take 32 ++ ((bs.drop 40).take 32 ++ ((bs.drop 72).take 4 ++
+      ((bs.drop 76).take 32 ++ ((bs.drop 108).take 32 ++ ((bs.drop 140).take 32 ++
+      ((bs.drop 172).take 4 ++ (bs.drop 176).take 8)))))) :=
+    (List.take_append_drop 32 (bs.drop 8)).symm.trans
+      (congrArg ((bs.drop 8).take 32 ++ ·)
+        ((by simp [List.drop_drop] : (bs.drop 8).drop 32 = bs.drop 40).trans s3))
+  have s1 : bs = bs.take 8 ++ ((bs.drop 8).take 32 ++ ((bs.drop 40).take 32 ++ ((bs.drop 72).take 4 ++
+      ((bs.drop 76).take 32 ++ ((bs.drop 108).take 32 ++ ((bs.drop 140).take 32 ++
+      ((bs.drop 172).take 4 ++ (bs.drop 176).take 8))))))) :=
+    (List.take_append_drop 8 bs).symm.trans (congrArg (bs.take 8 ++ ·) s2)
   simpa [List.append_assoc] using s1
 
-/-- **Canonicality: `decodeStateMessage bs = some v` iff `bs` is the unique `127`-byte encoding of `v`.** -/
-theorem decodeStateMessage_iff (bs : List UInt8) (v : ChannelVoucherPayload) :
-    decodeStateMessage bs = some v ↔ bs = encodeStateMessage v := by
+/-- **Canonicality: `decodeTabVoucherBinding bs = some v` iff `bs` is the unique `184`-byte encoding of `v`.** -/
+theorem decodeTabVoucherBinding_iff (bs : List UInt8) (v : TabVoucherBinding) :
+    decodeTabVoucherBinding bs = some v ↔ bs = encodeTabVoucherBinding v := by
   constructor
   · intro h
-    unfold decodeStateMessage at h
+    unfold decodeTabVoucherBinding at h
     split at h
     · rename_i hlen
       split at h
       · rename_i hdomB
-        have hdom : bs.take 15 = stateDomain := beq_iff_eq.mp hdomB
+        have hdom : bs.take 8 = tabVoucherMagic := beq_iff_eq.mp hdomB
         simp only [Option.some.injEq] at h
         subst h
-        let sq := (bs.drop 47).take 8
-        let cf := (bs.drop 55).take 8
-        have hsqLen : sq.length = 8 := by simp [sq, hlen]
-        have hcfLen : cf.length = 8 := by simp [cf, hlen]
-        have hsqNat : (UInt64.ofNat (leNat sq)).toNat = leNat sq := by
-          have hlt : leNat sq < UInt64.size := by
-            have := leNat_lt sq
-            rw [hsqLen] at this; exact this
+        let tk := (bs.drop 72).take 4
+        let mt := (bs.drop 172).take 4
+        let up := (bs.drop 176).take 8
+        have htkLen : tk.length = 4 := by simp [tk, hlen]
+        have hmtLen : mt.length = 4 := by simp [mt, hlen]
+        have hupLen : up.length = 8 := by simp [up, hlen]
+        have htkNat : (UInt32.ofNat (leNat tk)).toNat = leNat tk := by
+          have hlt : leNat tk < UInt32.size := by
+            have := leNat_lt tk
+            rw [htkLen] at this; exact this
+          rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+        have hmtNat : (UInt32.ofNat (leNat mt)).toNat = leNat mt := by
+          have hlt : leNat mt < UInt32.size := by
+            have := leNat_lt mt
+            rw [hmtLen] at this; exact this
+          rw [UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+        have hupNat : (UInt64.ofNat (leNat up)).toNat = leNat up := by
+          have hlt : leNat up < UInt64.size := by
+            have := leNat_lt up
+            rw [hupLen] at this; exact this
           rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have hcfNat : (UInt64.ofNat (leNat cf)).toNat = leNat cf := by
-          have hlt : leNat cf < UInt64.size := by
-            have := leNat_lt cf
-            rw [hcfLen] at this; exact this
-          rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
-        have hsqEq : leBytes 8 (UInt64.ofNat (leNat sq)).toNat = sq := by
-          rw [hsqNat, ← hsqLen]; exact leBytes_leNat sq
-        have hcfEq : leBytes 8 (UInt64.ofNat (leNat cf)).toNat = cf := by
-          rw [hcfNat, ← hcfLen]; exact leBytes_leNat cf
-        unfold encodeStateMessage
-        simp only [Vector.toList_mk, show (bs.drop 47).take 8 = sq from rfl,
-          show (bs.drop 55).take 8 = cf from rfl, hsqEq, hcfEq, ← hdom]
-        exact slice_partition_127 bs hlen
+        have htkEq : leBytes 4 (UInt32.ofNat (leNat tk)).toNat = tk := by
+          rw [htkNat, ← htkLen]; exact leBytes_leNat tk
+        have hmtEq : leBytes 4 (UInt32.ofNat (leNat mt)).toNat = mt := by
+          rw [hmtNat, ← hmtLen]; exact leBytes_leNat mt
+        have hupEq : leBytes 8 (UInt64.ofNat (leNat up)).toNat = up := by
+          rw [hupNat, ← hupLen]; exact leBytes_leNat up
+        unfold encodeTabVoucherBinding
+        simp only [Vector.toList_mk, show (bs.drop 72).take 4 = tk from rfl,
+          show (bs.drop 172).take 4 = mt from rfl, show (bs.drop 176).take 8 = up from rfl,
+          htkEq, hmtEq, hupEq, ← hdom]
+        exact slice_partition_184 bs hlen
       · cases h
     · cases h
   · rintro rfl
-    exact decodeStateMessage_encodeStateMessage v
+    exact decodeTabVoucherBinding_encodeTabVoucherBinding v
 
-theorem encodeStateMessage_inj (v1 v2 : ChannelVoucherPayload) :
-    encodeStateMessage v1 = encodeStateMessage v2 ↔ v1 = v2 := by
+theorem encodeTabVoucherBinding_inj (v1 v2 : TabVoucherBinding) :
+    encodeTabVoucherBinding v1 = encodeTabVoucherBinding v2 ↔ v1 = v2 := by
   constructor
   · intro h
-    have h1 := (decodeStateMessage_iff (encodeStateMessage v1) v2).mpr h
-    rw [decodeStateMessage_encodeStateMessage] at h1
+    have h1 := (decodeTabVoucherBinding_iff (encodeTabVoucherBinding v1) v2).mpr h
+    rw [decodeTabVoucherBinding_encodeTabVoucherBinding] at h1
     exact Option.some.inj h1
   · rintro rfl; rfl
 
-/-- Domain separation: a `127`-byte channel state voucher never equals a `114`-byte `DRGDEL02`
+/-- Domain separation: a `184`-byte `DRGTAB01` voucher binding never equals a `114`-byte `DRGDEL02`
 delegation preimage. -/
-theorem stateMessage_ne_delegationPreimage (v : ChannelVoucherPayload)
+theorem tabVoucherBinding_ne_delegationPreimage (v : TabVoucherBinding)
     (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope) :
-    encodeStateMessage v ≠ delegationPreimage pkChan epoch scope := by
+    encodeTabVoucherBinding v ≠ delegationPreimage pkChan epoch scope := by
   intro h
   have := congrArg List.length h
-  rw [length_encodeStateMessage, length_delegationPreimage] at this
+  rw [length_encodeTabVoucherBinding, length_delegationPreimage] at this
   omega
 
 /-- **Solana transaction non-confusion (`keygate` safety invariant).** -/
-theorem stateMessage_not_solana_tx (v : ChannelVoucherPayload) :
-    let msg := encodeStateMessage v
+theorem tabVoucherBinding_not_solana_tx (v : TabVoucherBinding) :
+    let msg := encodeTabVoucherBinding v
     (msg.getD 0 0 &&& 0x80) = 0 ∧
     msg.length < 3 + 32 * (msg.getD 0 0).toNat := by
   intro msg
   have h0 : msg.getD 0 0 = 0x44 := rfl
-  have hlen : msg.length = 127 := length_encodeStateMessage v
+  have hlen : msg.length = 184 := length_encodeTabVoucherBinding v
   rw [h0, hlen]
   decide
 
@@ -745,16 +838,21 @@ def vaultInfo : List UInt8 := asciiBytes "DRGCHN/VAULT/v1"
 def wrapInfo : List UInt8 := asciiBytes "DRGCHN/CHANWRAP/v1"
 def kvIndexInfo : List UInt8 := asciiBytes "DRGCHN/KV-INDEX/v1"
 def snapshotLatchInfo : List UInt8 := asciiBytes "DRGCHN/SNAP-LATCH-KEY/v1"
+def tabPaySeedInfo : List UInt8 := asciiBytes "DRGTAB/PAYSEED/v1"
 
-/-- All four HKDF info blocks (`vault_key`, `wrap_key`, `kv_index_key`, `latch_key`) are
-pairwise distinct prior to the final `HMAC-SHA256(prk, ·)` compression. -/
+/-- All five HKDF info blocks (`vault_key`, `wrap_key`, `kv_index_key`, `latch_key`,
+`tab_payseed`) are pairwise distinct prior to the final `HMAC-SHA256(prk, ·)` compression. -/
 theorem hkdf_domain_infos_disjoint :
     vaultInfo ++ [0x01] ≠ wrapInfo ++ [0x01] ∧
     vaultInfo ++ [0x01] ≠ kvIndexInfo ++ [0x01] ∧
     vaultInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] ∧
+    vaultInfo ++ [0x01] ≠ tabPaySeedInfo ++ [0x01] ∧
     wrapInfo ++ [0x01] ≠ kvIndexInfo ++ [0x01] ∧
     wrapInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] ∧
-    kvIndexInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] := by
+    wrapInfo ++ [0x01] ≠ tabPaySeedInfo ++ [0x01] ∧
+    kvIndexInfo ++ [0x01] ≠ snapshotLatchInfo ++ [0x01] ∧
+    kvIndexInfo ++ [0x01] ≠ tabPaySeedInfo ++ [0x01] ∧
+    snapshotLatchInfo ++ [0x01] ≠ tabPaySeedInfo ++ [0x01] := by
   decide
 
 /-! ## 6. Scoped Passkey-to-Channel Delegation Relation & Composed Soundness Theorems -/
@@ -771,52 +869,62 @@ def delegationStatement (rpId : List UInt8) (origin : String) (storedSignCount :
   requireUV := requireUV
   keyCommitment := pkCommit
 
-/-- Verify a signed `127`-byte `DRGCHN01` voucher under `pkChan` AND enforce `scope`
-(`epoch ≤ expiryEpoch`, `v.channel = scope.channelId`, `v.cumFee ≤ scope.spendCap`). -/
-def verifyScopedVoucher (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
-    (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
-    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) :
-    Option ChannelVoucherPayload :=
+/-- Verify a `184`-byte `DRGTAB01` (`DVCH0001` PayWord) voucher binding AND enforce `scope`
+(`epoch ≤ expiryEpoch`, `v.tabId = scope.channelId`, `1 ≤ v.maxTicks ≤ maxAllowanceTicks`,
+`v.tick ≤ v.maxTicks`, `0 < v.unitPrice`, `v.maxTicks * v.unitPrice ≤ scope.spendCap`, and
+`paywordVerify v.chainId v.payRoot v.preimage v.tick = true`). -/
+def verifyScopedTabVoucher
+    (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
+    (epoch : UInt64) (scope : ChannelDelegationScope)
+    (voucherBytes : List UInt8) :
+    Option TabVoucherBinding :=
   if epoch ≤ scope.expiryEpoch then
-    if ed25519Verify pkChan voucherBytes voucherSig then
-      match decodeStateMessage voucherBytes with
-      | some v =>
-        if v.channel == scope.channelId && v.cumFee ≤ scope.spendCap then some v else none
-      | none => none
-    else none
+    match decodeTabVoucherBinding voucherBytes with
+    | some v =>
+      if v.tabId == scope.channelId &&
+         decide (1 ≤ v.maxTicks.toNat) &&
+         decide (v.maxTicks.toNat ≤ maxAllowanceTicks) &&
+         decide (v.tick.toNat ≤ v.maxTicks.toNat) &&
+         decide (0 < v.unitPrice.toNat) &&
+         decide (v.maxTicks.toNat * v.unitPrice.toNat ≤ scope.spendCap.toNat) &&
+         paywordVerify v.chainId v.payRoot v.preimage v.tick then
+        some v
+      else none
+    | none => none
   else none
 
-theorem verifyScopedVoucher_sound
-    (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
-    (pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
-    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64)
-    (v : ChannelVoucherPayload)
-    (hv : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v) :
+theorem verifyScopedTabVoucher_sound
+    (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
+    (epoch : UInt64) (scope : ChannelDelegationScope)
+    (voucherBytes : List UInt8) (v : TabVoucherBinding)
+    (hv : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v) :
     epoch ≤ scope.expiryEpoch ∧
-    v.channel = scope.channelId ∧
-    v.cumFee ≤ scope.spendCap ∧
-    ed25519Verify pkChan (encodeStateMessage v) voucherSig = true ∧
-    voucherBytes = encodeStateMessage v ∧
-    voucherBytes.length = 127 := by
-  unfold verifyScopedVoucher at hv
+    v.tabId = scope.channelId ∧
+    1 ≤ v.maxTicks.toNat ∧
+    v.maxTicks.toNat ≤ maxAllowanceTicks ∧
+    v.tick.toNat ≤ v.maxTicks.toNat ∧
+    0 < v.unitPrice.toNat ∧
+    v.maxTicks.toNat * v.unitPrice.toNat ≤ scope.spendCap.toNat ∧
+    paywordVerify v.chainId v.payRoot v.preimage v.tick = true ∧
+    voucherBytes = encodeTabVoucherBinding v ∧
+    voucherBytes.length = 184 := by
+  unfold verifyScopedTabVoucher at hv
   split at hv
   · rename_i hexp
-    split at hv
-    · rename_i hsig
-      cases hdec : decodeStateMessage voucherBytes with
-      | none => simp [hdec] at hv
-      | some v' =>
-        simp only [hdec] at hv
-        split at hv
-        · rename_i hsc
-          simp only [Option.some.injEq] at hv
-          subst hv
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hsc
-          have henc := (decodeStateMessage_iff voucherBytes v').mp hdec
-          subst henc
-          exact ⟨hexp, hsc.1, hsc.2, hsig, rfl, length_encodeStateMessage v'⟩
-        · cases hv
-    · cases hv
+    cases hdec : decodeTabVoucherBinding voucherBytes with
+    | none => simp [hdec] at hv
+    | some v' =>
+      simp only [hdec] at hv
+      split at hv
+      · rename_i hsc
+        simp only [Option.some.injEq] at hv
+        subst hv
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hsc
+        have henc := (decodeTabVoucherBinding_iff voucherBytes v').mp hdec
+        subst henc
+        exact ⟨hexp, hsc.1.1.1.1.1.1, hsc.1.1.1.1.1.2, hsc.1.1.1.1.2, hsc.1.1.1.2,
+          hsc.1.1.2, hsc.1.2, hsc.2, rfl, length_encodeTabVoucherBinding v'⟩
+      · cases hv
   · cases hv
 
 /-- Extract the explicit WebAuthn §7.2 guarantees and committed ES256 key `(qx, qy)` from
@@ -858,37 +966,41 @@ theorem verifies_extract_committed_es256 (st : Statement) (a : Assertion)
     · intro hreq; simp [hreq] at huvB; exact huvB
     · rw [hbx, hby]; exact hsig
 
-/-- **Main Theorem 1: Scoped Passkey-to-Channel Delegation Soundness (`passkey_channel_delegation_sound`).**
+/-- **Main Theorem 1: Scoped Passkey-to-Tab Delegation Soundness (`passkey_channel_delegation_sound`).**
 
-An accepted `DRGDEL02` bundle binds `(v.channel = scope.channelId, v.cumFee ≤ scope.spendCap,
-epoch ≤ scope.expiryEpoch)` and its `127`-byte voucher to a valid WebAuthn §7.2 P-256 ECDSA
-assertion from `(qxBytes, qyBytes)` behind `pkCommit`, and cannot be replayed for ANY other
-`(pkChan', epoch', channelId', spendCap', expiryEpoch')` without an explicit 114-byte SHA-256
-collision pair. -/
+An accepted `DRGDEL02` bundle binds `(v.tabId = scope.channelId, v.maxTicks * v.unitPrice ≤ scope.spendCap,
+v.tick ≤ v.maxTicks, epoch ≤ scope.expiryEpoch)` and its `184`-byte `DRGTAB01` (`DVCH0001` PayWord)
+voucher binding to a valid WebAuthn §7.2 P-256 ECDSA assertion from `(qxBytes, qyBytes)` behind
+`pkCommit`, and cannot be replayed for ANY other `(pkChan', epoch', channelId', spendCap',
+expiryEpoch')` without an explicit 114-byte SHA-256 collision pair. -/
 theorem passkey_channel_delegation_sound
     {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
-    (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
+    (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
     (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
     (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word)
     (resp : List Pancake.Word) (k : Nat) (wGlue wDfa : Nat → Bool)
     (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
-    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) (v : ChannelVoucherPayload)
+    (voucherBytes : List UInt8) (v : TabVoucherBinding)
     (hbin : BinaryHalfHolds sh
       (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope)
       base mem resp k wGlue wDfa qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (hlink : blocksOf768 pack128 (interfaceBits qxVole qyVole eVole) =
       blocksOf768 pack128 (interfaceBits qxFp qyFp eFp))
-    (hvoucher : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v) :
+    (hvoucher : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v) :
     let st := delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope
     (epoch ≤ scope.expiryEpoch ∧
-     v.channel = scope.channelId ∧
-     v.cumFee ≤ scope.spendCap ∧
-     ed25519Verify pkChan (encodeStateMessage v) voucherSig = true ∧
-     voucherBytes = encodeStateMessage v ∧
-     voucherBytes.length = 127 ∧
+     v.tabId = scope.channelId ∧
+     1 ≤ v.maxTicks.toNat ∧
+     v.maxTicks.toNat ≤ maxAllowanceTicks ∧
+     v.tick.toNat ≤ v.maxTicks.toNat ∧
+     0 < v.unitPrice.toNat ∧
+     v.maxTicks.toNat * v.unitPrice.toNat ≤ scope.spendCap.toNat ∧
+     paywordVerify v.chainId v.payRoot v.preimage v.tick = true ∧
+     voucherBytes = encodeTabVoucherBinding v ∧
+     voucherBytes.length = 184 ∧
      (voucherBytes.getD 0 0 &&& 0x80) = 0 ∧
      voucherBytes.length < 3 + 32 * (voucherBytes.getD 0 0).toNat) ∧
     (∃ (a : Assertion) (qxBytes qyBytes : List UInt8),
@@ -909,16 +1021,17 @@ theorem passkey_channel_delegation_sound
           Sha256CollisionPair (delegationPreimage pkChan' epoch' scope')
             (delegationPreimage pkChan epoch scope))) := by
   intro st
-  obtain ⟨hexp, hch, hcap, hed, henc, hlen127⟩ :=
-    verifyScopedVoucher_sound ed25519Verify pkChan epoch scope voucherBytes voucherSig v hvoucher
-  obtain ⟨hv0, hlegacy⟩ := stateMessage_not_solana_tx v
+  obtain ⟨hexp, hch, hmt1, hmtMax, htkLe, hupPos, hcap, hpw, henc, hlen184⟩ :=
+    verifyScopedTabVoucher_sound paywordVerify epoch scope voucherBytes v hvoucher
+  obtain ⟨hv0, hlegacy⟩ := tabVoucherBinding_not_solana_tx v
   have hrel : Relation st :=
     zk_passkey_sound pack128 hpack sh st base mem resp k wGlue wDfa
       qxVole qyVole eVole qxFp qyFp eFp r s hbin hfp hlink
   obtain ⟨a, hver⟩ := hrel
   obtain ⟨qxB, qyB, hqxL, hqyL, htmpl, hblL, hkc, hcd, hrp, _, _, _, hecdsa⟩ :=
     verifies_extract_committed_es256 st a hver
-  refine ⟨⟨hexp, hch, hcap, hed, henc, hlen127, henc ▸ hv0, henc ▸ hlegacy⟩,
+  refine ⟨⟨hexp, hch, hmt1, hmtMax, htkLe, hupPos, hcap, hpw, henc, hlen184,
+      henc ▸ hv0, henc ▸ hlegacy⟩,
     ⟨a, qxB, qyB, hver, hqxL, hqyL, htmpl, hblL, hkc, hcd, hrp, hecdsa, ?_⟩⟩
   intro pkChan' epoch' scope' orig' hcd'
   have hchalEq : delegationChallenge pkChan' epoch' scope' = delegationChallenge pkChan epoch scope :=
@@ -928,19 +1041,19 @@ theorem passkey_channel_delegation_sound
   exact delegationChallenge_binding_or_collision pkChan' pkChan epoch' epoch scope' scope hchalEq
 
 open Classical in
-/-- **Main Theorem 2: Composed RBR Soundness for Scoped `DRGDEL02` Passkey-Delegated Vouchers
-(`passkey_channel_delegation_rbr_sound_qromS`).** -/
+/-- **Main Theorem 2: Composed RBR Soundness for Scoped `DRGDEL02` Passkey-Delegated `DRGTAB01`
+Vouchers (`passkey_channel_delegation_rbr_sound_qromS`).** -/
 theorem passkey_channel_delegation_rbr_sound_qromS
     {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
     (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
     (pack128 : (Nat → Bool) → Fmac)
     (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
-    (ed25519Verify : Vector UInt8 32 → List UInt8 → Vector UInt8 64 → Bool)
+    (paywordVerify : Vector UInt8 32 → Vector UInt8 32 → Vector UInt8 32 → UInt32 → Bool)
     (rpId : List UInt8) (origin : String) (storedSignCount : UInt32) (requireUV : Bool)
     (pkCommit pkChan : Vector UInt8 32) (epoch : UInt64) (scope : ChannelDelegationScope)
-    (voucherBytes : List UInt8) (voucherSig : Vector UInt8 64) (v : ChannelVoucherPayload)
+    (voucherBytes : List UInt8) (v : TabVoucherBinding)
     (hunauth : ¬ (Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) ∧
-      verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v))
+      verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v))
     (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
     (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
     (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
@@ -954,7 +1067,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
         base mem resp k wGlue wDfa qxVole qyVole eVole)
     (hfp : PrimeHalfHolds qxFp qyFp eFp r s)
     (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
-    verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig ≠ some v ∨
+    verifyScopedTabVoucher paywordVerify epoch scope voucherBytes ≠ some v ∨
     ((∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
         S.length ≤ 2 ^ qromS.nΔ →
         (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
@@ -980,7 +1093,7 @@ theorem passkey_channel_delegation_rbr_sound_qromS
          decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
            macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
          2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length))) := by
-  by_cases hv : verifyScopedVoucher ed25519Verify pkChan epoch scope voucherBytes voucherSig = some v
+  by_cases hv : verifyScopedTabVoucher paywordVerify epoch scope voucherBytes = some v
   · right
     have hnoRel : ¬ Relation (delegationStatement rpId origin storedSignCount requireUV pkCommit pkChan epoch scope) :=
       fun hrel => hunauth ⟨hrel, hv⟩
@@ -1464,18 +1577,21 @@ theorem delegation_cross_channel_mac_hvzk
 #guard linkDistinguisher (channelKeyCommitment testQx1 testQy1 testSalt testPk1 1 testScope1)
   (channelKeyCommitment testQx1 testQy1 testSalt testPk2 1 testScope2) == false
 
--- 127 B `DRGCHN/STATE/v1` roundtrip and tamper/domain rejection
-private def testVoucher : ChannelVoucherPayload := {
-  channel := ⟨Array.replicate 32 0xC4, by simp⟩
-  seq := 1
-  cumFee := 500
-  mmrRoot := ⟨Array.replicate 32 0xAA, by simp⟩
-  receiptLeaf := ⟨Array.replicate 32 0xBB, by simp⟩
+-- 184 B `DRGTAB01` (`DVCH0001` PayWord) roundtrip and tamper/domain rejection
+private def testVoucher : TabVoucherBinding := {
+  tabId := ⟨Array.replicate 32 0xC4, by simp⟩
+  allowanceId := ⟨Array.replicate 32 0xA4, by simp⟩
+  tick := 1
+  preimage := ⟨Array.replicate 32 0x99, by simp⟩
+  chainId := ⟨Array.replicate 32 0xAA, by simp⟩
+  payRoot := ⟨Array.replicate 32 0xBB, by simp⟩
+  maxTicks := 100
+  unitPrice := 500
 }
-#guard (encodeStateMessage testVoucher).length == 127
-#guard decodeStateMessage (encodeStateMessage testVoucher) == some testVoucher
-#guard (decodeStateMessage ((encodeStateMessage testVoucher).drop 1)).isNone
-#guard (decodeStateMessage ([0x00] ++ (encodeStateMessage testVoucher).drop 1)).isNone
+#guard (encodeTabVoucherBinding testVoucher).length == 184
+#guard decodeTabVoucherBinding (encodeTabVoucherBinding testVoucher) == some testVoucher
+#guard (decodeTabVoucherBinding ((encodeTabVoucherBinding testVoucher).drop 1)).isNone
+#guard (decodeTabVoucherBinding ([0x00] ++ (encodeTabVoucherBinding testVoucher).drop 1)).isNone
 
 /-- info: 'PanZk.Passkey.Delegation.passkey_channel_delegation_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms passkey_channel_delegation_sound

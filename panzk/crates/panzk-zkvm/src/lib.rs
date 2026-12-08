@@ -66,7 +66,13 @@ use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 pub mod angelic_cert;
 pub mod app_glue;
 pub mod bundle;
+#[cfg(feature = "cap-fold")]
+pub mod bushel_cap_fold;
 pub mod bushel_host;
+pub mod co_receipt;
+pub mod floor_checker;
+pub mod floor_hol;
+pub mod layerless_spine;
 pub mod program;
 pub mod residual_membrane;
 pub mod sem_vm;

@@ -946,3 +946,61 @@ fn word_spine_chacha20_poly1305_tls13_176b_roundtrip_and_falsifiers() {
     )
     .unwrap();
 }
+
+#[test]
+fn pinned_chacha_poly_wprg_artifacts_match_lean_sha256_and_unaligned_edges() {
+    let sums = include_str!("../artifacts/SHA256SUMS");
+    let artifacts: [(&str, &[u8], &str); 5] = [
+        ("chacha20_otk.wprog", panzk_zktls::CHACHA20_OTK_WPROG, panzk_zktls::CHACHA20_OTK_SHA256),
+        ("chacha20_enc_block.wprog", panzk_zktls::CHACHA20_ENC_BLOCK_WPROG, panzk_zktls::CHACHA20_ENC_BLOCK_SHA256),
+        ("poly1305_step0.wprog", panzk_zktls::POLY1305_STEP0_WPROG, panzk_zktls::POLY1305_STEP0_SHA256),
+        ("poly1305_step.wprog", panzk_zktls::POLY1305_STEP_WPROG, panzk_zktls::POLY1305_STEP_SHA256),
+        ("poly1305_finalize.wprog", panzk_zktls::POLY1305_FINALIZE_WPROG, panzk_zktls::POLY1305_FINALIZE_SHA256),
+    ];
+    for (name, bytes, pinned) in artifacts {
+        let hex: String = dsig_realcrypto::sha256::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, pinned, "{name} pinned SHA-256 constant mismatch");
+        let expected = sums
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let digest = parts.next()?;
+                let fname = parts.next()?;
+                (fname == name).then_some(digest)
+            })
+            .unwrap_or_else(|| panic!("{name} missing from artifacts/SHA256SUMS"));
+        assert_eq!(hex, expected, "{name} differs from Lean-emitted SHA256SUMS");
+    }
+
+    // Exercise 0-byte empty record, unaligned 50B ciphertext, and multi-block 37B AAD + 19B CT:
+    let mut rng = XofRng::from_seed([0xE7; 32]);
+    let cases: [(&[u8], Vec<u8>); 3] = [
+        (b"", Vec::new()),
+        (b"aad16", (0u8..50).map(|i| i.wrapping_mul(17) ^ 0xA5).collect()),
+        (b"multi-block-aad-spanning-37-bytes-ok!", (0u8..19).map(|i| i ^ 0x5C).collect()),
+    ];
+    let key = [0x63u8; 32];
+    let nonce = *b"edge_cases01";
+    for (aad, pt) in cases {
+        let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, aad, &pt);
+        let rec = prove_tls_record_word_spine(&key, &nonce, aad, &ct, &tag, &pt, BinZkProfile::Everyday80, &mut rng)
+            .unwrap();
+        verify_tls_record_word_spine(&nonce, aad, &ct, &tag, pt.len(), BinZkProfile::Everyday80, &rec).unwrap();
+        if !aad.is_empty() {
+            let mut bad_aad = aad.to_vec();
+            bad_aad[aad.len() - 1] ^= 0x01;
+            assert!(
+                verify_tls_record_word_spine(&nonce, &bad_aad, &ct, &tag, pt.len(), BinZkProfile::Everyday80, &rec)
+                    .is_err()
+            );
+        }
+        if !ct.is_empty() {
+            let mut bad_ct = ct.clone();
+            bad_ct[ct.len() - 1] ^= 0x01;
+            assert!(
+                verify_tls_record_word_spine(&nonce, aad, &bad_ct, &tag, pt.len(), BinZkProfile::Everyday80, &rec)
+                    .is_err()
+            );
+        }
+    }
+}

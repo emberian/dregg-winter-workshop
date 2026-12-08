@@ -1,6 +1,6 @@
-//! The strict monotonic channel signer, rollback-latched `DRGSNAP1` snapshot vault, canonical
-//! X.690 DER parser, and unlinkable channel-scoped `DRGDEL02` delegation bundle behind one `prf`
-//! output, against independent vectors and falsifiers.
+//! The strict monotonic `DRGTAB01` (`dregg-tab`) PayWord tick emitter, rollback-latched `DRGSNAP1`
+//! snapshot vault, canonical X.690 DER parser, and unlinkable tab-scoped `DRGDEL02` delegation
+//! bundle behind one `prf` output, against independent vectors and falsifiers.
 
 use std::sync::Mutex;
 
@@ -9,13 +9,14 @@ use p256::ecdsa::{Signature as P256Sig, SigningKey as P256SigningKey, signature:
 use panzk_passkey::delegation::{ChannelDelegationScope, DelegationBundle};
 use panzk_passkey_wasm::chan::{
     KvPrefixEntry, Session, SessionSnapshot, SnapshotLatchAnchor, SteeringVector,
-    delegation_challenge, hkdf32, state_message, verify_state,
+    TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_BINDING_LEN, TabTickFrame,
+    TabTickVerifier, delegation_challenge, drgtab_chain_id, hkdf32, verify_tab_voucher,
 };
 use panzk_passkey_wasm::{
-    chan_clear, chan_new, chan_sign_loop, chan_sign_state, chan_sign_tracked,
-    derive_channel_commitment_req, der_signature, pack_delegation_bundle, prove, pz_result_len,
-    pz_result_ptr, session_open, session_restore, session_restore_anchored,
-    snapshot_latch_anchor, snapshot_open, snapshot_seal, verify_delegation_bundle,
+    chan_clear, chan_new, derive_channel_commitment_req, der_signature, pack_delegation_bundle,
+    prove, pz_result_len, pz_result_ptr, session_open, session_restore, session_restore_anchored,
+    snapshot_latch_anchor, snapshot_open, snapshot_seal, tab_emit_loop, tab_emit_tick, tab_init,
+    tab_verify_voucher, verify_delegation_bundle,
 };
 use sha2::{Digest, Sha256};
 
@@ -74,35 +75,42 @@ fn hkdf_matches_rfc5869_case_1() {
 }
 
 #[test]
-fn state_signature_matches_an_independent_ed25519_implementation() {
-    // Key, channel and state as in the `dreggference-node` keygate test; the signature was made
-    // by Python `cryptography`, not by this crate.
+fn drgtab01_payword_ticks_verify_against_dregg_tab_and_reject_tampering() {
     let mut s = Session::new(1, [0x44; 32]);
     assert_eq!(s.public().to_vec(), unhex("d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48"));
-    let (msg, sig) = s.sign_state(&[0xC4; 32], 1, 500, &[0xAA; 32], &[0xBB; 32]).unwrap();
-    assert_eq!(msg.len(), 127);
-    assert_eq!(&msg[..15], b"DRGCHN/STATE/v1");
-    assert_eq!(
-        sig.to_vec(),
-        unhex("f6ba57eb361d5d5eaf28e3d883c46bf30ff29c8ce117cdcb309cceaa5ad3951620d33327df951ffc473dc2a59fb9da2b86c0f78d0a1955ca791d07a77147bf04")
-    );
-    assert!(verify_state(&s.public(), &msg, &sig));
-    let mut bad = msg;
-    bad[60] ^= 1;
-    assert!(!verify_state(&s.public(), &bad, &sig));
-    assert_eq!(msg, state_message(&[0xC4; 32], 1, 500, &[0xAA; 32], &[0xBB; 32]));
+    let tab_id = [0xC4; 32];
+    let allowance_id = [0xAA; 32];
+    let chain_id = drgtab_chain_id(&tab_id, &allowance_id, &s.public(), &[0xBB; 32], &[0xCC; 32]);
+    let max_ticks = 20u32;
+    let unit_price = 500u64;
+    let pay_root = s.init_tab(tab_id, allowance_id, chain_id, max_ticks, unit_price).unwrap();
+    // Idempotent re-init returns the exact same pay_root; conflicting terms are refused.
+    assert_eq!(s.init_tab(tab_id, allowance_id, chain_id, max_ticks, unit_price).unwrap(), pay_root);
+    assert!(s.init_tab(tab_id, allowance_id, chain_id, max_ticks + 1, unit_price).is_err());
 
-    // Valid Ed25519 signatures over wrong-domain or wrong-length messages must be rejected!
-    let raw_sk = SigningKey::from_bytes(&[0x44; 32]);
-    let mut wrong_domain = msg;
-    wrong_domain[..15].copy_from_slice(b"DRGCHN/OTHER/v1");
-    let wrong_dom_sig = raw_sk.sign(&wrong_domain).to_bytes();
-    assert!(!verify_state(&s.public(), &wrong_domain, &wrong_dom_sig));
+    let frame = s.emit_tab_tick(&tab_id, 1).unwrap();
+    let wire = frame.to_wire_bytes();
+    assert_eq!(wire.len(), TAB_TICK_WIRE_BYTES);
+    assert_eq!(&wire[..8], &TAB_TICK_WIRE_MAGIC);
 
-    let mut wrong_len = msg.to_vec();
+    // Direct verification against `dregg-tab` TabTickVerifier and stateless `verify_tab_voucher`!
+    let mut verifier = TabTickVerifier::new(tab_id, allowance_id, chain_id, pay_root, max_ticks, unit_price, 16).unwrap();
+    assert_eq!(verifier.verify_wire_tick(&wire).unwrap(), 1);
+    assert_eq!(verifier.accrued_payout().unwrap(), 500);
+    verify_tab_voucher(&chain_id, &pay_root, max_ticks, &wire).unwrap();
+
+    // Tampered preimage, wrong domain magic, or wrong length must be rejected!
+    let mut bad_preimage = wire;
+    bad_preimage[90] ^= 1;
+    assert!(verify_tab_voucher(&chain_id, &pay_root, max_ticks, &bad_preimage).is_err());
+
+    let mut wrong_magic = wire;
+    wrong_magic[..8].copy_from_slice(b"DRGCHN01");
+    assert!(verify_tab_voucher(&chain_id, &pay_root, max_ticks, &wrong_magic).is_err());
+
+    let mut wrong_len = wire.to_vec();
     wrong_len.push(0);
-    let wrong_len_sig = raw_sk.sign(&wrong_len).to_bytes();
-    assert!(!verify_state(&s.public(), &wrong_len, &wrong_len_sig));
+    assert!(verify_tab_voucher(&chain_id, &pay_root, max_ticks, &wrong_len).is_err());
 }
 
 #[test]
@@ -183,34 +191,37 @@ fn one_prf_opens_the_vault_and_recovers_the_channel_key() {
 fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let prf = [0x6B; 32];
     let epoch = 9u64;
-    let channel_pda = [0xD1; 32];
-    let other_channel = [0xD2; 32];
-    let mmr_root = [0xA5; 32];
-    let receipt_leaf = [0xB6; 32];
+    let tab_a = [0xD1; 32];
+    let tab_b = [0xD2; 32];
+    let allow_a = [0xA5; 32];
+    let allow_b = [0xB6; 32];
+    let chain_a = drgtab_chain_id(&tab_a, &allow_a, &[0x11; 32], &[0x22; 32], &[0x33; 32]);
+    let chain_b = drgtab_chain_id(&tab_b, &allow_b, &[0x11; 32], &[0x22; 32], &[0x33; 32]);
 
-    // Device 1: open session, advance 2 states -> seal rev 1 -> advance to seq 3 -> seal rev 2.
+    // Device 1: open session, init tabs, emit 2 ticks -> seal rev 1 -> advance to tick 3 -> seal rev 2.
     let mut dev1 = Session::new(epoch, [0x22; 32]);
     let pk_chan = dev1.public();
     let wrapped = dev1.open(&prf, [3; 12]);
 
-    assert!(dev1.sign_tracked_state(&channel_pda, 0, 1000, &mmr_root, &receipt_leaf).is_err());
-    assert!(dev1.sign_tracked_state(&[0; 32], 1, 1000, &mmr_root, &receipt_leaf).is_err());
-    dev1.sign_tracked_state(&channel_pda, 1, 2_000, &[1; 32], &[2; 32]).unwrap();
-    dev1.sign_tracked_state(&channel_pda, 2, 4_500, &[3; 32], &[4; 32]).unwrap();
+    let root_a = dev1.init_tab(tab_a, allow_a, chain_a, 100, 2_500).unwrap();
+    let root_b = dev1.init_tab(tab_b, allow_b, chain_b, 100, 100).unwrap();
+
+    assert!(dev1.emit_tab_tick(&tab_a, 0).is_err());
+    assert!(dev1.emit_tab_tick(&[0; 32], 1).is_err());
+    dev1.emit_tab_tick(&tab_a, 1).unwrap();
+    dev1.emit_tab_tick(&tab_a, 2).unwrap();
     let snap_rev1 = dev1.snapshot_seal([8; 12], None, vec![], "checkpoint rev 1".into()).unwrap();
     let anchor_rev1 = dev1.latch_anchor().expect("committed high-water anchor at rev 1");
 
-    // Switching to another channel must NOT wipe `channel_pda`'s monotonic checkpoint!
-    let (_, other_sig1) = dev1.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
-    assert!(dev1.sign_tracked_state(&channel_pda, 2, 5_000, &[7; 32], &[8; 32]).is_err());
-    assert!(dev1.sign_tracked_state(&channel_pda, 3, 4_499, &[7; 32], &[8; 32]).is_err());
+    // Switching to another tab must NOT wipe `tab_a`'s monotonic checkpoint!
+    let other_f1 = dev1.emit_tab_tick(&tab_b, 1).unwrap();
+    assert!(dev1.emit_tab_tick(&tab_a, 2).is_err());
 
-    let (_, sig3) = dev1.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).unwrap();
+    let f3 = dev1.emit_tab_tick(&tab_a, 3).unwrap();
 
-    // Anti-rollback & anti-fee-regression checks on Device 1:
-    assert!(dev1.sign_tracked_state(&channel_pda, 3, 8_000, &mmr_root, &receipt_leaf).is_err());
-    assert!(dev1.sign_tracked_state(&channel_pda, 2, 9_000, &mmr_root, &receipt_leaf).is_err());
-    assert!(dev1.sign_tracked_state(&channel_pda, 4, 7_499, &mmr_root, &receipt_leaf).is_err());
+    // Anti-rollback checks on Device 1:
+    assert!(dev1.emit_tab_tick(&tab_a, 3).is_err());
+    assert!(dev1.emit_tab_tick(&tab_a, 2).is_err());
 
     let pfx_bytes = b"system: dark-pouw concise reasoning\nuser: derive circle-fft";
     let pfx_hmac = dev1.kv_prefix_tag(pfx_bytes).unwrap();
@@ -231,12 +242,13 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
         kv_commitment: [0xEE; 32],
     };
 
-    // Build an equivocating fork at the exact same `(epoch, rev=2, seq=4, cum_fee=7600)` from a
-    // sibling session that saw rev 1 + identical channel state advances with a different note!
+    // Build an equivocating fork at the exact same `(epoch, rev=2, ticks=4, cum_fee=7600)` from a
+    // sibling session that saw rev 1 + identical tab advances with a different note!
     let mut fork = Session::restore_at_least(&prf, epoch, &pk_chan, &wrapped, anchor_rev1).unwrap();
     fork.snapshot_open(&snap_rev1).unwrap();
-    fork.sign_tracked_state(&other_channel, 1, 100, &[5; 32], &[6; 32]).unwrap();
-    fork.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).unwrap();
+    fork.init_tab(tab_b, allow_b, chain_b, 100, 100).unwrap();
+    fork.emit_tab_tick(&tab_b, 1).unwrap();
+    fork.emit_tab_tick(&tab_a, 3).unwrap();
     let equivocating_rev2 = fork
         .snapshot_seal([10; 12], None, vec![], "equivocating rev 2 fork".into())
         .unwrap();
@@ -261,8 +273,8 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let mut dev2 = Session::restore_at_least(&prf, epoch, &pk_chan, &wrapped, anchor_rev2).unwrap();
     assert!(dev2.is_awaiting_anchor_sync());
 
-    // While awaiting anchor sync, signing or sealing is unconditionally refused!
-    assert!(dev2.sign_tracked_state(&channel_pda, 4, 10_000, &[0x77; 32], &[0x88; 32]).is_err());
+    // While awaiting anchor sync, emitting ticks or sealing is unconditionally refused!
+    assert!(dev2.emit_tab_tick(&tab_a, 4).is_err());
     assert!(dev2.snapshot_seal([11; 12], None, vec![], "bypass".into()).is_err());
 
     // Stale storage feeding rev 1 as the VERY FIRST snapshot after restore is REJECTED!
@@ -273,41 +285,41 @@ fn structured_snapshot_and_belt_latch_reject_rollback_and_equivocation() {
     let err_equiv = dev2.snapshot_open(&equivocating_rev2).unwrap_err();
     assert!(err_equiv.contains("equivocating DRGSNAP1 snapshot"), "{err_equiv}");
 
-    // Opening the genuine rev 2 blob succeeds, clears the latch lock, and restores ALL channels!
+    // Opening the genuine rev 2 blob succeeds, clears the latch lock, and restores ALL tabs + PayWord payers!
     let snap = dev2.snapshot_open(&snap_rev2).unwrap();
     assert!(!dev2.is_awaiting_anchor_sync());
     assert_eq!(snap.epoch, epoch);
     assert_eq!(snap.revision, 2);
-    assert_eq!(snap.active_channel, Some(channel_pda));
+    assert_eq!(snap.active_channel, Some(tab_a));
     assert_eq!(snap.checkpoints.len(), 2);
     assert_eq!(snap.steering.as_ref(), Some(&steering));
     assert_eq!(snap.kv_entries, vec![kv_entry]);
     assert_eq!(dev2.kv_prefix_tag(pfx_bytes).unwrap(), snap.kv_entries[0].prefix_hmac);
 
     let cp = *snap.checkpoint().expect("recovered active checkpoint");
-    assert_eq!(cp.channel_pda, channel_pda);
-    assert_eq!(cp.seq, 3);
-    assert_eq!(cp.cum_fee, 7_500);
-    assert_eq!(cp.user_sig, sig3);
+    assert_eq!(cp.tab_id, tab_a);
+    assert_eq!(cp.pay_root, root_a);
+    assert_eq!(cp.tick, 3);
+    assert_eq!(cp.cum_fee(), Some(7_500));
+    assert_eq!(cp.preimage, f3.preimage);
 
-    let other_cp = *snap.channel_checkpoint(&other_channel).expect("recovered non-active checkpoint");
-    assert_eq!(other_cp.channel_pda, other_channel);
-    assert_eq!(other_cp.seq, 1);
-    assert_eq!(other_cp.cum_fee, 100);
-    assert_eq!(other_cp.user_sig, other_sig1);
+    let other_cp = *snap.tab_checkpoint(&tab_b).expect("recovered non-active checkpoint");
+    assert_eq!(other_cp.tab_id, tab_b);
+    assert_eq!(other_cp.pay_root, root_b);
+    assert_eq!(other_cp.tick, 1);
+    assert_eq!(other_cp.cum_fee(), Some(100));
+    assert_eq!(other_cp.preimage, other_f1.preimage);
 
     // Even after opening rev 2, rev 1 cannot be re-opened on the live session.
     assert!(dev2.snapshot_open(&snap_rev1).is_err());
 
-    // Non-active channel `other_channel` ALSO rejects rollback after restore!
-    assert!(dev2.sign_tracked_state(&other_channel, 1, 200, &mmr_root, &receipt_leaf).is_err());
-    assert!(dev2.sign_tracked_state(&other_channel, 2, 99, &mmr_root, &receipt_leaf).is_err());
+    // Non-active tab `tab_b` ALSO rejects rollback after restore!
+    assert!(dev2.emit_tab_tick(&tab_b, 1).is_err());
 
-    // Device 2 refuses replaying seq <= 3 or regressing cum_fee < 7_500, and advances cleanly to seq = 4!
-    assert!(dev2.sign_tracked_state(&channel_pda, 3, 7_500, &mmr_root, &receipt_leaf).is_err());
-    assert!(dev2.sign_tracked_state(&channel_pda, 4, 7_000, &mmr_root, &receipt_leaf).is_err());
-    let (msg4, sig4) = dev2.sign_tracked_state(&channel_pda, 4, 10_000, &[0x77; 32], &[0x88; 32]).unwrap();
-    assert!(verify_state(&pk_chan, &msg4, &sig4));
+    // Device 2 refuses replaying tick <= 3, and seamlessly advances to tick = 4!
+    assert!(dev2.emit_tab_tick(&tab_a, 3).is_err());
+    let f4 = dev2.emit_tab_tick(&tab_a, 4).unwrap();
+    verify_tab_voucher(&chain_a, &root_a, 100, &f4.to_wire_bytes()).unwrap();
 
     // Tampered snapshot blob, rev 0, and unsupported version are rejected.
     let mut tampered = snap_rev2.clone();
@@ -330,8 +342,12 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
 
     let epoch = 17u64;
     let prf = [0x4Du8; 32];
-    let ch_a = [0xE1u8; 32];
-    let ch_b = [0xE2u8; 32];
+    let tab_a = [0xE1u8; 32];
+    let tab_b = [0xE2u8; 32];
+    let allow_a = [0xA1u8; 32];
+    let allow_b = [0xA2u8; 32];
+    let chain_a = drgtab_chain_id(&tab_a, &allow_a, &[0x11; 32], &[0x22; 32], &[0x33; 32]);
+    let chain_b = drgtab_chain_id(&tab_b, &allow_b, &[0x11; 32], &[0x22; 32], &[0x33; 32]);
 
     let (rc, pk_vec) = call_wasm(chan_new, &pack(&[&epoch.to_le_bytes(), &[0x55u8; 32]]));
     assert_eq!(rc, 0);
@@ -339,27 +355,48 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
     let (rc, wrapped) = call_wasm(session_open, &pack(&[&prf, &[1u8; 12]]));
     assert_eq!(rc, 0);
 
-    // 1. `chan_sign_state` (previously bypass #1) now enforces strict monotonic policy!
-    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
-        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
-    };
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 0, 100)).0, 1, "seq=0 must fail");
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&[0; 32], 1, 100)).0, 1, "zero channel must fail");
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 1, 500)).0, 0);
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 1, 600)).0, 1, "replay seq via chan_sign_state must fail");
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 2, 499)).0, 1, "fee regression via chan_sign_state must fail");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 2, 1000)).0, 0);
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 2, 1000)).0, 1, "chan_sign_state cannot bypass chan_sign_tracked");
+    // Initialize both DRGTAB01 tabs inside WASM linear memory!
+    let (rc, root_a_vec) = call_wasm(
+        tab_init,
+        &pack(&[&tab_a, &allow_a, &chain_a, &100u32.to_le_bytes(), &500u64.to_le_bytes()]),
+    );
+    assert_eq!(rc, 0);
+    let root_a: [u8; 32] = root_a_vec.try_into().unwrap();
+    let (rc, root_b_vec) = call_wasm(
+        tab_init,
+        &pack(&[&tab_b, &allow_b, &chain_b, &100u32.to_le_bytes(), &100u64.to_le_bytes()]),
+    );
+    assert_eq!(rc, 0);
+    let root_b: [u8; 32] = root_b_vec.try_into().unwrap();
 
-    // 2. `chan_sign_loop` (previously bypass #2) now enforces strict monotonic policy!
-    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &0u32.to_le_bytes()])).0, 1, "count=0 must fail");
-    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_a, &3u32.to_le_bytes()])).0, 1, "chan_sign_loop cannot roll back ch_a to seq=1");
-    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &4u32.to_le_bytes()])).0, 0);
-    // Re-running `chan_sign_loop` or signing seq <= 4 via `chan_sign_state` / `chan_sign_tracked` must fail!
-    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &4u32.to_le_bytes()])).0, 1, "second chan_sign_loop on ch_b must fail");
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 4, 100)).0, 1, "chan_sign_state cannot roll back ch_b after loop");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 5, 3)).0, 1, "cum_fee < 4 after loop must fail");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 5, 10)).0, 0);
+    // 1. `tab_emit_tick` enforces strict monotonic policy & produces verifiable DTIK0001 frames!
+    let emit_req = |tab: &[u8; 32], tick: u32| pack(&[tab, &tick.to_le_bytes()]);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 0)).0, 1, "tick=0 must fail");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&[0; 32], 1)).0, 1, "zero tab must fail");
+    let (rc, f1_wire) = call_wasm(tab_emit_tick, &emit_req(&tab_a, 1));
+    assert_eq!(rc, 0);
+    assert_eq!(f1_wire.len(), TAB_TICK_WIRE_BYTES);
+    assert_eq!(
+        call_wasm(tab_verify_voucher, &pack(&[&chain_a, &root_a, &100u32.to_le_bytes(), &f1_wire])).0,
+        0
+    );
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 1)).0, 1, "replay tick must fail");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 2)).0, 0);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 2)).0, 1, "duplicate tick must fail");
+
+    // 2. `tab_emit_loop` enforces strict monotonic policy!
+    assert_eq!(call_wasm(tab_emit_loop, &pack(&[&tab_b, &0u32.to_le_bytes()])).0, 1, "count=0 must fail");
+    assert_eq!(call_wasm(tab_emit_loop, &pack(&[&tab_a, &3u32.to_le_bytes()])).0, 1, "tab_emit_loop cannot roll back tab_a to tick=1");
+    let (rc, loop_last) = call_wasm(tab_emit_loop, &pack(&[&tab_b, &4u32.to_le_bytes()]));
+    assert_eq!(rc, 0);
+    assert_eq!(TabTickFrame::from_wire_bytes(&loop_last).unwrap().tick, 4);
+    assert_eq!(
+        call_wasm(tab_verify_voucher, &pack(&[&chain_b, &root_b, &100u32.to_le_bytes(), &loop_last])).0,
+        0
+    );
+    assert_eq!(call_wasm(tab_emit_loop, &pack(&[&tab_b, &4u32.to_le_bytes()])).0, 1, "second tab_emit_loop on tab_b must fail");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 4)).0, 1, "tab_emit_tick cannot roll back tab_b after loop");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 5)).0, 0);
 
     // 3. `DRGSNAP1` WASM rollback latch persists across `chan_clear` + `session_restore` and `session_restore_anchored`!
     let seal_req = |nonce: [u8; 12], note: &[u8]| {
@@ -367,7 +404,7 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
     };
     let (rc, blob_rev1) = call_wasm(snapshot_seal, &seal_req([2; 12], b"rev1"));
     assert_eq!(rc, 0);
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 6, 20)).0, 0);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 6)).0, 0);
     let (rc, blob_rev2) = call_wasm(snapshot_seal, &seal_req([3; 12], b"rev2"));
     assert_eq!(rc, 0);
     let (rc, anchor_bytes) = call_wasm(snapshot_latch_anchor, &[]);
@@ -377,7 +414,7 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
     // Clear session and restore via `session_restore`: module-level latch still refuses rev 1!
     assert_eq!(call_wasm(chan_clear, &[]).0, 0);
     assert_eq!(call_wasm(session_restore, &pack(&[&prf, &epoch.to_le_bytes(), &pk, &wrapped])).0, 0);
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 7, 30)).0, 1, "signing blocked before anchored snapshot opens");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 7)).0, 1, "emitting blocked before anchored snapshot opens");
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev1])).0, 1, "stale rev1 rejected on first snapshot_open");
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev2])).0, 0, "rev2 accepted");
 
@@ -393,7 +430,12 @@ fn wasm_entrypoints_enforce_monotonic_policy_and_snapshot_rollback_latch() {
     );
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev1])).0, 1, "stale rev1 rejected under external anchor");
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev2])).0, 0, "rev2 accepted under external anchor");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 7, 30)).0, 0);
+    let (rc, f7_wire) = call_wasm(tab_emit_tick, &emit_req(&tab_b, 7));
+    assert_eq!(rc, 0);
+    assert_eq!(
+        call_wasm(tab_verify_voucher, &pack(&[&chain_b, &root_b, &100u32.to_le_bytes(), &f7_wire])).0,
+        0
+    );
     let _ = call_wasm(chan_clear, &[]);
 }
 
@@ -404,55 +446,60 @@ fn multi_channel_checkpoints_survive_seal_and_restore_and_block_non_active_rollb
 
     let epoch = 19u64;
     let prf = [0x71u8; 32];
-    let ch_a = [0xA1u8; 32];
-    let ch_b = [0xB2u8; 32];
-    let ch_c = [0xC3u8; 32];
+    let tab_a = [0xA1u8; 32];
+    let tab_b = [0xB2u8; 32];
+    let tab_c = [0xC3u8; 32];
+    let chain_a = drgtab_chain_id(&tab_a, &[0x11; 32], &[0x21; 32], &[0x31; 32], &[0x41; 32]);
+    let chain_b = drgtab_chain_id(&tab_b, &[0x12; 32], &[0x22; 32], &[0x32; 32], &[0x42; 32]);
+    let chain_c = drgtab_chain_id(&tab_c, &[0x13; 32], &[0x23; 32], &[0x33; 32], &[0x43; 32]);
 
     let mut s1 = Session::new(epoch, [0x61u8; 32]);
     let pk = s1.public();
     let wrapped = s1.open(&prf, [4u8; 12]);
 
-    // Advance three distinct channels; `ch_c` is signed last so `ch_a` and `ch_b` are non-active.
-    s1.sign_tracked_state(&ch_a, 1, 300, &[0x11; 32], &[0x21; 32]).unwrap();
-    let (_, sig_a3) = s1.sign_tracked_state(&ch_a, 3, 900, &[0x12; 32], &[0x22; 32]).unwrap();
-    s1.sign_tracked_state(&ch_b, 2, 1_000, &[0x13; 32], &[0x23; 32]).unwrap();
-    let (_, sig_b5) = s1.sign_tracked_state(&ch_b, 5, 2_500, &[0x14; 32], &[0x24; 32]).unwrap();
-    let (_, sig_c2) = s1.sign_tracked_state(&ch_c, 2, 400, &[0x15; 32], &[0x25; 32]).unwrap();
-    assert_eq!(s1.active_channel(), Some(ch_c));
+    s1.init_tab(tab_a, [0x11; 32], chain_a, 100, 300).unwrap();
+    s1.init_tab(tab_b, [0x12; 32], chain_b, 100, 500).unwrap();
+    s1.init_tab(tab_c, [0x13; 32], chain_c, 100, 200).unwrap();
+
+    // Advance three distinct tabs; `tab_c` is emitted last so `tab_a` and `tab_b` are non-active.
+    s1.emit_tab_tick(&tab_a, 1).unwrap();
+    let fa3 = s1.emit_tab_tick(&tab_a, 3).unwrap();
+    s1.emit_tab_tick(&tab_b, 2).unwrap();
+    let fb5 = s1.emit_tab_tick(&tab_b, 5).unwrap();
+    let fc2 = s1.emit_tab_tick(&tab_c, 2).unwrap();
+    assert_eq!(s1.active_channel(), Some(tab_c));
     assert_eq!(s1.checkpoints().len(), 3);
 
-    let blob = s1.snapshot_seal([5u8; 12], None, vec![], "three-channel snapshot".into()).unwrap();
+    let blob = s1.snapshot_seal([5u8; 12], None, vec![], "three-tab snapshot".into()).unwrap();
     let anchor = s1.latch_anchor().unwrap();
     assert_eq!(anchor.checkpoint_seq, 3 + 5 + 2);
     assert_eq!(anchor.checkpoint_cum_fee, 900 + 2_500 + 400);
 
-    // 1. Direct Rust `Session::restore_at_least` + `snapshot_open` preserves ALL 3 channels.
+    // 1. Direct Rust `Session::restore_at_least` + `snapshot_open` preserves ALL 3 tabs.
     let mut s2 = Session::restore_at_least(&prf, epoch, &pk, &wrapped, anchor).unwrap();
     let opened = s2.snapshot_open(&blob).unwrap();
-    assert_eq!(opened.active_channel, Some(ch_c));
+    assert_eq!(opened.active_channel, Some(tab_c));
     assert_eq!(opened.checkpoints.len(), 3);
-    assert_eq!(s2.active_channel(), Some(ch_c));
-    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().seq, 3);
-    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().cum_fee, 900);
-    assert_eq!(s2.channel_checkpoint(&ch_a).unwrap().user_sig, sig_a3);
-    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().seq, 5);
-    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().cum_fee, 2_500);
-    assert_eq!(s2.channel_checkpoint(&ch_b).unwrap().user_sig, sig_b5);
-    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().seq, 2);
-    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().cum_fee, 400);
-    assert_eq!(s2.channel_checkpoint(&ch_c).unwrap().user_sig, sig_c2);
+    assert_eq!(s2.active_channel(), Some(tab_c));
+    assert_eq!(s2.tab_checkpoint(&tab_a).unwrap().tick, 3);
+    assert_eq!(s2.tab_checkpoint(&tab_a).unwrap().cum_fee(), Some(900));
+    assert_eq!(s2.tab_checkpoint(&tab_a).unwrap().preimage, fa3.preimage);
+    assert_eq!(s2.tab_checkpoint(&tab_b).unwrap().tick, 5);
+    assert_eq!(s2.tab_checkpoint(&tab_b).unwrap().cum_fee(), Some(2_500));
+    assert_eq!(s2.tab_checkpoint(&tab_b).unwrap().preimage, fb5.preimage);
+    assert_eq!(s2.tab_checkpoint(&tab_c).unwrap().tick, 2);
+    assert_eq!(s2.tab_checkpoint(&tab_c).unwrap().cum_fee(), Some(400));
+    assert_eq!(s2.tab_checkpoint(&tab_c).unwrap().preimage, fc2.preimage);
 
-    // Non-active channels `ch_a` and `ch_b` reject sequence rollback and fee regression!
-    assert!(s2.sign_tracked_state(&ch_a, 3, 1_000, &[0; 32], &[0; 32]).is_err());
-    assert!(s2.sign_tracked_state(&ch_a, 4, 899, &[0; 32], &[0; 32]).is_err());
-    assert!(s2.sign_tracked_state(&ch_b, 5, 3_000, &[0; 32], &[0; 32]).is_err());
-    assert!(s2.sign_tracked_state(&ch_b, 6, 2_499, &[0; 32], &[0; 32]).is_err());
-    assert!(s2.sign_tracked_state(&ch_c, 2, 500, &[0; 32], &[0; 32]).is_err());
-    assert!(s2.sign_tracked_state(&ch_a, 4, 950, &[0; 32], &[0; 32]).is_ok());
-    assert!(s2.sign_tracked_state(&ch_b, 6, 2_600, &[0; 32], &[0; 32]).is_ok());
+    // Non-active tabs `tab_a` and `tab_b` reject tick rollback!
+    assert!(s2.emit_tab_tick(&tab_a, 3).is_err());
+    assert!(s2.emit_tab_tick(&tab_b, 5).is_err());
+    assert!(s2.emit_tab_tick(&tab_c, 2).is_err());
+    assert!(s2.emit_tab_tick(&tab_a, 4).is_ok());
+    assert!(s2.emit_tab_tick(&tab_b, 6).is_ok());
 
-    // 2. WASM C-ABI `session_restore_anchored` + `snapshot_open` also restores all 3 channels and
-    //    blocks non-active channel rollback across `chan_sign_state`, `chan_sign_tracked`, and `chan_sign_loop`.
+    // 2. WASM C-ABI `session_restore_anchored` + `snapshot_open` also restores all 3 tabs and
+    //    blocks non-active tab rollback across `tab_emit_tick` and `tab_emit_loop`.
     let anchor_bytes = anchor.encode();
     assert_eq!(
         call_wasm(
@@ -464,15 +511,12 @@ fn multi_channel_checkpoints_survive_seal_and_restore_and_block_non_active_rollb
     );
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob])).0, 0);
 
-    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
-        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
-    };
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_a, 3, 950)).0, 1, "non-active ch_a seq=3 rollback must fail");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 4, 899)).0, 1, "non-active ch_a fee regression must fail");
-    assert_eq!(call_wasm(chan_sign_loop, &pack(&[&ch_b, &5u32.to_le_bytes()])).0, 1, "non-active ch_b loop rollback must fail");
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_b, 5, 3_000)).0, 1, "non-active ch_b seq=5 rollback must fail");
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_a, 4, 950)).0, 0);
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_b, 6, 2_600)).0, 0);
+    let emit_req = |tab: &[u8; 32], tick: u32| pack(&[tab, &tick.to_le_bytes()]);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 3)).0, 1, "non-active tab_a tick=3 rollback must fail");
+    assert_eq!(call_wasm(tab_emit_loop, &pack(&[&tab_b, &5u32.to_le_bytes()])).0, 1, "non-active tab_b loop rollback must fail");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 5)).0, 1, "non-active tab_b tick=5 rollback must fail");
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_a, 4)).0, 0);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_b, 6)).0, 0);
     let _ = call_wasm(chan_clear, &[]);
 }
 
@@ -486,26 +530,30 @@ fn fresh_wasm_reload_rejects_unanchored_restore_of_stale_revision_2_over_revisio
     // matching a fresh WebAssembly instantiation after a page reload!
     let epoch = 23u64;
     let prf = [0x83u8; 32];
-    let ch_primary = [0xF1u8; 32];
-    let ch_secondary = [0xF2u8; 32];
+    let tab_primary = [0xF1u8; 32];
+    let tab_secondary = [0xF2u8; 32];
+    let chain_p = drgtab_chain_id(&tab_primary, &[0x11; 32], &[0x21; 32], &[0x31; 32], &[0x41; 32]);
+    let chain_s = drgtab_chain_id(&tab_secondary, &[0x12; 32], &[0x22; 32], &[0x32; 32], &[0x42; 32]);
 
     let mut pre_reload = Session::new(epoch, [0x77u8; 32]);
     let pk = pre_reload.public();
     let wrapped = pre_reload.open(&prf, [6u8; 12]);
+    pre_reload.init_tab(tab_primary, [0x11; 32], chain_p, 100, 700).unwrap();
+    pre_reload.init_tab(tab_secondary, [0x12; 32], chain_s, 100, 600).unwrap();
 
-    pre_reload.sign_tracked_state(&ch_primary, 1, 500, &[1; 32], &[2; 32]).unwrap();
+    pre_reload.emit_tab_tick(&tab_primary, 1).unwrap();
     let blob_rev1 = pre_reload.snapshot_seal([10u8; 12], None, vec![], "rev1".into()).unwrap();
 
-    pre_reload.sign_tracked_state(&ch_secondary, 2, 1_200, &[3; 32], &[4; 32]).unwrap();
+    pre_reload.emit_tab_tick(&tab_secondary, 2).unwrap();
     let blob_rev2 = pre_reload.snapshot_seal([11u8; 12], None, vec![], "rev2".into()).unwrap();
 
-    pre_reload.sign_tracked_state(&ch_primary, 3, 1_800, &[5; 32], &[6; 32]).unwrap();
+    pre_reload.emit_tab_tick(&tab_primary, 3).unwrap();
     let _blob_rev3 = pre_reload.snapshot_seal([12u8; 12], None, vec![], "rev3".into()).unwrap();
 
-    pre_reload.sign_tracked_state(&ch_secondary, 4, 2_400, &[7; 32], &[8; 32]).unwrap();
+    pre_reload.emit_tab_tick(&tab_secondary, 4).unwrap();
     let _blob_rev4 = pre_reload.snapshot_seal([13u8; 12], None, vec![], "rev4".into()).unwrap();
 
-    pre_reload.sign_tracked_state(&ch_primary, 5, 3_500, &[9; 32], &[10; 32]).unwrap();
+    pre_reload.emit_tab_tick(&tab_primary, 5).unwrap();
     let blob_rev5 = pre_reload.snapshot_seal([14u8; 12], None, vec![], "rev5".into()).unwrap();
     let anchor_rev5 = pre_reload.latch_anchor().expect("rev 5 anchor");
     assert_eq!(anchor_rev5.revision, 5);
@@ -548,7 +596,7 @@ fn fresh_wasm_reload_rejects_unanchored_restore_of_stale_revision_2_over_revisio
     );
 
     // 4. `session_restore_anchored` with `anchor_rev5` succeeds, rejects stale `blob_rev2`, and
-    //    accepts `blob_rev5` with both channels' high-water checkpoints intact!
+    //    accepts `blob_rev5` with both tabs' high-water checkpoints intact!
     let anchor_rev5_bytes = anchor_rev5.encode();
     assert_eq!(
         call_wasm(
@@ -567,13 +615,11 @@ fn fresh_wasm_reload_rejects_unanchored_restore_of_stale_revision_2_over_revisio
     );
     assert_eq!(call_wasm(snapshot_open, &pack(&[&blob_rev5])).0, 0, "genuine rev 5 must open");
 
-    let sign_req = |ch: &[u8; 32], seq: u64, fee: u64| {
-        pack(&[ch, &seq.to_le_bytes(), &fee.to_le_bytes(), &[0xAA; 32], &[0xBB; 32]])
-    };
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_primary, 5, 4_000)).0, 1);
-    assert_eq!(call_wasm(chan_sign_state, &sign_req(&ch_secondary, 4, 3_000)).0, 1);
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_secondary, 5, 2_500)).0, 0);
-    assert_eq!(call_wasm(chan_sign_tracked, &sign_req(&ch_primary, 6, 3_600)).0, 0);
+    let emit_req = |tab: &[u8; 32], tick: u32| pack(&[tab, &tick.to_le_bytes()]);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_primary, 5)).0, 1);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_secondary, 4)).0, 1);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_secondary, 5)).0, 0);
+    assert_eq!(call_wasm(tab_emit_tick, &emit_req(&tab_primary, 6)).0, 0);
     let _ = call_wasm(chan_clear, &[]);
 }
 
@@ -632,13 +678,17 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
         ]))
         .expect("prove delegation");
 
-        let (v_msg, v_sig): (Vec<u8>, Vec<u8>) = if attach_voucher {
-            let (m, s) = sess
-                .sign_tracked_state(&scope.channel_id, 3, 7_500, &[0xCD; 32], &[0xEF; 32])
-                .unwrap();
-            (m.to_vec(), s.to_vec())
+        let voucher_binding: Vec<u8> = if attach_voucher {
+            let allow_id = [0xCD; 32];
+            let chain_id = drgtab_chain_id(&scope.channel_id, &allow_id, &pk_chan, &[0xEF; 32], &[0xEE; 32]);
+            // 4 ticks * 2_500 = 10_000 == scope_a.spend_cap
+            sess.init_tab(scope.channel_id, allow_id, chain_id, 4, 2_500).unwrap();
+            sess.emit_tab_tick(&scope.channel_id, 3).unwrap();
+            let vb = sess.current_tab_voucher_binding(&scope.channel_id).unwrap();
+            assert_eq!(vb.encode().len(), TAB_VOUCHER_BINDING_LEN);
+            vb.encode().to_vec()
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
 
         let raw = pack_delegation_bundle(&pack(&[
@@ -655,11 +705,10 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
             &scope.spend_cap.to_le_bytes(),
             &scope.expiry_epoch.to_le_bytes(),
             &proof,
-            &v_msg,
-            &v_sig,
+            &voucher_binding,
         ]))
         .expect("pack DRGDEL02");
-        (raw, commitment_blind, commitment, pk_chan, cdj.len(), proof, v_msg, v_sig)
+        (raw, commitment_blind, commitment, pk_chan, cdj.len(), proof, voucher_binding)
     };
 
     let scope_a = ChannelDelegationScope {
@@ -673,9 +722,9 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
         expiry_epoch: 50,
     };
 
-    let (bundle_a, blind_a, commit_a, pk_a, cdj_len_a, proof_a, v_msg_a, v_sig_a) =
+    let (bundle_a, blind_a, commit_a, pk_a, cdj_len_a, proof_a, vb_a) =
         build_bundle([0x33; 32], 42, scope_a, true);
-    let (bundle_b, blind_b, commit_b, pk_b, _, _, _, _) =
+    let (bundle_b, blind_b, commit_b, pk_b, _, _, _) =
         build_bundle([0x34; 32], 42, scope_b, false);
 
     assert_eq!(&bundle_a[..8], b"DRGDEL02");
@@ -683,7 +732,7 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
     assert!(verify_delegation_bundle(&pack(&[&bundle_a])).unwrap().is_ok());
     assert!(verify_delegation_bundle(&pack(&[&bundle_b])).unwrap().is_ok());
 
-    // Unlinkability: two channels from the SAME TouchID passkey carry completely independent
+    // Unlinkability: two tabs from the SAME TouchID passkey carry completely independent
     // key_commitments and share zero secret bytes on the wire!
     assert_ne!(commit_a, commit_b);
     assert_ne!(blind_a, blind_b);
@@ -721,12 +770,11 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
         &scope_a.expiry_epoch.to_le_bytes(),
         &proof_a,
         &[],
-        &[],
     ]))
     .unwrap();
     assert!(verify_delegation_bundle(&pack(&[&spliced_channel])).unwrap().is_err());
 
-    // Voucher whose cum_fee exceeds scope.spend_cap is rejected at pack time!
+    // Tab voucher whose max spend (`max_ticks * unit_price = 10_000`) exceeds `scope.spend_cap` is rejected at pack time!
     let over_cap = pack_delegation_bundle(&pack(&[
         &[0],
         rp_id.as_bytes(),
@@ -738,18 +786,18 @@ fn unlinkable_drgdel02_bundles_verify_share_zero_commitment_bytes_and_reject_tam
         &pk_a,
         &42u64.to_le_bytes(),
         &scope_a.channel_id,
-        &7_499u64.to_le_bytes(),
+        &9_999u64.to_le_bytes(),
         &scope_a.expiry_epoch.to_le_bytes(),
         &proof_a,
-        &v_msg_a,
-        &v_sig_a,
+        &vb_a,
     ]));
     assert!(over_cap.is_err());
 
-    // Flipping 1 bit in the attached Ed25519 voucher signature -> rejected!
-    let mut bad_sig_bundle = bundle_a.clone();
-    *bad_sig_bundle.last_mut().unwrap() ^= 1;
-    assert!(verify_delegation_bundle(&pack(&[&bad_sig_bundle])).unwrap().is_err());
+    // Flipping 1 bit in the attached DVCH0001 PayWord preimage -> rejected!
+    let mut bad_preimage = bundle_a.clone();
+    let preimage_idx = bad_preimage.len() - TAB_VOUCHER_BINDING_LEN + 90;
+    bad_preimage[preimage_idx] ^= 1;
+    assert!(verify_delegation_bundle(&pack(&[&bad_preimage])).unwrap().is_err());
 }
 
 #[test]
@@ -941,7 +989,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
         .unwrap_err();
     assert!(err_single.contains("distinct TEE vendors"), "{err_single}");
 
-    // 2. On-chain Channel.settled_seq floor blocks stale seq = 7 < settled_seq = 8!
+    // 2. On-chain TabEscrow.settled_tick floor blocks stale seq = 7 < settled_tick = 8!
     let floor_nonce_2 = sess.mint_floor_challenge(&channel_pda, [0x03; 32]).unwrap();
     let floor_quotes_2 = [
         sign_floor(&sk_sev, TeeVendor::AmdSevSnp, nym, 0, [0x00; 32], floor_nonce_2),
@@ -954,7 +1002,7 @@ fn belt_latch_qsagblt1_and_chan_nym_2of3_quorum_block_rollback_and_preserve_idem
             &floor_quotes_2, 8, [0x71; 32],
         )
         .unwrap_err();
-    assert!(err_chain.contains("Channel.settled_seq"), "{err_chain}");
+    assert!(err_chain.contains("TabEscrow.settled_tick"), "{err_chain}");
 
     // 3. Honest epoch 6 > floor 5 & seq 10 >= 8 arms 193 B sealed DRGBLT2 record!
     let floor_nonce_3 = sess.mint_floor_challenge(&channel_pda, [0x04; 32]).unwrap();
@@ -1359,7 +1407,8 @@ fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
     };
 
     let nk = derive_pool_nullifier_key(&prf, &pool_id);
-    let leaf = pool_id_leaf(&qx, &qy, &nk);
+    let pq_key_id = [0x7Bu8; 32];
+    let leaf = pool_id_leaf(&qx, &qy, &pq_key_id, &nk);
     let sibs = vec![[0x11u8; 32], [0x22u8; 32]];
     let dirs = vec![false, true];
     let pool_root = pool_merkle_root(&leaf, &sibs, &dirs);
@@ -1383,6 +1432,7 @@ fn wasm_pool_delegation_bundle_verify_enforces_pinned_depth_pool_id_and_base() {
         pool_id,
         pool_root,
         ticket_nonce,
+        pq_key_id,
         &assertion,
         &pw,
         [0x88; 32],

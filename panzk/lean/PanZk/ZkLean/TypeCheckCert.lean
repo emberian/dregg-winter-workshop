@@ -370,7 +370,110 @@ def defeqC (env : Env) : Nat → LCtx → Expr → Expr → Option ConvCert
       pure (close (.congLam x c₁ c₂))
     | _, _ => none
 
-def infer (env : Env) (lps : List Nat) : Nat → LCtx → Expr → Option TyCert
+/-- One head step that is not an unfolding: `β` or `ζ` of a head `let`. -/
+def stepCoreC : Expr → Option (ConvCert × Expr)
+  | .app f a =>
+    match f with
+    | .lam ty b => some (.beta ty b a, Expr.inst1 b a)
+    | _ => (stepCoreC f).map (fun p => (.congApp p.1 (.refl a), .app p.2 a))
+  | .letE ty v b => some (.zetaLet ty v b, Expr.inst1 b v)
+  | _ => none
+
+/-- Head normal form without unfolding definitions or `let`-bound variables: `β`, `ζ` of a head
+`let`, and `ι` of a recursor whose major premise is a constructor application. -/
+def whnfCoreC (env : Env) : Nat → Expr → ConvCert × Expr
+  | 0, e => (.refl e, e)
+  | n + 1, e =>
+    match stepCoreC e with
+    | some (c, e') => let r := whnfCoreC env n e'; (.trans c r.1, r.2)
+    | none =>
+      match iotaC env e with
+      | some (c, e') => let r := whnfCoreC env n e'; (.trans c r.1, r.2)
+      | none => (.refl e, e)
+
+/-- The head of an application spine can be unfolded (a definition, or a `let`-bound variable);
+its rank orders unfoldings: `let`-bound variables first, then later constants. -/
+def unfoldRank (env : Env) (Γ : LCtx) (e : Expr) : Option Nat :=
+  match (Expr.getAppFnArgs e).1 with
+  | .const c _ => (env.defnVal? c).map (fun _ => c)
+  | .fvar x =>
+    match Γ.find? x with
+    | some (.ldecl _ _ _) => some (2 ^ 32 + x)
+    | _ => none
+  | _ => none
+
+/-- `f a₁ … aₙ ≡ f b₁ … bₙ` from the arguments' certificates. -/
+def congSpine (f : Expr) : List ConvCert → ConvCert :=
+  List.foldl (fun acc c => .congApp acc c) (.refl f)
+
+/-- Conversion by lazy unfolding: reduce both sides without unfolding, compare, try congruence of
+two spines with the same head, and only then unfold the head of higher rank (both, when the ranks
+are equal). Untrusted, like everything in `Prover`: incomplete where `defeqC` is complete
+(`inferL` falls back to `defeqC`), and cheaper when two sides meet before they are unfolded. -/
+def lazyDefeqC (env : Env) : Nat → LCtx → Expr → Expr → Option ConvCert
+  | 0, _, a, b => if a = b then some (.refl a) else none
+  | n + 1, Γ, a, b =>
+    if a = b then some (.refl a) else
+    let (ca, a') := whnfCoreC env n a
+    let (cb, b') := whnfCoreC env n b
+    let close (c : ConvCert) : ConvCert := .trans ca (.trans c (.symm cb))
+    if a' = b' then some (close (.refl a')) else
+    let (fa, as) := Expr.getAppFnArgs a'
+    let (fb, bs) := Expr.getAppFnArgs b'
+    let cong : Option ConvCert :=
+      if fa = fb ∧ as.length = bs.length ∧ 0 < as.length then
+        (List.zip as bs).mapM (fun p => lazyDefeqC env n Γ p.1 p.2) |>.map (congSpine fa)
+      else none
+    match cong with
+    | some c => some (close c)
+    | none =>
+      let unfold (e : Expr) : Option (ConvCert × Expr) := stepC env Γ e
+      match unfoldRank env Γ a', unfoldRank env Γ b' with
+      | some ra, some rb =>
+        if ra = rb then do
+          let (c₁, a'') ← unfold a'
+          let (c₂, b'') ← unfold b'
+          let c ← lazyDefeqC env n Γ a'' b''
+          pure (close (.trans c₁ (.trans c (.symm c₂))))
+        else if rb < ra then do
+          let (c₁, a'') ← unfold a'
+          let c ← lazyDefeqC env n Γ a'' b'
+          pure (close (.trans c₁ c))
+        else do
+          let (c₂, b'') ← unfold b'
+          let c ← lazyDefeqC env n Γ a' b''
+          pure (close (.trans c (.symm c₂)))
+      | some _, none => do
+        let (c₁, a'') ← unfold a'
+        let c ← lazyDefeqC env n Γ a'' b'
+        pure (close (.trans c₁ c))
+      | none, some _ => do
+        let (c₂, b'') ← unfold b'
+        let c ← lazyDefeqC env n Γ a' b''
+        pure (close (.trans c (.symm c₂)))
+      | none, none =>
+        match a', b' with
+        | .sort u, .sort v => if Level.equiv u v then some (close (.sortEq u v)) else none
+        | .const c us, .const d vs =>
+          if c = d ∧ Level.equivList us vs then some (close (.constLevels c us vs)) else none
+        | .forallE A B, .forallE A' B' => do
+          let x := freshId Γ
+          let c₁ ← lazyDefeqC env n Γ A A'
+          let c₂ ← lazyDefeqC env n (.cdecl x A :: Γ) (Expr.inst1 B (.fvar x)) (Expr.inst1 B' (.fvar x))
+          pure (close (.congForall x c₁ c₂))
+        | .lam A B, .lam A' B' => do
+          let x := freshId Γ
+          let c₁ ← lazyDefeqC env n Γ A A'
+          let c₂ ← lazyDefeqC env n (.cdecl x A :: Γ) (Expr.inst1 B (.fvar x)) (Expr.inst1 B' (.fvar x))
+          pure (close (.congLam x c₁ c₂))
+        | _, _ => none
+
+/-- A conversion certificate: `lazyDefeqC` first when `lazy`, then `defeqC`. -/
+def convC (env : Env) (lazy : Bool) (n : Nat) (Γ : LCtx) (a b : Expr) : Option ConvCert :=
+  if lazy then (lazyDefeqC env n Γ a b).orElse (fun _ => defeqC env n Γ a b) else defeqC env n Γ a b
+
+/-- A typing certificate, with conversions by `convC env lazy`. -/
+def inferL (env : Env) (lps : List Nat) (lazy : Bool) : Nat → LCtx → Expr → Option TyCert
   | 0, _, _ => none
   | n + 1, Γ, e =>
     let T : TCtx := ⟨env, lps⟩
@@ -381,48 +484,50 @@ def infer (env : Env) (lps : List Nat) : Nat → LCtx → Expr → Option TyCert
     | .lit (.natVal k) => some (.lit k)
     | .bvar _ => none
     | .app f a => do
-      let cf ← infer env lps n Γ f
+      let cf ← inferL env lps lazy n Γ f
       let (_, F) ← checkTy T Γ cf
       let (cpi, F') := whnfC env Γ n F
       match F' with
       | .forallE A _ =>
-        let ca ← infer env lps n Γ a
+        let ca ← inferL env lps lazy n Γ a
         let (_, A') ← checkTy T Γ ca
-        let cdom ← defeqC env n Γ A' A
+        let cdom ← convC env lazy n Γ A' A
         pure (.app cf cpi ca cdom)
       | _ => none
     | .lam A b => do
       let x := freshId Γ
-      let cA ← infer env lps n Γ A
+      let cA ← inferL env lps lazy n Γ A
       let (_, S) ← checkTy T Γ cA
       let (cs, _) := whnfC env Γ n S
-      let cb ← infer env lps n (.cdecl x A :: Γ) (Expr.inst1 b (.fvar x))
+      let cb ← inferL env lps lazy n (.cdecl x A :: Γ) (Expr.inst1 b (.fvar x))
       pure (.lam x cA cs cb)
     | .forallE A B => do
       let x := freshId Γ
-      let cA ← infer env lps n Γ A
+      let cA ← inferL env lps lazy n Γ A
       let (_, S) ← checkTy T Γ cA
       let (cs, _) := whnfC env Γ n S
       let Γ' := .cdecl x A :: Γ
-      let cB ← infer env lps n Γ' (Expr.inst1 B (.fvar x))
+      let cB ← inferL env lps lazy n Γ' (Expr.inst1 B (.fvar x))
       let (_, S₂) ← checkTy T Γ' cB
       let (cs₂, _) := whnfC env Γ' n S₂
       pure (.forallE x cA cs cB cs₂)
     | .letE A v b => do
       let x := freshId Γ
-      let cA ← infer env lps n Γ A
+      let cA ← inferL env lps lazy n Γ A
       let (_, S) ← checkTy T Γ cA
       let (cs, _) := whnfC env Γ n S
-      let cv ← infer env lps n Γ v
+      let cv ← inferL env lps lazy n Γ v
       let (_, V) ← checkTy T Γ cv
-      let cvA ← defeqC env n Γ V A
-      let cb ← infer env lps n (.ldecl x A v :: Γ) (Expr.inst1 b (.fvar x))
+      let cvA ← convC env lazy n Γ V A
+      let cb ← inferL env lps lazy n (.ldecl x A v :: Γ) (Expr.inst1 b (.fvar x))
       pure (.letE x cA cs cv cvA cb)
     | .proj s i e => do
-      let ce ← infer env lps n Γ e
+      let ce ← inferL env lps lazy n Γ e
       let (_, E) ← checkTy T Γ ce
       let (cs, _) := whnfC env Γ n E
       pure (.proj s i ce cs)
+
+def infer (env : Env) (lps : List Nat) : Nat → LCtx → Expr → Option TyCert := inferL env lps false
 
 /-- A sort certificate for `e` in `Γ`. -/
 def sortC (env : Env) (lps : List Nat) (fuel : Nat) (Γ : LCtx) (e : Expr) :

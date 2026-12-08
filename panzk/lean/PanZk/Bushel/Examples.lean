@@ -97,7 +97,7 @@ def revConfluent : ConfluentClass revStep where
       idem := fun s a _ => revJoin_idem s a.2.limb a.2.mask }
 
 /-- A revocation reads no era. -/
-def revEra : EraClass revStep := ⟨fun _ => false, fun _ _ _ _ _ _ _ _ => rfl⟩
+def revEra : EraClass revStep := ⟨fun _ => false, fun _ _ _ _ _ _ _ => rfl⟩
 
 bushel RevocationSetBushel where
   State := RevState
@@ -305,7 +305,8 @@ inductive TabOp where
 inductive TabRefusal where
   /-- The caller does not hold the authority the operation needs. -/
   | unauthorizedCaller
-  /-- The tick is above the escrowed budget or above the cap of the caller's allowance. -/
+  /-- The tick is above the escrowed budget, or the units it draws are not all in the slice of
+  the caller's allowance. -/
   | budgetExceeded
   /-- The verified era has not reached `expiry + grace`. -/
   | graceNotElapsed
@@ -324,7 +325,8 @@ def tabBit : TabOp → Nat
 
 /-- Whether the context carries the authority the operation needs. `settle` is the payee's own
 call, on an allowance rooted at the payer. `roll` and `expire` are done for the payer: by the
-payer, or by the holder of a grant rooted at the payer that permits the operation. -/
+payer, or by the holder of a grant rooted at the payer that permits the operation. The grant
+counts only on an escrow its scope covers (`AuthCtx.actsFor`). -/
 def tabAuthorized (c : AuthCtx) (s : TabState) : TabOp → Prop
   | .settle _ => c.caller = s.payee ∧ c.actsFor 0 = s.payer
   | .roll _ => c.actsFor 1 = s.payer
@@ -338,7 +340,8 @@ def tabStep (c : AuthCtx) (s : TabState) : TabOp → StepOutcome TabRefusal (Tab
     if c.caller = s.payee ∧ c.actsFor 0 = s.payer then
       if s.closed = 0#64 then
         if s.settled.toNat < tick.toNat then
-          if tick.toNat ≤ s.budget.toNat ∧ tick.toNat ≤ c.grant.budget.toNat then
+          if tick.toNat ≤ s.budget.toNat ∧ c.grant.offset.toNat ≤ s.settled.toNat ∧
+              tick.toNat ≤ c.sliceEnd.toNat then
             .accepted ({ s with settled := tick }, [⟨s.asset, 0#64 - (tick - s.settled)⟩])
           else .refused .budgetExceeded
         else .refused .staleTick
@@ -386,8 +389,8 @@ theorem tabStep_settle_accepted {c : AuthCtx} {s s' : TabState} {tick : BitVec 6
     (h : tabStep c s (.settle tick) = .accepted (s', ds)) :
     c.caller = s.payee ∧ c.actsFor 0 = s.payer ∧ s.closed = 0#64 ∧
       s.settled.toNat < tick.toNat ∧ tick.toNat ≤ s.budget.toNat ∧
-      tick.toNat ≤ c.grant.budget.toNat ∧ s' = { s with settled := tick } ∧
-      ds = [⟨s.asset, 0#64 - (tick - s.settled)⟩] := by
+      c.grant.offset.toNat ≤ s.settled.toNat ∧ tick.toNat ≤ c.sliceEnd.toNat ∧
+      s' = { s with settled := tick } ∧ ds = [⟨s.asset, 0#64 - (tick - s.settled)⟩] := by
   simp only [tabStep] at h
   split at h
   · rename_i ha
@@ -398,7 +401,7 @@ theorem tabStep_settle_accepted {c : AuthCtx} {s s' : TabState} {tick : BitVec 6
         split at h
         · rename_i hb
           obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
-          exact ⟨ha.1, ha.2, hc, ht, hb.1, hb.2, e1.symm, e2.symm⟩
+          exact ⟨ha.1, ha.2, hc, ht, hb.1, hb.2.1, hb.2.2, e1.symm, e2.symm⟩
         · cases h
       · cases h
     · cases h
@@ -454,7 +457,7 @@ theorem tabInv_step (c : AuthCtx) (p : TabParams) (s : TabState) (o : TabOp) (s'
   obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hi
   cases o with
   | settle tick =>
-    obtain ⟨_, _, _, _, hb, _, rfl, _⟩ := tabStep_settle_accepted h
+    obtain ⟨_, _, _, _, hb, _, _, rfl, _⟩ := tabStep_settle_accepted h
     exact ⟨h1, h2, h3, h4, h5, h6, hb⟩
   | roll e =>
     obtain ⟨_, _, he, rfl, _⟩ := tabStep_roll_accepted h
@@ -475,10 +478,11 @@ def tabReadsEra : TabOp → Bool
 def tabEra : EraClass tabStepP where
   readsEra := tabReadsEra
   indep := by
-    intro c c' p s o h hc hg
+    intro c c' p s o h hs
+    have ha := fun bit => hs.actsFor bit
     cases o with
-    | settle tick => simp only [tabStepP, tabStep, AuthCtx.actsFor, hc, hg] <;> rfl
-    | roll e => simp only [tabStepP, tabStep, AuthCtx.actsFor, hc, hg] <;> rfl
+    | settle tick => simp only [tabStepP, tabStep, ha, hs.1, hs.2.1, hs.sliceEnd]
+    | roll e => simp only [tabStepP, tabStep, ha]
     | expire => exact absurd h (by decide)
 
 bushel TabEscrowBushel where
@@ -537,14 +541,115 @@ theorem tab_expire_sound_under_stale_era (c : AuthCtx) (p : TabParams) (s : TabS
   Nat.le_trans (tab_no_early_expiry c p s r hi h) hle
 
 /-- While the tab is open, the payee holding an allowance from the payer can settle any tick
-above the amount settled and within the budget and the allowance's cap. -/
+above the amount settled and within the budget, when the units it draws are in the allowance's
+slice. -/
 theorem tab_payee_can_settle (c : AuthCtx) (s : TabState) (tick : BitVec 64)
     (hp : c.caller = s.payee) (ha : c.actsFor 0 = s.payer) (hc : s.closed = 0#64)
     (ht : s.settled.toNat < tick.toNat) (hb : tick.toNat ≤ s.budget.toNat)
-    (hg : tick.toNat ≤ c.grant.budget.toNat) :
+    (hlo : c.grant.offset.toNat ≤ s.settled.toNat) (hhi : tick.toNat ≤ c.sliceEnd.toNat) :
     tabStep c s (.settle tick) =
       .accepted ({ s with settled := tick }, [⟨s.asset, 0#64 - (tick - s.settled)⟩]) := by
-  simp only [tabStep, hp, ha, hc, ht, hb, hg, and_self, eq_self, ↓reduceIte]
+  simp only [tabStep, hp, ha, hc, ht, hb, hlo, hhi, and_self, eq_self, ↓reduceIte]
+
+/-- **A settlement draws units of the caller's slice and no others.** The units an accepted
+`settle` pays out, `settled .. tick - 1`, all lie in `[offset, offset + cap)` of the caller's
+grant, so it pays out at most the slice's length. -/
+theorem tab_settle_within_slice (c : AuthCtx) (s s' : TabState) (tick : BitVec 64)
+    (ds : DeltaVec) (h : tabStep c s (.settle tick) = .accepted (s', ds)) :
+    c.grant.sliceLo ≤ s.settled.toNat ∧ tick.toNat ≤ c.grant.sliceHi ∧
+      tick.toNat - s.settled.toNat ≤ c.grant.cap.toNat := by
+  obtain ⟨_, _, _, _, _, hlo, hhi, _, _⟩ := tabStep_settle_accepted h
+  rw [c.sliceEnd_toNat] at hhi
+  have hlen := c.grant.sliceHi_sub_sliceLo
+  have hlo' : c.grant.sliceLo ≤ s.settled.toNat := hlo
+  exact ⟨hlo', hhi, by omega⟩
+
+/-- **Two allowances with disjoint slices never pay out the same unit.** If a settlement under
+one grant is accepted in some state and a settlement under the other in some state, the unit
+ranges they draw do not meet. -/
+theorem tab_disjoint_slices_disjoint_units (c₁ c₂ : AuthCtx) (s₁ s₁' s₂ s₂' : TabState)
+    (t₁ t₂ : BitVec 64) (d₁ d₂ : DeltaVec) (hdis : SliceDisjoint c₁.grant c₂.grant)
+    (h₁ : tabStep c₁ s₁ (.settle t₁) = .accepted (s₁', d₁))
+    (h₂ : tabStep c₂ s₂ (.settle t₂) = .accepted (s₂', d₂)) :
+    t₁.toNat ≤ s₂.settled.toNat ∨ t₂.toNat ≤ s₁.settled.toNat := by
+  obtain ⟨a1, a2, _⟩ := tab_settle_within_slice c₁ s₁ s₁' t₁ d₁ h₁
+  obtain ⟨b1, b2, _⟩ := tab_settle_within_slice c₂ s₂ s₂' t₂ d₂ h₂
+  unfold SliceDisjoint at hdis
+  omega
+
+/-- **An allowance on one escrow is no allowance on another.** A caller who is not the payer and
+whose grant is scoped to another object is refused every operation: the grant's root, mask and
+slice do not matter. -/
+theorem tooth_tab_grant_cannot_touch_sibling (c : AuthCtx) (s : TabState) (o : TabOp)
+    (b : BushelId) (i : InstanceId) (hs : c.grant.scope = .object b i)
+    (ht : c.target ≠ ⟨b, i⟩) (hc : c.caller ≠ s.payer) :
+    tabStep c s o = .refused .unauthorizedCaller := by
+  have hout : ∀ bit, c.actsFor bit = c.caller := fun bit =>
+    c.actsForOn_out_of_scope c.target bit (by
+      rw [hs]
+      cases hcov : (GrantScope.object b i).covers c.target with
+      | false => rfl
+      | true => exact absurd ((GrantScope.object_covers_iff b i c.target).mp hcov) ht)
+  refine tab_unauthorized_caller_refused c s o fun ha => ?_
+  cases o <;> simp only [tabAuthorized, hout] at ha
+  · exact hc ha.2
+  · exact hc ha
+  · exact hc ha
+
+/-- **Self-bound sibling refusal (no trusted `c.target` hypothesis).** Dispatching any call
+to sibling escrow `⟨b, j⟩` (`j ≠ i`) under a grant scoped to `⟨b, i⟩` fails unconditionally,
+whether `c.target` truthfully names `⟨b, j⟩` or was spoofed to `⟨b, i⟩`. -/
+theorem tooth_tab_grant_cannot_touch_sibling_selfBound (c : AuthCtx) (p : TabParams) (s : TabState)
+    (o : TabOp) (b : BushelId) (i j : InstanceId) (hs : c.grant.scope = .object b i)
+    (hne : j ≠ i) (hc : c.caller ≠ s.payer) :
+    TabEscrowBushel.stepOn ⟨b, j⟩ c p s o = none := by
+  by_cases ht : c.target = ⟨b, j⟩
+  · rw [TabEscrowBushel.stepOn_eq_step?_of_eq ⟨b, j⟩ c p s o ht]
+    have hneT : c.target ≠ ⟨b, i⟩ := by
+      rw [ht]
+      intro hEq
+      exact hne (Target.mk.inj hEq).2
+    show (tabStep c s o).toOption = none
+    rw [tooth_tab_grant_cannot_touch_sibling c s o b i hs hneT hc]
+    rfl
+  · exact TabEscrowBushel.stepOn_refuses_spoofed_target ⟨b, j⟩ c p s o ht
+
+/-- **An allowance waiting on a third party settles nothing until the third party speaks.** A
+caller who is not the payer, whose grant has a caveat no presented discharge answers on the
+target, is refused every operation. -/
+theorem tab_unmet_caveat_refused (c : AuthCtx) (s : TabState) (o : TabOp)
+    (cav : ThirdPartyCaveat) (hcav : cav ∈ c.grant.caveats)
+    (hn : ∀ d ∈ c.discharges, d.discharges cav c.caller c.target c.callDigest = false)
+    (hc : c.caller ≠ s.payer) :
+    tabStep c s o = .refused .unauthorizedCaller := by
+  have hout : ∀ bit, c.actsFor bit = c.caller := fun bit =>
+    c.unmet_third_party_caveat_refused c.target bit cav hcav hn
+  refine tab_unauthorized_caller_refused c s o fun ha => ?_
+  cases o <;> simp only [tabAuthorized, hout] at ha
+  · exact hc ha.2
+  · exact hc ha
+  · exact hc ha
+
+/-- **A discharge scoped to one escrow cannot authorize a sibling escrow.** Even under a
+bushel-wide grant waiting on a third-party caveat, discharges scoped to `⟨b, i⟩` are refused on
+sibling `⟨b, j⟩` (`j ≠ i`), with no trusted `c.target` hypothesis. -/
+theorem tooth_tab_cross_target_discharge_refused (c : AuthCtx) (p : TabParams) (s : TabState)
+    (o : TabOp) (b : BushelId) (i j : InstanceId) (cav : ThirdPartyCaveat)
+    (hcav : cav ∈ c.grant.caveats)
+    (hscope : ∀ d ∈ c.discharges, d.targetScope = .object b i)
+    (hne : j ≠ i) (hc : c.caller ≠ s.payer) :
+    TabEscrowBushel.stepOn ⟨b, j⟩ c p s o = none := by
+  by_cases ht : c.target = ⟨b, j⟩
+  · rw [TabEscrowBushel.stepOn_eq_step?_of_eq ⟨b, j⟩ c p s o ht]
+    show (tabStep c s o).toOption = none
+    have href : tabStep c s o = .refused .unauthorizedCaller := by
+      refine tab_unmet_caveat_refused c s o cav hcav (fun d hd => ?_) hc
+      refine AuthCtx.discharge_out_of_scope d cav c.caller c.target c.callDigest ?_
+      rw [hscope d hd, ht]
+      simp [GrantScope.covers, hne]
+    rw [href]
+    rfl
+  · exact TabEscrowBushel.stepOn_refuses_spoofed_target ⟨b, j⟩ c p s o ht
 
 /-- A settlement moves exactly the difference between the tick and the amount already settled
 out of the escrow, as a signed integer. -/
@@ -553,7 +658,7 @@ theorem tab_settle_pays_exactly (c : AuthCtx) (p : TabParams) (s s' : TabState)
     (h : tabStep c s (.settle tick) = .accepted (s', ds)) :
     DeltaVec.net ds p.asset = -((tick.toNat - s.settled.toNat : Nat) : Int) := by
   obtain ⟨h1, h2, _, _, _, _, _⟩ := hi
-  obtain ⟨_, _, _, ht, hb, _, _, rfl⟩ := tabStep_settle_accepted h
+  obtain ⟨_, _, _, ht, hb, _, _, _, rfl⟩ := tabStep_settle_accepted h
   have hlt : (tick - s.settled).toNat < 2 ^ 63 := by
     have hbl := p.budget_lt
     rw [h2] at hb
@@ -1022,12 +1127,14 @@ theorem lpCert : OpCert lpSrc lpBody where
       | buy seg qty => exact lp_refines_buy c p base quote price r q seg qty t0 t1 clock hfuel
       | sell seg qty => exact lp_refines_sell c p base quote price r q seg qty t0 t1 clock hfuel
 
-/-! ## 4. Laws of the bushels, exported to OpenTheory
+/-! ## 4. Laws of the bushels
 
-The idempotence and commutation of `revoke` are word equations. They are stated as `EqLaw`s,
-their validity is derived from the bushel's own lemmas, and `emitEqArticle` turns each into an
-OpenTheory article that the in-tree kernel accepts (`#guard`). `emitEqArticle_checks_sound` then
-says the exported theorem holds in every model reading the word signature as `BitVec 64`. -/
+The idempotence and commutation of `revoke` are word equations. They are stated as `EqLaw`s and
+their validity is derived from the bushel's own lemmas, so each holds in every model that reads
+the word signature as `BitVec 64` (`revokeIdemLaw_holds`, `revokeCommLaw_holds`). They are facts
+about `word_or` and not theorems of HOL under no assumption: an OpenTheory article can only
+assume them, and the strict importer refuses such an article (`#guard`). The laws of the bushels
+that need no assumption are derived by primitive rules in `PanZk.Bushel.HolDerivExport`. -/
 
 open PanZk.Bushel.HolExport in
 /-- `(x0 ||| x1) ||| x1 = x0 ||| x1`: revoking the same mask twice. -/
@@ -1053,25 +1160,26 @@ theorem revokeCommLaw_valid : revokeCommLaw.Valid := by
   show (env 0 ||| env 1) ||| env 2 = (env 0 ||| env 2) ||| env 1
   simpa [revJoin] using h
 
-#guard HolExport.acceptsExactly revokeIdemLaw
-#guard HolExport.acceptsExactly revokeCommLaw
+#guard HolExport.strictRefuses revokeIdemLaw
+#guard HolExport.strictRefuses revokeCommLaw
 
-/-- The exported idempotence theorem of `revoke` is true in every model that reads the word
-signature as `BitVec 64`, by the OpenTheory kernel's soundness theorem. -/
-theorem revokeIdemLaw_export_sound {r : PanZk.OpenTheory.Report}
-    (hCheck : PanZk.OpenTheory.checkText (HolExport.emitEqArticle revokeIdemLaw) = .ok r)
-    {th : PanZk.OpenTheory.Thm} (hth : th ∈ r.exports)
-    (hExact : HolExport.exportsLaw revokeIdemLaw th = true)
-    (M : PanZk.HolMeta.Model) (R : HolExport.Word64Rep M) :
+/-- Idempotence of `revoke` is true in every model that reads the word signature as
+`BitVec 64`, by its Lean proof; no article and no assumption is involved. -/
+theorem revokeIdemLaw_holds (M : PanZk.HolMeta.Model) (R : HolExport.Word64Rep M) :
     PanZk.HolMeta.Holds M (HolExport.lawTm revokeIdemLaw).tm :=
-  (HolExport.emitEqArticle_checks_holds revokeIdemLaw revokeIdemLaw_valid hCheck hth hExact M R).1
+  (HolExport.holds_lawTm_iff R revokeIdemLaw).mpr (revokeIdemLaw_valid R.env)
+
+/-- Commutation of two `revoke`s, likewise. -/
+theorem revokeCommLaw_holds (M : PanZk.HolMeta.Model) (R : HolExport.Word64Rep M) :
+    PanZk.HolMeta.Holds M (HolExport.lawTm revokeCommLaw).tm :=
+  (HolExport.holds_lawTm_iff R revokeCommLaw).mpr (revokeCommLaw_valid R.env)
 
 /-! ## 5. A two-leg trade as a joint
 
 A public buy from the position and a private trader leg with the opposite deltas. The position
 has no bonded cohort, so both legs need an anchor (`demo_trade_anchored`). -/
 
-def zeroDigest : Digest50 := ⟨List.replicate 50 0, rfl⟩
+def zeroDigest : Digest50 := Dsig.Digest50.zero
 
 /-- Base asset `7`, quote asset `9`; segment prices `5` and `8`, reserves `10` and `4`. -/
 def demoLp : LpParams where
@@ -1084,7 +1192,7 @@ def demoLp : LpParams where
   notional_lt := by decide
 
 /-- The trader of the demonstration, calling on its own authority. -/
-def demoTrader : AuthCtx := AuthCtx.self 1#64 0#64
+def demoTrader : AuthCtx := AuthCtx.self 1#64 ⟨8#64, 0#64⟩ 0#64
 
 /-- The position sells `3` base from segment `0` for `15` quote. -/
 def demoLpLeg : Leg :=

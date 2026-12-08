@@ -18,9 +18,9 @@
 
 use dsig_binfield::{BinTarget, BinZkProfile};
 use panzk_zkvm::sem_vm::{
-    ArenaShape, CondSClkEnvelope, EnvelopeBucket, HashSpongeKind, RegionBuilder,
+    ArenaShape, CondSClkEnvelope, EnvelopeBucket, HashSpongeKind,
     SEM_AKITA_PROOF_MAGIC, SEM_BINPCS_PROOF_MAGIC,
-    SemOpeningMode, SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram, StateRootMode,
+    SemOpeningMode, SemOutcome, SemVmAkitaProof, SemVmBinPcsProof, SemVmProgram,
 };
 
 // ================================================================================================
@@ -44,67 +44,7 @@ use panzk_zkvm::sem_vm::{
 /// * `R_1` (`leaf_transform`, cost = 1): `x -> (x.wrapping_mul(3)) ^ (x >> 2)` using `add64` + shift.
 /// * `R_2` (`bonus_untaken`, cost = 1): only taken if `tag == 2`.
 fn build_recursive_tree_program() -> SemVmProgram {
-    // R_0: eval_tree(arg0 = node_ptr, arg1 = unused)
-    let mut r0 = RegionBuilder::new(0, "eval_tree", 2);
-    let one = r0.const_u64(1);
-    let two = r0.const_u64(2);
-    let seven = r0.const_u64(7);
-    let r0_id = r0.const_u64(0);
-    let r1_id = r0.const_u64(1);
-    let r2_id = r0.const_u64(2);
-    let zero = r0.const_u64(0);
-
-    let (tag, payload) = r0.cons_read(one, r0.arg0());
-    let is_leaf_bit = r0.is_zero_bit(tag);
-    let is_branch_bit = r0.eq_u64_bit(tag, one);
-    let is_bonus_bit = r0.eq_u64_bit(tag, two);
-
-    // Leaf arm: call R_1(payload, 0)
-    let (leaf_ret, _) = r0.call(is_leaf_bit, r1_id, payload, zero);
-
-    // Branch arm: read `(left_ptr, right_ptr)`, recurse on both, fold & allocate summary cons cell!
-    let (left_ptr, right_ptr) = r0.cons_read(is_branch_bit, payload);
-    let (left_val, _) = r0.call(is_branch_bit, r0_id, left_ptr, zero);
-    let (right_val, _) = r0.call(is_branch_bit, r0_id, right_ptr, zero);
-    let _memo_ptr = r0.cons_alloc(is_branch_bit, left_val, right_val);
-    let sum_lr = r0.add64(left_val, right_val);
-    let and_lr = r0.and(left_val, right_val);
-    let shl_and = r0.shl(and_lr, 1);
-    let mixed = r0.xor(sum_lr, shl_and);
-    let branch_ret = r0.add64(mixed, seven);
-
-    // Bonus arm (untaken when tree only has tags 0/1!): call R_2(payload, 0)
-    let (bonus_ret, _) = r0.call(is_bonus_bit, r2_id, payload, zero);
-
-    let is_leaf_mask = r0.bit0_to_mask(is_leaf_bit);
-    let is_branch_mask = r0.bit0_to_mask(is_branch_bit);
-    let res_lb = r0.mux(is_branch_mask, branch_ret, bonus_ret);
-    let res = r0.mux(is_leaf_mask, leaf_ret, res_lb);
-    let reg0 = r0.finish(res).unwrap();
-
-    // R_1: leaf_transform(arg0 = x) -> (x + x + x) ^ (x >> 2)
-    let mut r1 = RegionBuilder::new(1, "leaf_transform", 1);
-    let x = r1.arg0();
-    let x2 = r1.add64(x, x);
-    let x3 = r1.add64(x2, x);
-    let x_shr2 = r1.shr(x, 2);
-    let out1 = r1.xor(x3, x_shr2);
-    let reg1 = r1.finish(out1).unwrap();
-
-    // R_2: bonus_untaken(arg0 = x) -> rotr64(x, 13) ^ 0xBEEF
-    let mut r2 = RegionBuilder::new(2, "bonus_untaken", 1);
-    let rx = r2.rotr64(r2.arg0(), 13);
-    let k = r2.const_u64(0xBEEF);
-    let out2 = r2.xor(rx, k);
-    let reg2 = r2.finish(out2).unwrap();
-
-    SemVmProgram::new(
-        "nanobend_adt_tree",
-        vec![reg0, reg1, reg2],
-        HashSpongeKind::Keccak256,
-        StateRootMode::RetWord,
-    )
-    .unwrap()
+    SemVmProgram::embedded_recursive_tree().unwrap()
 }
 
 /// Populate a binary cons tree in an initial write-once arena, returning `(root_ptr, expected_fold)`.
@@ -150,40 +90,7 @@ fn build_sample_tree(arena: &mut Vec<u64>, depth: usize, seed: u64) -> (u64, u64
 ///   - `parent_ptr = hash_alloc(parent[0..4])` in the write-once `SelfShoutCo` arena!
 ///   - Tail-recurse `R_0(parent_ptr, next_path_ptr)` via `ChannelCo`!
 fn build_lazy_merkle_loop_program(hash_kind: HashSpongeKind) -> SemVmProgram {
-    let mut r0 = RegionBuilder::new(0, "merkle_while_step", 3);
-    let cur_ptr = r0.arg0();
-    let path_ptr = r0.arg1();
-    let self_id = r0.const_u64(0);
-
-    let cont_bit = r0.ne_zero_bit(path_ptr);
-    let cont_mask = r0.bit0_to_mask(cont_bit);
-
-    let (meta_ptr, next_path_ptr) = r0.cons_read(cont_bit, path_ptr);
-    let (is_right_bit, sib_ptr) = r0.cons_read(cont_bit, meta_ptr);
-    let is_right_mask = r0.bit0_to_mask(is_right_bit);
-
-    let cur_h = r0.hash_read(cont_bit, cur_ptr);
-    let sib_h = r0.hash_read(cont_bit, sib_ptr);
-
-    let mut block = [cur_h[0]; 8];
-    for j in 0..4 {
-        block[j] = r0.mux(is_right_mask, sib_h[j], cur_h[j]);
-        block[4 + j] = r0.mux(is_right_mask, cur_h[j], sib_h[j]);
-    }
-    let parent_h = r0.hash_64(cont_bit, block);
-    let parent_ptr = r0.hash_alloc(cont_bit, parent_h);
-
-    let (loop_ret_ptr, _) = r0.call(cont_bit, self_id, parent_ptr, next_path_ptr);
-    let out_ptr = r0.mux(cont_mask, loop_ret_ptr, cur_ptr);
-    let reg0 = r0.finish(out_ptr).unwrap();
-
-    SemVmProgram::new(
-        "lazy_merkle_dag_while",
-        vec![reg0],
-        hash_kind,
-        StateRootMode::ArenaHashPtr,
-    )
-    .unwrap()
+    SemVmProgram::embedded_lazy_merkle_loop(hash_kind).unwrap()
 }
 
 /// Populate a lazy Merkle path of arbitrary `depth` in the arena (alongside decoy unvisited nodes!),
@@ -233,51 +140,7 @@ fn build_merkle_path(
 /// * `R_2` (`contract_mul64`, cost = 3): `(acc, x) -> lo(acc * x) ^ hi(acc * x)` using `IntMulCo`!
 /// * `R_3` (`contract_unused`, cost = 2): never called in the test -> `n_3 == 0` (0 segment bits!).
 fn build_dynamic_dispatch_book() -> SemVmProgram {
-    // R_0: router(arg0 = acc, arg1 = call_list_ptr)
-    let mut r0 = RegionBuilder::new(0, "router", 1);
-    let acc = r0.arg0();
-    let list_ptr = r0.arg1();
-    let self_id = r0.const_u64(0);
-
-    let cont = r0.ne_zero_bit(list_ptr);
-    let cont_mask = r0.bit0_to_mask(cont);
-
-    let (cmd_ptr, next_list) = r0.cons_read(cont, list_ptr);
-    let (target_contract_id, cmd_arg) = r0.cons_read(cont, cmd_ptr);
-
-    // Dynamic dispatch to runtime `target_contract_id`!
-    let (new_acc, _) = r0.call(cont, target_contract_id, acc, cmd_arg);
-    let (final_acc, _) = r0.call(cont, self_id, new_acc, next_list);
-    let out = r0.mux(cont_mask, final_acc, acc);
-    let reg0 = r0.finish(out).unwrap();
-
-    // R_1: contract_add_rot
-    let mut r1 = RegionBuilder::new(1, "contract_add_rot", 2);
-    let sum = r1.add64(r1.arg0(), r1.arg1());
-    let rot = r1.rotr64(sum, 7);
-    let k = r1.const_u64(0x1337);
-    let out1 = r1.xor(rot, k);
-    let reg1 = r1.finish(out1).unwrap();
-
-    // R_2: contract_mul64 (uses exact 64x64->128 IntMulCo!)
-    let mut r2 = RegionBuilder::new(2, "contract_mul64", 3);
-    let (lo, hi) = r2.mul64(r2.arg0(), r2.arg1());
-    let out2 = r2.xor(lo, hi);
-    let reg2 = r2.finish(out2).unwrap();
-
-    // R_3: contract_unused (stays at n_3 == 0!)
-    let mut r3 = RegionBuilder::new(3, "contract_unused", 2);
-    let c = r3.const_u64(0xDEAD_BEEF);
-    let out3 = r3.xor(r3.arg0(), c);
-    let reg3 = r3.finish(out3).unwrap();
-
-    SemVmProgram::new(
-        "dynamic_contract_book",
-        vec![reg0, reg1, reg2, reg3],
-        HashSpongeKind::Keccak256,
-        StateRootMode::RetWord,
-    )
-    .unwrap()
+    SemVmProgram::embedded_dynamic_dispatch_book().unwrap()
 }
 
 // ================================================================================================
@@ -687,21 +550,8 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
 
 #[test]
 fn trap_outcome_triggers_atomic_state_revert_across_binpcs_and_akita() {
-    // Region R_0 traps when `arg0 == 0xBAD`, else returns `arg0 + 1`.
-    let mut r0 = RegionBuilder::new(0, "guarded_op", 2);
-    let bad_k = r0.const_u64(0xBAD);
-    let is_bad = r0.eq_u64_bit(r0.arg0(), bad_k);
-    r0.trap_if(is_bad);
-    let ret = r0.add64_const(r0.arg0(), 1);
-    let reg0 = r0.finish(ret).unwrap();
-
-    let prog = SemVmProgram::new(
-        "guarded_trap",
-        vec![reg0],
-        HashSpongeKind::Keccak256,
-        StateRootMode::RetWord,
-    )
-    .unwrap();
+    // Lean-authored region R_0 traps when `arg0 == 0xBAD`, else returns `arg0 + 1`.
+    let prog = SemVmProgram::embedded_guarded_trap().unwrap();
     let pre_root = [0xDEAD, 0xBEEF, 0xCAFE, 0xBABE];
 
     // Trapping run reverts `settled_root == pre_root` cleanly.
@@ -734,55 +584,11 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
     use dsig_slab::slab::Bits;
     use dsig_slab::{CoProver, CoVerifier, RaggedRegionSpec, RaggedSimdWordAndCo, SimdWordAndCo};
 
-    // Build a 6-region book with wildly skewed activation counts `[1, 4, 16, 64, 256, 0]`:
+    // Lean-authored 6-region book with wildly skewed activation counts `[1, 4, 16, 64, 256, 0]`:
     // * `R_0`..`R_3`: 4-way fan-out tiers (`lane_vars = 0, 2, 4, 6` => `1, 4, 16, 64` activations)
     // * `R_4`: hot inner mixing kernel (`lane_vars = 8` => `256` activations)
     // * `R_5`: untaken fallback (`0` activations => `None`, 0 segment bits)
-    let make_tier = |id: u64, name: &str, child_id: u64| {
-        let mut b = RegionBuilder::new(id, name, 1);
-        let one = b.const_u64(1);
-        let cid = b.const_u64(child_id);
-        let x = b.arg0();
-        let y = b.arg1();
-        let mut acc = b.const_u64(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(id + 1));
-        for arm in 0..4u64 {
-            let sub_x = b.add64_const(x, arm.wrapping_mul(0x1000_0003).wrapping_add(1));
-            let sub_y = b.rotr64(y, ((arm as u8) * 7 + 3) & 63);
-            let (child_ret, _) = b.call(one, cid, sub_x, sub_y);
-            let mixed = b.add64(acc, child_ret);
-            acc = b.rotr64(mixed, ((arm as u8) * 11 + 5) & 63);
-        }
-        b.finish(acc).unwrap()
-    };
-
-    let reg0 = make_tier(0, "tier0_entry", 1);
-    let reg1 = make_tier(1, "tier1_fanout", 2);
-    let reg2 = make_tier(2, "tier2_fanout", 3);
-    let reg3 = make_tier(3, "tier3_fanout", 4);
-
-    let mut r4 = RegionBuilder::new(4, "hot_inner_kernel", 1);
-    let mut s = r4.add64(r4.arg0(), r4.arg1());
-    for step in 0..6u8 {
-        let rot = r4.rotr64(s, step * 9 + 7);
-        let masked = r4.and(s, rot);
-        let shifted = r4.shl(masked, (step & 3) + 1);
-        let added = r4.add64_const(shifted, 0x517C_C1B7_2722_0A95u64.wrapping_mul(step as u64 + 1));
-        s = r4.xor(s, added);
-    }
-    let reg4 = r4.finish(s).unwrap();
-
-    let mut r5 = RegionBuilder::new(5, "untaken_fallback", 1);
-    let dead_c = r5.const_u64(0xDEAD_C0DE);
-    let out5 = r5.xor(r5.arg0(), dead_c);
-    let reg5 = r5.finish(out5).unwrap();
-
-    let prog = SemVmProgram::new(
-        "skewed_multi_region_book",
-        vec![reg0, reg1, reg2, reg3, reg4, reg5],
-        HashSpongeKind::Keccak256,
-        StateRootMode::RetWord,
-    )
-    .unwrap();
+    let prog = SemVmProgram::embedded_skewed_multi_region().unwrap();
 
     let pre_root = [0x1010, 0x2020, 0x3030, 0x4040];
     let exec = prog
@@ -935,56 +741,12 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
 
 #[test]
 fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
-    // Program with:
+    // Lean-authored program with:
     // * `R_0` (`dispatch`, cost 1): inspects `arg0 & 1`:
     //   - if `0`, calls `R_1` (`branch_even`) — `R_2` stays at `0` activations!
     //   - if `1`, calls `R_2` (`branch_odd`)  — `R_1` stays at `0` activations!
     //   Then calls `R_3` (`countdown_loop`) with `arg1` iterations (`1` vs `5` in the two traces!).
-    let mut r0 = RegionBuilder::new(0, "dispatch", 1);
-    let one = r0.const_u64(1);
-    let r1_id = r0.const_u64(1);
-    let r2_id = r0.const_u64(2);
-    let r3_id = r0.const_u64(3);
-    let is_odd = r0.and(r0.arg0(), one);
-    let is_even = r0.xor(is_odd, one);
-    let is_odd_mask = r0.bit0_to_mask(is_odd);
-    let (even_ret, _) = r0.call(is_even, r1_id, r0.arg0(), r0.arg1());
-    let (odd_ret, _) = r0.call(is_odd, r2_id, r0.arg0(), r0.arg1());
-    let br_ret = r0.mux(is_odd_mask, odd_ret, even_ret);
-    let (loop_ret, _) = r0.call(one, r3_id, br_ret, r0.arg1());
-    let reg0 = r0.finish(loop_ret).unwrap();
-
-    // `R_1` (`branch_even`): `arg0 + 0x1111`
-    let mut r1 = RegionBuilder::new(1, "branch_even", 1);
-    let out1 = r1.add64_const(r1.arg0(), 0x1111);
-    let reg1 = r1.finish(out1).unwrap();
-
-    // `R_2` (`branch_odd`): `(arg0 ^ 0x2222) + 7`
-    let mut r2 = RegionBuilder::new(2, "branch_odd", 1);
-    let k2 = r2.const_u64(0x2222);
-    let x2 = r2.xor(r2.arg0(), k2);
-    let out2 = r2.add64_const(x2, 7);
-    let reg2 = r2.finish(out2).unwrap();
-
-    // `R_3` (`countdown_loop`): loops `arg1` times (total activations = `arg1 + 1`), mixing `arg0`.
-    let mut r3 = RegionBuilder::new(3, "countdown_loop", 1);
-    let self_id = r3.const_u64(3);
-    let cont = r3.ne_zero_bit(r3.arg1());
-    let cont_mask = r3.bit0_to_mask(cont);
-    let next_n = r3.sub64_const(r3.arg1(), 1);
-    let rot_acc = r3.rotr64(r3.arg0(), 5);
-    let next_acc = r3.add64_const(rot_acc, 0x9E37);
-    let (rec_ret, _) = r3.call(cont, self_id, next_acc, next_n);
-    let out3 = r3.mux(cont_mask, rec_ret, r3.arg0());
-    let reg3 = r3.finish(out3).unwrap();
-
-    let prog = SemVmProgram::new(
-        "oblivious_branch_and_loop",
-        vec![reg0, reg1, reg2, reg3],
-        HashSpongeKind::TurboShake12,
-        StateRootMode::RetWord,
-    )
-    .unwrap();
+    let prog = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
 
     // Fixed public `CondSClk` envelope covering ALL 4 regions regardless of which branch or how many loop steps run!
     let envelope = CondSClkEnvelope::new(vec![0, 0, 0, 3], None, None);
@@ -1066,38 +828,11 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
 
 #[test]
 fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
-    // Program whose loop trip count is read from the private write-once arena at address `arg0`
-    // (secret witness!), runs `secret_iters` iterations of `R_1`, and returns a public invariant
-    // (`arg1 ^ 0xCAFE_BABE`) so two runs with DIFFERENT secret trip counts inside the same
-    // `EnvelopeBucket` produce BIT-IDENTICAL public statements AND identical proof silhouettes!
-    let mut r0 = RegionBuilder::new(0, "secret_loop_entry", 2);
-    let one = r0.const_u64(1);
-    let r1_id = r0.const_u64(1);
-    let secret_iters = r0.arena_read_word(one, r0.arg0());
-    let (_loop_acc, _) = r0.call(one, r1_id, r0.arg1(), secret_iters);
-    let tag = r0.const_u64(0xCAFE_BABE);
-    let pub_ret = r0.xor(r0.arg1(), tag);
-    let reg0 = r0.finish(pub_ret).unwrap();
-
-    // `R_1` (`secret_countdown`, cost 3 per activation): loops `arg1` times (total `arg1 + 1` calls).
-    let mut r1 = RegionBuilder::new(1, "secret_countdown", 3);
-    let self_id = r1.const_u64(1);
-    let cont = r1.ne_zero_bit(r1.arg1());
-    let cont_mask = r1.bit0_to_mask(cont);
-    let next_n = r1.sub64_const(r1.arg1(), 1);
-    let rot_acc = r1.rotr64(r1.arg0(), 13);
-    let next_acc = r1.add64_const(rot_acc, 0x9E37_79B9);
-    let (rec_ret, _) = r1.call(cont, self_id, next_acc, next_n);
-    let out1 = r1.mux(cont_mask, rec_ret, r1.arg0());
-    let reg1 = r1.finish(out1).unwrap();
-
-    let prog = SemVmProgram::new(
-        "secret_trip_count_oblivious",
-        vec![reg0, reg1],
-        HashSpongeKind::TurboShake12,
-        StateRootMode::RetWord,
-    )
-    .unwrap();
+    // Lean-authored program whose loop trip count is read from the private write-once arena at
+    // address `arg0` (secret witness!), runs `secret_iters` iterations of `R_1`, and returns a
+    // public invariant (`arg1 ^ 0xCAFE_BABE`) so two runs with DIFFERENT secret trip counts inside
+    // the same `EnvelopeBucket` produce BIT-IDENTICAL public statements AND identical silhouettes!
+    let prog = SemVmProgram::embedded_secret_trip_count_oblivious().unwrap();
 
     let fuel_limit = 100u64;
     let pre_root = [0x11, 0x22, 0x33, 0x44];

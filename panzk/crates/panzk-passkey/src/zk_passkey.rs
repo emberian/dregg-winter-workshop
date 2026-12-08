@@ -522,8 +522,8 @@ fn passkey_statement_bytes(stmt: &Statement) -> Vec<u8> {
 /// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript
 /// (anonymous Merkle-pool mode, binding `pool_id` and `depth`).
 fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u8> {
-    let mut out = Vec::with_capacity(320 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
-    out.extend_from_slice(b"panzk-passkey/pool-statement/v2");
+    let mut out = Vec::with_capacity(352 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
+    out.extend_from_slice(b"panzk-passkey/pool-statement/v3");
     out.extend_from_slice(&stmt.base.to_le_bytes());
     out.extend_from_slice(&(stmt.rp_id.len() as u64).to_le_bytes());
     out.extend_from_slice(&stmt.rp_id);
@@ -541,6 +541,7 @@ fn passkey_pool_statement_bytes(stmt: &Statement, pool: &PoolStatement) -> Vec<u
     out.extend_from_slice(&pool.ticket_nonce);
     out.extend_from_slice(&pool.chan_nym);
     out.extend_from_slice(&pool.nullifier);
+    out.extend_from_slice(&pool.pq_key_id);
     out
 }
 
@@ -810,6 +811,7 @@ impl ZkPasskeySystem {
             ticket_nonce: [0; 32],
             chan_nym: [0; 32],
             nullifier: [0; 32],
+            pq_key_id: [0; 32],
         };
         let (_, claims, _) = vole.instance_pool(stmt, &dummy)?;
         Self::from_vole_and_claims(vole, claims)

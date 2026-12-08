@@ -719,19 +719,6 @@ arbitrary `.sexp` Pancake programs.
   - `k = 8` (64 B, 11,010 gates): **0.021 ms/run** (Apple Silicon) / **0.042 ms/run** (x86-64 Linux)
   - `k = 16` (128 B, 14,594 gates): **0.027 ms/run** (Apple Silicon) / **0.039 ms/run** (x86-64 Linux)
   (release build; `crates/panzk-zkvm/tests/slice.rs::native_wire_generation_is_sub_millisecond`).
-* **`crates/panzk-prove/src/native_witness.rs`:** `NativeCircuit::from_descriptor` extracts the
-  compiled word-gate table directly from any `PiopDescriptor`'s preprocessed columns (`xi..zi`,
-  `ip`, `klo`, `khi`, `qadd..qconst`), and `NativeCircuit::execute` evaluates arbitrary runtime
-  64-bit input words `&[u64]` to produce the complete `Witness` and `PublicInputs` directly in
-  memory with zero Python, zero interpreted Lean, and zero `.wit` text:
-  - Verified bit-for-bit identical on every table, column, and row across all 8 checked-in
-    descriptor artifacts (`while`, `sum_to_n`, `mem_swap`, `max_shift`, `mul`, `pan_sum`,
-    `pan_break`, `pan_swap`), plus fresh arbitrary 64-bit runtime inputs and public-output
-    tampering rejection.
-  - Measured latency on `pan_sum` (256 gate rows + 44 × 65,536-row dense `Fp` range table ≈ 22 MiB):
-    circuit evaluation (`eval_outputs`) `< 0.01 ms`, full dense `Witness` materialization
-    **0.52–0.57 ms/witness** on idle Apple Silicon (unified memory / 48 MB SLC) and **2.9–5.9 ms/witness**
-    on idle x86-64 Linux DDR4 (`300×–3,000×` faster than the prior 1.8 s Python+Lean `.wit` pipeline).
 
 ### 6.2 Dual-target compilation: CakeML `Target A` (x86-64) ↔ `Target B` (succinct ZK)
 

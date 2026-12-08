@@ -567,7 +567,7 @@ const SLBC_VAULT_CAVEAT_FLOOR200: &[u8] =
 const SLBC_LCNF_MULTIBLOCK_XOR_EQ: &[u8] =
     include_bytes!("../descriptors/futamura_membrane_lcnf_multiblock_xor_eq.slbc");
 
-fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
+pub(crate) fn canonical_vault_caveat_spec() -> (Vec<Vec<u64>>, BushelMembraneSpec) {
     let tables = vec![vec![5, 10, 25, 50], vec![1, 2, 3, 5]];
     let masked_tier = MembraneExpr::bin_op(
         WordLcnfBinOp::And64,

@@ -33,7 +33,21 @@ proof; the default class is empty.
 * A public leg of a joint needs an anchor when its operation is not in the bushel's
   `ConfluentClass` and either the caller is outside the instance's bonded cohort or the operation
   reads the verified era (`PubLeg.needsAnchor`). Nothing in a leg is a caller-set flag. A private
-  leg always needs one. -/
+  leg needs one unless it is a leg of a bonded cohort that every member signed
+  (`LegBody.peer`, `CohortWitness.unanimous`).
+* **Off-spine sessions.** A run traced under `OrderingDomain.localPeer` touches no anchor
+  (`session_zero_spine_touches`), whatever its length. It folds into one `settlement` receipt
+  that consumes the commitment the session started from, creates the one it ended in and carries
+  exactly the deltas of the run (`settlement_run`, `settlement_chains`), so a session costs the
+  anchor one touch (`session_settles_in_one_touch`). A claim made from an earlier point of the
+  session is a prefix of the later chain (`stale_exit_is_prefix`).
+* **Exclusivity inside a cohort.** Two receipts that every member signed cannot fork while one
+  member signs at most one successor of each commitment (`one_honest_member_excludes_forks`); a
+  fork is signed twice by every member (`fork_convicts_every_member`). A quorum short of
+  unanimity gives neither (`partial_quorum_forks_without_culprit`).
+* **Membranes.** `BushelSpec.capture` is the step with the parameters and the state already
+  applied and the call left open; filling it gives the receipt of the one-call session
+  (`capture_fill_is_trace`) and shows the counterparty a commitment, not the state. -/
 
 namespace PanZk.Bushel
 
@@ -418,7 +432,7 @@ theorem trace_no_double_spend (H : Nat × B.State → Digest50) (dom : OrderingD
     (p : B.Params) (os : List B.Call)
     (n : Nat) (s s' : B.State) (rs : List Receipt) (h : B.trace H dom p n s os = some (rs, s'))
     (i j : Nat) (hij : i ≠ j) (ri rj : Receipt) (hi : rs[i]? = some ri) (hj : rs[j]? = some rj)
-    (heq : ri.nullifier = rj.nullifier) : Nonempty (HashCollisionWitness H) := by
+    (heq : ri.nullifier = rj.nullifier) : Nonempty (Dsig.Digest50.Collision H) := by
   obtain ⟨si, hsi⟩ := trace_nullifier H dom p os n s s' rs h i ri hi
   obtain ⟨sj, hsj⟩ := trace_nullifier H dom p os n s s' rs h j rj hj
   refine ⟨⟨(n + i, si), (n + j, sj), fun e => ?_, by rw [← hsi, ← hsj, heq]⟩⟩
@@ -527,7 +541,7 @@ the same sequence number and state, or they exhibit a collision of the commitmen
 theorem refusal_binding (H : Nat × B.State → Digest50) (p : B.Params)
     (rr : RefusalReceipt B.Refusal) (n₁ n₂ : Nat) (s₁ s₂ : B.State) (x₁ x₂ : B.Call)
     (h₁ : RefusalReceipt.Checks H p rr n₁ s₁ x₁) (h₂ : RefusalReceipt.Checks H p rr n₂ s₂ x₂) :
-    (n₁, s₁) = (n₂, s₂) ∨ Nonempty (HashCollisionWitness H) := by
+    (n₁, s₁) = (n₂, s₂) ∨ Nonempty (Dsig.Digest50.Collision H) := by
   by_cases he : (n₁, s₁) = (n₂, s₂)
   · exact .inl he
   · exact .inr ⟨⟨(n₁, s₁), (n₂, s₂), he, h₁.1.trans h₂.1.symm⟩⟩
@@ -550,31 +564,49 @@ def PubLeg.needsAnchor (l : PubLeg) : Bool :=
     (!(l.B.cohort l.p l.s).contains l.c.caller || l.B.era.readsEra l.o)
 
 /-- A private leg consumes a commitment and shows neither its cohort nor its operation, so
-nothing exempts it. -/
+nothing exempts it. A leg of a bonded cohort is exempt exactly when every member signed it:
+agreement inside the cohort is all a step confined to the cohort needs. -/
 def LegBody.needsAnchor : LegBody → Bool
   | .pub l => l.needsAnchor
   | .priv _ => true
+  | .peer _ w => !w.unanimous
 
 def Leg.needsAnchor (l : Leg) : Bool := l.body.needsAnchor
 
 /-- The number of legs of a joint that need an anchor. -/
 def MixedJoint.anchorTouches (j : MixedJoint) : Nat := j.countP Leg.needsAnchor
 
-/-- A joint of public legs, each coordination-free or else a call from inside the cohort that
-reads no deadline, needs no anchor. -/
+/-- A joint needs no anchor when each leg is a public leg that is coordination-free or a call
+from inside the cohort that reads no deadline, or a bonded leg every member of its cohort
+signed. -/
 theorem MixedJoint.anchorTouches_eq_zero (j : MixedJoint)
-    (h : ∀ l ∈ j, ∃ pl, l.body = .pub pl ∧
-      (pl.B.confluent.isConfluent pl.o = true ∨
-        ((pl.B.cohort pl.p pl.s).contains pl.c.caller = true ∧ pl.B.era.readsEra pl.o = false))) :
+    (h : ∀ l ∈ j,
+      (∃ pl, l.body = .pub pl ∧
+        (pl.B.confluent.isConfluent pl.o = true ∨
+          ((pl.B.cohort pl.p pl.s).contains pl.c.caller = true ∧
+            pl.B.era.readsEra pl.o = false))) ∨
+      ∃ pl w, l.body = .peer pl w ∧ w.unanimous = true) :
     MixedJoint.anchorTouches j = 0 := by
   unfold MixedJoint.anchorTouches
   rw [List.countP_eq_zero]
   intro l hl
-  obtain ⟨pl, hb, hc⟩ := h l hl
-  rcases hc with e | ⟨e₁, e₂⟩
-  · simp [Leg.needsAnchor, LegBody.needsAnchor, PubLeg.needsAnchor, hb, e]
-  · have e₁' : pl.c.caller ∈ pl.B.cohort pl.p pl.s := by simpa using e₁
-    simp [Leg.needsAnchor, LegBody.needsAnchor, PubLeg.needsAnchor, hb, e₁', e₂]
+  rcases h l hl with ⟨pl, hb, hc⟩ | ⟨pl, w, hb, hu⟩
+  · rcases hc with e | ⟨e₁, e₂⟩
+    · simp [Leg.needsAnchor, LegBody.needsAnchor, PubLeg.needsAnchor, hb, e]
+    · have e₁' : pl.c.caller ∈ pl.B.cohort pl.p pl.s := by simpa using e₁
+      simp [Leg.needsAnchor, LegBody.needsAnchor, PubLeg.needsAnchor, hb, e₁', e₂]
+  · simp [Leg.needsAnchor, LegBody.needsAnchor, hb, hu]
+
+/-- A plain private leg needs an anchor, whoever made it. -/
+theorem LegBody.needsAnchor_priv (l : PrivLeg) : (LegBody.priv l).needsAnchor = true := rfl
+
+/-- A bonded leg one member did not sign needs an anchor. -/
+theorem LegBody.needsAnchor_of_missing_signer (l : PrivLeg) (w : CohortWitness)
+    (m : PrincipalId) (hm : m ∈ w.cohort) (hno : m ∉ w.cosigners) :
+    (LegBody.peer l w).needsAnchor = true := by
+  cases hu : w.unanimous with
+  | false => simp [LegBody.needsAnchor, hu]
+  | true => exact absurd ((CohortWitness.unanimous_mem hu).2 m hm) hno
 
 /-- A stranger's ordered call needs an anchor, whatever else is true of it. -/
 theorem PubLeg.needsAnchor_of_stranger (l : PubLeg)
@@ -588,5 +620,278 @@ theorem PubLeg.needsAnchor_of_deadline (l : PubLeg)
     (hord : l.B.confluent.isConfluent l.o = false) (hera : l.B.era.readsEra l.o = true) :
     l.needsAnchor = true := by
   simp [PubLeg.needsAnchor, hord, hera]
+
+/-! ## Off-spine sessions of a bonded cohort -/
+
+/-- A receipt touches an anchor when its domain is not the owner's own log. -/
+def Receipt.touchesSpine (r : Receipt) : Bool := r.domain != .localPeer
+
+/-- The number of receipts of a chain that touch an anchor. -/
+def spineTouches (rs : List Receipt) : Nat := rs.countP Receipt.touchesSpine
+
+namespace BushelSpec
+
+variable {B : BushelSpec}
+
+theorem trace_cons_intro {H : Nat × B.State → Digest50} {dom : OrderingDomain} {p : B.Params}
+    {n : Nat} {s s1 s' : B.State} {c : AuthCtx} {o : B.Op} {os : List B.Call} {d : DeltaVec}
+    {rs' : List Receipt} (hs : B.step? c p s o = some (s1, d))
+    (ht : B.trace H dom p (n + 1) s1 os = some (rs', s')) :
+    B.trace H dom p n s ((c, o) :: os) = some (⟨H (n, s), H (n + 1, s1), d, dom⟩ :: rs', s') := by
+  simp only [trace, hs, ht]
+
+/-- Every receipt of a run is on the domain the run was traced under. -/
+theorem trace_domain (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os : List B.Call) :
+    ∀ (n : Nat) (s s' : B.State) (rs : List Receipt), B.trace H dom p n s os = some (rs, s') →
+      ∀ r ∈ rs, r.domain = dom := by
+  induction os with
+  | nil =>
+    intro n s s' rs h r hr
+    simp only [trace, Option.some.injEq, Prod.mk.injEq] at h
+    rw [← h.1] at hr
+    cases hr
+  | cons x os ih =>
+    intro n s s' rs h r hr
+    obtain ⟨c, o⟩ := x
+    obtain ⟨s1, d, rs', _, ht, rfl⟩ := trace_cons_inv h
+    rcases List.mem_cons.mp hr with rfl | hm
+    · rfl
+    · exact ih (n + 1) s1 s' rs' ht r hm
+
+/-- A run has one receipt per call. -/
+theorem trace_length (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os : List B.Call) :
+    ∀ (n : Nat) (s s' : B.State) (rs : List Receipt), B.trace H dom p n s os = some (rs, s') →
+      rs.length = os.length := by
+  induction os with
+  | nil =>
+    intro n s s' rs h
+    simp only [trace, Option.some.injEq, Prod.mk.injEq] at h
+    rw [← h.1]
+    rfl
+  | cons x os ih =>
+    intro n s s' rs h
+    obtain ⟨c, o⟩ := x
+    obtain ⟨s1, d, rs', _, ht, rfl⟩ := trace_cons_inv h
+    simp only [List.length_cons, ih (n + 1) s1 s' rs' ht]
+
+/-- **An off-spine session touches no anchor.** A run of any length traced under the cohort's
+own log has no receipt on any other domain. -/
+theorem session_zero_spine_touches (H : Nat × B.State → Digest50) (p : B.Params)
+    (os : List B.Call) (n : Nat) (s s' : B.State) (rs : List Receipt)
+    (h : B.trace H .localPeer p n s os = some (rs, s')) : spineTouches rs = 0 := by
+  unfold spineTouches
+  rw [List.countP_eq_zero]
+  intro r hr
+  simp [Receipt.touchesSpine, trace_domain H _ p os n s s' rs h r hr]
+
+/-- A run of two parts is the run of the first followed by the run of the second from where the
+first ended. -/
+theorem trace_append_inv (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os₁ os₂ : List B.Call) :
+    ∀ (n : Nat) (s s' : B.State) (rs : List Receipt),
+      B.trace H dom p n s (os₁ ++ os₂) = some (rs, s') →
+      ∃ rs₁ s₁ rs₂, B.trace H dom p n s os₁ = some (rs₁, s₁) ∧
+        B.trace H dom p (n + os₁.length) s₁ os₂ = some (rs₂, s') ∧ rs = rs₁ ++ rs₂ := by
+  induction os₁ with
+  | nil =>
+    intro n s s' rs h
+    exact ⟨[], s, rs, rfl, h, rfl⟩
+  | cons x os ih =>
+    intro n s s' rs h
+    obtain ⟨c, o⟩ := x
+    obtain ⟨s1, d, rs', hs, ht, rfl⟩ := trace_cons_inv (os := os ++ os₂) h
+    obtain ⟨rs₁, s₁, rs₂, h₁, h₂, rfl⟩ := ih (n + 1) s1 s' rs' ht
+    refine ⟨_, s₁, rs₂, trace_cons_intro hs h₁, ?_, rfl⟩
+    rw [List.length_cons, show n + (os.length + 1) = n + 1 + os.length by omega]
+    exact h₂
+
+/-- **A stale exit is a prefix.** The chain of an earlier point of a session is an initial
+segment of the chain of any later point, so the longer chain contains everything the shorter
+one claims. -/
+theorem stale_exit_is_prefix (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os₁ os₂ : List B.Call) (n : Nat) (s s' : B.State) (rs : List Receipt)
+    (h : B.trace H dom p n s (os₁ ++ os₂) = some (rs, s')) :
+    ∃ rs₁ s₁, B.trace H dom p n s os₁ = some (rs₁, s₁) ∧ rs₁ <+: rs ∧ rs₁.length ≤ rs.length := by
+  obtain ⟨rs₁, s₁, rs₂, h₁, _, rfl⟩ := trace_append_inv H dom p os₁ os₂ n s s' rs h
+  exact ⟨rs₁, s₁, h₁, List.prefix_append rs₁ rs₂, by simp⟩
+
+/-- The first receipt of a run consumes the commitment the run started from. -/
+theorem trace_head_nullifier (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os : List B.Call) (n : Nat) (s s' : B.State) (rs : List Receipt)
+    (h : B.trace H dom p n s os = some (rs, s')) (r : Receipt) (hr : rs.head? = some r) :
+    r.nullifier = H (n, s) := by
+  cases os with
+  | nil =>
+    simp only [trace, Option.some.injEq, Prod.mk.injEq] at h
+    rw [← h.1] at hr
+    cases hr
+  | cons x os =>
+    obtain ⟨c, o⟩ := x
+    obtain ⟨s1, d, rs', _, _, rfl⟩ := trace_cons_inv h
+    simp only [List.head?_cons, Option.some.injEq] at hr
+    rw [← hr]
+
+/-- The last receipt of a run creates the commitment of the state the run ended in. -/
+theorem trace_last_commitment (H : Nat × B.State → Digest50) (dom : OrderingDomain)
+    (p : B.Params) (os : List B.Call) :
+    ∀ (n : Nat) (s s' : B.State) (rs : List Receipt), B.trace H dom p n s os = some (rs, s') →
+      ∀ r, rs.getLast? = some r → r.commitment = H (n + rs.length, s') := by
+  induction os with
+  | nil =>
+    intro n s s' rs h r hr
+    simp only [trace, Option.some.injEq, Prod.mk.injEq] at h
+    rw [← h.1] at hr
+    cases hr
+  | cons x os ih =>
+    intro n s s' rs h r hr
+    obtain ⟨c, o⟩ := x
+    obtain ⟨s1, d, rs', _, ht, rfl⟩ := trace_cons_inv h
+    cases rs' with
+    | nil =>
+      cases os with
+      | nil =>
+        simp only [trace, Option.some.injEq, Prod.mk.injEq] at ht
+        simp only [List.getLast?_singleton, Option.some.injEq] at hr
+        rw [← hr, ← ht.2]
+        rfl
+      | cons x2 os2 =>
+        obtain ⟨c2, o2⟩ := x2
+        obtain ⟨_, _, _, _, _, e⟩ := trace_cons_inv ht
+        cases e
+    | cons r2 rs2 =>
+      rw [List.getLast?_cons_cons] at hr
+      have := ih (n + 1) s1 s' (r2 :: rs2) ht r hr
+      rw [this, List.length_cons, List.length_cons, List.length_cons]
+      congr 2
+      omega
+
+/-- The receipt a session folds into: it consumes the commitment the session started from,
+creates the commitment of the state it ended in, and carries every delta, on the domain that
+settles it. -/
+def settlement (H : Nat × B.State → Digest50) (dom : OrderingDomain) (n : Nat) (s s' : B.State)
+    (rs : List Receipt) : Receipt :=
+  ⟨H (n, s), H (n + rs.length, s'), receiptDeltas rs, dom⟩
+
+/-- **The settlement carries exactly the session's deltas.** Running the calls of the session
+from its first state ends in its last state with the deltas of the settlement receipt. -/
+theorem settlement_run (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os : List B.Call) (n : Nat) (s s' : B.State) (rs : List Receipt)
+    (h : B.trace H .localPeer p n s os = some (rs, s')) :
+    B.run p s os = some (s', (settlement H dom n s s' rs).deltas) :=
+  trace_run H .localPeer p os n s s' rs h
+
+/-- **The settlement spans the chain.** It consumes what the first receipt of the session
+consumed and creates what the last one created. -/
+theorem settlement_chains (H : Nat × B.State → Digest50) (dom : OrderingDomain) (p : B.Params)
+    (os : List B.Call) (n : Nat) (s s' : B.State) (rs : List Receipt)
+    (h : B.trace H .localPeer p n s os = some (rs, s')) :
+    (∀ r, rs.head? = some r → (settlement H dom n s s' rs).nullifier = r.nullifier) ∧
+      ∀ r, rs.getLast? = some r → (settlement H dom n s s' rs).commitment = r.commitment :=
+  ⟨fun r hr => (trace_head_nullifier H _ p os n s s' rs h r hr).symm,
+    fun r hr => (trace_last_commitment H _ p os n s s' rs h r hr).symm⟩
+
+/-- **A session costs its anchor one touch.** The chain of the session followed by its
+settlement on any domain other than the cohort's own log touches an anchor once, however many
+steps the session had. -/
+theorem session_settles_in_one_touch (H : Nat × B.State → Digest50) (dom : OrderingDomain)
+    (hdom : dom ≠ .localPeer) (p : B.Params) (os : List B.Call) (n : Nat) (s s' : B.State)
+    (rs : List Receipt) (h : B.trace H .localPeer p n s os = some (rs, s')) :
+    spineTouches (rs ++ [settlement H dom n s s' rs]) = 1 := by
+  have h0 := session_zero_spine_touches H p os n s s' rs h
+  unfold spineTouches at h0 ⊢
+  rw [List.countP_append, h0]
+  simp [Receipt.touchesSpine, settlement, hdom]
+
+/-- The settlement of the cohort's own log touches nothing either: a session can be folded and
+kept, and settled later. -/
+theorem local_settlement_untouched (H : Nat × B.State → Digest50) (n : Nat) (s s' : B.State)
+    (rs : List Receipt) : (settlement H .localPeer n s s' rs).touchesSpine = false := by
+  simp [Receipt.touchesSpine, settlement]
+
+/-! ### Membranes: the step with its state already applied -/
+
+/-- What a peer hands its counterparty in place of its state: the commitment of the state, and
+the step specialised to the parameters and the state, with the call left open. -/
+structure Membrane (B : BushelSpec) where
+  commit : Digest50
+  fill : B.Call → Option (Digest50 × DeltaVec)
+
+variable (B) in
+/-- The membrane of the state `s` at sequence number `n`. -/
+def capture (H : Nat × B.State → Digest50) (p : B.Params) (n : Nat) (s : B.State) : Membrane B :=
+  ⟨H (n, s), fun x => (B.step? x.1 p s x.2).map fun r => (H (n + 1, r.1), r.2)⟩
+
+/-- **Filling a membrane is the one-call session.** The commitment and deltas a filled membrane
+returns are those of the receipt the call has in the cohort's own log. -/
+theorem capture_fill_is_trace (H : Nat × B.State → Digest50) (p : B.Params) (n : Nat)
+    (s : B.State) (x : B.Call) (com : Digest50) (ds : DeltaVec)
+    (h : (B.capture H p n s).fill x = some (com, ds)) :
+    ∃ s', B.trace H .localPeer p n s [x] =
+      some ([⟨(B.capture H p n s).commit, com, ds, .localPeer⟩], s') := by
+  obtain ⟨c, o⟩ := x
+  simp only [capture] at h
+  cases hs : B.step? c p s o with
+  | none => simp [hs] at h
+  | some r =>
+    obtain ⟨s1, d⟩ := r
+    simp only [hs, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨s1, trace_cons_intro hs rfl⟩
+
+/-- A membrane refuses exactly the calls the step refuses. -/
+theorem capture_fill_none (H : Nat × B.State → Digest50) (p : B.Params) (n : Nat) (s : B.State)
+    (x : B.Call) : (B.capture H p n s).fill x = none ↔ ∃ r, B.step x.1 p s x.2 = .refused r := by
+  simp only [capture, Option.map_eq_none_iff]
+  exact B.step?_eq_none
+
+end BushelSpec
+
+/-! ### Exclusivity inside a cohort -/
+
+/-- A receipt with the principals who signed it. -/
+structure Cosigned where
+  receipt : Receipt
+  signers : List PrincipalId
+
+/-- Every member of the cohort signed the receipt. -/
+def Cosigned.By (cohort : List PrincipalId) (a : Cosigned) : Prop := ∀ m ∈ cohort, m ∈ a.signers
+
+/-- Two receipts fork: they consume one commitment and create different ones. -/
+def Forks (a b : Cosigned) : Prop :=
+  a.receipt.nullifier = b.receipt.nullifier ∧ a.receipt.commitment ≠ b.receipt.commitment
+
+/-- Among the receipts of `pool`, `m` signed at most one successor of each commitment. -/
+def SignsOnce (m : PrincipalId) (pool : List Cosigned) : Prop :=
+  ∀ a ∈ pool, ∀ b ∈ pool, m ∈ a.signers → m ∈ b.signers →
+    a.receipt.nullifier = b.receipt.nullifier → a.receipt.commitment = b.receipt.commitment
+
+/-- **One member who signs once excludes every fork.** No two receipts signed by the whole
+cohort fork while a single member signs at most one successor of each commitment. A member of
+the cohort needs to trust nobody but itself, and no anchor. -/
+theorem one_honest_member_excludes_forks (cohort : List PrincipalId) (pool : List Cosigned)
+    (m : PrincipalId) (hm : m ∈ cohort) (hon : SignsOnce m pool) (a b : Cosigned)
+    (ha : a ∈ pool) (hb : b ∈ pool) (ca : a.By cohort) (cb : b.By cohort) : ¬ Forks a b :=
+  fun ⟨hn, hc⟩ => hc (hon a ha b hb (ca m hm) (cb m hm) hn)
+
+/-- **A fork convicts the whole cohort.** Both receipts of a fork signed by the whole cohort
+carry the signature of every member: the two receipts are the evidence. -/
+theorem fork_convicts_every_member (cohort : List PrincipalId) (a b : Cosigned)
+    (_hf : Forks a b) (ca : a.By cohort) (cb : b.By cohort) :
+    ∀ m ∈ cohort, m ∈ a.signers ∧ m ∈ b.signers :=
+  fun m hm => ⟨ca m hm, cb m hm⟩
+
+/-- **Less than unanimity excludes nothing.** In a cohort of two, two receipts each signed by
+one member fork on any two different commitments, and no principal signed both. -/
+theorem partial_quorum_forks_without_culprit (n c₁ c₂ : Digest50) (hne : c₁ ≠ c₂) :
+    ∃ a b : Cosigned, (∃ m ∈ [1#64, 2#64], m ∈ a.signers) ∧ (∃ m ∈ [1#64, 2#64], m ∈ b.signers) ∧
+      Forks a b ∧ ∀ m, ¬ (m ∈ a.signers ∧ m ∈ b.signers) := by
+  refine ⟨⟨⟨n, c₁, [], .localPeer⟩, [1#64]⟩, ⟨⟨n, c₂, [], .localPeer⟩, [2#64]⟩,
+    ⟨1#64, by simp, by simp⟩, ⟨2#64, by simp, by simp⟩, ⟨rfl, hne⟩, ?_⟩
+  intro m ⟨h1, h2⟩
+  simp only [List.mem_singleton] at h1 h2
+  rw [h1] at h2
+  exact absurd h2 (by decide)
 
 end PanZk.Bushel

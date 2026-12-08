@@ -1,8 +1,0 @@
-in 0 var0 w plo 0 w phi 0
-in 1 var1 w plo 1 w phi 1
-in 2 clock w plo 2 w phi 2
-in 3 ok w plo 3 w phi 3
-out 0 var0 w plo 92 w phi 92
-out 1 var1 w plo 93 w phi 93
-out 2 clock w plo 94 w phi 94
-out 3 ok w plo 95 w phi 95

@@ -1,0 +1,2066 @@
+//! Asynchronous two-party **Co-Receipt / Guarded Hole (`PendingForm`)** assembly without a central
+//! witness holder, matching `PanZk/Bushel/CoReceipt.lean`.
+//!
+//! Wires all three real Lean-emitted `ZkSlab` subsystems into one verifiable 2-party `MixedJoint`
+//! turn accepted by both [`crate::bushel_host::BushelHost`] and
+//! [`crate::layerless_spine::LayerlessSpineHost`]:
+//!
+//! 1. **Two-prover blinded cospan port composition (`dsig_slab::blinded_port`):**
+//!    * Party A (`PortSide::Left`, Lean-emitted `BUYER_LEG_SLBC`) commits her private interior state
+//!      `(init_bal_a, post_bal_a, limit_slack_a)` and shared port `y_port = [asset, amount, price]`
+//!      against salted 50-byte `C_port = TurboShake12("BLIND_PORT_V1" || y_port || r_port)`.
+//!    * Party B (`PortSide::Right`, Lean-emitted `SELLER_LEG_SLBC`) independently commits her
+//!      private interior state `(init_bal_b, post_bal_b)` against the SAME `C_port`.
+//!    * Neither party learns the other's private interior witness, and the verifier never sees
+//!      `x_A`, `z_B`, `y_port`, or `r_port`.
+//! 2. **Two-boundary `1st Futamura` residual membrane (`crate::residual_membrane`):**
+//!    * Party A's [`CoReceipt`] pins a 1st-Futamura-specialized residual `.slbc` circuit
+//!      `vk_residual` (100% independent of hidden state) and a [`HolePredicate`] (requiring output
+//!      word `0 == 1` and optional debit cap / hole-amount binding).
+//!    * Party B fills the residual `.slbc` membrane with a real hiding `ZkSlab`
+//!      [`MembraneFillProof`].
+//! 3. **Exact `MixedJoint` balance & Lean-emitted `conservation_k4.wprog`:**
+//!    * Exact signed per-asset cancellation `Balanced(delta_a ++ delta_b)` (`i128`, no wraparound)
+//!      coupled with a real hiding `ZkSlab` [`ConservationK4Proof`] burning the era-pinned fee on
+//!      `native_asset` while conserving the traded asset across both legs.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_field::keccak::turboshake256;
+use dsig_field::rng::XofRng;
+use dsig_slab::blinded_port::{
+    BLIND_PORT_DOMAIN_BYTE, BUYER_LEG_SLBC, BlindedPortError, BlindedPortLegProof,
+    BlindedPortLegSpec, MAX_BLIND_PORT_WORDS, PortAnchorTicket, PortSalt256, PortSide,
+    SELLER_LEG_SLBC, compute_blinded_port_anchor, prove_blinded_port_leg,
+    verify_blinded_port_composition,
+};
+use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use dsig_slab::zk::ZkPcsMode;
+
+use crate::bushel_host::{
+    AssetDelta, AuthGrant, BushelId, CapTurn, Digest50, InstanceId, PrincipalId, digest50,
+    words_bytes,
+};
+use crate::layerless_spine::{
+    ConservationK4Leg, ConservationK4Proof, EnvelopeBucket, SpineError, TurnEnvelope, TurnProof,
+    prove_conservation_k4_proof, verify_conservation_k4_proof,
+};
+use crate::residual_membrane::{
+    CapturedMembrane, MembraneError, MembraneFillProof, MembraneFillStatement, ResidualCircuitVk,
+    prove_membrane_fill_with_mode, verify_membrane_fill_with_mode,
+};
+
+/// Buyer inner port word indices matching `Dsig.Category.BlindedPortSlab.buyerLeg`.
+pub const BUYER_PORT_WORDS: [usize; 3] = [3, 4, 5];
+/// Seller inner port word indices matching `Dsig.Category.BlindedPortSlab.sellerLeg`.
+pub const SELLER_PORT_WORDS: [usize; 3] = [0, 1, 2];
+/// Buyer per-leg spend cap fixed in Lean's `Dsig.Category.BlindedPortSlab.buyerInner`.
+pub const BUYER_SPEND_CAP: u64 = 50_000;
+/// Asset prefix mask enforced by Lean's `Dsig.Category.BlindedPortSlab.sellerInner`.
+pub const SELLER_ASSET_PREFIX_MASK: u64 = 0xFFFF_FFFF_FFFF_0000;
+/// Required asset prefix (`0xA55E_0000..=0xA55E_FFFF`) in Lean's `sellerInner`.
+pub const SELLER_ASSET_PREFIX: u64 = 0xA55E_0000;
+
+static PINNED_BUYER_LEG: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+static PINNED_SELLER_LEG: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+
+/// Errors produced during asynchronous 2-party co-receipt creation, filling, assembly, or verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoReceiptError {
+    InvalidWitness(&'static str),
+    NonNegatableDelta,
+    UnbalancedDeltas,
+    InvalidPortWidth { expected: usize, got: usize },
+    PortAnchorMismatch,
+    LegCircuitVkMismatch { side: PortSide, expected: Digest50, got: Digest50 },
+    BlindedPort(BlindedPortError),
+    Membrane(MembraneError),
+    MembraneVkMismatch,
+    MembraneCommitmentMismatch,
+    HolePredicateRejected(String),
+    ExpiredCoReceipt { expiry_era: u64, current_era: u64 },
+    ConservationMismatch(String),
+    CapHandoffMismatch(&'static str),
+    Spine(SpineError),
+}
+
+impl From<BlindedPortError> for CoReceiptError {
+    fn from(e: BlindedPortError) -> Self {
+        Self::BlindedPort(e)
+    }
+}
+
+impl From<MembraneError> for CoReceiptError {
+    fn from(e: MembraneError) -> Self {
+        Self::Membrane(e)
+    }
+}
+
+impl From<SpineError> for CoReceiptError {
+    fn from(e: SpineError) -> Self {
+        Self::Spine(e)
+    }
+}
+
+/// Load the canonical Lean-emitted `SLBC` circuit for Party A (`BUYER_LEG_SLBC`).
+pub fn pinned_buyer_leg_circuit() -> Result<&'static LoadedSlabCircuit, CoReceiptError> {
+    if let Some(c) = PINNED_BUYER_LEG.get() {
+        return Ok(c);
+    }
+    let parsed = LoadedSlabCircuit::from_slbc_bytes(BUYER_LEG_SLBC)
+        .map_err(|e| CoReceiptError::BlindedPort(BlindedPortError::Circuit(e)))?;
+    Ok(PINNED_BUYER_LEG.get_or_init(|| parsed))
+}
+
+/// Load the canonical Lean-emitted `SLBC` circuit for Party B (`SELLER_LEG_SLBC`).
+pub fn pinned_seller_leg_circuit() -> Result<&'static LoadedSlabCircuit, CoReceiptError> {
+    if let Some(c) = PINNED_SELLER_LEG.get() {
+        return Ok(c);
+    }
+    let parsed = LoadedSlabCircuit::from_slbc_bytes(SELLER_LEG_SLBC)
+        .map_err(|e| CoReceiptError::BlindedPort(BlindedPortError::Circuit(e)))?;
+    Ok(PINNED_SELLER_LEG.get_or_init(|| parsed))
+}
+
+/// Exact two's-complement negation of a delta vector (`PanZk.Bushel.negateDeltas`),
+/// rejecting `i64::MIN` (`0x8000_0000_0000_0000`) which cannot be negated in signed 64-bit arithmetic.
+pub fn negate_deltas(deltas: &[AssetDelta]) -> Result<Vec<AssetDelta>, CoReceiptError> {
+    let mut out = Vec::with_capacity(deltas.len());
+    for d in deltas {
+        if d.delta == (i64::MIN as u64) {
+            return Err(CoReceiptError::NonNegatableDelta);
+        }
+        out.push(AssetDelta { asset: d.asset, delta: 0u64.wrapping_sub(d.delta) });
+    }
+    Ok(out)
+}
+
+/// Exact signed per-asset balance check (`PanZk.Bushel.Balanced`), computed in arbitrary-width
+/// `i128` so 64-bit wraparound inflation can never pass.
+pub fn deltas_balanced(deltas: &[AssetDelta]) -> bool {
+    let mut net: BTreeMap<BushelId, i128> = BTreeMap::new();
+    for d in deltas {
+        *net.entry(d.asset).or_insert(0) += (d.delta as i64) as i128;
+    }
+    net.values().all(|&v| v == 0)
+}
+
+/// Extract the unique debit `(asset, amount)` committed by Party A's single-asset leg, if canonical.
+fn single_debit(deltas: &[AssetDelta]) -> Option<(BushelId, u64)> {
+    let [d] = deltas else {
+        return None;
+    };
+    let signed = d.delta as i64;
+    if signed < 0 && d.delta != (i64::MIN as u64) {
+        Some((d.asset, 0u64.wrapping_sub(d.delta)))
+    } else {
+        None
+    }
+}
+
+/// Guarded hole predicate enforced on the filled `1st Futamura` residual membrane output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HolePredicate {
+    /// Required first output word (`outputs[0] == require_accept_word`, normally `1`).
+    pub require_accept_word: u64,
+    /// Optional upper bound on `outputs[1]` (e.g., max debited fee/cost).
+    pub max_secondary_output: Option<u64>,
+    /// Optional index into `counterparty_holes` that must equal Party A's committed transfer amount.
+    pub port_amount_hole_idx: Option<usize>,
+}
+
+impl Default for HolePredicate {
+    fn default() -> Self {
+        Self {
+            require_accept_word: 1,
+            max_secondary_output: None,
+            port_amount_hole_idx: Some(0),
+        }
+    }
+}
+
+impl HolePredicate {
+    fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&self.require_accept_word.to_le_bytes());
+        match self.max_secondary_output {
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match self.port_amount_hole_idx {
+            Some(idx) => {
+                out.push(1);
+                out.extend_from_slice(&(idx as u64).to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out
+    }
+
+    /// Evaluate the guarded hole predicate on a verified [`MembraneFillStatement`].
+    pub fn check(
+        &self,
+        stmt: &MembraneFillStatement,
+        expected_transfer_amount: Option<u64>,
+    ) -> Result<(), CoReceiptError> {
+        let Some(&ok_word) = stmt.outputs.first() else {
+            return Err(CoReceiptError::HolePredicateRejected("membrane emitted no output words".into()));
+        };
+        if ok_word != self.require_accept_word {
+            return Err(CoReceiptError::HolePredicateRejected(format!(
+                "hole predicate output[0] = {ok_word}, expected {}",
+                self.require_accept_word
+            )));
+        }
+        if let Some(cap) = self.max_secondary_output {
+            let Some(&sec) = stmt.outputs.get(1) else {
+                return Err(CoReceiptError::HolePredicateRejected(
+                    "membrane missing secondary output word".into(),
+                ));
+            };
+            if sec > cap {
+                return Err(CoReceiptError::HolePredicateRejected(format!(
+                    "secondary output {sec} exceeds cap {cap}"
+                )));
+            }
+        }
+        if let (Some(idx), Some(amt)) = (self.port_amount_hole_idx, expected_transfer_amount) {
+            let Some(&hole_val) = stmt.counterparty_holes.get(idx) else {
+                return Err(CoReceiptError::HolePredicateRejected(format!(
+                    "counterparty_holes missing index {idx}"
+                )));
+            };
+            if hole_val != amt {
+                return Err(CoReceiptError::HolePredicateRejected(format!(
+                    "counterparty_holes[{idx}] = {hole_val} != transfer amount {amt}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exact 25-byte ASCII prefix matching `PanZk.Bushel.handoffSaltDomainTag` that mixes a
+/// [`CapHandoff`] digest into the 256-bit blinded-port salt.
+pub const HANDOFF_SALT_DOMAIN_TAG: &[u8] = b"BLIND_PORT_CAP_HANDOFF_V1";
+
+/// Optional capability introduction bound into an asynchronous 2-party [`CoReceipt`]
+/// (`PanZk.Bushel.CapHandoff`): Party A atomically delegates an attenuated capability from
+/// `cap_slot` via `via_slot` into Party B's empty `dst_slot` in the same blind turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapHandoff {
+    pub cap_slot: u32,
+    pub via_slot: u32,
+    pub child: AuthGrant,
+    pub dst_slot: u32,
+    /// Party A's capability-turn sequence number authenticating this `Delegate` turn.
+    pub cap_turn_seq: u64,
+    /// Party A's authenticator tag over `cap_turn_message(owner_a, cap_turn_seq, &self.as_cap_turn())`.
+    pub cap_turn_tag: Vec<u8>,
+}
+
+impl CapHandoff {
+    /// Convert this handoff into its canonical [`CapTurn::Delegate`] payload.
+    pub fn as_cap_turn(&self) -> CapTurn {
+        CapTurn::Delegate {
+            cap_slot: self.cap_slot,
+            via_slot: self.via_slot,
+            child: self.child.clone(),
+            dst_slot: self.dst_slot,
+        }
+    }
+
+    /// Canonical 50-byte digest committing to all delegation parameters of this handoff.
+    pub fn digest(&self, owner_a: PrincipalId) -> Digest50 {
+        digest50(
+            b"bushel.co_receipt.cap_handoff.v1",
+            &[
+                &words_bytes(&[
+                    owner_a,
+                    self.cap_slot as u64,
+                    self.via_slot as u64,
+                    self.dst_slot as u64,
+                    self.cap_turn_seq,
+                ]),
+                &self.child.bytes(),
+            ],
+        )
+    }
+}
+
+/// Mix a 50-byte [`CapHandoff`] digest into the 256-bit blinded-port salt
+/// (`PanZk.Bushel.bindPortSaltWithHandoff`):
+/// `r_port_bound = TurboSHAKE256("BLIND_PORT_CAP_HANDOFF_V1" || r_port_base || handoff_digest, 0x1F)[..32]`.
+pub fn derive_handoff_port_salt(
+    r_port_base: &PortSalt256,
+    handoff_digest: &Digest50,
+) -> PortSalt256 {
+    let mut preimage = Vec::with_capacity(
+        HANDOFF_SALT_DOMAIN_TAG.len() + r_port_base.len() + handoff_digest.len(),
+    );
+    preimage.extend_from_slice(HANDOFF_SALT_DOMAIN_TAG);
+    preimage.extend_from_slice(r_port_base);
+    preimage.extend_from_slice(handoff_digest);
+    let mut out = [0u8; 32];
+    turboshake256(&preimage, BLIND_PORT_DOMAIN_BYTE, &mut out);
+    out
+}
+
+/// Party A's asynchronous half-turn **Co-Receipt / Guarded Hole (`PendingForm`)**, matching
+/// `PanZk.Bushel.CoReceipt`. Carries ZERO private witness of Party A.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoReceipt {
+    pub owner_a: PrincipalId,
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
+    pub pre_commit_a: Digest50,
+    pub post_commit_a: Digest50,
+    pub delta_a: Vec<AssetDelta>,
+    /// Public salted port commitment `C_port = Com(y_port; r_port)`.
+    pub port_ticket: PortAnchorTicket,
+    /// Canonical 50-byte `SLBC` digest (`vk`) of Party A's blinded-port leg circuit (either a
+    /// `MetaBushel`-registered method `vk` or the canonical pinned `BUYER_LEG_SLBC`).
+    pub leg_a_vk: Digest50,
+    /// Optional inner public I/O words of Party A's leg circuit preceding the 7 `C_port` words.
+    pub leg_a_inner_pub_io: Vec<u64>,
+    /// Party A's hiding `BlindedPortZk` proof (`PortSide::Left`).
+    pub leg_a_proof: BlindedPortLegProof,
+    /// `1st Futamura` specialized residual `.slbc` verifying key (zero hidden-state leakage).
+    pub membrane_vk: ResidualCircuitVk,
+    /// Optional pinned hidden-state commitment `C_membrane` (e.g., an existing Bushel vault).
+    pub required_c_membrane: Option<Digest50>,
+    /// Guarded hole predicate checked on the filled membrane's outputs and hole arguments.
+    pub hole_predicate: HolePredicate,
+    /// Optional mortal expiry era (`None` = eternal `SortedGapNft`; `Some(exp)` = `MortalNullifierRing`).
+    pub expiry_era: Option<u64>,
+    /// Optional capability slot introduction bound into `port_ticket` and executed atomically on acceptance.
+    pub cap_handoff: Option<CapHandoff>,
+    pub profile: BinZkProfile,
+    pub mode: ZkPcsMode,
+}
+
+/// Canonical alias matching the `PendingForm` terminology.
+pub type PendingForm = CoReceipt;
+
+/// Party B's independent fill of a [`CoReceipt`], generated without ever learning Party A's
+/// private interior witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterpartyFill {
+    pub owner_b: PrincipalId,
+    pub pre_commit_b: Digest50,
+    pub post_commit_b: Digest50,
+    pub delta_b: Vec<AssetDelta>,
+    /// Canonical 50-byte `SLBC` digest (`vk`) of Party B's blinded-port leg circuit (either a
+    /// `MetaBushel`-registered method `vk` or the canonical pinned `SELLER_LEG_SLBC`).
+    pub leg_b_vk: Digest50,
+    /// Optional inner public I/O words of Party B's leg circuit preceding the 7 `C_port` words.
+    pub leg_b_inner_pub_io: Vec<u64>,
+    /// Party B's hiding `BlindedPortZk` proof (`PortSide::Right`).
+    pub leg_b_proof: BlindedPortLegProof,
+    /// Public statement of the filled residual `.slbc` membrane.
+    pub fill_stmt: MembraneFillStatement,
+    /// Real hiding `ZkSlab` proof of the filled residual `.slbc` membrane.
+    pub fill_proof: MembraneFillProof,
+}
+
+/// Fully assembled, publicly verifiable 2-party balanced `MixedJoint` turn ready for acceptance by
+/// [`crate::bushel_host::BushelHost`] and [`crate::layerless_spine::LayerlessSpineHost`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssembledCoReceipt {
+    pub co_receipt: CoReceipt,
+    pub fill: CounterpartyFill,
+    /// Real Lean-emitted `conservation_k4.wprog` `ZkSlab` proof binding the 2-party transfer and
+    /// era-pinned burned fee.
+    pub conservation: ConservationK4Proof,
+}
+
+fn deltas_encoding(deltas: &[AssetDelta]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + deltas.len() * 16);
+    out.extend_from_slice(&(deltas.len() as u64).to_le_bytes());
+    for d in deltas {
+        out.extend_from_slice(&d.asset.to_le_bytes());
+        out.extend_from_slice(&d.delta.to_le_bytes());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn co_receipt_leg_a_statement(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: &Digest50,
+    post_commit_a: &Digest50,
+    delta_a: &[AssetDelta],
+    leg_a_vk: &Digest50,
+    leg_a_inner_pub_io: &[u64],
+    membrane_vk_digest: &Digest50,
+    required_c_membrane: Option<&Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    cap_handoff_digest: Option<&Digest50>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"panzk-zkvm/co-receipt/leg-a/v2");
+    out.extend_from_slice(&words_bytes(&[owner_a, bushel_id, instance_id]));
+    out.extend_from_slice(pre_commit_a);
+    out.extend_from_slice(post_commit_a);
+    out.extend_from_slice(&deltas_encoding(delta_a));
+    out.extend_from_slice(leg_a_vk);
+    out.extend_from_slice(&(leg_a_inner_pub_io.len() as u64).to_le_bytes());
+    out.extend_from_slice(&words_bytes(leg_a_inner_pub_io));
+    out.extend_from_slice(membrane_vk_digest);
+    match required_c_membrane {
+        Some(cm) => {
+            out.push(1);
+            out.extend_from_slice(cm);
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&hole_predicate.to_bytes());
+    match expiry_era {
+        Some(exp) => {
+            out.push(1);
+            out.extend_from_slice(&exp.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    match cap_handoff_digest {
+        Some(hd) => {
+            out.push(1);
+            out.extend_from_slice(hd);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn co_receipt_leg_b_statement(
+    owner_b: PrincipalId,
+    pre_commit_b: &Digest50,
+    post_commit_b: &Digest50,
+    delta_b: &[AssetDelta],
+    leg_b_vk: &Digest50,
+    leg_b_inner_pub_io: &[u64],
+    fill_stmt: &MembraneFillStatement,
+    cap_handoff_digest: Option<&Digest50>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"panzk-zkvm/co-receipt/leg-b/v2");
+    out.extend_from_slice(&owner_b.to_le_bytes());
+    out.extend_from_slice(pre_commit_b);
+    out.extend_from_slice(post_commit_b);
+    out.extend_from_slice(&deltas_encoding(delta_b));
+    out.extend_from_slice(leg_b_vk);
+    out.extend_from_slice(&(leg_b_inner_pub_io.len() as u64).to_le_bytes());
+    out.extend_from_slice(&words_bytes(leg_b_inner_pub_io));
+    out.extend_from_slice(&fill_stmt.to_bytes());
+    match cap_handoff_digest {
+        Some(hd) => {
+            out.push(1);
+            out.extend_from_slice(hd);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+impl CoReceipt {
+    /// Canonical 50-byte digest of the bound [`CapHandoff`], if any.
+    pub fn cap_handoff_digest(&self) -> Option<Digest50> {
+        self.cap_handoff.as_ref().map(|h| h.digest(self.owner_a))
+    }
+
+    fn leg_a_statement(&self) -> Vec<u8> {
+        let hd = self.cap_handoff_digest();
+        co_receipt_leg_a_statement(
+            self.owner_a,
+            self.bushel_id,
+            self.instance_id,
+            &self.pre_commit_a,
+            &self.post_commit_a,
+            &self.delta_a,
+            &self.leg_a_vk,
+            &self.leg_a_inner_pub_io,
+            &self.membrane_vk.vk_digest,
+            self.required_c_membrane.as_ref(),
+            self.hole_predicate,
+            self.expiry_era,
+            hd.as_ref(),
+        )
+    }
+
+    /// Canonical 50-byte commitment to Party A's public `CoReceipt`.
+    pub fn digest(&self) -> Digest50 {
+        let stmt = self.leg_a_statement();
+        digest50(b"bushel.co_receipt.v1", &[&stmt, &self.port_ticket.anchor])
+    }
+}
+
+impl CounterpartyFill {
+    fn leg_b_statement(&self, cap_handoff_digest: Option<&Digest50>) -> Vec<u8> {
+        co_receipt_leg_b_statement(
+            self.owner_b,
+            &self.pre_commit_b,
+            &self.post_commit_b,
+            &self.delta_b,
+            &self.leg_b_vk,
+            &self.leg_b_inner_pub_io,
+            &self.fill_stmt,
+            cap_handoff_digest,
+        )
+    }
+}
+
+impl AssembledCoReceipt {
+    /// Pair of nullifiers (`[pre_commit_a, pre_commit_b]`) carried in the `Small` spine envelope.
+    pub fn nfs(&self) -> [Digest50; 2] {
+        [self.co_receipt.pre_commit_a, self.fill.pre_commit_b]
+    }
+
+    /// Pair of output commitments (`[post_commit_a, post_commit_b]`) carried in the `Small` envelope.
+    pub fn cms(&self) -> [Digest50; 2] {
+        [self.co_receipt.post_commit_a, self.fill.post_commit_b]
+    }
+
+    /// Canonical 50-byte digest of the assembled 2-party proof.
+    pub fn digest(&self) -> Digest50 {
+        let co_d = self.co_receipt.digest();
+        let hd = self.co_receipt.cap_handoff_digest();
+        let b_stmt = self.fill.leg_b_statement(hd.as_ref());
+        let cons_words: Vec<u8> = ConservationK4Proof::input_words(
+            self.conservation.native_asset,
+            self.conservation.fee,
+            &self.conservation.legs,
+        )
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+        digest50(
+            b"bushel.co_receipt.assembled.v1",
+            &[&co_d, &b_stmt, &self.conservation.anchor_tct_root, &cons_words],
+        )
+    }
+}
+
+/// **Party A — Create an Asynchronous [`CoReceipt`] (`PendingForm`):**
+///
+/// Uses ONLY Party A's private interior state (`init_bal_a`), the agreed blinded port value
+/// `[port_asset, port_amount, port_price]`, and blinding salt `r_port` (Party A NEVER sees
+/// Party B's private vault balance or membrane witness!).
+#[allow(clippy::too_many_arguments)]
+pub fn create_co_receipt(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: Digest50,
+    post_commit_a: Digest50,
+    init_bal_a: u64,
+    port_asset: BushelId,
+    port_amount: u64,
+    port_price: u64,
+    r_port: &PortSalt256,
+    membrane_vk: ResidualCircuitVk,
+    required_c_membrane: Option<Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<CoReceipt, CoReceiptError> {
+    create_co_receipt_with_handoff(
+        owner_a,
+        bushel_id,
+        instance_id,
+        pre_commit_a,
+        post_commit_a,
+        init_bal_a,
+        port_asset,
+        port_amount,
+        port_price,
+        r_port,
+        membrane_vk,
+        required_c_membrane,
+        hole_predicate,
+        expiry_era,
+        None,
+        profile,
+        mode,
+        seed,
+    )
+}
+
+/// **Party A — Create a Parametric Asynchronous [`CoReceipt`] Using Any `MetaBushel`-Registered
+/// Blinded-Port Leg Circuit `leg_a_circuit`:**
+///
+/// Generalizes [`create_co_receipt_with_handoff`] beyond the canonical buyer fixture so ANY
+/// [`LoadedSlabCircuit`] registered as a method `vk` in a bushel's `MetaState` (binding `C_port`
+/// as its trailing 7 public I/O words) can serve as Party A's blinded leg.
+#[allow(clippy::too_many_arguments)]
+pub fn create_co_receipt_parametric(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: Digest50,
+    post_commit_a: Digest50,
+    delta_a: Vec<AssetDelta>,
+    leg_a_circuit: &LoadedSlabCircuit,
+    port_words_a: &[usize],
+    inner_witness_a: &[u64],
+    inner_pub_io_a: &[u64],
+    y_port: &[u64],
+    r_port: &PortSalt256,
+    membrane_vk: ResidualCircuitVk,
+    required_c_membrane: Option<Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    cap_handoff: Option<CapHandoff>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<CoReceipt, CoReceiptError> {
+    if y_port.is_empty() || y_port.len() > MAX_BLIND_PORT_WORDS || port_words_a.len() != y_port.len() {
+        return Err(CoReceiptError::InvalidPortWidth {
+            expected: y_port.len(),
+            got: port_words_a.len(),
+        });
+    }
+    let handoff_digest = cap_handoff.as_ref().map(|h| h.digest(owner_a));
+    let effective_salt = match &handoff_digest {
+        Some(hd) => derive_handoff_port_salt(r_port, hd),
+        None => *r_port,
+    };
+    let port_ticket = PortAnchorTicket::seal(y_port, &effective_salt)
+        .ok_or(CoReceiptError::InvalidWitness("failed to seal port ticket"))?;
+    let leg_a_vk = *leg_a_circuit.digest50();
+    let pub_stmt = co_receipt_leg_a_statement(
+        owner_a,
+        bushel_id,
+        instance_id,
+        &pre_commit_a,
+        &post_commit_a,
+        &delta_a,
+        &leg_a_vk,
+        inner_pub_io_a,
+        &membrane_vk.vk_digest,
+        required_c_membrane.as_ref(),
+        hole_predicate,
+        expiry_era,
+        handoff_digest.as_ref(),
+    );
+    let spec_a = BlindedPortLegSpec {
+        side: PortSide::Left,
+        circuit: leg_a_circuit,
+        inner_pub_io: inner_pub_io_a,
+        public_statement: &pub_stmt,
+        profile,
+        mode,
+    };
+    let mut rng = XofRng::from_seed(seed);
+    let leg_a_proof = prove_blinded_port_leg(
+        &spec_a,
+        port_words_a,
+        inner_witness_a,
+        &effective_salt,
+        &port_ticket.anchor,
+        &mut rng,
+    )?;
+    Ok(CoReceipt {
+        owner_a,
+        bushel_id,
+        instance_id,
+        pre_commit_a,
+        post_commit_a,
+        delta_a,
+        port_ticket,
+        leg_a_vk,
+        leg_a_inner_pub_io: inner_pub_io_a.to_vec(),
+        leg_a_proof,
+        membrane_vk,
+        required_c_membrane,
+        hole_predicate,
+        expiry_era,
+        cap_handoff,
+        profile,
+        mode,
+    })
+}
+
+/// **Party A — Create an Asynchronous [`CoReceipt`] with an Optional Atomic [`CapHandoff`]:**
+///
+/// Uses Lean's canonical pinned `BUYER_LEG_SLBC` fixture. When `cap_handoff` is `Some(h)`, mixes
+/// `h.digest(owner_a)` into both the salted `BlindedPort` commitment (`derive_handoff_port_salt`)
+/// and Party A's pre-challenge leg statement so Party A can atomically pay/settle AND introduce
+/// Party B to a capability slot in one 2-party blind turn.
+#[allow(clippy::too_many_arguments)]
+pub fn create_co_receipt_with_handoff(
+    owner_a: PrincipalId,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    pre_commit_a: Digest50,
+    post_commit_a: Digest50,
+    init_bal_a: u64,
+    port_asset: BushelId,
+    port_amount: u64,
+    port_price: u64,
+    r_port: &PortSalt256,
+    membrane_vk: ResidualCircuitVk,
+    required_c_membrane: Option<Digest50>,
+    hole_predicate: HolePredicate,
+    expiry_era: Option<u64>,
+    cap_handoff: Option<CapHandoff>,
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<CoReceipt, CoReceiptError> {
+    if port_amount == 0 || port_amount > BUYER_SPEND_CAP || port_amount > init_bal_a {
+        return Err(CoReceiptError::InvalidWitness(
+            "port_amount must be in 1..=min(BUYER_SPEND_CAP, init_bal_a)",
+        ));
+    }
+    if port_price & 1 != 0 {
+        return Err(CoReceiptError::InvalidWitness("buyer leg requires even port_price"));
+    }
+    let y_port = [port_asset, port_amount, port_price];
+    let delta_a = vec![AssetDelta {
+        asset: port_asset,
+        delta: 0u64.wrapping_sub(port_amount),
+    }];
+    let buyer_circuit = pinned_buyer_leg_circuit()?;
+    let wit_a = [
+        init_bal_a,
+        init_bal_a - port_amount,
+        BUYER_SPEND_CAP - port_amount,
+        port_asset,
+        port_amount,
+        port_price,
+        BUYER_SPEND_CAP,
+    ];
+    create_co_receipt_parametric(
+        owner_a,
+        bushel_id,
+        instance_id,
+        pre_commit_a,
+        post_commit_a,
+        delta_a,
+        buyer_circuit,
+        &BUYER_PORT_WORDS,
+        &wit_a,
+        &[],
+        &y_port,
+        r_port,
+        membrane_vk,
+        required_c_membrane,
+        hole_predicate,
+        expiry_era,
+        cap_handoff,
+        profile,
+        mode,
+        seed,
+    )
+}
+
+/// **Party B — Independently Fill Party A's [`CoReceipt`] Using Any `MetaBushel`-Registered
+/// Blinded-Port Leg Circuit `leg_b_circuit`:**
+///
+/// Generalizes [`fill_co_receipt`] so ANY [`LoadedSlabCircuit`] registered as a method `vk` in
+/// the bushel's `MetaState` (binding `C_port` as its trailing 7 public I/O words) can serve as
+/// Party B's blinded leg.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_co_receipt_parametric(
+    co_receipt: &CoReceipt,
+    owner_b: PrincipalId,
+    pre_commit_b: Digest50,
+    post_commit_b: Digest50,
+    leg_b_circuit: &LoadedSlabCircuit,
+    port_words_b: &[usize],
+    inner_witness_b: &[u64],
+    inner_pub_io_b: &[u64],
+    y_port: &[u64],
+    r_port: &PortSalt256,
+    captured_membrane: &CapturedMembrane,
+    counterparty_holes: &[u64],
+    seed_membrane: [u8; 32],
+    seed_port: [u8; 32],
+) -> Result<CounterpartyFill, CoReceiptError> {
+    if y_port.len() != co_receipt.port_ticket.port_words || port_words_b.len() != y_port.len() {
+        return Err(CoReceiptError::InvalidPortWidth {
+            expected: co_receipt.port_ticket.port_words,
+            got: port_words_b.len(),
+        });
+    }
+    if let Some(h) = &co_receipt.cap_handoff {
+        if h.child.holder != owner_b {
+            return Err(CoReceiptError::CapHandoffMismatch(
+                "cap_handoff.child.holder != owner_b",
+            ));
+        }
+    }
+    let handoff_digest = co_receipt.cap_handoff_digest();
+    let effective_salt = match &handoff_digest {
+        Some(hd) => derive_handoff_port_salt(r_port, hd),
+        None => *r_port,
+    };
+    if compute_blinded_port_anchor(y_port, &effective_salt) != co_receipt.port_ticket.anchor {
+        return Err(CoReceiptError::PortAnchorMismatch);
+    }
+    if captured_membrane.vk_residual.vk_digest != co_receipt.membrane_vk.vk_digest {
+        return Err(CoReceiptError::MembraneVkMismatch);
+    }
+    if let Some(req_cm) = co_receipt.required_c_membrane {
+        if captured_membrane.c_membrane != req_cm {
+            return Err(CoReceiptError::MembraneCommitmentMismatch);
+        }
+    }
+    let delta_b = negate_deltas(&co_receipt.delta_a)?;
+    let expected_transfer_amount = single_debit(&co_receipt.delta_a).map(|(_, amt)| amt);
+    let (fill_stmt, fill_proof) = prove_membrane_fill_with_mode(
+        captured_membrane,
+        counterparty_holes,
+        co_receipt.profile,
+        co_receipt.mode,
+        seed_membrane,
+    )?;
+    co_receipt.hole_predicate.check(&fill_stmt, expected_transfer_amount)?;
+
+    let leg_b_vk = *leg_b_circuit.digest50();
+    let pub_stmt_b = co_receipt_leg_b_statement(
+        owner_b,
+        &pre_commit_b,
+        &post_commit_b,
+        &delta_b,
+        &leg_b_vk,
+        inner_pub_io_b,
+        &fill_stmt,
+        handoff_digest.as_ref(),
+    );
+    let spec_b = BlindedPortLegSpec {
+        side: PortSide::Right,
+        circuit: leg_b_circuit,
+        inner_pub_io: inner_pub_io_b,
+        public_statement: &pub_stmt_b,
+        profile: co_receipt.profile,
+        mode: co_receipt.mode,
+    };
+    let mut rng_b = XofRng::from_seed(seed_port);
+    let leg_b_proof = prove_blinded_port_leg(
+        &spec_b,
+        port_words_b,
+        inner_witness_b,
+        &effective_salt,
+        &co_receipt.port_ticket.anchor,
+        &mut rng_b,
+    )?;
+    Ok(CounterpartyFill {
+        owner_b,
+        pre_commit_b,
+        post_commit_b,
+        delta_b,
+        leg_b_vk,
+        leg_b_inner_pub_io: inner_pub_io_b.to_vec(),
+        leg_b_proof,
+        fill_stmt,
+        fill_proof,
+    })
+}
+
+/// **Party B — Independently Fill Party A's [`CoReceipt`]:**
+///
+/// Uses ONLY Party A's public [`CoReceipt`], Party B's own private balance `init_bal_b`, Party B's
+/// captured residual membrane [`CapturedMembrane`], Lean's canonical pinned `SELLER_LEG_SLBC`, and
+/// the shared blinded port opening `(port_asset, port_amount, port_price, r_port)` — Party B NEVER
+/// sees Party A's `init_bal_a`!
+#[allow(clippy::too_many_arguments)]
+pub fn fill_co_receipt(
+    co_receipt: &CoReceipt,
+    owner_b: PrincipalId,
+    pre_commit_b: Digest50,
+    post_commit_b: Digest50,
+    init_bal_b: u64,
+    port_asset: BushelId,
+    port_amount: u64,
+    port_price: u64,
+    r_port: &PortSalt256,
+    captured_membrane: &CapturedMembrane,
+    counterparty_holes: &[u64],
+    seed_membrane: [u8; 32],
+    seed_port: [u8; 32],
+) -> Result<CounterpartyFill, CoReceiptError> {
+    if (port_asset ^ SELLER_ASSET_PREFIX) & SELLER_ASSET_PREFIX_MASK != 0 {
+        return Err(CoReceiptError::InvalidWitness(
+            "seller leg requires port_asset in 0xA55E_0000..=0xA55E_FFFF",
+        ));
+    }
+    let post_bal_b = init_bal_b
+        .checked_add(port_amount)
+        .ok_or(CoReceiptError::InvalidWitness("seller post balance overflow"))?;
+    let y_port = [port_asset, port_amount, port_price];
+    let seller_circuit = pinned_seller_leg_circuit()?;
+    let wit_b = [port_asset, port_amount, port_price, init_bal_b, post_bal_b, 0];
+    fill_co_receipt_parametric(
+        co_receipt,
+        owner_b,
+        pre_commit_b,
+        post_commit_b,
+        seller_circuit,
+        &SELLER_PORT_WORDS,
+        &wit_b,
+        &[],
+        &y_port,
+        r_port,
+        captured_membrane,
+        counterparty_holes,
+        seed_membrane,
+        seed_port,
+    )
+}
+
+/// Build the canonical sorted 4-leg `conservation_k4.wprog` vector for a 2-party transfer of
+/// `(traded_asset, traded_amount)` paired with a burned `fee` on `native_asset`.
+fn build_co_receipt_conservation_legs(
+    native_asset: u64,
+    fee: u64,
+    native_fee_input: u64,
+    traded_asset: u64,
+    traded_amount: u64,
+) -> Result<[ConservationK4Leg; 4], CoReceiptError> {
+    if native_fee_input < fee {
+        return Err(CoReceiptError::ConservationMismatch(
+            "native_fee_input < era-pinned fee".into(),
+        ));
+    }
+    let fee_change = native_fee_input - fee;
+    if traded_asset == native_asset {
+        Ok([
+            ConservationK4Leg { asset: native_asset, amount: native_fee_input, is_output: false, same_next: true },
+            ConservationK4Leg { asset: native_asset, amount: fee_change, is_output: true, same_next: true },
+            ConservationK4Leg { asset: native_asset, amount: traded_amount, is_output: false, same_next: true },
+            ConservationK4Leg { asset: native_asset, amount: traded_amount, is_output: true, same_next: false },
+        ])
+    } else if native_asset < traded_asset {
+        Ok([
+            ConservationK4Leg { asset: native_asset, amount: native_fee_input, is_output: false, same_next: true },
+            ConservationK4Leg { asset: native_asset, amount: fee_change, is_output: true, same_next: false },
+            ConservationK4Leg { asset: traded_asset, amount: traded_amount, is_output: false, same_next: true },
+            ConservationK4Leg { asset: traded_asset, amount: traded_amount, is_output: true, same_next: false },
+        ])
+    } else {
+        Ok([
+            ConservationK4Leg { asset: traded_asset, amount: traded_amount, is_output: false, same_next: true },
+            ConservationK4Leg { asset: traded_asset, amount: traded_amount, is_output: true, same_next: false },
+            ConservationK4Leg { asset: native_asset, amount: native_fee_input, is_output: false, same_next: true },
+            ConservationK4Leg { asset: native_asset, amount: fee_change, is_output: true, same_next: false },
+        ])
+    }
+}
+
+/// Verify the 2-party `(CoReceipt, CounterpartyFill)` pair against explicit caller-resolved
+/// [`LoadedSlabCircuit`] leg circuits (e.g., resolved from a bushel's `MetaState.method_table`):
+/// checks exact `MixedJoint` delta cancellation, circuit `vk` digest pins, two-prover
+/// `BlindedPortZk` composition on `(leg_a_circuit, leg_b_circuit)`, and the `1st Futamura`
+/// residual `.slbc` membrane fill + [`HolePredicate`].
+pub fn verify_co_receipt_pair_with_circuits(
+    co_receipt: &CoReceipt,
+    fill: &CounterpartyFill,
+    leg_a_circuit: &LoadedSlabCircuit,
+    leg_b_circuit: &LoadedSlabCircuit,
+) -> Result<(BushelId, u64), CoReceiptError> {
+    if co_receipt.port_ticket.port_words == 0
+        || co_receipt.port_ticket.port_words > MAX_BLIND_PORT_WORDS
+    {
+        return Err(CoReceiptError::InvalidPortWidth {
+            expected: MAX_BLIND_PORT_WORDS,
+            got: co_receipt.port_ticket.port_words,
+        });
+    }
+    if *leg_a_circuit.digest50() != co_receipt.leg_a_vk {
+        return Err(CoReceiptError::LegCircuitVkMismatch {
+            side: PortSide::Left,
+            expected: co_receipt.leg_a_vk,
+            got: *leg_a_circuit.digest50(),
+        });
+    }
+    if *leg_b_circuit.digest50() != fill.leg_b_vk {
+        return Err(CoReceiptError::LegCircuitVkMismatch {
+            side: PortSide::Right,
+            expected: fill.leg_b_vk,
+            got: *leg_b_circuit.digest50(),
+        });
+    }
+    let (traded_asset, traded_amount) = single_debit(&co_receipt.delta_a)
+        .ok_or(CoReceiptError::UnbalancedDeltas)?;
+
+    let mut combined = Vec::with_capacity(co_receipt.delta_a.len() + fill.delta_b.len());
+    combined.extend_from_slice(&co_receipt.delta_a);
+    combined.extend_from_slice(&fill.delta_b);
+    if !deltas_balanced(&combined) {
+        return Err(CoReceiptError::UnbalancedDeltas);
+    }
+
+    if let Some(req_cm) = co_receipt.required_c_membrane {
+        if fill.fill_stmt.c_membrane != req_cm {
+            return Err(CoReceiptError::MembraneCommitmentMismatch);
+        }
+    }
+    if fill.fill_stmt.vk_digest != co_receipt.membrane_vk.vk_digest {
+        return Err(CoReceiptError::MembraneVkMismatch);
+    }
+    verify_membrane_fill_with_mode(
+        &co_receipt.membrane_vk,
+        &fill.fill_stmt,
+        co_receipt.profile,
+        co_receipt.mode,
+        &fill.fill_proof,
+    )?;
+    co_receipt.hole_predicate.check(&fill.fill_stmt, Some(traded_amount))?;
+
+    if let Some(h) = &co_receipt.cap_handoff {
+        if h.child.holder != fill.owner_b {
+            return Err(CoReceiptError::CapHandoffMismatch(
+                "cap_handoff.child.holder != fill.owner_b",
+            ));
+        }
+    }
+    let handoff_digest = co_receipt.cap_handoff_digest();
+    let stmt_a = co_receipt.leg_a_statement();
+    let stmt_b = fill.leg_b_statement(handoff_digest.as_ref());
+    let spec_a = BlindedPortLegSpec {
+        side: PortSide::Left,
+        circuit: leg_a_circuit,
+        inner_pub_io: &co_receipt.leg_a_inner_pub_io,
+        public_statement: &stmt_a,
+        profile: co_receipt.profile,
+        mode: co_receipt.mode,
+    };
+    let spec_b = BlindedPortLegSpec {
+        side: PortSide::Right,
+        circuit: leg_b_circuit,
+        inner_pub_io: &fill.leg_b_inner_pub_io,
+        public_statement: &stmt_b,
+        profile: co_receipt.profile,
+        mode: co_receipt.mode,
+    };
+    verify_blinded_port_composition(
+        &co_receipt.port_ticket.anchor,
+        &spec_a,
+        &co_receipt.leg_a_proof,
+        &spec_b,
+        &fill.leg_b_proof,
+    )?;
+
+    Ok((traded_asset, traded_amount))
+}
+
+/// Verify the 2-party `(CoReceipt, CounterpartyFill)` pair independently of any spine block
+/// against the canonical pinned Lean `BUYER_LEG_SLBC` / `SELLER_LEG_SLBC` fixtures.
+pub fn verify_co_receipt_pair(
+    co_receipt: &CoReceipt,
+    fill: &CounterpartyFill,
+) -> Result<(BushelId, u64), CoReceiptError> {
+    let buyer_circuit = pinned_buyer_leg_circuit()?;
+    let seller_circuit = pinned_seller_leg_circuit()?;
+    verify_co_receipt_pair_with_circuits(co_receipt, fill, buyer_circuit, seller_circuit)
+}
+
+/// **Public Assembler (Zero Private Witnesses!) — Assemble a Verified Parametric 2-Party [`TurnEnvelope`]:**
+///
+/// Like [`assemble_co_receipt_turn`], but verifies against explicit `MetaBushel`-registered
+/// `(leg_a_circuit, leg_b_circuit)` circuits.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_co_receipt_turn_with_circuits<P>(
+    co_receipt: CoReceipt,
+    fill: CounterpartyFill,
+    leg_a_circuit: &LoadedSlabCircuit,
+    leg_b_circuit: &LoadedSlabCircuit,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    native_fee_input: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError> {
+    let (traded_asset, traded_amount) =
+        verify_co_receipt_pair_with_circuits(&co_receipt, &fill, leg_a_circuit, leg_b_circuit)?;
+    let legs = build_co_receipt_conservation_legs(
+        native_asset,
+        fee,
+        native_fee_input,
+        traded_asset,
+        traded_amount,
+    )?;
+    let nfs = vec![co_receipt.pre_commit_a, fill.pre_commit_b];
+    let cms = vec![co_receipt.post_commit_a, fill.post_commit_b];
+    let conservation = prove_conservation_k4_proof(
+        anchor_tct_root,
+        era_idx,
+        EnvelopeBucket::Small,
+        &nfs,
+        &cms,
+        co_receipt.expiry_era,
+        native_asset,
+        fee,
+        legs,
+        co_receipt.profile,
+        co_receipt.mode,
+        seed_conservation,
+    )?;
+    let expiry_era = co_receipt.expiry_era;
+    let assembled = AssembledCoReceipt { co_receipt, fill, conservation };
+    Ok(TurnEnvelope {
+        nfs,
+        cms,
+        era_idx,
+        bucket: EnvelopeBucket::Small,
+        expiry_era,
+        proof: TurnProof::CoReceipt(Box::new(assembled)),
+    })
+}
+
+/// **Public Assembler (Zero Private Witnesses!) — Assemble a Verified 2-Party [`TurnEnvelope`]:**
+///
+/// Any third-party assembler holding ONLY Party A's public [`CoReceipt`] and Party B's public
+/// [`CounterpartyFill`] verifies both half-turns against `BUYER_LEG_SLBC`/`SELLER_LEG_SLBC`,
+/// proves `conservation_k4.wprog` at the era-pinned burned fee, and emits a ready-to-include
+/// [`TurnEnvelope`] (`EnvelopeBucket::Small`) for [`crate::layerless_spine::LayerlessSpineHost`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_co_receipt_turn<P>(
+    co_receipt: CoReceipt,
+    fill: CounterpartyFill,
+    anchor_tct_root: Digest50,
+    era_idx: u8,
+    native_asset: u64,
+    fee: u64,
+    native_fee_input: u64,
+    seed_conservation: [u8; 32],
+) -> Result<TurnEnvelope<P>, CoReceiptError> {
+    let buyer_circuit = pinned_buyer_leg_circuit()?;
+    let seller_circuit = pinned_seller_leg_circuit()?;
+    assemble_co_receipt_turn_with_circuits(
+        co_receipt,
+        fill,
+        buyer_circuit,
+        seller_circuit,
+        anchor_tct_root,
+        era_idx,
+        native_asset,
+        fee,
+        native_fee_input,
+        seed_conservation,
+    )
+}
+
+/// Verify an [`AssembledCoReceipt`] end-to-end against explicit `MetaBushel`-resolved leg circuits
+/// and spine envelope parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_assembled_co_receipt_with_circuits(
+    assembled: &AssembledCoReceipt,
+    leg_a_circuit: &LoadedSlabCircuit,
+    leg_b_circuit: &LoadedSlabCircuit,
+    pinned_tct_root: &Digest50,
+    era_idx: u8,
+    current_era: u64,
+    native_asset: u64,
+    expected_fee: u64,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+) -> Result<(BushelId, u64), CoReceiptError> {
+    if let Some(exp) = assembled.co_receipt.expiry_era {
+        if current_era > exp {
+            return Err(CoReceiptError::ExpiredCoReceipt { expiry_era: exp, current_era });
+        }
+    }
+    if nfs != assembled.nfs() || cms != assembled.cms() {
+        return Err(CoReceiptError::ConservationMismatch(
+            "envelope nfs/cms do not match CoReceipt pre/post commitments".into(),
+        ));
+    }
+    let (traded_asset, traded_amount) = verify_co_receipt_pair_with_circuits(
+        &assembled.co_receipt,
+        &assembled.fill,
+        leg_a_circuit,
+        leg_b_circuit,
+    )?;
+
+    let cons = &assembled.conservation;
+    if &cons.anchor_tct_root != pinned_tct_root {
+        return Err(CoReceiptError::ConservationMismatch("anchor_tct_root mismatch".into()));
+    }
+    if cons.native_asset != native_asset || cons.fee != expected_fee {
+        return Err(CoReceiptError::ConservationMismatch(
+            "native_asset or era-pinned fee mismatch".into(),
+        ));
+    }
+    // Verify that the conservation legs genuinely carry Party A's debit and Party B's credit.
+    let has_in = cons
+        .legs
+        .iter()
+        .any(|l| l.asset == traded_asset && !l.is_output && l.amount == traded_amount);
+    let has_out = cons
+        .legs
+        .iter()
+        .any(|l| l.asset == traded_asset && l.is_output && l.amount == traded_amount);
+    if !has_in || !has_out {
+        return Err(CoReceiptError::ConservationMismatch(
+            "conservation_k4 legs do not bind the co-receipt's traded asset transfer".into(),
+        ));
+    }
+
+    verify_conservation_k4_proof(
+        cons,
+        era_idx,
+        EnvelopeBucket::Small,
+        nfs,
+        cms,
+        assembled.co_receipt.expiry_era,
+        assembled.co_receipt.profile,
+        assembled.co_receipt.mode,
+    )?;
+
+    Ok((traded_asset, traded_amount))
+}
+
+/// Verify an [`AssembledCoReceipt`] end-to-end against canonical `BUYER_LEG_SLBC`/`SELLER_LEG_SLBC`
+/// and spine envelope parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_assembled_co_receipt(
+    assembled: &AssembledCoReceipt,
+    pinned_tct_root: &Digest50,
+    era_idx: u8,
+    current_era: u64,
+    native_asset: u64,
+    expected_fee: u64,
+    nfs: &[Digest50],
+    cms: &[Digest50],
+) -> Result<(BushelId, u64), CoReceiptError> {
+    let buyer_circuit = pinned_buyer_leg_circuit()?;
+    let seller_circuit = pinned_seller_leg_circuit()?;
+    verify_assembled_co_receipt_with_circuits(
+        assembled,
+        buyer_circuit,
+        seller_circuit,
+        pinned_tct_root,
+        era_idx,
+        current_era,
+        native_asset,
+        expected_fee,
+        nfs,
+        cms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bushel_host::{
+        AnchorView, BushelHost, FloorChecker, MacKeyring, MetaState, OrderingDomain, table_digest,
+    };
+    use crate::residual_membrane::{canonical_vault_caveat_spec, capture_membrane};
+    use dsig_slab::blinded_port::sample_port_salt;
+
+    #[derive(Clone, Copy)]
+    struct AcceptFloor;
+    impl FloorChecker for AcceptFloor {
+        fn check(&self, _vk: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
+            cert == floor
+        }
+    }
+
+    const ALICE: PrincipalId = 101;
+    const BOB: PrincipalId = 202;
+    const PORT_ASSET: BushelId = 0xA55E_0042;
+    const NATIVE_ASSET: u64 = 1;
+
+    fn sample_captured_membrane(hidden: [u64; 2], salt: [u64; 4]) -> CapturedMembrane {
+        let (tables, spec) = canonical_vault_caveat_spec();
+        capture_membrane(&tables, &spec, &[0u64, 0x3, 100], &hidden, salt).unwrap()
+    }
+
+    #[test]
+    fn two_party_blind_co_receipt_assembly_succeeds_and_bushel_host_accepts() {
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::CosetBaseFold;
+        let mut rng = XofRng::from_seed([0x42; 32]);
+        let r_port = sample_port_salt(&mut rng);
+
+        // Party B captures her vault caveat membrane (`balance = 1000`, `tier = 2` -> `mult = 3`).
+        // Notice: `vk_residual` leaks ZERO bits about Party B's hidden balance or tier!
+        let cap_b = sample_captured_membrane([1_000, 2], [11, 22, 33, 44]);
+        let pub_vk = cap_b.vk_residual.clone();
+        let pub_c_membrane = cap_b.c_membrane;
+
+        // Shared blinded trade parameters: `asset = 0xA55E_0042`, `amount = 100`, `price = 4200`.
+        // Party A holds ONLY `init_bal_a = 90_000` (never shared with Party B!).
+        let pre_a = digest50(b"alice.pre", &[&[1]]);
+        let post_a = digest50(b"alice.post", &[&[2]]);
+        let co = create_co_receipt(
+            ALICE,
+            7,
+            1,
+            pre_a,
+            post_a,
+            90_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            pub_vk,
+            Some(pub_c_membrane),
+            HolePredicate {
+                require_accept_word: 1,
+                max_secondary_output: Some(500),
+                port_amount_hole_idx: Some(0),
+            },
+            Some(5), // mortal co-receipt expiring at era 5!
+            profile,
+            mode,
+            [0x11; 32],
+        )
+        .expect("Party A creates CoReceipt without Party B's witness");
+
+        // Party B holds ONLY `init_bal_b = 500_000` and her hidden membrane state (never sees `init_bal_a`!).
+        // Hole fill `[100, 1, 2]` -> `debit = 100 * 3 + 25 = 325 < 1000 - 50 = 950` -> `outputs = [1, 325]`.
+        let pre_b = digest50(b"bob.pre", &[&[3]]);
+        let post_b = digest50(b"bob.post", &[&[4]]);
+        let fill = fill_co_receipt(
+            &co,
+            BOB,
+            pre_b,
+            post_b,
+            500_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            &cap_b,
+            &[100, 1, 2],
+            [0x22; 32],
+            [0x33; 32],
+        )
+        .expect("Party B fills CoReceipt without Party A's witness");
+        assert_eq!(fill.fill_stmt.outputs, vec![1, 325]);
+
+        // Public stateless assembler (holding ZERO private witnesses!) builds the TurnEnvelope.
+        let anchor = [0xAA; 50];
+        let env: TurnEnvelope = assemble_co_receipt_turn(
+            co,
+            fill,
+            anchor,
+            1,
+            NATIVE_ASSET,
+            10,
+            50,
+            [0x44; 32],
+        )
+        .expect("public assembler verifies and packages CoReceipt turn");
+
+        assert!(env.well_shaped());
+        assert_eq!(env.expiry_era, Some(5));
+        let TurnProof::CoReceipt(assembled) = &env.proof else {
+            panic!("expected TurnProof::CoReceipt");
+        };
+        let (asset, amt) = verify_assembled_co_receipt(
+            assembled,
+            &anchor,
+            1,
+            1,
+            NATIVE_ASSET,
+            10,
+            &env.nfs,
+            &env.cms,
+        )
+        .expect("assembled 2-party CoReceipt verifies end-to-end");
+        assert_eq!((asset, amt), (PORT_ASSET, 100));
+
+        // BushelHost accepts and journals the assembled CoReceipt!
+        let meta = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [0u8; 50],
+            controller: ALICE,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let mut host = BushelHost::new(
+            MacKeyring::new(),
+            AcceptFloor,
+            meta,
+            AnchorView { root_era: 1, now_era: 1 },
+        );
+        let sub = host
+            .accept_co_receipt(assembled)
+            .expect("BushelHost accepts verified 2-party CoReceipt");
+        let acc = sub.accepted().expect("CoReceipt accepted into BushelHost journal");
+        assert_eq!(acc.nullifier, pre_a);
+        assert_eq!(acc.next_commit, post_a);
+        assert!(acc.deltas.is_empty(), "balanced 2-party MixedJoint nets to 0 deltas");
+        assert!(host.verify_log());
+
+        // Advancing BushelHost beyond expiry era 5 rejects re-submitting the expired CoReceipt!
+        host.set_anchor(AnchorView { root_era: 6, now_era: 6 });
+        assert!(host.accept_co_receipt(assembled).is_err());
+    }
+
+    #[test]
+    fn co_receipt_rejects_mismatched_delta_wrong_hole_predicate_and_tampered_port() {
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::Ligero;
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        let r_port = sample_port_salt(&mut rng);
+        let cap_b = sample_captured_membrane([1_000, 2], [5, 6, 7, 8]);
+
+        let pre_a = digest50(b"a.pre", &[&[1]]);
+        let post_a = digest50(b"a.post", &[&[2]]);
+        let pre_b = digest50(b"b.pre", &[&[3]]);
+        let post_b = digest50(b"b.post", &[&[4]]);
+
+        let co = create_co_receipt(
+            ALICE,
+            7,
+            2,
+            pre_a,
+            post_a,
+            80_000,
+            PORT_ASSET,
+            100,
+            200,
+            &r_port,
+            cap_b.vk_residual.clone(),
+            Some(cap_b.c_membrane),
+            HolePredicate {
+                require_accept_word: 1,
+                max_secondary_output: Some(400),
+                port_amount_hole_idx: Some(0),
+            },
+            None,
+            profile,
+            mode,
+            [0x51; 32],
+        )
+        .unwrap();
+
+        let good_fill = fill_co_receipt(
+            &co,
+            BOB,
+            pre_b,
+            post_b,
+            10_000,
+            PORT_ASSET,
+            100,
+            200,
+            &r_port,
+            &cap_b,
+            &[100, 1, 2],
+            [0x52; 32],
+            [0x53; 32],
+        )
+        .unwrap();
+        verify_co_receipt_pair(&co, &good_fill).expect("honest baseline passes");
+
+        // 1. Mismatched delta (`+99` instead of `+100`) MUST be rejected!
+        let mut bad_delta_fill = good_fill.clone();
+        bad_delta_fill.delta_b = vec![AssetDelta { asset: PORT_ASSET, delta: 99 }];
+        assert_eq!(
+            verify_co_receipt_pair(&co, &bad_delta_fill),
+            Err(CoReceiptError::UnbalancedDeltas)
+        );
+
+        // 2. Wrong hole predicate:
+        //    (a) Membrane evaluates `ok == 0` (vault balance 200 < debit 325) -> MUST fail!
+        let poor_cap_b = sample_captured_membrane([200, 2], [5, 6, 7, 8]);
+        let co_unpinned = create_co_receipt(
+            ALICE,
+            7,
+            2,
+            pre_a,
+            post_a,
+            80_000,
+            PORT_ASSET,
+            100,
+            200,
+            &r_port,
+            poor_cap_b.vk_residual.clone(),
+            None,
+            HolePredicate::default(),
+            None,
+            profile,
+            mode,
+            [0x54; 32],
+        )
+        .unwrap();
+        let err_pred = fill_co_receipt(
+            &co_unpinned,
+            BOB,
+            pre_b,
+            post_b,
+            10_000,
+            PORT_ASSET,
+            100,
+            200,
+            &r_port,
+            &poor_cap_b,
+            &[100, 1, 2],
+            [0x55; 32],
+            [0x56; 32],
+        );
+        assert!(matches!(err_pred, Err(CoReceiptError::HolePredicateRejected(_))));
+
+        //    (b) Even if Party B submits a valid membrane proof with `ok == 0` directly to the
+        //        verifier, `verify_co_receipt_pair` MUST reject it!
+        let (bad_stmt, bad_proof) = prove_membrane_fill_with_mode(
+            &poor_cap_b,
+            &[100, 1, 2],
+            profile,
+            mode,
+            [0x57; 32],
+        )
+        .unwrap();
+        assert_eq!(bad_stmt.outputs[0], 0);
+        let mut forged_pred_fill = good_fill.clone();
+        forged_pred_fill.fill_stmt = bad_stmt;
+        forged_pred_fill.fill_proof = bad_proof;
+        assert!(matches!(
+            verify_co_receipt_pair(&co_unpinned, &forged_pred_fill),
+            Err(CoReceiptError::HolePredicateRejected(_))
+        ));
+
+        //    (c) Wrong `c_membrane` against pinned `required_c_membrane` MUST fail!
+        assert_eq!(
+            verify_co_receipt_pair(&co, &forged_pred_fill),
+            Err(CoReceiptError::MembraneCommitmentMismatch)
+        );
+
+        // 3. Tampered port commitment (`C_port` flipped by 1 bit in the 50th byte) MUST fail!
+        let mut tampered_port_co = co.clone();
+        tampered_port_co.port_ticket.anchor[49] ^= 0x01;
+        assert!(matches!(
+            verify_co_receipt_pair(&tampered_port_co, &good_fill),
+            Err(CoReceiptError::BlindedPort(_))
+        ));
+
+        // 4. Splicing Party B's proof from a DIFFERENT port value (`amount = 101`) MUST fail!
+        let r_port2 = sample_port_salt(&mut rng);
+        let co_other = create_co_receipt(
+            ALICE,
+            7,
+            2,
+            pre_a,
+            post_a,
+            80_000,
+            PORT_ASSET,
+            101,
+            200,
+            &r_port2,
+            cap_b.vk_residual.clone(),
+            Some(cap_b.c_membrane),
+            HolePredicate::default(),
+            None,
+            profile,
+            mode,
+            [0x58; 32],
+        )
+        .unwrap();
+        let fill_other = fill_co_receipt(
+            &co_other,
+            BOB,
+            pre_b,
+            post_b,
+            10_000,
+            PORT_ASSET,
+            101,
+            200,
+            &r_port2,
+            &cap_b,
+            &[101, 1, 2],
+            [0x59; 32],
+            [0x5A; 32],
+        )
+        .unwrap();
+        assert!(verify_co_receipt_pair(&co, &fill_other).is_err());
+    }
+
+    #[test]
+    fn co_receipt_with_cap_handoff_atomically_settles_and_introduces_slot_and_rejects_tamper() {
+        use crate::bushel_host::{
+            AuthFailure, CallAuthority, CallEvidence, CapTable, CapTurn, GrantScope, HostOp,
+            LogEntry, META_BUSHEL_ID, Refusal, SignedCall, TAB_SETTLE_BIT, TabOp, TabParams,
+            cap_turn_message,
+        };
+
+        const ADMIN: PrincipalId = 10;
+        const CAROL: PrincipalId = 303;
+        const DAVE: PrincipalId = 404;
+        const TAB_BUSHEL: BushelId = 7;
+
+        let mut k = MacKeyring::new();
+        for p in [ADMIN, ALICE, BOB, CAROL, DAVE] {
+            k.enroll(p, [p as u8; 32]);
+        }
+        let meta = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [3u8; 50],
+            controller: ADMIN,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let sign = |caller: PrincipalId, target: (BushelId, InstanceId), seq: u64, op: HostOp| {
+            let mut c = SignedCall {
+                caller,
+                root: caller,
+                authority: CallAuthority::Chain(Vec::new()),
+                evidence: CallEvidence::default(),
+                bushel_id: target.0,
+                instance_id: target.1,
+                seq,
+                op,
+                tag: Vec::new(),
+            };
+            c.tag = k.tag(caller, &c.message()).unwrap();
+            c
+        };
+
+        let mut host = BushelHost::new(
+            k.clone(),
+            AcceptFloor,
+            meta.clone(),
+            AnchorView { root_era: 1, now_era: 1 },
+        );
+        let reg = sign(
+            ADMIN,
+            (META_BUSHEL_ID, TAB_BUSHEL),
+            0,
+            HostOp::Register { genesis: meta, cert: vec![3u8; 50] },
+        );
+        assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
+        let params = TabParams {
+            asset: TAB_BUSHEL,
+            budget: 1_000,
+            grace: 10,
+            expiry: 100,
+            payer: BOB,
+            payee: CAROL,
+        };
+        let open = sign(BOB, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        assert!(host.submit(&open).unwrap().accepted().is_some());
+
+        let alice_bob_grant = AuthGrant {
+            root: BOB,
+            holder: ALICE,
+            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            ops_mask: 1 << TAB_SETTLE_BIT,
+            offset: 0,
+            cap: 500,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let alice_carol_ptr = AuthGrant {
+            root: CAROL,
+            holder: ALICE,
+            scope: GrantScope::Any,
+            ops_mask: 0,
+            offset: 0,
+            cap: 0,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let genesis =
+            CapTable::genesis(&[(ALICE, 0, alice_bob_grant), (ALICE, 1, alice_carol_ptr)]).unwrap();
+        assert!(host.install_cap_genesis(genesis));
+        assert!(!host.caps().edge(CAROL, BOB));
+
+        // Party A (ALICE) builds an attenuated CapHandoff introducing CAROL to `[0, 100)` of BOB's escrow.
+        let child = AuthGrant {
+            root: BOB,
+            holder: CAROL,
+            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            ops_mask: 1 << TAB_SETTLE_BIT,
+            offset: 0,
+            cap: 100,
+            expiry_era: u64::MAX,
+            caveats: Vec::new(),
+        };
+        let cap_seq = host.cap_turn_seq(ALICE);
+        let handoff_turn = CapTurn::Delegate {
+            cap_slot: 0,
+            via_slot: 1,
+            child: child.clone(),
+            dst_slot: 0,
+        };
+        let handoff = CapHandoff {
+            cap_slot: 0,
+            via_slot: 1,
+            child,
+            dst_slot: 0,
+            cap_turn_seq: cap_seq,
+            cap_turn_tag: k.tag(ALICE, &cap_turn_message(ALICE, cap_seq, &handoff_turn)).unwrap(),
+        };
+
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::CosetBaseFold;
+        let mut rng = XofRng::from_seed([0x88; 32]);
+        let r_port = sample_port_salt(&mut rng);
+        let cap_carol = sample_captured_membrane([1_000, 2], [1, 3, 5, 7]);
+        let pre_a = digest50(b"handoff.alice.pre", &[&[1]]);
+        let post_a = digest50(b"handoff.alice.post", &[&[2]]);
+        let pre_b = digest50(b"handoff.carol.pre", &[&[3]]);
+        let post_b = digest50(b"handoff.carol.post", &[&[4]]);
+
+        let co = create_co_receipt_with_handoff(
+            ALICE,
+            TAB_BUSHEL,
+            1,
+            pre_a,
+            post_a,
+            90_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            cap_carol.vk_residual.clone(),
+            Some(cap_carol.c_membrane),
+            HolePredicate::default(),
+            Some(10),
+            Some(handoff),
+            profile,
+            mode,
+            [0x61; 32],
+        )
+        .expect("Party A creates CoReceipt bound to CapHandoff");
+
+        // Wrong counterparty (DAVE) cannot fill a CapHandoff addressed to CAROL!
+        let wrong_recipient = fill_co_receipt(
+            &co,
+            DAVE,
+            pre_b,
+            post_b,
+            500_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            &cap_carol,
+            &[100, 1, 2],
+            [0x62; 32],
+            [0x63; 32],
+        );
+        assert!(matches!(wrong_recipient, Err(CoReceiptError::CapHandoffMismatch(_))));
+
+        // Party B (CAROL) fills the CoReceipt, deriving the exact same handoff-salted port commitment.
+        let fill = fill_co_receipt(
+            &co,
+            CAROL,
+            pre_b,
+            post_b,
+            500_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            &cap_carol,
+            &[100, 1, 2],
+            [0x64; 32],
+            [0x65; 32],
+        )
+        .expect("CAROL fills CoReceipt with CapHandoff");
+
+        // Tampering the CapHandoff cap (100 -> 200) or stripping it MUST fail blinded-port verification!
+        let mut tampered_cap = co.clone();
+        tampered_cap.cap_handoff.as_mut().unwrap().child.cap = 200;
+        assert!(verify_co_receipt_pair(&tampered_cap, &fill).is_err());
+
+        let mut stripped = co.clone();
+        stripped.cap_handoff = None;
+        assert!(verify_co_receipt_pair(&stripped, &fill).is_err());
+
+        let anchor = [0xBB; 50];
+        let env: TurnEnvelope = assemble_co_receipt_turn(
+            co,
+            fill,
+            anchor,
+            1,
+            NATIVE_ASSET,
+            10,
+            50,
+            [0x66; 32],
+        )
+        .expect("stateless assembler packages CoReceipt+CapHandoff");
+        let TurnProof::CoReceipt(assembled) = &env.proof else {
+            panic!("expected TurnProof::CoReceipt");
+        };
+
+        // Atomicity check: if CAROL's dst_slot 0 is already occupied, NOTHING is applied or journaled.
+        let mut busy_host = host.clone();
+        let mint_seq = busy_host.cap_turn_seq(CAROL);
+        let mint_turn = CapTurn::Mint { slot: 0 };
+        let mint_tag = k.tag(CAROL, &cap_turn_message(CAROL, mint_seq, &mint_turn)).unwrap();
+        busy_host.cap_turn(CAROL, mint_seq, &mint_turn, &mint_tag).unwrap();
+        let log_len_before = busy_host.log().len();
+        assert!(busy_host.accept_co_receipt(assembled).is_err());
+        assert_eq!(busy_host.log().len(), log_len_before);
+        assert!(!busy_host.caps().edge(CAROL, BOB));
+
+        // On the honest host, accept_co_receipt atomically executes CapTurn::Delegate AND journals both!
+        let log_before = host.log().len();
+        let sub = host
+            .accept_co_receipt(assembled)
+            .expect("BushelHost atomically accepts CoReceipt + CapHandoff");
+        assert!(sub.accepted().is_some());
+        assert_eq!(host.log().len(), log_before + 2);
+        assert!(matches!(host.log()[log_before], LogEntry::CapTurn(_)));
+        assert!(matches!(host.log()[log_before + 1], LogEntry::Accepted(_)));
+        assert!(host.verify_log());
+        assert!(host.caps().edge(CAROL, BOB));
+
+        // Replaying the same assembled CoReceipt fails because ALICE's cap_turn_seq was consumed.
+        assert!(host.accept_co_receipt(assembled).is_err());
+
+        // CAROL immediately invokes BOB's escrow via slot 0 within `[0, 100)`, and is refused at 150!
+        let slot_call = |host: &BushelHost<MacKeyring, AcceptFloor>, tick: u64| {
+            let seq = host.tab_seq(TAB_BUSHEL, 1).unwrap();
+            let mut c = SignedCall {
+                caller: CAROL,
+                root: BOB,
+                authority: CallAuthority::Slot(0),
+                evidence: CallEvidence::default(),
+                bushel_id: TAB_BUSHEL,
+                instance_id: 1,
+                seq,
+                op: HostOp::Tab(TabOp::Settle { tick }),
+                tag: Vec::new(),
+            };
+            c.tag = k.tag(CAROL, &c.message()).unwrap();
+            c
+        };
+        assert!(host.submit(&slot_call(&host, 60)).unwrap().accepted().is_some());
+        assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
+        assert!(matches!(
+            host.submit(&slot_call(&host, 150)).unwrap().refusal(),
+            Some(Refusal::Tab(_))
+        ));
+
+        // ALICE revokes slot 0 -> CAROL's introduced slot is emptied and logged in the audit chain!
+        let rev_seq = host.cap_turn_seq(ALICE);
+        let rev_turn = CapTurn::Revoke { slot: 0 };
+        let rev_tag = k.tag(ALICE, &cap_turn_message(ALICE, rev_seq, &rev_turn)).unwrap();
+        let rev_sub = host.cap_turn_logged(ALICE, rev_seq, &rev_turn, &rev_tag).unwrap();
+        assert_eq!(rev_sub.cap_turn().unwrap().revoked_count, 1);
+        assert_eq!(
+            host.submit(&slot_call(&host, 80)).unwrap().refusal(),
+            Some(Refusal::Auth(AuthFailure::NoCapability))
+        );
+        assert!(host.verify_log());
+    }
+
+    #[test]
+    fn parametric_meta_bushel_vk_co_receipt_legs_accept_registered_and_reject_unregistered_vk() {
+        use crate::bushel_host::{
+            CallAuthority, CallEvidence, HostOp, META_BUSHEL_ID, MethodEntry, SignedCall,
+        };
+
+        const ADMIN: PrincipalId = 10;
+        const CUSTOM_BUSHEL: BushelId = 42;
+        let profile = BinZkProfile::Everyday80;
+        let mode = ZkPcsMode::CosetBaseFold;
+
+        let mut k = MacKeyring::new();
+        k.enroll(ADMIN, [ADMIN as u8; 32]);
+
+        // Load BUYER_LEG_SLBC as a registered MetaBushel method vk; intentionally omit SELLER_LEG_SLBC
+        // from CUSTOM_BUSHEL's method_table to prove enforcement is truly MetaState-driven!
+        let custom_leg = LoadedSlabCircuit::from_slbc_bytes(BUYER_LEG_SLBC).unwrap();
+        let custom_vk = *custom_leg.digest50();
+        let method_table = vec![MethodEntry {
+            selector: 1,
+            circuit: custom_vk,
+            confluent: false,
+            reads_era: false,
+        }];
+        let custom_meta = MetaState {
+            vk: table_digest(&method_table),
+            floor_spec: [5u8; 50],
+            controller: ADMIN,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table,
+            layout: [2u8; 50],
+            layout_epoch: 0,
+        };
+        let root_meta = MetaState {
+            vk: table_digest(&[]),
+            floor_spec: [5u8; 50],
+            controller: ADMIN,
+            anchor_domain: OrderingDomain::LocalPeer,
+            method_table: Vec::new(),
+            layout: [1u8; 50],
+            layout_epoch: 0,
+        };
+        let mut host = BushelHost::new(
+            k.clone(),
+            AcceptFloor,
+            root_meta,
+            AnchorView { root_era: 1, now_era: 1 },
+        );
+        let mut reg = SignedCall {
+            caller: ADMIN,
+            root: ADMIN,
+            authority: CallAuthority::Chain(Vec::new()),
+            evidence: CallEvidence::default(),
+            bushel_id: META_BUSHEL_ID,
+            instance_id: CUSTOM_BUSHEL,
+            seq: 0,
+            op: HostOp::Register { genesis: custom_meta, cert: vec![5u8; 50] },
+            tag: Vec::new(),
+        };
+        reg.tag = k.tag(ADMIN, &reg.message()).unwrap();
+        assert!(host.register_bushel(&reg).unwrap().accepted().is_some());
+        assert_eq!(host.register_method_circuit(custom_leg.clone()), custom_vk);
+
+        let mut rng = XofRng::from_seed([0xA5; 32]);
+        let r_port = sample_port_salt(&mut rng);
+        let cap_b = sample_captured_membrane([1_000, 2], [9, 8, 7, 6]);
+        let pre_a = digest50(b"param.alice.pre", &[&[1]]);
+        let post_a = digest50(b"param.alice.post", &[&[2]]);
+        let pre_b = digest50(b"param.bob.pre", &[&[3]]);
+        let post_b = digest50(b"param.bob.post", &[&[4]]);
+        let y_port = [PORT_ASSET, 100, 4200];
+        let wit_a = [
+            90_000,
+            90_000 - 100,
+            BUYER_SPEND_CAP - 100,
+            PORT_ASSET,
+            100,
+            4200,
+            BUYER_SPEND_CAP,
+        ];
+        // Both Party A (Left) AND Party B (Right) run `custom_leg` (`BUYER_LEG_SLBC`), which
+        // would unconditionally fail under hardcoded BUYER/SELLER legs!
+        let wit_b = [
+            70_000,
+            70_000 - 100,
+            BUYER_SPEND_CAP - 100,
+            PORT_ASSET,
+            100,
+            4200,
+            BUYER_SPEND_CAP,
+        ];
+
+        let co = create_co_receipt_parametric(
+            ALICE,
+            CUSTOM_BUSHEL,
+            1,
+            pre_a,
+            post_a,
+            vec![AssetDelta { asset: PORT_ASSET, delta: 0u64.wrapping_sub(100) }],
+            &custom_leg,
+            &BUYER_PORT_WORDS,
+            &wit_a,
+            &[],
+            &y_port,
+            &r_port,
+            cap_b.vk_residual.clone(),
+            Some(cap_b.c_membrane),
+            HolePredicate::default(),
+            Some(16),
+            None,
+            profile,
+            mode,
+            [0xA1; 32],
+        )
+        .expect("Party A proves custom MetaBushel leg vk");
+
+        let fill = fill_co_receipt_parametric(
+            &co,
+            BOB,
+            pre_b,
+            post_b,
+            &custom_leg,
+            &BUYER_PORT_WORDS,
+            &wit_b,
+            &[],
+            &y_port,
+            &r_port,
+            &cap_b,
+            &[100, 1, 2],
+            [0xA2; 32],
+            [0xA3; 32],
+        )
+        .expect("Party B proves custom MetaBushel leg vk on PortSide::Right");
+
+        // Hardcoded default pair rejects because leg B is NOT SELLER_LEG_SLBC!
+        assert!(matches!(
+            verify_co_receipt_pair(&co, &fill),
+            Err(CoReceiptError::LegCircuitVkMismatch { side: PortSide::Right, .. })
+        ));
+
+        let anchor = [0xCC; 50];
+        let env: TurnEnvelope = assemble_co_receipt_turn_with_circuits(
+            co.clone(),
+            fill,
+            &custom_leg,
+            &custom_leg,
+            anchor,
+            1,
+            NATIVE_ASSET,
+            10,
+            50,
+            [0xA4; 32],
+        )
+        .expect("parametric assembler succeeds with registered custom_leg vk");
+        let TurnProof::CoReceipt(assembled) = &env.proof else {
+            panic!("expected TurnProof::CoReceipt");
+        };
+        assert!(
+            host.accept_co_receipt(assembled).unwrap().accepted().is_some(),
+            "BushelHost must accept MetaBushel-registered custom leg vk"
+        );
+        assert!(host.verify_log());
+
+        // Negative tooth: filling the SAME CoReceipt with unregistered `SELLER_LEG_SLBC` vk is
+        // rejected by `BushelHost::accept_co_receipt` because CUSTOM_BUSHEL's method_table does
+        // not register SELLER_LEG_SLBC!
+        let unreg_fill = fill_co_receipt(
+            &co,
+            BOB,
+            digest50(b"param.bob.pre2", &[&[5]]),
+            digest50(b"param.bob.post2", &[&[6]]),
+            500_000,
+            PORT_ASSET,
+            100,
+            4200,
+            &r_port,
+            &cap_b,
+            &[100, 1, 2],
+            [0xA6; 32],
+            [0xA7; 32],
+        )
+        .unwrap();
+        let seller_leg = pinned_seller_leg_circuit().unwrap();
+        let unreg_env: TurnEnvelope = assemble_co_receipt_turn_with_circuits(
+            co,
+            unreg_fill,
+            &custom_leg,
+            seller_leg,
+            anchor,
+            1,
+            NATIVE_ASSET,
+            10,
+            50,
+            [0xA8; 32],
+        )
+        .unwrap();
+        let TurnProof::CoReceipt(unreg_assembled) = &unreg_env.proof else {
+            panic!("expected TurnProof::CoReceipt");
+        };
+        assert!(
+            host.accept_co_receipt(unreg_assembled).is_err(),
+            "BushelHost must reject leg vk absent from bushel MetaState.method_table"
+        );
+    }
+}
