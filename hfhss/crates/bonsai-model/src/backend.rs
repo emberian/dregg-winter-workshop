@@ -196,6 +196,7 @@ where
 /// accumulated signed product fits strictly inside `(-q/2, q/2)` for smaller moduli such as `M31`.
 pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_shift: u32) -> Vec<u64> {
     const M61_MOD: u64 = (1u64 << 61) - 1;
+    let p61_mod: u64 = dark_nonlin::field61::P61;
     let (n, k) = (proj.n, proj.k);
     assert_eq!(x_q.len(), t * k);
     assert_eq!(k % GROUP, 0);
@@ -203,7 +204,27 @@ pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_s
     let qi = q as i128;
     let qu = q as u128;
     let half = if scale_shift > 0 { 1i128 << (scale_shift - 1) } else { 0 };
-    let is_m61 = q == M61_MOD;
+    if q == M61_MOD || q == p61_mod {
+        let qs_all: Vec<u64> = proj
+            .q
+            .iter()
+            .map(|&qraw| {
+                let qs = if scale_shift == 0 {
+                    qraw
+                } else if qraw >= 0 {
+                    (qraw + half) >> scale_shift
+                } else {
+                    -((-qraw + half) >> scale_shift)
+                };
+                qs.rem_euclid(qi) as u64
+            })
+            .collect();
+        return if q == M61_MOD {
+            linear::gemm_m61_u64_scales(&proj.codes, &qs_all, n, k, x_q, t)
+        } else {
+            linear::gemm_fp61_u64_scales(&proj.codes, &qs_all, n, k, x_q, t)
+        };
+    }
     let can_lazy_u128 = q < (1u64 << 61);
     let mut out = vec![0u64; t * n];
     let mut row_codes = vec![0i8; k];
@@ -236,39 +257,7 @@ pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_s
         }
         for r in 0..t {
             let xr = &x_q[r * k..(r + 1) * k];
-            if is_m61 {
-                let mut acc = 0u128;
-                let mut res = 0u64;
-                for g in 0..ng {
-                    let base = g * GROUP;
-                    let mut gsum = 0i128;
-                    for j in 0..GROUP {
-                        gsum = gsum.wrapping_add((row_codes[base + j] as i128).wrapping_mul(xr[base + j] as i128));
-                    }
-                    // Branchless reduction mod M61 for |gsum| <= 128 * M61 < 2^68.
-                    let u = gsum.wrapping_add(128 * (M61_MOD as i128)) as u128;
-                    let lo = (u as u64) & M61_MOD;
-                    let hi = (u >> 61) as u64;
-                    let s = lo.wrapping_add(hi);
-                    let gm = if s >= M61_MOD { s.wrapping_sub(M61_MOD) } else { s };
-                    acc = acc.wrapping_add((qs_mod[g] as u128).wrapping_mul(gm as u128));
-                    if g % 32 == 31 || g + 1 == ng {
-                        // Fold u128 (< 2^127) mod M61
-                        let a0 = (acc as u64) & M61_MOD;
-                        let mid = ((acc >> 61) as u64) & M61_MOD;
-                        let top = (acc >> 122) as u64;
-                        let mut f = a0.wrapping_add(mid).wrapping_add(top);
-                        f = (f & M61_MOD).wrapping_add(f >> 61);
-                        if f >= M61_MOD {
-                            f = f.wrapping_sub(M61_MOD);
-                        }
-                        let sum = res.wrapping_add(f);
-                        res = if sum >= M61_MOD { sum.wrapping_sub(M61_MOD) } else { sum };
-                        acc = 0;
-                    }
-                }
-                out[r * n + row] = res;
-            } else if can_lazy_u128 {
+            if can_lazy_u128 {
                 let mut acc = 0u128;
                 let mut res = 0u128;
                 for g in 0..ng {
@@ -279,7 +268,7 @@ pub fn ternary_matvec_mod_q(proj: &ProjR, x_q: &[u64], t: usize, q: u64, scale_s
                     }
                     let gm = gsum.rem_euclid(qi) as u128;
                     acc = acc.wrapping_add((qs_mod[g] as u128).wrapping_mul(gm));
-                    if g % 32 == 31 || g + 1 == ng {
+                    if g % 64 == 63 || g + 1 == ng {
                         res = (res + (acc % qu)) % qu;
                         acc = 0;
                     }

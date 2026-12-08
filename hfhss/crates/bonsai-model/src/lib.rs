@@ -22,6 +22,7 @@ pub mod argmax;
 pub mod attn_rns;
 pub mod backend;
 pub mod config;
+pub mod fast_lm_head;
 pub mod hadamard;
 pub mod layer;
 pub mod layer_rns;

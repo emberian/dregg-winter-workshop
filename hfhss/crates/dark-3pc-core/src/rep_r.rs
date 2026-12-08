@@ -86,37 +86,21 @@ pub fn replicate_r<R: Ring>(p: &mut Party, seeds: &mut RepSeeds, x: &Aw<R>, clas
 /// `x a + x2 b` for `x`, `x2` (`m x k`) and `a`, `b` (`k x n`) row-major, in ring `R` ([`super::rep::gemm2_nn`]).
 pub fn gemm2_nn_r<R: Arith>(x: &[E<R>], a: &[E<R>], x2: &[E<R>], b: &[E<R>], m: usize, k: usize, n: usize) -> Vec<E<R>> {
     assert!(x.len() == m * k && x2.len() == m * k && a.len() == k * n && b.len() == k * n);
-    let rows = crate::par::par_map(m, |i| {
-        let mut acc = vec![R::Acc::default(); n];
-        let mut out = vec![R::zero(); n];
-        for t in 0..k {
-            let (xv, x2v) = (x[i * k + t], x2[i * k + t]);
-            let (ar, br) = (&a[t * n..(t + 1) * n], &b[t * n..(t + 1) * n]);
-            for j in 0..n {
-                acc[j] = R::acc(R::acc(acc[j], xv, ar[j]), x2v, br[j]);
-            }
-            // two products per step: fold after 16 steps (32 products), as `rep.rs`
-            if t % 16 == 15 || t == k - 1 {
-                for j in 0..n {
-                    out[j] = R::add(out[j], R::fold(acc[j]));
-                    acc[j] = R::Acc::default();
-                }
-            }
-        }
-        out
-    });
-    rows.concat()
+    R::gemm2_fast(x, a, x2, b, m, k, n, false)
 }
 
-/// [`super::rep::local_product`] in ring `R`. `Layout::Transposed` transposes `Y` first (same values).
+/// `x a^T + x2 b^T` for `x`, `x2` (`m x k`) and `a`, `b` (`n x k`) row-major, in ring `R` (zero transpose copy).
+pub fn gemm2_nt_r<R: Arith>(x: &[E<R>], a: &[E<R>], x2: &[E<R>], b: &[E<R>], m: usize, k: usize, n: usize) -> Vec<E<R>> {
+    assert!(x.len() == m * k && x2.len() == m * k && a.len() == n * k && b.len() == n * k);
+    R::gemm2_fast(x, a, x2, b, m, k, n, true)
+}
+
+/// [`super::rep::local_product`] in ring `R` (both `Rows` and `Transposed` use zero-transpose cache-tiled GEMM).
 #[allow(clippy::too_many_arguments)]
 pub fn local_product_r<R: Ring>(p: &mut Party, seeds: &mut RepSeeds, x: &RepR<R>, y: &RepR<R>, layout: Layout, m: usize, k: usize, n: usize, class: &str, delta: u64, at: usize) -> Vec<E<R>> {
     let z = match layout {
         Layout::Rows => gemm2_nn_r::<R>(&x.own, &y.sum, &x.next, &y.own, m, k, n),
-        Layout::Transposed => {
-            let (ys, yo) = (transpose(&y.sum, n, k), transpose(&y.own, n, k));
-            gemm2_nn_r::<R>(&x.own, &ys, &x.next, &yo, m, k, n)
-        }
+        Layout::Transposed => gemm2_nt_r::<R>(&x.own, &y.sum, &x.next, &y.own, m, k, n),
     };
     let mut z = R::vadd(&z, &zero_r::<R>(seeds, "rep/z", m * n));
     if p.fire(class) {
@@ -127,34 +111,16 @@ pub fn local_product_r<R: Ring>(p: &mut Party, seeds: &mut RepSeeds, x: &RepR<R>
 
 /// `s^T M` for `M` (`t x k`) in ring `R`.
 pub fn vec_mat_r<R: Arith>(s: &[E<R>], m: &[E<R>], t: usize, k: usize) -> Vec<E<R>> {
-    let mut acc = vec![R::Acc::default(); k];
-    let mut out = vec![R::zero(); k];
-    for i in 0..t {
-        for c in 0..k {
-            acc[c] = R::acc(acc[c], s[i], m[i * k + c]);
-        }
-        if i % 32 == 31 || i == t - 1 {
-            for c in 0..k {
-                out[c] = R::add(out[c], R::fold(acc[c]));
-                acc[c] = R::Acc::default();
-            }
-        }
-    }
-    out
+    R::vec_mat_fast(s, m, t, k)
 }
 
 /// `M r` for `M` (`t x k`) in ring `R`.
 pub fn mat_vec_r<R: Arith>(m: &[E<R>], r: &[E<R>], t: usize, k: usize) -> Vec<E<R>> {
-    (0..t).map(|i| dot_r::<R>(&m[i * k..(i + 1) * k], r)).collect()
+    (0..t).map(|i| R::dot_fast(&m[i * k..(i + 1) * k], r)).collect()
 }
 
 pub fn dot_r<R: Arith>(a: &[E<R>], b: &[E<R>]) -> E<R> {
-    let mut res = R::zero();
-    for c0 in (0..a.len()).step_by(32) {
-        let acc = (c0..(c0 + 32).min(a.len())).fold(R::Acc::default(), |acc, c| R::acc(acc, a[c], b[c]));
-        res = R::add(res, R::fold(acc));
-    }
-    res
+    R::dot_fast(a, b)
 }
 
 /// The public coins as ring elements (integers below `p61`, the same integer in every plane).
