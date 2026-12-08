@@ -8,12 +8,13 @@ description = "Unified #![no_std] Ed448, X448, Decaf448, ML-KEM-768, NodeDescrip
 
 [features]
 default = ["std"]
-alloc = ["zeroize/alloc"]
-std = ["alloc", "dep:chacha20poly1305", "dep:rand", "blake3/std", "zeroize/std"]
+alloc = ["zeroize/alloc", "dsig-realcrypto/alloc"]
+std = ["alloc", "dep:chacha20poly1305", "dep:rand", "blake3/std", "zeroize/std", "dsig-realcrypto/std"]
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
 dsig-field = { path = "../../../dsig-v2/crates/dsig-field", default-features = false }
+dsig-realcrypto = { path = "../../../dsig-v2/crates/dsig-realcrypto", default-features = false, features = ["alloc"] }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"], optional = true }

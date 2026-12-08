@@ -98,6 +98,43 @@ pub fn intel_sgx_root_ca_der() -> Vec<u8> {
         .expect("embedded Intel SGX Root CA PEM is valid")
 }
 
+/// Parse an Intel PCS/PCCS collateral bundle and reject missing signed payloads or revocation
+/// material before it reaches a verifier. `dcap-qvl` subsequently verifies the TCB-info and
+/// QE-identity signatures, issuer chains, FMSPC binding, and all validity windows for each quote.
+pub fn parse_collateral_json(json: &str) -> Result<QuoteCollateralV3, String> {
+    let collateral: QuoteCollateralV3 =
+        serde_json::from_str(json).map_err(|e| format!("collateral JSON parse: {e}"))?;
+    for (name, value) in [
+        ("pck_crl_issuer_chain", &collateral.pck_crl_issuer_chain),
+        ("tcb_info_issuer_chain", &collateral.tcb_info_issuer_chain),
+        ("tcb_info", &collateral.tcb_info),
+        ("qe_identity_issuer_chain", &collateral.qe_identity_issuer_chain),
+        ("qe_identity", &collateral.qe_identity),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("collateral field {name} is empty"));
+        }
+    }
+    for (name, payload) in [
+        ("tcb_info", &collateral.tcb_info),
+        ("qe_identity", &collateral.qe_identity),
+    ] {
+        serde_json::from_str::<serde_json::Value>(payload)
+            .map_err(|e| format!("collateral {name} payload is not JSON: {e}"))?;
+    }
+    for (name, value) in [
+        ("root_ca_crl", &collateral.root_ca_crl),
+        ("pck_crl", &collateral.pck_crl),
+        ("tcb_info_signature", &collateral.tcb_info_signature),
+        ("qe_identity_signature", &collateral.qe_identity_signature),
+    ] {
+        if value.is_empty() {
+            return Err(format!("collateral field {name} is empty"));
+        }
+    }
+    Ok(collateral)
+}
+
 /// Errors produced during Intel TDX DCAP v4 verification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TdxError {
@@ -109,6 +146,8 @@ pub enum TdxError {
     CertChain(String),
     #[error("TDX CRL check: {0}")]
     Crl(String),
+    #[error("no Intel CRL covering the {0} certificate is configured")]
+    MissingCrl(&'static str),
     #[error("TDX signature verification failed: {0}")]
     Signature(String),
     #[error("TD attributes permit debugging; refused")]
@@ -295,13 +334,22 @@ pub fn check_pck_chain_roots_at_pinned(cert_chain_pem: &[u8]) -> Result<(), TdxE
     Ok(())
 }
 
-/// Verify operator-supplied Intel DER CRLs against a quote's embedded PCK PEM chain at `at_unix`.
+fn map_crl_error(e: x509_chain::CrlError) -> TdxError {
+    match e {
+        x509_chain::CrlError::Missing { cert } => TdxError::MissingCrl(cert),
+        other => TdxError::Crl(other.to_string()),
+    }
+}
+
+/// Verify Intel DER CRLs against a quote's embedded PCK PEM chain at `at_unix`, requiring both
+/// PCK-CA and root-CA coverage when `require_crl` is set.
 pub(crate) fn verify_intel_crls_for_quote(
     quote_bytes: &[u8],
     crls: &[Vec<u8>],
     at_unix: i64,
+    require_crl: bool,
 ) -> Result<(), TdxError> {
-    if crls.is_empty() {
+    if crls.is_empty() && !require_crl {
         return Ok(());
     }
     let quote = Quote::parse(quote_bytes).map_err(|e| TdxError::Parse(e.to_string()))?;
@@ -330,10 +378,8 @@ pub(crate) fn verify_intel_crls_for_quote(
             (name, c)
         })
         .collect();
-    for crl in crls {
-        x509_chain::verify_crl_against_chain(crl, &named, at)
-            .map_err(|e| TdxError::Crl(e.to_string()))?;
-    }
+    x509_chain::verify_crls_against_chain(crls, &named, at, require_crl)
+        .map_err(map_crl_error)?;
     Ok(())
 }
 
@@ -362,9 +408,7 @@ impl TdxVerifier {
     }
 
     pub fn from_collateral_json(json: &str) -> Result<TdxVerifier, String> {
-        let collateral: QuoteCollateralV3 =
-            serde_json::from_str(json).map_err(|e| format!("collateral JSON parse: {e}"))?;
-        Ok(TdxVerifier::new(collateral))
+        Ok(TdxVerifier::new(parse_collateral_json(json)?))
     }
 
     pub fn with_accepted_statuses<I, S>(mut self, statuses: I) -> TdxVerifier
@@ -634,10 +678,8 @@ pub fn verify_tdx_chain_only(
                 (name, c)
             })
             .collect();
-        for crl in crls {
-            x509_chain::verify_crl_against_chain(crl, &named, at)
-                .map_err(|e| TdxError::Crl(e.to_string()))?;
-        }
+        x509_chain::verify_crls_against_chain(crls, &named, at, false)
+            .map_err(map_crl_error)?;
     }
 
     let pck = parse_cert(&chain_der[0]).map_err(TdxError::CertChain)?;

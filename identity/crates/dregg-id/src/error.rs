@@ -112,6 +112,14 @@ impl fmt::Display for IdError {
     }
 }
 
+impl From<dsig_realcrypto::mlkem768::MlKem768Error> for IdError {
+    fn from(err: dsig_realcrypto::mlkem768::MlKem768Error) -> Self {
+        match err {
+            dsig_realcrypto::mlkem768::MlKem768Error::InvalidKey => Self::InvalidMlKemKey,
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 impl std::error::Error for IdError {}
 
