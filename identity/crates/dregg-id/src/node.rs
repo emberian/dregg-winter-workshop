@@ -26,8 +26,6 @@ pub const ROLE_FOUNTAIN_KING: u16 = 1 << 3;
 pub const ROLE_QUORUM_SHARD: u16 = 1 << 4;
 /// Role bitflag: onion circuit relay.
 pub const ROLE_ONION_RELAY: u16 = 1 << 5;
-/// Role bitflag: pool attester / verifier.
-pub const ROLE_POOL_ATTESTER: u16 = 1 << 6;
 
 /// Type alias for node role bitmask.
 pub type NodeRole = u16;

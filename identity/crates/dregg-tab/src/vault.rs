@@ -75,6 +75,8 @@ pub enum VaultError {
     BadRelease,
     /// Close was already requested, or was not requested, or its grace has not passed.
     CloseWindow,
+    /// The channel id is not above every id this vault has opened a channel with.
+    ChannelIdNotFresh,
 }
 
 impl From<TabVoucherError> for VaultError {
@@ -150,7 +152,8 @@ pub const fn split_payout(total: u64, split_bps: u16, fee_bps: u16) -> Option<Pa
 /// The terms a channel is opened with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelTerms {
-    /// Any nonzero id the owner has not used on this vault.
+    /// Above every id this vault has opened a channel with, as a big-endian integer
+    /// ([`UserVault::next_channel_id`]).
     pub channel_id: Digest32,
     /// Who settlements pay, in the layer's own naming of accounts.
     pub payee: Digest32,
@@ -239,6 +242,9 @@ pub struct UserVault {
     pub asset: Digest32,
     /// The settlement layer this vault lives on.
     pub settle_dom: Digest32,
+    /// The highest channel id opened so far (zero before the first). Ids only go up, so a
+    /// closed channel's id, and with it its segment id, is never live again.
+    pub last_channel_id: Digest32,
     /// Withdrawable by the owner at any time.
     pub free_balance: u64,
     /// Sum over open channels of what each may still pay.
@@ -250,7 +256,7 @@ pub struct UserVault {
 }
 
 impl UserVault {
-    pub const LEN: usize = 8 + 32 * 4 + 8 + 8 + 4 + 1 + 2 + 1;
+    pub const LEN: usize = 8 + 32 * 5 + 8 + 8 + 4 + 1 + 2 + 1;
 
     /// A new vault holding `deposit`, all of it free.
     pub fn opened(
@@ -270,6 +276,7 @@ impl UserVault {
             nonce,
             asset,
             settle_dom,
+            last_channel_id: [0u8; 32],
             free_balance: deposit,
             reserved_balance: 0,
             open_channels: 0,
@@ -287,12 +294,13 @@ impl UserVault {
         dst[40..72].copy_from_slice(&self.nonce);
         dst[72..104].copy_from_slice(&self.asset);
         dst[104..136].copy_from_slice(&self.settle_dom);
-        dst[136..144].copy_from_slice(&self.free_balance.to_le_bytes());
-        dst[144..152].copy_from_slice(&self.reserved_balance.to_le_bytes());
-        dst[152..156].copy_from_slice(&self.open_channels.to_le_bytes());
-        dst[156] = self.asset_decimals;
-        dst[157..159].copy_from_slice(&self.layer);
-        dst[159] = 0;
+        dst[136..168].copy_from_slice(&self.last_channel_id);
+        dst[168..176].copy_from_slice(&self.free_balance.to_le_bytes());
+        dst[176..184].copy_from_slice(&self.reserved_balance.to_le_bytes());
+        dst[184..188].copy_from_slice(&self.open_channels.to_le_bytes());
+        dst[188] = self.asset_decimals;
+        dst[189..191].copy_from_slice(&self.layer);
+        dst[191] = 0;
         Some(())
     }
 
@@ -305,11 +313,12 @@ impl UserVault {
             nonce: arr32(src, 40),
             asset: arr32(src, 72),
             settle_dom: arr32(src, 104),
-            free_balance: u64_at(src, 136),
-            reserved_balance: u64_at(src, 144),
-            open_channels: u32_at(src, 152),
-            asset_decimals: src[156],
-            layer: [src[157], src[158]],
+            last_channel_id: arr32(src, 136),
+            free_balance: u64_at(src, 168),
+            reserved_balance: u64_at(src, 176),
+            open_channels: u32_at(src, 184),
+            asset_decimals: src[188],
+            layer: [src[189], src[190]],
         })
     }
 
@@ -352,11 +361,28 @@ impl UserVault {
         Ok(self.free_balance)
     }
 
+    /// An id [`Self::open_channel`] accepts next: the leading eight bytes count one past those
+    /// of the last id opened, the other `24` are the caller's `entropy`.
+    pub fn next_channel_id(&self, entropy: &[u8; 24]) -> Result<Digest32, VaultError> {
+        let mut seq = [0u8; 8];
+        seq.copy_from_slice(&self.last_channel_id[..8]);
+        let next = u64::from_be_bytes(seq).checked_add(1).ok_or(VaultError::Overflow)?;
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&next.to_be_bytes());
+        id[8..].copy_from_slice(entropy);
+        Ok(id)
+    }
+
     /// Owner action: open a channel on `terms`, reserving its whole cap out of the free balance.
+    /// `terms.channel_id` must be above every id opened before it, as a big-endian integer.
     pub fn open_channel(&mut self, terms: &ChannelTerms, layer: u8) -> Result<PayChannel, VaultError> {
         let reservation = terms.reservation()?;
         if terms.payee == self.owner {
             return Err(VaultError::InvalidTerms);
+        }
+        // Byte arrays order lexicographically, which for equal lengths is big-endian order.
+        if terms.channel_id <= self.last_channel_id {
+            return Err(VaultError::ChannelIdNotFresh);
         }
         let free = self
             .free_balance
@@ -370,6 +396,7 @@ impl UserVault {
         self.free_balance = free;
         self.reserved_balance = reserved;
         self.open_channels = open_channels;
+        self.last_channel_id = terms.channel_id;
         Ok(PayChannel {
             channel_id: terms.channel_id,
             payee: terms.payee,
@@ -676,7 +703,8 @@ mod tests {
         assert_eq!(PayChannel::unpack(&buf), Some(ch));
         let mut vbuf = [0u8; UserVault::LEN];
         v.pack(&mut vbuf).unwrap();
-        assert_eq!(UserVault::LEN, 160);
+        assert_eq!(UserVault::LEN, 192);
+        assert_eq!(v.last_channel_id, CHANNEL);
         assert_eq!(UserVault::unpack(&vbuf), Some(v));
         assert_eq!(UserVault::unpack(&buf), None);
     }
@@ -781,6 +809,57 @@ mod tests {
         let s = v.settle(&id, &mut ch, 100, &tick.frame.preimage, tick.path(), None, 0, k).unwrap();
         assert_eq!((s.paid, s.released), (500, Some(0)));
         assert_eq!(v.open_channels, 0);
+    }
+
+    #[test]
+    fn a_channel_id_is_opened_at_most_once() {
+        let (mut v, id) = vault(100_000);
+        let (t, mut payer) = terms(&id, CHANNEL, 100);
+        let mut ch = v.open_channel(&t, 0).unwrap();
+        // The payee settles tick 40 in public, and the owner closes the channel early.
+        let tick = payer.issue_tick(40).unwrap();
+        v.settle(&id, &mut ch, 40, &tick.frame.preimage, tick.path(), None, 0, k).unwrap();
+        ch.request_close(1_000).unwrap();
+        v.close_channel(&ch, 1_000 + GRACE, GRACE).unwrap();
+        assert_eq!((v.open_channels, v.reserved_balance), (0, 0));
+
+        // The same id on the same seed would be the same segment, whose preimages up to tick 40
+        // are public: it does not open again, open or closed, and neither does a lower id.
+        let before = v;
+        assert_eq!(v.open_channel(&t, 0), Err(VaultError::ChannelIdNotFresh));
+        let (lower, _) = terms(&id, [0x02; 32], 100);
+        assert_eq!(v.open_channel(&lower, 0), Err(VaultError::ChannelIdNotFresh));
+        let mut just_below = CHANNEL;
+        just_below[31] -= 1;
+        let (below, _) = terms(&id, just_below, 100);
+        assert_eq!(v.open_channel(&below, 0), Err(VaultError::ChannelIdNotFresh));
+        assert_eq!(v, before);
+
+        // A higher id opens, on a segment the old preimages are no part of.
+        let mut just_above = CHANNEL;
+        just_above[31] += 1;
+        let (above, _) = terms(&id, just_above, 100);
+        let mut reopened = v.open_channel(&above, 0).unwrap();
+        assert_eq!(v.last_channel_id, just_above);
+        assert_eq!(
+            v.settle(&id, &mut reopened, 40, &tick.frame.preimage, tick.path(), None, 0, k),
+            Err(VaultError::Voucher(TabVoucherError::InvalidPaywordPreimage))
+        );
+        assert_eq!(v.open_channel(&t, 0), Err(VaultError::ChannelIdNotFresh));
+    }
+
+    #[test]
+    fn next_channel_id_is_always_accepted() {
+        let (mut v, id) = vault(100_000);
+        let first = v.next_channel_id(&[0xFF; 24]).unwrap();
+        assert_eq!(first[..8], 1u64.to_be_bytes());
+        v.open_channel(&terms(&id, first, 10).0, 0).unwrap();
+        // Lower entropy under a higher count is still a higher id.
+        let second = v.next_channel_id(&[0x00; 24]).unwrap();
+        assert_eq!(second[..8], 2u64.to_be_bytes());
+        v.open_channel(&terms(&id, second, 10).0, 0).unwrap();
+        v.last_channel_id = [0xFF; 32];
+        assert_eq!(v.next_channel_id(&[0; 24]), Err(VaultError::Overflow));
     }
 
     #[test]

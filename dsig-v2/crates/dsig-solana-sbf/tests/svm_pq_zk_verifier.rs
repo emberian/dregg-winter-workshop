@@ -415,10 +415,17 @@ impl SvmHarness {
         self.send_with_cu(vec![self.signer(), rw(stage_pda)], vec![OP_FINALIZE_EPHEMERAL_CLOSE], None).0
     }
 
-    fn init_mmr(&mut self, namespace: [u8; 32]) -> (Address, TransactionResult) {
+    fn init_mmr(
+        &mut self,
+        namespace: [u8; 32],
+        pinned_vk_digest: Option<Digest>,
+    ) -> (Address, TransactionResult) {
         let mmr_pda = Address::find_program_address(&[MMR_SEED, &namespace], &PROGRAM).0;
         let mut ix = vec![OP_INIT_MMR];
         ix.extend_from_slice(&namespace);
+        if let Some(pinned) = pinned_vk_digest {
+            ix.extend_from_slice(&pinned);
+        }
         let res = self.send_with_cu(vec![self.signer(), rw(mmr_pda), ro(SYSTEM)], ix, None).0;
         (mmr_pda, res)
     }
@@ -611,7 +618,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1111_2222);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     println!(
-        "\n=== Benchmark 1: zkLean Word + 16x256 ShoutRead (B=1, m=10, Everyday80 >=81.31b QROM / >=113.99b classical) ==="
+        "\n=== Benchmark 1: zkLean Word + 16x256 ShoutRead (B=1, m=10, Everyday80 >=81.366940b QROM@2^40 / >=114.794772b classical@2^64) ==="
     );
     println!(
         "VK payload: {} B (words={}, rows={}, terms={}, shout={}x{}) | Proof: {} B ({:.2} KiB)",
@@ -734,12 +741,16 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let (vk_pda, vk_upload_cus, vk_freeze_cu) = h.upload_vk([11u8; 32], &vk_payload);
     println!("WprgVk upload: {} txs (freeze={} CU)", vk_upload_cus.len() + 1, vk_freeze_cu);
 
-    // Initialize fixed-size 1,616 B MMR accumulator ONCE.
-    let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32]);
+    // Initialize fixed-size 1,648 B MMR accumulator ONCE.
+    let (mmr_pda, mmr_init_res) = h.init_mmr([0xAA; 32], None);
     let mmr_init_cu = mmr_init_res.unwrap().compute_units_consumed;
     let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
     assert_eq!(h.svm.get_account(&mmr_pda).unwrap().data.len(), MMR_BYTES);
-    println!("OP_INIT_MMR (1,616 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
+    println!("OP_INIT_MMR (1,648 B fixed forever): {} CU (one-time rent={} lamports)", mmr_init_cu, mmr_rent);
+    let foreign_vk = [0xEE; 32];
+    assert_ne!(foreign_vk, vk_digest);
+    let (foreign_pinned_mmr, foreign_init) = h.init_mmr([0xAD; 32], Some(foreign_vk));
+    foreign_init.unwrap();
 
     // Profile substeps first on stage A.
     let (st_prof, _, _) = h.upload_stage_raw(
@@ -764,6 +775,12 @@ fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
         println!("    - {lbl}: {cu} CU");
     }
     println!("  [Substep sum]: {prof_total} CU");
+    // A stage verified under `vk_digest` is foreign to an MMR pinned to `foreign_vk`.
+    custom(h.finalize_append_mmr(st_prof, foreign_pinned_mmr).unwrap_err(), ERR_VK_MISMATCH);
+    let rejected_mmr = h.svm.get_account(&foreign_pinned_mmr).unwrap();
+    assert_eq!(&rejected_mmr.data[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT], &foreign_vk);
+    assert_eq!(&rejected_mmr.data[MMR_LEAF_COUNT..MMR_ROOT], &[0u8; 8]);
+    assert_eq!(h.svm.get_account(&st_prof).unwrap().data[STAGE_PHASE], PHASE_VERIFIED);
     h.finalize_ephemeral_close(st_prof).unwrap();
 
     // Run packed cranks + OP_FINALIZE_APPEND_MMR + OP_VERIFY_MMR_INCLUSION.
@@ -851,7 +868,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
     let vk_view = VkView::parse(&vk_payload).unwrap();
 
     println!(
-        "\n=== Benchmark 3: B=4 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=12, Everyday80 >=81.25b QROM / >=112.99b classical) ==="
+        "\n=== Benchmark 3: B=4 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=12, Everyday80 >=81.360033b QROM@2^40 / >=112.945892b classical@2^64) ==="
     );
     println!(
         "VK payload: {} B | Proof: {} B ({:.2} KiB total, {:.2} KiB / statement)",
@@ -929,7 +946,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (1 + w_a.len() + 1) as f64 / 4.0
     );
 
-    // Sink B: Fixed-size 1,616 B MMR accumulator tested across 17 real verified proofs (testing BOTH
+    // Sink B: Fixed-size 1,648 B MMR accumulator tested across 17 real verified proofs (testing BOTH
     // recent_ring `< 1,000 CU` fast path AND evicted historical peak `< 5,000 CU` proof!).
     // Use a distinct `B = 1` verified proof at `leaf_index = 0` and `B = 4` verified proofs at
     // `leaf_index = 1..17` so `leaf 0 != leaf 1` and wrong-index tamper testing is cryptographically strict!
@@ -944,7 +961,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (3u8, "B1-6"),
     ];
 
-    let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32]);
+    let (mmr_pda, mmr_init) = h.init_mmr([0xBB; 32], None);
     mmr_init.unwrap();
     let mmr_rent = h.svm.get_balance(&mmr_pda).unwrap();
     let mut host_mmr = HostMmr::new();
@@ -1002,7 +1019,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         .unwrap()
         .compute_units_consumed;
     println!(
-        "MMR 17-proof test (65 total statements in 1,616 B PDA, 0 lamports/proof): max OP_FINALIZE_APPEND_MMR={} CU | OP_VERIFY_MMR_INCLUSION(recent_ring, 0 sibs)={} CU | OP_VERIFY_MMR_INCLUSION(evicted leaf 0, 4 sibs)={} CU",
+        "MMR 17-proof test (65 total statements in 1,648 B PDA, 0 lamports/proof): max OP_FINALIZE_APPEND_MMR={} CU | OP_VERIFY_MMR_INCLUSION(recent_ring, 0 sibs)={} CU | OP_VERIFY_MMR_INCLUSION(evicted leaf 0, 4 sibs)={} CU",
         max_append_cu, recent_cu, hist_cu
     );
     assert!(recent_cu < 1_000, "recent_ring inclusion should be < 1,000 CU, got {recent_cu}");
@@ -1064,7 +1081,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
     let p_refs: Vec<&[(u16, u64)]> = pub_words_owned.iter().map(|v| v.as_slice()).collect();
     let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, 0x8888_9999);
     println!(
-        "\n=== Benchmark 4: B=8 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=13, Everyday80 >=81.18b QROM / >=111.99b classical) ==="
+        "\n=== Benchmark 4: B=8 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=13, Everyday80 >=81.350876b QROM@2^40 / >=111.972692b classical@2^64) ==="
     );
     println!(
         "VK payload: {} B | Proof: {} B ({:.2} KiB total, {:.2} KiB / statement)",
@@ -1129,7 +1146,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
 
     let mut h = SvmHarness::new();
     let (vk_pda, _, _) = h.upload_vk([31u8; 32], &vk_payload);
-    let (mmr_pda, init_mmr) = h.init_mmr([0xCC; 32]);
+    let (mmr_pda, init_mmr) = h.init_mmr([0xCC; 32], None);
     init_mmr.unwrap();
 
     // 1. Wrong statements_root rejected at OP_FREEZE_STAGE, premature cranks/finalizes rejected,

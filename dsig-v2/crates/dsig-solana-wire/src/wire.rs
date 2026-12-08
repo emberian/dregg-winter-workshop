@@ -1,5 +1,9 @@
 //! Wire format, PDA layouts, receipts, MMR accumulator layout, opcodes, and error codes for `dsig-solana-sbf`.
 
+use crate::field::EXT3_BYTES;
+use crate::pcs::{BaseFoldParams, MAX_QUERIES, STAGE0_SALT_BYTES};
+use crate::wprg::{MAX_ROW_VARS, MAX_SHOUT_LOG_T, MAX_SHOUT_READS};
+
 /// PDA seed prefixes.
 pub const VK_SEED: &[u8] = b"pq-wprg-vk";
 pub const STAGE_SEED: &[u8] = b"pq-zk-stage";
@@ -23,7 +27,7 @@ pub const OP_VERIFY_CRANK: u8 = 6;
 pub const OP_FINALIZE_EPHEMERAL_CLOSE: u8 = 7;
 /// Abort & close `StageBuffer` in any phase, refunding 100% of temporary rent to `writer`.
 pub const OP_CLOSE_STAGE: u8 = 8;
-/// Initialize one fixed-size `1,616 B` 32-peak `StatementMmrAccumulator` PDA (`O(1)` rent forever).
+/// Initialize one fixed-size `1,648 B` 32-peak `StatementMmrAccumulator` PDA (`O(1)` rent forever).
 pub const OP_INIT_MMR: u8 = 9;
 /// Close verified `StageBuffer` (100% rent refund), append statement leaf into `StatementMmrAccumulator` (`0` new lamports), and emit 80 B receipt via CPI return data.
 pub const OP_FINALIZE_APPEND_MMR: u8 = 10;
@@ -43,8 +47,52 @@ pub const MAX_VK_BYTES: usize = 1_048_576;
 /// call; a larger one takes one call per chunk and a last call that hashes it.
 pub const FREEZE_VK_TERM_CHUNK: usize = 65_536;
 
-/// Maximum supported proof payload size (`320 KiB`, covering up to `m = 15`).
-pub const MAX_PROOF_BYTES: usize = 327_680;
+/// Maximum supported proof payload size (`640 KiB`). The compile-time bound below includes
+/// maximum public I/O, outer/inner sumchecks, ShoutRead GKR, all openings, and the conservative
+/// `queries * tree_height` Merkle-sibling ceiling at `m = 15`; it is not a lucky-sample estimate.
+pub const MAX_PROOF_BYTES: usize = 655_360;
+
+const fn conservative_proof_bytes_upper_bound() -> usize {
+    let p = match BaseFoldParams::everyday80(13) {
+        Some(p) => p,
+        None => panic!("Everyday80 m=15 parameters must exist"),
+    };
+    let q = MAX_QUERIES;
+    let ext = EXT3_BYTES;
+    let header_and_pub = 44 + MAX_BATCH_COUNT * (2 + 10 * 64);
+    let outer_vars = 6 + MAX_ROW_VARS + MAX_LOG_BATCH + 1;
+    let outer = outer_vars * 3 * ext + 3 * ext;
+    let shout_rvars = MAX_SHOUT_READS.trailing_zeros() as usize + MAX_LOG_BATCH;
+    let shout_depth = MAX_SHOUT_LOG_T;
+    let shout_gkr_rounds = shout_depth * (2 * shout_rvars + shout_depth - 1) / 2;
+    let shout = 2 * ext
+        + MAX_SHOUT_LOG_T * 2 * ext
+        + shout_gkr_rounds * 3 * ext
+        + shout_depth * 2 * ext;
+    let inner = (6 + p.word_vars + 1) * 2 * ext + ext;
+    let ring_switch_and_mask = 64 * ext + ext;
+    let basefold = p.total_folds() * 2 * ext
+        + (p.num_trees - 1) * 32
+        + (1usize << p.final_vars) * ext
+        + 8;
+    let stage0_height = p.d0() - p.fold_schedule[0];
+    let stage0 = q * (2 * 8 + 2 * ext + STAGE0_SALT_BYTES + stage0_height * 32);
+
+    let mut inner_openings = 0usize;
+    let mut domain_vars = p.d0() - p.fold_schedule[0];
+    let mut tree = 1usize;
+    while tree < p.num_trees {
+        // Each active four-element fiber opens at most three missing Ext3 values. Sibling paths
+        // are bounded by one digest per initial query per level (deduplication only lowers this).
+        let height = domain_vars - 2;
+        inner_openings += q * (3 * ext + height * 32);
+        if tree + 1 < p.num_trees {
+            domain_vars -= p.fold_schedule[tree];
+        }
+        tree += 1;
+    }
+    header_and_pub + outer + shout + inner + ring_switch_and_mask + basefold + stage0 + inner_openings
+}
 
 /// Maximum supported batch size `B = 2^{log_b}` (`log_b in 0..=3`, `B in {1, 2, 4, 8}`).
 pub const MAX_LOG_BATCH: usize = 3;
@@ -78,12 +126,15 @@ pub const RECEIPT_RESERVED: usize = RECEIPT_TIER + 1;
 pub const RECEIPT_PROOF_LEN: usize = RECEIPT_RESERVED + 1;
 pub const RECEIPT_BYTES: usize = RECEIPT_PROOF_LEN + 4;
 
-/// Fixed-size `1,616 B` `StatementMmrAccumulator` PDA layout (`O(1)` rent forever for up to `2^32` statements):
-/// `magic[8]="PQMMRA01" | namespace[32] | leaf_count[8] | mmr_root[32] | peaks[32 * 32] | recent_ring[16 * 32] = 1,616 B`.
+/// Fixed-size `1,648 B` `StatementMmrAccumulator` PDA layout (`O(1)` rent forever for up to `2^32` statements):
+/// `magic[8]="PQMMRA01" | namespace[32] | pinned_vk_digest[32] | leaf_count[8] | mmr_root[32]
+///  | peaks[32 * 32] | recent_ring[16 * 32] = 1,648 B`.
+/// An all-zero `pinned_vk_digest` is open; otherwise only statements verified under that VK may append.
 pub const MMR_MAX_PEAKS: usize = 32;
 pub const MMR_RECENT_RING_LEN: usize = 16;
 pub const MMR_NAMESPACE: usize = 8;
-pub const MMR_LEAF_COUNT: usize = MMR_NAMESPACE + 32;
+pub const MMR_PINNED_VK_DIGEST: usize = MMR_NAMESPACE + 32;
+pub const MMR_LEAF_COUNT: usize = MMR_PINNED_VK_DIGEST + 32;
 pub const MMR_ROOT: usize = MMR_LEAF_COUNT + 8;
 pub const MMR_PEAKS: usize = MMR_ROOT + 32;
 pub const MMR_RECENT_RING: usize = MMR_PEAKS + MMR_MAX_PEAKS * 32;
@@ -147,7 +198,8 @@ pub const ERR_MMR_INCLUSION: u32 = 18;
 const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
-    assert!(MMR_BYTES == 1_616);
+    assert!(MMR_BYTES == 1_648);
+    assert!(conservative_proof_bytes_upper_bound() <= MAX_PROOF_BYTES);
     assert!(STAGE_MERKLE_COUNT + 2 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 168 + 2_432 + 28_672);
 };
