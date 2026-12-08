@@ -1,0 +1,452 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// SumCATS (BDT-2 -> BDT-1) packed-bit early sumcheck rounds with 100%-coalesced LDS-staged
+// BinExt loads/stores and 32-invocation subgroup-bitsliced scalar folding & switchover.
+//
+// Modes (pc.mode):
+//   0: sumcats_bit_round0         -- 0-mul BDT-2 round 0 over packed 1-bit m_in & BinExt w_in
+//                                    (pc.count pairs) -> atomicXor aux[0..30]
+//   1: sumcats_fold_w_bit_round_k -- BDT-2 round k = pc.param in {1, 2}: coalesced fold of w_in
+//                                    by r=aux[0..10] -> w_out (2*pc.count elems), keep m_in 1-bit
+//                                    packed, accumulate 2^k zero-mul partial sums -> aux[10..]
+//   2: sumcats_switchover         -- switchover round k = pc.param in 1..5: fold w_in -> w_out,
+//                                    materialize m_out from packed m_in via eq_r=aux[40..],
+//                                    and compute round-k [c0, c1, c2] -> atomicXor aux[10..40]
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufWIn { uint w_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufMIn { uint m_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufWOut { uint w_out[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufMOut { uint m_out[]; };
+layout(std430, set = 0, binding = 4) buffer BufAux { uint aux[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+    uint mode;
+    uint param;
+    uint flags;
+} pc;
+
+shared uint shStage[4u * 640u];
+shared uint shEq[32u * 10u];
+shared uint shRed[4u * 120u];
+
+void load_64_pairs_w(
+    uint sb, uint pair0, uint pair_limit,
+    out uint e0l[5], out uint e0h[5], out uint e1l[5], out uint e1h[5]
+) {
+    uint lid = gl_SubgroupInvocationID;
+    uint u32_base = pair0 * 20u;
+    uint u32_limit = pair_limit * 20u;
+    [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        shStage[sb + off] = (g < u32_limit) ? w_in[g] : 0u;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    uint eb = sb + lid * 20u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        e0l[c] = shStage[eb + 2u * c];
+        e0h[c] = shStage[eb + 2u * c + 1u];
+        e1l[c] = shStage[eb + 10u + 2u * c];
+        e1h[c] = shStage[eb + 10u + 2u * c + 1u];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void fold_64_pairs_w_nat_pairs(
+    uint sb, uint quad0, uint quad_limit, uint r_lo[5], uint r_hi[5],
+    out uint w0l[5], out uint w0h[5], out uint w1l[5], out uint w1h[5]
+) {
+    uint lid = gl_SubgroupInvocationID;
+    uint pair0 = quad0 * 2u;
+    uint pair_limit = quad_limit * 2u;
+
+    uint h0l[5], h0h[5];
+    {
+        uint e0l[5], e0h[5], e1l[5], e1h[5], dl[5], dh[5], pl[5], ph[5];
+        load_64_pairs_w(sb, pair0, pair_limit, e0l, e0h, e1l, e1h);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            dl[c] = e0l[c] ^ e1l[c];
+            dh[c] = e0h[c] ^ e1h[c];
+        }
+        bs_transpose_binext(dl, dh);
+        bs_binext_mul_scalar(dl, dh, r_lo, r_hi, pl, ph);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            h0l[c] = bs_transpose32(pl[c]) ^ e0l[c];
+            h0h[c] = bs_transpose32(ph[c]) ^ e0h[c];
+        }
+    }
+    uint h1l[5], h1h[5];
+    {
+        uint e0l[5], e0h[5], e1l[5], e1h[5], dl[5], dh[5], pl[5], ph[5];
+        load_64_pairs_w(sb, pair0 + 32u, pair_limit, e0l, e0h, e1l, e1h);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            dl[c] = e0l[c] ^ e1l[c];
+            dh[c] = e0h[c] ^ e1h[c];
+        }
+        bs_transpose_binext(dl, dh);
+        bs_binext_mul_scalar(dl, dh, r_lo, r_hi, pl, ph);
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            h1l[c] = bs_transpose32(pl[c]) ^ e0l[c];
+            h1h[c] = bs_transpose32(ph[c]) ^ e0h[c];
+        }
+    }
+    uint eb0 = sb + lid * 10u;
+    uint eb1 = sb + 320u + lid * 10u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        shStage[eb0 + 2u * c]      = h0l[c];
+        shStage[eb0 + 2u * c + 1u] = h0h[c];
+        shStage[eb1 + 2u * c]      = h1l[c];
+        shStage[eb1 + 2u * c + 1u] = h1h[c];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    uint u32_base = pair0 * 10u;
+    uint u32_limit = pair_limit * 10u;
+    [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        if (g < u32_limit) {
+            w_out[g] = shStage[sb + off];
+        }
+    }
+    uint pb = sb + lid * 20u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        w0l[c] = shStage[pb + 2u * c];
+        w0h[c] = shStage[pb + 2u * c + 1u];
+        w1l[c] = shStage[pb + 10u + 2u * c];
+        w1h[c] = shStage[pb + 10u + 2u * c + 1u];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void store_64_pairs_m(uint sb, uint quad0, uint quad_limit, uint m0l[5], uint m0h[5], uint m1l[5], uint m1h[5]) {
+    uint lid = gl_SubgroupInvocationID;
+    uint pb = sb + lid * 20u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        shStage[pb + 2u * c]            = m0l[c];
+        shStage[pb + 2u * c + 1u]       = m0h[c];
+        shStage[pb + 10u + 2u * c]      = m1l[c];
+        shStage[pb + 10u + 2u * c + 1u] = m1h[c];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    uint u32_base = quad0 * 20u;
+    uint u32_limit = quad_limit * 20u;
+    [[unroll]] for (uint k = 0u; k < 20u; ++k) {
+        uint off = k * 32u + lid;
+        uint g = u32_base + off;
+        if (g < u32_limit) {
+            m_out[g] = shStage[sb + off];
+        }
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+uint load_packed_bits(uint elem_idx, uint k) {
+    if (k == 5u) {
+        return m_in[elem_idx];
+    }
+    uint shift_words = 5u - k;
+    uint word = m_in[elem_idx >> shift_words];
+    uint sub = elem_idx & ((1u << shift_words) - 1u);
+    uint mask = (1u << (1u << k)) - 1u;
+    return (word >> (sub << k)) & mask;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_local = tid >> 5u;
+    uint sb = sg_local * 640u;
+    uint sg_global = gl_WorkGroupID.x * 4u + sg_local;
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+
+    if (pc.mode == 0u) {
+        // Mode 0: SumCATS BDT-2 round 0 (ZERO multiplies, 100%-coalesced w_in loads!).
+        uint a0l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a0h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a1l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a1h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a2l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a2h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+
+        uint total_sg = (pc.count + 31u) >> 5u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint pair0 = g << 5u;
+            uint w0l[5], w0h[5], w1l[5], w1h[5];
+            load_64_pairs_w(sb, pair0, pc.count, w0l, w0h, w1l, w1h);
+            uint p = pair0 + lid;
+            if (p < pc.count) {
+                uint word = m_in[p >> 4u];
+                uint pair_bits = (word >> ((p & 15u) << 1u)) & 3u;
+                uint m0 = 0u - (pair_bits & 1u);
+                uint m1 = 0u - ((pair_bits >> 1u) & 1u);
+                uint m2 = m0 ^ m1;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    a0l[c] ^= w0l[c] & m0;
+                    a0h[c] ^= w0h[c] & m0;
+                    a1l[c] ^= w1l[c] & m1;
+                    a1h[c] ^= w1h[c] & m1;
+                    a2l[c] ^= (w0l[c] ^ w1l[c]) & m2;
+                    a2h[c] ^= (w0h[c] ^ w1h[c]) & m2;
+                }
+            }
+        }
+        uint base = sg_local * 30u;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            uint v0l = subgroupXor(a0l[c]); uint v0h = subgroupXor(a0h[c]);
+            uint v1l = subgroupXor(a1l[c]); uint v1h = subgroupXor(a1h[c]);
+            uint v2l = subgroupXor(a2l[c]); uint v2h = subgroupXor(a2h[c]);
+            if (lid == 0u) {
+                shRed[base + 2u * c]            = v0l;
+                shRed[base + 2u * c + 1u]       = v0h;
+                shRed[base + 10u + 2u * c]      = v1l;
+                shRed[base + 10u + 2u * c + 1u] = v1h;
+                shRed[base + 20u + 2u * c]      = v2l;
+                shRed[base + 20u + 2u * c + 1u] = v2h;
+            }
+        }
+        barrier();
+        if (tid < 30u) {
+            uint v = shRed[tid] ^ shRed[30u + tid] ^ shRed[60u + tid] ^ shRed[90u + tid];
+            if (v != 0u) {
+                atomicXor(aux[tid], v);
+            }
+        }
+        return;
+    }
+
+    uint r_lo[5], r_hi[5];
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        r_lo[c] = aux[2u * c];
+        r_hi[c] = aux[2u * c + 1u];
+    }
+
+    if (pc.mode == 1u) {
+        // Mode 1: SumCATS BDT-2 round k in {1, 2}: coalesced fold of w_in -> w_out while keeping
+        // m_in 1-bit packed; accumulate 2^k zero-mul partial sums across the entire grid-stride
+        // loop and run subgroupXor ONCE at the end!
+        uint k = pc.param;
+        uint stride = 1u << k;
+        uint total_words = 30u * stride;
+
+        uint a0_0[10], a0_1[10], a0_2[10], a0_3[10];
+        uint a1_0[10], a1_1[10], a1_2[10], a1_3[10];
+        uint a2_0[10], a2_1[10], a2_2[10], a2_3[10];
+        [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+            a0_0[i] = 0u; a0_1[i] = 0u; a0_2[i] = 0u; a0_3[i] = 0u;
+            a1_0[i] = 0u; a1_1[i] = 0u; a1_2[i] = 0u; a1_3[i] = 0u;
+            a2_0[i] = 0u; a2_1[i] = 0u; a2_2[i] = 0u; a2_3[i] = 0u;
+        }
+
+        uint total_sg = (pc.count + 31u) >> 5u;
+        for (uint g = sg_global; g < total_sg; g += sg_stride) {
+            uint quad0 = g << 5u;
+            uint w0l[5], w0h[5], w1l[5], w1h[5];
+            fold_64_pairs_w_nat_pairs(sb, quad0, pc.count, r_lo, r_hi, w0l, w0h, w1l, w1h);
+            uint q = quad0 + lid;
+            if (q < pc.count) {
+                uint m0_bits = load_packed_bits(2u * q, k);
+                uint m1_bits = load_packed_bits(2u * q + 1u, k);
+                uint m2_bits = m0_bits ^ m1_bits;
+                uint w0_u[10], w1_u[10], wd_u[10];
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    w0_u[2u * c]      = w0l[c];
+                    w0_u[2u * c + 1u] = w0h[c];
+                    w1_u[2u * c]      = w1l[c];
+                    w1_u[2u * c + 1u] = w1h[c];
+                    wd_u[2u * c]      = w0l[c] ^ w1l[c];
+                    wd_u[2u * c + 1u] = w0h[c] ^ w1h[c];
+                }
+                uint k00 = 0u - (m0_bits & 1u);
+                uint k01 = 0u - ((m0_bits >> 1u) & 1u);
+                uint k10 = 0u - (m1_bits & 1u);
+                uint k11 = 0u - ((m1_bits >> 1u) & 1u);
+                uint k20 = 0u - (m2_bits & 1u);
+                uint k21 = 0u - ((m2_bits >> 1u) & 1u);
+                [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+                    a0_0[i] ^= w0_u[i] & k00;
+                    a0_1[i] ^= w0_u[i] & k01;
+                    a1_0[i] ^= w1_u[i] & k10;
+                    a1_1[i] ^= w1_u[i] & k11;
+                    a2_0[i] ^= wd_u[i] & k20;
+                    a2_1[i] ^= wd_u[i] & k21;
+                }
+                if (k == 2u) {
+                    uint k02 = 0u - ((m0_bits >> 2u) & 1u);
+                    uint k03 = 0u - ((m0_bits >> 3u) & 1u);
+                    uint k12 = 0u - ((m1_bits >> 2u) & 1u);
+                    uint k13 = 0u - ((m1_bits >> 3u) & 1u);
+                    uint k22 = 0u - ((m2_bits >> 2u) & 1u);
+                    uint k23 = 0u - ((m2_bits >> 3u) & 1u);
+                    [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+                        a0_2[i] ^= w0_u[i] & k02;
+                        a0_3[i] ^= w0_u[i] & k03;
+                        a1_2[i] ^= w1_u[i] & k12;
+                        a1_3[i] ^= w1_u[i] & k13;
+                        a2_2[i] ^= wd_u[i] & k22;
+                        a2_3[i] ^= wd_u[i] & k23;
+                    }
+                }
+            }
+        }
+        uint sg_base = sg_local * total_words;
+        [[unroll]] for (uint i = 0u; i < 10u; ++i) {
+            uint v00 = subgroupXor(a0_0[i]);
+            uint v01 = subgroupXor(a0_1[i]);
+            uint v10 = subgroupXor(a1_0[i]);
+            uint v11 = subgroupXor(a1_1[i]);
+            uint v20 = subgroupXor(a2_0[i]);
+            uint v21 = subgroupXor(a2_1[i]);
+            if (lid == 0u) {
+                shRed[sg_base + i]                      = v00;
+                shRed[sg_base + 10u + i]                = v01;
+                shRed[sg_base + 10u * stride + i]       = v10;
+                shRed[sg_base + 10u * stride + 10u + i] = v11;
+                shRed[sg_base + 20u * stride + i]       = v20;
+                shRed[sg_base + 20u * stride + 10u + i] = v21;
+            }
+            if (k == 2u) {
+                uint v02 = subgroupXor(a0_2[i]);
+                uint v03 = subgroupXor(a0_3[i]);
+                uint v12 = subgroupXor(a1_2[i]);
+                uint v13 = subgroupXor(a1_3[i]);
+                uint v22 = subgroupXor(a2_2[i]);
+                uint v23 = subgroupXor(a2_3[i]);
+                if (lid == 0u) {
+                    shRed[sg_base + 20u + i]                = v02;
+                    shRed[sg_base + 30u + i]                = v03;
+                    shRed[sg_base + 10u * stride + 20u + i] = v12;
+                    shRed[sg_base + 10u * stride + 30u + i] = v13;
+                    shRed[sg_base + 20u * stride + 20u + i] = v22;
+                    shRed[sg_base + 20u * stride + 30u + i] = v23;
+                }
+            }
+        }
+        barrier();
+        if (tid < total_words) {
+            uint v = shRed[tid]
+                ^ shRed[total_words + tid]
+                ^ shRed[2u * total_words + tid]
+                ^ shRed[3u * total_words + tid];
+            if (v != 0u) {
+                atomicXor(aux[10u + tid], v);
+            }
+        }
+        return;
+    }
+
+    // Mode 2: SumCATS switchover round k in 1..5: fold w -> w_out, materialize m -> m_out,
+    // and compute round-k [c0, c1, c2] via subgroup-bitsliced pair_products -> atomicXor aux[10..40].
+    uint k = pc.param;
+    uint stride = 1u << k;
+    uint eq_words = stride * 10u;
+    for (uint i = tid; i < eq_words; i += 128u) {
+        shEq[i] = aux[40u + i];
+    }
+    barrier();
+
+    uint c0_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c0_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c0_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c0_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c1_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c1_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c1_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c1_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c2_0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c2_1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c2_2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    uint c2_3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+
+    uint total_sg = (pc.count + 31u) >> 5u;
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint quad0 = g << 5u;
+        uint w0l[5], w0h[5], w1l[5], w1h[5];
+        fold_64_pairs_w_nat_pairs(sb, quad0, pc.count, r_lo, r_hi, w0l, w0h, w1l, w1h);
+        bs_transpose_binext(w0l, w0h);
+        bs_transpose_binext(w1l, w1h);
+
+        uint q = quad0 + lid;
+        uint m0l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint m0h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint m1l[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint m1h[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        if (q < pc.count) {
+            uint b0 = load_packed_bits(2u * q, k);
+            uint b1 = load_packed_bits(2u * q + 1u, k);
+            while (b0 != 0u) {
+                uint u = uint(findLSB(b0));
+                b0 &= b0 - 1u;
+                uint eb = 10u * u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    m0l[c] ^= shEq[eb + 2u * c];
+                    m0h[c] ^= shEq[eb + 2u * c + 1u];
+                }
+            }
+            while (b1 != 0u) {
+                uint u = uint(findLSB(b1));
+                b1 &= b1 - 1u;
+                uint eb = 10u * u;
+                [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                    m1l[c] ^= shEq[eb + 2u * c];
+                    m1h[c] ^= shEq[eb + 2u * c + 1u];
+                }
+            }
+        }
+        store_64_pairs_m(sb, quad0, pc.count, m0l, m0h, m1l, m1h);
+        bs_transpose_binext(m0l, m0h);
+        bs_transpose_binext(m1l, m1h);
+        bs_binext_pair_products_accum(
+            w0l, w0h, w1l, w1h, m0l, m0h, m1l, m1h,
+            c0_0, c0_1, c0_2, c0_3,
+            c1_0, c1_1, c1_2, c1_3,
+            c2_0, c2_1, c2_2, c2_3
+        );
+    }
+
+    uint r0l[5], r0h[5], r1l[5], r1h[5], r2l[5], r2h[5];
+    bs_binext_reduce(c0_0, c0_1, c0_2, c0_3, r0l, r0h);
+    bs_binext_reduce(c1_0, c1_1, c1_2, c1_3, r1l, r1h);
+    bs_binext_reduce(c2_0, c2_1, c2_2, c2_3, r2l, r2h);
+
+    uint s0l[5], s0h[5], s1l[5], s1h[5], s2l[5], s2h[5];
+    bs_subgroup_xor_sum(r0l, r0h, s0l, s0h);
+    bs_subgroup_xor_sum(r1l, r1h, s1l, s1h);
+    bs_subgroup_xor_sum(r2l, r2h, s2l, s2h);
+
+    if (lid == 0u) {
+        uint base = sg_local * 30u;
+        [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+            shRed[base + 2u * c]            = s0l[c];
+            shRed[base + 2u * c + 1u]       = s0h[c];
+            shRed[base + 10u + 2u * c]      = s1l[c];
+            shRed[base + 10u + 2u * c + 1u] = s1h[c];
+            shRed[base + 20u + 2u * c]      = s2l[c];
+            shRed[base + 20u + 2u * c + 1u] = s2h[c];
+        }
+    }
+    barrier();
+    if (tid < 30u) {
+        uint v = shRed[tid] ^ shRed[30u + tid] ^ shRed[60u + tid] ^ shRed[90u + tid];
+        if (v != 0u) {
+            atomicXor(aux[10u + tid], v);
+        }
+    }
+}

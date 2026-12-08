@@ -1,5 +1,5 @@
 //! Carryless `64 x 64 -> 128`-bit multiplication over `GF(2)[X]` and runtime-cached SIMD
-//! dispatch (`vpclmulqdq+avx2`, `pclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`).
+//! dispatch (`avx512+vpclmulqdq`, `vpclmulqdq+avx2`, `pclmulqdq+avx2`, `pclmulqdq`, `aarch64 pmull`).
 
 use std::sync::OnceLock;
 
@@ -96,6 +96,8 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimdLevel {
     #[cfg(target_arch = "x86_64")]
+    Avx512Vpclmul,
+    #[cfg(target_arch = "x86_64")]
     VpclmulAvx2,
     #[cfg(target_arch = "x86_64")]
     PclmulAvx2,
@@ -112,6 +114,12 @@ pub(crate) fn simd_level() -> SimdLevel {
     *LEVEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("vpclmulqdq")
+            {
+                return SimdLevel::Avx512Vpclmul;
+            }
             if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
                 return SimdLevel::VpclmulAvx2;
             }
@@ -130,6 +138,42 @@ pub(crate) fn simd_level() -> SimdLevel {
         }
         SimdLevel::Portable
     })
+}
+
+/// Whether this CPU supports `AVX-512F + AVX-512VL + AVX-512BW + AVX-512VBMI + GFNI`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx512_gfni_vbmi() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("gfni")
+    })
+}
+
+/// Whether this CPU supports `AVX-512F + AVX-512VL + AVX-512BW + AVX-512VBMI + GFNI` (false on non-`x86_64`).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512_gfni_vbmi() -> bool {
+    false
+}
+
+/// Whether this CPU supports `AVX-512F`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn has_avx512f() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| std::arch::is_x86_feature_detected!("avx512f"))
+}
+
+/// Whether this CPU supports `AVX-512F` (false on non-`x86_64`).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub const fn has_avx512f() -> bool {
+    false
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
@@ -199,7 +243,7 @@ pub fn clmul_u64(a: u64, b: u64) -> u128 {
     return clmul_hw_inline(a, b);
     #[cfg(all(target_arch = "x86_64", not(target_feature = "pclmulqdq")))]
     return match simd_level() {
-        SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
+        SimdLevel::Avx512Vpclmul | SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 | SimdLevel::Pclmul => {
             // SAFETY: `simd_level` verified `PCLMULQDQ`.
             unsafe { clmul_x86(a, b) }
         }
@@ -234,6 +278,13 @@ pub(crate) fn additive_fft_chunk(
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (out_chunk.len() / 2) as u64);
     #[cfg(target_arch = "x86_64")]
     match simd_level() {
+        SimdLevel::Avx512Vpclmul => {
+            // SAFETY: `avx512f` + `avx512vl` + `vpclmulqdq` verified by `simd_level`.
+            unsafe {
+                additive_fft_chunk_avx512(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+            }
+            return;
+        }
         SimdLevel::VpclmulAvx2 => {
             // SAFETY: `vpclmulqdq` + `avx2` verified by `simd_level`.
             unsafe {
@@ -258,6 +309,19 @@ pub(crate) fn additive_fft_chunk(
         }
         return;
     }
+    additive_fft_chunk_portable(src, out_chunk, p_start, half_bits, half, half_mask, block, lut);
+}
+
+fn additive_fft_chunk_portable(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
     for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
         let p = p_start + k;
         let b = p >> half_bits;
@@ -273,6 +337,173 @@ pub(crate) fn additive_fft_chunk(
         let lo = src[base + j].0 ^ prod;
         out_pair[0] = crate::gf64::GF2_64(lo);
         out_pair[1] = crate::gf64::GF2_64(lo ^ o);
+    }
+}
+
+/// Eight-wide `AVX-512 + VPCLMULQDQ` additive-FFT butterfly: computes 8 `GF(2^64)` products
+/// with two 512-bit `vpclmulqdq` instructions and reduces all 8 simultaneously via shift/`vpternlogq`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+unsafe fn additive_fft_chunk_avx512(
+    src: &[crate::gf64::GF2_64],
+    out_chunk: &mut [crate::gf64::GF2_64],
+    p_start: usize,
+    half_bits: usize,
+    half: usize,
+    half_mask: usize,
+    block: usize,
+    lut: &[[crate::gf64::GF2_64; 256]; 4],
+) {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    unsafe fn fft8_step(
+        tw8: __m512i,
+        o8: __m512i,
+        s8: __m512i,
+        idx_lo: __m512i,
+        idx_hi: __m512i,
+        dst: *mut u64,
+    ) {
+        let p_even = _mm512_clmulepi64_epi128::<0x00>(tw8, o8);
+        let p_odd = _mm512_clmulepi64_epi128::<0x11>(tw8, o8);
+        let l = _mm512_unpacklo_epi64(p_even, p_odd);
+        let h = _mm512_unpackhi_epi64(p_even, p_odd);
+        let t = _mm512_ternarylogic_epi64::<0x96>(
+            h,
+            _mm512_srli_epi64::<63>(h),
+            _mm512_srli_epi64::<61>(h),
+        );
+        let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
+        let lg = _mm512_ternarylogic_epi64::<0x96>(l, s8, g);
+        let lg13 = _mm512_ternarylogic_epi64::<0x96>(
+            lg,
+            _mm512_slli_epi64::<1>(g),
+            _mm512_slli_epi64::<3>(g),
+        );
+        let lo8 = _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g));
+        let hi8 = _mm512_xor_si512(lo8, o8);
+        let p0 = _mm512_unpacklo_epi64(lo8, hi8);
+        let p1 = _mm512_unpackhi_epi64(lo8, hi8);
+        let z0 = _mm512_permutex2var_epi64(p0, idx_lo, p1);
+        let z1 = _mm512_permutex2var_epi64(p0, idx_hi, p1);
+        // SAFETY: caller verified at least 16 writable `u64` entries at `dst`.
+        unsafe {
+            _mm512_storeu_si512(dst.cast(), z0);
+            _mm512_storeu_si512(dst.add(8).cast(), z1);
+        }
+    }
+
+    let idx_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+    let idx_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+    let pairs = out_chunk.len() / 2;
+    let src_ptr = src.as_ptr().cast::<u64>();
+    let out_ptr = out_chunk.as_mut_ptr().cast::<u64>();
+    let lut0_ptr = lut[0].as_ptr().cast::<u64>();
+    let mut k = 0usize;
+
+    if half >= 8 {
+        while k < pairs {
+            let p = p_start + k;
+            let b = p >> half_bits;
+            let j = p & half_mask;
+            let base = b * block;
+            if k + 8 <= pairs && (j & 7) == 0 && j + 8 <= half {
+                let jb = (j as u32).to_le_bytes();
+                let tw_hi = lut[1][jb[1] as usize].0
+                    ^ lut[2][jb[2] as usize].0
+                    ^ lut[3][jb[3] as usize].0;
+                // SAFETY: `jb[0] <= 248`, `base + half + j + 8 <= src.len()`, `2 * k + 16 <= out_chunk.len()`.
+                let (tw8, o8, s8) = unsafe {
+                    let tw_lo = _mm512_loadu_si512(lut0_ptr.add(jb[0] as usize).cast());
+                    (
+                        _mm512_xor_si512(tw_lo, _mm512_set1_epi64(tw_hi as i64)),
+                        _mm512_loadu_si512(src_ptr.add(base + half + j).cast()),
+                        _mm512_loadu_si512(src_ptr.add(base + j).cast()),
+                    )
+                };
+                unsafe { fft8_step(tw8, o8, s8, idx_lo, idx_hi, out_ptr.add(2 * k)) };
+                k += 8;
+            } else {
+                unsafe {
+                    additive_fft_chunk_pclmul(
+                        src,
+                        &mut out_chunk[2 * k..2 * k + 2],
+                        p,
+                        half_bits,
+                        half,
+                        half_mask,
+                        block,
+                        lut,
+                    );
+                }
+                k += 1;
+            }
+        }
+        return;
+    }
+
+    // Small-stride rounds (`half` in `{1, 2, 4}`): hoist constant twiddles and deinterleave two ZMM loads.
+    let tw_hi0 = lut[1][0].0 ^ lut[2][0].0 ^ lut[3][0].0;
+    let (tw8, idx_s, idx_o) = match half {
+        4 => {
+            let t0 = (lut[0][0].0 ^ tw_hi0) as i64;
+            let t1 = (lut[0][1].0 ^ tw_hi0) as i64;
+            let t2 = (lut[0][2].0 ^ tw_hi0) as i64;
+            let t3 = (lut[0][3].0 ^ tw_hi0) as i64;
+            (
+                _mm512_set_epi64(t3, t2, t1, t0, t3, t2, t1, t0),
+                _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0),
+                _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4),
+            )
+        }
+        2 => {
+            let t0 = (lut[0][0].0 ^ tw_hi0) as i64;
+            let t1 = (lut[0][1].0 ^ tw_hi0) as i64;
+            (
+                _mm512_set_epi64(t1, t0, t1, t0, t1, t0, t1, t0),
+                _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0),
+                _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2),
+            )
+        }
+        _ => (
+            _mm512_set1_epi64((lut[0][0].0 ^ tw_hi0) as i64),
+            _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0),
+            _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1),
+        ),
+    };
+    while k < pairs {
+        let p = p_start + k;
+        let j = p & half_mask;
+        if k + 8 <= pairs && j == 0 {
+            let base = (p >> half_bits) * block;
+            // SAFETY: 8 pairs across contiguous blocks read `16` `u64` entries starting at `base`.
+            let (v0, v1) = unsafe {
+                (
+                    _mm512_loadu_si512(src_ptr.add(base).cast()),
+                    _mm512_loadu_si512(src_ptr.add(base + 8).cast()),
+                )
+            };
+            let s8 = _mm512_permutex2var_epi64(v0, idx_s, v1);
+            let o8 = _mm512_permutex2var_epi64(v0, idx_o, v1);
+            unsafe { fft8_step(tw8, o8, s8, idx_lo, idx_hi, out_ptr.add(2 * k)) };
+            k += 8;
+        } else {
+            unsafe {
+                additive_fft_chunk_pclmul(
+                    src,
+                    &mut out_chunk[2 * k..2 * k + 2],
+                    p,
+                    half_bits,
+                    half,
+                    half_mask,
+                    block,
+                    lut,
+                );
+            }
+            k += 1;
+        }
     }
 }
 
@@ -382,7 +613,74 @@ unsafe fn additive_fft_chunk_arm(
     block: usize,
     lut: &[[crate::gf64::GF2_64; 256]; 4],
 ) {
-    for (k, out_pair) in out_chunk.chunks_exact_mut(2).enumerate() {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn reduce_pair_arm(p0: u128, p1: u128) -> [u64; 2] {
+        // SAFETY: little-endian 128-bit values reinterpret directly as `(lo, hi)` `uint64x2_t`.
+        let v0: uint64x2_t = unsafe { core::mem::transmute(p0) };
+        let v1: uint64x2_t = unsafe { core::mem::transmute(p1) };
+        let l = vuzp1q_u64(v0, v1);
+        let h = vuzp2q_u64(v0, v1);
+        let g = veorq_u64(
+            veorq_u64(h, vshrq_n_u64::<63>(h)),
+            veorq_u64(vshrq_n_u64::<61>(h), vshrq_n_u64::<60>(h)),
+        );
+        let lg = veorq_u64(l, g);
+        let g13 = veorq_u64(vshlq_n_u64::<1>(g), vshlq_n_u64::<3>(g));
+        let red = veorq_u64(veorq_u64(lg, g13), vshlq_n_u64::<4>(g));
+        let mut out = [0u64; 2];
+        // SAFETY: `out` is 16 writable bytes.
+        unsafe { vst1q_u64(out.as_mut_ptr(), red) };
+        out
+    }
+
+    let pairs = out_chunk.len() / 2;
+    let mut k = 0usize;
+    // Unroll 4-wide to hide 3-cycle `pmull` latency across Apple Silicon execution pipes.
+    while k + 4 <= pairs {
+        let p0 = p_start + k;
+        let p1 = p0 + 1;
+        let p2 = p0 + 2;
+        let p3 = p0 + 3;
+        let (b0, j0) = (p0 >> half_bits, p0 & half_mask);
+        let (b1, j1) = (p1 >> half_bits, p1 & half_mask);
+        let (b2, j2) = (p2 >> half_bits, p2 & half_mask);
+        let (b3, j3) = (p3 >> half_bits, p3 & half_mask);
+        let (base0, base1, base2, base3) = (b0 * block, b1 * block, b2 * block, b3 * block);
+        let jb0 = (j0 as u32).to_le_bytes();
+        let jb1 = (j1 as u32).to_le_bytes();
+        let jb2 = (j2 as u32).to_le_bytes();
+        let jb3 = (j3 as u32).to_le_bytes();
+        let tw0 = lut[0][jb0[0] as usize].0 ^ lut[1][jb0[1] as usize].0 ^ lut[2][jb0[2] as usize].0 ^ lut[3][jb0[3] as usize].0;
+        let tw1 = lut[0][jb1[0] as usize].0 ^ lut[1][jb1[1] as usize].0 ^ lut[2][jb1[2] as usize].0 ^ lut[3][jb1[3] as usize].0;
+        let tw2 = lut[0][jb2[0] as usize].0 ^ lut[1][jb2[1] as usize].0 ^ lut[2][jb2[2] as usize].0 ^ lut[3][jb2[3] as usize].0;
+        let tw3 = lut[0][jb3[0] as usize].0 ^ lut[1][jb3[1] as usize].0 ^ lut[2][jb3[2] as usize].0 ^ lut[3][jb3[3] as usize].0;
+        let o0 = src[base0 + half + j0].0;
+        let o1 = src[base1 + half + j1].0;
+        let o2 = src[base2 + half + j2].0;
+        let o3 = src[base3 + half + j3].0;
+        let prod0 = vmull_p64(tw0, o0);
+        let prod1 = vmull_p64(tw1, o1);
+        let prod2 = vmull_p64(tw2, o2);
+        let prod3 = vmull_p64(tw3, o3);
+        let [r0, r1] = unsafe { reduce_pair_arm(prod0, prod1) };
+        let [r2, r3] = unsafe { reduce_pair_arm(prod2, prod3) };
+        let lo0 = src[base0 + j0].0 ^ r0;
+        let lo1 = src[base1 + j1].0 ^ r1;
+        let lo2 = src[base2 + j2].0 ^ r2;
+        let lo3 = src[base3 + j3].0 ^ r3;
+        out_chunk[2 * k] = crate::gf64::GF2_64(lo0);
+        out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo0 ^ o0);
+        out_chunk[2 * k + 2] = crate::gf64::GF2_64(lo1);
+        out_chunk[2 * k + 3] = crate::gf64::GF2_64(lo1 ^ o1);
+        out_chunk[2 * k + 4] = crate::gf64::GF2_64(lo2);
+        out_chunk[2 * k + 5] = crate::gf64::GF2_64(lo2 ^ o2);
+        out_chunk[2 * k + 6] = crate::gf64::GF2_64(lo3);
+        out_chunk[2 * k + 7] = crate::gf64::GF2_64(lo3 ^ o3);
+        k += 4;
+    }
+    while k < pairs {
         let p = p_start + k;
         let b = p >> half_bits;
         let j = p & half_mask;
@@ -393,16 +691,18 @@ unsafe fn additive_fft_chunk_arm(
             ^ lut[2][jb[2] as usize].0
             ^ lut[3][jb[3] as usize].0;
         let o = src[base + half + j].0;
-        let prod = core::arch::aarch64::vmull_p64(tw, o);
+        let prod = vmull_p64(tw, o);
         let lo = src[base + j].0 ^ crate::gf64::reduce128(prod);
-        out_pair[0] = crate::gf64::GF2_64(lo);
-        out_pair[1] = crate::gf64::GF2_64(lo ^ o);
+        out_chunk[2 * k] = crate::gf64::GF2_64(lo);
+        out_chunk[2 * k + 1] = crate::gf64::GF2_64(lo ^ o);
+        k += 1;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gf64::GF2_64;
     use dsig_field::rng::SplitMix64;
 
     #[test]
@@ -424,6 +724,58 @@ mod tests {
             assert_eq!(clmul_window(a, b), clmul_portable(a, b));
             assert_eq!(clmul_window_table(a, b), clmul_portable(a, b));
             assert_eq!(clmul_imul(a, b), clmul_portable(a, b));
+        }
+    }
+
+    #[test]
+    fn additive_fft_chunk_backends_match_portable() {
+        let mut rng = SplitMix64::new(0xFA11_BEEF);
+        let mut lut = [[GF2_64::ZERO; 256]; 4];
+        for row in &mut lut {
+            for slot in row.iter_mut() {
+                *slot = GF2_64(rng.next_u64());
+            }
+        }
+        for half_bits in 0..=6usize {
+            let half = 1usize << half_bits;
+            let half_mask = half - 1;
+            let block = half << 1;
+            let total_pairs = 64usize.max(half * 2);
+            let src: Vec<GF2_64> = (0..total_pairs * 2).map(|_| GF2_64(rng.next_u64())).collect();
+            for (p_start, pairs) in [(0, total_pairs), (3, total_pairs - 5), (7, 19)] {
+                let mut want = vec![GF2_64::ZERO; pairs * 2];
+                additive_fft_chunk_portable(&src, &mut want, p_start, half_bits, half, half_mask, block, &lut);
+                let mut dispatched = vec![GF2_64::ZERO; pairs * 2];
+                additive_fft_chunk(&src, &mut dispatched, p_start, half_bits, half, half_mask, block, &lut);
+                assert_eq!(dispatched, want, "dispatch half={half} p_start={p_start} pairs={pairs}");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                        let mut got = vec![GF2_64::ZERO; pairs * 2];
+                        unsafe {
+                            additive_fft_chunk_pclmul(&src, &mut got, p_start, half_bits, half, half_mask, block, &lut);
+                        }
+                        assert_eq!(got, want, "pclmul half={half} p_start={p_start} pairs={pairs}");
+                    }
+                    if std::arch::is_x86_feature_detected!("vpclmulqdq") && std::arch::is_x86_feature_detected!("avx2") {
+                        let mut got = vec![GF2_64::ZERO; pairs * 2];
+                        unsafe {
+                            additive_fft_chunk_vpclmul(&src, &mut got, p_start, half_bits, half, half_mask, block, &lut);
+                        }
+                        assert_eq!(got, want, "vpclmul half={half} p_start={p_start} pairs={pairs}");
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512vl")
+                        && std::arch::is_x86_feature_detected!("vpclmulqdq")
+                    {
+                        let mut got = vec![GF2_64::ZERO; pairs * 2];
+                        unsafe {
+                            additive_fft_chunk_avx512(&src, &mut got, p_start, half_bits, half, half_mask, block, &lut);
+                        }
+                        assert_eq!(got, want, "avx512 half={half} p_start={p_start} pairs={pairs}");
+                    }
+                }
+            }
         }
     }
 }

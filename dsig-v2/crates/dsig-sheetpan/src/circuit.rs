@@ -1,13 +1,16 @@
 //! Complete static verification key ([`StepVk`]) and witness synthesizer
 //! ([`synthesize_step_witness`]) for the flat block-wide linear IVC. The step relation (called
-//! `SpineStep` below) is the synthetic mixer of [`crate::stmt`] plus the recursive verifier.
+//! `SpineStep` below) is `64` receipts absorbed into a receipt chain ([`crate::receipt_step`])
+//! plus the recursive verifier.
 
 use std::collections::BTreeMap;
 
 use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
 use dsig_binfield::pcs::{BinPcsParams, Subspaces, powers_alpha};
 use dsig_binfield::{BinExt, GF2_64};
-use dsig_field::keccak::{DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, Digest, hash_node, keccak_p};
+use dsig_field::keccak::{
+    DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_RECEIPT_CHAIN, Digest, hash_node, keccak_p,
+};
 use dsig_slab::self_shout::SelfShoutCo;
 use dsig_slab::word_ops::{ShiftOp, WordSystem};
 use dsig_slab::{Bits, KeccakCo, Layout, SegId};
@@ -19,7 +22,7 @@ use crate::circuit_layout::{
     CANOPY_VM_BASE_LANE, CANOPY_VM_LANES, CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CTRL_BASE_MASK,
     CTRL_H_CARRY, CTRL_NZ_BIT, CTRL_NZ_MASK, CTRL_OR1, CTRL_OR2, CTRL_OR4, CTRL_OR8, CTRL_OR16,
     CTRL_OR32, CTRL_POW_NONCE, CTRL_POW_SQZ, CTRL_PREV_STATE, CTRL_TX_CARRY, CTRL_ZERO_WORD,
-    FOLD0_VM_BASE, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput,
+    FOLD0_VM_BASE, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput, RECEIPT_PERMS,
     ParentSlots, ParentTranscriptTrace, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV,
     STEP_BSHOUT_DYN_END, STEP_BSHOUT_LOG_K, STEP_BSHOUT_LOG_N, STEP_CANOPY_D, STEP_CANOPY_DV,
     STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS, STEP_HEIGHT0, STEP_KECCAK_INSTANCES,
@@ -45,9 +48,13 @@ use crate::gadgets::{
     fill_sumcheck_gruen_boundary, subspace_g0_invs,
 };
 use crate::ring_frob_gkr::{RF_I_VARS, RF_WORD_VARS};
-use crate::stmt::{
-    BATCH_LANES, SyntheticMixerTx, STEP_STMT_WORDS, StepStmt, digest_to_words, execute_synthetic_mixer_batch, state_to_words,
+use crate::receipt_step::{
+    ABSORB_AMT_IN, ABSORB_AMT_OUT, ABSORB_ASSET, ABSORB_ERA, ABSORB_NET_NEXT, ABSORB_NULLIFIER,
+    BushelReceipt, ReceiptChainTip, ReceiptStepError, SLOT_AMT_IN, SLOT_AMT_OUT, SLOT_ANCHOR_ERA,
+    SLOT_ASSET, SLOT_ERA, SLOT_NET, SLOT_NET_NEXT, SLOT_NULLIFIER, SLOT_NULLIFIER_PREV,
+    absorb_permutations, execute_receipt_batch,
 };
+use crate::stmt::{BATCH_LANES, STEP_STMT_WORDS, StepStmt, digest_to_words, state_to_words};
 use crate::structured::{
     CrossSegMask, LinkRangeRule, LinkTripleRule, RowBinExtLin, RowBinExtRegion, RowBinExtTerm,
     StructWordLin, StructWordRegion, StructWordTerm,
@@ -97,6 +104,8 @@ pub struct StepVk {
 pub enum StepError {
     BadStatement(&'static str),
     BadParent(&'static str),
+    /// The receipts do not extend the chain, or a tip's opening is not its root's preimage.
+    Receipt(ReceiptStepError),
     WitnessCheck(String),
     Prover(String),
     Verifier(String),
@@ -616,7 +625,7 @@ fn build_word_regions(
     // --------------------------------------------------------------------------------------------
     // Region 0: `keccak` (`lane_vars = 15`, `word_vars = 5`, `row_vars = 6` -> `outer_vars = 27`)
     // --------------------------------------------------------------------------------------------
-    let zero_cap_len = (kp.k_leaf1_b0 + q) - kp.k_merkle;
+    let zero_cap_len = (kp.k_rcpt_b0 + RECEIPT_PERMS) - kp.k_merkle;
     let pad_start = kp.k_merkle;
     let pad_len = (kp.k_p_vk + 1) - pad_start;
     let emit_merkle_mux = |reg: &mut StructWordRegion, start: usize, cnt: usize, prev_delta: i32, mask_off: usize| {
@@ -648,7 +657,7 @@ fn build_word_regions(
 
     let mut k_reg = StructWordRegion::new(segs.keccak, keccak_lane_vars, 5);
     k_reg.min_row_vars = 6;
-    // Zero-capacity block `[k_merkle .. k_leaf1_b0 + Q]` (`8` rows).
+    // Zero-capacity block `[k_merkle .. k_rcpt + RECEIPT_PERMS)` (`8` rows).
     for w in 17..25u32 {
         k_reg.push_xor(kp.k_merkle, zero_cap_len, StructWordLin::same(w));
     }
@@ -660,6 +669,26 @@ fn build_word_regions(
     k_reg.push_xor(kp.k_merkle, m_tot * q, StructWordLin::zero().with_term(StructWordTerm::same(12, ShiftOp::Srl(32))).with_const(DOMAIN_NODE as u64));
     k_reg.push_xor(kp.k_canopy01 + 2, 510, StructWordLin::zero().with_term(StructWordTerm::same(12, ShiftOp::Srl(32))).with_const(DOMAIN_NODE as u64));
     k_reg.push_xor(kp.k_p_vk, 1, StructWordLin::zero().with_term(StructWordTerm::same(12, ShiftOp::Srl(32))).with_const(DOMAIN_NODE as u64));
+    // Receipt chain 3-block RFC 9861 `TurboSHAKE256` absorb (`2` rows on `k_rcpt_b2`; Block 0 zero
+    // capacity is enforced by the zero-cap block above, and Block 0->1 cap + Block 1->2 unchanged
+    // rate/cap words are enforced by `LinkRangeRule`s!).
+    {
+        let d_rcpt = out_off + (kp.k_rcpt_b1 as i32) - (kp.k_rcpt_b2 as i32);
+        k_reg.push_xor(
+            kp.k_rcpt_b2,
+            RECEIPT_PERMS,
+            StructWordLin::same(6)
+                .with_term(StructWordTerm::shifted(6, ShiftOp::Id, d_rcpt))
+                .with_const(DOMAIN_RECEIPT_CHAIN as u64),
+        );
+        k_reg.push_xor(
+            kp.k_rcpt_b2,
+            RECEIPT_PERMS,
+            StructWordLin::same(16)
+                .with_term(StructWordTerm::shifted(16, ShiftOp::Id, d_rcpt))
+                .with_const(0x80u64 << 56),
+        );
+    }
     // Leaf0_b3 & Leaf1_b4 domain/pad (`4` rows; unchanged words `14,15` / `13,14,15` enforced by `LinkRangeRule`s!).
     {
         let d0 = out_off + (kp.k_leaf0_b2 as i32) - (kp.k_leaf0_b3 as i32);
@@ -1475,36 +1504,163 @@ fn build_links(
     // 1. `EvalVm` external bank output mirrors (`KeccakGkrCompactLayout` has ZERO internal links!).
     geom.emit_mirror_links(&mut lr);
 
-    // 2. `S_BATCH` chaining (`batch[0].pre == CTRL_PREV_STATE`, `batch[l].post == batch[l+1].pre`, `batch[63].post == self.current_state`).
+    // 2. The 400-bit `Digest50` receipt chain. `S_BATCH` block `l` is one 64-word receipt under
+    //    the Lean-emitted slot circuit; `keccak` permutations `(k_rcpt_b0 + l, k_rcpt_b1 + l,
+    //    k_rcpt_b2 + l)` absorb the 320-byte message across 3 RFC 9861 `TurboSHAKE256` blocks
+    //    (`In_0[0..4]` root before, `In_0[4..11]` 7-limb nullifier, `In_0[11..16]` asset/amounts/
+    //    era/net_next, `Out_2[0..4]` root after).
+    let rcpt_b0_in = kp.k_rcpt_b0 * 32;
+    let rcpt_b0_out = k_out_base + kp.k_rcpt_b0 * 32;
+    let rcpt_b1_in = kp.k_rcpt_b1 * 32;
+    let rcpt_b1_out = k_out_base + kp.k_rcpt_b1 * 32;
+    let rcpt_b2_in = kp.k_rcpt_b2 * 32;
+    let rcpt_b2_out = k_out_base + kp.k_rcpt_b2 * 32;
+    let prev_b0_in = kp.k_rcpt_prev_b0() * 32;
+    let prev_b2_out = k_out_base + kp.k_rcpt_prev_b2() * 32;
+    let genesis_b0_in = kp.k_rcpt_genesis_b0() * 32;
+    let genesis_b2_out = k_out_base + kp.k_rcpt_genesis_b2() * 32;
+    //    2a. The receipt words the slot circuit constrains (including all 7 nullifier limbs) are
+    //        the exact words absorbed in Block 0.
+    {
+        let mut pairs: Vec<(usize, usize)> = (0..7).map(|j| (SLOT_NULLIFIER + j, ABSORB_NULLIFIER + j)).collect();
+        pairs.extend_from_slice(&[
+            (SLOT_ASSET, ABSORB_ASSET),
+            (SLOT_AMT_IN, ABSORB_AMT_IN),
+            (SLOT_AMT_OUT, ABSORB_AMT_OUT),
+            (SLOT_ERA, ABSORB_ERA),
+            (SLOT_NET_NEXT, ABSORB_NET_NEXT),
+        ]);
+        lr.push(LinkRangeRule {
+            src_seg: segs.batch,
+            src_word_base: 0,
+            src_stride_log: 6,
+            dst_seg: segs.keccak,
+            dst_word_base: rcpt_b0_in,
+            dst_stride_log: 5,
+            count: BATCH_LANES,
+            word_pairs: pairs,
+        });
+    }
+    //    2b. Each block starts from the previous one: all 7 nullifier limbs, balance, anchor era, asset.
+    {
+        let mut pairs: Vec<(usize, usize)> = (0..7).map(|j| (SLOT_NULLIFIER + j, SLOT_NULLIFIER_PREV + j)).collect();
+        pairs.extend_from_slice(&[
+            (SLOT_NET_NEXT, SLOT_NET),
+            (SLOT_ANCHOR_ERA, SLOT_ANCHOR_ERA),
+            (SLOT_ASSET, SLOT_ASSET),
+        ]);
+        lr.push(LinkRangeRule {
+            src_seg: segs.batch,
+            src_word_base: 0,
+            src_stride_log: 6,
+            dst_seg: segs.batch,
+            dst_word_base: 64,
+            dst_stride_log: 6,
+            count: BATCH_LANES - 1,
+            word_pairs: pairs,
+        });
+    }
+    //    2c. Root chaining: `prev_state` -> `b0[0]`, `b2_out[l]` -> `b0_in[l + 1]`, `b2_out[63]`
+    //        -> `self.current_state`.
     lr.push(LinkRangeRule {
         src_seg: segs.words,
         src_word_base: SW_CTRL_LANE * 32 + CTRL_PREV_STATE,
         src_stride_log: 0,
-        dst_seg: segs.batch,
-        dst_word_base: 0,
+        dst_seg: segs.keccak,
+        dst_word_base: rcpt_b0_in,
         dst_stride_log: 0,
         count: 1,
         word_pairs: (0..4).map(|i| (i, i)).collect(),
     });
     lr.push(LinkRangeRule {
-        src_seg: segs.batch,
-        src_word_base: 12,
-        src_stride_log: 4,
-        dst_seg: segs.batch,
-        dst_word_base: 16,
-        dst_stride_log: 4,
+        src_seg: segs.keccak,
+        src_word_base: rcpt_b2_out,
+        src_stride_log: 5,
+        dst_seg: segs.keccak,
+        dst_word_base: rcpt_b0_in + 32,
+        dst_stride_log: 5,
         count: BATCH_LANES - 1,
         word_pairs: (0..4).map(|i| (i, i)).collect(),
     });
     lr.push(LinkRangeRule {
-        src_seg: segs.batch,
-        src_word_base: (BATCH_LANES - 1) * 16 + 12,
+        src_seg: segs.keccak,
+        src_word_base: rcpt_b2_out + (BATCH_LANES - 1) * 32,
         src_stride_log: 0,
         dst_seg: segs.words,
         dst_word_base: SW_SELF_WORDS_LANE * 32 + 11,
         dst_stride_log: 0,
         count: 1,
         word_pairs: (0..4).map(|i| (i, i)).collect(),
+    });
+    //    2d. `prev_state` is re-hashed across 3 blocks, giving block `0` the chain's last 400-bit
+    //        nullifier (7 limbs) and balance.
+    lr.push(LinkRangeRule {
+        src_seg: segs.words,
+        src_word_base: SW_CTRL_LANE * 32 + CTRL_PREV_STATE,
+        src_stride_log: 0,
+        dst_seg: segs.keccak,
+        dst_word_base: prev_b2_out,
+        dst_stride_log: 0,
+        count: 1,
+        word_pairs: (0..4).map(|i| (i, i)).collect(),
+    });
+    {
+        let mut pairs: Vec<(usize, usize)> = (0..7).map(|j| (ABSORB_NULLIFIER + j, SLOT_NULLIFIER_PREV + j)).collect();
+        pairs.push((ABSORB_NET_NEXT, SLOT_NET));
+        lr.push(LinkRangeRule {
+            src_seg: segs.keccak,
+            src_word_base: prev_b0_in,
+            src_stride_log: 0,
+            dst_seg: segs.batch,
+            dst_word_base: 0,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: pairs,
+        });
+    }
+    //    2e. `self.genesis_state` is re-hashed across 3 blocks, giving block `0` the chain's asset
+    //        and anchor era.
+    lr.push(LinkRangeRule {
+        src_seg: segs.words,
+        src_word_base: SW_SELF_WORDS_LANE * 32 + 7,
+        src_stride_log: 0,
+        dst_seg: segs.keccak,
+        dst_word_base: genesis_b2_out,
+        dst_stride_log: 0,
+        count: 1,
+        word_pairs: (0..4).map(|i| (i, i)).collect(),
+    });
+    lr.push(LinkRangeRule {
+        src_seg: segs.keccak,
+        src_word_base: genesis_b0_in,
+        src_stride_log: 0,
+        dst_seg: segs.batch,
+        dst_word_base: 0,
+        dst_stride_log: 0,
+        count: 1,
+        word_pairs: vec![(ABSORB_ASSET, SLOT_ASSET), (ABSORB_ERA, SLOT_ANCHOR_ERA)],
+    });
+    //    2f. 3-block sponge capacity continuity: `Out_0[17..25] == In_1[17..25]`.
+    lr.push(LinkRangeRule {
+        src_seg: segs.keccak,
+        src_word_base: rcpt_b0_out,
+        src_stride_log: 5,
+        dst_seg: segs.keccak,
+        dst_word_base: rcpt_b1_in,
+        dst_stride_log: 5,
+        count: RECEIPT_PERMS,
+        word_pairs: (17..25).map(|i| (i, i)).collect(),
+    });
+    //    2g. 3-block sponge unchanged rate + capacity continuity: `Out_1[7..16, 17..25] == In_2[7..16, 17..25]`.
+    lr.push(LinkRangeRule {
+        src_seg: segs.keccak,
+        src_word_base: rcpt_b1_out,
+        src_stride_log: 5,
+        dst_seg: segs.keccak,
+        dst_word_base: rcpt_b2_in,
+        dst_stride_log: 5,
+        count: RECEIPT_PERMS,
+        word_pairs: (7..16).chain(17..25).map(|i| (i, i)).collect(),
     });
 
     // 3. `H1` `nz_bit` + `parent_stmt_ext` (`GF2_64` embedded words).
@@ -2184,19 +2340,30 @@ fn build_links(
 
 /// Synthesize the complete `bit_vars = 26` witness table (`2^20 = 1,048,576` `u64` words = `8 MiB`)
 /// for one `SpineStep` block (`height == 0` genesis OR `height >= 1` recursive step!).
+///
+/// `genesis` and `prev` are the chain's genesis tip and the tip the step starts from, each with
+/// the absorbed block behind its root; `receipts` are checked and absorbed from `prev`.
 pub fn synthesize_step_witness(
     vk: &StepVk,
     stmt: &StepStmt,
-    prev_state: &[u8; 32],
-    txs: &[SyntheticMixerTx; BATCH_LANES],
+    genesis: &ReceiptChainTip,
+    prev: &ReceiptChainTip,
+    receipts: &[BushelReceipt; BATCH_LANES],
     parent_opt: Option<&ParentProofInput>,
 ) -> Result<Vec<u64>, StepError> {
     // 1. Validate statement & parent preconditions.
     if stmt.step_vk_digest != vk.step_vk_digest {
         return Err(StepError::BadStatement("step_vk_digest mismatch"));
     }
-    let (computed_cur, batch_lanes) = execute_synthetic_mixer_batch(prev_state, txs);
-    if computed_cur != stmt.current_state {
+    if !genesis.is_consistent() || !prev.is_consistent() {
+        return Err(StepError::Receipt(ReceiptStepError::BadOpening));
+    }
+    if genesis.state.root_bytes() != stmt.genesis_state {
+        return Err(StepError::BadStatement("genesis tip is not the statement's genesis_state"));
+    }
+    let prev_state = &prev.state.root_bytes();
+    let absorbed = execute_receipt_batch(&genesis.params(), &prev.state, receipts).map_err(StepError::Receipt)?;
+    if absorbed[BATCH_LANES - 1].tip.state.root_bytes() != stmt.current_state {
         return Err(StepError::BadStatement("current_state mismatch with batch execution"));
     }
 
@@ -2246,11 +2413,11 @@ pub fn synthesize_step_witness(
     let sc = &slots.sc;
     let mut words = vec![0u64; layout.words()];
 
-    // 3. Fill `S_BATCH` (`64` lanes x `16` words).
+    // 3. Fill `S_BATCH` (`64` receipt blocks x `64` words).
     {
         let bw = &mut words[layout.word_range(segs.batch)];
-        for (l, lane) in batch_lanes.iter().enumerate() {
-            bw[l * 16..l * 16 + 16].copy_from_slice(lane);
+        for (l, a) in absorbed.iter().enumerate() {
+            bw[l * 64..l * 64 + 64].copy_from_slice(&a.slot);
         }
     }
 
@@ -2533,6 +2700,26 @@ pub fn synthesize_step_witness(
             keccak_p(&mut pst, 12);
             k_out[kp.k_prog + blk] = pst;
         }
+    }
+    // 6e. Receipt chain: 3-block RFC 9861 `TurboSHAKE256` absorb per receipt, plus the blocks
+    //     behind `prev_state` and `genesis_state`.
+    for (l, a) in absorbed.iter().enumerate() {
+        let [p0, p1, p2] = absorb_permutations(&a.tip.opening);
+        (k_in[kp.k_rcpt_b0 + l], k_out[kp.k_rcpt_b0 + l]) = p0;
+        (k_in[kp.k_rcpt_b1 + l], k_out[kp.k_rcpt_b1 + l]) = p1;
+        (k_in[kp.k_rcpt_b2 + l], k_out[kp.k_rcpt_b2 + l]) = p2;
+    }
+    {
+        let [p0, p1, p2] = absorb_permutations(&prev.opening);
+        (k_in[kp.k_rcpt_prev_b0()], k_out[kp.k_rcpt_prev_b0()]) = p0;
+        (k_in[kp.k_rcpt_prev_b1()], k_out[kp.k_rcpt_prev_b1()]) = p1;
+        (k_in[kp.k_rcpt_prev_b2()], k_out[kp.k_rcpt_prev_b2()]) = p2;
+    }
+    {
+        let [p0, p1, p2] = absorb_permutations(&genesis.opening);
+        (k_in[kp.k_rcpt_genesis_b0()], k_out[kp.k_rcpt_genesis_b0()]) = p0;
+        (k_in[kp.k_rcpt_genesis_b1()], k_out[kp.k_rcpt_genesis_b1()]) = p1;
+        (k_in[kp.k_rcpt_genesis_b2()], k_out[kp.k_rcpt_genesis_b2()]) = p2;
     }
     words[layout.word_range(segs.keccak)].copy_from_slice(&dsig_keccak_gkr::stacked_boundary_words(&k_in, &k_out));
 
@@ -2844,7 +3031,7 @@ pub fn synthesize_step_witness(
             let g = rd(am, slots.batch_gamma);
             let g2 = g.square();
             let eq_rj = dsig_binfield::poly::eq_table(&trace.batch_r_outer[..6]);
-            let eq_ri = dsig_binfield::poly::eq_table(&trace.batch_r_outer[6..9]);
+            let eq_ri = dsig_binfield::poly::eq_table(&trace.batch_r_outer[6..11]);
             let mut cs = BinExt::ZERO;
             for i in 0..vk.batch_sys.num_rows() {
                 let [ca, cb, cc] = vk.batch_sys.consts[i];
@@ -2963,7 +3150,7 @@ pub fn synthesize_step_witness(
             }
         }
         // Deg-3 block boundary lanes (`batch_outer -> ss_oh -> uni_outer -> bshout_oh -> rf_layers[0..5]`).
-        fill_sumcheck_deg3_boundary(am, sc.batch_outer + 15, batch_outer_fin, BinExt::ZERO);
+        fill_sumcheck_deg3_boundary(am, sc.batch_outer + 17, batch_outer_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.ss_oh + STEP_CANOPY_DV + crate::circuit_layout::STEP_CANOPY_LOG_N, ss_oh_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.uni_outer + crate::circuit_layout::STEP_OUTER_VARS, uni_outer_fin, BinExt::ZERO);
         fill_sumcheck_deg3_boundary(am, sc.bshout_oh + STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, bshout_oh_fin, rf_layer_inits[0]);
@@ -3008,7 +3195,7 @@ pub fn synthesize_step_witness(
         fill_sumcheck_deg2(am, sc.pcs_fold_sc, parent.opening.pcs.p_eval, &parent.opening.pcs.fold_sumcheck, &trace.pcs_fold_chals);
 
         // Deg-2 block boundary lanes (`batch_inner -> keccak_wire[0..12] -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc -> pcs_fold_sc`).
-        fill_sumcheck_deg2_boundary(am, sc.batch_inner + 10, batch_inner_fin, kg_wire_inits[0]);
+        fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_wire_inits[0]);
         for l_idx in 0..KECCAK_GKR_LAYERS {
             let next_init = if l_idx + 1 < KECCAK_GKR_LAYERS { kg_wire_inits[l_idx + 1] } else { bs_p.read };
             fill_sumcheck_deg2_boundary(am, sc.keccak_wire[l_idx] + 11, kg_wire_fins[l_idx], next_init);
@@ -3323,6 +3510,7 @@ fn reconstruct_octopus_siblings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::receipt_step::ReceiptChainParams;
 
     #[test]
     fn measure_vm_demand() {
@@ -3481,21 +3669,62 @@ mod tests {
             vk.vm_program.geom.fma2_banks.iter().map(|b| b.num_lanes).sum::<usize>(),
         );
 
-        let genesis = [0x33u8; 32];
-        let txs: [SyntheticMixerTx; BATCH_LANES] = core::array::from_fn(|l| {
-            let k = (l as u64) + 1;
-            [k, k.wrapping_mul(5), k.wrapping_mul(11), k.wrapping_mul(17)]
+        let params = ReceiptChainParams {
+            asset_id: 9,
+            anchor_era: 40,
+            nullifier_floor: crate::receipt_step::digest50_from_u64(1000),
+        };
+        let genesis = params.genesis_tip();
+        let receipts: [BushelReceipt; BATCH_LANES] = core::array::from_fn(|l| {
+            let k = l as u64;
+            let mut nf = crate::receipt_step::digest50_from_u64(1001 + 7 * k);
+            nf[49] = 0x11;
+            let mut vk_d = crate::receipt_step::digest50_from_u64(0x5EED ^ k);
+            vk_d[49] = 0x22;
+            let mut pre_c = crate::receipt_step::digest50_from_u64(k.wrapping_mul(5) + 1);
+            pre_c[49] = 0x33;
+            let mut post_c = crate::receipt_step::digest50_from_u64(k.wrapping_mul(11) + 2);
+            post_c[49] = 0x44;
+            BushelReceipt {
+                bushel_id: 3,
+                vk_digest: vk_d,
+                instance_id: k,
+                prev_commit: pre_c,
+                post_commit: post_c,
+                nullifier: nf,
+                asset_id: 9,
+                amt_in: if l % 2 == 0 { 100 + k } else { 0 },
+                amt_out: if l % 2 == 0 { 0 } else { 90 },
+                era: 40 + (k % 3),
+                step_proof_tag: k.wrapping_mul(17) + 3,
+            }
         });
-        let (cur_state, _) = execute_synthetic_mixer_batch(&genesis, &txs);
+        let absorbed = execute_receipt_batch(&params, &genesis.state, &receipts).unwrap();
         let stmt = StepStmt {
             step_vk_digest: vk.step_vk_digest,
-            genesis_state: genesis,
-            current_state: cur_state,
+            genesis_state: genesis.state.root_bytes(),
+            current_state: absorbed[BATCH_LANES - 1].tip.state.root_bytes(),
             height: 0,
             total_txs: BATCH_LANES as u64,
         };
-        let words = synthesize_step_witness(&vk, &stmt, &genesis, &txs, None)
+        let words = synthesize_step_witness(&vk, &stmt, &genesis, &genesis, &receipts, None)
             .expect("genesis witness synthesis and check_witness");
+
+        // Receipts that do not extend the chain are refused before any witness is built.
+        let mut stale = receipts;
+        stale[5].nullifier = stale[4].nullifier;
+        assert_eq!(
+            synthesize_step_witness(&vk, &stmt, &genesis, &genesis, &stale, None),
+            Err(StepError::Receipt(ReceiptStepError::NullifierNotAscending(5)))
+        );
+        // A tip whose opening is not the preimage of its root is refused.
+        let mut forged = genesis;
+        forged.opening[ABSORB_NET_NEXT] = 1 << 40;
+        forged.state.net = 1 << 40;
+        assert_eq!(
+            synthesize_step_witness(&vk, &stmt, &genesis, &forged, &receipts, None),
+            Err(StepError::Receipt(ReceiptStepError::BadOpening))
+        );
         assert_eq!(words.len(), vk.layout.words());
     }
 }

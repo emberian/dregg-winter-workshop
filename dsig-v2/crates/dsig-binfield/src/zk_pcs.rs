@@ -61,7 +61,7 @@ use dsig_field::par;
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
-use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, root_from_opening};
+use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, hash_leaves_ext_batch, root_from_opening};
 use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
@@ -629,7 +629,7 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
         }
         if stage + 1 < params.fold_schedule.len() {
             let w = 1usize << params.fold_schedule[stage + 1];
-            let tree_inner = MerkleTree::new(hash_leaves(code.len() / w, |j| hash_leaf_ext(&code[j * w..(j + 1) * w])));
+            let tree_inner = MerkleTree::new(hash_leaves_ext_batch(&code, w));
             t.absorb_digest(b"zkpcs/inner-root", &tree_inner.root());
             inner_roots.push(tree_inner.root());
             inner_codes.push((code.clone(), tree_inner, params.fold_schedule[stage + 1]));

@@ -31,13 +31,8 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/circuit.rs", 28),
     ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 9),
     ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3),
-    ("dsig-v2/crates/dsig-sheetpan/src/stmt.rs", 3),
     ("dsig-v2/crates/dsig-sheetpan/src/structured.rs", 1),
     ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7),
-    ("panzk/crates/panzk-zktls/src/lib.rs", 9),
-    ("panzk/crates/panzk-zkvm/src/bundle.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 61),
-    ("panzk/crates/panzk-zkvm/src/sorted_gap_nft.rs", 20),
 ];
 
 const ROW_TYPES: &[&str] = &["WordSystem", "BitAndEntry", "WordEntry", "IntMul64Row", "WordCircuitBundle"];

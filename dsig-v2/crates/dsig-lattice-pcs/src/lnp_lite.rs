@@ -470,7 +470,14 @@ impl LnpLiteShape {
     /// `T = jl_proven_sq(tail in_bound_sq)` bounds the tail witness and `G = sum_d 2^{2 b_T d}`
     /// recomposes `z` from its tail digits; the outer commitments bind tail digits directly (`2 sqrt(T)`).
     pub fn binding_beta_sq(&self) -> Option<(u128, u128)> {
-        let g: u128 = (0..self.tail_digits).map(|d| 1u128 << (2 * self.tail_digit_bits as usize * d)).sum();
+        let mut g = 0u128;
+        for d in 0..self.tail_digits {
+            let sh = 2 * self.tail_digit_bits as usize * d;
+            if sh >= 128 {
+                return None;
+            }
+            g = g.checked_add(1u128 << sh)?;
+        }
         let tail_proven = jl_proven_sq(self.tail_plan.in_bound_sq)?;
         Some((tail_proven.checked_mul(g)?.checked_mul(4)?, tail_proven.checked_mul(4)?))
     }
@@ -561,7 +568,7 @@ impl LnpLiteShape {
                 let mut pairs = Vec::with_capacity(d_t * d_t);
                 for d in 0..d_t {
                     for e in 0..d_t {
-                        let scale = Fp::new(1u64 << (bits as usize * (d + e)));
+                        let scale = Fp::TWO.pow((bits as usize * (d + e)) as u64);
                         pairs.push((2 * d, 2 * e + 1, Ring71Coeff::constant(scale)));
                     }
                 }
@@ -1537,7 +1544,7 @@ fn tail_relation_logical(
     let (ks, kv, ko, od) = (shape.kappa_s, shape.kappa_v, shape.kappa_o, shape.odig);
     let c = public.c;
     let c_ntt = c.to_ntt();
-    let rad: Vec<Fp> = (0..od).map(|d| Fp::new(1u64 << (shape.tail_digit_bits as usize * d))).collect();
+    let rad: Vec<Fp> = (0..od).map(|d| Fp::TWO.pow((shape.tail_digit_bits as usize * d) as u64)).collect();
     let mut pw = *rho;
     let pows: Vec<Ring71Ntt> = (0..ks + kv + 3 * ko)
         .map(|_| {
@@ -1610,7 +1617,7 @@ fn tail_relation_layout(
     let mut lin = vec![Ring71Ntt::ZERO; rp0.arity * rp0.bw];
     for (l, row) in pos.iter().enumerate() {
         for (d, &p) in row.iter().enumerate() {
-            lin[p] = lin_l[l].scale_fp(Fp::new(1u64 << (shape.tail_digit_bits as usize * d)));
+            lin[p] = lin_l[l].scale_fp(Fp::TWO.pow((shape.tail_digit_bits as usize * d) as u64));
         }
     }
     let len = lin.len();

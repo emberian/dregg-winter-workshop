@@ -22,9 +22,10 @@
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
 
-use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::ext::{dot, mul_slice, pair_products_c02, scale_slice};
 use dsig_binfield::poly::{eq_eval, eq_table, fold};
 use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
 
 use crate::layout::Layout;
@@ -95,7 +96,109 @@ pub enum WiringError {
     Final,
 }
 
+/// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
+/// (`O(2^(mu/2))` field elements instead of `2^mu`).
+struct EqWeights {
+    lo: Vec<BinExt>,
+    hi: Vec<BinExt>,
+    lo_vars: usize,
+}
+
+impl EqWeights {
+    fn new(r: &[BinExt]) -> Self {
+        let lo_vars = r.len() / 2;
+        Self { lo: eq_table(&r[..lo_vars]), hi: eq_table(&r[lo_vars..]), lo_vars }
+    }
+
+    #[inline(always)]
+    fn at(&self, i: usize) -> BinExt {
+        self.lo[i & ((1 << self.lo_vars) - 1)] * self.hi[i >> self.lo_vars]
+    }
+
+    /// Fill `dst` with `self.at(start + k)` for `k in 0..dst.len()` using vectorized `scale_slice`.
+    fn fill_range(&self, start: usize, dst: &mut [BinExt]) {
+        let lo_len = 1usize << self.lo_vars;
+        let lo_mask = lo_len - 1;
+        let mut off = 0usize;
+        while off < dst.len() {
+            let idx = start + off;
+            let lo_i = idx & lo_mask;
+            let hi_i = idx >> self.lo_vars;
+            let take = (lo_len - lo_i).min(dst.len() - off);
+            scale_slice(self.hi[hi_i], &self.lo[lo_i..lo_i + take], &mut dst[off..off + take]);
+            off += take;
+        }
+    }
+}
+
 impl Wiring {
+    /// Evaluate `W~(rho) = sum_i e_i (eq(rho, p_i) ^ eq(rho, q_i)) ^ sum_k e_{eq+k} eq(rho, p_k)`
+    /// in parallel using 4-wide SIMD `scale_slice` + `mul_slice` + `dot`.
+    fn eval_weight_at_rho(&self, e: &EqWeights, rho: &[BinExt]) -> BinExt {
+        const BATCH: usize = 64;
+        let h = rho.len() / 2;
+        let lo_mask = (1usize << h) - 1;
+        let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
+
+        let eq_blocks = self.equal.len().div_ceil(BATCH);
+        let w_eq = par::fold_range(
+            eq_blocks,
+            8,
+            || BinExt::ZERO,
+            |acc, blk| {
+                let start = blk * BATCH;
+                let end = (start + BATCH).min(self.equal.len());
+                let n = end - start;
+                let mut e_buf = [BinExt::ZERO; BATCH];
+                let mut p_lo = [BinExt::ZERO; BATCH];
+                let mut p_hi = [BinExt::ZERO; BATCH];
+                let mut q_lo = [BinExt::ZERO; BATCH];
+                let mut q_hi = [BinExt::ZERO; BATCH];
+                let mut at_p = [BinExt::ZERO; BATCH];
+                let mut at_q = [BinExt::ZERO; BATCH];
+                e.fill_range(start, &mut e_buf[..n]);
+                for (k, &(p, q)) in self.equal[start..end].iter().enumerate() {
+                    p_lo[k] = lo[p & lo_mask];
+                    p_hi[k] = hi[p >> h];
+                    q_lo[k] = lo[q & lo_mask];
+                    q_hi[k] = hi[q >> h];
+                }
+                mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
+                mul_slice(&q_lo[..n], &q_hi[..n], &mut at_q[..n]);
+                for k in 0..n {
+                    at_p[k] ^= at_q[k];
+                }
+                acc ^ dot(&e_buf[..n], &at_p[..n])
+            },
+            |a, b| a ^ b,
+        );
+
+        let eq_len = self.equal.len();
+        let fx_blocks = self.fixed.len().div_ceil(BATCH);
+        let w_fx = par::fold_range(
+            fx_blocks,
+            8,
+            || BinExt::ZERO,
+            |acc, blk| {
+                let start = blk * BATCH;
+                let end = (start + BATCH).min(self.fixed.len());
+                let n = end - start;
+                let mut e_buf = [BinExt::ZERO; BATCH];
+                let mut p_lo = [BinExt::ZERO; BATCH];
+                let mut p_hi = [BinExt::ZERO; BATCH];
+                let mut at_p = [BinExt::ZERO; BATCH];
+                e.fill_range(eq_len + start, &mut e_buf[..n]);
+                for (k, &(p, _)) in self.fixed[start..end].iter().enumerate() {
+                    p_lo[k] = lo[p & lo_mask];
+                    p_hi[k] = hi[p >> h];
+                }
+                mul_slice(&p_lo[..n], &p_hi[..n], &mut at_p[..n]);
+                acc ^ dot(&e_buf[..n], &at_p[..n])
+            },
+            |a, b| a ^ b,
+        );
+        w_eq ^ w_fx
+    }
     pub fn equal(&mut self, p: usize, q: usize) {
         self.equal.push((p, q));
     }
@@ -124,7 +227,7 @@ impl Wiring {
     }
 
     /// Absorb the constraints and draw the weights `e_i`.
-    fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, WiringError> {
+    fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<EqWeights, WiringError> {
         let size = 1usize << layout.bit_vars();
         if self.equal.iter().any(|&(p, q)| p >= size || q >= size) || self.fixed.iter().any(|&(p, _)| p >= size) {
             return Err(WiringError::Position);
@@ -141,14 +244,15 @@ impl Wiring {
             bytes.push(c as u8);
         }
         t.absorb(LABEL, &bytes);
+        drop(bytes);
         let mu = self.count().max(1).next_power_of_two().trailing_zeros() as usize;
-        Ok(eq_table(&t.challenge_exts(mu)))
+        Ok(EqWeights::new(&t.challenge_exts(mu)))
     }
 
     /// `sum_{constants with c_i = 1} e_i`.
-    fn target(&self, e: &[BinExt]) -> BinExt {
+    fn target(&self, e: &EqWeights) -> BinExt {
         let base = self.equal.len();
-        self.fixed.iter().enumerate().filter(|(_, (_, c))| *c).fold(BinExt::ZERO, |acc, (k, _)| acc ^ e[base + k])
+        self.fixed.iter().enumerate().filter(|(_, (_, c))| *c).fold(BinExt::ZERO, |acc, (k, _)| acc ^ e.at(base + k))
     }
 }
 
@@ -162,11 +266,11 @@ impl CoProver for Wiring {
         let mut claim = self.target(&e);
         let mut w = vec![BinExt::ZERO; 1 << n];
         for (i, &(p, q)) in self.equal.iter().enumerate() {
-            w[p] ^= e[i];
-            w[q] ^= e[i];
+            w[p] ^= e.at(i);
+            w[q] ^= e.at(i);
         }
         for (k, &(p, _)) in self.fixed.iter().enumerate() {
-            w[p] ^= e[self.equal.len() + k];
+            w[p] ^= e.at(self.equal.len() + k);
         }
 
         // Round 0 reads the table as bits.
@@ -231,17 +335,7 @@ impl CoVerifier for Wiring {
             point.push(r);
         }
         t.absorb_ext(LABEL_VALUE, &[proof.value]);
-        // `eq(rho, p)` as a product of two half-table entries.
-        let h = n / 2;
-        let (lo, hi) = (eq_table(&point[..h]), eq_table(&point[h..]));
-        let at = |p: usize| lo[p & ((1 << h) - 1)] * hi[p >> h];
-        let mut w = BinExt::ZERO;
-        for (i, &(p, q)) in self.equal.iter().enumerate() {
-            w ^= e[i] * (at(p) ^ at(q));
-        }
-        for (k, &(p, _)) in self.fixed.iter().enumerate() {
-            w ^= e[self.equal.len() + k] * at(p);
-        }
+        let w = self.eval_weight_at_rho(&e, &point);
         if claim != w * proof.value {
             return Err(WiringError::Final);
         }
@@ -645,202 +739,56 @@ impl WiringZkProof {
     }
 }
 
-/// Sparse-to-dense bit-packed sumcheck oracle for `sum_{x in {0,1}^n} W(x) * M(x)`.
-///
-/// Runs the first `min(n, 6)` rounds directly over the sparse support of `W` and the packed bit
-/// words of `table` (zero dense table allocations), then materializes `W` and `M` at `1/64` size
-/// (`2^(n - 6)` entries) for the remaining rounds using SIMD `pair_products_c02`.
-struct WiringZkOracle<'a> {
-    n: usize,
-    table: &'a crate::zk::ZkBits<'a>,
-    w_sparse: Vec<(usize, BinExt)>,
-    w_dense: Vec<BinExt>,
-    m_dense: Vec<BinExt>,
-    rho: Vec<BinExt>,
-    eq_pref: Vec<BinExt>,
-    claim: BinExt,
-    last_c0: BinExt,
-    last_c2: BinExt,
+/// Constraints per piece of [`WiringWeights`].
+const WIRING_PIECE: usize = 1 << 14;
+
+/// `W(x) = sum_i e_i ([x = p_i] + [x = q_i])` as word entries ([`crate::bit_stream`]) over the
+/// 64 unit profiles: constraint `i` places `e_i` on bit `p mod 64` of word `p / 64` (and `q`'s).
+/// The prover streams the constraint lists every round and never builds `W` per position.
+struct WiringWeights<'w> {
+    wiring: &'w Wiring,
+    e: &'w EqWeights,
+    units: Vec<[BinExt; 64]>,
 }
 
-impl<'a> WiringZkOracle<'a> {
-    fn new(n: usize, table: &'a crate::zk::ZkBits<'a>, w_sparse: Vec<(usize, BinExt)>, claim: BinExt) -> Self {
-        Self {
-            n,
-            table,
-            w_sparse,
-            w_dense: Vec::new(),
-            m_dense: Vec::new(),
-            rho: Vec::with_capacity(n),
-            eq_pref: vec![BinExt::ONE],
-            claim,
-            last_c0: BinExt::ZERO,
-            last_c2: BinExt::ZERO,
-        }
-    }
-
-    #[inline]
-    fn eval_m_sparse(&self, idx: usize) -> BinExt {
-        let k = self.rho.len();
-        let base = idx << k;
-        let len = 1usize << k;
-        let mut acc = BinExt::ZERO;
-        for u in 0..len {
-            if self.table.bit(base | u) {
-                acc ^= self.eq_pref[u];
-            }
-        }
-        acc
-    }
-
-    fn materialize_dense(&mut self) {
-        let k = self.rho.len();
-        debug_assert_eq!(k, 6);
-        let len = 1usize << (self.n - 6);
-        let half = len / 2;
-        let eq6 = eq_table(&self.rho);
-        let mut lut = [[BinExt::ZERO; 256]; 8];
-        for b in 0..8 {
-            for m in 1usize..256 {
-                let lsb = m.trailing_zeros() as usize;
-                lut[b][m] = lut[b][m & (m - 1)] ^ eq6[8 * b + lsb];
-            }
-        }
-        let eval_word = |w: u64| -> BinExt {
-            if w == 0 {
-                return BinExt::ZERO;
-            }
-            let bytes = w.to_le_bytes();
-            let mut acc = lut[0][bytes[0] as usize];
-            for b in 1..8 {
-                acc ^= lut[b][bytes[b] as usize];
-            }
-            acc
-        };
-        let mut m_dense = vec![BinExt::ZERO; len];
-        let data = self.table.data_words;
-        let blind = self.table.blind_prefix;
-        dsig_field::par::for_each_chunk_mut(&mut m_dense[..half], 1 << 11, |off, chunk| {
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = eval_word(data[off + i]);
-            }
-        });
-        let blind_len = blind.len().min(half);
-        dsig_field::par::for_each_chunk_mut(&mut m_dense[half..half + blind_len], 1 << 11, |off, chunk| {
-            for (i, slot) in chunk.iter_mut().enumerate() {
-                *slot = eval_word(blind[off + i]);
-            }
-        });
-        let mut w_dense = vec![BinExt::ZERO; len];
-        for &(idx, val) in &self.w_sparse {
-            w_dense[idx] ^= val;
-        }
-        self.w_sparse.clear();
-        self.w_dense = w_dense;
-        self.m_dense = m_dense;
-    }
-
-    fn final_m(&self) -> BinExt {
-        if !self.m_dense.is_empty() {
-            return self.m_dense[0];
-        }
-        let eq = eq_table(&self.rho);
-        let mut acc = BinExt::ZERO;
-        for (x, &ex) in eq.iter().enumerate() {
-            if self.table.bit(x) {
-                acc ^= ex;
-            }
-        }
-        acc
+impl<'w> WiringWeights<'w> {
+    fn new(wiring: &'w Wiring, e: &'w EqWeights) -> Self {
+        let units = (0..64).map(|b| core::array::from_fn(|j| BinExt::from_bit(j == b))).collect();
+        Self { wiring, e, units }
     }
 }
 
-impl dsig_binfield::zk_sumcheck::RoundOracle for WiringZkOracle<'_> {
-    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        debug_assert_eq!(degree, 2);
-        let [c0, c2] = if !self.m_dense.is_empty() {
-            if self.w_dense.len() >= 1 << 12 {
-                dsig_field::sumcheck::quadratic_message(&self.w_dense, &self.m_dense)
-            } else {
-                pair_products_c02(&self.w_dense, &self.m_dense)
-            }
-        } else {
-            let (mut s0, mut s2) = (BinExt::ZERO, BinExt::ZERO);
-            let mut i = 0usize;
-            while i < self.w_sparse.len() {
-                let (idx, val) = self.w_sparse[i];
-                let q = idx >> 1;
-                let (w0, w1) = if idx & 1 == 0 {
-                    if i + 1 < self.w_sparse.len() && self.w_sparse[i + 1].0 == idx + 1 {
-                        let v1 = self.w_sparse[i + 1].1;
-                        i += 2;
-                        (val, v1)
-                    } else {
-                        i += 1;
-                        (val, BinExt::ZERO)
-                    }
-                } else {
-                    i += 1;
-                    (BinExt::ZERO, val)
-                };
-                let m0 = self.eval_m_sparse(2 * q);
-                let m1 = self.eval_m_sparse(2 * q + 1);
-                if w0 != BinExt::ZERO && m0 != BinExt::ZERO {
-                    s0 ^= w0 * m0;
-                }
-                let dw = w0 ^ w1;
-                let dm = m0 ^ m1;
-                if dw != BinExt::ZERO && dm != BinExt::ZERO {
-                    s2 ^= dw * dm;
-                }
-            }
-            [s0, s2]
-        };
-        self.last_c0 = c0;
-        self.last_c2 = c2;
-        let c1 = self.claim ^ c2;
-        // `domain_node(2) == X`, so `g(X) = c0 + c1*X + c2*X^2`.
-        let g2 = c0 ^ (c1 ^ c2.mul_x()).mul_x();
-        vec![c0, self.claim ^ c0, g2]
+impl crate::bit_stream::WordWeights for WiringWeights<'_> {
+    fn profiles(&self) -> &[[BinExt; 64]] {
+        &self.units
     }
 
-    fn bind(&mut self, r: BinExt) {
-        let c1 = self.claim ^ self.last_c2;
-        self.claim = self.last_c0 ^ (r * (c1 ^ (r * self.last_c2)));
-        self.rho.push(r);
-        if !self.m_dense.is_empty() {
-            self.w_dense = fold(&self.w_dense, r);
-            self.m_dense = fold(&self.m_dense, r);
-            return;
-        }
-        let mut next = Vec::with_capacity(self.w_sparse.len());
-        let mut i = 0usize;
-        while i < self.w_sparse.len() {
-            let (idx, val) = self.w_sparse[i];
-            let q = idx >> 1;
-            let (w0, w1) = if idx & 1 == 0 {
-                if i + 1 < self.w_sparse.len() && self.w_sparse[i + 1].0 == idx + 1 {
-                    let v1 = self.w_sparse[i + 1].1;
-                    i += 2;
-                    (val, v1)
+    fn pieces(&self) -> usize {
+        self.wiring.count().div_ceil(WIRING_PIECE)
+    }
+
+    fn visit(&self, piece: usize, mut f: impl FnMut(usize, usize, BinExt)) {
+        const CHUNK: usize = 64;
+        let eq = self.wiring.equal.len();
+        let range = crate::bit_stream::piece_range(piece, WIRING_PIECE, self.wiring.count());
+        let mut e_buf = [BinExt::ZERO; CHUNK];
+        let mut cur = range.start;
+        while cur < range.end {
+            let take = CHUNK.min(range.end - cur);
+            self.e.fill_range(cur, &mut e_buf[..take]);
+            for k in 0..take {
+                let i = cur + k;
+                let e = e_buf[k];
+                if i < eq {
+                    let (p, q) = self.wiring.equal[i];
+                    f(p >> 6, p & 63, e);
+                    f(q >> 6, q & 63, e);
                 } else {
-                    i += 1;
-                    (val, BinExt::ZERO)
+                    let p = self.wiring.fixed[i - eq].0;
+                    f(p >> 6, p & 63, e);
                 }
-            } else {
-                i += 1;
-                (BinExt::ZERO, val)
-            };
-            let folded = w0 ^ (r * (w0 ^ w1));
-            if folded != BinExt::ZERO {
-                next.push((q, folded));
             }
-        }
-        self.w_sparse = next;
-        if self.rho.len() == 6 && self.n > 6 {
-            self.materialize_dense();
-        } else if self.rho.len() < self.n {
-            self.eq_pref = eq_table(&self.rho);
+            cur += take;
         }
     }
 }
@@ -871,28 +819,9 @@ impl crate::zk::ZkCoProver for WiringZk<'_> {
         t.absorb(LABEL, b"zk");
         let e = self.0.weights(table.layout, t)?;
         let target = self.0.target(&e);
-        let mut terms: Vec<(usize, BinExt)> = Vec::with_capacity(2 * self.0.equal.len() + self.0.fixed.len());
-        for (i, &(p, q)) in self.0.equal.iter().enumerate() {
-            terms.push((p, e[i]));
-            terms.push((q, e[i]));
-        }
-        for (k, &(p, _)) in self.0.fixed.iter().enumerate() {
-            terms.push((p, e[self.0.equal.len() + k]));
-        }
-        terms.sort_unstable_by_key(|&(idx, _)| idx);
-        let mut w_sparse: Vec<(usize, BinExt)> = Vec::with_capacity(terms.len());
-        for (idx, val) in terms {
-            if let Some(last) = w_sparse.last_mut()
-                && last.0 == idx
-            {
-                last.1 ^= val;
-            } else {
-                w_sparse.push((idx, val));
-            }
-        }
-        w_sparse.retain(|&(_, v)| v != BinExt::ZERO);
-
-        let mut oracle = WiringZkOracle::new(n, table, w_sparse, target);
+        let data = table.data_words;
+        let bits = crate::bit_stream::PackedBits::with_tail(data, data.len(), table.blind_prefix, 2 * data.len());
+        let mut oracle = crate::bit_stream::WordStreamOracle::new(bits, WiringWeights::new(self.0, &e));
         let (sumcheck, rho) = dsig_binfield::zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LABEL_ROUND, t);
         let value = oracle.final_m();
         t.absorb_ext(LABEL_VALUE, &[value]);
@@ -923,16 +852,7 @@ impl crate::zk::ZkCoVerifier for WiringZk<'_> {
         let (rho, f_final, q) =
             dsig_binfield::zk_sumcheck::verify(target, &proof.sumcheck, &vec![2; n], LABEL_ROUND, t).ok_or(WiringError::Shape)?;
         t.absorb_ext(LABEL_VALUE, &[proof.value]);
-        let h = n / 2;
-        let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
-        let at = |p: usize| lo[p & ((1 << h) - 1)] * hi[p >> h];
-        let mut w = BinExt::ZERO;
-        for (i, &(p, q)) in self.0.equal.iter().enumerate() {
-            w ^= e[i] * (at(p) ^ at(q));
-        }
-        for (k, &(p, _)) in self.0.fixed.iter().enumerate() {
-            w ^= e[self.0.equal.len() + k] * at(p);
-        }
+        let w = self.0.eval_weight_at_rho(&e, &rho);
         if f_final != w * proof.value {
             return Err(WiringError::Final);
         }

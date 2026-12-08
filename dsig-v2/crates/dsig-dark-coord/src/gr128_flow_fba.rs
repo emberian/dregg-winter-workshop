@@ -20,8 +20,9 @@
 //!    `<= 2^-129` per hash query (non-grindable 128-bit soundness).
 //!
 //! 3. **Threshold `RLWE mod 2^128` over `R = Z_{2^128}[X] / (X^n + 1)`**, with `n = 8192` in the
-//!    deployed [`RlweProfile::Standard128`] profile (`log q = 128`, ternary secret, CBD(2) errors;
-//!    the HE-Standard 128-bit classical cap for `n = 8192` with ternary secrets is `log q <= 218`).
+//!    deployed [`RlweProfile::Standard128`] profile (`log q = 128`; secret, encryption randomness and
+//!    every error drawn from `CBD(RLWE_CBD_ETA)`, `RLWE_CBD_ETA = 2`; primal uSVP needs BKZ-676, i.e.
+//!    `197` bits classical / `179` bits quantum Core-SVP at `0.292 / 0.265 * beta`).
 //!    Messages sit at bit 80 (`Delta = 2^80`, 48-bit aggregate slots).
 //!    - Traders submit one ciphertext + VOLE-in-the-Head proof ([`EncryptedOrder`]) bound to
 //!      `(venue_id, batch_epoch, order_nullifier, burned_note_cm)`. The proof shows boolean,
@@ -91,14 +92,21 @@ pub const PROJECTION_ROWS: usize = 130;
 pub const MAX_FARKAS_GAP_QUOTE_UNITS: u128 = 4;
 /// Short-error rows per GR limb in each share verification key (statistical binding).
 pub const VK_ROWS_PER_LIMB: usize = 2;
+/// Centered binomial parameter of the RLWE secret `s`, the encryption randomness `u` and every error
+/// (`e_pk`, `e0`, `e1`, share-verification-key errors): `CBD(2)`, `|x| <= 2`, variance `1`. The secret
+/// shares the error distribution (normal-form RLWE), so neither guess-and-reduce hybrids nor the `2n`
+/// signed-monomial isometry hybrids of ePrint 2026/279 and 2026/366 find a sparse or low-entropy
+/// secret to guess.
+pub const RLWE_CBD_ETA: u32 = 2;
 /// Mask wires for the single combined QuickSilver check (`5 * EXT_DEG`).
 const QS_MASK_WIRES: usize = 5 * EXT_DEG;
 
 /// RLWE ring-degree / security profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RlweProfile {
-    /// `n = 8192`, `q = 2^128`, ternary secret, CBD(2) errors: `log q = 128` is far below the
-    /// HE-Standard 128-bit classical bound `log q <= 218` for `n = 8192`.
+    /// `n = 8192`, `q = 2^128`, `CBD(RLWE_CBD_ETA)` secret, randomness and errors: primal uSVP needs
+    /// BKZ-676 (`197` bits classical Core-SVP), and `log q = 128` is far below the HE-Standard
+    /// 128-bit classical bound `log q <= 218` for `n = 8192`.
     Standard128,
     /// INSECURE `n = 1024` profile, compiled only for unit tests to keep proving fast.
     #[cfg(test)]
@@ -1600,10 +1608,10 @@ impl Rlwe128Params {
         self.profile.ring_degree()
     }
 
-    /// Window bits of the order randomness range proof: honest `|u| <= 1`, `|e0|, |e1| <= 2`
-    /// over `3n` coordinates gives `|<r, (u, e0, e1)>| <= 6n`.
+    /// Window bits of the order randomness range proof: honest `|u|, |e0|, |e1| <= RLWE_CBD_ETA`
+    /// over `3n` coordinates gives `|<r, (u, e0, e1)>| <= 3 * RLWE_CBD_ETA * n = 6n`.
     pub const fn order_projection_bits(&self) -> u32 {
-        projection_window_bits(6 * self.ring_degree() as u128)
+        projection_window_bits(3 * RLWE_CBD_ETA as u128 * self.ring_degree() as u128)
     }
 
     /// Honest per-coordinate smudging bound `|e_j| < 6 * 2^sigma` (sum of 12 uniforms of width
@@ -1617,17 +1625,19 @@ impl Rlwe128Params {
         projection_window_bits(self.ring_degree() as u128 * self.smudge_coeff_bound())
     }
 
-    /// Window bits of the share-verification-key error range proof (`|e| <= 2` over `10n`).
+    /// Window bits of the share-verification-key error range proof (`|e| <= RLWE_CBD_ETA` over `10n`).
     pub const fn vk_projection_bits(&self) -> u32 {
-        projection_window_bits((2 * 5 * VK_ROWS_PER_LIMB * self.ring_degree()) as u128)
+        projection_window_bits(RLWE_CBD_ETA as u128 * (5 * VK_ROWS_PER_LIMB * self.ring_degree()) as u128)
     }
 
-    /// Worst-case batch decryption noise implied by verified order proofs: per order
-    /// `|e_pk*u + e0 + e1*s| <= (2n + 1 + n) * 2^b_ord`, for `max_batch_orders + 1` ciphertexts
-    /// (the extra one is the transcript re-randomizer).
+    /// Worst-case batch decryption noise implied by verified order proofs: the proofs bound
+    /// `|u|, |e0|, |e1| < 2^b_ord`, and the dealer's `e_pk` and `s` are `CBD(RLWE_CBD_ETA)`, so per order
+    /// `|e_pk*u + e0 + e1*s| <= (eta n + 1 + eta n) * 2^b_ord = (4n + 1) * 2^b_ord`, for
+    /// `max_batch_orders + 1` ciphertexts (the extra one is the transcript re-randomizer).
     pub fn batch_noise_bound(&self) -> u128 {
         let n = self.ring_degree() as u128;
-        ((self.max_batch_orders as u128) + 1) * (3 * n + 1) * (1u128 << self.order_projection_bits())
+        let eta = RLWE_CBD_ETA as u128;
+        ((self.max_batch_orders as u128) + 1) * (2 * eta * n + 1) * (1u128 << self.order_projection_bits())
     }
 
     fn encode(&self, h: &mut blake3::Hasher) {
@@ -1717,7 +1727,7 @@ impl CustodianKeyShare {
 }
 
 /// Public commitment to custodian `j`'s share: `rows[2d + b] = a_vk[b] * s_j^(d) + e_{j,d,b}`
-/// with `e` CBD(2). Ten short-error RLWE samples bind the five share limbs statistically.
+/// with `e` `CBD(RLWE_CBD_ETA)`. Ten short-error RLWE samples bind the five share limbs statistically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareVerificationKey {
     pub custodian_id: usize,
@@ -1781,19 +1791,9 @@ fn setup_digest(
     *h.finalize().as_bytes()
 }
 
-/// Sample a ternary polynomial in `{-1, 0, 1}^n`.
-fn sample_ternary(n: usize, rng: &mut XofRng) -> Vec<i64> {
-    (0..n)
-        .map(|_| match rng.next_u64() % 3 {
-            0 => 0,
-            1 => 1,
-            _ => -1,
-        })
-        .collect()
-}
-
-/// Sample centered binomial `eta = 2` errors in `[-2, 2]^n`.
+/// Sample a `CBD(RLWE_CBD_ETA)` polynomial in `[-2, 2]^n` (secret, encryption randomness or error).
 fn sample_cbd2(n: usize, rng: &mut XofRng) -> Vec<i64> {
+    const _: () = assert!(RLWE_CBD_ETA == 2);
     (0..n)
         .map(|_| {
             let bits = rng.next_u64();
@@ -1813,7 +1813,7 @@ pub fn keygen_threshold(
     params.validate()?;
     let n = params.ring_degree();
     let a = Rlwe128Poly::random(n, rng);
-    let s_poly = Rlwe128Poly::from_i64_slice(&sample_ternary(n, rng))?;
+    let s_poly = Rlwe128Poly::from_i64_slice(&sample_cbd2(n, rng))?;
     let e_pk = Rlwe128Poly::from_i64_slice(&sample_cbd2(n, rng))?;
 
     let a_ntt = NttPoly5::from_poly(&a);
@@ -2874,7 +2874,7 @@ pub fn encrypt_order(
     )?;
     let effective_cap = note_balance.min(params.max_order_amount) as u128;
 
-    let u = sample_ternary(n, rng);
+    let u = sample_cbd2(n, rng);
     let e0 = sample_cbd2(n, rng);
     let e1 = sample_cbd2(n, rng);
     let ct = rlwe_encrypt_raw(pk, &curve.to_rlwe_poly(n), &u, &e0, &e1)?;
@@ -3143,7 +3143,7 @@ impl AdmittedBatch {
         seed_h.update(&transcript_digest);
         let mut rng = XofRng::from_seed(*seed_h.finalize().as_bytes());
         let n = setup.params.ring_degree();
-        let u_r = sample_ternary(n, &mut rng);
+        let u_r = sample_cbd2(n, &mut rng);
         let e0_r = sample_cbd2(n, &mut rng);
         let e1_r = sample_cbd2(n, &mut rng);
         let rerand = rlwe_encrypt_raw(&setup.pk, &Rlwe128Poly::zero(n), &u_r, &e0_r, &e1_r)?;
@@ -5441,7 +5441,10 @@ mod tests {
         assert_eq!(params.order_projection_bits(), 17);
         assert_eq!(params.smudge_projection_bits(), 73);
         assert_eq!(params.vk_projection_bits(), 19);
-        assert!(params.batch_noise_bound() < (1u128 << 42));
+        assert_eq!(params.batch_noise_bound(), (1025u128 * (4 * 8192 + 1)) << 17);
+        assert!(params.batch_noise_bound() < (1u128 << 43));
+        // The largest committee still decodes: 31 partials in the 2^73 window plus the batch noise stay below 2^79.
+        assert!(Rlwe128Params::new(MAX_CUSTODIANS, MAX_CUSTODIANS).is_ok());
         let (setup, shares) = keygen_threshold(&params, &mut rng).unwrap();
         let grid = PriceGrid::linear(MAX_TICKS, 10_000, 10_000, 100).unwrap();
         let venue = [0x81; 32];

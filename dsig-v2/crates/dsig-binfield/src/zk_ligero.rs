@@ -45,7 +45,7 @@ use std::collections::BTreeSet;
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, Sponge, State,
-    keccak_p, keccak_p12_batch,
+    hash_nodes32_batch, keccak_p, keccak_p12_batch,
 };
 use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
 use dsig_field::par;
@@ -217,26 +217,6 @@ fn hash_node32(left: &Digest32, right: &Digest32) -> Digest32 {
         out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
     }
     out
-}
-
-fn hash_nodes32_batch(children: &[Digest32], parents: &mut [Digest32]) {
-    debug_assert_eq!(children.len(), 2 * parents.len());
-    const CHUNK: usize = 16;
-    let mut states = [[0u64; 25]; CHUNK];
-    let mut i = 0usize;
-    while i < parents.len() {
-        let take = CHUNK.min(parents.len() - i);
-        for k in 0..take {
-            states[k] = hash_node32_state(&children[2 * (i + k)], &children[2 * (i + k) + 1]);
-        }
-        keccak_p12_batch(&mut states[..take]);
-        for k in 0..take {
-            for lane in 0..4 {
-                parents[i + k][8 * lane..8 * lane + 8].copy_from_slice(&states[k][lane].to_le_bytes());
-            }
-        }
-        i += take;
-    }
 }
 
 struct MerkleTree32 {
@@ -514,6 +494,42 @@ impl LchSubspaces {
         }
         Self { luts }
     }
+}
+
+/// Return the exact Lin–Chung–Han stage twiddles for `m` stages over domain size `2^d`:
+/// `twiddles[s][j]` (`s in 0..m`, `j in 0..2^(d - s - 1)`) matches `LchSubspaces::new(d, m)`.
+pub fn lch_stage_twiddles(d: usize, m: usize) -> Vec<Vec<GF2_64>> {
+    assert!(d >= m && d < 64);
+    let subs = LchSubspaces::new(d, m);
+    (0..m)
+        .map(|s| {
+            let half = 1usize << (d - s - 1);
+            let lut = &subs.luts[s];
+            (0..half)
+                .map(|j| {
+                    let jb = (j as u32).to_le_bytes();
+                    lut[0][jb[0] as usize]
+                        ^ lut[1][jb[1] as usize]
+                        ^ lut[2][jb[2] as usize]
+                        ^ lut[3][jb[3] as usize]
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Encode a batch of equal-length power-of-two `GF2_64` rows onto `U^(0)` of size `2^d` on CPU.
+pub fn encode_ligero_rows_cpu(rows: &[&[GF2_64]], d: usize) -> Vec<Vec<GF2_64>> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let row_cols = rows[0].len();
+    assert!(row_cols.is_power_of_two() && row_cols >= 1);
+    let m = row_cols.trailing_zeros() as usize;
+    assert!(d >= m && d < 64);
+    assert!(rows.iter().all(|r| r.len() == row_cols));
+    let subs = LchSubspaces::new(d, m);
+    par::map_range(rows.len(), 1, |idx| additive_fft_gf64_seq(rows[idx], d, &subs))
 }
 
 #[inline(always)]
@@ -986,14 +1002,21 @@ impl ZkLigeroProof {
     }
 }
 
-/// Commit a `GF2_64` vector `msg` into a single 1-level `ZK-Ligero(GF2^64)` Octopus Merkle tree.
-pub fn commit_ligero(
+/// Commit a `GF2_64` vector `msg` into a single 1-level `ZK-Ligero(GF2^64)` Octopus Merkle tree,
+/// delegating batched LCH row encoding (`total_rows` rows of length `row_cols` -> `2^d` codewords)
+/// to `encode_rows` (e.g. a hardware Vulkan WMMA encoder).
+pub fn commit_ligero_with_encoder<E, F>(
     params: &ZkLigeroParams,
     msg: &[GF2_64],
     rng: &mut XofRng,
-) -> Result<(ZkLigeroCommitment, ZkLigeroState), ZkLigeroError> {
+    encode_rows: F,
+) -> Result<(ZkLigeroCommitment, ZkLigeroState), E>
+where
+    E: From<ZkLigeroError>,
+    F: FnOnce(&[&[GF2_64]], usize) -> Result<Vec<Vec<GF2_64>>, E>,
+{
     if msg.len() != params.msg_len {
-        return Err(ZkLigeroError::Shape);
+        return Err(ZkLigeroError::Shape.into());
     }
     let q = params.queries;
     let row_cols = params.row_cols;
@@ -1032,18 +1055,19 @@ pub fn commit_ligero(
     }
 
     let d = params.log_code_cols();
-    let subs = LchSubspaces::new(d, params.log_c);
     let total_rows = params.total_rows();
-    let code_rows: Vec<Vec<GF2_64>> = par::map_range(total_rows, 1, |idx| {
-        let src: &[GF2_64] = if idx < params.num_rows {
-            &m_rows[idx]
-        } else if idx == params.num_rows {
-            &m_g
-        } else {
-            &omega_limbs[idx - params.num_rows - 1]
-        };
-        additive_fft_gf64_seq(src, d, &subs)
-    });
+    let mut row_refs: Vec<&[GF2_64]> = Vec::with_capacity(total_rows);
+    for row in &m_rows {
+        row_refs.push(row.as_slice());
+    }
+    row_refs.push(m_g.as_slice());
+    for limb in &omega_limbs {
+        row_refs.push(limb.as_slice());
+    }
+    let code_rows = encode_rows(&row_refs, d)?;
+    if code_rows.len() != total_rows || code_rows.iter().any(|r| r.len() != params.code_cols) {
+        return Err(ZkLigeroError::Shape.into());
+    }
 
     let tree = LigeroMerkle::from_columns(params.profile, &code_rows, params.code_cols);
     let commitment = ZkLigeroCommitment { profile: params.profile, root: tree.root() };
@@ -1058,6 +1082,15 @@ pub fn commit_ligero(
         tree,
     };
     Ok((commitment, state))
+}
+
+/// Commit a `GF2_64` vector `msg` into a single 1-level `ZK-Ligero(GF2^64)` Octopus Merkle tree.
+pub fn commit_ligero(
+    params: &ZkLigeroParams,
+    msg: &[GF2_64],
+    rng: &mut XofRng,
+) -> Result<(ZkLigeroCommitment, ZkLigeroState), ZkLigeroError> {
+    commit_ligero_with_encoder(params, msg, rng, |rows, d| Ok(encode_ligero_rows_cpu(rows, d)))
 }
 
 fn bind_ligero_header(
@@ -1604,19 +1637,24 @@ impl ZkTraceProof {
 }
 
 /// Commit packed bit-table words, optional sparse `b = 1` blinding prefix, trace masks, `(r, r^2)`,
-/// `p_otp`, and `mask_bank` values in ONE unified `ZkLigero` tree.
-pub fn commit_trace(
+/// `p_otp`, and `mask_bank` values in ONE unified `ZkLigero` tree using a custom batched row encoder.
+pub fn commit_trace_with_encoder<E, F>(
     params: &ZkTraceParams,
     data_words: &[u64],
     blind_words: &[u64],
     mask_bank: &[BinExt],
     rng: &mut XofRng,
-) -> Result<(ZkTraceCommitment, ZkTraceState), ZkLigeroError> {
+    encode_rows: F,
+) -> Result<(ZkTraceCommitment, ZkTraceState), E>
+where
+    E: From<ZkLigeroError>,
+    F: FnOnce(&[&[GF2_64]], usize) -> Result<Vec<Vec<GF2_64>>, E>,
+{
     if data_words.len() != params.data_words()
         || blind_words.len() != params.blind_words
         || mask_bank.len() != params.num_masks
     {
-        return Err(ZkLigeroError::Shape);
+        return Err(ZkLigeroError::Shape.into());
     }
     let t_trace: [GF2_64; 320] = core::array::from_fn(|_| GF2_64(rng.next_u64()));
     let r_trace = BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
@@ -1635,7 +1673,7 @@ pub fn commit_trace(
     }
     debug_assert_eq!(flat.len(), params.ligero.msg_len);
 
-    let (ligero_com, ligero_state) = commit_ligero(&params.ligero, &flat, rng)?;
+    let (ligero_com, ligero_state) = commit_ligero_with_encoder(&params.ligero, &flat, rng, encode_rows)?;
     let commitment = ZkTraceCommitment(ligero_com);
     let state = ZkTraceState {
         params: params.clone(),
@@ -1648,6 +1686,20 @@ pub fn commit_trace(
         ligero: ligero_state,
     };
     Ok((commitment, state))
+}
+
+/// Commit packed bit-table words, optional sparse `b = 1` blinding prefix, trace masks, `(r, r^2)`,
+/// `p_otp`, and `mask_bank` values in ONE unified `ZkLigero` tree.
+pub fn commit_trace(
+    params: &ZkTraceParams,
+    data_words: &[u64],
+    blind_words: &[u64],
+    mask_bank: &[BinExt],
+    rng: &mut XofRng,
+) -> Result<(ZkTraceCommitment, ZkTraceState), ZkLigeroError> {
+    commit_trace_with_encoder(params, data_words, blind_words, mask_bank, rng, |rows, d| {
+        Ok(encode_ligero_rows_cpu(rows, d))
+    })
 }
 
 fn validate_trace_inputs(

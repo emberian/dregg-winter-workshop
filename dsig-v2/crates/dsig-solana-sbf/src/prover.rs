@@ -323,6 +323,36 @@ pub fn encode_vk_payload(
     (out, digest)
 }
 
+/// Execute a `PanZk.Zkvm.WordCompile.compileWordRegion` circuit on its input words, producing the
+/// full word trace.
+///
+/// Compiled rows are causal: row `r` defines word `input_words + r`, which occurs unshifted in
+/// `C` and otherwise only left-shifted, so each bit is fixed from bit `0` upward by the residual
+/// `(A & B) ^ C` of the row. Returns `None` if the circuit does not have this shape or a row is
+/// left unsatisfied.
+pub fn solve_lean_wprg_trace(wprg: &WprgView<'_>, inputs: &[u64]) -> Option<Vec<u64>> {
+    if inputs.len() != wprg.input_words || wprg.num_words != wprg.input_words + wprg.num_and_rows {
+        return None;
+    }
+    let mut w = vec![0u64; wprg.num_words];
+    w[..inputs.len()].copy_from_slice(inputs);
+    for row in 0..wprg.num_and_rows {
+        let target = wprg.input_words + row;
+        let mut val = 0u64;
+        for bit in 0..64 {
+            w[target] = val;
+            let [a, b, c] = wprg.eval_row(row, &w);
+            val |= (((a & b) ^ c) >> bit & 1) << bit;
+        }
+        w[target] = val;
+        let [a, b, c] = wprg.eval_row(row, &w);
+        if (a & b) ^ c != 0 {
+            return None;
+        }
+    }
+    Some(w)
+}
+
 /// Output of the host prover: canonical v2 binary proof + digests for Solana instructions.
 pub struct ProvedSlab {
     pub proof_bytes: Vec<u8>,

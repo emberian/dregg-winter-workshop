@@ -542,7 +542,7 @@ def maxVolRange (B A : Nat → Nat) : Nat → Nat
 
 def maxVol (B A : Nat → Nat) : Nat := maxVolRange B A 64
 
-/-- Exact `K = 64` clearing specification matching `dreggference-darkfba::verify` and `clear_histogram_plain`. -/
+/-- Exact `K = 64` clearing specification matching `dreggference-darkfba::verify` and `dsig-dark-coord::dark_fba::scan_histogram` (shared by `DarkFbaClearingCert::verify` and `clear_histogram_plain`). -/
 def clearSpec (B A : Nat → Nat) : ClearingPub :=
   let d := firstCross B A
   let v := maxVol B A

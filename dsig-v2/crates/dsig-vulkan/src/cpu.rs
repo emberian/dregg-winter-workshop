@@ -374,6 +374,51 @@ pub fn whir_fold_ext5(fibers: &[Ext5], log_domain: usize, fold_k: usize, r: &[Ex
     }))
 }
 
+/// Reference CPU degree-2 product sumcheck `pair_products` over `BinExt`.
+pub fn binext_pair_products(w: &[BinExt], m: &[BinExt]) -> Result<[BinExt; 3], Error> {
+    if w.len() != m.len() || w.is_empty() || !w.len().is_multiple_of(2) {
+        return Err(Error::Shape(format!("pair_products requires equal non-empty even lengths, got {} and {}", w.len(), m.len())));
+    }
+    Ok(dsig_field::sumcheck::pair_products(w, m))
+}
+
+/// Reference CPU bit-packed `GF(2)` matrix multiplication `C = A * B mod 2`
+/// (`A`: `m_rows x (k_bits/32)`, `B`: `k_bits x (n_bits/32)`, `C`: `m_rows x (n_bits/32)`).
+pub fn gf2_matmul_packed(
+    m_rows: usize,
+    k_bits: usize,
+    n_bits: usize,
+    a_packed: &[u32],
+    b_packed: &[u32],
+) -> Result<Vec<u32>, Error> {
+    if !k_bits.is_multiple_of(32) || !n_bits.is_multiple_of(32) {
+        return Err(Error::Shape(format!("k_bits ({k_bits}) and n_bits ({n_bits}) must be multiples of 32")));
+    }
+    let k_words = k_bits / 32;
+    let n_words = n_bits / 32;
+    if a_packed.len() != m_rows * k_words || b_packed.len() != k_bits * n_words {
+        return Err(Error::Shape("packed matrix length mismatch".into()));
+    }
+    let mut out = vec![0u32; m_rows * n_words];
+    for r in 0..m_rows {
+        let a_row = &a_packed[r * k_words..(r + 1) * k_words];
+        let c_row = &mut out[r * n_words..(r + 1) * n_words];
+        for (kw, &aw) in a_row.iter().enumerate() {
+            let mut bits = aw;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let k = kw * 32 + bit;
+                let b_row = &b_packed[k * n_words..(k + 1) * n_words];
+                for (dst, &src) in c_row.iter_mut().zip(b_row) {
+                    *dst ^= src;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

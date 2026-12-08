@@ -44,8 +44,11 @@ Mechanizes the mathematical core of `crates/dsig-dark-coord/src/gr128_flow_fba.r
      projection row rejects with probability `≥ 1/2`.
    - `honest_smudge_projection_fits_window`: honest `n = 8192` smudging (`|e| < 6 * 2^56`) always
      fits the 73-bit window (completeness).
+   - `rlwe128_batch_noise_cbd2_le`: verified order proofs (`|u|, |e0|, |e1| < 2^17`) and the dealer's
+     `CBD(2)` secret and public-key error (`|s|, |e_pk| ≤ 2`) bound the batch noise of `1024` orders
+     plus the re-randomizer by `1025 * (4n + 1) * 2^17 ≤ 2^43` at `n = 8192`.
    - `rlwe128_batch_smudge_budget_exact`: the deployed constants (message at bit 80, batch noise
-     `≤ 2^42`, `t ≤ 31` verified partials each `< 2^73`) decode exactly.
+     `≤ 2^43`, `t ≤ 31` verified partials each `< 2^73`) decode exactly.
    - `per_order_complementary_slackness_prevents_surplus_theft`: complementary slackness at the
      uniform price gives users the whole book conjugate and the bucket-wise maximal surplus.
 -/
@@ -1718,22 +1721,28 @@ theorem honest_smudge_projection_fits_window (e : Nat → Int) (r : Nat → Bool
   unfold proj
   omega
 
+/-- **Batch noise of the deployed parameters**: per order `|e_pk * u + e0 + e1 * s|` is at most
+    `(2n + 1 + 2n) * 2^17` (each of the `n` products of a negacyclic convolution has one factor `≤ 2`
+    from `CBD(2)` and one `< 2^17` from the range proof), over `1024` orders and the re-randomizer. -/
+theorem rlwe128_batch_noise_cbd2_le :
+    (1024 + 1) * ((2 * 8192 + 1 + 2 * 8192) * 2 ^ 17) ≤ (2 ^ 43 : Nat) := by decide
+
 /-- **Verified threshold decryption decodes exactly (deployed constants)**: message at bit 80
-    (`m < 2^48`), batch noise `|e_batch| ≤ 2^42` (implied by verified order range proofs:
-    `1025 * (3n + 1) * 2^17 < 2^42` at `n = 8192`), and `t ≤ 31` verified partials each with
-    `|e_j| < 2^73` (the smudging proof window; honest smudging is `|e_j| < 6 * 2^56`). A malicious
+    (`m < 2^48`), batch noise `|e_batch| ≤ 2^43` (`rlwe128_batch_noise_cbd2_le`), and `t ≤ 31`
+    verified partials each with `|e_j| < 2^73` (the smudging proof window; honest smudging is
+    `|e_j| < 6 * 2^56`). A malicious
     custodian whose proof verifies can bias its error anywhere inside the window and still
     cannot change a single decoded bit. -/
 theorem rlwe128_batch_smudge_budget_exact (m t : Nat) (e_batch : Int) (e : Nat → Int)
     (hm : m < 2 ^ 48) (ht : t ≤ 31)
-    (hb : -(2 ^ 42 : Int) ≤ e_batch ∧ e_batch ≤ (2 ^ 42 : Int))
+    (hb : -(2 ^ 43 : Int) ≤ e_batch ∧ e_batch ≤ (2 ^ 43 : Int))
     (he : ∀ j, j < t → -(2 ^ 73 : Int) < e j ∧ e j < (2 ^ 73 : Int)) :
     (((2 ^ 80 : Int) * (m : Int) + (e_batch + sumInt e t) + (2 ^ 79 : Int)) % (2 ^ 128 : Int)) /
       (2 ^ 80 : Int) = (m : Int) := by
   have hs := sumInt_bounded e (2 ^ 73) t (fun j hj => by have := he j hj; omega)
   have htB : (t : Int) * 2 ^ 73 ≤ 31 * 2 ^ 73 :=
     Int.mul_le_mul_of_nonneg_right (by omega) (by decide)
-  have hcap : (2 : Int) ^ 42 + 31 * 2 ^ 73 < 2 ^ 79 := by decide +kernel
+  have hcap : (2 : Int) ^ 43 + 31 * 2 ^ 73 < 2 ^ 79 := by decide +kernel
   exact rlwe128_round_decode_exact m (e_batch + sumInt e t) hm (by omega) (by omega)
 
 /-! ### 5.4 Per-order complementary slackness: no solver surplus theft -/
@@ -1829,6 +1838,7 @@ theorem per_order_complementary_slackness_prevents_surplus_theft
   monotone_step_curve_no_spoof,
   monotone_buy_curve_no_spoof,
   rlwe128_round_decode_exact,
+  rlwe128_batch_noise_cbd2_le,
   rlwe128_batch_smudge_budget_exact,
   farkas_sqrt_floor_upper_bounds_exact_root,
   farkas_pool_upper_bounds_trade_dir12,

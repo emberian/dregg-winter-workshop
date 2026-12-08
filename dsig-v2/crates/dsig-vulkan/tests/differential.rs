@@ -403,3 +403,182 @@ fn radix8_ajtai_matches_cpu_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_binfield::poly::fold;
+    use dsig_vulkan::sumcheck::{GpuBitSumcheck, GpuDenseSumcheck, pair_products_to_round_evals};
+
+    let Some(dev) = gpu("bitsliced_binext_sumcheck") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("bitsliced_binext_sumcheck: skipped (no subgroup size 32 control)");
+        return;
+    }
+
+    let mut rng = SplitMix64::new(0x5011_C4EC_u64);
+    let mut rng_bits = SplitMix64::new(0x5011_B175_u64);
+    let mut rand_ext = || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+
+    // 1. 131,077 random + edge-case GF(2^320) multiplies (non-multiple of 32) bit-exact vs CPU.
+    let edges = [
+        BinExt::ZERO,
+        BinExt::ONE,
+        BinExt::Y,
+        BinExt([GF2_64(1u64 << 63), GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO]),
+        BinExt([GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64::ZERO, GF2_64(1u64 << 63)]),
+        BinExt([GF2_64(u64::MAX); 5]),
+        BinExt([GF2_64(0x8000_0000_0000_0001); 5]),
+        BinExt([GF2_64(1u64 << 31), GF2_64(1u64 << 32), GF2_64(0x5555_5555_5555_5555), GF2_64(0xAAAA_AAAA_AAAA_AAAA), GF2_64(0x1b)]),
+    ];
+    let mut a = Vec::with_capacity(131_077);
+    let mut b = Vec::with_capacity(131_077);
+    for &x in &edges {
+        for &y in &edges {
+            a.push(x);
+            b.push(y);
+        }
+    }
+    while a.len() < 131_077 {
+        a.push(rand_ext());
+        b.push(rand_ext());
+    }
+    let gpu_mul = dev.binext_mul_batch(&a, &b).unwrap();
+    for i in 0..a.len() {
+        let want = a[i] * b[i];
+        assert_eq!(gpu_mul[i], want, "binext_mul mismatch at index {i}: {:?} * {:?}", a[i], b[i]);
+    }
+
+    // 2. Single-round pair_products and fold across small and large sizes.
+    for n in [2usize, 4, 32, 64, 128, 1024, 65_536] {
+        let w: Vec<BinExt> = (0..n).map(|_| rand_ext()).collect();
+        let m: Vec<BinExt> = (0..n).map(|_| rand_ext()).collect();
+        let r = rand_ext();
+        assert_eq!(dev.binext_pair_products(&w, &m).unwrap(), cpu::binext_pair_products(&w, &m).unwrap(), "pair_products n={n}");
+        let (gw, gm) = dev.binext_fold(&w, &m, r).unwrap();
+        assert_eq!(gw, fold(&w, r), "fold w n={n}");
+        assert_eq!(gm, fold(&m, r), "fold m n={n}");
+    }
+
+    // 3. Multi-round Chimera GPU-resident dense sumcheck (both small tail=4 and default tail=1024).
+    for (log_n, thresh) in [(6usize, 4usize), (12, 1024), (16, 1024), (18, 1024)] {
+        let n = 1usize << log_n;
+        let w: Vec<BinExt> = (0..n).map(|_| rand_ext()).collect();
+        let m: Vec<BinExt> = (0..n).map(|_| rand_ext()).collect();
+        let mut session = GpuDenseSumcheck::start_with_threshold(&dev, &w, &m, thresh).unwrap();
+        let mut w_cpu = w;
+        let mut m_cpu = m;
+        for round in 0..log_n {
+            let gpu_c = session.round_pair_products().unwrap();
+            let cpu_c = dsig_field::sumcheck::pair_products(&w_cpu, &m_cpu);
+            assert_eq!(gpu_c, cpu_c, "Chimera dense log_n={log_n} round={round}");
+            assert_eq!(session.round_evals_checked().unwrap(), pair_products_to_round_evals(cpu_c));
+            let r = rand_ext();
+            session.bind_checked(r).unwrap();
+            w_cpu = fold(&w_cpu, r);
+            m_cpu = fold(&m_cpu, r);
+        }
+        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "Chimera dense final_wm log_n={log_n}");
+        assert!(session.stats().gpu_rounds > 0, "expected GPU rounds for log_n={log_n}");
+    }
+
+    // 4. Multi-round SumCATS (BDT-2 -> BDT-1) + Chimera packed-bit sumcheck across n = 10..20.
+    for (log_n, sw, thresh) in [(10usize, 3usize, 16usize), (12, 3, 1024), (16, 3, 1024), (20, 3, 1024)] {
+        let n = 1usize << log_n;
+        let w: Vec<BinExt> = (0..n).map(|_| rand_ext()).collect();
+        let m_bits: Vec<u64> = (0..n / 64).map(|_| rng_bits.next_u64()).collect();
+        let mut session = GpuBitSumcheck::start_with_params(&dev, &w, &m_bits, sw, thresh).unwrap();
+        let mut w_cpu = w;
+        let mut m_cpu: Vec<BinExt> = (0..n)
+            .map(|i| BinExt::from_bit(((m_bits[i >> 6] >> (i & 63)) & 1) == 1))
+            .collect();
+        for round in 0..log_n {
+            let gpu_c = session.round_pair_products().unwrap();
+            let cpu_c = dsig_field::sumcheck::pair_products(&w_cpu, &m_cpu);
+            assert_eq!(gpu_c, cpu_c, "SumCATS+Chimera log_n={log_n} round={round}");
+            let r = rand_ext();
+            session.bind_checked(r).unwrap();
+            w_cpu = fold(&w_cpu, r);
+            m_cpu = fold(&m_cpu, r);
+        }
+        assert_eq!(session.final_wm(), Some((w_cpu[0], m_cpu[0])), "SumCATS+Chimera final_wm log_n={log_n}");
+        assert_eq!(
+            session.stats().gpu_rounds,
+            log_n - thresh.trailing_zeros() as usize,
+            "unexpected GPU round count for log_n={log_n} thresh={thresh}"
+        );
+    }
+}
+
+#[test]
+fn ligero_gf2_wmma_matches_cpu_bit_for_bit() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_binfield::poly::eq_table;
+    use dsig_binfield::zk_ligero::{
+        BinZkProfile, ZkLigeroError, ZkLigeroParams, commit_ligero, commit_ligero_with_encoder, encode_ligero_rows_cpu,
+    };
+    use dsig_field::rng::XofRng;
+
+    let Some(dev) = gpu("ligero_gf2_wmma") else { return };
+    let mut rng = SplitMix64::new(0x116E_2026_u64);
+
+    if !dev.info().has_coopmat_int8 {
+        assert!(matches!(
+            dev.gf2_matmul_wmma(32, 64, 64, &vec![0u32; 64], &vec![0u32; 128]),
+            Err(Error::Unsupported(_))
+        ));
+        return;
+    }
+
+    // 1. General bit-packed GF(2) GEMM C = A * B mod 2 across shapes and edge patterns.
+    for (m_rows, k_bits, n_bits) in [(32usize, 64usize, 64usize), (64, 256, 320), (96, 512, 192), (32, 1024, 128)] {
+        let mut a: Vec<u32> = (0..m_rows * (k_bits / 32)).map(|_| rng.next_u64() as u32).collect();
+        let mut b: Vec<u32> = (0..k_bits * (n_bits / 32)).map(|_| rng.next_u64() as u32).collect();
+        // Include all-ones row/column to stress K-accumulation parity.
+        for slot in &mut a[0..(k_bits / 32)] {
+            *slot = u32::MAX;
+        }
+        for k in 0..k_bits {
+            b[k * (n_bits / 32)] = u32::MAX;
+        }
+        let got = dev.gf2_matmul_wmma(m_rows, k_bits, n_bits, &a, &b).unwrap();
+        let want = cpu::gf2_matmul_packed(m_rows, k_bits, n_bits, &a, &b).unwrap();
+        assert_eq!(got, want, "gf2_matmul_wmma mismatch at ({m_rows}, {k_bits}, {n_bits})");
+    }
+
+    // 2. Frigo-shelat bit-packing contraction bit-identical to dsig_binfield::zk_bitpcs::lanes.
+    for log_words in [8usize, 12, 16] {
+        let n_words = 1usize << log_words;
+        let words: Vec<u64> = (0..n_words).map(|_| rng.next_u64()).collect();
+        let z_hi: Vec<BinExt> = (0..log_words)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let eq_hi = eq_table(&z_hi);
+        let got = dev.frigo_shelat_bit_contraction_wmma(&words, &eq_hi).unwrap();
+        let want = dsig_binfield::zk_bitpcs::lanes(&words, &z_hi);
+        assert_eq!(got, want, "frigo_shelat_bit_contraction_wmma mismatch at log_words={log_words}");
+    }
+
+    // 3. Batched ZK-Ligero(GF2^64) LCH Additive-NTT row encoding + full Merkle commitment parity.
+    for (num_rows, log_c, d) in [(32usize, 5usize, 8usize), (70, 9, 12), (262, 9, 12)] {
+        let row_cols = 1usize << log_c;
+        let rows_owned: Vec<Vec<GF2_64>> = (0..num_rows)
+            .map(|_| (0..row_cols).map(|_| GF2_64(rng.next_u64())).collect())
+            .collect();
+        let refs: Vec<&[GF2_64]> = rows_owned.iter().map(Vec::as_slice).collect();
+        let gpu_enc = dev.ligero_encode_rows_wmma(&refs, d).unwrap();
+        let cpu_enc = encode_ligero_rows_cpu(&refs, d);
+        assert_eq!(gpu_enc, cpu_enc, "ligero_encode_rows_wmma mismatch ({num_rows}, log_c={log_c}, d={d})");
+    }
+
+    let params = ZkLigeroParams::new(4096, BinZkProfile::Everyday80).unwrap();
+    let msg: Vec<GF2_64> = (0..params.msg_len).map(|_| GF2_64(rng.next_u64())).collect();
+    let mut rng_cpu = XofRng::from_seed([0x42; 32]);
+    let mut rng_gpu = XofRng::from_seed([0x42; 32]);
+    let (comm_cpu, _) = commit_ligero(&params, &msg, &mut rng_cpu).unwrap();
+    let (comm_gpu, _) = commit_ligero_with_encoder(&params, &msg, &mut rng_gpu, |rows, d| {
+        Ok::<_, ZkLigeroError>(dev.ligero_encode_rows_wmma(rows, d).expect("WMMA Ligero encode"))
+    })
+    .unwrap();
+    assert_eq!(comm_gpu, comm_cpu, "GPU WMMA ZK-Ligero commitment root != CPU");
+}

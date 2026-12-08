@@ -12,7 +12,10 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// The modulus.
 pub const P: u64 = (1 << 61) - (1 << 54) + 1;
-const TWO_P: u64 = P << 1;
+/// `2 * P`.
+pub const TWO_P: u64 = P << 1;
+/// `(P - 1) / 2`, the largest non-negative centered residue.
+pub const HALF_P: u64 = (P - 1) / 2;
 const MASK54: u64 = (1 << 54) - 1;
 const MASK61: u64 = (1 << 61) - 1;
 
@@ -59,6 +62,63 @@ pub const fn reduce128(x: u128) -> u64 {
     reduce122((x & MASK61 as u128).wrapping_add(h << 54).wrapping_sub(h))
 }
 
+/// Canonical `(a + b) mod P` for canonical `a, b < P`.
+#[inline(always)]
+pub const fn add_raw(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P && b < P);
+    let s = a.wrapping_add(b);
+    if s >= P { s.wrapping_sub(P) } else { s }
+}
+
+/// Canonical `(a - b) mod P` for canonical `a, b < P`.
+#[inline(always)]
+pub const fn sub_raw(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P && b < P);
+    if a >= b { a.wrapping_sub(b) } else { a.wrapping_add(P).wrapping_sub(b) }
+}
+
+/// Canonical `-a mod P` for canonical `a < P`.
+#[inline(always)]
+pub const fn neg_raw(a: u64) -> u64 {
+    debug_assert!(a < P);
+    if a == 0 { 0 } else { P.wrapping_sub(a) }
+}
+
+/// Canonical `(a * b) mod P` for canonical `a, b < P`.
+#[inline(always)]
+pub const fn mul_raw(a: u64, b: u64) -> u64 {
+    debug_assert!(a < P && b < P);
+    reduce122((a as u128).wrapping_mul(b as u128))
+}
+
+/// Canonical embedding `v mod P` for any `i64` (including `i64::MIN`).
+#[inline(always)]
+pub const fn from_i64_raw(v: i64) -> u64 {
+    if v >= 0 {
+        reduce122(v as u128)
+    } else {
+        neg_raw(reduce122(v.unsigned_abs() as u128))
+    }
+}
+
+/// Canonical embedding `v mod P` for any `i128` (including `i128::MIN`).
+#[inline(always)]
+pub const fn from_i128_raw(v: i128) -> u64 {
+    let r = reduce128(v.unsigned_abs());
+    if v < 0 && r != 0 { P.wrapping_sub(r) } else { r }
+}
+
+/// Centered signed representative in `[-(P - 1)/2, (P - 1)/2]` for canonical `v < P`.
+#[inline(always)]
+pub const fn to_centered_raw(v: u64) -> i64 {
+    debug_assert!(v < P);
+    if v > HALF_P {
+        -((P.wrapping_sub(v)) as i64)
+    } else {
+        v as i64
+    }
+}
+
 /// An element of `F_p`, canonical.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fp(u64);
@@ -67,6 +127,10 @@ impl Fp {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(1);
     pub const TWO: Self = Self(2);
+    /// `2^-1 mod P`.
+    pub const INV_2: Self = Self((P + 1) / 2);
+    /// `6^-1 mod P`.
+    pub const INV_6: Self = Self::new(6).inverse();
     /// A generator of `F_p^*` (checked in tests: `3^((p-1)/2) != 1` and `3^((p-1)/127) != 1`).
     pub const GENERATOR: Self = Self(3);
     /// Bytes of a canonical encoding.
@@ -94,24 +158,50 @@ impl Fp {
         Self(reduce128(x))
     }
 
+    /// Canonical embedding of any `i64` (including `i64::MIN`).
+    #[inline(always)]
+    pub const fn from_i64(v: i64) -> Self {
+        Self(from_i64_raw(v))
+    }
+
+    /// Canonical embedding of any `i128` (including `i128::MIN`).
+    #[inline(always)]
+    pub const fn from_i128(v: i128) -> Self {
+        Self(from_i128_raw(v))
+    }
+
+    /// Centered signed representative in `[-(P - 1)/2, (P - 1)/2]`.
+    #[inline(always)]
+    pub const fn to_centered_i64(self) -> i64 {
+        to_centered_raw(self.0)
+    }
+
     #[inline(always)]
     pub const fn add_c(self, rhs: Self) -> Self {
-        let s = self.0.wrapping_add(rhs.0);
-        Self(if s >= P { s.wrapping_sub(P) } else { s })
+        Self(add_raw(self.0, rhs.0))
     }
 
     #[inline(always)]
     pub const fn sub_c(self, rhs: Self) -> Self {
-        Self(if self.0 >= rhs.0 {
-            self.0.wrapping_sub(rhs.0)
-        } else {
-            self.0.wrapping_add(P).wrapping_sub(rhs.0)
-        })
+        Self(sub_raw(self.0, rhs.0))
+    }
+
+    #[inline(always)]
+    pub const fn neg_c(self) -> Self {
+        Self(neg_raw(self.0))
     }
 
     #[inline(always)]
     pub const fn mul_c(self, rhs: Self) -> Self {
-        Self(reduce122((self.0 as u128).wrapping_mul(rhs.0 as u128)))
+        Self(mul_raw(self.0, rhs.0))
+    }
+
+    /// Overwrite `self` with [`Self::ZERO`] using a volatile write and compiler fence.
+    #[inline]
+    pub fn zeroize_in_place(&mut self) {
+        // SAFETY: `self` is a valid, aligned, writable `&mut Self`.
+        unsafe { core::ptr::write_volatile(self, Self::ZERO) };
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     pub const fn pow(self, mut e: u64) -> Self {
@@ -210,7 +300,7 @@ impl Fp {
 
     /// Strict decoding: rejects `>= p`.
     #[inline]
-    pub fn from_bytes(bytes: &[u8; 8]) -> Option<Self> {
+    pub const fn from_bytes(bytes: &[u8; 8]) -> Option<Self> {
         Self::from_canonical(u64::from_le_bytes(*bytes))
     }
 }
@@ -261,7 +351,7 @@ impl Neg for Fp {
     type Output = Self;
     #[inline(always)]
     fn neg(self) -> Self {
-        Self::ZERO.sub_c(self)
+        self.neg_c()
     }
 }
 

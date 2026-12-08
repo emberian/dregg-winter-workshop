@@ -6,7 +6,7 @@ import Dsig.Rewrite.InteractionNet
 import Dsig.Rewrite.DpoAndCanonRelay
 import Dsig.Coalgebra.BisimUpTo
 import Dsig.Coalgebra.SymbolicBisimUpTo
-import Dsig.Automata.AdvancedZoo
+import Dsig.Automata.SemiringNfa
 import Dsig.Automata.RegexNfa
 import Dsig.Kripke.ParityProgress
 import Dsig.Kripke.AtlAndTropical
@@ -208,6 +208,7 @@ import Dsig.Spine.Wiring
 import Dsig.Spine.Circuit
 import Dsig.Spine.BinPcsBridge
 import Dsig.Spine.SheetpanIvcBridge
+import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.BinField.Poly
 import Dsig.BinField.Algebra
 import Dsig.BinField.Quot
@@ -250,5 +251,17 @@ import Dsig.Compiler.SlabCircuit
 import Dsig.ConcreteSecurity.SecurityTier
 import Dsig.Crypto.CircleP256
 import Dsig.Crypto.CosetZkBaseFold
+import Dsig.Digest50
+import Dsig.Tooth
 import Dsig.Crypto.GaloisRingRlweFba
+import Dsig.Crypto.Phi71LnpLiteZk
 import Dsig.Certs.RankedReasonsZk
+import Dsig.Certs.RankedReasonsSlabEmit
+import Dsig.Category.BlindedPortSlabEmit
+import Dsig.Coalgebra.SymbolicBisimSlabEmit
+import Dsig.Compiler.SlabCircuitCodec
+import Dsig.Compiler.SlabGadgets
+import Dsig.Compiler.SlabKeccak
+import Dsig.Compiler.SlabDsl
+import Dsig.Compiler.FutamuraSlabEmit
+import Dsig.Compiler.SlabPiopSound

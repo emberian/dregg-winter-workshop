@@ -387,21 +387,25 @@ impl OuterLabPlan {
                 }
             }
         }
-        // 4-round schedules (for very large witnesses `nv = 25..26`).
+        // 4-round schedules (for large witnesses `n0 >= 4000`, e.g. `SLBZ v2` at `nv = 21..=26`).
         if n0 >= 4000 {
-            for r0 in [8usize, 12, 16] {
+            let r0s: &[usize] = if n0 >= 16_000 { &[8, 12, 16, 24] } else { &[8, 12, 16] };
+            let r1s: &[usize] = if n0 >= 16_000 { &[6, 8, 12] } else { &[6, 8] };
+            for &r0 in r0s {
                 for b0 in [11u32, 13, 16] {
-                    for r1 in [6usize, 8] {
+                    for &r1 in r1s {
                         for b1 in [13u32, 16] {
                             for r2 in [3usize, 4] {
                                 for b2 in [16u32, 21] {
-                                    for r3 in [2usize, 3] {
-                                        consider(&[
-                                            (r0, true, true, b0),
-                                            (r1, true, true, b1),
-                                            (r2, true, false, b2),
-                                            (r3, false, false, 0),
-                                        ]);
+                                    for ch2 in [false, true] {
+                                        for r3 in [2usize, 3] {
+                                            consider(&[
+                                                (r0, true, true, b0),
+                                                (r1, true, true, b1),
+                                                (r2, true, ch2, b2),
+                                                (r3, false, false, 0),
+                                            ]);
+                                        }
                                     }
                                 }
                             }

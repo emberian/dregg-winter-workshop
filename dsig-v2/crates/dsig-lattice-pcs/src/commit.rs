@@ -71,9 +71,10 @@ pub struct AkitaProverState {
     /// Root blinders (`kappa_0` short `Ring71` elements).
     pub blinders: Vec<Ring71Coeff>,
     /// Optional raw signed bridge parity masks (`mask_counts` ints, empty if plain PCS).
-    pub mask_raw: Vec<i64>,
+    /// Crate-private so external callers cannot extract or reuse a commitment's one-time mask.
+    pub(crate) mask_raw: Vec<i64>,
     /// Balanced base-`2^b_m` digits of `mask_raw` (`len_gm` rings, empty if plain PCS).
-    pub g_m: Vec<Ring71Coeff>,
+    pub(crate) g_m: Vec<Ring71Coeff>,
     pub root: AkitaCommitment,
     /// Exact counter of ring/field multiplications performed in Tier-1 leaf commitment (`0` for bits/trits!).
     pub tier1_muls: usize,
@@ -182,15 +183,37 @@ pub fn commit_bits_packed(
     commit_bits_packed_inner(params, words, Vec::new(), blinder_seed)
 }
 
+/// One-time masked `Ring71` prover state returned by [`commit_bits_packed_with_mask`].
+///
+/// Non-`Clone` with crate-private internals (`mask_raw`, `g_m`): opening consumes this state by
+/// value via [`crate::prover::prove_open_linear_with_mask`] or [`Self::open_once`], making reuse
+/// of a commitment's one-time parity mask across two openings unrepresentable in safe Rust.
+pub struct AkitaMaskedProverState {
+    pub(crate) state: AkitaProverState,
+}
+
+impl AkitaMaskedProverState {
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.state.root
+    }
+
+    pub fn tier1_adds(&self) -> usize {
+        self.state.tier1_adds
+    }
+}
+
 /// Commit a packed `{0, 1}` bit-table together with signed bridge parity masks bound inside `root`.
+///
+/// Returns a non-`Clone` one-time [`AkitaMaskedProverState`] that must be consumed by value on opening.
 pub fn commit_bits_packed_with_mask(
     params: &AkitaParams,
     words: &[u64],
     masks: Vec<i64>,
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> AkitaMaskedProverState {
+    assert!(params.shape.mask_counts > 0, "use commit_bits_packed for unmasked params");
     assert_eq!(masks.len(), params.shape.mask_counts);
-    commit_bits_packed_inner(params, words, masks, blinder_seed)
+    AkitaMaskedProverState { state: commit_bits_packed_inner(params, words, masks, blinder_seed) }
 }
 
 fn commit_bits_packed_inner(

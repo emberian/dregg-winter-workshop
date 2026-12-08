@@ -1,4 +1,4 @@
-import Dsig.Automata.AdvancedZoo
+import Dsig.Automata.SemiringNfa
 
 /-! # Regular expressions to ε-free automata, compositionally
 

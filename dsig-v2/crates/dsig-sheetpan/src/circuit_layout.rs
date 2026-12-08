@@ -26,7 +26,8 @@ use crate::ring_frob_gkr::{
     LABEL_RF_LAYER, LABEL_RF_LAYER_FIN, LABEL_RF_SC0, LABEL_RF_SC0_FIN, LABEL_RF_W_EVAL,
     RF_I_VARS, RF_LAYER_WIRES, RingFrobGkrProof, RingFrobGkrSpec, RingFrobLayerProof,
 };
-use crate::stmt::{BATCH_LANE_VARS, STEP_STMT_WORDS, StepStmt, build_synthetic_mixer_word_system};
+use crate::receipt_step::receipt_slot_word_system;
+use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WORDS, StepStmt};
 use crate::transcript_tape::{
     FramedPart, LABEL_REFILL_EVAL, RecordedTranscript, RefillEvalProof, SqueezeDstSpan,
     TranscriptRecorder,
@@ -215,7 +216,7 @@ pub fn build_step_layout() -> (Layout, StepSegs) {
         ("words", 22),
         ("keccak_gkr", 22),
         ("canopy_q", 19),
-        ("batch", 16),
+        ("batch", 18),
     ])
     .expect("canonical bit_vars = 28 step layout");
     assert_eq!(layout.bit_vars(), STEP_BIT_VARS);
@@ -301,7 +302,7 @@ impl SumcheckMap {
             *cur += n + 1;
             s
         }
-        let batch_inner = take(&mut cur, 10);
+        let batch_inner = take(&mut cur, 12);
         let keccak_wire = core::array::from_fn(|_| take(&mut cur, 11));
         let bshout_k = take(&mut cur, STEP_BSHOUT_LOG_K);
         let rf_sc0 = take(&mut cur, RF_I_VARS);
@@ -320,7 +321,7 @@ impl SumcheckMap {
         let gruen_end = cur;
 
         let deg3_start = cur;
-        let batch_outer = take(&mut cur, 15);
+        let batch_outer = take(&mut cur, 17);
         let ss_oh = take(&mut cur, STEP_CANOPY_DV + STEP_CANOPY_LOG_N);
         let uni_outer = take(&mut cur, STEP_OUTER_VARS);
         let bshout_oh = take(&mut cur, STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N);
@@ -640,7 +641,7 @@ impl ParentSlots {
         let chal_slot_start = cur_slot as SlotId;
 
         let batch_tau_j = alloc_n(&mut cur_slot, 6);
-        let batch_tau_i = alloc_n(&mut cur_slot, 3);
+        let batch_tau_i = alloc_n(&mut cur_slot, 5);
         let batch_tau_l = alloc_n(&mut cur_slot, BATCH_LANE_VARS);
         let batch_gamma = alloc1(&mut cur_slot);
 
@@ -920,9 +921,9 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
     let keccak = GkrProof::from_bytes(&gkr_bytes).expect("zero TurboShake12 GkrProof");
 
     let batch = SimdWordAndProof {
-        outer: vec![vec![BinExt::ZERO; 3]; 15],
+        outer: vec![vec![BinExt::ZERO; 3]; 17],
         finals: [BinExt::ZERO; 3],
-        inner: vec![[BinExt::ZERO; 2]; 10],
+        inner: vec![[BinExt::ZERO; 2]; 12],
         seg_val: BinExt::ZERO,
     };
 
@@ -1143,7 +1144,7 @@ pub fn record_parent_transcript(
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_i);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_l);
 
-    let mut batch_r_outer = Vec::with_capacity(15);
+    let mut batch_r_outer = Vec::with_capacity(17);
     for (k, msg) in parent.batch.outer.iter().enumerate() {
         rec.absorb_witness_exts(
             b"dsig-spine/simd-word-and/outer",
@@ -1161,7 +1162,7 @@ pub fn record_parent_transcript(
     );
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.batch_gamma);
 
-    let mut batch_rho_step = Vec::with_capacity(10);
+    let mut batch_rho_step = Vec::with_capacity(12);
     for (k, msg) in parent.batch.inner.iter().enumerate() {
         rec.absorb_witness_exts(
             b"dsig-spine/simd-word-and/inner",
@@ -1356,11 +1357,11 @@ pub fn record_parent_transcript(
     let zero_ext_b = BinExt::ZERO.to_bytes();
     let one_ext_b = BinExt::ONE.to_bytes();
 
-    // Prior claim 0: `batch`
+    // Prior claim 0: `batch` (`word_vars = 6, row_vars = 5, lane_vars = 6 -> 18` bit vars)
     {
-        let sel_b = sel_const_bytes(segs.batch, 16, 0);
-        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(17);
-        for k in 0..10 {
+        let sel_b = sel_const_bytes(segs.batch, 18, 0);
+        let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(19);
+        for k in 0..12 {
             parts.push(FramedPart::WitExts {
                 seg: segs.alg_main,
                 base_word: loc_word(slots.sc.batch_inner + k, 3),
@@ -1370,8 +1371,8 @@ pub fn record_parent_transcript(
         for k in 0..6 {
             parts.push(FramedPart::WitExts {
                 seg: segs.alg_main,
-                base_word: loc_word(slots.sc.batch_outer + 9 + k, 4),
-                values: &batch_r_outer[9 + k..10 + k],
+                base_word: loc_word(slots.sc.batch_outer + 11 + k, 4),
+                values: &batch_r_outer[11 + k..12 + k],
             });
         }
         parts.push(FramedPart::Const(&sel_b));
@@ -1767,7 +1768,7 @@ pub fn record_parent_transcript(
 
 /// Construct the fixed standalone coprocessors shared between `prove_sheetpan_step` and `verify_sheetpan_step`.
 pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem, KeccakCo, SelfShoutCo) {
-    let batch_sys = build_synthetic_mixer_word_system();
+    let batch_sys = receipt_slot_word_system();
     let keccak_co = KeccakCo {
         variant: Variant::TurboShake12,
         seg: segs.keccak,
@@ -1785,6 +1786,9 @@ pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem
     .expect("valid canopy SelfShoutCo");
     (batch_sys, keccak_co, canopy_co)
 }
+
+/// Permutations of the receipt chain in `S_KECCAK`: `BATCH_LANES` absorbs and two openings.
+pub const RECEIPT_PERMS: usize = BATCH_LANES + 2;
 
 /// Fixed `S_KECCAK` permutation partition (`total_perms <= 8,192`).
 #[derive(Clone, Copy, Debug)]
@@ -1806,6 +1810,13 @@ pub struct KeccakPlan {
     pub k_p_vk: usize, // `1` perm (`hash_node(spec_digest_wit, prog_digest) == self.step_vk_digest`)
     pub k_leaf0_b0: usize, // `Q` perms
     pub k_leaf1_b0: usize, // `Q` perms
+    /// Receipt chain Block 0 (`RECEIPT_PERMS`, last of the zero-capacity block): one absorb per
+    /// receipt, then the re-hash of `prev_state` and of `genesis_state`.
+    pub k_rcpt_b0: usize,
+    /// Receipt chain Block 1 (`RECEIPT_PERMS`, chained capacity from `k_rcpt_b0`).
+    pub k_rcpt_b1: usize,
+    /// Receipt chain Block 2 (`RECEIPT_PERMS`, chained from `k_rcpt_b1` with RFC 9861 `0x2C`/`0x80` pad).
+    pub k_rcpt_b2: usize,
     pub k_prog: usize, // `n_prog` perms (`P_PROG` hashing `P_w || const_pool`)
     pub n_prog: usize,
     pub total_used: usize,
@@ -1828,8 +1839,11 @@ impl KeccakPlan {
         let k_p_vk = cur; cur += 1;
         let k_leaf0_b0 = cur; cur += q;
         let k_leaf1_b0 = cur; cur += q;
+        let k_rcpt_b0 = cur; cur += RECEIPT_PERMS;
         let k_leaf1_b2 = cur; cur += q;
         let k_leaf1_b3 = cur; cur += q;
+        let k_rcpt_b1 = cur; cur += RECEIPT_PERMS;
+        let k_rcpt_b2 = cur; cur += RECEIPT_PERMS;
         let k_prog = cur; cur += n_prog;
         let total_used = cur;
         assert!(
@@ -1851,10 +1865,49 @@ impl KeccakPlan {
             k_p_vk,
             k_leaf0_b0,
             k_leaf1_b0,
+            k_rcpt_b0,
+            k_rcpt_b1,
+            k_rcpt_b2,
             k_prog,
             n_prog,
             total_used,
         }
+    }
+
+    /// Block-0 permutation that re-hashes the absorbed message behind `prev_state`.
+    #[inline]
+    pub fn k_rcpt_prev_b0(&self) -> usize {
+        self.k_rcpt_b0 + BATCH_LANES
+    }
+
+    /// Block-1 permutation that re-hashes the absorbed message behind `prev_state`.
+    #[inline]
+    pub fn k_rcpt_prev_b1(&self) -> usize {
+        self.k_rcpt_b1 + BATCH_LANES
+    }
+
+    /// Block-2 permutation whose output root equals `prev_state`.
+    #[inline]
+    pub fn k_rcpt_prev_b2(&self) -> usize {
+        self.k_rcpt_b2 + BATCH_LANES
+    }
+
+    /// Block-0 permutation that re-hashes the absorbed message behind `genesis_state`.
+    #[inline]
+    pub fn k_rcpt_genesis_b0(&self) -> usize {
+        self.k_rcpt_b0 + BATCH_LANES + 1
+    }
+
+    /// Block-1 permutation that re-hashes the absorbed message behind `genesis_state`.
+    #[inline]
+    pub fn k_rcpt_genesis_b1(&self) -> usize {
+        self.k_rcpt_b1 + BATCH_LANES + 1
+    }
+
+    /// Block-2 permutation whose output root equals `genesis_state`.
+    #[inline]
+    pub fn k_rcpt_genesis_b2(&self) -> usize {
+        self.k_rcpt_b2 + BATCH_LANES + 1
     }
 
     #[inline]

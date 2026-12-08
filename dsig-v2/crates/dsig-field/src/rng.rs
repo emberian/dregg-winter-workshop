@@ -3,7 +3,50 @@
 
 use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_RNG, turboshake256};
+use crate::keccak::{DOMAIN_RNG, RATE, State, keccak_p12_batch};
+
+const XOF_BATCH_BLOCKS: usize = 8;
+const XOF_BUF_BYTES: usize = XOF_BATCH_BLOCKS * RATE;
+
+#[inline(always)]
+fn xof_state(seed_words: &[u64; 4], counter: u64) -> State {
+    let mut s = [0u64; 25];
+    s[0] = seed_words[0];
+    s[1] = seed_words[1];
+    s[2] = seed_words[2];
+    s[3] = seed_words[3];
+    s[4] = counter;
+    s[5] = DOMAIN_RNG as u64;
+    s[16] = 0x8000_0000_0000_0000;
+    s
+}
+
+#[inline(always)]
+fn squeeze_rate_block(s: &State, out: &mut [u8]) {
+    debug_assert_eq!(out.len(), RATE);
+    for i in 0..17 {
+        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+    }
+}
+
+fn fill_blocks_simd(seed_words: &[u64; 4], start_counter: u64, out: &mut [u8]) {
+    debug_assert!(out.len().is_multiple_of(RATE));
+    let total_blocks = out.len() / RATE;
+    let mut states = [[0u64; 25]; XOF_BATCH_BLOCKS];
+    let mut done = 0usize;
+    while done < total_blocks {
+        let take = XOF_BATCH_BLOCKS.min(total_blocks - done);
+        for k in 0..take {
+            states[k] = xof_state(seed_words, start_counter + (done + k) as u64);
+        }
+        keccak_p12_batch(&mut states[..take]);
+        for k in 0..take {
+            let off = (done + k) * RATE;
+            squeeze_rate_block(&states[k], &mut out[off..off + RATE]);
+        }
+        done += take;
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SplitMix64(u64);
@@ -42,16 +85,22 @@ impl SplitMix64 {
 }
 
 /// A TurboSHAKE256 output stream: block `i` is `TurboSHAKE256(seed | i, 0x1D, 136)`.
+///
+/// Generates 8 counter-mode blocks in lockstep through SIMD `keccak_p12_batch` (and parallelizes
+/// multi-kilobyte `fill` calls across worker threads under `std`) while preserving exact byte
+/// parity with scalar `TurboSHAKE256`.
 pub struct XofRng {
-    seed: [u8; 32],
+    seed_words: [u64; 4],
     counter: u64,
-    block: [u8; 136],
+    buf: [u8; XOF_BUF_BYTES],
     used: usize,
 }
 
 impl XofRng {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        Self { seed, counter: 0, block: [0; 136], used: 136 }
+        let seed_words: [u64; 4] =
+            core::array::from_fn(|i| u64::from_le_bytes(seed[8 * i..8 * i + 8].try_into().unwrap()));
+        Self { seed_words, counter: 0, buf: [0; XOF_BUF_BYTES], used: XOF_BUF_BYTES }
     }
 
     /// Seeded from `/dev/urandom`.
@@ -63,24 +112,65 @@ impl XofRng {
         Ok(Self::from_seed(seed))
     }
 
+    #[inline]
+    fn refill(&mut self) {
+        fill_blocks_simd(&self.seed_words, self.counter, &mut self.buf);
+        self.counter += XOF_BATCH_BLOCKS as u64;
+        self.used = 0;
+    }
+
     pub fn fill(&mut self, mut out: &mut [u8]) {
-        while !out.is_empty() {
-            if self.used == self.block.len() {
-                let mut input = [0u8; 40];
-                input[..32].copy_from_slice(&self.seed);
-                input[32..].copy_from_slice(&self.counter.to_le_bytes());
-                turboshake256(&input, DOMAIN_RNG, &mut self.block);
-                self.counter += 1;
-                self.used = 0;
-            }
-            let take = (self.block.len() - self.used).min(out.len());
-            out[..take].copy_from_slice(&self.block[self.used..self.used + take]);
+        if out.is_empty() {
+            return;
+        }
+        if self.used < XOF_BUF_BYTES {
+            let take = (XOF_BUF_BYTES - self.used).min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.used..self.used + take]);
             self.used += take;
+            out = &mut out[take..];
+            if out.is_empty() {
+                return;
+            }
+        }
+        // Directly fill whole `RATE`-byte blocks without copying through `self.buf`.
+        let full_blocks = out.len() / RATE;
+        if full_blocks >= XOF_BATCH_BLOCKS {
+            let direct_bytes = full_blocks * RATE;
+            let (head, tail) = out.split_at_mut(direct_bytes);
+            let start_counter = self.counter;
+            let seed_words = self.seed_words;
+            #[cfg(feature = "std")]
+            if full_blocks >= 64 {
+                crate::par::for_each_aligned_chunk_mut(head, RATE, 64, |byte_off, chunk| {
+                    fill_blocks_simd(&seed_words, start_counter + (byte_off / RATE) as u64, chunk);
+                });
+            } else {
+                fill_blocks_simd(&seed_words, start_counter, head);
+            }
+            #[cfg(not(feature = "std"))]
+            fill_blocks_simd(&seed_words, start_counter, head);
+            self.counter += full_blocks as u64;
+            out = tail;
+            if out.is_empty() {
+                return;
+            }
+        }
+        while !out.is_empty() {
+            self.refill();
+            let take = XOF_BUF_BYTES.min(out.len());
+            out[..take].copy_from_slice(&self.buf[..take]);
+            self.used = take;
             out = &mut out[take..];
         }
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
+        if self.used + 8 <= XOF_BUF_BYTES {
+            let v = u64::from_le_bytes(self.buf[self.used..self.used + 8].try_into().unwrap());
+            self.used += 8;
+            return v;
+        }
         let mut b = [0u8; 8];
         self.fill(&mut b);
         u64::from_le_bytes(b)
@@ -97,5 +187,45 @@ impl XofRng {
 
     pub fn ext5(&mut self) -> Ext5 {
         Ext5([(); 5].map(|_| self.fp()))
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+    use crate::keccak::turboshake256;
+
+    #[test]
+    fn xof_rng_batched_and_parallel_match_scalar_stream() {
+        let seed = [0x42u8; 32];
+        let mut ref_bytes = alloc::vec![0u8; 25_000];
+        let mut counter = 0u64;
+        for chunk in ref_bytes.chunks_mut(RATE) {
+            let mut input = [0u8; 40];
+            input[..32].copy_from_slice(&seed);
+            input[32..].copy_from_slice(&counter.to_le_bytes());
+            let mut blk = [0u8; RATE];
+            turboshake256(&input, DOMAIN_RNG, &mut blk);
+            chunk.copy_from_slice(&blk[..chunk.len()]);
+            counter += 1;
+        }
+
+        // Mixed unaligned small + large fills.
+        let mut rng = XofRng::from_seed(seed);
+        let mut got = alloc::vec![0u8; ref_bytes.len()];
+        let mut off = 0usize;
+        for &sz in &[1usize, 7, 8, 13, 136, 1087, 1088, 1089, 15_000] {
+            let take = sz.min(got.len() - off);
+            rng.fill(&mut got[off..off + take]);
+            off += take;
+        }
+        rng.fill(&mut got[off..]);
+        assert_eq!(got, ref_bytes);
+
+        // `next_u64` stream parity.
+        let mut rng2 = XofRng::from_seed(seed);
+        for (i, chunk) in ref_bytes.chunks_exact(8).take(400).enumerate() {
+            assert_eq!(rng2.next_u64(), u64::from_le_bytes(chunk.try_into().unwrap()), "u64 {i}");
+        }
     }
 }

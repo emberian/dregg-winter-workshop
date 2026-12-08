@@ -1,0 +1,285 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// VK_KHR_cooperative_matrix (16x16x16 INT8 x INT8 -> INT32, requiredSubgroupSize = 32)
+// LSB-parity (acc & 1) binary matrix multiplication over GF(2) and batched ZK-Ligero(GF2^64)
+// Lin-Chung-Han Additive-NTT stage encoding.
+//
+// Over GF(2), the inner product of {0, 1} int8 vectors accumulated in signed int32 is exact
+// modulo 2 via `(acc & 1)` for any K < 2^31 (zero overflow, zero intermediate flushes).
+// Both inputs and outputs remain bit-packed in uint32 VRAM (8x lower HBM traffic than int8)
+// and unpack to {0, 1} int8 in bank-conflict-free LDS right before coopMatLoad.
+//
+// Workgroup: 256 threads = 8 subgroups of size 32 arranged 2 (M: 32) x 4 (N: 64).
+//
+// Modes (pc.p3):
+//   0: gf2_gemm -- C = A * B mod 2 on bit-packed row-major uint32 matrices (double-buffered LDS):
+//        A: [M][K / 32], B: [K][N / 32], C: [M][N / 32]
+//        (M % 32 == 0, K % 64 == 0, N % 64 == 0; pc.p0=M, pc.p1=K, pc.p2=N).
+//   1: ligero_lch_stage -- one batched ZK-Ligero(GF2^64) LCH Additive-NTT butterfly stage across
+//        R_pad rows (R_pad % 32 == 0) in column-major layout [code_cols][R_pad] of GF2_64:
+//        pc.p0=R_pad, pc.p1=half_bits | (blocks_per_wg << 16), pc.p2=num_blocks.
+//        Builds M(tw[j]) ONCE per workgroup, pins all 4 WMMA B-tiles in registers, and amortizes
+//        across all `blocks_per_wg` blocks and all `R_pad / 32` row strips.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { uint a_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufB { uint b_u32[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufC { uint c_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint p0; // Mode 0: M | Mode 1: R_pad (multiple of 32)
+    uint p1; // Mode 0: K | Mode 1: half_bits | (blocks_per_wg << 16)
+    uint p2; // Mode 0: N | Mode 1: num_blocks
+    uint p3; // Mode 0: 0 | Mode 1: 1
+} pc;
+
+const uint SA_STRIDE = 20u; // 16 uints (64 i8 cols) + 4 pad (bank-conflict-free)
+const uint SB_STRIDE = 20u;
+shared uint shA0[32u * SA_STRIDE];
+shared uint shB0[64u * SB_STRIDE];
+shared int  shC[32u * 64u];
+shared uint shTw[128u];
+
+uint unpack4_i8(uint nib) {
+    return (nib * 0x00204081u) & 0x01010101u;
+}
+
+uint64_t gf64_reduce_local(uint64_t lo, uint64_t hi) {
+    uint64_t mid_lo = (hi << 4) ^ (hi << 3) ^ (hi << 1) ^ hi;
+    uint64_t ov = (hi >> 60) ^ (hi >> 61) ^ (hi >> 63);
+    uint64_t top_fold = (ov << 4) ^ (ov << 3) ^ (ov << 1) ^ ov;
+    return lo ^ mid_lo ^ top_fold;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;
+    uint sg_m = sg >> 2u;
+    uint sg_n = sg & 3u;
+    uint a_sg_off = (sg_m << 4u) * SA_STRIDE;
+    uint b_col_u = sg_n << 2u;
+    uint c_sg_off = (sg_m << 4u) * 64u + (sg_n << 4u);
+
+    if (pc.p3 == 0u) {
+        // Mode 0: Double-buffered bit-packed GF(2) GEMM C = A * B mod 2 (1 barrier per K=64 step).
+        uint M = pc.p0;
+        uint K = pc.p1;
+        uint N = pc.p2;
+        uint tiles_n = N >> 6u;
+        uint wg = gl_WorkGroupID.x;
+        uint m0 = (wg / tiles_n) << 5u;
+        uint n0 = (wg % tiles_n) << 6u;
+        if (m0 >= M || n0 >= N) {
+            return;
+        }
+        uint k_words = K >> 5u;
+        uint n_words = N >> 5u;
+
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+        uint a_row = tid >> 3u;
+        uint a_blk = tid & 7u;
+        uint a_sh_off = a_row * SA_STRIDE + (a_blk << 1u);
+        uint a_byte_sh = (a_blk & 3u) << 3u;
+        uint a_word_sub = a_blk >> 2u;
+        uint a_row_base = (m0 + a_row) * k_words + a_word_sub;
+
+        uint b_row = tid >> 2u;
+        uint b_q = tid & 3u;
+        uint b_sh_off = b_row * SB_STRIDE + (b_q << 2u);
+        uint b_half_sh = (b_q & 1u) << 4u;
+        uint b_word_sub = b_q >> 1u;
+        uint b_col_base = (n0 >> 5u) + b_word_sub;
+
+        // Single-buffered 16 KiB LDS keeps 4 workgroups/CU occupancy (~80 VGPRs, 5.6+ TOPS).
+        for (uint k0 = 0u; k0 < K; k0 += 64u) {
+            uint aw = a_u32[a_row_base + (k0 >> 5u)];
+            uint ab = (aw >> a_byte_sh) & 0xFFu;
+            shA0[a_sh_off]      = unpack4_i8(ab & 15u);
+            shA0[a_sh_off + 1u] = unpack4_i8(ab >> 4u);
+
+            uint bw = b_u32[(k0 + b_row) * n_words + b_col_base];
+            uint bh = (bw >> b_half_sh) & 0xFFFFu;
+            shB0[b_sh_off]      = unpack4_i8(bh & 15u);
+            shB0[b_sh_off + 1u] = unpack4_i8((bh >> 4u) & 15u);
+            shB0[b_sh_off + 2u] = unpack4_i8((bh >> 8u) & 15u);
+            shB0[b_sh_off + 3u] = unpack4_i8(bh >> 12u);
+            barrier();
+
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma1;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma2;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma3;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb1;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb2;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb3;
+
+            coopMatLoad(ma0, shA0, a_sg_off + 0u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma1, shA0, a_sg_off + 4u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma2, shA0, a_sg_off + 8u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma3, shA0, a_sg_off + 12u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb0, shB0, 0u  * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb1, shB0, 16u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb2, shB0, 32u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb3, shB0, 48u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+            acc = coopMatMulAdd(ma0, mb0, acc);
+            acc = coopMatMulAdd(ma1, mb1, acc);
+            acc = coopMatMulAdd(ma2, mb2, acc);
+            acc = coopMatMulAdd(ma3, mb3, acc);
+            barrier();
+        }
+
+        coopMatStore(acc, shC, c_sg_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        if (tid < 64u) {
+            uint r = tid >> 1u;
+            uint h = tid & 1u;
+            uint base = r * 64u + (h << 5u);
+            uint packed = 0u;
+            [[unroll]] for (uint bit = 0u; bit < 32u; ++bit) {
+                packed |= (uint(shC[base + bit]) & 1u) << bit;
+            }
+            c_u32[(m0 + r) * n_words + (n0 >> 5u) + h] = packed;
+        }
+        return;
+    }
+
+    // Mode 1: Block-amortized ZK-Ligero(GF2^64) LCH Additive-NTT butterfly stage via WMMA parity.
+    uint R_pad = pc.p0;
+    uint half_bits = pc.p1 & 0xFFFFu;
+    uint blocks_per_wg = pc.p1 >> 16u;
+    uint num_blocks = pc.p2;
+    uint half_len = 1u << half_bits;
+    uint block_stride = half_len << 1u;
+    uint b_chunks = (num_blocks + blocks_per_wg - 1u) / blocks_per_wg;
+    uint wg = gl_WorkGroupID.x;
+    uint j = wg / b_chunks;
+    if (j >= half_len) {
+        return;
+    }
+    uint b_start = (wg % b_chunks) * blocks_per_wg;
+    uint b_end = min(b_start + blocks_per_wg, num_blocks);
+
+    uint tw_lo = b_u32[2u * j];
+    uint tw_hi = b_u32[2u * j + 1u];
+    uint total_u32 = R_pad * 2u;
+
+    if ((tw_lo | tw_hi) == 0u) {
+        for (uint b = b_start; b < b_end; ++b) {
+            uint p = (b << half_bits) | j;
+            uint se_base = (b * block_stride + j) * total_u32;
+            uint so_base = (b * block_stride + half_len + j) * total_u32;
+            uint d0_base = (2u * p) * total_u32;
+            uint d1_base = (2u * p + 1u) * total_u32;
+            for (uint idx = tid; idx < total_u32; idx += 256u) {
+                uint ev = a_u32[se_base + idx];
+                uint od = a_u32[so_base + idx];
+                c_u32[d0_base + idx] = ev;
+                c_u32[d1_base + idx] = ev ^ od;
+            }
+        }
+        return;
+    }
+
+    // Build M(tw[j]) ONCE per workgroup and pin all 4 WMMA B-tiles in registers across all blocks!
+    if (tid < 64u) {
+        uint64_t tw = uint64_t(tw_lo) | (uint64_t(tw_hi) << 32u);
+        uint64_t lo = (tid == 0u) ? tw : (tw << tid);
+        uint64_t hi = (tid == 0u) ? 0ul : (tw >> (64u - tid));
+        uint64_t rk = gf64_reduce_local(lo, hi);
+        shTw[2u * tid]      = uint(rk);
+        shTw[2u * tid + 1u] = uint(rk >> 32u);
+    }
+    barrier();
+
+    {
+        uint b_row = tid >> 2u;
+        uint b_q = tid & 3u;
+        uint bw = shTw[2u * b_row + (b_q >> 1u)];
+        uint bh = (bw >> ((b_q & 1u) << 4u)) & 0xFFFFu;
+        uint b_sh_off = b_row * SB_STRIDE + (b_q << 2u);
+        shB0[b_sh_off]      = unpack4_i8(bh & 15u);
+        shB0[b_sh_off + 1u] = unpack4_i8((bh >> 4u) & 15u);
+        shB0[b_sh_off + 2u] = unpack4_i8((bh >> 8u) & 15u);
+        shB0[b_sh_off + 3u] = unpack4_i8(bh >> 12u);
+    }
+    barrier();
+
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb0;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb1;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb2;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb3;
+    coopMatLoad(mb0, shB0, 0u  * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb1, shB0, 16u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb2, shB0, 32u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb3, shB0, 48u * SB_STRIDE + b_col_u, SB_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+    uint a_row = tid >> 3u;
+    uint a_blk = tid & 7u;
+    uint a_sh_off = a_row * SA_STRIDE + (a_blk << 1u);
+    uint a_byte_sh = (a_blk & 3u) << 3u;
+    uint a_word_sub = a_blk >> 2u;
+
+    for (uint b = b_start; b < b_end; ++b) {
+        uint p = (b << half_bits) | j;
+        uint se_col_base = (b * block_stride + j) * total_u32;
+        uint so_col_base = (b * block_stride + half_len + j) * total_u32;
+        uint d0_col_base = (2u * p) * total_u32;
+        uint d1_col_base = (2u * p + 1u) * total_u32;
+
+        for (uint m0 = 0u; m0 < R_pad; m0 += 32u) {
+            uint aw = a_u32[so_col_base + 2u * (m0 + a_row) + a_word_sub];
+            uint ab = (aw >> a_byte_sh) & 0xFFu;
+            shA0[a_sh_off]      = unpack4_i8(ab & 15u);
+            shA0[a_sh_off + 1u] = unpack4_i8(ab >> 4u);
+            barrier();
+
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma0;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma1;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma2;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma3;
+            coopMatLoad(ma0, shA0, a_sg_off + 0u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma1, shA0, a_sg_off + 4u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma2, shA0, a_sg_off + 8u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ma3, shA0, a_sg_off + 12u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+                coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            acc = coopMatMulAdd(ma0, mb0, acc);
+            acc = coopMatMulAdd(ma1, mb1, acc);
+            acc = coopMatMulAdd(ma2, mb2, acc);
+            acc = coopMatMulAdd(ma3, mb3, acc);
+
+            coopMatStore(acc, shC, c_sg_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+
+            if (tid < 64u) {
+                uint r = tid >> 1u;
+                uint h = tid & 1u;
+                uint base = r * 64u + (h << 5u);
+                uint prod = 0u;
+                [[unroll]] for (uint bit = 0u; bit < 32u; ++bit) {
+                    prod |= (uint(shC[base + bit]) & 1u) << bit;
+                }
+                uint off = 2u * (m0 + r) + h;
+                uint ev = a_u32[se_col_base + off];
+                uint od = a_u32[so_col_base + off];
+                uint lo = ev ^ prod;
+                c_u32[d0_col_base + off] = lo;
+                c_u32[d1_col_base + off] = lo ^ od;
+            }
+            barrier();
+        }
+    }
+}
