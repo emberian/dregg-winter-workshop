@@ -14,7 +14,7 @@
 use dreggference_wire::col_dispute::dispute58::ScaleMode;
 use dreggference_wire::pq_receipt::MldsaJobKind;
 use dreggference_wire::protocol::DreggError;
-use dreggference_wire::receipt::{finder_priority_end, OpenBondDisputeArgsRef};
+use dreggference_wire::receipt::{finder_priority_end, OpenBondDisputeArgsRef, WorkerReceiptBinding};
 use dreggference_wire::scan_slash::{
     accounts as acc, decode_write, split_payload, verify_scan_fraud, ScanEvidenceHeader,
     ScanStatement,
@@ -26,7 +26,7 @@ use pinocchio::{
 };
 use solana_sha256_hasher::hashv;
 
-use crate::bond_dispute::{admit_receipt, mark_receipt_slashed, tab_finder};
+use crate::bond_dispute::{admit_receipt, mark_receipt_slashed, require_binding_pin, tab_finder};
 use crate::cpi::{close_pda_account, err, writable_data};
 use crate::processor::{
     load_bond, load_config, load_model, require_program_owned, slash_operator_bond_indexed,
@@ -108,6 +108,8 @@ struct Convicted {
     tab: [u8; 32],
     /// Whether the payer of `tab` no longer has the finder share to itself.
     payer_priority_over: bool,
+    /// The key set a v2 receipt binds, which its `ML-DSA-44` job must have verified under.
+    binding: Option<WorkerReceiptBinding>,
 }
 
 /// Judge the evidence.
@@ -166,6 +168,7 @@ fn judge(program: &Address, accounts: &[AccountView], now: u64) -> Result<Convic
         tab: admitted.receipt.tab,
         payer_priority_over: now
             > finder_priority_end(admitted.receipt.issued_slot, cfg.challenge_window_slots),
+        binding: args.worker_binding,
     })
 }
 
@@ -186,7 +189,7 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         return Err(err(DreggError::InvalidInstruction));
     }
     let now = Clock::get()?.slot;
-    let Convicted { receipt_digest, tab, payer_priority_over } = judge(program, accounts, now)?;
+    let Convicted { receipt_digest, tab, payer_priority_over, binding } = judge(program, accounts, now)?;
     let finder = tab_finder(program, &tab, body, payer_priority_over)?;
     let worker = load_bond(&accounts[acc::SLASH_BOND], program)?.operator;
 
@@ -198,7 +201,7 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         &worker,
         &receipt_digest,
     )?;
-    crate::pq_receipt::consume_accepted(
+    let pk_hash = crate::pq_receipt::consume_accepted(
         program,
         &mut tail[acc::SLASH_MLDSA_JOB - acc::SLASH_EVIDENCE],
         &mut head[acc::SLASH_CHALLENGER],
@@ -206,6 +209,7 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         MldsaJobKind::StreamReceipt,
         &receipt_digest,
     )?;
+    require_binding_pin(binding.as_ref(), &pk_hash)?;
     close_pda_account(&mut tail[0], &mut head[acc::SLASH_CHALLENGER])?;
 
     slash_operator_bond_indexed(

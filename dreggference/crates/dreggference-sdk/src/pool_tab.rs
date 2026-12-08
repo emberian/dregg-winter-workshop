@@ -182,7 +182,7 @@ pub fn ix_open_anon_pool_tab(
             AccountMeta::new(Address::new_from_array(args.claim.channel_pda), false),
             AccountMeta::new_readonly(config_pda(program_id).0, false),
             AccountMeta::new_readonly(model_pda(program_id, args.terms.model_id).0, false),
-            AccountMeta::new_readonly(operator_bond_pda(program_id, worker).0, false),
+            AccountMeta::new(operator_bond_pda(program_id, worker).0, false),
             AccountMeta::new_readonly(node_id_pda(program_id, worker).0, false),
             AccountMeta::new_readonly(*zk_verifier_program, false),
             AccountMeta::new_readonly(system_program::ID, false),

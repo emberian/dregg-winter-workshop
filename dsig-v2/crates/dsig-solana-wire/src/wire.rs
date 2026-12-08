@@ -13,7 +13,7 @@ pub const MMR_SEED: &[u8] = b"pq-zk-mmr";
 pub const VK_MAGIC: &[u8; 8] = b"WPRGVK01";
 pub const STAGE_MAGIC: &[u8; 8] = b"PQSLAB02";
 pub const RECEIPT_MAGIC: &[u8; 8] = b"PQVERF02";
-pub const MMR_MAGIC: &[u8; 8] = b"PQMMRA01";
+pub const MMR_MAGIC: &[u8; 8] = b"PQMMRA02";
 
 /// Instruction opcodes.
 pub const OP_INIT_VK: u8 = 0;
@@ -33,6 +33,43 @@ pub const OP_INIT_MMR: u8 = 9;
 pub const OP_FINALIZE_APPEND_MMR: u8 = 10;
 /// Verify inclusion of any historical verified statement against `StatementMmrAccumulator` (`< 1,000 CU` recent ring, `< 5,000 CU` full peak proof).
 pub const OP_VERIFY_MMR_INCLUSION: u8 = 11;
+/// The VK's `writer` closes a `WprgVk` PDA in any phase and takes back its rent. Nothing on chain
+/// links to a VK account: a `StageBuffer` re-checks the VK's digest on every use, and an MMR or a
+/// consumer pins only the digest, which the same bytes uploaded again reproduce.
+pub const OP_CLOSE_VK: u8 = 12;
+/// The MMR's `authority` closes a `StatementMmrAccumulator` PDA and takes back its rent.
+pub const OP_CLOSE_MMR: u8 = 13;
+
+/// `OP_INIT_MMR` data: `opcode || namespace || pinned_vk_digest`. The signer of the instruction
+/// becomes the accumulator's authority (see [`mmr_seeds`]).
+pub fn init_mmr_ix_data(namespace: &[u8; 32], pinned_vk_digest: &[u8; 32]) -> [u8; 65] {
+    let mut out = [0u8; 65];
+    out[0] = OP_INIT_MMR;
+    out[1..33].copy_from_slice(namespace);
+    out[33..].copy_from_slice(pinned_vk_digest);
+    out
+}
+
+/// `OP_CLOSE_VK` data; accounts `[writer (signer, mut, rent recipient), vk_pda (mut)]`.
+pub const fn close_vk_ix_data() -> [u8; 1] {
+    [OP_CLOSE_VK]
+}
+
+/// `OP_CLOSE_MMR` data; accounts `[authority (signer), mmr_pda (mut), recipient (mut)]`.
+pub const fn close_mmr_ix_data() -> [u8; 1] {
+    [OP_CLOSE_MMR]
+}
+
+/// Seeds of the canonical `StatementMmrAccumulator` PDA:
+/// `[MMR_SEED, authority, namespace, pinned_vk_digest]`. The authority is part of the address, so
+/// no one can create an accumulator that another key's consumers pin and later close it under them.
+pub fn mmr_seeds<'a>(
+    authority: &'a [u8; 32],
+    namespace: &'a [u8; 32],
+    pinned_vk_digest: &'a [u8; 32],
+) -> [&'a [u8]; 4] {
+    [MMR_SEED, authority, namespace, pinned_vk_digest]
+}
 
 /// Maximum chunk size per `OP_WRITE_VK` / `OP_WRITE_STAGE` transaction (fits cleanly within 1,232 B MTU).
 pub const MAX_CHUNK: usize = 920;
@@ -126,14 +163,16 @@ pub const RECEIPT_RESERVED: usize = RECEIPT_TIER + 1;
 pub const RECEIPT_PROOF_LEN: usize = RECEIPT_RESERVED + 1;
 pub const RECEIPT_BYTES: usize = RECEIPT_PROOF_LEN + 4;
 
-/// Fixed-size `1,648 B` `StatementMmrAccumulator` PDA layout (`O(1)` rent forever for up to `2^32` statements):
-/// `magic[8]="PQMMRA01" | namespace[32] | pinned_vk_digest[32] | leaf_count[8] | mmr_root[32]
-///  | peaks[32 * 32] | recent_ring[16 * 32] = 1,648 B`.
-/// The canonical PDA is `[MMR_SEED, namespace, pinned_vk_digest]`; the pin is nonzero and only
-/// statements verified under that VK may append. Open namespaces are rejected at initialization.
+/// Fixed-size `1,680 B` `StatementMmrAccumulator` PDA layout (`O(1)` rent forever for up to `2^32` statements):
+/// `magic[8]="PQMMRA02" | authority[32] | namespace[32] | pinned_vk_digest[32] | leaf_count[8]
+///  | mmr_root[32] | peaks[32 * 32] | recent_ring[16 * 32] = 1,680 B`.
+/// The canonical PDA is [`mmr_seeds`]`(authority, namespace, pinned_vk_digest)`; the pin is
+/// nonzero and only statements verified under that VK may append. Open namespaces are rejected
+/// at initialization. Only `authority` may close the accumulator (`OP_CLOSE_MMR`).
 pub const MMR_MAX_PEAKS: usize = 32;
 pub const MMR_RECENT_RING_LEN: usize = 16;
-pub const MMR_NAMESPACE: usize = 8;
+pub const MMR_AUTHORITY: usize = 8;
+pub const MMR_NAMESPACE: usize = MMR_AUTHORITY + 32;
 pub const MMR_PINNED_VK_DIGEST: usize = MMR_NAMESPACE + 32;
 pub const MMR_LEAF_COUNT: usize = MMR_PINNED_VK_DIGEST + 32;
 pub const MMR_ROOT: usize = MMR_LEAF_COUNT + 8;
@@ -199,7 +238,7 @@ pub const ERR_MMR_INCLUSION: u32 = 18;
 const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
-    assert!(MMR_BYTES == 1_648);
+    assert!(MMR_BYTES == 1_680);
     assert!(conservative_proof_bytes_upper_bound() <= MAX_PROOF_BYTES);
     assert!(STAGE_MERKLE_COUNT + 2 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 168 + 2_432 + 28_672);

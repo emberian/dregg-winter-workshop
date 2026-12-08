@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! On-chain `Ed448` operator identity and chunked `Ed448` fraud slashing (opcodes `22..=25`).
+//! On-chain `Ed448` operator identity, its rotation, and chunked `Ed448` fraud slashing
+//! (opcodes `21..=25`).
 //!
 //! A fraud proof is conjunctive: `OPEN_ED448_FRAUD_SLASH` consumes one `ACCEPTED`
 //! `ML-DSA-44` job ([`crate::pq_receipt`], kind `FraudStatement`) per operator-signed
@@ -22,16 +23,24 @@ use dreggference_wire::dregg_id::slash::{
     begin_statement_cursor, begin_statement_cursor_in, check_equivocation_pair, FraudStatement,
     StatementDeployment,
 };
+use dreggference_wire::dregg_id::ed448::PUBLIC_KEY_LEN;
+use dreggference_wire::dregg_id::x448::X448_LEN;
 use dreggference_wire::ed448_slash::{
     computational_fraud_digest, equivocation_fraud_digest, job, job_state, pop_job_digest,
-    pop_message, purpose, verify_comp_fault_witness, Ed448Job, OpenEd448FraudArgs,
-    OperatorNodeIdentity, RegisterNodeIdArgs, COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN,
-    MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT,
-    SEED_ED448_JOB, SEED_NODE_ID, SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
+    pop_message, purpose, rotate_job_digest, rotate_message, rotation, verify_comp_fault_witness,
+    Ed448Job, NodeKeys, OpenEd448FraudArgs, OperatorNodeIdentity, RegisterNodeIdArgs,
+    COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN, MAX_COMP_FAULT_WITNESS_LEN,
+    MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
+    SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::pq_receipt::{fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind};
-use dreggference_wire::protocol::DreggError;
-use pinocchio::{cpi::Seed, error::ProgramError, AccountView, Address, ProgramResult};
+use dreggference_wire::protocol::{DreggError, MAX_RECEIPT_FUTURE_SKEW_SLOTS};
+use pinocchio::{
+    cpi::Seed,
+    error::ProgramError,
+    sysvars::{clock::Clock, Sysvar},
+    AccountView, Address, ProgramResult,
+};
 use pinocchio_system::instructions::Transfer;
 use solana_sha256_hasher::hashv;
 
@@ -40,7 +49,7 @@ use crate::cpi::{
     writable_data,
 };
 use crate::processor::{
-    load_bond, release_bond_dispute_count, require_program_owned,
+    load_bond, load_config, release_bond_dispute_count, require_program_owned,
     slash_operator_bond_indexed, store_bond,
 };
 
@@ -139,6 +148,13 @@ pub(crate) fn register_node_id(
         verified: 0,
         bump: id_bump,
         mldsa44_pk_hash: args.mldsa44_pk_hash,
+        prev_operator_id: [0u8; 32],
+        prev_ed448_pk: [0u8; PUBLIC_KEY_LEN],
+        prev_pq_root: [0u8; 32],
+        prev_mldsa44_pk_hash: [0u8; 32],
+        rotated_at_slot: 0,
+        prev_valid_until_slot: 0,
+        generation: 0,
     };
     let id_bump_s = [id_bump];
     create_pda_account(
@@ -200,6 +216,103 @@ fn begin_pop_cursor(
     .map_err(|_| err(DreggError::NodeIdentityInvalid))
 }
 
+/// `ROTATE_OPERATOR_NODE_ID` (`21`), body [`RegisterNodeIdArgs`] (the new key set, `pop_sig`
+/// over [`rotate_message`] by the new `ed448_pk`). Accounts (`4`):
+/// `0: operator(signer, w) | 1: node_id_pda(ro) | 2: ed448_job_pda(w) | 3: system_program(ro)`.
+///
+/// Only the identity's own operator rotates it, only once it is verified, only with a nonzero
+/// `ML-DSA-44` pin, and only from [`OperatorNodeIdentity::next_rotation_slot`]. The identity is
+/// not touched here: the new key set waits in a [`purpose::ROTATE_POP`] job at
+/// `[SEED_ED448_JOB, rotate_job_digest(operator, generation), operator]`, `STEP` verifies its
+/// proof of possession, and `FINALIZE` installs it.
+#[inline(never)]
+pub(crate) fn rotate_node_id(
+    program: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 4 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    // `decode` refuses an all-zero `mldsa44_pk_hash`.
+    let args = RegisterNodeIdArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let op = *accounts[0].address().as_array();
+    let identity = load_node_id(&accounts[1], program)?;
+    if identity.operator != op {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if identity.verified != 1 {
+        return Err(err(DreggError::NodeIdentityUnverified));
+    }
+    let open_from = identity
+        .next_rotation_slot()
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if Clock::get()?.slot < open_from {
+        return Err(err(DreggError::NodeRotationCooldown));
+    }
+    let digest = rotate_job_digest(sha256, &op, identity.generation);
+    let job_bump = verify_pda(accounts[2].address(), &[SEED_ED448_JOB, &digest, &op], program)?;
+    if accounts[2].data_len() != 0 {
+        return Err(err(DreggError::AlreadyInitialized));
+    }
+    let (payer, rest) = accounts.split_at_mut(1);
+    create_job(
+        program,
+        &payer[0],
+        &mut rest[1],
+        &Ed448Job {
+            purpose: purpose::ROTATE_POP,
+            state: job_state::RUNNING,
+            sig_index: 0,
+            bump: job_bump,
+            owner: op,
+            operator: op,
+            digest,
+            challenger_bond: 0,
+            cluster_genesis: [0u8; 32],
+        },
+    )?;
+    begin_rotate_cursor(program, &mut rest[1], &identity, &args)
+}
+
+/// Park the new key set in the job's [`rotation`] region and start the cursor over
+/// [`rotate_message`] under the new key.
+#[inline(never)]
+fn begin_rotate_cursor(
+    program: &Address,
+    job_acc: &mut AccountView,
+    identity: &OperatorNodeIdentity,
+    args: &RegisterNodeIdArgs,
+) -> ProgramResult {
+    let msg = rotate_message(
+        program.as_array(),
+        &identity.operator,
+        identity.generation,
+        &identity.ed448_pk,
+        &args.ed448_pk,
+        &args.pq_root,
+        &args.x448_pk,
+        &args.mldsa44_pk_hash,
+    );
+    let mut data = writable_data(job_acc)?;
+    data[rotation::NEW_ED448_PK..rotation::NEW_X448_PK].copy_from_slice(&args.ed448_pk);
+    data[rotation::NEW_X448_PK..rotation::NEW_PQ_ROOT].copy_from_slice(&args.x448_pk);
+    data[rotation::NEW_PQ_ROOT..rotation::NEW_MLDSA44_PK_HASH].copy_from_slice(&args.pq_root);
+    data[rotation::NEW_MLDSA44_PK_HASH..rotation::END].copy_from_slice(&args.mldsa44_pk_hash);
+    Ed448VerifyCursor::begin(
+        cursor_buf(&mut data)?,
+        &Ed448VerifyingKey(args.ed448_pk),
+        POP_CONTEXT,
+        &msg,
+        &Ed448Signature(args.pop_sig),
+    )
+    .map(|_| ())
+    .map_err(|_| err(DreggError::NodeIdentityInvalid))
+}
+
 /// Split the optional `cluster_genesis` prefix of a deployment-bound fraud body. Legacy bodies
 /// start directly with `DRGSLSH1`; bound bodies start with 32 genesis bytes and then that magic.
 fn split_fraud_deployment(body: &[u8]) -> (Option<[u8; 32]>, &[u8]) {
@@ -246,25 +359,12 @@ pub(crate) fn open_fraud(
         return Err(ProgramError::MissingRequiredSignature);
     }
     let (cluster_genesis, body) = split_fraud_deployment(body);
-    let (job_purpose, digest) = {
-        let bond = load_bond(&accounts[1], program)?;
-        let identity = load_node_id(&accounts[2], program)?;
-        if identity.operator != bond.operator {
-            return Err(err(DreggError::NodeIdentityInvalid));
-        }
-        if identity.verified != 1 {
-            return Err(err(DreggError::NodeIdentityUnverified));
-        }
-        if identity.mldsa44_pk_hash == [0u8; 32] {
-            return Err(err(DreggError::MldsaKeyNotPinned));
-        }
-        classify_fraud_body(body, &identity.operator_id)?
-    };
+    let keys = accused_keys(program, &accounts[1], &accounts[2], body, Clock::get()?.slot)?;
+    let (job_purpose, digest) = classify_fraud_body(body, &keys.operator_id)?;
     if accounts.len() != 6 + statement_count(job_purpose) {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let mut bond = load_bond(&accounts[1], program)?;
-    let identity = load_node_id(&accounts[2], program)?;
 
     verify_pda(
         accounts[4].address(),
@@ -324,8 +424,52 @@ pub(crate) fn open_fraud(
         lamports: MIN_CHALLENGER_SLASH_BOND,
     }
     .invoke()?;
-    begin_fraud_cursor(program, &mut rest[2], &identity, job_purpose, cluster_genesis, body)?;
-    consume_statement_pq_jobs(program, accounts, job_purpose, cluster_genesis, body, &bond.operator)
+    begin_fraud_cursor(program, &mut rest[2], &keys.ed448_pk, job_purpose, cluster_genesis, body)?;
+    consume_statement_pq_jobs(
+        program,
+        accounts,
+        job_purpose,
+        cluster_genesis,
+        body,
+        &bond.operator,
+        &keys.mldsa44_pk_hash,
+    )
+}
+
+/// The offender's key set the proof's first statement accuses, by its `OperatorId`: the
+/// current one, or the one the operator's last rotation replaced while that set's slashing
+/// window is open at `slot`. Every signature of the proof is then checked under that set alone.
+#[inline(never)]
+fn accused_keys(
+    program: &Address,
+    bond_acc: &AccountView,
+    identity_acc: &AccountView,
+    body: &[u8],
+    slot: u64,
+) -> Result<NodeKeys, ProgramError> {
+    let bond = load_bond(bond_acc, program)?;
+    let identity = load_node_id(identity_acc, program)?;
+    if identity.operator != bond.operator {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    if identity.verified != 1 {
+        return Err(err(DreggError::NodeIdentityUnverified));
+    }
+    let stmt: &[u8; FraudStatement::WIRE_LEN] = body
+        .get(..FraudStatement::WIRE_LEN)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(err(DreggError::InvalidInstruction))?;
+    let accused = FraudStatement::from_bytes(stmt)
+        .map_err(|_| err(DreggError::Ed448FraudInvalid))?
+        .accused_operator
+        .0;
+    let keys = identity
+        .slashable_keys_at(slot, |k| k.operator_id == accused)
+        .ok_or(err(DreggError::Ed448FraudInvalid))?;
+    if keys.mldsa44_pk_hash == [0u8; 32] {
+        return Err(err(DreggError::MldsaKeyNotPinned));
+    }
+    Ok(keys)
 }
 
 /// Operator-signed statements a fraud proof of `job_purpose` carries.
@@ -341,7 +485,8 @@ fn statement_count(job_purpose: u8) -> usize {
 /// Consume the challenger's `ACCEPTED` `ML-DSA-44` job for every statement of the proof:
 /// `accounts[6]` for the statement at the start of `body`, and for an equivocation
 /// `accounts[7]` for the second statement. Each job is bound to `operator`, whose pinned key
-/// its first `STEP` checked, and to [`fraud_stmt_digest`] of the exact statement bytes.
+/// its first `STEP` checked, and to [`fraud_stmt_digest`] of the exact statement bytes. Each job
+/// must have verified under `pin`, the `ML-DSA-44` key of the accused key set.
 #[inline(never)]
 fn consume_statement_pq_jobs(
     program: &Address,
@@ -350,6 +495,7 @@ fn consume_statement_pq_jobs(
     cluster_genesis: Option<[u8; 32]>,
     body: &[u8],
     operator: &[u8; 32],
+    pin: &[u8; 32],
 ) -> ProgramResult {
     let w = FraudStatement::WIRE_LEN;
     let (challenger, rest) = accounts.split_at_mut(1);
@@ -366,7 +512,7 @@ fn consume_statement_pq_jobs(
             ),
             None => fraud_stmt_digest(sha256, stmt),
         };
-        crate::pq_receipt::consume_accepted(
+        let pk_hash = crate::pq_receipt::consume_accepted(
             program,
             &mut rest[5 + i],
             &mut challenger[0],
@@ -374,6 +520,9 @@ fn consume_statement_pq_jobs(
             MldsaJobKind::FraudStatement,
             &digest,
         )?;
+        if &pk_hash != pin {
+            return Err(err(DreggError::MldsaKeyNotPinned));
+        }
     }
     Ok(())
 }
@@ -449,7 +598,7 @@ fn classify_fraud_body(
 fn begin_fraud_cursor(
     program: &Address,
     job_acc: &mut AccountView,
-    identity: &OperatorNodeIdentity,
+    ed448_pk: &[u8; PUBLIC_KEY_LEN],
     job_purpose: u8,
     cluster_genesis: Option<[u8; 32]>,
     body: &[u8],
@@ -472,14 +621,14 @@ fn begin_fraud_cursor(
     match cluster_genesis {
         Some(genesis) => begin_statement_cursor_in(
             cursor_buf(&mut data)?,
-            &Ed448VerifyingKey(identity.ed448_pk),
+            &Ed448VerifyingKey(*ed448_pk),
             &StatementDeployment::new(*program.as_array(), genesis),
             &stmt_a,
             &Ed448Signature(sig_a),
         ),
         None => begin_statement_cursor(
             cursor_buf(&mut data)?,
-            &Ed448VerifyingKey(identity.ed448_pk),
+            &Ed448VerifyingKey(*ed448_pk),
             &stmt_a,
             &Ed448Signature(sig_a),
         ),
@@ -578,6 +727,9 @@ fn begin_second(
 /// `3: operator_wallet(w)`. Accepted: `verified = 1`. Rejected: the identity is closed so the
 /// operator can register again. Rent returns to the operator.
 ///
+/// Rotation job, accounts (`5`): the PoP job's four, then `4: config(ro)` (see
+/// [`finalize_rotate`]).
+///
 /// Fraud job, accounts (`13`): `0: caller(signer, w) | 1: ed448_job_pda(w) |`
 /// `2: challenger_wallet(w) | 3: config(ro) | 4: offender_bond(w) | 5: offender_vault(w) |`
 /// `6: challenger_dregg(w) | 7: treasury_dregg(w) | 8: dregg_mint(ro) |`
@@ -604,11 +756,69 @@ pub(crate) fn finalize(
     if header.state == job_state::RUNNING {
         return Err(err(DreggError::Ed448VerifyPending));
     }
-    if header.purpose == purpose::POP {
-        finalize_pop(program, accounts, &header)
-    } else {
-        finalize_fraud(program, accounts, &header)
+    match header.purpose {
+        purpose::POP => finalize_pop(program, accounts, &header),
+        purpose::ROTATE_POP => finalize_rotate(program, accounts, &header),
+        _ => finalize_fraud(program, accounts, &header),
     }
+}
+
+/// Rotation job. Accepted: the parked key set becomes current and the replaced one stays
+/// slashable for the config's challenge window plus [`MAX_RECEIPT_FUTURE_SKEW_SLOTS`] (the
+/// latest a receipt it signed can still be disputed). Rejected: the identity is unchanged. The
+/// job's rent returns to the operator either way.
+#[inline(never)]
+fn finalize_rotate(program: &Address, accounts: &mut [AccountView], header: &Ed448Job) -> ProgramResult {
+    if accounts.len() != 5 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    if accounts[3].address().as_array() != &header.owner {
+        return Err(err(DreggError::Unauthorized));
+    }
+    let identity = load_node_id(&accounts[2], program)?;
+    if identity.operator != header.operator
+        || header.digest != rotate_job_digest(sha256, &identity.operator, identity.generation)
+    {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    if header.state == job_state::ACCEPTED {
+        let slot = Clock::get()?.slot;
+        let open_from = identity
+            .next_rotation_slot()
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        if slot < open_from {
+            return Err(err(DreggError::NodeRotationCooldown));
+        }
+        let window = load_config(&accounts[4], program)?
+            .challenge_window_slots
+            .checked_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        let (new, x448_pk) = parked_keys(&accounts[1])?;
+        identity
+            .rotated(&new, &x448_pk, slot, window)
+            .ok_or(err(DreggError::ArithmeticOverflow))?
+            .pack(&mut writable_data(&mut accounts[2])?)
+            .ok_or(err(DreggError::NodeIdentityInvalid))?;
+    }
+    let (head, tail) = accounts.split_at_mut(3);
+    close_pda_account(&mut head[1], &mut tail[0])
+}
+
+/// The key set a rotation job verified, with its `OperatorId`.
+#[inline(never)]
+fn parked_keys(job_acc: &AccountView) -> Result<(NodeKeys, [u8; X448_LEN]), ProgramError> {
+    let data = job_acc.try_borrow()?;
+    let bad = || err(DreggError::Ed448JobInvalid);
+    let ed448_pk: [u8; PUBLIC_KEY_LEN] =
+        data[rotation::NEW_ED448_PK..rotation::NEW_X448_PK].try_into().map_err(|_| bad())?;
+    let x448_pk: [u8; X448_LEN] =
+        data[rotation::NEW_X448_PK..rotation::NEW_PQ_ROOT].try_into().map_err(|_| bad())?;
+    let pq_root: [u8; 32] =
+        data[rotation::NEW_PQ_ROOT..rotation::NEW_MLDSA44_PK_HASH].try_into().map_err(|_| bad())?;
+    let mldsa44_pk_hash: [u8; 32] =
+        data[rotation::NEW_MLDSA44_PK_HASH..rotation::END].try_into().map_err(|_| bad())?;
+    let operator_id = OperatorId::derive(&Ed448VerifyingKey(ed448_pk), &pq_root).0;
+    Ok((NodeKeys { operator_id, ed448_pk, pq_root, mldsa44_pk_hash }, x448_pk))
 }
 
 #[inline(never)]

@@ -1,5 +1,5 @@
 //! Zero-alloc `#![no_std]` fixed-size 32-peak Keccak-256 Merkle Mountain Range (MMR) accumulator
-//! (`StatementMmrAccumulator`, `1,648 B` constant size forever for up to `2^32` verified statements).
+//! (`StatementMmrAccumulator`, `1,680 B` constant size forever for up to `2^32` verified statements).
 //!
 //! * Appending a verified statement leaf costs `O(trailing_ones(leaf_count))` `sol_keccak256` calls
 //!   and **0 new lamports** forever (zero resize, zero per-proof PDA bloat!).
@@ -79,11 +79,13 @@ pub fn compute_mmr_root<H: Keccak256Oracle>(h: &H, leaf_count: u64, peaks_bytes:
     h.keccak256(&buf[..len])
 }
 
-/// Initialize a zeroed `1,648 B` `StatementMmrAccumulator` account slice. Every namespace has a
-/// nonzero VK pin; open namespaces are not canonical and cannot accept appends.
+/// Initialize a zeroed `1,680 B` `StatementMmrAccumulator` account slice owned by `authority`.
+/// Every namespace has a nonzero VK pin; open namespaces are not canonical and cannot accept
+/// appends.
 pub fn mmr_init<H: Keccak256Oracle>(
     h: &H,
     mmr: &mut [u8],
+    authority: &[u8; 32],
     namespace: &[u8; 32],
     pinned_vk_digest: &Digest,
 ) -> Result<(), u32> {
@@ -91,6 +93,7 @@ pub fn mmr_init<H: Keccak256Oracle>(
         return Err(ERR_INVALID_MMR);
     }
     mmr[0..8].copy_from_slice(MMR_MAGIC);
+    mmr[MMR_AUTHORITY..MMR_NAMESPACE].copy_from_slice(authority);
     mmr[MMR_NAMESPACE..MMR_PINNED_VK_DIGEST].copy_from_slice(namespace);
     mmr[MMR_PINNED_VK_DIGEST..MMR_LEAF_COUNT].copy_from_slice(pinned_vk_digest);
     wr_u64(mmr, MMR_LEAF_COUNT, 0);
@@ -99,7 +102,7 @@ pub fn mmr_init<H: Keccak256Oracle>(
     Ok(())
 }
 
-/// Append one verified statement into a `1,648 B` `StatementMmrAccumulator` in-place.
+/// Append one verified statement into a `1,680 B` `StatementMmrAccumulator` in-place.
 /// Returns the assigned 0-based `leaf_index` (`old leaf_count`). A VK-pinned accumulator rejects
 /// a foreign VK before hashing or mutating any accumulator state.
 #[inline(never)]
@@ -283,7 +286,7 @@ mod tests {
         let h = HostKeccak256;
         let mut mmr = [0u8; MMR_BYTES];
         let vk = [0x42u8; 32];
-        mmr_init(&h, &mut mmr, &[0xAB; 32], &vk).unwrap();
+        mmr_init(&h, &mut mmr, &[0xCD; 32], &[0xAB; 32], &vk).unwrap();
 
         #[cfg(feature = "std")]
         let mut tracker = host::HostMmr::new();
@@ -353,11 +356,11 @@ mod tests {
         let statements_root = [0xA5; 32];
         let mut mmr = [0u8; MMR_BYTES];
         assert_eq!(
-            mmr_init(&h, &mut mmr, &[0xAB; 32], &[0u8; 32]),
+            mmr_init(&h, &mut mmr, &[0xCD; 32], &[0xAB; 32], &[0u8; 32]),
             Err(ERR_INVALID_MMR)
         );
         assert_eq!(mmr, [0u8; MMR_BYTES]);
-        mmr_init(&h, &mut mmr, &[0xAB; 32], &pinned_vk).unwrap();
+        mmr_init(&h, &mut mmr, &[0xCD; 32], &[0xAB; 32], &pinned_vk).unwrap();
         let before = mmr;
 
         assert_eq!(

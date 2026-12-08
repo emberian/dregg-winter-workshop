@@ -29,6 +29,7 @@ pub mod pq_receipt;
 pub mod protocol;
 pub mod receipt;
 pub mod scan_slash;
+pub mod spine_outbox;
 pub mod spine_vault;
 pub mod tab_escrow;
 

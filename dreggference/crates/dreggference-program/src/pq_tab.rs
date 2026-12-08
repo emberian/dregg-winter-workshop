@@ -12,7 +12,8 @@ use dreggference_wire::anon_pool::{
     ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
 };
 use dreggference_wire::protocol::{
-    compute_payment_split, DreggError, ModelRecord, PaymentSplit, ProtocolConfig, NATIVE_SOL_MINT,
+    compute_payment_split, DreggError, ModelRecord, OperatorBond, PaymentSplit, ProtocolConfig,
+    NATIVE_SOL_MINT,
 };
 use dreggference_wire::receipt::{dispute58_width, Hashv, MAX_MANIFEST_MATRICES};
 use dreggference_wire::tab_escrow::{
@@ -38,7 +39,7 @@ use crate::cpi::{
 use crate::ed448_slash::load_node_id;
 use crate::processor::{
     check_bump, credit_bond_stake, load_config, load_model, operator_bond_for, read_pool_vault,
-    require_program_owned, update_pool_vault, verify_token_account,
+    require_program_owned, store_bond, update_pool_vault, verify_token_account,
 };
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -131,16 +132,39 @@ pub(crate) fn layout(len: usize, sol_len: usize, spl_len: usize) -> Option<bool>
     }
 }
 
+/// A worker [`admit_worker`] accepted, with the bond it loaded.
+pub(crate) struct AdmittedWorker {
+    /// `OperatorBond` owner key.
+    pub operator: [u8; 32],
+    pub operator_id: [u8; 32],
+    bond: OperatorBond,
+    challenge_window_slots: u64,
+}
+
+impl AdmittedWorker {
+    /// The worker's bond with `WITHDRAW_UNBOND` locked until every receipt it can issue under
+    /// `terms` is past its dispute horizon ([`ProtocolConfig::tab_withdraw_lock_slot`]). An open
+    /// is refused while the worker unbonds, so the stake an unbond later moves is still the stake
+    /// that backed this escrow, and it cannot leave before a late receipt is judged.
+    fn bond_locked_through(&self, terms: &OpenPqTabArgs) -> Result<OperatorBond, ProgramError> {
+        let last_claim = terms.last_claim_slot().ok_or(err(DreggError::PqTabInvalid))?;
+        let lock = ProtocolConfig::tab_withdraw_lock_slot(self.challenge_window_slots, last_claim)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        let mut bond = self.bond;
+        bond.withdraw_locked_until_slot = bond.withdraw_locked_until_slot.max(lock);
+        Ok(bond)
+    }
+}
+
 /// Admit the worker an escrow pays: the operator named by a verified `OperatorNodeIdentity`
-/// with a pinned `ML-DSA-44` key must be bonded, active, and not unbonding. Returns its `OperatorBond` owner key and its
-/// `OperatorId`.
+/// with a pinned `ML-DSA-44` key must be bonded, active, and not unbonding.
 #[inline(never)]
 pub(crate) fn admit_worker(
     program: &Address,
     config: &AccountView,
     worker_bond: &AccountView,
     worker_node_id: &AccountView,
-) -> Result<([u8; 32], [u8; 32]), ProgramError> {
+) -> Result<AdmittedWorker, ProgramError> {
     let node = load_node_id(worker_node_id, program)?;
     if node.verified != 1 {
         return Err(err(DreggError::NodeIdentityUnverified));
@@ -161,7 +185,12 @@ pub(crate) fn admit_worker(
     if bond.bonded_amount < cfg.slash_penalty_floor() {
         return Err(err(DreggError::InsufficientBond));
     }
-    Ok((worker, node.operator_id))
+    Ok(AdmittedWorker {
+        operator: worker,
+        operator_id: node.operator_id,
+        bond,
+        challenge_window_slots: cfg.challenge_window_slots,
+    })
 }
 
 /// Admit the model a new escrow pays for: registered as `model_id` and judgeable by the
@@ -181,7 +210,7 @@ pub(crate) fn admit_model(program: &Address, model: &AccountView, model_id: u64)
 }
 
 /// `OPEN_PQ_TAB`. SOL:
-/// `[payer (signer, w), tab (w), config, model, worker_bond, worker_node_id, system]`; SPL /
+/// `[payer (signer, w), tab (w), config, model, worker_bond (w), worker_node_id, system]`; SPL /
 /// Token-2022 appends `[mint, payer_token (w), vault (w), token_program]`.
 #[inline(never)]
 pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
@@ -206,15 +235,17 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     let deposit = args
         .validate(Clock::get()?.slot, &payment_mint)
         .map_err(|e| err(e.into()))?;
-    let (worker, worker_ed448_id) = admit_worker(
+    let admitted = admit_worker(
         program,
         &accounts[acc::OPEN_CONFIG],
         &accounts[acc::OPEN_WORKER_BOND],
         &accounts[acc::OPEN_WORKER_NODE_ID],
     )?;
-    if worker_ed448_id != args.worker_ed448_id {
+    if admitted.operator_id != args.worker_ed448_id {
         return Err(err(DreggError::NodeIdentityInvalid));
     }
+    let worker = admitted.operator;
+    store_bond(&mut accounts[acc::OPEN_WORKER_BOND], &admitted.bond_locked_through(&args)?)?;
     admit_model(program, &accounts[acc::OPEN_MODEL], args.model_id)?;
     let payer = *accounts[acc::OPEN_PAYER].address().as_array();
     if payer == worker {
@@ -375,8 +406,9 @@ pub(crate) fn settle_claim(
     if funds.payment_mint != NATIVE_SOL_MINT {
         return pay_tokens(program, accounts, &cfg, model, funds, worker, &split, is_dregg);
     }
-    // A treasury or royalty share that would leave its empty recipient below rent exemption goes
-    // to the worker, so a dust share can never revert the worker's claim.
+    // A treasury or royalty share whose recipient cannot be credited (an executable account, or
+    // an empty non-system account) or would be left below rent exemption goes to the worker, so
+    // no recipient the model names can revert the worker's claim.
     let secondary = [
         (acc::CLAIM_TREASURY_PAY, split.treasury_payout, &cfg.builder_treasury),
         (acc::CLAIM_ROYALTY_PAY, split.creator_royalty, &model.creator_royalty_pubkey),
@@ -668,6 +700,8 @@ struct ValidatedAnonPoolOpen {
     /// The vault's pinned spend gate, which [`require_spend_receipt`] enforces.
     gate: PoolSpendGate,
     worker: [u8; 32],
+    /// The worker's bond, locked through the escrow's dispute horizon.
+    worker_bond: OperatorBond,
     nullifier_bump: u8,
     tab_bump: u8,
 }
@@ -727,15 +761,16 @@ fn validate_open_anon_pool_tab(
     // whose identity account is supplied, on the terms the claimed address commits to. Nobody
     // signs for the payer, so that commitment is what authorizes them: the claimed address must
     // be the escrow PDA of `(refund_owner, nonce)` and the nonce covers every expanded term.
-    let (worker, worker_ed448_id) = admit_worker(
+    let admitted = admit_worker(
         program,
         &accounts[pool::CONFIG],
         &accounts[pool::WORKER_BOND],
         &accounts[pool::WORKER_NODE_ID],
     )?;
+    let worker = admitted.operator;
     let tab = args
         .terms
-        .expand(SHA256, claim.amount, &claim.nullifier, &worker_ed448_id, &args.refund_owner)
+        .expand(SHA256, claim.amount, &claim.nullifier, &admitted.operator_id, &args.refund_owner)
         .ok_or(err(DreggError::AnonPoolDenominationMismatch))?;
     let deposit = tab
         .validate(slot, &NATIVE_SOL_MINT)
@@ -744,6 +779,7 @@ fn validate_open_anon_pool_tab(
         return Err(err(DreggError::AnonPoolDenominationMismatch));
     }
     admit_model(program, &accounts[pool::MODEL], tab.model_id)?;
+    let worker_bond = admitted.bond_locked_through(&tab)?;
     // A refund to the pool's own accounts would credit lamports no deposit accounts for.
     let refund_to = |index: usize| accounts[index].address().as_array() == &args.refund_owner;
     if args.refund_owner == [0u8; 32]
@@ -790,6 +826,7 @@ fn validate_open_anon_pool_tab(
         vault_liability,
         gate,
         worker,
+        worker_bond,
         nullifier_bump,
         tab_bump,
     })
@@ -828,6 +865,7 @@ fn finalize_open_anon_pool_tab(
         0,
     );
     store_tab(&mut accounts[pool::TAB], &tab)?;
+    store_bond(&mut accounts[pool::WORKER_BOND], &v.worker_bond)?;
 
     let liability = v
         .vault_liability
@@ -854,7 +892,7 @@ fn finalize_open_anon_pool_tab(
 ///
 /// Accounts (`12`):
 /// `0: fee_payer(s,w) | 1: zk_stage(w) | 2: anon_pool(ro) | 3: pool_vault(w) |`
-/// `4: pool_nullifier(w) | 5: tab(w) | 6: config(ro) | 7: model(ro) | 8: worker_bond(ro) |`
+/// `4: pool_nullifier(w) | 5: tab(w) | 6: config(ro) | 7: model(ro) | 8: worker_bond(w) |`
 /// `9: worker_node_id(ro) | 10: zk_verifier_program(ro) | 11: system_program(ro)`.
 #[inline(never)]
 pub(crate) fn open_anon_pool_tab(
@@ -1427,6 +1465,13 @@ mod tests {
             verified: 1,
             bump: node_id_bump,
             mldsa44_pk_hash: [0x64; 32],
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; 57],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: 0,
+            prev_valid_until_slot: 0,
+            generation: 0,
         }
         .pack(&mut node_id_bytes)
         .unwrap();
@@ -1509,7 +1554,7 @@ mod tests {
         let mut model_buf =
             HostAccountBuf::new(model_pda, program_id, 10_000_000, &model_bytes, false, false, false);
         let mut bond_buf =
-            HostAccountBuf::new(bond_pda, program_id, 10_000_000, &bond_bytes, false, false, false);
+            HostAccountBuf::new(bond_pda, program_id, 10_000_000, &bond_bytes, false, true, false);
         let mut node_id_buf =
             HostAccountBuf::new(node_id_pda, program_id, 10_000_000, &node_id_bytes, false, false, false);
         let mut sys_buf =
@@ -1682,6 +1727,30 @@ mod tests {
         open_views[8] = bond_buf.view();
         open_views[9] = node_id_buf.view();
 
+        // (d0') A worker with an unbond pending is refused: the stake an unbond moves must be the
+        //       stake every open escrow already locked.
+        let mut unbonding_bytes = bond_bytes.clone();
+        let mut unbonding = OperatorBond::unpack(&bond_bytes).unwrap();
+        unbonding.bonded_amount -= 1_000;
+        unbonding.unbonding_amount = 1_000;
+        unbonding.unbond_requested_slot = current_slot;
+        unbonding.pack(&mut unbonding_bytes).unwrap();
+        let mut unbonding_buf =
+            HostAccountBuf::new(bond_pda, program_id, 10_000_000, &unbonding_bytes, false, true, false);
+        open_views[8] = unbonding_buf.view();
+        assert_eq!(
+            validate_open_anon_pool_tab(
+                &program_id,
+                &open_views,
+                &open_args.encode_bytes()[1..],
+                current_slot,
+                vault_rent_min,
+            )
+            .err(),
+            Some(err(DreggError::OperatorUnbonding))
+        );
+        open_views[8] = bond_buf.view();
+
         // (d) Honest open validates and finalizes cleanly!
         let validated = validate_open_anon_pool_tab(
             &program_id,
@@ -1715,6 +1784,26 @@ mod tests {
         open_views[4] = null_alloc_buf.view();
         open_views[5] = tab_alloc_buf.view();
         finalize_open_anon_pool_tab(&mut open_views, &validated, current_slot).unwrap();
+
+        // The open locked the worker's withdrawal past the escrow's last claim slot plus a full
+        // receipt challenge window and the longest court case.
+        let locked = OperatorBond::unpack(bond_buf.data()).unwrap();
+        let last_claim = validated.tab.last_claim_slot().unwrap();
+        assert!(
+            locked.withdraw_locked_until_slot
+                >= last_claim
+                    + 100
+                    + dreggference_wire::protocol::COURT_WINDOW_SLOTS
+                    + dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS
+        );
+        assert_eq!(
+            locked,
+            OperatorBond {
+                withdraw_locked_until_slot: locked.withdraw_locked_until_slot,
+                ..OperatorBond::unpack(&bond_bytes).unwrap()
+            },
+            "the open changes nothing else on the bond"
+        );
 
         // The escrow holds exactly the denomination, pays the bonded worker, refunds
         // `refund_owner`, and carries zero depositor / qsag link.

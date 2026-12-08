@@ -19,7 +19,8 @@ use pinocchio::{
 use pinocchio_system::instructions::Transfer;
 
 use crate::cpi::{
-    close_pda_account, create_pda_account, credit_leaves_rent_paying, err, is_valid_token_program,
+    close_pda_account, create_pda_account, credit_leaves_rent_paying, err, is_creditable,
+    is_valid_token_program,
     token_account_amount, token_close_account, token_initialize_account3, token_transfer_checked,
     transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
@@ -393,8 +394,10 @@ pub(crate) fn open_channel(program: &Address, accounts: &mut [AccountView], body
 }
 
 /// Pay each nonzero `(index, amount, recipient)` share in lamports out of `from`, checking each
-/// account is its recipient. A share that would leave its recipient below rent exemption is not
-/// paid and is folded into `primary` instead. Returns what the primary payee is owed.
+/// account is its recipient. A share the runtime would refuse to credit (an executable or
+/// otherwise uncreditable recipient, see [`is_creditable`]) or that would leave its recipient
+/// below rent exemption is not paid and is folded into `primary` instead. Returns what the
+/// primary payee is owed.
 pub(crate) fn pay_lamports_or_fold(
     accounts: &mut [AccountView],
     from: usize,
@@ -409,7 +412,7 @@ pub(crate) fn pay_lamports_or_fold(
         if accounts[index].address().as_array() != recipient {
             return Err(err(DreggError::Unauthorized));
         }
-        if credit_leaves_rent_paying(&accounts[index], amount)? {
+        if !is_creditable(&accounts[index]) || credit_leaves_rent_paying(&accounts[index], amount)? {
             primary = primary
                 .checked_add(amount)
                 .ok_or(err(DreggError::ArithmeticOverflow))?;
@@ -432,8 +435,9 @@ pub(crate) fn pay_lamports_or_fold(
 /// settlement that closes the channel returns the rest of the reservation to the vault's free
 /// balance and the channel's rent to the owner.
 ///
-/// In SOL, a treasury or split share that would leave its (empty) recipient below rent exemption
-/// goes to the payee instead, so a dust share can never revert the payee's settlement.
+/// In SOL, a treasury or split share whose recipient cannot be credited (executable, or empty and
+/// not a system account) or would be left below rent exemption goes to the payee instead, so no
+/// recipient the owner named can revert the payee's settlement.
 #[inline(never)]
 pub(crate) fn settle(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     let args = SettleChannelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;

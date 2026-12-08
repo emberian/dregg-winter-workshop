@@ -74,7 +74,7 @@ pub const SEED_SPINE_CHALLENGE: &[u8] = b"spine_challenge";
 pub const SEED_SPINE_PAYOUT_NF: &[u8] = b"spine_payout_nf";
 
 pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV01";
-pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT01";
+pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT02";
 pub const SPINE_CHALLENGE_DISC: [u8; 8] = *b"DRGSPC01";
 pub const SPINE_PAYOUT_DISC: [u8; 8] = *b"DRGSPN01";
 
@@ -615,7 +615,14 @@ pub mod tip_status {
     pub const CANCELLED: u8 = 1;
 }
 
-/// The `DRGSPT01` pending tip `[SEED_SPINE_TIP, vault, seq_le8]`.
+/// The `DRGSPT02` pending tip `[SEED_SPINE_TIP, vault, seq_le8]`.
+///
+/// Challenges of distinct faults are distinct accounts and each is counted in `open_challenges`;
+/// answering, slashing or closing one settles that one alone, and the tip finalizes only once
+/// none is open. Every answer moves `challenge_deadline_slot` to at least a full window after
+/// the answer ([`Self::extend_after_answer`]), so what an answer reveals (a staged lane, a gap
+/// witness, a consumed proof) can itself be challenged before the tip finalizes. Each extension
+/// costs the challenger whose fault was answered its bond, paid to the asserter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpineTipAssertion {
     pub vault: [u8; 32],
@@ -624,6 +631,9 @@ pub struct SpineTipAssertion {
     pub height: u64,
     pub fields: SpineTipFields,
     pub asserted_slot: u64,
+    /// The last slot a challenge may be opened in: `asserted_slot + challenge_window_slots`,
+    /// raised by every answer.
+    pub challenge_deadline_slot: u64,
     /// Lamports of asserter bond the account holds above its rent.
     pub bond_lamports: u64,
     pub open_challenges: u32,
@@ -632,7 +642,7 @@ pub struct SpineTipAssertion {
 }
 
 impl SpineTipAssertion {
-    pub const LEN: usize = 8 + 32 + 8 + 32 + 8 + SpineTipFields::LEN + 8 + 8 + 4 + 1 + 1;
+    pub const LEN: usize = 8 + 32 + 8 + 32 + 8 + SpineTipFields::LEN + 8 + 8 + 8 + 4 + 1 + 1;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         let d = dst.get_mut(..Self::LEN)?;
@@ -644,10 +654,11 @@ impl SpineTipAssertion {
         let f = 88 + SpineTipFields::LEN;
         d[88..f].copy_from_slice(&self.fields.to_bytes());
         d[f..f + 8].copy_from_slice(&self.asserted_slot.to_le_bytes());
-        d[f + 8..f + 16].copy_from_slice(&self.bond_lamports.to_le_bytes());
-        d[f + 16..f + 20].copy_from_slice(&self.open_challenges.to_le_bytes());
-        d[f + 20] = self.status;
-        d[f + 21] = self.bump;
+        d[f + 8..f + 16].copy_from_slice(&self.challenge_deadline_slot.to_le_bytes());
+        d[f + 16..f + 24].copy_from_slice(&self.bond_lamports.to_le_bytes());
+        d[f + 24..f + 28].copy_from_slice(&self.open_challenges.to_le_bytes());
+        d[f + 28] = self.status;
+        d[f + 29] = self.bump;
         Some(())
     }
 
@@ -663,26 +674,34 @@ impl SpineTipAssertion {
             height: rd64(src, 80),
             fields: SpineTipFields::from_bytes(&src[88..f])?,
             asserted_slot: rd64(src, f),
-            bond_lamports: rd64(src, f + 8),
-            open_challenges: rd32u(src, f + 16),
-            status: src[f + 20],
-            bump: src[f + 21],
+            challenge_deadline_slot: rd64(src, f + 8),
+            bond_lamports: rd64(src, f + 16),
+            open_challenges: rd32u(src, f + 24),
+            status: src[f + 28],
+            bump: src[f + 29],
         };
         (t.status <= tip_status::CANCELLED && t.fields.height == t.height).then_some(t)
     }
 
-    /// The last slot a challenge may be opened in.
-    pub fn window_end(&self, rules: &SpineVaultRules) -> Option<u64> {
-        self.asserted_slot.checked_add(rules.challenge_window_slots)
+    /// The `challenge_deadline_slot` of a tip asserted at `asserted_slot`.
+    pub fn first_deadline(rules: &SpineVaultRules, asserted_slot: u64) -> Option<u64> {
+        asserted_slot.checked_add(rules.challenge_window_slots)
     }
 
-    /// Whether the tip may be finalized at `now`.
-    pub fn finalizable(&self, rules: &SpineVaultRules, now: u64) -> Result<(), SpineError> {
+    /// An answer landed at `now`: a challenge may be opened for a full window after it.
+    pub fn extend_after_answer(&mut self, rules: &SpineVaultRules, now: u64) -> Result<(), SpineError> {
+        let reopen_until = now.checked_add(rules.challenge_window_slots).ok_or(SpineError::Overflow)?;
+        self.challenge_deadline_slot = self.challenge_deadline_slot.max(reopen_until);
+        Ok(())
+    }
+
+    /// Whether the tip may be finalized at `now`: pending, no challenge open, and its challenge
+    /// deadline passed.
+    pub fn finalizable(&self, now: u64) -> Result<(), SpineError> {
         if self.status != tip_status::PENDING {
             return Err(SpineError::InvalidTip);
         }
-        let end = self.window_end(rules).ok_or(SpineError::Overflow)?;
-        if self.open_challenges != 0 || now <= end {
+        if self.open_challenges != 0 || now <= self.challenge_deadline_slot {
             return Err(SpineError::Window);
         }
         Ok(())
@@ -1619,6 +1638,7 @@ mod tests {
             height: 1,
             fields: b.fields,
             asserted_slot: 77,
+            challenge_deadline_slot: 99,
             bond_lamports: 1_000,
             open_challenges: 2,
             status: tip_status::PENDING,
@@ -1758,6 +1778,7 @@ mod tests {
             height: 1,
             fields: b.fields,
             asserted_slot: 100,
+            challenge_deadline_slot: SpineTipAssertion::first_deadline(&rules(), 100).unwrap(),
             bond_lamports: 1,
             open_challenges: 0,
             status: tip_status::PENDING,
@@ -1766,10 +1787,10 @@ mod tests {
         v.pending_tip_seq = 1;
         assert_eq!(v.admit_tip(&b.fields, total), Err(SpineError::InvalidTip));
         let r = rules();
-        assert_eq!(tip.finalizable(&r, 100 + r.challenge_window_slots), Err(SpineError::Window));
-        assert_eq!(tip.finalizable(&r, 101 + r.challenge_window_slots), Ok(()));
+        assert_eq!(tip.finalizable(100 + r.challenge_window_slots), Err(SpineError::Window));
+        assert_eq!(tip.finalizable(101 + r.challenge_window_slots), Ok(()));
         assert_eq!(
-            SpineTipAssertion { open_challenges: 1, ..tip }.finalizable(&r, u64::MAX),
+            SpineTipAssertion { open_challenges: 1, ..tip }.finalizable(u64::MAX),
             Err(SpineError::Window)
         );
         v.finalize(&tip).unwrap();
@@ -1779,6 +1800,38 @@ mod tests {
         assert_eq!(v.book_payout(total + 1), Err(SpineError::LiabilityExceeded));
         v.book_payout(total).unwrap();
         assert_eq!((v.outbox_liability, v.total_paid_out), (0, total));
+    }
+
+    #[test]
+    fn an_answer_near_the_deadline_reopens_a_full_challenge_window() {
+        let r = rules();
+        let w = r.challenge_window_slots;
+        let (b, _) = block();
+        let mut tip = SpineTipAssertion {
+            vault: [1; 32],
+            seq: 1,
+            asserter: [2; 32],
+            height: 1,
+            fields: b.fields,
+            asserted_slot: 100,
+            challenge_deadline_slot: SpineTipAssertion::first_deadline(&r, 100).unwrap(),
+            bond_lamports: 1,
+            open_challenges: 1,
+            status: tip_status::PENDING,
+            bump: 0,
+        };
+        // An answer on the last slot of the original window.
+        let answered_at = 100 + w;
+        tip.extend_after_answer(&r, answered_at).unwrap();
+        tip.open_challenges -= 1;
+        assert_eq!(tip.challenge_deadline_slot, answered_at + w);
+        assert_eq!(tip.finalizable(100 + w + 1), Err(SpineError::Window), "the old window no longer finalizes it");
+        assert_eq!(tip.finalizable(answered_at + w), Err(SpineError::Window));
+        assert_eq!(tip.finalizable(answered_at + w + 1), Ok(()));
+        // An early answer never shortens a later deadline.
+        tip.extend_after_answer(&r, 101).unwrap();
+        assert_eq!(tip.challenge_deadline_slot, answered_at + w);
+        assert_eq!(tip.extend_after_answer(&r, u64::MAX), Err(SpineError::Overflow));
     }
 
     #[test]
