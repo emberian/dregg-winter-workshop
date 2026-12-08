@@ -21,6 +21,14 @@
 //!    verification, exact integer ASERT difficulty-weighted `cum_work` with discounted idle audit
 //!    weight `gamma < 1`, and [`prefers_fork`] fork choice (strictly by `cum_work`, never block
 //!    count).
+//!
+//! Every turn proof the host takes by default is hash-based ([`SpineProofPolicy::PureHashOnly`]).
+//! A block's unsorted conservation turns can share one commitment and one opening
+//! ([`TurnProof::PureHashSlabBatch`], [`LayerlessSpineHost::apply_checkpoint_block_batched`]).
+//! An `SLBZ` v2 turn, the compressed form peers carry, is taken only under
+//! [`SpineProofPolicy::AllowLatticeTransport`] and stays listed in
+//! [`LayerlessSpineHost::lattice_exposure`] until a hash-based proof of the same statement
+//! replaces it ([`LayerlessSpineHost::reanchor_pure_hash`]).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -37,12 +45,13 @@ use dsig_compress::{
     SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
     verify_slab_circuit_slbz_v2,
 };
-use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
+use dsig_field::keccak::{DIGEST_BYTES, digest50_framed as digest50_tagged, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::layout::Layout;
 use dsig_slab::slab_circuit::{
-    LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
+    LoadedSlabCircuit, SlabBatchItem, SlabBatchProof, SlabCircuitError, SlabCircuitProof, prove_slab_circuit,
+    prove_slab_circuit_batch, verify_slab_circuit, verify_slab_circuit_batch,
 };
 use dsig_slab::wiring::{Wiring, WiringZk, WiringZkProof};
 use dsig_slab::word_ops::{WordAndZkCo, WordAndZkProof, WordCircuitBundle};
@@ -51,12 +60,14 @@ use dsig_slab::zk::{ZkCoProver, ZkPcsMode, ZkSlabOpening, ZkSlabProver, ZkSlabVe
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
 use crate::bushel_host::{
     AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, FloorChecker, HostError,
-    HostOp, InstanceId, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState, tab_image_cells,
+    HostOp, InstanceId, PaywordPayout, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState,
+    tab_image_cells,
 };
 use crate::co_receipt::{
     AssembledCoReceipt, BatchCoReceipt, CoReceiptError, verify_assembled_co_receipt_with_circuits,
     verify_batch_co_receipt_with,
 };
+use crate::spine_sheetpan::{SheetpanCursor, SpineSheetpanCheckpoint, prove_spine_sheetpan_checkpoint};
 use crate::sorted_gap_nft::{
     BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapNftError,
     KEY_MAX, KEY_MIN, SortedGapTree, cmp_digest50, merkle_root_from_path, nft_state_digest,
@@ -107,20 +118,6 @@ fn hex_lower(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    out
-}
-
-fn digest50_tagged(label: &[u8], parts: &[&[u8]]) -> Digest50 {
-    let cap = 8 + label.len() + parts.iter().map(|p| p.len() + 8).sum::<usize>();
-    let mut buf = Vec::with_capacity(cap);
-    buf.extend_from_slice(&(label.len() as u64).to_le_bytes());
-    buf.extend_from_slice(label);
-    for p in parts {
-        buf.extend_from_slice(&(p.len() as u64).to_le_bytes());
-        buf.extend_from_slice(p);
-    }
-    let mut out = [0u8; DIGEST_BYTES];
-    turboshake256(&buf, DOMAIN_SPINE_HASH, &mut out);
     out
 }
 
@@ -206,6 +203,20 @@ pub enum SpineError {
     NativeAssetMismatch { turn_idx: usize, expected: u64, got: u64 },
     UnauthorizedMint { turn_idx: usize },
     TurnProofRejected { turn_idx: usize, reason: String },
+    /// The turn carries a lattice-based proof and the host takes hash-based proofs only, or takes
+    /// them at a tier below its hash-based profile.
+    LatticeProofRefused { turn_idx: usize },
+    /// The turn names a hash-based profile or backend other than the host's. The host verifies
+    /// every turn at `SpineParams::{zk_profile, zk_pcs_mode}`; a proof does not choose its own.
+    ProofProfileMismatch {
+        turn_idx: usize,
+        expected: (BinZkProfile, ZkPcsMode),
+        got: (BinZkProfile, ZkPcsMode),
+    },
+    /// The block's shared hash-based proof is missing, unexpected or does not verify.
+    PureHashBatchRejected(String),
+    /// The host holds no lattice-anchored turn at this place, or the place is named twice.
+    NotLatticeAnchored { height: u64, turn_idx: usize },
     BushelRejected { turn_idx: usize, reason: String },
     NftBatchRejected(String),
     NftError(GapNftError),
@@ -689,12 +700,24 @@ pub struct CutEliminatedBatch {
     pub eliminated_count: usize,
 }
 
+fn split_raw_legs(legs: &[PermutedRawLeg], ins: &mut Vec<(u64, u64)>, outs: &mut Vec<(u64, u64)>) {
+    for leg in legs {
+        if leg.is_output {
+            outs.push((leg.asset, leg.amount));
+        } else {
+            ins.push((leg.asset, leg.amount));
+        }
+    }
+}
+
 /// Extract verified `(input_legs, output_legs)` as `(asset, amount)` multisets from a turn proof
 /// so [`cut_eliminate_batch`] can verify every cut against the turns' proven conservation legs.
 fn turn_proof_legs<P>(proof: &TurnProof<P>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let mut ins = Vec::new();
     let mut outs = Vec::new();
     match proof {
+        TurnProof::PureHashSlabBatch(p) => split_raw_legs(&p.unsorted_legs, &mut ins, &mut outs),
+        TurnProof::PermutedConservationK4Slbz(p) => split_raw_legs(&p.unsorted_legs, &mut ins, &mut outs),
         TurnProof::ConservationK4(p) => {
             for leg in &p.legs {
                 if leg.is_output {
@@ -1020,11 +1043,47 @@ impl PermutedConservationK4Proof {
     }
 
     fn digest(&self) -> Digest50 {
-        let mut words = Vec::with_capacity(27 * 8);
-        for w in Self::pub_io(self.target, &self.unsorted_legs) {
-            words.extend_from_slice(&w.to_le_bytes());
-        }
-        digest50_tagged(b"layerless.proof.permuted_conservation_k4", &[&self.anchor_tct_root, &words])
+        permuted_statement_digest(
+            b"layerless.proof.permuted_conservation_k4",
+            &self.anchor_tct_root,
+            self.target,
+            &self.unsorted_legs,
+        )
+    }
+}
+
+fn permuted_statement_digest(
+    label: &[u8],
+    anchor_tct_root: &Digest50,
+    target: [u64; 3],
+    unsorted_legs: &[PermutedRawLeg; 8],
+) -> Digest50 {
+    let mut words = Vec::with_capacity(27 * 8);
+    for w in PermutedConservationK4Proof::pub_io(target, unsorted_legs) {
+        words.extend_from_slice(&w.to_le_bytes());
+    }
+    digest50_tagged(label, &[anchor_tct_root, &words])
+}
+
+/// The statement of an unsorted 8-leg conservation turn whose proof is not its own: it is one
+/// instance of the block's shared hash-based proof, in block order
+/// ([`LayerlessSpineHost::apply_checkpoint_block_batched`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermutedConservationK4Claim {
+    pub anchor_tct_root: Digest50,
+    /// `[sp, mint, burn]`.
+    pub target: [u64; 3],
+    pub unsorted_legs: [PermutedRawLeg; 8],
+}
+
+impl PermutedConservationK4Claim {
+    fn digest(&self) -> Digest50 {
+        permuted_statement_digest(
+            b"layerless.proof.permuted_conservation_k4.batch",
+            &self.anchor_tct_root,
+            self.target,
+            &self.unsorted_legs,
+        )
     }
 }
 
@@ -1052,17 +1111,34 @@ impl<P> BushelTabTurnProof<P> {
     }
 }
 
-/// Permissionless `108 B` `dregg-tab` `DVCH0001` 24-round `Keccak-256` PayWord voucher settlement
-/// turn on [`LayerlessSpineHost`]: settles the voucher against a PayWord-anchored `Tab` escrow on
+/// `108 B` `dregg-tab` `DVCH0001` 24-round `Keccak-256` PayWord voucher settlement turn on
+/// [`LayerlessSpineHost`]: settles the voucher against a PayWord-anchored `Tab` escrow on
 /// [`BushelHost`] (cross-checked against Lean's `tab_escrow.wprog`) and binds the emitted payout
-/// and era-pinned burned fee inside a hiding `ZkSlab` [`ConservationK4Proof`].
+/// and era-pinned burned fee inside a hiding `ZkSlab` [`ConservationK4Proof`]. Anyone may carry
+/// the turn; its outputs are the ones the anchor's worker tagged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaywordTabTurnProof {
     pub anchor_tct_root: Digest50,
     pub bushel_id: BushelId,
     pub instance_id: InstanceId,
     pub voucher_bytes: [u8; TAB_VOUCHER_WIRE_BYTES],
+    /// The anchor's worker's tag over
+    /// [`payword_payout_message`](crate::bushel_host::payword_payout_message) with the binding
+    /// [`payword_turn_payout_binding`] of this turn.
+    pub worker_tag: Vec<u8>,
     pub conservation: ConservationK4Proof,
+}
+
+/// What the worker of a PayWord anchor tags to direct a voucher's payout into one turn: every
+/// nullifier and commitment of the turn past the first of each. The first two are the escrow's
+/// own receipt, which the host fixes and the worker does not know before it previews the
+/// settlement.
+pub fn payword_turn_payout_binding(nfs: &[Digest50], cms: &[Digest50]) -> Digest50 {
+    let counts = [(nfs.len() as u64).to_le_bytes(), (cms.len() as u64).to_le_bytes()];
+    let mut parts: Vec<&[u8]> = vec![&counts[0], &counts[1]];
+    parts.extend(nfs.iter().skip(1).map(|d| &d[..]));
+    parts.extend(cms.iter().skip(1).map(|d| &d[..]));
+    digest50_tagged(b"layerless.payword.payout", &parts)
 }
 
 impl PaywordTabTurnProof {
@@ -1075,6 +1151,7 @@ impl PaywordTabTurnProof {
                 &self.bushel_id.to_le_bytes(),
                 &self.instance_id.to_le_bytes(),
                 &self.voucher_bytes,
+                &self.worker_tag,
                 &cons_dig,
             ],
         )
@@ -1091,6 +1168,13 @@ pub enum TurnProof<P = core::convert::Infallible> {
     CoReceipt(Box<AssembledCoReceipt>),
     /// A `k`-party batch (`PanZk.Bushel.BatchCoReceipt`) in a `Large` envelope.
     BatchCoReceipt(Box<BatchCoReceipt>),
+    /// An unsorted 8-leg conservation turn proved as one instance of the block's shared
+    /// hash-based proof.
+    PureHashSlabBatch(Box<PermutedConservationK4Claim>),
+    /// An unsorted 8-leg conservation turn in its compressed `SLBZ` v2 form, as peers carry it.
+    /// Its soundness rests on lattice assumptions; the host takes it only under
+    /// [`SpineProofPolicy::AllowLatticeTransport`].
+    PermutedConservationK4Slbz(Box<PermutedConservationK4SlbzProof>),
 }
 
 impl<P> TurnProof<P> {
@@ -1102,6 +1186,8 @@ impl<P> TurnProof<P> {
             TurnProof::PaywordTab(p) => p.digest(),
             TurnProof::CoReceipt(p) => p.digest(),
             TurnProof::BatchCoReceipt(p) => p.digest(),
+            TurnProof::PureHashSlabBatch(p) => p.digest(),
+            TurnProof::PermutedConservationK4Slbz(p) => p.digest(),
         }
     }
 }
@@ -1552,6 +1638,77 @@ pub struct PermutedConservationK4SlbzProof {
     pub slab_proof: SlabCircuitSlbzProof,
 }
 
+impl PermutedConservationK4SlbzProof {
+    fn digest(&self) -> Digest50 {
+        permuted_statement_digest(
+            b"layerless.proof.permuted_conservation_k4.slbz",
+            &self.anchor_tct_root,
+            self.target,
+            &self.unsorted_legs,
+        )
+    }
+}
+
+/// One turn of a block's shared hash-based proof, as its prover holds it: the envelope fields
+/// the statement binds, and the legs.
+#[derive(Clone, Copy, Debug)]
+pub struct PermutedBatchMember<'a> {
+    pub anchor_tct_root: Digest50,
+    pub era_idx: u8,
+    pub bucket: EnvelopeBucket,
+    pub nfs: &'a [Digest50],
+    pub cms: &'a [Digest50],
+    pub expiry_era: Option<u64>,
+    pub target: [u64; 3],
+    pub unsorted_legs: [PermutedRawLeg; 8],
+}
+
+impl PermutedBatchMember<'_> {
+    /// The statement the turn's envelope carries.
+    pub fn claim(&self) -> PermutedConservationK4Claim {
+        PermutedConservationK4Claim {
+            anchor_tct_root: self.anchor_tct_root,
+            target: self.target,
+            unsorted_legs: self.unsorted_legs,
+        }
+    }
+}
+
+/// Prove the unsorted 8-leg conservation turns `members`, in block order, under one hash-based
+/// commitment and one opening on Lean's pinned `permuted_conservation_k4.slbc`. Each instance
+/// binds its own envelope exactly as a turn proved alone does.
+pub fn prove_permuted_conservation_k4_batch(
+    members: &[PermutedBatchMember<'_>],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<SlabBatchProof, SpineError> {
+    let circuit = pinned_permuted_conservation_k4_circuit()?;
+    let mut pub_ios = Vec::with_capacity(members.len());
+    let mut witnesses = Vec::with_capacity(members.len());
+    let mut contexts = Vec::with_capacity(members.len());
+    for m in members {
+        pub_ios.push(PermutedConservationK4Proof::pub_io(m.target, &m.unsorted_legs));
+        witnesses.push(build_permuted_conservation_witness(m.target, &m.unsorted_legs)?);
+        contexts.push(permuted_conservation_context(
+            &m.anchor_tct_root,
+            m.era_idx,
+            m.bucket,
+            m.nfs,
+            m.cms,
+            m.expiry_era,
+        ));
+    }
+    let items: Vec<SlabBatchItem<'_>> = pub_ios
+        .iter()
+        .zip(&contexts)
+        .map(|(pub_io, context)| SlabBatchItem { circuit, pub_io, context })
+        .collect();
+    let witness_refs: Vec<&[u64]> = witnesses.iter().map(Vec::as_slice).collect();
+    let mut rng = XofRng::from_seed(seed);
+    Ok(prove_slab_circuit_batch(&items, &witness_refs, profile, mode, &mut rng)?)
+}
+
 /// Prove an unsorted 8-leg conservation turn directly on Lean's pinned `permuted_conservation_k4.slbc`
 /// under end-to-end zero-knowledge `SLBZ` v2.
 #[allow(clippy::too_many_arguments)]
@@ -1776,6 +1933,54 @@ pub struct CheckpointBlock<P = core::convert::Infallible> {
     pub now_ms: u64,
 }
 
+/// Which proof systems the host takes a turn's proof in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpineProofPolicy {
+    /// Hash-based `ZkSlab` proofs only: no accepted turn rests on a lattice assumption.
+    #[default]
+    PureHashOnly,
+    /// Also `SLBZ` v2 turns at `tier`. Each one accepted is recorded as lattice-anchored until
+    /// a hash-based proof of the same statement replaces it.
+    AllowLatticeTransport { tier: SecurityTier },
+}
+
+const PROOF_SYSTEM_HASH: u8 = 0;
+const PROOF_SYSTEM_HASH_BATCH: u8 = 1;
+const PROOF_SYSTEM_LATTICE: u8 = 2;
+
+/// What the turn proofs of an accepted block rest on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockProofCertificate {
+    pub height: u64,
+    /// The hash-based profile and backend every hash-based proof of the block was checked at.
+    pub profile: BinZkProfile,
+    pub mode: ZkPcsMode,
+    /// The fold of `(turn index, proof system, proof digest)` over the block's turns in order,
+    /// closed with the commitment root of the shared proof when the block has batched turns.
+    pub transcript: Digest50,
+    pub turns: usize,
+    /// The turns verified as instances of the block's one shared hash-based proof.
+    pub batched_turns: usize,
+    /// The turns accepted in `SLBZ` v2 form. Empty under [`SpineProofPolicy::PureHashOnly`].
+    pub lattice_turns: Vec<usize>,
+}
+
+impl BlockProofCertificate {
+    /// Whether no turn proof of the block rests on a lattice assumption.
+    pub fn is_pure_hash(&self) -> bool {
+        self.lattice_turns.is_empty()
+    }
+}
+
+/// A turn the host accepted in `SLBZ` v2 form: the statement a hash-based proof must prove to
+/// replace it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatticeAnchoredTurn {
+    pub pub_io: [u64; 27],
+    pub context: Vec<u8>,
+    pub proof_digest: Digest50,
+}
+
 /// Summary returned by [`LayerlessSpineHost::apply_checkpoint_block`] upon atomic acceptance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppliedCheckpoint {
@@ -1793,6 +1998,7 @@ pub struct AppliedCheckpoint {
     pub evicted_mortal_buckets: usize,
     pub commitments_appended: usize,
     pub dpwt: VerifiedDpwtCheckpoint,
+    pub proofs: BlockProofCertificate,
 }
 
 /// Difficulty-weighted `DPWT` fork-choice rule matching `PanZk.Layerless.DpwtForkChoice.prefersChain`
@@ -1840,6 +2046,18 @@ pub struct LayerlessSpineHost<A: CallAuthenticator + Clone, F: FloorChecker + Cl
     workers: BondedWorkerSet,
     bushel_host: BushelHost<A, F>,
     tip_hash: Digest50,
+    proof_policy: SpineProofPolicy,
+    /// The accepted turns whose proof is lattice-based, by `(block height, turn index)`.
+    lattice_exposure: BTreeMap<(u64, usize), LatticeAnchoredTurn>,
+    /// The spine's sheetpan chain after the last accepted block, and before it.
+    sheetpan: SheetpanCursor,
+    sheetpan_prev: SheetpanCursor,
+    /// Era-pinned spine fees burned by every accepted block since genesis.
+    total_burned_spine_fees: u128,
+    /// The part of [`Self::total_burned_spine_fees`] burned by `BatchCoReceipt` turns, on top of
+    /// their edges' balanced deltas in the shared conservation legs: value that leaves the
+    /// bushels' books and is in no edge's receipt.
+    batch_co_receipt_burned_fees: u128,
 }
 
 impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A, F> {
@@ -1867,6 +2085,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             bushel_host.set_tab_circuit(TabCircuit::default_pinned()?);
         }
         bushel_host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
+        // The object host answers for this spine: its tags are made for `chain_id`, and its own
+        // entry points verify at the profile the spine's turn arms verify at.
+        bushel_host.adopt_spine_domain(chain_id, params.zk_profile, params.zk_pcs_mode);
 
         let tct = MmrPeaks::new();
         let nft_tree = SortedGapTree::new(params.nft_depth)?;
@@ -1893,6 +2114,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         };
         let dpwt_chain = ChainState::new(initial_target, genesis_time_ms, asert);
         let tip_hash = tip_digest_from(&dpwt_chain.tip_hash, &state);
+        let sheetpan = SheetpanCursor::genesis(&nft_root, nft_next_free);
         Ok(Self {
             chain_id,
             params,
@@ -1904,12 +2126,116 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             workers,
             bushel_host,
             tip_hash,
+            proof_policy: SpineProofPolicy::PureHashOnly,
+            lattice_exposure: BTreeMap::new(),
+            sheetpan,
+            sheetpan_prev: sheetpan,
+            total_burned_spine_fees: 0,
+            batch_co_receipt_burned_fees: 0,
         })
+    }
+
+    /// Era-pinned spine fees burned by every accepted block since genesis.
+    pub fn total_burned_spine_fees(&self) -> u128 {
+        self.total_burned_spine_fees
+    }
+
+    /// The spine fees burned by accepted `BatchCoReceipt` turns: with each batch's balanced edge
+    /// deltas, these account for every native-asset unit its conservation legs consume.
+    pub fn batch_co_receipt_burned_fees(&self) -> u128 {
+        self.batch_co_receipt_burned_fees
+    }
+
+    /// Say which proof systems the host takes turn proofs in. A host is built taking hash-based
+    /// proofs only.
+    pub fn with_proof_policy(mut self, policy: SpineProofPolicy) -> Self {
+        self.proof_policy = policy;
+        self
+    }
+
+    pub fn proof_policy(&self) -> SpineProofPolicy {
+        self.proof_policy
+    }
+
+    /// The accepted turns whose soundness still rests on a lattice assumption, by
+    /// `(block height, turn index)`.
+    pub fn lattice_exposure(&self) -> &BTreeMap<(u64, usize), LatticeAnchoredTurn> {
+        &self.lattice_exposure
+    }
+
+    /// Replace the lattice-based proofs of accepted turns by one hash-based proof of the same
+    /// statements, in the order `turns` names them
+    /// ([`prove_permuted_conservation_k4_batch`] over the turns' own envelopes). Accepted
+    /// turns leave [`Self::lattice_exposure`]; on an error none does.
+    pub fn reanchor_pure_hash(&mut self, turns: &[(u64, usize)], proof: &SlabBatchProof) -> Result<(), SpineError> {
+        let circuit = pinned_permuted_conservation_k4_circuit()?;
+        {
+            let mut items = Vec::with_capacity(turns.len());
+            for (i, key) in turns.iter().enumerate() {
+                let anchored = self.lattice_exposure.get(key).filter(|_| !turns[..i].contains(key));
+                let Some(anchored) = anchored else {
+                    return Err(SpineError::NotLatticeAnchored { height: key.0, turn_idx: key.1 });
+                };
+                items.push(SlabBatchItem { circuit, pub_io: &anchored.pub_io, context: &anchored.context });
+            }
+            verify_slab_circuit_batch(&items, self.params.zk_profile, self.params.zk_pcs_mode, proof)
+                .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
+        }
+        for key in turns {
+            self.lattice_exposure.remove(key);
+        }
+        Ok(())
+    }
+
+    /// A turn whose proof names its own hash-based profile and backend is verified only when
+    /// they are the host's.
+    fn check_carried_profile(&self, turn_idx: usize, profile: BinZkProfile, mode: ZkPcsMode) -> Result<(), SpineError> {
+        let expected = (self.params.zk_profile, self.params.zk_pcs_mode);
+        if (profile, mode) != expected {
+            return Err(SpineError::ProofProfileMismatch { turn_idx, expected, got: (profile, mode) });
+        }
+        Ok(())
+    }
+
+    /// The public checks of an unsorted 8-leg conservation statement: it is anchored at the
+    /// era's pinned root, its special asset is the native one, it mints nothing and it burns the
+    /// era-pinned fee.
+    fn check_permuted_statement(
+        &self,
+        turn_idx: usize,
+        anchor_tct_root: &Digest50,
+        target: &[u64; 3],
+        pinned_tct_root: &Digest50,
+        expected_fee: u64,
+    ) -> Result<(), SpineError> {
+        if anchor_tct_root != pinned_tct_root {
+            return Err(SpineError::AnchorMismatch { turn_idx });
+        }
+        if target[0] != self.params.native_asset {
+            return Err(SpineError::NativeAssetMismatch {
+                turn_idx,
+                expected: self.params.native_asset,
+                got: target[0],
+            });
+        }
+        if target[1] != 0 {
+            return Err(SpineError::UnauthorizedMint { turn_idx });
+        }
+        if target[2] != expected_fee {
+            return Err(SpineError::FeeMismatch { turn_idx, expected: expected_fee, got: target[2] });
+        }
+        Ok(())
     }
 
     /// Configure discounted idle ticket weight `gamma = num / den` (`0 < num < den`).
     pub fn with_idle_gamma(mut self, num: u64, den: u64) -> Self {
         self.dpwt_chain = self.dpwt_chain.with_idle_gamma(num, den);
+        self
+    }
+
+    /// Configure the governor deriving the useful-work burn rate from the trailing burned fees.
+    pub fn with_burn_governor(mut self, governor: dark_pouw::chain::BurnGovernor) -> Self {
+        self.dpwt_chain = self.dpwt_chain.with_burn_governor(governor);
         self
     }
 
@@ -1967,9 +2293,52 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
     }
 
     /// Fork-choice comparison: returns `true` iff `candidate` beats `self` strictly by ASERT
-    /// `cum_work` (breaking ties by smaller `tip_hash`).
+    /// `cum_work` (breaking ties by smaller `tip_hash`). [`crate::spine_forks::ForkTracker`]
+    /// applies it to every block it accepts.
     pub fn prefers_fork(&self, candidate: &Self) -> bool {
         prefers_fork(&candidate.state, &candidate.tip_hash, &self.state, &self.tip_hash)
+    }
+
+    /// The spine's sheetpan chain after the last accepted block
+    /// ([`crate::spine_sheetpan`]).
+    pub fn sheetpan_cursor(&self) -> &SheetpanCursor {
+        &self.sheetpan
+    }
+
+    /// The sheetpan chain before the last accepted block: the cursor a proof of that block's
+    /// [`SpineSheetpanCheckpoint`] starts from.
+    pub fn sheetpan_prev_cursor(&self) -> &SheetpanCursor {
+        &self.sheetpan_prev
+    }
+
+    /// Prove the sheetpan step `block` will take when applied next, against this host's state
+    /// before it, without mutating the host. The proof's fee is the one the block's turns burn
+    /// at the current era.
+    pub fn prove_sheetpan_checkpoint(
+        &self,
+        block: &CheckpointBlock<A::Folded>,
+        target: BinTarget,
+        seed: [u8; 32],
+    ) -> Result<SpineSheetpanCheckpoint, SpineError> {
+        let fee_burned = block
+            .turns
+            .iter()
+            .try_fold(0u64, |acc, turn| acc.checked_add(self.current_fee(turn.bucket)))
+            .ok_or(SpineError::BurnedFeeOverflow)?;
+        let mut nfs = cut_eliminate_batch(&block.turns, &block.ephemeral_links)?.eternal_nfs;
+        nfs.sort_by(cmp_digest50);
+        let mut tree = self.nft_tree.clone();
+        prove_spine_sheetpan_checkpoint(
+            &self.sheetpan,
+            &mut tree,
+            &nfs,
+            fee_burned,
+            self.params.native_asset,
+            self.state.era_ring.era,
+            target,
+            seed,
+        )
+        .map_err(|e| SpineError::NftBatchRejected(format!("sheetpan checkpoint: {e:?}")))
     }
 
     /// Prepare stateless eternal + per-expiry mortal [`BatchInsertWitness`] proofs after running
@@ -2059,6 +2428,26 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         &mut self,
         block: &CheckpointBlock<A::Folded>,
     ) -> Result<AppliedCheckpoint, SpineError> {
+        self.apply_block(block, None)
+    }
+
+    /// [`Self::apply_checkpoint_block`] for a block with [`TurnProof::PureHashSlabBatch`] turns:
+    /// `batch` is the one hash-based proof of all of them, in block order. Every instance is
+    /// checked against its own turn's envelope and public statement; the opening is checked
+    /// once for the block.
+    pub fn apply_checkpoint_block_batched(
+        &mut self,
+        block: &CheckpointBlock<A::Folded>,
+        batch: &SlabBatchProof,
+    ) -> Result<AppliedCheckpoint, SpineError> {
+        self.apply_block(block, Some(batch))
+    }
+
+    fn apply_block(
+        &mut self,
+        block: &CheckpointBlock<A::Folded>,
+        batch: Option<&SlabBatchProof>,
+    ) -> Result<AppliedCheckpoint, SpineError> {
         // 0. Internal invariants between spine state and DPWT chain state.
         let weight_registry_root_32 = decode_weight_registry_root(&self.state.weight_registry_root)?;
         if self.dpwt_chain.cum_work != self.state.cum_work {
@@ -2118,16 +2507,31 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         let expected_era_tag = era_tag(&self.state);
         let current_era = self.state.era_ring.era;
         let mut staged_bushel = self.bushel_host.clone();
+        let mut staged_batch_burned = self.batch_co_receipt_burned_fees;
         staged_bushel.set_anchor(AnchorView {
             root_era: current_era,
             now_era: current_era,
         });
         let tab_circuit = TabCircuit::default_pinned()?;
+        // The statements of the turns the shared hash-based proof covers, the turns taken in
+        // lattice form, and the fold of every turn's proof digest.
+        let mut batched: Vec<([u64; 27], Vec<u8>)> = Vec::new();
+        let mut lattice: Vec<(usize, LatticeAnchoredTurn)> = Vec::new();
+        let mut proof_fold = [0u8; DIGEST_BYTES];
 
         for (turn_idx, turn) in block.turns.iter().enumerate() {
             if !turn.well_shaped() {
                 return Err(SpineError::BadEnvelopeShape { turn_idx });
             }
+            let proof_system = match &turn.proof {
+                TurnProof::PureHashSlabBatch(_) => PROOF_SYSTEM_HASH_BATCH,
+                TurnProof::PermutedConservationK4Slbz(_) => PROOF_SYSTEM_LATTICE,
+                _ => PROOF_SYSTEM_HASH,
+            };
+            proof_fold = digest50_tagged(
+                b"layerless.block.proof_fold.v1",
+                &[&proof_fold, &(turn_idx as u64).to_le_bytes(), &[proof_system], &turn.proof_digest()],
+            );
             if turn.era_idx != expected_era_tag {
                 return Err(SpineError::EraMismatch {
                     turn_idx,
@@ -2187,27 +2591,59 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         reason: format!("{e:?}"),
                     })?;
                 }
+                TurnProof::PureHashSlabBatch(c) => {
+                    self.check_permuted_statement(turn_idx, &c.anchor_tct_root, &c.target, &pinned_tct_root, expected_fee)?;
+                    batched.push((
+                        PermutedConservationK4Proof::pub_io(c.target, &c.unsorted_legs),
+                        permuted_conservation_context(
+                            &c.anchor_tct_root,
+                            turn.era_idx,
+                            turn.bucket,
+                            &turn.nfs,
+                            &turn.cms,
+                            turn.expiry_era,
+                        ),
+                    ));
+                }
+                TurnProof::PermutedConservationK4Slbz(p) => {
+                    let SpineProofPolicy::AllowLatticeTransport { tier } = self.proof_policy else {
+                        return Err(SpineError::LatticeProofRefused { turn_idx });
+                    };
+                    if self.params.zk_profile == BinZkProfile::Standard128 && tier != SecurityTier::Standard128 {
+                        return Err(SpineError::LatticeProofRefused { turn_idx });
+                    }
+                    self.check_permuted_statement(turn_idx, &p.anchor_tct_root, &p.target, &pinned_tct_root, expected_fee)?;
+                    verify_permuted_conservation_k4_slbz_v2(
+                        p,
+                        turn.era_idx,
+                        turn.bucket,
+                        &turn.nfs,
+                        &turn.cms,
+                        turn.expiry_era,
+                        tier,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("{e:?}"),
+                    })?;
+                    lattice.push((
+                        turn_idx,
+                        LatticeAnchoredTurn {
+                            pub_io: PermutedConservationK4Proof::pub_io(p.target, &p.unsorted_legs),
+                            context: permuted_conservation_context(
+                                &p.anchor_tct_root,
+                                turn.era_idx,
+                                turn.bucket,
+                                &turn.nfs,
+                                &turn.cms,
+                                turn.expiry_era,
+                            ),
+                            proof_digest: turn.proof_digest(),
+                        },
+                    ));
+                }
                 TurnProof::PermutedConservationK4(p) => {
-                    if p.anchor_tct_root != pinned_tct_root {
-                        return Err(SpineError::AnchorMismatch { turn_idx });
-                    }
-                    if p.target[0] != self.params.native_asset {
-                        return Err(SpineError::NativeAssetMismatch {
-                            turn_idx,
-                            expected: self.params.native_asset,
-                            got: p.target[0],
-                        });
-                    }
-                    if p.target[1] != 0 {
-                        return Err(SpineError::UnauthorizedMint { turn_idx });
-                    }
-                    if p.target[2] != expected_fee {
-                        return Err(SpineError::FeeMismatch {
-                            turn_idx,
-                            expected: expected_fee,
-                            got: p.target[2],
-                        });
-                    }
+                    self.check_permuted_statement(turn_idx, &p.anchor_tct_root, &p.target, &pinned_tct_root, expected_fee)?;
                     verify_permuted_conservation_k4_proof(
                         p,
                         turn.era_idx,
@@ -2341,10 +2777,16 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     if p.anchor_tct_root != pinned_tct_root {
                         return Err(SpineError::AnchorMismatch { turn_idx });
                     }
+                    // The payout notes of this turn are the ones the anchor's worker tagged.
+                    let payout = PaywordPayout {
+                        binding: payword_turn_payout_binding(&turn.nfs, &turn.cms),
+                        worker_tag: p.worker_tag.clone(),
+                    };
                     let submitted = staged_bushel.settle_payword_voucher(
                         p.bushel_id,
                         p.instance_id,
                         &p.voucher_bytes,
+                        &payout,
                     )?;
                     let Some(accepted) = submitted.accepted() else {
                         return Err(SpineError::BushelRejected {
@@ -2413,6 +2855,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                             reason: "CoReceipt expiry_era mismatch with TurnEnvelope".into(),
                         });
                     }
+                    self.check_carried_profile(turn_idx, assembled.co_receipt.profile, assembled.co_receipt.mode)?;
                     let leg_a_circuit = staged_bushel.resolve_bushel_leg_circuit(
                         assembled.co_receipt.bushel_id,
                         &assembled.co_receipt.leg_a_vk,
@@ -2456,6 +2899,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                             reason: "BatchCoReceipt expiry_era mismatch with TurnEnvelope".into(),
                         });
                     }
+                    for edge in &batch.edges {
+                        self.check_carried_profile(turn_idx, edge.co_receipt.profile, edge.co_receipt.mode)?;
+                    }
                     verify_batch_co_receipt_with(
                         batch,
                         |b, vk| {
@@ -2475,6 +2921,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         turn_idx,
                         reason: format!("BatchCoReceipt verify failed: {e:?}"),
                     })?;
+                    // The fee the batch's conservation legs burn on top of its balanced deltas.
+                    staged_batch_burned = staged_batch_burned
+                        .checked_add(u128::from(expected_fee))
+                        .ok_or(SpineError::BurnedFeeOverflow)?;
                     // Journal every edge of the batch on the embedded BushelHost, all or nothing.
                     let sub = staged_bushel.accept_batch_co_receipt(batch)?;
                     if sub.accepted().is_none() {
@@ -2486,6 +2936,43 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 }
             }
         }
+
+        // 3a. The block's one shared hash-based proof covers exactly its batched turns, in order.
+        match (batched.is_empty(), batch) {
+            (true, None) => {}
+            (true, Some(_)) => {
+                return Err(SpineError::PureHashBatchRejected(
+                    "shared proof supplied for a block with no batched turn".into(),
+                ));
+            }
+            (false, None) => {
+                return Err(SpineError::PureHashBatchRejected(
+                    "block has batched turns and no shared proof".into(),
+                ));
+            }
+            (false, Some(proof)) => {
+                let circuit = pinned_permuted_conservation_k4_circuit()?;
+                let items: Vec<SlabBatchItem<'_>> = batched
+                    .iter()
+                    .map(|(pub_io, context)| SlabBatchItem { circuit, pub_io, context })
+                    .collect();
+                verify_slab_circuit_batch(&items, self.params.zk_profile, self.params.zk_pcs_mode, proof)
+                    .map_err(|e| SpineError::PureHashBatchRejected(format!("{e:?}")))?;
+                proof_fold = digest50_tagged(
+                    b"layerless.block.proof_fold.batch.v1",
+                    &[&proof_fold, proof.opening.commitment_root()],
+                );
+            }
+        }
+        let proofs = BlockProofCertificate {
+            height: post_height,
+            profile: self.params.zk_profile,
+            mode: self.params.zk_pcs_mode,
+            transcript: proof_fold,
+            turns: block.turns.len(),
+            batched_turns: batched.len(),
+            lattice_turns: lattice.iter().map(|(turn_idx, _)| *turn_idx).collect(),
+        };
 
         // 3b. Run intra-batch ephemeral note cut-elimination (`cut_eliminate_batch`), cancelling
         //     authenticated `(cm, nf)` links while keeping every turn's burned fee intact.
@@ -2692,6 +3179,18 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             mortal_ring: staged_mortal_ring.commit(),
         };
         let post_tip_hash = tip_digest_from(&verified_dpwt.block_hash, &post_state);
+        let post_sheetpan = self
+            .sheetpan
+            .advance(fee_burned, block_nfs.len(), nft_state_digest(&post_nft_root, post_nft_next_free))
+            .ok_or(SpineError::BurnedFeeOverflow)?;
+        let post_total_burned = self
+            .total_burned_spine_fees
+            .checked_add(u128::from(fee_burned))
+            .ok_or(SpineError::BurnedFeeOverflow)?;
+        // Ledger consistency: the batch part of the burned fees never exceeds the whole.
+        if staged_batch_burned > post_total_burned {
+            return Err(SpineError::BurnedFeeOverflow);
+        }
 
         // 7. Commit all staged state atomically!
         staged_bushel.set_anchor(AnchorView {
@@ -2705,6 +3204,12 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         self.bushel_host = staged_bushel;
         self.state = post_state;
         self.tip_hash = post_tip_hash;
+        self.sheetpan_prev = std::mem::replace(&mut self.sheetpan, post_sheetpan);
+        self.total_burned_spine_fees = post_total_burned;
+        self.batch_co_receipt_burned_fees = staged_batch_burned;
+        for (turn_idx, anchored) in lattice {
+            self.lattice_exposure.insert((post_height, turn_idx), anchored);
+        }
 
         Ok(AppliedCheckpoint {
             tip_hash: self.tip_hash,
@@ -2721,6 +3226,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             evicted_mortal_buckets,
             commitments_appended: block_cms.len(),
             dpwt: verified_dpwt,
+            proofs,
         })
     }
 }
@@ -2818,7 +3324,7 @@ mod tests {
         let id_eph = miner_pk_digest(&pk_eph);
 
         DpwtFixture {
-            chain_id: [0x5A; 32],
+            chain_id: TEST_CHAIN_ID,
             iw,
             ptq,
             wtree,
@@ -2890,6 +3396,14 @@ mod tests {
         .expect("ML-DSA-44 signing")
     }
 
+    /// The chain of every fixture, and so the host id the object host's principals tag for.
+    const TEST_CHAIN_ID: Digest32 = [0x5A; 32];
+
+    /// What a principal tags so that the object host of [`TEST_CHAIN_ID`] takes `message`.
+    fn bound(message: &Digest50) -> Digest50 {
+        crate::bushel_host::host_bound_message(&TEST_CHAIN_ID, message)
+    }
+
     fn make_bushel_host_with_tab() -> (BushelHost<MacKeyring, TestFloor>, MacKeyring) {
         let mut k = MacKeyring::new();
         for p in [ADMIN, PAYER, PAYEE] {
@@ -2904,7 +3418,8 @@ mod tests {
             layout: [1u8; 50],
             layout_epoch: 0,
         };
-        let mut h = BushelHost::new(k.clone(), TestFloor, meta.clone(), AnchorView { root_era: 1, now_era: 1 });
+        let mut h = BushelHost::new(k.clone(), TestFloor, meta.clone(), AnchorView { root_era: 1, now_era: 1 })
+            .with_host_id(TEST_CHAIN_ID);
         let mut reg = SignedCall {
             caller: ADMIN,
             root: ADMIN,
@@ -2916,7 +3431,7 @@ mod tests {
             op: HostOp::Register { genesis: meta, cert: vec![3u8; 50] },
             tag: Vec::new(),
         };
-        reg.tag = k.tag(ADMIN, &reg.message()).unwrap();
+        reg.tag = k.tag(ADMIN, &bound(&reg.message())).unwrap();
         assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
 
         let mut open = SignedCall {
@@ -2937,7 +3452,7 @@ mod tests {
             }),
             tag: Vec::new(),
         };
-        open.tag = k.tag(PAYER, &open.message()).unwrap();
+        open.tag = k.tag(PAYER, &bound(&open.message())).unwrap();
         assert!(h.submit(&open).unwrap().accepted().is_some());
         (h, k)
     }
@@ -3173,7 +3688,7 @@ mod tests {
             expiry_era: u64::MAX,
             caveats: Vec::new(),
         };
-        let allow_tag = keyring.tag(PAYER, &link_message(&parent_grant, &allow_grant)).unwrap();
+        let allow_tag = keyring.tag(PAYER, &bound(&link_message(&parent_grant, &allow_grant))).unwrap();
         let chain = vec![DelegationLink { grant: allow_grant, tag: allow_tag }];
         let mut settle_call = SignedCall {
             caller: PAYEE,
@@ -3186,7 +3701,7 @@ mod tests {
             op: HostOp::Tab(TabOp::Settle { tick: 300 }),
             tag: Vec::new(),
         };
-        settle_call.tag = keyring.tag(PAYEE, &settle_call.message()).unwrap();
+        settle_call.tag = keyring.tag(PAYEE, &bound(&settle_call.message())).unwrap();
         let tab_before = *host.bushel_host().tab(TAB_BUSHEL, 1).unwrap();
         let (tab_ctx, _) = host.bushel_host().authenticate_call(&settle_call).unwrap();
         let tab_circuit = TabCircuit::default_pinned().unwrap();
@@ -3634,6 +4149,190 @@ mod tests {
         assert_eq!(applied.nullifiers_inserted, 2);
         assert!(host.nft_tree().contains_nullifier(&nfs[0]));
         assert!(host.nft_tree().contains_nullifier(&nfs[1]));
+    }
+
+    /// A genesis host over the shared fixture, with the bucket's fee, anchor and era tag.
+    fn genesis_host(fx: &DpwtFixture, policy: SpineProofPolicy) -> LayerlessSpineHost<MacKeyring, TestFloor> {
+        let params = make_spine_params();
+        let (bushel_host, _keyring) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        LayerlessSpineHost::new(fx.chain_id, params, fx.registry.root(), u64::MAX / 2, 1_000, asert, workers, bushel_host)
+            .unwrap()
+            .with_proof_policy(policy)
+    }
+
+    /// The legs of a turn that moves `40 + fee` of the native asset in and `40` out, burning `fee`.
+    fn burning_legs(fee: u64) -> [PermutedRawLeg; 8] {
+        [
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 40 + fee, is_output: false },
+            PermutedRawLeg { asset: NATIVE_ASSET, amount: 40, is_output: true },
+            PermutedRawLeg { asset: 5, amount: 20, is_output: false },
+            PermutedRawLeg { asset: 5, amount: 20, is_output: true },
+            PermutedRawLeg { asset: 7, amount: 0, is_output: false },
+            PermutedRawLeg { asset: 7, amount: 0, is_output: true },
+            PermutedRawLeg { asset: 8, amount: 0, is_output: false },
+            PermutedRawLeg { asset: 8, amount: 0, is_output: true },
+        ]
+    }
+
+    /// Three unsorted conservation turns of one block under one hash-based commitment and one
+    /// opening. The block is refused without the shared proof, with a proof of fewer turns and
+    /// with the turns in another order; accepted, its certificate names no lattice turn.
+    #[test]
+    fn pure_hash_block_batch_verifies_three_turns_under_one_opening() {
+        let fx = make_dpwt_fixture(0x9A7C_4001);
+        let mut host = genesis_host(&fx, SpineProofPolicy::PureHashOnly);
+        let params = *host.params();
+        let (anchor0, era0, fee0) = (pinned(host.state()).0, era_tag(host.state()), host.current_fee(EnvelopeBucket::Small));
+        let io: Vec<(Vec<Digest50>, Vec<Digest50>)> = (0u8..3)
+            .map(|j| (vec![fresh_nf(100 + 4 * j), fresh_nf(101 + 4 * j)], vec![fresh_nf(102 + 4 * j), fresh_nf(103 + 4 * j)]))
+            .collect();
+        let members: Vec<PermutedBatchMember<'_>> = io
+            .iter()
+            .map(|(nfs, cms)| PermutedBatchMember {
+                anchor_tct_root: anchor0,
+                era_idx: era0,
+                bucket: EnvelopeBucket::Small,
+                nfs,
+                cms,
+                expiry_era: None,
+                target: [NATIVE_ASSET, 0, fee0],
+                unsorted_legs: burning_legs(fee0),
+            })
+            .collect();
+        let envelope = |m: &PermutedBatchMember<'_>| TurnEnvelope {
+            nfs: m.nfs.to_vec(),
+            cms: m.cms.to_vec(),
+            era_idx: m.era_idx,
+            bucket: m.bucket,
+            expiry_era: m.expiry_era,
+            proof: TurnProof::PureHashSlabBatch(Box::new(m.claim())),
+        };
+        let turns: Vec<TurnEnvelope> = members.iter().map(envelope).collect();
+        let batch =
+            prove_permuted_conservation_k4_batch(&members, params.zk_profile, params.zk_pcs_mode, [0x71; 32]).unwrap();
+        assert_eq!(batch.members.len(), 3);
+
+        let nft_proof = host.prepare_nft_witness(&turns).unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500);
+        let block = |turns: Vec<TurnEnvelope>| CheckpointBlock {
+            turns,
+            nft_proof: nft_proof.clone(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: dpwt.clone(),
+            now_ms: 2_000,
+        };
+        let snap = host.state().clone();
+        let rejected = |r: Result<AppliedCheckpoint, SpineError>| matches!(r, Err(SpineError::PureHashBatchRejected(_)));
+
+        // No shared proof; a proof of two of the three turns; the turns in another order.
+        assert!(rejected(host.apply_checkpoint_block(&block(turns.clone()))));
+        let two = prove_permuted_conservation_k4_batch(&members[..2], params.zk_profile, params.zk_pcs_mode, [0x72; 32])
+            .unwrap();
+        assert!(rejected(host.apply_checkpoint_block_batched(&block(turns.clone()), &two)));
+        let reordered = vec![turns[1].clone(), turns[0].clone(), turns[2].clone()];
+        assert!(rejected(host.apply_checkpoint_block_batched(&block(reordered), &batch)));
+        // A turn that mints is refused on its public statement before any proof is looked at.
+        let mut minting = turns.clone();
+        minting[1].proof = TurnProof::PureHashSlabBatch(Box::new(PermutedConservationK4Claim {
+            target: [NATIVE_ASSET, 1, fee0],
+            ..members[1].claim()
+        }));
+        assert_eq!(
+            host.apply_checkpoint_block_batched(&block(minting), &batch),
+            Err(SpineError::UnauthorizedMint { turn_idx: 1 })
+        );
+        assert_eq!(host.state(), &snap);
+
+        let applied = host.apply_checkpoint_block_batched(&block(turns), &batch).unwrap();
+        assert_eq!((applied.turns_verified, applied.nullifiers_inserted), (3, 6));
+        assert_eq!((applied.proofs.turns, applied.proofs.batched_turns), (3, 3));
+        assert!(applied.proofs.is_pure_hash());
+        assert!(host.lattice_exposure().is_empty());
+    }
+
+    /// The compressed `SLBZ` v2 form of a turn is refused by a host that takes hash-based proofs
+    /// only. A host that takes it as transport lists the turn as lattice-anchored until a
+    /// hash-based proof of the same statement replaces it.
+    #[test]
+    fn slbz_transport_turn_is_refused_under_pure_hash_policy_and_reanchored_by_a_hash_proof() {
+        let fx = make_dpwt_fixture(0x9A7C_4002);
+        let tier = SecurityTier::Everyday80;
+        let mut strict = genesis_host(&fx, SpineProofPolicy::PureHashOnly);
+        let mut relay = genesis_host(&fx, SpineProofPolicy::AllowLatticeTransport { tier });
+        let params = *strict.params();
+        let (anchor0, era0, fee0) =
+            (pinned(strict.state()).0, era_tag(strict.state()), strict.current_fee(EnvelopeBucket::Small));
+        let (nfs, cms) = (vec![fresh_nf(120), fresh_nf(121)], vec![fresh_nf(122), fresh_nf(123)]);
+        let target = [NATIVE_ASSET, 0, fee0];
+        let slbz = prove_permuted_conservation_k4_slbz_v2(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            target,
+            burning_legs(fee0),
+            tier,
+            [0x73; 32],
+        )
+        .unwrap();
+        let turn = TurnEnvelope {
+            nfs: nfs.clone(),
+            cms: cms.clone(),
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::PermutedConservationK4Slbz(Box::new(slbz)),
+        };
+        let block = CheckpointBlock {
+            turns: vec![turn.clone()],
+            nft_proof: strict.prepare_nft_witness(std::slice::from_ref(&turn)).unwrap(),
+            mortal_proofs: Vec::new(),
+            ephemeral_links: Vec::new(),
+            dpwt: mine_useful_dpwt(&fx, strict.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500),
+            now_ms: 2_000,
+        };
+
+        let snap = strict.state().clone();
+        assert_eq!(strict.apply_checkpoint_block(&block), Err(SpineError::LatticeProofRefused { turn_idx: 0 }));
+        assert_eq!(strict.state(), &snap);
+
+        let applied = relay.apply_checkpoint_block(&block).unwrap();
+        assert_eq!(applied.proofs.lattice_turns, vec![0]);
+        assert!(!applied.proofs.is_pure_hash());
+        assert_eq!(relay.lattice_exposure().keys().copied().collect::<Vec<_>>(), vec![(1, 0)]);
+
+        // The turn's author proves the same statement with hashes alone.
+        let member = PermutedBatchMember {
+            anchor_tct_root: anchor0,
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            nfs: &nfs,
+            cms: &cms,
+            expiry_era: None,
+            target,
+            unsorted_legs: burning_legs(fee0),
+        };
+        let other = PermutedBatchMember { cms: &nfs, ..member };
+        let wrong = prove_permuted_conservation_k4_batch(&[other], params.zk_profile, params.zk_pcs_mode, [0x74; 32]).unwrap();
+        assert!(matches!(relay.reanchor_pure_hash(&[(1, 0)], &wrong), Err(SpineError::PureHashBatchRejected(_))));
+        let hash = prove_permuted_conservation_k4_batch(&[member], params.zk_profile, params.zk_pcs_mode, [0x75; 32]).unwrap();
+        assert_eq!(
+            relay.reanchor_pure_hash(&[(1, 0), (1, 0)], &hash),
+            Err(SpineError::NotLatticeAnchored { height: 1, turn_idx: 0 })
+        );
+        assert_eq!(relay.lattice_exposure().len(), 1);
+        relay.reanchor_pure_hash(&[(1, 0)], &hash).unwrap();
+        assert!(relay.lattice_exposure().is_empty());
+        assert_eq!(
+            relay.reanchor_pure_hash(&[(1, 0)], &hash),
+            Err(SpineError::NotLatticeAnchored { height: 1, turn_idx: 0 })
+        );
     }
 
     #[test]
@@ -4462,7 +5161,9 @@ mod tests {
 
     #[test]
     fn layerless_spine_settles_dvch0001_payword_voucher_end_to_end() {
-        use crate::bushel_host::{TabPaywordParams, bushel_tab_chain_id};
+        use crate::bushel_host::{
+            PAYWORD_PAYOUT_LEDGER, TabPaywordParams, bushel_tab_chain_id, payword_payout_message,
+        };
         use dregg_tab::{CheckpointedTabPayer, TabTickVerifier};
 
         let fx = make_dpwt_fixture(0xDA7A_7AB1);
@@ -4472,7 +5173,7 @@ mod tests {
         // Pin a dregg-tab DVCH0001 24-round Keccak-256 PayWord hash chain onto Tab (TAB_BUSHEL, 1)!
         let payword_id = [0x42u8; 32];
         let allowance_id = [0x99u8; 32];
-        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_id = bushel_tab_chain_id(&TEST_CHAIN_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
         let max_ticks = 20u32;
         let fee_per_tick = 15u64;
         let (mut payer, pay_root) =
@@ -4498,7 +5199,7 @@ mod tests {
             }),
             tag: Vec::new(),
         };
-        pin_call.tag = keyring.tag(PAYER, &pin_call.message()).unwrap();
+        pin_call.tag = keyring.tag(PAYER, &bound(&pin_call.message())).unwrap();
         assert!(bushel_host.submit(&pin_call).unwrap().accepted().is_some());
 
         let mut workers = BondedWorkerSet::new(params.era_len, 100);
@@ -4534,9 +5235,15 @@ mod tests {
         let voucher_bytes = verifier.current_voucher().to_wire_bytes();
 
         // Preview BushelHost settlement to bind exact receipt nullifier & post-state commitment.
+        let worker_directs = |binding: Digest50| PaywordPayout {
+            binding,
+            worker_tag: keyring
+                .tag(PAYEE, &bound(&payword_payout_message(TAB_BUSHEL, 1, &voucher_bytes, &binding)))
+                .unwrap(),
+        };
         let mut preview = host.bushel_host().clone();
         let preview_sub = preview
-            .settle_payword_voucher(TAB_BUSHEL, 1, &voucher_bytes)
+            .settle_payword_voucher(TAB_BUSHEL, 1, &voucher_bytes, &worker_directs(PAYWORD_PAYOUT_LEDGER))
             .unwrap();
         let preview_acc = preview_sub.accepted().unwrap();
 
@@ -4581,11 +5288,30 @@ mod tests {
                 bushel_id: TAB_BUSHEL,
                 instance_id: 1,
                 voucher_bytes,
+                worker_tag: worker_directs(payword_turn_payout_binding(&nfs, &cms)).worker_tag,
                 conservation: cons,
             })),
         };
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500);
+
+        // A carrier that swaps the payout note for its own no longer holds the worker's tag: the
+        // voucher is not a bearer instrument for its payout.
+        let mut stolen_turn = turn.clone();
+        stolen_turn.cms[1] = digest50_tagged(b"note.cm", &[&rho_of(&nfs[0], 1), b"thief_payout"]);
+        let state_before_theft = host.state().clone();
+        assert!(matches!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![stolen_turn],
+                nft_proof: et_proof.clone(),
+                mortal_proofs: Vec::new(),
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt.clone(),
+                now_ms: 2_000,
+            }),
+            Err(_)
+        ));
+        assert_eq!(host.state(), &state_before_theft);
 
         // Tampered voucher byte MUST be rejected atomically!
         let mut bad_turn = turn.clone();
@@ -4660,6 +5386,8 @@ mod tests {
             .expect("matcher assembles the four-party ring");
         assert_eq!(turn.silhouette(), (EnvelopeBucket::Large, 8, 8, era0, Some(1)));
 
+        assert!(fee > 0);
+        assert_eq!((host.total_burned_spine_fees(), host.batch_co_receipt_burned_fees()), (0, 0));
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
         let app = host
@@ -4676,5 +5404,114 @@ mod tests {
         assert_eq!(app.mortal_nullifiers_inserted, 8);
         assert_eq!(app.commitments_appended, 8);
         assert!(host.bushel_host().verify_log());
+        // The batch burned the era-pinned fee on top of its balanced edges, and the ledger says so.
+        assert_eq!(host.total_burned_spine_fees(), u128::from(fee));
+        assert_eq!(host.batch_co_receipt_burned_fees(), u128::from(fee));
+    }
+
+    /// The host verifies every turn at its own profile. A `Standard128` host refuses a
+    /// conservation turn proved at `Everyday80`, and refuses a batch whose co-receipts name
+    /// `Everyday80`; neither changes its state.
+    #[test]
+    fn standard128_host_refuses_everyday80_turn_proofs() {
+        use crate::co_receipt::{assemble_batch_co_receipts, four_party_ring_edges};
+
+        let fx = make_dpwt_fixture(0xBA7C_0128);
+        let mut params = make_spine_params();
+        params.native_asset = 0xA55E_0001;
+        params.era_len = 1;
+        params.mortal_window_eras = 4;
+        params.mortal_bucket_stride = 1;
+        params.zk_profile = BinZkProfile::Standard128;
+        let weak = BinZkProfile::Everyday80;
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+        let snap = host.state().clone();
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+
+        // A sorted conservation turn, honest in everything but the profile it was proved at.
+        let fee = host.current_fee(EnvelopeBucket::Small);
+        let nfs = vec![fresh_nf(230), fresh_nf(231)];
+        let cms = vec![fresh_nf(232), fresh_nf(233)];
+        let legs = [
+            ConservationK4Leg { asset: params.native_asset, amount: 40 + fee, is_output: false, same_next: true },
+            ConservationK4Leg { asset: params.native_asset, amount: 40, is_output: true, same_next: false },
+            ConservationK4Leg { asset: 9, amount: 100, is_output: false, same_next: true },
+            ConservationK4Leg { asset: 9, amount: 100, is_output: true, same_next: false },
+        ];
+        let proof = prove_conservation_k4_proof(
+            anchor0,
+            era0,
+            EnvelopeBucket::Small,
+            &nfs,
+            &cms,
+            None,
+            params.native_asset,
+            fee,
+            legs,
+            weak,
+            params.zk_pcs_mode,
+            [0x28; 32],
+        )
+        .unwrap();
+        let turn = TurnEnvelope {
+            nfs,
+            cms,
+            era_idx: era0,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::ConservationK4(Box::new(proof)),
+        };
+        let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let refused = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![turn],
+            nft_proof,
+            mortal_proofs,
+            ephemeral_links: Vec::new(),
+            dpwt,
+            now_ms: 2_000,
+        });
+        assert!(matches!(refused, Err(SpineError::TurnProofRejected { turn_idx: 0, .. })), "{refused:?}");
+        assert_eq!(host.state(), &snap);
+
+        // A four-party batch whose co-receipts name `Everyday80` as the profile to verify them at.
+        let fee = host.current_fee(EnvelopeBucket::Large);
+        let (edges, clearing) = four_party_ring_edges(TAB_BUSHEL, Some(1), weak, params.zk_pcs_mode, |t| fresh_nf(190 + t));
+        let turn = assemble_batch_co_receipts(edges, clearing, anchor0, era0, params.native_asset, fee, [0x29; 32])
+            .expect("matcher assembles the four-party ring");
+        let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let refused = host.apply_checkpoint_block(&CheckpointBlock {
+            turns: vec![turn],
+            nft_proof,
+            mortal_proofs,
+            ephemeral_links: Vec::new(),
+            dpwt,
+            now_ms: 2_000,
+        });
+        assert_eq!(
+            refused.map(|_| ()),
+            Err(SpineError::ProofProfileMismatch {
+                turn_idx: 0,
+                expected: (BinZkProfile::Standard128, params.zk_pcs_mode),
+                got: (weak, params.zk_pcs_mode),
+            })
+        );
+        assert_eq!(host.state(), &snap);
     }
 }

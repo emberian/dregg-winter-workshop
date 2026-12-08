@@ -97,7 +97,7 @@ needed here, "a public column that agrees with the statement on the pinned bits 
 
 ### 1.4 `@witness` hints, `pub`/`sec` app-glue, and typed coprocessor FFI
 
-`lean/PanZk/Zkvm/AppGlue.lean`, `lean/PanZk/Zkvm/CodecGlue.lean`, `crates/panzk-zkvm/src/app_glue.rs`,
+`lean/PanZk/Zkvm/AppGlue.lean`, `lean/PanZk/Zkvm/CodecGlue.lean`, `crates/panzk-app-glue/src/lib.rs`,
 `crates/panzk-zkvm/examples/zk_jwt_or_cose_glue.rs`, `crates/panzk-zkvm/tests/app_glue.rs`. **New.**
 
 Pancake is the programmable application logic and glue around verified coprocessors and zero-copy
@@ -739,7 +739,7 @@ Measured dual-target verification on 32-core x86-64 Linux (`DSIG_THREADS=32`, `-
 | Payload (`k`) | Profile / Backend | Target B `zk_prove` / `zk_verify` | ZK proof size | Peak RSS |
 | --- | --- | --- | ---: | ---: |
 | 32 B (`k=4`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 1,179 ms / 716 ms | 1,048,690 B | — |
-| **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Everyday80`, default)** | **341.3 ms / 81.5 ms** | **130,282 B** (`127.2 KiB`) | **146 MiB** |
+| **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Everyday80`, opt-in)** | **341.3 ms / 81.5 ms** | **130,282 B** (`127.2 KiB`) | **146 MiB** |
 | **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Standard128`, `QROM-128`)** | **324.4 ms / 78.9 ms** | **214,964 B** (`209.9 KiB`) | **146 MiB** |
 | 64 B (`k=8`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 2,075 ms / 1,456 ms | 1,136,390 B | — |
 | 128 B (`k=16`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 2,349 ms / 1,737 ms | 1,145,200 B | — |
@@ -748,65 +748,68 @@ On valid messages both targets return `0` and agree on all 32 digest bytes while
 proof verifies; on tampered magic or tampered payload both targets compute the identical nonzero
 64-bit mismatch mask and Target B refuses proving with `SliceError::WitnessMismatch`.
 
-### 6.3 Post-quantum `zkTLS` 1.3 oracle price receipt prover (`crates/panzk-zktls`)
+### 6.3 Post-quantum `zkTLS` 1.3 oracle receipts (`crates/panzk-zktls`)
 
-`crates/panzk-zktls/src/lib.rs` (`1,757 LOC`), `crates/panzk-zktls/tests/zktls.rs`,
-`crates/panzk-zktls/examples/zktls_oracle_bench.rs`. **New.**
+`crates/panzk-zktls/src/{lib,aead,http,provenance}.rs`, `crates/panzk-zktls/tests/zktls.rs`,
+`crates/panzk-zktls/examples/zktls_oracle_bench.rs`, `crates/panzk-zkvm/src/zktls_oracle.rs`,
+`lean/PanZk/Bushel/ZkTlsProvenance.lean`.
 
-Demonstrates a full real-world application on top of `panzk-xorand` (`ChaCha20-Poly1305` RFC 8439
-+ `BLAKE3`, with Round-0 length-framed statement absorption) and `panzk-zkvm::app_glue`
-(`GlueBuilder` zero-copy HTTP/1.1 & JSON parsing): proving that a TLS 1.3 `ChaCha20-Poly1305`
-session under committed session keys (`session_commitment = BLAKE3(K_server || K_client || req_tag || blind)`
-for bidirectional sessions, or `BLAKE3(K_server || blind)` for single-record receipts) queried a
-pinned `endpoint_prefix` (keeping `Authorization: Bearer`, `Cookie`, and `X-Api-Key` headers
-hidden) and received an authentic HTTP `200 OK` JSON response encoding `(mint, price_e6, timestamp)`
-at `PRICE_SCALE = 1_000_000`.
+One prover, the word spine: `WordAndZkCo` 64-bit word ChaCha20, `IntMulZkCo` `GF(2^320)^*`
+`IntMul130` Poly1305 and `WiringZk` in one committed table (`979` word rows + `13` `IntMul130`s
+for a `176 B` TLS 1.3 record, inside a `2^18`-bit table), at `BinZkProfile::Standard128` or the
+opt-in `Everyday80`. The five word gadgets are emitted by `PanZk.ZkTls.ChaChaPolyEmit` and pinned
+by SHA-256. The earlier bit-level `XorAndZkCo` engine, its `GlueBuilder` HTTP/JSON circuit and
+the `panzk-voleith` engine are removed from this crate.
 
-* **Security invariants enforced in circuit:** RFC 8446 §5.2 5-byte AAD and trailing `0x17`
-  `ApplicationData` content-type byte, `\r\n\r\n` header-boundary separation against HTTP header
-  smuggling, unaligned sub-word barrel shifting, bijective 64-hex `mint` decoding, and canonical
-  delimiter-bounded decimal parsing for `price_e6` and `timestamp`.
-* **Three zero-knowledge proving engines (`dsig-v2 @ ba20799`):**
-  1. Unified `GF(2^64)` `ZkSpine` (`XorAndZkCo` + `WiringZk`, `PZKTLS01` receipts) shipping
-     `BinZkProfile::Everyday80` (default) and `BinZkProfile::Standard128` (`QROM-128`, strictly at
-     UDR `rho = 1/8`).
-  2. `Word-Spine` (`dsig_spine::word_ops::WordAndZkCo` 64-bit word ChaCha20 + `dsig_spine::intmul::IntMulZkCo`
-     `GF(2^320)^*` `IntMul130` Poly1305 + `WiringZk`): reduces each 16-byte Poly1305 block from
-     `28,788` bit-AND rows to `1` `IntMul130` slot (`979` word rows + `13` `IntMul130`s for a
-     `176 B` TLS 1.3 record, fitting inside a `2^18`-bit table).
-  3. `panzk-voleith` Quicksilver (`Params::everyday_80()` at `tau = 16`, `Params::qrom_s()` reverted
-     to `tau = 22` with `61,440` GGM leaves, and `Params::faest_128s()`).
-* **Tests (`crates/panzk-zktls/tests/zktls.rs`, 8/8 passing):** full roundtrip with unaligned HTTP
-  headers, algebraic hiding distinguisher check (`0` hits on both `ZkSpine` and `panzk-voleith` vs
-  `NoQsMask` positive control `1`), `Everyday80`/`Standard128` wire codec & profile-downgrade
-  rejection, `Word-Spine` TLS 1.3 `176 B` record roundtrip & falsifiers, plus adversarial falsifiers
-  `rejects_tampered_price_field`, `rejects_forged_poly1305_tag`, `rejects_leaked_auth_header`, and
-  `rejects_wrong_tls13_inner_content_type`.
+A proof about a record says only that some key opens the ciphertext to the plaintext, and the
+client holds the record keys. An oracle receipt (`provenance::NotarizedOracleReceipt`) adds what
+makes the record the server's and the response unambiguous:
 
-Measured on 32-core Linux AMD EPYC-Milan (`DSIG_THREADS=32`, `--release`, `target-cpu=native`,
-`DSIG_THREADS=32 target/release/examples/zktls_oracle_bench`):
+* **Proxy provenance.** A co-signing proxy that relays the connection and holds no session key
+  signs `"PZKTLS/PROXY/v1" || len16(sni) || sni || timestamp_unix_s || record_seq || H(nonce, aad,
+  ciphertext, tag)` with `ML-DSA-44` (`H` is 50-byte `TurboSHAKE256`). The proxy's key hash, the
+  server name, the timestamp, the sequence number and the digest of the signed message are part of
+  the proof's Fiat-Shamir statement. The verifier checks the signature and a policy: the pinned
+  key hash, the pinned server name, a timestamp inside `[min_timestamp, max_timestamp]`.
+* **HTTP/1.1 framing.** The header window (status line through `\r\n\r\n`) is revealed and
+  checked by the verifier: exactly `HTTP/1.1 200 OK`, token header names with no folding or bare
+  line ends, no `Transfer-Encoding` in any letter case, exactly one canonical `Content-Length`
+  equal to the bytes between the window and the record's last byte, and that last byte pinned to
+  the `ApplicationData` content type `0x17` (no handshake or alert record, no padding).
+* **The attested slice** is pinned at an offset into the body. The key and the rest of the body
+  stay hidden; the response headers do not.
 
-| `panzk-zktls` profile & engine | Rows / Constraints | Warm prove | Warm verify | Proof size | Hiding hits |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Single-record `176 B` · `ZkSpine` `Everyday80` (default) | 485,469 XOR-AND rows | **564.6 ms** | **120.8 ms** | **142,134 B** (`138.8 KiB`) | 0 |
-| Single-record `176 B` · `ZkSpine` `Standard128` (`QROM-128`) | 485,469 XOR-AND rows | **560.1 ms** | **121.2 ms** | **205,746 B** (`200.9 KiB`) | 0 |
-| Single-record `176 B` · `Word-Spine` `Everyday80` (default) | 979 word rows + 13 `IntMul130` | **304.1 ms** | **101.7 ms** | **142,683 B** (`139.3 KiB`) | 0 |
-| Single-record `176 B` · `Word-Spine` `Standard128` (`QROM-128`) | 979 word rows + 13 `IntMul130` | **306.6 ms** | **118.1 ms** | **192,525 B** (`188.0 KiB`) | 0 |
-| Single-record `176 B` · `voleith everyday-80` (`tau=16`) | 484,509 XOR-AND rows | 262.9 ms | 243.4 ms | 990,396 B | 0 |
-| Single-record `176 B` · `voleith qrom-s` (`tau=22`, `QROM-128`) | 484,509 XOR-AND rows | **310.4 ms** | **296.5 ms** | 1,363,576 B | 0 |
-| Single-record `176 B` · `voleith faest-128s` (`tau=11`) | 484,509 XOR-AND rows | 255.0 ms | 247.7 ms | 678,922 B | 0 |
-| Bidirectional `128 B` + `192 B` · `ZkSpine` `Everyday80` (default) | 853,545 XOR-AND rows | **869.6 ms** | **206.1 ms** | **189,994 B** (`185.5 KiB`) | 0 |
-| Bidirectional `128 B` + `192 B` · `ZkSpine` `Standard128` (`QROM-128`) | 853,545 XOR-AND rows | **874.5 ms** | **201.4 ms** | **261,838 B** (`255.7 KiB`) | 0 |
-| Bidirectional resp `192 B` · `Word-Spine` `Everyday80` / `Standard128` | 1,005 word rows + 14 `IntMul130` | **308.1 / 309.6 ms** | **117.2 / 131.7 ms** | **142,939 / 193,275 B** | 0 |
-| Bidirectional `128 B` + `192 B` · `voleith qrom-s` (`tau=22`, `QROM-128`) | 852,553 XOR-AND rows | **498.5 ms** | **498.4 ms** | 2,390,511 B | 0 |
-| Bidirectional `128 B` + `192 B` · `voleith faest-128s` (`tau=11`) | 852,553 XOR-AND rows | 417.8 ms | 435.1 ms | 1,192,377 B | 0 |
+`panzk-zkvm`'s `ZkTlsOracleCaveat` carries the policy and the slice as the registered terms of a
+`BushelHost` third-party caveat; a discharge counts only with a transcript that passes
+`verify_notarized_oracle_response`. `ZkTlsProvenance.lean` states the result over abstract
+primitives: an accepted discharge implies the pinned proxy signed this record's commitment in
+the window and a key opens the record to a framed response carrying the slice
+(`discharge_sound`), and, if the proxy signs only what it relayed, that the slice is in the
+plaintext the server sent (`discharge_provenance`), each up to named forgery and collision
+events.
 
-*(Compared with `0e813d5`: `ZkSpine` single-record drops from `1,119,778 B` to `142,134 B` (`Everyday80`) / `205,746 B` (`Standard128`); bidirectional drops from `1,203,594 B` to `189,994 B` / `261,838 B`; `voleith qrom-s` drops from `4,322–7,038 ms` to `310–499 ms` via `tau = 22`.)*
+* **Tests:** record round trips, wire codec, falsifiers and the pinned gadgets
+  (`tests/zktls.rs`); the RFC 8439 §2.8.2 vector (`aead.rs`); framing refusals (`http.rs`);
+  refuters for a record fabricated under a self-chosen key, a transplanted attestation, a stale
+  timestamp, a chunked or mis-sized response and a handshake record (`provenance.rs`,
+  `zktls_oracle.rs`), and the end-to-end discharge on `BushelHost` at `Standard128`
+  (`bushel_host.rs`).
 
-**Scope note:** While `panzk-zkvm` emits general `.sexp` `ProgramBundle` /
-`WiringSpec` artifacts directly from Lean with mechanized soundness (§6.4), the standalone
-`panzk-zktls` HTTP/JSON circuit construction and `spine_wiring_for` remain authored and
-tested in Rust.
+Measured on 32-core Linux AMD EPYC-Milan (`DSIG_THREADS=32`, `--release`, `target-cpu=native`)
+for the record proof alone; the notarized receipt adds three public slices and one `ML-DSA-44`
+verification and has not been measured separately (`zktls_oracle_bench` prints it):
+
+| `panzk-zktls` record proof | Rows / Constraints | Warm prove | Warm verify | Proof size |
+| --- | ---: | ---: | ---: | ---: |
+| `176 B` · `Everyday80` (opt-in) | 979 word rows + 13 `IntMul130` | **304.1 ms** | **101.7 ms** | **142,683 B** (`139.3 KiB`) |
+| `176 B` · `Standard128` (`QROM-128`) | 979 word rows + 13 `IntMul130` | **306.6 ms** | **118.1 ms** | **192,525 B** (`188.0 KiB`) |
+| `192 B` · `Everyday80` / `Standard128` | 1,005 word rows + 14 `IntMul130` | **308.1 / 309.6 ms** | **117.2 / 131.7 ms** | **142,939 / 193,275 B** |
+
+**Scope note:** the gadgets are Lean-emitted, but the wiring that composes them (public nonce,
+ciphertext, tag and revealed slices; the one-time key into Poly1305) and the framing check are
+authored and tested in Rust. The request record is outside the statement, so the receipt does
+not say which request the response answers. One proxy key is trusted; a threshold of proxies is
+not built.
 
 ### 6.4 General Lean-emitted `ProgramBundle` / `WiringSpec` & Dual-Target Execution
 
@@ -949,8 +952,8 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved |
 | 11x | (XOR-AND backend) `shaCircuit` satisfied ⟹ its outputs are `sha256Compress` of its inputs | `PanZk.Zkvm.Sha256XorAnd.sha256_xorand_sound` | proved; no link 16 on this backend |
 | 9x | (XOR-AND backend) the lowered gate table satisfied ⟹ the gate table's rows and copies hold | `PanZk.Zkvm.GatesXorAnd.lowerSat`, `binary_compile_sound_xorand` | proved |
-| 16x | (XOR-AND backend + `panzk-zktls`) the rows hold ⟸ `XorAndCo`/`XorAndZkCo`'s claim (with Round-0 statement absorption) | `crates/panzk-xorand/src/{lib,blake3,chacha20}.rs`, `crates/panzk-zktls/src/lib.rs` | tested with falsifiers and hiding checks; open in Lean |
-| 12 | the wiring's byte order, padding, and application wiring (`WiringSpec` / legacy `System::wiring` / `spine_wiring_for`) | `lean/PanZk/Zkvm/ProgramBundle.lean` (`wiringSpec_sound`, `wiringSpec_xorand_sound`, `aligned_bits_eq_cellAddr`), `crates/panzk-zkvm/src/bundle.rs`, `crates/panzk-zktls/src/lib.rs` | **proved** in Lean and emitted directly by `panzk-zkvm-emit` for general `.sexp` `ZkvmProgram`s (`slice_k4`, `kv_commit_blake3`, `merkle_update_sha256`); standalone `panzk-zktls` (`spine_wiring_for`) and legacy `System::wiring` remain tested with falsifiers |
+| 16x | (XOR-AND backend) the rows hold ⟸ `XorAndCo`/`XorAndZkCo`'s claim (with Round-0 statement absorption) | `crates/panzk-xorand/src/{lib,blake3,chacha20}.rs` | tested with falsifiers and hiding checks; open in Lean |
+| 12 | the wiring's byte order, padding, and application wiring (`WiringSpec` / legacy `System::wiring` / the `panzk-zktls` word-spine wiring) | `lean/PanZk/Zkvm/ProgramBundle.lean` (`wiringSpec_sound`, `wiringSpec_xorand_sound`, `aligned_bits_eq_cellAddr`), `crates/panzk-zkvm/src/bundle.rs`, `crates/panzk-zktls/src/lib.rs` | **proved** in Lean and emitted directly by `panzk-zkvm-emit` for general `.sexp` `ZkvmProgram`s (`slice_k4`, `kv_commit_blake3`, `merkle_update_sha256`); standalone `panzk-zktls` (`spine_wiring_for`) and legacy `System::wiring` remain tested with falsifiers |
 | 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved; its sumcheck composition as in `notes/twist.md` |
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
 | 15 | deferred public columns | `prove_deferring` | tested |

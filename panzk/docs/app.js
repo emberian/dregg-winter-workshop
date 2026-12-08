@@ -155,9 +155,9 @@
     },
     desc: {
       title: "Stage 03 · Verified AngelicCert & PQ zkTLS 1.3 (panzk-zktls)",
-      body: "AngelicCert.lean + crates/panzk-zkvm/src/angelic_cert.rs ship Lean-verified U256AddGlue, U256ModWitnessGlue, overflow-guarded FarkasCertGlue (y_i < 2^16), and branchless MerkleVerifyGlue (@blake3/@sha256). On the same AppGlue + XOR-AND stack, crates/panzk-zktls (1,757 LOC) proves TLS 1.3 ChaCha20-Poly1305 HTTP/JSON oracle price quotes on 128-bit QROM ZkSpine (717 ms warm prove, 129 ms verify) and panzk-voleith.",
-      badges: ["AngelicCert.lean", "angelic_cert.rs", "panzk-zktls (1,757 LOC)", "0 hiding hits"],
-      note: "Guarantee: Falsifiers check wraparound forgery, forged Poly1305 tags, leaked Authorization headers, tampered prices, and wrong TLS 1.3 0x17 content type.",
+      body: "AngelicCert.lean + crates/panzk-zkvm/src/angelic_cert.rs ship Lean-verified U256AddGlue, U256ModWitnessGlue, overflow-guarded FarkasCertGlue (y_i < 2^16), and branchless MerkleVerifyGlue (@blake3/@sha256). crates/panzk-zktls proves TLS 1.3 ChaCha20-Poly1305 records on Lean-emitted word gadgets (307 ms warm prove, 118 ms verify at 128-bit QROM); an oracle receipt binds a co-signing proxy's ML-DSA-44 attestation and a public, framing-checked HTTP header window.",
+      badges: ["AngelicCert.lean", "angelic_cert.rs", "panzk-zktls", "ZkTlsProvenance.lean"],
+      note: "Guarantee: Falsifiers check wraparound forgery, forged Poly1305 tags, records fabricated under a self-chosen key, transplanted or stale proxy attestations, Transfer-Encoding and Content-Length smuggling, and wrong TLS 1.3 0x17 content type.",
     },
     hybrid: {
       title: "Stage 04 · Sub-500 KB Passkey (VOLE + WHIR-R0 + Ring71 Tail)",

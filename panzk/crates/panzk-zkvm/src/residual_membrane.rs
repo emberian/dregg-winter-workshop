@@ -25,7 +25,7 @@
 //!    delegates proving/verification to `dsig_slab::slab_circuit`.
 
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, RC, round as keccak_round, turboshake256};
+use dsig_field::keccak::{DIGEST_BYTES, Digest as Digest50, RC, digest50_to_words, round as keccak_round, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
@@ -33,6 +33,8 @@ use dsig_slab::slab_circuit::{
 use dsig_slab::zk::ZkPcsMode;
 
 const PROTOCOL_MEMBRANE: &[u8] = b"panzk-zkvm/residual-membrane/v2";
+
+use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 
 /// Canonical ASCII domain tag for `C_membrane = TurboShake12("MEMBRANE_V1" || hidden || salt)`.
 pub const MEMBRANE_TAG: &[u8; 11] = b"MEMBRANE_V1";
@@ -534,15 +536,6 @@ pub fn commit_membrane_state(hidden_owner_state: &[u64], membrane_salt: &[u64; 4
     out
 }
 
-fn digest50_to_words(d: &Digest50) -> [u64; 7] {
-    let mut w = [0u64; 7];
-    for (k, slot) in w.iter_mut().take(6).enumerate() {
-        *slot = u64::from_le_bytes(d[8 * k..8 * k + 8].try_into().unwrap());
-    }
-    w[6] = u16::from_le_bytes([d[48], d[49]]) as u64;
-    w
-}
-
 /// Errors produced during membrane capture, proving, or verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembraneError {
@@ -814,6 +807,114 @@ fn pack_expr_witness(
     }
 }
 
+const MAX_WIRE_EXPR_DEPTH: usize = 64;
+const MAX_WIRE_EXPRS: usize = 4096;
+const MAX_WIRE_TABLES: usize = 4096;
+
+fn put_membrane_expr(out: &mut WireWriter, expr: &MembraneExpr) {
+    match expr {
+        MembraneExpr::PubStatic(i) => {
+            out.u8(0);
+            out.usize(*i);
+        }
+        MembraneExpr::HiddenState(i) => {
+            out.u8(1);
+            out.usize(*i);
+        }
+        MembraneExpr::Hole(i) => {
+            out.u8(2);
+            out.usize(*i);
+        }
+        MembraneExpr::Const64(v) => {
+            out.u8(3);
+            out.u64(*v);
+        }
+        MembraneExpr::BinOp(op, a, b) => {
+            out.u8(4);
+            out.u8(match op {
+                WordLcnfBinOp::Add64 => 0,
+                WordLcnfBinOp::Sub64 => 1,
+                WordLcnfBinOp::Mul64 => 2,
+                WordLcnfBinOp::And64 => 3,
+                WordLcnfBinOp::Or64 => 4,
+                WordLcnfBinOp::Xor64 => 5,
+                WordLcnfBinOp::Ltu64 => 6,
+                WordLcnfBinOp::Eq64 => 7,
+            });
+            put_membrane_expr(out, a);
+            put_membrane_expr(out, b);
+        }
+        MembraneExpr::ShiftOp(op, a, amt) => {
+            out.u8(5);
+            out.u8(match op {
+                WordLcnfShiftOp::Shl64 => 0,
+                WordLcnfShiftOp::Lsr64 => 1,
+            });
+            put_membrane_expr(out, a);
+            out.usize(*amt);
+        }
+        MembraneExpr::Gamma { cond, when_true, when_false } => {
+            out.u8(6);
+            put_membrane_expr(out, cond);
+            put_membrane_expr(out, when_true);
+            put_membrane_expr(out, when_false);
+        }
+        MembraneExpr::LutLookup { table_id, idx } => {
+            out.u8(7);
+            out.usize(*table_id);
+            put_membrane_expr(out, idx);
+        }
+    }
+}
+
+fn get_membrane_expr(r: &mut WireReader<'_>, depth: usize) -> Result<MembraneExpr, WireError> {
+    if depth > MAX_WIRE_EXPR_DEPTH {
+        return Err(WireError::Limit("membrane expression depth"));
+    }
+    Ok(match r.u8()? {
+        0 => MembraneExpr::PubStatic(r.usize()?),
+        1 => MembraneExpr::HiddenState(r.usize()?),
+        2 => MembraneExpr::Hole(r.usize()?),
+        3 => MembraneExpr::Const64(r.u64()?),
+        4 => {
+            let op = match r.u8()? {
+                0 => WordLcnfBinOp::Add64,
+                1 => WordLcnfBinOp::Sub64,
+                2 => WordLcnfBinOp::Mul64,
+                3 => WordLcnfBinOp::And64,
+                4 => WordLcnfBinOp::Or64,
+                5 => WordLcnfBinOp::Xor64,
+                6 => WordLcnfBinOp::Ltu64,
+                7 => WordLcnfBinOp::Eq64,
+                _ => return Err(WireError::Invalid("membrane binary operator")),
+            };
+            MembraneExpr::BinOp(
+                op,
+                Box::new(get_membrane_expr(r, depth + 1)?),
+                Box::new(get_membrane_expr(r, depth + 1)?),
+            )
+        }
+        5 => {
+            let op = match r.u8()? {
+                0 => WordLcnfShiftOp::Shl64,
+                1 => WordLcnfShiftOp::Lsr64,
+                _ => return Err(WireError::Invalid("membrane shift operator")),
+            };
+            MembraneExpr::ShiftOp(op, Box::new(get_membrane_expr(r, depth + 1)?), r.usize()?)
+        }
+        6 => MembraneExpr::Gamma {
+            cond: Box::new(get_membrane_expr(r, depth + 1)?),
+            when_true: Box::new(get_membrane_expr(r, depth + 1)?),
+            when_false: Box::new(get_membrane_expr(r, depth + 1)?),
+        },
+        7 => MembraneExpr::LutLookup {
+            table_id: r.usize()?,
+            idx: Box::new(get_membrane_expr(r, depth + 1)?),
+        },
+        _ => return Err(WireError::Invalid("membrane expression tag")),
+    })
+}
+
 /// Public verifying key (`vk_residual`) of a captured `1st Futamura` residual `Bushel` membrane.
 ///
 /// Backed directly by the Lean-emitted `SLBC` v1 bytes (`Dsig.Compiler.FutamuraSlabEmit`),
@@ -839,6 +940,72 @@ impl ResidualCircuitVk {
     /// Canonical Lean-emitted `SLBC` v1 bytes of the residual circuit (independent of hidden state).
     pub fn to_bytes(&self) -> Vec<u8> {
         self.slbc_bytes.clone()
+    }
+
+    /// Canonical bounded `RSV1` encoding. Derived circuit, digest, table and cost fields are
+    /// recomputed on decoding rather than trusted from the wire.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"RSV1");
+        out.usize(self.num_hidden_state);
+        out.usize(self.num_holes);
+        out.u32(u32::try_from(self.residual_outputs.len()).expect("residual output count fits u32"));
+        for expr in &self.residual_outputs {
+            put_membrane_expr(&mut out, expr);
+        }
+        out.u32(u32::try_from(self.tables.len()).expect("residual table count fits u32"));
+        for table in &self.tables {
+            out.u32(u32::try_from(table.len()).expect("residual table length fits u32"));
+            out.words(table);
+        }
+        out.blob(&self.slbc_bytes);
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"RSV1" {
+            return Err(WireError::Invalid("residual verification-key magic"));
+        }
+        let num_hidden_state = r.usize()?;
+        let num_holes = r.usize()?;
+        let n_outputs = r.count(1, MAX_WIRE_EXPRS)?;
+        let mut residual_outputs = Vec::with_capacity(n_outputs);
+        for _ in 0..n_outputs {
+            residual_outputs.push(get_membrane_expr(&mut r, 0)?);
+        }
+        let n_tables = r.count(4, MAX_WIRE_TABLES)?;
+        let mut tables = Vec::with_capacity(n_tables);
+        for _ in 0..n_tables {
+            let n = r.count(8, MAX_WIRE_BYTES / 8)?;
+            tables.push(r.words(n)?);
+        }
+        let slbc_bytes = r.blob(MAX_WIRE_BYTES)?.to_vec();
+        r.end()?;
+        let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc_bytes).map_err(WireError::nested)?;
+        let vk_digest = *circuit.digest50();
+        let gate_count = residual_outputs.iter().map(MembraneExpr::gate_count).sum();
+        let lut_count = residual_outputs.iter().map(MembraneExpr::lut_count).sum();
+        let (table_offsets, table_lengths, flat_tables, lut_log_k) = flatten_tables(&tables);
+        let vk = Self {
+            num_hidden_state,
+            num_holes,
+            residual_outputs,
+            tables,
+            flat_tables,
+            lut_log_k,
+            gate_count,
+            lut_count,
+            table_offsets,
+            table_lengths,
+            slbc_bytes,
+            circuit,
+            vk_digest,
+        };
+        if vk.to_wire_bytes() != bytes {
+            return Err(WireError::Invalid("non-canonical residual verification key"));
+        }
+        Ok(vk)
     }
 
     /// Borrow the underlying decoded Lean-emitted `SLBC` v1 circuit.
@@ -1161,6 +1328,12 @@ mod tests {
         assert_eq!(cap_zero.vk_residual.to_bytes(), cap_aliased.vk_residual.to_bytes());
         assert_eq!(cap_zero.vk_residual.gate_count, cap_rich.vk_residual.gate_count);
         assert_eq!(cap_zero.vk_residual.lut_count, cap_rich.vk_residual.lut_count);
+        let vk_wire = cap_rich.vk_residual.to_wire_bytes();
+        assert_eq!(ResidualCircuitVk::from_wire_bytes(&vk_wire).unwrap(), cap_rich.vk_residual);
+        let mut trailing = vk_wire.clone();
+        trailing.push(0);
+        assert!(ResidualCircuitVk::from_wire_bytes(&trailing).is_err());
+        assert!(ResidualCircuitVk::from_wire_bytes(&vk_wire[..vk_wire.len() - 1]).is_err());
 
         // Salted commitments MUST be distinct!
         assert_ne!(cap_zero.c_membrane, cap_rich.c_membrane);

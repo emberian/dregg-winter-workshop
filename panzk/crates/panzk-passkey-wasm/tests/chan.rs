@@ -104,6 +104,7 @@ fn drgtab01_payword_ticks_verify_against_dregg_tab_and_reject_tampering() {
     bad_preimage[90] ^= 1;
     assert!(verify_tab_voucher(&chain_id, &pay_root, max_ticks, &bad_preimage).is_err());
 
+    // `DRGCHN01` is the magic of another protocol (the Solana inference channel), not of a tick.
     let mut wrong_magic = wire;
     wrong_magic[..8].copy_from_slice(b"DRGCHN01");
     assert!(verify_tab_voucher(&chain_id, &pay_root, max_ticks, &wrong_magic).is_err());

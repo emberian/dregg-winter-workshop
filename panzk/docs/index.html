@@ -47,9 +47,9 @@
         <div class="stat-sub">168 PanZk modules · 509 jobs · 0 sorry</div>
       </div>
       <div class="stat">
-        <div class="stat-val">717 ms</div>
+        <div class="stat-val">307 ms</div>
         <div class="stat-lbl">PQ zkTLS 1.3 warm prove</div>
-        <div class="stat-sub">129 ms verify · 128b QROM ZkSpine · 0 hits</div>
+        <div class="stat-sub">118 ms verify · 128b QROM word spine · 192.5 KB</div>
       </div>
     </div>
 
@@ -84,9 +84,9 @@
     </article>
     <article class="card">
       <div class="eyebrow">04 · Post-Quantum zkTLS 1.3 Oracle Receipts</div>
-      <h2>Authenticate HTTPS JSON quotes without leaking tokens.</h2>
+      <h2>Authenticate HTTPS JSON quotes a proxy saw on the wire.</h2>
       <p>
-        <code>crates/panzk-zktls</code> (<code>1,757 LOC</code>) composes RFC 8439 <code>ChaCha20-Poly1305</code>, <code>BLAKE3</code>, and zero-copy Pancake HTTP/JSON parsing (unaligned barrel shifts, <code>\r\n\r\n</code> header-smuggling barrier, RFC 8446 <code>0x17</code>) on 128-bit QROM <code>ZkSpine</code> (<code>717 ms</code> warm prove, <code>129 ms</code> verify) and <code>panzk-voleith</code> while hiding <code>Authorization</code>/<code>Cookie</code>/<code>X-Api-Key</code> headers.
+        <code>crates/panzk-zktls</code> proves RFC 8439 <code>ChaCha20-Poly1305</code> TLS 1.3 records on Lean-emitted 64-bit word gadgets (<code>306.6 ms</code> warm prove, <code>118.1 ms</code> verify, <code>192.5 KB</code> at 128-bit QROM). An oracle receipt binds the proof to a co-signing proxy's <code>ML-DSA-44</code> attestation of the server name, a timestamp and the record's digest, and reveals the response's header window so the verifier enforces strict HTTP/1.1 framing (one <code>\r\n\r\n</code> boundary, no <code>Transfer-Encoding</code>, exact <code>Content-Length</code>, RFC 8446 <code>0x17</code>). The session key and the body outside the attested slice stay hidden.
       </p>
     </article>
   </section>
@@ -366,21 +366,12 @@
             <td><code>3,456.7 MiB</code></td>
           </tr>
           <tr>
-            <td><code>panzk-zktls</code> Single-Record (<code>176 B</code>)</td>
-            <td><code>ZkSpine</code> (128b QROM)</td>
-            <td><code>855.9 ms</code></td>
-            <td><code>717.3 ms</code></td>
-            <td><code>129.3 ms</code></td>
-            <td><code>1,119.8 KB</code></td>
+            <td><code>panzk-zktls</code> record proof (<code>176 B</code>)</td>
+            <td>Word spine (128b QROM)</td>
             <td>—</td>
-          </tr>
-          <tr>
-            <td><code>panzk-zktls</code> Bidirectional (<code>128 + 192 B</code>)</td>
-            <td><code>ZkSpine</code> (128b QROM)</td>
-            <td><code>1,430.2 ms</code></td>
-            <td><code>1,086.1 ms</code></td>
-            <td><code>193.8 ms</code></td>
-            <td><code>1,203.6 KB</code></td>
+            <td><code>306.6 ms</code></td>
+            <td><code>118.1 ms</code></td>
+            <td><code>192.5 KB</code></td>
             <td>—</td>
           </tr>
           <tr>
@@ -452,7 +443,7 @@
         <h3>Open &amp; Explicitly Disclosed</h3>
         <ul class="plain-list">
           <li><strong>Concrete <code>min</code>/<code>bool</code> article instantiation:</strong> <code>CompilerBridge</code> is non-vacuous via <code>StdBase</code>, but automatically extracting <code>PanSemRep</code> directly from the concrete linked <code>min</code>/<code>bool</code>/<code>panSem</code> OpenTheory article closure remains open (checked against HOL4 vectors today).</li>
-          <li><strong>General <code>.sexp</code> <code>System::wiring</code> emission:</strong> <code>panzk-zkvm</code>'s <code>System::wiring</code> and <code>panzk-zktls</code>'s <code>spine_wiring_for</code> are authored and falsifier-tested in Rust rather than emitted with a Lean proof for arbitrary <code>.sexp</code> programs.</li>
+          <li><strong>General <code>.sexp</code> <code>System::wiring</code> emission:</strong> <code>panzk-zkvm</code>'s <code>System::wiring</code> and <code>panzk-zktls</code>'s word-spine wiring and HTTP framing check are authored and falsifier-tested in Rust rather than emitted with a Lean proof for arbitrary <code>.sexp</code> programs.</li>
           <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 0e813d5</code>, <code>509/509</code> <code>lake build</code> green).</li>
           <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 &le; prefix_len &lt; cdj_len &le; 512</code> (real macOS, iOS and Android assertions run 260–450 bytes), no extensions or cross-origin assertions.</li>
         </ul>

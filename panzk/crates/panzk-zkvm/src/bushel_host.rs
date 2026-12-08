@@ -63,9 +63,10 @@
 //! How a target learns that a source is final is the oracle's business; the one here reads the
 //! source host.
 //!
-//! What this file does not do. Tags are checked through [`CallAuthenticator`]; the one
-//! implementation here, [`MacKeyring`], is a keyed hash whose keys the host holds, so its tags
-//! convince this host and nobody else, and it accepts no folded proof. The floor
+//! What this file does not do. Tags are checked through [`CallAuthenticator`]. The
+//! [`MacKeyring`] here is a symmetric test authenticator whose keys the host holds;
+//! [`crate::spined::Mldsa44Keyring`] instead verifies public signatures without holding user
+//! secrets. The floor
 //! check of an upgrade is a [`FloorChecker`] the embedder supplies: it answers for the new code
 //! refining the floor, for the new code leaving no live instance without a way on, and for a
 //! new layout reading every commitment the old one reads. Only the tab escrow has a
@@ -80,7 +81,7 @@ use crate::bundle::{
     verify_word_bundle_zk_with_context,
 };
 use crate::residual_membrane::{MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill};
-use dsig_field::keccak::turboshake256;
+use dsig_field::keccak::{digest50_framed, turboshake256};
 use dsig_realcrypto::sha256::sha256;
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
@@ -93,6 +94,19 @@ pub use dregg_tab::{
     AllowanceId as PaywordAllowanceId, DEFAULT_MAX_STEP_TICKS as PAYWORD_DEFAULT_MAX_STEP_TICKS,
     Digest32 as PaywordDigest32, MAX_ALLOWANCE_TICKS as PAYWORD_MAX_ALLOWANCE_TICKS,
     TAB_VOUCHER_WIRE_BYTES, TAB_VOUCHER_WIRE_MAGIC, TabId as PaywordTabId, TabTickVoucher,
+};
+
+mod agent;
+mod op_bond;
+mod pay_vault;
+pub use agent::{agent_open_message, tool_call_tree_message};
+pub use op_bond::{
+    BOND_SLASH_BPS, BOND_UNBOND_ERAS, BondLedger, BondOp, BondOutcome, BondRefusal, OperatorBond, ScanSlashClaim,
+    ScanSlashed, ServedModel, SignedBondOp,
+};
+pub use pay_vault::{
+    AccountId, SignedVaultOp, VAULT_CLOSE_GRACE_ERAS, VaultLedger, VaultOp, VaultOutcome, VaultRefusal,
+    principal_account,
 };
 
 pub type PrincipalId = u64;
@@ -114,16 +128,7 @@ const HASH_DOMAIN: u8 = 0x1F;
 
 /// `TurboSHAKE256` over a label and length-prefixed parts, 50 bytes.
 pub(crate) fn digest50(label: &[u8], parts: &[&[u8]]) -> Digest50 {
-    let mut data = Vec::with_capacity(16 + label.len() + parts.iter().map(|p| p.len() + 8).sum::<usize>());
-    data.extend_from_slice(&(label.len() as u64).to_le_bytes());
-    data.extend_from_slice(label);
-    for p in parts {
-        data.extend_from_slice(&(p.len() as u64).to_le_bytes());
-        data.extend_from_slice(p);
-    }
-    let mut out = [0u8; 50];
-    turboshake256(&data, HASH_DOMAIN, &mut out);
-    out
+    digest50_framed(label, parts)
 }
 
 pub(crate) fn words_bytes(words: &[u64]) -> Vec<u8> {
@@ -249,10 +254,15 @@ pub fn discharge_message(token: &DischargeToken) -> Digest50 {
 }
 
 /// A discharge as a call carries it: the token, tagged by its verifier.
+///
+/// The discharge of a zkTLS oracle caveat ([`crate::zktls_oracle`]) also carries the record it
+/// is about and the proof of what the record says; its `tag` is then over
+/// [`crate::zktls_oracle::zktls_discharge_message`] instead of [`discharge_message`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedDischarge {
     pub token: DischargeToken,
     pub tag: Vec<u8>,
+    pub zktls: Option<Box<crate::zktls_oracle::ZkTlsTranscript>>,
 }
 
 /// The public statement of an authority proof (`PanZk.Bushel.AuthGrant`): on the targets of
@@ -399,6 +409,25 @@ pub fn link_message(parent: &AuthGrant, child: &AuthGrant) -> Digest50 {
     digest50(b"bushel.authmesh.link", &[&parent.bytes(), &child.bytes()])
 }
 
+/// The deployment a [`BushelHost`] answers for: the genesis `chain_id` of the spine that owns it.
+pub type HostId = [u8; 32];
+
+/// The id of a host that names no deployment. Its principals tag the bare messages, so it shares
+/// every tag with every other unbound host: it is for tests and for a host that is not deployed.
+pub const UNBOUND_HOST_ID: HostId = [0u8; 32];
+
+/// The bytes a principal tags for the host `host_id`: `message` under that host's domain. Every
+/// tag a [`BushelHost`] checks is over these bytes (calls, delegation links, rules, discharges,
+/// capability turns, settlements, cohort checkpoints, vault operations, voucher payouts and
+/// oracle caveats), so a tag made for one deployment is not a tag on another. For
+/// [`UNBOUND_HOST_ID`] these are the bytes of `message` itself.
+pub fn host_bound_message(host_id: &HostId, message: &Digest50) -> Digest50 {
+    if host_id == &UNBOUND_HOST_ID {
+        return *message;
+    }
+    digest50(b"bushel.host.bind.v1", &[host_id, message])
+}
+
 /// Checks a principal's tag on a message, and the folded authority proofs it understands.
 pub trait CallAuthenticator {
     /// A proof that a root granted a caller some grant through hops it does not show
@@ -414,8 +443,8 @@ pub trait CallAuthenticator {
     -> Option<AuthGrant>;
 }
 
-/// A keyed-hash authenticator: the host holds one key per principal. Its tags convince this
-/// host only; it is the default so the host runs without a signature dependency.
+/// A keyed-hash authenticator for lightweight in-memory unit tests: the host holds one symmetric
+/// key per principal, so its tags convince this host only. It accepts no folded proof.
 #[derive(Clone, Debug, Default)]
 pub struct MacKeyring {
     keys: BTreeMap<PrincipalId, [u8; 32]>,
@@ -552,6 +581,11 @@ pub enum AuthFailure {
     BadRuleTag,
     /// A discharge its verifier did not tag.
     BadDischargeTag,
+    /// A discharge of a zkTLS oracle caveat without a transcript whose proof verifies for the
+    /// caveat's terms, or a transcript on a discharge of a caveat that asks for none.
+    BadOracleTranscript,
+    /// Oracle caveat terms their notary did not tag, or that differ from the registered ones.
+    BadOracleCaveat,
     DischargeExpired,
     /// A one-shot discharge `(verifier, discharge_nonce)` was already consumed or duplicated.
     DischargeReplayed,
@@ -914,7 +948,9 @@ pub const EXIT_METHOD_BIT: u64 = 1 << 63;
 /// `PanZk.Bushel.admitsTurnVk`: a verifier admits a turn proved under the class's current method
 /// table, and an exit proved under the floor. The floor never changes
 /// (`unilateral_floor_exit_survives_any_upgrade`), so an exit stays provable when the current
-/// table names circuits nobody was given.
+/// table names circuits nobody was given. The exit does not depend on the host either: a user
+/// can carry the floor table and exit circuit with the turn
+/// ([`BushelHost::submit_floor_exit_with_witness_circuit`]).
 pub fn admits_turn_vk(ms: &MetaState, is_exit: bool, turn_vk: &Digest50) -> bool {
     *turn_vk == ms.vk || (is_exit && *turn_vk == ms.floor_spec)
 }
@@ -956,7 +992,21 @@ fn class_turn_context(
     out
 }
 
-/// Prove a [`ClassTurn`] on `circuit` with public words `pub_io` and witness `witness`.
+/// The prover's randomness for one proof: `seed` hashed together with the transcript context
+/// (instance, table, circuit, nullifier, post-state), the public words (which carry the
+/// pre-state) and the witness. Masks, blinding halves and one-time pads therefore differ between
+/// any two distinct statements or witnesses even when a caller passes the same seed twice; only
+/// a byte-identical re-proof of one statement and witness replays them, and that discloses
+/// nothing a single proof does not.
+fn proof_rng(label: &[u8], seed: &[u8; 32], context: &[u8], pub_io: &[u64], witness: &[u64]) -> XofRng {
+    let d = digest50_framed(label, &[seed, context, &words_bytes(pub_io), &words_bytes(witness)]);
+    let mut mixed = [0u8; 32];
+    mixed.copy_from_slice(&d[..32]);
+    XofRng::from_seed(mixed)
+}
+
+/// Prove a [`ClassTurn`] on `circuit` with public words `pub_io` and witness `witness`. The
+/// proof's randomness is `seed` mixed with the statement and witness ([`proof_rng`]).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_class_turn(
     circuit: &LoadedSlabCircuit,
@@ -973,7 +1023,7 @@ pub fn prove_class_turn(
 ) -> Result<ClassTurn, HostError> {
     let method_circuit = *circuit.digest50();
     let ctx = class_turn_context(bushel_id, instance_id, &under_vk, &method_circuit, &nullifier, &next_commit);
-    let mut rng = XofRng::from_seed(seed);
+    let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &seed, &ctx, &pub_io, witness);
     let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, mode, &mut rng)
         .map_err(|e| HostError::Circuit(format!("class turn prove: {e:?}")))?;
     Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, mode, proof })
@@ -992,20 +1042,52 @@ pub enum ClassTurnRefusal {
     FloorAdmitsExitsOnly,
     /// The host does not hold the circuit the method names.
     CircuitWithheld,
+    /// A floor exit carried its own circuit bytes and they do not load, or load to another
+    /// circuit than the method names ([`BushelHost::submit_floor_exit_with_witness_circuit`]).
+    SuppliedCircuitMismatch,
     /// The nullifier was consumed before.
     Replayed,
+    /// The turn is proved at another profile than the host's ([`BushelHost::zk_profile`]).
+    ProfileMismatch,
+    /// The turn is proved under another commitment backend than the host's
+    /// ([`BushelHost::zk_pcs_mode`]).
+    ModeMismatch,
+    /// The instance was never opened ([`BushelHost::open_class_instance`]).
+    UnknownInstance,
+    /// The proof's public words do not carry the instance's recorded state as their pre-state,
+    /// carry a non-canonical state digest, or carry another post-state than `next_commit`.
+    StateNotBound,
     BadProof,
+}
+
+/// The last `2 * 7` public words of every method circuit a [`ClassTurn`] is proved on: the
+/// instance's state commitment before the turn, then after it, each a `Digest50` in
+/// [`digest50_pub_words`] form. The salted cell operation (`[debit, credit] ++ oldLeaf ++
+/// newLeaf`) has this shape.
+pub const CLASS_TURN_STATE_WORDS: usize = 14;
+
+/// The `(pre, post)` state commitments a class turn's public words carry, or `None` when there
+/// are too few words or a digest's last word has bits above its 16.
+pub fn class_turn_states(pub_io: &[u64]) -> Option<(Digest50, Digest50)> {
+    let tail = pub_io.len().checked_sub(CLASS_TURN_STATE_WORDS).map(|at| &pub_io[at..])?;
+    let digest = |w: &[u64]| -> Option<Digest50> {
+        let words: [u64; 7] = w.try_into().ok()?;
+        (words[6] >> 16 == 0).then(|| dsig_field::keccak::words_to_digest50(&words))
+    };
+    Some((digest(&tail[..7])?, digest(&tail[7..])?))
 }
 
 // ---------------------------------------------------------------------------------------------
 // Calls and receipts
 // ---------------------------------------------------------------------------------------------
 
-/// Canonical 32-byte PayWord `chain_id` for a `BushelHost` tab escrow, domain-separated from
-/// Solana `DRGTAB/CHAIN/v1` while using the exact same `dregg-tab` `DVCH0001` voucher wire format.
-/// Callers bridging Solana `DRGTAB01` vouchers directly onto `BushelHost` may pass the exact
-/// `DRGTAB/CHAIN/v1` `chain_id` in [`TabPaywordParams::chain_id`].
+/// The 32-byte PayWord `chain_id` of a `BushelHost` tab escrow, domain-separated from Solana
+/// `DRGTAB/CHAIN/v1` while using the same `dregg-tab` `DVCH0001` voucher wire format. It is the
+/// only `chain_id` [`HostOp::PinPayword`] accepts for that escrow on the host `host_id`
+/// ([`BushelHost::host_id`]), so a chain anchored on another deployment or another
+/// ledger is never also payable here.
 pub fn bushel_tab_chain_id(
+    host_id: &HostId,
     bushel_id: BushelId,
     instance_id: InstanceId,
     payword_id: &PaywordTabId,
@@ -1013,8 +1095,9 @@ pub fn bushel_tab_chain_id(
     payer: PrincipalId,
     worker: PrincipalId,
 ) -> PaywordDigest32 {
-    let mut pre = Vec::with_capacity(16 + 16 + 32 + 32 + 16);
-    pre.extend_from_slice(b"DRGTAB/BUSHEL/v1");
+    let mut pre = Vec::with_capacity(16 + 32 + 16 + 32 + 32 + 16);
+    pre.extend_from_slice(b"DRGTAB/BUSHEL/v2");
+    pre.extend_from_slice(host_id);
     pre.extend_from_slice(&bushel_id.to_le_bytes());
     pre.extend_from_slice(&instance_id.to_le_bytes());
     pre.extend_from_slice(payword_id);
@@ -1032,7 +1115,8 @@ pub struct TabPaywordParams {
     pub payword_id: PaywordTabId,
     /// 32-byte `allowance_id` carried in every `DTIK0001` / `DVCH0001` frame.
     pub allowance_id: PaywordAllowanceId,
-    /// 32-byte domain `chain_id` used inside `H(x) = Keccak256("DTABPW01" || payword_id || chain_id || x)`.
+    /// 32-byte domain `chain_id` used inside `H(x) = Keccak256("DTABPW01" || payword_id || chain_id || x)`:
+    /// [`bushel_tab_chain_id`] of the escrow, its payer and `worker`.
     pub chain_id: PaywordDigest32,
     /// Commitment root `H^{max_ticks}(pay_seed)`.
     pub pay_root: PaywordDigest32,
@@ -1094,9 +1178,49 @@ impl TabPaywordAnchor {
     }
 }
 
+/// The payout binding of a voucher settled on the host alone: it moves the escrow and directs
+/// no output.
+pub const PAYWORD_PAYOUT_LEDGER: Digest50 = [0u8; 50];
+
+/// The message the anchor's worker tags to settle `voucher_bytes` on `(bushel_id, instance_id)`
+/// and direct the payout to `binding`.
+pub fn payword_payout_message(
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    voucher_bytes: &[u8; TAB_VOUCHER_WIRE_BYTES],
+    binding: &Digest50,
+) -> Digest50 {
+    digest50(
+        b"bushel.payword.payout",
+        &[&words_bytes(&[bushel_id, instance_id])[..], &voucher_bytes[..], &binding[..]],
+    )
+}
+
+/// Where the payout of one voucher settlement goes, as the worker the anchor records directs it.
+/// A `DVCH0001` voucher names no recipient, so the voucher alone moves nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaywordPayout {
+    /// [`PAYWORD_PAYOUT_LEDGER`], or a digest of the outputs of the turn that carries the
+    /// settlement.
+    pub binding: Digest50,
+    /// The tag of [`TabPaywordAnchor::worker`] over [`payword_payout_message`].
+    pub worker_tag: Vec<u8>,
+}
+
+/// Who a voucher settlement pays.
+enum PaywordPayee<'a> {
+    /// The authenticated caller of a signed call.
+    Caller(PrincipalId),
+    Directed(&'a PaywordPayout),
+}
+
 /// Typed refusals for `dregg-tab` `DVCH0001` PayWord anchoring and voucher settlement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaywordRefusal {
+    /// The settlement is not the anchor's worker's: its payout would go to someone else.
+    PayeeNotWorker,
+    /// The pinned `chain_id` is not [`bushel_tab_chain_id`] of the escrow.
+    ForeignChainId,
     InvalidParams,
     AlreadyPinned,
     NotPinned,
@@ -1127,6 +1251,9 @@ pub enum HostOp {
     PinPayword(TabPaywordParams),
     /// Settle an aggregated `108 B` `DVCH0001` PayWord voucher on a PayWord-anchored tab escrow.
     SettlePaywordVoucher { voucher_bytes: [u8; TAB_VOUCHER_WIRE_BYTES] },
+    /// Pay one cell of a bonded cohort's object to its owner, on the owner's opening of the
+    /// cell's salted leaf. Taken by [`BushelHost::contested_peer_cell_exit`].
+    PeerExit { cell: u64, value: u64, salt: LeafSalt },
 }
 
 impl HostOp {
@@ -1143,6 +1270,7 @@ impl HostOp {
             HostOp::Freeze { to } => [&[8u8][..], &to.bytes()].concat(),
             HostOp::PinPayword(p) => [&[9u8][..], &p.bytes()].concat(),
             HostOp::SettlePaywordVoucher { voucher_bytes } => [&[10u8][..], &voucher_bytes[..]].concat(),
+            HostOp::PeerExit { cell, value, salt } => [&[11u8][..], &words_bytes(&[*cell, *value]), &salt[..]].concat(),
         }
     }
 }
@@ -1645,6 +1773,12 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     caps: CapTable,
     /// One-shot caveat discharge keys `(verifier, discharge_nonce)` already consumed by accepted calls.
     consumed_discharges: BTreeSet<(PrincipalId, u64)>,
+    /// `(auction id, slot)` of every dark auction fill an accepted batch settled.
+    dark_settled_slots: BTreeSet<(Digest50, u32)>,
+    /// The terms of each zkTLS oracle caveat `(notary, caveat_id)` its notary registered.
+    zktls_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::ZkTlsOracleCaveat>,
+    /// The terms and public layer specs of each `zkML` Bonsai caveat `(verifier, caveat_id)`.
+    zkml_caveats: BTreeMap<(PrincipalId, u64), crate::zkml_oracle::RegisteredZkMlBonsaiCaveat>,
     /// Optional `dregg-tab` `DVCH0001` PayWord anchors pinned to open tab escrows.
     paywords: BTreeMap<(BushelId, InstanceId), TabPaywordAnchor>,
     /// Lean-emitted `LoadedSlabCircuit` bytecodes indexed by canonical 50-byte `digest50()`,
@@ -1655,6 +1789,25 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     floor_tables: BTreeMap<Digest50, Vec<MethodEntry>>,
     /// Nullifiers consumed by accepted [`ClassTurn`]s.
     class_turn_nullifiers: BTreeSet<Digest50>,
+    /// The state commitment of every opened class instance: the post-state of its last accepted
+    /// [`ClassTurn`], or the commitment it was opened at.
+    class_instances: BTreeMap<(BushelId, InstanceId), Digest50>,
+    /// The shared objects of bonded cohorts under this anchor.
+    peer_cohorts: BTreeMap<(BushelId, InstanceId), PeerCohortHold>,
+    /// `UserVault` deposits and their `PayChannel`s, settled on this host's own ledger.
+    pay_vaults: VaultLedger,
+    /// Operator bonds, slashed by column-scan fraud proofs against the receipts they back.
+    op_bonds: BondLedger,
+    /// Agents with a umem boundary on this host, their pending tool calls and the kernels a
+    /// tool call may name ([`crate::agent_continuation`]).
+    agents: agent::AgentTable,
+    /// The deployment every tag this host accepts is made for ([`host_bound_message`]).
+    host_id: HostId,
+    /// The one profile this host verifies co-receipt, batch, class-turn and off-spine step
+    /// proofs at. A proof that names another is refused before it is verified.
+    zk_profile: BinZkProfile,
+    /// The one commitment backend this host verifies class-turn proofs under.
+    zk_pcs_mode: ZkPcsMode,
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
@@ -1682,11 +1835,71 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             home: OrderingDomain::LocalPeer,
             caps: CapTable::new(),
             consumed_discharges: BTreeSet::new(),
+            dark_settled_slots: BTreeSet::new(),
+            zktls_caveats: BTreeMap::new(),
+            zkml_caveats: BTreeMap::new(),
             paywords: BTreeMap::new(),
             method_circuits: BTreeMap::new(),
             floor_tables: BTreeMap::new(),
             class_turn_nullifiers: BTreeSet::new(),
+            class_instances: BTreeMap::new(),
+            peer_cohorts: BTreeMap::new(),
+            pay_vaults: VaultLedger::new([0u8; 32]),
+            op_bonds: BondLedger::default(),
+            agents: agent::AgentTable::default(),
+            host_id: UNBOUND_HOST_ID,
+            zk_profile: BinZkProfile::Standard128,
+            zk_pcs_mode: ZkPcsMode::Ligero,
         }
+    }
+
+    /// This host as the host of deployment `host_id`. Tags it took before were made for the id
+    /// it had then, so set it before the first call.
+    pub fn with_host_id(mut self, host_id: HostId) -> Self {
+        self.host_id = host_id;
+        self
+    }
+
+    /// This host verifying at `profile` instead of `Standard128`. `Everyday80` is for tests that
+    /// need small, fast proofs.
+    pub fn with_zk_profile(mut self, profile: BinZkProfile) -> Self {
+        self.zk_profile = profile;
+        self
+    }
+
+    /// This host verifying class-turn proofs under `mode` instead of `Ligero`.
+    pub fn with_zk_pcs_mode(mut self, mode: ZkPcsMode) -> Self {
+        self.zk_pcs_mode = mode;
+        self
+    }
+
+    /// Put this host under the spine of `chain_id` that verifies at `profile` under `mode`.
+    pub(crate) fn adopt_spine_domain(&mut self, chain_id: HostId, profile: BinZkProfile, mode: ZkPcsMode) {
+        self.host_id = chain_id;
+        self.zk_profile = profile;
+        self.zk_pcs_mode = mode;
+    }
+
+    pub fn host_id(&self) -> &HostId {
+        &self.host_id
+    }
+
+    pub fn zk_profile(&self) -> BinZkProfile {
+        self.zk_profile
+    }
+
+    pub fn zk_pcs_mode(&self) -> ZkPcsMode {
+        self.zk_pcs_mode
+    }
+
+    /// The bytes a principal tags so that this host takes `message` from it.
+    pub fn signing_message(&self, message: &Digest50) -> Digest50 {
+        host_bound_message(&self.host_id, message)
+    }
+
+    /// `principal`'s tag on `message`, made for this host.
+    pub(crate) fn verify_tag(&self, principal: PrincipalId, message: &Digest50, tag: &[u8]) -> bool {
+        self.auth.verify(principal, &self.signing_message(message), tag)
     }
 
     /// Register a Lean-emitted `SLBC` circuit bytecode by its canonical 50-byte `digest50()` so
@@ -1771,6 +1984,85 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             bytes.extend_from_slice(&pw.bytes());
         }
         bytes
+    }
+
+    /// Register the terms of a zkTLS oracle caveat, tagged by its notary over
+    /// [`crate::zktls_oracle::ZkTlsOracleCaveat::digest`]. From then on a discharge of
+    /// `(notary, caveat_id)` counts only with a transcript whose proof verifies for these terms
+    /// ([`crate::zktls_oracle::verify_zktls_discharge`]). The terms of a caveat never change:
+    /// registering the same terms again is accepted, other terms are refused.
+    pub fn register_zktls_oracle_caveat(
+        &mut self,
+        caveat: crate::zktls_oracle::ZkTlsOracleCaveat,
+        tag: &[u8],
+    ) -> Result<(), AuthFailure> {
+        if !self.verify_tag(caveat.notary, &caveat.digest(), tag) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        let key = (caveat.notary, caveat.caveat_id);
+        if self.zkml_caveats.contains_key(&key) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        match self.zktls_caveats.get(&key) {
+            Some(registered) if *registered != caveat => Err(AuthFailure::BadOracleCaveat),
+            Some(_) => Ok(()),
+            None => {
+                self.zktls_caveats.insert(key, caveat);
+                Ok(())
+            }
+        }
+    }
+
+    /// The registered terms of the zkTLS oracle caveat `(notary, caveat_id)`, if any.
+    pub fn zktls_oracle_caveat(&self, notary: PrincipalId, caveat_id: u64) -> Option<&crate::zktls_oracle::ZkTlsOracleCaveat> {
+        self.zktls_caveats.get(&(notary, caveat_id))
+    }
+
+    /// Register the terms and public `TernaryGroupMatrix` (plus optional `Optic + Shout` nonlinear
+    /// lookup hypergraph) of a `zkML` Bonsai tool-call caveat, tagged by its verifier over
+    /// [`crate::zkml_oracle::ZkMlBonsaiCaveat::digest`]. From then on, `(verifier, caveat_id)` can
+    /// only be discharged via [`Self::submit_with_zkml`] carrying a verified
+    /// [`crate::zkml_oracle::VerifiedBonsaiLayerReceipt`].
+    pub fn register_zkml_bonsai_caveat(
+        &mut self,
+        caveat: crate::zkml_oracle::ZkMlBonsaiCaveat,
+        layer: dsig_hypergraph::TernaryGroupMatrix,
+        nonlinear_graph: Option<dsig_hypergraph::OpenHypergraph>,
+        tag: &[u8],
+    ) -> Result<(), AuthFailure> {
+        if caveat.validate_spec(&layer, nonlinear_graph.as_ref()).is_err() {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        if !self.verify_tag(caveat.verifier, &caveat.digest(), tag) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        let key = (caveat.verifier, caveat.caveat_id);
+        if self.zktls_caveats.contains_key(&key) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        let reg = crate::zkml_oracle::RegisteredZkMlBonsaiCaveat { caveat, layer, nonlinear_graph };
+        match self.zkml_caveats.get(&key) {
+            Some(existing) if *existing != reg => Err(AuthFailure::BadOracleCaveat),
+            Some(_) => Ok(()),
+            None => {
+                self.zkml_caveats.insert(key, reg);
+                Ok(())
+            }
+        }
+    }
+
+    /// The registered terms of the `zkML` Bonsai caveat `(verifier, caveat_id)`, if any.
+    pub fn zkml_bonsai_caveat(
+        &self,
+        verifier: PrincipalId,
+        caveat_id: u64,
+    ) -> Option<&crate::zkml_oracle::ZkMlBonsaiCaveat> {
+        self.zkml_caveats.get(&(verifier, caveat_id)).map(|r| &r.caveat)
+    }
+
+    /// Whether an accepted batch settled the fill of `slot` of the dark auction `auction_id`.
+    pub fn dark_fill_settled(&self, auction_id: &Digest50, slot: u32) -> bool {
+        self.dark_settled_slots.contains(&(*auction_id, slot))
     }
 
     /// Whether a one-shot caveat discharge `(verifier, discharge_nonce)` has already been consumed.
@@ -1888,7 +2180,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// Build the verified context of a call at the live anchor era, or say why there is none.
     fn authenticate(&self, call: &SignedCall<A::Folded>, seq: u64, domain: &OrderingDomain) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
-        self.authenticate_at_era(call, seq, domain, self.anchor.root_era)
+        self.authenticate_at_era_with_zkml(call, seq, domain, self.anchor.root_era, &[])
     }
 
     /// Build the verified context of a call, evaluating grant / companion / discharge expiry
@@ -1901,7 +2193,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         domain: &OrderingDomain,
         expiry_eval_era: u64,
     ) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
-        if !self.auth.verify(call.caller, &call.message(), &call.tag) {
+        self.authenticate_at_era_with_zkml(call, seq, domain, expiry_eval_era, &[])
+    }
+
+    fn authenticate_at_era_with_zkml(
+        &self,
+        call: &SignedCall<A::Folded>,
+        seq: u64,
+        domain: &OrderingDomain,
+        expiry_eval_era: u64,
+        zkml_receipts: &[((PrincipalId, u64), &crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
+    ) -> Result<(AuthCtx, Option<u64>), AuthFailure> {
+        if !self.verify_tag(call.caller, &call.message(), &call.tag) {
             return Err(AuthFailure::BadCallTag);
         }
         if call.seq != seq {
@@ -1917,7 +2220,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             CallAuthority::Folded(proof) => {
                 let grant = self
                     .auth
-                    .verify_folded(call.root, call.caller, &call.message(), proof)
+                    .verify_folded(call.root, call.caller, &self.signing_message(&call.message()), proof)
                     .ok_or(AuthFailure::BadAuthorityProof)?;
                 if !grant.attenuates(&AuthGrant::own(call.root)) {
                     return Err(AuthFailure::BadAuthorityProof);
@@ -1942,7 +2245,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let amplifier = match &call.evidence.amplifier {
             None => None,
             Some(a) => {
-                if a.rule.root != call.root || !self.auth.verify(a.rule.root, &rule_message(&a.rule), &a.rule_tag) {
+                if a.rule.root != call.root || !self.verify_tag(a.rule.root, &rule_message(&a.rule), &a.rule_tag) {
                     return Err(AuthFailure::BadRuleTag);
                 }
                 let companion = self.walk_chain(call.root, &a.companion)?;
@@ -1958,8 +2261,50 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let mut discharges = Vec::with_capacity(call.evidence.discharges.len());
         let mut seen_discharges = BTreeSet::new();
         for d in &call.evidence.discharges {
-            if !self.auth.verify(d.token.verifier, &discharge_message(&d.token), &d.tag) {
-                return Err(AuthFailure::BadDischargeTag);
+            let caveat_key = (d.token.verifier, d.token.caveat_id);
+            let zkml_attached = zkml_receipts.iter().find(|(k, _)| *k == caveat_key).map(|(_, r)| *r);
+            if let Some(reg) = self.zkml_caveats.get(&caveat_key) {
+                if d.zktls.is_some() {
+                    return Err(AuthFailure::BadOracleTranscript);
+                }
+                let receipt = zkml_attached.ok_or(AuthFailure::BadOracleTranscript)?;
+                use crate::zkml_oracle::{ZkMlOracleError, verify_zkml_discharge};
+                verify_zkml_discharge(
+                    &reg.caveat,
+                    &reg.layer,
+                    reg.nonlinear_graph.as_ref(),
+                    &d.token,
+                    &d.tag,
+                    receipt,
+                    |p, m, t| <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t)),
+                )
+                .map_err(|e| match e {
+                    ZkMlOracleError::BadVerifierTag => AuthFailure::BadDischargeTag,
+                    _ => AuthFailure::BadOracleTranscript,
+                })?;
+            } else if zkml_attached.is_some() {
+                return Err(AuthFailure::BadOracleTranscript);
+            } else {
+                match (self.zktls_caveats.get(&caveat_key), &d.zktls) {
+                    (None, None) => {
+                        if !self.verify_tag(d.token.verifier, &discharge_message(&d.token), &d.tag) {
+                            return Err(AuthFailure::BadDischargeTag);
+                        }
+                    }
+                    (Some(caveat), Some(transcript)) => {
+                        use crate::zktls_oracle::{ZkTlsOracleError, verify_zktls_discharge};
+                        verify_zktls_discharge(caveat, &d.token, &d.tag, transcript, |p, m, t| {
+                            <&Digest50>::try_from(m).is_ok_and(|m| self.verify_tag(p, m, t))
+                        })
+                        .map_err(|e| match e {
+                            ZkTlsOracleError::BadNotaryTag => AuthFailure::BadDischargeTag,
+                            ZkTlsOracleError::CaveatMismatch | ZkTlsOracleError::Proof(_) => {
+                                AuthFailure::BadOracleTranscript
+                            }
+                        })?;
+                    }
+                    _ => return Err(AuthFailure::BadOracleTranscript),
+                }
             }
             if verified_era > d.token.expiry_era {
                 return Err(AuthFailure::DischargeExpired);
@@ -1980,7 +2325,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     fn walk_chain(&self, root: PrincipalId, links: &[DelegationLink]) -> Result<AuthGrant, AuthFailure> {
         let mut grant = AuthGrant::own(root);
         for link in links {
-            if !self.auth.verify(grant.holder, &link_message(&grant, &link.grant), &link.tag) {
+            if !self.verify_tag(grant.holder, &link_message(&grant, &link.grant), &link.tag) {
                 return Err(AuthFailure::BadLinkTag);
             }
             if !link.grant.attenuates(&grant) {
@@ -1994,6 +2339,16 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// Submit a call. Exactly one journal entry is appended, accepted or refused, unless the
     /// compiled circuit disagrees with the host's step, in which case nothing happens.
     pub fn submit(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+        self.submit_with_zkml(call, &[])
+    }
+
+    /// Submit a call accompanied by verifiable `zkML` Bonsai inference receipts discharging any
+    /// registered [`crate::zkml_oracle::ZkMlBonsaiCaveat`]s referenced by `call.evidence.discharges`.
+    pub fn submit_with_zkml(
+        &mut self,
+        call: &SignedCall<A::Folded>,
+        zkml_receipts: &[((PrincipalId, u64), &crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
+    ) -> Result<Submitted, HostError> {
         let (seq, commit) = self.target(call);
         let domain = self.domain_of(call);
         let (b, i) = (call.bushel_id, call.instance_id);
@@ -2001,7 +2356,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Ok(host.append(LogEntry::Refused(RefusalReceipt { bushel_id: b, instance_id: i, commit, caller, era, reason })))
         };
         let root_era = self.anchor.root_era;
-        let (ctx, stale) = match self.authenticate(call, seq, &domain) {
+        let (ctx, stale) = match self.authenticate_at_era_with_zkml(call, seq, &domain, root_era, zkml_receipts) {
             Ok(v) => v,
             Err(f) => return refuse(self, call.caller, root_era, Refusal::Auth(f)),
         };
@@ -2062,7 +2417,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             }
             HostOp::OpenTab(p) => {
                 // The payer escrows its own budget: opening is the payer's, or a delegate's.
-                if b == META_BUSHEL_ID || !self.classes.contains_key(&b) || self.tabs.contains_key(&(b, i)) {
+                if b == META_BUSHEL_ID
+                    || !self.classes.contains_key(&b)
+                    || self.tabs.contains_key(&(b, i))
+                    || self.peer_cohorts.contains_key(&(b, i))
+                {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
                 }
                 if ctx.acts_for_self((b, i), TAB_ROLL_BIT) != p.payer || p.budget >= 1 << 63 {
@@ -2082,6 +2441,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 self.tabs.insert((b, i), (ts, 1));
                 accept(self, next, vec![AssetDelta { asset: p.asset, delta: p.budget }], domain)
             }
+            HostOp::PeerExit { .. } => Err(HostError::WrongOp),
             HostOp::Hold => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
@@ -2133,9 +2493,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 let fits_budget = total_cost
                     .and_then(|c| ts.settled.checked_add(c))
                     .is_some_and(|end| end <= ts.budget);
+                if p.chain_id != bushel_tab_chain_id(&self.host_id, b, i, &p.payword_id, &p.allowance_id, ts.payer, p.worker) {
+                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::ForeignChainId));
+                }
                 if p.payword_id == [0u8; 32]
                     || p.allowance_id == [0u8; 32]
-                    || p.chain_id == [0u8; 32]
                     || p.pay_root == [0u8; 32]
                     || p.max_ticks == 0
                     || p.max_ticks > PAYWORD_MAX_ALLOWANCE_TICKS
@@ -2164,7 +2526,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 accept(self, next, Vec::new(), domain)
             }
             HostOp::SettlePaywordVoucher { voucher_bytes } => {
-                match self.apply_payword_voucher_inner(b, i, ctx.caller, voucher_bytes, stale, domain)? {
+                let payee = PaywordPayee::Caller(ctx.caller);
+                match self.apply_payword_voucher_inner(b, i, payee, voucher_bytes, stale, domain)? {
                     Ok(sub) => {
                         for key in &presented_discharges {
                             self.consumed_discharges.insert(*key);
@@ -2219,9 +2582,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
     }
 
-    /// Permissionlessly settle a canonical `108 B` `dregg-tab` `DVCH0001` PayWord voucher against
-    /// a PayWord-anchored `Tab` escrow `(bushel_id, instance_id)`:
-    /// verifies `H^delta(tip_preimage) == last_tip` (24-round `Keccak-256`, byte-identical to
+    /// Settle a canonical `108 B` `dregg-tab` `DVCH0001` PayWord voucher against a
+    /// PayWord-anchored `Tab` escrow `(bushel_id, instance_id)`, paying where the anchor's worker
+    /// directs (`payout`): anyone may carry the settlement, only that worker can aim it.
+    /// Verifies `H^delta(tip_preimage) == last_tip` (24-round `Keccak-256`, byte-identical to
     /// Solana `sol_keccak256` `DRGTAB01`), advances `TabState.settled` by `delta * fee_per_tick`
     /// (cross-checked against Lean's `tab_escrow.wprog`), and emits the exact payout delta to
     /// `worker`.
@@ -2230,6 +2594,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         bushel_id: BushelId,
         instance_id: InstanceId,
         voucher_bytes: &[u8; TAB_VOUCHER_WIRE_BYTES],
+        payout: &PaywordPayout,
     ) -> Result<Submitted, HostError> {
         let commit = self.target_commit(bushel_id, instance_id);
         let caller = self.paywords.get(&(bushel_id, instance_id)).map_or(0, |a| a.worker);
@@ -2244,7 +2609,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 return Ok(self.refused(bushel_id, instance_id, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)));
             }
         };
-        match self.apply_payword_voucher_inner(bushel_id, instance_id, caller, voucher_bytes, stale, domain)? {
+        let payee = PaywordPayee::Directed(payout);
+        match self.apply_payword_voucher_inner(bushel_id, instance_id, payee, voucher_bytes, stale, domain)? {
             Ok(sub) => Ok(sub),
             Err(reason) => Ok(self.refused(bushel_id, instance_id, commit, caller, reason)),
         }
@@ -2254,7 +2620,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         &mut self,
         b: BushelId,
         i: InstanceId,
-        _caller: PrincipalId,
+        payee: PaywordPayee<'_>,
         voucher_bytes: &[u8; TAB_VOUCHER_WIRE_BYTES],
         stale: Option<u64>,
         domain: OrderingDomain,
@@ -2271,6 +2637,18 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let Some(anchor) = self.paywords.get(&(b, i)).copied() else {
             return Ok(Err(Refusal::Payword(PaywordRefusal::NotPinned)));
         };
+        // Checked before any hashing: a voucher is settled only for the worker the anchor records.
+        let pays_worker = match payee {
+            PaywordPayee::Caller(principal) => principal == anchor.worker,
+            PaywordPayee::Directed(payout) => self.verify_tag(
+                anchor.worker,
+                &payword_payout_message(b, i, voucher_bytes, &payout.binding),
+                &payout.worker_tag,
+            ),
+        };
+        if !pays_worker {
+            return Ok(Err(Refusal::Payword(PaywordRefusal::PayeeNotWorker)));
+        }
         let Ok(voucher) = TabTickVoucher::from_wire_bytes(voucher_bytes) else {
             return Ok(Err(Refusal::Payword(PaywordRefusal::MalformedVoucher)));
         };
@@ -2373,6 +2751,17 @@ pub enum OffSpineRefusal {
     /// The settlement does not start at this host's commitment, does not fold to the state it
     /// names, or leaves the escrow's invariant.
     BrokenChain,
+    /// No checkpoint of the cohort has been shown, or the challenge window of the one shown is
+    /// still open.
+    ChallengeOpen,
+    /// The call does not act for the owner of the cell.
+    CellNotOwned,
+    /// The cell has been paid out.
+    CellExited,
+    /// The value and salt do not open the cell's leaf.
+    BadCellOpening,
+    /// The payout would exceed what the cohort escrowed.
+    EscrowExceeded,
 }
 
 /// Why a call on a migrating bushel, or an activation, was refused.
@@ -2765,6 +3154,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return Err(HostError::PeerDisagrees { what: "receipt" });
         }
         if let Some((profile, stmt, proof)) = &turn.step_proof {
+            if *profile != self.zk_profile {
+                return Err(HostError::PeerDisagrees { what: "step proof profile" });
+            }
             let (HostOp::Tab(op), Some(circuit), Some((ts, _))) = (&turn.call.op, &self.tab_circuit, self.tabs.get(&key)) else {
                 return Err(HostError::PeerDisagrees { what: "a step proof needs the circuit" });
             };
@@ -2807,6 +3199,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if self.frozen(co.bushel_id) {
             return Err(HostError::PeerDisagrees { what: "bushel frozen" });
         }
+        if co.profile != self.zk_profile {
+            return Err(HostError::PeerDisagrees { what: "co-receipt proof profile" });
+        }
         let leg_a_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &co.leg_a_vk)?;
         let leg_b_circuit = self.resolve_bushel_leg_circuit(co.bushel_id, &fill.leg_b_vk)?;
         crate::co_receipt::verify_co_receipt_pair_with_circuits(co, fill, leg_a_circuit, leg_b_circuit)
@@ -2818,7 +3213,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 return Err(HostError::PeerDisagrees { what: "cap handoff recipient mismatch" });
             }
             let turn = handoff.as_cap_turn();
-            if !self.auth.verify(co.owner_a, &cap_turn_message(co.owner_a, handoff.cap_turn_seq, &turn), &handoff.cap_turn_tag) {
+            if !self.verify_tag(co.owner_a, &cap_turn_message(co.owner_a, handoff.cap_turn_seq, &turn), &handoff.cap_turn_tag) {
                 return Err(HostError::PeerDisagrees { what: "cap handoff turn tag" });
             }
             if self.cap_turn_seq(co.owner_a) != handoff.cap_turn_seq {
@@ -2851,12 +3246,65 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Ok(self.append(LogEntry::Accepted(receipt)))
     }
 
+    /// Open instance `instance_id` of class `bushel_id` at state commitment `genesis`: the
+    /// pre-state its first [`ClassTurn`] must prove from. An instance is opened once.
+    pub fn open_class_instance(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        genesis: Digest50,
+    ) -> Result<(), ClassTurnRefusal> {
+        if !self.classes.contains_key(&bushel_id) {
+            return Err(ClassTurnRefusal::UnknownClass);
+        }
+        if self.frozen(bushel_id) {
+            return Err(ClassTurnRefusal::Frozen);
+        }
+        match self.class_instances.entry((bushel_id, instance_id)) {
+            std::collections::btree_map::Entry::Occupied(_) => Err(ClassTurnRefusal::Replayed),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(genesis);
+                Ok(())
+            }
+        }
+    }
+
+    /// The recorded state commitment of an opened class instance.
+    pub fn class_instance_state(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<&Digest50> {
+        self.class_instances.get(&(bushel_id, instance_id))
+    }
+
     /// Register the method table of a floor. It serves every class whose `floor_spec` is its
-    /// digest: exits proved under it stay admitted whatever the class upgrades to.
+    /// digest: exits proved under it stay admitted whatever the class upgrades to. Floor tables
+    /// are keyed by their digest and never removed: the host has no call that drops one.
     pub fn register_floor_table(&mut self, table: Vec<MethodEntry>) -> Digest50 {
         let d = table_digest(&table);
-        self.floor_tables.insert(d, table);
+        self.floor_tables.entry(d).or_insert(table);
         d
+    }
+
+    /// The registered floor table with digest `floor_spec`.
+    pub fn floor_table(&self, floor_spec: &Digest50) -> Option<&[MethodEntry]> {
+        self.floor_tables.get(floor_spec).map(Vec::as_slice)
+    }
+
+    /// A unilateral exit under the floor that does not depend on what the host holds
+    /// (`unilateral_floor_exit_survives_any_upgrade`). The exiting user carries the floor's
+    /// method table and the exit circuit's `SLBC` bytes with the turn. The host admits them only
+    /// when the turn is proved under the class's `floor_spec`, the table hashes to that
+    /// `floor_spec`, the named method is in it with [`EXIT_METHOD_BIT`] set, and the bytes load
+    /// to exactly the circuit the method names. Every other check of
+    /// [`Self::accept_class_turn`] applies unchanged. Once the turn is accepted the table and
+    /// circuit are kept (content-addressed, never removed), so later exits need not carry them.
+    pub fn submit_floor_exit_with_witness_circuit(
+        &mut self,
+        turn: &ClassTurn,
+        floor_table: Vec<MethodEntry>,
+        floor_circuit_slbc: &[u8],
+    ) -> Result<Submitted, ClassTurnRefusal> {
+        let circuit =
+            LoadedSlabCircuit::from_slbc_bytes(floor_circuit_slbc).map_err(|_| ClassTurnRefusal::SuppliedCircuitMismatch)?;
+        self.verify_and_journal_class_turn(turn, Some((floor_table, circuit)))
     }
 
     /// Verify and journal a [`ClassTurn`] (`admitsTurnVk`). The turn names the table it is
@@ -2864,42 +3312,91 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// table, registered with [`Self::register_floor_table`], admits its exit methods
     /// ([`EXIT_METHOD_BIT`]) and nothing else. The circuit is the host's own copy, the proof is
     /// bound to the instance, table, circuit and commitments, and a nullifier is consumed once.
+    ///
+    /// The proof is checked at the host's profile and backend, never the turn's. Its public words
+    /// end in the instance's state before and after ([`CLASS_TURN_STATE_WORDS`]): the pre-state
+    /// must be the one the host records for the instance, the post-state must be `next_commit`,
+    /// and it becomes the instance's recorded state.
     pub fn accept_class_turn(&mut self, turn: &ClassTurn) -> Result<Submitted, ClassTurnRefusal> {
+        self.verify_and_journal_class_turn(turn, None)
+    }
+
+    /// [`Self::accept_class_turn`], with the floor table and exit circuit taken from `supplied`
+    /// instead of the host's registries when the user carries them
+    /// ([`Self::submit_floor_exit_with_witness_circuit`]).
+    fn verify_and_journal_class_turn(
+        &mut self,
+        turn: &ClassTurn,
+        supplied: Option<(Vec<MethodEntry>, LoadedSlabCircuit)>,
+    ) -> Result<Submitted, ClassTurnRefusal> {
         let Some((ms, _)) = self.classes.get(&turn.bushel_id) else {
             return Err(ClassTurnRefusal::UnknownClass);
         };
         if self.frozen(turn.bushel_id) {
             return Err(ClassTurnRefusal::Frozen);
         }
-        let table = if turn.under_vk == ms.vk {
-            &ms.method_table
-        } else if turn.under_vk == ms.floor_spec {
-            self.floor_tables.get(&ms.floor_spec).ok_or(ClassTurnRefusal::TableNotAdmitted)?
-        } else {
-            return Err(ClassTurnRefusal::TableNotAdmitted);
+        let floor_spec = ms.floor_spec;
+        let table: &[MethodEntry] = match &supplied {
+            Some((floor_table, _)) => {
+                if turn.under_vk != floor_spec || table_digest(floor_table) != floor_spec {
+                    return Err(ClassTurnRefusal::TableNotAdmitted);
+                }
+                floor_table
+            }
+            None if turn.under_vk == ms.vk => &ms.method_table,
+            None if turn.under_vk == floor_spec => {
+                self.floor_tables.get(&floor_spec).ok_or(ClassTurnRefusal::TableNotAdmitted)?
+            }
+            None => return Err(ClassTurnRefusal::TableNotAdmitted),
         };
         let entry = table
             .iter()
             .find(|m| m.circuit == turn.method_circuit)
             .ok_or(ClassTurnRefusal::MethodNotInTable)?;
-        if !admits_turn_vk(ms, entry.selector & EXIT_METHOD_BIT != 0, &turn.under_vk) {
+        let is_exit = entry.selector & EXIT_METHOD_BIT != 0;
+        // Carried code serves exits only, even when the floor is also the current table.
+        if supplied.is_some() && !is_exit {
             return Err(ClassTurnRefusal::FloorAdmitsExitsOnly);
         }
-        let circuit = match self.method_circuits.get(&turn.method_circuit) {
-            Some(c) => c,
-            None => match pinned_salted_cell_op_circuit() {
-                Ok(c) if c.digest50() == &turn.method_circuit => c,
-                _ => return Err(ClassTurnRefusal::CircuitWithheld),
+        if !admits_turn_vk(ms, is_exit, &turn.under_vk) {
+            return Err(ClassTurnRefusal::FloorAdmitsExitsOnly);
+        }
+        let circuit = match &supplied {
+            Some((_, c)) if c.digest50() == &turn.method_circuit => c,
+            Some(_) => return Err(ClassTurnRefusal::SuppliedCircuitMismatch),
+            None => match self.method_circuits.get(&turn.method_circuit) {
+                Some(c) => c,
+                None => match pinned_salted_cell_op_circuit() {
+                    Ok(c) if c.digest50() == &turn.method_circuit => c,
+                    _ => return Err(ClassTurnRefusal::CircuitWithheld),
+                },
             },
         };
         if self.class_turn_nullifiers.contains(&turn.nullifier) {
             return Err(ClassTurnRefusal::Replayed);
         }
+        if turn.profile != self.zk_profile {
+            return Err(ClassTurnRefusal::ProfileMismatch);
+        }
+        if turn.mode != self.zk_pcs_mode {
+            return Err(ClassTurnRefusal::ModeMismatch);
+        }
+        let key = (turn.bushel_id, turn.instance_id);
+        let recorded = *self.class_instances.get(&key).ok_or(ClassTurnRefusal::UnknownInstance)?;
+        let (pre, post) = class_turn_states(&turn.pub_io).ok_or(ClassTurnRefusal::StateNotBound)?;
+        if pre != recorded || post != turn.next_commit {
+            return Err(ClassTurnRefusal::StateNotBound);
+        }
         let ctx = class_turn_context(turn.bushel_id, turn.instance_id, &turn.under_vk, &turn.method_circuit, &turn.nullifier, &turn.next_commit);
-        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, turn.profile, turn.mode, &turn.proof).is_err() {
+        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, self.zk_profile, self.zk_pcs_mode, &turn.proof).is_err() {
             return Err(ClassTurnRefusal::BadProof);
         }
         self.class_turn_nullifiers.insert(turn.nullifier);
+        self.class_instances.insert(key, post);
+        if let Some((floor_table, circuit)) = supplied {
+            self.floor_tables.entry(floor_spec).or_insert(floor_table);
+            self.method_circuits.entry(*circuit.digest50()).or_insert(circuit);
+        }
         let receipt = AcceptedReceipt {
             bushel_id: turn.bushel_id,
             instance_id: turn.instance_id,
@@ -2915,8 +3412,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// Verify and journal a `k`-party [`crate::co_receipt::BatchCoReceipt`]
     /// (`PanZk.Bushel.batchCoReceipt_conserves_and_zero_leakage`): every edge's legs resolved
     /// against its bushel's method table, every membrane filled with the one clearing vector,
-    /// the `k` half-turns' deltas balanced, no edge expired and no bushel frozen. One receipt is
-    /// journaled per edge, after every check has passed.
+    /// the `k` half-turns' deltas balanced, no edge expired and no bushel frozen. A batch that
+    /// carries a [`crate::dark_batch::DarkFbaSettlement`] must also verify as the settlement of
+    /// its sealed auction (the clearing vector is the auction's verified outcome and the edges
+    /// move exactly the opened fills at the one price), and none of its slots may have settled
+    /// on this host before. One receipt is journaled per edge, after every check has passed.
     pub fn accept_batch_co_receipt(
         &mut self,
         batch: &crate::co_receipt::BatchCoReceipt,
@@ -2929,12 +3429,29 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if batch.edges.iter().any(|e| self.frozen(e.co_receipt.bushel_id)) {
             return Err(HostError::PeerDisagrees { what: "bushel frozen" });
         }
-        crate::co_receipt::verify_batch_edges_with(&batch.edges, &batch.clearing, |b, vk| {
+        if batch.edges.iter().any(|e| e.co_receipt.profile != self.zk_profile) {
+            return Err(HostError::PeerDisagrees { what: "batch co-receipt proof profile" });
+        }
+        let trades = crate::co_receipt::verify_batch_edges_with(&batch.edges, &batch.clearing, |b, vk| {
             self.resolve_bushel_leg_circuit(b, vk).map_err(|_| {
                 crate::co_receipt::CoReceiptError::InvalidWitness("batch leg vk not resolvable on host")
             })
         })
         .map_err(|_| HostError::PeerDisagrees { what: "batch co-receipt proof, clearing or balance" })?;
+        batch
+            .verify_matcher_fee(&trades)
+            .map_err(|_| HostError::PeerDisagrees { what: "batch matcher fee claim" })?;
+        let dark = batch
+            .verify_dark_fba()
+            .map_err(|_| HostError::PeerDisagrees { what: "dark auction settlement" })?;
+        if let Some(settled) = &dark {
+            if settled.slots.iter().any(|slot| self.dark_settled_slots.contains(&(settled.auction_id, *slot))) {
+                return Err(HostError::PeerDisagrees { what: "dark auction fill already settled" });
+            }
+        }
+        if let Some(settled) = dark {
+            self.dark_settled_slots.extend(settled.slots.iter().map(|slot| (settled.auction_id, *slot)));
+        }
         let mut last = None;
         for e in &batch.edges {
             let co = &e.co_receipt;
@@ -2995,7 +3512,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld));
         };
         let message = s.message();
-        let unanimous = [ts.payer, ts.payee].iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.auth.verify(*p, &message, tag)));
+        let unanimous = [ts.payer, ts.payee].iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, &message, tag)));
         if !unanimous {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
         }
@@ -4012,7 +4529,7 @@ impl SaltedSparseMerkleObject {
         let circuit = pinned_salted_cell_op_circuit()?;
         let pre_root = self.root();
         let context = salted_cell_context(self.depth, &pre_root, &post_root, &entry, debit, credit);
-        let mut rng = XofRng::from_seed(seed);
+        let mut rng = proof_rng(b"bushel.salted_cell_turn.rng.v1", &seed, &context, &pub_io, &witness);
         let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, mode, &mut rng)
             .map_err(|e| HostError::Circuit(format!("salted cell prove: {e:?}")))?;
         *self = staged;
@@ -4188,6 +4705,332 @@ pub fn apply_salted_sparse_turn_zk(
         return Ok(Err(SparseRefusal::BadZkProof));
     }
     Ok(Ok(root))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bonded cohorts: one member's exit without the others (`PanZk.Bushel.PeerExitModel`)
+// ---------------------------------------------------------------------------------------------
+
+/// Bit of the cell exit in a grant's mask on a cohort's object.
+pub const PEER_EXIT_BIT: u32 = 0;
+
+/// What is fixed when a cohort puts its shared object under an anchor
+/// (`PanZk.Bushel.PeerExitModel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerCohortParams {
+    /// The members. Every checkpoint carries a signature of each.
+    pub cohort: Vec<PrincipalId>,
+    pub asset: BushelId,
+    /// The amount the object holds. The cells paid out never sum to more.
+    pub escrow: u64,
+    pub depth: u32,
+    /// The owner of each cell that can be paid out.
+    pub owners: BTreeMap<u64, PrincipalId>,
+    /// How many eras a shown checkpoint can be replaced by a later one before cells are paid.
+    pub challenge_eras: u64,
+}
+
+impl PeerCohortParams {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = words_bytes(&[
+            self.asset,
+            self.escrow,
+            u64::from(self.depth),
+            self.challenge_eras,
+            self.cohort.len() as u64,
+        ]);
+        out.extend_from_slice(&words_bytes(&self.cohort));
+        for (cell, owner) in &self.owners {
+            out.extend_from_slice(&words_bytes(&[*cell, *owner]));
+        }
+        out
+    }
+
+    fn well_formed(&self) -> bool {
+        let members: BTreeSet<PrincipalId> = self.cohort.iter().copied().collect();
+        !self.cohort.is_empty()
+            && members.len() == self.cohort.len()
+            && self.depth <= SPARSE_MAX_DEPTH
+            && self.escrow < 1 << 63
+            && self.owners.iter().all(|(cell, owner)| *cell >> self.depth == 0 && members.contains(owner))
+    }
+}
+
+/// A checkpoint of a cohort's object (`PanZk.Bushel.CohortCheckpoint`): the sequence number and
+/// the root every member signs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CohortCheckpoint {
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
+    pub seq: u64,
+    pub root: Digest50,
+}
+
+impl CohortCheckpoint {
+    /// The message each member signs. A member signs a root only after replaying the public leaf
+    /// log to it ([`sync_from_public_leaf_deltas`]), so every signer holds the log and no member
+    /// depends on another for the paths of its own cell.
+    pub fn message(&self) -> Digest50 {
+        digest50(
+            b"bushel.peer.checkpoint",
+            &[&words_bytes(&[self.bushel_id, self.instance_id, self.seq]), &self.root],
+        )
+    }
+}
+
+/// The message each member signs to put the object under an anchor: its first checkpoint and
+/// the parameters.
+pub fn peer_open_message(genesis: &CohortCheckpoint, params: &PeerCohortParams) -> Digest50 {
+    digest50(b"bushel.peer.open", &[&genesis.message(), &params.bytes()])
+}
+
+/// What an anchor holds of a cohort's object (`PanZk.Bushel.PeerAnchor`).
+#[derive(Clone)]
+struct PeerCohortHold {
+    params: PeerCohortParams,
+    /// The anchor's copy of the public leaves.
+    object: SaltedSparseMerkleObject,
+    /// The sequence number of the checkpoint the copy is at.
+    seq: u64,
+    /// The era the latest checkpoint was shown; `None` while the cohort runs undisturbed.
+    synced_at_era: Option<u64>,
+    /// The era the first checkpoint was shown. Grants of exits are judged at it.
+    contest_initiated_era: Option<u64>,
+    exited: BTreeSet<u64>,
+    paid: u64,
+    /// The sequence number the next exit call on the object carries.
+    calls: u64,
+}
+
+impl PeerCohortHold {
+    fn commit(&self, bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
+        let era = |e: Option<u64>| e.map_or([0, 0], |e| [1, e]);
+        let (synced, contest) = (era(self.synced_at_era), era(self.contest_initiated_era));
+        let exited: Vec<u64> = self.exited.iter().copied().collect();
+        let mut bytes = self.object.root().to_vec();
+        bytes.extend_from_slice(&words_bytes(&[self.seq, synced[0], synced[1], contest[0], contest[1], self.paid]));
+        bytes.extend_from_slice(&digest50(b"bushel.peer.params", &[&self.params.bytes()]));
+        bytes.extend_from_slice(&words_bytes(&exited));
+        state_commit(bushel_id, instance_id, self.calls, &bytes)
+    }
+}
+
+impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
+    fn peer_commit(&self, bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
+        self.peer_cohorts
+            .get(&(bushel_id, instance_id))
+            .map_or_else(|| vacant_commit(bushel_id, instance_id), |hold| hold.commit(bushel_id, instance_id))
+    }
+
+    /// `CohortWitness.unanimous`: every member's tag on `message` is among `cosigs`.
+    fn cohort_signed(&self, cohort: &[PrincipalId], message: &Digest50, cosigs: &[(PrincipalId, Vec<u8>)]) -> bool {
+        cohort.iter().all(|p| cosigs.iter().any(|(q, tag)| q == p && self.verify_tag(*p, message, tag)))
+    }
+
+    /// The checkpoint sequence number and root this anchor holds of a cohort's object, and the
+    /// amount it has paid out of it.
+    pub fn peer_cohort(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<(u64, Digest50, u64)> {
+        self.peer_cohorts.get(&(bushel_id, instance_id)).map(|h| (h.seq, h.object.root(), h.paid))
+    }
+
+    /// The sequence number the next [`HostOp::PeerExit`] call on a cohort's object carries.
+    pub fn peer_call_seq(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<u64> {
+        self.peer_cohorts.get(&(bushel_id, instance_id)).map(|h| h.calls)
+    }
+
+    /// Put a cohort's shared object under this anchor: the public leaves as they are at the
+    /// first checkpoint, the parameters, and every member's tag on [`peer_open_message`]. The
+    /// escrow enters the object. One journal entry is appended, accepted or refused; the caller
+    /// of a refusal is the first signer.
+    pub fn hold_peer_cohort(
+        &mut self,
+        genesis: &CohortCheckpoint,
+        params: PeerCohortParams,
+        object: SaltedSparseMerkleObject,
+        cosigs: &[(PrincipalId, Vec<u8>)],
+    ) -> Submitted {
+        let (b, i) = (genesis.bushel_id, genesis.instance_id);
+        let commit = self.peer_commit(b, i);
+        let caller = cosigs.first().map_or(0, |c| c.0);
+        if b == META_BUSHEL_ID
+            || !self.classes.contains_key(&b)
+            || self.tabs.contains_key(&(b, i))
+            || self.peer_cohorts.contains_key(&(b, i))
+        {
+            return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget));
+        }
+        if self.frozen(b) {
+            return self.refused(b, i, commit, caller, Refusal::Migration(MigrationRefusal::Frozen));
+        }
+        if !params.well_formed() || object.depth() != params.depth || object.root() != genesis.root {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
+        }
+        if !self.cohort_signed(&params.cohort, &peer_open_message(genesis, &params), cosigs) {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
+        }
+        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
+            Freshness::Fresh => None,
+            Freshness::Stale { lag_eras } => Some(lag_eras),
+            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+        };
+        let deltas = if params.escrow == 0 { Vec::new() } else { vec![AssetDelta { asset: params.asset, delta: params.escrow }] };
+        let hold = PeerCohortHold {
+            params,
+            object,
+            seq: genesis.seq,
+            synced_at_era: None,
+            contest_initiated_era: None,
+            exited: BTreeSet::new(),
+            paid: 0,
+            calls: 1,
+        };
+        let next_commit = hold.commit(b, i);
+        self.peer_cohorts.insert((b, i), hold);
+        self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: b,
+            instance_id: i,
+            nullifier: commit,
+            next_commit,
+            deltas,
+            domain,
+            stale_lag_eras: stale,
+        }))
+    }
+
+    /// Show this anchor a checkpoint of a cohort's object and the public leaf log that leads to
+    /// it from the anchor's copy (`PeerExitModel.syncCheckpoint`). Anyone can show it: the
+    /// authority is the members' tags on the checkpoint. It is accepted when every member signed
+    /// it, it is later than the one the anchor is at (or is that one, shown for the first time),
+    /// no cell has been paid, and replaying the log gives its root
+    /// ([`sync_from_public_leaf_deltas`]). The challenge window starts again from the accepted
+    /// checkpoint, so a member who is shown an old state has the window to show a later one.
+    /// One journal entry is appended, accepted or refused.
+    pub fn sync_peer_checkpoint(
+        &mut self,
+        checkpoint: &CohortCheckpoint,
+        cosigs: &[(PrincipalId, Vec<u8>)],
+        deltas: &[SaltedLeafDelta],
+    ) -> Submitted {
+        let (b, i) = (checkpoint.bushel_id, checkpoint.instance_id);
+        let commit = self.peer_commit(b, i);
+        let caller = cosigs.first().map_or(0, |c| c.0);
+        let Some(hold) = self.peer_cohorts.get(&(b, i)) else {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld));
+        };
+        let signed = self.cohort_signed(&hold.params.cohort, &checkpoint.message(), cosigs);
+        let later = hold.seq < checkpoint.seq || (hold.seq == checkpoint.seq && hold.synced_at_era.is_none());
+        let unpaid = hold.exited.is_empty();
+        let mut object = hold.object.clone();
+        if !signed {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
+        }
+        if !later || !unpaid || sync_from_public_leaf_deltas(&mut object, &checkpoint.root, deltas).is_err() {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
+        }
+        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let stale = match domain.judge(self.anchor.root_era, self.anchor.now_era) {
+            Freshness::Fresh => None,
+            Freshness::Stale { lag_eras } => Some(lag_eras),
+            Freshness::Expired => return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired)),
+        };
+        let now_era = self.anchor.root_era;
+        let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld));
+        };
+        hold.object = object;
+        hold.seq = checkpoint.seq;
+        hold.synced_at_era = Some(now_era);
+        if hold.contest_initiated_era.is_none() {
+            hold.contest_initiated_era = Some(now_era);
+        }
+        let next_commit = hold.commit(b, i);
+        self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: b,
+            instance_id: i,
+            nullifier: commit,
+            next_commit,
+            deltas: Vec::new(),
+            domain,
+            stale_lag_eras: stale,
+        }))
+    }
+
+    /// Pay one cell of a cohort's object to its owner without any other member
+    /// (`PeerExitModel.exitCell`, `contestedPeerExit_unilateral_progress`). The call is a
+    /// [`HostOp::PeerExit`] at the object's current call sequence number, by the owner of the
+    /// cell or under a grant of the owner's that permits [`PEER_EXIT_BIT`]. The grant, a
+    /// companion and the discharges are judged at the era the first checkpoint was shown, so no
+    /// stalling through the challenge window expires them; one that had expired before is still
+    /// refused. The cell is paid when the challenge window of the shown checkpoint has passed,
+    /// the cell has not been paid, the value and salt open its leaf in the anchor's copy, and
+    /// the payout stays within the escrow. One journal entry is appended, accepted or refused.
+    ///
+    /// The cohort's objects stay with the anchor they were put under: an exit is taken on an
+    /// anchor that has since released the bushel as well.
+    pub fn contested_peer_cell_exit(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+        let HostOp::PeerExit { cell, value, salt } = &call.op else {
+            return Err(HostError::WrongOp);
+        };
+        let (cell, value) = (*cell, *value);
+        let (b, i) = (call.bushel_id, call.instance_id);
+        let commit = self.peer_commit(b, i);
+        let caller = call.caller;
+        let now_era = self.anchor.root_era;
+        let Some(hold) = self.peer_cohorts.get(&(b, i)) else {
+            return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld)));
+        };
+        let seq = hold.calls;
+        let freeze_era = hold.contest_initiated_era.map_or(now_era, |c| c.min(now_era));
+        let window_passed = hold
+            .synced_at_era
+            .and_then(|shown| shown.checked_add(hold.params.challenge_eras))
+            .is_some_and(|end| end <= now_era);
+        let owner = hold.params.owners.get(&cell).copied();
+        let exited = hold.exited.contains(&cell);
+        let opens = salted_leaf(value, salt) == hold.object.leaf(cell);
+        let within = hold.paid.checked_add(value).is_some_and(|paid| paid <= hold.params.escrow);
+        let asset = hold.params.asset;
+        let domain = self.classes.get(&b).map_or(OrderingDomain::LocalPeer, |c| c.0.anchor_domain);
+        let (ctx, stale) = match self.authenticate_at_era(call, seq, &domain, freeze_era) {
+            Ok(v) => v,
+            Err(f) => return Ok(self.refused(b, i, commit, caller, Refusal::Auth(f))),
+        };
+        let reason = if !window_passed {
+            Some(OffSpineRefusal::ChallengeOpen)
+        } else if owner != Some(ctx.acts_for_self((b, i), PEER_EXIT_BIT)) {
+            Some(OffSpineRefusal::CellNotOwned)
+        } else if exited {
+            Some(OffSpineRefusal::CellExited)
+        } else if !opens {
+            Some(OffSpineRefusal::BadCellOpening)
+        } else if !within {
+            Some(OffSpineRefusal::EscrowExceeded)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(reason)));
+        }
+        let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
+            return Ok(self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotHeld)));
+        };
+        hold.exited.insert(cell);
+        hold.paid += value;
+        hold.calls += 1;
+        let next_commit = hold.commit(b, i);
+        self.consumed_discharges.extend(ctx.discharges.iter().map(DischargeToken::key));
+        let deltas = if value == 0 { Vec::new() } else { vec![AssetDelta { asset, delta: 0u64.wrapping_sub(value) }] };
+        Ok(self.append(LogEntry::Accepted(AcceptedReceipt {
+            bushel_id: b,
+            instance_id: i,
+            nullifier: commit,
+            next_commit,
+            deltas,
+            domain,
+            stale_lag_eras: stale,
+        })))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4569,7 +5412,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         turn: &CapTurn,
         tag: &[u8],
     ) -> Result<Submitted, CapRefusal> {
-        if !self.auth.verify(actor, &cap_turn_message(actor, seq, turn), tag) {
+        if !self.verify_tag(actor, &cap_turn_message(actor, seq, turn), tag) {
             return Err(CapRefusal::BadTurnTag);
         }
         let current = self.caps.turns.entry(actor).or_insert(0);
@@ -5070,7 +5913,7 @@ mod tests {
                 call_bind: None,
                 expiry_era,
             };
-            SignedDischarge { token, tag: k.tag(tagger, &discharge_message(&token)).unwrap() }
+            SignedDischarge { token, tag: k.tag(tagger, &discharge_message(&token)).unwrap(), zktls: None }
         };
         let settle = |discharges: Vec<SignedDischarge>| {
             let evidence = CallEvidence { amplifier: None, discharges };
@@ -5095,6 +5938,110 @@ mod tests {
         let chain = vec![link(&k, &own, grant.clone()), link(&k, &grant, shed)];
         let c = signed(&k, STRANGER, PAYER, chain, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
         assert_eq!(h.submit(&c).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_zktls_oracle_caveat_is_discharged_only_by_a_notarized_framed_record_carrying_its_attested_bytes() {
+        use crate::zktls_oracle::tests::{ATTESTED, FABRICATED, Proxy, attested_with_borrowed_proof, oracle_record, transcript};
+        use crate::zktls_oracle::{ZkTlsOracleCaveat, ZkTlsTranscript, zktls_discharge_message};
+        use panzk_zktls::BinZkProfile;
+
+        let (mut h, k) = host_with_tab(5);
+        let (pt, offset) = oracle_record("187.42", "", None, 0x17);
+        // The administrator is the notary of caveat 91. Its terms pin the co-signing proxy's
+        // ML-DSA-44 key, the server name and a freshness window; the host checks the proxy's
+        // attestation, the response's framing and that the record says the attested price.
+        let proxy = Proxy::new(0x11);
+        let caveat = proxy.caveat(ADMIN, 91, offset, ATTESTED);
+        assert_eq!(caveat.profile, BinZkProfile::Standard128);
+        // Terms nobody but the notary can register, and that never change afterwards.
+        let forged = k.tag(PAYEE, &caveat.digest()).unwrap();
+        assert_eq!(h.register_zktls_oracle_caveat(caveat.clone(), &forged), Err(AuthFailure::BadOracleCaveat));
+        let reg = k.tag(ADMIN, &caveat.digest()).unwrap();
+        assert_eq!(h.register_zktls_oracle_caveat(caveat.clone(), &reg), Ok(()));
+        // Neither a shorter slice nor another proxy key can be swapped in later.
+        let laxer = ZkTlsOracleCaveat { attested_slice: b"\"price\"".to_vec(), ..caveat.clone() };
+        let laxer_tag = k.tag(ADMIN, &laxer.digest()).unwrap();
+        assert_eq!(h.register_zktls_oracle_caveat(laxer, &laxer_tag), Err(AuthFailure::BadOracleCaveat));
+        let own_proxy = Proxy::new(0x99);
+        let repinned = own_proxy.caveat(ADMIN, 91, offset, ATTESTED);
+        let repinned_tag = k.tag(ADMIN, &repinned.digest()).unwrap();
+        assert_eq!(h.register_zktls_oracle_caveat(repinned, &repinned_tag), Err(AuthFailure::BadOracleCaveat));
+        assert_eq!(h.zktls_oracle_caveat(ADMIN, 91), Some(&caveat));
+
+        let grant = AuthGrant { caveats: vec![ThirdPartyCaveat { verifier: ADMIN, caveat_id: 91 }], ..payee_grant(1 << TAB_SETTLE_BIT, 0, 500) };
+        let own = AuthGrant::own(PAYER);
+        let token = |nonce: u64| DischargeToken {
+            verifier: ADMIN,
+            caveat_id: 91,
+            subject: PAYEE,
+            target_scope: GrantScope::Object(TAB_BUSHEL, 1),
+            discharge_nonce: nonce,
+            call_bind: None,
+            expiry_era: 9,
+        };
+        let notarised = |nonce: u64, t: &ZkTlsTranscript| {
+            let message = zktls_discharge_message(&token(nonce), &t.wire_commitment().unwrap());
+            SignedDischarge { token: token(nonce), tag: k.tag(ADMIN, &message).unwrap(), zktls: Some(Box::new(t.clone())) }
+        };
+        let settle = |discharges: Vec<SignedDischarge>| {
+            let evidence = CallEvidence { amplifier: None, discharges };
+            signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 1, HostOp::Tab(TabOp::Settle { tick: 5 }))
+        };
+        let refused = |h: &mut BushelHost<MacKeyring, AnyFloor>, d: SignedDischarge| h.submit(&settle(vec![d])).unwrap().refusal();
+        let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
+        let honest = transcript(&proxy, [0x44; 32], &pt, offset);
+
+        // The notary's plain discharge, with no transcript: its word about the content is not asked.
+        let plain = SignedDischarge { token: token(1), tag: k.tag(ADMIN, &discharge_message(&token(1))).unwrap(), zktls: None };
+        assert_eq!(refused(&mut h, plain), bad_transcript);
+        // A transcript the notary did not vouch for: the holder tagging it itself, and the
+        // notary's tag for another record.
+        let self_vouched = SignedDischarge {
+            tag: k.tag(PAYEE, &zktls_discharge_message(&token(2), &honest.wire_commitment().unwrap())).unwrap(),
+            ..notarised(2, &honest)
+        };
+        assert_eq!(refused(&mut h, self_vouched), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
+        let mut tampered = honest.clone();
+        tampered.response_ciphertext[offset] ^= 1;
+        let swapped_record = SignedDischarge { zktls: Some(Box::new(tampered.clone())), ..notarised(3, &honest) };
+        assert_eq!(refused(&mut h, swapped_record), Some(Refusal::Auth(AuthFailure::BadDischargeTag)));
+        // A record the proxy never attested, even when the notary tags the token for it: the
+        // attested ciphertext with one byte flipped, and a response the holder wrote, encrypted
+        // under a key of its own, signed for with an ML-DSA key of its own and proved validly.
+        assert_eq!(refused(&mut h, notarised(4, &tampered)), bad_transcript);
+        let (dearer_pt, dearer_at) = oracle_record("987.42", "", None, 0x17);
+        assert_eq!((dearer_pt.len(), dearer_at, FABRICATED.len()), (pt.len(), offset, ATTESTED.len()));
+        let fabricated = transcript(&own_proxy, [0x66; 32], &dearer_pt, dearer_at);
+        assert_eq!(refused(&mut h, notarised(5, &fabricated)), bad_transcript);
+        // Records the server did send and the proxy did attest, but whose framing is refused: a
+        // chunked body, a `Content-Length` short of the record, and a handshake record.
+        let (chunked, _) = oracle_record("187.42", "Transfer-Encoding: chunked\r\n", None, 0x17);
+        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &chunked, &honest))), bad_transcript);
+        let (short, _) = oracle_record("187.42", "", Some(20), 0x17);
+        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &short, &honest))), bad_transcript);
+        let (handshake, _) = oracle_record("187.42", "", None, 0x16);
+        assert_eq!(refused(&mut h, notarised(5, &attested_with_borrowed_proof(&proxy, [0x44; 32], &handshake, &honest))), bad_transcript);
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+        assert!(!h.discharge_consumed(ADMIN, 4));
+        assert!(!h.discharge_consumed(ADMIN, 5));
+
+        // The notarized record with its Standard128 proof discharges the caveat, once.
+        assert!(h.submit(&settle(vec![notarised(6, &honest)])).unwrap().accepted().is_some());
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
+        assert!(h.discharge_consumed(ADMIN, 6));
+        let again = {
+            let evidence = CallEvidence { amplifier: None, discharges: vec![notarised(6, &honest)] };
+            signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }))
+        };
+        assert_eq!(h.submit(&again).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeReplayed)));
+        // A transcript on a caveat that asks for none is refused, not ignored.
+        let stray = DischargeToken { caveat_id: 77, ..token(7) };
+        let stray = SignedDischarge { token: stray, tag: k.tag(ADMIN, &discharge_message(&stray)).unwrap(), zktls: Some(Box::new(honest)) };
+        let evidence = CallEvidence { amplifier: None, discharges: vec![stray] };
+        let c = signed_with(&k, PAYEE, PAYER, vec![link(&k, &own, grant.clone())], evidence, (TAB_BUSHEL, 1), 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
+        assert_eq!(h.submit(&c).unwrap().refusal(), bad_transcript);
         assert!(h.verify_log());
     }
 
@@ -5129,7 +6076,7 @@ mod tests {
                 call_bind,
                 expiry_era: 20,
             };
-            SignedDischarge { token, tag: k.tag(ADMIN, &discharge_message(&token)).unwrap() }
+            SignedDischarge { token, tag: k.tag(ADMIN, &discharge_message(&token)).unwrap(), zktls: None }
         };
         let settle_on = |inst: InstanceId, seq: u64, tick: u64, discharges: Vec<SignedDischarge>| {
             signed_with(
@@ -5257,7 +6204,8 @@ mod tests {
     /// `1` open at sequence number `1`.
     fn host_on(domain: OrderingDomain) -> (BushelHost<MacKeyring, AnyFloor>, MacKeyring) {
         let k = keyring();
-        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 })
+            .with_zk_profile(BinZkProfile::Everyday80);
         h.set_home(domain);
         let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class_on(domain), cert: vec![3u8; 50] });
         assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
@@ -6132,7 +7080,7 @@ mod tests {
         let (mut h, k) = host_with_tab(10);
         let payword_id = [0x42u8; 32];
         let allowance_id = [0xA1u8; 32];
-        let chain_id = bushel_tab_chain_id(TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let chain_id = bushel_tab_chain_id(&UNBOUND_HOST_ID, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
         let max_ticks = 200u32;
         let fee_per_tick = 5u64; // 200 * 5 = 1000 == tab.budget
 
@@ -6164,6 +7112,15 @@ mod tests {
         let bad_pin = signed(&k, STRANGER, STRANGER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pw_params));
         assert_eq!(h.submit(&bad_pin).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::UnauthorizedCaller)));
 
+        // A chain of another ledger (any `chain_id` but this escrow's own) is not pinned here.
+        let foreign = TabPaywordParams { chain_id: [0x5Au8; 32], ..pw_params };
+        let foreign_pin = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::PinPayword(foreign));
+        assert_eq!(
+            h.submit(&foreign_pin).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::ForeignChainId))
+        );
+        assert!(h.tab_payword(TAB_BUSHEL, 1).is_none());
+
         // Payer pins `pay_root` onto open Tab escrow `(TAB_BUSHEL, 1)`.
         let pin = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pw_params));
         assert!(h.submit(&pin).unwrap().accepted().is_some());
@@ -6178,28 +7135,62 @@ mod tests {
         assert_eq!(&v10_wire[0..8], &TAB_VOUCHER_WIRE_MAGIC);
         assert_eq!(v10_wire.len(), TAB_VOUCHER_WIRE_BYTES);
 
+        // The worker the anchor records directs each settlement; nobody else can.
+        let by = |who: PrincipalId, wire: &[u8; TAB_VOUCHER_WIRE_BYTES]| PaywordPayout {
+            binding: PAYWORD_PAYOUT_LEDGER,
+            worker_tag: k
+                .tag(who, &payword_payout_message(TAB_BUSHEL, 1, wire, &PAYWORD_PAYOUT_LEDGER))
+                .unwrap(),
+        };
+        for thief in [STRANGER, PAYER] {
+            assert_eq!(
+                h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire, &by(thief, &v10_wire)).unwrap().refusal(),
+                Some(Refusal::Payword(PaywordRefusal::PayeeNotWorker))
+            );
+        }
+        // The worker's tag aims one payout: carried with another binding it settles nothing.
+        let redirected = PaywordPayout { binding: [7u8; 50], ..by(PAYEE, &v10_wire) };
+        assert_eq!(
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire, &redirected).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::PayeeNotWorker))
+        );
+        let stolen = signed(
+            &k,
+            STRANGER,
+            STRANGER,
+            Vec::new(),
+            (TAB_BUSHEL, 1),
+            2,
+            HostOp::SettlePaywordVoucher { voucher_bytes: v10_wire },
+        );
+        assert_eq!(
+            h.submit(&stolen).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::PayeeNotWorker))
+        );
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+
         // Tampered magic, tampered preimage, and wrong tab_id MUST all be refused!
         let mut bad_magic = v10_wire;
         bad_magic[0] ^= 1;
         assert_eq!(
-            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_magic).unwrap().refusal(),
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_magic, &by(PAYEE, &bad_magic)).unwrap().refusal(),
             Some(Refusal::Payword(PaywordRefusal::MalformedVoucher))
         );
         let mut bad_pre = v10_wire;
         bad_pre[90] ^= 1;
         assert_eq!(
-            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_pre).unwrap().refusal(),
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_pre, &by(PAYEE, &bad_pre)).unwrap().refusal(),
             Some(Refusal::Payword(PaywordRefusal::InvalidPreimage))
         );
         let mut bad_tid = v10_wire;
         bad_tid[10] ^= 1;
         assert_eq!(
-            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_tid).unwrap().refusal(),
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &bad_tid, &by(PAYEE, &bad_tid)).unwrap().refusal(),
             Some(Refusal::Payword(PaywordRefusal::TabIdMismatch))
         );
 
         // Honest `108 B` `DVCH0001` settlement advances `settled` by `10 * 5 = 50` and emits `-50` delta!
-        let sub10 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire).unwrap();
+        let sub10 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire, &by(PAYEE, &v10_wire)).unwrap();
         assert_eq!(sub10.accepted().unwrap().deltas, paid(50));
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 50);
         assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 10);
@@ -6207,7 +7198,7 @@ mod tests {
 
         // Replaying the same `v10` voucher is refused (`StaleOrOutOfRange`).
         assert_eq!(
-            h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire).unwrap().refusal(),
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &v10_wire, &by(PAYEE, &v10_wire)).unwrap().refusal(),
             Some(Refusal::Payword(PaywordRefusal::StaleOrOutOfRange))
         );
 
@@ -6223,12 +7214,12 @@ mod tests {
         }
         let v50_wire = verifier.current_voucher().to_wire_bytes();
         assert_eq!(
-            h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire).unwrap().refusal(),
+            h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire, &by(PAYEE, &v50_wire)).unwrap().refusal(),
             Some(Refusal::Payword(PaywordRefusal::StepTooLarge))
         );
-        let sub35 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v35_wire).unwrap();
+        let sub35 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v35_wire, &by(PAYEE, &v35_wire)).unwrap();
         assert_eq!(sub35.accepted().unwrap().deltas, paid(25 * fee_per_tick));
-        let sub50 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire).unwrap();
+        let sub50 = h.settle_payword_voucher(TAB_BUSHEL, 1, &v50_wire, &by(PAYEE, &v50_wire)).unwrap();
         assert_eq!(sub50.accepted().unwrap().deltas, paid(15 * fee_per_tick));
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 50 * fee_per_tick);
         assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 50);
@@ -6276,6 +7267,134 @@ mod tests {
         let r2 = anchor.exit_contested(&[call2]).unwrap();
         assert_eq!(r2.accepted().unwrap().deltas, paid(200));
         assert_eq!(anchor.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
+        assert!(anchor.verify_log());
+    }
+
+    /// Three members share an object off-spine. One stops signing. The last checkpoint all three
+    /// signed and its public leaf log take each of the others' cells to the anchor: an old
+    /// checkpoint is replaced inside the challenge window, a stalled grant is judged at the era
+    /// the contest began, and no cell is paid twice or on another member's word.
+    #[test]
+    fn a_silent_cohort_member_cannot_hold_the_other_members_cells() {
+        const COHORT: InstanceId = 5;
+        let (alice, bob, carol) = (PAYER, PAYEE, STRANGER);
+        let (mut anchor, k) = host_on(SPINE);
+        anchor.set_anchor(AnchorView { root_era: 10, now_era: 10 });
+        let depth = 8;
+        let salts = [[0xA1u8; 32], [0xB1u8; 32], [0xC1u8; 32]];
+        let mut object = SaltedSparseMerkleObject::new(depth).unwrap();
+        for (cell, value) in [(0u64, 100u64), (1, 50), (2, 25)] {
+            assert!(object.set_leaf(cell, salted_leaf(value, &salts[cell as usize])));
+        }
+        let params = PeerCohortParams {
+            cohort: vec![alice, bob, carol],
+            asset: TAB_BUSHEL,
+            escrow: 175,
+            depth,
+            owners: [(0, alice), (1, bob), (2, carol)].into_iter().collect(),
+            challenge_eras: 4,
+        };
+        let genesis = CohortCheckpoint { bushel_id: TAB_BUSHEL, instance_id: COHORT, seq: 0, root: object.root() };
+        let sign = |who: &[PrincipalId], message: &Digest50| -> Vec<(PrincipalId, Vec<u8>)> {
+            who.iter().map(|p| (*p, k.tag(*p, message).unwrap())).collect()
+        };
+        let all = [alice, bob, carol];
+
+        // Two of three tags do not put the object under the anchor; three do, and the escrow enters.
+        let open = peer_open_message(&genesis, &params);
+        let refused = anchor.hold_peer_cohort(&genesis, params.clone(), object.clone(), &sign(&[alice, bob], &open));
+        assert_eq!(refused.refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NotUnanimous)));
+        let opened = anchor.hold_peer_cohort(&genesis, params, object.clone(), &sign(&all, &open));
+        assert_eq!(opened.accepted().unwrap().deltas, vec![AssetDelta { asset: TAB_BUSHEL, delta: 175 }]);
+
+        // Off-spine, Alice pays Bob 30. Both written leaves are public; all three sign the root.
+        let (salt_a2, salt_b2) = ([0xA2u8; 32], [0xB2u8; 32]);
+        let log = [
+            SaltedLeafDelta { index: 0, new_leaf: salted_leaf(70, &salt_a2) },
+            SaltedLeafDelta { index: 1, new_leaf: salted_leaf(80, &salt_b2) },
+        ];
+        let mut bob_view = object.clone();
+        for d in &log {
+            assert!(bob_view.set_leaf(d.index, d.new_leaf));
+        }
+        let cp1 = CohortCheckpoint { bushel_id: TAB_BUSHEL, instance_id: COHORT, seq: 1, root: bob_view.root() };
+        let cp1_sigs = sign(&all, &cp1.message());
+        // Carol signs nothing from here on, so no later step of the cohort is unanimous.
+        let exit = |host: &BushelHost<MacKeyring, AnyFloor>, who: PrincipalId, cell: u64, value: u64, salt: LeafSalt| {
+            let seq = host.peer_call_seq(TAB_BUSHEL, COHORT).unwrap();
+            signed(&k, who, who, Vec::new(), (TAB_BUSHEL, COHORT), seq, HostOp::PeerExit { cell, value, salt })
+        };
+        let off_spine = |r: OffSpineRefusal| Some(Refusal::OffSpine(r));
+
+        // Before any checkpoint is shown no cell is paid.
+        let early = exit(&anchor, bob, 1, 50, salts[1]);
+        assert_eq!(anchor.contested_peer_cell_exit(&early).unwrap().refusal(), off_spine(OffSpineRefusal::ChallengeOpen));
+
+        // Alice shows the old state, in which she still has 100.
+        anchor.set_anchor(AnchorView { root_era: 20, now_era: 20 });
+        let stale_sigs = sign(&all, &genesis.message());
+        assert!(anchor.sync_peer_checkpoint(&genesis, &stale_sigs, &[]).accepted().is_some());
+        // Shown again it does not restart the window, and a checkpoint Carol never signed is none.
+        assert_eq!(anchor.sync_peer_checkpoint(&genesis, &stale_sigs, &[]).refusal(), off_spine(OffSpineRefusal::BrokenChain));
+        let cp2 = CohortCheckpoint { seq: 2, ..cp1 };
+        assert_eq!(
+            anchor.sync_peer_checkpoint(&cp2, &sign(&[alice, bob], &cp2.message()), &log).refusal(),
+            off_spine(OffSpineRefusal::NotUnanimous)
+        );
+
+        // Bob shows the later checkpoint inside the window, with the log every signer holds. A
+        // log that does not lead to the signed root is refused and leaves the anchor's copy.
+        anchor.set_anchor(AnchorView { root_era: 22, now_era: 22 });
+        assert_eq!(anchor.sync_peer_checkpoint(&cp1, &cp1_sigs, &log[..1]).refusal(), off_spine(OffSpineRefusal::BrokenChain));
+        assert!(anchor.sync_peer_checkpoint(&cp1, &cp1_sigs, &log).accepted().is_some());
+        assert_eq!(anchor.peer_cohort(TAB_BUSHEL, COHORT), Some((1, cp1.root, 0)));
+
+        // The window runs from the later checkpoint: at era 25 it is open, at era 26 it is not.
+        anchor.set_anchor(AnchorView { root_era: 25, now_era: 25 });
+        let bob_exit = exit(&anchor, bob, 1, 80, salt_b2);
+        assert_eq!(anchor.contested_peer_cell_exit(&bob_exit).unwrap().refusal(), off_spine(OffSpineRefusal::ChallengeOpen));
+        anchor.set_anchor(AnchorView { root_era: 60, now_era: 60 });
+
+        // Alice's old 100 no longer opens her cell, and Alice does not act for Bob's cell.
+        let old = exit(&anchor, alice, 0, 100, salts[0]);
+        assert_eq!(anchor.contested_peer_cell_exit(&old).unwrap().refusal(), off_spine(OffSpineRefusal::BadCellOpening));
+        let theft = exit(&anchor, alice, 1, 80, salt_b2);
+        assert_eq!(anchor.contested_peer_cell_exit(&theft).unwrap().refusal(), off_spine(OffSpineRefusal::CellNotOwned));
+
+        // Bob's delegate holds a grant that expired at era 30: live when the contest began at
+        // era 20, long expired at era 60 where the exit lands. It is judged at era 20.
+        let own = AuthGrant::own(bob);
+        let grant = AuthGrant {
+            root: bob,
+            holder: ADMIN,
+            scope: GrantScope::Object(TAB_BUSHEL, COHORT),
+            ops_mask: 1 << PEER_EXIT_BIT,
+            offset: 0,
+            cap: u64::MAX,
+            expiry_era: 30,
+            caveats: Vec::new(),
+        };
+        let pre_expired = AuthGrant { expiry_era: 19, ..grant.clone() };
+        let seq = anchor.peer_call_seq(TAB_BUSHEL, COHORT).unwrap();
+        let op = HostOp::PeerExit { cell: 1, value: 80, salt: salt_b2 };
+        let dead = signed(&k, ADMIN, bob, vec![link(&k, &own, pre_expired)], (TAB_BUSHEL, COHORT), seq, op.clone());
+        assert_eq!(anchor.contested_peer_cell_exit(&dead).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::GrantExpired)));
+        let delegated = signed(&k, ADMIN, bob, vec![link(&k, &own, grant)], (TAB_BUSHEL, COHORT), seq, op);
+        let paid = anchor.contested_peer_cell_exit(&delegated).unwrap();
+        assert_eq!(paid.accepted().unwrap().deltas, vec![AssetDelta { asset: TAB_BUSHEL, delta: 0u64.wrapping_sub(80) }]);
+
+        // A cell is paid once; Alice's exit does not wait on Bob's or on Carol.
+        let again = exit(&anchor, bob, 1, 80, salt_b2);
+        assert_eq!(anchor.contested_peer_cell_exit(&again).unwrap().refusal(), off_spine(OffSpineRefusal::CellExited));
+        let alice_exit = exit(&anchor, alice, 0, 70, salt_a2);
+        let paid = anchor.contested_peer_cell_exit(&alice_exit).unwrap();
+        assert_eq!(paid.accepted().unwrap().deltas, vec![AssetDelta { asset: TAB_BUSHEL, delta: 0u64.wrapping_sub(70) }]);
+        assert_eq!(anchor.peer_cohort(TAB_BUSHEL, COHORT), Some((1, cp1.root, 150)));
+        // Once a cell is paid the shown checkpoint is final.
+        assert_eq!(
+            anchor.sync_peer_checkpoint(&cp2, &sign(&all, &cp2.message()), &[]).refusal(),
+            off_spine(OffSpineRefusal::BrokenChain)
+        );
         assert!(anchor.verify_log());
     }
 
@@ -6386,8 +7505,13 @@ mod tests {
         let (pub_io, witness, rest) = salted_cell_witness(40, &salt, 40, 0, &[0x5B; 32]).unwrap().unwrap();
         assert_eq!(rest, 0);
         let circuit = pinned_salted_cell_op_circuit().unwrap();
-        let (nf, cm) = (digest50(b"test.exit.nf", &[&[1]]), digest50(b"test.exit.cm", &[&[1]]));
+        // The proof's last words carry the instance's state before and after: the old and new leaf.
+        let (pre, cm) = (salted_leaf(40, &salt), salted_leaf(0, &[0x5B; 32]));
+        assert_eq!(class_turn_states(&pub_io), Some((pre, cm)));
+        let nf = digest50(b"test.exit.nf", &[&[1]]);
         let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io.clone(), &witness, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        h.open_class_instance(TAB_BUSHEL, 3, pre).unwrap();
+        assert_eq!(h.open_class_instance(TAB_BUSHEL, 3, cm), Err(ClassTurnRefusal::Replayed));
 
         // Under the current table nothing can be proved: its circuit was withheld.
         let current = ClassTurn { under_vk: ms.vk, method_circuit: withheld, ..exit.clone() };
@@ -6401,14 +7525,251 @@ mod tests {
         // Another table is refused outright.
         let elsewhere = ClassTurn { under_vk: [0x42; 50], ..exit.clone() };
         assert_eq!(h.accept_class_turn(&elsewhere).unwrap_err(), ClassTurnRefusal::TableNotAdmitted);
-        // A proof moved to another instance does not verify.
+        // The host verifies at its own profile, `Standard128` unless built otherwise: a turn
+        // that names another is refused, whatever its proof.
+        assert_eq!(h.zk_profile(), BinZkProfile::Standard128);
+        assert_eq!(h.accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::ProfileMismatch);
+        let h = h.with_zk_profile(SALTED_PROFILE);
+        let relabelled = ClassTurn { profile: BinZkProfile::Standard128, ..exit.clone() };
+        assert_eq!(h.clone().accept_class_turn(&relabelled).unwrap_err(), ClassTurnRefusal::ProfileMismatch);
+        // The backend is the host's too: a prover cannot pick it.
+        assert_eq!(h.zk_pcs_mode(), ZkPcsMode::Ligero);
+        assert_eq!(h.clone().accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::ModeMismatch);
+        let mut h = h.with_zk_pcs_mode(SALTED_MODE);
+        // An instance nobody opened takes no turn; once opened, a proof moved to it does not verify.
         let moved = ClassTurn { instance_id: 4, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&moved).unwrap_err(), ClassTurnRefusal::UnknownInstance);
+        h.open_class_instance(TAB_BUSHEL, 4, pre).unwrap();
         assert_eq!(h.accept_class_turn(&moved).unwrap_err(), ClassTurnRefusal::BadProof);
+        // The journaled commitment is the proof's post-state, not one the prover names.
+        let renamed = ClassTurn { next_commit: [0x99; 50], ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&renamed).unwrap_err(), ClassTurnRefusal::StateNotBound);
+        // A proof from a state the host does not record for the instance is refused.
+        h.open_class_instance(TAB_BUSHEL, 5, cm).unwrap();
+        let elsewhere_state = ClassTurn { instance_id: 5, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&elsewhere_state).unwrap_err(), ClassTurnRefusal::StateNotBound);
 
-        // The unilateral exit under the floor is accepted and journaled, once.
+        // The unilateral exit under the floor is accepted and journaled, once, and moves the
+        // instance to the proved post-state.
         let acc = h.accept_class_turn(&exit).unwrap();
         assert_eq!(acc.accepted().map(|r| (r.nullifier, r.next_commit)), Some((nf, cm)));
+        assert_eq!(h.class_instance_state(TAB_BUSHEL, 3), Some(&cm));
         assert_eq!(h.accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::Replayed);
         assert!(h.verify_log());
+    }
+
+    #[test]
+    fn a_floor_exit_carries_its_own_floor_when_the_host_holds_none() {
+        let k = keyring();
+        let method = |selector: u64, circuit: Digest50| MethodEntry { selector, circuit, confluent: false, reads_era: false };
+        let exit_circuit = *pinned_salted_cell_op_circuit().unwrap().digest50();
+        let other_circuit = *crate::co_receipt::pinned_buyer_leg_circuit().unwrap().digest50();
+        let floor_table = vec![method(EXIT_METHOD_BIT | 1, exit_circuit), method(2, other_circuit)];
+        let floor = table_digest(&floor_table);
+        let genesis = MetaState { vk: floor, floor_spec: floor, method_table: floor_table.clone(), ..class(Vec::new()) };
+        // The host never registers the floor table nor any method circuit.
+        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 })
+            .with_zk_profile(SALTED_PROFILE)
+            .with_zk_pcs_mode(SALTED_MODE);
+        let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis, cert: floor.to_vec() });
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+        let withheld = [0x77u8; 50];
+        let new_table = vec![method(EXIT_METHOD_BIT | 1, withheld)];
+        let up = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: new_table.clone(), new_layout: LAYOUT, cert: floor.to_vec() }));
+        assert!(h.upgrade_bushel_vk(&up).unwrap().accepted().is_some());
+        let ms = h.class(TAB_BUSHEL).unwrap().clone();
+        assert_eq!((ms.vk, ms.floor_spec), (table_digest(&new_table), floor));
+        assert!(h.floor_table(&floor).is_none() && h.floor_table(&ms.vk).is_none());
+        assert!(h.method_circuit(&withheld).is_none() && h.method_circuit(&exit_circuit).is_none());
+
+        let salt = [0x5Au8; 32];
+        let (pub_io, witness, _) = salted_cell_witness(40, &salt, 40, 0, &[0x5B; 32]).unwrap().unwrap();
+        let (pre, cm) = (salted_leaf(40, &salt), salted_leaf(0, &[0x5B; 32]));
+        let nf = digest50(b"test.carried_exit.nf", &[&[1]]);
+        let circuit = pinned_salted_cell_op_circuit().unwrap();
+        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io, &witness, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        h.open_class_instance(TAB_BUSHEL, 3, pre).unwrap();
+
+        // The operator withholds both tables: the plain path is refused.
+        assert_eq!(h.accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::TableNotAdmitted);
+        let current = ClassTurn { under_vk: ms.vk, method_circuit: withheld, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&current).unwrap_err(), ClassTurnRefusal::CircuitWithheld);
+
+        // What a user may carry is pinned by the class's `floor_spec`, not by the user.
+        let forged_table = vec![method(EXIT_METHOD_BIT | 1, exit_circuit)];
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&exit, forged_table, SALTED_CELL_OP_SLBC).unwrap_err(),
+            ClassTurnRefusal::TableNotAdmitted
+        );
+        // Carried code is for floor exits only: not for the current table, not for a non-exit.
+        let under_current = ClassTurn { under_vk: ms.vk, ..exit.clone() };
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&under_current, floor_table.clone(), SALTED_CELL_OP_SLBC).unwrap_err(),
+            ClassTurnRefusal::TableNotAdmitted
+        );
+        let non_exit = ClassTurn { method_circuit: other_circuit, ..exit.clone() };
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&non_exit, floor_table.clone(), SALTED_CELL_OP_SLBC).unwrap_err(),
+            ClassTurnRefusal::FloorAdmitsExitsOnly
+        );
+        // The carried bytes must load to exactly the circuit the exit method names.
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), crate::zklean::DEFAULT_SLBC).unwrap_err(),
+            ClassTurnRefusal::SuppliedCircuitMismatch
+        );
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), &SALTED_CELL_OP_SLBC[..64]).unwrap_err(),
+            ClassTurnRefusal::SuppliedCircuitMismatch
+        );
+        // A refused carry keeps nothing.
+        assert!(h.floor_table(&floor).is_none() && h.method_circuit(&exit_circuit).is_none());
+        // A carried exit is still a proof of this statement: moved to another instance it fails.
+        h.open_class_instance(TAB_BUSHEL, 4, pre).unwrap();
+        let moved = ClassTurn { instance_id: 4, ..exit.clone() };
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&moved, floor_table.clone(), SALTED_CELL_OP_SLBC).unwrap_err(),
+            ClassTurnRefusal::BadProof
+        );
+
+        // With the floor table and circuit it carries, the user exits unilaterally.
+        let acc = h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), SALTED_CELL_OP_SLBC).unwrap();
+        assert_eq!(acc.accepted().map(|r| (r.nullifier, r.next_commit)), Some((nf, cm)));
+        assert_eq!(h.class_instance_state(TAB_BUSHEL, 3), Some(&cm));
+        assert_eq!(
+            h.submit_floor_exit_with_witness_circuit(&exit, floor_table.clone(), SALTED_CELL_OP_SLBC).unwrap_err(),
+            ClassTurnRefusal::Replayed
+        );
+        // The carried floor is now kept: the next exit needs to carry nothing, and registering
+        // the same table again does not drop or replace it.
+        assert_eq!(h.floor_table(&floor), Some(floor_table.as_slice()));
+        assert!(h.method_circuit(&exit_circuit).is_some());
+        assert_eq!(h.register_floor_table(floor_table.clone()), floor);
+        assert_eq!(h.floor_table(&floor), Some(floor_table.as_slice()));
+        let (pub_io2, witness2, _) = salted_cell_witness(40, &salt, 40, 0, &[0x5C; 32]).unwrap().unwrap();
+        let cm2 = salted_leaf(0, &[0x5C; 32]);
+        let nf2 = digest50(b"test.carried_exit.nf", &[&[2]]);
+        let second = prove_class_turn(circuit, TAB_BUSHEL, 4, floor, nf2, cm2, pub_io2, &witness2, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+        assert_eq!(h.accept_class_turn(&second).unwrap().accepted().map(|r| r.next_commit), Some(cm2));
+        assert!(h.verify_log());
+    }
+
+    #[test]
+    fn one_seed_reused_across_two_turns_gives_independent_prover_randomness() {
+        let draw = |ctx: &[u8], pub_io: &[u64], witness: &[u64]| {
+            let mut rng = proof_rng(b"bushel.class_turn.rng.v1", &[9; 32], ctx, pub_io, witness);
+            let mut out = [0u8; 64];
+            rng.fill(&mut out);
+            out
+        };
+        let base = draw(b"ctx", &[1, 2], &[3, 4]);
+        // The same statement and witness re-proved: the same randomness, nothing new disclosed.
+        assert_eq!(base, draw(b"ctx", &[1, 2], &[3, 4]));
+        // Another nullifier or post-state (context), pre-state (public words) or witness: fresh.
+        assert_ne!(base, draw(b"ctx'", &[1, 2], &[3, 4]));
+        assert_ne!(base, draw(b"ctx", &[1, 3], &[3, 4]));
+        assert_ne!(base, draw(b"ctx", &[1, 2], &[3, 5]));
+        // Framing is length-prefixed: moving a word between public words and witness is fresh too.
+        assert_ne!(base, draw(b"ctx", &[1, 2, 3], &[4]));
+    }
+
+    /// Two deployments that enrol the same principals under the same keys: a call tagged for one
+    /// is no call on the other, the tab chain of one is foreign to the other, and the worker's
+    /// payout tag for one settles nothing on the other.
+    #[test]
+    fn a_tag_or_tab_chain_made_for_one_host_is_refused_on_another() {
+        use dregg_tab::{CheckpointedTabPayer, TabTickVerifier};
+
+        const HOST_A: HostId = [0xA1; 32];
+        const HOST_B: HostId = [0xB2; 32];
+        let k = keyring();
+        let call_for = |host: &HostId, caller: PrincipalId, target: (BushelId, InstanceId), seq: u64, op: HostOp| {
+            let mut c: SignedCall = SignedCall {
+                caller,
+                root: caller,
+                authority: CallAuthority::Chain(Vec::new()),
+                evidence: CallEvidence::default(),
+                bushel_id: target.0,
+                instance_id: target.1,
+                seq,
+                op,
+                tag: Vec::new(),
+            };
+            c.tag = k.tag(caller, &host_bound_message(host, &c.message())).unwrap();
+            c
+        };
+        let host = |id: HostId| {
+            BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 10, now_era: 10 }).with_host_id(id)
+        };
+        let (mut a, mut b) = (host(HOST_A), host(HOST_B));
+        assert_eq!((a.host_id(), b.host_id()), (&HOST_A, &HOST_B));
+        let bad_tag = Some(Refusal::Auth(AuthFailure::BadCallTag));
+
+        // The same registration, tagged for A: accepted on A, a bad tag on B. A tag on the bare
+        // message, which an unbound host would take, is a bad tag on both.
+        let register = HostOp::Register { genesis: class(Vec::new()), cert: vec![3u8; 50] };
+        let reg_a = call_for(&HOST_A, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, register.clone());
+        let bare = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, register.clone());
+        assert_eq!(b.register_bushel(&reg_a).unwrap().refusal(), bad_tag);
+        assert_eq!(a.register_bushel(&bare).unwrap().refusal(), bad_tag);
+        assert_eq!(b.register_bushel(&bare).unwrap().refusal(), bad_tag);
+        assert!(a.register_bushel(&reg_a).unwrap().accepted().is_some());
+        let reg_b = call_for(&HOST_B, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, register);
+        assert!(b.register_bushel(&reg_b).unwrap().accepted().is_some());
+
+        // Escrow `1` opens on both at the same sequence number, each with a tag of its own.
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
+        let open_a = call_for(&HOST_A, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        assert_eq!(b.submit(&open_a).unwrap().refusal(), bad_tag);
+        assert!(a.submit(&open_a).unwrap().accepted().is_some());
+        assert!(b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params))).unwrap().accepted().is_some());
+
+        // The PayWord chain of the escrow is the chain of one host.
+        let (payword_id, allowance_id) = ([0x42u8; 32], [0xA1u8; 32]);
+        let chain_of = |host: &HostId| bushel_tab_chain_id(host, TAB_BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+        let (chain_a, chain_b) = (chain_of(&HOST_A), chain_of(&HOST_B));
+        assert_ne!(chain_a, chain_b);
+        assert_ne!(chain_a, chain_of(&UNBOUND_HOST_ID));
+        let (max_ticks, fee_per_tick) = (200u32, 5u64);
+        let (mut stream_b, root_b) = CheckpointedTabPayer::new(payword_id, allowance_id, chain_b, max_ticks, [0x77u8; 32]).unwrap();
+        let pin_b = TabPaywordParams {
+            payword_id,
+            allowance_id,
+            chain_id: chain_b,
+            pay_root: root_b,
+            max_ticks,
+            fee_per_tick,
+            max_step_ticks: 32,
+            worker: PAYEE,
+        };
+        let foreign = TabPaywordParams { chain_id: chain_a, ..pin_b };
+        assert_eq!(
+            b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 1, HostOp::PinPayword(foreign))).unwrap().refusal(),
+            Some(Refusal::Payword(PaywordRefusal::ForeignChainId))
+        );
+        assert!(b.submit(&call_for(&HOST_B, PAYER, (TAB_BUSHEL, 1), 1, HostOp::PinPayword(pin_b))).unwrap().accepted().is_some());
+
+        // Ten ticks of B's chain, and the worker's payout tag: made for A it settles nothing on
+        // B, made for B it settles the voucher.
+        let mut verifier = TabTickVerifier::new(payword_id, allowance_id, chain_b, root_b, max_ticks, fee_per_tick, 32).unwrap();
+        for _ in 0..10 {
+            verifier.verify_tick(&stream_b.next_tick().unwrap()).unwrap();
+        }
+        let wire = verifier.current_voucher().to_wire_bytes();
+        let payout_for = |host: &HostId| PaywordPayout {
+            binding: PAYWORD_PAYOUT_LEDGER,
+            worker_tag: k
+                .tag(PAYEE, &host_bound_message(host, &payword_payout_message(TAB_BUSHEL, 1, &wire, &PAYWORD_PAYOUT_LEDGER)))
+                .unwrap(),
+        };
+        for elsewhere in [HOST_A, UNBOUND_HOST_ID] {
+            assert_eq!(
+                b.settle_payword_voucher(TAB_BUSHEL, 1, &wire, &payout_for(&elsewhere)).unwrap().refusal(),
+                Some(Refusal::Payword(PaywordRefusal::PayeeNotWorker))
+            );
+        }
+        assert_eq!(b.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+        assert!(b.settle_payword_voucher(TAB_BUSHEL, 1, &wire, &payout_for(&HOST_B)).unwrap().accepted().is_some());
+        assert!(b.tab(TAB_BUSHEL, 1).unwrap().settled > 0);
+        assert!(a.verify_log() && b.verify_log());
     }
 }

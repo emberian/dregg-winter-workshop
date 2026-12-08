@@ -32,7 +32,8 @@ use dsig_slab::zk::ZkPcsMode;
 
 /// Context bound into the transcript after the circuit digest.
 const CONTEXT: &[u8] = b"panzk-zkhol/slab-v1";
-const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+/// The profile of [`ZkHolCircuit::prove`] and [`ZkHolCircuit::verify`].
+const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const PCS_MODE: ZkPcsMode = ZkPcsMode::Ligero;
 
 /// `ZHSH` v1 bytes of the shape of [`sample_dag`], exporting its last step.
@@ -796,15 +797,33 @@ impl ZkHolCircuit {
 
     /// [`Self::prove`] with the transcript bound to `context` instead of the default context.
     pub fn prove_in(&self, context: &[u8], d: &Dag, target: u32, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkHolError> {
-        check_dag(d).map_err(ZkHolError::Check)?;
-        let words = self.witness(d, target)?;
-        let mut rng = XofRng::from_seed(seed);
-        prove_slab_circuit(&self.circuit, &[], &words, context, PROFILE, PCS_MODE, &mut rng).map_err(ZkHolError::Circuit)
+        self.prove_with(context, PROFILE, d, target, seed)
     }
 
     /// [`Self::verify`] for a proof bound to `context`.
     pub fn verify_in(&self, context: &[u8], proof: &SlabCircuitProof) -> Result<(), ZkHolError> {
-        verify_slab_circuit(&self.circuit, &[], context, PROFILE, PCS_MODE, proof).map_err(ZkHolError::Circuit)
+        self.verify_with(context, PROFILE, proof)
+    }
+
+    /// [`Self::prove_in`] at the security profile `profile`.
+    pub fn prove_with(
+        &self,
+        context: &[u8],
+        profile: BinZkProfile,
+        d: &Dag,
+        target: u32,
+        seed: [u8; 32],
+    ) -> Result<SlabCircuitProof, ZkHolError> {
+        check_dag(d).map_err(ZkHolError::Check)?;
+        let words = self.witness(d, target)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit(&self.circuit, &[], &words, context, profile, PCS_MODE, &mut rng).map_err(ZkHolError::Circuit)
+    }
+
+    /// [`Self::verify_in`] at the security profile `profile`: a proof made at another profile is
+    /// rejected.
+    pub fn verify_with(&self, context: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), ZkHolError> {
+        verify_slab_circuit(&self.circuit, &[], context, profile, PCS_MODE, proof).map_err(ZkHolError::Circuit)
     }
 
     /// The `SLBC` and `ZHSH` bytes the circuit was pinned from.
@@ -868,10 +887,12 @@ mod tests {
         let words = c.witness(&d, last).unwrap();
         c.check(&words).unwrap();
         let t0 = Instant::now();
-        let proof = c.prove(&d, last, [7; 32]).unwrap();
+        let fast = BinZkProfile::Everyday80;
+        let proof = c.prove_with(CONTEXT, fast, &d, last, [7; 32]).unwrap();
         let prove_ms = t0.elapsed().as_millis();
         let t1 = Instant::now();
-        c.verify(&proof).unwrap();
+        c.verify_with(CONTEXT, fast, &proof).unwrap();
+        assert!(c.verify(&proof).is_err(), "the default verifier is at Standard128");
         let verify_ms = t1.elapsed().as_millis();
         let raw = solve::Raw::parse(DEFAULT_SLBC).unwrap();
         eprintln!(
@@ -891,15 +912,15 @@ mod tests {
 
         let mut bad = proof.clone();
         bad.and_proof.seg_val ^= dsig_binfield::BinExt::ONE;
-        assert!(c.verify(&bad).is_err(), "a flipped word-AND proof bit is rejected");
+        assert!(c.verify_with(CONTEXT, fast, &bad).is_err(), "a flipped word-AND proof bit is rejected");
         let mut bad = proof.clone();
         bad.and_proof.finals[0] ^= dsig_binfield::BinExt::ONE;
-        assert!(c.verify(&bad).is_err(), "a flipped word-AND final evaluation is rejected");
+        assert!(c.verify_with(CONTEXT, fast, &bad).is_err(), "a flipped word-AND final evaluation is rejected");
         let mut bad = proof.clone();
         bad.shout_proofs.pop();
-        assert!(c.verify(&bad).is_err(), "a missing lookup proof is rejected");
+        assert!(c.verify_with(CONTEXT, fast, &bad).is_err(), "a missing lookup proof is rejected");
         assert!(
-            verify_slab_circuit(&c.circuit, &[], b"another context", PROFILE, PCS_MODE, &proof).is_err(),
+            verify_slab_circuit(&c.circuit, &[], b"another context", fast, PCS_MODE, &proof).is_err(),
             "another context is rejected"
         );
     }

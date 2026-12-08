@@ -13,11 +13,17 @@ dsig-piop = { workspace = true }
 dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dsig-compress = { workspace = true }
+dsig-sheetpan = { workspace = true }
 dsig-twist = { workspace = true }
+dsig-hypergraph = { workspace = true }
+dsig-dark-coord = { workspace = true }
 dark-pouw = { workspace = true }
 dregg-tab = { workspace = true, features = ["alloc"] }
+dreggference-wire = { workspace = true, features = ["alloc"] }
 panzk-xorand = { path = "../panzk-xorand" }
 panzk-voleith = { path = "../panzk-voleith" }
+panzk-app-glue = { path = "../panzk-app-glue" }
+panzk-zktls = { path = "../panzk-zktls" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
 
 [dev-dependencies]
@@ -27,3 +33,6 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 [features]
 # `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
 cap-fold = ["dep:qsag-cred"]
+# Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present
+# (`dsig_slab::gpu`); proofs are byte-identical to the CPU's.
+vulkan = ["dsig-slab/vulkan"]

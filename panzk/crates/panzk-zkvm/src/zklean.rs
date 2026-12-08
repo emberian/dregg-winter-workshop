@@ -43,7 +43,8 @@ use dsig_slab::zk::ZkPcsMode;
 
 /// Context bound into the transcript after the circuit digest.
 const CONTEXT: &[u8] = b"panzk-zklean/slab-v1";
-const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+/// The profile of [`ZkLeanCircuit::prove`] and [`ZkLeanCircuit::verify`].
+const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
 
 /// `SLBC` v2 bytes of `zkLeanSlabCircuit` for the shape of the default statement.
@@ -591,14 +592,37 @@ impl ZkLeanCircuit {
 
     /// [`Self::prove`] with the transcript bound to `context` instead of the default context.
     pub fn prove_in(&self, context: &[u8], tab: &ZkLeanTables, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkLeanError> {
-        let words = self.witness(tab)?;
-        let mut rng = XofRng::from_seed(seed);
-        prove_slab_circuit(&self.circuit, &tab.pub_io, &words, context, PROFILE, PCS_MODE, &mut rng).map_err(ZkLeanError::Circuit)
+        self.prove_with(context, PROFILE, tab, seed)
     }
 
     /// [`Self::verify`] for a proof bound to `context`.
     pub fn verify_in(&self, context: &[u8], pub_io: &[u64], proof: &SlabCircuitProof) -> Result<(), ZkLeanError> {
-        verify_slab_circuit(&self.circuit, pub_io, context, PROFILE, PCS_MODE, proof).map_err(ZkLeanError::Circuit)
+        self.verify_with(context, PROFILE, pub_io, proof)
+    }
+
+    /// [`Self::prove_in`] at the security profile `profile`.
+    pub fn prove_with(
+        &self,
+        context: &[u8],
+        profile: BinZkProfile,
+        tab: &ZkLeanTables,
+        seed: [u8; 32],
+    ) -> Result<SlabCircuitProof, ZkLeanError> {
+        let words = self.witness(tab)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit(&self.circuit, &tab.pub_io, &words, context, profile, PCS_MODE, &mut rng).map_err(ZkLeanError::Circuit)
+    }
+
+    /// [`Self::verify_in`] at the security profile `profile`: a proof made at another profile is
+    /// rejected.
+    pub fn verify_with(
+        &self,
+        context: &[u8],
+        profile: BinZkProfile,
+        pub_io: &[u64],
+        proof: &SlabCircuitProof,
+    ) -> Result<(), ZkLeanError> {
+        verify_slab_circuit(&self.circuit, pub_io, context, profile, PCS_MODE, proof).map_err(ZkLeanError::Circuit)
     }
 
     /// Prove, in end-to-end zero knowledge under `SLBZ` v2 (`Ring243` Tier-0 + `Ring71` `LNP-Lite`
@@ -755,10 +779,12 @@ mod tests {
     fn zklean_honest_prove_verify() {
         let (c, tab) = setup();
         let t0 = Instant::now();
-        let proof = c.prove(&tab, [7; 32]).unwrap();
+        let fast = BinZkProfile::Everyday80;
+        let proof = c.prove_with(CONTEXT, fast, &tab, [7; 32]).unwrap();
         let tp = t0.elapsed();
         let t1 = Instant::now();
-        c.verify(&tab.pub_io, &proof).unwrap();
+        c.verify_with(CONTEXT, fast, &tab.pub_io, &proof).unwrap();
+        assert!(c.verify(&tab.pub_io, &proof).is_err(), "the default verifier is at Standard128");
         let tv = t1.elapsed();
         println!("zklean: {} words, proof {} B, prove {tp:?}, verify {tv:?}", c.num_words(), proof.byte_len());
         let shout: usize = proof.shout_proofs.iter().map(|p| p.byte_len()).sum();
@@ -774,7 +800,7 @@ mod tests {
         let mut pub_io = tab.pub_io.clone();
         let g = pub_io.len() - 1;
         pub_io[g] = (pub_io[g] + 1) % 38;
-        assert!(c.verify(&pub_io, &proof).is_err());
+        assert!(c.verify_with(CONTEXT, fast, &pub_io, &proof).is_err());
     }
 
     #[test]

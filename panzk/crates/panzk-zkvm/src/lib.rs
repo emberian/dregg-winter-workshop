@@ -63,13 +63,17 @@ use dsig_slab::{Layout, SlabOpening, SlabProver, SlabVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
+pub mod agent_continuation;
 pub mod angelic_cert;
-pub mod app_glue;
+// The Pancake app-glue builder and slice decoders live in their own crate, so the circuits
+// built on them (`panzk-zktls`) sit below this one.
+pub use panzk_app_glue as app_glue;
 pub mod bundle;
 #[cfg(feature = "cap-fold")]
 pub mod bushel_cap_fold;
 pub mod bushel_host;
 pub mod co_receipt;
+pub mod dark_batch;
 pub mod floor_checker;
 pub mod floor_hol;
 pub mod layerless_spine;
@@ -77,11 +81,20 @@ pub mod mmr;
 pub mod program;
 pub mod residual_membrane;
 pub mod sem_vm;
+pub mod settlement_wire;
 pub mod simd_jit;
-pub mod sorted_gap_nft;
+/// The sorted-gap nullifier tree lives in `dsig-sheetpan`, whose block proofs weld it to the
+/// receipt chain; every `panzk_zkvm::sorted_gap_nft` path resolves through this re-export.
+pub use dsig_sheetpan::sorted_gap_nft;
+pub mod spine_forks;
+pub mod spine_sheetpan;
+pub mod spined;
 pub mod target_a;
+pub mod wire;
 pub mod zero_copy_parser;
 pub mod zkhol;
+pub mod zkml_oracle;
+pub mod zktls_oracle;
 pub mod zkhol_circuit;
 pub mod zk;
 pub mod zklean;
