@@ -158,6 +158,11 @@ import PanZk.ZkLean.LeanExport
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkHol.SlabEmit
 import PanZk.Authmesh.CapFoldSlabEmit
+import PanZk.Bushel.PrefixUmem
+import PanZk.Bushel.UmemPcm
+import PanZk.Bushel.CoreCalculus
+import PanZk.Bushel.CommonsMindModel
+import PanZk.Bushel.PrefixSpineSlabEmit
 import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Authmesh.PoolSpendSlabEmit
 import PanZk.Bushel.HolDerivExport
