@@ -36,13 +36,17 @@
 //!   neither cover traffic nor stateless relays. One fixed-size hello carries nested hybrid
 //!   `ML-KEM-768 + Decaf448` encapsulations: the ingress relay learns the client address and the
 //!   egress relay, the egress relay learns the ingress relay and the worker. Data frames cost
-//!   `28 B` (`ChaCha20-Poly1305`, strict sequence numbers, ratcheted keys).
+//!   `28 B` end-to-end (`ChaCha20-Poly1305`, strict sequence numbers, ratcheted keys), with a
+//!   separate ratcheted outer AEAD on the client-ingress link so forwarded frame bytes are unlinkable.
+//! - [`descriptor`] (**`DRGRDSC1`**): freshness-bounded relay hybrid KEM keys authenticated by
+//!   conjunctive strict Ed448 and FIPS 204 ML-DSA-44 signatures before any encapsulation.
 
 #![forbid(unsafe_code)]
 
 pub mod blind_stream;
 pub mod coded;
 pub mod conveyor;
+pub mod descriptor;
 pub mod hornet;
 pub mod relay_pay;
 pub mod stamps;

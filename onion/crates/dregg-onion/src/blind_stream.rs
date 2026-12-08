@@ -24,18 +24,20 @@
 //! keys, so the client knows both relays hold the keys it encapsulated. Client data may follow the
 //! hello at once ([`BlindStreamClient::connect_with_early_data`]).
 //!
-//! **Data.** Frames run end to end between client and egress, one `ChaCha20-Poly1305` key per
+//! **Data.** End-to-end frames run between client and egress, one `ChaCha20-Poly1305` key per
 //! direction: `4 B` length, `8 B` sequence number and flags, ciphertext, `16 B` tag
 //! ([`BLIND_FRAME_OVERHEAD`]). The sequence number is the nonce and must be the next one, so a
 //! dropped, repeated or reordered frame ends the stream; a stream that ends without a `FIN` frame
 //! is an error. Every `rekey_frames` frames each key is replaced by a one-way function of itself.
-//! The ingress relay copies bytes and holds no stream key. With `pad_to` set every frame has that
+//! The client-ingress link wraps each complete inner frame in a second independently sequenced and
+//! ratcheted AEAD frame ([`BLIND_LINK_OVERHEAD`]). The ingress authenticates and re-transforms only
+//! this outer layer; it holds no end-to-end stream key. With `pad_to` set every inner frame has that
 //! plaintext size, and [`BlindSendHalf::send_cover`] sends frames the other end drops.
 //!
-//! **What it does not hide.** An observer of both the client-ingress and the ingress-egress link
-//! sees the same frames on each, and one who watches the client and the worker can match volume
-//! and timing: this is the relay model of a MASQUE proxy pair, not a mix. Use [`crate::conveyor`]
-//! when that observer is in scope.
+//! **What it does not hide.** The outer re-encryption prevents byte-substrate correlation between
+//! the client-ingress and ingress-egress links, but an observer can still match volume and timing:
+//! this is the relay model of a MASQUE proxy pair, not a mix. Use [`crate::conveyor`] when that
+//! observer is in scope.
 //!
 //! **Paying the ingress.** The hello carries a `32 B` pay session id only the ingress reads. A
 //! relay built with [`BlindIngressRelay::with_meter`] asks its [`BlindMeterFactory`] for a meter
@@ -56,7 +58,10 @@ use dregg_id::mlkem768;
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::hornet::{Decaf448Point, Decaf448Scalar, MLKEM_CT_LEN, WorkerKeypair, WorkerPublicKey};
+use crate::descriptor::{RelayDescriptorError, RelayRole, SignedRelayDescriptor};
+use crate::hornet::{
+    Decaf448Point, Decaf448Scalar, MLKEM_CT_LEN, MLKEM_EK_LEN, WorkerKeypair, WorkerPublicKey,
+};
 use crate::relay_pay::{PaySessionId, RelayPayTable};
 
 /// First bytes of a client hello.
@@ -75,18 +80,48 @@ pub const BLIND_TAG_LEN: usize = 16;
 pub const BLIND_FRAME_HEADER_LEN: usize = 12;
 /// Bytes a frame adds to its payload.
 pub const BLIND_FRAME_OVERHEAD: usize = BLIND_FRAME_HEADER_LEN + BLIND_TAG_LEN;
+/// Client-ingress outer header: `4 B` inner-frame length and `8 B` link sequence number.
+pub const BLIND_LINK_HEADER_LEN: usize = 12;
+/// Bytes the outer client-ingress AEAD adds to each complete inner frame.
+pub const BLIND_LINK_OVERHEAD: usize = BLIND_LINK_HEADER_LEN + BLIND_TAG_LEN;
 /// Largest frame plaintext accepted.
 pub const BLIND_MAX_FRAME_PLAINTEXT: usize = 1 << 20;
 /// Payload bytes one unpadded data frame carries at most.
 pub const BLIND_DATA_CHUNK: usize = 64 * 1024;
 /// Frames per key by default.
 pub const BLIND_DEFAULT_REKEY_FRAMES: u64 = 1 << 16;
+/// Serialized hybrid public key: `1,184 B` `ML-KEM-768` key + `56 B` `Decaf448` point.
+pub const BLIND_PUBLIC_KEY_LEN: usize = MLKEM_EK_LEN + DECAF448_LEN;
+
+/// Encode a relay public key for configuration files and CLI flags.
+pub fn encode_public_key(pk: &WorkerPublicKey) -> [u8; BLIND_PUBLIC_KEY_LEN] {
+    let mut out = [0u8; BLIND_PUBLIC_KEY_LEN];
+    out[..MLKEM_EK_LEN].copy_from_slice(&pk.mlkem768_ek);
+    out[MLKEM_EK_LEN..].copy_from_slice(&pk.decaf448_pk.compress().0);
+    out
+}
+
+/// Decode a relay public key, rejecting a non-canonical or identity `Decaf448` point.
+pub fn decode_public_key(src: &[u8]) -> Result<WorkerPublicKey, BlindStreamError> {
+    if src.len() != BLIND_PUBLIC_KEY_LEN {
+        return Err(BlindStreamError::InvalidKey);
+    }
+    let mut mlkem768_ek = [0u8; MLKEM_EK_LEN];
+    mlkem768_ek.copy_from_slice(&src[..MLKEM_EK_LEN]);
+    let mut compressed = [0u8; DECAF448_LEN];
+    compressed.copy_from_slice(&src[MLKEM_EK_LEN..]);
+    let decaf448_pk = CompressedDecaf448(compressed)
+        .decompress()
+        .filter(|p| !p.is_identity())
+        .ok_or(BlindStreamError::InvalidKey)?;
+    Ok(WorkerPublicKey { mlkem768_ek, decaf448_pk })
+}
 
 const INNER_PLAINTEXT_LEN: usize = BLIND_ADDR_FIELD_LEN + 8 + 4;
 /// The egress hello without its magic: capsule, sealed worker address and stream parameters.
 pub const BLIND_INNER_HELLO_LEN: usize = BLIND_CAPSULE_LEN + INNER_PLAINTEXT_LEN + BLIND_TAG_LEN;
-const OUTER_PLAINTEXT_LEN: usize = BLIND_ADDR_FIELD_LEN + 32 + BLIND_INNER_HELLO_LEN;
-/// The client hello: magic, capsule, sealed egress address, pay session and egress hello.
+const OUTER_PLAINTEXT_LEN: usize = BLIND_ADDR_FIELD_LEN + 32 + 8 + BLIND_INNER_HELLO_LEN;
+/// The client hello: magic, capsule, sealed egress address, pay session, link ratchet and egress hello.
 pub const BLIND_CLIENT_HELLO_LEN: usize = 8 + BLIND_CAPSULE_LEN + OUTER_PLAINTEXT_LEN + BLIND_TAG_LEN;
 /// The ingress relay's answer: status byte and MAC.
 pub const BLIND_INGRESS_REPLY_LEN: usize = 1 + 32;
@@ -111,16 +146,21 @@ const ROLE_INGRESS: u8 = 1;
 const ROLE_EGRESS: u8 = 2;
 const CTX_HYBRID: &str = "DRGBLND1 hybrid ML-KEM-768 + Decaf448 shared secret v1";
 const CTX_RATCHET: &str = "DRGBLND1 frame key ratchet v1";
+const CTX_LINK_RATCHET: &str = "DRGBLND1 ingress link key ratchet v1";
 const LABEL_SETUP: &[u8] = b"setup";
 const LABEL_CONFIRM: &[u8] = b"ingress confirm";
 const LABEL_TO_WORKER: &[u8] = b"client to worker";
 const LABEL_TO_CLIENT: &[u8] = b"worker to client";
+const LABEL_LINK_TO_INGRESS: &[u8] = b"client to ingress link";
+const LABEL_LINK_TO_CLIENT: &[u8] = b"ingress to client link";
 
 #[derive(Debug)]
 pub enum BlindStreamError {
     Io(io::Error),
     /// A relay public key with an identity point, or an `ML-KEM-768` key that does not validate.
     InvalidKey,
+    /// A `DRGRDSC1` descriptor failed role, freshness, or conjunctive signature verification.
+    Descriptor(RelayDescriptorError),
     /// Empty, longer than [`BLIND_MAX_ADDR_LEN`], or not an address field.
     InvalidAddress,
     /// `rekey_frames == 0`, or a `pad_to` that leaves no room for data.
@@ -149,6 +189,7 @@ impl fmt::Display for BlindStreamError {
         match self {
             Self::Io(e) => write!(f, "blind stream I/O: {e}"),
             Self::InvalidKey => f.write_str("invalid relay public key"),
+            Self::Descriptor(e) => write!(f, "relay descriptor rejected: {e}"),
             Self::InvalidAddress => f.write_str("invalid next-hop address"),
             Self::InvalidConfig => f.write_str("invalid blind stream parameters"),
             Self::HandshakeAuth => f.write_str("hello does not authenticate under this relay's key"),
@@ -169,6 +210,12 @@ impl std::error::Error for BlindStreamError {}
 impl From<io::Error> for BlindStreamError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<RelayDescriptorError> for BlindStreamError {
+    fn from(e: RelayDescriptorError) -> Self {
+        Self::Descriptor(e)
     }
 }
 
@@ -379,17 +426,20 @@ struct ClientHello {
 
 fn build_client_hello(route: &BlindRoute<'_>, cfg: &BlindStreamConfig) -> Result<ClientHello, BlindStreamError> {
     check_stream_params(cfg.rekey_frames, cfg.pad_to)?;
+    let worker_addr = addr_field(route.worker_addr)?;
+    let egress_addr = addr_field(route.egress_addr)?;
     let (egress_capsule, egress_secret) = encapsulate(route.egress_pk, ROLE_EGRESS)?;
     let mut inner_pt = Zeroizing::new(Vec::with_capacity(INNER_PLAINTEXT_LEN));
-    inner_pt.extend_from_slice(&addr_field(route.worker_addr)?);
+    inner_pt.extend_from_slice(&worker_addr);
     inner_pt.extend_from_slice(&cfg.rekey_frames.to_le_bytes());
     inner_pt.extend_from_slice(&cfg.pad_to.to_le_bytes());
     let inner_sealed = seal_setup(&egress_secret, &BLIND_EGRESS_MAGIC, &egress_capsule, &inner_pt)?;
 
     let (ingress_capsule, ingress_secret) = encapsulate(route.ingress_pk, ROLE_INGRESS)?;
     let mut outer_pt = Vec::with_capacity(OUTER_PLAINTEXT_LEN);
-    outer_pt.extend_from_slice(&addr_field(route.egress_addr)?);
+    outer_pt.extend_from_slice(&egress_addr);
     outer_pt.extend_from_slice(&cfg.pay_session);
+    outer_pt.extend_from_slice(&cfg.rekey_frames.to_le_bytes());
     outer_pt.extend_from_slice(&egress_capsule);
     outer_pt.extend_from_slice(&inner_sealed);
     let outer_sealed = seal_setup(&ingress_secret, &BLIND_STREAM_MAGIC, &ingress_capsule, &outer_pt)?;
@@ -407,6 +457,7 @@ struct IngressView {
     secret: Zeroizing<[u8; 32]>,
     egress_addr: String,
     pay_session: PaySessionId,
+    rekey_frames: u64,
     /// The egress hello, opaque to the ingress.
     inner_hello: Vec<u8>,
 }
@@ -425,8 +476,13 @@ fn open_client_hello(kp: &WorkerKeypair, hello: &[u8]) -> Result<IngressView, Bl
     let egress_addr = parse_addr_field(&pt[..BLIND_ADDR_FIELD_LEN])?;
     let mut pay_session = [0u8; 32];
     pay_session.copy_from_slice(&pt[BLIND_ADDR_FIELD_LEN..BLIND_ADDR_FIELD_LEN + 32]);
-    let inner_hello = pt[BLIND_ADDR_FIELD_LEN + 32..].to_vec();
-    Ok(IngressView { secret, egress_addr, pay_session, inner_hello })
+    let rekey_at = BLIND_ADDR_FIELD_LEN + 32;
+    let mut rekey = [0u8; 8];
+    rekey.copy_from_slice(&pt[rekey_at..rekey_at + 8]);
+    let rekey_frames = u64::from_le_bytes(rekey);
+    check_stream_params(rekey_frames, 0)?;
+    let inner_hello = pt[rekey_at + 8..].to_vec();
+    Ok(IngressView { secret, egress_addr, pay_session, rekey_frames, inner_hello })
 }
 
 /// What the egress relay learns from the hello the ingress passes on.
@@ -560,22 +616,139 @@ impl FrameKey {
     }
 }
 
+/// One client-ingress direction's outer AEAD key, strict sequence, and independent ratchet.
+struct LinkKey {
+    key: Zeroizing<[u8; 32]>,
+    cipher: ChaCha20Poly1305,
+    seq: u64,
+    rekey_frames: u64,
+}
+
+impl LinkKey {
+    fn new(key: Zeroizing<[u8; 32]>, rekey_frames: u64) -> Self {
+        let cipher = ChaCha20Poly1305::new((&*key).into());
+        Self { key, cipher, seq: 0, rekey_frames }
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.seq.to_le_bytes());
+        nonce
+    }
+
+    fn advance(&mut self) {
+        self.seq += 1;
+        if self.seq % self.rekey_frames == 0 {
+            self.key = Zeroizing::new(blake3::derive_key(CTX_LINK_RATCHET, &self.key[..]));
+            self.cipher = ChaCha20Poly1305::new((&*self.key).into());
+        }
+    }
+
+    fn seal(&mut self, inner: &[u8], out: &mut Vec<u8>) -> Result<(), BlindStreamError> {
+        if self.seq >= MAX_SEQ {
+            return Err(BlindStreamError::SequenceExhausted);
+        }
+        if !(BLIND_FRAME_OVERHEAD..=BLIND_MAX_FRAME_PLAINTEXT + BLIND_FRAME_OVERHEAD).contains(&inner.len()) {
+            return Err(BlindStreamError::FrameTooLarge(inner.len()));
+        }
+        let mut header = [0u8; BLIND_LINK_HEADER_LEN];
+        header[..4].copy_from_slice(&(inner.len() as u32).to_le_bytes());
+        header[4..].copy_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&header);
+        let body = out.len();
+        out.extend_from_slice(inner);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&self.nonce()), &header, &mut out[body..])
+            .map_err(|_| BlindStreamError::FrameAuth)?;
+        out.extend_from_slice(tag.as_slice());
+        self.advance();
+        Ok(())
+    }
+
+    fn open(&mut self, header: &[u8; BLIND_LINK_HEADER_LEN], body: &mut Vec<u8>) -> Result<(), BlindStreamError> {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&header[4..]);
+        let seq = u64::from_le_bytes(word);
+        if seq != self.seq {
+            return Err(BlindStreamError::OutOfOrder { want: self.seq, got: seq });
+        }
+        if body.len() < BLIND_TAG_LEN {
+            return Err(BlindStreamError::FrameAuth);
+        }
+        let ct_len = body.len() - BLIND_TAG_LEN;
+        let tag = *Tag::from_slice(&body[ct_len..]);
+        body.truncate(ct_len);
+        self.cipher
+            .decrypt_in_place_detached(Nonce::from_slice(&self.nonce()), header, body.as_mut_slice(), &tag)
+            .map_err(|_| BlindStreamError::FrameAuth)?;
+        self.advance();
+        Ok(())
+    }
+}
+
+/// Read one inner frame, removing the outer link AEAD first when `link` is present. `None` is a
+/// clean EOF exactly at a frame boundary; a truncated header or body remains an error.
+fn read_frame_bytes(stream: &mut TcpStream, link: Option<&mut LinkKey>) -> Result<Option<Vec<u8>>, BlindStreamError> {
+    let mut header = [0u8; BLIND_LINK_HEADER_LEN];
+    match stream.read(&mut header[..1]) {
+        Ok(0) => return Ok(None),
+        Ok(1) => {}
+        Ok(_) => unreachable!(),
+        Err(e) => return Err(e.into()),
+    }
+    stream.read_exact(&mut header[1..])?;
+    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if let Some(link) = link {
+        if !(BLIND_FRAME_OVERHEAD..=BLIND_MAX_FRAME_PLAINTEXT + BLIND_FRAME_OVERHEAD).contains(&len) {
+            return Err(BlindStreamError::FrameTooLarge(len));
+        }
+        let mut inner = vec![0u8; len + BLIND_TAG_LEN];
+        stream.read_exact(&mut inner)?;
+        link.open(&header, &mut inner)?;
+        let inner_pt_len = u32::from_le_bytes([inner[0], inner[1], inner[2], inner[3]]) as usize;
+        if inner_pt_len > BLIND_MAX_FRAME_PLAINTEXT || inner.len() != inner_pt_len + BLIND_FRAME_OVERHEAD {
+            return Err(BlindStreamError::FrameAuth);
+        }
+        Ok(Some(inner))
+    } else {
+        if len > BLIND_MAX_FRAME_PLAINTEXT {
+            return Err(BlindStreamError::FrameTooLarge(len));
+        }
+        let mut inner = Vec::with_capacity(BLIND_FRAME_HEADER_LEN + len + BLIND_TAG_LEN);
+        inner.extend_from_slice(&header);
+        inner.resize(BLIND_FRAME_HEADER_LEN + len + BLIND_TAG_LEN, 0);
+        stream.read_exact(&mut inner[BLIND_FRAME_HEADER_LEN..])?;
+        Ok(Some(inner))
+    }
+}
+
 /// The sending direction of a stream.
 pub struct BlindSendHalf {
     stream: TcpStream,
     key: FrameKey,
+    link: Option<LinkKey>,
     pad_to: usize,
     buf: Vec<u8>,
+    link_buf: Vec<u8>,
     finished: bool,
 }
 
 impl BlindSendHalf {
-    fn new(stream: TcpStream, key: Zeroizing<[u8; 32]>, rekey_frames: u64, pad_to: u32) -> Self {
+    fn new(
+        stream: TcpStream,
+        key: Zeroizing<[u8; 32]>,
+        rekey_frames: u64,
+        pad_to: u32,
+        link_key: Option<Zeroizing<[u8; 32]>>,
+    ) -> Self {
         Self {
             stream,
             key: FrameKey::new(key, rekey_frames),
+            link: link_key.map(|key| LinkKey::new(key, rekey_frames)),
             pad_to: pad_to as usize,
             buf: Vec::new(),
+            link_buf: Vec::new(),
             finished: false,
         }
     }
@@ -586,7 +759,13 @@ impl BlindSendHalf {
         }
         self.buf.clear();
         self.key.seal(flags, payload, self.pad_to, &mut self.buf)?;
-        self.stream.write_all(&self.buf)?;
+        if let Some(link) = &mut self.link {
+            self.link_buf.clear();
+            link.seal(&self.buf, &mut self.link_buf)?;
+            self.stream.write_all(&self.link_buf)?;
+        } else {
+            self.stream.write_all(&self.buf)?;
+        }
         Ok(())
     }
 
@@ -642,16 +821,23 @@ impl Write for BlindSendHalf {
 pub struct BlindRecvHalf {
     stream: TcpStream,
     key: FrameKey,
+    link: Option<LinkKey>,
     pending: Vec<u8>,
     pending_at: usize,
     finished: bool,
 }
 
 impl BlindRecvHalf {
-    fn new(stream: TcpStream, key: Zeroizing<[u8; 32]>, rekey_frames: u64) -> Self {
+    fn new(
+        stream: TcpStream,
+        key: Zeroizing<[u8; 32]>,
+        rekey_frames: u64,
+        link_key: Option<Zeroizing<[u8; 32]>>,
+    ) -> Self {
         Self {
             stream,
             key: FrameKey::new(key, rekey_frames),
+            link: link_key.map(|key| LinkKey::new(key, rekey_frames)),
             pending: Vec::new(),
             pending_at: 0,
             finished: false,
@@ -659,14 +845,12 @@ impl BlindRecvHalf {
     }
 
     fn recv_frame(&mut self) -> Result<(u8, Vec<u8>), BlindStreamError> {
+        let mut frame = read_frame_bytes(&mut self.stream, self.link.as_mut())?.ok_or_else(|| {
+            BlindStreamError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended between frames"))
+        })?;
         let mut header = [0u8; BLIND_FRAME_HEADER_LEN];
-        self.stream.read_exact(&mut header)?;
-        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        if len > BLIND_MAX_FRAME_PLAINTEXT {
-            return Err(BlindStreamError::FrameTooLarge(len));
-        }
-        let mut body = vec![0u8; len + BLIND_TAG_LEN];
-        self.stream.read_exact(&mut body)?;
+        header.copy_from_slice(&frame[..BLIND_FRAME_HEADER_LEN]);
+        let mut body = frame.split_off(BLIND_FRAME_HEADER_LEN);
         let flags = self.key.open(&header, &mut body)?;
         Ok((flags, body))
     }
@@ -742,6 +926,29 @@ pub struct BlindStreamClient {
 }
 
 impl BlindStreamClient {
+    /// Verify both `DRGRDSC1` descriptors and their inclusive freshness intervals before building
+    /// any capsule, then open a stream using exactly the authenticated addresses and hybrid keys.
+    pub fn connect_verified(
+        ingress_desc: &SignedRelayDescriptor,
+        egress_desc: &SignedRelayDescriptor,
+        now_unix_s: u64,
+        worker_addr: &str,
+        cfg: &BlindStreamConfig,
+    ) -> Result<Self, BlindStreamError> {
+        ingress_desc.verify_at(now_unix_s, RelayRole::Ingress)?;
+        egress_desc.verify_at(now_unix_s, RelayRole::Egress)?;
+        let ingress = &ingress_desc.descriptor;
+        let egress = &egress_desc.descriptor;
+        let route = BlindRoute {
+            ingress_addr: &ingress.listen_addr,
+            ingress_pk: &ingress.kem_public,
+            egress_addr: &egress.listen_addr,
+            egress_pk: &egress.kem_public,
+            worker_addr,
+        };
+        Self::connect(&route, cfg)
+    }
+
     /// Open a stream over `route` and wait until both relays have answered.
     pub fn connect(route: &BlindRoute<'_>, cfg: &BlindStreamConfig) -> Result<Self, BlindStreamError> {
         Self::connect_with_early_data(route, cfg, &[])
@@ -765,6 +972,7 @@ impl BlindStreamClient {
             subkey(&hello.egress_secret, LABEL_TO_WORKER),
             cfg.rekey_frames,
             cfg.pad_to,
+            Some(subkey(&hello.ingress_secret, LABEL_LINK_TO_INGRESS)),
         );
         send.send(early_data)?;
 
@@ -781,7 +989,12 @@ impl BlindStreamClient {
             return Err(BlindStreamError::IngressRefused(reply[0]));
         }
 
-        let mut recv = BlindRecvHalf::new(stream, subkey(&hello.egress_secret, LABEL_TO_CLIENT), cfg.rekey_frames);
+        let mut recv = BlindRecvHalf::new(
+            stream,
+            subkey(&hello.egress_secret, LABEL_TO_CLIENT),
+            cfg.rekey_frames,
+            Some(subkey(&hello.ingress_secret, LABEL_LINK_TO_CLIENT)),
+        );
         let (flags, status) = recv.recv_frame()?;
         if flags & FLAG_OPEN == 0 || status.len() != 1 {
             return Err(BlindStreamError::UnexpectedFrame(flags));
@@ -811,6 +1024,28 @@ impl BlindStreamClient {
     /// See [`BlindRecvHalf::recv`].
     pub fn recv(&mut self) -> Result<Option<Vec<u8>>, BlindStreamError> {
         self.recv.recv()
+    }
+
+    /// Set the read timeout of the underlying TCP connection.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.recv.stream.set_read_timeout(timeout)
+    }
+
+    /// Set the write timeout of the underlying TCP connection.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.send.stream.set_write_timeout(timeout)
+    }
+
+    /// Shut down one or both directions. Closing the write direction sends an authenticated FIN.
+    pub fn shutdown(&mut self, how: Shutdown) -> io::Result<()> {
+        match how {
+            Shutdown::Write => self.finish().map_err(Into::into),
+            Shutdown::Read => self.recv.stream.shutdown(Shutdown::Read),
+            Shutdown::Both => {
+                self.send.stream.shutdown(Shutdown::Both)?;
+                self.recv.stream.shutdown(Shutdown::Both)
+            }
+        }
     }
 
     /// The two directions, to use from two threads.
@@ -926,24 +1161,44 @@ pub fn pay_table_meter(table: Arc<Mutex<RelayPayTable>>) -> BlindMeterFactory {
 
 type SharedMeter = Option<Arc<Mutex<Box<dyn BlindByteMeter>>>>;
 
-/// Copy `from` to `to` until either ends, then pass the end of stream on.
-fn splice(mut from: TcpStream, mut to: TcpStream, meter: SharedMeter) {
-    let mut buf = vec![0u8; BLIND_DATA_CHUNK];
+/// Forward whole inner frames, removing and/or adding the outer client-link AEAD. No byte from an
+/// authenticated inner frame is exposed on the client link without an outer re-encryption.
+fn splice_frames(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    meter: SharedMeter,
+    mut read_link: Option<LinkKey>,
+    mut write_link: Option<LinkKey>,
+) {
+    let mut outer = Vec::new();
     loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let frame = match read_frame_bytes(&mut from, read_link.as_mut()) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = from.shutdown(Shutdown::Both);
+                let _ = to.shutdown(Shutdown::Both);
+                return;
+            }
         };
         if let Some(meter) = &meter {
-            if !meter.lock().unwrap_or_else(|e| e.into_inner()).admit(n) {
+            if !meter.lock().unwrap_or_else(|e| e.into_inner()).admit(frame.len()) {
                 let _ = from.shutdown(Shutdown::Both);
                 let _ = to.shutdown(Shutdown::Both);
                 return;
             }
         }
-        if to.write_all(&buf[..n]).is_err() {
+        let written = if let Some(link) = &mut write_link {
+            outer.clear();
+            link.seal(&frame, &mut outer)
+                .and_then(|()| to.write_all(&outer).map_err(Into::into))
+        } else {
+            to.write_all(&frame).map_err(Into::into)
+        };
+        if written.is_err() {
             let _ = from.shutdown(Shutdown::Both);
-            break;
+            let _ = to.shutdown(Shutdown::Both);
+            return;
         }
     }
     let _ = to.shutdown(Shutdown::Write);
@@ -1026,7 +1281,8 @@ fn spawn_relay(
     Ok(BlindRelayHandle { addr, stop, active, accept: Some(accept) })
 }
 
-/// The first hop: sees the client's address and the egress relay, forwards frames it cannot read.
+/// The first hop: sees the client's address and the egress relay, and re-encrypts outer link frames
+/// without learning the end-to-end client-egress stream keys.
 pub struct BlindIngressRelay {
     keypair: Arc<WorkerKeypair>,
     policy: BlindRelayPolicy,
@@ -1103,8 +1359,10 @@ impl BlindIngressRelay {
         egress.set_read_timeout(self.policy.idle_timeout)?;
         let (client_rd, egress_wr) = (client.try_clone()?, egress.try_clone()?);
         let up_meter = meter.clone();
-        let up = thread::spawn(move || splice(client_rd, egress_wr, up_meter));
-        splice(egress, client, meter);
+        let up_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_INGRESS), view.rekey_frames);
+        let down_link = LinkKey::new(subkey(&view.secret, LABEL_LINK_TO_CLIENT), view.rekey_frames);
+        let up = thread::spawn(move || splice_frames(client_rd, egress_wr, up_meter, Some(up_link), None));
+        splice_frames(egress, client, meter, None, Some(down_link));
         let _ = up.join();
         Ok(())
     }
@@ -1156,8 +1414,14 @@ impl BlindEgressRelay {
             subkey(&view.secret, LABEL_TO_CLIENT),
             view.rekey_frames,
             view.pad_to,
+            None,
         );
-        let mut up = BlindRecvHalf::new(ingress, subkey(&view.secret, LABEL_TO_WORKER), view.rekey_frames);
+        let mut up = BlindRecvHalf::new(
+            ingress,
+            subkey(&view.secret, LABEL_TO_WORKER),
+            view.rekey_frames,
+            None,
+        );
 
         let worker = if self.policy.allows(&view.worker_addr) {
             connect_timeout(&view.worker_addr, self.policy.handshake_timeout).map_err(|_| BLIND_STATUS_UNREACHABLE)
@@ -1498,5 +1762,163 @@ mod tests {
         let _ = client.send(&pattern(256 * 1024, 1));
         let mut rest = Vec::new();
         assert!(client.read_to_end(&mut rest).is_err(), "a cut stream is not a clean end");
+    }
+
+    type Capture = Arc<Mutex<Vec<u8>>>;
+
+    fn capture_copy(mut from: TcpStream, mut to: TcpStream, capture: Capture) {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    capture.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if to.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = to.shutdown(Shutdown::Write);
+    }
+
+    /// One transparent TCP proxy, capturing each direction independently.
+    fn spawn_capture(target: SocketAddr) -> (SocketAddr, Capture, Capture, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let up = Capture::default();
+        let down = Capture::default();
+        let (up_thread, down_thread) = (Arc::clone(&up), Arc::clone(&down));
+        let join = thread::spawn(move || {
+            let (incoming, _) = listener.accept().unwrap();
+            let outgoing = TcpStream::connect(target).unwrap();
+            let from_client = incoming.try_clone().unwrap();
+            let to_target = outgoing.try_clone().unwrap();
+            let copy_up = thread::spawn(move || capture_copy(from_client, to_target, up_thread));
+            capture_copy(outgoing, incoming, down_thread);
+            copy_up.join().unwrap();
+        });
+        (addr, up, down, join)
+    }
+
+    fn capture_descriptor(role: RelayRole, addr: SocketAddr, public: WorkerPublicKey, seed: u8) -> SignedRelayDescriptor {
+        let ed448 = dregg_id::ed448::Ed448SigningKey::from_seed([seed; 57]);
+        let (mldsa_pk, mldsa_sk) = qsag_cred::ml_dsa_keygen_from_seed(
+            qsag_cred::MlDsaLevel::MlDsa44,
+            &[seed.wrapping_add(1); 32],
+        );
+        let descriptor = crate::descriptor::RelayDescriptor {
+            role,
+            listen_addr: addr.to_string(),
+            not_before_unix_s: 10,
+            not_after_unix_s: 100,
+            kem_public: public,
+            ed448_pk: ed448.verifying_key().0,
+            mldsa44_pk: mldsa_pk.try_into().unwrap(),
+        };
+        SignedRelayDescriptor::sign(descriptor, &ed448, &mldsa_sk).unwrap()
+    }
+
+    fn assert_no_shared_frame_substrings(left: &[u8], right: &[u8]) {
+        use std::collections::HashSet;
+        let left_windows: HashSet<[u8; BLIND_TAG_LEN]> = left
+            .windows(BLIND_TAG_LEN)
+            .map(|window| window.try_into().unwrap())
+            .collect();
+        for window in right.windows(BLIND_TAG_LEN) {
+            let window: [u8; BLIND_TAG_LEN] = window.try_into().unwrap();
+            assert!(!left_windows.contains(&window), "a 16-byte frame substring crossed the ingress unchanged");
+        }
+    }
+
+    fn inner_frames(mut wire: &[u8]) -> Vec<&[u8]> {
+        let mut frames = Vec::new();
+        while !wire.is_empty() {
+            assert!(wire.len() >= BLIND_FRAME_OVERHEAD);
+            let len = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+            let frame_len = len + BLIND_FRAME_OVERHEAD;
+            assert!(wire.len() >= frame_len);
+            frames.push(&wire[..frame_len]);
+            wire = &wire[frame_len..];
+        }
+        frames
+    }
+
+    #[test]
+    fn verified_tunnel_reencrypts_both_links_across_ratchets_and_echoes() {
+        let (worker_addr, worker) = spawn_echo_worker();
+        let egress_keypair = generate_worker_keypair();
+        let egress_public = egress_keypair.public.clone();
+        let egress = BlindEgressRelay::new(egress_keypair, BlindRelayPolicy::default())
+            .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
+            .unwrap();
+        let (ie_addr, ie_up, ie_down, ie_join) = spawn_capture(egress.local_addr());
+
+        let ingress_keypair = generate_worker_keypair();
+        let ingress_public = ingress_keypair.public.clone();
+        let ingress = BlindIngressRelay::new(ingress_keypair, BlindRelayPolicy::only([ie_addr.to_string()]))
+            .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
+            .unwrap();
+        let (ci_addr, ci_up, ci_down, ci_join) = spawn_capture(ingress.local_addr());
+
+        let ingress_desc = capture_descriptor(RelayRole::Ingress, ci_addr, ingress_public, 11);
+        let egress_desc = capture_descriptor(RelayRole::Egress, ie_addr, egress_public, 22);
+        assert!(matches!(
+            BlindStreamClient::connect_verified(
+                &ingress_desc,
+                &egress_desc,
+                101,
+                &worker_addr.to_string(),
+                &BlindStreamConfig::default(),
+            ),
+            Err(BlindStreamError::Descriptor(crate::descriptor::RelayDescriptorError::Expired))
+        ));
+
+        let cfg = BlindStreamConfig { rekey_frames: 4, ..BlindStreamConfig::default() };
+        let mut client = BlindStreamClient::connect_verified(
+            &ingress_desc,
+            &egress_desc,
+            50,
+            &worker_addr.to_string(),
+            &cfg,
+        )
+        .unwrap();
+        let bulk = pattern(200 * 1024, 41);
+        client.send(&bulk).unwrap();
+        client.send_cover().unwrap();
+        client.send(b"tail").unwrap();
+        client.finish().unwrap();
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).unwrap();
+        let mut want = bulk;
+        want.extend_from_slice(b"tail");
+        assert_eq!(echoed, want);
+        assert!(client.send.frames_sent() > 4 && client.recv.frames_received() > 4);
+        assert!(client.send.link.as_ref().unwrap().seq > 4);
+        assert!(client.recv.link.as_ref().unwrap().seq > 4);
+        drop(client);
+        worker.join().unwrap();
+        ci_join.join().unwrap();
+        ie_join.join().unwrap();
+
+        let ci_up = ci_up.lock().unwrap();
+        let ci_down = ci_down.lock().unwrap();
+        let ie_up = ie_up.lock().unwrap();
+        let ie_down = ie_down.lock().unwrap();
+        // Skip only the handshake substrate. Every compared byte below is a post-handshake frame.
+        let client_to_ingress = &ci_up[BLIND_CLIENT_HELLO_LEN..];
+        let ingress_to_egress = &ie_up[8 + BLIND_INNER_HELLO_LEN..];
+        let ingress_to_client = &ci_down[BLIND_INGRESS_REPLY_LEN..];
+        let egress_to_ingress = &ie_down[..];
+        assert!(!client_to_ingress.is_empty() && !ingress_to_egress.is_empty());
+        assert!(!ingress_to_client.is_empty() && !egress_to_ingress.is_empty());
+        assert_no_shared_frame_substrings(client_to_ingress, ingress_to_egress);
+        assert_no_shared_frame_substrings(ingress_to_client, egress_to_ingress);
+        for frame in inner_frames(ingress_to_egress) {
+            assert!(!client_to_ingress.windows(frame.len()).any(|window| window == frame));
+        }
+        for frame in inner_frames(egress_to_ingress) {
+            assert!(!ingress_to_client.windows(frame.len()).any(|window| window == frame));
+        }
     }
 }
