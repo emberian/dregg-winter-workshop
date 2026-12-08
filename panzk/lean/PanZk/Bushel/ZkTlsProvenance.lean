@@ -755,7 +755,9 @@ structure World (P : Prims) (n : Nat) where
 * `honest_relays`: an honest member signs only the session's handshake facts and a response
   record it relayed.
 * `deferred`: an honest member releases its share only after signing, so at relay time the
-  adversary holds only corrupt members' shares.
+  adversary holds only corrupt members' shares. The implementation discharges it per session of
+  one exchange: members sign only the first request and response records, sign nothing once a
+  share of the session is out, and each relays from its own unmediated connection to the server.
 * `needs_key`: a relayed server record the server did not send was made by someone holding the
   key, which takes `threshold` distinct shares (Shamir), or it is a ciphertext forgery. -/
 structure Protocol {P : Prims} {n : Nat} (W : World P n) : Prop where

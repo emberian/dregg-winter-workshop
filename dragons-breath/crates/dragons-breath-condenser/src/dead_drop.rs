@@ -29,7 +29,7 @@
 //! fixed-size sealed rows into pseudorandom per-epoch buckets, and recipients fetch their whole
 //! bucket by DPF PIR, so no directory ever sees a per-note tag lookup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -56,6 +56,11 @@ pub enum DeadDropError {
     EpochMismatch { have: u64, want: u64 },
     /// The open epoch is sealed for reconciliation and accepts no further public writes.
     Sealed,
+    /// A reconciliation write arrived while the open epoch still accepts public writes; merges
+    /// run only inside the sealed window the replica's own operator opened.
+    NotSealed,
+    /// A bounded server resource (for example the RLWE hint builder) is at capacity.
+    Busy(&'static str),
     Program(ProgramError),
 }
 
@@ -147,15 +152,32 @@ pub fn placement_slot(epoch: u64, address: &[u8; 32], attempt: u32, n_slots: usi
 }
 
 /// What [`Board::merge_slot`] did with an entry offered by the peer replica.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotMerge {
     /// The slot was empty here and now holds the peer's entry.
     Adopted,
     /// Both replicas already held the same entry.
     Unchanged,
-    /// The replicas held different entries in one slot. Neither handed out a receipt for it
-    /// (a replicated poster needs identical receipts from both), so the slot is cleared on both.
-    Cleared,
+    /// The replicas held different well-formed entries in one slot. Neither replica can tell
+    /// which is the receipted one (an honest replica and a corrupt one look the same from here),
+    /// so the slot is masked to empty on the board, which keeps both boards equal for two-server
+    /// PIR, and `displaced` is this replica's entry, handed to the caller for quarantine.
+    Quarantined { displaced: Vec<u8> },
+    /// The slot was already masked by an earlier conflict in this epoch; the offer is ignored, so
+    /// a peer cannot cycle one slot through adopt / conflict to grow the quarantine.
+    Masked,
+}
+
+/// One write-once slot that two replicas filled differently, kept off the PIR board but
+/// recoverable: `local` is what this replica held (for an honest replica, the receipted entry),
+/// `peer` what the other side offered. Both are whole well-formed slots of `epoch`, so
+/// [`open_slot`] with the matching receipt recovers the payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedSlot {
+    pub epoch: u64,
+    pub slot: usize,
+    pub local: Vec<u8>,
+    pub peer: Vec<u8>,
 }
 
 /// One epoch's board: `n_slots` write-once slots of `slot_bytes` bytes. Empty slots are zero.
@@ -168,6 +190,11 @@ pub struct Board {
     filled: usize,
     /// Lowest slot that may be empty; [`Board::post`] scans from here.
     next_free: usize,
+    /// Bumped by every change to `data`, so caches of derived state (RLWE servers) key on content
+    /// changes rather than on `filled`, which a mask-then-adopt leaves unchanged.
+    revision: u64,
+    /// Slots masked by a reconciliation conflict this epoch; they stay empty until the rollover.
+    masked: BTreeSet<usize>,
 }
 
 impl Board {
@@ -175,7 +202,16 @@ impl Board {
         if n_slots == 0 || slot_bytes <= SLOT_HEADER {
             return Err(DeadDropError::BadParams("board needs at least one slot larger than the header"));
         }
-        Ok(Board { epoch, n_slots, slot_bytes, data: vec![0; n_slots * slot_bytes], filled: 0, next_free: 0 })
+        Ok(Board {
+            epoch,
+            n_slots,
+            slot_bytes,
+            data: vec![0; n_slots * slot_bytes],
+            filled: 0,
+            next_free: 0,
+            revision: 0,
+            masked: BTreeSet::new(),
+        })
     }
     pub fn epoch(&self) -> u64 {
         self.epoch
@@ -188,6 +224,10 @@ impl Board {
     }
     pub fn filled(&self) -> usize {
         self.filled
+    }
+    /// Content revision: changes whenever any slot changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn max_payload(&self) -> usize {
         self.slot_bytes - SLOT_HEADER
@@ -219,13 +259,16 @@ impl Board {
     fn write_slot(&mut self, slot: usize, raw: &[u8]) {
         self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes].copy_from_slice(raw);
         self.filled += 1;
+        self.revision += 1;
     }
 
     /// Publish `payload` into the lowest empty slot. Single-replica use only: the slot depends on
     /// arrival order, so replicated posters use [`Self::post_at`] with [`placement_slot`].
     pub fn post(&mut self, payload: &[u8]) -> Result<Receipt, DeadDropError> {
         let (raw, address) = self.encode_slot(payload)?;
-        while self.next_free < self.n_slots && !self.slot_is_empty(self.next_free) {
+        while self.next_free < self.n_slots
+            && (!self.slot_is_empty(self.next_free) || self.masked.contains(&self.next_free))
+        {
             self.next_free += 1;
         }
         if self.next_free == self.n_slots {
@@ -244,6 +287,9 @@ impl Board {
             return Err(DeadDropError::IndexOutOfRange { index: slot, n_slots: self.n_slots });
         }
         let (raw, address) = self.encode_slot(payload)?;
+        if self.masked.contains(&slot) {
+            return Err(DeadDropError::SlotOccupied { slot });
+        }
         if self.slot_is_empty(slot) {
             self.write_slot(slot, &raw);
         } else if self.slot(slot) != raw.as_slice() {
@@ -271,7 +317,8 @@ impl Board {
     /// Merge the peer replica's entry for `slot`. The entry must be a well-formed slot of this
     /// epoch (its address is the content address of its payload), so a peer cannot inject bytes
     /// that would not also pass [`open_slot`]. Applying the peer's entries on both sides leaves
-    /// both boards equal: adopted where one side was empty, cleared where they conflicted.
+    /// both boards equal: adopted where one side was empty, masked where they conflicted, with
+    /// this side's entry returned in [`SlotMerge::Quarantined`] rather than discarded.
     pub fn merge_slot(&mut self, slot: usize, raw: &[u8]) -> Result<SlotMerge, DeadDropError> {
         if slot >= self.n_slots {
             return Err(DeadDropError::IndexOutOfRange { index: slot, n_slots: self.n_slots });
@@ -286,6 +333,9 @@ impl Board {
         {
             return Err(DeadDropError::Integrity);
         }
+        if self.masked.contains(&slot) {
+            return Ok(SlotMerge::Masked);
+        }
         if self.slot_is_empty(slot) {
             self.write_slot(slot, raw);
             return Ok(SlotMerge::Adopted);
@@ -293,10 +343,13 @@ impl Board {
         if self.slot(slot) == raw {
             return Ok(SlotMerge::Unchanged);
         }
-        self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes].fill(0);
+        let range = slot * self.slot_bytes..(slot + 1) * self.slot_bytes;
+        let displaced = self.data[range.clone()].to_vec();
+        self.data[range].fill(0);
         self.filled -= 1;
-        self.next_free = self.next_free.min(slot);
-        Ok(SlotMerge::Cleared)
+        self.revision += 1;
+        self.masked.insert(slot);
+        Ok(SlotMerge::Quarantined { displaced })
     }
     /// Digest of the whole board, for servers that want to confirm they hold the same replica.
     pub fn digest(&self) -> [u8; 32] {
@@ -323,6 +376,20 @@ impl Board {
             }
         }
         (out, slot_words)
+    }
+}
+
+#[cfg(test)]
+impl Board {
+    /// A corrupt replica's arbitrary state: replace `slot` with `payload`'s entry, ignoring
+    /// write-once.
+    pub(crate) fn overwrite_slot_for_test(&mut self, slot: usize, payload: &[u8]) {
+        let (raw, _) = self.encode_slot(payload).expect("payload fits");
+        if self.slot_is_empty(slot) {
+            self.filled += 1;
+        }
+        self.data[slot * self.slot_bytes..(slot + 1) * self.slot_bytes].copy_from_slice(&raw);
+        self.revision += 1;
     }
 }
 
@@ -409,6 +476,9 @@ pub struct EpochBoardManager {
     frozen: BTreeMap<u64, Arc<FrozenEpochBoard>>,
     max_retained: usize,
     sealed: bool,
+    /// Reconciliation conflicts of the open and retained frozen epochs, oldest first. At most one
+    /// record per slot per epoch ([`SlotMerge::Masked`]), pruned with the frozen epochs.
+    quarantine: Vec<QuarantinedSlot>,
 }
 
 impl EpochBoardManager {
@@ -424,6 +494,7 @@ impl EpochBoardManager {
             frozen: BTreeMap::new(),
             max_retained: max_retained.max(1),
             sealed: false,
+            quarantine: Vec::new(),
         }
     }
 
@@ -464,11 +535,32 @@ impl EpochBoardManager {
     }
 
     /// Operator-only reconciliation write into the open epoch (see [`Board::merge_slot`]).
+    ///
+    /// Refused unless the epoch is sealed: the rollover flow is seal, reconcile, freeze, so merges
+    /// only ever land in a window the replica's own operator opened, never alongside public
+    /// writes. A conflicting entry masks the slot and both versions go to [`Self::quarantine`].
     pub fn merge_slot(&mut self, epoch: u64, slot: usize, raw: &[u8]) -> Result<SlotMerge, DeadDropError> {
+        if !self.sealed {
+            return Err(DeadDropError::NotSealed);
+        }
         if epoch != self.active.epoch() {
             return Err(DeadDropError::EpochMismatch { have: epoch, want: self.active.epoch() });
         }
-        self.active.merge_slot(slot, raw)
+        let merged = self.active.merge_slot(slot, raw)?;
+        if let SlotMerge::Quarantined { displaced } = &merged {
+            self.quarantine.push(QuarantinedSlot { epoch, slot, local: displaced.clone(), peer: raw.to_vec() });
+        }
+        Ok(merged)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_mut_for_test(&mut self) -> &mut Board {
+        &mut self.active
+    }
+
+    /// Every quarantined conflict of the open and retained frozen epochs, oldest first.
+    pub fn quarantine(&self) -> &[QuarantinedSlot] {
+        &self.quarantine
     }
 
     /// Atomically freeze the active epoch `E` into an immutable [`FrozenEpochBoard`] for PIR
@@ -485,6 +577,9 @@ impl EpochBoardManager {
             if let Some(&oldest) = self.frozen.keys().next() {
                 self.frozen.remove(&oldest);
             }
+        }
+        if let Some(&oldest) = self.frozen.keys().next() {
+            self.quarantine.retain(|q| q.epoch >= oldest);
         }
         Ok(frozen)
     }
@@ -3579,7 +3674,7 @@ mod tests {
     }
 
     #[test]
-    fn dd1_conflicting_entries_in_one_slot_are_cleared_on_both_replicas() {
+    fn dd1_conflicting_entries_in_one_slot_are_masked_on_both_replicas() {
         let mut a = Board::new(9, 8, 128).unwrap();
         let mut b = Board::new(9, 8, 128).unwrap();
         a.post_at(5, b"version a").unwrap();
@@ -3599,6 +3694,45 @@ mod tests {
         let mut m = EpochBoardManager::new(Board::new(9, 8, 128).unwrap());
         assert_eq!(m.post_at(8, 1, b"stale"), Err(DeadDropError::EpochMismatch { have: 8, want: 9 }));
         assert!(m.active().slot_is_empty(1));
+    }
+
+    /// GLM A4: a conflicting peer entry never erases this replica's entry. The slot is masked on
+    /// the board (so both replicas still freeze equal boards) and the local entry is kept in the
+    /// quarantine, where the receipt still opens it. Merges outside the sealed window are refused
+    /// and a masked slot cannot be cycled to grow the quarantine.
+    #[test]
+    fn glm_a4_conflicting_merge_quarantines_the_local_entry_and_needs_a_seal() {
+        let mut m = EpochBoardManager::new(Board::new(9, 8, 128).unwrap());
+        let receipted = m.post_at(9, 5, b"receipted on both").unwrap();
+        let honest = m.active().slot(5).to_vec();
+        let mut other = Board::new(9, 8, 128).unwrap();
+        other.post_at(5, b"planted on the peer").unwrap();
+        let planted = other.slot(5).to_vec();
+        other.post_at(6, b"adoptable").unwrap();
+        let adoptable = other.slot(6).to_vec();
+
+        assert_eq!(m.merge_slot(9, 5, &planted), Err(DeadDropError::NotSealed));
+        assert_eq!(m.active().slot(5), honest.as_slice());
+        m.seal();
+        let rev = m.active().revision();
+        assert_eq!(m.merge_slot(9, 5, &planted).unwrap(), SlotMerge::Quarantined { displaced: honest.clone() });
+        assert!(m.active().slot_is_empty(5));
+        assert_ne!(m.active().revision(), rev);
+        assert_eq!(
+            m.quarantine(),
+            &[QuarantinedSlot { epoch: 9, slot: 5, local: honest.clone(), peer: planted.clone() }]
+        );
+        assert_eq!(open_slot(&m.quarantine()[0].local, &receipted).unwrap(), b"receipted on both");
+        // The masked slot ignores later offers and refuses public re-posts.
+        assert_eq!(m.merge_slot(9, 5, &adoptable).unwrap(), SlotMerge::Masked);
+        assert_eq!(m.merge_slot(9, 5, &honest).unwrap(), SlotMerge::Masked);
+        assert!(m.active().slot_is_empty(5));
+        assert_eq!(m.quarantine().len(), 1);
+        assert_eq!(m.merge_slot(9, 6, &adoptable).unwrap(), SlotMerge::Adopted);
+        // The record survives the rollover with its frozen epoch.
+        m.rollover().unwrap();
+        assert_eq!(m.quarantine().len(), 1);
+        assert!(m.frozen_epoch(9).unwrap().board().slot_is_empty(5));
     }
 
     #[test]

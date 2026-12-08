@@ -318,6 +318,75 @@ mod tests {
         (opening, pre, post)
     }
 
+    /// The `ZkSpineVault` outbox rail (`dreggference_wire::spine_outbox`) fills this circuit
+    /// from a layout of its own: its trace, its public word indices and its statement must be
+    /// this file's for the same opening, satisfy the Lean circuit, and stop satisfying it for a
+    /// payout that is not under the root.
+    #[test]
+    fn the_spine_outbox_rail_fills_this_circuit_and_proves_inclusion() {
+        use dreggference_wire::spine_outbox::{
+            SPINE_OUTBOX_DEPTH, SPINE_OUTBOX_PUB_WORD_INDEX, SPINE_OUTBOX_WORDS, SpineOutboxClaim, SpineOutboxTree, climb,
+            payout_leaf, spine_outbox_witness, witness_public_words,
+        };
+        assert_eq!((SPINE_OUTBOX_DEPTH, SPINE_OUTBOX_WORDS), (MAX_PRIV_PREFIX_DEPTH, NUM_WORDS));
+        let c = PrivSpineCircuit::load().unwrap();
+        let (program, vault) = ([7u8; 32], [1u8; 32]);
+        let mut tree = SpineOutboxTree::new();
+        for n in 0..11u8 {
+            tree.push(payout_leaf(&vault, &[n; 32], 1000 + n as u64, &[0x40 + n; 32])).unwrap();
+        }
+        // The outbox tree is a `PrefixRadixUmem` spine: same node hash, same root.
+        assert_eq!(dreggference_wire::spine_outbox::node_digest(&[3; 50], &[4; 50]), crate::prefix_umem::umem_node_digest(&[3; 50], &[4; 50]));
+        for index in [0usize, 5, 10] {
+            let n = index as u8;
+            let claim = SpineOutboxClaim { vault, outbox_root: tree.root(), recipient: [n; 32], amount_lamports: 1000 + n as u64, payout_nonce: [0x40 + n; 32] };
+            let sib = tree.siblings(index).unwrap();
+            let salt = claim.salt(&program);
+            let opening = PrivSpineOpening {
+                active_prefix: BitPrefix::from_bits((0..4).map(|j| (index >> (3 - j)) & 1 == 1).collect::<Vec<_>>()),
+                siblings: (0..4).map(|j| sib[3 - j]).collect(),
+                pre_region: claim.leaf(),
+                post_region: claim.leaf(),
+                salt,
+            };
+            let (w, statement) = c.witness(&opening).unwrap();
+            let wire = spine_outbox_witness(&claim.leaf(), index, &sib, &salt);
+            assert_eq!(wire, w);
+            assert_eq!(statement.pub_io(), claim.public_words(&program));
+            assert_eq!(witness_public_words(&wire).unwrap().to_vec(), statement.pub_io());
+            assert_eq!(statement.binding, claim.binding(&program));
+            c.circuit().check_witness(&claim.public_words(&program), &wire).unwrap();
+            // The claim's statement is refused for a trace of another payout's leaf, of this
+            // leaf at another slot, or under another program's salt.
+            let other = payout_leaf(&vault, &[0x77; 32], 5, &[0x55; 32]);
+            assert_ne!(climb(&other, index, &sib), tree.root());
+            let wrong_slot = (index + 1) % 11;
+            let traces = [
+                spine_outbox_witness(&other, index, &sib, &salt),
+                spine_outbox_witness(&claim.leaf(), wrong_slot, &tree.siblings(wrong_slot).unwrap(), &salt),
+                spine_outbox_witness(&claim.leaf(), index, &sib, &claim.salt(&[8; 32])),
+            ];
+            for bad in traces {
+                assert!(c.circuit().check_witness(&claim.public_words(&program), &bad).is_err());
+            }
+        }
+        // The public word indices are where the descriptor fixes its public words: moving any
+        // one of them in a satisfying trace breaks the circuit against the unchanged statement.
+        let claim = SpineOutboxClaim { vault, outbox_root: tree.root(), recipient: [0; 32], amount_lamports: 1000, payout_nonce: [0x40; 32] };
+        let w = spine_outbox_witness(&claim.leaf(), 0, &tree.siblings(0).unwrap(), &claim.salt(&program));
+        for i in SPINE_OUTBOX_PUB_WORD_INDEX {
+            let mut bad = w.clone();
+            bad[i as usize] ^= 1;
+            assert!(c.circuit().check_witness(&claim.public_words(&program), &bad).is_err());
+        }
+        // A real zero-knowledge proof of one payout, and its refusal for another statement.
+        let mut rng = XofRng::from_seed([4; 32]);
+        let proof = prove_slab_circuit(c.circuit(), &claim.public_words(&program), &w, b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &mut rng).unwrap();
+        verify_slab_circuit(c.circuit(), &claim.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).unwrap();
+        let richer = SpineOutboxClaim { amount_lamports: 1_000_000, ..claim };
+        assert!(verify_slab_circuit(c.circuit(), &richer.public_words(&program), b"outbox", PRIV_SPINE_PROFILE, PRIV_SPINE_PCS_MODE, &proof).is_err());
+    }
+
     #[test]
     fn the_witness_satisfies_the_lean_circuit_at_every_depth_and_states_the_tree_roots() {
         let c = PrivSpineCircuit::load().unwrap();

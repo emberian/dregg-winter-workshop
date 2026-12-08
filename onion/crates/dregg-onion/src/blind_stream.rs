@@ -67,7 +67,8 @@
 //! of that session and forwards bytes only while the meter admits them; [`pay_table_meter`] meters
 //! against a [`crate::relay_pay::RelayPayTable`], whose ticks arrive on the relay's own channel.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -75,7 +76,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20;
@@ -452,46 +453,62 @@ fn now_unix_s() -> u64 {
 }
 
 /// Client nonces a relay accepted within its freshness window. Bounded: when every slot holds an
-/// unexpired nonce, new hellos are refused rather than admitted unremembered.
+/// unexpired nonce, new hellos are refused rather than admitted unremembered. Because a full cache
+/// refuses everyone, a relay only [`Self::admit`]s a nonce for a stream it is about to carry; a
+/// hello it refuses is only [`Self::check`]ed, so refused hellos cannot fill it.
 struct ReplayCache {
     seen: HashMap<[u8; 32], u64>,
-    order: VecDeque<([u8; 32], u64)>,
+    /// Every remembered nonce keyed by its expiry, earliest first.
+    expiries: BinaryHeap<Reverse<(u64, [u8; 32])>>,
     cap: usize,
 }
 
 impl ReplayCache {
     fn new(cap: usize) -> Self {
-        Self { seen: HashMap::new(), order: VecDeque::new(), cap }
+        Self { seen: HashMap::new(), expiries: BinaryHeap::new(), cap }
     }
 
-    /// Admit `nonce` stamped `client_unix_s` at relay time `now`, or refuse it as stale or replayed.
-    /// A nonce is remembered until `client_unix_s + window`, past which the stamp check refuses it.
-    fn admit(&mut self, nonce: &[u8; 32], client_unix_s: u64, now: u64, window: u64) -> Result<(), BlindStreamError> {
+    /// Refuse `nonce` stamped `client_unix_s` at relay time `now` as stale or replayed, without
+    /// remembering it.
+    fn check(&mut self, nonce: &[u8; 32], client_unix_s: u64, now: u64, window: u64) -> Result<(), BlindStreamError> {
         let skew = BLIND_MAX_CLOCK_SKEW.as_secs();
         if client_unix_s > now.saturating_add(skew) || client_unix_s.saturating_add(window) < now {
             return Err(BlindStreamError::Stale);
         }
-        while let Some(&(old, expiry)) = self.order.front() {
-            if expiry >= now {
-                break;
-            }
-            self.order.pop_front();
-            if self.seen.get(&old) == Some(&expiry) {
-                self.seen.remove(&old);
-            }
-        }
+        self.sweep(now);
         if self.seen.contains_key(nonce) {
             return Err(BlindStreamError::Replay);
         }
+        Ok(())
+    }
+
+    /// [`Self::check`], then remember `nonce` until `client_unix_s + window`, past which the stamp
+    /// check refuses it anyway. One call under the cache lock, so of two racing copies of a hello
+    /// exactly one is admitted. Full of unexpired nonces: `Stale`.
+    fn admit(&mut self, nonce: &[u8; 32], client_unix_s: u64, now: u64, window: u64) -> Result<(), BlindStreamError> {
+        self.check(nonce, client_unix_s, now, window)?;
         if self.seen.len() >= self.cap {
             return Err(BlindStreamError::Stale);
         }
         let expiry = client_unix_s.saturating_add(window);
         self.seen.insert(*nonce, expiry);
-        // Entries are pushed in arrival order; expiries may be out of order by at most the skew,
-        // so an entry can outlive its expiry by that much, never fall out early.
-        self.order.push_back((*nonce, expiry));
+        self.expiries.push(Reverse((expiry, *nonce)));
         Ok(())
+    }
+
+    /// Forget every nonce whose expiry is before `now`. Ordered by expiry rather than arrival, so
+    /// a future-stamped entry (up to `window + skew` later than its neighbours) never holds an
+    /// earlier-expiring one past its expiry.
+    fn sweep(&mut self, now: u64) {
+        while let Some(&Reverse((expiry, old))) = self.expiries.peek() {
+            if expiry >= now {
+                break;
+            }
+            self.expiries.pop();
+            if self.seen.get(&old) == Some(&expiry) {
+                self.seen.remove(&old);
+            }
+        }
     }
 }
 
@@ -1129,6 +1146,81 @@ impl Read for BlindRecvHalf {
 // Client
 // ============================================================================
 
+/// One absolute deadline for a blocking handshake. Every read, write and connect is armed with the
+/// time left rather than a fresh per-call timeout, so a peer dribbling one byte per timeout cannot
+/// stretch the exchange past the deadline.
+#[derive(Clone, Copy, Debug)]
+struct HandshakeDeadline(Instant);
+
+impl HandshakeDeadline {
+    fn after(limit: Duration) -> Self {
+        Self(Instant::now() + limit)
+    }
+
+    /// The earlier of this deadline and `limit` from now.
+    fn within(self, limit: Duration) -> Self {
+        Self(self.0.min(Instant::now() + limit))
+    }
+
+    fn remaining(self) -> io::Result<Duration> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(blind_timeout())
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn arm(self, stream: &TcpStream) -> io::Result<()> {
+        let left = self.remaining()?;
+        stream.set_read_timeout(Some(left))?;
+        stream.set_write_timeout(Some(left))
+    }
+
+    fn read_exact(self, stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            self.arm(stream)?;
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    return Err(blind_timeout())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_all(self, stream: &mut TcpStream, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            self.arm(stream)?;
+            match stream.write(buf) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    return Err(blind_timeout())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn connect(self, addr: &str) -> io::Result<TcpStream> {
+        connect_timeout(addr, self.remaining()?)
+    }
+}
+
+/// Leave handshake timeouts behind: reads wait at most `idle`, writes block.
+fn set_stream_timeouts(stream: &TcpStream, idle: Option<Duration>) -> io::Result<()> {
+    stream.set_read_timeout(idle)?;
+    stream.set_write_timeout(None)
+}
+
 fn connect_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "address resolves to nothing");
     for sock in addr.to_socket_addrs()? {
@@ -1315,8 +1407,13 @@ pub struct BlindRelayPolicy {
     /// Connections still in their handshake served at once; more are closed on accept. These hold
     /// none of the `max_connections` slots, so unauthenticated peers cannot starve paying streams.
     pub max_pending_handshakes: usize,
-    /// How long a hello and the connection to the next hop may take.
+    /// How long the whole handshake may take, from accept to the first forwarded byte: one
+    /// absolute deadline across every handshake read, write and connect.
     pub handshake_timeout: Duration,
+    /// How long the unauthenticated first message may take to arrive (the client hello at an
+    /// ingress relay, the challenge exchange at an egress relay), within `handshake_timeout`. This
+    /// bounds how long one peer holds a pending-handshake slot without having proven anything.
+    pub preauth_timeout: Duration,
     /// Close a stream on which nothing arrived for this long (`None`: never).
     pub idle_timeout: Option<Duration>,
     open_proxy: bool,
@@ -1329,6 +1426,7 @@ impl Default for BlindRelayPolicy {
             max_connections: 1024,
             max_pending_handshakes: 64,
             handshake_timeout: Duration::from_secs(10),
+            preauth_timeout: Duration::from_secs(3),
             idle_timeout: Some(Duration::from_secs(600)),
             open_proxy: false,
         }
@@ -1963,21 +2061,21 @@ impl BlindIngressRelay {
     ) -> Result<(), BlindStreamError> {
         let handshake = timeout(self.policy.handshake_timeout, async {
             let mut hello = vec![0u8; BLIND_CLIENT_HELLO_LEN];
-            read_exact_deadline(&mut client, &mut hello, None).await?;
+            read_exact_deadline(&mut client, &mut hello, Some(self.policy.preauth_timeout)).await?;
             let view = open_client_hello(&self.keypair, &hello)?;
+            let window = freshness_window(self.policy.handshake_timeout);
             // A replayed or stale hello is dropped without an answer, before anything behind it moves.
-            self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+            // Anyone holding this relay's public key can mint fresh hellos, so nothing is remembered
+            // until the stream has an active permit, a known pay session and an allowed egress.
+            self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(
                 &view.nonce,
                 view.client_unix_s,
                 now_unix_s(),
-                freshness_window(self.policy.handshake_timeout),
+                window,
             )?;
 
-            let next = async {
-                let active_permit = match active.try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => return Err(BLIND_STATUS_BUSY),
-                };
+            let admitted = (|| {
+                let active_permit = active.try_acquire_owned().map_err(|_| BLIND_STATUS_BUSY)?;
                 // The active permit is held before the pending permit is released, mirroring
                 // `SlotGuard::promote`: a full active budget never becomes a pending-slot leak.
                 drop(pending);
@@ -1990,10 +2088,22 @@ impl BlindIngressRelay {
                 if !self.policy.allows(&view.egress_addr) {
                     return Err(BLIND_STATUS_REFUSED);
                 }
-                let egress = self.open_egress_async(&view).await?;
-                Ok::<(TokioTcpStream, SharedMeter, OwnedSemaphorePermit), u8>((egress, meter, active_permit))
-            }
-            .await;
+                Ok((meter, active_permit))
+            })();
+            let next = match admitted {
+                Ok((meter, active_permit)) => {
+                    // The nonce is taken only now, just before the inner hello moves on. A racing
+                    // copy that took it first makes this one a replay, dropped unanswered.
+                    self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+                        &view.nonce,
+                        view.client_unix_s,
+                        now_unix_s(),
+                        window,
+                    )?;
+                    self.open_egress_async(&view).await.map(|egress| (egress, meter, active_permit))
+                }
+                Err(status) => Err(status),
+            };
             let status = match &next {
                 Ok(_) => BLIND_STATUS_OK,
                 Err(status) => *status,
@@ -2042,44 +2152,43 @@ impl BlindIngressRelay {
     }
 
     /// Dial the egress relay, answer its challenge for this relay's pinned key, and pass the
-    /// inner hello on.
-    fn open_egress(&self, view: &IngressView) -> Result<TcpStream, u8> {
-        let mut egress =
-            connect_timeout(&view.egress_addr, self.policy.handshake_timeout).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
-        egress
-            .set_read_timeout(Some(self.policy.handshake_timeout))
-            .map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+    /// inner hello on, all before `deadline`.
+    fn open_egress(&self, view: &IngressView, deadline: HandshakeDeadline) -> Result<TcpStream, u8> {
+        let mut egress = deadline.connect(&view.egress_addr).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
         let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
         request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
         request[8..].copy_from_slice(&self.id);
-        egress.write_all(&request).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        deadline.write_all(&mut egress, &request).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
         let mut challenge = [0u8; BLIND_EGRESS_CHALLENGE_LEN];
-        egress.read_exact(&mut challenge).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        deadline.read_exact(&mut egress, &mut challenge).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
         let secret =
             decapsulate(&self.keypair, &challenge, ROLE_INGRESS_AUTH).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
         let mac = ingress_auth_mac(&secret, &self.id, &challenge, &view.inner_hello);
         let mut answer = Vec::with_capacity(BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN);
         answer.extend_from_slice(&mac);
         answer.extend_from_slice(&view.inner_hello);
-        egress.write_all(&answer).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
+        deadline.write_all(&mut egress, &answer).map_err(|_| BLIND_STATUS_UNREACHABLE)?;
         Ok(egress)
     }
 
     fn serve_in(&self, mut client: TcpStream, slot: &mut SlotGuard) -> Result<(), BlindStreamError> {
         let _ = client.set_nodelay(true);
-        client.set_read_timeout(Some(self.policy.handshake_timeout))?;
+        let deadline = HandshakeDeadline::after(self.policy.handshake_timeout);
         let mut hello = vec![0u8; BLIND_CLIENT_HELLO_LEN];
-        client.read_exact(&mut hello)?;
+        deadline.within(self.policy.preauth_timeout).read_exact(&mut client, &mut hello)?;
         let view = open_client_hello(&self.keypair, &hello)?;
+        let window = freshness_window(self.policy.handshake_timeout);
         // A replayed or stale hello is dropped without an answer, before anything behind it moves.
-        self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+        // Anyone holding this relay's public key can mint fresh hellos, so nothing is remembered
+        // until the stream has an active slot, a known pay session and an allowed egress.
+        self.replay.lock().unwrap_or_else(|e| e.into_inner()).check(
             &view.nonce,
             view.client_unix_s,
             now_unix_s(),
-            freshness_window(self.policy.handshake_timeout),
+            window,
         )?;
 
-        let next = (|| {
+        let admitted = (|| {
             if !slot.promote() {
                 return Err(BLIND_STATUS_BUSY);
             }
@@ -2090,8 +2199,22 @@ impl BlindIngressRelay {
             if !self.policy.allows(&view.egress_addr) {
                 return Err(BLIND_STATUS_REFUSED);
             }
-            Ok((self.open_egress(&view)?, meter))
+            Ok(meter)
         })();
+        let next = match admitted {
+            Ok(meter) => {
+                // The nonce is taken only now, just before the inner hello moves on. A racing copy
+                // that took it first makes this one a replay, dropped unanswered.
+                self.replay.lock().unwrap_or_else(|e| e.into_inner()).admit(
+                    &view.nonce,
+                    view.client_unix_s,
+                    now_unix_s(),
+                    window,
+                )?;
+                self.open_egress(&view, deadline).map(|egress| (egress, meter))
+            }
+            Err(status) => Err(status),
+        };
         let status = match &next {
             Ok(_) => BLIND_STATUS_OK,
             Err(status) => *status,
@@ -2099,13 +2222,13 @@ impl BlindIngressRelay {
         let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
         reply[0] = status;
         reply[1..].copy_from_slice(&ingress_confirm(&view.secret, status, &hello));
-        client.write_all(&reply)?;
+        deadline.write_all(&mut client, &reply)?;
         let Ok((egress, meter)) = next else {
             return Err(BlindStreamError::IngressRefused(status));
         };
 
-        client.set_read_timeout(self.policy.idle_timeout)?;
-        egress.set_read_timeout(self.policy.idle_timeout)?;
+        set_stream_timeouts(&client, self.policy.idle_timeout)?;
+        set_stream_timeouts(&egress, self.policy.idle_timeout)?;
         let frame_len = frame_wire_len(view.pad_to);
         let (client_rd, egress_wr) = (client.try_clone()?, egress.try_clone()?);
         let up_meter = meter.clone();
@@ -2244,7 +2367,11 @@ impl BlindEgressRelay {
         active: Arc<Semaphore>,
     ) -> Result<(), BlindStreamError> {
         let handshake = timeout(self.policy.handshake_timeout, async {
-            let (ingress_id, inner_hello) = self.authenticate_ingress_async(&mut ingress).await?;
+            let (ingress_id, inner_hello) =
+                match timeout(self.policy.preauth_timeout, self.authenticate_ingress_async(&mut ingress)).await {
+                    Ok(authenticated) => authenticated?,
+                    Err(_) => return Err(blind_timeout().into()),
+                };
             let active_permit = match active.try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => return Err(BlindStreamError::EgressRefused(BLIND_STATUS_BUSY)),
@@ -2318,10 +2445,15 @@ impl BlindEgressRelay {
         drive_bidirectional(up, down).await
     }
 
-    /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes.
-    fn authenticate_ingress(&self, ingress: &mut TcpStream) -> Result<([u8; 32], Vec<u8>), BlindStreamError> {
+    /// Challenge the connecting peer for a pinned ingress key and return the inner hello it passes,
+    /// all before `deadline`.
+    fn authenticate_ingress(
+        &self,
+        ingress: &mut TcpStream,
+        deadline: HandshakeDeadline,
+    ) -> Result<([u8; 32], Vec<u8>), BlindStreamError> {
         let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
-        ingress.read_exact(&mut request)?;
+        deadline.read_exact(ingress, &mut request)?;
         if request[..8] != BLIND_EGRESS_MAGIC {
             return Err(BlindStreamError::HandshakeAuth);
         }
@@ -2329,9 +2461,9 @@ impl BlindEgressRelay {
         ingress_id.copy_from_slice(&request[8..]);
         let ingress_pk = self.pinned_ingress.get(&ingress_id).ok_or(BlindStreamError::IngressUnpinned)?;
         let (challenge, secret) = encapsulate(ingress_pk, ROLE_INGRESS_AUTH)?;
-        ingress.write_all(&challenge)?;
+        deadline.write_all(ingress, &challenge)?;
         let mut answer = vec![0u8; BLIND_EGRESS_AUTH_MAC_LEN + BLIND_INNER_HELLO_LEN];
-        ingress.read_exact(&mut answer)?;
+        deadline.read_exact(ingress, &mut answer)?;
         let inner_hello = answer.split_off(BLIND_EGRESS_AUTH_MAC_LEN);
         let mut got = [0u8; 32];
         got.copy_from_slice(&answer);
@@ -2345,8 +2477,9 @@ impl BlindEgressRelay {
 
     fn serve_in(&self, mut ingress: TcpStream, slot: &mut SlotGuard) -> Result<(), BlindStreamError> {
         let _ = ingress.set_nodelay(true);
-        ingress.set_read_timeout(Some(self.policy.handshake_timeout))?;
-        let (ingress_id, inner_hello) = self.authenticate_ingress(&mut ingress)?;
+        let deadline = HandshakeDeadline::after(self.policy.handshake_timeout);
+        let (ingress_id, inner_hello) =
+            self.authenticate_ingress(&mut ingress, deadline.within(self.policy.preauth_timeout))?;
         if !slot.promote() {
             return Err(BlindStreamError::EgressRefused(BLIND_STATUS_BUSY));
         }
@@ -2363,6 +2496,9 @@ impl BlindEgressRelay {
             now_unix_s(),
             freshness_window(self.policy.handshake_timeout),
         )?;
+        // Nothing more is read from the ingress during the handshake; the opening frame below is
+        // still written under the handshake deadline.
+        deadline.arm(&ingress)?;
         ingress.set_read_timeout(self.policy.idle_timeout)?;
 
         let frame_len = frame_wire_len(view.pad_to);
@@ -2382,7 +2518,7 @@ impl BlindEgressRelay {
         );
 
         let worker = if self.policy.allows(&view.worker_addr) {
-            connect_timeout(&view.worker_addr, self.policy.handshake_timeout).map_err(|_| BLIND_STATUS_UNREACHABLE)
+            deadline.connect(&view.worker_addr).map_err(|_| BLIND_STATUS_UNREACHABLE)
         } else {
             Err(BLIND_STATUS_REFUSED)
         };
@@ -2395,20 +2531,22 @@ impl BlindEgressRelay {
             }
         };
         down.send_frame(FLAG_OPEN, &[BLIND_STATUS_OK])?;
-        worker.set_read_timeout(self.policy.idle_timeout)?;
+        set_stream_timeouts(&down.stream, self.policy.idle_timeout)?;
+        set_stream_timeouts(&worker, self.policy.idle_timeout)?;
 
         let mut worker_rd = worker.try_clone()?;
         let down_meter = meter.clone();
+        let chunk_len = view.pad_to as usize - 4;
         let to_client = thread::spawn(move || {
             let mut buf = vec![0u8; BLIND_DATA_CHUNK];
             loop {
                 match worker_rd.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let before = down.frames_sent();
-                        let sent = down.send(&buf[..n]);
-                        let frames = (down.frames_sent() - before) as usize;
-                        if sent.is_err() || !meter_admits(&down_meter, frames * frame_len) {
+                        // Metered before sending, frame for frame as `send` will cut them, so a
+                        // refused meter delivers nothing unbilled.
+                        let frames = n.div_ceil(chunk_len);
+                        if !meter_admits(&down_meter, frames * frame_len) || down.send(&buf[..n]).is_err() {
                             let _ = worker_rd.shutdown(Shutdown::Both);
                             let _ = down.stream.shutdown(Shutdown::Both);
                             return;
@@ -3278,5 +3416,214 @@ mod tests {
         let c = SlotGuard::try_pending(&slots).unwrap();
         drop((a, c));
         assert_eq!((slots.pending.load(Ordering::Acquire), slots.active.load(Ordering::Acquire)), (0, 0));
+    }
+
+    /// Send `wire` as a hello on a fresh raw connection and return the ingress status byte, or
+    /// `None` when the relay hangs up without answering.
+    fn raw_hello_status(ingress: SocketAddr, wire: &[u8]) -> Option<u8> {
+        let mut conn = TcpStream::connect(ingress).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.write_all(wire).unwrap();
+        let mut reply = [0u8; BLIND_INGRESS_REPLY_LEN];
+        conn.read_exact(&mut reply).ok().map(|()| reply[0])
+    }
+
+    struct AdmitAll;
+
+    impl BlindByteMeter for AdmitAll {
+        fn admit(&mut self, _wire_bytes: usize) -> bool {
+            true
+        }
+    }
+
+    const PAID_SESSION: PaySessionId = [7u8; 32];
+
+    fn paid_session_meter() -> BlindMeterFactory {
+        Arc::new(|session: &PaySessionId| {
+            (*session == PAID_SESSION).then(|| Box::new(AdmitAll) as Box<dyn BlindByteMeter>)
+        })
+    }
+
+    #[test]
+    fn blind_refused_hellos_never_fill_the_ingress_replay_cache() {
+        const CAP: usize = 8;
+        let (worker_addr, _worker_conns) = spawn_counting_echo_worker();
+        let ingress_keypair = generate_worker_keypair();
+        let ingress_pk = ingress_keypair.public.clone();
+        let egress = BlindEgressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only([worker_addr.to_string()]))
+            .with_ingress(ingress_pk.clone());
+        let egress_pk = egress.public_key().clone();
+        let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let mut ingress =
+            BlindIngressRelay::new(ingress_keypair, BlindRelayPolicy::only([egress.local_addr().to_string()]))
+                .with_meter(paid_session_meter());
+        ingress.replay = Mutex::new(ReplayCache::new(CAP));
+        let ingress = ingress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+        let (ingress_addr, egress_addr, worker_addr) =
+            (ingress.local_addr().to_string(), egress.local_addr().to_string(), worker_addr.to_string());
+        let route = BlindRoute {
+            ingress_addr: &ingress_addr,
+            ingress_pk: &ingress_pk,
+            egress_addr: &egress_addr,
+            egress_pk: &egress_pk,
+            worker_addr: &worker_addr,
+        };
+        let paid = BlindStreamConfig { pay_session: PAID_SESSION, ..BlindStreamConfig::default() };
+
+        // Fresh, validly sealed hellos that the relay refuses: an egress it does not list, and an
+        // allowed egress under a pay session its meter does not know. Four times the cache cap.
+        let refused_egress = BlindRoute { egress_addr: "127.0.0.1:1", ..route };
+        for _ in 0..2 * CAP {
+            let hello = build_client_hello(&refused_egress, &paid).unwrap();
+            assert_eq!(raw_hello_status(ingress.local_addr(), &hello.wire), Some(BLIND_STATUS_REFUSED));
+            let hello = build_client_hello(&route, &BlindStreamConfig::default()).unwrap();
+            assert_eq!(raw_hello_status(ingress.local_addr(), &hello.wire), Some(BLIND_STATUS_UNPAID));
+        }
+
+        // An honest paying client still gets through.
+        let mut client = BlindStreamClient::connect_with_early_data(&route, &paid, b"still open").unwrap();
+        client.finish().unwrap();
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).unwrap();
+        assert_eq!(echoed, b"still open");
+        drop(client);
+
+        // A copy of an admitted hello is still dropped without an answer.
+        let hello = build_client_hello(&route, &paid).unwrap();
+        assert_eq!(raw_hello_status(ingress.local_addr(), &hello.wire), Some(BLIND_STATUS_OK));
+        assert_eq!(raw_hello_status(ingress.local_addr(), &hello.wire), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_blind_refused_hellos_never_fill_the_ingress_replay_cache() {
+        const CAP: usize = 4;
+        let mut ingress = BlindIngressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only(["127.0.0.1:1"]))
+            .with_meter(paid_session_meter());
+        ingress.replay = Mutex::new(ReplayCache::new(CAP));
+        let ingress_pk = ingress.public_key().clone();
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingress_addr = listener.local_addr().unwrap();
+        let relay = tokio::spawn(ingress.serve_async(listener));
+
+        tokio::task::spawn_blocking(move || {
+            let egress_pk = generate_worker_keypair().public.clone();
+            let ingress_addr_s = ingress_addr.to_string();
+            let route = BlindRoute {
+                ingress_addr: &ingress_addr_s,
+                ingress_pk: &ingress_pk,
+                egress_addr: "127.0.0.1:2",
+                egress_pk: &egress_pk,
+                worker_addr: "127.0.0.1:3",
+            };
+            let paid = BlindStreamConfig { pay_session: PAID_SESSION, ..BlindStreamConfig::default() };
+            for _ in 0..4 * CAP {
+                let hello = build_client_hello(&route, &paid).unwrap();
+                assert_eq!(raw_hello_status(ingress_addr, &hello.wire), Some(BLIND_STATUS_REFUSED));
+            }
+            // A hello passing every gate takes a nonce (nothing listens on the allowed egress, so
+            // the answer is UNREACHABLE rather than Stale), and its copy is a replay.
+            let allowed = BlindRoute { egress_addr: "127.0.0.1:1", ..route };
+            let hello = build_client_hello(&allowed, &paid).unwrap();
+            assert_eq!(raw_hello_status(ingress_addr, &hello.wire), Some(BLIND_STATUS_UNREACHABLE));
+            assert_eq!(raw_hello_status(ingress_addr, &hello.wire), None);
+        })
+        .await
+        .unwrap();
+        relay.abort();
+    }
+
+    #[test]
+    fn blind_replay_cache_check_remembers_nothing_and_sweeps_by_expiry() {
+        let window = freshness_window(Duration::from_secs(10));
+        let skew = BLIND_MAX_CLOCK_SKEW.as_secs();
+        let now = 1_000_000;
+        let mut cache = ReplayCache::new(2);
+        for i in 0..16u8 {
+            cache.check(&[i; 32], now, now, window).unwrap();
+        }
+        assert!(cache.seen.is_empty(), "check never inserts");
+        cache.check(&[1; 32], now, now, window).unwrap();
+        cache.admit(&[1; 32], now, now, window).unwrap();
+        assert!(matches!(cache.check(&[1; 32], now, now, window), Err(BlindStreamError::Replay)));
+        assert!(matches!(cache.admit(&[1; 32], now, now, window), Err(BlindStreamError::Replay)));
+
+        // A future-stamped nonce admitted first does not hold back one that expires earlier.
+        let mut cache = ReplayCache::new(2);
+        cache.admit(&[0xf0; 32], now + skew, now, window).unwrap();
+        cache.admit(&[0x0e; 32], now + 1 - window, now, window).unwrap();
+        cache.sweep(now + 2);
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.seen.contains_key(&[0xf0; 32]));
+        cache.admit(&[0x55; 32], now + 2, now + 2, window).unwrap();
+        assert_eq!(cache.seen.len(), cache.expiries.len());
+    }
+
+    /// Feed one byte of `0xAA` every `every` into `conn` until `stop` is set or a write fails.
+    fn spawn_dribbler(mut conn: TcpStream, every: Duration, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if conn.write_all(&[0xaa]).is_err() {
+                    return;
+                }
+                thread::sleep(every);
+            }
+        })
+    }
+
+    fn accepted_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn assert_cut_by_deadline(result: Result<(), BlindStreamError>, took: Duration, by: Duration) {
+        assert!(
+            matches!(&result, Err(BlindStreamError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{result:?}"
+        );
+        assert!(took >= by.saturating_sub(Duration::from_millis(50)), "cut early: {took:?}");
+        assert!(took < by + Duration::from_millis(700), "a dribbling peer outlived the deadline: {took:?}");
+    }
+
+    #[test]
+    fn blind_handshake_deadline_cuts_a_dribbling_peer() {
+        // Ingress: the hello must arrive within the pre-auth deadline, however steadily it trickles.
+        let policy = BlindRelayPolicy {
+            handshake_timeout: Duration::from_secs(5),
+            preauth_timeout: Duration::from_millis(600),
+            ..BlindRelayPolicy::unsafe_open_proxy_for_testing()
+        };
+        let ingress = BlindIngressRelay::new(generate_worker_keypair(), policy.clone());
+        let (client, server) = accepted_pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let dribble = spawn_dribbler(client, policy.preauth_timeout / 2, Arc::clone(&stop));
+        let started = Instant::now();
+        let result = ingress.serve(server);
+        assert_cut_by_deadline(result, started.elapsed(), policy.preauth_timeout);
+        stop.store(true, Ordering::Release);
+        dribble.join().unwrap();
+
+        // Egress: the pre-auth deadline never extends the whole-handshake deadline.
+        let policy = BlindRelayPolicy {
+            handshake_timeout: Duration::from_millis(600),
+            preauth_timeout: Duration::from_secs(5),
+            ..BlindRelayPolicy::unsafe_open_proxy_for_testing()
+        };
+        let ingress_pk = generate_worker_keypair().public.clone();
+        let egress = BlindEgressRelay::new(generate_worker_keypair(), policy.clone()).with_ingress(ingress_pk.clone());
+        let (mut client, server) = accepted_pair();
+        // A well-formed request naming the pinned ingress, then the answer one byte at a time.
+        let mut request = [0u8; BLIND_EGRESS_AUTH_REQUEST_LEN];
+        request[..8].copy_from_slice(&BLIND_EGRESS_MAGIC);
+        request[8..].copy_from_slice(&blind_relay_id(&ingress_pk));
+        client.write_all(&request).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let dribble = spawn_dribbler(client, policy.handshake_timeout / 2, Arc::clone(&stop));
+        let started = Instant::now();
+        let result = egress.serve(server);
+        assert_cut_by_deadline(result, started.elapsed(), policy.handshake_timeout);
+        stop.store(true, Ordering::Release);
+        dribble.join().unwrap();
     }
 }

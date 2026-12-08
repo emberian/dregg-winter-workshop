@@ -33,16 +33,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(any(test, feature = "insecure-synthetic-pki"))]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-#[cfg(any(test, feature = "insecure-synthetic-pki"))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dark_3pc_core::{Arith, Aw, Mesh, Party, Zm, ZmExt2};
 use dragons_breath_core::field::{fadd, Mat, Xof, P};
@@ -63,18 +63,32 @@ use dregg_id::transport::ClientVerifyPolicy;
 use crate::wire::{self, os_random, Channel, Keypair, Reader, Writer};
 
 const HELLO: u8 = 1;
-/// Domain separation for a client's Ed448 signature over its `HELLO` nonce.
-const HELLO_SIGN_CTX: &[u8] = b"DRAGONSBREATH/CONDENSER/HELLO/v1";
-/// `HELLO ‖ nonce` or `HELLO ‖ nonce ‖ client_vk ‖ sig`.
-const HELLO_OPEN_LEN: usize = 1 + 32;
+/// Domain separation for a client's Ed448 signature over `shard ‖ timestamp_le8 ‖ nonce`.
+const HELLO_SIGN_CTX: &[u8] = b"DRAGONSBREATH/CONDENSER/HELLO/v2";
+/// `HELLO ‖ nonce ‖ shard ‖ timestamp_le8` or the same `‖ client_vk ‖ sig`.
+const HELLO_OPEN_LEN: usize = 1 + 32 + 1 + 8;
 const HELLO_SIGNED_LEN: usize = HELLO_OPEN_LEN + PUBLIC_KEY_LEN + SIGNATURE_LEN;
+/// A `HELLO` timestamp more than this far from the shard's clock is refused.
+const HELLO_FRESHNESS_S: i64 = 60;
+/// Admitted signed nonces held at once. Entries leave once their `HELLO` is past the freshness
+/// window (it would be refused as stale anyway); insertion needs a valid signature and an offer
+/// token, so at the default rate the set holds a few hundred. Full means refuse.
+const HELLO_SEEN_CAP: usize = 1 << 16;
 /// `PEER ‖ index ‖ nonce`.
 const PEER_GREETING_LEN: usize = 1 + 1 + 32;
-/// Read deadline for the unauthenticated `HELLO` / `PEER` greeting, before any TEE quote or
+/// Absolute deadline for the unauthenticated `HELLO` / `PEER` greeting, before any TEE quote or
 /// `DRGNET01` handshake is spent on the connection.
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
-/// Admitted `HELLO` nonces remembered so a captured signed `HELLO` cannot be replayed for quotes.
-const HELLO_REPLAY_WINDOW: usize = 4096;
+/// Greetings being read at once. A new connection past this evicts the oldest still-silent one,
+/// so strangers that connect and say nothing cost only each other: a real client writes its
+/// greeting with the connect and is never the oldest.
+const MAX_PENDING_GREETINGS: usize = 64;
+/// Admitted `HELLO`s and well-formed `PEER` greetings waiting for the session loop; overflow is
+/// closed.
+const MAX_QUEUED_HELLOS: usize = 16;
+const MAX_QUEUED_PEERS: usize = 16;
+/// Absolute deadline from an admitted greeting through the `DRGNET01` handshake.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(20);
 const OFFER: u8 = 2;
 const PEER: u8 = 4;
 const SETUP: u8 = 10;
@@ -151,7 +165,6 @@ pub const TEST_BINS: [&[u8]; 3] = [
     b"nitro-condenser-net-v1",
 ];
 
-#[cfg(any(test, feature = "insecure-synthetic-pki"))]
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1212,35 +1225,107 @@ impl ShardRunner {
     }
 }
 
-/// Read one greeting frame of at most `max` bytes (the generic [`wire::read_frame`] accepts up to
-/// 256 MiB, which an unauthenticated caller must not be able to make the shard buffer).
-fn read_greeting(stream: &mut TcpStream, max: usize) -> Result<Vec<u8>, NetError> {
+/// `read_exact` that fails `TimedOut` at `deadline` however the bytes are paced: every read
+/// gets only the time that remains.
+fn read_exact_by(stream: &mut TcpStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ => return Err(io::Error::new(io::ErrorKind::TimedOut, "greeting deadline expired")),
+        };
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Read one greeting frame of at most `max` bytes by `deadline` (the generic
+/// [`wire::read_frame`] accepts up to 256 MiB, which an unauthenticated caller must not be able
+/// to make the shard buffer).
+fn read_greeting(stream: &mut TcpStream, max: usize, deadline: Instant) -> Result<Vec<u8>, NetError> {
     let mut len = [0u8; 4];
-    stream.read_exact(&mut len)?;
+    read_exact_by(stream, &mut len, deadline)?;
     let n = u32::from_le_bytes(len) as usize;
     if n > max {
         return proto("greeting too long");
     }
     let mut b = vec![0u8; n];
-    stream.read_exact(&mut b)?;
+    read_exact_by(stream, &mut b, deadline)?;
     Ok(b)
 }
 
-/// Encode a client `HELLO`, signed under [`HELLO_SIGN_CTX`] when `key` is given.
-fn hello_frame(nonce: &[u8; 32], key: Option<&Ed448SigningKey>) -> Result<Vec<u8>, NetError> {
+/// What a client's `HELLO` signature covers: the shard it is addressed to, the client's clock,
+/// and the session nonce.
+fn hello_signed_message(shard: u8, timestamp: i64, nonce: &[u8; 32]) -> [u8; 41] {
+    let mut msg = [0u8; 41];
+    msg[0] = shard;
+    msg[1..9].copy_from_slice(&timestamp.to_le_bytes());
+    msg[9..].copy_from_slice(nonce);
+    msg
+}
+
+/// Encode a client `HELLO` for `shard` at `timestamp` (Unix seconds), signed under
+/// [`HELLO_SIGN_CTX`] when `key` is given.
+fn hello_frame(
+    nonce: &[u8; 32],
+    shard: u8,
+    timestamp: i64,
+    key: Option<&Ed448SigningKey>,
+) -> Result<Vec<u8>, NetError> {
     let mut m = Writer::tagged(HELLO);
     m.raw(nonce);
+    m.u8(shard);
+    m.raw(&timestamp.to_le_bytes());
     if let Some(k) = key {
-        let sig = k.sign_ctx(HELLO_SIGN_CTX, nonce).map_err(debug_err)?;
+        let sig = k.sign_ctx(HELLO_SIGN_CTX, &hello_signed_message(shard, timestamp, nonce)).map_err(debug_err)?;
         m.raw(k.verifying_key().as_bytes());
         m.raw(sig.as_bytes());
     }
     Ok(m.0)
 }
 
+/// Shuts a socket down when `after` elapses unless dropped first: an absolute deadline over a
+/// multi-step exchange (the `DRGNET01` handshake) whose reads the caller does not own.
+struct Watchdog {
+    cancel: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn arm(stream: &TcpStream, after: Duration) -> io::Result<Self> {
+        let s = stream.try_clone()?;
+        let (tx, rx) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("condenser-deadline".into()).spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(after) {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        })?;
+        Ok(Watchdog { cancel: Some(tx), thread: Some(thread) })
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Admission in front of [`Attestor::offer`]: every `HELLO` costs the shard a fresh TEE quote, so
 /// it is admitted only after (optionally) authenticating the client and always within a token
 /// bucket. Refused greetings get no offer and no handshake.
+///
+/// A `HELLO` names the shard it is for and the client's clock; both are inside the signature, so
+/// a signed `HELLO` seen at one shard is refused at the other two, and one older than
+/// [`HELLO_FRESHNESS_S`] is refused everywhere. Signed nonces are remembered until their `HELLO`
+/// leaves the freshness window, which is exactly as long as a replay could be accepted.
 pub struct HelloGate {
     /// `Some`: only `HELLO`s signed by one of these keys are answered.
     admitted: Option<BTreeSet<Ed448VerifyingKey>>,
@@ -1249,7 +1334,8 @@ pub struct HelloGate {
     tokens: u32,
     last_refill: Instant,
     seen: HashSet<[u8; 32]>,
-    seen_order: VecDeque<[u8; 32]>,
+    /// `(hello timestamp, nonce)` of every entry in `seen`, for eviction by expiry.
+    seen_by_time: BTreeSet<(i64, [u8; 32])>,
 }
 
 impl HelloGate {
@@ -1262,7 +1348,7 @@ impl HelloGate {
             tokens: burst,
             last_refill: Instant::now(),
             seen: HashSet::new(),
-            seen_order: VecDeque::new(),
+            seen_by_time: BTreeSet::new(),
         }
     }
 
@@ -1291,10 +1377,26 @@ impl HelloGate {
         true
     }
 
-    /// Check one `HELLO` frame and return its session nonce if the shard should answer it.
-    pub fn admit(&mut self, hello: &[u8]) -> Result<[u8; 32], NetError> {
+    /// Check one `HELLO` frame at shard `shard` and return its session nonce if the shard should
+    /// answer it.
+    pub fn admit(&mut self, hello: &[u8], shard: usize) -> Result<[u8; 32], NetError> {
+        self.admit_at(hello, shard, unix_now())
+    }
+
+    fn admit_at(&mut self, hello: &[u8], shard: usize, now: i64) -> Result<[u8; 32], NetError> {
+        if hello.len() != HELLO_OPEN_LEN && hello.len() != HELLO_SIGNED_LEN {
+            return proto("malformed HELLO");
+        }
         let mut r = expect_tag(hello, HELLO)?;
         let nonce: [u8; 32] = r.array()?;
+        let to_shard = r.u8()?;
+        let timestamp = i64::from_le_bytes(r.array()?);
+        if usize::from(to_shard) != shard {
+            return proto("HELLO is addressed to another shard");
+        }
+        if timestamp.abs_diff(now) > HELLO_FRESHNESS_S.unsigned_abs() {
+            return proto("stale HELLO");
+        }
         if let Some(admitted) = &self.admitted {
             if hello.len() != HELLO_SIGNED_LEN {
                 return proto("HELLO must be signed by an admitted client");
@@ -1304,24 +1406,32 @@ impl HelloGate {
             if !admitted.contains(&vk) {
                 return proto("HELLO signer is not an admitted client");
             }
-            vk.verify_ctx_strict(HELLO_SIGN_CTX, &nonce, &sig)
+            vk.verify_ctx_strict(HELLO_SIGN_CTX, &hello_signed_message(to_shard, timestamp, &nonce), &sig)
                 .map_err(|_| NetError::Protocol("bad HELLO signature".into()))?;
+            // Forget nonces whose HELLO can no longer pass the freshness check.
+            while let Some(&(t, n)) = self.seen_by_time.first() {
+                if t >= now.saturating_sub(HELLO_FRESHNESS_S) {
+                    break;
+                }
+                self.seen_by_time.pop_first();
+                self.seen.remove(&n);
+            }
             if self.seen.contains(&nonce) {
                 return proto("replayed HELLO");
             }
-        } else if hello.len() != HELLO_OPEN_LEN && hello.len() != HELLO_SIGNED_LEN {
-            return proto("malformed HELLO");
+            if self.seen.len() >= HELLO_SEEN_CAP {
+                return proto("HELLO replay cache full");
+            }
+            if !self.take_token() {
+                return proto("TEE offer rate limit exceeded");
+            }
+            self.seen.insert(nonce);
+            self.seen_by_time.insert((timestamp, nonce));
+            return Ok(nonce);
         }
+        // Open admission: the nonce is not bound to anyone, so there is nothing to replay-check.
         if !self.take_token() {
             return proto("TEE offer rate limit exceeded");
-        }
-        if self.seen.insert(nonce) {
-            self.seen_order.push_back(nonce);
-            if self.seen_order.len() > HELLO_REPLAY_WINDOW {
-                if let Some(old) = self.seen_order.pop_front() {
-                    self.seen.remove(&old);
-                }
-            }
         }
         Ok(nonce)
     }
@@ -1334,12 +1444,152 @@ impl Default for HelloGate {
     }
 }
 
+/// An admitted client `HELLO` (socket and session nonce) or a well-formed `PEER` greeting.
+type QueuedHello = (TcpStream, [u8; 32]);
+type QueuedPeer = (TcpStream, usize, [u8; 32]);
+
+/// The shard's public listener, read off the session loop. An acceptor thread hands every
+/// connection to its own short-lived greeting reader, at most [`MAX_PENDING_GREETINGS`] at once
+/// (a new connection past that shuts the oldest still-silent one), each under an absolute
+/// [`GREETING_TIMEOUT`]. Client `HELLO`s pass the [`HelloGate`] there; admitted ones and `PEER`
+/// greetings queue for the session loop, which therefore never waits on a stranger.
+///
+/// Peer links stay on the public listener and share these readers. A separate peer port would
+/// be just as public and would need its own copy of this machinery; here a peer, like a client,
+/// writes its greeting with the connect and so is never the oldest pending socket, and a peer
+/// connection that is shut anyway is retried by the connecting shard until the peer deadline.
+struct GreetingFront {
+    stop: Arc<AtomicBool>,
+    wake: SocketAddr,
+    acceptor: Option<JoinHandle<()>>,
+    hellos: Receiver<QueuedHello>,
+    peers: Receiver<QueuedPeer>,
+}
+
+/// Removes one pending greeting from the registry and the live count however its reader exits.
+struct PendingGreeting {
+    id: u64,
+    pending: Arc<Mutex<VecDeque<(u64, TcpStream)>>>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for PendingGreeting {
+    fn drop(&mut self) {
+        if let Ok(mut p) = self.pending.lock() {
+            p.retain(|(i, _)| *i != self.id);
+        }
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl GreetingFront {
+    fn start(listener: &TcpListener, shard: usize, gate: Arc<Mutex<HelloGate>>) -> io::Result<Self> {
+        let listener = listener.try_clone()?;
+        listener.set_nonblocking(false)?;
+        let local = listener.local_addr()?;
+        let wake = match local.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), local.port()),
+            IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), local.port()),
+            _ => local,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hello_tx, hellos) = mpsc::sync_channel::<QueuedHello>(MAX_QUEUED_HELLOS);
+        let (peer_tx, peers) = mpsc::sync_channel::<QueuedPeer>(MAX_QUEUED_PEERS);
+        let stop_bg = stop.clone();
+        let acceptor = std::thread::Builder::new().name("condenser-accept".into()).spawn(move || {
+            let pending: Arc<Mutex<VecDeque<(u64, TcpStream)>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let live = Arc::new(AtomicUsize::new(0));
+            let mut next_id = 0u64;
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                // Evicted readers exit at once, so this bound only matters if threads stall.
+                if live.load(Ordering::Acquire) >= 2 * MAX_PENDING_GREETINGS {
+                    continue;
+                }
+                let Ok(handle) = stream.try_clone() else { continue };
+                let id = next_id;
+                next_id += 1;
+                {
+                    let Ok(mut p) = pending.lock() else { break };
+                    if p.len() >= MAX_PENDING_GREETINGS {
+                        if let Some((_, oldest)) = p.pop_front() {
+                            let _ = oldest.shutdown(Shutdown::Both);
+                        }
+                    }
+                    p.push_back((id, handle));
+                }
+                live.fetch_add(1, Ordering::AcqRel);
+                let slot = PendingGreeting { id, pending: pending.clone(), live: live.clone() };
+                let (gate, hello_tx, peer_tx) = (gate.clone(), hello_tx.clone(), peer_tx.clone());
+                let _ = std::thread::Builder::new().name("condenser-greeting".into()).spawn(move || {
+                    let slot = slot;
+                    let greeted = read_one_greeting(stream, shard, &gate);
+                    drop(slot);
+                    match greeted {
+                        Some(Greeted::Hello(q)) => {
+                            let _ = hello_tx.try_send(q);
+                        }
+                        Some(Greeted::Peer(q)) => {
+                            let _ = peer_tx.try_send(q);
+                        }
+                        None => {}
+                    }
+                });
+            }
+        })?;
+        Ok(GreetingFront { stop, wake, acceptor: Some(acceptor), hellos, peers })
+    }
+}
+
+impl Drop for GreetingFront {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wake the blocking accept so the acceptor sees the flag.
+        let _ = TcpStream::connect_timeout(&self.wake, Duration::from_secs(1));
+        if let Some(t) = self.acceptor.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+enum Greeted {
+    Hello(QueuedHello),
+    Peer(QueuedPeer),
+}
+
+/// Read one greeting under [`GREETING_TIMEOUT`] and classify it; anything else is dropped.
+fn read_one_greeting(mut stream: TcpStream, shard: usize, gate: &Mutex<HelloGate>) -> Option<Greeted> {
+    let deadline = Instant::now() + GREETING_TIMEOUT;
+    let frame = read_greeting(&mut stream, HELLO_SIGNED_LEN.max(PEER_GREETING_LEN), deadline).ok()?;
+    match frame.first() {
+        Some(&HELLO) => {
+            let nonce = gate.lock().ok()?.admit(&frame, shard).ok()?;
+            Some(Greeted::Hello((stream, nonce)))
+        }
+        Some(&PEER) if frame.len() == PEER_GREETING_LEN => {
+            let mut p = expect_tag(&frame, PEER).ok()?;
+            let j = p.u8().ok()? as usize;
+            let nonce = p.array::<32>().ok()?;
+            Some(Greeted::Peer((stream, j, nonce)))
+        }
+        _ => None,
+    }
+}
+
 /// One condenser shard process.
 pub struct Shard<A: Attestor> {
     listener: TcpListener,
     attestor: A,
     ledger: NonceLedger,
-    gate: HelloGate,
+    gate: Arc<Mutex<HelloGate>>,
+    /// Started by the first [`Shard::serve_session`] and kept for the shard's lifetime.
+    front: Option<GreetingFront>,
     corrupt_frame: Option<usize>,
     corrupt_contract_import: bool,
 }
@@ -1350,7 +1600,8 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
-            gate: HelloGate::default(),
+            gate: Arc::new(Mutex::new(HelloGate::default())),
+            front: None,
             corrupt_frame: None,
             corrupt_contract_import: false,
         }
@@ -1363,7 +1614,8 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
-            gate: HelloGate::default(),
+            gate: Arc::new(Mutex::new(HelloGate::default())),
+            front: None,
             corrupt_frame: Some(frame_idx),
             corrupt_contract_import: false,
         }
@@ -1377,27 +1629,43 @@ impl<A: Attestor> Shard<A> {
             listener,
             attestor,
             ledger: NonceLedger::new(),
-            gate: HelloGate::default(),
+            gate: Arc::new(Mutex::new(HelloGate::default())),
+            front: None,
             corrupt_frame: None,
             corrupt_contract_import: true,
         }
     }
 
     /// Replace the [`HelloGate`] (client authentication and offer rate) in front of the attestor.
-    pub fn with_hello_gate(mut self, gate: HelloGate) -> Self {
-        self.gate = gate;
+    pub fn with_hello_gate(self, gate: HelloGate) -> Self {
+        if let Ok(mut g) = self.gate.lock() {
+            *g = gate;
+        }
         self
     }
 
-    /// Serve one session end to end. `transcript` receives every share this shard holds or is sent.
+    fn front(&mut self) -> Result<&GreetingFront, NetError> {
+        if self.front.is_none() {
+            let me = vendor_index(self.attestor.vendor());
+            self.front = Some(GreetingFront::start(&self.listener, me, self.gate.clone())?);
+        }
+        Ok(self.front.as_ref().expect("front started"))
+    }
+
+    /// Serve one session end to end: wait for the next admitted `HELLO`, then run it.
+    /// `transcript` receives every share this shard holds or is sent.
     pub fn serve_session(&mut self, transcript: Option<File>) -> Result<(), NetError> {
         let me = vendor_index(self.attestor.vendor());
-        let (mut stream, _) = self.listener.accept()?;
+        let (mut stream, nonce) = self
+            .front()?
+            .hellos
+            .recv()
+            .map_err(|_| NetError::Protocol("greeting front stopped".into()))?;
         wire::configure(&stream)?;
-        stream.set_read_timeout(Some(GREETING_TIMEOUT))?;
-        let hello = read_greeting(&mut stream, HELLO_SIGNED_LEN)?;
-        let nonce = self.gate.admit(&hello)?;
-        wire::configure(&stream)?;
+        // Quote, offer and `DRGNET01` handshake finish by one deadline, then the `SETUP` frame
+        // by another; neither is a per-read timeout a dribbling client could stretch.
+        let handshake_deadline = Watchdog::arm(&stream, HANDSHAKE_DEADLINE)?;
+        let setup_deadline = Watchdog::arm(&stream, HANDSHAKE_DEADLINE + wire::IO_TIMEOUT)?;
         let keys = Keypair::generate_for_session(&nonce);
         let offer = self.attestor.offer(&nonce, keys.public);
         let self_measurement = self
@@ -1420,7 +1688,9 @@ impl<A: Attestor> Shard<A> {
             ClientVerifyPolicy::ServerAuthOnly,
             None,
         )?;
+        drop(handshake_deadline);
         let setup = client.recv()?;
+        drop(setup_deadline);
         match self.session(me, nonce, &keys, &descriptor, client, &setup, transcript) {
             Ok(()) => Ok(()),
             Err((e, client)) => {
@@ -1561,49 +1831,63 @@ impl<A: Attestor> Shard<A> {
         }
 
         let mut peers: Vec<(usize, Channel)> = Vec::new();
+        let peer_deadline = Instant::now() + wire::IO_TIMEOUT;
         for (j, env) in envelopes.iter().enumerate().take(me) {
-            let mut s: TcpStream = wire::connect(addrs[j])?;
-            let mut m = Writer::tagged(PEER);
-            m.u8(me as u8);
-            m.raw(&nonce);
-            wire::write_frame(&mut s, &m.0)?;
-            let ch = wire::connect_enclave_channel(
-                s,
-                OperatorId(env.shard_pubkey),
-                &nonce,
-                Some(keys.client_auth(descriptor)),
-            )?;
+            // Retried until the peer deadline: the peer's greeting front may have shut this
+            // connection to make room, or the peer may not be listening for links yet.
+            let ch = loop {
+                let attempt = (|| -> io::Result<Channel> {
+                    let mut s: TcpStream = wire::connect(addrs[j])?;
+                    let _deadline = Watchdog::arm(&s, HANDSHAKE_DEADLINE)?;
+                    let mut m = Writer::tagged(PEER);
+                    m.u8(me as u8);
+                    m.raw(&nonce);
+                    wire::write_frame(&mut s, &m.0)?;
+                    wire::connect_enclave_channel(s, OperatorId(env.shard_pubkey), &nonce, Some(keys.client_auth(descriptor)))
+                })();
+                match attempt {
+                    Ok(ch) => break ch,
+                    Err(_) if Instant::now() + Duration::from_millis(200) < peer_deadline => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
             peers.push((j, ch));
         }
-        // Peer links share the public listener, so a stray or silent connection here is dropped
-        // after `GREETING_TIMEOUT` instead of failing the session or holding it for `IO_TIMEOUT`.
-        let peer_deadline = Instant::now() + wire::IO_TIMEOUT;
+        // Peer greetings arrive through the greeting front; one for another session or index,
+        // or one whose handshake fails, costs nothing here and the wait continues.
+        let front = self.front.as_ref().ok_or(NetError::Protocol("greeting front not running".into()))?;
         for _ in me + 1..3 {
-            let (s, j) = loop {
-                if Instant::now() >= peer_deadline {
+            let (ch, j) = loop {
+                let Some(remaining) = peer_deadline.checked_duration_since(Instant::now()) else {
                     return proto("peers did not connect");
-                }
-                let mut s = wire::accept(&self.listener)?;
-                s.set_read_timeout(Some(GREETING_TIMEOUT))?;
-                let Ok(hello) = read_greeting(&mut s, PEER_GREETING_LEN) else { continue };
-                let Ok(mut p) = expect_tag(&hello, PEER) else { continue };
-                let (Ok(j), Ok(peer_nonce)) = (p.u8(), p.array::<32>()) else { continue };
-                let j = j as usize;
+                };
+                let (s, j, peer_nonce) = match front.peers.recv_timeout(remaining) {
+                    Ok(p) => p,
+                    Err(RecvTimeoutError::Timeout) => return proto("peers did not connect"),
+                    Err(RecvTimeoutError::Disconnected) => return proto("greeting front stopped"),
+                };
                 if j <= me || j >= 3 || peer_nonce != nonce || peers.iter().any(|q| q.0 == j) {
                     continue;
                 }
-                wire::configure(&s)?;
-                break (s, j);
+                if wire::configure(&s).is_err() {
+                    continue;
+                }
+                let Ok(_deadline) = Watchdog::arm(&s, HANDSHAKE_DEADLINE) else { continue };
+                let accepted = keys.accept_enclave_channel(
+                    s,
+                    descriptor,
+                    ClientVerifyPolicy::PinnedClient {
+                        operator_id: OperatorId(envelopes[j].shard_pubkey),
+                        ed448_pk: None,
+                    },
+                    Some(&nonce),
+                );
+                if let Ok(ch) = accepted {
+                    break (ch, j);
+                }
             };
-            let ch = keys.accept_enclave_channel(
-                s,
-                descriptor,
-                ClientVerifyPolicy::PinnedClient {
-                    operator_id: OperatorId(envelopes[j].shard_pubkey),
-                    ed448_pk: None,
-                },
-                Some(&nonce),
-            )?;
             peers.push((j, ch));
         }
         peers.sort_by_key(|p| p.0);
@@ -1848,10 +2132,11 @@ fn run_session_inner(
     }
 
     let nonce = os_random();
-    let hello = hello_frame(&nonce, client_key)?;
+    let timestamp = unix_now();
     let mut streams = Vec::new();
     let mut offers = Vec::new();
-    for addr in shards {
+    for (i, addr) in shards.into_iter().enumerate() {
+        let hello = hello_frame(&nonce, i as u8, timestamp, client_key)?;
         let mut s = wire::connect(addr)?;
         wire::write_frame(&mut s, &hello)?;
         let o = wire::read_frame(&mut s)?;
@@ -2067,59 +2352,171 @@ mod tests {
         let client = Ed448SigningKey::from_seed([0x31u8; SECRET_KEY_LEN]);
         let stranger = Ed448SigningKey::from_seed([0x32u8; SECRET_KEY_LEN]);
         let mut gate = HelloGate::authenticated([client.verifying_key()], 2, Duration::from_secs(3600));
+        let now = unix_now();
+        let hello = |n: &[u8; 32], k: Option<&Ed448SigningKey>| hello_frame(n, 0, now, k).unwrap();
 
         let n1 = [1u8; 32];
-        assert!(gate.admit(&hello_frame(&n1, None).unwrap()).is_err(), "unsigned HELLO admitted");
-        assert!(gate.admit(&hello_frame(&n1, Some(&stranger)).unwrap()).is_err(), "unknown signer admitted");
-        let mut forged = hello_frame(&n1, Some(&client)).unwrap();
+        assert!(gate.admit(&hello(&n1, None), 0).is_err(), "unsigned HELLO admitted");
+        assert!(gate.admit(&hello(&n1, Some(&stranger)), 0).is_err(), "unknown signer admitted");
+        let mut forged = hello(&n1, Some(&client));
         forged[1] ^= 1; // nonce no longer matches the signature
-        assert!(gate.admit(&forged).is_err(), "signature over another nonce admitted");
+        assert!(gate.admit(&forged, 0).is_err(), "signature over another nonce admitted");
         // None of the refusals spent a token.
-        assert_eq!(gate.admit(&hello_frame(&n1, Some(&client)).unwrap()).unwrap(), n1);
-        assert!(gate.admit(&hello_frame(&n1, Some(&client)).unwrap()).is_err(), "replayed HELLO admitted");
+        assert_eq!(gate.admit(&hello(&n1, Some(&client)), 0).unwrap(), n1);
+        assert!(gate.admit(&hello(&n1, Some(&client)), 0).is_err(), "replayed HELLO admitted");
         let n2 = [2u8; 32];
-        assert_eq!(gate.admit(&hello_frame(&n2, Some(&client)).unwrap()).unwrap(), n2);
+        assert_eq!(gate.admit(&hello(&n2, Some(&client)), 0).unwrap(), n2);
         // Burst of 2 spent and no refill within the hour: the third fresh HELLO gets no offer.
         let n3 = [3u8; 32];
-        match gate.admit(&hello_frame(&n3, Some(&client)).unwrap()) {
+        match gate.admit(&hello(&n3, Some(&client)), 0) {
             Err(NetError::Protocol(m)) => assert_eq!(m, "TEE offer rate limit exceeded"),
             other => panic!("expected rate limit, got {other:?}"),
         }
 
         // Open gates (synthetic test triads) still rate-limit and refuse oversized greetings.
         let mut open = HelloGate::open(1, Duration::from_secs(3600));
-        assert!(open.admit(&hello_frame(&n1, None).unwrap()).is_ok());
-        assert!(open.admit(&hello_frame(&n2, None).unwrap()).is_err());
-        let mut bad = hello_frame(&n3, None).unwrap();
+        assert!(open.admit(&hello(&n1, None), 0).is_ok());
+        assert!(open.admit(&hello(&n2, None), 0).is_err());
+        let mut bad = hello(&n3, None);
         bad.push(0);
-        assert!(HelloGate::open(4, Duration::ZERO).admit(&bad).is_err());
+        assert!(HelloGate::open(4, Duration::ZERO).admit(&bad, 0).is_err());
     }
 
-    /// WP-3: a client that connects and never sends `HELLO` costs the shard `GREETING_TIMEOUT`,
-    /// not `IO_TIMEOUT`, and no TEE offer.
+    /// GLM A3: a signed `HELLO` binds the shard it is addressed to and the client's clock. One
+    /// recorded at shard 0 is refused at shard 1 (and a re-signed copy cannot be made without the
+    /// key); a stale or future one is refused; a nonce stays refused for as long as its `HELLO`
+    /// is fresh and is forgotten only once that `HELLO` would be refused as stale anyway.
     #[test]
-    fn silent_hello_is_dropped_after_greeting_timeout_without_an_offer() {
-        struct CountingAttestor(Arc<AtomicU64>);
-        impl Attestor for CountingAttestor {
-            fn vendor(&self) -> Vendor {
-                Vendor::AmdSevSnp
-            }
-            fn offer(&self, _nonce: &[u8; 32], _shard_pubkey: [u8; 32]) -> EnclaveOffer {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                panic!("offer must not be produced for a silent client")
-            }
-            fn policy(&self, _nonce: [u8; 32]) -> TriadPolicy {
-                unreachable!("no policy is needed before HELLO")
+    fn glm_a3_hello_is_bound_to_shard_and_time_and_replays_are_refused_while_fresh() {
+        use dregg_id::ed448::SECRET_KEY_LEN;
+        let client = Ed448SigningKey::from_seed([0x41u8; SECRET_KEY_LEN]);
+        let gate = || HelloGate::authenticated([client.verifying_key()], 10_000, Duration::ZERO);
+        let t0 = 1_800_000_000i64;
+        let n = [7u8; 32];
+        let to_shard0 = hello_frame(&n, 0, t0, Some(&client)).unwrap();
+
+        // Captured at shard 0, replayed to shard 1: refused before any signature work.
+        let (mut shard0, mut shard1) = (gate(), gate());
+        assert_eq!(shard0.admit_at(&to_shard0, 0, t0).unwrap(), n);
+        match shard1.admit_at(&to_shard0, 1, t0) {
+            Err(NetError::Protocol(m)) => assert_eq!(m, "HELLO is addressed to another shard"),
+            other => panic!("cross-shard replay admitted: {other:?}"),
+        }
+        // Rewriting the shard byte breaks the signature.
+        let mut retargeted = to_shard0.clone();
+        retargeted[1 + 32] = 1;
+        match shard1.admit_at(&retargeted, 1, t0) {
+            Err(NetError::Protocol(m)) => assert_eq!(m, "bad HELLO signature"),
+            other => panic!("retargeted HELLO admitted: {other:?}"),
+        }
+        // So does moving the timestamp.
+        let mut retimed = to_shard0.clone();
+        retimed[1 + 32 + 1..1 + 32 + 9].copy_from_slice(&(t0 + 1).to_le_bytes());
+        assert!(gate().admit_at(&retimed, 0, t0).is_err());
+
+        // Stale and future HELLOs are refused everywhere.
+        for skew in [HELLO_FRESHNESS_S + 1, -(HELLO_FRESHNESS_S + 1)] {
+            match gate().admit_at(&to_shard0, 0, t0 + skew) {
+                Err(NetError::Protocol(m)) => assert_eq!(m, "stale HELLO"),
+                other => panic!("HELLO {skew} s off admitted: {other:?}"),
             }
         }
+        assert!(gate().admit_at(&to_shard0, 0, t0 + HELLO_FRESHNESS_S).is_ok());
+
+        // Replay to the same shard is refused for the whole freshness window, however many other
+        // HELLOs are admitted in between (the old count window forgot after 4096).
+        for i in 0..5000u32 {
+            let mut other = [0u8; 32];
+            other[..4].copy_from_slice(&i.to_le_bytes());
+            other[31] = 0xEE;
+            shard0.admit_at(&hello_frame(&other, 0, t0, Some(&client)).unwrap(), 0, t0).unwrap();
+        }
+        for late in [0, 30, HELLO_FRESHNESS_S] {
+            match shard0.admit_at(&to_shard0, 0, t0 + late) {
+                Err(NetError::Protocol(m)) => assert_eq!(m, "replayed HELLO"),
+                other => panic!("replay {late} s later admitted: {other:?}"),
+            }
+        }
+        // Past the window the entry is gone, and the HELLO is refused as stale instead.
+        assert!(matches!(shard0.admit_at(&to_shard0, 0, t0 + HELLO_FRESHNESS_S + 1),
+            Err(NetError::Protocol(m)) if m == "stale HELLO"));
+        let fresh = hello_frame(&[9u8; 32], 0, t0 + HELLO_FRESHNESS_S + 1, Some(&client)).unwrap();
+        shard0.admit_at(&fresh, 0, t0 + HELLO_FRESHNESS_S + 1).unwrap();
+        assert_eq!(shard0.seen.len(), 1, "expired nonces were evicted");
+    }
+
+    struct CountingAttestor(Arc<AtomicU64>);
+    impl Attestor for CountingAttestor {
+        fn vendor(&self) -> Vendor {
+            Vendor::AmdSevSnp
+        }
+        fn offer(&self, _nonce: &[u8; 32], _shard_pubkey: [u8; 32]) -> EnclaveOffer {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("offer must not be produced for a silent client")
+        }
+        fn policy(&self, _nonce: [u8; 32]) -> TriadPolicy {
+            unreachable!("no policy is needed before HELLO")
+        }
+    }
+
+    /// WP-3 / GLM A2: a client that connects and never sends `HELLO` is shut after
+    /// `GREETING_TIMEOUT` by the greeting front, gets no TEE offer, and the session loop never
+    /// waits on it.
+    #[test]
+    fn silent_hello_is_dropped_after_greeting_timeout_without_an_offer() {
         let offers = Arc::new(AtomicU64::new(0));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut shard = Shard::new(listener, CountingAttestor(offers.clone()));
-        let _silent = TcpStream::connect(addr).unwrap();
+        let shard_offers = offers.clone();
+        std::thread::spawn(move || {
+            let mut shard = Shard::new(listener, CountingAttestor(shard_offers));
+            let _ = shard.serve_session(None);
+        });
+        let mut silent = TcpStream::connect(addr).unwrap();
+        silent.set_read_timeout(Some(GREETING_TIMEOUT + Duration::from_secs(5))).unwrap();
         let t = Instant::now();
-        assert!(shard.serve_session(None).is_err());
-        assert!(t.elapsed() < GREETING_TIMEOUT + Duration::from_secs(3), "held for {:?}", t.elapsed());
+        let mut b = [0u8; 1];
+        let closed = matches!(silent.read(&mut b), Ok(0) | Err(_));
+        assert!(closed && t.elapsed() < GREETING_TIMEOUT + Duration::from_secs(3), "held for {:?}", t.elapsed());
+        assert_eq!(offers.load(Ordering::Relaxed), 0);
+    }
+
+    /// GLM A2: a dribbling greeting is cut at the absolute deadline, and once the pending readers
+    /// are full a new connection evicts the oldest silent one instead of being turned away.
+    #[test]
+    fn glm_a2_dribbling_greeting_is_cut_and_full_front_evicts_the_oldest_silent_socket() {
+        let offers = Arc::new(AtomicU64::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shard_offers = offers.clone();
+        std::thread::spawn(move || {
+            let mut shard = Shard::new(listener, CountingAttestor(shard_offers));
+            let _ = shard.serve_session(None);
+        });
+        // One byte every 500 ms never satisfies a 5 s absolute deadline on a 4-byte length.
+        let mut dribbler = TcpStream::connect(addr).unwrap();
+        let t = Instant::now();
+        let mut cut = None;
+        while t.elapsed() < GREETING_TIMEOUT + Duration::from_secs(5) {
+            if dribbler.write_all(&[0u8]).is_err() {
+                cut = Some(t.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let cut = cut.expect("dribbling greeting was never cut");
+        assert!(cut < GREETING_TIMEOUT + Duration::from_secs(3), "cut after {cut:?}");
+
+        // Fill every pending reader with silent sockets, then one more: the first is shut.
+        let mut silent: Vec<TcpStream> = (0..MAX_PENDING_GREETINGS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let _extra = TcpStream::connect(addr).unwrap();
+        let first = &mut silent[0];
+        first.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 1];
+        let t = Instant::now();
+        assert!(matches!(first.read(&mut b), Ok(0) | Err(_)));
+        assert!(t.elapsed() < Duration::from_secs(2), "oldest silent socket was not evicted");
         assert_eq!(offers.load(Ordering::Relaxed), 0);
     }
 
@@ -2375,6 +2772,90 @@ mod tests {
             shard_results[1].is_err() || shard_results[2].is_err(),
             "at least one honest shard must detect the 3PC MAC/consistency violation: {shard_results:?}"
         );
+    }
+
+    /// GLM A2: strangers that connect to every shard and say nothing, many times over, do not
+    /// keep a real client session (or the shards' peer links, which share the public listener)
+    /// from completing.
+    #[test]
+    fn glm_a2_silent_strangers_do_not_starve_a_real_session() {
+        let (prog, y, w) = one_contraction();
+        let mut x = Xof::new(&[b"glm-a2-leaves"]);
+        let leaves = HashMap::from([
+            (0, IMat { r: 2, c: 4, d: (0..8).map(|_| x.below(17) as i64 - 8).collect() }),
+            (w, IMat { r: 4, c: 3, d: (0..12).map(|_| x.below(17) as i64 - 8).collect() }),
+        ]);
+        let pkis = [
+            tee_verify_core::synthetic::vendor_pki(Vendor::AmdSevSnp, "a2-snp"),
+            tee_verify_core::synthetic::vendor_pki(Vendor::IntelTdx, "a2-tdx"),
+            tee_verify_core::synthetic::vendor_pki(Vendor::AwsNitro, "a2-nitro"),
+        ];
+        let anchors = TrustAnchors {
+            amd_ark: vec![pkis[0].root.clone()],
+            intel_root: vec![pkis[1].root.clone()],
+            aws_nitro: vec![pkis[2].root.clone()],
+            ..Default::default()
+        };
+        let mut allowed = BTreeMap::new();
+        for (i, v) in [Vendor::AmdSevSnp, Vendor::IntelTdx, Vendor::AwsNitro].into_iter().enumerate() {
+            allowed.insert(v, BTreeSet::from([sha384(TEST_BINS[i])]));
+        }
+        let mut addrs = Vec::new();
+        let mut handles = Vec::new();
+        for (i, (vendor, pki)) in [Vendor::AmdSevSnp, Vendor::IntelTdx, Vendor::AwsNitro].into_iter().zip(pkis).enumerate() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let att = PkiAttestor::new(vendor, pki, sha384(TEST_BINS[i]), anchors.clone(), allowed.clone()).unwrap();
+            handles.push(std::thread::spawn(move || Shard::new(listener, att).serve_session(None)));
+        }
+
+        // Strangers: a silent connection to every shard every 20 ms, each held open, before and
+        // throughout the session.
+        let stop = Arc::new(AtomicBool::new(false));
+        let strangers = {
+            let (stop, addrs) = (stop.clone(), addrs.clone());
+            std::thread::spawn(move || {
+                let mut held = VecDeque::new();
+                while !stop.load(Ordering::Relaxed) {
+                    for a in &addrs {
+                        if let Ok(s) = TcpStream::connect(a) {
+                            held.push_back(s);
+                        }
+                    }
+                    while held.len() > 3 * 2 * MAX_PENDING_GREETINGS {
+                        held.pop_front();
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                held.len()
+            })
+        };
+        std::thread::sleep(Duration::from_secs(1));
+
+        let cfg = SessionConfig { tier: SecurityTier::TestFast, ..SessionConfig::default() };
+        let res = run_session(
+            [addrs[0], addrs[1], addrs[2]],
+            |nonce| TriadPolicy {
+                anchors: anchors.clone(),
+                verify_policy: VerifyPolicy::chain_only_offline(),
+                time: VerifyTime::at(unix_now()),
+                allowed_measurements: allowed.clone(),
+                session_nonce: nonce,
+            },
+            &prog,
+            &leaves,
+            &[y],
+            &cfg,
+            &mut LocalPool,
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(strangers.join().unwrap() > MAX_PENDING_GREETINGS, "the strangers kept the fronts full");
+        let out = res.expect("real session must complete despite silent strangers");
+        let want = run_clear(&prog, &leaves).unwrap();
+        assert_eq!(out.outputs[0], want[y]);
+        for h in handles {
+            h.join().unwrap().expect("every shard finishes the session");
+        }
     }
 
     #[test]

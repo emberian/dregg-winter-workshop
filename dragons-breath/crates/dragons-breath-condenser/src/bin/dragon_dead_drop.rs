@@ -1,18 +1,23 @@
 //! The dead drop daemon and its command line clients (see `dragons_breath_condenser::dead_drop_net`).
 //!
 //! `dragon_dead_drop serve --epoch N --slots N --slot-bytes N [--listen HOST:PORT] [--query-log PATH]
-//! [--pid-file PATH] [--rollover-admin-token HEX64] [--max-connections N] [--max-pir-inflight N]
+//! [--pid-file PATH] [--admin-token HEX64 --sync-token HEX64] [--max-connections N] [--max-pir-inflight N]
 //! [--deposit-admission relay-stamp --stamp-mint-pk FILE --stamp-relay-id N --stamp-epoch N]`
 //! prints `LISTENING <addr>` and serves one board replica until stopped. With deposit admission,
 //! every `/post` and every `/pir-*` request spends one `DRGSTMP2` stamp minted under the
 //! `ML-DSA-44` public key in `--stamp-mint-pk` (raw `1,312 B`) for this relay id and epoch.
+//! `--admin-token` is this replica's own operator secret (seal, rollover, quarantine);
+//! `--sync-token` is the distinct secret the reconciliation coordinator presents for the
+//! diff / fetch / merge data plane.
 //!
 //! `dragon_dead_drop submit --replica A --replica B --out-dir DIR --result FILE... [--deposit-credential FILE...]`
 //! seals each file, posts it to both replicas and writes `DIR/ticket-<i>`.
 //!
-//! `dragon_dead_drop rollover --replica A [--replica B] --rollover-admin-token HEX64` freezes the active epoch
-//! immutably for PIR pickup and opens the next epoch for new `/post`s. With two replicas it seals both,
-//! reconciles them slot by slot and bucket by bucket, and freezes both under one fence digest.
+//! `dragon_dead_drop rollover --replica A --admin-token HEX64 [--replica B --admin-token HEX64
+//! --sync-token HEX64 --sync-token HEX64]` freezes the active epoch immutably for PIR pickup and
+//! opens the next epoch for new `/post`s. Tokens pair with `--replica` in order. With two replicas
+//! it seals both, reconciles them slot by slot and bucket by bucket (conflicting slots are masked
+//! and quarantined on each replica), and freezes both under one fence digest.
 //!
 //! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor --ticket FILE --out FILE`
 
@@ -24,7 +29,7 @@ use std::sync::Arc;
 use dragons_breath_condenser::dead_drop::{os_rng, Board};
 use dragons_breath_condenser::dead_drop_net::{
     pickup_dpf_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated_with_admin_token,
-    rollover_tcp_with_admin_token, submit, submit_with_credential, unseal, Replica, Ticket,
+    rollover_tcp_with_admin_token, submit, submit_with_credential, unseal, Replica, ReplicaTokens, Ticket,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PIR_INFLIGHT,
 };
 use dregg_onion::stamps::{
@@ -51,19 +56,20 @@ impl Args {
     }
 }
 
-fn admin_token(args: &Args) -> Result<Option<[u8; 32]>, String> {
-    let Some(hex) = args.get("--rollover-admin-token") else {
-        return Ok(None);
-    };
-    if hex.len() != 64 {
-        return Err("--rollover-admin-token needs exactly 64 hexadecimal characters".into());
+fn token_hex(flag: &str, hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 || !hex.is_ascii() {
+        return Err(format!("{flag} needs exactly 64 hexadecimal characters"));
     }
     let mut token = [0u8; 32];
     for (i, byte) in token.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
-            .map_err(|_| "--rollover-admin-token is not hexadecimal")?;
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| format!("{flag} is not hexadecimal"))?;
     }
-    Ok(Some(token))
+    Ok(token)
+}
+
+/// Every `flag` value, decoded, in command-line order.
+fn tokens(args: &Args, flag: &str) -> Result<Vec<[u8; 32]>, String> {
+    args.all(flag).map(|hex| token_hex(flag, hex)).collect()
 }
 
 /// The stamp admission policy named on the command line, if any.
@@ -123,8 +129,12 @@ fn run() -> Result<(), String> {
                 None => DEFAULT_MAX_PIR_INFLIGHT,
             };
             let mut replica = Replica::new(board, log).with_limits(max_connections, max_pir_inflight);
-            if let Some(token) = admin_token(&args)? {
-                replica = replica.with_rollover_admin_token(token);
+            match (tokens(&args, "--admin-token")?.as_slice(), tokens(&args, "--sync-token")?.as_slice()) {
+                ([], []) => {}
+                ([admin], [sync]) => {
+                    replica = replica.with_admin_tokens(*admin, *sync).map_err(|e| e.to_string())?;
+                }
+                _ => return Err("serve takes one --admin-token and one distinct --sync-token, or neither".into()),
             }
             if let Some(verifier) = deposit_admission(&args)? {
                 replica = replica.with_relay_stamp_admission(verifier);
@@ -158,11 +168,20 @@ fn run() -> Result<(), String> {
         }
         "rollover" => {
             let r = args.replicas()?;
-            let token = admin_token(&args)?.ok_or("rollover needs --rollover-admin-token")?;
-            let meta = match r.as_slice() {
-                [a] => rollover_tcp_with_admin_token(*a, &token),
-                [a, b] => rollover_replicated_with_admin_token([*a, *b], &token),
-                _ => return Err("rollover needs one or two --replica".into()),
+            let admin = tokens(&args, "--admin-token")?;
+            let sync = tokens(&args, "--sync-token")?;
+            let meta = match (r.as_slice(), admin.as_slice(), sync.as_slice()) {
+                ([a], [token], []) => rollover_tcp_with_admin_token(*a, token),
+                ([a, b], [ta, tb], [sa, sb]) => rollover_replicated_with_admin_token(
+                    [*a, *b],
+                    &[ReplicaTokens { admin: *ta, sync: *sa }, ReplicaTokens { admin: *tb, sync: *sb }],
+                ),
+                _ => {
+                    return Err(
+                        "rollover needs one --replica with its --admin-token, or two --replica each with an --admin-token and a --sync-token"
+                            .into(),
+                    )
+                }
             }
             .map_err(|e| e.to_string())?;
             println!("FROZEN {} ACTIVE {} DIGEST {}", meta.frozen_epoch, meta.active_epoch, meta.digest);

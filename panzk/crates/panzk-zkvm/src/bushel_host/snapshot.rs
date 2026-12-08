@@ -161,6 +161,8 @@ fn refusal_from_code(code: [u8; 2]) -> Option<Refusal> {
         [0, 13] => Refusal::Auth(DischargeReplayed),
         [0, 14] => Refusal::Auth(TargetMismatch),
         [0, 15] => Refusal::Auth(NoCapability),
+        [0, 16] => Refusal::Auth(UnboundIdentity),
+        [0, 17] => Refusal::Auth(GenesisMismatch),
         [1, 0] => Refusal::Tab(TabRefusal::UnauthorizedCaller),
         [1, 1] => Refusal::Tab(TabRefusal::BudgetExceeded),
         [1, 2] => Refusal::Tab(TabRefusal::GraceNotElapsed),
@@ -379,9 +381,11 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             || !self.zkml_caveats.is_empty()
             || !self.method_circuits.is_empty()
             || !self.agents.snapshot_is_empty()
+            || self.content_addressed
+            || self.identities != Default::default()
         {
             return Err(SpinedError::Unencodable(
-                "snapshot codec needs extending for a directly installed agent, oracle, or method registry",
+                "snapshot codec needs extending for a directly installed agent, oracle, method or identity registry",
             ));
         }
         let mut out = MAGIC.to_vec();

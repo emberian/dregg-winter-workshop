@@ -476,7 +476,9 @@ pub fn verify_session_response(
     reading.claim()
 }
 
-/// Which committee, server, request and records a relying party accepts an exchange from.
+/// Which committee, server and request a relying party accepts an exchange from. The records
+/// are always the session's first two: a threshold session is one exchange
+/// ([`SessionExchangeTranscript::check_single_exchange`]), whatever the policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThresholdSessionPolicy {
     /// The pinned `(t, n)` committee; `t` of its members must have signed.
@@ -489,9 +491,6 @@ pub struct ThresholdSessionPolicy {
     /// [`request_commitment`] of the exact request method and target opened from the request
     /// record, if pinned.
     pub expected_request_commitment: Option<[u8; 32]>,
-    /// The exact client- and server-record sequence numbers, if pinned.
-    pub expected_request_seq: Option<u64>,
-    pub expected_response_seq: Option<u64>,
 }
 
 impl ThresholdSessionPolicy {
@@ -503,12 +502,7 @@ impl ThresholdSessionPolicy {
         if !(self.min_timestamp..=self.max_timestamp).contains(&transcript.timestamp_unix_s) {
             return provenance("the attested timestamp is outside the freshness window");
         }
-        if self.expected_request_seq.is_some_and(|seq| transcript.request_seq != seq)
-            || self.expected_response_seq.is_some_and(|seq| transcript.response_seq != seq)
-        {
-            return provenance("a record sequence number is not the pinned one");
-        }
-        Ok(())
+        transcript.check_single_exchange()
     }
 }
 
@@ -589,6 +583,25 @@ pub fn prove_session_exchange(
     rng: &mut XofRng,
 ) -> Result<SessionHttpExchangeReceipt, ZkTlsError> {
     let transcript_digest = attestation.verify(committee, wire)?;
+    prove_attested_exchange(handshake_secret, &transcript_digest, wire, attestation, request, response, path, profile, rng)
+}
+
+/// The two record proofs of [`prove_session_exchange`], for an attestation whose digest is
+/// `transcript_digest`, without checking the attestation. Anyone holding the handshake secret can
+/// run it, so a verifier's checks on the attestation are what stand between its output and
+/// acceptance.
+#[allow(clippy::too_many_arguments)]
+fn prove_attested_exchange(
+    handshake_secret: &[u8; 32],
+    transcript_digest: &Digest50,
+    wire: &ExchangeWire,
+    attestation: &ThresholdSessionAttestation,
+    request: &SessionRequestOpening<'_>,
+    response: &SessionResponseOpening<'_>,
+    path: Option<&[JsonPathSegment<'_>]>,
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<SessionHttpExchangeReceipt, ZkTlsError> {
     let transcript = &attestation.transcript;
     if request.inner_plaintext.len() != wire.request.ciphertext.len()
         || response.inner_plaintext.len() != wire.response.ciphertext.len()
@@ -671,9 +684,9 @@ pub fn prove_session_exchange(
 
 /// Verify a [`SessionHttpExchangeReceipt`] for the records of `wire`.
 ///
-/// Checked, cheapest first: `t` distinct members of the pinned committee signed one transcript
-/// about exactly these two records, and `policy` admits its server name, time and sequence
-/// numbers; the request template is a strict `GET` or `POST` with `Host` equal to the server name,
+/// Checked, cheapest first: the transcript is about the session's first request and response
+/// records, `t` distinct members of the pinned committee signed it about exactly these two
+/// records, and `policy` admits its server name and time; the request template is a strict `GET` or `POST` with `Host` equal to the server name,
 /// an exact `Content-Length` and hidden bytes only in credential header values, whose method and
 /// target match the pinned commitment; the response template reads as in
 /// [`verify_session_response`]; and both proofs, each binding the transcript, under the key and
@@ -1100,8 +1113,8 @@ mod tests {
     mod exchange {
         use super::*;
         use crate::key_schedule::application_traffic_secret;
-        use crate::threshold_notary::reconstruct_handshake_secret;
         use crate::threshold_notary::tests::{Committee, Session as ExchangeSession, committee, seal};
+        use crate::threshold_notary::{NotarySignature, THRESHOLD_SESSION_DOMAIN, reconstruct_handshake_secret};
 
         const BEARER: &[u8] = b"Bearer sk_live_9c1d";
         const POST_BODY: &[u8] = b"{\"mint\":\"SOL\",\"side\":\"bid\"}";
@@ -1131,8 +1144,6 @@ mod tests {
                 min_timestamp: NOW - 60,
                 max_timestamp: NOW + 60,
                 expected_request_commitment: Some(request_commitment(b"GET /v1/price")),
-                expected_request_seq: Some(0),
-                expected_response_seq: Some(0),
             }
         }
 
@@ -1187,11 +1198,9 @@ mod tests {
                 assert!(!receipt.response_template.windows(secret.len()).any(|w| w == secret));
             }
 
-            // Another pinned request, another sequence number, another server name.
+            // Another pinned request, another server name.
             let other_request = ThresholdSessionPolicy { expected_request_commitment: Some(request_commitment(b"GET /echo")), ..policy.clone() };
             assert!(verify_session_exchange(&other_request, &s.wire, Some(path), PROFILE, &receipt).is_err());
-            let other_seq = ThresholdSessionPolicy { expected_response_seq: Some(1), ..policy.clone() };
-            assert!(verify_session_exchange(&other_seq, &s.wire, Some(path), PROFILE, &receipt).is_err());
             let other_host = ThresholdSessionPolicy { sni_hostname: b"evil.oracle.example".to_vec(), ..policy.clone() };
             assert!(verify_session_exchange(&other_host, &s.wire, Some(path), PROFILE, &receipt).is_err());
             // Fewer than t signatures.
@@ -1253,6 +1262,105 @@ mod tests {
             let mut bent = receipt.clone();
             bent.request_body_reveal.as_mut().unwrap().1[2] ^= 1;
             assert!(verify_session_exchange(&policy, &s.wire, None, PROFILE, &bent).is_err());
+        }
+
+        /// After exchange 0's shares are out the client holds the server's application key and can
+        /// seal "server" records at any later sequence number. A second exchange on the session is
+        /// refused by a member that never signed, by a member that released, and by the verifier,
+        /// even with `t` signatures over it and real record proofs under the derived keys.
+        #[test]
+        fn threshold_second_exchange_after_release_is_refused_by_members_and_verifier() {
+            let s = ExchangeSession::new([0x42; 32], &get_request(), &response(false));
+            let mut c = committee(3, 5, &s.handshake_secret);
+            let (first, handshake_secret) = quorum_and_secret(&mut c, &s, &[0, 1, 2]);
+            assert_eq!(handshake_secret, s.handshake_secret);
+
+            // The client seals a second exchange itself: its request at client record 1 and a
+            // forged response at server record 1, under the keys the reconstructed secret derives.
+            let cats = application_traffic_secret(&handshake_secret, Tls13Direction::Client, &s.handshake_hash);
+            let sats = application_traffic_secret(&handshake_secret, Tls13Direction::Server, &s.handshake_hash);
+            let mut forged_plaintext = s.response_plaintext.clone();
+            let price = find(&forged_plaintext, b"187420000");
+            forged_plaintext[price.start] = b'9';
+            let wire = ExchangeWire {
+                request_seq: 1,
+                request: seal(&cats, 1, &s.request_plaintext),
+                response_seq: 1,
+                response: seal(&sats, 1, &forged_plaintext),
+            };
+            let mut observation = s.observation();
+            observation.wire = wire.clone();
+
+            // Member 3 has signed nothing and seen no release: it refuses the later records, and a
+            // forged first response record paired with a later request alike.
+            assert!(c.sign(3, &s, &observation).is_err());
+            let mut half = s.observation();
+            half.wire.response_seq = 1;
+            half.wire.response = wire.response.clone();
+            assert!(c.sign(3, &s, &half).is_err());
+            // Member 0 released: it signs nothing more, not even the first exchange again.
+            assert!(c.sign(0, &s, &s.observation()).is_err());
+
+            // `t` signatures over the second exchange, as corrupt members (or members running a
+            // signer without the rule) would give them, and proofs of both records under the
+            // derived keys at record 1.
+            let (request_digest, response_digest) = wire.record_digests().unwrap();
+            let transcript = SessionExchangeTranscript {
+                request_seq: 1,
+                request_digest,
+                response_seq: 1,
+                response_digest,
+                ..first.transcript.clone()
+            };
+            let message = transcript.signing_message();
+            let signatures = first
+                .signatures
+                .iter()
+                .map(|s| NotarySignature {
+                    member: s.member,
+                    public_key: s.public_key.clone(),
+                    signature: ml_dsa_sign_deterministic(&c.members[s.member].signing_key, &message, THRESHOLD_SESSION_DOMAIN)
+                        .unwrap(),
+                })
+                .collect();
+            let second = ThresholdSessionAttestation::assemble(transcript, signatures);
+            let request_hidden = [find(&s.request_plaintext, BEARER)];
+            let response_headers = hideable_response_header_values(&forged_plaintext).unwrap();
+            let response_strings = [find(&forged_plaintext, EMAIL)];
+            let request = SessionRequestOpening { inner_plaintext: &s.request_plaintext, hidden_header_values: &request_hidden, body_reveal: None };
+            let response = SessionResponseOpening {
+                inner_plaintext: &forged_plaintext,
+                hidden_header_values: &response_headers,
+                hidden_json_strings: &response_strings,
+            };
+            let path: &[JsonPathSegment<'_>] = &[Key(b"price_e6")];
+            let receipt = prove_attested_exchange(
+                &handshake_secret,
+                &second.transcript.digest(),
+                &wire,
+                &second,
+                &request,
+                &response,
+                Some(path),
+                PROFILE,
+                &mut XofRng::from_seed([0x30; 32]),
+            )
+            .unwrap();
+            let err = verify_session_exchange(&policy(&c), &wire, Some(path), PROFILE, &receipt).unwrap_err();
+            assert!(matches!(err, ZkTlsError::Provenance(ref why) if why.contains("one exchange")), "{err:?}");
+            let err = prove_session_exchange(
+                &handshake_secret,
+                &c.committee,
+                &wire,
+                &second,
+                &request,
+                &response,
+                Some(path),
+                PROFILE,
+                &mut XofRng::from_seed([0x30; 32]),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ZkTlsError::Provenance(ref why) if why.contains("one exchange")), "{err:?}");
         }
 
         /// Before release the client holds no server key: a response it seals under a key of its

@@ -211,7 +211,8 @@ pub enum CaveatJsonSegment {
 
 /// A key-committed zkTLS oracle caveat: the response's JSON value at `json_path` must be exactly
 /// `expected_value`, in an exchange a `(t, n)` committee attested and both of whose records open
-/// under the session's handshake-derived keys.
+/// under the session's handshake-derived keys. The exchange is always the session's first request
+/// and response records: a threshold session is one exchange, so there is no sequence term to pin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkTlsSessionOracleCaveat {
     pub notary: PrincipalId,
@@ -223,8 +224,6 @@ pub struct ZkTlsSessionOracleCaveat {
     pub max_timestamp: u64,
     /// [`panzk_zktls::request_commitment`] of the opened request method and target, if pinned.
     pub expected_request_commitment: Option<[u8; 32]>,
-    pub expected_request_seq: Option<u64>,
-    pub expected_response_seq: Option<u64>,
     /// The request body range that must be shown, from the body's start, if pinned.
     pub request_body_reveal: Option<(u64, Vec<u8>)>,
     pub json_path: Vec<CaveatJsonSegment>,
@@ -271,7 +270,7 @@ impl ZkTlsSessionOracleCaveat {
             }
         }
         digest50(
-            b"bushel.authmesh.zktls_session_caveat.v1",
+            b"bushel.authmesh.zktls_session_caveat.v2",
             &[
                 &self.notary.to_le_bytes(),
                 &self.caveat_id.to_le_bytes(),
@@ -280,8 +279,6 @@ impl ZkTlsSessionOracleCaveat {
                 &self.min_timestamp.to_le_bytes(),
                 &self.max_timestamp.to_le_bytes(),
                 &request,
-                &flagged_u64(self.expected_request_seq),
-                &flagged_u64(self.expected_response_seq),
                 &body_offset,
                 body,
                 &path,
@@ -298,8 +295,6 @@ impl ZkTlsSessionOracleCaveat {
             min_timestamp: self.min_timestamp,
             max_timestamp: self.max_timestamp,
             expected_request_commitment: self.expected_request_commitment,
-            expected_request_seq: self.expected_request_seq,
-            expected_response_seq: self.expected_response_seq,
         }
     }
 
@@ -870,8 +865,6 @@ pub(crate) mod tests {
                 min_timestamp: NOW - 300,
                 max_timestamp: NOW + 300,
                 expected_request_commitment: Some(request_commitment(REQUEST_METHOD_TARGET)),
-                expected_request_seq: Some(0),
-                expected_response_seq: Some(0),
                 request_body_reveal: Some((0, POST_BODY.to_vec())),
                 json_path: vec![CaveatJsonSegment::Key(b"price_e6".to_vec())],
                 expected_value: b"187420000".to_vec(),
