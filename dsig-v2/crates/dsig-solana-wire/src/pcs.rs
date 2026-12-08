@@ -2,7 +2,7 @@
 //! the Wiedemann binary tower `(GF(2^64), Ext3 = GF(2^192))` with `32 B` `sol_keccak256`
 //! Octopus-deduplicated Merkle trees and `[HKKTW26]` pre-query proof-of-work grinding.
 //!
-//! # Security Regime (`Everyday80`, `word_vars in 8..=13`, `m in 10..=15`, `d0 in 13..=18`)
+//! # Security Regime (`Everyday80`, `word_vars in 8..=13`, `m in 11..=15`, `d0 in 14..=18`)
 //! * Analyzed strictly at the Unique Decoding Radius `delta = (1 - rho) / 2` (`rho = 1/8`,
 //!   `delta = 7/16`, `per_query = -log2(9/16) = 0.830075` bits/query), where `[BCIKS20]` Thm 1.4
 //!   holds unconditionally on additive domains over proper subfields (`GF(2^64) ⊂ GF(2^192)`).
@@ -12,7 +12,6 @@
 //!   The exact `[BCIKS20]` unique-decoding MCA term is `192 - d0`; it, not query count alone,
 //!   caps classical ROM security at the largest dimensions. `[CDHZ25]` is evaluated at `t = 2^40`
 //!   quantum queries and `t = 2^64` classical queries (no extrapolation):
-//!   * `m = 10`: `qrom = 81.366940`, `classical = 114.794772`, `rbr_classical = 178.795383`
 //!   * `m = 11`: `qrom = 81.364634`, `classical = 113.893740`, `rbr_classical = 177.894067`
 //!   * `m = 12`: `qrom = 81.360033`, `classical = 112.945892`, `rbr_classical = 176.946061`
 //!   * `m = 13`: `qrom = 81.350876`, `classical = 111.972692`, `rbr_classical = 175.972779`
@@ -41,7 +40,7 @@ pub const DOMAIN_LEAF0: u8 = 0x00;
 pub const DOMAIN_LEAF_INNER: u8 = 0x01;
 pub const DOMAIN_NODE: u8 = 0x02;
 
-/// Canonical BaseFold dimensions for `word_vars_total in 8..=13` (`code_word_vars in 10..=15`).
+/// Canonical BaseFold dimensions for `word_vars_total in 8..=13` (`code_word_vars in 11..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaseFoldParams {
     pub security_tier: u8,
@@ -60,15 +59,17 @@ impl BaseFoldParams {
     /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=13`.
     pub const fn everyday80(word_vars: usize) -> Option<Self> {
         match word_vars {
+            // `m = 10` would leave no room for the HVZK mask block next to `512` M words and
+            // `512` pads, so `word_vars = 8` commits in the `m = 11` code of `word_vars = 9`.
             8 => Some(Self {
                 security_tier: TIER_EVERYDAY80,
                 word_vars: 8,
-                code_word_vars: 10, // 512 M words + 512 pads = 1,024
+                code_word_vars: 11, // 512 M words + 192 mask slots + 512 pads <= 2,048
                 pad_vars: 9,
                 log_inv_rate: LOG_INV_RATE,
-                final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
-                num_trees: 4,
-                fold_schedule: [1, 2, 2, 2, 0, 0, 0], // sum = 7 = 10 - 3
+                final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
+                num_trees: 5,
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -432,7 +433,7 @@ mod tests {
         }
 
         let expected = [
-            (81.366_940_122_038, 114.794_771_674_371, 178.795_382_836_860),
+            (81.364_634_209_692, 113.893_739_605_726, 177.894_066_853_183),
             (81.364_634_209_692, 113.893_739_605_726, 177.894_066_853_183),
             (81.360_033_412_513, 112.945_891_709_804, 176.946_061_347_322),
             (81.350_875_601_813, 111.972_692_203_280, 175.972_778_609_925),
@@ -522,7 +523,11 @@ mod tests {
             let p = BaseFoldParams::everyday80(wv).unwrap();
             let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
             assert_eq!(sum_f, p.total_folds());
-            assert_eq!(p.code_word_vars, wv + 2);
+            assert_eq!(p.code_word_vars, (wv + 2).max(11));
+            // The HVZK mask block sits at the bottom of the upper half, below the pads.
+            let mask_end = crate::slab::zk_mask_offset(p.code_word_vars) + crate::slab::ZK_MASK_SLOTS;
+            assert!(1usize << (wv + 1) <= crate::slab::zk_mask_offset(p.code_word_vars));
+            assert!(mask_end <= (1usize << p.code_word_vars) - (1usize << p.pad_vars));
             assert!(p.fold_schedule[1..p.num_trees].iter().all(|&f| f == 2));
             assert!(p.total_folds() <= crate::slab::MAX_TOTAL_FOLDS);
             assert!(p.d0() <= crate::field::MAX_COSET_D);

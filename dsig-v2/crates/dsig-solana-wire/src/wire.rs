@@ -106,7 +106,8 @@ const fn conservative_proof_bytes_upper_bound() -> usize {
         + MAX_SHOUT_LOG_T * 2 * ext
         + shout_gkr_rounds * 3 * ext
         + shout_depth * 2 * ext;
-    let inner = (6 + p.word_vars + 1) * 2 * ext + ext;
+    // Round messages, `seg_val`, and the HVZK mask's sum `G` and evaluation `g(rho)`.
+    let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
     let ring_switch_and_mask = 64 * ext + ext;
     let basefold = p.total_folds() * 2 * ext
         + (p.num_trees - 1) * 32

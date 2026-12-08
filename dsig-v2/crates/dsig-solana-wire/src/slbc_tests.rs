@@ -470,6 +470,55 @@ mod host {
         }
     }
 
+    /// GLM S-3: a block whose single template row is over the crank's per-step work budget would
+    /// freeze and then never crank under 1.4M CU. The freeze refuses it; normal blocks still freeze
+    /// and every row of them fits one sub-step.
+    #[test]
+    fn slbc_freeze_refuses_a_row_over_the_crank_step_budget() {
+        let freeze = |c: &Slbc| -> Result<Vec<u8>, SlbcError> {
+            let (payload, _) = encode_slbc_vk_payload(&c.encode())?;
+            let mut st = SlbcFreeze::START;
+            while !slbc_freeze_step(&payload, &mut st, usize::MAX)? {}
+            Ok(payload)
+        };
+        let (base, _) = mixed_circuit(0x77);
+        let payload = freeze(&base).expect("the mixed circuit freezes");
+        let vk = VkView::parse(&payload).unwrap();
+        let s = vk.slbc.unwrap();
+        for b in 0..s.n_blocks {
+            let blk = s.block(b).unwrap();
+            for t in 0..blk.n_rows {
+                let (cw, ww) = blk.row_work(t);
+                assert!(cw <= SLIR_STEP_WORK && ww <= SLIR_STEP_WORK);
+            }
+            for phase in 0..2 {
+                let mut t = 0;
+                while t < blk.n_rows {
+                    let end = blk.row_run_end(t, crate::slab::SLIR_TPL_ROWS_PER_STEP, phase);
+                    assert!(end > t, "every sub-step makes progress");
+                    t = end;
+                }
+            }
+        }
+
+        // One row with `idx_terms` terms on the `Index` ref, each a distinct shift of it.
+        let heavy = |idx_terms: u8| {
+            let (mut c, _) = mixed_circuit(0x77);
+            let terms: Vec<T> = (0..idx_terms).map(|k| (1u32, 5u8, k)).collect();
+            c.blocks.push(Blk {
+                count: 2,
+                idx_base: 0,
+                refs: vec![Affine(0, 1), BlockRef::Index],
+                and_rows: vec![[lin(0, &terms), zero(), zero()]],
+                reads: vec![],
+            });
+            c
+        };
+        let max_idx = (SLIR_STEP_WORK - SLIR_ROW_WORK) / SLIR_INDEX_TERM_WORK;
+        assert!(freeze(&heavy(max_idx as u8)).is_ok(), "a row exactly at the budget freezes");
+        assert_eq!(freeze(&heavy(max_idx as u8 + 1)).unwrap_err(), SlbcError::Unsupported);
+    }
+
     #[test]
     fn slbc_malformed_and_unsupported_wire_is_rejected() {
         let (c, _) = mixed_circuit(0x77);
