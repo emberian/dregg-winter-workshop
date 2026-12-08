@@ -17,7 +17,7 @@
   #place(top + left, dx: 1132pt, dy: 84pt, box(width: 380pt, stroke: 1.5pt + c-bad, radius: 5pt, inset: 10pt, fill: white, stack(spacing: 9pt,
     f("a", st-wt, [ML-DSA receipt job: anyone could `STEP` mid-upload, rejecting the challenger's job. Now owner-only while `WRITING`. Per-challenger and re-openable, so griefing rather than a permanent block.]),
     f("b", st-part, [Zero ML-DSA pin: register now refuses it (decode + tab open; not at HEAD). The client still checks the pin only when `expected_mldsa44_pk_hash` is set; it defaults to `None`.]),
-    f("c", st-open, [Receipts near the end of unbonding: only `OPEN_BOND_DISPUTE` extends the unbond; tab claims and scan or Ed448 slashes do not pin the bond.]),
+    f("c", st-wt, [Receipts near the end of unbonding: tab opens now refuse an unbonding worker and lock its withdrawal through the tab's last claim slot plus the receipt dispute span, covering scan, Ed448 and bond-dispute slashes. Tab horizon capped at `~7 d`.]),
     f("d", st-wt, [Court turns: challenger 150 vs worker 4,320 slots at HEAD; both 4,320 in the working tree. Docs still say 150.]),
     f("e", st-part, [PayChannel grace: 150 at HEAD, 4,320 now. No watcher settles channels, and the serving path never uses PayChannel.]),
     f("f", st-part, [`release_commit` hashes vault, channel and release, no tick. The working tree requires the payee's signature to spend it.]),

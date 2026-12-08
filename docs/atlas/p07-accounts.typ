@@ -63,7 +63,7 @@
   #v(8pt)
   #panel("dreggference-program · spine vault", "ops 80-89: optimistic respond-or-slash bridge for sheetpan receipt chains", c-misc, grid(columns: (1fr, 1fr, 1fr, 1fr), column-gutter: 10pt,
     acct("ZkSpineVault", "DRGSPV01", "[\"zk_spine_vault\", spine_id, bushel, instance, digest]", "", [(80)], "never", c: c-misc),
-    acct("SpineTip", "DRGSPT01", "[\"spine_tip\", vault, seq]", "", [(81)], [`close_indexed`], c: c-misc),
+    acct("SpineTip", "DRGSPT02", "[\"spine_tip\", vault, seq]", "", [(81)], [`close_indexed`], c: c-misc),
     acct("SpineChallenge", "DRGSPC01", "[\"spine_challenge\", tip, fault]", "", [(82)], [`close_indexed`], c: c-misc),
     acct("SpinePayout", "DRGSPN01", "[\"spine_payout_nf\", vault, nonce]", "", [(88)], "never", c: c-misc)))
   #v(8pt)
