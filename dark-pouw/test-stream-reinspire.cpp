@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +146,40 @@ static void protocol(const stream_params & p, int64_t k, int64_t n0, int64_t n1,
            sk[0].state_bytes(), p.upload_bytes_per_row(), p.response_row_bytes(n0));
 }
 
+// PayWord known answers: H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x) with the legacy 0x01 pad and 24
+// rounds. The same three digests are pinned by the Rust `dregg-tab` crate and reproduced by `sol_keccak256`.
+static void tab_payword_known_answers() {
+    static const char * const want[3] = {
+        "f1fa36341892a076343dc72bc718bfc0ff295439be1ae69ae1e6a7d98fbd7c15",
+        "829270354d8d822ff30ee240d487307f67197ec9f2d144daf73f39b6ed37ae9d",
+        "b8a3c53a127a0aaa0a6cceeac4797ee09cb84ebea29c242a2cbab7b365fb5230",
+    };
+    const digest tab_id = dig_of(0x11), chain_id = dig_of(0x22), seed = dig_of(0x33);
+    for (uint32_t steps = 1; steps <= 3; ++steps) {
+        const digest got = tab_payword_iterate(tab_id, chain_id, seed, steps);
+        char hex[65];
+        for (int i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3, "%02x", got[i]);
+        CHECK(!strcmp(hex, want[steps - 1]));
+    }
+
+    // A verifier pinned to pay_root = H^3(seed) accepts tick 1 = H^2(seed), then tick 3 = seed, and nothing stale.
+    tab_tick_verifier v;
+    CHECK(v.init(tab_id, dig_of(0x44), chain_id, tab_payword_iterate(tab_id, chain_id, seed, 3), 3, 7));
+    tab_tick_frame f;
+    f.tab_id = tab_id;
+    f.allowance_id = dig_of(0x44);
+    f.tick = 1;
+    f.preimage = tab_payword_iterate(tab_id, chain_id, seed, 2);
+    uint32_t delta = 0;
+    std::string err;
+    const auto wire = f.to_wire_bytes();
+    CHECK(v.verify_wire_tick(wire.data(), wire.size(), delta, err) && delta == 1);
+    CHECK(!v.verify_tick(f, delta, err));
+    f.tick = 3;
+    f.preimage = seed;
+    CHECK(v.verify_tick(f, delta, err) && delta == 2 && v.accrued_payout() == 21);
+}
+
 static void scan_parity() {
 #ifdef DPW_HAVE_GPU
     std::string err;
@@ -270,6 +305,128 @@ static void engine_parity(const stream_params & p, int64_t k, int64_t n0, int64_
     (void) n1;
     (void) rows;
     printf("[skip] stream engine parity: no GPU backend\n");
+#endif
+}
+
+static uint64_t fnv_words(uint64_t h, const std::vector<uint64_t> & v) {
+    for (uint64_t x : v) {
+        for (int i = 0; i < 8; ++i) h = (h ^ ((x >> (8 * i)) & 0xff)) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+// Single-key packed (S4) packing over row counts 1 .. 8, column counts that do not divide the ring degree, int8 and
+// int16 weights, with and without masks, all jobs in one pass (so the device switches matrix between blocks). The CPU
+// answer is pinned to a known digest; the GPU engine must reproduce it word for word, twice (cold and warm). With
+// ell = 20 the packing accumulators are reduced mid-chain (every 2^11 / ell steps); at n = 1024 with the first two
+// jobs (two blocks) every chain runs on a team of threads.
+static void packed_parity(const stream_params & p, uint64_t want, size_t n_jobs = 6) {
+    std::mt19937_64 rng(4242);
+    const digest seed = dig_of(57);
+    std::vector<uint64_t> ksk((size_t) p.ell * p.n);
+    for (auto & v : ksk) v = rng() % STREAM_Q;
+    ksk[0] = STREAM_Q - 1;
+    struct cfg { int64_t k, n; size_t rows; bool wide, masks; };
+    const cfg cfgs[] = {
+        {700, 600, 1, false, false}, {300, 100, 2, false, true}, {300, 200, 3, true, false},
+        {500, 300, 8, false, true},  {256, 256, 8, true, true},  {130, 40, 5, false, false},
+    };
+    std::vector<zc_weight> w8s;
+    std::vector<std::vector<int16_t>> w16s;
+    for (const cfg & c : cfgs) {
+        w8s.push_back(random_weight(c.k, c.n, 127, rng));
+        std::vector<int16_t> b((size_t) (c.k * c.n));
+        for (auto & v : b) v = (int16_t) ((int) (rng() % 65536) - 32768);
+        w16s.push_back(std::move(b));
+    }
+    auto jobs = [&]() {
+        std::vector<stream_packed_job> js;
+        for (size_t i = 0; i < std::min(n_jobs, std::size(cfgs)); ++i) {
+            stream_packed_job j;
+            j.layer = 40 + i;
+            j.packed_rows = cfgs[i].rows;
+            j.w = cfgs[i].wide ? stream_weight(cfgs[i].k, cfgs[i].n, w16s[i].data()) : stream_weight(&w8s[i]);
+            j.want_masks = cfgs[i].masks;
+            js.push_back(std::move(j));
+        }
+        return js;
+    };
+    auto digest_of = [](const std::vector<stream_packed_job> & js) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const auto & j : js) h = fnv_words(fnv_words(fnv_words(h, j.out), j.a1), j.a2);
+        return h;
+    };
+    auto cpu = jobs();
+    stream_pack_stats cs;
+    stream_pack_packed(p, seed, ksk.data(), cpu, nullptr, &cs);
+    const uint64_t got = digest_of(cpu);
+    CHECK(got == want);
+    printf("[run] packed pack n=%d ell=%d CPU digest %016llx (%zu blocks, %.0f ms)\n", p.n, p.ell, (unsigned long long) got, cs.blocks,
+           cs.wall_ms);
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (!g) {
+        printf("[skip] packed engine parity: %s\n", err.c_str());
+        return;
+    }
+    auto engine = stream_gpu::open(g, err);
+    CHECK(engine != nullptr);
+    if (engine && engine->supports(p.n)) {
+        for (int pass = 0; pass < 2; ++pass) {
+            auto gpu = jobs();
+            stream_pack_stats gs;
+            stream_pack_packed(p, seed, ksk.data(), gpu, engine.get(), &gs);
+            CHECK(gs.engine_blocks == gs.blocks && gs.blocks == cs.blocks);
+            bool equal = true;
+            for (size_t j = 0; j < cpu.size(); ++j) equal &= cpu[j].out == gpu[j].out && cpu[j].a1 == gpu[j].a1 && cpu[j].a2 == gpu[j].a2;
+            CHECK(equal);
+            printf("[run] packed GPU engine == CPU (%s, %s): %zu blocks, %.0f ms (engine %.0f ms)\n", equal ? "true" : "false",
+                   pass ? "warm" : "cold", gs.blocks, gs.wall_ms, gs.engine_ms);
+        }
+    }
+    engine.reset();
+    gpu_free(g);
+#else
+    printf("[skip] packed engine parity: no GPU backend\n");
+#endif
+}
+
+// One packed matrix at the everyday80 ring degree (K = N = 2048 columns, 8 rows per block): wall and engine ms per block.
+static void packed_bench(int64_t k, int64_t ncols, size_t rows) {
+    const stream_params p = stream_params::everyday80();
+    std::mt19937_64 rng(99);
+    std::vector<uint64_t> ksk((size_t) p.ell * p.n);
+    for (auto & v : ksk) v = rng() % STREAM_Q;
+    const zc_weight w = random_weight(k, ncols, 127, rng);
+    std::unique_ptr<stream_block_engine> engine;
+#ifdef DPW_HAVE_GPU
+    std::string err;
+    gpu_ctx * g = gpu_init(err);
+    if (g) engine = stream_gpu::open(g, err);
+#endif
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<stream_packed_job> js(1);
+        js[0].layer = 3;
+        js[0].packed_rows = rows;
+        js[0].w = stream_weight(&w);
+        stream_pack_stats st;
+        stream_pack_packed(p, dig_of(5), ksk.data(), js, engine.get(), &st);
+        double kernel = 0;
+#ifdef DPW_HAVE_GPU
+        if (engine) {
+            kernel = static_cast<stream_gpu &>(*engine).kernel_ms;
+            static_cast<stream_gpu &>(*engine).kernel_ms = 0;
+        }
+#endif
+        const double nb = (double) std::max<size_t>(1, st.blocks);
+        printf("[bench] packed n=%d K=%lld N=%lld rows=%zu %s: %zu blocks, wall %.1f ms/block, engine %.1f (kernels %.1f), CPU chains "
+               "%.1f ms/block (%s)\n", p.n, (long long) k, (long long) ncols, rows, engine ? "GPU" : "CPU", st.blocks, st.wall_ms / nb,
+               st.engine_ms / nb, kernel / nb, st.chain_ms / nb, pass ? "warm" : "cold");
+    }
+#ifdef DPW_HAVE_GPU
+    engine.reset();
+    if (g) gpu_free(g);
 #endif
 }
 
@@ -516,6 +673,163 @@ static void add_l_to_s(ed448_sig & sig) {
 
 // SHAKE256 known answers, the RFC 8032 Ed448 vectors (keygen, deterministic signature, strict verification), strict
 // rejections, and the WorkerReceipt wire codec.
+// Y retention is isolated per session: a client's own window survives another client's flood, a session at its quota
+// evicts only its own oldest entry, and a push over the byte budget evicts closed sessions first and never another
+// open session's entries.
+static y_col_tree small_y_tree(uint64_t tag) {
+    std::vector<uint64_t> y(4);
+    for (size_t i = 0; i < y.size(); ++i) y[i] = (tag * 31 + i) % STREAM_Q;
+    return y_col_tree::build(1, 4, std::move(y));
+}
+
+static bool opens_as(const y_ring_buffer & ring, uint64_t seq) {
+    y_col_opening op;
+    if (!ring.open(seq, 2, op)) return false;
+    return op.seq == seq && op.values.size() == 1 && op.values[0] == (seq * 31 + 2) % STREAM_Q &&
+           y_col_tree::verify_opening(small_y_tree(seq).root(), op);
+}
+
+static void y_ring_session_isolation() {
+    {
+        y_ring_buffer ring; // production defaults: 4096 per session
+        CHECK(ring.session_quota() >= 4096);
+        const uint64_t a = ring.open_session(), b = ring.open_session();
+        CHECK(a != b && a != 0 && b != 0);
+        uint64_t seq = 0;
+        auto push_next = [&](uint64_t session) {
+            ++seq;
+            return ring.push(session, seq, small_y_tree(seq));
+        };
+        for (int i = 0; i < 512; ++i) CHECK(push_next(a));
+        for (int i = 0; i < 200; ++i) CHECK(push_next(b));
+        size_t a_open = 0;
+        for (uint64_t s = 1; s <= 512; ++s) a_open += opens_as(ring, s) ? 1 : 0;
+        CHECK(a_open == 512);
+        CHECK(ring.session_size(a) == 512 && ring.session_size(b) == 200 && ring.size() == 712);
+        CHECK(!ring.push(b, 5, small_y_tree(5))); // a sequence number already retained is refused
+        CHECK(!push_next(999)); // so is a session the ring never assigned
+        // A whole multi-token window (2048 queries) stays challengeable.
+        const uint64_t c = ring.open_session(), c0 = seq + 1;
+        for (int i = 0; i < 2048; ++i) CHECK(push_next(c));
+        CHECK(opens_as(ring, c0) && opens_as(ring, seq));
+    }
+    {
+        y_ring_buffer ring(8);
+        const uint64_t a = ring.open_session(), b = ring.open_session();
+        for (uint64_t s = 1; s <= 8; ++s) CHECK(ring.push(a, s, small_y_tree(s)));
+        for (uint64_t s = 100; s < 164; ++s) CHECK(ring.push(b, s, small_y_tree(s)));
+        for (uint64_t s = 1; s <= 8; ++s) CHECK(opens_as(ring, s));
+        CHECK(!opens_as(ring, 100) && opens_as(ring, 156) && ring.session_size(b) == 8);
+    }
+    {
+        const size_t per = small_y_tree(1).footprint_bytes();
+        y_ring_buffer ring(64, 10 * per);
+        const uint64_t a = ring.open_session(), b = ring.open_session();
+        for (uint64_t s = 1; s <= 6; ++s) CHECK(ring.push(a, s, small_y_tree(s)));
+        // b fills the rest of the budget, then makes room only from its own entries.
+        for (uint64_t s = 100; s < 120; ++s) CHECK(ring.push(b, s, small_y_tree(s)));
+        for (uint64_t s = 1; s <= 6; ++s) CHECK(opens_as(ring, s));
+        CHECK(ring.session_size(b) == 4 && ring.retained_bytes() <= 10 * per);
+        // A third open session finds no room it may take: refused, nothing evicted.
+        const uint64_t c = ring.open_session();
+        CHECK(!ring.push(c, 200, small_y_tree(200)));
+        CHECK(ring.session_size(a) == 6 && ring.session_size(b) == 4);
+        // Once a closes, its entries stay openable until pressure, and go first (oldest first).
+        ring.close_session(a);
+        CHECK(opens_as(ring, 1));
+        CHECK(!ring.push(a, 201, small_y_tree(201))); // a closed session takes no new entries
+        CHECK(ring.push(c, 202, small_y_tree(202)));
+        CHECK(!opens_as(ring, 1) && opens_as(ring, 2) && ring.session_size(b) == 4);
+    }
+}
+
+// parallel_for from a second thread finishes while another thread's long parallel_for is still running.
+static void parallel_for_concurrent_callers() {
+    std::atomic<bool> long_done{false}, release{false};
+    std::atomic<int64_t> long_sum{0};
+    std::thread long_job([&] {
+        parallel_for(64, [&](int64_t i) {
+            if (i == 0) {
+                while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            long_sum += i;
+        });
+        long_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<int64_t> out(10000, 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    parallel_for((int64_t) out.size(), [&](int64_t i) {
+        int64_t inner = 0;
+        parallel_for(4, [&](int64_t j) { inner += j; }); // nested calls run inline
+        out[(size_t) i] = i * 2 + inner;
+    });
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!long_done.load()); // the first call is still blocked, yet the second one returned
+    bool ok = true;
+    for (size_t i = 0; i < out.size(); ++i) ok = ok && out[i] == (int64_t) i * 2 + 6;
+    CHECK(ok);
+    printf("parallel_for: concurrent caller finished in %.2f ms beside a blocked one\n", ms);
+    release = true;
+    long_job.join();
+    CHECK(long_done.load() && long_sum.load() == 64 * 63 / 2);
+}
+
+// TabOpenAttestation: a pinned attestor's Ed448 signature over the escrow, the PayWord terms and this worker's key.
+// The signature from these fixed seeds is a cross-language known answer (dpw_packed_gpu.rs checks the same bytes).
+static void tab_open_attestation_checks() {
+    ed448_seed as{}, ws{};
+    for (size_t i = 0; i < as.size(); ++i) {
+        as[i] = (uint8_t) (0xa0 + i);
+        ws[i] = (uint8_t) (0x10 + i);
+    }
+    const worker_identity attestor = worker_identity::from_seed(as), worker = worker_identity::from_seed(ws);
+    tab_terms t;
+    t.tab_id = dig_of(1);
+    t.allowance_id = dig_of(2);
+    t.chain_id = dig_of(3);
+    t.pay_root = dig_of(4);
+    t.max_ticks = 1000;
+    t.unit_price = 7;
+    tab_open_attestation a;
+    a.escrow_id = dig_of(5);
+    a.funded_cap = 7000;
+    a.expiry_slot = 123456;
+    a.not_after_unix_s = 2000000000;
+    a.attestor = attestor.pubkey;
+    const auto msg = a.signing_bytes(worker.pubkey, t);
+    a.signature = attestor.sign(msg.data(), msg.size());
+    CHECK(hex_encode(sha256_bytes(msg.data(), msg.size()).data(), 32) ==
+          "11b353feb09f3adb9d40d8342ed19d8ac22b84737022f495161186f958f79d04");
+    CHECK(hex_encode(a.signature.data(), a.signature.size()) ==
+          "1a02becdf173db9fb1841c532cf5e5959744201e860ae78e5a8ddc651ce55689d18316a050483d99d7b3ad513dfc0a260c5542ff6db86765800db71a"
+          "717f764e3e94e3e062dc2ee1e936019e6e28041d0d230d207ef1f18b8ba85bae91144aee0d1a718306e0ca0ce033c95ad58019cb3f00");
+    const std::vector<ed448_pub> pinned{attestor.pubkey};
+    const uint64_t now = 1900000000;
+    CHECK(a.check(worker.pubkey, t, pinned, now).empty());
+    tab_open_attestation rt;
+    const auto wire = a.to_bytes();
+    CHECK(tab_open_attestation::from_bytes(wire.data(), wire.size(), rt) && rt.to_bytes() == wire);
+    CHECK(rt.check(worker.pubkey, t, pinned, now).empty());
+    CHECK(!a.check(attestor.pubkey, t, pinned, now).empty()); // bound to the worker it was issued for
+    CHECK(!a.check(worker.pubkey, t, {}, now).empty());       // attestor not pinned
+    CHECK(!a.check(worker.pubkey, t, pinned, a.not_after_unix_s).empty()); // expired
+    tab_terms self_minted = t;
+    self_minted.pay_root = dig_of(9);
+    CHECK(!a.check(worker.pubkey, self_minted, pinned, now).empty());
+    tab_terms bigger = t;
+    bigger.max_ticks = 1001; // 7007 > funded_cap
+    CHECK(!a.check(worker.pubkey, bigger, pinned, now).empty());
+    tab_open_attestation unfunded = a;
+    unfunded.funded_cap = 0;
+    const auto umsg = unfunded.signing_bytes(worker.pubkey, t);
+    unfunded.signature = attestor.sign(umsg.data(), umsg.size());
+    CHECK(!unfunded.check(worker.pubkey, t, pinned, now).empty()); // signed, but backed by nothing
+    tab_open_attestation forged = a;
+    forged.signature[3] ^= 1;
+    CHECK(!forged.check(worker.pubkey, t, pinned, now).empty());
+}
+
 static void receipt_and_ed448() {
     uint8_t xof[32];
     shake256("", 0, xof, sizeof(xof));
@@ -686,7 +1000,8 @@ static void engine_repeats() {
     const stream_params p = stream_params::insecure_test(256);
     std::mt19937_64 rng(31415);
     const zc_weight w = random_weight(700, 600, 127, rng);
-    std::vector<uint64_t> a(2 * (size_t) p.n);
+    // one (limb 0, limb 1) pair of mask spectra per ring-sized tile of the K rows
+    std::vector<uint64_t> a((size_t) ((w.k + p.n - 1) / p.n) * 2 * (size_t) p.n);
     for (auto & v : a) v = rng() % ZC_Q_RLWE;
     std::vector<uint64_t> clean[2];
     std::unique_ptr<stream_block_engine> engine = stream_gpu::open(g, err, /*verify_twice=*/true);
@@ -1176,6 +1491,42 @@ static int interop_client_check(const char * vec_path) {
     return 0;
 }
 
+// Known-answer check for q4_0_quantize_columns (matching Rust gguf_import::quantize_q4_0_columns bit-for-bit,
+// including signed f16 block scales d < 0 and all-zero columns).
+static void q4_0_quantize_known_answers() {
+    const int64_t k = 64, n = 3;
+    struct blk_spec { uint16_t d_bits; uint8_t fill; };
+    const blk_spec specs[6] = {
+        {0x3800u, 0xF0u}, // col 0 blk 0: +0.5, lo=-8, hi=+7
+        {0xB400u, 0x93u}, // col 0 blk 1: -0.25, lo=-5, hi=+1
+        {0xB400u, 0x0Fu}, // col 1 blk 0: -0.25, lo=+7, hi=-8
+        {0xB400u, 0x88u}, // col 1 blk 1: -0.25, all 0
+        {0x0000u, 0xFFu}, // col 2 blk 0: 0
+        {0x0000u, 0x00u}, // col 2 blk 1: 0
+    };
+    std::vector<uint8_t> raw;
+    raw.reserve(6 * Q4_0_BLOCK_BYTES_CONST);
+    for (const auto & s : specs) {
+        raw.push_back((uint8_t) (s.d_bits & 0xFFu));
+        raw.push_back((uint8_t) (s.d_bits >> 8));
+        for (int j = 0; j < 16; ++j) raw.push_back(s.fill);
+    }
+    ptq1_quantized_weight q7;
+    std::string err;
+    CHECK(q4_0_quantize_columns(raw.data(), k, n, PTQ1_SCALE_COL_MAX_NORM7, 7, q7, err));
+    CHECK(q7.w8.size() == (size_t) (k * n) && q7.col_scale.size() == (size_t) n);
+    CHECK(q7.col_scale[2] == 0.0f);
+    CHECK(q7.w8[0 * n + 0] == -127);
+    CHECK(q7.w8[16 * n + 0] == 111);
+    CHECK(q7.w8[32 * n + 0] == 40);
+    CHECK(q7.w8[0 * n + 1] == -111);
+    CHECK(q7.w8[16 * n + 1] == 127);
+    for (int8_t v : q7.w8) CHECK(v != -128);
+    ptq1_quantized_weight q14;
+    CHECK(q4_0_quantize_columns(raw.data(), k, n, PTQ1_SCALE_COL_SHARED_EXP, 14, q14, err));
+    CHECK(q14.w16.size() == (size_t) (k * n));
+}
+
 int main(int argc, char ** argv) {
     if (argc >= 4 && !strcmp(argv[1], "--interop-respond")) {
         const bool use_gpu = (argc >= 5 && !strcmp(argv[4], "--gpu"));
@@ -1190,6 +1541,10 @@ int main(int argc, char ** argv) {
     if (argc >= 4 && !strcmp(argv[1], "--ed448-sign")) {
         return ed448_sign_cli(argv[2], argv[3]);
     }
+    if (argc > 1 && !strcmp(argv[1], "--packed-bench")) {
+        packed_bench(argc > 2 ? atoll(argv[2]) : 2048, argc > 3 ? atoll(argv[3]) : 2048, argc > 4 ? (size_t) atoll(argv[4]) : 8);
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "--soak")) {
         if (!soak(atol(argv[2]), !(argc > 3 && !strcmp(argv[3], "alone")))) {
             printf("llama-dark-pouw-test-stream soak FAIL\n");
@@ -1199,13 +1554,21 @@ int main(int argc, char ** argv) {
         return 0;
     }
     wire_roundtrip();
+    y_ring_session_isolation();
+    parallel_for_concurrent_callers();
+    tab_open_attestation_checks();
     receipt_and_ed448();
+    tab_payword_known_answers();
+    q4_0_quantize_known_answers();
     protocol(stream_params::insecure_test(64), 256, 150, 64, 3, true);
     protocol(stream_params::insecure_test(32), 128, 32, 100, 1, true);
     protocol(stream_params::insecure_test(64), 128, 70, 64, 40, false); // rows split across threads
     scan_parity();
     batched_sessions();
     engine_repeats();
+    packed_parity(stream_params::insecure_test(256), 0xf23346124866f1cdull);
+    packed_parity(stream_params{256, 6, 20, false}, 0x40f61e766c4901f1ull);
+    packed_parity(stream_params::insecure_test(1024), 0x2cd0f0140028efc6ull, 2);
     engine_parity(stream_params::insecure_test(256), 700, 600, 300, 3);
     if (argc > 1 && !strcmp(argv[1], "--profiles")) {
         protocol(stream_params::everyday80(), 5120, 2048, 1024, 1, true);

@@ -179,9 +179,24 @@ stream_buf * stream_buf_new(stream_dev * d, size_t bytes, std::string & err);
 void stream_buf_free(stream_buf * b);
 bool stream_buf_write(stream_buf * b, const void * data, size_t len, std::string & err);
 bool stream_buf_read(stream_buf * b, void * data, size_t len, std::string & err);
-// One kernel run to completion with a 16 byte push block. ring_n selects the build of SK_COL, SK_DFT and SK_OUT (256,
-// 2048 or 4096) and is 0 for SK_SCAN. Adds the device time to *ms.
-bool stream_dispatch(stream_dev * d, stream_kernel k, int ring_n, const std::vector<stream_buf *> & bufs, const uint32_t push[4],
-                     uint32_t gx, uint32_t gy, double * ms, std::string & err);
+// One kernel launch: gx x gy workgroups with a 16 byte push block.
+struct stream_step {
+    stream_kernel k = SK_COL;
+    std::vector<stream_buf *> bufs;
+    uint32_t push[4] = {0, 0, 0, 0};
+    uint32_t gx = 1, gy = 1;
+};
+// len bytes of src from byte offset `offset`, copied to host memory at dst once the steps are done.
+struct stream_read {
+    stream_buf * src = nullptr;
+    size_t offset = 0;
+    void * dst = nullptr;
+    size_t len = 0;
+};
+// Runs the steps in order as one submission, each step seeing every write of the steps before it, then the reads. One
+// wait for the whole list. ring_n selects the build of SK_COL, SK_DFT and SK_OUT (256, 2048 or 4096); SK_SCAN has one
+// build. Steps of one kernel bind the same buffers. Adds the device time to *ms.
+bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & steps, const std::vector<stream_read> & reads,
+                double * ms, std::string & err);
 
 } // namespace dpw

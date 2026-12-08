@@ -154,14 +154,17 @@ struct miner_options {
     bool stream_gpu = true;
     int pack_batch_rows = 256;  // pack the same group for several waiting sessions in one pass, up to this many rows
     int weight_cache_mb = 2048; // device copies of public weights kept between packs
+    int packed_cache_mb = 4096; // packed (S4) weights, host and device copies, kept after their last connection
     bool verbose = false;
     dead_drop_store * drop = nullptr; // serve the dead-drop messages from this board
     // Worker identity & accountability (signed WorkerReceipt + bounded Y ring buffer).
     std::shared_ptr<worker_identity> identity;       // null -> generate an ephemeral Ed448 keypair
     bool has_manifest_root = false;                  // when true, embed manifest_root in every receipt
     digest manifest_root{};
-    size_t y_ring_size = 64;                         // last N Y matrices retained for MSG_OPEN_Y_COL (0 disables)
-    std::shared_ptr<y_ring_buffer> y_ring;           // optional ring buffer shared across connections
+    size_t y_ring_size = Y_RING_SESSION_QUOTA_DEFAULT; // per-session Y matrices retained for MSG_OPEN_Y_COL (0 disables)
+    size_t y_ring_budget_mb = Y_RING_BUDGET_MB_DEFAULT; // byte budget of the Y matrices retained across sessions
+    std::shared_ptr<y_ring_buffer> y_ring;           // optional ring shared across connections, isolated per session
+    uint64_t y_session = 0;                          // this connection's session in the shared y_ring (0: own one)
     std::shared_ptr<std::atomic<uint64_t>> seq_counter; // optional monotonic receipt sequence shared across connections
     bool verify_gpu_twice = false;                   // opt-in double execution of GPU packing blocks
 };

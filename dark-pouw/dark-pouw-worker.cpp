@@ -5,10 +5,12 @@
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
 //                          [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
-//                          [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
+//                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
 //
 // The stream packing blocks are computed on the GPU; --no-gpu-pack computes them on the CPU (same blocks, for timing).
+// The quantized weights of packed (S4) registrations and their GPU copies are shared by all connections; up to
+// --packed-cache-mb of them (default 4096) stay after their last connection closes, for the next one.
 //
 // --key-file holds the worker's RFC 8032 Ed448 seed as 57 raw bytes or 114 hex chars; a missing file is created with a
 // fresh seed and mode 0600. Without --key-file the worker signs with an ephemeral key.
@@ -33,6 +35,7 @@
 #include <climits>
 #include <condition_variable>
 #include <csignal>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +43,8 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <set>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -392,14 +397,15 @@ struct model_file {
         return true;
     }
 
-    const uint8_t * ptq1_single(const std::string & name, int64_t k, int64_t n, size_t * out_nbytes = nullptr) const {
+    const uint8_t * typed_single(const std::string & name, int64_t k, int64_t n, ggml_type want_type,
+                                 size_t * out_nbytes = nullptr) const {
         if (!g || !meta || !base || k <= 0 || n <= 0) return nullptr;
-        const int64_t blk_elems = ggml_blck_size(GGML_TYPE_PTQ1_0);
+        const int64_t blk_elems = ggml_blck_size(want_type);
         if (blk_elems <= 0 || (k % blk_elems) != 0) return nullptr;
         const int64_t idx = gguf_find_tensor(g, name.c_str());
         if (idx < 0) return nullptr;
         const ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
-        if (!t || t->type != GGML_TYPE_PTQ1_0 || t->ne[0] != k || t->ne[1] != n || t->ne[2] != 1 || t->ne[3] != 1) {
+        if (!t || t->type != want_type || t->ne[0] != k || t->ne[1] != n || t->ne[2] != 1 || t->ne[3] != 1) {
             return nullptr;
         }
         const size_t data_off = gguf_get_data_offset(g);
@@ -412,22 +418,41 @@ struct model_file {
         return base + off;
     }
 
+    const uint8_t * ptq1_single(const std::string & name, int64_t k, int64_t n, size_t * out_nbytes = nullptr) const {
+        return typed_single(name, k, n, GGML_TYPE_PTQ1_0, out_nbytes);
+    }
+
     const uint8_t * ptq1(const std::string & name, int64_t k, int64_t n,
                          std::vector<std::shared_ptr<std::vector<uint8_t>>> & client_held) const {
         if (!g) return nullptr;
-        if (name.find('+') != std::string::npos) return fused_ptq1(name, k, n, client_held);
+        if (name.find('+') != std::string::npos) return fused_typed(name, k, n, GGML_TYPE_PTQ1_0, client_held);
         return ptq1_single(name, k, n);
     }
 
-    // Two-pass validated, refcounted column-wise fusion for '+'-joined tensor names.
+    // Resolve either PTQ1_0 or Q4_0 (single or homogeneously '+'-fused) raw GGUF block bytes.
+    const uint8_t * quantized_blocks(const std::string & name, int64_t k, int64_t n, ggml_type & out_type,
+                                     std::vector<std::shared_ptr<std::vector<uint8_t>>> & client_held) const {
+        if (!g || !meta || !base || k <= 0 || n <= 0) return nullptr;
+        const size_t plus = name.find('+');
+        const std::string first_name = plus == std::string::npos ? name : name.substr(0, plus);
+        if (first_name.empty()) return nullptr;
+        const ggml_tensor * t0 = ggml_get_tensor(meta, first_name.c_str());
+        if (!t0) return nullptr;
+        if (t0->type != GGML_TYPE_PTQ1_0 && t0->type != GGML_TYPE_Q4_0) return nullptr;
+        out_type = t0->type;
+        if (plus != std::string::npos) return fused_typed(name, k, n, out_type, client_held);
+        return typed_single(name, k, n, out_type);
+    }
+
+    // Two-pass validated, refcounted column-wise fusion for '+'-joined tensor names of homogeneous `want_type`.
     // Validates every part tensor and exact total dimensions BEFORE allocating, rejects duplicate parts
     // and budget overruns, and releases fused buffers automatically when the last referencing client closes.
-    const uint8_t * fused_ptq1(const std::string & name, int64_t k, int64_t n,
-                               std::vector<std::shared_ptr<std::vector<uint8_t>>> & client_held) const {
+    const uint8_t * fused_typed(const std::string & name, int64_t k, int64_t n, ggml_type want_type,
+                                std::vector<std::shared_ptr<std::vector<uint8_t>>> & client_held) const {
         if (!g || !meta || !base || k <= 0 || n <= 0) return nullptr;
-        const int64_t blk_elems = ggml_blck_size(GGML_TYPE_PTQ1_0);
+        const int64_t blk_elems = ggml_blck_size(want_type);
         if (blk_elems <= 0 || (k % blk_elems) != 0) return nullptr;
-        const size_t row_sz = ggml_row_size(GGML_TYPE_PTQ1_0, k);
+        const size_t row_sz = ggml_row_size(want_type, k);
         if (row_sz == 0 || (uint64_t) n > std::numeric_limits<size_t>::max() / row_sz) return nullptr;
         const size_t want = row_sz * (size_t) n;
 
@@ -448,7 +473,7 @@ struct model_file {
             const ggml_tensor * t = ggml_get_tensor(meta, part.c_str());
             if (!t || t->ne[1] <= 0) return nullptr;
             size_t nb = 0;
-            const uint8_t * p = ptq1_single(part, k, t->ne[1], &nb);
+            const uint8_t * p = typed_single(part, k, t->ne[1], want_type, &nb);
             if (!p) return nullptr;
             if (t->ne[1] > n - cols || nb > want - total_bytes) return nullptr;
             cols += t->ne[1];
@@ -527,9 +552,24 @@ struct tab_verifier_key {
 
 class tab_verifier_store {
   public:
+    // With attestors pinned, a connection uses GPU work only after registering a Tab that carries a valid
+    // TabOpenAttestation, or one the operator registered with --tab-verifier.
+    void pin_attestor(const ed448_pub & pk) { attestors_.push_back(pk); }
+    bool enforcing() const { return !attestors_.empty(); }
+    const std::vector<ed448_pub> & attestors() const { return attestors_; }
+    void mark_operator_pinned(const digest & tab_id, const digest & allowance_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        operator_pinned_.insert(tab_verifier_key{tab_id, allowance_id});
+    }
+    bool operator_pinned(const digest & tab_id, const digest & allowance_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return operator_pinned_.count(tab_verifier_key{tab_id, allowance_id}) != 0;
+    }
+
     bool register_verifier(const digest & tab_id, const digest & allowance_id, const digest & chain_id,
                            const digest & pay_root, uint32_t max_ticks, uint64_t unit_price,
-                           uint32_t max_step_ticks, uint32_t & out_resolved_step, std::string & err) {
+                           uint32_t max_step_ticks, uint32_t & out_resolved_step, uint32_t & out_highest_tick,
+                           std::string & err) {
         const uint32_t step = max_step_ticks == 0 ? TAB_DEFAULT_MAX_STEP_TICKS_CONST : max_step_ticks;
         if (step > TAB_DEFAULT_MAX_STEP_TICKS_CONST) {
             err = "max_step_ticks exceeds 4096 cap";
@@ -542,9 +582,18 @@ class tab_verifier_store {
         }
         std::lock_guard<std::mutex> lk(mu_);
         const tab_verifier_key key{tab_id, allowance_id};
-        if (verifiers_.count(key)) {
-            err = "TabTickVerifier already registered for (tab_id, allowance_id)";
-            return false;
+        const auto held = verifiers_.find(key);
+        if (held != verifiers_.end()) {
+            // A payer reconnecting with the terms already held keeps the verifier and its progress.
+            const tab_tick_verifier & h = held->second;
+            if (h.chain_id() != chain_id || h.pay_root() != pay_root || h.max_ticks() != max_ticks ||
+                h.unit_price() != unit_price || h.max_step_ticks() != step) {
+                err = "TabTickVerifier already registered for (tab_id, allowance_id) with different terms";
+                return false;
+            }
+            out_resolved_step = step;
+            out_highest_tick = h.highest_tick();
+            return true;
         }
         if (verifiers_.size() >= MAX_TAB_VERIFIERS) {
             err = "TabTickVerifier registry full";
@@ -552,6 +601,7 @@ class tab_verifier_store {
         }
         verifiers_.emplace(key, std::move(v));
         out_resolved_step = step;
+        out_highest_tick = 0;
         return true;
     }
 
@@ -584,6 +634,8 @@ class tab_verifier_store {
   private:
     mutable std::mutex mu_;
     std::map<tab_verifier_key, tab_tick_verifier> verifiers_;
+    std::set<tab_verifier_key> operator_pinned_;
+    std::vector<ed448_pub> attestors_; // set before the listener starts, read-only afterwards
 };
 
 bool parse_cli_tab_verifier(const std::string & spec, tab_verifier_store & store, std::string & err) {
@@ -615,8 +667,13 @@ bool parse_cli_tab_verifier(const std::string & spec, tab_verifier_store & store
         err = "--tab-verifier invalid max_step_ticks (must be 1..4096)";
         return false;
     }
-    uint32_t resolved = 0;
-    return store.register_verifier(tab_id, aid, chain_id, root, (uint32_t) max_ticks, unit_price, (uint32_t) max_step, resolved, err);
+    uint32_t resolved = 0, highest = 0;
+    if (!store.register_verifier(tab_id, aid, chain_id, root, (uint32_t) max_ticks, unit_price, (uint32_t) max_step, resolved,
+                                 highest, err)) {
+        return false;
+    }
+    store.mark_operator_pinned(tab_id, aid);
+    return true;
 }
 
 // ---------------------------------------------------------------- S4 Multi-Row Packed StreamReinsPIRe GPU State
@@ -644,27 +701,140 @@ digest compute_packed_group_manifest_root(uint64_t gid, uint64_t layer_id, const
     return h.finalize();
 }
 
+// A quantized public weight with its digests and its device copies on the pack and the scan engine.
+struct packed_weight {
+    ptq1_quantized_weight qweight;
+    digest w_digest{};
+    digest col_scales_sha256{};
+    std::shared_ptr<void> pack_dev; // used under packed_shared_state::pack_mu
+    std::shared_ptr<void> scan_dev; // used under packed_shared_state::scan_mu
+    size_t bytes() const {
+        const size_t host = qweight.w8.size() + 2 * qweight.w16.size();
+        return host * (1 + (pack_dev ? 1 : 0) + (scan_dev ? 1 : 0)) + 4 * qweight.col_scale.size();
+    }
+};
+
+// The process-wide part of the packed stream service, shared by every connection: the GPU stream engines (a stream
+// device takes one thread at a time, so each has a mutex) and the quantized public weights with their device copies,
+// keyed by (tensor, k, n, scale mode, scale bits), so that a reconnecting client's registrations reuse them. Weights
+// that no group holds stay, least recently used out first, up to `budget` bytes.
+struct packed_shared_state {
+    struct key {
+        std::string name;
+        int64_t k = 0, n = 0;
+        uint8_t mode = 0, bits = 0;
+        bool operator<(const key & o) const { return std::tie(name, k, n, mode, bits) < std::tie(o.name, o.k, o.n, o.mode, o.bits); }
+    };
+    struct slot {
+        std::shared_ptr<packed_weight> w;
+        uint64_t used = 0;
+    };
+
+    gpu_ctx * g = nullptr;
+    bool want_gpu = false, verify_twice = false;
+    size_t budget = 0;
+
+    std::mutex engines_mu;
+    bool engines_tried = false;
+#ifdef DPW_HAVE_GPU
+    std::unique_ptr<stream_gpu> pack_gpu;
+    std::unique_ptr<stream_gpu> scan_gpu;
+#endif
+    std::mutex pack_mu, scan_mu;
+
+    std::mutex cache_mu;
+    std::map<key, slot> cache;
+    uint64_t clock = 0;
+
+    packed_shared_state(gpu_ctx * g_, const miner_options & opt)
+        : g(g_), want_gpu(opt.stream_gpu), verify_twice(opt.verify_gpu_twice), budget((size_t) opt.packed_cache_mb << 20) {}
+
+    ~packed_shared_state() {
+        cache.clear(); // device copies go before the engines that own their buffers
+#ifdef DPW_HAVE_GPU
+        pack_gpu.reset();
+        scan_gpu.reset();
+#endif
+    }
+
+    void open_engines() {
+        std::lock_guard<std::mutex> lk(engines_mu);
+        if (engines_tried) return;
+        engines_tried = true;
+#ifdef DPW_HAVE_GPU
+        if (!g || !want_gpu) return;
+        std::string err;
+        pack_gpu = stream_gpu::open(g, err, verify_twice);
+        if (pack_gpu) scan_gpu = stream_gpu::open(g, err, verify_twice);
+        if (!pack_gpu || !scan_gpu) {
+            pack_gpu.reset();
+            scan_gpu.reset();
+            fprintf(stderr, "dark-pouw worker: packed stream GPU kernels unavailable, using CPU fallback: %s\n", err.c_str());
+        }
+#endif
+    }
+
+    std::shared_ptr<packed_weight> find(const key & kk) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        const auto it = cache.find(kk);
+        if (it == cache.end()) return nullptr;
+        it->second.used = ++clock;
+        return it->second.w;
+    }
+
+    // The cached weight under kk: w, or the one another connection put there first.
+    std::shared_ptr<packed_weight> insert(const key & kk, std::shared_ptr<packed_weight> w) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        slot & sl = cache[kk];
+        if (!sl.w) sl.w = std::move(w);
+        sl.used = ++clock;
+        trim_locked();
+        return sl.w;
+    }
+
+    void trim() {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        trim_locked();
+    }
+
+  private:
+    // Weights held only here, oldest first out, until they fit the budget. A held weight is never dropped.
+    void trim_locked() {
+        std::vector<std::pair<uint64_t, std::map<key, slot>::iterator>> idle;
+        size_t idle_bytes = 0;
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (it->second.w.use_count() == 1) {
+                idle.emplace_back(it->second.used, it);
+                idle_bytes += it->second.w->bytes();
+            }
+        }
+        std::sort(idle.begin(), idle.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        for (size_t i = 0; i < idle.size() && idle_bytes > budget; ++i) {
+            idle_bytes -= idle[i].second->second.w->bytes();
+            cache.erase(idle[i].second);
+        }
+    }
+};
+
 struct packed_group_entry {
     uint64_t gid = 0;
     uint64_t layer_id = 0;
     stream_params params;
     digest seed{};
     std::string name;
-    ptq1_quantized_weight qweight;
-    digest w_digest{};
-    digest col_scales_sha256{};
+    std::shared_ptr<packed_weight> w;
     digest group_manifest_root{};
-    // Separate device weight handles for the background pack GPU context and foreground scan GPU context.
-    std::shared_ptr<void> pack_dev;
-    std::shared_ptr<void> scan_dev;
 };
 
 struct packed_mask_state {
     bool done = false;
-    bool consumed = false;
+    bool consumed = false; // true once all packed_rows slots have been consumed and `m` freed
     double ms = 0.0;
     size_t block_cols = 0;
     size_t out_blocks = 0;
+    // Fail-closed per-row-slot consumption bitmap (sized to session.packed_rows on first access).
+    std::vector<bool> consumed_rows;
+    size_t consumed_count = 0;
     std::vector<uint64_t> m; // out_blocks * ring_n
 };
 
@@ -696,16 +866,16 @@ struct packed_worker_state {
     uint64_t want_g = 0;
     int64_t packed_queries = 0;
 
-    bool engines_tried = false;
+    packed_shared_state * shared = nullptr;
 #ifdef DPW_HAVE_GPU
-    std::unique_ptr<stream_gpu> pack_gpu;
-    std::unique_ptr<stream_gpu> scan_gpu;
+    stream_gpu * pack_gpu = nullptr; // shared->pack_gpu, used under shared->pack_mu
+    stream_gpu * scan_gpu = nullptr; // shared->scan_gpu, used under shared->scan_mu
 #endif
 
     packed_worker_state(gpu_ctx * g_, const model_file * mf_,
                         std::vector<std::shared_ptr<std::vector<uint8_t>>> * held_,
-                        const miner_options & opt_)
-        : g(g_), mf(mf_), held_fused(held_), opt(opt_) {}
+                        const miner_options & opt_, packed_shared_state * shared_)
+        : g(g_), mf(mf_), held_fused(held_), opt(opt_), shared(shared_) {}
 
     ~packed_worker_state() {
         {
@@ -715,37 +885,55 @@ struct packed_worker_state {
         cv.notify_all();
         done_cv.notify_all();
         if (packer.joinable()) packer.join();
-        // Release GPU weight copies before destroying the stream_gpu contexts that own their buffers.
-        for (auto & kv : groups) {
-            kv.second->pack_dev.reset();
-            kv.second->scan_dev.reset();
-        }
-#ifdef DPW_HAVE_GPU
-        pack_gpu.reset();
-        scan_gpu.reset();
-#endif
+        // The weights stay in the shared cache (within its budget) for the next connection.
+        groups.clear();
+        shared->trim();
     }
 
     void open_engines_locked() {
-        if (engines_tried) return;
-        engines_tried = true;
+        shared->open_engines();
 #ifdef DPW_HAVE_GPU
-        if (!g || !opt.stream_gpu) return;
-        std::string err;
-        pack_gpu = stream_gpu::open(g, err, opt.verify_gpu_twice);
-        if (pack_gpu) scan_gpu = stream_gpu::open(g, err, opt.verify_gpu_twice);
-        if (!pack_gpu || !scan_gpu) {
-            pack_gpu.reset();
-            scan_gpu.reset();
-            fprintf(stderr, "dark-pouw worker: packed stream GPU kernels unavailable, using CPU fallback: %s\n", err.c_str());
-        }
+        pack_gpu = shared->pack_gpu.get();
+        scan_gpu = shared->scan_gpu.get();
 #endif
+    }
+
+    // The quantized weight of a registration: from the shared cache, else made here (and cached).
+    std::shared_ptr<packed_weight> weight_for(const std::string & name, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
+                                              bool ptq1_only, std::string & err) {
+        const packed_shared_state::key kk{name, k, n, scale_mode, scale_bits};
+        if (auto w = shared->find(kk)) return w;
+        ggml_type ttype = GGML_TYPE_COUNT;
+        const uint8_t * blocks = nullptr;
+        if (mf && ptq1_only) {
+            blocks = mf->ptq1(name, k, n, *held_fused);
+            ttype = GGML_TYPE_PTQ1_0;
+        } else if (mf) {
+            blocks = mf->quantized_blocks(name, k, n, ttype, *held_fused);
+        }
+        if (!blocks) {
+            err = (ptq1_only ? "unknown PTQ1_0 weight or shape mismatch: " : "unknown PTQ1_0/Q4_0 weight or shape mismatch: ") + name;
+            return nullptr;
+        }
+        auto w = std::make_shared<packed_weight>();
+        bool qok = false;
+        if (ttype == GGML_TYPE_PTQ1_0) {
+            qok = ptq1_quantize_columns(blocks, k, n, scale_mode, scale_bits, w->qweight, err);
+        } else if (ttype == GGML_TYPE_Q4_0) {
+            qok = q4_0_quantize_columns(blocks, k, n, scale_mode, scale_bits, w->qweight, err);
+        } else {
+            err = "unsupported weight quantization type for " + name;
+        }
+        if (!qok) return nullptr;
+        w->w_digest = w->qweight.view().w_digest();
+        w->col_scales_sha256 = sha256_bytes(w->qweight.col_scale.data(), w->qweight.col_scale.size() * sizeof(float));
+        return shared->insert(kk, std::move(w));
     }
 
     static bool eligible_for(const packed_session_entry & s, const packed_group_entry & gr, size_t & out_bc) {
         if (!(gr.params == s.params) || gr.seed != s.seed) return false;
         const size_t bc = s.block_cols == 0
-            ? stream_default_packed_block_cols(s.params.n, gr.qweight.k, s.packed_rows)
+            ? stream_default_packed_block_cols(s.params.n, gr.w->qweight.k, s.packed_rows)
             : s.block_cols;
         if (bc == 0 || s.packed_rows * bc > (size_t) s.params.n) return false;
         out_bc = bc;
@@ -797,7 +985,7 @@ struct packed_worker_state {
             if (stop) return;
             stream_block_engine * eng = nullptr;
 #ifdef DPW_HAVE_GPU
-            eng = pack_gpu.get();
+            eng = pack_gpu;
 #endif
             lk.unlock();
 
@@ -806,12 +994,16 @@ struct packed_worker_state {
             job.layer = gr->layer_id;
             job.packed_rows = s->packed_rows;
             job.block_cols = bc;
-            job.w = gr->qweight.view(&gr->pack_dev);
+            job.w = gr->w->qweight.view(&gr->w->pack_dev);
             job.want_masks = false;
             std::vector<stream_packed_job> jobs;
             jobs.push_back(std::move(job));
             stream_pack_stats st;
-            stream_pack_packed(s->params, s->seed, s->ksk.data(), jobs, eng, &st);
+            {
+                std::unique_lock<std::mutex> plk(shared->pack_mu, std::defer_lock);
+                if (eng) plk.lock();
+                stream_pack_packed(s->params, s->seed, s->ksk.data(), jobs, eng, &st);
+            }
             const double ms = now_ms() - t0;
             if (opt.verbose) {
                 fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms)\n",
@@ -838,18 +1030,16 @@ struct packed_worker_state {
         if (d.scheme != split_scheme::stream || d.chunks() != 1 || d.members.size() != 1) return;
         if (d.L != 127 || d.members[0].gain != 1) return;
         const member_desc & md = d.members[0];
-        const uint8_t * blocks = mf ? mf->ptq1(md.name, md.k, md.n, *held_fused) : nullptr;
-        if (!blocks) return;
-        auto gr = std::make_shared<packed_group_entry>();
         std::string qerr;
-        if (!ptq1_quantize_columns(blocks, md.k, md.n, PTQ1_SCALE_COL_MAX_NORM7, 7, gr->qweight, qerr)) return;
+        auto w = weight_for(md.name, md.k, md.n, PTQ1_SCALE_COL_MAX_NORM7, 7, true, qerr);
+        if (!w) return;
+        auto gr = std::make_shared<packed_group_entry>();
+        gr->w = std::move(w);
         gr->gid = d.id;
         gr->layer_id = d.layers[0];
         gr->params = d.stream();
         gr->seed = d.seed;
         gr->name = md.name;
-        gr->w_digest = gr->qweight.view().w_digest();
-        gr->col_scales_sha256 = sha256_bytes(gr->qweight.col_scale.data(), gr->qweight.col_scale.size() * sizeof(float));
         gr->group_manifest_root = compute_group_manifest_root(d);
         std::lock_guard<std::mutex> lk(mu);
         if (!groups.count(gr->gid)) {
@@ -876,7 +1066,8 @@ struct packed_worker_state {
         const int64_t n = (int64_t) in.u64();
         const digest want_w_digest = in.dig();
         const stream_params sp{(int) ring_n, (int) z_bits, (int) ell, production};
-        if (!in.ok || in.left != 0 || !sp.valid() || name.empty() || k <= 0 || n <= 0 || k > (1 << 20) || n > (1 << 20) || (k % R) != 0) {
+        if (!in.ok || in.left != 0 || !sp.valid() || name.empty() || k <= 0 || n <= 0 || k > (1 << 20) || n > (1 << 20) ||
+            (k % Q4_0_BLOCK_ELEMS_CONST) != 0) {
             return "malformed MSG_REGISTER_PACKED_GROUP payload";
         }
         if (opt.mode != "any" && opt.mode != "stream") {
@@ -886,29 +1077,23 @@ struct packed_worker_state {
             std::lock_guard<std::mutex> lk(mu);
             if (groups.count(gid)) return "packed group id already registered";
         }
-        const uint8_t * blocks = mf ? mf->ptq1(name, k, n, *held_fused) : nullptr;
-        if (!blocks) return "unknown PTQ1_0 weight or shape mismatch: " + name;
-
-        auto gr = std::make_shared<packed_group_entry>();
         std::string qerr;
-        if (!ptq1_quantize_columns(blocks, k, n, scale_mode, scale_bits, gr->qweight, qerr)) {
-            return qerr;
+        auto w = weight_for(name, k, n, scale_mode, scale_bits, false, qerr);
+        if (!w) return qerr;
+        if (w->w_digest != want_w_digest) {
+            return "packed weight digest mismatch for " + name;
         }
-        const digest got_w_digest = gr->qweight.view().w_digest();
-        if (got_w_digest != want_w_digest) {
-            return "packed PTQ1_0 weight digest mismatch for " + name;
-        }
+        auto gr = std::make_shared<packed_group_entry>();
+        gr->w = std::move(w);
         gr->gid = gid;
         gr->layer_id = layer_id;
         gr->params = sp;
         gr->seed = seed;
         gr->name = name;
-        gr->w_digest = got_w_digest;
-        gr->col_scales_sha256 = sha256_bytes(gr->qweight.col_scale.data(), gr->qweight.col_scale.size() * sizeof(float));
         gr->group_manifest_root = compute_packed_group_manifest_root(
-            gid, layer_id, seed, sp, gr->qweight.scale_mode, gr->qweight.scale_bits, name, k, n, got_w_digest);
+            gid, layer_id, seed, sp, gr->w->qweight.scale_mode, gr->w->qweight.scale_bits, name, k, n, gr->w->w_digest);
 
-        const digest scales_hash = gr->col_scales_sha256;
+        const digest scales_hash = gr->w->col_scales_sha256;
         {
             std::lock_guard<std::mutex> lk(mu);
             if (groups.count(gid)) return "packed group id already registered";
@@ -997,14 +1182,17 @@ struct packed_worker_state {
         const uint8_t scale_bits = in.u8();
         const uint8_t limb_flags = in.u8();
         (void) limb_flags;
-        const uint8_t has_inline_qauth = in.u8();
-        if (!in.ok || (has_inline_qauth != 0 && has_inline_qauth != 1)) {
+        const uint8_t query_flags = in.u8();
+        const uint8_t allowed_qflags = DPW_PACKED_QFLAG_INLINE_QAUTH_CONST | DPW_PACKED_QFLAG_ROW_SLICE_CONST;
+        if (!in.ok || (query_flags & ~allowed_qflags) != 0) {
             return "malformed MSG_STREAM_PACKED_QUERY header";
         }
+        const bool has_inline_qauth = (query_flags & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) != 0;
+        const bool has_row_slice = (query_flags & DPW_PACKED_QFLAG_ROW_SLICE_CONST) != 0;
 
         bool use_qauth = false;
         parsed_qauth qauth{};
-        if (has_inline_qauth == 1) {
+        if (has_inline_qauth) {
             bytes qauth_raw(QAUTH_WIRE_BYTES);
             if (!in.raw(qauth_raw.data(), qauth_raw.size()) || !parsed_qauth::parse_and_verify(qauth_raw, qauth)) {
                 return "invalid inline QAUTH payload or Ed448 signature";
@@ -1016,22 +1204,34 @@ struct packed_worker_state {
             use_qauth = true;
         }
 
+        uint32_t req_row_offset = 0;
+        uint32_t req_active_rows = 0;
+        if (has_row_slice) {
+            req_row_offset = in.u32();
+            req_active_rows = in.u32();
+            if (!in.ok) {
+                return "malformed MSG_STREAM_PACKED_QUERY row slice header";
+            }
+        }
+
         const uint32_t q_len = in.u32();
         if (!in.ok || q_len == 0 || q_len != in.left) {
             return "truncated or trailing bytes in MSG_STREAM_PACKED_QUERY";
         }
         uint64_t q_layer = 0;
-        size_t packed_rows = 0, q_block_cols = 0;
+        size_t q_rows = 0, q_block_cols = 0;
         int64_t q_k = 0;
         int q_ring_n = 0;
         std::vector<uint64_t> b_mod_q;
-        if (!stream_packed_query_from_bytes(in.p, q_len, q_layer, packed_rows, q_k, q_block_cols, q_ring_n, b_mod_q)) {
+        if (!stream_packed_query_from_bytes(in.p, q_len, q_layer, q_rows, q_k, q_block_cols, q_ring_n, b_mod_q)) {
             return "malformed PackedStreamBatchQuery";
         }
 
         std::shared_ptr<packed_session_entry> s;
         std::shared_ptr<packed_group_entry> gr;
         size_t resolved_bc = 0;
+        size_t row_offset = 0;
+        size_t active_rows = 0;
         {
             std::lock_guard<std::mutex> lk(mu);
             open_engines_locked();
@@ -1045,21 +1245,37 @@ struct packed_worker_state {
             if (git != groups.end()) gr = git->second;
             if (!s || !gr) return "unknown packed session or group";
             if (!eligible_for(*s, *gr, resolved_bc)) return "packed session/group parameter mismatch";
-            if (gr->qweight.scale_mode != scale_mode || gr->qweight.scale_bits != scale_bits) {
-                return "PTQ1_0 scale_mode/scale_bits mismatch against registered group";
+            if (gr->w->qweight.scale_mode != scale_mode || gr->w->qweight.scale_bits != scale_bits) {
+                return "scale_mode/scale_bits mismatch against registered group";
             }
-            if (q_layer != gr->layer_id || packed_rows != s->packed_rows || q_k != gr->qweight.k ||
+            row_offset = has_row_slice ? (size_t) req_row_offset : 0;
+            active_rows = has_row_slice ? (size_t) req_active_rows : s->packed_rows;
+            if (active_rows == 0 || row_offset >= s->packed_rows || active_rows > s->packed_rows - row_offset) {
+                return "PackedStreamBatchQuery row slice out of bounds";
+            }
+            if (q_layer != gr->layer_id || q_rows != active_rows || q_k != gr->w->qweight.k ||
                 q_block_cols != resolved_bc || q_ring_n != s->params.n) {
                 return "PackedStreamBatchQuery geometry mismatch";
             }
-            if (s->masks[gid].consumed) {
-                return "a packed (session, group) pair is queried at most once";
+            packed_mask_state & ms = s->masks[gid];
+            if (ms.consumed) {
+                return "packed mask row already consumed";
+            }
+            if (ms.consumed_rows.empty()) {
+                ms.consumed_rows.assign(s->packed_rows, false);
+            } else if (ms.consumed_rows.size() != s->packed_rows) {
+                return "internal packed mask row bitmap mismatch";
+            }
+            for (size_t r = row_offset; r < row_offset + active_rows; ++r) {
+                if (ms.consumed_rows[r]) {
+                    return "packed mask row already consumed";
+                }
             }
         }
 
         if (use_qauth) {
             digest q_root{};
-            if (!compute_q58_root(b_mod_q, packed_rows, (size_t) q_k, q_root) || q_root != qauth.query_root) {
+            if (!compute_q58_root(b_mod_q, active_rows, (size_t) q_k, q_root) || q_root != qauth.query_root) {
                 return "QAUTH packed query_root mismatch";
             }
             if (s->ksk_root != qauth.ksk_root) {
@@ -1086,8 +1302,9 @@ struct packed_worker_state {
 #ifdef DPW_HAVE_GPU
         if (scan_gpu) {
             std::string serr;
-            stream_weight sw = gr->qweight.view(&gr->scan_dev);
-            if (scan_gpu->scan(sw, b_centered.data(), packed_rows, y_row_major, serr)) {
+            std::lock_guard<std::mutex> slk(shared->scan_mu);
+            stream_weight sw = gr->w->qweight.view(&gr->w->scan_dev);
+            if (scan_gpu->scan(sw, b_centered.data(), active_rows, y_row_major, serr)) {
                 scanned_gpu = true;
             } else if (opt.verbose) {
                 fprintf(stderr, "dark-pouw worker: packed GPU scan fallback to CPU: %s\n", serr.c_str());
@@ -1095,36 +1312,57 @@ struct packed_worker_state {
         }
 #endif
         if (!scanned_gpu) {
-            stream_scan_cpu(gr->qweight.view(), b_centered.data(), packed_rows, y_row_major);
+            stream_scan_cpu(gr->w->qweight.view(), b_centered.data(), active_rows, y_row_major);
         }
         const double t1 = now_ms();
 
-        std::vector<uint64_t> m_sess;
+        const size_t n_cols = (size_t) gr->w->qweight.n;
+        const size_t slice_off = row_offset * n_cols;
+        const size_t total = active_rows * n_cols;
+        std::vector<uint64_t> m_slice;
         double pack_ms = 0.0;
         {
             std::unique_lock<std::mutex> lk(mu);
             done_cv.wait(lk, [&] { return stop || s->masks[gid].done; });
             if (stop) return "worker shutting down";
             packed_mask_state & ms = s->masks[gid];
-            if (ms.consumed || ms.m.empty()) {
+            if (ms.consumed || ms.m.empty() || ms.consumed_rows.size() != s->packed_rows) {
                 want_s.reset();
-                return "packed mask already consumed";
+                return "packed mask row already consumed";
             }
-            m_sess = std::move(ms.m);
-            pack_ms = ms.ms;
-            ms.consumed = true;
+            for (size_t r = row_offset; r < row_offset + active_rows; ++r) {
+                if (ms.consumed_rows[r]) {
+                    want_s.reset();
+                    return "packed mask row already consumed";
+                }
+            }
+            if (slice_off + total > ms.m.size()) {
+                want_s.reset();
+                return "internal packed mask slice out of bounds";
+            }
+            m_slice.assign(ms.m.begin() + (ptrdiff_t) slice_off,
+                           ms.m.begin() + (ptrdiff_t) (slice_off + total));
+            // Charge pack_ms once on the first slot consumption of this (sid, gid); subsequent sub-row reuses cost 0 ms pack.
+            pack_ms = (ms.consumed_count == 0) ? ms.ms : 0.0;
+            for (size_t r = row_offset; r < row_offset + active_rows; ++r) {
+                ms.consumed_rows[r] = true;
+                ++ms.consumed_count;
+            }
+            if (ms.consumed_count == s->packed_rows) {
+                ms.consumed = true;
+                ms.m.clear();
+                ms.m.shrink_to_fit();
+            }
             want_s.reset();
         }
         const double t2 = now_ms();
 
-        const size_t n_cols = (size_t) gr->qweight.n;
-        const size_t total = packed_rows * n_cols;
-        if (m_sess.size() < total || y_row_major.size() != total) {
+        if (m_slice.size() != total || y_row_major.size() != total) {
             return "internal packed mask or scan size mismatch";
         }
         std::vector<uint64_t> b_star(total);
         for (size_t idx = 0; idx < total; ++idx) {
-            uint64_t sum = y_row_major[idx] + m_sess[idx];
+            uint64_t sum = y_row_major[idx] + m_slice[idx];
             if (sum >= STREAM_Q) sum -= STREAM_Q;
             b_star[idx] = sum;
         }
@@ -1138,8 +1376,8 @@ struct packed_worker_state {
             !compute_cell58_root("DPW/B58/CELL/v1", "DPW/B58/NODE/v1", b_star, b_star_batch_root)) {
             return "non-canonical packed Y or b* residue";
         }
-        std::vector<digest> per_row_y_roots(packed_rows);
-        for (size_t r = 0; r < packed_rows; ++r) {
+        std::vector<digest> per_row_y_roots(active_rows);
+        for (size_t r = 0; r < active_rows; ++r) {
             std::vector<uint64_t> row_y(y_row_major.begin() + (ptrdiff_t) (r * n_cols),
                                         y_row_major.begin() + (ptrdiff_t) ((r + 1) * n_cols));
             if (!compute_cell58_root("DPW/Y58/CELL/v1", "DPW/Y58/NODE/v1", row_y, per_row_y_roots[r])) {
@@ -1147,9 +1385,9 @@ struct packed_worker_state {
             }
         }
 
-        const std::vector<uint8_t> resp_bytes = stream_packed_response_to_bytes(packed_rows, n_cols, b_star.data(), y_batch_root);
+        const std::vector<uint8_t> resp_bytes = stream_packed_response_to_bytes(active_rows, n_cols, b_star.data(), y_batch_root);
         const digest b_star_sha256 = sha256_bytes(resp_bytes.data() + 8, resp_bytes.size() - 40);
-        y_col_tree ytree = y_col_tree::build(packed_rows, n_cols, std::move(y_row_major));
+        y_col_tree ytree = y_col_tree::build(active_rows, n_cols, std::move(y_row_major));
         const uint64_t seq = seq_counter.fetch_add(1, std::memory_order_relaxed) + 1;
 
         worker_receipt rc;
@@ -1159,8 +1397,11 @@ struct packed_worker_state {
         rc.b_star_sha256 = b_star_sha256;
         rc.y_col_merkle_root = ytree.root();
         rc.seq = seq;
+        // with retention on, a receipt is only signed over a Y this worker can still open when challenged
+        if (y_ring.session_quota() != 0 && !y_ring.push(opt.y_session, seq, std::move(ytree))) {
+            return "Y retention budget exhausted; query refused unsigned";
+        }
         rc.sign_with(id);
-        y_ring.push(seq, std::move(ytree));
         const auto rc_bytes = rc.to_bytes();
 
         out.f64(t1 - t0);
@@ -1168,7 +1409,7 @@ struct packed_worker_state {
         out.f64(pack_ms);
         out.u32((uint32_t) resp_bytes.size());
         out.raw(resp_bytes.data(), resp_bytes.size());
-        const uint16_t row_cnt16 = (uint16_t) packed_rows;
+        const uint16_t row_cnt16 = (uint16_t) active_rows;
         out.raw(&row_cnt16, 2);
         for (const digest & yr : per_row_y_roots) out.dig(yr);
         out.raw(rc_bytes.data(), rc_bytes.size());
@@ -1179,7 +1420,7 @@ struct packed_worker_state {
             std::memcpy(sr + 32, id.pubkey.data(), 57);
             write_u64_le(sr + 89, model_id);
             write_u32_le(sr + 97, (uint32_t) gr->layer_id);
-            write_u32_le(sr + 101, (uint32_t) packed_rows);
+            write_u32_le(sr + 101, (uint32_t) active_rows);
             write_u64_le(sr + 105, qauth.seq);
             write_u64_le(sr + 113, qauth.min_slot);
             std::memcpy(sr + 121, qauth.query_root.data(), 32);
@@ -1212,6 +1453,8 @@ struct packed_worker_state {
 
 struct client_conn {
     int fd = -1;
+    uint64_t y_session = 0; // this connection's session in the shared Y ring
+    bool tab_attached = false; // registered an attested (or operator-pinned) Tab on this connection
     // Declaration order matters: `service` and `packed_state` MUST be declared after `held_fused`
     // so background packer threads join and release device handles before any fused buffers are freed.
     std::vector<std::shared_ptr<std::vector<uint8_t>>> held_fused;
@@ -1439,25 +1682,44 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
     if (type == MSG_REGISTER_TAB_VERIFIER) {
         wire_in in(payload);
-        const digest tab_id = in.dig();
-        const digest aid = in.dig();
-        const digest chain_id = in.dig();
-        const digest pay_root = in.dig();
-        const uint32_t max_ticks = in.u32();
-        const uint64_t unit_price = in.u64();
+        tab_terms terms;
+        terms.tab_id = in.dig();
+        terms.allowance_id = in.dig();
+        terms.chain_id = in.dig();
+        terms.pay_root = in.dig();
+        terms.max_ticks = in.u32();
+        terms.unit_price = in.u64();
         const uint32_t max_step_ticks = in.u32();
-        if (!in.ok || in.left != 0) {
-            write_error_reply("malformed MSG_REGISTER_TAB_VERIFIER payload (expected 144 B)", rt, reply);
+        if (!in.ok || (in.left != 0 && in.left != TAB_OPEN_ATTEST_BYTES_CONST)) {
+            write_error_reply("malformed MSG_REGISTER_TAB_VERIFIER payload (expected 144 B, or 371 B with a TabOpenAttestation)",
+                              rt, reply);
             return true;
         }
-        uint32_t resolved_step = 0;
+        if (tab_store.enforcing()) {
+            if (in.left == TAB_OPEN_ATTEST_BYTES_CONST) {
+                tab_open_attestation att;
+                tab_open_attestation::from_bytes(payload.data() + TAB_VERIFIER_REG_BYTES_CONST, in.left, att);
+                const std::string aerr = att.check(id.pubkey, terms, tab_store.attestors(), (uint64_t) std::time(nullptr));
+                if (!aerr.empty()) {
+                    write_error_reply(aerr, rt, reply);
+                    return true;
+                }
+            } else if (!tab_store.operator_pinned(terms.tab_id, terms.allowance_id)) {
+                write_error_reply("this worker requires a TabOpenAttestation from a pinned attestor", rt, reply);
+                return true;
+            }
+        }
+        uint32_t resolved_step = 0, highest_tick = 0;
         std::string err;
-        if (!tab_store.register_verifier(tab_id, aid, chain_id, pay_root, max_ticks, unit_price, max_step_ticks, resolved_step, err)) {
+        if (!tab_store.register_verifier(terms.tab_id, terms.allowance_id, terms.chain_id, terms.pay_root, terms.max_ticks,
+                                         terms.unit_price, max_step_ticks, resolved_step, highest_tick, err)) {
             write_error_reply(err, rt, reply);
             return true;
         }
+        c.tab_attached = true;
         wire_out o;
         o.u32(resolved_step);
+        o.u32(highest_tick);
         rt = MSG_OK;
         reply = std::move(o.b);
         return true;
@@ -1477,6 +1739,13 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         o.u64(accrued);
         rt = MSG_OK;
         reply = std::move(o.b);
+        return true;
+    }
+
+    // Everything below may run GPU work. With attestors pinned it waits for an attested Tab on this connection.
+    if (tab_store.enforcing() && !c.tab_attached && type != MSG_HELLO && type != MSG_RECEIPT_INFO && type != MSG_OPEN_Y_COL) {
+        if (type == MSG_SESSION) return false; // no reply of its own: the next query is refused
+        write_error_reply("register a funded Tab (TabOpenAttestation) before requesting work from this worker", rt, reply);
         return true;
     }
 
@@ -1668,10 +1937,10 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
 [[noreturn]] void usage() {
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
-                    "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]\n"
-                    "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]]\n"
+                    "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
+                    "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
                     "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
-                    "       [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
+                    "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop]\n");
     exit(2);
 }
@@ -1680,7 +1949,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
 int main(int argc, char ** argv) {
     std::string model, host = "127.0.0.1", port = "0", port_file, key_file, manifest_root_hex;
-    std::vector<std::string> tab_verifier_specs;
+    std::vector<std::string> tab_verifier_specs, tab_attestor_hexes;
     miner_options opt;
     bool use_gpu = true, once = false, drop = false;
     uint64_t model_id = 1;
@@ -1706,10 +1975,15 @@ int main(int argc, char ** argv) {
             if (!parse_u64_strict(value(), model_id)) usage();
         } else if (a == "--y-ring-size") {
             uint64_t v = 0;
-            if (!parse_u64_strict(value(), v) || v > 100000) usage();
+            if (!parse_u64_strict(value(), v) || v > (1u << 20)) usage();
             opt.y_ring_size = (size_t) v;
+        } else if (a == "--y-ring-mb") {
+            uint64_t v = 0;
+            if (!parse_u64_strict(value(), v) || v < 1 || v > (1u << 20)) usage();
+            opt.y_ring_budget_mb = (size_t) v;
         } else if (a == "--verify-gpu-twice") opt.verify_gpu_twice = true;
         else if (a == "--tab-verifier") tab_verifier_specs.push_back(value());
+        else if (a == "--tab-attestor-pubkey") tab_attestor_hexes.push_back(value());
         else if (a == "--mode") opt.mode = value();
         else if (a == "--no-prestage") opt.prestage = false;
         else if (a == "--no-gpu") use_gpu = false;
@@ -1718,6 +1992,8 @@ int main(int argc, char ** argv) {
             if (!parse_int_range(value(), 1, 65536, opt.pack_batch_rows)) usage();
         } else if (a == "--weight-cache-mb") {
             if (!parse_int_range(value(), 0, 1 << 20, opt.weight_cache_mb)) usage();
+        } else if (a == "--packed-cache-mb") {
+            if (!parse_int_range(value(), 0, 1 << 20, opt.packed_cache_mb)) usage();
         } else if (a == "--threads") {
             int n = 0;
             if (!parse_int_range(value(), 1, 1024, n)) usage();
@@ -1772,7 +2048,7 @@ int main(int argc, char ** argv) {
         }
         opt.has_manifest_root = true;
     }
-    opt.y_ring = std::make_shared<y_ring_buffer>(opt.y_ring_size);
+    opt.y_ring = std::make_shared<y_ring_buffer>(opt.y_ring_size, opt.y_ring_budget_mb << 20);
     opt.seq_counter = std::make_shared<std::atomic<uint64_t>>(0);
 
     model_file mf;
@@ -1833,9 +2109,9 @@ int main(int argc, char ** argv) {
     char svc[16] = {};
     getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
     const std::string pk_hex = hex_encode(id->pubkey.data(), id->pubkey.size());
-    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, verify_twice %d, y_ring %zu, worker_pubkey=%s, listening on %s:%s\n",
+    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, verify_twice %d, y_ring %zu per session in %zu MiB, worker_pubkey=%s, listening on %s:%s\n",
             backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? "GPU" : "CPU",
-            opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, pk_hex.c_str(), host.c_str(), svc);
+            opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, opt.y_ring_budget_mb, pk_hex.c_str(), host.c_str(), svc);
     if (!port_file.empty()) {
         const std::string tmp = port_file + ".tmp";
         FILE * f = fopen(tmp.c_str(), "w");
@@ -1854,6 +2130,18 @@ int main(int argc, char ** argv) {
     dead_drop_store store(opt.verbose);
     if (drop) opt.drop = &store;
     tab_verifier_store tab_store;
+    for (const std::string & hx : tab_attestor_hexes) {
+        ed448_pub pk{};
+        if (!parse_hex(hx, pk.data(), pk.size())) {
+            fprintf(stderr, "dark-pouw worker: --tab-attestor-pubkey must be 114 hex chars (Ed448)\n");
+            ::close(ls);
+#ifdef DPW_HAVE_GPU
+            if (g) gpu_free(g);
+#endif
+            return 2;
+        }
+        tab_store.pin_attestor(pk);
+    }
     for (const std::string & spec : tab_verifier_specs) {
         std::string terr;
         if (!parse_cli_tab_verifier(spec, tab_store, terr)) {
@@ -1865,6 +2153,8 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
+    // Packed weights and stream engines of every connection (declared before `clients`, so it outlives them).
+    packed_shared_state packed_shared(g, opt);
     // Registrations and sessions live as long as their connection; held_fused releases when the client closes.
     std::vector<std::unique_ptr<client_conn>> clients;
     bool served = false;
@@ -1873,6 +2163,7 @@ int main(int argc, char ** argv) {
         client_conn & c = *clients[idx];
         ::close(c.fd);
         c.fd = -1;
+        opt.y_ring->close_session(c.y_session);
         fprintf(stderr, "dark-pouw worker: connection closed (%s) after %llu frames, %llu bytes in, %llu bytes out\n",
                 reason, (unsigned long long) c.frames, (unsigned long long) c.in_bytes, (unsigned long long) c.out_bytes);
         clients.erase(clients.begin() + (ptrdiff_t) idx);
@@ -1995,14 +2286,17 @@ int main(int argc, char ** argv) {
                 auto cc = std::make_unique<client_conn>();
                 cc->fd = fd;
                 cc->accepted_at = steady_clock_t::now();
+                cc->y_session = opt.y_ring->open_session();
+                miner_options conn_opt = opt;
+                conn_opt.y_session = cc->y_session;
                 client_conn * raw_cc = cc.get();
                 cc->service = std::make_unique<miner_service>(
                     g, backend,
                     [&mf, raw_cc](const std::string & name, int64_t k, int64_t n) {
                         return mf.ptq1(name, k, n, raw_cc->held_fused);
                     },
-                    opt);
-                cc->packed_state = std::make_unique<packed_worker_state>(g, &mf, &raw_cc->held_fused, opt);
+                    conn_opt);
+                cc->packed_state = std::make_unique<packed_worker_state>(g, &mf, &raw_cc->held_fused, conn_opt, &packed_shared);
                 served = true;
                 clients.push_back(std::move(cc));
             }
@@ -2015,7 +2309,10 @@ int main(int argc, char ** argv) {
         close_client(i, "shutdown");
     }
     ::close(ls);
+    packed_shared.cache.clear();
 #ifdef DPW_HAVE_GPU
+    packed_shared.pack_gpu.reset();
+    packed_shared.scan_gpu.reset();
     if (g) gpu_free(g);
 #endif
     return 0;
