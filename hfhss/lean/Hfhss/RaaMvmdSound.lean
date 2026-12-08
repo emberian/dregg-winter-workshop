@@ -4,11 +4,11 @@ import Hfhss.StreamReinsPire
 /-!
 # Maverick RAA-Code Transparent `vMVMD` & Recursive Batch Soundness
 
-**Rust status.** There is no shipped RAA verifier. `crates/dark-pouw/src/request_ceremony.rs` was deleted
-in `1399fed7`; what remains is a crate-internal stub module `request_ceremony` in
-`crates/dark-pouw/src/lib.rs` whose `RaaVerifiedVerdict` wraps `std::convert::Infallible` and so has no
-values, and nothing in `hfhss/crates` constructs or consumes it. This file is a specification of the
-protocol, not a model of running code. `RaaProfile` below mirrors no Rust struct.
+**Rust status.** `crates/dark-pouw/src/request_ceremony.rs` (deleted in `1399fed7`, restored on 2026-12-08)
+carries the verifier: `RaaPhoneVerifier::verify_recursive_batch` gates `RequestCeremony::verify_raa_and_decrypt`,
+which only then builds the sealed `RaaVerifiedVerdict` that `StreamSession::decrypt_with_raa_verdict`
+requires. No serving binary calls it yet. This file specifies the protocol; `RaaProfile` below is not
+checked against the Rust `request_ceremony::RaaProfile`.
 
 Formalizes the zero-secret-verifier-state batched MVM verifier over `M31` (`2^31 - 1`) and the shipped
 stream modulus `Q_STREAM = 2^58 - 9 * 2^28 + 1 = 288_230_373_735_792_641`

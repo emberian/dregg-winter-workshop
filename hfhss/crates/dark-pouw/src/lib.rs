@@ -18,24 +18,39 @@
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
-pub mod bounty_pool;
+pub mod c127_bootstrap;
+pub mod c127_coeff_gemm;
+pub mod c127_ctct_lora;
+pub mod c127_cyclic_algebra;
+pub mod c127_glu_leapfrog;
+pub mod c127_gpu;
 pub mod cbor;
 pub mod chain;
 pub mod cheater;
 pub mod coheld5;
 pub mod compact_mlwe;
 pub mod crt;
+pub mod deferred_rmsnorm;
 pub mod edge_head;
 pub mod field;
 pub mod gemm;
+pub mod half_server_fhe;
 pub mod keccak_x4;
+pub mod kv_prefix_vault;
 pub mod limb_gemm;
 pub mod lpn_mask;
 pub mod lpn_pouw;
 pub use dark_3pc_core::par;
+pub mod partial_uplift;
 pub mod pouw;
 pub mod pouw_receipt;
+pub mod private_finetune;
 pub mod proof_freivalds;
+pub mod request_ceremony;
+pub mod ring_fhe;
+pub mod rns_bconv;
+pub mod sandwich_pack;
+pub mod single_server_fhe;
 pub mod stream_reinspire;
 pub mod stream_reinspire_gpu;
 pub mod subring_ct_pt;
@@ -45,32 +60,6 @@ pub mod vulkan_ffi;
 pub mod vulkan_miner;
 pub mod weight_binding;
 pub mod xof;
-
-// Crate-internal volatile zeroization helper invoked by `stream_reinspire::StreamSession::drop`.
-pub(crate) mod c127_ctct_lora {
-    #[inline(never)]
-    pub(crate) fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
-        for v in buf.iter_mut() {
-            // SAFETY: `v` is a valid, aligned, exclusively borrowed element.
-            unsafe { std::ptr::write_volatile(v, zero) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-// Uninhabited crate-internal verdict token referenced by `stream_reinspire::StreamSession::decrypt_with_raa_verdict`.
-#[allow(dead_code)]
-pub(crate) mod request_ceremony {
-    use crate::stream_reinspire::{StreamLayerParams, StreamPending, StreamResponse};
-
-    pub(crate) struct RaaVerifiedVerdict(std::convert::Infallible);
-
-    impl RaaVerifiedVerdict {
-        pub(crate) fn matches(&self, _lp: &StreamLayerParams, _pending: &StreamPending, _resp: &StreamResponse) -> bool {
-            match self.0 {}
-        }
-    }
-}
 
 use crate::crt::{centered_residue, Crt};
 use crate::field::{Prime, NUM_PLANES, PRIMES18};

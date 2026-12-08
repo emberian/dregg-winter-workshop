@@ -2979,6 +2979,37 @@ impl StreamSession {
         Ok(self.decrypt_verified(lp, &resp.b_star, mask))
     }
 
+    /// Decrypt a response that a zero-secret-state Maverick RAA pass has already certified against
+    /// `(lp, pending, upload)`. The same shape and mask checks as [`Self::verify_and_decrypt`] run first, and the
+    /// sealed [`crate::request_ceremony::RaaVerifiedVerdict`] must bind this exact `(lp, pending, resp)` before any
+    /// secret is read.
+    pub(crate) fn decrypt_with_raa_verdict(
+        &self,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        verdict: crate::request_ceremony::RaaVerifiedVerdict,
+    ) -> Result<Vec<i64>, StreamReject> {
+        let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
+        if lp.check_ranges().is_err() || lp.params != *p
+            || rows > lp.max_rows
+            || rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM) || pending.context != lp.query_context(rows)
+        {
+            return Err(StreamReject::Shape);
+        }
+        if !mask.is_canonical(p.n, blocks)
+            || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
+        {
+            return Err(StreamReject::MaskPublic);
+        }
+        if !verdict.matches(lp, &pending, resp) {
+            return Err(StreamReject::Direct);
+        }
+        Ok(self.decrypt_verified(lp, &resp.b_star, mask))
+    }
+
     /// The Merkle root a miner must have committed for this query: `Y = B_in W mod q` recomputed from `W` (an
     /// auditor holding the weights, answering a challenge).
     pub fn audit_y_root(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending) -> Digest {
@@ -4623,6 +4654,7 @@ impl SketchBundle {
         let flat_c = unpack_bits(r.take(packed_bytes(c_len)?)?, STREAM_Q_BITS, c_len).ok_or(BundleError::Invalid)?;
         let flat_rho = unpack_bits(r.take(packed_bytes(rho_len)?)?, STREAM_Q_BITS, rho_len).ok_or(BundleError::Invalid)?;
         let flat_u = unpack_bits(r.take(packed_bytes(u_len)?)?, STREAM_Q_BITS, u_len).ok_or(BundleError::Invalid)?;
+        r.take(SKETCH_INTEGRITY_BYTES)?;
         if !r.0.is_empty() {
             return Err(BundleError::TrailingBytes);
         }
