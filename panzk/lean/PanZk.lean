@@ -97,6 +97,10 @@ import PanZk.Passkey.MacLink
 import PanZk.Passkey.DfaXorAndSound
 import PanZk.Passkey.ZkPasskeySound
 import PanZk.Passkey.Delegation
+import PanZk.Passkey.Sha256Slab
+import PanZk.Passkey.Sha256Words
+import PanZk.Passkey.WebAuthnSlab
+import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.ZeroCopyParser
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.TotalFuel
@@ -135,6 +139,7 @@ import PanZk.Bushel.Teeth
 import PanZk.Bushel.TabRefinement
 import PanZk.Bushel.TabFloorInstance
 import PanZk.Bushel.CompiledFloor
+import PanZk.Bushel.ZkTlsProvenance
 import PanZk.HolMeta.BaseDischarge
 import PanZk.ZkHol.Arena
 import PanZk.ZkHol.SubstMemo

@@ -666,6 +666,9 @@ eight slots, so an observer does not learn `k`.
   conserves every asset across all owners; every maker's membrane policy holds on that maker's
   genuine hidden state under the one clearing vector, or the membrane hash collides; and every
   published residual circuit is the same whatever the hidden state and salt it was captured from.
+* **`batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies`**: when the matcher joins
+  as one more half-turn credited a fee, the makers' net change is exactly minus that fee on its
+  asset and zero elsewhere, and every maker's policy still holds under the one clearing vector.
 * `batchEnvelope_silhouette`: the envelope looks the same for every `k ≤ 8`.
 * `spineStep_carries_batchCoReceipt`: an accepted spine block carrying the envelope appends every
   maker's output commitment and spends every eternal maker's input. -/
@@ -784,6 +787,74 @@ theorem batchCoReceipt_conserves_and_zero_leakage (HMem : List UInt8 → Digest5
     obtain ⟨hh, hhm, rfl⟩ := List.mem_map.mp hl
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hhm
     exact hown m hm
+  · rw [m.capVk]
+    exact residualTopology_independent_of_hiddenState HMem tables m.spec m.pub hid m.hidOwner
+      salt m.saltOwner
+
+theorem batchDeltas_append : ∀ xs ys : List BatchHalfTurn,
+    batchDeltas (xs ++ ys) = batchDeltas xs ++ batchDeltas ys
+  | [], _ => rfl
+  | h :: xs, ys => by
+    show h.leg.deltas ++ batchDeltas (xs ++ ys) = (h.leg.deltas ++ batchDeltas xs) ++ batchDeltas ys
+    rw [batchDeltas_append xs ys, List.append_assoc]
+
+/-- **A batch that pays its matcher: conservation, exact spread, maker policies, zero leakage.**
+Let `k` makers post their half-turns, and let the matcher join as one more half-turn whose only
+delta is a credit `fee` of `feeAsset` (`co_receipt::MatcherFeeClaim`; the matcher has no membrane
+of its own to satisfy). If the deltas of the makers and the matcher balance, then
+
+1. the assembled joint commits, and for every `n` above every owner index it conserves every asset
+   across the `n` owners, the matcher included;
+2. the makers' own net change is exactly `-fee` on `feeAsset` and `0` on every other asset: what
+   the matcher receives is the spread the makers' signed deltas give up, no more;
+3. for every maker, the maker's own policy accepts on the maker's genuine hidden state under the
+   one `clearing` vector, LUT-safe, or the membrane hash collides: paying the matcher weakens no
+   maker's limit;
+4. every maker's published residual circuit carries nothing of the maker's state. -/
+theorem batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
+    (HMem : List UInt8 → Digest50) (tables : List (List Word64))
+    (ms : List (BatchMaker HMem tables)) (matcher : BatchHalfTurn)
+    (feeAsset : AssetId) (fee : BitVec 64) (clearing : List Word64)
+    (outs : BatchMaker HMem tables → List Word64)
+    (fills : ∀ m ∈ ms, VerifiedBatchFill HMem tables m.half clearing (outs m))
+    (hMatcher : matcher.leg.deltas = [⟨feeAsset, fee⟩])
+    (hbal : Balanced (batchDeltas (ms.map BatchMaker.half ++ [matcher]))) :
+    (MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half ++ [matcher])) ∧
+      ∀ (n : Nat), (∀ m ∈ ms, m.half.owner < n) → matcher.owner < n →
+        ∀ (h : Holdings) (a : AssetId),
+          ∃ es, MixedJoint.entries? (assembleBatchCoReceipts (ms.map BatchMaker.half ++ [matcher])) =
+              some es ∧
+            total (settle h es) a n = total h a n) ∧
+    (∀ a, DeltaVec.net (batchDeltas (ms.map BatchMaker.half)) a =
+      if feeAsset = a then -fee.toInt else 0) ∧
+    (∀ m ∈ ms, HasHashCollision HMem ∨
+      (evalMembraneOutputs tables m.pub m.hidOwner clearing m.spec.outputs = outs m ∧
+        (outs m).head? = some 1#64 ∧
+        membraneOutputsLutSafe tables m.pub m.hidOwner clearing m.spec.outputs = true)) ∧
+    (∀ m ∈ ms, ∀ (hid : List Word64) (salt : Vector Word64 4),
+      (captureBushelMembrane HMem tables m.spec m.pub hid salt).vkResidual = m.half.vkResidual) := by
+  have hComm : MixedJoint.Commits (assembleBatchCoReceipts (ms.map BatchMaker.half ++ [matcher])) :=
+    ⟨_, assembleBatchCoReceipts_deltas? _, hbal⟩
+  refine ⟨⟨hComm, fun n hown hMatcherOwn h a => ?_⟩, fun a => ?_, fun m hm =>
+    batchFill_policy_or_collision m clearing (outs m) (fills m hm), fun m _ hid salt => ?_⟩
+  · refine MixedJoint.commit_conserves _ n (fun l hl => ?_) hComm h a
+    obtain ⟨hh, hhm, rfl⟩ := List.mem_map.mp hl
+    rcases List.mem_append.mp hhm with hMaker | hIsMatcher
+    · obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hMaker
+      exact hown m hm
+    · rw [List.mem_singleton.mp hIsMatcher]
+      exact hMatcherOwn
+  · have hNet := hbal a
+    have hOne : batchDeltas [matcher] = [⟨feeAsset, fee⟩] := by
+      show matcher.leg.deltas ++ [] = _
+      rw [List.append_nil, hMatcher]
+    rw [batchDeltas_append, DeltaVec.net_append, hOne] at hNet
+    simp only [DeltaVec.net_cons, DeltaVec.net_nil] at hNet
+    by_cases hfa : feeAsset = a
+    · simp only [hfa, ↓reduceIte] at hNet ⊢
+      omega
+    · simp only [hfa, ↓reduceIte] at hNet ⊢
+      omega
   · rw [m.capVk]
     exact residualTopology_independent_of_hiddenState HMem tables m.spec m.pub hid m.hidOwner
       salt m.saltOwner
@@ -910,5 +981,6 @@ info: 'PanZk.Bushel.tooth_coreceipt_handoff_salt_mismatch_collision' depends on 
 
 #print axioms batchCoReceipt_conserves_and_zero_leakage
 #print axioms spineStep_carries_batchCoReceipt
+#print axioms batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
 
 end PanZk.Bushel

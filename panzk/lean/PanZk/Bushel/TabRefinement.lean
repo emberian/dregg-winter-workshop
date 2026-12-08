@@ -60,7 +60,14 @@ a claim by a PayWord preimage; the bushel counts amounts and authenticates a cal
 intervals; `Adj` has none of these. The adjudicators read the era from their own clock; here it
 is the argument of the action. The two columns on the right are a reading of those files: the
 `panzk` package does not import them, so only the first two columns are related by theorems in
-this file. -/
+this file.
+
+## Lanes
+
+The last section is about the multi-lane escrow of `Dreggference.TabLanes`, whose lanes change
+payee while they are live. It stands apart from the refinement above: `Lane` and `laneStep` model
+one lane and its handoff, and `handoff_preserves_budget_cap` and
+`old_worker_guaranteed_earned_ticks_within_grace` are proved of that model for every trace. -/
 
 namespace PanZk.Bushel.TabRefinement
 
@@ -623,5 +630,361 @@ theorem tab_open_run_pays_out_settled (os : List TabEscrowBushel.Call) (s' : Tab
   omega
 
 end Transfer
+
+/-! ## Lanes: handing a chain from one worker to the next
+
+`Dreggference.TabLanes` (`dreggference-wire::tab_lanes`) splits one deposit into lanes. A lane is
+a tab of its own in ticks, except that its payee can change: the payer names a next worker
+(`startHandoff`), the current worker keeps being paid for `g` slots (or until it `release`s), and
+only then does `finalizeHandoff` make the next worker the payee, of the same chain at the tick
+it has settled. A claim pays whoever is active when it lands.
+
+`Lane` and `laneStep` are that state machine over `Nat`, with workers numbered and a ghost
+ledger `earned` of the ticks paid to each. As for `Adj`, the clock is the argument of the
+action, a refused action leaves the lane as it was, and the size bound on one claim is left out.
+The payer's authority (a hash-chain preimage revealed against an aged commitment) is not
+modelled: `bind` and `startHandoff` stand for actions the payer authorized, and the theorems
+hold for every sequence of them, so they hold against a payer that colludes with any worker.
+
+* `lane_no_overdraft`, `lane_remainder_conservation`: a lane settles at most its budget, and the
+  budget is what it settled plus what is left to refund.
+* `handoff_preserves_budget_cap`: if a handoff is finalized when the lane has settled `c`, then
+  from then on no worker, the new one included, is paid more than `maxTicks - c` further ticks.
+* `old_worker_guaranteed_earned_ticks_within_grace`: while the grace of a handoff started at
+  `t₀` has not run and the old worker has not released, the old worker stays the payee whatever
+  else is submitted, every tick settled is paid to it, and a claim of any tick it holds is
+  settled. -/
+
+/-- One lane, in ticks. -/
+structure Lane where
+  maxTicks : Nat
+  /-- The watermark: the highest tick settled, by any worker. -/
+  settled : Nat
+  /-- The worker claims pay, once the lane is bound. -/
+  active : Option Nat
+  /-- The pending handoff: the next worker, and the slot the handoff started at. -/
+  pending : Option (Nat × Nat)
+  /-- Whether the active worker waived the rest of the pending handoff's grace. -/
+  released : Bool
+  /-- Ghost ledger: the ticks paid to each worker. -/
+  earned : Nat → Nat
+
+/-- What can be submitted for a lane. -/
+inductive LaneAction where
+  | bind (worker : Nat)
+  | claim (tick : Nat)
+  | startHandoff (worker now : Nat)
+  | release (signer : Nat)
+  | finalizeHandoff (now : Nat)
+
+/-- The ledger after paying `d` ticks to `w`. -/
+def laneCredit (earned : Nat → Nat) (w d : Nat) : Nat → Nat :=
+  fun x => if x = w then earned x + d else earned x
+
+/-- One action. `g` is the grace, in slots, between the start of a handoff and the earliest
+finalization the active worker has not released. -/
+def laneStep (g : Nat) (s : Lane) : LaneAction → Lane
+  | .bind w =>
+    match s.active with
+    | none => { s with active := some w }
+    | some _ => s
+  | .claim t =>
+    match s.active with
+    | some w =>
+      if s.settled < t ∧ t ≤ s.maxTicks then
+        { s with settled := t, earned := laneCredit s.earned w (t - s.settled) }
+      else s
+    | none => s
+  | .startHandoff w now =>
+    match s.active with
+    | some a =>
+      if w = a then { s with pending := none, released := false }
+      else { s with pending := some (w, now), released := false }
+    | none => s
+  | .release signer =>
+    match s.active, s.pending with
+    | some a, some _ => if signer = a then { s with released := true } else s
+    | _, _ => s
+  | .finalizeHandoff now =>
+    match s.pending with
+    | some (w, t0) =>
+      if s.released = true ∨ t0 + g ≤ now then
+        { s with active := some w, pending := none, released := false }
+      else s
+    | none => s
+
+/-- Every action of a trace, in order. -/
+def laneRun (g : Nat) (s : Lane) (acts : List LaneAction) : Lane :=
+  acts.foldl (laneStep g) s
+
+/-- A freshly opened lane: unbound, nothing settled, nobody paid. -/
+def freshLane (maxTicks : Nat) : Lane := ⟨maxTicks, 0, none, none, false, fun _ => 0⟩
+
+section Lanes
+
+variable (g : Nat)
+
+theorem laneRun_cons (s : Lane) (act : LaneAction) (acts : List LaneAction) :
+    laneRun g s (act :: acts) = laneRun g (laneStep g s act) acts := rfl
+
+/-- A claim, of a bound lane. -/
+theorem laneStep_claim_some {s : Lane} {w : Nat} (t : Nat) (h : s.active = some w) :
+    laneStep g s (.claim t) =
+      if s.settled < t ∧ t ≤ s.maxTicks then
+        { s with settled := t, earned := laneCredit s.earned w (t - s.settled) }
+      else s := by
+  simp [laneStep, h]
+
+theorem laneStep_claim_none {s : Lane} (t : Nat) (h : s.active = none) :
+    laneStep g s (.claim t) = s := by
+  simp [laneStep, h]
+
+/-- An action other than a claim settles nothing and pays nobody. -/
+theorem laneStep_ledger_of_not_claim (s : Lane) (act : LaneAction)
+    (h : ∀ t, act ≠ .claim t) :
+    (laneStep g s act).settled = s.settled ∧ (laneStep g s act).earned = s.earned ∧
+      (laneStep g s act).maxTicks = s.maxTicks := by
+  cases act with
+  | claim t => exact absurd rfl (h t)
+  | bind w => simp only [laneStep]; split <;> exact ⟨rfl, rfl, rfl⟩
+  | startHandoff w now =>
+    simp only [laneStep]
+    split
+    · split <;> exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl⟩
+  | release signer =>
+    simp only [laneStep]
+    split
+    · split <;> exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl⟩
+  | finalizeHandoff now =>
+    simp only [laneStep]
+    split
+    · split <;> exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl⟩
+
+/-- What one action does to the ledger: the budget is fixed, the watermark stays inside it and
+does not fall, and no worker is paid more than the watermark rises. -/
+theorem laneStep_ledger (s : Lane) (act : LaneAction) (hi : s.settled ≤ s.maxTicks) (w : Nat) :
+    (laneStep g s act).maxTicks = s.maxTicks ∧
+      (laneStep g s act).settled ≤ s.maxTicks ∧
+      s.settled ≤ (laneStep g s act).settled ∧
+      (laneStep g s act).earned w + s.settled ≤ s.earned w + (laneStep g s act).settled := by
+  by_cases hc : ∃ t, act = .claim t
+  · obtain ⟨t, rfl⟩ := hc
+    cases ha : s.active with
+    | none =>
+      rw [laneStep_claim_none g t ha]
+      exact ⟨rfl, hi, Nat.le_refl _, Nat.le_refl _⟩
+    | some a =>
+      rw [laneStep_claim_some g t ha]
+      by_cases hcond : s.settled < t ∧ t ≤ s.maxTicks
+      · rw [ite_eq_left hcond]
+        refine ⟨rfl, hcond.2, Nat.le_of_lt hcond.1, ?_⟩
+        show laneCredit s.earned a (t - s.settled) w + s.settled ≤ s.earned w + t
+        unfold laneCredit
+        by_cases hw : w = a
+        · rw [ite_eq_left hw]; omega
+        · rw [ite_eq_right hw]; omega
+      · rw [ite_eq_right hcond]
+        exact ⟨rfl, hi, Nat.le_refl _, Nat.le_refl _⟩
+  · have hn : ∀ t, act ≠ .claim t := fun t ht => hc ⟨t, ht⟩
+    obtain ⟨h1, h2, h3⟩ := laneStep_ledger_of_not_claim g s act hn
+    rw [h1, h2, h3]
+    exact ⟨rfl, hi, Nat.le_refl _, Nat.le_refl _⟩
+
+/-- `laneStep_ledger`, of a trace. -/
+theorem laneRun_ledger (w : Nat) : ∀ (acts : List LaneAction) (s : Lane),
+    s.settled ≤ s.maxTicks →
+    (laneRun g s acts).maxTicks = s.maxTicks ∧
+      (laneRun g s acts).settled ≤ s.maxTicks ∧
+      s.settled ≤ (laneRun g s acts).settled ∧
+      (laneRun g s acts).earned w + s.settled ≤ s.earned w + (laneRun g s acts).settled
+  | [], _, hi => ⟨rfl, hi, Nat.le_refl _, Nat.le_refl _⟩
+  | act :: acts, s, hi => by
+    obtain ⟨h1, h2, h3, h4⟩ := laneStep_ledger g s act hi w
+    have hi' : (laneStep g s act).settled ≤ (laneStep g s act).maxTicks := by rw [h1]; exact h2
+    obtain ⟨k1, k2, k3, k4⟩ := laneRun_ledger w acts (laneStep g s act) hi'
+    rw [laneRun_cons]
+    rw [h1] at k1 k2
+    exact ⟨k1, k2, Nat.le_trans h3 k3, by omega⟩
+
+/-- **A lane never overdraws.** Whatever is submitted, in whatever order and for however many
+workers, the ticks settled never exceed the lane's budget. -/
+theorem lane_no_overdraft (m : Nat) (acts : List LaneAction) :
+    (laneRun g (freshLane m) acts).settled ≤ m :=
+  (laneRun_ledger g 0 acts (freshLane m) (Nat.zero_le _)).2.1
+
+/-- **Remainder conservation.** The budget is what the lane settled plus the remainder its
+expiry refunds. -/
+theorem lane_remainder_conservation (m : Nat) (acts : List LaneAction) :
+    (laneRun g (freshLane m) acts).settled +
+      ((laneRun g (freshLane m) acts).maxTicks - (laneRun g (freshLane m) acts).settled) = m := by
+  obtain ⟨h1, h2, _, _⟩ := laneRun_ledger g 0 acts (freshLane m) (Nat.zero_le _)
+  have hm : (freshLane m).maxTicks = m := rfl
+  omega
+
+/-- A worker is never paid more than the lane has settled. -/
+theorem lane_earned_le_settled (m : Nat) (acts : List LaneAction) (w : Nat) :
+    (laneRun g (freshLane m) acts).earned w ≤ (laneRun g (freshLane m) acts).settled := by
+  obtain ⟨_, _, _, h4⟩ := laneRun_ledger g w acts (freshLane m) (Nat.zero_le _)
+  have h0 : (freshLane m).earned w = 0 := rfl
+  have hs : (freshLane m).settled = 0 := rfl
+  omega
+
+/-- A finalization the lane accepts makes the pending worker the payee. -/
+theorem laneStep_finalize_active {s : Lane} {b t0 : Nat} (now : Nat)
+    (hp : s.pending = some (b, t0)) (hr : s.released = true ∨ t0 + g ≤ now) :
+    (laneStep g s (.finalizeHandoff now)).active = some b := by
+  simp [laneStep, hp, hr]
+
+/-- **A handoff preserves the budget cap.** Let a lane have settled `c = s.settled` of its
+`maxTicks` when a handoff is finalized. Whatever is submitted afterwards, every worker, and so
+the one the handoff made the payee (`laneStep_finalize_active`), is paid at most `maxTicks - c`
+ticks beyond what it had been paid before: the new worker's budget is the unspent remainder,
+and no sequence of handoffs lets a payer and a colluding worker draw on what an earlier worker
+settled. -/
+theorem handoff_preserves_budget_cap (s : Lane) (hi : s.settled ≤ s.maxTicks) (now : Nat)
+    (acts : List LaneAction) (w : Nat) :
+    (laneRun g (laneStep g s (.finalizeHandoff now)) acts).earned w
+      ≤ s.earned w + (s.maxTicks - s.settled) := by
+  obtain ⟨h1, h2, h3⟩ :=
+    laneStep_ledger_of_not_claim g s (.finalizeHandoff now) (fun t ht => by cases ht)
+  have hi' : (laneStep g s (.finalizeHandoff now)).settled ≤
+      (laneStep g s (.finalizeHandoff now)).maxTicks := by rw [h1, h3]; exact hi
+  obtain ⟨_, k2, _, k4⟩ := laneRun_ledger g w acts _ hi'
+  rw [h3] at k2
+  rw [h1, h2] at k4
+  omega
+
+/-- An action that leaves the grace of a handoff started at `t₀` to the active worker `a`: a
+finalization before the grace has run, a handoff restarted no earlier than `t₀`, a release
+signed by anyone but `a`, or anything else. -/
+def LaneAction.RespectsGrace (a t₀ g : Nat) : LaneAction → Prop
+  | .finalizeHandoff now => now < t₀ + g
+  | .startHandoff _ now => t₀ ≤ now
+  | .release signer => signer ≠ a
+  | .bind _ => True
+  | .claim _ => True
+
+/-- What holds of a lane throughout the grace of its active worker `a`. -/
+structure InGrace (a t₀ : Nat) (s : Lane) : Prop where
+  active : s.active = some a
+  unreleased : s.released = false
+  started : ∀ w t, s.pending = some (w, t) → t₀ ≤ t
+
+theorem inGrace_step {a t₀ : Nat} {s : Lane} (act : LaneAction) (hj : InGrace a t₀ s)
+    (hr : act.RespectsGrace a t₀ g) : InGrace a t₀ (laneStep g s act) := by
+  obtain ⟨hact, hrel, hst⟩ := hj
+  cases act with
+  | bind w =>
+    have : laneStep g s (.bind w) = s := by simp [laneStep, hact]
+    rw [this]; exact ⟨hact, hrel, hst⟩
+  | claim t =>
+    rw [laneStep_claim_some g t hact]
+    split
+    · exact ⟨hact, hrel, hst⟩
+    · exact ⟨hact, hrel, hst⟩
+  | startHandoff w now =>
+    have hnow : t₀ ≤ now := hr
+    by_cases hw : w = a
+    · have : laneStep g s (.startHandoff w now) = { s with pending := none, released := false } := by
+        simp [laneStep, hact, hw]
+      rw [this]
+      exact ⟨hact, rfl, fun w' t h => by cases h⟩
+    · have : laneStep g s (.startHandoff w now) =
+          { s with pending := some (w, now), released := false } := by
+        simp [laneStep, hact, hw]
+      rw [this]
+      refine ⟨hact, rfl, fun w' t h => ?_⟩
+      have h' : some (w, now) = some (w', t) := h
+      cases h'
+      exact hnow
+  | release signer =>
+    have hne : signer ≠ a := hr
+    have : laneStep g s (.release signer) = s := by
+      cases hp : s.pending with
+      | none => simp [laneStep, hact, hp]
+      | some p => simp [laneStep, hact, hp, hne]
+    rw [this]; exact ⟨hact, hrel, hst⟩
+  | finalizeHandoff now =>
+    have hlt : now < t₀ + g := hr
+    have : laneStep g s (.finalizeHandoff now) = s := by
+      cases hp : s.pending with
+      | none => simp [laneStep, hp]
+      | some p =>
+        obtain ⟨w, t⟩ := p
+        have ht : t₀ ≤ t := hst w t hp
+        have hno : ¬ (s.released = true ∨ t + g ≤ now) := by
+          rw [hrel]
+          intro h
+          cases h with
+          | inl h => cases h
+          | inr h => omega
+        simp [laneStep, hp, hno]
+    rw [this]; exact ⟨hact, hrel, hst⟩
+
+/-- While `a` is the payee, every tick an action settles is paid to `a`. -/
+theorem laneStep_earned_active {a : Nat} {s : Lane} (act : LaneAction) (hact : s.active = some a) :
+    (laneStep g s act).earned a + s.settled = s.earned a + (laneStep g s act).settled := by
+  by_cases hc : ∃ t, act = .claim t
+  · obtain ⟨t, rfl⟩ := hc
+    rw [laneStep_claim_some g t hact]
+    by_cases hcond : s.settled < t ∧ t ≤ s.maxTicks
+    · rw [ite_eq_left hcond]
+      show laneCredit s.earned a (t - s.settled) a + s.settled = s.earned a + t
+      unfold laneCredit
+      rw [ite_eq_left rfl]
+      omega
+    · rw [ite_eq_right hcond]
+  · have hn : ∀ t, act ≠ .claim t := fun t ht => hc ⟨t, ht⟩
+    obtain ⟨h1, h2, _⟩ := laneStep_ledger_of_not_claim g s act hn
+    rw [h1, h2]
+
+/-- `inGrace_step` and `laneStep_earned_active`, of a trace. -/
+theorem inGrace_run {a t₀ : Nat} : ∀ (acts : List LaneAction) (s : Lane), InGrace a t₀ s →
+    (∀ act ∈ acts, act.RespectsGrace a t₀ g) →
+    InGrace a t₀ (laneRun g s acts) ∧
+      (laneRun g s acts).earned a + s.settled = s.earned a + (laneRun g s acts).settled
+  | [], _, hj, _ => ⟨hj, rfl⟩
+  | act :: acts, s, hj, hr => by
+    have hstep := inGrace_step g act hj (hr act (List.mem_cons_self ..))
+    have hearn := laneStep_earned_active g act hj.active
+    obtain ⟨k1, k2⟩ := inGrace_run acts (laneStep g s act) hstep
+      (fun x hx => hr x (List.mem_cons_of_mem _ hx))
+    rw [laneRun_cons]
+    exact ⟨k1, by omega⟩
+
+/-- **The old worker is paid what it earned, within the grace.** Let `a` be the payee of a lane
+when a handoff to `b` starts at slot `t₀`, and let `a` not release. Take any trace `pre` in
+which every finalization comes before slot `t₀ + g` (and time does not run backwards): claims by
+anyone, further handoff starts and cancellations by the payer, releases signed by others. Then
+`a` is still the payee after `pre`; a claim of any tick `h` within the budget, which `a` can
+make for every tick it holds, leaves the lane settled to at least `h`; and every tick settled
+since the handoff started, by `pre` or by that claim, was paid to `a`. -/
+theorem old_worker_guaranteed_earned_ticks_within_grace (a b t₀ : Nat) (s : Lane)
+    (hact : s.active = some a) (hpend : s.pending = some (b, t₀)) (hrel : s.released = false)
+    (hi : s.settled ≤ s.maxTicks)
+    (pre : List LaneAction) (hpre : ∀ act ∈ pre, act.RespectsGrace a t₀ g)
+    (h : Nat) (hh : h ≤ s.maxTicks) :
+    (laneRun g s pre).active = some a ∧
+      h ≤ (laneStep g (laneRun g s pre) (.claim h)).settled ∧
+      (laneStep g (laneRun g s pre) (.claim h)).earned a + s.settled
+        = s.earned a + (laneStep g (laneRun g s pre) (.claim h)).settled := by
+  have hj : InGrace a t₀ s :=
+    ⟨hact, hrel, fun w t hp => by rw [hpend] at hp; cases hp; exact Nat.le_refl _⟩
+  obtain ⟨hj1, he1⟩ := inGrace_run g pre s hj hpre
+  obtain ⟨hm, _, _, _⟩ := laneRun_ledger g a pre s hi
+  have he2 := laneStep_earned_active g (.claim h) hj1.active
+  refine ⟨hj1.active, ?_, by omega⟩
+  rw [laneStep_claim_some g h hj1.active]
+  by_cases hcond : (laneRun g s pre).settled < h ∧ h ≤ (laneRun g s pre).maxTicks
+  · rw [ite_eq_left hcond]
+    exact Nat.le_refl _
+  · rw [ite_eq_right hcond]
+    rw [hm] at hcond
+    omega
+
+end Lanes
 
 end PanZk.Bushel.TabRefinement
