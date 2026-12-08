@@ -32,13 +32,19 @@ The binaries at these addresses are not builds of this tree: they do not contain
 | `dreggference-program` | `RELEASE_BOND_DISPUTE` (op `16`) | not yet measured | not yet measured | |
 | `dreggference-program` | `OPEN_ANON_POOL_TAB` (op `19`) | not yet measured | not yet measured | |
 | `dreggference-program` | `REGISTER_OPERATOR_NODE_ID`, `OPEN` / `STEP` / `FINALIZE_ED448_FRAUD_SLASH` (ops `22..=25`) | each transaction `<= 1,350,000` | not yet measured | bound asserted per transaction by `svm_e2e` (`TX_CU_BUDGET`), under the `1,400,000` per-transaction ceiling |
+| `dreggference-program` | `STEP_MLDSA_RECEIPT_JOB` (op `32`), `rows = 4`, one-transaction ML-DSA-44 verification | `~1.255M CU` | not yet measured | canonical `svm_e2e` measurement; release profile has `overflow-checks = true`, and the test asserts one step at `<= 1.30M CU` |
 | `dreggference-program` | `OPEN_PQ_TAB` (op `26`), SOL | not yet measured | not yet measured | |
 | `dreggference-program` | `OPEN_PQ_TAB` (op `26`), Token-2022 / SPL | not yet measured | not yet measured | |
 | `dreggference-program` | `CLAIM_PQ_TAB_TICKS` (op `27`), SOL | not yet measured | not yet measured | hashing alone: `137 CU` per step (derived) |
 | `dreggference-program` | `CLAIM_PQ_TAB_TICKS` (op `27`), Token-2022 / SPL | not yet measured | not yet measured | hashing alone: `137 CU` per step (derived) |
 | `dreggference-program` | `INITIATE_TAB_EXPIRY` (op `28`) | not yet measured | not yet measured | |
 | `dreggference-program` | `FINALIZE_TAB_EXPIRY` (op `29`), SOL and token | not yet measured | not yet measured | |
+| `dreggference-program` | `SETTLE_PAY_CHANNEL` (op `69`), SOL, one-transaction 78-hash claim | `31,592 CU` | not yet measured | `svm_e2e` `CU[settle_pay_channel SOL, ... 64 + 14 = 78-hash ...]` |
+| `dreggference-program` | `SETTLE_PAY_CHANNEL` (op `69`), SPL, one-transaction 78-hash claim | `38,986 CU` | not yet measured | `svm_e2e` `CU[settle_pay_channel SPL, ... 64 + 14 = 78-hash ...]` |
+| `dreggference-program` | `SETTLE_PAY_CHANNEL` (op `69`), Token-2022, one-transaction 78-hash claim | `42,364 CU` | not yet measured | `svm_e2e` `CU[settle_pay_channel Token-2022, ... 64 + 14 = 78-hash ...]` |
 | `dreggference-col-dispute` | every `Dispute58` round | `< 50,000` | not yet measured | bound asserted by `svm_dispute58` (`ROUND_CU_CEILING`) |
+
+The three 78-hash figures are the canonical recorded measurements for the current stored-bump `check_bump` path, not the test's regression ceilings (`50,000 CU` for SOL and `150,000 CU` for token settlement). Each settles the last tick of a chain with 64 PayWord steps plus a 14-level Merkle path in one transaction.
 
 ### `CLAIM_PQ_TAB_TICKS` hashing cost (derived)
 
@@ -54,9 +60,16 @@ Sizes fixed by constants in the source.
 | `DVCH0001` voucher | `108 B` | `TAB_VOUCHER_WIRE_BYTES` |
 | PayWord step input | `104 B` | `PAYWORD_INPUT_BYTES` |
 | `DRGTAB01` escrow account | `416 B` | `TabEscrow::LEN` |
+| `DRGUVLT1` user vault | `192 B` | `UserVault::LEN` |
+| `DRGPCHN1` payment channel | `200 B` | `PayChannel::LEN` |
+| `TabPayerProof::PqTab` / `TabPayerProof::PayChannel` slash body | `65 B` / `98 B` | `PQ_TAB_LEN` / `PAY_CHANNEL_LEN` |
 | `OPEN_PQ_TAB` body | `197 B` | `OpenPqTabArgs::LEN` |
 | `CLAIM_PQ_TAB_TICKS` body | `36 B` | `ClaimPqTabArgs::LEN` |
-| `OPEN_ANON_POOL_TAB` body | `350 B` | `OpenAnonPoolTabArgs::BODY_LEN` |
+| `OPEN_ANON_POOL_TAB` body | `325 B` | `OpenAnonPoolTabArgs::BODY_LEN` (`201 + 92 + 32`) |
+| `DRGPOOL2` anonymous-pool state | `10,006 B` | `ANON_POOL_STATE_LEN` (includes the pinned `qsag_program`) |
+| `qsag-solana-sbf` `SPEND_ATOMIC_1TX_POOL` (opcode `6`), Ev80 / Cat1 | `941 B` / `769 B` | `1 + 64 + 8 + signature` (`868 B` / `696 B`) |
+| `PQMMRA01` statement-MMR accumulator | `1,648 B` | `MMR_BYTES`; includes `pinned_vk_digest[32]`, 32 peaks and a 16-entry recent ring |
+| `dsig-solana-sbf` proof payload ceiling | `640 KiB` (`655,360 B`) | `MAX_PROOF_BYTES` |
 | `StreamReceipt` | `232 B` | `StreamReceipt::LEN` |
 | Query authorization message | `135 B` | `QAUTH_MESSAGE_LEN` |
 | `Everyday80` key-switch upload per row | `118,784 B` | `StreamParams::upload_bytes_per_row` (asserted in `inference.rs` tests) |

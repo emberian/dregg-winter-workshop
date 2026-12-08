@@ -2,7 +2,7 @@
 
 The payment channel of `dreggference` is the `DRGTAB01` PayWord escrow. A payer locks a deposit for one bonded worker and one registered model, pays each answered query by revealing hash-chain preimages off chain, and the worker lands its highest preimage on chain. No party signs a per-query payment message.
 
-Sources: `crates/dreggference-wire/src/tab_escrow.rs` (layouts and the pure state machine), `crates/dreggference-program/src/pq_tab.rs` (on-chain handlers), `crates/dreggference-sdk/src/{pq_tab.rs,pool_tab.rs}` (instruction builders), and `identity/crates/dregg-tab/src/lib.rs` (the hash chain, tick frames, verifier and payers, re-exported as `dreggference_wire::tab_voucher`).
+Sources: `crates/dreggference-wire/src/{tab_escrow.rs,pay_channel.rs,anon_pool.rs}` (layouts and pure state machines), `crates/dreggference-program/src/{pq_tab.rs,pay_channel.rs}` (on-chain handlers), `crates/dreggference-sdk/src/{pq_tab.rs,pool_tab.rs}` (instruction builders), and `identity/crates/dregg-tab/src/{lib.rs,vault.rs}` (hash chains, tick frames, dynamic vaults and channels).
 
 ## Account Layout (`416 B`)
 
@@ -167,6 +167,14 @@ nonce = SHA256("DRGTAB/POOLNONCE/v1" || OpenPqTabArgs[32..197] || refund_owner)
 
 Because that address commits to `pay_root`, the PayWord chain of a pool-funded escrow cannot be bound to the address (the root would have to be known before the address it determines). Its `payword_id` is `SHA256("DRGTAB/POOLID/v1" || pool_id || nullifier)` (`pool_payword_id`), which the payer knows before the escrow exists; `chain_id` is derived from that id, and every tick frame, query and receipt of the escrow carries it as `tab_id`. A nullifier is spent once per pool, so no two escrows share a `payword_id`.
 
+## Dynamic `UserVault` and `PayChannel` (opcodes `64..=71`)
+
+The reusable vault rail complements `DRGTAB01`: one owner funds `vault = PDA ["uvault", owner, nonce]`, then opens payee-specific `channel = PDA ["pchan", vault, channel_id]` accounts. SOL sits above rent in the vault; SPL and Token-2022 assets sit in `["uvault_tok", vault]`. `OPEN_VAULT`, `TOP_UP_VAULT`, `WITHDRAW_VAULT_FREE`, `CLOSE_VAULT`, `OPEN_PAY_CHANNEL`, `SETTLE_PAY_CHANNEL`, `REQUEST_CHANNEL_CLOSE`, and `CLOSE_PAY_CHANNEL` are opcodes `64..=71`; settlement is permissionless but pays only the recorded payee and committed split recipients.
+
+`UserVault::LEN = 192 B`: `DRGUVLT1`(8), five 32-byte fields (`owner`, `nonce`, `asset`, `settle_dom`, `last_channel_id`), `free_balance`(8), `reserved_balance`(8), `open_channels`(4), `asset_decimals`(1), `layer`(2), and zero padding(1). `next_channel_id` increments the leading big-endian `u64` of `last_channel_id` and fills the remaining 24 bytes with caller entropy; `open_channel` also requires the whole 32-byte id to be strictly above the last. A closed channel id and its PayWord segment therefore never become live again.
+
+`PayChannel::LEN = 200 B` and commits `(channel_id, payee, seg_root, release_commit, split_recipient, unit_price, close_requested_at, cap_ticks, settled_tick, split_bps, log2_len, log2_chains, close_requested, layer)`. A Merkle PayWord settlement may include a release preimage or reach its cap to close the channel; otherwise the owner can request close and the payee has `CHANNEL_CLOSE_GRACE_SLOTS = 150` to settle. Channel rent returns to the owner, and a vault closes only with no open channels or reserved balance.
+
 ## Disputes Are Independent of the Escrow
 
 The escrow has no dispute state and no instruction that reverses a claim. A worker that answers falsely is slashed from its `$DREGG` operator bond:
@@ -174,6 +182,6 @@ The escrow has no dispute state and no instruction that reverses a claim. A work
 - `OPEN_BOND_DISPUTE` (opcode `14`) takes the worker-signed `StreamReceipt` and the client-signed query authorization, pins the disputed matrix through the model's manifest, and opens a case in the `Dispute58` column court. `SETTLE_BOND_SLASH` (`15`) slashes the bond once the court convicts; `RELEASE_BOND_DISPUTE` (`16`) frees it when the court exonerates or the case is abandoned. None of the three reads or writes an escrow account.
 - `Ed448` fraud slashing (opcodes `23..=25`) convicts a worker from its own `Ed448`-signed statements.
 
-`StreamReceipt.tab` holds the address of the escrow a query was billed to (all-zero for an unbilled query). It is part of the signed receipt digest, and the receipt is slashable whether or not that escrow account still exists.
+`StreamReceipt.tab` holds the address of the `DRGTAB01` escrow or `PayChannel` a query was billed to (all-zero for an unbilled query). It is part of the signed receipt digest, and the receipt is slashable whether or not that account still exists. `SETTLE_BOND_SLASH` and `INSTANT_SCAN_COLUMN_SLASH` carry a `TabPayerProof` to lock the `10%` finder share (`SLASH_FINDER_BPS = 1_000`) to the owner of that PDA: the `PqTab` proof is `65 B` (`payer || nonce || bump`), and the `PayChannel` proof is `98 B` (`owner || vault_nonce || vault_bump || channel_id || channel_bump`). The program derives both PDAs and pays only the proved payer/owner. An empty body gives no finder share and sends the whole slash to the treasury; it is mandatory for `tab == 0`, while a billed receipt accepts it only after its payer-priority window. The remaining `90%` of a finder-paid slash goes to the treasury/burn.
 
 A client that rejects a response before decrypting reveals no further tick for it, so the worker's highest voucher does not advance for a response the client refused.
