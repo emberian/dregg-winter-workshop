@@ -265,6 +265,7 @@ import Dsig.Compiler.SlabKeccak
 import Dsig.Compiler.SlabDsl
 import Dsig.Compiler.FutamuraSlabEmit
 import Dsig.Compiler.SlabPiopSound
+import Dsig.Piop.SlabExtractorBridge
 import Dsig.Compiler.UniformRowBlockSound
 import Dsig.Compiler.SlabCircuitKat
 import Dsig.Spine.SheetpanObligationDemo
