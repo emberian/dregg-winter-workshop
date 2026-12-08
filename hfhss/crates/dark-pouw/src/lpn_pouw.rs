@@ -48,7 +48,11 @@ const LPN_PREFIX_TAG: &[u8] = b"LPN-POUW-V1";
 const BINDINGS: u32 = 8;
 const PUSH_BYTES: usize = 48;
 
-/// Supported row-tile heights for `shaders/lpn_pouw.comp` (all `NT = 256` / 4 Wave64s).
+/// GLSL source of the single-plane `LPN-PoUW` compute kernel. The C++ worker compiles this same file, so both
+/// miners run one kernel; build its SPIR-V with `-DTM={16,32,64}` (and `-DDPW_DOT4` for the int8 dot variant).
+pub const LPN_POUW_COMP_SRC: &str = include_str!("../../../../dark-pouw/lpn_pouw.comp");
+
+/// Supported row-tile heights for `dark-pouw/lpn_pouw.comp` (all `NT = 256` / 4 Wave64s).
 /// Matrices with `M > 64` use multi-tile `TM = 64` dispatch rather than `TM = 128` (`NT = 512`),
 /// avoiding the 8-Wave64 ACO VGPR spill cliff on RDNA3/3.5.
 pub const LPN_TM_VARIANTS: [usize; 3] = [16, 32, 64];
@@ -425,7 +429,7 @@ impl LpnJob {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Header midstate, NH key, and tickets (bit-exact with shaders/lpn_pouw.comp)
+// Header midstate, NH key, and tickets (bit-exact with dark-pouw/lpn_pouw.comp)
 // ---------------------------------------------------------------------------------------------------------
 
 #[inline]
@@ -481,7 +485,7 @@ fn lpn_meta(i: usize, l: usize, j: usize, su: usize, sv: usize) -> [u8; 10] {
     out
 }
 
-/// Ticket from precomputed header midstate and NH key (bit-exact with `shaders/lpn_pouw.comp`).
+/// Ticket from precomputed header midstate and NH key (bit-exact with `dark-pouw/lpn_pouw.comp`).
 #[allow(clippy::too_many_arguments)]
 pub fn lpn_ticket_from_midstate(
     mid: &[u64; 25], nh_key: &[u32; LPN_NH_KEY_WORDS], dm: DigestMode,
@@ -683,7 +687,7 @@ fn record_stat(st: &mut MineStats, z: u64, target: u64, at: (u16, u16, u16, u8, 
     }
 }
 
-/// Fast SIMD CPU `LPN-PoUW` miner, bit-exact with `shaders/lpn_pouw.comp`.
+/// Fast SIMD CPU `LPN-PoUW` miner, bit-exact with `dark-pouw/lpn_pouw.comp`.
 /// Uses `limb_gemm::gemm_at_w` (AVX2 / ARM ASIMD) per `(i, j)` tile across all K-slabs `l`.
 #[allow(clippy::too_many_arguments)]
 pub fn mine_lpn_cpu(
@@ -1048,7 +1052,7 @@ pub fn verify_lpn_winning_tile(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Vulkan Single-Plane LPN-PoUW Driver (`shaders/lpn_pouw.comp`)
+// Vulkan Single-Plane LPN-PoUW Driver (`dark-pouw/lpn_pouw.comp`)
 // ---------------------------------------------------------------------------------------------------------
 
 /// Result of a single-plane `LPN-PoUW` GPU dispatch.
@@ -1103,7 +1107,7 @@ fn plan_lpn_chunks(nt: usize, n_row_tiles: usize, kt: usize, tm_used: usize) -> 
     chunks
 }
 
-/// Multi-`TM` Vulkan compute driver for `shaders/lpn_pouw.comp` (`TM in {16, 32, 64}`, `NT = 256`).
+/// Multi-`TM` Vulkan compute driver for `dark-pouw/lpn_pouw.comp` (`TM in {16, 32, 64}`, `NT = 256`).
 pub struct LpnVulkanMiner {
     vk: VkCompute,
     pipes: [Option<PipeId>; 3],

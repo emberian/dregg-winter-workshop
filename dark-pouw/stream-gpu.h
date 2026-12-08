@@ -6,6 +6,7 @@
 #include "dark-pouw-gpu.h"
 #include "stream-reinspire.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 
@@ -34,6 +35,12 @@ class stream_gpu : public stream_block_engine {
                          std::string & err) override;
     // out = B W mod q (rows x N) for int8 (ColMaxNorm7), 2-bit packed ternary PTQ1_0, or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
     bool scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err);
+
+    // Background packing: when set, preempt_point runs before every device submission of chain_inputs_packed and
+    // pack_blocks_gpu (it may block), and pack_blocks_gpu submits at most preempt_slice_blocks blocks at a time
+    // (0: the caller's batch). The blocks of a batch are independent, so the results do not change.
+    std::function<void()> preempt_point;
+    size_t preempt_slice_blocks = 0;
 
     int block_runs() const { return runs; }
     bool has_wmma_i8() const;

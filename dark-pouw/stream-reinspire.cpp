@@ -2061,10 +2061,9 @@ bool q4_0_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
     out.scale_mode = scale_mode;
     out.scale_bits = resolved_bits;
     out.col_scale.assign((size_t) n, 0.0f);
+    // 4-bit weights have no 2-bit ternary encoding: trits2 stays empty, so the device keeps dense int8.
     if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
         out.w8.assign((size_t) k * (size_t) n, 0);
-        out.trits2.assign((size_t) (k / 16) * (size_t) n, 0);
-        out.trit_scales.assign((size_t) kb * (size_t) n, 0);
     } else {
         out.w16.assign((size_t) k * (size_t) n, 0);
     }

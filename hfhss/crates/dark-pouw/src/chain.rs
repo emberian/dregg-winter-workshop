@@ -121,10 +121,8 @@ pub const fn target_work(target: u64) -> u128 {
 ///   burned for it, so it reaches the full `W` only when enough fee was burned.
 ///
 /// Idle and useful tickets verify at the same target, so with `fee_burned == 0` a useful checkpoint
-/// is exactly an idle one. Paying oneself through a sockpuppet job without burning buys nothing, and
-/// if `work_per_burned_unit` is at most the idle work one unit of mining electricity buys, every
-/// unit of bonus costs at least what idle mining would (`self_dealing_inference_no_cheaper_than_idle_pow`
-/// in `PanZk.Layerless.DpwtForkChoice`).
+/// is exactly an idle one. Paying oneself through a sockpuppet job without burning buys nothing.
+/// Consensus derives `work_per_burned_unit` from [`BurnGovernor`], never from a constant.
 pub fn checkpoint_block_work(
     required_target: u64,
     is_idle: bool,
@@ -140,6 +138,98 @@ pub fn checkpoint_block_work(
         return base;
     }
     base + (fee_burned as u128).saturating_mul(work_per_burned_unit).min(full - base)
+}
+
+/// Idle base work `max(1, floor(gamma * W))` of a checkpoint at `required_target`: the first summand
+/// of [`checkpoint_block_work`] and the numerator of the governed burn rate.
+pub fn idle_block_work(required_target: u64, gamma_num: u64, gamma_den: u64) -> u128 {
+    checkpoint_block_work(required_target, true, 0, 0, gamma_num, gamma_den)
+}
+
+/// Fractional bits of the fixed-point trailing burn average [`ChainState::burn_ema_fp`].
+pub const BURN_EMA_FRAC_BITS: u32 = 16;
+/// Default trailing window of the burn average, in blocks (`ema' = ((n - 1) * ema + burn) / n`).
+pub const DEFAULT_BURN_EMA_WINDOW: u64 = 16;
+/// Default floor of the reference burn, in fee units.
+pub const DEFAULT_MIN_BURN_REF: u64 = 1;
+/// Largest admissible safety share `eta`, in basis points (`eta <= 1/2`).
+pub const MAX_BURN_SAFETY_BPS: u16 = 5_000;
+/// Default safety share `eta = 1/2`.
+pub const DEFAULT_BURN_SAFETY_BPS: u16 = MAX_BURN_SAFETY_BPS;
+
+/// Endogenous governor of the useful-work burn rate. No price input: the rate is a function of the
+/// chain's own difficulty and its own trailing burn.
+///
+/// With reference burn `ref = max(burn_ema, min_burn_ref)` and `eta = safety_bps / 10_000`,
+/// `work_per_burned_unit = floor(eta * idle_block_work / ref)`. Consequences, proved in
+/// `PanZk.Layerless.DpwtForkChoice`:
+/// - the rate tracks the ASERT target (through `idle_block_work`) and the fee scale (through
+///   `burn_ema`), so neither can make it stale;
+/// - a useful block that burned anything earns strictly more than an idle one whenever the rate is
+///   positive (`governed_useful_strictly_dominates_idle`);
+/// - a block burning at most `ref` gains at most `eta * idle_block_work`
+///   (`governed_bonus_le_safety_share`), so burning every block at a steady level buys `eta` of an
+///   idle block no matter how large the level;
+/// - a miner whose cost to mine one block is `c` gets no cheaper cumulative work by burning its own
+///   fees whenever `eta * c <= ref` (`governed_self_deal_no_cheaper_than_idle`, strict under strict
+///   margin).
+///
+/// The last condition is where the trust sits. While real demand holds `burn_ema` at or above
+/// `eta * c` the property is endogenous. On a chain (or private fork) with no burns the reference
+/// falls to `min_burn_ref`, which is then the calibration: set it at or above `eta` times the cheapest
+/// credible cost of mining one block, in fee units
+/// (`governed_floor_below_cost_lets_self_dealing_undercut_idle` shows the failure below it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BurnGovernor {
+    /// Trailing window `n >= 1` in blocks.
+    pub ema_window: u64,
+    /// Floor of the reference burn, `> 0`, in fee units.
+    pub min_burn_ref: u64,
+    /// Safety share `eta` in basis points, `1..=MAX_BURN_SAFETY_BPS`.
+    pub safety_bps: u16,
+}
+
+impl Default for BurnGovernor {
+    fn default() -> Self {
+        Self::new(DEFAULT_BURN_EMA_WINDOW, DEFAULT_MIN_BURN_REF, DEFAULT_BURN_SAFETY_BPS)
+    }
+}
+
+impl BurnGovernor {
+    pub fn new(ema_window: u64, min_burn_ref: u64, safety_bps: u16) -> Self {
+        assert!(ema_window >= 1, "burn EMA window must be >= 1 block");
+        assert!(min_burn_ref >= 1, "min_burn_ref must be > 0");
+        assert!((1..=MAX_BURN_SAFETY_BPS).contains(&safety_bps), "safety share must satisfy 0 < eta <= 1/2");
+        Self { ema_window, min_burn_ref, safety_bps }
+    }
+
+    /// One trailing-average step in [`BURN_EMA_FRAC_BITS`] fixed point:
+    /// `floor(((n - 1) * ema + block_fee_burned * 2^16) / n)`.
+    pub fn next_burn_ema_fp(&self, burn_ema_fp: u128, block_fee_burned: u64) -> u128 {
+        let n = self.ema_window as u128;
+        burn_ema_fp.saturating_mul(n - 1).saturating_add((block_fee_burned as u128) << BURN_EMA_FRAC_BITS) / n
+    }
+
+    /// Reference burn `max(burn_ema, min_burn_ref)` in [`BURN_EMA_FRAC_BITS`] fixed point.
+    pub fn burn_ref_fp(&self, burn_ema_fp: u128) -> u128 {
+        burn_ema_fp.max((self.min_burn_ref as u128) << BURN_EMA_FRAC_BITS)
+    }
+
+    /// Governed burn rate for a block whose idle base work is `idle_block_work`, given the trailing
+    /// burn average of the blocks before it.
+    pub fn work_per_burned_unit(&self, idle_block_work: u128, burn_ema_fp: u128) -> u128 {
+        governed_work_per_burned_unit(idle_block_work, self.burn_ref_fp(burn_ema_fp), self.safety_bps)
+    }
+}
+
+/// `floor(idle_block_work * safety_bps * 2^16 / (10_000 * burn_ref_fp))` with `burn_ref_fp > 0` the
+/// reference burn in [`BURN_EMA_FRAC_BITS`] fixed point.
+pub fn governed_work_per_burned_unit(idle_block_work: u128, burn_ref_fp: u128, safety_bps: u16) -> u128 {
+    assert!(burn_ref_fp > 0, "reference burn must be > 0");
+    assert!(safety_bps <= MAX_BURN_SAFETY_BPS, "safety share must be <= 1/2");
+    // `idle_block_work <= 2^96`, `safety_bps < 2^13`: the numerator stays below `2^125`.
+    let num = (idle_block_work * safety_bps as u128) << BURN_EMA_FRAC_BITS;
+    num / burn_ref_fp.saturating_mul(10_000)
 }
 
 /// Canonical Merkle leaf hash for a registered `PTQ1_0` weight tree root inside `WeightRegistry`.
@@ -523,9 +613,11 @@ pub struct ChainState {
     pub idle_gamma_num: u64,
     /// Discounted idle ticket weight denominator.
     pub idle_gamma_den: u64,
-    /// Consensus work one irreversibly burned fee unit buys for a useful checkpoint's bonus
-    /// ([`checkpoint_block_work`]); `0` (the default) credits useful checkpoints the idle base only.
-    pub work_per_burned_unit: u128,
+    /// Governor deriving the useful-work burn rate from this state alone.
+    pub burn_governor: BurnGovernor,
+    /// Trailing average of the fee burned per block, over every applied block (idle blocks count
+    /// `0`), in [`BURN_EMA_FRAC_BITS`] fixed point. A block's own burn never enters its own rate.
+    pub burn_ema_fp: u128,
     recent_times: [u64; 11],
     time_count: usize,
     pub anchor_target: u64,
@@ -544,7 +636,8 @@ impl ChainState {
             cum_work: 0,
             idle_gamma_num: DEFAULT_IDLE_GAMMA_NUM,
             idle_gamma_den: DEFAULT_IDLE_GAMMA_DEN,
-            work_per_burned_unit: 0,
+            burn_governor: BurnGovernor::default(),
+            burn_ema_fp: 0,
             recent_times: [0; 11],
             time_count: 0,
             anchor_target: initial_target,
@@ -562,19 +655,25 @@ impl ChainState {
         self
     }
 
-    /// Calibrate the useful-work bonus: consensus work per irreversibly burned fee unit.
-    pub fn with_work_per_burned_unit(mut self, work_per_burned_unit: u128) -> Self {
-        self.work_per_burned_unit = work_per_burned_unit;
+    /// Configure the burn-rate governor.
+    pub fn with_burn_governor(mut self, governor: BurnGovernor) -> Self {
+        self.burn_governor = governor;
         self
     }
 
-    /// [`checkpoint_block_work`] at the current required target.
+    /// Governed consensus work one irreversibly burned fee unit buys for the next block's bonus.
+    pub fn work_per_burned_unit(&self) -> u128 {
+        let idle = idle_block_work(self.required_target(), self.idle_gamma_num, self.idle_gamma_den);
+        self.burn_governor.work_per_burned_unit(idle, self.burn_ema_fp)
+    }
+
+    /// [`checkpoint_block_work`] at the current required target and governed burn rate.
     pub fn checkpoint_work(&self, is_idle: bool, fee_burned: u64) -> u128 {
         checkpoint_block_work(
             self.required_target(),
             is_idle,
             fee_burned,
-            self.work_per_burned_unit,
+            self.work_per_burned_unit(),
             self.idle_gamma_num,
             self.idle_gamma_den,
         )
@@ -641,12 +740,22 @@ impl ChainState {
     // Pool settlement already checked the timestamp before its first accounting operation.
     pub(crate) fn apply_verified_tip(&mut self, hash: Digest, height: u64, timestamp_ms: u64) {
         let work_delta = target_work(self.required_target());
-        self.apply_verified_tip_with_work(hash, height, timestamp_ms, work_delta);
+        self.apply_verified_tip_with_work(hash, height, timestamp_ms, work_delta, 0);
     }
 
-    /// Advance the tip with an explicit verified ASERT work contribution (`work_delta`).
-    pub fn apply_verified_tip_with_work(&mut self, hash: Digest, height: u64, timestamp_ms: u64, work_delta: u128) {
+    /// Advance the tip with an explicit verified ASERT work contribution (`work_delta`) and the fee
+    /// irreversibly burned for the block (`0` for an idle block), which feeds the trailing burn
+    /// average the following blocks are rated against.
+    pub fn apply_verified_tip_with_work(
+        &mut self,
+        hash: Digest,
+        height: u64,
+        timestamp_ms: u64,
+        work_delta: u128,
+        fee_burned: u64,
+    ) {
         assert_eq!(height, self.next_height());
+        self.burn_ema_fp = self.burn_governor.next_burn_ema_fp(self.burn_ema_fp, fee_burned);
         if self.tip_height.is_none() {
             self.anchor_height = 0;
             self.anchor_time_ms = timestamp_ms;
@@ -667,6 +776,7 @@ impl ChainState {
             verified.height,
             verified.timestamp_ms,
             verified.work_delta,
+            verified.fee_burned,
         );
     }
 }
@@ -949,7 +1059,7 @@ pub struct MinedLpnBlock {
     pub tm_used: usize,
 }
 
-/// Mines a single-plane `LPN-PoUW` block on GPU using `LpnVulkanMiner` (`shaders/lpn_pouw.comp`).
+/// Mines a single-plane `LPN-PoUW` block on GPU using `LpnVulkanMiner` (`dark-pouw/lpn_pouw.comp`).
 pub fn mine_block_lpn_gpu(
     miner: &mut LpnVulkanMiner,
     template: &BlockTemplate,
@@ -1238,6 +1348,8 @@ pub struct VerifiedDpwtCheckpoint {
     pub work_delta: u128,
     pub next_cum_work: u128,
     pub is_idle: bool,
+    /// Fee credited as burned for this checkpoint (`0` when idle).
+    pub fee_burned: u64,
 }
 
 /// Rejection reasons for committee-free `DPWT` checkpoint verification.
@@ -1431,6 +1543,7 @@ pub fn verify_dpwt_checkpoint_block(
         work_delta,
         next_cum_work: state.cum_work.saturating_add(work_delta),
         is_idle,
+        fee_burned: if is_idle { 0 } else { fee_burned },
     })
 }
 
@@ -1650,9 +1763,10 @@ mod dpwt_consensus_tests {
         workers.register_worker(pk_eph, &pq_eph.0, 200, workers.era_for_height(0)).unwrap();
 
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        // A reference burn of 2^20 fee units: 3 burned units buy a bonus well under the cap.
         let mut chain = ChainState::new(u64::MAX / 2, 1_000, asert)
             .with_idle_gamma(1, 2)
-            .with_work_per_burned_unit(1 << 20);
+            .with_burn_governor(BurnGovernor::new(16, 1 << 20, 5_000));
 
         // 1. Ephemeral miner registered in current_era=1 CANNOT mine 1-pass (eta=0) ticket in era 1!
         let job_id = 7u64;
@@ -1713,7 +1827,13 @@ mod dpwt_consensus_tests {
         let unpaid = at_burn(0);
         assert!(!unpaid.is_idle);
         assert_eq!(unpaid.work_delta, full / 2, "a useful checkpoint with no burned fee earns the idle base");
-        assert_eq!(at_burn(3).work_delta, full / 2 + 3 * (1 << 20), "each burned fee unit buys work_per_burned_unit");
+        let rate = chain.work_per_burned_unit();
+        assert_eq!(rate, (full / 2) / (2 << 20), "the governed rate is eta * idle work / reference burn");
+        assert!(rate > 0 && 3 * rate < full - full / 2);
+        assert_eq!(at_burn(3).work_delta, full / 2 + 3 * rate, "each burned fee unit buys work_per_burned_unit");
+        assert_eq!(at_burn(3).fee_burned, 3);
+        // Burning the whole reference buys the safety share eta of an idle block, never more.
+        assert!(at_burn(1 << 20).work_delta - full / 2 <= (full / 2) / 2);
         let verified_useful = at_burn(u64::MAX);
         assert_eq!(verified_useful.work_delta, full, "the bonus is capped at (1 - gamma) * W");
 

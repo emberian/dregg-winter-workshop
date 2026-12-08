@@ -7,13 +7,24 @@
 //     plus final public mask `c1` into `masks_out[(ch * num_blocks + bi) * N + idx]` when bit 1 (`want_masks`) is set.
 //   mode 1 (gx = num_blocks): workgroup bi sums packed_ch[2*bi] + packed_ch[2*bi + 1] mod QS and runs one inverse
 //     negacyclic NTT mod QS, writing coefficient-domain `out_blocks[bi * N + idx]` (16 KB/block at N = 2048).
+//
+// Fast path (N = 2048, 4096):
+//   - Zero-reduction 10-mul32 Harvey-lazy Shoup NTT (`mul_shoup_q_lazy`: zero mid-NTT `red_2q` across all 11/12 stages,
+//     zero 64-bit shifts, zero multiplies for `q * QS` and `fold64`) + pure-32-bit `u128_mac` over 256 KB L1-resident
+//     `u64vec2 ksk_buf`.
+//   - Fused register-level s = 0..2 radix-8 input pass (0 LDS round-trip before s = 0), 1-shift XOR LDS swizzle
+//     eliminating 64-way bank collisions on bit-reversed stage-0 writes, looped s = 3, 6 radix-8 middle stages,
+//     and fused s = 9..10/11 output pass directly into `ksk_mac_slot` (37 barriers/step vs 74 prior radix-4 / 109
+//     radix-2; 48 vs 112 64-bit LDS ops/NTT).
+//   - Ultra-fast 3-op u24 signed INT8 digit pre-twist (`mul_signed_u9_q`) for z_bits <= 9 and 0-mul final digit
+//     pre-twist (`mul_tiny_tw`) when z_bits * (ell - 1) >= 56.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "stream_common.glsl"
 
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 1) readonly buffer OB { uint64_t O[]; };
-layout(set = 0, binding = 2) readonly buffer KB { uint64_t ksk_buf[]; };
+layout(set = 0, binding = 2) readonly buffer KB { u64vec2 ksk_buf[]; };
 layout(set = 0, binding = 3) buffer TB { uint64_t packed_ch[]; };
 layout(set = 0, binding = 4) writeonly buffer CB { uint64_t out_blocks[]; };
 layout(set = 0, binding = 5) writeonly buffer MB { uint64_t masks_out[]; };
@@ -26,6 +37,112 @@ layout(push_constant) uniform Push {
 
 shared uint64_t sh_acc[N];
 
+// Fold dv (< 35 * QS) to canonical [0, QS) with 0 multiplies, then MAC against both ksk_a_hat and key_slots.
+// Canonical dv < QS guarantees hi < 2^58 for all ell <= 63 without any periodic mid-loop reduction.
+void ksk_mac_slot(inout uint64_t ch, inout uint64_t cl, inout uint64_t xh, inout uint64_t xl,
+                  uint64_t dv_raw, uint l, uint s, bool minus, uint z_off) {
+    uint sk = (minus ? (N - 1u - s) : s) + z_off;
+    uint64_t dv = fold64(dv_raw);
+    u64vec2 ak = ksk_buf[l * N + sk];
+    u128_mac(ch, cl, dv, ak.x);
+    u128_mac(xh, xl, dv, ak.y);
+}
+
+uint64_t extract_inner_tw_u9(inout int64_t v, uint idx, int64_t half_z, uint64_t dmask, uint z_bits, uint z_off) {
+    int64_t digit = int64_t(uint64_t(v + half_z) & dmask) - half_z;
+    v = (v - digit) >> z_bits;
+    return mul_signed_u9_q(digit, tab[TWQ_PSI + idx + z_off]);
+}
+
+uint64_t extract_inner_tw_u26(inout int64_t v, uint idx, int64_t half_z, uint64_t dmask, uint z_bits, uint z_off) {
+    int64_t digit = int64_t(uint64_t(v + half_z) & dmask) - half_z;
+    v = (v - digit) >> z_bits;
+    return mul_signed_u26_q(digit, tab[TWQ_PSI + idx + z_off]);
+}
+
+uint64_t mul_tiny_tw(int64_t d, uint idx, uint z_off) {
+    bool neg = d < 0l;
+    uint ad = uint(neg ? -d : d);
+    uint64_t tw = tab[TWQ_PSI + idx + z_off];
+    uint64_t r = (ad == 0u) ? 0ul : ((ad == 1u) ? tw : addq(tw, tw));
+    return (neg && r != 0ul) ? QS - r : r;
+}
+
+#if LOGN == 11
+// Fused zero-reduction s = 9..10 radix-4 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 32 * QS)).
+// `z_off` is a runtime-uniform loop-dependent 0 preventing LICM from hoisting L0-resident twiddles across ki/l loops.
+void radix4_s9_lazy(uint bf, bool inv, uint z_off, out uint64_t r0, out uint64_t r1, out uint64_t r2, out uint64_t r3) {
+    uint bfa = bf + z_off;
+    uint64_t a0 = sh[swiz(bfa)];
+    uint64_t a1 = sh[swiz(bfa + 512u)];
+    uint64_t a2 = sh[swiz(bfa + 1024u)];
+    uint64_t a3 = sh[swiz(bfa + 1536u)];
+
+    uint o0 = twq_w2_off(bfa * 2u, inv);
+    uint64_t w0 = tab[o0], w0s = tab[o0 + 1u];
+    uint64_t t1 = mul_shoup_q_lazy(a1, w0, w0s);
+    uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
+    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q3 - t1;
+    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q3 - t3;
+
+    uint64_t u2 = mul_tw_q_lazy(b2, twq_w2_off(bfa, inv));
+    uint64_t u3 = mul_tw_q_lazy(b3, twq_w2_off(bfa + 512u, inv));
+    r0 = b0 + u2;
+    r1 = b1 + u3;
+    r2 = b0 + Q3 - u2;
+    r3 = b1 + Q3 - u3;
+}
+#elif LOGN == 12
+// Fused zero-reduction s = 9..11 radix-8 DIT butterfly on swizzled `sh` (L = 512, outputs in [0, 35 * QS)).
+void radix8_s9_lazy(uint bf, bool inv, uint z_off,
+                    out uint64_t r0, out uint64_t r1, out uint64_t r2, out uint64_t r3,
+                    out uint64_t r4, out uint64_t r5, out uint64_t r6, out uint64_t r7) {
+    uint bfa = bf + z_off;
+    uint64_t a0 = sh[swiz(bfa)];
+    uint64_t a1 = sh[swiz(bfa + 512u)];
+    uint64_t a2 = sh[swiz(bfa + 1024u)];
+    uint64_t a3 = sh[swiz(bfa + 1536u)];
+    uint64_t a4 = sh[swiz(bfa + 2048u)];
+    uint64_t a5 = sh[swiz(bfa + 2560u)];
+    uint64_t a6 = sh[swiz(bfa + 3072u)];
+    uint64_t a7 = sh[swiz(bfa + 3584u)];
+
+    uint o0 = twq_w2_off(bfa * 4u, inv);
+    uint64_t w0 = tab[o0], w0s = tab[o0 + 1u];
+    uint64_t t1 = mul_shoup_q_lazy(a1, w0, w0s);
+    uint64_t t3 = mul_shoup_q_lazy(a3, w0, w0s);
+    uint64_t t5 = mul_shoup_q_lazy(a5, w0, w0s);
+    uint64_t t7 = mul_shoup_q_lazy(a7, w0, w0s);
+    uint64_t b0 = a0 + t1; uint64_t b1 = a0 + Q3 - t1;
+    uint64_t b2 = a2 + t3; uint64_t b3 = a2 + Q3 - t3;
+    uint64_t b4 = a4 + t5; uint64_t b5 = a4 + Q3 - t5;
+    uint64_t b6 = a6 + t7; uint64_t b7 = a6 + Q3 - t7;
+
+    uint o10 = twq_w2_off(bfa * 2u, inv);
+    uint64_t w10 = tab[o10], w10s = tab[o10 + 1u];
+    uint64_t u2 = mul_shoup_q_lazy(b2, w10, w10s);
+    uint64_t u6 = mul_shoup_q_lazy(b6, w10, w10s);
+    uint64_t c0 = b0 + u2; uint64_t c2 = b0 + Q3 - u2;
+    uint64_t c4 = b4 + u6; uint64_t c6 = b4 + Q3 - u6;
+
+    uint o11 = twq_w2_off(bfa * 2u + 1024u, inv);
+    uint64_t w11 = tab[o11], w11s = tab[o11 + 1u];
+    uint64_t u3 = mul_shoup_q_lazy(b3, w11, w11s);
+    uint64_t u7 = mul_shoup_q_lazy(b7, w11, w11s);
+    uint64_t c1 = b1 + u3; uint64_t c3 = b1 + Q3 - u3;
+    uint64_t c5 = b5 + u7; uint64_t c7 = b5 + Q3 - u7;
+
+    uint64_t v4 = mul_tw_q_lazy(c4, twq_w2_off(bfa, inv));
+    uint64_t v5 = mul_tw_q_lazy(c5, twq_w2_off(bfa + 512u, inv));
+    uint64_t v6 = mul_tw_q_lazy(c6, twq_w2_off(bfa + 1024u, inv));
+    uint64_t v7 = mul_tw_q_lazy(c7, twq_w2_off(bfa + 1536u, inv));
+    r0 = c0 + v4; r4 = c0 + Q3 - v4;
+    r1 = c1 + v5; r5 = c1 + Q3 - v5;
+    r2 = c2 + v6; r6 = c2 + Q3 - v6;
+    r3 = c3 + v7; r7 = c3 + Q3 - v7;
+}
+#endif
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
@@ -34,12 +151,12 @@ void main() {
         uint bi = wg;
         uint base0 = (2u * bi) * N;
         uint base1 = (2u * bi + 1u) * N;
-        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint r = t + WG * q;
             sh[rev(r)] = addq(packed_ch[base0 + r], packed_ch[base1 + r]);
         }
-        cyc_q(true, t);
-        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        cyc_q_compact(true, t);
+        [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint idx = t + WG * q;
             out_blocks[bi * N + idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
         }
@@ -55,24 +172,365 @@ void main() {
     uint z_bits = pc.z_bits;
     int64_t half_z = 1l << (z_bits - 1u);
     uint64_t dmask = (1ul << z_bits) - 1ul;
+    bool fast_u9 = (z_bits <= 9u);
+    bool tiny_last = (z_bits * (ell - 1u)) >= 56u;
     uint base_w = (2u * bi + ch) * m * N;
 
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+    [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         sh_acc[t + WG * q] = 0ul;
     }
 
     // Step k = m - 1: c1 = INTT_q(w_hat[m - 1]), digit spectra are identically zero.
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+    [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint s = t + WG * q;
         sh[rev(s)] = O[base_w + (m - 1u) * N + s];
     }
-    cyc_q(true, t);
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+    cyc_q_compact(true, t);
+    [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;
         sh[idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
     }
 
+#if LOGN == 11 || LOGN == 12
+    uint base0 = (bitfieldReverse(t) >> 24u) << (LOGN - 8u);
+    uint sb0 = base0 ^ ((base0 >> 7u) & 15u);
+    uint ojf = twq_w2_off(N >> 2u, false);
+    uint o81f = twq_w2_off(N >> 3u, false);
+    uint o83f = twq_w2_off(3u * (N >> 3u), false);
+    uint64_t wjf = tab[ojf], wjfs = tab[ojf + 1u];
+    uint64_t w81f = tab[o81f], w81fs = tab[o81f + 1u];
+    uint64_t w83f = tab[o83f], w83fs = tab[o83f + 1u];
+
+    uint oji = twq_w2_off(N >> 2u, true);
+    uint o81i = twq_w2_off(N >> 3u, true);
+    uint o83i = twq_w2_off(3u * (N >> 3u), true);
+    uint64_t wji = tab[oji], wjis = tab[oji + 1u];
+    uint64_t w81i = tab[o81i], w81is = tab[o81i + 1u];
+    uint64_t w83i = tab[o83i], w83is = tab[o83i + 1u];
+
     // Steps k = m - 2 down to 0
+    uint z_sentinel = pc.mode_flags | 0x80000000u;
+    for (int ki = int(m) - 2; ki >= 0; --ki) {
+        uint k = uint(ki);
+        uint z_k = (k == z_sentinel) ? 1u : 0u;
+        memoryBarrierShared();
+        barrier();
+
+        int64_t v_cur[EPC];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint idx = t + WG * q + z_k;
+            uint te = (idx * inv5) & (2u * N - 1u);
+            uint src_i = te & (N - 1u);
+            uint64_t raw = sh[src_i];
+            if (te >= N) {
+                raw = negq(raw);
+            }
+            v_cur[q] = center_q(raw);
+        }
+
+        uint64_t c_lo[EPC], c_hi[EPC], x_lo[EPC], x_hi[EPC];
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q;
+            c_lo[q] = O[base_w + k * N + s];
+            c_hi[q] = 0ul;
+            x_lo[q] = 0ul;
+            x_hi[q] = 0ul;
+        }
+
+        // Forward digit NTTs: R8(s=0) + looped R8(s=3, 6) + fused R4/R8(s=9) (4 barriers/NTT, 48 LDS ops/NTT).
+        [[dont_unroll]] for (uint l = 0u; l < ell; ++l) {
+            bool last_l = (l + 1u == ell);
+            uint z_l = ((k + l) == z_sentinel) ? 1u : 0u;
+#if LOGN == 11
+            uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+            if (!last_l) {
+                if (fast_u9) {
+                    a0 = extract_inner_tw_u9(v_cur[0], t,           half_z, dmask, z_bits, z_l);
+                    a1 = extract_inner_tw_u9(v_cur[4], t + 4u * WG, half_z, dmask, z_bits, z_l);
+                    a2 = extract_inner_tw_u9(v_cur[2], t + 2u * WG, half_z, dmask, z_bits, z_l);
+                    a3 = extract_inner_tw_u9(v_cur[6], t + 6u * WG, half_z, dmask, z_bits, z_l);
+                    a4 = extract_inner_tw_u9(v_cur[1], t + 1u * WG, half_z, dmask, z_bits, z_l);
+                    a5 = extract_inner_tw_u9(v_cur[5], t + 5u * WG, half_z, dmask, z_bits, z_l);
+                    a6 = extract_inner_tw_u9(v_cur[3], t + 3u * WG, half_z, dmask, z_bits, z_l);
+                    a7 = extract_inner_tw_u9(v_cur[7], t + 7u * WG, half_z, dmask, z_bits, z_l);
+                } else {
+                    a0 = extract_inner_tw_u26(v_cur[0], t,           half_z, dmask, z_bits, z_l);
+                    a1 = extract_inner_tw_u26(v_cur[4], t + 4u * WG, half_z, dmask, z_bits, z_l);
+                    a2 = extract_inner_tw_u26(v_cur[2], t + 2u * WG, half_z, dmask, z_bits, z_l);
+                    a3 = extract_inner_tw_u26(v_cur[6], t + 6u * WG, half_z, dmask, z_bits, z_l);
+                    a4 = extract_inner_tw_u26(v_cur[1], t + 1u * WG, half_z, dmask, z_bits, z_l);
+                    a5 = extract_inner_tw_u26(v_cur[5], t + 5u * WG, half_z, dmask, z_bits, z_l);
+                    a6 = extract_inner_tw_u26(v_cur[3], t + 3u * WG, half_z, dmask, z_bits, z_l);
+                    a7 = extract_inner_tw_u26(v_cur[7], t + 7u * WG, half_z, dmask, z_bits, z_l);
+                }
+                radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wjf, wjfs, w81f, w81fs, w83f, w83fs);
+                memoryBarrierShared();
+                barrier();
+            } else if (tiny_last) {
+                a0 = mul_tiny_tw(v_cur[0], t,           z_l);
+                a1 = mul_tiny_tw(v_cur[4], t + 4u * WG, z_l);
+                a2 = mul_tiny_tw(v_cur[2], t + 2u * WG, z_l);
+                a3 = mul_tiny_tw(v_cur[6], t + 6u * WG, z_l);
+                a4 = mul_tiny_tw(v_cur[1], t + 1u * WG, z_l);
+                a5 = mul_tiny_tw(v_cur[5], t + 5u * WG, z_l);
+                a6 = mul_tiny_tw(v_cur[3], t + 3u * WG, z_l);
+                a7 = mul_tiny_tw(v_cur[7], t + 7u * WG, z_l);
+                radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wjf, wjfs, w81f, w81fs, w83f, w83fs);
+                memoryBarrierShared();
+                barrier();
+            } else {
+                memoryBarrierShared();
+                barrier();
+                sh[sb0 ^ 0u] = mul_digit_tw_q(v_cur[0], tab[TWQ_PSI + t + z_l],           true, false);
+                sh[sb0 ^ 1u] = mul_digit_tw_q(v_cur[4], tab[TWQ_PSI + t + 4u * WG + z_l], true, false);
+                sh[sb0 ^ 2u] = mul_digit_tw_q(v_cur[2], tab[TWQ_PSI + t + 2u * WG + z_l], true, false);
+                sh[sb0 ^ 3u] = mul_digit_tw_q(v_cur[6], tab[TWQ_PSI + t + 6u * WG + z_l], true, false);
+                sh[sb0 ^ 4u] = mul_digit_tw_q(v_cur[1], tab[TWQ_PSI + t + 1u * WG + z_l], true, false);
+                sh[sb0 ^ 5u] = mul_digit_tw_q(v_cur[5], tab[TWQ_PSI + t + 5u * WG + z_l], true, false);
+                sh[sb0 ^ 6u] = mul_digit_tw_q(v_cur[3], tab[TWQ_PSI + t + 3u * WG + z_l], true, false);
+                sh[sb0 ^ 7u] = mul_digit_tw_q(v_cur[7], tab[TWQ_PSI + t + 7u * WG + z_l], true, false);
+                a0 = sh[sb0 ^ 0u]; a1 = sh[sb0 ^ 1u]; a2 = sh[sb0 ^ 2u]; a3 = sh[sb0 ^ 3u];
+                a4 = sh[sb0 ^ 4u]; a5 = sh[sb0 ^ 5u]; a6 = sh[sb0 ^ 6u]; a7 = sh[sb0 ^ 7u];
+                radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wjf, wjfs, w81f, w81fs, w83f, w83fs);
+            }
+            sh[sb0 ^ 0u] = a0; sh[sb0 ^ 1u] = a1;
+            sh[sb0 ^ 2u] = a2; sh[sb0 ^ 3u] = a3;
+            sh[sb0 ^ 4u] = a4; sh[sb0 ^ 5u] = a5;
+            sh[sb0 ^ 6u] = a6; sh[sb0 ^ 7u] = a7;
+            memoryBarrierShared();
+            barrier();
+            [[dont_unroll]] for (uint s = 3u; s <= 6u; s += 3u) {
+                stage_radix8_q_body(s, false, t, true, false);
+                memoryBarrierShared();
+                barrier();
+            }
+            {
+                uint64_t r0, r1, r2, r3;
+                radix4_s9_lazy(t, false, z_l, r0, r1, r2, r3);
+                ksk_mac_slot(c_hi[0], c_lo[0], x_hi[0], x_lo[0], r0, l, t,          minus, z_l);
+                ksk_mac_slot(c_hi[2], c_lo[2], x_hi[2], x_lo[2], r1, l, t + 512u,   minus, z_l);
+                ksk_mac_slot(c_hi[4], c_lo[4], x_hi[4], x_lo[4], r2, l, t + 1024u,  minus, z_l);
+                ksk_mac_slot(c_hi[6], c_lo[6], x_hi[6], x_lo[6], r3, l, t + 1536u,  minus, z_l);
+
+                radix4_s9_lazy(t + WG, false, z_l, r0, r1, r2, r3);
+                ksk_mac_slot(c_hi[1], c_lo[1], x_hi[1], x_lo[1], r0, l, t + 256u,   minus, z_l);
+                ksk_mac_slot(c_hi[3], c_lo[3], x_hi[3], x_lo[3], r1, l, t + 768u,   minus, z_l);
+                ksk_mac_slot(c_hi[5], c_lo[5], x_hi[5], x_lo[5], r2, l, t + 1280u,  minus, z_l);
+                ksk_mac_slot(c_hi[7], c_lo[7], x_hi[7], x_lo[7], r3, l, t + 1792u,  minus, z_l);
+            }
+#else
+            [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+                uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+                if (h == 0u) {
+                    if (!last_l) {
+                        if (fast_u9) {
+                            a0 = extract_inner_tw_u9(v_cur[0],  t,            half_z, dmask, z_bits, z_l);
+                            a1 = extract_inner_tw_u9(v_cur[8],  t + 8u * WG,  half_z, dmask, z_bits, z_l);
+                            a2 = extract_inner_tw_u9(v_cur[4],  t + 4u * WG,  half_z, dmask, z_bits, z_l);
+                            a3 = extract_inner_tw_u9(v_cur[12], t + 12u * WG, half_z, dmask, z_bits, z_l);
+                            a4 = extract_inner_tw_u9(v_cur[2],  t + 2u * WG,  half_z, dmask, z_bits, z_l);
+                            a5 = extract_inner_tw_u9(v_cur[10], t + 10u * WG, half_z, dmask, z_bits, z_l);
+                            a6 = extract_inner_tw_u9(v_cur[6],  t + 6u * WG,  half_z, dmask, z_bits, z_l);
+                            a7 = extract_inner_tw_u9(v_cur[14], t + 14u * WG, half_z, dmask, z_bits, z_l);
+                        } else {
+                            a0 = extract_inner_tw_u26(v_cur[0],  t,            half_z, dmask, z_bits, z_l);
+                            a1 = extract_inner_tw_u26(v_cur[8],  t + 8u * WG,  half_z, dmask, z_bits, z_l);
+                            a2 = extract_inner_tw_u26(v_cur[4],  t + 4u * WG,  half_z, dmask, z_bits, z_l);
+                            a3 = extract_inner_tw_u26(v_cur[12], t + 12u * WG, half_z, dmask, z_bits, z_l);
+                            a4 = extract_inner_tw_u26(v_cur[2],  t + 2u * WG,  half_z, dmask, z_bits, z_l);
+                            a5 = extract_inner_tw_u26(v_cur[10], t + 10u * WG, half_z, dmask, z_bits, z_l);
+                            a6 = extract_inner_tw_u26(v_cur[6],  t + 6u * WG,  half_z, dmask, z_bits, z_l);
+                            a7 = extract_inner_tw_u26(v_cur[14], t + 14u * WG, half_z, dmask, z_bits, z_l);
+                        }
+                    } else if (tiny_last) {
+                        a0 = mul_tiny_tw(v_cur[0],  t,            z_l);
+                        a1 = mul_tiny_tw(v_cur[8],  t + 8u * WG,  z_l);
+                        a2 = mul_tiny_tw(v_cur[4],  t + 4u * WG,  z_l);
+                        a3 = mul_tiny_tw(v_cur[12], t + 12u * WG, z_l);
+                        a4 = mul_tiny_tw(v_cur[2],  t + 2u * WG,  z_l);
+                        a5 = mul_tiny_tw(v_cur[10], t + 10u * WG, z_l);
+                        a6 = mul_tiny_tw(v_cur[6],  t + 6u * WG,  z_l);
+                        a7 = mul_tiny_tw(v_cur[14], t + 14u * WG, z_l);
+                    } else {
+                        a0 = mul_digit_tw_q(v_cur[0],  tab[TWQ_PSI + t + z_l],            true, false);
+                        a1 = mul_digit_tw_q(v_cur[8],  tab[TWQ_PSI + t + 8u * WG + z_l],  true, false);
+                        a2 = mul_digit_tw_q(v_cur[4],  tab[TWQ_PSI + t + 4u * WG + z_l],  true, false);
+                        a3 = mul_digit_tw_q(v_cur[12], tab[TWQ_PSI + t + 12u * WG + z_l], true, false);
+                        a4 = mul_digit_tw_q(v_cur[2],  tab[TWQ_PSI + t + 2u * WG + z_l],  true, false);
+                        a5 = mul_digit_tw_q(v_cur[10], tab[TWQ_PSI + t + 10u * WG + z_l], true, false);
+                        a6 = mul_digit_tw_q(v_cur[6],  tab[TWQ_PSI + t + 6u * WG + z_l],  true, false);
+                        a7 = mul_digit_tw_q(v_cur[14], tab[TWQ_PSI + t + 14u * WG + z_l], true, false);
+                    }
+                } else {
+                    if (!last_l) {
+                        if (fast_u9) {
+                            a0 = extract_inner_tw_u9(v_cur[1],  t + 1u * WG,  half_z, dmask, z_bits, z_l);
+                            a1 = extract_inner_tw_u9(v_cur[9],  t + 9u * WG,  half_z, dmask, z_bits, z_l);
+                            a2 = extract_inner_tw_u9(v_cur[5],  t + 5u * WG,  half_z, dmask, z_bits, z_l);
+                            a3 = extract_inner_tw_u9(v_cur[13], t + 13u * WG, half_z, dmask, z_bits, z_l);
+                            a4 = extract_inner_tw_u9(v_cur[3],  t + 3u * WG,  half_z, dmask, z_bits, z_l);
+                            a5 = extract_inner_tw_u9(v_cur[11], t + 11u * WG, half_z, dmask, z_bits, z_l);
+                            a6 = extract_inner_tw_u9(v_cur[7],  t + 7u * WG,  half_z, dmask, z_bits, z_l);
+                            a7 = extract_inner_tw_u9(v_cur[15], t + 15u * WG, half_z, dmask, z_bits, z_l);
+                        } else {
+                            a0 = extract_inner_tw_u26(v_cur[1],  t + 1u * WG,  half_z, dmask, z_bits, z_l);
+                            a1 = extract_inner_tw_u26(v_cur[9],  t + 9u * WG,  half_z, dmask, z_bits, z_l);
+                            a2 = extract_inner_tw_u26(v_cur[5],  t + 5u * WG,  half_z, dmask, z_bits, z_l);
+                            a3 = extract_inner_tw_u26(v_cur[13], t + 13u * WG, half_z, dmask, z_bits, z_l);
+                            a4 = extract_inner_tw_u26(v_cur[3],  t + 3u * WG,  half_z, dmask, z_bits, z_l);
+                            a5 = extract_inner_tw_u26(v_cur[11], t + 11u * WG, half_z, dmask, z_bits, z_l);
+                            a6 = extract_inner_tw_u26(v_cur[7],  t + 7u * WG,  half_z, dmask, z_bits, z_l);
+                            a7 = extract_inner_tw_u26(v_cur[15], t + 15u * WG, half_z, dmask, z_bits, z_l);
+                        }
+                    } else if (tiny_last) {
+                        a0 = mul_tiny_tw(v_cur[1],  t + 1u * WG,  z_l);
+                        a1 = mul_tiny_tw(v_cur[9],  t + 9u * WG,  z_l);
+                        a2 = mul_tiny_tw(v_cur[5],  t + 5u * WG,  z_l);
+                        a3 = mul_tiny_tw(v_cur[13], t + 13u * WG, z_l);
+                        a4 = mul_tiny_tw(v_cur[3],  t + 3u * WG,  z_l);
+                        a5 = mul_tiny_tw(v_cur[11], t + 11u * WG, z_l);
+                        a6 = mul_tiny_tw(v_cur[7],  t + 7u * WG,  z_l);
+                        a7 = mul_tiny_tw(v_cur[15], t + 15u * WG, z_l);
+                    } else {
+                        a0 = mul_digit_tw_q(v_cur[1],  tab[TWQ_PSI + t + 1u * WG + z_l],  true, false);
+                        a1 = mul_digit_tw_q(v_cur[9],  tab[TWQ_PSI + t + 9u * WG + z_l],  true, false);
+                        a2 = mul_digit_tw_q(v_cur[5],  tab[TWQ_PSI + t + 5u * WG + z_l],  true, false);
+                        a3 = mul_digit_tw_q(v_cur[13], tab[TWQ_PSI + t + 13u * WG + z_l], true, false);
+                        a4 = mul_digit_tw_q(v_cur[3],  tab[TWQ_PSI + t + 3u * WG + z_l],  true, false);
+                        a5 = mul_digit_tw_q(v_cur[11], tab[TWQ_PSI + t + 11u * WG + z_l], true, false);
+                        a6 = mul_digit_tw_q(v_cur[7],  tab[TWQ_PSI + t + 7u * WG + z_l],  true, false);
+                        a7 = mul_digit_tw_q(v_cur[15], tab[TWQ_PSI + t + 15u * WG + z_l], true, false);
+                    }
+                }
+                radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wjf, wjfs, w81f, w81fs, w83f, w83fs);
+                if (h == 0u) {
+                    memoryBarrierShared();
+                    barrier();
+                }
+                uint sbh = sb0 ^ (h * 8u);
+                sh[sbh ^ 0u] = a0; sh[sbh ^ 1u] = a1;
+                sh[sbh ^ 2u] = a2; sh[sbh ^ 3u] = a3;
+                sh[sbh ^ 4u] = a4; sh[sbh ^ 5u] = a5;
+                sh[sbh ^ 6u] = a6; sh[sbh ^ 7u] = a7;
+            }
+            memoryBarrierShared();
+            barrier();
+            [[dont_unroll]] for (uint s = 3u; s <= 6u; s += 3u) {
+                stage_radix8_q_body(s, false, t, true, false);
+                memoryBarrierShared();
+                barrier();
+            }
+            {
+                uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+                radix8_s9_lazy(t, false, z_l, r0, r1, r2, r3, r4, r5, r6, r7);
+                ksk_mac_slot(c_hi[0],  c_lo[0],  x_hi[0],  x_lo[0],  r0, l, t,          minus, z_l);
+                ksk_mac_slot(c_hi[2],  c_lo[2],  x_hi[2],  x_lo[2],  r1, l, t + 512u,   minus, z_l);
+                ksk_mac_slot(c_hi[4],  c_lo[4],  x_hi[4],  x_lo[4],  r2, l, t + 1024u,  minus, z_l);
+                ksk_mac_slot(c_hi[6],  c_lo[6],  x_hi[6],  x_lo[6],  r3, l, t + 1536u,  minus, z_l);
+                ksk_mac_slot(c_hi[8],  c_lo[8],  x_hi[8],  x_lo[8],  r4, l, t + 2048u,  minus, z_l);
+                ksk_mac_slot(c_hi[10], c_lo[10], x_hi[10], x_lo[10], r5, l, t + 2560u,  minus, z_l);
+                ksk_mac_slot(c_hi[12], c_lo[12], x_hi[12], x_lo[12], r6, l, t + 3072u,  minus, z_l);
+                ksk_mac_slot(c_hi[14], c_lo[14], x_hi[14], x_lo[14], r7, l, t + 3584u,  minus, z_l);
+
+                radix8_s9_lazy(t + WG, false, z_l, r0, r1, r2, r3, r4, r5, r6, r7);
+                ksk_mac_slot(c_hi[1],  c_lo[1],  x_hi[1],  x_lo[1],  r0, l, t + 256u,   minus, z_l);
+                ksk_mac_slot(c_hi[3],  c_lo[3],  x_hi[3],  x_lo[3],  r1, l, t + 768u,   minus, z_l);
+                ksk_mac_slot(c_hi[5],  c_lo[5],  x_hi[5],  x_lo[5],  r2, l, t + 1280u,  minus, z_l);
+                ksk_mac_slot(c_hi[7],  c_lo[7],  x_hi[7],  x_lo[7],  r3, l, t + 1792u,  minus, z_l);
+                ksk_mac_slot(c_hi[9],  c_lo[9],  x_hi[9],  x_lo[9],  r4, l, t + 2304u,  minus, z_l);
+                ksk_mac_slot(c_hi[11], c_lo[11], x_hi[11], x_lo[11], r5, l, t + 2816u,  minus, z_l);
+                ksk_mac_slot(c_hi[13], c_lo[13], x_hi[13], x_lo[13], r6, l, t + 3328u,  minus, z_l);
+                ksk_mac_slot(c_hi[15], c_lo[15], x_hi[15], x_lo[15], r7, l, t + 3840u,  minus, z_l);
+            }
+#endif
+        }
+
+        uint hk = uint(tab[TW_HK + k]);
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint s = t + WG * q + z_k;
+            uint r = (((2u * s + 1u) * hk) & (2u * N - 1u)) >> 1u;
+            sh_acc[r] = addq(sh_acc[r], mod_q_128(x_hi[q], x_lo[q]));
+        }
+        if (k != z_sentinel) {
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                c_lo[q] = mod_q_128(c_hi[q], c_lo[q]);
+            }
+        }
+
+        // Inverse NTT + post-scale back into unswizzled `sh` (ideal banking for next k's tau_5 read).
+#if LOGN == 11
+        {
+            uint64_t a0 = c_lo[0], a1 = c_lo[4], a2 = c_lo[2], a3 = c_lo[6];
+            uint64_t a4 = c_lo[1], a5 = c_lo[5], a6 = c_lo[3], a7 = c_lo[7];
+            radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wji, wjis, w81i, w81is, w83i, w83is);
+            memoryBarrierShared();
+            barrier();
+            sh[sb0 ^ 0u] = a0; sh[sb0 ^ 1u] = a1;
+            sh[sb0 ^ 2u] = a2; sh[sb0 ^ 3u] = a3;
+            sh[sb0 ^ 4u] = a4; sh[sb0 ^ 5u] = a5;
+            sh[sb0 ^ 6u] = a6; sh[sb0 ^ 7u] = a7;
+        }
+        memoryBarrierShared();
+        barrier();
+        [[dont_unroll]] for (uint s = 3u; s <= 6u; s += 3u) {
+            stage_radix8_q_body(s, true, t, true, false);
+            memoryBarrierShared();
+            barrier();
+        }
+        [[dont_unroll]] for (uint q_bf = 0u; q_bf < 2u; ++q_bf) {
+            uint bf = t + WG * q_bf;
+            uint64_t r0, r1, r2, r3;
+            radix4_s9_lazy(bf, true, 0u, r0, r1, r2, r3);
+            sh[bf]         = mul_tw_q(r0, TWQ_POST + 2u * bf);
+            sh[bf + 512u]  = mul_tw_q(r1, TWQ_POST + 2u * (bf + 512u));
+            sh[bf + 1024u] = mul_tw_q(r2, TWQ_POST + 2u * (bf + 1024u));
+            sh[bf + 1536u] = mul_tw_q(r3, TWQ_POST + 2u * (bf + 1536u));
+        }
+#else
+        {
+            uint64_t a0 = c_lo[0], a1 = c_lo[8], a2 = c_lo[4], a3 = c_lo[12];
+            uint64_t a4 = c_lo[2], a5 = c_lo[10], a6 = c_lo[6], a7 = c_lo[14];
+            radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wji, wjis, w81i, w81is, w83i, w83is);
+            memoryBarrierShared();
+            barrier();
+            sh[sb0 ^ 0u] = a0; sh[sb0 ^ 1u] = a1;
+            sh[sb0 ^ 2u] = a2; sh[sb0 ^ 3u] = a3;
+            sh[sb0 ^ 4u] = a4; sh[sb0 ^ 5u] = a5;
+            sh[sb0 ^ 6u] = a6; sh[sb0 ^ 7u] = a7;
+
+            a0 = c_lo[1]; a1 = c_lo[9]; a2 = c_lo[5]; a3 = c_lo[13];
+            a4 = c_lo[3]; a5 = c_lo[11]; a6 = c_lo[7]; a7 = c_lo[15];
+            radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wji, wjis, w81i, w81is, w83i, w83is);
+            uint sb1 = sb0 ^ 8u;
+            sh[sb1 ^ 0u] = a0; sh[sb1 ^ 1u] = a1;
+            sh[sb1 ^ 2u] = a2; sh[sb1 ^ 3u] = a3;
+            sh[sb1 ^ 4u] = a4; sh[sb1 ^ 5u] = a5;
+            sh[sb1 ^ 6u] = a6; sh[sb1 ^ 7u] = a7;
+        }
+        memoryBarrierShared();
+        barrier();
+        [[dont_unroll]] for (uint s = 3u; s <= 6u; s += 3u) {
+            stage_radix8_q_body(s, true, t, true, false);
+            memoryBarrierShared();
+            barrier();
+        }
+        [[dont_unroll]] for (uint q_bf = 0u; q_bf < 2u; ++q_bf) {
+            uint bf = t + WG * q_bf;
+            uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+            radix8_s9_lazy(bf, true, 0u, r0, r1, r2, r3, r4, r5, r6, r7);
+            sh[bf]         = mul_tw_q(r0, TWQ_POST + 2u * bf);
+            sh[bf + 512u]  = mul_tw_q(r1, TWQ_POST + 2u * (bf + 512u));
+            sh[bf + 1024u] = mul_tw_q(r2, TWQ_POST + 2u * (bf + 1024u));
+            sh[bf + 1536u] = mul_tw_q(r3, TWQ_POST + 2u * (bf + 1536u));
+            sh[bf + 2048u] = mul_tw_q(r4, TWQ_POST + 2u * (bf + 2048u));
+            sh[bf + 2560u] = mul_tw_q(r5, TWQ_POST + 2u * (bf + 2560u));
+            sh[bf + 3072u] = mul_tw_q(r6, TWQ_POST + 2u * (bf + 3072u));
+            sh[bf + 3584u] = mul_tw_q(r7, TWQ_POST + 2u * (bf + 3584u));
+        }
+#endif
+    }
+#else
+    // Generic path (N = 256, EPC = 1).
     for (int ki = int(m) - 2; ki >= 0; --ki) {
         uint k = uint(ki);
         memoryBarrierShared();
@@ -100,29 +558,24 @@ void main() {
         }
 
         for (uint l = 0u; l < ell; ++l) {
+            bool last_l = (l + 1u == ell);
             memoryBarrierShared();
             barrier();
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint idx = t + WG * q;
-                int64_t digit;
-                if (l + 1u < ell) {
-                    digit = int64_t(uint64_t(v_cur[q] + half_z) & dmask) - half_z;
-                    v_cur[q] = (v_cur[q] - digit) >> z_bits;
+                if (!last_l) {
+                    sh[rev(idx)] = fast_u9 ? extract_inner_tw_u9(v_cur[q], idx, half_z, dmask, z_bits, 0u)
+                                           : extract_inner_tw_u26(v_cur[q], idx, half_z, dmask, z_bits, 0u);
+                } else if (tiny_last) {
+                    sh[rev(idx)] = mul_tiny_tw(v_cur[q], idx, 0u);
                 } else {
-                    digit = v_cur[q];
+                    sh[rev(idx)] = mul_digit_tw_q(v_cur[q], tab[TWQ_PSI + idx], true, false);
                 }
-                uint64_t dq = digit >= 0l ? uint64_t(digit) : QS - uint64_t(-digit);
-                sh[rev(idx)] = mul_tw_q(dq, TWQ_POW + 2u * idx);
             }
             cyc_q(false, t);
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 uint s = t + WG * q;
-                uint sk = minus ? (N - 1u - s) : s;
-                uint64_t dv = sh[s];
-                uint64_t al = ksk_buf[l * N + sk];
-                uint64_t kv = ksk_buf[(ell + l) * N + sk];
-                u128_mac(c_hi[q], c_lo[q], dv, al);
-                u128_mac(x_hi[q], x_lo[q], dv, kv);
+                ksk_mac_slot(c_hi[q], c_lo[q], x_hi[q], x_lo[q], sh[s], l, s, minus, 0u);
             }
         }
 
@@ -145,16 +598,17 @@ void main() {
             sh[idx] = mul_tw_q(sh[idx], TWQ_POST + 2u * idx);
         }
     }
+#endif
 
     memoryBarrierShared();
     barrier();
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+    [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;
         packed_ch[(2u * bi + ch) * N + idx] = sh_acc[idx];
     }
     if ((pc.mode_flags & 2u) != 0u) {
         uint m_base = (ch * pc.num_blocks + bi) * N;
-        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+        [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint idx = t + WG * q;
             masks_out[m_base + idx] = sh[idx];
         }
