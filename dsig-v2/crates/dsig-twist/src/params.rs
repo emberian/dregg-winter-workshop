@@ -195,13 +195,108 @@ impl TwistParams {
     }
 }
 
-/// The memory before cycle 0, known to the verifier.
+/// The memory before cycle 0: public (`Zero` or `Image`), or committed via a hiding `umem` root
+/// (`Committed`, verified in `O(log K)` via a returned [`BoundaryClaim`] instead of `O(K)` cleartext).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Init {
     /// Every cell is zero.
     Zero,
     /// An explicit image of `K` words.
     Image(Vec<u64>),
+    /// A hiding commitment root to the initial memory snapshot `(M_init(u, k), B_init(u, k))`.
+    Committed(UmemRoot),
+}
+
+/// Hiding commitment root of a `umem` memory snapshot (`6 + log_k + 1` bit variables:
+/// 6 lane bits, `log_k` address bits, and 1 top blinding bit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UmemRoot {
+    /// 32-byte digest (`Everyday80` profile).
+    D32([u8; 32]),
+    /// 50-byte digest (`Standard128` / `QROM-128` profile, including `ZkBitPcs` and `ZkBaseFold`).
+    D50([u8; 50]),
+}
+
+impl UmemRoot {
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::D32(_) => 32,
+            Self::D50(_) => 50,
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::D32(b) => b.as_slice(),
+            Self::D50(b) => b.as_slice(),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + self.as_bytes().len());
+        out.push(self.tag());
+        out.extend_from_slice(self.as_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.first().copied()? {
+            32 => bytes.get(1..33).and_then(|s| s.try_into().ok()).filter(|_| bytes.len() == 33).map(Self::D32),
+            50 => bytes.get(1..51).and_then(|s| s.try_into().ok()).filter(|_| bytes.len() == 51).map(Self::D50),
+            _ => None,
+        }
+    }
+}
+
+/// Committed `(init_root, final_root)` boundary roots of a zero-knowledge `umem` Twist continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UmemBoundary {
+    pub init_root: UmemRoot,
+    pub final_root: UmemRoot,
+}
+
+impl UmemBoundary {
+    pub fn absorb(&self, t: &mut BinTranscript) {
+        t.absorb(b"twist/umem-boundary/init-tag", &[self.init_root.tag()]);
+        t.absorb(b"twist/umem-boundary/init-root", self.init_root.as_bytes());
+        t.absorb(b"twist/umem-boundary/final-tag", &[self.final_root.tag()]);
+        t.absorb(b"twist/umem-boundary/final-root", self.final_root.as_bytes());
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.init_root.to_bytes();
+        out.extend_from_slice(&self.final_root.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let init_len = match bytes.first().copied()? {
+            32 => 33,
+            50 => 51,
+            _ => return None,
+        };
+        let init_root = UmemRoot::from_bytes(bytes.get(..init_len)?)?;
+        let final_root = UmemRoot::from_bytes(bytes.get(init_len..)?)?;
+        Some(Self { init_root, final_root })
+    }
+}
+
+/// A multilinear evaluation claim `M'~(point) = value` on a committed blinded memory table
+/// (`6 + log_k + 1` variables: `[lane[0..6], r_addr[0..log_k], beta*]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundaryClaim {
+    pub point: Vec<BinExt>,
+    pub value: BinExt,
+}
+
+/// Boundary evaluation claims emitted by zero-knowledge continuation Twist:
+/// `init` is `Some` iff `Init::Committed` was used, and `final_mem` always binds `final_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemBoundaryClaims {
+    pub init: Option<BoundaryClaim>,
+    pub final_mem: BoundaryClaim,
 }
 
 impl Init {
@@ -212,10 +307,24 @@ impl Init {
         }
     }
 
+    /// Reject [`Init::Committed`] for protocols that require a cleartext initial memory image.
+    pub(crate) fn require_public(&self, params: &TwistParams) -> Result<(), TwistError> {
+        self.check(params)?;
+        if matches!(self, Init::Committed(_)) {
+            return Err(TwistError::Params("committed init requires prove_zk_continuation / verify_zk_continuation"));
+        }
+        Ok(())
+    }
+
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Init::Committed(_))
+    }
+
     pub fn cell(&self, k: usize) -> u64 {
         match self {
             Init::Zero => 0,
             Init::Image(words) => words[k],
+            Init::Committed(_) => panic!("Init::Committed has no cleartext cells; supply ZkBoundaryWitness"),
         }
     }
 
@@ -227,6 +336,7 @@ impl Init {
                 let cells: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
                 mle_eval_gf64(&cells, r_addr)
             }
+            Init::Committed(_) => panic!("Init::Committed cannot be evaluated in cleartext; use verify_zk_continuation"),
         }
     }
 
@@ -239,6 +349,10 @@ impl Init {
                     bytes.extend_from_slice(&w.to_le_bytes());
                 }
                 t.absorb(b"twist/init-image", &bytes);
+            }
+            Init::Committed(root) => {
+                t.absorb(b"twist/init-committed", &[root.tag()]);
+                t.absorb(b"twist/init-root", root.as_bytes());
             }
         }
     }

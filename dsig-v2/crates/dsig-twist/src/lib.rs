@@ -17,13 +17,27 @@ pub mod layout;
 mod params;
 mod protocol;
 mod sumcheck;
+pub mod umem;
 mod witness;
 pub mod zk;
 
-pub use params::{ColumnClaim, ColumnId, Init, LANE_VARS, MAX_DIGIT_BITS, TwistError, TwistParams};
+pub use params::{
+    BoundaryClaim, ColumnClaim, ColumnId, Init, LANE_VARS, MAX_DIGIT_BITS, TwistError, TwistParams,
+    UmemBoundary, UmemBoundaryClaims, UmemRoot,
+};
 pub use protocol::{TwistProof, claim_holds, prove, verify};
+pub use umem::{
+    UmemBaseFoldState, UmemBitPcsState, UmemError, UmemMemory, commit_umem_basefold, commit_umem_bitpcs,
+    open_umem_basefold, open_umem_bitpcs, umem_bit_vars, verify_umem_basefold, verify_umem_bitpcs,
+};
 pub use witness::{Cycle, Op, TwistWitness};
-pub use zk::{ZkTwistProof, ZkWitness, mask_degrees, prove_zk, verify_zk, zk_claim_holds};
+pub use zk::{
+    BOUNDARY_CHAIN_SPAN_RANK, BOUNDARY_SINGLE_SPAN_RANK, INC_SPAN_RANK, WA_SPAN_RANK, ZkBoundaryWitness,
+    ZkContinuationProof, ZkSpanMode, ZkTwistProof, ZkWitness, boundary_blinding_rank, boundary_claim_holds,
+    mask_degrees, prove_zk, prove_zk_continuation, prove_zk_continuation_with_mode, prove_zk_with_span_mode,
+    verify_zk, verify_zk_continuation, wa_blinding_rank, wa_joint_blinding_spans, wa_lane_blinding_rank,
+    zk_claim_holds,
+};
 
 #[cfg(test)]
 mod reference;

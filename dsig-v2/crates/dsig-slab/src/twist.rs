@@ -378,3 +378,378 @@ impl crate::zk::ZkCoVerifier for TwistZkCo {
         Ok((claims, queries.to_vec()))
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Zero-knowledge committed `umem` continuation chaining (`Init_Commit -> Final_Commit`)
+// ------------------------------------------------------------------------------------------------
+
+/// Proof emitted by [`UmemTwistZk`] on a hiding slab: the Twist continuation proof plus the
+/// verifier-checked boundary claims against `init_root` (when `Init::Committed`) and `final_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemTwistSlabProof {
+    pub twist: dsig_twist::ZkContinuationProof,
+    pub final_root: dsig_twist::UmemRoot,
+    pub init_claim: Option<dsig_twist::BoundaryClaim>,
+    pub final_claim: dsig_twist::BoundaryClaim,
+}
+
+/// Zero-knowledge `umem` Twist continuation coprocessor on [`crate::zk::ZkSlabProver`] /
+/// [`crate::zk::ZkSlabVerifier`].
+///
+/// Chains `Turn 1.final_root == Turn 2.init_root` with `O(log K)` verifier time, full
+/// zero-knowledge memory privacy, and zero in-circuit boundary hashing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemTwistZk {
+    pub inner: TwistZkCo,
+    pub final_root: dsig_twist::UmemRoot,
+    /// Prover-only blinded `(init, final)` memory witness (`None` on verifier instances).
+    pub boundary_witness: Option<dsig_twist::ZkBoundaryWitness>,
+}
+
+impl UmemTwistZk {
+    /// Prover instance binding `init` (`Zero`, `Image`, or `Init::Committed(init_root)`) to
+    /// `final_root` with blinded boundary witness `boundary_witness`.
+    pub fn for_prover(
+        layout: &Layout,
+        prefix: &str,
+        params: TwistParams,
+        init: Init,
+        final_root: dsig_twist::UmemRoot,
+        boundary_witness: dsig_twist::ZkBoundaryWitness,
+    ) -> Result<Self, TwistError> {
+        let inner = TwistZkCo::new(layout, prefix, params, init)?;
+        Ok(Self { inner, final_root, boundary_witness: Some(boundary_witness) })
+    }
+
+    /// Verifier instance binding `init` to `final_root` (requires no cleartext memory when
+    /// `Init::Committed`).
+    pub fn for_verifier(
+        layout: &Layout,
+        prefix: &str,
+        params: TwistParams,
+        init: Init,
+        final_root: dsig_twist::UmemRoot,
+    ) -> Result<Self, TwistError> {
+        let inner = TwistZkCo::new(layout, prefix, params, init)?;
+        Ok(Self { inner, final_root, boundary_witness: None })
+    }
+
+    /// The `(init_root, final_root)` boundary when `init` is `Init::Committed`.
+    pub fn boundary(&self) -> Option<dsig_twist::UmemBoundary> {
+        match self.inner.init {
+            Init::Committed(init_root) => Some(dsig_twist::UmemBoundary { init_root, final_root: self.final_root }),
+            _ => None,
+        }
+    }
+
+    pub fn fill(&self, layout: &Layout, trace: &TwistWitness, words: &mut [u64], rng: &mut XofRng) -> Result<(), TwistError> {
+        self.inner.fill(layout, trace, words, rng)
+    }
+
+    pub fn position(&self, layout: &Layout, column: ColumnId, cycle: usize, bit: usize, b: bool) -> usize {
+        self.inner.position(layout, column, cycle, bit, b)
+    }
+
+    fn bind(&self, t: &mut BinTranscript) {
+        let mut bytes = b"umem-zk".to_vec();
+        bytes.extend_from_slice(&self.inner.params.descriptor());
+        for seg in [self.inner.addr, self.inner.rv, self.inner.wv, self.inner.inc] {
+            bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.final_root.to_bytes());
+        t.absorb(LABEL, &bytes);
+    }
+}
+
+impl crate::zk::ZkCoProver for UmemTwistZk {
+    type Proof = UmemTwistSlabProof;
+    type Error = TwistError;
+
+    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
+        dsig_twist::mask_degrees(&self.inner.params).to_vec()
+    }
+
+    fn prove_zk(
+        &self,
+        table: &crate::zk::ZkBits<'_>,
+        masks: &[dsig_binfield::zk_sumcheck::Char2Mask],
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<crate::zk::ZkProved<UmemTwistSlabProof>, TwistError> {
+        let masks: &[dsig_binfield::zk_sumcheck::Char2Mask; 3] = masks.try_into().map_err(|_| TwistError::Shape)?;
+        let bw = self.boundary_witness.as_ref().ok_or(TwistError::Shape)?;
+        self.bind(t);
+        let witness = dsig_twist::ZkWitness { data: self.inner.read(table, false), blind: self.inner.read(table, true) };
+        let (twist, trace_claims, bclaims, queries) =
+            dsig_twist::prove_zk_continuation(&self.inner.params, &self.inner.init, self.final_root, &witness, bw, masks, t)?;
+        let claims = trace_claims.iter().map(|c| self.inner.lift(table.layout, c)).collect::<Result<_, _>>()?;
+        let proof = UmemTwistSlabProof {
+            twist,
+            final_root: self.final_root,
+            init_claim: bclaims.init,
+            final_claim: bclaims.final_mem,
+        };
+        Ok((proof, claims, queries.to_vec()))
+    }
+}
+
+impl crate::zk::ZkCoVerifier for UmemTwistZk {
+    type Proof = UmemTwistSlabProof;
+    type Error = TwistError;
+
+    fn mask_degrees(&self, _layout: &Layout) -> Vec<Vec<usize>> {
+        dsig_twist::mask_degrees(&self.inner.params).to_vec()
+    }
+
+    fn verify_zk(
+        &self,
+        layout: &Layout,
+        proof: &UmemTwistSlabProof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), TwistError> {
+        if proof.final_root != self.final_root {
+            return Err(TwistError::Shape);
+        }
+        self.bind(t);
+        let (trace_claims, bclaims, queries) =
+            dsig_twist::verify_zk_continuation(&self.inner.params, &self.inner.init, self.final_root, &proof.twist, t)?;
+        if proof.init_claim != bclaims.init || proof.final_claim != bclaims.final_mem {
+            return Err(TwistError::Shape);
+        }
+        let claims = trace_claims.iter().map(|c| self.inner.lift(layout, c)).collect::<Result<_, _>>()?;
+        Ok((claims, queries.to_vec()))
+    }
+}
+
+/// One zero-knowledge `ZkSlab` turn proved with [`UmemTwistZk`] between committed `boundary` roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemTurnProof {
+    pub boundary: dsig_twist::UmemBoundary,
+    pub twist: UmemTwistSlabProof,
+    pub opening: crate::zk::ZkSlabOpening,
+}
+
+/// A multi-turn zero-knowledge `umem` continuation chain (`R_0 -> R_1 -> ... -> R_S`) where every
+/// adjacent pair satisfies `turns[i].boundary.final_root == turns[i + 1].boundary.init_root`, and
+/// every boundary root `R_s` is opened at most once via hiding `ZkBaseFold` (`O(log K)` verifier).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmemChainProof {
+    pub roots: Vec<dsig_twist::UmemRoot>,
+    pub turns: Vec<UmemTurnProof>,
+    pub boundary_openings: Vec<dsig_binfield::zk_basefold::ZkBaseFoldProof>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UmemChainError {
+    Shape,
+    BoundaryLinkMismatch { turn: usize },
+    Twist(TwistError),
+    Umem(dsig_twist::UmemError),
+    Slab(String),
+}
+
+impl From<TwistError> for UmemChainError {
+    fn from(e: TwistError) -> Self {
+        Self::Twist(e)
+    }
+}
+
+impl From<dsig_twist::UmemError> for UmemChainError {
+    fn from(e: dsig_twist::UmemError) -> Self {
+        Self::Umem(e)
+    }
+}
+
+fn turn_transcript(turn_idx: usize, boundary: &dsig_twist::UmemBoundary) -> BinTranscript {
+    let mut t = BinTranscript::new(b"dsig-slab/umem-twist-turn/v1");
+    t.absorb(b"turn-idx", &(turn_idx as u64).to_le_bytes());
+    boundary.absorb(&mut t);
+    t
+}
+
+fn boundary_opening_transcript(root_idx: usize, root: dsig_twist::UmemRoot) -> BinTranscript {
+    let mut t = BinTranscript::new(b"dsig-slab/umem-boundary-open/v1");
+    t.absorb(b"root-idx", &(root_idx as u64).to_le_bytes());
+    t.absorb(b"root", &root.to_bytes());
+    t
+}
+
+/// Prove one standalone `ZkSlab` turn of a `umem` continuation between `init_state` and `final_state`.
+///
+/// Leaves both `init_state` and `final_state` unconsumed so a suspended turn can wait for an
+/// external tool call (e.g. `zkML` or `zkTLS`) and resume Turn 2 from `final_state` before
+/// discharging each boundary root in ONE hiding `open_umem_basefold` opening.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_umem_turn(
+    layout: &Layout,
+    prefix: &str,
+    params: &TwistParams,
+    turn_idx: usize,
+    trace: &TwistWitness,
+    init_state: &dsig_twist::UmemBaseFoldState,
+    final_state: &dsig_twist::UmemBaseFoldState,
+    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    mode: crate::zk::ZkPcsMode,
+    rng: &mut XofRng,
+) -> Result<UmemTurnProof, UmemChainError> {
+    let boundary = dsig_twist::UmemBoundary { init_root: init_state.root(), final_root: final_state.root() };
+    let bw = dsig_twist::ZkBoundaryWitness {
+        init_data: init_state.memory().data.clone(),
+        init_blind: init_state.memory().blind.clone(),
+        final_data: final_state.memory().data.clone(),
+        final_blind: final_state.memory().blind.clone(),
+    };
+    let co = UmemTwistZk::for_prover(
+        layout,
+        prefix,
+        params.clone(),
+        Init::Committed(boundary.init_root),
+        boundary.final_root,
+        bw,
+    )?;
+    let mut words = vec![0u64; layout.words()];
+    co.fill(layout, trace, &mut words, rng)?;
+    let shapes = vec![crate::zk::ZkCoProver::mask_degrees(&co, layout)];
+    let mut t = turn_transcript(turn_idx, &boundary);
+    let mut prover = crate::zk::ZkSlabProver::commit_with_mode(
+        layout.clone(),
+        &words,
+        &shapes,
+        &boundary.to_bytes(),
+        profile,
+        mode,
+        rng,
+        &mut t,
+    )
+    .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    let twist = prover.run(&co, rng, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    let opening = prover.open_slab(&mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    Ok(UmemTurnProof { boundary, twist, opening })
+}
+
+/// Verify one `ZkSlab` turn of a `umem` continuation against its stated [`dsig_twist::UmemBoundary`].
+///
+/// The boundary claims (`turn.twist.init_claim`, `turn.twist.final_claim`) must still be discharged
+/// against `boundary.init_root` and `boundary.final_root` (see [`verify_umem_chain`]).
+pub fn verify_umem_turn(
+    layout: &Layout,
+    prefix: &str,
+    params: &TwistParams,
+    turn_idx: usize,
+    turn: &UmemTurnProof,
+    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    mode: crate::zk::ZkPcsMode,
+) -> Result<(), UmemChainError> {
+    let co = UmemTwistZk::for_verifier(
+        layout,
+        prefix,
+        params.clone(),
+        Init::Committed(turn.boundary.init_root),
+        turn.boundary.final_root,
+    )?;
+    let shapes = vec![crate::zk::ZkCoVerifier::mask_degrees(&co, layout)];
+    let mut t = turn_transcript(turn_idx, &turn.boundary);
+    let mut verifier = crate::zk::ZkSlabVerifier::new_with_mode(
+        layout.clone(),
+        &shapes,
+        &turn.opening,
+        &turn.boundary.to_bytes(),
+        profile,
+        mode,
+        &mut t,
+    )
+    .map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    verifier.run(&co, &turn.twist, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))?;
+    verifier.finish_slab(&turn.opening, &mut t).map_err(|e| UmemChainError::Slab(format!("{e:?}")))
+}
+
+/// Prove a complete multi-turn `umem` continuation chain over `(init_mem, turn_traces, post_mems)`
+/// (`post_mems.len() == turn_traces.len() >= 1`), chaining `Turn i.final_root == Turn (i+1).init_root`
+/// with one hiding `ZkBaseFold` opening per committed memory snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_umem_chain(
+    layout: &Layout,
+    prefix: &str,
+    params: &TwistParams,
+    init_mem: Vec<u64>,
+    turn_traces: &[TwistWitness],
+    post_mems: Vec<Vec<u64>>,
+    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    mode: crate::zk::ZkPcsMode,
+    rng: &mut XofRng,
+) -> Result<UmemChainProof, UmemChainError> {
+    let n_turns = turn_traces.len();
+    if n_turns == 0 || post_mems.len() != n_turns {
+        return Err(UmemChainError::Shape);
+    }
+    let mut states = Vec::with_capacity(n_turns + 1);
+    let mut roots = Vec::with_capacity(n_turns + 1);
+    let (r0, st0) = dsig_twist::commit_umem_basefold(params.log_k, init_mem, profile, rng)?;
+    roots.push(r0);
+    states.push(st0);
+    for mem in post_mems {
+        let (r, st) = dsig_twist::commit_umem_basefold(params.log_k, mem, profile, rng)?;
+        roots.push(r);
+        states.push(st);
+    }
+    let mut turns = Vec::with_capacity(n_turns);
+    for s in 0..n_turns {
+        let turn = prove_umem_turn(layout, prefix, params, s, &turn_traces[s], &states[s], &states[s + 1], profile, mode, rng)?;
+        turns.push(turn);
+    }
+    let mut boundary_openings = Vec::with_capacity(n_turns + 1);
+    for (s, st) in states.into_iter().enumerate() {
+        let mut claims = Vec::with_capacity(2);
+        if s > 0 {
+            claims.push(turns[s - 1].twist.final_claim.clone());
+        }
+        if s < n_turns {
+            claims.push(turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
+        }
+        let mut t = boundary_opening_transcript(s, roots[s]);
+        boundary_openings.push(dsig_twist::open_umem_basefold(st, &claims, &mut t)?);
+    }
+    Ok(UmemChainProof { roots, turns, boundary_openings })
+}
+
+/// Verify a complete multi-turn `umem` continuation chain in `O(S * log K)` boundary time with
+/// zero in-circuit boundary hashing.
+pub fn verify_umem_chain(
+    layout: &Layout,
+    prefix: &str,
+    params: &TwistParams,
+    proof: &UmemChainProof,
+    profile: dsig_binfield::zk_ligero::BinZkProfile,
+    mode: crate::zk::ZkPcsMode,
+) -> Result<(), UmemChainError> {
+    let n_turns = proof.turns.len();
+    if n_turns == 0 || proof.roots.len() != n_turns + 1 || proof.boundary_openings.len() != n_turns + 1 {
+        return Err(UmemChainError::Shape);
+    }
+    for s in 0..n_turns {
+        let b = proof.turns[s].boundary;
+        if b.init_root != proof.roots[s] || b.final_root != proof.roots[s + 1] {
+            return Err(UmemChainError::BoundaryLinkMismatch { turn: s });
+        }
+        verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile, mode)?;
+    }
+    for s in 0..=n_turns {
+        let mut claims = Vec::with_capacity(2);
+        if s > 0 {
+            claims.push(proof.turns[s - 1].twist.final_claim.clone());
+        }
+        if s < n_turns {
+            claims.push(proof.turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
+        }
+        let mut t = boundary_opening_transcript(s, proof.roots[s]);
+        dsig_twist::verify_umem_basefold(
+            params.log_k,
+            proof.roots[s],
+            &claims,
+            &proof.boundary_openings[s],
+            profile,
+            &mut t,
+        )?;
+    }
+    Ok(())
+}

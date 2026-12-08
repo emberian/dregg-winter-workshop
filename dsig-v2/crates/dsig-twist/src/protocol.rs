@@ -743,8 +743,8 @@ pub(crate) fn prove_with_statement(
     mode: Mode,
 ) -> Result<(TwistProof, Vec<ColumnClaim>), TwistError> {
     params.check()?;
-    init.check(params)?;
-    stated.check(params)?;
+    init.require_public(params)?;
+    stated.require_public(params)?;
     w.check(params)?;
     let (kappa, tau, d) = (params.log_k, params.log_t, params.d());
     let big_t = 1usize << tau;
@@ -1065,7 +1065,7 @@ pub(crate) fn verify_mode(
     mode: Mode,
 ) -> Result<Vec<ColumnClaim>, TwistError> {
     params.check()?;
-    init.check(params)?;
+    init.require_public(params)?;
     if !proof.shape_ok(params) || proof.weak_init_eval.is_some() != mode.free_init {
         return Err(TwistError::Shape);
     }
