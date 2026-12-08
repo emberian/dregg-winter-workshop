@@ -1013,6 +1013,26 @@ impl StreamLayerParams {
         1 << self.delta_bits
     }
 
+    /// Range check for a record that did not come from [`Self::derive`] (wire or file): executable
+    /// parameters, non-empty shape within the `2^24` caps, `4 <= delta_bits <= 54` (so `1 << delta_bits`
+    /// cannot overflow and `Delta` stays below `q / 8`), a positive window and `noise_bound <= Delta / 2`.
+    pub fn check_ranges(&self) -> Result<(), StreamError> {
+        self.params.validate()?;
+        if !(self.params.n.is_power_of_two() && (4..=STREAM_RING_N_MAX).contains(&self.params.n))
+            || self.k == 0
+            || self.n_cols == 0
+            || self.max_rows == 0
+            || self.k > 1 << 24
+            || self.n_cols > 1 << 24
+            || !(4..=54).contains(&self.delta_bits)
+            || self.msg_abs_max < 1
+            || self.noise_bound > (1u64 << self.delta_bits) / 2
+        {
+            return Err(StreamError::Params);
+        }
+        Ok(())
+    }
+
     /// Whether `Delta = 2^delta_bits` satisfies exact Proth alignment `Q_STREAM % Delta == 1` (`r_Q == 1`),
     /// eliminating wrap-around flips in split-key local rounding (`Okada-Takagi`).
     pub fn delta_is_proth_aligned(&self) -> bool {
@@ -2455,6 +2475,34 @@ impl StreamMaskPublic {
     pub fn digest(&self, p: &StreamParams, seed: &Digest, layer: u64, w_digest: &Digest) -> Digest {
         mask_public_digest(p, seed, layer, w_digest, &self.a1, &self.a2)
     }
+
+    /// The digest a packed layer record commits to in `plp.base.mask_digest`.
+    pub fn packed_digest(&self, plp: &PackedStreamLayerParams) -> Digest {
+        packed_mask_public_digest(
+            &plp.base.params,
+            &plp.base.seed,
+            plp.base.layer,
+            plp.packed_rows,
+            plp.block_cols,
+            &plp.base.w_digest,
+            &self.a1,
+            &self.a2,
+        )
+    }
+
+    /// Exactly `blocks` ring elements on each side, each of exactly `n` canonical residues (`< Q_STREAM`).
+    /// The mask digests hash the residues as one flat stream, so the block boundaries and the residue range
+    /// are fixed only by this check.
+    pub fn is_canonical(&self, n: usize, blocks: usize) -> bool {
+        self.a1.len() == blocks
+            && self.a2.len() == blocks
+            && self.a1.iter().chain(&self.a2).all(|a| a.len() == n && a.iter().all(|&v| v < Q_STREAM))
+    }
+
+    /// Every residue of `A_1` and `A_2` is zero: decryption under such a mask returns `round(b* / Delta)`.
+    pub fn is_zero(&self) -> bool {
+        self.a1.iter().chain(&self.a2).all(|a| a.iter().all(|&v| v == 0))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2809,6 +2857,7 @@ impl StreamSession {
     /// `B_in = -s A + e + Delta x mod q` for every row of `x` (`rows x K`).
     pub fn encrypt(&self, lp: &StreamLayerParams, x: &[i8]) -> Result<(StreamQuery, StreamPending), StreamError> {
         let rows = self.rows();
+        lp.check_ranges()?;
         if lp.params != self.params || x.len() != rows * lp.k {
             return Err(StreamError::Shape);
         }
@@ -2874,12 +2923,13 @@ impl StreamSession {
         &self, pending: StreamPending, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, sketch: &DirectStreamSketch,
     ) -> Result<Vec<i64>, StreamReject> {
         let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
-        if rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
+        if lp.check_ranges().is_err() || lp.params != *p
+            || rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
             || resp.b_star.iter().any(|&v| v >= Q_STREAM) || pending.context != lp.query_context(rows)
         {
             return Err(StreamReject::Shape);
         }
-        if mask.a1.len() != blocks || mask.a2.len() != blocks
+        if !mask.is_canonical(p.n, blocks)
             || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
         {
             return Err(StreamReject::MaskPublic);
@@ -4350,12 +4400,14 @@ pub enum BundleError {
 /// A layer record with its direct sketch: all a thin client needs to verify a layer's responses, without the
 /// weights. **Private to its client or exporter**: the sketch carries probes `(u, c)` whose secrecy is the
 /// soundness of the check; each client generates its own `rho_seed` and never hands the bundle to the miner. Canonical little-endian encoding; [`Self::decode`] accepts exactly the output of [`Self::encode`].
+/// The header carries the sketch's retired flag, so a round trip cannot re-arm a sketch that failed a relation.
 pub struct SketchBundle {
     pub layer: StreamLayerParams,
     pub sketch: DirectStreamSketch,
 }
 
-const BUNDLE_MAGIC: &[u8; 8] = b"HFSKB\x01\0\0";
+/// Six magic bytes, then one flags byte (bit 0: the sketch has retired) and one zero byte.
+const BUNDLE_MAGIC: &[u8; 6] = b"HFSKB\x02";
 
 struct Reader<'a>(&'a [u8]);
 
@@ -4431,15 +4483,15 @@ fn decode_layer_record(r: &mut Reader<'_>) -> Result<StreamLayerParams, BundleEr
     let delta_bits = r.u32()?;
     let (msg, l1, l2, max_rows, noise_bound) = (r.u64()?, r.u64()?, r.u64()?, r.u64()? as usize, r.u64()?);
     let (w_digest, mask_digest) = (r.digest()?, r.digest()?);
-    if k == 0 || n_cols == 0 || max_rows == 0 || !(4..=54).contains(&delta_bits)
-        || msg < 1 || msg > i64::MAX as u64 || noise_bound >= (1u64 << delta_bits) / 2 || k > 1 << 24 || n_cols > 1 << 24
-    {
+    if msg > i64::MAX as u64 {
         return Err(BundleError::Invalid);
     }
-    Ok(StreamLayerParams {
+    let lp = StreamLayerParams {
         params, seed, layer, k, n_cols, delta_bits, msg_abs_max: msg as i64, col_l1_max: l1, col_l2sq_max: l2, max_rows,
         w_digest, mask_digest, noise_bound,
-    })
+    };
+    lp.check_ranges().map_err(|_| BundleError::Invalid)?;
+    Ok(lp)
 }
 
 impl SketchBundle {
@@ -4451,6 +4503,7 @@ impl SketchBundle {
         let (lp, sk) = (&self.layer, &self.sketch);
         let mut o = Vec::new();
         o.extend_from_slice(BUNDLE_MAGIC);
+        o.extend_from_slice(&[sk.is_retired() as u8, 0]);
         encode_layer_record(lp, &mut o);
         o.extend_from_slice(&sk.rho_seed);
         o.extend_from_slice(&(sk.c.len() as u32).to_le_bytes());
@@ -4465,9 +4518,15 @@ impl SketchBundle {
     /// [`StreamLayerParams::digest`] out of band to bind the bundle to a registered layer.
     pub fn decode(bytes: &[u8]) -> Result<Self, BundleError> {
         let mut r = Reader(bytes);
-        if r.take(8)? != BUNDLE_MAGIC {
+        let head = r.take(8)?;
+        if head[..6] != BUNDLE_MAGIC[..] || head[7] != 0 {
             return Err(BundleError::Magic);
         }
+        let retired = match head[6] {
+            0 => false,
+            1 => true,
+            _ => return Err(BundleError::Invalid),
+        };
         let lp = decode_layer_record(&mut r)?;
         let (params, layer, k, n_cols, ell, n) = (lp.params, lp.layer, lp.k, lp.n_cols, lp.params.ell, lp.params.n);
         let rho_seed = r.digest()?;
@@ -4489,7 +4548,7 @@ impl SketchBundle {
         let c: Vec<Vec<Vec<u64>>> = flat_c.chunks(ell * n).map(|t| t.chunks(n).map(|p| p.to_vec()).collect()).collect();
         let u: Vec<Vec<u64>> = flat_u.chunks(k).map(|t| t.to_vec()).collect();
         let rho: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_live(&rho_seed, &params, layer, t, n_cols)).collect();
-        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(false) };
+        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(retired) };
         Ok(Self { layer: lp, sketch })
     }
 
@@ -4883,6 +4942,26 @@ impl PackedStreamPending {
 
     pub fn active_rows(&self) -> usize {
         self.active_rows
+    }
+
+    /// Digest of this one query: the layer context, the slice geometry and every centered residue sent.
+    /// [`Self::context`] is constant per layer; this separates two queries of the same layer.
+    pub(crate) fn query_binding(&self) -> Digest {
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"dark-pouw/stream-reinspire/packed-query-binding/v1")
+            .absorb(&self.context)
+            .absorb_u64(self.layer)
+            .absorb_u64(self.packed_rows as u64)
+            .absorb_u64(self.row_offset as u64)
+            .absorb_u64(self.send_rows as u64)
+            .absorb_u64(self.active_rows as u64)
+            .absorb_u64(self.k as u64)
+            .absorb_u64(self.block_cols as u64)
+            .absorb_u64(self.b_packed.len() as u64);
+        for &v in &self.b_packed {
+            h.absorb_u64(v as u64);
+        }
+        h.digest()
     }
 }
 
@@ -6491,8 +6570,7 @@ impl StreamSession {
         {
             return Err(StreamReject::Shape);
         }
-        if mask.a1.len() != plp.out_blocks
-            || mask.a2.len() != plp.out_blocks
+        if !mask.is_canonical(p.n, plp.out_blocks)
             || packed_mask_public_digest(
                 p,
                 &plp.base.seed,
@@ -6612,9 +6690,7 @@ impl StreamSession {
         {
             return Err(StreamError::Shape);
         }
-        if mask.a1.len() != plp.out_blocks
-            || mask.a2.len() != plp.out_blocks
-            || mask.a1.iter().chain(&mask.a2).any(|a| a.len() != p.n)
+        if !mask.is_canonical(p.n, plp.out_blocks)
             || packed_mask_public_digest(
                 p,
                 &plp.base.seed,
@@ -6992,6 +7068,93 @@ mod tests {
         if let Ok(b) = SketchBundle::decode(&flipped) {
             assert!(!b.sketch.verify_row(lp, &b_in[..lp.k], &resp.b_star[..lp.n_cols], &s.session.upload()[0]) || b.encode() != bytes);
         }
+    }
+
+    /// R1-F4: a sketch that failed a relation stays retired through `SketchBundle::{encode, decode}`.
+    #[test]
+    fn bundle_round_trip_keeps_a_retired_sketch_retired() {
+        let mut rng = SplitMix64::new(0xF4);
+        let s = setup(16, 40, 37, 1, 3, &mut rng);
+        let lp = &s.server.public;
+        let bundle = SketchBundle::new(*lp, DirectStreamSketch::build(lp, &s.w, &SeedSource::FixedForBenchmark(b"retired-bundle")).unwrap());
+        let live = SketchBundle::decode(&bundle.encode()).unwrap();
+        assert!(!live.sketch.is_retired());
+
+        let x = activations(lp, 1, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, _r, _mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        let ksk = &s.session.upload()[0];
+        let mut bad = resp.b_star.clone();
+        bad[5] = addq(bad[5], 1);
+        assert!(!bundle.sketch.verify_row(lp, pending.centered(), &bad, ksk));
+        assert!(bundle.sketch.is_retired());
+
+        let bytes = bundle.encode();
+        let back = SketchBundle::decode(&bytes).unwrap();
+        assert!(back.sketch.is_retired(), "a reload must not forget the failed relation");
+        assert!(!back.sketch.verify_row(lp, pending.centered(), &resp.b_star, ksk), "a retired sketch accepts nothing");
+        assert_eq!(back.encode(), bytes, "canonical");
+        let mut flags = bytes.clone();
+        flags[6] = 2;
+        assert_eq!(SketchBundle::decode(&flags).err(), Some(BundleError::Invalid));
+        let mut pad = bytes;
+        pad[7] = 1;
+        assert_eq!(SketchBundle::decode(&pad).err(), Some(BundleError::Magic));
+    }
+
+    /// R1-F3: a mask regrouped into wrong ring lengths hashes to the registered digest, and a mask with a
+    /// residue `>= q` can be given a matching digest by whoever supplies the layer record. Both are refused as
+    /// `MaskPublic` with no secret read and no NTT length panic; an out-of-range `delta_bits` never reaches a shift.
+    #[test]
+    fn mask_ring_lengths_residues_and_delta_bits_are_range_checked() {
+        let mut rng = SplitMix64::new(0xF3);
+
+        // 1. Same residue stream, wrong block boundaries.
+        let s = setup(16, 40, 37, 1, 3, &mut rng);
+        let lp = &s.server.public;
+        let x = activations(lp, 1, &mut rng);
+        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let (resp, _r, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        let regrouped = StreamMaskPublic {
+            a1: mask.a1.iter().zip(&mask.a2).map(|(x, y)| x.iter().chain(y).copied().collect()).collect(),
+            a2: vec![Vec::new(); mask.a2.len()],
+        };
+        assert_eq!(regrouped.digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest), lp.mask_digest, "the digest alone cannot see the regrouping");
+        assert_eq!(s.session.verify_and_decrypt(pending, lp, &resp, &regrouped, &s.sketch).err(), Some(StreamReject::MaskPublic));
+        assert_eq!(s.session.sk_reads(), 0);
+
+        // 2. A non-canonical residue under a layer record whose digest was computed over it.
+        let s = setup(16, 40, 37, 1, 3, &mut rng);
+        let honest = s.server.public;
+        let x = activations(&honest, 1, &mut rng);
+        let probe = StreamSession::new(&honest.params, &CRS, 1, &SeedSource::FixedForBenchmark(b"mask-probe")).unwrap();
+        let (probe_query, _probe_pending) = probe.encrypt(&honest, &x).unwrap();
+        let (_probe_resp, _probe_record, mask) = s.server.respond(&s.w, &probe_query, probe.upload()).unwrap();
+        let mut wide = mask.clone();
+        wide.a1[0][0] += Q_STREAM;
+        let mut lp = honest;
+        lp.mask_digest = wide.digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest);
+        let (query, pending) = s.session.encrypt(&lp, &x).unwrap();
+        let (resp, _r, _m) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        assert_eq!(s.session.verify_and_decrypt(pending, &lp, &resp, &wide, &s.sketch).err(), Some(StreamReject::MaskPublic));
+        assert_eq!(s.session.sk_reads(), 0);
+
+        // 3. `delta_bits` outside `4..=54`: refused at encryption and at verification.
+        let s = setup(16, 40, 37, 1, 3, &mut rng);
+        let honest = s.server.public;
+        let x = activations(&honest, 1, &mut rng);
+        for bits in [0u32, 3, 55, 58, 64, 200] {
+            let mut lp = honest;
+            lp.delta_bits = bits;
+            assert_eq!(lp.check_ranges(), Err(StreamError::Params), "delta_bits {bits}");
+            assert_eq!(s.session.encrypt(&lp, &x).err(), Some(StreamError::Params), "delta_bits {bits}");
+        }
+        let (query, pending) = s.session.encrypt(&honest, &x).unwrap();
+        let (resp, _r, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        let mut lp = honest;
+        lp.delta_bits = 58;
+        assert_eq!(s.session.verify_and_decrypt(pending, &lp, &resp, &mask, &s.sketch).err(), Some(StreamReject::Shape));
+        assert_eq!(s.session.sk_reads(), 0);
     }
 
     #[test]

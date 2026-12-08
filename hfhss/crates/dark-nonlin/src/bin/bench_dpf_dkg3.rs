@@ -14,7 +14,7 @@ impl Chan3 for Sink {
         black_box(msg);
     }
     fn recv(&mut self, _from: usize) -> Vec<u8> {
-        unreachable!("the helper never receives")
+        unreachable!("without the sacrifice the helper never receives")
     }
 }
 use dark_nonlin::turboshake::turboshake256;
@@ -66,7 +66,7 @@ fn main() {
         }
         let eval_full_us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
         let t = Instant::now();
-        run_helper(&mut Sink, sh, 0, n, &seed(b"bench/AH"), &seed(b"bench/BH"));
+        run_helper(&mut Sink, sh, 0, n, &seed(b"bench/AH"), &seed(b"bench/BH"), false);
         let helper_us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         // Dealer-free: three roles on three threads.
         let t = Instant::now();

@@ -208,6 +208,9 @@ pub struct Party {
     pub dealer_free: bool,
     /// Preprocessed spline calls, consumed in schedule order.
     pre_spline: std::collections::VecDeque<dealerfree::PreSpline>,
+    /// `dpf_dkg3` runs this custodian has taken part in. Every run takes the next index as the high half of its gate
+    /// base, so no two runs of a session share a gate index (and with it commodity, trees, masks and challenges).
+    dkg_slots: u64,
     /// PCG state for dealer-free product correlations (built on first use).
     pcg: Option<pcgcorr::Pcg>,
     /// Wall-clock spent in dealer-free correlation generation (ms).
@@ -318,6 +321,7 @@ impl Party {
             tamper_onehot: false,
             dealer_free: false,
             pre_spline: std::collections::VecDeque::new(),
+            dkg_slots: 0,
             pcg: None,
             dkg_ms: 0.0,
             tamper: None,

@@ -104,14 +104,19 @@ pub struct RssWeight {
 }
 
 impl RssWeight {
-    /// Parse [`RssDeal::message`]. Errors on a malformed message (wrong length or tag).
-    pub fn from_message(msg: &[u8]) -> Result<Self, String> {
+    /// Parse [`RssDeal::message`] for the `n x k` matrix the caller expects. Errors on a malformed message (wrong
+    /// shape, length or tag). The header is compared with `(n, k)` before anything is sized by it: a seed component
+    /// is 33 bytes whatever shape the header claims, and expanding it allocates `n k` elements.
+    pub fn from_message(msg: &[u8], n: usize, k: usize) -> Result<Self, String> {
         if msg.len() < 16 {
             return Err("rss weight message: short header".into());
         }
         let hdr = dec_words(&msg[..16])?;
-        let (n, k) = (hdr[0] as usize, hdr[1] as usize);
+        if (hdr[0], hdr[1]) != (n as u64, k as u64) {
+            return Err(format!("rss weight message: header says {} x {}, expected {n} x {k}", hdr[0], hdr[1]));
+        }
         let len = n.checked_mul(k).ok_or("rss weight message: n k overflows")?;
+        let explicit_bytes = len.checked_mul(8).ok_or("rss weight message: 8 n k overflows")?;
         let mut off = 16;
         let mut comp = || -> Result<Vec<u64>, String> {
             let tag = *msg.get(off).ok_or("rss weight message: missing component")?;
@@ -123,8 +128,8 @@ impl RssWeight {
                     Ok(expand_share(&seed, len))
                 }
                 1 => {
-                    let body = msg.get(off..off + 8 * len).ok_or("rss weight message: short explicit share")?;
-                    off += 8 * len;
+                    let body = off.checked_add(explicit_bytes).and_then(|end| msg.get(off..end)).ok_or("rss weight message: short explicit share")?;
+                    off += explicit_bytes;
                     let v = dec_u64(body)?;
                     if v.iter().any(|&x| x >= P61) {
                         return Err("rss weight message: share element not reduced".into());
@@ -459,7 +464,7 @@ mod tests {
         let (n, k) = (7, 33);
         let w: Vec<u64> = Stream::new(&seeded(9), "test/w", 0).fps(n * k);
         let deal = RssDeal::new(&w, n, k, [seeded(1), seeded(2)]);
-        let parts: Vec<RssWeight> = (0..3).map(|p| RssWeight::from_message(&deal.message(p)).unwrap()).collect();
+        let parts: Vec<RssWeight> = (0..3).map(|p| RssWeight::from_message(&deal.message(p), n, k).unwrap()).collect();
         for p in 0..3 {
             // W_{p+1} held by p (as S_p - W_p) equals W_{p+1} held by p + 1.
             assert_eq!(vsub(&parts[p].s, &parts[p].w), parts[(p + 1) % 3].w, "custodians {p} and {} disagree on W_{}", p + 1, (p + 1) % 3);
@@ -472,14 +477,31 @@ mod tests {
         let (n, k) = (2, 3);
         let deal = RssDeal::new(&vec![5u64; n * k], n, k, [seeded(1), seeded(2)]);
         let mut m = deal.message(1);
-        assert!(RssWeight::from_message(&m).is_ok());
+        assert!(RssWeight::from_message(&m, n, k).is_ok());
         m.push(0);
-        assert!(RssWeight::from_message(&m).is_err());
+        assert!(RssWeight::from_message(&m, n, k).is_err());
         // Custodian 1's second component is the explicit W_2: replace its first element by p61.
         let mut m = deal.message(1);
         let off = 16 + 1 + 32 + 1;
         m[off..off + 8].copy_from_slice(&P61.to_le_bytes());
-        assert!(RssWeight::from_message(&m).is_err());
+        assert!(RssWeight::from_message(&m, n, k).is_err());
+    }
+
+    /// M1-G. A 49-byte message whose header claims `2^36 x 16` with a seed component used to reach
+    /// `expand_share(seed, 2^40)` (an 8 TiB reservation) before any caller compared the shape; a header length of
+    /// `2^61` wrapped `8 * len`. Both are refused on the header, as is any shape other than the expected one.
+    #[test]
+    fn weight_message_with_a_foreign_header_shape_is_refused_before_expansion() {
+        let (n, k) = (2, 3);
+        let deal = RssDeal::new(&vec![5u64; n * k], n, k, [seeded(1), seeded(2)]);
+        for (hn, hk) in [(1u64 << 36, 16u64), (1 << 61, 1), (1 << 32, 1 << 32), (3, 2), (2, 4)] {
+            let mut m = deal.message(0);
+            m[..8].copy_from_slice(&hn.to_le_bytes());
+            m[8..16].copy_from_slice(&hk.to_le_bytes());
+            let err = RssWeight::from_message(&m, n, k).err().expect("foreign shape accepted");
+            assert!(err.contains("expected 2 x 3"), "{err}");
+        }
+        assert!(RssWeight::from_message(&deal.message(0), n, k).is_ok());
     }
 
     #[test]
