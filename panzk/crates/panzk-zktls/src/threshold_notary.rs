@@ -34,24 +34,46 @@
 //! 3. A member releases its share only for a transcript it signed itself and only once `t`
 //!    distinct pinned members have signed that same transcript ([`ThresholdNotary::release_share`]).
 //!    The release is signed, and must open the member's commitment.
-//! 4. The client reconstructs the handshake secret from any `t` good shares
+//! 4. The client reconstructs the handshake secret from the good shares
 //!    ([`reconstruct_handshake_secret`]); a share that fails its commitment, or lies off the
 //!    polynomial the others agree on with `SHTS`, is named. It then proves both records under the
 //!    key schedule ([`crate::session::prove_session_exchange`]).
 //!
-//! The statement. Let fewer than `t` members be corrupt. A verifier that accepts `t` signatures
-//! of distinct pinned members over a transcript holds at least one honest member's signature. That
-//! member signed only records it relayed, and released its share only after the quorum, so when it
-//! relayed the response no coalition of the client and the corrupt members held `t` shares: the
-//! server was the only party holding the key the record opens under. With the record proof
-//! ([`crate::session`]) the response's plaintext is the server's, up to a forged `ML-DSA-44`
-//! signature, a digest collision, a second preimage of `HMAC-SHA256` or an unsound proof. The
-//! formal model is `PanZk.Bushel.ZkTlsProvenance.Threshold`.
+//! A session is one exchange. Once any share is out, whoever gathers `t` of them holds the
+//! handshake secret and so `server_application_traffic_secret_0` for the rest of the connection,
+//! and can seal "server" records under it. So a transcript is only ever about the first request
+//! record and the first response record (`request_seq == response_seq == 0`): [`sign_exchange`]
+//! refuses anything else and so does [`SessionExchangeTranscript::check`], which every verifier
+//! runs. And a member signs nothing for a session once a share of it is out, its own
+//! ([`ThresholdNotary::release_share`]) or another member's it has seen published
+//! ([`ThresholdNotary::observe_release`]).
+//!
+//! The statement, for one single-exchange session. Let fewer than `t` members be corrupt, and let
+//! each honest member's view of the server be unmediated: the records it relays are the ones on
+//! its own connection to the server, not a copy an adversary can rewrite. A verifier that accepts
+//! `t` signatures of distinct pinned members over a transcript holds at least one honest member's
+//! signature. That member signed only the first records it relayed, and before any share of the
+//! session was out, so when it relayed the response no coalition of the client and the corrupt
+//! members held `t` shares: the server was the only party holding the key the record opens under.
+//! With the record proof ([`crate::session`]) the response's plaintext is the server's, up to a
+//! forged `ML-DSA-44` signature, a digest collision, a second preimage of `HMAC-SHA256` or an
+//! unsound proof. The formal model is `PanZk.Bushel.ZkTlsProvenance.Threshold`; its `deferred`
+//! hypothesis is what the single-exchange rule, the release rule and the topology discharge.
+//!
+//! Why each is needed. Without the sequence rule, a quorum over exchange 0 that used one honest
+//! signer hands the client the server key, and a second honest member that had not yet signed
+//! would sign a forged record at `response_seq >= 1`. Without the release rule or the topology,
+//! the same forged record can be replayed at `response_seq == 0` to an honest member whose view
+//! of the server the adversary controls. A corrupt member can publish its own opening early to
+//! stop honest members from signing; that costs liveness, not the statement.
 //!
 //! Limits. The distributed handshake itself (the shared `ECDHE` and the derivation of the client
 //! keys and `SHTS` from the shared handshake secret) is not implemented here; [`deal_handshake_secret`]
 //! is its trusted-dealer stand-in, and with it the dealer knows the secret. Shamir sharing hides
-//! the secret from `t - 1` shares unconditionally; the commitments hide it computationally.
+//! the secret from `t - 1` shares unconditionally; the commitments hide it computationally. The
+//! unmediated topology is a deployment requirement on how members reach the server.
+//!
+//! [`sign_exchange`]: ThresholdNotary::sign_exchange
 
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
 use dsig_field::keccak::digest50_framed as digest50;
@@ -72,9 +94,10 @@ pub const THRESHOLD_SESSION_DOMAIN: &[u8] = b"PZKTLS/THSESSION/v1";
 pub const THRESHOLD_SHARE_DOMAIN: &[u8] = b"PZKTLS/THSHARE/v1";
 /// Largest committee: the Shamir points are the nonzero elements `1..=n` of `GF(2^8)`.
 pub const MAX_COMMITTEE_SIZE: usize = 255;
-/// How many `t`-subsets of committed shares [`reconstruct_handshake_secret`] tries before it
-/// gives up on finding the polynomial through a lying share.
-pub const MAX_RECONSTRUCTION_SUBSETS: usize = 1 << 16;
+/// Beyond the Reed-Solomon decoding radius, [`reconstruct_handshake_secret`] searches every
+/// `t`-subset of the committed shares against `SHTS`, but only when there are at most this many
+/// subsets; the search is decided before it starts, so it is complete when it runs.
+pub const MAX_EXHAUSTIVE_RECONSTRUCTION_SUBSETS: usize = 1 << 12;
 
 fn provenance<T>(why: impl Into<String>) -> Result<T, ZkTlsError> {
     Err(ZkTlsError::Provenance(why.into()))
@@ -137,6 +160,139 @@ fn interpolate_at(points: &[(u8, [u8; 32])], x: u8) -> [u8; 32] {
         }
     }
     out
+}
+
+// Polynomials over GF(2^8): coefficients from the constant term up, with no trailing zero (the
+// zero polynomial is empty). Addition and subtraction are both XOR.
+
+fn poly_trim(mut p: Vec<u8>) -> Vec<u8> {
+    while p.last() == Some(&0) {
+        p.pop();
+    }
+    p
+}
+
+fn poly_add(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; a.len().max(b.len())];
+    for (o, &c) in out.iter_mut().zip(a) {
+        *o ^= c;
+    }
+    for (o, &c) in out.iter_mut().zip(b) {
+        *o ^= c;
+    }
+    poly_trim(out)
+}
+
+fn poly_mul(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] ^= gf_mul(x, y);
+        }
+    }
+    poly_trim(out)
+}
+
+/// `(quotient, remainder)` of `a` by a nonzero `b`.
+fn poly_divmod(a: &[u8], b: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    debug_assert!(!b.is_empty());
+    let mut remainder = a.to_vec();
+    if remainder.len() < b.len() {
+        return (Vec::new(), remainder);
+    }
+    let lead_inv = gf_inv(b[b.len() - 1]);
+    let mut quotient = vec![0u8; remainder.len() - b.len() + 1];
+    for shift in (0..quotient.len()).rev() {
+        let c = gf_mul(remainder[shift + b.len() - 1], lead_inv);
+        quotient[shift] = c;
+        if c != 0 {
+            for (k, &bk) in b.iter().enumerate() {
+                remainder[shift + k] ^= gf_mul(c, bk);
+            }
+        }
+    }
+    (poly_trim(quotient), poly_trim(remainder))
+}
+
+fn poly_eval(p: &[u8], x: u8) -> u8 {
+    p.iter().rev().fold(0u8, |acc, &c| gf_mul(acc, x) ^ c)
+}
+
+/// Reed-Solomon decoding of `points` (distinct, nonzero `x`), byte by byte, by Gao's algorithm:
+/// for each byte position, the polynomial of degree below `t` that disagrees with at most
+/// `(m - t) / 2` of the `m` points, if there is one. Returns its coefficients per byte position.
+///
+/// The work is `O(m^2)` field operations per byte, whatever the order or the values of the points.
+fn rs_decode(points: &[(u8, [u8; 32])], t: usize) -> Option<Vec<Vec<u8>>> {
+    let m = points.len();
+    if t == 0 || m < t {
+        return None;
+    }
+    let radius = (m - t) / 2;
+    // g0 = prod (X - x_i).
+    let mut g0 = vec![1u8];
+    for &(x, _) in points {
+        g0 = poly_mul(&g0, &[x, 1]);
+    }
+    // The Lagrange basis l_i = (g0 / (X - x_i)) / prod_{j != i} (x_i - x_j), shared by every byte.
+    let basis: Vec<Vec<u8>> = points
+        .iter()
+        .map(|&(xi, _)| {
+            let (quotient, _) = poly_divmod(&g0, &[xi, 1]);
+            let scale = gf_inv(poly_eval(&quotient, xi));
+            poly_trim(quotient.iter().map(|&c| gf_mul(c, scale)).collect())
+        })
+        .collect();
+    let mut decoded = Vec::with_capacity(32);
+    for byte in 0..32 {
+        // g1: the interpolant through all m points at this byte.
+        let mut g1 = vec![0u8; m];
+        for (l, &(_, y)) in basis.iter().zip(points) {
+            for (g, &c) in g1.iter_mut().zip(l) {
+                *g ^= gf_mul(c, y[byte]);
+            }
+        }
+        let g1 = poly_trim(g1);
+        // Partial extended Euclid on (g0, g1), stopping at the first remainder of degree below
+        // (m + t) / 2; its Bezout coefficient v is the error locator.
+        let (mut r0, mut r1) = (g0.clone(), g1);
+        let (mut v0, mut v1) = (Vec::new(), vec![1u8]);
+        while !r1.is_empty() && 2 * (r1.len() - 1) >= m + t {
+            let (q, rem) = poly_divmod(&r0, &r1);
+            let v2 = poly_add(&v0, &poly_mul(&q, &v1));
+            r0 = std::mem::replace(&mut r1, rem);
+            v0 = std::mem::replace(&mut v1, v2);
+        }
+        let (f, rem) = poly_divmod(&r1, &v1);
+        if !rem.is_empty() || f.len() > t {
+            return None;
+        }
+        let disagreements = points.iter().filter(|&&(x, y)| poly_eval(&f, x) != y[byte]).count();
+        if disagreements > radius {
+            return None;
+        }
+        decoded.push(f);
+    }
+    Some(decoded)
+}
+
+/// `C(m, t)`, saturating at `usize::MAX`.
+fn binomial(m: usize, t: usize) -> usize {
+    if t > m {
+        return 0;
+    }
+    let t = t.min(m - t);
+    let mut out: u128 = 1;
+    for i in 0..t {
+        out = out * (m - i) as u128 / (i + 1) as u128;
+        if out > usize::MAX as u128 {
+            return usize::MAX;
+        }
+    }
+    out as usize
 }
 
 /// Split `secret` into `n` shares at the points `1..=n`, any `t` of which determine it.
@@ -302,6 +458,15 @@ impl ExchangeWire {
     }
 }
 
+fn check_first_records(request_seq: u64, response_seq: u64) -> Result<(), ZkTlsError> {
+    if request_seq != 0 || response_seq != 0 {
+        return provenance(format!(
+            "a threshold session is one exchange: records ({request_seq}, {response_seq}) are not the first ones (0, 0)"
+        ));
+    }
+    Ok(())
+}
+
 /// Everything a committee member signs about one exchange of one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionExchangeTranscript {
@@ -363,8 +528,16 @@ impl SessionExchangeTranscript {
         }
     }
 
-    /// Whether this transcript is about `committee` and exactly the records of `wire`.
+    /// Whether this transcript is about the first records of the session: a session is one
+    /// exchange, because after its shares are out the client holds the server's key.
+    pub fn check_single_exchange(&self) -> Result<(), ZkTlsError> {
+        check_first_records(self.request_seq, self.response_seq)
+    }
+
+    /// Whether this transcript is about `committee` and exactly the records of `wire`, the first
+    /// request and response records of the session.
     pub fn check(&self, committee: &NotaryCommittee, wire: &ExchangeWire) -> Result<(), ZkTlsError> {
+        self.check_single_exchange()?;
         if self.threshold != committee.threshold()
             || self.committee_size != committee.size()
             || self.committee_digest != committee.digest()
@@ -418,6 +591,7 @@ impl ThresholdSessionAttestation {
 
     /// The signature half of [`Self::verify`].
     fn verify_quorum(&self, committee: &NotaryCommittee) -> Result<Digest50, ZkTlsError> {
+        self.transcript.check_single_exchange()?;
         if self.signatures.len() < committee.threshold() {
             return provenance(format!(
                 "{} signatures are fewer than the committee's threshold {}",
@@ -458,18 +632,60 @@ pub struct NotaryObservation {
     pub wire: ExchangeWire,
 }
 
-/// A committee member: its key, its share, and the one transcript it has signed.
+/// A committee member for one session: its key, its share, the one transcript it has signed,
+/// and whether a share of the session is out.
 pub struct ThresholdNotary {
     member: usize,
     public_key: Vec<u8>,
     share: NotaryShare,
     signed: Option<SessionExchangeTranscript>,
+    /// Set once this member released its share or saw another member's opening: from then on
+    /// the server's key may be known to the client, and the member signs nothing.
+    shares_out: bool,
 }
 
 impl ThresholdNotary {
     /// Member `share.member` with `ML-DSA-44` key `public_key`.
     pub fn new(public_key: Vec<u8>, share: NotaryShare) -> Self {
-        Self { member: share.member, public_key, share, signed: None }
+        Self { member: share.member, public_key, share, signed: None, shares_out: false }
+    }
+
+    /// Whether a share of this session is out (released here, or observed), after which this
+    /// member signs nothing for it.
+    pub fn shares_out(&self) -> bool {
+        self.shares_out
+    }
+
+    /// Record a share release published for this session. The release counts if it opens its
+    /// member's commitment in `share_commitments`, the dealing this member's own share is in: an
+    /// opening is the share itself, so whatever signatures it carries, the share is out. From then
+    /// on this member signs nothing for the session.
+    pub fn observe_release(
+        &mut self,
+        committee: &NotaryCommittee,
+        share_commitments: &[Digest50],
+        release: &ShareRelease,
+    ) -> Result<(), ZkTlsError> {
+        self.check_dealing(committee, share_commitments)?;
+        let member = release.share.member;
+        if share_commitments.get(member)
+            != Some(&share_commitment(member, &release.share.share, &release.share.blinding))
+        {
+            return provenance("the release does not open a commitment of this session's dealing");
+        }
+        self.shares_out = true;
+        Ok(())
+    }
+
+    /// The commitments are this committee's dealing and hold this member's own share at its place.
+    fn check_dealing(&self, committee: &NotaryCommittee, share_commitments: &[Digest50]) -> Result<(), ZkTlsError> {
+        if share_commitments.len() != committee.size()
+            || share_commitments.get(self.member)
+                != Some(&share_commitment(self.member, &self.share.share, &self.share.blinding))
+        {
+            return provenance("the dealt commitments do not hold this member's share");
+        }
+        Ok(())
     }
 
     pub fn member(&self) -> usize {
@@ -486,9 +702,12 @@ impl ThresholdNotary {
     /// `self.member`, the dealt commitments hold its own share's at its place, the server flight
     /// opens under `shts` and `verify_certificate` accepts its chain and `CertificateVerify` for
     /// the server name, and `timestamp_unix_s` is within `max_skew_s` of its own clock `now_unix_s`.
-    /// The records signed are the ones in `observation`, digested by the member itself.
+    /// The records signed are the ones in `observation`, digested by the member itself, and they
+    /// must be the session's first records (`request_seq == response_seq == 0`).
     ///
-    /// A member signs one transcript per session: a second, different one is refused.
+    /// A member signs one transcript per session: a second, different one is refused, and once a
+    /// share of the session is out ([`Self::release_share`], [`Self::observe_release`]) every
+    /// transcript is refused, the one it signed included.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_exchange(
         &mut self,
@@ -502,12 +721,12 @@ impl ThresholdNotary {
         verify_certificate: impl FnOnce(&ServerCertificateEvidence) -> bool,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Vec<u8>>,
     ) -> Result<NotarySignature, ZkTlsError> {
-        committee.check_member(self.member, &self.public_key)?;
-        if share_commitments.len() != committee.size()
-            || share_commitments[self.member] != share_commitment(self.member, &self.share.share, &self.share.blinding)
-        {
-            return provenance("the dealt commitments do not hold this member's share");
+        if self.shares_out {
+            return provenance("a share of this session is out: its server key may be known, so nothing more is signed");
         }
+        committee.check_member(self.member, &self.public_key)?;
+        self.check_dealing(committee, share_commitments)?;
+        check_first_records(observation.wire.request_seq, observation.wire.response_seq)?;
         if timestamp_unix_s.abs_diff(now_unix_s) > max_skew_s {
             return provenance("the proposed timestamp is outside this member's clock skew");
         }
@@ -546,9 +765,10 @@ impl ThresholdNotary {
 
     /// Release this member's share, signed, once `attestation` carries `t` valid signatures of
     /// distinct pinned members over the very transcript this member signed. Before that, or for
-    /// any other transcript, nothing is released.
+    /// any other transcript, nothing is released. After a release the member signs nothing more
+    /// for the session.
     pub fn release_share(
-        &self,
+        &mut self,
         committee: &NotaryCommittee,
         attestation: &ThresholdSessionAttestation,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Vec<u8>>,
@@ -564,6 +784,7 @@ impl ThresholdNotary {
         let Some(signature) = sign(&message, THRESHOLD_SHARE_DOMAIN) else {
             return provenance("the member's signer refused the release");
         };
+        self.shares_out = true;
         Ok(ShareRelease { share: self.share.clone(), public_key: self.public_key.clone(), signature })
     }
 }
@@ -620,14 +841,23 @@ fn next_subset(subset: &mut [usize], m: usize) -> bool {
 /// Reconstruct the handshake secret behind `transcript` from member releases.
 ///
 /// A release counts if its member is pinned, it is signed for this transcript, and it opens the
-/// member's commitment in the transcript. Among those, the first `t` that interpolate to a secret
-/// deriving the transcript's `SHTS` fix the polynomial; any other counted share off it is faulty.
-/// Fewer than `t` good shares is an error naming the faulty members.
+/// member's commitment in the transcript; every other release is faulty. That check is one per
+/// release. Under the trusted dealer it already leaves only good shares; a dealing can still hold
+/// committed shares off the polynomial (a distributed dealing with a corrupt contributor), so the
+/// counted shares, in member order, are then Reed-Solomon decoded (Gao's algorithm): with `m`
+/// counted shares of which at most `(m - t) / 2` lie, the polynomial is found in `O(m^2)` work
+/// per byte whatever the order of `releases`. Its secret must derive the transcript's `SHTS`, and
+/// every counted share off it is faulty.
+///
+/// Beyond that radius the only witness left is `SHTS`, and every `t`-subset is tried against it
+/// when there are at most [`MAX_EXHAUSTIVE_RECONSTRUCTION_SUBSETS`] of them. Otherwise, or with
+/// fewer than `t` good shares, the result is an error naming the faulty members found.
 pub fn reconstruct_handshake_secret(
     committee: &NotaryCommittee,
     transcript: &SessionExchangeTranscript,
     releases: &[ShareRelease],
 ) -> Result<Reconstruction, ZkTlsError> {
+    transcript.check_single_exchange()?;
     if transcript.committee_digest != committee.digest() || transcript.share_commitments.len() != committee.size() {
         return provenance("the transcript is not about the pinned committee");
     }
@@ -658,23 +888,41 @@ pub fn reconstruct_handshake_secret(
         }
     }
     let t = committee.threshold();
-    let point = |member: usize| (member + 1) as u8;
-    if committed.len() >= t {
-        let mut subset: Vec<usize> = (0..t).collect();
-        for _ in 0..MAX_RECONSTRUCTION_SUBSETS {
-            let points: Vec<(u8, [u8; 32])> = subset.iter().map(|&i| (point(committed[i].0), committed[i].1)).collect();
-            let secret = interpolate_at(&points, 0);
-            if server_handshake_traffic_secret(&secret, &transcript.hello_hash) == transcript.server_handshake_traffic_secret {
-                for &(member, share) in &committed {
-                    if interpolate_at(&points, point(member)) != share {
+    let derives_shts = |secret: &[u8; 32]| {
+        server_handshake_traffic_secret(secret, &transcript.hello_hash) == transcript.server_handshake_traffic_secret
+    };
+    committed.sort_unstable_by_key(|&(member, _)| member);
+    let points: Vec<(u8, [u8; 32])> = committed.iter().map(|&(member, share)| ((member + 1) as u8, share)).collect();
+    if points.len() >= t {
+        if let Some(decoded) = rs_decode(&points, t) {
+            let secret: [u8; 32] = core::array::from_fn(|byte| decoded[byte].first().copied().unwrap_or(0));
+            if derives_shts(&secret) {
+                for (&(member, _), &(x, y)) in committed.iter().zip(&points) {
+                    if decoded.iter().zip(y).any(|(f, yb)| poly_eval(f, x) != yb) {
                         faulty.push(member);
                     }
                 }
                 faulty.sort_unstable();
                 return Ok(Reconstruction { handshake_secret: secret, faulty_members: faulty });
             }
-            if !next_subset(&mut subset, committed.len()) {
-                break;
+        }
+        if binomial(points.len(), t) <= MAX_EXHAUSTIVE_RECONSTRUCTION_SUBSETS {
+            let mut subset: Vec<usize> = (0..t).collect();
+            loop {
+                let chosen: Vec<(u8, [u8; 32])> = subset.iter().map(|&i| points[i]).collect();
+                let secret = interpolate_at(&chosen, 0);
+                if derives_shts(&secret) {
+                    for (&(member, _), &(x, y)) in committed.iter().zip(&points) {
+                        if interpolate_at(&chosen, x) != y {
+                            faulty.push(member);
+                        }
+                    }
+                    faulty.sort_unstable();
+                    return Ok(Reconstruction { handshake_secret: secret, faulty_members: faulty });
+                }
+                if !next_subset(&mut subset, points.len()) {
+                    break;
+                }
             }
         }
     }
@@ -787,13 +1035,7 @@ pub(crate) mod tests {
 
     pub(crate) struct Member {
         pub(crate) notary: ThresholdNotary,
-        signing_key: MlDsaSigningKey,
-    }
-
-    impl Member {
-        pub(crate) fn sign(&self) -> impl Fn(&[u8], &[u8]) -> Option<Vec<u8>> + '_ {
-            |message, context| ml_dsa_sign_deterministic(&self.signing_key, message, context)
-        }
+        pub(crate) signing_key: MlDsaSigningKey,
     }
 
     /// A `(t, n)` committee over a session's handshake secret, with each member's share.
@@ -843,8 +1085,11 @@ pub(crate) mod tests {
             ThresholdSessionAttestation::assemble(transcript, signatures)
         }
 
-        pub(crate) fn release(&self, i: usize, attestation: &ThresholdSessionAttestation) -> Result<ShareRelease, ZkTlsError> {
-            self.members[i].notary.release_share(&self.committee, attestation, self.members[i].sign())
+        pub(crate) fn release(&mut self, i: usize, attestation: &ThresholdSessionAttestation) -> Result<ShareRelease, ZkTlsError> {
+            let Committee { committee, members, .. } = self;
+            let member = &mut members[i];
+            let signer = |m: &[u8], c: &[u8]| ml_dsa_sign_deterministic(&member.signing_key, m, c);
+            member.notary.release_share(committee, attestation, signer)
         }
     }
 
@@ -1032,5 +1277,136 @@ pub(crate) mod tests {
         let reconstruction = reconstruct_handshake_secret(&c.committee, &attestation.transcript, &releases).unwrap();
         assert_eq!(reconstruction.handshake_secret, s.handshake_secret);
         assert_eq!(reconstruction.faulty_members, vec![2]);
+    }
+
+    /// A member that has seen another member's opening published signs nothing for the session;
+    /// a "release" that opens no commitment of its dealing changes nothing.
+    #[test]
+    fn threshold_a_member_that_saw_a_release_signs_nothing_for_the_session() {
+        let s = Session::new([0x42; 32], REQUEST, RESPONSE);
+        let mut c = committee(3, 5, &s.handshake_secret);
+        let quorum = c.attest(&s, &[0, 1, 2]);
+        let release = c.release(0, &quorum).unwrap();
+        assert!(c.members[0].notary.shares_out());
+        let mut bogus = release.clone();
+        bogus.share.blinding[0] ^= 1;
+        let Committee { committee, members, commitments } = &mut c;
+        assert!(members[4].notary.observe_release(committee, commitments, &bogus).is_err());
+        assert!(!members[4].notary.shares_out());
+        // Another dealing's commitments do not hold member 4's share.
+        let mut foreign = commitments.clone();
+        foreign[4] = [0u8; 50];
+        assert!(members[4].notary.observe_release(committee, &foreign, &release).is_err());
+        members[4].notary.observe_release(committee, commitments, &release).unwrap();
+        assert!(members[4].notary.shares_out());
+        assert!(c.sign(4, &s, &s.observation()).is_err());
+        // Member 3 saw nothing and still signs the first exchange.
+        assert!(c.sign(3, &s, &s.observation()).is_ok());
+    }
+
+    /// A `(t, n)` dealing over `secret` with the committed shares of `liars` moved off the
+    /// polynomial (as a corrupt contributor to a distributed dealing could), a quorum of honest
+    /// `signers`, and every member's release, signed for that quorum's transcript, in `order`.
+    fn releases_with_committed_liars(
+        t: usize,
+        n: usize,
+        liars: &[usize],
+        signers: &[usize],
+        order: impl Fn(usize) -> usize,
+    ) -> (Session, Committee, ThresholdSessionAttestation, Vec<ShareRelease>) {
+        let s = Session::new([0x42; 32], REQUEST, RESPONSE);
+        let mut c = committee(t, n, &s.handshake_secret);
+        for &liar in liars {
+            let mut bad = c.members[liar].notary.share.clone();
+            bad.share[liar % 32] ^= 0x5A;
+            bad.share[(liar * 7 + 3) % 32] ^= 0x01;
+            c.commitments[liar] = share_commitment(liar, &bad.share, &bad.blinding);
+            c.members[liar].notary.share = bad;
+        }
+        let attestation = c.attest(&s, signers);
+        let digest = attestation.transcript.digest();
+        let releases = (0..n)
+            .map(|k| {
+                let i = order(k);
+                let share = c.members[i].notary.share.clone();
+                ShareRelease {
+                    signature: ml_dsa_sign_deterministic(
+                        &c.members[i].signing_key,
+                        &share_release_message(&digest, &share),
+                        THRESHOLD_SHARE_DOMAIN,
+                    )
+                    .unwrap(),
+                    public_key: c.members[i].notary.public_key.clone(),
+                    share,
+                }
+            })
+            .collect();
+        (s, c, attestation, releases)
+    }
+
+    /// `(4, 76)` with one committed liar released first: `C(75, 3) = 67,525` subsets through the
+    /// liar precede the first good one in release order, more than any fixed subset budget of
+    /// `2^16`. Decoding does not depend on the order.
+    #[test]
+    fn threshold_reconstruction_decodes_past_a_committed_liar_released_first() {
+        let (t, n) = (4, 76);
+        assert!(binomial(n - 1, t - 1) > 1 << 16);
+        let (s, c, attestation, releases) = releases_with_committed_liars(t, n, &[0], &[72, 73, 74, 75], |k| k);
+        let reconstruction = reconstruct_handshake_secret(&c.committee, &attestation.transcript, &releases).unwrap();
+        assert_eq!(reconstruction.handshake_secret, s.handshake_secret);
+        assert_eq!(reconstruction.faulty_members, vec![0]);
+    }
+
+    #[test]
+    fn threshold_reconstruction_decodes_up_to_the_radius_in_any_release_order() {
+        let (t, n) = (4, 76);
+        // (76 - 4) / 2 = 36 committed liars, the decoding radius, released in reverse order.
+        let liars: Vec<usize> = (0..36).map(|k| (k * 2 + 1) % n).collect();
+        let mut sorted = liars.clone();
+        sorted.sort_unstable();
+        let (s, c, attestation, releases) = releases_with_committed_liars(t, n, &liars, &[0, 2, 4, 6], |k| n - 1 - k);
+        let reconstruction = reconstruct_handshake_secret(&c.committee, &attestation.transcript, &releases).unwrap();
+        assert_eq!(reconstruction.handshake_secret, s.handshake_secret);
+        assert_eq!(reconstruction.faulty_members, sorted);
+        // Several liars mixed with a release that fails its signature: both kinds are named.
+        let few = [3, 9, 40, 41, 70];
+        let (s, c, attestation, mut releases) = releases_with_committed_liars(t, n, &few, &[0, 1, 2, 4], |k| (k * 5) % n);
+        let unsigned = releases.iter().position(|r| r.share.member == 10).unwrap();
+        releases[unsigned].signature[0] ^= 1;
+        let reconstruction = reconstruct_handshake_secret(&c.committee, &attestation.transcript, &releases).unwrap();
+        assert_eq!(reconstruction.handshake_secret, s.handshake_secret);
+        assert_eq!(reconstruction.faulty_members, vec![3, 9, 10, 40, 41, 70]);
+    }
+
+    #[test]
+    fn threshold_rs_decode_is_exact_within_the_radius() {
+        let secret = [0x3C; 32];
+        for (t, n) in [(1, 3), (2, 7), (4, 12), (5, 5)] {
+            let shares = shamir_split(&secret, t, n, &mut XofRng::from_seed([n as u8; 32]));
+            let mut points: Vec<(u8, [u8; 32])> = shares.iter().enumerate().map(|(i, s)| ((i + 1) as u8, *s)).collect();
+            let radius = (n - t) / 2;
+            for e in 0..=radius {
+                let decoded = rs_decode(&points, t).unwrap();
+                let got: [u8; 32] = core::array::from_fn(|b| decoded[b].first().copied().unwrap_or(0));
+                assert_eq!(got, secret, "({t}, {n}) with {e} errors");
+                if e < radius {
+                    points[e * 2].1[e] ^= 0xFF;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn threshold_sign_refuses_records_other_than_the_first() {
+        let s = Session::new([0x42; 32], REQUEST, RESPONSE);
+        let mut c = committee(2, 3, &s.handshake_secret);
+        for (request_seq, response_seq) in [(0, 1), (1, 0), (1, 1), (7, 9)] {
+            let mut observation = s.observation();
+            observation.wire.request_seq = request_seq;
+            observation.wire.response_seq = response_seq;
+            let err = c.sign(0, &s, &observation).unwrap_err();
+            assert!(matches!(err, ZkTlsError::Provenance(ref why) if why.contains("one exchange")), "{err:?}");
+        }
+        assert!(c.sign(0, &s, &s.observation()).is_ok());
     }
 }
