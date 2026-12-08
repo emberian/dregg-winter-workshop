@@ -659,9 +659,57 @@ pub struct CkksChannelCt {
     pub s_can_bound: f64,
 }
 
+/// The public bookkeeping of a [`CkksChannelCt`] without its residues. CPU and device evaluators derive every
+/// output's bookkeeping from the same `CkksEngine::*_meta` functions, so a device result is compared against the CPU
+/// one field by field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CtMeta {
+    pub k: usize,
+    pub level: usize,
+    pub seq_len: usize,
+    pub scale: f64,
+    pub slot_msg_bound: f64,
+    pub slot_err_bound: f64,
+    pub err_bound: f64,
+    pub s_can_bound: f64,
+}
+
+impl CtMeta {
+    pub fn total_coeff_bound(&self, phi_inv_inf: f64) -> f64 {
+        self.scale.abs() * phi_inv_inf * self.slot_msg_bound + self.err_bound
+    }
+}
+
 impl CkksChannelCt {
     pub fn level(&self) -> usize {
         self.ct.b.len()
+    }
+
+    pub fn meta(&self) -> CtMeta {
+        CtMeta {
+            k: self.ct.k,
+            level: self.level(),
+            seq_len: self.seq_len,
+            scale: self.scale,
+            slot_msg_bound: self.slot_msg_bound,
+            slot_err_bound: self.slot_err_bound,
+            err_bound: self.err_bound,
+            s_can_bound: self.s_can_bound,
+        }
+    }
+
+    /// Residues `ct` with bookkeeping `m` (`m.k`, `m.level` must describe `ct`).
+    pub fn with_meta(ct: RVecCt, m: CtMeta) -> Self {
+        assert!(ct.k == m.k && ct.b.len() == m.level && ct.a.len() == m.level, "residues do not match their bookkeeping");
+        Self {
+            ct,
+            seq_len: m.seq_len,
+            scale: m.scale,
+            slot_msg_bound: m.slot_msg_bound,
+            slot_err_bound: m.slot_err_bound,
+            err_bound: m.err_bound,
+            s_can_bound: m.s_can_bound,
+        }
     }
 
     /// Worst-case centered integer coefficient bound `scale * ||Phi^{-1}||_inf * slot_msg_bound + err_bound`.
@@ -843,8 +891,16 @@ impl<'r> CkksEngine<'r> {
     /// Verifies that the ciphertext's worst-case centered integer magnitude stays strictly below `Q_lvl / 2`,
     /// returning the remaining worst-case headroom in bits (`log2(Q_lvl / 2) - log2(total_coeff_bound)`).
     pub fn check_modulus_budget(&self, x: &CkksChannelCt) -> Result<f64, String> {
-        let lvl = x.level();
-        if lvl == 0 || lvl > self.ring.l || x.ct.a.len() != lvl {
+        if x.ct.a.len() != x.level() {
+            return Err(format!("invalid ciphertext level {} for ring with l = {}", x.level(), self.ring.l));
+        }
+        self.check_meta_budget(&x.meta())
+    }
+
+    /// [`Self::check_modulus_budget`] on bookkeeping alone.
+    pub fn check_meta_budget(&self, x: &CtMeta) -> Result<f64, String> {
+        let lvl = x.level;
+        if lvl == 0 || lvl > self.ring.l {
             return Err(format!("invalid ciphertext level {lvl} for ring with l = {}", self.ring.l));
         }
         if !x.scale.is_finite()
@@ -1203,27 +1259,35 @@ impl<'r> CkksEngine<'r> {
         let lvl = x.level();
         assert!(k_drop >= 1 && lvl > k_drop, "cannot drop {k_drop} limbs from level {lvl}");
         let drop_idx: Vec<usize> = (lvl - k_drop..lvl).collect();
-        let q_div: f64 = drop_idx.iter().map(|&j| self.ring.pr[j].p as f64).product();
         let sh = Shape::RVec(x.ct.k);
         let b = self.ring.mod_down(x.ct.b.clone(), sh, 1, &drop_idx);
         let a = self.ring.mod_down(x.ct.a.clone(), sh, 1, &drop_idx);
+        let out = CkksChannelCt::with_meta(RVecCt { k: x.ct.k, b, a, seed_a: None }, self.rescale_meta(&x.meta(), k_drop));
+        self.check_modulus_budget(&out).expect("rescale_limbs output overflowed Q / 2");
+        out
+    }
+
+    /// Bookkeeping of [`Self::rescale_limbs`].
+    pub fn rescale_meta(&self, x: &CtMeta, k_drop: usize) -> CtMeta {
+        let lvl = x.level;
+        assert!(k_drop >= 1 && lvl > k_drop, "cannot drop {k_drop} limbs from level {lvl}");
+        let q_div: f64 = (lvl - k_drop..lvl).map(|j| self.ring.pr[j].p as f64).product();
         // Fast centered basis-conversion rounding error for `k_drop` dropped primes: `(1 + k_drop) / 2` for `k_drop > 1`, `0.5` for `k_drop == 1`.
         let c_round = if k_drop == 1 { 0.5 } else { 0.5 * (1.0 + k_drop as f64) };
         let round_coeff_err = c_round * (1.0 + self.ring.mul_factor());
         let round_slot_err = c_round * (self.ring.n as f64) * self.phi_inf * (1.0 + x.s_can_bound);
         let slot_err = x.slot_err_bound / q_div + round_slot_err;
         let coeff_err = (x.err_bound / q_div + round_coeff_err).min(self.phi_inv_inf * slot_err);
-        let out = CkksChannelCt {
-            ct: RVecCt { k: x.ct.k, b, a, seed_a: None },
+        CtMeta {
+            k: x.k,
+            level: lvl - k_drop,
             seq_len: x.seq_len,
             scale: x.scale / q_div,
             slot_msg_bound: x.slot_msg_bound,
             slot_err_bound: slot_err,
             err_bound: coeff_err,
             s_can_bound: x.s_can_bound,
-        };
-        self.check_modulus_budget(&out).expect("rescale_limbs output overflowed Q / 2");
-        out
+        }
     }
 
     /// Rescales a [`CkksChannelCt`] by dividing out its top active 30-bit prime `q_{lvl-1}` via a single
@@ -1344,7 +1408,6 @@ impl<'r> CkksEngine<'r> {
     pub fn add_bias_plain(&self, x: &CkksChannelCt, bias: &[f64]) -> CkksChannelCt {
         assert_eq!(bias.len(), x.ct.k);
         let (k, rl, lvl, sc) = (x.ct.k, self.ring.rlen(), x.level(), self.enc.slot_count());
-        let max_b = bias.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
         let pt_eval: Vec<Vec<Vec<u64>>> = par_map(k, |c| {
             let slots = vec![bias[c]; sc];
             let coef = self.enc.encode(&slots, x.scale);
@@ -1360,18 +1423,29 @@ impl<'r> CkksEngine<'r> {
                 }
             });
         }
+        let out = CkksChannelCt::with_meta(RVecCt { k, b, a: x.ct.a.clone(), seed_a: x.ct.seed_a }, self.bias_meta(&x.meta(), bias));
+        self.check_modulus_budget(&out).expect("add_bias_plain overflowed Q_lvl / 2");
+        out
+    }
+
+    /// Bookkeeping of [`Self::add_bias_plain`].
+    pub fn bias_meta(&self, x: &CtMeta, bias: &[f64]) -> CtMeta {
+        let max_b = bias.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
         let slot_round = 0.5 * (self.ring.n as f64) * self.phi_inf;
-        let out = CkksChannelCt {
-            ct: RVecCt { k, b, a: x.ct.a.clone(), seed_a: x.ct.seed_a },
-            seq_len: x.seq_len,
-            scale: x.scale,
+        CtMeta {
             slot_msg_bound: x.slot_msg_bound + max_b,
             slot_err_bound: x.slot_err_bound + slot_round,
             err_bound: x.err_bound + 0.5,
-            s_can_bound: x.s_can_bound,
-        };
-        self.check_modulus_budget(&out).expect("add_bias_plain overflowed Q_lvl / 2");
-        out
+            ..*x
+        }
+    }
+
+    /// The evaluation-domain plaintext [`Self::add_bias_plain`] adds to one channel with bias `value` at `scale`,
+    /// over primes `0..lvl`.
+    pub fn bias_plain_eval(&self, value: f64, scale: f64, lvl: usize) -> Vec<Vec<u64>> {
+        let slots = vec![value; self.enc.slot_count()];
+        let coef = self.enc.encode(&slots, scale);
+        self.eval_plain(&coef, &(0..lvl).collect::<Vec<_>>())
     }
 
     /// Zero-level causal Galois token shift `X -> X^{5^{-tau}}` across all `18` packed sequences
@@ -1605,6 +1679,13 @@ impl<'r> CkksEngine<'r> {
                 }
             });
         }
+        let raw = CkksChannelCt::with_meta(RVecCt { k, b: d0, a: d1, seed_a: None }, self.bilinear_raw_meta(&u.meta(), &v.meta(), keys));
+        self.rescale_limbs(&raw, k_drop)
+    }
+
+    /// Bookkeeping of the relinearized tensor of [`Self::bilinear_gate_limbs`] before its rescale.
+    pub fn bilinear_raw_meta(&self, u: &CtMeta, v: &CtMeta, keys: &CkksServerKeys) -> CtMeta {
+        let lvl = u.level.min(v.level);
         let s_can = u.s_can_bound.max(v.s_can_bound);
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
         let ks_slot_err = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, s_can, lvl);
@@ -1617,16 +1698,16 @@ impl<'r> CkksEngine<'r> {
         let coeff_direct = c_fac * ((u.scale * u.slot_msg_bound) * v.err_bound + (v.scale * v.slot_msg_bound) * u.err_bound)
             + self.ring.mul_factor() * u.err_bound * v.err_bound
             + ks_coeff_err;
-        let raw = CkksChannelCt {
-            ct: RVecCt { k, b: d0, a: d1, seed_a: None },
+        CtMeta {
+            k: u.k,
+            level: lvl,
             seq_len: u.seq_len.min(v.seq_len),
             scale: u.scale * v.scale,
             slot_msg_bound: u.slot_msg_bound * v.slot_msg_bound,
             slot_err_bound: raw_slot_err,
             err_bound: coeff_direct.min(self.phi_inv_inf * raw_slot_err),
             s_can_bound: s_can,
-        };
-        self.rescale_limbs(&raw, k_drop)
+        }
     }
 
     /// Elementwise token-wise bilinear gate `u (x) v` (`(X W_1) ⊙ (X W_2)`) across all `k` channels and
@@ -1695,6 +1776,14 @@ impl<'r> CkksEngine<'r> {
                 d1[j][i] = if s1 >= pr.p { s1 - pr.p } else { s1 };
             }
         }
+        let raw = CkksChannelCt::with_meta(RVecCt { k: 1, b: d0, a: d1, seed_a: None }, self.inner_product_raw_meta(&u.meta(), &v.meta(), keys));
+        self.rescale_limbs(&raw, k_drop)
+    }
+
+    /// Bookkeeping of the relinearized `1`-channel sum of [`Self::inner_product_hoisted_limbs`] before its rescale.
+    pub fn inner_product_raw_meta(&self, u: &CtMeta, v: &CtMeta, keys: &CkksServerKeys) -> CtMeta {
+        let lvl = u.level.min(v.level);
+        let k = u.k;
         let s_can = u.s_can_bound.max(v.s_can_bound);
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
         let ks_slot_err = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, s_can, lvl);
@@ -1708,16 +1797,16 @@ impl<'r> CkksEngine<'r> {
         let coeff_direct = kf * c_fac * ((u.scale * u.slot_msg_bound) * v.err_bound + (v.scale * v.slot_msg_bound) * u.err_bound)
             + kf * self.ring.mul_factor() * u.err_bound * v.err_bound
             + ks_coeff_err;
-        let raw = CkksChannelCt {
-            ct: RVecCt { k: 1, b: d0, a: d1, seed_a: None },
+        CtMeta {
+            k: 1,
+            level: lvl,
             seq_len: u.seq_len.min(v.seq_len),
             scale: u.scale * v.scale,
             slot_msg_bound: kf * u.slot_msg_bound * v.slot_msg_bound,
             slot_err_bound: raw_slot_err,
             err_bound: coeff_direct.min(self.phi_inv_inf * raw_slot_err),
             s_can_bound: s_can,
-        };
-        self.rescale_limbs(&raw, k_drop)
+        }
     }
 
     /// Encrypted `ct x ct` matrix product `Y = X * W_enc` (`X`: `k` channels, `W_enc`: `k * n_out`
@@ -1828,22 +1917,11 @@ impl<'r> CkksEngine<'r> {
     /// Fallible residual addition `x + y`: rejects mismatched channel counts, mismatched fixed-point scales
     /// (`|x.scale - y.scale| > 2%` of `max`), or target-level `Q_min / 2` overflow!
     pub fn try_add_channels(&self, x: &CkksChannelCt, y: &CkksChannelCt) -> Result<CkksChannelCt, String> {
-        if x.ct.k != y.ct.k {
-            return Err(format!("add_channels channel mismatch: {} vs {}", x.ct.k, y.ct.k));
+        if x.ct.a.len() != x.level() || y.ct.a.len() != y.level() {
+            return Err("add_channels: malformed operand".into());
         }
-        self.check_modulus_budget(x)?;
-        self.check_modulus_budget(y)?;
-        let max_scale = x.scale.max(y.scale);
-        let scale_diff = (x.scale - y.scale).abs();
-        if scale_diff > 0.02 * max_scale {
-            return Err(format!(
-                "add_channels scale mismatch: x.scale = {:.4e} vs y.scale = {:.4e} (diff {:.2}%)",
-                x.scale,
-                y.scale,
-                100.0 * scale_diff / max_scale
-            ));
-        }
-        let lvl = x.level().min(y.level());
+        let m = self.add_meta(&x.meta(), &y.meta())?;
+        let lvl = m.level;
         let rl = self.ring.rlen();
         let pairs: Vec<(Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
             let pr = &self.ring.pr[j];
@@ -1858,12 +1936,33 @@ impl<'r> CkksEngine<'r> {
             (bj, aj)
         });
         let (b, a): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        Ok(CkksChannelCt::with_meta(RVecCt { k: x.ct.k, b, a, seed_a: None }, m))
+    }
+
+    /// Bookkeeping and admission checks of [`Self::try_add_channels`] (the output is at the lower level).
+    pub fn add_meta(&self, x: &CtMeta, y: &CtMeta) -> Result<CtMeta, String> {
+        if x.k != y.k {
+            return Err(format!("add_channels channel mismatch: {} vs {}", x.k, y.k));
+        }
+        self.check_meta_budget(x)?;
+        self.check_meta_budget(y)?;
+        let max_scale = x.scale.max(y.scale);
+        let scale_diff = (x.scale - y.scale).abs();
+        if scale_diff > 0.02 * max_scale {
+            return Err(format!(
+                "add_channels scale mismatch: x.scale = {:.4e} vs y.scale = {:.4e} (diff {:.2}%)",
+                x.scale,
+                y.scale,
+                100.0 * scale_diff / max_scale
+            ));
+        }
         let avg_scale = 0.5 * (x.scale + y.scale);
         let drift_slot = 0.5 * scale_diff * (x.slot_msg_bound + y.slot_msg_bound);
         let drift_err = self.phi_inv_inf * drift_slot;
         let slot_err = x.slot_err_bound + y.slot_err_bound + drift_slot;
-        let out = CkksChannelCt {
-            ct: RVecCt { k: x.ct.k, b, a, seed_a: None },
+        let out = CtMeta {
+            k: x.k,
+            level: x.level.min(y.level),
             seq_len: x.seq_len.min(y.seq_len),
             scale: avg_scale,
             slot_msg_bound: x.slot_msg_bound + y.slot_msg_bound,
@@ -1871,8 +1970,26 @@ impl<'r> CkksEngine<'r> {
             err_bound: (x.err_bound + y.err_bound + drift_err).min(self.phi_inv_inf * slot_err),
             s_can_bound: x.s_can_bound.max(y.s_can_bound),
         };
-        self.check_modulus_budget(&out)?;
+        self.check_meta_budget(&out)?;
         Ok(out)
+    }
+
+    /// Bookkeeping of [`Self::drop_level_to`].
+    pub fn drop_meta(&self, x: &CtMeta, target_lvl: usize) -> Result<CtMeta, String> {
+        if target_lvl == 0 || target_lvl > x.level {
+            return Err(format!("drop_level_to {target_lvl} from level {}", x.level));
+        }
+        let out = CtMeta { level: target_lvl, ..*x };
+        self.check_meta_budget(&out)?;
+        Ok(out)
+    }
+
+    pub fn phi_inf(&self) -> f64 {
+        self.phi_inf
+    }
+
+    pub fn phi_inv_inf(&self) -> f64 {
+        self.phi_inv_inf
     }
 
     /// Residual addition `x + y` (aligning levels by dropping top limbs when scales match closely).
