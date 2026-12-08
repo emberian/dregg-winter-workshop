@@ -37,6 +37,8 @@ use alloc::vec::Vec;
 #[cfg(not(target_os = "solana"))]
 use dsig_field::keccak::keccak256;
 
+use crate::tab_escrow::PoolTabTerms;
+
 /// Two-input 64-byte BLAKE3 compression (`BLAKE3(left || right)`), matching Solana
 /// `sol_blake3::hashv(&[left, right])` and `panzk-passkey`'s in-circuit BLAKE3 gadget.
 pub type Blake3PairFn = fn(&[u8; 32], &[u8; 32]) -> [u8; 32];
@@ -104,7 +106,7 @@ pub const VERIFIED_OPEN_DOMAIN: &[u8; 25] = b"DRGPOOL2/VERIFIED_OPEN/v1";
 pub const POOL_OPEN_CLAIM_BYTES: usize = 32 + 1 + 32 + 32 + 32 + 32 + 32 + 8;
 /// Signed message length (`226 B`).
 pub const VERIFIED_OPEN_MESSAGE_BYTES: usize = VERIFIED_OPEN_DOMAIN.len() + POOL_OPEN_CLAIM_BYTES;
-/// Offset of the signed message inside the `OPEN_ANON_POOL_CHANNEL` instruction data (after the
+/// Offset of the signed message inside the `OPEN_ANON_POOL_TAB` instruction data (after the
 /// opcode), where the attestation's offsets point.
 pub const VERIFIED_OPEN_MESSAGE_OFFSET: u16 = 1;
 /// Bytes of one `Ed25519SignatureOffsets` entry.
@@ -277,7 +279,7 @@ const fn bytes32_to_cv(key: &[u8; 32]) -> [u32; 8] {
 }
 
 /// Compile-time precomputed keyed-BLAKE3 chaining value for `POOL_SPEND_NONCE_DOMAIN`,
-/// halving runtime BLAKE3 compression cost on SBF during `OPEN_ANON_POOL_CHANNEL`.
+/// halving runtime BLAKE3 compression cost on SBF during `OPEN_ANON_POOL_TAB`.
 const POOL_SPEND_NONCE_CV: [u32; 8] = bytes32_to_cv(&blake3_compress_single_block(
     &BLAKE3_IV,
     POOL_SPEND_NONCE_DOMAIN,
@@ -416,8 +418,10 @@ pub enum AnonPoolError {
     AttestationVendorCap,
 }
 
-/// Public claim checked when opening an unlinkable channel from `DRGPOOL2` via a verified
-/// `DRGDEL02` anonymous-pool proof and `qsag` `SPEND_ATOMIC_1TX` pool funding.
+/// Public claim checked when opening an unlinkable payment channel (a `DRGTAB01` `PayWord`
+/// escrow) from `DRGPOOL2` via a verified `DRGDEL02` anonymous-pool proof and `qsag`
+/// `SPEND_ATOMIC_1TX` pool funding. `channel_pda` is the escrow address; the delegation proof
+/// binds it as an opaque 32-byte identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolOpenClaim {
     pub pool_id: [u8; 32],
@@ -1349,7 +1353,7 @@ pub const POOL_VAULT_STATE_LEN: usize =
 /// (`DRGPVLT3`, `1,128 B`, `#![no_std]`).
 ///
 /// Tracks `liability_lamports` across every `DEPOSIT_ANON_POOL_LEAF` (`+denomination`) and
-/// `OPEN_ANON_POOL_CHANNEL` (`-denomination`) so neither a malformed `qsag` co-execution nor a
+/// `OPEN_ANON_POOL_TAB` (`-denomination`) so neither a malformed `qsag` co-execution nor a
 /// rent-draining debit can violate pool SOL conservation, and pins the pool's
 /// [`PoolQuorumPolicy`] and its roster of up to [`POOL_ATTESTERS_MAX`] [`PoolAttester`]s, any `k`
 /// vendor-diverse of which vouch with `VERIFIED_OPEN` signatures that an open's `panzk-passkey`
@@ -1749,7 +1753,7 @@ impl PoolNullifierRecord {
 }
 
 // ---------------------------------------------------------------------------
-// On-Chain Instruction Payloads (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`, `OPEN_ANON_POOL_CHANNEL`)
+// On-Chain Instruction Payloads (`INIT_ANON_POOL`, `DEPOSIT_ANON_POOL_LEAF`, `OPEN_ANON_POOL_TAB`)
 // ---------------------------------------------------------------------------
 
 /// Instruction payload for `INIT_ANON_POOL` (opcode `17`, `112 + 33 * n` B body): the pool
@@ -1939,71 +1943,33 @@ impl DepositAnonPoolLeafArgs {
     }
 }
 
-/// Instruction payload for `OPEN_ANON_POOL_CHANNEL` (opcode `19`, `322 B` body). The body starts
-/// with the attested message `VERIFIED_OPEN_DOMAIN || claim.to_bytes()`, so the attestation's
-/// precompile reads it in place at [`VERIFIED_OPEN_MESSAGE_OFFSET`].
+/// Instruction payload for `OPEN_ANON_POOL_TAB` (opcode `19`, `350 B` body): the pool's open claim,
+/// the compact `DRGTAB01` escrow terms, and the refund recipient. The body starts with the
+/// attested message `VERIFIED_OPEN_DOMAIN || claim.to_bytes()`, so the attestation's precompile
+/// reads it in place at [`VERIFIED_OPEN_MESSAGE_OFFSET`].
+///
+/// The claim's `channel_pda` is the escrow address `[SEED_PQ_TAB, refund_owner, nonce]` with
+/// `nonce` the [`crate::tab_escrow::pool_tab_nonce`] of the expanded terms
+/// ([`PoolTabTerms::expand`]): the claim therefore binds every escrow term and the serving worker
+/// although no payer key signs the transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenAnonPoolChannelArgs {
-    pub pool_id: [u8; 32],
-    pub depth: u8,
-    pub pool_root: [u8; 32],
-    pub ticket_nonce: [u8; 32],
-    pub nullifier: [u8; 32],
-    pub chan_nym: [u8; 32],
-    pub channel_pda: [u8; 32],
-    pub amount: u64,
-    pub channel_nonce: [u8; 32],
-    pub pk_chan: [u8; 32],
+pub struct OpenAnonPoolTabArgs {
+    pub claim: PoolOpenClaim,
+    pub terms: PoolTabTerms,
+    /// Committed escrow payer: receives the unclaimed deposit and rent at expiry.
     pub refund_owner: [u8; 32],
 }
 
-impl OpenAnonPoolChannelArgs {
-    pub const BODY_LEN: usize = VERIFIED_OPEN_MESSAGE_BYTES + 32 * 3;
-
-    #[inline]
-    pub const fn to_open_claim(&self) -> PoolOpenClaim {
-        PoolOpenClaim {
-            pool_id: self.pool_id,
-            depth: self.depth,
-            pool_root: self.pool_root,
-            ticket_nonce: self.ticket_nonce,
-            nullifier: self.nullifier,
-            chan_nym: self.chan_nym,
-            channel_pda: self.channel_pda,
-            amount: self.amount,
-        }
-    }
-
-    #[inline]
-    pub const fn from_claim_and_channel(
-        claim: &PoolOpenClaim,
-        channel_nonce: [u8; 32],
-        pk_chan: [u8; 32],
-        refund_owner: [u8; 32],
-    ) -> Self {
-        Self {
-            pool_id: claim.pool_id,
-            depth: claim.depth,
-            pool_root: claim.pool_root,
-            ticket_nonce: claim.ticket_nonce,
-            nullifier: claim.nullifier,
-            chan_nym: claim.chan_nym,
-            channel_pda: claim.channel_pda,
-            amount: claim.amount,
-            channel_nonce,
-            pk_chan,
-            refund_owner,
-        }
-    }
+impl OpenAnonPoolTabArgs {
+    pub const BODY_LEN: usize = VERIFIED_OPEN_MESSAGE_BYTES + PoolTabTerms::LEN + 32;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
-        out[0] = crate::protocol::ix::OPEN_ANON_POOL_CHANNEL;
+        out[0] = crate::protocol::ix::OPEN_ANON_POOL_TAB;
         let m = 1 + VERIFIED_OPEN_MESSAGE_BYTES;
-        out[1..m].copy_from_slice(&self.to_open_claim().verified_open_message());
-        out[m..m + 32].copy_from_slice(&self.channel_nonce);
-        out[m + 32..m + 64].copy_from_slice(&self.pk_chan);
-        out[m + 64..m + 96].copy_from_slice(&self.refund_owner);
+        out[1..m].copy_from_slice(&self.claim.verified_open_message());
+        out[m..m + PoolTabTerms::LEN].copy_from_slice(&self.terms.encode());
+        out[m + PoolTabTerms::LEN..].copy_from_slice(&self.refund_owner);
         out
     }
 
@@ -2019,12 +1985,11 @@ impl OpenAnonPoolChannelArgs {
                 .ok()?,
         );
         let m = VERIFIED_OPEN_MESSAGE_BYTES;
-        Some(Self::from_claim_and_channel(
-            &claim,
-            body[m..m + 32].try_into().ok()?,
-            body[m + 32..m + 64].try_into().ok()?,
-            body[m + 64..m + 96].try_into().ok()?,
-        ))
+        Some(Self {
+            claim,
+            terms: PoolTabTerms::decode(&body[m..m + PoolTabTerms::LEN])?,
+            refund_owner: body[m + PoolTabTerms::LEN..].try_into().ok()?,
+        })
     }
 }
 
@@ -2055,7 +2020,7 @@ pub fn verify_merkle_inclusion_with(
 // ---------------------------------------------------------------------------
 
 /// Murmur3-32 Solana SBPFv3 static syscall hash (identical to `solana_define_syscall::sys_hash`).
-#[cfg(any(target_os = "solana", test))]
+#[cfg(any(all(target_os = "solana", target_feature = "static-syscalls"), test))]
 const fn sol_syscall_hash(buf: &[u8]) -> usize {
     const fn pre_mix(b: [u8; 4]) -> u32 {
         u32::from_le_bytes(b)
@@ -2103,7 +2068,6 @@ fn keccak256_hash(data: &[u8]) -> [u8; 32] {
             len: data.len() as u64,
         };
         let mut out = [0u8; 32];
-        #[allow(unexpected_cfgs)]
         #[cfg(target_feature = "static-syscalls")]
         unsafe {
             #[repr(usize)]
@@ -2114,7 +2078,6 @@ fn keccak256_hash(data: &[u8]) -> [u8; 32] {
                 core::mem::transmute(Syscall::Code);
             f((&slice as *const SolSlice).cast::<u8>(), 1, out.as_mut_ptr());
         }
-        #[allow(unexpected_cfgs)]
         #[cfg(not(target_feature = "static-syscalls"))]
         unsafe {
             extern "C" {
@@ -2461,8 +2424,19 @@ mod tests {
             .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
     }
 
+    fn pool_tab_terms() -> PoolTabTerms {
+        PoolTabTerms {
+            pay_root: [0xE5; 32],
+            payer_pq_root: [0xB2; 32],
+            max_ticks: 1_000,
+            expiry_slot: 9_000,
+            claim_grace_slots: crate::tab_escrow::MIN_CLAIM_GRACE_SLOTS,
+            model_id: 1,
+        }
+    }
+
     fn open_ix_data(claim: &PoolOpenClaim) -> Vec<u8> {
-        OpenAnonPoolChannelArgs::from_claim_and_channel(claim, [0xD4; 32], [0xE5; 32], [0xF6; 32])
+        OpenAnonPoolTabArgs { claim: *claim, terms: pool_tab_terms(), refund_owner: [0xF6; 32] }
             .encode_bytes()
             .to_vec()
     }
@@ -3112,17 +3086,14 @@ mod tests {
         assert_eq!(DepositAnonPoolLeafArgs::decode(&enc_dep[1..]), Some(dep_args));
         assert!(DepositAnonPoolLeafArgs::decode(&[2u8; 33]).is_none());
 
-        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
-            &claim,
-            [0xD4; 32],
-            [0xE5; 32],
-            [0xF6; 32],
-        );
+        let open_args =
+            OpenAnonPoolTabArgs { claim, terms: pool_tab_terms(), refund_owner: [0xF6; 32] };
         let enc_open = open_args.encode_bytes();
-        assert_eq!(enc_open[0], crate::protocol::ix::OPEN_ANON_POOL_CHANNEL);
-        let dec_open = OpenAnonPoolChannelArgs::decode(&enc_open[1..]).unwrap();
+        assert_eq!(enc_open.len(), 1 + 350);
+        assert_eq!(enc_open[0], crate::protocol::ix::OPEN_ANON_POOL_TAB);
+        let dec_open = OpenAnonPoolTabArgs::decode(&enc_open[1..]).unwrap();
         assert_eq!(dec_open, open_args);
-        assert_eq!(dec_open.to_open_claim(), claim);
+        assert_eq!(dec_open.claim, claim);
         // The attested message sits in place right after the opcode.
         let m = usize::from(VERIFIED_OPEN_MESSAGE_OFFSET);
         assert_eq!(
@@ -3131,7 +3102,7 @@ mod tests {
         );
         let mut wrong_domain = enc_open;
         wrong_domain[1] ^= 1;
-        assert!(OpenAnonPoolChannelArgs::decode(&wrong_domain[1..]).is_none());
+        assert!(OpenAnonPoolTabArgs::decode(&wrong_domain[1..]).is_none());
     }
 
     #[test]

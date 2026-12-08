@@ -13,6 +13,7 @@
 use crate::bonsai_engine::{
     argmax_f32, forward_mtp, forward_tokens_speculative, BonsaiGgufModel, BonsaiModelState,
     BonsaiProjStats, BonsaiProjectionBackend, BonsaiRunConfig, BonsaiSpecStepCheckpoint,
+    BonsaiStepReport,
 };
 use crate::gguf_import::ScaleQuantMode;
 use crate::inference::InferenceError;
@@ -1042,6 +1043,8 @@ pub struct MtpGenerationResult {
     pub proj_stats: BonsaiProjStats,
     pub conveyor_stats: MtpConveyorStats,
     pub total_gdn_wraps: u64,
+    /// The prefill pass, then one entry per speculative round (drafting included).
+    pub steps: Vec<BonsaiStepReport>,
 }
 
 /// Stateful `T <= 8` MTP speculative conveyor wiring exact division-free rollback directly onto
@@ -1299,19 +1302,34 @@ pub fn generate_speculative<B: BonsaiProjectionBackend, D: SpeculativeDrafter<B>
     cfg: MtpConveyorConfig,
 ) -> Result<MtpGenerationResult, InferenceError> {
     let mut conveyor = MtpSpeculativeConveyor::new(model, backend, drafter, cfg)?;
+    let mut steps = Vec::new();
+    let t_step = std::time::Instant::now();
     let (first_opt, mut final_logits) = conveyor.prefill(prompt_tokens, max_new > 0)?;
     let mut generated = Vec::with_capacity(max_new);
     if let Some(first_tok) = first_opt {
         generated.push(first_tok);
     }
+    steps.push(BonsaiStepReport {
+        rows: prompt_tokens.len(),
+        emitted: generated.len(),
+        wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+        stats_after: conveyor.proj_stats(),
+    });
 
     while generated.len() < max_new {
         let remaining = max_new - generated.len();
         // Always sync the drafter unless this round is guaranteed to finish (remaining == 1).
         let need_sync = remaining > 1;
+        let t_step = std::time::Instant::now();
         let report = conveyor.step_round_internal(remaining, need_sync)?;
         generated.extend_from_slice(&report.emitted_tokens);
         final_logits = conveyor.last_logits().to_vec();
+        steps.push(BonsaiStepReport {
+            rows: report.batch_tokens,
+            emitted: report.emitted_tokens.len(),
+            wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+            stats_after: conveyor.proj_stats(),
+        });
     }
 
     let total_gdn_wraps = conveyor.state().total_gdn_wraps();
@@ -1333,6 +1351,7 @@ pub fn generate_speculative<B: BonsaiProjectionBackend, D: SpeculativeDrafter<B>
         proj_stats,
         conveyor_stats,
         total_gdn_wraps,
+        steps,
     })
 }
 

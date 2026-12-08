@@ -24,7 +24,7 @@ use dark_pouw::stream_reinspire::{
     Q_STREAM, STREAM_Q_BITS,
 };
 use dark_pouw::xof::{ds as pouw_ds, Digest, SeedSource, Ts};
-use dreggference_wire::channel::{
+use dreggference_wire::receipt::{
     manifest_root, manifest_tree, sha256, ManifestEntry,
 };
 use dreggference_wire::col_dispute::{ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
@@ -1052,10 +1052,6 @@ pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
         h.update(p);
     }
     h.finalize().into()
-}
-
-pub(crate) fn sha256_matrix_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
-    sha256_parts(&[MATRIX_NODE_DOMAIN, l, r])
 }
 
 pub(crate) fn build_merkle_tree<F>(leaves: &[[u8; 32]], node_fn: F) -> Vec<Vec<[u8; 32]>>

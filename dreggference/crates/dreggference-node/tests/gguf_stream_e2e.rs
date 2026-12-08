@@ -5,10 +5,12 @@
 //! block of a real `PTQ1_0` GGUF (path in `DREGG_BONSAI_GGUF`) and runs the same round trip on
 //! its projections, including the `K = 6144` down projection.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use dreggference_node::binwire::QueryBinReq;
-use dreggference_node::channel::{LocalSigner, UserChannel};
+use dreggference_node::channel::StreamAnswer;
 use dreggference_node::gguf_import::{import_gguf, ImportManifest};
 use dreggference_node::http_node::{
     HttpWorkerClient, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
@@ -46,10 +48,11 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     assert_eq!(sm.sketch.layer.params.n, if security == SecurityTier::Everyday80 { 2048 } else { 4096 });
     assert_eq!((sm.entry.dim_k, sm.entry.dim_n), (k, n));
 
+    let program_id = Address::new_unique();
     let srv = WorkerHttpServer::start(
         "127.0.0.1:0",
         WorkerServerConfig {
-            program_id: Address::new_unique(),
+            program_id,
             model_id: 1,
             worker_keypair: worker_kp.insecure_clone(),
             weights: worker.clone(),
@@ -64,44 +67,59 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     )
     .unwrap();
 
-    let channel = Address::new_unique();
-    let user_sk = SigningKey::from_bytes(&[0x42; 32]);
-    let user = Address::new_from_array(user_sk.verifying_key().to_bytes());
     let client = HttpWorkerClient::new(srv.base_url());
-    let mut u_ch = UserChannel::new(channel.to_bytes(), worker_kp.pubkey().to_bytes(), 1, 10_000, LocalSigner(user_sk));
+    // Ten ticks of 1,000 lamports: the 3,000-lamport prompt costs three.
+    let mut payer = common::open_sol_tab(&srv, program_id, worker_kp.pubkey(), 1, 10, 1_000, 0x31);
+    let tab = payer.tab();
     let lp = &sm.sketch.layer;
     let amp = lp.x_abs_max().min(4).max(1) as i8;
-    let seq = u_ch.next_seq();
+    let seq = payer.next_seq();
     let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
     let sid = format!("w{k}x{n}");
     client.stage_ksk_bin(0, &sid, sc.upload()).unwrap();
     let x: Vec<i8> = (0..k as usize).map(|i| ((i % (2 * amp as usize + 1)) as i8) - amp).collect();
-    let (query, _, pending) = sc.encrypt(lp, &x).unwrap();
-    let (attested, resp, _) = client
+    let (query, stream_query, pending) = sc.encrypt(lp, &x).unwrap();
+    let (receipt, resp, _) = client
         .query_compact_bin(
             0,
             &QueryBinReq {
-                channel: channel.to_bytes(),
-                user: user.to_bytes(),
-                deposit_cap: 100_000,
+                tab: tab.to_bytes(),
                 seq,
                 fee: 3_000,
+                min_slot: 0,
                 m_rows: 1,
                 session_id: Some(sid),
-                query: query.clone(),
+                query,
             },
         )
         .unwrap();
-    let ack = u_ch
-        .accept_stream(&pending, &query, lp, &sm.mask_public, &sm.sketch.sketch, sc.upload(), &attested, &resp)
+    // The answer is checked before any secret is read; only then are its ticks released.
+    let ticks = payer
+        .accept_stream(&StreamAnswer {
+            pending: &pending,
+            query: &stream_query,
+            lp,
+            mask: &sm.mask_public,
+            sketch: &sm.sketch.sketch,
+            ksk: sc.upload(),
+            min_slot: 0,
+            max_fee: 10_000,
+            receipt: &receipt,
+            resp: &resp,
+        })
         .unwrap();
+    assert_eq!(sc.sk_reads(), 0);
     let clear = sc.verify_and_decrypt(pending, lp, &resp, &sm.mask_public, &sm.sketch.sketch).unwrap();
     assert_eq!(sc.sk_reads(), 1);
     for col in 0..n as usize {
         let expected: i64 = (0..k as usize).map(|i| i64::from(x[i]) * i64::from(w_int[i * n as usize + col])).sum();
         assert_eq!(clear[col], expected, "K={k} N={n} col {col}");
     }
-    client.ack_bin(channel.as_array(), &ack).unwrap();
+    let mut paid = 0;
+    for tick in &ticks {
+        paid = client.pay_tab_tick_bin(tick).unwrap().highest_tick;
+    }
+    assert_eq!((paid, payer.released_ticks(), payer.accepted_fee()), (3, 3, 3_000));
 }
 
 /// Deterministic tiles with valid integer scales (`1..=127`).

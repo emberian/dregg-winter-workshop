@@ -79,20 +79,25 @@
     return body.result;
   }
 
+  // Decodes by the account layouts of this tree (`dreggference-wire`). An account that carries a
+  // known discriminator at another size is reported by discriminator and size only.
   function decodeOnChainAccount(pubkey, raw) {
     const tag8 = raw.length >= 8 ? String.fromCharCode(...raw.slice(0, 8)) : "";
-    const tag4 = raw.length >= 4 ? String.fromCharCode(...raw.slice(0, 4)) : "";
-    if (tag8 === "DRGCONF4" && raw.length >= 178) {
+    const short = `${pubkey.slice(0, 10)}…`;
+    const otherLayout = (kind, want) => ({ kind: "Other", summary: `${short} | ${tag8} ${raw.length} B (this tree's ${kind} is ${want} B)` });
+    if (tag8 === "DRGCONF4") {
+      if (raw.length < 178) return otherLayout("ProtocolConfig", 178);
       const treasuryBps = C.readU16LE(raw, 136);
       const slashBps = C.readU16LE(raw, 138);
       const activeOps = C.readU32LE(raw, 172);
-      return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | DRGCONF4 active_ops=${activeOps} treasury=${treasuryBps}bps (0 in $DREGG) slash=${slashBps}bps` };
+      return { kind: "ProtocolConfig", summary: `${short} | DRGCONF4 active_ops=${activeOps} treasury=${treasuryBps}bps (0 for $DREGG) slash=${slashBps}bps` };
     }
     if (tag8 === "DRGREG02" && raw.length >= 13) {
       const count = C.readU32LE(raw, 8);
-      return { kind: "OperatorRegistry", summary: `${pubkey.slice(0, 10)}… | DRGREG02 operators=${count}` };
+      return { kind: "OperatorRegistry", summary: `${short} | DRGREG02 operators=${count}` };
     }
-    if (tag8 === "DRGMODL2" && raw.length >= 136) {
+    if (tag8 === "DRGMODL2") {
+      if (raw.length < 206) return otherLayout("ModelRecord", 206);
       const modelId = C.readU64LE(raw, 8);
       const k = C.readU32LE(raw, 84);
       const n = C.readU32LE(raw, 88);
@@ -102,52 +107,48 @@
       const shape = numLayers > 1 ? `manifest(${numLayers} matrices)` : `${k}x${n}`;
       return { kind: "ModelRecord", summary: `model #${modelId} | ${shape} admissible=${adm} royalty=${royalty}bps` };
     }
-    if (tag8 === "DRGOPBD4" && raw.length >= 148) {
+    if (tag8 === "DRGOPBD4") {
+      if (raw.length < 168) return otherLayout("OperatorBond", 168);
       const op = C.bytesToBase58(raw.slice(8, 40));
       const bonded = C.readU64LE(raw, 72);
       const unbonding = C.readU64LE(raw, 80);
-      const clean = C.readU64LE(raw, 104);
-      const slashed = C.readU32LE(raw, 128);
-      const active = raw[137];
-      return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} unbonding=${unbonding} clean=${clean} slashed=${slashed} active=${active}` };
+      const clean = C.readU64LE(raw, 112);
+      const slashed = C.readU32LE(raw, 136);
+      const disputes = C.readU32LE(raw, 144);
+      const active = raw[157];
+      return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} unbonding=${unbonding} clean=${clean} slashed=${slashed} active_disputes=${disputes} active=${active}` };
     }
-    if (tag8 === "DRGCHN01" && raw.length >= 216) {
-      const worker = C.bytesToBase58(raw.slice(40, 72));
-      const modelId = C.readU64LE(raw, 72);
-      const cap = C.readU64LE(raw, 112);
-      const seq = C.readU64LE(raw, 120);
-      const fee = C.readU64LE(raw, 128);
-      const status = raw[208] === 0 ? "Open" : "Closing";
-      return { kind: "Channel", summary: `${pubkey.slice(0, 10)}… | DRGCHN01 model=#${modelId} worker=${worker.slice(0, 8)}… seq=${seq} fee=${fee}/${cap} ${status}` };
+    if (tag8 === "DRGTAB01") {
+      if (raw.length !== 416) return otherLayout("TabEscrow", 416);
+      const worker = C.bytesToBase58(raw.slice(72, 104));
+      const settled = C.readU32LE(raw, 296);
+      const maxTicks = C.readU32LE(raw, 300);
+      const unitPrice = C.readU64LE(raw, 304);
+      const expiry = C.readU64LE(raw, 312);
+      const grace = C.readU64LE(raw, 320);
+      const sol = raw.slice(336, 368).every((v) => v === 0);
+      const modelId = C.readU64LE(raw, 368);
+      const status = raw[376] === 0 ? "Open" : "Expiring";
+      return { kind: "TabEscrow", summary: `${short} | DRGTAB01 model=#${modelId} worker=${worker.slice(0, 8)}… ticks=${settled}/${maxTicks} unit_price=${unitPrice} ${sol ? "SOL" : "token"} expiry=${expiry}+${grace} ${status}` };
     }
-    if ((tag8 === "DRGCCS01" || tag8 === "DRGDISP1") && raw.length >= 177) {
-      const deadline = C.readU64LE(raw, 168);
-      return { kind: "DisputeRecord", summary: `${pubkey.slice(0, 10)}… | ${tag8} deadline_slot=${deadline}` };
+    if (tag8 === "DRGBDC01" && raw.length === 153) {
+      const deadline = C.readU64LE(raw, 144);
+      return { kind: "DisputeRecord", summary: `${short} | DRGBDC01 bond dispute deadline_slot=${deadline}` };
     }
-    if (tag8 === "DRGCSL01" || tag8 === "DRGSLSH1") {
-      return { kind: "SlashedMarker", summary: `${pubkey.slice(0, 10)}… | ${tag8} single-slash marker` };
+    if (tag8 === "DRGOPSL1") {
+      return { kind: "SlashedMarker", summary: `${short} | DRGOPSL1 receipt slashed` };
     }
-    if (tag8 === "DRGNDID1" && raw.length >= 137) {
+    if (tag8 === "DRGNDID1") {
+      if (raw.length < 219) return otherLayout("OperatorNodeIdentity", 219);
       const op = C.bytesToBase58(raw.slice(8, 40));
-      const epoch = C.readU64LE(raw, 129);
-      return { kind: "OperatorIdentity", summary: `op=${op.slice(0, 10)}… | DRGNDID1 Ed448+PQ root epoch=${epoch}` };
+      return { kind: "OperatorIdentity", summary: `op=${op.slice(0, 10)}… | DRGNDID1 verified=${raw[217]}` };
     }
-    if (tag8 === "DRGEDJB1" && raw.length >= 198) {
+    if (tag8 === "DRGEDJB1" && raw.length >= 10) {
       const purpose = raw[8];
-      const purposeName = purpose === 2 ? "COMPUTATIONAL_FAULT" : purpose === 3 ? "EQUIVOCATION" : `purpose=${purpose}`;
-      const status = raw[9];
-      return { kind: "DisputeRecord", summary: `${pubkey.slice(0, 10)}… | DRGEDJB1 ${purposeName} status=${status}` };
+      const purposeName = purpose === 1 ? "POP" : purpose === 2 ? "COMPUTATIONAL_FAULT" : purpose === 3 ? "EQUIVOCATION" : `purpose=${purpose}`;
+      return { kind: "DisputeRecord", summary: `${short} | DRGEDJB1 ${purposeName}` };
     }
-    if (tag4 === "PTJ1" && raw.length >= 198) {
-      const status = raw[140];
-      const verdict = raw[141];
-      const k = raw.length >= 202 ? C.readU32LE(raw, 198) : 5120;
-      return { kind: "ColDispute", summary: `${pubkey.slice(0, 10)}… | PTJ1 K=${k} status=${status} verdict=${verdict}` };
-    }
-    if (tag4 === "PTC1") {
-      return { kind: "ColCache", summary: `${pubkey.slice(0, 10)}… | PTC1 column cache (${raw.length} B)` };
-    }
-    return { kind: "Other", summary: `${pubkey.slice(0, 10)}… | ${raw.length} B` };
+    return { kind: "Other", summary: `${short} | ${tag8.replace(/[^ -~]/g, "?")} ${raw.length} B` };
   }
 
   btnQueryRpc.addEventListener("click", async () => {
@@ -183,7 +184,7 @@
         return;
       }
 
-      const counts = { ProtocolConfig: 0, ModelRecord: 0, OperatorBond: 0, Channel: 0, DisputeRecord: 0, SlashedMarker: 0, ColDispute: 0 };
+      const counts = { ProtocolConfig: 0, ModelRecord: 0, OperatorBond: 0, TabEscrow: 0, DisputeRecord: 0, SlashedMarker: 0 };
       const lines = [];
       for (const [label, pid] of programs) {
         const accounts = await rpcCall(url, "getProgramAccounts", [pid, { encoding: "base64", commitment: "confirmed" }]);
@@ -198,14 +199,14 @@
       rpcKpis.innerHTML = [
         ["Configs / Models", `${counts.ProtocolConfig} / ${counts.ModelRecord}`],
         ["Bonded Operators", `${counts.OperatorBond}`],
-        ["Active Channels", `${counts.Channel}`],
-        ["Slashes / Open Disputes", `${counts.SlashedMarker} / ${counts.DisputeRecord + counts.ColDispute}`],
+        ["DRGTAB01 Escrows", `${counts.TabEscrow}`],
+        ["Slashes / Open Disputes", `${counts.SlashedMarker} / ${counts.DisputeRecord}`],
       ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`).join("");
       rpcAccountLog.replaceChildren(...lines.map(logLine));
       rpcLiveResults.style.display = "block";
       rpcStatusText.textContent = `Live RPC sync complete on ${url}.`;
     } catch (err) {
-      rpcStatusText.textContent = `RPC unreachable (${err.message}). Offline WASM verifier remains active.`;
+      rpcStatusText.textContent = `RPC unreachable (${err.message}). The offline verifier remains active.`;
       rpcSlotText.textContent = "slot: offline";
     }
   });
@@ -260,7 +261,7 @@
     activeWallet = await W.createBurnerWallet();
     walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
     walletPill.className = "pill pill-green";
-    chLog("log-ok", `Generated Devnet L1 burner (${activeWallet.publicKeyBase58}) + 57 B WASM Ed448 identity`);
+    tkLog("log-ok", `Generated Devnet burner keypair ${activeWallet.publicKeyBase58}`);
     updateWalletDebug();
   });
   document.getElementById("btn-wallet-debug").addEventListener("click", () => {
@@ -270,18 +271,19 @@
   });
 
   // ---------------------------------------------------------------------------
-  // TAB 1: Channel Split, Sybil-Capped Weight, & DRGCHN01 State Signing (WASM)
+  // TAB 1: Claim Split, Reputation Weight, and the PayWord Tick Inspector
   // ---------------------------------------------------------------------------
   let payInDregg = true;
   const btnPayDregg = document.getElementById("btn-pay-dregg");
   const btnPaySol = document.getElementById("btn-pay-sol");
-  const channelFeeInput = document.getElementById("channel-fee");
+  const claimPayoutInput = document.getElementById("claim-payout");
   const royaltySlider = document.getElementById("royalty-bps");
   const royaltyLabel = document.getElementById("royalty-label");
   const splitBody = document.getElementById("split-table-body");
 
+  // compute_payment_split with treasury_bps = DEFAULT_TREASURY_BPS (1,500).
   function renderSplit() {
-    const total = BigInt(Math.max(1, Math.floor(Number(channelFeeInput.value) || 10000000)));
+    const total = BigInt(Math.max(1, Math.floor(Number(claimPayoutInput.value) || 10000000)));
     const royaltyBps = BigInt(royaltySlider.value);
     royaltyLabel.textContent = `${(Number(royaltyBps) / 100).toFixed(2)}% (${royaltyBps} bps)`;
     const creator = (total * royaltyBps) / 10_000n;
@@ -292,10 +294,10 @@
     const pct = (x) => `${((Number(x) / Number(total)) * 100).toFixed(2)}%`;
 
     const rows = [
-      ["GPU Worker", payInDregg ? "100% of net (auto-compounds if enabled)" : "85% of net", worker.toString(), pct(worker)],
-      ["Protocol Treasury", payInDregg ? "0% ($DREGG fee waiver)" : "15% of net", treasury.toString(), pct(treasury)],
-      ["Model Creator", `${royaltyBps} bps off top`, creator.toString(), pct(creator)],
-      ["Conservation", conserved ? "creator + worker + treasury == total ✓" : "ERROR", total.toString(), "100.00%"],
+      ["Worker", payInDregg ? "100% of net (into the bond vault if auto-compounding)" : "85% of net", worker.toString(), pct(worker)],
+      ["Protocol Treasury", payInDregg ? "0% ($DREGG escrow)" : "15% of net", treasury.toString(), pct(treasury)],
+      ["Model Creator", `${royaltyBps} bps of the payout`, creator.toString(), pct(creator)],
+      ["Conservation", conserved ? "creator + worker + treasury == payout" : "ERROR", total.toString(), "100.00%"],
     ];
     splitBody.innerHTML = rows.map((r, idx) =>
       `<tr${idx === rows.length - 1 ? ' style="font-weight:700; color:#86efac;"' : ""}>
@@ -316,7 +318,7 @@
     btnPayDregg.classList.remove("btn-active");
     renderSplit();
   });
-  channelFeeInput.addEventListener("input", renderSplit);
+  claimPayoutInput.addEventListener("input", renderSplit);
   royaltySlider.addEventListener("input", renderSplit);
 
   const repBondInput = document.getElementById("rep-bond");
@@ -334,84 +336,92 @@
   repBondInput.addEventListener("input", renderReputation);
   repEpochsInput.addEventListener("input", renderReputation);
 
-  const chLogEl = document.getElementById("ch-log");
-  const chLogs = [];
-  function chLog(cls, text) {
-    chLogs.unshift({ cls, text });
-    chLogEl.replaceChildren(...chLogs.slice(0, 14).map(logLine));
+  const tkLogEl = document.getElementById("tk-log");
+  const tkLogs = [];
+  function tkLog(cls, text) {
+    tkLogs.unshift({ cls, text });
+    tkLogEl.replaceChildren(...tkLogs.slice(0, 14).map(logLine));
   }
-  function setChVerdict(kind, title, body, pillText) {
-    const v = document.getElementById("ch-verdict");
-    const pill = document.getElementById("ch-status-pill");
+  function setTkVerdict(kind, title, body, pillText) {
+    const v = document.getElementById("tk-verdict");
+    const pill = document.getElementById("tk-status-pill");
     v.className = "verdict " + (kind === "pass" ? "verdict-pass" : "verdict-fail");
-    document.getElementById("ch-verdict-title").textContent = title;
-    document.getElementById("ch-verdict-body").textContent = body;
+    document.getElementById("tk-verdict-title").textContent = title;
+    document.getElementById("tk-verdict-body").textContent = body;
     pill.textContent = pillText;
     pill.className = "pill " + (kind === "pass" ? "pill-green" : "pill-red");
   }
 
-  let chSignedState = null;
+  // The known-answer chain: pay_root = H^3(seed), tick k reveals H^(3 - k)(seed).
+  const KAT = FIXTURES.paywordKat;
+  const KAT_MAX_TICKS = KAT.chain.length;
+  const KAT_TAB_ID = C.hexToBytes(KAT.tabId);
+  const KAT_CHAIN_ID = C.hexToBytes(KAT.chainId);
+  const KAT_SEED = C.hexToBytes(KAT.seed);
+  // The allowance id only routes a frame; it is not an input of the hash chain.
+  const DEMO_ALLOWANCE_ID = new Uint8Array(32).fill(0x44);
 
-  async function signChannelState(tamper) {
-    await C.ready;
-    if (!activeWallet) {
-      activeWallet = await W.createBurnerWallet();
-      walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
-      walletPill.className = "pill pill-green";
+  function katPreimage(tick) {
+    return C.paywordIterate(KAT_TAB_ID, KAT_CHAIN_ID, KAT_SEED, KAT_MAX_TICKS - tick);
+  }
+
+  function verifyTickChain(tamper) {
+    const keccakOk = C.bytesToHex(C.keccak256(new Uint8Array(0))) === KAT.keccakEmpty;
+    const computed = [];
+    let cur = KAT_SEED;
+    for (let i = 0; i < KAT_MAX_TICKS; i++) {
+      cur = C.paywordStep(KAT_TAB_ID, KAT_CHAIN_ID, cur);
+      computed.push(C.bytesToHex(cur));
     }
-    const userEd448 = activeWallet.ed448Keypair || C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x11));
-    const workerEd448 = C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x22));
-    const workerOpId32 = C.sha256(workerEd448.publicKey);
-    const progStr = progCoreInput.value.trim();
-    const programId = progStr ? C.base58ToBytes(progStr, 32) : C.sha256(C.asciiBytes("dreggference-program-preview"));
-    const built = C.buildOpenChannelSolIx({
-      programIdBytes: programId,
-      ownerBytes: activeWallet.publicKeyBytes,
-      userBytes: activeWallet.publicKeyBytes,
-      workerBytes: workerOpId32,
-      modelId: 1,
-      openSlot: 258,
-      depositLamports: 1_000_000n,
+    const katOk = keccakOk && computed.every((h, i) => h === KAT.chain[i]);
+    const payRoot = cur;
+    const upTo = Math.min(KAT_MAX_TICKS, Math.max(1, Math.floor(Number(document.getElementById("tk-tick").value) || KAT_MAX_TICKS)));
+    const unitPrice = BigInt(Math.max(1, Math.floor(Number(document.getElementById("tk-unit-price").value) || 100000)));
+    const verifier = C.tabTickVerifier({
+      tabId: KAT_TAB_ID,
+      allowanceId: DEMO_ALLOWANCE_ID,
+      chainId: KAT_CHAIN_ID,
+      payRoot,
+      maxTicks: KAT_MAX_TICKS,
+      unitPrice,
     });
-    const seq = BigInt(Math.max(1, Math.floor(Number(document.getElementById("ch-seq").value) || 10000)));
-    const cumFee = BigInt(Math.max(1, Math.floor(Number(document.getElementById("ch-cum-fee").value) || 10000000)));
-    const leaf = C.sha256v([C.asciiBytes("prompt-leaf"), C.u64LE(seq)]);
-    const mmrRoot = C.sha256v([C.asciiBytes("DRGCHN/MMR/ROOT"), leaf]);
-    const msg = C.channelStateMessage(built.channelPda, seq, cumFee, mmrRoot, leaf);
-    const uSig = C.ed448Sign(userEd448.seed, msg);
-    const wSig = C.ed448Sign(workerEd448.seed, msg);
-    const verifyMsg = new Uint8Array(msg);
-    if (tamper) verifyMsg[verifyMsg.length - 1] ^= 0x01;
-    const uOk = C.ed448Verify(userEd448.publicKey, verifyMsg, uSig);
-    const wOk = C.ed448Verify(workerEd448.publicKey, verifyMsg, wSig);
-    chSignedState = { built, msg, uSig, wSig };
+    let frame = null;
+    let result = null;
+    for (let tick = 1; tick <= upTo; tick++) {
+      frame = C.tabTickFrame(KAT_TAB_ID, DEMO_ALLOWANCE_ID, tick, katPreimage(tick));
+      if (tamper && tick === upTo) frame[107] ^= 0x01;
+      result = verifier.verifyWireTick(frame);
+      if (result.err) break;
+    }
+    document.getElementById("tk-root-hex").textContent = `pay_root=${C.bytesToHex(payRoot)}`;
+    document.getElementById("tk-frame-hex").textContent = `${C.bytesToHex(frame)} (${frame.length} B)`;
+    document.getElementById("tk-meta").textContent =
+      `highest_tick=${verifier.highestTick}/${KAT_MAX_TICKS} | accrued=${verifier.accruedPayout()} | known answers ${katOk ? "match" : "MISMATCH"}`;
 
-    document.getElementById("ch-pda-hex").textContent = `PDA=${built.channelPdaBase58} | nonce=${C.bytesToHex(built.nonce)}`;
-    document.getElementById("ch-msg-hex").textContent = `${C.bytesToHex(msg)} (${msg.length} B exact)`;
-    document.getElementById("ch-sig-meta").textContent = `user_ed448=${uOk ? "VALID" : "REJECTED"} (${uSig.length} B) | worker_ed448=${wOk ? "VALID" : "REJECTED"} (${wSig.length} B) | 127 B DRGCHN/STATE/v1`;
-
-    if (uOk && wOk) {
-      setChVerdict(
-        "pass",
-        `VERIFIED · 2-of-2 Strict Ed448 over 127 B DRGCHN/STATE/v1 (seq=${seq})`,
-        "Both 114-byte RFC 8032 Ed448 signatures verified in compiled Rust hfhss_wire.wasm (canonical s < L, prime-order check).",
-        "2-OF-2 VALID"
-      );
-      chLog("log-ok", `Verified 127 B DRGCHN/STATE/v1 with 2x114 B Ed448 (seq=${seq}, cum_fee=${cumFee}, PDA=${built.channelPdaBase58.slice(0, 12)}…)`);
-    } else {
-      setChVerdict(
+    if (!katOk) {
+      setTkVerdict("fail", "ERROR · Keccak-256 known answers do not match", "The JS Keccak-256 disagrees with the dregg-tab vectors.", "ERROR");
+    } else if (result.err) {
+      setTkVerdict(
         "fail",
-        "REJECTED · 1-Byte Payload Mutation Failed Strict Ed448 Verification",
-        "Mutating a single bit of receipt_leaf invalidated both 2-of-2 Ed448 signatures immediately inside hfhss_wire.wasm.",
+        `REJECTED · ${result.err} at tick ${upTo}`,
+        `The frame's preimage does not hash to the verifier's highest preimage, so the tick is refused and the voucher stays at tick ${verifier.highestTick}.`,
         "REJECTED"
       );
-      chLog("log-err", "Tamper test: 1-bit flip rejected by wasm_ed448_verify_strict");
+      tkLog("log-err", `Tick ${upTo} with one flipped bit refused: ${result.err}; highest_tick=${verifier.highestTick}`);
+    } else {
+      setTkVerdict(
+        "pass",
+        `VERIFIED · ${upTo} of ${KAT_MAX_TICKS} ticks, ${verifier.accruedPayout()} atomic units owed`,
+        "Each 108 B frame hashed back to the previous preimage; the three chain values equal the dregg-tab known answers.",
+        `TICK ${verifier.highestTick}`
+      );
+      tkLog("log-ok", `Verified ticks 1..${upTo}; voucher=(tick ${verifier.highestTick}, ${C.bytesToHex(verifier.highestPreimage).slice(0, 16)}…)`);
     }
   }
 
-  document.getElementById("btn-ch-sign-state").addEventListener("click", () => signChannelState(false));
-  document.getElementById("btn-ch-tamper-sig").addEventListener("click", () => signChannelState(true));
-  document.getElementById("btn-ch-sign-open").addEventListener("click", async () => {
+  document.getElementById("btn-tk-verify").addEventListener("click", () => verifyTickChain(false));
+  document.getElementById("btn-tk-tamper").addEventListener("click", () => verifyTickChain(true));
+  document.getElementById("btn-tk-sign-open").addEventListener("click", async () => {
     await C.ready;
     if (!activeWallet) {
       activeWallet = await W.createBurnerWallet();
@@ -420,30 +430,49 @@
     }
     const progStr = progCoreInput.value.trim();
     const programId = progStr ? C.base58ToBytes(progStr, 32) : C.sha256(C.asciiBytes("dreggference-program-preview"));
-    const workerEd448 = C.ed448KeypairFromSeed(new Uint8Array(57).fill(0x22));
-    const workerOpId32 = C.sha256(workerEd448.publicKey);
-    const built = C.buildOpenChannelSolIx({
+    // Placeholder counterparty bytes. A real open reads `worker` and `worker_ed448_id` from the
+    // worker's on-chain OperatorNodeIdentity.
+    const workerBytes = C.sha256(C.asciiBytes("preview-worker"));
+    const workerEd448Id = C.sha256(C.asciiBytes("preview-worker-ed448-id"));
+    const payerPqRoot = C.sha256(C.asciiBytes("preview-payer-pq-root"));
+    const allowanceId = C.randomBytes(32);
+    const nonce = C.randomBytes(32);
+    const seed = C.randomBytes(32);
+    const maxTicks = 64;
+    const unitPrice = BigInt(Math.max(1, Math.floor(Number(document.getElementById("tk-unit-price").value) || 100000)));
+    // The payer derives the escrow address, then chain_id, then pay_root, and only then opens.
+    const tabPda = C.findProgramAddress([C.asciiBytes("pqtab"), activeWallet.publicKeyBytes, nonce], programId).address;
+    const chainId = C.tabChainId(tabPda, allowanceId, payerPqRoot, workerBytes, workerEd448Id);
+    const payRoot = C.paywordIterate(tabPda, chainId, seed, maxTicks);
+    const built = C.buildOpenPqTabSolIx({
       programIdBytes: programId,
-      ownerBytes: activeWallet.publicKeyBytes,
-      userBytes: activeWallet.publicKeyBytes,
-      workerBytes: workerOpId32,
+      payerBytes: activeWallet.publicKeyBytes,
+      workerBytes,
+      nonce,
+      allowanceId,
+      payRoot,
+      maxTicks,
+      unitPrice,
+      expirySlot: 1_000_000n,
+      claimGraceSlots: 150n,
+      payerPqRoot,
+      workerEd448Id,
       modelId: 1,
-      openSlot: 258,
-      depositLamports: 1_000_000n,
     });
-    const blockhash = C.bytesToBase58(C.sha256(C.asciiBytes("dreggference-channel-preview")));
+    const blockhash = C.bytesToBase58(C.sha256(C.asciiBytes("dreggference-tab-preview")));
     const unsignedTx = C.buildUnsignedLegacyTx(activeWallet.publicKeyBytes, blockhash, [built.instruction]);
     const signedBytes = await activeWallet.signTransaction(unsignedTx);
     const sigOk = await C.solanaL1Verify(activeWallet.publicKeyBytes, unsignedTx.message, signedBytes.subarray(1, 65));
-    document.getElementById("ch-pda-hex").textContent = `PDA=${built.channelPdaBase58} | nonce=${C.bytesToHex(built.nonce)}`;
-    document.getElementById("ch-sig-meta").textContent = `OPEN_CHANNEL (op 7) signed_tx=${signedBytes.length} B (<= 1,232 B MTU) | l1_sig_valid=${sigOk}`;
-    setChVerdict(
+    document.getElementById("tk-root-hex").textContent = `tab=${built.tabPdaBase58} | pay_root=${C.bytesToHex(payRoot)}`;
+    document.getElementById("tk-meta").textContent =
+      `OPEN_PQ_TAB (op 26) body=${built.body.length} B accounts=${built.instruction.accounts.length} signed_tx=${signedBytes.length} B | deposit=${BigInt(maxTicks) * unitPrice} lamports | sig_valid=${sigOk}`;
+    setTkVerdict(
       sigOk ? "pass" : "fail",
-      sigOk ? `SIGNED · OPEN_CHANNEL (op 7) Legacy Tx (${signedBytes.length} B)` : "SIGNATURE FAILED",
-      `Derived DRGCHN01 PDA ${built.channelPdaBase58} and verified Solana L1 wallet signature over the serialized transaction message.`,
+      sigOk ? `SIGNED · OPEN_PQ_TAB (op 26) legacy tx (${signedBytes.length} B)` : "SIGNATURE FAILED",
+      `Derived escrow PDA ${built.tabPdaBase58}, chain_id, and pay_root = H^${maxTicks}(seed). The transaction is a preview and is not sent; its worker fields are placeholder bytes.`,
       sigOk ? `SIGNED ${signedBytes.length} B` : "ERR"
     );
-    chLog("log-ok", `Signed OPEN_CHANNEL (op 7, ${signedBytes.length} B, signer=${activeWallet.name})`);
+    tkLog("log-ok", `Signed OPEN_PQ_TAB preview (${signedBytes.length} B, signer=${activeWallet.name})`);
   });
 
   // ---------------------------------------------------------------------------
@@ -614,68 +643,95 @@
     document.getElementById("zc-checks-tbody").innerHTML = [
       zcChecksRow(`Tamper #${st.tamperCount} (${attack})`, "Injected into worker reply", "—", false),
       zcChecksRow("Pre-Decrypt Settled", `Rejected at ${got.stage}`, `${dt.toFixed(2)} ms`, false),
-      zcChecksRow("sk_RLWE Decryptions", `Unchanged at ${skAfter} (0.000 bits leaked)`, "—", true),
+      zcChecksRow("sk_RLWE Decryptions", `Unchanged at ${skAfter}`, "—", true),
     ].join("");
-    zcSetVerdict("fail", `REJECTED in ${dt.toFixed(2)} ms · 0 Secret-Key Reads`, `Public-coin Settled caught ${attack} before decryption; sk_decryptions stayed at ${skAfter}.`, "REJECTED");
+    zcSetVerdict("fail", `REJECTED in ${dt.toFixed(2)} ms · 0 Secret-Key Reads`, `The pre-decrypt check caught ${attack} before decryption; sk_decryptions stayed at ${skAfter}.`, "REJECTED");
     zcLog("log-info", `Tamper #${st.tamperCount} (${attack}) rejected at ${got.stage} in ${dt.toFixed(2)} ms; sk_reads=${skAfter}`);
   });
 
   // ---------------------------------------------------------------------------
-  // TAB 3: ReceiptMmr WASM Verifier
+  // TAB 3: Claim Checkpoints and Two-Phase Expiry
   // ---------------------------------------------------------------------------
-  async function runMmr(tamper) {
-    await C.ready;
-    const count = Math.min(2048, Math.max(1, Math.floor(Number(document.getElementById("mmr-count").value) || 100)));
-    const idx = Math.min(count - 1, Math.max(0, Math.floor(Number(document.getElementById("mmr-index").value) || 42)));
-    const t0 = performance.now();
-    const leaves = [];
-    for (let i = 0; i < count; i++) {
-      leaves.push(C.sha256v([C.asciiBytes("receipt-leaf"), C.u64LE(i)]));
-    }
-    const proof = C.mmrBuildAndProve(leaves, idx);
-    let leafToCheck = proof.leaf;
-    if (tamper) {
-      leafToCheck = new Uint8Array(proof.leaf);
-      leafToCheck[0] ^= 0x01;
-    }
-    const res = C.mmrVerifyProof(proof, leafToCheck);
-    const dt = performance.now() - t0;
+  const MIN_CLAIM_GRACE_SLOTS = 150;
 
-    document.getElementById("mmr-root-hex").textContent = C.bytesToHex(proof.root);
-    document.getElementById("mmr-proof-meta").textContent =
-      `count=${count} index=${idx} | proof_hashes=${proof.pathHashes} (${proof.pathHashes * 32} B) | computed=${C.bytesToHex(res.computedRoot).slice(0, 24)}… | ${dt.toFixed(2)} ms`;
-    const pill = document.getElementById("mmr-status-pill");
-    const v = document.getElementById("mmr-verdict");
-    if (res.valid) {
-      pill.textContent = "VERIFIED";
-      pill.className = "pill pill-green";
-      v.className = "verdict verdict-pass";
-      document.getElementById("mmr-verdict-title").textContent = `VERIFIED · Leaf #${idx} of ${count} proved in ${proof.pathHashes} hashes`;
-      document.getElementById("mmr-verdict-body").textContent = "Exact DRGCHN/MMR/NODE/v1 + DRGCHN/MMR/BAG/v1 verification matched settled_mmr_root in Rust WASM SHA-256.";
-    } else {
-      pill.textContent = "REJECTED";
-      pill.className = "pill pill-red";
-      v.className = "verdict verdict-fail";
-      document.getElementById("mmr-verdict-title").textContent = "REJECTED · Mutated Leaf Failed MMR Root Check";
-      document.getElementById("mmr-verdict-body").textContent = "Flipping 1 bit in the disputed receipt leaf produced a different MMR root; on-chain DISPUTE_CHANNEL_PROJECTION rejects immediately.";
-    }
+  function readInt(id, fallback) {
+    const v = Math.floor(Number(document.getElementById(id).value));
+    return Number.isFinite(v) ? v : fallback;
   }
-  document.getElementById("btn-mmr-verify").addEventListener("click", () => runMmr(false));
-  document.getElementById("btn-mmr-tamper").addEventListener("click", () => runMmr(true));
+
+  function setCpVerdict(ok, title, body, pillText) {
+    const pill = document.getElementById("cp-status-pill");
+    document.getElementById("cp-verdict").className = "verdict " + (ok ? "verdict-pass" : "verdict-fail");
+    document.getElementById("cp-verdict-title").textContent = title;
+    document.getElementById("cp-verdict-body").textContent = body;
+    pill.textContent = pillText;
+    pill.className = "pill " + (ok ? "pill-green" : "pill-red");
+  }
+
+  function planClaims(singleJump) {
+    const settled = Math.max(0, readInt("cp-settled", 0));
+    const voucher = Math.max(0, readInt("cp-voucher", 10000));
+    const expiry = Math.max(1, readInt("cp-expiry", 5000));
+    const grace = readInt("cp-grace", MIN_CLAIM_GRACE_SLOTS);
+    const tbody = document.getElementById("cp-tbody");
+    const meta = document.getElementById("cp-expiry-meta");
+
+    if (grace < MIN_CLAIM_GRACE_SLOTS) {
+      tbody.innerHTML = "";
+      meta.textContent = "—";
+      setCpVerdict(false, "REJECTED · InvalidTerms", `OPEN_PQ_TAB refuses claim_grace_slots below ${MIN_CLAIM_GRACE_SLOTS}.`, "REJECTED");
+      return;
+    }
+    const initiateAt = expiry + grace + 1;
+    meta.textContent =
+      `INITIATE_TAB_EXPIRY accepted from slot ${fmtNum(initiateAt)} (slot > expiry_slot + claim_grace_slots) | ` +
+      `FINALIZE_TAB_EXPIRY accepted from slot ${fmtNum(initiateAt + MIN_CLAIM_GRACE_SLOTS)} if initiated at the first chance | ` +
+      `claims land for at least ${fmtNum(grace + MIN_CLAIM_GRACE_SLOTS)} slots after expiry_slot`;
+
+    if (voucher <= settled) {
+      tbody.innerHTML = "";
+      setCpVerdict(false, "REJECTED · StaleOrOutOfRange", "A claim must name a tick above settled_tick.", "REJECTED");
+      return;
+    }
+    if (singleJump) {
+      const delta = voucher - settled;
+      tbody.innerHTML = "";
+      if (delta > C.MAX_CLAIM_STEP_TICKS) {
+        setCpVerdict(false, "REJECTED · StepTooLarge", `One claim of ${fmtNum(delta)} steps exceeds the ${fmtNum(C.MAX_CLAIM_STEP_TICKS)}-step cap and is refused before any hashing.`, "REJECTED");
+      } else {
+        setCpVerdict(true, `ACCEPTED · One claim of ${fmtNum(delta)} steps`, "The gap is within the step cap, so a single claim lands the voucher.", "1 CLAIM");
+      }
+      return;
+    }
+    const ticks = C.tabClaimCheckpointTicks(settled, voucher);
+    let prev = settled;
+    let total = 0;
+    tbody.innerHTML = ticks.map((tick, i) => {
+      const delta = tick - prev;
+      prev = tick;
+      total += delta;
+      return `<tr><td>${i + 1}</td><td class="num">${fmtNum(tick)}</td><td class="num">${fmtNum(delta)}</td><td class="num">${fmtNum(delta * C.PAYWORD_STEP_CU)}</td></tr>`;
+    }).join("");
+    setCpVerdict(
+      true,
+      `PLANNED · ${ticks.length} claim${ticks.length === 1 ? "" : "s"} for ${fmtNum(total)} ticks`,
+      `Each claim hashes at most ${fmtNum(C.MAX_CLAIM_STEP_TICKS)} steps. The worker derives every earlier checkpoint preimage by hashing its highest preimage forward.`,
+      `${ticks.length} CLAIM${ticks.length === 1 ? "" : "S"}`
+    );
+  }
+  document.getElementById("btn-cp-plan").addEventListener("click", () => planClaims(false));
+  document.getElementById("btn-cp-jump").addEventListener("click", () => planClaims(true));
 
   // ---------------------------------------------------------------------------
   // Populate Static Tables from FIXTURES & Initial Renders
   // ---------------------------------------------------------------------------
   document.getElementById("sec-profiles-tbody").innerHTML = FIXTURES.securityProfiles.map((p) =>
-    `<tr><td style="font-weight:700;">${p.tier}</td><td class="mono">${p.flag}</td><td>${p.stream}</td><td>${p.tch1}</td></tr>`
-  ).join("");
-  document.getElementById("ptj1-widths-tbody").innerHTML = FIXTURES.courtWidths.map((w) =>
-    `<tr><td class="mono" style="font-weight:700;">${fmtNum(w.k)}</td><td class="num">${w.tiles}</td><td class="num">${w.caseBytes} B</td><td class="num">${fmtNum(w.cacheBytes)} B</td><td class="num">${w.maxAbsAcc}</td><td class="num">${w.ratioOfI64}</td></tr>`
+    `<tr><td style="font-weight:700;">${p.tier}</td><td class="mono">${p.flag}</td><td>${p.params}</td><td>${p.security}</td><td>${p.upload}</td></tr>`
   ).join("");
   const devnetTxLinksEl = document.getElementById("devnet-tx-links");
   if (devnetTxLinksEl && FIXTURES.devnet && FIXTURES.devnet.txs) {
     devnetTxLinksEl.innerHTML =
-      `<strong class="mono" style="font-size:11.5px; color:var(--text-dim);">FINALIZED DEVNET TXS:</strong>` +
+      `<strong class="mono" style="font-size:11.5px; color:var(--text-dim);">FINALIZED DEVNET TXS (deployed build):</strong>` +
       FIXTURES.devnet.txs.map((t) => {
         const cuTag = t.cu !== null ? ` · ${fmtNum(t.cu)} CU` : "";
         return `<a class="pill" style="text-decoration:none; font-size:11px;" target="_blank" rel="noopener" title="${t.note} (${t.sig})" href="https://explorer.solana.com/tx/${t.sig}?cluster=devnet">${t.label}${cuTag} ↗</a>`;
@@ -688,18 +744,21 @@
       : "";
     return `<tr><td class="mono" style="font-weight:700;">${p.name}${idLink}</td><td class="num">${fmtNum(p.bytes)} B</td><td>${p.rentSol}</td><td class="mono">${p.sha256.slice(0, 16)}…</td></tr>`;
   }).join("");
+  const cuCell = (v) => (v === null ? "not yet measured" : v);
   document.getElementById("cu-bench-tbody").innerHTML = FIXTURES.cu.map((c) =>
-    `<tr><td class="mono">${c.op}</td><td class="num">${fmtNum(c.litesvm)}</td><td class="num">${c.devnet !== null ? fmtNum(c.devnet) : "—"}</td><td style="color:var(--text-dim);">${c.note}</td></tr>`
+    `<tr><td class="mono">${c.op}</td><td class="num">${cuCell(c.litesvm)}</td><td class="num">${cuCell(c.devnet)}</td><td style="color:var(--text-dim);">${c.note}</td></tr>`
   ).join("");
   document.getElementById("lean-modules-tbody").innerHTML = FIXTURES.leanModules.map((m) =>
     `<tr><td class="mono">${m.file}</td><td style="color:var(--text-dim);">${m.proves}</td></tr>`
   ).join("");
 
+  document.getElementById("lean-module-count").textContent = `${FIXTURES.leanModules.length} Modules`;
+
   renderSplit();
   renderReputation();
   zcUploadMath();
   C.ready.then(() => {
-    modeBadge.textContent = "WASM VERIFIER READY";
-    signChannelState(false);
+    modeBadge.textContent = "VERIFIER READY";
+    verifyTickChain(false);
   });
 })();

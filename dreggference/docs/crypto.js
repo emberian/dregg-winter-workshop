@@ -3,6 +3,8 @@
 // Protocol signatures, Diffie-Hellman, erasure receipts, hashes, and Zero-Custodian RLWE + NTT +
 // dual p61 x M61 Freivalds pre-decrypt Settled verification run in compiled Rust `hfhss_wire.wasm`
 // (RFC 8032 strict Ed448, RFC 7748 X448, N-custodian DRGERAS1, SHA-256, RFC 9861 TurboSHAKE256).
+// The DRGTAB01 PayWord hash is Keccak-256, implemented here in plain JS and checked against
+// known answers by tests/pages.cjs.
 // Solana L1 account PDA checks and legacy transaction signing stay isolated at the L1 boundary.
 "use strict";
 
@@ -413,111 +415,187 @@
   }
 
   // ---------------------------------------------------------------------------
-  // DRGCHN01 Channel Nonce, 127 B State Message (byte-exact with keygate TAG=4), & MMR
+  // Keccak-256 (Keccak-f[1600], 24 rounds, rate 136, pad 0x01 .. 0x80) in plain JS.
+  // This is the function Solana exposes as `sol_keccak256`; it is not SHA3-256 (pad 0x06).
   // ---------------------------------------------------------------------------
-  const STATE_DOMAIN = asciiBytes("DRGCHN/STATE/v1");
-  const NONCE_DOMAIN = asciiBytes("DRGCHN/NONCE/v1");
-  const MMR_NODE_DOMAIN = asciiBytes("DRGCHN/MMR/NODE/v1");
-  const MMR_BAG_DOMAIN = asciiBytes("DRGCHN/MMR/BAG/v1");
+  const KECCAK_RC = [
+    0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+    0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+    0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+    0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+    0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+    0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+  ];
+  // Rotation offset of state word x + 5y.
+  const KECCAK_ROT = [
+    0n, 1n, 62n, 28n, 27n,
+    36n, 44n, 6n, 55n, 20n,
+    3n, 10n, 43n, 25n, 39n,
+    41n, 45n, 15n, 21n, 8n,
+    18n, 2n, 61n, 56n, 14n,
+  ];
+  const KECCAK_RATE = 136;
+  const MASK64 = (1n << 64n) - 1n;
 
-  function channelNonce(openSlot, ownerBytes32) {
-    const slotBytes = u64LE(openSlot);
-    const digest = sha256v([NONCE_DOMAIN, slotBytes, ownerBytes32]);
+  function rotl64(v, r) {
+    return r === 0n ? v : ((v << r) | (v >> (64n - r))) & MASK64;
+  }
+
+  function keccakF1600(s) {
+    const c = new Array(5);
+    const b = new Array(25);
+    for (let round = 0; round < 24; round++) {
+      for (let x = 0; x < 5; x++) c[x] = s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20];
+      for (let x = 0; x < 5; x++) {
+        const d = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1n);
+        for (let y = 0; y < 25; y += 5) s[x + y] ^= d;
+      }
+      for (let x = 0; x < 5; x++) {
+        for (let y = 0; y < 5; y++) {
+          b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(s[x + 5 * y], KECCAK_ROT[x + 5 * y]);
+        }
+      }
+      for (let y = 0; y < 25; y += 5) {
+        for (let x = 0; x < 5; x++) {
+          s[x + y] = b[x + y] ^ (~b[((x + 1) % 5) + y] & MASK64 & b[((x + 2) % 5) + y]);
+        }
+      }
+      s[0] ^= KECCAK_RC[round];
+    }
+  }
+
+  function keccak256(msg) {
+    const data = msg instanceof Uint8Array ? msg : new Uint8Array(msg);
+    const blocks = Math.floor(data.length / KECCAK_RATE) + 1;
+    const padded = new Uint8Array(blocks * KECCAK_RATE);
+    padded.set(data, 0);
+    padded[data.length] ^= 0x01;
+    padded[padded.length - 1] ^= 0x80;
+    const s = new Array(25).fill(0n);
+    for (let off = 0; off < padded.length; off += KECCAK_RATE) {
+      for (let i = 0; i < KECCAK_RATE / 8; i++) {
+        let w = 0n;
+        for (let j = 7; j >= 0; j--) w = (w << 8n) | BigInt(padded[off + 8 * i + j]);
+        s[i] ^= w;
+      }
+      keccakF1600(s);
+    }
     const out = new Uint8Array(32);
-    out.set(slotBytes, 0);
-    out.set(digest.subarray(0, 24), 8);
+    for (let i = 0; i < 4; i++) {
+      let w = s[i];
+      for (let j = 0; j < 8; j++) {
+        out[8 * i + j] = Number(w & 0xffn);
+        w >>= 8n;
+      }
+    }
     return out;
   }
 
-  function channelStateMessage(channelBytes32, seq, cumFee, settledMmrRoot32, receiptLeaf32) {
-    return concatBytes([
-      STATE_DOMAIN,
-      channelBytes32,
-      u64LE(seq),
-      u64LE(cumFee),
-      settledMmrRoot32,
-      receiptLeaf32,
+  // ---------------------------------------------------------------------------
+  // DRGTAB01 PayWord chain, DTIK0001 tick frames, and the streaming tick verifier
+  // (byte-exact with `dregg-tab` and `dreggference_wire::tab_escrow`).
+  // ---------------------------------------------------------------------------
+  const TAB_PAYWORD_TAG = asciiBytes("DTABPW01");
+  const TAB_TICK_WIRE_MAGIC = asciiBytes("DTIK0001");
+  const TAB_TICK_WIRE_BYTES = 108;
+  const TAB_CHAIN_ID_DOMAIN = asciiBytes("DRGTAB/CHAIN/v1");
+  const MAX_CLAIM_STEP_TICKS = 4096;
+  const MAX_ALLOWANCE_TICKS = 1 << 20;
+  const PAYWORD_STEP_CU = 137;
+
+  function need32(bytes, name) {
+    if (!(bytes instanceof Uint8Array) || bytes.length !== 32) throw new Error(`${name} must be 32 bytes`);
+    return bytes;
+  }
+
+  // H(x) = Keccak256("DTABPW01" || tab_id || chain_id || x), one 104 B block.
+  function paywordStep(tabId, chainId, value) {
+    return keccak256(concatBytes([TAB_PAYWORD_TAG, need32(tabId, "tab_id"), need32(chainId, "chain_id"), need32(value, "value")]));
+  }
+
+  function paywordIterate(tabId, chainId, start, steps) {
+    let cur = need32(start, "start");
+    for (let i = 0; i < steps; i++) cur = paywordStep(tabId, chainId, cur);
+    return cur;
+  }
+
+  // chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)
+  function tabChainId(tabId, allowanceId, payerPqRoot, worker, workerEd448Id) {
+    return sha256v([
+      TAB_CHAIN_ID_DOMAIN,
+      need32(tabId, "tab_id"),
+      need32(allowanceId, "allowance_id"),
+      need32(payerPqRoot, "payer_pq_root"),
+      need32(worker, "worker"),
+      need32(workerEd448Id, "worker_ed448_id"),
     ]);
   }
 
-  function mmrBuildAndProve(leaves, targetIndex) {
-    const count = leaves.length;
-    if (count === 0 || targetIndex < 0 || targetIndex >= count) {
-      throw new Error("Invalid MMR leaf index");
+  // "DTIK0001" || tab_id || allowance_id || tick_le4 || preimage (108 B)
+  function tabTickFrame(tabId, allowanceId, tick, preimage) {
+    return concatBytes([
+      TAB_TICK_WIRE_MAGIC,
+      need32(tabId, "tab_id"),
+      need32(allowanceId, "allowance_id"),
+      u32LE(tick),
+      need32(preimage, "preimage"),
+    ]);
+  }
+
+  function parseTabTickFrame(wire) {
+    if (!(wire instanceof Uint8Array) || wire.length !== TAB_TICK_WIRE_BYTES || !bytesEq(wire.subarray(0, 8), TAB_TICK_WIRE_MAGIC)) {
+      return null;
     }
-    const levels = [leaves.slice()];
-    while (levels[levels.length - 1].length > 1) {
-      const prev = levels[levels.length - 1];
-      const next = [];
-      for (let i = 0; i + 1 < prev.length; i += 2) {
-        next.push(sha256v([MMR_NODE_DOMAIN, prev[i], prev[i + 1]]));
-      }
-      levels.push(next);
-    }
-    const peaks = [];
-    for (let h = levels.length - 1; h >= 0; h--) {
-      if ((count >>> h) & 1) {
-        peaks.push({ height: h, hash: levels[h][levels[h].length - 1] });
-      }
-    }
-    let root = peaks[peaks.length - 1].hash;
-    for (let i = peaks.length - 2; i >= 0; i--) {
-      root = sha256v([MMR_BAG_DOMAIN, peaks[i].hash, root]);
-    }
-    // Locate which peak owns targetIndex
-    let start = 0;
-    let peakIdx = -1;
-    let peakHeight = 0;
-    for (let i = 0; i < peaks.length; i++) {
-      const span = 1 << peaks[i].height;
-      if (targetIndex < start + span) {
-        peakIdx = i;
-        peakHeight = peaks[i].height;
-        break;
-      }
-      start += span;
-    }
-    const siblings = [];
-    let pos = targetIndex;
-    for (let h = 0; h < peakHeight; h++) {
-      siblings.push(levels[h][pos ^ 1]);
-      pos >>>= 1;
-    }
-    const rightPeaks = peaks.slice(peakIdx + 1).map((p) => p.hash);
-    const leftPeaks = peaks.slice(0, peakIdx).map((p) => p.hash).reverse();
     return {
-      root,
-      leaf: leaves[targetIndex],
-      count,
-      index: targetIndex,
-      peakHeight,
-      siblings,
-      rightPeaks,
-      leftPeaks,
-      pathHashes: siblings.length + rightPeaks.length + leftPeaks.length,
+      tabId: wire.slice(8, 40),
+      allowanceId: wire.slice(40, 72),
+      tick: readU32LE(wire, 72),
+      preimage: wire.slice(76, 108),
     };
   }
 
-  function mmrVerifyProof(proof, leafOverride) {
-    let cur = leafOverride || proof.leaf;
-    let pos = proof.index;
-    for (const sib of proof.siblings) {
-      cur = (pos & 1) === 0
-        ? sha256v([MMR_NODE_DOMAIN, cur, sib])
-        : sha256v([MMR_NODE_DOMAIN, sib, cur]);
-      pos >>>= 1;
+  // Mirrors `TabTickVerifier::verify_tick`: the checks run in the same order and the step cap is
+  // enforced before any hashing.
+  function tabTickVerifier({ tabId, allowanceId, chainId, payRoot, maxTicks, unitPrice, maxStepTicks = MAX_CLAIM_STEP_TICKS }) {
+    if (maxTicks <= 0 || maxTicks > MAX_ALLOWANCE_TICKS || BigInt(unitPrice) <= 0n || maxStepTicks <= 0) {
+      throw new Error("InvalidConfig");
     }
-    if (proof.rightPeaks.length > 0) {
-      let right = proof.rightPeaks[proof.rightPeaks.length - 1];
-      for (let i = proof.rightPeaks.length - 2; i >= 0; i--) {
-        right = sha256v([MMR_BAG_DOMAIN, proof.rightPeaks[i], right]);
-      }
-      cur = sha256v([MMR_BAG_DOMAIN, cur, right]);
+    const state = { highestTick: 0, highestPreimage: need32(payRoot, "pay_root") };
+    return {
+      get highestTick() { return state.highestTick; },
+      get highestPreimage() { return state.highestPreimage; },
+      accruedPayout() { return BigInt(state.highestTick) * BigInt(unitPrice); },
+      verifyWireTick(wire) {
+        const frame = parseTabTickFrame(wire);
+        if (!frame) return { err: "MalformedWire" };
+        if (!bytesEq(frame.tabId, tabId)) return { err: "TabIdMismatch" };
+        if (!bytesEq(frame.allowanceId, allowanceId)) return { err: "AllowanceIdMismatch" };
+        if (frame.tick === 0 || frame.tick > maxTicks) return { err: "TickExceedsMax" };
+        if (frame.tick <= state.highestTick) return { err: "StaleOrReplayTick" };
+        const delta = frame.tick - state.highestTick;
+        if (delta > maxStepTicks) return { err: "TickStepTooLarge" };
+        if (!bytesEq(paywordIterate(tabId, chainId, frame.preimage, delta), state.highestPreimage)) {
+          return { err: "InvalidPaywordPreimage" };
+        }
+        state.highestTick = frame.tick;
+        state.highestPreimage = frame.preimage;
+        return { delta };
+      },
+    };
+  }
+
+  // Mirrors `pq_tab_claim_checkpoints`: the ascending claim ticks that land `voucherTick` from
+  // `settledTick`, each at most `MAX_CLAIM_STEP_TICKS` steps past the one before it.
+  function tabClaimCheckpointTicks(settledTick, voucherTick) {
+    if (voucherTick <= settledTick) return [];
+    const ticks = [];
+    let t = voucherTick;
+    for (;;) {
+      ticks.push(t);
+      if (t - settledTick <= MAX_CLAIM_STEP_TICKS) break;
+      t -= MAX_CLAIM_STEP_TICKS;
     }
-    for (const lp of proof.leftPeaks) {
-      cur = sha256v([MMR_BAG_DOMAIN, lp, cur]);
-    }
-    return { computedRoot: cur, valid: bytesEq(cur, proof.root) };
+    return ticks.reverse();
   }
 
   // ---------------------------------------------------------------------------
@@ -869,37 +947,49 @@
     };
   }
 
-  function buildOpenChannelSolIx({ programIdBytes, ownerBytes, userBytes, workerBytes, modelId, openSlot, depositLamports }) {
-    const nonce = channelNonce(openSlot, ownerBytes);
+  // OPEN_PQ_TAB (opcode 26), SOL layout:
+  // [payer (signer, w), tab (w), config, model, worker_bond, worker_node_id, system].
+  // Body: nonce || allowance_id || pay_root || max_ticks_le4 || unit_price_le8 || expiry_slot_le8 ||
+  //       claim_grace_slots_le8 || payer_pq_root || worker_ed448_id || model_id_le8 || payment_decimals (197 B).
+  function buildOpenPqTabSolIx({
+    programIdBytes, payerBytes, workerBytes, nonce, allowanceId, payRoot, maxTicks, unitPrice,
+    expirySlot, claimGraceSlots, payerPqRoot, workerEd448Id, modelId,
+  }) {
     const configPda = findProgramAddress([asciiBytes("config")], programIdBytes).address;
     const modelPda = findProgramAddress([asciiBytes("model"), u64LE(modelId)], programIdBytes).address;
     const bondPda = findProgramAddress([asciiBytes("operator"), workerBytes], programIdBytes).address;
-    const channelPda = findProgramAddress(
-      [asciiBytes("channel"), userBytes, workerBytes, nonce],
-      programIdBytes
-    ).address;
-    const data = concatBytes([
-      new Uint8Array([7]), // OPEN_CHANNEL
+    const nodeIdPda = findProgramAddress([asciiBytes("nodeid"), workerBytes], programIdBytes).address;
+    const tab = findProgramAddress([asciiBytes("pqtab"), payerBytes, need32(nonce, "nonce")], programIdBytes);
+    const body = concatBytes([
       nonce,
-      userBytes,
-      u64LE(depositLamports),
+      need32(allowanceId, "allowance_id"),
+      need32(payRoot, "pay_root"),
+      u32LE(maxTicks),
+      u64LE(unitPrice),
+      u64LE(expirySlot),
+      u64LE(claimGraceSlots),
+      need32(payerPqRoot, "payer_pq_root"),
+      need32(workerEd448Id, "worker_ed448_id"),
+      u64LE(modelId),
       new Uint8Array([9]),
     ]);
+    if (body.length !== 197) throw new Error("OpenPqTabArgs must be 197 bytes");
     return {
-      nonce,
-      channelPda,
-      channelPdaBase58: bytesToBase58(channelPda),
+      tabPda: tab.address,
+      tabPdaBase58: tab.base58,
+      body,
       instruction: {
         programId: programIdBytes,
         accounts: [
-          { pubkey: ownerBytes, isSigner: true, isWritable: true },
-          { pubkey: channelPda, isSigner: false, isWritable: true },
+          { pubkey: payerBytes, isSigner: true, isWritable: true },
+          { pubkey: tab.address, isSigner: false, isWritable: true },
           { pubkey: configPda, isSigner: false, isWritable: false },
           { pubkey: modelPda, isSigner: false, isWritable: false },
           { pubkey: bondPda, isSigner: false, isWritable: false },
+          { pubkey: nodeIdPda, isSigner: false, isWritable: false },
           { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
         ],
-        data,
+        data: concatBytes([new Uint8Array([26]), body]),
       },
     };
   }
@@ -914,8 +1004,10 @@
     ed448IsValidPk, ed448KeypairFromSeed, ed448Sign, ed448Verify,
     x448PublicKey, x448DiffieHellman, verifyErasureReceipt,
     solanaL1IsOnCurve, solanaL1KeypairFromSeed, solanaL1Sign, solanaL1Verify,
-    channelNonce, channelStateMessage, mmrBuildAndProve, mmrVerifyProof,
-    findProgramAddress, buildUnsignedLegacyTx, buildOpenChannelSolIx,
+    keccak256, paywordStep, paywordIterate, tabChainId, tabTickFrame, parseTabTickFrame,
+    tabTickVerifier, tabClaimCheckpointTicks,
+    TAB_TICK_WIRE_BYTES, MAX_CLAIM_STEP_TICKS, PAYWORD_STEP_CU,
+    findProgramAddress, buildUnsignedLegacyTx, buildOpenPqTabSolIx,
     zc: ZC,
   };
 })(typeof self !== "undefined" ? self : globalThis);

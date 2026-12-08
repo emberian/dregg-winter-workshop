@@ -67,9 +67,10 @@ use solana_address::Address;
 use crate::binwire::{PayTabTickBinResp, QueryPackedCompactBinReq};
 use crate::channel::hex_decode_fixed;
 use crate::gguf_import::{
-    quantize_activations_absmax, quantize_ptq1_columns, recombine_balanced_radix_i128,
-    split_balanced_radix_i8, transcode_tensor, GgufHeader, PrismHadamardMeta, QuantizedActivations,
-    ScaleQuantMode,
+    decode_q4_0_block, quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
+    recombine_balanced_radix_i128, split_balanced_radix_i8, transcode_tensor, GgufHeader,
+    PrismHadamardMeta, QuantizedActivations, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
+    Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS,
 };
 use crate::http_node::{HttpWorkerClient, STREAM_CRS};
 use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier};
@@ -279,6 +280,20 @@ pub struct BonsaiProjStats {
     pub infer_ms: f64,
 }
 
+/// One backend pass of a generation run: the prompt pass, then each decode step or speculative
+/// round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BonsaiStepReport {
+    /// Token rows the trunk processed in this pass.
+    pub rows: usize,
+    /// Tokens this pass added to the output.
+    pub emitted: usize,
+    /// Client wall-clock time of the pass.
+    pub wall_ms: f64,
+    /// Cumulative backend telemetry when the pass finished.
+    pub stats_after: BonsaiProjStats,
+}
+
 /// Output of a greedy Bonsai forward / multi-token generation run.
 #[derive(Clone, Debug)]
 pub struct BonsaiGenerationResult {
@@ -289,20 +304,32 @@ pub struct BonsaiGenerationResult {
     /// Optional decoded text (when GGUF carried `tokenizer.ggml.tokens`).
     pub text: Option<String>,
     pub stats: BonsaiProjStats,
+    pub steps: Vec<BonsaiStepReport>,
 }
 
 // -----------------------------------------------------------------------------------------------
 // Bonsai GGUF Model & Weights
 // -----------------------------------------------------------------------------------------------
 
-/// One `PTQ1_0` linear projection loaded directly from a Bonsai GGUF.
+/// Raw GGUF block encoding of a quantized Bonsai projection tensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BonsaiWeightQuant {
+    /// Native `PTQ1_0` ternary blocks (`128` weights = `28 B`).
+    #[default]
+    Ptq1_0,
+    /// Standard GGUF `Q4_0` 4-bit blocks (`32` weights + `1` `f16` scale = `18 B`).
+    Q4_0,
+}
+
+/// One quantized (`PTQ1_0` or `Q4_0`) linear projection loaded directly from a Bonsai GGUF.
 #[derive(Clone, Debug)]
 pub struct BonsaiPtq1Weight {
     pub name: String,
     pub k: usize,
     pub n: usize,
     pub rotated: bool,
-    /// Raw GGUF `PTQ1_0` block stream (`n * (k / 128) * 28` bytes).
+    pub quant: BonsaiWeightQuant,
+    /// Raw GGUF block stream (`PTQ1_0`: `n * (k / 128) * 28 B`; `Q4_0`: `n * (k / 32) * 18 B`).
     pub raw_blocks: Vec<u8>,
 }
 
@@ -313,21 +340,39 @@ impl BonsaiPtq1Weight {
         name: &str,
         hadamard: &PrismHadamardMeta,
     ) -> Result<Self, InferenceError> {
-        let (k, n, raw_blocks) = header.read_ptq1_bytes(r, name)?;
+        let t = header
+            .find_tensor(name)
+            .ok_or_else(|| engine_err(format!("missing tensor '{name}'")))?;
+        let (quant, k, n, raw_blocks) = match t.ggml_type {
+            GGML_TYPE_PTQ1_0 => {
+                let (k, n, raw) = header.read_ptq1_bytes(r, name)?;
+                (BonsaiWeightQuant::Ptq1_0, k, n, raw)
+            }
+            GGML_TYPE_Q4_0 => {
+                let (k, n, raw) = header.read_q4_0_bytes(r, name)?;
+                (BonsaiWeightQuant::Q4_0, k, n, raw)
+            }
+            other => {
+                return Err(engine_err(format!(
+                    "tensor {name}: expected 2-D PTQ1_0 or Q4_0, got ggml_type {other}"
+                )));
+            }
+        };
         Ok(Self {
             name: name.to_string(),
             k,
             n,
             rotated: hadamard.is_rotated(name),
+            quant,
             raw_blocks,
         })
     }
 
     /// Exact FP32 reference matrix product `Y = X * W^T` (`rows x n`), parallelized over output columns.
     ///
-    /// Computes each column independently from its packed `PTQ1_0` blocks using SIMD algebraic trit
-    /// unpacking (`d_{p+1} = (3 * d_p) & 0xff`, `trit_p = ((3 * d_p) >> 8) - 1`) on AVX2+FMA hosts
-    /// and a branchless scalar fallback elsewhere, keeping fused and standalone columns bit-identical.
+    /// For `PTQ1_0`, computes each column independently from its packed blocks using SIMD algebraic trit
+    /// unpacking on AVX2+FMA hosts and a branchless scalar fallback elsewhere. For `Q4_0`, decodes each
+    /// 32-weight block (`f16` signed scale + split-half 4-bit nibbles) identically to `ggml`.
     pub fn apply_fp32_rows(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
         if x.len() != rows * self.k {
             return Err(engine_err(format!(
@@ -340,6 +385,57 @@ impl BonsaiPtq1Weight {
         }
         if rows == 0 {
             return Ok(Vec::new());
+        }
+        if self.quant == BonsaiWeightQuant::Q4_0 {
+            let kb = self.k / Q4_0_BLOCK_ELEMS;
+            let row_stride = kb * Q4_0_BLOCK_BYTES;
+            let k = self.k;
+            let raw = &self.raw_blocks;
+            if rows == 1 {
+                let mut out = vec![0f32; self.n];
+                out.par_iter_mut().enumerate().for_each(|(col, dst)| {
+                    let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+                    let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
+                    let mut acc = 0f32;
+                    for bl in 0..kb {
+                        let blk = &col_raw[bl * Q4_0_BLOCK_BYTES..(bl + 1) * Q4_0_BLOCK_BYTES];
+                        let d = decode_q4_0_block(blk, &mut nibs);
+                        if d == 0.0 {
+                            continue;
+                        }
+                        let xr = &x[bl * Q4_0_BLOCK_ELEMS..(bl + 1) * Q4_0_BLOCK_ELEMS];
+                        let mut gsum = 0f32;
+                        for (&q, &xv) in nibs.iter().zip(xr) {
+                            gsum += f32::from(q) * xv;
+                        }
+                        acc += d * gsum;
+                    }
+                    *dst = acc;
+                });
+                return Ok(out);
+            }
+            let mut col_major = vec![0f32; self.n * rows];
+            col_major.par_chunks_mut(rows).enumerate().for_each(|(col, col_out)| {
+                let col_raw = &raw[col * row_stride..(col + 1) * row_stride];
+                let mut nibs = [0i8; Q4_0_BLOCK_ELEMS];
+                for bl in 0..kb {
+                    let blk = &col_raw[bl * Q4_0_BLOCK_BYTES..(bl + 1) * Q4_0_BLOCK_BYTES];
+                    let d = decode_q4_0_block(blk, &mut nibs);
+                    if d == 0.0 {
+                        continue;
+                    }
+                    let k0 = bl * Q4_0_BLOCK_ELEMS;
+                    for (r, acc) in col_out.iter_mut().enumerate() {
+                        let xr = &x[r * k + k0..r * k + k0 + Q4_0_BLOCK_ELEMS];
+                        let mut gsum = 0f32;
+                        for (&q, &xv) in nibs.iter().zip(xr) {
+                            gsum += f32::from(q) * xv;
+                        }
+                        *acc += d * gsum;
+                    }
+                }
+            });
+            return Ok(columns_to_rows(col_major, rows, self.n));
         }
         let kb = self.k / 128;
         let row_stride = kb * 28;
@@ -424,6 +520,36 @@ impl BonsaiPtq1Weight {
         let qa = quantize_activations_absmax(x, rows, self.k, b_act)?;
         if rows == 0 {
             return Ok(Vec::new());
+        }
+        if self.quant == BonsaiWeightQuant::Q4_0 {
+            let qm = quantize_q4_0_columns(&self.raw_blocks, self.k, self.n, mode)?;
+            let mut out = vec![0f32; rows * self.n];
+            for r in 0..rows {
+                let xr = &qa.data[r * self.k..(r + 1) * self.k];
+                let asc = f64::from(qa.act_scales[r]);
+                for col in 0..self.n {
+                    let cs = f64::from(qm.col_scales[col]);
+                    if cs == 0.0 {
+                        continue;
+                    }
+                    let mut acc = 0i64;
+                    if mode == ScaleQuantMode::ColMaxNorm7 {
+                        for (kk, &xv) in xr.iter().enumerate() {
+                            acc = acc.wrapping_add(
+                                i64::from(xv).wrapping_mul(i64::from(qm.w8[kk * self.n + col])),
+                            );
+                        }
+                    } else {
+                        for (kk, &xv) in xr.iter().enumerate() {
+                            acc = acc.wrapping_add(
+                                i64::from(xv).wrapping_mul(i64::from(qm.w16[kk * self.n + col])),
+                            );
+                        }
+                    }
+                    out[r * self.n + col] = (acc as f64 * asc * cs) as f32;
+                }
+            }
+            return Ok(out);
         }
         let kb = self.k / 128;
         let row_stride = kb * 28;
@@ -527,10 +653,28 @@ impl BonsaiPtq1Weight {
         Ok(columns_to_rows(col_major, rows, self.n))
     }
 
-    /// Build a `ColMaxNorm7` `IntWeight` (per-column `m_{g,j} in [0..=127]`, `col_scale[j] = s_{max,j}/127`).
+    /// Build a `ColMaxNorm7` `IntWeight` (per-column `|w| <= 127`) from either `PTQ1_0` or `Q4_0`.
     pub fn to_col_max_norm7_int_weight(&self) -> Result<IntWeight, InferenceError> {
-        let qm = quantize_ptq1_columns(&self.raw_blocks, self.k, self.n, ScaleQuantMode::ColMaxNorm7)?;
-        qm.to_int_weight(&self.name)
+        match self.quant {
+            BonsaiWeightQuant::Ptq1_0 => {
+                let qm = quantize_ptq1_columns(
+                    &self.raw_blocks,
+                    self.k,
+                    self.n,
+                    ScaleQuantMode::ColMaxNorm7,
+                )?;
+                qm.to_int_weight(&self.name)
+            }
+            BonsaiWeightQuant::Q4_0 => {
+                let qm = quantize_q4_0_columns(
+                    &self.raw_blocks,
+                    self.k,
+                    self.n,
+                    ScaleQuantMode::ColMaxNorm7,
+                )?;
+                qm.to_int_weight(&self.name)
+            }
+        }
     }
 }
 
@@ -902,16 +1046,16 @@ pub struct BonsaiFusedProj {
 }
 
 impl BonsaiFusedProj {
-    /// Concatenate the column streams of `parts`, which must share `k` and their Hadamard rotation.
+    /// Concatenate the column streams of `parts`, which must share `k`, `quant`, and their Hadamard rotation.
     pub fn fuse(parts: Vec<BonsaiPtq1Weight>) -> Result<Self, InferenceError> {
         let first = parts.first().ok_or_else(|| engine_err("cannot fuse an empty projection list"))?;
-        let (k, rotated) = (first.k, first.rotated);
+        let (k, rotated, quant) = (first.k, first.rotated, first.quant);
         for p in &parts[1..] {
-            if p.k != k || p.rotated != rotated {
+            if p.k != k || p.rotated != rotated || p.quant != quant {
                 return Err(engine_err(format!(
-                    "cannot fuse {} (K={}, rotated={}) with {} (K={k}, rotated={rotated}): \
-                     fused projections need one shared input",
-                    p.name, p.k, p.rotated, first.name
+                    "cannot fuse {} (K={}, rotated={}, quant={:?}) with {} (K={k}, rotated={rotated}, quant={quant:?}): \
+                     fused projections need one shared input and block encoding",
+                    p.name, p.k, p.rotated, p.quant, first.name
                 )));
             }
         }
@@ -927,6 +1071,7 @@ impl BonsaiFusedProj {
                 k,
                 n: widths.iter().sum(),
                 rotated,
+                quant,
                 raw_blocks,
             },
             widths,
@@ -1102,6 +1247,7 @@ impl BonsaiGgufModel {
             inverse_weight_names: Vec::new(),
             sign_widths: Vec::new(),
             sign_values: Vec::new(),
+            gdn_v_grouped: false,
         });
 
         let mut layers = Vec::with_capacity(config.num_layers);
@@ -1127,38 +1273,43 @@ impl BonsaiGgufModel {
                 k: ek,
                 n: en,
                 rotated: token_embd_inverse_rotated || hadamard.tied_output,
+                quant: BonsaiWeightQuant::Ptq1_0,
                 raw_blocks: token_embd_raw.clone(),
             }
         };
 
-        let mtp = if let Some(ref mcfg) = config.mtp {
-            let b = mcfg.layer_index;
-            let enorm = Self::read_f32_checked(&header, &mut f, "mtp.enorm.weight", d)?;
-            let hnorm = Self::read_f32_checked(&header, &mut f, "mtp.hnorm.weight", d)?;
-            let eh_proj = Self::load_ptq1_checked(
-                &header,
-                &mut f,
-                "mtp.eh_proj.weight",
-                &hadamard,
-                2 * d,
-                d,
-            )?;
-            let shared_head_norm = if header.find_tensor("mtp.shared_head_norm.weight").is_some() {
-                Self::read_f32_checked(&header, &mut f, "mtp.shared_head_norm.weight", d)?
-            } else {
-                output_norm.clone()
-            };
-            let block = Self::load_attn_layer(&header, &mut f, &config, &hadamard, b)?;
-            Some(BonsaiMtpWeights {
-                layer_index: b,
-                enorm,
-                hnorm,
-                eh_proj,
-                block,
-                shared_head_norm,
-            })
-        } else {
-            None
+        // Load trailing `blk.<num_layers>` MTP head when stored in any supported quantization
+        // (`PTQ1_0` or `Q4_0`, as in the real `27B-mtp` release GGUF).
+        let mtp = match config.mtp {
+            Some(ref mcfg) if header.mtp_head_is_supported(mcfg.layer_index) => {
+                let b = mcfg.layer_index;
+                let head = |part: &str| header.mtp_tensor_name(b, part);
+                let enorm = Self::read_f32_checked(&header, &mut f, &head("enorm"), d)?;
+                let hnorm = Self::read_f32_checked(&header, &mut f, &head("hnorm"), d)?;
+                let eh_proj = Self::load_ptq1_checked(
+                    &header,
+                    &mut f,
+                    &head("eh_proj"),
+                    &hadamard,
+                    2 * d,
+                    d,
+                )?;
+                let shared_head_norm = if header.find_tensor(&head("shared_head_norm")).is_some() {
+                    Self::read_f32_checked(&header, &mut f, &head("shared_head_norm"), d)?
+                } else {
+                    output_norm.clone()
+                };
+                let block = Self::load_attn_layer(&header, &mut f, &config, &hadamard, b)?;
+                Some(BonsaiMtpWeights {
+                    layer_index: b,
+                    enorm,
+                    hnorm,
+                    eh_proj,
+                    block,
+                    shared_head_norm,
+                })
+            }
+            _ => None,
         };
 
         let tokenizer_tokens = if load_tokenizer_vocab {
@@ -1309,6 +1460,26 @@ impl BonsaiGgufModel {
             ffn_gate_up,
             ffn_down,
         })
+    }
+
+    /// Collect references to ONLY the trunk layers' projection weights (excluding `blk.{L}` MTP).
+    pub fn trunk_only_weights(&self) -> Vec<&BonsaiPtq1Weight> {
+        let mut out = Vec::with_capacity(self.layers.len() * 4);
+        for lw in &self.layers {
+            match &lw.mixer {
+                BonsaiMixerWeights::Gdn(g) => {
+                    out.push(&g.in_proj.weight);
+                    out.push(&g.ssm_out);
+                }
+                BonsaiMixerWeights::FullAttn(a) => {
+                    out.push(&a.in_proj.weight);
+                    out.push(&a.attn_output);
+                }
+            }
+            out.push(&lw.ffn_gate_up.weight);
+            out.push(&lw.ffn_down);
+        }
+        out
     }
 
     /// Collect references to every trunk (and optional `blk.64` MTP) projection as the backends see it:
@@ -1619,12 +1790,13 @@ impl ClearFp32GdnState {
 
     /// Exact fused 2-pass step taking `q = q_tilde / sqrt(hd)` (`nk * hd`), unit-norm `k`, `v`,
     /// `alpha`, `beta` (halves `S[h]` memory traffic and parallelizes across `nv` heads).
+    /// Value head `h` pairs with tiled key head `h % nk`.
     fn step(&mut self, q: &[f32], k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) -> Vec<f32> {
-        let gqa = self.nv / self.nk;
+        let nk = self.nk;
         let hd = self.hd;
         let mut out = vec![0f32; self.nv * hd];
         let step_head = |h: usize, sh: &mut [f32], o_h: &mut [f32]| {
-            let kh = h / gqa;
+            let kh = h % nk;
             let a = alpha[h];
             let b = beta[h];
             let k_h = &k[kh * hd..(kh + 1) * hd];
@@ -1681,10 +1853,10 @@ impl ClearFp32GdnState {
     /// Replay a state-only FP32 GDN update (bit-identical to `step`'s mutation of `self.s`,
     /// without computing readout `o`) for division-free speculative rollback of FP32 reference mode.
     fn replay_step_state_only(&mut self, k: &[f32], v: &[f32], alpha: &[f32], beta: &[f32]) {
-        let gqa = self.nv / self.nk;
+        let nk = self.nk;
         let hd = self.hd;
         let step_head = |h: usize, sh: &mut [f32]| {
-            let kh = h / gqa;
+            let kh = h % nk;
             let a = alpha[h];
             let b = beta[h];
             let k_h = &k[kh * hd..(kh + 1) * hd];
@@ -2497,7 +2669,7 @@ struct ActivePackedStep {
 /// Stateful post-quantum `Tab` / `PayWord` micropayment tick session coupled to a confidential
 /// `StreamReinsPIRe` backend.
 ///
-/// Releases exactly `1` `TurboSHAKE256` `32 B` PayWord preimage (`108 B` canonical wire frame,
+/// Releases exactly `1` `Keccak-256` `32 B` PayWord preimage (`108 B` canonical wire frame,
 /// `< 100 ns` worker verify, zero per-layer elliptic-curve signatures) **strictly after**
 /// `DirectStreamSketch` / `PackedDirectStreamSketch` pre-decrypt verification passes, and releases
 /// `0` ticks whenever a worker response is tampered or rejected.
@@ -4583,6 +4755,12 @@ pub fn ptq1_workers_from_bonsai_weights(
     weights
         .par_iter()
         .map(|w| {
+            if w.quant != BonsaiWeightQuant::Ptq1_0 {
+                return Err(engine_err(format!(
+                    "ptq1_workers_from_bonsai_weights requires PTQ1_0, got {:?} for {}",
+                    w.quant, w.name
+                )));
+            }
             let (tiles, _stats) = transcode_tensor(&w.raw_blocks, w.k, w.n)?;
             Ptq1MatrixWorker::new_with_k(1, w.k as u32, w.n as u32)?.with_weight_tiles(tiles)
         })
@@ -5433,9 +5611,7 @@ impl TcpDarkPouwWorkerBackend {
                     &st.packed_cfg.client_ed448_sk,
                 );
                 let req = QueryPackedCompactBinReq {
-                    channel: st.packed_cfg.channel,
-                    user: st.packed_cfg.user_pk,
-                    deposit_cap: st.packed_cfg.deposit_cap,
+                    tab: st.packed_cfg.channel,
                     seq,
                     fee: st.packed_cfg.fee_per_query,
                     court_id: st.packed_cfg.court_id.to_bytes(),
@@ -8068,6 +8244,38 @@ fn run_fused_projection<B: BonsaiProjectionBackend, const P: usize>(
     fused.split_rows(&y, rows)
 }
 
+/// The gated GDN readout in the head order `ssm_out` is stored in. The mixer computes value heads
+/// tiled (`r * key_heads + kh`, pairing value head `h` with key head `h % key_heads`); a file with
+/// `prism.hadamard.gdn_v_grouped` keeps `ssm_out` grouped by key head (`kh * ratio + r`), which
+/// differs once a key head serves several value heads (`ratio = 3` on 27B, `1` on 2B).
+fn gdn_out_activation(
+    model: &BonsaiGgufModel,
+    gated: Vec<f32>,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let ratio = value_heads / key_heads.max(1);
+    if !model.hadamard.gdn_v_grouped || ratio <= 1 {
+        return gated;
+    }
+    let mut grouped = vec![0f32; gated.len()];
+    for (src_row, dst_row) in gated
+        .chunks_exact(value_heads * head_dim)
+        .zip(grouped.chunks_exact_mut(value_heads * head_dim))
+        .take(rows)
+    {
+        for kh in 0..key_heads {
+            for r in 0..ratio {
+                let (src, dst) = ((r * key_heads + kh) * head_dim, (kh * ratio + r) * head_dim);
+                dst_row[dst..dst + head_dim].copy_from_slice(&src_row[src..src + head_dim]);
+            }
+        }
+    }
+    grouped
+}
+
 /// Evaluate an unrotated F32 linear layer `x * W^T` where `W` is row-major `[out_dim, in_dim]`.
 fn f32_linear_rows(
     x: &[f32],
@@ -8280,6 +8488,8 @@ fn run_layer<B: BonsaiProjectionBackend>(
                     }
                 }
 
+                // Both `ChunkBufClear` and `ClearFp32GdnState` pair tiled value head `h` directly
+                // with key head `h % nk`.
                 for h in 0..nv {
                     beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
                     let g = f64::from(gdn.ssm_a[h])
@@ -8312,6 +8522,7 @@ fn run_layer<B: BonsaiProjectionBackend>(
             for i in 0..rows * vdim {
                 gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
             }
+            let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
             run_projection(model, backend, &gdn.ssm_out, &gated, rows)?
         }
         (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
@@ -8401,6 +8612,8 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                     }
                 }
 
+                // Both `ChunkBufClear` and `ClearFp32GdnState` pair tiled value head `h` directly
+                // with key head `h % nk`.
                 for h in 0..nv {
                     beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
                     let g = f64::from(gdn.ssm_a[h])
@@ -8437,6 +8650,7 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 for i in 0..rows * vdim {
                     gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
                 }
+                let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
                 let attn_out = run_projection(model, backend, &gdn.ssm_out, &gated, rows)?;
                 run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
             })();
@@ -8709,6 +8923,8 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
     } else {
         BonsaiModelState::new_chunkbuf(&model.config, cfg.try_chunk_buf_config()?)
     };
+    let mut steps = Vec::with_capacity(max_new.max(1));
+    let t_step = std::time::Instant::now();
     let (_, mut logits) = forward_tokens(
         model,
         backend,
@@ -8717,11 +8933,18 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
         cfg.stream_lm_head,
         local_lm_quant,
     )?;
+    steps.push(BonsaiStepReport {
+        rows: prompt_tokens.len(),
+        emitted: max_new.min(1),
+        wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+        stats_after: backend.stats(),
+    });
     let mut generated = Vec::with_capacity(max_new);
     if max_new > 0 {
         let mut next = argmax_f32(&logits);
         generated.push(next);
         for _ in 1..max_new {
+            let t_step = std::time::Instant::now();
             let (_, step_logits) = forward_tokens(
                 model,
                 backend,
@@ -8733,6 +8956,12 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
             logits = step_logits;
             next = argmax_f32(&logits);
             generated.push(next);
+            steps.push(BonsaiStepReport {
+                rows: 1,
+                emitted: 1,
+                wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+                stats_after: backend.stats(),
+            });
         }
     }
     if state.total_gdn_wraps() != 0 {
@@ -8750,6 +8979,7 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
         final_logits: logits,
         text,
         stats: backend.stats(),
+        steps,
     })
 }
 
@@ -8842,6 +9072,7 @@ pub(crate) mod tests {
             k,
             n,
             rotated,
+            quant: BonsaiWeightQuant::Ptq1_0,
             raw_blocks: raw,
         }
     }
@@ -8886,6 +9117,7 @@ pub(crate) mod tests {
             k,
             n,
             rotated,
+            quant: BonsaiWeightQuant::Ptq1_0,
             raw_blocks: raw,
         }
     }
@@ -8918,6 +9150,7 @@ pub(crate) mod tests {
             inverse_weight_names: vec!["token_embd.weight".into()],
             sign_widths: vec![d as u32, inter as u32],
             sign_values,
+            gdn_v_grouped: false,
         };
 
         let make_attn = |l: usize, seed: &mut u64| -> BonsaiLayerWeights {
@@ -12999,5 +13232,119 @@ pub(crate) mod tests {
             DISPUTE58_STANDALONE_PROOF_MAX_BYTES,
             out_a.ed448_verification.cursor_steps,
         );
+    }
+
+    #[test]
+    fn q4_0_mtp_blk64_reference_and_inprocess_stream_speculative_parity() {
+        let mut seed = 0x64_0400u64;
+        let mut model = synth_bonsai_model(true, &mut seed);
+        let synth_q4 = |name: &str, k: usize, n: usize, scale: f32, rotated: bool, s: &mut u64| -> BonsaiPtq1Weight {
+            let kb = k / Q4_0_BLOCK_ELEMS;
+            let mut raw = Vec::with_capacity(n * kb * Q4_0_BLOCK_BYTES);
+            for col in 0..n {
+                for bl in 0..kb {
+                    let jitter = 0.7 + 0.5 * ((lcg(s) % 100) as f32 / 100.0);
+                    let mut d_bits = f32_to_f16_pos(scale * jitter);
+                    if (col + bl) % 2 == 0 {
+                        d_bits |= 0x8000; // negative f16 scale, matching ggml Q4_0
+                    }
+                    raw.extend_from_slice(&d_bits.to_le_bytes());
+                    for _ in 0..16 {
+                        raw.push((lcg(s) & 0xFF) as u8);
+                    }
+                }
+            }
+            BonsaiPtq1Weight {
+                name: name.to_string(),
+                k,
+                n,
+                rotated,
+                quant: BonsaiWeightQuant::Q4_0,
+                raw_blocks: raw,
+            }
+        };
+        // Replace all MTP linear projections with unrotated Q4_0 tensors (mirroring real 27B-mtp blk.64).
+        let cfg = model.config.clone();
+        let d = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let ahd = cfg.head_dim;
+        let mtp = model.mtp.as_mut().expect("mtp present");
+        let b = mtp.layer_index;
+        mtp.eh_proj = synth_q4(&format!("blk.{b}.nextn.eh_proj.weight"), 2 * d, d, 0.04, false, &mut seed);
+        if let BonsaiMixerWeights::FullAttn(ref mut attn) = mtp.block.mixer {
+            attn.in_proj = BonsaiFusedProj::fuse(vec![
+                synth_q4(&format!("blk.{b}.attn_q.weight"), d, 2 * nh * ahd, 0.04, false, &mut seed),
+                synth_q4(&format!("blk.{b}.attn_k.weight"), d, nkv * ahd, 0.04, false, &mut seed),
+                synth_q4(&format!("blk.{b}.attn_v.weight"), d, nkv * ahd, 0.04, false, &mut seed),
+            ])
+            .unwrap();
+            attn.attn_output = synth_q4(&format!("blk.{b}.attn_output.weight"), nh * ahd, d, 0.04, false, &mut seed);
+        }
+        mtp.block.ffn_gate_up = BonsaiFusedProj::fuse(vec![
+            synth_q4(&format!("blk.{b}.ffn_gate.weight"), d, inter, 0.04, false, &mut seed),
+            synth_q4(&format!("blk.{b}.ffn_up.weight"), d, inter, 0.04, false, &mut seed),
+        ])
+        .unwrap();
+        mtp.block.ffn_down = synth_q4(&format!("blk.{b}.ffn_down.weight"), inter, d, 0.04, false, &mut seed);
+
+        let prompt = [1u32, 5, 9, 13];
+        let run_cfg = BonsaiRunConfig {
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            packed_batch_rows: 4,
+            act_bits: 10,
+            ..BonsaiRunConfig::default()
+        };
+
+        // 1. Reference FP32 sequential vs Q4_0 MTP speculative conveyor must emit identical greedy tokens.
+        let mut ref_seq_be = ClearFp32Backend::default();
+        let ref_seq = generate_greedy(&model, &mut ref_seq_be, &prompt, 4, &run_cfg, true, None).unwrap();
+        let mut ref_mtp_be = ClearFp32Backend::default();
+        let ref_mtp = crate::mtp_conveyor::generate_speculative_blk64(
+            &model,
+            &mut ref_mtp_be,
+            &prompt,
+            4,
+            crate::mtp_conveyor::MtpConveyorConfig {
+                spec_tokens: 3,
+                verify_mode: crate::mtp_conveyor::VerifyMode::Greedy,
+                run_cfg: run_cfg.clone(),
+                use_exact_fp32_gdn: true,
+                local_lm_quant: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ref_mtp.generated_tokens, ref_seq.generated_tokens);
+
+        // 2. Encrypted InProcessStreamReinsPireBackend executes Q4_0 MTP projections cleanly with exact greedy parity.
+        let mut enc_seq_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let enc_seq = generate_greedy(
+            &model,
+            &mut enc_seq_be,
+            &prompt,
+            4,
+            &run_cfg,
+            false,
+            Some((ScaleQuantMode::ColMaxNorm7, 10)),
+        )
+        .unwrap();
+        let mut enc_mtp_be = InProcessStreamReinsPireBackend::new(run_cfg.clone());
+        let enc_mtp = crate::mtp_conveyor::generate_speculative_blk64(
+            &model,
+            &mut enc_mtp_be,
+            &prompt,
+            4,
+            crate::mtp_conveyor::MtpConveyorConfig {
+                spec_tokens: 3,
+                verify_mode: crate::mtp_conveyor::VerifyMode::Greedy,
+                run_cfg,
+                use_exact_fp32_gdn: false,
+                local_lm_quant: Some((ScaleQuantMode::ColMaxNorm7, 10)),
+            },
+        )
+        .unwrap();
+        assert_eq!(enc_mtp.generated_tokens, enc_seq.generated_tokens);
+        assert!(enc_mtp.conveyor_stats.rounds >= 1);
     }
 }

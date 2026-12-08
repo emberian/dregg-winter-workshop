@@ -1,49 +1,73 @@
 # SBF Footprint & Compute Unit Benchmarks
 
-All measurements below were captured with `cargo-build-sbf 4.0.0` (`--arch v3`, SBPFv3), live Solana Devnet (`4.5.0-rc.1`), `solana-test-validator 4.0.2`, and `litesvm` (`Agave 4.3.2`) against the two compiled `#![no_std]` zero-allocator Pinocchio `0.12.0` binaries (`pinocchio::no_allocator!()`, `0 B` heap).
+Both on-chain programs are `#![no_std]` Pinocchio `0.12.0` programs built with `pinocchio::no_allocator!()` (`0 B` heap) for SBPFv3 (`cargo-build-sbf --arch v3`).
 
-## Compiled SBF Programs (Live on Solana Devnet, SBPFv3)
+Every figure on this page names where it comes from. A figure is one of:
 
-| Program | Devnet Program ID | Size | Heap | Devnet Rent (`SIMD-0437-2`) | SHA-256 (SBPFv3) |
-|---|---|---:|---:|---:|---|
-| `dreggference-program` | [`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`](https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet) | `149,624 B` | `0 B` | `0.385727275 SOL` | `86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7` |
-| `dreggference-col-dispute` | [`CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`](https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet) | `41,824 B` | `0 B` | `0.108142275 SOL` | `5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067` |
+- **Devnet**: compute units consumed by the linked finalized Solana Devnet transaction.
+- **LiteSVM**: a value printed by the named test as `CU[...]`. The tests print these values and do not assert them; re-run the test to measure the tree you have built.
+- **Derived**: computed from syscall pricing, not from a transaction.
+- **not yet measured**: no recorded figure exists.
 
-Both programs are deployed as standard `BPFLoaderUpgradeab1e` programs (`100%` rent reclaimable via `solana program close`).
+## Devnet Programs
+
+| Program | Devnet Program ID | Size | Rent | SHA-256 |
+|---|---|---:|---:|---|
+| `dreggference-program` | [`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`](https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet) | `149,624 B` | `0.385727275 SOL` | `86a91a428b3a16a0b6d26ccbf56251279b8a05ac408c74989facbcadcb67c7d7` |
+| `dreggference-col-dispute` | [`CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`](https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet) | `41,824 B` | `0.108142275 SOL` | `5b8370758573ece67b3563d373b01ea3acbd53d5677027e0d1f245c3e51af067` |
+
+The binaries at these addresses are not builds of this tree: they do not contain the `DRGTAB01` instructions (opcodes `26..=29`) or the `Dispute58` court. The size and hash of a build of this tree are printed by `scripts/localnet_validator_smoke.sh` at startup. Both programs are upgradeable-loader programs, so their rent is reclaimable with `solana program close`.
 
 ## Instruction Compute Units
 
-| Program | Instruction | LiteSVM CU (SBPFv3) | Live Devnet CU (`4.5.0-rc.1`) | Finalized Devnet Tx / Notes |
+| Program | Instruction | LiteSVM | Devnet | Source |
 |---|---|---:|---:|---|
-| `dreggference-program` | `INIT_CONFIG` (`op 0`) | `9,569` | **`11,069`** | [`V28ikbsM...MDJLHD`](https://explorer.solana.com/tx/V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD?cluster=devnet) (slot `528954967`) |
-| `dreggference-program` | `REGISTER_MODEL` 2-layer / 401-matrix `ModelManifest` (`op 1`) | `6,572` | **`11,083`** | [`4ySFtULD...BCUWyU`](https://explorer.solana.com/tx/4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU?cluster=devnet) (slot `528955044`, `num_layers=2`) |
-| `dreggference-program` | `BOND_OPERATOR` (`op 2`) | `18,760` | **`18,837`** | [`3F2F8w2V...3UWyFoo`](https://explorer.solana.com/tx/3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo?cluster=devnet) (slot `528955056`, `50k $DREGG`) |
-| `dreggference-program` | `OPEN_CHANNEL` SOL (`op 7`) | — | **`29,713`** | [`2NAXXH3H...T7FRUg3`](https://explorer.solana.com/tx/2NAXXH3H1K6F79e7buKfzzhHdDFFf8WwWdsp1yYcrk8KwV4VpK38rBLseNT1cHc5HSoV4LYoW27jBve6pT7FRUg3?cluster=devnet) (slot `528957958`, adversarial channel) |
-| `dreggference-program` | `OPEN_CHANNEL` `$DREGG` (`op 7`) | `23,719` | **`28,284`** | [`2P2pprxY...C6GsBy`](https://explorer.solana.com/tx/2P2pprxYRaevsZw9t4WtFVrwobTx1rdsF4QEcjmmMgb3CcTyUAJEk8Pfpkqw6hGEKsqZRGAYnaSocXhiDZC6GsBy?cluster=devnet) (tx #1 of 2, slot `528955106`) |
-| `dreggference-program` | `CHECKPOINT_OR_CLOSE_CHANNEL` (`op 8`) | `43,085` | **`42,264`** | [`4zvLeyp8...dSfqGwu`](https://explorer.solana.com/tx/4zvLeyp8tBNQCyGfmG9JkHN8m4vs5vzYJUBkqPxtjXwH1uxX6QSerY7E99fWNCBMR2p4pXPaTw1fWkwGydSfqGwu?cluster=devnet) (tx #2 of 2, `100%` worker payout in `$DREGG`, `100%` rent refunded) |
-| `dreggference-program` | `FORCE_CLOSE_INIT` / `FORCE_CLOSE_FINALIZE` (`op 9/10`) | `2,382` | **`14,575` / `12,882`** | [`55iewPpA...psVVn2`](https://explorer.solana.com/tx/55iewPpAeqeRg6KYiYQQh9QacLh3BgnfJRpuoUVnf9SMrM9QmXYetVDT3Yz8syAjNqyQbkKRPUpLXAmyAPpsVVn2?cluster=devnet) / [`3dZgLSyV...2guf5Y`](https://explorer.solana.com/tx/3dZgLSyVztGHSaGT5LcgELjoWPDXfKGg7ik4Wxs6aag1KCX1ZiHfHwaEa7ek5v5sAfgwvw6rPqLbFb4W5B2guf5Y?cluster=devnet) |
-| `dreggference-program` | `DISPUTE_CHANNEL_PROJECTION` Manifest `K=5120` (`op 11`) | `26,438` | **`28,789`** | [`2bKMsdko...T94BV6if`](https://explorer.solana.com/tx/2bKMsdkoeAE4AEEzwcss8ezuCGCpWT7bAYn3ptWvHJPck4JtKLS7LvfsfR2HX1RGmsfTGShDcDDsZN1yT94BV6if?cluster=devnet) (2-layer `ModelManifest` proof + `WorkerAttest` + `PTJ1` CPI) |
-| `dreggference-program` | `DISPUTE_CHANNEL_PROJECTION` 401-mat Layered `K=17408` (`op 11`) | `26,599` | — | Verifies 9-sibling `layer_root` + 9-sibling `ModelManifest` proof + wide `202 B` `PTJ1` CPI |
-| `dreggference-program` | `DISPUTE_CHANNEL_PROJECTION` MMR+64L `K=6144` (`op 11`) | `20,770` | — | Verifies 64-layer `layer_root` + 100-leaf `ReceiptMmr` proof |
-| `dreggference-col-dispute` | `RESOLVE_CELL` `K=5120` (`op 4`) | `132,089` | **`132,110`** | [`3q8asgwv...WUrcWDH`](https://explorer.solana.com/tx/3q8asgwvxPxsTRLQvbkkJLbBXZX1sdveDnHiMPfFez8A5KCprhzfsqNQTUn5eNMdCFNyzrcRAUJvUmfMnWUrcWDH?cluster=devnet) (slot `528958579`, `40` tiles, exact mod `Q5`) |
-| `dreggference-col-dispute` | `RESOLVE_CELL` `K=17408` (`op 4`) | `443,275` | — | Exact single-column `PTQ1_0` dot product mod `Q5` (`136` tiles, wide Bonsai MLP) |
-| `dreggference-program` | `SLASH_FROM_CHANNEL_DISPUTE` (`op 12`) | `34,905` | **`32,145`** | [`5dsMRtDN...YQUY3u`](https://explorer.solana.com/tx/5dsMRtDNh9C7jvihCdpBY85tr9x9H262iWpqmDYRRgKhWWfYYccct7wqM6as3SZfpoDMmG5YQzJ6YYvAzwYQUY3u?cluster=devnet) (`50/50` `12,500`/`12,500 $DREGG` + `DRGCSL01`) |
-| `dreggference-col-dispute` | `CLOSE` `PTC1` + `PTJ1` (`op 5`) | — | Finalized | [`5PRSd7pC...XDpWq4`](https://explorer.solana.com/tx/5PRSd7pC29VLECsuhjGPucU7bwJXVzTjY6PaYK2QMz8cLiuF9p9yitNu9QLHdoMU3bUyENXtbG1KkngqFWXDpWq4?cluster=devnet) (`100%` court rent reclaimed after slash) |
-| `dreggference-program` | `DISPUTE_WINNING_TILE` `H_128` 1-matrix / 401-mat manifest (`op 6`) | `671,950` / `673,868` | — | Deactivates inadmissible Walsh-Hadamard `H_128` model or manifest PDA |
-| `dreggference-program` | `DISPUTE_WINNING_TILE` honest reject (minor `sel=0` / full Kron `sel=14`) | `534,645` / `256,442` | — | Rejects false dispute against honest `PTQ1_0` tile; Kronecker exits at column 12 |
+| `dreggference-program` | `INIT_CONFIG` (op `0`) | `9,569` | `11,069` | `svm_e2e` `CU[init_config]`; tx [`V28ikbsM...MDJLHD`](https://explorer.solana.com/tx/V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD?cluster=devnet) |
+| `dreggference-program` | `REGISTER_MODEL` (op `1`) | `6,572` | `11,083` | `svm_e2e` `CU[register_model]`; tx [`4ySFtULD...BCUWyU`](https://explorer.solana.com/tx/4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU?cluster=devnet) (`num_layers = 2`) |
+| `dreggference-program` | `BOND_OPERATOR` (op `2`) | `18,760` | `18,837` | `svm_e2e` `CU[bond_operator]`; tx [`3F2F8w2V...3UWyFoo`](https://explorer.solana.com/tx/3F2F8w2VEwcSJFyxLgq4ZniLuiuiBswdkVJw72Xe8RMhH2hMmtwwhDBjJkQYU3SDcUrQreG8T57SRhFb83UWyFoo?cluster=devnet) |
+| `dreggference-program` | `DISPUTE_WINNING_TILE` (op `6`), inadmissible `H_128` tile, one-matrix model / 401-matrix manifest | `671,950` / `673,868` | not yet measured | `svm_e2e` `CU[dispute_winning_tile ...]` |
+| `dreggference-program` | `DISPUTE_WINNING_TILE` (op `6`), honest tile rejected, selector `0` / selector `14` | `534,645` / `256,442` | not yet measured | `svm_e2e` `CU[dispute_winning_tile honest reject sel=..]` |
+| `dreggference-program` | `OPEN_BOND_DISPUTE` (op `14`) | not yet measured | not yet measured | printed by `svm_e2e` as `CU[open_bond_dispute CPI Dispute58]` |
+| `dreggference-program` | `SETTLE_BOND_SLASH` (op `15`) | not yet measured | not yet measured | printed by `svm_e2e` as `CU[settle_bond_slash 50/50]` |
+| `dreggference-program` | `RELEASE_BOND_DISPUTE` (op `16`) | not yet measured | not yet measured | |
+| `dreggference-program` | `OPEN_ANON_POOL_TAB` (op `19`) | not yet measured | not yet measured | |
+| `dreggference-program` | `REGISTER_OPERATOR_NODE_ID`, `OPEN` / `STEP` / `FINALIZE_ED448_FRAUD_SLASH` (ops `22..=25`) | each transaction `<= 1,350,000` | not yet measured | bound asserted per transaction by `svm_e2e` (`TX_CU_BUDGET`), under the `1,400,000` per-transaction ceiling |
+| `dreggference-program` | `OPEN_PQ_TAB` (op `26`), SOL | not yet measured | not yet measured | |
+| `dreggference-program` | `OPEN_PQ_TAB` (op `26`), Token-2022 / SPL | not yet measured | not yet measured | |
+| `dreggference-program` | `CLAIM_PQ_TAB_TICKS` (op `27`), SOL | not yet measured | not yet measured | hashing alone: `137 CU` per step (derived) |
+| `dreggference-program` | `CLAIM_PQ_TAB_TICKS` (op `27`), Token-2022 / SPL | not yet measured | not yet measured | hashing alone: `137 CU` per step (derived) |
+| `dreggference-program` | `INITIATE_TAB_EXPIRY` (op `28`) | not yet measured | not yet measured | |
+| `dreggference-program` | `FINALIZE_TAB_EXPIRY` (op `29`), SOL and token | not yet measured | not yet measured | |
+| `dreggference-col-dispute` | every `Dispute58` round | `< 50,000` | not yet measured | bound asserted by `svm_dispute58` (`ROUND_CU_CEILING`) |
 
-## Wire & Zero-Weight Sketch Measurements (`Everyday80`, `n = 2048`)
+### `CLAIM_PQ_TAB_TICKS` hashing cost (derived)
 
-| Artifact / Flow | Measured Size | Notes |
+One PayWord step is one `sol_keccak256` call over a `104 B` input: `85 CU` base plus `52 CU` for the bytes, `137 CU` per step. A claim verifies at most `4,096` steps, so the hashing of a full checkpoint is `4,096 * 137 = 561,152 CU` (about `0.6M CU`), and such a claim needs a compute-budget instruction above the `200,000 CU` default. This figure is stated in the `dregg-tab` crate documentation and excludes account loading, the split, and the transfers.
+
+## Wire Sizes
+
+Sizes fixed by constants in the source.
+
+| Artifact | Size | Constant |
 |---|---:|---|
-| `DRGBIN01` `StageKsk` (`Everyday80` / `Standard128`) | `54.0 KiB` / `108.0 KiB` | Exact 54-bit packed `KskUpload`, triggers background wavefront `H' * vec(ksk)` |
-| `DRGBIN01` `QueryCompact` (stream happy path, `N = 128`, `n = 2048`) | `14,036 B` measured on `hfhss` `7cec26f` (padded `b*`); about `1.1 KB` since `bf148c6` sends only the live columns and the `y_root` | `0 B` of `Y`; `1` persistent TCP socket across all session frames |
-| `DRGSKT02` signed zero-weight sketch bundle (`5120 x 128`, `Everyday80`) | size printed by `export-sketch` | Contains `ModelManifest`, `StreamMaskPublic`, a `SketchBundle` (layer record and `DirectStreamSketch`), and compact `StageSettledVerifier` (`0 B` raw weights on Tier M / Tier P clients) |
+| `DTIK0001` tick frame | `108 B` | `TAB_TICK_WIRE_BYTES` |
+| `DVCH0001` voucher | `108 B` | `TAB_VOUCHER_WIRE_BYTES` |
+| PayWord step input | `104 B` | `PAYWORD_INPUT_BYTES` |
+| `DRGTAB01` escrow account | `416 B` | `TabEscrow::LEN` |
+| `OPEN_PQ_TAB` body | `197 B` | `OpenPqTabArgs::LEN` |
+| `CLAIM_PQ_TAB_TICKS` body | `36 B` | `ClaimPqTabArgs::LEN` |
+| `OPEN_ANON_POOL_TAB` body | `350 B` | `OpenAnonPoolTabArgs::BODY_LEN` |
+| `StreamReceipt` | `232 B` | `StreamReceipt::LEN` |
+| Query authorization message | `135 B` | `QAUTH_MESSAGE_LEN` |
+| `Everyday80` key-switch upload per row | `118,784 B` | `StreamParams::upload_bytes_per_row` (asserted in `inference.rs` tests) |
+| `DRGSKT03` sketch bundle | printed by `export-sketch` | depends on the model |
 
-## Reproducing Benchmarks
+## Reproducing
 
 ```bash
+cargo-build-sbf --arch v3 --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy
+cargo-build-sbf --arch v3 --manifest-path crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir target/deploy
 cargo test --release -p dreggference-sdk --test svm_e2e -- --nocapture
-cargo test --release -p dreggference-node --test http_channel_e2e -- --nocapture
+cargo test --release -p dreggference-col-dispute --test svm_dispute58 -- --nocapture
 ./scripts/localnet_validator_smoke.sh
 ```

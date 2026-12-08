@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
-use dreggference_wire::channel::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN, STREAM_RECEIPT_DOMAIN};
+use dreggference_wire::receipt::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN, STREAM_RECEIPT_DOMAIN};
 use thiserror::Error;
 
 /// Default bounded cache size for [`WorkerEd448Signer`] (`65_536` recent `(channel, seq)` slots).

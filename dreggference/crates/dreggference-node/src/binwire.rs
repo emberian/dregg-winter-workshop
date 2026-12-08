@@ -17,10 +17,9 @@ use dark_pouw::stream_reinspire::{
     StreamResponse, Q_STREAM, STREAM_Q_BITS,
 };
 use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
-use dreggference_wire::channel::{ChannelState, Projection};
 use dreggference_wire::tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES};
 
-use crate::channel::{Acknowledgement, AttestedResponse, CoSigned};
+use crate::stream_dispute::{SignedStreamReceipt, SIGNED_STREAM_RECEIPT_WIRE_BYTES};
 use crate::worker_ed448::{
     WorkerQueryAuth, WorkerStreamReceipt, WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES,
 };
@@ -34,8 +33,9 @@ pub const OP_INFO: u8 = 0;
 pub const OP_STREAM_PARAMS: u8 = 1;
 pub const OP_STAGE_KSK: u8 = 2;
 pub const OP_QUERY_COMPACT: u8 = 3;
-pub const OP_ACK: u8 = 5;
-pub const OP_SETTLE: u8 = 7;
+/// Client to worker: land the worker's highest verified voucher of one escrow on chain as
+/// `CLAIM_PQ_TAB_TICKS` checkpoints (JSON `TabClaimRequest` / `TabClaimResponse`).
+pub const OP_CLAIM_TAB: u8 = 7;
 /// Client to worker: pre-stage one shared `KskUpload` for multi-row packed `PackedStreamServerLayer`.
 pub const OP_STAGE_PACKED_KSK: u8 = 10;
 /// Client to worker: execute a multi-row `PackedStreamBatchQuery`, returning `b*`-only
@@ -273,12 +273,15 @@ impl StageKskBin {
     }
 }
 
+/// `OP_QUERY_COMPACT` request: one stream query billed to the `DRGTAB01` escrow `tab`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryBinReq {
-    pub channel: [u8; 32],
-    pub user: [u8; 32],
-    pub deposit_cap: u64,
+    /// Escrow the query is billed to; the worker serves it only if it holds a verifier for it.
+    pub tab: [u8; 32],
     pub seq: u64,
     pub fee: u64,
+    /// Slot floor the worker's receipt must not be dated below.
+    pub min_slot: u64,
     pub m_rows: u32,
     pub session_id: Option<String>,
     /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
@@ -288,12 +291,11 @@ pub struct QueryBinReq {
 impl QueryBinReq {
     pub fn encode(&self) -> Vec<u8> {
         let sid = self.session_id.as_deref().unwrap_or("").as_bytes();
-        let mut out = Vec::with_capacity(32 + 32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len());
-        out.extend_from_slice(&self.channel);
-        out.extend_from_slice(&self.user);
-        out.extend_from_slice(&self.deposit_cap.to_le_bytes());
+        let mut out = Vec::with_capacity(32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len());
+        out.extend_from_slice(&self.tab);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.fee.to_le_bytes());
+        out.extend_from_slice(&self.min_slot.to_le_bytes());
         out.extend_from_slice(&self.m_rows.to_le_bytes());
         out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
         out.extend_from_slice(sid);
@@ -303,11 +305,10 @@ impl QueryBinReq {
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
-        let channel = read_arr::<32>(&mut src)?;
-        let user = read_arr::<32>(&mut src)?;
-        let deposit_cap = read_u64(&mut src)?;
+        let tab = read_arr::<32>(&mut src)?;
         let seq = read_u64(&mut src)?;
         let fee = read_u64(&mut src)?;
+        let min_slot = read_u64(&mut src)?;
         let m_rows = read_u32(&mut src)?;
         let sid_len = usize::from(read_u16(&mut src)?);
         let session_id = if sid_len == 0 {
@@ -325,11 +326,10 @@ impl QueryBinReq {
             return Err(NodeError::Serialization("trailing bytes in QueryBinReq".into()));
         }
         Ok(Self {
-            channel,
-            user,
-            deposit_cap,
+            tab,
             seq,
             fee,
+            min_slot,
             m_rows,
             session_id,
             query,
@@ -337,112 +337,28 @@ impl QueryBinReq {
     }
 }
 
-/// **Stream query response**: the attested receipt, then `b*` at `STREAM_Q_BITS` bits per coefficient and the
-/// `32`-byte `y_root` (`0 B` of `Y`).
+/// **Stream query response**: the worker's `296 B` signed `StreamReceipt`, then `b*` at
+/// `STREAM_Q_BITS` bits per coefficient and the `32`-byte `y_root` (`0 B` of `Y`).
 pub struct QueryCompactBinResp {
-    pub attested: AttestedResponse,
+    pub receipt: SignedStreamReceipt,
     pub resp: StreamResponse,
 }
 
 impl QueryCompactBinResp {
-    pub fn encode(attested: &AttestedResponse, resp: &StreamResponse) -> Vec<u8> {
-        let mut out = Vec::with_capacity(196 + resp.wire_bytes());
-        write_attested_header(&mut out, attested);
+    pub fn encode(receipt: &SignedStreamReceipt, resp: &StreamResponse) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SIGNED_STREAM_RECEIPT_WIRE_BYTES + resp.wire_bytes());
+        out.extend_from_slice(&receipt.to_bytes());
         out.extend_from_slice(&resp.to_bytes());
         out
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
-        let attested = read_attested_header(&mut src)?;
+        let receipt = SignedStreamReceipt::from_bytes(take(&mut src, SIGNED_STREAM_RECEIPT_WIRE_BYTES)?)
+            .ok_or_else(|| NodeError::Serialization("malformed SignedStreamReceipt".into()))?;
         let resp = StreamResponse::from_bytes(src)
             .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?;
-        Ok(Self { attested, resp })
+        Ok(Self { receipt, resp })
     }
-}
-
-fn write_attested_header(out: &mut Vec<u8>, a: &AttestedResponse) {
-    out.extend_from_slice(&a.seq.to_le_bytes());
-    out.extend_from_slice(&a.projection.model_id.to_le_bytes());
-    out.extend_from_slice(&a.projection.m.to_le_bytes());
-    out.extend_from_slice(&a.projection.n.to_le_bytes());
-    out.extend_from_slice(&a.projection.prompt_root);
-    out.extend_from_slice(&a.projection.response_root);
-    out.extend_from_slice(&a.fee.to_le_bytes());
-    out.extend_from_slice(&a.aux_tag);
-    out.extend_from_slice(&a.attestation);
-}
-
-fn read_attested_header(src: &mut &[u8]) -> Result<AttestedResponse, NodeError> {
-    let seq = read_u64(src)?;
-    let model_id = read_u64(src)?;
-    let m = read_u32(src)?;
-    let n = read_u32(src)?;
-    let prompt_root = read_arr::<32>(src)?;
-    let response_root = read_arr::<32>(src)?;
-    let fee = read_u64(src)?;
-    let aux_tag = read_arr::<32>(src)?;
-    let attestation = read_arr::<64>(src)?;
-    Ok(AttestedResponse {
-        seq,
-        projection: Projection {
-            model_id,
-            m,
-            n,
-            prompt_root,
-            response_root,
-        },
-        fee,
-        aux_tag,
-        attestation,
-    })
-}
-
-pub fn encode_ack_bin_req(channel: &[u8; 32], ack: &Acknowledgement) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + ChannelState::LEN + 64);
-    out.extend_from_slice(channel);
-    out.extend_from_slice(&ack.state.encode());
-    out.extend_from_slice(&ack.user_signature);
-    out
-}
-
-pub fn decode_ack_bin_req(mut src: &[u8]) -> Result<([u8; 32], Acknowledgement), NodeError> {
-    let channel = read_arr::<32>(&mut src)?;
-    let state = ChannelState::decode(take(&mut src, ChannelState::LEN)?)
-        .ok_or_else(|| NodeError::Serialization("invalid ChannelState".into()))?;
-    let user_signature = read_arr::<64>(&mut src)?;
-    if !src.is_empty() {
-        return Err(NodeError::Serialization("trailing bytes in AckBinReq".into()));
-    }
-    Ok((
-        channel,
-        Acknowledgement {
-            state,
-            user_signature,
-        },
-    ))
-}
-
-pub fn encode_cosigned_bin(cs: &CoSigned) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ChannelState::LEN + 128);
-    out.extend_from_slice(&cs.state.encode());
-    out.extend_from_slice(&cs.user_signature);
-    out.extend_from_slice(&cs.worker_signature);
-    out
-}
-
-pub fn decode_cosigned_bin(mut src: &[u8]) -> Result<CoSigned, NodeError> {
-    let state = ChannelState::decode(take(&mut src, ChannelState::LEN)?)
-        .ok_or_else(|| NodeError::Serialization("invalid ChannelState".into()))?;
-    let user_signature = read_arr::<64>(&mut src)?;
-    let worker_signature = read_arr::<64>(&mut src)?;
-    if !src.is_empty() {
-        return Err(NodeError::Serialization("trailing bytes in CoSigned".into()));
-    }
-    Ok(CoSigned {
-        state,
-        user_signature,
-        worker_signature,
-    })
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -540,9 +456,8 @@ impl StagePackedKskBin {
 /// `WorkerQueryAuth` and `court_id` for standalone `Dispute58` (`DRGD58OP1`) receipts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryPackedCompactBinReq {
-    pub channel: [u8; 32],
-    pub user: [u8; 32],
-    pub deposit_cap: u64,
+    /// `DRGTAB01` escrow the query is billed to (all-zero for an unbilled query).
+    pub tab: [u8; 32],
     pub seq: u64,
     pub fee: u64,
     pub court_id: [u8; 32],
@@ -566,11 +481,9 @@ impl QueryPackedCompactBinReq {
             0
         };
         let mut out = Vec::with_capacity(
-            32 + 32 + 8 * 3 + 32 + 8 + 2 + sid.len() + 1 + auth_bytes + 4 + q_bytes.len(),
+            32 + 8 * 2 + 32 + 8 + 2 + sid.len() + 1 + auth_bytes + 4 + q_bytes.len(),
         );
-        out.extend_from_slice(&self.channel);
-        out.extend_from_slice(&self.user);
-        out.extend_from_slice(&self.deposit_cap.to_le_bytes());
+        out.extend_from_slice(&self.tab);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.fee.to_le_bytes());
         out.extend_from_slice(&self.court_id);
@@ -590,9 +503,7 @@ impl QueryPackedCompactBinReq {
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
-        let channel = read_arr::<32>(&mut src)?;
-        let user = read_arr::<32>(&mut src)?;
-        let deposit_cap = read_u64(&mut src)?;
+        let tab = read_arr::<32>(&mut src)?;
         let seq = read_u64(&mut src)?;
         let fee = read_u64(&mut src)?;
         let court_id = read_arr::<32>(&mut src)?;
@@ -627,9 +538,7 @@ impl QueryPackedCompactBinReq {
         let query = PackedStreamBatchQuery::from_bytes(q_bytes)
             .ok_or_else(|| NodeError::Serialization("malformed PackedStreamBatchQuery".into()))?;
         Ok(Self {
-            channel,
-            user,
-            deposit_cap,
+            tab,
             seq,
             fee,
             court_id,
@@ -849,9 +758,7 @@ mod packed_and_tab_codec_tests {
             b_packed: (0..32i64).map(|i| i - 16).collect(),
         };
         let req = QueryPackedCompactBinReq {
-            channel: [0xAA; 32],
-            user: [0xBB; 32],
-            deposit_cap: 100_000,
+            tab: [0xAA; 32],
             seq: 7,
             fee: 50,
             court_id: [0xCC; 32],
@@ -925,6 +832,56 @@ mod packed_and_tab_codec_tests {
         let enc_ack = ack.encode();
         assert_eq!(PayTabTickBinResp::decode(&enc_ack).unwrap(), ack);
         assert!(PayTabTickBinResp::decode(&enc_ack[..15]).is_err());
+    }
+
+    #[test]
+    fn tab_billed_query_and_signed_receipt_response_roundtrip() {
+        let req = QueryBinReq {
+            tab: [0xA7; 32],
+            seq: 3,
+            fee: 77,
+            min_slot: 9_000,
+            m_rows: 2,
+            session_id: Some("sess-1".into()),
+            query: vec![1, 2, 3, 4, 5],
+        };
+        let enc = req.encode();
+        assert_eq!(QueryBinReq::decode(&enc).unwrap(), req);
+        assert!(QueryBinReq::decode(&enc[..enc.len() - 1]).is_err());
+        let mut trailing = enc.clone();
+        trailing.push(0);
+        assert!(QueryBinReq::decode(&trailing).is_err());
+
+        let worker_sk = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+        let receipt = SignedStreamReceipt::sign(
+            dreggference_wire::receipt::StreamReceipt {
+                tab: req.tab,
+                worker: worker_sk.verifying_key().to_bytes(),
+                model_id: 5,
+                matrix_idx: 0,
+                m_rows: 2,
+                seq: 3,
+                issued_slot: 9_000,
+                query_root: [0x11; 32],
+                ksk_root: [0x22; 32],
+                y_root: [0x33; 32],
+                b_star_root: [0x44; 32],
+                fee: 77,
+            },
+            &worker_sk,
+        );
+        let resp = StreamResponse {
+            rows: 2,
+            n_cols: 3,
+            b_star: (0..6u64).map(|i| i * 31).collect(),
+            y_root: [0x55; 32],
+        };
+        let wire = QueryCompactBinResp::encode(&receipt, &resp);
+        let dec = QueryCompactBinResp::decode(&wire).unwrap();
+        assert_eq!(dec.receipt, receipt);
+        assert!(dec.receipt.verify_worker_sig());
+        assert_eq!((dec.resp.rows, dec.resp.n_cols, &dec.resp.b_star), (2, 3, &resp.b_star));
+        assert!(QueryCompactBinResp::decode(&wire[..SIGNED_STREAM_RECEIPT_WIRE_BYTES - 1]).is_err());
     }
 }
 

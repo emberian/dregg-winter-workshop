@@ -15,7 +15,7 @@ use dreggference_sdk::{
     ix_loader_write_buffer, loader_program_address, model_pda, operator_bond_pda, registry_pda,
     LOADER_BUFFER_HEADER, LOADER_WRITE_CHUNK,
 };
-use dreggference_wire::channel::Channel;
+use dreggference_wire::tab_escrow::TabEscrow;
 use dreggference_wire::protocol::{
     ModelRecord, OperatorBond, OperatorRegistry, ProtocolConfig,
 };
@@ -158,13 +158,14 @@ pub trait ChainClient {
             .ok_or_else(|| ChainError::Decode(format!("failed to unpack OperatorBond {operator}")))
     }
 
-    fn fetch_channel(&self, channel_addr: &Address) -> Result<Option<Channel>, ChainError> {
-        match self.get_account_data(channel_addr)? {
+    /// The `DRGTAB01` escrow at `tab`, or `None` if no account (or a shorter one) is there.
+    fn fetch_tab(&self, tab: &Address) -> Result<Option<TabEscrow>, ChainError> {
+        match self.get_account_data(tab)? {
             None => Ok(None),
-            Some(data) if data.len() < Channel::LEN => Ok(None),
-            Some(data) => Channel::unpack(&data)
+            Some(data) if data.len() < TabEscrow::LEN => Ok(None),
+            Some(data) => TabEscrow::unpack(&data)
                 .map(Some)
-                .ok_or_else(|| ChainError::Decode(format!("failed to unpack Channel {channel_addr}"))),
+                .ok_or_else(|| ChainError::Decode(format!("failed to unpack TabEscrow {tab}"))),
         }
     }
 
@@ -222,7 +223,7 @@ pub struct LiteSvmChainClient {
 impl LiteSvmChainClient {
     pub fn new() -> Self {
         let mut svm = LiteSVM::new();
-        // The same spec-compliant precompile the channel end-to-end harness runs: inline (`0xFFFF`)
+        // The same spec-compliant precompile the tab end-to-end harness runs: inline (`0xFFFF`)
         // and cross-instruction (`Instructions` sysvar) offsets both behave as on Solana L1.
         crate::channel::install_full_ed25519_precompile(&mut svm);
         Self {

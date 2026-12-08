@@ -1,72 +1,179 @@
-# `DRGCHN01` Inference Channels & Single-PDA `ModelManifest`
+# Payment: the `DRGTAB01` PayWord Escrow
 
-`DRGCHN01` moves interactive and batch confidential inference off L1 so a session of `10,000` prompts consumes **2 Solana transactions** (`OPEN_CHANNEL` + `CHECKPOINT_OR_CLOSE_CHANNEL`) and leaves zero permanent PDA rent behind after close.
+The payment channel of `dreggference` is the `DRGTAB01` PayWord escrow. A payer locks a deposit for one bonded worker and one registered model, pays each answered query by revealing hash-chain preimages off chain, and the worker lands its highest preimage on chain. No party signs a per-query payment message.
 
-## Single-PDA `ModelManifest` (`DRGMODL2`, `136 B`)
+Sources: `crates/dreggference-wire/src/tab_escrow.rs` (layouts and the pure state machine), `crates/dreggference-program/src/pq_tab.rs` (on-chain handlers), `crates/dreggference-sdk/src/{pq_tab.rs,pool_tab.rs}` (instruction builders), and `identity/crates/dregg-tab/src/lib.rs` (the hash chain, tick frames, verifier and payers, re-exported as `dreggference_wire::tab_voucher`).
 
-A full 64-layer 27B–70B LLM comprises `256–401` linear projection matrices across heterogeneous widths (`K in {5120, 6144, 10240, 17408}`). Instead of deploying 401 separate `ModelRecord` PDAs, `DRGMODL2` (`136 B`, PDA `["model", model_id_le]`) commits an entire LLM under **1 PDA** via `num_layers: u32`:
+## Account Layout (`416 B`)
 
-- **`num_layers == 1` (Single-Matrix Model):** `ptq1_merkle_root` is the `PTQ1_0` tile Merkle root of a single `dim_k x dim_n` matrix (`dim_k in COURT_WIDTHS`).
-- **`num_layers in 2..=512` (Multi-Matrix `ModelManifest`):** `ptq1_merkle_root` is the binary SHA-256 Merkle root (exact canonical depth `ceil(log2(num_layers)) <= 9`, padded right with `[0u8; 32]`) over `ManifestEntry` leaves:
-  - Leaf: `SHA256("DRGMAN/LEAF/v1" || matrix_idx_u32_le || dim_k_u32_le || dim_n_u32_le || matrix_ptq1_root[32])`
-  - Node: `SHA256("DRGMAN/NODE/v1" || left[32] || right[32])`
-  - `dim_k` and `dim_n` on `ModelRecord` may be `0` for heterogeneous multi-width models; each matrix's exact `(dim_k, dim_n, matrix_ptq1_root)` is proven on dispute in `<= 9` siblings (`<= 288 B`, `< 1,500 CU` of SHA-256).
-  - **Cross-matrix substitution prevention:** When `num_layers > 1`, `DISPUTE_CHANNEL_PROJECTION` requires the worker-signed receipt to cryptographically bind `matrix_idx`:
-    - `DisputedReceipt::Flat`: `aux_tag == SHA256("DRGMAN/AUX/v1" || matrix_idx_u32_le)`.
-    - `DisputedReceipt::Layered` (depth `<= 9`, up to `512` projections per pass): `layer_index == matrix_idx`.
-  - **Manifest admissibility deactivation (`DISPUTE_WINNING_TILE`, `op 6`):** Any inadmissible `128 x 128` tile committed in any matrix `matrix_idx` of a multi-matrix `ModelManifest` can be proven via its tile path + `<= 9`-sibling manifest path, setting `model.block_admissible_flag = 0` on the single PDA.
+PDA seeds: `["pqtab", payer, nonce]`. The PayWord `tab_id` is the escrow's `payword_id` field: the account address, except for an escrow funded from an anonymous pool. Offsets are those written by `TabEscrow::pack`.
 
-## Channel Account Layout (`216 B`)
+| Offset | Bytes | Field | Meaning |
+|---:|---:|---|---|
+| 0 | 8 | discriminator | `DRGTAB01` |
+| 8 | 32 | `payer` | Receives the refund at expiry |
+| 40 | 32 | `nonce` | PDA seed chosen by the payer, or the term commitment of a pool-funded escrow |
+| 72 | 32 | `worker` | `OperatorBond` owner; every claim pays this party |
+| 104 | 32 | `worker_ed448_id` | `OperatorNodeIdentity::operator_id` of the worker |
+| 136 | 32 | `payer_pq_root` | Payer authority root, bound into `chain_id` |
+| 168 | 32 | `allowance_id` | Allowance identifier carried in every tick frame |
+| 200 | 32 | `chain_id` | PayWord domain derived at open |
+| 232 | 32 | `pay_root` | `H^max_ticks(seed)` |
+| 264 | 32 | `last_preimage` | Preimage at `settled_tick` (`pay_root` while `settled_tick == 0`) |
+| 296 | 4 | `settled_tick` | Highest tick claimed on chain (`u32` LE) |
+| 300 | 4 | `max_ticks` | Chain length (`u32` LE, `1..=1,048,576`) |
+| 304 | 8 | `unit_price` | Atomic units of `payment_mint` per tick (`u64` LE) |
+| 312 | 8 | `expiry_slot` | Last slot of the paid session |
+| 320 | 8 | `claim_grace_slots` | Worker claim window after `expiry_slot` (`>= 150`) |
+| 328 | 8 | `expiry_initiated_slot` | Slot of `INITIATE_TAB_EXPIRY` (`0` while open) |
+| 336 | 32 | `payment_mint` | All-zero for SOL lamports, otherwise the SPL / Token-2022 mint |
+| 368 | 8 | `model_id` | Registered model the escrow pays for |
+| 376 | 1 | `status` | `0 = Open`, `1 = Expiring` |
+| 377 | 1 | `bump` | PDA bump of the escrow |
+| 378 | 1 | `payment_decimals` | Decimals of the payment mint (`9` for SOL) |
+| 379 | 1 | `vault_bump` | Bump of the token vault (`0` for a SOL escrow) |
+| 380 | 4 | padding | Zero |
+| 384 | 32 | `payword_id` | The `tab_id` of every PayWord hash and tick frame of this escrow: its own address, or `SHA256("DRGTAB/POOLID/v1" \|\| pool_id \|\| nullifier)` for a pool-funded escrow |
 
-Discriminator: `b"DRGCHN01"`. PDA seeds: `["channel", user, worker, nonce]` where `nonce = open_slot_le(8) || SHA256("DRGCHN/OWNER/v1" || owner)[..24]`.
+## Funding Kinds
 
-| Field | Bytes | Description |
-|---|---:|---|
-| `disc` | 8 | `DRGCHN01` |
-| `user` | 32 | Off-chain Ed25519 signing key (or `keygate` pubkey) |
-| `worker` | 32 | Bonded GPU operator pubkey |
-| `model_id` | 8 | Registered `ModelRecord` / `ModelManifest` ID (`block_admissible_flag == 1` at open) |
-| `payment_mint` | 32 | `[0; 32]` for native SOL, `cfg.dregg_mint` for `$DREGG`, or SPL/Token-2022 mint |
-| `deposit_cap` | 8 | Escrow ceiling (`cum_fee <= deposit_cap`) |
-| `settled_seq` | 8 | Highest settled monotonic sequence number |
-| `settled_cum_fee` | 8 | Cumulative fee already paid to the worker |
-| `settled_mmr_root` | 32 | Latest settled `ReceiptMmr` root |
-| `close_deadline_slot` | 8 | Deadline set by `FORCE_CLOSE_INIT` |
-| `last_dispute_case` | 32 | Most recently opened `PTJ1` case account |
-| `status` | 1 | `0 = Open`, `1 = Closing` |
-| `bump`, `payment_decimals`, `escrow_bump`, padding | 7 | PDA bumps, mint decimals, and 4 zero-padded alignment bytes |
+The deposit is always `max_ticks * unit_price` atomic units of `payment_mint`.
 
-## 127-Byte Signed Channel State & `keygate` Wire Compatibility
+| Kind | Where the deposit sits | Treasury fee on each claim |
+|---|---|---|
+| SOL | Lamports held by the escrow account itself | `treasury_bps` of the net payout (`DEFAULT_TREASURY_BPS = 1,500`) |
+| Token-2022 `$DREGG` (`payment_mint == config.dregg_mint`) | Token vault `["pqtab_vault", tab]`, owned by the escrow PDA | `0` |
+| Any other SPL / Token-2022 mint | Token vault `["pqtab_vault", tab]`, owned by the escrow PDA | `treasury_bps` of the net payout |
 
-Every prompt acknowledgement co-signs the canonical 127-byte message:
+Each instruction has a SOL account list and a longer token account list; the program tells them apart by the account count and rejects a list that does not match the escrow's `payment_mint`.
+
+## Instructions
+
+| Op | Instruction | Signer | Body |
+|---:|---|---|---|
+| 26 | `OPEN_PQ_TAB` | payer | `OpenPqTabArgs` (`197 B`) |
+| 27 | `CLAIM_PQ_TAB_TICKS` | none required | `ClaimPqTabArgs` (`36 B`): `tick_le4 \|\| preimage` |
+| 28 | `INITIATE_TAB_EXPIRY` | none required | empty |
+| 29 | `FINALIZE_TAB_EXPIRY` | none required | empty |
+| 19 | `OPEN_ANON_POOL_TAB` | fee payer | `"DRGPOOL2/VERIFIED_OPEN/v1" (25 B) \|\| PoolOpenClaim (201 B) \|\| PoolTabTerms (92 B) \|\| refund_owner (32 B)` (`350 B`) |
+
+### `OPEN_PQ_TAB`
+
+Accounts (SOL, 7): `payer (signer, writable)`, `tab (writable)`, `config`, `model`, `worker_bond`, `worker_node_id`, `system_program`. A token escrow appends 4: `mint`, `payer_token (writable)`, `vault (writable)`, `token_program`.
+
+`OpenPqTabArgs` is `nonce (32) || allowance_id (32) || pay_root (32) || max_ticks (u32) || unit_price (u64) || expiry_slot (u64) || claim_grace_slots (u64) || payer_pq_root (32) || worker_ed448_id (32) || model_id (u64) || payment_decimals (u8)`.
+
+The program rejects the open unless all of these hold:
+
+- `allowance_id`, `pay_root`, `payer_pq_root` and `worker_ed448_id` are non-zero, `1 <= max_ticks <= 1,048,576`, `unit_price > 0`, `claim_grace_slots >= 150`, `expiry_slot` is in the future, and neither the deposit nor `expiry_slot + claim_grace_slots + 150` overflows `u64`.
+- A SOL escrow declares `payment_decimals == 9`.
+- `worker_node_id` is a proof-of-possession-verified `OperatorNodeIdentity` whose `operator_id` equals `worker_ed448_id`, and its operator holds an active `OperatorBond` of at least the slash penalty floor with no unbonding in progress.
+- `model` is the `ModelRecord` of `model_id`, is admissible (`block_admissible_flag == 1`), and has a width the `Dispute58` court can judge.
+- The payer is not the worker.
+
+The program then creates the escrow PDA, moves the deposit in (a system transfer for SOL; for a token escrow it creates the vault as a token account owned by the escrow PDA and runs `TransferChecked` from `payer_token`), derives `chain_id`, and stores the account with `settled_tick = 0` and `last_preimage = pay_root`.
+
+### `CLAIM_PQ_TAB_TICKS`
+
+Accounts (SOL, 6): `tab (writable)`, `config`, `model`, `worker (writable)`, `treasury (writable)`, `royalty (writable)`. For a token escrow (11) the three payees are token accounts and the list continues with `worker_bond (writable)`, `registry (writable)`, `vault (writable)`, `mint`, `token_program`.
+
+Anyone may submit a claim. The payees are not chosen by the caller: the worker payee must be the escrow's `worker` (or a token account it owns), the treasury payee must be `config.builder_treasury` (or its token account), and the royalty payee must be the model's `creator_royalty_pubkey` (or its token account). A payee whose share is zero is not checked.
+
+### `INITIATE_TAB_EXPIRY`
+
+Accounts (1): `tab (writable)`. Accepted only when the escrow is `Open` and `slot > expiry_slot + claim_grace_slots`. It sets `status = Expiring` and records the current slot in `expiry_initiated_slot`.
+
+### `FINALIZE_TAB_EXPIRY`
+
+Accounts (SOL, 2): `tab (writable)`, `payer (writable)`. A token escrow appends 4: `vault (writable)`, `mint`, `payer_token (writable)`, `token_program`.
+
+Accepted only when the escrow is `Expiring` and `slot >= expiry_initiated_slot + 150`. `payer` must be the escrow's committed payer. A SOL escrow is closed into the payer, which returns the unclaimed deposit and the rent. A token escrow sends the vault's whole balance to `payer_token` (a token account of `payment_mint` owned by the payer), closes the vault into the payer, and then closes the escrow into the payer.
+
+## The PayWord Chain
+
+One step of the chain is one Keccak-256 block (`Keccak-f[1600]`, 24 rounds, rate 136, pad `0x01 .. 0x80`), the function Solana exposes as `sol_keccak256`:
 
 ```text
-b"DRGCHN/STATE/v1" (15 B)
-  || channel_pda     (32 B)
-  || seq             (8 B u64 LE)
-  || cum_fee         (8 B u64 LE)
-  || settled_mmr_root(32 B)
-  || receipt_leaf    (32 B)
+H(x)     = Keccak256("DTABPW01" || tab_id || chain_id || x)      104 B, one block
+pay_root = H^max_ticks(seed)
+tick_k   = H^(max_ticks - k)(seed)                               1 <= k <= max_ticks
+chain_id = SHA256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)
 ```
 
-`dreggference-node query --keygate-sock <PATH>` signs this exact payload via `keygate`'s Unix-socket broker (`{"op":"channel-sign","action":"<base64(dCBOR)>"}`) with action array `[4, channel_id, seq, cum_fee, delta_fee, settled_mmr_root, receipt_leaf, settled_freivalds_ok]` (`TAG_SIGN_CHANNEL_STATE = 4`). The client refuses to call `keygate` unless pre-decrypt verification (`b*`-only Torus Freivalds or `StageSettledVerifier`) has already passed on the worker's response.
+`chain_id` is derived on chain at open from the escrow's `payword_id` (its address, unless pool-funded) and the committed parties, so a chain generated for one escrow, worker, or payer authority does not verify against another. `pay_root` is not an input of `chain_id` because the payer computes `pay_root` from `chain_id`: the payer derives the escrow address from `(payer, nonce)`, computes `chain_id` (`pq_tab_chain_id` in the SDK), walks the chain from its secret seed, and only then sends `OPEN_PQ_TAB`. The payment mint is not an input either; the escrow address already separates escrows.
 
-On-chain `CHECKPOINT_OR_CLOSE_CHANNEL` (`op 8`) and `FORCE_CLOSE_INIT` (`op 9`) require an immediately preceding `Ed25519SigVerify` precompile instruction covering both `(channel.user, msg)` and `(channel.worker, msg)` with RFC 8032 canonical scalar `s < L` and native `sol_curve_group_op` torsion-free point checks (`0 B` heap).
+A payment is a `108 B` tick frame, with no signature:
 
-## Instructions (`op = 7..=13`)
+```text
+"DTIK0001" || tab_id (32) || allowance_id (32) || tick (u32 LE) || preimage (32)
+```
 
-| Op | Instruction | Purpose |
-|---:|---|---|
-| 7 | `OPEN_CHANNEL` | Escrows SOL or SPL/Token-2022 deposit; requires active operator bond and `model.block_admissible_flag == 1` (`1..=512`-matrix `ModelRecord`). |
-| 8 | `CHECKPOINT_OR_CLOSE_CHANNEL` | Verifies 2-of-2 Ed25519 over the 127 B state, pays `delta = cum_fee - settled_cum_fee` (`100/0` in `$DREGG`, `85/15` in SOL/SPL), optionally closes channel + escrow and refunds 100% rent after `OPEN_WINDOW_SLOTS` (`150` slots). |
-| 9 | `FORCE_CLOSE_INIT` | Starts unilateral close (`challenge_window_slots`) if either party stops responding. |
-| 10 | `FORCE_CLOSE_FINALIZE` | Refunds remaining deposit and 100% rent to `owner` once `close_deadline_slot` and `OPEN_WINDOW_SLOTS` have elapsed. |
-| 11 | `DISPUTE_CHANNEL_PROJECTION` | Opens a `PTJ1` case via PDA-signed CPI from either a live `WorkerAttest` or a `ReceiptMmr` inclusion proof (`<= 14` hashes for 10,000 prompts) and flat or up-to-512-layer `layer_root` receipt. When `model.num_layers > 1`, verifies the `<= 9`-sibling `ManifestProof`, binds `matrix_idx`, checks `court_width(dim_k)`, and CPIs into `PTJ1` with `(matrix_ptq1_root, dim_k)`. Locks the worker's bond (`active_challenges += 1`) and escrows `COLUMN_BOND_LAMPORTS` (`0.01 SOL`). |
-| 12 | `SLASH_FROM_CHANNEL_DISPUTE` | After `PTJ1` resolves with verdict `3` (fraud), writes a permanent `DRGCSL01` marker (`["chslash", channel, statement]`), slashes `50%` of the worker's `bonded + unbonding` `$DREGG` (`50/50` challenger bounty / treasury), refunds the opener's `0.01 SOL`, and closes `DisputeRecord`. |
-| 13 | `RELEASE_CHANNEL_DISPUTE` | Closes an expired (`deadline_slot`) or duplicate (`DRGCSL01` exists) `DisputeRecord`, decrements `active_challenges`, and compensates the worker on unproven timeouts. |
+The worker holds a `TabTickVerifier` pinned to `(tab_id, allowance_id, chain_id, pay_root, max_ticks, unit_price)`. For a frame with tick `k` above its highest verified tick `h`, it checks `H^(k - h)(preimage)` against the preimage it holds for `h`, and refuses a frame whose step `k - h` exceeds its step cap before hashing anything. The amount owed to the worker is `highest_tick * unit_price`. The worker's settlement claim is its highest `(tick, preimage)` pair (`TabTickVoucher`, wire magic `DVCH0001`).
 
-## Replay Prevention & Rent Recycling
+Known answers for `tab_id = 32 x 0x11`, `chain_id = 32 x 0x22`, `x = 32 x 0x33`:
 
-- `OPEN_CHANNEL` only accepts a nonce whose embedded `open_slot` satisfies `slot - open_slot <= OPEN_WINDOW_SLOTS` (`150` slots).
-- `close_channel` refuses deletion until `slot > open_slot + OPEN_WINDOW_SLOTS`. Once deleted, the same nonce can never be reopened (`deleted_nonce_cannot_reopen` in `lean/Dreggference/Channel.lean`), preventing replay of historical co-signed states while reclaiming 100% of channel and escrow rent.
-- `dreggference-col-dispute` (`op 5`) rejects closing a `PTJ1` case while its linked `DisputeRecord` still has non-empty data, ensuring no party can destroy court evidence before slash or timeout release.
+```text
+H^1(x) = f1fa36341892a076343dc72bc718bfc0ff295439be1ae69ae1e6a7d98fbd7c15
+H^2(x) = 829270354d8d822ff30ee240d487307f67197ec9f2d144daf73f39b6ed37ae9d
+H^3(x) = b8a3c53a127a0aaa0a6cceeac4797ee09cb84ebea29c242a2cbab7b365fb5230
+```
+
+## Claim Checkpoints and the 4096-Step Cap
+
+`CLAIM_PQ_TAB_TICKS` with `(tick, preimage)` requires `settled_tick < tick <= max_ticks` and `delta = tick - settled_tick <= 4,096` (`MAX_CLAIM_STEP_TICKS`), rejecting a larger step before any hashing. It then checks `H^delta(preimage) == last_preimage`, sets `settled_tick = tick` and `last_preimage = preimage`, and pays `delta * unit_price`.
+
+Each claim therefore hashes only the steps since the previous claim and never re-walks the chain from `pay_root`. One step is one `sol_keccak256` syscall, priced at `85 + 52 = 137 CU`, so a full `4,096`-step checkpoint is about `0.6M CU` of hashing (`dregg-tab` crate documentation; derived from syscall pricing, not a measured transaction).
+
+A worker whose highest tick is more than `4,096` past `settled_tick` lands it as several ascending checkpoints. It needs to keep only its highest preimage: hashing that preimage forward yields the preimage of every earlier tick. `pq_tab_claim_checkpoints` in the SDK computes the list.
+
+## Claim Split
+
+Every claim's payout `delta * unit_price` is divided by `compute_payment_split`:
+
+```text
+creator_royalty = payout * model.royalty_bps / 10,000
+net             = payout - creator_royalty
+treasury_payout = 0                                  if payment_mint == config.dregg_mint
+                = net * config.treasury_bps / 10,000 otherwise
+worker_payout   = net - treasury_payout
+```
+
+The three parts sum to the payout exactly. Token payouts are `TransferChecked` transfers out of the vault signed by the escrow PDA. When the escrow pays `$DREGG` and the worker's `OperatorBond` has auto-compounding enabled, is active, and is not unbonding, the worker's share goes into its bond vault and raises `bonded_amount` and its registry weight; the worker payee account must then be that bond vault.
+
+## Two-Phase Expiry
+
+The refund path has two permissionless steps separated by a public delay:
+
+1. `INITIATE_TAB_EXPIRY` is accepted only once `slot > expiry_slot + claim_grace_slots`.
+2. `FINALIZE_TAB_EXPIRY` is accepted only once `slot >= expiry_initiated_slot + 150` (`MIN_CLAIM_GRACE_SLOTS`).
+
+Claims are accepted in both the `Open` and the `Expiring` state, up to the moment the escrow is finalized. No instruction moves the deposit to the payer before both conditions hold, and neither condition can be met early: the first depends only on terms fixed at open (with `claim_grace_slots >= 150` enforced), and the second on a slot the program itself recorded. A worker holding a valid tick therefore has at least `claim_grace_slots + 150` slots after `expiry_slot` in which a claim lands, whatever the payer does. The initiation is an on-chain state change, so a worker watching the escrow sees it at least `150` slots before the refund is possible.
+
+`FINALIZE_TAB_EXPIRY` refunds `(max_ticks - settled_tick) * unit_price` plus the rent, and only to the committed payer.
+
+## Opening From an Anonymous Pool
+
+`OPEN_ANON_POOL_TAB` (opcode `19`) funds a SOL escrow from a `DRGPOOL2` anonymous pool vault with exactly the pool denomination. Accounts (11): `fee_payer (signer, writable)`, `instructions_sysvar`, `anon_pool`, `pool_vault (writable)`, `pool_nullifier (writable)`, `tab (writable)`, `config`, `model`, `worker_bond`, `worker_node_id`, `system_program`.
+
+The body carries the attested message (the `25 B` domain tag followed by the `201 B` `PoolOpenClaim`), the `92 B` `PoolTabTerms` (`pay_root`, `payer_pq_root`, `max_ticks`, `expiry_slot`, `claim_grace_slots`, `model_id`), and a `refund_owner`. The remaining terms are implied: the deposit is the claim's `amount`, so `unit_price = amount / max_ticks` and `max_ticks` must divide `amount`; `allowance_id` is the claim's spend `nullifier` (the `chan_nym` cannot serve, because it is derived from the escrow address, which commits to the allowance); `worker_ed448_id` is read from the supplied `OperatorNodeIdentity`; `payment_decimals` is `9`.
+
+Nobody signs for the payer in this instruction. The transaction is sent by a relayer (`fee_payer`), and the pool's zero-knowledge open claim, attested by the vault's pinned verifier quorum through the preceding `Ed25519SigVerify` instruction, names only an escrow address (`PoolOpenClaim.channel_pda`). What authorizes the terms is the escrow `nonce`:
+
+```text
+nonce = SHA256("DRGTAB/POOLNONCE/v1" || OpenPqTabArgs[32..197] || refund_owner)
+```
+
+`OpenPqTabArgs[32..197]` is every term after the nonce field: `allowance_id`, `pay_root`, `max_ticks`, `unit_price`, `expiry_slot`, `claim_grace_slots`, `payer_pq_root`, `worker_ed448_id`, `model_id`, `payment_decimals`. The program expands the terms, recomputes this nonce, and requires the account at `claim.channel_pda` to be the PDA `["pqtab", refund_owner, nonce]`. The attested claim fixes the address, the address fixes the nonce, and the nonce fixes every term and the refund recipient. A relayer that substitutes its own `pay_root`, or supplies another worker's identity account (which changes `worker_ed448_id`), produces a different nonce and a different PDA, and the open fails. The escrow's committed payer is `refund_owner`, which may not be zero, the worker, or the pool's `qsag` vault. The open also creates the single-use `["poolnull", pool_id, nullifier]` record, so one pool note funds one escrow.
+
+Because that address commits to `pay_root`, the PayWord chain of a pool-funded escrow cannot be bound to the address (the root would have to be known before the address it determines). Its `payword_id` is `SHA256("DRGTAB/POOLID/v1" || pool_id || nullifier)` (`pool_payword_id`), which the payer knows before the escrow exists; `chain_id` is derived from that id, and every tick frame, query and receipt of the escrow carries it as `tab_id`. A nullifier is spent once per pool, so no two escrows share a `payword_id`.
+
+## Disputes Are Independent of the Escrow
+
+The escrow has no dispute state and no instruction that reverses a claim. A worker that answers falsely is slashed from its `$DREGG` operator bond:
+
+- `OPEN_BOND_DISPUTE` (opcode `14`) takes the worker-signed `StreamReceipt` and the client-signed query authorization, pins the disputed matrix through the model's manifest, and opens a case in the `Dispute58` column court. `SETTLE_BOND_SLASH` (`15`) slashes the bond once the court convicts; `RELEASE_BOND_DISPUTE` (`16`) frees it when the court exonerates or the case is abandoned. None of the three reads or writes an escrow account.
+- `Ed448` fraud slashing (opcodes `23..=25`) convicts a worker from its own `Ed448`-signed statements.
+
+`StreamReceipt.tab` holds the address of the escrow a query was billed to (all-zero for an unbilled query). It is part of the signed receipt digest, and the receipt is slashable whether or not that escrow account still exists.
+
+A client that rejects a response before decrypting reveals no further tick for it, so the worker's highest voucher does not advance for a response the client refused.

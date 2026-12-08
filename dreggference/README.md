@@ -13,18 +13,18 @@ The deployment topology uses what runs affordably today:
 
 | Component | Path | Footprint / Model | Role |
 |---|---|---|---|
-| `dreggference-program` | `crates/dreggference-program/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (`30` opcodes `0..=29`) | Token-2022 `$DREGG` operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices) + `DISPUTE_WINNING_TILE` admissibility court, `DRGCHN01` 2-tx payment channels, `OPEN_BOND_DISPUTE` / `SETTLE_BOND_SLASH` CPI into `Dispute58`, `DRGPOOL2` anonymous Merkle pools, on-chain `Ed448` operator identity + computational-fault / equivocation slashing (`opcodes 22..=25`), and `DRGTAB01` post-quantum `Tab` escrows (`opcodes 26..=29`). |
+| `dreggference-program` | `crates/dreggference-program/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (opcodes `0..=6` and `14..=29`) | Token-2022 `$DREGG` operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices) + `DISPUTE_WINNING_TILE` admissibility court, `OPEN_BOND_DISPUTE` / `SETTLE_BOND_SLASH` bond-direct slashing through a CPI into `Dispute58` (`opcodes 14..=16`), `DRGPOOL2` anonymous Merkle pools, on-chain `Ed448` operator identity + computational-fault / equivocation slashing (`opcodes 22..=25`), and `DRGTAB01` post-quantum `Tab` escrows in SOL, Token-2022 `$DREGG`, or SPL, including their anonymous-pool opening (`opcodes 19`, `26..=29`). |
 | `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `#![no_std]`, `0 B` heap, Pinocchio `0.12.0` (SBPFv3) | 58-bit `Dispute58` fraud court for `StreamReinsPIRe-PTQ1` (adjudicating both Case B `Y = B_in * W mod Q_STREAM` up to `K = 17,408..32,640`, `N <= 248,320`, and Case A `b* - Y = <h_{j*}, ksk_b> mod Q_STREAM` in `4–5` legacy txs `<= 1,213 B <= 1,232 B` MTU with `0` staging buffers). |
-| `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`DRGMODL2`, `DRGCHN01`, `DRGTAB01`, `DRGPOOL2`, `Ed448Job`), `PayWord` tick / voucher frames (`DTIK0001` / `DVCH0001`) and the pure `DRGTAB01` claim / two-phase expiry state machine, `ModelManifest` Merkle codecs, channel state/MMR/512-layer codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
-| `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders (`Dispute58`, `DRGCHN01`, `DRGTAB01`, `DRGPOOL2`, `Ed448` slashing), and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` disputes and on-chain Ed448 fraud slashing). |
-| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Unified confidential Ternary Bonsai 2.5 GGUF runner (`bonsai-infer`, `bonsai-reference`), streaming `PTQ1_0` GGUF v3 importer (`import-gguf`), persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` worker/client (`serve`, `query`, `export-sketch`), `PqTabPayer` / `PqTabWorker` `DRGTAB01` sessions (`channel.rs`), `GrieflessStreamWorkerPool` standby failover (`stream_failover.rs`), `Dispute58` challenger/defense bridge (`stream_dispute.rs`), crash-persistent Ed448 anti-equivocation journal (`worker_ed448.rs`), `keygate` Unix-socket channel signer, and `panzk-passkey` delegation (`passkey.rs`). |
-| `lean/Dreggference/` | `lean/` | Lean 4 | Kernel-checked proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, `DRGCHN01` channel monotonicity, single-PDA `ModelManifest` binding via constructive collision extractors, `Dispute58` arithmetic soundness, and Ed448 slashing bounds. |
+| `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`DRGMODL2`, `DRGTAB01`, `DRGPOOL2`, `Ed448Job`), the pure `DRGTAB01` claim / two-phase expiry state machine over the shared `dregg-tab` `PayWord` core (`DTIK0001` / `DVCH0001`, single-block Keccak-256), signed `StreamReceipt` and bond-direct dispute codecs, `ModelManifest` Merkle codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
+| `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders (`Dispute58` bond-direct disputes, `DRGTAB01`, `DRGPOOL2`, `Ed448` slashing), and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` disputes and on-chain Ed448 fraud slashing). |
+| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Unified confidential Ternary Bonsai 2.5 GGUF runner (`bonsai-infer`, `bonsai-reference`), streaming `PTQ1_0` GGUF v3 importer (`import-gguf`), persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` worker/client (`serve`, `query`, `export-sketch`), escrow commands (`register-node-id`, `open-tab`, `claim-tab`, `expire-tab`), `PqTabPayer` / `PqTabWorker` `DRGTAB01` sessions (`channel.rs`), `GrieflessStreamWorkerPool` standby failover (`stream_failover.rs`), `Dispute58` challenger/defense bridge (`stream_dispute.rs`), crash-persistent Ed448 anti-equivocation journal (`worker_ed448.rs`), and `panzk-passkey` delegation (`passkey.rs`). |
+| `lean/Dreggference/` | `lean/` | Lean 4 | Kernel-checked proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, the `DRGTAB01` escrow (chain binding, deposit conservation, claim window, forgery reduction), single-PDA `ModelManifest` binding via constructive collision extractors, `Dispute58` arithmetic soundness, and Ed448 slashing bounds. |
 
 ## Ternary Bonsai 2.5 (`2B` & `27B` + `blk.64` MTP) Confidential Inference Protocol
 
 ### 1. Streaming GGUF v3 Import & Per-Column `PTQ1_0` Scales (`gguf_import.rs`)
 
-`dreggference-node import-gguf` streams native `PTQ1_0` projection tensors (`26` bytes base-3 packed trits + `f16` group scale per `128`-weight block) directly from a GGUF v3 checkpoint without loading the full model into RAM, parses `prism.hadamard.*` rotation metadata (`v1` unsigned Sylvester `H_1024` on `27B`, `v2` explicit-sign `H_512` with `inverse_weight_names` on `2B`), and transcodes each matrix into `128 x 128` column-tile `.ptq1` files plus `import.json`.
+`dreggference-node import-gguf` streams native `PTQ1_0` projection tensors (`26` bytes base-3 packed trits + `f16` group scale per `128`-weight block) directly from a GGUF v3 checkpoint without loading the full model into RAM, parses `prism.hadamard.*` rotation metadata (`v1` `H_1024` on `27B` and `v2` `H_512` on `2B`, both with explicit per-width signs and `inverse_weight_names`; `gdn_v_grouped` on `27B`), and transcodes each matrix into `128 x 128` column-tile `.ptq1` files plus `import.json`.
 
 Real Bonsai `PTQ1_0` projection tensors span up to `8,880x` dynamic range across output columns on `27B`, while group scales inside any single column `j` remain tightly clustered (median `1.12x` ratio). `gguf_import.rs` therefore normalizes every output column independently rather than per tensor:
 
@@ -38,14 +38,14 @@ Post-Hadamard activations are quantized via exact per-token symmetric `absmax` (
 
 Supported architectures:
 - **Ternary-Bonsai-2.5-2B**: `24` layers (`18 GDN + 6 GQA`), `d = 2048`, `I = 6144`, `H_512` explicit-sign Hadamard, partial NeoX RoPE (`64 @ 1e7`), tied `token_embd.weight` (`248,320` vocab).
-- **Ternary-Bonsai-2.5-27B**: `64` layers (`48 GDN + 16 GQA`), `d = 5120`, `I = 17,408`, `H_1024` unsigned Hadamard, partial NeoX RoPE (`64 @ 1e7`), untied `output.weight` (`248,320` vocab), plus `blk.64` Multi-Token Prediction (MTP) speculative draft block.
+- **Ternary-Bonsai-2.5-27B**: `64` layers (`48 GDN + 16 GQA`), `d = 5120`, `I = 17,408`, `H_1024` explicit-sign Hadamard, GDN with `16` key heads and `48` value heads (value heads tiled over key heads; `ssm_out` grouped by key head, `prism.hadamard.gdn_v_grouped`), partial NeoX RoPE (`64 @ 1e7`), untied `output.weight` (`248,320` vocab). The released `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` counts its MTP block in `block_count = 65` (`nextn_predict_layers = 1`) and stores `blk.64` and `blk.64.nextn.*` in `Q4_0`; only `PTQ1_0` projections are served, so that head is not loaded and `--mtp` refuses the file. The `blk.64` MTP conveyor is exercised on synthetic `PTQ1_0` heads only.
 
 Both `bonsai-infer` and `serve`/`query` default to **`Everyday80`** (`--security 80`) with **`Standard128`** (`--security 128`) opt-in over the 58-bit Proth prime `Q_STREAM = 288,230,373,735,792,641`:
 
 | Profile | Ring & Noise Parameters | Estimated Core-SVP Security | `KskUpload` / Row (58-bit packed) |
 |---|---|---|---|
-| **`Everyday80`** (default, `--security 80`) | `n = 2048`, `q_bits = 58`, `z_bits = 8`, `ell = 8`, `CBD(512)` | `92.2`-bit classical / `80.1`-bit quantum | `116.0 KiB` |
-| **`Standard128`** (`--security 128`) | `n = 4096`, `q_bits = 58`, `z_bits = 8`, `ell = 8`, `CBD(256)` | `234.2`-bit classical / `202.2`-bit quantum | `232.0 KiB` |
+| **`Everyday80`** (default, `--security 80`) | `n = 2048`, `q_bits = 58`, `z_bits = 8`, `ell = 8`, `CBD(512)` error, `CBD(8)` secret | `96.3`-bit classical / `84.2`-bit quantum (`>= 83` after the ring-isometry hybrid shave) | `116.0 KiB` |
+| **`Standard128`** (`--security 128`) | `n = 4096`, `q_bits = 58`, `z_bits = 8`, `ell = 8`, `CBD(256)` error, `CBD(8)` secret | `242.3`-bit classical / `212.7`-bit quantum | `232.0 KiB` |
 
 Over the network, `TcpDarkPouwWorkerBackend` speaks the binary `DPW1` TCP protocol (`MSG_HELLO`, `MSG_REGISTER`, `MSG_SESSION`, `MSG_STREAM_QUERY_AUTH`, `MSG_STREAM_QUERY`, `MSG_OPEN_Y_COL`, `MSG_RECEIPT_INFO`) to an untrusted GPU `dark-pouw-worker`:
 
@@ -62,7 +62,7 @@ Over the network, `TcpDarkPouwWorkerBackend` speaks the binary `DPW1` TCP protoc
   - `--client-tier laptop --weights weights.ptq1`: local read-only POSIX `mmap` + local sketch derivation.
   - `--client-tier mobile --sketch model.sketch [--spec-batch]`: `0 B` raw trunk weights (`DRGSKT03`) + optional local `EdgeSovereignHead` & `SpecBatcher`.
   - `--client-tier browser --sketch model.sketch`: `0 B` raw weights (`DRGSKT03`) and pre-decrypt verification; a rejected response is slashed through `Dispute58` evidence (`stream_dispute.rs`).
-- **Channels & fees:** `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) channels take `0%` protocol fee (`100%` operator payout, optional bond auto-compounding); SOL and other SPL channels split `85%` worker / `15%` treasury. `DRGCHN01` stream-channel states are still Ed25519 co-signed (`127 B` `DRGCHN/STATE/v1`) and anchor the receipt MMR that `DISPUTE_CHANNEL_PROJECTION` opens `Dispute58` cases against; the post-quantum settlement path is `DRGTAB01`. Channel state signatures can be produced locally, through a `keygate` Unix socket (`--keygate-sock`), or under unlinkable `panzk-passkey` `DRGDEL02` / `DRGPOOL2` proofs (`passkey.rs`).
+- **Payment & fees:** every query is paid through a `DRGTAB01` `PayWord` escrow: one `108 B` `DTIK0001` tick per unit, no signature per tick, settled by permissionless `CLAIM_PQ_TAB_TICKS` checkpoints of at most `4096` `sol_keccak256` steps. `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) escrows take `0%` protocol fee (`100%` operator payout net of model royalty, optional bond auto-compounding); SOL and other SPL escrows split `85%` worker / `15%` treasury. Unclaimed funds return to the payer by a two-phase expiry. An escrow can also be opened unlinkably from a `DRGPOOL2` pool under `panzk-passkey` `DRGDEL02` proofs (`passkey.rs`).
 
 ## Measured vs. Modeled Performance & Scope Limits
 
@@ -74,11 +74,19 @@ To keep claims strictly grounded:
 - **LiteSVM SBF `Dispute58` + `Ed448` slashing (`svm_dispute58`, `svm_e2e`):** Compiled SBPFv3 `dreggference_col_dispute.so` executes every `Dispute58` round under `50,000 CU` (well below Solana's `200,000 CU` default) and every transaction `<= 1,213 B <= 1,232 B` legacy MTU; on-chain `Ed448` identity registration and fraud slashing execute within `< 1.4M CU/tx` (`<= 1,121,179 CU/tx` measured in `svm_e2e`).
 - **Live Solana Devnet (prior deployment):** The finalized Devnet transaction table below records a `ModelManifest` and a 2-tx `$DREGG` `DRGCHN01` channel lifecycle (`28,284` + `42,264 CU`) from a build that still carried the retired 40-bit `PTJ1` court, which this tree no longer contains.
 
+- **Live Vulkan packed GPU run paid from a `DRGTAB01` escrow (`bonsai-infer --packed-gpu 8 --tab-session`):** client and `llama-dark-pouw-worker` on one host over loopback (AMD Ryzen AI 9 HX PRO 370, Radeon 890M, RADV `STRIX1`, Vulkan `1.4.335`), `Everyday80`, `R = 8`, `act_bits = 10`, local `lm_head`, prompt `"The capital of France is"`. Every number below is from that run; none is a projection to other hardware.
+  - **2B tokens:** `[11751, 13, 198, 760]`, identical to `bonsai-reference`; `384` packed queries, `384` Ed448 receipts verified, `0` rejected.
+  - **2B time:** `404.4 s/token` (decode passes `386.1 / 408.7 / 418.3 s`; the 5-row prompt pass took `333.5 s`). The worker's per-session mask packing is `404.3 s/token` of it and the GPU scan `4.7 s/token`; in a verbose pass the packer ran `2,232` GPU blocks at `143.5 ms` each (`320.4 s` of `358.6 s`). Registering the weights takes a further `364-374 s` per connection.
+  - **2B wire:** `96` packed queries per pass, `17.23 MB` up (`17.11 MB` queries + `0.12 MB` key-switch key) and `33.14 MB` down, the same for a 5-row and a 1-row pass.
+  - **Plaintext on the same host:** `bonsai-reference` `0.040 s/token` (2B) and `0.391 s/token` (27B) on CPU; `llama.cpp` Vulkan `46.2 tok/s` (2B) and `5.5 tok/s` (27B). The encrypted 2B pass is therefore about `10,100x` slower than the FP32 reference and about `18,700x` slower than `llama.cpp` on the same GPU: on this integrated GPU the protocol is nowhere near a `100x` slowdown.
+  - **Payment:** the session file recorded each of the `384` releases before its `DTIK0001` tick was sent; the printed `DVCH0001` voucher passed `TabEscrow::claim` locally. A second run against a restarted worker re-presented the `384` released ticks on attach (`resynced_ticks = 384`) and continued to tick `480`.
+  - **Settlement on a local validator (`solana-test-validator`, Agave `4.0.2`, both SBF programs built from this tree):** `register-node-id` `5,228,602 CU` over its transactions, `OPEN_PQ_TAB` (SOL) `30,660 CU`, and `claim-tab --voucher` settled all `384` ticks in one `CLAIM_PQ_TAB_TICKS` checkpoint for `123,616 CU`: `384,000` lamports gross, `326,400` to the worker and `57,600` to the treasury.
+
 ### Modeled / Operational Limits
 
 - **Client local nonlinearities (`< 15 ms/tok` target):** Client-side `RMSNorm`, `conv1d + SiLU`, `ChunkBufClear(W = 32)` GDN, RoPE, and SwiGLU scale as $O(d)$ per layer in plaintext and are modeled at `< 15 ms/tok` on laptop/mobile CPUs; actual wall-clock latency depends on device CPU and whether `lm_head` (`248,320` vocab) is run locally or streamed (`--stream-lm-head`).
 - **CPU `--in-process-dev` vs. GPU worker:** `--in-process-dev` runs `StreamReinsPIRe` server-side matrix scans and NTT pre-staging on CPU and is intended solely for local development and parity verification, not interactive serving latency. Production confidential throughput requires pointing `bonsai-infer --worker HOST:PORT --worker-pubkey HEX114` at an external GPU `dark-pouw-worker`.
-- **Devnet upgrade status:** The live Devnet addresses below correspond to the prior deployment with the retired `PTJ1` court. The current tree has only the 58-bit `Dispute58` court (`K` any multiple of `128` up to `32,640`, on-chain and in `register-model`) and the `DRGTAB01` escrow; both await Devnet redeployment, and `DRGTAB01` has no LiteSVM CU measurement yet.
+- **Devnet upgrade status:** The live Devnet addresses below correspond to the prior deployment with the retired `PTJ1` court. The current tree has only the 58-bit `Dispute58` court (`K` any multiple of `128` up to `32,640`, on-chain and in `register-model`) and the `DRGTAB01` escrow; both await Devnet redeployment. `DRGTAB01` compute units are measured on a local validator only (above), not in LiteSVM.
 - **Scope boundaries:** Model weights are public to workers and watchers (confidentiality protects user prompts and activations, not proprietary weights); request timing and batch sizes remain visible at the network layer unless fronted by padding or an anonymizing transport; `RpcChainClient` strictly refuses Solana Mainnet-Beta.
 
 ## Live Solana Devnet Deployment (Prior Build With the Retired `PTJ1` Court, SBPFv3)
@@ -112,7 +120,7 @@ cargo test --release -p dreggference-wire --features std
 cargo test --release -p dreggference-col-dispute --test svm_dispute58
 cargo test --release -p dreggference-sdk --test svm_e2e
 cargo test --release -p dreggference-node --test total_system
-cargo test --release -p dreggference-node --test http_channel_e2e
+cargo test --release -p dreggference-node --test http_tab_e2e
 ```
 
 ### Confidential Ternary Bonsai 2.5 Inference (`bonsai-infer` / `bonsai-reference`)
@@ -125,6 +133,13 @@ dreggference-node bonsai-infer \
   --standby-worker 127.0.0.1:9101 --standby-worker-pubkey <STANDBY_ED448_HEX114> \
   --dispute-keypair client_ed448.key --channel <CHANNEL_HEX64> --dispute-evidence-out evidence.json \
   --security 80 --chunk-w 32 --act-bits 10 --max-new 16
+
+# One pinned Vulkan / Metal llama-dark-pouw-worker, R = 8 rows per packed query, paid from the DRGTAB01
+# escrow of a session file written by open-tab; prints the DVCH0001 voucher for claim-tab --voucher
+dreggference-node bonsai-infer \
+  --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf \
+  --worker 127.0.0.1:9100 --worker-pubkey <WORKER_ED448_HEX114> \
+  --packed-gpu 8 --tab-session tab.session --tab-voucher-out tab.voucher --max-new 4
 
 # Local CPU development & exact FP32 parity check (requires explicit --in-process-dev)
 dreggference-node bonsai-infer --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --in-process-dev --max-new 4 --verify-fp32
@@ -153,7 +168,7 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
 
 ## Documentation
 
-- [docs/CHANNELS.md](docs/CHANNELS.md) — `DRGCHN01` state machine, single-PDA `ModelManifest` (`1..=512` matrices), `keygate` `TAG_SIGN_CHANNEL_STATE = 4` wire format, MMR/512-layer disputes, and rent recycling.
+- [docs/CHANNELS.md](docs/CHANNELS.md) — the `DRGTAB01` `PayWord` escrow: account layout, funding kinds, claim checkpoints and split, two-phase expiry, and the anonymous-pool opening.
 - [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT03` bundles, and `PTQ1_0` admissibility.
 - [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units.
 - [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--sketch` cheat-slashing walkthrough.

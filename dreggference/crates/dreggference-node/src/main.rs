@@ -15,31 +15,34 @@ use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
-use dreggference_node::channel::{
-    ChannelSessionError, KeygateSigner, LocalSigner, StateSigner, UserChannel,
-};
+use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
 use dreggference_node::http_node::{
-    HttpWorkerClient, QueryRequest, SettleChannelRequest, WorkerEd448PersistentConfig,
-    WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
+    submit_tab_claim, HttpWorkerClient, QueryRequest, TabClaimRequest,
+    WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
     ClientTier, MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
     StreamReinsPireClient, DEFAULT_DIM_K,
 };
 use dreggference_node::worker_ed448::DEFAULT_SIGNER_CACHE_CAPACITY;
-use dreggference_sdk::channel::{
-    ix_force_close_finalize, ix_force_close_init, ix_open_channel, ChannelKeys, ChannelToken,
+use dreggference_sdk::ed448_slash::{
+    ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
+    register_node_id_args,
 };
+use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_model,
+    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
     token_2022_program_address,
 };
-use dreggference_wire::channel::{Channel, CHANNEL_DISC};
+use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity};
+use dreggference_wire::tab_escrow::{TabEscrow, TabEscrowStatus, MIN_CLAIM_GRACE_SLOTS, PQ_TAB_DISC};
+use dreggference_wire::tab_voucher::{TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
 use dreggference_wire::protocol::{
-    disc, InitConfigArgs, ModelRecord, OperatorBond, RegisterModelArgs, DEFAULT_SLASH_BPS,
-    DEFAULT_TREASURY_BPS, NATIVE_SOL_MINT,
+    disc, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
+    DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
 };
 use ed25519_dalek::SigningKey;
+use rand_core::{OsRng, RngCore};
 use solana_address::Address;
 use solana_signer::Signer;
 
@@ -54,13 +57,23 @@ GLOBAL OPTIONS:
   --rpc-url <URL>        Solana JSON-RPC URL (default: $DREGG_RPC_URL or http://127.0.0.1:8899)
   --program-id <PUBKEY>  Deployed dreggference-program ID (or $DREGG_PROGRAM_ID)
 
-ON-CHAIN ADMIN & CHANNELS:
+ON-CHAIN ADMIN & DRGTAB01 ESCROWS:
   init-config            Initialize ProtocolConfig & OperatorRegistry PDAs
   register-model         Register a PTQ1_0 model (Dispute58 widths: K any multiple of 128 up to 32,640)
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
-  open-channel           Open a DRGCHN01 channel (SOL or Token-2022 $DREGG / SPL)
-  force-close-channel    Force-close an open DRGCHN01 channel (init + finalize) and refund 100% rent/deposit
-  status                 Inspect live ProtocolConfig, OperatorBonds, and DRGCHN01 channels
+  register-node-id       Register the bonded operator's Ed448 identity on chain and prove possession of it
+                         (--keypair KP --ed448-key FILE --x448-pk HEX --ed448-pq-root HEX); a DRGTAB01
+                         escrow can only be opened to an operator whose identity is verified
+  open-tab               Open a post-quantum DRGTAB01 PayWord escrow (SOL, or Token-2022 $DREGG / SPL with
+                         --mint) and write the payer session file (--keypair KP --worker PUBKEY --model-id ID
+                         --max-ticks N --unit-price ATOMS --expiry-slots N [--claim-grace-slots N]
+                         [--mint MINT [--payer-token ACCOUNT] --decimals D] [--payer-pq-root HEX]
+                         --session-out FILE)
+  expire-tab             Refund an expired escrow to its payer: INITIATE_TAB_EXPIRY, then FINALIZE_TAB_EXPIRY
+                         once the public window has elapsed (--keypair KP --tab PDA [--payer-token ACCOUNT])
+  claim-tab              Land a PayWord voucher as CLAIM_PQ_TAB_TICKS checkpoints; funds go to the escrow's
+                         committed payees (--keypair KP --tab PDA --voucher HEX216 | --tick N --preimage HEX)
+  status                 Inspect live ProtocolConfig, OperatorBonds, and DRGTAB01 escrows
 
 OFF-CHAIN PREPARATION:
   import-gguf            Transcode the PTQ1_0 projection tensors of a GGUF v3 file into column-tile .ptq1
@@ -72,7 +85,8 @@ OFF-CHAIN PREPARATION:
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   serve                  Run GPU worker (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...] --keypair KP
                          [--ed448-key FILE --ed448-journal FILE [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]])
-  query                  Stream verified confidential queries (--worker URL --channel PDA ...)
+  query                  Stream verified confidential queries, paying each verified answer in DTIK0001
+                         PayWord ticks (--worker URL --tab-session FILE [--claim] ...)
                          Tiers: --client-tier laptop (mmap --weights) | mobile (--sketch + EdgeSovereignHead/SpecBatcher T=8)
                                 | browser (--sketch only, 0 B weights).
                          Defaults to Everyday80 (--security 80), persistent DRGBIN01 binary framing,
@@ -217,8 +231,10 @@ fn run() -> Result<(), String> {
         "init-config" => cmd_init_config(&mut rpc, program_id, &mut p),
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
-        "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
-        "force-close-channel" => cmd_force_close_channel(&mut rpc, program_id, &mut p),
+        "register-node-id" => cmd_register_node_id(&mut rpc, program_id, &mut p),
+        "open-tab" => cmd_open_tab(&mut rpc, program_id, &mut p),
+        "expire-tab" => cmd_expire_tab(&mut rpc, program_id, &mut p),
+        "claim-tab" => cmd_claim_tab(&mut rpc, program_id, &mut p),
         "status" => cmd_status(&rpc, program_id, &genesis),
         other => Err(format!("unknown subcommand '{other}' (run with --help)")),
     }
@@ -426,7 +442,7 @@ fn cmd_init_config(
     let mut dregg_mint = dregg_mint_address();
     let mut treasury: Option<Address> = None;
     let mut court: Option<Address> = None;
-    let mut unbond_slots: u64 = 600;
+    let mut unbond_slots: Option<u64> = None;
     let mut challenge_window_slots: u64 = 10;
     let mut max_bond_cap: u64 = 100_000_000_000;
     let mut min_operator_bond: u64 = 1_000_000_000;
@@ -444,7 +460,7 @@ fn cmd_init_config(
                 )?)
             }
             "--unbond-slots" => {
-                unbond_slots = p.take_val("--unbond-slots")?.parse().map_err(|e| format!("{e}"))?
+                unbond_slots = Some(p.take_val("--unbond-slots")?.parse().map_err(|e| format!("{e}"))?)
             }
             "--challenge-window-slots" => {
                 challenge_window_slots = p
@@ -471,6 +487,15 @@ fn cmd_init_config(
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
     let treasury_addr = treasury.unwrap_or_else(|| kp.pubkey());
+    // The program refuses an unbond delay shorter than the dispute and court windows it must cover.
+    let min_unbond_slots = ProtocolConfig::min_required_unbond_slots(challenge_window_slots)
+        .ok_or("--challenge-window-slots overflows")?;
+    let unbond_slots = unbond_slots.unwrap_or(min_unbond_slots);
+    if unbond_slots < min_unbond_slots {
+        return Err(format!(
+            "--unbond-slots {unbond_slots} is below the protocol minimum {min_unbond_slots} for --challenge-window-slots {challenge_window_slots}"
+        ));
+    }
     let ix = ix_init_config(
         &program_id,
         &kp.pubkey(),
@@ -605,170 +630,379 @@ fn cmd_bond(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) ->
     Ok(())
 }
 
-fn cmd_open_channel(
+/// The mint and token program of a token escrow, read from the chain (`None` for lamports).
+fn escrow_token(rpc: &RpcChainClient, escrow: &TabEscrow) -> Result<Option<TabToken>, String> {
+    if escrow.is_native_sol() {
+        return Ok(None);
+    }
+    let mint = Address::new_from_array(escrow.payment_mint);
+    let owner = rpc
+        .get_account_owner(&mint)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("mint {mint} missing"))?;
+    Ok(tab_token(escrow, &owner))
+}
+
+/// Most `STEP_ED448_FRAUD_SLASH` cranks one proof-of-possession verification may take.
+const MAX_POP_STEPS: usize = 64;
+
+fn cmd_register_node_id(
     rpc: &mut RpcChainClient,
     program_id: Address,
     p: &mut ArgParser,
 ) -> Result<(), String> {
-    let mut owner_kp_path: Option<PathBuf> = None;
-    let mut user_pk: Option<Address> = None;
+    let mut kp_path: Option<PathBuf> = None;
+    let mut ed448_key_path: Option<PathBuf> = None;
+    let mut x448_hex: Option<String> = None;
+    let mut pq_root_hex: Option<String> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--x448-pk" => x448_hex = Some(p.take_val("--x448-pk")?),
+            "--ed448-pq-root" => pq_root_hex = Some(p.take_val("--ed448-pq-root")?),
+            other => return Err(format!("unknown flag for register-node-id: {other}")),
+        }
+    }
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let ed448_sk = load_ed448_signing_key(ed448_key_path.as_deref().ok_or("missing --ed448-key")?)?;
+    let x448_pk = parse_hex_fixed::<56>(x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
+    let pq_root =
+        parse_hex_fixed::<32>(pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?, "ed448-pq-root")?;
+    let operator = kp.pubkey();
+    let args = register_node_id_args(&operator, &ed448_sk, x448_pk, pq_root);
+    // Registration and every proof-of-possession step run Ed448 field arithmetic on chain, far
+    // past the default 200,000 CU of a transaction.
+    let budget = ix_compute_unit_limit(1_400_000);
+    let tx = rpc
+        .send_and_confirm(
+            &[budget.clone(), ix_register_operator_node_id(&program_id, &operator, &args)],
+            &kp,
+            &[&kp],
+        )
+        .map_err(|e| e.to_string())?;
+    let mut cu = tx.compute_units;
+    let job = pop_job_pda(&program_id, &operator);
+    let mut state = job_state::RUNNING;
+    for _ in 0..MAX_POP_STEPS {
+        state = rpc
+            .get_account_data(&job)
+            .map_err(|e| e.to_string())?
+            .and_then(|d| Ed448Job::read_header(&d))
+            .ok_or_else(|| format!("proof-of-possession job {job} missing"))?
+            .state;
+        if state != job_state::RUNNING {
+            break;
+        }
+        cu += rpc
+            .send_and_confirm(
+                &[budget.clone(), ix_step_ed448(&program_id, &operator, &job, None)],
+                &kp,
+                &[&kp],
+            )
+            .map_err(|e| e.to_string())?
+            .compute_units;
+    }
+    if state == job_state::RUNNING {
+        return Err(format!("proof of possession did not finish in {MAX_POP_STEPS} steps"));
+    }
+    let fin = rpc
+        .send_and_confirm(
+            &[budget, ix_finalize_node_id(&program_id, &operator, &operator)],
+            &kp,
+            &[&kp],
+        )
+        .map_err(|e| e.to_string())?;
+    if state != job_state::ACCEPTED {
+        return Err("the Ed448 proof of possession was rejected on chain".into());
+    }
+    let id = rpc
+        .get_account_data(&node_id_pda(&program_id, &operator).0)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| OperatorNodeIdentity::unpack(&d))
+        .ok_or("OperatorNodeIdentity missing after finalize")?;
+    println!(
+        "register-node-id OK | operator={operator} operator_id={} verified={} cu={} sig={}",
+        hex_of(&id.operator_id),
+        id.verified,
+        cu + fin.compute_units,
+        fin.signature
+    );
+    Ok(())
+}
+
+fn cmd_open_tab(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
     let mut worker_pk: Option<Address> = None;
     let mut model_id: u64 = 1;
-    let mut deposit: u64 = 1_000_000;
-    let mut payment_mint: Option<Address> = None;
-    let mut owner_ata: Option<Address> = None;
-    let mut token_program: Option<Address> = None;
-    let mut decimals: u8 = 6;
+    let mut max_ticks: Option<u32> = None;
+    let mut unit_price: Option<u64> = None;
+    let mut expiry_slots: Option<u64> = None;
+    let mut claim_grace_slots: u64 = MIN_CLAIM_GRACE_SLOTS;
+    let mut mint: Option<Address> = None;
+    let mut payer_token: Option<Address> = None;
+    let mut decimals: Option<u8> = None;
+    let mut session_out: Option<PathBuf> = None;
+    let mut payer_pq_root_hex: Option<String> = None;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
-            "--keypair" => owner_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--user" => user_pk = Some(parse_addr(&p.take_val("--user")?, "user")?),
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--worker" => worker_pk = Some(parse_addr(&p.take_val("--worker")?, "worker")?),
             "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
-            "--deposit" => deposit = p.take_val("--deposit")?.parse().map_err(|e| format!("{e}"))?,
-            "--payment-mint" => {
-                payment_mint = Some(parse_addr(&p.take_val("--payment-mint")?, "payment-mint")?)
+            "--max-ticks" => {
+                max_ticks = Some(p.take_val("--max-ticks")?.parse().map_err(|e| format!("{e}"))?)
             }
-            "--owner-ata" => owner_ata = Some(parse_addr(&p.take_val("--owner-ata")?, "owner-ata")?),
-            "--token-program" => {
-                token_program = Some(parse_addr(&p.take_val("--token-program")?, "token-program")?)
+            "--unit-price" => {
+                unit_price = Some(p.take_val("--unit-price")?.parse().map_err(|e| format!("{e}"))?)
             }
-            "--decimals" => decimals = p.take_val("--decimals")?.parse().map_err(|e| format!("{e}"))?,
-            other => return Err(format!("unknown flag for open-channel: {other}")),
+            "--expiry-slots" => {
+                expiry_slots =
+                    Some(p.take_val("--expiry-slots")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--claim-grace-slots" => {
+                claim_grace_slots =
+                    p.take_val("--claim-grace-slots")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--mint" => mint = Some(parse_addr(&p.take_val("--mint")?, "mint")?),
+            "--payer-token" => {
+                payer_token = Some(parse_addr(&p.take_val("--payer-token")?, "payer-token")?)
+            }
+            "--decimals" => {
+                decimals = Some(p.take_val("--decimals")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--session-out" => session_out = Some(PathBuf::from(p.take_val("--session-out")?)),
+            "--payer-pq-root" => payer_pq_root_hex = Some(p.take_val("--payer-pq-root")?),
+            other => return Err(format!("unknown flag for open-tab: {other}")),
         }
     }
 
-    let owner_kp = load_keypair_file(owner_kp_path.as_deref().ok_or("missing --keypair")?)
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    let user = user_pk.unwrap_or_else(|| owner_kp.pubkey());
     let worker = worker_pk.ok_or("missing --worker")?;
-    let open_slot = rpc.get_slot().map_err(|e| e.to_string())?;
-    let keys = ChannelKeys::new(
-        program_id,
-        user,
-        worker,
-        owner_kp.pubkey(),
+    let session_out = session_out.ok_or("missing --session-out FILE")?;
+    if session_out.exists() {
+        return Err(format!(
+            "{} exists: a session file holds the secret PayWord seed of a funded escrow and is never overwritten",
+            session_out.display()
+        ));
+    }
+    let token = match mint {
+        None => {
+            if payer_token.is_some() || decimals.is_some_and(|d| d != 9) {
+                return Err("--payer-token / --decimals need --mint (a SOL escrow has 9 decimals)".into());
+            }
+            None
+        }
+        Some(mint) => {
+            let token_program = rpc
+                .get_account_owner(&mint)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("mint {mint} missing"))?;
+            let ata = payer_token.unwrap_or_else(|| derive_ata(&kp.pubkey(), &mint, &token_program));
+            Some((TabToken { mint, token_program }, ata))
+        }
+    };
+    let payment_decimals = match (&token, decimals) {
+        (None, _) => 9,
+        (Some(_), Some(d)) => d,
+        (Some(_), None) => return Err("a token escrow needs --decimals (the mint's decimals)".into()),
+    };
+
+    // The escrow commits to the worker's Ed448 operator identity registered on chain.
+    let node_id = rpc
+        .get_account_data(&node_id_pda(&program_id, &worker).0)
+        .map_err(|e| e.to_string())?
+        .and_then(|d| OperatorNodeIdentity::unpack(&d))
+        .ok_or_else(|| format!("worker {worker} has no OperatorNodeIdentity on chain"))?;
+    if node_id.verified != 1 {
+        return Err(format!("worker {worker} has not proven possession of its Ed448 identity"));
+    }
+
+    let now = rpc.get_slot().map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 32];
+    let mut allowance_id = [0u8; 32];
+    let mut pay_seed = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    OsRng.fill_bytes(&mut allowance_id);
+    OsRng.fill_bytes(&mut pay_seed);
+    // Without --payer-pq-root no post-quantum authority key is delegated allowances under this
+    // escrow: the committed root is a fresh random value that no key signs for.
+    let payer_pq_root = match payer_pq_root_hex {
+        Some(h) => parse_hex_fixed::<32>(&h, "payer-pq-root")?,
+        None => {
+            let mut r = [0u8; 32];
+            OsRng.fill_bytes(&mut r);
+            r
+        }
+    };
+    let terms = PqTabTerms {
+        nonce,
+        allowance_id,
+        max_ticks: max_ticks.ok_or("missing --max-ticks")?,
+        unit_price: unit_price.ok_or("missing --unit-price")?,
+        expiry_slot: now
+            .checked_add(expiry_slots.ok_or("missing --expiry-slots")?)
+            .ok_or("--expiry-slots overflows")?,
+        claim_grace_slots,
+        payer_pq_root,
+        worker_ed448_id: node_id.operator_id,
         model_id,
-        open_slot,
-    );
-    let token = payment_mint.map(|mint| {
-        let tp = token_program.unwrap_or_else(token_2022_program_address);
-        let ata = owner_ata.unwrap_or_else(|| derive_ata(&owner_kp.pubkey(), &mint, &tp));
-        (
-            ChannelToken {
-                mint,
-                token_program: tp,
-            },
-            ata,
-            decimals,
-        )
-    });
-    let ix = ix_open_channel(&keys, deposit, token);
-    let tx = rpc
-        .send_and_confirm(&[ix], &owner_kp, &[&owner_kp])
+        payment_decimals,
+    };
+    // The session file (secret seed) is on disk before the escrow is funded.
+    let session = PqTabPayer::new(program_id, &kp.pubkey(), worker, terms, token, pay_seed)
+        .and_then(|s| s.persist_to(&session_out))
         .map_err(|e| e.to_string())?;
+    let tx = rpc
+        .send_and_confirm(&[session.open_ix().expect("payer-funded session")], &kp, &[&kp])
+        .map_err(|e| format!("OPEN_PQ_TAB failed ({e}); {} holds an unfunded session", session_out.display()))?;
     println!(
-        "open-channel OK | channel={} nonce={} open_slot={} deposit={} sig={} cu={}",
-        keys.address(),
-        hex_of(&keys.nonce),
-        open_slot,
-        deposit,
+        "open-tab OK | tab={} worker={} model={} mint={} max_ticks={} unit_price={} deposit={} expiry_slot={} session={} sig={} cu={}",
+        session.tab(),
+        worker,
+        model_id,
+        mint.map(|m| m.to_string()).unwrap_or_else(|| "SOL".into()),
+        terms.max_ticks,
+        terms.unit_price,
+        u64::from(terms.max_ticks) * terms.unit_price,
+        terms.expiry_slot,
+        session_out.display(),
         tx.signature,
         tx.compute_units
     );
     Ok(())
 }
 
-fn cmd_force_close_channel(
+fn cmd_expire_tab(
     rpc: &mut RpcChainClient,
     program_id: Address,
     p: &mut ArgParser,
 ) -> Result<(), String> {
-    let mut owner_kp_path: Option<PathBuf> = None;
-    let mut user_pk: Option<Address> = None;
-    let mut worker_pk: Option<Address> = None;
-    let mut model_id: u64 = 1;
-    let mut nonce_hex: Option<String> = None;
-
+    let mut kp_path: Option<PathBuf> = None;
+    let mut tab_addr: Option<Address> = None;
+    let mut payer_token: Option<Address> = None;
     while let Some(flag) = p.next() {
         match flag.as_str() {
-            "--keypair" => owner_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--user" => user_pk = Some(parse_addr(&p.take_val("--user")?, "user")?),
-            "--worker" => worker_pk = Some(parse_addr(&p.take_val("--worker")?, "worker")?),
-            "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
-            "--nonce" => nonce_hex = Some(p.take_val("--nonce")?),
-            other => return Err(format!("unknown flag for force-close-channel: {other}")),
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--tab" => tab_addr = Some(parse_addr(&p.take_val("--tab")?, "tab")?),
+            "--payer-token" => {
+                payer_token = Some(parse_addr(&p.take_val("--payer-token")?, "payer-token")?)
+            }
+            other => return Err(format!("unknown flag for expire-tab: {other}")),
         }
     }
-
-    let owner_kp = load_keypair_file(owner_kp_path.as_deref().ok_or("missing --keypair")?)
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    let user = user_pk.unwrap_or_else(|| owner_kp.pubkey());
-    let worker = worker_pk.ok_or("missing --worker")?;
-    let nonce = parse_hex_fixed::<32>(nonce_hex.as_deref().ok_or("missing --nonce")?, "nonce")?;
-    let keys = ChannelKeys {
-        program: program_id,
-        user,
-        worker,
-        owner: owner_kp.pubkey(),
-        model_id,
-        nonce,
-    };
-    let onchain = rpc
-        .fetch_channel(&keys.address())
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("channel {} not found on chain", keys.address()))?;
-    let init_tx = if onchain.status == 0 {
-        let init_ix = ix_force_close_init(&keys, &owner_kp.pubkey(), None);
-        Some(
-            rpc.send_and_confirm(&[init_ix], &owner_kp, &[&owner_kp])
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let updated = rpc
-        .fetch_channel(&keys.address())
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("channel {} disappeared before finalize", keys.address()))?;
-    let min_open_close = dreggference_wire::channel::nonce_open_slot(&nonce)
-        .saturating_add(dreggference_wire::channel::OPEN_WINDOW_SLOTS + 1);
-    let target_slot = updated.close_deadline_slot.max(min_open_close);
-    if rpc.get_slot().map_err(|e| e.to_string())? < target_slot {
-        rpc.wait_for_slot(target_slot).map_err(|e| e.to_string())?;
-    }
-    let token = if updated.payment_mint == NATIVE_SOL_MINT {
-        None
-    } else {
-        let mint = Address::new_from_array(updated.payment_mint);
-        let tp = rpc
-            .get_account_owner(&mint)
+    let tab = tab_addr.ok_or("missing --tab PDA")?;
+    let fetch = |rpc: &RpcChainClient| {
+        rpc.fetch_tab(&tab)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("mint {mint} missing"))?;
-        let owner_ta = derive_ata(&owner_kp.pubkey(), &mint, &tp);
-        Some((
-            ChannelToken {
-                mint,
-                token_program: tp,
-            },
-            owner_ta,
-        ))
+            .ok_or_else(|| format!("escrow {tab} not found on chain"))
     };
-    let fin_ix = ix_force_close_finalize(&keys, token);
-    let fin_tx = rpc
-        .send_and_confirm(&[fin_ix], &owner_kp, &[&owner_kp])
+    let mut escrow = fetch(rpc)?;
+    let now = rpc.get_slot().map_err(|e| e.to_string())?;
+    if escrow.status == TabEscrowStatus::Open as u8 {
+        let deadline = escrow.expiry_slot.saturating_add(escrow.claim_grace_slots);
+        if now <= deadline {
+            return Err(format!(
+                "escrow {tab} cannot expire yet: slot {now}, expiry may be initiated after slot {deadline}"
+            ));
+        }
+        let tx = rpc
+            .send_and_confirm(&[ix_initiate_tab_expiry(&program_id, &tab)], &kp, &[&kp])
+            .map_err(|e| e.to_string())?;
+        println!("expire-tab initiated | tab={tab} sig={} cu={}", tx.signature, tx.compute_units);
+        escrow = fetch(rpc)?;
+    }
+    let earliest = escrow.expiry_initiated_slot.saturating_add(MIN_CLAIM_GRACE_SLOTS);
+    if rpc.get_slot().map_err(|e| e.to_string())? < earliest {
+        println!(
+            "expire-tab pending | tab={tab} finalize is allowed from slot {earliest}; run expire-tab again then"
+        );
+        return Ok(());
+    }
+    let payer = Address::new_from_array(escrow.payer);
+    let token = escrow_token(rpc, &escrow)?.map(|t| {
+        let ata = payer_token.unwrap_or_else(|| derive_ata(&payer, &t.mint, &t.token_program));
+        (t, ata)
+    });
+    let refund = escrow.remaining_deposit().map_err(|e| format!("{e:?}"))?;
+    let tx = rpc
+        .send_and_confirm(&[ix_finalize_tab_expiry(&program_id, &tab, &payer, token)], &kp, &[&kp])
         .map_err(|e| e.to_string())?;
     println!(
-        "force-close-channel OK | channel={} init_sig={} init_cu={} finalize_sig={} finalize_cu={}",
-        keys.address(),
-        init_tx
-            .as_ref()
-            .map(|t| t.signature.as_str())
-            .unwrap_or("already-closing"),
-        init_tx.as_ref().map(|t| t.compute_units).unwrap_or(0),
-        fin_tx.signature,
-        fin_tx.compute_units,
+        "expire-tab OK | tab={tab} payer={payer} refunded={refund} settled_tick={} sig={} cu={}",
+        escrow.settled_tick, tx.signature, tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_claim_tab(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut kp_path: Option<PathBuf> = None;
+    let mut tab_addr: Option<Address> = None;
+    let mut tick: Option<u32> = None;
+    let mut preimage_hex: Option<String> = None;
+    let mut voucher_hex: Option<String> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--tab" => tab_addr = Some(parse_addr(&p.take_val("--tab")?, "tab")?),
+            "--tick" => tick = Some(p.take_val("--tick")?.parse().map_err(|e| format!("{e}"))?),
+            "--preimage" => preimage_hex = Some(p.take_val("--preimage")?),
+            "--voucher" => voucher_hex = Some(p.take_val("--voucher")?),
+            other => return Err(format!("unknown flag for claim-tab: {other}")),
+        }
+    }
+    let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let tab = tab_addr.ok_or("missing --tab PDA")?;
+    let escrow = rpc
+        .fetch_tab(&tab)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("escrow {tab} not found on chain"))?;
+    let voucher = match voucher_hex {
+        Some(hex) => {
+            if tick.is_some() || preimage_hex.is_some() {
+                return Err("--voucher already carries the tick and preimage".into());
+            }
+            let wire = parse_hex_fixed::<TAB_VOUCHER_WIRE_BYTES>(hex.trim(), "voucher")?;
+            TabTickVoucher::from_wire_bytes(&wire).map_err(|e| format!("--voucher: {e}"))?
+        }
+        None => TabTickVoucher {
+            tab_id: escrow.payword_id,
+            allowance_id: escrow.allowance_id,
+            tick: tick.ok_or("missing --tick (or --voucher HEX)")?,
+            preimage: parse_hex_fixed::<32>(
+                preimage_hex.as_deref().ok_or("missing --preimage (or --voucher HEX)")?,
+                "preimage",
+            )?,
+        },
+    };
+    if voucher.tick <= escrow.settled_tick {
+        println!("claim-tab: tick {} is already settled (settled_tick={})", voucher.tick, escrow.settled_tick);
+        return Ok(());
+    }
+    let claim = submit_tab_claim(rpc, &program_id, &kp, &tab, &voucher).map_err(|e| e.to_string())?;
+    for sig in &claim.signatures {
+        println!("claim-tab checkpoint OK | tab={tab} sig={sig}");
+    }
+    println!(
+        "claim-tab OK | tab={tab} settled_tick={} claimed_ticks={} gross_payout={} checkpoints={} cu={}",
+        claim.settled_tick,
+        claim.claimed_ticks,
+        claim.payout,
+        claim.signatures.len(),
+        claim.compute_units
     );
     Ok(())
 }
@@ -922,37 +1156,10 @@ fn cmd_serve(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     }
 }
 
-enum AnyStateSigner {
-    Local(LocalSigner),
-    Keygate(KeygateSigner),
-}
-
-impl StateSigner for AnyStateSigner {
-    fn public_key(&self) -> [u8; 32] {
-        match self {
-            Self::Local(s) => s.public_key(),
-            Self::Keygate(s) => s.public_key(),
-        }
-    }
-    fn sign_state(
-        &mut self,
-        channel: &[u8; 32],
-        state: &dreggference_wire::channel::ChannelState,
-        delta_fee: u64,
-    ) -> Result<[u8; 64], String> {
-        match self {
-            Self::Local(s) => s.sign_state(channel, state, delta_fee),
-            Self::Keygate(s) => s.sign_state(channel, state, delta_fee),
-        }
-    }
-}
-
 fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     let mut worker_url: Option<String> = None;
-    let mut channel_addr: Option<Address> = None;
-    let mut owner_addr: Option<Address> = None;
-    let mut keypair_path: Option<PathBuf> = None;
-    let mut keygate_sock: Option<PathBuf> = None;
+    let mut session_path: Option<PathBuf> = None;
+    let mut claim_after = false;
     let mut transport = "bin".to_string();
     let mut client_tier_opt: Option<ClientTier> = None;
     let mut security = SecurityTier::Everyday80;
@@ -962,9 +1169,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let mut out_path: Option<PathBuf> = None;
     let mut matrix_idx: u32 = 0;
     let mut prompts: usize = 1;
-    let mut deposit_cap: Option<u64> = None;
     let mut max_fee: u64 = 100_000;
-    let mut close_nonce_hex: Option<String> = None;
     let mut allow_insecure = false;
     let mut edge_head_vocab: Option<usize> = None;
     let mut spec_batch_enabled = false;
@@ -972,10 +1177,8 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--worker" => worker_url = Some(p.take_val("--worker")?),
-            "--channel" => channel_addr = Some(parse_addr(&p.take_val("--channel")?, "channel")?),
-            "--owner" => owner_addr = Some(parse_addr(&p.take_val("--owner")?, "owner")?),
-            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--keygate-sock" => keygate_sock = Some(PathBuf::from(p.take_val("--keygate-sock")?)),
+            "--tab-session" => session_path = Some(PathBuf::from(p.take_val("--tab-session")?)),
+            "--claim" => claim_after = true,
             "--transport" => transport = p.take_val("--transport")?,
             "--client-tier" => {
                 client_tier_opt = Some(
@@ -994,15 +1197,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--input" => input_path = Some(PathBuf::from(p.take_val("--input")?)),
             "--out" => out_path = Some(PathBuf::from(p.take_val("--out")?)),
             "--prompts" => prompts = p.take_val("--prompts")?.parse().map_err(|e| format!("{e}"))?,
-            "--deposit-cap" => {
-                deposit_cap = Some(
-                    p.take_val("--deposit-cap")?
-                        .parse()
-                        .map_err(|e| format!("{e}"))?,
-                )
-            }
             "--max-fee" => max_fee = p.take_val("--max-fee")?.parse().map_err(|e| format!("{e}"))?,
-            "--close-nonce" => close_nonce_hex = Some(p.take_val("--close-nonce")?),
             "--allow-insecure-test-dim" => allow_insecure = true,
             "--spec-batch" => spec_batch_enabled = true,
             "--edge-head-vocab" => {
@@ -1039,31 +1234,22 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let info = worker_client.info().map_err(|e| e.to_string())?;
     let worker_pk = parse_addr(&info.worker_pubkey, "worker_pubkey")?;
     let weight_root = parse_hex_fixed::<32>(&info.weight_root_hex, "weight_root")?;
-    let channel_pk = channel_addr.ok_or("missing --channel PDA")?;
-
-    let signer = if let Some(ref sock) = keygate_sock {
-        AnyStateSigner::Keygate(KeygateSigner::connect(sock, channel_pk.as_array())?)
-    } else {
-        let kp = load_keypair_file(
-            keypair_path
-                .as_deref()
-                .ok_or("missing --keypair or --keygate-sock")?,
-        )
+    let mut payer = PqTabPayer::resume(session_path.ok_or("missing --tab-session FILE (written by open-tab)")?)
         .map_err(|e| e.to_string())?;
-        let seed: [u8; 32] = kp.to_bytes()[..32].try_into().unwrap();
-        AnyStateSigner::Local(LocalSigner(SigningKey::from_bytes(&seed)))
-    };
-    let user_pk = signer.public_key();
-
-    let cap = if let Some(c) = deposit_cap {
-        c
-    } else {
-        let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
-        rpc.fetch_channel(&channel_pk)
-            .map_err(|e| e.to_string())?
-            .map(|c| c.deposit_cap)
-            .unwrap_or(10_000_000)
-    };
+    if payer.worker() != worker_pk {
+        return Err(format!(
+            "session escrow {} pays worker {}, but {} answers at this URL",
+            payer.tab(),
+            payer.worker(),
+            worker_pk
+        ));
+    }
+    let tab_pk = payer.tab();
+    // The worker reads the escrow from the chain and verifies its ticks from here on.
+    worker_client
+        .register_tab(tab_pk.as_array())
+        .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
+    let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
 
     let sketch_bundle = match &sketch_path {
         Some(sp) => Some(ModelSketchBundle::load_file(sp, allow_insecure).map_err(|e| e.to_string())?),
@@ -1122,14 +1308,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let m_rows = input_bytes.len() / k;
     let x_i8: Vec<i8> = input_bytes.iter().map(|&b| b as i8).collect();
 
-    let mut user_ch = UserChannel::new(
-        channel_pk.to_bytes(),
-        worker_pk.to_bytes(),
-        info.model_id,
-        max_fee,
-        signer,
-    );
-
     let mut final_output: Vec<i64> = Vec::new();
     let use_bin = transport == "bin";
 
@@ -1162,10 +1340,11 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         let clamped_x: Vec<i8> = x_i8.iter().map(|&v| v.clamp(-amp, amp)).collect();
 
         for p_idx in 0..prompts {
-            let seq = user_ch.next_seq();
+            let seq = payer.next_seq();
+            let min_slot = rpc.get_slot().map_err(|e| e.to_string())?;
             let client = StreamReinsPireClient::new(&lp.params, &lp.seed, m_rows)
                 .map_err(|e| e.to_string())?;
-            let sid = format!("{}-{seq}", hex_of(&channel_pk.to_bytes()[..8]));
+            let sid = format!("{}-{seq}", hex_of(&tab_pk.to_bytes()[..8]));
 
             // Wavefront ksk pre-staging ahead of query execution!
             if use_bin {
@@ -1177,19 +1356,18 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                     .upload_ksk(&sid, client.upload())
                     .map_err(|e| e.to_string())?;
             }
-            let (query, _q, pending) =
+            let (query, stream_query, pending) =
                 client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
 
-            let (attested, resp, wire_bytes) = if use_bin {
+            let (receipt, resp, wire_bytes) = if use_bin {
                 worker_client
                     .query_compact_bin(
                         matrix_idx as u16,
                         &QueryBinReq {
-                            channel: channel_pk.to_bytes(),
-                            user: user_pk,
-                            deposit_cap: cap,
+                            tab: tab_pk.to_bytes(),
                             seq,
                             fee: info.fee_per_prompt,
+                            min_slot,
                             m_rows: m_rows as u32,
                             session_id: Some(sid),
                             query: query.clone(),
@@ -1199,11 +1377,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             } else {
                 let qresp = worker_client
                     .query(&QueryRequest {
-                        channel_hex: hex_of(channel_pk.as_array()),
-                        user_hex: hex_of(&user_pk),
-                        deposit_cap: cap,
+                        tab_hex: hex_of(tab_pk.as_array()),
                         seq,
                         fee: info.fee_per_prompt,
+                        min_slot,
                         m_rows: m_rows as u32,
                         query_b64: BASE64.encode(&query),
                         session_id: sid,
@@ -1211,25 +1388,27 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                     })
                     .map_err(|e| e.to_string())?;
                 let wb = serde_json::to_vec(&qresp).map(|v| v.len()).unwrap_or(0);
-                let (att, resp) = qresp.to_attested().map_err(|e| e.to_string())?;
-                (att, resp, wb)
+                let (receipt, resp) = qresp.to_signed().map_err(|e| e.to_string())?;
+                (receipt, resp, wb)
             };
 
-            // 1. Pre-decrypt check + channel accounting strictly BEFORE decrypting & BEFORE signing!
-            let ack = match user_ch.accept_stream(
-                &pending,
-                &query,
-                &lp,
-                &mask,
+            // 1. Pre-decrypt check strictly before any secret is read and before any tick is released.
+            let ticks = match payer.accept_stream(&StreamAnswer {
+                pending: &pending,
+                query: &stream_query,
+                lp: &lp,
+                mask: &mask,
                 sketch,
-                client.upload(),
-                &attested,
-                &resp,
-            ) {
-                Ok(a) => a,
-                Err(ChannelSessionError::CompactCheckFailed { row }) => {
+                ksk: client.upload(),
+                min_slot,
+                max_fee,
+                receipt: &receipt,
+                resp: &resp,
+            }) {
+                Ok(t) => t,
+                Err(PqTabSessionError::CompactCheckFailed { row }) => {
                     return Err(format!(
-                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 payment signed, sketch retired); \
+                        "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 ticks released, sketch retired); \
                          the worker-signed receipt commits to y_root={}",
                         hex_of(&resp.y_root)
                     ));
@@ -1241,25 +1420,25 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
                 .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
 
-            // 3. Deliver signed ChannelState Acknowledgement to worker over persistent connection.
-            let cosigned = if use_bin {
-                worker_client
-                    .ack_bin(channel_pk.as_array(), &ack)
-                    .map_err(|e| e.to_string())?
-            } else {
-                worker_client
-                    .ack(channel_pk.as_array(), &ack)
-                    .map_err(|e| e.to_string())?
-            };
+            // 3. Pay for the verified answer: release the PayWord ticks to the worker.
+            let mut paid_tick = payer.released_ticks();
+            for tick in &ticks {
+                paid_tick = if use_bin {
+                    worker_client.pay_tab_tick_bin(tick).map_err(|e| e.to_string())?.highest_tick
+                } else {
+                    worker_client.pay_tab_tick(tick).map_err(|e| e.to_string())?.highest_tick
+                };
+            }
             println!(
-                "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} cum_fee={} downlink={}B tcp_conns={} sk_reads={}",
+                "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} accepted_fee={} paid_tick={} downlink={}B tcp_conns={} sk_reads={}",
                 p_idx + 1,
                 prompts,
                 client_tier.name(),
                 transport,
                 security.name(),
-                cosigned.state.seq,
-                cosigned.state.cum_fee,
+                seq,
+                payer.accepted_fee(),
+                paid_tick,
                 wire_bytes,
                 worker_client.tcp_connections_opened(),
                 client.sk_reads(),
@@ -1299,23 +1478,19 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         }
     }
 
-    if let Some(nonce_hex) = close_nonce_hex {
-        let owner = owner_addr.unwrap_or_else(|| Address::new_from_array(user_pk));
-        let settle_rep = worker_client
-            .settle(&SettleChannelRequest {
-                channel_hex: hex_of(channel_pk.as_array()),
-                user_hex: hex_of(&user_pk),
-                owner_hex: hex_of(owner.as_array()),
-                nonce_hex,
-                close: true,
+    if claim_after {
+        let rep = worker_client
+            .claim_tab(&TabClaimRequest {
+                tab_hex: hex_of(tab_pk.as_array()),
             })
             .map_err(|e| e.to_string())?;
         println!(
-            "channel settled & closed | seq={} cum_fee={} sig={} cu={}",
-            settle_rep.settled_seq,
-            settle_rep.settled_cum_fee,
-            settle_rep.signature,
-            settle_rep.compute_units
+            "tab claimed | tab={tab_pk} settled_tick={} claimed_ticks={} payout={} checkpoints={} cu={}",
+            rep.settled_tick,
+            rep.claimed_ticks,
+            rep.payout,
+            rep.signatures.len(),
+            rep.compute_units
         );
     }
 
@@ -1374,24 +1549,26 @@ fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Resul
         }
     }
     for acc in rpc
-        .get_program_accounts(&program_id, &CHANNEL_DISC)
+        .get_program_accounts(&program_id, &PQ_TAB_DISC)
         .unwrap_or_default()
     {
-        if let Some(c) = Channel::unpack(&acc.data) {
+        if let Some(t) = TabEscrow::unpack(&acc.data) {
             println!(
-                "  channel {}: worker={} model={} mint={} deposit={} settled_seq={} settled_fee={} status={}",
+                "  tab {}: payer={} worker={} model={} mint={} unit_price={} settled_tick={}/{} expiry_slot={} status={}",
                 acc.address,
-                Address::new_from_array(c.worker),
-                c.model_id,
-                if c.payment_mint == NATIVE_SOL_MINT {
+                Address::new_from_array(t.payer),
+                Address::new_from_array(t.worker),
+                t.model_id,
+                if t.is_native_sol() {
                     "SOL".into()
                 } else {
-                    Address::new_from_array(c.payment_mint).to_string()
+                    Address::new_from_array(t.payment_mint).to_string()
                 },
-                c.deposit_cap,
-                c.settled_seq,
-                c.settled_cum_fee,
-                c.status,
+                t.unit_price,
+                t.settled_tick,
+                t.max_ticks,
+                t.expiry_slot,
+                if t.status == TabEscrowStatus::Open as u8 { "open" } else { "expiring" },
             );
         }
     }

@@ -3,9 +3,10 @@
 //!
 //! 1. One zero-committee `query --client-tier browser` client (0 B raw weights, 0 TEEs, 0
 //!    custodians) against one untrusted `serve` worker process over real `DRGBIN01` TCP on real
-//!    Bonsai-27B `PTQ1_0` tiles — verifying exact `X * W` recovery (both with a local keypair and
-//!    through a Unix-socket `keygate` channel signer), pre-decrypt cheat rejection (`0 sk reads`,
-//!    `0 payment signed`), and rejection of removed legacy shard-quorum / SmolLM2 subcommands.
+//!    Bonsai-27B `PTQ1_0` tiles, paid in `DTIK0001` ticks from a `DRGTAB01` escrow session file
+//!    — verifying exact `X * W` recovery, resumption of the session file by a second process,
+//!    pre-decrypt cheat rejection (`0 sk reads`, `0 ticks released`), and rejection of removed
+//!    legacy shard-quorum / SmolLM2 subcommands.
 //! 2. Unified confidential Ternary Bonsai 2.5 (`PTQ1_0` GGUF, `ChunkBuf(W=32)` GDN + GQA) CLI:
 //!    `import-gguf`, `bonsai-reference`, and `bonsai-infer --in-process-dev --verify-fp32` agree
 //!    token-for-token on a synthetic 2-layer `PTQ1_0` GGUF, and `bonsai-infer` fails closed
@@ -13,20 +14,25 @@
 //! 3. (`--ignored`, needs `$DREGG_BONSAI_GGUF`) live Ternary Bonsai 2.5 `PTQ1_0` GGUF parity
 //!    between `bonsai-infer --in-process-dev --verify-fp32` and `bonsai-reference`.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixListener;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use dreggference_node::channel::{PqTabPayer, PqTabTerms};
 use dreggference_node::gguf_import::{ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
 use dreggference_node::inference::{Ptq1MatrixWorker, DEFAULT_DIM_K};
-use dreggference_wire::channel::ChannelState;
-use dsig_field::dcbor::{self, Cbor};
-use ed25519_dalek::{Signer as _, SigningKey};
+use dreggference_sdk::pq_tab::pq_tab_pda;
+use dreggference_wire::protocol::NATIVE_SOL_MINT;
+use dreggference_wire::receipt::sha256;
+use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
 use solana_address::Address;
 use solana_keypair::Keypair;
+use solana_signer::Signer;
 
 #[path = "bonsai_column/mod.rs"]
 mod bonsai_column;
@@ -117,62 +123,101 @@ fn keypair_file(dir: &Path, name: &str) -> (String, Keypair) {
     (path.to_str().unwrap().to_string(), kp)
 }
 
-/// A broker speaking keygate's channel protocol (`channel-status`, `channel-sign`) over a Unix
-/// socket. It is a test double: it applies no policy.
-fn protocol_keygate(sock: &Path, key: SigningKey) {
-    let listener = UnixListener::bind(sock).unwrap();
+/// Account data served by [`chain_double`], keyed by base58 address.
+type Accounts = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+/// A Solana JSON-RPC test double answering the two calls `serve` and `query` make here:
+/// `getSlot` and `getAccountInfo` over `accounts`. Returns its URL.
+fn chain_double(accounts: Accounts) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for conn in listener.incoming() {
-            let Ok(mut conn) = conn else { break };
-            let mut len = [0u8; 4];
-            if conn.read_exact(&mut len).is_err() {
-                continue;
-            }
-            let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
-            if conn.read_exact(&mut buf).is_err() {
-                continue;
-            }
-            let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
-            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-            let pk = hex(&key.verifying_key().to_bytes());
-            let resp = match req["op"].as_str().unwrap() {
-                "channel-status" => serde_json::json!({ "type": "channel", "signer_pubkey": pk }),
-                "channel-sign" => {
-                    let raw = BASE64.decode(req["action"].as_str().unwrap()).unwrap();
-                    let Some(Cbor::Array(a)) = dcbor::decode(&raw) else {
-                        panic!("action");
-                    };
-                    let uint = |v: &Cbor| match v {
-                        Cbor::Uint(u) => *u,
-                        _ => panic!("uint"),
-                    };
-                    let bytes = |v: &Cbor| -> [u8; 32] {
-                        match v {
-                            Cbor::Bytes(b) => b[..].try_into().unwrap(),
-                            _ => panic!("bytes"),
-                        }
-                    };
-                    let state = ChannelState {
-                        seq: uint(&a[2]),
-                        cum_fee: uint(&a[3]),
-                        settled_mmr_root: bytes(&a[5]),
-                        receipt_leaf: bytes(&a[6]),
-                    };
-                    let msg = state.message(&bytes(&a[1]));
-                    serde_json::json!({
-                        "type": "channel-signed",
-                        "signer_pubkey": pk,
-                        "message": BASE64.encode(msg),
-                        "signature": hex(&key.sign(&msg).to_bytes()),
-                    })
+            let Ok(conn) = conn else { break };
+            let mut reader = BufReader::new(conn);
+            let mut content_len = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
                 }
-                other => panic!("unexpected op {other}"),
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let result = match req["method"].as_str().unwrap() {
+                "getSlot" => serde_json::json!(100),
+                "getAccountInfo" => {
+                    let address = req["params"][0].as_str().unwrap();
+                    let value = accounts.lock().unwrap().get(address).map(|data| {
+                        serde_json::json!({
+                            "data": [BASE64.encode(data), "base64"],
+                            "executable": false,
+                            "lamports": 1_000_000_000u64,
+                            "owner": "11111111111111111111111111111111",
+                            "rentEpoch": 0,
+                        })
+                    });
+                    serde_json::json!({ "context": { "slot": 100 }, "value": value })
+                }
+                other => panic!("unexpected RPC method {other}"),
             };
-            let raw = serde_json::to_vec(&resp).unwrap();
-            let _ = conn.write_all(&(raw.len() as u32).to_be_bytes());
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": result,
+            }))
+            .unwrap();
+            let mut conn = reader.into_inner();
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                raw.len()
+            );
             let _ = conn.write_all(&raw);
         }
     });
+    url
+}
+
+/// Open a lamport `DRGTAB01` escrow from a fresh payer to `worker`: write the payer session file
+/// `open-tab` would write and put the account `OPEN_PQ_TAB` would create on the chain double.
+fn open_tab(accounts: &Accounts, program: Address, worker: Address, session: &Path, salt: u8) {
+    let payer = Address::new_unique();
+    let terms = PqTabTerms {
+        nonce: [salt; 32],
+        allowance_id: [0x5A; 32],
+        max_ticks: 1_000,
+        unit_price: 1_000,
+        expiry_slot: 1_000_000,
+        claim_grace_slots: MIN_CLAIM_GRACE_SLOTS,
+        payer_pq_root: [0x71; 32],
+        worker_ed448_id: [0x72; 32],
+        model_id: 1,
+        payment_decimals: 9,
+    };
+    let payer_session = PqTabPayer::new(program, &payer, worker, terms, None, [salt.wrapping_add(1); 32])
+        .and_then(|s| s.persist_to(session))
+        .unwrap();
+    let (tab, bump) = pq_tab_pda(&program, &payer, &terms.nonce);
+    let escrow = TabEscrow::opened(
+        sha256,
+        tab.as_array(),
+        *payer.as_array(),
+        *worker.as_array(),
+        payer_session.open_args(),
+        NATIVE_SOL_MINT,
+        bump,
+        0,
+    );
+    let mut data = vec![0u8; TabEscrow::LEN];
+    escrow.pack(&mut data).unwrap();
+    accounts.lock().unwrap().insert(tab.to_string(), data);
 }
 
 #[test]
@@ -182,9 +227,11 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let path = |n: &str| d.join(n).to_str().unwrap().to_string();
     let weights = bonsai_column::packed_weights();
     std::fs::write(path("w.ptq1"), &weights).unwrap();
-    let (worker_kp, _) = keypair_file(d, "worker.json");
-    let (user_kp, _) = keypair_file(d, "user.json");
-    let program = Address::new_unique().to_string();
+    let (worker_kp, worker_key) = keypair_file(d, "worker.json");
+    let program_id = Address::new_unique();
+    let program = program_id.to_string();
+    let accounts = Accounts::default();
+    let rpc = chain_double(accounts.clone());
 
     ok(&[
         "export-sketch",
@@ -201,6 +248,8 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let serve = |cheat: bool| {
         let (w, kp) = (path("w.ptq1"), worker_kp.clone());
         let mut args = vec![
+            "--rpc-url",
+            &rpc,
             "--program-id",
             &program,
             "serve",
@@ -245,18 +294,20 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let url = worker.field("url");
     let (sketch, input, out) = (path("m.sketch"), path("x.i8"), path("y.i64"));
 
-    // 1. Direct local keypair over persistent DRGBIN01 (0 B raw weights on client, 0 committees).
-    let channel = Address::new_unique().to_string();
+    // 1. Two prompts over persistent DRGBIN01 (0 B raw weights on client, 0 committees), each
+    //    paid in PayWord ticks from the escrow session after its pre-decrypt check.
+    let session = path("tab.session");
+    open_tab(&accounts, program_id, worker_key.pubkey(), Path::new(&session), 0x41);
     let stdout = ok(&[
+        "--rpc-url",
+        &rpc,
         "--program-id",
         &program,
         "query",
         "--worker",
         &url,
-        "--channel",
-        &channel,
-        "--keypair",
-        &user_kp,
+        "--tab-session",
+        &session,
         "--client-tier",
         "browser",
         "--sketch",
@@ -265,13 +316,13 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         &input,
         "--out",
         &out,
-        "--deposit-cap",
-        "1000000",
         "--prompts",
         "2",
     ]);
     assert!(stdout.contains("query OK [2/2]"), "{stdout}");
     assert!(stdout.contains("sk_reads=2"), "{stdout}");
+    // The worker bills 1,000 lamports a prompt and a tick is 1,000 lamports.
+    assert!(stdout.contains("accepted_fee=2000 paid_tick=2"), "{stdout}");
     let got: Vec<i64> = std::fs::read(&out)
         .unwrap()
         .chunks_exact(8)
@@ -279,23 +330,18 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         .collect();
     assert_eq!(got, expected, "zero-committee StreamReinsPIRe must equal X * W");
 
-    // 2. Unix-socket keygate signer over the same worker.
-    let keygate_key = SigningKey::from_bytes(&[0x6b; 32]);
-    let sock = d.join("keygate.sock");
-    protocol_keygate(&sock, keygate_key);
-    let sock_str = sock.to_str().unwrap().to_string();
-    let channel_kg = Address::new_unique().to_string();
-    let out_kg = path("y_kg.i64");
-    let stdout_kg = ok(&[
+    // 2. A second client process resumes the session file where the first stopped.
+    let out_resumed = path("y_resumed.i64");
+    let stdout_resumed = ok(&[
+        "--rpc-url",
+        &rpc,
         "--program-id",
         &program,
         "query",
         "--worker",
         &url,
-        "--channel",
-        &channel_kg,
-        "--keygate-sock",
-        &sock_str,
+        "--tab-session",
+        &session,
         "--client-tier",
         "browser",
         "--sketch",
@@ -303,47 +349,45 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         "--input",
         &input,
         "--out",
-        &out_kg,
-        "--deposit-cap",
-        "1000000",
+        &out_resumed,
         "--prompts",
         "1",
     ]);
-    assert!(stdout_kg.contains("query OK [1/1]"), "{stdout_kg}");
-    let got_kg: Vec<i64> = std::fs::read(&out_kg)
+    assert!(stdout_resumed.contains("query OK [1/1]"), "{stdout_resumed}");
+    assert!(stdout_resumed.contains("seq=3 accepted_fee=3000 paid_tick=3"), "{stdout_resumed}");
+    let got_resumed: Vec<i64> = std::fs::read(&out_resumed)
         .unwrap()
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(got_kg, expected, "keygate-signed StreamReinsPIRe must equal X * W");
+    assert_eq!(got_resumed, expected, "a resumed session must still recover X * W");
 
-    // 3. A worker that flips one coefficient is refused pre-decrypt (0 sk reads, 0 payment).
+    // 3. A worker that flips one coefficient is refused pre-decrypt (0 sk reads, 0 ticks).
     let cheat = serve(true);
-    let channel_cheat = Address::new_unique().to_string();
+    let session_cheat = path("tab-cheat.session");
+    open_tab(&accounts, program_id, worker_key.pubkey(), Path::new(&session_cheat), 0x43);
     let err = fails(&[
+        "--rpc-url",
+        &rpc,
         "--program-id",
         &program,
         "query",
         "--worker",
         &cheat.field("url"),
-        "--channel",
-        &channel_cheat,
-        "--keypair",
-        &user_kp,
+        "--tab-session",
+        &session_cheat,
         "--client-tier",
         "browser",
         "--sketch",
         &sketch,
         "--input",
         &input,
-        "--deposit-cap",
-        "1000000",
         "--prompts",
         "1",
     ]);
     assert!(
         err.contains("ALERT: direct check REJECTED")
-            && err.contains("0 sk reads, 0 payment signed, sketch retired"),
+            && err.contains("0 sk reads, 0 ticks released, sketch retired"),
         "{err}"
     );
 

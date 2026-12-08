@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Client SDK for `dreggference-program` and `dreggference-col-dispute`: PDA derivation,
-//! deterministic instruction builders, native loader buffer helpers, `DRGCHN01` channels, and
-//! chunked on-chain `Ed448` operator identity / fraud slashing ([`ed448_slash`]), and
-//! `DRGTAB01` post-quantum `Tab` escrows ([`pq_tab`]).
+//! deterministic instruction builders, native loader buffer helpers, `DRGTAB01` post-quantum
+//! `Tab` escrows in SOL / Token-2022 `$DREGG` / SPL ([`pq_tab`]) and their anonymous-pool opening
+//! ([`pool_tab`]), bond-direct `Dispute58` slashing ([`bond_dispute`]), and chunked on-chain
+//! `Ed448` operator identity / fraud slashing ([`ed448_slash`]).
 
-pub mod channel;
+pub mod bond_dispute;
 pub mod ed448_slash;
+pub mod pool_tab;
 pub mod pq_tab;
-pub use channel::ix_open_anon_pool_channel;
+pub use pool_tab::ix_open_anon_pool_tab;
 
 use dreggference_wire::anon_pool::{
     encode_qsag_spend_atomic_1tx, AppendPoolAttestersArgs, DepositAnonPoolLeafArgs,
@@ -1030,7 +1032,7 @@ mod tests {
     fn sdk_anon_pool_pdas_and_instruction_builders_match_onchain_wire_layout() {
         use dreggference_wire::anon_pool::{
             decode_qsag_spend_atomic_1tx, spend_ticket_nonce, verified_open_attestation_len,
-            AnonPoolError, OpenAnonPoolChannelArgs, PoolOpenClaim, PoolQuorumPolicy,
+            AnonPoolError, OpenAnonPoolTabArgs, PoolOpenClaim, PoolQuorumPolicy,
             ANON_POOL_DEPTH, POOL_ATTEST_K_MAX, QSAG_CAT1_SIG_BYTES, QSAG_EV80_SIG_BYTES,
             QSAG_PROFILE_CAT1_1TX, QSAG_PROFILE_EV80_1TX,
         };
@@ -1205,33 +1207,47 @@ mod tests {
         .unwrap();
         assert_eq!(ix_spend_cat1.data.len(), 705);
 
-        // 4. OPEN_ANON_POOL_CHANNEL builder.
-        let pk_chan = Address::new_from_array([0xC1; 32]);
+        // 4. OPEN_ANON_POOL_TAB builder.
         let refund_owner = Address::new_from_array([0xC2; 32]);
-        let keys = channel::ChannelKeys::new(program_id, pk_chan, worker, refund_owner, 7, 1000);
+        let terms = dreggference_wire::tab_escrow::PoolTabTerms {
+            pay_root: [0xC4; 32],
+            payer_pq_root: [0xC5; 32],
+            max_ticks: 1_000,
+            expiry_slot: 50_000,
+            claim_grace_slots: dreggference_wire::tab_escrow::MIN_CLAIM_GRACE_SLOTS,
+            model_id: 7,
+        };
+        let chan_nym = [0xE1; 32];
+        let (full, tab) = pool_tab::pool_tab_address(
+            &program_id,
+            &terms,
+            denom,
+            &nullifier,
+            &[0xC6; 32],
+            &refund_owner,
+        )
+        .unwrap();
+        assert_eq!(tab, pq_tab::pq_tab_pda(&program_id, &refund_owner, &full.nonce).0);
+        assert_eq!((full.allowance_id, full.unit_price), (nullifier, denom / 1_000));
         let claim = PoolOpenClaim {
             pool_id,
             depth: ANON_POOL_DEPTH as u8,
             pool_root: [0xD1; 32],
             ticket_nonce: spend_ticket_nonce(&pool_id),
             nullifier,
-            chan_nym: [0xE1; 32],
-            channel_pda: keys.address().to_bytes(),
+            chan_nym,
+            channel_pda: tab.to_bytes(),
             amount: denom,
         };
-        let open_args = OpenAnonPoolChannelArgs::from_claim_and_channel(
-            &claim,
-            keys.nonce,
-            pk_chan.to_bytes(),
-            refund_owner.to_bytes(),
-        );
-        let ix_open = ix_open_anon_pool_channel(&program_id, &relayer, &keys, &open_args);
-        assert_eq!(ix_open.data[0], ix::OPEN_ANON_POOL_CHANNEL);
+        let open_args =
+            OpenAnonPoolTabArgs { claim, terms, refund_owner: refund_owner.to_bytes() };
+        let ix_open = ix_open_anon_pool_tab(&program_id, &relayer, &worker, &open_args);
+        assert_eq!(ix_open.data[0], ix::OPEN_ANON_POOL_TAB);
         assert_eq!(
-            OpenAnonPoolChannelArgs::decode(&ix_open.data[1..]),
+            OpenAnonPoolTabArgs::decode(&ix_open.data[1..]),
             Some(open_args)
         );
-        assert_eq!(ix_open.accounts.len(), 10);
+        assert_eq!(ix_open.accounts.len(), dreggference_wire::tab_escrow::accounts::POOL_OPEN_LEN);
         assert_eq!(ix_open.accounts[0], AccountMeta::new(relayer, true));
         assert_eq!(
             ix_open.accounts[1],
@@ -1240,9 +1256,13 @@ mod tests {
         assert_eq!(ix_open.accounts[2], AccountMeta::new_readonly(pool, false));
         assert_eq!(ix_open.accounts[3], AccountMeta::new(vault, false));
         assert_eq!(ix_open.accounts[4], AccountMeta::new(null_pda, false));
-        assert_eq!(ix_open.accounts[5], AccountMeta::new(keys.address(), false));
+        assert_eq!(ix_open.accounts[5], AccountMeta::new(tab, false));
         assert_eq!(
             ix_open.accounts[9],
+            AccountMeta::new_readonly(ed448_slash::node_id_pda(&program_id, &worker).0, false)
+        );
+        assert_eq!(
+            ix_open.accounts[10],
             AccountMeta::new_readonly(system_program::ID, false)
         );
 
@@ -1257,7 +1277,7 @@ mod tests {
         );
         let lookup = solana_message::AddressLookupTableAccount {
             key: Address::new_from_array([0xA7; 32]),
-            addresses: crate::channel::anon_pool_open_lookup_addresses(
+            addresses: crate::pool_tab::anon_pool_open_lookup_addresses(
                 &program_id,
                 &pool_id,
                 7,
@@ -1268,7 +1288,7 @@ mod tests {
         let mut v0 = Vec::new();
         for k in 1..=6usize {
             let signers: Vec<_> = (0..k as u8).map(|i| ([0x22 + i; 32], [0x5A; 64])).collect();
-            let ix_att = crate::channel::ix_verified_open_attestation(&signers, 1);
+            let ix_att = crate::pool_tab::ix_verified_open_attestation(&signers, 1);
             if k > POOL_ATTEST_K_MAX {
                 assert_eq!(ix_att, Err(AnonPoolError::MalformedAttestation));
                 let mut over = vec![0u8; verified_open_attestation_len(k)];
@@ -1294,8 +1314,8 @@ mod tests {
             ));
             v0.push(tx_bytes_v0(&[ix_att, ix_open.clone()], &relayer, &lookup));
         }
-        assert_eq!(legacy, [938, 1_049, 1_159, 1_269, 1_379, 1_489]);
-        assert_eq!(v0, [757, 868, 978, 1_088, 1_198, 1_308]);
+        assert_eq!(legacy, [999, 1_110, 1_220, 1_330, 1_440, 1_550]);
+        assert_eq!(v0, [787, 898, 1_008, 1_118, 1_228, 1_338]);
         assert!(legacy[2] <= 1_232 && legacy[3] > 1_232);
         assert!(v0[POOL_ATTEST_K_MAX - 1] <= 1_232 && v0[POOL_ATTEST_K_MAX] > 1_232);
     }
@@ -1357,11 +1377,11 @@ mod tests {
             Some(rot)
         );
 
-        let addrs = crate::channel::anon_pool_open_lookup_addresses(&program, &pool_id, 1, &worker);
-        let raw = crate::channel::encode_address_lookup_table_account(&addrs);
-        let decoded = crate::channel::decode_address_lookup_table_addresses(&raw).unwrap();
+        let addrs = crate::pool_tab::anon_pool_open_lookup_addresses(&program, &pool_id, 1, &worker);
+        let raw = crate::pool_tab::encode_address_lookup_table_account(&addrs);
+        let decoded = crate::pool_tab::decode_address_lookup_table_addresses(&raw).unwrap();
         assert_eq!(decoded, addrs);
-        assert!(crate::channel::decode_address_lookup_table_addresses(&raw[..20]).is_err());
+        assert!(crate::pool_tab::decode_address_lookup_table_addresses(&raw[..20]).is_err());
     }
 
     /// Wire size of a signed legacy transaction carrying `ixs`.

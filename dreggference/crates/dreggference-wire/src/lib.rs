@@ -20,11 +20,13 @@ pub use hfhss_wire::erasure;
 pub use hfhss_wire::pouw;
 
 pub mod anon_pool;
-pub mod channel;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod protocol;
+pub mod receipt;
 pub mod tab_escrow;
-pub mod tab_voucher;
+
+/// The shared `PayWord` tick / voucher core (`DTIK0001` / `DVCH0001`, single-block `Keccak-256`).
+pub use dregg_tab as tab_voucher;
 
 pub use dregg_id;

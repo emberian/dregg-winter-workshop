@@ -3,12 +3,13 @@ name = "dreggference-wire"
 version.workspace = true
 edition = "2021"
 license.workspace = true
-description = "Zero-alloc #![no_std] protocol layouts, DRGCHN01 inference channels, and PTQ1_0 admissibility helpers backed by dsig-field and hfhss-wire."
+description = "Zero-alloc #![no_std] protocol layouts, DRGTAB01 post-quantum PayWord escrows, signed stream receipts, and PTQ1_0 admissibility helpers backed by dsig-field and hfhss-wire."
 
 [dependencies]
 dsig-field = { workspace = true, default-features = false }
 hfhss-wire = { workspace = true, default-features = false }
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
+dregg-tab = { path = "../../../identity/crates/dregg-tab", default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -17,9 +18,9 @@ ed25519-dalek = "2.2"
 qsag-core = { workspace = true, features = ["testing-ephemeral"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }
 
 [features]
 default = ["alloc"]
-alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dep:sha2"]
-std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std"]
+alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2"]
+std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std"]

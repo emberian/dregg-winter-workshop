@@ -2,12 +2,13 @@
 import Dreggference.Tactics
 
 /-!
-# `$DREGG` Bond Vaults, Channel Fee/Slash Conservation & Sybil-Capped Reputation
+# `$DREGG` Bond Vaults, Payment/Slash Split Conservation & Sybil-Capped Reputation
 
 Models `crates/dreggference-wire/src/protocol.rs` and `crates/dreggference-program/src/processor.rs`:
 1. Exact wire lengths for `ProtocolConfig` (`178 B`) and `OperatorBond` (`148 B`).
-2. Universal `u64` conservation for `compute_channel_split` (`100%` worker / `0%` treasury in
-   `$DREGG`, `85/15` in SOL/SPL, net of model royalty) and `50/50` `compute_slash_split`.
+2. Universal `u64` conservation for `compute_payment_split`, the split of every `DRGTAB01`
+   escrow claim payout (`100%` worker / `0%` treasury in `$DREGG`, `85/15` in SOL/SPL, net of
+   model royalty), and `50/50` `compute_slash_split`.
 3. `active_challenges > 0` withdrawal blocking and advancing-slot unbonding non-evasion across
    arbitrary multi-step traces.
 4. Sybil-capped reputation weight monotonicity (`min(bond, cap) * isqrt(min(epochs, maxClean) + 1)`)
@@ -110,19 +111,23 @@ theorem modelRecord_encoded_length (disc : Vector UInt8 8) (m : ModelRecord) :
     (encodeModelRecord disc m).length = 136 := by
   simp [encodeModelRecord, leBytes_length]
 
-/-! ## 2. Exact Channel Fee & `50/50` Slash Conservation -/
+/-! ## 2. Exact Payment Split & `50/50` Slash Conservation -/
 
-structure ChannelSplit where
+/-- `PaymentSplit` of `protocol.rs`: the three payees of one escrow claim payout. -/
+
+structure PaymentSplit where
   creatorRoyalty : Nat
   workerPayout : Nat
   treasuryPayout : Nat
   deriving DecidableEq, Repr
 
-def ChannelSplit.totalSum (s : ChannelSplit) : Nat :=
+def PaymentSplit.totalSum (s : PaymentSplit) : Nat :=
   s.creatorRoyalty + s.workerPayout + s.treasuryPayout
 
-def computeChannelSplit (bpsDenom totalAmount : Nat) (isDregg : Bool)
-    (treasuryBps royaltyBps : Nat) : ChannelSplit :=
+/-- `compute_payment_split`. The Rust refuses `royalty_bps > BPS_DENOM` and
+    `treasury_bps > BPS_DENOM`; the theorems below carry those bounds as hypotheses. -/
+def computePaymentSplit (bpsDenom totalAmount : Nat) (isDregg : Bool)
+    (treasuryBps royaltyBps : Nat) : PaymentSplit :=
   let creatorRoyalty := (totalAmount * royaltyBps) / bpsDenom
   let net := totalAmount - creatorRoyalty
   let treasuryPayout := if isDregg then 0 else (net * treasuryBps) / bpsDenom
@@ -131,12 +136,12 @@ def computeChannelSplit (bpsDenom totalAmount : Nat) (isDregg : Bool)
     workerPayout := workerPayout
     treasuryPayout := treasuryPayout }
 
-theorem channel_split_conserves_total
+theorem payment_split_conserves_total
     {bpsDenom totalAmount treasuryBps royaltyBps : Nat} (isDregg : Bool)
     (hDenom : 0 < bpsDenom) (hRoy : royaltyBps ≤ bpsDenom) (hTreas : treasuryBps ≤ bpsDenom) :
-    (computeChannelSplit bpsDenom totalAmount isDregg treasuryBps royaltyBps).totalSum =
+    (computePaymentSplit bpsDenom totalAmount isDregg treasuryBps royaltyBps).totalSum =
       totalAmount := by
-  unfold computeChannelSplit ChannelSplit.totalSum
+  unfold computePaymentSplit PaymentSplit.totalSum
   have h1 : (totalAmount * royaltyBps) / bpsDenom ≤ totalAmount :=
     mul_div_le_of_le hDenom hRoy
   cases isDregg with
@@ -150,11 +155,11 @@ theorem channel_split_conserves_total
       mul_div_le_of_le hDenom hTreas
     omega
 
-theorem dregg_channel_zero_treasury_and_full_worker
-    {bpsDenom totalAmount treasuryBps : Nat} (_hDenom : 0 < bpsDenom) :
-    let s := computeChannelSplit bpsDenom totalAmount true treasuryBps 0
+theorem dregg_payment_zero_treasury_and_full_worker
+    {bpsDenom totalAmount treasuryBps : Nat} :
+    let s := computePaymentSplit bpsDenom totalAmount true treasuryBps 0
     s.treasuryPayout = 0 ∧ s.creatorRoyalty = 0 ∧ s.workerPayout = totalAmount := by
-  simp [computeChannelSplit]
+  simp [computePaymentSplit]
 
 structure SlashSplit where
   slashTotal : Nat
@@ -385,11 +390,11 @@ def deployedMaxRoyaltyBps : Nat := 2500
 def deployedMaxCleanEpochs : Nat := 15
 def deployedMaxBondCap : Nat := 100000000000
 
-theorem deployed_channel_split_conserves (amount : Nat) (isDregg : Bool) (royalty : Nat)
+theorem deployed_payment_split_conserves (amount : Nat) (isDregg : Bool) (royalty : Nat)
     (hRoy : royalty ≤ deployedMaxRoyaltyBps) :
-    (computeChannelSplit deployedBpsDenom amount isDregg deployedTreasuryBps royalty).totalSum =
+    (computePaymentSplit deployedBpsDenom amount isDregg deployedTreasuryBps royalty).totalSum =
       amount :=
-  channel_split_conserves_total isDregg (by decide) (by unfold deployedMaxRoyaltyBps deployedBpsDenom at *; omega) (by decide)
+  payment_split_conserves_total isDregg (by decide) (by unfold deployedMaxRoyaltyBps deployedBpsDenom at *; omega) (by decide)
 
 theorem deployed_slash_conserves (totalAtRisk : Nat) :
     let s := computeSlashSplit deployedBpsDenom totalAtRisk deployedSlashBps
