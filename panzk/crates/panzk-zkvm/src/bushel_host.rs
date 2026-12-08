@@ -82,7 +82,10 @@ use crate::bundle::{
 use crate::residual_membrane::{MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill};
 use dsig_field::keccak::turboshake256;
 use dsig_realcrypto::sha256::sha256;
-use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use dsig_field::rng::XofRng;
+use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commit_trace};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
+use dsig_slab::zk::ZkPcsMode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -904,6 +907,96 @@ pub fn meta_step_on<F: FloorChecker>(
     meta_step(floor, ctx, s, op)
 }
 
+/// A method whose selector has this bit set is an exit of its class: a turn that moves an
+/// instance's holdings out to their owners. Under the floor only exits are admitted.
+pub const EXIT_METHOD_BIT: u64 = 1 << 63;
+
+/// `PanZk.Bushel.admitsTurnVk`: a verifier admits a turn proved under the class's current method
+/// table, and an exit proved under the floor. The floor never changes
+/// (`unilateral_floor_exit_survives_any_upgrade`), so an exit stays provable when the current
+/// table names circuits nobody was given.
+pub fn admits_turn_vk(ms: &MetaState, is_exit: bool, turn_vk: &Digest50) -> bool {
+    *turn_vk == ms.vk || (is_exit && *turn_vk == ms.floor_spec)
+}
+
+/// A turn on an instance of a class, proved under one method circuit of the method table whose
+/// digest is `under_vk`: the class's current `vk`, or its `floor_spec` for an exit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassTurn {
+    pub bushel_id: BushelId,
+    pub instance_id: InstanceId,
+    pub under_vk: Digest50,
+    pub method_circuit: Digest50,
+    pub nullifier: Digest50,
+    pub next_commit: Digest50,
+    pub pub_io: Vec<u64>,
+    pub profile: BinZkProfile,
+    pub mode: ZkPcsMode,
+    pub proof: SlabCircuitProof,
+}
+
+/// Transcript binding of a class turn: the instance, the table and circuit it is proved under
+/// and the commitments it consumes and creates.
+#[allow(clippy::too_many_arguments)]
+fn class_turn_context(
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    under_vk: &Digest50,
+    method_circuit: &Digest50,
+    nullifier: &Digest50,
+    next_commit: &Digest50,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"bushel.class_turn.v1");
+    out.extend_from_slice(&words_bytes(&[bushel_id, instance_id]));
+    out.extend_from_slice(under_vk);
+    out.extend_from_slice(method_circuit);
+    out.extend_from_slice(nullifier);
+    out.extend_from_slice(next_commit);
+    out
+}
+
+/// Prove a [`ClassTurn`] on `circuit` with public words `pub_io` and witness `witness`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_class_turn(
+    circuit: &LoadedSlabCircuit,
+    bushel_id: BushelId,
+    instance_id: InstanceId,
+    under_vk: Digest50,
+    nullifier: Digest50,
+    next_commit: Digest50,
+    pub_io: Vec<u64>,
+    witness: &[u64],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    seed: [u8; 32],
+) -> Result<ClassTurn, HostError> {
+    let method_circuit = *circuit.digest50();
+    let ctx = class_turn_context(bushel_id, instance_id, &under_vk, &method_circuit, &nullifier, &next_commit);
+    let mut rng = XofRng::from_seed(seed);
+    let proof = prove_slab_circuit(circuit, &pub_io, witness, &ctx, profile, mode, &mut rng)
+        .map_err(|e| HostError::Circuit(format!("class turn prove: {e:?}")))?;
+    Ok(ClassTurn { bushel_id, instance_id, under_vk, method_circuit, nullifier, next_commit, pub_io, profile, mode, proof })
+}
+
+/// Why a host refuses a [`ClassTurn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassTurnRefusal {
+    UnknownClass,
+    Frozen,
+    /// `under_vk` is neither the current table nor a registered floor table of the class.
+    TableNotAdmitted,
+    /// The method is not in the table the turn names.
+    MethodNotInTable,
+    /// The turn is proved under the floor and its method is not an exit (`admitsTurnVk`).
+    FloorAdmitsExitsOnly,
+    /// The host does not hold the circuit the method names.
+    CircuitWithheld,
+    /// The nullifier was consumed before.
+    Replayed,
+    BadProof,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Calls and receipts
 // ---------------------------------------------------------------------------------------------
@@ -1557,6 +1650,11 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     /// Lean-emitted `LoadedSlabCircuit` bytecodes indexed by canonical 50-byte `digest50()`,
     /// serving parametric `MetaBushel`-registered `CoReceipt` legs.
     method_circuits: BTreeMap<Digest50, LoadedSlabCircuit>,
+    /// Method tables of floors by digest ([`Self::register_floor_table`]): the exits every class
+    /// with that `floor_spec` keeps through every upgrade.
+    floor_tables: BTreeMap<Digest50, Vec<MethodEntry>>,
+    /// Nullifiers consumed by accepted [`ClassTurn`]s.
+    class_turn_nullifiers: BTreeSet<Digest50>,
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
@@ -1586,6 +1684,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             consumed_discharges: BTreeSet::new(),
             paywords: BTreeMap::new(),
             method_circuits: BTreeMap::new(),
+            floor_tables: BTreeMap::new(),
+            class_turn_nullifiers: BTreeSet::new(),
         }
     }
 
@@ -2751,6 +2851,109 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Ok(self.append(LogEntry::Accepted(receipt)))
     }
 
+    /// Register the method table of a floor. It serves every class whose `floor_spec` is its
+    /// digest: exits proved under it stay admitted whatever the class upgrades to.
+    pub fn register_floor_table(&mut self, table: Vec<MethodEntry>) -> Digest50 {
+        let d = table_digest(&table);
+        self.floor_tables.insert(d, table);
+        d
+    }
+
+    /// Verify and journal a [`ClassTurn`] (`admitsTurnVk`). The turn names the table it is
+    /// proved under: the class's current table admits any of its methods; the class's floor
+    /// table, registered with [`Self::register_floor_table`], admits its exit methods
+    /// ([`EXIT_METHOD_BIT`]) and nothing else. The circuit is the host's own copy, the proof is
+    /// bound to the instance, table, circuit and commitments, and a nullifier is consumed once.
+    pub fn accept_class_turn(&mut self, turn: &ClassTurn) -> Result<Submitted, ClassTurnRefusal> {
+        let Some((ms, _)) = self.classes.get(&turn.bushel_id) else {
+            return Err(ClassTurnRefusal::UnknownClass);
+        };
+        if self.frozen(turn.bushel_id) {
+            return Err(ClassTurnRefusal::Frozen);
+        }
+        let table = if turn.under_vk == ms.vk {
+            &ms.method_table
+        } else if turn.under_vk == ms.floor_spec {
+            self.floor_tables.get(&ms.floor_spec).ok_or(ClassTurnRefusal::TableNotAdmitted)?
+        } else {
+            return Err(ClassTurnRefusal::TableNotAdmitted);
+        };
+        let entry = table
+            .iter()
+            .find(|m| m.circuit == turn.method_circuit)
+            .ok_or(ClassTurnRefusal::MethodNotInTable)?;
+        if !admits_turn_vk(ms, entry.selector & EXIT_METHOD_BIT != 0, &turn.under_vk) {
+            return Err(ClassTurnRefusal::FloorAdmitsExitsOnly);
+        }
+        let circuit = match self.method_circuits.get(&turn.method_circuit) {
+            Some(c) => c,
+            None => match pinned_salted_cell_op_circuit() {
+                Ok(c) if c.digest50() == &turn.method_circuit => c,
+                _ => return Err(ClassTurnRefusal::CircuitWithheld),
+            },
+        };
+        if self.class_turn_nullifiers.contains(&turn.nullifier) {
+            return Err(ClassTurnRefusal::Replayed);
+        }
+        let ctx = class_turn_context(turn.bushel_id, turn.instance_id, &turn.under_vk, &turn.method_circuit, &turn.nullifier, &turn.next_commit);
+        if verify_slab_circuit(circuit, &turn.pub_io, &ctx, turn.profile, turn.mode, &turn.proof).is_err() {
+            return Err(ClassTurnRefusal::BadProof);
+        }
+        self.class_turn_nullifiers.insert(turn.nullifier);
+        let receipt = AcceptedReceipt {
+            bushel_id: turn.bushel_id,
+            instance_id: turn.instance_id,
+            nullifier: turn.nullifier,
+            next_commit: turn.next_commit,
+            deltas: Vec::new(),
+            domain: self.home,
+            stale_lag_eras: None,
+        };
+        Ok(self.append(LogEntry::Accepted(receipt)))
+    }
+
+    /// Verify and journal a `k`-party [`crate::co_receipt::BatchCoReceipt`]
+    /// (`PanZk.Bushel.batchCoReceipt_conserves_and_zero_leakage`): every edge's legs resolved
+    /// against its bushel's method table, every membrane filled with the one clearing vector,
+    /// the `k` half-turns' deltas balanced, no edge expired and no bushel frozen. One receipt is
+    /// journaled per edge, after every check has passed.
+    pub fn accept_batch_co_receipt(
+        &mut self,
+        batch: &crate::co_receipt::BatchCoReceipt,
+    ) -> Result<Submitted, HostError> {
+        if let Some(exp) = batch.expiry_era() {
+            if self.anchor.root_era > exp {
+                return Err(HostError::PeerDisagrees { what: "batch co-receipt expired" });
+            }
+        }
+        if batch.edges.iter().any(|e| self.frozen(e.co_receipt.bushel_id)) {
+            return Err(HostError::PeerDisagrees { what: "bushel frozen" });
+        }
+        crate::co_receipt::verify_batch_edges_with(&batch.edges, &batch.clearing, |b, vk| {
+            self.resolve_bushel_leg_circuit(b, vk).map_err(|_| {
+                crate::co_receipt::CoReceiptError::InvalidWitness("batch leg vk not resolvable on host")
+            })
+        })
+        .map_err(|_| HostError::PeerDisagrees { what: "batch co-receipt proof, clearing or balance" })?;
+        let mut last = None;
+        for e in &batch.edges {
+            let co = &e.co_receipt;
+            let mut combined = co.delta_a.clone();
+            combined.extend_from_slice(&e.fill.delta_b);
+            let receipt = AcceptedReceipt {
+                bushel_id: co.bushel_id,
+                instance_id: co.instance_id,
+                nullifier: co.pre_commit_a,
+                next_commit: co.post_commit_a,
+                deltas: net_deltas(&combined),
+                domain: self.home,
+                stale_lag_eras: None,
+            };
+            last = Some(self.append(LogEntry::Accepted(receipt)));
+        }
+        last.ok_or(HostError::PeerDisagrees { what: "empty batch" })
+    }
+
     /// The settlement of the session this host has seen on a held escrow.
     pub fn fold_settlement(&self, bushel_id: BushelId, instance_id: InstanceId) -> Option<Settlement> {
         let session = self.holds.get(&(bushel_id, instance_id))?;
@@ -3596,6 +3799,393 @@ pub fn apply_sparse_merkle_turn<C: CellCircuit>(
             Some(next) => root = next,
             None => return Ok(Err(SparseRefusal::BadUpdate { entry })),
         }
+    }
+    Ok(Ok(root))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared objects: salted leaves and public sibling paths (`PanZk.Bushel.SparseCompile`, section
+// `Salted`; `PanZk.Bushel.SaltedLeafSlab`)
+// ---------------------------------------------------------------------------------------------
+
+/// The domain tag of a salted leaf (`PanZk.Bushel.SaltedLeafSlab.sparseSaltLeafTag`).
+pub const SPARSE_SALT_LEAF_TAG: &[u8] = b"SPARSE_SALT_LEAF_V1";
+
+/// Lean-emitted `SLBC` bytes of `PanZk.Bushel.SaltedLeafSlab.cellOpLeg`: the balance operation
+/// on one cell with its old and new values salted. Public words: `[debit, credit]`, then the
+/// seven words of the old leaf, then the seven words of the new leaf.
+pub const SALTED_CELL_OP_SLBC: &[u8] = include_bytes!("../artifacts/salted_cell_op.slbc");
+
+/// SHA-256 of [`SALTED_CELL_OP_SLBC`].
+pub const SALTED_CELL_OP_SLBC_SHA256: &str = "74d41a271dadaa67ad06087dabdf7fdff99291114eba58c160c1561c6badba5b";
+
+/// Words of the `cellOpLeg` witness: the 5 inner words, then for each of the two leaves 4 salt
+/// words and the 326 words of its in-circuit `TurboSHAKE256` commitment.
+const SALTED_CELL_OP_WORDS: usize = 5 + 2 * (4 + 326);
+
+/// A 256-bit leaf salt.
+pub type LeafSalt = [u8; 32];
+
+static PINNED_SALTED_CELL_OP: OnceLock<LoadedSlabCircuit> = OnceLock::new();
+
+/// Load and SHA-256-verify the pinned `cellOpLeg` circuit.
+pub fn pinned_salted_cell_op_circuit() -> Result<&'static LoadedSlabCircuit, HostError> {
+    if let Some(c) = PINNED_SALTED_CELL_OP.get() {
+        return Ok(c);
+    }
+    let got = hex_lower(&sha256(SALTED_CELL_OP_SLBC));
+    if got != SALTED_CELL_OP_SLBC_SHA256 {
+        return Err(HostError::Circuit(format!("salted_cell_op.slbc SHA-256 mismatch: got {got}")));
+    }
+    let parsed = LoadedSlabCircuit::from_slbc_bytes(SALTED_CELL_OP_SLBC)
+        .map_err(|e| HostError::Circuit(format!("salted_cell_op.slbc decode: {e:?}")))?;
+    Ok(PINNED_SALTED_CELL_OP.get_or_init(|| parsed))
+}
+
+/// `"SPARSE_SALT_LEAF_V1" ‖ LE(value) ‖ salt` (`leafPreimage`).
+fn salted_leaf_preimage(value: u64, salt: &LeafSalt) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SPARSE_SALT_LEAF_TAG.len() + 8 + 32);
+    m.extend_from_slice(SPARSE_SALT_LEAF_TAG);
+    m.extend_from_slice(&value.to_le_bytes());
+    m.extend_from_slice(salt);
+    m
+}
+
+/// The salted leaf of a cell holding `value` (`cellLeafHash`): one-block `TurboSHAKE256` of the
+/// preimage, 50 bytes.
+pub fn salted_leaf(value: u64, salt: &LeafSalt) -> Digest50 {
+    let mut out = [0u8; 50];
+    turboshake256(&salted_leaf_preimage(value, salt), HASH_DOMAIN, &mut out);
+    out
+}
+
+/// `mfold id node`: the root a leaf digest at `index` and a path determine.
+pub fn salted_fold(depth: u32, index: u64, leaf: &Digest50, path: &[Digest50]) -> Option<Digest50> {
+    if depth > SPARSE_MAX_DEPTH || path.len() != depth as usize || index >> depth != 0 {
+        return None;
+    }
+    let mut h = *leaf;
+    for (height, sibling) in path.iter().rev().enumerate() {
+        h = if (index >> height) & 1 == 0 { cell_node(&h, sibling) } else { cell_node(sibling, &h) };
+    }
+    Some(h)
+}
+
+/// One written cell of a turn on a shared object, as published: its index and new leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaltedLeafDelta {
+    pub index: u64,
+    pub new_leaf: Digest50,
+}
+
+/// One entry of a turn on a shared object. Every field is a digest or an index: the entry is
+/// public, the values and salts behind the leaves are not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaltedSparseEntry {
+    pub index: u64,
+    pub old_leaf: Digest50,
+    pub new_leaf: Digest50,
+    pub path: Vec<Digest50>,
+}
+
+/// `publicLeafDeltas`.
+pub fn public_leaf_deltas(entries: &[SaltedSparseEntry]) -> Vec<SaltedLeafDelta> {
+    entries.iter().map(|e| SaltedLeafDelta { index: e.index, new_leaf: e.new_leaf }).collect()
+}
+
+/// `saltedSparseVerify`: every entry names a cell of the tree, opens its old leaf against the
+/// running root and advances it by its new leaf.
+pub fn salted_sparse_verify(depth: u32, pre_root: &Digest50, entries: &[SaltedSparseEntry]) -> Option<Digest50> {
+    if depth > SPARSE_MAX_DEPTH || entries.iter().any(|e| e.index >> depth != 0) {
+        return None;
+    }
+    let mut root = *pre_root;
+    for e in entries {
+        if salted_fold(depth, e.index, &e.old_leaf, &e.path)? != root {
+            return None;
+        }
+        root = salted_fold(depth, e.index, &e.new_leaf, &e.path)?;
+    }
+    Some(root)
+}
+
+/// The public part of a shared object of `2 ^ depth` cells: the leaf digests and the tree over
+/// them. Every holder keeps a copy; no value or salt is in it. A cell never written holds the
+/// salted leaf of `0` under the zero salt.
+#[derive(Clone, Debug)]
+pub struct SaltedSparseMerkleObject {
+    depth: u32,
+    /// The digests that are not the default, by height above the cells and position.
+    nodes: BTreeMap<(u32, u64), Digest50>,
+    zero: Vec<Digest50>,
+}
+
+impl SaltedSparseMerkleObject {
+    /// An object whose cells all hold the default leaf. `None` past [`SPARSE_MAX_DEPTH`].
+    pub fn new(depth: u32) -> Option<Self> {
+        if depth > SPARSE_MAX_DEPTH {
+            return None;
+        }
+        let mut zero = vec![salted_leaf(0, &[0u8; 32])];
+        for h in 0..depth as usize {
+            let z = cell_node(&zero[h], &zero[h]);
+            zero.push(z);
+        }
+        Some(Self { depth, nodes: BTreeMap::new(), zero })
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    fn node(&self, height: u32, pos: u64) -> Digest50 {
+        self.nodes.get(&(height, pos)).copied().unwrap_or(self.zero[height as usize])
+    }
+
+    /// The leaf digest of a cell.
+    pub fn leaf(&self, index: u64) -> Digest50 {
+        self.node(0, index)
+    }
+
+    /// The commitment of the object (`mroot id node`).
+    pub fn root(&self) -> Digest50 {
+        self.node(self.depth, 0)
+    }
+
+    /// Write one leaf digest (`upd`), rehashing its path only. `false` for a cell the tree lacks.
+    pub fn set_leaf(&mut self, index: u64, leaf: Digest50) -> bool {
+        if index >> self.depth != 0 {
+            return false;
+        }
+        self.nodes.insert((0, index), leaf);
+        for height in 0..self.depth {
+            let pos = index >> (height + 1);
+            let h = cell_node(&self.node(height, 2 * pos), &self.node(height, 2 * pos + 1));
+            self.nodes.insert((height + 1, pos), h);
+        }
+        true
+    }
+
+    /// The path of a cell (`mpath id node`): the sibling digests, from the top down.
+    pub fn path(&self, index: u64) -> Option<Vec<Digest50>> {
+        if index >> self.depth != 0 {
+            return None;
+        }
+        Some((0..self.depth).rev().map(|height| self.node(height, (index >> height) ^ 1)).collect())
+    }
+
+    /// The holder's side of a hidden-value turn on one cell: `old + credit = new + debit` with
+    /// no wrap, the old value and salt taken from `secrets`, the new value salted with
+    /// `fresh_salt`. Publishes the entry `(index, oldLeaf, newLeaf, path)`, the new root, the
+    /// public amounts and a hiding proof of `cellOpLeg`; the values and salts stay in
+    /// `secrets`. A refused turn leaves the object and the secrets as they were.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_salted_cell_turn_zk(
+        &mut self,
+        secrets: &mut SaltedCellSecrets,
+        index: u64,
+        debit: u64,
+        credit: u64,
+        fresh_salt: LeafSalt,
+        profile: BinZkProfile,
+        mode: ZkPcsMode,
+        seed: [u8; 32],
+    ) -> Result<Result<SaltedCellTurn, SparseRefusal>, HostError> {
+        let Some(path) = self.path(index) else {
+            return Ok(Err(SparseRefusal::BadCellMap));
+        };
+        let Some((value, salt)) = secrets.get(index) else {
+            return Ok(Err(SparseRefusal::BadOpening { slot: 0 }));
+        };
+        let old_leaf = salted_leaf(value, &salt);
+        if old_leaf != self.leaf(index) {
+            return Ok(Err(SparseRefusal::BadOpening { slot: 0 }));
+        }
+        let Some((pub_io, witness, new_value)) = salted_cell_witness(value, &salt, debit, credit, &fresh_salt)? else {
+            return Ok(Err(SparseRefusal::StepRefused));
+        };
+        let new_leaf = salted_leaf(new_value, &fresh_salt);
+        let entry = SaltedSparseEntry { index, old_leaf, new_leaf, path };
+        let mut staged = self.clone();
+        staged.set_leaf(index, new_leaf);
+        let post_root = staged.root();
+        let circuit = pinned_salted_cell_op_circuit()?;
+        let pre_root = self.root();
+        let context = salted_cell_context(self.depth, &pre_root, &post_root, &entry, debit, credit);
+        let mut rng = XofRng::from_seed(seed);
+        let proof = prove_slab_circuit(circuit, &pub_io, &witness, &context, profile, mode, &mut rng)
+            .map_err(|e| HostError::Circuit(format!("salted cell prove: {e:?}")))?;
+        *self = staged;
+        secrets.insert(index, new_value, fresh_salt);
+        Ok(Ok(SaltedCellTurn { entry, post_root, debit, credit, profile, mode, proof }))
+    }
+}
+
+/// The public words and witness of `cellOpLeg` for a cell holding `value` under `salt` that
+/// goes to `value + credit - debit` under `fresh_salt`, with the new value. `None` when the
+/// operation wraps; the witness is checked against the pinned circuit.
+pub fn salted_cell_witness(
+    value: u64,
+    salt: &LeafSalt,
+    debit: u64,
+    credit: u64,
+    fresh_salt: &LeafSalt,
+) -> Result<Option<(Vec<u64>, Vec<u64>, u64)>, HostError> {
+    let Some(sum) = value.checked_add(credit) else {
+        return Ok(None);
+    };
+    let Some(new_value) = sum.checked_sub(debit) else {
+        return Ok(None);
+    };
+    let trace_old = turboshake12_commit_trace(&salted_leaf_preimage(value, salt), HASH_DOMAIN)
+        .ok_or(HostError::CircuitDisagrees { what: "salted leaf preimage" })?;
+    let trace_new = turboshake12_commit_trace(&salted_leaf_preimage(new_value, fresh_salt), HASH_DOMAIN)
+        .ok_or(HostError::CircuitDisagrees { what: "salted leaf preimage" })?;
+    let mut witness = Vec::with_capacity(SALTED_CELL_OP_WORDS);
+    witness.extend_from_slice(&[value, new_value, debit, credit, sum]);
+    witness.extend_from_slice(&salt_words(salt));
+    witness.extend_from_slice(&trace_old);
+    witness.extend_from_slice(&salt_words(fresh_salt));
+    witness.extend_from_slice(&trace_new);
+    let pub_io = salted_cell_pub_io(debit, credit, &salted_leaf(value, salt), &salted_leaf(new_value, fresh_salt));
+    pinned_salted_cell_op_circuit()?
+        .check_witness(&pub_io, &witness)
+        .map_err(|e| HostError::Circuit(format!("salted cell witness: {e:?}")))?;
+    Ok(Some((pub_io, witness, new_value)))
+}
+
+/// A peer's sync (`syncLeafDigests`, `publicLeafDeltas_reconstruct_all_paths`): write the
+/// published leaves into its copy of the object. Accepted only when the result has the root the
+/// verifier accepted; then every cell's path verifies against it. On refusal the copy is as it
+/// was.
+pub fn sync_from_public_leaf_deltas(
+    object: &mut SaltedSparseMerkleObject,
+    post_root: &Digest50,
+    deltas: &[SaltedLeafDelta],
+) -> Result<(), SparseRefusal> {
+    let mut staged = object.clone();
+    for (entry, d) in deltas.iter().enumerate() {
+        if !staged.set_leaf(d.index, d.new_leaf) {
+            return Err(SparseRefusal::BadUpdate { entry });
+        }
+    }
+    if staged.root() != *post_root {
+        return Err(SparseRefusal::PostRootMismatch);
+    }
+    *object = staged;
+    Ok(())
+}
+
+/// The values and salts a holder keeps for its own cells of a shared object.
+#[derive(Clone, Debug, Default)]
+pub struct SaltedCellSecrets {
+    cells: BTreeMap<u64, (u64, LeafSalt)>,
+}
+
+impl SaltedCellSecrets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, index: u64, value: u64, salt: LeafSalt) {
+        self.cells.insert(index, (value, salt));
+    }
+
+    pub fn get(&self, index: u64) -> Option<(u64, LeafSalt)> {
+        self.cells.get(&index).copied()
+    }
+
+    /// The salted leaf this holder's cell should have.
+    pub fn leaf(&self, index: u64) -> Option<Digest50> {
+        self.get(index).map(|(v, s)| salted_leaf(v, &s))
+    }
+}
+
+/// A hidden-value turn on one cell of a shared object, as published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaltedCellTurn {
+    pub entry: SaltedSparseEntry,
+    pub post_root: Digest50,
+    pub debit: u64,
+    pub credit: u64,
+    pub profile: BinZkProfile,
+    pub mode: ZkPcsMode,
+    pub proof: SlabCircuitProof,
+}
+
+impl SaltedCellTurn {
+    /// What every other holder needs to keep its paths: the written cell and its new leaf.
+    pub fn public_delta(&self) -> SaltedLeafDelta {
+        SaltedLeafDelta { index: self.entry.index, new_leaf: self.entry.new_leaf }
+    }
+
+    /// The public words of the turn's proof.
+    pub fn pub_io(&self) -> Vec<u64> {
+        salted_cell_pub_io(self.debit, self.credit, &self.entry.old_leaf, &self.entry.new_leaf)
+    }
+}
+
+/// `[debit, credit] ++ oldLeaf ++ newLeaf` as 16 public words.
+fn salted_cell_pub_io(debit: u64, credit: u64, old_leaf: &Digest50, new_leaf: &Digest50) -> Vec<u64> {
+    let mut v = Vec::with_capacity(16);
+    v.extend_from_slice(&[debit, credit]);
+    v.extend_from_slice(&digest50_pub_words(old_leaf));
+    v.extend_from_slice(&digest50_pub_words(new_leaf));
+    v
+}
+
+/// Transcript binding of a salted turn: the object's depth, both roots and the public entry, so
+/// a proof cannot be moved to another cell, object or root.
+fn salted_cell_context(
+    depth: u32,
+    pre_root: &Digest50,
+    post_root: &Digest50,
+    entry: &SaltedSparseEntry,
+    debit: u64,
+    credit: u64,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"bushel.salted.sparse.zk.v1");
+    out.extend_from_slice(&depth.to_le_bytes());
+    out.extend_from_slice(pre_root);
+    out.extend_from_slice(post_root);
+    out.extend_from_slice(&entry.index.to_le_bytes());
+    out.extend_from_slice(&entry.old_leaf);
+    out.extend_from_slice(&entry.new_leaf);
+    out.extend_from_slice(&(entry.path.len() as u64).to_le_bytes());
+    for p in &entry.path {
+        out.extend_from_slice(p);
+    }
+    out.extend_from_slice(&words_bytes(&[debit, credit]));
+    out
+}
+
+/// The verifier of a hidden-value turn on a shared object (`saltedSparseVerify` with
+/// `cellOpTurn_sound`). It holds the root and nothing else: it folds the public entry from
+/// `pre_root`, checks the result is the turn's `post_root`, and verifies the `cellOpLeg` proof
+/// over `[debit, credit] ++ oldLeaf ++ newLeaf`. By `cellOpTurn_sound` the hidden value of the
+/// cell went from `v` to `v + credit - debit` without wrap and the new root commits the store
+/// with that value written, or a hash collides.
+pub fn apply_salted_sparse_turn_zk(
+    depth: u32,
+    pre_root: &Digest50,
+    turn: &SaltedCellTurn,
+    expected_profile: BinZkProfile,
+    expected_mode: ZkPcsMode,
+) -> Result<Result<Digest50, SparseRefusal>, HostError> {
+    if turn.profile != expected_profile || turn.mode != expected_mode {
+        return Ok(Err(SparseRefusal::BadZkProof));
+    }
+    let Some(root) = salted_sparse_verify(depth, pre_root, std::slice::from_ref(&turn.entry)) else {
+        return Ok(Err(SparseRefusal::BadUpdate { entry: 0 }));
+    };
+    if root != turn.post_root {
+        return Ok(Err(SparseRefusal::PostRootMismatch));
+    }
+    let circuit = pinned_salted_cell_op_circuit()?;
+    let context = salted_cell_context(depth, pre_root, &root, &turn.entry, turn.debit, turn.credit);
+    if verify_slab_circuit(circuit, &turn.pub_io(), &context, expected_profile, expected_mode, &turn.proof).is_err() {
+        return Ok(Err(SparseRefusal::BadZkProof));
     }
     Ok(Ok(root))
 }
@@ -5687,5 +6277,138 @@ mod tests {
         assert_eq!(r2.accepted().unwrap().deltas, paid(200));
         assert_eq!(anchor.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
         assert!(anchor.verify_log());
+    }
+
+    const SALTED_PROFILE: BinZkProfile = BinZkProfile::Everyday80;
+    const SALTED_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
+
+    #[test]
+    fn shared_salted_object_public_leaf_deltas_let_every_holder_keep_turning() {
+        let depth = 16;
+        let (salt_a, salt_b) = ([0xA1u8; 32], [0xB1u8; 32]);
+        // Genesis: Alice holds 100 in cell 0, Bob 50 in cell 1. Only the salted leaves are public.
+        let mut genesis = SaltedSparseMerkleObject::new(depth).unwrap();
+        assert!(genesis.set_leaf(0, salted_leaf(100, &salt_a)));
+        assert!(genesis.set_leaf(1, salted_leaf(50, &salt_b)));
+        let (mut alice_view, mut bob_view) = (genesis.clone(), genesis.clone());
+        let mut alice = SaltedCellSecrets::new();
+        alice.insert(0, 100, salt_a);
+        let mut bob = SaltedCellSecrets::new();
+        bob.insert(1, 50, salt_b);
+        let root0 = genesis.root();
+
+        // Alice withdraws 30 from cell 0: her new balance 70 and both salts stay hers.
+        let turn_a = alice_view
+            .execute_salted_cell_turn_zk(&mut alice, 0, 30, 0, [0xA2; 32], SALTED_PROFILE, SALTED_MODE, [1; 32])
+            .unwrap()
+            .unwrap();
+        let root1 = apply_salted_sparse_turn_zk(depth, &root0, &turn_a, SALTED_PROFILE, SALTED_MODE).unwrap().unwrap();
+        assert_eq!(root1, turn_a.post_root);
+        assert_eq!(alice.get(0).map(|(v, _)| v), Some(70));
+        let public = turn_a.pub_io();
+        assert_eq!(public[..2], [30, 0]);
+        assert!(!public.contains(&70) && !public.contains(&100), "no value in the public words");
+
+        // The withholding trap: from the new root alone Bob cannot open his untouched cell.
+        let stale = bob_view.path(1).unwrap();
+        assert_ne!(salted_fold(depth, 1, &bob_view.leaf(1), &stale), Some(root1));
+
+        // A forged delta does not reach the accepted root, and Bob's copy is untouched.
+        let forged = SaltedLeafDelta { index: 0, new_leaf: salted_leaf(70, &[0u8; 32]) };
+        assert_eq!(sync_from_public_leaf_deltas(&mut bob_view, &root1, &[forged]), Err(SparseRefusal::PostRootMismatch));
+        assert_eq!(bob_view.root(), root0);
+
+        // The published `(0, newLeaf)` alone gives Bob every path against the new root.
+        sync_from_public_leaf_deltas(&mut bob_view, &root1, &[turn_a.public_delta()]).unwrap();
+        assert_eq!(bob_view.root(), root1);
+        for j in [0u64, 1, 2, 4097, 65535] {
+            assert_eq!(salted_fold(depth, j, &bob_view.leaf(j), &bob_view.path(j).unwrap()), Some(root1));
+        }
+
+        // Bob's own hidden turn on cell 1 against the new root: pays 5, receives 20.
+        let turn_b = bob_view
+            .execute_salted_cell_turn_zk(&mut bob, 1, 5, 20, [0xB2; 32], SALTED_PROFILE, SALTED_MODE, [2; 32])
+            .unwrap()
+            .unwrap();
+        let root2 = apply_salted_sparse_turn_zk(depth, &root1, &turn_b, SALTED_PROFILE, SALTED_MODE).unwrap().unwrap();
+        assert_eq!(bob.get(1).map(|(v, _)| v), Some(65));
+        sync_from_public_leaf_deltas(&mut alice_view, &root2, &[turn_b.public_delta()]).unwrap();
+        assert_eq!(alice_view.root(), root2);
+
+        // Teeth. A turn replayed against a later root is refused.
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root2, &turn_a, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadUpdate { entry: 0 }));
+        // A changed public amount does not verify.
+        let mut forged_amount = turn_b.clone();
+        forged_amount.debit = 0;
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_amount, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadZkProof));
+        // A new leaf other than the proved one does not verify.
+        let mut forged_leaf = turn_b.clone();
+        forged_leaf.entry.new_leaf = salted_leaf(10_000, &[0xB2; 32]);
+        let mut fake = bob_view.clone();
+        fake.set_leaf(1, forged_leaf.entry.new_leaf);
+        forged_leaf.post_root = fake.root();
+        assert_eq!(apply_salted_sparse_turn_zk(depth, &root1, &forged_leaf, SALTED_PROFILE, SALTED_MODE).unwrap(), Err(SparseRefusal::BadZkProof));
+        // An overdraft has no witness: the holder refuses it and keeps its state.
+        let before = alice_view.root();
+        assert_eq!(
+            alice_view.execute_salted_cell_turn_zk(&mut alice, 0, 71, 0, [0xA3; 32], SALTED_PROFILE, SALTED_MODE, [3; 32]).unwrap(),
+            Err(SparseRefusal::StepRefused)
+        );
+        assert_eq!((alice_view.root(), alice.get(0).map(|(v, _)| v)), (before, Some(70)));
+    }
+
+    #[test]
+    fn a_floor_exit_survives_an_upgrade_to_withheld_code() {
+        let k = keyring();
+        let method = |selector: u64, circuit: Digest50| MethodEntry { selector, circuit, confluent: false, reads_era: false };
+        let exit_circuit = *pinned_salted_cell_op_circuit().unwrap().digest50();
+        let other_circuit = *crate::co_receipt::pinned_buyer_leg_circuit().unwrap().digest50();
+        // The floor is the genesis table: a withdrawal exit and one ordinary method.
+        let floor_table = vec![method(EXIT_METHOD_BIT | 1, exit_circuit), method(2, other_circuit)];
+        let floor = table_digest(&floor_table);
+        let genesis = MetaState { vk: floor, floor_spec: floor, method_table: floor_table.clone(), ..class(Vec::new()) };
+        let mut h = BushelHost::new(k.clone(), AnyFloor, class(Vec::new()), AnchorView { root_era: 0, now_era: 0 });
+        assert_eq!(h.register_floor_table(floor_table), floor);
+        let reg = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis, cert: floor.to_vec() });
+        assert!(h.register_bushel(&reg).unwrap().accepted().is_some());
+
+        // The controller upgrades to a table whose only circuit it never publishes.
+        let withheld = [0x77u8; 50];
+        let new_table = vec![method(EXIT_METHOD_BIT | 1, withheld)];
+        let up = signed(&k, ADMIN, ADMIN, Vec::new(), (META_BUSHEL_ID, TAB_BUSHEL), 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: new_table.clone(), new_layout: LAYOUT, cert: floor.to_vec() }));
+        assert!(h.upgrade_bushel_vk(&up).unwrap().accepted().is_some());
+        let ms = h.class(TAB_BUSHEL).unwrap().clone();
+        assert_eq!((ms.vk, ms.floor_spec), (table_digest(&new_table), floor));
+        assert!(admits_turn_vk(&ms, true, &floor) && !admits_turn_vk(&ms, false, &floor));
+
+        // A user withdraws everything from a salted balance of 40 under the floor's exit circuit.
+        let salt = [0x5Au8; 32];
+        let (pub_io, witness, rest) = salted_cell_witness(40, &salt, 40, 0, &[0x5B; 32]).unwrap().unwrap();
+        assert_eq!(rest, 0);
+        let circuit = pinned_salted_cell_op_circuit().unwrap();
+        let (nf, cm) = (digest50(b"test.exit.nf", &[&[1]]), digest50(b"test.exit.cm", &[&[1]]));
+        let exit = prove_class_turn(circuit, TAB_BUSHEL, 3, floor, nf, cm, pub_io.clone(), &witness, SALTED_PROFILE, SALTED_MODE, [9; 32]).unwrap();
+
+        // Under the current table nothing can be proved: its circuit was withheld.
+        let current = ClassTurn { under_vk: ms.vk, method_circuit: withheld, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&current).unwrap_err(), ClassTurnRefusal::CircuitWithheld);
+        // The floor's circuit is not in the current table.
+        let stale = ClassTurn { under_vk: ms.vk, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&stale).unwrap_err(), ClassTurnRefusal::MethodNotInTable);
+        // The floor is no bypass: its ordinary method is refused.
+        let non_exit = ClassTurn { method_circuit: other_circuit, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&non_exit).unwrap_err(), ClassTurnRefusal::FloorAdmitsExitsOnly);
+        // Another table is refused outright.
+        let elsewhere = ClassTurn { under_vk: [0x42; 50], ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&elsewhere).unwrap_err(), ClassTurnRefusal::TableNotAdmitted);
+        // A proof moved to another instance does not verify.
+        let moved = ClassTurn { instance_id: 4, ..exit.clone() };
+        assert_eq!(h.accept_class_turn(&moved).unwrap_err(), ClassTurnRefusal::BadProof);
+
+        // The unilateral exit under the floor is accepted and journaled, once.
+        let acc = h.accept_class_turn(&exit).unwrap();
+        assert_eq!(acc.accepted().map(|r| (r.nullifier, r.next_commit)), Some((nf, cm)));
+        assert_eq!(h.accept_class_turn(&exit).unwrap_err(), ClassTurnRefusal::Replayed);
+        assert!(h.verify_log());
     }
 }

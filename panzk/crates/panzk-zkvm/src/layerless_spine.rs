@@ -52,7 +52,10 @@ use crate::bushel_host::{
     AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, FloorChecker, HostError,
     HostOp, InstanceId, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState, tab_image_cells,
 };
-use crate::co_receipt::{AssembledCoReceipt, verify_assembled_co_receipt_with_circuits};
+use crate::co_receipt::{
+    AssembledCoReceipt, BatchCoReceipt, CoReceiptError, verify_assembled_co_receipt_with_circuits,
+    verify_batch_co_receipt_with,
+};
 use crate::sorted_gap_nft::{
     BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapNftError,
     KEY_MAX, KEY_MIN, SortedGapTree, cmp_digest50, merkle_root_from_path, nft_state_digest,
@@ -734,6 +737,15 @@ fn turn_proof_legs<P>(proof: &TurnProof<P>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
                 }
             }
         }
+        TurnProof::BatchCoReceipt(p) => {
+            for leg in &p.conservation.unsorted_legs {
+                if leg.is_output {
+                    outs.push((leg.asset, leg.amount));
+                } else {
+                    ins.push((leg.asset, leg.amount));
+                }
+            }
+        }
     }
     (ins, outs)
 }
@@ -1227,6 +1239,8 @@ pub enum TurnProof<P = core::convert::Infallible> {
     BushelTab(Box<BushelTabTurnProof<P>>),
     PaywordTab(Box<PaywordTabTurnProof>),
     CoReceipt(Box<AssembledCoReceipt>),
+    /// A `k`-party batch (`PanZk.Bushel.BatchCoReceipt`) in a `Large` envelope.
+    BatchCoReceipt(Box<BatchCoReceipt>),
 }
 
 impl<P> TurnProof<P> {
@@ -1237,6 +1251,7 @@ impl<P> TurnProof<P> {
             TurnProof::BushelTab(p) => p.digest(),
             TurnProof::PaywordTab(p) => p.digest(),
             TurnProof::CoReceipt(p) => p.digest(),
+            TurnProof::BatchCoReceipt(p) => p.digest(),
         }
     }
 }
@@ -2570,6 +2585,44 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         return Err(SpineError::BushelRejected {
                             turn_idx,
                             reason: format!("BushelHost refused CoReceipt: {:?}", sub.refusal()),
+                        });
+                    }
+                }
+                TurnProof::BatchCoReceipt(batch) => {
+                    if turn.bucket != EnvelopeBucket::Large {
+                        return Err(SpineError::BadEnvelopeShape { turn_idx });
+                    }
+                    if batch.expiry_era() != turn.expiry_era {
+                        return Err(SpineError::TurnProofRejected {
+                            turn_idx,
+                            reason: "BatchCoReceipt expiry_era mismatch with TurnEnvelope".into(),
+                        });
+                    }
+                    verify_batch_co_receipt_with(
+                        batch,
+                        |b, vk| {
+                            staged_bushel
+                                .resolve_bushel_leg_circuit(b, vk)
+                                .map_err(|_| CoReceiptError::InvalidWitness("batch leg vk not resolvable"))
+                        },
+                        &pinned_tct_root,
+                        turn.era_idx,
+                        current_era,
+                        self.params.native_asset,
+                        expected_fee,
+                        &turn.nfs,
+                        &turn.cms,
+                    )
+                    .map_err(|e| SpineError::TurnProofRejected {
+                        turn_idx,
+                        reason: format!("BatchCoReceipt verify failed: {e:?}"),
+                    })?;
+                    // Journal every edge of the batch on the embedded BushelHost, all or nothing.
+                    let sub = staged_bushel.accept_batch_co_receipt(batch)?;
+                    if sub.accepted().is_none() {
+                        return Err(SpineError::BushelRejected {
+                            turn_idx,
+                            reason: format!("BushelHost refused BatchCoReceipt: {:?}", sub.refusal()),
                         });
                     }
                 }
@@ -4712,6 +4765,59 @@ mod tests {
         assert_eq!(host.bushel_host().tab(TAB_BUSHEL, 1).unwrap().settled, 120);
         assert_eq!(host.bushel_host().tab_payword(TAB_BUSHEL, 1).unwrap().settled_ticks, 8);
         assert!(host.nft_tree().contains_nullifier(&nfs[0]));
+        assert!(host.bushel_host().verify_log());
+    }
+
+    #[test]
+    fn layerless_spine_clears_a_four_party_ring_batch_in_one_large_turn() {
+        use crate::co_receipt::{assemble_batch_co_receipts, four_party_ring_edges};
+
+        let fx = make_dpwt_fixture(0xBA7C_0004);
+        let mut params = make_spine_params();
+        params.native_asset = 0xA55E_0001;
+        params.era_len = 1;
+        params.mortal_window_eras = 4;
+        params.mortal_bucket_stride = 1;
+        let (bushel_host, _) = make_bushel_host_with_tab();
+        let mut workers = BondedWorkerSet::new(params.era_len, 100);
+        workers.register_genesis_worker(fx.pk_gen, &fx.pq_gen.0, 200).unwrap();
+        let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
+        let mut host = LayerlessSpineHost::new(
+            fx.chain_id,
+            params,
+            fx.registry.root(),
+            u64::MAX / 2,
+            1_000,
+            asert,
+            workers,
+            bushel_host,
+        )
+        .unwrap();
+
+        let anchor0 = pinned(host.state()).0;
+        let era0 = era_tag(host.state());
+        let fee = host.current_fee(EnvelopeBucket::Large);
+        let (edges, clearing) =
+            four_party_ring_edges(TAB_BUSHEL, Some(1), params.zk_profile, params.zk_pcs_mode, |t| fresh_nf(190 + t));
+        let turn = assemble_batch_co_receipts(edges, clearing, anchor0, era0, params.native_asset, fee, [0x97; 32])
+            .expect("matcher assembles the four-party ring");
+        assert_eq!(turn.silhouette(), (EnvelopeBucket::Large, 8, 8, era0, Some(1)));
+
+        let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
+        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let app = host
+            .apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![turn],
+                nft_proof: et_proof,
+                mortal_proofs: m_proofs,
+                ephemeral_links: Vec::new(),
+                dpwt,
+                now_ms: 2_000,
+            })
+            .expect("LayerlessSpineHost accepts the batch");
+        assert_eq!(app.turns_verified, 1);
+        assert_eq!(app.mortal_nullifiers_inserted, 8);
+        assert_eq!(app.commitments_appended, 8);
         assert!(host.bushel_host().verify_log());
     }
 }

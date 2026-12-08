@@ -52,22 +52,22 @@ theorem ite_neg' {α : Type} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) :
 
 section Merkle
 
-variable {D : Type} (leaf : BitVec 64 → D) (node : D → D → D)
+variable {D V : Type} (leaf : V → D) (node : D → D → D)
 
 /-- The root over cells `0 .. 2 ^ d - 1` of `w`. -/
-def mroot : (d : Nat) → (Nat → BitVec 64) → D
+def mroot : (d : Nat) → (Nat → V) → D
   | 0, w => leaf (w 0)
   | d + 1, w => node (mroot d w) (mroot d fun i => w (2 ^ d + i))
 
 /-- The opening of cell `k`: the sibling roots, from the top down. -/
-def mpath : (d : Nat) → (Nat → BitVec 64) → Nat → List D
+def mpath : (d : Nat) → (Nat → V) → Nat → List D
   | 0, _, _ => []
   | d + 1, w, k =>
     if k < 2 ^ d then (mroot leaf node d fun i => w (2 ^ d + i)) :: mpath d w k
     else mroot leaf node d w :: mpath d (fun i => w (2 ^ d + i)) (k - 2 ^ d)
 
 /-- The root a cell, its value and a path determine; `none` when the path has the wrong length. -/
-def mfold : (d : Nat) → Nat → BitVec 64 → List D → Option D
+def mfold : (d : Nat) → Nat → V → List D → Option D
   | 0, _, v, path =>
     match path with
     | [] => some (leaf v)
@@ -85,10 +85,10 @@ def MerkleCollision : Prop :=
     (∃ a b a' b', ¬ (a = a' ∧ b = b') ∧ node a b = node a' b')
 
 /-- Write `v` to cell `k`. -/
-def upd (w : Nat → BitVec 64) (k : Nat) (v : BitVec 64) : Nat → BitVec 64 :=
+def upd (w : Nat → V) (k : Nat) (v : V) : Nat → V :=
   fun i => if i = k then v else w i
 
-theorem mroot_congr (d : Nat) : ∀ (w w' : Nat → BitVec 64), (∀ i, i < 2 ^ d → w i = w' i) →
+theorem mroot_congr (d : Nat) : ∀ (w w' : Nat → V), (∀ i, i < 2 ^ d → w i = w' i) →
     mroot leaf node d w = mroot leaf node d w' := by
   induction d with
   | zero =>
@@ -102,7 +102,7 @@ theorem mroot_congr (d : Nat) : ∀ (w w' : Nat → BitVec 64), (∀ i, i < 2 ^ 
         (fun i hi => h (2 ^ d + i) (by rw [Nat.pow_succ]; omega))]
 
 /-- **An honest opening verifies.** -/
-theorem mfold_mpath (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat), k < 2 ^ d →
+theorem mfold_mpath (d : Nat) : ∀ (w : Nat → V) (k : Nat), k < 2 ^ d →
     mfold leaf node d k (w k) (mpath leaf node d w k) = some (mroot leaf node d w) := by
   induction d with
   | zero =>
@@ -121,7 +121,7 @@ theorem mfold_mpath (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat), k < 2 ^ d
 
 /-- **An opening binds the cell.** A value and a path that verify against the root of `w` are
 `w`'s value and `w`'s path at that cell, or the hashes collide. -/
-theorem mfold_binding (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat) (v : BitVec 64)
+theorem mfold_binding (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V)
     (path : List D), k < 2 ^ d → mfold leaf node d k v path = some (mroot leaf node d w) →
     (v = w k ∧ path = mpath leaf node d w k) ∨ MerkleCollision leaf node := by
   induction d with
@@ -173,7 +173,7 @@ theorem mfold_binding (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat) (v : Bit
 
 /-- **A partial update needs one path.** The root after writing `v` to cell `k` is what `v` and
 the old path of `k` determine; no other cell is read. -/
-theorem mfold_update (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat) (v : BitVec 64), k < 2 ^ d →
+theorem mfold_update (d : Nat) : ∀ (w : Nat → V) (k : Nat) (v : V), k < 2 ^ d →
     mfold leaf node d k v (mpath leaf node d w k) = some (mroot leaf node d (upd w k v)) := by
   induction d with
   | zero =>
@@ -202,14 +202,14 @@ theorem mfold_update (d : Nat) : ∀ (w : Nat → BitVec 64) (k : Nat) (v : BitV
       simp only [mpath, mfold, hlt, ↓reduceIte, h2, Option.map_some, mroot, hL, hR]
 
 /-- Write a list of cells, in order. -/
-def updAll (w : Nat → BitVec 64) : List (Nat × BitVec 64) → Nat → BitVec 64
+def updAll (w : Nat → V) : List (Nat × V) → Nat → V
   | [] => w
   | (k, v) :: r => updAll (upd w k v) r
 
 /-- The prover's side of a partial update: for each write, the old value and the path against
 the store as the earlier writes left it. -/
-def proveUpdates (d : Nat) (w : Nat → BitVec 64) :
-    List (Nat × BitVec 64) → List (Nat × BitVec 64 × BitVec 64 × List D)
+def proveUpdates (d : Nat) (w : Nat → V) :
+    List (Nat × V) → List (Nat × V × V × List D)
   | [] => []
   | (k, v) :: r => (k, w k, v, mpath leaf node d w k) :: proveUpdates d (upd w k v) r
 
@@ -218,7 +218,7 @@ variable [DecidableEq D]
 /-- **The verifier's side of a partial update.** Each entry `(k, old, new, path)` must open
 `old` at `k` against the running root; the root then advances to the one `new` and the same path
 determine. -/
-def updateFields (d : Nat) : D → List (Nat × BitVec 64 × BitVec 64 × List D) → Option D
+def updateFields (d : Nat) : D → List (Nat × V × V × List D) → Option D
   | root, [] => some root
   | root, (k, old, new, path) :: rest =>
     if mfold leaf node d k old path = some root then
@@ -228,8 +228,8 @@ def updateFields (d : Nat) : D → List (Nat × BitVec 64 × BitVec 64 × List D
     else none
 
 /-- The honest prover's updates are accepted and end at the root of the written store. -/
-theorem updateFields_proveUpdates (d : Nat) : ∀ (kvs : List (Nat × BitVec 64))
-    (w : Nat → BitVec 64), (∀ e ∈ kvs, e.1 < 2 ^ d) →
+theorem updateFields_proveUpdates (d : Nat) : ∀ (kvs : List (Nat × V))
+    (w : Nat → V), (∀ e ∈ kvs, e.1 < 2 ^ d) →
     updateFields leaf node d (mroot leaf node d w) (proveUpdates leaf node d w kvs) =
       some (mroot leaf node d (updAll w kvs))
   | [], _, _ => rfl
@@ -245,7 +245,7 @@ exactly what the honest prover sends for the writes they name (each old value is
 the store as the earlier writes left it, each path is that store's path) and the final root is
 the root of `w` with those writes applied in order. -/
 theorem updateFields_sound (d : Nat) :
-    ∀ (entries : List (Nat × BitVec 64 × BitVec 64 × List D)) (w : Nat → BitVec 64) (root' : D),
+    ∀ (entries : List (Nat × V × V × List D)) (w : Nat → V) (root' : D),
     (∀ e ∈ entries, e.1 < 2 ^ d) →
     updateFields leaf node d (mroot leaf node d w) entries = some root' →
     (entries = proveUpdates leaf node d w (entries.map fun e => (e.1, e.2.2.1)) ∧
@@ -275,8 +275,8 @@ theorem updateFields_sound (d : Nat) :
 
 /-- The old values of an accepted batch are the values of the committed store: the first entry
 reads `w`, or the hashes collide. -/
-theorem updateFields_sound_head (d : Nat) (w : Nat → BitVec 64) (k : Nat) (old new : BitVec 64)
-    (path : List D) (rest : List (Nat × BitVec 64 × BitVec 64 × List D)) (root' : D)
+theorem updateFields_sound_head (d : Nat) (w : Nat → V) (k : Nat) (old new : V)
+    (path : List D) (rest : List (Nat × V × V × List D)) (root' : D)
     (hk : ∀ e ∈ (k, old, new, path) :: rest, e.1 < 2 ^ d)
     (h : updateFields leaf node d (mroot leaf node d w) ((k, old, new, path) :: rest) =
       some root') :

@@ -39,6 +39,12 @@ refusals and receipts like any other.
   show that every commitment the old one reads the new one reads
   (`upgrade_keeps_commitments_readable`, `tooth_incompatible_layout_refused`). Each change of
   layout advances `layoutEpoch` by one (`layout_change_advances_epoch`).
+* **The floor is a permanent exit.** A verifier admits a turn under the current code, and an
+  exit under the floor (`admitsTurnVk`). In every reachable class object, whatever `vk` is and
+  whether or not its circuit was ever published, an exit proved under the genesis floor is
+  admitted, and out of every live situation the floor has one
+  (`unilateral_floor_exit_survives_any_upgrade`). The floor admits no other turn when it is not
+  the code (`tooth_floor_refused_for_non_exit`).
 * **Ordering domains are plural and can be left.** `migrate` moves a class to another
   `OrderingDomain` on the controller's authority, from any domain to any domain
   (`no_domain_inescapable`), and changes neither identity nor code (`migrate_keeps_code`).
@@ -521,6 +527,66 @@ theorem meta_layout_invariant (T : FloorTheory) (g : MetaGenesis T)
       g.state.layoutEpoch ≤ s'.layoutEpoch := by
   obtain ⟨_, _, _, _, h5, h6⟩ := (MetaBushel T).inv_reachable g os s' ds h
   exact ⟨h5, h6⟩
+
+/-! ## The floor as a permanent exit
+
+An accepted upgrade proves that the new code refines the floor and keeps it live, but a proof is
+not code: if the controller publishes `vk` and withholds the circuit it names, nobody can prove
+a turn under it, and every instance is frozen however live the certificate says it is. So a
+verifier admits a turn under the class's current code, and, for an exit, under the floor itself.
+The floor never changes (`meta_floor_invariant`), so its circuit is the one every holder already
+has from genesis. -/
+
+/-- **The circuits a verifier admits a turn under**: the current code, and for an exit the floor. -/
+def admitsTurnVk (ms : MetaState) (isExit : Bool) (turnVk : Digest50) : Bool :=
+  decide (turnVk = ms.vk) || (isExit && decide (turnVk = ms.floorSpec))
+
+theorem admitsTurnVk_iff (ms : MetaState) (isExit : Bool) (turnVk : Digest50) :
+    admitsTurnVk ms isExit turnVk = true ↔
+      turnVk = ms.vk ∨ (isExit = true ∧ turnVk = ms.floorSpec) := by
+  simp [admitsTurnVk]
+
+/-- A turn that is not an exit is admitted only under the current code. -/
+theorem admitsTurnVk_nonExit (ms : MetaState) (turnVk : Digest50) :
+    admitsTurnVk ms false turnVk = true ↔ turnVk = ms.vk := by
+  simp [admitsTurnVk]
+
+/-- **The floor is no general bypass.** When the code is not the floor, a turn that is not an
+exit is refused under the floor. -/
+theorem tooth_floor_refused_for_non_exit (ms : MetaState) (hne : ms.floorSpec ≠ ms.vk) :
+    admitsTurnVk ms false ms.floorSpec = false := by
+  cases h : admitsTurnVk ms false ms.floorSpec with
+  | false => rfl
+  | true => exact absurd ((admitsTurnVk_nonExit ms _).1 h) hne
+
+/-- **A turn under superseded code is refused**, exit or not. -/
+theorem tooth_stale_vk_refused (ms : MetaState) (isExit : Bool) (oldVk : Digest50)
+    (hv : oldVk ≠ ms.vk) (hf : oldVk ≠ ms.floorSpec) : admitsTurnVk ms isExit oldVk = false := by
+  cases h : admitsTurnVk ms isExit oldVk with
+  | false => rfl
+  | true =>
+    rcases (admitsTurnVk_iff ms isExit oldVk).1 h with e | ⟨_, e⟩
+    · exact absurd e hv
+    · exact absurd e hf
+
+/-- **A unilateral exit under the floor survives every upgrade.** In every state a class reaches
+from its genesis by accepted meta-operations, whatever its current `vk` is, and whether or not
+anyone holds the circuit that `vk` names:
+
+* an exit proved under the genesis floor is admitted;
+* out of every situation the genesis floor counts as live, the floor admits a behaviour that
+  makes progress, so such an exit exists to be proved.
+
+The second half holds because the genesis code refines the floor and keeps it live. -/
+theorem unilateral_floor_exit_survives_any_upgrade (T : FloorTheory) (g : MetaGenesis T)
+    (os : List (MetaBushel T).Call) (s' : MetaState) (ds : DeltaVec)
+    (h : (MetaBushel T).run g ((MetaBushel T).init g) os = some (s', ds)) :
+    (∀ vk : Digest50, admitsTurnVk { s' with vk := vk } true g.state.floorSpec = true) ∧
+      ∀ σ, T.liveAt g.state.floorSpec σ → T.canExit g.state.floorSpec σ := by
+  have hf := (meta_floor_invariant T g os s' ds h).1
+  refine ⟨fun vk => (admitsTurnVk_iff _ true _).2 (.inr ⟨rfl, hf.symm⟩), fun σ hσ => ?_⟩
+  obtain ⟨b, hp, hb⟩ := g.live σ hσ
+  exact ⟨b, hp, g.refines b hb⟩
 
 /-! ## Ordering domains: freshness and exit -/
 
