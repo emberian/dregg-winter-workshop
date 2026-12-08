@@ -382,6 +382,86 @@ pub fn binext_pair_products(w: &[BinExt], m: &[BinExt]) -> Result<[BinExt; 3], E
     Ok(dsig_field::sumcheck::pair_products(w, m))
 }
 
+#[inline]
+fn m61_reduce_product(x: u128) -> u64 {
+    use crate::m61_gemm::M61_PRIME;
+    let folded = ((x as u64) & M61_PRIME) + ((x >> 61) as u64);
+    let r = (folded & M61_PRIME) + (folded >> 61);
+    if r >= M61_PRIME { r - M61_PRIME } else { r }
+}
+
+#[inline]
+fn m61_add(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= crate::m61_gemm::M61_PRIME { s - crate::m61_gemm::M61_PRIME } else { s }
+}
+
+fn m61_gemm_terms(
+    m: usize,
+    k: usize,
+    n: usize,
+    terms: &[(&[u64], &[u64])],
+    ytrans: bool,
+) -> Result<Vec<u64>, Error> {
+    for &(a, b) in terms {
+        crate::m61_gemm::check_gemm_shape(m, k, n, a.len(), b.len(), ytrans)?;
+        validate_canonical(a)?;
+        validate_canonical(b)?;
+    }
+    let out_len = m.checked_mul(n).ok_or_else(|| Error::Shape("M*N overflows usize".into()))?;
+    Ok(par::map_range(out_len, 256, |idx| {
+        let (i, j) = (idx / n, idx % n);
+        let mut acc = 0u64;
+        for &(a, b) in terms {
+            for t in 0..k {
+                let bv = if ytrans { b[j * k + t] } else { b[t * n + j] };
+                acc = m61_add(acc, m61_reduce_product((a[i * k + t] as u128) * (bv as u128)));
+            }
+        }
+        acc
+    }))
+}
+
+/// Independent CPU reference of `C = A * B mod (2^61 - 1)`.
+pub fn m61_gemm_words(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[u64],
+    b: &[u64],
+    ytrans: bool,
+) -> Result<Vec<u64>, Error> {
+    m61_gemm_terms(m, k, n, &[(a, b)], ytrans)
+}
+
+/// Independent CPU reference of replicated `A0*B0 + A0*B1 + A1*B0 mod (2^61 - 1)`.
+pub fn m61_gemm2_words(
+    m: usize,
+    k: usize,
+    n: usize,
+    a0: &[u64],
+    b0: &[u64],
+    a1: &[u64],
+    b1: &[u64],
+    ytrans: bool,
+) -> Result<Vec<u64>, Error> {
+    m61_gemm_terms(m, k, n, &[(a0, b0), (a0, b1), (a1, b0)], ytrans)
+}
+
+/// Independent CPU reference of `X1*A + X2*B mod (2^61 - 1)`, the dark-3pc-core bridge mode.
+pub fn m61_gemm_sum2_words(
+    m: usize,
+    k: usize,
+    n: usize,
+    x1: &[u64],
+    a: &[u64],
+    x2: &[u64],
+    b: &[u64],
+    ytrans: bool,
+) -> Result<Vec<u64>, Error> {
+    m61_gemm_terms(m, k, n, &[(x1, a), (x2, b)], ytrans)
+}
+
 /// Reference CPU bit-packed `GF(2)` matrix multiplication `C = A * B mod 2`
 /// (`A`: `m_rows x (k_bits/32)`, `B`: `k_bits x (n_bits/32)`, `C`: `m_rows x (n_bits/32)`).
 pub fn gf2_matmul_packed(

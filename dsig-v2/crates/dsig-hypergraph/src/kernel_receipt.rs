@@ -39,7 +39,7 @@ use crate::pancake_catena_weld::{
 pub type KernelDigest = [u8; 32];
 
 /// `TurboSHAKE256` over a label and length-prefixed parts.
-fn digest32(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn digest32(label: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(8 + label.len() + parts.iter().map(|p| 8 + p.len()).sum::<usize>());
     buf.extend_from_slice(&(label.len() as u64).to_le_bytes());
     buf.extend_from_slice(label);

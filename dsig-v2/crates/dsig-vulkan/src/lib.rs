@@ -29,6 +29,7 @@ mod ffi;
 pub mod gkr;
 pub mod keccak;
 pub mod ligero;
+pub mod m61_gemm;
 pub mod merkle;
 pub mod radix8;
 pub mod ring;
@@ -133,11 +134,12 @@ pub(crate) enum Kernel {
     SlabSumcheckBitsliced = 13,
     SlabSumcatsBitsliced = 14,
     LigeroGf2Wmma = 15,
+    M61Gemm = 16,
 }
 
 /// `(SPIR-V, storage-buffer bindings, required subgroup size, requires subgroup32, requires KHR_coopmat int8)`
 /// per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 16] = [
+const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 17] = [
     (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false, false),
     (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false, false),
     (include_bytes!("../shaders/merkle_node.spv"), 1, None, false, false),
@@ -154,6 +156,7 @@ const KERNELS: [(&[u8], usize, Option<u32>, bool, bool); 16] = [
     (include_bytes!("../shaders/slab_sumcheck_bitsliced.spv"), 5, Some(32), true, false),
     (include_bytes!("../shaders/slab_sumcats_bitsliced.spv"), 5, Some(32), true, false),
     (include_bytes!("../shaders/ligero_gf2_wmma.spv"), 3, Some(32), true, true),
+    (include_bytes!("../shaders/m61_gemm.spv"), 5, None, false, false),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
