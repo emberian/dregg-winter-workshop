@@ -170,6 +170,10 @@ pub enum DreggError {
     PqTabClaimInvalid = 44,
     /// `INITIATE_TAB_EXPIRY` / `FINALIZE_TAB_EXPIRY` outside its window.
     PqTabExpiryWindow = 45,
+    /// `ML-DSA-44` receipt job missing, malformed, in the wrong state, or for another receipt.
+    MldsaJobInvalid = 46,
+    /// The operator has no pinned `ML-DSA-44` receipt key, or the staged key is not the pinned one.
+    MldsaKeyNotPinned = 47,
 }
 
 impl From<crate::tab_escrow::TabEscrowError> for DreggError {

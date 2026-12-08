@@ -32,7 +32,9 @@ Formalizes the layerless committee-free `DPWT` consensus checkpoint work rule im
    `idle_expected_work_strictly_less`, `rejects_block_count_fork_choice_under_timestamp_jump`)**:
    Proves that forward timestamp jumps relaxing ASERT targets by `2^k` scale each block's work
    down by `2^k`, preventing block-count inflation attacks, and that idle audit checkpoints
-   with `0 < γNum < γDen` earn strictly discounted consensus work.
+   with `0 < γNum < γDen` earn strictly discounted consensus work. Idle and useful tickets verify at
+   the same required target; a useful ticket earns the idle base plus a bonus capped by the fee
+   burned for it (`nextCumWork`, `chain.rs::checkpoint_block_work`).
 -/
 
 namespace Hfhss.ConsensusTicketSound
@@ -266,9 +268,6 @@ theorem rejects_ephemeral_grinding_without_era_gate :
 /-- Exact integer ASERT block work matching `chain.rs::target_work` (`W / target`). -/
 def blockWork (W target : Nat) : Nat := W / target
 
-/-- Discounted idle ticket target matching `chain.rs::idle_target_for` (`target * γNum / γDen`). -/
-def idleTarget (target γNum γDen : Nat) : Nat := (target * γNum) / γDen
-
 /-- Discounted idle consensus work matching `chain.rs::checkpoint_block_work` (`(W / target) * γNum / γDen`). -/
 def idleBlockWork (W target γNum γDen : Nat) : Nat := (blockWork W target * γNum) / γDen
 
@@ -353,20 +352,12 @@ theorem idle_work_strictly_discounted (W target γNum γDen : Nat)
     exact Nat.div_mul_le_self (blockWork W target * γNum) γDen
 
 /-- **Expected Idle Work Per Hash Strictly Dominated (`idle_expected_work_strictly_less`)**:
-Both the idle ticket target (`γ · target`) and the idle block work credit (`γ · work`) are
-discounted, so `idleTarget * idleBlockWork < target * blockWork`. -/
+Idle and fully paid useful tickets verify at the same `target`, so a hash is equally likely to win
+either; the idle credit (`γ · work`) is discounted, so `target * idleBlockWork < target * blockWork`. -/
 theorem idle_expected_work_strictly_less (W target γNum γDen : Nat)
     (htPos : 0 < target) (hγLt : γNum < γDen) (hWorkGe : γDen ≤ blockWork W target) :
-    idleTarget target γNum γDen * idleBlockWork W target γNum γDen < target * blockWork W target := by
-  have hDenPos : 0 < γDen := by omega
-  have hTargetLe : idleTarget target γNum γDen ≤ target := by
-    unfold idleTarget
-    have hle : target * γNum ≤ γDen * target := by
-      rw [Nat.mul_comm γDen target]
-      exact Nat.mul_le_mul_left target (Nat.le_of_lt hγLt)
-    exact Nat.div_le_of_le_mul hle
-  have hWorkLt := (idle_work_strictly_discounted W target γNum γDen hγLt hWorkGe).1
-  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hTargetLe) (Nat.mul_lt_mul_of_pos_left hWorkLt htPos)
+    target * idleBlockWork W target γNum γDen < target * blockWork W target :=
+  Nat.mul_lt_mul_of_pos_left (idle_work_strictly_discounted W target γNum γDen hγLt hWorkGe).1 htPos
 
 /-- **Sharp Counterexample (`rejects_block_count_fork_choice_under_timestamp_jump`)**:
 With `W = 2^96`, `target = 2^52`, and a `+3`-halflife timestamp jump (`8x` easier target),
@@ -402,6 +393,8 @@ structure DpwtCheckpoint (Pk Digest : Type) (regDepth : Nat) where
   payloadDigest : Digest
   minerPk : Pk
   isIdle : Bool
+  /-- Fee irreversibly burned for this checkpoint (the settled job's `base_fee`). -/
+  feeBurned : Nat
   weight : WeightRec Digest
   weightPath : MerklePath Digest regDepth
   ticketVal : Nat
@@ -417,6 +410,8 @@ structure PublicChainView (Pk Digest : Type) (regDepth : Nat) where
   requiredTarget : Nat
   idleGammaNum : Nat
   idleGammaDen : Nat
+  /-- Work one burned fee unit buys for a useful ticket's bonus (`ChainState::work_per_burned_unit`). -/
+  workPerBurn : Nat
   weightRegistryRoot : Digest
   bondedWorkers : List (BondedWorker Pk)
   minBond : Nat
@@ -444,18 +439,20 @@ def verifyDpwtPublic {Pk Digest : Type} [DecidableEq Pk] [DecidableEq Digest] {r
     else
       acceptOnePass st.bondedWorkers st.minBond st.currentEra cp.minerPk cp.eta &&
         decide (cp.txRoot = HSigma st.tipHash st.nextHeight st.requiredTarget cp.jobId cp.payloadDigest cp.minerPk)
-  let reqT := if cp.isIdle then idleTarget st.requiredTarget st.idleGammaNum st.idleGammaDen else st.requiredTarget
-  let targetOk := decide (cp.target = reqT ∧ cp.ticketVal < reqT)
+  let targetOk := decide (cp.target = st.requiredTarget ∧ cp.ticketVal < st.requiredTarget)
   linkOk && weightRegOk && workerOk && targetOk && cp.tileProofOk && cp.weightAdmissible
 
-/-- Next cumulative work produced by an accepted public `DPWT` checkpoint. -/
+/-- Next cumulative work produced by an accepted public `DPWT` checkpoint, matching
+`chain.rs::checkpoint_block_work`: the idle base `γ · W`, plus for a useful ticket the bonus
+`min((1 - γ) · W, feeBurned · workPerBurn)`. -/
 def nextCumWork {Pk Digest : Type} {regDepth : Nat}
     (st : PublicChainView Pk Digest regDepth) (cp : DpwtCheckpoint Pk Digest regDepth) : Nat :=
-  st.cumWork +
-    if cp.isIdle then
-      idleBlockWork st.workNum st.requiredTarget st.idleGammaNum st.idleGammaDen
+  st.cumWork + idleBlockWork st.workNum st.requiredTarget st.idleGammaNum st.idleGammaDen +
+    if cp.isIdle then 0
     else
-      blockWork st.workNum st.requiredTarget
+      min (blockWork st.workNum st.requiredTarget -
+          idleBlockWork st.workNum st.requiredTarget st.idleGammaNum st.idleGammaDen)
+        (cp.feeBurned * st.workPerBurn)
 
 /-- Combined node state separating committee-free consensus advancement from off-spine custodian escrow payout. -/
 structure NodeStepResult where
@@ -537,7 +534,7 @@ theorem dpwt_public_verify_sound_or_collision {Pk Digest : Type} [DecidableEq Pk
     with hmem | hcoll
   · refine Or.inl ⟨hmem, hprev, hheight, htile, hadm, ?_⟩
     intro hnotIdle
-    simp only [hnotIdle, Bool.false_eq_true, ↓reduceIte] at hworker htick
+    simp only [hnotIdle, Bool.false_eq_true, ↓reduceIte] at hworker
     simp only [Bool.and_eq_true, acceptOnePass, workerEligible, decide_eq_true_eq,
       List.any_eq_true] at hworker
     obtain ⟨⟨heta, ⟨w, hw, hpk, hera, hbond⟩⟩, hsig⟩ := hworker

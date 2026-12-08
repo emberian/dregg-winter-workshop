@@ -31,6 +31,7 @@ libc = "0.2"
 litesvm = "0.18.3"
 panzk-passkey = { workspace = true }
 qsag-core = { workspace = true }
+qsag-cred = { workspace = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rayon = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
@@ -60,4 +61,5 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "json"] 
 zeroize = "1"
 
 [dev-dependencies]
+qsag-accel = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa"] }

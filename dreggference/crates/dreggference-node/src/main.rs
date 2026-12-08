@@ -671,7 +671,8 @@ fn cmd_register_node_id(
     let pq_root =
         parse_hex_fixed::<32>(pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?, "ed448-pq-root")?;
     let operator = kp.pubkey();
-    let args = register_node_id_args(&operator, &ed448_sk, x448_pk, pq_root);
+    let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
+    let args = register_node_id_args(&operator, &ed448_sk, x448_pk, pq_root, mldsa44_pk_hash);
     // Registration and every proof-of-possession step run Ed448 field arithmetic on chain, far
     // past the default 200,000 CU of a transaction.
     let budget = ix_compute_unit_limit(1_400_000);

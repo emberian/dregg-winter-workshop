@@ -2,7 +2,9 @@
 //! Zero-alloc bond-direct `Dispute58` slashing (instructions `14..=16`, `0 B` heap).
 //!
 //! A challenger presents a worker-signed `StreamReceipt` together with the client's signed query
-//! authorization. `OPEN_BOND_DISPUTE` verifies both signatures, pins the disputed matrix through
+//! authorization. `OPEN_BOND_DISPUTE` verifies both `Ed25519` signatures, consumes the challenger's
+//! `ACCEPTED` `ML-DSA-44` job proving the worker also signed the receipt under its pinned
+//! post-quantum key ([`crate::pq_receipt`]), pins the disputed matrix through
 //! the model's manifest, and opens a case in the `Dispute58` column court; `SETTLE_BOND_SLASH`
 //! slashes the worker's `$DREGG` bond once the court convicts, and `RELEASE_BOND_DISPUTE` frees
 //! the bond when the court exonerates or the challenger abandons the case. No payment account is
@@ -236,16 +238,17 @@ fn dispute58_blocks_release(
     Ok(now_slot <= turn_deadline)
 }
 
-/// Accounts (`9`):
+/// Accounts (`10`):
 /// `0: challenger(signer, w) | 1: config(ro) | 2: operator_bond(w) | 3: model_record(ro) |`
-/// `4: bondcase_pda(w) | 5: dispute58_pda(w) | 6: system_program(ro) | 7: court_program(ro) | 8: instructions_sysvar(ro)`.
+/// `4: bondcase_pda(w) | 5: dispute58_pda(w) | 6: system_program(ro) | 7: court_program(ro) | 8: instructions_sysvar(ro) |`
+/// `9: mldsa_job_pda(w)`.
 #[inline(never)]
 pub(crate) fn open_bond_dispute(
     program: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() != 9 || !accounts[0].is_signer() {
+    if accounts.len() != 10 || !accounts[0].is_signer() {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let cfg = load_config(&accounts[1], program)?;
@@ -425,7 +428,10 @@ pub(crate) fn open_bond_dispute(
             bond.unbond_ready_slot = extended;
         }
     }
-    store_bond(&mut accounts[2], &bond)
+    store_bond(&mut accounts[2], &bond)?;
+
+    let (challenger, rest) = accounts.split_at_mut(1);
+    crate::pq_receipt::consume_accepted(program, &mut rest[8], &mut challenger[0], &bond.operator, &receipt_digest)
 }
 
 /// Accounts (`14`):

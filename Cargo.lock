@@ -128,15 +128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aho-corasick"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "aikwua-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -673,25 +664,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.73.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
-dependencies = [
- "bitflags",
- "cexpr",
- "clang-sys",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -904,7 +876,7 @@ dependencies = [
  "hexpr",
  "libc",
  "libffi",
- "libloading 0.9.1",
+ "libloading",
  "metacat",
  "open-hypergraphs",
  "serde",
@@ -924,15 +896,6 @@ dependencies = [
  "jobserver",
  "libc",
  "shlex",
-]
-
-[[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom",
 ]
 
 [[package]]
@@ -1039,17 +1002,6 @@ dependencies = [
  "crypto-common 0.1.7",
  "inout",
  "zeroize",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
-dependencies = [
- "glob",
- "libc",
- "libloading 0.8.9",
 ]
 
 [[package]]
@@ -1235,18 +1187,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "crabgrind"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3f4bc9b199b6cfdf87ef7960ac7be99306a1ad4d6c442b1c3701cddb22ea47d"
-dependencies = [
- "bindgen",
- "cc",
- "pkg-config",
- "rustversion",
 ]
 
 [[package]]
@@ -1851,12 +1791,18 @@ dependencies = [
  "chacha20 0.9.1",
  "chacha20poly1305",
  "dregg-id",
- "num-bigint-dig",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-slab",
+ "qsag-cred",
  "rand 0.8.8",
  "rand_core 0.6.4",
- "rsa",
  "zeroize",
 ]
+
+[[package]]
+name = "dregg-tab"
+version = "0.1.0"
 
 [[package]]
 name = "dreggference-node"
@@ -1876,16 +1822,15 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hfhss-wire",
  "libc",
- "libcrux-chacha20poly1305",
  "litesvm",
  "p256 0.13.2",
  "panzk-passkey",
+ "qsag-core",
  "rand_core 0.6.4",
  "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "share-fountain",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",
@@ -1904,7 +1849,6 @@ dependencies = [
  "spl-associated-token-account-interface",
  "spl-token-2022-interface 4.0.0",
  "spl-token-interface",
- "tee-verify-core",
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
@@ -1945,6 +1889,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "dregg-id",
+ "dregg-tab",
  "dsig-field",
  "ed25519-dalek 2.2.0",
  "hfhss-wire",
@@ -1988,8 +1933,10 @@ dependencies = [
 name = "dsig-certs"
 version = "0.1.0"
 dependencies = [
+ "dsig-binfield",
  "dsig-field",
  "dsig-piop",
+ "dsig-slab",
 ]
 
 [[package]]
@@ -2118,6 +2065,7 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-slab",
+ "panzk-zkvm",
 ]
 
 [[package]]
@@ -2781,42 +2729,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "hax-lib"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb3bfcfc915e894c331662e4ac76706b777a5956535ea24535f4df30da04b1bf"
-dependencies = [
- "hax-lib-macros",
- "num-bigint",
- "num-traits",
-]
-
-[[package]]
-name = "hax-lib-macros"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e9010990fcba1d1494047fa433a433be0a5df23653a9784c739f7bba270272e"
-dependencies = [
- "hax-lib-macros-types",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "hax-lib-macros-types"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e053e3a5aeb92df47b07323180c5088edc488ca49883a234f6c73255c54cc520"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3427,6 +3339,8 @@ dependencies = [
  "blake3",
  "bytes",
  "dregg-id",
+ "dregg-tab",
+ "dreggference-wire",
  "dsig-agg",
  "dsig-certs",
  "dsig-field",
@@ -3476,8 +3390,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "dregg-tab",
+ "dreggference-wire",
  "dsig-field",
  "panzk-passkey",
+ "qsag-core",
  "ring",
  "serde",
  "serde_json",
@@ -3516,68 +3433,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libcrux-chacha20poly1305"
-version = "0.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3502cb17f64544a4360dc6b63b54cd98796fe5e8ba0d276cb018610a2a5d9518"
-dependencies = [
- "libcrux-hacl-rs",
- "libcrux-macros",
- "libcrux-poly1305",
- "libcrux-secrets",
- "libcrux-traits",
-]
-
-[[package]]
-name = "libcrux-hacl-rs"
-version = "0.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "762189c1588b1b79ebd035cb7685d9c4eb5ecf4a8cd39806e33f3850ac25bc8c"
-dependencies = [
- "libcrux-macros",
-]
-
-[[package]]
-name = "libcrux-macros"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2afdd4da30d6e23f76bd6f3ad61be5c773720349eef3e791f8b79cfea3fe1436"
-dependencies = [
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "libcrux-poly1305"
-version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "095f778be28b50af4c32887b31c8cc1911c8cd3cb3d51529232f17434cb90c20"
-dependencies = [
- "libcrux-hacl-rs",
- "libcrux-macros",
-]
-
-[[package]]
-name = "libcrux-secrets"
-version = "0.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38ae376c1514520cad255b2b199f9163c1825822df7d42efb9c835b0332af546"
-dependencies = [
- "crabgrind",
- "hax-lib",
-]
-
-[[package]]
-name = "libcrux-traits"
-version = "0.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14512aa663bde41efb5ec4a709f768530441ec25b7159d3bb8fe4145081c6b3d"
-dependencies = [
- "libcrux-secrets",
- "rand 0.10.4",
-]
-
-[[package]]
 name = "libffi"
 version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3594,16 +3449,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36bb12a232b639906b83e413d25048822ca94e1524b1f05bb61fe34e9ed155c4"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3950,7 +3795,6 @@ dependencies = [
  "num-iter",
  "num-traits",
  "rand 0.8.8",
- "serde",
  "smallvec",
  "zeroize",
 ]
@@ -4169,6 +4013,7 @@ dependencies = [
 name = "panzk-passkey"
 version = "0.1.0"
 dependencies = [
+ "dregg-tab",
  "dsig-binfield",
  "dsig-circle-p256",
  "dsig-field",
@@ -4203,6 +4048,7 @@ name = "panzk-passkey-wasm"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "dregg-tab",
  "dsig-realcrypto",
  "ed25519-dalek 3.0.0",
  "p256 0.14.0",
@@ -4210,14 +4056,6 @@ dependencies = [
  "panzk-xorand",
  "qsag-core",
  "sha2 0.11.0",
-]
-
-[[package]]
-name = "panzk-prove"
-version = "0.1.0"
-dependencies = [
- "dsig-field",
- "dsig-piop",
 ]
 
 [[package]]
@@ -4261,6 +4099,8 @@ dependencies = [
 name = "panzk-zkvm"
 version = "0.1.0"
 dependencies = [
+ "dark-pouw",
+ "dregg-id",
  "dsig-binfield",
  "dsig-compress",
  "dsig-field",
@@ -4270,6 +4110,7 @@ dependencies = [
  "dsig-twist",
  "panzk-voleith",
  "panzk-xorand",
+ "qsag-cred",
 ]
 
 [[package]]
@@ -4641,16 +4482,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4786,6 +4617,11 @@ dependencies = [
 name = "qsag-cred"
 version = "0.1.0"
 dependencies = [
+ "dregg-tab",
+ "dsig-binfield",
+ "dsig-compress",
+ "dsig-field",
+ "dsig-slab",
  "qsag-accel",
  "qsag-addr",
  "qsag-agg",
@@ -5101,35 +4937,6 @@ checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
 ]
-
-[[package]]
-name = "regex"
-version = "1.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-automata"
-version = "0.4.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-syntax",
-]
-
-[[package]]
-name = "regex-syntax"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"

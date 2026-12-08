@@ -788,6 +788,7 @@ mod packed_and_tab_codec_tests {
             b_star_root: [0x44; 32],
             fee: 50,
             signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
+            pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
         }
         .sign(&worker_sk);
         let resp = QueryPackedCompactBinResp {

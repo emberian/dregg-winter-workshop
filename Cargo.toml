@@ -42,7 +42,6 @@ members = [
     "panzk/crates/panzk-passkey-wasm",
     "panzk/crates/panzk-passkey",
     "panzk/crates/panzk-passkey-vectors",
-    "panzk/crates/panzk-prove",
     "panzk/crates/panzk-voleith",
     "panzk/crates/panzk-xorand",
     "panzk/crates/panzk-zktls",
@@ -89,6 +88,7 @@ members = [
 
     # identity (edition 2021)
     "identity/crates/dregg-id",
+    "identity/crates/dregg-tab",
 ]
 
 # Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
@@ -168,7 +168,6 @@ qsag-quorum = { path = "qsag/crates/qsag-quorum", default-features = false }
 panzk-passkey-wasm = { path = "panzk/crates/panzk-passkey-wasm" }
 panzk-passkey = { path = "panzk/crates/panzk-passkey" }
 panzk-passkey-vectors = { path = "panzk/crates/panzk-passkey-vectors" }
-panzk-prove = { path = "panzk/crates/panzk-prove" }
 panzk-voleith = { path = "panzk/crates/panzk-voleith" }
 panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
@@ -205,6 +204,7 @@ keygate = { path = "keygate/crates/keygate" }
 tee-verify-core = { path = "tee-verify/crates/tee-verify-core" }
 
 dregg-onion = { path = "onion/crates/dregg-onion" }
+dregg-tab = { path = "identity/crates/dregg-tab", default-features = false }
 
 # ---- Shared external crates ----
 aes = "0.8"

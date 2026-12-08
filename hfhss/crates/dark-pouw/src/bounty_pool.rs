@@ -17,15 +17,16 @@
 //!   public key-free Freivalds (`settle_q5_lift` / `settle_gemm_mod_m31`, absorbing full committed
 //!   `(B, W, Y)` BEFORE deriving challenges) strictly BEFORE touching custodian secret probes
 //!   (`LpnSettleKey::settle_verified`) or unmasking secret shares.
-//! - **EIP-1559 Burned `base_fee` + Discounted Idle Audit Fallback (`gamma < 1`)**: Settled bounty
-//!   blocks burn 100% of `base_fee` and credit full ASERT work `target_work(required_target)`;
-//!   idle audit blocks verify at `idle_required_target()` (`gamma * required_target`) and credit
-//!   strictly discounted work `checkpoint_block_work(..., true, gamma_num, gamma_den)`.
+//! - **EIP-1559 Burned `base_fee` + Burn-Capped Useful-Work Bonus (`gamma < 1`)**: every block,
+//!   bounty or idle audit, verifies at `required_target` and earns the base `gamma * W`. A settled
+//!   bounty block burns 100% of its job's `base_fee` and adds the bonus
+//!   `min((1 - gamma) * W, base_fee * work_per_burned_unit)` ([`checkpoint_block_work`]), so a
+//!   self-posted job raises fork-choice weight only as far as its burned fee pays for.
 
 use crate::bonsai_ternary_pouw::{settle_q5_lift, IntWeight};
 pub use crate::chain::derive_job_miner_sigma;
 use crate::chain::{
-    checkpoint_block_work, lpn_block_hash, miner_pk_digest, ptq1_block_hash, target_work,
+    checkpoint_block_work, lpn_block_hash, miner_pk_digest, ptq1_block_hash,
     validate_miner_pk, validate_mldsa44_pk, verify_dpwt_checkpoint_block, verify_lpn_block, verify_miner_signature,
     verify_ptq1_block, BlockTemplate, BondedWorkerSet, ChainState, DpwtCheckpointBlock,
     DpwtReject, LpnBlock, Ptq1Block, VerifiedDpwtCheckpoint, WeightRegistry,
@@ -263,7 +264,7 @@ pub enum MiningStrategy {
     RealUserJob { tip: u64 },
     /// Self-posting a wash job (miner pays burned `base_fee`; own tip round-trips, netting `block_subsidy - base_fee`).
     SelfWashJob { base_fee: u64 },
-    /// Mining an idle audit fallback block at `idle_required_target()` (earns `block_subsidy`, 0 tip, 0 burn).
+    /// Mining an idle audit fallback block at `required_target` (earns `block_subsidy`, 0 tip, 0 burn).
     IdleAuditFallback,
 }
 
@@ -307,10 +308,6 @@ pub struct BountyPool {
     pub target_open_jobs: usize,
     /// Cumulative base fees permanently burned on settled bounty jobs.
     pub burned_base_fees: u64,
-    /// Numerator of idle audit block difficulty target weight (`idle_weight_num / idle_weight_den`, default `1 / 2`).
-    pub idle_weight_num: u64,
-    /// Denominator of idle audit block difficulty target weight (default `2`).
-    pub idle_weight_den: u64,
     /// Total idle audit blocks settled.
     pub idle_blocks_count: u64,
     next_job_id: u64,
@@ -348,8 +345,6 @@ impl BountyPool {
         }
         epoch_miners.sort_unstable();
         epoch_miners.dedup();
-        let idle_weight_num = chain.idle_gamma_num;
-        let idle_weight_den = chain.idle_gamma_den;
         Self {
             chain_id,
             epoch_miners,
@@ -367,8 +362,6 @@ impl BountyPool {
             max_base_fee: DEFAULT_MAX_BASE_FEE,
             target_open_jobs: DEFAULT_TARGET_OPEN_JOBS,
             burned_base_fees: 0,
-            idle_weight_num,
-            idle_weight_den,
             idle_blocks_count: 0,
             next_job_id: 1,
             jobs: Vec::new(),
@@ -440,9 +433,6 @@ impl BountyPool {
 
     /// Configure the discounted idle audit target ratio `num / den` (`1 <= num < den`).
     pub fn with_idle_weight(mut self, num: u64, den: u64) -> Self {
-        assert!(num >= 1 && num < den, "idle weight must satisfy 1 <= num < den");
-        self.idle_weight_num = num;
-        self.idle_weight_den = den;
         self.chain = self.chain.with_idle_gamma(num, den);
         self
     }
@@ -566,11 +556,6 @@ impl BountyPool {
             == self.initial_supply as u128 + self.minted_subsidy as u128
     }
 
-    /// Discounted difficulty target for idle audit fallback blocks (`required_target * idle_weight_num / idle_weight_den`).
-    pub fn idle_required_target(&self) -> u64 {
-        self.chain.idle_required_target()
-    }
-
     /// Exact integer expected miner payoff per ticket draw (scaled by `u64::MAX`) for comparing
     /// real user bounty jobs, self-posted wash jobs, and discounted idle audit fallback blocks.
     pub fn expected_miner_ev(&self, strategy: MiningStrategy) -> i128 {
@@ -579,13 +564,17 @@ impl BountyPool {
         match strategy {
             MiningStrategy::RealUserJob { tip } => req_target * (subsidy + tip as i128),
             MiningStrategy::SelfWashJob { base_fee } => req_target * (subsidy - base_fee as i128),
-            MiningStrategy::IdleAuditFallback => (self.idle_required_target() as i128) * subsidy,
+            MiningStrategy::IdleAuditFallback => req_target * subsidy,
         }
     }
 
     /// **Committee-Free Public Consensus Checkpoint Entry**: verifies and applies a `DPWT` checkpoint
     /// block directly to `self.chain` (`cum_work`, tip hash, height, ASERT schedule) with **ZERO**
     /// custodian `LpnSettleKey` probes or secret shares!
+    ///
+    /// This entry settles no job, so it burns no fee and the checkpoint earns the base
+    /// `gamma * W` only; the burn-backed bonus is credited where a job's `base_fee` is burned
+    /// (`submit_and_settle_*`).
     pub fn accept_public_checkpoint(
         &mut self,
         weight_registry_root: &Digest,
@@ -603,6 +592,7 @@ impl BountyPool {
             &self.workers,
             weight_registry_root,
             now_ms,
+            0,
             checkpoint,
         )?;
         self.chain.apply_dpwt_checkpoint(&verified);
@@ -793,7 +783,7 @@ impl BountyPool {
         let (_, _, _, root) = self.idle_audit.as_ref().ok_or(PoolError::KindMismatch)?;
         let mut h = Ts::new(ds::LEAF);
         h.absorb(b"dark-pouw/idle-audit/v1").absorb(root);
-        Ok(BlockTemplate { target: self.idle_required_target(), ..self.chain.next_template(miner, h.digest()) })
+        Ok(self.chain.next_template(miner, h.digest()))
     }
 
     fn check_bond_and_era(&self, miner: Digest, height: u64) -> Result<(), PoolError> {
@@ -981,7 +971,15 @@ impl BountyPool {
         self.burned_base_fees += base_fee_burned;
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += tip_paid + self.block_subsidy;
-        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, target_work(req_target));
+        let work = checkpoint_block_work(
+            req_target,
+            false,
+            base_fee_burned,
+            self.chain.work_per_burned_unit,
+            self.chain.idle_gamma_num,
+            self.chain.idle_gamma_den,
+        );
+        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work);
         self.epoch_miners = self.active_bonded_miners();
         self.penalized.clear();
         self.settled_count += 1;
@@ -1136,7 +1134,15 @@ impl BountyPool {
         self.burned_base_fees += base_fee_burned;
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += tip_paid + self.block_subsidy;
-        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, target_work(req_target));
+        let work = checkpoint_block_work(
+            req_target,
+            false,
+            base_fee_burned,
+            self.chain.work_per_burned_unit,
+            self.chain.idle_gamma_num,
+            self.chain.idle_gamma_den,
+        );
+        self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, work);
         self.epoch_miners = self.active_bonded_miners();
         self.penalized.clear();
         self.settled_count += 1;
@@ -1160,8 +1166,8 @@ impl BountyPool {
     }
 
     /// Submit a discounted idle audit fallback `LPN-PoUW` block when no user job is being settled.
-    /// Verifies `verify_lpn_block` against `self.idle_required_target()` (`gamma < 1`), credits strictly
-    /// discounted `cum_work`, pays `block_subsidy` only (0 tip, 0 burn), and steps `base_fee` downward.
+    /// Verifies `verify_lpn_block` against `required_target`, credits the base `gamma * W`
+    /// `cum_work`, pays `block_subsidy` only (0 tip, 0 burn), and steps `base_fee` downward.
     pub fn submit_idle_audit_block_lpn(
         &mut self,
         miner_pk: &[u8; PUBLIC_KEY_LEN],
@@ -1183,7 +1189,6 @@ impl BountyPool {
             return Err(PoolError::InvalidTimestamp { prev: self.chain.tip_time_ms, got: block.timestamp_ms });
         }
         let req_target = self.chain.required_target();
-        let idle_target = self.idle_required_target();
         let configured = self
             .idle_audit
             .as_ref()
@@ -1195,7 +1200,7 @@ impl BountyPool {
             || !verify_lpn_block(
                 &self.chain.tip_hash,
                 self.chain.tip_height,
-                idle_target,
+                req_target,
                 block,
                 dims,
                 dm,
@@ -1206,7 +1211,7 @@ impl BountyPool {
             return Err(PoolError::InvalidBlock { slashed });
         }
         let bhash = lpn_block_hash(block);
-        let idle_work = checkpoint_block_work(req_target, true, self.idle_weight_num, self.idle_weight_den);
+        let idle_work = self.chain.checkpoint_work(true, 0);
         self.minted_subsidy += self.block_subsidy;
         *self.balances.entry(miner).or_insert(0) += self.block_subsidy;
         self.chain.apply_verified_tip_with_work(bhash, next_h, block.timestamp_ms, idle_work);
@@ -1235,7 +1240,7 @@ mod tests {
     use super::*;
     use crate::bonsai_ternary_pouw::IntWeight;
     use crate::chain::{
-        mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass, sign_dpwt_checkpoint,
+        mine_block_lpn_cpu, mine_block_lpn_cpu_one_pass, sign_dpwt_checkpoint, target_work,
         AsertParams, DpwtProofPayload, DpwtTicketKind,
     };
     use crate::lpn_mask::{
@@ -1570,23 +1575,25 @@ mod tests {
     }
 
     #[test]
-    fn real_user_job_strictly_dominates_wash_mining_and_idle_fallback_with_discounted_work() {
+    fn tipped_user_job_dominates_idle_and_wash_mining_with_burn_capped_work() {
         let fx = LpnTestFixture::new(b"bounty-ev-dominance");
         let seeds = SeedSource::FixedForBenchmark(b"bounty-ev-dominance");
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
         let pk = miner_pk(0xA2);
         let id = miner_id(0xA2);
-        let base_chain = ChainState::new(u64::MAX / 2, 0, asert);
+        let base_chain = ChainState::new(u64::MAX / 2, 0, asert).with_work_per_burned_unit(1 << 20);
         let mut pool = BountyPool::new(TEST_CHAIN, vec![worker(0xA2)], base_chain, 100, 100, 40)
             .with_fee_config(60, 1, 10_000, 4)
             .with_idle_weight(1, 2);
+        let full_work = target_work(pool.chain.required_target());
 
         let ev_real_zero_tip = pool.expected_miner_ev(MiningStrategy::RealUserJob { tip: 0 });
         let ev_real_tipped = pool.expected_miner_ev(MiningStrategy::RealUserJob { tip: 20 });
         let ev_idle = pool.expected_miner_ev(MiningStrategy::IdleAuditFallback);
         let ev_wash = pool.expected_miner_ev(MiningStrategy::SelfWashJob { base_fee: pool.base_fee });
         assert!(ev_real_tipped > ev_real_zero_tip);
-        assert!(ev_real_zero_tip > ev_idle);
+        // Idle and bounty tickets verify at the same target, so only a tip makes serving a job pay more.
+        assert_eq!(ev_real_zero_tip, ev_idle);
         assert!(ev_real_zero_tip > ev_wash);
         assert!(ev_idle > ev_wash);
 
@@ -1612,10 +1619,9 @@ mod tests {
         assert_eq!(rec_real.tip_paid, 20);
         assert_eq!(pool.balance(&id) - bal_before_real, 120);
         let useful_work_added = rec_real.cum_work;
+        assert_eq!(useful_work_added, full_work / 2 + 60 * (1 << 20), "the burned base_fee buys the bonus over gamma * W");
 
         let req_before_idle = pool.chain.required_target();
-        let idle_target = pool.idle_required_target();
-        assert_eq!(idle_target, (req_before_idle / 2).max(1));
         pool.configure_idle_audit(fx.wtree.record.clone(), fx.dims, DigestMode::TurboShake256, lpn_job.root());
 
         let base_fee_before_idle = pool.base_fee;
@@ -1628,7 +1634,7 @@ mod tests {
             .submit_idle_audit_block_lpn(&pk, &sig_idle, &idle_mined.block, &fx.dims, DigestMode::TurboShake256, &fx.wtree.record)
             .unwrap();
         let idle_work_added = rec_idle.cum_work - useful_work_added;
-        assert!(idle_work_added < target_work(req_before_idle), "idle audit block must credit strictly discounted work");
+        assert_eq!(idle_work_added, target_work(req_before_idle) / 2, "an idle audit block earns gamma * W");
         assert!(rec_idle.next_base_fee < base_fee_before_idle);
         assert_eq!(pool.idle_blocks_count, 1);
         assert!(pool.conservation_holds());

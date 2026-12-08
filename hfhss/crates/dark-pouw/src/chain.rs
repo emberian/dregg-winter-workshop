@@ -113,25 +113,33 @@ pub const fn target_work(target: u64) -> u128 {
     if w == 0 { 1 } else { w }
 }
 
-/// Discounted ticket target for an idle audit checkpoint (`required_target * gamma_num / gamma_den`,
-/// strictly harder when `0 < gamma_num < gamma_den`).
-pub fn idle_target_for(required_target: u64, gamma_num: u64, gamma_den: u64) -> u64 {
+/// Exact integer consensus work credited to a verified checkpoint block whose ticket met
+/// `required_target` (`W = target_work(required_target)`, `gamma = gamma_num / gamma_den < 1`):
+/// - every checkpoint earns the base `gamma * W`;
+/// - a useful bounty checkpoint (`is_idle == false`) adds the bonus
+///   `min((1 - gamma) * W, fee_burned * work_per_burned_unit)`, bought only by fees irreversibly
+///   burned for it, so it reaches the full `W` only when enough fee was burned.
+///
+/// Idle and useful tickets verify at the same target, so with `fee_burned == 0` a useful checkpoint
+/// is exactly an idle one. Paying oneself through a sockpuppet job without burning buys nothing, and
+/// if `work_per_burned_unit` is at most the idle work one unit of mining electricity buys, every
+/// unit of bonus costs at least what idle mining would (`self_dealing_inference_no_cheaper_than_idle_pow`
+/// in `PanZk.Layerless.DpwtForkChoice`).
+pub fn checkpoint_block_work(
+    required_target: u64,
+    is_idle: bool,
+    fee_burned: u64,
+    work_per_burned_unit: u128,
+    gamma_num: u64,
+    gamma_den: u64,
+) -> u128 {
     assert!(gamma_num >= 1 && gamma_num < gamma_den, "idle weight gamma must satisfy 0 < num < den");
-    ((required_target as u128 * gamma_num as u128) / gamma_den as u128).max(1) as u64
-}
-
-/// Exact integer consensus work credited to a verified checkpoint block:
-/// - Useful bounty checkpoint (`is_idle == false`): full `target_work(required_target)`.
-/// - Idle audit checkpoint (`is_idle == true`): strictly discounted `target_work(required_target) * gamma_num / gamma_den`
-///   with `0 < gamma_num < gamma_den`.
-pub fn checkpoint_block_work(required_target: u64, is_idle: bool, gamma_num: u64, gamma_den: u64) -> u128 {
-    assert!(gamma_num >= 1 && gamma_num < gamma_den, "idle weight gamma must satisfy 0 < num < den");
-    let base = target_work(required_target);
+    let full = target_work(required_target);
+    let base = ((full * gamma_num as u128) / gamma_den as u128).max(1);
     if is_idle {
-        ((base * gamma_num as u128) / gamma_den as u128).max(1)
-    } else {
-        base
+        return base;
     }
+    base + (fee_burned as u128).saturating_mul(work_per_burned_unit).min(full - base)
 }
 
 /// Canonical Merkle leaf hash for a registered `PTQ1_0` weight tree root inside `WeightRegistry`.
@@ -515,6 +523,9 @@ pub struct ChainState {
     pub idle_gamma_num: u64,
     /// Discounted idle ticket weight denominator.
     pub idle_gamma_den: u64,
+    /// Consensus work one irreversibly burned fee unit buys for a useful checkpoint's bonus
+    /// ([`checkpoint_block_work`]); `0` (the default) credits useful checkpoints the idle base only.
+    pub work_per_burned_unit: u128,
     recent_times: [u64; 11],
     time_count: usize,
     pub anchor_target: u64,
@@ -533,6 +544,7 @@ impl ChainState {
             cum_work: 0,
             idle_gamma_num: DEFAULT_IDLE_GAMMA_NUM,
             idle_gamma_den: DEFAULT_IDLE_GAMMA_DEN,
+            work_per_burned_unit: 0,
             recent_times: [0; 11],
             time_count: 0,
             anchor_target: initial_target,
@@ -550,9 +562,22 @@ impl ChainState {
         self
     }
 
-    /// Discounted difficulty target for idle audit fallback checkpoints (`required_target * gamma`).
-    pub fn idle_required_target(&self) -> u64 {
-        idle_target_for(self.required_target(), self.idle_gamma_num, self.idle_gamma_den)
+    /// Calibrate the useful-work bonus: consensus work per irreversibly burned fee unit.
+    pub fn with_work_per_burned_unit(mut self, work_per_burned_unit: u128) -> Self {
+        self.work_per_burned_unit = work_per_burned_unit;
+        self
+    }
+
+    /// [`checkpoint_block_work`] at the current required target.
+    pub fn checkpoint_work(&self, is_idle: bool, fee_burned: u64) -> u128 {
+        checkpoint_block_work(
+            self.required_target(),
+            is_idle,
+            fee_burned,
+            self.work_per_burned_unit,
+            self.idle_gamma_num,
+            self.idle_gamma_den,
+        )
     }
 
     pub fn next_height(&self) -> u64 {
@@ -1122,7 +1147,8 @@ pub enum DpwtTicketKind {
         payload_digest: Digest,
         miner_pk: [u8; PUBLIC_KEY_LEN],
     },
-    /// Discounted idle audit ticket (`gamma < 1`) against a canonically registered weight root.
+    /// Idle audit ticket against a canonically registered weight root, credited the base
+    /// `gamma * W` only.
     IdleAudit {
         miner_pk: [u8; PUBLIC_KEY_LEN],
     },
@@ -1291,14 +1317,20 @@ pub fn sign_dpwt_checkpoint(
 /// **100% Public, Stateless, Committee-Free `DPWT` Checkpoint Verifier.**
 ///
 /// Consensus fork-choice validity and `cum_work` accumulation depend ONLY on public state
-/// (`state`, `workers`, `weight_registry_root`, `now_ms`) — NEVER on custodian `LpnSettleKey`
-/// probes or any secret share! Custodian probes gate ONLY off-spine escrow/Tab payout.
+/// (`state`, `workers`, `weight_registry_root`, `now_ms`, `fee_burned`) — NEVER on custodian
+/// `LpnSettleKey` probes or any secret share! Custodian probes gate ONLY off-spine escrow/Tab payout.
+///
+/// `fee_burned` is the fee the caller's own verified state shows irreversibly burned for this
+/// checkpoint (the settled bounty job's `base_fee` in `BountyPool`; the era-pinned fees burned by the
+/// block's turns in the layerless spine). It only sizes the useful-work bonus of
+/// [`checkpoint_block_work`]; idle checkpoints ignore it.
 pub fn verify_dpwt_checkpoint_block(
     chain_id: &Digest,
     state: &ChainState,
     workers: &BondedWorkerSet,
     weight_registry_root: &Digest,
     now_ms: u64,
+    fee_burned: u64,
     checkpoint: &DpwtCheckpointBlock,
 ) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
     let miner_pk = checkpoint.kind.miner_pk();
@@ -1347,7 +1379,7 @@ pub fn verify_dpwt_checkpoint_block(
         return Err(DpwtReject::InvalidTimestamp);
     }
     let req_target = state.required_target();
-    let (expected_target, is_idle) = match &checkpoint.kind {
+    let is_idle = match &checkpoint.kind {
         DpwtTicketKind::UsefulBounty { job_id, payload_digest, .. } => {
             if checkpoint.payload.eta() != 0 {
                 return Err(DpwtReject::NonZeroEtaOnOnePass { got: checkpoint.payload.eta() });
@@ -1375,22 +1407,22 @@ pub fn verify_dpwt_checkpoint_block(
                     }
                 }
             }
-            (req_target, false)
+            false
         }
-        DpwtTicketKind::IdleAudit { .. } => (state.idle_required_target(), true),
+        DpwtTicketKind::IdleAudit { .. } => true,
     };
     let proof_ok = match &checkpoint.payload {
         DpwtProofPayload::LpnM31 { block, dims, dm } => {
-            verify_lpn_block(&state.tip_hash, state.tip_height, expected_target, block, dims, *dm, &checkpoint.weight)
+            verify_lpn_block(&state.tip_hash, state.tip_height, req_target, block, dims, *dm, &checkpoint.weight)
         }
         DpwtProofPayload::MlwePtq1 { block, dims, primes, dm } => {
-            verify_ptq1_block(&state.tip_hash, state.tip_height, expected_target, block, dims, primes, *dm, &checkpoint.weight)
+            verify_ptq1_block(&state.tip_hash, state.tip_height, req_target, block, dims, primes, *dm, &checkpoint.weight)
         }
     };
     if !proof_ok {
         return Err(DpwtReject::InvalidProof);
     }
-    let work_delta = checkpoint_block_work(req_target, is_idle, state.idle_gamma_num, state.idle_gamma_den);
+    let work_delta = state.checkpoint_work(is_idle, fee_burned);
     Ok(VerifiedDpwtCheckpoint {
         block_hash: checkpoint.payload.block_hash(),
         height: next_h,
@@ -1618,7 +1650,9 @@ mod dpwt_consensus_tests {
         workers.register_worker(pk_eph, &pq_eph.0, 200, workers.era_for_height(0)).unwrap();
 
         let asert = AsertParams::new(1_000, 4_000, 1, u64::MAX);
-        let mut chain = ChainState::new(u64::MAX / 2, 1_000, asert).with_idle_gamma(1, 2);
+        let mut chain = ChainState::new(u64::MAX / 2, 1_000, asert)
+            .with_idle_gamma(1, 2)
+            .with_work_per_burned_unit(1 << 20);
 
         // 1. Ephemeral miner registered in current_era=1 CANNOT mine 1-pass (eta=0) ticket in era 1!
         let job_id = 7u64;
@@ -1629,7 +1663,7 @@ mod dpwt_consensus_tests {
         let eph_payload = DpwtProofPayload::LpnM31 { block: eph_mined.block, dims, dm: DigestMode::TurboShake256 };
         let eph_cp = sign_dpwt_checkpoint(&chain_id, eph_kind, eph_payload, wtree.record.clone(), w_proof.clone(), &sk_eph, &pq_eph.1, &pq_eph.0).unwrap();
         assert_eq!(
-            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &eph_cp),
+            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, 0, &eph_cp),
             Err(DpwtReject::WorkerNotActiveForEra { active_since_era: Some(1), current_era: 1 })
         );
 
@@ -1644,12 +1678,12 @@ mod dpwt_consensus_tests {
         // Unregistered weight root is rejected outright.
         let rogue_cp = sign_dpwt_checkpoint(&chain_id, gen_kind, gen_payload, rogue_wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
         assert_eq!(
-            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &rogue_cp),
+            verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, 0, &rogue_cp),
             Err(DpwtReject::UnregisteredWeight)
         );
 
         // Conjunctive Ed448 + ML-DSA-44: a valid Ed448 signature alone carries no checkpoint.
-        let verify = |cp: &DpwtCheckpointBlock| verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, cp);
+        let verify = |cp: &DpwtCheckpointBlock| verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, 0, cp);
         let mut ed448_only = gen_cp.clone();
         ed448_only.mldsa44_signature = vec![0u8; MLDSA44_SIG_LEN];
         assert_eq!(verify(&ed448_only), Err(DpwtReject::InvalidPqSignature));
@@ -1672,18 +1706,25 @@ mod dpwt_consensus_tests {
         grafted.mldsa44_signature = swapped.mldsa44_signature.clone();
         assert_eq!(verify(&grafted), Err(DpwtReject::InvalidSignature));
 
-        // Compare useful vs discounted idle work at the same parent state!
-        let verified_useful = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &gen_cp).unwrap();
-        assert!(!verified_useful.is_idle);
+        // Useful vs idle work at the same parent state. Both tickets verify at the required target;
+        // the useful one earns more than the idle base only through burned fees, capped at full work.
+        let full = target_work(chain.required_target());
+        let at_burn = |fee: u64| verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, fee, &gen_cp).unwrap();
+        let unpaid = at_burn(0);
+        assert!(!unpaid.is_idle);
+        assert_eq!(unpaid.work_delta, full / 2, "a useful checkpoint with no burned fee earns the idle base");
+        assert_eq!(at_burn(3).work_delta, full / 2 + 3 * (1 << 20), "each burned fee unit buys work_per_burned_unit");
+        let verified_useful = at_burn(u64::MAX);
+        assert_eq!(verified_useful.work_delta, full, "the bonus is capped at (1 - gamma) * W");
 
-        let idle_tmpl = BlockTemplate { target: chain.idle_required_target(), ..chain.next_template(id_gen, [0x99; 32]) };
+        let idle_tmpl = chain.next_template(id_gen, [0x99; 32]);
         let idle_mined = mine_block_lpn_cpu(&idle_tmpl, 1_500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256);
         let idle_kind = DpwtTicketKind::IdleAudit { miner_pk: pk_gen };
         let idle_payload = DpwtProofPayload::LpnM31 { block: idle_mined.block, dims, dm: DigestMode::TurboShake256 };
         let idle_cp = sign_dpwt_checkpoint(&chain_id, idle_kind, idle_payload, wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
-        let verified_idle = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, &idle_cp).unwrap();
+        let verified_idle = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 2_000, u64::MAX, &idle_cp).unwrap();
         assert!(verified_idle.is_idle);
-        assert!(verified_idle.work_delta < verified_useful.work_delta, "idle audit work must be strictly discounted (gamma < 1)");
+        assert_eq!(verified_idle.work_delta, unpaid.work_delta, "burned fees never raise an idle checkpoint");
         assert_eq!(verified_idle.work_delta * 2, verified_useful.work_delta);
 
         // Advance through height 0 and height 1 (both era 1) into height 2 (era 2): now `pk_eph` (`active_since_era=1`) IS eligible!
@@ -1695,7 +1736,7 @@ mod dpwt_consensus_tests {
         let h1_kind = DpwtTicketKind::UsefulBounty { job_id: 8, payload_digest: job.a_root(), miner_pk: pk_gen };
         let h1_payload = DpwtProofPayload::LpnM31 { block: h1_mined.block, dims, dm: DigestMode::TurboShake256 };
         let h1_cp = sign_dpwt_checkpoint(&chain_id, h1_kind, h1_payload, wtree.record.clone(), w_proof.clone(), &sk_gen, &pq_gen.1, &pq_gen.0).unwrap();
-        let v1 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 3_000, &h1_cp).unwrap();
+        let v1 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 3_000, 0, &h1_cp).unwrap();
         chain.apply_dpwt_checkpoint(&v1);
 
         // Height 2 is era 2 (`1 + 2/2 = 2`): `pk_eph` now satisfies `1 + 1 <= 2`!
@@ -1706,7 +1747,7 @@ mod dpwt_consensus_tests {
         let h2_kind = DpwtTicketKind::UsefulBounty { job_id: 9, payload_digest: job.a_root(), miner_pk: pk_eph };
         let h2_payload = DpwtProofPayload::LpnM31 { block: h2_mined.block, dims, dm: DigestMode::TurboShake256 };
         let h2_cp = sign_dpwt_checkpoint(&chain_id, h2_kind, h2_payload, wtree.record.clone(), w_proof, &sk_eph, &pq_eph.1, &pq_eph.0).unwrap();
-        let v2 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 4_000, &h2_cp).unwrap();
+        let v2 = verify_dpwt_checkpoint_block(&chain_id, &chain, &workers, &registry.root(), 4_000, 0, &h2_cp).unwrap();
         chain.apply_dpwt_checkpoint(&v2);
         assert_eq!(chain.tip_height, Some(2));
     }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Off-chain Ed448 frames between the client and a TCP `dark-pouw-worker`: the client's
-//! [`WorkerQueryAuth`] (`QAUTH`, 291 B) and the worker's [`WorkerStreamReceipt`] (371 B).
+//! Off-chain frames between the client and a TCP `dark-pouw-worker`: the client's Ed448
+//! [`WorkerQueryAuth`] (`QAUTH`, 291 B) and the worker's [`WorkerStreamReceipt`] (4,135 B).
 //!
-//! Both sign exactly the messages of their Solana L1 counterparts in
-//! [`crate::stream_dispute`] (`DRGCHN/QAUTH/v1` over the 120-byte body; `DRGCHN/SATTS/v1` over
-//! `SHA-256(DRGCHN/SRCPT/v1 || body)`), with strict RFC 8032 Ed448 under the empty context. The
-//! L1 forms (`SignedStreamQueryAuth`, `SignedStreamReceipt`) stay Ed25519 because the Solana
+//! `QAUTH` signs the message of its Solana L1 counterpart in [`crate::stream_dispute`]
+//! (`DRGCHN/QAUTH/v1` over the 120-byte body) with strict RFC 8032 Ed448 under the empty context.
+//! The receipt body pins `SHA-256` of the worker's `ML-DSA-44` key and is signed twice over
+//! `DRGCHN/SATTS/v1 || SHA-256(DRGCHN/SRCPT/v2 || body)`: with Ed448, and with `ML-DSA-44`
+//! ([`dreggference_wire::pq_receipt`]). Both signatures must verify. The L1 forms
+//! (`SignedStreamQueryAuth`, `SignedStreamReceipt`) use Ed25519 because the Solana
 //! `Ed25519SigVerify` precompile checks them.
 //!
 //! # Slashing
@@ -30,7 +32,10 @@ use std::path::{Path, PathBuf};
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
 use dregg_id::node::OperatorId;
 use dregg_id::slash::{FraudKind, FraudProofEnvelope, FraudStatement};
-use dreggference_wire::receipt::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN, STREAM_RECEIPT_DOMAIN};
+use dreggference_wire::pq_receipt::PqAttestation;
+use dreggference_wire::receipt::{qauth_message, sha256, stream_attest_message, QAUTH_MESSAGE_LEN};
+
+use crate::receipt_pq::ReceiptPqKey;
 use thiserror::Error;
 
 /// Default bounded cache size for [`WorkerEd448Signer`] (`65_536` recent `(channel, seq)` slots).
@@ -48,10 +53,13 @@ const JOURNAL_RECORD_LEN: usize = JOURNAL_RECORD_PAYLOAD_LEN + JOURNAL_TAG_LEN; 
 const QAUTH_BODY_BYTES: usize = 32 + 8 + 32 + 32 + 8 + 8;
 /// `QAUTH` wire size: 120-byte body, Ed448 client key at 120, signature at 177.
 pub const WORKER_QAUTH_WIRE_BYTES: usize = QAUTH_BODY_BYTES + PUBLIC_KEY_LEN + SIGNATURE_LEN;
-/// Worker stream receipt body size.
-pub const WORKER_STREAM_RECEIPT_BODY_BYTES: usize = 32 + PUBLIC_KEY_LEN + 8 + 4 + 4 + 8 + 8 + 32 * 4 + 8;
-/// Worker stream receipt wire size: body then the Ed448 signature.
-pub const WORKER_STREAM_RECEIPT_WIRE_BYTES: usize = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+/// Domain of the worker receipt digest `SHA-256(domain || body)`.
+pub const WORKER_STREAM_RECEIPT_DOMAIN: &[u8; 15] = b"DRGCHN/SRCPT/v2";
+/// Worker stream receipt body size (ends with `SHA-256` of the `ML-DSA-44` key).
+pub const WORKER_STREAM_RECEIPT_BODY_BYTES: usize = 32 + PUBLIC_KEY_LEN + 8 + 4 + 4 + 8 + 8 + 32 * 4 + 8 + 32;
+/// Worker stream receipt wire size: body, Ed448 signature, `ML-DSA-44` key and signature.
+pub const WORKER_STREAM_RECEIPT_WIRE_BYTES: usize =
+    WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN + PqAttestation::LEN;
 
 fn arr<const N: usize>(src: &[u8], off: usize) -> [u8; N] {
     src[off..off + N].try_into().expect("in bounds")
@@ -140,7 +148,7 @@ impl WorkerQueryAuth {
     }
 }
 
-/// Worker-signed off-chain stream receipt (Ed448 `DRGCHN/SRCPT/v1` + `DRGCHN/SATTS/v1`).
+/// Worker-signed off-chain stream receipt (`DRGCHN/SRCPT/v2` + `DRGCHN/SATTS/v1`, Ed448 and `ML-DSA-44`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerStreamReceipt {
     pub channel: [u8; 32],
@@ -156,12 +164,14 @@ pub struct WorkerStreamReceipt {
     pub b_star_root: [u8; 32],
     pub fee: u64,
     pub signature: Ed448Signature,
+    /// The worker's `ML-DSA-44` key (its `SHA-256` is the last body field) and signature.
+    pub pq: PqAttestation,
 }
 
 /// Why an off-chain worker receipt or its envelope is refused.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum WorkerReceiptError {
-    #[error("worker Ed448 signature does not verify")]
+    #[error("worker Ed448 or ML-DSA-44 signature does not verify")]
     BadSignature,
     #[error("client QAUTH signature does not verify")]
     BadAuth,
@@ -194,23 +204,41 @@ impl WorkerStreamReceipt {
         out[185..217].copy_from_slice(&self.y_root);
         out[217..249].copy_from_slice(&self.b_star_root);
         out[249..257].copy_from_slice(&self.fee.to_le_bytes());
+        out[257..289].copy_from_slice(&self.mldsa44_pk_hash());
         out
     }
 
-    /// `SHA-256(DRGCHN/SRCPT/v1 || body)`.
-    pub fn digest(&self) -> [u8; 32] {
-        sha256(&[STREAM_RECEIPT_DOMAIN, &self.body()])
+    /// `SHA-256` of the worker's `ML-DSA-44` key, the value its operator pins on chain.
+    pub fn mldsa44_pk_hash(&self) -> [u8; 32] {
+        self.pq.pk_hash(sha256)
     }
 
-    /// Fill in `worker` from `worker_sk` and sign `DRGCHN/SATTS/v1 || digest`.
-    pub fn sign(mut self, worker_sk: &Ed448SigningKey) -> Self {
+    /// `SHA-256(DRGCHN/SRCPT/v2 || body)`.
+    pub fn digest(&self) -> [u8; 32] {
+        sha256(&[WORKER_STREAM_RECEIPT_DOMAIN, &self.body()])
+    }
+
+    /// [`Self::sign_with`] under the `ML-DSA-44` key derived from `worker_sk`.
+    pub fn sign(self, worker_sk: &Ed448SigningKey) -> Self {
+        self.sign_with(worker_sk, &ReceiptPqKey::from_ed448(worker_sk))
+    }
+
+    /// Fill in `worker` and the `ML-DSA-44` key, then sign `DRGCHN/SATTS/v1 || digest` with both keys.
+    pub fn sign_with(mut self, worker_sk: &Ed448SigningKey, pq_key: &ReceiptPqKey) -> Self {
         self.worker = worker_sk.verifying_key();
-        self.signature = worker_sk.sign(&stream_attest_message(&self.digest()));
+        self.pq.pk = *pq_key.pk();
+        let digest = self.digest();
+        self.signature = worker_sk.sign(&stream_attest_message(&digest));
+        self.pq = pq_key.attest(&digest);
         self
     }
 
+    /// Both the Ed448 and the `ML-DSA-44` signature verify. Whether the `ML-DSA-44` key is the
+    /// operator's pinned one is a separate check against [`Self::mldsa44_pk_hash`].
     pub fn verify_worker_sig(&self) -> bool {
-        self.worker.verify_strict(&stream_attest_message(&self.digest()), &self.signature).is_ok()
+        let digest = self.digest();
+        self.worker.verify_strict(&stream_attest_message(&digest), &self.signature).is_ok()
+            && self.pq.verify(&digest)
     }
 
     /// Client acceptance before paying or decrypting: worker signature, client `QAUTH`, the
@@ -251,13 +279,21 @@ impl WorkerStreamReceipt {
     pub fn to_bytes(&self) -> [u8; WORKER_STREAM_RECEIPT_WIRE_BYTES] {
         let mut out = [0u8; WORKER_STREAM_RECEIPT_WIRE_BYTES];
         out[..WORKER_STREAM_RECEIPT_BODY_BYTES].copy_from_slice(&self.body());
-        out[WORKER_STREAM_RECEIPT_BODY_BYTES..].copy_from_slice(self.signature.as_bytes());
+        let sig_end = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+        out[WORKER_STREAM_RECEIPT_BODY_BYTES..sig_end].copy_from_slice(self.signature.as_bytes());
+        self.pq.write(&mut out[sig_end..]);
         out
     }
 
-    /// Decode, rejecting a wrong length and a non-canonical or small-order worker key.
+    /// Decode, rejecting a wrong length, a non-canonical or small-order worker key, and a body
+    /// whose `ML-DSA-44` key hash is not that of the attached key.
     pub fn from_bytes(src: &[u8]) -> Option<Self> {
         if src.len() != WORKER_STREAM_RECEIPT_WIRE_BYTES {
+            return None;
+        }
+        let sig_end = WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN;
+        let pq = PqAttestation::read(&src[sig_end..])?;
+        if pq.pk_hash(sha256) != arr::<32>(src, 257) {
             return None;
         }
         Some(Self {
@@ -274,6 +310,7 @@ impl WorkerStreamReceipt {
             b_star_root: arr(src, 217),
             fee: word(src, 249),
             signature: Ed448Signature(arr(src, WORKER_STREAM_RECEIPT_BODY_BYTES)),
+            pq,
         })
     }
 
@@ -500,6 +537,7 @@ struct JournalFrontier {
 ///   `retired_through` watermark advances monotonically so evicted slots can never be re-signed.
 pub struct WorkerEd448Signer {
     sk: Ed448SigningKey,
+    pq_key: ReceiptPqKey,
     vk: Ed448VerifyingKey,
     epoch: u64,
     pq_root: [u8; 32],
@@ -529,6 +567,7 @@ impl WorkerEd448Signer {
         }
         let vk = sk.verifying_key();
         Ok(Self {
+            pq_key: ReceiptPqKey::from_ed448(&sk),
             sk,
             vk,
             epoch,
@@ -618,6 +657,7 @@ impl WorkerEd448Signer {
             .len() as usize;
 
         let mut signer = Self {
+            pq_key: ReceiptPqKey::from_ed448(&sk),
             sk,
             vk,
             epoch,
@@ -992,7 +1032,7 @@ impl WorkerEd448Signer {
         &mut self,
         receipt: WorkerStreamReceipt,
     ) -> Result<(WorkerStreamReceipt, Ed448Signature), WorkerSignerError> {
-        let signed_receipt = receipt.sign(&self.sk);
+        let signed_receipt = receipt.sign_with(&self.sk, &self.pq_key);
         let commit_sig = self.sign_commitment(&signed_receipt)?;
         Ok((signed_receipt, commit_sig))
     }
@@ -1018,6 +1058,7 @@ mod tests {
             b_star_root: [0x22; 32],
             fee: auth.fee,
             signature: Ed448Signature([0; SIGNATURE_LEN]),
+            pq: PqAttestation::UNSIGNED,
         }
         .sign(worker)
     }
@@ -1033,7 +1074,7 @@ mod tests {
     #[test]
     fn qauth_and_receipt_have_the_locked_wire_layout_and_round_trip() {
         let (client, _, auth, rc) = fixture();
-        assert_eq!((WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_BODY_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES), (291, 257, 371));
+        assert_eq!((WORKER_QAUTH_WIRE_BYTES, WORKER_STREAM_RECEIPT_BODY_BYTES, WORKER_STREAM_RECEIPT_WIRE_BYTES), (291, 289, 4135));
         let qa = auth.to_bytes();
         assert_eq!(&qa[120..177], client.verifying_key().as_bytes());
         assert_eq!(&qa[..120], &auth.message()[15..], "the wire body is the signed QAUTH body");
@@ -1045,6 +1086,8 @@ mod tests {
         assert_eq!((half(&wire, 97), half(&wire, 101)), (3, 4));
         assert_eq!((word(&wire, 105), word(&wire, 113), word(&wire, 249)), (9, 1_000, 5_000));
         assert_eq!((&wire[185..217], &wire[217..249]), (&[0x11; 32][..], &[0x22; 32][..]));
+        assert_eq!(&wire[257..289], &rc.mldsa44_pk_hash());
+        assert_eq!(rc.pq.pk, *ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0x42; 57])).pk());
         assert_eq!(WorkerStreamReceipt::from_bytes(&wire), Some(rc));
         assert!(WorkerStreamReceipt::from_bytes(&wire[1..]).is_none());
         assert_eq!(rc.verify_against_client_auth(&auth, &[0x22; 32], 1_001, 32), Ok(()));
@@ -1063,6 +1106,10 @@ mod tests {
         let mut other = rc;
         other.worker = Ed448SigningKey::from_seed([0x43; 57]).verifying_key();
         assert!(!other.verify_worker_sig(), "a receipt does not verify under another worker key");
+        // The wire binds the attached ML-DSA-44 key to the body's key hash.
+        let mut wire = rc.to_bytes();
+        wire[WORKER_STREAM_RECEIPT_BODY_BYTES + SIGNATURE_LEN] ^= 1;
+        assert!(WorkerStreamReceipt::from_bytes(&wire).is_none());
         let foreign = WorkerQueryAuth::sign(auth.channel, 10, auth.query_root, auth.ksk_root, 990, 5_000, &worker);
         assert_eq!(rc.verify_against_client_auth(&foreign, &[0x22; 32], 1_001, 32), Err(WorkerReceiptError::AuthMismatch));
         assert_eq!(rc.verify_against_client_auth(&auth, &[0x23; 32], 1_001, 32), Err(WorkerReceiptError::BStarMismatch));

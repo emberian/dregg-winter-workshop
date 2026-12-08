@@ -70,7 +70,9 @@ struct Cluster {
 /// Register `operator`'s Ed448 node identity and crank its proof of possession to acceptance.
 fn register_node_id(chain: &mut LiteSvmChainClient, program_id: &Address, operator: &Keypair) -> [u8; 32] {
     let op = operator.pubkey();
-    let args = register_node_id_args(&op, &Ed448SigningKey::from_seed([0x61; 57]), [0x62; 56], [0x63; 32]);
+    let ed448_sk = Ed448SigningKey::from_seed([0x61; 57]);
+    let mldsa44_pk_hash = dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
+    let args = register_node_id_args(&op, &ed448_sk, [0x62; 56], [0x63; 32], mldsa44_pk_hash);
     chain
         .send_and_confirm(&[ix_register_operator_node_id(program_id, &op, &args)], operator, &[operator])
         .unwrap();

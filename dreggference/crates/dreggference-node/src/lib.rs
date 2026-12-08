@@ -19,6 +19,7 @@ pub mod inference;
 pub mod mtp_conveyor;
 pub mod ntt_q;
 pub mod passkey;
+pub mod receipt_pq;
 pub mod stream_dispute;
 pub mod stream_failover;
 pub mod worker_ed448;

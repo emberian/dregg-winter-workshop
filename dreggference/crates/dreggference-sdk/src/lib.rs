@@ -8,6 +8,7 @@
 pub mod bond_dispute;
 pub mod ed448_slash;
 pub mod pool_tab;
+pub mod pq_receipt;
 pub mod pq_tab;
 pub use pool_tab::ix_open_anon_pool_tab;
 
