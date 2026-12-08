@@ -14,15 +14,27 @@
 //!   in Rust.
 //! * [`receipt_step`] also proves a small batch on its own, hiding the receipts, under the
 //!   Lean-emitted standalone circuit.
-//! * [`nft_step`] welds sorted-gap nullifier-tree insertion to the slot circuit in one block
-//!   proof. Those block proofs are verified one by one; tree insertion is not folded into the
-//!   recursive step.
+//! * [`nft_step`] welds sorted-gap nullifier-tree insertion ([`sorted_gap_nft`]) to the slot
+//!   circuit in one block proof. Tree insertion is not a constraint of the recursive step: each
+//!   block proof is verified on its own, and [`block`] ties one to each step. `panzk-zkvm` proves the layerless spine's eternal
+//!   nullifier insertions as chains of these blocks (`panzk_zkvm::spine_sheetpan`).
 //!
-//! Not proved anywhere in this crate: that the object step proof a receipt names
-//! (`step_proof_tag` under `vk_digest`) verifies. A receipt binds that commitment only.
+//! * [`block`] is the Spine block: one verifier ([`verify_sheetpan_block`]) for a recursive step,
+//!   the tree insertion of the step's `64` nullifiers, and a batch proof discharging every
+//!   object receipt of the step under the circuit its `vk_digest` names. The last receipt of each
+//!   step is a seal carrying the tree state and the digest of the block's object statements, so
+//!   the root a step proof is about commits to both, for every block back to genesis.
+//!
+//! What a [`SheetpanStepProof`] proves on its own is the receipt chain, from genesis. It does not
+//! prove that the object proof a receipt names (`step_proof_tag` under `vk_digest`) verifies,
+//! nor that a seal's tree transition is valid: the step circuit binds those words and checks
+//! neither. Both are checked per block by [`verify_sheetpan_block`], which is the only verifier
+//! under which a receipt cannot enter the chain with an undischarged tag; a verifier with no
+//! earlier verified tip replays every block ([`verify_sheetpan_chain`]).
 
 #![deny(warnings)]
 
+pub mod block;
 pub mod bshout;
 pub mod circuit;
 pub mod circuit_layout;
@@ -32,6 +44,7 @@ pub mod gadgets;
 pub mod nft_step;
 pub mod receipt_step;
 pub mod ring_frob_gkr;
+pub mod sorted_gap_nft;
 pub mod step;
 pub mod stmt;
 pub mod structured;
@@ -39,9 +52,15 @@ pub mod transcript_tape;
 pub mod unified;
 pub mod vm;
 
+pub use block::{
+    BlockError, FILLER_BUSHEL_ID, MAX_BLOCK_OBJECTS, OBLIGATION_WORDS, ObjectTransition, SEAL_BUSHEL_ID,
+    SEAL_LANE, SheetpanSpineBlock, SpineBlockBody, SpineParams, SpineTip, inner_statements_digest,
+    obligation_context, obligation_tag, prove_block_body, prove_sheetpan_block, receipt_obligation_words,
+    sealed_nft_state, spine_genesis_tip, verify_block_body, verify_sheetpan_block, verify_sheetpan_chain,
+};
 pub use circuit::{StepError, StepVk, synthesize_step_witness};
 pub use nft_step::{
-    SHEETPAN_NFT_PROTOCOL_LABEL, SheetpanNftBlockProof, SheetpanNftBlockStmt,
+    SHEETPAN_NFT_BLOCK_MAGIC, SHEETPAN_NFT_PROTOCOL_LABEL, SheetpanNftBlockProof, SheetpanNftBlockStmt,
     apply_and_prove_sheetpan_nft_block, prove_sheetpan_nft_block, receipt_block_nullifier,
     verify_sheetpan_nft_block, verify_sheetpan_nft_chain,
 };

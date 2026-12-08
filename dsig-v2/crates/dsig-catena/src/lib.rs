@@ -70,7 +70,7 @@ use metacat::theory::{RawTheorySet, TheoryId};
 
 pub use bridge::{
     Obj, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_wregion, eval_u64,
-    eval_words, eval_wregion,
+    eval_words, eval_wregion, program_digest, region_pin_key,
 };
 
 /// One compiled runtime definition: the graph upstream code generation consumes.

@@ -1,6 +1,6 @@
 [package]
 name = "dsig-zkstripe"
-description = "Call-tree receipts with in-circuit Poseidon2 segment binding: escape-safe JSON, deterministic dCBOR policy and no-exfiltration proofs over Lean-emitted descriptors"
+description = "Call-tree receipts with in-circuit Poseidon2 segment binding: an escape-safe JSON proof and a deterministic dCBOR policy check over Lean-emitted descriptors, and outbound requests synthesized from closed templates"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

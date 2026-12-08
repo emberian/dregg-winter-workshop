@@ -12,7 +12,10 @@ dsig-binfield = { path = "../dsig-binfield" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-slab = { path = "../dsig-slab" }
 dsig-compress = { path = "../dsig-compress" }
-panzk-zkvm = { workspace = true }
+
+[dev-dependencies]
+# The sorted-gap tree's pin test checks its `SLBC` descriptors against `SHA256SUMS`.
+dsig-realcrypto = { path = "../dsig-realcrypto" }
 
 [lints]
 workspace = true
