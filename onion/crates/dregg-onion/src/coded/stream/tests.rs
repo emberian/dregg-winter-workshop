@@ -415,6 +415,9 @@ fn run_live_stream(class: CellClass, k: usize, request_len: usize, reply_len: us
     let mut clients: Vec<TcpConveyorClient> = conveyors.iter().map(|c| c.connect().unwrap()).collect();
 
     let send = |clients: &mut [TcpConveyorClient], tick: u64, pkts: Vec<ForwardPacket>| {
+        for conveyor in &conveyors {
+            conveyor.advance_tick(tick);
+        }
         std::thread::scope(|s| {
             let handles: Vec<_> = clients
                 .iter_mut()

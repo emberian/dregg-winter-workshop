@@ -18,7 +18,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use dark_pouw::stream_reinspire::PackedStreamResponse;
+use dark_pouw::stream_reinspire::STREAM_Q_BITS;
 use dregg_id::ed448::SIGNATURE_LEN as ED448_SIGNATURE_LEN;
 use dregg_onion::coded::stream::{stream_reply_ticks, CodedStreamAssembler, StreamEvent, StreamLimits};
 use dregg_onion::coded::{derive_stripe_key, CodeParams, CodedMultiCircuitConveyor};
@@ -33,6 +33,10 @@ use crate::NodeError;
 const EXIT_TICK_WAIT: Duration = Duration::from_secs(120);
 /// Ticks an exit bridge remembers as processed.
 const EXIT_TICK_MEMORY: u64 = 4096;
+/// Greatest distance above the window base from which an exit accepts deposits.
+const EXIT_TICK_WINDOW: u64 = 64;
+/// Maximum incomplete ticks buffered per circuit (also capped by the tick window).
+const EXIT_MAX_DEPOSITS_PER_CIRCUIT: usize = 4;
 /// I/O timeout of the bridge's connection to its worker.
 const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -41,23 +45,24 @@ fn onion_err(what: &str, e: impl std::fmt::Debug) -> NodeError {
 }
 
 /// Exact length of the reply to one `OP_QUERY_PACKED_COMPACT` for `rows x n_cols` outputs that
-/// carries the worker's Ed448 receipt and no `Dispute58` open signatures.
+/// carries the worker's Ed448 receipt and no `Dispute58` open signatures. Returns `usize::MAX`
+/// when the geometry's length is not representable, which the sender's stream limits reject.
 pub fn packed_query_reply_len(rows: usize, n_cols: usize) -> usize {
-    let resp = PackedStreamResponse {
-        packed_rows: rows,
-        n_cols,
-        b_star: vec![0; rows * n_cols],
-        y_root: [0; 32],
-    };
-    FRAME_HEADER_LEN
+    let response_len = rows
+        .checked_mul(n_cols)
+        .and_then(|cells| cells.checked_mul(STREAM_Q_BITS as usize))
+        .and_then(|bits| bits.div_ceil(8).checked_add(8 + 32))
+        .unwrap_or(usize::MAX);
+    (FRAME_HEADER_LEN
         + 4
-        + resp.wire_bytes()
         + 1
         + WORKER_STREAM_RECEIPT_WIRE_BYTES
         + ED448_SIGNATURE_LEN
         + 8
         + 32
-        + 2
+        + 2)
+        .checked_add(response_len)
+        .unwrap_or(usize::MAX)
 }
 
 /// Client end of a `DRGSTRM1` circuit bundle to one worker.
@@ -204,10 +209,20 @@ impl OnionStreamClient {
     }
 }
 
+struct TickDeposits {
+    circuits: Vec<Option<Vec<Vec<u8>>>>,
+    bytes: usize,
+}
+
 struct ExitState {
     /// Cells per tick, by circuit, until every circuit has delivered.
-    deposits: BTreeMap<u64, Vec<Option<Vec<Vec<u8>>>>>,
+    deposits: BTreeMap<u64, TickDeposits>,
+    deposit_bytes: usize,
+    /// Ticks whose cells were assembled and whose handlers are running outside the mutex.
+    processing: BTreeSet<u64>,
     processed: BTreeSet<u64>,
+    /// First observed tick until the first completion, then the greatest completed tick.
+    window_base: Option<u64>,
     assembler: CodedStreamAssembler,
     /// Sealed reply shards per tick, by circuit.
     pending: BTreeMap<u64, Vec<Option<BackwardPacket>>>,
@@ -221,6 +236,7 @@ pub struct OnionExitBridge<H> {
     n: usize,
     class: CellClass,
     stripe_key: [u8; 32],
+    limits: StreamLimits,
     handler: H,
     state: Mutex<ExitState>,
     tick_done: Condvar,
@@ -235,10 +251,14 @@ impl<H: Fn(&[u8]) -> Vec<u8>> OnionExitBridge<H> {
             n,
             class,
             stripe_key,
+            limits,
             handler,
             state: Mutex::new(ExitState {
                 deposits: BTreeMap::new(),
+                deposit_bytes: 0,
+                processing: BTreeSet::new(),
                 processed: BTreeSet::new(),
+                window_base: None,
                 assembler: CodedStreamAssembler::forward(&stripe_key, limits),
                 pending: BTreeMap::new(),
                 failures: Vec::new(),
@@ -253,52 +273,115 @@ impl<H: Fn(&[u8]) -> Vec<u8>> OnionExitBridge<H> {
         if circuit >= self.n {
             return None;
         }
+        let cell_bytes = cells
+            .iter()
+            .try_fold(0usize, |total, cell| total.checked_add(cell.len()))?;
+        if cell_bytes > self.limits.max_stream_bytes {
+            return None;
+        }
+        let max_buffered_bytes = self
+            .limits
+            .max_stream_bytes
+            .saturating_mul(self.limits.max_open_streams);
+
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.window_base.is_some_and(|base| {
+            tick < base || tick > base.saturating_add(EXIT_TICK_WINDOW)
+        }) || st.processed.contains(&tick)
+            || st.processing.contains(&tick)
+        {
+            return None;
+        }
+        if !st.deposits.contains_key(&tick)
+            && st.deposits.len() >= self.n.saturating_mul(EXIT_MAX_DEPOSITS_PER_CIRCUIT)
+        {
+            return None;
+        }
+        let deposit_bytes = st.deposit_bytes.checked_add(cell_bytes)?;
+        if deposit_bytes > max_buffered_bytes {
+            return None;
+        }
+
+        st.window_base.get_or_insert(tick);
         let n = self.n;
-        let slot = st.deposits.entry(tick).or_insert_with(|| vec![None; n]);
-        slot[circuit] = Some(cells);
-        if slot.iter().all(Option::is_some) {
-            let all: Vec<Vec<u8>> = st
-                .deposits
-                .remove(&tick)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .flatten()
-                .collect();
-            for event in st.assembler.ingest_exit_cells(self.class, tick, &all) {
-                match event {
-                    StreamEvent::Progress { .. } => {}
-                    StreamEvent::Complete(stream) => {
-                        let body = (self.handler)(&stream.payload);
-                        let Some(reply) = stream.reply else {
-                            continue;
-                        };
-                        match reply.seal_reply(self.class, &self.stripe_key, &body) {
-                            Ok(ticks) => {
-                                for (t, packets) in ticks {
-                                    st.pending.insert(t, packets.into_iter().map(Some).collect());
-                                }
-                            }
-                            Err(e) => st.failures.push(format!("seal_reply: {e:?}")),
-                        }
-                    }
-                    failed => st.failures.push(format!("{failed:?}")),
-                }
-            }
-            st.processed.insert(tick);
-            let floor = tick.saturating_sub(EXIT_TICK_MEMORY);
-            st.processed.retain(|&t| t >= floor);
-            st.deposits.retain(|&t, _| t >= floor);
-            st.pending.retain(|&t, _| t >= floor);
-            self.tick_done.notify_all();
-        } else {
+        let slot = st.deposits.entry(tick).or_insert_with(|| TickDeposits {
+            circuits: vec![None; n],
+            bytes: 0,
+        });
+        if slot.circuits[circuit].is_some() {
+            return None;
+        }
+        slot.bytes += cell_bytes;
+        slot.circuits[circuit] = Some(cells);
+        let all_ready = slot.circuits.iter().all(Option::is_some);
+        st.deposit_bytes = deposit_bytes;
+        if !all_ready {
             st = self
                 .tick_done
-                .wait_timeout_while(st, EXIT_TICK_WAIT, |s| !s.processed.contains(&tick))
+                .wait_timeout_while(st, EXIT_TICK_WAIT, |s| {
+                    !s.processed.contains(&tick)
+                        && (s.deposits.contains_key(&tick) || s.processing.contains(&tick))
+                })
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            return st
+                .pending
+                .get_mut(&tick)
+                .and_then(|shards| shards.get_mut(circuit))
+                .and_then(Option::take);
         }
+
+        let deposited = st.deposits.remove(&tick).expect("completed tick was deposited");
+        st.deposit_bytes -= deposited.bytes;
+        let all: Vec<Vec<u8>> = deposited.circuits.into_iter().flatten().flatten().collect();
+        let mut completed = Vec::new();
+        for event in st.assembler.ingest_exit_cells(self.class, tick, &all) {
+            match event {
+                StreamEvent::Progress { .. } => {}
+                StreamEvent::Complete(stream) => completed.push(stream),
+                failed => st.failures.push(format!("{failed:?}")),
+            }
+        }
+        st.processing.insert(tick);
+        drop(st);
+
+        // Worker I/O and reply sealing must not stall deposits for unrelated circuits or ticks.
+        let mut sealed = Vec::new();
+        let mut failures = Vec::new();
+        for stream in completed {
+            let body = (self.handler)(&stream.payload);
+            let Some(reply) = stream.reply else {
+                continue;
+            };
+            match reply.seal_reply(self.class, &self.stripe_key, &body) {
+                Ok(ticks) => sealed.extend(ticks),
+                Err(e) => failures.push(format!("seal_reply: {e:?}")),
+            }
+        }
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.processing.remove(&tick);
+        st.failures.extend(failures);
+        for (t, packets) in sealed {
+            st.pending.insert(t, packets.into_iter().map(Some).collect());
+        }
+        st.processed.insert(tick);
+        let base = st.window_base.map_or(tick, |base| base.max(tick));
+        st.window_base = Some(base);
+        let window_end = base.saturating_add(EXIT_TICK_WINDOW);
+        let memory_floor = base.saturating_sub(EXIT_TICK_MEMORY);
+        st.processed.retain(|&t| t >= memory_floor);
+        let mut pruned_bytes = 0usize;
+        st.deposits.retain(|&t, slot| {
+            let keep = t >= base && t <= window_end;
+            if !keep {
+                pruned_bytes = pruned_bytes.saturating_add(slot.bytes);
+            }
+            keep
+        });
+        st.deposit_bytes = st.deposit_bytes.saturating_sub(pruned_bytes);
+        st.pending.retain(|&t, _| t >= memory_floor);
+        self.tick_done.notify_all();
         st.pending
             .get_mut(&tick)
             .and_then(|shards| shards.get_mut(circuit))
@@ -344,4 +427,31 @@ fn replay_frames(worker: SocketAddr, mut request: &[u8]) -> Result<DrgBinFrame, 
         last = Some(reply);
     }
     last.ok_or_else(|| NodeError::Http("empty request stream".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_reply_len_matches_wire_encoding_and_saturates_overflow() {
+        let (rows, n_cols) = (3usize, 5usize);
+        let response = dark_pouw::stream_reinspire::PackedStreamResponse {
+            packed_rows: rows,
+            n_cols,
+            b_star: vec![0; rows * n_cols],
+            y_root: [0; 32],
+        };
+        let expected = FRAME_HEADER_LEN
+            + 4
+            + response.wire_bytes()
+            + 1
+            + WORKER_STREAM_RECEIPT_WIRE_BYTES
+            + ED448_SIGNATURE_LEN
+            + 8
+            + 32
+            + 2;
+        assert_eq!(packed_query_reply_len(rows, n_cols), expected);
+        assert_eq!(packed_query_reply_len(usize::MAX, 2), usize::MAX);
+    }
 }

@@ -24,7 +24,7 @@ use crate::bonsai_engine::{
     TcpDarkPouwStreamWorker, TcpDarkPouwWorkerBackend, WorkerEd448AuthConfig,
 };
 use crate::chain::load_keypair_file;
-use crate::channel::{hex_decode_fixed, hex_encode, PqTabPayer};
+use crate::channel::{hex_decode_fixed, hex_encode, PqTabPayer, MAX_TAB_SYNC_LEASE_TICKS};
 use crate::dpw_packed_gpu::{
     DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedTabPayer, DEFAULT_TAB_SYNC_LEASE_TICKS,
 };
@@ -76,9 +76,9 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          packed query that passes its pre-decrypt check owes --tab-fee atomic units
                          (default: the escrow's unit price, one tick per query), each release is
                          covered by FILE before its DTIK0001 tick is sent (one write of FILE covers
-                         the next --tab-sync-lease ticks, default 128; a run that is killed leaves
-                         the unused ones released to the worker; 0 writes FILE on every release
-                         and leaves none), and the run ends by
+                         the next --tab-sync-lease ticks, default 16, maximum 16; FILE stores the
+                         exact released position separately so a crash never releases unused lease
+                         ticks; 0 writes FILE on every release), and the run ends by
                          printing the DVCH0001 voucher for every tick released (hex, also written
                          to --tab-voucher-out) after checking it against the escrow's claim rule.
                          --mtp T (2..=8, T <= R) decodes through the blk.64 MTP speculative
@@ -352,7 +352,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--dsketch-cache" => dsketch_cache = Some(PathBuf::from(args.value(&f)?)),
             "--tab-session" => tab_session = Some(PathBuf::from(args.value(&f)?)),
             "--tab-fee" => tab_fee = Some(args.parsed(&f)?),
-            "--tab-sync-lease" => tab_sync_lease = Some(args.parsed(&f)?),
+            "--tab-sync-lease" => {
+                let lease: u32 = args.parsed(&f)?;
+                if lease > MAX_TAB_SYNC_LEASE_TICKS {
+                    return Err(format!(
+                        "--tab-sync-lease must be at most {MAX_TAB_SYNC_LEASE_TICKS}"
+                    ));
+                }
+                tab_sync_lease = Some(lease);
+            }
             "--tab-voucher-out" => tab_voucher_out = Some(PathBuf::from(args.value(&f)?)),
             "--mtp" => mtp_tokens = Some(args.parsed(&f)?),
             "--no-decayed-ef" => run_cfg.decayed_ef = false,
@@ -952,10 +960,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                         .attach_tab_payer(payer, DEFAULT_MAX_STEP_TICKS)
                         .map_err(|e| e.to_string())?;
                     println!(
-                        "tab-attach | session={} ticks_at_start={ticks_at_start} worker_tick={} resynced_ticks={} max_step_ticks={}",
+                        "tab-attach | session={} ticks_at_start={ticks_at_start} worker_tick={} resynced_ticks={} claim_ticks={} max_step_ticks={}",
                         tab.session.display(),
                         attached.worker_tick,
                         attached.resynced_ticks,
+                        attached.claim_ticks,
                         attached.max_step_ticks,
                     );
                 }
@@ -1084,6 +1093,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     fee,
                     max_skew,
                     deadline,
+                    suspect_cooldown: Duration::from_secs(30),
                     hedge_after,
                 };
                 let mut backend = GrieflessBonsaiBackend::new(

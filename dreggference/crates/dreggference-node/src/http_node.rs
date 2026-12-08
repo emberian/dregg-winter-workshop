@@ -23,7 +23,7 @@ use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     default_packed_block_cols, ksk_upload_dispute58_root, packed_h_matrix_roots_ntt, KskUpload,
     PackedPrestagedMask, PackedStreamServerLayer, PrestagedMask, StreamLayerParams,
-    StreamMaskPublic, StreamParams, StreamResponse,
+    StreamMaskPublic, StreamParams, StreamResponse, StreamServerLayer, STREAM_RING_N_MAX,
 };
 use dregg_id::ed448::{
     Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, SIGNATURE_LEN as ED448_SIGNATURE_LEN,
@@ -69,6 +69,7 @@ use crate::channel::{
     AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
 };
 use crate::connections::Permit;
+use crate::defense_journal::DefenseJournal;
 use crate::inference::{
     stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer,
 };
@@ -95,6 +96,16 @@ const MAX_SESSIONS: usize = 4096;
 const MAX_TABS: usize = 4096;
 /// Staged sessions one escrow may hold; staging past it drops that escrow's least recently used.
 const MAX_SESSIONS_PER_TAB: usize = 256;
+/// Staged sessions are bounded by their resident upload plus worst-case prestaged-mask bytes,
+/// not merely by attacker-sized item counts.
+const MAX_SESSION_BYTES_PER_TAB: usize = 32 << 20;
+const MAX_SESSION_BYTES_TOTAL: usize = 512 << 20;
+const MAX_DEFENSE_BYTES: usize = 512 << 20;
+const MAX_PACKED_GEOMETRIES: usize = 4;
+const MAX_CHAIN_RPC_CALLS: usize = 2;
+const CHAIN_SLOT_CACHE_TTL: Duration = Duration::from_secs(4);
+const INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Sessions an escrow may stage since its last verified tick: prestage compute is extended on
 /// this much credit and no more.
 const STAGE_CREDIT_SESSIONS: u32 = 16;
@@ -102,11 +113,9 @@ const STAGE_CREDIT_SESSIONS: u32 = 16;
 const MAX_INFLIGHT_PER_TAB: u32 = 4;
 /// Owner of the sessions staged without an escrow, which only a worker charging nothing admits.
 const UNBILLED_TAB: TabId = [0u8; 32];
-/// Unpaid queries a worker extends to one escrow. A billed query of fee `f` is served only while
-/// `answered_fee + f <= accrued_payout + TAB_CREDIT_QUERIES * f`: with the bound at one, every
-/// earlier answer on the escrow must already be covered by verified ticks, so the worker's
-/// exposure never exceeds the fee of the single answer it is waiting to be paid for.
-pub const TAB_CREDIT_QUERIES: u64 = 1;
+/// Unpaid queries a worker extends to an escrow: none. The first verified tick precedes the
+/// first answer, preventing refundable escrows from farming one free query apiece.
+pub const TAB_CREDIT_QUERIES: u64 = 0;
 /// Unpaid queries a worker extends to an escrow funded from an anonymous pool: none. The worker
 /// paid to open it for an identity it cannot refuse again, so a verified tick covers every
 /// answer, the first included, before the answer is computed.
@@ -144,6 +153,7 @@ fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
 }
 
 static ACTIVE_PRESTAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_CHAIN_RPC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII counter slot for bounding background thread concurrency.
 struct ThreadSlot(&'static AtomicUsize);
@@ -274,7 +284,11 @@ impl<T: Send + 'static> ConnPool<T> {
                     guard.pop_front()
                 };
                 match item {
-                    Some(job) => h(job),
+                    Some(job) => {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(job))).is_err() {
+                            eprintln!("[worker] connection handler panicked; pool thread remains live");
+                        }
+                    }
                     None if cl.load(Ordering::Relaxed) => break,
                     None => {}
                 }
@@ -392,17 +406,30 @@ impl StreamParamsWire {
         }
     }
 
+    /// Decode the worker's record and check it as untrusted input: the ring profile, every range
+    /// of the layer record (`delta_bits` in `4..=54`, shape caps, window, noise bound), a mask of
+    /// exactly `blocks` ring elements of `ring_n` residues below `q`, and the mask digest.
+    ///
+    /// The result is self-consistent, not authentic: the worker wrote the mask and its digest. A
+    /// caller must compare it with a record it derived or pinned itself
+    /// ([`Self::to_layer_and_mask_from_weight`], or a `DRGSKT04` entry of its own build).
+    ///
     /// `allow_insecure_test` admits a non-production ring only in a build with fault injection
     /// compiled in; a release build refuses it whatever the caller passes.
     pub fn to_layer_and_mask(
         &self,
         allow_insecure_test: bool,
     ) -> Result<(StreamLayerParams, StreamMaskPublic), NodeError> {
+        let bad = |what: &str| NodeError::Serialization(format!("StreamReinsPIRe wire record: {what}"));
         let params = if self.ring_n == 2048 && self.security_bits == 80 {
             SecurityTier::Everyday80.stream_profile().params()
         } else if self.ring_n == 4096 && self.security_bits == 128 {
             SecurityTier::Standard128.stream_profile().params()
-        } else if allow_insecure_test && cfg!(any(test, feature = "fault-injection")) {
+        } else if allow_insecure_test
+            && cfg!(any(test, feature = "fault-injection"))
+            && self.ring_n.is_power_of_two()
+            && (4..=STREAM_RING_N_MAX).contains(&self.ring_n)
+        {
             StreamParams::insecure_test(self.ring_n)
         } else {
             return Err(NodeError::Serialization(format!(
@@ -410,6 +437,9 @@ impl StreamParamsWire {
                 self.ring_n
             )));
         };
+        if (params.q_bits, params.z_bits, params.ell) != (self.q_bits, self.z_bits, self.ell) {
+            return Err(bad("gadget parameters differ from the ring profile"));
+        }
         let lp = StreamLayerParams {
             params,
             seed: hex_decode_fixed::<32>(&self.seed_hex).map_err(NodeError::Serialization)?,
@@ -432,12 +462,57 @@ impl StreamParamsWire {
             .iter()
             .map(|s| decode_u64_slice(s))
             .collect::<Result<Vec<_>, _>>()?;
+        lp.check_ranges()
+            .map_err(|_| bad("layer field out of range"))?;
+        if self.a1_b64.len() != lp.blocks() || self.a2_b64.len() != lp.blocks() {
+            return Err(bad("mask block count"));
+        }
         let a2 = self
             .a2_b64
             .iter()
             .map(|s| decode_u64_slice(s))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((lp, StreamMaskPublic { a1, a2 }))
+        let mask = StreamMaskPublic { a1, a2 };
+        if !mask.is_canonical(lp.params.n, lp.blocks()) {
+            return Err(bad("mask ring length or residue >= q"));
+        }
+        if mask.digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest) != lp.mask_digest {
+            return Err(bad("mask digest"));
+        }
+        Ok((lp, mask))
+    }
+
+    /// The layer record and mask for a client that holds the weight `w`: both are derived locally
+    /// with [`StreamServerLayer::setup`] under the pinned `crs` and `layer`, and the worker's wire
+    /// record must equal them field for field and residue for residue. The returned pair is the
+    /// local one. A worker that sends `A_1 + Delta * G` with a digest to match is refused here: the
+    /// sketch binds `b*` only, and the decryption mask is otherwise the worker's to choose.
+    pub fn to_layer_and_mask_from_weight(
+        &self,
+        allow_insecure_test: bool,
+        crs: &[u8; 32],
+        layer: u64,
+        w: &IntWeight,
+    ) -> Result<(StreamLayerParams, StreamMaskPublic), NodeError> {
+        let (wire_lp, wire_mask) = self.to_layer_and_mask(allow_insecure_test)?;
+        let differs = |what: &str| {
+            NodeError::Serialization(format!(
+                "worker StreamReinsPIRe record differs from the one derived from local weights: {what}"
+            ))
+        };
+        if wire_lp.seed != *crs || wire_lp.layer != layer {
+            return Err(differs("CRS or layer id"));
+        }
+        let (local, local_mask) =
+            StreamServerLayer::setup(&wire_lp.params, crs, layer, w, wire_lp.max_rows)
+                .map_err(|e| differs(&format!("local setup failed: {e:?}")))?;
+        if local.public != wire_lp {
+            return Err(differs("layer record"));
+        }
+        if local_mask != wire_mask {
+            return Err(differs("mask A_1, A_2"));
+        }
+        Ok((local.public, local_mask))
     }
 }
 
@@ -706,8 +781,8 @@ fn write_http_response(
     stream.flush()
 }
 
-fn read_http_request_keepalive(
-    reader: &mut BufReader<TcpStream>,
+fn read_http_request_keepalive<R: Read>(
+    reader: &mut BufReader<R>,
 ) -> std::io::Result<Option<HttpReq>> {
     let mut req_line = String::new();
     let n = {
@@ -898,6 +973,12 @@ struct MatrixSlot {
     int_weight: Option<Arc<IntWeight>>,
     w_mat_root: Option<[u8; 32]>,
     packed: Mutex<BTreeMap<(usize, usize), Arc<PackedMatrixServer>>>,
+    /// Serializes expensive geometry construction and rechecks the cache after waiting.
+    packed_build: Mutex<()>,
+}
+
+fn packed_geometry_allowed<V>(map: &BTreeMap<(usize, usize), V>, key: (usize, usize)) -> bool {
+    map.contains_key(&key) || map.len() < MAX_PACKED_GEOMETRIES
 }
 
 struct StagedSession {
@@ -918,6 +999,8 @@ struct SessionSlot<S> {
     session: Arc<S>,
     /// `Dispute58` root of the staged key material.
     ksk_root: [u8; 32],
+    /// Reserved resident bytes: uploads plus every mask this session may prestage.
+    bytes: usize,
     /// Stamp of the last staging or query of this session.
     used: u64,
 }
@@ -929,6 +1012,7 @@ struct SessionTable<S> {
     /// Use order: stamp -> session.
     order: BTreeMap<u64, (TabId, String)>,
     clock: u64,
+    bytes: usize,
 }
 
 impl<S> SessionTable<S> {
@@ -937,6 +1021,7 @@ impl<S> SessionTable<S> {
             slots: BTreeMap::new(),
             order: BTreeMap::new(),
             clock: 0,
+            bytes: 0,
         }
     }
 
@@ -975,21 +1060,38 @@ impl<S> SessionTable<S> {
     fn remove(&mut self, key: &(TabId, String)) {
         if let Some(slot) = self.slots.remove(key) {
             self.order.remove(&slot.used);
+            self.bytes = self.bytes.saturating_sub(slot.bytes);
         }
     }
 
-    fn insert(&mut self, tab: TabId, session_id: String, ksk_root: [u8; 32], session: Arc<S>) {
+    fn bytes_of_tab(&self, tab: &TabId) -> usize {
+        self.of_tab(tab).map(|(_, slot)| slot.bytes).sum()
+    }
+
+    fn insert(
+        &mut self,
+        tab: TabId,
+        session_id: String,
+        ksk_root: [u8; 32],
+        session: Arc<S>,
+        bytes: usize,
+    ) -> Result<(), String> {
+        if bytes > MAX_SESSION_BYTES_PER_TAB || bytes > MAX_SESSION_BYTES_TOTAL {
+            return Err(format!("staged session reserves {bytes} bytes, above its byte budget"));
+        }
         let key = (tab, session_id);
         self.remove(&key);
-        if tab != UNBILLED_TAB {
-            while self.of_tab(&tab).count() >= MAX_SESSIONS_PER_TAB {
-                match self.least_recent_of_tab(&tab) {
-                    Some(old) => self.remove(&old),
-                    None => break,
-                }
+        while (tab != UNBILLED_TAB && self.of_tab(&tab).count() >= MAX_SESSIONS_PER_TAB)
+            || self.bytes_of_tab(&tab).saturating_add(bytes) > MAX_SESSION_BYTES_PER_TAB
+        {
+            match self.least_recent_of_tab(&tab) {
+                Some(old) => self.remove(&old),
+                None => break,
             }
         }
-        while self.slots.len() >= MAX_SESSIONS {
+        while self.slots.len() >= MAX_SESSIONS
+            || self.bytes.saturating_add(bytes) > MAX_SESSION_BYTES_TOTAL
+        {
             let victim = self
                 .least_recent_of_tab(&UNBILLED_TAB)
                 .or_else(|| self.order.values().next().cloned());
@@ -998,16 +1100,22 @@ impl<S> SessionTable<S> {
                 None => break,
             }
         }
+        if self.bytes.saturating_add(bytes) > MAX_SESSION_BYTES_TOTAL {
+            return Err("global staged-session byte budget exhausted".into());
+        }
         self.clock += 1;
         self.order.insert(self.clock, key.clone());
+        self.bytes += bytes;
         self.slots.insert(
             key,
             SessionSlot {
                 session,
                 ksk_root,
+                bytes,
                 used: self.clock,
             },
         );
+        Ok(())
     }
 }
 
@@ -1036,6 +1144,8 @@ struct TabAccount {
     /// Last slot at which the escrow can still be claimed from (`None` for a verifier registered
     /// without its escrow account).
     last_claim_slot: Option<u64>,
+    /// Serializes competing claims of this escrow so only one voucher submission path runs.
+    claim_lock: Arc<Mutex<()>>,
 }
 
 /// Drop every idle escrow that can no longer be claimed from at `slot`. Returns how many went.
@@ -1120,26 +1230,61 @@ struct DefenseCache {
     capacity: usize,
     entries: BTreeMap<([u8; 32], u64), Vec<StreamWorkerDefense>>,
     fifo: VecDeque<([u8; 32], u64)>,
+    bytes: usize,
+    max_bytes: usize,
 }
 
 impl DefenseCache {
     fn new(capacity: usize) -> Self {
-        Self { capacity, entries: BTreeMap::new(), fifo: VecDeque::new() }
+        Self { capacity, entries: BTreeMap::new(), fifo: VecDeque::new(), bytes: 0, max_bytes: MAX_DEFENSE_BYTES }
     }
 
-    fn insert(&mut self, key: ([u8; 32], u64), defenses: Vec<StreamWorkerDefense>) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, defenses);
-            return;
+    fn defenses_bytes(defenses: &[StreamWorkerDefense]) -> Result<usize, String> {
+        defenses.iter().try_fold(0usize, |total, d| {
+            let mut bytes = total.checked_add(std::mem::size_of::<StreamWorkerDefense>())?;
+            bytes = bytes.checked_add(d.ksk_rows.capacity().checked_mul(24)?)?;
+            bytes = bytes.checked_add(d.y_tree.layers.capacity().checked_mul(24)?)?;
+            bytes = bytes.checked_add(d.query_b.capacity().checked_mul(8)?)?;
+            bytes = bytes.checked_add(d.y_row_major.capacity().checked_mul(8)?)?;
+            for row in &d.ksk_rows {
+                bytes = bytes.checked_add(24)?.checked_add(row.capacity().checked_mul(8)?)?;
+            }
+            for layer in &d.y_tree.layers {
+                bytes = bytes.checked_add(24)?.checked_add(layer.capacity().checked_mul(32)?)?;
+            }
+            Some(bytes)
+        }).ok_or_else(|| "defense byte geometry overflows".into())
+    }
+
+    fn insert(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: Vec<StreamWorkerDefense>,
+    ) -> Result<(), String> {
+        let bytes = Self::defenses_bytes(&defenses)?;
+        if bytes > self.max_bytes {
+            return Err(format!("defense bundle reserves {bytes} bytes, above its byte budget"));
         }
-        while self.entries.len() >= self.capacity {
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(Self::defenses_bytes(&old)?);
+            self.bytes += bytes;
+            self.entries.insert(key, defenses);
+            return Ok(());
+        }
+        while self.entries.len() >= self.capacity
+            || self.bytes.saturating_add(bytes) > self.max_bytes
+        {
             let Some(oldest) = self.fifo.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(Self::defenses_bytes(&old)?);
+            }
         }
         self.fifo.push_back(key);
+        self.bytes += bytes;
         self.entries.insert(key, defenses);
+        Ok(())
     }
 
     fn get(&self, key: &([u8; 32], u64)) -> Option<&Vec<StreamWorkerDefense>> {
@@ -1159,6 +1304,10 @@ struct WorkerState {
     security: SecurityTier,
     fee_per_prompt: u64,
     rpc_url: Option<String>,
+    /// One shared client/agent: clones reuse its connection pool instead of doing a TLS handshake
+    /// for every chain read.
+    rpc_client: Option<RpcChainClient>,
+    chain_slot_cache: Mutex<Option<(Instant, u64)>>,
     /// Serve pool opens that are not submitted on chain ([`WorkerHttpServer::set_offline_pool_open`]).
     #[cfg(any(test, feature = "fault-injection"))]
     offline_pool_open: AtomicBool,
@@ -1170,6 +1319,7 @@ struct WorkerState {
     packed_sessions: Mutex<SessionTable<StagedPackedSession>>,
     /// `Dispute58` defenses of answered queries, in a bounded FIFO by `(tab, seq)`.
     packed_defense_cache: Mutex<DefenseCache>,
+    defense_journal: Option<Mutex<DefenseJournal>>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     /// Escrows with a pool thread asleep on a prestage ([`MAX_PRESTAGE_WAITERS`]).
@@ -1325,6 +1475,56 @@ impl WorkerState {
         Ok(())
     }
 
+    fn staged_session_bytes(&self, uploads: &[KskUpload]) -> Result<usize, String> {
+        let mut bytes = uploads.iter().try_fold(0usize, |acc, upload| {
+            upload.b.iter().try_fold(acc, |acc, poly| {
+                acc.checked_add(poly.capacity().checked_mul(8)?)
+                    .and_then(|v| v.checked_add(24))
+            })
+        });
+        for slot in &self.matrices {
+            if let Some(srv) = &slot.stream {
+                let lp = &srv.layer.public;
+                let public = lp.blocks().checked_mul(self.stream_params.n);
+                let mask = public.and_then(|v| {
+                    v.checked_mul(uploads.len().saturating_add(2))
+                        .and_then(|v| v.checked_mul(8))
+                });
+                bytes = match (bytes, mask) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+            }
+        }
+        bytes.ok_or_else(|| "staged-session byte geometry overflows".into())
+    }
+
+    fn staged_packed_session_bytes(
+        &self,
+        packed_rows: usize,
+        upload: &KskUpload,
+    ) -> Result<usize, String> {
+        let mut bytes = upload.b.iter().try_fold(0usize, |acc, poly| {
+            acc.checked_add(poly.len().checked_mul(8)?)
+                .and_then(|v| v.checked_add(24))
+        });
+        for slot in &self.matrices {
+            if slot.int_weight.is_some() {
+                let out_blocks = packed_rows
+                    .checked_mul(slot.weights.n_cols as usize)
+                    .map(|entries| entries.div_ceil(self.stream_params.n));
+                let mask = out_blocks
+                    .and_then(|v| v.checked_mul(self.stream_params.n))
+                    .and_then(|v| v.checked_mul(3 * 8));
+                bytes = match (bytes, mask) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+            }
+        }
+        bytes.ok_or_else(|| "packed staged-session byte geometry overflows".into())
+    }
+
     /// Stage the key material of one session and start its prestage. The session belongs to the
     /// escrow `bind` proves, or to nobody on a worker that charges nothing, and only its owner
     /// can replace it. Staging the same material again changes nothing.
@@ -1336,6 +1536,21 @@ impl WorkerState {
         bind: Option<&SessionBind>,
     ) -> Result<(), String> {
         let tab = self.claimed_session_tab(bind)?;
+        let max_rows = self
+            .matrix(matrix_idx)?
+            .stream
+            .as_ref()
+            .ok_or_else(|| "StreamReinsPIRe disabled for this matrix".to_string())?
+            .layer
+            .public
+            .max_rows;
+        if uploads.is_empty() || uploads.len() > max_rows {
+            return Err(format!(
+                "staged KSK row count {} exceeds max_rows {max_rows}",
+                uploads.len()
+            ));
+        }
+        let byte_charge = self.staged_session_bytes(&uploads)?;
         let ksk_root = ksk_upload_dispute58_root(&uploads)
             .ok_or_else(|| "non-canonical KSK residues".to_string())?;
         if self.sessions.lock().unwrap_or_else(|e| e.into_inner()).holds(&tab, &session_id, &ksk_root) {
@@ -1352,7 +1567,7 @@ impl WorkerState {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tab, session_id, ksk_root, Arc::clone(&staged));
+            .insert(tab, session_id, ksk_root, Arc::clone(&staged), byte_charge)?;
         self.trigger_wavefront_prestage(
             &staged,
             matrix_idx.min(self.matrices.len().saturating_sub(1)),
@@ -1392,10 +1607,18 @@ impl WorkerState {
         }
     }
 
-    /// The chain's current slot, from the worker's own RPC.
+    /// The chain's current slot, cached for four seconds and refreshed by one caller at a time.
     fn chain_slot(&self) -> Option<u64> {
-        let rpc = RpcChainClient::new(self.rpc_url.as_deref()?).ok()?;
-        rpc.get_slot().ok()
+        let rpc = self.rpc_client.as_ref()?;
+        let mut cache = self.chain_slot_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, slot)) = *cache {
+            if at.elapsed() < CHAIN_SLOT_CACHE_TTL {
+                return Some(slot);
+            }
+        }
+        let slot = rpc.get_slot().ok()?;
+        *cache = Some((Instant::now(), slot));
+        Some(slot)
     }
 
     /// Bind a signed receipt to the worker's clock, not the client's chosen challenge window.
@@ -1458,6 +1681,7 @@ impl WorkerState {
                 staged_unpaid: 0,
                 credit_queries,
                 last_claim_slot,
+                claim_lock: Arc::new(Mutex::new(())),
             },
         );
         Ok(())
@@ -1475,11 +1699,13 @@ impl WorkerState {
 
     /// Read the escrow at `tab` from the chain and register a verifier pinned to it.
     fn register_tab_from_chain(&self, tab: &TabId) -> Result<(), (&'static str, String)> {
-        let Some(ref rpc_url) = self.rpc_url else {
+        if self.rpc_url.is_none() {
             return Err(("400 Bad Request", "worker has no Solana RPC configured".into()));
         };
-        let rpc = RpcChainClient::new(rpc_url)
-            .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+        let rpc = self
+            .rpc_client
+            .as_ref()
+            .ok_or(("500 Internal Server Error", "worker RPC client unavailable".into()))?;
         let address = Address::new_from_array(*tab);
         let data = rpc
             .get_account_data(&address)
@@ -1576,11 +1802,24 @@ impl WorkerState {
         Ok(Some(charge))
     }
 
-    fn cache_defenses(&self, tab: [u8; 32], seq: u64, defenses: Vec<StreamWorkerDefense>) {
+    fn cache_defenses(
+        &self,
+        tab: [u8; 32],
+        seq: u64,
+        defenses: Vec<StreamWorkerDefense>,
+    ) -> Result<(), String> {
+        // The receipt is not sent until its opening material is durable. A crash between the
+        // commitment append and this call therefore cannot arm a client with an unanswerable receipt.
+        if let Some(journal) = &self.defense_journal {
+            journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append((tab, seq), &defenses)?;
+        }
         self.packed_defense_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((tab, seq), defenses);
+            .insert((tab, seq), defenses)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1601,7 +1840,10 @@ impl WorkerState {
         let slot = self
             .matrix(matrix_idx)
             .map_err(|e| ("400 Bad Request", e))?;
-        let fee = req_fee.max(self.fee_per_prompt);
+        let minimum_fee = self
+            .fee_per_prompt
+            .saturating_mul(u64::from(m_rows.max(1)));
+        let fee = req_fee.max(minimum_fee);
         let Some(ref srv) = slot.stream else {
             return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
         };
@@ -1642,7 +1884,8 @@ impl WorkerState {
             &self.receipt_pq,
         )
         .map_err(|e| ("400 Bad Request", e))?;
-        self.cache_defenses(tab, seq, vec![defense]);
+        self.cache_defenses(tab, seq, vec![defense])
+            .map_err(|e| ("500 Internal Server Error", e))?;
         if let Some(charge) = charge {
             charge.keep();
         }
@@ -1763,6 +2006,15 @@ impl WorkerState {
         if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
             return Ok((existing, iw));
         }
+        let _build = slot.packed_build.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.packed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return Ok((existing, iw));
+        }
+        if !packed_geometry_allowed(&slot.packed.lock().unwrap_or_else(|e| e.into_inner()), key) {
+            return Err(format!(
+                "matrix {matrix_idx} already caches {MAX_PACKED_GEOMETRIES} packed geometries"
+            ));
+        }
         let (layer, _mask_pub) = PackedStreamServerLayer::setup(
             &self.stream_params,
             &STREAM_CRS,
@@ -1864,6 +2116,20 @@ impl WorkerState {
         bind: Option<&SessionBind>,
     ) -> Result<(), String> {
         let tab = self.claimed_session_tab(bind)?;
+        let max_rows = self
+            .matrix(matrix_idx)?
+            .stream
+            .as_ref()
+            .ok_or_else(|| "StreamReinsPIRe disabled for this matrix".to_string())?
+            .layer
+            .public
+            .max_rows;
+        if packed_rows == 0 || packed_rows > max_rows {
+            return Err(format!(
+                "packed_rows {packed_rows} exceeds max_rows {max_rows}"
+            ));
+        }
+        let byte_charge = self.staged_packed_session_bytes(packed_rows, &upload)?;
         let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload))
             .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
         if self.packed_sessions.lock().unwrap_or_else(|e| e.into_inner()).holds(&tab, &session_id, &ksk_root) {
@@ -1882,7 +2148,7 @@ impl WorkerState {
         self.packed_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(tab, session_id, ksk_root, Arc::clone(&staged));
+            .insert(tab, session_id, ksk_root, Arc::clone(&staged), byte_charge)?;
         self.trigger_wavefront_packed_prestage(
             &staged,
             matrix_idx.min(self.matrices.len().saturating_sub(1)),
@@ -1933,26 +2199,37 @@ impl WorkerState {
                 req.query.packed_rows, staged.packed_rows
             ));
         }
+        let minimum_fee = self
+            .fee_per_prompt
+            .saturating_mul(req.query.packed_rows.max(1) as u64);
+        if req.fee < minimum_fee {
+            return Err(format!(
+                "packed query fee {} below worker minimum {minimum_fee} for {} rows",
+                req.fee, req.query.packed_rows
+            ));
+        }
+        // Payment, sequence and in-flight admission precede every expensive packed geometry or
+        // mask operation. `TabCharge` refunds all subsequent early returns.
+        let charge = self
+            .charge_tab(&req.tab, req.seq, req.fee)
+            .map_err(|(_, msg)| msg)?;
         let expected_bc =
             self.resolve_packed_block_cols(matrix_idx, staged.packed_rows, staged.explicit_block_cols)?;
+        if req.query.block_cols != expected_bc {
+            return Err(format!(
+                "packed block_cols {} != staged geometry {expected_bc}; on-demand masks are disabled",
+                req.query.block_cols
+            ));
+        }
         let (psrv, iw) = self.get_or_build_packed_server(
             matrix_idx,
             req.query.packed_rows,
             req.query.block_cols,
         )?;
-        let pre = if req.query.block_cols == expected_bc {
-            let p = self
-                .wait_packed_prestaged(req.tab, &staged, matrix_idx)
-                .map_err(PrestageWaitError::into_message)?;
-            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
-            p
-        } else {
-            Arc::new(
-                psrv.layer
-                    .prestage_mask(&iw, &staged.upload)
-                    .map_err(|e| format!("packed on-demand prestage failed: {e:?}"))?,
-            )
-        };
+        let pre = self
+            .wait_packed_prestaged(req.tab, &staged, matrix_idx)
+            .map_err(PrestageWaitError::into_message)?;
+        self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
 
         let query_root = req
             .query
@@ -1960,13 +2237,6 @@ impl WorkerState {
             .ok_or_else(|| "non-canonical packed query residues".to_string())?;
         let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&staged.upload))
             .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
-
-        if req.fee < self.fee_per_prompt {
-            return Err(format!(
-                "packed query fee {} below worker minimum {}",
-                req.fee, self.fee_per_prompt
-            ));
-        }
 
         if let Some(ref auth) = req.qauth {
             if !auth.verify() {
@@ -1988,9 +2258,6 @@ impl WorkerState {
         } else {
             None
         };
-        let charge = self
-            .charge_tab(&req.tab, req.seq, req.fee)
-            .map_err(|(_, msg)| msg)?;
         let (mut resp, scan) = psrv
             .layer
             .apply_prestaged_scan(&iw, &req.query, &pre)
@@ -2057,7 +2324,8 @@ impl WorkerState {
             }
         };
 
-        let (per_row_y_roots, per_row_d58_open_sigs) = if req.court_id != [0u8; 32] {
+        let needs_defenses = req.court_id != [0u8; 32] || self.defense_journal.is_some();
+        let (per_row_y_roots, per_row_d58_open_sigs) = if needs_defenses {
             let court_addr = Address::new_from_array(req.court_id);
             let (y_roots, open_sigs, defenses) = produce_packed_row_d58_sigs_and_defenses(
                 &court_addr,
@@ -2073,8 +2341,12 @@ impl WorkerState {
                 &y_row_major,
                 &self.worker_sk,
             )?;
-            self.cache_defenses(req.tab, req.seq, defenses);
-            (y_roots, open_sigs)
+            self.cache_defenses(req.tab, req.seq, defenses)?;
+            if req.court_id == [0u8; 32] {
+                (Vec::new(), Vec::new())
+            } else {
+                (y_roots, open_sigs)
+            }
         } else {
             (Vec::new(), Vec::new())
         };
@@ -2138,6 +2410,12 @@ impl WorkerHttpServer {
             Some(edcfg) => crate::receipt_pq::ReceiptPqKey::from_ed448(&edcfg.signing_key),
             None => crate::receipt_pq::ReceiptPqKey::from_ed25519(&SigningKey::from_bytes(&seed)),
         };
+        let defense_journal_path = cfg
+            .ed448_signer
+            .as_ref()
+            .map(|edcfg| edcfg.journal_path.with_extension("defenses"));
+        // The signer's exclusive journal lock also protects its companion defense journal: open
+        // the companion only after that lock succeeds.
         let ed448_signer = match cfg.ed448_signer {
             Some(edcfg) => Some(Mutex::new(
                 WorkerEd448Signer::open_persistent(
@@ -2151,6 +2429,19 @@ impl WorkerHttpServer {
             )),
             None => None,
         };
+        let (defense_journal, recovered_defenses) = match defense_journal_path {
+            Some(path) => {
+                let (journal, records) = DefenseJournal::open(path).map_err(NodeError::Http)?;
+                (Some(Mutex::new(journal)), records)
+            }
+            None => (None, Vec::new()),
+        };
+        let mut packed_defense_cache = DefenseCache::new(cfg.defense_cache_capacity);
+        // Replay is in original append order (duplicates already collapsed to their latest value),
+        // so count and byte FIFO eviction retain the newest answers when recovery exceeds a budget.
+        for (key, defenses) in recovered_defenses {
+            packed_defense_cache.insert(key, defenses).map_err(NodeError::Http)?;
+        }
         let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
         let worker_sk = SigningKey::from_bytes(&seed);
         let stream_params = cfg
@@ -2194,11 +2485,18 @@ impl WorkerHttpServer {
                 int_weight,
                 w_mat_root,
                 packed: Mutex::new(BTreeMap::new()),
+                packed_build: Mutex::new(()),
             });
         }
         let mroot = manifest_root(sha256, &manifest_entries)
             .ok_or_else(|| NodeError::Serialization("invalid ModelManifest entries".into()))?;
 
+        let rpc_client = cfg
+            .rpc_url
+            .as_deref()
+            .map(RpcChainClient::new)
+            .transpose()
+            .map_err(|e| NodeError::Http(e.to_string()))?;
         let state = Arc::new(WorkerState {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
@@ -2211,6 +2509,8 @@ impl WorkerHttpServer {
             security: cfg.security,
             fee_per_prompt: cfg.fee_per_prompt,
             rpc_url: cfg.rpc_url,
+            rpc_client,
+            chain_slot_cache: Mutex::new(None),
             #[cfg(any(test, feature = "fault-injection"))]
             offline_pool_open: AtomicBool::new(false),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -2219,7 +2519,8 @@ impl WorkerHttpServer {
             packed_cheat: Mutex::new(PackedCheatMode::None),
             sessions: Mutex::new(SessionTable::new()),
             packed_sessions: Mutex::new(SessionTable::new()),
-            packed_defense_cache: Mutex::new(DefenseCache::new(cfg.defense_cache_capacity)),
+            packed_defense_cache: Mutex::new(packed_defense_cache),
+            defense_journal,
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestage_waiters: Mutex::new(BTreeSet::new()),
@@ -2238,8 +2539,8 @@ impl WorkerHttpServer {
         let handle = thread::spawn(move || {
             let pool_state = Arc::clone(&st);
             let pool: ConnPool<(TcpStream, Permit)> =
-                ConnPool::new(WORKER_POOL_THREADS, move |(stream, _permit)| {
-                    serve_worker_connection(&pool_state, stream);
+                ConnPool::new(WORKER_POOL_THREADS, move |(stream, permit)| {
+                    serve_worker_connection(&pool_state, stream, &permit);
                 });
             let slots = &crate::connections::HTTP_REQUESTS;
             while !stop_flag.load(Ordering::Relaxed) {
@@ -2253,7 +2554,11 @@ impl WorkerHttpServer {
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        eprintln!("[worker] accept failed: {e}; retrying");
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
                 }
             }
             pool.shutdown();
@@ -2492,29 +2797,81 @@ impl Drop for WorkerHttpServer {
     }
 }
 
-fn serve_worker_connection(state: &Arc<WorkerState>, mut stream: TcpStream) {
+/// A blocking reader whose syscall timeout is recomputed from one absolute per-frame deadline.
+/// Unlike a bare `SO_RCVTIMEO`, a peer dribbling one byte per syscall cannot extend the frame
+/// forever. `BufReader` may already hold later bytes; those do not perform I/O or reset the clock.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+    prefix: [u8; 8],
+    prefix_pos: usize,
+}
+
+impl DeadlineReader {
+    fn new(stream: TcpStream, timeout: Duration) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now() + timeout,
+            prefix: [0u8; 8],
+            prefix_pos: 8,
+        }
+    }
+
+    fn reset(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
+    }
+
+    fn unread_prefix(&mut self, prefix: [u8; 8]) {
+        self.prefix = prefix;
+        self.prefix_pos = 0;
+    }
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.prefix_pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.prefix_pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+            self.prefix_pos += n;
+            return Ok(n);
+        }
+        let remaining = self.deadline.checked_duration_since(Instant::now()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "frame read deadline expired")
+        })?;
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "frame read deadline expired",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
+fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: &Permit) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(240)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(240)));
+    let _ = stream.set_write_timeout(Some(FRAME_READ_TIMEOUT));
 
-    // Peek first 8 bytes: raw persistent DRGBIN01 binary stream vs HTTP/1.1 Keep-Alive.
+    // Read strictly the 8-byte discriminator under a five-second absolute deadline before wrapping
+    // in BufReader; for HTTP/1.1 connections those 8 bytes are replayed via `unread_prefix`.
+    let mut deadline_reader = DeadlineReader::new(stream, INITIAL_READ_TIMEOUT);
     let mut magic = [0u8; 8];
-    let n = match stream.peek(&mut magic) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    if n >= 8 && magic == DRGBIN_MAGIC {
-        let mut discard = [0u8; 8];
-        if stream.read_exact(&mut discard).is_err() {
-            return;
-        }
-        let Ok(writer_stream) = stream.try_clone() else {
+    if deadline_reader.read_exact(&mut magic).is_err() {
+        return;
+    }
+    if magic == DRGBIN_MAGIC {
+        let mut reader = BufReader::new(deadline_reader);
+        let Ok(mut writer) = reader.get_ref().stream.try_clone() else {
             return;
         };
-        let mut reader = BufReader::new(stream);
-        let mut writer = writer_stream;
-        while let Ok(Some(frame)) = DrgBinFrame::read_from(&mut reader) {
+        loop {
+            reader.get_mut().reset(FRAME_READ_TIMEOUT);
+            let Ok(Some(frame)) = DrgBinFrame::read_from(&mut reader) else {
+                break;
+            };
+            permit.touch();
             let resp = handle_worker_bin_frame(state, frame);
             if resp.write_to(&mut writer).is_err() {
                 break;
@@ -2523,12 +2880,18 @@ fn serve_worker_connection(state: &Arc<WorkerState>, mut stream: TcpStream) {
         return;
     }
 
-    // Persistent HTTP/1.1 Keep-Alive loop over one single BufReader.
-    let Ok(mut writer) = stream.try_clone() else {
+    deadline_reader.unread_prefix(magic);
+    let mut reader = BufReader::new(deadline_reader);
+    // Persistent HTTP/1.1 Keep-Alive loop over the buffered, deadline-bounded reader.
+    let Ok(mut writer) = reader.get_ref().stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(stream);
-    while let Ok(Some(req)) = read_http_request_keepalive(&mut reader) {
+    loop {
+        reader.get_mut().reset(FRAME_READ_TIMEOUT);
+        let Ok(Some(req)) = read_http_request_keepalive(&mut reader) else {
+            break;
+        };
+        permit.touch();
         let (status, ctype, resp_bytes) =
             handle_worker_http_req(state, &req.method, &req.path, &req.content_type, &req.body);
         if write_http_response(&mut writer, status, ctype, &resp_bytes, req.keep_alive).is_err() {
@@ -2711,19 +3074,30 @@ fn handle_tab_claim(
     state: &WorkerState,
     req: TabClaimRequest,
 ) -> Result<TabClaimResponse, (&'static str, String)> {
-    let Some(ref rpc_url) = state.rpc_url else {
-        return Err(("400 Bad Request", "worker has no Solana RPC configured".into()));
-    };
     let tab = hex_decode_fixed::<32>(&req.tab_hex).map_err(|e| ("400 Bad Request", e))?;
-    let (address, voucher) = state
+    let _rpc_permit = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS)
+        .ok_or(("429 Too Many Requests", "worker chain-RPC concurrency budget exhausted".into()))?;
+    let mut rpc = state
+        .rpc_client
+        .clone()
+        .ok_or(("400 Bad Request", "worker has no Solana RPC configured".into()))?;
+    let (address, claim_lock) = state
         .tab_verifiers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
         .next()
-        .map(|(_, a)| (a.address, absolute_voucher(&a.verifier, a.settled_tick)))
+        .map(|(_, a)| (a.address, Arc::clone(&a.claim_lock)))
         .ok_or_else(|| ("404 Not Found", "no tick verifier is registered for this escrow".into()))?;
-    let mut rpc = RpcChainClient::new(rpc_url).map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+    let _claim = claim_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let voucher = state
+        .tab_verifiers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range((tab, [0u8; 32])..=(tab, [0xFFu8; 32]))
+        .next()
+        .map(|(_, a)| absolute_voucher(&a.verifier, a.settled_tick))
+        .ok_or_else(|| ("404 Not Found", "escrow disappeared before its claim".into()))?;
     submit_tab_claim(
         &mut rpc,
         &state.program_id,
@@ -2748,6 +3122,9 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
     if !state.tab_registered(&tab) {
+        let Some(_rpc_permit) = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) else {
+            return ("429 Too Many Requests", err_json("worker chain-RPC concurrency budget exhausted"));
+        };
         if let Err((status, msg)) = state.register_tab_from_chain(&tab) {
             return (status, err_json(msg));
         }
@@ -3110,6 +3487,19 @@ fn confirm_pool_escrow(
 }
 
 fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
+    let _rpc_permit = if state.rpc_client.is_some() {
+        match ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) {
+            Some(permit) => Some(permit),
+            None => {
+                return (
+                    "429 Too Many Requests",
+                    err_json("worker chain-RPC concurrency budget exhausted"),
+                )
+            }
+        }
+    } else {
+        None
+    };
     let req: PoolOpenTabRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return ("400 Bad Request", err_json(e)),
@@ -3179,11 +3569,7 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         Err(e) => return e,
     };
     // An escrow is served only if this worker put it on chain itself.
-    let mut rpc = match state.rpc_url.as_deref().map(RpcChainClient::new) {
-        Some(Ok(rpc)) => Some(rpc),
-        Some(Err(e)) => return ("500 Internal Server Error", err_json(e)),
-        None => None,
-    };
+    let mut rpc = state.rpc_client.clone();
     if (rpc.is_none() || !req.submit_onchain) && !state.offline_pool_open() {
         return (
             "400 Bad Request",
@@ -3194,9 +3580,9 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     }
     // The slot is the chain's, never the opener's, whenever there is a chain to ask.
     let current_slot = match &rpc {
-        Some(rpc) => match rpc.get_slot() {
-            Ok(slot) => slot,
-            Err(e) => return ("502 Bad Gateway", err_json(e)),
+        Some(_) => match state.chain_slot() {
+            Some(slot) => slot,
+            None => return ("502 Bad Gateway", err_json("worker slot clock unavailable")),
         },
         None => req.current_slot,
     };
@@ -3672,7 +4058,7 @@ impl HttpWorkerClient {
             op: OP_QUERY_COMPACT,
             flags: FLAG_COMPACT_BSTAR_ONLY,
             matrix_idx,
-            payload: req.encode(),
+            payload: req.encode()?,
         };
         let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
         let decoded = QueryCompactBinResp::decode(&resp.payload)?;
@@ -3880,27 +4266,191 @@ mod tests {
     fn session_table_keeps_an_escrow_session_through_floods_and_name_collisions() {
         let mut table: SessionTable<u32> = SessionTable::new();
         let paid = [7u8; 32];
-        table.insert(paid, "s".into(), [1; 32], Arc::new(1));
+        table.insert(paid, "s".into(), [1; 32], Arc::new(1), 1).unwrap();
         // More unbilled sessions than the table holds: they displace each other, and a name
         // that sorts first does not choose the victim.
         for i in 0..=MAX_SESSIONS {
-            table.insert(UNBILLED_TAB, format!("{i:08}"), [2; 32], Arc::new(0));
+            table.insert(UNBILLED_TAB, format!("{i:08}"), [2; 32], Arc::new(0), 1).unwrap();
         }
         assert_eq!(table.slots.len(), MAX_SESSIONS);
         assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
         // Another escrow staging under the same name gets its own session.
         let other = [8u8; 32];
-        table.insert(other, "s".into(), [3; 32], Arc::new(2));
+        table.insert(other, "s".into(), [3; 32], Arc::new(2), 1).unwrap();
         assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
         assert!(table.holds(&paid, "s", &[1; 32]) && !table.holds(&paid, "s", &[3; 32]));
         // An escrow past its own cap sheds its own least recently used session.
         for i in 0..=MAX_SESSIONS_PER_TAB {
-            table.insert(other, format!("o{i}"), [4; 32], Arc::new(3));
+            table.insert(other, format!("o{i}"), [4; 32], Arc::new(3), 1).unwrap();
         }
         assert_eq!(table.of_tab(&other).count(), MAX_SESSIONS_PER_TAB);
         assert!(table.get(&other, "s").is_none());
         assert_eq!(table.get(&paid, "s").as_deref(), Some(&1));
         assert_eq!(table.slots.len(), table.order.len());
+    }
+
+    #[test]
+    fn session_table_enforces_per_tab_and_global_byte_budgets() {
+        let mut table: SessionTable<u32> = SessionTable::new();
+        assert!(table
+            .insert([1; 32], "too-big".into(), [0; 32], Arc::new(0), MAX_SESSION_BYTES_PER_TAB + 1)
+            .is_err());
+        for i in 0..17u8 {
+            let tab = [i + 1; 32];
+            table
+                .insert(tab, "a".into(), [1; 32], Arc::new(1), MAX_SESSION_BYTES_PER_TAB / 2)
+                .unwrap();
+            table
+                .insert(tab, "b".into(), [2; 32], Arc::new(2), MAX_SESSION_BYTES_PER_TAB / 2)
+                .unwrap();
+            assert!(table.bytes_of_tab(&tab) <= MAX_SESSION_BYTES_PER_TAB);
+            assert!(table.bytes <= MAX_SESSION_BYTES_TOTAL);
+        }
+        assert!(table.bytes <= MAX_SESSION_BYTES_TOTAL);
+        assert_eq!(table.bytes, table.slots.values().map(|slot| slot.bytes).sum::<usize>());
+    }
+
+    #[test]
+    fn conn_pool_handler_panic_does_not_kill_worker_thread() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+        let pool = ConnPool::new(1, move |value: u32| {
+            worker_calls.fetch_add(1, Ordering::Relaxed);
+            if value == 1 {
+                panic!("injected connection panic");
+            }
+        });
+        pool.submit(1);
+        pool.submit(2);
+        pool.shutdown();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn packed_geometry_cache_admits_only_four_distinct_builds() {
+        let mut geometries = BTreeMap::new();
+        for key in (0..MAX_PACKED_GEOMETRIES).map(|i| (i + 1, 1)) {
+            assert!(packed_geometry_allowed(&geometries, key));
+            geometries.insert(key, ());
+        }
+        assert!(packed_geometry_allowed(&geometries, (1, 1)));
+        assert!(!packed_geometry_allowed(&geometries, (99, 1)));
+    }
+
+    #[test]
+    fn frame_deadline_is_absolute_not_a_per_syscall_allowance() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = DeadlineReader::new(stream, Duration::from_millis(20));
+        client.write_all(b"x").unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// R1-F1 and R1-F3 on the HTTP direct path. The worker's record is range-checked, and a client
+    /// that holds the weight accepts only the record it derives itself.
+    #[test]
+    fn stream_params_wire_is_range_checked_and_bound_to_the_local_weight() {
+        use crate::inference::{bonsai_column, stream_mask_digest};
+        use dark_pouw::stream_reinspire::Q_STREAM;
+
+        let worker = Ptq1MatrixWorker::new(1, 128)
+            .unwrap()
+            .with_weight_tiles(bonsai_column::packed_weights())
+            .unwrap();
+        let params = StreamParams::insecure_test(16);
+        let srv = StreamReinsPireServer::setup(&params, &STREAM_CRS, 0, &worker, 1).unwrap();
+        let wire = StreamParamsWire::from_server(SecurityTier::Everyday80, &srv);
+        let iw = worker.to_int_weight("stream-layer").unwrap();
+        let (lp, mask) = wire
+            .to_layer_and_mask_from_weight(true, &STREAM_CRS, 0, &iw)
+            .unwrap();
+        assert_eq!(lp, srv.layer.public);
+        assert!(mask == srv.mask_public);
+        assert!(wire.to_layer_and_mask_from_weight(true, &[0x55; 32], 0, &iw).is_err());
+        assert!(wire.to_layer_and_mask_from_weight(true, &STREAM_CRS, 1, &iw).is_err());
+        let digest_of = |m: &StreamMaskPublic| {
+            hex_encode(&stream_mask_digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest, m))
+        };
+
+        // Mask poisoning: `A_1 + Delta * G` on block 0, with the digest recomputed over it.
+        let delta = lp.delta();
+        let mut poisoned_mask = mask.clone();
+        for (i, v) in poisoned_mask.a1[0].iter_mut().enumerate() {
+            *v = ((*v as u128 + delta as u128 * (i as u128 + 1)) % Q_STREAM as u128) as u64;
+        }
+        let mut poisoned = wire.clone();
+        poisoned.a1_b64[0] = encode_u64_slice(&poisoned_mask.a1[0]);
+        poisoned.mask_digest_hex = digest_of(&poisoned_mask);
+        let (plp, pmask) = poisoned
+            .to_layer_and_mask(true)
+            .expect("the poisoned record is self-consistent");
+        assert!(pmask == poisoned_mask);
+
+        // What the poisoned record does to a client that trusts it: every check passes on the
+        // honest `b*`, and the decrypted output is not `x W`.
+        let x = vec![1i8; lp.k];
+        let decrypt_under = |lp: &StreamLayerParams, mask: &StreamMaskPublic| {
+            let sketch = DirectStreamSketch::build(lp, &iw, &SeedSource::OsEntropy).unwrap();
+            let client = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+            let (_, query, pending) = client.encrypt(lp, &x).unwrap();
+            let pre = srv.prestage(client.upload()).unwrap();
+            let (resp, _scan) = srv.respond(&query, &pre).unwrap();
+            client.verify_and_decrypt(pending, lp, &resp, mask, &sketch).unwrap()
+        };
+        let honest_out = decrypt_under(&lp, &mask);
+        let forged_out = decrypt_under(&plp, &pmask);
+        assert_ne!(forged_out, honest_out, "the worker moved the plaintext by G * s");
+        // The client that derives the record from its weight never gets that far.
+        let refused = poisoned
+            .to_layer_and_mask_from_weight(true, &STREAM_CRS, 0, &iw)
+            .err()
+            .expect("poisoned mask must be refused");
+        assert!(refused.to_string().contains("differs"), "{refused}");
+
+        // Range and shape checks of the wire record itself.
+        for bits in [0u32, 3, 55, 58, 64, 4096] {
+            let mut bad = wire.clone();
+            bad.delta_bits = bits;
+            assert!(bad.to_layer_and_mask(true).is_err(), "delta_bits {bits}");
+        }
+        for ring_n in [0usize, 3, 17, 8192] {
+            let mut bad = wire.clone();
+            bad.ring_n = ring_n;
+            assert!(bad.to_layer_and_mask(true).is_err(), "ring_n {ring_n}");
+        }
+        let mut bad = wire.clone();
+        bad.ell += 1;
+        assert!(bad.to_layer_and_mask(true).is_err());
+        // A residue `>= q`, digest recomputed over it.
+        let mut wide = mask.clone();
+        wide.a2[0][1] += Q_STREAM;
+        let mut bad = wire.clone();
+        bad.a2_b64[0] = encode_u64_slice(&wide.a2[0]);
+        bad.mask_digest_hex = digest_of(&wide);
+        assert!(bad.to_layer_and_mask(true).is_err());
+        // The same residue stream regrouped: `A_1` blocks of twice the ring length, empty `A_2`.
+        let regrouped = StreamMaskPublic {
+            a1: mask
+                .a1
+                .iter()
+                .zip(&mask.a2)
+                .map(|(p, q)| p.iter().chain(q).copied().collect())
+                .collect(),
+            a2: vec![Vec::new(); mask.a2.len()],
+        };
+        assert_eq!(digest_of(&regrouped), wire.mask_digest_hex);
+        let mut bad = wire.clone();
+        bad.a1_b64 = regrouped.a1.iter().map(|p| encode_u64_slice(p)).collect();
+        bad.a2_b64 = regrouped.a2.iter().map(|p| encode_u64_slice(p)).collect();
+        assert!(bad.to_layer_and_mask(true).is_err());
+        // A changed mask under the honest digest.
+        let mut bad = wire.clone();
+        bad.a1_b64[0] = encode_u64_slice(&poisoned_mask.a1[0]);
+        assert!(bad.to_layer_and_mask(true).is_err());
     }
     use crate::channel::{PqTabPayer, StreamAnswer};
     use crate::inference::StreamReinsPireClient;
@@ -5104,11 +5654,33 @@ mod tests {
     fn defense_ring_retains_4096_and_evicts_only_the_oldest_on_overflow() {
         let mut cache = DefenseCache::new(DEFAULT_DEFENSE_CACHE_CAPACITY);
         for seq in 0..=DEFAULT_DEFENSE_CACHE_CAPACITY as u64 {
-            cache.insert(([7; 32], seq), Vec::new());
+            cache.insert(([7; 32], seq), Vec::new()).unwrap();
         }
         assert_eq!(cache.entries.len(), DEFAULT_DEFENSE_CACHE_CAPACITY);
         assert!(cache.get(&([7; 32], 0)).is_none());
         assert!(cache.get(&([7; 32], 1)).is_some());
         assert!(cache.get(&([7; 32], DEFAULT_DEFENSE_CACHE_CAPACITY as u64)).is_some());
+    }
+
+    #[test]
+    fn defense_cache_evicts_by_resident_bytes_not_only_entry_count() {
+        let defense = |v| StreamWorkerDefense {
+            m_rows: 1,
+            dim_k: 1,
+            dim_n: 1,
+            query_b: vec![1],
+            ksk_rows: vec![vec![2]],
+            y_row_major: vec![v],
+            y_tree: build_y58_tree(&[v]).unwrap(),
+        };
+        let one_bytes = DefenseCache::defenses_bytes(&[defense(1)]).unwrap();
+        let mut cache = DefenseCache::new(DEFAULT_DEFENSE_CACHE_CAPACITY);
+        cache.max_bytes = one_bytes;
+        cache.insert(([7; 32], 1), vec![defense(1)]).unwrap();
+        cache.insert(([7; 32], 2), vec![defense(2)]).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get(&([7; 32], 1)).is_none());
+        assert!(cache.get(&([7; 32], 2)).is_some());
+        assert!(cache.bytes <= one_bytes);
     }
 }

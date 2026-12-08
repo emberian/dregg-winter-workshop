@@ -692,6 +692,9 @@ pub struct WorkerEd448Signer {
     evict_order: BTreeSet<(u64, [u8; 32])>,
     retired_through: BTreeMap<[u8; 32], u64>,
     journal: Option<File>,
+    /// Sticky failure after a torn append: no further signature may escape until reopening the
+    /// durable prefix, even if the in-memory record cache still contains an earlier signature.
+    journal_broken: bool,
 }
 
 impl WorkerEd448Signer {
@@ -723,6 +726,7 @@ impl WorkerEd448Signer {
             evict_order: BTreeSet::new(),
             retired_through: BTreeMap::new(),
             journal: None,
+            journal_broken: false,
         })
     }
 
@@ -813,6 +817,7 @@ impl WorkerEd448Signer {
             evict_order: BTreeSet::new(),
             retired_through: BTreeMap::new(),
             journal: None,
+            journal_broken: false,
         };
 
         if file_len == 0 {
@@ -824,18 +829,34 @@ impl WorkerEd448Signer {
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
             fsync_parent_dir(path)?;
         } else {
-            if file_len < JOURNAL_HEADER_LEN
-                || (file_len - JOURNAL_HEADER_LEN) % JOURNAL_RECORD_LEN != 0
-            {
-                return Err(WorkerSignerError::CorruptJournal);
-            }
             let mut raw = Vec::with_capacity(file_len);
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
             file.read_to_end(&mut raw)
                 .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
-            if raw[..JOURNAL_HEADER_LEN] != expected_hdr {
+            if raw.len() < JOURNAL_HEADER_LEN || raw[..JOURNAL_HEADER_LEN] != expected_hdr {
                 return Err(WorkerSignerError::CorruptJournal);
+            }
+
+            // A crash may leave a partial record, or a complete record whose tag was never fully
+            // persisted. Only the final record may be discarded; corruption anywhere earlier is
+            // still fatal because those commitments may already have reached a client.
+            let complete_len = JOURNAL_HEADER_LEN
+                + (raw.len() - JOURNAL_HEADER_LEN) / JOURNAL_RECORD_LEN * JOURNAL_RECORD_LEN;
+            let mut valid_len = complete_len;
+            if complete_len > JOURNAL_HEADER_LEN {
+                let last = &raw[complete_len - JOURNAL_RECORD_LEN..complete_len];
+                let payload: &[u8; JOURNAL_RECORD_PAYLOAD_LEN] =
+                    last[..JOURNAL_RECORD_PAYLOAD_LEN].try_into().unwrap();
+                if last[JOURNAL_RECORD_PAYLOAD_LEN..] != journal_record_tag(payload) {
+                    valid_len -= JOURNAL_RECORD_LEN;
+                }
+            }
+            if valid_len != raw.len() {
+                file.set_len(valid_len as u64)
+                    .and_then(|()| file.sync_data())
+                    .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+                raw.truncate(valid_len);
             }
             let raw_record_count = (raw.len() - JOURNAL_HEADER_LEN) / JOURNAL_RECORD_LEN;
             let mut needs_compact = false;
@@ -1109,14 +1130,37 @@ impl WorkerEd448Signer {
         seq: u64,
         rec: &SignedCommitmentRecord,
     ) -> Result<(), WorkerSignerError> {
+        if self.journal_broken {
+            return Err(WorkerSignerError::Io(
+                "commitment journal is broken after a failed append; reopen it before signing".into(),
+            ));
+        }
         let Some(file) = self.journal.as_mut() else {
             return Ok(());
         };
+        let len_before = match file.metadata().and_then(|m| {
+            let len = m.len();
+            file.seek(SeekFrom::Start(len)).map(|_| len)
+        }) {
+            Ok(len) => len,
+            Err(e) => {
+                self.journal_broken = true;
+                return Err(WorkerSignerError::Io(e.to_string()));
+            }
+        };
         let frame = encode_commitment_frame(&channel, seq, rec);
-        file.write_all(&frame)
-            .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
-        file.sync_data()
-            .map_err(|e| WorkerSignerError::Io(e.to_string()))?;
+        if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
+            let rollback = file
+                .set_len(len_before)
+                .and_then(|()| file.sync_data())
+                .err()
+                .map(|rollback| format!("; rollback failed: {rollback}"))
+                .unwrap_or_default();
+            self.journal_broken = true;
+            return Err(WorkerSignerError::Io(format!(
+                "journal append failed: {e}; restored length {len_before}{rollback}"
+            )));
+        }
         Ok(())
     }
 
@@ -1135,6 +1179,11 @@ impl WorkerEd448Signer {
     ) -> Result<Ed448Signature, WorkerSignerError> {
         if receipt.worker != self.vk {
             return Err(WorkerSignerError::WorkerKeyMismatch);
+        }
+        if self.journal_broken {
+            return Err(WorkerSignerError::Io(
+                "commitment journal is broken after a failed append; reopen it before signing".into(),
+            ));
         }
         let payload_digest = receipt.digest();
         let key = (receipt.channel, receipt.seq);
@@ -1679,5 +1728,54 @@ mod tests {
         let reloaded =
             WorkerEd448Signer::open_persistent(worker, epoch, pq_root, &journal_path, 16).unwrap();
         assert_eq!(reloaded.len(), 3);
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_without_hiding_middle_corruption() {
+        let (_, worker, _, base_rc) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker_torn_tail.log");
+        let mk_rc = |seq: u64| {
+            let mut r = base_rc;
+            r.seq = seq;
+            r.sign(&worker)
+        };
+        {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), 4, [0x77; 32], &path, 16)
+                    .unwrap();
+            signer.sign_commitment(&mk_rc(1)).unwrap();
+            signer.sign_commitment(&mk_rc(2)).unwrap();
+        }
+        let valid = std::fs::read(&path).unwrap();
+        std::fs::write(&path, [&valid[..], &[0xA5; 19][..]].concat()).unwrap();
+        {
+            let recovered =
+                WorkerEd448Signer::open_persistent(worker.clone(), 4, [0x77; 32], &path, 16)
+                    .unwrap();
+            assert_eq!(recovered.len(), 2);
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), valid.len() as u64);
+
+        // A bad final tag is the other shape of a torn tail; the valid prefix remains usable.
+        let mut bad_tail = valid.clone();
+        let last = bad_tail.len() - 1;
+        bad_tail[last] ^= 1;
+        std::fs::write(&path, &bad_tail).unwrap();
+        {
+            let recovered =
+                WorkerEd448Signer::open_persistent(worker.clone(), 4, [0x77; 32], &path, 16)
+                    .unwrap();
+            assert_eq!(recovered.len(), 1);
+        }
+
+        // Corruption before the tail is not a crash-truncation candidate and must stay fatal.
+        let mut bad_middle = valid;
+        bad_middle[JOURNAL_HEADER_LEN + JOURNAL_RECORD_PAYLOAD_LEN] ^= 1;
+        std::fs::write(&path, &bad_middle).unwrap();
+        assert!(matches!(
+            WorkerEd448Signer::open_persistent(worker, 4, [0x77; 32], &path, 16),
+            Err(WorkerSignerError::CorruptJournal)
+        ));
     }
 }

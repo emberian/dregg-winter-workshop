@@ -382,8 +382,10 @@ impl StageKskBin {
             }
         }
         let packed = pack_bits(&flat, STREAM_Q_BITS);
+        let sid_len = u16::try_from(sid.len())
+            .map_err(|_| NodeError::Serialization("session_id too long".into()))?;
         let mut out = Vec::with_capacity(2 + sid.len() + 2 + 1 + 4 + packed.len());
-        out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sid_len.to_le_bytes());
         out.extend_from_slice(sid);
         out.extend_from_slice(&rows.to_le_bytes());
         out.push(ell);
@@ -443,19 +445,23 @@ pub struct QueryBinReq {
 }
 
 impl QueryBinReq {
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, NodeError> {
         let sid = self.session_id.as_deref().unwrap_or("").as_bytes();
+        let sid_len = u16::try_from(sid.len())
+            .map_err(|_| NodeError::Serialization("query session_id too long".into()))?;
+        let query_len = u32::try_from(self.query.len())
+            .map_err(|_| NodeError::Serialization("query payload too long".into()))?;
         let mut out = Vec::with_capacity(32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len());
         out.extend_from_slice(&self.tab);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.fee.to_le_bytes());
         out.extend_from_slice(&self.min_slot.to_le_bytes());
         out.extend_from_slice(&self.m_rows.to_le_bytes());
-        out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sid_len.to_le_bytes());
         out.extend_from_slice(sid);
-        out.extend_from_slice(&(self.query.len() as u32).to_le_bytes());
+        out.extend_from_slice(&query_len.to_le_bytes());
         out.extend_from_slice(&self.query);
-        out
+        Ok(out)
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
@@ -1046,6 +1052,23 @@ mod packed_and_tab_codec_tests {
     }
 
     #[test]
+    fn oversized_session_ids_are_rejected_instead_of_truncated() {
+        let long = "s".repeat(usize::from(u16::MAX) + 1);
+        let upload = KskUpload { b: vec![vec![0; 4]] };
+        assert!(StageKskBin::encode(&long, &[upload]).is_err());
+        let req = QueryBinReq {
+            tab: [0; 32],
+            seq: 1,
+            fee: 1,
+            min_slot: 0,
+            m_rows: 1,
+            session_id: Some(long),
+            query: Vec::new(),
+        };
+        assert!(req.encode().is_err());
+    }
+
+    #[test]
     fn tab_billed_query_and_signed_receipt_response_roundtrip() {
         let req = QueryBinReq {
             tab: [0xA7; 32],
@@ -1056,7 +1079,7 @@ mod packed_and_tab_codec_tests {
             session_id: Some("sess-1".into()),
             query: vec![1, 2, 3, 4, 5],
         };
-        let enc = req.encode();
+        let enc = req.encode().unwrap();
         assert_eq!(QueryBinReq::decode(&enc).unwrap(), req);
         assert!(QueryBinReq::decode(&enc[..enc.len() - 1]).is_err());
         let mut trailing = enc.clone();
