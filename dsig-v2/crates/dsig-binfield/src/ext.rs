@@ -1892,7 +1892,8 @@ mod arm_simd {
     }
 
     /// Vectorized `GF(2^64)` reduction of two 128-bit coefficients in ARM64 SIMD registers (zero GP moves).
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
     unsafe fn reduce_pair_arm(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
         let l = vuzp1q_u64(a, b);
         let h = vuzp2q_u64(a, b);
@@ -1905,8 +1906,8 @@ mod arm_simd {
         veorq_u64(veorq_u64(lg, g13), vshlq_n_u64::<4>(g))
     }
 
-    #[inline(always)]
-    #[target_feature(enable = "aes")]
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
     unsafe fn mul_unreduced_arm(a: &BinExt, b: &BinExt) -> [uint64x2_t; 5] {
         let (a0, a1, a2, a3, a4) = (a.0[0].0, a.0[1].0, a.0[2].0, a.0[3].0, a.0[4].0);
         let (b0, b1, b2, b3, b4) = (b.0[0].0, b.0[1].0, b.0[2].0, b.0[3].0, b.0[4].0);
@@ -1963,17 +1964,21 @@ mod arm_simd {
         type Acc = [uint64x2_t; 5];
         #[inline(always)]
         unsafe fn zero() -> Self::Acc {
-            [vdupq_n_u64(0); 5]
+            // SAFETY: every `Pmull` entry point has enabled NEON and PMULL.
+            [unsafe { vdupq_n_u64(0) }; 5]
         }
         #[inline(always)]
         unsafe fn add(x: Self::Acc, y: Self::Acc) -> Self::Acc {
-            [
-                veorq_u64(x[0], y[0]),
-                veorq_u64(x[1], y[1]),
-                veorq_u64(x[2], y[2]),
-                veorq_u64(x[3], y[3]),
-                veorq_u64(x[4], y[4]),
-            ]
+            // SAFETY: every `Pmull` entry point has enabled NEON and PMULL.
+            unsafe {
+                [
+                    veorq_u64(x[0], y[0]),
+                    veorq_u64(x[1], y[1]),
+                    veorq_u64(x[2], y[2]),
+                    veorq_u64(x[3], y[3]),
+                    veorq_u64(x[4], y[4]),
+                ]
+            }
         }
         #[inline(always)]
         unsafe fn mul(a: &BinExt, b: &BinExt) -> Self::Acc {
@@ -1996,7 +2001,8 @@ mod arm_simd {
             let s2 = unsafe { u128_to_v(vmull_p64(a.0[2].0, a.0[2].0)) };
             let s3 = unsafe { u128_to_v(vmull_p64(a.0[3].0, a.0[3].0)) };
             let s4 = unsafe { u128_to_v(vmull_p64(a.0[4].0, a.0[4].0)) };
-            [veorq_u64(s0, s4), s3, veorq_u64(s1, s4), veorq_u64(s3, s4), s2]
+            // SAFETY: every `Pmull` entry point has enabled NEON and PMULL.
+            unsafe { [veorq_u64(s0, s4), s3, veorq_u64(s1, s4), veorq_u64(s3, s4), s2] }
         }
         #[inline(always)]
         unsafe fn reduce(x: Self::Acc) -> BinExt {
