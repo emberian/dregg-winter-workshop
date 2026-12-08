@@ -1,24 +1,65 @@
-// Native STREAM_Q slot-domain row NTT + in-LDS permutation into Horner plane order p = 0..N-1.
-// One workgroup per slot r < N (only N NTTs per block instead of 6N aux-prime NTTs!).
-// After a subsequent 1-limb transpose with minus-chain column reversal (SK_TRANSPOSE dir=2), O[bi] directly holds
-// slot-domain W+_hat[0..N/2) and W-_hat[0..N/2) for SK_CHAIN_PACK with zero SK_OUT pass.
+// Fused native STREAM_Q slot-domain rotation + row NTT + in-LDS Horner plane permutation + K-tiled direct O write.
+// Eliminates BOTH standalone SK_TRANSPOSE passes and SK_SLOT_COL (OP_FROM_F) on every warm pack:
+//   - use_f == 1: reads slot-major F_T[r * ncols + col] unit-stride, folds slot-domain row rotation
+//                 psi_Q^{-((2r+1)*shift)} directly into the NTT pre-twist exponent (zero extra multiplies),
+//                 and runs all nb blocks in one batched dispatch (with 2D r-tile x nb L2 reuse of F_T).
+//   - use_f == 0: reads transposed S[r * N + i] (verify-twice / direct fallback).
+//   - Output: writes directly into K-tiled O[(2 * out_bi + ch) * m * N + o_tile_off(k, s)] with minus-chain
+//             column reversal s = N - 1 - r fused in and hk/j shared across + and - chains.
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "stream_common.glsl"
 
 layout(local_size_x = 256) in;
-layout(set = 0, binding = 1) buffer SB { uint64_t S[]; };
+layout(set = 0, binding = 1) readonly buffer SB { uint64_t S[]; };
+layout(set = 0, binding = 2) readonly buffer FB { uint64_t F[]; };
+layout(set = 0, binding = 3) writeonly buffer OB { uint64_t O[]; };
 layout(push_constant) uniform Push {
-    uint a;
-    uint b;
-    uint c;
-    uint d;
+    uint jb0;     // first output block index
+    uint ncols;   // weight columns (row stride of slot-major F_T)
+    uint cfg;     // bit 0: use_f, bit 1: 2D tiled grid (gx = nb * 16, gy = N / 16), bits 2..15: bc (0 => N), bits 16..31: pr (0 => 1)
+    uint blk_cfg; // bits 0..15: nb, bits 16..31: dst_bi0
 } pc;
+
+uint64_t load_twisted_general(uint i, uint r, uint flat0, uint ncols, uint total, uint bc, uint pr) {
+    uint flat_idx = flat0 + i;
+    if (flat_idx >= total) {
+        return 0ul;
+    }
+    uint row_slot = (pr == 1u) ? 0u : (flat_idx / ncols);
+    uint col = (pr == 1u) ? flat_idx : (flat_idx - row_slot * ncols);
+    uint shift = row_slot * bc;
+    uint e = (i - (2u * r + 1u) * shift) & (2u * N - 1u);
+    return mul_tw_q(F[r * ncols + col], TWQ_POW + 2u * e);
+}
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint r = gl_WorkGroupID.x;
-    uint row = r * N;
+    bool use_f = (pc.cfg & 1u) != 0u;
+    bool tiled_grid = (pc.cfg & 2u) != 0u;
+    uint dst_bi0 = pc.blk_cfg >> 16;
+
+    uint r, bi;
+    if (tiled_grid) {
+        // 2D tiled grid: gx = nb * 16, gy = N / 16.
+        // 16 consecutive slots r of the same block run simultaneously (coalescing O writes in L2)
+        // while all nb blocks of that 16-slot stripe run back-to-back (reusing F_T across row_slots in L2).
+        uint r_in = gl_WorkGroupID.x & 15u;
+        bi = gl_WorkGroupID.x >> 4;
+        r = gl_WorkGroupID.y * 16u + r_in;
+    } else {
+        r = gl_WorkGroupID.x;
+        bi = gl_WorkGroupID.y;
+    }
+    uint out_bi = dst_bi0 + bi;
+
+    uint jb = pc.jb0 + bi;
+    uint ncols = pc.ncols;
+    uint raw_bc = (pc.cfg >> 2) & 0x3FFFu;
+    uint raw_pr = pc.cfg >> 16;
+    uint bc = raw_bc == 0u ? N : raw_bc;
+    uint pr = raw_pr == 0u ? 1u : raw_pr;
+
 #if LOGN == 11
     uint oj = twq_w2_off(N >> 2u, false);
     uint o81 = twq_w2_off(N >> 3u, false);
@@ -27,14 +68,44 @@ void main() {
     uint64_t w81 = tab[o81], w81s = tab[o81 + 1u];
     uint64_t w83 = tab[o83], w83s = tab[o83 + 1u];
 
-    uint64_t a0 = mul_tw_q(S[row + t],           TWQ_POW + 2u * t);
-    uint64_t a1 = mul_tw_q(S[row + t + 4u * WG], TWQ_POW + 2u * (t + 4u * WG));
-    uint64_t a2 = mul_tw_q(S[row + t + 2u * WG], TWQ_POW + 2u * (t + 2u * WG));
-    uint64_t a3 = mul_tw_q(S[row + t + 6u * WG], TWQ_POW + 2u * (t + 6u * WG));
-    uint64_t a4 = mul_tw_q(S[row + t + 1u * WG], TWQ_POW + 2u * (t + 1u * WG));
-    uint64_t a5 = mul_tw_q(S[row + t + 5u * WG], TWQ_POW + 2u * (t + 5u * WG));
-    uint64_t a6 = mul_tw_q(S[row + t + 3u * WG], TWQ_POW + 2u * (t + 3u * WG));
-    uint64_t a7 = mul_tw_q(S[row + t + 7u * WG], TWQ_POW + 2u * (t + 7u * WG));
+    uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+    if (use_f) {
+        uint flat0 = jb * N;
+        uint total = pr * ncols;
+        uint row0 = (pr == 1u) ? 0u : (flat0 / ncols);
+        uint col0 = (pr == 1u) ? flat0 : (flat0 - row0 * ncols);
+        if ((flat0 + N <= total) && (col0 + N <= ncols)) {
+            uint fbase = r * ncols + col0;
+            uint erot = (0u - (2u * r + 1u) * (row0 * bc)) & (2u * N - 1u);
+            a0 = mul_tw_q(F[fbase + t],           TWQ_POW + 2u * ((t           + erot) & (2u * N - 1u)));
+            a1 = mul_tw_q(F[fbase + t + 4u * WG], TWQ_POW + 2u * ((t + 4u * WG + erot) & (2u * N - 1u)));
+            a2 = mul_tw_q(F[fbase + t + 2u * WG], TWQ_POW + 2u * ((t + 2u * WG + erot) & (2u * N - 1u)));
+            a3 = mul_tw_q(F[fbase + t + 6u * WG], TWQ_POW + 2u * ((t + 6u * WG + erot) & (2u * N - 1u)));
+            a4 = mul_tw_q(F[fbase + t + 1u * WG], TWQ_POW + 2u * ((t + 1u * WG + erot) & (2u * N - 1u)));
+            a5 = mul_tw_q(F[fbase + t + 5u * WG], TWQ_POW + 2u * ((t + 5u * WG + erot) & (2u * N - 1u)));
+            a6 = mul_tw_q(F[fbase + t + 3u * WG], TWQ_POW + 2u * ((t + 3u * WG + erot) & (2u * N - 1u)));
+            a7 = mul_tw_q(F[fbase + t + 7u * WG], TWQ_POW + 2u * ((t + 7u * WG + erot) & (2u * N - 1u)));
+        } else {
+            a0 = load_twisted_general(t,           r, flat0, ncols, total, bc, pr);
+            a1 = load_twisted_general(t + 4u * WG, r, flat0, ncols, total, bc, pr);
+            a2 = load_twisted_general(t + 2u * WG, r, flat0, ncols, total, bc, pr);
+            a3 = load_twisted_general(t + 6u * WG, r, flat0, ncols, total, bc, pr);
+            a4 = load_twisted_general(t + 1u * WG, r, flat0, ncols, total, bc, pr);
+            a5 = load_twisted_general(t + 5u * WG, r, flat0, ncols, total, bc, pr);
+            a6 = load_twisted_general(t + 3u * WG, r, flat0, ncols, total, bc, pr);
+            a7 = load_twisted_general(t + 7u * WG, r, flat0, ncols, total, bc, pr);
+        }
+    } else {
+        uint row = r * N;
+        a0 = mul_tw_q(S[row + t],           TWQ_POW + 2u * t);
+        a1 = mul_tw_q(S[row + t + 4u * WG], TWQ_POW + 2u * (t + 4u * WG));
+        a2 = mul_tw_q(S[row + t + 2u * WG], TWQ_POW + 2u * (t + 2u * WG));
+        a3 = mul_tw_q(S[row + t + 6u * WG], TWQ_POW + 2u * (t + 6u * WG));
+        a4 = mul_tw_q(S[row + t + 1u * WG], TWQ_POW + 2u * (t + 1u * WG));
+        a5 = mul_tw_q(S[row + t + 5u * WG], TWQ_POW + 2u * (t + 5u * WG));
+        a6 = mul_tw_q(S[row + t + 3u * WG], TWQ_POW + 2u * (t + 3u * WG));
+        a7 = mul_tw_q(S[row + t + 7u * WG], TWQ_POW + 2u * (t + 7u * WG));
+    }
     radix8_s0_q_lazy(a0, a1, a2, a3, a4, a5, a6, a7, wj, wjs, w81, w81s, w83, w83s);
 
     uint base0 = (bitfieldReverse(t) >> 24u) << 3u;
@@ -50,28 +121,57 @@ void main() {
     memoryBarrierShared(); barrier();
     stage_radix4_q_lazy_swiz(9u, false, t, true, true);
     memoryBarrierShared(); barrier();
-
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint p = t + WG * q;
-        bool minus = p >= (N >> 1);
-        uint k = minus ? (p - (N >> 1)) : p;
-        uint hk = uint(tab[TW_HK + k]);
-        uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
-        S[row + p] = sh[minus ? (N - 1u - j) : j];
-    }
 #else
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint i = t + WG * q;
-        sh[rev(i)] = mul_tw_q(S[row + i], TWQ_POW + 2u * i);
+    if (use_f) {
+        uint flat0 = jb * N;
+        uint total = pr * ncols;
+        uint row0 = (pr == 1u) ? 0u : (flat0 / ncols);
+        uint col0 = (pr == 1u) ? flat0 : (flat0 - row0 * ncols);
+        if ((flat0 + N <= total) && (col0 + N <= ncols)) {
+            uint fbase = r * ncols + col0;
+            uint erot = (0u - (2u * r + 1u) * (row0 * bc)) & (2u * N - 1u);
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint i = t + WG * q;
+                sh[rev(i)] = mul_tw_q(F[fbase + i], TWQ_POW + 2u * ((i + erot) & (2u * N - 1u)));
+            }
+        } else {
+            [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+                uint i = t + WG * q;
+                sh[rev(i)] = load_twisted_general(i, r, flat0, ncols, total, bc, pr);
+            }
+        }
+    } else {
+        uint row = r * N;
+        [[unroll]] for (uint q = 0u; q < EPC; ++q) {
+            uint i = t + WG * q;
+            sh[rev(i)] = mul_tw_q(S[row + i], TWQ_POW + 2u * i);
+        }
     }
     cyc_q(false, t);
-    [[unroll]] for (uint q = 0u; q < EPC; ++q) {
-        uint p = t + WG * q;
-        bool minus = p >= (N >> 1);
-        uint k = minus ? (p - (N >> 1)) : p;
+#endif
+
+    uint m = N >> 1;
+    uint base_p = (2u * out_bi) * m * N;
+    uint base_m = base_p + m * N;
+    uint r_rev = N - 1u - r;
+#if N >= 512
+    [[unroll]] for (uint q = 0u; q < (EPC >> 1); ++q) {
+        uint k = t + WG * q;
         uint hk = uint(tab[TW_HK + k]);
         uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
-        S[row + p] = sh[minus ? (N - 1u - j) : j];
+        uint k_hi = (k >> O_TK_BITS) * N;
+        uint k_lo = k & O_TK_MASK;
+        O[base_p + (((k_hi + r)     << O_TK_BITS) | k_lo)] = sh[j];
+        O[base_m + (((k_hi + r_rev) << O_TK_BITS) | k_lo)] = sh[N - 1u - j];
+    }
+#else
+    {
+        bool minus = t >= m;
+        uint k = minus ? (t - m) : t;
+        uint hk = uint(tab[TW_HK + k]);
+        uint j = (((2u * r + 1u) * hk) & (2u * N - 1u)) >> 1;
+        uint s_out = minus ? r_rev : r;
+        O[(minus ? base_m : base_p) + o_tile_off(k, s_out)] = sh[minus ? (N - 1u - j) : j];
     }
 #endif
 }

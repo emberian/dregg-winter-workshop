@@ -114,7 +114,7 @@ struct stream_gpu::f_cache_state {
 struct stream_gpu::tables {
     int n = 0, bits = 0;
     buf_ptr tab, aspec, aspec_q, s, s2, o;
-    size_t aspec_bytes = 0, aspec_q_bytes = 0, o_bytes = 0;
+    size_t aspec_bytes = 0, aspec_q_bytes = 0, s_bytes = 0, s2_bytes = 0, o_bytes = 0;
     std::vector<uint64_t> aspec_src, aspec_q_src; // cached host copies of last uploaded aux a_specs and native STREAM_Q a_hat
     digest aspec_hash{}, aspec_q_hash{};
     uint64_t aspec_gen = 0, aspec_q_gen = 0;
@@ -317,10 +317,9 @@ bool stream_gpu::chain_inputs_packed(int n, const std::vector<uint64_t> & a_spec
     if (!t || !upload_aspecs(t, a_specs, err)) return false;
     const size_t words = (size_t) n * n;
     const bool do_tr = stream_dev_has_transpose(dev);
-    if (!t->s) t->s.reset(stream_buf_new(dev, 2 * 8 * words, err));
-    if (do_tr && !t->s2) t->s2.reset(stream_buf_new(dev, 2 * 8 * words, err));
-    if (!ensure(dev, t->o, t->o_bytes, 8 * words, err)) return false;
-    if (!t->s || (do_tr && !t->s2)) return false;
+    if (!ensure(dev, t->s, t->s_bytes, 2 * 8 * words, err) ||
+        (do_tr && !ensure(dev, t->s2, t->s2_bytes, 2 * 8 * words, err)) ||
+        !ensure(dev, t->o, t->o_bytes, 8 * words, err)) return false;
     stream_buf * s_col = do_tr ? t->s2.get() : t->s.get();
     const auto pw = device_weight(w, err);
     if (!pw) return false;
@@ -488,6 +487,11 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
         err = "native STREAM_Q a_hat length mismatch";
         return false;
     }
+    if ((uint64_t) packed_rows * (uint64_t) w.n > 0xFFFFFFFFull ||
+        (uint64_t) jbs.size() * (uint64_t) n * (uint64_t) n > 0xFFFFFFFFull) {
+        err = "pack_blocks_gpu dimensions exceed 32-bit shader flat index";
+        return false;
+    }
     for (int jb : jbs) {
         if (jb < 0 || (uint64_t) (jb + 1) * (uint64_t) n > 0xFFFFFFFFull) {
             err = "pack_blocks_gpu block index out of range";
@@ -557,10 +561,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
 
     const size_t nb = jbs.size();
     const size_t words = (size_t) n * n;
-    if (!t->s) t->s.reset(stream_buf_new(dev, 2 * 8 * words, err));
-    if (!t->s2) t->s2.reset(stream_buf_new(dev, 2 * 8 * words, err));
-    if (!t->s || !t->s2 ||
-        !ensure(dev, t->o, t->o_bytes, nb * 8 * words, err) ||
+    if (!ensure(dev, t->o, t->o_bytes, nb * 8 * words, err) ||
         !ensure(dev, t->chain_tmp, t->chain_tmp_bytes, 2 * nb * 8 * (size_t) n, err) ||
         !ensure(dev, t->chain_out, t->chain_out_bytes, nb * 8 * (size_t) n, err) ||
         !ensure(dev, t->chain_masks, t->chain_masks_bytes, want_masks ? (2 * nb * 8 * (size_t) n) : 8, err)) {
@@ -584,6 +585,33 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
     f_cache_state::key ckey{};
     bool inserted_cache = false;
     std::vector<stream_step> steps;
+    const uint32_t tiles = (uint32_t) (n / 32);
+
+    auto emit_colspec_t = [&](stream_buf * dst_f) -> bool {
+        if (!ensure(dev, t->s2, t->s2_bytes, 8 * words, err)) return false;
+        for (uint32_t c0 = 0; c0 < (uint32_t) w.n; c0 += (uint32_t) n) {
+            const uint32_t chunk = std::min<uint32_t>((uint32_t) n, (uint32_t) w.n - c0);
+            stream_step col, trf;
+            col.k = SK_SLOT_COL;
+            col.bufs = {t->tab.get(), t->s2.get(), pw->w.get(), t->aspec_q.get()};
+            const uint32_t push[4] = {c0, (uint32_t) w.n, (uint32_t) w.k, mode | (OP_COLSPEC << 30)};
+            std::copy(push, push + 4, col.push);
+            col.gx = chunk;
+
+            trf.k = SK_TRANSPOSE;
+            trf.bufs = {t->s2.get(), t->s2.get(), dst_f};
+            trf.push[0] = (uint32_t) n | (chunk << 16);
+            trf.push[1] = (uint32_t) w.n;
+            trf.push[2] = 2u;
+            trf.push[3] = c0;
+            trf.gx = tiles;
+            trf.gy = (chunk + 31u) / 32u;
+
+            steps.push_back(std::move(col));
+            steps.push_back(std::move(trf));
+        }
+        return true;
+    };
 
     if (persistent_f) {
         fcache->sweep_expired();
@@ -608,68 +636,93 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
             fcache->total_bytes += f_bytes;
             inserted_cache = true;
             ++f_cache_misses;
-            for (uint32_t c0 = 0; c0 < (uint32_t) w.n; c0 += MAX_GROUPS) {
-                stream_step st;
-                st.k = SK_SLOT_COL;
-                st.bufs = {t->tab.get(), t->s2.get(), pw->w.get(), t->aspec_q.get(), f_buf};
-                const uint32_t push[4] = {c0, (uint32_t) w.n, (uint32_t) w.k, mode | (OP_COLSPEC << 30)};
-                std::copy(push, push + 4, st.push);
-                st.gx = std::min<uint32_t>(MAX_GROUPS, (uint32_t) w.n - c0);
-                steps.push_back(std::move(st));
-            }
+            if (!emit_colspec_t(f_buf)) return false;
         }
     } else if (scratch_f) {
         const tables::f_key key{pw, t->aspec_q_gen, mode | 0x40000000u};
         if (!t->f_valid || !(t->f_for == key)) {
             t->f_valid = false;
-            if (!ensure(dev, t->f, t->f_bytes, f_bytes, err)) return false;
-            for (uint32_t c0 = 0; c0 < (uint32_t) w.n; c0 += MAX_GROUPS) {
-                stream_step st;
-                st.k = SK_SLOT_COL;
-                st.bufs = {t->tab.get(), t->s2.get(), pw->w.get(), t->aspec_q.get(), t->f.get()};
-                const uint32_t push[4] = {c0, (uint32_t) w.n, (uint32_t) w.k, mode | (OP_COLSPEC << 30)};
-                std::copy(push, push + 4, st.push);
-                st.gx = std::min<uint32_t>(MAX_GROUPS, (uint32_t) w.n - c0);
-                steps.push_back(std::move(st));
-            }
+            if (!ensure(dev, t->f, t->f_bytes, f_bytes, err) || !emit_colspec_t(t->f.get())) return false;
             t->f_for = key;
             t->f_valid = true;
         }
         f_buf = t->f.get();
     } else {
-        if (!t->f && !ensure(dev, t->f, t->f_bytes, 8, err)) return false;
+        if (!ensure(dev, t->f, t->f_bytes, 8, err)) return false;
         f_buf = t->f.get();
     }
 
-    // Native STREAM_Q slot-domain pre-Horner per block:
-    //   SK_SLOT_COL (0 NTTs on F_hat hit!) -> 1-limb SK_TRANSPOSE (s2->s) -> SK_SLOT_DFT (N NTTs) -> 1-limb SK_TRANSPOSE (s->o[bi])
-    const uint32_t tiles = (uint32_t) (n / 32);
-    stream_step tr0, tr2;
-    tr0.k = SK_TRANSPOSE;
-    tr0.bufs = {t->s2.get(), t->s.get(), t->o.get()};
-    tr0.push[0] = (uint32_t) n;
-    tr0.push[1] = tiles;
-    tr0.push[2] = 0u;
-    tr0.push[3] = 0u;
-    tr0.gx = tiles;
-    tr0.gy = tiles; // 1 limb only!
-    tr2 = tr0;
-    tr2.push[2] = 2u; // transpose s1 -> o_out[bi] with minus-chain column reversal
-    for (size_t bi = 0; bi < nb; ++bi) {
-        stream_step col, dft;
-        col.k = SK_SLOT_COL;
-        col.bufs = {t->tab.get(), t->s2.get(), pw->w.get(), t->aspec_q.get(), f_buf};
-        const uint32_t cpush[4] = {(uint32_t) jbs[bi], (uint32_t) w.n, (uint32_t) w.k, mode | ((use_f ? OP_FROM_F : OP_DIRECT) << 30)};
-        std::copy(cpush, cpush + 4, col.push);
-        col.gx = (uint32_t) n;
-        dft.k = SK_SLOT_DFT;
-        dft.bufs = {t->tab.get(), t->s.get()};
-        dft.gx = (uint32_t) n; // 1 limb = N workgroups!
-        tr2.push[3] = (uint32_t) bi;
-        steps.push_back(std::move(col));
-        steps.push_back(tr0);
-        steps.push_back(std::move(dft));
-        steps.push_back(tr2);
+    // Native STREAM_Q slot-domain pre-Horner:
+    //   - On F_hat cache hit/miss (use_f): ONE batched SK_SLOT_DFT reads slot-major F_T unit-stride (folding slot
+    //     rotation into the pre-twist) and writes K-tiled O directly (ZERO SK_SLOT_COL OP_FROM_F, ZERO SK_TRANSPOSE!).
+    //   - Fallback (!use_f, e.g. verify-twice): SK_SLOT_COL (OP_DIRECT) -> 1-limb tr0 (s2->s) -> SK_SLOT_DFT -> K-tiled O.
+    if (use_f) {
+        bool contiguous = true;
+        for (size_t bi = 1; bi < nb; ++bi) {
+            if (jbs[bi] != jbs[0] + (int) bi) {
+                contiguous = false;
+                break;
+            }
+        }
+        if (contiguous && nb <= MAX_GROUPS) {
+            const bool tiled_grid = nb > 1 && nb * 16u <= MAX_GROUPS;
+            stream_step dft;
+            dft.k = SK_SLOT_DFT;
+            dft.bufs = {t->tab.get(), f_buf, f_buf, t->o.get()};
+            dft.push[0] = (uint32_t) jbs[0];
+            dft.push[1] = (uint32_t) w.n;
+            dft.push[2] = geometry | 1u | (tiled_grid ? 2u : 0u);
+            dft.push[3] = (uint32_t) nb;
+            dft.gx = tiled_grid ? ((uint32_t) nb * 16u) : (uint32_t) n;
+            dft.gy = tiled_grid ? ((uint32_t) n / 16u) : (uint32_t) nb;
+            steps.push_back(std::move(dft));
+        } else {
+            for (size_t bi = 0; bi < nb; ++bi) {
+                stream_step dft;
+                dft.k = SK_SLOT_DFT;
+                dft.bufs = {t->tab.get(), f_buf, f_buf, t->o.get()};
+                dft.push[0] = (uint32_t) jbs[bi];
+                dft.push[1] = (uint32_t) w.n;
+                dft.push[2] = geometry | 1u;
+                dft.push[3] = ((uint32_t) bi << 16) | 1u;
+                dft.gx = (uint32_t) n;
+                dft.gy = 1u;
+                steps.push_back(std::move(dft));
+            }
+        }
+    } else {
+        if (!ensure(dev, t->s, t->s_bytes, 8 * words, err) ||
+            !ensure(dev, t->s2, t->s2_bytes, 8 * words, err)) {
+            return false;
+        }
+        stream_step tr0;
+        tr0.k = SK_TRANSPOSE;
+        tr0.bufs = {t->s2.get(), t->s.get(), t->o.get()};
+        tr0.push[0] = (uint32_t) n;
+        tr0.push[1] = tiles;
+        tr0.push[2] = 0u;
+        tr0.push[3] = 0u;
+        tr0.gx = tiles;
+        tr0.gy = tiles;
+        for (size_t bi = 0; bi < nb; ++bi) {
+            stream_step col, dft;
+            col.k = SK_SLOT_COL;
+            col.bufs = {t->tab.get(), t->s2.get(), pw->w.get(), t->aspec_q.get()};
+            const uint32_t cpush[4] = {(uint32_t) jbs[bi], (uint32_t) w.n, (uint32_t) w.k, mode | (OP_DIRECT << 30)};
+            std::copy(cpush, cpush + 4, col.push);
+            col.gx = (uint32_t) n;
+            dft.k = SK_SLOT_DFT;
+            dft.bufs = {t->tab.get(), t->s.get(), f_buf, t->o.get()};
+            dft.push[0] = (uint32_t) jbs[bi];
+            dft.push[1] = (uint32_t) w.n;
+            dft.push[2] = geometry;
+            dft.push[3] = ((uint32_t) bi << 16) | 1u;
+            dft.gx = (uint32_t) n;
+            dft.gy = 1u;
+            steps.push_back(std::move(col));
+            steps.push_back(tr0);
+            steps.push_back(std::move(dft));
+        }
     }
 
     // Full-GPU Horner chains across all 2 * nb chains in parallel, then combine + INTT into 16 KB/block output.
