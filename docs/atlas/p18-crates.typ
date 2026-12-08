@@ -69,8 +69,8 @@
     ("witness-enc", "BN254 witness enc.", "arch"),
   ), cols: 2, w: 520pt, deps: chips(DS(4), ID(4))),
   group((880, 325), <on>, "onion/", "", c-net, (
-    ("dregg-onion", "PQ onion transport,"),
-    ("", "dead-drop pickup"),
+    ("dregg-onion", "HORNET, blind stream,"),
+    ("", "conveyor, stamps"),
   ), w: 210pt, deps: chips(DS(3), ID(2))),
   group((1275, 325), <pz>, "panzk/", "zkVM, zkTLS, passkeys", c-pz, (
     ("panzk-zkvm", "semantic zkVM slice"),
@@ -103,8 +103,8 @@
     ("tee-verify-core", "TEE attestation"),
   ), w: 220pt),
   group((1065, 570), <lean>, "lean/  veil/  (Lean)", "", c-misc, (
-    ("lean/Spec", "Dispute58, StreamReinsPIRe,"),
-    ("", "sketch, court specs"),
+    ("panzk/lean Bushel", "IdealVatWorld, contract"),
+    ("lean/Spec", "Dispute58, StreamReinsPIRe"),
     ("veil/CommonsMind", "Veil model checks"),
   ), w: 290pt, dash: "dashed"),
   group((1380, 570), <ak>, "aikwua/", "", c-misc, (
@@ -179,8 +179,8 @@
   ..pins,
 )
 
-#let p01 = [
-  #header(1, "Whole-system map", "Every top-level directory and its crates. Arrows: Cargo path dependencies (dependent → dependency), aggregated per directory; number = crate-level edges.")
+#let p18 = [
+  #header(18, "Crate map", "Every top-level directory and its crates. Arrows: Cargo path dependencies (dependent → dependency), aggregated per directory; number = crate-level edges.", part: "Appendix")
   #showmap()
   #place(bottom + right, dy: -6pt, legend(
     (box(fill: c-chain, inset: (x: 3pt, y: 1.5pt), radius: 2pt, text(fill: white, size: 10pt, font: "Menlo")[prog]), [Solana program]),
@@ -188,5 +188,5 @@
     (line-sw(c-pz, dash: "dotted", th: 1.4pt), [upward edge into dreggference-wire / dragons-breath-core]),
     (line-sw(c-hf, dash: "dashed"), [process boundary]),
   ))
-  #footer("*/crates/*/Cargo.toml (non-dev path deps) and //! headers. Prose vs code: README graph draws qsag as standalone and dreggference as the top; in code dreggference-wire, dark-pouw and panzk-zkvm depend on qsag-cred, and four directories depend back on dreggference-wire.")
+  #footer("*/crates/*/Cargo.toml (non-dev path deps) and //! headers. dreggference-wire, dark-pouw and panzk-zkvm depend on qsag-cred, and four directories depend back on dreggference-wire: the graph is a mesh around the wire crate, not a stack.")
 ]
