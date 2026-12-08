@@ -241,6 +241,7 @@ public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.Ext6RabinField
 public import Qsag.Protocol.Threshold.ThresholdMlDsaAndToprf.ShamirAndSeedExpansion
 
 -- Qsag/Cred
+public import Qsag.Cred.BoundedCounterSplit
 public import Qsag.Cred.TabAllowance
 
 -- Qsag/Custody

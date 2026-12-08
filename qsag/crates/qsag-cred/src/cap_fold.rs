@@ -5,28 +5,37 @@
 //! [`CAP_FOLD_DEPTH`] masked hops; `capFoldSlabCircuit_sat_implies_validUnrevokedAttenuation`
 //! proves that every satisfying trace carries a root whose digest is public, a chain of
 //! `n <= CAP_FOLD_DEPTH` grants each naming its parent's id, attenuating it in budget interval,
-//! expiry and operations, registered in the public [`CapRegistry`] snapshot and not revoked in
-//! its bitmap, and a leaf whose holder and caveats are public. Its `SLBC` v1 bytes are emitted
-//! by Lean and checked in as [`CAP_ATTENUATION_D4_SLBC`]; [`dsig_slab::slab_circuit`] proves
-//! and verifies them. This file builds no constraint: it fills the witness and assembles the
-//! public statement.
+//! expiry and operations, and each with a [`CAP_REGISTRY_DEPTH`]-level `TurboSHAKE256` Merkle path
+//! from its unrevoked leaf to the public registry root, and a leaf whose holder and caveats are
+//! public. `capFold_registry_sound` turns that, for a root built as [`CapRegistry`] builds it, into
+//! "every grant is admitted and unrevoked in the registry, or the trace exhibits a `TurboSHAKE256`
+//! collision or a preimage of the empty leaf". Its `SLBC` v1 bytes are emitted by Lean and
+//! checked in as [`CAP_ATTENUATION_D4_SLBC`]; [`dsig_slab::slab_circuit`] proves and verifies them.
+//! This file builds no constraint: it fills the witness and assembles the public statement.
 //!
 //! **What is public:** the root's 50-byte digest, the leaf holder's party id, the effective
-//! offset, budget, expiry era and operations mask, the 256-bit revocation bitmap and the
-//! registry of 256 capability ids. Hidden: every intermediate holder, budget, digest and
-//! registry slot, and the number of hops (passthrough hops pad the chain to the circuit depth).
+//! offset, budget, expiry era and operations mask, and the 7-word registry root. Hidden: every
+//! intermediate holder, budget, digest, registry slot and authentication path, every grant id, and
+//! the number of hops (passthrough hops pad the chain to the circuit depth).
 //!
 //! **Where authority comes from.** A capability id enters the registry only through
 //! [`CapRegistry::admit`], which checks the parent holder's PQ signature over the child's id
-//! and that the child attenuates the parent. Registry slot `s` is bit `s` of the revocation
-//! bitmap. A presentation is bound to its holder by a PQ signature of the leaf holder over the
-//! verifier's context ([`CapPresentation`]).
+//! and that the child attenuates the parent. Slot `s` of the registry tree holds
+//! `leafHash(s, id, flag)` with `flag = 0` while the grant stands and `1` after
+//! [`CapRegistry::revoke`]; an empty slot holds the zero digest. A verifier needs only the root
+//! ([`CapRegistry::root`]), not the registry. A presentation is bound to its holder by a PQ
+//! signature of the leaf holder over the verifier's context ([`CapPresentation`]).
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use dsig_binfield::BinZkProfile;
+use dsig_compress::{
+    SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
+    verify_slab_circuit_slbz_v2,
+};
 use dsig_field::keccak::{DIGEST_BYTES, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
@@ -38,17 +47,26 @@ use dsig_slab::zk::ZkPcsMode;
 use crate::tab::{Digest32, PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
 
 /// `SLBC` v1 bytes Lean emits for `capFoldSlabCircuit 4`
-/// (SHA-256 `7a2cef3e6d7fe905f01d06aee5d1db1408f41767d70a6d74ff43a196ceafef41`).
+/// (SHA-256 `644f4aa3ecf48e6028060f1dac024bee880995858817c639893050edf4a81da5`).
 pub const CAP_ATTENUATION_D4_SLBC: &[u8] = include_bytes!("../descriptors/cap_attenuation_d4.slbc");
 
 /// Hops folded by [`CAP_ATTENUATION_D4_SLBC`].
 pub const CAP_FOLD_DEPTH: usize = 4;
-/// Registry slots, one per revocation bit.
-pub const CAP_REGISTRY_SLOTS: usize = 256;
+/// Levels of the registry tree (Lean `regDepth`).
+pub const CAP_REGISTRY_DEPTH: usize = 16;
+/// Registry slots.
+pub const CAP_REGISTRY_SLOTS: usize = 1 << CAP_REGISTRY_DEPTH;
+
+/// A 50-byte digest as its 7 circuit words (6 little-endian words and the 16-bit tail).
+pub type RegDigest = [u64; 7];
 
 /// Prefix of every capability digest preimage (`capTag`).
 const CAP_TAG: &[u8] = b"QSAG.CAPFOLD/v1";
-/// `TurboSHAKE256` domain byte of capability digests (`capDomain`).
+/// Prefix of registry leaf preimages (`leafTag`).
+const LEAF_TAG: &[u8] = b"QSAG.CAPREG.LEAF/v1";
+/// Prefix of registry node preimages (`nodeTag`).
+const NODE_TAG: &[u8] = b"QSAG.CAPREG.NODE/v1";
+/// `TurboSHAKE256` domain byte of every circuit digest (`capDomain`).
 const CAP_DOMAIN: u8 = 0x1F;
 const DOM_CAP_GRANT: &[u8] = b"QSAG.CAPFOLD.GRANT/v1";
 const DOM_CAP_REVOKE: &[u8] = b"QSAG.CAPFOLD.REVOKE/v1";
@@ -57,17 +75,27 @@ const CONTEXT_TAG: &[u8] = b"qsag-cred/cap-fold/v1";
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const PCS_MODE: ZkPcsMode = ZkPcsMode::CosetBaseFold;
 
-// Word layout of `capFoldSlabCircuit` (Lean `stRec`, `stDg`, `hb` and the per-hop offsets).
+// Word layout of `capFoldSlabCircuit` (Lean `rootC`, `stRec`, `stDg`, `hb`, `lvB` and the
+// per-hop offsets).
 const REC_LEN: usize = 14;
-const REG_WORDS: usize = 4 * CAP_REGISTRY_SLOTS;
-const REV_BASE: usize = 1024;
-const ROOT_REC: usize = 1028;
-const ROOT_C: usize = 1042;
+const ROOT_REC: usize = 7;
+const ROOT_C: usize = 21;
 const COMMIT_WORDS: usize = 326;
-const HOP_BASE: usize = 1368;
-const HOP_W: usize = 378;
+const HOP_BASE: usize = 347;
+const LVL_W: usize = 348;
+const HOP_LEVELS: usize = 693;
+const HOP_W: usize = HOP_LEVELS + LVL_W * CAP_REGISTRY_DEPTH;
 const NUM_WORDS: usize = HOP_BASE + HOP_W * CAP_FOLD_DEPTH;
-const PUB_IO_LEN: usize = 7 + 4 + 4 + 4 + REG_WORDS;
+const PUB_IO_LEN: usize = 7 + 4 + 4 + 7;
+// Offsets inside a hop block.
+const H_GRANT: usize = 1;
+const H_GRANT_C: usize = 15;
+const H_SLOT: usize = 341;
+const H_FLAG: usize = 342;
+const H_LEAF_C: usize = 343;
+const H_ATT: usize = 669;
+const H_REC: usize = 675;
+const H_DG: usize = 689;
 
 /// Errors of registry admission, witness assembly, proving and verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +122,7 @@ pub enum CapFoldError {
     UnknownSlot,
     Signing(TabError),
     Circuit(SlabCircuitError),
+    Slbz(SlabCircuitSlbzError),
 }
 
 impl fmt::Display for CapFoldError {
@@ -114,10 +143,43 @@ fn words_bytes32(words: &[u64; 4]) -> Digest32 {
     out
 }
 
-/// Word `j` of the one-hot mask of slot `s` (Lean `slotMask`).
-fn slot_mask(slot: usize, j: usize) -> u64 {
-    if j == slot / 64 { 1u64 << (slot % 64) } else { 0 }
+fn tagged_preimage(tag: &[u8], words: &[u64]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(tag.len() + 8 * words.len());
+    msg.extend_from_slice(tag);
+    for w in words {
+        msg.extend_from_slice(&w.to_le_bytes());
+    }
+    msg
 }
+
+/// Lean `wordHash tag words`.
+fn word_hash(tag: &[u8], words: &[u64]) -> RegDigest {
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&tagged_preimage(tag, words), CAP_DOMAIN, &mut out);
+    digest50_pub_words(&out)
+}
+
+/// The words of a registry leaf message: slot, id, revocation flag.
+fn leaf_words(slot: usize, id: &[u64; 4], flag: u64) -> [u64; 6] {
+    [slot as u64, id[0], id[1], id[2], id[3], flag]
+}
+
+/// Lean `leafHash`.
+fn leaf_hash(slot: usize, id: &[u64; 4], flag: u64) -> RegDigest {
+    word_hash(LEAF_TAG, &leaf_words(slot, id, flag))
+}
+
+/// Lean `nodeHash`.
+fn node_hash(l: &RegDigest, r: &RegDigest) -> RegDigest {
+    let mut words = [0u64; 14];
+    words[..7].copy_from_slice(l);
+    words[7..].copy_from_slice(r);
+    word_hash(NODE_TAG, &words)
+}
+
+/// One level of an authentication path, bottom level first: whether the current digest is the
+/// right child, and its sibling.
+pub type PathStep = (bool, RegDigest);
 
 /// A capability record (Lean: the 14 words of a record).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,12 +228,7 @@ impl CapRecord {
     }
 
     fn preimage(&self) -> Vec<u8> {
-        let mut msg = Vec::with_capacity(CAP_TAG.len() + 8 * REC_LEN);
-        msg.extend_from_slice(CAP_TAG);
-        for w in self.words() {
-            msg.extend_from_slice(&w.to_le_bytes());
-        }
-        msg
+        tagged_preimage(CAP_TAG, &self.words())
     }
 
     /// `capDigest`: the 50-byte one-block `TurboSHAKE256` digest of the record.
@@ -202,21 +259,37 @@ impl CapRecord {
 struct RegistryEntry {
     record: CapRecord,
     grantor: PartyId,
+    revoked: bool,
 }
 
-/// The public grant registry and revocation bitmap a presentation is checked against.
+/// The grant registry: admitted grants in slot order and the Merkle tree over their leaves.
 ///
-/// Grow-only: a slot, once filled, keeps its id, and a revocation bit, once set, stays set.
-#[derive(Clone, Debug, Default)]
+/// Grow-only: a slot, once filled, keeps its id, and a revocation, once made, stays. The tree is
+/// sparse: only subtrees holding an admitted slot are stored; every other node is the digest of
+/// an empty subtree of its height.
+#[derive(Clone, Debug)]
 pub struct CapRegistry {
     roots: Vec<CapRecord>,
     entries: Vec<RegistryEntry>,
-    revoked: [u64; 4],
+    /// Node `(level, index)` of every non-empty subtree; level `0` is the leaves.
+    nodes: BTreeMap<(usize, usize), RegDigest>,
+    /// The digest of an empty subtree of each height (Lean `emptyLeaf` at height `0`).
+    empty: [RegDigest; CAP_REGISTRY_DEPTH + 1],
+}
+
+impl Default for CapRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CapRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let mut empty = [[0u64; 7]; CAP_REGISTRY_DEPTH + 1];
+        for k in 0..CAP_REGISTRY_DEPTH {
+            empty[k + 1] = node_hash(&empty[k], &empty[k]);
+        }
+        Self { roots: Vec::new(), entries: Vec::new(), nodes: BTreeMap::new(), empty }
     }
 
     /// Trust `root` as a parent for admissions (its digest is what verifiers pin).
@@ -226,9 +299,37 @@ impl CapRegistry {
         }
     }
 
+    fn node(&self, level: usize, index: usize) -> RegDigest {
+        self.nodes.get(&(level, index)).copied().unwrap_or(self.empty[level])
+    }
+
+    /// Set leaf `slot` and recompute the nodes above it.
+    fn set_leaf(&mut self, slot: usize, leaf: RegDigest) {
+        self.nodes.insert((0, slot), leaf);
+        let mut index = slot;
+        for level in 1..=CAP_REGISTRY_DEPTH {
+            index >>= 1;
+            let h = node_hash(&self.node(level - 1, 2 * index), &self.node(level - 1, 2 * index + 1));
+            self.nodes.insert((level, index), h);
+        }
+    }
+
+    /// The 7-word registry root, the only part of the registry a verifier needs (Lean
+    /// `regRootOf`).
+    pub fn root(&self) -> RegDigest {
+        self.node(CAP_REGISTRY_DEPTH, 0)
+    }
+
+    /// The authentication path of `slot`, bottom level first.
+    pub fn path(&self, slot: usize) -> [PathStep; CAP_REGISTRY_DEPTH] {
+        core::array::from_fn(|t| {
+            let index = slot >> t;
+            (index & 1 == 1, self.node(t, index ^ 1))
+        })
+    }
+
     fn known_parent(&self, parent: &CapRecord) -> bool {
-        self.roots.contains(parent)
-            || self.entries.iter().enumerate().any(|(s, e)| e.record == *parent && !self.is_revoked(s))
+        self.roots.contains(parent) || self.entries.iter().any(|e| e.record == *parent && !e.revoked)
     }
 
     /// The digest the parent holder signs to admit `child`.
@@ -272,8 +373,10 @@ impl CapRegistry {
         if self.entries.len() == CAP_REGISTRY_SLOTS {
             return Err(CapFoldError::RegistryFull);
         }
-        self.entries.push(RegistryEntry { record: *child, grantor });
-        Ok(self.entries.len() - 1)
+        let slot = self.entries.len();
+        self.entries.push(RegistryEntry { record: *child, grantor, revoked: false });
+        self.set_leaf(slot, leaf_hash(slot, &id, 0));
+        Ok(slot)
     }
 
     /// The digest a grantor signs to revoke `slot`.
@@ -282,7 +385,7 @@ impl CapRegistry {
         Ok(words_bytes32(&e.record.cap_id()))
     }
 
-    /// Revoke `slot` on its grantor's signature.
+    /// Revoke `slot` on its grantor's signature: its leaf's flag becomes `1`.
     pub fn revoke(&mut self, slot: usize, grantor_vk: &PqVerifierKey, signature: &PqSignature) -> Result<(), CapFoldError> {
         let digest = self.revoke_digest(slot)?;
         if grantor_vk.party_id() != self.entries[slot].grantor {
@@ -291,7 +394,9 @@ impl CapRegistry {
         if !grantor_vk.verify(DOM_CAP_REVOKE, &digest, signature) {
             return Err(CapFoldError::BadSignature);
         }
-        self.revoked[slot / 64] |= 1u64 << (slot % 64);
+        self.entries[slot].revoked = true;
+        let id = self.entries[slot].record.cap_id();
+        self.set_leaf(slot, leaf_hash(slot, &id, 1));
         Ok(())
     }
 
@@ -301,26 +406,12 @@ impl CapRegistry {
     }
 
     pub fn is_revoked(&self, slot: usize) -> bool {
-        slot < CAP_REGISTRY_SLOTS && (self.revoked[slot / 64] >> (slot % 64)) & 1 == 1
+        self.entries.get(slot).is_some_and(|e| e.revoked)
     }
 
     /// The slot holding `record`, if admitted.
     pub fn slot_of(&self, record: &CapRecord) -> Option<usize> {
         self.entries.iter().position(|e| e.record == *record)
-    }
-
-    /// The 1024 public registry words (unfilled slots are zero).
-    pub fn registry_words(&self) -> Vec<u64> {
-        let mut out = vec![0u64; REG_WORDS];
-        for (s, e) in self.entries.iter().enumerate() {
-            out[4 * s..4 * s + 4].copy_from_slice(&e.record.cap_id());
-        }
-        out
-    }
-
-    /// The 256-bit revocation bitmap (bit `s` of word `s / 64` revokes slot `s`).
-    pub fn revocation_words(&self) -> [u64; 4] {
-        self.revoked
     }
 }
 
@@ -333,20 +424,18 @@ pub struct CapFoldStatement {
     pub budget: u64,
     pub expiry_era: u64,
     pub ops_mask: u64,
-    pub revocation: [u64; 4],
-    /// [`CapRegistry::registry_words`] of the snapshot proved against.
-    pub registry: Vec<u64>,
+    /// [`CapRegistry::root`] of the registry proved against.
+    pub registry_root: RegDigest,
 }
 
 impl CapFoldStatement {
-    /// `root ++ leaf ++ eff ++ rev ++ reg`, the circuit's public words in order.
+    /// `root ++ leaf ++ eff ++ registryRoot`, the circuit's public words in order.
     pub fn pub_io(&self) -> Vec<u64> {
         let mut io = Vec::with_capacity(PUB_IO_LEN);
         io.extend_from_slice(&digest50_pub_words(&self.root_digest));
         io.extend_from_slice(&party_words(&self.leaf_holder));
         io.extend_from_slice(&[self.offset, self.budget, self.expiry_era, self.ops_mask]);
-        io.extend_from_slice(&self.revocation);
-        io.extend_from_slice(&self.registry);
+        io.extend_from_slice(&self.registry_root);
         io
     }
 }
@@ -373,6 +462,16 @@ pub struct CapPresentation {
     pub holder_signature: PqSignature,
 }
 
+/// Folded attenuation presentation compressed under end-to-end zero-knowledge `SLBZ` v2
+/// (`Ring243` Tier-0 + `Ring71` `LNP-Lite` + `OuterLab`).
+#[derive(Clone, Debug)]
+pub struct CapSlbzPresentation {
+    pub statement: CapFoldStatement,
+    pub proof: SlabCircuitSlbzProof,
+    pub holder_vk: PqVerifierKey,
+    pub holder_signature: PqSignature,
+}
+
 /// The pinned circuit.
 pub struct CapFoldCircuit {
     circuit: LoadedSlabCircuit,
@@ -394,6 +493,39 @@ fn proof_context(context: &[u8]) -> Vec<u8> {
     [CONTEXT_TAG, context].concat()
 }
 
+/// Write the commitment gadget trace of the one-block message `msg` at `base`; returns its digest.
+fn put_commit(w: &mut [u64], base: usize, msg: &[u8], what: &'static str) -> Result<RegDigest, CapFoldError> {
+    let trace = turboshake12_commit_trace(msg, CAP_DOMAIN).ok_or(CapFoldError::Descriptor(what))?;
+    w[base..base + COMMIT_WORDS].copy_from_slice(&trace);
+    Ok(core::array::from_fn(|k| if k < 6 { trace[300 + k] } else { trace[325] }))
+}
+
+/// Fill hop `hb`'s leaf (`slot`, `id`, `flag`) and its authentication path; returns the top.
+fn put_membership(
+    w: &mut [u64],
+    hb: usize,
+    slot: usize,
+    id: &[u64; 4],
+    flag: u64,
+    path: &[PathStep; CAP_REGISTRY_DEPTH],
+) -> Result<RegDigest, CapFoldError> {
+    w[hb + H_SLOT] = slot as u64;
+    w[hb + H_FLAG] = flag;
+    let mut cur = put_commit(w, hb + H_LEAF_C, &tagged_preimage(LEAF_TAG, &leaf_words(slot, id, flag)), "leaf preimage")?;
+    for (t, (right, sib)) in path.iter().enumerate() {
+        let lv = hb + HOP_LEVELS + LVL_W * t;
+        let (l, r) = if *right { (sib, &cur) } else { (&cur, sib) };
+        let mut msg = [0u64; 14];
+        msg[..7].copy_from_slice(l);
+        msg[7..].copy_from_slice(r);
+        w[lv] = if *right { u64::MAX } else { 0 };
+        w[lv + 1..lv + 8].copy_from_slice(sib);
+        w[lv + 8..lv + 22].copy_from_slice(&msg);
+        cur = put_commit(w, lv + 22, &tagged_preimage(NODE_TAG, &msg), "node preimage")?;
+    }
+    Ok(cur)
+}
+
 impl CapFoldCircuit {
     /// Load [`CAP_ATTENUATION_D4_SLBC`] and check its shape against this file's layout.
     pub fn load() -> Result<Self, CapFoldError> {
@@ -413,15 +545,11 @@ impl CapFoldCircuit {
         if chain.hops.len() > CAP_FOLD_DEPTH {
             return Err(CapFoldError::ChainTooLong);
         }
-        let reg = registry.registry_words();
-        let rev = registry.revocation_words();
+        let registry_root = registry.root();
         let mut w = vec![0u64; NUM_WORDS];
-        w[..REG_WORDS].copy_from_slice(&reg);
-        w[REV_BASE..REV_BASE + 4].copy_from_slice(&rev);
+        w[..7].copy_from_slice(&registry_root);
         w[ROOT_REC..ROOT_REC + REC_LEN].copy_from_slice(&chain.root.words());
-        let trace = turboshake12_commit_trace(&chain.root.preimage(), CAP_DOMAIN)
-            .ok_or(CapFoldError::Descriptor("root preimage"))?;
-        w[ROOT_C..ROOT_C + COMMIT_WORDS].copy_from_slice(&trace);
+        put_commit(&mut w, ROOT_C, &chain.root.preimage(), "root preimage")?;
 
         let mut cur = chain.root;
         let mut cur_id = cur.cap_id();
@@ -444,30 +572,27 @@ impl CapFoldCircuit {
                 return Err(CapFoldError::NotAttenuation(i));
             }
             w[hb] = if active { u64::MAX } else { 0 };
-            w[hb + 1..hb + 1 + REC_LEN].copy_from_slice(&g.words());
-            let trace =
-                turboshake12_commit_trace(&g.preimage(), CAP_DOMAIN).ok_or(CapFoldError::Descriptor("grant preimage"))?;
-            w[hb + 15..hb + 15 + COMMIT_WORDS].copy_from_slice(&trace);
-            w[hb + 341] = slot as u64;
-            for j in 0..4 {
-                w[hb + 342 + j] = reg[4 * slot + j];
-                w[hb + 346 + j] = slot_mask(slot, j);
-                w[hb + 350 + j] = rev[j] & slot_mask(slot, j);
+            w[hb + H_GRANT..hb + H_GRANT + REC_LEN].copy_from_slice(&g.words());
+            put_commit(&mut w, hb + H_GRANT_C, &g.preimage(), "grant preimage")?;
+            let top = put_membership(&mut w, hb, slot, &g.cap_id(), 0, &registry.path(slot))?;
+            if active && top != registry_root {
+                return Err(CapFoldError::NotRegistered(i));
             }
             let g_end = g.offset.checked_add(g.budget).ok_or(CapFoldError::NotAttenuation(i))?;
             let p_end = cur.offset.checked_add(cur.budget).ok_or(CapFoldError::NotAttenuation(i))?;
-            w[hb + 354] = cur.budget - g.budget;
-            w[hb + 355] = g.offset - cur.offset;
-            w[hb + 356] = g_end;
-            w[hb + 357] = p_end;
-            w[hb + 358] = p_end - g_end;
-            w[hb + 359] = cur.expiry_era - g.expiry_era;
+            let att = hb + H_ATT;
+            w[att] = cur.budget - g.budget;
+            w[att + 1] = g.offset - cur.offset;
+            w[att + 2] = g_end;
+            w[att + 3] = p_end;
+            w[att + 4] = p_end - g_end;
+            w[att + 5] = cur.expiry_era - g.expiry_era;
             if active {
                 cur = g;
                 cur_id = g.cap_id();
             }
-            w[hb + 360..hb + 360 + REC_LEN].copy_from_slice(&cur.words());
-            w[hb + 374..hb + 378].copy_from_slice(&cur_id);
+            w[hb + H_REC..hb + H_REC + REC_LEN].copy_from_slice(&cur.words());
+            w[hb + H_DG..hb + H_DG + 4].copy_from_slice(&cur_id);
         }
 
         let leaf = cur;
@@ -478,8 +603,7 @@ impl CapFoldCircuit {
             budget: leaf.budget,
             expiry_era: leaf.expiry_era,
             ops_mask: leaf.ops_mask,
-            revocation: rev,
-            registry: reg,
+            registry_root,
         };
         Ok((w, statement))
     }
@@ -519,20 +643,18 @@ impl CapFoldCircuit {
         Ok(CapPresentation { statement, proof, holder_vk, holder_signature })
     }
 
-    /// Verify a presentation against the verifier's pinned root digest, its current registry
-    /// snapshot and its `context`. Returns the effective `(offset, budget, expiry_era, ops_mask)`.
+    /// Verify a presentation against the verifier's pinned root digest, the registry root it
+    /// currently accepts and its `context`. Returns the effective
+    /// `(offset, budget, expiry_era, ops_mask)`.
     pub fn verify(
         &self,
         presentation: &CapPresentation,
         root_digest: &[u8; DIGEST_BYTES],
-        registry: &CapRegistry,
+        registry_root: &RegDigest,
         context: &[u8],
     ) -> Result<(u64, u64, u64, u64), CapFoldError> {
         let st = &presentation.statement;
-        if st.root_digest != *root_digest
-            || st.registry != registry.registry_words()
-            || st.revocation != registry.revocation_words()
-        {
+        if st.root_digest != *root_digest || st.registry_root != *registry_root {
             return Err(CapFoldError::Descriptor("statement is not the verifier's snapshot"));
         }
         if presentation.holder_vk.party_id() != st.leaf_holder {
@@ -547,6 +669,66 @@ impl CapFoldCircuit {
         }
         verify_slab_circuit(&self.circuit, &st.pub_io(), &proof_context(context), PROFILE, PCS_MODE, &presentation.proof)
             .map_err(CapFoldError::Circuit)?;
+        Ok((st.offset, st.budget, st.expiry_era, st.ops_mask))
+    }
+
+    /// Prove `chain` against `registry` under `SLBZ` v2 (`Ring71`) at `tier` and sign the
+    /// presentation with the leaf holder's key.
+    pub fn present_slbz_v2(
+        &self,
+        chain: &CapChain,
+        registry: &CapRegistry,
+        holder: &mut TabSigner,
+        context: &[u8],
+        tier: SecurityTier,
+        seed: [u8; 32],
+    ) -> Result<CapSlbzPresentation, CapFoldError> {
+        let (witness, statement) = self.witness(chain, registry)?;
+        let holder_vk = holder.verifier_key();
+        if holder_vk.party_id() != statement.leaf_holder {
+            return Err(CapFoldError::HolderMismatch);
+        }
+        let mut rng = XofRng::from_seed(seed);
+        let proof = prove_slab_circuit_slbz_v2(
+            &self.circuit,
+            &statement.pub_io(),
+            &witness,
+            &proof_context(context),
+            tier,
+            &mut rng,
+        )
+        .map_err(CapFoldError::Slbz)?;
+        let holder_signature =
+            holder.sign(DOM_CAP_PRESENT, &presentation_digest(context, &statement)).map_err(CapFoldError::Signing)?;
+        Ok(CapSlbzPresentation { statement, proof, holder_vk, holder_signature })
+    }
+
+    /// Verify an `SLBZ` v2 capability presentation at `tier` against `root_digest`, `registry_root`,
+    /// and `context`. Returns the effective `(offset, budget, expiry_era, ops_mask)`.
+    pub fn verify_slbz_v2(
+        &self,
+        presentation: &CapSlbzPresentation,
+        root_digest: &[u8; DIGEST_BYTES],
+        registry_root: &RegDigest,
+        context: &[u8],
+        tier: SecurityTier,
+    ) -> Result<(u64, u64, u64, u64), CapFoldError> {
+        let st = &presentation.statement;
+        if st.root_digest != *root_digest || st.registry_root != *registry_root {
+            return Err(CapFoldError::Descriptor("statement is not the verifier's snapshot"));
+        }
+        if presentation.holder_vk.party_id() != st.leaf_holder {
+            return Err(CapFoldError::HolderMismatch);
+        }
+        if !presentation.holder_vk.verify(
+            DOM_CAP_PRESENT,
+            &presentation_digest(context, st),
+            &presentation.holder_signature,
+        ) {
+            return Err(CapFoldError::BadSignature);
+        }
+        verify_slab_circuit_slbz_v2(&self.circuit, &st.pub_io(), &proof_context(context), tier, &presentation.proof)
+            .map_err(CapFoldError::Slbz)?;
         Ok((st.offset, st.budget, st.expiry_era, st.ops_mask))
     }
 }
@@ -596,10 +778,24 @@ mod tests {
     }
 
     #[test]
+    fn registry_paths_reach_the_root_and_empty_subtrees_chain() {
+        let wd = world(3);
+        let reg = &wd.registry;
+        assert_eq!(CapRegistry::new().root(), reg.empty[CAP_REGISTRY_DEPTH]);
+        for (slot, g) in wd.chain.iter().enumerate() {
+            let mut cur = leaf_hash(slot, &g.cap_id(), 0);
+            for (right, sib) in reg.path(slot) {
+                cur = if right { node_hash(&sib, &cur) } else { node_hash(&cur, &sib) };
+            }
+            assert_eq!(cur, reg.root());
+        }
+    }
+
+    #[test]
     fn witnesses_satisfy_the_circuit_at_every_length() {
         let c = CapFoldCircuit::load().unwrap();
+        let wd = world(CAP_FOLD_DEPTH);
         for k in 0..=CAP_FOLD_DEPTH {
-            let wd = world(CAP_FOLD_DEPTH);
             let chain = CapChain { root: wd.root, hops: wd.chain[..k].to_vec() };
             let (w, st) = c.witness(&chain, &wd.registry).unwrap();
             c.check(&st, &w).unwrap();
@@ -658,16 +854,34 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_bit_under_an_active_hop_fails_the_constraints() {
+    fn a_revoked_leaf_under_an_active_hop_fails_the_constraints() {
         let c = CapFoldCircuit::load().unwrap();
-        let wd = world(1);
+        let mut wd = world(1);
         let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
-        let (mut w, mut st) = c.witness(&chain, &wd.registry).unwrap();
-        // Revoke slot 0 (hop 0's slot) in the statement and in the trace, keeping `t = rev & mask`
-        // consistent, so only the gated non-revocation row can fail.
-        st.revocation[0] |= 1;
-        w[REV_BASE] |= 1;
-        w[HOP_BASE + 350] = st.revocation[0] & slot_mask(0, 0);
+        let (stale_w, _) = c.witness(&chain, &wd.registry).unwrap();
+        let sig = wd.registry.sign_revoke(&mut wd.signers[0], 0).unwrap();
+        wd.registry.revoke(0, &wd.signers[0].verifier_key(), &sig).unwrap();
+        // The pre-revocation path no longer reaches the current root.
+        let st = CapFoldStatement {
+            root_digest: wd.root.digest50(),
+            leaf_holder: words_bytes32(&wd.chain[0].holder),
+            offset: wd.chain[0].offset,
+            budget: wd.chain[0].budget,
+            expiry_era: wd.chain[0].expiry_era,
+            ops_mask: wd.chain[0].ops_mask,
+            registry_root: wd.registry.root(),
+        };
+        let mut w = stale_w;
+        w[..7].copy_from_slice(&st.registry_root);
+        assert!(c.check(&st, &w).is_err());
+        // The revoked leaf (flag 1) with its current path reaches the root, so only the
+        // revocation flag row can fail.
+        let top = put_membership(&mut w, HOP_BASE, 0, &wd.chain[0].cap_id(), 1, &wd.registry.path(0)).unwrap();
+        assert_eq!(top, st.registry_root);
+        assert!(c.check(&st, &w).is_err());
+        // The same trace with the flag row's word forced to 0 but the revoked leaf kept fails the
+        // leaf commitment instead.
+        w[HOP_BASE + H_FLAG] = 0;
         assert!(c.check(&st, &w).is_err());
     }
 
@@ -677,12 +891,56 @@ mod tests {
         let mut wd = world(2);
         let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
         let p = c.present(&chain, &wd.registry, &mut wd.signers[2], b"challenge-1", [3; 32]).unwrap();
-        let eff = c.verify(&p, &wd.root.digest50(), &wd.registry, b"challenge-1").unwrap();
+        let root = wd.registry.root();
+        let eff = c.verify(&p, &wd.root.digest50(), &root, b"challenge-1").unwrap();
         let leaf = wd.chain[1];
         assert_eq!(eff, (leaf.offset, leaf.budget, leaf.expiry_era, leaf.ops_mask));
-        assert!(c.verify(&p, &wd.root.digest50(), &wd.registry, b"challenge-2").is_err());
+        assert!(c.verify(&p, &wd.root.digest50(), &root, b"challenge-2").is_err());
         let mut other_root = wd.root.digest50();
         other_root[0] ^= 1;
-        assert!(c.verify(&p, &other_root, &wd.registry, b"challenge-1").is_err());
+        assert!(c.verify(&p, &other_root, &root, b"challenge-1").is_err());
+        let mut other_reg = root;
+        other_reg[0] ^= 1;
+        assert!(c.verify(&p, &wd.root.digest50(), &other_reg, b"challenge-1").is_err());
+    }
+
+    #[test]
+    fn presentation_slbz_v2_round_trip_and_measure() {
+        let c = CapFoldCircuit::load().unwrap();
+        let mut wd = world(2);
+        let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
+        let tier = SecurityTier::Everyday80;
+        let (_, st) = c.witness(&chain, &wd.registry).unwrap();
+        let params = dsig_compress::slab_circuit_slbz_params(&c.circuit, &st.pub_io(), tier).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let p = c.present_slbz_v2(&chain, &wd.registry, &mut wd.signers[2], b"challenge-slbz", tier, [9; 32]).unwrap();
+        let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let root = wd.registry.root();
+        let t1 = std::time::Instant::now();
+        let eff = c.verify_slbz_v2(&p, &wd.root.digest50(), &root, b"challenge-slbz", tier).unwrap();
+        let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let leaf = wd.chain[1];
+        assert_eq!(eff, (leaf.offset, leaf.budget, leaf.expiry_era, leaf.ops_mask));
+        assert!(c.verify_slbz_v2(&p, &wd.root.digest50(), &root, b"challenge-other", tier).is_err());
+        assert!(c.verify_slbz_v2(&p, &wd.root.digest50(), &root, b"challenge-slbz", SecurityTier::Standard128).is_err());
+
+        let sizes = p.proof.bytes(&params);
+        std::eprintln!(
+            "cap_fold SLBZ v2 [Everyday80]: bit_vars={} cop_bits={} | total={} B ({:.2} KiB) | \
+             wire={} B ({:.2} KiB) | slbz_opening={} B ({:.2} KiB) | prove={:.1} ms verify={:.1} ms",
+            params.bit_vars,
+            params.shape.cop_bits_len,
+            sizes.total(),
+            sizes.total() as f64 / 1024.0,
+            sizes.wire_total,
+            sizes.wire_total as f64 / 1024.0,
+            sizes.slbz_opening,
+            sizes.slbz_opening as f64 / 1024.0,
+            prove_ms,
+            verify_ms,
+        );
     }
 }
