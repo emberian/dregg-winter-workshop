@@ -2676,7 +2676,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             // Wavefront ksk pre-staging ahead of query execution!
             let bind = session_signer
                 .as_ref()
-                .map(|signer| signer.bind(&sid, client.upload()))
+                .map(|signer| signer.bind_at(&sid, client.upload(), min_slot))
                 .transpose()
                 .map_err(|e| e.to_string())?;
             worker_client

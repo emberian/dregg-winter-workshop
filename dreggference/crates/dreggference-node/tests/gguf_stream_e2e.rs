@@ -53,6 +53,8 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
             extra_matrices: Vec::new(),
             security,
             stream_params_override: None,
+            cluster_genesis: [0u8; 32],
+            crs_epoch: 0,
             fee_per_prompt: 3_000,
             rpc_url: None,
             defense_cache_capacity: 4096,

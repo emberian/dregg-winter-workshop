@@ -233,6 +233,28 @@ struct ExitState {
     failures: Vec<String>,
 }
 
+struct ExitProcessingGuard<'a> {
+    state: &'a Mutex<ExitState>,
+    tick_done: &'a Condvar,
+    tick: u64,
+}
+
+impl Drop for ExitProcessingGuard<'_> {
+    fn drop(&mut self) {
+        let cleared = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processing
+            .remove(&self.tick);
+        if cleared {
+            // A handler panic must wake the other circuits so they do not wait for a completion
+            // that will never arrive; the unprocessed tick can then be deposited again.
+            self.tick_done.notify_all();
+        }
+    }
+}
+
 /// Worker end of `n` conveyors. Each exit relay calls [`Self::deposit`] with the cells it
 /// delivers in a tick; the call that completes the tick reassembles the streams, runs the
 /// handler on every completed request and seals its reply onto the request's SURBs.
@@ -347,6 +369,11 @@ impl<H: Fn(&[u8]) -> Vec<u8>> OnionExitBridge<H> {
             }
         }
         st.processing.insert(tick);
+        let _processing_guard = ExitProcessingGuard {
+            state: &self.state,
+            tick_done: &self.tick_done,
+            tick,
+        };
         drop(st);
 
         // Worker I/O and reply sealing must not stall deposits for unrelated circuits or ticks.
@@ -487,5 +514,64 @@ mod tests {
             assert_eq!(packed_query_reply_len(rows, n_cols), wire.len(), "rows={rows} n_cols={n_cols}");
         }
         assert_eq!(packed_query_reply_len(usize::MAX, 2), usize::MAX);
+    }
+
+    #[test]
+    fn exit_handler_panic_clears_occupancy_and_allows_retry_and_advance() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use dregg_onion::hornet::{ClientCircuit, RelayNode, TickDedupSet};
+
+        let relays = [RelayNode::new(1), RelayNode::new(2), RelayNode::new(3)];
+        let circuit = ClientCircuit::setup(&relays, 9_000, 40, 0, 64).unwrap();
+        let params = CodeParams::new(1, 0).unwrap();
+        let class = CellClass::Small4KiB;
+        let worker_key = [0x42u8; 32];
+        let coded = CodedMultiCircuitConveyor::new(vec![circuit], params, class, worker_key).unwrap();
+        let calls = AtomicUsize::new(0);
+        let bridge = OnionExitBridge::new(1, class, &worker_key, StreamLimits::default(), |_: &[u8]| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("synthetic exit handler panic");
+            }
+            Vec::new()
+        });
+        let exit_cell = |tick: u64| {
+            let emitted = coded
+                .emit_stream(tick, b"panic-retry", &StreamLimits::default())
+                .unwrap();
+            assert_eq!(emitted.ticks.len(), 1);
+            let mut packet = emitted.ticks.into_iter().next().unwrap().packets.into_iter().next().unwrap();
+            for relay in &relays {
+                relay
+                    .process_forward_in_place(&mut packet, &mut TickDedupSet::with_capacity(4))
+                    .unwrap();
+            }
+            packet.payload
+        };
+
+        let first = exit_cell(10);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            bridge.deposit(0, 10, vec![first.clone()])
+        }));
+        assert!(panicked.is_err());
+        {
+            let st = bridge.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!st.processing.contains(&10), "Drop must clear occupancy during unwinding");
+            assert!(!st.processed.contains(&10), "a panicked tick is retryable, not completed");
+        }
+
+        // The same authenticated stream can be deposited again: the old processing marker would
+        // silently discard it before the handler. With the guard it completes and advances.
+        assert!(bridge.deposit(0, 10, vec![first]).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let next = exit_cell(11);
+        assert!(bridge.deposit(0, 11, vec![next]).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let st = bridge.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.processed.contains(&10));
+        assert!(st.processed.contains(&11));
+        assert!(st.processing.is_empty());
+        assert_eq!(st.window_base, Some(11));
     }
 }

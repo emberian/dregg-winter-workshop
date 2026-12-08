@@ -1288,6 +1288,7 @@ name = "dark-pouw"
 version = "0.1.0"
 dependencies = [
  "aes-gcm-siv",
+ "blake3",
  "bonsai-model",
  "dark-3pc-core",
  "dark-nonlin",
