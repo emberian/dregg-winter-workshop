@@ -39,6 +39,9 @@ pub mod x448;
 #[cfg(feature = "alloc")]
 pub mod mlkem768;
 
+#[cfg(all(feature = "alloc", target_os = "solana"))]
+compile_error!("dregg-id `alloc` needs ML-KEM-768, which dsig-realcrypto does not build for SBF");
+
 #[cfg(feature = "std")]
 pub mod transport;
 

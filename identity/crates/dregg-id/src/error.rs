@@ -112,6 +112,7 @@ impl fmt::Display for IdError {
     }
 }
 
+#[cfg(not(target_os = "solana"))]
 impl From<dsig_realcrypto::mlkem768::MlKem768Error> for IdError {
     fn from(err: dsig_realcrypto::mlkem768::MlKem768Error) -> Self {
         match err {

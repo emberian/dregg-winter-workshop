@@ -76,7 +76,7 @@ theorem pnorm_all_zero (p : List Int) (h : pnorm p = []) : ∀ i, coeff p i = 0 
         cases i with
         | zero => rfl
         | succ i => exact (ih h1 i).symm ▸ rfl
-      · rw [if_neg ha] at h; exact absurd h (by simp)
+      · rw [ite_eq_right ha] at h; exact absurd h (by simp)
     · rw [pnorm_cons_cons a t (pnorm t) rfl h1] at h; exact absurd h (by simp)
 
 theorem coeff_pnorm (p : List Int) : ∀ i, coeff (pnorm p) i = coeff p i := by
@@ -95,9 +95,9 @@ theorem coeff_pnorm (p : List Int) : ∀ i, coeff (pnorm p) i = coeff p i := by
           simp only [coeff]
           exact (pnorm_all_zero t h1 i).symm
       · cases i with
-        | zero => rw [if_neg ha]; rfl
+        | zero => rw [ite_eq_right ha]; rfl
         | succ i =>
-          rw [if_neg ha]
+          rw [ite_eq_right ha]
           simp only [coeff]
           exact (pnorm_all_zero t h1 i).symm
     · rw [pnorm_cons_cons a t (pnorm t) rfl h1]
@@ -224,19 +224,19 @@ theorem sum_map_ite_eq (f : Nat → Int) (m k : Nat) :
         apply sum_map_zero
         intro j hj
         have : j < m := List.mem_range.mp hj
-        rw [if_neg (by omega)]
+        rw [ite_eq_right (by omega)]
       rw [hz]
       simp
     · rw [ih]
       rcases Nat.lt_trichotomy k m with h2 | h2 | h2
       · have h3 : ¬m = k := by omega
-        rw [if_pos h2, if_neg h3, if_pos (by omega : k < m + 1)]
+        rw [ite_eq_left h2, ite_eq_right h3, ite_eq_left (by omega : k < m + 1)]
         simp
       · rw [h2]
-        rw [if_neg (Nat.lt_irrefl m), if_pos rfl, if_pos (Nat.lt_succ_self m)]
+        rw [ite_eq_right (Nat.lt_irrefl m), ite_eq_left rfl, ite_eq_left (Nat.lt_succ_self m)]
         simp
       · have h3 : ¬m = k := by omega
-        rw [if_neg (by omega : ¬k < m), if_neg h3, if_neg (by omega : ¬k < m + 1)]
+        rw [ite_eq_right (by omega : ¬k < m), ite_eq_right h3, ite_eq_right (by omega : ¬k < m + 1)]
         simp
 
 theorem coeff_xpow (e : Nat) : ∀ i, coeff (xpow e) i = if i = e then 1 else 0 := by
@@ -247,7 +247,7 @@ theorem coeff_xpow (e : Nat) : ∀ i, coeff (xpow e) i = if i = e then 1 else 0 
     have hx : xpow (e + 1) = 0 :: xpow e := by simp [xpow, List.replicate_succ]
     rw [hx]
     cases i with
-    | zero => simp [coeff, ih e, Nat.succ_ne_zero]
+    | zero => simp [coeff]
     | succ i => simp [coeff, ih i]
 
 theorem coeff_map_scale (a : Int) (q : List Int) : ∀ i, coeff (q.map (fun x => a * x)) i = a * coeff q i := by
@@ -315,19 +315,19 @@ theorem coeff_pmul_xpow (c : Nat) (p : List Int) (i : Nat) :
       rw [coeff_xpow]
       by_cases h : i - j = c
       · have hjc : j = i - c := by omega
-        rw [if_pos h, if_pos hjc]
+        rw [ite_eq_left h, ite_eq_left hjc]
         simp
       · have hjc : ¬j = i - c := by omega
-        rw [if_neg h, if_neg hjc]
+        rw [ite_eq_right h, ite_eq_right hjc]
         simp
-    rw [hm, sum_map_ite_eq, if_pos (show i - c < i + 1 by omega), if_pos hc]
+    rw [hm, sum_map_ite_eq, ite_eq_left (show i - c < i + 1 by omega), ite_eq_left hc]
   · have hz : ((List.range (i + 1)).map (fun j => coeff (xpow c) (i - j) * coeff p j)).sum = 0 := by
       apply sum_map_zero
       intro j hj
       have hjr : j < i + 1 := List.mem_range.mp hj
-      rw [coeff_xpow, if_neg (show ¬(i - j = c) by omega)]
+      rw [coeff_xpow, ite_eq_right (show ¬(i - j = c) by omega)]
       simp
-    rw [hz, if_neg hc]
+    rw [hz, ite_eq_right hc]
 
 theorem tau_pnorm_fixed (l : Nat) : ∀ (p : List Int), pnorm (tau l p) = tau l p := by
   intro p
@@ -364,7 +364,7 @@ theorem coeff_pmulRaw_xpow (c : Nat) (p : List Int) (i : Nat) :
     show coeff (paddRaw (p.map (fun x => (1 : Int) * x)) (0 :: pmulRaw ([] : List Int) p)) i = _
     rw [coeff_paddRaw, coeff_map_scale]
     cases i with
-    | zero => simp [coeff, paddRaw]
+    | zero => simp [coeff]
     | succ i =>
       have h2 : coeff (0 :: pmulRaw ([] : List Int) p) (i + 1) = 0 := rfl
       show (1 : Int) * coeff p (i + 1) + coeff (0 :: pmulRaw ([] : List Int) p) (i + 1)
@@ -386,11 +386,11 @@ theorem coeff_pmulRaw_xpow (c : Nat) (p : List Int) (i : Nat) :
       rw [show coeff (0 :: pmulRaw (xpow c) p) (i + 1) = coeff (pmulRaw (xpow c) p) i from rfl, ih i,
         hz (i + 1)]
       by_cases hc : c ≤ i
-      · rw [if_pos hc, if_pos (show c + 1 ≤ i + 1 by omega)]
+      · rw [ite_eq_left hc, ite_eq_left (show c + 1 ≤ i + 1 by omega)]
         show (0 : Int) + coeff p (i - c) = coeff p (i + 1 - (c + 1))
         rw [show i + 1 - (c + 1) = i - c from by omega]
         omega
-      · rw [if_neg hc, if_neg (show ¬c + 1 ≤ i + 1 by omega)]
+      · rw [ite_eq_right hc, ite_eq_right (show ¬c + 1 ≤ i + 1 by omega)]
         rfl
 
 /-- The `tau_l` coefficient action: gathers coefficients whose index is a multiple of `l`. -/
@@ -399,8 +399,8 @@ theorem coeff_tau (l : Nat) (hl : 0 < l) (p : List Int) (i : Nat) :
   induction p generalizing i with
   | nil =>
     by_cases hd : l ∣ i
-    · rw [if_pos hd]; cases i <;> rfl
-    · rw [if_neg hd]; rfl
+    · rw [ite_eq_left hd]; cases i <;> rfl
+    · rw [ite_eq_right hd]; rfl
   | cons c t ih =>
     have key : ∀ j, coeff (substRaw (xpow l) t) j = coeff (tau l t) j := fun j => rfl
     show coeff (pnorm (paddRaw [c] (pmulRaw (xpow l) (substRaw (xpow l) t)))) i = _
@@ -409,21 +409,21 @@ theorem coeff_tau (l : Nat) (hl : 0 < l) (p : List Int) (i : Nat) :
     | zero =>
       show coeff [c] 0 + coeff (pmulRaw (xpow l) (substRaw (xpow l) t)) 0
         = if l ∣ 0 then coeff (c :: t) (0 / l) else 0
-      rw [coeff_pmulRaw_xpow l (substRaw (xpow l) t) 0, if_neg (show ¬l ≤ 0 by omega),
-        if_pos (Nat.dvd_zero l), show 0 / l = 0 from Nat.zero_div l]
+      rw [coeff_pmulRaw_xpow l (substRaw (xpow l) t) 0, ite_eq_right (show ¬l ≤ 0 by omega),
+        ite_eq_left (Nat.dvd_zero l), show 0 / l = 0 from Nat.zero_div l]
       show (c : Int) + 0 = c
       omega
     | succ i =>
       rw [show coeff [c] (i + 1) = 0 from rfl,
         coeff_pmulRaw_xpow l (substRaw (xpow l) t) (i + 1), key]
       by_cases hlile : l ≤ i + 1
-      · rw [if_pos hlile]
+      · rw [ite_eq_left hlile]
         by_cases hd : l ∣ i + 1
         · have hd2 : l ∣ i + 1 - l := by
             rcases hd with ⟨w, hw⟩
             refine ⟨w - 1, ?_⟩
             rw [hw, ← Nat.mul_sub_one l w]
-          rw [if_pos hd, ih (i + 1 - l), if_pos hd2]
+          rw [ite_eq_left hd, ih (i + 1 - l), ite_eq_left hd2]
           rcases hd with ⟨w, hw⟩
           have hw1 : 1 ≤ w := by
             rcases Nat.eq_zero_or_pos w with hw0 | hw0
@@ -436,16 +436,16 @@ theorem coeff_tau (l : Nat) (hl : 0 < l) (p : List Int) (i : Nat) :
           rw [hdiv1, hdiv2, show w = (w - 1) + 1 from by omega]
           show (0 : Int) + coeff t (w - 1) = coeff t (w - 1)
           omega
-        · rw [if_neg hd, ih (i + 1 - l)]
+        · rw [ite_eq_right hd, ih (i + 1 - l)]
           have hd2 : ¬l ∣ i + 1 - l := by
             intro hc
             refine hd ?_
             rw [show i + 1 = (i + 1 - l) + l from by omega]
             exact Nat.dvd_add hc (Nat.dvd_refl l)
-          rw [if_neg hd2]
+          rw [ite_eq_right hd2]
           show (0 : Int) + 0 = 0
           omega
-      · rw [if_neg hlile, if_neg (show ¬l ∣ i + 1 by
+      · rw [ite_eq_right hlile, ite_eq_right (show ¬l ∣ i + 1 by
           intro hc; exact hlile (Nat.le_of_dvd (Nat.succ_pos i) hc))]
         show (0 : Int) + 0 = 0
         omega
@@ -468,16 +468,16 @@ theorem coeff_pmul_const (c : Int) (p : List Int) (k : Nat) :
     have hjr : j < k + 1 := List.mem_range.mp hj
     by_cases h : k - j = 0
     · have hjk : j = k := by omega
-      rw [h, if_pos hjk]
+      rw [h, ite_eq_left hjk]
       rfl
     · have hjk : ¬j = k := by omega
       have hcz : coeff [c] (k - j) = 0 := by
         cases hh : (k - j) with
         | zero => rw [hh] at h; omega
         | succ m => rfl
-      rw [hcz, if_neg hjk]
+      rw [hcz, ite_eq_right hjk]
       simp
-  rw [hm, sum_map_ite_eq, if_pos (Nat.lt_succ_self k)]
+  rw [hm, sum_map_ite_eq, ite_eq_left (Nat.lt_succ_self k)]
 
 theorem tau_cons (l : Nat) (hl : 0 < l) (c : Int) (t : List Int) :
     tau l (c :: t) = padd [c] (pmul (xpow l) (tau l t)) := by
@@ -487,12 +487,12 @@ theorem tau_cons (l : Nat) (hl : 0 < l) (c : Int) (t : List Int) :
     by_cases hd : l ∣ i
     · cases i with
       | zero =>
-        rw [if_pos (Nat.dvd_zero l), if_neg (show ¬l ≤ 0 by omega), Nat.zero_div]
+        rw [ite_eq_left (Nat.dvd_zero l), ite_eq_right (show ¬l ≤ 0 by omega), Nat.zero_div]
         show (c : Int) = c + 0
         omega
       | succ i =>
         have hle : l ≤ i + 1 := Nat.le_of_dvd (Nat.succ_pos i) hd
-        rw [if_pos hd, if_pos hle]
+        rw [ite_eq_left hd, ite_eq_left hle]
         rcases hd with ⟨w, hw⟩
         have hw1 : 1 ≤ w := by
           rcases Nat.eq_zero_or_pos w with hw0 | hw0
@@ -505,27 +505,27 @@ theorem tau_cons (l : Nat) (hl : 0 < l) (c : Int) (t : List Int) :
         have hdivw : (i + 1 - l) / l = w - 1 := by
           have hsub : i + 1 - l = l * (w - 1) := by rw [hw, ← Nat.mul_sub_one l w]
           rw [hsub]; exact Nat.mul_div_cancel_left (w - 1) hl
-        rw [if_pos hd2, hdivw, hdivi]
+        rw [ite_eq_left hd2, hdivw, hdivi]
         show coeff (c :: t) w = coeff [c] (i + 1) + coeff t (w - 1)
         rw [show w = (w - 1) + 1 from by omega]
         show coeff t (w - 1) = coeff [c] (i + 1) + coeff t (w - 1)
         have hci : coeff [c] (i + 1) = 0 := rfl
         omega
-    · rw [if_neg hd]
+    · rw [ite_eq_right hd]
       have hne : coeff [c] i = 0 := by
         cases i with
         | zero => exact absurd (Nat.dvd_zero l) hd
         | succ k => rfl
       by_cases hle : l ≤ i
-      · rw [if_pos hle]
+      · rw [ite_eq_left hle]
         have hnl : ¬l ∣ i - l := by
           intro hc
           refine hd ?_
           rw [show i = (i - l) + l from by omega]
           exact Nat.dvd_add hc (Nat.dvd_refl l)
-        rw [if_neg hnl, hne]
+        rw [ite_eq_right hnl, hne]
         rfl
-      · rw [if_neg hle, hne]
+      · rw [ite_eq_right hle, hne]
         rfl
   exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (padd_pnorm_fixed _ _)
 
@@ -535,8 +535,8 @@ theorem coeff_tau_nil (l : Nat) (i : Nat) : coeff (tau l ([] : List Int)) i = 0 
   | inr h =>
     rw [coeff_tau l h [] i]
     by_cases hd : l ∣ i
-    · rw [if_pos hd]; cases (i / l) <;> rfl
-    · rw [if_neg hd]
+    · rw [ite_eq_left hd]; cases (i / l) <;> rfl
+    · rw [ite_eq_right hd]
 
 theorem tau_scalar (l : Nat) (hl : 0 < l) (c : Int) (p : List Int) :
     tau l (pmul [c] p) = pmul [c] (tau l p) := by
@@ -573,13 +573,13 @@ theorem tau_X (l : Nat) (hl : 0 < l) (p : List Int) :
     intro i
     rw [coeff_tau l hl, coeff_pmul_xpow, coeff_pmul_xpow, coeff_tau l hl p]
     by_cases hd : l ∣ i
-    · rw [if_pos hd]
+    · rw [ite_eq_left hd]
       cases i with
       | zero =>
-        rw [Nat.zero_div, if_neg (show ¬(1 : Nat) ≤ 0 by omega), if_neg (show ¬l ≤ 0 by omega)]
+        rw [Nat.zero_div, ite_eq_right (show ¬(1 : Nat) ≤ 0 by omega), ite_eq_right (show ¬l ≤ 0 by omega)]
       | succ i =>
         have hle : l ≤ i + 1 := Nat.le_of_dvd (Nat.succ_pos i) hd
-        rw [if_pos hle]
+        rw [ite_eq_left hle]
         rcases hd with ⟨w, hw⟩
         have hw1 : 1 ≤ w := by
           rcases Nat.eq_zero_or_pos w with hw0 | hw0
@@ -592,16 +592,16 @@ theorem tau_X (l : Nat) (hl : 0 < l) (p : List Int) :
         have hdivw : (i + 1 - l) / l = w - 1 := by
           have hsub : i + 1 - l = l * (w - 1) := by rw [hw, ← Nat.mul_sub_one l w]
           rw [hsub]; exact Nat.mul_div_cancel_left (w - 1) hl
-        rw [hdivi, hdivw, if_pos (show (1 : Nat) ≤ w by omega), if_pos hd2]
-    · rw [if_neg hd]
+        rw [hdivi, hdivw, ite_eq_left (show (1 : Nat) ≤ w by omega), ite_eq_left hd2]
+    · rw [ite_eq_right hd]
       by_cases hle : l ≤ i
       · have hnl : ¬l ∣ i - l := by
           intro hc
           refine hd ?_
           rw [show i = (i - l) + l from by omega]
           exact Nat.dvd_add hc (Nat.dvd_refl l)
-        rw [if_pos hle, if_neg hnl]
-      · rw [if_neg hle]
+        rw [ite_eq_left hle, ite_eq_right hnl]
+      · rw [ite_eq_right hle]
   exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (pmul_pnorm_fixed _ _)
 
 theorem map_range_sub_rev (n : Nat) :
@@ -632,7 +632,7 @@ theorem pmul_assoc_xpow (c : Nat) (A B : List Int) :
       rw [coeff_pmul_xpow]
     rw [coeff_pmul, hreshape, coeff_pmul_xpow]
     by_cases hc : c ≤ i
-    · rw [if_pos hc, coeff_pmul A B (i - c)]
+    · rw [ite_eq_left hc, coeff_pmul A B (i - c)]
       have hkey1 : (i + 1 - c) + c = i + 1 := by omega
       have hsplit : List.range (i + 1)
           = (List.range (i + 1 - c)) ++ ((List.range c).map (fun m => (i + 1 - c) + m)) := by
@@ -650,7 +650,7 @@ theorem pmul_assoc_xpow (c : Nat) (A B : List Int) :
         intro m hm
         have hm2 : m < c := List.mem_range.mp hm
         have hkey : ¬c ≤ i - ((i + 1 - c) + m) := by omega
-        rw [if_neg hkey]
+        rw [ite_eq_right hkey]
         simp
       rw [hztail, Int.add_zero, show i + 1 - c = (i - c) + 1 from by omega]
       apply congrArg List.sum
@@ -662,12 +662,12 @@ theorem pmul_assoc_xpow (c : Nat) (A B : List Int) :
       show (if c ≤ i - j then coeff A (i - j - c) else 0) * coeff B j
         = coeff A ((i - c) - j) * coeff B j
       have hkey : c ≤ i - j := by omega
-      rw [if_pos hkey, show i - j - c = (i - c) - j from by omega]
-    · rw [if_neg hc]
+      rw [ite_eq_left hkey, show i - j - c = (i - c) - j from by omega]
+    · rw [ite_eq_right hc]
       apply sum_map_zero
       intro j hj
       have hjr : j < i + 1 := List.mem_range.mp hj
-      rw [if_neg (show ¬c ≤ i - j by omega)]
+      rw [ite_eq_right (show ¬c ≤ i - j by omega)]
       simp
   exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (pmul_pnorm_fixed _ _)
 
@@ -679,7 +679,7 @@ theorem pmul_cons_eq (a : Int) (p q : List Int) :
     cases i with
     | zero =>
       rw [List.range_one, List.map_singleton, List.sum_singleton, show (0 : Nat) - 0 = 0 from rfl,
-        if_neg (show ¬(1 : Nat) ≤ 0 by omega)]
+        ite_eq_right (show ¬(1 : Nat) ≤ 0 by omega)]
       show (a : Int) * coeff q 0 = a * coeff q 0 + 0
       omega
     | succ i =>
@@ -695,7 +695,7 @@ theorem pmul_cons_eq (a : Int) (p q : List Int) :
         rw [show i + 1 - j = (i - j) + 1 from by omega]
         rfl
       rw [hfront, show coeff (a :: p) 0 = a from rfl,
-        if_pos (show (1 : Nat) ≤ i + 1 from Nat.succ_le_succ (Nat.zero_le i))]
+        ite_eq_left (show (1 : Nat) ≤ i + 1 from Nat.succ_le_succ (Nat.zero_le i))]
       omega
   exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (padd_pnorm_fixed _ _)
 
