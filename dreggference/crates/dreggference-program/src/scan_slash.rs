@@ -127,7 +127,10 @@ fn judge(program: &Address, accounts: &[AccountView], now: u64) -> Result<Convic
     let data = accounts[acc::SLASH_EVIDENCE].try_borrow()?;
     let (dispute, opening) = split_payload(&data[ScanEvidenceHeader::LEN..])
         .ok_or(err(DreggError::ScanEvidenceInvalid))?;
-    let args = OpenBondDisputeArgsRef::decode(dispute).ok_or(err(DreggError::ScanEvidenceInvalid))?;
+    let args = match OpenBondDisputeArgsRef::decode_in(dispute) {
+        Some((args, _)) => args,
+        None => OpenBondDisputeArgsRef::decode(dispute).ok_or(err(DreggError::ScanEvidenceInvalid))?,
+    };
     if args.b_star_opening.is_some() {
         return Err(err(DreggError::ScanEvidenceInvalid));
     }
