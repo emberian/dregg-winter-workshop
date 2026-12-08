@@ -19,6 +19,32 @@ use dark_3pc_core::par::{par_chunks_mut, par_map};
 
 const ROW_TILE: usize = 256;
 
+/// Exact IEEE-754 binary16 to binary32 conversion using integer bit operations only.
+#[inline(always)]
+pub fn f16_to_f32_fast(h: u16) -> f32 {
+    let s = u32::from(h & 0x8000) << 16;
+    let e = u32::from((h >> 10) & 0x1f);
+    let m = u32::from(h & 0x03ff);
+    if e == 0 {
+        if m == 0 {
+            f32::from_bits(s)
+        } else {
+            let shift = m.leading_zeros() - 21;
+            let norm_m = (m << shift) & 0x03ff;
+            let f_exp = 113u32 - shift;
+            f32::from_bits(s | (f_exp << 23) | (norm_m << 13))
+        }
+    } else if e == 31 {
+        if m == 0 {
+            f32::from_bits(s | 0x7f80_0000)
+        } else {
+            f32::NAN
+        }
+    } else {
+        f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+    }
+}
+
 /// Pre-quantized, stride-4 deinterleaved single-token activation for shuffle-free 2-bit ternary dot
 /// products (`|x| <= 127` uses 1 pass; `|x| <= 16383` uses exact `(x_hi << 7) + x_lo` split).
 struct PreparedTernaryAct {
@@ -810,7 +836,7 @@ pub fn apply_packed_ternary_quantized(proj: &PackedTernary, x: &[f32], b_act: u8
 
 /// Comparison matching [`crate::model_full::argmax_margin`] (lowest index wins on ties, ignores NaNs).
 #[inline(always)]
-fn better_logit_low_tie(cand_idx: u32, cand_val: f32, best_idx: u32, best_val: f32) -> bool {
+pub fn better_logit(cand_idx: u32, cand_val: f32, best_idx: u32, best_val: f32) -> bool {
     if cand_val.is_nan() {
         return false;
     }
@@ -822,20 +848,20 @@ fn better_logit_low_tie(cand_idx: u32, cand_val: f32, best_idx: u32, best_val: f
 }
 
 #[inline]
-fn topk_push_low_tie(buf: &mut Vec<(u32, f32)>, top_k: usize, idx: u32, val: f32) {
+pub fn topk_push(buf: &mut Vec<(u32, f32)>, top_k: usize, idx: u32, val: f32) {
     if top_k == 0 || val.is_nan() {
         return;
     }
     if buf.len() == top_k {
         let &(w_idx, w_val) = buf.last().unwrap();
-        if !better_logit_low_tie(idx, val, w_idx, w_val) {
+        if !better_logit(idx, val, w_idx, w_val) {
             return;
         }
     }
     let mut pos = buf.len();
     while pos > 0 {
         let (p_idx, p_val) = buf[pos - 1];
-        if better_logit_low_tie(idx, val, p_idx, p_val) {
+        if better_logit(idx, val, p_idx, p_val) {
             pos -= 1;
         } else {
             break;
@@ -847,6 +873,32 @@ fn topk_push_low_tie(buf: &mut Vec<(u32, f32)>, top_k: usize, idx: u32, val: f32
         buf.pop();
         buf.insert(pos, (idx, val));
     }
+}
+
+/// Canonical Bonsai argmax: NaNs are ignored, larger `total_cmp` wins, and an exact tie selects the
+/// lowest token index on every engine and every parallel tiling.
+pub fn argmax_f32_fast(v: &[f32]) -> (u32, f32) {
+    let mut best: Option<(u32, f32)> = None;
+    for (i, &val) in v.iter().enumerate() {
+        if val.is_nan() {
+            continue;
+        }
+        let idx = i as u32;
+        if best.is_none_or(|(bi, bv)| better_logit(idx, val, bi, bv)) {
+            best = Some((idx, val));
+        }
+    }
+    best.unwrap_or((0, f32::NEG_INFINITY))
+}
+
+/// Canonical top-K over a logit slice, ordered by descending logit then ascending token index.
+pub fn topk_f32_fast(v: &[f32], top_k: usize) -> Vec<(u32, f32)> {
+    let k = top_k.min(v.len());
+    let mut out = Vec::with_capacity(k);
+    for (i, &val) in v.iter().enumerate() {
+        topk_push(&mut out, k, i as u32, val);
+    }
+    out
 }
 
 /// Fused single-pass quantized `PackedTernary` `lm_head` + greedy argmax (zero logit allocation,
@@ -870,7 +922,7 @@ pub fn apply_packed_ternary_quantized_argmax(proj: &PackedTernary, x: &[f32], b_
             let idx = (j0 + off) as u32;
             match best {
                 None => best = Some((idx, val)),
-                Some((bi, bv)) if better_logit_low_tie(idx, val, bi, bv) => best = Some((idx, val)),
+                Some((bi, bv)) if better_logit(idx, val, bi, bv) => best = Some((idx, val)),
                 _ => {}
             }
         }
@@ -880,7 +932,7 @@ pub fn apply_packed_ternary_quantized_argmax(proj: &PackedTernary, x: &[f32], b_
     for cand in per.into_iter().flatten() {
         match best {
             None => best = Some(cand),
-            Some((bi, bv)) if better_logit_low_tie(cand.0, cand.1, bi, bv) => best = Some(cand),
+            Some((bi, bv)) if better_logit(cand.0, cand.1, bi, bv) => best = Some(cand),
             _ => {}
         }
     }
@@ -915,14 +967,14 @@ pub fn apply_packed_ternary_quantized_topk(
         eval_packed_quant_tile(proj, &prep, j0, dst);
         let mut local = Vec::with_capacity(k_keep.min(count));
         for (off, &val) in dst.iter().enumerate() {
-            topk_push_low_tie(&mut local, k_keep, (j0 + off) as u32, val);
+            topk_push(&mut local, k_keep, (j0 + off) as u32, val);
         }
         local
     });
     let mut merged = Vec::with_capacity(k_keep);
     for local in per {
         for (idx, val) in local {
-            topk_push_low_tie(&mut merged, k_keep, idx, val);
+            topk_push(&mut merged, k_keep, idx, val);
         }
     }
     merged
@@ -937,6 +989,19 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         *s
+    }
+
+    #[test]
+    fn canonical_argmax_and_topk_use_lowest_token_on_exact_ties() {
+        let logits = [f32::NAN, 2.0, -0.0, 2.0, 2.0, 0.0];
+        assert_eq!(argmax_f32_fast(&logits), (1, 2.0));
+        assert_eq!(topk_f32_fast(&logits, 3), vec![(1, 2.0), (3, 2.0), (4, 2.0)]);
+        assert_eq!(argmax_f32_fast(&[f32::NAN]), (0, f32::NEG_INFINITY));
+        assert_eq!(f16_to_f32_fast(0x3c00).to_bits(), 1.0f32.to_bits());
+        assert_eq!(f16_to_f32_fast(0x0001).to_bits(), 2.0f32.powi(-24).to_bits());
+        assert_eq!(f16_to_f32_fast(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(f16_to_f32_fast(0x7c00).to_bits(), f32::INFINITY.to_bits());
+        assert!(f16_to_f32_fast(0x7e00).is_nan());
     }
 
     fn synth_packed_ternary(rows: usize, cols: usize, seed: &mut u64) -> PackedTernary {

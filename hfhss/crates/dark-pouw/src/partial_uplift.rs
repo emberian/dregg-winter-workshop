@@ -39,7 +39,7 @@ use crate::c127_coeff_gemm::{
     switch_slot_error, CkksChannelCt, CkksEngine, CkksServerKeys,
 };
 use crate::c127_ctct_lora::{
-    zeroize_slice, C127Ring, KeyShape, KsKey, RVecCt, SecretKey, Shape, DEG_W,
+    zeroize_slice, C127Ring, KeyShape, KsKey, QpPair, RVecCt, SecretKey, Shape, DEG_W,
 };
 use crate::par::{par_chunks_mut, par_map};
 use crate::single_server_fhe::{
@@ -73,22 +73,37 @@ pub fn public_subgaussian_round_factor() -> f64 {
 /// multiplicative identity on `O_W`, multiplying `a_0 * s` acts independently on every `W`-slice
 /// with deterministic coefficient bound `||a_0 * s||_inf <= h * ||a_0||_inf` (`|I| <= h / 2 + 1`)!
 pub fn keygen_sparse_subring_1ow(ring: &C127Ring, h_hamming: usize, seeds: &SeedSource) -> SecretKey {
+    keygen_sparse_subring_stride(ring, h_hamming, ring.n, seeds)
+}
+
+/// [`keygen_sparse_subring_1ow`] inside the subring `R_sub = O_W[Y]/(Y^{n_sub} + 1)`, `Y = X^{n / n_sub}`:
+/// the `h` nonzero `X`-coefficients sit at multiples of `n / n_sub`, so the key is the monomial embedding
+/// `iota(s_sub)` of a sparse `R_sub` key (`n_sub = n` is the full ring, with the same transcript).
+pub fn keygen_sparse_subring_stride(ring: &C127Ring, h_hamming: usize, n_sub: usize, seeds: &SeedSource) -> SecretKey {
     let n = ring.n;
-    assert!(h_hamming >= 1 && h_hamming <= n, "h_hamming = {h_hamming} must be in 1..={n}");
+    assert!(
+        n_sub >= 2 && n_sub.is_power_of_two() && n % n_sub == 0,
+        "n_sub = {n_sub} must be a power of two in 2..={n} dividing n"
+    );
+    assert!(h_hamming >= 1 && h_hamming <= n_sub, "h_hamming = {h_hamming} must be in 1..={n_sub}");
+    let stride = n / n_sub;
     let mut seed = seeds.draw(b"hfhss/partial-uplift/sk-sparse-1ow");
     let mut h_ts = Ts::new(ds::KEYGEN);
     h_ts.absorb(&seed)
         .absorb(b"hfhss/partial-uplift/sk-sparse-1ow/v1")
         .absorb_u64(n as u64)
         .absorb_u64(h_hamming as u64);
+    if n_sub != n {
+        h_ts.absorb(b"subring").absorb_u64(n_sub as u64);
+    }
     let mut st = h_ts.reader();
-    let mut pos: Vec<u32> = (0..n as u32).collect();
+    let mut pos: Vec<u32> = (0..n_sub as u32).collect();
     let mut s_x = vec![0i8; n];
     for i in 0..h_hamming {
-        let j = i + st.next_below((n - i) as u64) as usize;
+        let j = i + st.next_below((n_sub - i) as u64) as usize;
         pos.swap(i, j);
         let sign = 1i8 - 2 * ((st.next_byte() & 1) as i8);
-        s_x[pos[i] as usize] = sign;
+        s_x[pos[i] as usize * stride] = sign;
     }
     // `1_{O_W} = -sum_{w=0}^{17} eta_w`, so coefficient `(w, i)` of `s_0(X) * 1_{O_W}` is `-s_x[i]`.
     let mut s = vec![0i8; ring.rlen()];
@@ -430,15 +445,81 @@ fn solve_weighted_ls_odd(xs: &[f64], ys: &[f64], w: &[f64], scale: f64, n_terms:
 /// - `ckks`: standard `s_dense^2` relin + optional causal shift keys,
 /// - `encap_ks`: `sk_sparse -> sk_dense` switching key at `Q_L`,
 /// - `trace_x_keys`: `log2(n)` Galois keys for `Trace_X` (`X -> X^{-1}` and `X -> X^{5^{2^j}}`),
-/// - `w_rot_keys`: `17` cyclic `W`-rotation keys `(h = 1, rot = 1..18)` for hoisted `CoeffToSlot_W`.
+/// - `w_rot_keys`: cyclic `W`-rotation keys `(h = 1, rot)` keyed by `rot`, exactly
+///   [`CoeffToSlotWPlan::rotations`] of every plan the keys were generated for (`7` for the default
+///   `6 x 3` plan, `17` for [`CoeffToSlotWPlan::DIRECT_18`]),
+/// - `cts_plan`: the plan [`PartialUpliftServer::uplift_1limb_to_fast30`] evaluates `CoeffToSlot_W` with.
 pub struct UpliftServerKeys {
     pub ckks: CkksServerKeys,
     pub encap_ks: KsKey,
     pub trace_x_keys: BTreeMap<usize, KsKey>,
-    pub w_rot_keys: Vec<KsKey>,
+    pub w_rot_keys: BTreeMap<usize, KsKey>,
+    pub cts_plan: CoeffToSlotWPlan,
+}
+
+/// Baby-step/giant-step factorization of the `18`-diagonal `CoeffToSlot_W` over `Gal(O_W/Q) = Z_18`.
+///
+/// Diagonal `r = baby * j + i` (`i < baby`, `j < giant`) is applied as
+/// `sum_j rho^{baby j}( sum_i rho^{-baby j}(D_r) * rho^i(ct) )`: the `baby - 1` baby rotations share one
+/// hoisted `ModUp` of `a` and stay in the extended `Q P` basis; each giant step `j >= 1` takes one
+/// `ModDown` of its inner sum's `a` component (its `b` component stays in `Q P` and is permuted
+/// directly), one `ModUp`, and one key switch that accumulates into the same `Q P` accumulator, which
+/// is brought down once at the end (double hoisting). The plaintext rotations `rho^{-baby j}(D_r)` are
+/// public and free. Key switches: `(baby - 1) + (giant - 1)`; the plaintext-diagonal products stay `18`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoeffToSlotWPlan {
+    pub baby: usize,
+    pub giant: usize,
+}
+
+impl CoeffToSlotWPlan {
+    /// `18 = 6 * 3`: `5` baby + `2` giant = `7` key switches and `7` keys, `2` giant `ModUp`s.
+    pub const BSGS_6X3: Self = Self { baby: 6, giant: 3 };
+    /// `18 <= 5 * 4`: `4` baby + `3` giant = `7` key switches and `7` keys, `3` giant `ModUp`s.
+    pub const BSGS_5X4: Self = Self { baby: 5, giant: 4 };
+    /// The single-level hoisted reference: `17` key switches and `17` keys, no giant step.
+    pub const DIRECT_18: Self = Self { baby: DEG_W, giant: 1 };
+
+    pub fn new(baby: usize, giant: usize) -> Result<Self, String> {
+        if baby == 0 || baby > DEG_W || giant == 0 || baby * giant < DEG_W || baby * (giant - 1) >= DEG_W {
+            return Err(format!(
+                "CoeffToSlot_W plan {baby} x {giant} must cover the {DEG_W} diagonals with a non-empty last giant step"
+            ));
+        }
+        Ok(Self { baby, giant })
+    }
+
+    /// Distinct `W`-rotation amounts the plan key-switches by: baby `1..baby`, then giant `baby * j`.
+    pub fn rotations(&self) -> Vec<usize> {
+        let mut r: Vec<usize> = (1..self.baby).chain((1..self.giant).map(|j| self.baby * j)).collect();
+        r.sort_unstable();
+        r.dedup();
+        r
+    }
+
+    pub fn key_switches(&self) -> usize {
+        (self.baby - 1) + (self.giant - 1)
+    }
+
+    /// `ModUp`s of a full `Q` ciphertext component (`1` hoisted baby `ModUp` + `1` per giant step).
+    pub fn mod_ups(&self) -> usize {
+        self.giant
+    }
+
+    /// `ModDown`s of one `Q P` component (`1` per giant step of `a`, `2` for the final accumulator).
+    pub fn mod_downs(&self) -> usize {
+        (self.giant - 1) + 2
+    }
+}
+
+impl Default for CoeffToSlotWPlan {
+    fn default() -> Self {
+        Self::BSGS_6X3
+    }
 }
 
 impl UpliftServerKeys {
+    /// Keys for the default [`CoeffToSlotWPlan::BSGS_6X3`] `CoeffToSlot_W`.
     pub fn gen(
         ring: &C127Ring,
         sk_dense: &SecretKey,
@@ -446,6 +527,30 @@ impl UpliftServerKeys {
         max_taps: usize,
         seeds: &SeedSource,
     ) -> Self {
+        Self::gen_for_cts_plans(ring, sk_dense, sk_sparse, max_taps, &[CoeffToSlotWPlan::default()], ring.n, seeds)
+    }
+
+    /// Keys covering the union of `plans`' `W`-rotations (`plans[0]` becomes [`Self::cts_plan`]) and the
+    /// `log2(trace_n)` `Trace_X` steps of a `trace_n`-dimensional ingress (`trace_n = n`, or `n_sub` for a
+    /// [`SubringIngress1Limb`]).
+    pub fn gen_for_cts_plans(
+        ring: &C127Ring,
+        sk_dense: &SecretKey,
+        sk_sparse: &SecretKey,
+        max_taps: usize,
+        plans: &[CoeffToSlotWPlan],
+        trace_n: usize,
+        seeds: &SeedSource,
+    ) -> Self {
+        assert!(
+            trace_n >= 2 && trace_n.is_power_of_two() && ring.n % trace_n == 0,
+            "trace_n = {trace_n} must be a power of two dividing n = {}",
+            ring.n
+        );
+        assert!(!plans.is_empty(), "at least one CoeffToSlot_W plan");
+        for p in plans {
+            CoeffToSlotWPlan::new(p.baby, p.giant).expect("valid CoeffToSlot_W plan");
+        }
         let ckks = CkksServerKeys::gen(ring, sk_dense, max_taps.max(1), seeds);
         let lay = &ckks.layout;
         let encap_ks = KsKey::gen_layout_reserved(
@@ -474,20 +579,24 @@ impl UpliftServerKeys {
         insert_x(two_n - 1);
         let mut step = 1usize;
         let mut h_pow = 5usize % two_n;
-        while step < ring.n / 2 {
+        while step < trace_n / 2 {
             insert_x(h_pow);
             h_pow = (h_pow * h_pow) % two_n;
             step <<= 1;
         }
-        // `W`-rotations `(h = 1, rot = 1..DEG_W)` for hoisted `CoeffToSlot_W`.
-        let w_rot_keys: Vec<KsKey> = (1..DEG_W)
+        // `W`-rotations `(h = 1, rot)` for the `CoeffToSlot_W` plans.
+        let mut rots: Vec<usize> = plans.iter().flat_map(|p| p.rotations()).collect();
+        rots.sort_unstable();
+        rots.dedup();
+        let w_rot_keys: BTreeMap<usize, KsKey> = rots
+            .into_iter()
             .map(|rot| {
                 let tgt = sk_dense.automorphism(ring, 1, rot);
                 let label = format!("uplift/w-rot/{rot}");
-                KsKey::gen_layout_reserved(ring, sk_dense, 1, &tgt, KeyShape::R, lay.clone(), seeds, label.as_bytes())
+                (rot, KsKey::gen_layout_reserved(ring, sk_dense, 1, &tgt, KeyShape::R, lay.clone(), seeds, label.as_bytes()))
             })
             .collect();
-        Self { ckks, encap_ks, trace_x_keys, w_rot_keys }
+        Self { ckks, encap_ks, trace_x_keys, w_rot_keys, cts_plan: plans[0] }
     }
 }
 
@@ -527,6 +636,75 @@ impl IngressCiphertext1Limb {
     }
 }
 
+/// Compact **1-limb subring** ingress ciphertext over `R_sub = O_W[Y]/(Y^{n_sub} + 1)` at `q_0`, encrypted under
+/// `s_sub(Y) * 1_{O_W}`. The server embeds it into `R = O_W[X]/(X^n + 1)` by the monomial map `Y -> X^{n / n_sub}`
+/// (a ring homomorphism, so `iota(b) + iota(a) iota(s_sub) = iota(b + a s_sub)`: no multiplication, only a
+/// coefficient scatter), then runs `ModRaise -> KS(iota(s_sub) -> s_dense) -> Trace_{K_sub/Q}` (`log2(n_sub)`
+/// steps: the message and the `ModRaise` wrap live on multiples of `n / n_sub`, where `X -> X^g` depends only on
+/// `g mod 2 n_sub`) -> `CoeffToSlot_W` -> `EvalWrapStrip`.
+///
+/// Wire: `32 + channels * 18 * n_sub * 30 / 8` bytes (`16.9 KiB` per channel at `n_sub = 256`). The ingress
+/// RLWE instance has dimension `18 n_sub` at modulus `q_0` with a sparse (`h`) secret; its security has to be
+/// estimated for that sparse secret, not read off the dimension-to-modulus ratio.
+#[derive(Clone)]
+pub struct SubringIngress1Limb {
+    pub channels: usize,
+    pub n_sub: usize,
+    pub q0: u64,
+    pub gap_denom: f64,
+    pub h_hamming: usize,
+    pub seed_a: Digest,
+    /// Coefficient-domain `b` of every channel in `R_sub` (`[c][w n_sub + i]`, `< q_0`).
+    pub b0_coeffs: Vec<u64>,
+    pub msg_bound: f64,
+}
+
+impl SubringIngress1Limb {
+    /// `seed_a` + bit-packed `b` residues modulo `q_0`.
+    pub fn wire_bytes(&self) -> usize {
+        let bits = 64 - self.q0.leading_zeros() as usize;
+        32 + (self.channels * DEG_W * self.n_sub * bits).div_ceil(8)
+    }
+
+    /// An equivalent full-ring, full-chain (`L` limbs of `b`) upload at `ring.n`.
+    pub fn full_chain_wire_bytes(&self, ring: &C127Ring) -> usize {
+        let bits: usize = ring.pr[..ring.l].iter().map(|p| 64 - p.p.leading_zeros() as usize).sum();
+        32 + (self.channels * ring.rlen() * bits).div_ceil(8)
+    }
+
+    pub fn compression_ratio(&self, ring: &C127Ring) -> f64 {
+        self.full_chain_wire_bytes(ring) as f64 / self.wire_bytes() as f64
+    }
+}
+
+/// Uniform `a_sub` of every channel modulo `q_0` from `seed_a` (`[c][w n_sub + i]`).
+fn expand_subring_a(seed_a: &Digest, channels: usize, n_sub: usize, q0: u64) -> Vec<u64> {
+    let len = DEG_W * n_sub;
+    let mut out = vec![0u64; channels * len];
+    par_chunks_mut(&mut out, len, |c, dst| {
+        let mut h = Ts::new(ds::KEYGEN);
+        h.absorb(seed_a).absorb(b"uplift-subring/a").absorb_u64(n_sub as u64).absorb_u64(c as u64);
+        let mut st = h.reader();
+        for v in dst {
+            *v = st.next_below(q0);
+        }
+    });
+    out
+}
+
+/// The monomial embedding `Y -> X^{n / n_sub}` of one `R_sub` coefficient vector into `R` (a scatter).
+fn embed_subring<T: Copy + Default>(src: &[T], n: usize, n_sub: usize) -> Vec<T> {
+    debug_assert_eq!(src.len(), DEG_W * n_sub);
+    let stride = n / n_sub;
+    let mut out = vec![T::default(); DEG_W * n];
+    for w in 0..DEG_W {
+        for i in 0..n_sub {
+            out[w * n + i * stride] = src[w * n_sub + i];
+        }
+    }
+    out
+}
+
 /// Strictly per-request `OneShotEphemeral` client for gap-rich 1-limb ingress uplift & 1-limb egress.
 /// Both `sk_dense` and `sk_sparse` are volatile-zeroized on [`Drop`], and [`Self::decrypt_once_egress`]
 /// consumes `self` by value so cross-request key reuse is a compile-time error (`0` `Flooded60` cost!).
@@ -534,6 +712,8 @@ pub struct OneShotUpliftClient<'r> {
     pub eng: &'r CkksEngine<'r>,
     pub profile: SingleServerProfile,
     pub h_hamming: usize,
+    /// Ingress subring dimension: `n` for [`IngressCiphertext1Limb`], `n_sub < n` for [`SubringIngress1Limb`].
+    pub n_sub: usize,
     sk_dense: SecretKey,
     sk_sparse: SecretKey,
     inputs_encrypted: Cell<u64>,
@@ -548,15 +728,68 @@ impl<'r> OneShotUpliftClient<'r> {
         max_taps: usize,
         seeds: &SeedSource,
     ) -> Result<(Self, UpliftServerKeys), String> {
+        Self::new_with_cts_plans(eng, profile, policy, h_hamming, max_taps, &[CoeffToSlotWPlan::default()], seeds)
+    }
+
+    /// A client for [`SubringIngress1Limb`] ingress over `R_sub = O_W[Y]/(Y^{n_sub} + 1)`, `Y = X^{n / n_sub}`:
+    /// `sk_sparse = iota(s_sub)` and the server keys carry only the `log2(n_sub)` `Trace_X` steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_subring(
+        eng: &'r CkksEngine<'r>,
+        profile: SingleServerProfile,
+        policy: ProfilePolicy,
+        h_hamming: usize,
+        n_sub: usize,
+        max_taps: usize,
+        cts_plans: &[CoeffToSlotWPlan],
+        seeds: &SeedSource,
+    ) -> Result<(Self, UpliftServerKeys), String> {
+        Self::build(eng, profile, policy, h_hamming, n_sub, max_taps, cts_plans, seeds)
+    }
+
+    /// As [`Self::new`], with `W`-rotation keys for every plan in `cts_plans` (`cts_plans[0]` is used by the uplift).
+    pub fn new_with_cts_plans(
+        eng: &'r CkksEngine<'r>,
+        profile: SingleServerProfile,
+        policy: ProfilePolicy,
+        h_hamming: usize,
+        max_taps: usize,
+        cts_plans: &[CoeffToSlotWPlan],
+        seeds: &SeedSource,
+    ) -> Result<(Self, UpliftServerKeys), String> {
+        Self::build(eng, profile, policy, h_hamming, eng.ring.n, max_taps, cts_plans, seeds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        eng: &'r CkksEngine<'r>,
+        profile: SingleServerProfile,
+        policy: ProfilePolicy,
+        h_hamming: usize,
+        n_sub: usize,
+        max_taps: usize,
+        cts_plans: &[CoeffToSlotWPlan],
+        seeds: &SeedSource,
+    ) -> Result<(Self, UpliftServerKeys), String> {
         profile.admit(eng.ring, policy)?;
-        if h_hamming == 0 || h_hamming > eng.ring.n {
-            return Err(format!("h_hamming {h_hamming} outside 1..={}", eng.ring.n));
+        let n = eng.ring.n;
+        if n_sub < 2 || !n_sub.is_power_of_two() || n % n_sub != 0 {
+            return Err(format!("ingress subring n_sub = {n_sub} must be a power of two in 2..={n} dividing n"));
+        }
+        if cts_plans.is_empty() {
+            return Err("at least one CoeffToSlot_W plan".into());
+        }
+        for p in cts_plans {
+            CoeffToSlotWPlan::new(p.baby, p.giant)?;
+        }
+        if h_hamming == 0 || h_hamming > n_sub {
+            return Err(format!("h_hamming {h_hamming} outside 1..={n_sub}"));
         }
         let tag = 0x091F_7001_u64 ^ (eng.ring.n as u64) ^ ((h_hamming as u64) << 16);
         let sk_dense = SecretKey::keygen_with_tag(eng.ring, tag, seeds);
-        let sk_sparse = keygen_sparse_subring_1ow(eng.ring, h_hamming, seeds);
-        let keys = UpliftServerKeys::gen(eng.ring, &sk_dense, &sk_sparse, max_taps, seeds);
-        Ok((Self { eng, profile, h_hamming, sk_dense, sk_sparse, inputs_encrypted: Cell::new(0) }, keys))
+        let sk_sparse = keygen_sparse_subring_stride(eng.ring, h_hamming, n_sub, seeds);
+        let keys = UpliftServerKeys::gen_for_cts_plans(eng.ring, &sk_dense, &sk_sparse, max_taps, cts_plans, n_sub, seeds);
+        Ok((Self { eng, profile, h_hamming, n_sub, sk_dense, sk_sparse, inputs_encrypted: Cell::new(0) }, keys))
     }
 
     /// Encrypts `channels` channels of gap-rich `INT5`/`INT6` activations (`values` laid out
@@ -636,6 +869,100 @@ impl<'r> OneShotUpliftClient<'r> {
             h_hamming: self.h_hamming,
             seed_a,
             b0_eval,
+            msg_bound: max_v,
+        })
+    }
+
+    /// Encrypts `channels` channels of gap-rich activations (`[ch * 9 + w]`, `|v| <= 1`) as one
+    /// [`SubringIngress1Limb`] in `R_sub` at `q_0` (client built by [`Self::new_subring`]). The product
+    /// `a_sub * s_sub` is computed through the embedding in `R` (exact: `iota` is a ring homomorphism), and only
+    /// the `18 n_sub` subring coefficients of `b` go on the wire.
+    pub fn encrypt_1limb_subring(
+        &self,
+        values_ch_w9: &[f64],
+        channels: usize,
+        gap_denom: f64,
+        seeds: &SeedSource,
+    ) -> Result<SubringIngress1Limb, String> {
+        if values_ch_w9.len() != channels * 9 || channels == 0 {
+            return Err(format!("expected {} values (channels * 9), got {}", channels * 9, values_ch_w9.len()));
+        }
+        if !gap_denom.is_finite() || gap_denom < 4.0 {
+            return Err("gap_denom must be >= 4.0".into());
+        }
+        let max_v = values_ch_w9.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        if !max_v.is_finite() || max_v > 1.0001 {
+            return Err(format!("gap-rich ingress activation |v| = {max_v} exceeds 1.0"));
+        }
+        self.inputs_encrypted.set(self.inputs_encrypted.get() + 1);
+
+        let ring = self.eng.ring;
+        let (n, n_sub) = (ring.n, self.n_sub);
+        let (stride, sub_len) = (n / n_sub, DEG_W * n_sub);
+        let pr0 = &ring.pr[0];
+        let q0 = pr0.p;
+        let delta_in = (q0 as f64) / gap_denom;
+
+        let batch = self.sk_sparse.next_batch();
+        let raw_a = seeds.draw(b"uplift1limb-subring/seed_a");
+        let mut raw_e = seeds.draw(b"uplift1limb-subring/seed_e");
+        let mut ha = Ts::new(ds::SEED);
+        ha.absorb(&raw_a).absorb(b"uplift1limb-subring/batch_a").absorb_u64(batch).absorb_u64(n_sub as u64);
+        let seed_a = ha.digest();
+        let mut he = Ts::new(ds::NOISE);
+        he.absorb(&raw_e).absorb(b"uplift1limb-subring/batch_e").absorb_u64(batch).absorb(&seed_a);
+        let mut seed_e = he.digest();
+        zeroize_slice(&mut raw_e, 0u8);
+
+        let a_sub = expand_subring_a(&seed_a, channels, n_sub, q0);
+        let s_eval0 = &self.sk_sparse.s_eval[0];
+        let mut b0_coeffs = vec![0u64; channels * sub_len];
+        par_chunks_mut(&mut b0_coeffs, sub_len, |c, dst| {
+            let mut m = vec![0i64; sub_len];
+            for w in 0..9 {
+                m[w * n_sub] = (values_ch_w9[c * 9 + w] * delta_in).round() as i64;
+            }
+            let mut hc = Ts::new(ds::NOISE);
+            hc.absorb(&seed_e).absorb(b"uplift1limb-subring/e").absorb_u64(batch).absorb_u64(c as u64);
+            let mut st = hc.reader();
+            for ch in m.chunks_mut(4) {
+                let byte = st.next_byte();
+                for (k, v) in ch.iter_mut().enumerate() {
+                    let e = ((byte >> (2 * k)) & 1) as i64 - ((byte >> (2 * k + 1)) & 1) as i64;
+                    *v += e;
+                }
+            }
+            let mut v: Vec<u64> = embed_subring(&m, n, n_sub).iter().map(|&z| pr0.from_i64(z)).collect();
+            ring.fwd_r(0, &mut v);
+            let mut a = embed_subring(&a_sub[c * sub_len..(c + 1) * sub_len], n, n_sub);
+            ring.fwd_r(0, &mut a);
+            for (d, (&av, &sv)) in v.iter_mut().zip(a.iter().zip(s_eval0)) {
+                let prod = pr0.ctx().mul(av, sv);
+                *d = if *d >= prod { *d - prod } else { *d + q0 - prod };
+            }
+            ring.inv_r(0, &mut v);
+            for w in 0..DEG_W {
+                for i in 0..n_sub {
+                    dst[w * n_sub + i] = v[w * n + i * stride];
+                }
+            }
+            debug_assert!(
+                (0..DEG_W * n).all(|x| x % stride == 0 || v[x] == 0),
+                "subring product left the image of Y -> X^(n / n_sub)"
+            );
+            zeroize_slice(&mut m, 0i64);
+            zeroize_slice(&mut v, 0u64);
+        });
+        zeroize_slice(&mut seed_e, 0u8);
+
+        Ok(SubringIngress1Limb {
+            channels,
+            n_sub,
+            q0,
+            gap_denom,
+            h_hamming: self.h_hamming,
+            seed_a,
+            b0_coeffs,
             msg_bound: max_v,
         })
     }
@@ -819,6 +1146,12 @@ fn eval_w_const_poly(ring: &C127Ring, coef_w: &[f64; DEG_W], scale: f64, primes:
         .collect()
 }
 
+/// Diagonal scale of `CoeffToSlot_W` after `Trace_X` (which multiplies by `n`): `1 / (n * q_0 * div_r)`, so
+/// the slots hold `x / div_r` with `x = Delta_in m / q_0 + I` (`I` the `ModRaise` wrap).
+pub fn cts_w_diag_scale(n: usize, q0: u64, spec: &WrapStripSpec) -> f64 {
+    1.0 / ((n as f64) * (q0 as f64) * spec.input_div_factor())
+}
+
 /// Untrusted single-server evaluator supporting Gap-Rich 1-Limb Ingress Uplift (`ModRaise -> KS ->
 /// Trace_X -> CoeffToSlot_W -> EvalWrapStrip`), 1-Scalar `RMSNorm` Refresh, and 1-Limb Egress `ModSwitch`.
 pub struct PartialUpliftServer<'r> {
@@ -994,23 +1327,15 @@ impl<'r> PartialUpliftServer<'r> {
         out
     }
 
-    /// **Full Server-Side Gap-Rich Protocol Uplift**:
-    /// Takes a compact 1-limb [`IngressCiphertext1Limb`] (`q_0 < 2^30`) and lifts it cleanly onto the
-    /// multi-limb `Fast30` `C127` chain in slot space:
-    /// `ModRaise(q_0 -> Q_L)` -> `KS(sk_sparse -> sk_dense)` -> `Trace_X` -> `CoeffToSlot_W` -> `EvalWrapStrip`!
-    pub fn uplift_1limb_to_fast30(
-        &self,
-        ct1: &IngressCiphertext1Limb,
-        spec: &WrapStripSpec,
-    ) -> Result<CkksChannelCt, String> {
+    /// Stages 1-3 of the uplift, all at depth `0`: `ModRaise(q_0 -> Q_L)`, `KS(sk_sparse -> sk_dense)`, and
+    /// `Trace_X`. The result encrypts `n * c[w, X^0]` (scale `1`) in every `X`-slot, ready for `CoeffToSlot_W`.
+    pub fn raise_encap_trace_x(&self, ct1: &IngressCiphertext1Limb) -> Result<CkksChannelCt, String> {
         let ring = self.eng.ring;
-        let (k, n, rl, lvl0) = (ct1.channels, ring.n, ring.rlen(), ring.l);
+        let (k, n, rl) = (ct1.channels, ring.n, ring.rlen());
         if ct1.q0 != ring.pr[0].p {
             return Err("1-limb ingress prime q0 does not match ring.pr[0]".into());
         }
         let pr0 = &ring.pr[0];
-        let q0 = pr0.p as f64;
-        let lay = &self.keys.ckks.layout;
 
         // 1. `ModRaise` (`q_0 -> Q_L`): expand `a_0` from `seed_a`, lift centered `(b_0, a_0)` over `Z` to all `L` primes (`0` depth!).
         let a0_eval = RVecCt::expand_a_level(ring, &ct1.seed_a, k, 1).pop().unwrap();
@@ -1024,6 +1349,49 @@ impl<'r> PartialUpliftServer<'r> {
             ring.inv_r(0, &mut v);
             v.into_iter().map(|x| pr0.centered(x)).collect()
         });
+        self.raise_encap_trace_centered(&b_centered, &a_centered, ct1.h_hamming, n)
+    }
+
+    /// Stages 1-3 for a [`SubringIngress1Limb`]: monomial embedding `Y -> X^{n / n_sub}` of the centered
+    /// `(b, a)`, `ModRaise`, `KS(iota(s_sub) -> s_dense)`, and the `log2(n_sub)`-step `Trace_{K_sub/Q}`.
+    /// The result encrypts `n_sub * c[w, X^0]` (scale `1`).
+    pub fn raise_encap_trace_subring(&self, ct: &SubringIngress1Limb) -> Result<CkksChannelCt, String> {
+        let ring = self.eng.ring;
+        let (k, n, n_sub) = (ct.channels, ring.n, ct.n_sub);
+        if ct.q0 != ring.pr[0].p {
+            return Err("1-limb subring ingress prime q0 does not match ring.pr[0]".into());
+        }
+        if n_sub < 2 || !n_sub.is_power_of_two() || n % n_sub != 0 {
+            return Err(format!("subring n_sub = {n_sub} must be a power of two dividing n = {n}"));
+        }
+        let sub_len = DEG_W * n_sub;
+        if ct.b0_coeffs.len() != k * sub_len || ct.b0_coeffs.iter().any(|&v| v >= ct.q0) {
+            return Err(format!("subring ingress needs {} canonical residues < q0", k * sub_len));
+        }
+        let pr0 = &ring.pr[0];
+        let a_sub = expand_subring_a(&ct.seed_a, k, n_sub, ct.q0);
+        let lift = |src: &[u64]| -> Vec<Vec<i64>> {
+            par_map(k, |c| {
+                let centered: Vec<i64> = src[c * sub_len..(c + 1) * sub_len].iter().map(|&x| pr0.centered(x)).collect();
+                embed_subring(&centered, n, n_sub)
+            })
+        };
+        self.raise_encap_trace_centered(&lift(&ct.b0_coeffs), &lift(&a_sub), ct.h_hamming, n_sub)
+    }
+
+    /// `ModRaise` of centered coefficient vectors, `KS(sk_sparse -> sk_dense)`, and `Trace` over the `log2(trace_n)`
+    /// `X`-automorphisms `X -> X^{-1}`, `X -> X^{5^{2^j}}` (`2^j < trace_n / 2`).
+    fn raise_encap_trace_centered(
+        &self,
+        b_centered: &[Vec<i64>],
+        a_centered: &[Vec<i64>],
+        h_hamming: usize,
+        trace_n: usize,
+    ) -> Result<CkksChannelCt, String> {
+        let ring = self.eng.ring;
+        let (k, n, rl, lvl0) = (b_centered.len(), ring.n, ring.rlen(), ring.l);
+        let q0 = ring.pr[0].p as f64;
+        let lay = &self.keys.ckks.layout;
         let raise_part = |centered: &[Vec<i64>]| -> Vec<Vec<u64>> {
             par_map(lvl0, |j| {
                 let pr = &ring.pr[j];
@@ -1036,8 +1404,8 @@ impl<'r> PartialUpliftServer<'r> {
                 flat
             })
         };
-        let b_raise = raise_part(&b_centered);
-        let a_raise = raise_part(&a_centered);
+        let b_raise = raise_part(b_centered);
+        let a_raise = raise_part(a_centered);
 
         // 2. Sparse-to-Dense Key Switch (`sk_sparse -> sk_dense` at full `Q_L`, `0` depth!).
         let sh = Shape::RVec(k);
@@ -1054,48 +1422,77 @@ impl<'r> PartialUpliftServer<'r> {
                 b_dense[j][i] = if s >= pr.p { s - pr.p } else { s };
             }
         }
-        let max_wrap = deterministic_wrap_bound(ct1.h_hamming) as f64;
+        let max_wrap = deterministic_wrap_bound(h_hamming) as f64;
         let ks_ce = 2f64.powf(ring.ks_bound(&self.keys.encap_ks, lvl0, 1, 1));
         let s_can = public_subgaussian_round_factor();
         let mut cur = CkksChannelCt {
             ct: RVecCt { k, b: b_dense, a: a_dense, seed_a: None },
             seq_len: self.eng.enc.seq_cap(),
             scale: 1.0,
-            slot_msg_bound: (max_wrap + 1.0) * q0 * (n as f64) * self.eng.enc.phi_inf_norm(),
+            slot_msg_bound: (max_wrap + 1.0) * q0 * (trace_n as f64) * self.eng.enc.phi_inf_norm(),
             slot_err_bound: (n as f64) * self.eng.enc.phi_inf_norm() * (1.5 + ks_ce),
             err_bound: 1.5 + ks_ce,
             s_can_bound: s_can,
         };
 
-        // 3. `Trace_X`: sums over all `g in Z_{2n}^*` in `log2(n)` Galois shifts (`0` depth!),
-        //    isolating `n * sum_w Phi[l, w] * c[w, 0]` cleanly into every `X`-slot!
+        // 3. `Trace_X`: sums over `g in Z_{2 trace_n}^*` (lifted to `Z_{2n}^*`) in `log2(trace_n)` Galois shifts
+        //    (`0` depth), isolating `trace_n * sum_w Phi[l, w] * c[w, 0]` into every `X`-slot. For `trace_n < n`
+        //    this kills exactly the coefficients at nonzero multiples of `n / trace_n`, where a subring ingress
+        //    keeps its message and wrap.
         let two_n = 2 * n;
         let conj_key = self.keys.trace_x_keys.get(&(two_n - 1)).ok_or("missing conj key for Trace_X")?;
         let shifted = self.apply_automorphism(&cur, two_n - 1, 0, conj_key);
         cur = self.eng.try_add_channels(&cur, &shifted)?;
         let mut step = 1usize;
         let mut h_pow = 5usize % two_n;
-        while step < n / 2 {
+        while step < trace_n / 2 {
             let gk = self.keys.trace_x_keys.get(&h_pow).ok_or("missing Trace_X Galois key")?;
             let sh_ct = self.apply_automorphism(&cur, h_pow, 0, gk);
             cur = self.eng.try_add_channels(&cur, &sh_ct)?;
             h_pow = (h_pow * h_pow) % two_n;
             step <<= 1;
         }
+        Ok(cur)
+    }
 
-        // 4. Hoisted `CoeffToSlot_W` (`1` limb total: `lvl0 -> lvl0 - 1`!):
-        //    Encodes `D_r * (1 / (n * q_0 * div_r))` at scale `work_scale * q_top` so a single `ModDown(q_top)`
-        //    lands directly at `work_scale ~ 2^30` encrypting `t = x / div_r in [-1, 1]`!
-        let lvl_cts = cur.level();
-        let q_drop = ring.pr[lvl_cts - 1].p as f64;
-        let work_scale = self.eng.default_scale(); // `~2^30`
-        let div_r = spec.input_div_factor();
-        let diag_scale_factor = 1.0 / ((n as f64) * q0 * div_r);
-        let diags = coeff_to_slot_w_diagonals(diag_scale_factor);
+    /// `CoeffToSlot_W` (`1` limb: `lvl -> lvl - 1`) by the double-hoisted baby-step/giant-step `plan`
+    /// ([`CoeffToSlotWPlan`]). Encodes `D_r * diag_scale_factor` at scale `work_scale * q_top` so the final
+    /// `rescale` lands at `work_scale`. Every plan computes the same linear map `sum_r D_r * rho^r(ct)`; they
+    /// differ only in fresh key-switching and `ModDown` rounding noise.
+    pub fn coeff_to_slot_w(
+        &self,
+        cur: &CkksChannelCt,
+        plan: CoeffToSlotWPlan,
+        diag_scale_factor: f64,
+    ) -> Result<CkksChannelCt, String> {
+        let plan = CoeffToSlotWPlan::new(plan.baby, plan.giant)?;
+        let ring = self.eng.ring;
+        let lay = &self.keys.ckks.layout;
+        let (k, rl, lvl) = (cur.ct.k, ring.rlen(), cur.level());
+        if lvl < 2 {
+            return Err(format!("CoeffToSlot_W needs >= 2 limbs, ciphertext has {lvl}"));
+        }
+        let keys: BTreeMap<usize, &KsKey> = plan
+            .rotations()
+            .into_iter()
+            .map(|rot| {
+                self.keys
+                    .w_rot_keys
+                    .get(&rot)
+                    .map(|key| (rot, key))
+                    .ok_or_else(|| format!("missing W-rotation key {rot} for CoeffToSlot_W plan {plan:?}"))
+            })
+            .collect::<Result<_, String>>()?;
+        let sh = Shape::RVec(k);
+        let q_drop = ring.pr[lvl - 1].p as f64;
+        let work_scale = self.eng.default_scale();
         let pt_scale = work_scale * q_drop;
-        let qp = lay.qp(lvl_cts);
+        let qp = lay.qp(lvl);
         let n_sp = lay.specials.len();
-        let p_mod: Vec<u64> = (0..lvl_cts)
+        let diags = coeff_to_slot_w_diagonals(diag_scale_factor);
+        let pt_eval: Vec<Vec<Vec<u64>>> = par_map(DEG_W, |r| eval_w_const_poly(ring, &diags[r], pt_scale, &qp));
+        // `P mod q_j` (Montgomery) lifts a `Q`-basis component into the `Q P` accumulators as `P * c`.
+        let p_mod: Vec<u64> = (0..lvl)
             .map(|j| {
                 let pj = ring.pr[j].p;
                 let prod = lay.specials.iter().fold(1u64, |acc, &s| {
@@ -1105,85 +1502,166 @@ impl<'r> PartialUpliftServer<'r> {
             })
             .collect();
 
-        // Hoisted `ModUp` shared across all 17 cyclic `W`-rotations!
-        let a_digits = ring.mod_up(&cur.ct.a, sh, lay);
-        let mut acc_qp = ring.zero_qp(sh, lvl_cts, n_sp);
-        for rot in 0..DEG_W {
-            let pt_eval = eval_w_const_poly(ring, &diags[rot], pt_scale, &qp);
-            if rot == 0 {
-                for j in 0..lvl_cts {
+        // `acc[comp][pos] += pt[pos] * src[comp][pos]`, channel-blocked.
+        let mul_acc = |acc: &mut QpPair, src: &QpPair, pt: &[Vec<u64>]| {
+            for comp in 0..2 {
+                for (pos, &j) in qp.iter().enumerate() {
+                    let pr = &ring.pr[j];
+                    let (ptv, sv) = (&pt[pos], &src[comp][pos]);
+                    par_chunks_mut(&mut acc[comp][pos], rl, |c, dst| {
+                        let s = &sv[c * rl..(c + 1) * rl];
+                        for ((d, &x), &pv) in dst.iter_mut().zip(s).zip(ptv) {
+                            let t = pr.ctx().mul(x, pv);
+                            let y = *d + t;
+                            *d = if y >= pr.p { y - pr.p } else { y };
+                        }
+                    });
+                }
+            }
+        };
+
+        // Giant accumulators in `Q P`: `inner[0]` is the output accumulator, `inner[j]` the inner sum of giant `j`.
+        let mut inner: Vec<QpPair> = (0..plan.giant).map(|_| ring.zero_qp(sh, lvl, n_sp)).collect();
+        {
+            // One hoisted `ModUp` of `a` shared by every baby rotation.
+            let a_digits = ring.mod_up(&cur.ct.a, sh, lay);
+            for i in 0..plan.baby.min(DEG_W) {
+                // `rho^i(ct)` in `Q P`: `(P rho^i(b) + KS_0, KS_1)`, or `(P b, P a)` for `i = 0`.
+                let mut baby = ring.zero_qp(sh, lvl, n_sp);
+                if i > 0 {
+                    ring.ks_acc_rkey(&a_digits, sh, (1, i), |_| Some(keys[&i]), &mut baby);
+                }
+                for j in 0..lvl {
                     let pr = &ring.pr[j];
                     let pm = p_mod[j];
-                    let ptv = &pt_eval[j];
-                    for c in 0..k {
-                        let off = c * rl;
-                        for i in 0..rl {
-                            let ps = pr.ctx().mul(ptv[i], pm);
-                            let tb = pr.ctx().mul(cur.ct.b[j][off + i], ps);
-                            let ta = pr.ctx().mul(cur.ct.a[j][off + i], ps);
-                            let sb = acc_qp[0][j][off + i] + tb;
-                            acc_qp[0][j][off + i] = if sb >= pr.p { sb - pr.p } else { sb };
-                            let sa = acc_qp[1][j][off + i] + ta;
-                            acc_qp[1][j][off + i] = if sa >= pr.p { sa - pr.p } else { sa };
+                    for (comp, part) in [&cur.ct.b, &cur.ct.a].into_iter().enumerate() {
+                        if i > 0 && comp == 1 {
+                            continue;
                         }
-                    }
-                }
-            } else {
-                let gkey = &self.keys.w_rot_keys[rot - 1];
-                for j in 0..lvl_cts {
-                    let pr = &ring.pr[j];
-                    let pm = p_mod[j];
-                    let ptv = &pt_eval[j];
-                    for c in 0..k {
-                        let off = c * rl;
-                        let rb = ring.automorphism_eval(j, &cur.ct.b[j][off..off + rl], 1, rot);
-                        for i in 0..rl {
-                            let term = pr.ctx().mul(pr.ctx().mul(rb[i], ptv[i]), pm);
-                            let s = acc_qp[0][j][off + i] + term;
-                            acc_qp[0][j][off + i] = if s >= pr.p { s - pr.p } else { s };
-                        }
-                    }
-                }
-                let mut tmp = ring.zero_qp(sh, lvl_cts, n_sp);
-                ring.ks_acc_rkey(&a_digits, sh, (1, rot), |_| Some(gkey), &mut tmp);
-                for comp in 0..2 {
-                    for (pos, &j) in qp.iter().enumerate() {
-                        let pr = &ring.pr[j];
-                        let ptv = &pt_eval[pos];
-                        for c in 0..k {
-                            let off = c * rl;
-                            for i in 0..rl {
-                                let term = pr.ctx().mul(tmp[comp][pos][off + i], ptv[i]);
-                                let s = acc_qp[comp][pos][off + i] + term;
-                                acc_qp[comp][pos][off + i] = if s >= pr.p { s - pr.p } else { s };
+                        par_chunks_mut(&mut baby[comp][j], rl, |c, dst| {
+                            let src = &part[j][c * rl..(c + 1) * rl];
+                            let rotated;
+                            let src = if i == 0 {
+                                src
+                            } else {
+                                rotated = ring.automorphism_eval(j, src, 1, i);
+                                &rotated[..]
+                            };
+                            for (d, &x) in dst.iter_mut().zip(src) {
+                                let y = *d + pr.ctx().mul(x, pm);
+                                *d = if y >= pr.p { y - pr.p } else { y };
                             }
-                        }
+                        });
+                    }
+                }
+                for (g, acc) in inner.iter_mut().enumerate() {
+                    let r = plan.baby * g + i;
+                    if r >= DEG_W {
+                        continue;
+                    }
+                    // `rho^{-baby g}(D_r)`, so the giant rotation `rho^{baby g}` restores `D_r * rho^r(ct)`.
+                    let back = (DEG_W - (plan.baby * g) % DEG_W) % DEG_W;
+                    if back == 0 {
+                        mul_acc(acc, &baby, &pt_eval[r]);
+                    } else {
+                        let pt_rot: Vec<Vec<u64>> = qp
+                            .iter()
+                            .enumerate()
+                            .map(|(pos, &j)| ring.automorphism_eval(j, &pt_eval[r][pos], 1, back))
+                            .collect();
+                        mul_acc(acc, &baby, &pt_rot);
                     }
                 }
             }
         }
-        let [u0, u1] = acc_qp;
+
+        // Giant steps: `ModDown` only the inner sum's `a`; permute its `b` inside `Q P`; key-switch the
+        // `ModUp` of `a` straight into the output accumulator. The rounding `r` of that `ModDown` enters as
+        // `r * s / P` after the final `ModDown` (the size of one `ModDown` rounding error).
+        let mut giants = inner.split_off(1);
+        let mut acc = inner.pop().expect("giant step 0");
+        for (gi, inner_g) in giants.iter_mut().enumerate() {
+            let rot = plan.baby * (gi + 1);
+            let [bg, ag] = std::mem::replace(inner_g, [Vec::new(), Vec::new()]);
+            let a_q = ring.mod_down(ag, sh, 1, &lay.specials);
+            for (pos, &j) in qp.iter().enumerate() {
+                let pr = &ring.pr[j];
+                let src = &bg[pos];
+                par_chunks_mut(&mut acc[0][pos], rl, |c, dst| {
+                    let rb = ring.automorphism_eval(j, &src[c * rl..(c + 1) * rl], 1, rot);
+                    for (d, &x) in dst.iter_mut().zip(&rb) {
+                        let y = *d + x;
+                        *d = if y >= pr.p { y - pr.p } else { y };
+                    }
+                });
+            }
+            drop(bg);
+            let g_digits = ring.mod_up(&a_q, sh, lay);
+            ring.ks_acc_rkey(&g_digits, sh, (1, rot), |_| Some(keys[&rot]), &mut acc);
+        }
+
+        let [u0, u1] = acc;
         let b_cts = ring.mod_down(u0, sh, 1, &lay.specials);
         let a_cts = ring.mod_down(u1, sh, 1, &lay.specials);
-        let ks_slot = switch_slot_error(ring, &self.keys.w_rot_keys[0], self.eng.enc.phi_inf_norm(), s_can, lvl_cts);
-        let cts_slot_err = 18.0 * ks_slot;
+        let any_key = keys.values().next().copied().expect("a CoeffToSlot_W plan has at least one rotation");
+        let ks_slot = switch_slot_error(ring, any_key, self.eng.enc.phi_inf_norm(), cur.s_can_bound, lvl);
+        // One term per key switch, per giant `ModDown` of `a`, and the final `ModDown` (`18` for the direct plan).
+        let cts_slot_err = (plan.key_switches() + plan.giant) as f64 * ks_slot;
         let cts_raw = CkksChannelCt {
             ct: RVecCt { k, b: b_cts, a: a_cts, seed_a: None },
             seq_len: cur.seq_len,
-            scale: work_scale * q_drop,
+            scale: pt_scale,
             slot_msg_bound: 1.05,
             slot_err_bound: cts_slot_err,
             err_bound: self.eng.enc.phi_inv_inf_norm() * cts_slot_err,
-            s_can_bound: s_can,
+            s_can_bound: cur.s_can_bound,
         };
-        let x_slot = self.eng.rescale(&cts_raw);
+        Ok(self.eng.rescale(&cts_raw))
+    }
 
+    /// **Full Server-Side Gap-Rich Protocol Uplift**:
+    /// Takes a compact 1-limb [`IngressCiphertext1Limb`] (`q_0 < 2^30`) and lifts it cleanly onto the
+    /// multi-limb `Fast30` `C127` chain in slot space:
+    /// `ModRaise(q_0 -> Q_L)` -> `KS(sk_sparse -> sk_dense)` -> `Trace_X` -> `CoeffToSlot_W` -> `EvalWrapStrip`!
+    pub fn uplift_1limb_to_fast30(
+        &self,
+        ct1: &IngressCiphertext1Limb,
+        spec: &WrapStripSpec,
+    ) -> Result<CkksChannelCt, String> {
+        // 1-3. `ModRaise` -> `KS(sk_sparse -> sk_dense)` -> `Trace_X` (`0` depth).
+        let cur = self.raise_encap_trace_x(ct1)?;
+        // 4. Double-hoisted BSGS `CoeffToSlot_W` (`1` limb), landing at `work_scale` and encrypting `t = x / div_r`.
+        let x_slot = self.coeff_to_slot_w(&cur, self.keys.cts_plan, cts_w_diag_scale(self.eng.ring.n, ct1.q0, spec))?;
+        // 5. `EvalWrapStrip`.
+        self.eval_wrap_strip(&x_slot, spec, ct1.gap_denom)
+    }
+
+    /// The uplift of a [`SubringIngress1Limb`]: embedding + `ModRaise` + `KS(iota(s_sub) -> s_dense)` +
+    /// `log2(n_sub)`-step `Trace_{K_sub/Q}`, then the same `CoeffToSlot_W` (diagonals scaled by `1 / n_sub`) and
+    /// `EvalWrapStrip` as [`Self::uplift_1limb_to_fast30`].
+    pub fn uplift_subring_to_fast30(
+        &self,
+        ct: &SubringIngress1Limb,
+        spec: &WrapStripSpec,
+    ) -> Result<CkksChannelCt, String> {
+        let cur = self.raise_encap_trace_subring(ct)?;
+        let x_slot = self.coeff_to_slot_w(&cur, self.keys.cts_plan, cts_w_diag_scale(ct.n_sub, ct.q0, spec))?;
+        self.eval_wrap_strip(&x_slot, spec, ct.gap_denom)
+    }
+
+    /// Low-degree `EvalWrapStrip` of `CoeffToSlot_W` output `x_slot` (slots `x / div_r`, `x = Delta_in m / q_0 + I`):
+    /// `(gap_denom / 2 pi) sin(2 pi x)`, which is `m` on the gap-rich intervals.
+    pub fn eval_wrap_strip(&self, x_slot: &CkksChannelCt, spec: &WrapStripSpec, gap_denom: f64) -> Result<CkksChannelCt, String> {
+        let ring = self.eng.ring;
+        let (k, n, rl) = (x_slot.ct.k, ring.n, ring.rlen());
+        let s_can = public_subgaussian_round_factor();
+        let work_scale = self.eng.default_scale(); // `~2^30`
         // 5. Low-Degree Chebyshev `EvalWrapStrip`: strips integer wrap `I` with `sum |d| < 1.8`!
         let stripped = match spec {
             WrapStripSpec::DirectOddPoly { odd_coeffs, .. } => {
                 let mut full = vec![0.0f64; 2 * odd_coeffs.len()];
                 for (j, &cj) in odd_coeffs.iter().enumerate() {
-                    full[2 * j + 1] = cj * ct1.gap_denom;
+                    full[2 * j + 1] = cj * gap_denom;
                 }
                 let mut out = self.eval_poly_slots(&x_slot, &full);
                 out.slot_msg_bound = 1.05;
@@ -1321,8 +1799,8 @@ impl<'r> PartialUpliftServer<'r> {
                 // `r` double-angle squarings `c <- 2 c^2 - 1` (`r` depths total, `|c| <= 1.02` invariant!).
                 // On the final squaring, since `gap_denom = 10 * pi`, `(gap_denom / (2 pi)) * (2 c^2 - 1) = 10 c^2 - 5`
                 // uses an EXACT integer multiplier (`10`) with **ZERO scale loss** (`scale` stays `~2^30`)!
-                let exact_int_gain = (ct1.gap_denom / (2.0 * PI)).round();
-                let is_exact_int = (ct1.gap_denom / (2.0 * PI) - exact_int_gain).abs() < 1e-9 && exact_int_gain >= 1.0;
+                let exact_int_gain = (gap_denom / (2.0 * PI)).round();
+                let is_exact_int = (gap_denom / (2.0 * PI) - exact_int_gain).abs() < 1e-9 && exact_int_gain >= 1.0;
                 for s_idx in 0..*squarings {
                     let sq = self.eng.bilinear_gate(&c_ct, &c_ct, &self.keys.ckks);
                     if s_idx + 1 < *squarings {
@@ -1363,7 +1841,7 @@ impl<'r> PartialUpliftServer<'r> {
                     } else {
                         let two_sq = self.eng.try_add_channels(&sq, &sq)?;
                         let mut next = self.eng.add_bias_plain(&two_sq, &vec![-1.0; k]);
-                        let factor = 2.0 * PI / ct1.gap_denom;
+                        let factor = 2.0 * PI / gap_denom;
                         next.scale *= factor;
                         next.slot_msg_bound = 1.05;
                         c_ct = next;
@@ -1371,7 +1849,7 @@ impl<'r> PartialUpliftServer<'r> {
                 }
                 // Apply the exact calculus chain-rule Lipschitz bound `|d/dx (g/(2pi) sin(2pi x))| <= g`
                 // on `EvalWrapStrip` output instead of the loose `4^7 = 16,384x` step-by-step product overestimate!
-                let chain_rule_se = ct1.gap_denom * x_slot.slot_err_bound
+                let chain_rule_se = gap_denom * x_slot.slot_err_bound
                     + 32.0 * (n as f64) * self.eng.enc.phi_inf_norm() * (1.0 + s_can);
                 c_ct.slot_err_bound = c_ct.slot_err_bound.min(chain_rule_se);
                 c_ct.err_bound = c_ct.err_bound.min(self.eng.enc.phi_inv_inf_norm() * c_ct.slot_err_bound);
@@ -2145,6 +2623,138 @@ mod tests {
         let want = rmsnorm_clear_channels(&u_slots, d_model, sc, &gamma, eps);
         let acc = AccuracyMetrics::compute(&got, &want);
         assert!(acc.cosine_similarity > 0.9999, "0-RTT 1-scalar RMSNorm cos = {:.6}, max_err = {:.3e}", acc.cosine_similarity, acc.max_abs_err);
+    }
+
+    /// The double-hoisted BSGS `CoeffToSlot_W` (`6 x 3` and `5 x 4`, `7` key switches each) computes the same
+    /// slots as the direct `18`-way hoisted reference (`17` key switches) on one ciphertext under one key set,
+    /// and every plan's slots hold `x / div_r` with `frac(x) = v / gap_denom` for the encrypted activations.
+    #[test]
+    fn bsgs_coeff_to_slot_w_matches_direct_18_way() {
+        assert_eq!(CoeffToSlotWPlan::BSGS_6X3.rotations(), vec![1, 2, 3, 4, 5, 6, 12]);
+        assert_eq!(CoeffToSlotWPlan::BSGS_5X4.rotations(), vec![1, 2, 3, 4, 5, 10, 15]);
+        assert_eq!(CoeffToSlotWPlan::DIRECT_18.rotations(), (1..18).collect::<Vec<_>>());
+        assert_eq!(CoeffToSlotWPlan::BSGS_6X3.key_switches(), 7);
+        assert_eq!(CoeffToSlotWPlan::DIRECT_18.key_switches(), 17);
+        assert!(CoeffToSlotWPlan::new(4, 4).is_err());
+        assert!(CoeffToSlotWPlan::new(9, 3).is_err());
+        assert!(CoeffToSlotWPlan::new(19, 1).is_err());
+
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 8, l_special: 3, limbs_per_rescale: 1 };
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let seeds = SeedSource::FixedForBenchmark(b"uplift-bsgs-cts-parity");
+        let plans = [CoeffToSlotWPlan::BSGS_6X3, CoeffToSlotWPlan::BSGS_5X4, CoeffToSlotWPlan::DIRECT_18];
+        let (client, keys) = OneShotUpliftClient::new_with_cts_plans(
+            &eng,
+            profile,
+            ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
+            8,
+            1,
+            &plans,
+            &seeds,
+        )
+        .unwrap();
+        assert_eq!(keys.w_rot_keys.len(), 17);
+        let server = PartialUpliftServer::new(&eng, &keys);
+        let channels = 2usize;
+        let vals = make_int6_values(channels, 0xB565_0018);
+        let ct1 = client.encrypt_1limb_gap_rich(&vals, channels, GAP_FULL_DENOM, &seeds).unwrap();
+        let cur = server.raise_encap_trace_x(&ct1).unwrap();
+        let spec = WrapStripSpec::for_sparse_h32_p6_clipping();
+        let div_r = spec.input_div_factor();
+        let diag = cts_w_diag_scale(ring.n, ring.pr[0].p, &spec);
+
+        let (sc, half) = (eng.enc.slot_count(), eng.enc.seq_cap());
+        let decoded: Vec<Vec<f64>> = plans
+            .iter()
+            .map(|&plan| {
+                let x = server.coeff_to_slot_w(&cur, plan, diag).unwrap();
+                assert_eq!(x.level(), cur.level() - 1);
+                eng.try_decrypt_channels(&client.sk_dense, &x).unwrap()
+            })
+            .collect();
+        let direct = &decoded[2];
+        for (plan, got) in plans.iter().zip(&decoded) {
+            let max_diff = got.iter().zip(direct).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(max_diff < 1e-5, "{plan:?} vs direct: max |diff| = {max_diff:.3e}");
+            for c in 0..channels {
+                for w in 0..9 {
+                    let want = vals[c * 9 + w] / GAP_FULL_DENOM;
+                    for seq in [2 * w, 2 * w + 1] {
+                        for t in 0..half {
+                            let x = got[c * sc + seq * half + t] * div_r;
+                            let frac = x - x.round();
+                            assert!((frac - want).abs() < 1e-4, "{plan:?} c={c} w={w}: frac {frac} vs {want}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `n_sub < n` subring ingress: the wire carries `18 n_sub` residues per channel (`144x` below the
+    /// `18`-limb full chain at `n = 2048`, `n_sub = 256`), the server keys carry `log2(n_sub)` `Trace_X` keys,
+    /// and the embedded uplift (`log2(n_sub)`-step trace, BSGS `CoeffToSlot_W`, wrap strip) recovers the
+    /// activations in every slot.
+    #[test]
+    fn subring_1limb_ingress_uplifts_to_slots() {
+        let prod = SubringIngress1Limb {
+            channels: 1,
+            n_sub: 256,
+            q0: (1 << 30) - 35,
+            gap_denom: GAP_FULL_DENOM,
+            h_hamming: 32,
+            seed_a: [0u8; 32],
+            b0_coeffs: Vec::new(),
+            msg_bound: 1.0,
+        };
+        assert_eq!(prod.wire_bytes(), 32 + 18 * 256 * 30 / 8);
+        assert_eq!((18 * 2048 * 18 * 30) / (18 * 256 * 30), 144);
+
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 12, l_special: 3, limbs_per_rescale: 1 };
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let seeds = SeedSource::FixedForBenchmark(b"uplift-subring-ingress");
+        let n_sub = 4usize;
+        let (client, keys) = OneShotUpliftClient::new_subring(
+            &eng,
+            profile,
+            ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
+            4,
+            n_sub,
+            1,
+            &[CoeffToSlotWPlan::BSGS_6X3],
+            &seeds,
+        )
+        .unwrap();
+        // Conjugation + `5^{2^j}` for `2^j < n_sub / 2`: `log2(n_sub)` keys.
+        assert_eq!(keys.trace_x_keys.len(), n_sub.trailing_zeros() as usize);
+        let stride = ring.n / n_sub;
+        assert!((0..ring.n).all(|i| i % stride == 0 || client.sk_sparse.s[i] == 0), "sparse key outside the subring");
+        let server = PartialUpliftServer::new(&eng, &keys);
+        let channels = 2usize;
+        let vals = make_int6_values(channels, 0x5AB2_0004);
+        let ct = client.encrypt_1limb_subring(&vals, channels, GAP_FULL_DENOM, &seeds).unwrap();
+        assert_eq!(ct.b0_coeffs.len(), channels * 18 * n_sub);
+        assert!(ct.compression_ratio(&ring) > 12.0 * (ring.n / n_sub) as f64 * 0.9);
+
+        let spec = WrapStripSpec::for_sparse_h32_p6_clipping();
+        assert!(deterministic_wrap_bound(4) <= spec.max_wrap());
+        let out = server.uplift_subring_to_fast30(&ct, &spec).unwrap();
+        let got = eng.try_decrypt_channels(&client.sk_dense, &out).unwrap();
+        let (sc, half) = (eng.enc.slot_count(), eng.enc.seq_cap());
+        let mut want = vec![0.0f64; channels * sc];
+        for c in 0..channels {
+            for w in 0..9 {
+                for t in 0..half {
+                    want[c * sc + (2 * w) * half + t] = vals[c * 9 + w];
+                    want[c * sc + (2 * w + 1) * half + t] = vals[c * 9 + w];
+                }
+            }
+        }
+        let acc = AccuracyMetrics::compute(&got, &want);
+        assert!(acc.max_abs_err < 8e-2, "subring uplift max_err = {:.3e}", acc.max_abs_err);
+        assert!(acc.cosine_similarity > 0.997, "subring uplift cos = {:.6}", acc.cosine_similarity);
     }
 
     #[test]
