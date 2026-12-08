@@ -717,8 +717,11 @@ static void batched_sessions() {
         const ed448_pub hello_pk = hin.pk();
         const digest hello_manifest = hin.dig();
         const digest hello_mldsa44_pk_hash = hin.dig();
+        bytes hello_mldsa44_pk(MLDSA44_PK_BYTES);
+        CHECK(hin.raw(hello_mldsa44_pk.data(), hello_mldsa44_pk.size()));
         CHECK(hin.ok && hin.left == 0);
         CHECK(hello_mldsa44_pk_hash != digest{});
+        CHECK(sha256_bytes(hello_mldsa44_pk.data(), hello_mldsa44_pk.size()) == hello_mldsa44_pk_hash);
         (void) hello_manifest;
         group_desc d;
         d.scheme = split_scheme::stream;
@@ -1774,6 +1777,8 @@ static void q4_0_quantize_known_answers() {
     ptq1_quantized_weight q7;
     std::string err;
     CHECK(q4_0_quantize_columns(raw.data(), k, n, PTQ1_SCALE_COL_MAX_NORM7, 7, q7, err));
+    // 4-bit weights are not ternary: no 2-bit encoding, or the device would scan zeros in its place
+    CHECK(q7.trits2.empty() && q7.trit_scales.empty() && q7.view().trits2 == nullptr);
     CHECK(q7.w8.size() == (size_t) (k * n) && q7.col_scale.size() == (size_t) n);
     CHECK(q7.col_scale[2] == 0.0f);
     CHECK(q7.w8[0 * n + 0] == -127);

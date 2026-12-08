@@ -72,6 +72,7 @@ constexpr uint32_t MSG_STREAM_PACKED_QUERY   = DPW_MSG_STREAM_PACKED_QUERY_CONST
 constexpr uint32_t MSG_PAY_TAB_TICK          = DPW_MSG_PAY_TAB_TICK_CONST;
 constexpr uint32_t MSG_REGISTER_TAB_VERIFIER = DPW_MSG_REGISTER_TAB_VERIFIER_CONST;
 constexpr uint32_t MSG_REGISTER_PACKED_GROUP = DPW_MSG_REGISTER_PACKED_GROUP_CONST;
+constexpr uint32_t MSG_QUERY_PACKED_MULTI    = DPW_MSG_QUERY_PACKED_MULTI_CONST;
 constexpr size_t   MAX_TAB_VERIFIERS         = 4096;
 // QAUTH wire: body (120) || client Ed448 pubkey (57) || Ed448 signature (114) over "DRGCHN/QAUTH/v1" || body.
 constexpr size_t QAUTH_BODY_BYTES = 120;
@@ -84,13 +85,19 @@ constexpr size_t QAUTH_MSG_BYTES = 15 + QAUTH_BODY_BYTES;
 constexpr size_t STREAM_RECEIPT_BYTES = 32 + 57 + 8 + 4 + 4 + 8 + 8 + 4 * 32 + 8 + 32;
 constexpr size_t SIGNED_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 114 + MLDSA44_PK_BYTES + MLDSA44_SIG_BYTES;
 static_assert(QAUTH_WIRE_BYTES == 291 && QAUTH_MSG_BYTES == 135, "QAUTH wire layout");
+// On a connection whose HELLO set DPW_HELLO_FLAG_COMPACT_RECEIPTS the ML-DSA-44 pubkey is left out; the client
+// holds it from the HELLO reply (checked against the body's pubkey hash) and reinserts it for court evidence.
+constexpr size_t COMPACT_STREAM_RECEIPT_BYTES = STREAM_RECEIPT_BYTES + 114 + MLDSA44_SIG_BYTES;
 static_assert(STREAM_RECEIPT_BYTES == 289 && SIGNED_STREAM_RECEIPT_BYTES == 4135, "StreamReceipt wire layout");
+static_assert(COMPACT_STREAM_RECEIPT_BYTES == 2823, "compact StreamReceipt wire layout");
 constexpr size_t SUB_CHUNK = 16;
 constexpr size_t PACKED58_SUB16_BYTES = 116;
 constexpr size_t MAX_FUSED_PARTS = 16;
 constexpr size_t RX_GROW_STEP = 1ull << 20; // 1 MiB incremental growth prevents forged-length OOM
 constexpr size_t FRAME_HEAD_BYTES = 16;
-constexpr size_t MAX_TRACKED_SESSIONS = 32;
+// Sessions one connection keeps, least recently used first out. A decode step holds one session
+// per activation limb and queries it for every matrix of the step.
+constexpr size_t MAX_TRACKED_SESSIONS = 256;
 
 std::atomic<bool> g_stop{false};
 
@@ -313,9 +320,31 @@ struct parsed_qauth {
     }
 };
 
-// Signed StreamReceipt (SIGNED_STREAM_RECEIPT_BYTES) for a QAUTH-bound query, written to `out`.
-void sign_stream_receipt(const worker_identity & id, const parsed_qauth & qauth, uint64_t model_id, uint32_t layer,
-                         uint32_t rows, const digest & y_root, const digest & b_star_root, uint8_t * out) {
+bool checked_receipt_slot(const miner_options & opt, const parsed_qauth & qauth, uint64_t & issued_slot, std::string & err) {
+    issued_slot = qauth.min_slot;
+    if (!opt.receipt_slot_clock) return true;
+    uint64_t current = 0;
+    if (!opt.receipt_slot_clock(current)) {
+        err = "worker slot clock unavailable; refusing to sign a receipt";
+        return false;
+    }
+    const uint64_t skew = opt.receipt_max_slot_skew;
+    const uint64_t oldest = current > skew ? current - skew : 0;
+    const uint64_t newest = skew > UINT64_MAX - current ? UINT64_MAX : current + skew;
+    if (qauth.min_slot < oldest || qauth.min_slot > newest) {
+        err = "QAUTH min_slot " + std::to_string(qauth.min_slot) + " outside worker slot window [" +
+              std::to_string(oldest) + ", " + std::to_string(newest) + "]";
+        return false;
+    }
+    issued_slot = std::max(current, qauth.min_slot);
+    return true;
+}
+
+// Signed StreamReceipt for a QAUTH-bound query, written to `out` (room for SIGNED_STREAM_RECEIPT_BYTES).
+// Returns the bytes written: SIGNED_STREAM_RECEIPT_BYTES, or COMPACT_STREAM_RECEIPT_BYTES when `compact`.
+size_t sign_stream_receipt(const worker_identity & id, const parsed_qauth & qauth, uint64_t issued_slot,
+                           uint64_t model_id, uint32_t layer, uint32_t rows, const digest & y_root,
+                           const digest & b_star_root, bool compact, uint8_t * out) {
     uint8_t * sr = out;
     std::memcpy(sr + 0, qauth.channel.data(), 32);
     std::memcpy(sr + 32, id.pubkey.data(), 57);
@@ -323,7 +352,7 @@ void sign_stream_receipt(const worker_identity & id, const parsed_qauth & qauth,
     write_u32_le(sr + 97, layer);
     write_u32_le(sr + 101, rows);
     write_u64_le(sr + 105, qauth.seq);
-    write_u64_le(sr + 113, qauth.min_slot);
+    write_u64_le(sr + 113, issued_slot);
     std::memcpy(sr + 121, qauth.query_root.data(), 32);
     std::memcpy(sr + 153, qauth.ksk_root.data(), 32);
     std::memcpy(sr + 185, y_root.data(), 32);
@@ -343,8 +372,14 @@ void sign_stream_receipt(const worker_identity & id, const parsed_qauth & qauth,
     const mldsa44_sig pq_sig = id.sign_mldsa44(attest, sizeof(attest), STREAM_RECEIPT_MLDSA44_CTX);
     uint8_t * p = out + STREAM_RECEIPT_BYTES;
     std::memcpy(p, sig.data(), sig.size());
-    std::memcpy(p + sig.size(), id.mldsa44->pk.data(), MLDSA44_PK_BYTES);
-    std::memcpy(p + sig.size() + MLDSA44_PK_BYTES, pq_sig.data(), pq_sig.size());
+    p += sig.size();
+    if (!compact) {
+        std::memcpy(p, id.mldsa44->pk.data(), MLDSA44_PK_BYTES);
+        p += MLDSA44_PK_BYTES;
+    }
+    std::memcpy(p, pq_sig.data(), pq_sig.size());
+    p += pq_sig.size();
+    return (size_t) (p - out);
 }
 
 struct tracked_group {
@@ -641,6 +676,55 @@ class tab_verifier_store {
         return true;
     }
 
+    // Price per packed query (atomic units) a barrier must declare; UINT64_MAX (default) means the tab's unit price.
+    void set_min_query_fee(uint64_t fee) { min_query_fee_ = fee; }
+
+    // Lag-one barrier gate. Admits a barrier of `queries` packed queries declaring `fee` against (tab_id, allowance_id)
+    // only if every barrier already served against that tab, on any connection, is paid, and charges `fee` to it.
+    // "Paid" allows less than one tick of shortfall: ticks are indivisible and a PayWord payer rounds its owed fee up
+    // to whole ticks, so a payer may hold up to unit_price - 1 of credit the worker cannot see. The ledger starts at
+    // the tab's accrued payout when its first barrier arrives, after the payer re-presented its earlier ticks.
+    std::string admit_barrier(const tab_verifier_key & key, uint64_t fee, uint32_t queries) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = verifiers_.find(key);
+        if (it == verifiers_.end()) return "barrier gate: no PayWord verifier for this connection's Tab";
+        const uint64_t unit = it->second.unit_price();
+        const uint64_t floor = min_query_fee_ == UINT64_MAX ? unit : min_query_fee_;
+        if (queries == 0 || (floor != 0 && queries > UINT64_MAX / floor) || fee < floor * queries) {
+            return "barrier fee " + std::to_string(fee) + " is below this worker's price of " + std::to_string(floor) +
+                   " per packed query";
+        }
+        barrier_ledger & led = ledgers_[key];
+        const uint64_t accrued = it->second.accrued_payout();
+        if (!led.started) {
+            led.started = true;
+            led.paid_base = accrued;
+        }
+        const uint64_t paid = accrued - led.paid_base;
+        if (led.owed > paid && led.owed - paid >= unit) {
+            return "previous query barrier unpaid: " + std::to_string(led.owed - paid) +
+                   " owed on this Tab; send its DTIK0001 tick before the next barrier";
+        }
+        if (led.owed > UINT64_MAX - fee) return "barrier gate: owed fee overflow";
+        led.owed += fee;
+        return {};
+    }
+
+    // Undo admit_barrier for a barrier that failed before its reply was produced.
+    void refund_barrier(const tab_verifier_key & key, uint64_t fee) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = ledgers_.find(key);
+        if (it != ledgers_.end()) it->second.owed -= std::min(fee, it->second.owed);
+    }
+
+    // Charge for a single DPW_MSG_STREAM_PACKED_QUERY, which declares no fee of its own.
+    uint64_t single_query_fee(const tab_verifier_key & key) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (min_query_fee_ != UINT64_MAX) return min_query_fee_;
+        const auto it = verifiers_.find(key);
+        return it == verifiers_.end() ? 0 : it->second.unit_price();
+    }
+
     bool verify_wire_tick(const uint8_t * data, size_t len, uint32_t & out_delta, uint32_t & out_highest_tick,
                           uint64_t & out_accrued_payout, std::string & err) {
         tab_tick_frame frame;
@@ -668,8 +752,15 @@ class tab_verifier_store {
     }
 
   private:
+    struct barrier_ledger {
+        bool started = false;
+        uint64_t paid_base = 0; // tab accrued payout when its first barrier was admitted
+        uint64_t owed = 0;      // fees of every barrier admitted since
+    };
     mutable std::mutex mu_;
     std::map<tab_verifier_key, tab_tick_verifier> verifiers_;
+    std::map<tab_verifier_key, barrier_ledger> ledgers_;
+    uint64_t min_query_fee_ = UINT64_MAX; // set before the listener starts
     std::set<tab_verifier_key> operator_pinned_;
     std::vector<ed448_pub> attestors_; // set before the listener starts, read-only afterwards
 };
@@ -753,6 +844,63 @@ struct packed_weight {
     }
 };
 
+// Online scans go ahead of background packing on the one device. The two engines have their own mutexes, but they
+// share the device queue, where a 0.1 s scan submitted behind a prestage pack waits for the whole pack. A scan counts
+// itself in for as long as it holds the device; a background pack asks between its slices and holds off while a scan
+// is active, and for QUIET_MS after the last one (the scans of a decode step come in a burst).
+struct gpu_priority_gate {
+    static constexpr int64_t QUIET_MS = 4;
+    // A pack slice is never held longer than this, so a steady stream of scans slows prestaging down and cannot stop it.
+    static constexpr int64_t MAX_YIELD_MS = 500;
+
+    std::atomic<uint32_t> active_online_scans{0};
+    std::atomic<uint64_t> yields{0}; // background slices that waited for a scan
+
+    struct online_scope {
+        gpu_priority_gate & gate;
+        explicit online_scope(gpu_priority_gate & g) : gate(g) {
+            gate.active_online_scans.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~online_scope() {
+            {
+                std::lock_guard<std::mutex> lk(gate.mu);
+                gate.last_scan_end = std::chrono::steady_clock::now();
+                gate.active_online_scans.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            gate.cv.notify_all();
+        }
+        online_scope(const online_scope &) = delete;
+        online_scope & operator=(const online_scope &) = delete;
+    };
+
+    // Called by a background pack before each device submission. With `linger` false it waits for the active scans
+    // alone (a query is waiting for a mask from this packer).
+    void yield_to_scans(bool linger) {
+        using clock = std::chrono::steady_clock;
+        const auto give_up = clock::now() + std::chrono::milliseconds(MAX_YIELD_MS);
+        bool waited = false;
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            const auto now = clock::now();
+            if (now >= give_up) break;
+            auto until = give_up;
+            if (active_online_scans.load(std::memory_order_acquire) == 0) {
+                const auto quiet_at = last_scan_end + std::chrono::milliseconds(QUIET_MS);
+                if (!linger || now >= quiet_at) break;
+                until = std::min(until, quiet_at);
+            }
+            waited = true;
+            cv.wait_until(lk, until);
+        }
+        if (waited) yields.fetch_add(1, std::memory_order_relaxed);
+    }
+
+  private:
+    std::mutex mu;
+    std::condition_variable cv;
+    std::chrono::steady_clock::time_point last_scan_end{}; // under mu
+};
+
 // The process-wide part of the packed stream service, shared by every connection: the GPU stream engines (a stream
 // device takes one thread at a time, so each has a mutex) and the quantized public weights with their device copies,
 // keyed by (tensor, k, n, scale mode, scale bits), so that a reconnecting client's registrations reuse them. Weights
@@ -780,6 +928,7 @@ struct packed_shared_state {
     std::unique_ptr<stream_gpu> scan_gpu;
 #endif
     std::mutex pack_mu, scan_mu;
+    gpu_priority_gate gate;
 
     std::mutex cache_mu;
     std::map<key, slot> cache;
@@ -1038,15 +1187,41 @@ struct packed_worker_state {
             std::vector<stream_packed_job> jobs;
             jobs.push_back(std::move(job));
             stream_pack_stats st;
+            const uint64_t yields0 = shared->gate.yields.load(std::memory_order_relaxed);
             {
                 std::unique_lock<std::mutex> plk(shared->pack_mu, std::defer_lock);
                 if (eng) plk.lock();
+#ifdef DPW_HAVE_GPU
+                if (pack_gpu) {
+                    // A mask no query has asked for yet is background work: it goes to the device in short slices
+                    // and lets the scans through between them. The mask a query is waiting for is not held back.
+                    const uint64_t gid = gr->gid;
+                    pack_gpu->preempt_slice_blocks = s->params.n >= 4096 ? 2 : (s->params.n >= 2048 ? 4 : 8);
+                    pack_gpu->preempt_point = [this, &s, gid] {
+                        bool wanted_here = false, query_waiting = false;
+                        {
+                            std::lock_guard<std::mutex> wlk(mu);
+                            if (stop) return;
+                            query_waiting = want_s != nullptr;
+                            wanted_here = want_s == s && want_g == gid;
+                        }
+                        if (!wanted_here) shared->gate.yield_to_scans(!query_waiting);
+                    };
+                }
+#endif
                 stream_pack_packed(s->params, s->seed, s->ksk.data(), jobs, eng, &st);
+#ifdef DPW_HAVE_GPU
+                if (pack_gpu) {
+                    pack_gpu->preempt_point = nullptr;
+                    pack_gpu->preempt_slice_blocks = 0;
+                }
+#endif
             }
             const double ms = now_ms() - t0;
             if (opt.verbose) {
-                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms)\n",
-                        (unsigned long long) gr->gid, s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms);
+                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms, %llu slices yielded to scans)\n",
+                        (unsigned long long) gr->gid, s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms,
+                        (unsigned long long) (shared->gate.yields.load(std::memory_order_relaxed) - yields0));
             }
 
             lk.lock();
@@ -1212,7 +1387,7 @@ struct packed_worker_state {
                                        const parsed_qauth & pipelined_qauth, const std::string & pipelined_qauth_err,
                                        const worker_identity & id, y_ring_buffer & y_ring,
                                        std::atomic<uint64_t> & seq_counter, uint64_t model_id,
-                                       wire_out & out) {
+                                       bool compact_receipts, wire_out & out) {
         const digest query_sha256 = sha256_bytes(raw_payload.data(), raw_payload.size());
         wire_in in(raw_payload);
         const uint64_t sid = in.u64();
@@ -1277,6 +1452,12 @@ struct packed_worker_state {
             for (auto it = sessions.rbegin(); it != sessions.rend(); ++it) {
                 if ((*it)->sid == sid) {
                     s = *it;
+                    // A queried session moves to the back: eviction takes the front, so sessions
+                    // staged later never push out one that is still in use.
+                    if (it != sessions.rbegin()) {
+                        sessions.erase(std::next(it).base());
+                        sessions.push_back(s);
+                    }
                     break;
                 }
             }
@@ -1322,6 +1503,12 @@ struct packed_worker_state {
             }
         }
 
+        uint64_t issued_slot = qauth.min_slot;
+        if (use_qauth) {
+            std::string slot_err;
+            if (!checked_receipt_slot(opt, qauth, issued_slot, slot_err)) return slot_err;
+        }
+
         {
             std::lock_guard<std::mutex> lk(mu);
             want_s = s;
@@ -1341,6 +1528,7 @@ struct packed_worker_state {
 #ifdef DPW_HAVE_GPU
         if (scan_gpu) {
             std::string serr;
+            gpu_priority_gate::online_scope online(shared->gate);
             std::lock_guard<std::mutex> slk(shared->scan_mu);
             stream_weight sw = gr->w->qweight.view(&gr->w->scan_dev);
             if (scan_gpu->scan(sw, b_centered.data(), active_rows, y_row_major, serr)) {
@@ -1455,12 +1643,12 @@ struct packed_worker_state {
 
         if (use_qauth) {
             uint8_t sr[SIGNED_STREAM_RECEIPT_BYTES];
-            sign_stream_receipt(id, qauth, model_id, (uint32_t) gr->layer_id, (uint32_t) active_rows, y_batch_root,
-                                b_star_batch_root, sr);
-            out.u8(1u);
-            out.raw(sr, sizeof(sr));
+            const size_t sr_len = sign_stream_receipt(id, qauth, issued_slot, model_id, (uint32_t) gr->layer_id, (uint32_t) active_rows,
+                                                      y_batch_root, b_star_batch_root, compact_receipts, sr);
+            out.u8(compact_receipts ? DPW_STREAM_RECEIPT_COMPACT_CONST : DPW_STREAM_RECEIPT_FULL_CONST);
+            out.raw(sr, sr_len);
         } else {
-            out.u8(0u);
+            out.u8(DPW_STREAM_RECEIPT_NONE_CONST);
         }
         return {};
     }
@@ -1472,6 +1660,8 @@ struct client_conn {
     int fd = -1;
     uint64_t y_session = 0; // this connection's session in the shared Y ring
     bool tab_attached = false; // registered an attested (or operator-pinned) Tab on this connection
+    tab_verifier_key tab{};    // the Tab registered last: packed query barriers on this connection are charged to it
+    bool compact_receipts = false; // HELLO flag: the client holds the ML-DSA-44 pubkey, receipts omit it
     // Declaration order matters: `service` and `packed_state` MUST be declared after `held_fused`
     // so background packer threads join and release device handles before any fused buffers are freed.
     std::vector<std::shared_ptr<std::vector<uint8_t>>> held_fused;
@@ -1665,9 +1855,17 @@ struct client_conn {
         }
     }
 
+    // The session `sid`, moved to the back of the least-recently-used order. The pointer holds
+    // until the next session is tracked.
     tracked_session * find_session(uint64_t sid) {
         for (auto it = sessions.rbegin(); it != sessions.rend(); ++it) {
-            if (it->sid == sid) return &(*it);
+            if (it->sid != sid) continue;
+            if (it != sessions.rbegin()) {
+                tracked_session hit = std::move(*it);
+                sessions.erase(std::next(it).base());
+                sessions.push_back(std::move(hit));
+            }
+            return &sessions.back();
         }
         return nullptr;
     }
@@ -1680,10 +1878,97 @@ void write_error_reply(const std::string & msg, uint32_t & rt, bytes & reply) {
     reply = std::move(o.b);
 }
 
+// DPW_MSG_QUERY_PACKED_MULTI: verify the piggybacked ticks (they pay the previous barrier), admit the barrier through
+// the Tab's lag-one gate, then serve its 1..=8 packed queries. A failing query fails the whole barrier and refunds it.
+std::string serve_packed_multi(client_conn & c, const bytes & payload, const worker_identity & id, y_ring_buffer & y_ring,
+                               std::atomic<uint64_t> & seq_counter, tab_verifier_store & tab_store, uint64_t model_id,
+                               wire_out & o) {
+    if (!c.packed_state) return "packed stream state unavailable";
+    if (c.has_pending_qauth) return "a pipelined QAUTH cannot precede MSG_QUERY_PACKED_MULTI; send QAUTH inline per query";
+    if (payload.size() < DPW_MULTI_HEADER_BYTES_CONST) return "truncated MSG_QUERY_PACKED_MULTI header";
+    const uint8_t * p = payload.data();
+    const uint32_t n_ticks = p[0];
+    const uint32_t m = p[1];
+    const uint32_t reserved = (uint32_t) p[2] | ((uint32_t) p[3] << 8);
+    const uint64_t barrier_fee = read_u64_le(p + 4);
+    if (n_ticks > DPW_MULTI_MAX_TICKS_CONST || m == 0 || m > DPW_MULTI_MAX_QUERIES_CONST || reserved != 0) {
+        return "malformed MSG_QUERY_PACKED_MULTI header";
+    }
+    const size_t ticks_off = DPW_MULTI_HEADER_BYTES_CONST;
+    if (payload.size() - ticks_off < (size_t) n_ticks * TAB_TICK_WIRE_BYTES_CONST) {
+        return "truncated MSG_QUERY_PACKED_MULTI ticks";
+    }
+    std::vector<std::pair<size_t, size_t>> subs;
+    size_t off = ticks_off + (size_t) n_ticks * TAB_TICK_WIRE_BYTES_CONST;
+    for (uint32_t i = 0; i < m; ++i) {
+        if (payload.size() - off < 4) return "truncated MSG_QUERY_PACKED_MULTI query length";
+        const size_t len = read_u32_le(p + off);
+        off += 4;
+        if (len == 0 || payload.size() - off < len) return "truncated MSG_QUERY_PACKED_MULTI query";
+        subs.emplace_back(off, len);
+        off += len;
+    }
+    if (off != payload.size()) return "trailing bytes in MSG_QUERY_PACKED_MULTI";
+
+    uint32_t delta_total = 0, highest_tick = 0;
+    uint64_t accrued = 0;
+    for (uint32_t t = 0; t < n_ticks; ++t) {
+        uint32_t delta = 0;
+        std::string err;
+        if (!tab_store.verify_wire_tick(p + ticks_off + (size_t) t * TAB_TICK_WIRE_BYTES_CONST, TAB_TICK_WIRE_BYTES_CONST,
+                                        delta, highest_tick, accrued, err)) {
+            return "piggybacked tick refused: " + err;
+        }
+        delta_total += delta;
+    }
+
+    if (c.tab_attached) {
+        const std::string gerr = tab_store.admit_barrier(c.tab, barrier_fee, m);
+        if (!gerr.empty()) return gerr;
+    }
+    std::vector<wire_out> outs(m);
+    for (uint32_t i = 0; i < m; ++i) {
+        const bytes sub(p + subs[i].first, p + subs[i].first + subs[i].second);
+        const std::string err = c.packed_state->do_stream_packed_query(sub, false, parsed_qauth{}, std::string(), id, y_ring,
+                                                                       seq_counter, model_id, c.compact_receipts, outs[i]);
+        if (!err.empty()) {
+            if (c.tab_attached) tab_store.refund_barrier(c.tab, barrier_fee);
+            return "MSG_QUERY_PACKED_MULTI query " + std::to_string(i) + ": " + err;
+        }
+    }
+    o.u8((uint8_t) n_ticks);
+    o.u8((uint8_t) m);
+    o.u8(0);
+    o.u8(0);
+    o.u32(delta_total);
+    o.u32(highest_tick);
+    o.u64(accrued);
+    for (const wire_out & so : outs) {
+        o.u32((uint32_t) so.b.size());
+        o.raw(so.b.data(), so.b.size());
+    }
+    return {};
+}
+
 bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                          const worker_identity & id, y_ring_buffer & y_ring,
                          std::atomic<uint64_t> & seq_counter, tab_verifier_store & tab_store,
-                         uint64_t model_id, uint32_t & rt, bytes & reply) {
+                         const miner_options & opt, uint64_t model_id, uint32_t & rt, bytes & reply) {
+    if (type == MSG_HELLO) {
+        // wire version u32, then an optional flags u32 the miner service does not read
+        if (payload.size() == 8) {
+            const uint32_t flags = read_u32_le(payload.data() + 4);
+            if ((flags & ~DPW_HELLO_FLAG_COMPACT_RECEIPTS_CONST) != 0) {
+                write_error_reply("unknown MSG_HELLO flags", rt, reply);
+                return true;
+            }
+            c.compact_receipts = (flags & DPW_HELLO_FLAG_COMPACT_RECEIPTS_CONST) != 0;
+        } else if (payload.size() != 4) {
+            write_error_reply("malformed MSG_HELLO payload", rt, reply);
+            return true;
+        }
+    }
+
     if (type == MSG_STREAM_QUERY_AUTH) {
         parsed_qauth qa;
         if (!parsed_qauth::parse_and_verify(payload, qa)) {
@@ -1734,6 +2019,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
             return true;
         }
         c.tab_attached = true;
+        c.tab = tab_verifier_key{terms.tab_id, terms.allowance_id};
         wire_out o;
         o.u32(resolved_step);
         o.u32(highest_tick);
@@ -1766,6 +2052,23 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         return true;
     }
 
+    if (type == MSG_QUERY_PACKED_MULTI) {
+        wire_out o;
+        std::string err;
+        try {
+            err = serve_packed_multi(c, payload, id, y_ring, seq_counter, tab_store, model_id, o);
+        } catch (const std::exception & e) {
+            err = std::string("packed worker internal error: ") + e.what();
+        }
+        if (!err.empty()) {
+            write_error_reply(err, rt, reply);
+            return true;
+        }
+        rt = MSG_OK;
+        reply = std::move(o.b);
+        return true;
+    }
+
     if (type == MSG_REGISTER_PACKED_GROUP || type == MSG_STAGE_PACKED_KSK || type == MSG_STREAM_PACKED_QUERY) {
         wire_out o;
         std::string err;
@@ -1782,8 +2085,14 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                 const std::string pipe_err = std::move(c.pending_qauth_err);
                 c.has_pending_qauth = false;
                 c.pending_qauth_err.clear();
-                err = c.packed_state->do_stream_packed_query(
-                    payload, has_pipe, pipe_qa, pipe_err, id, y_ring, seq_counter, model_id, o);
+                // a single query is a barrier of one, charged the worker's per-query price
+                const uint64_t fee = c.tab_attached ? tab_store.single_query_fee(c.tab) : 0;
+                if (c.tab_attached) err = tab_store.admit_barrier(c.tab, fee, 1);
+                if (err.empty()) {
+                    err = c.packed_state->do_stream_packed_query(payload, has_pipe, pipe_qa, pipe_err, id, y_ring,
+                                                                 seq_counter, model_id, c.compact_receipts, o);
+                    if (!err.empty() && c.tab_attached) tab_store.refund_barrier(c.tab, fee);
+                }
             }
         } catch (const std::exception & e) {
             err = std::string("packed worker internal error: ") + e.what();
@@ -1850,6 +2159,15 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
         }
         if (ts->cached_ksk_root != qauth.ksk_root) {
             write_error_reply("QAUTH ksk_root mismatch", rt, reply);
+            return true;
+        }
+    }
+
+    uint64_t issued_slot = qauth.min_slot;
+    if (use_qauth) {
+        std::string slot_err;
+        if (!checked_receipt_slot(opt, qauth, issued_slot, slot_err)) {
+            write_error_reply(slot_err, rt, reply);
             return true;
         }
     }
@@ -1921,8 +2239,9 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
 
         const size_t old_sz = reply.size();
         reply.resize(old_sz + SIGNED_STREAM_RECEIPT_BYTES);
-        sign_stream_receipt(id, qauth, model_id, (uint32_t) tg.layer_id, (uint32_t) q_rows, y_root, b_star_root,
-                            reply.data() + old_sz);
+        const size_t sr_len = sign_stream_receipt(id, qauth, issued_slot, model_id, (uint32_t) tg.layer_id, (uint32_t) q_rows, y_root,
+                                                  b_star_root, c.compact_receipts, reply.data() + old_sz);
+        reply.resize(old_sz + sr_len);
     }
 
     return has_reply;
@@ -1934,7 +2253,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
                     "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
-                    "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop]\n");
+                    "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n");
     exit(2);
 }
 
@@ -1951,6 +2270,7 @@ int main(int argc, char ** argv) {
     int64_t io_timeout_ms = 30000;
     int64_t handshake_timeout_ms = 10000;
     size_t max_clients = 128;
+    uint64_t min_query_fee = UINT64_MAX; // default: each Tab's unit price
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2013,6 +2333,8 @@ int main(int argc, char ** argv) {
             uint64_t v = 0;
             if (!parse_u64_strict(value(), v) || v < 1 || v > 4096) usage();
             max_clients = (size_t) v;
+        } else if (a == "--min-query-fee") {
+            if (!parse_u64_strict(value(), min_query_fee) || min_query_fee == UINT64_MAX) usage();
         } else if (a == "--once") once = true;
         else if (a == "--dead-drop") drop = true;
         else if (a == "--verbose") opt.verbose = true;
@@ -2123,6 +2445,7 @@ int main(int argc, char ** argv) {
     dead_drop_store store(opt.verbose);
     if (drop) opt.drop = &store;
     tab_verifier_store tab_store;
+    tab_store.set_min_query_fee(min_query_fee);
     for (const std::string & hx : tab_attestor_hexes) {
         ed448_pub pk{};
         if (!parse_hex(hx, pk.data(), pk.size())) {
@@ -2231,7 +2554,7 @@ int main(int argc, char ** argv) {
                     c.in_bytes += payload.size();
                     uint32_t rt = 0;
                     bytes reply;
-                    if (handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, model_id, rt, reply)) {
+                    if (handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
                         c.out_bytes += reply.size();
                         c.enqueue_frame(rt, reply);
                         if (!c.flush_tx()) {

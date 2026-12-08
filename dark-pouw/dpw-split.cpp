@@ -833,6 +833,12 @@ bool miner_service::handle(uint32_t type, const bytes & payload, uint32_t & repl
             out.pk(m->identity->pubkey);
             out.dig(m->opt.has_manifest_root ? m->opt.manifest_root : digest{});
             out.dig(m->identity->mldsa44_pk_hash);
+            // the key itself, once per connection: stream receipts can then omit it
+            if (m->identity->mldsa44) {
+                out.raw(m->identity->mldsa44->pk.data(), m->identity->mldsa44->pk.size());
+            } else {
+                out.b.resize(out.b.size() + MLDSA44_PK_BYTES, 0);
+            }
             break;
         case MSG_REGISTER: {
             const double t0 = now_ms();
