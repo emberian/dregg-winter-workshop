@@ -30,6 +30,11 @@ From an `OpCert`:
 * `bushel_hol_panSem_sound`, `bushel_linked_article_panSem_sound`: upstream
   `HOL4.panSem.evaluate` of the entry call, from a state holding the encoded memory, returns the
   accept word and leaves the encoding of the step's result in memory.
+  `bushel_linked_article_panSem_sound` assumes the residual open axioms of the linked articles
+  hold in the model (`hRes`); nothing in its statement checks them, so a closure that carries a
+  false axiom makes it vacuous. `bushel_closed_article_panSem_sound` is the form with no such
+  assumption: it takes the decidable check `linkClosed`, that linking left no open axiom, and a
+  closure with any residual axiom fails that check (`linkClosed_false_of_residual`).
 * `bushel_wprg_hol_agree`: so the output ports of any satisfying trace are the return word and
   final memory of `HOL4.panSem.evaluate`. -/
 
@@ -479,6 +484,61 @@ theorem bushel_linked_article_panSem_sound (cert : OpCert src body)
     rw [cert.imageLen]
   · rw [hck]
     exact clock_sub_fuel src.bucket clock hfuel
+
+/-- Linking left no open axiom: every assumption of every article was discharged by a definition,
+an import or a base axiom instance. -/
+def linkClosed (Dx : List LinkDefX) (u : List XFAx) : Bool := (residualOpenF Dx u).isEmpty
+
+/-- **A closure that carries an open axiom is not closed.** -/
+theorem linkClosed_false_of_residual {Dx : List LinkDefX} {u : List XFAx} {a : XFAx}
+    (h : a ∈ residualOpenF Dx u) : linkClosed Dx u = false := by
+  unfold linkClosed
+  cases hr : residualOpenF Dx u with
+  | nil => rw [hr] at h; cases h
+  | cons _ _ => rfl
+
+/-- **`HOL4.panSem.evaluate` of a closed linked closure computes the step.** As
+`bushel_linked_article_panSem_sound`, with the assumption on residual axioms replaced by the
+check that there are none. -/
+theorem bushel_closed_article_panSem_sound (cert : OpCert src body)
+    {arts : List (String × Report)}
+    (hchk : ∀ a, a ∈ arts → checkText a.1 = .ok a.2)
+    {order : List (List XFThm) → List DefKey}
+    {Dx : List LinkDefX} {ls : List (List XFThm)} {u : List XFAx}
+    (hlink : linkFastSem (arts.map Prod.snd) order = .ok (Dx, ls, u))
+    (hnb : noBaseRedefB Dx = true) (V : NeVar)
+    (hclosed : linkClosed Dx u = true)
+    {panArt : String × Report} (hpanMem : panArt ∈ arts)
+    {th : Thm} (hth : th ∈ panArt.2.exports)
+    (hExact : checkPanSemEvaluateExact th = true)
+    (A : PanSemArticleModel (linkModel (eLD Dx) V))
+    (hInj : ∀ r1 s1 r2 s2,
+      A.rep.pair (A.rep.encOptRes r1) (A.rep.encState s1) =
+      A.rep.pair (A.rep.encOptRes r2) (A.rep.encState s2) →
+      r1 = r2 ∧ s1 = s2)
+    (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op) (clock : Word)
+    (hfuel : src.bucket.fuel ≤ clock.toNat)
+    (ps : PanState) (hready : PanReady src.code ps)
+    (hmem : ps.memaddrs = addrsFrom src.L.base src.L.ncells ∧
+      ps.memory = memFrom src.L.base (src.encMem s) ∧ ps.clock = clock.toNat)
+    (hCodeSh : noShMemCode ps.code) (hWF : StateWF ps)
+    (res : Option PanResult) (ps1 : PanState)
+    (hhol : A.rep.holEvaluate
+        (A.rep.pair (A.rep.encProg (.Call none src.start ((src.encArgs c p o).map .Const)))
+          (A.rep.encState ps)) =
+      A.rep.pair (A.rep.encOptRes res) (A.rep.encState ps1))
+    (hres : res ≠ some .Error) :
+    ∃ v, res = some (.Return v) ∧
+      ((Pan.flatten v).head? = some (.Word (src.image c p s o).1) ∨
+        (Pan.sizeOfShape (Pan.shapeOf v) ≠ 1 ∧ (src.image c p s o).1 = 0)) ∧
+      ps1.memaddrs = addrsFrom src.L.base src.L.ncells ∧
+      ps1.memory = memFrom src.L.base (src.image c p s o).2 ∧
+      ps1.clock = clock.toNat - src.bucket.fuel := by
+  have hRes : Sat ((residualOpenF Dx u).map fun a => forgetAx a.ax) (linkModel (eLD Dx) V) := by
+    rw [List.isEmpty_iff.mp hclosed]
+    exact ⟨fun _ q hq => by simp at hq, fun _ _ q hq => by simp at hq⟩
+  exact bushel_linked_article_panSem_sound cert hchk hlink hnb V hRes hpanMem hth hExact A hInj
+    c p s o clock hfuel ps hready hmem hCodeSh hWF res ps1 hhol hres
 
 /-- **A satisfying `WPRG` trace agrees with `HOL4.panSem.evaluate`.** The returned word of the
 trace is the word the linked upstream evaluator returns, and the memory ports of the trace are

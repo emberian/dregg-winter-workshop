@@ -1,6 +1,7 @@
-//! Session keys derived from one WebAuthn `prf` output: a monotonic `DRGCHN01` channel-state
-//! signer, a blinded conversation-prefix HMAC indexer, and an AES-256-GCM memory + rollback-latched
-//! session-snapshot vault (`DRGSNAP1`), all inside the module's linear memory.
+//! Session keys derived from one WebAuthn `prf` output: a monotonic `DRGTAB01` (`dregg-tab`)
+//! post-quantum PayWord tick emitter, a blinded conversation-prefix HMAC indexer, and an
+//! AES-256-GCM memory + rollback-latched session-snapshot vault (`DRGSNAP1`), all inside the
+//! module's linear memory.
 //!
 //! The 32-byte `prf` secret is the output of the authenticator's `hmac-secret` extension for a
 //! fixed salt. It is deterministic for a credential, so a passkey synced through a keychain
@@ -8,9 +9,11 @@
 //!
 //! * `vault_key = HKDF-SHA256("", prf, "DRGCHN/VAULT/v1")` seals persistent memory episodes and
 //!   structured versioned [`SessionSnapshot`]s (`DRGSNAP1`).
-//! * `wrap_key = HKDF-SHA256("", prf, "DRGCHN/CHANWRAP/v1")` wraps the epoch's Ed25519 channel
-//!   signing key `sk_chan` (generated *before* the tap so `pk_chan` can be committed inside the
-//!   tap's own WebAuthn `delegation_challenge`).
+//! * `wrap_key = HKDF-SHA256("", prf, "DRGCHN/CHANWRAP/v1")` wraps the epoch's session secret
+//!   `sk_chan` (generated *before* the tap so `pk_chan` can be committed inside the tap's own
+//!   WebAuthn `delegation_challenge`, and used via `HKDF-SHA256(tab_id, sk_chan,
+//!   "DRGTAB/PAYSEED/v1" || chain_id)` to derive each `DRGTAB01` tab's PayWord seed without ever
+//!   exporting raw seeds from WASM linear memory).
 //! * `kv_index_key = HKDF-SHA256("", prf, "DRGCHN/KV-INDEX/v1")` computes blinded deterministic
 //!   conversation-prefix tags `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` so a
 //!   returning browser or second device matches cached KV prefill blocks without leaking prompts.
@@ -18,22 +21,26 @@
 //!   `64`-byte [`SnapshotLatchAnchor`] high-water checkpoints modeled after `qsag-core`'s
 //!   `BeltLatch` (`FsBeltWal::open_existing_at_least`), rejecting stale or equivocating
 //!   `DRGSNAP1` snapshots even on the very first restore.
-//! * `DRGCHN/STATE/v1` states are signed byte-for-byte as `dreggference-program`,
-//!   `dreggference-node`, and `keygate` (`TAG_SIGN_CHANNEL_STATE = 4`) expect:
-//!   `15 B domain || channel (32) || seq (8 LE) || cum_fee (8 LE) || mmr_root (32) || receipt_leaf (32)`.
+//! * `DTIK0001` ticks and `DVCH0001` settlement vouchers are emitted and checked through the one
+//!   shared `dregg-tab` Keccak-256 PayWord core expected by `dreggference-program` (`DRGTAB01`),
+//!   `dreggference-node`, and `keygate` (`TAG_RELEASE_TAB_TICK = 4`): zero per-tick Ed25519
+//!   signatures.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use dsig_realcrypto::sha256::sha256;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use panzk_passkey::Zeroizing;
 pub use panzk_passkey::delegation::{
-    ChannelDelegationScope, ChannelVoucherPayload, DELEGATE_DOMAIN, KEY_COMMIT_DOMAIN,
-    PoolDelegationBundle, STATE_DOMAIN, STATE_MESSAGE_LEN, blinded_key_commitment,
-    channel_key_commitment, delegation_challenge, derive_commitment_blind, derive_nullifier_key,
-    pool_chan_nym, pool_nullifier,
+    ChannelDelegationScope, CheckpointedTabPayer, DELEGATE_DOMAIN, DEFAULT_MAX_STEP_TICKS,
+    DRGTAB_CHAIN_ID_DOMAIN, DRGTAB_DISC, KEY_COMMIT_DOMAIN, MAX_ALLOWANCE_TICKS,
+    PoolDelegationBundle, TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC, TAB_VOUCHER_BINDING_LEN,
+    TAB_VOUCHER_WIRE_BYTES, TAB_VOUCHER_WIRE_MAGIC, TabTickFrame, TabTickVerifier, TabTickVoucher,
+    TabVoucherBinding, TabVoucherError, blinded_key_commitment, channel_key_commitment, ct_eq_32,
+    delegation_challenge, derive_commitment_blind, derive_nullifier_key, drgtab_chain_id,
+    payword_iterate, payword_step, pool_chan_nym, pool_nullifier,
 };
 use panzk_xorand::blake3::{blake3_hash, blake3_keyed_hash};
 pub use qsag_core::belt_latch::{
@@ -46,6 +53,7 @@ pub const KV_INDEX_INFO: &[u8] = b"DRGCHN/KV-INDEX/v1";
 pub const KV_PREFIX_DOMAIN: &[u8] = b"DRGCHN/KV-PREFIX/v1";
 pub const SNAPSHOT_LATCH_INFO: &[u8] = b"DRGCHN/SNAP-LATCH-KEY/v1";
 pub const SNAPSHOT_LATCH_DOMAIN: &[u8] = b"DRGCHN/SNAP-LATCH/v1";
+pub const TAB_PAYSEED_INFO: &[u8] = b"DRGTAB/PAYSEED/v1";
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DRGSNAP1";
 pub const SNAPSHOT_VERSION: u8 = 1;
@@ -87,19 +95,11 @@ pub const MAX_STEERING_LABEL_BYTES: usize = 256;
 pub const MAX_CHANNEL_CHECKPOINTS: usize = 256;
 pub const MAX_KV_INDEX_ENTRIES: usize = 256;
 pub const MAX_SNAPSHOT_NOTE_BYTES: usize = 65_536;
-pub const CHECKPOINT_ENCODED_LEN: usize = 32 + 8 + 8 + 32 + 32 + 64;
+pub const CHECKPOINT_ENCODED_LEN: usize = 32 + 32 + 32 + 32 + 4 + 4 + 8 + 32;
 pub const KV_ENTRY_ENCODED_LEN: usize = 32 + 8 + 4 + 32;
 pub const SNAPSHOT_LATCH_ANCHOR_LEN: usize = 8 + 8 + 8 + 8 + 32;
 
 const VAULT_BLOB_MIN: usize = 12 + 16;
-
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k = Zeroizing::new([0u8; 64]);
@@ -125,24 +125,6 @@ pub fn hkdf32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
     t.extend_from_slice(info);
     t.push(1);
     hmac_sha256(&*prk, &t)
-}
-
-/// The 127-byte `DRGCHN/STATE/v1` message both channel parties sign.
-pub fn state_message(
-    channel: &[u8; 32],
-    seq: u64,
-    cum_fee: u64,
-    mmr_root: &[u8; 32],
-    receipt_leaf: &[u8; 32],
-) -> [u8; STATE_MESSAGE_LEN] {
-    ChannelVoucherPayload {
-        channel: *channel,
-        seq,
-        cum_fee,
-        mmr_root: *mmr_root,
-        receipt_leaf: *receipt_leaf,
-    }
-    .encode()
 }
 
 /// Monotonic high-water latch anchor for `DRGSNAP1` snapshots (`64` bytes encoded), modeled after
@@ -472,26 +454,103 @@ pub struct Snap2BeltAttempt {
     pub was_idempotent_retry: bool,
 }
 
-/// Monotonic `DRGCHN01` payment-channel recovery checkpoint (`176` bytes encoded).
+/// Monotonic `DRGTAB01` post-quantum PayWord tab recovery checkpoint (`176` bytes encoded):
+/// `tab_id (32) || allowance_id (32) || chain_id (32) || pay_root (32)
+///  || max_ticks (4 LE) || tick (4 LE) || unit_price (8 LE) || preimage (32)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelCheckpoint {
-    pub channel_pda: [u8; 32],
-    pub seq: u64,
-    pub cum_fee: u64,
-    pub mmr_root: [u8; 32],
-    pub receipt_leaf: [u8; 32],
-    pub user_sig: [u8; 64],
+pub struct TabCheckpoint {
+    pub tab_id: [u8; 32],
+    pub allowance_id: [u8; 32],
+    pub chain_id: [u8; 32],
+    pub pay_root: [u8; 32],
+    pub max_ticks: u32,
+    pub tick: u32,
+    pub unit_price: u64,
+    pub preimage: [u8; 32],
 }
 
-impl ChannelCheckpoint {
+impl TabCheckpoint {
+    /// Cumulative fee (`tick * unit_price`) paid on this tab.
+    #[inline]
+    pub const fn cum_fee(&self) -> Option<u64> {
+        (self.tick as u64).checked_mul(self.unit_price)
+    }
+
+    /// Total deposit (`max_ticks * unit_price`) committed by `pay_root`.
+    #[inline]
+    pub const fn max_spend(&self) -> Option<u64> {
+        (self.max_ticks as u64).checked_mul(self.unit_price)
+    }
+
+    /// Canonical `108 B` `DTIK0001` tick frame for this checkpoint.
+    #[inline]
+    pub const fn to_frame(&self) -> TabTickFrame {
+        TabTickFrame {
+            tab_id: self.tab_id,
+            allowance_id: self.allowance_id,
+            tick: self.tick,
+            preimage: self.preimage,
+        }
+    }
+
+    /// Canonical `108 B` `DVCH0001` settlement voucher for this checkpoint.
+    #[inline]
+    pub const fn to_voucher(&self) -> TabTickVoucher {
+        TabTickVoucher {
+            tab_id: self.tab_id,
+            allowance_id: self.allowance_id,
+            tick: self.tick,
+            preimage: self.preimage,
+        }
+    }
+
+    /// Canonical `184 B` `DRGTAB01` [`TabVoucherBinding`] ready for attachment to a `DRGDEL02` bundle.
+    #[inline]
+    pub const fn to_voucher_binding(&self) -> TabVoucherBinding {
+        TabVoucherBinding {
+            voucher: self.to_voucher(),
+            chain_id: self.chain_id,
+            pay_root: self.pay_root,
+            max_ticks: self.max_ticks,
+            unit_price: self.unit_price,
+        }
+    }
+
+    pub fn validate_terms(&self) -> Result<(), String> {
+        if self.tab_id == [0u8; 32] {
+            return Err("snapshot tab checkpoint tab_id must be non-zero".into());
+        }
+        if self.allowance_id == [0u8; 32]
+            || self.chain_id == [0u8; 32]
+            || self.pay_root == [0u8; 32]
+        {
+            return Err("snapshot tab checkpoint allowance_id, chain_id, and pay_root must be non-zero".into());
+        }
+        if self.max_ticks == 0 || self.max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err("snapshot tab checkpoint max_ticks out of range".into());
+        }
+        if self.tick == 0 || self.tick > self.max_ticks {
+            return Err("snapshot tab checkpoint tick must be in 1..=max_ticks".into());
+        }
+        if self.unit_price == 0 {
+            return Err("snapshot tab checkpoint unit_price must be non-zero".into());
+        }
+        if self.max_spend().is_none() {
+            return Err("snapshot tab checkpoint max_ticks * unit_price overflow".into());
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> [u8; CHECKPOINT_ENCODED_LEN] {
         let mut out = [0u8; CHECKPOINT_ENCODED_LEN];
-        out[0..32].copy_from_slice(&self.channel_pda);
-        out[32..40].copy_from_slice(&self.seq.to_le_bytes());
-        out[40..48].copy_from_slice(&self.cum_fee.to_le_bytes());
-        out[48..80].copy_from_slice(&self.mmr_root);
-        out[80..112].copy_from_slice(&self.receipt_leaf);
-        out[112..176].copy_from_slice(&self.user_sig);
+        out[0..32].copy_from_slice(&self.tab_id);
+        out[32..64].copy_from_slice(&self.allowance_id);
+        out[64..96].copy_from_slice(&self.chain_id);
+        out[96..128].copy_from_slice(&self.pay_root);
+        out[128..132].copy_from_slice(&self.max_ticks.to_le_bytes());
+        out[132..136].copy_from_slice(&self.tick.to_le_bytes());
+        out[136..144].copy_from_slice(&self.unit_price.to_le_bytes());
+        out[144..176].copy_from_slice(&self.preimage);
         out
     }
 
@@ -500,12 +559,14 @@ impl ChannelCheckpoint {
             return None;
         }
         Some(Self {
-            channel_pda: bytes[0..32].try_into().ok()?,
-            seq: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
-            cum_fee: u64::from_le_bytes(bytes[40..48].try_into().ok()?),
-            mmr_root: bytes[48..80].try_into().ok()?,
-            receipt_leaf: bytes[80..112].try_into().ok()?,
-            user_sig: bytes[112..176].try_into().ok()?,
+            tab_id: bytes[0..32].try_into().ok()?,
+            allowance_id: bytes[32..64].try_into().ok()?,
+            chain_id: bytes[64..96].try_into().ok()?,
+            pay_root: bytes[96..128].try_into().ok()?,
+            max_ticks: u32::from_le_bytes(bytes[128..132].try_into().ok()?),
+            tick: u32::from_le_bytes(bytes[132..136].try_into().ok()?),
+            unit_price: u64::from_le_bytes(bytes[136..144].try_into().ok()?),
+            preimage: bytes[144..176].try_into().ok()?,
         })
     }
 }
@@ -557,7 +618,7 @@ impl KvPrefixEntry {
 pub struct SessionSnapshot {
     pub epoch: u64,
     pub revision: u64,
-    pub checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
+    pub checkpoints: BTreeMap<[u8; 32], TabCheckpoint>,
     pub active_channel: Option<[u8; 32]>,
     pub steering: Option<SteeringVector>,
     pub kv_entries: Vec<KvPrefixEntry>,
@@ -574,29 +635,32 @@ fn take_exact<'a>(rest: &mut &'a [u8], n: usize, what: &str) -> Result<&'a [u8],
 }
 
 impl SessionSnapshot {
-    /// Active channel's monotonic checkpoint, if any.
-    pub fn checkpoint(&self) -> Option<&ChannelCheckpoint> {
+    /// Active tab's monotonic `DRGTAB01` checkpoint, if any.
+    pub fn checkpoint(&self) -> Option<&TabCheckpoint> {
         self.active_channel.and_then(|ch| self.checkpoints.get(&ch))
     }
 
-    /// Latest monotonic checkpoint recorded for `channel`, if any.
-    pub fn channel_checkpoint(&self, channel: &[u8; 32]) -> Option<&ChannelCheckpoint> {
-        self.checkpoints.get(channel)
+    /// Latest monotonic checkpoint recorded for `tab_id`, if any.
+    pub fn tab_checkpoint(&self, tab_id: &[u8; 32]) -> Option<&TabCheckpoint> {
+        self.checkpoints.get(tab_id)
     }
 
-    /// Checked aggregate `(sum_seq, sum_cum_fee)` progress across all tracked channels.
-    pub fn aggregate_channel_progress(&self) -> Result<(u64, u64), String> {
-        let mut sum_seq = 0u64;
+    /// Checked aggregate `(sum_ticks, sum_cum_fee)` progress across all tracked tabs.
+    pub fn aggregate_tab_progress(&self) -> Result<(u64, u64), String> {
+        let mut sum_ticks = 0u64;
         let mut sum_fee = 0u64;
         for cp in self.checkpoints.values() {
-            sum_seq = sum_seq
-                .checked_add(cp.seq)
-                .ok_or_else(|| "aggregate channel checkpoint seq overflow".to_string())?;
+            let fee = cp
+                .cum_fee()
+                .ok_or_else(|| "tab checkpoint cum_fee overflow".to_string())?;
+            sum_ticks = sum_ticks
+                .checked_add(u64::from(cp.tick))
+                .ok_or_else(|| "aggregate tab checkpoint tick overflow".to_string())?;
             sum_fee = sum_fee
-                .checked_add(cp.cum_fee)
-                .ok_or_else(|| "aggregate channel checkpoint cum_fee overflow".to_string())?;
+                .checked_add(fee)
+                .ok_or_else(|| "aggregate tab checkpoint cum_fee overflow".to_string())?;
         }
-        Ok((sum_seq, sum_fee))
+        Ok((sum_ticks, sum_fee))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -624,7 +688,7 @@ impl SessionSnapshot {
                 }
             }
         }
-        let _ = self.aggregate_channel_progress()?;
+        let _ = self.aggregate_tab_progress()?;
         let mut out = Vec::with_capacity(
             64 + self.checkpoints.len() * CHECKPOINT_ENCODED_LEN
                 + self.kv_entries.len() * KV_ENTRY_ENCODED_LEN
@@ -636,12 +700,10 @@ impl SessionSnapshot {
         out.extend_from_slice(&self.revision.to_le_bytes());
         out.extend_from_slice(&(self.checkpoints.len() as u16).to_le_bytes());
         for (ch, cp) in &self.checkpoints {
-            if *ch == [0u8; 32] || cp.channel_pda != *ch {
-                return Err("channel checkpoint key must match non-zero channel_pda".into());
+            if *ch == [0u8; 32] || cp.tab_id != *ch {
+                return Err("tab checkpoint key must match non-zero tab_id".into());
             }
-            if cp.seq == 0 {
-                return Err("channel checkpoint seq must be >= 1".into());
-            }
+            cp.validate_terms()?;
             out.extend_from_slice(&cp.encode());
         }
         match self.active_channel {
@@ -699,23 +761,18 @@ impl SessionSnapshot {
             return Err("checkpoints count exceeds bound".into());
         }
         let mut checkpoints = BTreeMap::new();
-        let mut prev_channel: Option<[u8; 32]> = None;
+        let mut prev_tab: Option<[u8; 32]> = None;
         for _ in 0..cp_count {
             let raw = take_exact(&mut rest, CHECKPOINT_ENCODED_LEN, "checkpoint")?;
-            let cp = ChannelCheckpoint::decode(raw).ok_or("malformed checkpoint")?;
-            if cp.channel_pda == [0u8; 32] {
-                return Err("snapshot checkpoint channel_pda must be non-zero".into());
-            }
-            if cp.seq == 0 {
-                return Err("snapshot checkpoint seq must be >= 1".into());
-            }
-            if let Some(prev) = prev_channel {
-                if cp.channel_pda <= prev {
-                    return Err("non-canonical or duplicate checkpoint channel ordering".into());
+            let cp = TabCheckpoint::decode(raw).ok_or("malformed tab checkpoint")?;
+            cp.validate_terms()?;
+            if let Some(prev) = prev_tab {
+                if cp.tab_id <= prev {
+                    return Err("non-canonical or duplicate checkpoint tab_id ordering".into());
                 }
             }
-            prev_channel = Some(cp.channel_pda);
-            checkpoints.insert(cp.channel_pda, cp);
+            prev_tab = Some(cp.tab_id);
+            checkpoints.insert(cp.tab_id, cp);
         }
         let active_channel = match take_exact(&mut rest, 1, "has_active_channel")?[0] {
             0 => {
@@ -784,13 +841,19 @@ impl SessionSnapshot {
             kv_entries,
             note,
         };
-        let _ = snap.aggregate_channel_progress()?;
+        let _ = snap.aggregate_tab_progress()?;
         Ok(snap)
     }
 }
 
-/// One open passkey-delegated session with per-channel monotonic voucher tracking and a
-/// `BeltLatch`-modeled high-water anchor preventing `DRGSNAP1` rollback across restores.
+struct ActiveTab {
+    payer: CheckpointedTabPayer,
+    unit_price: u64,
+}
+
+/// One open passkey-delegated session with per-tab monotonic `DRGTAB01` (`dregg-tab`) PayWord
+/// emission and a `BeltLatch`-modeled high-water anchor preventing `DRGSNAP1` rollback across
+/// restores.
 pub struct Session {
     pub epoch: u64,
     key: SigningKey,
@@ -799,7 +862,7 @@ pub struct Session {
     kv_index_key: Option<Zeroizing<[u8; 32]>>,
     latch_key: Option<Zeroizing<[u8; 32]>>,
     nk: Option<Zeroizing<[u8; 32]>>,
-    /// Per-`chan_nym` monotonic `QSAGBLT1` belt latch state (never shared across channels).
+    /// Per-`chan_nym` monotonic `QSAGBLT1` belt latch state (never shared across tabs).
     belts: BTreeMap<[u8; 32], BeltLatchFixedState>,
     /// Trusted TEE enclave keys pinned once for this session (never supplied per-call).
     pinned_enclaves: Option<Vec<QuorumEnclaveKey>>,
@@ -810,12 +873,14 @@ pub struct Session {
     pending_floor_nonces: BTreeMap<[u8; 32], [u8; 32]>,
     /// Active single-use vault-minted commit challenge nonces keyed by `(chan_nym, epoch, msg_digest)`.
     pending_commit_nonces: BTreeMap<([u8; 32], u64, [u8; 32]), [u8; 32]>,
-    checkpoints: BTreeMap<[u8; 32], ChannelCheckpoint>,
+    /// Active per-tab `dregg-tab` PayWord payers (volatile-zeroized on Drop).
+    tabs: BTreeMap<[u8; 32], ActiveTab>,
+    checkpoints: BTreeMap<[u8; 32], TabCheckpoint>,
     active_channel: Option<[u8; 32]>,
     revision: u64,
     latch_anchor: Option<SnapshotLatchAnchor>,
     /// Set when restored under a same-epoch [`SnapshotLatchAnchor`] until `snapshot_open` verifies
-    /// a snapshot at or above the committed anchor (blocking any premature signing or sealing).
+    /// a snapshot at or above the committed anchor (blocking any premature tick release or sealing).
     awaiting_anchor_sync: bool,
     /// Set when restored via [`Self::restore_genesis`] without a same-epoch [`SnapshotLatchAnchor`];
     /// refuses opening any `DRGSNAP1` snapshot with `revision > 1` so an unanchored reload can
@@ -825,7 +890,7 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Overwrite SigningKey bytes with zeros when dropping the session.
+        // Overwrite SigningKey bytes with zeros when dropping the session (`tabs` zeroize on drop).
         self.key = SigningKey::from_bytes(&[0u8; 32]);
     }
 }
@@ -849,6 +914,7 @@ impl Session {
             nonce_seed,
             pending_floor_nonces: BTreeMap::new(),
             pending_commit_nonces: BTreeMap::new(),
+            tabs: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             active_channel: None,
             revision: 0,
@@ -862,29 +928,29 @@ impl Session {
         self.key.verifying_key().to_bytes()
     }
 
-    /// Channel-scoped `DRGDEL02` WebAuthn delegation challenge for `(self.public(), self.epoch, scope)`.
+    /// Tab-scoped `DRGDEL02` WebAuthn delegation challenge for `(self.public(), self.epoch, scope)`.
     pub fn challenge(&self, scope: &ChannelDelegationScope) -> [u8; 32] {
         delegation_challenge(&self.public(), self.epoch, scope)
     }
 
-    /// Active channel's latest monotonic checkpoint, if any.
-    pub fn checkpoint(&self) -> Option<&ChannelCheckpoint> {
+    /// Active tab's latest monotonic checkpoint, if any.
+    pub fn checkpoint(&self) -> Option<&TabCheckpoint> {
         self.active_channel.and_then(|ch| self.checkpoints.get(&ch))
     }
 
-    /// Currently active channel identifier, if any.
+    /// Currently active tab identifier, if any.
     pub fn active_channel(&self) -> Option<[u8; 32]> {
         self.active_channel
     }
 
-    /// All recorded monotonic channel checkpoints in this session.
-    pub fn checkpoints(&self) -> &BTreeMap<[u8; 32], ChannelCheckpoint> {
+    /// All recorded monotonic `DRGTAB01` checkpoints in this session.
+    pub fn checkpoints(&self) -> &BTreeMap<[u8; 32], TabCheckpoint> {
         &self.checkpoints
     }
 
-    /// Latest monotonic checkpoint recorded for `channel`, if any.
-    pub fn channel_checkpoint(&self, channel: &[u8; 32]) -> Option<&ChannelCheckpoint> {
-        self.checkpoints.get(channel)
+    /// Latest monotonic checkpoint recorded for `tab_id`, if any.
+    pub fn tab_checkpoint(&self, tab_id: &[u8; 32]) -> Option<&TabCheckpoint> {
+        self.checkpoints.get(tab_id)
     }
 
     pub fn revision(&self) -> u64 {
@@ -1272,7 +1338,7 @@ impl Session {
 
         if seq < floor_chain_settled_seq {
             return Err(format!(
-                "DRGSNAP2 on-chain floor refused: seq {seq} < Channel.settled_seq {floor_chain_settled_seq}"
+                "DRGSNAP2 on-chain floor refused: seq {seq} < TabEscrow.settled_tick {floor_chain_settled_seq}"
             ));
         }
         let msg_digest = snap2_digest(
@@ -1495,7 +1561,7 @@ impl Session {
             .latch_key
             .as_ref()
             .ok_or_else(|| "vault is locked: call session_open or session_restore_anchored first".to_string())?;
-        let (cp_seq, cp_cum_fee) = snap.aggregate_channel_progress()?;
+        let (cp_seq, cp_cum_fee) = snap.aggregate_tab_progress()?;
         let digest = sha256(encoded_plaintext);
         let mut msg = Vec::with_capacity(SNAPSHOT_LATCH_DOMAIN.len() + 8 + 32 + 8 + 8 + 8 + 32);
         msg.extend_from_slice(SNAPSHOT_LATCH_DOMAIN);
@@ -1547,6 +1613,7 @@ impl Session {
                 nonce_seed,
                 pending_floor_nonces: BTreeMap::new(),
                 pending_commit_nonces: BTreeMap::new(),
+                tabs: BTreeMap::new(),
                 checkpoints: BTreeMap::new(),
                 active_channel: None,
                 revision: 0,
@@ -1624,83 +1691,129 @@ impl Session {
         Ok(())
     }
 
-    fn sign_state_raw(
-        &self,
-        channel: &[u8; 32],
-        seq: u64,
-        cum_fee: u64,
-        mmr_root: &[u8; 32],
-        receipt_leaf: &[u8; 32],
-    ) -> ([u8; STATE_MESSAGE_LEN], [u8; 64]) {
-        let msg = state_message(channel, seq, cum_fee, mmr_root, receipt_leaf);
-        (msg, self.key.sign(&msg).to_bytes())
+    fn derive_tab_pay_seed(&self, tab_id: &[u8; 32], chain_id: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let sk = Zeroizing::new(self.key.to_bytes());
+        let mut info = Vec::with_capacity(TAB_PAYSEED_INFO.len() + 32);
+        info.extend_from_slice(TAB_PAYSEED_INFO);
+        info.extend_from_slice(chain_id);
+        Zeroizing::new(hkdf32(tab_id, &*sk, &info))
     }
 
-    /// Monotonic `DRGCHN/STATE/v1` signer (alias for [`Self::sign_tracked_state`]). There is no
-    /// stateless signing bypass on `Session`.
-    pub fn sign_state(
+    /// Initialize (or idempotently look up) a `DRGTAB01` PayWord tab inside this session and
+    /// return its deterministic `pay_root = H^{max_ticks}(pay_seed)` for `OPEN_PQ_TAB` or
+    /// `OPEN_ANON_POOL_TAB`.
+    ///
+    /// The secret `pay_seed` is derived via `HKDF-SHA256(tab_id, sk_chan, "DRGTAB/PAYSEED/v1" || chain_id)`
+    /// inside WASM linear memory and never leaves the session.
+    pub fn init_tab(
         &mut self,
-        channel: &[u8; 32],
-        seq: u64,
-        cum_fee: u64,
-        mmr_root: &[u8; 32],
-        receipt_leaf: &[u8; 32],
-    ) -> Result<([u8; STATE_MESSAGE_LEN], [u8; 64]), String> {
-        self.sign_tracked_state(channel, seq, cum_fee, mmr_root, receipt_leaf)
-    }
-
-    /// Strict monotonic per-channel `DRGCHN/STATE/v1` signer:
-    /// * refuses signing while awaiting recovery against a committed `DRGSNAP1` high-water latch;
-    /// * enforces `channel != 0` and `seq >= 1`;
-    /// * refuses sequence rollback (`seq <= prev.seq`) or cumulative-fee regression
-    ///   (`cum_fee < prev.cum_fee`) independently for EVERY channel ever signed or restored in
-    ///   this session (switching channels cannot wipe an earlier channel's high-water mark).
-    pub fn sign_tracked_state(
-        &mut self,
-        channel: &[u8; 32],
-        seq: u64,
-        cum_fee: u64,
-        mmr_root: &[u8; 32],
-        receipt_leaf: &[u8; 32],
-    ) -> Result<([u8; STATE_MESSAGE_LEN], [u8; 64]), String> {
+        tab_id: [u8; 32],
+        allowance_id: [u8; 32],
+        chain_id: [u8; 32],
+        max_ticks: u32,
+        unit_price: u64,
+    ) -> Result<[u8; 32], String> {
         if self.awaiting_anchor_sync {
             return Err(
-                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before signing"
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before initializing tabs"
                     .into(),
             );
         }
-        if *channel == [0u8; 32] {
-            return Err("DRGCHN01 channel id must be non-zero".into());
+        if tab_id == [0u8; 32] || allowance_id == [0u8; 32] || chain_id == [0u8; 32] {
+            return Err("DRGTAB01 tab_id, allowance_id, and chain_id must be non-zero".into());
         }
-        if seq == 0 {
-            return Err("DRGCHN01 state seq must be >= 1".into());
+        if max_ticks == 0 || max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err("DRGTAB01 max_ticks out of range (1..=MAX_ALLOWANCE_TICKS)".into());
         }
-        if let Some(prev) = self.checkpoints.get(channel) {
-            if seq <= prev.seq {
+        if unit_price == 0 {
+            return Err("DRGTAB01 unit_price must be non-zero".into());
+        }
+        if u64::from(max_ticks).checked_mul(unit_price).is_none() {
+            return Err("DRGTAB01 max_ticks * unit_price overflows u64".into());
+        }
+        if let Some(existing) = self.tabs.get(&tab_id) {
+            if existing.payer.allowance_id() == allowance_id
+                && existing.payer.chain_id() == chain_id
+                && existing.payer.max_ticks() == max_ticks
+                && existing.unit_price == unit_price
+            {
+                return Ok(existing.payer.pay_root());
+            }
+            return Err("DRGTAB01 tab_id already initialized with different terms".into());
+        }
+        let pay_seed = self.derive_tab_pay_seed(&tab_id, &chain_id);
+        let (payer, pay_root) =
+            CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, *pay_seed)
+                .map_err(|e| format!("DRGTAB01 payer init failed: {e:?}"))?;
+        self.tabs.insert(tab_id, ActiveTab { payer, unit_price });
+        Ok(pay_root)
+    }
+
+    /// Strict monotonic per-tab `DRGTAB01` (`DTIK0001`) PayWord tick emitter:
+    /// * refuses emission while awaiting recovery against a committed `DRGSNAP1` high-water latch;
+    /// * enforces `tab_id != 0`, initialized tab, and `1 <= tick <= max_ticks`;
+    /// * refuses tick replay or rollback (`tick <= prev.tick`) independently for EVERY tab ever
+    ///   emitted or restored in this session (switching tabs cannot wipe an earlier tab's
+    ///   high-water mark).
+    pub fn emit_tab_tick(&mut self, tab_id: &[u8; 32], tick: u32) -> Result<TabTickFrame, String> {
+        if self.awaiting_anchor_sync {
+            return Err(
+                "DRGSNAP1 recovery latch armed: open a snapshot at or above the committed high-water anchor before emitting ticks"
+                    .into(),
+            );
+        }
+        if *tab_id == [0u8; 32] {
+            return Err("DRGTAB01 tab_id must be non-zero".into());
+        }
+        if tick == 0 {
+            return Err("DRGTAB01 tick must be >= 1".into());
+        }
+        if let Some(prev) = self.checkpoints.get(tab_id) {
+            if tick <= prev.tick {
                 return Err(format!(
-                    "DRGCHN01 sequence rollback refused: seq {seq} <= recovered/last seq {}",
-                    prev.seq
+                    "DRGTAB01 tick rollback refused: tick {tick} <= recovered/last tick {}",
+                    prev.tick
                 ));
             }
-            if cum_fee < prev.cum_fee {
-                return Err(format!(
-                    "DRGCHN01 fee regression refused: cum_fee {cum_fee} < recovered/last cum_fee {}",
-                    prev.cum_fee
-                ));
-            }
         }
-        let (msg, sig) = self.sign_state_raw(channel, seq, cum_fee, mmr_root, receipt_leaf);
-        let cp = ChannelCheckpoint {
-            channel_pda: *channel,
-            seq,
-            cum_fee,
-            mmr_root: *mmr_root,
-            receipt_leaf: *receipt_leaf,
-            user_sig: sig,
+        let active = self
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| "DRGTAB01 tab not initialized: call tab_init or snapshot_open first".to_string())?;
+        let frame = active
+            .payer
+            .issue_tick(tick)
+            .map_err(|e| format!("DRGTAB01 tick emit refused: {e:?}"))?;
+        let cp = TabCheckpoint {
+            tab_id: *tab_id,
+            allowance_id: active.payer.allowance_id(),
+            chain_id: active.payer.chain_id(),
+            pay_root: active.payer.pay_root(),
+            max_ticks: active.payer.max_ticks(),
+            tick: frame.tick,
+            unit_price: active.unit_price,
+            preimage: frame.preimage,
         };
-        self.checkpoints.insert(*channel, cp);
-        self.active_channel = Some(*channel);
-        Ok((msg, sig))
+        self.checkpoints.insert(*tab_id, cp);
+        self.active_channel = Some(*tab_id);
+        Ok(frame)
+    }
+
+    /// Emit the next sequential tick (`last_tick + 1`) on `tab_id`.
+    pub fn emit_next_tab_tick(&mut self, tab_id: &[u8; 32]) -> Result<TabTickFrame, String> {
+        let next = self
+            .checkpoints
+            .get(tab_id)
+            .map(|cp| cp.tick.checked_add(1).ok_or_else(|| "DRGTAB01 tick overflow".to_string()))
+            .transpose()?
+            .unwrap_or(1);
+        self.emit_tab_tick(tab_id, next)
+    }
+
+    /// Current `DRGTAB01` [`TabVoucherBinding`] (`184 B`) for `tab_id`, ready for `DRGDEL02`
+    /// bundle attachment.
+    pub fn current_tab_voucher_binding(&self, tab_id: &[u8; 32]) -> Option<TabVoucherBinding> {
+        self.checkpoints.get(tab_id).map(TabCheckpoint::to_voucher_binding)
     }
 
     /// Compute a blinded deterministic HMAC tag for a conversation prefix so cached KV blocks can
@@ -1713,8 +1826,8 @@ impl Session {
         Some(hmac_sha256(&**key, &msg))
     }
 
-    /// Seal a structured versioned [`SessionSnapshot`] (`DRGSNAP1`) carrying all recorded per-channel
-    /// monotonic `DRGCHN01` checkpoints (plus `active_channel`), private residual-steering vector,
+    /// Seal a structured versioned [`SessionSnapshot`] (`DRGSNAP1`) carrying all recorded per-tab
+    /// monotonic `DRGTAB01` checkpoints (plus `active_channel`), private residual-steering vector,
     /// and blinded KV prefix index, and advance the authenticated [`SnapshotLatchAnchor`].
     pub fn snapshot_seal(
         &mut self,
@@ -1757,10 +1870,11 @@ impl Session {
     /// * unanchored genesis restriction (refusing `revision > 1` when restored via
     ///   [`Self::restore_genesis`] without a same-epoch [`SnapshotLatchAnchor`]);
     /// * strict monotonic high-water latch enforcement against `self.latch_anchor` and
-    ///   `self.revision` (rejecting stale snapshots below the committed revision/seq/cum_fee AND
+    ///   `self.revision` (rejecting stale snapshots below the committed revision/ticks/cum_fee AND
     ///   equivocating snapshots at equal revision with mismatched MAC tags);
-    /// * strict RFC 8032 Ed25519 verification of EVERY embedded `DRGCHN01` channel checkpoint under
-    ///   `self.public()` and per-channel anti-rollback enforcement across all channels.
+    /// * deterministic `dregg-tab` `pay_root` re-derivation and PayWord preimage verification
+    ///   (`H^{tick}(preimage) == pay_root`) for EVERY embedded `DRGTAB01` checkpoint, resuming each
+    ///   tab's [`CheckpointedTabPayer`] at `tick + 1` with per-tab anti-rollback enforcement.
     pub fn snapshot_open(&mut self, blob: &[u8]) -> Result<SessionSnapshot, String> {
         let vk = self
             .vault_key
@@ -1780,7 +1894,7 @@ impl Session {
                 snap.revision
             ));
         }
-        let (snap_seq, snap_cum_fee) = snap.aggregate_channel_progress()?;
+        let (snap_ticks, snap_cum_fee) = snap.aggregate_tab_progress()?;
         let cand_anchor = self.compute_latch_anchor(&snap, &pt)?;
 
         // High-water BeltLatch rollback and equivocation gate (enforced even on the first open after restore).
@@ -1806,13 +1920,13 @@ impl Session {
                 }
                 if cur.checkpoint_seq > 0 && snap.checkpoints.is_empty() {
                     return Err(
-                        "stale DRGSNAP1 snapshot stripped committed channel checkpoint".into(),
+                        "stale DRGSNAP1 snapshot stripped committed tab checkpoint".into(),
                     );
                 }
-                if snap_seq < cur.checkpoint_seq {
+                if snap_ticks < cur.checkpoint_seq {
                     return Err(format!(
-                        "stale DRGSNAP1 snapshot checkpoint seq {} below committed latch seq {}",
-                        snap_seq, cur.checkpoint_seq
+                        "stale DRGSNAP1 snapshot checkpoint ticks {} below committed latch ticks {}",
+                        snap_ticks, cur.checkpoint_seq
                     ));
                 }
                 if snap_cum_fee < cur.checkpoint_cum_fee {
@@ -1830,43 +1944,75 @@ impl Session {
             ));
         }
 
-        // Validate monotonic consistency against all already-tracked channels BEFORE mutating state.
-        for (ch, cur) in &self.checkpoints {
-            let Some(cp) = snap.checkpoints.get(ch) else {
+        // Validate monotonic consistency against all already-tracked tabs BEFORE mutating state.
+        for (tab_id, cur) in &self.checkpoints {
+            let Some(cp) = snap.checkpoints.get(tab_id) else {
                 return Err(
-                    "stale DRGSNAP1 snapshot missing checkpoint for active channel session".into(),
+                    "stale DRGSNAP1 snapshot missing checkpoint for active tab session".into(),
                 );
             };
-            if cp.seq < cur.seq {
-                return Err("stale snapshot checkpoint seq below active session".into());
+            if cp.allowance_id != cur.allowance_id
+                || cp.chain_id != cur.chain_id
+                || cp.pay_root != cur.pay_root
+                || cp.max_ticks != cur.max_ticks
+                || cp.unit_price != cur.unit_price
+            {
+                return Err("conflicting snapshot checkpoint terms for active tab".into());
             }
-            if cp.seq == cur.seq && cp != cur {
-                return Err("conflicting snapshot checkpoint at equal seq".into());
+            if cp.tick < cur.tick {
+                return Err("stale snapshot checkpoint tick below active session".into());
             }
-            if cp.seq > cur.seq && cp.cum_fee < cur.cum_fee {
-                return Err("corrupted snapshot checkpoint regresses cum_fee".into());
+            if cp.tick == cur.tick && cp != cur {
+                return Err("conflicting snapshot checkpoint at equal tick".into());
             }
         }
 
-        // Verify RFC 8032 Ed25519 signatures for EVERY channel checkpoint in the snapshot.
-        let pk = self.public();
-        for cp in snap.checkpoints.values() {
-            let msg = state_message(
-                &cp.channel_pda,
-                cp.seq,
-                cp.cum_fee,
-                &cp.mmr_root,
-                &cp.receipt_leaf,
+        // Verify deterministic session `pay_root` AND PayWord preimage for EVERY tab checkpoint,
+        // and prepare resumed `CheckpointedTabPayer`s before mutating session state.
+        let mut resumed_tabs = BTreeMap::new();
+        for (tab_id, cp) in &snap.checkpoints {
+            cp.validate_terms()?;
+            let pay_seed = self.derive_tab_pay_seed(&cp.tab_id, &cp.chain_id);
+            let (mut payer, derived_root) = CheckpointedTabPayer::new(
+                cp.tab_id,
+                cp.allowance_id,
+                cp.chain_id,
+                cp.max_ticks,
+                *pay_seed,
+            )
+            .map_err(|e| format!("snapshot tab checkpoint payer rebuild failed: {e:?}"))?;
+            if !ct_eq_32(&derived_root, &cp.pay_root) {
+                return Err("snapshot tab checkpoint pay_root does not match session key".into());
+            }
+            cp.to_voucher()
+                .verify_against_root(&cp.chain_id, &cp.pay_root, cp.max_ticks)
+                .map_err(|e| format!("snapshot tab checkpoint PayWord preimage rejected: {e:?}"))?;
+            let frame = payer
+                .issue_tick(cp.tick)
+                .map_err(|e| format!("snapshot tab checkpoint tick advance failed: {e:?}"))?;
+            if !ct_eq_32(&frame.preimage, &cp.preimage) {
+                return Err("snapshot tab checkpoint preimage disagrees with session PayWord chain".into());
+            }
+            resumed_tabs.insert(
+                *tab_id,
+                ActiveTab {
+                    payer,
+                    unit_price: cp.unit_price,
+                },
             );
-            if !verify_state(&pk, &msg, &cp.user_sig) {
-                return Err("snapshot checkpoint signature rejected under delegated pk_chan".into());
-            }
         }
 
-        // Commit all restored checkpoints and active_channel atomically.
-        for (ch, cp) in &snap.checkpoints {
-            if self.checkpoints.get(ch).is_none_or(|cur| cp.seq > cur.seq) {
-                self.checkpoints.insert(*ch, *cp);
+        // Commit all restored checkpoints, active payers, and active_channel atomically.
+        for (tab_id, cp) in &snap.checkpoints {
+            if self.checkpoints.get(tab_id).is_none_or(|cur| cp.tick > cur.tick) {
+                self.checkpoints.insert(*tab_id, *cp);
+                if let Some(active) = resumed_tabs.remove(tab_id) {
+                    self.tabs.insert(*tab_id, active);
+                }
+            } else if !self.tabs.contains_key(tab_id) {
+                if let Some(active) = resumed_tabs.remove(tab_id) {
+                    self.tabs.insert(*tab_id, active);
+                }
             }
         }
         if snap.active_channel.is_some() {
@@ -1907,10 +2053,31 @@ fn open(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
     Aes256Gcm::new(key.into()).decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad }).ok()
 }
 
-/// Verify a `127`-byte `DRGCHN/STATE/v1` channel state voucher under strict RFC 8032 Ed25519
-/// (`verify_strict` rejects small-order points and non-canonical scalars `S >= L`).
-pub fn verify_state(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-    ChannelVoucherPayload::decode(msg).is_some()
-        && VerifyingKey::from_bytes(pk)
-            .is_ok_and(|k| k.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
+/// Verify a `108`-byte `DTIK0001` [`TabTickFrame`] or `DVCH0001` [`TabTickVoucher`] against
+/// `(chain_id, pay_root, max_ticks)` via `dregg-tab` (`H^{tick}(preimage) == pay_root`).
+pub fn verify_tab_voucher(
+    chain_id: &[u8; 32],
+    pay_root: &[u8; 32],
+    max_ticks: u32,
+    wire: &[u8],
+) -> Result<TabTickVoucher, String> {
+    let voucher = if let Ok(frame) = TabTickFrame::from_wire_bytes(wire) {
+        TabTickVoucher {
+            tab_id: frame.tab_id,
+            allowance_id: frame.allowance_id,
+            tick: frame.tick,
+            preimage: frame.preimage,
+        }
+    } else if let Ok(v) = TabTickVoucher::from_wire_bytes(wire) {
+        v
+    } else {
+        return Err("expected 108 B DTIK0001 tick frame or DVCH0001 settlement voucher".into());
+    };
+    if voucher.tab_id == [0u8; 32] || voucher.allowance_id == [0u8; 32] || *chain_id == [0u8; 32] || *pay_root == [0u8; 32] {
+        return Err("DRGTAB01 voucher identifiers and pay_root must be non-zero".into());
+    }
+    voucher
+        .verify_against_root(chain_id, pay_root, max_ticks)
+        .map_err(|e| format!("DRGTAB01 PayWord verification failed: {e:?}"))?;
+    Ok(voucher)
 }

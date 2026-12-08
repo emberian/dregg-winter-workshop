@@ -7,10 +7,10 @@ use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, d
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::delegation::{
     ChannelDelegationScope, DEFAULT_POOL_DEPTH, DEFAULT_STATEMENT_BASE, FAST_POOL_DEPTH,
-    POOL_DOM_CHANYM, POOL_DOM_IDLEAF, POOL_DOM_NULLIF, POOL_DOM_PKHASH, PoolDelegationBundle,
+    POOL_DOM_CHANYM, POOL_DOM_NULLIF, POOL_DOM_PKHASH, POOL_DOM_PQBIND, PoolDelegationBundle,
     UnifiedDelegationBundle, delegation_challenge, derive_nullifier_key,
     derive_pool_nullifier_key, es256_cose_key, pool_chan_nym, pool_id_leaf, pool_merkle_root,
-    pool_nullifier, pool_pk_hash, redelegation_ticket_nonce, spend_ticket_nonce,
+    pool_nullifier, pool_pk_hash, pool_pq_bind, redelegation_ticket_nonce, spend_ticket_nonce,
 };
 use panzk_passkey::statement::{Assertion, PoolStatement, PoolWitness, Statement, blake3_pair};
 use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem};
@@ -138,7 +138,8 @@ fn blake3_pair_matches_full_blake3_and_pool_circuit_satisfies_both_dirs() {
         "}",
         U256([0x9999, 0x8888, 0x7777, 0x6666]),
     );
-    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &nk);
+    let pq_key_id = [0x4Au8; 32];
+    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &pq_key_id, &nk);
     let pool_id = [0x91u8; 32];
     let ticket_nonce = spend_ticket_nonce(&pool_id);
 
@@ -154,6 +155,7 @@ fn blake3_pair_matches_full_blake3_and_pool_circuit_satisfies_both_dirs() {
             ticket_nonce,
             chan_nym: pool_chan_nym(&nk, &scope.channel_id),
             nullifier: pool_nullifier(&nk, &ticket_nonce),
+            pq_key_id,
         };
         let pw = PoolWitness { nk, merkle_sibs: sibs, merkle_dirs: dirs };
         let sys = ZkPasskeySystem::new_pool(&stmt, depth).expect("new_pool");
@@ -190,8 +192,9 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
     ]));
     let prf = [0x7Eu8; 32];
     let nk = derive_nullifier_key(&prf);
+    let pq_key_id = [0x5Cu8; 32];
     let pk_hash = pool_pk_hash(&key.qx, &key.qy);
-    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &nk);
+    let id_leaf = pool_id_leaf(&key.qx, &key.qy, &pq_key_id, &nk);
 
     let scope_1 = ChannelDelegationScope {
         channel_id: [0xA1u8; 32],
@@ -224,6 +227,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
             ticket_nonce,
             chan_nym: pool_chan_nym(&nk, &scope_1.channel_id),
             nullifier: pool_nullifier(&nk, &ticket_nonce),
+            pq_key_id,
         };
         let pw = PoolWitness { nk, merkle_sibs: sibs, merkle_dirs: dirs };
 
@@ -291,6 +295,10 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
             bad_pool_id.pool_id[0] ^= 1;
             assert!(sys.verify_pool_spine_with_profile(&stmt_1, &bad_pool_id, profile, &proof).is_err());
 
+            let mut bad_pq = pool_stmt;
+            bad_pq.pq_key_id[0] ^= 1;
+            assert!(sys.verify_pool_spine_with_profile(&stmt_1, &bad_pq, profile, &proof).is_err());
+
             // Profile downgrade rejected.
             let other = match profile {
                 PasskeyProfile::Everyday80 => PasskeyProfile::Standard128,
@@ -333,6 +341,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         pool_id,
         pool_root,
         ticket_1,
+        pq_key_id,
         &assertion_1,
         &pw,
         [0x10; 32],
@@ -369,6 +378,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         pool_id,
         pool_root,
         ticket_2,
+        pq_key_id,
         &assertion_2,
         &pw,
         [0x20; 32],
@@ -380,18 +390,18 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
     let raw_2 = bundle_2.to_bytes();
     let unified_1 = UnifiedDelegationBundle::from_bytes(&raw_1).unwrap();
     // UnifiedDelegationBundle::AnonPool fails closed when expected_pool is None!
-    assert!(unified_1.verify_with(None, |_, _, _| true).is_err());
+    assert!(unified_1.verify(None).is_err());
     let UnifiedDelegationBundle::AnonPool(dec_1) = unified_1 else {
         panic!("expected AnonPool");
     };
     let UnifiedDelegationBundle::AnonPool(dec_2) = UnifiedDelegationBundle::from_bytes(&raw_2).unwrap() else {
         panic!("expected AnonPool");
     };
-    dec_1.verify_with(DEFAULT_POOL_DEPTH, &pool_id, |_, _, _| true).expect("verify bundle 1");
-    dec_2.verify_with(DEFAULT_POOL_DEPTH, &pool_id, |_, _, _| true).expect("verify bundle 2");
+    dec_1.verify(DEFAULT_POOL_DEPTH, &pool_id).expect("verify bundle 1");
+    dec_2.verify(DEFAULT_POOL_DEPTH, &pool_id).expect("verify bundle 2");
     // Wrong pinned depth or pool_id fails closed!
-    assert!(dec_1.verify_with(DEFAULT_POOL_DEPTH - 1, &pool_id, |_, _, _| true).is_err());
-    assert!(dec_1.verify_with(DEFAULT_POOL_DEPTH, &[0x99; 32], |_, _, _| true).is_err());
+    assert!(dec_1.verify(DEFAULT_POOL_DEPTH - 1, &pool_id).is_err());
+    assert!(dec_1.verify(DEFAULT_POOL_DEPTH, &[0x99; 32]).is_err());
 
     // Same public `(qx, qy)` passkey -> completely unlinkable `chan_nym`, `nullifier`, and proof commitments!
     assert_ne!(dec_1.pool.chan_nym, dec_2.pool.chan_nym);
@@ -432,6 +442,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         pool_id,
         pool_root,
         ticket_1_ep2,
+        pq_key_id,
         &assertion_1_ep2,
         &pw,
         [0x30; 32],
@@ -440,7 +451,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
     .expect("prove epoch 2 re-delegation");
     assert_eq!(bundle_1_ep2.pool.chan_nym, bundle_1.pool.chan_nym);
     assert_ne!(bundle_1_ep2.pool.nullifier, bundle_1.pool.nullifier);
-    bundle_1_ep2.verify_with(DEFAULT_POOL_DEPTH, &pool_id, |_, _, _| true).expect("verify epoch 2");
+    bundle_1_ep2.verify(DEFAULT_POOL_DEPTH, &pool_id).expect("verify epoch 2");
 
     // 3. Also measure a Chrome desktop assertion (~241 B, matching Chrome's real `other_keys_can_be_added_here` field) at D = 20 Everyday80!
     let chrome_extra = r#","other_keys_can_be_added_here":"do not compare clientDataJSON against a template. See https://goo.gl/yabPex"}"#;
@@ -462,6 +473,7 @@ fn anon_pool_d10_and_d20_e2e_prove_verify_rejections_and_known_key_unlinkability
         ticket_nonce: ticket_1,
         chan_nym: pool_chan_nym(&nk, &scope_1.channel_id),
         nullifier: pool_nullifier(&nk, &ticket_1),
+        pq_key_id,
     };
     let t0 = Instant::now();
     let p_chrome = sys_chrome
@@ -493,11 +505,14 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     let pool_b = [0x22u8; 32];
     let nk_a = derive_pool_nullifier_key(&prf, &pool_a);
     let nk_b = derive_pool_nullifier_key(&prf, &pool_b);
+    let pq_a = [0x6Au8; 32];
+    let pq_b = [0x6Bu8; 32];
     assert_ne!(nk_a, nk_b);
-    assert_ne!(pool_id_leaf(&key.qx, &key.qy, &nk_a), pool_id_leaf(&key.qx, &key.qy, &nk_b));
+    assert_ne!(pool_id_leaf(&key.qx, &key.qy, &pq_a, &nk_a), pool_id_leaf(&key.qx, &key.qy, &pq_a, &nk_b));
+    assert_ne!(pool_id_leaf(&key.qx, &key.qy, &pq_a, &nk_a), pool_id_leaf(&key.qx, &key.qy, &pq_b, &nk_a));
     assert_ne!(spend_ticket_nonce(&pool_a), spend_ticket_nonce(&pool_b));
 
-    // 1. Verify exact bit-parity with official BLAKE3 KEYED_HASH (flags=0x1b) across all 4 domain keys
+    // 1. Verify exact bit-parity with official BLAKE3 KEYED_HASH (flags=0x1b) across all 5 domain keys
     //    and pairwise disjointness with unkeyed sol_blake3 Merkle compression (flags=0x0b).
     let mut cat_xy = [0u8; 64];
     cat_xy[..32].copy_from_slice(&key.qx);
@@ -509,14 +524,19 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     assert_ne!(pool_pk_hash(&key.qx, &key.qy), blake3_pair(&key.qx, &key.qy));
 
     let pk_h = pool_pk_hash(&key.qx, &key.qy);
+    let leaf_key = pool_pq_bind(&pq_a);
+    let mut pre_pq = Vec::from(POOL_DOM_PQBIND);
+    pre_pq.extend_from_slice(&pq_a);
+    assert_eq!(leaf_key, blake3_hash(&pre_pq));
+
     let mut cat_leaf = [0u8; 64];
     cat_leaf[..32].copy_from_slice(&pk_h);
     cat_leaf[32..].copy_from_slice(&nk_a);
     assert_eq!(
-        pool_id_leaf(&key.qx, &key.qy, &nk_a),
-        blake3_keyed_hash(&blake3_hash(POOL_DOM_IDLEAF), &cat_leaf)
+        pool_id_leaf(&key.qx, &key.qy, &pq_a, &nk_a),
+        blake3_keyed_hash(&leaf_key, &cat_leaf)
     );
-    assert_ne!(pool_id_leaf(&key.qx, &key.qy, &nk_a), blake3_pair(&pk_h, &nk_a));
+    assert_ne!(pool_id_leaf(&key.qx, &key.qy, &pq_a, &nk_a), blake3_pair(&pk_h, &nk_a));
 
     let channel_pda_a = [0xAAu8; 32];
     let mut cat_nym = [0u8; 64];
@@ -536,7 +556,7 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     );
     assert_ne!(spend_ticket_nonce(&pool_a), redelegation_ticket_nonce(&pool_a, &channel_pda_a, 1));
 
-    // (b) `D - 1` internal-node-as-leaf 2-for-1 forgery attack MUST fail BOTH in-circuit AND at verify_with!
+    // (b) `D - 1` internal-node-as-leaf 2-for-1 forgery attack MUST fail BOTH in-circuit AND at verify!
     //     Attacker deposits `L_0 = pk_hash_A` at even index 0; honest user deposits `L_1` at index 1.
     //     Level-1 Merkle node is `M_{1,0} = blake3_pair(pk_hash_A, L_1)` (unkeyed flags=0x0b).
     let depth = 4usize;
@@ -545,8 +565,8 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     let (upper_sibs, upper_dirs) = synthetic_merkle_path(depth - 1, 0, 0x77);
     let real_root = pool_merkle_root(&m10, &upper_sibs, &upper_dirs);
 
-    // Domain separation guarantees `id_leaf(qx, qy, nk' = L_1)` != `M_{1,0}`!
-    let forged_id_leaf = pool_id_leaf(&key.qx, &key.qy, &l1_honest);
+    // Domain separation guarantees `id_leaf(qx, qy, pq_a, nk' = L_1)` != `M_{1,0}`!
+    let forged_id_leaf = pool_id_leaf(&key.qx, &key.qy, &pq_a, &l1_honest);
     assert_ne!(forged_id_leaf, m10, "keyed id_leaf must never equal unkeyed Merkle internal node");
     assert_ne!(pool_merkle_root(&forged_id_leaf, &upper_sibs, &upper_dirs), real_root);
 
@@ -573,6 +593,7 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
         ticket_nonce: spend_nonce,
         chan_nym: pool_chan_nym(&l1_honest, &scope.channel_id),
         nullifier: pool_nullifier(&l1_honest, &spend_nonce),
+        pq_key_id: pq_a,
     };
     let forged_pw = PoolWitness {
         nk: l1_honest,
@@ -595,7 +616,7 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
         "proving D-1 internal-node-as-leaf forgery MUST be rejected"
     );
 
-    // Even if a prover builds a valid D-1 bundle for its own root, `verify_with(D, pool_id)` rejects it!
+    // Even if a prover builds a valid D-1 bundle for its own root, `verify(D, pool_id)` rejects it!
     let forged_root_d_minus_1 = pool_merkle_root(&forged_id_leaf, &upper_sibs, &upper_dirs);
     let d_minus_1_bundle = PoolDelegationBundle::prove(
         PasskeyProfile::Everyday80,
@@ -610,6 +631,7 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
         pool_a,
         forged_root_d_minus_1,
         spend_nonce,
+        pq_a,
         &assertion,
         &forged_pw,
         [0x19; 32],
@@ -617,8 +639,8 @@ fn keyed_blake3_domain_separation_blocks_oracle_and_d_minus_1_forgery_and_vole_p
     )
     .expect("valid D-1 bundle");
     assert!(
-        d_minus_1_bundle.verify_with(depth, &pool_a, |_, _, _| true).is_err(),
-        "verify_with MUST reject depth D-1 bundle when expected_depth is D"
+        d_minus_1_bundle.verify(depth, &pool_a).is_err(),
+        "verify MUST reject depth D-1 bundle when expected_depth is D"
     );
 
     // (c) Calling VOLEitH `prove` / `try_instance` on a pool system returns `Err`, never panics (A-P2-2)!

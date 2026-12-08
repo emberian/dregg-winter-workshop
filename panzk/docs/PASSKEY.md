@@ -100,31 +100,36 @@ Tampering with one proof bit or one challenge bit is rejected in both tiers, and
 under the native verifier. `cargo test --release -p panzk-passkey-wasm --test webauthn` proves real ES256 assertions of
 195, 300, 450 and 512 bytes natively, and refuses 513.
 
-### One-tap `WebAuthn prf` snapshot vault, `DRGDEL01` delegation bundles & Lean mechanization
+### One-tap `WebAuthn prf` snapshot vault, `DRGDEL02` delegation bundles & Lean mechanization
 
 - **Mechanized delegation & hiding (`lean/PanZk/Passkey/Delegation.lean`, `0 sorry`, `0 native_decide`):**
   `passkey_channel_delegation_sound` and `passkey_channel_delegation_rbr_sound_qromS` prove that verifying
-  `ZkPasskeySystem` on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)` together with a
-  `127 B` `DRGCHN/STATE/v1` Ed25519 voucher under `pk_chan` binds `(channel, seq, cum_fee, mmr_root, receipt_leaf)` to
-  the ES256 credential behind `pk_commit`, proves `base64url` and `clientDataOk` challenge uniqueness (cross-epoch
-  assertion reuse reduces to a 66-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion,
-  and models the hiding of `credentialId` and `prf` vault outputs: `delegation_hides_credentialId_and_prf` shows the
-  exported view, `verifies` and the `768`-bit witness interface are by construction independent of `credentialId`,
-  `prf` and vault plaintext (the `Assertion` witness carries none of them; this is a property of the model, not a
-  cryptographic argument), while `delegation_cross_epoch_mac_hvzk` composes the HVZK of `zk_passkey_mac_hvzk` with
-  cross-epoch preimage distinctness.
+  `ZkPasskeySystem` on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch_le8 || channel_id || spend_cap_le8 || expiry_epoch_le8)`
+  together with a `184 B` `DRGTAB01` (`DVCH0001` PayWord) `TabVoucherBinding` binds `(tab_id, allowance_id, tick <= max_ticks,
+  preimage, chain_id, pay_root, max_ticks * unit_price <= spend_cap)` and `epoch <= expiry_epoch` to the ES256 credential
+  behind the per-channel salted `pk_commit`, proves `base64url` and `clientDataOk` challenge uniqueness (cross-context
+  assertion reuse reduces to a 114-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion, and
+  proves non-vacuous salted-commitment witness-indistinguishability (`salted_commitment_witness_indistinguishable`,
+  `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`) plus HVZK on the `768`-bit `MacLink`
+  interface (`delegation_cross_channel_mac_hvzk`).
 - **Versioned `DRGSNAP1` encrypted session snapshots (`crates/panzk-passkey-wasm/src/chan.rs`):**
-  `HKDF-SHA256` derives domain-separated `vault_key`, `wrap_key`, and `kv_index_key` from the 32-byte `prf` secret.
-  `DRGSNAP1` seals the latest monotonic `DRGCHN01` checkpoint `(channel_pda, seq, cum_fee, mmr_root, receipt_leaf, user_sig)`
-  (enforcing anti-rollback on restore), private `Q8.7` residual-steering vectors, and blinded
+  `HKDF-SHA256` derives domain-separated `vault_key`, `wrap_key`, `kv_index_key`, and `latch_key` from the 32-byte `prf`
+  secret, and `HKDF-SHA256(tab_id, sk_chan, "DRGTAB/PAYSEED/v1" || chain_id)` derives each tab's PayWord seed inside WASM
+  linear memory. `DRGSNAP1` seals the latest monotonic `DRGTAB01` `176 B` `TabCheckpoint`
+  `(tab_id, allowance_id, chain_id, pay_root, max_ticks, tick, unit_price, preimage)` (enforcing anti-rollback and
+  `QSAGBLT1`-style latch verification on restore), private `Q8.7` residual-steering vectors, and blinded
   `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` KV-cache indices.
-- **Verifiable `DRGDEL01` `DelegationBundle` & live Devnet inspector (`crates/panzk-passkey/src/delegation.rs`, `docs/studio.js`):**
-  Exports self-contained `DRGDEL01` bundles (statement, `ZkSpinePasskeyProof`, optional voucher) with no `credentialId`
-  or `prf` bytes; `DelegationBundle::verify_with` recomputes the challenge from `(pk_chan, epoch)`, never trusting a
-  supplied one, and takes the Ed25519 verifier as a parameter (the wasm passes the strict RFC 8032 `verify_strict`
-  that `dreggference-node` also uses, and rejects non-canonical `127 B` messages). The voucher layout is
-  `dreggference_wire::channel::ChannelState::message` and `keygate`'s `TAG_SIGN_CHANNEL_STATE = 4`; `docs/` inspects
-  live `dreggference-program` (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) accounts on Solana Devnet read-only.
+- **Verifiable `DRGDEL02` `DelegationBundle` & live Devnet inspector (`crates/panzk-passkey/src/delegation.rs`, `docs/studio.js`):**
+  Exports self-contained `DRGDEL02` bundles (statement, `ZkSpinePasskeyProof`, optional `184 B` `TabVoucherBinding`) with
+  no `credentialId` or `prf` bytes; `DelegationBundle::verify` recomputes the challenge from `(pk_chan, epoch, scope)`,
+  never trusting a supplied one, and checks any attached `DVCH0001` PayWord voucher directly against `dregg-tab` (zero
+  Ed25519 voucher signing). The voucher layout matches `dreggference-wire`'s `DRGTAB01` `TabEscrow` settlement and
+  `keygate`'s `TAG_RELEASE_TAB_TICK = 4`; `docs/` inspects live `dreggference-program`
+  (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) accounts on Solana Devnet read-only.
+- **A bundle is the classical leg only.** It proves an ES256 (P-256) signature, which a quantum adversary can forge from
+  the public key. `keygate` does not let it authorize a root custody action (channel enrollment or epoch move) alone:
+  the same delegation `challenge` must also carry a signature by the post-quantum `Baggy` key that was pinned with the
+  credential, and the pinned root id commits to both keys.
 
 Porting to a 32-bit `usize` found two bugs the 64-bit targets hid: the Ligero geometry estimate multiplied
 `queries * rows * 8` in `usize`, which wraps and chose a multi-gigabyte matrix, and a 400 KiB lookup table overflowed the

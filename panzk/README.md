@@ -19,11 +19,11 @@ Proves that a valid ES256 WebAuthn assertion for a public challenge and origin m
 - **Native `Circle-P256` half (`dsig-circle-p256`):** Uses `v_2(p_256 + 1) = 96` over `C(F_{p_256})` for twin-coset DIF Circle-FFT, depth-9 zero-knowledge Quad-GKR for `e·G + r·Q - s·R = O` (complete projective formulas, canonical `< p_256`/`< n` range trees, no mod-`n` inversion), multiplicative 3-rep `GF(2^128)` `MacLink` (no Phase-2 commitment), and 1-round Interleaved Hiding Circle-BaseFold (`82.0 KB` `Everyday80` / `169.4–170.0 KB` `Standard128`).
 - **Unified `GF(2^64)` Binary Spine (default, `ZKP2`) or `panzk-voleith` (`ZKV2`):** The default spine commits wire-deduplicated Pancake glue, three SHA-256 compressions, and the `clientDataJSON` DFA inside one Frigo–shelat (`ePrint 2026/2770`) `ZK-Ligero(GF2^64)` Merkle tree (`rho = 1/8`), giving **`198.9–199.7 KB`** (`Everyday80`) and **`335.0–337.3 KB`** (`Standard128`) total proofs in **`514–599 ms`** (`264–307 MiB` RSS). VOLEitH mode pairs `everyday-80` (`tau = 16`), `qrom-s` (`tau = 22`), or `faest-128s` with `CircleEcdsaLinked`. Both halves commit `(qx, qy, e)` and three 128-bit masks concurrently, bind the binary commitment root into `Circle-P256`, and check three masked `GF(2^128)` MACs while rejecting profile downgrades, spliced halves, and codec malleability.
 
-#### One tap: channel key, `DRGSNAP1` snapshot vault, `DRGDEL01` bundle & Devnet inspector (`panzk-passkey-wasm`, `docs/studio.js`)
-One `navigator.credentials.get` carries the `prf` extension and a delegation challenge, `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch)`. From that single assertion (`PanZk.Passkey.Delegation`, `0 sorry`, `0 native_decide`) the page gets:
-- a deterministic 32-byte `prf` secret that never leaves the device and follows the passkey across devices through the platform keychain, with no seed phrase. HKDF-SHA256 derives domain-separated `vault_key`, `wrap_key`, and `kv_index_key`, sealing versioned **`DRGSNAP1` Encrypted Session Snapshots** (monotonic `DRGCHN01` `(channel_pda, seq, cum_fee)` recovery checkpoint + private `Q8.7` residual-steering vector + blinded `HMAC-SHA256` conversation-prefix KV index);
-- a monotonic `DRGCHN/STATE/v1` voucher signer: strict Ed25519 over the `127 B` channel state expected by `dreggference` (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En` on Solana Devnet) and `keygate` (`TAG_SIGN_CHANNEL_STATE = 4`), refusing sequence rollback on recovery across browsers/devices;
-- the `Everyday80` (`~194 KB`) or `Standard128` (`~328 KB`) zero-knowledge proof packaged in a verifiable **`DRGDEL01` `DelegationBundle`** (hiding `credentialId` and `prf`), paired with a read-only live Solana Devnet `DRGCHN01` / `DRGMODL2` inspector in `docs/`.
+#### One tap: `DRGTAB01` PayWord emitter, `DRGSNAP1` snapshot vault, `DRGDEL02` bundle & Devnet inspector (`panzk-passkey-wasm`, `docs/studio.js`)
+One `navigator.credentials.get` carries the `prf` extension and a channel-scoped delegation challenge, `SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch || channel_id || spend_cap || expiry_epoch)`. From that single assertion (`PanZk.Passkey.Delegation`, `0 sorry`, `0 native_decide`) the page gets:
+- a deterministic 32-byte `prf` secret that never leaves the device and follows the passkey across devices through the platform keychain, with no seed phrase. HKDF-SHA256 derives domain-separated `vault_key`, `wrap_key`, `kv_index_key`, and `latch_key`, sealing versioned **`DRGSNAP1` Encrypted Session Snapshots** (monotonic `DRGTAB01` `(tab_id, allowance_id, chain_id, pay_root, max_ticks, tick, unit_price, preimage)` recovery checkpoints + private `Q8.7` residual-steering vector + blinded `HMAC-SHA256` conversation-prefix KV index);
+- a monotonic `DRGTAB01` (`dregg-tab` `DTIK0001` / `DVCH0001`) post-quantum PayWord tick emitter: derives per-tab PayWord seeds via `HKDF-SHA256(tab_id, sk_chan, "DRGTAB/PAYSEED/v1" || chain_id)` inside WASM linear memory and releases the exact `108 B` Keccak-256 hash-chain frames expected by `dreggference` (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En` on Solana Devnet) and `keygate` (`TAG_RELEASE_TAB_TICK = 4`), refusing tick rollback on recovery across browsers/devices;
+- the `Everyday80` (`~194 KB`) or `Standard128` (`~328 KB`) zero-knowledge proof packaged in a verifiable **`DRGDEL02` `DelegationBundle`** (hiding `credentialId` and `prf`, with optional `184 B` `TabVoucherBinding` attachment), paired with a read-only live Solana Devnet `DRGTAB01` / `DRGMODL2` inspector in `docs/`.
 
 The channel key is generated for the epoch before the tap, because its public key must be inside the tap's own challenge; a key derived from the same tap's `prf` could not be. After the tap it is wrapped under the `prf`-derived key, so a returning tap recovers it and the vault. All of it runs in the worker's wasm module; the page handles only public keys, signatures and sealed blobs.
 
@@ -39,8 +39,8 @@ Proves TLS 1.3 `ChaCha20-Poly1305` HTTP/1.1 + JSON oracle price quotes under com
 - **3-primitive zero-copy parser kit (`lean/PanZk/Zkvm/ZeroCopyParser.lean`, `crates/panzk-zkvm/src/zero_copy_parser.rs`):** `SliceView` (`O(1)` unaligned subword reads via 2 aligned `u64` words, with live `SliceViewGlue` ZK proofs), `BijectiveTlv` (ASN.1 DER, dCBOR, TLS 1.3 angelic skeleton with explicit extractor), and `ShoutDfa` (char-2 exact 1-hotness guard).
 - **Angelic `@witness` certificates (`lean/PanZk/Compile/AngelicCert.lean`, `crates/panzk-zkvm/src/angelic_cert.rs`):** `U256AddGlue`, `U256ModWitnessGlue`, `FarkasCertGlue`, and `MerkleVerifyGlue`.
 
-### Verified Pancake Compiler & Concrete HOL4 `panSem.ot.art` Bridge (`lean/PanZk/`, `articles/pancake/`, `panzk-prove`)
-Lowers `panLang` and `crepLang` (`lowerPanToRegion`) to canonical dCBOR `dsig-v2` descriptors supporting bounded loops (`Region.theta`), parameterized entries, acyclic calls (`CallInline`), subword memory, and `O(1)` Twist RAM; `pan_sound_strong` establishes clean execution and return/memory/clock agreement for programs passing the decidable `PanSafe` check. `articles/pancake/ORDER` bundles all **101** OpenTheory v6 articles (`min.ot.art.xz`, `bool.ot.art.xz`, and 99 upstream HOL4/CakeML articles), linked directly to `panSem.ot.art.xz` export `[139]` via `PanSemArticleBridge.lean` (`checkPanSemEvaluateExact`, `panzk-art --check-port`, `hol_linked_article_panSem_*`) and `CompilerBridge.lean`. `panzk-prove` loads descriptors under TurboSHAKE pins with `< 1–6 ms` native witness generation (`native_witness.rs`).
+### Verified Pancake Compiler & Concrete HOL4 `panSem.ot.art` Bridge (`lean/PanZk/`, `articles/pancake/`)
+Lowers `panLang` and `crepLang` (`lowerPanToRegion`) to canonical dCBOR `dsig-v2` descriptors supporting bounded loops (`Region.theta`), parameterized entries, acyclic calls (`CallInline`), subword memory, and `O(1)` Twist RAM; `pan_sound_strong` establishes clean execution and return/memory/clock agreement for programs passing the decidable `PanSafe` check. `articles/pancake/ORDER` bundles all **101** OpenTheory v6 articles (`min.ot.art.xz`, `bool.ot.art.xz`, and 99 upstream HOL4/CakeML articles), linked directly to `panSem.ot.art.xz` export `[139]` via `PanSemArticleBridge.lean` (`checkPanSemEvaluateExact`, `panzk-art --check-port`, `hol_linked_article_panSem_*`) and `CompilerBridge.lean`.
 
 ## Measured Benchmarks
 
@@ -70,8 +70,8 @@ RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey
 # 2. Run passkey hiding, twin-signature replay & splice-tamper tests
 cargo test --release -p panzk-passkey --test hiding
 
-# 3. Run zkTLS, collaborative VOLEitH, zkVM & compiled Pancake descriptor tests
-cargo test --release -p panzk-zktls && cargo test --release -p panzk-voleith --test collab && cargo test --release -p panzk-zkvm && cargo test --release -p panzk-prove --test examples
+# 3. Run zkTLS, collaborative VOLEitH & semantic zkVM tests
+cargo test --release -p panzk-zktls && cargo test --release -p panzk-voleith --test collab && cargo test --release -p panzk-zkvm
 
 # 4. Prove a live browser passkey in WebAssembly and run the one-tap flow (headless Chromium + a virtual CTAP2 authenticator
 #    with the `prf` extension, served from 127.0.0.1). PLAYWRIGHT_PATH is a directory holding node_modules/playwright.
@@ -81,8 +81,6 @@ scripts/build_passkey_wasm.sh && PLAYWRIGHT_PATH=/path/to/playwright-install RUN
 cargo test --release -p panzk-passkey-wasm --test chan
 ```
 
-To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp)`.
-
 ## Workspace Map
 
 | Path | Role |
@@ -90,7 +88,6 @@ To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build 
 | `crates/panzk-passkey/` | Zero-knowledge WebAuthn ES256 passkey prover/verifier (`Circle-P256` + unified `GF(2^64)` Binary Spine / VOLEitH) |
 | `crates/panzk-zktls/` | Post-quantum zkTLS 1.3 (`ChaCha20-Poly1305` + `BLAKE3`) HTTP/JSON oracle price prover (`ZkSpine`, `Word-Spine`, `panzk-voleith`) |
 | `crates/panzk-zkvm/` | Semantic zkVM `ProgramBundle`/`WiringSpec`, `zero_copy_parser`, `app_glue`, `angelic_cert`, and CakeML `Target A`/`Target B` harness |
-| `crates/panzk-prove/` | Pin-checked loader and native witness executor for Lean-emitted Pancake descriptors on `dsig-piop` |
 | `crates/panzk-xorand/`, `crates/panzk-voleith/` | `GF(2)` SHA-256 / BLAKE3 / ChaCha20-Poly1305 circuits, `tau = 22` VOLEitH Quicksilver prover, and 3-custodian `collab.rs` |
 | `lean/PanZk/`, `articles/pancake/` | Verified Pancake compiler, `ProgramBundle`, `ZeroCopyParser`, `AngelicCert`, `Passkey/`, `OpenTheory/`, `HolMeta/` (`PanSemArticleBridge`), and 101 OpenTheory articles |
 | `docs/` | GitHub Pages overview (`docs/index.html`), `PASSKEY.md`, `SEMANTIC_ZKVM.md`, and `VOLEITH.md` |
@@ -107,7 +104,7 @@ To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build 
 
 | Repository | Role | Live Page |
 | --- | --- | --- |
-| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference channels (DRGCHN01) & PTJ1 single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference tabs (`DRGTAB01`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
 | [**`hfhss`**](https://github.com/emberian/hfhss) | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` / `LPN-PoUW`, `Ext2` 3PC, VDPF splines, `C127` GLU, and `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
 | [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE, `LPN-PoUW`, and zero-custodian RLWE over 27B ternary models | — |
 | [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Native `Circle-P256`, `GF(2^64)` binary spine, `WRegion`/Law #1 coprocessors, `Radix8-Ajtai`/`TTRP-PikkuFold`, and Shielded Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |

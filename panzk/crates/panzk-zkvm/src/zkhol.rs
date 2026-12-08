@@ -788,6 +788,11 @@ impl Builder {
         self.ar[h as usize].view()
     }
 
+    /// The view of arena row `h`.
+    pub fn view(&self, h: u32) -> View {
+        self.view_at(h)
+    }
+
     fn rng_at(&self, h: u32) -> u16 {
         self.ar[h as usize].rng
     }

@@ -1,5 +1,6 @@
 import Dsig.Spine.Batch
 import Dsig.Spine.SheetpanReceiptSlabEmit
+import Dsig.Compiler.SlabPiopSound
 import PanZk.Zkvm.StraightlineIvcReduction
 
 /-!
@@ -10,7 +11,8 @@ Instantiates the parameters `Accepts`, `decode`, `RbrBad` and `badAt` of
 (`binPcsVerifyAt`, `binPcs_opening_sound`) and self-contained `[HKKTW26]` PoW query counting
 at the deployed `dsig-sheetpan` parameters (`bit_vars = 28, log_inv_rate = 3, Q = 208, pow_bits = 20`),
 and derives `StepSound` from a step contract (part 3). Part 4 builds that contract for the receipt
-step, from the Lean-emitted receipt circuit and two stated hypotheses:
+step, from the Lean-emitted receipt circuit, the soundness of the `SLBC` lowering and stated
+hypotheses:
 
 1. **Concrete Framed-XOF Queries & Constructive Collision Extractor (`encodeFramed_inj`,
    `FramedXofQuery`, `decodeSheetpan`, `FramedXofCollision`, `framedXof_collision_of_log_collision`)**:
@@ -32,20 +34,33 @@ step, from the Lean-emitted receipt circuit and two stated hypotheses:
    follows by a case split and plugs into `straightline_ivc_knowledge_sound` and
    `extractIvcChain_unreachable_accept_bound`, with the `Q`-query union factor and a
    `FramedXofCollision` witness accounted for. Nothing in this part says which step is proved.
-4. **The receipt step (`ReceiptStepRel`, `receiptStepOk`, `receipt_stepContract`,
+4. **The receipt step (`ReceiptStepRel`, `receiptStepOk`, `receipt_hslab`, `receipt_stepContract`,
    `receiptStepSystem`, `receipt_ivc_knowledge_sound`)**:
-   Fixes the step to a batch of `B` conservation receipts and builds `stepContract` for it. The
-   transition half of `StepSat` is proved from `Dsig.Spine.SheetpanReceiptSlabEmit`:
-   `sheetpanReceiptBatchCircuit_sound` turns satisfaction of the Lean-emitted circuit into
-   `ReceiptStepOk`. Two hypotheses remain and are stated as such, not proved here:
-   * `hslab`: when the claims of a step hold on its committed table, the committed word trace
-     satisfies `sheetpanReceiptBatchCircuit B`. This is the soundness of the reduction that the
-     generic `SLBC` interpreter runs (word-AND sumcheck and wiring down to `BinPcs` claims), for
-     this circuit.
-   * `hlink`: the logged step table carries the trace's previous and next chain states, the pinned
-     verification key and the statement's current state, and at height `k + 1` a previous root
-     whose step proof is accepted. This is what the recursive verifier part of the step circuit
-     enforces; that part is not Lean-emitted.
+   Fixes the step to a batch of `B` receipts and builds `stepContract` for it. A step is
+   `ReceiptStepRel B prev next`: some `B` receipts, for some asset and anchor era, satisfy
+   `ReceiptStepOk` from `prev` to `next` (strict nullifier ascent, one asset, the era bound, exact
+   running conservation in the chain state's `net`, all eleven receipt fields bound into the
+   digest). The word trace of a step is `slabTrace P wTable`, the words the lowering plan `P` reads
+   off the committed bit table.
+   * Derived, `receipt_hslab`: when the `BinPcs` claims of a step hold on its committed table,
+     that trace satisfies `sheetpanReceiptBatchCircuit B`. This is `slabSpine_sound` of
+     `Dsig.Compiler.SlabPiopSound` (the four coprocessor relations give `Sat`, from the wiring
+     obligations of the interpreter), with `sheetpanReceiptBatchCircuit_wf`.
+     `sheetpanReceiptBatchCircuit_sound` then gives `ReceiptStepOk`.
+   * Assumed, `hP`: `P` is a lowering of the circuit (`SlabPlan.Lowers`). `SlabPlan` models the
+     output of the Rust loader; no theorem relates it to the Rust code.
+   * Assumed, `hsplit` (`ReceiptClaimsSplit`): the public statement of a step has fourteen words,
+     and the claims of the four coprocessors of the lowered circuit are among the step's `BinPcs`
+     claims.
+   * Assumed, `hco` (`ReceiptCoprocessorsSound`): for each of the four coprocessors, its own
+     claims holding on the committed table give its relation. This is the claim-to-relation
+     soundness of the WordAnd, IntMul, SelfShout and Wiring sumchecks.
+   * Assumed, `hlink`: the logged step table carries the trace's previous and next chain states,
+     the pinned verification key and the statement's current state, and at height `k + 1` a
+     previous root whose step proof is accepted. This is what the recursive verifier part of the
+     step circuit enforces; that part is not Lean-emitted.
+   Not covered: that the object step proof named by a receipt's `stepProofTag` verifies under its
+   `vkDigest`. The receipt circuit only binds that commitment.
 -/
 
 namespace PanZk.Zkvm.SheetpanStepSound
@@ -778,14 +793,15 @@ end StepSoundDischarge
 section ReceiptStep
 
 open Dsig.Spine.SheetpanReceiptSlabEmit
+open Dsig.Compiler.SlabPiopSound
 
 variable {S D : Type} [DecidableEq S] [DecidableEq D]
 
-/-- One IVC step over receipts: some batch of exactly `B` receipts, for some asset, anchor era and
-burned fee, satisfies `ReceiptStepOk` from `prev` to `next`. -/
+/-- One IVC step over receipts: some batch of exactly `B` receipts, for some asset and anchor era,
+satisfies `ReceiptStepOk` from `prev` to `next`. -/
 def ReceiptStepRel (B : Nat) (prev next : ReceiptChainState) : Prop :=
-  ∃ (asset anchorEra fee : BitVec 64) (rs : List BushelReceipt),
-    rs.length = B ∧ ReceiptStepOk asset anchorEra fee prev next rs
+  ∃ (asset anchorEra : BitVec 64) (rs : List BushelReceipt),
+    rs.length = B ∧ ReceiptStepOk asset anchorEra prev next rs
 
 open Classical in
 /-- `ReceiptStepRel` as the Boolean `stepOk` of the IVC reduction. -/
@@ -816,27 +832,84 @@ theorem stepSat_of_linkage (stepOk : S → S → Bool) (Accepts : D → S → S 
     obtain ⟨a, b, c⟩ := hl
     exact ⟨a, b, hok, c⟩
 
-/-- **The step contract of the receipt step.** The transition `receiptStepOk B` of the decoded
-step table is proved from satisfaction of `sheetpanReceiptBatchCircuit B`. `hslab` (claims on the
-committed table give a satisfying trace of that circuit) and `hlink` (the step table carries the
-trace's chain states and the recursive linkage) are hypotheses. -/
-theorem receipt_stepContract (B : Nat)
+/-- The public words of a step and the claim lists of the four coprocessors of its lowered
+circuit. -/
+structure SlabStepClaims where
+  pubIo : List (BitVec 64)
+  wordClaims : List (Claim BinExt320)
+  mulClaims : List (Claim BinExt320)
+  shoutClaims : List (Claim BinExt320)
+  wiringClaims : List (Claim BinExt320)
+
+/-- The four coprocessors of the lowered receipt circuit on the committed table of `b`. -/
+def receiptCoprocessors (B : Nat) (P : SlabPlan) (b : SheetpanPcsBundle) (sc : SlabStepClaims) :
+    List (Coprocessor BinExt320) :=
+  slabCoprocessors (sheetpanReceiptBatchCircuit B) P sc.pubIo b.wTable sc.wordClaims sc.mulClaims
+    sc.shoutClaims sc.wiringClaims
+
+/-- `hsplit`: the statement of a step has twenty-six words (400-bit `Digest50` nullifiers), and
+every claim of the four coprocessors is one of the step's `BinPcs` claims. -/
+def ReceiptClaimsSplit (B : Nat) (P : SlabPlan)
     (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
-    (traceOf : SheetpanPcsBundle → Nat → BitVec 64)
-    (hslab : ∀ (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D),
-      (∀ cl ∈ (pcsOf vk g cur h root).claims,
-        cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
-      ∃ pubIo, (sheetpanReceiptBatchCircuit B).Sat pubIo (traceOf (pcsOf vk g cur h root)))
-    (hlink : ∀ (log : List (FramedXofQuery ReceiptChainState D × D)) (coin : SheetpanCoin)
-      (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D)
-      (q : FramedXofQuery ReceiptChainState D),
-      (q, root) ∈ log →
-      (∀ cl ∈ (pcsOf vk g cur h root).claims,
-        cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
-      (decodeSheetpan q).prev = receiptStateAt (traceOf (pcsOf vk g cur h root)) 0 ∧
-        (decodeSheetpan q).next = receiptStateAt (traceOf (pcsOf vk g cur h root)) B ∧
-        StepLinkage (fun v g0 c0 h0 r0 => sheetpanVerifyWithPow (pcsOf v g0 c0 h0 r0) coin = true)
-          vk g cur (decodeSheetpan q) h) :
+    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims) : Prop :=
+  ∀ (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D),
+    (claimsOf vk g cur h root).pubIo.length = 26 ∧
+      ∀ cl ∈ allClaims (receiptCoprocessors B P (pcsOf vk g cur h root) (claimsOf vk g cur h root)),
+        cl ∈ (pcsOf vk g cur h root).claims
+
+/-- `hco`: for each of the four coprocessors of a step, its own claims being true of the
+committed table give its relation. -/
+def ReceiptCoprocessorsSound (B : Nat) (P : SlabPlan)
+    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
+    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims) : Prop :=
+  ∀ (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D),
+    ∀ co ∈ receiptCoprocessors B P (pcsOf vk g cur h root) (claimsOf vk g cur h root),
+      (∀ cl ∈ co.claims, cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
+        co.relation
+
+/-- `hlink`: the logged step table carries the chain states of the committed trace and the
+recursive linkage. -/
+def ReceiptStepLinked (B : Nat) (P : SlabPlan)
+    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle) : Prop :=
+  ∀ (log : List (FramedXofQuery ReceiptChainState D × D)) (coin : SheetpanCoin)
+    (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D)
+    (q : FramedXofQuery ReceiptChainState D),
+    (q, root) ∈ log →
+    (∀ cl ∈ (pcsOf vk g cur h root).claims,
+      cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
+    (decodeSheetpan q).prev = receiptStateAt (slabTrace P (pcsOf vk g cur h root).wTable) 0 ∧
+      (decodeSheetpan q).next = receiptStateAt (slabTrace P (pcsOf vk g cur h root).wTable) B ∧
+      StepLinkage (fun v g0 c0 h0 r0 => sheetpanVerifyWithPow (pcsOf v g0 c0 h0 r0) coin = true)
+        vk g cur (decodeSheetpan q) h
+
+/-- **Claims on the committed table give a satisfying trace of the receipt circuit.** From the
+soundness of the lowering (`slabSpine_sound`) and the well-formedness of the circuit. -/
+theorem receipt_hslab (B : Nat) (P : SlabPlan) (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
+    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
+    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims)
+    (hsplit : ReceiptClaimsSplit B P pcsOf claimsOf)
+    (hco : ReceiptCoprocessorsSound B P pcsOf claimsOf)
+    (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D)
+    (hall : ∀ cl ∈ (pcsOf vk g cur h root).claims,
+      cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) :
+    (sheetpanReceiptBatchCircuit B).Sat (claimsOf vk g cur h root).pubIo
+      (slabTrace P (pcsOf vk g cur h root).wTable) :=
+  slabSpine_sound (sheetpanReceiptBatchCircuit B) (sheetpanReceiptBatchCircuit_wf B) P hP
+    (claimsOf vk g cur h root).pubIo (hsplit vk g cur h root).1 (pcsOf vk g cur h root).wTable
+    (claimsOf vk g cur h root).wordClaims (claimsOf vk g cur h root).mulClaims
+    (claimsOf vk g cur h root).shoutClaims (claimsOf vk g cur h root).wiringClaims
+    (hco vk g cur h root) (fun cl hcl => hall cl ((hsplit vk g cur h root).2 cl hcl))
+
+/-- **The step contract of the receipt step.** The transition `receiptStepOk B` of the decoded
+step table is proved from satisfaction of `sheetpanReceiptBatchCircuit B`, which `receipt_hslab`
+derives from the coprocessor contracts. `hP`, `hsplit`, `hco` and `hlink` are hypotheses. -/
+theorem receipt_stepContract (B : Nat) (P : SlabPlan)
+    (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
+    (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
+    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims)
+    (hsplit : ReceiptClaimsSplit B P pcsOf claimsOf)
+    (hco : ReceiptCoprocessorsSound B P pcsOf claimsOf)
+    (hlink : ReceiptStepLinked B P pcsOf) :
     ∀ (log : List (FramedXofQuery ReceiptChainState D × D)) (coin : SheetpanCoin) (vk : D)
       (g cur : ReceiptChainState) (h : Nat) (root : D) (q : FramedXofQuery ReceiptChainState D),
       (q, root) ∈ log →
@@ -846,37 +919,27 @@ theorem receipt_stepContract (B : Nat)
         (fun v g0 c0 h0 r0 => sheetpanVerifyWithPow (pcsOf v g0 c0 h0 r0) coin = true)
         vk g cur h (decodeSheetpan q) := by
   intro log coin vk g cur h root q hq hall
-  obtain ⟨pubIo, hsat⟩ := hslab vk g cur h root hall
-  obtain ⟨_, hlen, hstep⟩ := sheetpanReceiptBatchCircuit_sound B pubIo _ hsat
+  have hsat := receipt_hslab B P hP pcsOf claimsOf hsplit hco vk g cur h root hall
+  obtain ⟨_, hlen, hstep⟩ := sheetpanReceiptBatchCircuit_sound B _ _ hsat
   obtain ⟨hprev, hnext, hl⟩ := hlink log coin vk g cur h root q hq hall
   have hok : receiptStepOk B (decodeSheetpan q).prev (decodeSheetpan q).next = true := by
     rw [receiptStepOk_iff, hprev, hnext]
-    exact ⟨_, _, _, _, hlen, hstep⟩
+    exact ⟨_, _, _, hlen, hstep⟩
   exact stepSat_of_linkage (receiptStepOk B) _ vk g cur (decodeSheetpan q) h hl hok
 
 /-- The receipt step as a `SheetpanStepSystem`: `stepOk` is the receipt transition and
 `stepContract` is `receipt_stepContract`. -/
-noncomputable def receiptStepSystem (B : Nat)
+noncomputable def receiptStepSystem (B : Nat) (P : SlabPlan)
+    (hP : P.Lowers (sheetpanReceiptBatchCircuit B))
     (pcsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SheetpanPcsBundle)
-    (traceOf : SheetpanPcsBundle → Nat → BitVec 64)
-    (hslab : ∀ (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D),
-      (∀ cl ∈ (pcsOf vk g cur h root).claims,
-        cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
-      ∃ pubIo, (sheetpanReceiptBatchCircuit B).Sat pubIo (traceOf (pcsOf vk g cur h root)))
-    (hlink : ∀ (log : List (FramedXofQuery ReceiptChainState D × D)) (coin : SheetpanCoin)
-      (vk : D) (g cur : ReceiptChainState) (h : Nat) (root : D)
-      (q : FramedXofQuery ReceiptChainState D),
-      (q, root) ∈ log →
-      (∀ cl ∈ (pcsOf vk g cur h root).claims,
-        cl.Holds (committedBitTable (pcsOf vk g cur h root).wTable)) →
-      (decodeSheetpan q).prev = receiptStateAt (traceOf (pcsOf vk g cur h root)) 0 ∧
-        (decodeSheetpan q).next = receiptStateAt (traceOf (pcsOf vk g cur h root)) B ∧
-        StepLinkage (fun v g0 c0 h0 r0 => sheetpanVerifyWithPow (pcsOf v g0 c0 h0 r0) coin = true)
-          vk g cur (decodeSheetpan q) h) :
+    (claimsOf : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims)
+    (hsplit : ReceiptClaimsSplit B P pcsOf claimsOf)
+    (hco : ReceiptCoprocessorsSound B P pcsOf claimsOf)
+    (hlink : ReceiptStepLinked B P pcsOf) :
     SheetpanStepSystem ReceiptChainState D where
   stepOk := receiptStepOk B
   pcsOf := pcsOf
-  stepContract := receipt_stepContract B pcsOf traceOf hslab hlink
+  stepContract := receipt_stepContract B P hP pcsOf claimsOf hsplit hco hlink
 
 /-- **Straight-line IVC knowledge soundness of the receipt step.** An accepted tip yields a chain
 of chain states in which every adjacent pair is a `ReceiptStepRel B` step from genesis to the tip,
@@ -956,6 +1019,18 @@ info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_ivc_unreachable_accept_bound' depen
 /-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_ivc_q_query_union_budget' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms sheetpan_ivc_q_query_union_budget
+
+/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_hslab' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms receipt_hslab
+
+/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_stepContract' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms receipt_stepContract
+
+/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_ivc_knowledge_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms receipt_ivc_knowledge_sound
 
 end AxiomAudit
 

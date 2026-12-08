@@ -1,6 +1,6 @@
 // Live WebAuthn passkey -> zero-knowledge proof studio, PRF-sealed DRGSNAP1 episodic/steering
-// snapshot vault, DRGDEL01 DelegationBundle exporter, and read-only Solana Devnet DRGCHN01
-// channel inspector. All cryptography runs inside panzk_passkey.wasm (in passkey_worker.js).
+// snapshot vault, DRGDEL02 DelegationBundle exporter, and read-only Solana Devnet DRGTAB01
+// tab escrow inspector. All cryptography runs inside panzk_passkey.wasm (in passkey_worker.js).
 (function () {
   "use strict";
   const $ = (id) => document.getElementById(id);
@@ -200,16 +200,32 @@
     const cr = state.credential;
     const stored = JSON.parse(localStorage.getItem(STORE) || "null");
     const returning = !!stored;
-    let epoch, pk;
+    let epoch, pk, tabId, allowanceId, chainId, maxTicks, unitPrice, spendCap, expiryEpoch;
     if (returning) {
       epoch = stored.epoch;
       pk = unb64(stored.pk);
+      tabId = unb64(stored.tabId);
+      allowanceId = unb64(stored.allowanceId);
+      chainId = unb64(stored.chainId);
+      maxTicks = stored.maxTicks;
+      unitPrice = stored.unitPrice;
+      spendCap = stored.spendCap;
+      expiryEpoch = stored.expiryEpoch;
     } else {
       epoch = state.epoch++;
       pk = (await rpc("chanNew", { epoch, seed: rand(32) })).pk;
+      tabId = rand(32);
+      allowanceId = rand(32);
+      chainId = rand(32);
+      maxTicks = 100;
+      unitPrice = 2500;
+      spendCap = maxTicks * unitPrice;
+      expiryEpoch = epoch + 10;
     }
 
-    const challenge = (await rpc("delegationChallengeFor", { pk, epoch })).challenge;
+    const challenge = (await rpc("delegationChallengeFor", {
+      pk, epoch, channelId: tabId, spendCap, expiryEpoch,
+    })).challenge;
     const a = await navigator.credentials.get({
       publicKey: {
         challenge, rpId, userVerification: "preferred",
@@ -226,8 +242,10 @@
 
     let wrapped;
     if (returning) {
-      const r = await rpc("sessionRestore", { prf, epoch, pk, wrapped: unb64(stored.wrapped) });
-      if (!r.ok) throw new Error(`wrapped channel key rejected: ${r.reason}`);
+      const r = stored.anchor
+        ? await rpc("sessionRestoreAnchored", { prf, epoch, pk, wrapped: unb64(stored.wrapped), minAnchor: unb64(stored.anchor) })
+        : await rpc("sessionRestore", { prf, epoch, pk, wrapped: unb64(stored.wrapped) });
+      if (!r.ok) throw new Error(`wrapped session key rejected: ${r.reason}`);
       wrapped = unb64(stored.wrapped);
     } else {
       wrapped = (await rpc("sessionOpen", { prf, nonce: rand(12) })).wrapped;
@@ -238,9 +256,10 @@
     const kvTag = (await rpc("kvPrefixTag", { prefix: enc.encode(kvCfg.prefixText) })).hmac;
 
     let recoveredSnapshot = null;
-    let recoveredSeq = null;
+    let recoveredTick = null;
     let recoveredCumFee = null;
-    let recoveredChannelPda = null;
+    let recoveredTabId = null;
+    let recoveredPayRoot = null;
     let recoveredSteering = null;
     let kvPrefixHit = false;
     let recoveredTokenCount = 0;
@@ -250,9 +269,10 @@
       if (!opened.ok) throw new Error(`DRGSNAP1 snapshot failed to authenticate: ${opened.reason}`);
       recoveredSnapshot = opened.snapshot;
       if (recoveredSnapshot.checkpoint) {
-        recoveredChannelPda = recoveredSnapshot.checkpoint.channelPda;
-        recoveredSeq = recoveredSnapshot.checkpoint.seq;
-        recoveredCumFee = recoveredSnapshot.checkpoint.cumFee;
+        recoveredTabId = recoveredSnapshot.checkpoint.tabId;
+        recoveredPayRoot = recoveredSnapshot.checkpoint.payRoot;
+        recoveredTick = recoveredSnapshot.checkpoint.tick;
+        recoveredCumFee = recoveredTick * recoveredSnapshot.checkpoint.unitPrice;
       }
       recoveredSteering = recoveredSnapshot.steering;
       const kvMatch = recoveredSnapshot.kvEntries.find((e) => hex(e.prefixHmac) === hex(kvTag));
@@ -262,42 +282,36 @@
       }
     }
 
-    // Channel state progression (monotonic DRGCHN01 signer inside WASM):
-    const channel = recoveredChannelPda || rand(32);
-    let lastVoucher = null;
+    // Tab tick progression (monotonic DRGTAB01 dregg-tab PayWord emitter inside WASM):
+    let payRoot = recoveredPayRoot;
+    let lastFrame = null;
     let rollbackRejected = false;
-    if (returning && recoveredSeq !== null) {
-      // Prove anti-rollback: re-signing at the recovered seq must be refused!
-      const replayTry = await rpc("chanSignTracked", {
-        channel, seq: recoveredSeq, cumFee: recoveredCumFee, mmrRoot: rand(32), receiptLeaf: rand(32),
-      });
+    if (returning && recoveredTick !== null) {
+      // Prove anti-rollback: re-emitting at the recovered tick must be refused!
+      const replayTry = await rpc("tabEmitTick", { tabId, tick: recoveredTick });
       rollbackRejected = replayTry.ok === false;
-      const nextStep = await rpc("chanSignTracked", {
-        channel, seq: recoveredSeq + 1, cumFee: recoveredCumFee + 2500, mmrRoot: rand(32), receiptLeaf: rand(32),
-      });
-      if (!nextStep.ok) throw new Error(`advancing recovered channel failed: ${nextStep.reason}`);
-      lastVoucher = nextStep;
+      const nextStep = await rpc("tabEmitTick", { tabId, tick: recoveredTick + 1 });
+      if (!nextStep.ok) throw new Error(`advancing recovered DRGTAB01 tab failed: ${nextStep.reason}`);
+      lastFrame = nextStep.frame;
     } else {
-      for (const [sq, fee] of [[1, 2500], [2, 5000], [3, 7500]]) {
-        const step = await rpc("chanSignTracked", {
-          channel, seq: sq, cumFee: fee, mmrRoot: rand(32), receiptLeaf: rand(32),
-        });
-        if (!step.ok) throw new Error(`monotonic sign seq=${sq} failed: ${step.reason}`);
-        lastVoucher = step;
+      const initRes = await rpc("tabInit", { tabId, allowanceId, chainId, maxTicks, unitPrice });
+      if (!initRes.ok) throw new Error(`tabInit failed: ${initRes.reason}`);
+      payRoot = initRes.payRoot;
+      for (const tk of [1, 2, 3]) {
+        const step = await rpc("tabEmitTick", { tabId, tick: tk });
+        if (!step.ok) throw new Error(`monotonic emit tick=${tk} failed: ${step.reason}`);
+        lastFrame = step.frame;
       }
-      const replayTry = await rpc("chanSignTracked", {
-        channel, seq: 3, cumFee: 7500, mmrRoot: rand(32), receiptLeaf: rand(32),
-      });
+      const replayTry = await rpc("tabEmitTick", { tabId, tick: 3 });
       rollbackRejected = replayTry.ok === false;
     }
 
-    const activeSeq = returning && recoveredSeq !== null ? recoveredSeq + 1 : 3;
-    const activeCumFee = returning && recoveredCumFee !== null ? recoveredCumFee + 2500 : 7500;
-    const verified = (await rpc("chanVerify", { pk, message: lastVoucher.message, signature: lastVoucher.signature })).ok;
-    const wrongKey = (await rpc("chanVerify", { pk: rand(32), message: lastVoucher.message, signature: lastVoucher.signature })).ok;
-    const loop = await rpc("chanSignLoop", { channel, count: 10000 });
+    const activeTick = returning && recoveredTick !== null ? recoveredTick + 1 : 3;
+    const activeCumFee = activeTick * unitPrice;
+    const verified = (await rpc("tabVerifyVoucher", { chainId, payRoot, maxTicks, wire: lastFrame })).ok;
+    const wrongRoot = (await rpc("tabVerifyVoucher", { chainId, payRoot: rand(32), maxTicks, wire: lastFrame })).ok;
 
-    // Seal structured versioned DRGSNAP1 snapshot (checkpoint + steering + blinded KV prefix index):
+    // Seal structured versioned DRGSNAP1 snapshot BEFORE running the separate benchmark tab:
     const kvCommitment = recoveredSnapshot && recoveredSnapshot.kvEntries[0]
       ? recoveredSnapshot.kvEntries[0].kvCommitment
       : rand(32);
@@ -308,17 +322,23 @@
       kvEntries: [{ prefixHmac: kvTag, modelId: kvCfg.modelId, tokenCount: kvCfg.tokenCount, kvCommitment }],
       note: noteText,
     })).blob;
+    const latchAnchor = (await rpc("snapshotLatchAnchor", {})).anchor;
     const reopened = await rpc("snapshotOpen", { blob: sealed });
     const flipped = sealed.slice();
     flipped[flipped.length - 1] ^= 1;
     const tamperRejected = !(await rpc("snapshotOpen", { blob: flipped })).ok;
 
-    // Zero-knowledge delegation proof over SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk || epoch):
+    // Microbenchmark 10,000 consecutive DRGTAB01 PayWord tick emissions in WASM on a dedicated tab:
+    const benchTabId = rand(32);
+    await rpc("tabInit", { tabId: benchTabId, allowanceId: rand(32), chainId: rand(32), maxTicks: 10000, unitPrice: 1 });
+    const loop = await rpc("tabEmitLoop", { tabId: benchTabId, count: 10000 });
+
+    // Zero-knowledge delegation proof over SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk || epoch || scope):
     const authData = new Uint8Array(a.response.authenticatorData);
     const cdj = new Uint8Array(a.response.clientDataJSON);
     const derSig = new Uint8Array(a.response.signature);
     const t = tier();
-    set("studio-status", `1-tap: proving ${t} passkey-to-channel delegation…`);
+    set("studio-status", `1-tap: proving ${t} passkey-to-tab delegation…`);
     const p = await rpc("prove", {
       tier: t, rpId, origin: location.origin, challenge, pubkeyXY: cr.xy, authData,
       clientDataJSON: cdj, derSig, blind: cr.blind, requireUV: false, storedSignCount: 0,
@@ -328,38 +348,46 @@
     Object.assign(state.last, { verified: d.accepted, verifyMs: d.ms });
     state.proved = true;
 
-    // Pack and verify canonical DRGDEL01 DelegationBundle (ready for dreggference-node / keygate):
+    // Pack and verify canonical DRGDEL02 DelegationBundle with 184 B DVCH0001 TabVoucherBinding:
     const packedBundle = await rpc("delegationBundlePack", {
       tier: t, rpId, origin: location.origin, commitment: cr.commitment, requireUV: false,
-      storedSignCount: 0, cdjLen: cdj.length, pk, epoch, proof: p.proof,
-      voucherMsg: lastVoucher.message, voucherSig: lastVoucher.signature,
+      storedSignCount: 0, cdjLen: cdj.length, pk, epoch, channelId: tabId, spendCap, expiryEpoch,
+      proof: p.proof, frame: lastFrame, chainId, payRoot, maxTicks, unitPrice,
     });
     const verifiedBundle = await rpc("delegationBundleVerify", { bundle: packedBundle.bundle });
 
-    // Tamper checks on DRGDEL01 DelegationBundle (epoch splice + voucher signature bit flip):
+    // Tamper checks on DRGDEL02 DelegationBundle (epoch splice + PayWord voucher bit flip):
     const epochSpliced = await rpc("delegationBundlePack", {
       tier: t, rpId, origin: location.origin, commitment: cr.commitment, requireUV: false,
-      storedSignCount: 0, cdjLen: cdj.length, pk, epoch: epoch + 99, proof: p.proof,
-      voucherMsg: lastVoucher.message, voucherSig: lastVoucher.signature,
+      storedSignCount: 0, cdjLen: cdj.length, pk, epoch: epoch + 99, channelId: tabId, spendCap,
+      expiryEpoch: expiryEpoch + 99, proof: p.proof, frame: lastFrame, chainId, payRoot, maxTicks, unitPrice,
     });
     const epochSpliceCheck = await rpc("delegationBundleVerify", { bundle: epochSpliced.bundle });
-    const badSigBundle = packedBundle.bundle.slice();
-    badSigBundle[badSigBundle.length - 1] ^= 1;
-    const badSigCheck = await rpc("delegationBundleVerify", { bundle: badSigBundle });
+    const badVoucherBundle = packedBundle.bundle.slice();
+    badVoucherBundle[badVoucherBundle.length - 1] ^= 1;
+    const badVoucherCheck = await rpc("delegationBundleVerify", { bundle: badVoucherBundle });
 
-    // Persist ONLY untrusted ciphertexts & public identifiers (0 bytes of prf, vault_key, or plaintext steering):
+    // Persist ONLY untrusted ciphertexts & public identifiers (0 bytes of prf, vault_key, pay_seed, or plaintext steering):
     localStorage.setItem(STORE, JSON.stringify({
       epoch,
       pk: b64(pk),
+      tabId: b64(tabId),
+      allowanceId: b64(allowanceId),
+      chainId: b64(chainId),
+      maxTicks,
+      unitPrice,
+      spendCap,
+      expiryEpoch,
       wrapped: b64(wrapped),
       snapshot: b64(sealed),
+      anchor: b64(latchAnchor),
     }));
 
-    const channelB58 = toBase58(channel);
+    const tabB58 = toBase58(tabId);
     const activeSteering = reopened.ok && reopened.snapshot.steering ? reopened.snapshot.steering : steeringCfg;
     const bundleManifest = {
-      format: "DRGDEL01",
-      version: 1,
+      format: "DRGDEL02",
+      version: 2,
       tier: t,
       rp_id: rpId,
       origin: location.origin,
@@ -367,17 +395,27 @@
       pk_chan_hex: hex(pk),
       pk_chan_base58: toBase58(pk),
       epoch,
+      scope: {
+        tab_id_hex: hex(tabId),
+        spend_cap: spendCap,
+        expiry_epoch: expiryEpoch,
+      },
       delegation_challenge_hex: hex(challenge),
       proof_bytes: p.proof.length,
-      drgchn01_voucher: {
-        domain: "DRGCHN/STATE/v1",
-        channel_pda_base58: channelB58,
-        channel_pda_hex: hex(channel),
-        seq: activeSeq,
+      drgtab01_voucher: {
+        magic: "DVCH0001",
+        tab_pda_base58: tabB58,
+        tab_pda_hex: hex(tabId),
+        allowance_id_hex: hex(allowanceId),
+        chain_id_hex: hex(chainId),
+        pay_root_hex: hex(payRoot),
+        tick: activeTick,
+        max_ticks: maxTicks,
+        unit_price: unitPrice,
         cum_fee: activeCumFee,
-        message_hex: hex(lastVoucher.message),
-        user_sig_hex: hex(lastVoucher.signature),
-        keygate_tag4_preview: [4, hex(channel), activeSeq, activeCumFee, 2500],
+        frame_hex: hex(lastFrame),
+        binding_hex: hex(packedBundle.voucherBinding),
+        keygate_tag4_preview: [4, hex(tabId), activeTick, 1, activeCumFee, unitPrice, 1],
       },
       bundle_base64: b64(packedBundle.bundle),
     };
@@ -387,7 +425,7 @@
       verified: verifiedBundle.accepted,
       verifyMs: verifiedBundle.ms,
       epochSpliceRejected: !epochSpliceCheck.accepted,
-      voucherTamperRejected: !badSigCheck.accepted,
+      voucherTamperRejected: !badVoucherCheck.accepted,
     };
     state.bundleReady = true;
     state.hasSession = true;
@@ -400,18 +438,22 @@
       pkBase58: toBase58(pk),
       prfBytes: prf.length,
       wrappedBytes: wrapped.length,
-      channelPdaHex: hex(channel),
-      channelPdaBase58: channelB58,
-      seq: activeSeq,
+      tabIdHex: hex(tabId),
+      tabIdBase58: tabB58,
+      channelPdaHex: hex(tabId),
+      channelPdaBase58: tabB58,
+      payRootHex: hex(payRoot),
+      tick: activeTick,
       cumFee: activeCumFee,
-      recoveredSeq,
+      recoveredTick,
       recoveredCumFee,
-      recoveredChannelPdaHex: recoveredChannelPda ? hex(recoveredChannelPda) : null,
+      recoveredTabIdHex: recoveredTabId ? hex(recoveredTabId) : null,
       rollbackRejected,
-      voucherMessageBytes: lastVoucher.message.length,
+      frameBytes: lastFrame.length,
+      voucherBindingBytes: packedBundle.voucherBinding.length,
       voucherVerified: verified,
-      voucherWrongKeyAccepted: wrongKey,
-      signUsEach: (loop.ms * 1000) / 10000,
+      voucherWrongRootAccepted: wrongRoot,
+      emitUsEach: (loop.ms * 1000) / 10000,
       vaultRoundtrip: reopened.ok && reopened.snapshot.note === noteText,
       vaultTamperRejected: tamperRejected,
       vaultRecovered: recoveredSnapshot ? recoveredSnapshot.note : null,
@@ -429,7 +471,7 @@
       bundleBytes: packedBundle.bundle.length,
       bundleVerified: verifiedBundle.accepted,
       bundleEpochTamperRejected: !epochSpliceCheck.accepted,
-      bundleVoucherTamperRejected: !badSigCheck.accepted,
+      bundleVoucherTamperRejected: !badVoucherCheck.accepted,
     };
 
     set("studio-prove-ms", `${p.ms.toFixed(0)} ms`);
@@ -438,26 +480,26 @@
     set("studio-cdj", `${cdj.length} B`);
     set("studio-verdict", d.accepted ? "verified: true" : `verified: false (${d.reason})`);
 
-    set("studio-tap-voucher", `${lastVoucher.message.length} B DRGCHN01 · seq=${activeSeq} fee=${activeCumFee} · ${state.tap.signUsEach.toFixed(1)} µs/sign`);
+    set("studio-tap-voucher", `${lastFrame.length} B DTIK0001 · tick=${activeTick}/${maxTicks} fee=${activeCumFee} · ${state.tap.emitUsEach.toFixed(1)} µs/tick`);
     set("studio-tap-vault", reopened.ok && tamperRejected
       ? (returning ? `DRGSNAP1 rev ${state.tap.snapshotRevision} restored + advanced (${sealed.length} B)` : `DRGSNAP1 rev 1 sealed (${sealed.length} B)`)
       : "FAILED");
     set("studio-tap-delegate", verifiedBundle.accepted
-      ? `DRGDEL01 verified (${(packedBundle.bundle.length / 1024).toFixed(1)} KB, ${t})`
+      ? `DRGDEL02 verified (${(packedBundle.bundle.length / 1024).toFixed(1)} KB, ${t})`
       : "FAILED");
 
     set("studio-snap-checkpoint", returning
-      ? `Restored seq=${recoveredSeq}, fee=${recoveredCumFee} on ${channelB58.slice(0, 10)}… -> signed seq=${activeSeq}, fee=${activeCumFee} (rollback rejected: ${rollbackRejected})`
-      : `Opened ${channelB58.slice(0, 10)}… · signed seq=1..3, cum_fee=${activeCumFee} (rollback rejected: ${rollbackRejected})`);
+      ? `Restored tick=${recoveredTick}, fee=${recoveredCumFee} on ${tabB58.slice(0, 10)}… -> emitted tick=${activeTick}, fee=${activeCumFee} (rollback rejected: ${rollbackRejected})`
+      : `Opened ${tabB58.slice(0, 10)}… · emitted tick=1..3, cum_fee=${activeCumFee} (rollback rejected: ${rollbackRejected})`);
     set("studio-snap-steering", `layer ${activeSteering.layerIdx} · gain ${(activeSteering.scaleMilli / 1000).toFixed(2)} · "${activeSteering.label}" · [${activeSteering.coordsQ7.join(", ")}]`);
     set("studio-snap-kv", returning && kvPrefixHit
       ? `HIT ${hex(kvTag).slice(0, 16)}… -> ${recoveredTokenCount} tokens cached (0 re-prefill)`
       : `Indexed ${hex(kvTag).slice(0, 16)}… -> ${kvCfg.tokenCount} tokens committed (model #${kvCfg.modelId})`);
-    set("studio-bundle-summary", `DRGDEL01 v1 · ${packedBundle.bundle.length.toLocaleString("en-US")} B · verified=${verifiedBundle.accepted} (${verifiedBundle.ms.toFixed(0)} ms) · epoch/sig tamper rejected=${state.tap.bundleEpochTamperRejected && state.tap.bundleVoucherTamperRejected}`);
+    set("studio-bundle-summary", `DRGDEL02 v2 · ${packedBundle.bundle.length.toLocaleString("en-US")} B · verified=${verifiedBundle.accepted} (${verifiedBundle.ms.toFixed(0)} ms) · epoch/voucher tamper rejected=${state.tap.bundleEpochTamperRejected && state.tap.bundleVoucherTamperRejected}`);
     set("studio-bundle-json", JSON.stringify({ ...bundleManifest, bundle_base64: `${bundleManifest.bundle_base64.slice(0, 64)}… (${packedBundle.bundle.length} B)` }, null, 2));
 
-    set("studio-status", `1-tap ${returning ? "device-switch recovery" : "first delegation"} (${t}): epoch ${epoch}, seq=${activeSeq}, cum_fee=${activeCumFee}, DRGDEL01 verified=${verifiedBundle.accepted}.`);
-    log(`1-tap (${returning ? "restored" : "fresh"}, ${t}): pk_chan=${toBase58(pk).slice(0, 10)}… ch=${channelB58.slice(0, 10)}… seq=${activeSeq} fee=${activeCumFee} kvHit=${kvPrefixHit} bundle=${packedBundle.bundle.length} B`);
+    set("studio-status", `1-tap ${returning ? "device-switch recovery" : "first delegation"} (${t}): epoch ${epoch}, tick=${activeTick}, cum_fee=${activeCumFee}, DRGDEL02 verified=${verifiedBundle.accepted}.`);
+    log(`1-tap (${returning ? "restored" : "fresh"}, ${t}): pk_chan=${toBase58(pk).slice(0, 10)}… tab=${tabB58.slice(0, 10)}… tick=${activeTick} fee=${activeCumFee} kvHit=${kvPrefixHit} bundle=${packedBundle.bundle.length} B`);
     busy(false);
   }
 
@@ -489,8 +531,8 @@
     const v = await rpc("delegationBundleVerify", { bundle: state.bundle.bytes });
     state.bundle.verified = v.accepted;
     state.bundle.verifyMs = v.ms;
-    set("studio-bundle-summary", `Re-verified DRGDEL01 (${state.bundle.bytes.length.toLocaleString("en-US")} B) in ${v.ms.toFixed(1)} ms -> accepted=${v.accepted}`);
-    log(`re-verified DRGDEL01 bundle: accepted=${v.accepted} (${v.ms.toFixed(1)} ms)`);
+    set("studio-bundle-summary", `Re-verified DRGDEL02 (${state.bundle.bytes.length.toLocaleString("en-US")} B) in ${v.ms.toFixed(1)} ms -> accepted=${v.accepted}`);
+    log(`re-verified DRGDEL02 bundle: accepted=${v.accepted} (${v.ms.toFixed(1)} ms)`);
   }
 
   function copyExportedBundle() {
@@ -512,7 +554,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Read-Only Live Solana Devnet DRGCHN01 & Registry Inspector
+  // Read-Only Live Solana Devnet DRGTAB01 & Registry Inspector
   // ---------------------------------------------------------------------------
   function readU16LE(b, o) { return b[o] | (b[o + 1] << 8); }
   function readU32LE(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
@@ -593,27 +635,31 @@
         summary: `${pubkey.slice(0, 10)}… | DRGOPBD4 op=${operator.slice(0, 8)}… bonded=${bonded} clean=${cleanEpochs} slashed=${slashedCount} active=${active}`,
       };
     }
-    if (tag8 === "DRGCHN01" && raw.length >= 216) {
-      const user = toBase58(raw.slice(8, 40));
-      const workerKey = toBase58(raw.slice(40, 72));
-      const modelId = readU64LE(raw, 72);
-      const depositCap = readU64LE(raw, 112);
-      const settledSeq = readU64LE(raw, 120);
-      const settledCumFee = readU64LE(raw, 128);
-      const settledMmrRoot = hex(raw.slice(136, 168));
-      const status = raw[208] === 0 ? "Open" : "Closing";
+    if (tag8 === "DRGTAB01" && raw.length >= 416) {
+      const payer = toBase58(raw.slice(8, 40));
+      const workerKey = toBase58(raw.slice(72, 104));
+      const payRoot = hex(raw.slice(232, 264));
+      const settledTick = readU32LE(raw, 296);
+      const maxTicks = readU32LE(raw, 300);
+      const unitPrice = readU64LE(raw, 304);
+      const depositCap = maxTicks * unitPrice;
+      const settledCumFee = settledTick * unitPrice;
+      const modelId = readU64LE(raw, 368);
+      const status = raw[376] === 0 ? "Open" : "Expiring";
       return {
-        kind: "Channel",
+        kind: "TabEscrow",
         pubkey,
-        user,
+        payer,
         worker: workerKey,
         modelId,
+        payRoot,
+        settledTick,
+        maxTicks,
+        unitPrice,
         depositCap,
-        settledSeq,
         settledCumFee,
-        settledMmrRoot,
         status,
-        summary: `${pubkey.slice(0, 10)}… | DRGCHN01 user=${user.slice(0, 8)}… worker=${workerKey.slice(0, 8)}… model=#${modelId} settled_seq=${settledSeq} fee=${settledCumFee}/${depositCap} ${status}`,
+        summary: `${pubkey.slice(0, 10)}… | DRGTAB01 payer=${payer.slice(0, 8)}… worker=${workerKey.slice(0, 8)}… model=#${modelId} tick=${settledTick}/${maxTicks} fee=${settledCumFee}/${depositCap} ${status}`,
       };
     }
     if (tag8 === "DRGCCS01" || tag8 === "DRGDISP1") {
@@ -659,7 +705,7 @@
         set("devnet-status", "BLOCKED: Genesis hash matches Solana Mainnet-Beta.");
         return;
       }
-      const counts = { ProtocolConfig: 0, OperatorRegistry: 0, ModelRecord: 0, OperatorBond: 0, Channel: 0, SlashedMarker: 0, DisputeRecord: 0 };
+      const counts = { ProtocolConfig: 0, OperatorRegistry: 0, ModelRecord: 0, OperatorBond: 0, TabEscrow: 0, SlashedMarker: 0, DisputeRecord: 0 };
       const decoded = rawAccounts.map((acc) => {
         const raw = unb64(acc.account.data[0]);
         const d = decodeDevnetAccount(acc.pubkey, raw);
@@ -673,8 +719,8 @@
         if (info && info.value && info.value.data && info.value.data[0]) {
           channelLookup = decodeDevnetAccount(channelQuery, unb64(info.value.data[0]));
         } else {
-          const offChain = state.tap && state.tap.channelPdaBase58 === channelQuery
-            ? `unopened off-chain voucher ready (local seq=${state.tap.seq}, cum_fee=${state.tap.cumFee})`
+          const offChain = state.tap && state.tap.tabIdBase58 === channelQuery
+            ? `unopened off-chain DRGTAB01 PayWord tick ready (local tick=${state.tap.tick}, cum_fee=${state.tap.cumFee})`
             : "account not opened on-chain yet";
           channelLookup = { kind: "Unopened", pubkey: channelQuery, summary: `${channelQuery.slice(0, 10)}… | ${offChain}` };
         }
@@ -684,13 +730,13 @@
       set("devnet-slot", slot.toLocaleString("en-US"));
       set("devnet-configs-models", `${counts.ProtocolConfig} / ${counts.ModelRecord}`);
       set("devnet-operators", `${counts.OperatorBond} bonded (${counts.SlashedMarker} slashed)`);
-      set("devnet-channels", `${counts.Channel} open`);
+      set("devnet-channels", `${counts.TabEscrow} open`);
       const lines = decoded.map((d) => `• [${d.kind}] ${d.summary}`);
       if (channelLookup) {
         let deltaNote = "";
-        if (channelLookup.kind === "Channel" && state.tap && state.tap.channelPdaBase58 === channelQuery) {
+        if (channelLookup.kind === "TabEscrow" && state.tap && state.tap.tabIdBase58 === channelQuery) {
           const unpaid = Math.max(0, state.tap.cumFee - channelLookup.settledCumFee);
-          deltaNote = ` | studio off-chain seq=${state.tap.seq} unpaid_delta=${unpaid}`;
+          deltaNote = ` | studio off-chain tick=${state.tap.tick} unpaid_delta=${unpaid}`;
         }
         lines.push(`→ [Lookup] ${channelLookup.summary}${deltaNote}`);
       }

@@ -19,7 +19,13 @@ Each tooth is a concrete object on which a weakened form of a theorem of `PanZk.
 * The escrow refuses a stranger's settlement and the payee's reclaim
   (`tooth_tab_unauthorized_refused`), a reclaim one era early (`tooth_tab_early_expire_refused`),
   an overdraw of the budget or of an attenuated allowance (`tooth_tab_overdraw_refused`), and a
-  stale tick (`tooth_tab_stale_tick_refused`), each with its typed reason. -/
+  stale tick (`tooth_tab_stale_tick_refused`), each with its typed reason.
+* An allowance on one escrow settles no sibling escrow and is no authority over a class object
+  (`tooth_tab_allowance_refused_on_sibling`, `tooth_tab_allowance_is_not_class_authority`); two
+  slices of an allowance draw disjoint units (`tooth_tab_slices_do_not_share_units`); an
+  amplified operation needs both grants in their roles (`tooth_amplification_needs_both`); a
+  grant with a third-party caveat confers nothing without that party's discharge for the holder
+  (`tooth_third_party_caveat_gates`). -/
 
 namespace PanZk.Bushel.Teeth
 
@@ -49,8 +55,11 @@ bushel CartBushel where
   inv_init := fun _ => trivial
   inv_step := fun _ _ _ _ _ _ _ _ => trivial
 
+/-- The escrow of the demonstrations: instance `1` of bushel `7`. -/
+def demoTabTarget : Target := ⟨7#64, 1#64⟩
+
 /-- Some caller. -/
-def anyone : AuthCtx := AuthCtx.self 9#64 0#64
+def anyone : AuthCtx := AuthCtx.self 9#64 demoTabTarget 0#64
 
 /-- `add` and `remove` on a list do not commute, so the cart is not coordination-free. -/
 #tooth tooth_cart_not_confluent : ¬ IConfluent CartBushel () (fun _ => True) := by
@@ -79,21 +88,37 @@ def demoTab : TabParams where
   budget_lt := by decide
 
 /-- The payer, on its own authority, at era `era`. -/
-def demoPayer (era : BitVec 64) : AuthCtx := AuthCtx.self 1#64 era
+def demoPayer (era : BitVec 64) : AuthCtx := AuthCtx.self 1#64 demoTabTarget era
 
-/-- The payee holding an allowance rooted at the payer: `settle` only, capped at `cap`. -/
-def demoPayee (cap : BitVec 64) : AuthCtx where
+/-- The allowance the payer gives the payee on the demonstration escrow: `settle` only, the
+units `[offset, offset + cap)`. -/
+def demoAllowance (offset cap : BitVec 64) : AuthGrant :=
+  ⟨1#64, 2#64, .object 7#64 1#64, 1#64, offset, cap, 18446744073709551615#64, []⟩
+
+/-- The payee calling on `target` with the slice `[offset, offset + cap)` of the allowance. -/
+def demoPayeeOn (target : Target) (offset cap : BitVec 64)
+    (h : offset.toNat + cap.toNat < 2 ^ 64 := by decide) : AuthCtx where
   caller := 2#64
-  grant := ⟨1#64, 2#64, 1#64, cap, 18446744073709551615#64⟩
+  grant := demoAllowance offset cap
+  target := target
   verifiedEra := 0#64
+  amplifier := none
+  discharges := []
   holder_eq := rfl
-  live := by simp
+  live := by simp [demoAllowance]
+  no_wrap := h
+  companion_ok := fun _ h => by cases h
+  discharges_live := fun _ h => by cases h
+
+/-- The payee holding the allowance on the demonstration escrow, capped at `cap`. -/
+def demoPayee (cap : BitVec 64) (h : (0#64).toNat + cap.toNat < 2 ^ 64 := by decide) : AuthCtx :=
+  demoPayeeOn demoTabTarget 0#64 cap h
 
 /-- A settlement moves value, so the tab escrow is not coordination-free. -/
 #tooth tooth_tab_not_confluent : ¬ IConfluent TabEscrowBushel demoTab (fun _ => True) := by
   intro h
   have hs := tab_payee_can_settle (demoPayee 1000#64) (TabEscrowBushel.init demoTab) 1#64
-    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
   have hq := IConfluentStep.quiet h (demoPayee 1000#64) (TabEscrowBushel.init demoTab)
     (.settle 1#64) _ _ trivial hs
   cases hq
@@ -174,7 +199,7 @@ because the grace has not elapsed, and at era `110` it is accepted. -/
       (tabStep (demoPayer 110#64) (TabEscrowBushel.init demoTab) .expire).toOption.isSome = true := by
   decide
 
-/-- A tick above the budget is refused, and so is a tick within the budget but above the cap of
+/-- A tick above the budget is refused, and so is a tick within the budget but past the slice of
 an attenuated allowance; a tick at the budget is accepted. -/
 #tooth tooth_tab_overdraw_refused :
     (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 1001#64)).reason? =
@@ -189,6 +214,118 @@ an attenuated allowance; a tick at the budget is accepted. -/
 #tooth tooth_tab_stale_tick_refused :
     (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 0#64)).reason? =
       some .staleTick := by
+  decide
+
+/-! ## Authmesh -/
+
+/-- The allowance is on instance `1` of bushel `7`. Presented on instance `2`, a sibling escrow
+with the same payer and payee, it settles nothing. -/
+#tooth tooth_tab_allowance_refused_on_sibling :
+    (tabStep (demoPayee 1000#64) (TabEscrowBushel.init demoTab) (.settle 1#64)).toOption.isSome =
+        true ∧
+      (tabStep (demoPayeeOn ⟨7#64, 2#64⟩ 0#64 1000#64) (TabEscrowBushel.init demoTab)
+        (.settle 1#64)).reason? = some .unauthorizedCaller := by
+  decide
+
+/-- Bit `0` is `settle` on an escrow and `upgradeVk` on a class object. The allowance, presented
+on the class object of its own bushel (instance `7` of bushel `0`), acts for nobody but its
+holder. -/
+#tooth tooth_tab_allowance_is_not_class_authority :
+    (demoPayeeOn ⟨0#64, 7#64⟩ 0#64 1000#64).actsFor 0 = 2#64 ∧
+      (demoPayee 1000#64).actsFor 0 = 1#64 := by
+  decide
+
+/-- Two slices of one allowance, `[0, 500)` and `[500, 1000)`. From an escrow with nothing
+settled, the holder of the second cannot draw: its first unit is `500`. The holder of the first
+draws up to `500` and no further. -/
+#tooth tooth_tab_slices_do_not_share_units :
+    (tabStep (demoPayeeOn demoTabTarget 500#64 500#64) (TabEscrowBushel.init demoTab)
+        (.settle 1#64)).reason? = some .budgetExceeded ∧
+      (tabStep (demoPayee 500#64) (TabEscrowBushel.init demoTab) (.settle 500#64)).toOption.isSome =
+        true ∧
+      (tabStep (demoPayee 500#64) (TabEscrowBushel.init demoTab) (.settle 501#64)).reason? =
+        some .budgetExceeded := by
+  decide
+
+/-- The two slices are disjoint children of the whole allowance, and two children that each
+claim the whole of it are not. -/
+#tooth tooth_slices_partition_or_overlap :
+    slicesDisjoint [demoAllowance 0#64 500#64, demoAllowance 500#64 500#64] ∧
+      ¬ slicesDisjoint [demoAllowance 0#64 1000#64, demoAllowance 0#64 1000#64] := by
+  decide
+
+/-- A rule of principal `1`: a holder of operation `3` who presents operation `4` may do
+operation `5`. -/
+def demoRule : AmplifyRule := ⟨1#64, 3, 4, 5⟩
+
+/-- A grant from principal `1` to principal `2` on the demonstration escrow, for the operations
+of `mask`, with the caveats `cavs`. -/
+def demoGrant (mask : BitVec 64) (cavs : List ThirdPartyCaveat) : AuthGrant :=
+  ⟨1#64, 2#64, .object 7#64 1#64, mask, 0#64, 0#64, 18446744073709551615#64, cavs⟩
+
+/-- Principal `2` presenting `g` on `target`, and optionally a rule with a companion grant,
+with the discharges `ds` and optional call action digest `callDigest`. -/
+def demoPresentOn (target : Target) (g : AuthGrant) (amp : Option Amplifier)
+    (ds : List DischargeToken) (callDigest : Option Digest50 := none)
+    (hg : g.holder = 2#64 := by decide) (hl : (0#64).toNat ≤ g.expiryEra.toNat := by decide)
+    (hw : g.sliceHi < 2 ^ 64 := by decide)
+    (ha : ∀ a, amp = some a →
+      a.companion.holder = 2#64 ∧ (0#64).toNat ≤ a.companion.expiryEra.toNat := by
+        intro a h; cases h <;> decide)
+    (hd : ∀ d ∈ ds, (0#64).toNat ≤ d.expiryEra.toNat := by decide) : AuthCtx :=
+  ⟨2#64, g, target, 0#64, amp, ds, hg, hl, hw, ha, hd, callDigest⟩
+
+/-- Principal `2` presenting `g` on `demoTabTarget`, and optionally a rule with a companion grant,
+with the discharges `ds`. -/
+def demoPresent (g : AuthGrant) (amp : Option Amplifier) (ds : List DischargeToken)
+    (hg : g.holder = 2#64 := by decide) (hl : (0#64).toNat ≤ g.expiryEra.toNat := by decide)
+    (hw : g.sliceHi < 2 ^ 64 := by decide)
+    (ha : ∀ a, amp = some a →
+      a.companion.holder = 2#64 ∧ (0#64).toNat ≤ a.companion.expiryEra.toNat := by
+        intro a h; cases h <;> decide)
+    (hd : ∀ d ∈ ds, (0#64).toNat ≤ d.expiryEra.toNat := by decide) : AuthCtx :=
+  demoPresentOn demoTabTarget g amp ds none hg hl hw ha hd
+
+/-- Neither grant permits operation `5`. Presented together under the rule they yield it;
+either alone, or the pair in the wrong roles, yields nothing. -/
+#tooth tooth_amplification_needs_both :
+    (demoPresent (demoGrant 8#64 []) (some ⟨demoRule, demoGrant 16#64 []⟩) []).actsFor 5 =
+        1#64 ∧
+      (demoPresent (demoGrant 8#64 []) none []).actsFor 5 = 2#64 ∧
+      (demoPresent (demoGrant 8#64 []) (some ⟨demoRule, demoGrant 8#64 []⟩) []).actsFor 5 =
+        2#64 ∧
+      (demoPresent (demoGrant 16#64 []) (some ⟨demoRule, demoGrant 8#64 []⟩) []).actsFor 5 =
+        2#64 := by
+  decide
+
+/-- A grant that waits on verifier `40` for caveat `77`. With the verifier's discharge for the
+holder on `demoTabTarget` it confers operation `3`; with none, or with one issued to principal
+`9`, it confers nothing. -/
+#tooth tooth_third_party_caveat_gates :
+    (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none
+        [⟨40#64, 77#64, 2#64, .object 7#64 1#64, 1#64, 0#64, none⟩]).actsFor 3 = 1#64 ∧
+      (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none []).actsFor 3 = 2#64 ∧
+      (demoPresent (demoGrant 8#64 [⟨40#64, 77#64⟩]) none
+        [⟨40#64, 77#64, 9#64, .object 7#64 1#64, 2#64, 0#64, none⟩]).actsFor 3 = 2#64 := by
+  decide
+
+set_option exponentiation.threshold 400 in
+/-- A discharge scoped to escrow `1` confers authority on escrow `1` under a bushel-wide grant,
+confers nothing on sibling escrow `2`, cannot be replayed once consumed, enforces call-action
+binding when set, and cannot bypass self-bound dispatch when `AuthCtx.target` is spoofed. -/
+#tooth tooth_scoped_nonreplayable_discharge_and_self_bound_target :
+    let busGrant : AuthGrant :=
+      ⟨1#64, 2#64, .bushel 7#64, 8#64, 0#64, 0#64, 18446744073709551615#64, [⟨40#64, 77#64⟩]⟩
+    let dObj1 : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#64, 99#64, 10#64, none⟩
+    let dCall : DischargeToken := ⟨40#64, 77#64, 2#64, .object 7#64 1#64, 100#64, 10#64, some 5#400⟩
+    (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dObj1]).actsFor 3 = 1#64 ∧
+      (demoPresentOn ⟨7#64, 2#64⟩ busGrant none [dObj1]).actsFor 3 = 2#64 ∧
+      (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dCall] (some 5#400)).actsFor 3 = 1#64 ∧
+      (demoPresentOn ⟨7#64, 1#64⟩ busGrant none [dCall] (some 6#400)).actsFor 3 = 2#64 ∧
+      (consumeDischarges [] [dObj1]).isSome = true ∧
+      ((consumeDischarges [] [dObj1]).bind fun used => consumeDischarges used [dObj1]).isNone = true ∧
+      (TabEscrowBushel.stepOn ⟨7#64, 2#64⟩ (demoPayee 1000#64) demoTab
+        (TabEscrowBushel.init demoTab) (.settle 1#64)).isNone = true := by
   decide
 
 end PanZk.Bushel.Teeth

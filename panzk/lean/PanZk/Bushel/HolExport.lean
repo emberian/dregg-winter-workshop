@@ -19,6 +19,15 @@ the assumption true: in every standard model that reads `word64` as
 `BitVec 64` (`Word64Rep`), the recorded assumption holds, and
 `checkText_sat` then gives the exported sequent.
 
+This is an assumption article, not a way to admit a law: the kernel accepts the article of a
+false law as readily (`#guard acceptsExactly add_absorb_bad`), and all that stands between that
+article and a false conclusion is the hypothesis `EqLaw.Valid` of the soundness theorem.
+`checkTextStrict` is the importer that admits laws: it refuses every article whose exported
+theorems record an assumption, so it refuses every article `emitEqArticle` writes
+(`emitEqArticle_strict_rejected`), and what it accepts with no definitions holds in every model
+(`checkTextStrict_sound`). Laws that hold with no assumption are exported as primitive-rule
+derivations by `PanZk.Bushel.HolDerivExport`.
+
 `checkText` cannot be evaluated by the Lean kernel (its stores are hash maps
 keyed on strings), so acceptance of a given article is a hypothesis of the
 theorem, and is checked for the example laws by `#guard`. `exportsLaw` is the
@@ -863,6 +872,73 @@ def exportsOther (emitted asked : EqLaw) : Bool :=
 #guard !exportsOther weq_comm lo_irrefl
 #guard exportsOther or_comm or_comm
 
+/-! ## The strict importer -/
+
+/-- A theorem the strict importer admits: it records no article assumption. -/
+def strictThm (th : Thm) : Bool := th.axioms.isEmpty
+
+/-- The strict importer: the kernel accepts the article, and no exported theorem records an
+assumption. -/
+def checkTextStrict (text : String) : Except String Report :=
+  match checkText text with
+  | .ok r =>
+    if r.exports.all strictThm then .ok r
+    else .error "strict import: an exported theorem records an article assumption"
+  | .error e => .error e
+
+theorem checkTextStrict_ok {text : String} {r : Report} (h : checkTextStrict text = .ok r) :
+    checkText text = .ok r ∧ ∀ th, th ∈ r.exports → th.axioms = [] := by
+  unfold checkTextStrict at h
+  cases hc : checkText text with
+  | error e => simp [hc] at h
+  | ok r' =>
+    simp only [hc] at h
+    split at h
+    · rename_i hall
+      cases h
+      exact ⟨rfl, fun th hth => by
+        have := List.all_eq_true.mp hall th hth
+        simpa [strictThm] using this⟩
+    · cases h
+
+/-- **What the strict importer accepts needs no assumption.** An exported theorem that records
+no definition holds in every model, with no reading of any constant assumed. -/
+theorem checkTextStrict_sound {text : String} {r : Report} (h : checkTextStrict text = .ok r)
+    {th : Thm} (hth : th ∈ r.exports) (hdefs : th.defs = []) (M : Model) :
+    SeqTrue M (th.hyps.map eraseTm) (eraseTm th.concl) := by
+  obtain ⟨hc, hax⟩ := checkTextStrict_ok h
+  refine checkText_sat hc hth M ?_
+  rw [hax th hth, hdefs]
+  exact ⟨fun _ q hq => by simp [thAxs] at hq, fun _ _ q hq => by simp [thAxs] at hq⟩
+
+/-- The exported theorem of a law's article records an assumption. -/
+theorem exportsLaw_not_strict {law : EqLaw} {th : Thm} (h : exportsLaw law th = true) :
+    strictThm th = false := by
+  rcases th with ⟨hyps, concl, axs, defs⟩
+  cases axs with
+  | nil => cases hyps <;> simp [exportsLaw] at h
+  | cons a as => rfl
+
+/-- **The strict importer refuses the article of every law**, true or false: the article proves
+nothing, it assumes. -/
+theorem emitEqArticle_strict_rejected (law : EqLaw) {r : Report}
+    (hCheck : checkText (emitEqArticle law) = .ok r) {th : Thm} (hth : th ∈ r.exports)
+    (hExact : exportsLaw law th = true) (r' : Report) :
+    checkTextStrict (emitEqArticle law) ≠ .ok r' := by
+  intro h
+  obtain ⟨hc, hax⟩ := checkTextStrict_ok h
+  rw [hCheck] at hc
+  cases hc
+  have := exportsLaw_not_strict hExact
+  rw [strictThm, hax th hth] at this
+  cases this
+
+/-- The strict importer refuses the article. -/
+def strictRefuses (law : EqLaw) : Bool :=
+  match checkTextStrict (emitEqArticle law) with
+  | .ok _ => false
+  | .error _ => true
+
 /-! ## Teeth -/
 
 /-- `x0 + x1 = x0`. -/
@@ -876,6 +952,10 @@ theorem add_absorb_bad_not_valid : ¬ add_absorb_bad.Valid := by
 -- The kernel accepts the article of the false law too: `axiom` assumes, it
 -- does not prove. What fails is the hypothesis `EqLaw.Valid`.
 #guard acceptsExactly add_absorb_bad
+
+-- The strict importer refuses it, and the article of a true law with it.
+#guard strictRefuses add_absorb_bad
+#guard strictRefuses or_comm
 
 open Classical in
 /-- The valuation that gives every `word64` variable the value `w`. -/

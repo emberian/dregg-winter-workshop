@@ -33,10 +33,13 @@
 //!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`SelfShoutZkCo` +
 //!   `ChannelZkCo` + `WordAndZkCo`).
 
+use std::sync::OnceLock;
+
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
-use dsig_field::keccak::{PI_SRC, RHO, RC, keccak_p, round as keccak_round};
+use dsig_field::keccak::{RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
+use dsig_realcrypto::sha256::sha256;
 use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
 use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
@@ -46,9 +49,9 @@ use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, SelfShoutZkCo, SelfShou
 use dsig_slab::shout::ShoutDigitBase;
 use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
 use dsig_slab::word_ops::{
-    BitAndEntry, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
+    RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
     SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
-    WordLin, WordSystem,
+    WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
 use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
@@ -163,96 +166,75 @@ pub enum SemVmError {
 }
 
 // ------------------------------------------------------------------------------------------------
-// WordSystem 64-bit arithmetic, tiling, and ZK Keccak-p sponge builders
+// Pinned Lean-emitted `WPRG` v1 infrastructure circuits (`PanZk.Zkvm.SemVmRegionsEmit`)
 // ------------------------------------------------------------------------------------------------
 
-fn shift_lin_id(lin: &WordLin, shift: ShiftOp) -> WordLin {
-    let mut terms = Vec::with_capacity(lin.terms.len());
-    for &(w, op) in &lin.terms {
-        assert_eq!(op, ShiftOp::Id, "shift_lin_id expects unshifted WordLin");
-        terms.push((w, shift));
-    }
-    WordLin { terms, constant: shift.apply(lin.constant) }
+/// Canonical magic for Lean-emitted `SemVm` region books (`SVB1`).
+pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB1";
+
+/// Lean-emitted 3-word port-bridge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.portBridge3Circuit`).
+pub const PORT_BRIDGE_3_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/port_bridge_3.wprog");
+pub const PORT_BRIDGE_3_SHA256: &str = "2cc9559fdfa3cc52565754901979b7afdb5f936e8456a2caa71d2c4313c78190";
+
+/// Lean-emitted 13-word port-bridge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.portBridge13Circuit`).
+pub const PORT_BRIDGE_13_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/port_bridge_13.wprog");
+pub const PORT_BRIDGE_13_SHA256: &str = "5681520ca7e510adc357721e83d3fd1c7ddf726a00f36842cd8d731ede1873e3";
+
+/// Lean-emitted 64-byte 1-block Keccak-256 sponge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64Circuit`).
+pub const KECCAK256_64B_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/keccak256_64b.wprog");
+pub const KECCAK256_64B_SHA256: &str = "676955f0e712b2f0b08bd3b957481155ac98664addd00e2813d0e5905725a1d1";
+
+/// Lean-emitted 64-byte 1-block TurboSHAKE12 sponge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.turboShake12Sponge64Circuit`).
+pub const TURBOSHAKE12_64B_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/turboshake12_64b.wprog");
+pub const TURBOSHAKE12_64B_SHA256: &str = "86ba564e238cb37c06dacb6c65068de0cdc43295b0f7a9244873162f3a6dbd6d";
+
+/// Lean-emitted entry settlement boundary `WPRG`s (`PanZk.Zkvm.SemVmRegionsEmit.entryCircuit`).
+pub const ENTRY_RETWORD_PLAIN_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_plain.wprog");
+pub const ENTRY_RETWORD_PLAIN_SHA256: &str = "dc056feb3da16162d4bf76ba21a8c9fddd2ed9501fe8f4627f05dcb392da396c";
+
+pub const ENTRY_RETWORD_OBLIVIOUS_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_oblivious.wprog");
+pub const ENTRY_RETWORD_OBLIVIOUS_SHA256: &str = "1952eac37ad36e5eb1e8314032a4c4fe512898c9b6fd9d4a0c6bde139b06d80e";
+
+pub const ENTRY_ARENAHASH_PLAIN_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_plain.wprog");
+pub const ENTRY_ARENAHASH_PLAIN_SHA256: &str = "a5207acb8ddc0dcf2caa140448c3a8345360f53a481b2ee1965ab90e67748971";
+
+pub const ENTRY_ARENAHASH_OBLIVIOUS_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_oblivious.wprog");
+pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "e329b03632b6c03ac8f3fdc8b576966aaaf90efb14ff43594e3cc7d09858b4a0";
+
+/// Lean-emitted `SVB1` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
+pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "5599603018bda93a45cca1bac683b8e37bb8fc27177dd649f9f78cc00179a8e0";
+
+pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "9ccb8112cad70188d4954f79758c4598b2423c50678f0c7d66500438c624b214";
+
+pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "ae90f983dd4241c0a47d4d927195df59b88bd190b592e55ab45e7a35af5ac5b5";
+
+pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "1a083e79054c5991298976579b9176f383c0c3fc12dfe9a76532c44cfac8f168";
+
+pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "3ced81b339680428f256a4d2e7f46916d089e52339a4ebea159f1efe065e8bdf";
+
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "6bdc9e583767186144105f067cdb080405fe237fa4d755bcadf197949d1e868c";
+
+pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "1c71b41eae565c8f18d0004ab5de9bd4963712b4231f4a430eff4f30feec7adf";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Single-row 64-bit wrapping addition `sum = x + y + carry_in` (0 extra carry words).
-fn add64_entry(x: &WordLin, y: &WordLin, sum_word: usize, carry_in: bool) -> BitAndEntry {
-    let s = WordLin::word(sum_word);
-    let xy = x.xor_with(y);
-    let xys = xy.xor_with(&s);
-    let cin = WordLin::from_const(u64::from(carry_in));
-    BitAndEntry {
-        a: shift_lin_id(&y.xor_with(&s), ShiftOp::Sll(1)),
-        b: shift_lin_id(&x.xor_with(&s), ShiftOp::Sll(1)),
-        c: xys.xor_with(&cin).xor_with(&shift_lin_id(&xys, ShiftOp::Sll(1))),
-    }
-}
-
-/// Single-row unsigned borrow extraction from `diff = x - y = x + !y + 1`:
-/// * `mask = true`: sets `dst = if x < y { u64::MAX } else { 0 }` via `Sar(63)`
-/// * `mask = false`: sets `dst = if x < y { 1 } else { 0 }` via `Srl(63)`
-fn sub64_borrow_entry(x: &WordLin, y: &WordLin, diff_word: usize, dst_word: usize, mask: bool) -> BitAndEntry {
-    let ny = y.xor_with(&WordLin::from_const(!0u64));
-    let d = WordLin::word(diff_word);
-    let sh = if mask { ShiftOp::Sar(63) } else { ShiftOp::Srl(63) };
-    let flip = if mask { !0u64 } else { 1u64 };
-    BitAndEntry {
-        a: shift_lin_id(&ny.xor_with(&d), sh),
-        b: shift_lin_id(&x.xor_with(&d), sh),
-        c: WordLin::word(dst_word)
-            .xor_with(&shift_lin_id(&x.xor_with(&ny).xor_with(&d), sh))
-            .xor_with(&WordLin::from_const(flip)),
-    }
-}
-
-/// Replicate a single-lane [`WordSystem`] across `2^lane_vars` lanes at stride
-/// `1 << sys.transparent_word_vars()` for hiding [`WordAndZkCo`] proofs while preserving the
-/// exact [`SimdWordAndCo`] bit layout for [`ChannelPort`].
-fn tile_word_system(sys: &WordSystem, lane_vars: usize) -> WordSystem {
-    let wv = sys.transparent_word_vars();
-    let lane_stride = 1usize << wv;
-    let num_lanes = 1usize << lane_vars;
-    let total_words = num_lanes.checked_mul(lane_stride).expect("tiled word count fits usize");
-    let m = sys.num_rows();
-    let mut out = WordSystem::with_capacity(
-        total_words,
-        num_lanes.checked_mul(m).expect("tiled rows fit usize"),
-        num_lanes.checked_mul(sys.num_terms()).expect("tiled terms fit usize"),
+fn load_pinned_lean_wprg(bytes: &[u8], expected_sha256: &str, label: &str) -> WordSystem {
+    assert_eq!(
+        sha256_hex(bytes),
+        expected_sha256,
+        "pinned Lean WPRG artifact '{label}' SHA-256 mismatch"
     );
-    for l in 0..num_lanes {
-        let off = u32::try_from(l.wrapping_mul(lane_stride)).expect("lane offset fits u32");
-        for r in 0..m {
-            for side in 0..3 {
-                for &t in sys.row_terms(r, side) {
-                    out.terms.push(dsig_slab::word_ops::PackedWordTerm {
-                        word_idx: t.word_idx.wrapping_add(off),
-                        op: t.op,
-                    });
-                }
-                let next_off = u32::try_from(out.terms.len()).expect("tiled term count fits u32");
-                out.row_offs.push(next_off);
-            }
-            out.consts.push(sys.consts[r]);
-        }
-    }
-    out
-}
-
-/// Apply `rotate_left(r)` to a Keccak `theta` linear form whose terms only use `Id` or `Rotr64(63)`.
-fn keccak_rotl_lin(lin: &WordLin, r: u32) -> WordLin {
-    let r = r & 63;
-    let mut terms = Vec::with_capacity(lin.terms.len());
-    for &(w, op) in &lin.terms {
-        let base_rotl: u32 = match op {
-            ShiftOp::Id => 0,
-            ShiftOp::Rotr64(63) => 1,
-            other => panic!("unexpected Keccak theta ShiftOp {other:?}"),
-        };
-        let tot = (base_rotl + r) & 63;
-        let next = if tot == 0 { ShiftOp::Id } else { ShiftOp::Rotr64(((64 - tot) & 63) as u8) };
-        terms.push((w, next));
-    }
-    WordLin { terms, constant: lin.constant.rotate_left(r) }.xor_with(&WordLin::zero())
+    WordSystem::from_lean_wprg_bytes(bytes)
+        .unwrap_or_else(|e| panic!("pinned Lean WPRG artifact '{label}' failed decode: {e:?}"))
 }
 
 /// Word indices of input/output message and digest words inside a ZK Keccak [`WordSystem`].
@@ -262,82 +244,32 @@ struct KeccakZkLayout {
     out_words: Vec<[usize; 4]>,
 }
 
-/// Build an exact 64-byte 1-block Keccak-p sponge [`WordSystem`] for `instances` parallel hashes
-/// (verifying both the padding/capacity AND every round of `Keccak-p[1600, rounds]`), used in
-/// hiding [`ZkSlabProver`] mode via [`WordAndZkCo`].
-fn build_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> KeccakZkLayout {
+/// Load the pinned Lean-authored single-instance 64-byte Keccak-p sponge [`WordSystem`]
+/// (`keccak256_64b.wprog` / `turboshake12_64b.wprog`) and replicate it `instances` times via
+/// [`WordSystem::repeat_packed`] for hiding [`ZkSlabProver`] proofs.
+fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> KeccakZkLayout {
+    static KECCAK256_SINGLE: OnceLock<WordSystem> = OnceLock::new();
+    static TURBOSHAKE12_SINGLE: OnceLock<WordSystem> = OnceLock::new();
+    let base = match kind {
+        HashSpongeKind::Keccak256 => KECCAK256_SINGLE.get_or_init(|| {
+            load_pinned_lean_wprg(KECCAK256_64B_WPROG, KECCAK256_64B_SHA256, "keccak256_64b")
+        }),
+        HashSpongeKind::TurboShake12 => TURBOSHAKE12_SINGLE.get_or_init(|| {
+            load_pinned_lean_wprg(TURBOSHAKE12_64B_WPROG, TURBOSHAKE12_64B_SHA256, "turboshake12_64b")
+        }),
+    };
     let rounds = kind.rounds();
     let words_per_inst = 25 * (rounds + 1);
-    let mut sys = WordSystem::with_capacity(
-        instances * words_per_inst,
-        instances * (17 + 25 * rounds),
-        instances * (17 + 25 * rounds * 34),
-    );
+    debug_assert_eq!(base.word_count, words_per_inst);
+    let sys = base.repeat_packed(instances);
     let mut in_words = Vec::with_capacity(instances);
     let mut out_words = Vec::with_capacity(instances);
-
     for inst in 0..instances {
-        let base = inst * words_per_inst;
-        let mut cur: [usize; 25] = core::array::from_fn(|k| base + k);
-        in_words.push(core::array::from_fn(|k| cur[k]));
-
-        // Pin words `8..25` to the exact 64-byte domain-separated padding + zero capacity.
-        for lane in 8..25usize {
-            let expected = match lane {
-                8 => kind.domain_byte() as u64,
-                16 => 1u64 << 63,
-                _ => 0u64,
-            };
-            sys.push_lin(
-                &WordLin::zero(),
-                &WordLin::zero(),
-                &WordLin::word(cur[lane]).xor_with(&WordLin::from_const(expected)),
-            );
-        }
-
-        for r_idx in 0..rounds {
-            let rc = RC[24 - rounds + r_idx];
-            // Theta
-            let c: [WordLin; 5] = core::array::from_fn(|x| {
-                WordLin::word(cur[x])
-                    .xor_with(&WordLin::word(cur[x + 5]))
-                    .xor_with(&WordLin::word(cur[x + 10]))
-                    .xor_with(&WordLin::word(cur[x + 15]))
-                    .xor_with(&WordLin::word(cur[x + 20]))
-            });
-            let c_rot1: [WordLin; 5] = core::array::from_fn(|x| WordLin {
-                terms: c[x].terms.iter().map(|&(w, _)| (w, ShiftOp::Rotr64(63))).collect(),
-                constant: 0,
-            });
-            let d: [WordLin; 5] = core::array::from_fn(|x| c[(x + 4) % 5].xor_with(&c_rot1[(x + 1) % 5]));
-            let theta: [WordLin; 25] = core::array::from_fn(|i| WordLin::word(cur[i]).xor_with(&d[i % 5]));
-
-            // Rho + Pi
-            let b: [WordLin; 25] = core::array::from_fn(|i| {
-                let src = PI_SRC[i];
-                keccak_rotl_lin(&theta[src], RHO[src])
-            });
-
-            // Chi + Iota (25 BitAnd rows)
-            let next: [usize; 25] = core::array::from_fn(|k| base + (r_idx + 1) * 25 + k);
-            for y in 0..5usize {
-                for x in 0..5usize {
-                    let i = x + 5 * y;
-                    let i1 = ((x + 1) % 5) + 5 * y;
-                    let i2 = ((x + 2) % 5) + 5 * y;
-                    let iota = if i == 0 { rc } else { 0 };
-                    sys.push_lin(
-                        &b[i1].xor_with(&WordLin::from_const(!0u64)),
-                        &b[i2],
-                        &WordLin::word(next[i]).xor_with(&b[i]).xor_with(&WordLin::from_const(iota)),
-                    );
-                }
-            }
-            cur = next;
-        }
-        out_words.push([cur[0], cur[1], cur[2], cur[3]]);
+        let off = inst * words_per_inst;
+        in_words.push(core::array::from_fn(|k| off + k));
+        let out_off = off + rounds * 25;
+        out_words.push([out_off, out_off + 1, out_off + 2, out_off + 3]);
     }
-
     KeccakZkLayout { sys, in_words, out_words }
 }
 
@@ -361,21 +293,25 @@ fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
     words
 }
 
-/// 1-row `WordSystem` enforcing `en ∈ {0, 1}` on word 0 for bridge segments (`arena_port`, `hash_port`).
-fn build_port_bridge_system(word_count: usize) -> WordSystem {
-    let mut sys = WordSystem::new(word_count);
-    // `en & !1 == 0` forces `en ∈ {0, 1}`.
-    sys.push_lin(&WordLin::word(0), &WordLin::from_const(!1u64), &WordLin::zero());
-    sys
+/// Pinned Lean-authored 1-row `WordSystem` enforcing `en ∈ {0, 1}` on word 0 for bridge segments
+/// (`arena_p` = 3 words, `hash_p` = 13 words).
+fn port_bridge_system(word_count: usize) -> &'static WordSystem {
+    static BRIDGE_3: OnceLock<WordSystem> = OnceLock::new();
+    static BRIDGE_13: OnceLock<WordSystem> = OnceLock::new();
+    match word_count {
+        3 => BRIDGE_3.get_or_init(|| {
+            load_pinned_lean_wprg(PORT_BRIDGE_3_WPROG, PORT_BRIDGE_3_SHA256, "port_bridge_3")
+        }),
+        13 => BRIDGE_13.get_or_init(|| {
+            load_pinned_lean_wprg(PORT_BRIDGE_13_WPROG, PORT_BRIDGE_13_SHA256, "port_bridge_13")
+        }),
+        other => panic!("unsupported port bridge word_count {other} (expected 3 or 13)"),
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
-// Region IR & Builder (`RegionBuilder` / `SemRegion` / `SemVmProgram`)
+// Lean-emitted Region Metadata & `SVB1` Book Loader (`SemRegion` / `SemVmProgram`)
 // ------------------------------------------------------------------------------------------------
-
-/// Handle to a 64-bit word register inside a [`SemRegion`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WordId(pub usize);
 
 /// Channel endpoint for one conditional child subcall inside a region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -552,952 +488,6 @@ impl SemRegion {
     }
 }
 
-/// Builder compiling straight-line 64-bit word ops, ADT arena ops, lazy Merkle hashes, and
-/// conditional subcalls simultaneously into a flat CSR [`WordSystem`] and native executor.
-pub struct RegionBuilder {
-    region_id: u64,
-    name: String,
-    cost: u64,
-    next_word: usize,
-    entries: Vec<BitAndEntry>,
-    oracle_words: Vec<usize>,
-    subcalls: Vec<SubcallPort>,
-    arena_reads: Vec<ArenaQueryPort>,
-    hash_ops: Vec<HashOpPort>,
-    muls: Vec<WordMulBinding>,
-    body: Vec<BodyOp>,
-
-    w_en: usize,
-    w_region_id: usize,
-    w_call_id: usize,
-    w_arg0: usize,
-    w_arg1: usize,
-    w_fuel_in: usize,
-    w_oof_self_mask: usize,
-    cur_fuel: usize,
-    cur_ok_bit: usize,
-    cur_ok_mask: usize,
-    cur_status: usize,
-}
-
-impl RegionBuilder {
-    /// Start building region `region_id` with fuel cost `cost >= 1`.
-    pub fn new(region_id: u64, name: impl Into<String>, cost: u64) -> Self {
-        assert!(cost >= 1, "SemRegion fuel cost must be >= 1 for well-founded fuel descent");
-        let mut b = Self {
-            region_id,
-            name: name.into(),
-            cost,
-            next_word: 0,
-            entries: Vec::new(),
-            oracle_words: Vec::new(),
-            subcalls: Vec::new(),
-            arena_reads: Vec::new(),
-            hash_ops: Vec::new(),
-            muls: Vec::new(),
-            body: Vec::new(),
-            w_en: 0,
-            w_region_id: 0,
-            w_call_id: 0,
-            w_arg0: 0,
-            w_arg1: 0,
-            w_fuel_in: 0,
-            w_oof_self_mask: 0,
-            cur_fuel: 0,
-            cur_ok_bit: 0,
-            cur_ok_mask: 0,
-            cur_status: 0,
-        };
-
-        // Allocate activation tuple words.
-        b.w_en = b.alloc_word();
-        b.w_call_id = b.alloc_word();
-        b.w_arg0 = b.alloc_word();
-        b.w_arg1 = b.alloc_word();
-        b.w_fuel_in = b.alloc_word();
-        b.w_region_id = b.alloc_word();
-
-        // Constrain `en ∈ {0, 1}` and `region_id == self.region_id`.
-        b.entries.push(BitAndEntry {
-            a: WordLin::word(b.w_en),
-            b: WordLin::from_const(!1u64),
-            c: WordLin::zero(),
-        });
-        b.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(b.w_region_id).xor_with(&WordLin::from_const(region_id)),
-        });
-
-        // `en_mask = 0 - en` (`0` if `en == 0`, `!0` if `en == 1`).
-        let en_mask = b.alloc_word();
-        b.entries.push(add64_entry(
-            &WordLin::zero(),
-            &WordLin::word(b.w_en).xor_with(&WordLin::from_const(!0u64)),
-            en_mask,
-            true,
-        ));
-
-        // Fuel check: `fuel_after_self = fuel_in - cost`, `oof_self_mask = (fuel_in < cost ? !0 : 0)`.
-        let fuel_after_self = b.alloc_word();
-        let cost_lin = WordLin::from_const(cost);
-        b.entries.push(add64_entry(
-            &WordLin::word(b.w_fuel_in),
-            &cost_lin.xor_with(&WordLin::from_const(!0u64)),
-            fuel_after_self,
-            true,
-        ));
-        let oof_self_mask = b.alloc_word();
-        b.entries.push(sub64_borrow_entry(
-            &WordLin::word(b.w_fuel_in),
-            &cost_lin,
-            fuel_after_self,
-            oof_self_mask,
-            true,
-        ));
-
-        // `exec_mask = en_mask & (!oof_self_mask)`, `exec_en = exec_mask & 1`.
-        let exec_mask = b.alloc_word();
-        b.entries.push(BitAndEntry {
-            a: WordLin::word(en_mask),
-            b: WordLin::word(oof_self_mask).xor_with(&WordLin::from_const(!0u64)),
-            c: WordLin::word(exec_mask),
-        });
-        let exec_en = b.alloc_word();
-        b.entries.push(BitAndEntry {
-            a: WordLin::word(exec_mask),
-            b: WordLin::from_const(1),
-            c: WordLin::word(exec_en),
-        });
-        // `cur_status = oof_self_mask & 1` (`1 = OutOfFuel` if `fuel_in < cost`, else `0 = Ok`).
-        let init_status = b.alloc_word();
-        b.entries.push(BitAndEntry {
-            a: WordLin::word(oof_self_mask),
-            b: WordLin::from_const(1),
-            c: WordLin::word(init_status),
-        });
-
-        b.w_oof_self_mask = oof_self_mask;
-        b.cur_fuel = fuel_after_self;
-        b.cur_ok_bit = exec_en;
-        b.cur_ok_mask = exec_mask;
-        b.cur_status = init_status;
-        b
-    }
-
-    fn alloc_word(&mut self) -> usize {
-        let id = self.next_word;
-        self.next_word += 1;
-        id
-    }
-
-    fn alloc_oracle(&mut self) -> usize {
-        let id = self.alloc_word();
-        self.oracle_words.push(id);
-        id
-    }
-
-    pub fn arg0(&self) -> WordId {
-        WordId(self.w_arg0)
-    }
-
-    pub fn arg1(&self) -> WordId {
-        WordId(self.w_arg1)
-    }
-
-    pub fn fuel_in(&self) -> WordId {
-        WordId(self.w_fuel_in)
-    }
-
-    pub fn call_id(&self) -> WordId {
-        WordId(self.w_call_id)
-    }
-
-    pub fn cur_fuel(&self) -> WordId {
-        WordId(self.cur_fuel)
-    }
-
-    pub fn cur_ok_bit(&self) -> WordId {
-        WordId(self.cur_ok_bit)
-    }
-
-    pub fn cur_ok_mask(&self) -> WordId {
-        WordId(self.cur_ok_mask)
-    }
-
-    pub fn const_u64(&mut self, val: u64) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(dst).xor_with(&WordLin::from_const(val)),
-        });
-        self.body.push(BodyOp::Const { dst, val });
-        WordId(dst)
-    }
-
-    pub fn xor(&mut self, a: WordId, b: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(dst).xor_with(&WordLin::word(a.0)).xor_with(&WordLin::word(b.0)),
-        });
-        self.body.push(BodyOp::Xor { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    pub fn and(&mut self, a: WordId, b: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(a.0),
-            b: WordLin::word(b.0),
-            c: WordLin::word(dst),
-        });
-        self.body.push(BodyOp::And { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    pub fn or(&mut self, a: WordId, b: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(a.0).xor_with(&WordLin::from_const(!0u64)),
-            b: WordLin::word(b.0).xor_with(&WordLin::from_const(!0u64)),
-            c: WordLin::word(dst).xor_with(&WordLin::from_const(!0u64)),
-        });
-        self.body.push(BodyOp::Or { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    pub fn not(&mut self, a: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(dst).xor_with(&WordLin::word(a.0)).xor_with(&WordLin::from_const(!0u64)),
-        });
-        self.body.push(BodyOp::Not { dst, a: a.0 });
-        WordId(dst)
-    }
-
-    pub fn shift(&mut self, a: WordId, op: ShiftOp) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(dst).xor_with(&WordLin::shifted(a.0, op)),
-        });
-        self.body.push(BodyOp::Shift { dst, a: a.0, op });
-        WordId(dst)
-    }
-
-    pub fn shl(&mut self, a: WordId, s: u8) -> WordId {
-        self.shift(a, ShiftOp::Sll(s))
-    }
-
-    pub fn shr(&mut self, a: WordId, s: u8) -> WordId {
-        self.shift(a, ShiftOp::Srl(s))
-    }
-
-    pub fn sar(&mut self, a: WordId, s: u8) -> WordId {
-        self.shift(a, ShiftOp::Sar(s))
-    }
-
-    pub fn rotr64(&mut self, a: WordId, s: u8) -> WordId {
-        self.shift(a, ShiftOp::Rotr64(s))
-    }
-
-    pub fn add64(&mut self, a: WordId, b: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(add64_entry(&WordLin::word(a.0), &WordLin::word(b.0), dst, false));
-        self.body.push(BodyOp::Add64 { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    pub fn add64_const(&mut self, a: WordId, k: u64) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(add64_entry(&WordLin::word(a.0), &WordLin::from_const(k), dst, false));
-        self.body.push(BodyOp::Add64Const { dst, a: a.0, k });
-        WordId(dst)
-    }
-
-    pub fn sub64(&mut self, a: WordId, b: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(a.0),
-            &WordLin::word(b.0).xor_with(&WordLin::from_const(!0u64)),
-            dst,
-            true,
-        ));
-        self.body.push(BodyOp::Sub64 { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    pub fn sub64_const(&mut self, a: WordId, k: u64) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(a.0),
-            &WordLin::from_const(!k),
-            dst,
-            true,
-        ));
-        self.body.push(BodyOp::Sub64Const { dst, a: a.0, k });
-        WordId(dst)
-    }
-
-    /// Returns `u64::MAX` iff `a < b` (unsigned), else `0`.
-    pub fn lt_u64_mask(&mut self, a: WordId, b: WordId) -> WordId {
-        let diff = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(a.0),
-            &WordLin::word(b.0).xor_with(&WordLin::from_const(!0u64)),
-            diff,
-            true,
-        ));
-        self.body.push(BodyOp::Sub64 { dst: diff, a: a.0, b: b.0 });
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(&WordLin::word(a.0), &WordLin::word(b.0), diff, dst, true));
-        self.body.push(BodyOp::LtMask { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    /// Returns `1` iff `a < b` (unsigned), else `0`.
-    pub fn lt_u64_bit(&mut self, a: WordId, b: WordId) -> WordId {
-        let diff = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(a.0),
-            &WordLin::word(b.0).xor_with(&WordLin::from_const(!0u64)),
-            diff,
-            true,
-        ));
-        self.body.push(BodyOp::Sub64 { dst: diff, a: a.0, b: b.0 });
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(&WordLin::word(a.0), &WordLin::word(b.0), diff, dst, false));
-        self.body.push(BodyOp::LtBit { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    /// Returns `u64::MAX` iff `a == b`, else `0`.
-    pub fn eq_u64_mask(&mut self, a: WordId, b: WordId) -> WordId {
-        let xor_w = self.xor(a, b);
-        let diff = self.sub64_const(xor_w, 1);
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(
-            &WordLin::word(xor_w.0),
-            &WordLin::from_const(1),
-            diff.0,
-            dst,
-            true,
-        ));
-        self.body.push(BodyOp::EqMask { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    /// Returns `1` iff `a == b`, else `0`.
-    pub fn eq_u64_bit(&mut self, a: WordId, b: WordId) -> WordId {
-        let xor_w = self.xor(a, b);
-        let diff = self.sub64_const(xor_w, 1);
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(
-            &WordLin::word(xor_w.0),
-            &WordLin::from_const(1),
-            diff.0,
-            dst,
-            false,
-        ));
-        self.body.push(BodyOp::EqBit { dst, a: a.0, b: b.0 });
-        WordId(dst)
-    }
-
-    /// Returns `u64::MAX` iff `a == 0`, else `0`.
-    pub fn is_zero_mask(&mut self, a: WordId) -> WordId {
-        let diff = self.sub64_const(a, 1);
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(&WordLin::word(a.0), &WordLin::from_const(1), diff.0, dst, true));
-        let z = self.const_u64(0);
-        self.body.push(BodyOp::EqMask { dst, a: a.0, b: z.0 });
-        WordId(dst)
-    }
-
-    /// Returns `1` iff `a == 0`, else `0`.
-    pub fn is_zero_bit(&mut self, a: WordId) -> WordId {
-        let diff = self.sub64_const(a, 1);
-        let dst = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(&WordLin::word(a.0), &WordLin::from_const(1), diff.0, dst, false));
-        let z = self.const_u64(0);
-        self.body.push(BodyOp::EqBit { dst, a: a.0, b: z.0 });
-        WordId(dst)
-    }
-
-    /// Returns `1` iff `a != 0`, else `0`.
-    pub fn ne_zero_bit(&mut self, a: WordId) -> WordId {
-        let z = self.is_zero_bit(a);
-        let one = self.const_u64(1);
-        self.xor(z, one)
-    }
-
-    /// Broadcast bit 0 of `bit` into a 64-bit mask (`0` or `u64::MAX`).
-    pub fn bit0_to_mask(&mut self, bit: WordId) -> WordId {
-        let one = self.const_u64(1);
-        let b0 = self.and(bit, one);
-        let dst = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::zero(),
-            &WordLin::word(b0.0).xor_with(&WordLin::from_const(!0u64)),
-            dst,
-            true,
-        ));
-        self.body.push(BodyOp::Bit0ToMask { dst, bit: b0.0 });
-        WordId(dst)
-    }
-
-    /// Bitwise mux: `(mask & when_true) | (!mask & when_false) = (mask & (t ^ f)) ^ f`.
-    pub fn mux(&mut self, mask: WordId, when_true: WordId, when_false: WordId) -> WordId {
-        let dst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(mask.0),
-            b: WordLin::word(when_true.0).xor_with(&WordLin::word(when_false.0)),
-            c: WordLin::word(dst).xor_with(&WordLin::word(when_false.0)),
-        });
-        self.body.push(BodyOp::Mux { dst, mask: mask.0, t: when_true.0, f: when_false.0 });
-        WordId(dst)
-    }
-
-    /// Exact 64x64->128 unsigned integer multiplication verified by [`IntMulCo`] / [`IntMulZkCo`].
-    pub fn mul64(&mut self, a: WordId, b: WordId) -> (WordId, WordId) {
-        let lo = self.alloc_oracle();
-        let hi = self.alloc_oracle();
-        self.muls.push(WordMulBinding { a_word: a.0, b_word: b.0, lo_word: lo, hi_word: hi });
-        self.body.push(BodyOp::Mul64 { lo, hi, a: a.0, b: b.0 });
-        (WordId(lo), WordId(hi))
-    }
-
-    /// Transition to [`SemOutcome::Trap`] if the activation is still `Ok` and `(cond_bit & 1) == 1`.
-    pub fn trap_if(&mut self, cond_bit: WordId) {
-        let prev_ok_bit = self.cur_ok_bit;
-        let prev_status = self.cur_status;
-        let trap_en = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(prev_ok_bit),
-            b: WordLin::word(cond_bit.0),
-            c: WordLin::word(trap_en),
-        });
-        let trap_mask = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::zero(),
-            &WordLin::word(trap_en).xor_with(&WordLin::from_const(!0u64)),
-            trap_mask,
-            true,
-        ));
-        let next_status = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(trap_mask),
-            b: WordLin::from_const(SemOutcome::Trap as u64).xor_with(&WordLin::word(prev_status)),
-            c: WordLin::word(next_status).xor_with(&WordLin::word(prev_status)),
-        });
-        let next_ok_bit = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(prev_ok_bit),
-            b: WordLin::word(trap_en).xor_with(&WordLin::from_const(1)),
-            c: WordLin::word(next_ok_bit),
-        });
-        let next_ok_mask = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::zero(),
-            &WordLin::word(next_ok_bit).xor_with(&WordLin::from_const(!0u64)),
-            next_ok_mask,
-            true,
-        ));
-        self.body.push(BodyOp::TrapIf {
-            cond_bit: cond_bit.0,
-            prev_ok_bit,
-            prev_status,
-            trap_en,
-            trap_mask,
-            next_status,
-            next_ok_bit,
-            next_ok_mask,
-        });
-        self.cur_status = next_status;
-        self.cur_ok_bit = next_ok_bit;
-        self.cur_ok_mask = next_ok_mask;
-    }
-
-    fn emit_op_enable(&mut self, cond_bit: WordId) -> (usize, usize) {
-        let op_en = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(self.cur_ok_bit),
-            b: WordLin::word(cond_bit.0),
-            c: WordLin::word(op_en),
-        });
-        let op_en_mask = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::zero(),
-            &WordLin::word(op_en).xor_with(&WordLin::from_const(!0u64)),
-            op_en_mask,
-            true,
-        ));
-        (op_en, op_en_mask)
-    }
-
-    /// Allocate a write-once `(fst, snd)` cons cell in the ADT arena (`SelfShoutCo` / `SelfShoutZkCo`)
-    /// when `cur_ok && (cond_bit & 1) == 1`. Returns the cell pointer `ptr` (`arena[2*ptr] == fst`,
-    /// `arena[2*ptr + 1] == snd`).
-    pub fn cons_alloc(&mut self, cond_bit: WordId, fst: WordId, snd: WordId) -> WordId {
-        let ok_bit = self.cur_ok_bit;
-        let (op_en, op_en_mask) = self.emit_op_enable(cond_bit);
-        let ptr = self.alloc_oracle();
-        // Prevent high-bit pointer aliasing (`ptr < 2^31` when enabled).
-        self.entries.push(BitAndEntry {
-            a: WordLin::shifted(ptr, ShiftOp::Srl(31)),
-            b: WordLin::word(op_en_mask),
-            c: WordLin::zero(),
-        });
-        let addr_fst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(addr_fst).xor_with(&WordLin::shifted(ptr, ShiftOp::Sll(1))),
-        });
-        let addr_snd = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(addr_snd)
-                .xor_with(&WordLin::word(addr_fst))
-                .xor_with(&WordLin::from_const(1)),
-        });
-        self.arena_reads.push(ArenaQueryPort { en_word: op_en, addr_word: addr_fst, val_word: fst.0 });
-        self.arena_reads.push(ArenaQueryPort { en_word: op_en, addr_word: addr_snd, val_word: snd.0 });
-        self.body.push(BodyOp::ConsAlloc {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            op_en_mask,
-            fst: fst.0,
-            snd: snd.0,
-            ptr,
-            addr_fst,
-            addr_snd,
-        });
-        WordId(ptr)
-    }
-
-    /// Read a write-once `(fst, snd)` cons cell from the ADT arena (`SelfShoutCo` / `SelfShoutZkCo`).
-    pub fn cons_read(&mut self, cond_bit: WordId, ptr: WordId) -> (WordId, WordId) {
-        let ok_bit = self.cur_ok_bit;
-        let (op_en, op_en_mask) = self.emit_op_enable(cond_bit);
-        self.entries.push(BitAndEntry {
-            a: WordLin::shifted(ptr.0, ShiftOp::Srl(31)),
-            b: WordLin::word(op_en_mask),
-            c: WordLin::zero(),
-        });
-        let addr_fst = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(addr_fst).xor_with(&WordLin::shifted(ptr.0, ShiftOp::Sll(1))),
-        });
-        let addr_snd = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(addr_snd)
-                .xor_with(&WordLin::word(addr_fst))
-                .xor_with(&WordLin::from_const(1)),
-        });
-        let fst = self.alloc_oracle();
-        let snd = self.alloc_oracle();
-        self.arena_reads.push(ArenaQueryPort { en_word: op_en, addr_word: addr_fst, val_word: fst });
-        self.arena_reads.push(ArenaQueryPort { en_word: op_en, addr_word: addr_snd, val_word: snd });
-        self.body.push(BodyOp::ConsRead {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            op_en_mask,
-            ptr: ptr.0,
-            addr_fst,
-            addr_snd,
-            fst,
-            snd,
-        });
-        (WordId(fst), WordId(snd))
-    }
-
-    /// Allocate a 256-bit hash record `[h0, h1, h2, h3]` as 2 adjacent cons cells (`arena[2*ptr..2*ptr+4]`).
-    pub fn hash_alloc(&mut self, cond_bit: WordId, vals: [WordId; 4]) -> WordId {
-        let ok_bit = self.cur_ok_bit;
-        let (op_en, op_en_mask) = self.emit_op_enable(cond_bit);
-        let ptr = self.alloc_oracle();
-        self.entries.push(BitAndEntry {
-            a: WordLin::shifted(ptr, ShiftOp::Srl(30)),
-            b: WordLin::word(op_en_mask),
-            c: WordLin::zero(),
-        });
-        let a0 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a0).xor_with(&WordLin::shifted(ptr, ShiftOp::Sll(1))),
-        });
-        let a1 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a1).xor_with(&WordLin::word(a0)).xor_with(&WordLin::from_const(1)),
-        });
-        let a2 = self.alloc_word();
-        self.entries.push(add64_entry(&WordLin::word(a0), &WordLin::from_const(2), a2, false));
-        let a3 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a3).xor_with(&WordLin::word(a2)).xor_with(&WordLin::from_const(1)),
-        });
-        let addrs = [a0, a1, a2, a3];
-        for i in 0..4 {
-            self.arena_reads.push(ArenaQueryPort {
-                en_word: op_en,
-                addr_word: addrs[i],
-                val_word: vals[i].0,
-            });
-        }
-        self.body.push(BodyOp::HashAlloc {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            op_en_mask,
-            vals: [vals[0].0, vals[1].0, vals[2].0, vals[3].0],
-            ptr,
-            addrs,
-        });
-        WordId(ptr)
-    }
-
-    /// Read a 256-bit hash record `[h0, h1, h2, h3]` from `arena[2*ptr..2*ptr+4]`.
-    pub fn hash_read(&mut self, cond_bit: WordId, ptr: WordId) -> [WordId; 4] {
-        let ok_bit = self.cur_ok_bit;
-        let (op_en, op_en_mask) = self.emit_op_enable(cond_bit);
-        self.entries.push(BitAndEntry {
-            a: WordLin::shifted(ptr.0, ShiftOp::Srl(30)),
-            b: WordLin::word(op_en_mask),
-            c: WordLin::zero(),
-        });
-        let a0 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a0).xor_with(&WordLin::shifted(ptr.0, ShiftOp::Sll(1))),
-        });
-        let a1 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a1).xor_with(&WordLin::word(a0)).xor_with(&WordLin::from_const(1)),
-        });
-        let a2 = self.alloc_word();
-        self.entries.push(add64_entry(&WordLin::word(a0), &WordLin::from_const(2), a2, false));
-        let a3 = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(a3).xor_with(&WordLin::word(a2)).xor_with(&WordLin::from_const(1)),
-        });
-        let addrs = [a0, a1, a2, a3];
-        let vals = [self.alloc_oracle(), self.alloc_oracle(), self.alloc_oracle(), self.alloc_oracle()];
-        for i in 0..4 {
-            self.arena_reads.push(ArenaQueryPort {
-                en_word: op_en,
-                addr_word: addrs[i],
-                val_word: vals[i],
-            });
-        }
-        self.body.push(BodyOp::HashRead {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            op_en_mask,
-            ptr: ptr.0,
-            addrs,
-            vals,
-        });
-        [WordId(vals[0]), WordId(vals[1]), WordId(vals[2]), WordId(vals[3])]
-    }
-
-    /// Raw single 64-bit word read from the write-once arena at `addr`.
-    pub fn arena_read_word(&mut self, cond_bit: WordId, addr: WordId) -> WordId {
-        let ok_bit = self.cur_ok_bit;
-        let op_en = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(ok_bit),
-            b: WordLin::word(cond_bit.0),
-            c: WordLin::word(op_en),
-        });
-        let val = self.alloc_oracle();
-        self.arena_reads.push(ArenaQueryPort { en_word: op_en, addr_word: addr.0, val_word: val });
-        self.body.push(BodyOp::ArenaReadWord {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            addr: addr.0,
-            val,
-        });
-        WordId(val)
-    }
-
-    /// Invoke a 1-block 64-byte sponge hash (`KeccakSponge1BlockCo` / ZK Keccak `WordSystem`) on
-    /// `inputs[0..8]` when `cur_ok && (cond_bit & 1) == 1`, returning `[out0..out3]`.
-    pub fn hash_64(&mut self, cond_bit: WordId, inputs: [WordId; 8]) -> [WordId; 4] {
-        let ok_bit = self.cur_ok_bit;
-        let op_en = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(ok_bit),
-            b: WordLin::word(cond_bit.0),
-            c: WordLin::word(op_en),
-        });
-        let outputs = [self.alloc_oracle(), self.alloc_oracle(), self.alloc_oracle(), self.alloc_oracle()];
-        let in_raw = core::array::from_fn(|i| inputs[i].0);
-        self.hash_ops.push(HashOpPort { en_word: op_en, in_words: in_raw, out_words: outputs });
-        self.body.push(BodyOp::Hash64 {
-            cond_bit: cond_bit.0,
-            ok_bit,
-            op_en,
-            inputs: in_raw,
-            outputs,
-        });
-        [WordId(outputs[0]), WordId(outputs[1]), WordId(outputs[2]), WordId(outputs[3])]
-    }
-
-    /// Emit a conditional dynamic subcall `Call(callee_id, arg0, arg1)` over `ChannelCo` / `ChannelZkCo`.
-    ///
-    /// Automatically enforces:
-    /// * `call_en = cur_ok_bit & cond_bit` (disabled on `OutOfFuel` / `Trap` / inactive lanes);
-    /// * `c_fuel_out <= cur_fuel` when `call_en == 1` (enforcing strict well-founded fuel descent);
-    /// * fuel threading and `OutOfFuel` / `Trap` short-circuit propagation to subsequent ops.
-    ///
-    /// Returns `(child_ret0, child_status)`.
-    pub fn call(
-        &mut self,
-        cond_bit: WordId,
-        callee_id: WordId,
-        arg0: WordId,
-        arg1: WordId,
-    ) -> (WordId, WordId) {
-        let prev_ok_bit = self.cur_ok_bit;
-        let prev_fuel = self.cur_fuel;
-        let prev_status = self.cur_status;
-        let (call_en, call_en_mask) = self.emit_op_enable(cond_bit);
-
-        let child_call_id = self.alloc_oracle();
-        let ret0 = self.alloc_oracle();
-        let fuel_out = self.alloc_oracle();
-        let status = self.alloc_oracle();
-
-        // Enforce `fuel_out <= prev_fuel` whenever `call_en == 1` (strict fuel descent!).
-        let f_diff = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(prev_fuel),
-            &WordLin::word(fuel_out).xor_with(&WordLin::from_const(!0u64)),
-            f_diff,
-            true,
-        ));
-        let f_borrow = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(
-            &WordLin::word(prev_fuel),
-            &WordLin::word(fuel_out),
-            f_diff,
-            f_borrow,
-            false,
-        ));
-        // Assert `f_borrow & call_en == 0`.
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(f_borrow),
-            b: WordLin::word(call_en),
-            c: WordLin::zero(),
-        });
-
-        // `next_fuel = mux(call_en_mask, fuel_out, prev_fuel)`.
-        let next_fuel = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(call_en_mask),
-            b: WordLin::word(fuel_out).xor_with(&WordLin::word(prev_fuel)),
-            c: WordLin::word(next_fuel).xor_with(&WordLin::word(prev_fuel)),
-        });
-
-        // `child_ok_mask = (status == 0 ? !0 : 0)`.
-        let st_m1 = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(status),
-            &WordLin::from_const(!1u64),
-            st_m1,
-            true,
-        ));
-        let child_ok_mask = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(
-            &WordLin::word(status),
-            &WordLin::from_const(1),
-            st_m1,
-            child_ok_mask,
-            true,
-        ));
-        // `child_fail_mask = call_en_mask & (!child_ok_mask)`.
-        let child_fail_mask = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(call_en_mask),
-            b: WordLin::word(child_ok_mask).xor_with(&WordLin::from_const(!0u64)),
-            c: WordLin::word(child_fail_mask),
-        });
-        // `next_status = mux(child_fail_mask, status, prev_status)`.
-        let next_status = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(child_fail_mask),
-            b: WordLin::word(status).xor_with(&WordLin::word(prev_status)),
-            c: WordLin::word(next_status).xor_with(&WordLin::word(prev_status)),
-        });
-        // `next_ok_mask = cur_ok_mask & (!child_fail_mask)`, `next_ok_bit = next_ok_mask & 1`.
-        let next_ok_mask = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(self.cur_ok_mask),
-            b: WordLin::word(child_fail_mask).xor_with(&WordLin::from_const(!0u64)),
-            c: WordLin::word(next_ok_mask),
-        });
-        let next_ok_bit = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(next_ok_mask),
-            b: WordLin::from_const(1),
-            c: WordLin::word(next_ok_bit),
-        });
-
-        self.subcalls.push(SubcallPort {
-            en_word: call_en,
-            callee_word: callee_id.0,
-            call_id_word: child_call_id,
-            arg0_word: arg0.0,
-            arg1_word: arg1.0,
-            fuel_in_word: prev_fuel,
-            ret0_word: ret0,
-            fuel_out_word: fuel_out,
-            status_word: status,
-        });
-        self.body.push(BodyOp::Subcall {
-            cond_bit: cond_bit.0,
-            prev_ok_bit,
-            prev_fuel,
-            prev_status,
-            call_en,
-            call_en_mask,
-            callee: callee_id.0,
-            child_call_id,
-            arg0: arg0.0,
-            arg1: arg1.0,
-            ret0,
-            fuel_out,
-            status,
-            next_fuel,
-            next_status,
-            next_ok_bit,
-            next_ok_mask,
-        });
-
-        self.cur_fuel = next_fuel;
-        self.cur_status = next_status;
-        self.cur_ok_bit = next_ok_bit;
-        self.cur_ok_mask = next_ok_mask;
-        (WordId(ret0), WordId(status))
-    }
-
-    /// Finalize the region returning `ret0` (zeroed automatically on `OutOfFuel` / `Trap`),
-    /// compiling both the flat CSR [`WordSystem`] and its 1-pass SIMD witness schedule.
-    pub fn finish(mut self, raw_ret0: WordId) -> Result<SemRegion, SemVmError> {
-        let epilogue_cur_fuel = self.cur_fuel;
-        let epilogue_cur_status = self.cur_status;
-        let epilogue_oof_mask = self.w_oof_self_mask;
-
-        // `final_status = cur_status`.
-        let status_word = self.cur_status;
-        // `final_fuel_out = mux(oof_self_mask, fuel_in, cur_fuel)`.
-        let fuel_out_word = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(epilogue_oof_mask),
-            b: WordLin::word(self.w_fuel_in).xor_with(&WordLin::word(epilogue_cur_fuel)),
-            c: WordLin::word(fuel_out_word).xor_with(&WordLin::word(epilogue_cur_fuel)),
-        });
-        // `final_ok_mask = (final_status == 0 ? !0 : 0)`.
-        let st_m1 = self.alloc_word();
-        self.entries.push(add64_entry(
-            &WordLin::word(status_word),
-            &WordLin::from_const(!1u64),
-            st_m1,
-            true,
-        ));
-        let final_ok_mask = self.alloc_word();
-        self.entries.push(sub64_borrow_entry(
-            &WordLin::word(status_word),
-            &WordLin::from_const(1),
-            st_m1,
-            final_ok_mask,
-            true,
-        ));
-        // `ret0_word = raw_ret0 & final_ok_mask`.
-        let ret0_word = self.alloc_word();
-        self.entries.push(BitAndEntry {
-            a: WordLin::word(raw_ret0.0),
-            b: WordLin::word(final_ok_mask),
-            c: WordLin::word(ret0_word),
-        });
-
-        let system = WordSystem::from_entries(self.next_word, self.entries);
-        let mut jit_inputs = vec![self.w_en, self.w_call_id, self.w_arg0, self.w_arg1, self.w_fuel_in];
-        jit_inputs.extend_from_slice(&self.oracle_words);
-        let jit = CompiledWordWitness::compile(&system, &jit_inputs)
-            .map_err(|e| SemVmError::InvalidProgram(format!("region '{}' SIMD JIT compile failed: {e:?}", self.name)))?;
-
-        // Build an exact `en = 0` padding template (`mul64` outputs computed honestly for zero inputs!).
-        let pad_jit_inputs = compute_padding_lane_inputs(
-            &system,
-            &jit,
-            &jit_inputs,
-            &self.body,
-            self.region_id,
-            self.cost,
-            self.w_en,
-            self.w_region_id,
-            self.w_call_id,
-            self.w_arg0,
-            self.w_arg1,
-            self.w_fuel_in,
-        )?;
-
-        Ok(SemRegion {
-            region_id: self.region_id,
-            name: self.name,
-            cost: self.cost,
-            system,
-            jit,
-            en_word: self.w_en,
-            region_id_word: self.w_region_id,
-            call_id_word: self.w_call_id,
-            arg0_word: self.w_arg0,
-            arg1_word: self.w_arg1,
-            fuel_in_word: self.w_fuel_in,
-            ret0_word,
-            fuel_out_word,
-            status_word,
-            subcalls: self.subcalls,
-            arena_reads: self.arena_reads,
-            hash_ops: self.hash_ops,
-            muls: self.muls,
-            jit_inputs,
-            body: self.body,
-            pad_jit_inputs,
-            epilogue_raw_ret0: raw_ret0.0,
-            epilogue_cur_fuel,
-            epilogue_cur_status,
-            epilogue_oof_mask,
-        })
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn compute_padding_lane_inputs(
     system: &WordSystem,
@@ -1662,164 +652,68 @@ struct EntrySystem {
     arena_reads: Vec<ArenaQueryPort>,
 }
 
-fn build_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
-    let mut next = 0usize;
-    let mut alloc = || {
-        let id = next;
-        next += 1;
-        id
+/// Load the pinned Lean-authored top-level `"entry"` settlement boundary [`WordSystem`]
+/// (`PanZk.Zkvm.SemVmRegionsEmit.entryCircuit`) for `(root_mode, oblivious)`.
+fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
+    static RETWORD_PLAIN: OnceLock<WordSystem> = OnceLock::new();
+    static RETWORD_OBL: OnceLock<WordSystem> = OnceLock::new();
+    static ARENAHASH_PLAIN: OnceLock<WordSystem> = OnceLock::new();
+    static ARENAHASH_OBL: OnceLock<WordSystem> = OnceLock::new();
+    let sys = match (root_mode, oblivious) {
+        (StateRootMode::RetWord, false) => RETWORD_PLAIN.get_or_init(|| {
+            load_pinned_lean_wprg(
+                ENTRY_RETWORD_PLAIN_WPROG,
+                ENTRY_RETWORD_PLAIN_SHA256,
+                "entry_retword_plain",
+            )
+        }),
+        (StateRootMode::RetWord, true) => RETWORD_OBL.get_or_init(|| {
+            load_pinned_lean_wprg(
+                ENTRY_RETWORD_OBLIVIOUS_WPROG,
+                ENTRY_RETWORD_OBLIVIOUS_SHA256,
+                "entry_retword_oblivious",
+            )
+        }),
+        (StateRootMode::ArenaHashPtr, false) => ARENAHASH_PLAIN.get_or_init(|| {
+            load_pinned_lean_wprg(
+                ENTRY_ARENAHASH_PLAIN_WPROG,
+                ENTRY_ARENAHASH_PLAIN_SHA256,
+                "entry_arenahash_plain",
+            )
+        }),
+        (StateRootMode::ArenaHashPtr, true) => ARENAHASH_OBL.get_or_init(|| {
+            load_pinned_lean_wprg(
+                ENTRY_ARENAHASH_OBLIVIOUS_WPROG,
+                ENTRY_ARENAHASH_OBLIVIOUS_SHA256,
+                "entry_arenahash_oblivious",
+            )
+        }),
+    }
+    .clone();
+
+    let w_en = 0usize;
+    let w_region = 1usize;
+    let w_call_id = 2usize;
+    let w_arg0 = 3usize;
+    let w_arg1 = 4usize;
+    let w_fuel_in = 5usize;
+    let w_ret0 = 6usize;
+    let w_fuel_out = 7usize;
+    let w_status = 8usize;
+    let w_pre_root = [9, 10, 11, 12];
+    let w_post_root = [13, 14, 15, 16];
+    let w_settled_root = [17, 18, 19, 20];
+    let w_fuel_envelope = if oblivious { Some(21) } else { None };
+    let base_next = if oblivious { 22 } else { 21 };
+    let is_ok_bit = base_next + 2;
+    let arena_reads = match root_mode {
+        StateRootMode::RetWord => Vec::new(),
+        StateRootMode::ArenaHashPtr => [base_next + 5, base_next + 6, base_next + 7, base_next + 8]
+            .into_iter()
+            .zip(w_post_root)
+            .map(|(addr_word, val_word)| ArenaQueryPort { en_word: is_ok_bit, addr_word, val_word })
+            .collect(),
     };
-    let mut entries = Vec::new();
-
-    let w_en = alloc();
-    let w_region = alloc();
-    let w_call_id = alloc();
-    let w_arg0 = alloc();
-    let w_arg1 = alloc();
-    let w_fuel_in = alloc();
-    let w_ret0 = alloc();
-    let w_fuel_out = alloc();
-    let w_status = alloc();
-    let w_pre_root = [alloc(), alloc(), alloc(), alloc()];
-    let w_post_root = [alloc(), alloc(), alloc(), alloc()];
-    let w_settled_root = [alloc(), alloc(), alloc(), alloc()];
-    let w_fuel_envelope = if oblivious { Some(alloc()) } else { None };
-
-    // `is_ok_mask = (status == 0 ? !0 : 0)`.
-    let st_m1 = alloc();
-    entries.push(add64_entry(&WordLin::word(w_status), &WordLin::from_const(!1u64), st_m1, true));
-    let is_ok_mask = alloc();
-    entries.push(sub64_borrow_entry(&WordLin::word(w_status), &WordLin::from_const(1), st_m1, is_ok_mask, true));
-    let is_ok_bit = alloc();
-    entries.push(BitAndEntry {
-        a: WordLin::word(is_ok_mask),
-        b: WordLin::from_const(1),
-        c: WordLin::word(is_ok_bit),
-    });
-
-    // Enforce `status < 3` (valid `SemOutcome ∈ {0, 1, 2}`).
-    let st_m3 = alloc();
-    entries.push(add64_entry(&WordLin::word(w_status), &WordLin::from_const(!3u64), st_m3, true));
-    let lt3_bit = alloc();
-    entries.push(sub64_borrow_entry(&WordLin::word(w_status), &WordLin::from_const(3), st_m3, lt3_bit, false));
-    entries.push(BitAndEntry {
-        a: WordLin::zero(),
-        b: WordLin::zero(),
-        c: WordLin::word(lt3_bit).xor_with(&WordLin::from_const(1)),
-    });
-
-    // Bind `post_root` according to `root_mode`.
-    let mut arena_reads = Vec::new();
-    match root_mode {
-        StateRootMode::RetWord => {
-            entries.push(BitAndEntry {
-                a: WordLin::zero(),
-                b: WordLin::zero(),
-                c: WordLin::word(w_post_root[0]).xor_with(&WordLin::word(w_ret0)),
-            });
-            for j in 1..4 {
-                entries.push(BitAndEntry {
-                    a: WordLin::zero(),
-                    b: WordLin::zero(),
-                    c: WordLin::word(w_post_root[j]),
-                });
-            }
-        }
-        StateRootMode::ArenaHashPtr => {
-            // Prevent aliasing on `ret0` when `is_ok`.
-            entries.push(BitAndEntry {
-                a: WordLin::shifted(w_ret0, ShiftOp::Srl(30)),
-                b: WordLin::word(is_ok_mask),
-                c: WordLin::zero(),
-            });
-            let a0 = alloc();
-            entries.push(BitAndEntry {
-                a: WordLin::zero(),
-                b: WordLin::zero(),
-                c: WordLin::word(a0).xor_with(&WordLin::shifted(w_ret0, ShiftOp::Sll(1))),
-            });
-            let a1 = alloc();
-            entries.push(BitAndEntry {
-                a: WordLin::zero(),
-                b: WordLin::zero(),
-                c: WordLin::word(a1).xor_with(&WordLin::word(a0)).xor_with(&WordLin::from_const(1)),
-            });
-            let a2 = alloc();
-            entries.push(add64_entry(&WordLin::word(a0), &WordLin::from_const(2), a2, false));
-            let a3 = alloc();
-            entries.push(BitAndEntry {
-                a: WordLin::zero(),
-                b: WordLin::zero(),
-                c: WordLin::word(a3).xor_with(&WordLin::word(a2)).xor_with(&WordLin::from_const(1)),
-            });
-            for (addr_w, post_w) in [a0, a1, a2, a3].into_iter().zip(w_post_root) {
-                arena_reads.push(ArenaQueryPort {
-                    en_word: is_ok_bit,
-                    addr_word: addr_w,
-                    val_word: post_w,
-                });
-            }
-        }
-    }
-
-    // Atomic state revert: `settled_root[j] = mux(is_ok_mask, post_root[j], pre_root[j])`.
-    for j in 0..4 {
-        entries.push(BitAndEntry {
-            a: WordLin::word(is_ok_mask),
-            b: WordLin::word(w_post_root[j]).xor_with(&WordLin::word(w_pre_root[j])),
-            c: WordLin::word(w_settled_root[j]).xor_with(&WordLin::word(w_pre_root[j])),
-        });
-    }
-
-    // In oblivious ZK mode, `w_fuel_out` remains private in the witness (still bound to the root
-    // execution via `EXEC_CHAN`), and we prove in ZK that
-    //   `0 <= w_fuel_out <= w_fuel_in`  and  `actual_fuel_spent = w_fuel_in - w_fuel_out <= w_fuel_envelope`
-    // over exact unsigned 64-bit arithmetic (zero wraparound).
-    if let Some(w_env) = w_fuel_envelope {
-        let w_fuel_spent = alloc();
-        entries.push(add64_entry(
-            &WordLin::word(w_fuel_in),
-            &WordLin::word(w_fuel_out).xor_with(&WordLin::from_const(!0u64)),
-            w_fuel_spent,
-            true,
-        ));
-        let w_borrow_in = alloc();
-        entries.push(sub64_borrow_entry(
-            &WordLin::word(w_fuel_in),
-            &WordLin::word(w_fuel_out),
-            w_fuel_spent,
-            w_borrow_in,
-            false,
-        ));
-        entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(w_borrow_in),
-        });
-
-        let w_slack = alloc();
-        entries.push(add64_entry(
-            &WordLin::word(w_env),
-            &WordLin::word(w_fuel_spent).xor_with(&WordLin::from_const(!0u64)),
-            w_slack,
-            true,
-        ));
-        let w_borrow_env = alloc();
-        entries.push(sub64_borrow_entry(
-            &WordLin::word(w_env),
-            &WordLin::word(w_fuel_spent),
-            w_slack,
-            w_borrow_env,
-            false,
-        ));
-        entries.push(BitAndEntry {
-            a: WordLin::zero(),
-            b: WordLin::zero(),
-            c: WordLin::word(w_borrow_env),
-        });
-    }
-
-    let sys = WordSystem::from_entries(next, entries);
     EntrySystem {
         sys,
         w_en,
@@ -2309,6 +1203,426 @@ impl SemVmProgram {
         Ok(Self { name: name.into(), regions, hash_kind, root_mode })
     }
 
+    /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
+    /// loaded region book whose regions invoke `hash_64` over the hash coprocessor channel.
+    pub fn with_hash_kind(mut self, hash_kind: HashSpongeKind) -> Self {
+        self.hash_kind = hash_kind;
+        self
+    }
+
+    /// Decode a canonical Lean-emitted `SVB1` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
+    /// loading every region's constraint system strictly through [`WordCircuitBundle::from_lean_wprg_bytes`].
+    pub fn from_lean_book_bytes(bytes: &[u8]) -> Result<Self, SemVmError> {
+        struct Rd<'a> {
+            b: &'a [u8],
+            pos: usize,
+        }
+        impl<'a> Rd<'a> {
+            fn take(&mut self, n: usize) -> Result<&'a [u8], SemVmError> {
+                let end = self.pos.checked_add(n).ok_or(SemVmError::Codec)?;
+                if end > self.b.len() {
+                    return Err(SemVmError::Codec);
+                }
+                let slice = &self.b[self.pos..end];
+                self.pos = end;
+                Ok(slice)
+            }
+            fn u8(&mut self) -> Result<u8, SemVmError> {
+                Ok(self.take(1)?[0])
+            }
+            fn u32(&mut self) -> Result<usize, SemVmError> {
+                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+            }
+            fn u64(&mut self) -> Result<u64, SemVmError> {
+                Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+            }
+            fn word(&mut self, wc: usize) -> Result<usize, SemVmError> {
+                let w = self.u32()?;
+                if w >= wc {
+                    return Err(SemVmError::Codec);
+                }
+                Ok(w)
+            }
+            fn bytes(&mut self) -> Result<&'a [u8], SemVmError> {
+                let len = self.u32()?;
+                self.take(len)
+            }
+            fn string(&mut self) -> Result<String, SemVmError> {
+                let raw = self.bytes()?;
+                String::from_utf8(raw.to_vec()).map_err(|_| SemVmError::Codec)
+            }
+        }
+
+        let mut rd = Rd { b: bytes, pos: 0 };
+        if rd.take(4)? != SEM_BOOK_MAGIC {
+            return Err(SemVmError::Codec);
+        }
+        if rd.u32()? != 1 {
+            return Err(SemVmError::Codec);
+        }
+        let book_name = rd.string()?;
+        let hash_kind = match rd.u8()? {
+            0 => HashSpongeKind::Keccak256,
+            1 => HashSpongeKind::TurboShake12,
+            _ => return Err(SemVmError::Codec),
+        };
+        let root_mode = match rd.u8()? {
+            0 => StateRootMode::RetWord,
+            1 => StateRootMode::ArenaHashPtr,
+            _ => return Err(SemVmError::Codec),
+        };
+        let num_regions = rd.u32()?;
+        let mut regions = Vec::with_capacity(num_regions);
+
+        let extract_bare_word = |lin: &dsig_slab::word_ops::WordLin| -> Result<usize, SemVmError> {
+            if lin.constant == 0 && lin.terms.len() == 1 && lin.terms[0].1 == ShiftOp::Id {
+                Ok(lin.terms[0].0)
+            } else {
+                Err(SemVmError::InvalidProgram("mul row operand must be a single unshifted word".into()))
+            }
+        };
+
+        for _ in 0..num_regions {
+            let region_id = rd.u64()?;
+            let name = rd.string()?;
+            let cost = rd.u64()?;
+            if cost == 0 {
+                return Err(SemVmError::InvalidProgram(format!("region '{name}' fuel cost must be >= 1")));
+            }
+            let wprg = rd.bytes()?;
+            let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg)
+                .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' invalid Lean WPRG: {e:?}")))?;
+            bundle
+                .validate()
+                .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' invalid WPRG bundle: {e:?}")))?;
+            let mut muls = Vec::with_capacity(bundle.mul_rows.len());
+            for row in &bundle.mul_rows {
+                muls.push(WordMulBinding {
+                    a_word: extract_bare_word(&row.lhs)?,
+                    b_word: extract_bare_word(&row.rhs)?,
+                    lo_word: extract_bare_word(&row.lo)?,
+                    hi_word: extract_bare_word(&row.hi)?,
+                });
+            }
+            let system = bundle.and_system;
+            let wc = system.word_count;
+            if wc < 12 {
+                return Err(SemVmError::Codec);
+            }
+
+            let en_word = rd.word(wc)?;
+            let region_id_word = rd.word(wc)?;
+            let call_id_word = rd.word(wc)?;
+            let arg0_word = rd.word(wc)?;
+            let arg1_word = rd.word(wc)?;
+            let fuel_in_word = rd.word(wc)?;
+            let ret0_word = rd.word(wc)?;
+            let fuel_out_word = rd.word(wc)?;
+            let status_word = rd.word(wc)?;
+            let epilogue_raw_ret0 = rd.word(wc)?;
+            let epilogue_cur_fuel = rd.word(wc)?;
+            let epilogue_cur_status = rd.word(wc)?;
+            let epilogue_oof_mask = rd.word(wc)?;
+
+            let n_oracles = rd.u32()?;
+            let mut oracle_words = Vec::with_capacity(n_oracles);
+            for _ in 0..n_oracles {
+                oracle_words.push(rd.word(wc)?);
+            }
+
+            let n_subcalls = rd.u32()?;
+            let mut subcalls = Vec::with_capacity(n_subcalls);
+            for _ in 0..n_subcalls {
+                subcalls.push(SubcallPort {
+                    en_word: rd.word(wc)?,
+                    callee_word: rd.word(wc)?,
+                    call_id_word: rd.word(wc)?,
+                    arg0_word: rd.word(wc)?,
+                    arg1_word: rd.word(wc)?,
+                    fuel_in_word: rd.word(wc)?,
+                    ret0_word: rd.word(wc)?,
+                    fuel_out_word: rd.word(wc)?,
+                    status_word: rd.word(wc)?,
+                });
+            }
+
+            let n_arena = rd.u32()?;
+            let mut arena_reads = Vec::with_capacity(n_arena);
+            for _ in 0..n_arena {
+                arena_reads.push(ArenaQueryPort {
+                    en_word: rd.word(wc)?,
+                    addr_word: rd.word(wc)?,
+                    val_word: rd.word(wc)?,
+                });
+            }
+
+            let n_hash = rd.u32()?;
+            let mut hash_ops = Vec::with_capacity(n_hash);
+            for _ in 0..n_hash {
+                let ho_en = rd.word(wc)?;
+                let mut in_words = [0usize; 8];
+                for slot in &mut in_words {
+                    *slot = rd.word(wc)?;
+                }
+                let mut out_words = [0usize; 4];
+                for slot in &mut out_words {
+                    *slot = rd.word(wc)?;
+                }
+                hash_ops.push(HashOpPort { en_word: ho_en, in_words, out_words });
+            }
+
+            let n_body = rd.u32()?;
+            let mut body = Vec::with_capacity(n_body);
+            for _ in 0..n_body {
+                let op = match rd.u8()? {
+                    0 => BodyOp::Const { dst: rd.word(wc)?, val: rd.u64()? },
+                    1 => BodyOp::Xor { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    2 => BodyOp::And { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    3 => BodyOp::Or { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    4 => BodyOp::Not { dst: rd.word(wc)?, a: rd.word(wc)? },
+                    5 => {
+                        let dst = rd.word(wc)?;
+                        let a = rd.word(wc)?;
+                        let tag = rd.u8()?;
+                        let arg = rd.u8()?;
+                        let op = ShiftOp::decode_lean_tag(tag, arg).ok_or(SemVmError::Codec)?;
+                        BodyOp::Shift { dst, a, op }
+                    }
+                    6 => BodyOp::Add64 { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    7 => BodyOp::Add64Const { dst: rd.word(wc)?, a: rd.word(wc)?, k: rd.u64()? },
+                    8 => BodyOp::Sub64 { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    9 => BodyOp::Sub64Const { dst: rd.word(wc)?, a: rd.word(wc)?, k: rd.u64()? },
+                    10 => BodyOp::LtMask { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    11 => BodyOp::LtBit { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    12 => BodyOp::EqMask { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    13 => BodyOp::EqBit { dst: rd.word(wc)?, a: rd.word(wc)?, b: rd.word(wc)? },
+                    14 => BodyOp::Bit0ToMask { dst: rd.word(wc)?, bit: rd.word(wc)? },
+                    15 => BodyOp::Mux {
+                        dst: rd.word(wc)?,
+                        mask: rd.word(wc)?,
+                        t: rd.word(wc)?,
+                        f: rd.word(wc)?,
+                    },
+                    16 => BodyOp::Mul64 {
+                        lo: rd.word(wc)?,
+                        hi: rd.word(wc)?,
+                        a: rd.word(wc)?,
+                        b: rd.word(wc)?,
+                    },
+                    17 => BodyOp::TrapIf {
+                        cond_bit: rd.word(wc)?,
+                        prev_ok_bit: rd.word(wc)?,
+                        prev_status: rd.word(wc)?,
+                        trap_en: rd.word(wc)?,
+                        trap_mask: rd.word(wc)?,
+                        next_status: rd.word(wc)?,
+                        next_ok_bit: rd.word(wc)?,
+                        next_ok_mask: rd.word(wc)?,
+                    },
+                    18 => BodyOp::ConsAlloc {
+                        cond_bit: rd.word(wc)?,
+                        ok_bit: rd.word(wc)?,
+                        op_en: rd.word(wc)?,
+                        op_en_mask: rd.word(wc)?,
+                        fst: rd.word(wc)?,
+                        snd: rd.word(wc)?,
+                        ptr: rd.word(wc)?,
+                        addr_fst: rd.word(wc)?,
+                        addr_snd: rd.word(wc)?,
+                    },
+                    19 => BodyOp::ConsRead {
+                        cond_bit: rd.word(wc)?,
+                        ok_bit: rd.word(wc)?,
+                        op_en: rd.word(wc)?,
+                        op_en_mask: rd.word(wc)?,
+                        ptr: rd.word(wc)?,
+                        addr_fst: rd.word(wc)?,
+                        addr_snd: rd.word(wc)?,
+                        fst: rd.word(wc)?,
+                        snd: rd.word(wc)?,
+                    },
+                    20 => BodyOp::HashAlloc {
+                        cond_bit: rd.word(wc)?,
+                        ok_bit: rd.word(wc)?,
+                        op_en: rd.word(wc)?,
+                        op_en_mask: rd.word(wc)?,
+                        vals: [rd.word(wc)?, rd.word(wc)?, rd.word(wc)?, rd.word(wc)?],
+                        ptr: rd.word(wc)?,
+                        addrs: [rd.word(wc)?, rd.word(wc)?, rd.word(wc)?, rd.word(wc)?],
+                    },
+                    21 => BodyOp::HashRead {
+                        cond_bit: rd.word(wc)?,
+                        ok_bit: rd.word(wc)?,
+                        op_en: rd.word(wc)?,
+                        op_en_mask: rd.word(wc)?,
+                        ptr: rd.word(wc)?,
+                        addrs: [rd.word(wc)?, rd.word(wc)?, rd.word(wc)?, rd.word(wc)?],
+                        vals: [rd.word(wc)?, rd.word(wc)?, rd.word(wc)?, rd.word(wc)?],
+                    },
+                    22 => BodyOp::ArenaReadWord {
+                        cond_bit: rd.word(wc)?,
+                        ok_bit: rd.word(wc)?,
+                        op_en: rd.word(wc)?,
+                        addr: rd.word(wc)?,
+                        val: rd.word(wc)?,
+                    },
+                    23 => {
+                        let cond_bit = rd.word(wc)?;
+                        let ok_bit = rd.word(wc)?;
+                        let op_en = rd.word(wc)?;
+                        let mut inputs = [0usize; 8];
+                        for slot in &mut inputs {
+                            *slot = rd.word(wc)?;
+                        }
+                        let mut outputs = [0usize; 4];
+                        for slot in &mut outputs {
+                            *slot = rd.word(wc)?;
+                        }
+                        BodyOp::Hash64 { cond_bit, ok_bit, op_en, inputs, outputs }
+                    }
+                    24 => BodyOp::Subcall {
+                        cond_bit: rd.word(wc)?,
+                        prev_ok_bit: rd.word(wc)?,
+                        prev_fuel: rd.word(wc)?,
+                        prev_status: rd.word(wc)?,
+                        call_en: rd.word(wc)?,
+                        call_en_mask: rd.word(wc)?,
+                        callee: rd.word(wc)?,
+                        child_call_id: rd.word(wc)?,
+                        arg0: rd.word(wc)?,
+                        arg1: rd.word(wc)?,
+                        ret0: rd.word(wc)?,
+                        fuel_out: rd.word(wc)?,
+                        status: rd.word(wc)?,
+                        next_fuel: rd.word(wc)?,
+                        next_status: rd.word(wc)?,
+                        next_ok_bit: rd.word(wc)?,
+                        next_ok_mask: rd.word(wc)?,
+                    },
+                    _ => return Err(SemVmError::Codec),
+                };
+                body.push(op);
+            }
+
+            let mut jit_inputs = vec![en_word, call_id_word, arg0_word, arg1_word, fuel_in_word];
+            jit_inputs.extend_from_slice(&oracle_words);
+            let jit = CompiledWordWitness::compile(&system, &jit_inputs)
+                .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' SIMD JIT compile failed: {e:?}")))?;
+            let pad_jit_inputs = compute_padding_lane_inputs(
+                &system,
+                &jit,
+                &jit_inputs,
+                &body,
+                region_id,
+                cost,
+                en_word,
+                region_id_word,
+                call_id_word,
+                arg0_word,
+                arg1_word,
+                fuel_in_word,
+            )?;
+
+            regions.push(SemRegion {
+                region_id,
+                name,
+                cost,
+                system,
+                jit,
+                en_word,
+                region_id_word,
+                call_id_word,
+                arg0_word,
+                arg1_word,
+                fuel_in_word,
+                ret0_word,
+                fuel_out_word,
+                status_word,
+                subcalls,
+                arena_reads,
+                hash_ops,
+                muls,
+                jit_inputs,
+                body,
+                pad_jit_inputs,
+                epilogue_raw_ret0,
+                epilogue_cur_fuel,
+                epilogue_cur_status,
+                epilogue_oof_mask,
+            });
+        }
+
+        if rd.pos != bytes.len() {
+            return Err(SemVmError::Codec);
+        }
+        Self::new(book_name, regions, hash_kind, root_mode)
+    }
+
+    fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
+        if sha256_hex(bytes) != expected_sha256 {
+            return Err(SemVmError::InvalidProgram(format!(
+                "pinned Lean SVB1 book '{label}' SHA-256 mismatch"
+            )));
+        }
+        Self::from_lean_book_bytes(bytes)
+    }
+
+    /// Embedded Lean-emitted `nanobend_adt_tree` 3-region recursive ADT evaluator book.
+    pub fn embedded_recursive_tree() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(RECURSIVE_TREE_SEMBOOK, RECURSIVE_TREE_SEMBOOK_SHA256, "recursive_tree")
+    }
+
+    /// Embedded Lean-emitted `lazy_merkle_dag_while` Merkle-path walker book under `hash_kind`.
+    pub fn embedded_lazy_merkle_loop(hash_kind: HashSpongeKind) -> Result<Self, SemVmError> {
+        Ok(Self::from_pinned_sembook(
+            LAZY_MERKLE_LOOP_SEMBOOK,
+            LAZY_MERKLE_LOOP_SEMBOOK_SHA256,
+            "lazy_merkle_loop",
+        )?
+        .with_hash_kind(hash_kind))
+    }
+
+    /// Embedded Lean-emitted `dynamic_contract_book` 4-region dynamic-dispatch book (incl. `IntMul`).
+    pub fn embedded_dynamic_dispatch_book() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(
+            DYNAMIC_DISPATCH_SEMBOOK,
+            DYNAMIC_DISPATCH_SEMBOOK_SHA256,
+            "dynamic_dispatch",
+        )
+    }
+
+    /// Embedded Lean-emitted `guarded_trap` single-region atomic-revert trap book.
+    pub fn embedded_guarded_trap() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(GUARDED_TRAP_SEMBOOK, GUARDED_TRAP_SEMBOOK_SHA256, "guarded_trap")
+    }
+
+    /// Embedded Lean-emitted `skewed_multi_region_book` 6-region fan-out benchmark book.
+    pub fn embedded_skewed_multi_region() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(
+            SKEWED_MULTI_REGION_SEMBOOK,
+            SKEWED_MULTI_REGION_SEMBOOK_SHA256,
+            "skewed_multi_region",
+        )
+    }
+
+    /// Embedded Lean-emitted `oblivious_branch_and_loop` 4-region `CondSClk` oblivious book.
+    pub fn embedded_oblivious_branch_and_loop() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(
+            OBLIVIOUS_BRANCH_LOOP_SEMBOOK,
+            OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256,
+            "oblivious_branch_loop",
+        )
+    }
+
+    /// Embedded Lean-emitted `secret_trip_count_oblivious` 2-region fuel-quantization oblivious book.
+    pub fn embedded_secret_trip_count_oblivious() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(
+            SECRET_TRIP_COUNT_SEMBOOK,
+            SECRET_TRIP_COUNT_SEMBOOK_SHA256,
+            "secret_trip_count",
+        )
+    }
+
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
     /// optional pre-populated write-once `initial_arena` (e.g. persistent Merkle DAG nodes / ADT input).
     pub fn execute(
@@ -2416,7 +1730,7 @@ impl SemVmProgram {
         words[region.arg1_word] = arg1;
         words[region.fuel_in_word] = fuel_in;
 
-        // Preamble words (matches `RegionBuilder::new` word-for-word).
+        // Preamble words (matches `PanZk.Zkvm.SemVmRegionsEmit.SemReg.initState` word-for-word).
         let oof_self = fuel_in < region.cost;
         let oof_mask = if oof_self { !0u64 } else { 0u64 };
         let fuel_after_self = fuel_in.wrapping_sub(region.cost);
@@ -2426,7 +1740,7 @@ impl SemVmProgram {
 
         // Set preamble derived slots used by `BodyOp`s.
         words[region.epilogue_oof_mask] = oof_mask;
-        // Locate initial `cur_fuel`, `cur_ok_bit`, `cur_ok_mask`, `cur_status` (words 7..12 of RegionBuilder::new).
+        // Locate initial `cur_fuel`, `cur_ok_bit`, `cur_ok_mask`, `cur_status` (words 6..12 of `initState`).
         words[6] = !0u64; // en_mask
         words[7] = fuel_after_self;
         words[8] = oof_mask;
@@ -2841,7 +2155,7 @@ impl SemVmProgram {
     }
 
     fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let mut specs: Vec<(String, usize)> = vec![("entry".into(), WordAndCo::segment_vars(&entry.sys))];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
@@ -2851,12 +2165,12 @@ impl SemVmProgram {
         if let Some(a) = shape.arena {
             specs.push(("arena".into(), SelfShoutCo::arena_vars(a.log_k, 6)));
             specs.push(("arena_q".into(), SelfShoutCo::query_vars(a.log_k, a.log_n, 6, ShoutDigitBase::Base4)));
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             specs.push(("arena_p".into(), SimdWordAndCo::segment_vars(&ap_sys, a.log_n)));
         }
         if let Some(lh) = shape.hash_log_instances {
             specs.push(("keccak".into(), KeccakCo::vars(1usize << lh)));
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             specs.push(("hash_p".into(), SimdWordAndCo::segment_vars(&hp_sys, lh)));
         }
         if let Some(lm) = shape.intmul_log_n {
@@ -2888,12 +2202,12 @@ impl SemVmProgram {
     }
 
     fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
-        let entry = build_entry_system(self.root_mode, oblivious);
+        let entry = load_entry_system(self.root_mode, oblivious);
         let mut specs: Vec<(String, usize)> = vec![("entry".into(), entry.sys.segment_vars())];
         let mut tiled_regions: Vec<Option<WordSystem>> = Vec::with_capacity(self.regions.len());
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
-                let tiled = tile_word_system(&self.regions[k].system, lv);
+                let tiled = self.regions[k].system.tile_lanes(lv);
                 specs.push((format!("r{k}"), tiled.segment_vars()));
                 tiled_regions.push(Some(tiled));
             } else {
@@ -2903,16 +2217,16 @@ impl SemVmProgram {
         let arena_port_tiled = if let Some(a) = shape.arena {
             specs.push(("arena".into(), SelfShoutZkCo::arena_vars(a.log_k, 6)));
             specs.push(("arena_q".into(), SelfShoutZkCo::query_vars(a.log_k, a.log_n, 6, ShoutDigitBase::Base4)));
-            let ap_tiled = tile_word_system(&build_port_bridge_system(3), a.log_n);
+            let ap_tiled = port_bridge_system(3).tile_lanes(a.log_n);
             specs.push(("arena_p".into(), ap_tiled.segment_vars()));
             Some(ap_tiled)
         } else {
             None
         };
         let (keccak_zk, hash_port_tiled) = if let Some(lh) = shape.hash_log_instances {
-            let kz = build_keccak_zk_system(self.hash_kind, 1usize << lh);
+            let kz = load_keccak_zk_system(self.hash_kind, 1usize << lh);
             specs.push(("keccak".into(), kz.sys.segment_vars()));
-            let hp_tiled = tile_word_system(&build_port_bridge_system(13), lh);
+            let hp_tiled = port_bridge_system(13).tile_lanes(lh);
             specs.push(("hash_p".into(), hp_tiled.segment_vars()));
             (Some(kz), Some(hp_tiled))
         } else {
@@ -3116,7 +2430,7 @@ impl SemVmProgram {
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
             for i in 0..(1usize << a.log_n) {
@@ -3139,7 +2453,7 @@ impl SemVmProgram {
                 self.hash_kind.domain_byte(),
             )
             .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
             for i in 0..instances {
@@ -3286,7 +2600,7 @@ impl SemVmProgram {
     /// adversarial falsifier tests).
     pub fn assemble_plain_table(&self, exec: &SemExecution, akita: bool) -> Result<SemPlainTable, SemVmError> {
         let shape = self.compute_shape(exec, false, akita);
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(&shape)?;
         let mut words = vec![0u64; layout.words()];
 
@@ -3337,7 +2651,7 @@ impl SemVmProgram {
             padded_q.resize(n_q, (0, padded_arena[0]));
             shout.fill_queries(&layout, &padded_q, &mut words);
 
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
             let ap_lanes: Vec<[u64; 3]> = (0..n_q)
@@ -3378,7 +2692,7 @@ impl SemVmProgram {
                 hp_lanes.push(lane);
             }
             keccak.fill(&layout, &msgs, &mut words);
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
             hp_co.fill(&layout, &hp_lanes, &mut words);
@@ -3404,7 +2718,7 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmBinPcsProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let layout = assembled.layout;
         let shape = assembled.shape;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
@@ -3435,7 +2749,7 @@ impl SemVmProgram {
         let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
             let sp_sh = sp.run(&shout, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
@@ -3454,7 +2768,7 @@ impl SemVmProgram {
                 self.hash_kind.domain_byte(),
             )
             .map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
             let kp = sp.run(&keccak, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
@@ -3521,7 +2835,7 @@ impl SemVmProgram {
     ) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
         let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
@@ -3570,7 +2884,7 @@ impl SemVmProgram {
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
             sv.run(&shout, proof.inner.arena.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
@@ -3592,7 +2906,7 @@ impl SemVmProgram {
                 self.hash_kind.domain_byte(),
             )
             .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
             sv.run(&keccak, proof.inner.keccak.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
@@ -3644,7 +2958,7 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmAkitaProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let layout = assembled.layout;
         let shape = assembled.shape;
         let params = SlabAkitaParams::for_layout(&layout)
@@ -3677,7 +2991,7 @@ impl SemVmProgram {
         let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
             let sp_sh = sp.run(&shout, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
@@ -3696,7 +3010,7 @@ impl SemVmProgram {
                 self.hash_kind.domain_byte(),
             )
             .map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
             let kp = sp.run(&keccak, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
@@ -3761,7 +3075,7 @@ impl SemVmProgram {
     pub fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = build_entry_system(self.root_mode, false);
+        let entry = load_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
         let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
@@ -3812,7 +3126,7 @@ impl SemVmProgram {
         if let Some(a) = shape.arena {
             let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
                 .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = build_port_bridge_system(3);
+            let ap_sys = port_bridge_system(3);
             let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
                 .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
             sv.run(&shout, proof.inner.arena.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
@@ -3834,7 +3148,7 @@ impl SemVmProgram {
                 self.hash_kind.domain_byte(),
             )
             .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = build_port_bridge_system(13);
+            let hp_sys = port_bridge_system(13);
             let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
                 .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
             sv.run(&keccak, proof.inner.keccak.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
@@ -4790,7 +4104,7 @@ mod tests {
                 ],
                 [u64::MAX; 8],
             ];
-            let kz = build_keccak_zk_system(kind, msgs.len());
+            let kz = load_keccak_zk_system(kind, msgs.len());
             let wit = fill_keccak_zk_witness(kind, &msgs);
             assert!(kz.sys.eval_check(&wit), "{kind:?} WordSystem witness must satisfy all rows");
 
@@ -4804,5 +4118,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lean_semvm_artifacts_pin_check_decode_and_reject_tamper() {
+        // Verify all 8 infrastructure WPRG artifacts load & pass SHA-256 pins.
+        assert_eq!(port_bridge_system(3).word_count, 3);
+        assert_eq!(port_bridge_system(13).word_count, 13);
+        assert_eq!(load_keccak_zk_system(HashSpongeKind::Keccak256, 2).sys.word_count, 2 * 625);
+        assert_eq!(load_keccak_zk_system(HashSpongeKind::TurboShake12, 2).sys.word_count, 2 * 325);
+        for rm in [StateRootMode::RetWord, StateRootMode::ArenaHashPtr] {
+            for obl in [false, true] {
+                let e = load_entry_system(rm, obl);
+                assert!(e.sys.validate().is_ok());
+            }
+        }
+        // Verify all 7 Lean-emitted SVB1 region books load & validate cleanly.
+        assert_eq!(SemVmProgram::embedded_recursive_tree().unwrap().regions.len(), 3);
+        assert_eq!(SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).unwrap().regions.len(), 1);
+        let disp = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
+        assert_eq!(disp.regions.len(), 4);
+        assert_eq!(disp.regions[2].muls.len(), 1);
+        assert_eq!(SemVmProgram::embedded_guarded_trap().unwrap().regions.len(), 1);
+        assert_eq!(SemVmProgram::embedded_skewed_multi_region().unwrap().regions.len(), 6);
+        assert_eq!(SemVmProgram::embedded_oblivious_branch_and_loop().unwrap().regions.len(), 4);
+        assert_eq!(SemVmProgram::embedded_secret_trip_count_oblivious().unwrap().regions.len(), 2);
+
+        // Negative controls: truncated SVB1, bad magic, and tampered WPRG byte rejected.
+        assert!(SemVmProgram::from_lean_book_bytes(&GUARDED_TRAP_SEMBOOK[..GUARDED_TRAP_SEMBOOK.len() - 1]).is_err());
+        let mut bad_magic = GUARDED_TRAP_SEMBOOK.to_vec();
+        bad_magic[0] ^= 0xFF;
+        assert!(SemVmProgram::from_lean_book_bytes(&bad_magic).is_err());
+        assert!(SemVmProgram::from_pinned_sembook(&bad_magic, GUARDED_TRAP_SEMBOOK_SHA256, "guarded_trap").is_err());
     }
 }

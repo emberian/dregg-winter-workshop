@@ -1833,8 +1833,7 @@ impl WordBundle {
                     row_done[r] = true;
                     continue;
                 };
-                // Compile a 1-row sub-system or evaluate directly if straight-line / upward recurrence.
-                let mut single = WordSystem::new(wc);
+                // Evaluate directly if straight-line, or slice the single row for upward recurrence.
                 let id_packed = dsig_slab::word_ops::ShiftOp::Id.pack();
                 let mut dst_in_ab = false;
                 for &t in ta.iter().chain(tb) {
@@ -1877,15 +1876,8 @@ impl WordBundle {
                     row_done[r] = true;
                     progress = true;
                 } else {
-                    // Build a tiny 1-row WordSystem so `CompiledWordWitness` solves Add64/Add32/BitRecur.
-                    single.terms.extend_from_slice(ta);
-                    let o1 = single.terms.len() as u32;
-                    single.terms.extend_from_slice(tb);
-                    let o2 = single.terms.len() as u32;
-                    single.terms.extend_from_slice(tc);
-                    let o3 = single.terms.len() as u32;
-                    single.row_offs = vec![0, o1, o2, o3];
-                    single.consts.push(self.system.consts[r]);
+                    // Slice this single row so `CompiledWordWitness` solves Add64/Add32/BitRecur.
+                    let single = self.system.slice_single_row(r);
                     let known: Vec<usize> = (0..wc).filter(|&w| w != dst).collect();
                     if let Ok(step_jit) = CompiledWordWitness::compile(&single, &known) {
                         let step_in: Vec<u64> = known.iter().map(|&w| words[w]).collect();
@@ -2046,11 +2038,49 @@ pub fn verify_word_bundle(
         .map_err(|e| BundleError::Opening(format!("{e:?}")))
 }
 
+fn statement_bytes_with_context(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    context: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = bundle.statement_bytes(stmt);
+    if let Some(ctx) = context {
+        out.extend_from_slice(b"panzk-zkvm/word-bundle/context/v1");
+        out.extend_from_slice(&(ctx.len() as u64).to_le_bytes());
+        out.extend_from_slice(ctx);
+    }
+    out
+}
+
 /// Prove a binary `WPRG` [`WordBundle`] in zero knowledge (`WordAndZkCo` + optional `IntMulZkCo` + `WiringZk`).
 pub fn prove_word_bundle_zk(
     bundle: &WordBundle,
     stmt: &WordBundleStatement,
     wit: &WordBundleWitness,
+    profile: BinZkProfile,
+    seed: [u8; 32],
+) -> Result<WordBundleZkProof, BundleError> {
+    prove_word_bundle_zk_inner(bundle, stmt, wit, None, profile, seed)
+}
+
+/// Prove a binary `WPRG` [`WordBundle`] in zero knowledge while binding caller-supplied public
+/// `context` bytes into the Fiat–Shamir transcript before round-0 challenges.
+pub fn prove_word_bundle_zk_with_context(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    wit: &WordBundleWitness,
+    context: &[u8],
+    profile: BinZkProfile,
+    seed: [u8; 32],
+) -> Result<WordBundleZkProof, BundleError> {
+    prove_word_bundle_zk_inner(bundle, stmt, wit, Some(context), profile, seed)
+}
+
+fn prove_word_bundle_zk_inner(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    wit: &WordBundleWitness,
+    context: Option<&[u8]>,
     profile: BinZkProfile,
     seed: [u8; 32],
 ) -> Result<WordBundleZkProof, BundleError> {
@@ -2090,12 +2120,13 @@ pub fn prove_word_bundle_zk(
     }
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
+    let stmt_bytes = statement_bytes_with_context(bundle, stmt, context);
     let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
     let mut sp = ZkSlabProver::commit_with_profile(
         layout,
         &data_words,
         &shapes,
-        &bundle.statement_bytes(stmt),
+        &stmt_bytes,
         profile,
         &mut rng,
         &mut t,
@@ -2124,6 +2155,28 @@ pub fn verify_word_bundle_zk(
     profile: BinZkProfile,
     proof: &WordBundleZkProof,
 ) -> Result<(), BundleError> {
+    verify_word_bundle_zk_inner(bundle, stmt, None, profile, proof)
+}
+
+/// Verify a zero-knowledge [`WordBundleZkProof`] bound to caller-supplied public `context` bytes
+/// before round-0 challenges.
+pub fn verify_word_bundle_zk_with_context(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    context: &[u8],
+    profile: BinZkProfile,
+    proof: &WordBundleZkProof,
+) -> Result<(), BundleError> {
+    verify_word_bundle_zk_inner(bundle, stmt, Some(context), profile, proof)
+}
+
+fn verify_word_bundle_zk_inner(
+    bundle: &WordBundle,
+    stmt: &WordBundleStatement,
+    context: Option<&[u8]>,
+    profile: BinZkProfile,
+    proof: &WordBundleZkProof,
+) -> Result<(), BundleError> {
     bundle.check_statement(stmt)?;
     let layout = bundle.zk_layout()?;
     let word_co = WordAndZkCo::new(&layout, "word", &bundle.system)
@@ -2148,12 +2201,13 @@ pub fn verify_word_bundle_zk(
     }
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
+    let stmt_bytes = statement_bytes_with_context(bundle, stmt, context);
     let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
     let mut sv = ZkSlabVerifier::new_with_profile(
         layout,
         &shapes,
         &proof.opening,
-        &bundle.statement_bytes(stmt),
+        &stmt_bytes,
         profile,
         &mut t,
     )

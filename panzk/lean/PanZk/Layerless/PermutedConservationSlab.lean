@@ -2318,7 +2318,8 @@ theorem permutedConservationSlab_complete (tgt : RawTarget) (unsorted : Fin 8 �
     rw [heq, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk]
     rfl
   · -- All `andRows` hold on `wF`.
-    rw [permutedConservationSlab, forall_mem_append']
+    show ∀ r ∈ boundaryBookendRows ++ (List.range 8).flatMap stepRows, r.Sat wF
+    rw [forall_mem_append']
     refine ⟨?_, ?_⟩
     · -- `boundaryBookendRows`
       have hSeen8F : wF (stSeen 8) = w8 (stSeen 8) :=
@@ -2380,7 +2381,8 @@ theorem permutedConservationSlab_complete (tgt : RawTarget) (unsorted : Fin 8 �
   · intro r hr; cases hr
   · -- All `24` `ShoutReadRow`s hold on `wF`.
     intro rd hrd
-    simp only [permutedConservationSlab, permShoutReads, List.mem_append, List.mem_map] at hrd
+    simp only [SlabCircuit.allShoutReads, permutedConservationSlab, permShoutReads,
+      List.flatMap_nil, List.nil_append, List.mem_append, List.mem_map] at hrd
     rcases hrd with (⟨s, hs, rfl⟩ | ⟨s, hs, rfl⟩) | ⟨u, hu, rfl⟩
     · have hs8 := List.mem_range.1 hs
       have hps := hp s hs8

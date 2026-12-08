@@ -1,11 +1,12 @@
-//! Unlinkable channel-scoped passkey-to-`DRGCHN01` delegation wire codecs and verifier (`DRGDEL02`),
+//! Unlinkable tab-scoped passkey-to-`DRGTAB01` delegation wire codecs and verifier (`DRGDEL02`),
 //! matching `PanZk.Passkey.Delegation` (`lean/PanZk/Passkey/Delegation.lean`).
 //!
-//! A [`DelegationBundle`] binds an off-chain Ed25519 channel key `pk_chan` for `epoch` and
-//! explicit [`ChannelDelegationScope`] `(channel_id, spend_cap, expiry_epoch)` to a per-channel
+//! A [`DelegationBundle`] binds a delegated session authority key `pk_chan` for `epoch` and
+//! explicit [`ChannelDelegationScope`] `(channel_id, spend_cap, expiry_epoch)` (where `channel_id`
+//! names the on-chain `DRGTAB01` escrow PDA `[b"pqtab", payer, nonce]`) to a per-tab
 //! blinded WebAuthn ES256 credential commitment `key_commitment = SHA-256(COSE_Key || commitment_blind)`,
 //! where `commitment_blind = SHA-256("DRGDEL/KEY-COMMIT" || salt || pk_chan || epoch || scope)` (or
-//! fresh 32-byte per-channel CSPRNG randomness) is kept off the wire so two channels delegated from
+//! fresh 32-byte per-tab CSPRNG randomness) is kept off the wire so two tabs delegated from
 //! the same hardware passkey share **zero linkable bytes**.
 //!
 //! Verification checks [`ZkPasskeySystem`] on:
@@ -19,20 +20,35 @@
 //!     || expiry_epoch (u64 LE)
 //! )
 //! ```
-//! optionally paired with a signed `127`-byte `DRGCHN/STATE/v1` channel state voucher under `pk_chan`
-//! whose `channel` equals `scope.channel_id` and whose `cum_fee <= scope.spend_cap`. Neither
+//! optionally paired with a post-quantum `DRGTAB01` [`TabVoucherBinding`] (`184 B` carrying a
+//! `108 B` `DVCH0001` [`TabTickVoucher`] backed by [`dregg_tab`], plus `(chain_id, pay_root,
+//! max_ticks, unit_price)`) whose `tab_id == scope.channel_id`, whose maximum tab deposit
+//! `max_ticks * unit_price <= scope.spend_cap`, and whose preimage satisfies
+//! `H^{tick}(preimage) == pay_root` with zero Ed25519 per-voucher signatures. Neither
 //! `credentialId`, `commitment_blind`, nor any `WebAuthn prf` secret appears in the bundle.
+//!
+//! A verified bundle proves a classical ES256 (P-256) assertion and nothing post-quantum. It is
+//! one leg of an authorization, not a custody root on its own: `keygate` admits a delegation
+//! (a root custody action) only when the same `challenge` is also signed by the post-quantum
+//! `Baggy` key enrolled with the pinned root (`keygate_solana_policy::passkey::verify_root_authorization`).
 
+pub use dregg_tab::{
+    CheckpointedTabPayer, DEFAULT_MAX_STEP_TICKS, Digest32, MAX_ALLOWANCE_TICKS,
+    PAYWORD_INPUT_BYTES, StackTabPayer, TAB_PAYWORD_TAG, TAB_TICK_WIRE_BYTES, TAB_TICK_WIRE_MAGIC,
+    TAB_VOUCHER_WIRE_BYTES, TAB_VOUCHER_WIRE_MAGIC, TabTickFrame, TabTickVerifier, TabTickVoucher,
+    TabVoucherError, ct_eq_32, keccak256_single_block, payword_input, payword_iterate,
+    payword_step,
+};
 use dsig_realcrypto::sha256::sha256;
 
 use crate::PasskeyError;
 pub use crate::statement::{
     BLAKE3_KEYED_ROOT_FLAGS, BLAKE3_UNKEYED_ROOT_FLAGS, DEFAULT_POOL_DEPTH, FAST_POOL_DEPTH,
     MAX_POOL_DEPTH, POOL_DOM_CHANYM, POOL_DOM_IDLEAF, POOL_DOM_NULLIF, POOL_DOM_PKHASH,
-    POOL_NK_DOMAIN, POOL_REDELEGATE_NONCE_DOMAIN, POOL_SCOPED_NK_DOMAIN, POOL_SPEND_NONCE_DOMAIN,
-    PoolStatement, PoolWitness, blake3_pair, derive_nullifier_key, derive_pool_nullifier_key,
-    pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier, pool_pk_hash,
-    redelegation_ticket_nonce, spend_ticket_nonce,
+    POOL_DOM_PQBIND, POOL_NK_DOMAIN, POOL_REDELEGATE_NONCE_DOMAIN, POOL_SCOPED_NK_DOMAIN,
+    POOL_SPEND_NONCE_DOMAIN, PoolStatement, PoolWitness, blake3_pair, derive_nullifier_key,
+    derive_pool_nullifier_key, pool_chan_nym, pool_id_leaf, pool_merkle_root, pool_nullifier,
+    pool_pk_hash, pool_pq_bind, redelegation_ticket_nonce, spend_ticket_nonce,
 };
 use crate::statement::{Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use crate::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
@@ -40,14 +56,22 @@ use crate::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 /// Domain tag for channel-scoped passkey-to-channel delegation challenges (`26` bytes).
 pub const DELEGATE_DOMAIN: &[u8] = b"DRGCHN/PASSKEY-DELEGATE/v2";
 
-/// Domain tag for deriving per-channel unlinkable 32-byte commitment blinds (`17` bytes).
+/// Domain tag for deriving per-tab unlinkable 32-byte commitment blinds (`17` bytes).
 pub const KEY_COMMIT_DOMAIN: &[u8] = b"DRGDEL/KEY-COMMIT";
 
-/// Domain tag for `127`-byte `DRGCHN01` co-signed channel states (`15` bytes).
-pub const STATE_DOMAIN: &[u8; 15] = b"DRGCHN/STATE/v1";
+/// On-chain `DRGTAB01` post-quantum PayWord escrow discriminator (`8` bytes).
+pub const DRGTAB_DISC: [u8; 8] = *b"DRGTAB01";
 
-/// Exact byte length of a `DRGCHN/STATE/v1` channel state message (`15 + 32 + 8 + 8 + 32 + 32`).
-pub const STATE_MESSAGE_LEN: usize = 127;
+/// Domain of the on-chain-derived `DRGTAB01` PayWord `chain_id` (`15` bytes), matching
+/// `dreggference_wire::tab_escrow::CHAIN_ID_DOMAIN`.
+pub const DRGTAB_CHAIN_ID_DOMAIN: &[u8] = b"DRGTAB/CHAIN/v1";
+
+/// Domain of the term-committing `nonce` of an anonymous-pool `DRGTAB01` escrow (`19` bytes),
+/// matching `dreggference_wire::tab_escrow::POOL_NONCE_DOMAIN`.
+pub const DRGTAB_POOL_NONCE_DOMAIN: &[u8] = b"DRGTAB/POOLNONCE/v1";
+
+/// Exact canonical byte length of a [`TabVoucherBinding`] (`108 + 32 + 32 + 4 + 8 = 184 B`).
+pub const TAB_VOUCHER_BINDING_LEN: usize = TAB_VOUCHER_WIRE_BYTES + 32 + 32 + 4 + 8;
 
 /// Wire magic for a serialized [`DelegationBundle`] (`8` bytes).
 pub const DELEGATION_BUNDLE_MAGIC: &[u8; 8] = b"DRGDEL02";
@@ -55,19 +79,20 @@ pub const DELEGATION_BUNDLE_MAGIC: &[u8; 8] = b"DRGDEL02";
 /// Current pinned-key [`DelegationBundle`] wire format version (`DRGDEL02` v2).
 pub const DELEGATION_BUNDLE_VERSION: u8 = 2;
 
-/// Anonymous Merkle-pool [`PoolDelegationBundle`] wire format version (`DRGDEL02` v3).
-pub const POOL_DELEGATION_BUNDLE_VERSION: u8 = 3;
+/// Anonymous Merkle-pool [`PoolDelegationBundle`] wire format version (`DRGDEL02` v4, binding
+/// per-deposit post-quantum `Baggy` `pq_key_id` inside `id_leaf`; refuses P-256-only v3 bundles).
+pub const POOL_DELEGATION_BUNDLE_VERSION: u8 = 4;
 
 /// Default memory base used by browser and node passkey statements (`1 MiB`).
 pub const DEFAULT_STATEMENT_BASE: u64 = 1 << 20;
 
-/// Explicit channel authority scope bound into every `DRGDEL02` delegation challenge so one
-/// passkey tap can never be replayed across channels, inflate a spend cap, or outlive its expiry.
+/// Explicit `DRGTAB01` escrow authority scope bound into every `DRGDEL02` delegation challenge so
+/// one passkey tap can never be replayed across escrows, inflate a spend cap, or outlive its expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelDelegationScope {
-    /// Target `DRGCHN01` channel identifier (`32` bytes, must be non-zero).
+    /// Target `DRGTAB01` escrow PDA `tab_id` (`["pqtab", payer, nonce]`, `32` bytes, non-zero).
     pub channel_id: [u8; 32],
-    /// Maximum cumulative spend (lamports / base units) authorized on this channel.
+    /// Maximum cumulative spend (lamports / atomic mint units) authorized on this escrow.
     pub spend_cap: u64,
     /// Inclusive final epoch authorized by this delegation (`expiry_epoch >= epoch`).
     pub expiry_epoch: u64,
@@ -94,20 +119,26 @@ impl ChannelDelegationScope {
         Ok(())
     }
 
-    /// Check that a `DRGCHN/STATE/v1` voucher stays strictly inside this delegated channel scope.
-    pub fn admits_voucher(&self, payload: &ChannelVoucherPayload) -> Result<(), PasskeyError> {
-        if payload.channel != self.channel_id {
+    /// Check that a `DRGTAB01` [`TabVoucherBinding`] (`DVCH0001` PayWord commitment + voucher)
+    /// matches this delegated escrow and stays strictly inside `self.spend_cap`.
+    pub fn admits_tab_voucher(&self, binding: &TabVoucherBinding) -> Result<(), PasskeyError> {
+        binding.validate_terms()?;
+        if binding.voucher.tab_id != self.channel_id {
             return Err(PasskeyError::Rejected {
                 coprocessor: "delegation-scope",
-                reason: "voucher channel_id does not match delegated scope.channel_id".into(),
+                reason: "tab voucher tab_id does not match delegated scope.channel_id".into(),
             });
         }
-        if payload.cum_fee > self.spend_cap {
+        let max_spend = binding.max_spend().ok_or_else(|| PasskeyError::Rejected {
+            coprocessor: "delegation-scope",
+            reason: "tab voucher max_ticks * unit_price overflows u64".into(),
+        })?;
+        if max_spend > self.spend_cap {
             return Err(PasskeyError::Rejected {
                 coprocessor: "delegation-scope",
                 reason: format!(
-                    "voucher cum_fee {} exceeds delegated spend_cap {}",
-                    payload.cum_fee, self.spend_cap
+                    "tab max spend {max_spend} exceeds delegated spend_cap {}",
+                    self.spend_cap
                 ),
             });
         }
@@ -199,53 +230,130 @@ pub fn delegation_challenge(
     sha256(&pre)
 }
 
-/// Decoded payload of a `127`-byte `DRGCHN/STATE/v1` channel state voucher, byte-compatible with
-/// `dreggference_wire::channel::ChannelState::message` and `keygate` `TAG_SIGN_CHANNEL_STATE = 4`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelVoucherPayload {
-    pub channel: [u8; 32],
-    pub seq: u64,
-    pub cum_fee: u64,
-    pub mmr_root: [u8; 32],
-    pub receipt_leaf: [u8; 32],
+/// Derive the on-chain `DRGTAB01` PayWord `chain_id`:
+/// `SHA-256("DRGTAB/CHAIN/v1" || tab_id || allowance_id || payer_pq_root || worker || worker_ed448_id)`,
+/// byte-identical to `dreggference_wire::tab_escrow::tab_chain_id`.
+pub fn drgtab_chain_id(
+    tab_id: &[u8; 32],
+    allowance_id: &[u8; 32],
+    payer_pq_root: &[u8; 32],
+    worker: &[u8; 32],
+    worker_ed448_id: &[u8; 32],
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(DRGTAB_CHAIN_ID_DOMAIN.len() + 32 * 5);
+    pre.extend_from_slice(DRGTAB_CHAIN_ID_DOMAIN);
+    pre.extend_from_slice(tab_id);
+    pre.extend_from_slice(allowance_id);
+    pre.extend_from_slice(payer_pq_root);
+    pre.extend_from_slice(worker);
+    pre.extend_from_slice(worker_ed448_id);
+    sha256(&pre)
 }
 
-impl ChannelVoucherPayload {
-    /// Encode the canonical `127`-byte `DRGCHN/STATE/v1` message.
-    pub fn encode(&self) -> [u8; STATE_MESSAGE_LEN] {
-        let mut out = [0u8; STATE_MESSAGE_LEN];
-        out[..15].copy_from_slice(STATE_DOMAIN);
-        out[15..47].copy_from_slice(&self.channel);
-        out[47..55].copy_from_slice(&self.seq.to_le_bytes());
-        out[55..63].copy_from_slice(&self.cum_fee.to_le_bytes());
-        out[63..95].copy_from_slice(&self.mmr_root);
-        out[95..127].copy_from_slice(&self.receipt_leaf);
+/// Canonical `184`-byte `DRGTAB01` post-quantum PayWord voucher attachment backed directly by
+/// [`dregg_tab::TabTickVoucher`] (`DVCH0001`), byte-compatible with `dreggference-wire`'s
+/// `TabEscrow` settlement and `keygate` `TAG_RELEASE_TAB_TICK = 4`:
+///
+/// ```text
+/// voucher (108 B: "DVCH0001" || tab_id || allowance_id || tick_le4 || preimage)
+/// || chain_id (32) || pay_root (32) || max_ticks (4 LE) || unit_price (8 LE)
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabVoucherBinding {
+    pub voucher: TabTickVoucher,
+    pub chain_id: [u8; 32],
+    pub pay_root: [u8; 32],
+    pub max_ticks: u32,
+    pub unit_price: u64,
+}
+
+impl TabVoucherBinding {
+    /// Exact canonical wire length (`184 B`).
+    pub const LEN: usize = TAB_VOUCHER_BINDING_LEN;
+
+    /// Total deposit (`max_ticks * unit_price`) committed by `pay_root`, or `None` on overflow.
+    #[inline]
+    pub const fn max_spend(&self) -> Option<u64> {
+        (self.max_ticks as u64).checked_mul(self.unit_price)
+    }
+
+    /// Cumulative payout (`voucher.tick * unit_price`) proven by this voucher, or `None` on overflow.
+    #[inline]
+    pub const fn accrued_fee(&self) -> Option<u64> {
+        (self.voucher.tick as u64).checked_mul(self.unit_price)
+    }
+
+    /// Validate structural `DRGTAB01` invariants without hashing the PayWord chain.
+    pub fn validate_terms(&self) -> Result<(), PasskeyError> {
+        let err = |reason: &str| PasskeyError::Rejected {
+            coprocessor: "drgtab-voucher",
+            reason: reason.into(),
+        };
+        if self.voucher.tab_id == [0u8; 32]
+            || self.voucher.allowance_id == [0u8; 32]
+            || self.chain_id == [0u8; 32]
+            || self.pay_root == [0u8; 32]
+        {
+            return Err(err("DRGTAB01 voucher identifiers and pay_root must be non-zero"));
+        }
+        if self.max_ticks == 0 || self.max_ticks > MAX_ALLOWANCE_TICKS {
+            return Err(err("DRGTAB01 max_ticks out of range (1..=MAX_ALLOWANCE_TICKS)"));
+        }
+        if self.unit_price == 0 {
+            return Err(err("DRGTAB01 unit_price must be non-zero"));
+        }
+        if self.voucher.tick > self.max_ticks {
+            return Err(err("DRGTAB01 voucher tick exceeds max_ticks"));
+        }
+        if self.max_spend().is_none() {
+            return Err(err("DRGTAB01 max_ticks * unit_price overflows u64"));
+        }
+        Ok(())
+    }
+
+    /// Verify `H^{voucher.tick}(voucher.preimage) == pay_root` using `dregg-tab`'s single-block
+    /// Keccak-256 PayWord chain (zero Ed25519 signatures).
+    pub fn verify_payword(&self) -> Result<(), PasskeyError> {
+        self.validate_terms()?;
+        self.voucher
+            .verify_against_root(&self.chain_id, &self.pay_root, self.max_ticks)
+            .map_err(|e| PasskeyError::Rejected {
+                coprocessor: "drgtab-voucher",
+                reason: format!("DRGTAB01 PayWord preimage verification failed: {e:?}"),
+            })
+    }
+
+    /// Encode into the canonical `184`-byte wire representation.
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..TAB_VOUCHER_WIRE_BYTES].copy_from_slice(&self.voucher.to_wire_bytes());
+        out[108..140].copy_from_slice(&self.chain_id);
+        out[140..172].copy_from_slice(&self.pay_root);
+        out[172..176].copy_from_slice(&self.max_ticks.to_le_bytes());
+        out[176..184].copy_from_slice(&self.unit_price.to_le_bytes());
         out
     }
 
-    /// Strictly decode a `127`-byte `DRGCHN/STATE/v1` message, rejecting any other length or domain.
+    /// Strictly decode a `184`-byte `DVCH0001` [`TabVoucherBinding`], rejecting malformed headers,
+    /// wrong magic, zero identifiers, out-of-range ticks, or deposit overflow.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != STATE_MESSAGE_LEN || &bytes[..15] != STATE_DOMAIN {
+        if bytes.len() != Self::LEN {
             return None;
         }
-        Some(Self {
-            channel: bytes[15..47].try_into().ok()?,
-            seq: u64::from_le_bytes(bytes[47..55].try_into().ok()?),
-            cum_fee: u64::from_le_bytes(bytes[55..63].try_into().ok()?),
-            mmr_root: bytes[63..95].try_into().ok()?,
-            receipt_leaf: bytes[95..127].try_into().ok()?,
-        })
+        let voucher = TabTickVoucher::from_wire_bytes(&bytes[0..TAB_VOUCHER_WIRE_BYTES]).ok()?;
+        let binding = Self {
+            voucher,
+            chain_id: bytes[108..140].try_into().ok()?,
+            pay_root: bytes[140..172].try_into().ok()?,
+            max_ticks: u32::from_le_bytes(bytes[172..176].try_into().ok()?),
+            unit_price: u64::from_le_bytes(bytes[176..184].try_into().ok()?),
+        };
+        binding.validate_terms().ok()?;
+        Some(binding)
     }
 }
 
-/// A `127`-byte `DRGCHN/STATE/v1` state voucher paired with its `64`-byte Ed25519 signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SignedChannelVoucher {
-    pub payload: ChannelVoucherPayload,
-    pub signature: [u8; 64],
-}
-
-/// Self-contained unlinkable passkey-to-channel delegation bundle (`DRGDEL02`) ready for
+/// Self-contained unlinkable passkey-to-`DRGTAB01` delegation bundle (`DRGDEL02`) ready for
 /// verification by `dreggference-node`, `keygate`, or another browser client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegationBundle {
@@ -253,7 +361,7 @@ pub struct DelegationBundle {
     pub base: u64,
     pub rp_id: Vec<u8>,
     pub origin: String,
-    /// Per-channel blinded commitment `SHA-256(COSE_Key || commitment_blind)`.
+    /// Per-tab blinded commitment `SHA-256(COSE_Key || commitment_blind)`.
     pub key_commitment: [u8; 32],
     pub require_uv: bool,
     pub stored_sign_count: u32,
@@ -262,7 +370,7 @@ pub struct DelegationBundle {
     pub epoch: u64,
     pub scope: ChannelDelegationScope,
     pub proof: ZkSpinePasskeyProof,
-    pub voucher: Option<SignedChannelVoucher>,
+    pub voucher: Option<TabVoucherBinding>,
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
@@ -339,16 +447,15 @@ impl DelegationBundle {
             None => out.push(0),
             Some(v) => {
                 out.push(1);
-                out.extend_from_slice(&v.payload.encode());
-                out.extend_from_slice(&v.signature);
+                out.extend_from_slice(&v.encode());
             }
         }
         out
     }
 
     /// Decode a canonical `DRGDEL02` wire bundle, rejecting legacy/unknown versions, invalid scopes,
-    /// profile mismatches, malformed UTF-8, invalid voucher headers, out-of-scope vouchers, or
-    /// trailing bytes.
+    /// profile mismatches, malformed UTF-8, invalid `DVCH0001` voucher bindings, out-of-scope
+    /// vouchers, or trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PasskeyError> {
         let err = |reason: &str| PasskeyError::Rejected {
             coprocessor: "delegation-codec",
@@ -392,12 +499,11 @@ impl DelegationBundle {
         let voucher = match has_voucher {
             0 => None,
             1 => {
-                let msg = take_fixed::<STATE_MESSAGE_LEN>(&mut rest, "voucher_msg")?;
-                let payload = ChannelVoucherPayload::decode(&msg)
-                    .ok_or_else(|| err("voucher message does not begin with DRGCHN/STATE/v1"))?;
-                scope.admits_voucher(&payload)?;
-                let signature = take_fixed::<64>(&mut rest, "voucher_sig")?;
-                Some(SignedChannelVoucher { payload, signature })
+                let raw = take_fixed::<TAB_VOUCHER_BINDING_LEN>(&mut rest, "tab_voucher")?;
+                let binding = TabVoucherBinding::decode(&raw)
+                    .ok_or_else(|| err("invalid DVCH0001 DRGTAB01 voucher binding"))?;
+                scope.admits_tab_voucher(&binding)?;
+                Some(binding)
             }
             _ => return Err(err("non-canonical has_voucher tag")),
         };
@@ -423,11 +529,9 @@ impl DelegationBundle {
 
     /// Verify the zero-knowledge passkey delegation proof over
     /// `delegation_challenge(&pk_chan, epoch, &scope)` and, if present, verify that the attached
-    /// `127`-byte `DRGCHN/STATE/v1` voucher sits inside `scope` and verifies under `pk_chan`.
-    pub fn verify_with<F>(&self, verify_ed25519: F) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
-    where
-        F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
-    {
+    /// `184`-byte `DVCH0001` [`TabVoucherBinding`] sits inside `scope` and satisfies
+    /// `H^{tick}(preimage) == pay_root` under `dregg-tab`.
+    pub fn verify(&self) -> Result<Option<TabVoucherBinding>, PasskeyError> {
         self.scope.validate(self.epoch)?;
         if self.proof.profile != self.profile {
             return Err(PasskeyError::Rejected {
@@ -441,15 +545,9 @@ impl DelegationBundle {
         match &self.voucher {
             None => Ok(None),
             Some(v) => {
-                self.scope.admits_voucher(&v.payload)?;
-                let msg = v.payload.encode();
-                if !verify_ed25519(&self.pk_chan, &msg, &v.signature) {
-                    return Err(PasskeyError::Rejected {
-                        coprocessor: "ed25519-voucher",
-                        reason: "DRGCHN01 voucher signature rejected under delegated pk_chan".into(),
-                    });
-                }
-                Ok(Some(v.payload))
+                self.scope.admits_tab_voucher(v)?;
+                v.verify_payword()?;
+                Ok(Some(*v))
             }
         }
     }
@@ -461,7 +559,7 @@ impl DelegationBundle {
 /// epoch, scope)` has its identity leaf `id_leaf = BLAKE3(BLAKE3(qx || qy) || nk)` committed in
 /// `pool.pool_root` at depth `pool.depth` (`DEFAULT_POOL_DEPTH = 20` for `1,048,576` users,
 /// `FAST_POOL_DEPTH = 10` for `1,024` users), together with:
-/// * `pool.chan_nym = BLAKE3(nk || scope.channel_id)` (unlinkable across channels even if an
+/// * `pool.chan_nym = BLAKE3(nk || scope.channel_id)` (unlinkable across tabs even if an
 ///   adversary knows `(qx, qy)`!),
 /// * `pool.nullifier = BLAKE3(nk || pool.ticket_nonce)` (prevents double-spending a pool deposit).
 ///
@@ -481,7 +579,7 @@ pub struct PoolDelegationBundle {
     pub scope: ChannelDelegationScope,
     pub pool: PoolStatement,
     pub proof: ZkSpinePasskeyProof,
-    pub voucher: Option<SignedChannelVoucher>,
+    pub voucher: Option<TabVoucherBinding>,
 }
 
 impl PoolDelegationBundle {
@@ -516,10 +614,11 @@ impl PoolDelegationBundle {
         pool_id: [u8; 32],
         pool_root: [u8; 32],
         ticket_nonce: [u8; 32],
+        pq_key_id: [u8; 32],
         assertion: &Assertion,
         pool_witness: &PoolWitness,
         seed: [u8; 32],
-        voucher: Option<SignedChannelVoucher>,
+        voucher: Option<TabVoucherBinding>,
     ) -> Result<Self, PasskeyError> {
         scope.validate(epoch)?;
         if pool_id == [0u8; 32] {
@@ -528,8 +627,14 @@ impl PoolDelegationBundle {
                 reason: "pool_id must be non-zero".into(),
             });
         }
+        if pq_key_id == [0u8; 32] {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "pool-statement",
+                reason: "pq_key_id must be non-zero".into(),
+            });
+        }
         if let Some(v) = &voucher {
-            scope.admits_voucher(&v.payload)?;
+            scope.admits_tab_voucher(v)?;
         }
         let depth = pool_witness.merkle_sibs.len();
         if depth == 0 || depth > MAX_POOL_DEPTH || pool_witness.merkle_dirs.len() != depth {
@@ -543,6 +648,7 @@ impl PoolDelegationBundle {
             ticket_nonce,
             chan_nym: pool_chan_nym(&pool_witness.nk, &scope.channel_id),
             nullifier: pool_nullifier(&pool_witness.nk, &ticket_nonce),
+            pq_key_id,
         };
         let stmt = Statement {
             base,
@@ -584,7 +690,7 @@ impl PoolDelegationBundle {
     pub fn to_bytes(&self) -> Vec<u8> {
         let proof_bytes = self.proof.to_bytes();
         let mut out = Vec::with_capacity(
-            320 + self.rp_id.len() + self.origin.len() + proof_bytes.len() + 192,
+            320 + self.rp_id.len() + self.origin.len() + proof_bytes.len() + TAB_VOUCHER_BINDING_LEN + 1,
         );
         out.extend_from_slice(DELEGATION_BUNDLE_MAGIC);
         out.push(POOL_DELEGATION_BUNDLE_VERSION);
@@ -607,13 +713,13 @@ impl PoolDelegationBundle {
         out.extend_from_slice(&self.pool.ticket_nonce);
         out.extend_from_slice(&self.pool.chan_nym);
         out.extend_from_slice(&self.pool.nullifier);
+        out.extend_from_slice(&self.pool.pq_key_id);
         put_bytes(&mut out, &proof_bytes);
         match &self.voucher {
             None => out.push(0),
             Some(v) => {
                 out.push(1);
-                out.extend_from_slice(&v.payload.encode());
-                out.extend_from_slice(&v.signature);
+                out.extend_from_slice(&v.encode());
             }
         }
         out
@@ -673,6 +779,10 @@ impl PoolDelegationBundle {
         let ticket_nonce = take_fixed::<32>(&mut rest, "pool.ticket_nonce")?;
         let chan_nym = take_fixed::<32>(&mut rest, "pool.chan_nym")?;
         let nullifier = take_fixed::<32>(&mut rest, "pool.nullifier")?;
+        let pq_key_id = take_fixed::<32>(&mut rest, "pool.pq_key_id")?;
+        if pq_key_id == [0u8; 32] {
+            return Err(err("pool.pq_key_id must be non-zero"));
+        }
         let pool = PoolStatement {
             depth,
             pool_id,
@@ -681,6 +791,7 @@ impl PoolDelegationBundle {
             ticket_nonce,
             chan_nym,
             nullifier,
+            pq_key_id,
         };
 
         let proof_bytes = take_bytes(&mut rest, "proof")?;
@@ -692,12 +803,11 @@ impl PoolDelegationBundle {
         let voucher = match has_voucher {
             0 => None,
             1 => {
-                let msg = take_fixed::<STATE_MESSAGE_LEN>(&mut rest, "voucher_msg")?;
-                let payload = ChannelVoucherPayload::decode(&msg)
-                    .ok_or_else(|| err("voucher message does not begin with DRGCHN/STATE/v1"))?;
-                scope.admits_voucher(&payload)?;
-                let signature = take_fixed::<64>(&mut rest, "voucher_sig")?;
-                Some(SignedChannelVoucher { payload, signature })
+                let raw = take_fixed::<TAB_VOUCHER_BINDING_LEN>(&mut rest, "tab_voucher")?;
+                let binding = TabVoucherBinding::decode(&raw)
+                    .ok_or_else(|| err("invalid DVCH0001 DRGTAB01 voucher binding"))?;
+                scope.admits_tab_voucher(&binding)?;
+                Some(binding)
             }
             _ => return Err(err("non-canonical has_voucher tag")),
         };
@@ -722,17 +832,13 @@ impl PoolDelegationBundle {
     }
 
     /// Verify the anonymous Merkle-pool ZK passkey delegation proof against pinned
-    /// `(expected_depth, expected_pool_id)` and verify any attached `DRGCHN/STATE/v1` voucher
-    /// under `pk_chan`.
-    pub fn verify_with<F>(
+    /// `(expected_depth, expected_pool_id)` and verify any attached `184`-byte `DVCH0001`
+    /// [`TabVoucherBinding`] against `scope` and `dregg-tab` (`H^{tick}(preimage) == pay_root`).
+    pub fn verify(
         &self,
         expected_depth: usize,
         expected_pool_id: &[u8; 32],
-        verify_ed25519: F,
-    ) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
-    where
-        F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
-    {
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
         self.scope.validate(self.epoch)?;
         if expected_depth == 0 || expected_depth > MAX_POOL_DEPTH {
             return Err(PasskeyError::Rejected {
@@ -767,10 +873,13 @@ impl PoolDelegationBundle {
                 reason: "pool.channel_pda does not match scope.channel_id".into(),
             });
         }
-        if self.pool.chan_nym == [0u8; 32] || self.pool.nullifier == [0u8; 32] {
+        if self.pool.chan_nym == [0u8; 32]
+            || self.pool.nullifier == [0u8; 32]
+            || self.pool.pq_key_id == [0u8; 32]
+        {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
-                reason: "pool.chan_nym and pool.nullifier must be non-zero".into(),
+                reason: "pool.chan_nym, pool.nullifier, and pool.pq_key_id must be non-zero".into(),
             });
         }
         if self.cdj_len == 0 || self.cdj_len > crate::glue_gen::MAX_CDJ_LEN {
@@ -791,15 +900,9 @@ impl PoolDelegationBundle {
         match &self.voucher {
             None => Ok(None),
             Some(v) => {
-                self.scope.admits_voucher(&v.payload)?;
-                let msg = v.payload.encode();
-                if !verify_ed25519(&self.pk_chan, &msg, &v.signature) {
-                    return Err(PasskeyError::Rejected {
-                        coprocessor: "ed25519-voucher",
-                        reason: "DRGCHN01 voucher signature rejected under delegated pk_chan".into(),
-                    });
-                }
-                Ok(Some(v.payload))
+                self.scope.admits_tab_voucher(v)?;
+                v.verify_payword()?;
+                Ok(Some(*v))
             }
         }
     }
@@ -838,16 +941,12 @@ impl UnifiedDelegationBundle {
         }
     }
 
-    pub fn verify_with<F>(
+    pub fn verify(
         &self,
         expected_pool: Option<(usize, &[u8; 32])>,
-        verify_ed25519: F,
-    ) -> Result<Option<ChannelVoucherPayload>, PasskeyError>
-    where
-        F: FnOnce(&[u8; 32], &[u8], &[u8; 64]) -> bool,
-    {
+    ) -> Result<Option<TabVoucherBinding>, PasskeyError> {
         match self {
-            Self::Pinned(b) => b.verify_with(verify_ed25519),
+            Self::Pinned(b) => b.verify(),
             Self::AnonPool(b) => {
                 let Some((depth, pool_id)) = expected_pool else {
                     return Err(PasskeyError::Rejected {
@@ -855,7 +954,7 @@ impl UnifiedDelegationBundle {
                         reason: "anonymous-pool bundle requires pinned (expected_depth, expected_pool_id)".into(),
                     });
                 };
-                b.verify_with(depth, pool_id, verify_ed25519)
+                b.verify(depth, pool_id)
             }
         }
     }
@@ -902,22 +1001,44 @@ mod tests {
     }
 
     #[test]
-    fn voucher_payload_roundtrip_and_domain_guard() {
-        let p = ChannelVoucherPayload {
-            channel: [0xC4; 32],
-            seq: 7,
-            cum_fee: 12_500,
-            mmr_root: [0xAA; 32],
-            receipt_leaf: [0xBB; 32],
+    fn tab_voucher_binding_roundtrip_payword_verify_and_domain_guard() {
+        let tab_id = [0xC4; 32];
+        let allowance_id = [0xA1; 32];
+        let chain_id = drgtab_chain_id(&tab_id, &allowance_id, &[0xB2; 32], &[0xC3; 32], &[0xD4; 32]);
+        let (mut payer, pay_root) =
+            StackTabPayer::new(tab_id, allowance_id, chain_id, 40, [0x77; 32]).unwrap();
+        let frame = payer.issue_tick(7).unwrap();
+        let binding = TabVoucherBinding {
+            voucher: TabTickVoucher {
+                tab_id: frame.tab_id,
+                allowance_id: frame.allowance_id,
+                tick: frame.tick,
+                preimage: frame.preimage,
+            },
+            chain_id,
+            pay_root,
+            max_ticks: 40,
+            unit_price: 2_500,
         };
-        let enc = p.encode();
-        assert_eq!(enc.len(), STATE_MESSAGE_LEN);
-        assert_eq!(&enc[..15], STATE_DOMAIN);
-        assert_eq!(ChannelVoucherPayload::decode(&enc), Some(p));
-        assert!(ChannelVoucherPayload::decode(&enc[..126]).is_none());
-        let mut wrong_dom = enc;
-        wrong_dom[0] ^= 1;
-        assert!(ChannelVoucherPayload::decode(&wrong_dom).is_none());
+        let enc = binding.encode();
+        assert_eq!(enc.len(), TAB_VOUCHER_BINDING_LEN);
+        assert_eq!(&enc[..8], &TAB_VOUCHER_WIRE_MAGIC);
+        assert_eq!(TabVoucherBinding::decode(&enc), Some(binding));
+        assert!(TabVoucherBinding::decode(&enc[..TAB_VOUCHER_BINDING_LEN - 1]).is_none());
+        let mut wrong_magic = enc;
+        wrong_magic[0] ^= 1;
+        assert!(TabVoucherBinding::decode(&wrong_magic).is_none());
+        assert_eq!(binding.max_spend(), Some(100_000));
+        assert_eq!(binding.accrued_fee(), Some(17_500));
+        binding.verify_payword().unwrap();
+
+        let mut bad_preimage = binding;
+        bad_preimage.voucher.preimage[0] ^= 1;
+        assert!(bad_preimage.verify_payword().is_err());
+
+        let mut wrong_chain = binding;
+        wrong_chain.chain_id[0] ^= 1;
+        assert!(wrong_chain.verify_payword().is_err());
     }
 
     #[test]
@@ -990,19 +1111,30 @@ mod tests {
                 .is_err()
         );
 
-        let good_voucher = ChannelVoucherPayload {
-            channel: scope.channel_id,
-            seq: 1,
-            cum_fee: scope.spend_cap,
-            mmr_root: [0xAA; 32],
-            receipt_leaf: [0xBB; 32],
+        let allowance_id = [0xA1; 32];
+        let chain_id = drgtab_chain_id(&scope.channel_id, &allowance_id, &[0xB2; 32], &[0xC3; 32], &[0xD4; 32]);
+        let (mut payer, pay_root) =
+            StackTabPayer::new(scope.channel_id, allowance_id, chain_id, 40, [0x77; 32]).unwrap();
+        let frame = payer.issue_tick(3).unwrap();
+        let good_voucher = TabVoucherBinding {
+            voucher: TabTickVoucher {
+                tab_id: frame.tab_id,
+                allowance_id: frame.allowance_id,
+                tick: frame.tick,
+                preimage: frame.preimage,
+            },
+            chain_id,
+            pay_root,
+            max_ticks: 40,
+            unit_price: 2_500, // 40 * 2_500 = 100_000 == scope.spend_cap
         };
-        assert!(scope.admits_voucher(&good_voucher).is_ok());
+        assert!(scope.admits_tab_voucher(&good_voucher).is_ok());
 
-        let wrong_channel = ChannelVoucherPayload { channel: [0xC5; 32], ..good_voucher };
-        assert!(scope.admits_voucher(&wrong_channel).is_err());
+        let mut wrong_tab = good_voucher;
+        wrong_tab.voucher.tab_id = [0xC5; 32];
+        assert!(scope.admits_tab_voucher(&wrong_tab).is_err());
 
-        let over_cap = ChannelVoucherPayload { cum_fee: scope.spend_cap + 1, ..good_voucher };
-        assert!(scope.admits_voucher(&over_cap).is_err());
+        let over_cap = TabVoucherBinding { unit_price: 2_501, ..good_voucher };
+        assert!(scope.admits_tab_voucher(&over_cap).is_err());
     }
 }

@@ -21,6 +21,10 @@
 
 use crate::zkhol::*;
 use dsig_binfield::BinZkProfile;
+use dsig_compress::{
+    SecurityTier, SlabCircuitSlbzError, SlabCircuitSlbzProof, prove_slab_circuit_slbz_v2,
+    verify_slab_circuit_slbz_v2,
+};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
@@ -49,6 +53,7 @@ pub enum ZkHolError {
     /// The witness could not be completed or does not satisfy the circuit.
     Witness(String),
     Circuit(SlabCircuitError),
+    Slbz(SlabCircuitSlbzError),
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -760,6 +765,11 @@ impl ZkHolCircuit {
         self.circuit.num_words()
     }
 
+    /// Underlying Lean-emitted `SLBC` circuit.
+    pub fn circuit(&self) -> &LoadedSlabCircuit {
+        &self.circuit
+    }
+
     /// The word trace of `d` exporting step `target`, which must have this circuit's shape.
     pub fn witness(&self, d: &Dag, target: u32) -> Result<Vec<u64>, ZkHolError> {
         let (shape, map) = shape_for(d, target);
@@ -776,15 +786,50 @@ impl ZkHolCircuit {
 
     /// Prove that step `target` of `d` is derivable, in zero knowledge of the DAG.
     pub fn prove(&self, d: &Dag, target: u32, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkHolError> {
-        check_dag(d).map_err(ZkHolError::Check)?;
-        let words = self.witness(d, target)?;
-        let mut rng = XofRng::from_seed(seed);
-        prove_slab_circuit(&self.circuit, &[], &words, CONTEXT, PROFILE, PCS_MODE, &mut rng).map_err(ZkHolError::Circuit)
+        self.prove_in(CONTEXT, d, target, seed)
     }
 
     /// Verify a proof against this circuit's public shape.
     pub fn verify(&self, proof: &SlabCircuitProof) -> Result<(), ZkHolError> {
-        verify_slab_circuit(&self.circuit, &[], CONTEXT, PROFILE, PCS_MODE, proof).map_err(ZkHolError::Circuit)
+        self.verify_in(CONTEXT, proof)
+    }
+
+    /// [`Self::prove`] with the transcript bound to `context` instead of the default context.
+    pub fn prove_in(&self, context: &[u8], d: &Dag, target: u32, seed: [u8; 32]) -> Result<SlabCircuitProof, ZkHolError> {
+        check_dag(d).map_err(ZkHolError::Check)?;
+        let words = self.witness(d, target)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit(&self.circuit, &[], &words, context, PROFILE, PCS_MODE, &mut rng).map_err(ZkHolError::Circuit)
+    }
+
+    /// [`Self::verify`] for a proof bound to `context`.
+    pub fn verify_in(&self, context: &[u8], proof: &SlabCircuitProof) -> Result<(), ZkHolError> {
+        verify_slab_circuit(&self.circuit, &[], context, PROFILE, PCS_MODE, proof).map_err(ZkHolError::Circuit)
+    }
+
+    /// The `SLBC` and `ZHSH` bytes the circuit was pinned from.
+    pub fn artifacts(&self) -> (&[u8], &[u8]) {
+        (&self.slbc, &self.shape_bytes)
+    }
+
+    /// Prove that step `target` of `d` is derivable, in end-to-end zero knowledge under `SLBZ` v2
+    /// (`Ring243` Tier-0 + `Ring71` `LNP-Lite` + `OuterLab`).
+    pub fn prove_slbz_v2(
+        &self,
+        d: &Dag,
+        target: u32,
+        tier: SecurityTier,
+        seed: [u8; 32],
+    ) -> Result<SlabCircuitSlbzProof, ZkHolError> {
+        check_dag(d).map_err(ZkHolError::Check)?;
+        let words = self.witness(d, target)?;
+        let mut rng = XofRng::from_seed(seed);
+        prove_slab_circuit_slbz_v2(&self.circuit, &[], &words, CONTEXT, tier, &mut rng).map_err(ZkHolError::Slbz)
+    }
+
+    /// Verify an `SLBZ` v2 proof against this circuit's public shape at `tier`.
+    pub fn verify_slbz_v2(&self, tier: SecurityTier, proof: &SlabCircuitSlbzProof) -> Result<(), ZkHolError> {
+        verify_slab_circuit_slbz_v2(&self.circuit, &[], CONTEXT, tier, proof).map_err(ZkHolError::Slbz)
     }
 }
 
@@ -857,6 +902,59 @@ mod tests {
             verify_slab_circuit(&c.circuit, &[], b"another context", PROFILE, PCS_MODE, &proof).is_err(),
             "another context is rejected"
         );
+    }
+
+    #[test]
+    fn zkhol_slab_slbz_v2_prove_verify_and_measure() {
+        let (d, last) = sample_dag();
+        let c = ZkHolCircuit::default_pinned().unwrap();
+        let tier = SecurityTier::Everyday80;
+        // Warm up transparent CRS cache before timing prove & verify.
+        let params = dsig_compress::slab_circuit_slbz_params(c.circuit(), &[], tier).unwrap();
+
+        let t0 = Instant::now();
+        let proof = c.prove_slbz_v2(&d, last, tier, [0x47; 32]).unwrap();
+        let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let wire = proof.to_bytes(&params);
+        let decoded = SlabCircuitSlbzProof::from_bytes(&params, &wire).unwrap();
+        assert_eq!(decoded, proof);
+
+        let t1 = Instant::now();
+        c.verify_slbz_v2(tier, &decoded).unwrap();
+        let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let sizes = proof.bytes(&params);
+        let open_sizes = proof.opening.bytes(&params);
+        eprintln!(
+            "zkhol SLBZ v2 [Everyday80]: bit_vars={} cop_bits={} | total={} B ({:.2} KiB) | wire={} B ({:.2} KiB) | \
+             and={} B shout={} B ({} tables) wiring={} B slbz_opening={} B ({:.2} KiB) | prove={:.1} ms verify={:.1} ms | \
+             slbz_parts={:?}",
+            params.bit_vars,
+            params.shape.cop_bits_len,
+            sizes.total(),
+            sizes.total() as f64 / 1024.0,
+            sizes.wire_total,
+            sizes.wire_total as f64 / 1024.0,
+            sizes.and_proof,
+            sizes.shout_proofs,
+            proof.shout_proofs.len(),
+            sizes.wiring_proof,
+            sizes.slbz_opening,
+            sizes.slbz_opening as f64 / 1024.0,
+            prove_ms,
+            verify_ms,
+            open_sizes,
+        );
+
+        let mut bad = proof.clone();
+        bad.and_proof.seg_val ^= dsig_binfield::BinExt::ONE;
+        assert!(c.verify_slbz_v2(tier, &bad).is_err());
+        let mut bad = proof.clone();
+        bad.opening.blinded_parity[0] += 1;
+        assert!(c.verify_slbz_v2(tier, &bad).is_err());
+        assert!(c.verify_slbz_v2(SecurityTier::Standard128, &proof).is_err());
+        assert!(verify_slab_circuit_slbz_v2(c.circuit(), &[], b"other-ctx", tier, &proof).is_err());
     }
 
     /// Each corrupted DAG, written with the honest shape, leaves the circuit unsatisfied.

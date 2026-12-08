@@ -1,0 +1,672 @@
+import PanZk.Bushel.Footprint
+import PanZk.Bushel.CompiledExamples
+
+/-! # `PanZk.Bushel.SparseCompile` — a compiled operation over a few cells of a large object
+
+`compileBushelProg` compiles an operation over `ncells` cells and its circuit loads every one of
+them. An object with `2 ^ depth` cells is committed by `mroot` and never loaded. A
+`SparseBushelOp` binds a compiled operation to the cells of such an object it touches: slot `j`
+of the operation is cell `cellMap[j]` of the object, and the indices are distinct.
+
+* `project` reads the touched cells of a store and `scatter` writes them back.
+  `scatter_of_not_mem`: every other cell is as it was.
+* `verifyOpens` checks one opening per touched cell against the root, and `sparseVerify` is the
+  verifier of a turn: the openings, then one `updateFields` entry for each cell of
+  `writtenCells`, carrying the word the circuit left on that cell's output port.
+* **`sparseBushelOp_wprg_merkle_sound`**: a satisfying trace of the compiled circuit whose input
+  cells are the opened words, whose accept port is `1` and whose output cells are `post`, with a
+  batch `sparseVerify` accepts against the root of `store`, shows that `BushelProg.run` on the
+  projected cells commits `post` and that the new root is the root of `scatter store cellMap
+  post`, or exhibits a `MerkleCollision`.
+* `sparseBushelOp_wprg_reject_sound`: a trace whose accept port is `0` shows the run refused.
+* `sparseBushelOp_honest_accepted`: the honest prover's openings and updates are accepted and
+  end at that root.
+* `mfold_some_length` and `sparseVerifyHashes_le`: an accepted path has `depth` siblings, and the
+  verifier folds one path for each opened cell and two for each written cell, at most
+  `3 * ncells * depth` node hashes whatever `2 ^ depth` is.
+
+`tabSparse16` and `tabSparse20` place the ten cells of the escrow operation in objects of
+`2 ^ 16` and `2 ^ 20` cells. -/
+
+namespace PanZk.Bushel
+
+open PanZk.Pancake
+open PanZk.Compile PanZk.Compile.Proc
+open PanZk.Zkvm.WordCompile
+open Examples
+
+set_option autoImplicit false
+
+/-! ## Indexed lists -/
+
+theorem getD_eq_getElem_nat (ks : List Nat) (j : Nat) (h : j < ks.length) :
+    ks.getD j 0 = ks[j] := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+theorem getD_mem_nat (ks : List Nat) (j : Nat) (h : j < ks.length) : ks.getD j 0 ∈ ks := by
+  rw [getD_eq_getElem_nat ks j h]
+  exact List.getElem_mem h
+
+theorem exists_getD_of_mem_nat (ks : List Nat) (i : Nat) (h : i ∈ ks) :
+    ∃ j, j < ks.length ∧ ks.getD j 0 = i := by
+  obtain ⟨j, hj, e⟩ := List.getElem_of_mem h
+  exact ⟨j, hj, by rw [getD_eq_getElem_nat ks j hj, e]⟩
+
+/-- Distinct entries sit at distinct positions. -/
+theorem getD_inj_of_nodup : ∀ (ks : List Nat) (a b : Nat), ks.Nodup → a < ks.length →
+    b < ks.length → ks.getD a 0 = ks.getD b 0 → a = b
+  | [], _, _, _, h, _, _ => by simp at h
+  | _ :: _, 0, 0, _, _, _, _ => rfl
+  | k :: ks, 0, b + 1, hnd, _, hb, e => by
+    have hm := getD_mem_nat ks b (by simpa using hb)
+    have e' : k = ks.getD b 0 := by simpa using e
+    rw [← e'] at hm
+    exact absurd hm (List.nodup_cons.mp hnd).1
+  | k :: ks, a + 1, 0, hnd, ha, _, e => by
+    have hm := getD_mem_nat ks a (by simpa using ha)
+    have e' : ks.getD a 0 = k := by simpa using e
+    rw [e'] at hm
+    exact absurd hm (List.nodup_cons.mp hnd).1
+  | _ :: ks, a + 1, b + 1, hnd, ha, hb, e => by
+    have := getD_inj_of_nodup ks a b (List.nodup_cons.mp hnd).2 (by simpa using ha)
+      (by simpa using hb) (by simpa using e)
+    omega
+
+theorem getD_map_at (store : Nat → BitVec 64) (ks : List Nat) (j : Nat) (h : j < ks.length) :
+    (ks.map store).getD j 0 = store (ks.getD j 0) := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+/-! ## Reading and writing the touched cells -/
+
+/-- The words of a store at the listed cells. -/
+def project (store : Nat → BitVec 64) (cellMap : List Nat) : List (BitVec 64) :=
+  cellMap.map store
+
+/-- Write the listed cells: `vs[j]` to cell `ks[j]`. -/
+def scatter (store : Nat → BitVec 64) : List Nat → List (BitVec 64) → Nat → BitVec 64
+  | [], _ => store
+  | _ :: _, [] => store
+  | k :: ks, v :: vs => fun i => if i = k then v else scatter store ks vs i
+
+/-- **A cell that is not listed is as it was.** -/
+theorem scatter_of_not_mem (store : Nat → BitVec 64) : ∀ (ks : List Nat) (vs : List (BitVec 64))
+    (i : Nat), i ∉ ks → scatter store ks vs i = store i
+  | [], _, _, _ => rfl
+  | _ :: _, [], _, _ => rfl
+  | k :: ks, v :: vs, i, h => by
+    have hne : i ≠ k := fun e => h (by rw [e]; exact List.mem_cons_self)
+    show (if i = k then v else scatter store ks vs i) = store i
+    rw [ite_neg' hne]
+    exact scatter_of_not_mem store ks vs i fun m => h (List.mem_cons_of_mem _ m)
+
+/-- A listed cell holds its word. -/
+theorem scatter_getD (store : Nat → BitVec 64) : ∀ (ks : List Nat) (vs : List (BitVec 64))
+    (j : Nat), ks.Nodup → ks.length = vs.length → j < ks.length →
+    scatter store ks vs (ks.getD j 0) = vs.getD j 0
+  | [], _, _, _, _, h => by simp at h
+  | _ :: _, [], _, _, hl, _ => by simp at hl
+  | k :: ks, v :: vs, 0, _, _, _ => by
+    show (if (k :: ks).getD 0 0 = k then v else _) = (v :: vs).getD 0 0
+    simp
+  | k :: ks, v :: vs, j + 1, hnd, hl, hj => by
+    have hj' : j < ks.length := by simpa using hj
+    have hne : ks.getD j 0 ≠ k := fun e =>
+      (List.nodup_cons.mp hnd).1 (by rw [← e]; exact getD_mem_nat ks j hj')
+    show (if (k :: ks).getD (j + 1) 0 = k then v else scatter store ks vs ((k :: ks).getD (j + 1) 0)) =
+      (v :: vs).getD (j + 1) 0
+    rw [List.getD_cons_succ, List.getD_cons_succ, ite_neg' hne]
+    exact scatter_getD store ks vs j (List.nodup_cons.mp hnd).2 (by simpa using hl) hj'
+
+/-! ## Batches of writes with distinct keys -/
+
+theorem updAll_skip : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (i : Nat),
+    (∀ e ∈ kvs, e.1 ≠ i) → updAll w kvs i = w i
+  | [], _, _, _ => rfl
+  | (k, v) :: r, w, i, h => by
+    show updAll (upd w k v) r i = w i
+    rw [updAll_skip r (upd w k v) i fun e he => h e (List.mem_cons_of_mem _ he)]
+    exact ite_neg' (fun e => h (k, v) List.mem_cons_self e.symm) _ _
+
+theorem updAll_last : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (k : Nat)
+    (v : BitVec 64), w k = v → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
+  | [], _, _, _, hw, _ => hw
+  | (k', v') :: r, w, k, v, hw, h => by
+    show updAll (upd w k' v') r k = v
+    refine updAll_last r _ k v ?_ fun e he => h e (List.mem_cons_of_mem _ he)
+    show (if k = k' then v' else w k) = v
+    by_cases e : k = k'
+    · rw [ite_pos' e]
+      exact h (k', v') List.mem_cons_self e.symm
+    · rw [ite_neg' e]
+      exact hw
+
+theorem updAll_hit : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64) (k : Nat)
+    (v : BitVec 64), (k, v) ∈ kvs → (∀ e ∈ kvs, e.1 = k → e.2 = v) → updAll w kvs k = v
+  | [], _, _, _, hm, _ => by simp at hm
+  | (k', v') :: r, w, k, v, hm, h => by
+    show updAll (upd w k' v') r k = v
+    rcases List.mem_cons.mp hm with e | hr
+    · cases e
+      exact updAll_last r _ k' v' (ite_pos' rfl _ _) fun e he => h e (List.mem_cons_of_mem _ he)
+    · exact updAll_hit r _ k v hr fun e he => h e (List.mem_cons_of_mem _ he)
+
+/-- **Writing some of the listed cells is writing all of them**, when the cells left out already
+hold their word. -/
+theorem updAll_writes_eq_scatter (store : Nat → BitVec 64) (ks : List Nat)
+    (post : List (BitVec 64)) (js : List Nat) (hnd : ks.Nodup) (hlen : ks.length = post.length)
+    (hjs : ∀ j ∈ js, j < ks.length)
+    (hframe : ∀ j, j < ks.length → j ∉ js → post.getD j 0 = store (ks.getD j 0)) (i : Nat) :
+    updAll store (js.map fun j => (ks.getD j 0, post.getD j 0)) i = scatter store ks post i := by
+  by_cases hi : i ∈ ks
+  · obtain ⟨j, hj, rfl⟩ := exists_getD_of_mem_nat ks i hi
+    rw [scatter_getD store ks post j hnd hlen hj]
+    by_cases hm : j ∈ js
+    · refine updAll_hit _ store _ _ (List.mem_map.mpr ⟨j, hm, rfl⟩) fun e he hk => ?_
+      obtain ⟨j', hj', rfl⟩ := List.mem_map.mp he
+      have e' : j' = j := getD_inj_of_nodup ks j' j hnd (hjs j' hj') hj hk
+      rw [e']
+    · rw [updAll_skip _ store _ fun e he hk => by
+        obtain ⟨j', hj', rfl⟩ := List.mem_map.mp he
+        have e' : j' = j := getD_inj_of_nodup ks j' j hnd (hjs j' hj') hj hk
+        exact hm (e' ▸ hj')]
+      exact (hframe j hj hm).symm
+  · rw [scatter_of_not_mem store ks post i hi, updAll_skip _ store _ fun e he hk => by
+      obtain ⟨j', hj', rfl⟩ := List.mem_map.mp he
+      exact hi (hk ▸ getD_mem_nat ks j' (hjs j' hj'))]
+
+/-! ## Openings of the touched cells -/
+
+section Merkle
+
+variable {D : Type} (leaf : BitVec 64 → D) (node : D → D → D)
+
+/-- **An accepted path has one sibling per level.** -/
+theorem mfold_some_length : ∀ (d k : Nat) (v : BitVec 64) (path : List D) (r : D),
+    mfold leaf node d k v path = some r → path.length = d
+  | 0, _, _, [], _, _ => rfl
+  | 0, _, _, _ :: _, _, h => by simp [mfold] at h
+  | _ + 1, _, _, [], _, h => by simp [mfold] at h
+  | d + 1, k, v, sib :: rest, r, h => by
+    simp only [mfold] at h
+    split at h
+    · cases hm : mfold leaf node d k v rest with
+      | none => simp [hm] at h
+      | some x => simp [mfold_some_length d k v rest x hm]
+    · cases hm : mfold leaf node d (k - 2 ^ d) v rest with
+      | none => simp [hm] at h
+      | some x => simp [mfold_some_length d (k - 2 ^ d) v rest x hm]
+
+theorem proveUpdates_writes (d : Nat) : ∀ (kvs : List (Nat × BitVec 64)) (w : Nat → BitVec 64),
+    (proveUpdates leaf node d w kvs).map (fun e => (e.1, e.2.2.1)) = kvs
+  | [], _ => rfl
+  | (k, v) :: r, w => by
+    show (k, v) :: (proveUpdates leaf node d (upd w k v) r).map (fun e => (e.1, e.2.2.1)) =
+      (k, v) :: r
+    rw [proveUpdates_writes d r]
+
+variable [DecidableEq D]
+
+/-- Check one opening per listed cell against `root`. -/
+def verifyOpens (d : Nat) (root : D) : List Nat → List (BitVec 64 × List D) → Bool
+  | [], [] => true
+  | [], _ :: _ => false
+  | _ :: _, [] => false
+  | k :: ks, o :: os =>
+    decide (mfold leaf node d k o.1 o.2 = some root) && verifyOpens d root ks os
+
+/-- The honest openings of the listed cells. -/
+def openCells (d : Nat) (store : Nat → BitVec 64) (ks : List Nat) : List (BitVec 64 × List D) :=
+  ks.map fun k => (store k, mpath leaf node d store k)
+
+theorem verifyOpens_openCells (d : Nat) (store : Nat → BitVec 64) : ∀ (ks : List Nat),
+    (∀ k ∈ ks, k < 2 ^ d) →
+    verifyOpens leaf node d (mroot leaf node d store) ks (openCells leaf node d store ks) = true
+  | [], _ => rfl
+  | k :: ks, h => by
+    show (decide (mfold leaf node d k (store k) (mpath leaf node d store k) =
+        some (mroot leaf node d store)) &&
+      verifyOpens leaf node d (mroot leaf node d store) ks (openCells leaf node d store ks)) = true
+    rw [verifyOpens_openCells d store ks fun k' hk' => h k' (List.mem_cons_of_mem _ hk'),
+      mfold_mpath leaf node d store k (h k List.mem_cons_self)]
+    simp
+
+omit [DecidableEq D] in
+theorem openCells_values (d : Nat) (store : Nat → BitVec 64) (ks : List Nat) :
+    (openCells leaf node d store ks).map Prod.fst = project store ks := by
+  simp [openCells, project, List.map_map, Function.comp_def]
+
+/-- **Accepted openings are the words of the store**, or the hashes collide. -/
+theorem verifyOpens_sound (d : Nat) (store : Nat → BitVec 64) : ∀ (ks : List Nat)
+    (os : List (BitVec 64 × List D)), (∀ k ∈ ks, k < 2 ^ d) →
+    verifyOpens leaf node d (mroot leaf node d store) ks os = true →
+    os.map Prod.fst = project store ks ∨ MerkleCollision leaf node
+  | [], [], _, _ => .inl rfl
+  | [], _ :: _, _, h => by simp [verifyOpens] at h
+  | _ :: _, [], _, h => by simp [verifyOpens] at h
+  | k :: ks, o :: os, hk, h => by
+    simp only [verifyOpens, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases mfold_binding leaf node d store k o.1 o.2 (hk k List.mem_cons_self) h.1 with
+      ⟨hv, _⟩ | hc
+    · rcases verifyOpens_sound d store ks os (fun k' hk' => hk k' (List.mem_cons_of_mem _ hk'))
+          h.2 with ht | hc
+      · refine .inl ?_
+        show o.1 :: os.map Prod.fst = store k :: project store ks
+        rw [hv, ht]
+      · exact .inr hc
+    · exact .inr hc
+
+end Merkle
+
+/-! ## Sparse operations -/
+
+/-- A compiled operation and the cells of a `2 ^ depth` object it runs on: slot `j` of the
+operation is cell `cellMap[j]`. -/
+structure SparseBushelOp where
+  sg : ProgSig
+  prog : BushelProg
+  hOk : prog.ok sg = true
+  depth : Nat
+  cellMap : List Nat
+  hLen : cellMap.length = sg.ncells
+  hLt : ∀ k ∈ cellMap, k < 2 ^ depth
+  hNodup : cellMap.Nodup
+
+namespace SparseBushelOp
+
+/-- The writes of a turn that left `post` in the operation's cells: one for each cell the
+operation can write. -/
+def writes (op : SparseBushelOp) (post : List (BitVec 64)) : List (Nat × BitVec 64) :=
+  (writtenCells op.sg op.prog).map fun j => (op.cellMap.getD j 0, post.getD j 0)
+
+theorem writes_lt (op : SparseBushelOp) (post : List (BitVec 64)) :
+    ∀ e ∈ op.writes post, e.1 < 2 ^ op.depth := by
+  intro e he
+  obtain ⟨j, hj, rfl⟩ := List.mem_map.mp he
+  exact op.hLt _ (getD_mem_nat _ _ (by rw [op.hLen]; exact writtenCells_lt _ _ j hj))
+
+end SparseBushelOp
+
+/-- Node hashes the verifier of a turn evaluates: one path for each opened cell and two for each
+written cell. -/
+def sparseVerifyHashes (op : SparseBushelOp) : Nat :=
+  (op.sg.ncells + 2 * (writtenCells op.sg op.prog).length) * op.depth
+
+/-- **The verifier's work does not depend on the size of the object**, only on its depth. -/
+theorem sparseVerifyHashes_le (op : SparseBushelOp) :
+    sparseVerifyHashes op ≤ 3 * op.sg.ncells * op.depth := by
+  have h : (writtenCells op.sg op.prog).length ≤ op.sg.ncells := by
+    have := List.length_filter_le (fun j => op.prog.sets.contains (op.sg.nargs + j))
+      (List.range op.sg.ncells)
+    simpa [writtenCells] using this
+  unfold sparseVerifyHashes
+  exact Nat.mul_le_mul_right _ (by omega)
+
+/-- A cell the operation cannot write holds, after an accepted run, the word it held before. -/
+theorem BushelProg.run_unwritten (sg : ProgSig) (p : BushelProg) (args cells c : List Word)
+    (hargs : args.length = sg.nargs) (hcells : cells.length = sg.ncells)
+    (hrun : (p.run sg (opEnv args cells)).1 = some c) (j : Nat) (hj : j < sg.ncells)
+    (hn : j ∉ writtenCells sg p) : c.getD j 0 = cells.getD j 0 := by
+  have hlen : (opEnv args cells).length = sg.nargs + sg.ncells + 1 := by
+    simp [opEnv, hargs, hcells]
+    omega
+  have hc := BushelProg.run_cells sg p _ c (by omega) hrun
+  have h1 : c.getD j 0 = (p.run sg (opEnv args cells)).2.1.getD (sg.nargs + j) 0 := by
+    rw [hc]
+    simp [cellsOf, List.getD_eq_getElem?_getD, hj]
+  rw [h1, BushelProg.run_unset sg p _ _ (not_mem_sets_of_not_written sg p j hj hn) (by omega)]
+  show ((args ++ cells) ++ [0]).getD (sg.nargs + j) 0 = cells.getD j 0
+  rw [getD_lt _ _ _ _ (by simp [hargs, hcells]; omega), ← hargs]
+  exact getD_append_add args cells j
+
+section Verify
+
+variable {D : Type} [DecidableEq D] (leaf : BitVec 64 → D) (node : D → D → D)
+
+/-- **The verifier of a sparse turn.** Each touched cell is opened against `preRoot`; the update
+entries name exactly the cells the operation can write, with the words `post` holds for them;
+the root then advances entry by entry. -/
+def sparseVerify (op : SparseBushelOp) (preRoot : D) (opens : List (BitVec 64 × List D))
+    (post : List (BitVec 64)) (entries : List (Nat × BitVec 64 × BitVec 64 × List D)) : Option D :=
+  if verifyOpens leaf node op.depth preRoot op.cellMap opens = true ∧
+      entries.map (fun e => (e.1, e.2.2.1)) = op.writes post then
+    updateFields leaf node op.depth preRoot entries
+  else none
+
+/-- The honest prover's update entries. -/
+def sparseEntries (op : SparseBushelOp) (store : Nat → BitVec 64) (post : List (BitVec 64)) :
+    List (Nat × BitVec 64 × BitVec 64 × List D) :=
+  proveUpdates leaf node op.depth store (op.writes post)
+
+/-- The projected run of an accepted trace, and the frame of its cells. -/
+theorem sparse_run_frame (op : SparseBushelOp) (store : Nat → BitVec 64) (args : List Word)
+    (post : List (BitVec 64)) (hargs : args.length = op.sg.nargs)
+    (hrun : (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = some post) (i : Nat) :
+    updAll store (op.writes post) i = scatter store op.cellMap post i := by
+  have hpl : post.length = op.sg.ncells := BushelProg.run_cells_length op.sg op.prog _ post hrun
+  refine updAll_writes_eq_scatter store op.cellMap post _ op.hNodup (by rw [op.hLen, hpl])
+    (fun j hj => by rw [op.hLen]; exact writtenCells_lt _ _ j hj) (fun j hj hn => ?_) i
+  rw [BushelProg.run_unwritten op.sg op.prog args (project store op.cellMap) post hargs
+    (by simp [project, op.hLen]) hrun j (by rw [← op.hLen]; exact hj) hn]
+  exact getD_map_at store op.cellMap j hj
+
+/-- **Sparse Merkle `WPRG` soundness.** Take a satisfying trace of the compiled circuit of the
+operation whose input cells are the opened words, whose accept port carries `1` and whose
+output cell ports carry `post`. If `sparseVerify` accepts the openings and the update entries
+against the root of `store` and returns `postRoot`, then the hashes collide, or
+
+* `BushelProg.run` on the cells of `store` at `cellMap` commits `post`;
+* `postRoot` is the root of `scatter store cellMap post`;
+* every cell outside `cellMap` holds in that store the word it held in `store`, and cell
+  `cellMap[j]` holds `post[j]`.
+
+The verifier folds `ncells + 2 * |writtenCells|` paths (`sparseVerifyHashes_le`) and never reads
+another cell. -/
+theorem sparseBushelOp_wprg_merkle_sound (op : SparseBushelOp) (store : Nat → BitVec 64)
+    (args tmp : List Word) (clock : Word) (opens : List (BitVec 64 × List D))
+    (post : List (BitVec 64)) (entries : List (Nat × BitVec 64 × BitVec 64 × List D))
+    (postRoot : D) (hargs : args.length = op.sg.nargs) (htmp : tmp.length = progTmp op.sg op.prog)
+    (hcl : 1 + (op.prog.run op.sg (opEnv args (opens.map Prod.fst))).2.2 ≤ clock.toNat)
+    (w : Nat → BitVec 64) (hsat : (progCircuit op.sg op.prog).Sat w)
+    (hin : ∀ i : Fin (nPortsP (progLayout op.sg op.prog)),
+      (w i.val).toNat =
+        encodeP (progLayout op.sg op.prog) (progIn args (opens.map Prod.fst) tmp clock) i)
+    (hacc : w ((progCircuit op.sg op.prog).outputOffset +
+      (nPorts (progLayout op.sg op.prog) + 1)) = 1#64)
+    (hpostLen : post.length = op.sg.ncells)
+    (hpost : ∀ k, k < op.sg.ncells →
+      post.getD k 0 = w ((progCircuit op.sg op.prog).outputOffset +
+        ((progLayout op.sg op.prog).nvars + k)))
+    (hver : sparseVerify leaf node op (mroot leaf node op.depth store) opens post entries =
+      some postRoot) :
+    MerkleCollision leaf node ∨
+      ((op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = some post ∧
+        postRoot = mroot leaf node op.depth (scatter store op.cellMap post) ∧
+        (∀ i, i ∉ op.cellMap → scatter store op.cellMap post i = store i) ∧
+        ∀ j, j < op.sg.ncells → scatter store op.cellMap post (op.cellMap.getD j 0) =
+          post.getD j 0) := by
+  unfold sparseVerify at hver
+  split at hver
+  · rename_i hchk
+    obtain ⟨hop, hent⟩ := hchk
+    rcases verifyOpens_sound leaf node op.depth store op.cellMap opens op.hLt hop with hcells | hc
+    · have hcl' : (opens.map Prod.fst).length = op.sg.ncells := by
+        rw [hcells]
+        simp [project, op.hLen]
+      obtain ⟨hrv, hmem⟩ := compileBushelProg_wprg_ports op.sg op.prog op.hOk args
+        (opens.map Prod.fst) tmp clock hargs hcl' htmp hcl w hsat hin
+      rw [hacc] at hrv
+      cases hr : (op.prog.run op.sg (opEnv args (opens.map Prod.fst))).1 with
+      | none =>
+        rw [hr] at hrv
+        exact absurd hrv (by decide)
+      | some c =>
+        have hclen := BushelProg.run_cells_length op.sg op.prog _ c hr
+        have hpc : post = c := by
+          refine ext_getD (by rw [hpostLen, hclen]) fun i hi => ?_
+          have hi' : i < op.sg.ncells := by omega
+          rw [hpost i hi', hmem i hi', hr]
+          rfl
+        subst hpc
+        rw [hcells] at hr
+        have hkE : ∀ e ∈ entries, e.1 < 2 ^ op.depth := by
+          intro e he
+          have hm : (e.1, e.2.2.1) ∈ op.writes post := by
+            rw [← hent]
+            exact List.mem_map.mpr ⟨e, he, rfl⟩
+          exact op.writes_lt post _ hm
+        rcases updateFields_sound leaf node op.depth entries store postRoot hkE hver with
+          ⟨_, hroot⟩ | hc
+        · refine .inr ⟨hr, ?_, fun i hi => scatter_of_not_mem store _ _ i hi, fun j hj => ?_⟩
+          · rw [hroot, hent]
+            exact mroot_congr leaf node op.depth _ _ fun i _ =>
+              sparse_run_frame op store args post hargs hr i
+          · exact scatter_getD store op.cellMap post j op.hNodup (by rw [op.hLen, hpostLen])
+              (by rw [op.hLen]; exact hj)
+        · exact .inl hc
+    · exact .inl hc
+  · cases hver
+
+/-- **A refused run moves nothing.** A satisfying trace whose input cells open against the root
+of `store` and whose accept port carries `0` shows that `BushelProg.run` on the projected cells
+refuses, or the hashes collide. The verifier keeps the root it had. -/
+theorem sparseBushelOp_wprg_reject_sound (op : SparseBushelOp) (store : Nat → BitVec 64)
+    (args tmp : List Word) (clock : Word) (opens : List (BitVec 64 × List D))
+    (hargs : args.length = op.sg.nargs) (htmp : tmp.length = progTmp op.sg op.prog)
+    (hcl : 1 + (op.prog.run op.sg (opEnv args (opens.map Prod.fst))).2.2 ≤ clock.toNat)
+    (w : Nat → BitVec 64) (hsat : (progCircuit op.sg op.prog).Sat w)
+    (hin : ∀ i : Fin (nPortsP (progLayout op.sg op.prog)),
+      (w i.val).toNat =
+        encodeP (progLayout op.sg op.prog) (progIn args (opens.map Prod.fst) tmp clock) i)
+    (hacc : w ((progCircuit op.sg op.prog).outputOffset +
+      (nPorts (progLayout op.sg op.prog) + 1)) = 0#64)
+    (hop : verifyOpens leaf node op.depth (mroot leaf node op.depth store) op.cellMap opens =
+      true) :
+    MerkleCollision leaf node ∨
+      (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = none := by
+  rcases verifyOpens_sound leaf node op.depth store op.cellMap opens op.hLt hop with hcells | hc
+  · have hcl' : (opens.map Prod.fst).length = op.sg.ncells := by
+      rw [hcells]
+      simp [project, op.hLen]
+    obtain ⟨hrv, _⟩ := compileBushelProg_wprg_ports op.sg op.prog op.hOk args
+      (opens.map Prod.fst) tmp clock hargs hcl' htmp hcl w hsat hin
+    rw [hacc] at hrv
+    rw [hcells] at hrv
+    cases hr : (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 with
+    | none => exact .inr rfl
+    | some c =>
+      rw [hr] at hrv
+      have hrv' : (0#64 : BitVec 64) = 1#64 := hrv
+      exact absurd hrv' (by decide)
+  · exact .inl hc
+
+/-- **The honest prover is accepted.** When the run on the projected cells commits `post`, the
+openings of the touched cells and the update entries of the written ones pass `sparseVerify`,
+which returns the root of `scatter store cellMap post`. -/
+theorem sparseBushelOp_honest_accepted (op : SparseBushelOp) (store : Nat → BitVec 64)
+    (args : List Word) (post : List (BitVec 64)) (hargs : args.length = op.sg.nargs)
+    (hrun : (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = some post) :
+    sparseVerify leaf node op (mroot leaf node op.depth store)
+        (openCells leaf node op.depth store op.cellMap) post
+        (sparseEntries leaf node op store post) =
+      some (mroot leaf node op.depth (scatter store op.cellMap post)) := by
+  unfold sparseVerify sparseEntries
+  rw [ite_pos' ⟨verifyOpens_openCells leaf node op.depth store op.cellMap op.hLt,
+    proveUpdates_writes leaf node op.depth _ store⟩,
+    updateFields_proveUpdates leaf node op.depth _ store (op.writes_lt post)]
+  exact congrArg some (mroot_congr leaf node op.depth _ _ fun i _ =>
+    sparse_run_frame op store args post hargs hrun i)
+
+/-! ## Zero-knowledge sparse turns (witness-hiding `WPRG` verification) -/
+
+/-- Helper: two mapped lists agree pairwise when both projections match. -/
+private theorem list_map_pair_eq {α β γ δ : Type} (f₁ : α → γ) (f₂ : α → δ)
+    (g₁ : β → γ) (g₂ : β → δ) : ∀ (xs : List α) (ys : List β),
+    xs.map f₁ = ys.map g₁ → xs.map f₂ = ys.map g₂ →
+    xs.map (fun x => (f₁ x, f₂ x)) = ys.map (fun y => (g₁ y, g₂ y))
+  | [], [], _, _ => rfl
+  | [], _ :: _, h1, _ => by simp at h1
+  | _ :: _, [], h1, _ => by simp at h1
+  | x :: xs, y :: ys, h1, h2 => by
+    simp only [List.map_cons, List.cons.injEq] at h1 h2 ⊢
+    exact ⟨Prod.ext h1.1 h2.1, list_map_pair_eq f₁ f₂ g₁ g₂ xs ys h1.2 h2.2⟩
+
+/-- **The verifier of a ZK sparse turn (`apply_sparse_merkle_turn_zk`).** Unlike `sparseVerify`,
+this verifier does not receive the full `post` vector or evaluate `BushelProg.run` in the clear:
+it checks the cell openings against `preRoot`, checks that `entries` names the exact written
+cells of `op`, and folds `entries` to `postRoot`. Consistency of the written words with the
+opened cells (and any revealed arguments) is established by the hiding `WPRG` proof witness
+(`SparseZkWitness`). -/
+def sparseVerifyZk (op : SparseBushelOp) (preRoot : D) (opens : List (BitVec 64 × List D))
+    (entries : List (Nat × BitVec 64 × BitVec 64 × List D)) : Option D :=
+  if verifyOpens leaf node op.depth preRoot op.cellMap opens = true ∧
+      entries.map Prod.fst = (writtenCells op.sg op.prog).map (fun j => op.cellMap.getD j 0) then
+    updateFields leaf node op.depth preRoot entries
+  else none
+
+/-- Knowledge-extracted witness from a hiding `WordBundleZkProof` over `progCircuit op.sg op.prog`:
+only the opened input cells, the revealed arguments (`revealedMask`), the written output cell
+words of `entries`, and the accept port (`1#64`) are public; unrevealed arguments, `tmp` slots,
+unwritten output ports, and all interior circuit wires remain private to the prover. -/
+structure SparseZkWitness (op : SparseBushelOp) (revealedMask : Nat → Bool)
+    (pubArg : Nat → Word) (opens : List (BitVec 64 × List D))
+    (entries : List (Nat × BitVec 64 × BitVec 64 × List D)) where
+  args : List Word
+  tmp : List Word
+  clock : Word
+  w : Nat → BitVec 64
+  hargs : args.length = op.sg.nargs
+  hpub : ∀ i, i < op.sg.nargs → revealedMask i = true → args.getD i 0 = pubArg i
+  htmp : tmp.length = progTmp op.sg op.prog
+  hcl : 1 + (op.prog.run op.sg (opEnv args (opens.map Prod.fst))).2.2 ≤ clock.toNat
+  hsat : (progCircuit op.sg op.prog).Sat w
+  hin : ∀ i : Fin (nPortsP (progLayout op.sg op.prog)),
+    (w i.val).toNat =
+      encodeP (progLayout op.sg op.prog) (progIn args (opens.map Prod.fst) tmp clock) i
+  hacc : w ((progCircuit op.sg op.prog).outputOffset +
+    (nPorts (progLayout op.sg op.prog) + 1)) = 1#64
+  hwrit : entries.map (fun e => e.2.2.1) =
+    (writtenCells op.sg op.prog).map fun j =>
+      w ((progCircuit op.sg op.prog).outputOffset + ((progLayout op.sg op.prog).nvars + j))
+
+/-- **ZK Sparse Merkle `WPRG` soundness (`sparseBushelOp_zk_turn_sound`):**
+When `sparseVerifyZk` accepts the openings and written update entries against the root of `store`
+and a sound hiding `WPRG` proof yields a `SparseZkWitness` (leaving unrevealed arguments, `tmp`
+slots, and interior circuit wires private), then either the Merkle hashes collide, OR there exist
+full arguments `args` agreeing with `pubArg` on every revealed slot and post-cells `post` such
+that:
+* `BushelProg.run` on `(args, project store op.cellMap)` commits `post`;
+* `entries` writes the exact `op.writes post` cells;
+* `postRoot = mroot leaf node op.depth (scatter store op.cellMap post)`;
+* every cell outside `op.cellMap` is unchanged and every `op.cellMap[j]` holds `post[j]`. -/
+theorem sparseBushelOp_zk_turn_sound (op : SparseBushelOp) (store : Nat → BitVec 64)
+    (revealedMask : Nat → Bool) (pubArg : Nat → Word)
+    (opens : List (BitVec 64 × List D))
+    (entries : List (Nat × BitVec 64 × BitVec 64 × List D))
+    (postRoot : D)
+    (wit : SparseZkWitness op revealedMask pubArg opens entries)
+    (hver : sparseVerifyZk leaf node op (mroot leaf node op.depth store) opens entries =
+      some postRoot) :
+    MerkleCollision leaf node ∨
+      ∃ (args : List Word) (post : List (BitVec 64)),
+        args.length = op.sg.nargs ∧
+        (∀ i, i < op.sg.nargs → revealedMask i = true → args.getD i 0 = pubArg i) ∧
+        (op.prog.run op.sg (opEnv args (project store op.cellMap))).1 = some post ∧
+        entries.map (fun e => (e.1, e.2.2.1)) = op.writes post ∧
+        postRoot = mroot leaf node op.depth (scatter store op.cellMap post) ∧
+        (∀ i, i ∉ op.cellMap → scatter store op.cellMap post i = store i) ∧
+        ∀ j, j < op.sg.ncells → scatter store op.cellMap post (op.cellMap.getD j 0) =
+          post.getD j 0 := by
+  unfold sparseVerifyZk at hver
+  split at hver
+  · rename_i hchk
+    obtain ⟨hop, hkeys⟩ := hchk
+    rcases verifyOpens_sound leaf node op.depth store op.cellMap opens op.hLt hop with hcells | hc
+    · have hcl' : (opens.map Prod.fst).length = op.sg.ncells := by
+        rw [hcells]
+        simp [project, op.hLen]
+      obtain ⟨hrv, hmem⟩ := compileBushelProg_wprg_ports op.sg op.prog op.hOk wit.args
+        (opens.map Prod.fst) wit.tmp wit.clock wit.hargs hcl' wit.htmp wit.hcl wit.w wit.hsat wit.hin
+      rw [wit.hacc] at hrv
+      cases hr : (op.prog.run op.sg (opEnv wit.args (opens.map Prod.fst))).1 with
+      | none =>
+        rw [hr] at hrv
+        exact absurd hrv (by decide)
+      | some post =>
+        have hpostLen := BushelProg.run_cells_length op.sg op.prog _ post hr
+        have hvals : entries.map (fun e => e.2.2.1) =
+            (writtenCells op.sg op.prog).map (fun j => post.getD j 0) := by
+          rw [wit.hwrit]
+          refine List.map_congr_left fun j hj => ?_
+          have hjlt : j < op.sg.ncells := writtenCells_lt op.sg op.prog j hj
+          have hm := hmem j hjlt
+          rw [hr] at hm
+          exact hm
+        have hent : entries.map (fun e => (e.1, e.2.2.1)) = op.writes post :=
+          list_map_pair_eq Prod.fst (fun e => e.2.2.1)
+            (fun j => op.cellMap.getD j 0) (fun j => post.getD j 0)
+            entries (writtenCells op.sg op.prog) hkeys hvals
+        have hsp : sparseVerify leaf node op (mroot leaf node op.depth store) opens post entries =
+            some postRoot := by
+          unfold sparseVerify
+          rw [ite_pos' ⟨hop, hent⟩]
+          exact hver
+        have hpostPorts : ∀ k, k < op.sg.ncells →
+            post.getD k 0 = wit.w ((progCircuit op.sg op.prog).outputOffset +
+              ((progLayout op.sg op.prog).nvars + k)) := by
+          intro k hk
+          have hm := hmem k hk
+          rw [hr] at hm
+          exact hm.symm
+        rcases sparseBushelOp_wprg_merkle_sound leaf node op store wit.args wit.tmp wit.clock
+            opens post entries postRoot wit.hargs wit.htmp wit.hcl wit.w wit.hsat wit.hin wit.hacc
+            hpostLen hpostPorts hsp with hc | ⟨hrun, hroot, hframe, hget⟩
+        · exact .inl hc
+        · exact .inr ⟨wit.args, post, wit.hargs, wit.hpub, hrun, hent, hroot, hframe, hget⟩
+    · exact .inl hc
+  · cases hver
+
+/-- **Negative tooth: a tampered write-cell list is rejected by `sparseVerifyZk`.** -/
+theorem tooth_sparse_zk_wrong_write_cells_rejected (op : SparseBushelOp) (preRoot : D)
+    (opens : List (BitVec 64 × List D))
+    (entries : List (Nat × BitVec 64 × BitVec 64 × List D))
+    (hbad : entries.map Prod.fst ≠
+      (writtenCells op.sg op.prog).map (fun j => op.cellMap.getD j 0)) :
+    sparseVerifyZk leaf node op preRoot opens entries = none := by
+  unfold sparseVerifyZk
+  rw [ite_neg' (fun h => hbad h.2)]
+
+end Verify
+
+/-! ## The escrow operation in a large object -/
+
+/-- Ten cells of an object of `2 ^ 16`. -/
+def tabCellMap16 : List Nat := [5, 1000, 4097, 9000, 12345, 20000, 32768, 40000, 50001, 65535]
+
+/-- Ten cells of an object of `2 ^ 20`. -/
+def tabCellMap20 : List Nat :=
+  [7, 65536, 100003, 262144, 300000, 524287, 524288, 700001, 999999, 1048575]
+
+theorem tabProg_ok : tabProg.ok tabSg = true := by decide +kernel
+
+/-- The escrow operation over ten cells of a `2 ^ 16`-cell object. -/
+def tabSparse16 : SparseBushelOp where
+  sg := tabSg
+  prog := tabProg
+  hOk := tabProg_ok
+  depth := 16
+  cellMap := tabCellMap16
+  hLen := rfl
+  hLt := by decide
+  hNodup := by decide
+
+/-- The escrow operation over ten cells of a `2 ^ 20`-cell object. -/
+def tabSparse20 : SparseBushelOp where
+  sg := tabSg
+  prog := tabProg
+  hOk := tabProg_ok
+  depth := 20
+  cellMap := tabCellMap20
+  hLen := rfl
+  hLt := by decide
+  hNodup := by decide
+
+/-- The writes of an escrow turn in the `2 ^ 16` object: `expiry`, `settled`, `closed` and the
+two delta cells, at the cells they are mapped to. -/
+theorem tabSparse16_writes (post : List (BitVec 64)) :
+    tabSparse16.writes post =
+      [(9000, post.getD 3 0), (12345, post.getD 4 0), (20000, post.getD 5 0),
+        (50001, post.getD 8 0), (65535, post.getD 9 0)] := by
+  show (writtenCells tabSg tabProg).map _ = _
+  rw [tab_written_cells]
+  rfl
+
+/-- A turn on the `2 ^ 20` object costs the verifier at most `600` node hashes. -/
+theorem tabSparse20_hashes : sparseVerifyHashes tabSparse20 ≤ 600 :=
+  Nat.le_trans (sparseVerifyHashes_le tabSparse20) (by decide)
+
+#print axioms sparseBushelOp_wprg_merkle_sound
+#print axioms sparseBushelOp_wprg_reject_sound
+#print axioms sparseBushelOp_honest_accepted
+#print axioms sparseBushelOp_zk_turn_sound
+
+end PanZk.Bushel

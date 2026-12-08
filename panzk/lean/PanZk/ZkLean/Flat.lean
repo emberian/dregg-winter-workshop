@@ -5,8 +5,9 @@ The circuit's witness is three write-once tables of natural-number tuples:
 
 * **levels** `L` (4 fields: `tag ch1 ch2 val`): `zero`, `succ`, `max`, `imax` over earlier
   entries, each carrying its value `val` (levels are closed, so a level is its value);
-* **expressions** `E` (8 fields: `tag d1 ch1 ch2 ch3 d2 l1 l2`): one kernel `Expr` node per entry,
-  children at smaller handles;
+* **expressions** `E` (10 fields: `tag d1 ch1 ch2 ch3 d2 l1 l2 rng fvb`): one kernel `Expr` node
+  per entry, children at smaller handles, with an upper bound `rng` on its loose bound variable
+  range and `fvb` on its free variables, each checked against the children's (`RangeWF`);
 * **facts** `F` (17 fields: `cls g p1 … p7 a b c d n1 n2 n3 n4`): one judgement per row, its
   premises `p1 … p7` (and context `g`) at smaller row indices.
 
@@ -18,7 +19,7 @@ A fact row has a class (`cls`):
 | 1 `TY`   | `HasType T Γ a b` |
 | 2 `CTX`  | a local-context node (`nil`, `cdecl x a`, `ldecl x a b` over parent `p1`) |
 | 3 `MEM`  | `(ctx g).find? n1 = (ctx p1).head?` |
-| 4 `OP`   | `instAt` / `liftLoose` / `abstractAt` of `a` is `b` |
+| 4 `OP`   | `instAt` / `liftLoose` / `abstractAt` of `a` is `b` (one row when `a`'s bounds show it unchanged) |
 | 5 `IW`   | a prefix of an iota redex, built one argument at a time |
 | 6 `IS`   | a public iota schema (recursor, constructor, rule right-hand side, arities) |
 | 7 `AXC`  | a public `δ` fact `∀ Γ, DefEq T Γ a b` |
@@ -294,6 +295,101 @@ def ExprWF (E : Nat → Nat → Nat) (h : Nat) : Prop :=
   ((E h 0 = 4 ∨ E h 0 = 5 ∨ E h 0 = 6 ∨ E h 0 = 7) → E h 2 < h ∧ E h 3 < h) ∧
   (E h 0 = 7 → E h 4 < h) ∧ (E h 0 = 9 → E h 2 < h)
 
+/-! ## Expressions: range fields
+
+Fields `8` and `9` of an entry bound its loose bound variables and its free variables: every
+entry stores upper bounds no smaller than its children's (under a binder, the body's range less
+one), checked locally against the children's fields. A substitution whose cutoff is at or above
+an entry's range, or an abstraction of a variable at or above its free-variable bound, is then
+the identity in one fact row (`kOpKeep`, `kOpAbsKeep`) instead of a walk of the subterm. -/
+
+/-- Entry `h` bounds its expression's loose bound variables (field `8`) and free variables
+(field `9`). -/
+def RangeWF (L E : Nat → Nat → Nat) (h : Nat) : Prop :=
+  (denE L E h).bvarRange ≤ E h 8 ∧ ∀ y, (denE L E h).hasFVarId y = true → y < E h 9
+
+/-- The local range rule of entry `h`, over its children's range fields. -/
+def ExprRangeLocal (E : Nat → Nat → Nat) (h : Nat) : Prop :=
+  E h 0 ≤ 9 ∧ (E h 0 = 0 → E h 1 < E h 8) ∧ (E h 0 = 1 → E h 1 < E h 9) ∧
+  (E h 0 = 4 → E (E h 2) 8 ≤ E h 8 ∧ E (E h 3) 8 ≤ E h 8 ∧ E (E h 2) 9 ≤ E h 9 ∧ E (E h 3) 9 ≤ E h 9) ∧
+  ((E h 0 = 5 ∨ E h 0 = 6) →
+    E (E h 2) 8 ≤ E h 8 ∧ E (E h 3) 8 ≤ E h 8 + 1 ∧ E (E h 2) 9 ≤ E h 9 ∧ E (E h 3) 9 ≤ E h 9) ∧
+  (E h 0 = 7 → E (E h 2) 8 ≤ E h 8 ∧ E (E h 3) 8 ≤ E h 8 ∧ E (E h 4) 8 ≤ E h 8 + 1 ∧
+    E (E h 2) 9 ≤ E h 9 ∧ E (E h 3) 9 ≤ E h 9 ∧ E (E h 4) 9 ≤ E h 9) ∧
+  (E h 0 = 9 → E (E h 2) 8 ≤ E h 8 ∧ E (E h 2) 9 ≤ E h 9)
+
+/-- Local range rules over well-formed entries give true bounds (induction on the handle). -/
+theorem rangeWF_of_local (L E : Nat → Nat → Nat) (cap : Nat) (hwf : ∀ h < cap, ExprWF E h)
+    (hloc : ∀ h < cap, ExprRangeLocal E h) : ∀ h < cap, RangeWF L E h := by
+  intro h
+  induction h using Nat.strongRecOn with
+  | ind h ih =>
+    intro hh
+    obtain ⟨hw1, hw2, hw3⟩ := hwf h hh
+    obtain ⟨ht9, hb, hf, ha, hbi, hle, hpr⟩ := hloc h hh
+    have tg : E h 0 = 0 ∨ E h 0 = 1 ∨ E h 0 = 2 ∨ E h 0 = 3 ∨ E h 0 = 4 ∨ E h 0 = 5 ∨ E h 0 = 6 ∨
+        E h 0 = 7 ∨ E h 0 = 8 ∨ E h 0 = 9 := by omega
+    rcases tg with t | t | t | t | t | t | t | t | t | t
+    · rw [RangeWF, denE_bvar L E t]
+      exact ⟨by simp only [Expr.bvarRange]; have := hb t; omega, fun y hy => by simp [Expr.hasFVarId] at hy⟩
+    · rw [RangeWF, denE_fvar L E t]
+      refine ⟨by simp [Expr.bvarRange], fun y hy => ?_⟩
+      simp only [Expr.hasFVarId, beq_iff_eq] at hy
+      have := hf t; omega
+    · rw [RangeWF, denE_sort L E t]; exact ⟨by simp [Expr.bvarRange], fun y hy => by simp [Expr.hasFVarId] at hy⟩
+    · rw [RangeWF, denE_const L E t]; exact ⟨by simp [Expr.bvarRange], fun y hy => by simp [Expr.hasFVarId] at hy⟩
+    · obtain ⟨c1, c2⟩ := hw1 (Or.inl t)
+      obtain ⟨r1, f1⟩ := ih _ c1 (by omega)
+      obtain ⟨r2, f2⟩ := ih _ c2 (by omega)
+      obtain ⟨a1, a2, a3, a4⟩ := ha t
+      rw [RangeWF, denE_app L E t c1 c2]
+      refine ⟨by simp only [Expr.bvarRange]; omega, fun y hy => ?_⟩
+      simp only [Expr.hasFVarId, Bool.or_eq_true] at hy
+      rcases hy with hy | hy
+      · have := f1 y hy; omega
+      · have := f2 y hy; omega
+    · obtain ⟨c1, c2⟩ := hw1 (Or.inr (Or.inl t))
+      obtain ⟨r1, f1⟩ := ih _ c1 (by omega)
+      obtain ⟨r2, f2⟩ := ih _ c2 (by omega)
+      obtain ⟨a1, a2, a3, a4⟩ := hbi (Or.inl t)
+      rw [RangeWF, denE_lam L E t c1 c2]
+      refine ⟨by simp only [Expr.bvarRange]; omega, fun y hy => ?_⟩
+      simp only [Expr.hasFVarId, Bool.or_eq_true] at hy
+      rcases hy with hy | hy
+      · have := f1 y hy; omega
+      · have := f2 y hy; omega
+    · obtain ⟨c1, c2⟩ := hw1 (Or.inr (Or.inr (Or.inl t)))
+      obtain ⟨r1, f1⟩ := ih _ c1 (by omega)
+      obtain ⟨r2, f2⟩ := ih _ c2 (by omega)
+      obtain ⟨a1, a2, a3, a4⟩ := hbi (Or.inr t)
+      rw [RangeWF, denE_forallE L E t c1 c2]
+      refine ⟨by simp only [Expr.bvarRange]; omega, fun y hy => ?_⟩
+      simp only [Expr.hasFVarId, Bool.or_eq_true] at hy
+      rcases hy with hy | hy
+      · have := f1 y hy; omega
+      · have := f2 y hy; omega
+    · obtain ⟨c1, c2⟩ := hw1 (Or.inr (Or.inr (Or.inr t)))
+      have c3 := hw2 t
+      obtain ⟨r1, f1⟩ := ih _ c1 (by omega)
+      obtain ⟨r2, f2⟩ := ih _ c2 (by omega)
+      obtain ⟨r3, f3⟩ := ih _ c3 (by omega)
+      obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hle t
+      rw [RangeWF, denE_letE L E t c1 c2 c3]
+      refine ⟨by simp only [Expr.bvarRange]; omega, fun y hy => ?_⟩
+      simp only [Expr.hasFVarId, Bool.or_eq_true] at hy
+      rcases hy with (hy | hy) | hy
+      · have := f1 y hy; omega
+      · have := f2 y hy; omega
+      · have := f3 y hy; omega
+    · rw [RangeWF, denE_lit L E t]; exact ⟨by simp [Expr.bvarRange], fun y hy => by simp [Expr.hasFVarId] at hy⟩
+    · have c1 := hw3 t
+      obtain ⟨r1, f1⟩ := ih _ c1 (by omega)
+      obtain ⟨a1, a2⟩ := hpr t
+      rw [RangeWF, denE_proj L E t c1]
+      refine ⟨by simp only [Expr.bvarRange]; omega, fun y hy => ?_⟩
+      simp only [Expr.hasFVarId] at hy
+      have := f1 y hy; omega
+
 
 /-! ## Operations on denotations -/
 
@@ -409,10 +505,10 @@ structure KEnv (T : TCtx) (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : P
   c : ∀ n, ρ (.c n) = n % 2 ^ 64
   me : ρ .me = r % 2 ^ 64
   rF : ∀ k j, k < 8 → j < 17 → ρ (.rd k j) = tb.F (tb.F r (k + 1)) j
-  rE0 : ∀ j, j < 8 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
-  rE1 : ∀ j, j < 8 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
-  rE2 : ∀ j, j < 8 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
-  rE3 : ∀ j, j < 8 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
+  rE0 : ∀ j, j < 10 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
+  rE1 : ∀ j, j < 10 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
+  rE2 : ∀ j, j < 10 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
+  rE3 : ∀ j, j < 10 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
   aE0 : ρ (.ra 0) < capE
   aE1 : ρ (.ra 1) < capE
   aE2 : ρ (.ra 2) < capE
@@ -425,6 +521,7 @@ structure KEnv (T : TCtx) (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : P
   ih : ∀ r' < r, RowSem T tb r'
   wL : ∀ h < capL, LvlWF tb.L h
   wE : ∀ h < capE, ExprWF tb.E h
+  rng : ∀ h < capE, RangeWF tb.L tb.E h
 
 /-- Turn the atoms of a kind into equations over the tables. -/
 macro "unpack " hk:ident " using " hv:ident : tactic => `(tactic| (
@@ -785,6 +882,40 @@ theorem kOpBvarAbs_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kOpBvar
   simp only [kOpBvarAbs] at hk; unpack hk using hv
   obtain ⟨h0, ha0, ht0, h2, hb⟩ := hk
   rw [rowSem_op T tb h0, hb, ← ha0, tb.dE_bvar ht0, h2, opApply_abs]; rfl
+
+/-- Instantiation or lifting (`n1 ≤ 1`) at a cutoff at or above the entry's range is the
+identity: one row for a subterm with no loose bound variable at or above the cutoff. -/
+def kOpKeep : List Atom :=
+  [isCls 4, xAt 0 (.f 9), .le (.f 13) (.c 1), .le (rX 0 8) (.f 15), .eq (.f 10) (.f 9)]
+
+theorem kOpKeep_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kOpKeep, a.holds ρ) :
+    RowSem T tb r := by
+  simp only [kOpKeep] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht, hle, hb⟩ := hk
+  have hr := (hv.rng _ hv.aE0).1
+  rw [ha0] at hr hle
+  rw [rowSem_op T tb h0, hb]
+  have hc : (tb.dE (tb.F r 9)).bvarRange ≤ tb.F r 15 := Nat.le_trans hr hle
+  rcases (by omega : tb.F r 13 = 0 ∨ tb.F r 13 = 1) with e | e <;> rw [e]
+  · exact Expr.instAt_of_range_le _ _ _ hc
+  · exact Expr.liftLoose_of_range_le _ _ _ hc
+
+/-- Abstraction (`n1 = 2`) of a variable at or above the entry's free-variable bound is the
+identity. -/
+def kOpAbsKeep : List Atom :=
+  [isCls 4, xAt 0 (.f 9), .eq (.f 13) (.c 2), .le (rX 0 9) (.f 14), .eq (.f 10) (.f 9)]
+
+theorem kOpAbsKeep_sound (hv : KEnv T tb capL capE r ρ) (hk : ∀ a ∈ kOpAbsKeep, a.holds ρ) :
+    RowSem T tb r := by
+  simp only [kOpAbsKeep] at hk; unpack hk using hv
+  obtain ⟨h0, ha0, ht, hle, hb⟩ := hk
+  have hf := (hv.rng _ hv.aE0).2
+  rw [ha0] at hf hle
+  rw [rowSem_op T tb h0, hb, ht, opApply_abs]
+  apply Expr.abstractAt_of_not_hasFVarId
+  cases hx : (tb.dE (tb.F r 9)).hasFVarId (tb.F r 14)
+  · rfl
+  · have := hf _ hx; omega
 
 def kInstBvarLt : List Atom :=
   [isCls 4, xAt 0 (.f 9), xTag 0 0, .eq (.f 13) (.c 0), .lt (rX 0 1) (.f 15), .eq (.f 10) (.f 9)]
@@ -1287,7 +1418,7 @@ def factKinds : List (List Atom) :=
    kOpLeaf 2, kOpLeaf 3, kOpLeaf 8, kOpFvarKeep, kOpBvarAbs, kInstBvarLt, kInstBvarEq, kInstBvarGt,
    kLiftBvarLt, kLiftBvarGe, kAbsFvarEq, kAbsFvarLt, kAbsFvarGt, kOpApp, kOpBinder 5, kOpBinder 6, kOpLet,
    kOpProj,
-   kIStart, kIPreSel, kIPreUnsel, kICargDrop, kICargSel]
+   kIStart, kIPreSel, kIPreUnsel, kICargDrop, kICargSel, kOpKeep, kOpAbsKeep]
 
 /-- The kinds of the last fact row. -/
 def goalKinds : List (List Atom) := [kGoal]
@@ -1299,7 +1430,7 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl
+    rfl | rfl | rfl | rfl
   · exact kRefl_sound hv hk
   · exact kSymm_sound hv hk
   · exact kTrans_sound hv hk
@@ -1351,6 +1482,8 @@ theorem factKinds_sound {T : TCtx} {tb : Tabs} {capL capE r : Nat} {ρ : Sym →
   · exact kIPreUnsel_sound hv hk
   · exact kICargDrop_sound hv hk
   · exact kICargSel_sound hv hk
+  · exact kOpKeep_sound hv hk
+  · exact kOpAbsKeep_sound hv hk
 
 /-! ## Level and expression entries -/
 
@@ -1389,28 +1522,32 @@ theorem lvlKinds_sound (L : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
     refine .inr (.inr (.inr ⟨h0, by omega, by omega, ?_⟩))
     rw [h5, ite_f (by omega)]; exact (Nat.max_eq_right h4).symm
 
-/-- Expression entry programs (no reads): the tag, and children before the entry. -/
+/-- Expression entry programs (reads: slots `0, 1, 2` = children `ch1, ch2, ch3`; free word
+`ra 0` = the entry's range plus one, for a binder body). -/
 def exprKinds : List (List Atom) :=
-  [[.eq (.f 0) (.c 0)], [.eq (.f 0) (.c 1)], [.eq (.f 0) (.c 2)], [.eq (.f 0) (.c 3)], [.eq (.f 0) (.c 8)],
-   [.eq (.f 0) (.c 4), .lt (.f 2) .me, .lt (.f 3) .me],
-   [.eq (.f 0) (.c 5), .lt (.f 2) .me, .lt (.f 3) .me],
-   [.eq (.f 0) (.c 6), .lt (.f 2) .me, .lt (.f 3) .me],
-   [.eq (.f 0) (.c 7), .lt (.f 2) .me, .lt (.f 3) .me, .lt (.f 4) .me],
-   [.eq (.f 0) (.c 9), .lt (.f 2) .me]]
+  let rg (k : Nat) : List Atom := [.le (.rd k 8) (.f 8), .le (.rd k 9) (.f 9)]
+  let body (k : Nat) : List Atom := [.add (.f 8) (.c 1) (.ra 0), .le (.rd k 8) (.ra 0), .le (.rd k 9) (.f 9)]
+  [[.eq (.f 0) (.c 0), .lt (.f 1) (.f 8)], [.eq (.f 0) (.c 1), .lt (.f 1) (.f 9)],
+   [.eq (.f 0) (.c 2)], [.eq (.f 0) (.c 3)], [.eq (.f 0) (.c 8)],
+   [.eq (.f 0) (.c 4), .lt (.f 2) .me, .lt (.f 3) .me] ++ rg 0 ++ rg 1,
+   [.eq (.f 0) (.c 5), .lt (.f 2) .me, .lt (.f 3) .me] ++ rg 0 ++ body 1,
+   [.eq (.f 0) (.c 6), .lt (.f 2) .me, .lt (.f 3) .me] ++ rg 0 ++ body 1,
+   [.eq (.f 0) (.c 7), .lt (.f 2) .me, .lt (.f 3) .me, .lt (.f 4) .me] ++ rg 0 ++ rg 1 ++ body 2,
+   [.eq (.f 0) (.c 9), .lt (.f 2) .me] ++ rg 0]
 
 theorem exprKinds_sound (E : Nat → Nat → Nat) (h : Nat) (ρ : Sym → Nat)
-    (hf : ∀ j, j < 8 → ρ (.f j) = E h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64) (hme : ρ .me = h % 2 ^ 64)
-    (atoms : List Atom) (hmem : atoms ∈ exprKinds) (hk : ∀ a ∈ atoms, a.holds ρ) : ExprWF E h := by
+    (hf : ∀ j, j < 10 → ρ (.f j) = E h j) (hc : ∀ n, ρ (.c n) = n % 2 ^ 64) (hme : ρ .me = h % 2 ^ 64)
+    (h0 : ∀ j, j < 10 → ρ (.rd 0 j) = E (E h 2) j) (h1 : ∀ j, j < 10 → ρ (.rd 1 j) = E (E h 3) j)
+    (h2 : ∀ j, j < 10 → ρ (.rd 2 j) = E (E h 4) j)
+    (atoms : List Atom) (hmem : atoms ∈ exprKinds) (hk : ∀ a ∈ atoms, a.holds ρ) :
+    ExprWF E h ∧ ExprRangeLocal E h := by
   have hmod : h % 2 ^ 64 ≤ h := Nat.mod_le _ _
-  simp only [exprKinds, List.mem_cons, List.mem_nil_iff, or_false] at hmem
+  simp only [exprKinds, List.cons_append, List.nil_append, List.mem_cons, List.mem_nil_iff,
+    or_false] at hmem
   rcases hmem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
   simp (disch := decide) only [List.mem_cons, List.mem_nil_iff, or_false, forall_eq_or_imp, forall_eq,
-    Atom.holds, hf, hc, hme, Nat.reducePow, Nat.reduceMod] at hk <;> unfold ExprWF
-  all_goals first
-    | (refine ⟨fun h => ?_, fun h => ?_, fun h => ?_⟩ <;> omega)
-    | (obtain ⟨h0, h1, h2⟩ := hk; refine ⟨fun _ => ⟨by omega, by omega⟩, fun h => ?_, fun h => ?_⟩ <;> omega)
-    | (obtain ⟨h0, h1, h2, h3⟩ := hk; exact ⟨fun _ => ⟨by omega, by omega⟩, fun _ => by omega, fun h => by omega⟩)
-    | (obtain ⟨h0, h1⟩ := hk; refine ⟨fun h => ?_, fun h => ?_, fun _ => by omega⟩ <;> omega)
+    Atom.holds, hf, hc, hme, h0, h1, h2, Nat.reducePow, Nat.reduceMod] at hk <;>
+  unfold ExprWF ExprRangeLocal <;> omega
 
 /-! ## Soundness of the flat certificate -/
 
@@ -1420,10 +1557,10 @@ structure FView (tb : Tabs) (capL capE r : Nat) (ρ : Sym → Nat) : Prop where
   c : ∀ n, ρ (.c n) = n % 2 ^ 64
   me : ρ .me = r % 2 ^ 64
   rF : ∀ k j, k < 8 → j < 17 → ρ (.rd k j) = tb.F (tb.F r (k + 1)) j
-  rE0 : ∀ j, j < 8 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
-  rE1 : ∀ j, j < 8 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
-  rE2 : ∀ j, j < 8 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
-  rE3 : ∀ j, j < 8 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
+  rE0 : ∀ j, j < 10 → ρ (.rd 8 j) = tb.E (ρ (.ra 0)) j
+  rE1 : ∀ j, j < 10 → ρ (.rd 9 j) = tb.E (ρ (.ra 1)) j
+  rE2 : ∀ j, j < 10 → ρ (.rd 10 j) = tb.E (ρ (.ra 2)) j
+  rE3 : ∀ j, j < 10 → ρ (.rd 11 j) = tb.E (ρ (.ra 3)) j
   aE0 : ρ (.ra 0) < capE
   aE1 : ρ (.ra 1) < capE
   aE2 : ρ (.ra 2) < capE
@@ -1438,6 +1575,7 @@ entry obeys its local rule and every private fact row satisfies the atoms of its
 of one of its kinds, then every fact row is true. -/
 theorem flat_sound (T : TCtx) (tb : Tabs) (capL capE capF Q : Nat)
     (hL : ∀ h < capL, LvlWF tb.L h) (hE : ∀ h < capE, ExprWF tb.E h)
+    (hR : ∀ h < capE, RangeWF tb.L tb.E h)
     (hpub : ∀ r < Q, RowSem T tb r)
     (hpriv : ∀ r, Q ≤ r → r < capF → ∃ ρ, FView tb capL capE r ρ ∧ (∀ a ∈ factCommon, a.holds ρ) ∧
       ∃ atoms ∈ (if r + 1 = capF then goalKinds else factKinds), ∀ a ∈ atoms, a.holds ρ) :
@@ -1459,7 +1597,7 @@ theorem flat_sound (T : TCtx) (tb : Tabs) (capL capE capF Q : Nat)
       exact Nat.lt_of_lt_of_le this (Nat.mod_le _ _)
     have hv : KEnv T tb capL capE r ρ :=
       ⟨fv.f, fv.c, fv.me, fv.rF, fv.rE0, fv.rE1, fv.rE2, fv.rE3, fv.aE0, fv.aE1, fv.aE2, fv.aE3, fv.rL0, fv.rL1,
-        fv.aL0, fv.aL1, hlt, fun r' hr' => ih r' hr' (Nat.lt_trans hr' hr), hL, hE⟩
+        fv.aL0, fv.aL1, hlt, fun r' hr' => ih r' hr' (Nat.lt_trans hr' hr), hL, hE, hR⟩
     split at hmem
     · simp only [goalKinds, List.mem_singleton] at hmem
       subst hmem; exact kGoal_sound hv hk
