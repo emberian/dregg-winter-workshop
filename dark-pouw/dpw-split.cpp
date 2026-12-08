@@ -62,6 +62,12 @@ std::string wire_in::str() {
         ok = false;
         return {};
     }
+    // A name with an embedded NUL would resolve as its prefix wherever a C string is looked up while staying a
+    // distinct map key: refused at the parser.
+    if (n != 0 && memchr(p, 0, n) != nullptr) {
+        ok = false;
+        return {};
+    }
     std::string s((const char *) p, n);
     p += n;
     left -= n;

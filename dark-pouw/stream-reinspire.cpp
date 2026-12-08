@@ -1164,8 +1164,10 @@ field_stream client_stream(const digest & entropy, const char * label, uint64_t 
 } // namespace
 
 bool stream_params::valid() const {
+    // ell <= 63 is what the chain accumulators assume: at most 63 products below 2^116 between folds stay inside
+    // the 122-bit domain of the 128-bit reduction, on the GPU and on the CPU alike.
     return n >= 4 && n <= STREAM_RING_N_MAX_CONST && (n & (n - 1)) == 0 && z_bits >= 6 && z_bits <= 16 && ell >= 1 &&
-           z_bits * ell >= STREAM_Q_BITS + 1;
+           ell <= STREAM_ELL_MAX && z_bits * ell >= STREAM_Q_BITS + 1;
 }
 
 void stream_params::absorb(ts & h) const {

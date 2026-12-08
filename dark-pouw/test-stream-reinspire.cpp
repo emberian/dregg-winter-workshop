@@ -886,6 +886,21 @@ static void wire_roundtrip() {
     for (int d = 1; d <= STREAM_PROTH_MAX_DELTA_BITS_CONST; ++d) CHECK(STREAM_Q % (1ull << d) == 1ull);
     CHECK(stream_params::everyday80().n == 2048 && stream_params::everyday80().ell == 8 && stream_params::everyday80().z_bits == 8);
     CHECK(stream_params::standard128().n == 4096 && stream_params::standard128().ell == 8 && stream_params::standard128().z_bits == 8);
+    // The gadget length a peer declares is bounded: 63 is the last one the chain accumulators cover.
+    CHECK((stream_params{256, 6, STREAM_ELL_MAX, false}).valid());
+    CHECK(!(stream_params{256, 6, STREAM_ELL_MAX + 1, false}).valid());
+    CHECK(!(stream_params{512, 8, 4096, false}).valid());
+    // A wire string with an embedded NUL is refused; the same bytes without it parse.
+    {
+        wire_out named;
+        named.str("blk.0.attn_q.weight");
+        wire_in good(named.b);
+        CHECK(good.str() == "blk.0.attn_q.weight" && good.ok && good.left == 0);
+        wire_out aliased;
+        aliased.str(std::string("A\0+A", 4));
+        wire_in bad(aliased.b);
+        CHECK(bad.str().empty() && !bad.ok);
+    }
 }
 
 static std::vector<uint8_t> unhex(const char * h) {

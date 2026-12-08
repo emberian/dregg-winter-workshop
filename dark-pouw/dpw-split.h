@@ -155,6 +155,10 @@ struct miner_options {
     int pack_batch_rows = 256;  // pack the same group for several waiting sessions in one pass, up to this many rows
     int weight_cache_mb = 2048; // device copies of public weights kept between packs
     int packed_cache_mb = 4096; // packed (S4) weights, host and device copies, kept after their last connection
+    int max_packed_groups = 4096;       // packed groups one connection may register
+    int packed_mask_mb = 8192;          // staged KSKs and packed masks one connection may hold
+    int packed_mask_total_mb = 16384;   // the same, summed over every connection
+    int prestage_credit_per_query = 4;  // masks packed ahead of their query that each query served against a Tab buys
     bool verbose = false;
     dead_drop_store * drop = nullptr; // serve the dead-drop messages from this board
     // Worker identity & accountability (signed WorkerReceipt + bounded Y ring buffer).
