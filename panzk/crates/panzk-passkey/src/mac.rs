@@ -1,9 +1,9 @@
-//! The MAC that links the passkey's binary half (VOLE-in-the-head) to its P-256 proof over `F_p`
+//! The MAC that links the passkey's binary half (on the `ZkSlab` spine) to its P-256 proof over `F_p`
 //! (`lean/PanZk/Passkey/MacLink.lean`; Frigo and shelat, ePrint 2024/2010, Protocol 3.8).
 //!
 //! Both proofs commit the 768 bits P-256 reads (`x`, `y`, `e`, each 256 bits least significant
-//! first: [`crate::vole::VoleSystem::instance`]'s shared forms) and a 128-bit mask `b`. After both
-//! commitments, `a_1 .. a_6 ∈ GF(2^128)` come from the link challenge; the prover reveals
+//! first: [`crate::binary_half::BinaryHalf::instance`]'s shared forms) and a 128-bit mask `b`. After
+//! both commitments, `a_1 .. a_6 ∈ GF(2^128)` come from the link challenge; the prover reveals
 //!
 //! ```text
 //!     m = sum_j a_j X_j + b,    X_j = bits 128 j .. 128 j + 127 of the shared bits
@@ -11,12 +11,12 @@
 //!
 //! in `GF(2^128) = GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)`, bit `i` the coefficient of `X^i`. Bit
 //! `t` of `a_j X_j` is the XOR of the bits `k` of `X_j` for which bit `t` of `a_j X^k` is set, so
-//! each bit of `m` is a `GF(2)`-linear form of committed bits ([`mac_forms`]), free on the VOLE
-//! side. Binding is `mac_change_one`, hiding `mac_hiding`.
+//! each bit of `m` is a `GF(2)`-linear form of committed bits ([`mac_forms`]), which the binary
+//! half checks in its one batched linear sumcheck. Binding is `mac_change_one`, hiding `mac_hiding`.
 //!
 //! **Repetitions.** The link challenge is a Fiat-Shamir round of its own, and one MAC over
-//! `GF(2^128)` lets a forger succeed with probability `2^-128` per query, below the `2^-265` of
-//! `panzk-voleith`'s QROM sets. So the link runs [`REPS`] independent MACs, each with its own six
+//! `GF(2^128)` lets a forger succeed with probability `2^-128` per query, short of the `2^-265`
+//! per-round bound of the `Standard128` tier. So the link runs [`REPS`] independent MACs, each with its own six
 //! challenges and its own 128-bit mask: different bits survive all of them with probability
 //! `2^-128 REPS = 2^-384` per query (the repetitions' challenges are independent).
 

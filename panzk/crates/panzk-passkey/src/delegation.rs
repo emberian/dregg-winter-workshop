@@ -312,11 +312,18 @@ impl TabVoucherBinding {
     }
 
     /// Verify `H^{voucher.tick}(voucher.preimage) == pay_root` using `dregg-tab`'s single-block
-    /// Keccak-256 PayWord chain (zero Ed25519 signatures).
+    /// Keccak-256 PayWord chain (zero Ed25519 signatures). The binding arrives from whoever
+    /// presents the bundle, so a voucher more than
+    /// [`UNTRUSTED_ROOT_VERIFY_MAX_STEPS`](dregg_tab::UNTRUSTED_ROOT_VERIFY_MAX_STEPS) ticks from
+    /// its root is refused unhashed.
     pub fn verify_payword(&self) -> Result<(), PasskeyError> {
         self.validate_terms()?;
         self.voucher
-            .verify_against_root(&self.chain_id, &self.pay_root, self.max_ticks)
+            .verify_against_root_capped(
+                &self.chain_id,
+                &self.pay_root,
+                dregg_tab::UNTRUSTED_ROOT_VERIFY_MAX_STEPS,
+            )
             .map_err(|e| PasskeyError::Rejected {
                 coprocessor: "drgtab-voucher",
                 reason: format!("DRGTAB01 PayWord preimage verification failed: {e:?}"),

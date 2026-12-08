@@ -1,7 +1,8 @@
-//! The passkey's binary half as one XOR-AND instance, for VOLE-in-the-head (`panzk-voleith`).
+//! The passkey's binary half as one XOR-AND instance.
 //!
 //! Everything outside P-256 is compiled into one XOR-AND circuit over `GF(2)` (`panzk_xorand::Circuit`),
-//! proved in zero knowledge by VOLE-in-the-head:
+//! which [`crate::zk_passkey::ZkPasskeySystem`] proves in zero knowledge on the `GF(2^64)` `ZkSlab`
+//! spine (`XorAndZkCo`):
 //!
 //! * the glue program lowered to XOR-AND rows (`glue_gen::generate_lowered_glue`);
 //! * SHA-256 compression circuits for the three hashed messages (skipping full public prefix blocks
@@ -249,9 +250,9 @@ struct PoolCircuitMeta {
 /// The binary half for one statement shape, public prefix, and RP ID hash (either pinned-key
 /// `SHA-256(COSE_Key || blind)` mode or anonymous `D`-level `sol_blake3` Merkle-pool mode).
 /// `(fixed_wires, output_claims, shared_p256_forms)` for one passkey statement instance.
-pub type VoleInstance = (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>);
+pub type BinaryInstance = (Vec<(u32, bool)>, Vec<(Lin, bool)>, Vec<Lin>);
 
-pub struct VoleSystem {
+pub struct BinaryHalf {
     sched: Schedule,
     prefix: Vec<u8>,
     rp_id_hash: [u8; 32],
@@ -268,11 +269,11 @@ pub struct VoleSystem {
     shared: Vec<Lin>,
     /// Public prefix / constant memory reads checked in `claims`.
     const_claims: Vec<(Lin, bool)>,
-    /// Present iff built in anonymous Merkle-pool mode (`VoleSystem::new_pool`).
+    /// Present iff built in anonymous Merkle-pool mode (`BinaryHalf::new_pool`).
     pool: Option<PoolCircuitMeta>,
 }
 
-impl VoleSystem {
+impl BinaryHalf {
     /// Build the compact zero-knowledge binary half for `stmt` in pinned-key `keygate` mode,
     /// deduplicating redundant input wires (`s0` SHA-256 block/chaining wires, `d0` suffix DFA
     /// input wires, and `prog` load-response / constant input words) directly to `mem0` and
@@ -772,7 +773,7 @@ impl VoleSystem {
         let Some(pm) = &self.pool else {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
-                reason: "VoleSystem was built in pinned-key mode, not anonymous-pool mode".into(),
+                reason: "BinaryHalf was built in pinned-key mode, not anonymous-pool mode".into(),
             });
         };
         if pool_stmt.depth != pm.depth {
@@ -882,15 +883,15 @@ impl VoleSystem {
     }
 
     /// Fallible version of [`Self::instance`] that returns `Err` instead of panicking when called
-    /// on an anonymous-pool `VoleSystem`.
+    /// on an anonymous-pool `BinaryHalf`.
     pub fn try_instance(
         &self,
         stmt: &Statement,
-    ) -> Result<VoleInstance, PasskeyError> {
+    ) -> Result<BinaryInstance, PasskeyError> {
         if self.pool.is_some() {
             return Err(PasskeyError::Rejected {
                 coprocessor: "mode",
-                reason: "VoleSystem is in anonymous-pool mode; use instance_pool".into(),
+                reason: "BinaryHalf is in anonymous-pool mode; use instance_pool".into(),
             });
         }
         let mut fixed = Vec::with_capacity(64 * STMT_INPUT_WORDS + 2048);
@@ -906,9 +907,9 @@ impl VoleSystem {
 
     /// The fixed wires and claims of `stmt` in pinned-key mode, and the forms of the bits shared
     /// with P-256: `x`, `y`, `e`, each [`SHARED_NUMBER_BITS`] bits, least significant first.
-    pub fn instance(&self, stmt: &Statement) -> VoleInstance {
+    pub fn instance(&self, stmt: &Statement) -> BinaryInstance {
         self.try_instance(stmt)
-            .expect("use instance_pool for anonymous-pool VoleSystem")
+            .expect("use instance_pool for anonymous-pool BinaryHalf")
     }
 
     /// The fixed wires, claims, and 768 shared P-256 forms `(qx, qy, e)` of `(stmt, pool_stmt)`
@@ -917,11 +918,11 @@ impl VoleSystem {
         &self,
         stmt: &Statement,
         pool_stmt: &PoolStatement,
-    ) -> Result<VoleInstance, PasskeyError> {
+    ) -> Result<BinaryInstance, PasskeyError> {
         let Some(pm) = &self.pool else {
             return Err(PasskeyError::Rejected {
                 coprocessor: "pool-statement",
-                reason: "VoleSystem is in pinned-key mode, not anonymous-pool mode".into(),
+                reason: "BinaryHalf is in pinned-key mode, not anonymous-pool mode".into(),
             });
         };
         if pool_stmt.depth != pm.depth {
@@ -982,10 +983,10 @@ impl VoleSystem {
         self.witness_masked(stmt, a, [0; crate::mac::REPS])
     }
 
-    /// [`VoleSystem::witness`] with the MAC masks `b` (bit `i` of `b[r]` on mask wire `128 r + i`).
+    /// [`BinaryHalf::witness`] with the MAC masks `b` (bit `i` of `b[r]` on mask wire `128 r + i`).
     pub fn witness_masked(&self, stmt: &Statement, a: &Assertion, b: [u128; crate::mac::REPS]) -> Result<Vec<bool>, PasskeyError> {
         if self.pool.is_some() {
-            return Err(PasskeyError::Witness("use witness_pool_masked for anonymous-pool VoleSystem".into()));
+            return Err(PasskeyError::Witness("use witness_pool_masked for anonymous-pool BinaryHalf".into()));
         }
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
@@ -1012,7 +1013,7 @@ impl VoleSystem {
         self.witness_pool_masked(stmt, pool_stmt, a, pw, [0; crate::mac::REPS])
     }
 
-    /// [`VoleSystem::witness_pool`] with the MAC masks `b`.
+    /// [`BinaryHalf::witness_pool`] with the MAC masks `b`.
     pub fn witness_pool_masked(
         &self,
         stmt: &Statement,
@@ -1022,7 +1023,7 @@ impl VoleSystem {
         b: [u128; crate::mac::REPS],
     ) -> Result<Vec<bool>, PasskeyError> {
         let Some(pm) = &self.pool else {
-            return Err(PasskeyError::Witness("VoleSystem is not in anonymous-pool mode".into()));
+            return Err(PasskeyError::Witness("BinaryHalf is not in anonymous-pool mode".into()));
         };
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
@@ -1051,163 +1052,5 @@ impl VoleSystem {
         pin.extend((0..MASK_BITS).map(|i| (b[i / 128] >> (i % 128)) & 1 == 1));
         debug_assert_eq!(pin.len(), self.inputs);
         Ok(self.circuit.eval(&pin))
-    }
-
-    /// Start the binary half's linked proof: commit the wires (with the MAC masks `mask`) and send
-    /// `Msg2`. The P-256 proof absorbs [`VoleLinked::commitment`] before it draws its phase-2
-    /// challenge, which [`VoleLinked::finish`] then takes as `ext`.
-    pub fn commit_linked<'s>(
-        &'s self,
-        stmt: &Statement,
-        a: &Assertion,
-        params: &panzk_voleith::Params,
-        seed: [u8; 32],
-        mask: [u128; crate::mac::REPS],
-    ) -> Result<VoleLinked<'s>, PasskeyError> {
-        self.check_statement(stmt)?;
-        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        let (fixed, claims, shared) = self.try_instance(stmt)?;
-        let w = self.witness_masked(stmt, a, mask)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        let prover = panzk_voleith::commit_linked(inst, params, w.clone(), seed).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        Ok(VoleLinked { prover, w: zeroize::Zeroizing::new(w), shared, mask: self.mask() })
-    }
-
-    /// The binary half proved by VOLE-in-the-head with its side of the MAC link, with the other
-    /// proof's output `ext` known up front.
-    pub fn prove_linked(
-        &self,
-        stmt: &Statement,
-        a: &Assertion,
-        params: &panzk_voleith::Params,
-        seed: [u8; 32],
-        ext: &[u8],
-        mask: [u128; crate::mac::REPS],
-    ) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
-        self.commit_linked(stmt, a, params, seed, mask)?.finish(ext)
-    }
-
-    /// Verify [`VoleSystem::prove_linked`]: the MAC forms come from the link challenge, only `m`
-    /// from the prover.
-    pub fn verify_linked(
-        &self,
-        stmt: &Statement,
-        params: &panzk_voleith::Params,
-        proof: &panzk_voleith::Proof,
-        ext: &[u8],
-        m: &[u128; crate::mac::REPS],
-    ) -> Result<(), PasskeyError> {
-        self.check_statement(stmt)?;
-        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, shared) = self.try_instance(stmt)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        let ch = panzk_voleith::link_challenge(&inst, params, proof, ext).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let a = crate::mac::challenges(&ch[..]);
-        let late: Vec<(Lin, bool)> =
-            crate::mac::all_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(i, f)| (f, (m[i / 128] >> (i % 128)) & 1 == 1)).collect();
-        panzk_voleith::verify_linked(&inst, params, proof, ext, &late).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
-    }
-
-    /// Recompute the 400-bit commitment digest of a linked VOLE proof (`panzk_voleith::linked_commitment`).
-    pub fn linked_commitment(
-        &self,
-        stmt: &Statement,
-        params: &panzk_voleith::Params,
-        proof: &panzk_voleith::Proof,
-    ) -> Result<panzk_voleith::ro::Digest, PasskeyError> {
-        self.check_statement(stmt)?;
-        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, _) = self.try_instance(stmt)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        panzk_voleith::linked_commitment(&inst, params, proof)
-            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
-    }
-
-    /// Verify a linked VOLE proof whose MAC challenges were derived directly from the joint
-    /// external challenge bytes `mac_link`.
-    pub fn verify_linked_with_mac_link(
-        &self,
-        stmt: &Statement,
-        params: &panzk_voleith::Params,
-        proof: &panzk_voleith::Proof,
-        mac_link: &[u8],
-        m: &[u128; crate::mac::REPS],
-    ) -> Result<(), PasskeyError> {
-        self.check_statement(stmt)?;
-        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let (fixed, claims, shared) = self.try_instance(stmt)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        let a = crate::mac::challenges(mac_link);
-        let late: Vec<(Lin, bool)> =
-            crate::mac::all_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(i, f)| (f, (m[i / 128] >> (i % 128)) & 1 == 1)).collect();
-        panzk_voleith::verify_linked(&inst, params, proof, mac_link, &late)
-            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
-    }
-
-    /// The VOLE shape for `stmt` (for proof byte-length accounting).
-    pub fn shape(&self, stmt: &Statement, params: &panzk_voleith::Params) -> Result<panzk_voleith::Shape, PasskeyError> {
-        let (fixed, claims, _) = self.try_instance(stmt)?;
-        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
-        panzk_voleith::Shape::new(&inst, params).map_err(|e| PasskeyError::Prove(format!("{e:?}")))
-    }
-}
-
-/// A linked proof of the binary half between its two steps.
-pub struct VoleLinked<'s> {
-    prover: panzk_voleith::LinkedProver<'s>,
-    w: zeroize::Zeroizing<Vec<bool>>,
-    shared: Vec<Lin>,
-    mask: Vec<Lin>,
-}
-
-impl VoleLinked<'_> {
-    /// What the P-256 proof absorbs before drawing its phase-2 challenge.
-    pub fn commitment(&self) -> panzk_voleith::ro::Digest {
-        self.prover.commitment()
-    }
-
-    /// Finish with the P-256 proof's output `ext`.
-    pub fn finish(self, ext: &[u8]) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
-        let VoleLinked { prover, w, shared, mask } = self;
-        let (proof, late) = prover
-            .finish(ext, |ch| {
-                let a = crate::mac::challenges(&ch[..]);
-                crate::mac::all_forms(&a, &shared, &mask)
-                    .into_iter()
-                    .map(|f| {
-                        let v = f.eval(&w);
-                        (f, v)
-                    })
-                    .collect()
-            })
-            .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        let mut m = [0u128; crate::mac::REPS];
-        for (i, (_, v)) in late.iter().enumerate() {
-            m[i / 128] |= (*v as u128) << (i % 128);
-        }
-        Ok((proof, m))
-    }
-
-    /// Finish using the joint Phase-2 challenge bytes `mac_link` drawn by the P-256 hiding WHIR
-    /// proof after absorbing [`VoleLinked::commitment`].
-    pub fn finish_with_mac_link(self, mac_link: &[u8]) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
-        let VoleLinked { prover, w, shared, mask } = self;
-        let a = crate::mac::challenges(mac_link);
-        let (proof, late) = prover
-            .finish(mac_link, |_| {
-                crate::mac::all_forms(&a, &shared, &mask)
-                    .into_iter()
-                    .map(|f| {
-                        let v = f.eval(&w);
-                        (f, v)
-                    })
-                    .collect()
-            })
-            .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        let mut m = [0u128; crate::mac::REPS];
-        for (i, (_, v)) in late.iter().enumerate() {
-            m[i / 128] |= (*v as u128) << (i % 128);
-        }
-        Ok((proof, m))
     }
 }

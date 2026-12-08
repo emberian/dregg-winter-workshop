@@ -8,12 +8,14 @@ ID, challenge, origin, stored counter, UV policy, commitment and client data len
 
 ## Construction
 
-Two security profiles ship side-by-side, with `Everyday80` as the default:
+Two security profiles ship side-by-side. `Standard128` is the default of every unsuffixed `prove_*` /
+`verify_*` entry point and of `PasskeyProfile::default()`; the 80-bit tier is reached only by name
+(`*_everyday80` or an explicit `*_with_profile`):
 
-- **`PasskeyProfile::Everyday80` (default):** `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and
+- **`PasskeyProfile::Everyday80` (opt-in):** `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and
   `>= 128`-bit classical ROM, using `32 B` (`256`-bit) TurboSHAKE256 Merkle trees and base-field
   `F_{p_256}` Circle-BaseFold scalars.
-- **`PasskeyProfile::Standard128` (`QROM-128`):** `128`-bit `[CDHZ25]` QROM at `t = 2^64`, using
+- **`PasskeyProfile::Standard128` (`QROM-128`, default):** `128`-bit `[CDHZ25]` QROM at `t = 2^64`, using
   `50 B` (`400`-bit) TurboSHAKE256 Merkle trees, `F_{p_256^2}` Circle-BaseFold scalars, and
   refereed `[BCIKS20]` Thm 1.5 Johnson list decoding on the circle side plus unique decoding
   (`rho = 1/8`, `delta = 7/16`) on the binary side.
@@ -32,16 +34,13 @@ one-time-padded MACs:
    3-rep `GF(2^128)` `MacLink` with zero Phase-2 commitment, and 1-Round Interleaved Hiding
    Circle-BaseFold (`CircleLinkedProof`). This replaces `Fp61` limb emulation and the heuristic-FS
    `Ring71` tail on the passkey path.
-2. **Binary half (Unified `GF(2^64)` Binary Spine — default — or `panzk-voleith`):**
-   - **Default (`ZkSpinePasskeyProof`, magic `ZKP2`):** commits the wire-deduplicated Pancake glue,
-     three SHA-256 compressions, and `clientDataJSON` DFA on `dsig-spine`'s single-tree
-     `GF(2^64)` `ZK-Ligero` + Frigo–shelat (`ePrint 2026/2770`) Trace Bit-Packing PCS (`rho = 1/8`
-     unique decoding), running `XorAndZkCo` plus one batched linear coprocessor (`PasskeyLinearCo`)
-     that checks fixed statement bits, output claims, and all 384 `GF(2^128)` `MacLink` forms in
-     one masked degree-2 sumcheck.
-   - **VOLEitH mode (`ZkPasskeyProof`, magic `ZKV2`):** pairs `panzk-voleith` (`Params::everyday_80()`,
-     `Params::qrom_s()` at `tau = 22` with `61,440` GGM leaves, or `Params::faest_128s()`) with
-     `CircleEcdsaLinked`.
+2. **Binary half (Unified `GF(2^64)` Binary Spine, `ZkSpinePasskeyProof`, magic `ZKP2`):** commits
+   the wire-deduplicated Pancake glue, the SHA-256 compressions, and the `clientDataJSON` DFA on
+   `dsig-spine`'s single-tree `GF(2^64)` `ZK-Ligero` + Frigo–shelat (`ePrint 2026/2770`) Trace
+   Bit-Packing PCS (`rho = 1/8` unique decoding), running `XorAndZkCo` plus one batched linear
+   coprocessor (`PasskeyLinearCo`) that checks fixed statement bits, output claims, and all 384
+   `GF(2^128)` `MacLink` forms in one masked degree-2 sumcheck. It is the only engine: the
+   VOLE-in-the-head mode (`ZkPasskeyProof`, magic `ZKV2`) was removed.
 
 The implemented subset supports ES256 keys, 37-byte authenticator data, and
 `1 <= prefix_len < cdj_len <= 512` (no WebAuthn extensions or cross-origin assertions). The bound is
@@ -49,7 +48,7 @@ The implemented subset supports ES256 keys, 37-byte authenticator data, and
 `cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the automaton on 512 symbols. Real assertions need it: Chrome adds a
 random `other_keys_can_be_added_here` member that takes a localhost assertion from 135 to 244 bytes, and
 Android and cross-origin assertions run to about 450.
-[Binary circuit](../crates/panzk-passkey/src/vole.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/ba207995769ed9b02e5e55936a1765b323d8b224/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
+[Binary circuit](../crates/panzk-passkey/src/binary_half.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/ba207995769ed9b02e5e55936a1765b323d8b224/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
 
 ## Proof size and cost
 
@@ -63,11 +62,13 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
 | Legacy `Fp61` staggered WHIR (`403de4d`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
 | Legacy `Fp61` WHIR+`Ring71` (`0e813d5`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
-| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (default)** | **116,898–117,442** | **81,965–82,221** | **198,920–199,720** (`194.3–195.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
+| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (opt-in)** | **116,898–117,442** | **81,965–82,221** | **198,920–199,720** (`194.3–195.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
 | **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **165,540–167,240** | **169,405–170,005** | **335,002–337,302** (`327.2–329.4 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
-| `panzk-voleith` + `Circle-P256` | `everyday-80` (`tau=16`) | 223,015 | 81,549–82,029 | 304,616–305,096 (`297.5–297.9 KiB`) | 171.1 ms | 122.8–167.2 ms | 197 |
-| `panzk-voleith` + `Circle-P256` | `qrom-s` (`tau=22`, `QROM-128`) | 308,435 | 169,505–169,755 | 477,992–478,242 (`466.8–467.0 KiB`) | 455.3 ms | 222.1–250.5 ms | 285 |
-| `panzk-voleith` + `Circle-P256` | `faest-128s` (classical) | 151,341 | 81,805–82,541 | 233,198–233,934 (`227.7–228.5 KiB`) | 188.0 ms | 141.5–154.5 ms | 191 |
+
+**Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). The `Standard128` row above is
+`327.2–329.4 KiB`, over it by `27,802–30,102 B`; `Everyday80` is inside it. `tests/proof_budget.rs` asserts a
+`340,000 B` ceiling that may only be lowered, and carries the 300 KiB assertion as an ignored test
+(`cargo test --release -p panzk-passkey --test proof_budget -- --ignored`).
 
 Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
 embedded `Fp61` descriptor cache loading) runs in `324–393 ms`.
@@ -144,5 +145,4 @@ it costs about as many operations as the table method it would replace, and the 
 RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey
 DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid everyday80 2
 DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid standard128 2
-DSIG_THREADS=32 /usr/bin/time -v target/release/examples/zk_passkey valid vole_qrom_s 2
 ```

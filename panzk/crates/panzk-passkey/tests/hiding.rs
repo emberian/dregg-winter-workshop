@@ -1,6 +1,6 @@
 //! Zero-knowledge hiding, soundness, wire-codec, and arbitrary-origin tests for the composed
 //! WebAuthn passkey proof (`ZkPasskeySystem`: Unified `GF(2^64)` Binary Spine + native
-//! `Circle-P256`, plus VOLEitH `tau=22` + native `Circle-P256`).
+//! `Circle-P256`).
 //!
 //! An ECDSA signature `(r, s)` and its twin `(r, n - s)` both verify, so an assertion and its twin
 //! are two valid witnesses for one statement. The replay probes compare their randomized
@@ -13,9 +13,7 @@ use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, d
 use dsig_realcrypto::sha256::sha256;
 use panzk_passkey::statement::{Assertion, Statement};
 use panzk_passkey::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
-use panzk_passkey::zk_passkey::{
-    PasskeyProfile, ZkPasskeyProof, ZkPasskeySystem, ZkSpinePasskeyProof,
-};
+use panzk_passkey::zk_passkey::{PasskeyProfile, ZkPasskeySystem, ZkSpinePasskeyProof};
 
 const N: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7,
@@ -151,8 +149,8 @@ fn the_twin_signature_is_a_second_witness() {
     assert_ne!(lo.sig_s, hi.sig_s);
     let sys = ZkPasskeySystem::new(&stmt).unwrap();
     for a in [&lo, &hi] {
-        let w = sys.vole().witness(&stmt, a).unwrap();
-        assert!(sys.vole().holds(&stmt, &w));
+        let w = sys.binary_half().witness(&stmt, a).unwrap();
+        assert!(sys.binary_half().holds(&stmt, &w));
         let qx = U256::from_be_bytes(a.cose_key[COSE_X..COSE_X + 32].try_into().unwrap());
         let qy = U256::from_be_bytes(a.cose_key[COSE_Y..COSE_Y + 32].try_into().unwrap());
         let pk = dsig_realcrypto::p256_ecdsa::PublicKey::from_affine(qx, qy).unwrap();
@@ -267,33 +265,6 @@ fn unified_spine_and_circle_p256_passkey_hides_twin_and_rejects_mutations() {
     let (custom_stmt, custom_a) =
         custom_origin_assertion("https://custom-passkey-origin.example.org", "custom-passkey-origin.example.org");
     let custom_sys = ZkPasskeySystem::new(&custom_stmt).expect("dynamic custom origin");
-    let custom_proof = custom_sys.prove_spine(&custom_stmt, &custom_a, [0x77; 32]).expect("prove custom");
-    custom_sys.verify_spine(&custom_stmt, &custom_proof).expect("verify custom");
-}
-
-#[test]
-fn vole_plus_circle_p256_passkey_verifies_and_rejects_mutations() {
-    let (stmt, [lo, hi]) = twins();
-    let sys = ZkPasskeySystem::new(&stmt).expect("zk passkey system");
-    for params in [panzk_voleith::Params::everyday_80(), panzk_voleith::Params::qrom_s()] {
-        let p0 = sys.prove(&stmt, &lo, &params, [0x51; 32]).expect("vole+circle prove lo");
-        let p1 = sys.prove(&stmt, &hi, &params, [0x52; 32]).expect("vole+circle prove hi");
-        sys.verify(&stmt, &params, &p0).expect("verify lo");
-        sys.verify(&stmt, &params, &p1).expect("verify hi");
-        assert_ne!(p0.vole.msg1.h_com, p1.vole.msg1.h_com);
-        assert_ne!(circle_root(&p0.p256), circle_root(&p1.p256));
-        assert_ne!(p0.macs, p1.macs);
-
-        let bytes = p0.to_bytes(&sys, &stmt, &params).expect("encode");
-        assert_eq!(bytes.len(), p0.size_breakdown(&sys, &stmt, &params).unwrap().total_bytes);
-        let dec = ZkPasskeyProof::from_bytes(&bytes, &sys, &stmt, &params).expect("decode");
-        sys.verify(&stmt, &params, &dec).expect("verify decoded");
-
-        let mut bad_mac = p0.clone();
-        bad_mac.macs[1] ^= 1;
-        assert!(sys.verify(&stmt, &params, &bad_mac).is_err());
-
-        let spliced = ZkPasskeyProof { vole: p0.vole.clone(), p256: p1.p256.clone(), macs: p1.macs };
-        assert!(sys.verify(&stmt, &params, &spliced).is_err());
-    }
+    let custom_proof = custom_sys.prove_spine_everyday80(&custom_stmt, &custom_a, [0x77; 32]).expect("prove custom");
+    custom_sys.verify_spine_everyday80(&custom_stmt, &custom_proof).expect("verify custom");
 }

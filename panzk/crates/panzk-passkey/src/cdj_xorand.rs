@@ -1,5 +1,5 @@
 //! The clientDataJSON automaton as XOR-AND rows over `GF(2)`, for proof systems that check such
-//! rows directly (VOLE-in-the-head): `PanZk.Passkey.DfaXorAnd.dfaCircuit cdjDfa sink LEN
+//! rows directly (`XorAndZkCo`): `PanZk.Passkey.DfaXorAnd.dfaCircuit cdjDfa sink LEN
 //! (512 - LEN)`, the automaton on `LEN` bytes followed by the zero padding the descriptor reads.
 //! Bit `j` of byte `i` is input wire `8 i + j`, and the one output form is `1` exactly when the
 //! automaton accepts.
