@@ -151,40 +151,99 @@ pub(crate) fn dense_round(w: &[BinExt], m: &[BinExt]) -> Vec<BinExt> {
 const SCATTER_BATCH: usize = 64;
 
 /// Dense `(w, m)` sumcheck state after the 6 in-word variables are bound.
-/// On `--features vulkan` builds inside [`crate::gpu::with_vulkan_device`], tables larger than the
-/// Chimera handoff threshold stay resident in GPU VRAM across rounds and download only `120 B` per
+/// On `--features vulkan` builds, tables selected by [`crate::gpu`] (automatically from
+/// `AUTO_GPU_MIN_ROWS` words, or any table above the Chimera handoff threshold inside
+/// `with_vulkan_device`) stay resident in GPU VRAM across rounds and download only `120 B` per
 /// round before handing off the `<= 1,024`-element tail to CPU.
 pub(crate) enum DenseOracle {
     Cpu(Vec<BinExt>, Vec<BinExt>),
     #[cfg(feature = "vulkan")]
-    Gpu(dsig_vulkan::sumcheck::GpuDenseSumcheck<std::rc::Rc<dsig_vulkan::Device>>),
+    Gpu {
+        session: dsig_vulkan::sumcheck::GpuDenseSumcheck<std::rc::Rc<dsig_vulkan::Device>>,
+        /// Host tables and bound challenges of an automatically dispatched session, from which
+        /// the CPU finishes the sumcheck after a Vulkan error. `None` inside an explicit scope.
+        replay: Option<DenseReplay>,
+    },
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) struct DenseReplay {
+    w: Vec<BinExt>,
+    m: Vec<BinExt>,
+    bound: Vec<BinExt>,
+}
+
+#[cfg(feature = "vulkan")]
+impl DenseReplay {
+    /// The `(w, m)` tables after every challenge bound so far.
+    fn into_tables(self) -> (Vec<BinExt>, Vec<BinExt>) {
+        let Self { mut w, mut m, bound } = self;
+        for r in bound {
+            w = fold(&w, r);
+            m = fold(&m, r);
+        }
+        (w, m)
+    }
 }
 
 impl DenseOracle {
     pub(crate) fn new(w: Vec<BinExt>, m: Vec<BinExt>) -> Self {
         #[cfg(feature = "vulkan")]
-        if let Some(session) = crate::gpu::maybe_start_dense_gpu(&w, &m) {
-            return Self::Gpu(session);
+        if let Some((session, auto)) = crate::gpu::maybe_start_dense_gpu(&w, &m) {
+            let replay = auto.then(|| DenseReplay { w, m, bound: Vec::new() });
+            return Self::Gpu { session, replay };
         }
         Self::Cpu(w, m)
     }
 
+    /// Replace a failed GPU session by the CPU state it had reached. Panics inside an explicit
+    /// `with_vulkan_device` scope, which has no CPU fallback.
+    #[cfg(feature = "vulkan")]
+    fn recover_on_cpu(&mut self, what: &str, e: dsig_vulkan::Error) {
+        let Self::Gpu { replay, .. } = self else { return };
+        let Some(replay) = replay.take() else {
+            panic!("Vulkan dense sumcheck {what} failed inside with_vulkan_device scope: {e}")
+        };
+        let (w, m) = replay.into_tables();
+        crate::gpu::record_cpu_fallback();
+        *self = Self::Cpu(w, m);
+    }
+
     pub(crate) fn round_evals(&mut self) -> Vec<BinExt> {
+        #[cfg(feature = "vulkan")]
+        if let Self::Gpu { session, .. } = self {
+            match session.round_evals_checked() {
+                Ok(evals) => return evals,
+                Err(e) => self.recover_on_cpu("round", e),
+            }
+        }
         match self {
             Self::Cpu(w, m) => dense_round(w, m),
             #[cfg(feature = "vulkan")]
-            Self::Gpu(session) => session.round_evals(2),
+            Self::Gpu { .. } => unreachable!("a failed GPU session is replaced by its CPU state"),
         }
     }
 
     pub(crate) fn bind(&mut self, r: BinExt) {
+        #[cfg(feature = "vulkan")]
+        if let Self::Gpu { session, replay } = self {
+            match session.bind_checked(r) {
+                Ok(()) => {
+                    if let Some(replay) = replay {
+                        replay.bound.push(r);
+                    }
+                    return;
+                }
+                Err(e) => self.recover_on_cpu("bind", e),
+            }
+        }
         match self {
             Self::Cpu(w, m) => {
                 *w = fold(w, r);
                 *m = fold(m, r);
             }
             #[cfg(feature = "vulkan")]
-            Self::Gpu(session) => session.bind(r),
+            Self::Gpu { .. } => unreachable!("a failed GPU session is replaced by its CPU state"),
         }
     }
 
@@ -192,7 +251,7 @@ impl DenseOracle {
         match self {
             Self::Cpu(_, m) if m.len() == 1 => Some(m[0]),
             #[cfg(feature = "vulkan")]
-            Self::Gpu(session) => session.final_m(),
+            Self::Gpu { session, .. } => session.final_m(),
             _ => None,
         }
     }
@@ -201,7 +260,7 @@ impl DenseOracle {
 #[cfg(feature = "vulkan")]
 impl Drop for DenseOracle {
     fn drop(&mut self) {
-        if let Self::Gpu(session) = self {
+        if let Self::Gpu { session, .. } = self {
             crate::gpu::record_dense_session_stats(session.stats());
         }
     }

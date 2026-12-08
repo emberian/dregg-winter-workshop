@@ -10,11 +10,28 @@
 //!   encoding & Frigo–shelat bit contraction** ([`commit_zk_trace_gpu`] and scoped dispatch inside
 //!   `ZkSlabProver::commit_with_mode` when `has_coopmat_int8` is advertised).
 //!
-//! There is no silent CPU fallback: attaching a [`dsig_vulkan::Device`] via [`with_vulkan_device`]
-//! explicitly selects GPU execution for eligible operations and reports Vulkan errors directly.
+//! Two ways to select the GPU:
+//!
+//! * **Automatic (default on `vulkan` builds).** With no scope attached, every prover built on
+//!   `ZkSlabProver` (`prove_slab_circuit`, `prove_slab_circuit_batch`, and their callers) sends a
+//!   dense sumcheck or `ZK-Ligero` commitment of at least [`AUTO_GPU_MIN_ROWS`] table words to a
+//!   Vulkan device opened once per thread and cached. When the loader, a device, or the required
+//!   device feature is missing, or the policy is [`GpuPolicy::Off`], the CPU path runs. A Vulkan
+//!   error during an automatically dispatched operation also falls back to the CPU: a dense
+//!   sumcheck replays its bound challenges on the retained host tables, and a `ZK-Ligero`
+//!   commitment encodes the affected rows with `zk_ligero::encode_ligero_rows_cpu`. Both backends
+//!   compute the same field elements, so proof bytes do not depend on which one ran.
+//! * **Explicit scope.** [`with_vulkan_device`] attaches a caller-owned device, applies to every
+//!   table above the Chimera tail threshold, and has no CPU fallback: Vulkan errors inside the
+//!   scope panic.
+//!
+//! The automatic policy is set with [`set_gpu_policy`], or by the environment variable
+//! `DSIG_SLAB_GPU` (`off`, `0`, `false`, `cpu` disable it) when no policy has been set.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use dsig_binfield::BinExt;
 use dsig_binfield::zk_ligero::{
@@ -53,6 +70,128 @@ pub struct GpuScopeStats {
     pub dense_gpu_kernel_ms: f64,
     pub ligero_wmma_commits: usize,
     pub ligero_wmma_kernel_ms: f64,
+    /// Automatically dispatched operations that hit a Vulkan error and finished on the CPU.
+    pub cpu_fallbacks: usize,
+}
+
+/// Table size, in 64-bit words, from which automatic dispatch prefers the GPU.
+pub const AUTO_GPU_MIN_ROWS: usize = 1 << 14;
+
+/// Whether provers with no [`with_vulkan_device`] scope attached may use a Vulkan device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPolicy {
+    /// Use the thread's cached device for tables of at least [`AUTO_GPU_MIN_ROWS`] words.
+    Auto,
+    /// Never open or use a device outside an explicit scope.
+    Off,
+}
+
+const POLICY_UNSET: u8 = 0;
+const POLICY_AUTO: u8 = 1;
+const POLICY_OFF: u8 = 2;
+
+static POLICY: AtomicU8 = AtomicU8::new(POLICY_UNSET);
+
+/// Set the process-wide automatic dispatch policy, overriding `DSIG_SLAB_GPU`.
+pub fn set_gpu_policy(policy: GpuPolicy) {
+    let v = match policy {
+        GpuPolicy::Auto => POLICY_AUTO,
+        GpuPolicy::Off => POLICY_OFF,
+    };
+    POLICY.store(v, Ordering::Relaxed);
+}
+
+/// The automatic dispatch policy in effect.
+pub fn gpu_policy() -> GpuPolicy {
+    match POLICY.load(Ordering::Relaxed) {
+        POLICY_AUTO => GpuPolicy::Auto,
+        POLICY_OFF => GpuPolicy::Off,
+        _ => env_policy(),
+    }
+}
+
+fn env_policy() -> GpuPolicy {
+    static ENV: OnceLock<GpuPolicy> = OnceLock::new();
+    *ENV.get_or_init(|| match std::env::var("DSIG_SLAB_GPU") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "cpu") => GpuPolicy::Off,
+        _ => GpuPolicy::Auto,
+    })
+}
+
+#[derive(Default)]
+struct AutoState {
+    probed: bool,
+    dev: Option<Rc<Device>>,
+    stats: GpuScopeStats,
+}
+
+thread_local! {
+    static AUTO_GPU: RefCell<AutoState> = RefCell::new(AutoState::default());
+}
+
+/// The calling thread's cached device, opened on first use. `None` when the policy is
+/// [`GpuPolicy::Off`], no Vulkan device can be opened, or the device lacks 32-wide subgroups.
+fn auto_device() -> Option<Rc<Device>> {
+    if gpu_policy() == GpuPolicy::Off {
+        return None;
+    }
+    AUTO_GPU.with(|slot| {
+        let mut st = slot.borrow_mut();
+        if !st.probed {
+            st.probed = true;
+            st.dev = Device::open().ok().filter(|d| d.info().has_subgroup_size_control_32).map(Rc::new);
+        }
+        st.dev.clone()
+    })
+}
+
+/// Whether automatic dispatch has a usable device on the calling thread (opens it on first call).
+pub fn auto_gpu_available() -> bool {
+    auto_device().is_some()
+}
+
+/// Cumulative telemetry of automatically dispatched GPU work on the calling thread.
+pub fn auto_gpu_stats() -> GpuScopeStats {
+    AUTO_GPU.with(|slot| slot.borrow().stats)
+}
+
+/// Record into the attached scope if there is one, else into the thread's automatic telemetry.
+fn record(f: impl FnOnce(&mut GpuScopeStats)) {
+    let f = ACTIVE_GPU.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(s) => {
+            f(&mut s.stats);
+            None
+        }
+        None => Some(f),
+    });
+    if let Some(f) = f {
+        AUTO_GPU.with(|slot| f(&mut slot.borrow_mut().stats));
+    }
+}
+
+/// The backend for an operation on `rows` table words.
+struct Backend {
+    dev: Rc<Device>,
+    tail_threshold: usize,
+    /// Selected automatically, so Vulkan errors fall back to the CPU instead of panicking.
+    auto: bool,
+}
+
+fn backend_for(rows: usize) -> Option<Backend> {
+    let scoped = ACTIVE_GPU.with(|slot| {
+        slot.borrow().as_ref().map(|s| Backend { dev: s.dev.clone(), tail_threshold: s.tail_threshold, auto: false })
+    });
+    if scoped.is_some() {
+        return scoped;
+    }
+    if rows < AUTO_GPU_MIN_ROWS {
+        return None;
+    }
+    auto_device().map(|dev| Backend { dev, tail_threshold: CHIMERA_CPU_TAIL_ELEMS, auto: true })
+}
+
+pub(crate) fn record_cpu_fallback() {
+    record(|s| s.cpu_fallbacks += 1);
 }
 
 struct ScopeEntry {
@@ -103,35 +242,33 @@ pub fn with_vulkan_device_threshold<R>(
     (out, stats)
 }
 
+/// Start a GPU dense sumcheck session for `(w, m)` if a backend applies. The flag is `true` when
+/// the backend was selected automatically, in which case the caller keeps `(w, m)` to finish on the
+/// CPU after a Vulkan error.
 pub(crate) fn maybe_start_dense_gpu(
     w: &[BinExt],
     m: &[BinExt],
-) -> Option<GpuDenseSumcheck<Rc<Device>>> {
-    let active = ACTIVE_GPU.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|s| (s.dev.clone(), s.tail_threshold))
-    })?;
-    let (dev, threshold) = active;
-    if w.len() <= threshold {
+) -> Option<(GpuDenseSumcheck<Rc<Device>>, bool)> {
+    let Backend { dev, tail_threshold, auto } = backend_for(w.len())?;
+    if w.len() <= tail_threshold {
         return None;
     }
-    let session = GpuDenseSumcheck::start_with_threshold(dev, w, m, threshold)
-        .expect("Vulkan Chimera dense sumcheck start failed inside with_vulkan_device scope");
-    ACTIVE_GPU.with(|slot| {
-        if let Some(s) = slot.borrow_mut().as_mut() {
-            s.stats.dense_sessions_started += 1;
+    let session = match GpuDenseSumcheck::start_with_threshold(dev, w, m, tail_threshold) {
+        Ok(session) => session,
+        Err(_) if auto => {
+            record_cpu_fallback();
+            return None;
         }
-    });
-    Some(session)
+        Err(e) => panic!("Vulkan Chimera dense sumcheck start failed inside with_vulkan_device scope: {e}"),
+    };
+    record(|s| s.dense_sessions_started += 1);
+    Some((session, auto))
 }
 
 pub(crate) fn record_dense_session_stats(session_stats: SumcheckStats) {
-    ACTIVE_GPU.with(|slot| {
-        if let Some(s) = slot.borrow_mut().as_mut() {
-            s.stats.dense_gpu_rounds += session_stats.gpu_rounds;
-            s.stats.dense_gpu_kernel_ms += session_stats.gpu_kernel_ms;
-        }
+    record(|s| {
+        s.dense_gpu_rounds += session_stats.gpu_rounds;
+        s.dense_gpu_kernel_ms += session_stats.gpu_kernel_ms;
     });
 }
 
@@ -142,21 +279,28 @@ pub(crate) fn maybe_commit_trace_gpu(
     mask_bank: &[BinExt],
     rng: &mut XofRng,
 ) -> Option<Result<(ZkTraceCommitment, ZkTraceState), ZkLigeroError>> {
-    let dev = ACTIVE_GPU.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|s| s.dev.info().has_coopmat_int8)
-            .map(|s| s.dev.clone())
-    })?;
-    let res = commit_zk_trace_gpu(&dev, params, data_words, blind_words, mask_bank, rng);
+    let Backend { dev, auto, .. } = backend_for(data_words.len()).filter(|b| b.dev.info().has_coopmat_int8)?;
+    let mut kernel_ms = 0.0;
+    let mut fell_back = false;
+    let res = zk_ligero::commit_trace_with_encoder(params, data_words, blind_words, mask_bank, rng, |rows, d| {
+        match dev.ligero_encode_rows_wmma(rows, d) {
+            Ok(encoded) => {
+                kernel_ms += dev.last_kernel_ms().unwrap_or(0.0);
+                Ok(encoded)
+            }
+            Err(_) if auto => {
+                fell_back = true;
+                Ok(zk_ligero::encode_ligero_rows_cpu(rows, d))
+            }
+            Err(e) => Err(GpuSlabError::Vulkan(e)),
+        }
+    });
     match res {
         Ok(pair) => {
-            let ms = dev.last_kernel_ms().unwrap_or(0.0);
-            ACTIVE_GPU.with(|slot| {
-                if let Some(s) = slot.borrow_mut().as_mut() {
-                    s.stats.ligero_wmma_commits += 1;
-                    s.stats.ligero_wmma_kernel_ms += ms;
-                }
+            record(|s| {
+                s.ligero_wmma_commits += 1;
+                s.ligero_wmma_kernel_ms += kernel_ms;
+                s.cpu_fallbacks += usize::from(fell_back);
             });
             Some(Ok(pair))
         }
@@ -273,6 +417,41 @@ mod tests {
         assert!(scope_stats.dense_gpu_rounds >= 3, "expected >= 3 GPU Chimera sumcheck rounds, got {:?}", scope_stats);
         if dev.info().has_coopmat_int8 {
             assert_eq!(scope_stats.ligero_wmma_commits, 1, "expected WMMA ZK-Ligero commit to run");
+        }
+    }
+
+    /// With no scope attached, a table of [`AUTO_GPU_MIN_ROWS`] words is proved on the thread's
+    /// cached device, and the opening is the one the CPU produces under [`GpuPolicy::Off`].
+    #[test]
+    fn auto_dispatched_zk_slab_opening_is_byte_identical_to_cpu() {
+        let layout = Layout::new(&[("main", 20)]).unwrap();
+        assert_eq!(layout.words(), AUTO_GPU_MIN_ROWS);
+        let mut rng_data = XofRng::from_seed([0xB4; 32]);
+        let data: Vec<u64> = (0..layout.words()).map(|_| rng_data.next_u64()).collect();
+        let shapes = vec![vec![]];
+        let prove = || {
+            let mut t = BinTranscript::new(b"dsig-slab/gpu-auto-parity");
+            let mut rng = XofRng::from_seed([0x44; 32]);
+            let mut prover = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut t).unwrap();
+            prover.run(&DummyCo, &mut rng, &mut t).unwrap();
+            prover.open(&mut t).unwrap().to_bytes()
+        };
+
+        set_gpu_policy(GpuPolicy::Off);
+        let before_off = auto_gpu_stats();
+        let bytes_cpu = prove();
+        assert_eq!(auto_gpu_stats(), before_off, "GpuPolicy::Off must not touch a device");
+
+        set_gpu_policy(GpuPolicy::Auto);
+        let before = auto_gpu_stats();
+        let bytes_auto = prove();
+        assert_eq!(bytes_auto, bytes_cpu, "auto-dispatched ZkOpening bytes != CPU");
+        let after = auto_gpu_stats();
+        if auto_gpu_available() {
+            assert!(after.dense_sessions_started > before.dense_sessions_started, "expected a GPU dense session, got {after:?}");
+        } else {
+            eprintln!("no Vulkan device: the automatic path ran on the CPU");
+            assert_eq!(after, before);
         }
     }
 }

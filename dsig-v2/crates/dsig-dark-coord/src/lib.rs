@@ -18,7 +18,6 @@ pub mod dark_fba;
 pub mod gr128_flow_fba;
 mod poseidon2;
 mod proof;
-pub mod shielded_fba;
 pub mod tape_loader;
 mod witness;
 
