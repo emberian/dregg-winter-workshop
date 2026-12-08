@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc `#![no_std]` post-quantum `Tab` / `PayWord` inference-tick micropayment wire frames
-//! and streaming verifier, settled on-chain by [`crate::tab_escrow`].
+//! Dependency-free zero-alloc `#![no_std]` post-quantum `Tab` / `PayWord` core: the one tick and
+//! voucher wire format, hash chain, streaming verifier, and payers used by every party.
 //!
 //! Each inference matrix / token tick reveals one `32 B` single-block `Keccak-256` (`Keccak-f[1600]`,
 //! `24` rounds, `rate = 136`, legacy pad `0x01 .. 0x80`, byte-identical to Solana's native
@@ -12,20 +12,34 @@
 //! tick_k   = H^{max_ticks - k}(pay_seed)    (1 <= k <= max_ticks)
 //! ```
 //!
-//! The hash is `sol_keccak256`-native so the on-chain `CLAIM_PQ_TAB_TICKS` instruction walks the
-//! identical chain at `85 + 52 = 137 CU` per step (a `delta = 4096` checkpoint is `~0.6M CU`);
-//! a software 12-round permutation in SBPF bytecode would cost tens of times more per step.
+//! The same bytes are produced and checked by:
+//! - the credential-layer allowance payer and payee verifier (`qsag-cred`),
+//! - the inference client and node sessions and the `DRGTAB01` escrow state machine
+//!   (`dreggference-wire`, which re-exports this crate as `tab_voucher`),
+//! - the C++ GPU worker's `tab_tick_verifier` (`dark-pouw/stream-reinspire.cpp`), and
+//! - the on-chain `CLAIM_PQ_TAB_TICKS` instruction, which walks the chain with `sol_keccak256` at
+//!   `85 + 52 = 137 CU` per step (a `delta = 4096` checkpoint is `~0.6M CU`); a software
+//!   permutation in SBPF bytecode would cost tens of times more per step.
 //!
-//! Worker-side verification of tick `k` from previously verified `(highest_tick, highest_preimage)`
-//! executes `delta = k - highest_tick` single-block permutations (zero per-layer elliptic-curve or
-//! PQ signatures) and enforces a DoS cap `delta <= max_step_ticks` strictly before hashing.
+//! `chain_id` is whatever 32-byte domain the settlement layer commits to for one allowance (the
+//! escrow-derived `tab_chain_id`, or the credential layer's `payword_domain`); the hash chain does
+//! not include `allowance_id`, which travels in the frame as routing metadata bound through
+//! `chain_id`.
+//!
+//! Verification of tick `k` from previously verified `(highest_tick, highest_preimage)` executes
+//! `delta = k - highest_tick` single-block permutations (zero per-tick elliptic-curve or PQ
+//! signatures) and enforces a DoS cap `delta <= max_step_ticks` strictly before hashing.
+
+#![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
 
 use core::fmt;
 use core::sync::atomic::{compiler_fence, Ordering};
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-
 
 /// 32-byte canonical digest / identifier.
 pub type Digest32 = [u8; 32];
@@ -669,7 +683,7 @@ impl TabTickVerifier {
         self.verify_tick(&frame)
     }
 
-    /// Snapshot the highest verified [`TabTickVoucher`] for on-chain `CLAIM_PQ_TAB_TICKS` settlement.
+    /// Snapshot the highest verified [`TabTickVoucher`] for settlement.
     #[inline]
     pub fn current_voucher(&self) -> TabTickVoucher {
         TabTickVoucher {
@@ -861,6 +875,14 @@ impl CheckpointedTabPayer {
         ))
     }
 
+    /// Set the `allowance_id` stamped on emitted frames. The hash chain is bound through
+    /// `chain_id` alone, so a settlement layer whose allowance identifier commits to `pay_root`
+    /// builds the chain first and names the allowance afterwards.
+    #[inline]
+    pub fn rebind_allowance(&mut self, allowance_id: AllowanceId) {
+        self.allowance_id = allowance_id;
+    }
+
     #[inline]
     pub fn tab_id(&self) -> TabId {
         self.tab_id
@@ -954,6 +976,15 @@ mod tests {
         let seed = [0x33u8; 32];
 
         let fast = payword_step(&tab_id, &chain_id, &seed);
+        // Cross-language known answers, pinned identically by the C++ GPU worker test.
+        let want = [
+            "f1fa36341892a076343dc72bc718bfc0ff295439be1ae69ae1e6a7d98fbd7c15",
+            "829270354d8d822ff30ee240d487307f67197ec9f2d144daf73f39b6ed37ae9d",
+            "b8a3c53a127a0aaa0a6cceeac4797ee09cb84ebea29c242a2cbab7b365fb5230",
+        ];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(payword_iterate(&tab_id, &chain_id, seed, i as u32 + 1), hex32(w));
+        }
         let reference = keccak256_single_block(&payword_input(&tab_id, &chain_id, &seed)).unwrap();
         assert_eq!(fast, reference, "word-level PayWord step must equal Keccak-256 over the 104 B input");
         assert_eq!(
