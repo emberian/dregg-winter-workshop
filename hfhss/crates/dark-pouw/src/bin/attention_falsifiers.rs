@@ -68,16 +68,11 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// `y = x W^T` (`x`: `m x k`, `W`: `n x k` row-major), multithreaded `sgemm`.
+/// `y = x W^T` (`x`: `m x k`, `W`: `n x k` row-major), the shared column-parallel cleartext projection.
 fn proj(x: &[f32], m: usize, w: &[f32], n: usize, k: usize) -> Vec<f32> {
     assert_eq!(x.len(), m * k);
     assert_eq!(w.len(), n * k);
-    let mut y = vec![0.0f32; m * n];
-    // SAFETY: the slices hold m*k, n*k and m*n elements and the strides address exactly those.
-    unsafe {
-        matrixmultiply::sgemm(m, k, n, 1.0, x.as_ptr(), k as isize, 1, w.as_ptr(), 1, k as isize, 0.0, y.as_mut_ptr(), n as isize, 1);
-    }
-    y
+    proj_f32_rm(x, m, w, n, k)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

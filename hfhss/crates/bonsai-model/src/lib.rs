@@ -390,6 +390,7 @@ mod tests {
     use std::sync::Arc;
 
     mod distributed_e2e;
+    mod round_count;
 
     const Q5: u64 = 771_400_770_593;
 

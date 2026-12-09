@@ -34,7 +34,7 @@
 //!
 //! Formalized with `0 sorry` in `lean/Hfhss/PartialUplift.lean`.
 
-use crate::c127_bootstrap::BigSigned8;
+use crate::c127_bootstrap::{BigSigned8, DenseToSparseKey};
 use crate::c127_coeff_gemm::{
     switch_slot_error, CkksChannelCt, CkksEngine, CkksServerKeys, CtMeta,
 };
@@ -50,6 +50,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
+
+/// Coefficient error bound of a client's fresh `1`-limb ingress (`CBD(1)` noise plus rounding of `Delta_in m`).
+pub const CLIENT_INGRESS_ERR_BOUND: f64 = 1.5;
 
 /// Default gap denominator (`8 * pi ≈ 25.13`, so `|Delta_in * m + e_0| / q_0 <= 1 / 25.1` and
 /// `gap_denom / (2 * pi) = 4` is an exact integer for the final `8 c^2 - 4` squaring with `0` scale loss!).
@@ -1000,6 +1003,23 @@ impl<'r> OneShotUpliftClient<'r> {
         })
     }
 
+    /// The session's `KS(sk_dense -> sk_sparse)` gadget key modulo `q_0` for the server-side level refresh
+    /// ([`crate::c127_bootstrap::DenseToSparseKey`]). Generated once with the other evaluation keys; the server then
+    /// refreshes exhausted ciphertexts with no further client interaction.
+    pub fn gen_dense_to_sparse_key(&self, base_bits: u32, seeds: &SeedSource) -> Result<DenseToSparseKey, String> {
+        DenseToSparseKey::gen(self.eng.ring, &self.sk_dense, &self.sk_sparse, base_bits, seeds)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sk_dense_for_tests(&self) -> &SecretKey {
+        &self.sk_dense
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sk_sparse_for_tests(&self) -> &SecretKey {
+        &self.sk_sparse
+    }
+
     /// Measures exact empirical `max |I|` over `ModRaise` of `ct` (diagnostics & tests verifying
     /// `max |I| <= deterministic_wrap_bound(h_hamming)`).
     pub fn measure_mod_raise_max_wrap(&self, ct: &IngressCiphertext1Limb) -> i64 {
@@ -1124,20 +1144,7 @@ impl<'r> OneShotUpliftClient<'r> {
 /// `CoeffToSlot_W` (`M_0[l, l'] = Phi^{-1}[l mod 9, l']`), verifying conjugate symmetry
 /// `D_r[l + 9] = conj(D_r[l])` so every diagonal encodes to an exact real polynomial in `R`!
 pub(crate) fn coeff_to_slot_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG_W] {
-    let h7: [u64; 7] = std::array::from_fn(|i| (1u64 << i) % 127);
-    let omega: [(f64, f64); DEG_W] = std::array::from_fn(|k| {
-        let mut g = 1u64;
-        for _ in 0..k {
-            g = (g * 3) % 127;
-        }
-        let (mut re, mut im) = (0.0, 0.0);
-        for &h in &h7 {
-            let ang = 2.0 * PI * (((g * h) % 127) as f64) / 127.0;
-            re += ang.cos();
-            im += ang.sin();
-        }
-        (re, im)
-    });
+    let omega = gaussian_period_values();
     // `phi_inv[w][l] = (conj(omega[(w + l) % 18]) - 7) / 127`
     let phi_inv = |w: usize, l: usize| -> (f64, f64) {
         let (re, im) = omega[(w + l) % DEG_W];
@@ -1158,6 +1165,25 @@ pub(crate) fn coeff_to_slot_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG
         }
     }
     out
+}
+
+/// `omega[k] = sum_{h in <2>} zeta_127^{3^k h}` (`(re, im)`): the value of the Gaussian period `eta_0` under the
+/// `k`-th embedding of `O_W`, so `sigma_l(eta_w) = omega[(w + l) % 18]`.
+pub(crate) fn gaussian_period_values() -> [(f64, f64); DEG_W] {
+    let h7: [u64; 7] = std::array::from_fn(|i| (1u64 << i) % 127);
+    std::array::from_fn(|k| {
+        let mut g = 1u64;
+        for _ in 0..k {
+            g = (g * 3) % 127;
+        }
+        let (mut re, mut im) = (0.0, 0.0);
+        for &h in &h7 {
+            let ang = 2.0 * PI * (((g * h) % 127) as f64) / 127.0;
+            re += ang.cos();
+            im += ang.sin();
+        }
+        (re, im)
+    })
 }
 
 /// Evaluates a constant-in-`X` polynomial (`c[w * n + 0] = round(scale * coef_w[w])`, `0` for `i > 0`)
@@ -1232,7 +1258,7 @@ impl<'r> PartialUpliftServer<'r> {
     /// Multiplies every channel of `x` by `alpha` while grafting the output scale cleanly to
     /// `target_scale` in a single `ModDown` (`0.00%` cross-prime scale drift even at `n = 2048`!),
     /// then adds scalar bias `beta` at `target_scale`.
-    fn mul_const_rescale_to_scale(&self, x: &CkksChannelCt, alpha: f64, beta: f64, target_scale: f64) -> CkksChannelCt {
+    pub(crate) fn mul_const_rescale_to_scale(&self, x: &CkksChannelCt, alpha: f64, beta: f64, target_scale: f64) -> CkksChannelCt {
         let ring = self.eng.ring;
         let (k, lvl) = (x.ct.k, x.level());
         let (alpha_int, raw_meta) = self.const_graft_meta(&x.meta(), alpha, target_scale);
@@ -1411,7 +1437,7 @@ impl<'r> PartialUpliftServer<'r> {
             ring.inv_r(0, &mut v);
             v.into_iter().map(|x| pr0.centered(x)).collect()
         });
-        self.raise_encap_trace_centered(&b_centered, &a_centered, ct1.h_hamming, n)
+        self.raise_encap_trace_centered(&b_centered, &a_centered, ct1.h_hamming, n, CLIENT_INGRESS_ERR_BOUND)
     }
 
     /// Stages 1-3 for a [`SubringIngress1Limb`]: monomial embedding `Y -> X^{n / n_sub}` of the centered
@@ -1438,11 +1464,17 @@ impl<'r> PartialUpliftServer<'r> {
                 embed_subring(&centered, n, n_sub)
             })
         };
-        self.raise_encap_trace_centered(&lift(&ct.b0_coeffs), &lift(&a_sub), ct.h_hamming, n_sub)
+        self.raise_encap_trace_centered(&lift(&ct.b0_coeffs), &lift(&a_sub), ct.h_hamming, n_sub, CLIENT_INGRESS_ERR_BOUND)
     }
 
     /// Bookkeeping of `ModRaise` + `KS(sk_sparse -> sk_dense)` of a `k`-channel ingress (before `Trace_X`).
     pub(crate) fn raise_meta(&self, k: usize, h_hamming: usize, trace_n: usize) -> CtMeta {
+        self.raise_meta_with_err(k, h_hamming, trace_n, CLIENT_INGRESS_ERR_BOUND)
+    }
+
+    /// [`Self::raise_meta`] for a `1`-limb ciphertext whose coefficient error modulo `q_0` is at most `e0`
+    /// (`CLIENT_INGRESS_ERR_BOUND` for a client's fresh ingress, larger for a server-side refresh).
+    pub(crate) fn raise_meta_with_err(&self, k: usize, h_hamming: usize, trace_n: usize, e0: f64) -> CtMeta {
         let ring = self.eng.ring;
         let (n, lvl0) = (ring.n, ring.l);
         let q0 = ring.pr[0].p as f64;
@@ -1454,8 +1486,8 @@ impl<'r> PartialUpliftServer<'r> {
             seq_len: self.eng.enc.seq_cap(),
             scale: 1.0,
             slot_msg_bound: (max_wrap + 1.0) * q0 * (trace_n as f64) * self.eng.enc.phi_inf_norm(),
-            slot_err_bound: (n as f64) * self.eng.enc.phi_inf_norm() * (1.5 + ks_ce),
-            err_bound: 1.5 + ks_ce,
+            slot_err_bound: (n as f64) * self.eng.enc.phi_inf_norm() * (e0 + ks_ce),
+            err_bound: e0 + ks_ce,
             s_can_bound: public_subgaussian_round_factor(),
         }
     }
@@ -1479,12 +1511,13 @@ impl<'r> PartialUpliftServer<'r> {
 
     /// `ModRaise` of centered coefficient vectors, `KS(sk_sparse -> sk_dense)`, and `Trace` over the `log2(trace_n)`
     /// `X`-automorphisms `X -> X^{-1}`, `X -> X^{5^{2^j}}` (`2^j < trace_n / 2`).
-    fn raise_encap_trace_centered(
+    pub(crate) fn raise_encap_trace_centered(
         &self,
         b_centered: &[Vec<i64>],
         a_centered: &[Vec<i64>],
         h_hamming: usize,
         trace_n: usize,
+        e0: f64,
     ) -> Result<CkksChannelCt, String> {
         let ring = self.eng.ring;
         let (k, n, rl, lvl0) = (b_centered.len(), ring.n, ring.rlen(), ring.l);
@@ -1519,7 +1552,7 @@ impl<'r> PartialUpliftServer<'r> {
                 b_dense[j][i] = if s >= pr.p { s - pr.p } else { s };
             }
         }
-        let mut cur = CkksChannelCt::with_meta(RVecCt { k, b: b_dense, a: a_dense, seed_a: None }, self.raise_meta(k, h_hamming, trace_n));
+        let mut cur = CkksChannelCt::with_meta(RVecCt { k, b: b_dense, a: a_dense, seed_a: None }, self.raise_meta_with_err(k, h_hamming, trace_n, e0));
 
         // 3. `Trace_X`: sums over `g in Z_{2 trace_n}^*` (lifted to `Z_{2n}^*`) in `log2(trace_n)` Galois shifts
         //    (`0` depth), isolating `trace_n * sum_w Phi[l, w] * c[w, 0]` into every `X`-slot. For `trace_n < n`
@@ -1551,6 +1584,21 @@ impl<'r> PartialUpliftServer<'r> {
         plan: CoeffToSlotWPlan,
         diag_scale_factor: f64,
     ) -> Result<CkksChannelCt, String> {
+        let diags = coeff_to_slot_w_diagonals(diag_scale_factor);
+        self.w_linear_transform(cur, plan, &diags, |m, p, key| self.cts_raw_meta(m, p, key))
+    }
+
+    /// The `W`-linear map `sum_r D_r * rho^r(ct)` (`1` limb) for `X`-constant diagonals `D_r` given by their `W`
+    /// coefficients `diags[r]`, by the double-hoisted baby-step/giant-step `plan`. `D_r` is encoded at
+    /// `default_scale * q_top`, so the final `rescale` divides the encoding scale back out; `raw_meta` gives the
+    /// bookkeeping of the unrescaled sum from the input's and the plan's smallest-rotation key.
+    pub(crate) fn w_linear_transform(
+        &self,
+        cur: &CkksChannelCt,
+        plan: CoeffToSlotWPlan,
+        diags: &[[f64; DEG_W]; DEG_W],
+        raw_meta: impl FnOnce(&CtMeta, CoeffToSlotWPlan, &KsKey) -> CtMeta,
+    ) -> Result<CkksChannelCt, String> {
         let plan = CoeffToSlotWPlan::new(plan.baby, plan.giant)?;
         let ring = self.eng.ring;
         let lay = &self.keys.ckks.layout;
@@ -1575,7 +1623,6 @@ impl<'r> PartialUpliftServer<'r> {
         let pt_scale = work_scale * q_drop;
         let qp = lay.qp(lvl);
         let n_sp = lay.specials.len();
-        let diags = coeff_to_slot_w_diagonals(diag_scale_factor);
         let pt_eval: Vec<Vec<Vec<u64>>> = par_map(DEG_W, |r| eval_w_const_poly(ring, &diags[r], pt_scale, &qp));
         // `P mod q_j` (Montgomery) lifts a `Q`-basis component into the `Q P` accumulators as `P * c`.
         let p_mod: Vec<u64> = (0..lvl)
@@ -1690,7 +1737,7 @@ impl<'r> PartialUpliftServer<'r> {
         let b_cts = ring.mod_down(u0, sh, 1, &lay.specials);
         let a_cts = ring.mod_down(u1, sh, 1, &lay.specials);
         let first_key = keys.values().next().copied().expect("a CoeffToSlot_W plan has at least one rotation");
-        let cts_raw = CkksChannelCt::with_meta(RVecCt { k, b: b_cts, a: a_cts, seed_a: None }, self.cts_raw_meta(&cur.meta(), plan, first_key));
+        let cts_raw = CkksChannelCt::with_meta(RVecCt { k, b: b_cts, a: a_cts, seed_a: None }, raw_meta(&cur.meta(), plan, first_key));
         Ok(self.eng.rescale(&cts_raw))
     }
 

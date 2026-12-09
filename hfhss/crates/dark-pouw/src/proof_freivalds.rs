@@ -355,6 +355,31 @@ pub fn m31_operand_digest(a: &[u32], rows: usize, cols: usize) -> Digest {
     operand_digest(b'3', a, rows, cols, 4, |v| v as u64)
 }
 
+/// Digest of an exact integer product `X` (`rows x cols`, `i128` entries, sixteen little-endian bytes each).
+pub fn integer_output_digest(x: &[i128], rows: usize, cols: usize) -> Digest {
+    assert_eq!(x.len(), rows * cols);
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/integer-output/v1").absorb_u64(rows as u64).absorb_u64(cols as u64);
+    let mut raw_buf = [0u8; 4096];
+    for chunk in x.chunks(256) {
+        for (idx, &v) in chunk.iter().enumerate() {
+            raw_buf[16 * idx..16 * (idx + 1)].copy_from_slice(&v.to_le_bytes());
+        }
+        h.absorb(&raw_buf[..16 * chunk.len()]);
+    }
+    h.digest()
+}
+
+/// Digest of a residue output `C` modulo `p61` (`rows x cols`), eight bytes per entry.
+pub fn residue_output_digest(c: &[u64], rows: usize, cols: usize) -> Digest {
+    operand_digest(b'C', c, rows, cols, 8, |v| v)
+}
+
+/// Digest of a `GF(M31)` output `Y` (`rows x cols`), four bytes per entry.
+pub fn m31_output_digest(y: &[u32], rows: usize, cols: usize) -> Digest {
+    operand_digest(b'Y', y, rows, cols, 4, |v| v as u64)
+}
+
 /// Which relation a settlement checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettledRelation {
@@ -369,8 +394,17 @@ pub enum SettledRelation {
 }
 
 /// What one settlement established: the product of the operands with these digests, shapes and range,
-/// under `context`. Both digests are computed by the settlement from the operands it checked.
-/// `a_abs_max` bounds `|a|` (for [`SettledRelation::GemmModP61`] the entries are residues `<= p61 - 1`).
+/// under `context`. All three digests are computed by the settlement from the operands and the output it
+/// checked. `a_abs_max` bounds `|a|` (for [`SettledRelation::GemmModP61`] the entries are residues `<= p61 - 1`).
+///
+/// `output_digest` commits the settled output, per relation:
+/// - [`SettledRelation::IntegerGemm`]: [`integer_output_digest`] of `X`;
+/// - [`SettledRelation::GemmModP61`]: [`residue_output_digest`] of `C`;
+/// - [`SettledRelation::GemmModM31`]: [`m31_output_digest`] of `Y`;
+/// - [`SettledRelation::Q5Lift`]: `bonsai_ternary_pouw::q5_lift_output_digest`, which commits `Y5 mod Q5`
+///   positionally against the settled rows of `B_c` through the exact SHA-256 row / output Merkle roots that
+///   `dreggference-col-dispute` `PTJ1` ix-0 / ix-1 accept, so a single-column dispute opening can be checked
+///   against the settlement without the full matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettledStatement {
     pub relation: SettledRelation,
@@ -380,6 +414,7 @@ pub struct SettledStatement {
     pub a_abs_max: u64,
     pub a_digest: Digest,
     pub w_digest: Digest,
+    pub output_digest: Digest,
     pub context: Digest,
 }
 
@@ -523,6 +558,7 @@ pub fn settle_integer_gemm(
         m, k, n, a_abs_max,
         a_digest: signed_operand_digest(a, m, k, a_abs_max),
         w_digest: weight_digest_i8(w, k, n),
+        output_digest: integer_output_digest(x, m, n),
         context: *context_bind,
     };
     let (v_p61, v_m61) = integer_gemm_probes(&statement, bound, x);
@@ -550,6 +586,7 @@ pub fn settle_gemm_mod_p61(
         m, k, n, a_abs_max: P61 - 1,
         a_digest: residue_operand_digest(a_q, m, k),
         w_digest: weight_digest_i8(w, k, n),
+        output_digest: residue_output_digest(c_q, m, n),
         context: *context_bind,
     };
     let mut h = Ts::new(ds::FREIVALDS);
@@ -619,6 +656,7 @@ pub fn settle_gemm_mod_m31(
         m, k, n, a_abs_max: M31_U64 - 1,
         a_digest: m31_operand_digest(b_m31, m, k),
         w_digest: weight_digest_i8(w, k, n),
+        output_digest: m31_output_digest(y_m31, m, n),
         context: *context_bind,
     };
     let v = m31_settlement_probes(&statement, y_m31);
@@ -788,6 +826,7 @@ mod tests {
         assert_eq!((st.m, st.k, st.n, st.a_abs_max, st.context), (m, k, n, a_abs_max, ctx));
         assert_eq!(st.a_digest, signed_operand_digest(&a, m, k, a_abs_max));
         assert_eq!(st.w_digest, weight_digest_i8(&w, k, n));
+        assert_eq!(st.output_digest, integer_output_digest(&x, m, n));
         assert_eq!(honest.value(), &x);
 
         let mut a_bad = a.clone();
@@ -832,6 +871,7 @@ mod tests {
         assert_eq!(st.relation, SettledRelation::GemmModM31);
         assert_eq!(st.a_digest, m31_operand_digest(&b, m, k));
         assert_eq!(st.w_digest, weight_digest_i8(&w, k, n));
+        assert_eq!(st.output_digest, m31_output_digest(&y, m, n));
 
         let mut b_bad = b.clone();
         b_bad[3 * k + 7] = ((b_bad[3 * k + 7] as u64 + 1) % M31_U64) as u32;

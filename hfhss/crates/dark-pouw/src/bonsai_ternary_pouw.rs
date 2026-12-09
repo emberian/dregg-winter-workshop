@@ -43,6 +43,9 @@ use crate::proof_freivalds::{
 use crate::subring_ct_pt::JointRoundParams;
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, B61Ext5, P61};
+use hfhss_wire::col_dispute::sha256_matrix::{
+    build_col_dispute_matrix_tree, col_dispute_output_leaf, col_dispute_row_leaf, encode_bc_row_i40,
+};
 use std::time::Instant;
 
 pub const PRIMES5: [u32; 5] = [251, 241, 239, 233, 229];
@@ -761,6 +764,68 @@ fn q5_lift_probes(st: &SettledStatement, z_max: u64, y5: &[i64], z: &[i32]) -> (
     (v_p, v_m)
 }
 
+/// `PTJ1` input-row leaves (`dreggference/Bc-i40/v1`) of a centered `rows x k` matrix `B_c`, row `t` at leaf `t`.
+/// `None` on a shape mismatch or an entry outside the signed 40-bit wire range.
+pub fn q5_row_leaves(b_c: &[i64], rows: usize, k: usize) -> Option<Vec<Digest>> {
+    if rows == 0 || k == 0 || b_c.len() != rows.checked_mul(k)? || u32::try_from(rows).is_err() {
+        return None;
+    }
+    par_map(rows, |t| encode_bc_row_i40(&b_c[t * k..(t + 1) * k]).map(|row| col_dispute_row_leaf(t as u32, &row)))
+        .into_iter()
+        .collect()
+}
+
+/// `PTJ1` output leaves (`dreggference/Yq5/v1`) of a `rows x n` matrix with entries in `[0, Q5)`, cell
+/// `(t, j)` at leaf `t * n + j`. `None` on a shape mismatch or an entry `>= Q5`.
+pub fn q5_output_leaves(y5_mod_q5: &[u64], rows: usize, n: usize) -> Option<Vec<Digest>> {
+    if rows == 0 || n == 0 || y5_mod_q5.len() != rows.checked_mul(n)? || u32::try_from(n).is_err() || u32::try_from(rows).is_err() {
+        return None;
+    }
+    let per_row: Vec<Option<Vec<Digest>>> = par_map(rows, |t| {
+        y5_mod_q5[t * n..(t + 1) * n]
+            .iter()
+            .enumerate()
+            .map(|(j, &v)| (v < Q5).then(|| col_dispute_output_leaf(t as u32, j as u32, v)))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(rows * n);
+    for row in per_row {
+        out.extend(row?);
+    }
+    Some(out)
+}
+
+/// Root of the `PTJ1` SHA-256 matrix tree over `leaves` (zero-padded to a power of two).
+pub fn q5_matrix_root(leaves: &[Digest]) -> Option<Digest> {
+    build_col_dispute_matrix_tree(leaves, 0).map(|(root, _)| root)
+}
+
+/// The `Q5`-lift settlement's output commitment from the two `PTJ1` roots: binds the shape and
+/// `(row_tree_root, output_tree_root)` together, so the output is committed as *the product of these rows*.
+pub fn q5_lift_dispute_digest(rows: usize, k: usize, n: usize, row_tree_root: &Digest, output_tree_root: &Digest) -> Digest {
+    let mut h = Ts::new(ds::FREIVALDS);
+    h.absorb(b"dark-pouw/q5-lift-output/v1")
+        .absorb_u64(rows as u64)
+        .absorb_u64(k as u64)
+        .absorb_u64(n as u64)
+        .absorb(row_tree_root)
+        .absorb(output_tree_root);
+    h.digest()
+}
+
+/// [`SettledStatement::output_digest`] of a [`SettledRelation::Q5Lift`] settlement of centered `B_c`
+/// (`rows x k`) and centered `Y5` (`rows x n`, `|y| <= H5`): [`q5_lift_dispute_digest`] of the `PTJ1` row root
+/// of `B_c` and output root of `Y5 mod Q5`. `None` on a shape or range violation.
+pub fn q5_lift_output_digest(b_c: &[i64], y5: &[i64], rows: usize, k: usize, n: usize) -> Option<Digest> {
+    if y5.len() != rows.checked_mul(n)? || y5.iter().any(|&v| v.unsigned_abs() > H5) {
+        return None;
+    }
+    let row_root = q5_matrix_root(&q5_row_leaves(b_c, rows, k)?)?;
+    let y_mod: Vec<u64> = y5.iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
+    let out_root = q5_matrix_root(&q5_output_leaves(&y_mod, rows, n)?)?;
+    Some(q5_lift_dispute_digest(rows, k, n, &row_root, &out_root))
+}
+
 /// Public settlement of `Y5 = B_c * W mod Q5` via the integer identity `B_c * W = Y5 + Q5 * Z`.
 /// Hard range checks: `|B_c|, |Y5| <= H5`, `|Z| <= z_max` (from the column `L1` norm of `W`, recomputed here);
 /// then Freivalds modulo `p61` (one `B61Ext5` probe) and `M61` (three probes) under challenges hashed from the
@@ -791,6 +856,7 @@ pub fn settle_q5_lift(
         m: t_tok, k, n, a_abs_max: H5,
         a_digest: signed_operand_digest(b_c, t_tok, k, H5),
         w_digest: weight_digest_i8(&w.w, k, n),
+        output_digest: q5_lift_output_digest(b_c, y5, t_tok, k, n)?,
         context: *context_bind,
     };
     let (v_p, v_m) = q5_lift_probes(&statement, z_max, y5, z);
@@ -1959,6 +2025,7 @@ mod tests {
             m: 2, k: 3, n: 2, a_abs_max: H5,
             a_digest: signed_operand_digest(&bc, 2, 3, H5),
             w_digest: weight_digest_i8(&w, 3, 2),
+            output_digest: q5_lift_output_digest(&bc, &y5, 2, 3, 2).unwrap(),
             context: [7u8; 32],
         };
         let (vp, vm) = q5_lift_probes(&st, 9, &y5, &z);

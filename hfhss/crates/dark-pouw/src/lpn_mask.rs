@@ -891,8 +891,25 @@ impl LpnSettleKey {
         self.settle(partials, public_settled.value().clone(), t_tok)
     }
 
+    /// Optimistic settlement for an epoch ([`crate::epoch_pouw`]): the token for unmasking into secret shares now, and
+    /// the residuals across all 3 pair-coheld probe sets folded before anything is released. Refuses a retired key.
+    pub(crate) fn optimistic(&self, partials: [&ProbePartial; 3], y: Vec<u32>, t_tok: usize) -> Result<(SettledLpn, Vec<u64>), LpnReject> {
+        if *self.retired.lock().expect("settle key lock poisoned") {
+            return Err(LpnReject::Retired);
+        }
+        let res = self.residuals(partials, &y, t_tok)?;
+        let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
+        let (y_masked_0, mask12_seed) = self.mask_y_for_party0(&partials[0].call, batches, &y);
+        Ok((SettledLpn { t_tok, n: self.n, call: partials[0].call, w_digest: self.w_digest, batches, y_masked_0, mask12_seed }, res))
+    }
+
     pub fn is_retired(&self) -> bool {
         *self.retired.lock().expect("settle key lock poisoned")
+    }
+
+    /// Retires the key (an epoch whose folded check failed or aborted mid-epoch used it).
+    pub(crate) fn retire(&self) {
+        *self.retired.lock().expect("settle key lock poisoned") = true;
     }
 }
 

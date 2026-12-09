@@ -3,7 +3,7 @@ use crate::net::{run_wire_session, StageStat, Traffic, WireError};
 use std::collections::BTreeMap;
 
 fn secret(i: usize) -> SeatSecret {
-    SeatSecret::from_seeds(&[i as u8 + 1; 32], &[i as u8 + 101; 32])
+    SeatSecret::from_seeds(&[i as u8 + 1; ED448_SEED_BYTES], &[i as u8 + 101; 32])
 }
 
 fn roster_with(miner: bool) -> Roster {
@@ -56,7 +56,7 @@ fn roster_refuses_shared_operators_and_keys() {
     assert_eq!(Roster::new(same_ed).unwrap_err(), RosterError::SharedKey(0, 1));
 
     let mut same_ml = base.clone();
-    same_ml[CLIENT_SEAT].as_mut().unwrap().mldsa44 = pubs[2].mldsa44.clone();
+    same_ml[CLIENT_SEAT].as_mut().unwrap().mldsa87 = pubs[2].mldsa87.clone();
     assert_eq!(Roster::new(same_ml).unwrap_err(), RosterError::SharedKey(2, CLIENT_SEAT));
 
     let mut missing = base.clone();
@@ -64,8 +64,16 @@ fn roster_refuses_shared_operators_and_keys() {
     assert_eq!(Roster::new(missing).unwrap_err(), RosterError::MissingSeat(1));
 
     let mut short_ml = base.clone();
-    short_ml[0].as_mut().unwrap().mldsa44.pop();
+    short_ml[0].as_mut().unwrap().mldsa87.pop();
     assert_eq!(Roster::new(short_ml).unwrap_err(), RosterError::BadKey(0));
+
+    // the Ed448 identity point (y = 1) and a non-canonical y = p are refused like any undecodable key
+    let mut small_order = base.clone();
+    small_order[1].as_mut().unwrap().ed448 = { let mut k = [0u8; ED448_PK_BYTES]; k[0] = 1; k };
+    assert_eq!(Roster::new(small_order).unwrap_err(), RosterError::BadKey(1));
+    let mut non_canonical = base.clone();
+    non_canonical[2].as_mut().unwrap().ed448 = { let mut k = [0xffu8; ED448_PK_BYTES]; k[28] = 0xfe; k[56] = 0; k };
+    assert_eq!(Roster::new(non_canonical).unwrap_err(), RosterError::BadKey(2));
 
     let mut no_op = base;
     no_op[MINER_SEAT].as_mut().unwrap().operator_id.clear();
@@ -184,16 +192,17 @@ fn copy_frame(from: &mut TcpStream, aead: bool) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn hybrid_mlkem768_x25519_derivation_and_malformed_key_rejection() {
-    assert_eq!((MLKEM768_EK_BYTES, MLKEM768_CT_BYTES), (1184, 1088));
-    let dk = MlKem768DecapsKey::keygen_from_seed(&[0x41; 32], &[0x42; 32]);
+fn hybrid_mlkem1024_x448_derivation_and_malformed_key_rejection() {
+    assert_eq!((MLKEM1024_EK_BYTES, MLKEM1024_CT_BYTES, X448_BYTES), (1568, 1568, 56));
+    assert_eq!((ED448_PK_BYTES, ED448_SIG_BYTES, MLDSA87_PK_BYTES, MLDSA87_SIG_BYTES), (57, 114, 2592, 4627));
+    let dk = MlKem1024DecapsKey::keygen_from_seed(&[0x41; 32], &[0x42; 32]);
     for tamper_ct in [false, true] {
         let a = Ephemeral::new();
         let b = Ephemeral::new();
         let (e_a, e_b) = (a.pk, b.pk);
-        let (mut ct, ss_b) = mlkem768::encapsulate_deterministic(dk.encapsulation_key(), &[0x43; 32]).unwrap();
+        let (mut ct, ss_b) = mlkem1024::encapsulate_deterministic(dk.encapsulation_key(), &[0x43; 32]).unwrap();
         let mut m1 = Vec::with_capacity(M1_BYTES);
-        m1.extend_from_slice(b"H2");
+        m1.extend_from_slice(b"H3");
         m1.extend_from_slice(&e_a);
         m1.extend_from_slice(&a.nonce);
         m1.extend_from_slice(dk.encapsulation_key());
@@ -218,8 +227,19 @@ fn hybrid_mlkem768_x25519_derivation_and_malformed_key_rejection() {
 
     let mut bad_ek = *dk.encapsulation_key();
     bad_ek[..2].fill(0xff); // the first 12-bit coefficient is 4095, not canonical modulo 3329
-    assert!(mlkem768::validate_ek(&bad_ek).is_err());
-    assert!(mlkem768::encapsulate_deterministic(&bad_ek, &[0x43; 32]).is_err());
+    assert!(mlkem1024::validate_ek(&bad_ek).is_err());
+    assert!(mlkem1024::encapsulate_deterministic(&bad_ek, &[0x43; 32]).is_err());
+
+    // RFC 7748 §6.2: a low-order peer ephemeral (u = 0, u = 1, u = p - 1) gives the all-zero X448 secret and is refused
+    let mut p_minus_1 = [0xffu8; X448_BYTES];
+    p_minus_1[0] = 0xfe;
+    p_minus_1[28] = 0xfe;
+    let mut one = [0u8; X448_BYTES];
+    one[0] = 1;
+    for low in [[0u8; X448_BYTES], one, p_minus_1] {
+        let e = Ephemeral::new().keys(&low, [0x11; 32], &[0x22; 32]);
+        assert_eq!(e.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
 }
 
 fn flip_m2_kem_ciphertext(from_init: TcpStream, to_resp: TcpStream) {
@@ -232,7 +252,7 @@ fn flip_m2_kem_ciphertext(from_init: TcpStream, to_resp: TcpStream) {
     let mut write_m2 = from_init;
     let mut m2 = copy_frame(&mut read_m2, false).unwrap();
     assert_eq!(m2.len(), 8 + M2_BYTES);
-    m2[8 + 64] ^= 1;
+    m2[8 + M2_CT_OFFSET] ^= 1;
     write_m2.write_all(&m2).unwrap();
 }
 
@@ -342,7 +362,7 @@ fn a_flipped_ciphertext_bit_or_a_reordering_fails_authentication() {
 #[test]
 fn unpinned_identity_other_session_and_other_roster_are_refused() {
     // a valid hybrid key pair that is not the one pinned for seat 1
-    let (i, r) = link_pair(None, Some(SeatSecret::from_seeds(&[200; 32], &[201; 32])), 7);
+    let (i, r) = link_pair(None, Some(SeatSecret::from_seeds(&[200; ED448_SEED_BYTES], &[201; 32])), 7);
     assert_eq!(r.err().unwrap().kind(), ErrorKind::PermissionDenied);
     assert!(i.is_err());
     let (i, r) = link_pair(None, None, 8);
@@ -427,8 +447,8 @@ fn hello(signer: &SeatSecret, session: u8, roster: &Roster, a: usize, b: usize) 
 /// [`hello`] with `edit` applied to the body before it is signed.
 fn hello_with(signer: &SeatSecret, session: u8, roster: &Roster, a: usize, b: usize, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let eph = Ephemeral::new();
-    let dk = MlKem768DecapsKey::generate();
-    let mut m1 = b"H2".to_vec();
+    let dk = MlKem1024DecapsKey::generate();
+    let mut m1 = b"H3".to_vec();
     m1.extend_from_slice(&[session; 32]);
     m1.extend_from_slice(&roster.digest());
     m1.extend_from_slice(&[a as u8, b as u8]);
@@ -591,13 +611,13 @@ fn client_after(session: u8, before: impl FnOnce(&Roster, SocketAddr)) -> (usize
 #[test]
 fn junk_hellos_cost_the_responder_no_signature() {
     let (junk_signs, total) = client_after(13, |roster, a| {
-        let stranger = SeatSecret::from_seeds(&[200; 32], &[201; 32]);
+        let stranger = SeatSecret::from_seeds(&[200; ED448_SEED_BYTES], &[201; 32]);
         for i in 0..40u8 {
             let mut forged = hello(&secret(0), 13, roster, 0, CLIENT_SEAT);
             forged[8 + M1_BODY_BYTES + 5] ^= 1 + i % 7; // a valid-looking hello with a broken signature
             let mut random = framed(&[0u8; M1_BYTES]);
             random[8..].iter_mut().zip(urandom32().iter().cycle()).for_each(|(b, r)| *b = r.wrapping_add(i));
-            random[8..10].copy_from_slice(b"H2");
+            random[8..10].copy_from_slice(b"H3");
             junk(a, &urandom32()[..8]);
             junk(a, &random);
             junk(a, &forged);

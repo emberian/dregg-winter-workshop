@@ -1,39 +1,45 @@
 //! Cross-host custodian mesh over TCP.
 //!
 //! Three custodians run by three operators on separate hosts, plus the client (and, in Mode B, the miner), each with
-//! a pinned long-term hybrid identity (Ed25519 and ML-DSA-44, both must verify). A [`Roster`] fixes the identity and
+//! a pinned long-term hybrid identity (Ed448 and ML-DSA-87, both must verify). A [`Roster`] fixes the identity and
 //! operator of every seat and refuses any two seats sharing an operator or a key, so one operator cannot hold two
 //! of the three custodian seats under different names.
 //!
 //! # Link handshake
 //!
 //! For each link the higher seat (initiator `a`) connects to the lower one (responder `b`; custodians connect to the
-//! client and miner as initiators). With `D = "dark-3pc-core/tcp-mesh/v2"`, `sid` the session id and `R` the roster
+//! client and miner as initiators). With `D = "dark-3pc-core/tcp-mesh/v3"`, `sid` the session id and `R` the roster
 //! digest:
 //!
 //! ```text
-//! M1  a -> b : body = "H2" || sid || R || a || b || eA || nA || ek_A ;  body || Sig_a(D || "hello" || h1)
+//! M1  a -> b : body = "H3" || sid || R || a || b || eA || nA || ek_A ;  body || Sig_a(D || "hello" || h1)
 //! M2  b -> a : eB || nB || ct_kem || Sig_b(D || "resp" || th)
 //! M3  a -> b : Sig_a(D || "init" || th)
-//! keys       : TurboSHAKE256(D || "keys/pq-hybrid-v1" || x25519_ss || mlkem768_ss || th)[0..64]
+//! keys       : TurboSHAKE256(D || "keys/pq-hybrid-v2" || mlkem1024_ss || x448_ss || th)[0..64]
 //! M4  b -> a : AEAD_{k_ba}(seq 0, "confirm")                     key confirmation, before any session frame
 //! ```
 //!
-//! `eA`/`eB` are fresh X25519 ephemerals, `ek_A` is a fresh ML-KEM-768 encapsulation key, and `ct_kem` encapsulates
-//! `mlkem768_ss` to it. `h1 = TurboSHAKE256(D || "h1" || body)` and `th = TurboSHAKE256(D || "th" || M1 || eB || nB ||
-//! ct_kem)` with `M1` including its signature, so `th` binds every handshake value. `Sig_s` is the pair (Ed25519,
-//! ML-DSA-44 with context `D`) under seat `s`'s pinned keys; the three labels `hello`, `resp`, `init` keep the roles
-//! apart.
+//! `eA`/`eB` are fresh 56-byte X448 ephemerals, `ek_A` is a fresh ML-KEM-1024 encapsulation key, and `ct_kem`
+//! encapsulates `mlkem1024_ss` to it. `h1 = TurboSHAKE256(D || "h1" || body)` and `th = TurboSHAKE256(D || "th" ||
+//! M1 || eB || nB || ct_kem)` with `M1` including its signature, so `th` binds every handshake value. `Sig_s` is the
+//! pair (Ed448 and ML-DSA-87, both with RFC 8032 / FIPS 204 context `D`) under seat `s`'s pinned keys; the three
+//! labels `hello`, `resp`, `init` keep the roles apart.
+//!
+//! Every primitive sits at NIST category 5 or the 224-bit classical level: ML-KEM-1024 and ML-DSA-87 are the
+//! CNSA 2.0 KEM and signature, and X448 / Ed448 replace X25519 / Ed25519, which the December 2026 NSA advisory
+//! (PP-26-4956) flags along with every other 256-bit curve. The classical legs stay so that the mesh remains
+//! secure if either lattice scheme falls; the combiner is a hash over fixed-length secrets and the full transcript,
+//! so breaking it needs both legs of the KEX (and both signatures for the identities).
 //!
 //! The initiator signs first: the responder verifies `Sig_a` on `M1` against the pinned seat before it encapsulates
-//! or signs anything, so a stranger who learns `sid` (it travels in clear) cannot make a responder spend an ML-DSA-44
+//! or signs anything, so a stranger who learns `sid` (it travels in clear) cannot make a responder spend an ML-DSA-87
 //! signature. A replayed `M1` from a real initiator passes that check, which is why the responder still requires
 //! `M3`: `th` covers the responder's fresh `eB`, `nB` and `ct_kem`, so only the holder of `a`'s long-term keys can
 //! sign it, and only the holder of `eA`'s and `ek_A`'s secrets could use the resulting keys. A replayed `M1` is
 //! additionally refused before signing when the same accept loop has already verified it once.
 //!
-//! The all-zero X25519 result and non-canonical ML-KEM keys are refused; decapsulation keeps FIPS 203 implicit
-//! rejection. Both shared secrets, the decapsulation key and the derived key material are zeroized. `M4` tells the
+//! The all-zero (low-order) X448 result, small-order or non-canonical Ed448 keys and non-canonical ML-KEM keys are
+//! refused; decapsulation keeps FIPS 203 implicit rejection with a full-length constant-time ciphertext comparison. Both shared secrets, the decapsulation key and the derived key material are zeroized. `M4` tells the
 //! initiator that its own identity was accepted, so a refused initiator fails at setup rather than at its first
 //! read. Handshake frames are at most [`HS_MAX`] bytes; handshake bytes are not counted in [`Link::sent`] /
 //! [`Link::recv`].
@@ -61,11 +67,11 @@
 use super::{urandom32, FrameRead, FrameWrite, Link, Mesh, MAX_FRAME};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
-use curve25519_dalek::montgomery::MontgomeryPoint;
 use dark_nonlin::turboshake::turboshake256;
-use dsig_realcrypto::mlkem768::{self, MlKem768DecapsKey};
-use ed25519_dalek::Signer as _;
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44};
+use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey};
+use dregg_id::x448::{X448Public, X448Secret, X448_LEN};
+use dsig_realcrypto::mlkem1024::{self, MlKem1024DecapsKey};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, MlDsa87};
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -73,7 +79,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-pub const DOMAIN: &[u8] = b"dark-3pc-core/tcp-mesh/v2";
+pub const DOMAIN: &[u8] = b"dark-3pc-core/tcp-mesh/v3";
 /// Custodian seats are `0..3`.
 pub const CUSTODIANS: usize = 3;
 pub const CLIENT_SEAT: usize = 3;
@@ -82,13 +88,16 @@ pub const SEATS: usize = 5;
 /// Largest handshake frame.
 pub const HS_MAX: usize = 16 << 10;
 pub const MAX_OPERATOR_ID: usize = 64;
-pub const ED25519_PK_BYTES: usize = 32;
-pub const ED25519_SIG_BYTES: usize = 64;
-pub const MLDSA44_PK_BYTES: usize = 1312;
-pub const MLDSA44_SIG_BYTES: usize = 2420;
-pub const HYBRID_SIG_BYTES: usize = ED25519_SIG_BYTES + MLDSA44_SIG_BYTES;
-pub const MLKEM768_EK_BYTES: usize = mlkem768::EK_BYTES;
-pub const MLKEM768_CT_BYTES: usize = mlkem768::CT_BYTES;
+pub const ED448_SEED_BYTES: usize = dregg_id::ed448::SECRET_KEY_LEN;
+pub const ED448_PK_BYTES: usize = dregg_id::ed448::PUBLIC_KEY_LEN;
+pub const ED448_SIG_BYTES: usize = dregg_id::ed448::SIGNATURE_LEN;
+pub const MLDSA87_PK_BYTES: usize = 2592;
+pub const MLDSA87_SIG_BYTES: usize = 4627;
+pub const HYBRID_SIG_BYTES: usize = ED448_SIG_BYTES + MLDSA87_SIG_BYTES;
+pub const MLKEM1024_EK_BYTES: usize = mlkem1024::EK_BYTES;
+pub const MLKEM1024_CT_BYTES: usize = mlkem1024::CT_BYTES;
+/// Bytes of an X448 ephemeral public key.
+pub const X448_BYTES: usize = X448_LEN;
 pub const TAG_BYTES: usize = 16;
 /// Longest a listener spends on one inbound handshake, whatever is left of the setup deadline.
 pub const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
@@ -96,10 +105,15 @@ pub const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 pub const MAX_PENDING_HANDSHAKES: usize = 16;
 /// Throughput floor for session frames: a frame of `len` bytes gets `io_timeout + len / MIN_FRAME_RATE` seconds.
 pub const MIN_FRAME_RATE: u64 = 1 << 20;
-const M1_FIXED_BYTES: usize = 2 + 32 + 32 + 1 + 1 + 32 + 32;
-const M1_BODY_BYTES: usize = M1_FIXED_BYTES + MLKEM768_EK_BYTES;
+/// `"H3" || sid || R || a || b`, then `eA` starts.
+const M1_EPH_OFFSET: usize = 2 + 32 + 32 + 1 + 1;
+const M1_FIXED_BYTES: usize = M1_EPH_OFFSET + X448_BYTES + 32;
+const M1_BODY_BYTES: usize = M1_FIXED_BYTES + MLKEM1024_EK_BYTES;
 const M1_BYTES: usize = M1_BODY_BYTES + HYBRID_SIG_BYTES;
-const M2_BYTES: usize = 64 + MLKEM768_CT_BYTES + HYBRID_SIG_BYTES;
+/// `eB || nB`, then `ct_kem` starts.
+const M2_CT_OFFSET: usize = X448_BYTES + 32;
+const M2_BYTES: usize = M2_CT_OFFSET + MLKEM1024_CT_BYTES + HYBRID_SIG_BYTES;
+const _: () = assert!(M1_BYTES <= HS_MAX && M2_BYTES <= HS_MAX);
 const CONFIRM: &[u8] = b"confirm";
 
 fn err(kind: ErrorKind, msg: &'static str) -> Error {
@@ -124,24 +138,25 @@ fn ts(parts: &[&[u8]], out: &mut [u8]) {
 pub struct SeatPublic {
     /// The operator running the seat (1 to [`MAX_OPERATOR_ID`] bytes).
     pub operator_id: Vec<u8>,
-    pub ed25519: [u8; ED25519_PK_BYTES],
-    pub mldsa44: Vec<u8>,
+    pub ed448: [u8; ED448_PK_BYTES],
+    pub mldsa87: Vec<u8>,
 }
 
 /// A seat's long-term signing keys (zeroized on drop by both key types).
 pub struct SeatSecret {
-    ed: ed25519_dalek::SigningKey,
-    mldsa: ExpandedSigningKey<MlDsa44>,
+    ed: Ed448SigningKey,
+    mldsa: ExpandedSigningKey<MlDsa87>,
     /// Hybrid signatures produced so far.
     #[cfg(test)]
     signs: std::sync::atomic::AtomicUsize,
 }
 
 impl SeatSecret {
-    pub fn from_seeds(ed_seed: &[u8; 32], mldsa_seed: &[u8; 32]) -> Self {
-        let seed = ml_dsa::Seed::from(*mldsa_seed);
+    /// Keys from an RFC 8032 Ed448 seed and a FIPS 204 ML-DSA-87 seed `xi`.
+    pub fn from_seeds(ed448_seed: &[u8; ED448_SEED_BYTES], mldsa87_seed: &[u8; 32]) -> Self {
+        let seed = ml_dsa::Seed::from(*mldsa87_seed);
         Self {
-            ed: ed25519_dalek::SigningKey::from_bytes(ed_seed),
+            ed: Ed448SigningKey::from_seed(*ed448_seed),
             mldsa: ExpandedSigningKey::from_seed(&seed),
             #[cfg(test)]
             signs: Default::default(),
@@ -150,25 +165,30 @@ impl SeatSecret {
 
     /// Fresh keys from `/dev/urandom`.
     pub fn generate() -> Self {
+        let mut ed = Zeroizing::new([0u8; ED448_SEED_BYTES]);
         let (mut a, mut b) = (urandom32(), urandom32());
-        let s = Self::from_seeds(&a, &b);
+        ed[..32].copy_from_slice(&a);
+        ed[32..].copy_from_slice(&b[..ED448_SEED_BYTES - 32]);
         a.zeroize();
         b.zeroize();
+        let mut ml = urandom32();
+        let s = Self::from_seeds(&ed, &ml);
+        ml.zeroize();
         s
     }
 
     pub fn public(&self, operator_id: &[u8]) -> SeatPublic {
         SeatPublic {
             operator_id: operator_id.to_vec(),
-            ed25519: self.ed.verifying_key().to_bytes(),
-            mldsa44: self.mldsa.verifying_key().encode().to_vec(),
+            ed448: *self.ed.verifying_key().as_bytes(),
+            mldsa87: self.mldsa.verifying_key().encode().to_vec(),
         }
     }
 
     fn sign(&self, msg: &[u8]) -> Vec<u8> {
         #[cfg(test)]
         self.signs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut out = self.ed.sign(msg).to_bytes().to_vec();
+        let mut out = self.ed.sign_ctx(DOMAIN, msg).expect("Ed448 context within 255 bytes").to_bytes().to_vec();
         let sig = self.mldsa.sign_deterministic(msg, DOMAIN).expect("ML-DSA context within 255 bytes");
         out.extend_from_slice(&sig.encode());
         out
@@ -182,7 +202,7 @@ pub enum RosterError {
     MissingSeat(usize),
     /// Operator id empty or longer than [`MAX_OPERATOR_ID`].
     BadOperatorId(usize),
-    /// A public key does not decode, or is a weak (small-order) Ed25519 key.
+    /// A public key does not decode, or is a non-canonical or small-order Ed448 key.
     BadKey(usize),
     /// Two seats share an operator id.
     SharedOperator(usize, usize),
@@ -198,8 +218,8 @@ pub struct Roster {
     digest: [u8; 32],
 }
 
-fn ml_vk(pk: &[u8]) -> Option<ml_dsa::VerifyingKey<MlDsa44>> {
-    let enc = EncodedVerifyingKey::<MlDsa44>::try_from(pk).ok()?;
+fn ml_vk(pk: &[u8]) -> Option<ml_dsa::VerifyingKey<MlDsa87>> {
+    let enc = EncodedVerifyingKey::<MlDsa87>::try_from(pk).ok()?;
     Some(ml_dsa::VerifyingKey::decode(&enc))
 }
 
@@ -215,8 +235,9 @@ impl Roster {
             if s.operator_id.is_empty() || s.operator_id.len() > MAX_OPERATOR_ID {
                 return Err(RosterError::BadOperatorId(i));
             }
-            let ed = ed25519_dalek::VerifyingKey::from_bytes(&s.ed25519).map_err(|_| RosterError::BadKey(i))?;
-            if ed.is_weak() || s.mldsa44.len() != MLDSA44_PK_BYTES || ml_vk(&s.mldsa44).is_none() {
+            // strict decoding refuses non-canonical encodings and the 4-torsion (small-order) points
+            Ed448VerifyingKey::from_bytes(s.ed448).map_err(|_| RosterError::BadKey(i))?;
+            if s.mldsa87.len() != MLDSA87_PK_BYTES || ml_vk(&s.mldsa87).is_none() {
                 return Err(RosterError::BadKey(i));
             }
         }
@@ -226,7 +247,7 @@ impl Roster {
                 if a.operator_id == b.operator_id {
                     return Err(RosterError::SharedOperator(i, j));
                 }
-                if a.ed25519 == b.ed25519 || a.mldsa44 == b.mldsa44 {
+                if a.ed448 == b.ed448 || a.mldsa87 == b.mldsa87 {
                     return Err(RosterError::SharedKey(i, j));
                 }
             }
@@ -240,8 +261,8 @@ impl Roster {
                     enc.push(1);
                     enc.push(s.operator_id.len() as u8);
                     enc.extend_from_slice(&s.operator_id);
-                    enc.extend_from_slice(&s.ed25519);
-                    enc.extend_from_slice(&s.mldsa44);
+                    enc.extend_from_slice(&s.ed448);
+                    enc.extend_from_slice(&s.mldsa87);
                 }
             }
         }
@@ -263,13 +284,13 @@ impl Roster {
         if sig.len() != HYBRID_SIG_BYTES {
             return false;
         }
-        let (ed_sig, ml_sig) = sig.split_at(ED25519_SIG_BYTES);
-        let ed_ok = ed25519_dalek::VerifyingKey::from_bytes(&s.ed25519)
-            .map(|vk| vk.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(ed_sig.try_into().unwrap())).is_ok())
-            .unwrap_or(false);
+        let (ed_sig, ml_sig) = sig.split_at(ED448_SIG_BYTES);
+        let ed_ok = Ed448VerifyingKey::from_bytes(s.ed448)
+            .and_then(|vk| vk.verify_ctx_strict(DOMAIN, msg, &Ed448Signature::from_bytes(ed_sig.try_into().unwrap())))
+            .is_ok();
         let ml_ok = (|| {
-            let vk = ml_vk(&s.mldsa44)?;
-            let sig = ml_dsa::Signature::<MlDsa44>::decode(&EncodedSignature::<MlDsa44>::try_from(ml_sig).ok()?)?;
+            let vk = ml_vk(&s.mldsa87)?;
+            let sig = ml_dsa::Signature::<MlDsa87>::decode(&EncodedSignature::<MlDsa87>::try_from(ml_sig).ok()?)?;
             Some(vk.verify_with_context(msg, DOMAIN, &sig))
         })()
         .unwrap_or(false);
@@ -365,42 +386,44 @@ fn hs_recv(s: &TcpStream, deadline: Instant) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 
+/// A fresh X448 ephemeral (its secret zeroized on drop by [`X448Secret`]) and the hello/response nonce.
 struct Ephemeral {
-    sk: [u8; 32],
-    pk: [u8; 32],
+    sk: X448Secret,
+    pk: [u8; X448_BYTES],
     nonce: [u8; 32],
-}
-
-impl Drop for Ephemeral {
-    fn drop(&mut self) {
-        self.sk.zeroize();
-    }
 }
 
 impl Ephemeral {
     fn new() -> Self {
-        let sk = urandom32();
-        Self { pk: MontgomeryPoint::mul_base_clamped(sk).to_bytes(), sk, nonce: urandom32() }
+        let mut raw = [0u8; X448_BYTES];
+        let (mut a, mut b) = (urandom32(), urandom32());
+        raw[..32].copy_from_slice(&a);
+        raw[32..].copy_from_slice(&b[..X448_BYTES - 32]);
+        a.zeroize();
+        b.zeroize();
+        let sk = X448Secret::from_bytes(raw);
+        raw.zeroize();
+        Self { pk: sk.public_key().0, sk, nonce: urandom32() }
     }
 
-    /// `(k_ab, k_ba)` from both confidentialities and the transcript hash; refuses the all-zero X25519 secret.
+    /// `(k_ab, k_ba)` from both confidentialities and the transcript hash; refuses a low-order peer ephemeral
+    /// (the all-zero X448 result, RFC 7748 §6.2).
     fn keys(
-        mut self,
-        peer: &[u8; 32],
-        mut mlkem768_ss: [u8; mlkem768::SHARED_SECRET_BYTES],
+        self,
+        peer: &[u8; X448_BYTES],
+        mut mlkem1024_ss: [u8; mlkem1024::SHARED_SECRET_BYTES],
         th: &[u8; 32],
     ) -> std::io::Result<([u8; 32], [u8; 32])> {
-        let mut x25519_ss = MontgomeryPoint(*peer).mul_clamped(self.sk).to_bytes();
-        self.sk.zeroize();
-        let low_order = x25519_ss == [0u8; 32];
-        let mut k = [0u8; 64];
-        ts(&[DOMAIN, b"keys/pq-hybrid-v1", &x25519_ss, &mlkem768_ss, th], &mut k);
-        x25519_ss.zeroize();
-        mlkem768_ss.zeroize();
-        if low_order {
-            k.zeroize();
+        let dh = self.sk.diffie_hellman(&X448Public::from_bytes(*peer));
+        drop(self);
+        let Ok(x448_ss) = dh else {
+            mlkem1024_ss.zeroize();
             return Err(err(ErrorKind::InvalidData, "low-order ephemeral"));
-        }
+        };
+        let x448_ss = Zeroizing::new(x448_ss);
+        let mut k = [0u8; 64];
+        ts(&[DOMAIN, b"keys/pq-hybrid-v2", &mlkem1024_ss, &x448_ss[..], th], &mut k);
+        mlkem1024_ss.zeroize();
         let (mut ab, mut ba) = ([0u8; 32], [0u8; 32]);
         ab.copy_from_slice(&k[..32]);
         ba.copy_from_slice(&k[32..]);
@@ -430,9 +453,9 @@ fn signed(role: &[u8], th: &[u8; 32]) -> Vec<u8> {
 fn initiate(ep: &TcpEndpoint, s: TcpStream, b: usize, deadline: Instant) -> std::io::Result<Link> {
     s.set_nodelay(true)?;
     let eph = Ephemeral::new();
-    let kem_dk = MlKem768DecapsKey::generate();
+    let kem_dk = MlKem1024DecapsKey::generate();
     let mut m1 = Vec::with_capacity(M1_BYTES);
-    m1.extend_from_slice(b"H2");
+    m1.extend_from_slice(b"H3");
     m1.extend_from_slice(&ep.session_id);
     m1.extend_from_slice(&ep.roster.digest);
     m1.extend_from_slice(&[ep.seat as u8, b as u8]);
@@ -446,21 +469,21 @@ fn initiate(ep: &TcpEndpoint, s: TcpStream, b: usize, deadline: Instant) -> std:
     if m2.len() != M2_BYTES {
         return Err(err(ErrorKind::InvalidData, "malformed handshake response"));
     }
-    let (e_b, n_b) = (&m2[..32], &m2[32..64]);
-    let ct_end = 64 + MLKEM768_CT_BYTES;
-    let ct_kem = &m2[64..ct_end];
+    let (e_b, n_b) = (&m2[..X448_BYTES], &m2[X448_BYTES..M2_CT_OFFSET]);
+    let ct_end = M2_CT_OFFSET + MLKEM1024_CT_BYTES;
+    let ct_kem = &m2[M2_CT_OFFSET..ct_end];
     let th = transcript(&m1, e_b, n_b, ct_kem);
     if !ep.roster.verify(b, &signed(b"resp", &th), &m2[ct_end..]) {
         return Err(err(ErrorKind::PermissionDenied, "responder identity signature rejected"));
     }
     hs_send(&s, deadline, &ep.secret.sign(&signed(b"init", &th)))?;
-    let mlkem768_ss = Zeroizing::new(
+    let mlkem1024_ss = Zeroizing::new(
         kem_dk
             .decapsulate(ct_kem.try_into().unwrap())
-            .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-768 decapsulation failed"))?,
+            .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-1024 decapsulation failed"))?,
     );
     drop(kem_dk);
-    let (k_ab, k_ba) = eph.keys(e_b.try_into().unwrap(), *mlkem768_ss, &th)?;
+    let (k_ab, k_ba) = eph.keys(e_b.try_into().unwrap(), *mlkem1024_ss, &th)?;
     finish(s, k_ab, k_ba, ep.io_timeout, deadline, false)
 }
 
@@ -505,7 +528,7 @@ impl Seats {
 fn respond(ep: &TcpEndpoint, s: TcpStream, seats: &Seats, deadline: Instant) -> std::io::Result<(usize, Link)> {
     s.set_nodelay(true)?;
     let m1 = hs_recv(&s, deadline)?;
-    if m1.len() != M1_BYTES || &m1[..2] != b"H2" {
+    if m1.len() != M1_BYTES || &m1[..2] != b"H3" {
         return Err(err(ErrorKind::InvalidData, "malformed handshake hello"));
     }
     if m1[2..34] != ep.session_id || m1[34..66] != ep.roster.digest {
@@ -526,12 +549,12 @@ fn respond(ep: &TcpEndpoint, s: TcpStream, seats: &Seats, deadline: Instant) -> 
     if !seats.first_hello(h1) {
         return Err(err(ErrorKind::PermissionDenied, "replayed handshake hello"));
     }
-    let e_a: [u8; 32] = body[68..100].try_into().unwrap();
-    let ek_a: [u8; MLKEM768_EK_BYTES] = body[M1_FIXED_BYTES..].try_into().unwrap();
-    mlkem768::validate_ek(&ek_a).map_err(|_| err(ErrorKind::InvalidData, "invalid ML-KEM-768 encapsulation key"))?;
-    let (ct_kem, ss_kem) = mlkem768::encapsulate(&ek_a)
-        .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-768 encapsulation failed"))?;
-    let mlkem768_ss = Zeroizing::new(ss_kem);
+    let e_a: [u8; X448_BYTES] = body[M1_EPH_OFFSET..M1_EPH_OFFSET + X448_BYTES].try_into().unwrap();
+    let ek_a: [u8; MLKEM1024_EK_BYTES] = body[M1_FIXED_BYTES..].try_into().unwrap();
+    mlkem1024::validate_ek(&ek_a).map_err(|_| err(ErrorKind::InvalidData, "invalid ML-KEM-1024 encapsulation key"))?;
+    let (ct_kem, ss_kem) = mlkem1024::encapsulate(&ek_a)
+        .map_err(|_| err(ErrorKind::InvalidData, "ML-KEM-1024 encapsulation failed"))?;
+    let mlkem1024_ss = Zeroizing::new(ss_kem);
     let eph = Ephemeral::new();
     let th = transcript(&m1, &eph.pk, &eph.nonce, &ct_kem);
     let mut m2 = Vec::with_capacity(M2_BYTES);
@@ -544,7 +567,7 @@ fn respond(ep: &TcpEndpoint, s: TcpStream, seats: &Seats, deadline: Instant) -> 
     if !ep.roster.verify(a, &signed(b"init", &th), &m3) {
         return Err(err(ErrorKind::PermissionDenied, "initiator identity signature rejected"));
     }
-    let (k_ab, k_ba) = eph.keys(&e_a, *mlkem768_ss, &th)?;
+    let (k_ab, k_ba) = eph.keys(&e_a, *mlkem1024_ss, &th)?;
     // Only an initiator that produced M3 can claim, so two claims for one seat mean the seat's own keys connected
     // twice; the second is refused before M4, so its initiator fails setup instead of holding a dead link.
     if !seats.claim(a) {
