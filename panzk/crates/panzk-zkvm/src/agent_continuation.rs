@@ -260,17 +260,123 @@ impl UmemBoundary {
         Ok(Self { c_membrane: self.c_membrane, store: self.store.clone(), spent })
     }
 
-    /// The boundary after the proved Twist turn `turn` on the `RwTwistPage` at `page`.
-    pub fn step_twist(
-        &self,
-        page: &BitPrefix,
-        log_words: u8,
-        turn: &dsig_twist::UmemBoundary,
-    ) -> Result<Self, ContinuationError> {
-        let store = self.store.apply_rw_twist_step(page, log_words, turn).map_err(ContinuationError::Store)?;
+    /// The boundary after the proved Twist turn `turn` on its `RwTwistPage`, checked under `vk`.
+    ///
+    /// The page moves only along a verified hiding `UmemTwistZk` chain
+    /// ([`dsig_slab::twist::verify_umem_chain`]): every turn's Twist continuation proof verifies
+    /// on its `ZkSlab`, adjacent turns share their boundary root, and every root is opened by a
+    /// hiding `ZkBaseFold` proof discharging the turns' boundary claims. The page must hold the
+    /// chain's first root (its `page_commit` is that root's digest, at `vk`'s `log_k` words), and
+    /// it then holds the last. No unproved write moves a page: there is no other way to change
+    /// a `RwTwistPage` of a boundary.
+    pub fn step_twist(&self, vk: &TwistPageVk, turn: &TwistPageTurn) -> Result<Self, ContinuationError> {
+        let boundary = vk.verify(turn)?;
+        let store = self
+            .store
+            .apply_rw_twist_step(&turn.page, vk.log_words(), &boundary)
+            .map_err(ContinuationError::Store)?;
         Ok(Self { c_membrane: self.c_membrane, store, spent: self.spent })
     }
 }
+
+/// What a verifier pins about the Twist turns that may move an agent's RAM page: the `ZkSlab`
+/// column segments and prefix of the turn's layout, the Twist parameters (`log_k` words of
+/// memory, `log_t` cycles), and the hiding proof profile and commitment mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistPageVk {
+    pub segments: Vec<(String, usize)>,
+    pub prefix: String,
+    pub params: dsig_twist::TwistParams,
+    pub profile: BinZkProfile,
+    pub mode: ZkPcsMode,
+}
+
+impl TwistPageVk {
+    /// The layout of a bare RAM turn: the four Twist zero-knowledge segments under `prefix`.
+    pub fn ram(prefix: &str, log_k: usize, log_t: usize, profile: BinZkProfile, mode: ZkPcsMode) -> Result<Self, ContinuationError> {
+        let params = dsig_slab::twist::params(log_k, log_t).map_err(|e| ContinuationError::ToolProof(format!("twist params: {e:?}")))?;
+        if log_k > u8::MAX as usize {
+            return Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind("a page has at most 2^255 words")));
+        }
+        let segments = dsig_slab::twist::zk_segments(&params).iter().map(|(s, v)| (format!("{prefix}/{s}"), *v)).collect();
+        Ok(Self { segments, prefix: prefix.to_owned(), params, profile, mode })
+    }
+
+    pub fn layout(&self) -> Result<dsig_slab::Layout, ContinuationError> {
+        let specs: Vec<(&str, usize)> = self.segments.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        dsig_slab::Layout::new(&specs).map_err(|e| ContinuationError::ToolProof(format!("twist layout: {e:?}")))
+    }
+
+    /// `log_k` of the page, as a `RwTwistPage` stores it.
+    pub fn log_words(&self) -> u8 {
+        self.params.log_k as u8
+    }
+
+    /// The digest a [`TwistPageTurn`] names and an owner's tag covers.
+    pub fn digest(&self) -> Digest50 {
+        let mut segs = Vec::new();
+        for (name, vars) in &self.segments {
+            segs.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            segs.extend_from_slice(name.as_bytes());
+            segs.extend_from_slice(&(*vars as u64).to_le_bytes());
+        }
+        let profile_mode = [
+            match self.profile {
+                BinZkProfile::Everyday80 => 0u8,
+                BinZkProfile::Standard128 => 1,
+            },
+            match self.mode {
+                ZkPcsMode::Ligero => 0u8,
+                ZkPcsMode::CosetBaseFold => 1,
+            },
+        ];
+        digest50(
+            b"bushel.agent.twist.page.vk.v1",
+            &[&segs, self.prefix.as_bytes(), &self.params.descriptor(), &profile_mode],
+        )
+    }
+
+    /// Verify `turn` under this key and return the page's `(first root, last root)` boundary.
+    pub fn verify(&self, turn: &TwistPageTurn) -> Result<dsig_twist::UmemBoundary, ContinuationError> {
+        if turn.vk != self.digest() {
+            return Err(ContinuationError::SpecMismatch("the Twist turn names another page key"));
+        }
+        let layout = self.layout()?;
+        dsig_slab::twist::verify_umem_chain(&layout, &self.prefix, &self.params, &turn.chain, self.profile, self.mode)
+            .map_err(|e| ContinuationError::ToolProof(format!("umem twist chain: {e:?}")))?;
+        turn.boundary().ok_or(ContinuationError::ToolProof("umem twist chain: no roots".into()))
+    }
+}
+
+/// A proved move of one `RwTwistPage` of an agent's umem: a hiding `UmemTwistZk` chain
+/// ([`dsig_slab::twist::UmemChainProof`]) from the page's committed root to its next root,
+/// under the page key with digest `vk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistPageTurn {
+    pub page: BitPrefix,
+    pub vk: Digest50,
+    pub chain: dsig_slab::twist::UmemChainProof,
+}
+
+// Agent RAM contents are private: the chain a page moves along is a hiding proof. So is the
+// membrane fill a resume action carries (the agent's hidden budget and policy cells).
+const _: () = dsig_slab::zk::assert_hiding::<dsig_slab::twist::UmemChainProof>();
+const _: () = dsig_slab::zk::assert_hiding::<MembraneFillProof>();
+
+impl TwistPageTurn {
+    /// The `(first root, last root)` the chain claims, before verification.
+    pub fn boundary(&self) -> Option<dsig_twist::UmemBoundary> {
+        Some(dsig_twist::UmemBoundary { init_root: *self.chain.roots.first()?, final_root: *self.chain.roots.last()? })
+    }
+
+    /// What an owner tags to have the turn applied: the page, the key, and both roots.
+    pub fn digest(&self) -> Digest50 {
+        let (init, fin) = self.boundary().map_or((Vec::new(), Vec::new()), |b| (b.init_root.to_bytes(), b.final_root.to_bytes()));
+        let bits: Vec<u8> = self.page.bits().iter().map(|&b| b as u8).collect();
+        digest50(b"bushel.agent.twist.turn.v1", &[&bits, &self.vk, &init, &fin, &(self.chain.turns.len() as u64).to_le_bytes()])
+    }
+}
+
 
 /// `tree` (at `here`) with every subtree that no prefix in `open` passes through or lies under
 /// blinded to its root.
@@ -1067,7 +1173,7 @@ mod tests {
     use crate::bushel_host::{
         AnchorView, AuthGrant, BushelHost, CallAuthority, CallEvidence, FloorChecker, GrantScope,
         HostError, HostOp, META_BUSHEL_ID, MacKeyring, MetaState, OrderingDomain, SignedCall,
-        agent_open_message, table_digest, tool_call_tree_message,
+        agent_open_message, agent_twist_message, table_digest, tool_call_tree_message,
     };
     use crate::residual_membrane::{
         CapturedMembrane, canonical_vault_caveat_spec, capture_membrane,
@@ -2260,5 +2366,77 @@ mod tests {
             assemble_tool_call_tree(forged),
             Err(ContinuationError::Tree("a hop does not start at the boundary the hop before it produced"))
         );
+    }
+
+    /// Cross-turn agent RAM is cryptographically enforced: the `RwTwistPage` of a boundary moves
+    /// only along a verified hiding `UmemTwistZk` chain from the root it holds, under a page key
+    /// the host admitted, on the owner's tag; the journal entry consumes the old boundary root and
+    /// produces the one whose page holds the chain's `final_root`.
+    #[test]
+    fn agent_ram_moves_between_turns_only_along_a_proved_twist_chain() {
+        use dsig_slab::twist::prove_umem_chain;
+        use dsig_twist::{Init, Op as TwistOp, TwistWitness};
+        const LOG_K: usize = 5;
+        const LOG_T: usize = 10;
+        let vk = TwistPageVk::ram("ram", LOG_K, LOG_T, PROFILE, ZkPcsMode::Ligero).unwrap();
+        let layout = vk.layout().unwrap();
+        let mem0: Vec<u64> = (0..32u64).map(|k| 0xABCD_0000 + k).collect();
+        let ops: Vec<TwistOp> = (0..(1 << LOG_T))
+            .map(|j| if j < 32 { TwistOp::Write(j as u32, 0x1111_0000_0000_0000 | j as u64) } else { TwistOp::Read((j % 32) as u32) })
+            .collect();
+        let (w1, mem1) = TwistWitness::execute_ops(&vk.params, &Init::Image(mem0.clone()), &ops).unwrap();
+        let mut rng = XofRng::from_seed([0x61; 32]);
+        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, ZkPcsMode::Ligero, &mut rng)
+            .unwrap();
+        let (r0, r1) = (chain.roots[0], chain.roots[1]);
+        let page = BitPrefix::from_bits([false]);
+        let turn = TwistPageTurn { page: page.clone(), vk: vk.digest(), chain };
+
+        // An agent whose working memory is the page at `r0`.
+        let cap = membrane(1000);
+        let (mut host, k, _) = world(&cap);
+        let genesis = UmemBoundary::over_twist_root(cap.c_membrane, LOG_K as u8, r0);
+        let open = tag(&k, &host, AGENT, &agent_open_message(AGENT, AGENT_BUSHEL, 2, &genesis));
+        host.open_agent_instance(AGENT, AGENT_BUSHEL, 2, genesis.clone(), &open).unwrap();
+        let twist_tag = |host: &Host, pre: &Digest50, turn: &TwistPageTurn| {
+            tag(&k, host, AGENT, &agent_twist_message(AGENT, (AGENT_BUSHEL, 2), pre, turn))
+        };
+        let what = |r: Result<crate::bushel_host::Submitted, HostError>| match r {
+            Err(HostError::PeerDisagrees { what }) => what,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        // The page key is not admitted yet.
+        let t0 = twist_tag(&host, &genesis.root(), &turn);
+        assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t0)), "twist turn names an unregistered page key");
+        assert_eq!(host.register_twist_page_vk(vk.clone()), vk.digest());
+        // Someone else's tag.
+        let stranger = tag(&k, &host, TREASURY, &agent_twist_message(AGENT, (AGENT_BUSHEL, 2), &genesis.root(), &turn));
+        assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &stranger)), "twist turn tag");
+        // A chain whose last root was swapped does not verify.
+        let mut forged = turn.clone();
+        forged.chain.roots[1] = r0;
+        forged.chain.turns[0].boundary.final_root = r0;
+        let tf = twist_tag(&host, &genesis.root(), &forged);
+        assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &forged, &tf)), "twist turn proof");
+        assert_eq!(host.agent_boundary(AGENT_BUSHEL, 2), Some(&genesis));
+
+        // The proved turn moves the page from `r0` to `r1`, journaled root to root.
+        let submitted = host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t0).unwrap();
+        let after = host.agent_boundary(AGENT_BUSHEL, 2).unwrap().clone();
+        assert_eq!(after, UmemBoundary::over_twist_root(cap.c_membrane, LOG_K as u8, r1));
+        let receipt = submitted.accepted().unwrap();
+        assert_eq!((receipt.nullifier, receipt.next_commit), (genesis.root(), after.root()));
+        assert!(receipt.deltas.is_empty());
+
+        // Replaying it is refused: the page no longer holds the chain's first root.
+        let t1 = twist_tag(&host, &after.root(), &turn);
+        assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t1)), "twist turn does not start at the root the page holds");
+        // A turn under another key, or on a page that is not RAM, is refused by the boundary itself.
+        let other_vk = TwistPageVk::ram("ram", LOG_K, LOG_T, BinZkProfile::Standard128, ZkPcsMode::Ligero).unwrap();
+        assert_eq!(genesis.step_twist(&other_vk, &turn), Err(ContinuationError::SpecMismatch("the Twist turn names another page key")));
+        let on_result_cell = TwistPageTurn { page: BitPrefix::from_bits([true, false]), ..turn.clone() };
+        assert!(matches!(genesis.step_twist(&vk, &on_result_cell), Err(ContinuationError::Store(_))));
+        assert_eq!(genesis.step_twist(&vk, &turn), Ok(after));
     }
 }

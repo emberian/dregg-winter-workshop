@@ -1,0 +1,983 @@
+import PanZk.Bushel.RefinementContract
+
+/-! Concrete carrier instances for the locked vat refinement contract. -/
+
+namespace PanZk.Bushel.VatProofs
+
+open Dsig
+open PanZk.Bushel
+open PanZk.Bushel.PrefixUmem
+open PanZk.Bushel.UmemPcm
+open PanZk.Bushel.IdealVat
+open PanZk.Bushel.RefinementContract
+open PanZk.Bushel.PrefixSpine
+open Dsig.Compiler.SlabCircuit
+open Dsig.Compiler.SlabGadgets
+open Dsig.Compiler.SlabKeccak
+open PanZk.Authmesh.CapFold (boolRow muxRow pw capDomain wordDigest wordHash)
+
+set_option autoImplicit false
+
+/-! ## Prefix-spine circuit well-formedness -/
+
+theorem boolRow_bounded' {x n : Nat} (hx : x < n) : (boolRow x).Bounded n :=
+  ⟨bounded_zero n, bounded_zero n,
+    bounded_xor (bounded_word hx) (bounded_shift hx _)⟩
+
+theorem hiZeroRow_bounded' {x n : Nat} (hx : x < n) : (hiZeroRow x).Bounded n :=
+  ⟨bounded_word hx, bounded_const _ _, bounded_zero n⟩
+
+theorem muxRow_bounded' {m new old out n : Nat}
+    (hm : m < n) (hnew : new < n) (hold : old < n) (hout : out < n) :
+    (muxRow m new old out).Bounded n :=
+  ⟨bounded_word hm, bounded_xor (bounded_word hnew) (bounded_word hold),
+    bounded_xor (bounded_word hout) (bounded_word hold)⟩
+
+theorem commitPubWords_bounded' {base n : Nat} (h : base + 326 ≤ n) :
+    ∀ i ∈ commitPubWords base, i < n := by
+  intro i hi
+  simp only [commitPubWords, List.mem_cons, List.not_mem_nil, or_false] at hi
+  rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> omega
+
+theorem topW_bounded (s d : Nat) (hs : s = 0 ∨ s = 1) :
+    ∀ i ∈ topW s d, i < lvBase + lvlW * d := by
+  intro i hi
+  simp only [topW, List.mem_map] at hi
+  obtain ⟨k, hk, rfl⟩ := hi
+  have hk7 := List.mem_range.1 hk
+  cases d with
+  | zero =>
+    simp only [curW, leafW]
+    rcases hs with rfl | rfl <;> simp only [lvBase, lvlW] <;> omega
+  | succ t =>
+    simp only [curW, nxW, sdB, lvB, sideW, lvBase, lvlW]
+    rcases hs with rfl | rfl <;> omega
+
+theorem sideRows_bounded (d t s : Nat) (ht : t < d) (hs : s = 0 ∨ s = 1) :
+    ∀ r ∈ sideRows t s, r.Bounded (lvBase + lvlW * d) := by
+  have hcur : ∀ k, k < 7 → curW s t k < lvBase + lvlW * d := by
+    intro k hk
+    cases t with
+    | zero =>
+      simp only [curW, leafW, lvBase, lvlW]
+      rcases hs with rfl | rfl <;> omega
+    | succ u =>
+      have hu : u < d := by omega
+      simp only [curW, nxW, sdB, lvB, sideW, lvBase, lvlW]
+      rcases hs with rfl | rfl <;> omega
+  have hsib : ∀ k, k < 7 → sibW t k < lvBase + lvlW * d := by
+    intro k hk
+    simp only [sibW, lvB, lvBase, lvlW, sideW]
+    omega
+  have hab : aW t < lvBase + lvlW * d ∧ bW t < lvBase + lvlW * d := by
+    simp only [aW, bW, lvB, lvBase, lvlW, sideW]
+    omega
+  have hside : sdB t s + 347 ≤ lvBase + lvlW * d := by
+    simp only [sdB, lvB, sideW, lvBase, lvlW]
+    rcases hs with rfl | rfl <;> omega
+  have hnode : ∀ i ∈ nodeWords t s, i < lvBase + lvlW * d := by
+    intro i hi
+    simp only [nodeWords, List.mem_append, List.mem_map] at hi
+    rcases hi with ⟨k, hk, rfl⟩ | ⟨k, hk, rfl⟩ <;>
+      simp only [lW, rW] <;> have hk7 := List.mem_range.1 hk <;> omega
+  unfold sideRows
+  simp only [forall_mem_append', forall_mem_map_range]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro k hk
+    exact muxRow_bounded' hab.2 (hsib k hk) (hcur k hk)
+      (by change sdB t s + k < lvBase + lvlW * d; have := hside; omega)
+  · intro k hk
+    exact muxRow_bounded' hab.2 (hcur k hk) (hsib k hk)
+      (by change sdB t s + 7 + k < lvBase + lvlW * d; have := hside; omega)
+  · apply emitTurboShake12Commit_bounded
+    · simp only [ndC]
+      omega
+    · exact hnode
+  · intro k hk
+    exact muxRow_bounded' hab.1
+      (by dsimp only [pw, ndC]; split <;> omega)
+      (hcur k hk) (by change sdB t s + 340 + k < lvBase + lvlW * d; have := hside; omega)
+
+theorem lvlRows_bounded (d t : Nat) (ht : t < d) :
+    ∀ r ∈ lvlRows t, r.Bounded (lvBase + lvlW * d) := by
+  have ha : aW t < lvBase + lvlW * d := by
+    simp only [aW, lvB, lvBase, lvlW, sideW]
+    omega
+  have hb : bW t < lvBase + lvlW * d := by
+    simp only [bW, lvB, lvBase, lvlW, sideW]
+    omega
+  have hs : sibW t 6 < lvBase + lvlW * d := by
+    simp only [sibW, lvB, lvBase, lvlW, sideW]
+    omega
+  unfold lvlRows
+  simp only [forall_mem_append', forall_mem_singleton']
+  exact ⟨boolRow_bounded' ha, boolRow_bounded' hb, hiZeroRow_bounded' hs,
+    sideRows_bounded d t 0 ht (.inl rfl), sideRows_bounded d t 1 ht (.inr rfl)⟩
+
+/-- Every prefix-spine circuit is well formed, at every maximum depth. -/
+theorem prefixSpineSlabCircuit_wf (d : Nat) : (prefixSpineSlabCircuit d).WF := by
+  have hn : lvBase ≤ lvBase + lvlW * d := by omega
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · unfold prefixSpineSlabCircuit
+    simp only [forall_mem_append']
+    refine ⟨⟨topW_bounded 0 d (.inl rfl), topW_bounded 1 d (.inr rfl)⟩, ?_⟩
+    exact fun i hi => Nat.lt_of_lt_of_le (commitPubWords_bounded' (base := bC) (by simp [bC, lvBase]) i hi) hn
+  · show ∀ r ∈ [hiZeroRow (leafW 0 6)] ++ ([hiZeroRow (leafW 1 6)] ++
+      (emitTurboShake12Commit sC saltTag saltWords capDomain ++
+      (emitTurboShake12Commit bC bindTag bindWords capDomain ++
+      (List.range d).flatMap lvlRows))), r.Bounded (lvBase + lvlW * d)
+    simp only [forall_mem_append', forall_mem_singleton']
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · exact hiZeroRow_bounded' (by simp [leafW, lvBase]; omega)
+    · exact hiZeroRow_bounded' (by simp [leafW, lvBase]; omega)
+    · apply emitTurboShake12Commit_bounded
+      · simp only [sC, lvBase]
+        omega
+      · intro i hi
+        simp only [saltWords, List.mem_append, List.mem_map] at hi
+        rcases hi with ⟨j, hj, rfl⟩ | ⟨j, hj, rfl⟩ <;>
+          have hj' := List.mem_range.1 hj <;> simp only [saltW, leafW, lvBase] <;> omega
+    · apply emitTurboShake12Commit_bounded
+      · exact hn
+      · intro i hi
+        simp only [bindWords, List.mem_append, List.mem_map] at hi
+        rcases hi with hi | ⟨j, hj, rfl⟩
+        · exact Nat.lt_of_lt_of_le (commitPubWords_bounded' (base := sC) (n := lvBase)
+            (by simp [sC, lvBase]) i hi) hn
+        · have hj' := List.mem_range.1 hj
+          simp only [leafW, lvBase]
+          omega
+    · intro r hr
+      obtain ⟨t, ht, hr⟩ := List.mem_flatMap.1 hr
+      exact lvlRows_bounded d t (List.mem_range.1 ht) r hr
+  · intro r hr
+    simp [prefixSpineSlabCircuit] at hr
+  · intro t ht
+    simp [prefixSpineSlabCircuit] at ht
+  · intro rd hrd
+    simp [prefixSpineSlabCircuit, SlabCircuit.allShoutReads] at hrd
+
+/-- The pinned depth-four circuit is well formed. -/
+theorem prefixSpineSlabCircuit_wf_d4 : (prefixSpineSlabCircuit 4).WF :=
+  prefixSpineSlabCircuit_wf 4
+
+/-! ## TurboSHAKE node-hash word model -/
+
+/-- The abstract tree hash with the concrete circuit node hash. Leaf and empty domains remain
+parameters because `SpineWordModel` constrains only branch nodes. -/
+def spineUmemHash (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) : UmemHash where
+  emptyHash := emptyHash
+  leafHash := leafHash
+  branchHash a b := wordDigest nodeTag (a.toWords ++ b.toWords)
+
+/-- Canonical `Digest50` words instantiate the locked word model exactly. -/
+def spineWordModel (emptyHash : Digest50) (leafHash : UmemLeaf → Digest50) :
+    SpineWordModel (spineUmemHash emptyHash leafHash) where
+  words := Digest50.toWords
+  words_len := Digest50.toWords_length
+  node := by
+    intro a b
+    simpa only [spineUmemHash, PrefixSpine.nodeHash, wordDigest, wordHash] using
+      (turboShake256Block50Digest_toWords
+        (nodeTag ++ (a.toWords ++ b.toWords).flatMap le8) capDomain)
+
+/-! ## An executable checked-message integrity carrier -/
+
+/-- One ideal action together with its certification and watcher metadata. -/
+structure CheckedMsg where
+  action : Action
+  grade : CertGrade
+  risk : Nat
+  watched : Bool
+  available : Bool
+  deriving DecidableEq, Repr
+
+/-- The author forfeits the whole optimistic bond. The court divides that loss into the finder
+share and the unspendable treasury remainder. -/
+def checkedForfeit (m : CheckedMsg) : Nat :=
+  match m.grade with
+  | .immediateZk => 0
+  | .optimisticWindow bond _ => bond
+
+/-- A checked real system whose accepted messages are enabled ideal actions. Certificate
+admissibility is an acceptance guard, not a later assumption. -/
+def checkedSystem (B : Behaviors) : RealSystem where
+  State := IdealVatWorld
+  Msg := CheckedMsg
+  accepts s m s' := applyAction B s m.action = some s' ∧ m.grade.admits m.risk
+  cert m := m.grade
+  valueAtRisk m := m.risk
+  forfeit _ m := checkedForfeit m
+  honestWatcherWithin _ m := m.watched = true
+  dataAvailable _ m := m.available = true
+
+/-- The state-to-world abstraction for the executable carrier is literal equality. -/
+def checkedAbs (s : IdealVatWorld) (w : IdealVatWorld) : Prop := s = w
+
+/-- Full integrity carriers for checked ideal-action messages. -/
+theorem checkedIntegrityCarriers (B : Behaviors) :
+    IntegrityCarriers B (checkedSystem B) checkedAbs where
+  zk_extracts := by
+    intro s s' m w hacc hcert rfl
+    exact ⟨s', .tail (.refl s) ((idealStep_iff B s s').2 ⟨m.action, hacc.1⟩), rfl⟩
+  optimistic_extracts := by
+    intro s s' m w bond win hacc hcert rfl _ _
+    exact .inl ⟨s', .tail (.refl s) ((idealStep_iff B s s').2 ⟨m.action, hacc.1⟩), rfl⟩
+  cert_admits := by
+    intro s s' m hacc
+    exact hacc.2
+
+/-- Treasury portion of a forfeited bond. -/
+def treasuryShare (bond : Nat) : Nat := bond - finderShare bond
+
+/-- The court split is the same floor-plus-remainder split as `compute_slash_split`: ten percent
+to the finder and the remaining ninety percent to treasury, with the whole bond forfeited. -/
+theorem checked_slash_split_10_90 (bond : Nat) :
+    finderShare bond = bond * 1000 / 10000 ∧
+    treasuryShare bond = bond - bond * 1000 / 10000 ∧
+    finderShare bond + treasuryShare bond = checkedForfeit
+      ⟨.tick, .optimisticWindow bond 0, 0, true, true⟩ := by
+  refine ⟨rfl, rfl, ?_⟩
+  simp only [finderShare, treasuryShare, checkedForfeit]
+  have h := finderShare_le bond
+  omega
+
+/-- Exact integer example of the deployed ten/ninety division. -/
+theorem checked_slash_split_100 :
+    finderShare 100 = 10 ∧ treasuryShare 100 = 90 := by decide
+
+/-- A concrete accepted immediate-ZK message, showing the carrier is inhabited. -/
+def checkedZkMsg : CheckedMsg := ⟨.tick, .immediateZk, 0, true, true⟩
+
+example (B : Behaviors) (w : IdealVatWorld) :
+    (checkedSystem B).accepts w checkedZkMsg (tick w) := by
+  exact ⟨rfl, trivial⟩
+
+/-- A bonded optimistic action is admitted exactly at its value-at-risk bound and forfeits the
+whole bond on refutation. -/
+def checkedOptimisticMsg : CheckedMsg :=
+  ⟨.tick, .optimisticWindow 100 1, 100, true, true⟩
+
+example (B : Behaviors) (w : IdealVatWorld) :
+    (checkedSystem B).accepts w checkedOptimisticMsg (tick w) ∧
+      checkedForfeit checkedOptimisticMsg = 100 := by
+  exact ⟨⟨rfl, Nat.le_refl 100⟩, rfl⟩
+
+example (B : Behaviors) (w : IdealVatWorld) :
+    ¬ (checkedSystem B).accepts w
+      ⟨.tick, .optimisticWindow 100 1, 101, true, true⟩ (tick w) := by
+  intro h
+  have ha := h.2
+  simp [CertGrade.admits] at ha
+
+/-! ## Adversary-projection transport -/
+
+theorem advProject_getAt (A : Adversary) :
+    ∀ (p : BitPrefix) (v : UmemValueTree),
+      (advProject A v).getAt p = (v.getAt p).map (advProject A)
+  | [], _ => rfl
+  | b :: _, .empty => by cases b <;> rfl
+  | b :: _, .leaf _ => by cases b <;> rfl
+  | b :: _, .hole => by cases b <;> rfl
+  | false :: p, .branch l _ => advProject_getAt A p l
+  | true :: p, .branch _ r => advProject_getAt A p r
+
+theorem advProject_setAt (A : Adversary) :
+    ∀ (p : BitPrefix) (v sub : UmemValueTree),
+      (v.setAt p sub).map (advProject A) =
+        (advProject A v).setAt p (advProject A sub)
+  | [], _, _ => rfl
+  | b :: _, .empty, _ => by cases b <;> rfl
+  | b :: _, .leaf _, _ => by cases b <;> rfl
+  | b :: _, .hole, _ => by cases b <;> rfl
+  | false :: p, .branch l r, sub => by
+    simp only [UmemValueTree.setAt_branch_false, advProject, Option.map_map,
+      Function.comp_apply]
+    rw [← advProject_setAt A p l sub, Option.map_map]
+    rfl
+  | true :: p, .branch l r, sub => by
+    simp only [UmemValueTree.setAt_branch_true, advProject, Option.map_map,
+      Function.comp_apply]
+    rw [← advProject_setAt A p r sub, Option.map_map]
+    rfl
+
+theorem getAt_project_leaf {A : Adversary} {v1 v2 : UmemValueTree} {p : BitPrefix}
+    {s1 : ValLeaf} (hmem : advProject A v1 = advProject A v2)
+    (hg : v1.getAt p = some (.leaf s1)) :
+    ∃ s2, v2.getAt p = some (.leaf s2) ∧ projLeaf A s1 = projLeaf A s2 := by
+  have hg' := congrArg (fun t => t.getAt p) hmem
+  simp only [advProject_getAt, hg, Option.map_some] at hg'
+  cases hg2 : v2.getAt p with
+  | none => simp [hg2] at hg'
+  | some sub =>
+    cases sub with
+    | empty | hole | branch _ _ => simp [hg2, advProject] at hg'
+    | leaf s2 =>
+      simp only [hg2, Option.map_some, advProject, Option.some.injEq] at hg'
+      exact ⟨s2, rfl, UmemValueTree.leaf.inj hg'⟩
+
+theorem advProject_setAt_congr {A : Adversary} {v1 v2 v1' v2' sub : UmemValueTree}
+    {p : BitPrefix} (hmem : advProject A v1 = advProject A v2)
+    (hs1 : v1.setAt p sub = some v1') (hs2 : v2.setAt p sub = some v2') :
+    advProject A v1' = advProject A v2' := by
+  have hp1 : (v1.setAt p sub).map (advProject A) = some (advProject A v1') := by rw [hs1]; rfl
+  have hp2 : (v2.setAt p sub).map (advProject A) = some (advProject A v2') := by rw [hs2]; rfl
+  rw [advProject_setAt] at hp1 hp2
+  rw [hmem] at hp1
+  exact Option.some.inj (hp1.symm.trans hp2)
+
+theorem memOp_apply_project {A : Adversary} {v1 v2 v1' : UmemValueTree}
+    (hmem : advProject A v1 = advProject A v2) {o : MemOp}
+    (h : o.apply v1 = some v1') :
+    ∃ v2', o.apply v2 = some v2' ∧ advProject A v1' = advProject A v2' := by
+  cases o with
+  | writeRw p ws =>
+    simp only [MemOp.apply] at h
+    split at h
+    · rename_i old hg
+      obtain ⟨old2, hg2, hp⟩ := getAt_project_leaf hmem hg
+      have heq : old2 = .rw old :=
+        projLeaf_plain_inv A (.rw old) old2 (fun f p hh => by cases hh) hp
+      subst old2
+      obtain ⟨v2', hs2⟩ := UmemValueTree.setAt_isSome_of_getAt v2 p (.leaf (.rw ws))
+        (by simp [hg2])
+      exact ⟨v2', by simp only [MemOp.apply, hg2, hs2], advProject_setAt_congr hmem h hs2⟩
+    · cases h
+  | joinAt p x =>
+    simp only [MemOp.apply] at h
+    split at h
+    · rename_i c hg
+      obtain ⟨old2, hg2, hp⟩ := getAt_project_leaf hmem hg
+      have heq : old2 = .joined c :=
+        projLeaf_plain_inv A (.joined c) old2 (fun f p hh => by cases hh) hp
+      subst old2
+      obtain ⟨v2', hs2⟩ := UmemValueTree.setAt_isSome_of_getAt v2 p (.leaf (.joined (c ||| x)))
+        (by simp [hg2])
+      exact ⟨v2', by simp only [MemOp.apply, hg2, hs2], advProject_setAt_congr hmem h hs2⟩
+    · cases h
+  | putSparse p k x =>
+    simp only [MemOp.apply] at h
+    split at h
+    · rename_i es hg
+      obtain ⟨old2, hg2, hp⟩ := getAt_project_leaf hmem hg
+      have heq : old2 = .sparse es :=
+        projLeaf_plain_inv A (.sparse es) old2 (fun f p hh => by cases hh) hp
+      subst old2
+      obtain ⟨v2', hs2⟩ := UmemValueTree.setAt_isSome_of_getAt v2 p
+        (.leaf (.sparse ((k, x) :: es.filter fun e => e.1 != k))) (by simp [hg2])
+      exact ⟨v2', by simp only [MemOp.apply, hg2, hs2], advProject_setAt_congr hmem h hs2⟩
+    · cases h
+  | writeSealed p plain =>
+    simp only [MemOp.apply] at h
+    split at h
+    · rename_i f old hg
+      obtain ⟨old2, hg2, hp⟩ := getAt_project_leaf hmem hg
+      obtain ⟨p2, rfl, _, _⟩ := projLeaf_sealed_inv A f old old2 hp
+      obtain ⟨v2', hs2⟩ := UmemValueTree.setAt_isSome_of_getAt v2 p (.leaf (.sealed f plain))
+        (by simp [hg2])
+      exact ⟨v2', by simp only [MemOp.apply, hg2, hs2], advProject_setAt_congr hmem h hs2⟩
+    · cases h
+
+theorem runOps_project (A : Adversary) :
+    ∀ (ops : List MemOp) (v1 v2 v1' : UmemValueTree),
+      advProject A v1 = advProject A v2 → runOps ops v1 = some v1' →
+      ∃ v2', runOps ops v2 = some v2' ∧ advProject A v1' = advProject A v2'
+  | [], v1, v2, v1', hmem, h => by
+    simp only [runOps, Option.some.injEq] at h
+    subst v1'
+    exact ⟨v2, rfl, hmem⟩
+  | o :: os, v1, v2, v1', hmem, h => by
+    simp only [runOps] at h
+    cases ho : o.apply v1 with
+    | none => simp [ho] at h
+    | some t1 =>
+      simp only [ho] at h
+      obtain ⟨t2, ho2, ht⟩ := memOp_apply_project hmem ho
+      obtain ⟨v2', hr, hf⟩ := runOps_project A os t1 t2 v1' ht h
+      exact ⟨v2', by simp only [runOps, ho2]; exact hr, hf⟩
+
+theorem sensory_advProject (A : Adversary) (v : UmemValueTree) :
+    sensory (advProject A v) = sensory v := by
+  induction v with
+  | empty | hole => rfl
+  | leaf s =>
+    cases s with
+    | sealed f p =>
+      by_cases hr : A.readsSeal f = true <;> simp [advProject, projLeaf, hr, sensory]
+    | rw _ | ro _ | joined _ | sparse _ => rfl
+  | branch l r ihl ihr => simp [advProject, sensory, ihl, ihr]
+
+theorem worldProject_fields {A : Adversary} {w1 w2 : IdealVatWorld}
+    (h : worldProject A w1 = worldProject A w2) :
+    w1.era = w2.era ∧ w1.vats.map (projVat A) = w2.vats.map (projVat A) ∧
+    w1.soup = w2.soup ∧ w1.pending = w2.pending ∧ w1.treasury = w2.treasury := by
+  simpa only [worldProject, IdealVatWorld.mk.injEq] using h
+
+theorem project_get_vat {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hvats : w1.vats.map (projVat A) = w2.vats.map (projVat A))
+    {v : VatId} {vs1 : VatState} (hv : w1.vats[v]? = some vs1) :
+    ∃ vs2, w2.vats[v]? = some vs2 ∧ projVat A vs1 = projVat A vs2 := by
+  have h := congrArg (fun l => l[v]?) hvats
+  simp only [List.getElem?_map, hv, Option.map_some] at h
+  cases hv2 : w2.vats[v]? with
+  | none => simp [hv2] at h
+  | some vs2 =>
+    have h' : some (projVat A vs1) = some (projVat A vs2) := by
+      simpa only [List.getElem?_map, hv, hv2, Option.map_some] using h
+    exact ⟨vs2, rfl, Option.some.inj h'⟩
+
+theorem projVat_eq_fields {A : Adversary} {vs1 vs2 : VatState}
+    (h : projVat A vs1 = projVat A vs2) :
+    advProject A vs1.mem = advProject A vs2.mem ∧
+    vs1.slices = vs2.slices ∧ vs1.facts = vs2.facts ∧
+    vs1.balance = vs2.balance ∧ vs1.status = vs2.status ∧ vs1.hosts = vs2.hosts ∧
+    vs1.mailbox = vs2.mailbox ∧ vs1.floorReserve = vs2.floorReserve := by
+  simpa only [projVat, VatState.mk.injEq] using h
+
+theorem mountView_eq_of_project {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) (m : SensoryMount) :
+    mountView w1 m = mountView w2 m := by
+  obtain ⟨_, hvats, _, _, _⟩ := worldProject_fields hπ
+  unfold mountView
+  cases hv1 : w1.vats[m.target]? with
+  | none =>
+    have h := congrArg (fun l => l[m.target]?) hvats
+    simp only [List.getElem?_map, hv1] at h
+    cases hv2 : w2.vats[m.target]? with
+    | none => rfl
+    | some vs2 => simp [hv2] at h
+  | some vs1 =>
+    obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+    have hmem := (projVat_eq_fields hvs).1
+    have hg := congrArg (fun t => t.getAt m.pfx) hmem
+    simp only [advProject_getAt] at hg
+    simp only [hv1, hv2]
+    cases hg1 : vs1.mem.getAt m.pfx with
+    | none =>
+      cases hg2 : vs2.mem.getAt m.pfx with
+      | none => rfl
+      | some sub2 => simp [hg1, hg2] at hg
+    | some sub1 =>
+      cases hg2 : vs2.mem.getAt m.pfx with
+      | none => simp [hg1, hg2] at hg
+      | some sub2 =>
+        simp only [hg1, hg2, Option.map_some, Option.some.injEq] at hg
+        have hs := congrArg sensory hg
+        rw [sensory_advProject, sensory_advProject] at hs
+        simp [hg1, hg2, hs]
+
+theorem commitEffect_project {A : Adversary} {era v : Nat} {vs1 vs2 : VatState}
+    {env : Envelope} {eff : TurnEffect} {vs1' : VatState} {outs : List Envelope}
+    (hvs : projVat A vs1 = projVat A vs2)
+    (h : commitEffect era v vs1 env eff = some (vs1', outs)) :
+    ∃ vs2', commitEffect era v vs2 env eff = some (vs2', outs) ∧
+      projVat A vs1' = projVat A vs2' := by
+  obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+  unfold commitEffect at h
+  cases hr1 : runOps eff.ops vs1.mem with
+  | none => simp [hr1] at h
+  | some mem1 =>
+    simp only [hr1] at h
+    obtain ⟨mem2, hr2, hrmap⟩ := runOps_project A eff.ops vs1.mem vs2.mem mem1 hmem hr1
+    split at h
+    · rename_i hg
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      have hg2 : sumBy OutMsg.value eff.out + vs2.floorReserve ≤ vs2.balance + env.value ∧
+          slicesBalanced (vs2.slices ++ env.slices) (eff.keepSlices ++ outSlices eff.out) = true := by
+        simpa only [← hfloor, ← hbal, ← hsl] using hg
+      refine ⟨{ vs2 with
+        mem := mem2
+        slices := eff.keepSlices
+        balance := vs2.balance + env.value - sumBy OutMsg.value eff.out
+        status := eff.next.toStatus era }, ?_, ?_⟩
+      · simp [commitEffect, hr2, hg2]
+      · simp only [projVat, VatState.mk.injEq, hrmap, hsl, hfacts, hbal, hst, hhosts,
+          hmail, hfloor, and_self]
+    · cases h
+
+theorem commitEffect_none_project {A : Adversary} {era v : Nat} {vs1 vs2 : VatState}
+    {env : Envelope} {eff : TurnEffect} (hvs : projVat A vs1 = projVat A vs2)
+    (h : commitEffect era v vs1 env eff = none) :
+    commitEffect era v vs2 env eff = none := by
+  cases h2 : commitEffect era v vs2 env eff with
+  | none => rfl
+  | some res2 =>
+    obtain ⟨res1, h1, _⟩ := commitEffect_project (A := A) (era := era)
+      (vs1 := vs2) (vs2 := vs1) hvs.symm h2
+    simp [h] at h1
+
+/-! ## Demo-program projection compatibility -/
+
+theorem demo_turn_eq (A : Adversary) {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {vs1 vs2 : VatState} {env : Envelope} {hole : Option Nat}
+    (hvs : projVat A vs1 = projVat A vs2) :
+    Demo.B.turn v (turnInput w1 v vs1 env hole) =
+      Demo.B.turn v (turnInput w2 v vs2 env hole) := by
+  obtain ⟨_, hvats, _⟩ := worldProject_fields hπ
+  obtain ⟨_, hsl, hfacts, _, _, _, _, _⟩ := projVat_eq_fields hvs
+  have hmounts : vs1.facts.map (mountView w1) = vs2.facts.map (mountView w2) := by
+    rw [hfacts]
+    exact List.map_congr_left fun m _ => mountView_eq_of_project hπ m
+  by_cases hcm : v = Demo.cmId
+  · subst v
+    simp [Demo.B, Demo.cmId, Demo.cmBehavior, turnInput, hsl]
+  · by_cases hpi : v = Demo.piId
+    · subst v
+      simp [Demo.B, Demo.cmId, Demo.piId, Demo.piBehavior, turnInput, hsl]
+    · by_cases hkg : v = Demo.kgId
+      · subst v
+        simp [Demo.B, Demo.cmId, Demo.piId, Demo.kgId, Demo.kgBehavior, turnInput, hsl]
+      · simp [Demo.B, hcm, hpi, hkg, Demo.subBehavior, turnInput, hsl, hmounts]
+
+theorem runTurn_project {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {vs1 vs2 vs1' : VatState} {env : Envelope} {hole : Option Nat}
+    {outs : List Envelope} (hvs : projVat A vs1 = projVat A vs2)
+    (h : runTurn Demo.B w1 v vs1 env hole = .accepted (vs1', outs)) :
+    ∃ vs2', runTurn Demo.B w2 v vs2 env hole = .accepted (vs2', outs) ∧
+      projVat A vs1' = projVat A vs2' := by
+  obtain ⟨hera, hvats, _⟩ := worldProject_fields hπ
+  have ht := demo_turn_eq A hπ (v := v) (vs1 := vs1) (vs2 := vs2) (env := env) (hole := hole) hvs
+  unfold runTurn at h
+  rw [ht] at h
+  cases hb : Demo.B.turn v (turnInput w2 v vs2 env hole) with
+  | refused r => simp [hb] at h
+  | accepted y =>
+    simp only [hb] at h
+    cases hc : commitEffect w1.era v vs1 env y.effect with
+    | none => simp [hc] at h
+    | some res =>
+      simp only [hc, StepOutcome.accepted.injEq] at h
+      obtain ⟨vs2', hc2, hproj⟩ := commitEffect_project (A := A) (era := w1.era)
+        (vs1 := vs1) (vs2 := vs2) (env := env) (eff := y.effect) hvs (by
+          rw [← h]
+          exact hc)
+      refine ⟨vs2', ?_, hproj⟩
+      unfold runTurn
+      simp only [hb, ← hera, hc2]
+
+theorem worldProject_set_vat {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {vs1 vs2 : VatState} (hvs : projVat A vs1 = projVat A vs2) :
+    worldProject A { w1 with vats := w1.vats.set v vs1 } =
+      worldProject A { w2 with vats := w2.vats.set v vs2 } := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
+    hpend, htr, hvs, and_self]
+
+theorem installTurn_project {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {env : Envelope} {vs1 vs2 : VatState} {outs : List Envelope}
+    (hvs : projVat A vs1 = projVat A vs2) :
+    worldProject A (installTurn w1 v env vs1 outs) =
+      worldProject A (installTurn w2 v env vs2 outs) := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  simp only [worldProject, installTurn, IdealVatWorld.mk.injEq, List.map_set, hera, hvats,
+    hsoup, hpend, htr, hvs, and_self]
+
+theorem credit_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {amt : Nat} {sl : List SaysSlice}
+    (h : IdealVat.credit w1 v amt sl = some w1') :
+    ∃ w2', IdealVat.credit w2 v amt sl = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold IdealVat.credit at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1, Option.some.injEq] at h
+    subst w1'
+    obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+    obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+    refine ⟨{ w2 with
+      vats := w2.vats.set v { vs2 with balance := vs2.balance + amt, slices := vs2.slices ++ sl } },
+      by simp [IdealVat.credit, hv2], ?_⟩
+    simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
+      hpend, htr, projVat, VatState.mk.injEq, hmem, hsl, hfacts, hbal, hst, hhosts, hmail,
+      hfloor, and_self]
+
+theorem deposit_project {A : Adversary} {vs1 vs2 a : VatState} {e : Envelope}
+    (hvs : projVat A vs1 = projVat A vs2) (h : deposit vs1 e = some a) :
+    ∃ b, deposit vs2 e = some b ∧ projVat A a = projVat A b := by
+  obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+  simp only [deposit, joinMailbox, Option.map_eq_some_iff] at h
+  obtain ⟨m1, hm1, rfl⟩ := h
+  obtain ⟨m2, hm2, hproj⟩ := memOp_apply_project (A := A) (v1 := vs1.mem) (v2 := vs2.mem)
+    (o := .joinAt vs1.mailbox e.payload) hmem hm1
+  refine ⟨{ vs2 with mem := m2, balance := vs2.balance + e.value }, ?_, ?_⟩
+  · simp only [deposit, joinMailbox, ← hmail, hm2, Option.map_some]
+  · simp only [projVat, VatState.mk.injEq, hproj, hsl, hfacts, hbal, hst, hhosts, hmail,
+      hfloor, and_self]
+
+theorem runTurn_refused_project {A : Adversary} {w1 w2 : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v : VatId} {vs1 vs2 : VatState} {env : Envelope} {hole : Option Nat} {r : Refusal}
+    (hvs : projVat A vs1 = projVat A vs2)
+    (h : runTurn Demo.B w1 v vs1 env hole = .refused r) :
+    runTurn Demo.B w2 v vs2 env hole = .refused r := by
+  obtain ⟨hera, hvats, _⟩ := worldProject_fields hπ
+  have ht := demo_turn_eq A hπ (v := v) (vs1 := vs1) (vs2 := vs2) (env := env) (hole := hole) hvs
+  unfold runTurn at h ⊢
+  rw [ht] at h
+  cases hb : Demo.B.turn v (turnInput w2 v vs2 env hole) with
+  | refused r' =>
+    simp only [hb, StepOutcome.refused.injEq] at h
+    subst r'
+    rfl
+  | accepted y =>
+    cases hc1 : commitEffect w1.era v vs1 env y.effect with
+    | none =>
+      have hc2 := commitEffect_none_project (A := A) (era := w1.era)
+        (vs1 := vs1) (vs2 := vs2) (env := env) (eff := y.effect) hvs hc1
+      rw [hera] at hc2
+      simp [hb, hc1] at h
+      subst r
+      simp [hb, hc2]
+    | some res => simp [hb, hc1] at h
+
+theorem runOps_none_project {A : Adversary} {ops : List MemOp} {v1 v2 : UmemValueTree}
+    (hmem : advProject A v1 = advProject A v2) (h : runOps ops v1 = none) :
+    runOps ops v2 = none := by
+  cases h2 : runOps ops v2 with
+  | none => rfl
+  | some v2' =>
+    obtain ⟨v1', h1, _⟩ := runOps_project A ops v2 v1 v2' hmem.symm h2
+    simp [h] at h1
+
+theorem projVat_with_mem {A : Adversary} {vs1 vs2 : VatState} {m1 m2 : UmemValueTree}
+    (hvs : projVat A vs1 = projVat A vs2) (hm : advProject A m1 = advProject A m2) :
+    projVat A { vs1 with mem := m1 } = projVat A { vs2 with mem := m2 } := by
+  simp only [projVat, VatState.mk.injEq] at hvs ⊢
+  exact ⟨hm, hvs.2⟩
+
+theorem demo_turnStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v stepper : Nat} {env : Envelope}
+    (h : turnStep Demo.B w1 v stepper env = some w1') :
+    ∃ w2', turnStep Demo.B w2 v stepper env = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold turnStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    split at h
+    · rename_i hg
+      obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+      obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
+      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
+          env.dest = v ∧ env.port ≠ confluentPort := by
+        simpa only [canStep, ← hst, ← hhosts, ← hsoup] using hg
+      cases hr1 : runTurn Demo.B w1 v vs1 env none with
+      | refused r =>
+        simp only [hr1, Option.some.injEq] at h
+        subst w1'
+        have hr2 := runTurn_refused_project hπ (v := v) (vs1 := vs1) (vs2 := vs2)
+          (env := env) (hole := none) hvs hr1
+        exact ⟨w2, by simp [turnStep, hv2, hg2, hr2], hπ⟩
+      | accepted res =>
+        obtain ⟨vs1', outs⟩ := res
+        simp only [hr1] at h
+        split at h
+        · rename_i hrun
+          simp only [Option.some.injEq] at h
+          subst w1'
+          obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
+          have hst' : vs1'.status = vs2'.status := by
+            simpa only [projVat] using congrArg VatState.status hvs'
+          have hrun2 : vs2'.status = .running := by rwa [← hst']
+          refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
+          simp [turnStep, hv2, hg2, hr2, hrun2]
+        · cases h
+    · cases h
+
+theorem demo_suspendStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v stepper : Nat} {env : Envelope}
+    (h : suspendStep Demo.B w1 v stepper env = some w1') :
+    ∃ w2', suspendStep Demo.B w2 v stepper env = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold suspendStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    split at h
+    · rename_i hg
+      obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+      obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
+      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ env ∈ w2.soup ∧
+          env.dest = v ∧ env.port ≠ confluentPort := by
+        simpa only [canStep, ← hst, ← hhosts, ← hsoup] using hg
+      cases hr1 : runTurn Demo.B w1 v vs1 env none with
+      | refused r => simp [hr1] at h
+      | accepted res =>
+        obtain ⟨vs1', outs⟩ := res
+        simp only [hr1] at h
+        split at h
+        · rename_i hrun
+          simp only [Option.some.injEq] at h
+          subst w1'
+          obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
+          have hst' : vs1'.status = vs2'.status := by
+            simpa only [projVat] using congrArg VatState.status hvs'
+          have hrun2 : vs2'.status ≠ .running := by rwa [← hst']
+          refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
+          simp [suspendStep, hv2, hg2, hr2, hrun2]
+        · cases h
+    · cases h
+
+theorem demo_resumeStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v stepper : Nat} {env : Envelope}
+    (h : resumeStep Demo.B w1 v stepper env = some w1') :
+    ∃ w2', resumeStep Demo.B w2 v stepper env = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold resumeStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    cases hst1 : vs1.status with
+    | running => simp [hst1] at h
+    | suspended hd p e fb =>
+      simp only [hst1] at h
+      split at h
+      · rename_i hg
+        obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+        obtain ⟨_, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
+        have hst2 : vs2.status = .suspended hd p e fb := by rw [← hst]; exact hst1
+        have hg2 : canStep vs2 stepper = true ∧ env ∈ w2.soup ∧ env.dest = v ∧
+            env.port = p ∧ w2.era ≤ e := by
+          simpa only [canStep, ← hhosts, ← hsoup, ← hera] using hg
+        cases hr1 : runTurn Demo.B w1 v vs1 env (some hd) with
+        | refused r =>
+          simp only [hr1, Option.some.injEq] at h
+          subst w1'
+          have hr2 := runTurn_refused_project hπ (v := v) (vs1 := vs1) (vs2 := vs2)
+            (env := env) (hole := some hd) hvs hr1
+          exact ⟨w2, by simp [resumeStep, hv2, hst2, hg2, hr2], hπ⟩
+        | accepted res =>
+          obtain ⟨vs1', outs⟩ := res
+          simp only [hr1, Option.some.injEq] at h
+          subst w1'
+          obtain ⟨vs2', hr2, hvs'⟩ := runTurn_project hπ hvs hr1
+          refine ⟨installTurn w2 v env vs2' outs, ?_, installTurn_project hπ hvs'⟩
+          simp [resumeStep, hv2, hst2, hg2, hr2]
+      · cases h
+
+theorem demo_burstStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v stepper : Nat}
+    (h : burstStep Demo.B w1 v stepper = some w1') :
+    ∃ w2', burstStep Demo.B w2 v stepper = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold burstStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    split at h
+    · rename_i hg
+      obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+      obtain ⟨hmem, _, _, _, hst, hhosts, _, _⟩ := projVat_eq_fields hvs
+      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true := by
+        simpa only [canStep, ← hst, ← hhosts] using hg
+      have hb : Demo.B.burst v vs1.mem = Demo.B.burst v vs2.mem := by simp [Demo.B]
+      cases hr1 : runOps (Demo.B.burst v vs1.mem) vs1.mem with
+      | none =>
+        simp only [hr1, Option.some.injEq] at h
+        subst w1'
+        have hr2 : runOps (Demo.B.burst v vs2.mem) vs2.mem = none := by
+          rw [← hb]
+          exact runOps_none_project hmem hr1
+        exact ⟨w2, by simp [burstStep, hv2, hg2, hr2], hπ⟩
+      | some mem1 =>
+        simp only [hr1, Option.some.injEq] at h
+        subst w1'
+        obtain ⟨mem2, hr2, hproj⟩ := runOps_project A (Demo.B.burst v vs1.mem) vs1.mem vs2.mem
+          mem1 hmem hr1
+        have hr2' : runOps (Demo.B.burst v vs2.mem) vs2.mem = some mem2 := by rwa [← hb]
+        have hvs' := projVat_with_mem (A := A) (vs1 := vs1) (vs2 := vs2) hvs hproj
+        refine ⟨{ w2 with vats := w2.vats.set v { vs2 with mem := mem2 } }, ?_,
+          worldProject_set_vat hπ hvs'⟩
+        simp [burstStep, hv2, hg2, hr2']
+    · cases h
+
+theorem confluentStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {e : Envelope}
+    (h : confluentStep w1 e = some w1') :
+    ∃ w2', confluentStep w2 e = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  obtain ⟨he, hp, hs, vs1, a, hv1, hd1, rfl⟩ := confluentStep_spec h
+  obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+  obtain ⟨b, hd2, hvs'⟩ := deposit_project hvs hd1
+  refine ⟨{ w2 with vats := w2.vats.set e.dest b, soup := w2.soup.erase e }, ?_, ?_⟩
+  · exact confluentStep_of (by rwa [← hsoup]) hp hs hv2 hd2
+  · simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
+      hpend, htr, hvs', and_self]
+
+theorem timeoutStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {v : VatId}
+    (h : timeoutStep w1 v = some w1') :
+    ∃ w2', timeoutStep w2 v = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold timeoutStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    cases hst1 : vs1.status with
+    | running => simp [hst1] at h
+    | suspended hd p e fb =>
+      simp only [hst1] at h
+      split at h
+      · rename_i hlt
+        simp only [Option.some.injEq] at h
+        subst w1'
+        obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+        obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+        have hst2 : vs2.status = .suspended hd p e fb := by rw [← hst]; exact hst1
+        have hlt2 : e < w2.era := by rwa [← hera]
+        have hvsrun : projVat A { vs1 with status := .running } =
+            projVat A { vs2 with status := .running } := by
+          simp [projVat, hmem, hsl, hfacts, hbal, hhosts, hmail, hfloor]
+        refine ⟨{ w2 with
+          vats := w2.vats.set v { vs2 with status := .running }
+          soup := w2.soup ++ [⟨v, v, fb.port, fb.payload, 0, [], w2.era⟩] }, ?_, ?_⟩
+        · simp [timeoutStep, hv2, hst2, hlt2]
+        · simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
+            hpend, htr, hvsrun, and_self]
+      · cases h
+
+theorem postStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2)
+    {v stepper : Nat} {c : PendingClaim}
+    (h : postStep Demo.B w1 v stepper c = some w1') :
+    ∃ w2', postStep Demo.B w2 v stepper c = some w2' ∧
+      worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold postStep at h
+  cases hv1 : w1.vats[v]? with
+  | none => simp [hv1] at h
+  | some vs1 =>
+    simp only [hv1] at h
+    split at h
+    · rename_i hg
+      simp only [Option.some.injEq] at h
+      subst w1'
+      obtain ⟨vs2, hv2, hvs⟩ := project_get_vat hvats hv1
+      obtain ⟨hmem, hsl, hfacts, hbal, hst, hhosts, hmail, hfloor⟩ := projVat_eq_fields hvs
+      have hmay : Demo.B.mayPost v vs1 c = Demo.B.mayPost v vs2 c := rfl
+      have hg2 : vs2.status = .running ∧ canStep vs2 stepper = true ∧ c.worker = v ∧
+          Demo.B.mayPost v vs2 c = true ∧ c.valueAtRisk ≤ c.bond ∧ w2.era < c.deadline ∧
+          c.locked + vs2.floorReserve ≤ vs2.balance := by
+        simpa only [canStep, ← hst, ← hhosts, ← hmay, ← hera, ← hfloor, ← hbal] using hg
+      have hup : projVat A { vs1 with balance := vs1.balance - c.locked } =
+          projVat A { vs2 with balance := vs2.balance - c.locked } := by
+        simp [projVat, hmem, hsl, hfacts, hst, hhosts, hmail, hfloor, hbal]
+      refine ⟨{ w2 with
+        vats := w2.vats.set v { vs2 with balance := vs2.balance - c.locked }
+        pending := c :: w2.pending }, ?_, ?_⟩
+      · simp [postStep, hv2, hg2]
+      · simp only [worldProject, IdealVatWorld.mk.injEq, List.map_set, hera, hvats, hsoup,
+          hpend, htr, hup, and_self]
+    · cases h
+
+theorem finalizeStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {c : PendingClaim}
+    (h : finalizeStep Demo.B w1 c = some w1') :
+    ∃ w2', finalizeStep Demo.B w2 c = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold finalizeStep at h
+  split at h
+  · rename_i hg
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨w1a, hc1, rfl⟩ := h
+    obtain ⟨w2a, hc2, hπa⟩ := credit_project hπ hc1
+    have hg2 : c ∈ w2.pending ∧ c.deadline ≤ w2.era ∧ Demo.B.holds c.stmt = true := by
+      simpa only [← hpend, ← hera] using hg
+    refine ⟨{ w2a with
+      soup := w2a.soup ++ [⟨c.worker, c.payee, c.payPort, c.stmt, c.payValue, [], w2.era + c.payTtl⟩]
+      pending := w2a.pending.erase c }, ?_, ?_⟩
+    · simp [finalizeStep, hg2, hc2]
+    · obtain ⟨hera', hvats', hsoup', hpend', htr'⟩ := worldProject_fields hπa
+      simp only [worldProject, IdealVatWorld.mk.injEq, hera, hera', hvats', hsoup', hpend', htr',
+        and_self]
+  · cases h
+
+theorem slashStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {c : PendingClaim}
+    (h : slashStep Demo.B w1 c = some w1') :
+    ∃ w2', slashStep Demo.B w2 c = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold slashStep at h
+  split at h
+  · rename_i hg
+    cases hc1 : IdealVat.credit w1 c.finder (finderShare c.bond) [] with
+    | none => simp [hc1] at h
+    | some w1a =>
+      simp only [hc1, Option.map_eq_some_iff] at h
+      obtain ⟨w1b, hc2, rfl⟩ := h
+      obtain ⟨w2a, hc1', hπa⟩ := credit_project hπ hc1
+      obtain ⟨w2b, hc2', hπb⟩ := credit_project hπa hc2
+      have hg2 : c ∈ w2.pending ∧ w2.era < c.deadline ∧ Demo.B.holds c.stmt = false := by
+        simpa only [← hpend, ← hera] using hg
+      refine ⟨{ w2b with
+        pending := w2b.pending.erase c
+        treasury := w2b.treasury + (c.bond - finderShare c.bond) }, ?_, ?_⟩
+      · simp [slashStep, hg2, hc1', hc2']
+      · obtain ⟨hera', hvats', hsoup', hpend', htr'⟩ := worldProject_fields hπb
+        simp only [worldProject, IdealVatWorld.mk.injEq, hera', hvats', hsoup', hpend', htr',
+          and_self]
+  · cases h
+
+theorem bounceStep_project {A : Adversary} {w1 w2 w1' : IdealVatWorld}
+    (hπ : worldProject A w1 = worldProject A w2) {e : Envelope}
+    (h : bounceStep w1 e = some w1') :
+    ∃ w2', bounceStep w2 e = some w2' ∧ worldProject A w1' = worldProject A w2' := by
+  obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+  unfold bounceStep at h
+  split at h
+  · rename_i hg
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨w1a, hc1, rfl⟩ := h
+    obtain ⟨w2a, hc2, hπa⟩ := credit_project hπ hc1
+    have hg2 : e ∈ w2.soup ∧ e.expiry < w2.era := by
+      simpa only [← hsoup, ← hera] using hg
+    refine ⟨{ w2a with soup := w2a.soup.erase e }, ?_, ?_⟩
+    · simp [bounceStep, hg2, hc2]
+    · obtain ⟨hera', hvats', hsoup', hpend', htr'⟩ := worldProject_fields hπa
+      simp only [worldProject, IdealVatWorld.mk.injEq, hera', hvats', hsoup', hpend', htr',
+        and_self]
+  · cases h
+
+/-- Every action of the actual four-vat demo program preserves the adversary projection. -/
+theorem demo_unwinding (A : Adversary) : Unwinding Demo.B A := by
+  intro w1 w2 w1' a hπ h
+  cases a with
+  | turn v stepper env => exact demo_turnStep_project hπ h
+  | burst v stepper => exact demo_burstStep_project hπ h
+  | confluent env => exact confluentStep_project hπ h
+  | suspend v stepper env => exact demo_suspendStep_project hπ h
+  | resume v stepper env => exact demo_resumeStep_project hπ h
+  | timeout v => exact timeoutStep_project hπ h
+  | post v stepper c => exact postStep_project hπ h
+  | finalize c => exact finalizeStep_project hπ h
+  | slash c => exact slashStep_project hπ h
+  | bounce env => exact bounceStep_project hπ h
+  | tick =>
+    simp only [applyAction, Option.some.injEq] at h
+    subst w1'
+    obtain ⟨hera, hvats, hsoup, hpend, htr⟩ := worldProject_fields hπ
+    exact ⟨tick w2, rfl, by
+      simp only [worldProject, tick, IdealVatWorld.mk.injEq, hera, hvats, hsoup, hpend, htr,
+        and_self]⟩
+
+end PanZk.Bushel.VatProofs

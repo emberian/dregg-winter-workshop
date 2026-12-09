@@ -555,6 +555,10 @@ pub struct ZkSpinePasskeyProof {
     pub macs: [u128; mac::REPS],
 }
 
+// The binary spine of a passkey or pool-spend proof carries the private WebAuthn / spend
+// witness: it is opened by the hiding `ZkSlabProver` opening, never a transparent `SlabOpening`.
+const _: () = dsig_slab::zk::assert_hiding::<ZkOpening>();
+
 /// Exact encoded byte breakdown of a [`ZkSpinePasskeyProof`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZkSpinePasskeySize {
