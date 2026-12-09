@@ -7,9 +7,7 @@ Authors and machine-checks every 64-bit word constraint system used by `panzk-zk
 multi-region semantic VM (`sem_vm.rs`), emitting canonical `WPRG` v1 (`PanZk.Zkvm.WordCompile`)
 and `SVB1` region-book binaries so Rust performs zero handwritten `WordSystem` construction:
 
-1. **Fixed Runtime Infrastructure (`8` canonical `WPRG` v1 circuits):**
-   * `port_bridge_3.wprog` / `port_bridge_13.wprog` (`portBridgeCircuit`, `portBridge_sat_iff`):
-     enforces `en ∈ {0, 1}` on word 0 for arena/hash channel bridge segments.
+1. **Fixed Runtime Infrastructure (`6` canonical `WPRG` v1 circuits):**
    * `keccak256_64b.wprog` (`keccak256Sponge64Circuit`, `keccak256Sponge64_sound`) and
      `turboshake12_64b.wprog` (`turboShake12Sponge64Circuit`, `turboShake12Sponge64_sound`):
      1-block 64-byte sponges over `Keccak-p[1600, 24]` (domain `0x01`) and `Keccak-p[1600, 12]`
@@ -540,27 +538,11 @@ theorem sub64BorrowRow_sound {x y : WordLin} (hx : x.AllId) (hy : y.AllId)
     rw [hbor', hcomb, sar63_eq_mask, hcout63]
     by_cases hlt : (x.eval w).toNat < (y.eval w).toNat <;> simp [hlt]
 
-/-! ## 3. Fixed Runtime Infrastructure Circuits (`port_bridge`, `Keccak`, `entry`) -/
+/-! ## 3. Fixed Runtime Infrastructure Circuits (`Keccak`, `entry`)
 
-/-! ### 3a. Port Bridge Circuits (`port_bridge_3`, `port_bridge_13`) -/
-
-/-- 1-row `WordCircuit` enforcing `w 0 ∈ {0, 1}` over `wordCount` words (`arena_p` / `hash_p`). -/
-def portBridgeCircuit (wordCount : Nat) : WordCircuit :=
-  { numWords := wordCount
-    inputWords := 0
-    outputOffset := 0
-    outputWords := 0
-    andRows := [enBoolRow 0]
-    mulRows := [] }
-
-theorem portBridge_sat_iff (wordCount : Nat) (w : Nat → BitVec 64) :
-    (portBridgeCircuit wordCount).Sat w ↔ w 0 = 0#64 ∨ w 0 = 1#64 := by
-  simp only [WordCircuit.Sat, portBridgeCircuit, List.mem_singleton, forall_eq, List.not_mem_nil,
-    false_implies, implies_true, and_true]
-  exact enBoolRow_sat_iff 0 w
-
-def portBridge3Circuit : WordCircuit := portBridgeCircuit 3
-def portBridge13Circuit : WordCircuit := portBridgeCircuit 13
+The `port_bridge_{3,13}` circuits (`en ∈ {0, 1}` on the arena/hash channel bridge segments) are
+gone: `sem_vm.rs` checks arena reads with pointer links (`dsig-slab` `PointerLinkCo` /
+`PointerLinkZkCo`) in every mode and has no bridge segments. -/
 
 /-! ### 3b. Single-Instance 64-Byte Keccak-256 & TurboSHAKE12 Sponge Circuits -/
 
@@ -1968,11 +1950,9 @@ def encodeSemBook (book : SemBook) : ByteArray :=
   let ba := pushU32 ba book.regions.length
   book.regions.foldl encodeSemRegion ba
 
-/-- All 8 fixed infrastructure `WPRG` v1 artifacts emitted into `artifacts/sem_vm/`. -/
+/-- All 6 fixed infrastructure `WPRG` v1 artifacts emitted into `artifacts/sem_vm/`. -/
 def allInfraWprgArtifacts : List (String × WordCircuit) :=
-  [ ("port_bridge_3.wprog", portBridge3Circuit),
-    ("port_bridge_13.wprog", portBridge13Circuit),
-    ("keccak256_64b.wprog", keccak256Sponge64Circuit),
+  [ ("keccak256_64b.wprog", keccak256Sponge64Circuit),
     ("turboshake12_64b.wprog", turboShake12Sponge64Circuit),
     ("entry_retword_plain.wprog", entryRetWordPlain),
     ("entry_retword_oblivious.wprog", entryRetWordOblivious),
@@ -2013,13 +1993,7 @@ theorem leafTransformWordRegion_sound (w : Nat → BitVec 64)
   simpa [leafTransformWordRegion, Region.eval, Dsig.Category.appendVec,
     Dsig.Category.fstVec, Dsig.Category.sndVec] using hOut ⟨0, by decide⟩
 
-/-- Exact `WPRG` v1 roundtrip check on fixed port-bridge and entry settlement circuits. -/
-theorem tooth_wprg_roundtrip_portBridge3 :
-    decodeWordCircuitWprg (encodeWordCircuitWprg portBridge3Circuit) = .ok portBridge3Circuit := by
-  apply decodeWordCircuitWprg_encode
-  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, ?_⟩
-  decide
-
+/-- Exact `WPRG` v1 roundtrip check on the entry settlement circuits. -/
 theorem tooth_wprg_roundtrip_entryRetWordPlain :
     decodeWordCircuitWprg (encodeWordCircuitWprg entryRetWordPlain) = .ok entryRetWordPlain := by
   apply decodeWordCircuitWprg_encode
@@ -2032,11 +2006,11 @@ theorem tooth_wprg_roundtrip_entryArenaHashOblivious :
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, ?_⟩
   decide
 
-/-- Negative tooth: `portBridge3Circuit` rejects non-boolean `en = 2`. -/
-theorem tooth_portBridge_rejects_en2 (w : Nat → BitVec 64) (h0 : w 0 = 2#64) :
-    ¬ portBridge3Circuit.Sat w := by
+/-- Negative tooth: the `en ∈ {0, 1}` row of the region preamble rejects non-boolean `en = 2`. -/
+theorem tooth_enBoolRow_rejects_en2 (w : Nat → BitVec 64) (h0 : w 0 = 2#64) :
+    ¬ (enBoolRow 0).Sat w := by
   intro hsat
-  have hb := (portBridge_sat_iff 3 w).mp hsat
+  have hb := (enBoolRow_sat_iff 0 w).mp hsat
   rw [h0] at hb
   rcases hb with h | h <;> exact absurd h (by decide)
 
@@ -2089,7 +2063,7 @@ theorem tooth_entry_rejects_invalid_status3 (w : Nat → BitVec 64) (hst : w ent
 theorem tooth_dynamicDispatch_mul_row_count :
     (dynamicDispatchBook.regions[2]?).map (fun r => r.circuit.mulRows.length) = some 1 := rfl
 
-/-- Write all 8 fixed infrastructure `.wprog` files and all 7 `.sembook` files into `outDir`. -/
+/-- Write all 6 fixed infrastructure `.wprog` files and all 7 `.sembook` files into `outDir`. -/
 def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
   for (fname, wc) in allInfraWprgArtifacts do
