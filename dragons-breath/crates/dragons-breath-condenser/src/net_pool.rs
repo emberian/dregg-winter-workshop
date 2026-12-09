@@ -2026,7 +2026,8 @@ impl OnionWorkerPool {
         st.cover_cells_sent += 1;
         st.forward_wire_bytes_per_tick.push(class.forward_wire_bytes());
         st.backward_wire_bytes_per_tick.push(
-            4 + self.inner.cfg.batch_size * (4 + class.backward_wire_bytes()),
+            // R_1 returns one reply cell per forwarded cell: one paced cell, one reply cell.
+            4 + (4 + class.backward_wire_bytes()),
         );
         Ok(tick)
     }
@@ -2089,7 +2090,8 @@ impl OnionWorkerPool {
             st.real_cells_sent += 1;
             st.forward_wire_bytes_per_tick.push(class.forward_wire_bytes());
             st.backward_wire_bytes_per_tick.push(
-                4 + self.inner.cfg.batch_size * (4 + class.backward_wire_bytes()),
+                // R_1 returns one reply cell per forwarded cell: one paced cell, one reply cell.
+                4 + (4 + class.backward_wire_bytes()),
             );
         }
         drop(pacer_guard);
@@ -2712,7 +2714,7 @@ mod tests {
         let keys: BTreeMap<u32, Ed448VerifyingKey> =
             workers.iter().map(|w| (w.task, w.key.verifying_key())).collect();
         let cfg = OnionPoolConfig {
-            class: CellClass::Small4KiB,
+            class: CellClass::Stream40KiB,
             batch_size: 4,
             cohort_id: 23,
             t_start: 0,
@@ -2756,7 +2758,7 @@ mod tests {
     fn epoch_locked_onion_pool_sends_one_cell_per_idle_or_active_tick() {
         let sk = Ed448SigningKey::from_seed([0x91u8; SECRET_KEY_LEN]);
         let vk = sk.verifying_key();
-        let class = CellClass::Small4KiB;
+        let class = CellClass::Stream40KiB;
         let cfg = OnionPoolConfig {
             class,
             batch_size: 4,
@@ -3283,7 +3285,7 @@ mod tests {
         let onion_sk = Ed448SigningKey::from_seed([0x62u8; SECRET_KEY_LEN]);
         let onion_vk = onion_sk.verifying_key();
         let onion_cfg = OnionPoolConfig {
-            class: CellClass::Small4KiB,
+            class: CellClass::Stream40KiB,
             batch_size: 4,
             cohort_id: 19,
             t_start: 0,

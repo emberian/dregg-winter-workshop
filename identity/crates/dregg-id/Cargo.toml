@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0 OR MIT"
-description = "Unified #![no_std] Ed448, X448, Decaf448, ML-KEM-768, NodeDescriptor, EpochDirectory, FraudProofEnvelope, and DRGNET01 hybrid PQ transport"
+description = "Unified #![no_std] Ed448, X448, Decaf448, ML-KEM-768/1024, NodeDescriptor, EpochDirectory, FraudProofEnvelope, and DRGNET01 hybrid PQ transport"
 
 [features]
 default = ["std"]
