@@ -1221,6 +1221,50 @@ pub mod dispute58 {
         Ok(())
     }
 
+    /// The on-chain form of [`validate_block_scales`] (FPASS-2-03): `Ok` exactly when `w_block`
+    /// is block `g` of column `col_j` of the `dim_k x dim_n` matrix committed under `w_mat_root`
+    /// (`wcol_path` to its column root, `wmat_path` from that column root to `w_mat_root`) AND
+    /// its scale does not decode under `(scale_mode, scale_shift_s)`. A registration commits only
+    /// roots, so the program cannot see the blocks when the model is registered; this proof lets
+    /// anyone show one undecodable block afterwards, and the program then stops new tabs on the
+    /// model, whose column would otherwise be unjudgeable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_undecodable_block_scale(
+        h: Hashv,
+        w_mat_root: &[u8; 32],
+        dim_k: usize,
+        dim_n: usize,
+        scale_mode: ScaleMode,
+        scale_shift_s: i8,
+        col_j: u32,
+        g: u32,
+        w_block: &[u8; PTQ1_BLOCK_BYTES],
+        wcol_path: &[u8],
+        wmat_path: &[u8],
+    ) -> Result<(), Dispute58Error> {
+        if dim_k == 0 || dim_k % TILE != 0 || dim_n == 0 || col_j as usize >= dim_n || g as usize >= dim_k / TILE {
+            return Err(Dispute58Error::InvalidDimensions);
+        }
+        let d_w = tree_depth(dim_k / TILE);
+        if wcol_path.len() != d_w * 32 {
+            return Err(Dispute58Error::MalformedData);
+        }
+        let mut col_root = hash_wcol_leaf(h, g, w_block);
+        let mut idx = g as usize;
+        for sib in wcol_path.chunks_exact(32) {
+            col_root = if idx & 1 == 0 { h(&[DOM_WCOL_NODE, &col_root, sib]) } else { h(&[DOM_WCOL_NODE, sib, &col_root]) };
+            idx >>= 1;
+        }
+        let leaf = hash_wmat_leaf(h, col_j, &col_root);
+        if !merkle_verify_with(h, DOM_WMAT_NODE, w_mat_root, col_j as usize, tree_depth(dim_n), leaf, wmat_path) {
+            return Err(Dispute58Error::InvalidWeightBlockProof);
+        }
+        match decode_block_scale(w_block, scale_mode, scale_shift_s) {
+            None => Ok(()),
+            Some(_) => Err(Dispute58Error::StepMatchesHonest),
+        }
+    }
+
     /// [`validate_block_scales`] under [`ScaleMode::F16Scaled`].
     pub fn validate_f16_block_scales<'a>(
         blocks: impl IntoIterator<Item = &'a [u8; PTQ1_BLOCK_BYTES]>,
@@ -1736,7 +1780,14 @@ pub mod dispute58 {
                 {
                     return Err(Dispute58Error::InvalidDimensions);
                 }
-                if args.len() != 65 + (d_n + d_m) * 32 {
+                // The receipt's `ksk_root` is either a per-row tree (`m_rows` leaves, depth `d_m`)
+                // or, for a packed batch receipt whose rows share one key-switch upload, a
+                // one-row tree (depth 0) whose single row `0` serves every row (RFV-1.7-01). The
+                // shape is fixed by the root: a one-row root is a `DOM_KROW_LEAF` hash and a
+                // deeper root a `DOM_KROW_NODE` hash, so no opening passes as the other shape.
+                let shared = d_m > 0 && args.len() == 65 + d_n * 32;
+                let (k_depth, k_row) = if shared { (0, 0u32) } else { (d_m, row_t) };
+                if args.len() != 65 + (d_n + k_depth) * 32 {
                     return Err(Dispute58Error::MalformedData);
                 }
                 let h_col_root = r_32(args, 1);
@@ -1755,13 +1806,13 @@ pub mod dispute58 {
                 ) {
                     return Err(Dispute58Error::InvalidColumnRootProof);
                 }
-                let k_leaf = hash_krow_leaf(h, row_t, &k_row_root);
+                let k_leaf = hash_krow_leaf(h, k_row, &k_row_root);
                 if !merkle_verify_with(
                     h,
                     DOM_KROW_NODE,
                     &ksk_root,
-                    row_t as usize,
-                    d_m,
+                    k_row as usize,
+                    k_depth,
                     k_leaf,
                     k_row_path,
                 ) {
@@ -2063,9 +2114,11 @@ pub mod dispute58 {
             return Err(Dispute58Error::InvalidHChunkProof);
         }
 
-        // 2. Verify 116B ksk_b chunk against pinned per-row ksk_row_root[t*].
+        // 2. Verify 116B ksk_b chunk against pinned per-row ksk_row_root[t*]. A shared one-row
+        // `ksk_root` (the pinned row root is its only leaf, row `0`) labels its chunks row `0`.
         let ksk_row_root = r_32(dst, off::KSK_ROW_ROOT);
-        let k_leaf = hash_ksk_leaf(h, row_t, s as u32, k_packed);
+        let ksk_row = if hash_krow_leaf(h, 0, &ksk_row_root) == r_32(dst, off::KSK_ROOT) { 0 } else { row_t };
+        let k_leaf = hash_ksk_leaf(h, ksk_row, s as u32, k_packed);
         if !merkle_verify_with(h, DOM_K_NODE, &ksk_row_root, s, d_hk, k_leaf, k_path) {
             return Err(Dispute58Error::InvalidKskChunkProof);
         }
@@ -2920,6 +2973,55 @@ pub mod dispute58 {
             assert_eq!(validate_block_scales([&block(0xFFFF)], ScaleMode::ColMaxNorm7Int, 0), Ok(()));
         }
 
+        /// FPASS-2-03: an undecodable `F16Scaled` block proven inside a committed matrix is
+        /// shown on-chain; a decodable one, a block outside the matrix, or a wrong position is not.
+        #[test]
+        fn an_undecodable_committed_scale_is_provable_and_nothing_else_is() {
+            let (dim_k, dim_n) = (256usize, 256usize);
+            let groups = dim_k / TILE;
+            let mut cols: Vec<Vec<[u8; PTQ1_BLOCK_BYTES]>> = (0..dim_n)
+                .map(|j| {
+                    (0..groups)
+                        .map(|g| {
+                            let mut b = [(j * 7 + g) as u8; PTQ1_BLOCK_BYTES];
+                            b[26..28].copy_from_slice(&f16_of_small_int(1 + (j % 100) as u16).to_le_bytes());
+                            b
+                        })
+                        .collect()
+                })
+                .collect();
+            let (bad_j, bad_g) = (77usize, 1usize);
+            cols[bad_j][bad_g][26..28].copy_from_slice(&0xBC00u16.to_le_bytes()); // -1.0
+            let (mat, col_trees) = build_w_mat_tree(&cols).unwrap();
+            let prove = |j: usize, g: usize| (col_trees[j].prove_bytes(g), mat.prove_bytes(j));
+            let (wp, mp) = prove(bad_j, bad_g);
+            let run = |j: usize, g: usize, blk: &[u8; PTQ1_BLOCK_BYTES], wp: &[u8], mp: &[u8], shift: i8| {
+                verify_undecodable_block_scale(
+                    sha256v, &mat.root(), dim_k, dim_n, ScaleMode::F16Scaled, shift,
+                    j as u32, g as u32, blk, wp, mp,
+                )
+            };
+            assert_eq!(run(bad_j, bad_g, &cols[bad_j][bad_g], &wp, &mp, 0), Ok(()));
+            // Under an integer mode the same bytes decode: nothing to prove.
+            assert!(verify_undecodable_block_scale(
+                sha256v, &mat.root(), dim_k, dim_n, ScaleMode::ColSharedExp14, 0,
+                bad_j as u32, bad_g as u32, &cols[bad_j][bad_g], &wp, &mp,
+            )
+            .is_err());
+            // A good block of the matrix is not undecodable.
+            let (wp2, mp2) = prove(3, 0);
+            assert_eq!(run(3, 0, &cols[3][0], &wp2, &mp2, 0), Err(Dispute58Error::StepMatchesHonest));
+            // ...unless the shift pushes it past u16::MAX (65504 * 2^4 here would; 100 * 2^10 does).
+            assert_eq!(run(99, 0, &cols[99][0], &col_trees[99].prove_bytes(0), &mat.prove_bytes(99), 10), Ok(()));
+            // A forged undecodable block, or the real one at another position, is not in the tree.
+            let mut forged = cols[3][0];
+            forged[26..28].copy_from_slice(&0x7C00u16.to_le_bytes());
+            assert_eq!(run(3, 0, &forged, &wp2, &mp2, 0), Err(Dispute58Error::InvalidWeightBlockProof));
+            assert_eq!(run(bad_j, 0, &cols[bad_j][bad_g], &wp, &mp, 0), Err(Dispute58Error::InvalidWeightBlockProof));
+            assert_eq!(run(bad_j, bad_g, &cols[bad_j][bad_g], &wp[32..], &mp, 0), Err(Dispute58Error::MalformedData));
+            assert_eq!(run(dim_n, 0, &cols[bad_j][bad_g], &wp, &mp, 0), Err(Dispute58Error::InvalidDimensions));
+        }
+
         #[test]
         fn f16_integer_decoder_exhaustive_65536_and_pack58_roundtrip() {
             for h in 0..=u16::MAX {
@@ -3223,6 +3325,161 @@ pub mod dispute58 {
                 apply_resolve_case_b_step(sha256v, &mut st, &res_args, 108).unwrap();
                 assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
                 assert_eq!(st[off::FAULT_KIND], FaultKind::CaseBStepFault as u8);
+            }
+        }
+
+        /// RFV-1.7-01: a packed batch receipt (`m_rows = 4`) whose rows share ONE key-switch
+        /// upload commits a one-row `ksk_root` (depth 0). Case A packing fraud on row 3 is
+        /// adjudicated on it (the shared row `0` opens for every row), an honest batch worker is
+        /// exonerated, and the shared shape never opens against a per-row `ksk_root`.
+        #[test]
+        fn case_a_batch_receipt_with_one_shared_ksk_row_is_adjudicable() {
+            let (m_rows, dim_k, dim_n, case_a_len) = (4usize, 128usize, 128usize, 512usize);
+            let mut seed = 0xBA7C_A5E1_u64;
+            let mut rnd = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed % Q_STREAM
+            };
+            let h_cols: Vec<Vec<u64>> = (0..dim_n).map(|_| (0..case_a_len).map(|_| rnd()).collect()).collect();
+            let shared_ksk: Vec<u64> = (0..case_a_len).map(|_| rnd()).collect();
+            let (h_mat_tree, h_col_trees, h_col_chunks) = build_h_mat_tree(&h_cols).unwrap();
+            // What the packed path signs: `ksk_upload_dispute58_root([upload])`, a one-row tree.
+            let (ksk_top, ksk_row_trees, ksk_row_chunks) = build_ksk58_tree(core::slice::from_ref(&shared_ksk)).unwrap();
+            assert_eq!(ksk_top.root(), hash_krow_leaf(sha256v, 0, &ksk_row_trees[0].root()));
+
+            let w_cols = make_test_w_blocks(dim_k, dim_n, ScaleMode::ColMaxNorm7Int, 0xBA7D);
+            let (w_mat_tree, _) = build_w_mat_tree(&w_cols).unwrap();
+            let (q_tree, _) = build_q58_tree(&vec![1i64; m_rows * dim_k], m_rows, dim_k).unwrap();
+            let y: Vec<u64> = (0..m_rows * dim_n).map(|_| rnd()).collect();
+            let mut b_star = vec![0u64; m_rows * dim_n];
+            for t in 0..m_rows {
+                for j in 0..dim_n {
+                    let mut pack = 0u64;
+                    for i in 0..case_a_len {
+                        pack = addq58(pack, mulq58(h_cols[j][i], shared_ksk[i]));
+                    }
+                    b_star[t * dim_n + j] = addq58(y[t * dim_n + j], pack);
+                }
+            }
+            let (row, col) = (3usize, 77usize);
+            let cell = row * dim_n + col;
+            let steps = case_a_len / SUB_CHUNK;
+            let dots: Vec<u64> = (0..steps)
+                .map(|s| {
+                    let h_sub: [u64; SUB_CHUNK] = h_cols[col][s * SUB_CHUNK..(s + 1) * SUB_CHUNK].try_into().unwrap();
+                    let k_sub: [u64; SUB_CHUNK] = shared_ksk[s * SUB_CHUNK..(s + 1) * SUB_CHUNK].try_into().unwrap();
+                    eval_case_a_sub16(&h_sub, &k_sub)
+                })
+                .collect();
+            let (honest_prefix, honest_coarse) = build_prefix_coarse_q58(&dots);
+            let open = |b: &[u64], ksk_root: [u8; 32], digest: u8, now: u64| {
+                let y_tree = build_y58_tree(&y).unwrap();
+                let b_tree = build_b58_tree(b).unwrap();
+                let mut st = vec![0u8; DISPUTE58_STATE_LEN];
+                let params = OpenDisputeParams {
+                    bump: 251,
+                    scale_mode: ScaleMode::ColMaxNorm7Int,
+                    scale_shift_s: 0,
+                    receipt_digest: [digest; 32],
+                    worker: [0x11; 32],
+                    challenger: [0x22; 32],
+                    source_record: [0u8; 32],
+                    w_matrix_root: w_mat_tree.root(),
+                    h_matrix_root: h_mat_tree.root(),
+                    query_root: q_tree.root(),
+                    ksk_root,
+                    y_root: y_tree.root(),
+                    b_star_root: b_tree.root(),
+                    m_rows: m_rows as u32,
+                    dim_k: dim_k as u32,
+                    dim_n: dim_n as u32,
+                    case_a_len: case_a_len as u32,
+                };
+                init_dispute_state(&mut st, &params, Some((row as u32, col as u32, b[cell])), now).unwrap();
+                let mut open_y = y[cell].to_le_bytes().to_vec();
+                open_y.extend_from_slice(&y_tree.prove_bytes(cell));
+                apply_worker_open_y(sha256v, &mut st, &open_y, now + 1).unwrap();
+                st
+            };
+            let shared_sel = || {
+                let mut sel = vec![CaseKind::CaseAPacking as u8];
+                sel.extend_from_slice(&h_col_trees[col].root());
+                sel.extend_from_slice(&ksk_row_trees[0].root());
+                sel.extend_from_slice(&h_mat_tree.prove_bytes(col));
+                sel
+            };
+            let step_args = |s_local: usize, s: usize| {
+                let mut a = vec![s_local as u8];
+                a.extend_from_slice(&h_col_chunks[col][s]);
+                a.extend_from_slice(&ksk_row_chunks[0][s]);
+                a.extend_from_slice(&h_col_trees[col].prove_bytes(s));
+                a.extend_from_slice(&ksk_row_trees[0].prove_bytes(s));
+                a
+            };
+
+            // Fraud: b*[3, 77] is off by one while Y is honest -> the batch receipt is convicted.
+            {
+                let mut b_bad = b_star.clone();
+                b_bad[cell] = addq58(b_bad[cell], 1);
+                let mut st = open(&b_bad, ksk_top.root(), 0xC1, 500);
+                // The per-row shape (a depth-2 path at index 3) has no opening in a one-row root.
+                let mut per_row = shared_sel();
+                per_row.extend_from_slice(&[0u8; 64]);
+                assert_eq!(
+                    apply_select_case(sha256v, &mut st, &per_row, 502),
+                    Err(Dispute58Error::InvalidKskRowRootProof)
+                );
+                apply_select_case(sha256v, &mut st, &shared_sel(), 502).unwrap();
+                let mut fake = dots.clone();
+                fake[21] = addq58(fake[21], 1);
+                let (fake_prefix, fake_coarse) = build_prefix_coarse_q58(&fake);
+                apply_worker_post_coarse(&mut st, &encode_u64_le_vec(&fake_coarse), 503).unwrap();
+                let c_star = find_first_bad_coarse_chunk(&read_onchain_coarse_sums(&st).unwrap(), &honest_coarse).unwrap();
+                apply_challenger_pick_chunk(&mut st, &(c_star as u32).to_le_bytes(), 504).unwrap();
+                apply_worker_post_fine(&mut st, &encode_u64_le_vec(&extract_fine_slice_q58(&fake_prefix, steps, c_star)), 505).unwrap();
+                let s_local = find_first_bad_fine_step(
+                    &read_onchain_fine_sums(&st).unwrap(),
+                    &extract_fine_slice_q58(&honest_prefix, steps, c_star),
+                )
+                .unwrap();
+                let s = c_star * FINE_STEPS + s_local;
+                assert_eq!(s, 21);
+                apply_resolve_case_a_step(sha256v, &mut st, &step_args(s_local, s), 506).unwrap();
+                assert_eq!(st[off::STATUS], Dispute58Status::SlashWorker as u8);
+                assert_eq!(st[off::FAULT_KIND], FaultKind::CaseAStepFault as u8);
+            }
+
+            // Honest batch worker: every step matches, the challenger cannot convict.
+            {
+                let mut st = open(&b_star, ksk_top.root(), 0xC2, 600);
+                apply_select_case(sha256v, &mut st, &shared_sel(), 602).unwrap();
+                apply_worker_post_coarse(&mut st, &encode_u64_le_vec(&honest_coarse), 603).unwrap();
+                apply_challenger_pick_chunk(&mut st, &0u32.to_le_bytes(), 604).unwrap();
+                apply_worker_post_fine(&mut st, &encode_u64_le_vec(&extract_fine_slice_q58(&honest_prefix, steps, 0)), 605).unwrap();
+                for s_local in 0..steps.min(FINE_STEPS) {
+                    assert_eq!(
+                        apply_resolve_case_a_step(sha256v, &mut st, &step_args(s_local, s_local), 606),
+                        Err(Dispute58Error::StepMatchesHonest)
+                    );
+                }
+                apply_claim_timeout(&mut st, 605 + ROUND_TIMEOUT_SLOTS + 1).unwrap();
+                assert_eq!(st[off::STATUS], Dispute58Status::ExonerateWorker as u8);
+            }
+
+            // The shared shape never opens a per-row (`m_rows`-leaf) root: a per-row receipt's
+            // root is a node hash, not a one-row leaf hash.
+            {
+                let rows: Vec<Vec<u64>> = (0..m_rows).map(|_| shared_ksk.clone()).collect();
+                let (per_row_top, per_row_trees, _) = build_ksk58_tree(&rows).unwrap();
+                let mut st = open(&b_star, per_row_top.root(), 0xC3, 700);
+                let mut sel = vec![CaseKind::CaseAPacking as u8];
+                sel.extend_from_slice(&h_col_trees[col].root());
+                sel.extend_from_slice(&per_row_trees[0].root());
+                sel.extend_from_slice(&h_mat_tree.prove_bytes(col));
+                assert_eq!(
+                    apply_select_case(sha256v, &mut st, &sel, 702),
+                    Err(Dispute58Error::InvalidKskRowRootProof)
+                );
             }
         }
 

@@ -2,10 +2,10 @@
 //! Flat little-endian binary wire codec (`DPW1` / `DPC1`) vs. RFC 8949 Deterministic CBOR (`cbor.rs`)
 //! for `WinningTileProof` (`DPW2`) and `SeededPt6ActCt` (`DPC2`: `Tier-1` 48-bit packed `Z_{Q_PT6}` ciphertexts).
 
-use dark_pouw::cbor::{decode_deterministic, encode_deterministic, CborError, CborVal};
-use dark_pouw::proof_freivalds::WinningTileProof;
-use dark_pouw::subring_ct_pt::{SeededPt6ActCt, Q_PT6, RING_N_PT};
-use dark_pouw::xof::Digest;
+use crate::cbor::{decode_deterministic, encode_deterministic, CborError, CborVal};
+use crate::proof_freivalds::WinningTileProof;
+use crate::subring_ct_pt::{SeededPt6ActCt, Q_PT6, RING_N_PT};
+use crate::xof::Digest;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlatWireError {

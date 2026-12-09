@@ -1333,9 +1333,8 @@ impl<'r> CkksEngine<'r> {
         self.check_modulus_budget(x).expect("matmul_plain input overflowed Q_lvl / 2");
         let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
         assert_eq!(w_i8.len(), k * n_out);
-        assert!(w_quant.is_finite() && w_quant > 0.0);
-        let l1 = max_col_l1(w_i8, k, n_out).max(1) as f64;
-        let out_slot_msg = x.slot_msg_bound * (l1 / w_quant);
+        let l1 = max_col_l1(w_i8, k, n_out);
+        let (graft, raw_meta) = self.plain_gemm_meta(&x.meta(), l1, n_out, w_quant, rescale_spec);
         let gemm_part = |part: &[Vec<u64>]| -> Vec<Vec<u64>> {
             par_map(lvl, |j| {
                 let pr = &self.ring.pr[j];
@@ -1344,12 +1343,7 @@ impl<'r> CkksEngine<'r> {
         };
         let mut b = gemm_part(&x.ct.b);
         let mut a = gemm_part(&x.ct.a);
-        if let Some((k_drop, target_scale)) = rescale_spec {
-            assert!(k_drop >= 1 && lvl > k_drop, "matmul_plain_grafted needs lvl > {k_drop}");
-            let q_div: f64 = (lvl - k_drop..lvl).map(|j| self.ring.pr[j].p as f64).product();
-            let ratio = (target_scale * q_div) / (x.scale * w_quant);
-            assert!(ratio >= 0.5 && ratio < (i64::MAX as f64), "grafting scalar {ratio} out of i64 range");
-            let s_int = ratio.round().max(1.0) as i64;
+        if let (Some((k_drop, _)), Some(s_int)) = (rescale_spec, graft) {
             for j in 0..lvl {
                 let pr = &self.ring.pr[j];
                 let sm = pr.from_i64(s_int);
@@ -1361,10 +1355,40 @@ impl<'r> CkksEngine<'r> {
                     });
                 }
             }
+            let raw = CkksChannelCt::with_meta(RVecCt { k: n_out, b, a, seed_a: None }, raw_meta);
+            self.rescale_limbs(&raw, k_drop)
+        } else {
+            let out = CkksChannelCt::with_meta(RVecCt { k: n_out, b, a, seed_a: None }, raw_meta);
+            self.check_modulus_budget(&out).expect("unrescaled matmul_plain overflowed Q_lvl / 2");
+            out
+        }
+    }
+
+    /// Bookkeeping of [`Self::matmul_plain_grafted`] before its rescale, for a weight of max column `L1` norm `l1`:
+    /// the grafting integer `s_int` (when `rescale_spec` is set) and the output's metadata after the GEMM and graft.
+    pub fn plain_gemm_meta(
+        &self,
+        x: &CtMeta,
+        l1: u64,
+        n_out: usize,
+        w_quant: f64,
+        rescale_spec: Option<(usize, f64)>,
+    ) -> (Option<i64>, CtMeta) {
+        assert!(w_quant.is_finite() && w_quant > 0.0);
+        let lvl = x.level;
+        let l1 = l1.max(1) as f64;
+        let out_slot_msg = x.slot_msg_bound * (l1 / w_quant);
+        if let Some((k_drop, target_scale)) = rescale_spec {
+            assert!(k_drop >= 1 && lvl > k_drop, "matmul_plain_grafted needs lvl > {k_drop}");
+            let q_div: f64 = (lvl - k_drop..lvl).map(|j| self.ring.pr[j].p as f64).product();
+            let ratio = (target_scale * q_div) / (x.scale * w_quant);
+            assert!(ratio >= 0.5 && ratio < (i64::MAX as f64), "grafting scalar {ratio} out of i64 range");
+            let s_int = ratio.round().max(1.0) as i64;
             let sf = s_int as f64;
             let raw_slot_err = x.slot_err_bound * l1 * sf;
-            let raw = CkksChannelCt {
-                ct: RVecCt { k: n_out, b, a, seed_a: None },
+            let raw = CtMeta {
+                k: n_out,
+                level: lvl,
                 seq_len: x.seq_len,
                 scale: x.scale * sf * w_quant,
                 slot_msg_bound: out_slot_msg,
@@ -1372,11 +1396,12 @@ impl<'r> CkksEngine<'r> {
                 err_bound: (x.err_bound * l1 * sf).min(self.phi_inv_inf * raw_slot_err),
                 s_can_bound: x.s_can_bound,
             };
-            self.rescale_limbs(&raw, k_drop)
+            (Some(s_int), raw)
         } else {
             let out_slot_err = x.slot_err_bound * l1;
-            let out = CkksChannelCt {
-                ct: RVecCt { k: n_out, b, a, seed_a: None },
+            let out = CtMeta {
+                k: n_out,
+                level: lvl,
                 seq_len: x.seq_len,
                 scale: x.scale * w_quant,
                 slot_msg_bound: out_slot_msg,
@@ -1384,8 +1409,7 @@ impl<'r> CkksEngine<'r> {
                 err_bound: (x.err_bound * l1).min(self.phi_inv_inf * out_slot_err),
                 s_can_bound: x.s_can_bound,
             };
-            self.check_modulus_budget(&out).expect("unrescaled matmul_plain overflowed Q_lvl / 2");
-            out
+            (None, out)
         }
     }
 

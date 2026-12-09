@@ -609,8 +609,58 @@ pub struct StreamSecurity {
     pub quantum_bits: f64,
 }
 
+/// Every security-relevant parameter of one stream deployment: ring degree `n`, modulus width `q_bits`, gadget
+/// base `2^z_bits`, gadget length `ell`, error `CBD(cbd_eta)` and secret `CBD(secret_cbd_eta)`. The shipping
+/// constants live only in [`StreamReinsPireProfile::canonical`]; [`StreamReinsPireProfile::params`] builds from
+/// it and [`StreamParams::is_production`] / `StreamParams::validate` compare against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamProfileTuple {
+    pub n: usize,
+    pub q_bits: u32,
+    pub z_bits: u32,
+    pub ell: usize,
+    pub cbd_eta: u32,
+    pub secret_cbd_eta: u32,
+}
+
 impl StreamReinsPireProfile {
     pub const ALL: [Self; 3] = [Self::Everyday80, Self::Standard128, Self::Std128L127];
+
+    /// The single source of each profile's parameter tuple (the Lean-certified rows named on
+    /// [`StreamParams::cbd_eta`]).
+    pub const fn canonical(self) -> StreamProfileTuple {
+        match self {
+            Self::Everyday80 => StreamProfileTuple {
+                n: STREAM_EVERYDAY80_N,
+                q_bits: STREAM_Q_BITS,
+                z_bits: STREAM_DEFAULT_Z_BITS,
+                ell: STREAM_DEFAULT_ELL,
+                cbd_eta: STREAM_CBD_ETA,
+                secret_cbd_eta: STREAM_SECRET_CBD_ETA,
+            },
+            Self::Standard128 => StreamProfileTuple {
+                n: STREAM_STANDARD128_N,
+                q_bits: STREAM_Q_BITS,
+                z_bits: STREAM_DEFAULT_Z_BITS,
+                ell: STREAM_DEFAULT_ELL,
+                cbd_eta: STREAM_CBD_ETA_STD128,
+                secret_cbd_eta: STREAM_SECRET_CBD_ETA,
+            },
+            Self::Std128L127 => StreamProfileTuple {
+                n: STREAM_STANDARD128_N,
+                q_bits: 61,
+                z_bits: STREAM_DEFAULT_Z_BITS,
+                ell: STREAM_DEFAULT_ELL,
+                cbd_eta: STREAM_CBD_ETA_STD128,
+                secret_cbd_eta: STREAM_SECRET_CBD_ETA,
+            },
+        }
+    }
+
+    /// Whether this profile can run on this module's arithmetic (`Std128L127` is a sizing row only).
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Everyday80 | Self::Standard128)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -621,11 +671,8 @@ impl StreamReinsPireProfile {
     }
 
     pub fn params(self) -> StreamParams {
-        match self {
-            Self::Everyday80 => StreamParams { n: STREAM_EVERYDAY80_N, q_bits: STREAM_Q_BITS, z_bits: STREAM_DEFAULT_Z_BITS, ell: STREAM_DEFAULT_ELL, profile: Some(self) },
-            Self::Standard128 => StreamParams { n: STREAM_STANDARD128_N, q_bits: STREAM_Q_BITS, z_bits: STREAM_DEFAULT_Z_BITS, ell: STREAM_DEFAULT_ELL, profile: Some(self) },
-            Self::Std128L127 => StreamParams { n: STREAM_STANDARD128_N, q_bits: 61, z_bits: STREAM_DEFAULT_Z_BITS, ell: STREAM_DEFAULT_ELL, profile: Some(self) },
-        }
+        let t = self.canonical();
+        StreamParams { n: t.n, q_bits: t.q_bits, z_bits: t.z_bits, ell: t.ell, profile: Some(self) }
     }
 
     pub fn security(self) -> StreamSecurity {
@@ -736,8 +783,25 @@ impl StreamParams {
         Self { n, q_bits: STREAM_Q_BITS, z_bits: STREAM_DEFAULT_Z_BITS, ell: STREAM_DEFAULT_ELL, profile: None }
     }
 
+    /// `true` iff the struct is tagged with an executable shipping profile (`Everyday80` / `Standard128`) AND
+    /// every security-relevant parameter ([`Self::tuple`]) equals that profile's
+    /// [`StreamReinsPireProfile::canonical`] tuple. The dimension fields are `pub`, so a tag alone proves nothing:
+    /// a tagged struct whose `n`, `q_bits`, `z_bits` or `ell` was edited is not production.
     pub fn is_production(&self) -> bool {
-        self.profile.is_some()
+        self.profile.is_some_and(|p| p.is_executable() && self.tuple() == p.canonical())
+    }
+
+    /// The security-relevant parameter tuple these fields denote (`cbd_eta` follows from `n`, see
+    /// [`Self::cbd_eta`]; the secret distribution is fixed at [`STREAM_SECRET_CBD_ETA`]).
+    pub const fn tuple(&self) -> StreamProfileTuple {
+        StreamProfileTuple {
+            n: self.n,
+            q_bits: self.q_bits,
+            z_bits: self.z_bits,
+            ell: self.ell,
+            cbd_eta: self.cbd_eta(),
+            secret_cbd_eta: STREAM_SECRET_CBD_ETA,
+        }
     }
 
     pub fn profile(&self) -> Option<StreamReinsPireProfile> {
@@ -796,8 +860,15 @@ impl StreamParams {
         h.absorb(&[self.is_production() as u8]);
     }
 
-    /// Check the gadget covers `q` and the exact-product bounds of every product the protocol forms.
+    /// Check a profile tag names exactly these parameters, the gadget covers `q`, and the exact-product bounds
+    /// of every product the protocol forms. Untagged (research) parameters skip only the tag check and are
+    /// never [`Self::is_production`].
     fn validate(&self) -> Result<(), StreamError> {
+        if let Some(p) = self.profile {
+            if !p.is_executable() || self.tuple() != p.canonical() {
+                return Err(StreamError::Params);
+            }
+        }
         // `ell <= 64`: the block engine sums `2 ell` products below `2^116` per step in a `u128`
         let z_ok = (6..=16).contains(&self.z_bits) && (1..=64).contains(&self.ell);
         let covers = (self.z_bits as usize) * self.ell >= (STREAM_Q_BITS as usize) + 1;
@@ -7499,6 +7570,55 @@ mod tests {
         // the old per-row upload: 119.93 MB at D = 1536, n = 2048 over 61-bit coefficients
         let old = 1536usize * 5 * 2048 * 61 / 8;
         assert!(old / ev.upload_bytes_per_row() > 1_000);
+    }
+
+    #[test]
+    fn profile_tag_requires_exact_canonical_tuple() {
+        for prof in [StreamReinsPireProfile::Everyday80, StreamReinsPireProfile::Standard128] {
+            let honest = prof.params();
+            assert!(honest.is_production() && honest.validate().is_ok(), "{}", prof.name());
+            assert_eq!(honest.tuple(), prof.canonical());
+
+            let mut n_edit = honest;
+            n_edit.n = if honest.n == 2048 { 1024 } else { 2048 };
+            assert!(!n_edit.is_production() && n_edit.validate().is_err(), "{} mutated n", prof.name());
+
+            let mut z_edit = honest;
+            z_edit.z_bits = 9;
+            assert!(!z_edit.is_production() && z_edit.validate().is_err(), "{} mutated z_bits", prof.name());
+
+            let mut ell_edit = honest;
+            ell_edit.ell = 9;
+            assert!(!ell_edit.is_production() && ell_edit.validate().is_err(), "{} mutated ell", prof.name());
+
+            let mut q_edit = honest;
+            q_edit.q_bits = 61;
+            assert!(!q_edit.is_production() && q_edit.validate().is_err(), "{} mutated q_bits", prof.name());
+
+            // The untagged twin of the same dimensions keeps research semantics: valid, never production.
+            let untagged = StreamParams { profile: None, ..honest };
+            assert!(untagged.validate().is_ok() && !untagged.is_production(), "{} untagged", prof.name());
+        }
+
+        // Cross-profile: an Everyday80 tag over Standard128 dimensions (n = 4096 => eta 256 != 512), and the
+        // reverse (n = 2048 => eta 512 != 256), are neither production nor valid.
+        let ev_tag_std_dims =
+            StreamParams { profile: Some(StreamReinsPireProfile::Everyday80), ..StreamReinsPireProfile::Standard128.params() };
+        assert_ne!(ev_tag_std_dims.tuple().cbd_eta, StreamReinsPireProfile::Everyday80.canonical().cbd_eta);
+        assert!(!ev_tag_std_dims.is_production() && ev_tag_std_dims.validate().is_err());
+        let std_tag_ev_dims =
+            StreamParams { profile: Some(StreamReinsPireProfile::Standard128), ..StreamReinsPireProfile::Everyday80.params() };
+        assert!(!std_tag_ev_dims.is_production() && std_tag_ev_dims.validate().is_err());
+
+        // eta is a function of n, not a field: a tuple differing from canonical only in eta never matches.
+        let ev = StreamReinsPireProfile::Everyday80.params();
+        assert_ne!(StreamProfileTuple { cbd_eta: STREAM_CBD_ETA_STD128, ..ev.tuple() }, StreamReinsPireProfile::Everyday80.canonical());
+        assert_ne!(StreamProfileTuple { secret_cbd_eta: 2, ..ev.tuple() }, StreamReinsPireProfile::Everyday80.canonical());
+
+        // Std128L127 is a sizing row: tagged with its own canonical tuple, it is still not production.
+        let l127 = StreamReinsPireProfile::Std128L127.params();
+        assert_eq!(l127.tuple(), StreamReinsPireProfile::Std128L127.canonical());
+        assert!(!l127.is_production() && l127.validate().is_err());
     }
 
     #[test]

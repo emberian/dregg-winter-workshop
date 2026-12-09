@@ -10,11 +10,10 @@ description = "Shared audited 3-party active-malicious MPC core over F_p61 and Z
 dark-nonlin = { path = "../dark-nonlin" }
 dsig-realcrypto = { workspace = true }
 dsig-vulkan = { workspace = true, optional = true }
-# Cross-host custodian mesh (`net::tcp`): ChaCha20-Poly1305 frames, hybrid ML-KEM-768 + X25519
-# confidentiality, and hybrid Ed25519 + ML-DSA-44 identities.
+# Cross-host custodian mesh (`net::tcp`): ChaCha20-Poly1305 frames, hybrid ML-KEM-1024 + X448
+# confidentiality, and hybrid Ed448 + ML-DSA-87 identities (strict Ed448/X448 from `dregg-id`).
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-curve25519-dalek = { version = "4.1", default-features = false, features = ["zeroize"] }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 zeroize = "1"
 

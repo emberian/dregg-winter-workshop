@@ -4,8 +4,8 @@
 //! Single canonical source of truth imported by `dark-pouw`, `bonsai27b_full_layer0_3proc`,
 //! `dark_custodiand`, `dark_attention_3proc`, `sarvam_moe_3proc`, and `rss_weights_3proc`:
 //! - [`net`]: bounded-frame 3-custodian [`Mesh`] over same-host `UnixStream` or, via [`net::tcp`], cross-host
-//!   TCP with pinned hybrid (Ed25519 + ML-DSA-44) seat identities and ChaCha20-Poly1305 frames; canonical
-//!   `< P61` / `< M61` `Result`-returning decoders, AES-128-CTR [`Stream`], and `fault-injection` CLI gating.
+//!   TCP (ML-KEM-1024 + X448 key exchange, pinned hybrid Ed448 + ML-DSA-87 seat identities, ChaCha20-Poly1305
+//!   frames); canonical `< P61` / `< M61` `Result`-returning decoders, AES-128-CTR [`Stream`], and `fault-injection` CLI gating.
 //! - [`mpc`]: active-malicious 3PC [`Party`], [`Au`], [`ring::AuthRing`], [`ring::Fp61`],
 //!   [`ring::Fm61`], [`ring::Zm`], [`ring::ZmExt2`], [`rnsgates::Au2Ext`], PRG-padded zero tests,
 //!   wrap-free two-plane `rns_trunc`, `Ext2`-challenged `rnsspline`, symmetric-PRG CNF `pcgcorr`,

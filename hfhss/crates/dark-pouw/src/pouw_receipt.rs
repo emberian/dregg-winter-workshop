@@ -9,11 +9,31 @@
 //! disputes, `dreggference-col-dispute` `PTJ1` / `PTC1` single-column `PTQ1_0` verdicts, and
 //! `ErasureReceipt`s natively on Solana SBF.
 //!
-//! This module binds a session's eight commitments
+//! This module carries a session's eight commitments
 //! `(model_ptq1_root, prompt_commitment, response_commitment, winning_tile_digest,
-//! settled_digest, mac2_root, erasure_receipt_digest, col_dispute_job_digest)` into a
-//! deterministic [`BonsaiAuditStatement`] and emits directly-verified, byte-exact SBF artifacts
-//! (with zero synthetic outer-SNARK wrapper theater):
+//! settled_digest, mac2_root, erasure_receipt_digest, col_dispute_job_digest)` as a
+//! [`BonsaiAuditStatement`] that [`BonsaiAuditReceipt::verify`] **recomputes from the artifacts** (it is never
+//! trusted as shipped), and binds the sub-artifacts to each other and to the Solana dispute job
+//! `(claimant, source_job)` through one carried [`SettledStatement`]. Exactly these links are checked:
+//! - settled <-> verifier: `settled_statement_digest(settled) == exp.settled_digest` (the digest of the
+//!   verifier's own verify-before-decrypt `Settled` token), relation `Q5Lift`, `a_abs_max = H5`;
+//! - settled <-> `DPWT` tile <-> job: `settled.context == bonsai_audit_settle_context(tile.header.root,
+//!   claimant, source_job, prompt_commitment)`: the settlement was run for this tile's job root and this job;
+//! - settled <-> `PTJ1` column opening: `(settled.m, settled.k, settled.n) == (m, k, n)` and
+//!   `settled.output_digest == q5_lift_dispute_digest(m, k, n, row_tree_root, output_tree_root)`, i.e. the
+//!   opened row tree and output tree are the very `B_c` rows and `Y5 mod Q5` the settlement checked;
+//! - `PTJ1` <-> model: every column tile opening and the `DPWT` `PTQ1_0` opening authenticate under
+//!   `model_ptq1_root`, and the `DPWT` `(k, n)` equals the opening's;
+//! - `PTJ1` job <-> session: `col_dispute_job_digest` absorbs `(claimant, source_job, prompt_commitment,
+//!   response_commitment)`; the receipt-level `PTJ1` exports use the carried `(claimant, source_job)`;
+//! - erasure <-> verifier: the attested receipt verifies under the pinned custodians, `prev_commits`, scope.
+//!
+//! Not linked here (verifier-pinned values only): `mac2_root`; the content behind `prompt_commitment` /
+//! `response_commitment`; `settled.w_digest` vs `model_ptq1_root` (two encodings of `W` with no shared
+//! opening); and the `DPWT` job tree's `A` planes vs `B_c`, which rest on the settler having derived the
+//! context from that tile's job root.
+//!
+//! Emitted byte-exact SBF artifacts (with zero synthetic outer-SNARK wrapper theater):
 //! 1. Byte-exact `dreggference-wire` `DPWT` (`WinningTileProof` + `Ptq1WeightOpening`) bytes.
 //! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`17 + 224 N B` algebraic core + `17 + 427 N B`
 //!    `prev_commits`-chained, N-of-N strict Ed448 custodian-attested receipt; `689 B` / `1,298 B` at `N = 3`).
@@ -22,10 +42,12 @@
 //!    `PTC1` cache holding the `1,160 B` `40`-tile `K = 5120` column opening, and ix-4 `resolve`
 //!    witness `row_i40 || claimed || row_path || output_path`).
 
-use crate::bonsai_ternary_pouw::Q5;
+use crate::bonsai_ternary_pouw::{
+    q5_lift_dispute_digest, q5_output_leaves, q5_row_leaves, H5, Q5,
+};
 use crate::field::{Prime, PRIMES18};
 use crate::pouw::{DigestMode, Dims, Header};
-use crate::proof_freivalds::{SettledRelation, SettledStatement, WinningTileProof};
+use crate::proof_freivalds::{Settled, SettledRelation, SettledStatement, WinningTileProof};
 use crate::vulkan_miner::{PTQ1_BLOCK_BYTES, TILE};
 use crate::weight_binding::{
     ptq1_block_leaf_hash, verify_winning_tile_ptq1, Ptq1WeightOpening, Ptq1WeightTree,
@@ -75,9 +97,37 @@ pub enum AuditReceiptError {
     ColumnSliceMismatch(usize),
     ForgedColumnDot { claimed: u64, actual: u64 },
     UnsupportedSbfDimensions { k: u32, n: u32, m: u32 },
+    /// The receipt's `(claimant, source_job)` is not the verifier's dispute job.
+    JobBindingMismatch,
+    /// The carried settlement is not a `Q5Lift` over `|B_c| <= H5`.
+    SettledRelationMismatch,
+    /// The carried settlement's `(m, k, n)` differs from the `PTJ1` opening / `DPWT` tile.
+    SettledShapeMismatch,
+    /// The carried settlement was not run under this tile's job root and this `(claimant, source_job, prompt)`.
+    SettledContextMismatch,
+    /// The carried settlement's output commitment is not the opened `(row_tree_root, output_tree_root)`.
+    SettledOutputMismatch,
 }
 
-/// Deterministic commitment to one verified [`SettledStatement`].
+/// Settlement context an audited session must pass to `settle_q5_lift`: binds the `DPWT` tile's job root,
+/// the Solana dispute job `(claimant, source_job)` and the prompt commitment (all fixed before the product
+/// is computed; the response commitment is produced after decryption and is bound by the statement).
+pub fn bonsai_audit_settle_context(
+    tile_job_root: &Digest,
+    claimant: &[u8; 32],
+    source_job: &[u8; 32],
+    prompt_commitment: &Digest,
+) -> Digest {
+    let mut h = Ts::new(DS_AUDIT);
+    h.absorb(b"hfhss/bonsai-audit/settle-context/v1")
+        .absorb(tile_job_root)
+        .absorb(claimant)
+        .absorb(source_job)
+        .absorb(prompt_commitment);
+    h.digest()
+}
+
+/// Deterministic commitment to one verified [`SettledStatement`] (every field, including `output_digest`).
 pub fn settled_statement_digest(st: &SettledStatement) -> Digest {
     let rel = match st.relation {
         SettledRelation::IntegerGemm => 0u8,
@@ -86,7 +136,7 @@ pub fn settled_statement_digest(st: &SettledStatement) -> Digest {
         SettledRelation::GemmModM31 => 3u8,
     };
     let mut h = Ts::new(ds::FREIVALDS);
-    h.absorb(b"hfhss/bonsai-audit/settled/v1")
+    h.absorb(b"hfhss/bonsai-audit/settled/v2")
         .absorb(&[rel])
         .absorb_u64(st.m as u64)
         .absorb_u64(st.k as u64)
@@ -94,8 +144,35 @@ pub fn settled_statement_digest(st: &SettledStatement) -> Digest {
         .absorb_u64(st.a_abs_max)
         .absorb(&st.a_digest)
         .absorb(&st.w_digest)
+        .absorb(&st.output_digest)
         .absorb(&st.context);
     h.digest()
+}
+
+/// Every cross-artifact link of the carried settlement (shared by [`BonsaiAuditReceipt::build`] and
+/// [`BonsaiAuditReceipt::verify`]): `Q5Lift` relation, shape equal to the opening, context derived from the
+/// tile job root and job, output commitment equal to the opened `PTJ1` roots.
+fn check_settled_binding(
+    st: &SettledStatement,
+    tile_job_root: &Digest,
+    claimant: &[u8; 32],
+    source_job: &[u8; 32],
+    prompt_commitment: &Digest,
+    scp: &SingleColumnPtq1Proof,
+) -> Result<(), AuditReceiptError> {
+    if st.relation != SettledRelation::Q5Lift || st.a_abs_max != H5 {
+        return Err(AuditReceiptError::SettledRelationMismatch);
+    }
+    if (st.m, st.k, st.n) != (scp.m as usize, scp.k as usize, scp.n as usize) {
+        return Err(AuditReceiptError::SettledShapeMismatch);
+    }
+    if st.context != bonsai_audit_settle_context(tile_job_root, claimant, source_job, prompt_commitment) {
+        return Err(AuditReceiptError::SettledContextMismatch);
+    }
+    if st.output_digest != q5_lift_dispute_digest(st.m, st.k, st.n, &scp.row_tree_root, &scp.output_tree_root) {
+        return Err(AuditReceiptError::SettledOutputMismatch);
+    }
+    Ok(())
 }
 
 /// Deterministic digest of a serialized `DPWT` tile dispute bundle.
@@ -303,25 +380,12 @@ impl SingleColumnPtq1Proof {
         {
             return Err(AuditReceiptError::MalformedWire("invalid PTJ1 column opening dims"));
         }
-        let mut row_leaves = Vec::with_capacity(m);
-        for t in 0..m {
-            let row_i40 =
-                encode_bc_row_i40(&bc_rows[t * k..(t + 1) * k]).ok_or(AuditReceiptError::RowOutOfI40Range)?;
-            row_leaves.push(col_dispute_row_leaf(t as u32, &row_i40));
-        }
+        let row_leaves = q5_row_leaves(bc_rows, m, k).ok_or(AuditReceiptError::RowOutOfI40Range)?;
         let (row_tree_root, row_merkle_path) = build_col_dispute_matrix_tree(&row_leaves, row_t as usize)
             .ok_or(AuditReceiptError::MalformedWire("empty row tree"))?;
 
-        let mut out_leaves = Vec::with_capacity(m * n);
-        for t in 0..m {
-            for c in 0..n {
-                let val = y5_mod_q5[t * n + c];
-                if val >= Q5 {
-                    return Err(AuditReceiptError::MalformedWire("output cell >= Q5"));
-                }
-                out_leaves.push(col_dispute_output_leaf(t as u32, c as u32, val));
-            }
-        }
+        let out_leaves =
+            q5_output_leaves(y5_mod_q5, m, n).ok_or(AuditReceiptError::MalformedWire("output cell >= Q5"))?;
         let cell_idx = (row_t as usize) * n + col_j;
         let (output_tree_root, output_merkle_path) = build_col_dispute_matrix_tree(&out_leaves, cell_idx)
             .ok_or(AuditReceiptError::MalformedWire("empty output tree"))?;
@@ -348,10 +412,18 @@ impl SingleColumnPtq1Proof {
         })
     }
 
-    /// Deterministic statement digest binding the `PTJ1` job parameters, roots, and coordinate.
-    pub fn job_statement_digest(&self) -> Digest {
+    /// Deterministic statement digest binding the `PTJ1` job parameters, roots and coordinate to the Solana
+    /// dispute job `(claimant, source_job)` and the session's `(prompt_commitment, response_commitment)`, so
+    /// one opening cannot be presented for another job sharing the same row root.
+    pub fn job_statement_digest(
+        &self,
+        claimant: &[u8; 32],
+        source_job: &[u8; 32],
+        prompt_commitment: &Digest,
+        response_commitment: &Digest,
+    ) -> Digest {
         let mut h = Ts::new(DS_AUDIT);
-        h.absorb(b"hfhss/bonsai-audit/ptj1-job/v1")
+        h.absorb(b"hfhss/bonsai-audit/ptj1-job/v2")
             .absorb(&COL_DISPUTE_JOB_TAG)
             .absorb(&self.model_ptq1_root)
             .absorb_u64(self.k as u64)
@@ -361,7 +433,11 @@ impl SingleColumnPtq1Proof {
             .absorb_u64(self.row_t as u64)
             .absorb(&self.row_tree_root)
             .absorb(&self.output_tree_root)
-            .absorb_u64(self.claimed_dot_mod_q5);
+            .absorb_u64(self.claimed_dot_mod_q5)
+            .absorb(claimant)
+            .absorb(source_job)
+            .absorb(prompt_commitment)
+            .absorb(response_commitment);
         h.digest()
     }
 
@@ -414,7 +490,13 @@ impl SingleColumnPtq1Proof {
         out.extend_from_slice(&self.model_ptq1_root);
         out.extend_from_slice(&self.n.to_le_bytes());
         out.extend_from_slice(&self.col_j.to_le_bytes());
-        out.push(groups as u8);
+        // `loaded` is the on-chain `u8` group counter; `check_sbf_general_shape` caps `K` at
+        // `COL_DISPUTE_MAX_K = 255 * 128`, and the conversion is checked rather than truncated.
+        out.push(u8::try_from(groups).map_err(|_| AuditReceiptError::UnsupportedSbfDimensions {
+            k: self.k,
+            n: self.n,
+            m: self.m,
+        })?);
         out.extend_from_slice(&self.column_bytes);
         Ok(out)
     }
@@ -772,18 +854,26 @@ impl SingleColumnPtq1Proof {
 // 3. Unified Honest `BonsaiAuditReceipt` (Zero Lattice-Crypto Theater)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Verifier-owned session & dispute expectations enforced by [`BonsaiAuditReceipt::verify`].
-///
-/// Prevents a prover from substituting an unrelated statement, relaxing `target`, swapping
-/// the `DPWT` tile header `(sigma, eta, root)`, or opening an unchallenged `(row_t, col_j)`
-/// or foreign `PTJ1` row/output Merkle tree.
+/// Verifier-owned session & dispute expectations enforced by [`BonsaiAuditReceipt::verify`]. Every field is
+/// something the verifier knows without the receipt: the registered model root, the session's prompt /
+/// response / `MAC2` commitments, the digest of its own `Settled` token, the Solana dispute job, the `DPWT`
+/// chain randomness and target, the challenged coordinate and the pinned custodians. The receipt's
+/// [`BonsaiAuditStatement`], tile job root, and `PTJ1` row / output roots are derived and cross-checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditVerifyExpectation {
-    pub expected_statement: BonsaiAuditStatement,
-    pub expected_tile_header: Header,
+    pub model_ptq1_root: Digest,
+    pub prompt_commitment: Digest,
+    pub response_commitment: Digest,
+    pub mac2_root: Digest,
+    /// [`settled_statement_digest`] of the verifier's own verify-before-decrypt `Settled` token.
+    pub settled_digest: Digest,
+    /// Solana dispute job the receipt must be bound to.
+    pub claimant: [u8; 32],
+    pub source_job: [u8; 32],
+    /// `DPWT` chain randomness `(sigma, eta)`; the job root is derived via the settlement context.
+    pub expected_tile_sigma: Digest,
+    pub expected_tile_eta: u64,
     pub expected_pow_target: u64,
-    pub expected_row_tree_root: Digest,
-    pub expected_output_tree_root: Digest,
     pub expected_row_t: u32,
     pub expected_col_j: u32,
     /// Pinned Ed448 keys of the `N` custodians, in custodian order.
@@ -796,10 +886,15 @@ pub struct AuditVerifyExpectation {
 
 /// Self-contained, directly verified Bonsai-27B audit receipt bridging `hfhss` inference sessions
 /// to `dreggference` Solana SBF verifiers (`DPWT`, `17 + 427 N B` attested `ErasureReceipt`, `PTJ1` /
-/// `PTC1` single-column `PTQ1_0` dispute witness, and `Settled` / `MAC2` commitments).
+/// `PTC1` single-column `PTQ1_0` dispute witness), bound together by the carried [`SettledStatement`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BonsaiAuditReceipt {
     pub statement: BonsaiAuditStatement,
+    /// Solana dispute job this receipt is bound to (absorbed by the settlement context and the `PTJ1` digest).
+    pub claimant: [u8; 32],
+    pub source_job: [u8; 32],
+    /// Public statement of the `Q5Lift` settlement of the audited matmul (from the session's `Settled` token).
+    pub settled: SettledStatement,
     /// Exact `dreggference-wire::pouw::TileDisputeBundle` (`DPWT`) bytes.
     pub tile_dispute_bundle_bytes: Vec<u8>,
     /// Exact `17 + 224 N B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt`.
@@ -811,7 +906,10 @@ pub struct BonsaiAuditReceipt {
 }
 
 impl BonsaiAuditReceipt {
-    /// Assemble a complete [`BonsaiAuditReceipt`] from real session artifacts.
+    /// Assemble a complete [`BonsaiAuditReceipt`] from real session artifacts. `settled` is the session's
+    /// `Q5Lift` token: its `Y5` becomes the `PTJ1` output tree, its `m` the dispute row count, and it must have
+    /// been settled under [`bonsai_audit_settle_context`]`(header.root, claimant, source_job, prompt)` over
+    /// exactly `bc_rows` (checked here, fail-closed).
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         tree: &Ptq1WeightTree,
@@ -821,18 +919,19 @@ impl BonsaiAuditReceipt {
         digest_mode: DigestMode,
         target: u64,
         winning_tile: &WinningTileProof,
-        settled_statement: &SettledStatement,
+        settled: &Settled<Vec<i64>>,
+        claimant: [u8; 32],
+        source_job: [u8; 32],
         prompt_commitment: Digest,
         response_commitment: Digest,
         mac2_root: Digest,
         erasure_receipt: &ErasureReceipt,
         erasure_scope: &ErasureScope,
         bc_rows: &[i64],
-        y5_mod_q5: &[u64],
-        dispute_m: usize,
         dispute_col_j: usize,
         dispute_row_t: u32,
     ) -> Result<Self, AuditReceiptError> {
+        let st = *settled.statement();
         let opening = tree.open(winning_tile);
         let tile_dispute_bundle_bytes =
             encode_tile_dispute_bundle_ptq1(header, dims, num_primes, digest_mode, target, winning_tile, &opening)?;
@@ -840,22 +939,32 @@ impl BonsaiAuditReceipt {
         let erasure_attested_bytes = erasure_receipt.to_bytes();
         debug_assert_eq!(erasure_core_bytes.len(), erasure_receipt_core_bytes(erasure_receipt.custodians()));
         debug_assert_eq!(erasure_attested_bytes.len(), erasure_receipt_bytes(erasure_receipt.custodians()));
+        let y5_mod_q5: Vec<u64> = settled.value().iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
         let single_column_proof =
-            SingleColumnPtq1Proof::open(tree, bc_rows, y5_mod_q5, dispute_m, dispute_col_j, dispute_row_t)?;
+            SingleColumnPtq1Proof::open(tree, bc_rows, &y5_mod_q5, st.m, dispute_col_j, dispute_row_t)?;
+        check_settled_binding(&st, &header.root, &claimant, &source_job, &prompt_commitment, &single_column_proof)?;
 
         let statement = BonsaiAuditStatement {
             model_ptq1_root: tree.record.root,
             prompt_commitment,
             response_commitment,
             winning_tile_digest: winning_tile_bundle_digest(&tile_dispute_bundle_bytes),
-            settled_digest: settled_statement_digest(settled_statement),
+            settled_digest: settled_statement_digest(&st),
             mac2_root,
             erasure_receipt_digest: erasure_receipt_digest(erasure_receipt, erasure_scope),
-            col_dispute_job_digest: single_column_proof.job_statement_digest(),
+            col_dispute_job_digest: single_column_proof.job_statement_digest(
+                &claimant,
+                &source_job,
+                &prompt_commitment,
+                &response_commitment,
+            ),
         };
 
         Ok(Self {
             statement,
+            claimant,
+            source_job,
+            settled: st,
             tile_dispute_bundle_bytes,
             erasure_core_bytes,
             erasure_attested_bytes,
@@ -863,63 +972,75 @@ impl BonsaiAuditReceipt {
         })
     }
 
-    /// Fail-closed direct verification of every layer in the audit receipt against a verifier-owned
-    /// [`AuditVerifyExpectation`]:
-    /// 1. All eight statement fields and `transcript_digest()` match `exp.expected_statement`.
-    /// 2. `DPWT` tile dispute bundle decodes, hashes to `winning_tile_digest`, matches the verifier's
-    ///    `expected_tile_header`, `expected_pow_target`, and `(k, n)` dimensions, and passes full
-    ///    `verify_winning_tile_ptq1` (Merkle + `GL_128` noise + `block_admissible` ranks).
-    /// 3. Attested `ErasureReceipt` (`17 + 427 N B`) matches its `17 + 224 N B` core, hashes to
+    /// Fail-closed verification against a verifier-owned [`AuditVerifyExpectation`]; every statement field is
+    /// recomputed from the artifacts and the verifier's own values, never accepted as shipped:
+    /// 1. `(claimant, source_job)`, model root and the prompt / response / `MAC2` commitments equal the
+    ///    verifier's.
+    /// 2. The carried settlement hashes to `exp.settled_digest` (and the statement's `settled_digest`).
+    /// 3. `DPWT` bytes hash to `winning_tile_digest`, decode, carry the verifier's `(sigma, eta)` and target, a
+    ///    job root from which the settlement context derives, `(k, n)` equal to the opening's, and pass full
+    ///    `verify_winning_tile_ptq1` against the model root.
+    /// 4. The attested `ErasureReceipt` matches its core, hashes (under the verifier's scope) to
     ///    `erasure_receipt_digest`, and passes `prev_commits` + N-of-N strict Ed448 verification.
-    /// 4. `SingleColumnPtq1Proof` matches the verifier's `expected_row_tree_root`,
-    ///    `expected_output_tree_root`, and challenged `(expected_row_t, expected_col_j)`, authenticates
-    ///    all `PTQ1_0` tiles with exact model-tree path depth (`1,160 B` column cache at `K = 5120`),
-    ///    and verifies exact `dot(bc_row, col_j) mod Q5`.
+    /// 5. The `PTJ1` opening is at the challenged coordinate, its job digest (absorbing the dispute job and
+    ///    session commitments) equals `col_dispute_job_digest`, its row / output roots are the settlement's
+    ///    output commitment, its tiles authenticate under the model root, and `dot(bc_row, col_j) mod Q5` holds.
     pub fn verify(
         &self,
         exp: &AuditVerifyExpectation,
         dispute_bc_row: &[i64],
     ) -> Result<(), AuditReceiptError> {
-        let expected_model_root = &exp.expected_statement.model_ptq1_root;
-        if self.statement.model_ptq1_root != *expected_model_root {
+        let scp = &self.single_column_proof;
+        // 1. Job and session commitments.
+        if self.claimant != exp.claimant || self.source_job != exp.source_job {
+            return Err(AuditReceiptError::JobBindingMismatch);
+        }
+        let model_root = &exp.model_ptq1_root;
+        if self.statement.model_ptq1_root != *model_root || scp.model_ptq1_root != *model_root {
             return Err(AuditReceiptError::ModelRootMismatch);
         }
-        if self.statement.settled_digest != exp.expected_statement.settled_digest {
-            return Err(AuditReceiptError::SettledDigestMismatch);
-        }
-        if self.statement != exp.expected_statement
-            || self.statement.transcript_digest() != exp.expected_statement.transcript_digest()
+        if self.statement.prompt_commitment != exp.prompt_commitment
+            || self.statement.response_commitment != exp.response_commitment
+            || self.statement.mac2_root != exp.mac2_root
         {
             return Err(AuditReceiptError::StatementMismatch);
         }
-        if self.single_column_proof.job_statement_digest() != exp.expected_statement.col_dispute_job_digest {
-            return Err(AuditReceiptError::ColDisputeJobDigestMismatch);
+
+        // 2. The carried settlement is the verifier's.
+        let settled_digest = settled_statement_digest(&self.settled);
+        if settled_digest != exp.settled_digest || self.statement.settled_digest != settled_digest {
+            return Err(AuditReceiptError::SettledDigestMismatch);
         }
 
-        // 1. Verify DPWT WinningTileProof + Ptq1WeightOpening against verifier header & PoW target.
-        if winning_tile_bundle_digest(&self.tile_dispute_bundle_bytes)
-            != exp.expected_statement.winning_tile_digest
-        {
+        // 3. DPWT WinningTileProof + Ptq1WeightOpening; job root bound through the settlement context.
+        let winning_tile_digest = winning_tile_bundle_digest(&self.tile_dispute_bundle_bytes);
+        if winning_tile_digest != self.statement.winning_tile_digest {
             return Err(AuditReceiptError::WinningTileDigestMismatch);
         }
         let bundle = decode_tile_dispute_bundle_ptq1(&self.tile_dispute_bundle_bytes)
             .ok_or(AuditReceiptError::MalformedWire("invalid DPWT bundle"))?;
-        if bundle.header != exp.expected_tile_header {
+        if bundle.header.sigma != exp.expected_tile_sigma || bundle.header.eta != exp.expected_tile_eta {
             return Err(AuditReceiptError::TileHeaderMismatch);
         }
         if bundle.target != exp.expected_pow_target {
             return Err(AuditReceiptError::PowTargetMismatch);
         }
-        if bundle.dims.k != self.single_column_proof.k as usize
-            || bundle.dims.n != self.single_column_proof.n as usize
-        {
+        if bundle.dims.k != scp.k as usize || bundle.dims.n != scp.n as usize {
             return Err(AuditReceiptError::DisputeCoordinateMismatch);
         }
+        check_settled_binding(
+            &self.settled,
+            &bundle.header.root,
+            &self.claimant,
+            &self.source_job,
+            &exp.prompt_commitment,
+            scp,
+        )?;
         let primes: Vec<Prime> = PRIMES18[..bundle.num_primes as usize].iter().map(|&p| Prime::new(p)).collect();
         let reg = RegisteredPtq1Weight {
             k: bundle.dims.k,
             n: bundle.dims.n,
-            root: *expected_model_root,
+            root: *model_root,
         };
         if !verify_winning_tile_ptq1(
             &bundle.header,
@@ -934,29 +1055,71 @@ impl BonsaiAuditReceipt {
             return Err(AuditReceiptError::WinningTileRejected);
         }
 
-        // 2. Verify attested ErasureReceipt + algebraic core parity.
+        // 4. Attested ErasureReceipt + algebraic core parity.
         let rc = ErasureReceipt::try_from_bytes(&self.erasure_attested_bytes)
             .map_err(|_| AuditReceiptError::MalformedWire("invalid attested ErasureReceipt"))?;
         if self.erasure_core_bytes != rc.to_core_bytes() {
             return Err(AuditReceiptError::MalformedWire("erasure core mismatch"));
         }
-        if erasure_receipt_digest(&rc, &exp.erasure_scope) != exp.expected_statement.erasure_receipt_digest {
+        let erasure_digest = erasure_receipt_digest(&rc, &exp.erasure_scope);
+        if erasure_digest != self.statement.erasure_receipt_digest {
             return Err(AuditReceiptError::ErasureDigestMismatch);
         }
         rc.verify(&exp.erasure_scope, &exp.expected_custodians, &exp.expected_prev_commits)
             .map_err(AuditReceiptError::ErasureRejected)?;
 
-        // 3. Verify PTJ1 / PTC1 single-column PTQ1_0 opening against verifier roots & challenged coord.
-        if self.single_column_proof.row_tree_root != exp.expected_row_tree_root
-            || self.single_column_proof.output_tree_root != exp.expected_output_tree_root
-            || self.single_column_proof.row_t != exp.expected_row_t
-            || self.single_column_proof.col_j != exp.expected_col_j
-        {
+        // 5. PTJ1 / PTC1 single-column opening: coordinate, job digest, then tiles + paths + exact dot.
+        if scp.row_t != exp.expected_row_t || scp.col_j != exp.expected_col_j {
             return Err(AuditReceiptError::DisputeCoordinateMismatch);
         }
-        self.single_column_proof.verify(expected_model_root, dispute_bc_row)?;
+        let job_digest = scp.job_statement_digest(
+            &self.claimant,
+            &self.source_job,
+            &exp.prompt_commitment,
+            &exp.response_commitment,
+        );
+        if job_digest != self.statement.col_dispute_job_digest {
+            return Err(AuditReceiptError::ColDisputeJobDigestMismatch);
+        }
+        scp.verify(model_root, dispute_bc_row)?;
 
+        // Every field is now pinned by a recomputation; the shipped statement must be exactly that one.
+        let recomputed = BonsaiAuditStatement {
+            model_ptq1_root: *model_root,
+            prompt_commitment: exp.prompt_commitment,
+            response_commitment: exp.response_commitment,
+            winning_tile_digest,
+            settled_digest,
+            mac2_root: exp.mac2_root,
+            erasure_receipt_digest: erasure_digest,
+            col_dispute_job_digest: job_digest,
+        };
+        if self.statement != recomputed || self.statement.transcript_digest() != recomputed.transcript_digest() {
+            return Err(AuditReceiptError::StatementMismatch);
+        }
         Ok(())
+    }
+
+    /// `PTJ1` ix-0 instruction for this receipt's bound `(claimant, source_job)`: the `137 B` legacy form at
+    /// `K = 5120`, the `141 B` wide form otherwise.
+    pub fn col_dispute_job_ix0_instruction(&self) -> Result<Vec<u8>, AuditReceiptError> {
+        let scp = &self.single_column_proof;
+        if scp.k as usize == COL_DISPUTE_SBF_K {
+            Ok(scp.to_col_dispute_job_ix0_instruction(&self.claimant, &self.source_job)?.to_vec())
+        } else {
+            Ok(scp.to_col_dispute_job_ix0_instruction_ext(&self.claimant, &self.source_job)?.to_vec())
+        }
+    }
+
+    /// `PTJ1` job account bytes for this receipt's bound `(claimant, source_job)` (`198 B` at `K = 5120`,
+    /// `202 B` otherwise); `actual_dot` as in [`SingleColumnPtq1Proof::to_col_dispute_job_account_bytes`].
+    pub fn col_dispute_job_account_bytes(&self, actual_dot: Option<u64>) -> Result<Vec<u8>, AuditReceiptError> {
+        let scp = &self.single_column_proof;
+        if scp.k as usize == COL_DISPUTE_SBF_K {
+            Ok(scp.to_col_dispute_job_account_bytes(&self.claimant, &self.source_job, actual_dot)?.to_vec())
+        } else {
+            Ok(scp.to_col_dispute_job_account_bytes_ext(&self.claimant, &self.source_job, actual_dot)?.to_vec())
+        }
     }
 }
 
@@ -984,28 +1147,46 @@ mod tests {
         bc_row: Vec<i64>,
     }
 
+    /// Per-session knobs: two variants are two different Solana jobs over the same registered model and the
+    /// same `DPWT` chain randomness, differing in activations, dispute job and custodian mesh.
+    struct SessionVariant {
+        bc_seed: u64,
+        claimant: [u8; 32],
+        source_job: [u8; 32],
+    }
+
+    const VARIANT_A: SessionVariant =
+        SessionVariant { bc_seed: 0x51a7_9b3c_d00d_42f1, claimant: [0xA5; 32], source_job: [0x6B; 32] };
+    const VARIANT_B: SessionVariant =
+        SessionVariant { bc_seed: 0x0b0b_7e57_c0de_9a11, claimant: [0x5A; 32], source_job: [0xB6; 32] };
+
     fn build_real_k5120_session() -> TestSession {
+        build_k5120_session(&VARIANT_A)
+    }
+
+    fn build_k5120_session(v: &SessionVariant) -> TestSession {
         // Real Bonsai-27B inner dimension K = 5120 (40 PTQ1_0 groups -> 1,160 B = 1.13 KiB single column!),
         // N = 256 (2 tile cols), M = 16 (batch-aware TM=16 decode tile), 5 Q5 planes.
         let (m, k, n, r) = (16usize, 5120usize, 256usize, TILE);
         let dims = Dims { m, k, n, r };
         let primes = primes5();
 
-        let mut st = 0x51a7_9b3c_d00d_42f1u64;
-        let mut next = || {
-            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            st
+        let mut wst = 0x51a7_9b3c_d00d_42f1u64;
+        let mut next_w = || {
+            wst = wst.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            wst
         };
 
-        // Structurally admissible dense ternary PTQ1_0 weights with non-trivial group scales.
+        // Structurally admissible dense ternary PTQ1_0 weights with non-trivial group scales (same model for
+        // every variant: a fixed seed).
         let groups = k / TILE;
         let mut codes_nk = vec![0i8; n * k];
         let mut scales = vec![0f32; n * groups];
         for col in 0..n {
             for bl in 0..groups {
-                scales[col * groups + bl] = 0.7 + ((next() >> 33) % 60) as f32 * 0.01;
+                scales[col * groups + bl] = 0.7 + ((next_w() >> 33) % 60) as f32 * 0.01;
                 for e in 0..TILE {
-                    codes_nk[col * k + bl * TILE + e] = ((next() >> 33) % 3) as i8 - 1;
+                    codes_nk[col * k + bl * TILE + e] = ((next_w() >> 33) % 3) as i8 - 1;
                 }
             }
         }
@@ -1014,6 +1195,11 @@ mod tests {
         let ptree = Ptq1WeightTree::commit(&ptq);
 
         // Centered Q5 ciphertext B_c (T = 4 rows inside M = 16 tile) and its 5 residue planes.
+        let mut st = v.bc_seed;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st
+        };
         let t_tok = 4usize;
         let bc: Vec<i64> = (0..t_tok * k)
             .map(|_| {
@@ -1058,7 +1244,7 @@ mod tests {
             sv as usize,
         );
 
-        // Exact Q5 product Y5 and quotient lift Z_wrap, settled via verify-before-decrypt settle_q5_lift.
+        // Exact Q5 product Y5 and quotient lift Z_wrap.
         let mut y_planes: Vec<Vec<u32>> = Vec::with_capacity(5);
         for (t, f) in primes.iter().enumerate() {
             let mut y_t = vec![0u32; t_tok * n];
@@ -1082,9 +1268,13 @@ mod tests {
             .collect();
         let y5_mod_q5: Vec<u64> = y5.iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
         let z_wrap = lift_quotient(&bc, t_tok, &iw, &y5);
-        let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &header.root)
-            .expect("honest Q5 lift settles");
-        let settled_statement = *settled.statement();
+
+        // Verify-before-decrypt settlement under the audit context (tile job root + dispute job + prompt).
+        let prompt_commitment = [0x12u8; 32];
+        let response_commitment = [0x34u8; 32];
+        let mac2_root = [0x56u8; 32];
+        let settle_ctx = bonsai_audit_settle_context(&header.root, &v.claimant, &v.source_job, &prompt_commitment);
+        let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &settle_ctx).expect("honest Q5 lift settles");
 
         // Live 3-custodian UnixStream mesh producing a real prev_commits-chained Ed448 ErasureReceipt.
         let mut rng = OsEntropy::open().unwrap();
@@ -1122,9 +1312,6 @@ mod tests {
         let dispute_row_t = 1u32;
         let dispute_col_j = 137usize;
         let bc_row = bc[dispute_row_t as usize * k..(dispute_row_t as usize + 1) * k].to_vec();
-        let prompt_commitment = [0x12u8; 32];
-        let response_commitment = [0x34u8; 32];
-        let mac2_root = [0x56u8; 32];
 
         let receipt = BonsaiAuditReceipt::build(
             &ptree,
@@ -1134,15 +1321,15 @@ mod tests {
             DigestMode::TurboShake256,
             u64::MAX,
             &winning_tile,
-            &settled_statement,
+            &settled,
+            v.claimant,
+            v.source_job,
             prompt_commitment,
             response_commitment,
             mac2_root,
             &erasure_receipt,
             &erasure_scope,
             &bc,
-            &y5_mod_q5,
-            t_tok,
             dispute_col_j,
             dispute_row_t,
         )
@@ -1151,12 +1338,20 @@ mod tests {
         let y5_cell = y5_mod_q5[dispute_row_t as usize * n + dispute_col_j];
         assert_eq!(receipt.single_column_proof.claimed_dot_mod_q5, y5_cell);
 
+        // The verifier's expectation is built only from values it holds independently of the receipt: the
+        // registered model root, the session commitments, its own Settled token, the dispute job, the chain
+        // randomness, the challenge, and the custodian mesh. Nothing is copied out of `receipt`.
         let expectation = AuditVerifyExpectation {
-            expected_statement: receipt.statement.clone(),
-            expected_tile_header: header,
+            model_ptq1_root: ptree.record.root,
+            prompt_commitment,
+            response_commitment,
+            mac2_root,
+            settled_digest: settled_statement_digest(settled.statement()),
+            claimant: v.claimant,
+            source_job: v.source_job,
+            expected_tile_sigma: [0x3Cu8; 32],
+            expected_tile_eta: 7,
             expected_pow_target: u64::MAX,
-            expected_row_tree_root: receipt.single_column_proof.row_tree_root,
-            expected_output_tree_root: receipt.single_column_proof.output_tree_root,
             expected_row_t: dispute_row_t,
             expected_col_j: dispute_col_j as u32,
             expected_custodians: custodians.to_vec(),
@@ -1327,7 +1522,10 @@ mod tests {
         // Cross-format verification against exact dreggference-col-dispute PTJ1 (198 B) / PTC1 (1,205 B) machine!
         let claimant = [0xA5u8; 32];
         let source_job = [0x6Bu8; 32];
+        assert_eq!((s.receipt.claimant, s.receipt.source_job), (claimant, source_job));
         let ix0 = scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap();
+        // The receipt-level export uses the bound job, byte-identical to the explicit form.
+        assert_eq!(s.receipt.col_dispute_job_ix0_instruction().unwrap(), ix0.to_vec());
         let ix1 = scp.to_col_dispute_claim_ix1_instruction().unwrap();
         let ix2 = scp.to_col_dispute_cache_ix2_instruction().unwrap();
         let tiles = scp.all_tile_witness_bytes().unwrap();
@@ -1503,88 +1701,208 @@ mod tests {
     #[test]
     fn rejects_corrupted_settled_digest_and_mismatched_verifier_expectation() {
         let s = build_real_k5120_session();
+        assert_eq!(s.receipt.verify(&s.expectation, &s.bc_row), Ok(()));
 
-        // 1. Corrupted settled_digest fails closed.
+        // 1. A verifier whose own Settled token differs fails closed.
         let mut wrong_settled = s.expectation.clone();
-        wrong_settled.expected_statement.settled_digest[0] ^= 1;
-        assert_eq!(
-            s.receipt.verify(&wrong_settled, &s.bc_row),
-            Err(AuditReceiptError::SettledDigestMismatch)
-        );
+        wrong_settled.settled_digest[0] ^= 1;
+        assert_eq!(s.receipt.verify(&wrong_settled, &s.bc_row), Err(AuditReceiptError::SettledDigestMismatch));
 
         // 2. Relaxed PoW target mismatch against verifier expectation fails closed.
         let mut strict_target = s.expectation.clone();
         strict_target.expected_pow_target = 1;
-        assert_eq!(
-            s.receipt.verify(&strict_target, &s.bc_row),
-            Err(AuditReceiptError::PowTargetMismatch)
-        );
+        assert_eq!(s.receipt.verify(&strict_target, &s.bc_row), Err(AuditReceiptError::PowTargetMismatch));
 
-        // 3. Swapped tile header sigma fails closed.
-        let mut wrong_header = s.expectation.clone();
-        wrong_header.expected_tile_header.sigma[0] ^= 0xFF;
-        assert_eq!(
-            s.receipt.verify(&wrong_header, &s.bc_row),
-            Err(AuditReceiptError::TileHeaderMismatch)
-        );
+        // 3. Other chain randomness (sigma / eta) fails closed.
+        let mut wrong_sigma = s.expectation.clone();
+        wrong_sigma.expected_tile_sigma[0] ^= 0xFF;
+        assert_eq!(s.receipt.verify(&wrong_sigma, &s.bc_row), Err(AuditReceiptError::TileHeaderMismatch));
+        let mut wrong_eta = s.expectation.clone();
+        wrong_eta.expected_tile_eta += 1;
+        assert_eq!(s.receipt.verify(&wrong_eta, &s.bc_row), Err(AuditReceiptError::TileHeaderMismatch));
 
         // 4. Unchallenged dispute coordinate `(row_t, col_j)` fails closed.
         let mut wrong_coord = s.expectation.clone();
         wrong_coord.expected_col_j = (wrong_coord.expected_col_j + 1) % s.receipt.single_column_proof.n;
-        assert_eq!(
-            s.receipt.verify(&wrong_coord, &s.bc_row),
-            Err(AuditReceiptError::DisputeCoordinateMismatch)
+        assert_eq!(s.receipt.verify(&wrong_coord, &s.bc_row), Err(AuditReceiptError::DisputeCoordinateMismatch));
+
+        // 5. Other session commitments (response / MAC2) fail closed.
+        let mut wrong_resp = s.expectation.clone();
+        wrong_resp.response_commitment[3] ^= 1;
+        assert_eq!(s.receipt.verify(&wrong_resp, &s.bc_row), Err(AuditReceiptError::StatementMismatch));
+        let mut wrong_mac = s.expectation.clone();
+        wrong_mac.mac2_root[3] ^= 1;
+        assert_eq!(s.receipt.verify(&wrong_mac, &s.bc_row), Err(AuditReceiptError::StatementMismatch));
+
+        // 6. A receipt whose shipped response commitment is re-pointed (verifier following it) is caught by
+        //    the PTJ1 job digest, which absorbed the original response commitment.
+        let mut resp_rcpt = s.receipt.clone();
+        resp_rcpt.statement.response_commitment[3] ^= 1;
+        assert_eq!(resp_rcpt.verify(&wrong_resp, &s.bc_row), Err(AuditReceiptError::ColDisputeJobDigestMismatch));
+    }
+
+    /// Each of the four sub-artifacts lifted from another job's receipt is rejected, even when the attacker also
+    /// rewrites the matching statement digest so only the cross-artifact bindings can catch it; and a receipt
+    /// cannot be re-pointed at another `(claimant, source_job)`.
+    #[test]
+    fn rejects_cross_job_artifact_swaps_and_job_rebinding() {
+        let a = build_k5120_session(&VARIANT_A);
+        let b = build_k5120_session(&VARIANT_B);
+        assert_eq!(a.receipt.verify(&a.expectation, &a.bc_row), Ok(()));
+        assert_eq!(b.receipt.verify(&b.expectation, &b.bc_row), Ok(()));
+        assert_eq!(a.expectation.model_ptq1_root, b.expectation.model_ptq1_root, "same registered model");
+
+        // Tile: B's DPWT (same model, same sigma/eta, other job root) with the statement digest patched.
+        let mut tile = a.receipt.clone();
+        tile.tile_dispute_bundle_bytes = b.receipt.tile_dispute_bundle_bytes.clone();
+        tile.statement.winning_tile_digest = b.receipt.statement.winning_tile_digest;
+        assert_eq!(tile.verify(&a.expectation, &a.bc_row), Err(AuditReceiptError::SettledContextMismatch));
+
+        // Erasure receipt: B's attested receipt (other custodian mesh) with the statement digest patched.
+        let mut erasure = a.receipt.clone();
+        erasure.erasure_attested_bytes = b.receipt.erasure_attested_bytes.clone();
+        erasure.erasure_core_bytes = b.receipt.erasure_core_bytes.clone();
+        erasure.statement.erasure_receipt_digest = b.receipt.statement.erasure_receipt_digest;
+        assert!(matches!(
+            erasure.verify(&a.expectation, &a.bc_row),
+            Err(AuditReceiptError::ErasureRejected(_))
+        ));
+
+        // Column opening: B's PTJ1 opening (other rows/output) with the job digest recomputed for A's job.
+        let mut column = a.receipt.clone();
+        column.single_column_proof = b.receipt.single_column_proof.clone();
+        column.statement.col_dispute_job_digest = column.single_column_proof.job_statement_digest(
+            &a.expectation.claimant,
+            &a.expectation.source_job,
+            &a.expectation.prompt_commitment,
+            &a.expectation.response_commitment,
         );
+        assert_eq!(column.verify(&a.expectation, &b.bc_row), Err(AuditReceiptError::SettledOutputMismatch));
+
+        // Settled: B's settlement with the statement digest patched is not the verifier's token.
+        let mut settled = a.receipt.clone();
+        settled.settled = b.receipt.settled;
+        settled.statement.settled_digest = b.receipt.statement.settled_digest;
+        assert_eq!(settled.verify(&a.expectation, &a.bc_row), Err(AuditReceiptError::SettledDigestMismatch));
+        // ... and even a verifier misled into pinning B's token rejects it: B's settlement context names B's
+        // tile job root and B's dispute job, not A's tile.
+        let mut misled = a.expectation.clone();
+        misled.settled_digest = b.expectation.settled_digest;
+        assert_eq!(settled.verify(&misled, &a.bc_row), Err(AuditReceiptError::SettledContextMismatch));
+
+        // Changing the claimant / source job on the receipt alone: not the verifier's job.
+        let mut claimant = a.receipt.clone();
+        claimant.claimant[0] ^= 1;
+        assert_eq!(claimant.verify(&a.expectation, &a.bc_row), Err(AuditReceiptError::JobBindingMismatch));
+        let mut source = a.receipt.clone();
+        source.source_job[31] ^= 1;
+        assert_eq!(source.verify(&a.expectation, &a.bc_row), Err(AuditReceiptError::JobBindingMismatch));
+
+        // Porting A's artifacts to job X (verifier of X, receipt re-pointed, PTJ1 digest recomputed for X):
+        // A's settlement context names A's job, so the port fails.
+        for (dc, ds) in [(1u8, 0u8), (0, 1)] {
+            let mut port = a.receipt.clone();
+            port.claimant[0] ^= dc;
+            port.source_job[0] ^= ds;
+            port.statement.col_dispute_job_digest = port.single_column_proof.job_statement_digest(
+                &port.claimant,
+                &port.source_job,
+                &a.expectation.prompt_commitment,
+                &a.expectation.response_commitment,
+            );
+            let mut exp_x = a.expectation.clone();
+            exp_x.claimant = port.claimant;
+            exp_x.source_job = port.source_job;
+            assert_eq!(port.verify(&exp_x, &a.bc_row), Err(AuditReceiptError::SettledContextMismatch));
+            // Without recomputing, the PTJ1 job digest (which absorbed A's job) also refuses the port.
+            assert_ne!(
+                a.receipt.single_column_proof.job_statement_digest(
+                    &port.claimant,
+                    &port.source_job,
+                    &a.expectation.prompt_commitment,
+                    &a.expectation.response_commitment,
+                ),
+                a.receipt.statement.col_dispute_job_digest
+            );
+        }
+    }
+
+    /// `PTC1` `loaded` is the on-chain `u8` group counter: `K = 32,768` (256 groups) is refused by the shape
+    /// gate instead of wrapping to `0`, while `K = 32,640` (255 groups) and `K = 128` (1 group) encode exactly.
+    #[test]
+    fn ptc1_group_count_is_checked_not_wrapped() {
+        let (k, n, m) = (128usize, 128usize, 1usize);
+        let w_int: Vec<i8> = (0..k * n).map(|i| ((i * 7 + 1) % 3) as i8 - 1).collect();
+        let ptq = Ptq1Weight::from_int_weight(&w_int, k, n).unwrap();
+        let ptree = Ptq1WeightTree::commit(&ptq);
+        let bc: Vec<i64> = (0..m * k).map(|i| (i as i64 % 17) - 8).collect();
+        let y5: Vec<u64> = (0..m * n)
+            .map(|col| {
+                let s: i128 = (0..k).map(|kk| bc[kk] as i128 * w_int[kk * n + col] as i128).sum();
+                s.rem_euclid(Q5 as i128) as u64
+            })
+            .collect();
+        let scp = SingleColumnPtq1Proof::open(&ptree, &bc, &y5, m, 5, 0).unwrap();
+        let one = scp.to_col_dispute_cache_bytes_ext().unwrap();
+        assert_eq!(one[COL_DISPUTE_CACHE_HEADER - 1], 1);
+
+        let widen = |groups: usize| {
+            let mut w = scp.clone();
+            w.k = (groups * TILE) as u32;
+            w.column_bytes = scp.column_bytes.repeat(groups);
+            w.tile_openings = vec![scp.tile_openings[0].clone(); groups];
+            w
+        };
+        let max = widen(255).to_col_dispute_cache_bytes_ext().expect("K = 32,640 is the widest PTC1");
+        assert_eq!(max[COL_DISPUTE_CACHE_HEADER - 1], 255);
+        assert_eq!(max.len(), col_dispute_cache_size_ext(255 * TILE));
+        assert_eq!(
+            widen(256).to_col_dispute_cache_bytes_ext(),
+            Err(AuditReceiptError::UnsupportedSbfDimensions { k: 32_768, n: n as u32, m: m as u32 })
+        );
+        assert!(!valid_col_dispute_dims(32_768, n));
     }
 
     #[test]
     fn rejects_forged_column_dot_and_forged_ptj1_paths() {
         let s = build_real_k5120_session();
+        let job_digest = |scp: &SingleColumnPtq1Proof| {
+            scp.job_statement_digest(
+                &s.expectation.claimant,
+                &s.expectation.source_job,
+                &s.expectation.prompt_commitment,
+                &s.expectation.response_commitment,
+            )
+        };
 
         // 1. Mutating claimed_dot without updating output_tree_root rejects on output Merkle proof.
         let mut forged = s.receipt.clone();
-        forged.single_column_proof.claimed_dot_mod_q5 =
-            (forged.single_column_proof.claimed_dot_mod_q5 + 1) % Q5;
-        forged.statement.col_dispute_job_digest = forged.single_column_proof.job_statement_digest();
-        let mut exp_forged = s.expectation.clone();
-        exp_forged.expected_statement = forged.statement.clone();
-        assert_eq!(
-            forged.verify(&exp_forged, &s.bc_row),
-            Err(AuditReceiptError::OutputTreeProofMismatch)
-        );
+        forged.single_column_proof.claimed_dot_mod_q5 = (forged.single_column_proof.claimed_dot_mod_q5 + 1) % Q5;
+        forged.statement.col_dispute_job_digest = job_digest(&forged.single_column_proof);
+        assert_eq!(forged.verify(&s.expectation, &s.bc_row), Err(AuditReceiptError::OutputTreeProofMismatch));
 
-        // 2. Re-committing a forged output value into output_tree_root still rejects on exact Q5 dot check!
+        // 2. Re-committing a forged output value into output_tree_root no longer matches the settled output
+        //    commitment; the stand-alone PTJ1 opening still fails the exact Q5 dot check.
         let mut forged_y5 = s.y5_mod_q5.clone();
         let scp = &s.receipt.single_column_proof;
         let idx = (scp.row_t as usize) * (scp.n as usize) + (scp.col_j as usize);
         forged_y5[idx] = (forged_y5[idx] + 1) % Q5;
-        let forged_scp = SingleColumnPtq1Proof::open(
-            &s.ptree,
-            &s.bc_rows,
-            &forged_y5,
-            s.t_tok,
-            scp.col_j as usize,
-            scp.row_t,
-        )
-        .unwrap();
-        let mut forged_rcpt = s.receipt.clone();
-        forged_rcpt.statement.col_dispute_job_digest = forged_scp.job_statement_digest();
-        let mut exp_forged2 = s.expectation.clone();
-        exp_forged2.expected_statement = forged_rcpt.statement.clone();
-        exp_forged2.expected_output_tree_root = forged_scp.output_tree_root;
-        forged_rcpt.single_column_proof = forged_scp;
+        let forged_scp =
+            SingleColumnPtq1Proof::open(&s.ptree, &s.bc_rows, &forged_y5, s.t_tok, scp.col_j as usize, scp.row_t)
+                .unwrap();
         assert!(matches!(
-            forged_rcpt.verify(&exp_forged2, &s.bc_row),
+            forged_scp.verify(&s.expectation.model_ptq1_root, &s.bc_row),
             Err(AuditReceiptError::ForgedColumnDot { .. })
         ));
+        let mut forged_rcpt = s.receipt.clone();
+        forged_rcpt.statement.col_dispute_job_digest = job_digest(&forged_scp);
+        forged_rcpt.single_column_proof = forged_scp;
+        assert_eq!(forged_rcpt.verify(&s.expectation, &s.bc_row), Err(AuditReceiptError::SettledOutputMismatch));
 
         // 3. Flipping a row Merkle path byte rejects on row tree verification.
         let mut bad_row_path = s.receipt.clone();
         bad_row_path.single_column_proof.row_merkle_path[0][0] ^= 1;
-        assert_eq!(
-            bad_row_path.verify(&s.expectation, &s.bc_row),
-            Err(AuditReceiptError::RowTreeProofMismatch)
-        );
+        assert_eq!(bad_row_path.verify(&s.expectation, &s.bc_row), Err(AuditReceiptError::RowTreeProofMismatch));
 
         // 4. Truncating model PTQ1 tile Merkle path rejects on exact path-depth check.
         let mut bad_tile_depth = s.receipt.clone();
@@ -1593,24 +1911,23 @@ mod tests {
             bad_tile_depth.verify(&s.expectation, &s.bc_row),
             Err(AuditReceiptError::ColumnTileAuthFailed(0))
         );
+
+        // 5. A different disputed row (honest bytes, other row) fails the row tree.
+        let other_row = s.bc_rows[2 * scp.k as usize..3 * scp.k as usize].to_vec();
+        assert_eq!(s.receipt.verify(&s.expectation, &other_row), Err(AuditReceiptError::RowTreeProofMismatch));
     }
 
     #[test]
     fn rejects_mismatched_model_root() {
         let s = build_real_k5120_session();
         let mut wrong_exp = s.expectation.clone();
-        wrong_exp.expected_statement.model_ptq1_root[31] ^= 0x80;
-        assert_eq!(
-            s.receipt.verify(&wrong_exp, &s.bc_row),
-            Err(AuditReceiptError::ModelRootMismatch)
-        );
-        // Even if attacker overwrites statement.model_ptq1_root to match a spoofed expectation,
-        // DPWT PTQ1_0 Merkle opening rejects!
+        wrong_exp.model_ptq1_root[31] ^= 0x80;
+        assert_eq!(s.receipt.verify(&wrong_exp, &s.bc_row), Err(AuditReceiptError::ModelRootMismatch));
+        // Even if attacker overwrites both model roots to match a spoofed expectation, the DPWT PTQ1_0 Merkle
+        // opening rejects.
         let mut spoofed = s.receipt.clone();
-        spoofed.statement.model_ptq1_root = wrong_exp.expected_statement.model_ptq1_root;
-        assert_eq!(
-            spoofed.verify(&wrong_exp, &s.bc_row),
-            Err(AuditReceiptError::WinningTileRejected)
-        );
+        spoofed.statement.model_ptq1_root = wrong_exp.model_ptq1_root;
+        spoofed.single_column_proof.model_ptq1_root = wrong_exp.model_ptq1_root;
+        assert_eq!(spoofed.verify(&wrong_exp, &s.bc_row), Err(AuditReceiptError::WinningTileRejected));
     }
 }
