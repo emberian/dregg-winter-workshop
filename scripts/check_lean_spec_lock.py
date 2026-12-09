@@ -18,7 +18,9 @@ State lives in scripts/lean_spec_locks.json:
   ``--tighten`` only lowers ``max`` (or drops an entry) when occurrences went away.
 * ``protected_constructions``: research constructions that must stay on disk (review 2026-12-08
   section 7). Each entry is a non-empty file and, for a Rust module, is declared with ``mod`` in its
-  crate root, so a file that is present but no longer compiled also fails.
+  crate root, so a file that is present but no longer compiled also fails. An entry may carry
+  ``module_declaration: "pending"`` only while a restored module awaits its crate-root wiring lane;
+  that explicit marker degrades the check to file existence/non-emptiness for that one file.
 * ``axiom_roots``: Lean packages and root modules for ``--axioms``. That mode needs built
   ``.olean`` files, so it is separate from ``--check``; it runs
   ``scripts/lean_axiom_gate/AxiomGate.lean`` and fails if any theorem under the root depends on an
@@ -249,6 +251,8 @@ def check_constructions(state: dict) -> list[str]:
             mod = p.stem
             decl = re.compile(rf"^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(mod)}\s*;", re.M)
             if not decl.search(root.read_text(encoding="utf-8")):
+                if entry.get("module_declaration") == "pending":
+                    continue
                 errors.append(f"construction: {relpath} is on disk but `mod {mod};` is gone from {rel(root)}")
     return errors
 

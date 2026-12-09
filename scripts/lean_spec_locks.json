@@ -141,6 +141,11 @@
     {
       "name": "Catena Umem",
       "path": "panzk/crates/panzk-zkvm/src/catena_umem.rs"
+    },
+    {
+      "name": "zero-custodian Dark-PoUW",
+      "path": "hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs",
+      "module_declaration": "pending"
     }
   ],
   "axiom_roots": [
