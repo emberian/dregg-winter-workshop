@@ -14,12 +14,13 @@
 
 use crate::c127_coeff_gemm::{CkksChannelCt, CtMeta};
 use crate::c127_ctct_lora::{KsKey, RVecCt, DEG_W};
-use crate::c127_gpu::{dev32_to_mont64, mont32_of, mont64_to_dev32, pw32, DVec32, DevRKey32, GpuFhe};
+use crate::c127_gpu::{dev32_to_mont64, mont32_of, mont64_to_dev32, pw32, DVec32, DevRKey32, DevWeights, GpuFhe};
 use crate::partial_uplift::{
     coeff_to_slot_w_diagonals, cts_w_diag_scale, embed_subring, eval_w_const_poly, expand_subring_a,
     public_subgaussian_round_factor, CoeffToSlotWPlan, IngressCiphertext1Limb, PartialUpliftServer, SubringIngress1Limb,
     WrapStripSpec,
 };
+use crate::single_server_fhe::GatedFfnWeights;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
@@ -35,6 +36,19 @@ impl DevCt {
     pub fn level(&self) -> usize {
         self.b.len()
     }
+}
+
+/// One [`GatedFfnWeights`] layer with its three `int8` matrices resident on the device.
+pub struct DevFfnWeights {
+    pub d_model: usize,
+    pub d_ff: usize,
+    pub w1: DevWeights,
+    pub w2: DevWeights,
+    pub w_out: DevWeights,
+    pub b1: Option<Vec<f64>>,
+    pub b2: Option<Vec<f64>>,
+    pub b_out: Option<Vec<f64>>,
+    pub w_quant: f64,
 }
 
 /// `v mod p` in 32-bit Montgomery form (`PrimeRing::from_i128` on the device side).
@@ -162,12 +176,21 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::rescale` of an owned ciphertext.
     pub fn rescale_owned(&self, g: &mut GpuFhe<'_>, x: DevCt) -> Result<DevCt, String> {
+        self.rescale_limbs_owned(g, x, 1)
+    }
+
+    /// `CkksEngine::rescale_limbs` of an owned ciphertext: one `ModDown` dividing out the top `k_drop` primes.
+    pub fn rescale_limbs_owned(&self, g: &mut GpuFhe<'_>, x: DevCt, k_drop: usize) -> Result<DevCt, String> {
         let eng = self.srv.eng;
         eng.check_meta_budget(&x.meta).map_err(|e| format!("rescale_limbs input overflowed Q_lvl / 2: {e}"))?;
         let lvl = x.level();
-        let meta = eng.rescale_meta(&x.meta, 1);
-        let b = g.mod_down32(x.b, &[lvl - 1], 1)?;
-        let a = g.mod_down32(x.a, &[lvl - 1], 1)?;
+        if k_drop == 0 || lvl <= k_drop {
+            return Err(format!("cannot drop {k_drop} limbs from level {lvl}"));
+        }
+        let meta = eng.rescale_meta(&x.meta, k_drop);
+        let drop_idx: Vec<usize> = (lvl - k_drop..lvl).collect();
+        let b = g.mod_down32(x.b, &drop_idx, 1)?;
+        let a = g.mod_down32(x.a, &drop_idx, 1)?;
         eng.check_meta_budget(&meta).map_err(|e| format!("rescale_limbs output overflowed Q / 2: {e}"))?;
         Ok(DevCt { b, a, meta })
     }
@@ -190,17 +213,30 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::add_bias_plain` with the same bias on every channel.
     pub fn add_bias(&self, g: &mut GpuFhe<'_>, x: DevCt, value: f64) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
         let k = x.meta.k;
-        let pt = eng.bias_plain_eval(value, x.meta.scale, x.level());
-        for j in 0..x.level() {
-            let one = mont64_to_dev32(&pt[j], self.p(j));
-            let rep: Vec<u32> = (0..k).flat_map(|_| one.iter().copied()).collect();
+        self.add_bias_channels(g, x, &vec![value; k])
+    }
+
+    /// `CkksEngine::add_bias_plain`: the public bias `bias[c]` on channel `c`. The encodings are public plaintexts
+    /// computed on the host (one per distinct value) and uploaded; the ciphertext stays on the device.
+    pub fn add_bias_channels(&self, g: &mut GpuFhe<'_>, x: DevCt, bias: &[f64]) -> Result<DevCt, String> {
+        let eng = self.srv.eng;
+        let (k, lvl) = (x.meta.k, x.level());
+        if bias.len() != k {
+            return Err(format!("add_bias_plain: {} biases for {k} channels", bias.len()));
+        }
+        let mut enc: BTreeMap<u64, Vec<Vec<u64>>> = BTreeMap::new();
+        for &v in bias {
+            enc.entry(v.to_bits()).or_insert_with(|| eng.bias_plain_eval(v, x.meta.scale, lvl));
+        }
+        for j in 0..lvl {
+            let per: BTreeMap<u64, Vec<u32>> = enc.iter().map(|(&bits, pt)| (bits, mont64_to_dev32(&pt[j], self.p(j)))).collect();
+            let rep: Vec<u32> = bias.iter().flat_map(|v| per[&v.to_bits()].iter().copied()).collect();
             let d = g.upload32(&rep)?;
             g.pw32("bias32", pw32::ADD, &x.b[j], Some(&d), None, j, j, 0, 0, 0)?;
             g.free32(d);
         }
-        let meta = eng.bias_meta(&x.meta, &vec![value; k]);
+        let meta = eng.bias_meta(&x.meta, bias);
         eng.check_meta_budget(&meta).map_err(|e| format!("add_bias_plain overflowed Q_lvl / 2: {e}"))?;
         Ok(DevCt { meta, ..x })
     }
@@ -232,11 +268,16 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::bilinear_gate`.
     pub fn bilinear(&self, g: &mut GpuFhe<'_>, u: &DevCt, v: &DevCt) -> Result<DevCt, String> {
+        self.bilinear_limbs(g, u, v, 1)
+    }
+
+    /// `CkksEngine::bilinear_gate_limbs`: Hadamard tensor, relinearization, `k_drop`-limb rescale.
+    pub fn bilinear_limbs(&self, g: &mut GpuFhe<'_>, u: &DevCt, v: &DevCt, k_drop: usize) -> Result<DevCt, String> {
         let eng = self.srv.eng;
         eng.check_meta_budget(&u.meta).map_err(|e| format!("bilinear_gate left operand overflowed Q / 2: {e}"))?;
         eng.check_meta_budget(&v.meta).map_err(|e| format!("bilinear_gate right operand overflowed Q / 2: {e}"))?;
         let lvl = u.level().min(v.level());
-        if u.meta.k != v.meta.k || lvl <= 1 {
+        if u.meta.k != v.meta.k || k_drop == 0 || lvl <= k_drop {
             return Err(format!("bilinear_gate: channels {} / {}, level {lvl}", u.meta.k, v.meta.k));
         }
         let (mut d0, mut d1, mut d2) = (Vec::new(), Vec::new(), Vec::new());
@@ -255,7 +296,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         }
         self.relin_into(g, &d0, &d1, d2)?;
         let raw = DevCt { b: d0, a: d1, meta: eng.bilinear_raw_meta(&u.meta, &v.meta, &self.srv.keys.ckks) };
-        self.rescale_owned(g, raw)
+        self.rescale_limbs_owned(g, raw, k_drop)
     }
 
     /// `CkksEngine::inner_product_hoisted_limbs` with `k_drop = 1` (`sum_c u_c v_c`, one channel).
@@ -313,6 +354,111 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
             return self.add_bias(g, res, beta);
         }
         Ok(res)
+    }
+
+    // ------------------------------------------------------------------------
+    // Gated FFN (`SingleServerEvaluator::eval_ffn_layer` on the device)
+    // ------------------------------------------------------------------------
+
+    /// Uploads one layer's public `int8` weights for [`GpuFhe::gemm_pt32`] (once per model, not per token).
+    pub fn upload_ffn(&self, g: &mut GpuFhe<'_>, w: &GatedFfnWeights) -> Result<DevFfnWeights, String> {
+        Ok(DevFfnWeights {
+            d_model: w.d_model,
+            d_ff: w.d_ff,
+            w1: g.upload_weights(&w.w1_i8, w.d_model, w.d_ff)?,
+            w2: g.upload_weights(&w.w2_i8, w.d_model, w.d_ff)?,
+            w_out: g.upload_weights(&w.w_out_i8, w.d_ff, w.d_model)?,
+            b1: w.b1.clone(),
+            b2: w.b2.clone(),
+            b_out: w.b_out.clone(),
+            w_quant: w.w_quant,
+        })
+    }
+
+    pub fn free_ffn(&self, g: &mut GpuFhe<'_>, w: DevFfnWeights) {
+        g.free_weights(w.w1);
+        g.free_weights(w.w2);
+        g.free_weights(w.w_out);
+    }
+
+    /// `CkksEngine::matmul_plain_grafted`: the plaintext-weight 30-bit RNS GEMM (`gemm_pt32`) on every limb of `b`
+    /// and `a`, and with `rescale_spec = Some((k_drop, target_scale))` the graft integer
+    /// `s_int = round(target_scale q_div / (scale w_quant))` and a `k_drop`-limb `ModDown` onto `target_scale`.
+    pub fn matmul_plain_grafted(
+        &self,
+        g: &mut GpuFhe<'_>,
+        x: &DevCt,
+        w: &DevWeights,
+        w_quant: f64,
+        rescale_spec: Option<(usize, f64)>,
+    ) -> Result<DevCt, String> {
+        let eng = self.srv.eng;
+        eng.check_meta_budget(&x.meta).map_err(|e| format!("matmul_plain input overflowed Q_lvl / 2: {e}"))?;
+        if x.meta.k != w.k {
+            return Err(format!("matmul_plain: {} channels into a {} x {} weight", x.meta.k, w.k, w.n_out));
+        }
+        if let Some((k_drop, _)) = rescale_spec {
+            if k_drop == 0 || x.level() <= k_drop {
+                return Err(format!("matmul_plain_grafted needs lvl > {k_drop}, got {}", x.level()));
+            }
+        }
+        let (graft, raw_meta) = eng.plain_gemm_meta(&x.meta, w.max_col_l1, w.n_out, w_quant, rescale_spec);
+        let rl = self.rl();
+        let (mut b, mut a) = (Vec::with_capacity(x.level()), Vec::with_capacity(x.level()));
+        for j in 0..x.level() {
+            let bj = g.alloc32(w.n_out * rl)?;
+            g.gemm_pt32(j, &x.b[j], rl, w, &bj)?;
+            let aj = g.alloc32(w.n_out * rl)?;
+            g.gemm_pt32(j, &x.a[j], rl, w, &aj)?;
+            b.push(bj);
+            a.push(aj);
+        }
+        let raw = DevCt { b, a, meta: raw_meta };
+        match (rescale_spec, graft) {
+            (Some((k_drop, _)), Some(s_int)) => {
+                self.scale_int_in_place(g, &raw, s_int as i128)?;
+                self.rescale_limbs_owned(g, raw, k_drop)
+            }
+            _ => {
+                if let Err(e) = eng.check_meta_budget(&raw.meta) {
+                    self.free_ct(g, raw);
+                    return Err(format!("unrescaled matmul_plain overflowed Q_lvl / 2: {e}"));
+                }
+                Ok(raw)
+            }
+        }
+    }
+
+    /// `SingleServerEvaluator::eval_ffn_layer` with `k_drop` limbs per rescale:
+    /// `X -> (X W_1 + b_1) ⊙ (X W_2 + b_2) -> ModDown(k_drop) -> H W_out + b_out -> ModDown(k_drop) + X`.
+    /// Every residue stays in device memory; the host supplies only the public bias encodings.
+    pub fn eval_ffn_layer(&self, g: &mut GpuFhe<'_>, x: &DevCt, w: &DevFfnWeights, k_drop: usize) -> Result<DevCt, String> {
+        let lvl_in = x.level();
+        if lvl_in <= 2 * k_drop {
+            return Err(format!("eval_ffn_layer requires level > {}, got level {lvl_in}", 2 * k_drop));
+        }
+        let target_scale = x.meta.scale;
+        let mut u = self.matmul_plain_grafted(g, x, &w.w1, w.w_quant, None)?;
+        if let Some(b1) = &w.b1 {
+            u = self.add_bias_channels(g, u, b1)?;
+        }
+        let mut v = self.matmul_plain_grafted(g, x, &w.w2, w.w_quant, None)?;
+        if let Some(b2) = &w.b2 {
+            v = self.add_bias_channels(g, v, b2)?;
+        }
+        let gate = self.bilinear_limbs(g, &u, &v, k_drop)?;
+        self.free_ct(g, u);
+        self.free_ct(g, v);
+        let mut p = self.matmul_plain_grafted(g, &gate, &w.w_out, w.w_quant, Some((k_drop, target_scale)))?;
+        self.free_ct(g, gate);
+        if let Some(bo) = &w.b_out {
+            p = self.add_bias_channels(g, p, bo)?;
+        }
+        let x_aligned = self.drop_to(g, x, p.level())?;
+        let out = self.add(g, &p, &x_aligned)?;
+        self.free_ct(g, p);
+        self.free_ct(g, x_aligned);
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------
@@ -855,14 +1001,60 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         out.meta.slot_msg_bound = out.meta.slot_msg_bound.min(cs_bound);
         Ok(out)
     }
+
+    // ------------------------------------------------------------------------
+    // Full block
+    // ------------------------------------------------------------------------
+
+    /// The server side of `partial_uplift::run_uplift_gdn_rmsnorm_block` on the device:
+    /// `[1-limb uplift -> GDN_0 -> RMSNorm -> GDN_1 -> ... -> GDN_{L-1} -> 1-limb egress]`.
+    ///
+    /// The `d_model`-channel state never leaves VRAM. Between GDN layers the only traffic is the `1`-scalar
+    /// `RMSNorm` protocol message itself: the blinded `1`-channel sum of squares goes out through `assist` (the
+    /// client's role, `OneShotUpliftClient::assist_rmsnorm_1scalar` in the CPU block) and its `1`-channel
+    /// `inv_rms` ciphertext comes back. `alphas[i]` is the server's blinding for refresh `i`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_uplift_gdn_rmsnorm_block(
+        &self,
+        g: &mut GpuFhe<'_>,
+        ct1: &IngressCiphertext1Limb,
+        spec: &WrapStripSpec,
+        layers: &[DevFfnWeights],
+        gammas: &[Vec<f64>],
+        alphas: &[f64],
+        eps: f64,
+        k_drop: usize,
+        mut assist: impl FnMut(&CkksChannelCt, usize) -> Result<CkksChannelCt, String>,
+    ) -> Result<DevCt, String> {
+        if layers.is_empty() || gammas.len() + 1 < layers.len() || alphas.len() + 1 < layers.len() {
+            return Err(format!("{} GDN layers need {} gammas and alphas", layers.len(), layers.len().saturating_sub(1)));
+        }
+        let mut cur = self.uplift_1limb_to_fast30(g, ct1, spec)?;
+        for (idx, layer) in layers.iter().enumerate() {
+            let next = self.eval_ffn_layer(g, &cur, layer, k_drop)?;
+            self.free_ct(g, std::mem::replace(&mut cur, next));
+            if idx + 1 < layers.len() {
+                let s_blind = self.prepare_blinded_1scalar_rmsnorm(g, &cur, eps, alphas[idx])?;
+                let msg = self.download_ct(g, &s_blind)?;
+                self.free_ct(g, s_blind);
+                let inv = self.upload_ct(g, &assist(&msg, cur.level())?)?;
+                let next = self.apply_1scalar_inv_rms(g, &cur, &inv, &gammas[idx], alphas[idx])?;
+                self.free_ct(g, inv);
+                self.free_ct(g, std::mem::replace(&mut cur, next));
+            }
+        }
+        let out = self.mod_switch_egress_to_1limb(g, &cur)?;
+        self.free_ct(g, cur);
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::c127_coeff_gemm::CkksEngine;
-    use crate::partial_uplift::{OneShotUpliftClient, GAP_FULL_DENOM};
-    use crate::single_server_fhe::{ProfilePolicy, SingleServerProfile};
+    use crate::partial_uplift::{rmsnorm_clear_channels, OneShotUpliftClient, GAP_FULL_DENOM};
+    use crate::single_server_fhe::{AccuracyMetrics, ProfilePolicy, SingleServerEvaluator, SingleServerProfile};
     use crate::xof::SeedSource;
 
     fn assert_same(stage: &str, gpu: &CkksChannelCt, cpu: &CkksChannelCt) {
@@ -959,5 +1151,123 @@ mod tests {
         assert_same("subring uplift (5 x 4 BSGS)", &gs.download_ct(&mut g, &d_sub).unwrap(), &sub);
         gs.free_ct(&mut g, d_sub);
         gs.free(&mut g);
+        drop(g);
+
+        full_block_uplift_gdn_rmsnorm_gdn_egress_matches_cpu();
+    }
+
+    /// The full device block `[1-limb uplift -> GDN_0 -> 1-scalar RMSNorm -> GDN_1 -> 1-limb egress]`
+    /// (`gemm_pt32` GEMMs, grafted `mod_down32`, Hadamard relinearization) against the CPU block stage by stage,
+    /// then [`GpuUplift::run_uplift_gdn_rmsnorm_block`] end to end: the only ciphertexts crossing the host boundary
+    /// mid-block are the two `1`-channel `RMSNorm` protocol messages, and the egress decrypts to the cleartext block.
+    fn full_block_uplift_gdn_rmsnorm_gdn_egress_matches_cpu() {
+        // 15 data limbs: 15 -> 14 (CtS) -> 7 (P_6 + 4 squarings) -> 5 (GDN_0) -> 4 (RMSNorm) -> 2 (GDN_1) -> 1 (egress).
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 64, l_data: 15, l_special: 3, limbs_per_rescale: 1 };
+        let ring = profile.build_ring();
+        let mut g = match GpuFhe::new(&ring) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP full GPU block: no Vulkan compute device ({e})");
+                return;
+            }
+        };
+        if !g.has_int_dot() {
+            eprintln!("SKIP full GPU block: gemm_pt32 needs shaderIntegerDotProduct");
+            return;
+        }
+        let eng = CkksEngine::new(&ring);
+        let sc = eng.enc.slot_count();
+        let half = eng.enc.seq_cap();
+        let seeds = SeedSource::FixedForBenchmark(b"gpu-full-block-parity");
+        let policy = ProfilePolicy::AllowNonProductionForTestsAndBenchmarks;
+        let (client, keys) = OneShotUpliftClient::new(&eng, profile, policy, 8, 1, &seeds).unwrap();
+        let server = PartialUpliftServer::new(&eng, &keys);
+        let ffn = SingleServerEvaluator::new(&eng, &keys.ckks, 1);
+        let gu = GpuUplift::new(&mut g, &server).unwrap();
+
+        let (d_model, d_ff) = (4usize, 8usize);
+        let layers: Vec<GatedFfnWeights> = (0..2)
+            .map(|l| GatedFfnWeights::deterministic(d_model, d_ff, 64.0, 14, true, format!("gpu-block-gdn-{l}").as_bytes()))
+            .collect();
+        let gammas = vec![vec![0.95, 1.05, 0.90, 1.10]];
+        let alphas = [1.37];
+        let eps = 1e-4;
+        let spec = WrapStripSpec::for_sparse_h32_p6_clipping();
+        let vals = int6_values(d_model, 0x0B10_C127);
+        let ct1 = client.encrypt_1limb_gap_rich(&vals, d_model, GAP_FULL_DENOM, &seeds).unwrap();
+        let d_layers: Vec<DevFfnWeights> = layers.iter().map(|w| gu.upload_ffn(&mut g, w).unwrap()).collect();
+
+        // Stage by stage: every residue and every bookkeeping field.
+        let mut cur = server.uplift_1limb_to_fast30(&ct1, &spec).unwrap();
+        let mut d_cur = gu.uplift_1limb_to_fast30(&mut g, &ct1, &spec).unwrap();
+        assert_same("block: uplift", &gu.download_ct(&mut g, &d_cur).unwrap(), &cur);
+        let mut inv_msgs = Vec::new();
+        let mut blind_msgs = Vec::new();
+        for (idx, (w, dw)) in layers.iter().zip(&d_layers).enumerate() {
+            cur = ffn.eval_ffn_layer(&cur, w).unwrap();
+            let next = gu.eval_ffn_layer(&mut g, &d_cur, dw, 1).unwrap();
+            gu.free_ct(&mut g, std::mem::replace(&mut d_cur, next));
+            assert_same(&format!("block: GDN_{idx} (gemm_pt32 + bilinear + grafted ModDown)"), &gu.download_ct(&mut g, &d_cur).unwrap(), &cur);
+            if idx + 1 < layers.len() {
+                let s_blind = server.prepare_blinded_1scalar_rmsnorm(&cur, eps, alphas[idx]).unwrap();
+                let d_s = gu.prepare_blinded_1scalar_rmsnorm(&mut g, &d_cur, eps, alphas[idx]).unwrap();
+                assert_same(&format!("block: blinded sum of squares {idx}"), &gu.download_ct(&mut g, &d_s).unwrap(), &s_blind);
+                gu.free_ct(&mut g, d_s);
+                let (ct_inv, _) = client.assist_rmsnorm_1scalar(&s_blind, cur.level(), eng.default_scale() / 1024.0, &seeds).unwrap();
+                cur = server.apply_1scalar_inv_rms(&cur, &ct_inv, &gammas[idx], alphas[idx]).unwrap();
+                let d_inv = gu.upload_ct(&mut g, &ct_inv).unwrap();
+                let next = gu.apply_1scalar_inv_rms(&mut g, &d_cur, &d_inv, &gammas[idx], alphas[idx]).unwrap();
+                gu.free_ct(&mut g, d_inv);
+                gu.free_ct(&mut g, std::mem::replace(&mut d_cur, next));
+                assert_same(&format!("block: RMSNorm apply {idx}"), &gu.download_ct(&mut g, &d_cur).unwrap(), &cur);
+                blind_msgs.push(s_blind);
+                inv_msgs.push(ct_inv);
+            }
+        }
+        let egress = server.mod_switch_egress_to_1limb(&cur).unwrap();
+        let d_egress = gu.mod_switch_egress_to_1limb(&mut g, &d_cur).unwrap();
+        assert_same("block: 1-limb egress", &gu.download_ct(&mut g, &d_egress).unwrap(), &egress);
+        assert_eq!(egress.level(), 1);
+        gu.free_ct(&mut g, d_cur);
+        gu.free_ct(&mut g, d_egress);
+
+        // End to end: the assist sees exactly the CPU's blinded message and replies with the CPU's inv_rms.
+        let mut calls = 0usize;
+        let d_out = gu
+            .run_uplift_gdn_rmsnorm_block(&mut g, &ct1, &spec, &d_layers, &gammas, &alphas, eps, 1, |msg, lvl| {
+                assert_same("block e2e: RMSNorm message", msg, &blind_msgs[calls]);
+                assert_eq!(msg.ct.k, 1, "only the 1-scalar message crosses to the host");
+                assert!(lvl > 1);
+                calls += 1;
+                Ok(inv_msgs[calls - 1].clone())
+            })
+            .unwrap();
+        assert_eq!(calls, layers.len() - 1);
+        let got = gu.download_ct(&mut g, &d_out).unwrap();
+        assert_same("block e2e: egress", &got, &egress);
+        gu.free_ct(&mut g, d_out);
+        for w in d_layers {
+            gu.free_ffn(&mut g, w);
+        }
+        gu.free(&mut g);
+
+        let mut want = vec![0.0f64; d_model * sc];
+        for c in 0..d_model {
+            for w in 0..9 {
+                for t in 0..half {
+                    want[c * sc + (2 * w) * half + t] = vals[c * 9 + w];
+                    want[c * sc + (2 * w + 1) * half + t] = vals[c * 9 + w];
+                }
+            }
+        }
+        for (idx, w) in layers.iter().enumerate() {
+            want = w.forward_clear(&want, sc);
+            if idx + 1 < layers.len() {
+                want = rmsnorm_clear_channels(&want, d_model, sc, &gammas[idx], eps);
+            }
+        }
+        let dec = client.decrypt_once_egress(&got, d_model, got.level(), got.scale).unwrap();
+        let acc = AccuracyMetrics::compute(&dec, &want);
+        assert!(acc.cosine_similarity > 0.99, "GPU block cos = {:.6}, max_err = {:.3e}", acc.cosine_similarity, acc.max_abs_err);
     }
 }

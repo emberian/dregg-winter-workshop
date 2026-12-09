@@ -1872,7 +1872,7 @@ mod tests {
         let seq_cap = ring.n / 2;
         let x = sample_bounded_slots(k_in, seq_cap, seq_cap, 0, 11);
         let ct_x = client.encrypt_input(&x, k_in, seq_cap, &seeds);
-        let w: Vec<i8> = (0..k_in * k_out).map(|i| (i as i8 * 37) % 23 - 11).collect();
+        let w: Vec<i8> = (0..k_in * k_out).map(|i| ((i as i32 * 37) % 23 - 11) as i8).collect();
         let y = eng.matmul_plain(&ct_x, &w, k_out, 16.0, false);
         let lvl = y.level();
         let budget = ClientChannelBudget {

@@ -457,6 +457,17 @@ pub fn derive_job_miner_sigma(
     h.digest()
 }
 
+/// Bind a useful-work job sigma to the exact ledger/content commitment of the chain block the
+/// resulting ticket is meant to carry. This digest is placed in `BlockTemplate::tx_root`; since
+/// the template's sigma derives from `tx_root`, the PoUW search itself is bound to that content.
+pub fn bind_job_sigma_to_content(job_sigma: &Digest, content_commitment: &Digest) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/job-miner-sigma/content/v1")
+        .absorb(job_sigma)
+        .absorb(content_commitment);
+    h.digest()
+}
+
 /// Hash of a block: its template's `sigma`, nonce, job root and winning tile coordinates and sub-tile.
 pub fn block_hash(b: &Block) -> Digest {
     let p = &b.proof;
@@ -1490,6 +1501,54 @@ pub fn verify_dpwt_checkpoint_block(
     fee_burned: u64,
     checkpoint: &DpwtCheckpointBlock,
 ) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
+    verify_dpwt_checkpoint_block_impl(
+        chain_id,
+        state,
+        workers,
+        weight_registry_root,
+        now_ms,
+        fee_burned,
+        checkpoint,
+        None,
+    )
+}
+
+/// Verify a checkpoint whose template transaction root must additionally commit to the exact
+/// ledger content of the caller's chain block. Useful tickets use
+/// [`bind_job_sigma_to_content`] over their job-miner sigma; idle-audit tickets must carry the
+/// content commitment directly as `tx_root`.
+pub fn verify_dpwt_checkpoint_block_with_content(
+    chain_id: &Digest,
+    state: &ChainState,
+    workers: &BondedWorkerSet,
+    weight_registry_root: &Digest,
+    now_ms: u64,
+    fee_burned: u64,
+    checkpoint: &DpwtCheckpointBlock,
+    content_commitment: &Digest,
+) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
+    verify_dpwt_checkpoint_block_impl(
+        chain_id,
+        state,
+        workers,
+        weight_registry_root,
+        now_ms,
+        fee_burned,
+        checkpoint,
+        Some(content_commitment),
+    )
+}
+
+fn verify_dpwt_checkpoint_block_impl(
+    chain_id: &Digest,
+    state: &ChainState,
+    workers: &BondedWorkerSet,
+    weight_registry_root: &Digest,
+    now_ms: u64,
+    fee_burned: u64,
+    checkpoint: &DpwtCheckpointBlock,
+    content_commitment: Option<&Digest>,
+) -> Result<VerifiedDpwtCheckpoint, DpwtReject> {
     let miner_pk = checkpoint.kind.miner_pk();
     let miner_id = miner_pk_digest(miner_pk);
     let tmpl = checkpoint.payload.template();
@@ -1552,6 +1611,9 @@ pub fn verify_dpwt_checkpoint_block(
                 payload_digest,
                 &miner_id,
             );
+            let expected_tx_root = content_commitment
+                .map(|content| bind_job_sigma_to_content(&expected_tx_root, content))
+                .unwrap_or(expected_tx_root);
             if tmpl.tx_root != expected_tx_root {
                 return Err(DpwtReject::SigmaMismatch);
             }
@@ -1569,7 +1631,14 @@ pub fn verify_dpwt_checkpoint_block(
             }
             false
         }
-        DpwtTicketKind::IdleAudit { .. } => true,
+        DpwtTicketKind::IdleAudit { .. } => {
+            if let Some(content) = content_commitment {
+                if &tmpl.tx_root != content {
+                    return Err(DpwtReject::SigmaMismatch);
+                }
+            }
+            true
+        }
     };
     let proof_ok = match &checkpoint.payload {
         DpwtProofPayload::LpnM31 { block, dims, dm } => {

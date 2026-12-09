@@ -834,17 +834,14 @@ pub fn apply_packed_ternary_quantized(proj: &PackedTernary, x: &[f32], b_act: u8
     out
 }
 
-/// Comparison matching [`crate::model_full::argmax_margin`] (lowest index wins on ties, ignores NaNs).
+/// Comparison matching [`crate::model_full::argmax_margin`]: NaNs never win, a larger logit wins
+/// under IEEE-754 `>`, and among IEEE-equal logits (so `-0.0` and `+0.0` tie) the lowest index wins.
 #[inline(always)]
 pub fn better_logit(cand_idx: u32, cand_val: f32, best_idx: u32, best_val: f32) -> bool {
     if cand_val.is_nan() {
         return false;
     }
-    match cand_val.total_cmp(&best_val) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => cand_idx < best_idx,
-        std::cmp::Ordering::Less => false,
-    }
+    cand_val > best_val || (cand_val == best_val && cand_idx < best_idx)
 }
 
 #[inline]
@@ -875,8 +872,9 @@ pub fn topk_push(buf: &mut Vec<(u32, f32)>, top_k: usize, idx: u32, val: f32) {
     }
 }
 
-/// Canonical Bonsai argmax: NaNs are ignored, larger `total_cmp` wins, and an exact tie selects the
-/// lowest token index on every engine and every parallel tiling.
+/// Canonical Bonsai argmax: NaNs are ignored, the IEEE-754 largest logit wins, and IEEE-equal
+/// logits (including `-0.0` against `+0.0`) select the lowest token index on every engine and
+/// every parallel tiling. An all-NaN or empty slice yields `(0, -inf)`.
 pub fn argmax_f32_fast(v: &[f32]) -> (u32, f32) {
     let mut best: Option<(u32, f32)> = None;
     for (i, &val) in v.iter().enumerate() {
@@ -997,6 +995,11 @@ mod tests {
         assert_eq!(argmax_f32_fast(&logits), (1, 2.0));
         assert_eq!(topk_f32_fast(&logits, 3), vec![(1, 2.0), (3, 2.0), (4, 2.0)]);
         assert_eq!(argmax_f32_fast(&[f32::NAN]), (0, f32::NEG_INFINITY));
+        // Signed zeros are equal logits: the lower index wins whichever sign it carries.
+        assert_eq!(argmax_f32_fast(&[f32::NAN, -0.0, 0.0]).0, 1);
+        assert_eq!(argmax_f32_fast(&[0.0, -0.0]).0, 0);
+        assert_eq!(topk_f32_fast(&[f32::NAN, 0.0, -0.0, -1.0], 2).iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(topk_f32_fast(&[-0.0, 0.0, -1.0], 2).iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(f16_to_f32_fast(0x3c00).to_bits(), 1.0f32.to_bits());
         assert_eq!(f16_to_f32_fast(0x0001).to_bits(), 2.0f32.powi(-24).to_bits());
         assert_eq!(f16_to_f32_fast(0x8000).to_bits(), 0x8000_0000);

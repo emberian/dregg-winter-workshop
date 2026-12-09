@@ -13,7 +13,12 @@
 use crate::c127_ctct_lora::{
     is_prime_u64, zeroize_slice, C127Ring, Chain, SecretKey, DEG_W,
 };
+use crate::c127_coeff_gemm::{switch_slot_error, CkksChannelCt, CtMeta};
+use crate::c127_ctct_lora::KsKey;
 use crate::compact_mlwe::SampleCapExceeded;
+use crate::partial_uplift::{
+    cts_w_diag_scale, gaussian_period_values, CoeffToSlotWPlan, PartialUpliftServer, WrapStripSpec, GAP_FULL_DENOM,
+};
 use crate::par::par_map;
 use crate::xof::{ds, FieldStream, SeedSource, Ts};
 
@@ -1532,5 +1537,543 @@ mod tests {
         assert!(rescaler
             .decrypt_coeffs_indcpad(&sk, &ct_noncanon, &eval_budget, IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 20 }, &seeds)
             .is_err());
+    }
+}
+
+// ============================================================================
+// Server-Side `EvalMod` Level Refresh (sparse-secret encapsulation)
+// ============================================================================
+//
+// An exhausted `Fast30` ciphertext of the uplift pipeline (`X`-constant packing: every channel holds 9 real values
+// `v_w`, each in the conjugate slot pair `(w, w + 9)` of `O_W` and constant along `X`) is refreshed by the server
+// alone, with evaluation keys the client published at session setup:
+// 1. `SlotToCoeff_W` (`2 -> 1` limbs): the `W`-linear map `sum_r D_r rho^r(ct)` moving `v_w` into coefficient
+//    `(w, X^0)` at the gap-rich ingress scale `q_0 / (GAP_FULL_DENOM 2^k)`, so `|Delta v| / q_0 <= 1 / GAP_FULL_DENOM`
+//    for `|v| <= 2^k`.
+// 2. `KS(sk_dense -> sk_sparse)` modulo `q_0` with a gadget key ([`DenseToSparseKey`]): the ciphertext is now a
+//    `1`-limb ingress ciphertext under the sparse key, whose `ModRaise` wrap `I` obeys `deterministic_wrap_bound(h)`.
+// 3. The client-ingress uplift unchanged: `ModRaise(q_0 -> Q_L)`, `KS(sk_sparse -> sk_dense)`, `Trace_X`,
+//    `CoeffToSlot_W`, and the `CosDoubleAngle` / odd-polynomial `EvalMod` that strips `q_0 I`.
+//
+// Data that varies along `X` would also need the `X`-direction `CoeffToSlot` / `SlotToCoeff`; this refresh covers
+// the packing the uplift block itself produces and consumes.
+
+/// Gadget digits of a balanced base-`2^base_bits` decomposition of centered residues modulo `q0`.
+fn gadget_digits(q0: u64, base_bits: u32) -> usize {
+    (64 - q0.leading_zeros()).div_ceil(base_bits) as usize + 1
+}
+
+/// Balanced base-`2^base_bits` digits of `x` (each in `[-2^{base_bits - 1}, 2^{base_bits - 1})`), least significant
+/// first; `false` if `out` has too few digits.
+fn balanced_digits(mut x: i64, base_bits: u32, out: &mut [i64]) -> bool {
+    let base = 1i64 << base_bits;
+    let half = base >> 1;
+    for d in out.iter_mut() {
+        let mut r = x.rem_euclid(base);
+        if r >= half {
+            r -= base;
+        }
+        *d = r;
+        x = (x - r) >> base_bits;
+    }
+    x == 0
+}
+
+/// `KS(sk_dense -> sk_sparse)` modulo `q_0` alone: digit `i` is `(b_i, a_i)` with
+/// `b_i = -a_i s_sparse + e_i + 2^{base_bits i} s_dense` (evaluation domain modulo `q_0`, `a_i` uniform, `e_i` from
+/// `CBD(1)`), the same RLWE shape as the client's `1`-limb ingress, so the ingress floor
+/// (`partial_uplift::ingress_meets_pq_floor`) covers it. It carries no special primes on purpose: a sparse-secret
+/// key at modulus `q_0 P` would sit far below that floor, which is certified only for `q <= 2^30`. Together with
+/// `UpliftServerKeys::encap_ks` (`sk_sparse` under `sk_dense`) it forms the key cycle of sparse-secret encapsulation.
+pub struct DenseToSparseKey {
+    pub base_bits: u32,
+    pub digits: usize,
+    pub q0: u64,
+    b: Vec<Vec<u64>>,
+    a: Vec<Vec<u64>>,
+}
+
+impl DenseToSparseKey {
+    pub(crate) fn gen(ring: &C127Ring, sk_dense: &SecretKey, sk_sparse: &SecretKey, base_bits: u32, seeds: &SeedSource) -> Result<Self, String> {
+        if !(2..=16).contains(&base_bits) {
+            return Err(format!("dense-to-sparse gadget base 2^{base_bits} outside 2^2..=2^16"));
+        }
+        let pr0 = &ring.pr[0];
+        let (q0, rl) = (pr0.p, ring.rlen());
+        if q0 >= RNS30_LIMIT {
+            return Err("dense-to-sparse key needs a 30-bit q_0".into());
+        }
+        let digits = gadget_digits(q0, base_bits);
+        let batch = sk_sparse.next_batch();
+        let raw_a = seeds.draw(b"c127-refresh/d2s/seed_a");
+        let mut raw_e = seeds.draw(b"c127-refresh/d2s/seed_e");
+        let (s_d, s_s) = (&sk_dense.s_eval[0], &sk_sparse.s_eval[0]);
+        let ctx = pr0.ctx();
+        let (mut b, mut a) = (Vec::with_capacity(digits), Vec::with_capacity(digits));
+        for i in 0..digits {
+            let mut ha = Ts::new(ds::KEYGEN);
+            ha.absorb(&raw_a).absorb(b"c127-refresh/d2s/a").absorb_u64(batch).absorb_u64(i as u64);
+            let mut sa = ha.reader();
+            let ai: Vec<u64> = (0..rl).map(|_| pr0.from_i64(sa.next_below(q0) as i64)).collect();
+            let mut he = Ts::new(ds::NOISE);
+            he.absorb(&raw_e).absorb(b"c127-refresh/d2s/e").absorb_u64(batch).absorb_u64(i as u64);
+            let mut se = he.reader();
+            let mut e = vec![0i64; rl];
+            for ch in e.chunks_mut(4) {
+                let byte = se.next_byte();
+                for (k, v) in ch.iter_mut().enumerate() {
+                    *v = ((byte >> (2 * k)) & 1) as i64 - ((byte >> (2 * k + 1)) & 1) as i64;
+                }
+            }
+            let mut ev: Vec<u64> = e.iter().map(|&z| pr0.from_i64(z)).collect();
+            ring.fwd_r(0, &mut ev);
+            let g = pr0.from_i64(powmod(2, base_bits as u64 * i as u64, q0) as i64);
+            let bi: Vec<u64> = (0..rl)
+                .map(|t| {
+                    let x = ev[t] + ctx.mul(g, s_d[t]);
+                    let x = if x >= q0 { x - q0 } else { x };
+                    let y = ctx.mul(ai[t], s_s[t]);
+                    if x >= y { x - y } else { x + q0 - y }
+                })
+                .collect();
+            zeroize_slice(&mut e, 0i64);
+            zeroize_slice(&mut ev, 0u64);
+            b.push(bi);
+            a.push(ai);
+        }
+        zeroize_slice(&mut raw_e, 0u8);
+        Ok(Self { base_bits, digits, q0, b, a })
+    }
+
+    /// Bytes of `(b_i, a_i)` over all digits, bit-packed at `log2 q_0` bits per residue.
+    pub fn wire_bytes(&self, ring: &C127Ring) -> usize {
+        let bits = 64 - self.q0.leading_zeros() as usize;
+        2 * self.digits * (ring.rlen() * bits).div_ceil(8)
+    }
+
+    /// Worst-case `|sum_i d_i e_i|_inf` of one key switch (`|d_i|_inf <= 2^{base_bits - 1}`, `|e_i|_inf <= 1`).
+    pub fn noise_bound(&self, ring: &C127Ring) -> f64 {
+        self.digits as f64 * (1u64 << (self.base_bits - 1)) as f64 * ring.mul_factor()
+    }
+}
+
+/// Coefficients (in the Gaussian-period basis of `O_W`) of the `SlotToCoeff_W` diagonals `D_r`, scaled by
+/// `scale_factor`: `sum_r D_r rho^r(m)` has coefficient `w` equal to `scale_factor (sigma_w(m) + sigma_{w+9}(m)) / 2`
+/// for `w < 9` and `0` for `w >= 9`.
+///
+/// In slot coordinates the target is `sigma_l(out) = sum_{w < 9} phi(l, w) (sigma_w(m) + sigma_{w+9}(m)) / 2` with
+/// `phi(l, w) = sigma_l(eta_w) = omega[(w + l) % 18]`, and `sigma_l(D_r rho^r m) = sigma_l(D_r) sigma_{l+r}(m)`, so
+/// `sigma_l(D_r) = omega[(l + ((l + r) % 18) % 9) % 18] / 2`. Since `3^9 = -2 (mod 127)` and `2` generates the
+/// period subgroup, `sigma_{l+9}` is complex conjugation of `sigma_l`, and every `D_r` has real coefficients.
+pub fn slot_to_coeff_w_diagonals(scale_factor: f64) -> [[f64; DEG_W]; DEG_W] {
+    let omega = gaussian_period_values();
+    let phi_inv = |w: usize, l: usize| -> (f64, f64) {
+        let (re, im) = omega[(w + l) % DEG_W];
+        ((re - 7.0) / 127.0, -im / 127.0)
+    };
+    let mut out = [[0.0f64; DEG_W]; DEG_W];
+    for r in 0..DEG_W {
+        for w in 0..DEG_W {
+            let (mut re_acc, mut im_acc) = (0.0, 0.0);
+            for l in 0..DEG_W {
+                let (pr, pi) = phi_inv(w, l);
+                let (dr, di) = omega[(l + ((l + r) % DEG_W) % 9) % DEG_W];
+                let (dr, di) = (0.5 * dr * scale_factor, 0.5 * di * scale_factor);
+                re_acc += pr * dr - pi * di;
+                im_acc += pr * di + pi * dr;
+            }
+            assert!(im_acc.abs() <= 1e-9 * scale_factor.abs().max(1e-300), "SlotToCoeff_W diagonal {r} is not real");
+            out[r][w] = re_acc;
+        }
+    }
+    out
+}
+
+impl PartialUpliftServer<'_> {
+    /// `SlotToCoeff_W` (`lvl -> lvl - 1`) of an `X`-constant ciphertext whose slot pairs hold `v_w`, `|v| <= msg_bound`:
+    /// the result encrypts `coeff_scale v_w / msg_bound` in coefficient `(w, X^0)` (`w < 9`), with bookkeeping
+    /// `scale = coeff_scale` and `slot_msg_bound = 1` read as a coefficient-domain message.
+    pub fn slot_to_coeff_w(&self, x: &CkksChannelCt, plan: CoeffToSlotWPlan, msg_bound: f64, coeff_scale: f64) -> Result<CkksChannelCt, String> {
+        let (diags, d_slot_sum, raw_scale) = self.stc_diagonals(&x.meta(), msg_bound, coeff_scale)?;
+        self.w_linear_transform(x, plan, &diags, |m, p, key| self.stc_raw_meta(m, p, key, d_slot_sum, raw_scale))
+    }
+
+    /// Bookkeeping of [`Self::slot_to_coeff_w`]'s output, without evaluating it.
+    pub fn slot_to_coeff_w_meta(&self, x: &CtMeta, plan: CoeffToSlotWPlan, msg_bound: f64, coeff_scale: f64) -> Result<CtMeta, String> {
+        let (_, d_slot_sum, raw_scale) = self.stc_diagonals(x, msg_bound, coeff_scale)?;
+        let rot = *plan.rotations().first().ok_or("a CoeffToSlot_W plan has at least one rotation")?;
+        let key = self.keys.w_rot_keys.get(&rot).ok_or_else(|| format!("missing W-rotation key {rot}"))?;
+        let raw = self.stc_raw_meta(x, plan, key, d_slot_sum, raw_scale);
+        self.eng.check_meta_budget(&raw)?;
+        Ok(self.eng.rescale_meta(&raw, 1))
+    }
+
+    /// The `SlotToCoeff_W` diagonals for an input at `x.scale` (output `coeff_scale` per unit of `v / msg_bound` after the
+    /// rescale by `q_top`), `sum_r max_l |sigma_l(D_r)|` of their encodings, and the unrescaled output scale.
+    fn stc_diagonals(&self, x: &CtMeta, msg_bound: f64, coeff_scale: f64) -> Result<([[f64; DEG_W]; DEG_W], f64, f64), String> {
+        if !(msg_bound > 0.0 && coeff_scale > 0.0) {
+            return Err("SlotToCoeff_W needs msg_bound > 0 and coeff_scale > 0".into());
+        }
+        let lvl = x.level;
+        if lvl < 2 {
+            return Err(format!("SlotToCoeff_W needs >= 2 limbs, ciphertext has {lvl}"));
+        }
+        let ring = self.eng.ring;
+        let work_scale = self.eng.default_scale();
+        let q_top = ring.pr[lvl - 1].p as f64;
+        // Output coefficient = work_scale * factor * x.scale * v after the rescale by `q_top`.
+        let factor = coeff_scale / (work_scale * x.scale * msg_bound);
+        let diags = slot_to_coeff_w_diagonals(factor);
+        let omega = gaussian_period_values();
+        let d_slot_sum: f64 = (0..DEG_W)
+            .map(|r| {
+                (0..DEG_W)
+                    .map(|l| {
+                        let (re, im) = omega[(l + ((l + r) % DEG_W) % 9) % DEG_W];
+                        0.5 * re.hypot(im)
+                    })
+                    .fold(0.0f64, f64::max)
+            })
+            .sum::<f64>()
+            * (factor * work_scale * q_top).abs();
+        Ok((diags, d_slot_sum, coeff_scale * q_top))
+    }
+
+    /// Bookkeeping of `SlotToCoeff_W` before its rescale, bounded in the canonical embedding as `CoeffToSlot_W` is:
+    /// `sigma_l(sum_r D_r rho^r(m + e)) = sum_r sigma_l(D_r) sigma_{l+r}(m + e)`, so the input and baby key-switching
+    /// errors grow by `sum_r max_l |sigma_l(D_r)|`; the integer rounding `delta_r` of each encoded `D_r` (`X`-constant,
+    /// `|delta_r|_inf <= 1/2`, `|sigma(delta_r)| <= phi_inf / 2`) multiplies the whole input phase; the giant steps add one
+    /// key switch and one `ModDown` rounding each. The coefficient error is `phi_inv_inf` times the slot error.
+    fn stc_raw_meta(&self, x: &CtMeta, plan: CoeffToSlotWPlan, key: &KsKey, d_slot_sum: f64, raw_scale: f64) -> CtMeta {
+        let ring = self.eng.ring;
+        let phi_inf = self.eng.enc.phi_inf_norm();
+        let ks_slot = switch_slot_error(ring, key, phi_inf, x.s_can_bound, x.level);
+        let phase_slot = x.scale * x.slot_msg_bound + x.slot_err_bound;
+        let slot_err = d_slot_sum * (x.slot_err_bound + (plan.baby - 1) as f64 * ks_slot)
+            + DEG_W as f64 * 0.5 * phi_inf * phase_slot
+            + 2.0 * plan.giant as f64 * ks_slot;
+        CtMeta {
+            scale: raw_scale,
+            slot_msg_bound: 1.0,
+            slot_err_bound: slot_err,
+            err_bound: self.eng.enc.phi_inv_inf_norm() * slot_err,
+            ..*x
+        }
+    }
+
+    /// `KS(sk_dense -> sk_sparse)` of a level-`1` ciphertext by the gadget key, returning per-channel centered
+    /// coefficient vectors `(b, a)` modulo `q_0` under `sk_sparse`. Adds at most [`DenseToSparseKey::noise_bound`].
+    #[allow(clippy::type_complexity)]
+    pub fn key_switch_dense_to_sparse(&self, x: &CkksChannelCt, key: &DenseToSparseKey) -> Result<(Vec<Vec<i64>>, Vec<Vec<i64>>), String> {
+        let ring = self.eng.ring;
+        let pr0 = &ring.pr[0];
+        if x.level() != 1 || key.q0 != pr0.p {
+            return Err(format!("dense-to-sparse switch needs a level-1 ciphertext modulo the key's q_0, got level {}", x.level()));
+        }
+        let (k, rl, q0, ctx) = (x.ct.k, ring.rlen(), pr0.p, pr0.ctx());
+        let out: Vec<Option<(Vec<i64>, Vec<i64>)>> = par_map(k, |c| {
+            let mut a_c = x.ct.a[0][c * rl..(c + 1) * rl].to_vec();
+            ring.inv_r(0, &mut a_c);
+            let mut digs = vec![vec![0i64; rl]; key.digits];
+            let mut tmp = vec![0i64; key.digits];
+            for (t, &v) in a_c.iter().enumerate() {
+                if !balanced_digits(pr0.centered(v), key.base_bits, &mut tmp) {
+                    return None;
+                }
+                for (i, &d) in tmp.iter().enumerate() {
+                    digs[i][t] = d;
+                }
+            }
+            let mut acc_b = x.ct.b[0][c * rl..(c + 1) * rl].to_vec();
+            let mut acc_a = vec![0u64; rl];
+            for (i, dig) in digs.iter().enumerate() {
+                let mut dv: Vec<u64> = dig.iter().map(|&z| pr0.from_i64(z)).collect();
+                ring.fwd_r(0, &mut dv);
+                for t in 0..rl {
+                    let yb = acc_b[t] + ctx.mul(dv[t], key.b[i][t]);
+                    acc_b[t] = if yb >= q0 { yb - q0 } else { yb };
+                    let ya = acc_a[t] + ctx.mul(dv[t], key.a[i][t]);
+                    acc_a[t] = if ya >= q0 { ya - q0 } else { ya };
+                }
+            }
+            ring.inv_r(0, &mut acc_b);
+            ring.inv_r(0, &mut acc_a);
+            Some((acc_b.iter().map(|&v| pr0.centered(v)).collect(), acc_a.iter().map(|&v| pr0.centered(v)).collect()))
+        });
+        let mut bs = Vec::with_capacity(k);
+        let mut as_ = Vec::with_capacity(k);
+        for o in out {
+            let (b, a) = o.ok_or("gadget decomposition needs more digits for q_0")?;
+            bs.push(b);
+            as_.push(a);
+        }
+        Ok((bs, as_))
+    }
+
+    /// Server-side level refresh of an exhausted `X`-constant ciphertext (`>= 2` limbs, slot pairs holding `v_w` with
+    /// `|v| <= msg_bound`, which the caller certifies from the public circuit as the ingress client certifies `|v| <= 1`):
+    /// `SlotToCoeff_W` onto the gap-rich ingress scale, `KS(sk_dense -> sk_sparse)` modulo `q_0`, then
+    /// `ModRaise -> KS(sk_sparse -> sk_dense) -> Trace_X -> CoeffToSlot_W -> EvalMod` (the `spec` strip at gap
+    /// `GAP_FULL_DENOM 2^k`). Returns a ciphertext at `L - 1 - spec.mul_depth()` limbs encrypting the same `v_w`.
+    /// No client interaction: the keys were published at session setup.
+    ///
+    /// `k` is the smallest exponent with `msg_bound <= 2^k` for which the worst-case phase stays inside the strip's
+    /// fitted interval at the largest wrap: `msg_bound / 2^k + GAP_FULL_DENOM e_0 / q_0 <= 1`, `e_0` the bookkeeping
+    /// bound after `SlotToCoeff_W` plus [`DenseToSparseKey::noise_bound`]. With `2^k` a power of two the strip's final
+    /// multiplier `(gap / 2 pi)(2 c^2 - 1)` stays an exact integer.
+    pub fn refresh_levels(
+        &self,
+        x: &CkksChannelCt,
+        key: &DenseToSparseKey,
+        h_hamming: usize,
+        spec: &WrapStripSpec,
+        msg_bound: f64,
+    ) -> Result<(CkksChannelCt, RefreshStats), String> {
+        let ring = self.eng.ring;
+        let (n, q0) = (ring.n, ring.pr[0].p);
+        if !(msg_bound.is_finite() && msg_bound > 0.0) {
+            return Err("refresh needs a finite msg_bound > 0".into());
+        }
+        if x.level() < 2 {
+            return Err(format!("refresh needs >= 2 limbs (1 for SlotToCoeff_W), ciphertext has {}", x.level()));
+        }
+        let src = if x.level() > 2 {
+            let cand = CtMeta { level: 2, ..x.meta() };
+            self.eng.check_meta_budget(&cand).map_err(|e| format!("refresh input does not fit Q_2 / 2: {e}"))?;
+            self.eng.drop_level_to(x, 2)
+        } else {
+            x.clone()
+        };
+        let plan = self.keys.cts_plan;
+        let coeff_scale = q0 as f64 / GAP_FULL_DENOM;
+        let k_min = msg_bound.log2().ceil().max(0.0) as u32;
+        let mut chosen = None;
+        for k in k_min..=REFRESH_MAX_GAP_LOG2 {
+            let b_v = (1u64 << k) as f64;
+            let Ok(m) = self.slot_to_coeff_w_meta(&src.meta(), plan, b_v, coeff_scale) else { continue };
+            let e0 = m.err_bound + key.noise_bound(ring);
+            let fill = msg_bound / b_v + GAP_FULL_DENOM * e0 / q0 as f64;
+            if fill <= 1.0 {
+                chosen = Some((k, e0, fill));
+                break;
+            }
+        }
+        let (k, e0, fill) = chosen.ok_or_else(|| {
+            format!("no gap 2^k (k <= {REFRESH_MAX_GAP_LOG2}) keeps the refresh phase of |v| <= {msg_bound} inside the strip's interval")
+        })?;
+        let b_v = (1u64 << k) as f64;
+        // 1. `SlotToCoeff_W` straight onto level 1 at `q_0 / GAP_FULL_DENOM` per unit of `v / 2^k`.
+        let one = self.slot_to_coeff_w(&src, plan, b_v, coeff_scale)?;
+        // 2. `KS(sk_dense -> sk_sparse)` modulo `q_0`.
+        let (b_c, a_c) = self.key_switch_dense_to_sparse(&one, key)?;
+        // 3. The ingress uplift with the refresh's error bound.
+        let cur = self.raise_encap_trace_centered(&b_c, &a_c, h_hamming, n, e0)?;
+        let x_slot = self.coeff_to_slot_w(&cur, plan, cts_w_diag_scale(n, q0, spec))?;
+        let mut out = self.eval_wrap_strip(&x_slot, spec, GAP_FULL_DENOM * b_v)?;
+        out.slot_msg_bound *= b_v;
+        Ok((out, RefreshStats { gap_log2: k, ingress_err_bound: e0, interval_fill: fill }))
+    }
+}
+
+/// Largest gap exponent [`PartialUpliftServer::refresh_levels`] tries.
+pub const REFRESH_MAX_GAP_LOG2: u32 = 16;
+
+/// What [`PartialUpliftServer::refresh_levels`] chose and certified.
+#[derive(Clone, Copy, Debug)]
+pub struct RefreshStats {
+    /// The gap exponent `k` (strip gap `GAP_FULL_DENOM 2^k`).
+    pub gap_log2: u32,
+    /// Worst-case coefficient error of the `1`-limb sparse-key ciphertext modulo `q_0`.
+    pub ingress_err_bound: f64,
+    /// `msg_bound / 2^k + GAP_FULL_DENOM e_0 / q_0`, at most `1`.
+    pub interval_fill: f64,
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::c127_coeff_gemm::CkksEngine;
+    use crate::partial_uplift::OneShotUpliftClient;
+    use crate::single_server_fhe::{AccuracyMetrics, GatedFfnWeights, ProfilePolicy, SingleServerEvaluator, SingleServerProfile};
+
+    /// Centered coefficients of `b + a s` on limb `0` for every channel (`[c][w n + i]`).
+    fn phase_coeffs(ring: &C127Ring, b: &[u64], a: &[u64], s_eval0: &[u64], k: usize) -> Vec<Vec<i64>> {
+        let (rl, pr0) = (ring.rlen(), &ring.pr[0]);
+        (0..k)
+            .map(|c| {
+                let mut v: Vec<u64> = (0..rl)
+                    .map(|t| {
+                        let y = b[c * rl + t] + pr0.ctx().mul(a[c * rl + t], s_eval0[t]);
+                        if y >= pr0.p { y - pr0.p } else { y }
+                    })
+                    .collect();
+                ring.inv_r(0, &mut v);
+                v.into_iter().map(|x| pr0.centered(x)).collect()
+            })
+            .collect()
+    }
+
+    fn values(channels: usize, seed: u64) -> Vec<f64> {
+        let mut st = seed;
+        (0..channels * 9)
+            .map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((st >> 33) as i64 % 49) - 24) as f64 / 32.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn balanced_gadget_digits_cover_every_centered_30_bit_residue() {
+        let q0 = (1u64 << 30) - 35;
+        for base_bits in [2u32, 3, 5, 8, 16] {
+            let d = gadget_digits(q0, base_bits);
+            let mut out = vec![0i64; d];
+            for x in [0i64, 1, -1, (q0 / 2) as i64, -((q0 / 2) as i64), 12345, -987654321] {
+                assert!(balanced_digits(x, base_bits, &mut out), "x = {x}, base 2^{base_bits}");
+                let half = 1i64 << (base_bits - 1);
+                assert!(out.iter().all(|&v| (-half..half).contains(&v)));
+                let back = out.iter().rev().fold(0i64, |acc, &v| (acc << base_bits) + v);
+                assert_eq!(back, x);
+            }
+        }
+    }
+
+    /// Eight gated FFN layers on one `OneShotEphemeral` request with one server-side refresh and no client message
+    /// between ingress and egress: the uplift lands at level `L - 1 - depth`, four layers exhaust it to level `2`
+    /// (a fifth is refused), `SlotToCoeff_W` and the dense-to-sparse switch stay within their bookkeeping bounds
+    /// (measured with the secret keys), the refresh restores the uplift level with positive `Q / 2` headroom, four
+    /// more layers run, and the egress decrypts to the cleartext network.
+    #[test]
+    fn server_side_evalmod_refresh_restores_levels_for_an_eight_layer_network() {
+        // 19 data limbs: 19 -> 18 (CtS) -> 10 (tail-free `P_8 + 4` strip, `K = 6 = deterministic_wrap_bound(10)`)
+        // -> 2 (4 GDN) -> refresh -> 10 -> 2 (4 GDN) -> 1 (egress).
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 19, l_special: 3, limbs_per_rescale: 1 };
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let (sc, half, n, rl) = (eng.enc.slot_count(), eng.enc.seq_cap(), ring.n, ring.rlen());
+        let seeds = SeedSource::FixedForBenchmark(b"c127-evalmod-refresh");
+        let h = 10;
+        let (client, keys) =
+            OneShotUpliftClient::new(&eng, profile, ProfilePolicy::AllowNonProductionForTestsAndBenchmarks, h, 1, &seeds).unwrap();
+        let d2s = client.gen_dense_to_sparse_key(5, &seeds).unwrap();
+        assert_eq!(d2s.digits, gadget_digits(ring.pr[0].p, 5));
+        let server = PartialUpliftServer::new(&eng, &keys);
+        let ffn = SingleServerEvaluator::new(&eng, &keys.ckks, 1);
+        let spec = WrapStripSpec::for_sparse_h32_hi_prec();
+        assert_eq!(spec.max_wrap(), crate::partial_uplift::deterministic_wrap_bound(h));
+        let (d_model, d_ff) = (4usize, 8usize);
+        let layers: Vec<GatedFfnWeights> = (0..8)
+            .map(|l| GatedFfnWeights::deterministic(d_model, d_ff, 64.0, 14, true, format!("refresh-gdn-{l}").as_bytes()))
+            .collect();
+        let x_vals = values(d_model, 0x0E7A_1D0D);
+        let ct1 = client.encrypt_1limb_gap_rich(&x_vals, d_model, GAP_FULL_DENOM, &seeds).unwrap();
+        let mut want = vec![0.0f64; d_model * sc];
+        for c in 0..d_model {
+            for w in 0..9 {
+                for t in 0..half {
+                    want[c * sc + (2 * w) * half + t] = x_vals[c * 9 + w];
+                    want[c * sc + (2 * w + 1) * half + t] = x_vals[c * 9 + w];
+                }
+            }
+        }
+
+        let mut cur = server.uplift_1limb_to_fast30(&ct1, &spec).unwrap();
+        let fresh_level = cur.level();
+        assert_eq!(fresh_level, ring.l - 1 - spec.mul_depth());
+        let mut done = 0usize;
+        while cur.level() > 2 {
+            cur = ffn.eval_ffn_layer(&cur, &layers[done]).unwrap();
+            want = layers[done].forward_clear(&want, sc);
+            done += 1;
+        }
+        assert_eq!((done, cur.level()), (4, 2));
+        assert!(ffn.eval_ffn_layer(&cur, &layers[done]).is_err(), "level 2 must refuse a further layer");
+        let before = eng.try_decrypt_channels(client.sk_dense_for_tests(), &cur).unwrap();
+        let acc_before = AccuracyMetrics::compute(&before, &want);
+        // The circuit's public activation bound at the refresh point (here read off the cleartext network).
+        let max_v = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let msg_bound = max_v * 1.05;
+
+        // `SlotToCoeff_W` alone: coefficient `(w, X^0)` holds `(q_0 / gap) v_w / 2^k`, every other coefficient only
+        // noise, all within the bookkeeping's `err_bound`.
+        let q0 = ring.pr[0].p;
+        let b_v = 1.0;
+        let one = server.slot_to_coeff_w(&cur, keys.cts_plan, b_v, q0 as f64 / GAP_FULL_DENOM).unwrap();
+        assert_eq!(one.level(), 1);
+        assert_eq!(one.meta(), server.slot_to_coeff_w_meta(&cur.meta(), keys.cts_plan, b_v, q0 as f64 / GAP_FULL_DENOM).unwrap());
+        let coeffs = phase_coeffs(&ring, &one.ct.b[0], &one.ct.a[0], &client.sk_dense_for_tests().s_eval[0], d_model);
+        let mut stc_err = 0.0f64;
+        for (c, cv) in coeffs.iter().enumerate() {
+            for (idx, &z) in cv.iter().enumerate() {
+                let (w, i) = (idx / n, idx % n);
+                // The slot value of `v_w` is the same in every `X`-slot and both slots of its pair.
+                let v = if i == 0 && w < 9 { before[c * sc + (2 * w) * half] } else { 0.0 };
+                stc_err = stc_err.max((z as f64 - one.scale * v / b_v).abs());
+            }
+        }
+        assert!(stc_err <= one.err_bound, "SlotToCoeff_W error {stc_err:.3e} exceeds its bound {:.3e}", one.err_bound);
+
+        // `KS(sk_dense -> sk_sparse)` modulo `q_0`: the same phase under the sparse key, within `noise_bound`.
+        let (b_c, a_c) = server.key_switch_dense_to_sparse(&one, &d2s).unwrap();
+        let to_eval = |v: &[i64]| -> Vec<u64> {
+            let mut e: Vec<u64> = v.iter().map(|&z| ring.pr[0].from_i64(z)).collect();
+            ring.fwd_r(0, &mut e);
+            e
+        };
+        let flat = |vs: &[Vec<i64>]| -> Vec<u64> { vs.iter().flat_map(|v| to_eval(v)).collect() };
+        let sparse = phase_coeffs(&ring, &flat(&b_c), &flat(&a_c), &client.sk_sparse_for_tests().s_eval[0], d_model);
+        let ks_err = (0..d_model).flat_map(|c| (0..rl).map(move |t| (c, t))).fold(0.0f64, |m, (c, t)| m.max((sparse[c][t] - coeffs[c][t]).abs() as f64));
+        assert!(ks_err <= d2s.noise_bound(&ring), "dense-to-sparse switch error {ks_err} exceeds {}", d2s.noise_bound(&ring));
+
+        eprintln!(
+            "refresh pre-switch: |v| <= {max_v:.3}, SlotToCoeff err {stc_err:.3e} / bound {:.3e} (slot bound {:.3e}, input slot err {:.3e} at scale {:.3e}), \
+             KS err {ks_err} / bound {:.0}, q_0 / gap = {:.3e}",
+            one.err_bound,
+            one.slot_err_bound,
+            cur.slot_err_bound,
+            cur.scale,
+            d2s.noise_bound(&ring),
+            q0 as f64 / GAP_FULL_DENOM
+        );
+        // The refresh, end to end.
+        let (refreshed, stats) = server.refresh_levels(&cur, &d2s, h, &spec, msg_bound).unwrap();
+        assert!(stats.interval_fill <= 1.0);
+        let k_log2 = stats.gap_log2;
+        let b_v = (1u64 << k_log2) as f64;
+        assert_eq!(refreshed.level(), fresh_level, "refresh must restore the uplift level");
+        let headroom = eng.check_modulus_budget(&refreshed).unwrap();
+        assert!(headroom > 0.0, "refreshed ciphertext has no Q / 2 headroom");
+        let after = eng.try_decrypt_channels(client.sk_dense_for_tests(), &refreshed).unwrap();
+        let acc_after = AccuracyMetrics::compute(&after, &want);
+        assert!(acc_after.cosine_similarity > 0.995, "refresh cos = {:.6} (before {:.6})", acc_after.cosine_similarity, acc_before.cosine_similarity);
+        assert!(
+            acc_after.max_abs_err <= acc_before.max_abs_err + 0.05 * b_v,
+            "refresh max_err {:.3e} (before {:.3e}, bound 2^{k_log2})",
+            acc_after.max_abs_err,
+            acc_before.max_abs_err
+        );
+
+        cur = refreshed;
+        while done < layers.len() && cur.level() > 2 {
+            cur = ffn.eval_ffn_layer(&cur, &layers[done]).unwrap();
+            want = layers[done].forward_clear(&want, sc);
+            done += 1;
+        }
+        assert_eq!(done, 8, "the refresh must carry the network past its 4-layer budget");
+        let egress = server.mod_switch_egress_to_1limb(&cur).unwrap();
+        let got = client.decrypt_once_egress(&egress, d_model, egress.level(), egress.scale).unwrap();
+        let acc = AccuracyMetrics::compute(&got, &want);
+        eprintln!(
+            "refresh: {stats:?}, SlotToCoeff err {stc_err:.3e} / bound {:.3e}, KS err {ks_err} / bound {:.0}, \
+             headroom {headroom:.1} bits, cos before / after / final = {:.6} / {:.6} / {:.6}, final max_err {:.3e}",
+            one.err_bound,
+            d2s.noise_bound(&ring),
+            acc_before.cosine_similarity,
+            acc_after.cosine_similarity,
+            acc.cosine_similarity,
+            acc.max_abs_err
+        );
+        assert!(acc.cosine_similarity > 0.99, "8-layer refreshed network cos = {:.6}, max_err = {:.3e}", acc.cosine_similarity, acc.max_abs_err);
     }
 }

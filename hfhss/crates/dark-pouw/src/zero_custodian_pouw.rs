@@ -1296,9 +1296,14 @@ impl ClientSettledSketch {
             return Err(ZcReject::Product);
         }
         let ctx = lp.query_context(rows);
+        let Some(output_digest) = crate::bonsai_ternary_pouw::q5_lift_output_digest(&pending.b_c, y5, rows, k, n) else {
+            self.erase();
+            return Err(ZcReject::Product);
+        };
         let statement = SettledStatement {
             relation: SettledRelation::Q5Lift, m: rows, k, n, a_abs_max: H5,
-            a_digest: signed_operand_digest(&pending.b_c, rows, k, H5), w_digest: self.w_digest, context: ctx,
+            a_digest: signed_operand_digest(&pending.b_c, rows, k, H5), w_digest: self.w_digest, output_digest,
+            context: ctx,
         };
         Ok(Settled::issue(y5.to_vec(), statement))
     }

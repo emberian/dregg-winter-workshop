@@ -59,7 +59,7 @@ fn fixed(id: usize) -> PartySeeds {
 }
 
 fn secret(i: usize) -> SeatSecret {
-    SeatSecret::from_seeds(&[i as u8 + 31; 32], &[i as u8 + 131; 32])
+    SeatSecret::from_seeds(&[i as u8 + 31; dark_3pc_core::net::tcp::ED448_SEED_BYTES], &[i as u8 + 131; 32])
 }
 
 fn bind() -> (TcpListener, SocketAddr) {

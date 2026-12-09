@@ -91,6 +91,7 @@
 //! accumulates it per element as `trunc_rns` does. Nothing reveals `A + B` beyond `cpub`.
 
 use super::rnsgates::{check_layout, Au2, Au2Ext, Fld, FP, FQ};
+use crate::net::RoundFrames;
 use super::*;
 use dark_nonlin::field61::{fp61_dot_lazy, fp61_dot_rot};
 use dark_nonlin::rns_trunc::{crt_centered, m61_from_i128, m61_reduce128, output_public, p61_inv_mod_m61, pair_mask, RnsTruncParams, MASK_BITS, M61, MODULUS};
@@ -447,6 +448,11 @@ impl Batch {
 /// The coin seed of a batch as two words below `p61` (so they pass the reduced-word checks of the opening round).
 fn coin_words(st: &mut Stream) -> [u64; 2] {
     [st.fp(), st.fp()]
+}
+
+/// A batch's square coefficients `omega_j = gamma_tgt(j) coef_j` in one plane.
+fn batch_omega(bt: &BatchExt, g: &[u64], q: bool) -> Vec<u64> {
+    bt.tgt.iter().zip(&bt.coef).map(|(&k, &cf)| if q { FQ::mul(g[k], FQ::from_i128(cf as i128)) } else { FP::mul(g[k], FP::from_i128(cf as i128)) }).collect()
 }
 
 /// The batch coins `gamma` (per plane) from the coin seed's words.
@@ -1870,6 +1876,11 @@ impl Party {
         let bits = part2_ext(&dealt, 0..n * nbit);
 
         let tested = self.checks.bind;
+        // With the hint point check and dealt square tuples, the four trials' pair openings and batch-zero checks are
+        // independent: they share three rounds ([`Party::spline_checks_ext2`]) instead of five per trial.
+        let batched = hint && !self.dealer_free;
+        let mut opens: Vec<(usize, Au2Ext, bool)> = Vec::new();
+        let mut checks: Vec<(BatchExt, usize, Option<(Vec<u64>, Vec<u64>)>)> = Vec::new();
 
         for (trial, (forms, chp, chq)) in views.into_iter().enumerate() {
             let sc = &forms[1..13];
@@ -1882,10 +1893,12 @@ impl Party {
                 let mut st = Stream::new(&self.pair[other], ["rs2e/xcoin/0", "rs2e/xcoin/1", "rs2e/xcoin/2", "rs2e/xcoin/3"][trial], c);
                 coins(&mut st, n)
             };
-            let bk = self.checks.mac;
-            self.checks.mac = bk && tested;
-            self.open_pair2_ext2(d, &comb2_ext(&sc[0], &gxp, &gxq).add(&rho));
-            self.checks.mac = bk;
+            let opened = comb2_ext(&sc[0], &gxp, &gxq).add(&rho);
+            if batched {
+                opens.push((d, opened, tested));
+            } else {
+                self.spline_checks_ext2(&[(d, opened, tested)], (d + 2) % 3, &[]);
+            }
 
             let (sbits, rlow, cbit) = if fb == 0 {
                 (Au2Ext::zeros(n), Au2Ext::zeros(n), Au2Ext::zeros(n))
@@ -1950,9 +1963,18 @@ impl Party {
                 }
                 // A linear combination of base values by an extension vector has
                 // two base coordinates. Check both with fresh square masks.
-                self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv.clone());
-                self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv);
+                if batched {
+                    checks.push((bt, known, kv));
+                } else {
+                    self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv.clone());
+                    self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv);
+                }
             }
+        }
+        if batched {
+            let bzs: Vec<(&BatchExt, usize, Option<(Vec<u64>, Vec<u64>)>)> =
+                checks.iter().flat_map(|(bt, known, kv)| [(bt, *known, kv.clone()), (bt, *known, kv.clone())]).collect();
+            self.spline_checks_ext2(&opens, (d + 2) % 3, &bzs);
         }
         self.spline_bound += n as u64;
         self.rns_stat_dist += n as f64 * 2f64.powi(vb as i32 + 1 - MASK_BITS as i32);
@@ -2094,26 +2116,190 @@ impl Party {
         (Au { v: sh, m: m0 }, m1)
     }
 
-    fn open_pair2_ext2(&mut self, d: usize, w: &Au2Ext) {
-        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+    /// The spline's independent check steps in three rounds instead of one per step: the pair openings `opens`
+    /// (`(d, w, mac_checked)`: `w` opened between `d`'s evaluators, its MACs recorded for the next flush when
+    /// `mac_checked`) and the dealt batch-zero checks `bzs` (`(batch, known, known shares at a')`, square tuples from
+    /// `dealer`). Round 1 (offline): every check's square tuples. Round 2: every opening half, every batched square
+    /// opening with its coin words, every dealer hand-over. Round 3: every zero test, which needs round 2's coins. Each
+    /// value is opened, recorded and zero-tested exactly as in its own sequential run; the call and hand-over counters
+    /// are drawn in the sequential order (call, batch-opening hand-over, zero-test call, its hand-over), so pads, coins
+    /// and zero-test dealers are the sequential ones.
+    fn spline_checks_ext2(&mut self, opens: &[(usize, Au2Ext, bool)], dealer: usize, bzs: &[(&BatchExt, usize, Option<(Vec<u64>, Vec<u64>)>)]) {
+        assert!(bzs.is_empty() || !self.dealer_free, "spline_checks_ext2 batches dealt square tuples only");
         let me = self.id;
-        if me == d {
-            return;
+        struct Bz {
+            c: u64,
+            t: usize,
+            a1: usize,
+            b1: usize,
+            hc_bo: u64,
+            zd: usize,
+            hc_zt: u64,
         }
-        let n = w.len();
-        let other = if me == a { b } else { a };
-        let mut mine = w.p.v.clone();
-        mine.extend_from_slice(&w.q.v);
-        let th = wire_value(dec_words(&self.net.exchange(vec![(other, enc_u64(&mine))], &[other], Traffic::Online).pop().unwrap()));
-        check_layout(&th, &[(n, P61), (n, M61)], "ext2 pair opening half");
-        let op = FP::vadd(&w.p.v, &th[..n]);
-        let oq = FQ::vadd(&w.q.v, &th[n..]);
-        self.record_p_ext2(d, &op, &w.p.m, &w.p_m1);
-        self.record_q_ext2(d, &oq, &w.q.m, &w.q_m1);
+        let runs: Vec<Bz> = bzs
+            .iter()
+            .map(|_| {
+                let (c, t, a1, b1) = self.begin(Some(dealer));
+                let hc_bo = self.next_hand();
+                let (_, zd, _, _) = self.begin(None);
+                let hc_zt = self.next_hand();
+                Bz { c, t, a1, b1, hc_bo, zd, hc_zt }
+            })
+            .collect();
+
+        // ---- round 1 (offline): the dealer's square tuples to b' ----
+        let mut deal = RoundFrames::default();
+        let mut dealt_at = Vec::with_capacity(bzs.len());
+        let mut coins_t = Vec::with_capacity(bzs.len());
+        for (r, &(bt, _, _)) in runs.iter().zip(bzs) {
+            let (m, nw) = (bt.sq.len(), bt.lin.len());
+            if me == r.t {
+                let w = coin_words(&mut Stream::new(&self.pair[r.b1], "rs2e/bcoin", r.c));
+                let (gp, gq) = batch_coins(&w, r.c, nw);
+                let mut off = Vec::with_capacity(2 * (2 * m + 3));
+                self.deal_batch_sq_ext2::<FP>(r.a1, r.b1, r.c, &batch_omega(bt, &gp, false), &mut off);
+                self.deal_batch_sq_ext2::<FQ>(r.a1, r.b1, r.c, &batch_omega(bt, &gq, true), &mut off);
+                self.dealt_elements.fetch_add((2 * (m + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
+                deal.send(r.b1, enc_u64(&off));
+                coins_t.push(Some((gp, gq)));
+                dealt_at.push(None);
+            } else {
+                coins_t.push(None);
+                dealt_at.push((me == r.b1).then(|| deal.expect(r.t)));
+            }
+        }
+        let mut dealt = self.net.exchange_frames(deal, Traffic::Offline);
+
+        // ---- round 2: opening halves, batched square openings with their coin words, dealer hand-overs ----
+        let mut on = RoundFrames::default();
+        let mut open_at = Vec::with_capacity(opens.len());
+        for (d, w, _) in opens {
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            if me == *d {
+                open_at.push(None);
+                continue;
+            }
+            let other = if me == a { b } else { a };
+            let mut mine = w.p.v.clone();
+            mine.extend_from_slice(&w.q.v);
+            on.send(other, enc_u64(&mine));
+            open_at.push(Some(on.expect(other)));
+        }
+        type SqPlane = (Vec<u64>, Vec<u64>, Vec<u64>, u64, u64, u64);
+        struct Eval {
+            p: SqPlane,
+            q: SqPlane,
+            mine: [u64; 2],
+            xma: Au2Ext,
+            own: [Vec<u64>; 2],
+            fd_at: (usize, usize),
+            th_at: (usize, usize),
+        }
+        let mut evals: Vec<Option<Eval>> = Vec::with_capacity(bzs.len());
+        for (k, (r, (bt, known, kv))) in runs.iter().zip(bzs).enumerate() {
+            let m = bt.sq.len();
+            if me == r.t {
+                let (to_a, to_b) = self.batch_open_dealer_msgs_ext2(r.a1, r.b1, &bt.sq, *known, r.hc_bo);
+                on.send(r.a1, to_a);
+                on.send(r.b1, to_b);
+                evals.push(None);
+                continue;
+            }
+            let lead = me == r.a1;
+            let msg = match dealt_at[k] {
+                None => Vec::new(),
+                Some(at) => {
+                    let v = wire_value(dec_words(&dealt.take(at)));
+                    check_layout(&v, &[(2 * m + 3, P61), (2 * m + 3, M61)], "ext2 batched square tuples");
+                    v
+                }
+            };
+            let mut pos = 0;
+            let p = self.recv_batch_sq_ext2::<FP>(r.t, r.c, m, &msg, &mut pos);
+            let q = self.recv_batch_sq_ext2::<FQ>(r.t, r.c, m, &msg, &mut pos);
+            assert_eq!(pos, msg.len());
+            let mine = if lead { [0, 0] } else { coin_words(&mut Stream::new(&self.pair[r.t], "rs2e/bcoin", r.c)) };
+            let xma = Au2Ext {
+                p: Au { v: FP::vsub(&bt.sq.p.v, &p.0), m: FP::vsub(&bt.sq.p.m, &p.1) },
+                q: Au { v: FQ::vsub(&bt.sq.q.v, &q.0), m: FQ::vsub(&bt.sq.q.m, &q.1) },
+                p_m1: FP::vsub(&bt.sq.p_m1, &p.2),
+                q_m1: FQ::vsub(&bt.sq.q_m1, &q.2),
+            };
+            let (send, own) = self.batch_open_send_ext2(r.t, &xma, *known, kv.as_ref(), &mine, bt.open_tamper, r.hc_bo);
+            let other = if lead { r.b1 } else { r.a1 };
+            on.send(other, enc_u64(&send));
+            let fd_at = on.expect(r.t);
+            let th_at = on.expect(other);
+            evals.push(Some(Eval { p, q, mine, xma, own, fd_at, th_at }));
+        }
+        let mut got = self.net.exchange_frames(on, Traffic::Online);
+
+        for ((d, w, mac_checked), at) in opens.iter().zip(open_at) {
+            let Some(at) = at else { continue };
+            let n = w.len();
+            let th = wire_value(dec_words(&got.take(at)));
+            check_layout(&th, &[(n, P61), (n, M61)], "ext2 pair opening half");
+            let op = FP::vadd(&w.p.v, &th[..n]);
+            let oq = FQ::vadd(&w.q.v, &th[n..]);
+            let bk = self.checks.mac;
+            self.checks.mac = bk && *mac_checked;
+            self.record_p_ext2(*d, &op, &w.p.m, &w.p_m1);
+            self.record_q_ext2(*d, &oq, &w.q.m, &w.q_m1);
+            self.checks.mac = bk;
+        }
+        let mut zs = Vec::with_capacity(bzs.len());
+        for ((r, (bt, known, _)), (ev, g)) in runs.iter().zip(bzs).zip(evals.into_iter().zip(coins_t)) {
+            let nw = bt.lin.len();
+            let Some(ev) = ev else {
+                let (gp, gq) = g.expect("the dealer's coins");
+                zs.push(comb2_ext(&bt.lin, &gp, &gq));
+                continue;
+            };
+            let lead = me == r.a1;
+            let (fd, th) = (got.take(ev.fd_at), got.take(ev.th_at));
+            let (ep, mep0, mep1, eq, meq0, meq1, ex) = self.batch_open_finish_ext2(r.t, &ev.xma, *known, r.hc_bo, ev.own, &fd, &th, ev.mine.len());
+            self.record_p_ext2(r.t, &ep, &mep0, &mep1);
+            self.record_q_ext2(r.t, &eq, &meq0, &meq1);
+            let w = if lead { [ex[0], ex[1]] } else { ev.mine };
+            let (gp, gq) = batch_coins(&w, r.c, nw);
+            let mut z = comb2_ext(&bt.lin, &gp, &gq);
+            let (op, oq) = (batch_omega(bt, &gp, false), batch_omega(bt, &gq, true));
+            let (pa, pm0, pm1, ps, pms0, pms1) = ev.p;
+            let (qa, qm0, qm1, qs, qms0, qms1) = ev.q;
+            let (vp, mp0, mp1) = self.batch_sq_plane_ext2::<FP>(r.t, lead, &op, &ep, &pa, &pm0, &pm1, ps, pms0, pms1);
+            let (vq, mq0, mq1) = self.batch_sq_plane_ext2::<FQ>(r.t, lead, &oq, &eq, &qa, &qm0, &qm1, qs, qms0, qms1);
+            z.p.v[0] = FP::add(z.p.v[0], vp);
+            z.p.m[0] = FP::add(z.p.m[0], mp0);
+            z.p_m1[0] = FP::add(z.p_m1[0], mp1);
+            z.q.v[0] = FQ::add(z.q.v[0], vq);
+            z.q.m[0] = FQ::add(z.q.m[0], mq0);
+            z.q_m1[0] = FQ::add(z.q_m1[0], mq1);
+            zs.push(z);
+        }
+
+        // ---- round 3: the zero tests ----
+        let mut zt = RoundFrames::default();
+        let mut zt_at = Vec::with_capacity(zs.len());
+        for (r, z) in runs.iter().zip(&zs) {
+            let (za, zb) = ((r.zd + 1) % 3, (r.zd + 2) % 3);
+            if me == r.zd {
+                zt.send(za, enc_u64(&self.zero_test_msg_ext2(zb, r.hc_zt, z)));
+                zt_at.push(None);
+            } else {
+                zt_at.push((me == za).then(|| zt.expect(r.zd)));
+            }
+        }
+        let mut zgot = self.net.exchange_frames(zt, Traffic::Online);
+        for ((r, z), at) in runs.iter().zip(&zs).zip(zt_at) {
+            if me != r.zd {
+                let md = at.map(|at| zgot.take(at));
+                self.zero_test_record_ext2(r.zd, r.hc_zt, z, md.as_deref());
+            }
+        }
     }
 
     fn batch_zero2_ext2(&mut self, bt: &BatchExt, dealer: usize, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>) {
-        let (m, nw) = (bt.sq.len(), bt.lin.len());
+        let nw = bt.lin.len();
         if self.dealer_free {
             let sq_aw: ring::AwExt2 = (&bt.sq).into();
             let sq2 = self.square_a::<ring::ZmExt2>(&sq_aw).to_au2_ext();
@@ -2134,65 +2320,12 @@ impl Party {
             self.zero_test2_ext2(&z);
             return;
         }
-        let (c, t, a1, b1) = self.begin(Some(dealer));
-        let me = self.id;
-        let omega = |g: &[u64], q: bool| -> Vec<u64> {
-            bt.tgt.iter().zip(&bt.coef).map(|(&k, &cf)| if q { FQ::mul(g[k], FQ::from_i128(cf as i128)) } else { FP::mul(g[k], FP::from_i128(cf as i128)) }).collect()
-        };
-        let lin_part = |g: (&[u64], &[u64])| -> Au2Ext { comb2_ext(&bt.lin, g.0, g.1) };
-        if me == t {
-            let w = coin_words(&mut Stream::new(&self.pair[b1], "rs2e/bcoin", c));
-            let (gp, gq) = batch_coins(&w, c, nw);
-            let mut off = Vec::with_capacity(2 * (2 * m + 3));
-            self.deal_batch_sq_ext2::<FP>(a1, b1, c, &omega(&gp, false), &mut off);
-            self.deal_batch_sq_ext2::<FQ>(a1, b1, c, &omega(&gq, true), &mut off);
-            self.dealt_elements.fetch_add((2 * (m + 1)) as u64, std::sync::atomic::Ordering::Relaxed);
-            self.net.exchange(vec![(b1, enc_u64(&off))], &[], Traffic::Offline);
-            self.batch_open_dealer_ext2(a1, b1, &bt.sq, known);
-            let z = lin_part((&gp, &gq));
-            self.zero_test2_ext2(&z);
-            return;
-        }
-        let lead = me == a1;
-        let msg = if lead {
-            Vec::new()
-        } else {
-            let v = wire_value(dec_words(&self.net.exchange(Vec::new(), &[t], Traffic::Offline).pop().unwrap()));
-            check_layout(&v, &[(2 * m + 3, P61), (2 * m + 3, M61)], "ext2 batched square tuples");
-            v
-        };
-        let mut pos = 0;
-        let (alp, malp0, malp1, sp, msp0, msp1) = self.recv_batch_sq_ext2::<FP>(t, c, m, &msg, &mut pos);
-        let (alq, malq0, malq1, sq_, msq0, msq1) = self.recv_batch_sq_ext2::<FQ>(t, c, m, &msg, &mut pos);
-        assert_eq!(pos, msg.len());
-        let mine = if lead { [0, 0] } else { coin_words(&mut Stream::new(&self.pair[t], "rs2e/bcoin", c)) };
-        let xma = Au2Ext {
-            p: Au { v: FP::vsub(&bt.sq.p.v, &alp), m: FP::vsub(&bt.sq.p.m, &malp0) },
-            q: Au { v: FQ::vsub(&bt.sq.q.v, &alq), m: FQ::vsub(&bt.sq.q.m, &malq0) },
-            p_m1: FP::vsub(&bt.sq.p_m1, &malp1),
-            q_m1: FQ::vsub(&bt.sq.q_m1, &malq1),
-        };
-        let (ep, mep0, mep1, eq, meq0, meq1, ex) = self.batch_open_ext2(t, &xma, known, kv, &mine, bt.open_tamper);
-        self.record_p_ext2(t, &ep, &mep0, &mep1);
-        self.record_q_ext2(t, &eq, &meq0, &meq1);
-        let w = if lead { [ex[0], ex[1]] } else { mine };
-        let (gp, gq) = batch_coins(&w, c, nw);
-        let mut z = lin_part((&gp, &gq));
-        let (op, oq) = (omega(&gp, false), omega(&gq, true));
-        let (vp, mp0, mp1) = self.batch_sq_plane_ext2::<FP>(t, lead, &op, &ep, &alp, &malp0, &malp1, sp, msp0, msp1);
-        let (vq, mq0, mq1) = self.batch_sq_plane_ext2::<FQ>(t, lead, &oq, &eq, &alq, &malq0, &malq1, sq_, msq0, msq1);
-        z.p.v[0] = FP::add(z.p.v[0], vp);
-        z.p.m[0] = FP::add(z.p.m[0], mp0);
-        z.p_m1[0] = FP::add(z.p_m1[0], mp1);
-        z.q.v[0] = FQ::add(z.q.v[0], vq);
-        z.q.m[0] = FQ::add(z.q.m[0], mq0);
-        z.q_m1[0] = FQ::add(z.q_m1[0], mq1);
-        self.zero_test2_ext2(&z);
+        self.spline_checks_ext2(&[], dealer, &[(bt, known, kv)]);
     }
 
-    fn batch_open_dealer_ext2(&mut self, a1: usize, b1: usize, x: &Au2Ext, known: usize) {
+    /// The dealer's hand-overs of a batched square opening: `(to a', to b')`.
+    fn batch_open_dealer_msgs_ext2(&self, a1: usize, b1: usize, x: &Au2Ext, known: usize, hc: u64) -> (Vec<u8>, Vec<u8>) {
         let m = x.len();
-        let hc = self.next_hand();
         let mut to_a = Vec::with_capacity(2 * (3 * m - known));
         let mut to_b = Vec::with_capacity(2 * (m - known));
         for q in [false, true] {
@@ -2209,24 +2342,24 @@ impl Party {
             to_a.extend(sub(xm1, &kap1));
             to_b.extend(sub(&xv[known..], &ka));
         }
-        self.net.exchange(vec![(a1, enc_u64(&to_a)), (b1, enc_u64(&to_b))], &[], Traffic::Online);
+        (enc_u64(&to_a), enc_u64(&to_b))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn batch_open_ext2(
+    /// An evaluator's half of a batched square opening (padded past the first `known` entries), followed by `extra`;
+    /// and its own unpadded shares per plane.
+    #[allow(clippy::too_many_arguments)]
+    fn batch_open_send_ext2(
         &mut self,
         t: usize,
         x: &Au2Ext,
         known: usize,
-        kv: Option<(Vec<u64>, Vec<u64>)>,
+        kv: Option<&(Vec<u64>, Vec<u64>)>,
         extra: &[u64],
         open_tamper: Option<usize>,
-    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        hc: u64,
+    ) -> (Vec<u64>, [Vec<u64>; 2]) {
         let m = x.len();
-        let (a1, b1) = ((t + 1) % 3, (t + 2) % 3);
-        let lead = self.id == a1;
-        let other = if lead { b1 } else { a1 };
-        let hc = self.next_hand();
+        let lead = self.id == (t + 1) % 3;
         let mut send = Vec::with_capacity(2 * m + 2);
         let mut own = [Vec::new(), Vec::new()];
         for (pi, q) in [false, true].into_iter().enumerate() {
@@ -2234,7 +2367,7 @@ impl Party {
             let xv = if q { &x.q.v } else { &x.p.v };
             let mut v = xv.clone();
             if lead && known > 0 {
-                let kvv = kv.as_ref().expect("the known shares at a'");
+                let kvv = kv.expect("the known shares at a'");
                 let tv = if q { &kvv.1 } else { &kvv.0 };
                 for j in 0..known {
                     v[j] = if q { FQ::add(v[j], tv[j]) } else { FP::add(v[j], tv[j]) };
@@ -2253,9 +2386,27 @@ impl Party {
             own[pi] = v;
         }
         send.extend_from_slice(extra);
-        let r = self.net.exchange(vec![(other, enc_u64(&send))], &[t, other], Traffic::Online);
-        let (fd, th) = (wire_value(dec_words(&r[0])), wire_value(dec_words(&r[1])));
-        check_layout(&th, &[(m, P61), (m, M61), (extra.len(), P61)], "ext2 batch opening half");
+        (send, own)
+    }
+
+    /// The opened values and MAC shares of a batched square opening from the dealer's hand-over `fd` and the other
+    /// evaluator's half `th` (with its `extra_len` extra words, returned last).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn batch_open_finish_ext2(
+        &self,
+        t: usize,
+        x: &Au2Ext,
+        known: usize,
+        hc: u64,
+        own: [Vec<u64>; 2],
+        fd: &[u8],
+        th: &[u8],
+        extra_len: usize,
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let m = x.len();
+        let lead = self.id == (t + 1) % 3;
+        let (fd, th) = (wire_value(dec_words(fd)), wire_value(dec_words(th)));
+        check_layout(&th, &[(m, P61), (m, M61), (extra_len, P61)], "ext2 batch opening half");
         let fdl = if lead { 3 * m - known } else { m - known };
         check_layout(&fd, &[(fdl, P61), (fdl, M61)], "ext2 batch opening hand-over");
         let mut out: Vec<Vec<u64>> = Vec::with_capacity(6);
@@ -2368,20 +2519,33 @@ impl Party {
     pub(super) fn zero_test2_ext2(&mut self, w: &Au2Ext) {
         let (_c, d, a, b) = self.begin(None);
         let hc = self.next_hand();
-        let me = self.id;
-        let n = w.len();
-        if me == d {
-            let mut s = Stream::new(&self.pair[b], "rs2e/zt", hc);
-            let (kp0, kq0, kp1, kq1) = (FP::rands(&mut s, n), FQ::rands(&mut s, n), FP::rands(&mut s, n), FQ::rands(&mut s, n));
-            let mut msg = FP::vsub(&w.p.m, &kp0);
-            msg.extend(FQ::vsub(&w.q.m, &kq0));
-            msg.extend(FP::vsub(&w.p_m1, &kp1));
-            msg.extend(FQ::vsub(&w.q_m1, &kq1));
+        if self.id == d {
+            let msg = self.zero_test_msg_ext2(b, hc, w);
             self.net.exchange(vec![(a, enc_u64(&msg))], &[], Traffic::Online);
             return;
         }
-        let (mp0, mq0, mp1, mq1) = if me == a {
-            let md = wire_value(dec_words(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
+        let md = (self.id == a).then(|| self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+        self.zero_test_record_ext2(d, hc, w, md.as_deref());
+    }
+
+    /// The zero-test dealer's padded MAC shares of `w` for `a` (pads from the dealer's seed with `b`).
+    fn zero_test_msg_ext2(&self, b: usize, hc: u64, w: &Au2Ext) -> Vec<u64> {
+        let n = w.len();
+        let mut s = Stream::new(&self.pair[b], "rs2e/zt", hc);
+        let (kp0, kq0, kp1, kq1) = (FP::rands(&mut s, n), FQ::rands(&mut s, n), FP::rands(&mut s, n), FQ::rands(&mut s, n));
+        let mut msg = FP::vsub(&w.p.m, &kp0);
+        msg.extend(FQ::vsub(&w.q.m, &kq0));
+        msg.extend(FP::vsub(&w.p_m1, &kp1));
+        msg.extend(FQ::vsub(&w.q_m1, &kq1));
+        msg
+    }
+
+    /// An evaluator of a zero test with dealer `d`: `a` adds the dealer's hand-over `md`, `b` (`md = None`) the pads,
+    /// and both record the MAC sums for the next flush.
+    fn zero_test_record_ext2(&mut self, d: usize, hc: u64, w: &Au2Ext, md: Option<&[u8]>) {
+        let n = w.len();
+        let (mp0, mq0, mp1, mq1) = if let Some(md) = md {
+            let md = wire_value(dec_words(md));
             check_layout(&md, &[(n, P61), (n, M61), (n, P61), (n, M61)], "ext2 zero-test hand-over");
             (
                 FP::vadd(&w.p.m, &md[..n]),
@@ -3176,6 +3340,45 @@ mod tests {
             let want = 1.0 / w.sqrt();
             let rel = (got - want).abs() / want;
             assert!(rel < 5e-4, "w={w}: got={got}, want={want}, rel={rel:.3e}");
+        }
+    }
+
+    /// The two-plane `Ext2` spline's four trials of checks share three online rounds ([`Party::spline_checks_ext2`]:
+    /// the input opening, the pair openings with the batched square openings, the zero tests) at every custodian, and a
+    /// bad square tuple or a wrong half in a batched square opening still aborts at the next flush.
+    #[test]
+    fn ext2_spline_checks_share_three_rounds_and_reject_deviations() {
+        let xs = vec![X_STEEP, X_FLAT, X_STEEP + 999, X_FLAT + 999];
+        for tamper in [None, Some("rs_sq_tuple"), Some("rs_batch_open")] {
+            let (meshes, _clients) = Mesh::local_three().unwrap();
+            let hs: Vec<_> = meshes
+                .into_iter()
+                .map(|mesh| {
+                    let xs = xs.clone();
+                    std::thread::spawn(move || {
+                        let id = mesh.id;
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed("ext2-checks", id, j) });
+                        let mut p = Party::new(mesh, pair, seed("ext2-checks", id, id + 10));
+                        p.tamper = tamper.map(Into::into);
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let tables = [steep_table()];
+                            let sp = SplineSpec { tables: &tables, tab_of: None, in_frac: 19, val_bits: 21 };
+                            let xa = p.pair_value_ext2(1, 2, &xs);
+                            p.net.set_stage("ext2-spline");
+                            let y = p.spline_v2_ext2(&sp, &xa);
+                            let rounds = p.net.stats["ext2-spline"].rounds;
+                            p.flush();
+                            (y.len(), rounds)
+                        }))
+                        .ok()
+                    })
+                })
+                .collect();
+            let res: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            match tamper {
+                None => assert!(res.iter().all(|r| *r == Some((xs.len(), 3))), "honest: {res:?}"),
+                Some(t) => assert!(res.iter().any(Option::is_none), "{t} accepted: {res:?}"),
+            }
         }
     }
 }

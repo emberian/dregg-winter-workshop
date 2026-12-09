@@ -217,6 +217,71 @@ pub fn injected_delay_us(kind: Traffic) -> u64 {
     }
 }
 
+/// The messages of independent sub-protocol steps that share one network round: each step queues what it sends
+/// ([`RoundFrames::send`]) and announces what it receives ([`RoundFrames::expect`]); [`Mesh::exchange_frames`] then
+/// moves all of them in one exchange. Every custodian queues the steps in the same order, so the `k`-th message a
+/// peer packs for us is the `k`-th we expect from it.
+#[derive(Default)]
+pub struct RoundFrames {
+    out: [Vec<Vec<u8>>; 3],
+    want: [usize; 3],
+}
+
+impl RoundFrames {
+    pub fn send(&mut self, j: usize, msg: Vec<u8>) {
+        self.out[j].push(msg);
+    }
+
+    /// One more message from peer `j`; the returned ticket redeems it in [`RoundReplies::take`].
+    pub fn expect(&mut self, j: usize) -> (usize, usize) {
+        self.want[j] += 1;
+        (j, self.want[j] - 1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.out.iter().all(Vec::is_empty) && self.want.iter().all(|&w| w == 0)
+    }
+
+    /// `len (u64 LE) || bytes` per message.
+    fn pack(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(parts.iter().map(|p| 8 + p.len()).sum());
+        for p in parts {
+            f.extend_from_slice(&(p.len() as u64).to_le_bytes());
+            f.extend_from_slice(p);
+        }
+        f
+    }
+
+    /// Exactly `count` length-prefixed messages filling the whole frame.
+    fn unpack(frame: &[u8], count: usize) -> Result<Vec<Vec<u8>>, WireError> {
+        let mut out = Vec::with_capacity(count);
+        let mut at = 0usize;
+        for _ in 0..count {
+            let head = frame.get(at..at + 8).ok_or(WireError::InvalidLength)?;
+            let len = u64::from_le_bytes(head.try_into().unwrap());
+            let end = usize::try_from(len).ok().and_then(|l| (at + 8).checked_add(l)).ok_or(WireError::InvalidLength)?;
+            out.push(frame.get(at + 8..end).ok_or(WireError::InvalidLength)?.to_vec());
+            at = end;
+        }
+        if at != frame.len() {
+            return Err(WireError::InvalidLength);
+        }
+        Ok(out)
+    }
+}
+
+/// The messages received by [`Mesh::exchange_frames`].
+pub struct RoundReplies {
+    parts: [Vec<Option<Vec<u8>>>; 3],
+}
+
+impl RoundReplies {
+    /// The message of a ticket from [`RoundFrames::expect`] (each ticket once).
+    pub fn take(&mut self, (j, k): (usize, usize)) -> Vec<u8> {
+        self.parts[j][k].take().expect("RoundReplies::take: ticket redeemed twice")
+    }
+}
+
 /// One custodian's endpoints.
 pub struct Mesh {
     pub id: usize,
@@ -400,6 +465,20 @@ impl Mesh {
 
     pub fn recv_from(&mut self, j: usize, kind: Traffic) -> Vec<u8> {
         self.exchange(Vec::new(), &[j], kind).pop().unwrap()
+    }
+
+    /// One [`Mesh::exchange`] carrying every message queued in `frames`: one frame per peer holding that peer's
+    /// messages in queue order, and one frame received from every peer that `frames` expects messages from.
+    pub fn exchange_frames(&mut self, frames: RoundFrames, kind: Traffic) -> RoundReplies {
+        let RoundFrames { out, want } = frames;
+        let sends: Vec<(usize, Vec<u8>)> = out.into_iter().enumerate().filter(|(_, parts)| !parts.is_empty()).map(|(j, parts)| (j, RoundFrames::pack(&parts))).collect();
+        let from: Vec<usize> = (0..3).filter(|&j| want[j] > 0).collect();
+        let got = self.exchange(sends, &from, kind);
+        let mut parts: [Vec<Option<Vec<u8>>>; 3] = Default::default();
+        for (&j, frame) in from.iter().zip(got) {
+            parts[j] = wire_value(RoundFrames::unpack(&frame, want[j])).into_iter().map(Some).collect();
+        }
+        RoundReplies { parts }
     }
 
     pub fn peer_bytes(&self) -> [(u64, u64); 3] {

@@ -14,7 +14,8 @@ use dark_pouw::bonsai_ternary_pouw::{
 };
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use dark_pouw::pouw_receipt::{
-    AuditVerifyExpectation, BonsaiAuditReceipt, COL_DISPUTE_JOB_SIZE,
+    bonsai_audit_settle_context, settled_statement_digest, AuditVerifyExpectation, BonsaiAuditReceipt,
+    COL_DISPUTE_JOB_SIZE,
 };
 use dark_pouw::proof_freivalds::prove_winning_tile;
 use dark_pouw::vulkan_miner::{mine_plane_ptq1_cpu, prepare_plane, Ptq1Weight, TILE};
@@ -115,10 +116,15 @@ fn main() {
             crt.reconstruct_centered(&res)
         })
         .collect();
-    let y5_mod_q5: Vec<u64> = y5.iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
     let z_wrap = lift_quotient(&bc, t_tok, &iw, &y5);
-    let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &header.root).expect("Q5 lift settles");
-    let settled_statement = *settled.statement();
+    // Solana account address of the standalone parity fixture claimant (derived from seed [0xA5; 32]).
+    let claimant = [41, 229, 131, 58, 145, 90, 100, 41, 164, 227, 167, 148, 132, 117, 195, 56,
+                    239, 67, 110, 184, 43, 232, 156, 146, 240, 89, 112, 68, 3, 219, 157, 85];
+    let source_job = [0x6Bu8; 32]; // Standalone fixture address.
+    let (prompt_commitment, response_commitment, mac2_root) = ([0x12u8; 32], [0x34u8; 32], [0x56u8; 32]);
+    // The audited matmul is settled under the audit context: tile job root + dispute job + prompt.
+    let settle_ctx = bonsai_audit_settle_context(&header.root, &claimant, &source_job, &prompt_commitment);
+    let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &settle_ctx).expect("Q5 lift settles");
 
     let mut rng = OsEntropy::open().unwrap();
     let mut tag = [0u8; 8];
@@ -164,15 +170,15 @@ fn main() {
         DigestMode::TurboShake256,
         u64::MAX,
         &winning_tile,
-        &settled_statement,
-        [0x12u8; 32],
-        [0x34u8; 32],
-        [0x56u8; 32],
+        &settled,
+        claimant,
+        source_job,
+        prompt_commitment,
+        response_commitment,
+        mac2_root,
         &erasure_receipt,
         &erasure_scope,
         &bc,
-        &y5_mod_q5,
-        t_tok,
         dispute_col_j,
         dispute_row_t,
     )
@@ -181,11 +187,16 @@ fn main() {
 
     let tv = Instant::now();
     let exp = AuditVerifyExpectation {
-        expected_statement: receipt.statement.clone(),
-        expected_tile_header: header,
+        model_ptq1_root: ptree.record.root,
+        prompt_commitment,
+        response_commitment,
+        mac2_root,
+        settled_digest: settled_statement_digest(settled.statement()),
+        claimant,
+        source_job,
+        expected_tile_sigma: header.sigma,
+        expected_tile_eta: header.eta,
         expected_pow_target: u64::MAX,
-        expected_row_tree_root: receipt.single_column_proof.row_tree_root,
-        expected_output_tree_root: receipt.single_column_proof.output_tree_root,
         expected_row_t: dispute_row_t,
         expected_col_j: dispute_col_j as u32,
         expected_custodians: custodians.to_vec(),
@@ -198,10 +209,6 @@ fn main() {
     let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
 
     let scp = &receipt.single_column_proof;
-    // Solana account address of the standalone parity fixture claimant (derived from seed [0xA5; 32]).
-    let claimant = [41, 229, 131, 58, 145, 90, 100, 41, 164, 227, 167, 148, 132, 117, 195, 56,
-                    239, 67, 110, 184, 43, 232, 156, 146, 240, 89, 112, 68, 3, 219, 157, 85];
-    let source_job = [0x6Bu8; 32]; // Standalone fixture address.
     println!("BonsaiAuditReceipt (K={k}, N={n}, M={m}) verified OK:");
     println!("  model_ptq1_root         = {}", hex(&receipt.statement.model_ptq1_root));
     println!("  statement_digest        = {}", hex(&receipt.statement.transcript_digest()));
@@ -231,13 +238,13 @@ fn main() {
         std::fs::write(dir.join("dpwt_bundle.bin"), &receipt.tile_dispute_bundle_bytes).unwrap();
         std::fs::write(dir.join(format!("erasure_core_{}.bin", receipt.erasure_core_bytes.len())), &receipt.erasure_core_bytes).unwrap();
         std::fs::write(dir.join(format!("erasure_attested_{}.bin", receipt.erasure_attested_bytes.len())), &receipt.erasure_attested_bytes).unwrap();
-        std::fs::write(dir.join("ptj1_ix0.bin"), scp.to_col_dispute_job_ix0_instruction(&claimant, &source_job).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_ix0.bin"), receipt.col_dispute_job_ix0_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptj1_ix1.bin"), scp.to_col_dispute_claim_ix1_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_ix2.bin"), scp.to_col_dispute_cache_ix2_instruction().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_cache_1205.bin"), scp.to_col_dispute_cache_bytes().unwrap()).unwrap();
         std::fs::write(dir.join("ptc1_tiles.bin"), scp.all_tile_witness_bytes().unwrap()).unwrap();
         std::fs::write(dir.join("ptj1_resolve_witness.bin"), scp.to_col_dispute_resolve_witness(&bc_row).unwrap()).unwrap();
-        std::fs::write(dir.join("ptj1_job_198.bin"), scp.to_col_dispute_job_account_bytes(&claimant, &source_job, Some(scp.claimed_dot_mod_q5)).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_job_198.bin"), receipt.col_dispute_job_account_bytes(Some(scp.claimed_dot_mod_q5)).unwrap()).unwrap();
         println!("Wrote binary cross-check artifacts to {}", dir.display());
     }
 }
