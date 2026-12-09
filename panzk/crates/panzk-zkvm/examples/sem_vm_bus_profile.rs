@@ -1,0 +1,181 @@
+//! Where does a semantic-zkVM proof spend its bits, bytes and time?
+//!
+//! Runs the embedded recursive-tree evaluator (exec + arena buses) and the lazy Merkle loop
+//! (exec + arena + hash buses) at growing sizes and reports, per run:
+//! * committed bits per layout segment (the arena and hash pointer segments marked), so the cost
+//!   of linking the tables is visible;
+//! * transparent proof bytes per component (`arena_link`, `hash_link`, `exec_chan`, ...);
+//! * total prove and verify time.
+//!
+//! With `DSIG_SLAB_TRACE=1` the slab prover also prints the time of every commit, coprocessor run
+//! and opening, which splits the prove time by coprocessor.
+//!
+//! With the argument `zk` anywhere, each run proves and verifies in the hiding mode
+//! (`prove_zk` / `verify_zk`, `Everyday80`) instead, reporting that proof's components.
+//!
+//! `cargo run --release -p panzk-zkvm --example sem_vm_bus_profile [tree|merkle] [zk] [sizes...]`
+
+use std::time::Instant;
+
+use dsig_binfield::{BinTarget, BinZkProfile};
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemVmBinPcsProof, SemVmProgram, SemVmZkProof};
+
+fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
+    let ptr = (arena.len() / 2) as u64;
+    arena.push(fst);
+    arena.push(snd);
+    ptr
+}
+
+fn alloc_hash(arena: &mut Vec<u64>, h: [u64; 4]) -> u64 {
+    let ptr = (arena.len() / 2) as u64;
+    arena.extend_from_slice(&h);
+    ptr
+}
+
+fn sample_tree(arena: &mut Vec<u64>, depth: usize, seed: u64) -> u64 {
+    if depth == 0 {
+        return alloc_cons(arena, 0, seed);
+    }
+    let lp = sample_tree(arena, depth - 1, seed.wrapping_mul(17).wrapping_add(3));
+    let rp = sample_tree(arena, depth - 1, seed.wrapping_mul(31).wrapping_add(11));
+    let pair = alloc_cons(arena, lp, rp);
+    alloc_cons(arena, 1, pair)
+}
+
+fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
+    alloc_cons(arena, 0, 0);
+    let leaf_ptr = alloc_hash(arena, [0xAA01, 0xBB02, 0xCC03, 0xDD04]);
+    let mut next = 0u64;
+    for d in (0..depth).rev() {
+        let d = d as u64;
+        let sib = alloc_hash(arena, [0x1000 + d, 0x2000 + 3 * d, 0x3000 + 7 * d, 0x4000 + 11 * d]);
+        let meta = alloc_cons(arena, d & 1, sib);
+        next = alloc_cons(arena, meta, next);
+    }
+    (leaf_ptr, next)
+}
+
+fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
+    println!("\n=== {label} ===");
+    println!(
+        "activations {:?}, arena words {}, arena queries {}, hash ops {}",
+        exec.activation_counts,
+        exec.arena_words.len(),
+        exec.arena_queries.len(),
+        exec.hash_ops.len()
+    );
+
+    for r in &prog.regions {
+        println!(
+            "  region {:<16} lane {:>4} words: {} subcall ports, {} arena ports, {} hash ports",
+            r.name,
+            1usize << r.system.transparent_word_vars(),
+            r.subcalls.len(),
+            r.arena_reads.len(),
+            r.hash_ops.len()
+        );
+    }
+
+    let table = prog.assemble_plain_table(exec, false).expect("assemble");
+    let total_bits = 1u64 << table.layout.bit_vars();
+    let mut segs: Vec<(String, u64)> =
+        table.layout.segments().iter().map(|s| (s.name.clone(), 1u64 << s.vars)).collect();
+    segs.sort_by(|a, b| b.1.cmp(&a.1));
+    let used: u64 = segs.iter().map(|s| s.1).sum();
+    println!("table 2^{} bits ({} used by segments)", table.layout.bit_vars(), used);
+    for (name, bits) in &segs {
+        let note = match name.as_str() {
+            n if n == "p_entry" || (n.starts_with('p') && n[1..].parse::<usize>().is_ok()) => "  <- arena pointers",
+            n if n.starts_with('q') && n[1..].parse::<usize>().is_ok() => "  <- hash pointers",
+            _ => "",
+        };
+        println!("  seg {:<10} {:>10} bits  {:>5.1}%{}", name, bits, 100.0 * *bits as f64 / total_bits as f64, note);
+    }
+
+    if zk {
+        let t0 = Instant::now();
+        let proof = prog.prove_zk(exec, BinZkProfile::Everyday80, [0x5a; 32]).expect("prove zk");
+        let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).expect("verify zk");
+        let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+        zk_bytes_report(&proof);
+        println!("zk prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+        return;
+    }
+    let t0 = Instant::now();
+    let proof = prog.prove_binpcs(exec, BinTarget::Classical128, [0x5a; 32]).expect("prove");
+    let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = Instant::now();
+    prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).expect("verify");
+    let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
+    bytes_report(&proof);
+    println!("prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+}
+
+fn bytes_report(p: &SemVmBinPcsProof) {
+    let i = &p.inner;
+    let opt = |b: Option<Vec<u8>>| b.map_or(0, |v| v.len());
+    let rows: Vec<(&str, usize)> = vec![
+        ("opening", p.opening.to_bytes().len()),
+        ("entry", i.entry.to_bytes().len()),
+        ("regions", i.regions.to_bytes().len()),
+        ("arena_link", opt(i.arena_link.as_ref().map(|x| x.to_bytes()))),
+        ("keccak", opt(i.keccak.as_ref().map(|x| x.to_bytes()))),
+        ("hash_link", opt(i.hash_link.as_ref().map(|x| x.to_bytes()))),
+        ("intmul", opt(i.intmul.as_ref().map(|x| x.to_bytes()))),
+        ("exec_chan", i.exec_chan.to_bytes().len()),
+        ("wiring", i.wiring.to_bytes().len()),
+    ];
+    let wire = p.to_bytes().len();
+    println!("proof {wire} B:");
+    for (name, b) in rows.into_iter().filter(|r| r.1 > 0) {
+        println!("  {:<14} {:>8} B  {:>5.1}%", name, b, 100.0 * b as f64 / wire as f64);
+    }
+}
+
+fn zk_bytes_report(p: &SemVmZkProof) {
+    let rows: Vec<(&str, usize)> = vec![
+        ("opening", p.opening.byte_len()),
+        ("entry", p.entry.byte_len()),
+        ("regions", p.regions.iter().map(|r| r.byte_len()).sum()),
+        ("keccak", p.keccak.as_ref().map_or(0, |x| x.byte_len())),
+        ("intmul", p.intmul.as_ref().map_or(0, |x| x.byte_len())),
+        ("exec_chan", p.exec_chan.byte_len()),
+        ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.byte_len())),
+        ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.byte_len())),
+        ("wiring", p.wiring.byte_len()),
+    ];
+    let total = p.byte_len();
+    println!("zk proof {total} B:");
+    for (name, b) in rows.into_iter().filter(|r| r.1 > 0) {
+        println!("  {:<14} {:>8} B  {:>5.1}%", name, b, 100.0 * b as f64 / total as f64);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let zk = args.iter().any(|a| a == "zk");
+    let which = args.iter().find(|a| matches!(a.as_str(), "tree" | "merkle" | "both")).map_or("both", String::as_str);
+    let sizes: Vec<usize> = args.iter().filter_map(|s| s.parse().ok()).collect();
+
+    if which == "tree" || which == "both" {
+        let prog = SemVmProgram::embedded_recursive_tree().expect("tree book");
+        for depth in if sizes.is_empty() { vec![4, 7, 10] } else { sizes.clone() } {
+            let mut arena = Vec::new();
+            let root = sample_tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
+            let exec = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).expect("execute");
+            report(&format!("tree depth {depth}"), &prog, &exec, zk);
+        }
+    }
+    if which == "merkle" || which == "both" {
+        let prog = SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).expect("merkle book");
+        for depth in if sizes.is_empty() { vec![8, 64, 256] } else { sizes } {
+            let mut arena = Vec::new();
+            let (leaf, head) = merkle_path(&mut arena, depth);
+            let exec = prog.execute(0, leaf, head, 1 << 40, [5, 6, 7, 8], arena).expect("execute");
+            report(&format!("merkle depth {depth}"), &prog, &exec, zk);
+        }
+    }
+}

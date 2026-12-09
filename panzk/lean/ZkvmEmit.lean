@@ -62,8 +62,8 @@ open Dsig.Compiler.RegionDescriptor
   `gap_frame.slbc`, `gap_bridge_{leaf,node}.slbc` and `gap_lane_d{1..40}.slbc`;
   `gapLane_sat_implies_update`, `gapFrame_sound` and `gapBridge_sound` cover them.
 * `panzk-zkvm-emit sem-vm-artifacts OUT_DIR`:
-  write all 8 fixed `SemVm` infrastructure `.wprog` circuits (`port_bridge_{3,13}`,
-  `keccak256_64b`, `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
+  write all 6 fixed `SemVm` infrastructure `.wprog` circuits (`keccak256_64b`,
+  `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
   `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`.
 * `panzk-zkvm-emit zktls-chacha-poly-artifacts OUT_DIR`:
   write all 5 `ChaCha20-Poly1305` word-spine CSR `WPRG` v1 sub-circuits (`chacha20_otk.wprog`,

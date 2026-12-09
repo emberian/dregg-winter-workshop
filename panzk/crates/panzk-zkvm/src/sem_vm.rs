@@ -19,10 +19,15 @@
 //!   and enforces `c_fuel_out <= c_fuel_in` on enabled child calls, giving a strict well-founded
 //!   descent on `fuel_in in N` across the char-2 UFD multiplicative multiset channel (preventing
 //!   cycles, return swaps, dropped calls, and phantom activations with zero Twist columns).
-//! * **Write-once ADT arena (`SelfShoutCo` / `SelfShoutZkCo`):** immutable `(fst, snd)` cons cells
-//!   and 256-bit hash records live in one committed write-once arena segment (`birth_idx == addr`),
-//!   bridged to regions through a dedicated query channel with zero Twist columns.
-//! * **Lazy Merkle state DAG (`KeccakSponge1BlockCo` + `SelfShoutCo`):** only the `O(visited)`
+//! * **Write-once ADT arena:** immutable `(fst, snd)` cons cells and 256-bit hash records live in
+//!   one committed write-once arena segment (`birth_idx == addr`). Every arena port
+//!   `(en, addr, val)` of the entry and of each active region is a lookup through a committed
+//!   one-hot pointer beside its lane (the lookup link of Hotwire, ePrint 2026/3226:
+//!   [`PointerLinkCo`] in the transparent and Akita modes, [`PointerLinkZkCo`] in the hiding mode):
+//!   no query channel, no bridge segment, no query table. Hash ports `(en, in[0..8], out[0..4])`
+//!   are lookups the same way into the sponge's instance table, one pointer per port selecting an
+//!   instance record of 12 words.
+//! * **Lazy Merkle state DAG (`KeccakSponge1BlockCo` + pointer link):** only the `O(visited)`
 //!   hash compressions actually executed are committed and verified (transparent / Akita use
 //!   `KeccakSponge1BlockCo`; hiding ZK mode verifies the identical Keccak-p sponge in a
 //!   [`WordSystem`] via [`WordAndZkCo`]).
@@ -30,8 +35,8 @@
 //!   the `OutOfFuel` branch cleanly and the `"entry"` settlement boundary enforces
 //!   `settled_root = if outcome == Ok { post_root } else { pre_root }`.
 //! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SlabOpening`]), compressed
-//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`SelfShoutZkCo` +
-//!   `ChannelZkCo` + `WordAndZkCo`).
+//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`WordAndZkCo` +
+//!   `ChannelZkCo` for calls + `PointerLinkZkCo` for arena and hash ports).
 
 use std::sync::OnceLock;
 
@@ -45,29 +50,29 @@ use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
-use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
-use dsig_slab::shout::ShoutDigitBase;
+use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof};
+use dsig_slab::pointer_link_zk::{PointerLinkZkCo, PointerLinkZkProof};
 use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
 use dsig_slab::word_ops::{
     RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
-    SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
+    SimdWordAndCo, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
-use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
+use dsig_slab::{CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
 
-const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v2";
-const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v2";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v2";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v2";
+const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v3";
+const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v3";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v3";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v3";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
-pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM2";
+pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM3";
 /// Canonical magic for serialized compressed [`SemVmAkitaProof`].
-pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA2";
+pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA3";
 
 const AKITA_MIN_BIT_VARS: usize = 12;
 
@@ -172,14 +177,6 @@ pub enum SemVmError {
 /// Canonical magic for Lean-emitted `SemVm` region books (`SVB1`).
 pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB1";
 
-/// Lean-emitted 3-word port-bridge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.portBridge3Circuit`).
-pub const PORT_BRIDGE_3_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/port_bridge_3.wprog");
-pub const PORT_BRIDGE_3_SHA256: &str = "2cc9559fdfa3cc52565754901979b7afdb5f936e8456a2caa71d2c4313c78190";
-
-/// Lean-emitted 13-word port-bridge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.portBridge13Circuit`).
-pub const PORT_BRIDGE_13_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/port_bridge_13.wprog");
-pub const PORT_BRIDGE_13_SHA256: &str = "5681520ca7e510adc357721e83d3fd1c7ddf726a00f36842cd8d731ede1873e3";
-
 /// Lean-emitted 64-byte 1-block Keccak-256 sponge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64Circuit`).
 pub const KECCAK256_64B_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/keccak256_64b.wprog");
 pub const KECCAK256_64B_SHA256: &str = "676955f0e712b2f0b08bd3b957481155ac98664addd00e2813d0e5905725a1d1";
@@ -237,17 +234,26 @@ fn load_pinned_lean_wprg(bytes: &[u8], expected_sha256: &str, label: &str) -> Wo
         .unwrap_or_else(|e| panic!("pinned Lean WPRG artifact '{label}' failed decode: {e:?}"))
 }
 
-/// Word indices of input/output message and digest words inside a ZK Keccak [`WordSystem`].
-struct KeccakZkLayout {
-    sys: WordSystem,
-    in_words: Vec<[usize; 8]>,
-    out_words: Vec<[usize; 4]>,
+/// Words of one instance of the ZK sponge system, and the `log2` of its power-of-two stride.
+fn keccak_zk_instance(kind: HashSpongeKind) -> (usize, usize) {
+    let words = 25 * (kind.rounds() + 1);
+    (words, words.next_power_of_two().trailing_zeros() as usize)
+}
+
+/// Offsets inside an instance slot of the ZK sponge system of the 8 message words (the first
+/// state's lanes `0..8`) and the 4 digest words (the last state's lanes `0..4`).
+fn keccak_zk_record_words(kind: HashSpongeKind) -> ([usize; 8], [usize; 4]) {
+    let out = 25 * kind.rounds();
+    (core::array::from_fn(|k| k), core::array::from_fn(|j| out + j))
 }
 
 /// Load the pinned Lean-authored single-instance 64-byte Keccak-p sponge [`WordSystem`]
-/// (`keccak256_64b.wprog` / `turboshake12_64b.wprog`) and replicate it `instances` times via
-/// [`WordSystem::repeat_packed`] for hiding [`ZkSlabProver`] proofs.
-fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> KeccakZkLayout {
+/// (`keccak256_64b.wprog` / `turboshake12_64b.wprog`) and tile it over `instances` (a power of
+/// two) slots at power-of-two stride ([`WordSystem::tile_lanes`]) for hiding [`ZkSlabProver`]
+/// proofs, so instance `i`'s input and output words sit at fixed offsets of a record slot and the
+/// hash pointer link can read them ([`SemVmProgram::link_parts`]). The segment has the size the
+/// packed replication had (`25 (rounds + 1) 2^lh` rounds up to the same power of two).
+fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> WordSystem {
     static KECCAK256_SINGLE: OnceLock<WordSystem> = OnceLock::new();
     static TURBOSHAKE12_SINGLE: OnceLock<WordSystem> = OnceLock::new();
     let base = match kind {
@@ -258,27 +264,19 @@ fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> KeccakZkLayo
             load_pinned_lean_wprg(TURBOSHAKE12_64B_WPROG, TURBOSHAKE12_64B_SHA256, "turboshake12_64b")
         }),
     };
-    let rounds = kind.rounds();
-    let words_per_inst = 25 * (rounds + 1);
+    let (words_per_inst, stride_vars) = keccak_zk_instance(kind);
     debug_assert_eq!(base.word_count, words_per_inst);
-    let sys = base.repeat_packed(instances);
-    let mut in_words = Vec::with_capacity(instances);
-    let mut out_words = Vec::with_capacity(instances);
-    for inst in 0..instances {
-        let off = inst * words_per_inst;
-        in_words.push(core::array::from_fn(|k| off + k));
-        let out_off = off + rounds * 25;
-        out_words.push([out_off, out_off + 1, out_off + 2, out_off + 3]);
-    }
-    KeccakZkLayout { sys, in_words, out_words }
+    assert!(instances.is_power_of_two(), "sponge instances are a power of two");
+    debug_assert_eq!(base.transparent_word_vars(), stride_vars);
+    base.tile_lanes(instances.trailing_zeros() as usize)
 }
 
 fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
     let rounds = kind.rounds();
-    let words_per_inst = 25 * (rounds + 1);
-    let mut words = vec![0u64; msgs.len() * words_per_inst];
+    let (_, stride_vars) = keccak_zk_instance(kind);
+    let mut words = vec![0u64; msgs.len() << stride_vars];
     for (inst, &msg) in msgs.iter().enumerate() {
-        let base = inst * words_per_inst;
+        let base = inst << stride_vars;
         let mut st: KeccakState = [0u64; 25];
         st[..8].copy_from_slice(&msg);
         st[8] = kind.domain_byte() as u64;
@@ -291,22 +289,6 @@ fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
         }
     }
     words
-}
-
-/// Pinned Lean-authored 1-row `WordSystem` enforcing `en ∈ {0, 1}` on word 0 for bridge segments
-/// (`arena_p` = 3 words, `hash_p` = 13 words).
-fn port_bridge_system(word_count: usize) -> &'static WordSystem {
-    static BRIDGE_3: OnceLock<WordSystem> = OnceLock::new();
-    static BRIDGE_13: OnceLock<WordSystem> = OnceLock::new();
-    match word_count {
-        3 => BRIDGE_3.get_or_init(|| {
-            load_pinned_lean_wprg(PORT_BRIDGE_3_WPROG, PORT_BRIDGE_3_SHA256, "port_bridge_3")
-        }),
-        13 => BRIDGE_13.get_or_init(|| {
-            load_pinned_lean_wprg(PORT_BRIDGE_13_WPROG, PORT_BRIDGE_13_SHA256, "port_bridge_13")
-        }),
-        other => panic!("unsupported port bridge word_count {other} (expected 3 or 13)"),
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -832,7 +814,7 @@ impl SemVmStatement {
 /// Write-once arena geometry for a dynamic trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaShape {
-    /// `2^log_k` committed 64-bit arena words (`log_k >= 2`, even, `Base4` SelfShout).
+    /// `2^log_k` committed 64-bit arena words (`log_k >= 2`, even).
     pub log_k: usize,
     /// `2^log_n` verified arena read queries (`log_n >= 1`).
     pub log_n: usize,
@@ -2053,7 +2035,10 @@ impl SemVmProgram {
             })
             .collect();
 
-        let arena = if exec.arena_queries.is_empty() {
+        let plain_entry = load_entry_system(self.root_mode, false);
+        let arena_hosts = !self.link_hosts(LinkKind::Arena, &plain_entry, &region_lane_vars, false).is_empty();
+        let hash_hosts = !self.link_hosts(LinkKind::Hash, &plain_entry, &region_lane_vars, false).is_empty();
+        let arena = if exec.arena_queries.is_empty() && !arena_hosts {
             None
         } else {
             let mut log_k = exec.arena_words.len().max(4).next_power_of_two().trailing_zeros() as usize;
@@ -2064,10 +2049,12 @@ impl SemVmProgram {
             Some(ArenaShape { log_k, log_n })
         };
 
-        let hash_log_instances = if exec.hash_ops.is_empty() {
+        // Every mode keeps a sponge table (of at least two instances, so a pointer has a bit)
+        // whenever an active region has hash ports, as it keeps an arena for arena ports.
+        let hash_log_instances = if exec.hash_ops.is_empty() && !hash_hosts {
             None
         } else {
-            Some(exec.hash_ops.len().next_power_of_two().trailing_zeros() as usize)
+            Some((exec.hash_ops.len().max(1).next_power_of_two().trailing_zeros() as usize).max(1))
         };
 
         let total_muls: usize = self
@@ -2129,6 +2116,15 @@ impl SemVmProgram {
             if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 || a.log_n < 1 {
                 return Err(SemVmError::InvalidStatement("invalid arena shape".into()));
             }
+        } else if !self.link_hosts(LinkKind::Arena, &load_entry_system(self.root_mode, false), &shape.region_lane_vars, false).is_empty() {
+            // Without an arena there is no pointer link to hold an enabled arena port to a cell.
+            return Err(SemVmError::InvalidStatement("active arena ports need an arena".into()));
+        }
+        if !self.link_hosts(LinkKind::Hash, &load_entry_system(self.root_mode, false), &shape.region_lane_vars, false).is_empty() {
+            // Likewise a hash port needs a sponge table of at least two instances to point into.
+            if shape.hash_log_instances.is_none_or(|lh| lh < 1) {
+                return Err(SemVmError::InvalidStatement("active hash ports need a sponge table".into()));
+            }
         }
         Ok(())
     }
@@ -2163,15 +2159,16 @@ impl SemVmProgram {
             }
         }
         if let Some(a) = shape.arena {
-            specs.push(("arena".into(), SelfShoutCo::arena_vars(a.log_k, 6)));
-            specs.push(("arena_q".into(), SelfShoutCo::query_vars(a.log_k, a.log_n, 6, ShoutDigitBase::Base4)));
-            let ap_sys = port_bridge_system(3);
-            specs.push(("arena_p".into(), SimdWordAndCo::segment_vars(&ap_sys, a.log_n)));
+            specs.push(("arena".into(), 6 + a.log_k));
+            for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars, false) {
+                specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+            }
         }
         if let Some(lh) = shape.hash_log_instances {
             specs.push(("keccak".into(), KeccakCo::vars(1usize << lh)));
-            let hp_sys = port_bridge_system(13);
-            specs.push(("hash_p".into(), SimdWordAndCo::segment_vars(&hp_sys, lh)));
+            for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars, false) {
+                specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+            }
         }
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), IntMulCo::segment_vars(IntMulMode::General { log_n: lm })));
@@ -2181,6 +2178,160 @@ impl SemVmProgram {
         }
         let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+    }
+
+    /// The hosts of a pointer link: the entry and every active region with ports of that kind.
+    /// Arena ports are `(en, addr, val)`; hash ports `(en, in[0..8], out[0..4])`, which only regions
+    /// have. In the hiding mode (`zk`) a host is a [`WordAndZkCo`] segment: its data half holds the
+    /// lanes (`2^max(lv + wv, 6)` words, so a region may have zero-filled `en = 0` lanes past its
+    /// `2^lv`) and its blinding half, which the link never reads, is the segment's top variable.
+    fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<LinkHostSpec> {
+        let arena = |reads: &[ArenaQueryPort]| -> Vec<LinkPort> {
+            reads.iter().map(|p| LinkPort::indexed(p.en_word, p.addr_word, p.val_word)).collect()
+        };
+        let hash = |ops: &[HashOpPort]| -> Vec<LinkPort> {
+            ops.iter()
+                .map(|h| LinkPort {
+                    en_word: h.en_word,
+                    addr_word: None,
+                    val_words: h.in_words.iter().chain(&h.out_words).copied().collect(),
+                })
+                .collect()
+        };
+        let prefix = match kind {
+            LinkKind::Arena => "p",
+            LinkKind::Hash => "q",
+        };
+        let mut hosts = Vec::new();
+        if kind == LinkKind::Arena && !entry.arena_reads.is_empty() {
+            hosts.push(LinkHostSpec {
+                seg: "entry".into(),
+                ptr_seg: format!("{prefix}_entry"),
+                lane_vars: 0,
+                stride_vars: if zk { 6 + entry.sys.word_vars() } else { WordAndCo::segment_vars(&entry.sys) },
+                ports: arena(&entry.arena_reads),
+            });
+        }
+        for (k, (r, opt_lv)) in self.regions.iter().zip(region_lane_vars).enumerate() {
+            let Some(lv) = *opt_lv else { continue };
+            let ports = match kind {
+                LinkKind::Arena => arena(&r.arena_reads),
+                LinkKind::Hash => hash(&r.hash_ops),
+            };
+            if !ports.is_empty() {
+                let wv = r.system.transparent_word_vars();
+                hosts.push(LinkHostSpec {
+                    seg: format!("r{k}"),
+                    ptr_seg: format!("{prefix}{k}"),
+                    lane_vars: if zk { (lv + wv).max(6) - wv } else { lv },
+                    stride_vars: 6 + wv,
+                    ports,
+                });
+            }
+        }
+        hosts
+    }
+
+    /// The target and hosts of the lookups of one kind of port: arena ports into the `"arena"`
+    /// segment's words, hash ports into the `"keccak"` segment's instance records (8 input words,
+    /// then 4 output words). Transparently the records are those of [`KeccakCo`] (the outputs in
+    /// the segment's upper half); in the hiding mode (`zk`) they are the tiled sponge
+    /// [`WordSystem`]'s instance slots ([`load_keccak_zk_system`]). `None` when no host has such ports.
+    fn link_parts(
+        &self,
+        kind: LinkKind,
+        layout: &Layout,
+        entry: &EntrySystem,
+        shape: &SemTraceShape,
+        zk: bool,
+    ) -> Result<Option<(LinkTarget, Vec<LinkHost>)>, SemVmError> {
+        let id = |n: &str| layout.id(n).ok_or_else(|| SemVmError::Layout(format!("missing {n} seg")));
+        let target = match kind {
+            LinkKind::Arena => {
+                let Some(a) = shape.arena else { return Ok(None) };
+                LinkTarget::words(id("arena")?, a.log_k)
+            }
+            LinkKind::Hash => {
+                let Some(lh) = shape.hash_log_instances else { return Ok(None) };
+                let (slot_vars, columns) = if zk {
+                    let (_, stride_vars) = keccak_zk_instance(self.hash_kind);
+                    let (ins, outs) = keccak_zk_record_words(self.hash_kind);
+                    (6 + stride_vars, ins.iter().chain(&outs).map(|&w| w << 6).collect())
+                } else {
+                    let slot_vars = KeccakCo::vars(1) - 1;
+                    let upper = 1usize << (slot_vars + lh);
+                    (slot_vars, (0..8).map(|j| j << 6).chain((0..4).map(|j| upper + (j << 6))).collect())
+                };
+                LinkTarget { seg: id("keccak")?, entry_vars: lh, slot_vars, columns, indexed: false }
+            }
+        };
+        let hosts = self
+            .link_hosts(kind, entry, &shape.region_lane_vars, zk)
+            .into_iter()
+            .map(|h| {
+                Ok(LinkHost { seg: id(&h.seg)?, lane_vars: h.lane_vars, stride_vars: h.stride_vars, ptr_seg: id(&h.ptr_seg)?, ports: h.ports })
+            })
+            .collect::<Result<Vec<_>, SemVmError>>()?;
+        Ok((!hosts.is_empty()).then_some((target, hosts)))
+    }
+
+    /// The transparent lookups of one kind of port ([`Self::link_parts`]).
+    fn build_link(
+        &self,
+        kind: LinkKind,
+        layout: &Layout,
+        entry: &EntrySystem,
+        shape: &SemTraceShape,
+    ) -> Result<Option<PointerLinkCo>, SemVmError> {
+        let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, false)? else { return Ok(None) };
+        PointerLinkCo::new(layout, target, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
+    }
+
+    /// The hiding lookups of one kind of port ([`Self::link_parts`]), blinded by the
+    /// `"{arena,hash}_blind"` segment.
+    fn build_zk_link(
+        &self,
+        kind: LinkKind,
+        layout: &Layout,
+        entry: &EntrySystem,
+        shape: &SemTraceShape,
+    ) -> Result<Option<PointerLinkZkCo>, SemVmError> {
+        let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, true)? else { return Ok(None) };
+        let blind = layout.id(kind.blind_seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", kind.blind_seg())))?;
+        PointerLinkZkCo::new(layout, target, hosts, blind).map(Some).map_err(|e| SemVmError::Layout(format!("{kind:?} zk link: {e:?}")))
+    }
+
+    /// Layout segments of the hiding link of one kind: the pointer segments and the blinding
+    /// segment, sized from the same hosts [`Self::build_zk_link`] uses.
+    fn zk_link_specs(&self, kind: LinkKind, entry: &EntrySystem, shape: &SemTraceShape) -> Vec<(String, usize)> {
+        let specs = self.link_hosts(kind, entry, &shape.region_lane_vars, true);
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let probe: Vec<LinkHost> = specs
+            .iter()
+            .map(|h| LinkHost { seg: SegId(0), lane_vars: h.lane_vars, stride_vars: h.stride_vars, ptr_seg: SegId(0), ports: h.ports.clone() })
+            .collect();
+        // Only the target's entry count and coordinate count size the blinding segment.
+        let target = match (kind, shape.arena, shape.hash_log_instances) {
+            (LinkKind::Arena, Some(a), _) => LinkTarget::words(SegId(0), a.log_k),
+            (LinkKind::Hash, _, Some(lh)) => {
+                LinkTarget { seg: SegId(0), entry_vars: lh, slot_vars: 6, columns: vec![0; 12], indexed: false }
+            }
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<(String, usize)> = specs.iter().map(|h| (h.ptr_seg.clone(), h.ptr_seg_vars())).collect();
+        if let Some(v) = PointerLinkZkCo::blind_seg_vars(&target, &probe) {
+            out.push((kind.blind_seg().into(), v));
+        }
+        out
+    }
+
+    /// The Keccak sponge coprocessor of `2^lh` hash instances.
+    fn sponge_co(&self, layout: &Layout, lh: usize) -> Result<KeccakSponge1BlockCo, SemVmError> {
+        let kseg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
+        KeccakSponge1BlockCo::new(self.hash_kind.variant(), kseg, 1usize << lh, 64, self.hash_kind.domain_byte())
+            .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))
     }
 
     fn build_ragged_regions_co<'a>(
@@ -2214,60 +2365,37 @@ impl SemVmProgram {
                 tiled_regions.push(None);
             }
         }
-        let arena_port_tiled = if let Some(a) = shape.arena {
-            specs.push(("arena".into(), SelfShoutZkCo::arena_vars(a.log_k, 6)));
-            specs.push(("arena_q".into(), SelfShoutZkCo::query_vars(a.log_k, a.log_n, 6, ShoutDigitBase::Base4)));
-            let ap_tiled = port_bridge_system(3).tile_lanes(a.log_n);
-            specs.push(("arena_p".into(), ap_tiled.segment_vars()));
-            Some(ap_tiled)
-        } else {
-            None
-        };
-        let (keccak_zk, hash_port_tiled) = if let Some(lh) = shape.hash_log_instances {
+        if let Some(a) = shape.arena {
+            specs.push(("arena".into(), 6 + a.log_k));
+            specs.extend(self.zk_link_specs(LinkKind::Arena, &entry, shape));
+        }
+        let keccak_zk = shape.hash_log_instances.map(|lh| {
             let kz = load_keccak_zk_system(self.hash_kind, 1usize << lh);
-            specs.push(("keccak".into(), kz.sys.segment_vars()));
-            let hp_tiled = port_bridge_system(13).tile_lanes(lh);
-            specs.push(("hash_p".into(), hp_tiled.segment_vars()));
-            (Some(kz), Some(hp_tiled))
-        } else {
-            (None, None)
-        };
+            specs.push(("keccak".into(), kz.segment_vars()));
+            specs.extend(self.zk_link_specs(LinkKind::Hash, &entry, shape));
+            kz
+        });
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), IntMulMode::General { log_n: lm }.segment_vars()));
         }
         let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let layout = Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))?;
-        Ok(ZkPlan {
-            entry,
-            tiled_regions,
-            arena_port_tiled,
-            keccak_zk,
-            hash_port_tiled,
-            layout,
-        })
+        Ok(ZkPlan { entry, tiled_regions, keccak_zk, layout })
     }
 
-    /// Build the `(exec_chan_ports, arena_chan_ports, hash_chan_ports)` shared identically between
-    /// transparent [`ChannelCo`] and hiding [`ChannelZkCo`].
-    #[allow(clippy::type_complexity)]
+    /// The exec channel's `(emit, recv)` ports, shared by transparent [`ChannelCo`] and hiding
+    /// [`ChannelZkCo`]. Arena and hash ports are pointer links in every mode.
     fn build_channel_ports(
         &self,
         layout: &Layout,
         entry: &EntrySystem,
         shape: &SemTraceShape,
-    ) -> Result<
-        (
-            (Vec<ChannelPort>, Vec<ChannelPort>),
-            Option<(Vec<ChannelPort>, Vec<ChannelPort>)>,
-            Option<(Vec<ChannelPort>, Vec<ChannelPort>)>,
-        ),
-        SemVmError,
-    > {
+    ) -> Result<(Vec<ChannelPort>, Vec<ChannelPort>), SemVmError> {
         let map_e = |e| SemVmError::Layout(format!("channel port: {e:?}"));
         let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
         let entry_wv = entry.sys.transparent_word_vars();
 
-        // 1. EXEC_CHAN: 8-word tuple `(region_id, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)`.
+        // EXEC_CHAN: 8-word tuple `(region_id, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)`.
         let mut exec_emit = vec![ChannelPort::from_word_layout(
             entry_seg,
             1,
@@ -2287,18 +2415,6 @@ impl SemVmProgram {
         )
         .map_err(map_e)?];
         let mut exec_recv = Vec::new();
-
-        // 2. ARENA_QUERY_CHAN: 2-word tuple `(addr, val)`.
-        let mut arena_emit = Vec::new();
-        for ar in &entry.arena_reads {
-            arena_emit.push(
-                ChannelPort::from_word_layout(entry_seg, 1, entry_wv, ar.en_word, 0, &[ar.addr_word, ar.val_word])
-                    .map_err(map_e)?,
-            );
-        }
-
-        // 3. HASH_CHAN: 12-word tuple `(in0..in7, out0..out3)`.
-        let mut hash_emit = Vec::new();
 
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             let Some(lv) = *opt_lv else { continue };
@@ -2352,66 +2468,9 @@ impl SemVmProgram {
                     .map_err(map_e)?,
                 );
             }
-
-            for ar in &region.arena_reads {
-                arena_emit.push(
-                    ChannelPort::from_word_layout(
-                        seg,
-                        num_lanes,
-                        wv,
-                        ar.en_word,
-                        0,
-                        &[ar.addr_word, ar.val_word],
-                    )
-                    .map_err(map_e)?,
-                );
-            }
-
-            for ho in &region.hash_ops {
-                let mut tuple = [0usize; 12];
-                tuple[..8].copy_from_slice(&ho.in_words);
-                tuple[8..12].copy_from_slice(&ho.out_words);
-                hash_emit.push(
-                    ChannelPort::from_word_layout(seg, num_lanes, wv, ho.en_word, 0, &tuple).map_err(map_e)?,
-                );
-            }
         }
 
-        let arena_chan = if shape.arena.is_some() || !arena_emit.is_empty() {
-            let mut arena_recv = Vec::new();
-            if let Some(a) = shape.arena {
-                let ap_seg = layout.id("arena_p").ok_or_else(|| SemVmError::Layout("missing arena_p".into()))?;
-                arena_recv.push(
-                    ChannelPort::from_word_layout(ap_seg, 1usize << a.log_n, 2, 0, 0, &[1, 2]).map_err(map_e)?,
-                );
-            }
-            Some((arena_emit, arena_recv))
-        } else {
-            None
-        };
-
-        let hash_chan = if shape.hash_log_instances.is_some() || !hash_emit.is_empty() {
-            let mut hash_recv = Vec::new();
-            if let Some(lh) = shape.hash_log_instances {
-                let hp_seg = layout.id("hash_p").ok_or_else(|| SemVmError::Layout("missing hash_p".into()))?;
-                hash_recv.push(
-                    ChannelPort::from_word_layout(
-                        hp_seg,
-                        1usize << lh,
-                        4,
-                        0,
-                        0,
-                        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-                    )
-                    .map_err(map_e)?,
-                );
-            }
-            Some((hash_emit, hash_recv))
-        } else {
-            None
-        };
-
-        Ok(((exec_emit, exec_recv), arena_chan, hash_chan))
+        Ok((exec_emit, exec_recv))
     }
 
     /// Build public statement pins and cross-segment bridge [`Wiring`] (plain/Akita mode).
@@ -2426,53 +2485,6 @@ impl SemVmProgram {
         let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry co: {e:?}")))?;
         pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), entry, stmt, None);
-
-        if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
-            for i in 0..(1usize << a.log_n) {
-                for b in 0..a.log_k {
-                    w.equal(ap_co.bit_position(layout, i, 1, b), shout.addr_bit_position(layout, i, b));
-                }
-                w.fix_word(ap_co.bit_position(layout, i, 1, a.log_k), 0, 64 - a.log_k);
-                w.equal_run(ap_co.bit_position(layout, i, 2, 0), shout.val_bit_position(layout, i, 0), 64);
-            }
-        }
-
-        if let Some(lh) = shape.hash_log_instances {
-            let instances = 1usize << lh;
-            let kseg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak".into()))?;
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                instances,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
-            for i in 0..instances {
-                for j in 0..8 {
-                    w.equal_run(
-                        hp_co.bit_position(layout, i, 1 + j, 0),
-                        keccak.bit_position(layout, i, j * 64, false),
-                        64,
-                    );
-                }
-                for j in 0..4 {
-                    w.equal_run(
-                        hp_co.bit_position(layout, i, 9 + j, 0),
-                        keccak.bit_position(layout, i, j * 64, true),
-                        64,
-                    );
-                }
-            }
-        }
 
         if let Some(lm) = shape.intmul_log_n {
             let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
@@ -2521,46 +2533,6 @@ impl SemVmProgram {
             stmt,
             fuel_envelope,
         );
-
-        if let (Some(a), Some(ap_sys)) = (shape.arena, &plan.arena_port_tiled) {
-            let shout = SelfShoutZkCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Layout(format!("shout zk: {e:?}")))?;
-            let ap_co = WordAndZkCo::new(layout, "arena_p", ap_sys)
-                .map_err(|e| SemVmError::Layout(format!("arena_p zk: {e:?}")))?;
-            for i in 0..(1usize << a.log_n) {
-                let base_w = i << 2;
-                for b in 0..a.log_k {
-                    w.equal(ap_co.bit_position(layout, base_w + 1, b), shout.addr_bit_position(layout, i, b));
-                }
-                w.fix_word(ap_co.bit_position(layout, base_w + 1, a.log_k), 0, 64 - a.log_k);
-                w.equal_run(ap_co.bit_position(layout, base_w + 2, 0), shout.val_bit_position(layout, i, 0), 64);
-            }
-        }
-
-        if let (Some(lh), Some(kz), Some(hp_sys)) = (shape.hash_log_instances, &plan.keccak_zk, &plan.hash_port_tiled) {
-            let instances = 1usize << lh;
-            let k_co = WordAndZkCo::new(layout, "keccak", &kz.sys)
-                .map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))?;
-            let hp_co = WordAndZkCo::new(layout, "hash_p", hp_sys)
-                .map_err(|e| SemVmError::Layout(format!("hash_p zk: {e:?}")))?;
-            for i in 0..instances {
-                let base_w = i << 4;
-                for j in 0..8 {
-                    w.equal_run(
-                        hp_co.bit_position(layout, base_w + 1 + j, 0),
-                        k_co.bit_position(layout, kz.in_words[i][j], 0),
-                        64,
-                    );
-                }
-                for j in 0..4 {
-                    w.equal_run(
-                        hp_co.bit_position(layout, base_w + 9 + j, 0),
-                        k_co.bit_position(layout, kz.out_words[i][j], 0),
-                        64,
-                    );
-                }
-            }
-        }
 
         if let Some(lm) = shape.intmul_log_n {
             let mul_co = IntMulZkCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
@@ -2638,64 +2610,33 @@ impl SemVmProgram {
             }
         }
 
-        // 3. Write-once ADT arena (`SelfShoutCo`) + `arena_p`.
+        // 3. Write-once ADT arena, and the pointer of every arena port (after the hosts are filled).
         if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let mut padded_arena = exec.arena_words.clone();
-            padded_arena.resize(1usize << a.log_k, 0);
-            shout.fill_arena(&layout, &padded_arena, &mut words);
-
-            let n_q = 1usize << a.log_n;
-            let mut padded_q = exec.arena_queries.clone();
-            padded_q.resize(n_q, (0, padded_arena[0]));
-            shout.fill_queries(&layout, &padded_q, &mut words);
-
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
-            let ap_lanes: Vec<[u64; 3]> = (0..n_q)
-                .map(|i| {
-                    let en = u64::from(i < exec.arena_queries.len());
-                    [en, padded_q[i].0 as u64, padded_q[i].1]
-                })
-                .collect();
-            ap_co.fill(&layout, &ap_lanes, &mut words);
+            if exec.arena_words.len() > 1usize << a.log_k {
+                return Err(SemVmError::Prove("arena larger than its shape".into()));
+            }
+            let seg = layout.id("arena").ok_or_else(|| SemVmError::Layout("missing arena seg".into()))?;
+            words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
+            if let Some(link) = self.build_link(LinkKind::Arena, &layout, &entry, &shape)? {
+                link.fill_pointers(&layout, &mut words);
+            }
         }
 
-        // 4. Lazy Merkle sponge (`KeccakSponge1BlockCo`) + `hash_p`.
+        // 4. Lazy Merkle sponge (`KeccakSponge1BlockCo`), one instance per hash op (zero messages
+        //    pad the rest), and the pointer of every hash port (after the regions are filled).
         if let Some(lh) = shape.hash_log_instances {
             let instances = 1usize << lh;
-            let kseg = layout.id("keccak").expect("keccak seg");
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                instances,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let zero_out = self.hash_kind.hash64([0u64; 8]);
-            let mut msgs: Vec<Vec<u8>> = Vec::with_capacity(instances);
-            let mut hp_lanes: Vec<[u64; 13]> = Vec::with_capacity(instances);
-            for i in 0..instances {
-                let (en, ins, outs) = if i < exec.hash_ops.len() {
-                    (1u64, exec.hash_ops[i].0, exec.hash_ops[i].1)
-                } else {
-                    (0u64, [0u64; 8], zero_out)
-                };
-                msgs.push(HashSpongeKind::pack_msg_bytes(ins));
-                let mut lane = [0u64; 13];
-                lane[0] = en;
-                lane[1..9].copy_from_slice(&ins);
-                lane[9..13].copy_from_slice(&outs);
-                hp_lanes.push(lane);
+            if exec.hash_ops.len() > instances {
+                return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
+            let keccak = self.sponge_co(&layout, lh)?;
+            let msgs: Vec<Vec<u8>> = (0..instances)
+                .map(|i| HashSpongeKind::pack_msg_bytes(exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)))
+                .collect();
             keccak.fill(&layout, &msgs, &mut words);
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
-            hp_co.fill(&layout, &hp_lanes, &mut words);
+            if let Some(link) = self.build_link(LinkKind::Hash, &layout, &entry, &shape)? {
+                link.fill_pointers(&layout, &mut words);
+            }
         }
 
         // 5. Optional `IntMulCo`.
@@ -2709,6 +2650,104 @@ impl SemVmProgram {
         Ok(SemPlainTable { shape, layout, words })
     }
 
+    /// Run the transparent coprocessors on a committed table, in the one order the `BinPcs` and
+    /// Akita openings share.
+    fn prove_transparent<P: TransparentProver>(
+        &self,
+        sp: &mut P,
+        layout: &Layout,
+        stmt: &SemVmStatement,
+        shape: &SemTraceShape,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<SemTransparentInner, SemVmError> {
+        let entry = load_entry_system(self.root_mode, false);
+        let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
+            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
+        let entry_proof = sp.run_co("entry", &entry_co, rng, t)?;
+        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let regions = sp.run_co("regions", &regions_co, rng, t)?;
+        let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)? {
+            Some(co) => Some(sp.run_co("arena_link", &co, rng, t)?),
+            None => None,
+        };
+        let keccak = match shape.hash_log_instances {
+            Some(lh) => Some(sp.run_co("keccak", &self.sponge_co(layout, lh)?, rng, t)?),
+            None => None,
+        };
+        let hash_link = match self.build_link(LinkKind::Hash, layout, &entry, shape)? {
+            Some(co) => Some(sp.run_co("hash_link", &co, rng, t)?),
+            None => None,
+        };
+        let intmul = match shape.intmul_log_n {
+            Some(lm) => {
+                let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
+                    .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+                Some(sp.run_co("intmul", &mul_co, rng, t)?)
+            }
+            None => None,
+        };
+        let (ee, er) = self.build_channel_ports(layout, &entry, shape)?;
+        let exec_co = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
+        let exec_chan = sp.run_co("exec_chan", &exec_co, rng, t)?;
+        let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
+        let wiring = sp.run_co("wiring", &wiring_co, rng, t)?;
+        Ok(SemTransparentInner { entry: entry_proof, regions, arena_link, keccak, hash_link, intmul, exec_chan, wiring })
+    }
+
+    /// Replay [`Self::prove_transparent`]: the same coprocessors, in the same order.
+    fn verify_transparent<V: TransparentVerifier>(
+        &self,
+        sv: &mut V,
+        layout: &Layout,
+        stmt: &SemVmStatement,
+        shape: &SemTraceShape,
+        inner: &SemTransparentInner,
+        t: &mut BinTranscript,
+    ) -> Result<(), SemVmError> {
+        let entry = load_entry_system(self.root_mode, false);
+        let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
+            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
+        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?;
+        let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
+        let (ee, er) = self.build_channel_ports(layout, &entry, shape)?;
+        let exec_co = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
+        let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
+
+        let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
+        if inner.regions.num_regions() != active_regions
+            || inner.arena_link.is_some() != arena_link.is_some()
+            || inner.keccak.is_some() != shape.hash_log_instances.is_some()
+            || inner.hash_link.is_some() != hash_link.is_some()
+            || inner.intmul.is_some() != shape.intmul_log_n.is_some()
+        {
+            return Err(SemVmError::Rejected {
+                coprocessor: "shape".into(),
+                reason: "proof component presence mismatch".into(),
+            });
+        }
+
+        sv.run_co("entry", &entry_co, &inner.entry, t)?;
+        sv.run_co("regions", &regions_co, &inner.regions, t)?;
+        if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
+            sv.run_co("arena_link", co, p, t)?;
+        }
+        if let (Some(lh), Some(kp)) = (shape.hash_log_instances, &inner.keccak) {
+            sv.run_co("keccak", &self.sponge_co(layout, lh)?, kp, t)?;
+        }
+        if let (Some(co), Some(p)) = (&hash_link, &inner.hash_link) {
+            sv.run_co("hash_link", co, p, t)?;
+        }
+        if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
+            let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
+                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+            sv.run_co("intmul", &mul_co, p, t)?;
+        }
+        sv.run_co("exec_chan", &exec_co, &inner.exec_chan, t)?;
+        sv.run_co("wiring", &wiring_co, &inner.wiring, t)
+    }
+
     /// Prove a transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof from an assembled table.
     pub fn prove_plain_table_binpcs(
         &self,
@@ -2718,101 +2757,15 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmBinPcsProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = load_entry_system(self.root_mode, false);
-        let layout = assembled.layout;
-        let shape = assembled.shape;
-        let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(&layout, &entry, &shape)?;
-        let exec_chan = ChannelCo::new(ee, er).map_err(|e| SemVmError::Prove(format!("exec chan: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("arena chan: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("hash chan: {e:?}")))?;
-        let wiring = self.build_plain_wiring(&layout, &entry, stmt, &shape)?;
-
+        let (layout, shape) = (assembled.layout, assembled.shape);
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
         let mut sp = SlabProver::commit(layout.clone(), assembled.words, target, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Prove(format!("commit: {e:?}")))?;
-
-        let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(&layout, &shape)?;
-        let regions_proof = sp
-            .run(&regions_co, &mut rng, &mut t)
-            .map_err(|e| SemVmError::Prove(format!("regions: {e:?}")))?;
-        let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
-            let sp_sh = sp.run(&shout, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let sp_ap = sp.run(&ap_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
-            (Some(sp_sh), Some(sp_ap))
-        } else {
-            (None, None)
-        };
-        let (keccak_proof, hash_port_proof) = if let Some(lh) = shape.hash_log_instances {
-            let kseg = layout.id("keccak").expect("keccak seg");
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                1usize << lh,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
-            let kp = sp.run(&keccak, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp = sp.run(&hp_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
-            (Some(kp), Some(hp))
-        } else {
-            (None, None)
-        };
-        let intmul_proof = if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?;
-            Some(sp.run(&mul_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?)
-        } else {
-            None
-        };
-        let exec_chan_proof = sp.run(&exec_chan, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_chan: {e:?}")))?;
-        let arena_chan_proof = arena_chan
-            .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_chan: {e:?}"))))
-            .transpose()?;
-        let hash_chan_proof = hash_chan
-            .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_chan: {e:?}"))))
-            .transpose()?;
-        let wiring_proof = sp.run(&wiring, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("wiring: {e:?}")))?;
+        let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("open: {e:?}")))?;
-
-        Ok(SemVmBinPcsProof {
-            trace_shape: shape,
-            opening,
-            inner: SemTransparentInner {
-                entry: entry_proof,
-                regions: regions_proof,
-                arena: arena_proof,
-                arena_port: arena_port_proof,
-                keccak: keccak_proof,
-                hash_port: hash_port_proof,
-                intmul: intmul_proof,
-                exec_chan: exec_chan_proof,
-                arena_chan: arena_chan_proof,
-                hash_chan: hash_chan_proof,
-                wiring: wiring_proof,
-            },
-        })
+        Ok(SemVmBinPcsProof { trace_shape: shape, opening, inner })
     }
 
     /// Prove a transparent `BinPcs` (`SPO1`) proof for `exec`.
@@ -2835,122 +2788,17 @@ impl SemVmProgram {
     ) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = load_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
-        let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(&layout, &entry, shape)?;
-        let exec_chan = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("arena_chan: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("hash_chan: {e:?}")))?;
-        let wiring = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
-
-        let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if proof.inner.regions.num_regions() != active_regions
-            || proof.inner.arena.is_some() != shape.arena.is_some()
-            || proof.inner.arena_port.is_some() != shape.arena.is_some()
-            || proof.inner.keccak.is_some() != shape.hash_log_instances.is_some()
-            || proof.inner.hash_port.is_some() != shape.hash_log_instances.is_some()
-            || proof.inner.intmul.is_some() != shape.intmul_log_n.is_some()
-            || proof.inner.arena_chan.is_some() != arena_chan.is_some()
-            || proof.inner.hash_chan.is_some() != hash_chan.is_some()
-        {
-            return Err(SemVmError::Rejected {
-                coprocessor: "shape".into(),
-                reason: "proof component presence mismatch".into(),
-            });
-        }
-
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
-
-        sv.run(&entry_co, &proof.inner.entry, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "entry".into(),
-            reason: format!("{e:?}"),
-        })?;
-        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
-        sv.run(&regions_co, &proof.inner.regions, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "regions".into(),
-            reason: format!("{e:?}"),
-        })?;
-        if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
-            sv.run(&shout, proof.inner.arena.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(&ap_co, proof.inner.arena_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_p".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let Some(lh) = shape.hash_log_instances {
-            let kseg = layout.id("keccak").expect("keccak seg");
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                1usize << lh,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
-            sv.run(&keccak, proof.inner.keccak.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "keccak".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(&hp_co, proof.inner.hash_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_p".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
-            sv.run(&mul_co, proof.inner.intmul.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "intmul".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run(&exec_chan, &proof.inner.exec_chan, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "exec_chan".into(),
-            reason: format!("{e:?}"),
-        })?;
-        if let (Some(c), Some(p)) = (&arena_chan, &proof.inner.arena_chan) {
-            sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_chan".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&hash_chan, &proof.inner.hash_chan) {
-            sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_chan".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run(&wiring, &proof.inner.wiring, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "wiring".into(),
-            reason: format!("{e:?}"),
-        })?;
+        self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
         sv.finish(&proof.opening.pcs, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// Prove a compressed [`SlabAkitaProof`] (`~28-38 KiB` table opening) from an assembled table.
+    /// Prove a compressed [`SlabAkitaProof`] (a table opening under 64 KiB) from an assembled table.
     pub fn prove_plain_table_akita(
         &self,
         stmt: &SemVmStatement,
@@ -2958,103 +2806,17 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmAkitaProof, SemVmError> {
         self.validate_shape(&assembled.shape, false)?;
-        let entry = load_entry_system(self.root_mode, false);
-        let layout = assembled.layout;
-        let shape = assembled.shape;
+        let (layout, shape) = (assembled.layout, assembled.shape);
         let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
-        let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(&layout, &entry, &shape)?;
-        let exec_chan = ChannelCo::new(ee, er).map_err(|e| SemVmError::Prove(format!("exec chan: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("arena chan: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("hash chan: {e:?}")))?;
-        let wiring = self.build_plain_wiring(&layout, &entry, stmt, &shape)?;
-
         let mut rng = XofRng::from_seed(seed);
         let mut t = BinTranscript::new(PROTOCOL_AKITA);
         let stmt_bytes = self.statement_bytes(stmt, &shape);
         let mut sp = SlabAkitaProver::commit(params, layout.clone(), assembled.words, &stmt_bytes, &mut rng, &mut t)
             .map_err(|e| SemVmError::Prove(format!("akita commit: {e:?}")))?;
-
-        let entry_proof = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry: {e:?}")))?;
-        let regions_co = self.build_ragged_regions_co(&layout, &shape)?;
-        let regions_proof = sp
-            .run(&regions_co, &mut rng, &mut t)
-            .map_err(|e| SemVmError::Prove(format!("regions: {e:?}")))?;
-        let (arena_proof, arena_port_proof) = if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
-            let sp_sh = sp.run(&shout, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("shout: {e:?}")))?;
-            let sp_ap = sp.run(&ap_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_p: {e:?}")))?;
-            (Some(sp_sh), Some(sp_ap))
-        } else {
-            (None, None)
-        };
-        let (keccak_proof, hash_port_proof) = if let Some(lh) = shape.hash_log_instances {
-            let kseg = layout.id("keccak").expect("keccak seg");
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                1usize << lh,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
-            let kp = sp.run(&keccak, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak: {e:?}")))?;
-            let hp = sp.run(&hp_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_p: {e:?}")))?;
-            (Some(kp), Some(hp))
-        } else {
-            (None, None)
-        };
-        let intmul_proof = if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?;
-            Some(sp.run(&mul_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?)
-        } else {
-            None
-        };
-        let exec_chan_proof = sp.run(&exec_chan, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_chan: {e:?}")))?;
-        let arena_chan_proof = arena_chan
-            .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_chan: {e:?}"))))
-            .transpose()?;
-        let hash_chan_proof = hash_chan
-            .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_chan: {e:?}"))))
-            .transpose()?;
-        let wiring_proof = sp.run(&wiring, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("wiring: {e:?}")))?;
+        let inner = self.prove_transparent(&mut sp, &layout, stmt, &shape, &mut rng, &mut t)?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("akita open: {e:?}")))?;
-
-        Ok(SemVmAkitaProof {
-            trace_shape: shape,
-            opening,
-            inner: SemTransparentInner {
-                entry: entry_proof,
-                regions: regions_proof,
-                arena: arena_proof,
-                arena_port: arena_port_proof,
-                keccak: keccak_proof,
-                hash_port: hash_port_proof,
-                intmul: intmul_proof,
-                exec_chan: exec_chan_proof,
-                arena_chan: arena_chan_proof,
-                hash_chan: hash_chan_proof,
-                wiring: wiring_proof,
-            },
-        })
+        Ok(SemVmAkitaProof { trace_shape: shape, opening, inner })
     }
 
     /// Prove a compressed [`SlabAkitaProof`] for `exec`.
@@ -3075,124 +2837,19 @@ impl SemVmProgram {
     pub fn verify_akita(&self, stmt: &SemVmStatement, proof: &SemVmAkitaProof) -> Result<(), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
-        let entry = load_entry_system(self.root_mode, false);
         let layout = self.build_plain_layout(shape)?;
         let params = SlabAkitaParams::for_layout(&layout)
             .ok_or_else(|| SemVmError::Layout(format!("unsupported Akita bit_vars={}", layout.bit_vars())))?;
-        let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
-            .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(&layout, &entry, shape)?;
-        let exec_chan = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("arena_chan: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| ChannelCo::new(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("hash_chan: {e:?}")))?;
-        let wiring = self.build_plain_wiring(&layout, &entry, stmt, shape)?;
-
-        let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
-        if proof.inner.regions.num_regions() != active_regions
-            || proof.inner.arena.is_some() != shape.arena.is_some()
-            || proof.inner.arena_port.is_some() != shape.arena.is_some()
-            || proof.inner.keccak.is_some() != shape.hash_log_instances.is_some()
-            || proof.inner.hash_port.is_some() != shape.hash_log_instances.is_some()
-            || proof.inner.intmul.is_some() != shape.intmul_log_n.is_some()
-            || proof.inner.arena_chan.is_some() != arena_chan.is_some()
-            || proof.inner.hash_chan.is_some() != hash_chan.is_some()
-        {
-            return Err(SemVmError::Rejected {
-                coprocessor: "shape".into(),
-                reason: "proof component presence mismatch".into(),
-            });
-        }
-
         let mut t = BinTranscript::new(PROTOCOL_AKITA);
         let stmt_bytes = self.statement_bytes(stmt, shape);
         let mut sv = SlabAkitaVerifier::new(params, layout.clone(), &proof.opening.root, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
-
-        sv.run(&entry_co, &proof.inner.entry, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "entry".into(),
-            reason: format!("{e:?}"),
-        })?;
-        let regions_co = self.build_ragged_regions_co(&layout, shape)?;
-        sv.run(&regions_co, &proof.inner.regions, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "regions".into(),
-            reason: format!("{e:?}"),
-        })?;
-        if let Some(a) = shape.arena {
-            let shout = SelfShoutCo::new(&layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Layout(format!("shout: {e:?}")))?;
-            let ap_sys = port_bridge_system(3);
-            let ap_co = SimdWordAndCo::new(&layout, "arena_p", &ap_sys, a.log_n)
-                .map_err(|e| SemVmError::Layout(format!("arena_p: {e:?}")))?;
-            sv.run(&shout, proof.inner.arena.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(&ap_co, proof.inner.arena_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_p".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let Some(lh) = shape.hash_log_instances {
-            let kseg = layout.id("keccak").expect("keccak seg");
-            let keccak = KeccakSponge1BlockCo::new(
-                self.hash_kind.variant(),
-                kseg,
-                1usize << lh,
-                64,
-                self.hash_kind.domain_byte(),
-            )
-            .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))?;
-            let hp_sys = port_bridge_system(13);
-            let hp_co = SimdWordAndCo::new(&layout, "hash_p", &hp_sys, lh)
-                .map_err(|e| SemVmError::Layout(format!("hash_p: {e:?}")))?;
-            sv.run(&keccak, proof.inner.keccak.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "keccak".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(&hp_co, proof.inner.hash_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_p".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let Some(lm) = shape.intmul_log_n {
-            let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
-            sv.run(&mul_co, proof.inner.intmul.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "intmul".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run(&exec_chan, &proof.inner.exec_chan, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "exec_chan".into(),
-            reason: format!("{e:?}"),
-        })?;
-        if let (Some(c), Some(p)) = (&arena_chan, &proof.inner.arena_chan) {
-            sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_chan".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(c), Some(p)) = (&hash_chan, &proof.inner.hash_chan) {
-            sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_chan".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        sv.run(&wiring, &proof.inner.wiring, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "wiring".into(),
-            reason: format!("{e:?}"),
-        })?;
+        self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
         sv.finish(&proof.opening, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`SelfShoutZkCo` + `ChannelZkCo` + `WordAndZkCo`).
+    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `ChannelZkCo` + `PointerLinkZkCo`).
     pub fn prove_zk(
         &self,
         exec: &SemExecution,
@@ -3290,62 +2947,30 @@ impl SemVmProgram {
             region_cos.push(rco);
         }
 
-        // 3. Write-once ADT arena (`SelfShoutZkCo`) + `arena_p` (`WordAndZkCo`).
-        let (arena_co, arena_p_co) = if let (Some(a), Some(ap_sys)) = (shape.arena, &plan.arena_port_tiled) {
-            let shout = SelfShoutZkCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                .map_err(|e| SemVmError::Prove(format!("shout zk: {e:?}")))?;
-            let mut padded_arena = exec.arena_words.clone();
-            padded_arena.resize(1usize << a.log_k, 0);
-            shout.fill_arena(layout, &padded_arena, &mut data_words, &mut rng);
-            let n_q = 1usize << a.log_n;
-            let mut padded_q = exec.arena_queries.clone();
-            padded_q.resize(n_q, (0, padded_arena[0]));
-            shout.fill_queries(layout, &padded_q, &mut data_words, &mut rng);
-
-            let ap_co = WordAndZkCo::new(layout, "arena_p", ap_sys)
-                .map_err(|e| SemVmError::Prove(format!("arena_p zk: {e:?}")))?;
-            let mut ap_buf = vec![0u64; n_q * 4];
-            for i in 0..n_q {
-                ap_buf[i * 4] = u64::from(i < exec.arena_queries.len());
-                ap_buf[i * 4 + 1] = padded_q[i].0 as u64;
-                ap_buf[i * 4 + 2] = padded_q[i].1;
+        // 3. Write-once ADT arena: its words, read by the arena pointer link.
+        if let Some(a) = shape.arena {
+            if exec.arena_words.len() > 1usize << a.log_k {
+                return Err(SemVmError::Prove("arena larger than its shape".into()));
             }
-            ap_co.fill(layout, &ap_buf, &mut data_words, &mut rng);
-            (Some(shout), Some(ap_co))
-        } else {
-            (None, None)
-        };
+            let seg = layout.id("arena").ok_or_else(|| SemVmError::Layout("missing arena seg".into()))?;
+            data_words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
+        }
 
-        // 4. ZK Keccak sponge (`WordAndZkCo`) + `hash_p` (`WordAndZkCo`).
-        let (keccak_co, hash_p_co) = if let (Some(lh), Some(kz), Some(hp_sys)) =
-            (shape.hash_log_instances, &plan.keccak_zk, &plan.hash_port_tiled)
-        {
+        // 4. ZK Keccak sponge (`WordAndZkCo`), one instance per hash op (zero messages pad the
+        //    rest), read by the hash pointer link.
+        let keccak_co = if let (Some(lh), Some(kz)) = (shape.hash_log_instances, &plan.keccak_zk) {
             let instances = 1usize << lh;
-            let zero_out = self.hash_kind.hash64([0u64; 8]);
-            let mut msgs: Vec<[u64; 8]> = Vec::with_capacity(instances);
-            let mut hp_buf = vec![0u64; instances * 16];
-            for i in 0..instances {
-                let (en, ins, outs) = if i < exec.hash_ops.len() {
-                    (1u64, exec.hash_ops[i].0, exec.hash_ops[i].1)
-                } else {
-                    (0u64, [0u64; 8], zero_out)
-                };
-                msgs.push(ins);
-                let base = i * 16;
-                hp_buf[base] = en;
-                hp_buf[base + 1..base + 9].copy_from_slice(&ins);
-                hp_buf[base + 9..base + 13].copy_from_slice(&outs);
+            if exec.hash_ops.len() > instances {
+                return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
+            let msgs: Vec<[u64; 8]> = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)).collect();
             let kw = fill_keccak_zk_witness(self.hash_kind, &msgs);
-            let k_co = WordAndZkCo::new(layout, "keccak", &kz.sys)
+            let k_co = WordAndZkCo::new(layout, "keccak", kz)
                 .map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}")))?;
             k_co.fill(layout, &kw, &mut data_words, &mut rng);
-            let hp_co = WordAndZkCo::new(layout, "hash_p", hp_sys)
-                .map_err(|e| SemVmError::Prove(format!("hash_p zk: {e:?}")))?;
-            hp_co.fill(layout, &hp_buf, &mut data_words, &mut rng);
-            (Some(k_co), Some(hp_co))
+            Some(k_co)
         } else {
-            (None, None)
+            None
         };
 
         // 5. Optional `IntMulZkCo`.
@@ -3359,19 +2984,18 @@ impl SemVmProgram {
             None
         };
 
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(layout, &plan.entry, &shape)?;
-        let make_chan = |e: Vec<ChannelPort>, r: Vec<ChannelPort>| {
-            if oblivious { ChannelZkCo::new_oblivious(e, r) } else { ChannelZkCo::new(e, r) }
-        };
-        let exec_chan = make_chan(ee, er).map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| make_chan(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("arena_chan zk: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| make_chan(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Prove(format!("hash_chan zk: {e:?}")))?;
+        // 6. Pointer links: every pointer (once its host and target are filled) and the blinding
+        //    segments.
+        let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, &shape)?;
+        let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, &shape)?;
+        for link in arena_link.iter().chain(&hash_link) {
+            link.fill_pointers(layout, &mut data_words);
+            link.fill_blind(layout, &mut data_words, &mut rng);
+        }
+
+        let (ee, er) = self.build_channel_ports(layout, &plan.entry, &shape)?;
+        let exec_chan = if oblivious { ChannelZkCo::new_oblivious(ee, er) } else { ChannelZkCo::new(ee, er) }
+            .map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
         let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
@@ -3379,23 +3003,15 @@ impl SemVmProgram {
         for rco in &region_cos {
             shapes.push(rco.mask_degrees(layout));
         }
-        if let (Some(sh), Some(ap)) = (&arena_co, &arena_p_co) {
-            shapes.push(sh.mask_degrees(layout));
-            shapes.push(ap.mask_degrees(layout));
-        }
-        if let (Some(kc), Some(hp)) = (&keccak_co, &hash_p_co) {
+        if let Some(kc) = &keccak_co {
             shapes.push(kc.mask_degrees(layout));
-            shapes.push(hp.mask_degrees(layout));
         }
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
         }
         shapes.push(exec_chan.mask_degrees(layout));
-        if let Some(ac) = &arena_chan {
-            shapes.push(ac.mask_degrees(layout));
-        }
-        if let Some(hc) = &hash_chan {
-            shapes.push(hc.mask_degrees(layout));
+        for link in arena_link.iter().chain(&hash_link) {
+            shapes.push(ZkCoProver::mask_degrees(link, layout));
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
@@ -3420,32 +3036,22 @@ impl SemVmProgram {
         for (idx, rco) in region_cos.iter().enumerate() {
             region_ps.push(sp.run(rco, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("r[{idx}] zk: {e:?}")))?);
         }
-        let (arena_p, arena_port_p) = match (&arena_co, &arena_p_co) {
-            (Some(sh), Some(ap)) => (
-                Some(sp.run(sh, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("shout zk: {e:?}")))?),
-                Some(sp.run(ap, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_p zk: {e:?}")))?),
-            ),
-            _ => (None, None),
-        };
-        let (keccak_p, hash_port_p) = match (&keccak_co, &hash_p_co) {
-            (Some(kc), Some(hp)) => (
-                Some(sp.run(kc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}")))?),
-                Some(sp.run(hp, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_p zk: {e:?}")))?),
-            ),
-            _ => (None, None),
-        };
+        let keccak_p = keccak_co
+            .as_ref()
+            .map(|kc| sp.run(kc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}"))))
+            .transpose()?;
         let intmul_p = mul_co
             .as_ref()
             .map(|mc| sp.run(mc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("intmul zk: {e:?}"))))
             .transpose()?;
         let exec_chan_p = sp.run(&exec_chan, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
-        let arena_chan_p = arena_chan
+        let arena_link_p = arena_link
             .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_chan zk: {e:?}"))))
+            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_link zk: {e:?}"))))
             .transpose()?;
-        let hash_chan_p = hash_chan
+        let hash_link_p = hash_link
             .as_ref()
-            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_chan zk: {e:?}"))))
+            .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_link zk: {e:?}"))))
             .transpose()?;
         let wiring_p = sp.run(&wz, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("wiring zk: {e:?}")))?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("zk open: {e:?}")))?;
@@ -3455,14 +3061,11 @@ impl SemVmProgram {
             opening,
             entry: entry_p,
             regions: region_ps,
-            arena: arena_p,
-            arena_port: arena_port_p,
             keccak: keccak_p,
-            hash_port: hash_port_p,
             intmul: intmul_p,
             exec_chan: exec_chan_p,
-            arena_chan: arena_chan_p,
-            hash_chan: hash_chan_p,
+            arena_link: arena_link_p,
+            hash_link: hash_link_p,
             wiring: wiring_p,
         })
     }
@@ -3533,66 +3136,31 @@ impl SemVmProgram {
                 );
             }
         }
-        let (arena_co, arena_p_co) = if let (Some(a), Some(ap_sys)) = (shape.arena, &plan.arena_port_tiled) {
-            (
-                Some(
-                    SelfShoutZkCo::new(layout, "arena", "arena_q", a.log_k, a.log_n, 6, ShoutDigitBase::Base4)
-                        .map_err(|e| SemVmError::Layout(format!("shout zk: {e:?}")))?,
-                ),
-                Some(
-                    WordAndZkCo::new(layout, "arena_p", ap_sys)
-                        .map_err(|e| SemVmError::Layout(format!("arena_p zk: {e:?}")))?,
-                ),
-            )
-        } else {
-            (None, None)
-        };
-        let (keccak_co, hash_p_co) = if let (Some(_), Some(kz), Some(hp_sys)) =
-            (shape.hash_log_instances, &plan.keccak_zk, &plan.hash_port_tiled)
-        {
-            (
-                Some(
-                    WordAndZkCo::new(layout, "keccak", &kz.sys)
-                        .map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))?,
-                ),
-                Some(
-                    WordAndZkCo::new(layout, "hash_p", hp_sys)
-                        .map_err(|e| SemVmError::Layout(format!("hash_p zk: {e:?}")))?,
-                ),
-            )
-        } else {
-            (None, None)
-        };
+        let keccak_co = plan
+            .keccak_zk
+            .as_ref()
+            .map(|kz| WordAndZkCo::new(layout, "keccak", kz))
+            .transpose()
+            .map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))?;
         let mul_co = shape
             .intmul_log_n
             .map(|lm| IntMulZkCo::new(layout, "intmul", IntMulMode::General { log_n: lm }))
             .transpose()
             .map_err(|e| SemVmError::Layout(format!("intmul zk: {e:?}")))?;
 
-        let ((ee, er), arena_ports, hash_ports) = self.build_channel_ports(layout, &plan.entry, shape)?;
-        let make_chan = |e: Vec<ChannelPort>, r: Vec<ChannelPort>| {
-            if oblivious { ChannelZkCo::new_oblivious(e, r) } else { ChannelZkCo::new(e, r) }
-        };
-        let exec_chan = make_chan(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan zk: {e:?}")))?;
-        let arena_chan = arena_ports
-            .map(|(e, r)| make_chan(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("arena_chan zk: {e:?}")))?;
-        let hash_chan = hash_ports
-            .map(|(e, r)| make_chan(e, r))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("hash_chan zk: {e:?}")))?;
+        let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, shape)?;
+        let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, shape)?;
+        let (ee, er) = self.build_channel_ports(layout, &plan.entry, shape)?;
+        let exec_chan = if oblivious { ChannelZkCo::new_oblivious(ee, er) } else { ChannelZkCo::new(ee, er) }
+            .map_err(|e| SemVmError::Layout(format!("exec_chan zk: {e:?}")))?;
         let wiring = self.build_zk_wiring(&plan, stmt, shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
         if proof.regions.len() != region_cos.len()
-            || proof.arena.is_some() != arena_co.is_some()
-            || proof.arena_port.is_some() != arena_p_co.is_some()
             || proof.keccak.is_some() != keccak_co.is_some()
-            || proof.hash_port.is_some() != hash_p_co.is_some()
             || proof.intmul.is_some() != mul_co.is_some()
-            || proof.arena_chan.is_some() != arena_chan.is_some()
-            || proof.hash_chan.is_some() != hash_chan.is_some()
+            || proof.arena_link.is_some() != arena_link.is_some()
+            || proof.hash_link.is_some() != hash_link.is_some()
         {
             return Err(SemVmError::Rejected {
                 coprocessor: "shape".into(),
@@ -3604,23 +3172,15 @@ impl SemVmProgram {
         for rco in &region_cos {
             shapes.push(rco.mask_degrees(layout));
         }
-        if let (Some(sh), Some(ap)) = (&arena_co, &arena_p_co) {
-            shapes.push(sh.mask_degrees(layout));
-            shapes.push(ap.mask_degrees(layout));
-        }
-        if let (Some(kc), Some(hp)) = (&keccak_co, &hash_p_co) {
+        if let Some(kc) = &keccak_co {
             shapes.push(kc.mask_degrees(layout));
-            shapes.push(hp.mask_degrees(layout));
         }
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
         }
         shapes.push(exec_chan.mask_degrees(layout));
-        if let Some(ac) = &arena_chan {
-            shapes.push(ac.mask_degrees(layout));
-        }
-        if let Some(hc) = &hash_chan {
-            shapes.push(hc.mask_degrees(layout));
+        for link in arena_link.iter().chain(&hash_link) {
+            shapes.push(ZkCoProver::mask_degrees(link, layout));
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
 
@@ -3649,23 +3209,9 @@ impl SemVmProgram {
                 reason: format!("{e:?}"),
             })?;
         }
-        if let (Some(sh), Some(ap)) = (&arena_co, &arena_p_co) {
-            sv.run(sh, proof.arena.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(ap, proof.arena_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_p".into(),
-                reason: format!("{e:?}"),
-            })?;
-        }
-        if let (Some(kc), Some(hp)) = (&keccak_co, &hash_p_co) {
-            sv.run(kc, proof.keccak.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
+        if let (Some(kc), Some(kp)) = (&keccak_co, &proof.keccak) {
+            sv.run(kc, kp, &mut t).map_err(|e| SemVmError::Rejected {
                 coprocessor: "keccak".into(),
-                reason: format!("{e:?}"),
-            })?;
-            sv.run(hp, proof.hash_port.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_p".into(),
                 reason: format!("{e:?}"),
             })?;
         }
@@ -3679,15 +3225,15 @@ impl SemVmProgram {
             coprocessor: "exec_chan".into(),
             reason: format!("{e:?}"),
         })?;
-        if let (Some(c), Some(p)) = (&arena_chan, &proof.arena_chan) {
+        if let (Some(c), Some(p)) = (&arena_link, &proof.arena_link) {
             sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "arena_chan".into(),
+                coprocessor: "arena_link".into(),
                 reason: format!("{e:?}"),
             })?;
         }
-        if let (Some(c), Some(p)) = (&hash_chan, &proof.hash_chan) {
+        if let (Some(c), Some(p)) = (&hash_link, &proof.hash_link) {
             sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: "hash_chan".into(),
+                coprocessor: "hash_link".into(),
                 reason: format!("{e:?}"),
             })?;
         }
@@ -3732,9 +3278,7 @@ impl SemVmProgram {
 struct ZkPlan {
     entry: EntrySystem,
     tiled_regions: Vec<Option<WordSystem>>,
-    arena_port_tiled: Option<WordSystem>,
-    keccak_zk: Option<KeccakZkLayout>,
-    hash_port_tiled: Option<WordSystem>,
+    keccak_zk: Option<WordSystem>,
     layout: Layout,
 }
 
@@ -3794,6 +3338,89 @@ pub struct SemPlainTable {
     pub words: Vec<u64>,
 }
 
+/// Which ports a pointer link serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkKind {
+    Arena,
+    Hash,
+}
+
+impl LinkKind {
+    /// The hiding link's blinding segment.
+    fn blind_seg(self) -> &'static str {
+        match self {
+            Self::Arena => "arena_blind",
+            Self::Hash => "hash_blind",
+        }
+    }
+}
+
+/// One host of a pointer link, by segment name (see [`SemVmProgram::link_hosts`]).
+struct LinkHostSpec {
+    seg: String,
+    ptr_seg: String,
+    lane_vars: usize,
+    stride_vars: usize,
+    ports: Vec<LinkPort>,
+}
+
+impl LinkHostSpec {
+    /// Variables of the pointer segment: one word per lane and port ([`LinkHost::ptr_seg_vars`]).
+    fn ptr_seg_vars(&self) -> usize {
+        self.lane_vars + 6 + self.ports.len().max(1).next_power_of_two().trailing_zeros() as usize
+    }
+}
+
+/// A transparent opening's prover (`BinPcs` or Akita) as [`SemVmProgram::prove_transparent`] uses it.
+trait TransparentProver {
+    fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug;
+}
+
+/// A transparent opening's verifier, as [`SemVmProgram::verify_transparent`] uses it.
+trait TransparentVerifier {
+    fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug;
+}
+
+impl TransparentProver for SlabProver {
+    fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        self.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}")))
+    }
+}
+
+impl TransparentProver for SlabAkitaProver {
+    fn run_co<C: CoProver>(&mut self, name: &str, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        self.run(c, rng, t).map_err(|e| SemVmError::Prove(format!("{name}: {e:?}")))
+    }
+}
+
+impl TransparentVerifier for SlabVerifier {
+    fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        self.run(c, proof, t).map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
+    }
+}
+
+impl TransparentVerifier for SlabAkitaVerifier {
+    fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        self.run(c, proof, t).map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
+    }
+}
+
 impl SemPlainTable {
     /// Access the segment ID of an active region `region_id`, if active in this trace.
     pub fn region_seg(&self, region_id: usize) -> Option<SegId> {
@@ -3814,20 +3441,6 @@ impl SemPlainTable {
         let pos = self.layout.position(seg, (addr << 6) | bit);
         self.words[pos / 64] ^= 1u64 << (pos % 64);
     }
-
-    /// Flip bit `bit` of word `word_idx` inside `arena_p` query bridge lane `row`.
-    pub fn flip_arena_port_bit(&mut self, row: usize, word_idx: usize, bit: usize) {
-        let seg = self.layout.id("arena_p").expect("arena_p segment");
-        let pos = self.layout.position(seg, (row << 8) | (word_idx << 6) | bit);
-        self.words[pos / 64] ^= 1u64 << (pos % 64);
-    }
-
-    /// Flip bit `bit` of message input word `word_idx` (`0..8`) of hash bridge lane `row`.
-    pub fn flip_hash_port_bit(&mut self, row: usize, word_idx: usize, bit: usize) {
-        let seg = self.layout.id("hash_p").expect("hash_p segment");
-        let pos = self.layout.position(seg, (row << 10) | (word_idx << 6) | bit);
-        self.words[pos / 64] ^= 1u64 << (pos % 64);
-    }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3841,7 +3454,7 @@ pub enum SemOpeningMode {
     BinPcs(BinTarget),
     /// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`).
     Akita,
-    /// Hiding zero-knowledge [`ZkSlabProver`] (`SelfShoutZkCo` + `ChannelZkCo` + `WordAndZkCo`).
+    /// Hiding zero-knowledge [`ZkSlabProver`] (`WordAndZkCo` + `ChannelZkCo` + `PointerLinkZkCo`).
     Zk(BinZkProfile),
 }
 
@@ -3850,14 +3463,13 @@ pub enum SemOpeningMode {
 pub struct SemTransparentInner {
     pub entry: WordAndProof,
     pub regions: RaggedSimdWordAndProof,
-    pub arena: Option<SelfShoutProof>,
-    pub arena_port: Option<SimdWordAndProof>,
+    /// The arena lookups of every arena port ([`PointerLinkCo`]).
+    pub arena_link: Option<PointerLinkProof>,
     pub keccak: Option<SpongeProof>,
-    pub hash_port: Option<SimdWordAndProof>,
+    /// The sponge lookups of every hash port ([`PointerLinkCo`]).
+    pub hash_link: Option<PointerLinkProof>,
     pub intmul: Option<IntMulProof>,
     pub exec_chan: ChannelProof,
-    pub arena_chan: Option<ChannelProof>,
-    pub hash_chan: Option<ChannelProof>,
     pub wiring: WiringProof,
 }
 
@@ -3906,14 +3518,11 @@ impl SemTransparentInner {
     fn write_to(&self, out: &mut Vec<u8>) {
         write_blob(out, &self.entry.to_bytes());
         write_blob(out, &self.regions.to_bytes());
-        write_opt_blob(out, self.arena.as_ref().map(SelfShoutProof::to_bytes));
-        write_opt_blob(out, self.arena_port.as_ref().map(SimdWordAndProof::to_bytes));
+        write_opt_blob(out, self.arena_link.as_ref().map(PointerLinkProof::to_bytes));
         write_opt_blob(out, self.keccak.as_ref().map(SpongeProof::to_bytes));
-        write_opt_blob(out, self.hash_port.as_ref().map(SimdWordAndProof::to_bytes));
+        write_opt_blob(out, self.hash_link.as_ref().map(PointerLinkProof::to_bytes));
         write_opt_blob(out, self.intmul.as_ref().map(IntMulProof::to_bytes));
         write_blob(out, &self.exec_chan.to_bytes());
-        write_opt_blob(out, self.arena_chan.as_ref().map(ChannelProof::to_bytes));
-        write_opt_blob(out, self.hash_chan.as_ref().map(ChannelProof::to_bytes));
         write_blob(out, &self.wiring.to_bytes());
     }
 
@@ -3925,42 +3534,30 @@ impl SemTransparentInner {
         let regions = RaggedSimdWordAndProof::from_bytes(rb)?;
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let arena = decode_opt(ab, SelfShoutProof::from_bytes)?;
-        let (apb, rem) = read_opt_blob(rest)?;
-        rest = rem;
-        let arena_port = decode_opt(apb, SimdWordAndProof::from_bytes)?;
+        let arena_link = decode_opt(ab, PointerLinkProof::from_bytes)?;
         let (kb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let keccak = decode_opt(kb, SpongeProof::from_bytes)?;
         let (hpb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let hash_port = decode_opt(hpb, SimdWordAndProof::from_bytes)?;
+        let hash_link = decode_opt(hpb, PointerLinkProof::from_bytes)?;
         let (mb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let intmul = decode_opt(mb, IntMulProof::from_bytes)?;
         let (ecb, rem) = read_blob(rest)?;
         rest = rem;
         let exec_chan = ChannelProof::from_bytes(ecb)?;
-        let (acb, rem) = read_opt_blob(rest)?;
-        rest = rem;
-        let arena_chan = decode_opt(acb, ChannelProof::from_bytes)?;
-        let (hcb, rem) = read_opt_blob(rest)?;
-        rest = rem;
-        let hash_chan = decode_opt(hcb, ChannelProof::from_bytes)?;
         let (wb, rem) = read_blob(rest)?;
         let wiring = WiringProof::from_bytes(wb)?;
         Some((
             Self {
                 entry,
                 regions,
-                arena,
-                arena_port,
+                arena_link,
                 keccak,
-                hash_port,
+                hash_link,
                 intmul,
                 exec_chan,
-                arena_chan,
-                hash_chan,
                 wiring,
             },
             rem,
@@ -4046,14 +3643,11 @@ pub struct SemVmZkProof {
     pub opening: ZkOpening,
     pub entry: WordAndZkProof,
     pub regions: Vec<WordAndZkProof>,
-    pub arena: Option<SelfShoutZkProof>,
-    pub arena_port: Option<WordAndZkProof>,
     pub keccak: Option<WordAndZkProof>,
-    pub hash_port: Option<WordAndZkProof>,
     pub intmul: Option<IntMulZkProof>,
     pub exec_chan: ChannelZkProof,
-    pub arena_chan: Option<ChannelZkProof>,
-    pub hash_chan: Option<ChannelZkProof>,
+    pub arena_link: Option<PointerLinkZkProof>,
+    pub hash_link: Option<PointerLinkZkProof>,
     pub wiring: WiringZkProof,
 }
 
@@ -4062,14 +3656,11 @@ impl SemVmZkProof {
         self.opening.byte_len()
             + self.entry.byte_len()
             + self.regions.iter().map(WordAndZkProof::byte_len).sum::<usize>()
-            + self.arena.as_ref().map_or(0, SelfShoutZkProof::byte_len)
-            + self.arena_port.as_ref().map_or(0, WordAndZkProof::byte_len)
             + self.keccak.as_ref().map_or(0, WordAndZkProof::byte_len)
-            + self.hash_port.as_ref().map_or(0, WordAndZkProof::byte_len)
             + self.intmul.as_ref().map_or(0, IntMulZkProof::byte_len)
             + self.exec_chan.byte_len()
-            + self.arena_chan.as_ref().map_or(0, ChannelZkProof::byte_len)
-            + self.hash_chan.as_ref().map_or(0, ChannelZkProof::byte_len)
+            + self.arena_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
+            + self.hash_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
             + self.wiring.byte_len()
     }
 }
@@ -4106,7 +3697,9 @@ mod tests {
             ];
             let kz = load_keccak_zk_system(kind, msgs.len());
             let wit = fill_keccak_zk_witness(kind, &msgs);
-            assert!(kz.sys.eval_check(&wit), "{kind:?} WordSystem witness must satisfy all rows");
+            assert!(kz.eval_check(&wit), "{kind:?} WordSystem witness must satisfy all rows");
+            let (_, stride_vars) = keccak_zk_instance(kind);
+            let (in_words, out_words) = keccak_zk_record_words(kind);
 
             let co = KeccakSponge1BlockCo::new(kind.variant(), SegId(0), 4, 64, kind.domain_byte()).unwrap();
             for (i, &m) in msgs.iter().enumerate() {
@@ -4114,7 +3707,10 @@ mod tests {
                 let ref_state = co.output_state(&HashSpongeKind::pack_msg_bytes(m));
                 assert_eq!(want_hash, [ref_state[0], ref_state[1], ref_state[2], ref_state[3]]);
                 for j in 0..4 {
-                    assert_eq!(wit[kz.out_words[i][j]], want_hash[j]);
+                    assert_eq!(wit[(i << stride_vars) + out_words[j]], want_hash[j]);
+                }
+                for k in 0..8 {
+                    assert_eq!(wit[(i << stride_vars) + in_words[k]], m[k]);
                 }
             }
         }
@@ -4122,11 +3718,10 @@ mod tests {
 
     #[test]
     fn lean_semvm_artifacts_pin_check_decode_and_reject_tamper() {
-        // Verify all 8 infrastructure WPRG artifacts load & pass SHA-256 pins.
-        assert_eq!(port_bridge_system(3).word_count, 3);
-        assert_eq!(port_bridge_system(13).word_count, 13);
-        assert_eq!(load_keccak_zk_system(HashSpongeKind::Keccak256, 2).sys.word_count, 2 * 625);
-        assert_eq!(load_keccak_zk_system(HashSpongeKind::TurboShake12, 2).sys.word_count, 2 * 325);
+        // The infrastructure WPRG artifacts the prover loads pass their SHA-256 pins. The sponge
+        // is tiled at power-of-two instance stride (625 -> 1024, 325 -> 512 words).
+        assert_eq!(load_keccak_zk_system(HashSpongeKind::Keccak256, 2).word_count, 2 * 1024);
+        assert_eq!(load_keccak_zk_system(HashSpongeKind::TurboShake12, 2).word_count, 2 * 512);
         for rm in [StateRootMode::RetWord, StateRootMode::ArenaHashPtr] {
             for obl in [false, true] {
                 let e = load_entry_system(rm, obl);
