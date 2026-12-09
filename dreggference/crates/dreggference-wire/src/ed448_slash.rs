@@ -558,6 +558,12 @@ impl RegisterNodeIdArgs {
         if a.mldsa44_pk_hash == [0u8; 32] {
             return None;
         }
+        // An all-zero `pq_root` is no key commitment: the `OperatorId` it derives matches no
+        // receipt a worker signs under its real root, so every dispute against it would fail
+        // `NodeIdentityInvalid` (GLM-PE-O-10). Registration and rotation both decode here.
+        if a.pq_root == [0u8; 32] {
+            return None;
+        }
         Some(a)
     }
 }
@@ -1764,6 +1770,24 @@ mod tests {
         assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_some());
         args.mldsa44_pk_hash = [0; 32];
         assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_none());
+    }
+
+    #[test]
+    fn register_and_rotate_args_with_an_all_zero_pq_root_do_not_decode() {
+        let mut args = RegisterNodeIdArgs {
+            ed448_pk: [1; PUBLIC_KEY_LEN],
+            x448_pk: [2; X448_LEN],
+            pq_root: [3; 32],
+            mldsa44_pk_hash: [4; 32],
+            pop_sig: [5; SIGNATURE_LEN],
+        };
+        assert!(RegisterNodeIdArgs::decode(&args.encode_rotate_bytes()[1..]).is_some());
+        args.pq_root = [0; 32];
+        assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_none());
+        assert!(RegisterNodeIdArgs::decode(&args.encode_rotate_bytes()[1..]).is_none());
+        // One non-zero byte anywhere is a commitment the decoder accepts.
+        args.pq_root[31] = 1;
+        assert!(RegisterNodeIdArgs::decode(&args.encode_bytes()[1..]).is_some());
     }
 
     #[test]

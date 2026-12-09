@@ -11,7 +11,6 @@ use solana_account::Account;
 use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::Instruction;
-use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_program_option::COption;
 use solana_program_pack::Pack;
@@ -250,13 +249,14 @@ impl ChainClient for LiteSvmChainClient {
     fn send_and_confirm(
         &mut self,
         ixs: &[Instruction],
-        payer: &Keypair,
-        signers: &[&Keypair],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
     ) -> Result<TxReceipt, ChainError> {
         self.svm.expire_blockhash();
         let bh = self.svm.latest_blockhash();
         let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
-        let tx = Transaction::new(signers, msg, bh);
+        let mut tx = Transaction::new_unsigned(msg);
+        tx.try_sign(signers, bh).map_err(|e| ChainError::Signing(e.to_string()))?;
         let meta = self
             .svm
             .send_transaction(tx)
@@ -294,14 +294,11 @@ impl ChainClient for LiteSvmChainClient {
 pub struct LiteSvmDisputeExecutor<'a>(pub &'a mut LiteSVM);
 
 impl DisputeTxExecutor for LiteSvmDisputeExecutor<'_> {
-    fn submit(&mut self, ixs: &[Instruction], signer: &Keypair) -> Result<(), DisputeTxError> {
+    fn submit(&mut self, ixs: &[Instruction], signer: &dyn Signer) -> Result<(), DisputeTxError> {
         self.0.expire_blockhash();
-        let tx = Transaction::new_signed_with_payer(
-            ixs,
-            Some(&signer.pubkey()),
-            &[signer],
-            self.0.latest_blockhash(),
-        );
+        let mut tx = Transaction::new_unsigned(Message::new(ixs, Some(&signer.pubkey())));
+        tx.try_sign(&[signer], self.0.latest_blockhash())
+            .map_err(|e| DisputeTxError::Transport(format!("transaction signing failed: {e}")))?;
         self.0
             .send_transaction(tx)
             .map(|_| ())
@@ -329,6 +326,7 @@ impl DisputeTxExecutor for LiteSvmDisputeExecutor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_keypair::Keypair;
     use dreggference_sdk::{ed25519_program_address, instructions_sysvar_address};
     use ed25519_dalek::{Signer, SigningKey};
     use solana_instruction::AccountMeta;

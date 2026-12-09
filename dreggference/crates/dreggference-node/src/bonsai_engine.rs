@@ -58,7 +58,10 @@ use dreggference_wire::tab_voucher::{
     CheckpointedTabPayer, Digest32 as TabDigest32, TabTickFrame, TabTickVerifier, TabTickVoucher,
     DEFAULT_MAX_STEP_TICKS,
 };
-use ed25519_dalek::{Signature as Ed25519Signature, SigningKey, VerifyingKey as Ed25519VerifyingKey};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, Signer as _, SigningKey,
+    VerifyingKey as Ed25519VerifyingKey,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -78,7 +81,7 @@ use crate::gguf_import::{
 };
 #[cfg(test)]
 use crate::gguf_import::{Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMS};
-use crate::http_node::{HttpWorkerClient, STREAM_CRS};
+use crate::http_node::{qauth_key_bind_message, HttpWorkerClient, STREAM_CRS};
 use crate::inference::{InferenceError, Ptq1MatrixWorker, SecurityTier};
 use crate::stream_dispute::{
     packed_row_open_statement, produce_signed_stream_receipt, Dispute58CourtOutcome,
@@ -89,6 +92,9 @@ use crate::stream_dispute::{
 };
 use crate::row_bucket::{pad_rows_repeat_last, pad_speculative_rows_to_bucket, RowBucket};
 use crate::slot_clock::SlotClock;
+use crate::verified_receipt::{
+    ReceiptExpectation as VerifiedReceiptExpectation, SketchVerifiedOutput, VerifiedReceipt,
+};
 use crate::stream_failover::{
     AttemptOutcome, ClientSigningKey, FailoverConfig, FailoverStats, GrieflessStreamWorkerPool,
     JudgementRecord, L1Ed25519Auth, PendingSlashOutbox, QuarantineReason, SketchSupply,
@@ -139,6 +145,71 @@ fn engine_err(msg: impl Into<String>) -> InferenceError {
 // -----------------------------------------------------------------------------------------------
 // Configuration & Telemetry
 // -----------------------------------------------------------------------------------------------
+
+/// Whole-token reproduction mode. The integer `ChunkBuf` recurrence, the portable transcendental
+/// definitions of [`crate::verifiable_math`], the canonical argmax of [`argmax_f32`] (NaNs never
+/// win; among IEEE-equal logits the lowest token index wins), and a streamed or
+/// integer-quantized LM head are one versioned computation. `f32` SIMD/FMA LM heads and
+/// `ExactFp32` GDN state are refused, and so is any RoPE angle outside
+/// [`crate::verifiable_math::sin_cos`]'s exact reduction domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifiableTokenMode {
+    /// Deterministic whole-token execution with the `ChunkBufClear` integer GDN state.
+    #[default]
+    ChunkBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TokenMathMode {
+    #[default]
+    Platform,
+    Portable,
+}
+
+impl VerifiableTokenMode {
+    fn validate_lm_head(
+        self,
+        stream_lm_head: bool,
+        local_lm_quant: Option<(ScaleQuantMode, u8)>,
+        use_exact_fp32_gdn: bool,
+    ) -> Result<(), InferenceError> {
+        match self {
+            Self::ChunkBuf => {
+                if use_exact_fp32_gdn {
+                    return Err(engine_err("VerifiableTokenMode::ChunkBuf forbids ExactFp32 GDN state"));
+                }
+                if !stream_lm_head && local_lm_quant.is_none() {
+                    return Err(engine_err(
+                        "VerifiableTokenMode::ChunkBuf requires a streamed or integer-quantized LM head; the parallel f32 FMA LM head is not reproducible",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Bit commitment to every committed activation surface and sampled token of one forward pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiableTokenProof {
+    pub token_id: u32,
+    pub activation_digest: [u8; 32],
+    pub logit_digest: [u8; 32],
+}
+
+/// Greedy generation plus one independently reproducible proof per emitted token.
+#[derive(Clone, Debug)]
+pub struct VerifiableGenerationResult {
+    pub generation: BonsaiGenerationResult,
+    pub token_proofs: Vec<VerifiableTokenProof>,
+}
+
+fn hash_f32_row(hasher: &mut blake3::Hasher, values: &[f32]) {
+    hasher.update(&(values.len() as u64).to_le_bytes());
+    for &v in values {
+        hasher.update(&v.to_bits().to_le_bytes());
+    }
+}
 
 /// Runtime configuration for confidential Ternary Bonsai 2.5 execution.
 #[derive(Clone, Debug)]
@@ -1134,23 +1205,41 @@ impl BonsaiGgufModel {
 // -----------------------------------------------------------------------------------------------
 
 #[inline]
+fn silu_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
+    match mode {
+        TokenMathMode::Platform => x / (1.0 + (-x).exp()),
+        TokenMathMode::Portable => crate::verifiable_math::silu(x),
+    }
+}
+
+#[inline]
 fn silu_f64(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
+    silu_f64_mode(x, TokenMathMode::Platform)
 }
 
 #[inline]
-fn sigmoid_f64(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
+fn sigmoid_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
+    match mode {
+        TokenMathMode::Platform => 1.0 / (1.0 + (-x).exp()),
+        TokenMathMode::Portable => crate::verifiable_math::sigmoid(x),
+    }
 }
 
 #[inline]
-fn softplus_f64(x: f64) -> f64 {
-    if x > 20.0 {
-        x
-    } else if x < -20.0 {
-        x.exp()
-    } else {
-        (1.0 + x.exp()).ln()
+fn softplus_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
+    match mode {
+        TokenMathMode::Platform if x > 20.0 => x,
+        TokenMathMode::Platform if x < -20.0 => x.exp(),
+        TokenMathMode::Platform => (1.0 + x.exp()).ln(),
+        TokenMathMode::Portable => crate::verifiable_math::softplus(x),
+    }
+}
+
+#[inline]
+fn exp_f64_mode(x: f64, mode: TokenMathMode) -> f64 {
+    match mode {
+        TokenMathMode::Platform => x.exp(),
+        TokenMathMode::Portable => crate::verifiable_math::exp(x),
     }
 }
 
@@ -1179,7 +1268,7 @@ fn rmsnorm_rows(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f64) -> Resu
 }
 
 /// Apply partial NeoX RoPE (`pairs (i, i + rot_dim/2)`) to `[rows, n_heads, head_dim]` at positions `pos0..pos0+rows`.
-fn apply_partial_rope(
+fn apply_partial_rope_mode(
     x: &mut [f32],
     rows: usize,
     n_heads: usize,
@@ -1187,10 +1276,11 @@ fn apply_partial_rope(
     rot_dim: usize,
     theta: f64,
     pos0: usize,
-) {
+    math: TokenMathMode,
+) -> Result<(), InferenceError> {
     let half = rot_dim / 2;
     if half == 0 || rows == 0 || n_heads == 0 {
-        return;
+        return Ok(());
     }
     let mut stack_inv = [0f64; 64];
     let mut heap_inv = if half > 64 { vec![0f64; half] } else { Vec::new() };
@@ -1201,7 +1291,10 @@ fn apply_partial_rope(
     };
     let inv_rot = -2.0 / (rot_dim as f64);
     for (i, slot) in inv_freq.iter_mut().enumerate() {
-        *slot = theta.powf((i as f64) * inv_rot);
+        *slot = match math {
+            TokenMathMode::Platform => theta.powf((i as f64) * inv_rot),
+            TokenMathMode::Portable => crate::verifiable_math::powf(theta, (i as f64) * inv_rot),
+        };
     }
 
     let mut stack_sc = [(0f64, 0f64); 64];
@@ -1215,7 +1308,18 @@ fn apply_partial_rope(
     for r in 0..rows {
         let pos = (pos0 + r) as f64;
         for i in 0..half {
-            sc[i] = (pos * inv_freq[i]).sin_cos();
+            sc[i] = match math {
+                TokenMathMode::Platform => (pos * inv_freq[i]).sin_cos(),
+                TokenMathMode::Portable => {
+                    let angle = pos * inv_freq[i];
+                    crate::verifiable_math::sin_cos(angle).ok_or_else(|| {
+                        engine_err(format!(
+                            "verifiable RoPE angle {angle:e} at position {} is outside the exact sin_cos reduction (|round(2x/pi)| < 2^20)",
+                            pos0 + r
+                        ))
+                    })?
+                }
+            };
         }
         for h in 0..n_heads {
             let base = (r * n_heads + h) * head_dim;
@@ -1229,6 +1333,7 @@ fn apply_partial_rope(
             }
         }
     }
+    Ok(())
 }
 
 /// Exact FP32 GDN recurrent state (used strictly by cleartext FP32 reference comparison).
@@ -1585,7 +1690,7 @@ impl BonsaiGdnLayerState {
     }
 
     /// Causal depthwise `conv1d` + `SiLU` over `rows` new `qkv` tokens, updating `conv_tail`.
-    fn causal_conv1d_silu(&mut self, qkv: &[f32], conv_w: &[f32], rows: usize) -> Result<Vec<f32>, InferenceError> {
+    fn causal_conv1d_silu_mode(&mut self, qkv: &[f32], conv_w: &[f32], rows: usize, math: TokenMathMode) -> Result<Vec<f32>, InferenceError> {
         let ck = self.conv_kernel;
         let qd = self.qkv_dim;
         let pad = ck.saturating_sub(1);
@@ -1617,7 +1722,7 @@ impl BonsaiGdnLayerState {
                 for tap in 0..ck {
                     acc += f64::from(tap_rows[tap][ch]) * f64::from(w[tap]);
                 }
-                dst[ch] = silu_f64(acc) as f32;
+                dst[ch] = silu_f64_mode(acc, math) as f32;
             }
         }
 
@@ -1774,6 +1879,13 @@ impl BonsaiModelState {
             mtp_kv,
             pos: 0,
         }
+    }
+
+    /// Whether any GDN layer carries the `ExactFp32` reference state.
+    pub fn uses_exact_fp32_gdn(&self) -> bool {
+        self.layers.iter().any(|st| {
+            matches!(st, BonsaiLayerState::Gdn(g) if matches!(g.mode, GdnStateMode::ExactFp32(_)))
+        })
     }
 
     /// Total number of `ChunkBuf` wrap-arounds observed across all GDN layers (always `0`!).
@@ -2188,9 +2300,16 @@ impl TabTickSession {
         Self::new(tab_id, allowance_id, chain_id, max_ticks, unit_price, pay_seed)
     }
 
-    /// Release 1 sequential PayWord tick preimage after a layer response passes pre-decrypt
-    /// `DirectStreamSketch` verification, and verify its `108 B` wire frame on the worker side.
-    pub fn release_verified_tick(&mut self) -> Result<TabTickFrame, InferenceError> {
+    /// Release 1 sequential PayWord tick preimage only after a verified receipt and a successful
+    /// sketch/decrypt result are presented together.
+    pub fn release_verified_tick(
+        &mut self,
+        verified: VerifiedReceipt,
+        sketch_pass: SketchVerifiedOutput,
+    ) -> Result<TabTickFrame, InferenceError> {
+        let _payment = verified
+            .bind_decrypted_output(sketch_pass)
+            .map_err(|e| engine_err(e.to_string()))?;
         let frame = self
             .payer
             .next_tick()
@@ -2295,6 +2414,9 @@ pub struct StreamDisputeConfig {
     pub current_slot: u64,
     /// Maximum allowed slot skew between `issued_slot` and `observed_slot`.
     pub max_slot_skew: u64,
+    /// Operator ML-DSA-44 pin. `enable_dispute_recording` fills this from the explicitly supplied
+    /// in-process worker key; remote callers must supply the on-chain value themselves.
+    pub expected_mldsa44_pk_hash: Option<[u8; 32]>,
     /// When `true`, also retain full [`PendingDispute58Evidence`] bundles for honest accepted
     /// projections (enabling post-hoc audit / honest-exoneration court verification). Rejected
     /// projections ALWAYS capture a complete [`PendingDispute58Evidence`] bundle regardless.
@@ -2408,7 +2530,7 @@ impl StreamDisputeRecorder {
         receipt: &SignedStreamReceipt,
         resp: &StreamResponse,
         expected: &StreamReceiptExpectation,
-    ) -> Result<(), InferenceError> {
+    ) -> Result<Option<VerifiedReceipt>, InferenceError> {
         let r = &receipt.receipt;
         if resp.rows == 0
             || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
@@ -2419,9 +2541,28 @@ impl StreamDisputeRecorder {
         {
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
-        receipt
-            .verify_against_client_auth(auth, resp, self.cfg.current_slot, self.cfg.max_slot_skew)
-            .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))
+        let Some(non_zero_mldsa44_pin) = self.cfg.expected_mldsa44_pk_hash else {
+            receipt
+                .verify_against_client_auth(auth, resp, self.cfg.current_slot, self.cfg.max_slot_skew)
+                .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
+            return Ok(None);
+        };
+        let verified = VerifiedReceipt::verify(
+            receipt,
+            VerifiedReceiptExpectation {
+                expected_worker_pk: expected.worker,
+                expected_model_id: expected.model_id,
+                expected_matrix_idx: expected.matrix_idx,
+                expected_m_rows: expected.m_rows,
+                non_zero_mldsa44_pin,
+                max_slot_skew: self.cfg.max_slot_skew,
+            },
+            auth,
+            resp,
+            &SlotClock::manual(self.cfg.current_slot),
+        )
+        .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
+        Ok(Some(verified))
     }
 
     pub fn record_rejected(&mut self, evidence: PendingDispute58Evidence) {
@@ -2479,6 +2620,8 @@ pub struct WorkerEd448AuthConfig {
     pub client_sk: Ed448SigningKey,
     pub current_slot: u64,
     pub max_slot_skew: u64,
+    /// Operator ML-DSA-44 pin; when present, acceptance returns a non-forgeable VerifiedReceipt.
+    pub expected_mldsa44_pk_hash: Option<[u8; 32]>,
     pub retain_honest_evidence: bool,
 }
 
@@ -2701,7 +2844,7 @@ impl WorkerEd448ReceiptRecorder {
         receipt: &WorkerStreamReceipt,
         resp: &StreamResponse,
         expected: &Ed448StreamReceiptExpectation,
-    ) -> Result<(), InferenceError> {
+    ) -> Result<Option<VerifiedReceipt>, InferenceError> {
         if resp.rows == 0
             || resp.b_star.len() != resp.rows.saturating_mul(resp.n_cols)
             || expected.m_rows as usize != resp.rows
@@ -2711,12 +2854,31 @@ impl WorkerEd448ReceiptRecorder {
         {
             return Err(InferenceError::StreamRejected(StreamReject::Direct));
         }
-        let b_root = resp
-            .dispute58_b_star_root()
-            .ok_or(InferenceError::StreamRejected(StreamReject::Direct))?;
-        receipt
-            .verify_against_client_auth(auth, &b_root, self.cfg.current_slot, self.cfg.max_slot_skew)
-            .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))
+        let Some(non_zero_mldsa44_pin) = self.cfg.expected_mldsa44_pk_hash else {
+            let b_root = resp
+                .dispute58_b_star_root()
+                .ok_or(InferenceError::StreamRejected(StreamReject::Direct))?;
+            receipt
+                .verify_against_client_auth(auth, &b_root, self.cfg.current_slot, self.cfg.max_slot_skew)
+                .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
+            return Ok(None);
+        };
+        let verified = VerifiedReceipt::verify(
+            receipt,
+            VerifiedReceiptExpectation {
+                expected_worker_pk: expected.worker.0,
+                expected_model_id: expected.model_id,
+                expected_matrix_idx: expected.matrix_idx,
+                expected_m_rows: expected.m_rows,
+                non_zero_mldsa44_pin,
+                max_slot_skew: self.cfg.max_slot_skew,
+            },
+            auth,
+            resp,
+            &SlotClock::manual(self.cfg.current_slot),
+        )
+        .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
+        Ok(Some(verified))
     }
 
     pub fn record_rejected(&mut self, evidence: PendingWorkerEd448Evidence) {
@@ -2876,12 +3038,14 @@ impl InProcessStreamReinsPireBackend {
     /// Enable canonical `Dispute58` `QAUTH` + `SignedStreamReceipt` recording on this backend.
     pub fn enable_dispute_recording(
         &mut self,
-        dispute_cfg: StreamDisputeConfig,
+        mut dispute_cfg: StreamDisputeConfig,
         worker_sk: SigningKey,
     ) {
+        let receipt_pq = crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk);
+        dispute_cfg.expected_mldsa44_pk_hash.get_or_insert_with(|| receipt_pq.pk_hash());
         self.dispute = Some(InProcessDisputeHook {
             recorder: StreamDisputeRecorder::new(dispute_cfg),
-            receipt_pq: crate::receipt_pq::ReceiptPqKey::from_ed25519(&worker_sk),
+            receipt_pq,
             worker_sk,
         });
     }
@@ -3258,6 +3422,11 @@ impl InProcessStreamReinsPireBackend {
         rows: usize,
         packed_rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        if self.tab_session.is_some() {
+            return Err(engine_err(
+                "in-process packed execution has no signed receipt: unbacked tab ticks are forbidden; use DpwPackedGpuClient for paid packed inference",
+            ));
+        }
         self.prepare_packed_weight(weight, packed_rows)?;
         let t0 = Instant::now();
         let prep = Arc::clone(
@@ -3414,11 +3583,6 @@ impl InProcessStreamReinsPireBackend {
                     }
                 };
 
-                // Release 1 PQ PayWord tick strictly AFTER pre-decrypt PackedDirectStreamSketch passed!
-                if let Some(ref mut tab) = self.tab_session {
-                    tab.release_verified_tick()?;
-                    self.stats.tab_ticks_released += 1;
-                }
                 reads_delta += delta;
                 y_limbs[p_idx * out_limb_stride + r0 * weight.n
                     ..p_idx * out_limb_stride + (r0 + active_rows) * weight.n]
@@ -3566,6 +3730,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
             if let Some(ref mode) = active_fault {
                 apply_in_process_fault(mode, &mut resp, &mut y_row_major);
             }
+            let mut payment_receipt = None;
             let receipt_and_defense = match (self.dispute.as_ref(), auth_and_mat) {
                 (Some(hook), Some((auth, matrix_idx))) => {
                     let (signed, defense) = produce_signed_stream_receipt(
@@ -3589,19 +3754,22 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         matrix_idx,
                         m_rows: resp.rows as u32,
                     };
-                    if let Err(err) = hook
+                    payment_receipt = match hook
                         .recorder
                         .verify_receipt_pre_decrypt(&auth, &signed, &resp, &expected)
                     {
-                        self.stats.rejected_queries += 1;
-                        self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
-                        if let Some(ref mut tab) = self.tab_session {
-                            tab.record_tamper_blocked();
-                            self.stats.tab_ticks_blocked += 1;
+                        Ok(verified) => verified,
+                        Err(err) => {
+                            self.stats.rejected_queries += 1;
+                            self.stats.rejected_sk_reads += st.session.sk_reads() - before_reads;
+                            if let Some(ref mut tab) = self.tab_session {
+                                tab.record_tamper_blocked();
+                                self.stats.tab_ticks_blocked += 1;
+                            }
+                            self.active_step = None;
+                            return Err(err);
                         }
-                        self.active_step = None;
-                        return Err(err);
-                    }
+                    };
                     resp.y_root = signed.receipt.y_root;
                     Some((auth, matrix_idx, signed, defense))
                 }
@@ -3613,9 +3781,14 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                     .sketch
                     .lock()
                     .map_err(|_| engine_err("PreparedStreamLayer sketch mutex poisoned"))?;
-                let res = st
-                    .session
-                    .verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &sk_guard);
+                let res = crate::verified_receipt::sketch_verify_direct(
+                    &st.session,
+                    pending,
+                    lp,
+                    &resp,
+                    &prep.mask_public,
+                    &sk_guard,
+                );
                 if res.is_err() {
                     // Retire the burned sketch immediately so no subsequent query reuses it.
                     if let Ok(fresh) =
@@ -3628,7 +3801,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
             };
             let delta = st.session.sk_reads() - before_reads;
             let y_limbs = match dec_res {
-                Ok(v) => {
+                Ok((v, sketch_pass)) => {
                     if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
                         (self.dispute.as_mut(), receipt_and_defense)
                     {
@@ -3656,7 +3829,10 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         self.stats.verified_receipts += 1;
                     }
                     if let Some(ref mut tab) = self.tab_session {
-                        tab.release_verified_tick()?;
+                        let verified = payment_receipt.take().ok_or_else(|| {
+                            engine_err("refusing an in-process tab tick without VerifiedReceipt")
+                        })?;
+                        tab.release_verified_tick(verified, sketch_pass)?;
                         self.stats.tab_ticks_released += 1;
                     }
                     v
@@ -3736,6 +3912,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
             if let Some(ref mode) = active_fault {
                 apply_in_process_fault(mode, &mut resp, &mut y_row_major);
             }
+            let mut payment_receipt = None;
             let receipt_and_defense = match (self.dispute.as_ref(), auth_and_mat) {
                 (Some(hook), Some((auth, matrix_idx))) => {
                     let (signed, defense) = produce_signed_stream_receipt(
@@ -3759,18 +3936,21 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         matrix_idx,
                         m_rows: resp.rows as u32,
                     };
-                    if let Err(err) = hook
+                    payment_receipt = match hook
                         .recorder
                         .verify_receipt_pre_decrypt(&auth, &signed, &resp, &expected)
                     {
-                        self.stats.rejected_queries += 1;
-                        self.stats.rejected_sk_reads += sess.sk_reads() - before_reads;
-                        if let Some(ref mut tab) = self.tab_session {
-                            tab.record_tamper_blocked();
-                            self.stats.tab_ticks_blocked += 1;
+                        Ok(verified) => verified,
+                        Err(err) => {
+                            self.stats.rejected_queries += 1;
+                            self.stats.rejected_sk_reads += sess.sk_reads() - before_reads;
+                            if let Some(ref mut tab) = self.tab_session {
+                                tab.record_tamper_blocked();
+                                self.stats.tab_ticks_blocked += 1;
+                            }
+                            return Err(err);
                         }
-                        return Err(err);
-                    }
+                    };
                     resp.y_root = signed.receipt.y_root;
                     Some((auth, matrix_idx, signed, defense))
                 }
@@ -3782,7 +3962,14 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                     .sketch
                     .lock()
                     .map_err(|_| engine_err("PreparedStreamLayer sketch mutex poisoned"))?;
-                let res = sess.verify_and_decrypt(pending, lp, &resp, &prep.mask_public, &sk_guard);
+                let res = crate::verified_receipt::sketch_verify_direct(
+                    &sess,
+                    pending,
+                    lp,
+                    &resp,
+                    &prep.mask_public,
+                    &sk_guard,
+                );
                 if res.is_err() {
                     if let Ok(fresh) =
                         DirectStreamSketch::build(lp, &prep.int_weight, &SeedSource::OsEntropy)
@@ -3794,7 +3981,7 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
             };
             let delta = sess.sk_reads() - before_reads;
             let y_limbs = match dec_res {
-                Ok(v) => {
+                Ok((v, sketch_pass)) => {
                     if let (Some(hook), Some((auth, matrix_idx, signed, defense))) =
                         (self.dispute.as_mut(), receipt_and_defense)
                     {
@@ -3822,7 +4009,10 @@ impl BonsaiProjectionBackend for InProcessStreamReinsPireBackend {
                         self.stats.verified_receipts += 1;
                     }
                     if let Some(ref mut tab) = self.tab_session {
-                        tab.release_verified_tick()?;
+                        let verified = payment_receipt.take().ok_or_else(|| {
+                            engine_err("refusing an in-process tab tick without VerifiedReceipt")
+                        })?;
+                        tab.release_verified_tick(verified, sketch_pass)?;
                         self.stats.tab_ticks_released += 1;
                     }
                     v
@@ -4461,6 +4651,8 @@ pub struct DrgBinPackedConfig {
     pub client_ed448_sk: Ed448SigningKey,
     pub current_slot: u64,
     pub max_slot_skew: u64,
+    /// Operator ML-DSA-44 pin required for verified recourse and every tab payment.
+    pub expected_mldsa44_pk_hash: Option<[u8; 32]>,
     /// When `true`, also retain full [`PendingPackedDispute58Evidence`] for honest projections.
     pub retain_honest_evidence: bool,
 }
@@ -4746,7 +4938,21 @@ impl TcpDarkPouwWorkerBackend {
     pub fn enable_drgbin_tab_payer(&mut self, payer: DrgBinTabPayer) -> Result<(), InferenceError> {
         match &mut self.transport {
             TcpWorkerTransport::DrgBin(st) => {
+                if st.packed_cfg.expected_mldsa44_pk_hash.is_none() {
+                    return Err(engine_err(
+                        "refusing a DRGBIN tab without the operator's ML-DSA-44 pin",
+                    ));
+                }
                 st.packed_cfg.channel = payer.tab_id();
+                if let Some(session_key) = payer.session_key.as_ref() {
+                    let query_pk = st.packed_cfg.client_ed448_sk.verifying_key().0;
+                    let payer_sig = session_key
+                        .sign(&qauth_key_bind_message(&payer.tab_id(), &query_pk))
+                        .to_bytes();
+                    st.client
+                        .bind_tab_qauth(&payer.tab_id(), &query_pk, &payer_sig)
+                        .map_err(|e| engine_err(format!("DRGBIN QAUTH key binding failed: {e}")))?;
+                }
                 st.tab_payer = Some(payer);
                 Ok(())
             }
@@ -5271,10 +5477,6 @@ impl TcpDarkPouwWorkerBackend {
                 let Some(ed448_bundle) = reply.ed448_bundle else {
                     return Err(reject_receipt(st, &mut self.stats, use_wavefront));
                 };
-                let b_batch_root = match reply.resp.dispute58_b_star_root() {
-                    Some(r) => r,
-                    None => return Err(reject_receipt(st, &mut self.stats, use_wavefront)),
-                };
                 if ed448_bundle.receipt.worker.0 != expected_worker_ed448
                     || ed448_bundle.receipt.model_id != st.model_id
                     || ed448_bundle.receipt.matrix_idx != u32::from(matrix_idx)
@@ -5283,28 +5485,56 @@ impl TcpDarkPouwWorkerBackend {
                 {
                     return Err(reject_receipt(st, &mut self.stats, use_wavefront));
                 }
-                let observed = st.live_slot();
                 let max_skew = st.packed_cfg.max_slot_skew;
                 let rc = &ed448_bundle.receipt;
-                if rc.verify_against_client_auth(&qauth, &b_batch_root, observed, max_skew).is_err() {
-                    if rc
-                        .verify_against_client_auth(&qauth, &b_batch_root, observed, crate::stream_failover::SLOT_WINDOW_PROBE_SKEW)
-                        .is_err()
-                    {
-                        return Err(reject_receipt(st, &mut self.stats, use_wavefront));
-                    }
-                    // Only the slot window failed: refresh our slot; still outside is clock skew, not tamper.
-                    let refreshed = st.slot_clock.as_ref().map_or(observed, |c| c.refresh().max(observed));
-                    if rc.verify_against_client_auth(&qauth, &b_batch_root, refreshed, max_skew).is_err() {
-                        if use_wavefront {
-                            st.active_packed_step = None;
+                let verified_receipt = if let Some(non_zero_mldsa44_pin) = st.packed_cfg.expected_mldsa44_pk_hash {
+                    let clock = st
+                        .slot_clock
+                        .clone()
+                        .unwrap_or_else(|| SlotClock::manual(st.live_slot()));
+                    Some(
+                        VerifiedReceipt::verify(
+                            rc,
+                            VerifiedReceiptExpectation {
+                                expected_worker_pk: expected_worker_ed448,
+                                expected_model_id: st.model_id,
+                                expected_matrix_idx: u32::from(matrix_idx),
+                                expected_m_rows: packed_rows as u32,
+                                non_zero_mldsa44_pin,
+                                max_slot_skew: max_skew,
+                            },
+                            &qauth,
+                            &reply.resp,
+                            &clock,
+                        )
+                        .map_err(|_| reject_receipt(st, &mut self.stats, use_wavefront))?,
+                    )
+                } else {
+                    let b_batch_root = match reply.resp.dispute58_b_star_root() {
+                        Some(r) => r,
+                        None => return Err(reject_receipt(st, &mut self.stats, use_wavefront)),
+                    };
+                    let observed = st.live_slot();
+                    if rc.verify_against_client_auth(&qauth, &b_batch_root, observed, max_skew).is_err() {
+                        if rc
+                            .verify_against_client_auth(&qauth, &b_batch_root, observed, crate::stream_failover::SLOT_WINDOW_PROBE_SKEW)
+                            .is_err()
+                        {
+                            return Err(reject_receipt(st, &mut self.stats, use_wavefront));
                         }
-                        return Err(engine_err(format!(
-                            "SlotSkew: receipt issued_slot {} outside {max_skew} of client slot {refreshed}",
-                            rc.issued_slot
-                        )));
+                        let refreshed = st.slot_clock.as_ref().map_or(observed, |c| c.refresh());
+                        if rc.verify_against_client_auth(&qauth, &b_batch_root, refreshed, max_skew).is_err() {
+                            if use_wavefront {
+                                st.active_packed_step = None;
+                            }
+                            return Err(engine_err(format!(
+                                "SlotSkew: receipt issued_slot {} outside {max_skew} of client slot {refreshed}",
+                                rc.issued_slot
+                            )));
+                        }
                     }
-                }
+                    None
+                };
                 let commit_env = ed448_bundle.receipt.to_fraud_envelope(
                     ed448_bundle.epoch,
                     ed448_bundle.pq_root,
@@ -5376,7 +5606,8 @@ impl TcpDarkPouwWorkerBackend {
                         .packed_layers
                         .get(&(weight.name.clone(), packed_rows))
                         .expect("prepared");
-                    let res = sess_ref.verify_and_decrypt_packed(
+                    let res = crate::verified_receipt::sketch_verify_packed(
+                        sess_ref,
                         pending,
                         &reg.plp,
                         &reply.resp,
@@ -5387,7 +5618,7 @@ impl TcpDarkPouwWorkerBackend {
                     (res, delta)
                 };
 
-                let dec_chunk = match dec_res {
+                let (dec_chunk, sketch_pass) = match dec_res {
                     Ok(v) => v,
                     Err(reject) => {
                         if use_wavefront {
@@ -5444,6 +5675,12 @@ impl TcpDarkPouwWorkerBackend {
                 // ONLY AFTER pre-decrypt PackedDirectStreamSketch passed: stream 108 B TabTickFrame
                 // (`DTIK0001`, `OP_PAY_TAB_TICK`) over the pooled DRGBIN01 TCP socket!
                 if let Some(ref mut payer) = st.tab_payer {
+                    let verified = verified_receipt.ok_or_else(|| {
+                        engine_err("refusing a DRGBIN tab tick without VerifiedReceipt")
+                    })?;
+                    let _payment = verified
+                        .bind_decrypted_output(sketch_pass)
+                        .map_err(|e| engine_err(e.to_string()))?;
                     let tick_frame = payer
                         .payer
                         .next_tick()
@@ -6227,6 +6464,10 @@ impl<W: StreamWorker<S> + ?Sized, S: StreamAuthScheme> StreamWorker<S>
         self.0.worker_key()
     }
 
+    fn mldsa44_pin(&self) -> [u8; 32] {
+        self.0.mldsa44_pin()
+    }
+
     fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
         self.0.stage(session_id, upload)
     }
@@ -6277,6 +6518,8 @@ pub struct TcpDarkPouwStreamWorker {
     pub cfg: BonsaiRunConfig,
     pub worker_info: DpwWorkerInfo,
     expected_manifest_root: Option<[u8; 32]>,
+    /// The operator's bonded ML-DSA-44 receipt-key hash, pinned by the client.
+    expected_mldsa44_pk_hash: [u8; 32],
     addr: String,
     io_timeout: Option<Duration>,
     conn: Mutex<TcpStreamWorkerConn>,
@@ -6285,14 +6528,20 @@ pub struct TcpDarkPouwStreamWorker {
 impl TcpDarkPouwStreamWorker {
     /// Connect to a remote `DPW1` worker (`host:port`), verify its pinned 57-byte Ed448 verifying
     /// key (and optional global `manifest_root`), and apply optional socket read/write timeouts.
+    /// `expected_mldsa44_pk_hash` is the operator's bonded ML-DSA-44 receipt key (nonzero): every
+    /// receipt the failover pool accepts from this worker must carry it.
     pub fn connect_pinned(
         addr: &str,
         cfg: BonsaiRunConfig,
         expected_worker_pubkey: [u8; ED448_PUBLIC_KEY_LEN],
+        expected_mldsa44_pk_hash: [u8; 32],
         expected_manifest_root: Option<[u8; 32]>,
         io_timeout: Option<Duration>,
     ) -> Result<Arc<Self>, InferenceError> {
         cfg.validate()?;
+        if expected_mldsa44_pk_hash == [0u8; 32] {
+            return Err(engine_err("pinned DPW1 worker ML-DSA-44 receipt key hash is zero"));
+        }
         Ed448VerifyingKey::from_bytes(expected_worker_pubkey)
             .map_err(|_| engine_err("pinned DPW1 worker Ed448 pubkey is non-canonical or small-order"))?;
         let mut stream = TcpStream::connect(addr)?;
@@ -6344,6 +6593,7 @@ impl TcpDarkPouwStreamWorker {
                 manifest_root,
             },
             expected_manifest_root,
+            expected_mldsa44_pk_hash,
             addr: addr.to_string(),
             io_timeout,
             conn: Mutex::new(TcpStreamWorkerConn {
@@ -6440,9 +6690,46 @@ impl BonsaiStreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
     }
 }
 
+impl TcpDarkPouwStreamWorker {
+    /// The highest receipt sequence this worker reports having signed (`MSG_RECEIPT_INFO`), from
+    /// its pinned identity. A restarted client resumes its channel sequence above it with
+    /// [`crate::stream_failover::GrieflessStreamWorkerPool::resume_seq`]: a reused sequence is an
+    /// equivocation the worker's signer refuses.
+    pub fn last_signed_seq(&self) -> Result<u64, InferenceError> {
+        let mut guard = self.conn.lock().map_err(|_| engine_err("TCP worker mutex poisoned"))?;
+        if guard.broken {
+            return Err(engine_err("DPW1 TCP worker connection closed after a prior error"));
+        }
+        if let Err(err) = dpw_write_frame(&mut guard.stream, DPW_MSG_RECEIPT_INFO, &[]) {
+            guard.mark_broken();
+            return Err(err);
+        }
+        let (rtype, reply) = match dpw_read_frame_bounded(&mut guard.stream, DPW_MAX_RECEIPT_INFO_BYTES) {
+            Ok(v) => v,
+            Err(err) => {
+                guard.mark_broken();
+                return Err(err);
+            }
+        };
+        const LEN: usize = ED448_PUBLIC_KEY_LEN + 1 + 32 + 8 + 4 + 4;
+        if rtype != DPW_MSG_OK || reply.len() < LEN {
+            return Err(engine_err("DPW1 RECEIPT_INFO failed"));
+        }
+        if reply[..ED448_PUBLIC_KEY_LEN] != self.worker_info.worker_pubkey {
+            return Err(engine_err("DPW1 RECEIPT_INFO names another worker than the pinned one"));
+        }
+        let at = ED448_PUBLIC_KEY_LEN + 1 + 32;
+        Ok(u64::from_le_bytes(reply[at..at + 8].try_into().expect("8 bytes")))
+    }
+}
+
 impl StreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
     fn worker_key(&self) -> [u8; ED448_PUBLIC_KEY_LEN] {
         self.worker_info.worker_pubkey
+    }
+
+    fn mldsa44_pin(&self) -> [u8; 32] {
+        self.expected_mldsa44_pk_hash
     }
 
     fn reconnect(&self) -> Result<(), String> {
@@ -6452,6 +6739,7 @@ impl StreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
             &self.addr,
             self.cfg.clone(),
             self.worker_info.worker_pubkey,
+            self.expected_mldsa44_pk_hash,
             self.expected_manifest_root,
             self.io_timeout,
         )
@@ -6741,6 +7029,10 @@ impl BonsaiStreamWorker for InProcessBonsaiStreamWorker {
 impl StreamWorker for InProcessBonsaiStreamWorker {
     fn worker_key(&self) -> [u8; 32] {
         self.sk.verifying_key().to_bytes()
+    }
+
+    fn mldsa44_pin(&self) -> [u8; 32] {
+        self.receipt_pq.pk_hash()
     }
 
     fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
@@ -8023,7 +8315,7 @@ fn f32_linear_rows(
 }
 
 /// Run one full-GQA attention mixer + KV cache update (shared by trunk attention layers and `blk.64` MTP).
-fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
+fn run_full_attention_mixer_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     attn: &BonsaiAttnWeights,
@@ -8031,6 +8323,7 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
     xn1: &[f32],
     rows: usize,
     pos0: usize,
+    math: TokenMathMode,
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let nh = cfg.num_attention_heads;
@@ -8054,8 +8347,8 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
 
     let mut q = rmsnorm_rows(&q_raw, &attn.attn_q_norm, rows * nh, ahd, cfg.rms_norm_eps)?;
     let mut k = rmsnorm_rows(&k_raw, &attn.attn_k_norm, rows * nkv, ahd, cfg.rms_norm_eps)?;
-    apply_partial_rope(&mut q, rows, nh, ahd, cfg.rotary_dim, cfg.rope_theta, pos0);
-    apply_partial_rope(&mut k, rows, nkv, ahd, cfg.rotary_dim, cfg.rope_theta, pos0);
+    apply_partial_rope_mode(&mut q, rows, nh, ahd, cfg.rotary_dim, cfg.rope_theta, pos0, math)?;
+    apply_partial_rope_mode(&mut k, rows, nkv, ahd, cfg.rotary_dim, cfg.rope_theta, pos0, math)?;
 
     // Append `(k, v_att)` to KV cache.
     kv.k_cache.extend_from_slice(&k);
@@ -8087,7 +8380,7 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
             }
             let mut denom = 0f64;
             for sc in &mut scores {
-                *sc = (*sc - smax).exp();
+                *sc = exp_f64_mode(*sc - smax, math);
                 denom += *sc;
             }
             let inv_d = 1.0 / denom;
@@ -8102,7 +8395,7 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
             let g_vec = &gate[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
             let dst = &mut gated[(r * nh + h) * ahd..(r * nh + h + 1) * ahd];
             for d in 0..ahd {
-                dst[d] = (acc[d] * sigmoid_f64(f64::from(g_vec[d]))) as f32;
+                dst[d] = (acc[d] * sigmoid_f64_mode(f64::from(g_vec[d]), math)) as f32;
             }
         }
     }
@@ -8110,14 +8403,27 @@ fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
     run_projection(model, backend, &attn.attn_output, &gated, rows)
 }
 
+fn run_full_attention_mixer<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    attn: &BonsaiAttnWeights,
+    kv: &mut BonsaiAttnLayerState,
+    xn1: &[f32],
+    rows: usize,
+    pos0: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    run_full_attention_mixer_mode(model, backend, attn, kv, xn1, rows, pos0, TokenMathMode::Platform)
+}
+
 /// Evaluate residual add + post-attention RMSNorm + SwiGLU MLP + residual add for one layer.
-fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
+fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     lw: &BonsaiLayerWeights,
     x: &[f32],
     attn_out: &[f32],
     rows: usize,
+    math: TokenMathMode,
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
@@ -8131,7 +8437,7 @@ fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
     let act: Vec<f32> = gt
         .iter()
         .zip(up.iter())
-        .map(|(&g, &u)| (silu_f64(f64::from(g)) * f64::from(u)) as f32)
+        .map(|(&g, &u)| (silu_f64_mode(f64::from(g), math) * f64::from(u)) as f32)
         .collect();
     let dn = run_projection(model, backend, &lw.ffn_down, &act, rows)?;
     let mut h2 = vec![0f32; rows * d];
@@ -8141,8 +8447,19 @@ fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
     Ok(h2)
 }
 
+fn run_layer_ffn_tail<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    lw: &BonsaiLayerWeights,
+    x: &[f32],
+    attn_out: &[f32],
+    rows: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    run_layer_ffn_tail_mode(model, backend, lw, x, attn_out, rows, TokenMathMode::Platform)
+}
+
 /// Run one trunk layer (`GDN` or `FullAttn` + SwiGLU MLP) over `rows` tokens.
-fn run_layer<B: BonsaiProjectionBackend>(
+fn run_layer_mode<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     lw: &BonsaiLayerWeights,
@@ -8150,6 +8467,7 @@ fn run_layer<B: BonsaiProjectionBackend>(
     x: &[f32],
     rows: usize,
     pos0: usize,
+    math: TokenMathMode,
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
@@ -8168,7 +8486,7 @@ fn run_layer<B: BonsaiProjectionBackend>(
             let a_raw = f32_linear_rows(&xn1, &gdn.ssm_alpha, rows, d, nv)?;
             let b_raw = f32_linear_rows(&xn1, &gdn.ssm_beta, rows, d, nv)?;
 
-            let conv_act = gst.causal_conv1d_silu(&qkv, &gdn.ssm_conv1d, rows)?;
+            let conv_act = gst.causal_conv1d_silu_mode(&qkv, &gdn.ssm_conv1d, rows, math)?;
 
             let mut core = vec![0f32; rows * vdim];
             let inv_sqrt_hd = 1.0 / (hd as f64).sqrt();
@@ -8207,10 +8525,10 @@ fn run_layer<B: BonsaiProjectionBackend>(
                 // Both `ChunkBufClear` and `ClearFp32GdnState` pair tiled value head `h` directly
                 // with key head `h % nk`.
                 for h in 0..nv {
-                    beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
+                    beta[h] = sigmoid_f64_mode(f64::from(b_raw[r * nv + h]), math) as f32;
                     let g = f64::from(gdn.ssm_a[h])
-                        * softplus_f64(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]));
-                    alpha[h] = g.exp() as f32;
+                        * softplus_f64_mode(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]), math);
+                    alpha[h] = exp_f64_mode(g, math) as f32;
                 }
 
                 let step_out = match &mut gst.mode {
@@ -8236,18 +8554,18 @@ fn run_layer<B: BonsaiProjectionBackend>(
             let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps)?;
             let mut gated = vec![0f32; rows * vdim];
             for i in 0..rows * vdim {
-                gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
+                gated[i] = (f64::from(normed[i]) * silu_f64_mode(f64::from(z[i]), math)) as f32;
             }
             let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
             run_projection(model, backend, &gdn.ssm_out, &gated, rows)?
         }
         (BonsaiMixerWeights::FullAttn(attn), BonsaiLayerState::FullAttn(kv)) => {
-            run_full_attention_mixer(model, backend, attn, kv, &xn1, rows, pos0)?
+            run_full_attention_mixer_mode(model, backend, attn, kv, &xn1, rows, pos0, math)?
         }
         _ => return Err(engine_err("layer mixer / state mismatch")),
     };
 
-    run_layer_ffn_tail(model, backend, lw, x, &attn_out, rows)
+    run_layer_ffn_tail_mode(model, backend, lw, x, &attn_out, rows, math)
 }
 
 /// Run one trunk layer speculatively over `rows` candidate tokens (`1 <= rows <= 8` batched into
@@ -8263,6 +8581,7 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
     rows: usize,
     pos0: usize,
 ) -> Result<(Vec<f32>, LayerSpecTrace), InferenceError> {
+    let math = TokenMathMode::Platform;
     let cfg = &model.config;
     let d = cfg.hidden_size;
     let xn1 = rmsnorm_rows(x, &lw.attn_norm, rows, d, cfg.rms_norm_eps)?;
@@ -8287,7 +8606,7 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 qkv_dim,
                 conv_kernel: gst.conv_kernel,
             };
-            let conv_act = gst.causal_conv1d_silu(&qkv, &gdn.ssm_conv1d, rows)?;
+            let conv_act = gst.causal_conv1d_silu_mode(&qkv, &gdn.ssm_conv1d, rows, math)?;
 
             let mut gdn_trace = match &gst.mode {
                 GdnStateMode::ChunkBuf(cb) => GdnSpecTrace::ChunkBuf(cb.begin_speculative()),
@@ -8331,10 +8650,10 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 // Both `ChunkBufClear` and `ClearFp32GdnState` pair tiled value head `h` directly
                 // with key head `h % nk`.
                 for h in 0..nv {
-                    beta[h] = sigmoid_f64(f64::from(b_raw[r * nv + h])) as f32;
+                    beta[h] = sigmoid_f64_mode(f64::from(b_raw[r * nv + h]), math) as f32;
                     let g = f64::from(gdn.ssm_a[h])
-                        * softplus_f64(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]));
-                    alpha[h] = g.exp() as f32;
+                        * softplus_f64_mode(f64::from(a_raw[r * nv + h]) + f64::from(gdn.ssm_dt_bias[h]), math);
+                    alpha[h] = exp_f64_mode(g, math) as f32;
                 }
 
                 let step_out = match (&mut gst.mode, &mut gdn_trace) {
@@ -8364,7 +8683,7 @@ fn run_layer_speculative<B: BonsaiProjectionBackend>(
                 let normed = rmsnorm_rows(&core, &gdn.ssm_norm, rows * nv, hd, ssm_eps)?;
                 let mut gated = vec![0f32; rows * vdim];
                 for i in 0..rows * vdim {
-                    gated[i] = (f64::from(normed[i]) * silu_f64(f64::from(z[i]))) as f32;
+                    gated[i] = (f64::from(normed[i]) * silu_f64_mode(f64::from(z[i]), math)) as f32;
                 }
                 let gated = gdn_out_activation(model, gated, rows, nk, nv, hd);
                 let attn_out = run_projection(model, backend, &gdn.ssm_out, &gated, rows)?;
@@ -8482,26 +8801,50 @@ pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
     })
 }
 
-/// Forward `token_ids` through all trunk layers, updating `state` and returning `(last_hidden, logits)`.
-pub fn forward_tokens<B: BonsaiProjectionBackend>(
+struct ForwardTokenOutput {
+    hidden: Vec<f32>,
+    logits: Vec<f32>,
+    activation_digest: Option<[u8; 32]>,
+    logit_digest: Option<[u8; 32]>,
+}
+
+fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     state: &mut BonsaiModelState,
     token_ids: &[u32],
     stream_lm_head: bool,
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
-) -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+    math: TokenMathMode,
+) -> Result<ForwardTokenOutput, InferenceError> {
     if token_ids.is_empty() {
         return Err(engine_err("forward_tokens requires at least 1 token"));
     }
     let rows = token_ids.len();
     let d = model.config.hidden_size;
     let pos0 = state.pos;
+    let mut transcript = match math {
+        TokenMathMode::Portable => {
+            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/activations/v1");
+            h.update(&(token_ids.len() as u64).to_le_bytes());
+            for &id in token_ids {
+                h.update(&id.to_le_bytes());
+            }
+            Some(h)
+        }
+        TokenMathMode::Platform => None,
+    };
 
     backend.begin_step(rows)?;
     let mut x = model.embed(token_ids)?;
+    if let Some(h) = transcript.as_mut() {
+        hash_f32_row(h, &x);
+    }
     for (lw, st) in model.layers.iter().zip(state.layers.iter_mut()) {
-        x = run_layer(model, backend, lw, st, &x, rows, pos0)?;
+        x = run_layer_mode(model, backend, lw, st, &x, rows, pos0, math)?;
+        if let Some(h) = transcript.as_mut() {
+            hash_f32_row(h, &x);
+        }
     }
     state.pos += rows;
 
@@ -8514,7 +8857,65 @@ pub fn forward_tokens<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
     )?;
-    Ok((last_hidden, logits))
+    let activation_digest = transcript.map(|h| h.finalize().into());
+    let logit_digest = match math {
+        TokenMathMode::Portable => {
+            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/logits/v1");
+            hash_f32_row(&mut h, &logits);
+            Some(h.finalize().into())
+        }
+        TokenMathMode::Platform => None,
+    };
+    Ok(ForwardTokenOutput { hidden: last_hidden, logits, activation_digest, logit_digest })
+}
+
+/// Forward `token_ids` through all trunk layers, updating `state` and returning `(last_hidden, logits)`.
+pub fn forward_tokens<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<(Vec<f32>, Vec<f32>), InferenceError> {
+    let out = forward_tokens_impl(
+        model,
+        backend,
+        state,
+        token_ids,
+        stream_lm_head,
+        local_lm_quant,
+        TokenMathMode::Platform,
+    )?;
+    Ok((out.hidden, out.logits))
+}
+
+/// Reproduce one whole token with portable arithmetic and bit commitments to every layer activation.
+pub fn forward_tokens_verifiable<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    mode: VerifiableTokenMode,
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+) -> Result<(Vec<f32>, Vec<f32>, [u8; 32], [u8; 32]), InferenceError> {
+    mode.validate_lm_head(stream_lm_head, local_lm_quant, state.uses_exact_fp32_gdn())?;
+    let out = forward_tokens_impl(
+        model,
+        backend,
+        state,
+        token_ids,
+        stream_lm_head,
+        local_lm_quant,
+        TokenMathMode::Portable,
+    )?;
+    Ok((
+        out.hidden,
+        out.logits,
+        out.activation_digest.expect("portable transcript"),
+        out.logit_digest.expect("portable logit digest"),
+    ))
 }
 
 /// Run one `blk.64` Multi-Token Prediction (MTP) speculative draft step on `(embed_next, hidden_prev)`
@@ -8697,6 +9098,88 @@ pub fn generate_greedy<B: BonsaiProjectionBackend>(
         text,
         stats: backend.stats(),
         steps,
+    })
+}
+
+/// Multi-token greedy generation whose every emitted token is reproducible bit-for-bit by an
+/// independent party using the same model bytes, prompt and [`VerifiableTokenMode`].
+pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    prompt_tokens: &[u32],
+    max_new: usize,
+    cfg: &BonsaiRunConfig,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    mode: VerifiableTokenMode,
+) -> Result<VerifiableGenerationResult, InferenceError> {
+    cfg.validate()?;
+    mode.validate_lm_head(cfg.stream_lm_head, local_lm_quant, false)?;
+    let mut state = BonsaiModelState::new_chunkbuf(&model.config, cfg.try_chunk_buf_config()?);
+    let mut steps = Vec::with_capacity(max_new.max(1));
+    let mut token_proofs = Vec::with_capacity(max_new);
+    let t_step = Instant::now();
+    let (_, mut logits, activation_digest, logit_digest) = forward_tokens_verifiable(
+        model,
+        backend,
+        &mut state,
+        prompt_tokens,
+        mode,
+        cfg.stream_lm_head,
+        local_lm_quant,
+    )?;
+    steps.push(BonsaiStepReport {
+        rows: prompt_tokens.len(),
+        emitted: max_new.min(1),
+        wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+        stats_after: backend.stats(),
+    });
+    let mut generated = Vec::with_capacity(max_new);
+    if max_new > 0 {
+        let mut next = argmax_f32(&logits);
+        generated.push(next);
+        token_proofs.push(VerifiableTokenProof { token_id: next, activation_digest, logit_digest });
+        for _ in 1..max_new {
+            let t_step = Instant::now();
+            let (_, step_logits, activation_digest, logit_digest) = forward_tokens_verifiable(
+                model,
+                backend,
+                &mut state,
+                &[next],
+                mode,
+                cfg.stream_lm_head,
+                local_lm_quant,
+            )?;
+            logits = step_logits;
+            next = argmax_f32(&logits);
+            generated.push(next);
+            token_proofs.push(VerifiableTokenProof { token_id: next, activation_digest, logit_digest });
+            steps.push(BonsaiStepReport {
+                rows: 1,
+                emitted: 1,
+                wall_ms: t_step.elapsed().as_secs_f64() * 1e3,
+                stats_after: backend.stats(),
+            });
+        }
+    }
+    if state.total_gdn_wraps() != 0 {
+        return Err(engine_err(format!(
+            "ChunkBuf GDN observed {} wrap-arounds",
+            state.total_gdn_wraps()
+        )));
+    }
+    let mut all_ids = prompt_tokens.to_vec();
+    all_ids.extend_from_slice(&generated);
+    let text = model.decode_tokens_lossy(&all_ids);
+    Ok(VerifiableGenerationResult {
+        generation: BonsaiGenerationResult {
+            prompt_tokens: prompt_tokens.to_vec(),
+            generated_tokens: generated,
+            final_logits: logits,
+            text,
+            stats: backend.stats(),
+            steps,
+        },
+        token_proofs,
     })
 }
 
@@ -8954,6 +9437,132 @@ pub(crate) mod tests {
             mtp,
             tokenizer_tokens: None,
         }
+    }
+
+    /// Flip one trit of `weight` (block 0 of column 0, trit 0) by one quantization step.
+    fn perturb_one_ptq1_trit(weight: &mut BonsaiPtq1Weight) {
+        assert_eq!(weight.quant, BonsaiWeightQuant::Ptq1_0);
+        let mut trits = [0i8; 128];
+        crate::gguf_import::decode_ptq1_trit_block(&weight.raw_blocks[..26], &mut trits);
+        trits[0] = if trits[0] < 1 { trits[0] + 1 } else { 0 };
+        weight.raw_blocks[..26].copy_from_slice(&pack_trits_128(&trits));
+    }
+
+    fn synth_verifiable_model(seed: u64) -> BonsaiGgufModel {
+        let mut seed = seed;
+        synth_bonsai_model(false, &mut seed)
+    }
+
+    fn verifiable_run_cfg(packed_batch_rows: usize, stream_lm_head: bool) -> BonsaiRunConfig {
+        BonsaiRunConfig {
+            security: SecurityTier::Everyday80,
+            stream_params_override: Some(StreamParams::insecure_test(128)),
+            chunk_w: 8,
+            decayed_ef: true,
+            act_bits: 10,
+            stream_lm_head,
+            crs_seed: STREAM_CRS,
+            max_session_rows: 64,
+            packed_batch_rows,
+        }
+    }
+
+    /// Unpacked one-row-per-query sessions, the local `ColMaxNorm7` LM head, batched
+    /// `setup_layers` preparation, on a 4-thread pool.
+    fn verifiable_run_unpacked(model: &BonsaiGgufModel, prompt: &[u32], max_new: usize) -> VerifiableGenerationResult {
+        let cfg = verifiable_run_cfg(0, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            let mut be = InProcessStreamReinsPireBackend::new(cfg.clone());
+            be.prepare_all_parallel(&model.trunk_weights()).unwrap();
+            let local_lm = Some((ScaleQuantMode::ColMaxNorm7, cfg.act_bits));
+            generate_greedy_verifiable(model, &mut be, prompt, max_new, &cfg, local_lm, VerifiableTokenMode::ChunkBuf)
+                .unwrap()
+        })
+    }
+
+    /// Packed `R = 8` ring-slot queries with fused `i16` limbs, the LM head streamed through the
+    /// same encrypted path, on a 1-thread pool.
+    fn verifiable_run_packed(model: &BonsaiGgufModel, prompt: &[u32], max_new: usize) -> VerifiableGenerationResult {
+        let cfg = verifiable_run_cfg(8, true);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            let mut be = InProcessStreamReinsPireBackend::new(cfg.clone());
+            let mut weights = model.trunk_weights();
+            weights.push(&model.lm_head);
+            be.prepare_packed_all_parallel(&weights, 8).unwrap();
+            generate_greedy_verifiable(model, &mut be, prompt, max_new, &cfg, None, VerifiableTokenMode::ChunkBuf)
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn verifiable_whole_token_two_instances_match_bit_for_bit_and_detect_one_trit() {
+        let prompt = [1u32, 5, 11, 23, 7, 19, 3];
+        let max_new = 4;
+        // Two models constructed independently from the same seed: no shared weight buffers.
+        let model_a = synth_verifiable_model(0xB05A_7E57);
+        let model_b = synth_verifiable_model(0xB05A_7E57);
+
+        let a = verifiable_run_unpacked(&model_a, &prompt, max_new);
+        let b = verifiable_run_packed(&model_b, &prompt, max_new);
+        assert_eq!(a.token_proofs.len(), max_new);
+        assert_eq!(a.generation.generated_tokens.len(), max_new);
+        assert_eq!(a.token_proofs, b.token_proofs, "per-token activation/logit commitments must be bit-identical");
+        assert_eq!(a.generation.generated_tokens, b.generation.generated_tokens);
+        assert_eq!(
+            a.generation.final_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.generation.final_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+        for (p, &t) in a.token_proofs.iter().zip(&a.generation.generated_tokens) {
+            assert_eq!(p.token_id, t);
+        }
+        // Each pass commits to a different prefix, so no digest repeats across tokens.
+        let mut digests: Vec<[u8; 32]> = a.token_proofs.iter().map(|p| p.activation_digest).collect();
+        digests.sort();
+        digests.dedup();
+        assert_eq!(digests.len(), max_new);
+        // The packed path really ran differently: it sent packed queries, the unpacked one did not.
+        assert!(b.generation.stats.packed_queries > 0);
+        assert_eq!(a.generation.stats.packed_queries, 0);
+
+        // Negative control: one ternary step in one layer-0 `ffn_down` weight of the second
+        // instance must change every activation commitment from the prompt pass on.
+        let mut model_c = synth_verifiable_model(0xB05A_7E57);
+        perturb_one_ptq1_trit(&mut model_c.layers[0].ffn_down);
+        assert_ne!(model_c.layers[0].ffn_down.raw_blocks, model_a.layers[0].ffn_down.raw_blocks);
+        let c = verifiable_run_packed(&model_c, &prompt, max_new);
+        for (i, (pa, pc)) in a.token_proofs.iter().zip(&c.token_proofs).enumerate() {
+            assert_ne!(pa.activation_digest, pc.activation_digest, "pass {i} missed a one-trit weight change");
+            assert_ne!(pa.logit_digest, pc.logit_digest, "pass {i} logits missed a one-trit weight change");
+        }
+    }
+
+    #[test]
+    fn verifiable_mode_refuses_exact_fp32_state_fp32_lm_head_and_rope_past_exact_reduction() {
+        let model = synth_verifiable_model(0xB05A_7E58);
+        let cfg = verifiable_run_cfg(0, false);
+        let local_lm = Some((ScaleQuantMode::ColMaxNorm7, cfg.act_bits));
+        let mut be = ClearFp32Backend::default();
+        let mode = VerifiableTokenMode::ChunkBuf;
+
+        let mut exact = BonsaiModelState::new_exact_fp32(&model.config);
+        let err = forward_tokens_verifiable(&model, &mut be, &mut exact, &[1], mode, false, local_lm).unwrap_err();
+        assert!(err.to_string().contains("ExactFp32"), "{err}");
+        assert_eq!(exact.pos, 0, "refused before any layer ran");
+
+        let mut st = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        let err = forward_tokens_verifiable(&model, &mut be, &mut st, &[1], mode, false, None).unwrap_err();
+        assert!(err.to_string().contains("f32 FMA LM head"), "{err}");
+        let err = generate_greedy_verifiable(&model, &mut be, &[1], 1, &cfg, None, mode).unwrap_err();
+        assert!(err.to_string().contains("f32 FMA LM head"), "{err}");
+
+        // The attention layer's RoPE angle at this position needs |k| >= 2^20 quadrants; RoPE is
+        // refused before the attention scan reads the (here deliberately unfilled) KV cache.
+        let mut far = BonsaiModelState::new_chunkbuf(&model.config, cfg.chunk_buf_config());
+        far.pos = 1_700_000;
+        let err = forward_tokens_verifiable(&model, &mut be, &mut far, &[1], mode, false, local_lm).unwrap_err();
+        assert!(err.to_string().contains("exact sin_cos reduction"), "{err}");
     }
 
     #[test]
@@ -9598,6 +10207,7 @@ pub(crate) mod tests {
             client_sk: SigningKey::from_bytes(&[0x33; 32]),
             current_slot: 1000,
             max_slot_skew: 16,
+            expected_mldsa44_pk_hash: None,
             retain_honest_evidence: false,
         };
         let mut dispute_be = DisputeBackedStreamBackend::new(
@@ -9699,7 +10309,7 @@ pub(crate) mod tests {
         assert_eq!(model.worker_weights(false, false).len(), 4 * layers);
         let with_head = model.worker_weights(false, true);
         assert_eq!(with_head.len(), 4 * layers + 1);
-        assert!(core::ptr::eq(with_head.last().unwrap(), &model.lm_head));
+        assert!(core::ptr::eq(*with_head.last().unwrap(), &model.lm_head));
         let run_cfg = BonsaiRunConfig {
             stream_params_override: Some(StreamParams::insecure_test(128)),
             act_bits: 10,
@@ -10264,6 +10874,7 @@ pub(crate) mod tests {
             client_sk: client_sk.clone(),
             current_slot: 50_000,
             max_slot_skew: 16,
+            expected_mldsa44_pk_hash: None,
             retain_honest_evidence: retain_honest,
         };
         let trunk = model.trunk_weights();
@@ -10817,6 +11428,7 @@ pub(crate) mod tests {
             client_sk,
             current_slot: 80_000,
             max_slot_skew: 10,
+            expected_mldsa44_pk_hash: None,
             retain_honest_evidence: false,
         });
 
@@ -11050,10 +11662,17 @@ pub(crate) mod tests {
                 .take_defense(slash_ev.auth.seq)
                 .expect("primary worker defense captured for disputed seq");
             let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
+            let expected = StreamReceiptExpectation {
+                worker: primary.worker_key(),
+                model_id,
+                matrix_idx: slash_ev.layer as u32,
+                m_rows: slash_ev.query.rows as u32,
+            };
             let chal = slash_ev.challenger(&commits).unwrap();
             let outcome = chal
                 .drive_dispute58_court(
                     &pending_ev,
+                    &expected,
                     court_id,
                     program_id,
                     challenger,
@@ -11128,10 +11747,17 @@ pub(crate) mod tests {
             assert_eq!((bundle.row, bundle.col), (1, 645));
             let defense = primary.take_defense(slash_ev.auth.seq).expect("primary Case A defense");
             let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
+            let expected = StreamReceiptExpectation {
+                worker: primary.worker_key(),
+                model_id,
+                matrix_idx: slash_ev.layer as u32,
+                m_rows: slash_ev.query.rows as u32,
+            };
             let chal = slash_ev.challenger(&commits).unwrap();
             let outcome = chal
                 .drive_dispute58_court(
                     &pending_ev,
+                    &expected,
                     court_id,
                     program_id,
                     challenger,
@@ -11312,6 +11938,7 @@ pub(crate) mod tests {
                 &addr0,
                 run_cfg.clone(),
                 pk0,
+                crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0xE1; 57])).pk_hash(),
                 None,
                 Some(Duration::from_secs(10)),
             )
@@ -11320,6 +11947,7 @@ pub(crate) mod tests {
                 &addr1,
                 run_cfg.clone(),
                 pk1,
+                crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0xE2; 57])).pk_hash(),
                 None,
                 Some(Duration::from_secs(10)),
             )
@@ -11587,6 +12215,7 @@ pub(crate) mod tests {
             fee_per_query: 10,
             current_slot: 500,
             max_slot_skew: 16,
+            expected_mldsa44_pk_hash: None,
             retain_honest_evidence: false,
         });
         let auth = recorder.sign_query_auth(&query, sess.upload()).unwrap();
@@ -11622,7 +12251,7 @@ pub(crate) mod tests {
                 0 => wrong.receipt.model_id += 1,
                 1 => wrong.receipt.matrix_idx += 1,
                 2 => wrong.receipt.m_rows = 1,
-                _ => {}
+                _ => wrong.receipt.worker = stranger.verifying_key().to_bytes(),
             }
             wrong = SignedStreamReceipt::sign(
                 wrong.receipt,
@@ -11634,6 +12263,59 @@ pub(crate) mod tests {
             assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
         }
         assert_eq!(sess.sk_reads(), 0, "wrong receipt identities rejected with sk_reads == 0");
+
+        let worker_ed448 = Ed448SigningKey::from_seed([0x61; 57]);
+        let client_ed448 = Ed448SigningKey::from_seed([0x62; 57]);
+        let stranger_ed448 = Ed448SigningKey::from_seed([0x63; 57]);
+        let mut recorder_ed448 = WorkerEd448ReceiptRecorder::new(WorkerEd448AuthConfig {
+            channel: [0x99; 32],
+            model_id: 7,
+            fee_per_query: 10,
+            client_sk: client_ed448,
+            current_slot: 500,
+            max_slot_skew: 16,
+            expected_mldsa44_pk_hash: None,
+            retain_honest_evidence: false,
+        });
+        let auth_ed448 = recorder_ed448.sign_query_auth(&query, sess.upload()).unwrap();
+        let (signed_ed448, _) = crate::stream_dispute::produce_worker_ed448_stream_receipt(
+            [0x99; 32],
+            7,
+            0,
+            auth_ed448.seq,
+            500,
+            10,
+            &query,
+            sess.upload(),
+            &resp,
+            rec.y(),
+            &worker_ed448,
+        )
+        .unwrap();
+        let expected_ed448 = Ed448StreamReceiptExpectation {
+            worker: worker_ed448.verifying_key(),
+            model_id: 7,
+            matrix_idx: 0,
+            m_rows: 4,
+        };
+        recorder_ed448
+            .verify_receipt_pre_decrypt(&auth_ed448, &signed_ed448, &resp, &expected_ed448)
+            .expect("honest Ed448 receipt");
+        for field in 0..4 {
+            let mut wrong = signed_ed448;
+            match field {
+                0 => wrong.model_id += 1,
+                1 => wrong.matrix_idx += 1,
+                2 => wrong.m_rows = 1,
+                _ => {}
+            }
+            wrong = wrong.sign(if field == 3 { &stranger_ed448 } else { &worker_ed448 });
+            let err = recorder_ed448
+                .verify_receipt_pre_decrypt(&auth_ed448, &wrong, &resp, &expected_ed448)
+                .expect_err("wrong Ed448 worker/model/matrix/rows must be rejected pre-decrypt");
+            assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
+        }
+        assert_eq!(sess.sk_reads(), 0, "wrong Ed448 identities rejected with sk_reads == 0");
 
         // forward_mtp with rows == 0 must return Err rather than underflowing `rows - 1`.
         let model = synth_bonsai_model(true, &mut seed);
@@ -11821,6 +12503,9 @@ pub(crate) mod tests {
             fn worker_key(&self) -> [u8; 32] {
                 self.pk
             }
+            fn mldsa44_pin(&self) -> [u8; 32] {
+                [0x3C; 32]
+            }
             fn stage(&self, _session_id: u64, _upload: &[KskUpload]) -> Result<(), String> {
                 Err("dead standby".into())
             }
@@ -11881,21 +12566,23 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // Must NOT abort startup when worker 0 fails register_layers; instead quarantine worker 0!
+        // Startup must survive worker 0 failing register_layers. A staging failure is transient:
+        // the worker is suspect (re-admitted only after its cooldown and a fresh stage), and only
+        // repeated failures make it a permanent `Flapping` quarantine.
         be.prepare_all_parallel(&[&w]).expect("startup survives single worker register failure");
         assert!(
             matches!(
                 be.pool().worker_status(0),
-                Some(WorkerStatus::Quarantined(QuarantineReason::StageFailed(_)))
+                Some(WorkerStatus::Suspect(QuarantineReason::StageFailed(_)))
             ),
-            "worker slot 0 must be quarantined on register failure, got {:?}",
+            "worker slot 0 must be out of rotation on register failure, got {:?}",
             be.pool().worker_status(0)
         );
         assert_eq!(be.pool().worker_status(1), Some(WorkerStatus::Live));
-        // Preference-ordered roster must promote healthy standby (slot 1) ahead of quarantined slot 0.
+        // Preference-ordered roster must promote healthy standby (slot 1) ahead of suspect slot 0.
         let roster = be.pool().roster();
         assert_eq!(roster[0].1, WorkerStatus::Live);
-        assert!(matches!(roster[1].1, WorkerStatus::Quarantined(QuarantineReason::StageFailed(_))));
+        assert!(matches!(roster[1].1, WorkerStatus::Suspect(QuarantineReason::StageFailed(_))));
 
         be.begin_step(2).unwrap();
         let x = synth_f32_vec(2 * 256, -1.5, 1.5, &mut seed);
@@ -12040,6 +12727,10 @@ pub(crate) mod tests {
                 fee_per_query: 25,
                 current_slot: 10_000,
                 max_slot_skew: 32,
+                // `dark-pouw-worker` derives its ML-DSA-44 receipt key from its Ed448 seed.
+                expected_mldsa44_pk_hash: Some(
+                    crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed2)).pk_hash(),
+                ),
                 retain_honest_evidence: true,
             });
             client.prepare_all_parallel(&[&w1, &w2]).unwrap();
@@ -12063,6 +12754,7 @@ pub(crate) mod tests {
                 &addr1,
                 run_cfg.clone(),
                 pk1,
+                crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed1)).pk_hash(),
                 None,
                 Some(Duration::from_secs(30)),
             )
@@ -12071,6 +12763,7 @@ pub(crate) mod tests {
                 &addr2,
                 run_cfg.clone(),
                 pk2,
+                crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed2)).pk_hash(),
                 None,
                 Some(Duration::from_secs(30)),
             )
@@ -12151,7 +12844,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn packed_multi_row_bonsai_ptq1_parity_and_tamper_sk_reads_zero_and_tab_ticks() {
+    fn packed_multi_row_bonsai_ptq1_parity_and_tamper_sk_reads_zero() {
         let mut seed = 0x547A_B05A;
         let model = synth_bonsai_model(false, &mut seed);
         let trunk = model.trunk_weights();
@@ -12187,15 +12880,11 @@ pub(crate) mod tests {
         .unwrap();
 
         // 2. Packed multi-row ring-slot run (R = 8, 1 shared KSK, direct i16 limb fusion -> n_limbs = 1!)
-        //    with PQ Tab/PayWord micropayment tick meter attached.
         let packed_cfg = BonsaiRunConfig {
             packed_batch_rows: 8,
             ..unpacked_cfg.clone()
         };
-        let unit_price = 1_000u64;
-        let tab = TabTickSession::ephemeral_os_seeded(1_024, unit_price).unwrap();
-        let mut packed_backend = InProcessStreamReinsPireBackend::new(packed_cfg.clone())
-            .with_tab_tick_session(tab);
+        let mut packed_backend = InProcessStreamReinsPireBackend::new(packed_cfg.clone());
         packed_backend.prepare_packed_all_parallel(&trunk, 8).unwrap();
         let mut st_packed =
             BonsaiModelState::new_chunkbuf(&model.config, packed_cfg.chunk_buf_config());
@@ -12246,24 +12935,9 @@ pub(crate) mod tests {
             "single-KSK packed step cuts KSK upload by 16x for T=8, limbs=2"
         );
 
-        // Verify PQ Tab PayWord ticks: exactly 1 tick released per verified projection!
-        assert_eq!(ps.tab_ticks_released, 16);
-        assert_eq!(ps.tab_ticks_blocked, 0);
-        let tab_ref = packed_backend.tab_tick_session().unwrap();
-        assert_eq!(tab_ref.released_ticks(), 16);
-        assert_eq!(tab_ref.verified_ticks(), 16);
-        assert_eq!(tab_ref.blocked_on_tamper(), 0);
-        assert_eq!(tab_ref.accrued_payout().unwrap(), 16 * unit_price);
-        let voucher = tab_ref.current_voucher();
-        voucher
-            .verify_against_root(&tab_ref.chain_id(), &tab_ref.pay_root(), tab_ref.max_ticks())
-            .expect("PayWord settlement voucher verifies against root");
-
-        // 3. Tampered worker reply on packed path: MUST reject pre-decrypt (sk_reads == 0)
-        //    AND release 0 PayWord ticks!
+        // 3. Tampered worker reply on packed path: MUST reject pre-decrypt (sk_reads == 0).
         let w0 = trunk[0];
         let x0 = synth_f32_vec(8 * w0.k, -1.0, 1.0, &mut seed);
-        let ticks_before = packed_backend.tab_tick_session().unwrap().released_ticks();
         let sk_before = packed_backend.stats().sk_reads;
         packed_backend.set_detailed_fault_for_test(Some(InProcessFaultInjection {
             target_weight: Some(w0.name.clone()),
@@ -12285,25 +12959,14 @@ pub(crate) mod tests {
             "sk_reads MUST NOT increase on tampered packed reply"
         );
         assert_eq!(packed_backend.stats().rejected_sk_reads, 0, "rejected_sk_reads MUST be 0");
-        assert_eq!(
-            packed_backend.tab_tick_session().unwrap().released_ticks(),
-            ticks_before,
-            "0 PayWord ticks released on tamper!"
-        );
-        assert_eq!(packed_backend.tab_tick_session().unwrap().blocked_on_tamper(), 1);
-        assert_eq!(packed_backend.stats().tab_ticks_blocked, 1);
 
-        // 4. Subsequent honest packed query succeeds with freshly refreshed sketch and advances tick by +1
+        // 4. Subsequent honest packed query succeeds with freshly refreshed sketch.
         packed_backend.set_detailed_fault_for_test(None);
         let y_ok = packed_backend.project_rotated(w0, &x0, 8).unwrap();
         let y_ref = w0
             .apply_col_quant_rows(&x0, 8, ScaleQuantMode::ColMaxNorm7, 10)
             .unwrap();
         assert_eq!(y_ok, y_ref, "honest packed recovery after sketch refresh is exact");
-        assert_eq!(
-            packed_backend.tab_tick_session().unwrap().released_ticks(),
-            ticks_before + 1
-        );
     }
 
     #[test]
@@ -12330,15 +12993,13 @@ pub(crate) mod tests {
         let mut u_be = InProcessStreamReinsPireBackend::new(unpacked_cfg);
         let y_u = u_be.project_rotated(&tile, &x8, 8).unwrap();
 
-        let tab = TabTickSession::ephemeral_os_seeded(256, 100).unwrap();
-        let mut p_be = InProcessStreamReinsPireBackend::new(packed_cfg).with_tab_tick_session(tab);
+        let mut p_be = InProcessStreamReinsPireBackend::new(packed_cfg);
         let y_p = p_be.project_rotated(&tile, &x8, 8).unwrap();
         let y_clear = tile
             .apply_col_quant_rows(&x8, 8, ScaleQuantMode::ColMaxNorm7, 10)
             .unwrap();
         assert_eq!(y_p, y_u, "Production Everyday80 (n=2048) packed == unpacked bit-for-bit!");
         assert_eq!(y_p, y_clear, "Production Everyday80 (n=2048) packed == clear ColMaxNorm7 exact!");
-        assert_eq!(p_be.tab_tick_session().unwrap().released_ticks(), 1);
 
         let u_total_up = u_be.stats().query_bytes + u_be.stats().ksk_upload_bytes;
         let p_total_up = p_be.stats().query_bytes + p_be.stats().ksk_upload_bytes;
@@ -12527,7 +13188,7 @@ pub(crate) mod tests {
                 rpc_url: None,
                 defense_cache_capacity: 4096,
                 ed448_signer: Some(WorkerEd448PersistentConfig {
-                    signing_key: worker_ed448_sk,
+                    signing_key: worker_ed448_sk.clone(),
                     epoch: 3,
                     pq_root: [0x9A; 32],
                     journal_path,
@@ -12597,11 +13258,12 @@ pub(crate) mod tests {
                     channel: [0xA0 + packed_rows as u8; 32],
                     user_pk: [0xB1; 32],
                     deposit_cap: 10_000_000,
-                    fee_per_query: 100,
+                    fee_per_query: 100 * packed_rows as u64, // the worker bills fee_per_prompt per packed row
                     court_id,
                     client_ed448_sk: client_ed448_sk.clone(),
                     current_slot: 50_000,
                     max_slot_skew: 32,
+                    expected_mldsa44_pk_hash: Some(crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_ed448_sk).pk_hash()),
                     retain_honest_evidence: packed_rows == 4,
                 },
             )
@@ -12764,11 +13426,11 @@ pub(crate) mod tests {
                 stream_params_override: Some(stream_params),
                 cluster_genesis: [0u8; 32],
                 crs_epoch: 0,
-                fee_per_prompt: 250,
+                fee_per_prompt: 125, // 8 rows x 125 = one 1,000-unit tick per answer
                 rpc_url: None,
                 defense_cache_capacity: 4096,
                 ed448_signer: Some(WorkerEd448PersistentConfig {
-                    signing_key: worker_ed448_sk,
+                    signing_key: worker_ed448_sk.clone(),
                     epoch: 11,
                     pq_root: [0xAB; 32],
                     journal_path,
@@ -12781,11 +13443,6 @@ pub(crate) mod tests {
         server.prepare_packed_layers(packed_rows).unwrap();
 
         let (tab_payer, tab_verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 1_000).unwrap();
-        let tab_id = tab_payer.tab_id();
-        let allowance_id = tab_payer.allowance_id();
-        let chain_id = tab_payer.chain_id();
-        let pay_root = tab_payer.pay_root();
-        let max_ticks = tab_payer.max_ticks();
         server
             .register_tab_verifier(tab_verifier, tab_payer.session_payer())
             .unwrap();
@@ -12811,11 +13468,12 @@ pub(crate) mod tests {
                 channel: [0xC9; 32],
                 user_pk: [0xD1; 32],
                 deposit_cap: 1_000_000,
-                fee_per_query: 1_000,
+                fee_per_query: 125 * packed_rows as u64, // the worker bills fee_per_prompt per packed row
                 court_id,
                 client_ed448_sk,
                 current_slot: 70_000,
                 max_slot_skew: 32,
+                expected_mldsa44_pk_hash: Some(crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_ed448_sk).pk_hash()),
                 retain_honest_evidence: false,
             },
         )
@@ -12916,6 +13574,16 @@ pub(crate) mod tests {
             col: 77,
             delta: 23,
         });
+        // The worker extends no credit: the rejected Case A answer stays unpaid on its escrow (the
+        // court settles it), so further work is paid from a fresh escrow.
+        let fresh_tab = |client: &mut TcpDarkPouwWorkerBackend| {
+            let (payer, verifier) = DrgBinTabPayer::ephemeral_os_seeded(256, 1_000).unwrap();
+            let ids = (payer.tab_id(), payer.allowance_id(), payer.chain_id(), payer.pay_root(), payer.max_ticks());
+            server.register_tab_verifier(verifier, payer.session_payer()).unwrap();
+            client.enable_drgbin_tab_payer(payer).unwrap();
+            ids
+        };
+        let (tab_id, allowance_id, chain_id, pay_root, max_ticks) = fresh_tab(&mut client);
         // Matrix 0 is now honest (CorruptYAndBStar targets matrix_idx == Some(1) only!):
         // verify honest projection succeeds & streams 1 TabTickFrame!
         let y0_ok = client.project_rotated(w0, &x0, packed_rows).unwrap();
@@ -12941,7 +13609,8 @@ pub(crate) mod tests {
             1,
             "0 additional PayWord ticks sent on Case B cheat!"
         );
-        assert_eq!(client.drgbin_tab_payer().unwrap().blocked_on_tamper(), 2);
+        // Counted per escrow: the first blocked answer of the escrow opened after Case A.
+        assert_eq!(client.drgbin_tab_payer().unwrap().blocked_on_tamper(), 1);
 
         let mut ev_b = client.take_pending_packed_disputes().pop().unwrap();
         ev_b.per_row_worker_defense = server.packed_defenses(&ev_b.qauth.channel, ev_b.qauth.seq);
@@ -12997,8 +13666,10 @@ pub(crate) mod tests {
             .verify_against_root(&chain_id, &pay_root, max_ticks)
             .expect("PayWord settlement voucher must verify with exact honest tick count = 1");
 
-        // 3. Recovery after clearing cheat: fresh PackedDirectStreamSketch succeeds & streams tick #2!
+        // 3. Recovery after clearing cheat: fresh PackedDirectStreamSketch succeeds & streams tick #2
+        // (the first tick of the escrow opened after the Case B dispute).
         server.set_packed_cheat_mode(PackedCheatMode::Honest);
+        let (tab_id, allowance_id, chain_id, pay_root, max_ticks) = fresh_tab(&mut client);
         let y1_ok = client.project_rotated(w1, &x1, packed_rows).unwrap();
         let y1_ref = w1
             .apply_col_quant_rows(&x1, packed_rows, ScaleQuantMode::ColMaxNorm7, 10)
@@ -13006,10 +13677,10 @@ pub(crate) mod tests {
         assert_eq!(y1_ok, y1_ref, "honest packed recovery after cheat must be bit-exact");
         assert_eq!(server.total_tab_ticks_verified(), 2);
         let voucher2 = server.tab_verifier_voucher(&tab_id, &allowance_id).unwrap();
-        assert_eq!(voucher2.tick, 2);
+        assert_eq!(voucher2.tick, 1);
         voucher2
             .verify_against_root(&chain_id, &pay_root, max_ticks)
-            .expect("PayWord settlement voucher after recovery must verify at tick 2");
+            .expect("PayWord settlement voucher after recovery must verify at its first tick");
 
         println!(
             "DRGBIN01_TCP_PACKED_DISPUTE_PASS: CaseA(3,139)={}B CaseB(5,77)={}B (<= {}B), ed448_cursor_steps={}, sk_reads_on_tamper=0, forged_ticks_sent=0, recovered_ticks=2",
@@ -13162,7 +13833,7 @@ pub(crate) mod tests {
             slot: u64,
         }
         impl DisputeTxExecutor for CourtVm {
-            fn submit(&mut self, ixs: &[Instruction], signer: &Keypair) -> Result<(), DisputeTxError> {
+            fn submit(&mut self, ixs: &[Instruction], signer: &dyn SolSigner) -> Result<(), DisputeTxError> {
                 for ix in ixs {
                     self.proc
                         .execute(ix, &signer.pubkey())
@@ -13276,6 +13947,7 @@ pub(crate) mod tests {
                 client_ed448_sk: Ed448SigningKey::from_seed([0x92; 57]),
                 current_slot: 70_000,
                 max_slot_skew: 32,
+                expected_mldsa44_pk_hash: Some(crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(worker_ed448_seed)).pk_hash()),
                 retain_honest_evidence: true,
             },
         )

@@ -19,13 +19,12 @@ use crate::stream_dispute::{
     defend_dispute58_with_executor, DisputeTxError, DisputeTxExecutor, StreamModelCommitments,
     StreamWorkerDefense, Verdict,
 };
-use dreggference_sdk::bond_dispute::ix_release_bond_dispute;
+use dreggference_sdk::bond_dispute::{bond_dispute_record_pda, ix_release_bond_dispute};
 use dreggference_sdk::ix_d58_close_dispute;
 use dreggference_wire::col_dispute::dispute58::{
-    check_state_magic, off, Dispute58Status, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
+    check_state_magic, off, Dispute58Status, DISPUTE58_CLOSED_MAGIC, DISPUTE58_MAGIC, DISPUTE58_STATE_LEN,
 };
 use solana_address::Address;
-use solana_keypair::Keypair;
 use solana_signer::Signer;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -140,11 +139,38 @@ fn sort_cases(cases: &mut [WorkerCase]) {
     cases.sort_by_key(|c| (c.urgency(), c.deadline_slot, c.pda.to_bytes()));
 }
 
-fn tolerate_race(r: Result<(), DisputeTxError>, what: &str) -> Result<(), String> {
+/// Accept a rejected transaction as a lost race only when a fresh read of `account` shows the
+/// effect it was meant to have (`settled`). Any other rejection is an error, so the case is retried
+/// on the next scan instead of being recorded as finished with the bond still held.
+fn tolerate_race<E: DisputeTxExecutor + ?Sized>(
+    exec: &E,
+    r: Result<(), DisputeTxError>,
+    what: &str,
+    account: &Address,
+    settled: fn(Option<&[u8]>) -> bool,
+) -> Result<(), String> {
     match r {
-        Ok(()) | Err(DisputeTxError::Rejected(_)) => Ok(()),
+        Ok(()) => Ok(()),
+        Err(DisputeTxError::Rejected(why)) => {
+            let now = exec.account_data(account).map_err(|e| format!("{what} rejected ({why}); re-read {account}: {e}"))?;
+            if settled(now.as_deref()) {
+                Ok(())
+            } else {
+                Err(format!("{what} rejected and {account} still shows it undone: {why}"))
+            }
+        }
         Err(e) => Err(format!("{what}: {e}")),
     }
+}
+
+/// `RELEASE_BOND_DISPUTE` closes the bond-dispute record.
+fn record_closed(data: Option<&[u8]>) -> bool {
+    data.is_none_or(|d| d.iter().all(|&b| b == 0))
+}
+
+/// `CLOSE_DISPUTE` leaves a `DRGD58CL` tombstone or no account.
+fn case_closed(data: Option<&[u8]>) -> bool {
+    data.is_none_or(|d| d.iter().all(|&b| b == 0) || d.starts_with(&DISPUTE58_CLOSED_MAGIC))
 }
 
 /// Release (bond-direct) and close an exonerated case so its challenger bond reaches the worker.
@@ -153,7 +179,7 @@ pub fn collect_exoneration<E: DisputeTxExecutor + ?Sized>(
     program_id: &Address,
     court_id: &Address,
     case: &WorkerCase,
-    worker: &Keypair,
+    worker: &dyn Signer,
 ) -> Result<(), String> {
     let worker_addr = worker.pubkey();
     if let Some(record) = case.source_record.as_ref() {
@@ -164,12 +190,15 @@ pub fn collect_exoneration<E: DisputeTxExecutor + ?Sized>(
             &case.pda,
             &case.receipt_digest,
         );
-        tolerate_race(exec.submit(&[release], worker), "RELEASE_BOND_DISPUTE")?;
+        let r = exec.submit(&[release], worker);
+        tolerate_race(exec, r, "RELEASE_BOND_DISPUTE", &bond_dispute_record_pda(program_id, &case.pda), record_closed)?;
         let close = ix_d58_close_dispute(court_id, &case.pda, &case.challenger, &worker_addr, Some(record));
-        return tolerate_race(exec.submit(&[close], worker), "CLOSE_DISPUTE");
+        let r = exec.submit(&[close], worker);
+        return tolerate_race(exec, r, "CLOSE_DISPUTE", &case.pda, case_closed);
     }
     let close = ix_d58_close_dispute(court_id, &case.pda, &case.challenger, &worker_addr, None);
-    tolerate_race(exec.submit(&[close], worker), "CLOSE_DISPUTE")
+    let r = exec.submit(&[close], worker);
+    tolerate_race(exec, r, "CLOSE_DISPUTE", &case.pda, case_closed)
 }
 
 /// Answer the case at `case.pda` to its verdict, then collect it if the worker won. A case
@@ -180,7 +209,7 @@ pub fn defend_case<E: DisputeTxExecutor + ?Sized>(
     program_id: &Address,
     court_id: &Address,
     case: &WorkerCase,
-    worker: &Keypair,
+    worker: &dyn Signer,
     source: &dyn CaseDefenseSource,
 ) -> Result<Verdict, String> {
     let verdict = match case.status {
@@ -241,7 +270,7 @@ pub struct CourtWatcher {
 impl CourtWatcher {
     pub fn spawn(
         cfg: CourtWatcherConfig,
-        worker: Arc<Keypair>,
+        worker: Arc<dyn Signer + Send + Sync>,
         source: Arc<dyn CaseDefenseSource>,
     ) -> Result<Self, String> {
         let scanner = RpcChainClient::new(&cfg.rpc_url).map_err(|e| e.to_string())?;
@@ -280,7 +309,7 @@ impl Drop for CourtWatcher {
 fn watch_loop(
     cfg: CourtWatcherConfig,
     scanner: RpcChainClient,
-    worker: Arc<Keypair>,
+    worker: Arc<dyn Signer + Send + Sync>,
     source: Arc<dyn CaseDefenseSource>,
     stop: Arc<AtomicBool>,
     stats: Arc<CourtWatcherStats>,
@@ -342,7 +371,7 @@ fn watch_loop(
 struct CaseJob {
     cfg: CourtWatcherConfig,
     case: WorkerCase,
-    worker: Arc<Keypair>,
+    worker: Arc<dyn Signer + Send + Sync>,
     source: Arc<dyn CaseDefenseSource>,
     in_flight: Arc<Mutex<BTreeSet<Address>>>,
     finished: Arc<Mutex<BTreeSet<Address>>>,
@@ -372,11 +401,15 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 impl CaseJob {
     fn run(self) {
+        self.run_with(|url| RpcChainClient::new(url).map_err(|e| e.to_string()))
+    }
+
+    /// [`Self::run`] over the executor `connect` opens for `cfg.rpc_url`.
+    fn run_with<E: DisputeTxExecutor, F: FnOnce(&str) -> Result<E, String>>(self, connect: F) {
         let pda = self.case.pda;
         let _guard = InFlightGuard { in_flight: Arc::clone(&self.in_flight), pda };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            RpcChainClient::new(&self.cfg.rpc_url)
-                .map_err(|e| e.to_string())
+            connect(&self.cfg.rpc_url)
                 .and_then(|mut exec| {
                     defend_case(
                         &mut exec,
@@ -410,6 +443,7 @@ impl CaseJob {
 #[cfg(test)]
 mod order_tests {
     use super::*;
+    use solana_keypair::Keypair;
 
     fn case(status: Dispute58Status, deadline_slot: u64) -> WorkerCase {
         WorkerCase {
@@ -435,6 +469,96 @@ mod order_tests {
         sort_cases(&mut cases);
         let order: Vec<Address> = cases.iter().map(|c| c.pda).collect();
         assert_eq!(order, vec![worker_early.pda, worker_late.pda, decided.pda, challenger_turn.pda]);
+    }
+
+    struct CaseStateOnly(Vec<u8>);
+
+    impl DisputeTxExecutor for CaseStateOnly {
+        fn submit(&mut self, _: &[solana_instruction::Instruction], _: &dyn Signer) -> Result<(), crate::stream_dispute::DisputeTxError> {
+            unreachable!("the defense panics before any transaction")
+        }
+        fn account_data(&self, _: &Address) -> Result<Option<Vec<u8>>, String> { Ok(Some(self.0.clone())) }
+        fn current_slot(&self) -> Result<u64, String> { Ok(0) }
+        fn wait_until_slot(&mut self, _: u64) -> Result<(), String> { Ok(()) }
+    }
+
+    struct PanickingSource;
+
+    impl CaseDefenseSource for PanickingSource {
+        fn defense_for_case(&self, _: &[u8]) -> Result<Option<(StreamWorkerDefense, StreamModelCommitments)>, String> {
+            panic!("defense blew up")
+        }
+    }
+
+    /// Review 2026-12-08 sec. 3, "Stuck court case": through the job the watcher spawns, a defense
+    /// that panics is reported as a defense error, is not marked finished, and leaves the case
+    /// free for the next scan. Removing `catch_unwind` from `CaseJob::run_with` makes this test
+    /// panic; removing the guard leaves the marker set.
+    #[test]
+    fn case_job_run_survives_a_panicking_defense_and_frees_the_case() {
+        let in_flight: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
+        let finished: Arc<Mutex<BTreeSet<Address>>> = Arc::default();
+        let stats: Arc<CourtWatcherStats> = Arc::default();
+        let live = case(Dispute58Status::WaitingWorkerY, 4_320);
+        in_flight.lock().unwrap().insert(live.pda);
+        let job = CaseJob {
+            cfg: CourtWatcherConfig {
+                rpc_url: "unused".into(),
+                program_id: Address::new_unique(),
+                court_id: Address::new_unique(),
+                poll: Duration::from_secs(1),
+            },
+            case: live.clone(),
+            worker: Arc::new(Keypair::new()),
+            source: Arc::new(PanickingSource),
+            in_flight: Arc::clone(&in_flight),
+            finished: Arc::clone(&finished),
+            stats: Arc::clone(&stats),
+        };
+        job.run_with(|_| Ok(CaseStateOnly(vec![0u8; 8])));
+        assert!(!in_flight.lock().unwrap().contains(&live.pda), "case left busy");
+        assert!(!finished.lock().unwrap().contains(&live.pda), "a panicked defense is not a verdict");
+        assert_eq!(stats.defense_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// Rejects every transaction; `accounts` is what a re-read sees.
+    struct RejectingChain(std::collections::BTreeMap<Address, Vec<u8>>);
+
+    impl DisputeTxExecutor for RejectingChain {
+        fn submit(&mut self, _: &[solana_instruction::Instruction], _: &dyn Signer) -> Result<(), crate::stream_dispute::DisputeTxError> {
+            Err(crate::stream_dispute::DisputeTxError::Rejected("custom program error".into()))
+        }
+        fn account_data(&self, a: &Address) -> Result<Option<Vec<u8>>, String> { Ok(self.0.get(a).cloned()) }
+        fn current_slot(&self) -> Result<u64, String> { Ok(0) }
+        fn wait_until_slot(&mut self, _: u64) -> Result<(), String> { Ok(()) }
+    }
+
+    /// Ledger F11-NPC-07: a rejected `RELEASE_BOND_DISPUTE` / `CLOSE_DISPUTE` was always treated as a
+    /// lost race, so the case was marked finished with the bond record and case still open.
+    #[test]
+    fn rejected_collection_counts_as_a_race_only_if_the_chain_shows_it_done() {
+        let program = Address::new_unique();
+        let court = Address::new_unique();
+        let worker = Keypair::new();
+        let mut c = case(Dispute58Status::ExonerateWorker, 0);
+        c.source_record = Some(Address::new_unique());
+        let record = bond_dispute_record_pda(&program, &c.pda);
+        let mut open_case = vec![0u8; 64];
+        open_case[..8].copy_from_slice(&DISPUTE58_MAGIC);
+
+        // Both still open: a genuine rejection, so the collection fails and is retried.
+        let mut chain = RejectingChain([(record, vec![1u8; 40]), (c.pda, open_case.clone())].into());
+        assert!(collect_exoneration(&mut chain, &program, &court, &c, &worker).unwrap_err().contains("RELEASE_BOND_DISPUTE"));
+        // Record released by someone else, case still open: CLOSE_DISPUTE's rejection is real.
+        chain.0.remove(&record);
+        assert!(collect_exoneration(&mut chain, &program, &court, &c, &worker).unwrap_err().contains("CLOSE_DISPUTE"));
+        // Both done by a racing transaction: the rejections were lost races.
+        let mut tomb = vec![0u8; 64];
+        tomb[..8].copy_from_slice(&DISPUTE58_CLOSED_MAGIC);
+        chain.0.insert(c.pda, tomb);
+        collect_exoneration(&mut chain, &program, &court, &c, &worker).unwrap();
+        chain.0.remove(&c.pda);
+        collect_exoneration(&mut chain, &program, &court, &c, &worker).unwrap();
     }
 
     /// A panicking defense clears its in-flight marker, so the next scan retries the case.

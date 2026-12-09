@@ -227,12 +227,14 @@ pub fn ix_slash_unanswered_spine_tip(program: &Address, d: &SpineDispute) -> Ins
     )
 }
 
-/// `CLOSE_SPINE_CHALLENGE`: refund a challenge of a cancelled tip.
+/// `CLOSE_SPINE_CHALLENGE`: close a challenge of a cancelled tip (bond to the vault, rent to the
+/// challenger).
 pub fn ix_close_spine_challenge(program: &Address, d: &SpineDispute) -> Instruction {
     instruction(
         program,
         vec![ix::CLOSE_SPINE_CHALLENGE],
         vec![
+            AccountMeta::new(d.vault, false),
             AccountMeta::new(d.tip, false),
             AccountMeta::new(d.challenge(program), false),
             AccountMeta::new(d.asserter, false),

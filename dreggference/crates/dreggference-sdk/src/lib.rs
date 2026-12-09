@@ -33,8 +33,8 @@ use dreggference_wire::col_dispute::dispute58::{
 use dreggference_wire::col_dispute::PTQ1_BLOCK_BYTES;
 use dreggference_wire::protocol::{
     ix, seeds, BondOperatorArgs, DisputeWinningTileArgs, InitConfigArgs, RegisterModelArgs,
-    RegisterStreamModelArgs, UpdateConfigArgs, UpdateModelRecordArgs, DREGG_MINT,
-    ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, LOADER_ID,
+    RegisterStreamModelArgs, UpdateConfigArgs, UpdateModelRecordArgs, ASSOCIATED_TOKEN_PROGRAM_ID,
+    DREGG_MINT, ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, LOADER_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_address::Address;
@@ -57,6 +57,44 @@ pub fn token_2022_program_address() -> Address {
 
 pub fn token_program_address() -> Address {
     Address::new_from_array(TOKEN_PROGRAM_ID)
+}
+
+pub fn associated_token_program_address() -> Address {
+    Address::new_from_array(ASSOCIATED_TOKEN_PROGRAM_ID)
+}
+
+/// The canonical associated token account of `wallet` for `mint` under `token_program` (SPL
+/// Token or Token-2022).
+pub fn associated_token_address(wallet: &Address, mint: &Address, token_program: &Address) -> Address {
+    Address::find_program_address(
+        &[wallet.as_ref(), token_program.as_ref(), mint.as_ref()],
+        &associated_token_program_address(),
+    )
+    .0
+}
+
+/// Associated Token Account program `CreateIdempotent`: `payer` funds `wallet`'s associated
+/// token account for `mint` if it does not exist, and the instruction succeeds unchanged if it
+/// already does (with the right owner and mint).
+pub fn ix_create_associated_token_account_idempotent(
+    payer: &Address,
+    wallet: &Address,
+    mint: &Address,
+    token_program: &Address,
+) -> Instruction {
+    Instruction {
+        program_id: associated_token_program_address(),
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(associated_token_address(wallet, mint, token_program), false),
+            AccountMeta::new_readonly(*wallet, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        // `AssociatedTokenAccountInstruction::CreateIdempotent`.
+        data: vec![1],
+    }
 }
 
 pub fn ed25519_program_address() -> Address {
@@ -295,6 +333,39 @@ pub fn ix_withdraw_unbond(
             AccountMeta::new_readonly(token_2022_program_address(), false),
         ],
         data: vec![ix::WITHDRAW_UNBOND],
+    }
+}
+
+/// `CLOSE_OPERATOR` (`10`): close `operator`'s drained bond, its `$DREGG` vault (any residual
+/// balance to `operator_dregg_ata`), its `OperatorNodeIdentity` and its own pending registration /
+/// rotation proof-of-possession jobs, every lamport of rent to `operator`. `identity_generation`
+/// is the on-chain identity's `generation` (`0` if it has none); it names the rotation job PDA.
+pub fn ix_close_operator(
+    program_id: &Address,
+    operator: &Address,
+    operator_dregg_ata: &Address,
+    dregg_mint: &Address,
+    identity_generation: u64,
+) -> Instruction {
+    use dreggference_wire::protocol::close_operator_accounts as acc;
+    let mut accounts = vec![AccountMeta::new_readonly(system_program::ID, false); acc::LEN];
+    accounts[acc::OPERATOR] = AccountMeta::new(*operator, true);
+    accounts[acc::CONFIG] = AccountMeta::new_readonly(config_pda(program_id).0, false);
+    accounts[acc::BOND] = AccountMeta::new(operator_bond_pda(program_id, operator).0, false);
+    accounts[acc::VAULT] = AccountMeta::new(operator_vault_pda(program_id, operator).0, false);
+    accounts[acc::OPERATOR_DREGG] = AccountMeta::new(*operator_dregg_ata, false);
+    accounts[acc::DREGG_MINT] = AccountMeta::new_readonly(*dregg_mint, false);
+    accounts[acc::TOKEN_2022] = AccountMeta::new_readonly(token_2022_program_address(), false);
+    accounts[acc::NODE_ID] = AccountMeta::new(ed448_slash::node_id_pda(program_id, operator).0, false);
+    accounts[acc::POP_JOB] = AccountMeta::new(ed448_slash::pop_job_pda(program_id, operator), false);
+    accounts[acc::ROTATE_JOB] = AccountMeta::new(
+        ed448_slash::rotate_job_pda(program_id, operator, identity_generation),
+        false,
+    );
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: vec![ix::CLOSE_OPERATOR],
     }
 }
 

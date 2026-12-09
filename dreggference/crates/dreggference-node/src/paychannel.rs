@@ -25,11 +25,13 @@ use dreggference_wire::tab_voucher::merkle::{
 use dreggference_wire::tab_voucher::TabTickFrame;
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
-use solana_keypair::Keypair;
 use solana_signer::Signer;
+
+use dregg_id::ed448::PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN;
 
 use crate::chain::{derive_ata, AccountInfoSummary, ChainClient};
 use crate::channel::{hex_decode_fixed, hex_encode, write_private_atomic};
+use crate::http_node::qauth_key_bind_message;
 
 /// Maximum simultaneously registered channels one worker serves.
 pub const MAX_PAY_CHANNELS: usize = 1_024;
@@ -65,6 +67,9 @@ pub struct ChannelBacklog {
     pub unclaimed_payout: u64,
     pub close_requested: bool,
     pub close_requested_at: u64,
+    /// Fees of the queries this worker answered on the channel since it registered it.
+    #[serde(default)]
+    pub answered_fee: u64,
 }
 
 /// Response to registering or paying one channel voucher.
@@ -75,7 +80,12 @@ pub struct ChannelVoucherResponse {
     pub accrued_payout: u64,
 }
 
-struct ChannelEntry {
+/// One registered channel: its chain terms, its voucher verifier, and what queries have billed it.
+///
+/// Queries and staged sessions billed to the channel (`QueryBinReq::tab` = the channel's address)
+/// are served only while the vouchers admitted since registration pay for every answered fee
+/// plus the new one: a channel is prepaid, never extended credit.
+pub(crate) struct ChannelEntry {
     program: Address,
     vault: Address,
     channel: Address,
@@ -88,22 +98,74 @@ struct ChannelEntry {
     verifier: MerklePaywordVerifier,
     highest_voucher: Option<MerkleTabVoucher>,
     claimed_tick: u32,
+    /// Channel tick settled when this worker registered the channel: the ticks up to it paid for
+    /// earlier service and buy no query here.
+    bill_base_tick: u32,
+    /// Fees of every query answered on this channel since registration.
+    pub(crate) answered_fee: u64,
+    /// Sequence number of the latest query answered (`0` before the first).
+    pub(crate) last_seq: u64,
+    /// The bill the journal holds. Only a charge that persists itself moves it, so a snapshot
+    /// written for one channel never records another channel's charge still in flight.
+    durable_answered_fee: u64,
+    durable_last_seq: u64,
+    /// Queries of this channel executing now.
+    pub(crate) in_flight: u32,
+    /// Sessions staged since the channel's last voucher advance.
+    pub(crate) staged_unpaid: u32,
+    /// Ed448 query key the vault owner bound, with the owner's Ed25519 signature over
+    /// [`qauth_key_bind_message`] of the channel address. Every query must carry a
+    /// `WorkerQueryAuth` under it.
+    qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>,
 }
 
 impl ChannelEntry {
-    fn terms(&self) -> ChannelTerms {
-        ChannelTerms {
-            channel_id: self.channel_id,
-            payee: self.channel_state.payee,
-            seg_root: self.channel_state.seg_root,
-            release_commit: self.channel_state.release_commit,
-            split_recipient: self.channel_state.split_recipient,
-            unit_price: self.channel_state.unit_price,
-            cap_ticks: self.channel_state.cap_ticks,
-            split_bps: self.channel_state.split_bps,
-            log2_len: self.channel_state.log2_len,
-            log2_chains: self.channel_state.log2_chains,
+    /// The vault owner's Ed25519 key: it signs the channel's session binds and query-key binding.
+    pub(crate) fn owner(&self) -> [u8; 32] {
+        self.vault_owner
+    }
+
+    pub(crate) fn qauth_key(&self) -> Option<&[u8; ED448_PUBLIC_KEY_LEN]> {
+        self.qauth.as_ref().map(|(pk, _)| pk)
+    }
+
+    pub(crate) fn set_qauth(&mut self, qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>) {
+        self.qauth = qauth;
+    }
+
+    /// What the vouchers admitted since registration pay, before the treasury/split cut.
+    pub(crate) fn paid_payout(&self) -> u64 {
+        u64::from(self.highest_tick().saturating_sub(self.bill_base_tick))
+            .saturating_mul(self.channel_state.unit_price)
+    }
+
+    /// The channel's bill after one more charge of `fee`, if its admitted vouchers pay for it.
+    pub(crate) fn billable(&self, fee: u64) -> Result<u64, String> {
+        let billed = self.answered_fee.saturating_add(fee);
+        let paid = self.paid_payout();
+        if billed > paid {
+            return Err(format!(
+                "PayChannel vouchers pay {paid} but {billed} would be billed: send a DVCH0002 voucher covering this query first"
+            ));
         }
+        Ok(billed)
+    }
+
+    /// Why this channel cannot be served now, if it cannot: its owner started the close clock
+    /// (the watcher settles it instead), or its segment is spent.
+    pub(crate) fn serving_refusal(&self) -> Option<String> {
+        if self.channel_state.close_requested {
+            return Some("PayChannel close was requested: it is settled, no longer served".into());
+        }
+        if self.verifier.is_closed() {
+            return Some("PayChannel segment is closed".into());
+        }
+        None
+    }
+
+    /// Price of one tick of this channel, as the chain recorded it at registration.
+    pub(crate) fn unit_price(&self) -> u64 {
+        self.channel_state.unit_price
     }
 
     fn highest_tick(&self) -> u32 {
@@ -145,6 +207,17 @@ struct SnapshotEntry {
     log2_chains: u8,
     close_requested: bool,
     highest_voucher_hex: Option<String>,
+    /// Absent in journals written before channels billed queries: the channel's settled tick.
+    #[serde(default)]
+    bill_base_tick: Option<u32>,
+    #[serde(default)]
+    answered_fee: u64,
+    #[serde(default)]
+    last_seq: u64,
+    #[serde(default)]
+    qauth_ed448_pk_hex: Option<String>,
+    #[serde(default)]
+    qauth_owner_sig_hex: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,6 +260,11 @@ fn snapshot_entry(entry: &ChannelEntry) -> Result<SnapshotEntry, String> {
         log2_chains: ch.log2_chains,
         close_requested: ch.close_requested,
         highest_voucher_hex,
+        bill_base_tick: Some(entry.bill_base_tick),
+        answered_fee: entry.durable_answered_fee,
+        last_seq: entry.durable_last_seq,
+        qauth_ed448_pk_hex: entry.qauth.map(|(pk, _)| hex_encode(&pk)),
+        qauth_owner_sig_hex: entry.qauth.map(|(_, sig)| hex_encode(&sig)),
     })
 }
 
@@ -212,12 +290,31 @@ fn decode_snapshot_entry(raw: SnapshotEntry) -> Result<ChannelEntry, String> {
         close_requested: raw.close_requested,
         layer: raw.channel_layer,
     };
+    let vault_owner = hex_decode_fixed::<32>(&raw.vault_owner_hex).map_err(|e| bad(&e))?;
+    // A persisted query key counts only with the vault owner's binding signature over it.
+    let qauth = match (raw.qauth_ed448_pk_hex.as_deref(), raw.qauth_owner_sig_hex.as_deref()) {
+        (None, None) => None,
+        (Some(pk), Some(sig)) => {
+            let pk = hex_decode_fixed::<ED448_PUBLIC_KEY_LEN>(pk).map_err(|e| bad(&e))?;
+            let sig = hex_decode_fixed::<64>(sig).map_err(|e| bad(&e))?;
+            ed25519_dalek::VerifyingKey::from_bytes(&vault_owner)
+                .and_then(|owner| {
+                    owner.verify_strict(
+                        &qauth_key_bind_message(channel.as_array(), &pk),
+                        &ed25519_dalek::Signature::from_bytes(&sig),
+                    )
+                })
+                .map_err(|_| bad("query key is not bound by the vault owner"))?;
+            Some((pk, sig))
+        }
+        _ => return Err(bad("query key without its binding signature")),
+    };
     let entry = ChannelEntry {
         program,
         vault,
         channel,
         channel_id,
-        vault_owner: hex_decode_fixed::<32>(&raw.vault_owner_hex).map_err(|e| bad(&e))?,
+        vault_owner,
         vault_nonce: hex_decode_fixed::<32>(&raw.vault_nonce_hex).map_err(|e| bad(&e))?,
         vault_asset: hex_decode_fixed::<32>(&raw.vault_asset_hex).map_err(|e| bad(&e))?,
         vault_layer: raw.vault_layer,
@@ -226,6 +323,14 @@ fn decode_snapshot_entry(raw: SnapshotEntry) -> Result<ChannelEntry, String> {
             .map_err(|e| format!("bad PayChannel journal verifier: {e:?}"))?,
         highest_voucher: None,
         claimed_tick: raw.claimed_tick,
+        bill_base_tick: raw.bill_base_tick.unwrap_or(raw.settled_tick),
+        answered_fee: raw.answered_fee,
+        last_seq: raw.last_seq,
+        durable_answered_fee: raw.answered_fee,
+        durable_last_seq: raw.last_seq,
+        in_flight: 0,
+        staged_unpaid: 0,
+        qauth,
     };
     Ok(entry)
 }
@@ -293,7 +398,7 @@ impl PayChannelRegistry {
         self.persist()
     }
 
-    fn persist(&self) -> Result<(), String> {
+    pub(crate) fn persist(&self) -> Result<(), String> {
         let Some(path) = &self.journal_path else { return Ok(()); };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -358,18 +463,7 @@ impl PayChannelRegistry {
                 channel_state.unit_price
             ));
         }
-        let terms = ChannelTerms {
-            channel_id: channel_state.channel_id,
-            payee: channel_state.payee,
-            seg_root: channel_state.seg_root,
-            release_commit: channel_state.release_commit,
-            split_recipient: channel_state.split_recipient,
-            unit_price: channel_state.unit_price,
-            cap_ticks: channel_state.cap_ticks,
-            split_bps: channel_state.split_bps,
-            log2_len: channel_state.log2_len,
-            log2_chains: channel_state.log2_chains,
-        };
+        let terms = channel_terms(&channel_state);
         terms.reservation().map_err(|e| format!("invalid channel terms: {e:?}"))?;
         if terms.split_bps > MAX_SPLIT_BPS
             || terms.split_recipient == vault.to_bytes()
@@ -389,9 +483,17 @@ impl PayChannelRegistry {
             vault_asset: vault_state.asset,
             vault_layer: vault_state.layer,
             claimed_tick: channel_state.settled_tick,
+            bill_base_tick: channel_state.settled_tick,
             channel_state,
             verifier,
             highest_voucher: None,
+            answered_fee: 0,
+            last_seq: 0,
+            durable_answered_fee: 0,
+            durable_last_seq: 0,
+            in_flight: 0,
+            staged_unpaid: 0,
+            qauth: None,
         };
         let k = key(vault.as_array(), &entry.channel_id);
         if self.entries.contains_key(&k) {
@@ -462,6 +564,7 @@ impl PayChannelRegistry {
             .verify_tick_with_path(&frame, voucher.path())
             .map_err(|e| format!("Merkle PayWord voucher rejected: {e}"))?;
         entry.highest_voucher = Some(voucher);
+        let staged_unpaid = std::mem::take(&mut entry.staged_unpaid);
         let response = ChannelVoucherResponse {
             delta_ticks: voucher.tick - old_tick,
             highest_tick: voucher.tick,
@@ -471,9 +574,36 @@ impl PayChannelRegistry {
             let entry = self.entries.get_mut(&k).expect("selected channel");
             entry.verifier = old_verifier;
             entry.highest_voucher = old_voucher;
+            entry.staged_unpaid = staged_unpaid;
             return Err(format!("voucher verified but not persisted: {e}"));
         }
         Ok(response)
+    }
+
+    /// The registered channel whose account address is `channel`.
+    pub(crate) fn entry_by_channel_mut(&mut self, channel: &[u8; 32]) -> Option<&mut ChannelEntry> {
+        self.entries.values_mut().find(|e| e.channel.as_array() == channel)
+    }
+
+    /// Whether a channel at account address `channel` is registered.
+    pub fn contains_channel(&self, channel: &[u8; 32]) -> bool {
+        self.entries.values().any(|e| e.channel.as_array() == channel)
+    }
+
+    /// Make the current bill of the channel at `channel` the journaled one. Restores the
+    /// previous journaled bill if the snapshot cannot be written.
+    pub(crate) fn persist_bill(&mut self, channel: &[u8; 32]) -> Result<(), String> {
+        let Some(entry) = self.entry_by_channel_mut(channel) else { return Ok(()); };
+        let before = (entry.durable_answered_fee, entry.durable_last_seq);
+        entry.durable_answered_fee = entry.answered_fee;
+        entry.durable_last_seq = entry.last_seq;
+        let res = self.persist();
+        if res.is_err() {
+            if let Some(entry) = self.entry_by_channel_mut(channel) {
+                (entry.durable_answered_fee, entry.durable_last_seq) = before;
+            }
+        }
+        res
     }
 
     /// Highest persisted voucher of `(vault, channel_id)`.
@@ -510,6 +640,7 @@ impl PayChannelRegistry {
                 unclaimed_payout: entry.unclaimed_payout(),
                 close_requested: entry.channel_state.close_requested,
                 close_requested_at: entry.channel_state.close_requested_at,
+                answered_fee: entry.answered_fee,
             })
             .collect()
     }
@@ -544,7 +675,7 @@ impl PayChannelRegistry {
 
 }
 
-fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, String> {
     let clean = hex.strip_prefix("0x").unwrap_or(hex);
     if clean.len() % 2 != 0 {
         return Err("odd-length hex".into());
@@ -570,7 +701,7 @@ pub struct ChannelSettlementReport {
 pub fn submit_channel_settlement<C: ChainClient>(
     chain: &mut C,
     program: &Address,
-    worker: &Keypair,
+    worker: &dyn Signer,
     vault_address: &Address,
     channel_id: &[u8; 32],
     voucher: &MerkleTabVoucher,
@@ -646,7 +777,70 @@ pub fn channel_settlement_due(channel: &PayChannel, highest_tick: u32, threshold
             || u64::from(highest_tick - channel.settled_tick).saturating_mul(channel.unit_price) >= threshold)
 }
 
+/// One watcher pass over every channel of `registry` paying `payee`: read each channel from the
+/// chain, record its close/settled state, and settle the highest persisted voucher of each channel
+/// whose owner started the close clock or whose unsettled payout reached `threshold`
+/// ([`channel_settlement_due`]). Returns the number of channels settled.
+pub fn settle_due_channels<C: ChainClient>(
+    registry: &std::sync::Mutex<PayChannelRegistry>,
+    chain: &mut C,
+    program: &Address,
+    payee: &dyn Signer,
+    threshold: u64,
+) -> usize {
+    let lock = || registry.lock().unwrap_or_else(|e| e.into_inner());
+    let items = lock().watch_items();
+    let mut settled = 0usize;
+    for item in items {
+        let channel_address = Address::new_from_array(item.channel_address);
+        let data = match chain.get_account_data(&channel_address) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[paychannel] watcher read {channel_address}: {e}");
+                continue;
+            }
+        };
+        let Some(chain_state) = PayChannel::unpack(&data) else { continue; };
+        let (vault, channel_id) = (item.vault, item.channel_id);
+        if let Err(e) = lock().note_chain_state(&vault, &channel_id, &chain_state) {
+            eprintln!("[paychannel] chain state of {channel_address} not persisted: {e}");
+        }
+        let Some(voucher) = item.highest_voucher else { continue; };
+        if !channel_settlement_due(&chain_state, voucher.tick, threshold) {
+            continue;
+        }
+        match submit_channel_settlement(chain, program, payee, &Address::new_from_array(vault), &channel_id, &voucher) {
+            Ok(rep) if rep.claimed_ticks != 0 => {
+                if let Err(e) = lock().mark_settled(&vault, &channel_id, rep.settled_tick) {
+                    eprintln!("[paychannel] settlement of {channel_address} landed but was not persisted: {e}");
+                }
+                settled += 1;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[paychannel] settlement of {channel_address} failed: {e}"),
+        }
+    }
+    settled
+}
+
 /// Derive the segment id a watcher/endpoint expects for `(vault, channel_id)` on `program`.
+/// The terms a PayChannel account was opened under, read back from its on-chain state.
+fn channel_terms(ch: &PayChannel) -> ChannelTerms {
+    ChannelTerms {
+        channel_id: ch.channel_id,
+        payee: ch.payee,
+        seg_root: ch.seg_root,
+        release_commit: ch.release_commit,
+        split_recipient: ch.split_recipient,
+        unit_price: ch.unit_price,
+        cap_ticks: ch.cap_ticks,
+        split_bps: ch.split_bps,
+        log2_len: ch.log2_len,
+        log2_chains: ch.log2_chains,
+    }
+}
+
 pub fn expected_channel_seg_id(program: &Address, vault: &Address, channel_id: &[u8; 32]) -> [u8; 32] {
     channel_seg_id(
         program.as_array(),

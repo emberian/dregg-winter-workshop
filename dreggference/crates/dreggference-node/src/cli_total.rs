@@ -17,7 +17,8 @@ use rand_core::{OsRng, RngCore};
 use dreggference_wire::tab_voucher::DEFAULT_MAX_STEP_TICKS;
 
 use crate::bonsai_engine::{
-    cosine_f32, dpw_worker_pubkey_from_env, generate_greedy, parse_dpw_worker_pubkey_hex,
+    cosine_f32, dpw_worker_pubkey_from_env, generate_greedy, generate_greedy_verifiable,
+    parse_dpw_worker_pubkey_hex, VerifiableTokenMode, VerifiableTokenProof,
     BonsaiGenerationResult, BonsaiGgufModel, BonsaiProjStats, BonsaiProjectionBackend,
     BonsaiRunConfig, BonsaiStepReport, ClearFp32Backend, GrieflessBonsaiBackend,
     InProcessStreamReinsPireBackend, PendingWorkerEd448Evidence, StreamDisputeConfig,
@@ -30,7 +31,9 @@ use crate::dpw_packed_gpu::{
     DEFAULT_TAB_SYNC_LEASE_TICKS,
 };
 use crate::dsketch::{
-    build_dsketch_from_gguf, validate_dsketch_from_gguf, DsketchBuildSpec,
+    build_dsketch_bank_from_gguf, build_dsketch_from_gguf, validate_dsketch_bank_from_gguf,
+    validate_dsketch_from_gguf, DsketchBuildSpec, SketchMacKey, DEFAULT_SKETCH_BANK_SLOTS,
+    SKETCH_BANK_MAX_SLOTS,
 };
 use crate::gguf_import::ScaleQuantMode;
 use crate::inference::{InferenceError, SecurityTier};
@@ -45,17 +48,20 @@ use crate::stream_failover::FailoverConfig;
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
   bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX114
-                         [--standby-worker HOST:PORT --standby-worker-pubkey HEX114]...
+                         [--standby-worker HOST:PORT --standby-worker-pubkey HEX114
+                          (--standby-worker-operator PUBKEY | --standby-mldsa44-pin HEX64)]...
                          [--failover-deadline-ms N] [--failover-hedge-ms N]
                          [--pin-manifest-root HEX] [--tokens ID1,ID2,...] [--max-new 8]
                          [--security 80|128] [--chunk-w 8|16|32] [--act-bits 8|10]
+                         [--cluster-genesis HEX64 [--crs-epoch N]]
                          [--packed-gpu 1|2|4|8 [--mtp T] [--no-barrier-multi]
                           [--blind-tunnel INGRESS_ADDR,INGRESS_PK_HEX,EGRESS_ADDR,EGRESS_PK_HEX]
-                          [--dsketch FILE | --dsketch-cache FILE]
+                          [--dsketch FILE | --dsketch-cache FILE | --sketch-bank FILE [--sketch-bank-slots N]]
+                          [--sketch-keyfile FILE]
                           [--worker-operator PUBKEY | --mldsa44-pin HEX64]
                           [--tab-session FILE [--tab-fee N] [--tab-sync-lease T]
                           [--tab-voucher-out FILE]]]
-                         [--stream-lm-head | --local-cpu-lm-head] [--verify-fp32]
+                         [--stream-lm-head | --local-cpu-lm-head] [--verify-fp32 | --verifiable-token]
                          [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
                           [--fee N] [--dispute-evidence-out FILE]
                           [--drive-dispute-court PUBKEY --challenger-keypair KP]]
@@ -98,6 +104,19 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          cache and fails closed on any GGUF weight or packed-layer mismatch;
                          --dsketch-cache validates the same file when present, otherwise stream-builds
                          and atomically persists it before registering the first packed matrix.
+                         --verifiable-token decodes the whole run in the bit-exact portable mode
+                         (integer ChunkBuf GDN, portable exp/ln/softplus/RoPE, canonical argmax,
+                         streamed or ColMaxNorm7 LM head) and prints one commitment line per token
+                         (token id, BLAKE3 digest of every layer activation, BLAKE3 digest of the
+                         logits) so two runs on any machines can be compared byte for byte; it
+                         refuses --mtp and --verify-fp32, whose platform math is outside that mode.
+                         --sketch-bank keeps N (default 8) independent single-use probe slots per
+                         matrix (built from the GGUF when absent), verifies every reply through the
+                         bank and durably retires a slot a worker reply burns; it needs
+                         --dispute-keypair (stream receipts). Every cache is MACed under the client
+                         secret --sketch-keyfile (default: auto-created 0600 sketch-mac.key in
+                         $DREGG_STATE_DIR, $XDG_STATE_HOME/dreggference or ~/.local/state/dreggference)
+                         and refused under any other CRS seed (--cluster-genesis/--crs-epoch).
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8] [--mtp T]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 "#;
@@ -217,10 +236,15 @@ struct BonsaiInferCliOpts {
     /// `Some(T)`: decode through the `blk.64` MTP speculative conveyor, `T` tokens per round.
     mtp_tokens: Option<usize>,
     verify_fp32: bool,
+    /// `Some`: decode in the bit-exact whole-token mode and print per-token commitments.
+    verifiable_token: Option<VerifiableTokenMode>,
     mldsa44_pin: Option<MldsaPinSource>,
     barrier_multi: bool,
     dsketch: Option<PathBuf>,
     dsketch_cache: Option<PathBuf>,
+    sketch_bank: Option<PathBuf>,
+    sketch_bank_slots: usize,
+    sketch_keyfile: Option<PathBuf>,
     blind_tunnel: Option<BlindTunnelCliOpts>,
 }
 
@@ -302,6 +326,8 @@ fn live_slot_clock(rpc_url: &str, start: u64) -> SlotClock {
 struct StandbyWorkerEndpoint {
     addr: String,
     worker_pubkey: [u8; 57],
+    /// Where this standby operator's ML-DSA-44 receipt-key pin comes from.
+    mldsa44_pin: MldsaPinSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +355,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut worker_pk: Option<[u8; 57]> = None;
     let mut standby_addrs: Vec<String> = Vec::new();
     let mut standby_pks: Vec<[u8; 57]> = Vec::new();
+    let mut standby_pins: Vec<MldsaPinSource> = Vec::new();
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
     let mut failover_deadline_ms: Option<u64> = None;
     let mut failover_hedge_ms: Option<u64> = None;
     let mut packed_gpu_rows: Option<usize> = None;
@@ -343,6 +372,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut challenger_kp: Option<PathBuf> = None;
     let mut in_process_dev = false;
     let mut verify_fp32 = false;
+    let mut verifiable_token = false;
     let mut mldsa44_pin: Option<MldsaPinSource> = None;
     let mut barrier_multi = true;
     let mut tab_session: Option<PathBuf> = None;
@@ -352,6 +382,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut mtp_tokens: Option<usize> = None;
     let mut dsketch: Option<PathBuf> = None;
     let mut dsketch_cache: Option<PathBuf> = None;
+    let mut sketch_bank: Option<PathBuf> = None;
+    let mut sketch_bank_slots: Option<usize> = None;
+    let mut sketch_keyfile: Option<PathBuf> = None;
     let mut blind_tunnel: Option<BlindTunnelCliOpts> = None;
 
     while let Some(f) = args.next() {
@@ -363,11 +396,16 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
                 run_cfg.security = SecurityTier::parse_bits(args.parsed(&f)?).map_err(|e| e.to_string())?;
             }
             "--chunk-w" => run_cfg.chunk_w = args.parsed(&f)?,
+            "--cluster-genesis" => cluster_genesis = hex_decode_fixed::<32>(&args.value(&f)?)?,
+            "--crs-epoch" => crs_epoch = args.parsed(&f)?,
             "--act-bits" => run_cfg.act_bits = args.parsed(&f)?,
             "--packed-gpu" => packed_gpu_rows = Some(args.parsed(&f)?),
             "--blind-tunnel" => blind_tunnel = Some(parse_blind_tunnel(&args.value(&f)?)?),
             "--dsketch" => dsketch = Some(PathBuf::from(args.value(&f)?)),
             "--dsketch-cache" => dsketch_cache = Some(PathBuf::from(args.value(&f)?)),
+            "--sketch-bank" => sketch_bank = Some(PathBuf::from(args.value(&f)?)),
+            "--sketch-bank-slots" => sketch_bank_slots = Some(args.parsed(&f)?),
+            "--sketch-keyfile" => sketch_keyfile = Some(PathBuf::from(args.value(&f)?)),
             "--tab-session" => tab_session = Some(PathBuf::from(args.value(&f)?)),
             "--tab-fee" => tab_fee = Some(args.parsed(&f)?),
             "--tab-sync-lease" => {
@@ -389,6 +427,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
                 worker_pk = Some(parse_dpw_worker_pubkey_hex(&args.value(&f)?).map_err(|e| e.to_string())?);
             }
             "--standby-worker" => standby_addrs.push(args.value(&f)?),
+            "--standby-worker-operator" => standby_pins.push(MldsaPinSource::OnChain(args.value(&f)?)),
+            "--standby-mldsa44-pin" => standby_pins
+                .push(MldsaPinSource::Given(hex_decode_fixed::<32>(&args.value(&f)?)?)),
             "--standby-worker-pubkey" => {
                 standby_pks.push(parse_dpw_worker_pubkey_hex(&args.value(&f)?).map_err(|e| e.to_string())?);
             }
@@ -407,6 +448,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--challenger-keypair" => challenger_kp = Some(PathBuf::from(args.value(&f)?)),
             "--in-process-dev" => in_process_dev = true,
             "--verify-fp32" => verify_fp32 = true,
+            "--verifiable-token" => verifiable_token = true,
             "--worker-operator" => mldsa44_pin = Some(MldsaPinSource::OnChain(args.value(&f)?)),
             "--mldsa44-pin" => {
                 mldsa44_pin = Some(MldsaPinSource::Given(hex_decode_fixed::<32>(&args.value(&f)?)?))
@@ -420,6 +462,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     // Remote workers already own the large projection; only explicit in-process development keeps
     // the historical client-CPU default. Tiny synthetic workers can opt out with either negation.
     run_cfg.stream_lm_head = stream_lm_head.unwrap_or(worker_addr.is_some() || packed_gpu_rows.is_some());
+    // The public matrix seed is the client's deployment and epoch: every worker registration and
+    // every sketch (cached or built) uses the derived CRS, so a stale-epoch cache cannot load.
+    if crs_epoch != 0 && cluster_genesis == [0u8; 32] {
+        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
+    }
+    if cluster_genesis != [0u8; 32] {
+        run_cfg.crs_seed = dark_pouw::stream_reinspire::derive_epoch_stream_crs(
+            &crate::http_node::STREAM_CRS,
+            &cluster_genesis,
+            crs_epoch,
+        );
+    }
     run_cfg.validate().map_err(|e| e.to_string())?;
 
     if standby_addrs.len() != standby_pks.len() {
@@ -498,10 +552,23 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
                         .to_string()
                 })?,
         };
+        // Each standby answers to its own operator's pin: a failover receipt under any other
+        // ML-DSA-44 key could be disowned in court.
+        if standby_pins.len() != standby_addrs.len() {
+            return Err(format!(
+                "{} --standby-worker but {} --standby-worker-operator/--standby-mldsa44-pin: pin every standby's ML-DSA-44 key, in order",
+                standby_addrs.len(),
+                standby_pins.len()
+            ));
+        }
+        if !standby_addrs.is_empty() && mldsa44_pin.is_none() {
+            return Err("standby failover verifies every receipt against its operator's ML-DSA-44 pin: pass --worker-operator or --mldsa44-pin for the primary".into());
+        }
         let standbys = standby_addrs
             .into_iter()
             .zip(standby_pks)
-            .map(|(addr, worker_pubkey)| StandbyWorkerEndpoint { addr, worker_pubkey })
+            .zip(standby_pins)
+            .map(|((addr, worker_pubkey), mldsa44_pin)| StandbyWorkerEndpoint { addr, worker_pubkey, mldsa44_pin })
             .collect::<Vec<_>>();
         if let Some(r) = packed_gpu_rows {
             if !matches!(r, 1 | 2 | 4 | 8) {
@@ -510,11 +577,6 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             if !standbys.is_empty() {
                 return Err(
                     "--packed-gpu has no standby failover: --standby-worker would be ignored, so it is refused".into(),
-                );
-            }
-            if dispute.as_ref().is_some_and(|d| d.evidence_out.is_some()) {
-                return Err(
-                    "--packed-gpu does not record rejected-query evidence, so --dispute-evidence-out is refused; --dispute-keypair alone binds every packed answer to a signed QAUTH and a verified WorkerStreamReceipt".into(),
                 );
             }
         }
@@ -538,6 +600,27 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     }
     if (dsketch.is_some() || dsketch_cache.is_some()) && packed_rows.is_none() {
         return Err("--dsketch and --dsketch-cache require --packed-gpu R".into());
+    }
+    if sketch_bank.is_some() {
+        if dsketch.is_some() || dsketch_cache.is_some() {
+            return Err("--sketch-bank replaces --dsketch / --dsketch-cache".into());
+        }
+        if packed_rows.is_none() {
+            return Err("--sketch-bank requires --packed-gpu R".into());
+        }
+        // A burned slot's dispute export carries the worker's stream receipt; receipts come with QAUTH.
+        if !dispute_kp_given {
+            return Err("--sketch-bank verifies through worker stream receipts: pass --dispute-keypair".into());
+        }
+    } else if sketch_bank_slots.is_some() {
+        return Err("--sketch-bank-slots requires --sketch-bank FILE".into());
+    }
+    let sketch_bank_slots = sketch_bank_slots.unwrap_or(DEFAULT_SKETCH_BANK_SLOTS);
+    if !(1..=SKETCH_BANK_MAX_SLOTS).contains(&sketch_bank_slots) {
+        return Err(format!("--sketch-bank-slots takes 1..={SKETCH_BANK_MAX_SLOTS}"));
+    }
+    if sketch_keyfile.is_some() && dsketch.is_none() && dsketch_cache.is_none() && sketch_bank.is_none() {
+        return Err("--sketch-keyfile authenticates --dsketch / --dsketch-cache / --sketch-bank".into());
     }
     if blind_tunnel.is_some() && packed_rows.is_none() {
         return Err("--blind-tunnel carries packed DPW1 inference; pass --packed-gpu R".into());
@@ -578,6 +661,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             None
         }
     };
+    if verifiable_token {
+        if mtp_tokens.is_some() {
+            return Err(
+                "--verifiable-token decodes one token per pass under the portable definition; --mtp speculative decoding uses platform math and is refused".into(),
+            );
+        }
+        if verify_fp32 {
+            return Err(
+                "--verifiable-token refuses --verify-fp32: that check reruns the ExactFp32 GDN platform-math reference, which is outside the bit-exact mode; compare the commitments of two --verifiable-token runs instead".into(),
+            );
+        }
+    }
     if let Some(t) = mtp_tokens {
         let rows = packed_rows.ok_or("--mtp runs on a --packed-gpu worker; pass --packed-gpu R")?;
         check_mtp_tokens(t)?;
@@ -596,10 +691,14 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         tab,
         mtp_tokens,
         verify_fp32,
+        verifiable_token: verifiable_token.then_some(VerifiableTokenMode::ChunkBuf),
         mldsa44_pin,
         barrier_multi,
         dsketch,
         dsketch_cache,
+        sketch_bank,
+        sketch_bank_slots,
+        sketch_keyfile,
         blind_tunnel,
     })
 }
@@ -612,8 +711,13 @@ fn check_mtp_tokens(t: usize) -> Result<(), String> {
     }
 }
 
-/// Greedy decoding on `backend`: sequential, or with `mtp = Some(T)` through the `blk.64` MTP
-/// speculative conveyor under exact greedy verification.
+/// One decode run: its result, the MTP conveyor statistics of a speculative run, and the
+/// per-token commitments of a `--verifiable-token` run (empty otherwise).
+type GenerationRun = (BonsaiGenerationResult, Option<MtpConveyorStats>, Vec<VerifiableTokenProof>);
+
+/// Greedy decoding on `backend`: sequential, with `mtp = Some(T)` through the `blk.64` MTP
+/// speculative conveyor under exact greedy verification, or with `verifiable = Some(mode)` in the
+/// bit-exact whole-token mode (which refuses MTP and `ExactFp32` GDN).
 fn run_generation<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
@@ -623,10 +727,25 @@ fn run_generation<B: BonsaiProjectionBackend>(
     exact_fp32_gdn: bool,
     local_lm: Option<(ScaleQuantMode, u8)>,
     mtp: Option<usize>,
-) -> Result<(BonsaiGenerationResult, Option<MtpConveyorStats>), InferenceError> {
+    verifiable: Option<VerifiableTokenMode>,
+) -> Result<GenerationRun, InferenceError> {
+    if let Some(mode) = verifiable {
+        if mtp.is_some() {
+            return Err(InferenceError::Gguf(
+                "verifiable whole-token mode does not run the MTP speculative conveyor".into(),
+            ));
+        }
+        if exact_fp32_gdn {
+            return Err(InferenceError::Gguf(
+                "verifiable whole-token mode forbids ExactFp32 GDN state".into(),
+            ));
+        }
+        let res = generate_greedy_verifiable(model, backend, prompt, max_new, run_cfg, local_lm, mode)?;
+        return Ok((res.generation, None, res.token_proofs));
+    }
     let Some(spec_tokens) = mtp else {
         return generate_greedy(model, backend, prompt, max_new, run_cfg, exact_fp32_gdn, local_lm)
-            .map(|res| (res, None));
+            .map(|res| (res, None, Vec::new()));
     };
     if model.mtp.is_none() {
         return Err(InferenceError::Gguf(
@@ -656,6 +775,7 @@ fn run_generation<B: BonsaiProjectionBackend>(
             steps: res.steps,
         },
         Some(res.conveyor_stats),
+        Vec::new(),
     ))
 }
 
@@ -816,10 +936,14 @@ fn drive_pending_disputes_on_chain(
             .copied()
             .find(|w| w.name == ev.weight_name)
             .ok_or_else(|| format!("no trunk weight named {}", ev.weight_name))?;
+        let expected = backend
+            .expected_receipt_for(ev)
+            .ok_or_else(|| "dispute recorder has no pinned in-process worker".to_string())?;
         let commits = backend.commitments_for(weight).map_err(|e| e.to_string())?;
         let challenger_side = ev.challenger(&commits)?;
         let out = challenger_side.drive_dispute58_with_executor(
             ev,
+            &expected,
             &mut rpc,
             court,
             &Dispute58Opening::Bond {
@@ -852,20 +976,38 @@ fn export_pending_worker_ed448_evidence(
     std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Write every packed-GPU slash bundle the client captured (receipt verified, then the sketch
+/// rejected the response) to `path`. Nothing is written when there is none.
+fn export_packed_gpu_slash_evidence(
+    path: &std::path::Path,
+    params: &dark_pouw::stream_reinspire::StreamParams,
+    evidence: &[crate::dpw_packed_gpu::DpwPackedGpuSlashEvidence],
+) -> Result<(), String> {
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    let bundles: Vec<_> = evidence.iter().map(|e| e.to_json(params)).collect();
+    let json = serde_json::to_vec_pretty(&bundles).map_err(|e| e.to_string())?;
+    crate::channel::write_private_atomic(path, &json).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Which client sketch cache a packed run verifies through.
+enum PackedSketchCache {
+    Dsketch(PathBuf),
+    Bank(PathBuf),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_packed_dsketch(
     gguf: &Path,
     run_cfg: &BonsaiRunConfig,
     dsketch: Option<&Path>,
     dsketch_cache: Option<&Path>,
+    sketch_bank: Option<(&Path, usize)>,
+    key: &SketchMacKey,
     weights: &[&crate::bonsai_engine::BonsaiPtq1Weight],
     packed_rows: usize,
-) -> Result<Option<PathBuf>, String> {
-    let (path, auto_build) = match (dsketch, dsketch_cache) {
-        (Some(path), None) => (path, false),
-        (None, Some(path)) => (path, true),
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => unreachable!("parser rejects simultaneous cache modes"),
-    };
+) -> Result<Option<PackedSketchCache>, String> {
     let spec = DsketchBuildSpec {
         params: run_cfg.stream_params(),
         crs: run_cfg.crs_seed,
@@ -876,10 +1018,31 @@ fn prepare_packed_dsketch(
             .map(|(i, w)| (w.name.clone(), i as u64 + 1))
             .collect(),
     };
+    if let Some((path, slots)) = sketch_bank {
+        if path.exists() {
+            validate_dsketch_bank_from_gguf(gguf, path, key, &spec).map_err(|e| e.to_string())?;
+        } else {
+            let report = build_dsketch_bank_from_gguf(gguf, path, key, &spec, slots, &SeedSource::OsEntropy)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "sketch-bank | built banks={} slots={slots} bytes={} out={}",
+                report.entries.len(),
+                report.file_bytes,
+                path.display()
+            );
+        }
+        return Ok(Some(PackedSketchCache::Bank(path.to_path_buf())));
+    }
+    let (path, auto_build) = match (dsketch, dsketch_cache) {
+        (Some(path), None) => (path, false),
+        (None, Some(path)) => (path, true),
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => unreachable!("parser rejects simultaneous cache modes"),
+    };
     if auto_build {
-        if let Err(err) = validate_dsketch_from_gguf(gguf, path, &spec) {
+        if let Err(err) = validate_dsketch_from_gguf(gguf, path, key, &spec) {
             println!("dsketch-cache | rebuilding {} after validation: {err}", path.display());
-            let report = build_dsketch_from_gguf(gguf, path, &spec, &SeedSource::OsEntropy)
+            let report = build_dsketch_from_gguf(gguf, path, key, &spec, &SeedSource::OsEntropy)
                 .map_err(|e| e.to_string())?;
             println!(
                 "dsketch-cache | built entries={} bytes={} max_tensor_bytes={} out={}",
@@ -890,9 +1053,9 @@ fn prepare_packed_dsketch(
             );
         }
     } else {
-        validate_dsketch_from_gguf(gguf, path, &spec).map_err(|e| e.to_string())?;
+        validate_dsketch_from_gguf(gguf, path, key, &spec).map_err(|e| e.to_string())?;
     }
-    Ok(Some(path.to_path_buf()))
+    Ok(Some(PackedSketchCache::Dsketch(path.to_path_buf())))
 }
 
 fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<(), String> {
@@ -920,6 +1083,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
 
     let mut failover_summary: Option<(u64, usize, u64, u64)> = None;
     let mut conveyor_stats: Option<MtpConveyorStats> = None;
+    let token_proofs: Vec<VerifiableTokenProof>;
     let mut packed_summary: Option<String> = None;
     let blind_tunnel = opts.blind_tunnel.clone();
     let conf = match opts.mode {
@@ -944,6 +1108,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                             client_sk,
                             current_slot: d.min_slot,
                             max_slot_skew: 64,
+                            expected_mldsa44_pk_hash,
                             retain_honest_evidence: false,
                         },
                         d.evidence_out.clone(),
@@ -954,14 +1119,24 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             if let Some(packed_rows) = packed_gpu_rows {
                 let t_setup = std::time::Instant::now();
                 let weights = model.worker_weights(opts.mtp_tokens.is_some(), opts.run_cfg.stream_lm_head);
-                let dsketch_path = prepare_packed_dsketch(
-                    &opts.gguf,
-                    &opts.run_cfg,
-                    opts.dsketch.as_deref(),
-                    opts.dsketch_cache.as_deref(),
-                    &weights,
-                    packed_rows,
-                )?;
+                let sketch_key = if opts.dsketch.is_some() || opts.dsketch_cache.is_some() || opts.sketch_bank.is_some() {
+                    Some(SketchMacKey::load_or_create(opts.sketch_keyfile.as_deref()).map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                let sketch_cache = match &sketch_key {
+                    Some(key) => prepare_packed_dsketch(
+                        &opts.gguf,
+                        &opts.run_cfg,
+                        opts.dsketch.as_deref(),
+                        opts.dsketch_cache.as_deref(),
+                        opts.sketch_bank.as_deref().map(|p| (p, opts.sketch_bank_slots)),
+                        key,
+                        &weights,
+                        packed_rows,
+                    )?,
+                    None => None,
+                };
                 let prestage_next_session =
                     opts.mtp_tokens.is_some() || prompt.len() + opts.max_new > packed_rows;
                 // The tab session is read first: a QAUTH must bind the fee the tab pays, or the
@@ -973,6 +1148,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 let tab_fee = opts.tab.as_ref().zip(tab_session.as_ref()).map(|(tab, session)| {
                     tab.fee_per_query.unwrap_or(session.open_args().unit_price)
                 });
+                let evidence_out = worker_auth_cfg.as_ref().and_then(|(_, ev)| ev.clone());
                 let qauth = match (worker_auth_cfg, tab_fee) {
                     (Some((w, _)), Some(fee)) if w.fee_per_query != 0 && w.fee_per_query != fee => {
                         return Err(format!(
@@ -1020,8 +1196,14 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     None => DpwPackedGpuClient::connect_pinned(&addr, worker_pubkey, packed_cfg),
                 }
                 .map_err(|e| e.to_string())?;
-                if let Some(path) = dsketch_path {
-                    backend.load_dsketch(&path).map_err(|e| e.to_string())?;
+                match (sketch_cache, &sketch_key) {
+                    (Some(PackedSketchCache::Dsketch(path)), Some(key)) => {
+                        backend.load_dsketch(&path, key).map_err(|e| e.to_string())?;
+                    }
+                    (Some(PackedSketchCache::Bank(path)), Some(key)) => {
+                        backend.load_sketch_bank(&path, key).map_err(|e| e.to_string())?;
+                    }
+                    _ => {}
                 }
                 let mut ticks_at_start = 0u32;
                 if let (Some(tab), Some(session), Some(fee)) = (&opts.tab, tab_session, tab_fee) {
@@ -1054,6 +1236,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     false,
                     local_lm,
                     opts.mtp_tokens,
+                    opts.verifiable_token,
                 );
                 // Ticks released before a failure are still owed: deliver the last barrier's
                 // deferred ticks, then settle the report either way.
@@ -1064,10 +1247,19 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     }
                     _ => Ok(()),
                 };
-                let (res, cs) = generated.map_err(|e| e.to_string())?;
+                // A rejected packed answer is exported before the run's error is reported.
+                if let Some(path) = evidence_out.as_deref() {
+                    export_packed_gpu_slash_evidence(
+                        path,
+                        &opts.run_cfg.stream_params(),
+                        backend.pending_slash_evidence(),
+                    )?;
+                }
+                let (res, cs, proofs) = generated.map_err(|e| e.to_string())?;
                 delivered?;
                 settled?;
                 conveyor_stats = cs;
+                token_proofs = proofs;
                 let st = DpwPackedGpuClient::stats(&backend);
                 packed_summary = Some(format!(
                     "packed-gpu | backend={:?} rows_per_query={packed_rows} weight_registration_ms={setup_ms:.0} sessions_staged={} packed_queries={} barriers={} rejected_queries={} dsketch_hits={} worker_scan_ms={:.0} worker_mask_wait_ms={:.0} worker_mask_pack_ms={:.0} tab_ticks_released={} tab_ticks_blocked={}",
@@ -1103,8 +1295,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     rec.register_model_weights(&trunk);
                 }
                 backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-                match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
-                    Ok(res) => res,
+                match run_generation(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm, None, opts.verifiable_token) {
+                    Ok((res, _, proofs)) => {
+                        token_proofs = proofs;
+                        res
+                    }
                     Err(err) => {
                         if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.worker_auth_recorder()) {
                             if !rec.pending_disputes().is_empty() {
@@ -1117,28 +1312,42 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             } else {
                 let deadline = Duration::from_millis(failover_deadline_ms);
                 let hedge_after = failover_hedge_ms.map(Duration::from_millis);
+                let primary_pin = expected_mldsa44_pk_hash
+                    .ok_or("standby failover needs the primary's ML-DSA-44 pin (--worker-operator or --mldsa44-pin)")?;
                 let mut workers = Vec::with_capacity(1 + standbys.len());
                 workers.push(
                     TcpDarkPouwStreamWorker::connect_pinned(
                         &addr,
                         opts.run_cfg.clone(),
                         worker_pubkey,
+                        primary_pin,
                         manifest_root,
                         Some(deadline),
                     )
                     .map_err(|e| e.to_string())?,
                 );
                 for sb in &standbys {
+                    let pin = match &sb.mldsa44_pin {
+                        MldsaPinSource::Given(pin) => *pin,
+                        MldsaPinSource::OnChain(operator) => onchain_mldsa44_pin(rpc_url, program_id, operator)?,
+                    };
                     workers.push(
                         TcpDarkPouwStreamWorker::connect_pinned(
                             &sb.addr,
                             opts.run_cfg.clone(),
                             sb.worker_pubkey,
+                            pin,
                             manifest_root,
                             Some(deadline),
                         )
                         .map_err(|e| e.to_string())?,
                     );
+                }
+                // Resume the channel above every sequence any of these workers already signed,
+                // so a restarted client never reuses one (the workers refuse that as equivocation).
+                let mut resume_from = 1u64;
+                for w in &workers {
+                    resume_from = resume_from.max(w.last_signed_seq().map_err(|e| e.to_string())?.saturating_add(1));
                 }
                 let (client_sk, channel, model_id, slot, fee, max_skew, evidence_out) =
                     match worker_auth_cfg {
@@ -1179,9 +1388,10 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 .map_err(|e| e.to_string())?;
                 backend.set_slot_clock(slot_clock.clone());
                 backend.set_row_bucket(RowBucket::PowerOfTwo);
+                backend.resume_seq(resume_from);
                 let trunk = model.worker_weights(false, opts.run_cfg.stream_lm_head);
                 backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-                let gen_res = generate_greedy(
+                let gen_res = run_generation(
                     &model,
                     &mut backend,
                     &prompt,
@@ -1189,6 +1399,8 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     &opts.run_cfg,
                     false,
                     local_lm,
+                    None,
+                    opts.verifiable_token,
                 );
                 let _ = backend.judge();
                 if let Some(path) = evidence_out.as_deref() {
@@ -1208,7 +1420,9 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     fst.user_visible_aborts,
                     fst.sketches_retired,
                 ));
-                gen_res.map_err(|e| e.to_string())?
+                let (res, _, proofs) = gen_res.map_err(|e| e.to_string())?;
+                token_proofs = proofs;
+                res
             }
         }
         BonsaiInferMode::InProcessDev => {
@@ -1223,6 +1437,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                             client_sk,
                             current_slot: d.min_slot,
                             max_slot_skew: 64,
+                            expected_mldsa44_pk_hash,
                             retain_honest_evidence: false,
                         },
                         d.evidence_out.clone(),
@@ -1243,8 +1458,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 rec.register_model_weights(&trunk);
             }
             backend.prepare_all_parallel(&trunk).map_err(|e| e.to_string())?;
-            match generate_greedy(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm) {
-                Ok(res) => res,
+            match run_generation(&model, &mut backend, &prompt, opts.max_new, &opts.run_cfg, false, local_lm, None, opts.verifiable_token) {
+                Ok((res, _, proofs)) => {
+                    token_proofs = proofs;
+                    res
+                }
                 Err(err) => {
                     if let (Some(path), Some(rec)) = (evidence_out.as_deref(), backend.dispute_recorder()) {
                         if !rec.pending_disputes().is_empty() {
@@ -1303,6 +1521,9 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
     if let Some(ref txt) = conf.text {
         println!("text={txt:?}");
     }
+    if let Some(mode) = opts.verifiable_token {
+        print_token_proofs(mode, &token_proofs);
+    }
     if opts.verify_fp32 {
         let mut fp32 = ClearFp32Backend::default();
         let ref_res = generate_greedy(&model, &mut fp32, &prompt, opts.max_new, &opts.run_cfg, true, None)
@@ -1320,6 +1541,19 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
     Ok(())
 }
 
+/// One `verifiable-token` line per emitted token: index, token id, activation digest, logit digest.
+fn print_token_proofs(mode: VerifiableTokenMode, proofs: &[VerifiableTokenProof]) {
+    println!("verifiable-token | mode={mode:?} tokens={}", proofs.len());
+    for (i, p) in proofs.iter().enumerate() {
+        println!(
+            "verifiable-token {i} | token={} activation_digest={} logit_digest={}",
+            p.token_id,
+            hex_encode(&p.activation_digest),
+            hex_encode(&p.logit_digest),
+        );
+    }
+}
+
 fn bonsai_reference(mut args: Flags) -> Result<(), String> {
     let mut gguf: Option<PathBuf> = None;
     let mut tokens_opt: Option<Vec<u32>> = None;
@@ -1335,6 +1569,11 @@ fn bonsai_reference(mut args: Flags) -> Result<(), String> {
                 check_mtp_tokens(t)?;
                 mtp_tokens = Some(t);
             }
+            "--verifiable-token" => {
+                return Err(
+                    "bonsai-reference runs the ExactFp32 GDN platform-math reference; --verifiable-token is a bonsai-infer mode".into(),
+                );
+            }
             other => return Err(format!("unknown flag for bonsai-reference: {other}")),
         }
     }
@@ -1343,8 +1582,8 @@ fn bonsai_reference(mut args: Flags) -> Result<(), String> {
     let prompt = tokens_opt.unwrap_or_else(|| default_bonsai_prompt(&model));
     let mut fp32 = ClearFp32Backend::default();
     let cfg = BonsaiRunConfig::default();
-    let (res, conveyor_stats) =
-        run_generation(&model, &mut fp32, &prompt, max_new, &cfg, true, None, mtp_tokens)
+    let (res, conveyor_stats, _) =
+        run_generation(&model, &mut fp32, &prompt, max_new, &cfg, true, None, mtp_tokens, None)
             .map_err(|e| e.to_string())?;
     println!(
         "bonsai-reference OK | model={} layers={} infer_ms={:.0}",
@@ -1384,6 +1623,36 @@ mod tests {
         ] {
             assert!(!handles(removed), "legacy subcommand {removed} must be purged");
         }
+    }
+
+    #[test]
+    fn bonsai_infer_verifiable_token_selects_portable_mode_and_refuses_platform_math_paths() {
+        let plain = parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev"])).unwrap();
+        assert_eq!(plain.verifiable_token, None);
+        let opts =
+            parse_bonsai_infer_args(flags(&["--gguf", "m.gguf", "--in-process-dev", "--verifiable-token"])).unwrap();
+        assert_eq!(opts.verifiable_token, Some(VerifiableTokenMode::ChunkBuf));
+
+        let err = parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--in-process-dev",
+            "--verifiable-token",
+            "--verify-fp32",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--verify-fp32"), "{err}");
+
+        let pk_hex = hex_encode(&Ed448SigningKey::from_seed([0x11u8; 57]).verifying_key().0);
+        let packed_mtp = ["--gguf", "m.gguf", "--worker", "127.0.0.1:9100", "--worker-pubkey", &pk_hex, "--packed-gpu", "4", "--mtp", "2"];
+        parse_bonsai_infer_args(flags(&packed_mtp)).expect("--mtp alone is admissible");
+        let mut with_vt = packed_mtp.to_vec();
+        with_vt.push("--verifiable-token");
+        let err = parse_bonsai_infer_args(flags(&with_vt)).unwrap_err();
+        assert!(err.contains("--mtp"), "{err}");
+
+        let err = bonsai_reference(flags(&["--gguf", "m.gguf", "--verifiable-token"])).unwrap_err();
+        assert!(err.contains("bonsai-infer mode"), "{err}");
     }
 
     #[test]
@@ -1483,6 +1752,12 @@ mod tests {
             "127.0.0.1:9102",
             "--standby-worker-pubkey",
             &sb2_hex,
+            "--mldsa44-pin",
+            &"11".repeat(32),
+            "--standby-mldsa44-pin",
+            &"22".repeat(32),
+            "--standby-worker-operator",
+            "Operator33",
             "--failover-deadline-ms",
             "15000",
             "--failover-hedge-ms",
@@ -1498,10 +1773,12 @@ mod tests {
                     StandbyWorkerEndpoint {
                         addr: "127.0.0.1:9101".into(),
                         worker_pubkey: sb1_pk,
+                        mldsa44_pin: MldsaPinSource::Given([0x22; 32]),
                     },
                     StandbyWorkerEndpoint {
                         addr: "127.0.0.1:9102".into(),
                         worker_pubkey: sb2_pk,
+                        mldsa44_pin: MldsaPinSource::OnChain("Operator33".into()),
                     },
                 ],
                 failover_deadline_ms: 15_000,
@@ -1510,6 +1787,23 @@ mod tests {
                 packed_gpu_rows: None,
             }
         );
+
+        // A standby without its own ML-DSA-44 pin is refused, even with the primary pinned.
+        assert!(parse_bonsai_infer_args(flags(&[
+            "--gguf",
+            "m.gguf",
+            "--worker",
+            "127.0.0.1:9100",
+            "--worker-pubkey",
+            &pk_hex,
+            "--mldsa44-pin",
+            &"11".repeat(32),
+            "--standby-worker",
+            "127.0.0.1:9101",
+            "--standby-worker-pubkey",
+            &sb1_hex,
+        ]))
+        .is_err());
 
         // Unpinned --standby-worker without matching --standby-worker-pubkey MUST fail closed!
         assert!(parse_bonsai_infer_args(flags(&[
@@ -1638,6 +1932,24 @@ mod tests {
             "--packed-gpu", "8", "--dsketch", "model.dsketch", "--dsketch-cache", "auto.dsketch",
         ])
         .is_err());
+
+        // `--sketch-bank`: packed mode only, never with another cache, and only with stream receipts.
+        let bank = packed(&[
+            "--packed-gpu", "8", "--sketch-bank", "bank.dsketch", "--sketch-bank-slots", "4",
+            "--dispute-keypair", "client.ed448", "--sketch-keyfile", "client.key",
+        ])
+        .expect("sketch-bank run");
+        assert_eq!(bank.sketch_bank, Some(PathBuf::from("bank.dsketch")));
+        assert_eq!(bank.sketch_bank_slots, 4);
+        assert_eq!(bank.sketch_keyfile, Some(PathBuf::from("client.key")));
+        let default_slots = packed(&["--packed-gpu", "8", "--sketch-bank", "b", "--dispute-keypair", "k"]).unwrap();
+        assert_eq!(default_slots.sketch_bank_slots, DEFAULT_SKETCH_BANK_SLOTS);
+        assert!(packed(&["--packed-gpu", "8", "--sketch-bank", "b"]).unwrap_err().contains("--dispute-keypair"));
+        assert!(packed(&["--sketch-bank", "b", "--dispute-keypair", "k"]).is_err());
+        assert!(packed(&["--packed-gpu", "8", "--sketch-bank", "b", "--dsketch", "m", "--dispute-keypair", "k"]).is_err());
+        assert!(packed(&["--packed-gpu", "8", "--sketch-bank", "b", "--sketch-bank-slots", "65", "--dispute-keypair", "k"]).is_err());
+        assert!(packed(&["--packed-gpu", "8", "--sketch-bank-slots", "4"]).is_err());
+        assert!(packed(&["--packed-gpu", "8", "--sketch-keyfile", "client.key"]).is_err());
 
         // Valid Dispute58 flags parse cleanly on remote worker mode.
         let with_d58 = parse_bonsai_infer_args(flags(&[

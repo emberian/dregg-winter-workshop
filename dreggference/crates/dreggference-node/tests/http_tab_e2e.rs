@@ -18,7 +18,7 @@ use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::channel::{PqTabPayer, PqTabSessionError, PqTabTerms, StreamAnswer};
 use dreggference_node::dsketch::{
     build_direct_dsketch_from_ptq1, direct_dsketch_entry_name, retire_entry, DsketchError,
-    DsketchReader,
+    DsketchReader, SketchMacKey,
 };
 use dreggference_node::http_node::{
     submit_tab_claim, HttpWorkerClient, WorkerHttpServer, WorkerServerConfig, STREAM_CRS,
@@ -353,6 +353,7 @@ fn http_stream_reinspire_everyday80_dregg_tab_ticks_claim_and_exact_recovery() {
                     min_slot,
                     m_rows: 1,
                     session_id: Some(sid),
+                    qauth: None,
                     query,
                 },
             )
@@ -452,8 +453,10 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
 
     // Build & persist a DRGSKT04 zero-weight direct entry (Everyday80 production n=2048).
     let sketch_path = dir.path().join("model.dsketch");
+    let sketch_key = SketchMacKey::from_secret(&[0x51; 32]);
     let report = build_direct_dsketch_from_ptq1(
         &sketch_path,
+        &sketch_key,
         &SecurityTier::Everyday80.stream_profile().params(),
         &STREAM_CRS,
         1,
@@ -463,7 +466,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     println!("DRGSKT04 Everyday80 zero-weight direct cache: {} B", report.file_bytes);
 
     // Client loads ONLY model.dsketch (0 B raw weights on Tier M / Tier P client).
-    let loaded = DsketchReader::open(&sketch_path)
+    let loaded = DsketchReader::open(&sketch_path, &sketch_key)
         .unwrap()
         .load_direct(&direct_dsketch_entry_name(0))
         .unwrap();
@@ -544,6 +547,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                     min_slot,
                     m_rows: 1,
                     session_id: Some(sid),
+                    qauth: None,
                     query,
                 },
             )
@@ -627,7 +631,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
 
     let cheat_client = HttpWorkerClient::new(cheat_srv.base_url());
     // A fresh load: the sketch used above is private to that run.
-    let tier_p_bundle = DsketchReader::open(&sketch_path)
+    let tier_p_bundle = DsketchReader::open(&sketch_path, &sketch_key)
         .unwrap()
         .load_direct(&direct_dsketch_entry_name(0))
         .unwrap();
@@ -662,6 +666,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                 min_slot,
                 m_rows: 1,
                 session_id: Some("tier-p-1".into()),
+                qauth: None,
                 query: q_p,
             },
         )
@@ -691,9 +696,9 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         .verify_and_decrypt(pending_p, &tier_p_bundle.layer, &cheat_resp, &cheat_mask, &tier_p_bundle.sketch)
         .is_err());
     assert_eq!(sc_p.sk_reads(), 0);
-    retire_entry(&sketch_path, &direct_dsketch_entry_name(0)).unwrap();
+    retire_entry(&sketch_path, &sketch_key, &direct_dsketch_entry_name(0)).unwrap();
     assert!(matches!(
-        DsketchReader::open(&sketch_path)
+        DsketchReader::open(&sketch_path, &sketch_key)
             .unwrap()
             .load_direct(&direct_dsketch_entry_name(0)),
         Err(DsketchError::Retired(_))

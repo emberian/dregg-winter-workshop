@@ -74,7 +74,7 @@ pub const SEED_SPINE_CHALLENGE: &[u8] = b"spine_challenge";
 pub const SEED_SPINE_PAYOUT_NF: &[u8] = b"spine_payout_nf";
 
 pub const SPINE_VAULT_DISC: [u8; 8] = *b"DRGSPV02";
-pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT03";
+pub const SPINE_TIP_DISC: [u8; 8] = *b"DRGSPT04";
 pub const SPINE_CHALLENGE_DISC: [u8; 8] = *b"DRGSPC01";
 pub const SPINE_PAYOUT_DISC: [u8; 8] = *b"DRGSPN01";
 
@@ -93,6 +93,13 @@ pub const SPINE_FINDER_BPS: u64 = 1_000;
 /// Fewest slots a vault's challenge (and answer) window may be
 /// (`crate::protocol::MIN_DISPUTE_WINDOW_SLOTS`).
 pub const MIN_SPINE_WINDOW_SLOTS: u64 = crate::protocol::MIN_DISPUTE_WINDOW_SLOTS;
+/// Windows past `asserted_slot` that answers may push a tip's `challenge_deadline_slot`: a
+/// challenge opens by `asserted_slot + 4 * window` and is answered or slashable by
+/// `asserted_slot + 5 * window`, whatever sequence of challenges and answers came first.
+pub const SPINE_MAX_DEADLINE_WINDOWS: u64 = 4;
+/// Distinct fault codes one tip can be challenged on: `1 + 64 + 63 + 64`, one bit each in
+/// [`SpineTipAssertion::answered_faults`].
+pub const SPINE_FAULT_CODES: usize = 192;
 
 /// Depth of the admitted lane verifying-key tree ([`SpineVaultRules::admitted_lane_vk_root`]):
 /// up to `256` admitted lane circuits.
@@ -171,8 +178,9 @@ pub mod accounts {
     pub const SLASH_ASSERTER: usize = 3;
     pub const SLASH_CHALLENGER: usize = 4;
     /// `CLOSE_SPINE_CHALLENGE` (anyone, once the tip is cancelled):
-    /// `[tip (w), challenge (w), asserter (w), challenger (w)]`.
-    pub const CLOSE_CHALLENGE_LEN: usize = 4;
+    /// `[vault (w), tip (w), challenge (w), asserter (w), challenger (w)]`. The bond goes to the
+    /// vault, the account's rent to the challenger.
+    pub const CLOSE_CHALLENGE_LEN: usize = 5;
     /// `FINALIZE_SPINE_TIP` (anyone, after the window): `[vault (w), tip (w), asserter (w)]`.
     pub const FINALIZE_LEN: usize = 3;
     /// `CLAIM_ZK_SPINE_OUTBOX`: `[fee_payer (signer, w), zk_stage (w), vault (w),
@@ -807,11 +815,12 @@ pub fn encode_assert_tip(fields: &SpineTipFields) -> [u8; 1 + SpineTipFields::LE
 /// Tip lifecycle.
 pub mod tip_status {
     pub const PENDING: u8 = 0;
-    /// Slashed: never finalizes; remaining challenges close with a refund.
+    /// Slashed: never finalizes; a remaining challenge closes with its rent refunded and its
+    /// bond forfeited to the vault, so a mass challenge on the last slot is not a free bet.
     pub const CANCELLED: u8 = 1;
 }
 
-/// The `DRGSPT02` pending tip `[SEED_SPINE_TIP, vault, seq_le8]`.
+/// The `DRGSPT04` pending tip `[SEED_SPINE_TIP, vault, seq_le8]`.
 ///
 /// Challenges of distinct faults are distinct accounts and each is counted in `open_challenges`;
 /// answering, slashing or closing one settles that one alone, and the tip finalizes only once
@@ -819,6 +828,11 @@ pub mod tip_status {
 /// the answer ([`Self::extend_after_answer`]), so what an answer reveals (a staged lane, a gap
 /// witness, a consumed proof) can itself be challenged before the tip finalizes. Each extension
 /// costs the challenger whose fault was answered its bond, paid to the asserter.
+///
+/// An answered fault stays answered: its bit in `answered_faults` refuses a second challenge of
+/// it, so each fault costs the asserter at most one answer (all of which it can stage before it
+/// asserts) and no pair of accounts can pin a tip by re-opening a filler. Extensions stop at
+/// `asserted_slot + SPINE_MAX_DEADLINE_WINDOWS * window`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpineTipAssertion {
     pub vault: [u8; 32],
@@ -833,12 +847,15 @@ pub struct SpineTipAssertion {
     /// Lamports of asserter bond the account holds above its rent.
     pub bond_lamports: u64,
     pub open_challenges: u32,
+    /// Bit [`FaultKind::bit`] is set once that fault was answered.
+    pub answered_faults: [u8; SPINE_FAULT_CODES / 8],
     pub status: u8,
     pub bump: u8,
 }
 
 impl SpineTipAssertion {
-    pub const LEN: usize = 8 + 32 + 8 + 32 + 8 + SpineTipFields::LEN + 8 + 8 + 8 + 4 + 1 + 1;
+    pub const LEN: usize =
+        8 + 32 + 8 + 32 + 8 + SpineTipFields::LEN + 8 + 8 + 8 + 4 + SPINE_FAULT_CODES / 8 + 1 + 1;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         let d = dst.get_mut(..Self::LEN)?;
@@ -853,8 +870,9 @@ impl SpineTipAssertion {
         d[f + 8..f + 16].copy_from_slice(&self.challenge_deadline_slot.to_le_bytes());
         d[f + 16..f + 24].copy_from_slice(&self.bond_lamports.to_le_bytes());
         d[f + 24..f + 28].copy_from_slice(&self.open_challenges.to_le_bytes());
-        d[f + 28] = self.status;
-        d[f + 29] = self.bump;
+        d[f + 28..f + 52].copy_from_slice(&self.answered_faults);
+        d[f + 52] = self.status;
+        d[f + 53] = self.bump;
         Some(())
     }
 
@@ -873,8 +891,9 @@ impl SpineTipAssertion {
             challenge_deadline_slot: rd64(src, f + 8),
             bond_lamports: rd64(src, f + 16),
             open_challenges: rd32u(src, f + 24),
-            status: src[f + 28],
-            bump: src[f + 29],
+            answered_faults: src[f + 28..f + 52].try_into().ok()?,
+            status: src[f + 52],
+            bump: src[f + 53],
         };
         (t.status <= tip_status::CANCELLED && t.fields.height == t.height).then_some(t)
     }
@@ -884,10 +903,49 @@ impl SpineTipAssertion {
         asserted_slot.checked_add(rules.challenge_window_slots)
     }
 
-    /// An answer landed at `now`: a challenge may be opened for a full window after it.
+    /// The latest `challenge_deadline_slot` answers may reach:
+    /// `asserted_slot + SPINE_MAX_DEADLINE_WINDOWS * window`.
+    pub fn deadline_cap(&self, rules: &SpineVaultRules) -> Result<u64, SpineError> {
+        rules
+            .challenge_window_slots
+            .checked_mul(SPINE_MAX_DEADLINE_WINDOWS)
+            .and_then(|w| self.asserted_slot.checked_add(w))
+            .ok_or(SpineError::Overflow)
+    }
+
+    /// An answer landed at `now`: a challenge may be opened for a full window after it, up to
+    /// [`Self::deadline_cap`].
     pub fn extend_after_answer(&mut self, rules: &SpineVaultRules, now: u64) -> Result<(), SpineError> {
         let reopen_until = now.checked_add(rules.challenge_window_slots).ok_or(SpineError::Overflow)?;
-        self.challenge_deadline_slot = self.challenge_deadline_slot.max(reopen_until);
+        let cap = self.deadline_cap(rules)?;
+        self.challenge_deadline_slot = self.challenge_deadline_slot.max(reopen_until.min(cap));
+        Ok(())
+    }
+
+    /// Whether `fault` was already answered on this tip.
+    pub fn fault_answered(&self, fault: FaultKind) -> bool {
+        let b = fault.bit();
+        self.answered_faults[b / 8] & (1 << (b % 8)) != 0
+    }
+
+    /// Record that `fault` was answered.
+    pub fn mark_answered(&mut self, fault: FaultKind) {
+        let b = fault.bit();
+        self.answered_faults[b / 8] |= 1 << (b % 8);
+    }
+
+    /// Whether a challenge of `fault` may be opened at `now`: the tip pending, inside its
+    /// challenge deadline, and the fault not answered before.
+    pub fn challengeable(&self, fault: FaultKind, now: u64) -> Result<(), SpineError> {
+        if self.status != tip_status::PENDING {
+            return Err(SpineError::InvalidTip);
+        }
+        if now > self.challenge_deadline_slot {
+            return Err(SpineError::Window);
+        }
+        if self.fault_answered(fault) {
+            return Err(SpineError::InvalidFault);
+        }
         Ok(())
     }
 
@@ -936,6 +994,16 @@ impl FaultKind {
     pub const NFT_GAP: u8 = 2;
     pub const OBJECT_LANE: u8 = 3;
     pub const OUTBOX_APPEND: u8 = 4;
+
+    /// The fault's bit in [`SpineTipAssertion::answered_faults`] (`0..SPINE_FAULT_CODES`).
+    pub fn bit(&self) -> usize {
+        match *self {
+            Self::ReceiptHeaderFold => 0,
+            Self::NullifierGapInsertion { step_idx } => 1 + step_idx as usize,
+            Self::ObjectLaneProof { lane_idx } => 1 + SPINE_LANES + lane_idx as usize,
+            Self::OutboxAppend { step_idx } => SPINE_LANES + SPINE_SEAL_LANE + 1 + step_idx as usize,
+        }
+    }
 
     /// `(kind, index)`, the challenge account's last seed.
     pub fn code(&self) -> [u8; 2] {
@@ -1097,12 +1165,16 @@ impl SpineLane {
         (self.payout_lamports == 0) == is_zero(&self.payout_commitment)
     }
 
-    /// The object-lane rule: a lane without a key (a filler) pays nothing and leaves the agent
-    /// state alone; a lane with a key has a payout exactly when it has a commitment.
+    /// The object-lane rule: a lane without a key (a filler) pays nothing, inserts no nullifier
+    /// and leaves the agent state alone; a lane with a key has a payout exactly when it has a
+    /// commitment. A filler's nullifier would be inserted with no proof behind it, so a tip could
+    /// squat nullifiers that real payouts later need.
     pub fn filler_ok(&self) -> bool {
         self.payout_shape_ok()
             && (!is_zero(&self.vk_digest)
-                || (self.payout_lamports == 0 && ct_eq(&self.prev_agent_state, &self.post_agent_state)))
+                || (self.payout_lamports == 0
+                    && is_zero(&self.nullifier)
+                    && ct_eq(&self.prev_agent_state, &self.post_agent_state)))
     }
 
     /// The seal rule: no key, no payout, no agent step, and it ends all three chains where the
@@ -2090,7 +2162,8 @@ impl SpineBlock {
     /// Build the block after `finalized` (the vault at `vault`) from up to [`SPINE_SEAL_LANE`]
     /// object lanes (the rest are fillers) and the seal nullifier, inserting the nullifiers into
     /// `nft` and appending the payouts to `outbox` (both must mirror the finalized state). `None`
-    /// if there are too many objects, a nullifier repeats, a filler pays or the outbox is full.
+    /// if there are too many objects, a nullifier repeats, a filler pays or carries a nullifier, or
+    /// the outbox is full.
     pub fn build(
         vault: &[u8; 32],
         finalized: &ZkSpineVault,
@@ -2120,7 +2193,7 @@ impl SpineBlock {
                 objects.get(i).copied().unwrap_or_default()
             };
             let keyed = !is_zero(&o.vk_digest);
-            if !keyed && o.payout.is_some() {
+            if !keyed && (o.payout.is_some() || (i != SPINE_SEAL_LANE && !is_zero(&o.nullifier))) {
                 return None;
             }
             let mut lane = SpineLane {
@@ -2273,15 +2346,11 @@ mod tests {
         (0..5u8)
             .map(|i| SpineObject {
                 vk_digest: if i == 2 { [0; 32] } else { [0xA0 + i; 32] },
-                nullifier: [0x30 + i * 7; 32],
+                nullifier: if i == 2 { [0; 32] } else { [0x30 + i * 7; 32] },
                 post_agent_state: if i == 2 { [0; 32] } else { [0x70 + i; 32] },
                 payout: if i == 2 { None } else { pay(i, 1_000 * (i as u64 + 1)) },
             })
             .collect()
-    }
-
-    fn filler_with_nf(nf: u8) -> SpineObject {
-        SpineObject { nullifier: [nf; 32], ..SpineObject::default() }
     }
 
     fn pool() -> SparseQuadPoolTree {
@@ -2322,6 +2391,7 @@ mod tests {
             challenge_deadline_slot: 99,
             bond_lamports: 1_000,
             open_challenges: 2,
+            answered_faults: [0x5A; SPINE_FAULT_CODES / 8],
             status: tip_status::PENDING,
             bump: 251,
         };
@@ -2624,7 +2694,7 @@ mod tests {
             v.admit_tip(&SpineTipFields { agent_state_root: b.fields.prev_agent_state_root, ..b.fields }, total),
             Err(SpineError::InvalidTip)
         );
-        let fillers = SpineBlock::build(&VAULT, &v, &[filler_with_nf(0x55)], &[0x56; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
+        let fillers = SpineBlock::build(&VAULT, &v, &[SpineObject::default()], &[0x56; 32], &mut SpineNftTree::new(), &mut pool()).unwrap();
         assert_eq!(verify_header_fold(&fillers.fields, &fillers.header_fold_evidence()), Ok(()));
         assert_eq!(v.admit_tip(&fillers.fields, 0), Err(SpineError::InvalidTip));
         let cap = outbox_capacity(outbox_rail::POOL_QUAD).unwrap();
@@ -2640,6 +2710,7 @@ mod tests {
             challenge_deadline_slot: SpineTipAssertion::first_deadline(&rules(), 100).unwrap(),
             bond_lamports: 1,
             open_challenges: 0,
+            answered_faults: [0; SPINE_FAULT_CODES / 8],
             status: tip_status::PENDING,
             bump: 0,
         };
@@ -2672,7 +2743,7 @@ mod tests {
         let mut v1 = v0;
         let tip = SpineTipAssertion {
             vault: VAULT, seq: 1, asserter: [2; 32], height: 1, fields: b1.fields, asserted_slot: 0,
-            challenge_deadline_slot: 0, bond_lamports: 0, open_challenges: 0, status: tip_status::PENDING, bump: 0,
+            challenge_deadline_slot: 0, bond_lamports: 0, open_challenges: 0, answered_faults: [0; SPINE_FAULT_CODES / 8], status: tip_status::PENDING, bump: 0,
         };
         v1.pending_tip_seq = 1;
         v1.finalize(&tip).unwrap();
@@ -2713,6 +2784,7 @@ mod tests {
             challenge_deadline_slot: SpineTipAssertion::first_deadline(&r, 100).unwrap(),
             bond_lamports: 1,
             open_challenges: 1,
+            answered_faults: [0; SPINE_FAULT_CODES / 8],
             status: tip_status::PENDING,
             bump: 0,
         };
@@ -2726,6 +2798,146 @@ mod tests {
         tip.extend_after_answer(&r, 101).unwrap();
         assert_eq!(tip.challenge_deadline_slot, answered_at + w);
         assert_eq!(tip.extend_after_answer(&r, u64::MAX), Err(SpineError::Overflow));
+    }
+
+    fn pending_tip(r: &SpineVaultRules, fields: SpineTipFields, asserted_slot: u64) -> SpineTipAssertion {
+        SpineTipAssertion {
+            vault: [1; 32],
+            seq: 1,
+            asserter: [2; 32],
+            height: fields.height,
+            fields,
+            asserted_slot,
+            challenge_deadline_slot: SpineTipAssertion::first_deadline(r, asserted_slot).unwrap(),
+            bond_lamports: 1,
+            open_challenges: 0,
+            answered_faults: [0; SPINE_FAULT_CODES / 8],
+            status: tip_status::PENDING,
+            bump: 0,
+        }
+    }
+
+    #[test]
+    fn fault_bits_are_distinct_and_cover_exactly_the_192_codes() {
+        let mut seen = [false; SPINE_FAULT_CODES];
+        for kind in 0u8..=255 {
+            for idx in 0u8..=255 {
+                if let Some(f) = FaultKind::from_code([kind, idx]) {
+                    assert!(!seen[f.bit()], "{f:?} shares a bit");
+                    seen[f.bit()] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&b| b), "every bit names a fault");
+    }
+
+    /// GLM V-2 (a): an answered `(OBJECT_LANE, i)` can never be challenged again, so a pair of
+    /// accounts cannot pin a tip (or drain fresh proof stages) by re-opening it.
+    #[test]
+    fn an_answered_fault_cannot_be_challenged_again() {
+        let r = rules();
+        let (b, _) = block();
+        let mut tip = pending_tip(&r, b.fields, 100);
+        let lane = FaultKind::ObjectLaneProof { lane_idx: 2 };
+        assert_eq!(tip.challengeable(lane, 101), Ok(()));
+        // Answered (the program marks the bit in `defended`).
+        tip.mark_answered(lane);
+        tip.extend_after_answer(&r, 101).unwrap();
+        assert!(tip.fault_answered(lane));
+        assert_eq!(tip.challengeable(lane, 102), Err(SpineError::InvalidFault));
+        assert_eq!(tip.challengeable(lane, tip.challenge_deadline_slot), Err(SpineError::InvalidFault));
+        // Other faults, including the neighbouring lane and other kinds at the same index, stay open.
+        for other in [
+            FaultKind::ObjectLaneProof { lane_idx: 1 },
+            FaultKind::ObjectLaneProof { lane_idx: 3 },
+            FaultKind::NullifierGapInsertion { step_idx: 2 },
+            FaultKind::OutboxAppend { step_idx: 2 },
+            FaultKind::ReceiptHeaderFold,
+        ] {
+            assert_eq!(tip.challengeable(other, 102), Ok(()), "{other:?}");
+        }
+        // The bitmap survives the account codec.
+        let mut buf = [0u8; SpineTipAssertion::LEN];
+        tip.pack(&mut buf).unwrap();
+        assert!(SpineTipAssertion::unpack(&buf).unwrap().fault_answered(lane));
+    }
+
+    /// GLM V-2 (b): whatever sequence of challenges and answers, the challenge deadline never
+    /// passes `asserted_slot + 4 * window`, so a challenge is answered or slashable by
+    /// `asserted_slot + 5 * window`.
+    #[test]
+    fn alternating_answers_never_push_the_deadline_past_four_windows() {
+        let r = rules();
+        let w = r.challenge_window_slots;
+        let (b, _) = block();
+        let asserted = 1_000;
+        let mut tip = pending_tip(&r, b.fields, asserted);
+        let cap = asserted + SPINE_MAX_DEADLINE_WINDOWS * w;
+        assert_eq!(tip.deadline_cap(&r), Ok(cap));
+        // Every fault code, each challenged on the last open slot and answered on its last slot.
+        let mut faults = [FaultKind::ReceiptHeaderFold; SPINE_FAULT_CODES];
+        let mut n = 0;
+        for kind in 1u8..=4 {
+            for idx in 0u8..64 {
+                if let Some(f) = FaultKind::from_code([kind, idx]) {
+                    faults[n] = f;
+                    n += 1;
+                }
+            }
+        }
+        assert_eq!(n, SPINE_FAULT_CODES);
+        let mut now = asserted;
+        let mut opened = 0;
+        for f in faults {
+            let open_at = tip.challenge_deadline_slot;
+            if tip.challengeable(f, open_at).is_err() {
+                continue;
+            }
+            opened += 1;
+            now = now.max(open_at);
+            let answer_at = open_at + w;
+            tip.mark_answered(f);
+            tip.extend_after_answer(&r, answer_at).unwrap();
+            assert!(tip.challenge_deadline_slot <= cap, "deadline {} past cap {cap}", tip.challenge_deadline_slot);
+            assert!(answer_at <= cap + w);
+            assert_eq!(tip.challengeable(f, now), Err(SpineError::InvalidFault));
+        }
+        assert_eq!(opened, SPINE_FAULT_CODES, "every distinct fault could still be raised once");
+        assert_eq!(tip.challenge_deadline_slot, cap);
+        assert_eq!(tip.challengeable(FaultKind::ReceiptHeaderFold, cap + 1), Err(SpineError::Window));
+        assert_eq!(tip.finalizable(cap + 1), Ok(()));
+    }
+
+    /// GLM V-2 / 3.5 item 2 (c): a filler lane carrying a nullifier fails the object-lane rule,
+    /// so it is a fault (1 and 3) instead of a nullifier squatted with no proof behind it.
+    #[test]
+    fn a_filler_with_a_nullifier_is_a_fault() {
+        let (b, v) = block();
+        let fill = b.object_answer(2, &admitted());
+        assert!(is_zero(&fill.opening.lane.vk_digest) && is_zero(&fill.opening.lane.nullifier));
+        assert!(fill.opening.lane.filler_ok());
+        assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 2, &fill).is_ok());
+        let mut squat = fill;
+        squat.opening.lane.nullifier = [0x42; 32];
+        assert!(!squat.opening.lane.filler_ok());
+        assert!(object_lane_obligation(&VAULT, &v.rules, &b.fields, 2, &squat).is_err());
+        // A keyed lane may carry one (its proof binds it).
+        let keyed = b.object_answer(0, &admitted()).opening.lane;
+        assert!(!is_zero(&keyed.nullifier) && keyed.filler_ok());
+        // The builder refuses to make such a block, and fault 1 catches a hand-made one.
+        let squatting = [SpineObject { nullifier: [0x42; 32], ..SpineObject::default() }];
+        assert!(SpineBlock::build(&VAULT, &v, &squatting, &[0x99; 32], &mut SpineNftTree::new(), &mut pool()).is_none());
+        let mut lanes = b.lanes;
+        lanes[2].nullifier = [0x42; 32];
+        let leaves: [[u8; 32]; SPINE_LANES] = core::array::from_fn(|i| lanes[i].leaf(i as u8));
+        let (rc, lvk) = lane_commitments(&b.fields.prev_tip_root, &leaves);
+        let mut f = SpineTipFields { receipts_commitment: rc, lane_vk_commitment: lvk, ..b.fields };
+        f.tip_root = spine_tip_root(&f);
+        let mut ev = Vec::new();
+        for l in &lanes {
+            ev.extend_from_slice(&l.to_bytes());
+        }
+        assert!(verify_header_fold(&f, &ev).is_err());
     }
 
     #[test]

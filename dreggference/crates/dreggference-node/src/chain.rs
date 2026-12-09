@@ -60,6 +60,8 @@ pub enum ChainError {
     ConfirmTimeout(u64, String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("transaction signing failed: {0}")]
+    Signing(String),
 }
 
 #[derive(Clone, Debug)]
@@ -125,11 +127,13 @@ pub trait ChainClient {
         });
         Ok(all)
     }
+    /// Pay with `payer` and sign with every key in `signers` (a remote [`Signer`] may refuse,
+    /// which fails the call with [`ChainError::Signing`]).
     fn send_and_confirm(
         &mut self,
         ixs: &[Instruction],
-        payer: &Keypair,
-        signers: &[&Keypair],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
     ) -> Result<TxReceipt, ChainError>;
     fn request_airdrop(&mut self, address: &Address, lamports: u64) -> Result<String, ChainError>;
 
@@ -240,6 +244,33 @@ pub struct RpcChainClient {
     agent: ureq::Agent,
     confirm_timeout: Duration,
     verified_non_mainnet: bool,
+    /// `SetComputeUnitPrice` (micro-lamports per CU) prepended to every transaction, if set.
+    compute_unit_price: Option<u64>,
+}
+
+enum SigState {
+    Confirmed(u64),
+    Processed,
+    Unknown,
+}
+
+/// Environment variable read by [`RpcChainClient::new`] for a default priority fee.
+pub const PRIORITY_FEE_ENV: &str = "DREGG_PRIORITY_FEE_MICROLAMPORTS";
+
+/// `ixs` with a `SetComputeUnitPrice(micro_lamports)` in front, unless the caller already set a
+/// price (a second one would make the transaction fail as a duplicate).
+pub fn with_priority_fee(ixs: &[Instruction], micro_lamports: Option<u64>) -> Vec<Instruction> {
+    let budget = solana_compute_budget_interface::id();
+    let has_price = ixs.iter().any(|ix| ix.program_id == budget && ix.data.first() == Some(&3));
+    match micro_lamports {
+        Some(p) if p > 0 && !has_price => {
+            let mut out = Vec::with_capacity(ixs.len() + 1);
+            out.push(dreggference_sdk::ix_compute_unit_price(p));
+            out.extend_from_slice(ixs);
+            out
+        }
+        _ => ixs.to_vec(),
+    }
 }
 
 impl RpcChainClient {
@@ -258,7 +289,21 @@ impl RpcChainClient {
             agent,
             confirm_timeout: Duration::from_secs(75),
             verified_non_mainnet: false,
+            compute_unit_price: std::env::var(PRIORITY_FEE_ENV).ok().and_then(|v| v.trim().parse().ok()),
         })
+    }
+
+    /// Prepend `SetComputeUnitPrice(micro_lamports)` to every transaction (`None` or 0: no fee).
+    pub fn set_compute_unit_price(&mut self, micro_lamports: Option<u64>) {
+        self.compute_unit_price = micro_lamports;
+    }
+
+    /// Whether a transaction signed over `bh` can still land.
+    fn blockhash_valid(&self, bh: &Hash) -> Result<bool, ChainError> {
+        let res = self.rpc_call("isBlockhashValid", json!([bh.to_string(), {"commitment": "processed"}]))?;
+        res.pointer("/value")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ChainError::Rpc(format!("isBlockhashValid: {res}")))
     }
 
     pub fn rpc_url(&self) -> &str {
@@ -379,6 +424,21 @@ impl RpcChainClient {
             self.confirm_timeout.as_secs(),
             sig.to_string(),
         ))
+    }
+
+    /// One status read of `sig`; an error if it executed and failed.
+    fn signature_state(&self, sig: &str) -> Result<SigState, ChainError> {
+        let res = self.rpc_call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
+        let Some(status) = res.pointer("/value/0").filter(|s| !s.is_null()) else { return Ok(SigState::Unknown) };
+        if let Some(err) = status.get("err").filter(|e| !e.is_null()) {
+            return Err(ChainError::TransactionFailed { message: format!("{err}"), logs: String::new() });
+        }
+        let conf = status.get("confirmationStatus").and_then(Value::as_str).unwrap_or("");
+        Ok(if conf == "confirmed" || conf == "finalized" {
+            SigState::Confirmed(status.get("slot").and_then(Value::as_u64).unwrap_or(0))
+        } else {
+            SigState::Processed
+        })
     }
 
     fn fetch_tx_meta(&self, sig: &str) -> Result<(u64, u64, Vec<String>), ChainError> {
@@ -697,17 +757,19 @@ impl ChainClient for RpcChainClient {
     fn send_and_confirm(
         &mut self,
         ixs: &[Instruction],
-        payer: &Keypair,
-        signers: &[&Keypair],
+        payer: &dyn Signer,
+        signers: &[&dyn Signer],
     ) -> Result<TxReceipt, ChainError> {
         if !self.verified_non_mainnet {
             self.verify_not_mainnet()?;
         }
+        let ixs = with_priority_fee(ixs, self.compute_unit_price);
         let mut last_err = None;
         for attempt in 0..3 {
             let bh = self.get_latest_blockhash()?;
-            let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
-            let tx = Transaction::new(signers, msg, bh);
+            let msg = Message::new_with_blockhash(&ixs, Some(&payer.pubkey()), &bh);
+            let mut tx = Transaction::new_unsigned(msg);
+            tx.try_sign(signers, bh).map_err(|e| ChainError::Signing(e.to_string()))?;
             let wire = bincode::serialize(&tx)
                 .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
             let b64 = BASE64.encode(wire);
@@ -738,8 +800,28 @@ impl ChainClient for RpcChainClient {
                 .as_str()
                 .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
                 .to_string();
-            match self.wait_confirmation(&sig) {
-                Ok(slot) => {
+            // A timed-out signature may still land while its blockhash is valid. Re-signing then
+            // could execute the instructions twice, so keep waiting on the same signature until
+            // the blockhash expires, take one last look at its status, and only then re-sign.
+            let slot = loop {
+                match self.wait_confirmation(&sig) {
+                    Ok(slot) => break Some(slot),
+                    Err(ChainError::ConfirmTimeout(_, _)) => {
+                        if self.blockhash_valid(&bh)? {
+                            continue;
+                        }
+                        match self.signature_state(&sig)? {
+                            SigState::Confirmed(slot) => break Some(slot),
+                            // In a block already: it can still confirm, so it is not re-signed.
+                            SigState::Processed => continue,
+                            SigState::Unknown => break None,
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            match slot {
+                Some(slot) => {
                     let (cu, fee, logs) =
                         self.fetch_tx_meta(&sig).unwrap_or((0, 5_000, Vec::new()));
                     return Ok(TxReceipt {
@@ -750,14 +832,10 @@ impl ChainClient for RpcChainClient {
                         logs,
                     });
                 }
-                Err(ChainError::ConfirmTimeout(_, _)) if attempt < 2 => {
-                    last_err = Some(ChainError::ConfirmTimeout(
-                        self.confirm_timeout.as_secs(),
-                        sig,
-                    ));
+                None => {
+                    last_err = Some(ChainError::ConfirmTimeout(self.confirm_timeout.as_secs(), sig));
                     continue;
                 }
-                Err(e) => return Err(e),
             }
         }
         Err(last_err.unwrap_or_else(|| ChainError::Rpc("send_and_confirm exhausted".into())))
@@ -788,13 +866,47 @@ impl ChainClient for RpcChainClient {
 
 /// Derive the canonical Associated Token Account address for `(owner, mint, token_program)`.
 pub fn derive_ata(owner: &Address, mint: &Address, token_program: &Address) -> Address {
-    let ata_prog = Address::new_from_array(spl_associated_token_account_interface::program::ID.to_bytes());
-    Address::find_program_address(
-        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
-        &ata_prog,
-    )
-    .0
+    dreggference_sdk::associated_token_address(owner, mint, token_program)
 }
+
+/// The idempotent `CreateIdempotent` instructions, `payer` funding, for every distinct wallet of
+/// `wallets` whose associated token account for `mint` does not exist on chain yet (GLM-PE-U-7).
+///
+/// The program pays a token claim or channel settlement only into an existing token account
+/// owned by each recipient, so the first SPL / Token-2022 payout on a new mint (a USDC claim to a
+/// treasury, model creator or worker that never held USDC) would otherwise revert. Prepended to
+/// that first payout's transaction, they make it land; every later probe finds the accounts and
+/// returns nothing, and if a racing transaction creates one first the instruction is a no-op.
+pub fn missing_ata_ixs<C: ChainClient + ?Sized>(
+    chain: &C,
+    payer: &Address,
+    mint: &Address,
+    token_program: &Address,
+    wallets: &[Address],
+) -> Result<Vec<Instruction>, ChainError> {
+    let mut seen: Vec<Address> = Vec::with_capacity(wallets.len());
+    let mut ixs = Vec::new();
+    for wallet in wallets {
+        if seen.contains(wallet) {
+            continue;
+        }
+        seen.push(*wallet);
+        if chain.get_account_data(&derive_ata(wallet, mint, token_program))?.is_none() {
+            ixs.push(dreggference_sdk::ix_create_associated_token_account_idempotent(
+                payer,
+                wallet,
+                mint,
+                token_program,
+            ));
+        }
+    }
+    Ok(ixs)
+}
+
+/// Compute units one associated token account creation may take inside a payout transaction
+/// (`CreateIdempotent` on a Token-2022 mint, including its `GetAccountDataSize` and
+/// `InitializeImmutableOwner` CPIs, measures well under this).
+pub const ATA_CREATE_COMPUTE_UNITS: u32 = 40_000;
 
 /// Load a Solana JSON keypair file (64-element byte array).
 pub fn load_keypair_file(path: &Path) -> Result<Keypair, ChainError> {
@@ -808,8 +920,106 @@ pub fn load_keypair_file(path: &Path) -> Result<Keypair, ChainError> {
 }
 
 #[cfg(test)]
+mod priority_fee_tests {
+    use super::*;
+
+    #[test]
+    fn priority_fee_is_prepended_once_and_never_duplicated() {
+        let ix = system_ix::transfer(&Address::new_unique(), &Address::new_unique(), 1);
+        assert_eq!(with_priority_fee(&[ix.clone()], None), vec![ix.clone()]);
+        assert_eq!(with_priority_fee(&[ix.clone()], Some(0)), vec![ix.clone()]);
+        let priced = with_priority_fee(&[ix.clone()], Some(1_000));
+        assert_eq!(priced, vec![dreggference_sdk::ix_compute_unit_price(1_000), ix.clone()]);
+        assert_eq!(with_priority_fee(&priced, Some(5)), priced, "a caller-set price is kept, not doubled");
+        let limit_only = vec![dreggference_sdk::ix_compute_unit_limit(200_000), ix.clone()];
+        assert_eq!(with_priority_fee(&limit_only, Some(7)).len(), 3, "a CU limit is not a price");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ata_program_and_address_match_the_associated_token_interface() {
+        let iface = Address::new_from_array(spl_associated_token_account_interface::program::ID.to_bytes());
+        assert_eq!(dreggference_sdk::associated_token_program_address(), iface);
+        let (owner, mint) = (Address::new_unique(), Address::new_unique());
+        for token_program in [
+            dreggference_sdk::token_program_address(),
+            dreggference_sdk::token_2022_program_address(),
+        ] {
+            let want = Address::find_program_address(
+                &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+                &iface,
+            )
+            .0;
+            assert_eq!(derive_ata(&owner, &mint, &token_program), want);
+            let ix = dreggference_sdk::ix_create_associated_token_account_idempotent(
+                &owner,
+                &owner,
+                &mint,
+                &token_program,
+            );
+            assert_eq!(ix.program_id, iface);
+            assert_eq!(ix.data, vec![1], "CreateIdempotent, never the failing Create");
+            assert_eq!(ix.accounts[1].pubkey, want);
+            assert!(ix.accounts[0].is_signer && ix.accounts[0].is_writable);
+            assert_eq!(ix.accounts[5].pubkey, token_program);
+        }
+    }
+
+    /// Accounts by address; nothing else is read by [`missing_ata_ixs`].
+    struct Accounts(std::collections::HashMap<Address, Vec<u8>>);
+
+    impl ChainClient for Accounts {
+        fn get_slot(&self) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+        fn get_account_info(&self, _: &Address) -> Result<Option<AccountInfoSummary>, ChainError> {
+            unreachable!("not probed")
+        }
+        fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(self.0.get(address).cloned())
+        }
+        fn get_account_owner(&self, _: &Address) -> Result<Option<Address>, ChainError> {
+            unreachable!("not probed")
+        }
+        fn get_lamports(&self, _: &Address) -> Result<u64, ChainError> {
+            unreachable!("not probed")
+        }
+        fn get_program_accounts(&self, _: &Address, _: &[u8; 8]) -> Result<Vec<ProgramAccount>, ChainError> {
+            unreachable!("not probed")
+        }
+        fn send_and_confirm(&mut self, _: &[Instruction], _: &dyn solana_signer::Signer, _: &[&dyn solana_signer::Signer]) -> Result<TxReceipt, ChainError> {
+            unreachable!("nothing is sent")
+        }
+        fn request_airdrop(&mut self, _: &Address, _: u64) -> Result<String, ChainError> {
+            unreachable!("nothing is sent")
+        }
+    }
+
+    #[test]
+    fn first_claim_creates_only_the_missing_recipient_token_accounts_once() {
+        let (payer, mint) = (Address::new_unique(), Address::new_unique());
+        let token_program = dreggference_sdk::token_2022_program_address();
+        let (worker, treasury, royalty) = (Address::new_unique(), Address::new_unique(), Address::new_unique());
+        let mut chain = Accounts(Default::default());
+        chain.0.insert(derive_ata(&worker, &mint, &token_program), vec![0; 165]);
+        // Treasury and royalty never held this mint; the royalty key doubles as the treasury here.
+        let ixs = missing_ata_ixs(&chain, &payer, &mint, &token_program, &[worker, treasury, royalty, treasury])
+            .unwrap();
+        let created: Vec<Address> = ixs.iter().map(|ix| ix.accounts[2].pubkey).collect();
+        assert_eq!(created, vec![treasury, royalty], "the worker's existing ATA is left alone, no duplicate");
+        assert!(ixs.iter().all(|ix| ix.data == vec![1] && ix.accounts[0].pubkey == payer));
+        // Once they exist, the next claim prepends nothing.
+        for w in [treasury, royalty] {
+            chain.0.insert(derive_ata(&w, &mint, &token_program), vec![0; 165]);
+        }
+        assert!(missing_ata_ixs(&chain, &payer, &mint, &token_program, &[worker, treasury, royalty])
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn rpc_client_strictly_blocks_mainnet_urls() {

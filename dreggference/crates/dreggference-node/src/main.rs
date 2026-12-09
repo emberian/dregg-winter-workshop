@@ -7,7 +7,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
+use dark_pouw::stream_reinspire::{
+    derive_epoch_stream_crs, ksk_upload_dispute58_root, DirectStreamSketch, StreamParams,
+};
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
 use dregg_onion::blind_stream::{
@@ -25,12 +27,15 @@ use dreggference_node::court_watcher::{
     defend_case, list_worker_cases, CourtWatcherConfig, DEFAULT_COURT_POLL,
 };
 use dreggference_node::http_node::{
-    submit_tab_claim, HttpWorkerClient, TabClaimRequest, TabSweepPolicy, WorkerEd448PersistentConfig,
-    WorkerHttpServer, WorkerServerConfig, DEFAULT_DEFENSE_CACHE_CAPACITY, STREAM_CRS,
+    qauth_key_bind_message, submit_tab_claim, HttpWorkerClient, TabClaimRequest, TabSweepPolicy,
+    WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServeConfig, WorkerServerConfig,
+    DEFAULT_DEFENSE_CACHE_CAPACITY,
+    STREAM_CRS,
 };
 use dreggference_node::dsketch::{
-    bonsai_dsketch_spec_from_gguf, build_direct_dsketch_from_ptq1, build_dsketch_from_gguf,
-    direct_dsketch_entry_name, retire_entry, DsketchReader, DEFAULT_DSKETCH_PACKED_ROWS,
+    bonsai_dsketch_spec_from_gguf, build_direct_dsketch_from_ptq1, build_dsketch_bank_from_gguf,
+    build_dsketch_from_gguf, direct_dsketch_entry_name, retire_entry, DsketchReader, SketchMacKey,
+    DEFAULT_DSKETCH_PACKED_ROWS, SKETCH_BANK_MAX_SLOTS,
 };
 use dreggference_node::inference::{
     ClientTier, MobileEdgeSpecRunner, Ptq1MatrixWorker, SecurityTier, StreamReinsPireClient,
@@ -40,21 +45,21 @@ use dreggference_node::operator_keys::{
     derive_operator_keys_from_file, derive_operator_keys_from_keypair,
 };
 use dreggference_node::preflight::{run_preflight, PreflightSpec};
-use dreggference_node::worker_ed448::DEFAULT_SIGNER_CACHE_CAPACITY;
+use dreggference_node::worker_ed448::{WorkerQueryAuth, DEFAULT_SIGNER_CACHE_CAPACITY};
 use dreggference_sdk::ed448_slash::{
-    ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda, pop_job_pda,
-    register_node_id_args,
+    ix_finalize_node_id, ix_register_operator_node_id, ix_step_ed448, node_id_pda,
+    plan_node_id_registration, pop_job_pda, register_node_id_args, NodeIdRegistrationStep,
 };
 use dreggference_sdk::pay_channel::{
-    ix_close_vault, ix_open_pay_channel, ix_open_vault, ix_settle_pay_channel, pay_channel_pda,
-    user_vault_pda, ChannelPayees,
+    ix_close_vault, ix_open_pay_channel, ix_open_vault, pay_channel_pda, user_vault_pda,
 };
 use dreggference_sdk::pq_tab::{ix_finalize_tab_expiry, ix_initiate_tab_expiry, tab_token, TabToken};
 use dreggference_sdk::{
-    dregg_mint_address, ix_bond_operator, ix_compute_unit_limit, ix_init_config, ix_register_model,
-    ix_request_unbond, ix_withdraw_unbond, token_2022_program_address,
+    dregg_mint_address, ix_bond_operator, ix_close_operator, ix_compute_unit_limit, ix_init_config,
+    ix_register_model, ix_request_unbond, ix_withdraw_unbond, token_2022_program_address,
 };
-use dreggference_wire::ed448_slash::{job_state, Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
+use dreggference_wire::ed448_slash::{Ed448Job, OperatorNodeIdentity, NODE_ID_DISC};
+use dreggference_node::settlement::settle_pay_channel_ixs;
 use dreggference_wire::pay_channel::{
     channel_payer, channel_verifier, release_commitment, ChannelTerms, OpenVaultArgs, PayChannel,
     SettleChannelArgs, UserVault, PAY_CHANNEL_DISC, USER_VAULT_DISC,
@@ -63,13 +68,14 @@ use dreggference_wire::tab_escrow::{TabEscrow, TabEscrowStatus, MIN_CLAIM_GRACE_
 use dreggference_wire::tab_voucher::merkle::{keccak256_block104, MERKLE_TICK_MAX_WIRE_BYTES};
 use dreggference_wire::tab_voucher::{TabTickVoucher, TAB_VOUCHER_WIRE_BYTES};
 use dreggference_wire::protocol::{
-    disc, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
+    close_operator_accounts, disc, CloseOperatorBlock, InitConfigArgs, ModelRecord, OperatorBond,
+    ProtocolConfig, RegisterModelArgs,
     DEFAULT_DISPUTE_OPEN_SLOTS, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_DISPUTE_WINDOW_SLOTS,
     NATIVE_SOL_MINT,
 };
 use dreggference_wire::tab_escrow::MAX_CLAIM_STEP_TICKS;
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer as _, SigningKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
@@ -100,9 +106,14 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
   unbond                 Start the unbond cooldown for N atoms of bonded stake (--keypair KP --amount N)
   withdraw-unbond        Withdraw the unbonding stake once its cooldown and any dispute lock have passed
                          (--keypair KP [--dregg-mint MINT] [--operator-ata ATA])
+  close-operator         Close a fully drained operator (nothing bonded or unbonding, no open dispute, past
+                         every withdraw lock and replaced-key slash window): closes the bond, its vault,
+                         the OperatorNodeIdentity and pending PoP jobs, returning all their rent
+                         (--keypair KP [--operator-ata ATA] for any residual vault $DREGG)
   register-node-id       Register the bonded operator's Ed448 + ML-DSA-44 identity on chain (DRGNDID1) and
                          prove possession of it (--keypair KP [--ed448-key FILE --x448-pk HEX --ed448-pq-root HEX];
-                         omitting --ed448-key derives Ed448 + X448 + pq_root + ML-DSA-44 deterministically from --keypair)
+                         omitting --ed448-key derives Ed448 + X448 + pq_root + ML-DSA-44 deterministically from --keypair;
+                         resumes an interrupted registration from the chain; an all-zero pq_root is refused)
   open-vault             Open a dynamic UserVault PDA (DRGUVLT1) in SOL or Token-2022 $DREGG/SPL
                          (--keypair KP --deposit ATOMS [--mint MINT [--owner-token ATA] --decimals D] [--nonce HEX64])
   open-channel           Open a PayChannel PDA (DRGPCHN1) backed by Merkle PayWord ticks against a UserVault
@@ -130,8 +141,21 @@ OFF-CHAIN PREPARATION:
                          [--compute-court-roots] [--security 80|128])
   export-sketch          Export indexed DRGSKT04 direct zero-weight client verification entries
                          (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.dsketch)
+                         and print the Dispute58 w_mat_root the cache is bound to
+  attest-raa-sketch      Registrar: sign matrix I's RAA PIR sketch root for thin clients (--matrix K:N:FILE ...
+                         | --import-dir DIR --matrix-idx I --model-id N --keypair REGISTRAR --out att.json
+                         [--packed-rows R] [--security 80|128] [--cluster-genesis HEX64 [--crs-epoch N]])
+  fetch-dsketch          Zero-weight client: fetch a packed SketchBank over 1-server RAA PIR (--pir-fetch-sketch
+                         WORKER_URL --pir-attestation att.json --model-id N --matrix-idx I --out bank.dsketch
+                         [--packed-rows R] [--slots S] [--sketch-keyfile FILE] [--cluster-genesis HEX64 [--crs-epoch N]]);
+                         the attestation is checked against the on-chain ModelRecord before any PIR query.
+                         Workers serve RAA PIR with `serve --raa-pir-rows R`.
   build-dsketch          Stream-build packed DRGSKT04 entries from a Bonsai GGUF
-                         (--gguf FILE --out FILE [--security everyday80|standard128] [--packed-rows 1|2|4|8])
+                         (--gguf FILE --out FILE [--security everyday80|standard128] [--packed-rows 1|2|4|8]
+                         [--bank-slots N]: N independent single-use probe slots per matrix (SketchBank))
+                         Both take [--sketch-keyfile FILE] [--cluster-genesis HEX64 [--crs-epoch N]]: every
+                         cache is MACed under the client secret (default: auto-created 0600
+                         sketch-mac.key in the user state dir) and tagged with the derived epoch CRS.
 
 NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   blind-relay          Run a DRGBLND1 tunnel hop (--role ingress|egress --listen HOST:PORT
@@ -147,13 +171,30 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
                          [--claim-expiry-margin-slots N] [--admin-token-file FILE])
                          Answers every Dispute58 case against --keypair from its retained defenses
                          (court from --court-id or the on-chain ProtocolConfig) and claims its escrows.
+                         --signer-socket PATH [--signer-uid UID] [--worker-journal FILE] instead of the
+                         key flags: hold no private key, sign through a running signer-daemon
+  signer-daemon          Hold the operator keys out of the worker process (--socket PATH --keypair KP
+                         [--derive-operator-keys --ed448-journal FILE | --ed448-key FILE --ed448-journal FILE]
+                         [--ed448-epoch N] [--ed448-pq-root HEX] [--ed448-cache-capacity N]
+                         [--court-id ID ...] [--allow-uid UID ...] [--max-cu-price MICROLAMPORTS]
+                         [--max-solana-signatures-per-minute N]); the socket is 0600 in a private
+                         directory and serves only the daemon's own uid and --allow-uid peers
   defend                 Answer Dispute58 cases against --keypair without serving: same key, weight and
                          --ed448-journal flags as serve (defenses replay from the journal); [--once]
                          defends the live cases and exits
   query                  Stream verified confidential queries, paying each verified answer in DTIK0001
                          PayWord ticks (--worker URL --tab-session FILE --keypair PAYER [--claim] ...)
+                         --discover-workers URL[,URL...] --model-id N [--min-bond N] replaces --worker:
+                         each URL's signed DRGWADV1 advert is admitted only if its operator is verified,
+                         bonded (>= --min-bond), not unbonding, and pinned to the advert's Ed448 and
+                         ML-DSA-44 keys on chain for this model; a bond-weighted draw over operators
+                         hosting --matrix-idx is re-checked live, and the worker must answer with the
+                         advert's identity
                          Tiers: --client-tier laptop (mmap --weights) | mobile (--dsketch|--dsketch-cache + EdgeSovereignHead/SpecBatcher T=8)
                                 | browser (--dsketch|--dsketch-cache only, 0 B weights).
+                         A cache must verify under the client secret (--sketch-keyfile FILE, default the
+                         auto-created 0600 sketch-mac.key), carry the --cluster-genesis/--crs-epoch CRS, and
+                         be bound to the escrow model's on-chain w_mat_root; otherwise the query is refused.
                          Defaults to Everyday80 (--security 80), persistent DRGBIN01 binary framing,
                          wavefront ksk pre-staging, and b*-only compact downlink (0 B of Y).
 "#
@@ -299,6 +340,7 @@ fn run() -> Result<(), String> {
 
     match sub.as_str() {
         "serve" => return cmd_serve(rpc_url, program_id, &mut p, ServeMode::Serve),
+        "signer-daemon" => return cmd_signer_daemon(rpc_url, program_id, &mut p),
         "defend" => return cmd_serve(rpc_url, program_id, &mut p, ServeMode::Defend),
         "query" => return cmd_query(rpc_url, program_id, &mut p),
         _ => {}
@@ -309,10 +351,13 @@ fn run() -> Result<(), String> {
 
     match sub.as_str() {
         "init-config" => cmd_init_config(&mut rpc, program_id, &mut p),
+        "fetch-dsketch" => cmd_fetch_dsketch(&rpc, program_id, &mut p),
+        "attest-raa-sketch" => cmd_attest_raa_sketch(&rpc, program_id, &mut p),
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
         "unbond" => cmd_unbond(&mut rpc, program_id, &mut p),
         "withdraw-unbond" => cmd_withdraw_unbond(&mut rpc, program_id, &mut p),
+        "close-operator" => cmd_close_operator(&mut rpc, program_id, &mut p),
         "register-node-id" => cmd_register_node_id(&mut rpc, program_id, &mut p),
         "open-vault" => cmd_open_vault(&mut rpc, program_id, &mut p),
         "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
@@ -324,6 +369,168 @@ fn run() -> Result<(), String> {
         "status" => cmd_status(&rpc, program_id, &genesis),
         other => Err(format!("unknown subcommand '{other}' (run with --help)")),
     }
+}
+
+/// `fetch-dsketch --pir-fetch-sketch URL`: a zero-weight client obtains a packed SketchBank for one
+/// matrix over 1-server RAA PIR. The registrar's attestation is checked against the on-chain
+/// `ModelRecord` and the server's layer before the first PIR query; the bank is MACed under the
+/// client secret and bound to the attested weight commitment.
+fn cmd_fetch_dsketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+    use dreggference_node::sketch_pir::{fetch_pir_sketch_bank, HttpRaaPirOracle, PirSketchExpectation, RaaSketchAttestation};
+    let mut url: Option<String> = None;
+    let mut attestation: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut model_id: Option<u64> = None;
+    let mut matrix_idx: u32 = 0;
+    let mut packed_rows: usize = DEFAULT_DSKETCH_PACKED_ROWS;
+    let mut slots: usize = dreggference_node::dsketch::DEFAULT_SKETCH_BANK_SLOTS;
+    let mut keyfile: Option<PathBuf> = None;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--pir-fetch-sketch" => url = Some(p.take_val("--pir-fetch-sketch")?),
+            "--pir-attestation" => attestation = Some(PathBuf::from(p.take_val("--pir-attestation")?)),
+            "--out" => out = Some(PathBuf::from(p.take_val("--out")?)),
+            "--model-id" => model_id = Some(p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?),
+            "--matrix-idx" => matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?,
+            "--packed-rows" => packed_rows = p.take_val("--packed-rows")?.parse().map_err(|_| "bad --packed-rows")?,
+            "--slots" => slots = p.take_val("--slots")?.parse().map_err(|_| "bad --slots")?,
+            "--sketch-keyfile" => keyfile = Some(PathBuf::from(p.take_val("--sketch-keyfile")?)),
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(&p.take_val("--cluster-genesis")?, "cluster-genesis")?
+            }
+            "--crs-epoch" => crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?,
+            other => return Err(format!("unknown option for fetch-dsketch: '{other}'")),
+        }
+    }
+    let url = url.ok_or("missing --pir-fetch-sketch <worker URL>")?;
+    let out = out.ok_or("missing --out <bank.dsketch>")?;
+    let model_id = model_id.ok_or("missing --model-id")?;
+    if !(1..=SKETCH_BANK_MAX_SLOTS).contains(&slots) {
+        return Err(format!("--slots takes 1..={SKETCH_BANK_MAX_SLOTS}"));
+    }
+    let att = RaaSketchAttestation::load(&attestation.ok_or("missing --pir-attestation <registrar attestation JSON>")?)
+        .map_err(|e| e.to_string())?;
+    let crs = epoch_stream_crs(&cluster_genesis, crs_epoch)?;
+    let key = SketchMacKey::load_or_create(keyfile.as_deref()).map_err(|e| e.to_string())?;
+    let model = rpc.fetch_model(&program_id, model_id).map_err(|e| format!("ModelRecord {model_id}: {e}"))?;
+    let oracle = HttpRaaPirOracle::connect(&url, matrix_idx, packed_rows, false).map_err(|e| e.to_string())?;
+    let expect = PirSketchExpectation { program_id: program_id.to_bytes(), model: &model, crs, attestation: &att };
+    let bytes = fetch_pir_sketch_bank(
+        &out,
+        &key,
+        &direct_dsketch_entry_name(matrix_idx),
+        &oracle,
+        &expect,
+        slots,
+        &SeedSource::OsEntropy,
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "fetch-dsketch OK | format=DRGSKT04 SketchBank model_id={model_id} matrix={matrix_idx} packed_rows={packed_rows} slots={slots} raa_root={} w_mat_root={} bytes={bytes} out={}",
+        hex_of(&oracle.raa_root),
+        hex_of(&model.w_mat_root),
+        out.display()
+    );
+    Ok(())
+}
+
+/// `attest-raa-sketch`: the model registrar (holding the weights and the registering keypair)
+/// derives matrix `I`'s packed layer and RAA sketch root and signs the attestation thin clients
+/// check before fetching sketches over PIR.
+fn cmd_attest_raa_sketch(rpc: &RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+    use dark_pouw::stream_reinspire::{default_packed_block_cols, PackedStreamServerLayer};
+    use dreggference_node::gguf_import::w_matrix_root_from_ptq1_tiles;
+    use dreggference_node::sketch_pir::{raa_sketch_root, RaaSketchAttestation};
+    let mut specs: Vec<(u32, u32, PathBuf)> = Vec::new();
+    let mut keypair: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut model_id: Option<u64> = None;
+    let mut matrix_idx: usize = 0;
+    let mut packed_rows: usize = DEFAULT_DSKETCH_PACKED_ROWS;
+    let mut security = SecurityTier::Everyday80;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--matrix" => specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
+            "--import-dir" => {
+                let dir = PathBuf::from(p.take_val("--import-dir")?);
+                let m = dreggference_node::gguf_import::ImportManifest::load(&dir).map_err(|e| e.to_string())?;
+                specs.extend(m.matrix_specs(&dir));
+            }
+            "--keypair" => keypair = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--out" => out = Some(PathBuf::from(p.take_val("--out")?)),
+            "--model-id" => model_id = Some(p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?),
+            "--matrix-idx" => matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?,
+            "--packed-rows" => packed_rows = p.take_val("--packed-rows")?.parse().map_err(|_| "bad --packed-rows")?,
+            "--security" => {
+                let bits: u32 = p.take_val("--security")?.parse().map_err(|_| "bad --security")?;
+                security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
+            }
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(&p.take_val("--cluster-genesis")?, "cluster-genesis")?
+            }
+            "--crs-epoch" => crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?,
+            other => return Err(format!("unknown option for attest-raa-sketch: '{other}'")),
+        }
+    }
+    let model_id = model_id.ok_or("missing --model-id")?;
+    let out = out.ok_or("missing --out <attestation.json>")?;
+    let kp = load_keypair_file(&keypair.ok_or("missing --keypair <registrar keypair>")?).map_err(|e| e.to_string())?;
+    let seed: [u8; 32] = kp.to_bytes()[..32].try_into().map_err(|_| "bad registrar keypair")?;
+    let registrar = SigningKey::from_bytes(&seed);
+    let model = rpc.fetch_model(&program_id, model_id).map_err(|e| format!("ModelRecord {model_id}: {e}"))?;
+    if model.registrar != registrar.verifying_key().to_bytes() {
+        return Err(format!("--keypair is not model {model_id}'s on-chain registrar"));
+    }
+    let workers = specs
+        .iter()
+        .map(|(k, n, path)| Ptq1MatrixWorker::from_mmap(1, *k, *n, path).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, String>>()?;
+    if matrix_idx >= workers.len() {
+        return Err(format!("--matrix-idx {matrix_idx} names none of the {} --matrix files", workers.len()));
+    }
+    let entries = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let (root, _) = w_matrix_root_from_ptq1_tiles(w.weight_tiles(), w.k_cols as usize, w.n_cols as usize)
+                .map_err(|e| e.to_string())?;
+            Ok(ManifestEntry { matrix_idx: i as u32, dim_k: w.k_cols, dim_n: w.n_cols, matrix_ptq1_root: root })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let (model_root, path) = dreggference_wire::receipt::manifest_tree(sha256, &entries, matrix_idx)
+        .ok_or("invalid ModelManifest entries")?;
+    if model_root != model.w_mat_root {
+        return Err(format!("these matrices' Dispute58 commitment {} is not model {model_id}'s w_mat_root", hex_of(&model_root)));
+    }
+    let crs = epoch_stream_crs(&cluster_genesis, crs_epoch)?;
+    let iw = workers[matrix_idx].to_int_weight(&format!("matrix-{matrix_idx}")).map_err(|e| e.to_string())?;
+    let params = security.stream_profile().params();
+    let bc = default_packed_block_cols(params.n, iw.k, packed_rows).ok_or("no packed geometry for this matrix")?;
+    let (srv, _mask) = PackedStreamServerLayer::setup(&params, &crs, matrix_idx as u64, &iw, packed_rows, bc)
+        .map_err(|e| format!("{e:?}"))?;
+    let raa_root = raa_sketch_root(&srv.public, &iw).map_err(|e| e.to_string())?;
+    let att = RaaSketchAttestation::sign(
+        &registrar,
+        program_id.to_bytes(),
+        model_id,
+        matrix_idx as u32,
+        &srv.public,
+        entries[matrix_idx].matrix_ptq1_root,
+        raa_root,
+        if entries.len() == 1 { Vec::new() } else { path },
+    );
+    std::fs::write(&out, serde_json::to_vec_pretty(&att.to_json()).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "attest-raa-sketch OK | model_id={model_id} matrix={matrix_idx} packed_rows={packed_rows} raa_root={} out={}",
+        hex_of(&raa_root),
+        out.display()
+    );
+    Ok(())
 }
 
 fn parse_matrix_spec(spec: &str) -> Result<(u32, u32, PathBuf), String> {
@@ -430,14 +637,38 @@ fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
     Ok(())
 }
 
+/// The public matrix seed of deployment `cluster_genesis` at `crs_epoch` (the base seed when both are zero).
+fn epoch_stream_crs(cluster_genesis: &[u8; 32], crs_epoch: u64) -> Result<[u8; 32], String> {
+    if crs_epoch != 0 && cluster_genesis == &[0u8; 32] {
+        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
+    }
+    Ok(derive_epoch_stream_crs(&STREAM_CRS, cluster_genesis, crs_epoch))
+}
+
 fn cmd_build_dsketch(p: &mut ArgParser) -> Result<(), String> {
     let mut gguf: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
     let mut security = SecurityTier::Everyday80;
     let mut packed_rows = DEFAULT_DSKETCH_PACKED_ROWS;
+    let mut bank_slots: Option<usize> = None;
+    let mut keyfile: Option<PathBuf> = None;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--gguf" => gguf = Some(PathBuf::from(p.take_val("--gguf")?)),
+            "--bank-slots" => {
+                let n: usize = p.take_val("--bank-slots")?.parse().map_err(|_| "bad --bank-slots")?;
+                if !(1..=SKETCH_BANK_MAX_SLOTS).contains(&n) {
+                    return Err(format!("--bank-slots takes 1..={SKETCH_BANK_MAX_SLOTS}"));
+                }
+                bank_slots = Some(n);
+            }
+            "--sketch-keyfile" => keyfile = Some(PathBuf::from(p.take_val("--sketch-keyfile")?)),
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(&p.take_val("--cluster-genesis")?, "cluster-genesis")?
+            }
+            "--crs-epoch" => crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?,
             "--out" => out = Some(PathBuf::from(p.take_val("--out")?)),
             "--security" => {
                 security = match p.take_val("--security")?.to_ascii_lowercase().as_str() {
@@ -457,21 +688,28 @@ fn cmd_build_dsketch(p: &mut ArgParser) -> Result<(), String> {
     }
     let gguf = gguf.ok_or("missing --gguf <path>")?;
     let out = out.ok_or("missing --out <model.dsketch>")?;
+    let stream_crs = epoch_stream_crs(&cluster_genesis, crs_epoch)?;
+    let key = SketchMacKey::load_or_create(keyfile.as_deref()).map_err(|e| e.to_string())?;
     let spec = bonsai_dsketch_spec_from_gguf(
         &gguf,
         security.stream_profile().params(),
-        STREAM_CRS,
+        stream_crs,
         packed_rows,
         true,
     )
     .map_err(|e| e.to_string())?;
     let entries = spec.tensors.len();
-    let report = build_dsketch_from_gguf(&gguf, &out, &spec, &SeedSource::OsEntropy)
-        .map_err(|e| e.to_string())?;
+    let report = match bank_slots {
+        Some(slots) => build_dsketch_bank_from_gguf(&gguf, &out, &key, &spec, slots, &SeedSource::OsEntropy),
+        None => build_dsketch_from_gguf(&gguf, &out, &key, &spec, &SeedSource::OsEntropy),
+    }
+    .map_err(|e| e.to_string())?;
     println!(
-        "build-dsketch OK | format=DRGSKT04 entries={} tier={} packed_rows={} bytes={} max_tensor_bytes={} out={}",
+        "build-dsketch OK | format=DRGSKT04 entries={} bank_slots={} tier={} crs={} packed_rows={} bytes={} max_tensor_bytes={} out={}",
         entries,
+        bank_slots.unwrap_or(0),
         security.name(),
+        hex_of(&stream_crs),
         packed_rows,
         report.file_bytes,
         report.max_tensor_bytes,
@@ -490,10 +728,18 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let mut max_rows: usize = 1;
     let mut security = SecurityTier::Everyday80;
     let mut test_ring_n: Option<usize> = None;
+    let mut keyfile: Option<PathBuf> = None;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
+            "--sketch-keyfile" => keyfile = Some(PathBuf::from(p.take_val("--sketch-keyfile")?)),
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(&p.take_val("--cluster-genesis")?, "cluster-genesis")?
+            }
+            "--crs-epoch" => crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?,
             "--matrix" => matrix_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
             "--import-dir" => {
                 let dir = PathBuf::from(p.take_val("--import-dir")?);
@@ -554,14 +800,23 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let params = test_ring_n
         .map(StreamParams::insecure_test)
         .unwrap_or_else(|| security.stream_profile().params());
-    let report = build_direct_dsketch_from_ptq1(&out, &params, &STREAM_CRS, max_rows, &workers)
+    let stream_crs = epoch_stream_crs(&cluster_genesis, crs_epoch)?;
+    let key = SketchMacKey::load_or_create(keyfile.as_deref()).map_err(|e| e.to_string())?;
+    let report = build_direct_dsketch_from_ptq1(&out, &key, &params, &stream_crs, max_rows, &workers)
         .map_err(|e| e.to_string())?;
+    let bound_root = DsketchReader::open(&out, &key)
+        .map_err(|e| e.to_string())?
+        .provenance()
+        .model_w_mat_root()
+        .ok_or("export-sketch: cache lacks a complete Dispute58 weight commitment")?;
     println!(
-        "export-sketch OK | format=DRGSKT04 model_id={} matrices={} tier={} manifest_root={} bytes={} out={}",
+        "export-sketch OK | format=DRGSKT04 model_id={} matrices={} tier={} crs={} manifest_root={} w_mat_root={} bytes={} out={}",
         model_id,
         workers.len(),
         security.name(),
+        hex_of(&stream_crs),
         hex_of(&model_manifest_root),
+        hex_of(&bound_root),
         report.file_bytes,
         out.display()
     );
@@ -885,6 +1140,89 @@ fn escrow_token(rpc: &RpcChainClient, escrow: &TabEscrow) -> Result<Option<TabTo
 
 /// Most `STEP_ED448_FRAUD_SLASH` cranks one proof-of-possession verification may take.
 const MAX_POP_STEPS: usize = 64;
+/// Consecutive failed sends `register-node-id` retries (re-reading the chain after each) before it
+/// stops; a rerun resumes from the chain either way.
+const MAX_REGISTER_SEND_FAILURES: usize = 3;
+
+/// `--ed448-pq-root HEX`, refusing the all-zero root: it commits to no key, so every receipt the
+/// worker signs would fail `NodeIdentityInvalid` when disputed (GLM-PE-O-10). The program refuses
+/// it too.
+fn parse_pq_root(hex: &str) -> Result<[u8; 32], String> {
+    let root = parse_hex_fixed::<32>(hex, "ed448-pq-root")?;
+    if root == [0u8; 32] {
+        return Err("--ed448-pq-root is all zero: pass the 32-byte pq_root the Ed448 identity commits to".into());
+    }
+    Ok(root)
+}
+
+fn cmd_close_operator(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut operator_ata_opt: Option<Address> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--operator-ata" => {
+                operator_ata_opt = Some(parse_addr(&p.take_val("--operator-ata")?, "operator-ata")?)
+            }
+            other => return Err(format!("unknown flag for close-operator: {other}")),
+        }
+    }
+    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let operator = kp.pubkey();
+    let bond = rpc
+        .fetch_operator_bond(&program_id, &operator)
+        .map_err(|e| e.to_string())?;
+    let node_id = node_id_pda(&program_id, &operator).0;
+    let identity = rpc
+        .get_account_data(&node_id)
+        .map_err(|e| e.to_string())?
+        .map(|d| OperatorNodeIdentity::unpack(&d).ok_or("OperatorNodeIdentity does not decode"))
+        .transpose()?;
+    let replaced_keys_until = identity.map_or(0, |id| id.prev_valid_until_slot);
+    let now = rpc.get_slot().map_err(|e| e.to_string())?;
+    if let Some(block) = bond.close_block(replaced_keys_until, now) {
+        return Err(match block {
+            CloseOperatorBlock::Bonded(n) => format!("{n} atoms are still bonded: unbond them, then withdraw-unbond"),
+            CloseOperatorBlock::Unbonding(n) => format!("an unbond of {n} is pending: run withdraw-unbond first"),
+            CloseOperatorBlock::OpenDisputes(n) => format!("{n} disputes or fraud jobs against this operator are still open"),
+            CloseOperatorBlock::WithdrawLocked(slot) => format!("a tab or court lock holds the bond until slot {slot} (now {now})"),
+            CloseOperatorBlock::ReplacedKeysSlashable(slot) => {
+                format!("the node keys the last rotation replaced stay slashable until slot {slot} (now {now})")
+            }
+        });
+    }
+    let cfg = rpc.fetch_config(&program_id).map_err(|e| e.to_string())?;
+    let dregg_mint = Address::new_from_array(cfg.dregg_mint);
+    let operator_ata = operator_ata_opt
+        .unwrap_or_else(|| derive_ata(&operator, &dregg_mint, &token_2022_program_address()));
+    let generation = identity.map_or(0, |id| id.generation);
+    let ix = ix_close_operator(&program_id, &operator, &operator_ata, &dregg_mint, generation);
+    // Everything the close returns to the operator: each closed account's whole balance.
+    let mut reclaimable = 0u64;
+    for (i, meta) in ix.accounts.iter().enumerate() {
+        if [close_operator_accounts::BOND, close_operator_accounts::VAULT, close_operator_accounts::NODE_ID,
+            close_operator_accounts::POP_JOB, close_operator_accounts::ROTATE_JOB]
+            .contains(&i)
+        {
+            reclaimable += rpc.get_lamports(&meta.pubkey).map_err(|e| e.to_string())?;
+        }
+    }
+    let before = rpc.get_lamports(&operator).map_err(|e| e.to_string())?;
+    let tx = rpc.send_and_confirm(&[ix], &kp, &[&kp]).map_err(|e| e.to_string())?;
+    let after = rpc.get_lamports(&operator).map_err(|e| e.to_string())?;
+    println!(
+        "close-operator OK | operator={operator} reclaimed_lamports={reclaimable} balance_before={before} balance_after={after} identity_closed={} sig={} slot={}",
+        identity.is_some(),
+        tx.signature,
+        tx.slot
+    );
+    Ok(())
+}
 
 fn cmd_register_node_id(
     rpc: &mut RpcChainClient,
@@ -911,10 +1249,7 @@ fn cmd_register_node_id(
             let ed448_sk = load_ed448_signing_key(&path)?;
             let x448_pk =
                 parse_hex_fixed::<56>(x448_hex.as_deref().ok_or("missing --x448-pk")?, "x448-pk")?;
-            let pq_root = parse_hex_fixed::<32>(
-                pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?,
-                "ed448-pq-root",
-            )?;
+            let pq_root = parse_pq_root(pq_root_hex.as_deref().ok_or("missing --ed448-pq-root")?)?;
             let mldsa44_pk_hash =
                 dreggference_node::receipt_pq::ReceiptPqKey::from_ed448(&ed448_sk).pk_hash();
             (ed448_sk, x448_pk, pq_root, mldsa44_pk_hash)
@@ -926,7 +1261,7 @@ fn cmd_register_node_id(
                 None => derived.x448_public_key().0,
             };
             let pq_root = match pq_root_hex {
-                Some(h) => parse_hex_fixed::<32>(&h, "ed448-pq-root")?,
+                Some(h) => parse_pq_root(&h)?,
                 None => derived.pq_root,
             };
             let mldsa44_pk_hash = derived.mldsa44_pk_hash();
@@ -938,61 +1273,72 @@ fn cmd_register_node_id(
     // Registration and every proof-of-possession step run Ed448 field arithmetic on chain, far
     // past the default 200,000 CU of a transaction.
     let budget = ix_compute_unit_limit(1_400_000);
-    let tx = rpc
-        .send_and_confirm(
-            &[budget.clone(), ix_register_operator_node_id(&program_id, &operator, &args)],
-            &kp,
-            &[&kp],
-        )
-        .map_err(|e| e.to_string())?;
-    let mut cu = tx.compute_units;
+    let node_id = node_id_pda(&program_id, &operator).0;
     let job = pop_job_pda(&program_id, &operator);
-    let mut state = job_state::RUNNING;
-    for _ in 0..MAX_POP_STEPS {
-        state = rpc
+    // Up to 66 transactions: each is chosen from what is on chain, so a run interrupted anywhere
+    // (a dropped connection, a confirm timeout, a crash) resumes at the first one that did not
+    // land when rerun, and a send that failed but landed anyway is not repeated.
+    let (mut cu, mut sent, mut failures, mut last_sig) = (0u64, 0usize, 0usize, String::new());
+    loop {
+        let identity = rpc
+            .get_account_data(&node_id)
+            .map_err(|e| e.to_string())?
+            .map(|d| OperatorNodeIdentity::unpack(&d).ok_or("OperatorNodeIdentity does not decode"))
+            .transpose()?;
+        let pop_job = rpc
             .get_account_data(&job)
             .map_err(|e| e.to_string())?
-            .and_then(|d| Ed448Job::read_header(&d))
-            .ok_or_else(|| format!("proof-of-possession job {job} missing"))?
-            .state;
-        if state != job_state::RUNNING {
-            break;
+            .map(|d| Ed448Job::read_header(&d).ok_or("proof-of-possession job does not decode"))
+            .transpose()?;
+        let step = plan_node_id_registration(identity.as_ref(), pop_job.as_ref(), &args)?;
+        let ix = match step {
+            NodeIdRegistrationStep::Done => break,
+            NodeIdRegistrationStep::Register if sent > 0 => {
+                // Only a finalized rejection takes the identity away after this run sent anything.
+                return Err("the Ed448 proof of possession was rejected on chain (identity closed)".into());
+            }
+            NodeIdRegistrationStep::Register => ix_register_operator_node_id(&program_id, &operator, &args),
+            NodeIdRegistrationStep::Step => ix_step_ed448(&program_id, &operator, &job, None),
+            NodeIdRegistrationStep::Finalize { .. } => ix_finalize_node_id(&program_id, &operator, &operator),
+        };
+        if sent >= MAX_POP_STEPS + 2 {
+            return Err(format!(
+                "registration did not finish within {sent} transactions; rerun register-node-id to resume"
+            ));
         }
-        cu += rpc
-            .send_and_confirm(
-                &[budget.clone(), ix_step_ed448(&program_id, &operator, &job, None)],
-                &kp,
-                &[&kp],
-            )
-            .map_err(|e| e.to_string())?
-            .compute_units;
-    }
-    if state == job_state::RUNNING {
-        return Err(format!("proof of possession did not finish in {MAX_POP_STEPS} steps"));
-    }
-    let fin = rpc
-        .send_and_confirm(
-            &[budget, ix_finalize_node_id(&program_id, &operator, &operator)],
-            &kp,
-            &[&kp],
-        )
-        .map_err(|e| e.to_string())?;
-    if state != job_state::ACCEPTED {
-        return Err("the Ed448 proof of possession was rejected on chain".into());
+        eprintln!("register-node-id | {step:?} (transaction {})", sent + 1);
+        match rpc.send_and_confirm(&[budget.clone(), ix], &kp, &[&kp]) {
+            Ok(tx) => {
+                cu += tx.compute_units;
+                last_sig = tx.signature;
+                sent += 1;
+                failures = 0;
+                if step == (NodeIdRegistrationStep::Finalize { accepted: false }) {
+                    return Err("the Ed448 proof of possession was rejected on chain (identity closed)".into());
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                if failures >= MAX_REGISTER_SEND_FAILURES {
+                    return Err(format!(
+                        "{step:?} failed {failures} times ({e}); rerun register-node-id to resume from the chain"
+                    ));
+                }
+                eprintln!("register-node-id | {step:?} failed ({e}); re-reading the chain");
+            }
+        }
     }
     let id = rpc
-        .get_account_data(&node_id_pda(&program_id, &operator).0)
+        .get_account_data(&node_id)
         .map_err(|e| e.to_string())?
         .and_then(|d| OperatorNodeIdentity::unpack(&d))
         .ok_or("OperatorNodeIdentity missing after finalize")?;
     println!(
-        "register-node-id OK | operator={operator} operator_id={} ed448_pk={} mldsa44_pk_hash={} verified={} cu={} sig={}",
+        "register-node-id OK | operator={operator} operator_id={} ed448_pk={} mldsa44_pk_hash={} verified={} transactions={sent} cu={cu} sig={last_sig}",
         hex_of(&id.operator_id),
         hex_of(&id.ed448_pk),
         hex_of(&id.mldsa44_pk_hash),
         id.verified,
-        cu + fin.compute_units,
-        fin.signature
     );
     Ok(())
 }
@@ -1507,6 +1853,7 @@ fn cmd_settle_channel(
     } else {
         cfg.treasury_bps
     };
+    let channel_before = channel;
     let settled = vault
         .settle(
             &vault_id,
@@ -1521,27 +1868,7 @@ fn cmd_settle_channel(
         .map_err(|e| format!("local settle simulation failed: {e:?}"))?;
 
     let token = vault_token_info(rpc, &vault)?;
-    let owner_pk = Address::new_from_array(vault.owner);
     let payee_pk = Address::new_from_array(channel.payee);
-    let treasury_pk = Address::new_from_array(cfg.builder_treasury);
-    let split_pk = (channel.split_bps != 0)
-        .then(|| Address::new_from_array(channel.split_recipient));
-    let payees = match &token {
-        None => ChannelPayees {
-            owner: owner_pk,
-            payee: payee_pk,
-            treasury: treasury_pk,
-            split: split_pk,
-            payee_authority: payee_pk,
-        },
-        Some(t) => ChannelPayees {
-            owner: owner_pk,
-            payee: derive_ata(&payee_pk, &t.mint, &t.token_program),
-            treasury: derive_ata(&treasury_pk, &t.mint, &t.token_program),
-            split: split_pk.map(|s| derive_ata(&s, &t.mint, &t.token_program)),
-            payee_authority: payee_pk,
-        },
-    };
     if release.is_some() && kp.pubkey() != payee_pk {
         return Err(format!(
             "a settlement with the release secret must be signed by the channel's payee {payee_pk}, not {}",
@@ -1550,20 +1877,21 @@ fn cmd_settle_channel(
     }
     let args = SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path())
         .ok_or("voucher Merkle path too long")?;
-    let tx = rpc
-        .send_and_confirm(
-            &[ix_settle_pay_channel(
-                &program_id,
-                &vault_addr,
-                &channel_id,
-                &payees,
-                &args,
-                token,
-            )],
-            &kp,
-            &[&kp],
-        )
-        .map_err(|e| e.to_string())?;
+    // A token vault's first settlement creates the recipients' token accounts it pays.
+    let ixs = settle_pay_channel_ixs(
+        &*rpc,
+        &program_id,
+        &kp.pubkey(),
+        &vault_addr,
+        &vault,
+        &channel_id,
+        &channel_before,
+        &cfg,
+        token,
+        &args,
+    )
+    .map_err(|e| e.to_string())?;
+    let tx = rpc.send_and_confirm(&ixs, &kp, &[&kp]).map_err(|e| e.to_string())?;
     println!(
         "settle-channel OK | vault={vault_addr} channel={channel_addr} settled_tick={} paid={} payee_out={} fee={} split={} closed={} sig={} cu={}",
         voucher.tick,
@@ -1938,6 +2266,158 @@ fn resolve_court_id(rpc_url: &str, program_id: &Address, explicit: Option<Addres
     Ok(Address::new_from_array(cfg.col_dispute_program_id))
 }
 
+/// The persistent Ed448 signer configured by `--ed448-key FILE` / `--derive-operator-keys`, each with
+/// `--ed448-journal FILE`, or none.
+fn ed448_persistent_config(
+    kp: &solana_keypair::Keypair,
+    ed448_key: Option<Ed448SigningKey>,
+    journal: Option<PathBuf>,
+    derive_op_keys: bool,
+    epoch: u64,
+    pq_root: Option<[u8; 32]>,
+    max_entries: usize,
+) -> Result<Option<WorkerEd448PersistentConfig>, String> {
+    match (ed448_key, journal, derive_op_keys) {
+        (Some(_), _, true) => Err("--derive-operator-keys and --ed448-key are mutually exclusive".into()),
+        (None, None, true) => Err(
+            "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling".into(),
+        ),
+        (Some(_), None, false) => Err(
+            "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling".into(),
+        ),
+        (None, Some(_), false) => Err("--ed448-journal requires --ed448-key".into()),
+        (Some(signing_key), Some(journal_path), false) => Ok(Some(WorkerEd448PersistentConfig {
+            signing_key,
+            epoch,
+            pq_root: pq_root.ok_or(
+                "--ed448-key requires --ed448-pq-root: the pq_root the on-chain identity commits to (receipts signed under an all-zero root fail NodeIdentityInvalid when disputed)",
+            )?,
+            journal_path,
+            max_entries,
+        })),
+        (None, Some(journal_path), true) => {
+            let derived = derive_operator_keys_from_keypair(kp);
+            Ok(Some(WorkerEd448PersistentConfig {
+                signing_key: derived.ed448,
+                epoch,
+                pq_root: pq_root.unwrap_or(derived.pq_root),
+                journal_path,
+                max_entries,
+            }))
+        }
+        (None, None, false) => Ok(None),
+    }
+}
+
+#[cfg(unix)]
+fn connect_signer_daemon(
+    socket: &std::path::Path,
+    uid: Option<u32>,
+) -> Result<std::sync::Arc<dyn dreggference_node::worker_signer::WorkerSigner>, String> {
+    use dreggference_node::signer_daemon::RemoteUnixWorkerSigner;
+    let signer = match uid {
+        Some(uid) => RemoteUnixWorkerSigner::connect_as(socket, uid),
+        None => RemoteUnixWorkerSigner::connect(socket),
+    }
+    .map_err(|e| format!("signer-daemon at {}: {e}", socket.display()))?;
+    Ok(std::sync::Arc::new(signer))
+}
+
+#[cfg(not(unix))]
+fn connect_signer_daemon(
+    _socket: &std::path::Path,
+    _uid: Option<u32>,
+) -> Result<std::sync::Arc<dyn dreggference_node::worker_signer::WorkerSigner>, String> {
+    Err("--signer-socket needs a Unix host".into())
+}
+
+#[cfg(unix)]
+fn cmd_signer_daemon(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+    use dreggference_node::signer_daemon::{SignerDaemon, SignerDaemonConfig, SolanaTxPolicy};
+    use dreggference_node::worker_signer::LocalWorkerSigner;
+
+    let mut socket: Option<PathBuf> = None;
+    let mut keypair_path: Option<PathBuf> = None;
+    let mut ed448_key_path: Option<PathBuf> = None;
+    let mut derive_op_keys = false;
+    let mut journal: Option<PathBuf> = None;
+    let mut epoch = 0u64;
+    let mut pq_root: Option<[u8; 32]> = None;
+    let mut cache_capacity = DEFAULT_SIGNER_CACHE_CAPACITY;
+    let mut courts: Vec<Address> = Vec::new();
+    let mut allow_uids: Vec<u32> = Vec::new();
+    let mut max_cu_price: Option<u64> = None;
+    let mut max_signatures: Option<usize> = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--socket" => socket = Some(PathBuf::from(p.take_val("--socket")?)),
+            "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--ed448-key" => ed448_key_path = Some(PathBuf::from(p.take_val("--ed448-key")?)),
+            "--derive-operator-keys" => derive_op_keys = true,
+            "--ed448-journal" => journal = Some(PathBuf::from(p.take_val("--ed448-journal")?)),
+            "--ed448-epoch" => epoch = p.take_val("--ed448-epoch")?.parse().map_err(|e| format!("{e}"))?,
+            "--ed448-pq-root" => {
+                pq_root = Some(parse_hex_fixed::<32>(&p.take_val("--ed448-pq-root")?, "ed448-pq-root")?)
+            }
+            "--ed448-cache-capacity" => {
+                cache_capacity = p.take_val("--ed448-cache-capacity")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--court-id" => courts.push(parse_addr(&p.take_val("--court-id")?, "court-id")?),
+            "--allow-uid" => allow_uids.push(p.take_val("--allow-uid")?.parse().map_err(|e| format!("{e}"))?),
+            "--max-cu-price" => {
+                max_cu_price = Some(p.take_val("--max-cu-price")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--max-solana-signatures-per-minute" => {
+                max_signatures = Some(
+                    p.take_val("--max-solana-signatures-per-minute")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                )
+            }
+            other => return Err(format!("unknown flag for signer-daemon: {other}")),
+        }
+    }
+    let socket = socket.ok_or("missing --socket")?;
+    let ed448_key = ed448_key_path.as_deref().map(load_ed448_signing_key).transpose()?;
+    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let ed448 = ed448_persistent_config(&kp, ed448_key, journal, derive_op_keys, epoch, pq_root, cache_capacity)?;
+    if courts.is_empty() {
+        courts.push(
+            resolve_court_id(&rpc_url, &program_id, None)
+                .map_err(|e| format!("no --court-id given and the ProtocolConfig court is unreadable: {e}"))?,
+        );
+    }
+    let mut policy = SolanaTxPolicy::new(program_id, courts);
+    if let Some(price) = max_cu_price {
+        policy.max_compute_unit_price = price;
+    }
+    let mut cfg = SignerDaemonConfig::new(&socket, policy);
+    cfg.allowed_uids.extend(allow_uids);
+    if let Some(n) = max_signatures {
+        cfg.max_solana_signatures_per_minute = n;
+    }
+    let signer = LocalWorkerSigner::open(kp, ed448).map_err(|e| e.to_string())?;
+    let daemon = SignerDaemon::bind(cfg, signer).map_err(|e| format!("bind {}: {e}", socket.display()))?;
+    let keys = daemon.public_keys();
+    println!(
+        "signer-daemon | socket={} operator={} ed448_pubkey={} mldsa44_pk_hash={}",
+        socket.display(),
+        keys.address(),
+        keys.ed448
+            .map(|id| hex_of(id.verifying_key.as_bytes()))
+            .as_deref()
+            .unwrap_or("disabled"),
+        hex_of(&keys.mldsa44_pk_hash()),
+    );
+    daemon.serve().map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn cmd_signer_daemon(_rpc_url: String, _program_id: Address, _p: &mut ArgParser) -> Result<(), String> {
+    Err("signer-daemon needs a Unix host".into())
+}
+
 fn cmd_serve(
     rpc_url: String,
     program_id: Address,
@@ -1958,6 +2438,7 @@ fn cmd_serve(
     let mut extra_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
     let mut keypair_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
+    let mut allow_unregistered_model = false;
     let mut dim_k: u32 = DEFAULT_DIM_K as u32;
     let mut dim_n: u32 = 128;
     let mut max_rows: u32 = 1;
@@ -1975,9 +2456,25 @@ fn cmd_serve(
     let mut ed448_pq_root: Option<[u8; 32]> = None;
     let mut ed448_cache_capacity: usize = DEFAULT_SIGNER_CACHE_CAPACITY;
     let mut defense_cache_capacity = DEFAULT_DEFENSE_CACHE_CAPACITY;
+    let mut signer_socket: Option<PathBuf> = None;
+    let mut signer_uid: Option<u32> = None;
+    let mut worker_journal: Option<PathBuf> = None;
+    let mut raa_pir_rows: Vec<usize> = Vec::new();
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
+            "--raa-pir-rows" => {
+                let r: usize = p.take_val("--raa-pir-rows")?.parse().map_err(|_| "bad --raa-pir-rows")?;
+                if !matches!(r, 1 | 2 | 4 | 8) {
+                    return Err("--raa-pir-rows takes 1, 2, 4, or 8".into());
+                }
+                raa_pir_rows.push(r);
+            }
+            "--signer-socket" => signer_socket = Some(PathBuf::from(p.take_val("--signer-socket")?)),
+            "--signer-uid" => {
+                signer_uid = Some(p.take_val("--signer-uid")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--worker-journal" => worker_journal = Some(PathBuf::from(p.take_val("--worker-journal")?)),
             "--listen" => {
                 listen = p.take_val("--listen")?;
                 listen_given = true;
@@ -2018,6 +2515,10 @@ fn cmd_serve(
             "--matrix" => extra_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
+            "--allow-unregistered-model" => {
+                fault_flag("--allow-unregistered-model")?;
+                allow_unregistered_model = true;
+            }
             "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-n" => dim_n = p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?,
             "--max-rows" => max_rows = p.take_val("--max-rows")?.parse().map_err(|e| format!("{e}"))?,
@@ -2071,10 +2572,7 @@ fn cmd_serve(
                     .map_err(|e| format!("{e}"))?
             }
             "--ed448-pq-root" => {
-                ed448_pq_root = Some(parse_hex_fixed::<32>(
-                    &p.take_val("--ed448-pq-root")?,
-                    "ed448-pq-root",
-                )?)
+                ed448_pq_root = Some(parse_pq_root(&p.take_val("--ed448-pq-root")?)?)
             }
             "--ed448-cache-capacity" => {
                 ed448_cache_capacity = p
@@ -2098,58 +2596,45 @@ fn cmd_serve(
         if listen_given {
             return Err("defend serves nothing: --listen is not accepted".into());
         }
-        if ed448_journal_path.is_none() {
-            return Err("defend answers from the retained defense journal: pass --ed448-journal".into());
+        if ed448_journal_path.is_none() && worker_journal.is_none() {
+            return Err(
+                "defend answers from the retained defense journal: pass --ed448-journal (or --worker-journal with --signer-socket)"
+                    .into(),
+            );
         }
         // The worker state is loaded behind an unreachable loopback listener.
         listen = "127.0.0.1:0".into();
     }
 
-    if derive_op_keys && ed448_key_path.is_some() {
-        return Err("--derive-operator-keys and --ed448-key are mutually exclusive".into());
-    }
-    if derive_op_keys && ed448_journal_path.is_none() {
-        return Err(
-            "--derive-operator-keys requires --ed448-journal for crash-persistent anti-equivocation journaling"
-                .into(),
-        );
-    }
-
-    let ed448_key_loaded = match (&ed448_key_path, &ed448_journal_path, derive_op_keys) {
-        (Some(_), None, _) => {
+    // With `--signer-socket` this process never reads or derives a private key.
+    let local_keys = if signer_socket.is_some() {
+        if keypair_path.is_some() || ed448_key_path.is_some() || derive_op_keys || ed448_journal_path.is_some() {
             return Err(
-                "--ed448-key requires --ed448-journal for crash-persistent anti-equivocation journaling"
+                "--signer-socket keeps every key in signer-daemon: pass --keypair, --ed448-key, --derive-operator-keys and --ed448-journal to signer-daemon (the worker's own journals take --worker-journal)"
                     .into(),
             );
         }
-        (None, Some(_), false) => {
-            return Err("--ed448-journal requires --ed448-key".into());
+        None
+    } else {
+        if worker_journal.is_some() || signer_uid.is_some() {
+            return Err(
+                "--worker-journal and --signer-uid need --signer-socket; a local signer's journals sit beside --ed448-journal"
+                    .into(),
+            );
         }
-        (Some(key_path), Some(_), false) => Some(load_ed448_signing_key(key_path)?),
-        _ => None,
-    };
-
-    let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
-        .map_err(|e| e.to_string())?;
-    let ed448_signer = match (ed448_key_loaded, ed448_journal_path, derive_op_keys) {
-        (Some(signing_key), Some(journal_path), false) => Some(WorkerEd448PersistentConfig {
-            signing_key,
-            epoch: ed448_epoch,
-            pq_root: ed448_pq_root.unwrap_or([0u8; 32]),
-            journal_path,
-            max_entries: ed448_cache_capacity,
-        }),
-        (None, Some(journal_path), true) => {
-            let derived = derive_operator_keys_from_keypair(&kp);
-            Some(WorkerEd448PersistentConfig {
-                signing_key: derived.ed448,
-                epoch: ed448_epoch,
-                pq_root: ed448_pq_root.unwrap_or(derived.pq_root),
-                journal_path,
-                max_entries: ed448_cache_capacity,
-            })
-        }
-        _ => None,
+        let ed448_key = ed448_key_path.as_deref().map(load_ed448_signing_key).transpose()?;
+        let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
+            .map_err(|e| e.to_string())?;
+        let ed448_signer = ed448_persistent_config(
+            &kp,
+            ed448_key,
+            ed448_journal_path,
+            derive_op_keys,
+            ed448_epoch,
+            ed448_pq_root,
+            ed448_cache_capacity,
+        )?;
+        Some((kp, ed448_signer))
     };
     let weights = Ptq1MatrixWorker::from_mmap(
         max_rows,
@@ -2158,35 +2643,85 @@ fn cmd_serve(
         &weights_path.ok_or("missing --weights")?,
     )
     .map_err(|e| e.to_string())?;
+    // Serve only a registered model that declares `block_admissible` and whose on-chain PTQ1
+    // Merkle root is exactly these weights, every tile of which passes the rank/Kronecker check:
+    // a worker bonded on an inadmissible or different model signs receipts it cannot defend.
+    if allow_unregistered_model {
+        eprintln!("WARNING: --allow-unregistered-model: serving weights with no admissible on-chain model record");
+    } else {
+        let model = RpcChainClient::new(&rpc_url)
+            .map_err(|e| e.to_string())?
+            .fetch_model(&program_id, model_id)
+            .map_err(|e| format!("model {model_id} is not readable on chain: {e}"))?;
+        dreggference_node::admissibility::ModelAdmissibilityGate::strict()
+            .check_with_weights(&model, Some(&weights))
+            .map_err(|e| format!("refusing to serve model {model_id}: {e}"))?;
+    }
     let mut extra_matrices = Vec::with_capacity(extra_specs.len());
     for (mk, mn, mp) in extra_specs {
         extra_matrices.push(
             Ptq1MatrixWorker::from_mmap(max_rows, mk, mn, &mp).map_err(|e| e.to_string())?,
         );
     }
-    let worker_pk = kp.pubkey();
-    let defender_kp = kp.insecure_clone();
-    let has_defense_journal = ed448_signer.is_some();
     let num_layers = 1 + extra_matrices.len();
-    let srv = WorkerHttpServer::start(
-        &listen,
-        WorkerServerConfig {
-            program_id,
-            model_id,
-            worker_keypair: kp,
-            weights,
-            extra_matrices,
-            security,
-            stream_params_override: test_ring_n.map(StreamParams::insecure_test),
-            cluster_genesis,
-            crs_epoch,
-            fee_per_prompt: fee,
-            rpc_url: Some(rpc_url.clone()),
-            defense_cache_capacity,
-            ed448_signer,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let (srv, has_defense_journal) = match local_keys {
+        Some((kp, ed448_signer)) => {
+            let journaled = ed448_signer.is_some();
+            let srv = WorkerHttpServer::start(
+                &listen,
+                WorkerServerConfig {
+                    program_id,
+                    model_id,
+                    worker_keypair: kp,
+                    weights,
+                    extra_matrices,
+                    security,
+                    stream_params_override: test_ring_n.map(StreamParams::insecure_test),
+                    cluster_genesis,
+                    crs_epoch,
+                    fee_per_prompt: fee,
+                    rpc_url: Some(rpc_url.clone()),
+                    defense_cache_capacity,
+                    ed448_signer,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            (srv, journaled)
+        }
+        None => {
+            let socket = signer_socket.ok_or("remote signer mode without --signer-socket")?;
+            let signer = connect_signer_daemon(&socket, signer_uid)?;
+            let journaled = worker_journal.is_some();
+            let srv = WorkerHttpServer::start_with_signer(
+                &listen,
+                WorkerServeConfig {
+                    program_id,
+                    model_id,
+                    weights,
+                    extra_matrices,
+                    security,
+                    stream_params_override: test_ring_n.map(StreamParams::insecure_test),
+                    cluster_genesis,
+                    crs_epoch,
+                    fee_per_prompt: fee,
+                    rpc_url: Some(rpc_url.clone()),
+                    defense_cache_capacity,
+                    journal_base: worker_journal,
+                },
+                signer,
+            )
+            .map_err(|e| e.to_string())?;
+            (srv, journaled)
+        }
+    };
+    let worker_pk = Address::new_from_array(srv.worker_ed25519_pubkey());
+    for &rows in &raa_pir_rows {
+        for idx in 0..num_layers {
+            let root = srv.enable_raa_pir(idx, rows).map_err(|e| e.to_string())?;
+            println!("raa-pir | matrix={idx} packed_rows={rows} raa_sketch_root={}", hex_of(&root));
+        }
+    }
+    let defender = srv.worker_solana_signer();
     srv.set_min_unit_price(min_unit_price);
     if let Some(path) = admin_token_path.as_deref() {
         srv.set_admin_token(Some(&read_admin_token(path)?))
@@ -2203,7 +2738,7 @@ fn cmd_serve(
             let source = srv.case_defense_source();
             let mut failed = 0usize;
             for case in &cases {
-                match defend_case(&mut rpc, &program_id, &court_id, case, &defender_kp, source.as_ref()) {
+                match defend_case(&mut rpc, &program_id, &court_id, case, &*defender, source.as_ref()) {
                     Ok(verdict) => println!("defend | case={} verdict={verdict:?}", case.pda),
                     Err(e) => {
                         failed += 1;
@@ -2430,8 +2965,11 @@ fn cmd_blind_relay(p: &mut ArgParser) -> Result<(), String> {
     }
 }
 
-fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result<(), String> {
+fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     let mut worker_url: Option<String> = None;
+    let mut discover_seeds: Vec<String> = Vec::new();
+    let mut discover_model_id: Option<u64> = None;
+    let mut discover_min_bond: u64 = 1;
     let mut session_path: Option<PathBuf> = None;
     let mut payer_kp_path: Option<PathBuf> = None;
     let mut claim_after = false;
@@ -2440,6 +2978,9 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let mut security = SecurityTier::Everyday80;
     let mut dsketch_path: Option<PathBuf> = None;
     let mut dsketch_cache_path: Option<PathBuf> = None;
+    let mut sketch_keyfile: Option<PathBuf> = None;
+    let mut cluster_genesis = [0u8; 32];
+    let mut crs_epoch = 0u64;
     let mut weights_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -2453,6 +2994,15 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--worker" => worker_url = Some(p.take_val("--worker")?),
+            "--discover-workers" => discover_seeds.extend(
+                p.take_val("--discover-workers")?.split(',').filter(|u| !u.is_empty()).map(str::to_string),
+            ),
+            "--model-id" => {
+                discover_model_id = Some(p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?)
+            }
+            "--min-bond" => {
+                discover_min_bond = p.take_val("--min-bond")?.parse().map_err(|e| format!("{e}"))?
+            }
             "--tab-session" => session_path = Some(PathBuf::from(p.take_val("--tab-session")?)),
             "--keypair" => payer_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--claim" => claim_after = true,
@@ -2473,6 +3023,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--dsketch-cache" => {
                 dsketch_cache_path = Some(PathBuf::from(p.take_val("--dsketch-cache")?))
             }
+            "--sketch-keyfile" => sketch_keyfile = Some(PathBuf::from(p.take_val("--sketch-keyfile")?)),
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
             "--matrix-idx" => {
                 matrix_idx = p.take_val("--matrix-idx")?.parse().map_err(|e| format!("{e}"))?
@@ -2481,6 +3032,12 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--out" => out_path = Some(PathBuf::from(p.take_val("--out")?)),
             "--prompts" => prompts = p.take_val("--prompts")?.parse().map_err(|e| format!("{e}"))?,
             "--max-fee" => max_fee = p.take_val("--max-fee")?.parse().map_err(|e| format!("{e}"))?,
+            "--cluster-genesis" => {
+                cluster_genesis = parse_hex_fixed::<32>(&p.take_val("--cluster-genesis")?, "cluster-genesis")?
+            }
+            "--crs-epoch" => {
+                crs_epoch = p.take_val("--crs-epoch")?.parse().map_err(|e| format!("{e}"))?
+            }
             "--allow-insecure-test-dim" => {
                 fault_flag("--allow-insecure-test-dim")?;
                 allow_insecure = true;
@@ -2524,8 +3081,45 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         ));
     }
 
-    let worker_client = HttpWorkerClient::new(worker_url.ok_or("missing --worker URL")?);
+    // With --discover-workers the worker is the one the chain vouches for: a verified, bonded,
+    // non-unbonding operator serving this model and matrix, re-checked live before use.
+    let discovered = if discover_seeds.is_empty() {
+        None
+    } else {
+        if worker_url.is_some() {
+            return Err("--worker and --discover-workers are mutually exclusive".into());
+        }
+        let model_id = discover_model_id.ok_or("--discover-workers needs --model-id N")?;
+        let layer = u16::try_from(matrix_idx).map_err(|_| "--matrix-idx exceeds the advert layer range")?;
+        Some(discover_worker(&rpc_url, &program_id, &cluster_genesis, model_id, discover_min_bond, layer, &discover_seeds)?)
+    };
+    let worker_url = match &discovered {
+        Some(w) => w.advert.endpoint_url().to_string(),
+        None => worker_url.ok_or("missing --worker URL (or --discover-workers URL[,URL...])")?,
+    };
+    let worker_client = HttpWorkerClient::new(worker_url);
     let info = worker_client.info().map_err(|e| e.to_string())?;
+    if let Some(w) = &discovered {
+        let answered = info
+            .ed448_pubkey_hex
+            .as_deref()
+            .map(|h| parse_hex_fixed::<57>(h, "worker ed448_pubkey"))
+            .transpose()?;
+        if answered != Some(w.advert.ed448_pk) || info.model_id != w.advert.payload.model_id {
+            return Err(format!(
+                "the worker at {} does not answer with the identity and model of the advert it was selected by",
+                w.endpoint
+            ));
+        }
+        println!(
+            "discover | operator={} endpoint={} bonded={} price={} load_permille={}",
+            Address::new_from_array(w.operator),
+            w.endpoint,
+            w.bonded_amount,
+            w.effective_price,
+            w.load_permille
+        );
+    }
     let worker_pk = parse_addr(&info.worker_pubkey, "worker_pubkey")?;
     let mut payer = PqTabPayer::resume(session_path.ok_or("missing --tab-session FILE (written by open-tab)")?)
         .map_err(|e| e.to_string())?;
@@ -2539,23 +3133,46 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     }
     let tab_pk = payer.tab();
     // A worker that bills stages key material only for a session the escrow's payer signed.
-    let session_signer = match payer_kp_path {
+    let (session_signer, query_key, qauth_key_sig) = match payer_kp_path {
         Some(path) => {
             let kp = load_keypair_file(&path).map_err(|e| e.to_string())?;
             let seed: [u8; 32] = kp.to_bytes()[..32]
                 .try_into()
                 .map_err(|_| "bad payer keypair")?;
-            Some(SessionSigner::new(payer.payword_id(), SigningKey::from_bytes(&seed)))
+            let payer_key = SigningKey::from_bytes(&seed);
+            let mut query_seed = [0u8; 57];
+            let mut derive = blake3::Hasher::new_derive_key("dreggference/tab/qauth-ed448/v1");
+            derive.update(&seed);
+            derive.finalize_xof().fill(&mut query_seed);
+            let query_key = Ed448SigningKey::from_seed(query_seed);
+            query_seed.zeroize();
+            let sig = payer_key
+                .sign(&qauth_key_bind_message(
+                    &payer.payword_id(),
+                    &query_key.verifying_key().0,
+                ))
+                .to_bytes();
+            (
+                Some(SessionSigner::new(payer.payword_id(), payer_key)),
+                Some(query_key),
+                Some(sig),
+            )
         }
         None if info.fee_per_prompt > 0 => {
             return Err("this worker bills its queries: pass --keypair FILE (the escrow's payer) to bind sessions to the escrow".into());
         }
-        None => None,
+        None => (None, None, None),
     };
-    // The worker reads the escrow from the chain and verifies its ticks from here on.
-    worker_client
-        .register_tab(tab_pk.as_array())
-        .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
+    // Bind the query key in the same registration flow, including an idempotent retry after crash.
+    if let (Some(query_key), Some(sig)) = (&query_key, &qauth_key_sig) {
+        worker_client
+            .register_tab_with_qauth(tab_pk.as_array(), &query_key.verifying_key().0, sig)
+            .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
+    } else {
+        worker_client
+            .register_tab(tab_pk.as_array())
+            .map_err(|e| format!("worker refused escrow {tab_pk}: {e}"))?;
+    }
     let rpc = RpcChainClient::new(&rpc_url).map_err(|e| e.to_string())?;
 
     let stream_wire = worker_client
@@ -2566,19 +3183,45 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let (worker_lp, worker_mask) = stream_wire
         .to_layer_and_mask(allow_insecure)
         .map_err(|e| e.to_string())?;
+    // The public matrix seed is the client's choice of deployment and epoch, not the worker's: a
+    // worker on another cluster or an older epoch is refused before any cached sketch is reused.
+    if crs_epoch != 0 && cluster_genesis == [0u8; 32] {
+        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
+    }
+    let stream_crs = derive_epoch_stream_crs(&STREAM_CRS, &cluster_genesis, crs_epoch);
+    let worker_genesis = parse_hex_fixed::<32>(&stream_wire.cluster_genesis_hex, "worker cluster_genesis")?;
+    if stream_wire.crs_epoch != crs_epoch || worker_genesis != cluster_genesis || worker_lp.seed != stream_crs {
+        return Err(format!(
+            "worker StreamReinsPIRe record is for cluster {} epoch {}, this client expects cluster {} epoch {crs_epoch} (--cluster-genesis/--crs-epoch)",
+            stream_wire.cluster_genesis_hex,
+            stream_wire.crs_epoch,
+            hex_of(&cluster_genesis),
+        ));
+    }
     let direct_entry = direct_dsketch_entry_name(matrix_idx);
     let dsketch_path = effective_dsketch_path;
-    let cached_sketch = match &dsketch_path {
-        Some(path) => {
+    let sketch_key = match &dsketch_path {
+        Some(_) => Some(SketchMacKey::load_or_create(sketch_keyfile.as_deref()).map_err(|e| e.to_string())?),
+        None if sketch_keyfile.is_some() => return Err("--sketch-keyfile authenticates --dsketch / --dsketch-cache".into()),
+        None => None,
+    };
+    let cached_sketch = match (&dsketch_path, &sketch_key) {
+        (Some(path), Some(key)) => {
             if auto_build_dsketch_cache && !path.exists() {
                 if let Some(wp) = &weights_path {
                     let lw = Ptq1MatrixWorker::from_mmap(1, info.dim_k, info.dim_n, wp)
                         .map_err(|e| e.to_string())?;
-                    build_direct_dsketch_from_ptq1(path, &worker_lp.params, &STREAM_CRS, 1, &[lw])
+                    build_direct_dsketch_from_ptq1(path, key, &worker_lp.params, &stream_crs, 1, &[lw])
                         .map_err(|e| e.to_string())?;
                 }
             }
-            let mut reader = DsketchReader::open(path).map_err(|e| e.to_string())?;
+            let mut reader = DsketchReader::open(path, key).map_err(|e| e.to_string())?;
+            // Before any query: the cache is this client's (MAC), for this deployment and epoch
+            // (CRS), and built from the weights the escrow's model commits on chain (w_mat_root).
+            reader.provenance().require_crs(&stream_crs).map_err(|e| e.to_string())?;
+            let model_id = payer.open_args().model_id;
+            let model = rpc.fetch_model(&program_id, model_id).map_err(|e| format!("ModelRecord {model_id}: {e}"))?;
+            reader.provenance().check_model_record(&model).map_err(|e| e.to_string())?;
             let bundle = reader.load_direct(&direct_entry).map_err(|e| e.to_string())?;
             if bundle.layer != worker_lp {
                 return Err(format!(
@@ -2587,7 +3230,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             }
             Some(bundle)
         }
-        None => None,
+        _ => None,
     };
 
     // Tier L (Laptop): POSIX mmap local weights with zero heap copy!
@@ -2640,7 +3283,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             // Derive the layer record and `A_1, A_2` from the local weight and require the
             // worker's wire record to equal them exactly.
             let (lp, mask) = stream_wire
-                .to_layer_and_mask_from_weight(allow_insecure, &STREAM_CRS, u64::from(matrix_idx), &iw)
+                .to_layer_and_mask_from_weight(allow_insecure, &stream_crs, u64::from(matrix_idx), &iw)
                 .map_err(|e| e.to_string())?;
             let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2684,6 +3327,22 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 .map_err(|e| e.to_string())?;
             let (query, stream_query, pending) =
                 client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
+            let qauth = query_key.as_ref().map(|key| {
+                let query_root = stream_query
+                    .dispute58_query_root()
+                    .ok_or("non-canonical stream query residues")?;
+                let ksk_root = ksk_upload_dispute58_root(client.upload())
+                    .ok_or("non-canonical staged KSK residues")?;
+                Ok::<_, &'static str>(WorkerQueryAuth::sign(
+                    payer.payword_id(),
+                    seq,
+                    query_root,
+                    ksk_root,
+                    min_slot,
+                    fee,
+                    key,
+                ))
+            }).transpose()?;
 
             let (receipt, resp, wire_bytes) = worker_client
                 .query_compact_bin(
@@ -2695,6 +3354,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                         min_slot,
                         m_rows: m_rows as u32,
                         session_id: Some(sid),
+                        qauth,
                         query: query.clone(),
                     },
                 )
@@ -2716,8 +3376,8 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             }) {
                 Ok(t) => t,
                 Err(PqTabSessionError::CompactCheckFailed { row }) => {
-                    if let Some(path) = &dsketch_path {
-                        retire_entry(path, &direct_entry).map_err(|e| {
+                    if let (Some(path), Some(key)) = (&dsketch_path, &sketch_key) {
+                        retire_entry(path, key, &direct_entry).map_err(|e| {
                             format!("direct check rejected; failed to retire {direct_entry:?}: {e}")
                         })?;
                     }
@@ -2730,9 +3390,21 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                 Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
             };
             // 2. Both public relations hold: decrypt (consumes `pending`).
-            let clear = client
-                .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
-                .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
+            let clear = match client.verify_and_decrypt(pending, &lp, &resp, &mask, sketch) {
+                Ok(clear) => clear,
+                Err(e) => {
+                    // A relation failure retired the in-memory sketch; make that durable before
+                    // reporting, or the next run reloads the burned probes from the cache file.
+                    if sketch.is_retired() {
+                        if let (Some(path), Some(key)) = (&dsketch_path, &sketch_key) {
+                            retire_entry(path, key, &direct_entry).map_err(|re| {
+                                format!("StreamReinsPIRe reject: {e}; failed to retire {direct_entry:?}: {re}")
+                            })?;
+                        }
+                    }
+                    return Err(format!("StreamReinsPIRe reject: {e}"));
+                }
+            };
 
             // 3. Deliver any ticks not already covered by prepayment (normally none).
             let mut paid_tick = payer.released_ticks();
@@ -2811,6 +3483,49 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     }
 
     Ok(())
+}
+
+
+/// Fetch each seed's signed advert, admit those the chain backs into a
+/// [`WorkerClusterDirectory`](dreggference_node::worker_discovery::WorkerClusterDirectory), and
+/// draw a primary hosting `layer`, re-checked against live chain state. A seed that is down or
+/// whose advert fails a check is reported and skipped.
+fn discover_worker(
+    rpc_url: &str,
+    program_id: &Address,
+    cluster_genesis: &[u8; 32],
+    model_id: u64,
+    min_bond: u64,
+    layer: u16,
+    seeds: &[String],
+) -> Result<dreggference_node::worker_discovery::VerifiedWorker, String> {
+    use dreggference_node::worker_discovery::WorkerClusterDirectory;
+    let chain = RpcChainClient::new(rpc_url).map_err(|e| e.to_string())?;
+    let model = chain.fetch_model(program_id, model_id).map_err(|e| format!("model {model_id}: {e}"))?;
+    let slot = chain.get_slot().map_err(|e| e.to_string())?;
+    let mut dir = WorkerClusterDirectory::new(
+        *cluster_genesis,
+        program_id.to_bytes(),
+        model_id,
+        model.ptq1_merkle_root,
+        min_bond,
+    );
+    for seed in seeds {
+        let advert = match HttpWorkerClient::new(seed.clone()).worker_advert() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("discover | skip {seed}: {e}");
+                continue;
+            }
+        };
+        if let Err(e) = dir.ingest_from_chain(&chain, &advert, slot) {
+            eprintln!("discover | skip {seed}: {e:?}");
+        }
+    }
+    let mut client_seed = [0u8; 32];
+    OsRng.fill_bytes(&mut client_seed);
+    dir.select_primary_live(&chain, &client_seed, 0, Some((layer, 1)), slot)
+        .map_err(|e| format!("no discovered worker serves model {model_id} layer {layer}: {e:?}"))
 }
 
 fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Result<(), String> {

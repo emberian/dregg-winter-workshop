@@ -10,6 +10,10 @@
 
 use rayon::prelude::*;
 
+pub use bonsai_model::fast_lm_head::{argmax_f32_fast, topk_f32_fast};
+pub(crate) use bonsai_model::fast_lm_head::f16_to_f32_fast;
+use bonsai_model::fast_lm_head::{better_logit, topk_push};
+
 use crate::bonsai_engine::{BonsaiPtq1Weight, BonsaiWeightQuant};
 use crate::gguf_import::{
     decode_ptq1_trit_block, decode_q4_0_block, quantize_activations_absmax, ScaleQuantMode,
@@ -22,32 +26,6 @@ const COL_TILE: usize = 256;
 #[inline]
 fn lm_err(msg: impl Into<String>) -> InferenceError {
     InferenceError::Gguf(msg.into())
-}
-
-/// Bit-exact IEEE-754 binary16 (`f16`) to binary32 (`f32`) conversion using integer bit ops.
-#[inline(always)]
-pub(crate) fn f16_to_f32_fast(h: u16) -> f32 {
-    let s = u32::from(h & 0x8000) << 16;
-    let e = u32::from((h >> 10) & 0x1f);
-    let m = u32::from(h & 0x03ff);
-    if e == 0 {
-        if m == 0 {
-            f32::from_bits(s)
-        } else {
-            let shift = m.leading_zeros() - 21;
-            let norm_m = (m << shift) & 0x03ff;
-            let f_exp = 113u32 - shift;
-            f32::from_bits(s | (f_exp << 23) | (norm_m << 13))
-        }
-    } else if e == 31 {
-        if m == 0 {
-            f32::from_bits(s | 0x7f80_0000)
-        } else {
-            f32::NAN
-        }
-    } else {
-        f32::from_bits(s | ((e + 112) << 23) | (m << 13))
-    }
 }
 
 /// Exact division-amortized `ScaleQuantMode::quantize_group` matching `mode.quantize_group(d, s_max, step, q_max)`
@@ -2611,78 +2589,6 @@ pub fn apply_col_quant_rows_fast(
         },
     )?;
     Ok(columns_to_rows(col_major, rows, weight.n))
-}
-
-/// Deterministic comparison matching `bonsai_engine::argmax_f32`: larger `total_cmp` wins, and on
-/// exact ties the higher token index wins (`Iterator::max_by` semantics). NaNs are ignored.
-#[inline(always)]
-fn better_logit(cand_idx: u32, cand_val: f32, best_idx: u32, best_val: f32) -> bool {
-    if cand_val.is_nan() {
-        return false;
-    }
-    match cand_val.total_cmp(&best_val) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => cand_idx > best_idx,
-        std::cmp::Ordering::Less => false,
-    }
-}
-
-/// Fast argmax over a logit slice matching `argmax_f32` bit-for-bit (including NaN filtering and
-/// tie-breaking).
-pub fn argmax_f32_fast(v: &[f32]) -> (u32, f32) {
-    let mut has_best = false;
-    let mut best_i = 0u32;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &val) in v.iter().enumerate() {
-        if val.is_nan() {
-            continue;
-        }
-        if !has_best || better_logit(i as u32, val, best_i, best_v) {
-            has_best = true;
-            best_i = i as u32;
-            best_v = val;
-        }
-    }
-    (best_i, best_v)
-}
-
-/// Insert `(idx, val)` into a small descending top-K list (`buf.len() <= top_k`).
-#[inline]
-fn topk_push(buf: &mut Vec<(u32, f32)>, top_k: usize, idx: u32, val: f32) {
-    if top_k == 0 || val.is_nan() {
-        return;
-    }
-    if buf.len() == top_k {
-        let &(w_idx, w_val) = buf.last().unwrap();
-        if !better_logit(idx, val, w_idx, w_val) {
-            return;
-        }
-    }
-    let mut pos = buf.len();
-    while pos > 0 {
-        let (p_idx, p_val) = buf[pos - 1];
-        if better_logit(idx, val, p_idx, p_val) {
-            pos -= 1;
-        } else {
-            break;
-        }
-    }
-    if buf.len() < top_k {
-        buf.insert(pos, (idx, val));
-    } else if pos < top_k {
-        buf.pop();
-        buf.insert(pos, (idx, val));
-    }
-}
-
-/// Fast top-K selection over a logit slice (descending by `(logit.total_cmp, token_id)`, ignoring NaNs).
-pub fn topk_f32_fast(v: &[f32], top_k: usize) -> Vec<(u32, f32)> {
-    let k = top_k.min(v.len());
-    let mut out = Vec::with_capacity(k);
-    for (i, &val) in v.iter().enumerate() {
-        topk_push(&mut out, k, i as u32, val);
-    }
-    out
 }
 
 /// Fused single-pass quantized `lm_head` (`rows == 1`) + greedy argmax with zero logit-vector
