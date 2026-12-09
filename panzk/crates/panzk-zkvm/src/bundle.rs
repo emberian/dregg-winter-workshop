@@ -1533,6 +1533,10 @@ pub struct WordBundleZkProof {
     pub wiring: WiringZkProof,
 }
 
+// Made only by `ZkSlabProver` (`prove_word_bundle_zk*`): its opening and every coprocessor
+// proof are the hiding ones.
+dsig_slab::impl_hiding_proof!(WordBundleZkProof);
+
 impl WordBundleZkProof {
     /// `(total, [opening, word, intmul, wiring])` in bytes.
     pub fn byte_len(&self) -> (usize, [usize; 4]) {

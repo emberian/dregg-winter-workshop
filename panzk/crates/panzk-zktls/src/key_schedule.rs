@@ -342,6 +342,26 @@ pub fn check_server_hello(server_hello: &[u8]) -> Result<(), ZkTlsError> {
     Ok(())
 }
 
+/// The `key_share` a `ServerHello` handshake message carries (RFC 8446 §4.2.8): the named group
+/// and the server's key exchange value.
+pub fn server_hello_key_share(server_hello: &[u8]) -> Result<(u16, Vec<u8>), ZkTlsError> {
+    check_server_hello(server_hello)?;
+    let mut c = Cursor { bytes: sole_handshake_body(server_hello, HS_SERVER_HELLO)? };
+    c.take(2 + 32)?;
+    c.vec8()?;
+    c.take(3)?;
+    let Some(body) = find_extension(Cursor { bytes: c.vec16()? }, 51)? else {
+        return handshake("the ServerHello carries no key share");
+    };
+    let mut share = Cursor { bytes: body };
+    let group = share.u16()? as u16;
+    let key_exchange = share.vec16()?;
+    if !share.done() {
+        return handshake("bytes follow the ServerHello key share");
+    }
+    Ok((group, key_exchange.to_vec()))
+}
+
 /// Remove the RFC 8446 §5.4 padding of a record's inner plaintext: the zero bytes after the
 /// content type. Returns the content and its type.
 pub fn split_inner_plaintext(inner_plaintext: &[u8]) -> Result<(&[u8], u8), ZkTlsError> {
@@ -479,11 +499,163 @@ const MIN_RSA_MODULUS_BYTES: usize = 256;
 /// What a notary trusts a server's certificate chain to: its root certificates, and its clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerTrust {
-    /// DER root certificates. A chain is accepted when it ends in one of them, or when one of
-    /// them issued its last certificate.
+    /// DER root certificates. A chain is accepted when some prefix of it ends in one of them, or
+    /// when one of them issued the last certificate of that prefix.
     pub anchors: Vec<Vec<u8>>,
     /// Every certificate of the chain must be valid at this time.
     pub now_unix_s: i64,
+}
+
+/// The one certificate policy a notary entry point accepts.
+///
+/// The variants are private and every constructor is a real verifier, so no production caller
+/// can hand a notary an accept-anything predicate (`|_| true` does not type-check where a
+/// `CertPinPolicy` is expected). Both checks run at the time the caller supplies, which for a
+/// notary is its own clock.
+///
+/// * [`CertPinPolicy::pinned_webpki_roots`]: the full WebPKI server-authentication check of
+///   [`verify_server_certificate`] against pinned DER roots.
+/// * [`CertPinPolicy::pinned_spki_sha256`]: the leaf's `SubjectPublicKeyInfo` (DER) hashes under
+///   SHA-256 to a pinned value. The key is trusted directly, so no chain is built; everything
+///   else about the leaf is checked as for the WebPKI (validity, no CA, `digitalSignature`,
+///   `serverAuth`, no unhandled critical extension, a `subjectAltName` for the server name, and
+///   the `CertificateVerify` signature under that key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertPinPolicy(CertPin);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CertPin {
+    WebPkiRoots(Vec<Vec<u8>>),
+    SpkiSha256(Vec<[u8; 32]>),
+}
+
+impl CertPinPolicy {
+    /// Pin these DER root certificates. Refuses an empty set and any root that does not parse.
+    pub fn pinned_webpki_roots(anchors: Vec<Vec<u8>>) -> Result<Self, ZkTlsError> {
+        if anchors.is_empty() {
+            return certificate("a WebPKI pin policy needs at least one root");
+        }
+        for anchor in &anchors {
+            tee_verify_core::x509_chain::parse_cert(anchor)
+                .map_err(|e| ZkTlsError::Handshake(format!("a pinned root does not parse: {e}")))?;
+        }
+        Ok(Self(CertPin::WebPkiRoots(anchors)))
+    }
+
+    /// Pin these SHA-256 hashes of leaf `SubjectPublicKeyInfo` DER. Refuses an empty set.
+    pub fn pinned_spki_sha256(pins: Vec<[u8; 32]>) -> Result<Self, ZkTlsError> {
+        if pins.is_empty() {
+            return certificate("an SPKI pin policy needs at least one pin");
+        }
+        Ok(Self(CertPin::SpkiSha256(pins)))
+    }
+
+    /// Check the server's certificate evidence under this policy at `now_unix_s`.
+    pub fn verify(&self, evidence: &ServerCertificateEvidence, now_unix_s: i64) -> Result<(), ZkTlsError> {
+        match &self.0 {
+            CertPin::WebPkiRoots(anchors) => {
+                verify_server_certificate(evidence, &ServerTrust { anchors: anchors.clone(), now_unix_s })
+            }
+            CertPin::SpkiSha256(pins) => verify_spki_pinned_certificate(evidence, pins, now_unix_s),
+        }
+    }
+}
+
+/// SHA-256 of a DER `SubjectPublicKeyInfo`, the value [`CertPinPolicy::pinned_spki_sha256`] pins.
+pub fn spki_sha256(spki_der: &[u8]) -> [u8; 32] {
+    sha256(spki_der)
+}
+
+/// A fixed TLS server identity for tests across the workspace: a P-256 root (`pathLen 0`) and an
+/// Ed25519 leaf it issued for `api.oracle.example`, `price.oracle.example` and
+/// `*.cdn.oracle.example` (`serverAuth`, `digitalSignature`, valid 1975..4096). The leaf's
+/// private key is public, so this identity authenticates nothing outside a test; it exists so
+/// that tests run the real [`CertPinPolicy`] path instead of a predicate. Ed25519 makes the
+/// `CertificateVerify` deterministic, so equal transcripts stay equal.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_server {
+    use super::{CertPinPolicy, HS_CERTIFICATE, HS_CERTIFICATE_VERIFY, SIG_ED25519, sha256};
+
+    const ROOT_DER_HEX: &str = concat!(
+        "3082018f30820135a0030201020214263d623d2cee9c5b8b9bb435fba2336f01e68f81300a06082a8648ce3d04030230",
+        "233121301f06035504030c1870616e7a6b2d7a6b746c73206669787475726520726f6f743020170d3735303130313030",
+        "303030305a180f34303936303130313030303030305a30233121301f06035504030c1870616e7a6b2d7a6b746c732066",
+        "69787475726520726f6f743059301306072a8648ce3d020106082a8648ce3d0301070342000426ee2475acb5b8a9e8c6",
+        "5092dc287711a12d8dc4beee79fd39bd9ed9694515aac19529040f183a4fcc3d41b01457ef4024ee0c46f53217dd4382",
+        "fb6b3b847a74a3453043300e0603551d0f0101ff040403020106301d0603551d0e041604146a3a8814812e0eb564ac48",
+        "2cad45199bc891e01830120603551d130101ff040830060101ff020100300a06082a8648ce3d04030203480030450221",
+        "00e66c4b57486c9245d12f940d253893f879929d61feac95f734e7fbaf255731c602200326c6ceb5f2d45bd6216fb5ed",
+        "500665c774551df8703ed7d5e7a370e2bbb6c7",
+    );
+    const LEAF_DER_HEX: &str = concat!(
+        "3082018e30820135a00302010202140b81c862681b712b3541770fcae748a931d6ef3c300a06082a8648ce3d04030230",
+        "233121301f06035504030c1870616e7a6b2d7a6b746c73206669787475726520726f6f743020170d3735303130313030",
+        "303030305a180f34303936303130313030303030305a30253123302106035504030c1a70616e7a6b2d7a6b746c732066",
+        "69787475726520736572766572302a300506032b65700321008146640f02493af4fbc54fe33388e75dc2c937ae0b7727",
+        "cc2b2afb1b75199a3ea372307030490603551d110442304082126170692e6f7261636c652e6578616d706c6582147072",
+        "6963652e6f7261636c652e6578616d706c6582142a2e63646e2e6f7261636c652e6578616d706c65300e0603551d0f01",
+        "01ff04040302078030130603551d25040c300a06082b06010505070301300a06082a8648ce3d04030203470030440220",
+        "6fbedaf583f8b99b3947ecb330ba01a7d4169a5e0367c304f781c19afdc0c9b902201bf9f194c87520dea83b4795585a",
+        "1c9e529eaa44df8af9cd012f503757cdb10e",
+    );
+    /// The leaf's Ed25519 seed (RFC 8032 secret key).
+    pub const LEAF_ED25519_SEED: [u8; 32] = [0x5E; 32];
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("fixture hex")).collect()
+    }
+
+    /// The root certificate (DER).
+    pub fn root_der() -> Vec<u8> {
+        unhex(ROOT_DER_HEX)
+    }
+
+    /// The leaf certificate (DER).
+    pub fn leaf_der() -> Vec<u8> {
+        unhex(LEAF_DER_HEX)
+    }
+
+    /// The policy pinning [`root_der`] as the one WebPKI root.
+    pub fn pin_policy() -> CertPinPolicy {
+        CertPinPolicy::pinned_webpki_roots(vec![root_der()]).expect("fixture root parses")
+    }
+
+    fn handshake_message(ty: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![ty, (body.len() >> 16) as u8, (body.len() >> 8) as u8, body.len() as u8];
+        m.extend_from_slice(body);
+        m
+    }
+
+    /// The server's `Certificate` (the leaf alone) and `CertificateVerify` (Ed25519 by the leaf
+    /// key) handshake messages, following `transcript_before_certificate` (`ClientHello ||
+    /// ServerHello || EncryptedExtensions`, whole messages).
+    pub fn certificate_messages(transcript_before_certificate: &[u8]) -> Vec<u8> {
+        let leaf = leaf_der();
+        let mut entry = Vec::with_capacity(leaf.len() + 5);
+        entry.extend_from_slice(&(leaf.len() as u32).to_be_bytes()[1..]);
+        entry.extend_from_slice(&leaf);
+        entry.extend_from_slice(&[0, 0]);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&(entry.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&entry);
+        let certificate = handshake_message(HS_CERTIFICATE, &body);
+
+        let mut transcript = transcript_before_certificate.to_vec();
+        transcript.extend_from_slice(&certificate);
+        let mut content = vec![0x20u8; 64];
+        content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+        content.push(0);
+        content.extend_from_slice(&sha256(&transcript));
+        use ed25519_dalek::Signer;
+        let signature = ed25519_dalek::SigningKey::from_bytes(&LEAF_ED25519_SEED).sign(&content).to_bytes();
+        let mut verify = SIG_ED25519.to_be_bytes().to_vec();
+        verify.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        verify.extend_from_slice(&signature);
+
+        let mut out = certificate;
+        out.extend_from_slice(&handshake_message(HS_CERTIFICATE_VERIFY, &verify));
+        out
+    }
 }
 
 fn certificate<T>(why: impl Into<String>) -> Result<T, ZkTlsError> {
@@ -511,44 +683,78 @@ fn dns_name_matches(pattern: &str, sni_hostname: &[u8]) -> bool {
 /// Check the server's chain and `CertificateVerify` natively, as a notary does before it signs
 /// anything about the session:
 ///
-/// * the chain, leaf first, verifies link by link to one of `trust.anchors` (the root sent or
-///   appended), every certificate valid at `trust.now_unix_s`, every issuer a CA within its path
-///   length ([`tee_verify_core::x509_chain::verify_chain`]);
-/// * the leaf is no CA, permits `digitalSignature` if it says, `serverAuth` if it names usages,
-///   and carries a `subjectAltName` `dNSName` matching the server name (no common-name fallback);
+/// * a path from the chain the server sent (leaf first) to one of `trust.anchors` verifies
+///   link by link, every certificate valid at `trust.now_unix_s`, every issuer a CA within its
+///   path length, and every RSA-PSS link under the hash, MGF1 and salt its `RSASSA-PSS-params`
+///   name (validated, never assumed); a prefix ending at or issued by an anchor is enough, so a
+///   trailing cross-certificate toward an unknown root does not refuse a good path
+///   ([`tee_verify_core::x509_chain::verify_server_auth_chain`]);
+/// * on that path the WebPKI server-authentication policy holds: the leaf **and every
+///   intermediate** that names extended key usages names `serverAuth` (or
+///   `anyExtendedKeyUsage`), every CA's `nameConstraints` hold for every certificate below it
+///   (`dNSName`/`iPAddress` subtrees evaluated, other forms fail closed), and no certificate
+///   below the anchor carries a critical extension the verifier does not evaluate;
+/// * the leaf is no CA, permits `digitalSignature` if it says, and carries a `subjectAltName`
+///   `dNSName` matching the server name (no common-name fallback);
 /// * the `CertificateVerify` signature verifies under the leaf key over `signed_content`, which
 ///   [`open_server_handshake_flight`] built from the transcript, for `ecdsa_secp256r1_sha256`,
 ///   `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha{256,384,512}` (modulus at least 2048 bits,
-///   salt as long as the hash) or `ed25519`. Any other scheme is refused.
+///   MGF1 over the scheme's hash, salt as long as the hash) or `ed25519`. Any other scheme is
+///   refused.
+///
+/// Revocation is not checked: a notary that fetched OCSP or CRLs per session would reveal the
+/// server name it is notarizing to the CA, and a relying party that needs revocation pins a
+/// fresh-enough `now_unix_s` window instead.
 pub fn verify_server_certificate(evidence: &ServerCertificateEvidence, trust: &ServerTrust) -> Result<(), ZkTlsError> {
-    use tee_verify_core::x509_chain::{check_end_entity_signing_leaf, parse_cert, verify_chain};
+    use tee_verify_core::x509_chain::{parse_cert, verify_server_auth_chain};
 
     let chain: Vec<&[u8]> = evidence.certificate_chain.iter().map(Vec::as_slice).collect();
-    let Some(&last) = chain.last() else {
+    if chain.is_empty() {
+        return certificate("the server sent no certificate");
+    }
+    verify_server_auth_chain(&chain, &trust.anchors, trust.now_unix_s).map_err(|e| {
+        ZkTlsError::Handshake(format!("the server's chain does not verify to a trust anchor at the notary's time: {e}"))
+    })?;
+    let leaf = parse_cert(chain[0]).map_err(ZkTlsError::Handshake)?;
+    verify_leaf_for_server(&leaf, evidence)
+}
+
+/// [`CertPinPolicy::pinned_spki_sha256`]: the leaf key itself is trusted, so the leaf is checked
+/// on its own at `now_unix_s` (validity, the end-entity and server-authentication rules, no
+/// unhandled critical extension) and then exactly as [`verify_server_certificate`] checks it.
+fn verify_spki_pinned_certificate(
+    evidence: &ServerCertificateEvidence,
+    pins: &[[u8; 32]],
+    now_unix_s: i64,
+) -> Result<(), ZkTlsError> {
+    use tee_verify_core::x509_chain::{check_server_auth_path, parse_cert};
+
+    let Some(leaf_der) = evidence.certificate_chain.first() else {
         return certificate("the server sent no certificate");
     };
-    let ends_in_anchor = trust.anchors.iter().any(|a| a.as_slice() == last);
-    let chained = if ends_in_anchor {
-        verify_chain(&chain, &trust.anchors, trust.now_unix_s).is_ok()
-    } else {
-        trust.anchors.iter().any(|anchor| {
-            let mut extended = chain.clone();
-            extended.push(anchor);
-            verify_chain(&extended, &trust.anchors, trust.now_unix_s).is_ok()
-        })
-    };
-    if !chained {
-        return certificate("the server's chain does not verify to a trust anchor at the notary's time");
+    let leaf = parse_cert(leaf_der).map_err(ZkTlsError::Handshake)?;
+    let digest = spki_sha256(leaf.public_key().raw);
+    if !pins.iter().any(|pin| *pin == digest) {
+        return certificate("the leaf's SubjectPublicKeyInfo matches no pinned SHA-256");
     }
+    let at = x509_parser::time::ASN1Time::from_timestamp(now_unix_s)
+        .map_err(|e| ZkTlsError::Handshake(format!("verification time: {e}")))?;
+    if !leaf.validity().is_valid_at(at) {
+        return certificate("the pinned leaf is not valid at the notary's time");
+    }
+    check_server_auth_path(core::slice::from_ref(&leaf)).map_err(ZkTlsError::Handshake)?;
+    verify_leaf_for_server(&leaf, evidence)
+}
 
-    let leaf = parse_cert(chain[0]).map_err(ZkTlsError::Handshake)?;
-    check_end_entity_signing_leaf(&leaf).map_err(ZkTlsError::Handshake)?;
-    match leaf.extended_key_usage() {
-        Ok(None) => {}
-        Ok(Some(eku)) if eku.value.server_auth || eku.value.any => {}
-        Ok(Some(_)) => return certificate("the leaf's extended key usage excludes serverAuth"),
-        Err(e) => return certificate(format!("a malformed leaf extended key usage: {e}")),
-    }
+/// The leaf rules both pin policies share: no CA, `digitalSignature` when `KeyUsage` speaks,
+/// a `subjectAltName` `dNSName` for the server name, and the `CertificateVerify` signature.
+fn verify_leaf_for_server(
+    leaf: &x509_parser::certificate::X509Certificate<'_>,
+    evidence: &ServerCertificateEvidence,
+) -> Result<(), ZkTlsError> {
+    use tee_verify_core::x509_chain::{PssHash, check_end_entity_signing_leaf, verify_rsa_pss};
+
+    check_end_entity_signing_leaf(leaf).map_err(ZkTlsError::Handshake)?;
     let names = match leaf.subject_alternative_name() {
         Ok(Some(san)) => san.value.general_names.clone(),
         Ok(None) => return certificate("the leaf names no subjectAltName"),
@@ -581,22 +787,23 @@ pub fn verify_server_certificate(evidence: &ServerCertificateEvidence, trust: &S
         scheme @ (SIG_RSA_PSS_RSAE_SHA256 | SIG_RSA_PSS_RSAE_SHA384 | SIG_RSA_PSS_RSAE_SHA512)
             if algorithm == OID_RSA_ENCRYPTION =>
         {
-            use rsa::pkcs1::DecodeRsaPublicKey;
-            use rsa::pss::{Signature, VerifyingKey};
-            use rsa::signature::Verifier;
-            use rsa::traits::PublicKeyParts;
-            let key = rsa::RsaPublicKey::from_pkcs1_der(key).map_err(|e| ZkTlsError::Handshake(format!("RSA leaf key: {e}")))?;
-            if key.size() < MIN_RSA_MODULUS_BYTES {
-                return certificate("the leaf's RSA modulus is below 2048 bits");
-            }
-            let Ok(sig) = Signature::try_from(signature) else {
-                return certificate("the CertificateVerify signature is not an RSA signature");
+            // RFC 8446 §4.2.3: `rsa_pss_rsae_*` fixes the hash, MGF1 over that hash, and a salt
+            // as long as the digest; the modulus floor is the verifier's.
+            let hash = match scheme {
+                SIG_RSA_PSS_RSAE_SHA256 => PssHash::Sha256,
+                SIG_RSA_PSS_RSAE_SHA384 => PssHash::Sha384,
+                _ => PssHash::Sha512,
             };
-            match scheme {
-                SIG_RSA_PSS_RSAE_SHA256 => VerifyingKey::<sha2::Sha256>::new(key).verify(message, &sig).is_ok(),
-                SIG_RSA_PSS_RSAE_SHA384 => VerifyingKey::<sha2::Sha384>::new(key).verify(message, &sig).is_ok(),
-                _ => VerifyingKey::<sha2::Sha512>::new(key).verify(message, &sig).is_ok(),
+            {
+                use rsa::pkcs1::DecodeRsaPublicKey;
+                use rsa::traits::PublicKeyParts;
+                let parsed = rsa::RsaPublicKey::from_pkcs1_der(key)
+                    .map_err(|e| ZkTlsError::Handshake(format!("RSA leaf key: {e}")))?;
+                if parsed.size() < MIN_RSA_MODULUS_BYTES {
+                    return certificate("the leaf's RSA modulus is below 2048 bits");
+                }
             }
+            verify_rsa_pss(hash, key, message, signature).is_ok()
         }
         SIG_ED25519 if algorithm == OID_ED25519 => {
             let (Ok(key), Ok(sig)) = (<&[u8; 32]>::try_from(key), <&[u8; 64]>::try_from(signature)) else {
@@ -614,7 +821,7 @@ pub fn verify_server_certificate(evidence: &ServerCertificateEvidence, trust: &S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -866,5 +1073,212 @@ mod tests {
         assert!(!dns_name_matches("*.example", b"oracle.example"));
         assert!(!dns_name_matches("a*.oracle.example", b"api.oracle.example"));
         assert!(!dns_name_matches("*.*.example", b"a.b.example"));
+    }
+
+    /// A root, an intermediate it issued (shaped by `intermediate`), and a leaf for `names` the
+    /// intermediate issued (shaped by `leaf`), with the leaf's key.
+    struct ThreeTier {
+        root_der: Vec<u8>,
+        intermediate_der: Vec<u8>,
+        leaf_der: Vec<u8>,
+        leaf_key: rcgen::KeyPair,
+    }
+
+    fn three_tier(
+        names: &[&str],
+        intermediate: impl FnOnce(&mut rcgen::CertificateParams),
+        leaf: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> ThreeTier {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
+        let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.distinguished_name.push(rcgen::DnType::CommonName, "zktls test root");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let root_der = root_params.self_signed(&root_key).unwrap().der().to_vec();
+        let inter_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut inter_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        inter_params.distinguished_name.push(rcgen::DnType::CommonName, "zktls test intermediate");
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        intermediate(&mut inter_params);
+        let intermediate_der =
+            inter_params.signed_by(&inter_key, &Issuer::from_params(&root_params, &root_key)).unwrap().der().to_vec();
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut leaf_params = CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+        leaf_params.distinguished_name.push(rcgen::DnType::CommonName, "zktls test leaf");
+        leaf(&mut leaf_params);
+        let leaf_der =
+            leaf_params.signed_by(&leaf_key, &Issuer::from_params(&inter_params, &inter_key)).unwrap().der().to_vec();
+        ThreeTier { root_der, intermediate_der, leaf_der, leaf_key }
+    }
+
+    impl ThreeTier {
+        fn evidence(&self, sni: &[u8]) -> ServerCertificateEvidence {
+            use rcgen::SigningKey;
+            let signed_content = certificate_verify_content(&[0x3C; 32]);
+            ServerCertificateEvidence {
+                sni_hostname: sni.to_vec(),
+                certificate_chain: vec![self.leaf_der.clone(), self.intermediate_der.clone()],
+                signature_scheme: SIG_ECDSA_SECP256R1_SHA256,
+                signature: self.leaf_key.sign(&signed_content).unwrap(),
+                signed_content,
+            }
+        }
+
+        fn verify(&self, sni: &[u8]) -> Result<(), ZkTlsError> {
+            verify_server_certificate(&self.evidence(sni), &ServerTrust { anchors: vec![self.root_der.clone()], now_unix_s: NOW })
+        }
+    }
+
+    const HOST: &[u8] = b"api.oracle.example";
+
+    #[test]
+    fn an_intermediate_whose_eku_excludes_server_auth_cannot_vouch_for_a_server() {
+        use rcgen::ExtendedKeyUsagePurpose as Eku;
+        // The leaf names no EKU (accepted on its own), but its issuer is restricted to clientAuth.
+        let client_only = three_tier(&["api.oracle.example"], |i| i.extended_key_usages = vec![Eku::ClientAuth], |_| {});
+        let refused = client_only.verify(HOST).unwrap_err();
+        assert!(format!("{refused:?}").contains("serverAuth"), "{refused:?}");
+        // Code signing and email protection alone are refused too.
+        let other = three_tier(&["api.oracle.example"], |i| i.extended_key_usages = vec![Eku::CodeSigning, Eku::EmailProtection], |_| {});
+        assert!(other.verify(HOST).is_err());
+        // serverAuth, anyExtendedKeyUsage, or no EKU at all on the intermediate are accepted.
+        for intermediate_eku in [vec![Eku::ServerAuth, Eku::ClientAuth], vec![Eku::Any], vec![]] {
+            let pki = three_tier(&["api.oracle.example"], |i| i.extended_key_usages = intermediate_eku, |_| {});
+            assert_eq!(pki.verify(HOST), Ok(()));
+        }
+        // A leaf whose own EKU is clientAuth is refused under a serverAuth intermediate.
+        let leaf_client = three_tier(&["api.oracle.example"], |_| {}, |l| l.extended_key_usages = vec![Eku::ClientAuth]);
+        assert!(leaf_client.verify(HOST).is_err());
+    }
+
+    #[test]
+    fn name_constraints_on_a_ca_bind_every_name_below_it() {
+        use rcgen::{GeneralSubtree, NameConstraints};
+        let constrained = |permitted: Vec<GeneralSubtree>, excluded: Vec<GeneralSubtree>| {
+            move |i: &mut rcgen::CertificateParams| {
+                i.name_constraints = Some(NameConstraints { permitted_subtrees: permitted, excluded_subtrees: excluded });
+            }
+        };
+        let dns = |d: &str| GeneralSubtree::DnsName(d.to_string());
+        // Excluded subtree covering the host: refused, although the chain itself verifies.
+        let excluded = three_tier(&["api.oracle.example"], constrained(vec![], vec![dns("oracle.example")]), |_| {});
+        let refused = excluded.verify(HOST).unwrap_err();
+        assert!(format!("{refused:?}").contains("excluded"), "{refused:?}");
+        // Permitted subtree elsewhere: refused. Inside: accepted.
+        let elsewhere = three_tier(&["api.oracle.example"], constrained(vec![dns("bank.example")], vec![]), |_| {});
+        assert!(elsewhere.verify(HOST).is_err());
+        let inside = three_tier(&["api.oracle.example"], constrained(vec![dns("oracle.example")], vec![]), |_| {});
+        assert_eq!(inside.verify(HOST), Ok(()));
+        // Every SAN counts, not only the one matching the server name: a second name outside the
+        // permitted subtree refuses the certificate for its in-subtree name too.
+        let smuggled =
+            three_tier(&["api.oracle.example", "login.bank.example"], constrained(vec![dns("oracle.example")], vec![]), |_| {});
+        assert!(smuggled.verify(HOST).is_err());
+        // A wildcard that could stand for an excluded host, or for a host outside a narrower
+        // permitted subtree, is refused.
+        let wild_excluded =
+            three_tier(&["*.cdn.oracle.example"], constrained(vec![], vec![dns("eu.cdn.oracle.example")]), |_| {});
+        assert!(wild_excluded.verify(b"us.cdn.oracle.example").is_err());
+        let wild_narrow =
+            three_tier(&["*.cdn.oracle.example"], constrained(vec![dns("eu.cdn.oracle.example")], vec![]), |_| {});
+        assert!(wild_narrow.verify(b"eu.cdn.oracle.example").is_err());
+        // A directoryName constraint is not evaluated, so it fails closed.
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::OrganizationName, "Oracle Example");
+        let directory = three_tier(&["api.oracle.example"], constrained(vec![GeneralSubtree::DirectoryName(dn)], vec![]), |_| {});
+        assert!(directory.verify(HOST).is_err());
+    }
+
+    #[test]
+    fn an_unhandled_critical_extension_fails_closed() {
+        let critical = three_tier(&["api.oracle.example"], |_| {}, |l| {
+            let mut ext = rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![0x05, 0x00]);
+            ext.set_criticality(true);
+            l.custom_extensions.push(ext);
+        });
+        assert!(critical.verify(HOST).is_err());
+        let noncritical = three_tier(&["api.oracle.example"], |_| {}, |l| {
+            l.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![0x05, 0x00]));
+        });
+        assert_eq!(noncritical.verify(HOST), Ok(()));
+    }
+
+    #[test]
+    fn a_trailing_cross_certificate_toward_an_unknown_root_does_not_refuse_a_good_path() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
+        let pki = three_tier(&["api.oracle.example"], |_| {}, |_| {});
+        // An old root nobody pins cross-signs a certificate with the trusted root's subject.
+        let old_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut old = CertificateParams::new(Vec::<String>::new()).unwrap();
+        old.distinguished_name.push(rcgen::DnType::CommonName, "zktls retired root");
+        old.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        old.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let cross_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut cross = CertificateParams::new(Vec::<String>::new()).unwrap();
+        cross.distinguished_name.push(rcgen::DnType::CommonName, "zktls test root");
+        cross.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        cross.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let cross_der = cross.signed_by(&cross_key, &Issuer::from_params(&old, &old_key)).unwrap().der().to_vec();
+        let mut evidence = pki.evidence(HOST);
+        evidence.certificate_chain.push(cross_der);
+        let trust = ServerTrust { anchors: vec![pki.root_der.clone()], now_unix_s: NOW };
+        assert_eq!(verify_server_certificate(&evidence, &trust), Ok(()));
+        // The EKU and name rules still hold on the path that was found.
+        let restricted = three_tier(&["api.oracle.example"], |i| i.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth], |_| {});
+        let mut evidence = restricted.evidence(HOST);
+        evidence.certificate_chain.push(restricted.root_der.clone());
+        let trust = ServerTrust { anchors: vec![restricted.root_der.clone()], now_unix_s: NOW };
+        assert!(verify_server_certificate(&evidence, &trust).is_err());
+    }
+
+    #[test]
+    fn a_cert_pin_policy_is_a_real_verifier_and_refuses_what_it_does_not_pin() {
+        let pki = three_tier(&["api.oracle.example"], |_| {}, |_| {});
+        let evidence = pki.evidence(HOST);
+        // Constructors refuse empty pin sets and unparsable roots.
+        assert!(CertPinPolicy::pinned_webpki_roots(vec![]).is_err());
+        assert!(CertPinPolicy::pinned_webpki_roots(vec![vec![0x30, 0x00]]).is_err());
+        assert!(CertPinPolicy::pinned_spki_sha256(vec![]).is_err());
+        // Pinned WebPKI roots: the full chain policy, at the caller's time.
+        let roots = CertPinPolicy::pinned_webpki_roots(vec![pki.root_der.clone()]).unwrap();
+        assert_eq!(roots.verify(&evidence, NOW), Ok(()));
+        assert!(roots.verify(&evidence, 4_200_000_000_000).is_err());
+        assert!(roots.verify(&pki.evidence(b"evil.oracle.example"), NOW).is_err());
+        let stranger = CertPinPolicy::pinned_webpki_roots(vec![test_pki(&["api.oracle.example"], false).root_der]).unwrap();
+        assert!(stranger.verify(&evidence, NOW).is_err());
+        // Pinned SPKI: the leaf key is trusted directly, every leaf rule still applies.
+        let leaf = tee_verify_core::x509_chain::parse_cert(&pki.leaf_der).unwrap();
+        let pin = spki_sha256(leaf.public_key().raw);
+        let spki = CertPinPolicy::pinned_spki_sha256(vec![[0xAB; 32], pin]).unwrap();
+        assert_eq!(spki.verify(&evidence, NOW), Ok(()));
+        assert!(spki.verify(&pki.evidence(b"evil.oracle.example"), NOW).is_err());
+        assert!(spki.verify(&evidence, 4_200_000_000_000).is_err());
+        let mut forged = evidence.clone();
+        forged.signed_content[70] ^= 1;
+        assert!(spki.verify(&forged, NOW).is_err());
+        let other = CertPinPolicy::pinned_spki_sha256(vec![[0xAB; 32]]).unwrap();
+        assert!(other.verify(&evidence, NOW).is_err());
+    }
+
+    #[test]
+    fn the_fixture_server_identity_passes_the_real_policy() {
+        let transcript = b"ClientHello||ServerHello||EncryptedExtensions";
+        let messages = test_server::certificate_messages(transcript);
+        let mut c = Cursor { bytes: &messages };
+        let (cert_end, _) = next_flight_message(&mut c, messages.len(), HS_CERTIFICATE).unwrap();
+        let (_, verify) = next_flight_message(&mut c, messages.len(), HS_CERTIFICATE_VERIFY).unwrap();
+        let mut signed_content = certificate_verify_content(&sha256(&[&transcript[..], &messages[..cert_end]].concat()));
+        let evidence = ServerCertificateEvidence {
+            sni_hostname: HOST.to_vec(),
+            certificate_chain: vec![test_server::leaf_der()],
+            signature_scheme: SIG_ED25519,
+            signature: verify[4..].to_vec(),
+            signed_content: signed_content.clone(),
+        };
+        assert_eq!(test_server::pin_policy().verify(&evidence, NOW), Ok(()));
+        signed_content[64] ^= 1;
+        assert!(test_server::pin_policy().verify(&ServerCertificateEvidence { signed_content, ..evidence }, NOW).is_err());
     }
 }

@@ -133,6 +133,7 @@ import PanZk.Bushel.Footprint
 import PanZk.Bushel.HolExport
 import PanZk.Bushel.Examples
 import PanZk.Bushel.CompiledExamples
+import PanZk.Bushel.TabStepEmit
 import PanZk.Bushel.SparseCompile
 import PanZk.Bushel.SaltedLeafSlab
 import PanZk.Bushel.Teeth
@@ -165,6 +166,8 @@ import PanZk.Bushel.CommonsMindModel
 import PanZk.Bushel.PrefixSpineSlabEmit
 import PanZk.Bushel.IdealVatWorld
 import PanZk.Bushel.RefinementContract
+import PanZk.Bushel.VatProofs.CarrierInstances
+import PanZk.Bushel.VatProofs.CommonsMindSimulation
 import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Authmesh.PoolSpendSlabEmit
 import PanZk.Bushel.HolDerivExport

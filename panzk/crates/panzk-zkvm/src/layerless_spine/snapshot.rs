@@ -426,6 +426,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             mortal_ring,
             dpwt_chain,
             workers,
+            validator_now_ms: base.validator_now_ms,
             bushel_host,
             tip_hash,
             proof_policy,

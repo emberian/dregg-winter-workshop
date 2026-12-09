@@ -726,8 +726,8 @@ pub(crate) mod tests {
         };
         use panzk_zktls::{
             NotaryObservation, SessionRequestOpening, SessionResponseOpening, ThresholdNotary,
-            ThresholdSessionAttestation, Tls13Direction, WireRecord, deal_handshake_secret, prove_session_exchange,
-            reconstruct_handshake_secret,
+            ThresholdSessionAttestation, Tls13Direction, WireRecord, prove_session_exchange, reconstruct_handshake_secret,
+            reshare_handshake_secret,
         };
 
         const HANDSHAKE_SECRET: [u8; 32] = [0x42; 32];
@@ -786,8 +786,9 @@ pub(crate) mod tests {
             let server_hello = msg(2, &sh);
             let shts = server_handshake_traffic_secret(&HANDSHAKE_SECRET, &sha256(&[client_hello.clone(), server_hello.clone()].concat()));
             let mut plain = msg(8, &[0, 0]);
-            plain.extend_from_slice(&msg(11, &[0, 0, 0, 8, 0, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0]));
-            plain.extend_from_slice(&msg(15, &[0x04, 0x03, 0, 2, 0xDE, 0xAD]));
+            plain.extend_from_slice(&panzk_zktls::key_schedule::test_server::certificate_messages(
+                &[client_hello.as_slice(), server_hello.as_slice(), plain.as_slice()].concat(),
+            ));
             let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
             transcript.extend_from_slice(&plain);
             let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
@@ -818,13 +819,26 @@ pub(crate) mod tests {
             let (observation, shts) = session();
             let keys: Vec<_> = (0..n).map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x60 + i as u8; 32])).collect();
             let committee = NotaryCommittee::new(t, keys.iter().map(|(pk, _)| proxy_key_hash(pk)).collect()).unwrap();
-            let dealing = deal_handshake_secret(&HANDSHAKE_SECRET, &committee, &mut XofRng::from_seed([0x5E; 32]));
+            // The seats' XOR shares of this fixture's handshake secret, as the dealerless handshake
+            // leaves them, reshared to the committee with no dealer.
+            let mut seat_rngs: Vec<XofRng> = (0..n).map(|i| XofRng::from_seed([0x5E ^ i as u8; 32])).collect();
+            let mut xor_shares = vec![HANDSHAKE_SECRET];
+            for rng in &mut seat_rngs[1..] {
+                let mut share = [0u8; 32];
+                rng.fill(&mut share);
+                for (first, s) in xor_shares[0].iter_mut().zip(share) {
+                    *first ^= s;
+                }
+                xor_shares.push(share);
+            }
+            let dealing = reshare_handshake_secret(&xor_shares, &committee, &mut seat_rngs).unwrap();
             let mut members: Vec<ThresholdNotary> =
                 keys.iter().zip(&dealing.shares).map(|((pk, _), share)| ThresholdNotary::new(pk.clone(), share.clone())).collect();
+            let certificates = panzk_zktls::key_schedule::test_server::pin_policy();
             let signatures: Vec<_> = (0..t)
                 .map(|i| {
                     members[i]
-                        .sign_exchange(&committee, &dealing.commitments, &observation, &shts, NOW, NOW, 30, |e| e.sni_hostname == SNI, |m, c| {
+                        .sign_exchange(&committee, &dealing.commitments, &observation, &shts, NOW, NOW, 30, &certificates, |m, c| {
                             ml_dsa_sign_deterministic(&keys[i].1, m, c)
                         })
                         .unwrap()
