@@ -3619,7 +3619,15 @@ mod tests {
                 .to_compact()
         };
 
+        // Relays refuse cells more than one tick ahead of their clock, so both gateways' clocks
+        // move to each tick before it is used.
+        let advance = |tick: u64| {
+            gw0.conveyor.advance_tick(tick);
+            gw1.conveyor.advance_tick(tick);
+        };
+
         // 1. Wrong-relay DRGSTMP2 stamp MUST be rejected by gateway 1000!
+        advance(1);
         let wrong_relay_stamp = issue(2000);
         assert!(matches!(
             onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 1, class, &wrong_relay_stamp, b"unauthorized"),
@@ -3632,11 +3640,13 @@ mod tests {
         let sealed = seal(&key, 55, &secret_msg);
         let post_s0 = issue(1000);
         let post_s1 = issue(2000);
+        advance(2);
         let r0 = onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 2, class, &post_s0, &sealed).unwrap();
         let r1 = onion_post(&mut cli1, &circuit1, &gw1.worker_pk, 2, class, &post_s1, &sealed).unwrap();
         assert_eq!(r0, r1);
 
         // 3. Double-spending the exact same DRGSTMP2 stamp MUST be rejected!
+        advance(3);
         assert!(matches!(
             onion_post(&mut cli0, &circuit0, &gw0.worker_pk, 3, class, &post_s0, b"replay"),
             Err(DropError::Stamp(StampError::InvalidSignature))
@@ -3647,6 +3657,7 @@ mod tests {
         rep1.rollover_direct().unwrap();
         let mut rng = os_rng();
         let retry = FixedCadenceRetryPolicy::new(Duration::from_millis(15), 2);
+        advance(10);
         let picked = onion_pickup_dpf(
             [&mut cli0, &mut cli1],
             [retry_circuits0.as_slice(), retry_circuits1.as_slice()],
@@ -3664,6 +3675,7 @@ mod tests {
 
         // 4b. Single-server StreamReinsPIRe-PIR pickup over the exact same 3-hop HORNET Conveyor!
         let hint_55 = StreamRlweHint::from_bytes(&rep0.rlwe_for_epoch(Some(55)).unwrap().hint_bytes).unwrap();
+        advance(20);
         let picked_rlwe = onion_pickup_rlwe(
             &mut cli0,
             &retry_circuits0,
@@ -3705,8 +3717,11 @@ mod tests {
         gw1.shutdown();
     }
 
+    /// The entry relay hands a session one fixed-size reply cell per frame it forwarded, so reply
+    /// volume on the client link is a function of forward volume alone: identical across real,
+    /// cover, `PIR`, and error cells, and never the whole cohort batch per session.
     #[test]
-    fn onion_gateway_emits_identical_reply_batch_count_and_wire_bytes_across_zero_one_and_full_cohort() {
+    fn onion_gateway_reply_volume_tracks_only_forward_volume_across_real_cover_and_error_cells() {
         use std::collections::BTreeSet;
         use std::sync::atomic::Ordering;
         use dregg_onion::conveyor::pack_sealed_e2e_cover_cell;
@@ -3717,7 +3732,6 @@ mod tests {
         let cohort_size = CohortSize::B32.as_usize();
         let class = CellClass::Stamped512KiB;
         let expected_bwd_wire = class.backward_wire_bytes();
-        let expected_total_wire = 4 + cohort_size * (4 + expected_bwd_wire);
 
         let rep = Arc::new(Replica::with_rlwe_params(
             Board::new(stamp_epoch, 64, 4096).unwrap(),
@@ -3786,15 +3800,12 @@ mod tests {
             (circuit.build_forward(tick_id, &cell), state)
         };
 
-        let assert_uniform_batch = |label: &str, replies: &[BackwardPacket], wire_bytes: usize| {
+        let assert_reply_volume = |label: &str, sent: usize, replies: &[BackwardPacket], wire_bytes: usize| {
+            assert_eq!(replies.len(), sent, "{label}: one reply cell per forwarded frame");
             assert_eq!(
-                replies.len(),
-                cohort_size,
-                "{label}: reply batch count must equal cohort size {cohort_size}"
-            );
-            assert_eq!(
-                wire_bytes, expected_total_wire,
-                "{label}: total TCP reply wire bytes must be strictly constant"
+                wire_bytes,
+                4 + sent * (4 + expected_bwd_wire),
+                "{label}: reply wire bytes are fixed by the forwarded frame count"
             );
             let mut ivs = BTreeSet::new();
             for (idx, bwd) in replies.iter().enumerate() {
@@ -3818,9 +3829,12 @@ mod tests {
         let mut cli = gw.conveyor.connect().unwrap();
         let mut rng = os_rng();
 
-        // 1. 0 real queries (empty submission -> all 32 slots filled with R_2 cover frames).
-        let (rep_zero, wire_zero) = cli.send_tick_measured(1, &[]).unwrap();
-        assert_uniform_batch("0 real queries (idle)", &rep_zero, wire_zero);
+        // 1. An empty submission authenticates nothing: a 20 B sentinel, no reply cells to amplify.
+        gw.conveyor.advance_tick(1);
+        assert_eq!(
+            cli.send_tick_measured(1, &[]).unwrap_err(),
+            dregg_onion::conveyor::ConveyorError::Unauthenticated { tick: 1 }
+        );
 
         // 2. 0 real queries (32 explicit client cover cells, sealed E2E to worker_pk).
         let cover_frames: Vec<_> = (0..cohort_size)
@@ -3830,13 +3844,15 @@ mod tests {
                 circuits[i].build_forward(2, &cov)
             })
             .collect();
+        gw.conveyor.advance_tick(2);
         let (rep_cov, wire_cov) = cli.send_tick_measured(2, &cover_frames).unwrap();
-        assert_uniform_batch("0 real queries (32 client cover cells)", &rep_cov, wire_cov);
+        assert_reply_volume("0 real queries (32 client cover cells)", cohort_size, &rep_cov, wire_cov);
 
         // 3. 1 real OP_POST query (+ 31 cover slots).
         let (f_post, st_post) = mk_onion_frame(&circuits[0], 3, &s_post, ONION_OP_POST, b"one-post");
+        gw.conveyor.advance_tick(3);
         let (rep_one_post, wire_one_post) = cli.send_tick_measured(3, &[f_post]).unwrap();
-        assert_uniform_batch("1 real OP_POST", &rep_one_post, wire_one_post);
+        assert_reply_volume("1 real OP_POST", 1, &rep_one_post, wire_one_post);
         let post_matches: Vec<_> = rep_one_post
             .iter()
             .filter_map(|b| unpack_reply_cell(class, &circuits[0].open_surb_reply(&st_post, b).ok()?).ok()?)
@@ -3851,8 +3867,9 @@ mod tests {
         dpf_body.extend_from_slice(&seed_receipt.epoch.to_le_bytes());
         dpf_body.extend_from_slice(&k0.to_bytes());
         let (f_dpf, st_dpf) = mk_onion_frame(&circuits[1], 4, &s_dpf, ONION_OP_PIR_DPF, &dpf_body);
+        gw.conveyor.advance_tick(4);
         let (rep_one_dpf, wire_one_dpf) = cli.send_tick_measured(4, &[f_dpf]).unwrap();
-        assert_uniform_batch("1 real OP_PIR_DPF", &rep_one_dpf, wire_one_dpf);
+        assert_reply_volume("1 real OP_PIR_DPF", 1, &rep_one_dpf, wire_one_dpf);
         let dpf_matches: Vec<_> = rep_one_dpf
             .iter()
             .filter_map(|b| unpack_reply_cell(class, &circuits[1].open_surb_reply(&st_dpf, b).ok()?).ok()?)
@@ -3863,8 +3880,9 @@ mod tests {
 
         // 5. 1 rejected-stamp query (+ 31 cover slots) — error reply ALSO padded to identical wire size!
         let (f_rej, st_rej) = mk_onion_frame(&circuits[2], 5, &wrong_stamp, ONION_OP_POST, b"bad");
+        gw.conveyor.advance_tick(5);
         let (rep_one_rej, wire_one_rej) = cli.send_tick_measured(5, &[f_rej]).unwrap();
-        assert_uniform_batch("1 rejected-stamp query", &rep_one_rej, wire_one_rej);
+        assert_reply_volume("1 rejected-stamp query", 1, &rep_one_rej, wire_one_rej);
         let rej_matches: Vec<_> = rep_one_rej
             .iter()
             .filter_map(|b| unpack_reply_cell(class, &circuits[2].open_surb_reply(&st_rej, b).ok()?).ok()?)
@@ -3894,8 +3912,9 @@ mod tests {
             full_frames.push(frame);
             full_states.push((slot, state));
         }
+        gw.conveyor.advance_tick(6);
         let (rep_full, wire_full) = cli.send_tick_measured(6, &full_frames).unwrap();
-        assert_uniform_batch("full 32-member real cohort", &rep_full, wire_full);
+        assert_reply_volume("full 32-member real cohort", cohort_size, &rep_full, wire_full);
 
         // All 32 honest cohort members recover their exact authenticated replies!
         for (slot, state) in &full_states {
@@ -3915,12 +3934,10 @@ mod tests {
             }
         }
 
-        // Exact wire-level indistinguishability across 0, 1, and B real queries!
-        assert_eq!(wire_zero, wire_cov);
-        assert_eq!(wire_zero, wire_one_post);
-        assert_eq!(wire_zero, wire_one_dpf);
-        assert_eq!(wire_zero, wire_one_rej);
-        assert_eq!(wire_zero, wire_full);
+        // Same forward volume, same reply bytes: real vs cover, POST vs PIR vs stamp error.
+        assert_eq!(wire_one_post, wire_one_dpf);
+        assert_eq!(wire_one_post, wire_one_rej);
+        assert_eq!(wire_cov, wire_full);
         assert_eq!(gw.conveyor.r3_drop_count.load(Ordering::Relaxed), 0);
 
         // Bonus DoS guard regression: absurd q_count = u32::MAX in /pir-dpf-batch must return 400 without OOM panic.

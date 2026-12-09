@@ -1071,6 +1071,9 @@ impl RelayNode {
     /// epoch-rotated pre-screen cookie MAC (rejecting unauthenticated floods with zero KEM work),
     /// then decapsulating under the matched epoch's `MlKem768DecapsKey` and opening the inner
     /// `SV_i`-sealed `FSHeader`.
+    ///
+    /// Also returns the relay-local [`RelayCircuitTag`] the pre-screen matched: both directions
+    /// of one circuit resolve to the same tag.
     fn open_fs_wire(
         &self,
         wire_fs: &[u8],
@@ -1078,7 +1081,7 @@ impl RelayNode {
         tick_id: u64,
         cohort_id: u32,
         iv: &[u8; 12],
-    ) -> Result<FsPlain, HornetError> {
+    ) -> Result<(FsPlain, RelayCircuitTag), HornetError> {
         if wire_fs.len() != FS_WIRE_LEN {
             return Err(HornetError::FsLengthMismatch);
         }
@@ -1141,7 +1144,7 @@ impl RelayNode {
             // The sender held this circuit's cookie and still failed: count it against the circuit.
             self.preauth.lock().unwrap_or_else(|e| e.into_inner()).strike(&circuit_tag);
         }
-        opened
+        opened.map(|fs| (fs, RelayCircuitTag(circuit_tag)))
     }
 
     /// Process 1 hop of the 3-hop post-quantum hybrid `ML-KEM-768 + Decaf448` setup without a pass.
@@ -1365,7 +1368,7 @@ impl RelayNode {
         work: &mut Vec<u8>,
     ) -> Result<u32, HornetError> {
         self.process_forward_scratch_inner(pkt, Some(tick_seen), work, None)
-            .map(|(next_hop, _)| next_hop)
+            .map(|(next_hop, _, _)| next_hop)
     }
 
     /// [`Self::process_forward_scratch`] for a relay that meters what it forwards: also returns
@@ -1379,7 +1382,7 @@ impl RelayNode {
         work: &mut Vec<u8>,
     ) -> Result<(u32, [u8; 32]), HornetError> {
         let mut session = [0u8; 32];
-        let (next_hop, _) = self.process_forward_scratch_inner(pkt, Some(tick_seen), work, Some(&mut session))?;
+        let (next_hop, _, _) = self.process_forward_scratch_inner(pkt, Some(tick_seen), work, Some(&mut session))?;
         Ok((next_hop, session))
     }
 
@@ -1390,6 +1393,7 @@ impl RelayNode {
         work: &mut Vec<u8>,
     ) -> Result<(u32, [u8; 16]), HornetError> {
         self.process_forward_scratch_inner(pkt, None, work, None)
+            .map(|(next_hop, token, _)| (next_hop, token))
     }
 
     #[inline]
@@ -1399,9 +1403,9 @@ impl RelayNode {
         tick_seen: Option<&mut TickDedupSet>,
         work: &mut Vec<u8>,
         pay_session: Option<&mut [u8; 32]>,
-    ) -> Result<(u32, [u8; 16]), HornetError> {
+    ) -> Result<(u32, [u8; 16], RelayCircuitTag), HornetError> {
         let _ = self.advance_tick_from_clock();
-        let fs = self.open_fs_wire(
+        let (fs, circuit) = self.open_fs_wire(
             &pkt.ahdr[..FS_WIRE_LEN],
             0,
             pkt.tick_id,
@@ -1469,12 +1473,12 @@ impl RelayNode {
             *out = derive_relay_pay_session(&fs.k_i);
         }
 
-        Ok((fs.next_hop_id, tick_token))
+        Ok((fs.next_hop_id, tick_token, circuit))
     }
 
     #[inline]
     pub fn process_backward_in_place(&self, pkt: &mut BackwardPacket) -> Result<u32, HornetError> {
-        self.process_backward_inner(pkt, None)
+        self.process_backward_inner(pkt, None).map(|(next_hop, _)| next_hop)
     }
 
     #[inline]
@@ -1484,16 +1488,19 @@ impl RelayNode {
         tick_seen: &mut TickDedupSet,
     ) -> Result<u32, HornetError> {
         self.process_backward_inner(pkt, Some(tick_seen))
+            .map(|(next_hop, _)| next_hop)
     }
 
+    /// One backward hop; also returns this relay's [`RelayCircuitTag`] for the packet's circuit,
+    /// the same tag its forward packets resolve to here.
     #[inline]
-    fn process_backward_inner(
+    pub(crate) fn process_backward_inner(
         &self,
         pkt: &mut BackwardPacket,
         tick_seen: Option<&mut TickDedupSet>,
-    ) -> Result<u32, HornetError> {
+    ) -> Result<(u32, RelayCircuitTag), HornetError> {
         let _ = self.advance_tick_from_clock();
-        let fs = self.open_fs_wire(
+        let (fs, circuit) = self.open_fs_wire(
             &pkt.ahdr[..FS_WIRE_LEN],
             1,
             pkt.tick_id,
@@ -1564,7 +1571,7 @@ impl RelayNode {
         let pad = prg_pad_bwd(&fs.k_i, pkt.tick_id, &pkt.iv);
         pkt.ahdr[rest_len..].copy_from_slice(&pad);
         pkt.iv = derive_next_iv(&fs.k_i, &pkt.iv);
-        Ok(fs.next_hop_id)
+        Ok((fs.next_hop_id, circuit))
     }
 }
 
@@ -1592,6 +1599,12 @@ impl NestedSetupHopOutput {
         nested_setup_seal(&self.reply_key, &plain)
     }
 }
+
+/// A relay's own handle for one circuit: the random tag it registered at setup, keyed in its
+/// pre-screen table for both directions. Never leaves the relay; it only names what the relay
+/// already links (both `FS` directions of a circuit open under that circuit's one cookie).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RelayCircuitTag([u8; 16]);
 
 #[derive(Clone, Debug)]
 struct FsPlain {

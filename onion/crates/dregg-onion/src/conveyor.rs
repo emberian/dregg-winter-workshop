@@ -19,7 +19,7 @@
 //!   relays for in-process testing and simulation; production deployments wrap inter-relay links in
 //!   authenticated `DRGNET01` channels and apply pre-session connection rate-limiting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -37,8 +37,8 @@ use crate::hornet::{
     build_surb_envelope_from_bwd_hops, open_worker_payload, open_worker_payload_anonymous,
     seal_bwd_first_slot_mac, seal_fs_wire, seal_r1_cover_backward_auth, seal_worker_payload,
     seal_worker_payload_anonymous, setup_single_hop_pq, BackwardPacket, ClientCircuit, Decaf448Point,
-    Decaf448Scalar, ForwardPacket, HornetError, PendingPqSetup, RelayNode, RelayOnionPublicKey,
-    SurbEnvelope, SurbState, TickDedupSet, WorkerKeypair, WorkerPublicKey, ALPHA_LEN, BWD_AHDR_LEN,
+    Decaf448Scalar, ForwardPacket, HornetError, PendingPqSetup, RelayCircuitTag, RelayNode,
+    RelayOnionPublicKey, SurbEnvelope, SurbState, TickDedupSet, WorkerKeypair, WorkerPublicKey, ALPHA_LEN, BWD_AHDR_LEN,
     BWD_WIRE_HDR_LEN, FS_SEALED_LEN, FS_WIRE_LEN, FWD_AHDR_LEN, FWD_SLOT_LEN, FWD_WIRE_HDR_LEN,
     HOPS, MLKEM_CT_LEN, SURB_E2E_TAG_LEN, SURB_ENVELOPE_LEN, WORKER_E2E_OVERHEAD,
     WORKER_SEALED_OVERHEAD,
@@ -195,8 +195,6 @@ pub enum ConveyorError {
     /// `R_1` authenticated no packet of the submission for `tick`: it answers with a `20 B`
     /// sentinel, never with a reply batch an unauthenticated sender could amplify.
     Unauthenticated { tick: u64 },
-    /// `R_1`'s reply egress budget for `tick` is spent by the submissions already waiting on it.
-    ReplyBudgetExceeded { tick: u64 },
     /// An authenticated packet whose circuit is not a member of the entry relay's sticky cohort.
     NotCohortMember,
     Hornet(HornetError),
@@ -1388,7 +1386,7 @@ impl ConveyorEntryBatcher {
         tick: u64,
         min_allowed: u64,
         pkt: &mut ForwardPacket,
-    ) -> Result<u32, ConveyorError> {
+    ) -> Result<(u32, RelayCircuitTag), ConveyorError> {
         let mut session = [0u8; 32];
         if let Some(slot_idx) = self.find_window_slot(tick) {
             match self.relay.process_forward_scratch_inner(
@@ -1397,9 +1395,9 @@ impl ConveyorEntryBatcher {
                 &mut self.work,
                 Some(&mut session),
             ) {
-                Ok((next_hop, _)) => {
+                Ok((next_hop, _, circuit)) => {
                     self.admits_member(&session)?;
-                    Ok(next_hop)
+                    Ok((next_hop, circuit))
                 }
                 Err(HornetError::DuplicateSlotInTick) => {
                     self.replay_rejected += 1;
@@ -1417,14 +1415,14 @@ impl ConveyorEntryBatcher {
                 .relay
                 .process_forward_scratch_inner(pkt, None, &mut self.work, Some(&mut session))
             {
-                Ok((next_hop, token)) => {
+                Ok((next_hop, token, circuit)) => {
                     // A non-member never opens a window slot or moves the high-water tick.
                     self.admits_member(&session)?;
                     let slot_idx = self.ensure_window_slot(tick, min_allowed);
                     self.window_seen[slot_idx].1.insert(&token);
                     self.high_water_tick =
                         Some(self.high_water_tick.map_or(tick, |hw| hw.max(tick)));
-                    Ok(next_hop)
+                    Ok((next_hop, circuit))
                 }
                 Err(e) => {
                     self.malformed_rejected += 1;
@@ -1497,7 +1495,7 @@ impl ConveyorEntryBatcher {
                 batch_tick: batch_tick_id,
             });
         }
-        self.ingest_in_window(pkt.tick_id, min_allowed, pkt)
+        self.ingest_in_window(pkt.tick_id, min_allowed, pkt).map(|(next_hop, _)| next_hop)
     }
 
     /// Verify and unwrap a standalone forward packet within `[now - MAX_TICK_SKEW, now + MAX_TICK_LEAD]`.
@@ -1508,16 +1506,18 @@ impl ConveyorEntryBatcher {
     pub fn ingest_packet(&mut self, pkt: &mut ForwardPacket) -> Result<u32, ConveyorError> {
         let tick = pkt.tick_id;
         let min_allowed = self.check_tick_window(tick)?;
-        self.ingest_in_window(tick, min_allowed, pkt)
+        self.ingest_in_window(tick, min_allowed, pkt).map(|(next_hop, _)| next_hop)
     }
 
     /// Authenticate and unwrap one packet belonging to a candidate `batch_tick_id` batch without
     /// advancing `high_water_tick` or allocating a window slot until an authentic packet verifies.
+    /// Also returns this relay's [`RelayCircuitTag`] for the packet's circuit, which `R_1` uses to
+    /// hand the circuit's reply back to the session that submitted it.
     pub(crate) fn ingest_authenticated_batch_packet(
         &mut self,
         batch_tick_id: u64,
         pkt: &mut ForwardPacket,
-    ) -> Result<u32, ConveyorError> {
+    ) -> Result<(u32, RelayCircuitTag), ConveyorError> {
         let min_allowed = self.check_tick_window(batch_tick_id)?;
         if pkt.tick_id != batch_tick_id {
             let _ = self.check_tick_window(pkt.tick_id)?;
@@ -1554,59 +1554,6 @@ impl ConveyorEntryBatcher {
             }
         }
         Ok(accepted)
-    }
-
-    /// Check whether a candidate strictly-newer `batch_tick_id` wire submission passes
-    /// `check_tick_window` and contains at least one authentic `FS_1 + Poly1305` packet for
-    /// `batch_tick_id`, WITHOUT advancing `high_water_tick` or mutating `window_seen`.
-    ///
-    /// Used by `R_1`'s tick-deadline mixer before flushing an in-flight earlier tick window so an
-    /// unauthenticated or out-of-lead future-tick flood can never prematurely flush an open cohort
-    /// mixing window. When this returns `false`, rejection counters have already been accounted for.
-    pub(crate) fn preview_newer_tick_has_authentic_packet(
-        &mut self,
-        batch_tick_id: u64,
-        raw_frames: &[Vec<u8>],
-    ) -> (bool, u64, u64) {
-        let min_allowed = match self.check_tick_window(batch_tick_id) {
-            Ok(min_allowed) => min_allowed,
-            Err(ConveyorError::StaleTick { .. }) => return (false, raw_frames.len() as u64, 0),
-            Err(_) => return (false, 0, raw_frames.len() as u64),
-        };
-        for raw in raw_frames {
-            if let Ok(mut pkt) = ForwardPacket::from_wire(raw) {
-                let mut session = [0u8; 32];
-                if pkt.tick_id == batch_tick_id
-                    && self
-                        .relay
-                        .process_forward_scratch_inner(&mut pkt, None, &mut self.work, Some(&mut session))
-                        .is_ok()
-                    && self.cohort_guard.as_ref().is_none_or(|g| g.is_member(&session))
-                {
-                    return (true, 0, 0);
-                }
-            }
-        }
-        let mut stales = 0u64;
-        let mut drops = 0u64;
-        for raw in raw_frames {
-            match ForwardPacket::from_wire(raw) {
-                Ok(pkt) => {
-                    if pkt.tick_id < min_allowed {
-                        self.stale_tick_rejected += 1;
-                        stales += 1;
-                    } else {
-                        self.malformed_rejected += 1;
-                        drops += 1;
-                    }
-                }
-                Err(_) => {
-                    self.malformed_rejected += 1;
-                    drops += 1;
-                }
-            }
-        }
-        (false, stales, drops)
     }
 }
 
@@ -1887,10 +1834,6 @@ const BWD_SENTINEL_STALE_TICK: u32 = u32::MAX;
 const BWD_SENTINEL_EPOCH_CLOSED: u32 = u32::MAX - 1;
 /// Wire sentinel in `R_1 -> Client` response header indicating [`ConveyorError::Unauthenticated`].
 const BWD_SENTINEL_UNAUTHENTICATED: u32 = u32::MAX - 2;
-/// Wire sentinel in `R_1 -> Client` response header indicating [`ConveyorError::ReplyBudgetExceeded`].
-const BWD_SENTINEL_REPLY_BUDGET: u32 = u32::MAX - 3;
-/// Default bound on the bytes `R_1` writes back to the waiters of one tick (`64 MiB`).
-pub const DEFAULT_R1_REPLY_BUDGET_BYTES: usize = 64 << 20;
 /// Hard upper bound on any single backward packet wire length accepted off TCP (`512 KiB` cell + overhead).
 const MAX_BWD_WIRE_BYTES: usize = CellClass::Stamped512KiB.backward_wire_bytes() + 1024;
 /// Bound on one nested setup cell, including optional per-hop epoch passes.
@@ -1905,7 +1848,8 @@ const MAX_NESTED_SETUP_SESSIONS: usize = 64;
 pub struct ConveyorConfig {
     /// Duration `R_1` and `R_2` hold an open `tick_id` window to coalesce concurrent cohort
     /// submissions before sealing, cover-padding to `B`, and Fisher-Yates permuting as one batch.
-    /// Flushes immediately (`0` wait) as soon as `batch_size` authenticated frames arrive.
+    /// The window closes only at this absolute deadline or as soon as `batch_size` authenticated
+    /// frames arrive; a submission for a newer tick waits for it and never closes it early.
     pub tick_mix_window: Duration,
     /// External epoch tick schedule for all three relays. `None` uses the conveyor's own
     /// [`ManualTickClock`], which only its owner moves ([`LiveTcpConveyor::advance_tick`]); no
@@ -1916,11 +1860,6 @@ pub struct ConveyorConfig {
     /// Opaque payload format for `R_2`-injected cover cells (`UniformRandom` for symmetric
     /// `worker_key` E2E cohorts; `SealedPq` for stateless multi-client sealed-box gateways).
     pub cover_format: CoverPayloadFormat,
-    /// Bytes `R_1` may write back for one tick across all its waiters. Every waiter of a tick is
-    /// sent the whole `B`-packet batch, so a tick admits at most
-    /// `max(1, budget / (B * class.backward_wire_bytes()))` submitting sessions; later ones get
-    /// [`ConveyorError::ReplyBudgetExceeded`].
-    pub r1_reply_budget_bytes: usize,
     /// `R_1` admits only circuits of this sticky cohort (keyed by entry-hop pay session).
     pub r1_cohort_guard: Option<StickyCohortGuard>,
     /// `R_2` charges every forwarded cell to its circuit's pay session here
@@ -1936,7 +1875,6 @@ impl Default for ConveyorConfig {
             r1_clock: None,
             faults: ConveyorFaults::default(),
             cover_format: CoverPayloadFormat::UniformRandom,
-            r1_reply_budget_bytes: DEFAULT_R1_REPLY_BUDGET_BYTES,
             r1_cohort_guard: None,
             r2_pay_table: None,
         }
@@ -1953,12 +1891,18 @@ enum R1Event {
 }
 
 enum ClientOutcome {
-    /// One batch per tick, shared by every waiter of that tick.
-    Replies(Arc<[BackwardPacket]>),
+    /// Exactly one backward cell per frame `R_1` forwarded for this session this tick.
+    Replies(Vec<BackwardPacket>),
     StaleTick { tick: u64, current_tick: u64 },
     EpochClosed { tick: u64, t_end: u32 },
-    /// `20 B` sentinel: [`BWD_SENTINEL_UNAUTHENTICATED`] or [`BWD_SENTINEL_REPLY_BUDGET`].
+    /// `20 B` sentinel: [`BWD_SENTINEL_UNAUTHENTICATED`].
     Refused { tick: u64, sentinel: u32 },
+}
+
+/// One client session waiting on an open tick, with the circuits `R_1` forwarded for it.
+struct TickWaiter {
+    reply_tx: mpsc::SyncSender<ClientOutcome>,
+    circuits: Vec<RelayCircuitTag>,
 }
 
 struct OpenTickWindow {
@@ -1966,7 +1910,7 @@ struct OpenTickWindow {
     deadline: Instant,
     accepted_count: usize,
     raw_slot_cursor: usize,
-    waiters: Vec<mpsc::SyncSender<ClientOutcome>>,
+    waiters: Vec<TickWaiter>,
 }
 
 fn write_bounded_frame(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
@@ -2052,7 +1996,8 @@ fn spawn_nested_setup_listener(
 /// Concurrent clients submitting frames for the same `tick_id` within `tick_mix_window` are
 /// coalesced across `R_1 -> R_2`, padded to exact `batch_size` with `R_3`-valid cover frames, and
 /// Fisher-Yates shuffled together in a single unified cohort tick flush (at most one flush per
-/// `tick_id`), returning an exact `batch_size` cohort of fixed-size `SURB-AHDR` backward frames.
+/// `tick_id`). The exact `batch_size` cohort of fixed-size `SURB-AHDR` backward frames returns to
+/// `R_1`, which hands each submitting session one backward frame per frame it forwarded for it.
 pub struct LiveTcpConveyor {
     pub entry_addr: SocketAddr,
     /// The relays' secret state stays inside the conveyor: clients build circuits from
@@ -2362,8 +2307,6 @@ impl LiveTcpConveyor {
         let faults = config.faults;
         let r1_cohort_guard = config.r1_cohort_guard.clone();
         let r2_pay_table = config.r2_pay_table.clone();
-        let per_waiter_reply_bytes = batch_size.saturating_mul(class.backward_wire_bytes()).max(1);
-        let max_tick_waiters = (config.r1_reply_budget_bytes / per_waiter_reply_bytes).max(1);
 
         let fwd_wire_len = class.forward_wire_bytes();
         let cell_len = class.payload_bytes();
@@ -2811,6 +2754,10 @@ impl LiveTcpConveyor {
             let mut bwd_seen = TickDedupSet::with_capacity(batch_size);
             let mut last_bwd_tick: Option<u64> = None;
             let mut open_window: Option<OpenTickWindow> = None;
+            // Submissions for a tick newer than the open window, held until that window closes at
+            // its own deadline (or full B). At most one per client session: each session's reader
+            // blocks on its reply, and sessions are capped at MAX_CONCURRENT_CLIENT_SESSIONS.
+            let mut deferred: VecDeque<R1Event> = VecDeque::new();
 
             let flush_window = |open_window: &mut Option<OpenTickWindow>,
                                 last_flushed_tick: &mut Option<u64>,
@@ -2826,7 +2773,7 @@ impl LiveTcpConveyor {
                 {
                     return false;
                 }
-                let Ok(mut replies) = read_bwd_batch(sout, max_bwd_count, MAX_BWD_WIRE_BYTES)
+                let Ok(replies) = read_bwd_batch(sout, max_bwd_count, MAX_BWD_WIRE_BYTES)
                 else {
                     return false;
                 };
@@ -2834,18 +2781,60 @@ impl LiveTcpConveyor {
                     *last_bwd_tick = Some(win.tick_id);
                     bwd_seen.reset_tick();
                 }
-                for bpkt in &mut replies {
-                    let ok = bpkt.tick_id == win.tick_id
-                        && r1.process_backward_in_place_dedup(bpkt, bwd_seen).is_ok();
-                    if !ok {
-                        r1_drop_ctr.fetch_add(1, Ordering::Relaxed);
-                        *bpkt = build_random_cover_backward(win.tick_id, cohort_id, class);
+                // Per-session reply routing. Each waiter gets exactly one backward cell per frame
+                // R_1 forwarded for it, never the whole B-cell batch, so a tick's reply egress is
+                // at most B cells however many sessions share it (broadcasting was B cells per
+                // waiter: O(B^2) bytes a tick, which forced a waiter cap that locked a B-member
+                // 512 KiB cohort out of its own tick).
+                //
+                // Unlinkability: this tells nobody anything they did not already know.
+                // - R_1 itself: both FS directions of a circuit open here under that circuit's one
+                //   pre-screen cookie and resolve to the same RelayCircuitTag (and k_fwd, k_bwd both
+                //   derive from the hop key R_1 set up), and R_1 already knows which session sent
+                //   each forward frame. Matching reply to session is a link R_1 holds regardless.
+                // - A client-link observer: a session's reply count equals the count of frames R_1
+                //   forwarded for it, already visible on the forward link; every cell is the fixed
+                //   class size, re-encrypted under R_1's backward layer so it cannot be matched to an
+                //   R_2 -> R_1 cell, and padded below with fresh random cover when its owned reply
+                //   was dropped upstream, so the count never depends on the worker or on tampering.
+                // - The client: it now sees only its own cells instead of every member's.
+                let owner: HashMap<RelayCircuitTag, usize> = win
+                    .waiters
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(w_idx, w)| w.circuits.iter().map(move |c| (*c, w_idx)))
+                    .collect();
+                let mut routed: Vec<Vec<BackwardPacket>> = win
+                    .waiters
+                    .iter()
+                    .map(|w| Vec::with_capacity(w.circuits.len()))
+                    .collect();
+                for mut bpkt in replies {
+                    let processed = (bpkt.tick_id == win.tick_id)
+                        .then(|| r1.process_backward_inner(&mut bpkt, Some(&mut *bwd_seen)));
+                    match processed {
+                        // Authentic replies on circuits that sent nothing this tick (R_2's
+                        // substitute cover, return-pool cover circuits) have no session to go to.
+                        Some(Ok((_, circuit))) => {
+                            if let Some(&w_idx) = owner.get(&circuit) {
+                                routed[w_idx].push(bpkt);
+                            }
+                        }
+                        _ => {
+                            r1_drop_ctr.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 *last_flushed_tick = Some(win.tick_id);
-                let replies: Arc<[BackwardPacket]> = replies.into();
-                for waiter in win.waiters {
-                    let _ = waiter.send(ClientOutcome::Replies(Arc::clone(&replies)));
+                for (waiter, mut cells) in win.waiters.into_iter().zip(routed) {
+                    // `bwd_seen` admits one backward cell per circuit per tick and each circuit
+                    // has one owner, so a session never owns more cells than circuits it sent.
+                    debug_assert!(cells.len() <= waiter.circuits.len());
+                    while cells.len() < waiter.circuits.len() {
+                        cells.push(build_random_cover_backward(win.tick_id, cohort_id, class));
+                    }
+                    cells.shuffle(&mut OsRng);
+                    let _ = waiter.reply_tx.send(ClientOutcome::Replies(cells));
                 }
                 true
             };
@@ -2870,7 +2859,19 @@ impl LiveTcpConveyor {
                         }
                         continue;
                     }
-                    ev_rx.recv_timeout(win.deadline - now)
+                    // A held submission for this (or an older) tick is handled before waiting.
+                    let held = deferred
+                        .iter()
+                        .position(|ev| {
+                            matches!(ev, R1Event::Submission { batch_tick_id, .. } if *batch_tick_id <= win.tick_id)
+                        })
+                        .and_then(|pos| deferred.remove(pos));
+                    match held {
+                        Some(ev) => Ok(ev),
+                        None => ev_rx.recv_timeout(win.deadline - now),
+                    }
+                } else if let Some(ev) = deferred.pop_front() {
+                    Ok(ev)
                 } else {
                     ev_rx
                         .recv()
@@ -2947,47 +2948,26 @@ impl LiveTcpConveyor {
                             }
                         }
 
-                        // If an earlier tick window is open and a candidate strictly-newer tick
-                        // arrives, require at least one authentic packet within MAX_TICK_LEAD
-                        // BEFORE sealing the open window so unauthenticated/future floods cannot
-                        // prematurely flush honest cohorts.
+                        // A strictly-newer tick never ends the open window early: it is held until
+                        // that window closes at its own absolute deadline (or at a full B). Ending it
+                        // on the first authenticated newer-tick frame let one insider sending T then
+                        // T+1 cut tick T's mixing short and turn every later honest T submitter
+                        // stale. A quorum of newer-tick senders would not fix that soundly (an
+                        // insider can hold several circuits, and it would still need this hold for
+                        // sub-quorum submissions), and the absolute window already bounds how long
+                        // T+1 waits: at most `tick_mix_window`.
                         if open_window
                             .as_ref()
                             .is_some_and(|win| batch_tick_id > win.tick_id)
                         {
-                            let (has_auth, stales, drops) = entry
-                                .preview_newer_tick_has_authentic_packet(
-                                    batch_tick_id,
-                                    &raw_frames,
-                                );
-                            if !has_auth {
-                                r1_stale_ctr.fetch_add(stales, Ordering::Relaxed);
-                                r1_drop_ctr.fetch_add(drops, Ordering::Relaxed);
-                                send_unauthenticated(batch_tick_id, reply_tx);
-                                continue;
-                            }
-                            if !flush_window(
-                                &mut open_window,
-                                &mut last_flushed_tick,
-                                &mut bwd_seen,
-                                &mut last_bwd_tick,
-                                &mut sout,
-                            ) {
-                                break;
-                            }
-                        }
-
-                        if open_window
-                            .as_ref()
-                            .is_some_and(|w| w.tick_id == batch_tick_id && w.waiters.len() >= max_tick_waiters)
-                        {
-                            r1_drop_ctr.fetch_add(raw_frames.len() as u64, Ordering::Relaxed);
-                            let _ = reply_tx.send(ClientOutcome::Refused {
-                                tick: batch_tick_id,
-                                sentinel: BWD_SENTINEL_REPLY_BUDGET,
+                            deferred.push_back(R1Event::Submission {
+                                batch_tick_id,
+                                raw_frames,
+                                reply_tx,
                             });
                             continue;
                         }
+
                         let slots_left = open_window
                             .as_ref()
                             .map(|w| batch_size.saturating_sub(w.accepted_count))
@@ -2999,6 +2979,8 @@ impl LiveTcpConveyor {
 
                         let mut forwarded_wires: Vec<Vec<u8>> =
                             Vec::with_capacity(raw_frames.len().min(slots_left));
+                        let mut circuits: Vec<RelayCircuitTag> =
+                            Vec::with_capacity(raw_frames.len().min(slots_left));
                         for (rel_idx, raw) in raw_frames.iter().enumerate() {
                             let slot_idx = base_slot + rel_idx;
                             if forwarded_wires.len() >= slots_left {
@@ -3009,7 +2991,7 @@ impl LiveTcpConveyor {
                                 Ok(mut pkt) => match entry
                                     .ingest_authenticated_batch_packet(batch_tick_id, &mut pkt)
                                 {
-                                    Ok(_) => {
+                                    Ok((_, circuit)) => {
                                         if faults.r1_flip_slot == Some(slot_idx)
                                             && !pkt.payload.is_empty()
                                         {
@@ -3020,6 +3002,7 @@ impl LiveTcpConveyor {
                                             OsRng.fill_bytes(&mut wire);
                                         }
                                         forwarded_wires.push(wire);
+                                        circuits.push(circuit);
                                     }
                                     Err(ConveyorError::StaleTick { .. }) => {
                                         r1_stale_ctr.fetch_add(1, Ordering::Relaxed);
@@ -3068,10 +3051,11 @@ impl LiveTcpConveyor {
                             break;
                         }
 
+                        let waiter = TickWaiter { reply_tx, circuits };
                         match open_window {
                             Some(ref mut win) => {
                                 win.accepted_count += forwarded_wires.len();
-                                win.waiters.push(reply_tx);
+                                win.waiters.push(waiter);
                             }
                             None => {
                                 open_window = Some(OpenTickWindow {
@@ -3079,7 +3063,7 @@ impl LiveTcpConveyor {
                                     deadline: Instant::now() + tick_mix_window,
                                     accepted_count: forwarded_wires.len(),
                                     raw_slot_cursor: raw_frames.len(),
-                                    waiters: vec![reply_tx],
+                                    waiters: vec![waiter],
                                 });
                             }
                         }
@@ -3112,7 +3096,16 @@ impl LiveTcpConveyor {
             let mut next_conn_id = 0u64;
 
             while !stop_1a.load(Ordering::Acquire) {
-                let Ok((mut sin, _)) = l_r1.accept() else { break };
+                // A failed accept (e.g. the process is out of descriptors while sessions are
+                // full) must not close R_1's listener for good: count it, back off, retry.
+                let (mut sin, _) = match l_r1.accept() {
+                    Ok(conn) => conn,
+                    Err(_) => {
+                        r1_drop_accept.fetch_add(1, Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
                 if stop_1a.load(Ordering::Acquire) {
                     break;
                 }
@@ -3473,15 +3466,12 @@ fn read_client_bwd_response(
             t_end: u32::from_le_bytes(e_buf),
         });
     }
-    if raw_count == BWD_SENTINEL_UNAUTHENTICATED || raw_count == BWD_SENTINEL_REPLY_BUDGET {
+    if raw_count == BWD_SENTINEL_UNAUTHENTICATED {
         let mut t_buf = [0u8; 8];
         r.read_exact(&mut t_buf)?;
         r.read_exact(&mut [0u8; 8])?;
-        let tick = u64::from_le_bytes(t_buf);
-        return Err(if raw_count == BWD_SENTINEL_UNAUTHENTICATED {
-            ConveyorError::Unauthenticated { tick }
-        } else {
-            ConveyorError::ReplyBudgetExceeded { tick }
+        return Err(ConveyorError::Unauthenticated {
+            tick: u64::from_le_bytes(t_buf),
         });
     }
     let count = raw_count as usize;
@@ -3727,8 +3717,10 @@ mod tests {
         let mut client = conveyor.connect().unwrap();
         // Send only 24 real frames (leaving 8 idle slots), PLUS R_1 corrupts slot 5 ->
         // R_2 must reject slot 5 and inject 9 valid cover frames so W STILL observes exact 32 frames,
-        // AND the return conveyor pads with 9 indistinguishable cover replies so R_1 observes exact 32
+        // AND the return conveyor pads with indistinguishable cover replies so R_1 observes exact 32
         // fixed-size backward frames (0 drop-timing oracle on BOTH forward and return paths!).
+        // R_1 then hands this session one cell per frame it forwarded for it (24), with slot 5's
+        // missing reply replaced by fresh random cover, so the count never reveals the drop.
         let active_clients = 24usize;
         let mut states = Vec::new();
         let mut frames = Vec::with_capacity(active_clients);
@@ -3745,8 +3737,8 @@ mod tests {
         let bwd_replies = client.send_tick(1, &frames).unwrap();
         assert_eq!(
             bwd_replies.len(),
-            batch_b,
-            "return batch must always equal full cohort size B (no cover-stripping oracle)"
+            active_clients,
+            "one reply cell per forwarded frame, the dropped slot padded (no cover-stripping oracle)"
         );
         for bwd in &bwd_replies {
             assert_eq!(bwd.payload.len(), class.payload_bytes());
@@ -3973,8 +3965,9 @@ mod tests {
         let (mut client, rep2) = h1.join().unwrap();
         drop(client0);
 
-        assert_eq!(rep1.len(), batch_b);
-        assert_eq!(rep2.len(), batch_b);
+        // One reply cell per frame R_1 forwarded for the session (client1's c0 replay is dropped).
+        assert_eq!(rep1.len(), 1);
+        assert_eq!(rep2.len(), 1);
         assert_eq!(conveyor.r1_replay_rejected_count.load(Ordering::Relaxed), 1);
         let got1: Vec<Vec<u8>> = rep1
             .iter()
@@ -4191,7 +4184,8 @@ mod tests {
             }
 
             let rep1 = client.send_tick(1, &frames).unwrap();
-            assert_eq!(rep1.len(), batch_b);
+            // One reply cell per frame R_1 forwarded: all but the 2 garbage and 1 flipped frames.
+            assert_eq!(rep1.len(), frames.len() - 3);
             for bwd in &rep1 {
                 assert_eq!(bwd.payload.len(), class.payload_bytes());
                 assert_eq!(bwd.to_wire().len(), class.backward_wire_bytes());
@@ -4242,7 +4236,7 @@ mod tests {
             }
             conveyor.advance_tick(2);
             let rep2 = client.send_tick(2, &t2_frames).unwrap();
-            assert_eq!(rep2.len(), batch_b);
+            assert_eq!(rep2.len(), t2_frames.len());
             let mut recovered_t2 = 0usize;
             for (slot, state) in &t2_states {
                 let got: Vec<Vec<u8>> = rep2
@@ -4332,7 +4326,7 @@ mod tests {
                 }
                 conveyor.advance_tick(tick);
                 let rep = client.send_tick(tick, &frames).unwrap();
-                assert_eq!(rep.len(), batch_b);
+                assert_eq!(rep.len(), frames.len());
                 let mut ok = 0usize;
                 for (slot, state) in &states {
                     let got: Vec<Vec<u8>> = rep
@@ -4846,7 +4840,7 @@ mod tests {
         );
         conveyor.advance_tick(5);
         let replies = client.send_tick(5, &[pkt]).unwrap();
-        assert_eq!(replies.len(), batch_b);
+        assert_eq!(replies.len(), 1);
         assert!(
             conveyor.r3_drop_count.load(Ordering::Relaxed) >= 3,
             "R_3 must drop the 2 replayed SURBs and 1 wrong-tick SURB"
@@ -4948,8 +4942,9 @@ mod tests {
                             .unwrap(),
                     );
                     let (replies, wire_bytes) = cli.send_tick_measured(tick, &[pkt]).unwrap();
-                    assert_eq!(replies.len(), batch_b);
-                    assert_eq!(wire_bytes, 4 + batch_b * (4 + class.backward_wire_bytes()));
+                    // Each session gets its own one reply cell back, never the whole B batch.
+                    assert_eq!(replies.len(), 1);
+                    assert_eq!(wire_bytes, 4 + (4 + class.backward_wire_bytes()));
                     let opened: Vec<Vec<u8>> = replies
                         .iter()
                         .filter_map(|b| {
@@ -5237,7 +5232,7 @@ mod tests {
         let pkt = circuit.build_forward(10, &cell);
         conv.advance_tick(10);
         let replies = cli.send_tick(10, &[pkt]).unwrap();
-        assert_eq!(replies.len(), batch_size);
+        assert_eq!(replies.len(), 1);
         let opened: Vec<_> = replies
             .iter()
             .filter_map(|b| unpack_reply_cell(class, &circuit.open_surb_reply(&state, b).ok()?).ok()?)
@@ -5534,14 +5529,186 @@ mod tests {
         for tick in 0..4u64 {
             conveyor.advance_tick(tick);
             let msg: Option<&[u8]> = (tick == 2).then_some(b"work");
-            // Idle ticks send cover that R_1 authenticates: a full reply batch, never the
+            // Idle ticks send cover that R_1 authenticates: one reply cell, never the
             // unauthenticated sentinel, so the uplink looks the same busy or idle.
             let (sent, replies, _) = client.send_paced_tick(&mut pacer, msg, false).unwrap();
             assert_eq!(sent, tick);
-            assert_eq!(replies.len(), 4);
+            assert_eq!(replies.len(), 1);
         }
         assert_eq!(pacer.counts(), (1, 3));
         drop(client);
+        conveyor.shutdown();
+    }
+
+    /// Exit worker that answers every E2E cell carrying a `SURB` with `body` sealed back on it.
+    fn surb_echo_worker(
+        worker_key: [u8; 32],
+        cohort_id: u32,
+        class: CellClass,
+    ) -> impl Fn(u64, Vec<Vec<u8>>) -> Vec<BackwardPacket> + Send + 'static {
+        move |tick_id, cells| {
+            cells
+                .iter()
+                .filter_map(|cell| {
+                    let msg = unpack_e2e_cell(&worker_key, tick_id, cohort_id, class, cell).ok()??;
+                    let surb = SurbEnvelope::from_bytes(msg.get(..SURB_ENVELOPE_LEN)?).ok()?;
+                    seal_reply_cell(surb, tick_id, cohort_id, class, &msg[SURB_ENVELOPE_LEN..]).ok()
+                })
+                .collect()
+        }
+    }
+
+    fn surb_frame(circuit: &ClientCircuit, tick: u64, class: CellClass, tag: &[u8]) -> (ForwardPacket, SurbState) {
+        let (surb, state) = circuit.build_surb_envelope(tick, class.payload_bytes());
+        let mut body = surb.to_bytes().to_vec();
+        body.extend_from_slice(tag);
+        let cell = pack_e2e_data_cell(circuit.worker_key(), tick, circuit.cohort_id, class, &body).unwrap();
+        (circuit.build_forward(tick, &cell), state)
+    }
+
+    /// GLM-RT-B6: at default settings a full `B`-member cohort of `512 KiB` cells spread over 64
+    /// concurrent TCP sessions is served in ONE tick for `B = 64` (one circuit per session) and
+    /// `B = 128` (two circuits per session). Each session gets back exactly its own reply cells.
+    /// (Broadcasting the whole batch to every waiter under a flat 64 MiB budget seated
+    /// `64 MiB / (B * 528 KB)` = 1 waiter at both sizes, refusing the other 63 sessions.) Sessions
+    /// stay at 64 because client and relays share this process: each session holds three
+    /// descriptors here (client end, accepted end, R_1's shutdown clone) under a 256-fd default.
+    #[test]
+    fn live_tcp_512kib_full_cohort_of_sessions_each_get_own_reply_in_one_tick() {
+        let class = CellClass::Stamped512KiB;
+        let sessions = 64usize;
+        for (base, cohort) in [(701u32, CohortSize::B64), (711, CohortSize::B128)] {
+            let batch_b = cohort.as_usize();
+            let per_session = batch_b / sessions;
+            let relays = [RelayNode::new(base), RelayNode::new(base + 1), RelayNode::new(base + 2)];
+            let cohort_id = 120u32;
+            let worker_key = [0x5au8; 32];
+            let circuits: Vec<Vec<ClientCircuit>> = (0..sessions)
+                .map(|_| {
+                    (0..per_session)
+                        .map(|_| {
+                            ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 50, worker_key)
+                                .unwrap()
+                        })
+                        .collect()
+                })
+                .collect();
+            let conveyor = LiveTcpConveyor::start_with_config(
+                relays,
+                cohort_id,
+                0,
+                50,
+                999,
+                batch_b,
+                class,
+                // Only the window is widened so every member lands in tick 1 on a loaded test
+                // host; it closes as soon as all B frames are in.
+                ConveyorConfig { tick_mix_window: Duration::from_secs(60), ..Default::default() },
+                surb_echo_worker(worker_key, cohort_id, class),
+            )
+            .unwrap();
+            conveyor.advance_tick(1);
+            let barrier = Arc::new(Barrier::new(sessions));
+            let members: Vec<_> = circuits
+                .into_iter()
+                .enumerate()
+                .map(|(i, owned)| {
+                    let mut cli = conveyor.connect().unwrap();
+                    let bar = barrier.clone();
+                    thread::spawn(move || {
+                        let tags: Vec<Vec<u8>> =
+                            (0..owned.len()).map(|j| format!("member-{i}-{j}").into_bytes()).collect();
+                        let (pkts, states): (Vec<_>, Vec<_>) =
+                            owned.iter().zip(&tags).map(|(c, tag)| surb_frame(c, 1, class, tag)).unzip();
+                        bar.wait();
+                        let (replies, wire_bytes) = cli
+                            .send_tick_measured(1, &pkts)
+                            .unwrap_or_else(|e| panic!("B={batch_b} session {i} refused: {e:?}"));
+                        assert_eq!(replies.len(), owned.len(), "B={batch_b} session {i}: one reply per frame");
+                        assert_eq!(wire_bytes, 4 + owned.len() * (4 + class.backward_wire_bytes()));
+                        for ((circuit, state), tag) in owned.iter().zip(&states).zip(tags) {
+                            let opened: Vec<Vec<u8>> = replies
+                                .iter()
+                                .filter_map(|b| unpack_reply_cell(class, &circuit.open_surb_reply(state, b).ok()?).ok()?)
+                                .collect();
+                            assert_eq!(opened, vec![tag], "B={batch_b} session {i} must recover its own reply");
+                        }
+                    })
+                })
+                .collect();
+            for m in members {
+                m.join().unwrap();
+            }
+            assert_eq!(conveyor.r1_drop_count.load(Ordering::Relaxed), 0, "B={batch_b}");
+            assert_eq!(conveyor.r1_stale_tick_rejected_count.load(Ordering::Relaxed), 0, "B={batch_b}");
+            conveyor.shutdown();
+        }
+    }
+
+    /// GLM-RT-B6: one authenticated insider that submits tick `T` and then `T + 1` cannot end tick
+    /// `T`'s mixing window early. An honest member arriving later, still inside `T`'s window, is
+    /// served in `T` (the old early flush sealed `T` on the insider's `T + 1` frame and answered
+    /// the honest member `StaleTick`), and the insider's `T + 1` frame is served after `T` closes.
+    #[test]
+    fn insider_newer_tick_submission_does_not_end_open_tick_window() {
+        let relays = [RelayNode::new(731), RelayNode::new(732), RelayNode::new(733)];
+        let class = CellClass::Small4KiB;
+        let cohort_id = 121u32;
+        let worker_key = [0x5bu8; 32];
+        let insider = ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key).unwrap();
+        let honest = ClientCircuit::setup_with_worker_key(&relays, 999, cohort_id, 0, 100, worker_key).unwrap();
+        let window = Duration::from_millis(800);
+        let conveyor = LiveTcpConveyor::start_with_config(
+            relays,
+            cohort_id,
+            0,
+            100,
+            999,
+            8,
+            class,
+            ConveyorConfig { tick_mix_window: window, ..Default::default() },
+            surb_echo_worker(worker_key, cohort_id, class),
+        )
+        .unwrap();
+        conveyor.advance_tick(5);
+
+        let (ins_t5, ins_t5_state) = surb_frame(&insider, 5, class, b"insider-t5");
+        let (ins_t6, ins_t6_state) = surb_frame(&insider, 6, class, b"insider-t6");
+        let (hon_t5, hon_t5_state) = surb_frame(&honest, 5, class, b"honest-t5");
+        let mut cli_t5 = conveyor.connect().unwrap();
+        let mut cli_t6 = conveyor.connect().unwrap();
+        let mut cli_honest = conveyor.connect().unwrap();
+
+        let opened_at = Instant::now();
+        let insider_t5 = thread::spawn(move || {
+            let replies = cli_t5.send_tick(5, &[ins_t5]).unwrap();
+            (replies, opened_at.elapsed())
+        });
+        thread::sleep(Duration::from_millis(100));
+        let insider_t6 = thread::spawn(move || cli_t6.send_tick(6, &[ins_t6]).unwrap());
+        thread::sleep(Duration::from_millis(100));
+
+        let honest_replies = cli_honest
+            .send_tick(5, &[hon_t5])
+            .expect("an honest tick-5 member inside the window must not be answered StaleTick");
+        let opened = |c: &ClientCircuit, st: &SurbState, rs: &[BackwardPacket]| -> Vec<Vec<u8>> {
+            rs.iter()
+                .filter_map(|b| unpack_reply_cell(class, &c.open_surb_reply(st, b).ok()?).ok()?)
+                .collect()
+        };
+        assert_eq!(opened(&honest, &hon_t5_state, &honest_replies), vec![b"honest-t5".to_vec()]);
+
+        let (ins_t5_replies, t5_closed_after) = insider_t5.join().unwrap();
+        assert_eq!(opened(&insider, &ins_t5_state, &ins_t5_replies), vec![b"insider-t5".to_vec()]);
+        assert!(
+            t5_closed_after >= window - Duration::from_millis(50),
+            "tick 5 closed after {t5_closed_after:?}, before its {window:?} window"
+        );
+        let ins_t6_replies = insider_t6.join().unwrap();
+        assert_eq!(opened(&insider, &ins_t6_state, &ins_t6_replies), vec![b"insider-t6".to_vec()]);
+        assert_eq!(conveyor.r1_stale_tick_rejected_count.load(Ordering::Relaxed), 0);
+
+        drop(cli_honest);
         conveyor.shutdown();
     }
 

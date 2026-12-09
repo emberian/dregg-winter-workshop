@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Authoritative `#![no_std]`-first cryptographic identity, directory, fraud slashing, and
-//! hybrid post-quantum transport core (`Ed448`, `X448`, `Decaf448`, `ML-KEM-768`,
+//! hybrid post-quantum transport core (`Ed448`, `X448`, `Decaf448`, `ML-KEM-768`/`ML-KEM-1024`,
 //! `NodeDescriptor`, `EpochDirectory`, `FraudProofEnvelope`, and `DRGNET01`).
 //!
 //! ## Feature Ladder
 //! - `default-features = false` (`no_std`, strictly zero-allocator): `ed448`, `x448`, `decaf448`,
 //!   `node` (`OperatorId`, `ExecutionDomain`, `NodeDescriptor`), `slash` (`FraudKind`,
 //!   `FraudStatement`, `verify_signed_statement`, `verify_equivocation`).
-//! - `alloc`: adds `mlkem768` (FIPS 203 ML-KEM-768), `ed448::verify_batch_ctx_strict`,
+//! - `alloc`: adds `mlkem768` and `mlkem1024` (FIPS 203 ML-KEM-768 / ML-KEM-1024, re-exported from
+//!   the single `dsig-realcrypto` implementation), `ed448::verify_batch_ctx_strict`,
 //!   `node::{DirectoryEntry, EntryProof, EpochDirectory}`, and `slash::FraudProofEnvelope`.
 //! - `std` (default): adds `transport` (`DRGNET01` hybrid PQ authenticated streaming channel),
 //!   OS CSPRNG key generation helpers, and `std::error::Error` / `std::io::Error` bridges.
@@ -37,10 +38,12 @@ pub mod slash;
 pub mod x448;
 
 #[cfg(feature = "alloc")]
+pub mod mlkem1024;
+#[cfg(feature = "alloc")]
 pub mod mlkem768;
 
 #[cfg(all(feature = "alloc", target_os = "solana"))]
-compile_error!("dregg-id `alloc` needs ML-KEM-768, which dsig-realcrypto does not build for SBF");
+compile_error!("dregg-id `alloc` needs ML-KEM, which dsig-realcrypto does not build for SBF");
 
 #[cfg(feature = "std")]
 pub mod transport;

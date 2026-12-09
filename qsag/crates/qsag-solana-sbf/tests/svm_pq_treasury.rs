@@ -18,14 +18,20 @@ use qsag_core::{
     preprocessing::PartyPrivateRng,
     rss256::Rss256Engine,
 };
+use solana_account::Account;
 use solana_address::Address;
+use solana_address_lookup_table_interface::{
+    program as lookup_table_program,
+    state::{AddressLookupTable, LookupTableMeta},
+};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
+use solana_message::{AddressLookupTableAccount, VersionedMessage, v0};
 use solana_signer::Signer;
-use solana_transaction::Transaction;
+use solana_transaction::{Transaction, versioned::VersionedTransaction};
 use solana_transaction_error::TransactionError;
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 use wire::*;
 
 const PROGRAM: Address = Address::new_from_array([91; 32]);
@@ -140,6 +146,57 @@ impl Treasury {
         );
         let packet = wincode::serialize(&tx).unwrap().len();
         assert!(packet <= 1232, "{packet} B transaction exceeds 1,232 B MTU");
+        let res = self.svm.send_transaction(tx);
+        if let Ok(meta) = &res {
+            self.bench.cu.push(meta.compute_units_consumed);
+            self.bench.fees += meta.fee;
+            self.bench.packets.push(packet);
+        }
+        res
+    }
+
+    /// Sends the same atomic instruction list as a v0 transaction when its PQ signature and
+    /// account list exceed legacy MTU. Every lookup address is active from slot zero.
+    fn send_ixs_with_alt(&mut self, ixs: &[Instruction]) -> TransactionResult {
+        let mut addresses = Vec::new();
+        for address in ixs.iter().flat_map(|ix| {
+            std::iter::once(&ix.program_id).chain(ix.accounts.iter().map(|meta| &meta.pubkey))
+        }) {
+            if !addresses.contains(address) {
+                addresses.push(*address);
+            }
+        }
+        let table_key = Address::new_unique();
+        let table = AddressLookupTable {
+            meta: LookupTableMeta {
+                last_extended_slot_start_index: u8::try_from(addresses.len()).unwrap(),
+                ..LookupTableMeta::default()
+            },
+            addresses: Cow::Owned(addresses.clone()),
+        };
+        self.svm
+            .set_account(
+                table_key,
+                Account {
+                    lamports: 1,
+                    data: table.serialize_for_tests().unwrap(),
+                    owner: lookup_table_program::id(),
+                    executable: false,
+                    ..Account::default()
+                },
+            )
+            .unwrap();
+        self.svm.expire_blockhash();
+        let message = v0::Message::try_compile(
+            &self.writer.pubkey(),
+            ixs,
+            &[AddressLookupTableAccount { key: table_key, addresses }],
+            self.svm.latest_blockhash(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&self.writer]).unwrap();
+        let packet = wincode::serialize(&tx).unwrap().len();
+        assert!(packet <= 1232, "{packet} B v0 transaction exceeds 1,232 B MTU");
         let res = self.svm.send_transaction(tx);
         if let Ok(meta) = &res {
             self.bench.cu.push(meta.compute_units_consumed);
@@ -417,7 +474,7 @@ fn pool_spend_requires_exact_trailing_deposit_and_never_burns_leaf_alone() {
     let mut wrong_leaf = matching.clone();
     wrong_leaf.data[2] ^= 1;
     custom(
-        t.send_ixs(&[spend.clone(), wrong_leaf]).unwrap_err(),
+        t.send_ixs_with_alt(&[spend.clone(), wrong_leaf]).unwrap_err(),
         ERR_POOL_DEPOSIT,
     );
 
@@ -425,7 +482,7 @@ fn pool_spend_requires_exact_trailing_deposit_and_never_burns_leaf_alone() {
     // 1 (the system program rejects its test-only payload). The whole tx then rolls back the leaf
     // latch and lamport transfer after QSAG has accepted the authentic spend. Production uses the
     // pool program that owns its vault; using its system owner here isolates QSAG's half.
-    let reached_next = t.send_ixs(&[spend, matching]).unwrap_err();
+    let reached_next = t.send_ixs_with_alt(&[spend, matching]).unwrap_err();
     assert!(
         matches!(&reached_next.err, TransactionError::InstructionError(1, _)),
         "exact matching deposit must get past QSAG: {reached_next:?}"
