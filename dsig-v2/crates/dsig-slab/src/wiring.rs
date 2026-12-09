@@ -15,12 +15,25 @@
 //! sum_x W(x) m(x) = sum_{constants with c_i = 1} e_i,    W(x) = sum_i e_i ([x = p_i] + [x = q_i])
 //! ```
 //!
-//! which one degree-2 sumcheck over the `n` table variables reduces to `W~(rho) m~(rho)`. The
-//! prover sends `m~(rho)`, which becomes the coprocessor's single claim; the verifier computes
-//! `W~(rho) = sum_i e_i (eq(rho, p_i) + eq(rho, q_i))` from the public lists.
+//! **Blocks.** `W` is zero away from the constrained positions, so the sum splits over any
+//! partition of the table. The partition is the *cover* of the layout ([`cover`]): its segments,
+//! and the largest aligned blocks that fill the gaps between them, so every position lies in
+//! exactly one block. The verifier derives from the public constraint list which blocks hold a
+//! constrained position ([`Wiring::touched_blocks`], from the compact descriptors, without
+//! expanding them). The prover sends one partial sum `s_B` per touched block, the verifier checks
+//! `sum_B s_B = target`, and one degree-2 sumcheck per block over that block's own variables
+//! reduces `sum_{x in B} W(x) m(x) = s_B` to a claim `m~(rho_B || sel_B)`, `sel_B` the block's
+//! offset bits. The verifier computes `W~` there from the public lists: at a point whose high
+//! coordinates are a block's selector bits, `W~` sums only that block's weights. If the
+//! constraints fail, the true block sums add up to something other than `target` (except with the
+//! weighting's error), so some sent `s_B` is false and its sumcheck accepts with error at most
+//! `2 v_B / |E|`. Proving costs the touched blocks' sizes, not the table's.
 //!
 //! Round messages are `[c0, c2]` of `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2,
 //! `g(0) + g(1) = c1 + c2`, so `c1 = claim + c2`.
+//!
+//! [`WiringZk`] keeps one masked sumcheck over the whole table: its hiding needs a uniform top
+//! coordinate over the blinding half, which a block of the data half does not have.
 
 use dsig_binfield::ext::{dot, mul_slice, pair_products_c02, scale_slice};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
@@ -35,6 +48,7 @@ use crate::slab::{Claim, CoProver, CoVerifier, Bits};
 const LABEL: &[u8] = b"dsig-spine/wiring";
 const LABEL_COMPACT: &[u8] = b"dsig-spine/wiring/compact/v1";
 const LABEL_ROUND: &[u8] = b"dsig-spine/wiring/round";
+const LABEL_PARTS: &[u8] = b"dsig-spine/wiring/parts/v2";
 const LABEL_VALUE: &[u8] = b"dsig-spine/wiring/value";
 
 /// Contiguous or strided block of bit-equality constraints:
@@ -96,34 +110,47 @@ pub struct Wiring {
     pub fixed_word_slices: Vec<FixedWordSlice>,
 }
 
+/// One touched block's share of the wiring sum and its sumcheck.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WiringProof {
+pub struct WiringPart {
+    /// `s_B = sum_{x in B} W(x) m(x)`.
+    pub sum: BinExt,
     pub rounds: Vec<[BinExt; 2]>,
-    /// `m~(rho)`.
+    /// `m~(rho_B || sel_B)`.
     pub value: BinExt,
 }
 
+/// One [`WiringPart`] per touched block of the cover, in cover order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WiringProof {
+    pub parts: Vec<WiringPart>,
+}
+
 impl WiringProof {
+    /// Field elements of the proof, in bytes.
     pub fn byte_len(&self) -> usize {
-        dsig_binfield::BIN_EXT_BYTES * (2 * self.rounds.len() + 1)
+        self.parts.iter().map(|p| dsig_binfield::BIN_EXT_BYTES * (2 * p.rounds.len() + 2)).sum()
     }
 
-    /// Length of [`Self::to_bytes`]: the `u32` round count, then [`Self::byte_len`].
+    /// Length of [`Self::to_bytes`]: [`Self::byte_len`] plus the `u32` counts.
     pub fn wire_len(&self) -> usize {
-        4 + self.byte_len()
+        4 + 4 * self.parts.len() + self.byte_len()
     }
 
-    /// `u32_le(rounds.len())`, then each round's `c0, c2`, then `value`, every element as
-    /// [`BinExt::to_bytes`] (40 bytes, five little-endian limbs).
+    /// `u32_le(parts)`, then per part `u32_le(rounds)`, `sum`, each round's `c0, c2`, `value`,
+    /// every element as [`BinExt::to_bytes`] (40 bytes, five little-endian limbs).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire_len());
-        let rounds = u32::try_from(self.rounds.len()).expect("fewer than 2^32 rounds");
-        out.extend_from_slice(&rounds.to_le_bytes());
-        for [c0, c2] in &self.rounds {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
+        out.extend_from_slice(&u32::try_from(self.parts.len()).expect("fewer than 2^32 parts").to_le_bytes());
+        for p in &self.parts {
+            out.extend_from_slice(&u32::try_from(p.rounds.len()).expect("fewer than 2^32 rounds").to_le_bytes());
+            out.extend_from_slice(&p.sum.to_bytes());
+            for [c0, c2] in &p.rounds {
+                out.extend_from_slice(&c0.to_bytes());
+                out.extend_from_slice(&c2.to_bytes());
+            }
+            out.extend_from_slice(&p.value.to_bytes());
         }
-        out.extend_from_slice(&self.value.to_bytes());
         out
     }
 
@@ -131,13 +158,27 @@ impl WiringProof {
     /// encoding is canonical once the length is exact; a short or long input is refused.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         const E: usize = dsig_binfield::BIN_EXT_BYTES;
-        let (count, rest) = bytes.split_first_chunk::<4>()?;
-        let rounds = u32::from_le_bytes(*count) as usize;
-        if rest.len() != rounds.checked_mul(2 * E)?.checked_add(E)? {
-            return None;
+        let (count, mut rest) = bytes.split_first_chunk::<4>()?;
+        let parts = u32::from_le_bytes(*count) as usize;
+        let ext = |rest: &mut &[u8]| -> Option<BinExt> {
+            let (head, tail) = rest.split_first_chunk::<E>()?;
+            *rest = tail;
+            Some(BinExt::from_bytes(head))
+        };
+        let mut out = Vec::with_capacity(parts.min(1 << 10));
+        for _ in 0..parts {
+            let (rc, tail) = rest.split_first_chunk::<4>()?;
+            rest = tail;
+            let rounds = u32::from_le_bytes(*rc) as usize;
+            if rest.len() < rounds.checked_mul(2 * E)?.checked_add(2 * E)? {
+                return None;
+            }
+            let sum = ext(&mut rest)?;
+            let rounds = (0..rounds).map(|_| Some([ext(&mut rest)?, ext(&mut rest)?])).collect::<Option<Vec<_>>>()?;
+            let value = ext(&mut rest)?;
+            out.push(WiringPart { sum, rounds, value });
         }
-        let ext = |i: usize| BinExt::from_bytes(rest[i * E..(i + 1) * E].try_into().expect("40 bytes"));
-        Some(Self { rounds: (0..rounds).map(|r| [ext(2 * r), ext(2 * r + 1)]).collect(), value: ext(2 * rounds) })
+        rest.is_empty().then_some(Self { parts: out })
     }
 }
 
@@ -148,6 +189,76 @@ pub enum WiringError {
     Shape,
     /// The sumcheck's final claim is not `W~(rho) m~(rho)`.
     Final,
+}
+
+/// The table cut into aligned blocks `(offset, vars)`, sorted by offset: every segment of the
+/// layout, and the largest aligned blocks filling the gaps between segments. Every position of
+/// the table lies in exactly one block.
+pub fn cover(layout: &Layout) -> Vec<(usize, usize)> {
+    let size = 1usize << layout.bit_vars();
+    let mut segs: Vec<(usize, usize)> = layout.segments().iter().map(|s| (s.offset, s.vars)).collect();
+    segs.sort_unstable();
+    let mut out = Vec::with_capacity(2 * segs.len() + 1);
+    let mut pos = 0usize;
+    let mut next = segs.iter().peekable();
+    while pos < size {
+        if let Some(&&(off, vars)) = next.peek()
+            && off == pos
+        {
+            out.push((off, vars));
+            pos += 1 << vars;
+            next.next();
+            continue;
+        }
+        let gap_end = next.peek().map_or(size, |&&(off, _)| off);
+        let align = if pos == 0 { size } else { 1usize << pos.trailing_zeros() };
+        let room = 1usize << (usize::BITS - 1 - (gap_end - pos).leading_zeros());
+        let len = align.min(room);
+        out.push((pos, len.trailing_zeros() as usize));
+        pos += len;
+    }
+    out
+}
+
+/// Index of the block of `cover` that holds `pos`.
+#[inline]
+fn block_of(cover: &[(usize, usize)], pos: usize) -> usize {
+    cover.partition_point(|&(off, _)| off <= pos) - 1
+}
+
+/// Mark every block that meets `[start, start + len)`.
+fn mark_range(cover: &[(usize, usize)], touched: &mut [bool], start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut i = block_of(cover, start);
+    while i < cover.len() && cover[i].0 < start + len {
+        touched[i] = true;
+        i += 1;
+    }
+}
+
+/// Mark every block that meets one of the runs `[start + k stride, start + k stride + width)`,
+/// `k < count`, in `O(blocks)` without visiting the runs.
+fn mark_progression(cover: &[(usize, usize)], touched: &mut [bool], start: usize, stride: usize, count: usize, width: usize) {
+    if count == 0 || width == 0 {
+        return;
+    }
+    if count == 1 || stride == 0 {
+        mark_range(cover, touched, start, width);
+        return;
+    }
+    for (i, &(o, vars)) in cover.iter().enumerate() {
+        let e = o + (1usize << vars);
+        if start >= e {
+            continue;
+        }
+        let k_hi = ((e - 1 - start) / stride).min(count - 1);
+        let k_lo = if start + width > o { 0 } else { (o - start - width) / stride + 1 };
+        if k_lo <= k_hi {
+            touched[i] = true;
+        }
+    }
 }
 
 /// The weights `e_i = eq(r, i)` of [`Wiring`], as the product of two half tables
@@ -1193,6 +1304,44 @@ impl Wiring {
         self.equal.len() + self.fixed.len()
     }
 
+    /// Which blocks of `cover` hold a constrained position, read off the public lists without
+    /// expanding the compact descriptors. Call after [`Self::validate_bounds`].
+    pub fn touched_blocks(&self, cover: &[(usize, usize)]) -> Vec<bool> {
+        let mut t = vec![false; cover.len()];
+        for &(p, q) in &self.equal {
+            mark_range(cover, &mut t, p, 1);
+            mark_range(cover, &mut t, q, 1);
+        }
+        for &(p, _) in &self.fixed {
+            mark_range(cover, &mut t, p, 1);
+        }
+        for &(wp, wq) in &self.word_copies {
+            mark_range(cover, &mut t, wp << 6, 64);
+            mark_range(cover, &mut t, wq << 6, 64);
+        }
+        for &(wp, _) in &self.fixed_words {
+            mark_range(cover, &mut t, wp << 6, 64);
+        }
+        for &(p, q, len) in &self.subword_copies {
+            mark_range(cover, &mut t, p, len as usize);
+            mark_range(cover, &mut t, q, len as usize);
+        }
+        for &(p, _, len) in &self.subword_fixed {
+            mark_range(cover, &mut t, p, len as usize);
+        }
+        for sc in &self.strided_copies {
+            mark_progression(cover, &mut t, sc.src_bit, sc.src_stride, sc.count, sc.bit_width);
+            mark_progression(cover, &mut t, sc.dst_bit, sc.dst_stride, sc.count, sc.bit_width);
+        }
+        for sz in &self.strided_zeros {
+            mark_progression(cover, &mut t, sz.start_bit, sz.stride, sz.count, sz.bit_width);
+        }
+        for fs in &self.fixed_word_slices {
+            mark_progression(cover, &mut t, fs.start_bit, fs.stride_words << 6, fs.values.len(), 64);
+        }
+        t
+    }
+
     fn validate_bounds(&self, layout: &Layout) -> Result<(), WiringError> {
         let size = 1usize << layout.bit_vars();
         let num_words = layout.words();
@@ -1424,15 +1573,16 @@ impl Wiring {
         acc
     }
 
-    /// Scatter `W(x)` into a flat per-bit buffer for transparent [`CoProver::prove`].
-    fn scatter_weights_flat(&self, ch: &WiringChallenges, w: &mut [BinExt]) {
+    /// Hand every nonzero contribution `(x, e)` to `W(x)` to `emit` (a position may be handed
+    /// several contributions, which add).
+    fn for_each_weight(&self, ch: &WiringChallenges, mut emit: impl FnMut(usize, BinExt)) {
         if let Some(e) = &ch.legacy_e {
             for (i, &(p, q)) in self.equal.iter().enumerate() {
-                w[p] ^= e.at(i);
-                w[q] ^= e.at(i);
+                emit(p, e.at(i));
+                emit(q, e.at(i));
             }
             for (k, &(p, _)) in self.fixed.iter().enumerate() {
-                w[p] ^= e.at(self.equal.len() + k);
+                emit(p, e.at(self.equal.len() + k));
             }
             return;
         }
@@ -1450,44 +1600,32 @@ impl Wiring {
                 BlockKind::LegacyEqual => {
                     for (k, &(p, q)) in self.equal.iter().enumerate() {
                         let e = hi * ek.at(k);
-                        w[p] ^= e;
-                        w[q] ^= e;
+                        emit(p, e);
+                        emit(q, e);
                     }
                 }
                 BlockKind::LegacyFixed => {
                     for (k, &(p, _)) in self.fixed.iter().enumerate() {
-                        w[p] ^= hi * ek.at(k);
+                        emit(p, hi * ek.at(k));
                     }
                 }
                 BlockKind::WordCopies => {
                     let eq6 = eq_r6.as_ref().unwrap();
-                    let mut word_w = vec![BinExt::ZERO; w.len() >> 6];
                     for (k, &(wp, wq)) in self.word_copies.iter().enumerate() {
                         let e = hi * ek.at(k);
-                        word_w[wp] ^= e;
-                        word_w[wq] ^= e;
-                    }
-                    for (word_idx, &ww) in word_w.iter().enumerate() {
-                        if ww != BinExt::ZERO {
-                            let base = word_idx << 6;
-                            for b in 0..64 {
-                                w[base + b] ^= ww * eq6[b];
-                            }
+                        for b in 0..64 {
+                            let eb = e * eq6[b];
+                            emit((wp << 6) + b, eb);
+                            emit((wq << 6) + b, eb);
                         }
                     }
                 }
                 BlockKind::FixedWords => {
                     let eq6 = eq_r6.as_ref().unwrap();
-                    let mut word_w = vec![BinExt::ZERO; w.len() >> 6];
                     for (k, &(wp, _)) in self.fixed_words.iter().enumerate() {
-                        word_w[wp] ^= hi * ek.at(k);
-                    }
-                    for (word_idx, &ww) in word_w.iter().enumerate() {
-                        if ww != BinExt::ZERO {
-                            let base = word_idx << 6;
-                            for b in 0..64 {
-                                w[base + b] ^= ww * eq6[b];
-                            }
+                        let e = hi * ek.at(k);
+                        for b in 0..64 {
+                            emit((wp << 6) + b, e * eq6[b]);
                         }
                     }
                 }
@@ -1497,8 +1635,8 @@ impl Wiring {
                         let e = hi * ek.at(k);
                         for b in 0..len as usize {
                             let eb = e * eq6[b];
-                            w[p + b] ^= eb;
-                            w[q + b] ^= eb;
+                            emit(p + b, eb);
+                            emit(q + b, eb);
                         }
                     }
                 }
@@ -1507,7 +1645,7 @@ impl Wiring {
                     for (k, &(p, _, len)) in self.subword_fixed.iter().enumerate() {
                         let e = hi * ek.at(k);
                         for b in 0..len as usize {
-                            w[p + b] ^= e * eq6[b];
+                            emit(p + b, e * eq6[b]);
                         }
                     }
                 }
@@ -1520,8 +1658,8 @@ impl Wiring {
                         let dp = sc.dst_bit + k * sc.dst_stride;
                         for b in 0..sc.bit_width {
                             let eb = e * eq_b[b];
-                            w[sp + b] ^= eb;
-                            w[dp + b] ^= eb;
+                            emit(sp + b, eb);
+                            emit(dp + b, eb);
                         }
                     }
                 }
@@ -1532,7 +1670,7 @@ impl Wiring {
                         let e = hi * ek.at(k);
                         let sp = sz.start_bit + k * sz.stride;
                         for b in 0..sz.bit_width {
-                            w[sp + b] ^= e * eq_b[b];
+                            emit(sp + b, e * eq_b[b]);
                         }
                     }
                 }
@@ -1544,30 +1682,27 @@ impl Wiring {
                         let e = hi * ek.at(k);
                         let base = (w0 + k * fs.stride_words) << 6;
                         for b in 0..64 {
-                            w[base + b] ^= e * eq6[b];
+                            emit(base + b, e * eq6[b]);
                         }
                     }
                 }
             }
         }
     }
-}
 
-impl CoProver for Wiring {
-    type Proof = WiringProof;
-    type Error = WiringError;
-
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
-        let n = table.layout.bit_vars();
-        let ch = self.weights(table.layout, t)?;
-        let mut claim = self.target(&ch);
-        let mut w = vec![BinExt::ZERO; 1 << n];
-        self.scatter_weights_flat(&ch, &mut w);
-
-        // Round 0 reads the table as bits.
+    /// One degree-2 sumcheck of `sum_{x < 2^v} w(x) m(x) = claim`, `m` the `2^v` bits of `words`.
+    /// Returns the rounds, the point and `m~(point)`.
+    fn block_sumcheck(
+        words: &[u64],
+        mut w: Vec<BinExt>,
+        mut claim: BinExt,
+        t: &mut BinTranscript,
+    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+        let n = w.len().trailing_zeros() as usize;
+        // Round 0 reads the block as bits.
         let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
         for (j, pair) in w.chunks_exact(2).enumerate() {
-            let bits = (table.words[j / 32] >> (2 * (j % 32))) & 3;
+            let bits = (words[j / 32] >> (2 * (j % 32))) & 3;
             if bits & 1 == 1 {
                 c0 ^= pair[0];
             }
@@ -1589,7 +1724,7 @@ impl CoProver for Wiring {
         // `lo + r (lo + hi)` for the bit pair `lo | hi << 1`.
         let folded = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
         let mut m: Vec<BinExt> =
-            (0..1usize << (n - 1)).map(|j| folded[((table.words[j / 32] >> (2 * (j % 32))) & 3) as usize]).collect();
+            (0..1usize << (n - 1)).map(|j| folded[((words[j / 32] >> (2 * (j % 32))) & 3) as usize]).collect();
         w = fold(&w, r);
         for _ in 1..n {
             let [c0, c2] = if w.len() >= 1 << 12 {
@@ -1601,9 +1736,80 @@ impl CoProver for Wiring {
             w = fold(&w, r);
             m = fold(&m, r);
         }
-        let value = m[0];
-        t.absorb_ext(LABEL_VALUE, &[value]);
-        Ok((WiringProof { rounds, value }, vec![(point, value)]))
+        (rounds, point, m[0])
+    }
+}
+
+/// `point || sel`, the table point of a block point: `sel` the block's offset bits.
+fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec<BinExt> {
+    let sel = off >> vars;
+    point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
+}
+
+impl CoProver for Wiring {
+    type Proof = WiringProof;
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+        let n = table.layout.bit_vars();
+        let ch = self.weights(table.layout, t)?;
+        let cover = cover(table.layout);
+        let touched = self.touched_blocks(&cover);
+        let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
+        let mut slot = vec![usize::MAX; cover.len()];
+        for (j, &i) in blocks.iter().enumerate() {
+            slot[i] = j;
+        }
+
+        // `W` restricted to each touched block, dense over the block only.
+        let mut w: Vec<Vec<BinExt>> = blocks.iter().map(|&i| vec![BinExt::ZERO; 1 << cover[i].1]).collect();
+        let (mut last, mut stray) = (0usize, false);
+        self.for_each_weight(&ch, |pos, e| {
+            let (off, vars) = cover[last];
+            if pos < off || pos >= off + (1 << vars) {
+                last = block_of(&cover, pos);
+            }
+            match slot[last] {
+                usize::MAX => stray = true,
+                j => w[j][pos - cover[last].0] ^= e,
+            }
+        });
+        if stray {
+            // `touched_blocks` and `for_each_weight` disagree: a bug here, never the prover's input.
+            return Err(WiringError::Shape);
+        }
+
+        let block_words = |i: usize| {
+            let (off, vars) = cover[i];
+            &table.words[off >> 6..(off + (1 << vars)) >> 6]
+        };
+        let sums: Vec<BinExt> = blocks
+            .iter()
+            .zip(&w)
+            .map(|(&i, wb)| {
+                let mut acc = BinExt::ZERO;
+                for (k, &word) in block_words(i).iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        acc ^= wb[(k << 6) | bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                    }
+                }
+                acc
+            })
+            .collect();
+        t.absorb_ext(LABEL_PARTS, &sums);
+
+        let mut parts = Vec::with_capacity(blocks.len());
+        let mut claims = Vec::with_capacity(blocks.len());
+        for ((&i, wb), &sum) in blocks.iter().zip(w).zip(&sums) {
+            let (off, vars) = cover[i];
+            let (rounds, point, value) = Self::block_sumcheck(block_words(i), wb, sum, t);
+            t.absorb_ext(LABEL_VALUE, &[value]);
+            claims.push((block_table_point(&point, off, vars, n), value));
+            parts.push(WiringPart { sum, rounds, value });
+        }
+        Ok((WiringProof { parts }, claims))
     }
 }
 
@@ -1613,24 +1819,40 @@ impl CoVerifier for Wiring {
 
     fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
         let n = layout.bit_vars();
-        if proof.rounds.len() != n {
+        let ch = self.weights(layout, t)?;
+        let cover = cover(layout);
+        let touched = self.touched_blocks(&cover);
+        let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
+        if proof.parts.len() != blocks.len()
+            || blocks.iter().zip(&proof.parts).any(|(&i, part)| part.rounds.len() != cover[i].1)
+        {
             return Err(WiringError::Shape);
         }
-        let e = self.weights(layout, t)?;
-        let mut claim = self.target(&e);
-        let mut point = Vec::with_capacity(n);
-        for &[c0, c2] in &proof.rounds {
-            t.absorb_ext(LABEL_ROUND, &[c0, c2]);
-            let r = t.challenge_ext();
-            claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
-            point.push(r);
-        }
-        t.absorb_ext(LABEL_VALUE, &[proof.value]);
-        let w = self.eval_weight_at_rho(&e, &point);
-        if claim != w * proof.value {
+        let sums: Vec<BinExt> = proof.parts.iter().map(|p| p.sum).collect();
+        if sums.iter().fold(BinExt::ZERO, |a, &x| a ^ x) != self.target(&ch) {
             return Err(WiringError::Final);
         }
-        Ok(vec![(point, proof.value)])
+        t.absorb_ext(LABEL_PARTS, &sums);
+
+        let mut claims = Vec::with_capacity(blocks.len());
+        for (&i, part) in blocks.iter().zip(&proof.parts) {
+            let (off, vars) = cover[i];
+            let mut claim = part.sum;
+            let mut point = Vec::with_capacity(vars);
+            for &[c0, c2] in &part.rounds {
+                t.absorb_ext(LABEL_ROUND, &[c0, c2]);
+                let r = t.challenge_ext();
+                claim = c0 ^ (r * ((claim ^ c2) ^ (r * c2)));
+                point.push(r);
+            }
+            t.absorb_ext(LABEL_VALUE, &[part.value]);
+            let full = block_table_point(&point, off, vars, n);
+            if claim != self.eval_weight_at_rho(&ch, &full) * part.value {
+                return Err(WiringError::Final);
+            }
+            claims.push((full, part.value));
+        }
+        Ok(claims)
     }
 }
 
@@ -2643,6 +2865,10 @@ mod compact_wiring_tests {
 
     /// Build a rich compact [`Wiring`] exercising every descriptor kind, stride parity, boundary
     /// crossing, and non-power-of-two count, plus a satisfying table.
+    pub(super) fn rich_fixture_for_blocks() -> (Layout, Wiring, Vec<u64>, Vec<usize>) {
+        rich_fixture()
+    }
+
     fn rich_fixture() -> (Layout, Wiring, Vec<u64>, Vec<usize>) {
         let layout = Layout::new(&[("a", 12), ("b", 12), ("c", 13)]).unwrap();
         let mut rng = XofRng::from_seed([0x99; 32]);
@@ -2759,7 +2985,7 @@ mod compact_wiring_tests {
         let mut rng = XofRng::from_seed([0x33; 32]);
         let n = layout.bit_vars();
         let mut flat_w = vec![BinExt::ZERO; 1 << n];
-        w.scatter_weights_flat(&ch, &mut flat_w);
+        w.for_each_weight(&ch, |pos, e| flat_w[pos] ^= e);
 
         // Test both transparent (`rho.len() = n`) and ZK (`rho.len() = n + 1`) evaluation points.
         for extra in [0usize, 1] {
@@ -2837,5 +3063,132 @@ mod compact_wiring_tests {
         let mut oob3 = Wiring::default();
         oob3.equal_strided(0, usize::MAX, 0, 64, 3, 64);
         assert!(matches!(oob3.weights(&layout, &mut BinTranscript::new(b"oob")), Err(WiringError::Position)));
+    }
+}
+
+#[cfg(test)]
+mod block_wiring_tests {
+    use super::*;
+    use crate::slab::{SlabOpening, SlabProver, SlabVerifier};
+    use dsig_binfield::BinTarget;
+
+    const TARGET: BinTarget = BinTarget::Classical128;
+
+    fn prove(layout: &Layout, words: &[u64], w: &Wiring) -> (WiringProof, SlabOpening) {
+        let mut t = BinTranscript::new(b"block-wiring");
+        let mut p = SlabProver::commit(layout.clone(), words.to_vec(), TARGET, b"", &mut t).unwrap();
+        let proof = p.run(w, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
+        (proof, p.open(&mut t).unwrap())
+    }
+
+    fn verify(layout: &Layout, w: &Wiring, proof: &WiringProof, opening: &SlabOpening) -> Result<(), String> {
+        let mut t = BinTranscript::new(b"block-wiring");
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(w, proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn the_cover_partitions_the_table_into_aligned_blocks() {
+        for segs in [
+            vec![("a", 12), ("b", 12), ("c", 13)],
+            vec![("a", 6)],
+            vec![("big", 14), ("x", 7), ("y", 9), ("z", 6)],
+            vec![("a", 10), ("b", 6), ("c", 6), ("d", 11)],
+        ] {
+            let layout = Layout::new(&segs).unwrap();
+            let c = cover(&layout);
+            let mut pos = 0usize;
+            for &(off, vars) in &c {
+                assert_eq!(off, pos, "contiguous");
+                assert_eq!(off & ((1 << vars) - 1), 0, "aligned");
+                assert!(vars >= 6, "whole words");
+                pos += 1 << vars;
+            }
+            assert_eq!(pos, 1 << layout.bit_vars(), "covers the table");
+            for s in layout.segments() {
+                assert!(c.contains(&(s.offset, s.vars)), "every segment is a block");
+            }
+        }
+    }
+
+    #[test]
+    fn the_verifier_touches_exactly_the_blocks_the_weights_land_in() {
+        let (layout, w, _, _) = super::compact_wiring_tests::rich_fixture_for_blocks();
+        let c = cover(&layout);
+        let touched = w.touched_blocks(&c);
+        let ch = w.weights(&layout, &mut BinTranscript::new(b"touch")).unwrap();
+        let mut hit = vec![false; c.len()];
+        w.for_each_weight(&ch, |pos, _| hit[block_of(&c, pos)] = true);
+        assert_eq!(touched, hit);
+        assert!(touched.iter().filter(|&&x| x).count() >= 3, "the fixture spans several blocks");
+    }
+
+    #[test]
+    fn moving_or_dropping_a_block_share_is_rejected() {
+        let (layout, w, words, _) = super::compact_wiring_tests::rich_fixture_for_blocks();
+        let (proof, opening) = prove(&layout, &words, &w);
+        verify(&layout, &w, &proof, &opening).unwrap();
+        assert!(proof.parts.len() >= 2);
+        assert_eq!(WiringProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
+        assert_eq!(proof.to_bytes().len(), proof.wire_len());
+        assert!(WiringProof::from_bytes(&proof.to_bytes()[1..]).is_none());
+
+        // Shift some of one block's share to another: the total still matches the target.
+        let mut bad = proof.clone();
+        let delta = BinExt::basis(5);
+        bad.parts[0].sum ^= delta;
+        bad.parts[1].sum ^= delta;
+        assert!(verify(&layout, &w, &bad, &opening).is_err());
+        // Drop a block.
+        let mut bad = proof.clone();
+        bad.parts.pop();
+        assert!(verify(&layout, &w, &bad, &opening).unwrap_err().contains("Shape"));
+        // A block's sumcheck with a round too few.
+        let mut bad = proof;
+        bad.parts[0].rounds.pop();
+        assert!(verify(&layout, &w, &bad, &opening).unwrap_err().contains("Shape"));
+    }
+
+    #[test]
+    fn every_tamper_is_rejected_in_the_transparent_mode() {
+        let (layout, w, words, tamper_bits) = super::compact_wiring_tests::rich_fixture_for_blocks();
+        for (idx, &bit) in tamper_bits.iter().enumerate() {
+            let mut bad = words.clone();
+            bad[bit >> 6] ^= 1 << (bit & 63);
+            let (proof, opening) = prove(&layout, &bad, &w);
+            assert!(verify(&layout, &w, &proof, &opening).is_err(), "tamper {idx}");
+        }
+    }
+
+    #[test]
+    fn constraints_in_the_gaps_between_segments_are_enforced() {
+        // Segments of 2^10 and 2^6 bits leave gap blocks between and after them.
+        let layout = Layout::new(&[("a", 10), ("b", 6)]).unwrap();
+        let c = cover(&layout);
+        let gap = *c.iter().find(|&&(off, vars)| !layout.segments().iter().any(|s| (s.offset, s.vars) == (off, vars))).unwrap();
+        let mut rng = XofRng::from_seed([8; 32]);
+        let mut words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+        let a = layout.word_range(layout.id("a").unwrap()).start;
+        let g = gap.0 >> 6;
+        words[g] = words[a + 3];
+        let mut w = Wiring::default();
+        w.equal_run((a + 3) << 6, g << 6, 64);
+        w.fix_word((g + 1) << 6, words[g + 1], 64);
+        let (proof, opening) = prove(&layout, &words, &w);
+        verify(&layout, &w, &proof, &opening).unwrap();
+        for bit in [(g << 6) + 17, ((g + 1) << 6) + 40] {
+            let mut bad = words.clone();
+            bad[bit >> 6] ^= 1 << (bit & 63);
+            let (proof, opening) = prove(&layout, &bad, &w);
+            assert!(verify(&layout, &w, &proof, &opening).is_err(), "gap bit {bit}");
+        }
+        // An empty wiring touches no block and leaves no claim (a slab needs another coprocessor's
+        // claims to open: `BinPcs` refuses an empty claim list).
+        let empty = Wiring::default();
+        let bits = Bits { layout: &layout, words: &words };
+        let (proof, claims) = empty.prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"e")).unwrap();
+        assert!(proof.parts.is_empty() && claims.is_empty());
+        assert_eq!(empty.verify(&layout, &proof, &mut BinTranscript::new(b"e")), Ok(Vec::new()));
     }
 }

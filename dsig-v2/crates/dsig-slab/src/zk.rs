@@ -1123,6 +1123,7 @@ impl ZkSlabProver {
         let bl = bank.push_mask(&bm);
         debug_assert_eq!(bank.values.len(), total_mask_slots(shapes, n));
 
+        let start = std::time::Instant::now();
         let (pcs_state, root_bytes) = match mode {
             ZkPcsMode::Ligero => {
                 let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
@@ -1148,6 +1149,9 @@ impl ZkSlabProver {
             }
         };
 
+        if crate::slab::trace_enabled() {
+            crate::slab::trace("zk commit", start, format_args!("2^{} bits, {} mask slots", bit_vars, bank.values.len()));
+        }
         if mode == ZkPcsMode::CosetBaseFold {
             t.absorb(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
         }
@@ -1180,7 +1184,11 @@ impl ZkSlabProver {
         t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
         let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
         let bits = ZkBits::new(&self.layout, &self.data_words, &self.blind_prefix);
+        let start = std::time::Instant::now();
         let (proof, claims, queries) = c.prove_zk(&bits, &plain, rng, t).map_err(ZkSlabError::Coprocessor)?;
+        if crate::slab::trace_enabled() {
+            crate::slab::trace(core::any::type_name::<C>(), start, format_args!("+{} claims", claims.len()));
+        }
         if queries.len() != masks.len() {
             return Err(ZkSlabError::Masks);
         }
@@ -1198,6 +1206,7 @@ impl ZkSlabProver {
         if self.next != self.masks.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
+        let start = std::time::Instant::now();
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
@@ -1240,8 +1249,13 @@ impl ZkSlabProver {
             batch_q.value
         );
         extra.push(batch_q);
+        if crate::slab::trace_enabled() {
+            crate::slab::trace("zk batch", start, format_args!("{} claims", self.claims.len()));
+        }
+        let start = std::time::Instant::now();
+        let n_claims = self.claims.len();
 
-        match self.pcs_state {
+        let opened = match self.pcs_state {
             ZkSlabPcsState::Ligero(trace_state) => {
                 let commitment = trace_state.commitment();
                 let trace = zk_ligero::open_trace(trace_state, &rho, mu_blind, &extra, t)
@@ -1266,7 +1280,11 @@ impl ZkSlabProver {
                     basefold,
                 }))
             }
+        };
+        if crate::slab::trace_enabled() {
+            crate::slab::trace("zk open", start, format_args!("{n_claims} claims"));
         }
+        opened
     }
 
     /// Batch every claim to one point and open the unified bit-table + mask-bank commitment in ONE
@@ -1651,6 +1669,7 @@ crate::impl_hiding_proof!(
     crate::word_ops::WordAndZkProof,
     crate::intmul::IntMulZkProof,
     crate::wiring::WiringZkProof,
+    crate::pointer_link_zk::PointerLinkZkProof,
     crate::twist::UmemTwistSlabProof,
     crate::twist::UmemTurnProof,
     crate::twist::UmemChainProof,

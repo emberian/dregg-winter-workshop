@@ -1,0 +1,501 @@
+use dsig_binfield::{BinTarget, BinTranscript};
+use dsig_field::rng::XofRng;
+
+use super::*;
+use crate::{SlabOpening, SlabProver, SlabVerifier};
+
+const TARGET: BinTarget = BinTarget::Qrom128;
+const W: usize = 8;
+
+/// Host `a`: 8 lanes of 8 words, ports at words (0,1,2) and (3,4,5). Host `b`: one lane of 4
+/// words, port at (0,1,2), like a single-row entry segment.
+struct Fixture {
+    layout: Layout,
+    co: PointerLinkCo,
+    words: Vec<u64>,
+}
+
+fn fixture(seed: u8) -> Fixture {
+    let layout = Layout::new(&[("arena", 6 + W), ("ha", 3 + 9), ("pa", 3 + 6 + 1), ("hb", 8), ("pb", 6)]).unwrap();
+    let id = |n: &str| layout.id(n).unwrap();
+    let hosts = vec![
+        LinkHost {
+            seg: id("ha"),
+            lane_vars: 3,
+            stride_vars: 9,
+            ptr_seg: id("pa"),
+            ports: vec![
+                LinkPort::indexed(0, 1, 2),
+                LinkPort::indexed(3, 4, 5),
+            ],
+        },
+        LinkHost { seg: id("hb"), lane_vars: 0, stride_vars: 8, ptr_seg: id("pb"), ports: vec![LinkPort::indexed(0, 1, 2)] },
+    ];
+    let co = PointerLinkCo::new(&layout, LinkTarget::words(id("arena"), W), hosts).unwrap();
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let mut words = vec![0u64; layout.words()];
+    let arena: Vec<u64> = (0..1 << W).map(|_| rng.next_u64()).collect();
+    words[layout.word_range(id("arena"))].copy_from_slice(&arena);
+    for h in &co.hosts {
+        let base = layout.word_range(h.seg).start;
+        let lane_words = 1usize << (h.stride_vars - 6);
+        for lane in 0..1usize << h.lane_vars {
+            for (p, port) in h.ports.iter().enumerate() {
+                let lw = base + lane * lane_words;
+                // Every third port is disabled and carries garbage the link must not look at.
+                let enabled = (lane + p) % 3 != 2;
+                let addr = (rng.next_u64() as usize) & ((1 << W) - 1);
+                words[lw + port.en_word] = u64::from(enabled) | (rng.next_u64() << 1 & 0xF0);
+                words[lw + port.addr_word.unwrap()] = if enabled { addr as u64 } else { rng.next_u64() };
+                words[lw + port.val_words[0]] = if enabled { arena[addr] } else { rng.next_u64() };
+            }
+        }
+    }
+    co.fill_pointers(&layout, &mut words);
+    Fixture { layout, co, words }
+}
+
+fn prove(f: &Fixture, words: Vec<u64>) -> (PointerLinkProof, SlabOpening) {
+    let mut t = BinTranscript::new(b"pointer-link-test");
+    let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+    let proof = p.run(&f.co, &mut XofRng::from_seed([9; 32]), &mut t).unwrap();
+    (proof, p.open(&mut t).unwrap())
+}
+
+fn verify(f: &Fixture, proof: &PointerLinkProof, opening: &SlabOpening) -> Result<(), String> {
+    let mut t = BinTranscript::new(b"pointer-link-test");
+    let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+    v.run(&f.co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
+    v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+}
+
+fn check(f: &Fixture, words: Vec<u64>) -> Result<(), String> {
+    let (proof, opening) = prove(f, words);
+    verify(f, &proof, &opening)
+}
+
+/// Word index of `(host, lane, word)` and of the pointer word of `(host, lane, port)`.
+fn host_word(f: &Fixture, h: usize, lane: usize, word: usize) -> usize {
+    let host = &f.co.hosts[h];
+    f.layout.word_range(host.seg).start + (lane << (host.stride_vars - 6)) + word
+}
+
+fn ptr_word(f: &Fixture, h: usize, lane: usize, port: usize) -> usize {
+    let host = &f.co.hosts[h];
+    f.layout.word_range(host.ptr_seg).start + (lane << host.port_vars()) + port
+}
+
+fn enabled(f: &Fixture, h: usize, lane: usize, p: usize) -> bool {
+    f.words[host_word(f, h, lane, f.co.hosts[h].ports[p].en_word)] & 1 == 1
+}
+
+#[test]
+fn chunk_widths_pack_every_width() {
+    for w in 1..=32 {
+        let ws = PointerLinkCo::chunk_widths(w).unwrap();
+        assert_eq!(ws.iter().sum::<usize>(), w);
+        assert!(ws.iter().map(|&x| 1usize << x).sum::<usize>() <= 64);
+        assert!(ws.windows(2).all(|p| p[0] >= p[1]), "widest first keeps every chunk aligned");
+        for sigma in [0usize, 1, (1 << w) - 1, 0x5a5a_5a5a & ((1 << w) - 1)] {
+            let word = PointerLinkCo::encode_pointer(&ws, sigma);
+            assert_eq!(word.count_ones() as usize, ws.len(), "one bit per chunk");
+        }
+    }
+    assert_eq!(PointerLinkCo::chunk_widths(22).unwrap(), vec![4, 3, 3, 3, 3, 3, 3]);
+    assert!(PointerLinkCo::chunk_widths(0).is_none() && PointerLinkCo::chunk_widths(33).is_none());
+}
+
+#[test]
+fn honest_lookups_verify_and_the_proof_round_trips() {
+    let f = fixture(1);
+    let (proof, opening) = prove(&f, f.words.clone());
+    verify(&f, &proof, &opening).unwrap();
+    let bytes = proof.to_bytes();
+    assert_eq!(PointerLinkProof::from_bytes(&bytes).unwrap(), proof);
+    assert!(PointerLinkProof::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+}
+
+#[test]
+fn a_wrong_value_on_an_enabled_port_is_rejected() {
+    let f = fixture(2);
+    for (h, lane, p) in [(0usize, 0usize, 0usize), (0, 7, 0), (0, 2, 1), (1, 0, 0)] {
+        assert!(enabled(&f, h, lane, p));
+        let mut words = f.words.clone();
+        words[host_word(&f, h, lane, f.co.hosts[h].ports[p].val_words[0])] ^= 1 << 37;
+        assert!(check(&f, words).is_err(), "value flip at host {h} lane {lane} port {p}");
+    }
+}
+
+#[test]
+fn a_disabled_port_reads_nothing() {
+    let f = fixture(3);
+    let (h, lane, p) = (0, 1, 1);
+    assert!(!enabled(&f, h, lane, p));
+    let mut words = f.words.clone();
+    words[host_word(&f, h, lane, f.co.hosts[h].ports[p].val_words[0])] ^= u64::MAX;
+    words[host_word(&f, h, lane, f.co.hosts[h].ports[p].addr_word.unwrap())] ^= u64::MAX;
+    check(&f, words).unwrap();
+}
+
+#[test]
+fn a_pointer_to_an_equal_value_at_another_address_is_rejected() {
+    // The value matches the entry the pointer selects, but the port's address names another cell.
+    let f = fixture(4);
+    let (h, lane, p) = (0, 3, 0);
+    assert!(enabled(&f, h, lane, p));
+    let port = f.co.hosts[h].ports[p].clone();
+    let addr = f.words[host_word(&f, h, lane, port.addr_word.unwrap())] as usize;
+    let other = addr ^ 0x41;
+    let mut words = f.words.clone();
+    let arena = f.layout.word_range(f.co.target.seg).start;
+    words[arena + other] = words[host_word(&f, h, lane, port.val_words[0])];
+    words[ptr_word(&f, h, lane, p)] = PointerLinkCo::encode_pointer(f.co.widths(), other);
+    assert!(check(&f, words.clone()).is_err());
+    // The same table with the address moved to `other` too is an honest lookup.
+    words[host_word(&f, h, lane, port.addr_word.unwrap())] = other as u64;
+    check(&f, words).unwrap();
+}
+
+#[test]
+fn an_address_beyond_the_target_is_rejected() {
+    let f = fixture(5);
+    let (h, lane, p) = (0, 4, 0);
+    assert!(enabled(&f, h, lane, p));
+    let port = f.co.hosts[h].ports[p].clone();
+    let mut words = f.words.clone();
+    words[host_word(&f, h, lane, port.addr_word.unwrap())] |= 1 << W;
+    assert!(check(&f, words).is_err());
+}
+
+#[test]
+fn pointers_that_are_not_one_hot_are_rejected() {
+    let f = fixture(6);
+    let widths = f.co.widths().to_vec();
+    let (h, lane, p) = (0, 0, 0);
+    assert!(enabled(&f, h, lane, p));
+    let pw = ptr_word(&f, h, lane, p);
+    let addr = f.words[host_word(&f, h, lane, f.co.hosts[h].ports[p].addr_word.unwrap())] as usize;
+    let k = addr & ((1 << widths[0]) - 1);
+    // Weight three in the low chunk: the parity of the chunk stays odd, and the indices XOR to
+    // `k`, which defeats a sum check alone.
+    let three = f.words[pw] & !(1u64 << k) | (1 << (k ^ 1)) | (1 << (k ^ 2)) | (1 << (k ^ 3));
+    // Weight two, and an empty chunk.
+    let two = f.words[pw] | (1 << (k ^ 1));
+    let empty = f.words[pw] & !((1u64 << (1 << widths[0])) - 1);
+    for (name, word) in [("three", three), ("two", two), ("empty", empty)] {
+        let mut words = f.words.clone();
+        words[pw] = word;
+        assert!(check(&f, words).is_err(), "{name}-hot low chunk");
+    }
+    // Disabled ports and the single-lane host must hold one-hot pointers too.
+    let (h2, lane2, p2) = (0, 1, 1);
+    assert!(!enabled(&f, h2, lane2, p2));
+    let mut words = f.words.clone();
+    words[ptr_word(&f, h2, lane2, p2)] = 0;
+    assert!(check(&f, words).is_err(), "empty pointer on a disabled port");
+    let top = ptr_word(&f, 1, 0, 0);
+    let off = 1usize << widths[0];
+    let set = ((f.words[top] >> off) & ((1 << (1 << widths[1])) - 1)).trailing_zeros() as usize;
+    let mut words = f.words.clone();
+    words[top] |= 1 << (off + (set ^ 1));
+    assert!(check(&f, words).is_err(), "two-hot top chunk on the single-lane host");
+    // Bits past the last chunk are not part of the pointer.
+    let mut words = f.words.clone();
+    words[top] |= 1 << 63;
+    check(&f, words).unwrap();
+}
+
+#[test]
+fn a_tampered_proof_is_rejected() {
+    let f = fixture(7);
+    let (proof, opening) = prove(&f, f.words.clone());
+    let one = BinExt::ONE;
+    let mut bad = proof.clone();
+    bad.t_vals[0] ^= one;
+    assert!(verify(&f, &bad, &opening).is_err());
+    let mut bad = proof.clone();
+    bad.hosts[0].access ^= one;
+    bad.hosts[1].access ^= one;
+    assert!(verify(&f, &bad, &opening).is_err(), "shares moved between hosts");
+    let mut bad = proof.clone();
+    bad.hosts[0].coords[2] ^= one;
+    assert!(verify(&f, &bad, &opening).is_err());
+    let mut bad = proof.clone();
+    bad.hosts[1].ptr_batch.value ^= one;
+    assert!(verify(&f, &bad, &opening).is_err());
+    let mut bad = proof;
+    bad.hosts[0].mirror[3] ^= one;
+    assert!(verify(&f, &bad, &opening).is_err());
+}
+
+/// A weight-three low chunk `{k^1, k^2, k^3}` against an arena that holds the port's value at all
+/// three cells it selects. The cells' indices XOR to `addr` and their values to `val`, so the
+/// lookup identity of the index side holds exactly: only the mirror one-hot check can reject it.
+#[test]
+fn a_weight_three_pointer_that_passes_the_lookup_fails_the_mirror() {
+    let f = fixture(6);
+    let w0 = f.co.widths()[0];
+    let arena = f.layout.word_range(f.co.target.seg).start;
+    let mut ports = vec![];
+    for (h, host) in f.co.hosts.iter().enumerate() {
+        for lane in 0..1usize << host.lane_vars {
+            ports.extend((0..host.ports.len()).filter(|&p| enabled(&f, h, lane, p)).map(|p| (h, lane, p)));
+        }
+    }
+    let addr_of = |&(h, lane, p): &(usize, usize, usize)| f.words[host_word(&f, h, lane, f.co.hosts[h].ports[p].addr_word.unwrap())] as usize;
+    let mut tried = 0;
+    for port in &ports {
+        let addr = addr_of(port);
+        let (k, base) = (addr & ((1 << w0) - 1), addr & !((1 << w0) - 1));
+        let cells = [base | (k ^ 1), base | (k ^ 2), base | (k ^ 3)];
+        if ports.iter().any(|q| q != port && cells.contains(&addr_of(q))) {
+            continue;
+        }
+        let (h, lane, p) = *port;
+        let mut words = f.words.clone();
+        let pw = ptr_word(&f, h, lane, p);
+        words[pw] = f.words[pw] & !(1u64 << k) | cells.iter().fold(0u64, |acc, &c| acc | 1 << (c & ((1 << w0) - 1)));
+        let val = f.words[host_word(&f, h, lane, f.co.hosts[h].ports[p].val_words[0])];
+        for c in cells {
+            words[arena + c] = val;
+        }
+        let err = check(&f, words).unwrap_err();
+        assert!(err.contains("RowFinal"), "the mirror term rejects it, not the lookup: {err}");
+        tried += 1;
+    }
+    assert!(tried >= 8, "the fixture offers enough isolated ports ({tried})");
+}
+
+/// A target of two-word records that is not indexed (the shape of the sponge's instance table):
+/// a port names no address and points at whichever record holds its two values.
+mod records {
+    use super::*;
+
+    const W: usize = 5;
+
+    struct Rec {
+        layout: Layout,
+        co: PointerLinkCo,
+        words: Vec<u64>,
+    }
+
+    /// Host: 4 lanes of 4 words, one port at `(en 0, a 1, b 2)`.
+    fn rec_fixture() -> Rec {
+        // Records of 2^7 bits (two words) in the lower half; the second column is in the upper
+        // half of the segment, like a sponge's `Output`.
+        let layout = Layout::new(&[("tbl", 7 + W + 1), ("h", 2 + 8), ("p", 2 + 6)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let upper = 1usize << (7 + W);
+        let target = LinkTarget { seg: id("tbl"), entry_vars: W, slot_vars: 7, columns: vec![64, upper], indexed: false };
+        let hosts = vec![LinkHost {
+            seg: id("h"),
+            lane_vars: 2,
+            stride_vars: 8,
+            ptr_seg: id("p"),
+            ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![1, 2] }],
+        }];
+        let co = PointerLinkCo::new(&layout, target, hosts).unwrap();
+        let mut rng = XofRng::from_seed([42; 32]);
+        let mut words: Vec<u64> = vec![0; layout.words()];
+        let t0 = layout.word_range(id("tbl")).start;
+        for w in &mut words[layout.word_range(id("tbl"))] {
+            *w = rng.next_u64();
+        }
+        let h0 = layout.word_range(id("h")).start;
+        for lane in 0..4usize {
+            let j = (7 * lane + 3) % (1 << W);
+            words[h0 + 4 * lane] = u64::from(lane != 2);
+            words[h0 + 4 * lane + 1] = words[t0 + co.target.word_of(0, j)];
+            words[h0 + 4 * lane + 2] = words[t0 + co.target.word_of(1, j)];
+        }
+        co.fill_pointers(&layout, &mut words);
+        Rec { layout, co, words }
+    }
+
+    fn check_rec(r: &Rec, words: Vec<u64>) -> Result<(), String> {
+        let mut t = BinTranscript::new(b"records");
+        let mut p = SlabProver::commit(r.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let proof = p.run(&r.co, &mut XofRng::from_seed([1; 32]), &mut t).unwrap();
+        let opening = p.open(&mut t).unwrap();
+        assert_eq!(PointerLinkProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
+        let mut t = BinTranscript::new(b"records");
+        let mut v = SlabVerifier::new(r.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(&r.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn records_are_looked_up_by_pointer_alone() {
+        let r = rec_fixture();
+        check_rec(&r, r.words.clone()).unwrap();
+        let h0 = r.layout.word_range(r.layout.id("h").unwrap()).start;
+        // A wrong second word on an enabled lane.
+        let mut bad = r.words.clone();
+        bad[h0 + 4 + 2] ^= 1 << 9;
+        assert!(check_rec(&r, bad).is_err());
+        // Columns taken from two different records: no record holds the pair.
+        let t0 = r.layout.word_range(r.co.target.seg).start;
+        let mut mixed = r.words.clone();
+        mixed[h0 + 2] = r.words[t0 + r.co.target.word_of(1, 9)];
+        assert!(check_rec(&r, mixed).is_err());
+        // The disabled lane may hold anything.
+        let mut free = r.words.clone();
+        free[h0 + 8 + 1] ^= u64::MAX;
+        check_rec(&r, free).unwrap();
+    }
+}
+
+/// Regression for the coin-order attack (Lean `Dsig.Piop.PointerLinkSound.rust_order_attack`).
+///
+/// A forger proves a false lookup (`val != T[addr]`, one-hot pointer at `addr`) against an
+/// all-zero arena, where `S = sum_j M(j) = 0`. It sends `rv' = L = sum_j access(j) M(j)` and runs
+/// the index side on `access + Delta`, `Delta = lambda2 (R + rv')`, so the index side and the
+/// share sums pass and the row identity `access' + lambda2 rv' = A + lambda2 R` holds for the
+/// `lambda2` it used. It uses whatever `lambda2` it holds when it must commit: under the fixed
+/// order (`draw_row_coins` after the shares) none, so it guesses and the forgery dies at
+/// `RowFinal`; if `lambda2` ever moves back into `bind`, it has the real coin, the forgery
+/// verifies, and this test fails (checked by mutation when it was written).
+mod coin_order {
+    use super::*;
+    use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel};
+
+    #[test]
+    fn a_forger_that_knows_lambda2_early_is_caught_only_by_the_coin_order() {
+        let w = 8usize;
+        let layout = Layout::new(&[("arena", 6 + w), ("h", 2 + 8), ("p", 2 + 6)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let hosts = vec![LinkHost { seg: id("h"), lane_vars: 2, stride_vars: 8, ptr_seg: id("p"), ports: vec![LinkPort::indexed(0, 1, 2)] }];
+        let co = PointerLinkCo::new(&layout, LinkTarget::words(id("arena"), w), hosts).unwrap();
+        let mut words = vec![0u64; layout.words()];
+        let h0 = layout.word_range(id("h")).start;
+        // Lane 0 reads cell 5 and claims 7; the arena is all zero, so the lookup is false.
+        words[h0] = 1;
+        words[h0 + 1] = 5;
+        words[h0 + 2] = 7;
+        co.fill_pointers(&layout, &mut words);
+        let table = Bits { layout: &layout, words: &words };
+
+        let mut t = BinTranscript::new(b"coin-order");
+        let proof = forge(&co, &table, &mut t);
+        let mut tv = BinTranscript::new(b"coin-order");
+        assert_eq!(co.verify(&layout, &proof, &mut tv), Err(PointerLinkError::RowFinal));
+    }
+
+    fn forge(co: &PointerLinkCo, table: &Bits<'_>, t: &mut BinTranscript) -> PointerLinkProof {
+        let layout = table.layout;
+        let mut coins = co.bind(layout, t).unwrap();
+        // The forger needs `lambda2` before it commits to `rv'`. If `bind` drew it (the broken
+        // order), it has the real coin; otherwise it guesses from a fork of the transcript.
+        let lam2 = if coins.lambda2 != BinExt::ZERO {
+            coins.lambda2
+        } else {
+            let mut fork = t.clone();
+            let _ = fork.challenge_ext();
+            fork.challenge_ext()
+        };
+
+        let tg = &co.target;
+        let (w, d, nc) = (tg.entry_vars, co.widths.len(), tg.coords());
+        let eq_b = eq_table(&coins.tau_b);
+        let target = table.segment(tg.seg);
+        let h = &co.hosts[0];
+        let (host, ptrs) = (table.segment(h.seg), table.segment(h.ptr_seg));
+        let (lane_words, ptr_lane_words, lanes) = (1usize << (h.stride_vars - 6), 1usize << h.port_vars(), 1usize << h.lane_vars);
+        let port = &h.ports[0];
+
+        // Honest `access`, true `rv` (`R`), `M`, and `L`, `S`.
+        let mut access = vec![BinExt::ZERO; 1 << w];
+        let mut r_true = BinExt::ZERO;
+        for (lane, &e) in eq_table(&coins.tau[0]).iter().enumerate() {
+            let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+            if lw[port.en_word] & 1 == 0 {
+                continue;
+            }
+            let wt = e * coins.mu[0][0];
+            r_true ^= wt * port.coord_words().zip(&coins.gamma).fold(BinExt::ZERO, |a, (x, &g)| a ^ (g * compress(&eq_b, lw[x])));
+            let pw = ptrs[lane * ptr_lane_words];
+            let mut sigma = 0usize;
+            for i in 0..d {
+                sigma |= (((pw >> co.chunk_offset(i)) & chunk_mask(co.widths[i])).trailing_zeros() as usize) << co.chunk_shift(i);
+            }
+            access[sigma] ^= wt;
+        }
+        let col: Vec<BinExt> = (0..1usize << w).map(|j| compress(&eq_b, target[tg.word_of(0, j)])).collect();
+        let m: Vec<BinExt> = (0..1usize << w).map(|j| (coins.gamma[0] * col[j]) ^ (coins.gamma[1] * compress(&eq_b, j as u64))).collect();
+        let l = access.iter().zip(&m).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
+        assert_eq!(m.iter().fold(BinExt::ZERO, |a, &x| a ^ x), BinExt::ZERO, "S = 0 on an all-zero arena");
+        assert_ne!(l, r_true, "the lookup is false");
+
+        // The forgery: `rv' = L`, index side on `access + Delta`.
+        let rv = l;
+        let delta = lam2 * (r_true ^ rv);
+        t.absorb_ext(LABEL_RV, &[rv]);
+        let mut index_rounds = Vec::new();
+        let (r, fin) = prove_multivariate_with(
+            vec![access.iter().map(|&a| a ^ delta).collect(), m, col],
+            2,
+            |v: &[BinExt]| v[0] * v[1],
+            transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds),
+        );
+        let (access_r, t_vals) = (fin[0], fin[2..].to_vec());
+        t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
+        t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
+        let (target_batch, _) = PointerLinkCo::prove_batch(table, &co.target_claims(layout, &coins, &r, &t_vals), t);
+
+        // Honest row tables; the true `A = access~(r)` without the shift.
+        let chunk_eqs: Vec<(Vec<BinExt>, Vec<BinExt>)> = (0..d)
+            .map(|i| {
+                let ri = &r[co.chunk_shift(i)..co.chunk_shift(i) + co.widths[i]];
+                (eq_table(ri), eq_table(&ri.iter().map(|&x| BinExt::ONE ^ x).collect::<Vec<_>>()))
+            })
+            .collect();
+        let (o_coord, o_chunk, o_mirror) = (2, 2 + nc, 2 + nc + d);
+        let mut tabs = vec![vec![BinExt::ZERO; lanes]; o_mirror + d];
+        tabs[0] = eq_table(&coins.tau[0]);
+        for lane in 0..lanes {
+            let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+            tabs[1][lane] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
+            for (c, x) in port.coord_words().enumerate() {
+                tabs[o_coord + c][lane] = compress(&eq_b, lw[x]);
+            }
+            let pw = ptrs[lane * ptr_lane_words];
+            for (i, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
+                let chunk = (pw >> co.chunk_offset(i)) & chunk_mask(co.widths[i]);
+                tabs[o_chunk + i][lane] = compress(e_r, chunk);
+                tabs[o_mirror + i][lane] = compress(e_1r, chunk);
+            }
+        }
+        let a_true = (0..lanes).fold(BinExt::ZERO, |a, u| {
+            a ^ (tabs[0][u] * coins.mu[0][0] * tabs[1][u] * (0..d).fold(BinExt::ONE, |p, i| p * tabs[o_chunk + i][u]))
+        });
+        // Under the guessed `lambda2` the forged shares satisfy the row identity exactly.
+        assert_eq!(access_r ^ (lam2 * rv), a_true ^ (lam2 * r_true), "the forgery is consistent for the early coin");
+
+        t.absorb_ext(LABEL_SHARES, &[access_r, rv]);
+        PointerLinkCo::draw_row_coins(&mut coins, t);
+        let mut row_rounds = Vec::new();
+        let (rho, fin) = prove_multivariate_with(
+            tabs,
+            co.row_degree(),
+            |v: &[BinExt]| v[0] * co.row_summand(&coins, 0, &v[1..]),
+            transcript_channel(t.inner_mut(), LABEL_ROW, &mut row_rounds),
+        );
+        let vals = &fin[1..];
+        t.absorb_ext(LABEL_ROW_FINALS, vals);
+        let mut hp = HostLinkProof {
+            access: access_r,
+            rv,
+            row_rounds,
+            en: vals[..1].to_vec(),
+            coords: vals[1..1 + nc].to_vec(),
+            chunk: vals[1 + nc..1 + nc + d].to_vec(),
+            mirror: vals[1 + nc + d..].to_vec(),
+            host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
+            ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
+        };
+        let [hg, pg] = co.row_claims(&coins, 0, &r, &rho, &hp);
+        hp.host_batch = PointerLinkCo::prove_batch(table, &hg, t).0;
+        hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, t).0;
+        PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batch, hosts: vec![hp] }
+    }
+}

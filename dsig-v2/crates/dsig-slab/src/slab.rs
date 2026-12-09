@@ -14,6 +14,18 @@ const LABEL_STATEMENT: &[u8] = b"dsig-spine/statement";
 const LABEL_ROOT: &[u8] = b"dsig-spine/root";
 const LABEL_RUN: &[u8] = b"dsig-spine/coprocessor";
 
+/// `DSIG_SLAB_TRACE=1` prints the wall time and claim count of every commit, coprocessor run and
+/// opening of a [`SlabProver`] or [`crate::zk::ZkSlabProver`] to stderr, so a system built on the slab can see where its proving
+/// time goes without instrumenting each caller.
+pub(crate) fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DSIG_SLAB_TRACE").is_some_and(|v| v != "0"))
+}
+
+pub(crate) fn trace(what: &str, start: std::time::Instant, detail: core::fmt::Arguments<'_>) {
+    eprintln!("[slab] {:>9.3} ms  {what}  {detail}", start.elapsed().as_secs_f64() * 1e3);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabError<E> {
     /// The table does not have `layout.words()` words.
@@ -148,7 +160,11 @@ impl SlabProver {
         if pcs_params != canonical || pcs_params.bit_vars != layout.bit_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
+        let start = std::time::Instant::now();
         let (commitment, state) = pcs::commit(&pcs_params, &words);
+        if trace_enabled() {
+            trace("commit", start, format_args!("2^{} bits", layout.bit_vars()));
+        }
         bind(&layout, &pcs_params, statement, &commitment, t);
         Ok(Self { layout, params: pcs_params, words, state, claims: Vec::new(), runs: 0 })
     }
@@ -175,7 +191,11 @@ impl SlabProver {
         t.absorb(LABEL_RUN, &self.runs.to_le_bytes());
         self.runs += 1;
         let table = Bits { layout: &self.layout, words: &self.words };
+        let start = std::time::Instant::now();
         let (proof, claims) = c.prove(&table, rng, t).map_err(SlabError::Coprocessor)?;
+        if trace_enabled() {
+            trace(core::any::type_name::<C>(), start, format_args!("+{} claims", claims.len()));
+        }
         check_claims(&self.layout, &claims)?;
         self.claims.extend(claims);
         Ok(proof)
@@ -183,7 +203,11 @@ impl SlabProver {
 
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        let start = std::time::Instant::now();
         let pcs = pcs::open(&self.params, &self.state, &self.claims, t)?;
+        if trace_enabled() {
+            trace("open", start, format_args!("{} claims", self.claims.len()));
+        }
         Ok(SlabOpening { commitment: self.state.commitment().clone(), pcs })
     }
 
