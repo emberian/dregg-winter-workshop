@@ -48,9 +48,9 @@ pub enum IdError {
     EquivocationContextMismatch,
     /// Equivocation statements carry identical `payload_digest` values (not conflicting).
     EquivocationSameDigest,
-    /// Invalid or non-canonical ML-KEM-768 encapsulation key or ciphertext.
+    /// Invalid or non-canonical ML-KEM encapsulation or decapsulation key.
     InvalidMlKemKey,
-    /// ML-KEM-768 internal operation failed.
+    /// ML-KEM internal operation failed.
     MlKemFailure,
     /// `DRGNET01` handshake failed protocol checks.
     HandshakeFailed,
@@ -98,8 +98,8 @@ impl fmt::Display for IdError {
             Self::EquivocationSameDigest => {
                 "equivocation statements have identical payload digest"
             }
-            Self::InvalidMlKemKey => "invalid or non-canonical ML-KEM-768 key",
-            Self::MlKemFailure => "ML-KEM-768 operation failed",
+            Self::InvalidMlKemKey => "invalid or non-canonical ML-KEM key",
+            Self::MlKemFailure => "ML-KEM operation failed",
             Self::HandshakeFailed => "DRGNET01 handshake failed",
             Self::PeerMismatch => "remote peer identity mismatch",
             Self::AuthenticationFailed => "frame or handshake authentication failed",
@@ -113,10 +113,11 @@ impl fmt::Display for IdError {
 }
 
 #[cfg(not(target_os = "solana"))]
-impl From<dsig_realcrypto::mlkem768::MlKem768Error> for IdError {
-    fn from(err: dsig_realcrypto::mlkem768::MlKem768Error) -> Self {
+impl From<dsig_realcrypto::mlkem::MlKemError> for IdError {
+    fn from(err: dsig_realcrypto::mlkem::MlKemError) -> Self {
         match err {
-            dsig_realcrypto::mlkem768::MlKem768Error::InvalidKey => Self::InvalidMlKemKey,
+            dsig_realcrypto::mlkem::MlKemError::InvalidKey
+            | dsig_realcrypto::mlkem::MlKemError::InvalidDecapsKey => Self::InvalidMlKemKey,
         }
     }
 }

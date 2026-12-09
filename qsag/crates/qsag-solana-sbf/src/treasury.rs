@@ -254,13 +254,14 @@ fn require_matching_pool_deposit(
     let qsag_vault_acc = next.get_instruction_account_at(2).map_err(|_| bad())?;
     let qsag_program_acc = next.get_instruction_account_at(3).map_err(|_| bad())?;
     let sysvar_acc = next.get_instruction_account_at(4).map_err(|_| bad())?;
+    // The vault is writable in the spend, so transaction-wide privilege union can mark it writable
+    // here even when its deposit meta is readonly. Its identity and non-signer role still bind it.
     if !pool_acc.is_writable()
         || pool_acc.is_signer()
         || &pool_acc.key != &pool
         || !vault_acc.is_writable()
         || vault_acc.is_signer()
         || &vault_acc.key != recipient.address()
-        || qsag_vault_acc.is_writable()
         || qsag_vault_acc.is_signer()
         || &qsag_vault_acc.key != vault.address()
         || qsag_program_acc.is_writable()

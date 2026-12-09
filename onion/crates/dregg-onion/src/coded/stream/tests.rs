@@ -444,7 +444,8 @@ fn run_live_stream(class: CellClass, k: usize, request_len: usize, reply_len: us
             assert_eq!(p.payload.len(), class.payload_bytes());
         }
         let replies = send(&mut clients, tick.tick_id, tick.packets);
-        assert!(replies.iter().all(|r| r.len() == BATCH));
+        // One reply cell per forwarded frame: each client sent one.
+        assert!(replies.iter().all(|r| r.len() == 1));
     }
     {
         let st = hub.state.lock().unwrap();
@@ -467,7 +468,7 @@ fn run_live_stream(class: CellClass, k: usize, request_len: usize, reply_len: us
             .collect();
         let replies = send(&mut clients, tick, pkts);
         for batch in &replies {
-            assert_eq!(batch.len(), BATCH);
+            assert_eq!(batch.len(), 1);
             assert!(batch.iter().all(|b| b.payload.len() == class.payload_bytes()));
         }
         let events = coded.open_stream_reply_tick(&mut handle, tick, &replies).unwrap();
