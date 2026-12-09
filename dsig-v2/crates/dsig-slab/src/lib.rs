@@ -52,6 +52,8 @@ pub mod intmul;
 pub mod keccak;
 pub mod layout;
 pub mod piop;
+pub mod pointer_link;
+pub mod pointer_link_zk;
 pub mod self_shout;
 pub mod shout;
 pub mod slab;
@@ -74,6 +76,8 @@ pub use channel::{
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Layout, LayoutError, SegId, Segment};
+pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof};
+pub use pointer_link_zk::{PointerLinkZkCo, PointerLinkZkError, PointerLinkZkProof};
 pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
 pub use shout::{ShoutCo, ShoutProof};
 pub use slab_circuit::{
