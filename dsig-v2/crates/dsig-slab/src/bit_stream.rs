@@ -16,6 +16,11 @@
 //! node `X`). So the round message `g(c) = sum_y m_k(c, y) w_k(c, y)` of one entry is a linear
 //! form in the word's bits, with weights `eq(r, u) P_k(c, y)` (`c in {0, 1}`) or
 //! `eq(r, u) lambda_c P_k(X, y)` (`lambda_0 = 1 + X`, `lambda_1 = X`), read eight bits at a time.
+//!
+//! [`WordStreamOracle::new_ct`] computes the same messages in constant time with respect to the
+//! table's bits: a word's linear form is a masked sum over its 64 bits instead of byte table
+//! lookups, no word or trailing run of `m` is skipped for being zero, and the dense phase runs on
+//! the CPU. Only the weights' positions and coefficients (public) decide what is visited.
 
 use dsig_binfield::BinExt;
 use dsig_binfield::ext::{dot, dot3_shared_lhs, mul_slice};
@@ -142,9 +147,27 @@ fn round_weights(p: &[BinExt; 64], eq_pref: &[BinExt], k: usize) -> [[BinExt; 64
 pub(crate) fn dense_round(w: &[BinExt], m: &[BinExt]) -> Vec<BinExt> {
     let zero_tail = m.chunks_exact(2).rev().take_while(|p| p[0] == BinExt::ZERO && p[1] == BinExt::ZERO).count();
     let live = m.len() - 2 * zero_tail;
-    let [c0, c1, c2] = pair_products(&w[..live], &m[..live]);
+    dense_round_all(&w[..live], &m[..live])
+}
+
+/// [`dense_round`] over every pair, whatever the values.
+fn dense_round_all(w: &[BinExt], m: &[BinExt]) -> Vec<BinExt> {
+    let [c0, c1, c2] = pair_products(w, m);
     // `sum m(X) w(X) = c0 + X (c0 + c1 + c2) + X^2 c2`.
     vec![c0, c1, c0 + (c0 + c1 + c2).mul_node(2) + c2.mul_node(4)]
+}
+
+/// `sum_b bit_b(v) p[b]` with a mask per bit: no branch or memory access depends on `v`.
+#[inline]
+fn ct_word_dot(p: &[BinExt; 64], v: u64) -> BinExt {
+    let mut acc = [0u64; 5];
+    for (b, pb) in p.iter().enumerate() {
+        let mask = 0u64.wrapping_sub((v >> b) & 1);
+        for (a, limb) in acc.iter_mut().zip(&pb.0) {
+            *a ^= limb.0 & mask;
+        }
+    }
+    BinExt(acc.map(dsig_binfield::GF2_64))
 }
 
 /// Entries per batch when scattering `w` into its per-word table.
@@ -157,6 +180,8 @@ const SCATTER_BATCH: usize = 64;
 /// round before handing off the `<= 1,024`-element tail to CPU.
 pub(crate) enum DenseOracle {
     Cpu(Vec<BinExt>, Vec<BinExt>),
+    /// CPU tables whose rounds read every pair (constant time in `m`).
+    CpuCt(Vec<BinExt>, Vec<BinExt>),
     #[cfg(feature = "vulkan")]
     Gpu {
         session: dsig_vulkan::sumcheck::GpuDenseSumcheck<std::rc::Rc<dsig_vulkan::Device>>,
@@ -219,6 +244,7 @@ impl DenseOracle {
         }
         match self {
             Self::Cpu(w, m) => dense_round(w, m),
+            Self::CpuCt(w, m) => dense_round_all(w, m),
             #[cfg(feature = "vulkan")]
             Self::Gpu { .. } => unreachable!("a failed GPU session is replaced by its CPU state"),
         }
@@ -238,7 +264,7 @@ impl DenseOracle {
             }
         }
         match self {
-            Self::Cpu(w, m) => {
+            Self::Cpu(w, m) | Self::CpuCt(w, m) => {
                 *w = fold(w, r);
                 *m = fold(m, r);
             }
@@ -249,7 +275,7 @@ impl DenseOracle {
 
     pub(crate) fn final_m(&self) -> Option<BinExt> {
         match self {
-            Self::Cpu(_, m) if m.len() == 1 => Some(m[0]),
+            Self::Cpu(_, m) | Self::CpuCt(_, m) if m.len() == 1 => Some(m[0]),
             #[cfg(feature = "vulkan")]
             Self::Gpu { session, .. } => session.final_m(),
             _ => None,
@@ -273,17 +299,53 @@ pub(crate) struct WordStreamOracle<'a, W: WordWeights> {
     rho: Vec<BinExt>,
     /// `(w, m)` at one entry per word, once six variables are bound.
     dense: Option<DenseOracle>,
+    /// Constant time in the table's bits (module docs).
+    ct: bool,
 }
 
 impl<'a, W: WordWeights> WordStreamOracle<'a, W> {
     pub(crate) fn new(bits: PackedBits<'a>, weights: W) -> Self {
         assert!(bits.words() >= 2 && bits.words().is_power_of_two());
-        Self { bits, weights, rho: Vec::with_capacity(WORD_BITS_VARS), dense: None }
+        Self { bits, weights, rho: Vec::with_capacity(WORD_BITS_VARS), dense: None, ct: false }
+    }
+
+    /// The same oracle, constant time in the table's bits (module docs).
+    pub(crate) fn new_ct(bits: PackedBits<'a>, weights: W) -> Self {
+        Self { ct: true, ..Self::new(bits, weights) }
     }
 
     /// `m~` at the bound point, after every variable is bound.
     pub(crate) fn final_m(&self) -> BinExt {
         self.dense.as_ref().and_then(DenseOracle::final_m).expect("every variable is bound")
+    }
+
+    /// [`Self::streamed_round`] in constant time: every visited word goes through the masked sum.
+    fn streamed_round_ct(&self) -> Vec<BinExt> {
+        let k = self.rho.len();
+        let eq_pref = eq_table(&self.rho);
+        let weights = &self.weights;
+        let rw: Vec<[[BinExt; 64]; 3]> =
+            par::map_range(weights.profiles().len(), 1, |pid| round_weights(&weights.profiles()[pid], &eq_pref, k));
+        let bits = self.bits;
+        let [s0, s1, s2] = par::fold_range(
+            weights.pieces(),
+            1,
+            || [BinExt::ZERO; 3],
+            |mut acc, piece| {
+                weights.visit(piece, |word, pid, coeff| {
+                    if coeff == BinExt::ZERO {
+                        return;
+                    }
+                    let v = bits.word(word);
+                    for (a, p) in acc.iter_mut().zip(&rw[pid]) {
+                        *a ^= coeff * ct_word_dot(p, v);
+                    }
+                });
+                acc
+            },
+            |a, b| [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]],
+        );
+        vec![s0, s1, s2]
     }
 
     fn streamed_round(&self) -> Vec<BinExt> {
@@ -419,7 +481,14 @@ impl<'a, W: WordWeights> WordStreamOracle<'a, W> {
         let words = bits.words();
         let nonzero = bits.nonzero_end().min(words);
         let mut m = vec![BinExt::ZERO; words];
+        let ct = self.ct;
         par::for_each_chunk_mut(&mut m[..nonzero], 1 << 12, |off, part| {
+            if ct {
+                for (i, x) in part.iter_mut().enumerate() {
+                    *x = ct_word_dot(eq6, bits.word(off + i));
+                }
+                return;
+            }
             let mut i = 0usize;
             while i + 8 <= part.len() {
                 let w8: [u64; 8] = core::array::from_fn(|k| bits.word(off + i + k));
@@ -478,7 +547,7 @@ impl<'a, W: WordWeights> WordStreamOracle<'a, W> {
                 }
             }
         }
-        self.dense = Some(DenseOracle::new(w, m));
+        self.dense = Some(if self.ct { DenseOracle::CpuCt(w, m) } else { DenseOracle::new(w, m) });
     }
 }
 
@@ -487,6 +556,7 @@ impl<W: WordWeights> RoundOracle for WordStreamOracle<'_, W> {
         assert_eq!(degree, 2);
         match &mut self.dense {
             Some(d) => d.round_evals(),
+            None if self.ct => self.streamed_round_ct(),
             None => self.streamed_round(),
         }
     }
@@ -562,15 +632,21 @@ mod tests {
                     w[(wd << 6) | b] ^= c * profiles[p][b];
                 }
             }
+            let listed = Listed { profiles: profiles.clone(), entries: entries.clone() };
             let mut oracle = WordStreamOracle::new(bits, Listed { profiles, entries });
+            let mut oracle_ct = WordStreamOracle::new_ct(bits, listed);
             for _ in 0..vars {
-                assert_eq!(oracle.round_evals(2), dense_round(&w, &m));
+                let want = dense_round(&w, &m);
+                assert_eq!(oracle.round_evals(2), want);
+                assert_eq!(oracle_ct.round_evals(2), want);
                 let r = ext(&mut rng);
                 oracle.bind(r);
+                oracle_ct.bind(r);
                 w = fold(&w, r);
                 m = fold(&m, r);
             }
             assert_eq!(oracle.final_m(), m[0]);
+            assert_eq!(oracle_ct.final_m(), m[0]);
         }
     }
 }

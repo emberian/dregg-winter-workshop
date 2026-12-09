@@ -41,7 +41,10 @@
 //!   materialization), blinded by a committed random factor `U = R_U(0, 0)`, followed by one
 //!   ragged masked degree-3 leaf sumcheck (`OnePadBilinearOracle`) and one masked degree-2 linear
 //!   sumcheck over [`ZkBits`], emitting ONE `Blinding::Table` [`ZkClaim`] without requiring any
-//!   extra per-segment blinding halves. In oblivious mode ([`ChannelZkCo::new_oblivious`]), every
+//!   extra per-segment blinding halves. The linear sumcheck's weight is nonzero only on the ports'
+//!   rows; it is streamed word by word in constant time ([`WordStreamOracle::new_ct`],
+//!   `ChannelWeights`), so the prover holds one field element per table word, not per bit, once
+//!   the six in-word rounds are bound. In oblivious mode ([`ChannelZkCo::new_oblivious`]), every
 //!   port is fixed to its public `CondSClk` bucket (`row_vars_envelope`, never `num_rows == 0`) so
 //!   private branch counts never leak through the public `OnePad_ν` pad weight `e_u`, disabled and
 //!   untaken rows contribute factor `1`, and all prover operations execute in constant time with
@@ -58,6 +61,7 @@ use dsig_ring_switch::bitz_gkr::{
     lde_mask_eval, pair_cubic, pair_cubic_right_one_ct, zk_layer_degrees,
 };
 
+use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::wiring::codec::{Reader, Writer};
@@ -2058,151 +2062,155 @@ impl LdeTerm {
     }
 }
 
-/// Constant-time MLE evaluation of `blind_prefix` (padded with zeros to `2^data_vars` bits) at
-/// `point` without secret branches or secret-indexed table lookups.
-fn eval_sparse_blind_prefix_ct(blind_prefix: &[u64], point: &[BinExt]) -> BinExt {
-    if blind_prefix.is_empty() {
-        return BinExt::ZERO;
-    }
-    let data_vars = point.len();
-    let prefix_bits = blind_prefix.len().checked_mul(64).expect("blind prefix overflow");
-    let p_vars = prefix_bits.next_power_of_two().trailing_zeros() as usize;
-    let p_words = 1usize << p_vars.saturating_sub(6);
-    let mut padded = vec![0u64; p_words];
-    padded[..blind_prefix.len()].copy_from_slice(blind_prefix);
-    let eq_lo = eq_table(&point[..6]);
-    let eq_hi = eq_table(&point[6..p_vars]);
-    let mut lo_eval = BinExt::ZERO;
-    for (idx, &w) in padded.iter().enumerate() {
-        let mut v = BinExt::ZERO;
-        for b in 0..64usize {
-            v ^= ct_mask_ext((w >> b) & 1, eq_lo[b]);
+/// Rows per piece of [`ChannelWeights`].
+const ROWS_PER_PIECE: usize = 1 << 10;
+
+/// One `en` bit or tuple word of a port's rows in [`ChannelWeights`].
+struct WeightItem {
+    /// Bit offset inside a row.
+    off: usize,
+    /// Profile of the item's (first) word, by the bit shift `pos & 63` of its start.
+    lo: [u32; 64],
+    /// Profile of the following word for a tuple word that straddles two words (`u32::MAX` otherwise).
+    hi: [u32; 64],
+}
+
+struct PortWeights {
+    /// Table bit of row 0.
+    base: usize,
+    stride_vars: usize,
+    /// `c_u eq(z_r, r)` per row.
+    row_w: Vec<BinExt>,
+    items: Vec<WeightItem>,
+}
+
+/// The weight of [`ChannelZkCo`]'s linear sum-check, `beta en(r) + beta^2 T_p(r)` on the rows of
+/// every port scaled by `c_u eq(z_r, r)`, as word entries for [`WordStreamOracle`]. A row's entry
+/// coefficient is its row weight; the item's scalar (`beta`, or `beta^2 alpha^(t+1)` times the
+/// word's bit basis) lives in its profile.
+struct ChannelWeights {
+    profiles: Vec<[BinExt; 64]>,
+    ports: Vec<PortWeights>,
+    /// `(port, rows)` per piece.
+    pieces: Vec<(usize, core::ops::Range<usize>)>,
+}
+
+impl ChannelWeights {
+    fn new(ports: Vec<(usize, usize, Vec<BinExt>, &ChannelPort)>, beta: BinExt, alpha_pows: &[BinExt]) -> Self {
+        let basis: [BinExt; 64] = core::array::from_fn(|j| BinExt::ONE.mul_gf64(GF2_64(1u64 << j)));
+        let mut profiles: Vec<[BinExt; 64]> = Vec::new();
+        let mut keyed: std::collections::HashMap<(usize, usize, usize), u32> = std::collections::HashMap::new();
+        // Profile kinds: 0 = `en` unit at bit `s`; 1 / 2 = low / high word of tuple word `t` at shift `s`.
+        let mut profile = |kind: usize, t: usize, sh: usize| -> u32 {
+            *keyed.entry((kind, t, sh)).or_insert_with(|| {
+                let mut p = [BinExt::ZERO; 64];
+                match kind {
+                    0 => p[sh] = beta,
+                    1 => {
+                        let k = beta * beta * alpha_pows[t];
+                        for b in sh..64 {
+                            p[b] = k * basis[b - sh];
+                        }
+                    }
+                    _ => {
+                        let k = beta * beta * alpha_pows[t];
+                        for b in 0..sh {
+                            p[b] = k * basis[64 - sh + b];
+                        }
+                    }
+                }
+                profiles.push(p);
+                (profiles.len() - 1) as u32
+            })
+        };
+        let mut out_ports = Vec::with_capacity(ports.len());
+        let mut pieces = Vec::new();
+        for (base, stride_vars, row_w, port) in ports {
+            // The shifts an item takes over the rows (one when rows are whole words).
+            let shifts = |off: usize| -> Vec<usize> {
+                let n = row_w.len().min(64);
+                let mut v: Vec<usize> = (0..n).map(|r| (base + (r << stride_vars) + off) & 63).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let mut items = Vec::with_capacity(1 + port.word_offsets.len());
+            let mut en = WeightItem { off: port.en_bit_offset, lo: [u32::MAX; 64], hi: [u32::MAX; 64] };
+            for sh in shifts(port.en_bit_offset) {
+                en.lo[sh] = profile(0, 0, sh);
+            }
+            items.push(en);
+            for (t, &off) in port.word_offsets.iter().enumerate() {
+                let mut it = WeightItem { off, lo: [u32::MAX; 64], hi: [u32::MAX; 64] };
+                for sh in shifts(off) {
+                    it.lo[sh] = profile(1, t, sh);
+                    if sh != 0 {
+                        it.hi[sh] = profile(2, t, sh);
+                    }
+                }
+                items.push(it);
+            }
+            let u = out_ports.len();
+            for c in 0..row_w.len().div_ceil(ROWS_PER_PIECE) {
+                pieces.push((u, piece_range(c, ROWS_PER_PIECE, row_w.len())));
+            }
+            out_ports.push(PortWeights { base, stride_vars, row_w, items });
         }
-        lo_eval ^= v * eq_hi[idx];
-    }
-    if p_vars < data_vars {
-        lo_eval * eq_at_index(&point[p_vars..], 0)
-    } else {
-        lo_eval
+        Self { profiles, ports: out_ports, pieces }
     }
 }
 
-/// Degree-2 sumcheck oracle for `sum_{x in {0,1}^{data_vars+1}} W_data(x) m(x) + sum_i LdeTerm_i(x)`
-/// where `W` vanishes identically on the `b = 1` blinding half, avoiding any `b = 1` allocation.
+impl WordWeights for ChannelWeights {
+    fn profiles(&self) -> &[[BinExt; 64]] {
+        &self.profiles
+    }
+
+    fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn visit(&self, piece: usize, mut f: impl FnMut(usize, usize, BinExt)) {
+        let (u, rows) = &self.pieces[piece];
+        let pw = &self.ports[*u];
+        for r in rows.clone() {
+            let c = pw.row_w[r];
+            let row = pw.base + (r << pw.stride_vars);
+            for it in &pw.items {
+                let pos = row + it.off;
+                let sh = pos & 63;
+                f(pos >> 6, it.lo[sh] as usize, c);
+                if it.hi[sh] != u32::MAX {
+                    f((pos >> 6) + 1, it.hi[sh] as usize, c);
+                }
+            }
+        }
+    }
+}
+
+/// Degree-2 oracle of [`ChannelZkCo`]'s linear sum-check: `sum_x W(x) m(x)` over the table and its
+/// blinding half (where `W` vanishes), streamed word by word in constant time
+/// ([`WordStreamOracle::new_ct`]), plus the five LDE mask terms.
 struct ChannelLinearOracle<'a> {
-    data_vars: usize,
-    round: usize,
-    w: Vec<BinExt>,
-    /// Packed data bits used in round 0; cleared once `m` is materialized.
-    data_words: &'a [u64],
-    blind_prefix: &'a [u64],
-    /// Materialized folded `m` after round 0 (length `2^(data_vars - round)`).
-    m: Vec<BinExt>,
-    bound_data: Vec<BinExt>,
+    stream: WordStreamOracle<'a, ChannelWeights>,
     ldes: [LdeTerm; 5],
-}
-
-impl<'a> ChannelLinearOracle<'a> {
-    fn new(
-        data_vars: usize,
-        w: Vec<BinExt>,
-        data_words: &'a [u64],
-        blind_prefix: &'a [u64],
-        ldes: [LdeTerm; 5],
-    ) -> Self {
-        debug_assert_eq!(w.len(), 1usize << data_vars);
-        debug_assert!(data_vars >= 6);
-        Self {
-            data_vars,
-            round: 0,
-            w,
-            data_words,
-            blind_prefix,
-            m: Vec::new(),
-            bound_data: Vec::with_capacity(data_vars),
-            ldes,
-        }
-    }
 }
 
 impl RoundOracle for ChannelLinearOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        debug_assert_eq!(degree, 2);
-        let x2 = BinExt::domain_node(2);
-        let one_x2 = BinExt::ONE ^ x2;
-        let (mut s0, mut s1, mut s2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-
-        if self.round == 0 {
-            for (w_idx, &word) in self.data_words.iter().enumerate() {
-                let base_pair = w_idx << 5;
-                for p in 0..32usize {
-                    let b0 = (word >> (p << 1)) & 1;
-                    let b1 = (word >> ((p << 1) | 1)) & 1;
-                    let k = base_pair | p;
-                    let (w0, w1) = (self.w[2 * k], self.w[2 * k + 1]);
-                    let w2 = w0 ^ (x2 * (w0 ^ w1));
-                    s0 ^= ct_mask_ext(b0, w0);
-                    s1 ^= ct_mask_ext(b1, w1);
-                    s2 ^= ct_mask_ext(b0, w2 * one_x2) ^ ct_mask_ext(b1, w2 * x2);
-                }
-            }
-        } else if self.round < self.data_vars {
-            let half = self.w.len() / 2;
-            for k in 0..half {
-                let (w0, w1) = (self.w[2 * k], self.w[2 * k + 1]);
-                let (m0, m1) = (self.m[2 * k], self.m[2 * k + 1]);
-                s0 ^= w0 * m0;
-                s1 ^= w1 * m1;
-                s2 ^= (w0 ^ (x2 * (w0 ^ w1))) * (m0 ^ (x2 * (m0 ^ m1)));
-            }
-        } else {
-            // Final round (`b` variable): `w1 == 0`, `m1 == blind_prefix~(bound_data)`.
-            let w0 = self.w[0];
-            let m0 = self.m[0];
-            let m1 = eval_sparse_blind_prefix_ct(self.blind_prefix, &self.bound_data);
-            s0 ^= w0 * m0;
-            s2 ^= (w0 * one_x2) * (m0 ^ (x2 * (m0 ^ m1)));
-        }
-
+        let mut s = self.stream.round_evals(degree);
         for lde in &self.ldes {
-            let e = lde.evals();
-            s0 ^= e[0];
-            s1 ^= e[1];
-            s2 ^= e[2];
+            for (x, e) in s.iter_mut().zip(lde.evals()) {
+                *x ^= e;
+            }
         }
-        vec![s0, s1, s2]
+        s
     }
 
     fn bind(&mut self, r: BinExt) {
-        if self.round == 0 {
-            let half = self.w.len() / 2;
-            let one_r = BinExt::ONE ^ r;
-            let mut m_next = vec![BinExt::ZERO; half];
-            for (w_idx, &word) in self.data_words.iter().enumerate() {
-                let base_pair = w_idx << 5;
-                for p in 0..32usize {
-                    let b0 = (word >> (p << 1)) & 1;
-                    let b1 = (word >> ((p << 1) | 1)) & 1;
-                    m_next[base_pair | p] = ct_mask_ext(b0, one_r) ^ ct_mask_ext(b1, r);
-                }
-            }
-            self.w = fold_ct(&self.w, r);
-            self.m = m_next;
-            self.bound_data.push(r);
-        } else if self.round < self.data_vars {
-            self.w = fold_ct(&self.w, r);
-            self.m = fold_ct(&self.m, r);
-            self.bound_data.push(r);
-        } else {
-            let m0 = self.m[0];
-            let m1 = eval_sparse_blind_prefix_ct(self.blind_prefix, &self.bound_data);
-            self.m[0] = m0 ^ (r * (m0 ^ m1));
-            self.w[0] *= BinExt::ONE ^ r;
-        }
+        self.stream.bind(r);
         for lde in &mut self.ldes {
             lde.bind(r);
         }
-        self.round += 1;
     }
 }
 
@@ -2599,25 +2607,18 @@ impl ZkCoProver for ChannelZkCo {
         let linear_target = lhs0 ^ (beta * lhs1) ^ (beta2 * lhs2);
 
         let data_vars = table.layout.bit_vars();
-        let mut w_data = vec![BinExt::ZERO; 1usize << data_vars];
-        for (u, p) in plan.ports.iter().enumerate() {
-            let port = self.port(p);
-            let seg_off = table.layout.segment(port.seg).offset;
-            let c_u = scale_0 * eq_at_index(z_l_u, u) * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0);
-            let eq_r = eq_table(&z_l_r[..p.row_vars]);
-            for r in 0..p.num_rows {
-                let row_w = c_u * eq_r[r];
-                let row_base = seg_off + (r << port.row_stride_vars);
-                w_data[row_base | port.en_bit_offset] ^= beta * row_w;
-                let w_tuple_base = beta2 * row_w;
-                for (t_idx, &off) in port.word_offsets.iter().enumerate() {
-                    let wt = w_tuple_base * alpha_pows[t_idx];
-                    for j in 0..64usize {
-                        w_data[row_base | (off + j)] ^= wt.mul_gf64(GF2_64(1u64 << j));
-                    }
-                }
-            }
-        }
+        let weight_ports = plan
+            .ports
+            .iter()
+            .enumerate()
+            .map(|(u, p)| {
+                let port = self.port(p);
+                let c_u = scale_0 * eq_at_index(z_l_u, u) * eq_at_index(&z_l_r[p.row_vars..plan.n_max], 0);
+                let row_w: Vec<BinExt> = eq_table(&z_l_r[..p.row_vars]).into_iter().map(|e| c_u * e).collect();
+                (table.layout.segment(port.seg).offset, port.row_stride_vars, row_w, port)
+            })
+            .collect();
+        let weights = ChannelWeights::new(weight_ports, beta, &alpha_pows);
 
         let last_lde_abc = gkr_masks.lde[gkr_depth - 1];
         let scale_q = BinExt::ONE ^ (beta * scale_rb1_u0);
@@ -2632,12 +2633,13 @@ impl ZkCoProver for ChannelZkCo {
             LdeTerm::new(&zero01, scale_t, extra_abcs[3]),
         ];
 
-        let mut linear_oracle =
-            ChannelLinearOracle::new(data_vars, w_data, table.data_words, table.blind_prefix, ldes);
+        let n_words = table.data_words.len();
+        let bits = PackedBits::with_tail(table.data_words, n_words, table.blind_prefix, 2 * n_words);
+        let mut linear_oracle = ChannelLinearOracle { stream: WordStreamOracle::new_ct(bits, weights), ldes };
         let linear_deg = vec![2; data_vars + 1];
         let (linear_sc, rho) =
             zk_sumcheck::prove(linear_target, &mut linear_oracle, &linear_deg, linear_sc_mask, LABEL_ZK_LINEAR, t);
-        let table_val = linear_oracle.m[0];
+        let table_val = linear_oracle.stream.final_m();
         if rho[1] == gkr_leaf.point[1] || rho[1] == BinExt::ZERO || rho[data_vars] == BinExt::ZERO {
             return Err(ChannelError::Blinding);
         }
