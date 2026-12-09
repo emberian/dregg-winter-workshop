@@ -320,8 +320,15 @@ The statement lists pairs `(p_i, q_i)` of table positions ("these bits are equal
 
     Σ_x W_r(x) · m(x) = Σ_i eq(r, i) c_i,     W_r(x) = Σ_i eq(r, i) ([x = p_i] + [x = q_i])
 
-except with probability `⌈log #constraints⌉ / |E|`. One degree-2 sumcheck over the table reduces
-this to one claim `m~(ρ)`; the verifier computes `W_r~(ρ)` from the public list.
+except with probability `⌈log #constraints⌉ / |E|`. `W_r` is zero away from the constrained
+positions, so the sum splits over the blocks of the layout's cover (its segments, and aligned
+blocks filling the gaps). The verifier derives the touched blocks from the public list; the prover
+sends one partial sum per touched block, the verifier checks they add up to the right side, and
+one degree-2 sumcheck per block over that block's variables reduces each to a claim
+`m~(ρ_B ‖ sel_B)`, where the verifier computes `W_r~` from the public list. Proving costs the
+touched blocks, not the table (2026-12-09: 410 ms to 0.1 ms for a wiring that pins a few entry
+words of a `2^25`-bit table). The zero-knowledge wiring keeps one masked sumcheck over the whole
+table, whose blinding half its hiding needs.
 
 Wiring is how coprocessors compose and how `pub` is enforced. In the slice it carries 20,884
 copies (18,436 of them the operand copies of the program's gates) and 35,552 constants in 1,480
