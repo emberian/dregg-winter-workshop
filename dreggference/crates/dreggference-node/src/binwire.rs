@@ -263,7 +263,8 @@ pub enum SessionProof {
 /// an `OP_STAGE_KSK` / `OP_STAGE_PACKED_KSK` payload after the packed key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionBind {
-    /// The escrow's `payword_id`, as queries and ticks name it.
+    /// The payer as queries name it: an escrow's `payword_id`, or a `PayChannel`'s address (then
+    /// the vault owner signs).
     pub tab: [u8; 32],
     /// Freshness floor signed with the session name and key root.
     pub min_slot: u64,
@@ -508,7 +509,9 @@ impl StageKskBin {
 /// `OP_QUERY_COMPACT` request: one stream query billed to the `DRGTAB01` escrow `tab`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryBinReq {
-    /// Escrow the query is billed to; the worker serves it only if it holds a verifier for it.
+    /// Payer the query is billed to: a `DRGTAB01` escrow's `payword_id`, or a registered
+    /// `PayChannel`'s account address (prepaid by `DVCH0002` vouchers). The worker serves it only
+    /// if it holds that payer's account.
     pub tab: [u8; 32],
     pub seq: u64,
     pub fee: u64,
@@ -516,6 +519,9 @@ pub struct QueryBinReq {
     pub min_slot: u64,
     pub m_rows: u32,
     pub session_id: Option<String>,
+    /// Payer-bound Ed448 authorization. Paid network escrows require it; legacy local embedders
+    /// can still construct an unbilled request without one.
+    pub qauth: Option<WorkerQueryAuth>,
     /// The `STREAM_Q_BITS`-packed stream query of session `session_id`.
     pub query: Vec<u8>,
 }
@@ -527,7 +533,9 @@ impl QueryBinReq {
             .map_err(|_| NodeError::Serialization("query session_id too long".into()))?;
         let query_len = u32::try_from(self.query.len())
             .map_err(|_| NodeError::Serialization("query payload too long".into()))?;
-        let mut out = Vec::with_capacity(32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len());
+        let mut out = Vec::with_capacity(
+            32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len() + 1 + WORKER_QAUTH_WIRE_BYTES,
+        );
         out.extend_from_slice(&self.tab);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.fee.to_le_bytes());
@@ -537,6 +545,13 @@ impl QueryBinReq {
         out.extend_from_slice(sid);
         out.extend_from_slice(&query_len.to_le_bytes());
         out.extend_from_slice(&self.query);
+        match &self.qauth {
+            Some(auth) => {
+                out.push(1);
+                out.extend_from_slice(&auth.to_bytes());
+            }
+            None => out.push(0),
+        }
         Ok(out)
     }
 
@@ -558,9 +573,22 @@ impl QueryBinReq {
         };
         let b_len = read_u32(&mut src)? as usize;
         let query = take(&mut src, b_len)?.to_vec();
-        if !src.is_empty() {
-            return Err(NodeError::Serialization("trailing bytes in QueryBinReq".into()));
-        }
+        let qauth = if src.is_empty() {
+            None
+        } else {
+            match read_u8(&mut src)? {
+                0 if src.is_empty() => None,
+                1 => {
+                    let auth = WorkerQueryAuth::from_bytes(take(&mut src, WORKER_QAUTH_WIRE_BYTES)?)
+                        .ok_or_else(|| NodeError::Serialization("malformed query QAUTH".into()))?;
+                    if !src.is_empty() {
+                        return Err(NodeError::Serialization("trailing bytes in QueryBinReq".into()));
+                    }
+                    Some(auth)
+                }
+                _ => return Err(NodeError::Serialization("malformed QueryBinReq QAUTH tag".into())),
+            }
+        };
         Ok(Self {
             tab,
             seq,
@@ -568,6 +596,7 @@ impl QueryBinReq {
             min_slot,
             m_rows,
             session_id,
+            qauth,
             query,
         })
     }
@@ -1231,6 +1260,7 @@ mod packed_and_tab_codec_tests {
             min_slot: 0,
             m_rows: 1,
             session_id: Some(long),
+            qauth: None,
             query: Vec::new(),
         };
         assert!(req.encode().is_err());
@@ -1245,6 +1275,15 @@ mod packed_and_tab_codec_tests {
             min_slot: 9_000,
             m_rows: 2,
             session_id: Some("sess-1".into()),
+            qauth: Some(WorkerQueryAuth::sign(
+                [0xA7; 32],
+                3,
+                [1; 32],
+                [2; 32],
+                9_000,
+                77,
+                &Ed448SigningKey::from_seed([0x31; 57]),
+            )),
             query: vec![1, 2, 3, 4, 5],
         };
         let enc = req.encode().unwrap();

@@ -503,7 +503,6 @@ mod tests {
     use dreggference_sdk::operator_vault_pda;
     use dreggference_wire::protocol::{DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS};
     use solana_instruction::Instruction;
-    use solana_keypair::Keypair;
 
     use super::*;
     use crate::chain::{AccountInfoSummary, ChainError, ProgramAccount, TxReceipt};
@@ -567,8 +566,8 @@ mod tests {
         fn send_and_confirm(
             &mut self,
             _ixs: &[Instruction],
-            _payer: &Keypair,
-            _signers: &[&Keypair],
+            _payer: &dyn solana_signer::Signer,
+            _signers: &[&dyn solana_signer::Signer],
         ) -> Result<TxReceipt, ChainError> {
             unreachable!("preflight is read-only")
         }

@@ -18,14 +18,23 @@
 //! [`WorkerStreamReceipt::commitment`], a `CorruptStreamColumn` [`FraudStatement`] whose
 //! `session_id` is the receipt's [`WorkerStreamReceipt::commitment_slot`] (the channel, refined by
 //! the matrix index for every matrix but the first), `round_or_step` the receipt `seq` and
-//! `payload_digest` the receipt digest. That commitment is harmless while the projection is
-//! honest. With it, [`WorkerStreamReceipt::to_fraud_envelope`] builds the envelope; two
-//! commitments to different receipts for one `(channel, matrix_idx, seq)` are a self-contained
-//! equivocation proof, while the limbs of one query (same channel and seq, one receipt per
-//! matrix) are not; and
-//! [`verify_stream_column_envelope`] checks that an envelope's `aux_evidence` opens with the
-//! signed receipt it commits to. Whether the committed column is actually wrong is decided by the
-//! column-dispute evidence that follows the receipt in `aux_evidence`, not by the envelope.
+//! `payload_digest` the receipt digest. That commitment is harmless while the worker never signs
+//! two receipts for one slot.
+//!
+//! On chain the commitment is slashable only as half of an equivocation: `OPEN_ED448_FRAUD_SLASH`
+//! with `purpose::EQUIVOCATION` (`dreggference-program` `ed448_slash.rs`) takes two commitments
+//! to different receipts for one `(channel, matrix_idx, seq)` ([`FraudKind::allows_equivocation`]
+//! admits `CorruptStreamColumn`), and [`AttestedFraudProof::for_equivocation`] builds that proof.
+//! The limbs of one query (same channel and seq, one receipt per matrix) are distinct slots, not
+//! an equivocation. One commitment cannot slash by itself: the single-statement `DRGCFLT1`
+//! computational-fault path has no `CorruptStreamColumn` variant
+//! (`dreggference_wire::ed448_slash::verify_comp_fault_witness` covers droplet strips and SCRAPE
+//! parity only). A wrong column is slashed from the signed receipt itself, through
+//! `INSTANT_SCAN_COLUMN_SLASH` (`scan_slash.rs`) or `OPEN_BOND_DISPUTE` and the `Dispute58` court
+//! (`bond_dispute.rs`). [`WorkerStreamReceipt::to_fraud_envelope`] and
+//! [`verify_stream_column_envelope`] are an off-chain attribution check: the envelope's
+//! `aux_evidence` opens with the signed receipt the commitment names, followed by the fault
+//! evidence. No instruction consumes that single-statement envelope.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -56,6 +65,10 @@ use thiserror::Error;
 
 /// Default bounded cache size for [`WorkerEd448Signer`] (`65_536` recent `(channel, seq)` slots).
 pub const DEFAULT_SIGNER_CACHE_CAPACITY: usize = 65_536;
+
+/// Default cap on the commitment slots a [`WorkerEd448Signer`] tracks (`262_144`; at `243 B` per
+/// watermark frame, at most `~64 MB` of watermarks in a compacted journal).
+pub const DEFAULT_MAX_TRACKED_SLOTS: usize = 262_144;
 
 const JOURNAL_MAGIC: &[u8; 8] = b"DRGWSG02";
 const JOURNAL_HEADER_LEN: usize = 8 + PUBLIC_KEY_LEN + 8 + 32 + 64; // 169 B
@@ -538,9 +551,9 @@ impl WorkerStreamReceipt {
         self.commitment(epoch, pq_root).sign(worker_sk)
     }
 
-    /// The fraud envelope accusing this receipt's worker: `stmt_a` is its commitment and
-    /// `aux_evidence` is the signed receipt followed by `fault_evidence` (the column-dispute
-    /// evidence that the committed projection is wrong).
+    /// The off-chain attribution envelope for this receipt's worker: `stmt_a` is its commitment
+    /// and `aux_evidence` is the signed receipt followed by `fault_evidence`. No on-chain
+    /// instruction takes it; see the module docs for the paths that slash.
     pub fn to_fraud_envelope(
         &self,
         epoch: u64,
@@ -581,9 +594,10 @@ impl WorkerStreamReceipt {
     }
 }
 
-/// Check a `CorruptStreamColumn` envelope's attribution: it verifies, and its `aux_evidence`
-/// opens with a worker-signed receipt by the accused key that `stmt_a` commits to. Returns the
-/// receipt and the remaining fault evidence for the column court.
+/// Check a `CorruptStreamColumn` envelope's attribution off chain: it verifies, and its
+/// `aux_evidence` opens with a worker-signed receipt by the accused key that `stmt_a` commits to.
+/// Returns the receipt and the remaining fault evidence. The column itself is judged from the
+/// receipt by `INSTANT_SCAN_COLUMN_SLASH` or the `Dispute58` court, never from this envelope.
 pub fn verify_stream_column_envelope(
     env: &FraudProofEnvelope,
 ) -> Result<(WorkerStreamReceipt, &[u8]), WorkerReceiptError> {
@@ -632,7 +646,8 @@ pub fn verify_stream_column_envelope_in<'a>(
 }
 
 /// A self-contained stream fraud proof with the `DRGMLJF1` attestation of every statement.
-/// One attestation accompanies a computational column fault; an equivocation carries two.
+/// [`Self::for_equivocation`] carries two and is what `OPEN_ED448_FRAUD_SLASH` slashes;
+/// [`Self::for_column`] carries one and is an off-chain attribution bundle only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttestedFraudProof {
     pub envelope: FraudProofEnvelope,
@@ -854,6 +869,20 @@ pub enum WorkerSignerError {
     CorruptJournal,
     #[error("Ed448 persistent signer is not configured on this worker")]
     SignerNotConfigured,
+    /// A commitment on a slot the signer does not track yet, while it already tracks
+    /// [`WorkerEd448Signer::max_tracked_slots`] slots. Nothing was signed.
+    #[error("refusing a new commitment slot: {tracked} slots tracked, cap {max}")]
+    TrackedSlotsFull {
+        channel: [u8; 32],
+        tracked: usize,
+        max: usize,
+    },
+    /// The signer refused a statement outside its signing policy.
+    #[error("signer refused: {0}")]
+    Refused(String),
+    /// The out-of-process signer could not be reached or answered malformed.
+    #[error("signer transport: {0}")]
+    Transport(String),
 }
 
 /// Cached commitment record for one `(channel, seq)` slot.
@@ -981,6 +1010,26 @@ struct JournalFrontier {
 ///   channel's `retired_through` watermark advances monotonically so evicted slots can never be
 ///   re-signed. Retirement watermarks are intentionally retained across compaction: discarding one
 ///   would reopen slots whose signatures are no longer in the bounded cache.
+///
+/// # Bounded slot table
+///
+/// Watermarks are never dropped per channel, not even after the channel's dispute window. The
+/// on-chain equivocation slash has no deadline: `check_equivocation_pair` needs only matching
+/// `(kind, epoch, session_id, round_or_step, accused_operator)` and the job reads no receipt slot.
+/// And a channel address can come back: a `DRGTAB01` escrow lives at `[SEED_PQ_TAB, payer, nonce]`
+/// and is closed when it expires, so its payer can reopen the same address and ask for an old
+/// `seq` again. A forgotten watermark would let the worker sign a second commitment for that
+/// slot, which the payer could pair with the first.
+///
+/// What is bounded is the number of tracked slots (slots with a watermark or a cached record):
+/// at most [`Self::max_tracked_slots`] (default [`DEFAULT_MAX_TRACKED_SLOTS`]). A commitment on a
+/// new slot past the cap is refused with [`WorkerSignerError::TrackedSlotsFull`] before anything
+/// is signed; tracked slots keep being served, and refused, exactly as before. Eviction only moves
+/// a tracked slot from the cache to the watermark table, so a journal compacted under the cap
+/// holds at most `max_tracked_slots` watermark frames and `max_entries` commitment frames. A
+/// journal replayed from beyond the cap keeps every watermark and admits no new slot. The journal
+/// header binds the key and the epoch, and statements of two epochs never pair, so a journal for
+/// a new epoch or a rotated key starts with an empty table.
 pub struct WorkerEd448Signer {
     sk: Ed448SigningKey,
     pq_key: ReceiptPqKey,
@@ -992,6 +1041,9 @@ pub struct WorkerEd448Signer {
     records: BTreeMap<([u8; 32], u64), SignedCommitmentRecord>,
     evict_order: VecDeque<([u8; 32], u64)>,
     retired_through: BTreeMap<[u8; 32], u64>,
+    /// Cached records per commitment slot, so a slot stays tracked while any record is cached.
+    record_slots: BTreeMap<[u8; 32], usize>,
+    max_tracked_slots: usize,
     journal: Option<File>,
     /// Sticky failure after a torn append: no further signature may escape until reopening the
     /// durable prefix, even if the in-memory record cache still contains an earlier signature.
@@ -1058,6 +1110,8 @@ impl WorkerEd448Signer {
             records: BTreeMap::new(),
             evict_order: VecDeque::new(),
             retired_through: BTreeMap::new(),
+            record_slots: BTreeMap::new(),
+            max_tracked_slots: DEFAULT_MAX_TRACKED_SLOTS,
             journal: None,
             journal_broken: false,
         })
@@ -1180,6 +1234,8 @@ impl WorkerEd448Signer {
             records: BTreeMap::new(),
             evict_order: VecDeque::new(),
             retired_through: BTreeMap::new(),
+            record_slots: BTreeMap::new(),
+            max_tracked_slots: DEFAULT_MAX_TRACKED_SLOTS,
             journal: None,
             journal_broken: false,
         };
@@ -1275,7 +1331,7 @@ impl WorkerEd448Signer {
                             .filter(|&(c, s)| c == channel && s <= seq)
                             .collect();
                         for (c, s) in retired_keys {
-                            signer.records.remove(&(c, s));
+                            signer.forget_record(&(c, s));
                             signer.remove_lru_key(&(c, s));
                             needs_compact = true;
                         }
@@ -1467,6 +1523,42 @@ impl WorkerEd448Signer {
         self.retired_through.get(slot).copied()
     }
 
+    /// Commitment slots with a retirement watermark or a cached record.
+    pub fn tracked_slots(&self) -> usize {
+        self.retired_through.len()
+            + self
+                .record_slots
+                .keys()
+                .filter(|slot| !self.retired_through.contains_key(*slot))
+                .count()
+    }
+
+    /// The cap on [`Self::tracked_slots`] past which a new slot is refused.
+    pub fn max_tracked_slots(&self) -> usize {
+        self.max_tracked_slots
+    }
+
+    /// Set the cap on tracked slots (`>= 1`). A cap below [`Self::tracked_slots`] forgets
+    /// nothing; it refuses every new slot.
+    pub fn set_max_tracked_slots(&mut self, max: usize) -> Result<(), WorkerSignerError> {
+        if max == 0 {
+            return Err(WorkerSignerError::ZeroCapacity);
+        }
+        self.max_tracked_slots = max;
+        Ok(())
+    }
+
+    fn forget_record(&mut self, key: &([u8; 32], u64)) {
+        if self.records.remove(key).is_some() {
+            if let Some(n) = self.record_slots.get_mut(&key.0) {
+                *n -= 1;
+                if *n == 0 {
+                    self.record_slots.remove(&key.0);
+                }
+            }
+        }
+    }
+
     /// `receipt` with this signer's Ed448 and `ML-DSA-44` keys filled in, as
     /// [`WorkerStreamReceipt::sign_with`] would: its [`WorkerStreamReceipt::digest`] is then the
     /// digest the signed receipt will carry, so a caller can bind defense material to it before
@@ -1497,12 +1589,14 @@ impl WorkerEd448Signer {
     }
 
     fn insert_record(&mut self, channel: [u8; 32], seq: u64, rec: SignedCommitmentRecord) -> bool {
-        self.records.insert((channel, seq), rec);
+        if self.records.insert((channel, seq), rec).is_none() {
+            *self.record_slots.entry(channel).or_insert(0) += 1;
+        }
         self.evict_order.push_back((channel, seq));
         let mut evicted = false;
         while self.records.len() > self.max_entries {
             if let Some((ev_channel, ev_seq)) = self.evict_order.pop_front() {
-                self.records.remove(&(ev_channel, ev_seq));
+                self.forget_record(&(ev_channel, ev_seq));
                 let entry = self.retired_through.entry(ev_channel).or_insert(0);
                 if ev_seq > *entry {
                     *entry = ev_seq;
@@ -1582,6 +1676,8 @@ impl WorkerEd448Signer {
     ///   [`WorkerSignerError::EquivocationRefused`].
     /// - If `receipt.seq` was already evicted into `retired_through[channel]`, returns
     ///   [`WorkerSignerError::SlotRetired`].
+    /// - If the receipt's slot is not tracked yet and [`Self::max_tracked_slots`] slots already
+    ///   are, returns [`WorkerSignerError::TrackedSlotsFull`].
     pub fn sign_commitment(
         &mut self,
         receipt: &WorkerStreamReceipt,
@@ -1620,6 +1716,17 @@ impl WorkerEd448Signer {
                     channel: receipt.channel,
                     seq: receipt.seq,
                     retired_through: retired,
+                });
+            }
+        } else if !self.record_slots.contains_key(&slot)
+            && self.record_slots.len() + self.retired_through.len() >= self.max_tracked_slots
+        {
+            let tracked = self.tracked_slots();
+            if tracked >= self.max_tracked_slots {
+                return Err(WorkerSignerError::TrackedSlotsFull {
+                    channel: receipt.channel,
+                    tracked,
+                    max: self.max_tracked_slots,
                 });
             }
         }
@@ -1985,6 +2092,136 @@ mod tests {
                 Err(WorkerSignerError::SlotRetired { .. })
             ));
         }
+    }
+
+    #[test]
+    fn tracked_slot_cap_refuses_new_slots_and_keeps_serving_tracked_ones() {
+        let (_, worker, _, base_rc) = fixture();
+        let receipt_for = |channel: [u8; 32], seq: u64| {
+            let mut r = base_rc;
+            r.channel = channel;
+            r.seq = seq;
+            r.sign(&worker)
+        };
+        let (ch_a, ch_b, ch_c) = ([0xA1; 32], [0xB1; 32], [0xC1; 32]);
+        let mut signer =
+            WorkerEd448Signer::with_capacity(worker.clone(), 4, [0x77; 32], 1).unwrap();
+        assert_eq!(signer.max_tracked_slots(), DEFAULT_MAX_TRACKED_SLOTS);
+        signer.set_max_tracked_slots(2).unwrap();
+        signer.sign_commitment(&receipt_for(ch_a, 1)).unwrap();
+        // Capacity 1: this evicts `(a, 1)` into a's watermark; a stays tracked.
+        signer.sign_commitment(&receipt_for(ch_b, 1)).unwrap();
+        assert_eq!(signer.tracked_slots(), 2);
+
+        let new_slot = receipt_for(ch_c, 1);
+        assert_eq!(
+            signer.sign_commitment(&new_slot),
+            Err(WorkerSignerError::TrackedSlotsFull { channel: ch_c, tracked: 2, max: 2 })
+        );
+        assert!(signer.cached_record(&new_slot.commitment_slot(), 1).is_none());
+        assert_eq!(signer.retired_through(&new_slot.commitment_slot()), None);
+        assert_eq!(signer.tracked_slots(), 2);
+
+        // Tracked slots keep being served past the cap...
+        signer.sign_commitment(&receipt_for(ch_a, 2)).unwrap();
+        signer.sign_commitment(&receipt_for(ch_b, 2)).unwrap();
+        assert_eq!(signer.tracked_slots(), 2);
+        // ...and their retired sequences stay refused.
+        assert!(matches!(
+            signer.sign_commitment(&receipt_for(ch_a, 1)),
+            Err(WorkerSignerError::SlotRetired { seq: 1, .. })
+        ));
+        assert_eq!(signer.set_max_tracked_slots(0), Err(WorkerSignerError::ZeroCapacity));
+    }
+
+    #[test]
+    fn tracked_slot_cap_bounds_the_compacted_journal_across_reloads() {
+        let (_, worker, _, base_rc) = fixture();
+        let receipt_for = |channel: [u8; 32], seq: u64| {
+            let mut r = base_rc;
+            r.channel = channel;
+            r.seq = seq;
+            r.sign(&worker)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_slot_cap.log");
+        let (epoch, pq_root, cap, capacity) = (4u64, [0x77; 32], 3usize, 1usize);
+        let bound = JOURNAL_HEADER_LEN + (cap + capacity) * JOURNAL_RECORD_LEN;
+        let channels: Vec<[u8; 32]> = (0..8u8).map(|i| [0x40 + i; 32]).collect();
+        for round in 0..4u64 {
+            let mut signer = WorkerEd448Signer::open_persistent(
+                worker.clone(),
+                epoch,
+                pq_root,
+                &journal_path,
+                capacity,
+            )
+            .unwrap();
+            signer.set_max_tracked_slots(cap).unwrap();
+            let journal_len = std::fs::metadata(&journal_path).unwrap().len() as usize;
+            assert!(journal_len <= bound, "round {round}: {journal_len} B > {bound} B");
+            for (i, ch) in channels.iter().enumerate() {
+                let result = signer.sign_commitment(&receipt_for(*ch, round + 1));
+                if i < cap {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(WorkerSignerError::TrackedSlotsFull { .. })));
+                }
+            }
+            assert_eq!(signer.tracked_slots(), cap);
+            // Capacity 1: channel 0's record is already evicted into its watermark.
+            let rc = receipt_for(channels[0], round + 1);
+            assert_eq!(signer.retired_through(&rc.commitment_slot()), Some(round + 1));
+            assert!(matches!(
+                signer.sign_commitment(&rc),
+                Err(WorkerSignerError::SlotRetired { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn retired_watermark_outlives_the_dispute_window_against_a_reopened_channel() {
+        use dreggference_wire::protocol::{
+            COURT_WINDOW_SLOTS, DEFAULT_DISPUTE_OPEN_SLOTS, MAX_RECEIPT_FUTURE_SKEW_SLOTS,
+        };
+        let (_, worker, _, base_rc) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("worker_reopened_channel.log");
+        let (epoch, pq_root) = (4u64, [0x77; 32]);
+        let tab = [0x7A; 32];
+        let mut first = base_rc;
+        first.channel = tab;
+        first.seq = 1;
+        let first = first.sign(&worker);
+        let mut other = base_rc;
+        other.channel = [0x7B; 32];
+        other.seq = 1;
+        let other = other.sign(&worker);
+        {
+            let mut signer =
+                WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 1)
+                    .unwrap();
+            signer.sign_commitment(&first).unwrap();
+            signer.sign_commitment(&other).unwrap();
+            assert_eq!(signer.retired_through(&first.commitment_slot()), Some(1));
+        }
+        // Every window on `first` has closed when its payer reopens an escrow at the same address
+        // and asks for seq 1 again: a second commitment would pair with the first on chain.
+        let mut replay = first;
+        replay.issued_slot = first.issued_slot
+            + MAX_RECEIPT_FUTURE_SKEW_SLOTS
+            + DEFAULT_DISPUTE_OPEN_SLOTS
+            + COURT_WINDOW_SLOTS
+            + 1;
+        replay.y_root = [0x99; 32];
+        let replay = replay.sign(&worker);
+        let mut signer =
+            WorkerEd448Signer::open_persistent(worker.clone(), epoch, pq_root, &journal_path, 1)
+                .unwrap();
+        assert_eq!(
+            signer.sign_commitment(&replay),
+            Err(WorkerSignerError::SlotRetired { channel: tab, seq: 1, retired_through: 1 })
+        );
     }
 
     #[test]

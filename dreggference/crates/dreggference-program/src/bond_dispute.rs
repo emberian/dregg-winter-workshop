@@ -18,7 +18,7 @@ use dreggference_wire::col_dispute::dispute58::{
 use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
 use dreggference_wire::protocol::{
     DreggError, ModelRecord, OperatorBond, ProtocolConfig, COURT_WINDOW_SLOTS, ED25519_PROGRAM_ID,
-    MAX_RECEIPT_FUTURE_SKEW_SLOTS, required_challenger_bond_lamports,
+    MAX_RECEIPT_FUTURE_SKEW_SLOTS, challenger_bond_for,
 };
 use dreggference_wire::receipt::{
     dispute58_width, ed25519_ix_covers_with, manifest_root_from_path_bytes,
@@ -609,7 +609,9 @@ pub(crate) fn open_bond_dispute(
 
     // The court escrowed the base bond during OPEN_FROM_PROGRAM. Top up that SAME PDA to the
     // active-dispute escalator, so settlement/refund/forfeiture remains one atomic lamport path.
-    let required_bond = required_challenger_bond_lamports(bond.active_disputes)
+    // The receipt's own (QAUTH-verified) client always pays the base bond, and the escalation
+    // is capped, so cases the operator opens on itself cannot price its victims out (GLM-PE-A-1).
+    let required_bond = challenger_bond_for(bond.active_disputes, accounts[0].address().as_array(), &args.client_pubkey)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
     let escalation = required_bond
         .checked_sub(CHALLENGER_BOND_LAMPORTS)

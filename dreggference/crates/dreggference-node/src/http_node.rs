@@ -27,7 +27,7 @@ use dark_pouw::stream_reinspire::{
     StreamMaskPublic, StreamParams, StreamResponse, StreamServerLayer, STREAM_RING_N_MAX,
 };
 use dregg_id::ed448::{
-    Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
+    Ed448Signature, Ed448VerifyingKey, PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN,
     SIGNATURE_LEN as ED448_SIGNATURE_LEN,
 };
 use dreggference_sdk::pool_tab::pool_payword_chain;
@@ -41,7 +41,7 @@ use dreggference_wire::anon_pool::{
 use dreggference_wire::receipt::{manifest_root, sha256, ManifestEntry};
 use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
 use dreggference_wire::tab_escrow::{
-    OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus, MAX_CLAIM_STEP_TICKS,
+    OpenPqTabArgs, PoolTabTerms, TabEscrow, TabEscrowStatus,
 };
 use dreggference_wire::col_dispute::dispute58::host::{
     build_w_mat_tree_from_ptq1_tiles, build_y58_tree,
@@ -50,7 +50,7 @@ use dreggference_wire::col_dispute::dispute58::{off, ScaleMode, DISPUTE58_STATE_
 use dreggference_wire::tab_voucher::{
     AllowanceId, TabId, TabTickFrame, TabTickVerifier, TabTickVoucher,
 };
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
@@ -67,15 +67,16 @@ use crate::binwire::{
     FLAG_PACKED_MULTI_ROW, OP_CLAIM_TAB, OP_ERROR, OP_INFO, OP_PAY_CHANNEL_VOUCHER, OP_PAY_TAB_TICK,
     OP_QUERY_COMPACT, OP_QUERY_PACKED_COMPACT, OP_RESP_BIT, OP_STAGE_KSK, OP_STAGE_PACKED_KSK, OP_STREAM_PARAMS,
 };
-use crate::chain::{derive_ata, AccountInfoSummary, ChainClient, RpcChainClient};
+use crate::chain::{
+    derive_ata, missing_ata_ixs, AccountInfoSummary, ChainClient, RpcChainClient, ATA_CREATE_COMPUTE_UNITS,
+};
 use crate::channel::{
     absolute_voucher, decode_baggy_pk, hex_decode_fixed, hex_encode, local_tick, AnonPoolLedger,
     AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
 };
 use crate::connections::Permit;
 use crate::worker_discovery::{
-    worker_advert_signing_bytes, HostedLayers, SignedWorkerAdvert, SignedWorkerAdvertJson,
-    WorkerAdvertPayload, WORKER_ADVERT_ED448_CTX, WORKER_ADVERT_MLDSA44_CTX,
+    HostedLayers, SignedWorkerAdvert, SignedWorkerAdvertJson, WorkerAdvertPayload,
 };
 use crate::defense_journal::DefenseJournal;
 use crate::tab_journal::{TabJournal, TabRecord};
@@ -85,13 +86,15 @@ use crate::inference::{
 use crate::court_watcher::{CaseDefenseSource, CourtWatcher, CourtWatcherConfig};
 use crate::stream_dispute::{
     packed_batch_defense,
-    produce_packed_row_d58_sigs_and_defenses, produce_signed_stream_receipt_from_scan,
+    build_stream_receipt_and_defense, produce_packed_row_d58_sigs_and_defenses,
     PackedModelCommitments, SignedStreamReceipt, StreamModelCommitments, StreamWorkerDefense,
 };
-use crate::worker_ed448::{WorkerEd448Signer, WorkerSignerError, WorkerStreamReceipt};
+use crate::worker_ed448::{WorkerQueryAuth, WorkerSignerError, WorkerStreamReceipt};
+pub use crate::worker_signer::WorkerEd448PersistentConfig;
+use crate::worker_signer::{LocalWorkerSigner, WorkerSigner};
 use crate::paychannel::{
-    channel_settlement_due, submit_channel_settlement, ChannelVoucherResponse, PayChannelRegistry,
-    DEFAULT_CHANNEL_SETTLE_THRESHOLD,
+    settle_due_channels, ChannelEntry, ChannelVoucherResponse,
+    PayChannelRegistry, DEFAULT_CHANNEL_SETTLE_THRESHOLD,
 };
 use crate::NodeError;
 
@@ -599,6 +602,11 @@ impl StreamParamsWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TabRegisterRequest {
     pub tab_hex: String,
+    /// Payer's Ed448 query key and Ed25519 authorization. Required for paid network escrows.
+    #[serde(default)]
+    pub qauth_ed448_pk_hex: Option<String>,
+    #[serde(default)]
+    pub qauth_payer_sig_hex: Option<String>,
 }
 
 /// Request payload for `POST /v1/channel/register`: read the `UserVault` at `vault_hex` and its
@@ -929,15 +937,15 @@ fn decode_u64_slice(s: &str) -> Result<Vec<u64>, NodeError> {
 // -----------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct HttpReq {
-    method: String,
-    path: String,
-    content_type: String,
-    keep_alive: bool,
-    body: Vec<u8>,
+pub(crate) struct HttpReq {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) content_type: String,
+    pub(crate) keep_alive: bool,
+    pub(crate) body: Vec<u8>,
 }
 
-fn write_http_response(
+pub(crate) fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
@@ -959,7 +967,7 @@ fn write_http_response(
     stream.flush()
 }
 
-fn read_http_request_keepalive<R: Read>(
+pub(crate) fn read_http_request_keepalive<R: Read>(
     reader: &mut BufReader<R>,
 ) -> std::io::Result<Option<HttpReq>> {
     let mut req_line = String::new();
@@ -1071,31 +1079,8 @@ fn read_http_request_keepalive<R: Read>(
 // Real Worker Server (`dreggference-node serve`): Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive`
 // -----------------------------------------------------------------------------------------------
 
-/// Persistent Ed448 anti-equivocation signer configuration for [`WorkerHttpServer`].
-pub struct WorkerEd448PersistentConfig {
-    pub signing_key: Ed448SigningKey,
-    pub epoch: u64,
-    pub pq_root: [u8; 32],
-    pub journal_path: PathBuf,
-    pub max_entries: usize,
-}
-
-impl std::fmt::Debug for WorkerEd448PersistentConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorkerEd448PersistentConfig")
-            .field(
-                "verifying_key",
-                &hex_encode(self.signing_key.verifying_key().as_bytes()),
-            )
-            .field("signing_key", &"<redacted>")
-            .field("epoch", &self.epoch)
-            .field("pq_root", &hex_encode(&self.pq_root))
-            .field("journal_path", &self.journal_path)
-            .field("max_entries", &self.max_entries)
-            .finish()
-    }
-}
-
+/// A worker that holds its own keys: [`WorkerHttpServer::start`] opens them as a
+/// [`LocalWorkerSigner`].
 pub struct WorkerServerConfig {
     pub program_id: Address,
     pub model_id: u64,
@@ -1113,8 +1098,28 @@ pub struct WorkerServerConfig {
     /// Bounded FIFO ring of answered `Dispute58` defenses; must be at least `4,096`.
     pub defense_cache_capacity: usize,
     /// Optional crash-persistent Ed448 anti-equivocation signer opened via
-    /// [`WorkerEd448Signer::open_persistent`].
+    /// [`crate::worker_ed448::WorkerEd448Signer::open_persistent`]. Its journal path is also the
+    /// base of the worker's `.defenses`, `.tabs` and `.channels` journals.
     pub ed448_signer: Option<WorkerEd448PersistentConfig>,
+}
+
+/// Everything a [`WorkerHttpServer`] needs except its keys, which
+/// [`WorkerHttpServer::start_with_signer`] takes as a [`WorkerSigner`].
+pub struct WorkerServeConfig {
+    pub program_id: Address,
+    pub model_id: u64,
+    pub weights: Ptq1MatrixWorker,
+    pub extra_matrices: Vec<Ptq1MatrixWorker>,
+    pub security: SecurityTier,
+    pub stream_params_override: Option<StreamParams>,
+    pub cluster_genesis: [u8; 32],
+    pub crs_epoch: u64,
+    pub fee_per_prompt: u64,
+    pub rpc_url: Option<String>,
+    pub defense_cache_capacity: usize,
+    /// Base path of the `.defenses`, `.tabs` and `.channels` journals (`None`: memory only). The
+    /// worker holds `<base>.worker-lock` exclusively while it runs.
+    pub journal_base: Option<PathBuf>,
 }
 
 /// Adversarial fault injection mode for packed multi-row `OP_QUERY_PACKED_COMPACT` testing.
@@ -1193,10 +1198,10 @@ impl<V: Clone> PackedGeometryCache<V> {
         self.entries.keys().copied().collect()
     }
 
-    fn pin(&mut self, key: PackedGeometryKey) {
-        if self.entries.contains_key(&key) {
-            self.pinned.insert(key);
-        }
+    fn pin(&mut self, key: PackedGeometryKey, value: V) -> Result<(), String> {
+        self.insert(key, value)?;
+        self.pinned.insert(key);
+        Ok(())
     }
 
     fn insert(&mut self, key: PackedGeometryKey, value: V) -> Result<(), String> {
@@ -1411,6 +1416,8 @@ struct TabAccount {
     /// Ed448 key the escrow's payer bound with [`qauth_key_bind_message`]. Once set, every query
     /// billed to the escrow must carry a `WorkerQueryAuth` under this key.
     qauth_key: Option<[u8; ED448_PUBLIC_KEY_LEN]>,
+    /// Escrow-account registrations are network-facing and must bind a key before any charge.
+    qauth_required: bool,
     /// Serializes competing claims of this escrow so only one voucher submission path runs.
     claim_lock: Arc<Mutex<()>>,
 }
@@ -1472,17 +1479,147 @@ impl TabAccount {
     }
 }
 
-/// A query fee charged to an escrow before the query runs. Dropped without [`Self::keep`] (the
-/// query failed), the charge and its sequence number are returned. Dropping it either way frees
-/// the escrow's execution slot.
+/// A refusal as an HTTP status line and message.
+type HttpRefusal = (&'static str, String);
+
+/// Where one payer's account lives: a registered `DRGTAB01` escrow, keyed as `tab_verifiers` is,
+/// or a registered `PayChannel`, by its account address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PayerKey {
+    Tab((TabId, AllowanceId)),
+    Channel([u8; 32]),
+}
+
+/// The billing state of one payer, borrowed out of its account.
+struct PayerBill<'a> {
+    answered_fee: &'a mut u64,
+    last_seq: &'a mut u64,
+    in_flight: &'a mut u32,
+    staged_unpaid: &'a mut u32,
+}
+
+/// An account queries and staged sessions are billed to: a `DRGTAB01` escrow ([`TabAccount`],
+/// paid in arrears by `DTIK0001` ticks inside a credit bound) or a `PayChannel`
+/// ([`ChannelEntry`], prepaid by `DVCH0002` Merkle vouchers). [`WorkerState::charge_tab`],
+/// [`WorkerState::admit_session`] and the query-key binding run one set of sequence, in-flight,
+/// authorization and coverage rules over either; only what pays differs.
+trait PayerAccount {
+    /// Refuse a payer this worker must not serve at chain slot `now`.
+    fn check_serving(&self, now: Option<u64>) -> Result<(), HttpRefusal>;
+    /// The payer's bill after one more charge of `fee`, if what it paid (and any credit) covers it.
+    fn billable(&self, fee: u64) -> Result<u64, HttpRefusal>;
+    fn bill(&mut self) -> PayerBill<'_>;
+    /// Ed25519 key that signs the payer's session binds and its query-key binding.
+    fn payer_key(&self) -> Option<[u8; 32]>;
+    /// Whether every charge needs a bound query key.
+    fn qauth_required(&self) -> bool;
+    fn qauth_key(&self) -> Option<&[u8; ED448_PUBLIC_KEY_LEN]>;
+    /// Bind (or with `None`, unbind) the query key and the payer's signature over it.
+    fn set_qauth(&mut self, qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>);
+    /// Pay for a staged session with a tick of the payer's own `DTIK0001` chain; returns the
+    /// ticks it newly paid.
+    fn pay_session_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String>;
+}
+
+impl PayerAccount for TabAccount {
+    fn check_serving(&self, now: Option<u64>) -> Result<(), HttpRefusal> {
+        TabAccount::check_serving(self, now)
+    }
+
+    fn billable(&self, fee: u64) -> Result<u64, HttpRefusal> {
+        TabAccount::billable(self, fee)
+    }
+
+    fn bill(&mut self) -> PayerBill<'_> {
+        PayerBill {
+            answered_fee: &mut self.answered_fee,
+            last_seq: &mut self.last_seq,
+            in_flight: &mut self.in_flight,
+            staged_unpaid: &mut self.staged_unpaid,
+        }
+    }
+
+    fn payer_key(&self) -> Option<[u8; 32]> {
+        self.payer
+    }
+
+    fn qauth_required(&self) -> bool {
+        self.qauth_required
+    }
+
+    fn qauth_key(&self) -> Option<&[u8; ED448_PUBLIC_KEY_LEN]> {
+        self.qauth_key.as_ref()
+    }
+
+    /// The escrow's binding signature lives in its `QAuthKey` journal record.
+    fn set_qauth(&mut self, qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>) {
+        self.qauth_key = qauth.map(|(pk, _)| pk);
+    }
+
+    fn pay_session_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String> {
+        let local = local_tick(tick, self.settled_tick)
+            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
+        self.verifier
+            .verify_tick(&local)
+            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))
+    }
+}
+
+impl PayerAccount for ChannelEntry {
+    /// A channel has no serving cutoff of its own: it is served until its owner requests close.
+    fn check_serving(&self, _now: Option<u64>) -> Result<(), HttpRefusal> {
+        match self.serving_refusal() {
+            Some(why) => Err(("410 Gone", why)),
+            None => Ok(()),
+        }
+    }
+
+    fn billable(&self, fee: u64) -> Result<u64, HttpRefusal> {
+        ChannelEntry::billable(self, fee).map_err(|e| ("402 Payment Required", e))
+    }
+
+    fn bill(&mut self) -> PayerBill<'_> {
+        PayerBill {
+            answered_fee: &mut self.answered_fee,
+            last_seq: &mut self.last_seq,
+            in_flight: &mut self.in_flight,
+            staged_unpaid: &mut self.staged_unpaid,
+        }
+    }
+
+    fn payer_key(&self) -> Option<[u8; 32]> {
+        Some(self.owner())
+    }
+
+    /// Anyone who knows a channel's address could otherwise spend what its owner prepaid.
+    fn qauth_required(&self) -> bool {
+        true
+    }
+
+    fn qauth_key(&self) -> Option<&[u8; ED448_PUBLIC_KEY_LEN]> {
+        ChannelEntry::qauth_key(self)
+    }
+
+    fn set_qauth(&mut self, qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>) {
+        ChannelEntry::set_qauth(self, qauth);
+    }
+
+    fn pay_session_tick(&mut self, _tick: &TabTickFrame) -> Result<u32, String> {
+        Err("a PayChannel is paid by DVCH0002 vouchers (OP_PAY_CHANNEL_VOUCHER), not session ticks".into())
+    }
+}
+
+/// A query fee charged to a payer (an escrow or a `PayChannel`) before the query runs. Dropped
+/// without [`Self::keep`] (the query failed), the charge and its sequence number are returned.
+/// Dropping it either way frees the payer's execution slot.
 struct TabCharge<'a> {
     state: &'a WorkerState,
-    key: (TabId, AllowanceId),
+    key: PayerKey,
     fee: u64,
     seq: u64,
     prev_seq: u64,
     kept: bool,
-    /// The bill with this charge in it reached the tab journal.
+    /// The bill with this charge in it reached the payer's journal.
     persisted: bool,
 }
 
@@ -1491,48 +1628,38 @@ impl TabCharge<'_> {
         self.kept = true;
     }
 
-    /// Durably record the escrow's bill with this charge in it. Runs before the answer leaves,
+    /// Durably record the payer's bill with this charge in it. Runs before the answer leaves,
     /// so a restarted worker neither re-extends this credit nor accepts this `seq` again.
     fn persist(&mut self) -> Result<(), String> {
-        if let Some(bill) = self.bill() {
-            self.state.journal_tab(&bill)?;
+        if self.state.persist_bill(self.key)? {
             self.persisted = true;
         }
         Ok(())
-    }
-
-    fn bill(&self) -> Option<TabRecord> {
-        let map = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&self.key).map(|acct| TabRecord::Bill {
-            tab: self.key.0,
-            last_seq: acct.last_seq,
-            answered_fee: acct.answered_fee,
-        })
     }
 }
 
 impl Drop for TabCharge<'_> {
     fn drop(&mut self) {
-        if let Some(acct) = self.state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.key) {
-            acct.in_flight = acct.in_flight.saturating_sub(1);
-            if self.kept {
-                return;
-            }
-            acct.answered_fee = acct.answered_fee.saturating_sub(self.fee);
-            if acct.last_seq == self.seq {
-                acct.last_seq = self.prev_seq;
-            }
-        } else {
-            return;
-        }
-        // A persisted bill that is refunded is superseded by the refunded one. If this append
+        let (kept, fee, seq, prev_seq) = (self.kept, self.fee, self.seq, self.prev_seq);
+        let present = self
+            .state
+            .with_payer_key(self.key, |acct| {
+                let bill = acct.bill();
+                *bill.in_flight = bill.in_flight.saturating_sub(1);
+                if !kept {
+                    *bill.answered_fee = bill.answered_fee.saturating_sub(fee);
+                    if *bill.last_seq == seq {
+                        *bill.last_seq = prev_seq;
+                    }
+                }
+            })
+            .is_some();
+        // A persisted bill that is refunded is superseded by the refunded one. If this write
         // fails too, a restart bills one unanswered query and skips its seq: the payer loses at
         // most one fee of credit, never a claimable tick.
-        if self.persisted && !self.kept {
-            if let Some(bill) = self.bill() {
-                if let Err(e) = self.state.journal_tab(&bill) {
-                    eprintln!("[worker] refunded bill not persisted: {e}");
-                }
+        if present && self.persisted && !kept {
+            if let Err(e) = self.state.persist_bill(self.key) {
+                eprintln!("[worker] refunded bill not persisted: {e}");
             }
         }
     }
@@ -1608,21 +1735,50 @@ impl DefenseCache {
         key: ([u8; 32], u64),
         defenses: Vec<StreamWorkerDefense>,
     ) -> Result<(), String> {
+        self.insert_with_eviction(key, defenses, true)
+    }
+
+    fn insert_retaining(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: Vec<StreamWorkerDefense>,
+    ) -> Result<(), String> {
+        self.insert_with_eviction(key, defenses, false)
+    }
+
+    fn insert_with_eviction(
+        &mut self,
+        key: ([u8; 32], u64),
+        defenses: Vec<StreamWorkerDefense>,
+        allow_evict: bool,
+    ) -> Result<(), String> {
         let bytes = Self::defenses_bytes(&defenses)?;
         if bytes > self.max_bytes {
             return Err(format!("defense bundle reserves {bytes} bytes, above its byte budget"));
         }
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(Self::defenses_bytes(&old)?);
-            self.bytes += bytes;
+        if let Some(old) = self.entries.get(&key) {
+            let new_total = self
+                .bytes
+                .saturating_sub(Self::defenses_bytes(old)?)
+                .saturating_add(bytes);
+            if new_total > self.max_bytes {
+                return Err("replacement defense would exceed the resident byte budget".into());
+            }
+            self.bytes = new_total;
             self.entries.insert(key, defenses);
             return Ok(());
         }
         while self.entries.len() >= self.capacity
             || self.bytes.saturating_add(bytes) > self.max_bytes
         {
+            if !allow_evict {
+                return Err(
+                    "no durable defense journal: refusing to evict a still-defensible receipt"
+                        .into(),
+                );
+            }
             let Some(oldest) = self.fifo.pop_front() else {
-                break;
+                return Err("defense cache eviction index is inconsistent".into());
             };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(Self::defenses_bytes(&old)?);
@@ -1642,9 +1798,12 @@ impl DefenseCache {
 struct WorkerState {
     program_id: Address,
     model_id: u64,
-    worker_kp: Keypair,
-    worker_sk: SigningKey,
-    receipt_pq: crate::receipt_pq::ReceiptPqKey,
+    /// Every key the worker signs with, in this process or behind a `signer-daemon` socket.
+    signer: Arc<dyn WorkerSigner>,
+    /// The operator's Solana address (its Ed25519 key).
+    worker_address: Address,
+    /// Exclusive lock over the companion journals of `journal_base`.
+    _journal_lock: Option<std::fs::File>,
     stream_params: StreamParams,
     stream_crs: [u8; 32],
     cluster_genesis: [u8; 32],
@@ -1675,6 +1834,9 @@ struct WorkerState {
     tab_journal: Mutex<Option<TabJournal>>,
     /// Registered `UserVault`/`PayChannel` rails and their highest persisted cold Merkle vouchers.
     pay_channels: Mutex<PayChannelRegistry>,
+    /// RAA PIR sketch databases the operator enabled ([`WorkerHttpServer::enable_raa_pir`]), by
+    /// `(matrix_idx, packed_rows)`. Nothing is built on request: an unenabled pair is a 404.
+    raa_pir: Mutex<BTreeMap<(usize, usize), Arc<crate::sketch_pir::RaaPirService>>>,
     tab_verifiers: Mutex<BTreeMap<(TabId, AllowanceId), TabAccount>>,
     anon_pools: Mutex<BTreeMap<[u8; 32], Arc<Mutex<AnonPoolLedger>>>>,
     /// Escrows with a pool thread asleep on a prestage ([`MAX_PRESTAGE_WAITERS`]).
@@ -1682,7 +1844,6 @@ struct WorkerState {
     prestaged_hits: AtomicU64,
     packed_queries_served: AtomicU64,
     total_tab_ticks_verified: AtomicU64,
-    ed448_signer: Option<Mutex<WorkerEd448Signer>>,
     /// Smallest escrow `unit_price` this worker serves (`0`: no floor).
     min_unit_price: AtomicU64,
     /// Endpoint URL placed into live signed discovery adverts (`None` until the listener address is known).
@@ -1770,16 +1931,18 @@ impl WorkerState {
                     .into(),
             ),
             Some(bind) if bind.tab == UNBILLED_TAB => Err("session bind names no escrow".into()),
-            Some(bind) if !self.tab_registered(&bind.tab) => {
+            Some(bind) if !self.payer_registered(&bind.tab) => {
                 Err("no tick verifier is registered for this escrow".into())
             }
             Some(bind) => Ok(bind.tab),
         }
     }
 
-    /// Admit new key material for `session_id` under the escrow `bind` proves. Every proof form is
-    /// a payer signature over `(tab, session_id, ksk_root, min_slot)`; a tick additionally pays for
-    /// staging. Runs before any prestage work.
+    /// Admit new key material for `session_id` under the payer `bind` names: a registered escrow
+    /// or `PayChannel` (whose vault owner signs). Every proof form is a payer signature over
+    /// `(tab, session_id, ksk_root, min_slot)`; an escrow tick additionally pays for staging, and
+    /// a channel stages only while its vouchers cover one more query. Runs before any prestage
+    /// work.
     fn admit_session(
         &self,
         session_id: &str,
@@ -1791,17 +1954,11 @@ impl WorkerState {
         if let Some(now) = now {
             receipt_slot_at(now, bind.min_slot).map_err(|e| format!("stale session bind: {e}"))?;
         }
-        {
-            let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, acct)) = map
-                .range_mut((bind.tab, [0u8; 32])..=(bind.tab, [0xFFu8; 32]))
-                .next()
-            else {
-                return Err("no tick verifier is registered for this escrow".into());
-            };
+        let fee = self.fee_per_prompt;
+        self.with_payer(&bind.tab, |_, acct| -> Result<(), String> {
             acct.check_serving(now).map_err(|(_, msg)| msg)?;
             let payer = acct
-                .payer
+                .payer_key()
                 .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
                 .ok_or_else(|| "escrow has no Ed25519 payer key for session authentication".to_string())?;
             let bind_msg = session_bind_message(&bind.tab, session_id, ksk_root, bind.min_slot);
@@ -1815,24 +1972,22 @@ impl WorkerState {
                     payer
                         .verify_strict(&bind_msg, &Signature::from_bytes(payer_sig))
                         .map_err(|_| "tick session bind is not signed by the escrow's payer".to_string())?;
-                    let local = local_tick(tick, acct.settled_tick)
-                        .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-                    paid_ticks = acct
-                        .verifier
-                        .verify_tick(&local)
-                        .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-                    acct.staged_unpaid = 0;
+                    paid_ticks = acct.pay_session_tick(tick)?;
+                    *acct.bill().staged_unpaid = 0;
                 }
             }
-            acct.billable(self.fee_per_prompt).map_err(|(_, msg)| msg)?;
-            if acct.staged_unpaid >= STAGE_CREDIT_SESSIONS {
+            acct.billable(fee).map_err(|(_, msg)| msg)?;
+            let bill = acct.bill();
+            if *bill.staged_unpaid >= STAGE_CREDIT_SESSIONS {
                 return Err(format!(
-                    "escrow staged {} sessions since its last tick: pay before staging more",
-                    acct.staged_unpaid
+                    "payer staged {} sessions since its last payment: pay before staging more",
+                    bill.staged_unpaid
                 ));
             }
-            acct.staged_unpaid += 1;
-        }
+            *bill.staged_unpaid += 1;
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("no tick verifier is registered for this escrow".into()))?;
         if let (SessionProof::Tick { tick, .. }, true) = (&bind.proof, paid_ticks > 0) {
             self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
                 .map_err(|e| format!("tick verified but not persisted: {e}"))?;
@@ -1974,17 +2129,17 @@ impl WorkerState {
     }
 
     /// Build and dual-sign this worker's live `DRGWADV1` discovery advert. The Ed448 secret never
-    /// leaves the anti-equivocation signer: it signs only the canonical domain-separated advert.
+    /// leaves the signer: it signs only the canonical domain-separated advert.
     fn signed_worker_advert(&self) -> Result<SignedWorkerAdvert, String> {
-        let signer_mtx = self.ed448_signer.as_ref()
-            .ok_or_else(|| "worker discovery requires a persistent Ed448 operator identity signer".to_string())?;
-        let signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if self.signer.public_keys().ed448.is_none() {
+            return Err("worker discovery requires a persistent Ed448 operator identity signer".into());
+        }
         let endpoint = self.advertised_endpoint.lock().unwrap_or_else(|e| e.into_inner()).clone()
             .ok_or_else(|| "worker discovery endpoint is not initialized".to_string())?;
         let payload = WorkerAdvertPayload {
             cluster_genesis: self.cluster_genesis,
             program_id: self.program_id.to_bytes(),
-            operator_pubkey: self.worker_kp.pubkey().to_bytes(),
+            operator_pubkey: self.worker_address.to_bytes(),
             endpoint_url: endpoint,
             model_id: self.model_id,
             manifest_root: self.manifest_root,
@@ -1995,15 +2150,9 @@ impl WorkerState {
             load_permille: self.live_load_permille(),
             announced_slot: self.chain_slot().unwrap_or(0),
         };
-        let ed448_pk = signer.verifying_key().0;
-        let mldsa44_pk = *signer.receipt_pq_key().pk();
-        let msg = worker_advert_signing_bytes(&payload, &ed448_pk, &mldsa44_pk);
-        let ed448_signature = signer.sign_identity_statement(&msg, WORKER_ADVERT_ED448_CTX).0;
-        let mldsa44_signature = signer.receipt_pq_key()
-            .sign_message(&msg, WORKER_ADVERT_MLDSA44_CTX)
-            .ok_or_else(|| "worker advert ML-DSA-44 context is invalid".to_string())?;
-        SignedWorkerAdvert::from_parts(payload, ed448_pk, mldsa44_pk, ed448_signature, mldsa44_signature)
-            .map_err(|e| format!("worker advert construction failed: {e:?}"))
+        self.signer
+            .sign_worker_advert(payload)
+            .map_err(|e| format!("worker advert signing failed: {e}"))
     }
 
     /// Whether a pool open that is not submitted on chain is served. Never in a production build.
@@ -2082,6 +2231,10 @@ impl WorkerState {
         last_claim_slot: Option<u64>,
     ) -> Result<(), String> {
         let tab = verifier.tab_id();
+        // One 32-byte id names one payer: an escrow cannot shadow a registered channel.
+        if self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).contains_channel(&tab) {
+            return Err("this id is a registered PayChannel on this worker".into());
+        }
         if self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_TABS {
             self.tab_capacity_at(self.chain_slot());
         }
@@ -2107,6 +2260,7 @@ impl WorkerState {
                 credit_queries,
                 last_claim_slot,
                 qauth_key: None,
+                qauth_required: false,
                 claim_lock: Arc::new(Mutex::new(())),
             },
         );
@@ -2121,6 +2275,74 @@ impl WorkerState {
             .range((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
             .next()
             .is_some()
+    }
+
+    /// Whether `payer` names a registered escrow or a registered `PayChannel`.
+    fn payer_registered(&self, payer: &[u8; 32]) -> bool {
+        self.tab_registered(payer)
+            || self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).contains_channel(payer)
+    }
+
+    /// Run `f` on the account `payer` names, under its table's lock: the registered escrow whose
+    /// `payword_id` it is, else the registered `PayChannel` at that address. `None` if neither.
+    fn with_payer<R>(
+        &self,
+        payer: &[u8; 32],
+        f: impl FnOnce(PayerKey, &mut dyn PayerAccount) -> R,
+    ) -> Option<R> {
+        {
+            let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((key, acct)) = map.range_mut((*payer, [0u8; 32])..=(*payer, [0xFFu8; 32])).next() {
+                return Some(f(PayerKey::Tab(*key), acct));
+            }
+        }
+        let mut channels = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = channels.entry_by_channel_mut(payer)?;
+        Some(f(PayerKey::Channel(*payer), entry))
+    }
+
+    /// Run `f` on the account at `key`, if it is still registered.
+    fn with_payer_key<R>(&self, key: PayerKey, f: impl FnOnce(&mut dyn PayerAccount) -> R) -> Option<R> {
+        match key {
+            PayerKey::Tab(k) => {
+                let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_mut(&k).map(|acct| f(acct))
+            }
+            PayerKey::Channel(c) => {
+                let mut channels = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner());
+                channels.entry_by_channel_mut(&c).map(|entry| f(entry))
+            }
+        }
+    }
+
+    /// Durably record the current bill of the payer at `key`: a `Bill` record in the tab journal,
+    /// or the channel's bill in the `.channels` snapshot. `false` if the payer is gone.
+    fn persist_bill(&self, key: PayerKey) -> Result<bool, String> {
+        match key {
+            PayerKey::Tab(k) => {
+                let bill = self
+                    .tab_verifiers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&k)
+                    .map(|acct| TabRecord::Bill {
+                        tab: k.0,
+                        last_seq: acct.last_seq,
+                        answered_fee: acct.answered_fee,
+                    });
+                match bill {
+                    Some(bill) => self.journal_tab(&bill).map(|()| true),
+                    None => Ok(false),
+                }
+            }
+            PayerKey::Channel(c) => {
+                let mut channels = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner());
+                if !channels.contains_channel(&c) {
+                    return Ok(false);
+                }
+                channels.persist_bill(&c).map(|()| true)
+            }
+        }
     }
 
     /// Durably record one billing event; a no-op without a journal.
@@ -2142,6 +2364,9 @@ impl WorkerState {
                     self.register_tab_escrow(Address::new_from_array(address), &escrow[..])
                 }
                 TabRecord::Tick { frame } => self.verify_tab_tick_wire(&frame).map(|_| ()),
+                TabRecord::QAuthKey { tab, ed448_pk, payer_sig } => self
+                    .bind_qauth_key_inner(&tab, &ed448_pk, &payer_sig, false)
+                    .map_err(|(_, msg)| msg),
                 TabRecord::Bill { tab, last_seq, answered_fee } => {
                     let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
                     match map.range_mut((tab, [0u8; 32])..=(tab, [0xFFu8; 32])).next() {
@@ -2161,8 +2386,9 @@ impl WorkerState {
         }
     }
 
-    /// Bind the Ed448 key `ed448_pk` as the only key whose `WorkerQueryAuth` may spend escrow
-    /// `tab`, on the Ed25519 signature `payer_sig` of the escrow's payer over
+    /// Bind the Ed448 key `ed448_pk` as the only key whose `WorkerQueryAuth` may spend payer
+    /// `tab` (an escrow, or a `PayChannel` by its address), on the Ed25519 signature `payer_sig`
+    /// of its payer (the escrow's payer, the channel's vault owner) over
     /// [`qauth_key_bind_message`]. A binding is final: rebinding the same key is a no-op, a
     /// different key is refused (a replayed older binding cannot swap the key back).
     fn bind_qauth_key(
@@ -2171,25 +2397,54 @@ impl WorkerState {
         ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
         payer_sig: &[u8; 64],
     ) -> Result<(), (&'static str, String)> {
-        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, acct)) = map.range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32])).next() else {
-            return Err(("404 Not Found", "no tick verifier is registered for this escrow".into()));
-        };
-        let payer = acct
-            .payer
-            .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
-            .ok_or(("400 Bad Request", "escrow has no Ed25519 payer key on this worker".to_string()))?;
-        payer
-            .verify_strict(&qauth_key_bind_message(tab, ed448_pk), &Signature::from_bytes(payer_sig))
-            .map_err(|_| ("401 Unauthorized", "query-key binding is not signed by the escrow's payer".to_string()))?;
-        match acct.qauth_key {
-            Some(bound) if bound == *ed448_pk => Ok(()),
-            Some(_) => Err(("409 Conflict", "the escrow's payer already bound a different query key".into())),
-            None => {
-                acct.qauth_key = Some(*ed448_pk);
-                Ok(())
+        self.bind_qauth_key_inner(tab, ed448_pk, payer_sig, true)
+    }
+
+    fn bind_qauth_key_inner(
+        &self,
+        tab: &TabId,
+        ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: &[u8; 64],
+        persist: bool,
+    ) -> Result<(), (&'static str, String)> {
+        let (key, newly_bound) = self
+            .with_payer(tab, |key, acct| -> Result<(PayerKey, bool), HttpRefusal> {
+                let payer = acct
+                    .payer_key()
+                    .and_then(|pk| VerifyingKey::from_bytes(&pk).ok())
+                    .ok_or(("400 Bad Request", "escrow has no Ed25519 payer key on this worker".to_string()))?;
+                payer
+                    .verify_strict(&qauth_key_bind_message(tab, ed448_pk), &Signature::from_bytes(payer_sig))
+                    .map_err(|_| ("401 Unauthorized", "query-key binding is not signed by the escrow's payer".to_string()))?;
+                if acct.qauth_key().is_some_and(|bound| bound != ed448_pk) {
+                    return Err(("409 Conflict", "the escrow's payer already bound a different query key".into()));
+                }
+                let newly_bound = acct.qauth_key().is_none();
+                acct.set_qauth(Some((*ed448_pk, *payer_sig)));
+                Ok((key, newly_bound))
+            })
+            .unwrap_or_else(|| Err(("404 Not Found", "no tick verifier is registered for this escrow".into())))?;
+        if persist && (newly_bound || matches!(key, PayerKey::Tab(_))) {
+            let persisted = match key {
+                PayerKey::Tab(_) => self.journal_tab(&TabRecord::QAuthKey {
+                    tab: *tab,
+                    ed448_pk: *ed448_pk,
+                    payer_sig: *payer_sig,
+                }),
+                PayerKey::Channel(_) => self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).persist(),
+            };
+            if let Err(e) = persisted {
+                if newly_bound {
+                    self.with_payer_key(key, |acct| {
+                        if acct.qauth_key() == Some(ed448_pk) {
+                            acct.set_qauth(None);
+                        }
+                    });
+                }
+                return Err(("500 Internal Server Error", e));
             }
         }
+        Ok(())
     }
 
     /// Read the escrow at `tab` from the chain and register a verifier pinned to it.
@@ -2223,8 +2478,13 @@ impl WorkerState {
 
     /// [`Self::register_tab_escrow`], refusing an escrow that is no longer open or that the
     /// chain at slot `now` (when known) has carried inside its serving cutoff.
+    ///
+    /// Every escrow registration reaches the worker's table through here (the chain read, the
+    /// public [`WorkerHttpServer::register_tab_escrow`], and tab-journal replay), so here `tab`
+    /// must be the canonical address of the bytes' own payer and nonce ([`check_escrow_address`]).
     fn register_tab_escrow_at(&self, tab: Address, data: &[u8], now: Option<u64>) -> Result<(), String> {
-        let session = PqTabWorker::from_escrow(self.program_id, tab, self.worker_kp.pubkey(), data)
+        check_escrow_address(&self.program_id, &tab, data)?;
+        let session = PqTabWorker::from_escrow(self.program_id, tab, self.worker_address, data)
             .map_err(|e| e.to_string())?;
         let terms = session.escrow();
         if terms.status != TabEscrowStatus::Open as u8 || terms.expiry_initiated_slot != 0 {
@@ -2260,6 +2520,14 @@ impl WorkerState {
             credit_queries,
             Some(last_claim_slot(escrow.expiry_slot, escrow.claim_grace_slots)),
         )?;
+        self.tab_verifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range_mut((payword_id, [0u8; 32])..=(payword_id, [0xFFu8; 32]))
+            .next()
+            .expect("registration inserted its escrow")
+            .1
+            .qauth_required = true;
         let record = TabRecord::Register {
             address: tab.to_bytes(),
             escrow: Box::new(
@@ -2277,13 +2545,16 @@ impl WorkerState {
         Ok(())
     }
 
-    /// Charge `fee` for query `seq` to escrow `tab` before running it. The worker serves an
-    /// escrow only if it holds its verifier, only in increasing `seq`, only inside the deposit,
-    /// only inside the credit bound [`TAB_CREDIT_QUERIES`], and only [`MAX_INFLIGHT_PER_TAB`] at
-    /// a time. An all-zero `tab` is an unbilled query, which only a worker charging nothing
-    /// serves.
+    /// Charge `fee` for query `seq` to payer `tab` before running it. `tab` names a registered
+    /// `DRGTAB01` escrow (by `payword_id`) or a registered `PayChannel` (by account address); both
+    /// run the one rule set of [`PayerAccount`]. The worker serves a payer only if it holds its
+    /// account, only in increasing `seq` (at most [`MAX_SEQ_ADVANCE`] ahead), only while
+    /// [`PayerAccount::billable`] covers the bill (an escrow: inside its deposit and the credit
+    /// bound [`TAB_CREDIT_QUERIES`]; a channel: inside the vouchers it has prepaid), and only
+    /// [`MAX_INFLIGHT_PER_TAB`] at a time. An all-zero `tab` is an unbilled query, which only a
+    /// worker charging nothing serves.
     ///
-    /// `qauth_key` is the key of the query's `WorkerQueryAuth` (`None` without one). An escrow
+    /// `qauth_key` is the key of the query's `WorkerQueryAuth` (`None` without one). A payer
     /// whose payer bound a query key is served only queries authorized under it; the caller then
     /// verifies the signature, and the charge is refunded if it fails.
     fn charge_tab(
@@ -2299,65 +2570,72 @@ impl WorkerState {
             } else {
                 Err((
                     "402 Payment Required",
-                    "this worker bills every query to a DRGTAB01 escrow".into(),
+                    "this worker bills every query to a DRGTAB01 escrow or a PayChannel".into(),
                 ))
             };
         }
         let now = self.serve_clock()?;
-        let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((key, acct)) = map
-            .range_mut((*tab, [0u8; 32])..=(*tab, [0xFFu8; 32]))
-            .next()
-        else {
-            return Err((
-                "404 Not Found",
-                "no tick verifier is registered for this escrow".into(),
-            ));
-        };
-        acct.check_serving(now)?;
-        if let Some(bound) = acct.qauth_key.as_ref() {
-            if qauth_key != Some(bound) {
-                return Err((
-                    "401 Unauthorized",
-                    "the escrow's payer bound a query key: authorize the query with it".into(),
-                ));
-            }
-        }
-        if seq <= acct.last_seq {
-            return Err((
-                "409 Conflict",
-                format!("seq {seq} is not above the last answered seq {}", acct.last_seq),
-            ));
-        }
-        if seq > acct.last_seq.saturating_add(MAX_SEQ_ADVANCE) {
-            return Err((
-                "409 Conflict",
-                format!(
-                    "seq {seq} jumps more than {MAX_SEQ_ADVANCE} past the last answered seq {}",
-                    acct.last_seq
-                ),
-            ));
-        }
-        if acct.in_flight >= MAX_INFLIGHT_PER_TAB {
-            return Err((
-                "429 Too Many Requests",
-                format!("escrow already has {} queries executing", acct.in_flight),
-            ));
-        }
-        let billed = acct.billable(fee)?;
-        let charge = TabCharge {
+        let (key, prev_seq) = self
+            .with_payer(tab, |key, acct| -> Result<(PayerKey, u64), HttpRefusal> {
+                acct.check_serving(now)?;
+                if acct.qauth_required() && acct.qauth_key().is_none() {
+                    return Err((
+                        "401 Unauthorized",
+                        "the escrow has no durable payer-bound query key".into(),
+                    ));
+                }
+                if let Some(bound) = acct.qauth_key() {
+                    if qauth_key != Some(bound) {
+                        return Err((
+                            "401 Unauthorized",
+                            "the escrow's payer bound a query key: authorize the query with it".into(),
+                        ));
+                    }
+                }
+                let (last_seq, in_flight) = {
+                    let bill = acct.bill();
+                    (*bill.last_seq, *bill.in_flight)
+                };
+                if seq <= last_seq {
+                    return Err((
+                        "409 Conflict",
+                        format!("seq {seq} is not above the last answered seq {last_seq}"),
+                    ));
+                }
+                if seq > last_seq.saturating_add(MAX_SEQ_ADVANCE) {
+                    return Err((
+                        "409 Conflict",
+                        format!("seq {seq} jumps more than {MAX_SEQ_ADVANCE} past the last answered seq {last_seq}"),
+                    ));
+                }
+                if in_flight >= MAX_INFLIGHT_PER_TAB {
+                    return Err((
+                        "429 Too Many Requests",
+                        format!("escrow already has {in_flight} queries executing"),
+                    ));
+                }
+                let billed = acct.billable(fee)?;
+                let bill = acct.bill();
+                *bill.answered_fee = billed;
+                *bill.last_seq = seq;
+                *bill.in_flight += 1;
+                Ok((key, last_seq))
+            })
+            .unwrap_or_else(|| {
+                Err((
+                    "404 Not Found",
+                    "no tick verifier is registered for this escrow".into(),
+                ))
+            })?;
+        Ok(Some(TabCharge {
             state: self,
-            key: *key,
+            key,
             fee,
             seq,
-            prev_seq: acct.last_seq,
+            prev_seq,
             kept: false,
             persisted: false,
-        };
-        acct.answered_fee = billed;
-        acct.last_seq = seq;
-        acct.in_flight += 1;
-        Ok(Some(charge))
+        }))
     }
 
     fn check_unit_price(&self, unit_price: u64) -> Result<(), String> {
@@ -2565,6 +2843,7 @@ impl WorkerState {
         &self,
         tab: [u8; 32],
         seq: u64,
+        issued_slot: u64,
         defenses: Vec<StreamWorkerDefense>,
     ) -> Result<(), String> {
         // The receipt is not sent until its opening material is durable. A crash between the
@@ -2573,12 +2852,19 @@ impl WorkerState {
             journal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .append((tab, seq), &defenses)?;
+                .append_at(
+                    (tab, seq),
+                    issued_slot,
+                    self.chain_slot().unwrap_or(issued_slot),
+                    &defenses,
+                )?;
         }
-        self.packed_defense_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((tab, seq), defenses)
+        let mut cache = self.packed_defense_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.defense_journal.is_some() {
+            cache.insert((tab, seq), defenses)
+        } else {
+            cache.insert_retaining((tab, seq), defenses)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2590,6 +2876,7 @@ impl WorkerState {
         req_fee: u64,
         min_slot: u64,
         m_rows: u32,
+        qauth: Option<&WorkerQueryAuth>,
         query: &[u8],
         session_id: &str,
     ) -> Result<(SignedStreamReceipt, StreamResponse), (&'static str, String)> {
@@ -2617,7 +2904,29 @@ impl WorkerState {
             "400 Bad Request",
             "malformed stream query".to_string(),
         ))?;
-        let charge = self.charge_tab(&tab, seq, fee, None)?;
+        let query_root = stream_query
+            .dispute58_query_root()
+            .ok_or(("400 Bad Request", "non-canonical stream query residues".into()))?;
+        let ksk_root = ksk_upload_dispute58_root(&staged.uploads)
+            .ok_or(("400 Bad Request", "non-canonical staged KSK residues".into()))?;
+        if let Some(auth) = qauth {
+            if !auth.verify() {
+                return Err(("401 Unauthorized", "invalid Ed448 WorkerQueryAuth signature".into()));
+            }
+            if auth.channel != tab
+                || auth.seq != seq
+                || auth.query_root != query_root
+                || auth.ksk_root != ksk_root
+                || auth.min_slot != min_slot
+                || auth.fee != fee
+            {
+                return Err((
+                    "401 Unauthorized",
+                    "WorkerQueryAuth metadata mismatch against stream query".into(),
+                ));
+            }
+        }
+        let charge = self.charge_tab(&tab, seq, fee, qauth.map(|a| &a.client_pubkey.0))?;
         let prestaged = self
             .wait_prestaged(tab, &staged, matrix_idx)
             .map_err(PrestageWaitError::into_http)?;
@@ -2628,7 +2937,7 @@ impl WorkerState {
             .map_err(|e| ("400 Bad Request", e.to_string()))?;
         #[cfg(any(test, feature = "fault-injection"))]
         let resp = self.with_stream_fault(resp);
-        let (receipt, defense) = produce_signed_stream_receipt_from_scan(
+        let (unsigned, defense) = build_stream_receipt_and_defense(
             tab,
             self.model_id,
             matrix_idx as u32,
@@ -2638,12 +2947,15 @@ impl WorkerState {
             &stream_query,
             &staged.uploads,
             &resp,
-            &scan,
-            &self.worker_sk,
-            &self.receipt_pq,
+            scan.y(),
+            self.signer.public_keys().ed25519,
         )
         .map_err(|e| ("400 Bad Request", e))?;
-        self.cache_defenses(tab, seq, vec![defense])
+        let receipt = self
+            .signer
+            .sign_stream_receipt(unsigned)
+            .map_err(|e| ("500 Internal Server Error", format!("worker signer refused the stream receipt: {e}")))?;
+        self.cache_defenses(tab, seq, issued_slot, vec![defense])
             .map_err(|e| ("500 Internal Server Error", e))?;
         if let Some(mut charge) = charge {
             charge.persist().map_err(|e| ("500 Internal Server Error", e))?;
@@ -2967,8 +3279,28 @@ impl WorkerState {
                 req.fee, req.query.packed_rows
             ));
         }
-        // Payment, sequence and in-flight admission precede every expensive packed geometry or
-        // mask operation. `TabCharge` refunds all subsequent early returns.
+        let query_root = req
+            .query
+            .dispute58_query_root()
+            .ok_or_else(|| "non-canonical packed query residues".to_string())?;
+        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&staged.upload))
+            .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
+        if let Some(ref auth) = req.qauth {
+            if !auth.verify() {
+                return Err("invalid Ed448 WorkerQueryAuth signature".into());
+            }
+            if auth.channel != req.tab
+                || auth.seq != req.seq
+                || auth.query_root != query_root
+                || auth.ksk_root != ksk_root
+                || auth.min_slot != req.min_slot
+                || auth.fee != req.fee
+            {
+                return Err("WorkerQueryAuth metadata mismatch against packed query".into());
+            }
+        }
+        // Authentication precedes charging; payment, sequence and in-flight admission precede
+        // every expensive packed geometry or mask operation. `TabCharge` refunds later failures.
         let charge = self
             .charge_tab(
                 &req.tab,
@@ -2995,29 +3327,8 @@ impl WorkerState {
             .map_err(PrestageWaitError::into_message)?;
         self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
 
-        let query_root = req
-            .query
-            .dispute58_query_root()
-            .ok_or_else(|| "non-canonical packed query residues".to_string())?;
-        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&staged.upload))
-            .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
-
-        if let Some(ref auth) = req.qauth {
-            if !auth.verify() {
-                return Err("invalid Ed448 WorkerQueryAuth signature".into());
-            }
-            if auth.channel != req.tab
-                || auth.seq != req.seq
-                || auth.query_root != query_root
-                || auth.ksk_root != ksk_root
-                || auth.min_slot != req.min_slot
-                || auth.fee != req.fee
-            {
-                return Err("WorkerQueryAuth metadata mismatch against packed query".into());
-            }
-        }
-
-        let issued_slot = if self.ed448_signer.is_some() {
+        let ed448_identity = self.signer.public_keys().ed448;
+        let issued_slot = if ed448_identity.is_some() {
             Some(self.checked_receipt_slot(req.min_slot)?)
         } else {
             None
@@ -3042,12 +3353,11 @@ impl WorkerState {
         // slot: a failure after signing would refund the charge yet leave the slot spent, and a
         // retry of the same seq could then never be signed.
         let fee = req.fee;
-        let rc_unsigned = match self.ed448_signer.as_ref() {
-            Some(signer_mtx) => {
-                let signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let rc = signer.bind_receipt_keys(WorkerStreamReceipt {
+        let rc_unsigned = match ed448_identity {
+            Some(id) => {
+                let rc = self.signer.public_keys().bind_receipt_keys(WorkerStreamReceipt {
                     channel: req.tab,
-                    worker: signer.verifying_key(),
+                    worker: id.verifying_key,
                     model_id: self.model_id,
                     matrix_idx: matrix_idx as u32,
                     m_rows: req.query.packed_rows as u32,
@@ -3060,10 +3370,8 @@ impl WorkerState {
                     fee,
                     signature: Ed448Signature([0u8; ED448_SIGNATURE_LEN]),
                     pq: dreggference_wire::pq_receipt::PqAttestation::UNSIGNED,
-                });
-                if rc.mldsa44_pk_hash() != self.receipt_pq.pk_hash() {
-                    return Err("worker receipt and fraud-statement ML-DSA-44 keys diverged".into());
-                }
+                })
+                .map_err(|e| e.to_string())?;
                 Some(rc)
             }
             None => None,
@@ -3098,7 +3406,12 @@ impl WorkerState {
                 &staged.upload,
                 &resp,
                 &y_row_major,
-                &self.worker_sk,
+                &self.signer.public_keys().ed25519,
+                |court, bodies| {
+                    self.signer
+                        .sign_packed_row_opens(court, bodies)
+                        .map_err(|e| format!("worker signer refused DRGD58OP1 opens: {e}"))
+                },
             )?;
             // The batch receipt names `m_rows = packed_rows` and the `Y` root over every row; a
             // case opened on it is answered from this defense, not from the per-row ones.
@@ -3111,7 +3424,8 @@ impl WorkerState {
                     y_batch_tree,
                 )?);
             }
-            self.cache_defenses(req.tab, req.seq, defenses)?;
+            let defense_slot = issued_slot.unwrap_or_else(|| self.chain_slot().unwrap_or(req.min_slot));
+            self.cache_defenses(req.tab, req.seq, defense_slot, defenses)?;
             if req.court_id == [0u8; 32] {
                 (Vec::new(), Vec::new())
             } else {
@@ -3126,10 +3440,10 @@ impl WorkerState {
             c.persist()?;
         }
 
-        let ed448_bundle = match (self.ed448_signer.as_ref(), rc_unsigned) {
-            (Some(signer_mtx), Some(rc)) => {
-                let mut signer = signer_mtx.lock().unwrap_or_else(|e| e.into_inner());
-                let (signed_rc, commit_sig, commitment_pq) = signer
+        let ed448_bundle = match (ed448_identity, rc_unsigned) {
+            (Some(id), Some(rc)) => {
+                let (signed_rc, commit_sig, commitment_pq) = self
+                    .signer
                     .sign_receipt_and_commitment(rc)
                     .map_err(|e| format!("WorkerEd448Signer refused packed receipt: {e}"))?;
                 debug_assert_eq!(signed_rc.digest(), receipt_digest);
@@ -3140,8 +3454,8 @@ impl WorkerState {
                     receipt: signed_rc,
                     commitment_sig: commit_sig.0,
                     commitment_pq_sig: commitment_pq.signature,
-                    epoch: signer.epoch(),
-                    pq_root: signer.pq_root(),
+                    epoch: id.epoch,
+                    pq_root: id.pq_root,
                 })
             }
             _ => None,
@@ -3207,58 +3521,46 @@ impl WorkerState {
     /// One watcher pass over every registered channel. A channel is settled when its owner has
     /// started the close clock or when its unsettled payout reaches `threshold`.
     fn scan_registered_pay_channels<C: ChainClient>(&self, chain: &mut C, threshold: u64) -> usize {
-        let items = self.pay_channels.lock().unwrap_or_else(|e| e.into_inner()).watch_items();
-        let mut settled = 0usize;
-        for item in items {
-            let channel_address = Address::new_from_array(item.channel_address);
-            let data = match chain.get_account_data(&channel_address) {
-                Ok(Some(data)) => data,
-                Ok(None) => continue,
-                Err(e) => {
-                    eprintln!("[worker] PayChannel watcher read {channel_address}: {e}");
-                    continue;
-                }
-            };
-            let Some(chain_state) = dreggference_wire::pay_channel::PayChannel::unpack(&data) else {
-                continue;
-            };
-            let vault = item.vault;
-            let channel_id = item.channel_id;
-            let _ = self
-                .pay_channels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .note_chain_state(&vault, &channel_id, &chain_state);
-            let Some(voucher) = item.highest_voucher else { continue; };
-            if !channel_settlement_due(&chain_state, voucher.tick, threshold) {
-                continue;
-            }
-            match submit_channel_settlement(
-                chain,
-                &self.program_id,
-                &self.worker_kp,
-                &Address::new_from_array(vault),
-                &channel_id,
-                &voucher,
-            ) {
-                Ok(rep) => {
-                    if rep.claimed_ticks != 0 {
-                        if let Err(e) = self
-                            .pay_channels
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .mark_settled(&vault, &channel_id, rep.settled_tick)
-                        {
-                            eprintln!("[worker] PayChannel settlement persistence failed: {e}");
-                        }
-                        settled += 1;
-                    }
-                }
-                Err(e) => eprintln!("[worker] PayChannel settlement of {channel_address} failed: {e}"),
-            }
-        }
-        settled
+        settle_due_channels(&self.pay_channels, chain, &self.program_id, &*self.signer.solana_signer(), threshold)
     }
+}
+
+fn check_defense_cache_capacity(capacity: usize) -> Result<(), NodeError> {
+    if capacity < MIN_DEFENSE_CACHE_CAPACITY {
+        return Err(NodeError::Http(format!(
+            "defense_cache_capacity {capacity} is below the {MIN_DEFENSE_CACHE_CAPACITY}-entry dispute-retention floor"
+        )));
+    }
+    Ok(())
+}
+
+/// Hold `<base>.worker-lock` exclusively: two workers on one set of `.defenses` / `.tabs` /
+/// `.channels` journals would interleave their appends.
+fn lock_worker_journals(base: &std::path::Path) -> Result<std::fs::File, NodeError> {
+    let path = base.with_extension("worker-lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .map_err(|e| NodeError::Http(format!("open worker journal lock {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file` is an open descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(NodeError::Http(format!(
+                "worker journals at {} are locked by another worker: {}",
+                base.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(file)
 }
 
 pub struct WorkerHttpServer {
@@ -3270,48 +3572,62 @@ pub struct WorkerHttpServer {
 }
 
 impl WorkerHttpServer {
+    /// Start a worker holding its own keys ([`LocalWorkerSigner`]).
     pub fn start(bind_addr: &str, cfg: WorkerServerConfig) -> Result<Self, NodeError> {
-        if cfg.defense_cache_capacity < MIN_DEFENSE_CACHE_CAPACITY {
-            return Err(NodeError::Http(format!(
-                "defense_cache_capacity {} is below the {MIN_DEFENSE_CACHE_CAPACITY}-entry dispute-retention floor",
-                cfg.defense_cache_capacity
-            )));
-        }
-        let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
-        let receipt_pq = match cfg.ed448_signer.as_ref() {
-            Some(edcfg) => crate::receipt_pq::ReceiptPqKey::from_ed448(&edcfg.signing_key),
-            None => crate::receipt_pq::ReceiptPqKey::from_ed25519(&SigningKey::from_bytes(&seed)),
-        };
-        let defense_journal_path = cfg
-            .ed448_signer
-            .as_ref()
-            .map(|edcfg| edcfg.journal_path.with_extension("defenses"));
-        let tab_journal_path = cfg
-            .ed448_signer
-            .as_ref()
-            .map(|edcfg| edcfg.journal_path.with_extension("tabs"));
-        let channel_journal_path = cfg
-            .ed448_signer
-            .as_ref()
-            .map(|edcfg| edcfg.journal_path.with_extension("channels"));
-        // The signer's exclusive journal lock also protects its companion defense journal: open
-        // the companion only after that lock succeeds.
-        let ed448_signer = match cfg.ed448_signer {
-            Some(edcfg) => Some(Mutex::new(
-                WorkerEd448Signer::open_persistent(
-                    edcfg.signing_key,
-                    edcfg.epoch,
-                    edcfg.pq_root,
-                    &edcfg.journal_path,
-                    edcfg.max_entries,
-                )
-                .map_err(|e| NodeError::Io(std::io::Error::other(e)))?,
-            )),
-            None => None,
+        check_defense_cache_capacity(cfg.defense_cache_capacity)?;
+        let journal_base = cfg.ed448_signer.as_ref().map(|edcfg| edcfg.journal_path.clone());
+        // The Ed448 journal lock is taken first; the companion journals open only after it.
+        let signer = LocalWorkerSigner::open(cfg.worker_keypair, cfg.ed448_signer)
+            .map_err(|e| NodeError::Io(std::io::Error::other(e)))?;
+        Self::start_with_signer(
+            bind_addr,
+            WorkerServeConfig {
+                program_id: cfg.program_id,
+                model_id: cfg.model_id,
+                weights: cfg.weights,
+                extra_matrices: cfg.extra_matrices,
+                security: cfg.security,
+                stream_params_override: cfg.stream_params_override,
+                cluster_genesis: cfg.cluster_genesis,
+                crs_epoch: cfg.crs_epoch,
+                fee_per_prompt: cfg.fee_per_prompt,
+                rpc_url: cfg.rpc_url,
+                defense_cache_capacity: cfg.defense_cache_capacity,
+                journal_base,
+            },
+            Arc::new(signer),
+        )
+    }
+
+    /// Start a worker that signs through `signer` (for example a
+    /// [`crate::signer_daemon::RemoteUnixWorkerSigner`], in which case this process holds no
+    /// private key).
+    pub fn start_with_signer(
+        bind_addr: &str,
+        cfg: WorkerServeConfig,
+        signer: Arc<dyn WorkerSigner>,
+    ) -> Result<Self, NodeError> {
+        check_defense_cache_capacity(cfg.defense_cache_capacity)?;
+        let journal_lock = cfg.journal_base.as_deref().map(lock_worker_journals).transpose()?;
+        let defense_journal_path = cfg.journal_base.as_ref().map(|base| base.with_extension("defenses"));
+        let tab_journal_path = cfg.journal_base.as_ref().map(|base| base.with_extension("tabs"));
+        let channel_journal_path = cfg.journal_base.as_ref().map(|base| base.with_extension("channels"));
+        let rpc_client = cfg
+            .rpc_url
+            .as_deref()
+            .map(RpcChainClient::new)
+            .transpose()
+            .map_err(|e| NodeError::Http(e.to_string()))?;
+        let defense_observed_slot = match (&defense_journal_path, &rpc_client) {
+            (Some(_), Some(rpc)) => rpc
+                .get_slot()
+                .map_err(|e| NodeError::Http(format!("read chain slot for defense retention: {e}")))?,
+            _ => 0,
         };
         let (defense_journal, recovered_defenses) = match defense_journal_path {
             Some(path) => {
-                let (journal, records) = DefenseJournal::open(path).map_err(NodeError::Http)?;
+                let (journal, records) = DefenseJournal::open_at(path, defense_observed_slot)
+                    .map_err(NodeError::Http)?;
                 (Some(Mutex::new(journal)), records)
             }
             None => (None, Vec::new()),
@@ -3326,8 +3642,6 @@ impl WorkerHttpServer {
         for (key, defenses) in recovered_defenses {
             packed_defense_cache.insert(key, defenses).map_err(NodeError::Http)?;
         }
-        let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
-        let worker_sk = SigningKey::from_bytes(&seed);
         let stream_params = cfg
             .stream_params_override
             .unwrap_or_else(|| cfg.security.stream_profile().params());
@@ -3381,12 +3695,6 @@ impl WorkerHttpServer {
         let mroot = manifest_root(sha256, &manifest_entries)
             .ok_or_else(|| NodeError::Serialization("invalid ModelManifest entries".into()))?;
 
-        let rpc_client = cfg
-            .rpc_url
-            .as_deref()
-            .map(RpcChainClient::new)
-            .transpose()
-            .map_err(|e| NodeError::Http(e.to_string()))?;
         let pay_channels = match channel_journal_path {
             Some(path) => PayChannelRegistry::open(path).map_err(NodeError::Http)?,
             None => PayChannelRegistry::new(),
@@ -3394,9 +3702,9 @@ impl WorkerHttpServer {
         let state = Arc::new(WorkerState {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
-            worker_kp: cfg.worker_keypair,
-            receipt_pq,
-            worker_sk,
+            worker_address: signer.public_keys().address(),
+            signer,
+            _journal_lock: journal_lock,
             stream_params,
             stream_crs,
             cluster_genesis: cfg.cluster_genesis,
@@ -3420,13 +3728,13 @@ impl WorkerHttpServer {
             defense_journal,
             tab_journal: Mutex::new(None),
             pay_channels: Mutex::new(pay_channels),
+            raa_pir: Mutex::new(BTreeMap::new()),
             tab_verifiers: Mutex::new(BTreeMap::new()),
             anon_pools: Mutex::new(BTreeMap::new()),
             prestage_waiters: Mutex::new(BTreeSet::new()),
             prestaged_hits: AtomicU64::new(0),
             packed_queries_served: AtomicU64::new(0),
             total_tab_ticks_verified: AtomicU64::new(0),
-            ed448_signer,
             min_unit_price: AtomicU64::new(0),
             advertised_endpoint: Mutex::new(None),
             col_shard_assignment: Mutex::new(None),
@@ -3533,11 +3841,39 @@ impl WorkerHttpServer {
     }
 
     pub fn worker_ed25519_pubkey(&self) -> [u8; 32] {
-        self.state.worker_sk.verifying_key().to_bytes()
+        self.state.signer.public_keys().ed25519
+    }
+
+    /// Public halves of the keys this worker signs with.
+    pub fn worker_public_keys(&self) -> &crate::worker_signer::WorkerPublicKeys {
+        self.state.signer.public_keys()
+    }
+
+    /// The operator's Solana signer (a `signer-daemon` client when the worker holds no keys).
+    pub fn worker_solana_signer(&self) -> Arc<dyn Signer + Send + Sync> {
+        self.state.signer.solana_signer()
     }
 
     /// Eagerly pre-setup `PackedStreamServerLayer` and per-row `Dispute58` `H'_W` roots across
     /// all hosted matrices in parallel for `packed_rows`-way negacyclic ring-slot packing.
+    /// Build and serve matrix `matrix_idx`'s RAA PIR sketch database at `packed_rows` on
+    /// `/v1/pir/raa/*`, returning its RAA sketch root (what the model registrar attests).
+    pub fn enable_raa_pir(&self, matrix_idx: usize, packed_rows: usize) -> Result<[u8; 32], NodeError> {
+        let st = &self.state;
+        let iw = st
+            .matrix(matrix_idx)
+            .map_err(NodeError::Serialization)?
+            .int_weight
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| NodeError::Serialization(format!("matrix {matrix_idx} has no IntWeight")))?;
+        let svc = crate::sketch_pir::RaaPirService::build(&st.stream_params, &st.stream_crs, matrix_idx as u64, &iw, packed_rows)
+            .map_err(|e| NodeError::Serialization(e.to_string()))?;
+        let root = svc.raa_root;
+        st.raa_pir.lock().unwrap_or_else(|e| e.into_inner()).insert((matrix_idx, packed_rows), Arc::new(svc));
+        Ok(root)
+    }
+
     pub fn prepare_packed_layers(&self, packed_rows: usize) -> Result<(), NodeError> {
         let st = Arc::clone(&self.state);
         let n = st.matrices.len();
@@ -3545,12 +3881,12 @@ impl WorkerHttpServer {
             .into_par_iter()
             .map(|m_idx| {
                 let bc = st.resolve_packed_block_cols(m_idx, packed_rows, 0)?;
-                let _ = st.get_or_build_packed_server(m_idx, packed_rows, bc)?;
+                let (server, _) = st.get_or_build_packed_server(m_idx, packed_rows, bc)?;
                 st.matrices[m_idx]
                     .packed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .pin((packed_rows, bc));
+                    .pin((packed_rows, bc), server)?;
                 Ok(())
             })
             .collect();
@@ -3635,11 +3971,7 @@ impl WorkerHttpServer {
 
     /// Watch `cfg.court_id` for cases against this worker and answer them from its defenses.
     pub fn spawn_court_watcher(&self, cfg: CourtWatcherConfig) -> Result<CourtWatcher, NodeError> {
-        CourtWatcher::spawn(
-            cfg,
-            Arc::new(self.state.worker_kp.insecure_clone()),
-            self.case_defense_source(),
-        )
+        CourtWatcher::spawn(cfg, self.state.signer.solana_signer(), self.case_defense_source())
         .map_err(NodeError::Http)
     }
 
@@ -3695,6 +4027,13 @@ impl WorkerHttpServer {
         *self.state.packed_cheat.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// Shrink the RAM defense ring below its `4,096`-entry retention floor, so a test can push a
+    /// defense out to the journal with a few queries. Takes effect at the next insert.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn set_defense_cache_capacity(&self, capacity: usize) {
+        self.state.packed_defense_cache.lock().unwrap_or_else(|e| e.into_inner()).capacity = capacity.max(1);
+    }
+
     /// Retrieve cached per-row [`StreamWorkerDefense`] bundles retained for `(tab, seq)` so
     /// an interactive `Dispute58` court test can exercise worker defense & single-step conviction.
     pub fn packed_defenses(&self, tab: &[u8; 32], seq: u64) -> Option<Vec<StreamWorkerDefense>> {
@@ -3727,24 +4066,16 @@ impl WorkerHttpServer {
 
     /// Returns the Ed448 verifying key if this worker was started with a persistent Ed448 signer.
     pub fn ed448_verifying_key(&self) -> Option<Ed448VerifyingKey> {
-        self.state
-            .ed448_signer
-            .as_ref()
-            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).verifying_key())
+        self.state.signer.public_keys().ed448.map(|id| id.verifying_key)
     }
 
     /// Sign (or return the idempotently cached) `CorruptStreamColumn` commitment via the worker's
-    /// crash-persistent [`WorkerEd448Signer`].
+    /// crash-persistent Ed448 signer.
     pub fn sign_ed448_commitment(
         &self,
         receipt: &WorkerStreamReceipt,
     ) -> Result<Ed448Signature, WorkerSignerError> {
-        let signer = self
-            .state
-            .ed448_signer
-            .as_ref()
-            .ok_or(WorkerSignerError::SignerNotConfigured)?;
-        signer.lock().unwrap_or_else(|e| e.into_inner()).sign_commitment(receipt)
+        self.state.signer.sign_commitment(receipt)
     }
 
     /// Start the worker HTTP server and register a `DRGPOOL2` anonymous Merkle pool in one call.
@@ -3764,9 +4095,9 @@ impl WorkerHttpServer {
         let ledger = AnonPoolLedger::new(
             self.state.program_id,
             self.state.cluster_genesis,
-            self.state.worker_kp.pubkey(),
+            self.state.worker_address,
             self.state.model_id,
-            self.state.worker_kp.pubkey(),
+            self.state.worker_address,
             policy,
         )
         .map_err(|e| NodeError::Serialization(format!("invalid anon pool config: {e:?}")))?;
@@ -4028,6 +4359,7 @@ fn handle_worker_bin_frame(state: &Arc<WorkerState>, frame: DrgBinFrame) -> DrgB
                 req.fee,
                 req.min_slot,
                 req.m_rows,
+                req.qauth.as_ref(),
                 &req.query,
                 session_id,
             ) {
@@ -4137,7 +4469,7 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
     let m0 = &state.matrices[0];
     WorkerInfoResponse {
         status: "ok".into(),
-        worker_pubkey: state.worker_kp.pubkey().to_string(),
+        worker_pubkey: state.worker_address.to_string(),
         program_id: state.program_id.to_string(),
         model_id: state.model_id,
         dim_k: m0.weights.k_cols,
@@ -4150,9 +4482,10 @@ fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
         drgbin_enabled: true,
         prestaged_hits: state.prestaged_hits.load(Ordering::Relaxed),
         ed448_pubkey_hex: state
-            .ed448_signer
-            .as_ref()
-            .map(|s| hex_encode(s.lock().unwrap_or_else(|e| e.into_inner()).verifying_key().as_bytes())),
+            .signer
+            .public_keys()
+            .ed448
+            .map(|id| hex_encode(id.verifying_key.as_bytes())),
     }
 }
 
@@ -4200,7 +4533,7 @@ fn claim_tab_now(
     let rep = submit_tab_claim(
         &mut rpc,
         &state.program_id,
-        &state.worker_kp,
+        &*state.signer.solana_signer(),
         &address,
         &voucher,
     )
@@ -4248,11 +4581,36 @@ fn handle_tab_register(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u
         Ok(t) => t,
         Err(e) => return ("400 Bad Request", err_json(e)),
     };
+    let qauth = match (
+        req.qauth_ed448_pk_hex.as_deref(),
+        req.qauth_payer_sig_hex.as_deref(),
+    ) {
+        (Some(pk), Some(sig)) => match (
+            hex_decode_fixed::<ED448_PUBLIC_KEY_LEN>(pk),
+            hex_decode_fixed::<64>(sig),
+        ) {
+            (Ok(pk), Ok(sig)) => Some((pk, sig)),
+            (Err(e), _) | (_, Err(e)) => return ("400 Bad Request", err_json(e)),
+        },
+        (None, None) if state.fee_per_prompt == 0 => None,
+        (None, None) => {
+            return (
+                "401 Unauthorized",
+                err_json("paid escrow registration requires a payer-signed QAUTH key binding"),
+            )
+        }
+        _ => return ("400 Bad Request", err_json("incomplete QAUTH key binding")),
+    };
     if !state.tab_registered(&tab) {
         let Some(_rpc_permit) = ThreadSlot::try_acquire(&ACTIVE_CHAIN_RPC_CALLS, MAX_CHAIN_RPC_CALLS) else {
             return ("429 Too Many Requests", err_json("worker chain-RPC concurrency budget exhausted"));
         };
         if let Err((status, msg)) = state.register_tab_from_chain(&tab) {
+            return (status, err_json(msg));
+        }
+    }
+    if let Some((pk, sig)) = qauth.as_ref() {
+        if let Err((status, msg)) = state.bind_qauth_key(&tab, pk, sig) {
             return (status, err_json(msg));
         }
     }
@@ -4304,6 +4662,10 @@ fn handle_channel_register(state: &WorkerState, body: &[u8]) -> (&'static str, V
     };
     let vault = Address::new_from_array(vault_arr);
     let channel = dreggference_sdk::pay_channel::pay_channel_pda(&state.program_id, &vault, &channel_id).0;
+    // A channel is billed by its address; an escrow registered under the same id would shadow it.
+    if state.tab_registered(channel.as_array()) {
+        return ("409 Conflict", err_json("this id is already a registered escrow on this worker"));
+    }
     let vault_info = match rpc.get_account_info(&vault) {
         Ok(Some(info)) => info,
         Ok(None) => return ("404 Not Found", err_json(format!("UserVault {vault} missing on chain"))),
@@ -4314,7 +4676,7 @@ fn handle_channel_register(state: &WorkerState, body: &[u8]) -> (&'static str, V
         Ok(None) => return ("404 Not Found", err_json(format!("PayChannel {channel} missing on chain"))),
         Err(e) => return ("502 Bad Gateway", err_json(e)),
     };
-    let worker = state.worker_kp.pubkey();
+    let worker = state.worker_address;
     let floor = state.min_unit_price.load(Ordering::Relaxed);
     let reply = state
         .pay_channels
@@ -4438,6 +4800,30 @@ fn handle_worker_json_req(
                     "404 Not Found",
                     err_json("StreamReinsPIRe not enabled on this worker"),
                 ),
+            }
+        }
+        ("GET", "/v1/pir/raa/layer") | ("POST", "/v1/pir/raa/query") => {
+            let packed_rows: usize = query_str
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("packed_rows="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let svc = state
+                .raa_pir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(query_matrix_idx, packed_rows))
+                .cloned();
+            match (svc, method) {
+                (None, _) => ("404 Not Found", err_json("no RAA PIR database for this matrix and packing")),
+                (Some(svc), "GET") => ("200 OK", serde_json::to_vec(&svc.layer_wire()).unwrap()),
+                (Some(svc), _) => match serde_json::from_slice::<crate::sketch_pir::RaaPirQueryWire>(body)
+                    .map_err(|e| e.to_string())
+                    .and_then(|req| svc.answer_wire(&req).map_err(|e| e.to_string()))
+                {
+                    Ok(answer) => ("200 OK", serde_json::to_vec(&answer).unwrap()),
+                    Err(e) => ("400 Bad Request", err_json(e)),
+                },
             }
         }
         ("POST", "/v1/tab/register") => handle_tab_register(state, body),
@@ -4752,7 +5138,15 @@ fn check_escrow_account(
     if info.lamports == 0 {
         return Err(format!("account {address} holds no lamports"));
     }
-    let escrow = TabEscrow::unpack(&info.data)
+    check_escrow_address(program_id, address, &info.data)
+}
+
+/// Check that `data` is a `DRGTAB01` escrow whose canonical `[SEED_PQ_TAB, payer, nonce]`
+/// address under `program_id` (with its recorded bump) is `address`. This is the one address
+/// check of every escrow registration; [`check_escrow_account`] adds the owner and lamports a
+/// chain read can show.
+fn check_escrow_address(program_id: &Address, address: &Address, data: &[u8]) -> Result<TabEscrow, String> {
+    let escrow = TabEscrow::unpack(data)
         .ok_or_else(|| format!("account {address} is not a DRGTAB01 escrow"))?;
     let (pda, bump) = pq_tab_pda(
         program_id,
@@ -4970,7 +5364,8 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .open_ix(&prepared, &zk_stage);
-            match rpc.send_and_confirm(&[open_ix], &state.worker_kp, &[&state.worker_kp]) {
+            let worker_signer = state.signer.solana_signer();
+            match rpc.send_and_confirm(&[open_ix], &*worker_signer, &[&*worker_signer]) {
                 Ok(tx) => tx_signature = Some(tx.signature),
                 Err(e) => return ("500 Internal Server Error", err_json(e)),
             }
@@ -4984,21 +5379,9 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         &pool_id,
         &prepared.binding.nullifier,
         &open.payer_pq_root,
-        &state.worker_kp.pubkey(),
+        &state.worker_address,
         &open.worker_ed448_id,
     );
-    let verifier = match TabTickVerifier::new(
-        payword_id,
-        open.allowance_id,
-        chain_id,
-        open.pay_root,
-        open.max_ticks,
-        open.unit_price,
-        MAX_CLAIM_STEP_TICKS,
-    ) {
-        Ok(v) => v,
-        Err(e) => return ("400 Bad Request", err_json(format!("escrow terms: {e}"))),
-    };
     // A submitted open is served only once its escrow account is read back from the chain.
     if tx_signature.is_some() {
         let Some(rpc) = rpc.as_ref() else {
@@ -5008,7 +5391,7 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
             rpc,
             &state.program_id,
             &tab_address,
-            &state.worker_kp.pubkey(),
+            &state.worker_address,
             &payword_id,
             &chain_id,
             open,
@@ -5024,15 +5407,26 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     in_flight.committed = true;
     drop(guard);
 
-    // The worker serves the new escrow from now on, on no credit.
-    if let Err(e) = state.register_tab(
-        verifier,
+    // Register through the same canonical DRGTAB01 path as direct escrows so the pool escrow,
+    // its later ticks/bills, and its QAUTH binding all survive replay.
+    let refund_owner = Address::new_from_array(prepared.binding.refund_owner);
+    let (canonical_tab, tab_bump) = pq_tab_pda(&state.program_id, &refund_owner, &open.nonce);
+    if canonical_tab != tab_address {
+        return ("500 Internal Server Error", err_json("pool escrow address is not its canonical PDA"));
+    }
+    let escrow = TabEscrow::opened(
+        sha256,
+        &payword_id,
+        prepared.binding.refund_owner,
+        state.worker_address.to_bytes(),
+        open,
+        dreggference_wire::protocol::NATIVE_SOL_MINT,
+        tab_bump,
         0,
-        tab_address,
-        Some(prepared.binding.refund_owner),
-        POOL_TAB_CREDIT_QUERIES,
-        Some(last_claim_slot(open.expiry_slot, open.claim_grace_slots)),
-    ) {
+    );
+    let mut escrow_bytes = Box::new([0u8; TabEscrow::LEN]);
+    escrow.pack(&mut escrow_bytes[..]).expect("DRGTAB01 length");
+    if let Err(e) = state.register_tab_escrow_at(tab_address, &escrow_bytes[..], state.chain_slot()) {
         return ("503 Service Unavailable", err_json(e));
     }
 
@@ -5078,7 +5472,7 @@ fn tab_claim_compute_units(steps: u32) -> u32 {
 pub fn submit_tab_claim<C: ChainClient>(
     chain: &mut C,
     program_id: &Address,
-    fee_payer: &Keypair,
+    fee_payer: &dyn Signer,
     tab: &Address,
     voucher: &TabTickVoucher,
 ) -> Result<TabClaimResponse, NodeError> {
@@ -5095,7 +5489,7 @@ pub fn submit_tab_claim<C: ChainClient>(
     let model = chain.fetch_model(program_id, escrow.model_id)?;
     let treasury = Address::new_from_array(cfg.builder_treasury);
     let royalty = Address::new_from_array(model.creator_royalty_pubkey);
-    let (payees, token) = if escrow.is_native_sol() {
+    let (payees, token, worker_compounds) = if escrow.is_native_sol() {
         (
             TabPayees {
                 worker,
@@ -5103,6 +5497,7 @@ pub fn submit_tab_claim<C: ChainClient>(
                 royalty,
             },
             None,
+            false,
         )
     } else {
         let mint = Address::new_from_array(escrow.payment_mint);
@@ -5110,7 +5505,8 @@ pub fn submit_tab_claim<C: ChainClient>(
             .get_account_owner(&mint)?
             .ok_or_else(|| NodeError::Dispute(format!("mint {mint} missing")))?;
         let bond = chain.fetch_operator_bond(program_id, &worker)?;
-        let worker_dst = if escrow.payment_mint == cfg.dregg_mint && bond.can_compound() {
+        let worker_compounds = escrow.payment_mint == cfg.dregg_mint && bond.can_compound();
+        let worker_dst = if worker_compounds {
             Address::new_from_array(bond.vault)
         } else {
             derive_ata(&worker, &mint, &token_program)
@@ -5125,27 +5521,48 @@ pub fn submit_tab_claim<C: ChainClient>(
                 mint,
                 token_program,
             }),
+            worker_compounds,
         )
     };
 
     let mut signatures = Vec::new();
     let mut compute_units = 0u64;
     let mut settled = escrow.settled_tick;
+    // The first SPL / Token-2022 claim on a mint pays recipients that may never have held it: the
+    // program transfers only into existing token accounts, so create the missing ones (paid by
+    // `fee_payer`) in the first checkpoint's transaction (GLM-PE-U-7). A `$DREGG` claim pays no
+    // treasury fee and a model without royalty pays no creator, so neither gets an account then.
+    let mut create_atas = match token {
+        None => Vec::new(),
+        Some(t) => {
+            let mut wallets = Vec::with_capacity(3);
+            if !worker_compounds {
+                wallets.push(worker);
+            }
+            if escrow.payment_mint != cfg.dregg_mint {
+                wallets.push(treasury);
+            }
+            if model.royalty_bps != 0 {
+                wallets.push(royalty);
+            }
+            missing_ata_ixs(&*chain, &fee_payer.pubkey(), &t.mint, &t.token_program, &wallets)?
+        }
+    };
     for claim in pq_tab_claim_checkpoints(&escrow.chain_id, escrow.settled_tick, voucher) {
-        let ixs = [
-            ComputeBudgetInstruction::set_compute_unit_limit(tab_claim_compute_units(
-                claim.tick - settled,
-            )),
-            ix_claim_pq_tab_ticks(
-                program_id,
-                tab,
-                &worker,
-                escrow.model_id,
-                &payees,
-                token,
-                &claim,
-            ),
-        ];
+        let ata_cu = ATA_CREATE_COMPUTE_UNITS.saturating_mul(create_atas.len() as u32);
+        let mut ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(
+            tab_claim_compute_units(claim.tick - settled).saturating_add(ata_cu).min(1_400_000),
+        )];
+        ixs.append(&mut create_atas);
+        ixs.push(ix_claim_pq_tab_ticks(
+            program_id,
+            tab,
+            &worker,
+            escrow.model_id,
+            &payees,
+            token,
+            &claim,
+        ));
         let tx = chain.send_and_confirm(&ixs, fee_payer, &[fee_payer])?;
         settled = claim.tick;
         compute_units += tx.compute_units;
@@ -5490,6 +5907,49 @@ impl HttpWorkerClient {
         PayTabTickBinResp::decode(&resp.payload)
     }
 
+    /// Pay a registered `PayChannel` with one wire-encoded cold Merkle voucher (`DVCH0002`) over
+    /// `DRGBIN01` (`OP_PAY_CHANNEL_VOUCHER`). The voucher prepays the channel's next queries.
+    pub fn pay_channel_voucher_bin(&self, voucher_wire: &[u8]) -> Result<PayTabTickBinResp, NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_PAY_CHANNEL_VOUCHER,
+            flags: 0,
+            matrix_idx: 0,
+            payload: voucher_wire.to_vec(),
+        };
+        let (resp, _) = self.send_bin_frame(&frame)?;
+        PayTabTickBinResp::decode(&resp.payload)
+    }
+
+    /// Ask the worker (`POST /v1/channel/register`) to read the `UserVault` at `vault` and its
+    /// `PayChannel` `channel_id` from the chain and serve queries billed to the channel's address.
+    pub fn register_pay_channel(
+        &self,
+        vault: &[u8; 32],
+        channel_id: &[u8; 32],
+    ) -> Result<ChannelVoucherResponse, NodeError> {
+        self.agent
+            .post(&format!("{}/v1/channel/register", self.base_url))
+            .send_json(ChannelRegisterRequest {
+                vault_hex: hex_encode(vault),
+                channel_id_hex: hex_encode(channel_id),
+            })
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Every registered channel's settlement state and bill (`GET /v1/channel/backlog`).
+    pub fn pay_channel_backlog(&self) -> Result<Vec<crate::paychannel::ChannelBacklog>, NodeError> {
+        self.agent
+            .get(&format!("{}/v1/channel/backlog", self.base_url))
+            .call()
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
     pub fn info(&self) -> Result<WorkerInfoResponse, NodeError> {
         self.agent
             .get(&format!("{}/info", self.base_url))
@@ -5497,6 +5957,25 @@ impl HttpWorkerClient {
             .map_err(|e| NodeError::Http(e.to_string()))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// The worker's dual-signed `DRGWADV1` advert (`GET /v1/worker/advert`). Its signatures are
+    /// checked here; whether its operator is bonded, verified and serving the model is the
+    /// [`crate::worker_discovery::WorkerClusterDirectory`]'s chain check.
+    pub fn worker_advert(&self) -> Result<SignedWorkerAdvert, NodeError> {
+        let json: SignedWorkerAdvertJson = self
+            .agent
+            .get(&format!("{}/v1/worker/advert", self.base_url))
+            .call()
+            .map_err(|e| NodeError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))?;
+        let advert = SignedWorkerAdvert::try_from(json)
+            .map_err(|e| NodeError::Serialization(format!("worker advert: {e:?}")))?;
+        advert
+            .verify_signatures()
+            .map_err(|e| NodeError::Http(format!("worker advert signature: {e:?}")))?;
+        Ok(advert)
     }
 
     pub fn stream_params(&self) -> Result<StreamParamsWire, NodeError> {
@@ -5518,15 +5997,52 @@ impl HttpWorkerClient {
     /// Ask the worker (`POST /v1/tab/register`) to read the escrow at `tab` from the chain and
     /// verify its ticks from now on. Registering an escrow twice returns its current state.
     pub fn register_tab(&self, tab: &[u8; 32]) -> Result<TabTickResponse, NodeError> {
-        let req = TabRegisterRequest {
+        self.register_tab_request(TabRegisterRequest {
             tab_hex: hex_encode(tab),
-        };
+            qauth_ed448_pk_hex: None,
+            qauth_payer_sig_hex: None,
+        })
+    }
+
+    /// Register a paid escrow and its final payer-bound Ed448 query key in one durable flow.
+    pub fn register_tab_with_qauth(
+        &self,
+        tab: &[u8; 32],
+        ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: &[u8; 64],
+    ) -> Result<TabTickResponse, NodeError> {
+        self.register_tab_request(TabRegisterRequest {
+            tab_hex: hex_encode(tab),
+            qauth_ed448_pk_hex: Some(hex_encode(ed448_pk)),
+            qauth_payer_sig_hex: Some(hex_encode(payer_sig)),
+        })
+    }
+
+    fn register_tab_request(&self, req: TabRegisterRequest) -> Result<TabTickResponse, NodeError> {
         self.agent
             .post(&format!("{}/v1/tab/register", self.base_url))
             .send_json(req)
             .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    /// Bind a pool-funded (or already registered) escrow's final Ed448 query key.
+    pub fn bind_tab_qauth(
+        &self,
+        tab: &[u8; 32],
+        ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: &[u8; 64],
+    ) -> Result<(), NodeError> {
+        self.agent
+            .post(&format!("{}/v1/tab/qauth-key", self.base_url))
+            .send_json(TabQauthKeyRequest {
+                tab_hex: hex_encode(tab),
+                ed448_pk_hex: hex_encode(ed448_pk),
+                payer_sig_hex: hex_encode(payer_sig),
+            })
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?;
+        Ok(())
     }
 
     /// Pay one `DTIK0001` frame over JSON (`POST /v1/tab/tick`).
@@ -5595,6 +6111,8 @@ impl HttpWorkerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dregg_id::ed448::Ed448SigningKey;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn session_table_keeps_an_escrow_session_through_floods_and_name_collisions() {
@@ -5685,7 +6203,7 @@ mod tests {
         let mut pinned = PackedGeometryCache::new();
         for key in (0..MAX_PACKED_GEOMETRIES).map(|i| (i + 1, 1)) {
             pinned.insert(key, key.0).unwrap();
-            pinned.pin(key);
+            pinned.pin(key, key.0).unwrap();
         }
         assert!(!pinned.can_build((99, 1)));
         assert!(pinned.insert((99, 1), 99).is_err());
@@ -5740,7 +6258,7 @@ mod tests {
         let (lp, mask) = wire
             .to_layer_and_mask_from_weight_at_epoch(true, &STREAM_CRS, &genesis, 7, 0, &iw)
             .unwrap();
-        assert_eq!((lp, mask), (srv.layer.public, srv.mask_public));
+        assert!((lp, mask) == (srv.layer.public, srv.mask_public));
 
         for (foreign_genesis, foreign_epoch) in [(genesis, 6), (genesis, 8), ([0xB8; 32], 7)] {
             assert!(wire
@@ -6418,16 +6936,38 @@ mod tests {
             .collect();
         let (q_bytes, stream_query, pending) = s_client.encrypt(&lp, &x).unwrap();
         let min_slot = open_slot + 3;
+        use ed25519_dalek::Signer as _;
+        let query_key = Ed448SigningKey::from_seed([0x64; 57]);
+        let query_sig = refund_key
+            .sign(&qauth_key_bind_message(
+                &keys.payword_id(),
+                &query_key.verifying_key().0,
+            ))
+            .to_bytes();
+        client
+            .bind_tab_qauth(&keys.payword_id(), &query_key.verifying_key().0, &query_sig)
+            .unwrap();
+        let seq = keys.next_seq();
+        let qauth = WorkerQueryAuth::sign(
+            keys.payword_id(),
+            seq,
+            stream_query.dispute58_query_root().unwrap(),
+            ksk_root,
+            min_slot,
+            1_000,
+            &query_key,
+        );
         let (receipt, stream_resp, _) = client
             .query_compact_bin(
                 0,
                 &QueryBinReq {
                     tab: keys.payword_id(),
-                    seq: keys.next_seq(),
+                    seq,
                     fee: 1_000,
                     min_slot,
                     m_rows: 1,
                     session_id: Some(session_id),
+                    qauth: Some(qauth),
                     query: q_bytes,
                 },
             )
@@ -7124,6 +7664,17 @@ mod tests {
     }
 
     #[test]
+    fn unjournaled_cache_refuses_new_work_instead_of_losing_a_defense() {
+        let mut cache = DefenseCache::new(1);
+        cache.insert_retaining(([7; 32], 1), Vec::new()).unwrap();
+        assert!(cache.insert_retaining(([7; 32], 2), Vec::new()).is_err());
+        assert!(cache.get(&([7; 32], 1)).is_some());
+        assert!(cache.get(&([7; 32], 2)).is_none());
+        cache.insert_retaining(([7; 32], 1), Vec::new()).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
     fn defense_cache_evicts_by_resident_bytes_not_only_entry_count() {
         let defense = |v| StreamWorkerDefense {
             m_rows: 1,
@@ -7213,21 +7764,37 @@ mod tests {
         let (srv, worker_kp) = economics_test_server(7);
         let worker = worker_kp.pubkey();
         srv.set_min_unit_price(2);
-        let dust_tab = Address::new_unique();
-        let err = srv
-            .register_tab_escrow(dust_tab, &open_escrow_bytes(&worker, &dust_tab, 7, 1))
-            .unwrap_err()
-            .to_string();
+        let program = srv.state.program_id;
+        let (dust_tab, dust) = canonical_escrow(&program, &worker, [0x44; 32], 7, 1);
+        let err = srv.register_tab_escrow(dust_tab, &dust).unwrap_err().to_string();
         assert!(err.contains("below this worker's floor"), "{err}");
         assert!(srv.tab_backlog().is_empty(), "a refused escrow is not registered");
 
-        let priced_tab = Address::new_unique();
-        srv.register_tab_escrow(priced_tab, &open_escrow_bytes(&worker, &priced_tab, 7, 2))
-            .unwrap();
+        let (priced_tab, priced) = canonical_escrow(&program, &worker, [0x44; 32], 7, 2);
+        srv.register_tab_escrow(priced_tab, &priced).unwrap();
         let backlog = srv.tab_backlog();
         assert_eq!(backlog.len(), 1);
         assert_eq!((backlog[0].unit_price, backlog[0].unclaimed_payout), (2, 0));
         assert_eq!(backlog[0].last_claim_slot, Some(1_000_000 + 150 + TAB_EXPIRY_FINALIZE_SLOTS));
+    }
+
+    /// [`open_escrow_bytes`] of `payer` under a fresh nonce, at that payer and nonce's canonical
+    /// escrow address under `program` (returned with them), as `OPEN_PQ_TAB` would leave it.
+    fn canonical_escrow(
+        program: &Address,
+        worker: &Address,
+        payer: [u8; 32],
+        model_id: u64,
+        unit_price: u64,
+    ) -> (Address, Vec<u8>) {
+        let nonce = Address::new_unique().to_bytes();
+        let (tab, bump) = pq_tab_pda(program, &Address::new_from_array(payer), &nonce);
+        let data = repack_escrow(&open_escrow_bytes(worker, &tab, model_id, unit_price), |e| {
+            e.payer = payer;
+            e.nonce = nonce;
+            e.bump = bump;
+        });
+        (tab, data)
     }
 
     fn repack_escrow(data: &[u8], edit: impl FnOnce(&mut TabEscrow)) -> Vec<u8> {
@@ -7281,8 +7848,7 @@ mod tests {
         let worker = worker_kp.pubkey();
         let last = 1_000_000 + 150 + TAB_EXPIRY_FINALIZE_SLOTS;
         let cutoff = last - TAB_SERVE_MARGIN_SLOTS;
-        let tab = Address::new_unique();
-        let data = open_escrow_bytes(&worker, &tab, 7, 5_000);
+        let (tab, data) = canonical_escrow(&srv.state.program_id, &worker, [0x44; 32], 7, 5_000);
         let late = srv.state.register_tab_escrow_at(tab, &data, Some(cutoff)).unwrap_err();
         assert!(late.contains("serving cutoff"), "{late}");
         let expiring = repack_escrow(&data, |e| {
@@ -7310,18 +7876,17 @@ mod tests {
         use ed25519_dalek::Signer as _;
         let (srv, worker_kp) = economics_test_server(7);
         let payer = SigningKey::from_bytes(&[0x61; 32]);
-        let tab = Address::new_unique();
-        let data = repack_escrow(&open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000), |e| {
-            e.payer = payer.verifying_key().to_bytes();
-        });
+        let (tab, data) = canonical_escrow(
+            &srv.state.program_id,
+            &worker_kp.pubkey(),
+            payer.verifying_key().to_bytes(),
+            7,
+            5_000,
+        );
         srv.register_tab_escrow(tab, &data).unwrap();
         let t = tab.to_bytes();
         let fee = 1_000;
         let status = |r: Result<Option<TabCharge<'_>>, (&'static str, String)>| r.err().unwrap().0;
-
-        assert_eq!(status(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE + 1, fee, None)), "409 Conflict");
-        assert_eq!(status(srv.state.charge_tab(&t, u64::MAX - 1, fee, None)), "409 Conflict");
-        drop(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE, fee, None).unwrap());
 
         let key = Ed448SigningKey::from_seed([0x92; 57]).verifying_key().0;
         let other = Ed448SigningKey::from_seed([0x93; 57]).verifying_key().0;
@@ -7330,9 +7895,17 @@ mod tests {
         };
         let forged = bind_sig(&key, &SigningKey::from_bytes(&[0x62; 32]));
         assert_eq!(srv.state.bind_qauth_key(&t, &key, &forged).unwrap_err().0, "401 Unauthorized");
-        srv.state.charge_tab(&t, 1, fee, None).unwrap().unwrap();
+        assert_eq!(status(srv.state.charge_tab(&t, 1, fee, None)), "401 Unauthorized");
         srv.state.bind_qauth_key(&t, &key, &bind_sig(&key, &payer)).unwrap();
         srv.state.bind_qauth_key(&t, &key, &bind_sig(&key, &payer)).unwrap();
+
+        assert_eq!(
+            status(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE + 1, fee, Some(&key))),
+            "409 Conflict"
+        );
+        assert_eq!(status(srv.state.charge_tab(&t, u64::MAX - 1, fee, Some(&key))), "409 Conflict");
+        drop(srv.state.charge_tab(&t, MAX_SEQ_ADVANCE, fee, Some(&key)).unwrap());
+        srv.state.charge_tab(&t, 1, fee, Some(&key)).unwrap().unwrap().keep();
         assert_eq!(
             srv.state.bind_qauth_key(&t, &other, &bind_sig(&other, &payer)).unwrap_err().0,
             "409 Conflict"
@@ -7345,53 +7918,72 @@ mod tests {
     /// Fable #4 (persistence): a crash loses neither an escrow's registration nor its bill. The
     /// restarted worker serves the escrow without a chain read, refuses the answered `seq` again,
     /// and keeps the fee already billed; a refunded charge leaves no trace in the bill.
+    /// Program of [`journaled_test_server`].
+    const JOURNALED_PROGRAM: [u8; 32] = [0x0D; 32];
+
+    /// A worker for model `7` at `1_000` per prompt, no RPC, whose persistent journals (`.tabs`,
+    /// `.channels`, `.defenses`) live in `dir`: starting it again on `dir` is a restart.
+    fn journaled_test_server(dir: &std::path::Path, worker_kp: &Keypair) -> WorkerHttpServer {
+        (0..200)
+            .find_map(|_| {
+                WorkerHttpServer::start(
+                    "127.0.0.1:0",
+                    WorkerServerConfig {
+                        program_id: Address::new_from_array(JOURNALED_PROGRAM),
+                        model_id: 7,
+                        worker_keypair: worker_kp.insecure_clone(),
+                        weights: tiny_worker_weights(),
+                        extra_matrices: Vec::new(),
+                        security: SecurityTier::Everyday80,
+                        stream_params_override: Some(StreamParams::insecure_test(16)),
+                        cluster_genesis: [0u8; 32],
+                        crs_epoch: 0,
+                        fee_per_prompt: 1_000,
+                        rpc_url: None,
+                        defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
+                        ed448_signer: Some(WorkerEd448PersistentConfig {
+                            signing_key: Ed448SigningKey::from_seed([0x5A; 57]),
+                            epoch: 1,
+                            pq_root: [0xAB; 32],
+                            journal_path: dir.join("worker.log"),
+                            max_entries: 64,
+                        }),
+                    },
+                )
+                .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                .ok()
+            })
+            .expect("worker starts on its journals")
+    }
+
     #[test]
     fn restarted_worker_restores_escrow_bill_from_its_tab_journal() {
         let dir = tempfile::tempdir().unwrap();
         let worker_kp = Keypair::new();
-        let start = || {
-            (0..200)
-                .find_map(|_| {
-                    WorkerHttpServer::start(
-                        "127.0.0.1:0",
-                        WorkerServerConfig {
-                            program_id: Address::new_from_array([0x0D; 32]),
-                            model_id: 7,
-                            worker_keypair: worker_kp.insecure_clone(),
-                            weights: tiny_worker_weights(),
-                            extra_matrices: Vec::new(),
-                            security: SecurityTier::Everyday80,
-                            stream_params_override: Some(StreamParams::insecure_test(16)),
-                            cluster_genesis: [0u8; 32],
-                            crs_epoch: 0,
-                            fee_per_prompt: 1_000,
-                            rpc_url: None,
-                            defense_cache_capacity: DEFAULT_DEFENSE_CACHE_CAPACITY,
-                            ed448_signer: Some(WorkerEd448PersistentConfig {
-                                signing_key: Ed448SigningKey::from_seed([0x5A; 57]),
-                                epoch: 1,
-                                pq_root: [0xAB; 32],
-                                journal_path: dir.path().join("worker.log"),
-                                max_entries: 64,
-                            }),
-                        },
-                    )
-                    .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
-                    .ok()
-                })
-                .expect("worker starts on its journals")
-        };
-        let tab = Address::new_unique();
+        let start = || journaled_test_server(dir.path(), &worker_kp);
+        // The escrow's payer is the Ed25519 key that signs its query-key binding.
+        let payer_key = SigningKey::from_bytes(&[0x44; 32]);
+        let (tab, data) = canonical_escrow(
+            &Address::new_from_array(JOURNALED_PROGRAM),
+            &worker_kp.pubkey(),
+            payer_key.verifying_key().to_bytes(),
+            7,
+            5_000,
+        );
         let t = tab.to_bytes();
         let fee = 1_000;
+        use ed25519_dalek::Signer as _;
+        let query_key = Ed448SigningKey::from_seed([0x77; 57]);
+        let query_pk = query_key.verifying_key().0;
+        let payer_sig = payer_key.sign(&qauth_key_bind_message(&t, &query_pk)).to_bytes();
         {
             let srv = start();
-            srv.register_tab_escrow(tab, &open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000))
-                .unwrap();
-            let mut refunded = srv.state.charge_tab(&t, 9, fee, None).unwrap().unwrap();
+            srv.register_tab_escrow(tab, &data).unwrap();
+            srv.state.bind_qauth_key(&t, &query_pk, &payer_sig).unwrap();
+            let mut refunded = srv.state.charge_tab(&t, 9, fee, Some(&query_pk)).unwrap().unwrap();
             refunded.persist().unwrap();
             drop(refunded);
-            let mut kept = srv.state.charge_tab(&t, 5, fee, None).unwrap().unwrap();
+            let mut kept = srv.state.charge_tab(&t, 5, fee, Some(&query_pk)).unwrap().unwrap();
             kept.persist().unwrap();
             kept.keep();
         }
@@ -7399,17 +7991,19 @@ mod tests {
         let map = srv.state.tab_verifiers.lock().unwrap();
         let (_, acct) = map.iter().next().expect("escrow re-registered from the journal");
         assert_eq!((acct.address, acct.last_seq, acct.answered_fee), (tab, 5, fee));
+        assert_eq!(acct.qauth_key, Some(query_pk), "the payer-bound query key must survive replay");
         drop(map);
-        let replay = srv.state.charge_tab(&t, 5, fee, None).err().unwrap();
+        let missing = srv.state.charge_tab(&t, 6, fee, None).err().unwrap();
+        assert_eq!(missing.0, "401 Unauthorized");
+        let replay = srv.state.charge_tab(&t, 5, fee, Some(&query_pk)).err().unwrap();
         assert_eq!(replay.0, "409 Conflict");
     }
 
     #[test]
     fn tab_claim_endpoint_is_operator_only() {
         let (srv, worker_kp) = economics_test_server(7);
-        let tab = Address::new_unique();
-        srv.register_tab_escrow(tab, &open_escrow_bytes(&worker_kp.pubkey(), &tab, 7, 5_000))
-            .unwrap();
+        let (tab, data) = canonical_escrow(&srv.state.program_id, &worker_kp.pubkey(), [0x44; 32], 7, 5_000);
+        srv.register_tab_escrow(tab, &data).unwrap();
         let client = HttpWorkerClient::new(srv.base_url());
         let claim = |token: Option<&str>| {
             client
@@ -7456,5 +8050,224 @@ mod tests {
         // Within the margin of the last claim slot, any backlog is claimed before a refund.
         assert_eq!(sweep_due(&backlog(1, Some(11_500)), Some(10_000), &policy), SweepDecision::Claim);
         assert_eq!(sweep_due(&backlog(1, Some(11_501)), Some(10_000), &policy), SweepDecision::Defer);
+    }
+
+    /// Review 2026-12-08 section 3, "Forged escrow", at the public embedder entry point:
+    /// [`WorkerHttpServer::register_tab_escrow`] takes raw bytes with no chain read, so the
+    /// canonical-address check must run inside it. Escrow-shaped bytes naming an arbitrary
+    /// `payword_id`, a genuine escrow's bytes copied to another address, and an escrow canonical
+    /// under another program are each refused; the genuine escrow at its own address registers.
+    #[test]
+    fn public_register_tab_escrow_refuses_a_non_canonical_escrow_address() {
+        let (srv, worker_kp) = economics_test_server(7);
+        let worker = worker_kp.pubkey();
+        let program = srv.state.program_id;
+        let refused = |tab: Address, data: &[u8]| {
+            let err = srv.register_tab_escrow(tab, data).unwrap_err().to_string();
+            assert!(err.contains("canonical escrow address"), "{err}");
+            assert!(!srv.state.tab_registered(tab.as_array()));
+        };
+
+        let squatted = Address::new_unique();
+        refused(squatted, &open_escrow_bytes(&worker, &squatted, 7, 5_000));
+        let (tab, data) = canonical_escrow(&program, &worker, [0x44; 32], 7, 5_000);
+        refused(Address::new_unique(), &data);
+        let (foreign_tab, foreign) = canonical_escrow(&Address::new_unique(), &worker, [0x44; 32], 7, 5_000);
+        refused(foreign_tab, &foreign);
+        assert!(srv.tab_backlog().is_empty(), "no forgery reached the table");
+
+        srv.register_tab_escrow(tab, &data).unwrap();
+        assert!(srv.state.tab_registered(tab.as_array()));
+    }
+
+    /// Review 2026-12-08 section 3, "Forged escrow", at journal replay: a `Register` record is
+    /// replayed through the same registration check as a chain read. A forged record in the tab
+    /// journal (escrow-shaped bytes at an address that is not their payer's escrow) is skipped on
+    /// restart; the genuine record next to it is restored.
+    #[test]
+    fn tab_journal_replay_refuses_a_forged_escrow_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker_kp = Keypair::new();
+        let worker = worker_kp.pubkey();
+        let program = Address::new_from_array(JOURNALED_PROGRAM);
+        let forged = Address::new_unique();
+        let forged_bytes = open_escrow_bytes(&worker, &forged, 7, 5_000);
+        let (genuine, genuine_bytes) = canonical_escrow(&program, &worker, [0x44; 32], 7, 5_000);
+        {
+            let (mut journal, records) = TabJournal::open(dir.path().join("worker.tabs")).unwrap();
+            assert!(records.is_empty());
+            for (address, bytes) in [(forged, &forged_bytes), (genuine, &genuine_bytes)] {
+                journal
+                    .append(&TabRecord::Register {
+                        address: address.to_bytes(),
+                        escrow: Box::new(bytes[..].try_into().unwrap()),
+                    })
+                    .unwrap();
+            }
+        }
+        let srv = journaled_test_server(dir.path(), &worker_kp);
+        assert!(!srv.state.tab_registered(forged.as_array()), "the forged record was replayed");
+        assert!(srv.state.tab_registered(genuine.as_array()));
+        assert_eq!(srv.tab_backlog().len(), 1);
+    }
+
+    /// A registered `UserVault`/`PayChannel` with an open lamport vault owned by `owner`, paying
+    /// `worker` `unit_price` per tick over a 4-tick Merkle segment. Returns the channel's
+    /// address, the payer that issues its `DVCH0002` vouchers, and the channel as opened.
+    fn register_test_channel(
+        srv: &WorkerHttpServer,
+        worker: &Address,
+        owner: &SigningKey,
+        unit_price: u64,
+    ) -> (Address, dreggference_wire::tab_voucher::merkle::MerklePaywordPayer, dreggference_wire::pay_channel::PayChannel) {
+        use dreggference_sdk::pay_channel::{pay_channel_pda, user_vault_pda};
+        use dreggference_wire::pay_channel::{channel_payer, PayChannel, UserVault};
+        let program = srv.state.program_id;
+        let owner_address = Address::new_from_array(owner.verifying_key().to_bytes());
+        let (nonce, channel_id) = ([0x36; 32], [0x37; 32]);
+        let (vault, vault_bump) = user_vault_pda(&program, &owner_address, &nonce);
+        let vault_state = UserVault::opened(
+            owner_address.to_bytes(), nonce, [0u8; 32], 0, program.to_bytes(), 1_000_000, [vault_bump, 0],
+        )
+        .unwrap();
+        let mut vault_data = vec![0u8; UserVault::LEN];
+        vault_state.pack(&mut vault_data).unwrap();
+        let (channel, channel_bump) = pay_channel_pda(&program, &vault, &channel_id);
+        let cap_ticks = 4;
+        let (payer, seg_root) =
+            channel_payer(program.as_array(), vault.as_array(), &channel_id, 0, 2, cap_ticks, [0x38; 32]).unwrap();
+        let channel_state = PayChannel {
+            channel_id,
+            payee: worker.to_bytes(),
+            seg_root,
+            release_commit: [1; 32],
+            split_recipient: [0; 32],
+            unit_price,
+            close_requested_at: 0,
+            cap_ticks,
+            settled_tick: 0,
+            split_bps: 0,
+            log2_len: 0,
+            log2_chains: 2,
+            close_requested: false,
+            layer: channel_bump,
+        };
+        let mut channel_data = vec![0u8; PayChannel::LEN];
+        channel_state.pack(&mut channel_data).unwrap();
+        let info = |data: Vec<u8>| AccountInfoSummary { owner: program, lamports: 1_000_000, executable: false, data };
+        srv.state
+            .pay_channels
+            .lock()
+            .unwrap()
+            .register(&program, worker, &vault, &info(vault_data), &channel, &info(channel_data), 0)
+            .unwrap();
+        (channel, payer, channel_state)
+    }
+
+    /// The next `DVCH0002` voucher of `payer`, as the client sends it.
+    fn next_channel_voucher(payer: &mut dreggference_wire::tab_voucher::merkle::MerklePaywordPayer) -> Vec<u8> {
+        use dreggference_wire::tab_voucher::merkle::{MerkleTabVoucher, MERKLE_VOUCHER_MAX_WIRE_BYTES};
+        let tick = payer.next_tick().unwrap();
+        let voucher = MerkleTabVoucher::new(
+            tick.frame.tab_id,
+            payer.segment().seg_id,
+            tick.frame.tick,
+            tick.frame.preimage,
+            tick.path(),
+        )
+        .unwrap();
+        let mut wire = [0u8; MERKLE_VOUCHER_MAX_WIRE_BYTES];
+        let len = voucher.write_wire_bytes(&mut wire);
+        wire[..len].to_vec()
+    }
+
+    /// A `PayChannel` pays for inference through the one billing path of escrows: a query (and a
+    /// staged session) billed to the channel's address is served only under the vault owner's
+    /// bound query key and only while the `DVCH0002` vouchers it prepaid cover every answered fee
+    /// plus this one. The bill (`answered_fee`, `last_seq`) and the key survive a restart from the
+    /// `.channels` journal; a refunded charge leaves no trace; a close request stops serving.
+    #[test]
+    fn pay_channel_bills_queries_against_its_vouchers_and_restores_the_bill_on_restart() {
+        use ed25519_dalek::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let worker_kp = Keypair::new();
+        let owner = SigningKey::from_bytes(&[0x35; 32]);
+        let fee = 1_000;
+        let status = |r: Result<Option<TabCharge<'_>>, (&'static str, String)>| r.err().unwrap();
+        let key = Ed448SigningKey::from_seed([0x94; 57]).verifying_key().0;
+        let (channel, opened);
+        {
+            let srv = journaled_test_server(dir.path(), &worker_kp);
+            let (address, mut payer, state) = register_test_channel(&srv, &worker_kp.pubkey(), &owner, fee);
+            opened = state;
+            channel = address.to_bytes();
+            let charge = |seq| srv.state.charge_tab(&channel, seq, fee, Some(&key));
+
+            // No query key bound: nobody may spend the channel. Only the vault owner can bind one.
+            assert_eq!(status(srv.state.charge_tab(&channel, 1, fee, None)).0, "401 Unauthorized");
+            let forged = SigningKey::from_bytes(&[0x39; 32]).sign(&qauth_key_bind_message(&channel, &key));
+            assert_eq!(srv.state.bind_qauth_key(&channel, &key, &forged.to_bytes()).unwrap_err().0, "401 Unauthorized");
+            let bind = owner.sign(&qauth_key_bind_message(&channel, &key)).to_bytes();
+            srv.state.bind_qauth_key(&channel, &key, &bind).unwrap();
+
+            // Nothing prepaid: the query is refused before it is charged, and so is staging.
+            let (err_status, err) = status(charge(1));
+            assert_eq!(err_status, "402 Payment Required", "{err}");
+            assert!(err.contains("DVCH0002"), "{err}");
+            let ksk_root = [0x3A; 32];
+            let session_bind = SessionBind {
+                tab: channel,
+                min_slot: 0,
+                proof: SessionProof::Payer(owner.sign(&session_bind_message(&channel, "s", &ksk_root, 0)).to_bytes()),
+            };
+            assert!(srv.state.admit_session("s", &ksk_root, &session_bind).is_err());
+
+            // Two ticks prepay two queries at one tick each.
+            for _ in 0..2 {
+                srv.state.verify_channel_voucher_wire(&next_channel_voucher(&mut payer)).unwrap();
+            }
+            srv.state.admit_session("s", &ksk_root, &session_bind).unwrap();
+            for seq in [1, 2] {
+                let mut kept = charge(seq).unwrap().unwrap();
+                kept.persist().unwrap();
+                kept.keep();
+            }
+            assert_eq!(status(charge(3)).0, "402 Payment Required");
+
+            // A third tick pays seq 3; the query fails, and its charge is refunded and journaled.
+            srv.state.verify_channel_voucher_wire(&next_channel_voucher(&mut payer)).unwrap();
+            let mut refunded = charge(3).unwrap().unwrap();
+            refunded.persist().unwrap();
+            drop(refunded);
+            let backlog = srv.state.pay_channels.lock().unwrap().backlog();
+            assert_eq!((backlog[0].answered_fee, backlog[0].highest_tick), (2 * fee, 3));
+        }
+
+        let srv = journaled_test_server(dir.path(), &worker_kp);
+        let backlog = srv.state.pay_channels.lock().unwrap().backlog();
+        assert_eq!((backlog[0].answered_fee, backlog[0].highest_tick), (2 * fee, 3));
+        assert_eq!(status(srv.state.charge_tab(&channel, 2, fee, Some(&key))).0, "409 Conflict");
+        assert_eq!(status(srv.state.charge_tab(&channel, 3, fee, None)).0, "401 Unauthorized");
+        let mut kept = srv.state.charge_tab(&channel, 3, fee, Some(&key)).unwrap().unwrap();
+        kept.persist().unwrap();
+        kept.keep();
+        assert_eq!(status(srv.state.charge_tab(&channel, 4, fee, Some(&key))).0, "402 Payment Required");
+
+        // The owner started the close clock: the watcher settles the channel, nobody spends it.
+        let (vault, channel_id) = {
+            let reg = srv.state.pay_channels.lock().unwrap();
+            let item = reg.watch_items()[0];
+            (item.vault, item.channel_id)
+        };
+        let mut closing = opened;
+        closing.close_requested = true;
+        closing.close_requested_at = 1;
+        srv.state
+            .pay_channels
+            .lock()
+            .unwrap()
+            .note_chain_state(&vault, &channel_id, &closing)
+            .unwrap();
+        assert_eq!(status(srv.state.charge_tab(&channel, 4, fee, Some(&key))).0, "410 Gone");
     }
 }

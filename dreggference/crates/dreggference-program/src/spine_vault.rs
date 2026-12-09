@@ -22,7 +22,7 @@ use dreggference_wire::spine_vault::{
     tip_status, verify_header_fold, verify_nft_gap_step, verify_outbox_append_step, FaultKind,
     InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim, SpineChallenge, SpineError,
     SpinePayoutRecord, SpineTipAssertion, SpineTipFields, ZkSpineVault, SEED_SPINE_CHALLENGE,
-    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
+    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT, SPINE_FAULT_CODES,
 };
 use pinocchio::{
     cpi::Seed,
@@ -83,14 +83,6 @@ fn load_tip(account: &AccountView, program: &Address, vault: &Address) -> Result
     if &tip.vault != vault.as_array() {
         return Err(invalid());
     }
-    check_bump(account, program, &[SEED_SPINE_TIP, &tip.vault, &tip.seq.to_le_bytes()], tip.bump)?;
-    Ok(tip)
-}
-
-/// A tip loaded without its vault (its stored vault address is in its seeds).
-fn load_tip_any(account: &AccountView, program: &Address) -> Result<SpineTipAssertion, ProgramError> {
-    require_program_owned(account, program)?;
-    let tip = SpineTipAssertion::unpack(&account.try_borrow()?).ok_or(invalid())?;
     check_bump(account, program, &[SEED_SPINE_TIP, &tip.vault, &tip.seq.to_le_bytes()], tip.bump)?;
     Ok(tip)
 }
@@ -277,6 +269,7 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
             .ok_or(err(DreggError::ArithmeticOverflow))?,
         bond_lamports: bond,
         open_challenges: 0,
+        answered_faults: [0; SPINE_FAULT_CODES / 8],
         status: tip_status::PENDING,
         bump,
     };
@@ -293,6 +286,7 @@ pub(crate) fn assert_tip(program: &Address, accounts: &mut [AccountView], body: 
 /// `CHALLENGE_SPINE_TIP`, body `fault.code()`: `[challenger (signer, w), vault, tip (w),
 /// challenge (w), system]`. Opens one fault against the pending tip until its
 /// `challenge_deadline_slot` and escrows the challenger bond; the answer is due one window later.
+/// A fault the asserter already answered on this tip is refused (GLM V-2).
 #[inline(never)]
 pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::CHALLENGE_LEN {
@@ -305,13 +299,11 @@ pub(crate) fn challenge(program: &Address, accounts: &mut [AccountView], body: &
     }
     let vault = load_vault(&accounts[1], program)?;
     let mut tip = load_tip(&accounts[2], program, accounts[1].address())?;
-    if tip.status != tip_status::PENDING || tip.seq != vault.pending_tip_seq {
+    if tip.seq != vault.pending_tip_seq {
         return Err(serr(SpineError::InvalidTip));
     }
     let now = now_slot()?;
-    if now > tip.challenge_deadline_slot {
-        return Err(serr(SpineError::Window));
-    }
+    tip.challengeable(fault, now).map_err(serr)?;
     let tip_key = *accounts[2].address().as_array();
     let bump = verify_pda(accounts[3].address(), &[SEED_SPINE_CHALLENGE, &tip_key, &code], program)?;
     let bump_s = [bump];
@@ -383,10 +375,13 @@ fn begin_answer(program: &Address, accounts: &[AccountView]) -> Result<Answering
 
 /// The fault is answered: the challenger's bond goes to the asserter, the challenge account's
 /// rent back to the challenger, the tip has one open challenge fewer, and its challenge deadline
-/// is at least a full window away ([`SpineTipAssertion::extend_after_answer`]). Other open
-/// challenges of the tip are untouched.
+/// is at least a full window away up to its cap ([`SpineTipAssertion::extend_after_answer`]),
+/// and the fault is marked answered so it can never be challenged again. Other open challenges
+/// of the tip are untouched.
+#[inline(never)]
 fn defended(accounts: &mut [AccountView], a: Answering) -> ProgramResult {
-    let Answering { vault, mut tip, .. } = a;
+    let Answering { vault, mut tip, fault } = a;
+    tip.mark_answered(fault);
     let c = SpineChallenge::unpack(&accounts[acc::CHALLENGE].try_borrow()?).ok_or(invalid())?;
     transfer_pda_lamports_indexed(accounts, acc::CHALLENGE, acc::ASSERTER, c.bond_lamports)?;
     close_indexed(accounts, acc::CHALLENGE, acc::CHALLENGER)?;
@@ -480,6 +475,14 @@ pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView],
     if accounts.len() != acc::RESPOND_OBJECT_LEN {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
+    let a = object_answer_checked(program, accounts, body)?;
+    defended(accounts, a)
+}
+
+/// The checks of [`respond_object_zk`] in their own frame: the parsed answer (lane opening and
+/// admission path) and the tip/vault copies would not fit one `4 KiB` SBF frame together.
+#[inline(never)]
+fn object_answer_checked(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> Result<Answering, ProgramError> {
     let answer = ObjectLaneAnswer::from_bytes(body).ok_or(err(DreggError::InvalidInstruction))?;
     let a = begin_answer(program, accounts)?;
     let FaultKind::ObjectLaneProof { lane_idx } = a.fault else {
@@ -506,7 +509,7 @@ pub(crate) fn respond_object_zk(program: &Address, accounts: &mut [AccountView],
             SpineError::InvalidResponse,
         )?;
     }
-    defended(accounts, a)
+    Ok(a)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -577,26 +580,34 @@ pub(crate) fn slash_unanswered(program: &Address, accounts: &mut [AccountView], 
     )
 }
 
-/// `CLOSE_SPINE_CHALLENGE`: `[tip (w), challenge (w), asserter (w), challenger (w)]`, anyone once
-/// the tip is cancelled: refunds a challenge the slash did not settle.
+/// `CLOSE_SPINE_CHALLENGE`: `[vault (w), tip (w), challenge (w), asserter (w), challenger (w)]`,
+/// anyone once the tip is cancelled: closes a challenge the slash did not settle. Its bond is
+/// forfeited to the vault and only the account's rent goes back to the challenger, so opening
+/// every fault on the last slot and collecting the rest back once one lands is not a free bet
+/// (GLM V-2). The slashing challenge itself was settled, bond refunded, by the slash.
 #[inline(never)]
 pub(crate) fn close_challenge(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if accounts.len() != acc::CLOSE_CHALLENGE_LEN || !body.is_empty() {
         return Err(err(DreggError::InvalidInstruction));
     }
-    let tip = load_tip_any(&accounts[0], program)?;
+    let mut vault = load_vault(&accounts[0], program)?;
+    let tip = load_tip(&accounts[1], program, accounts[0].address())?;
     if tip.status != tip_status::CANCELLED {
         return Err(serr(SpineError::InvalidTip));
     }
-    let c = load_challenge(&accounts[1], program, accounts[0].address())?;
-    if accounts[2].address().as_array() != &tip.asserter
-        || accounts[3].address().as_array() != &c.challenger
+    let c = load_challenge(&accounts[2], program, accounts[1].address())?;
+    if accounts[3].address().as_array() != &tip.asserter
+        || accounts[4].address().as_array() != &c.challenger
     {
         return Err(err(DreggError::Unauthorized));
     }
-    distinct(accounts, &[0, 1, 2])?;
-    distinct(accounts, &[0, 1, 3])?;
-    release_challenge(accounts, tip, 0, 1, 2, 3)
+    distinct(accounts, &[0, 1, 2, 3])?;
+    distinct(accounts, &[0, 1, 2, 4])?;
+    transfer_pda_lamports_indexed(accounts, 2, 0, c.bond_lamports)?;
+    vault.total_slashed_in =
+        vault.total_slashed_in.checked_add(c.bond_lamports).ok_or(err(DreggError::ArithmeticOverflow))?;
+    store_vault(&mut accounts[0], &vault)?;
+    release_challenge(accounts, tip, 1, 2, 3, 4)
 }
 
 // -------------------------------------------------------------------------------------------------

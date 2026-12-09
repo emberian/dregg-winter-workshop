@@ -13,11 +13,12 @@
 //! frame, a bad final tag, or a malformed final payload is truncated and synced; corruption in a
 //! non-final frame is an error.
 
+use dregg_id::ed448::PUBLIC_KEY_LEN as ED448_PUBLIC_KEY_LEN;
 use dreggference_wire::tab_escrow::TabEscrow;
 use dreggference_wire::tab_voucher::TAB_TICK_WIRE_BYTES;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"DRGTABJ\0";
 const JOURNAL_VERSION: u16 = 1;
@@ -27,10 +28,13 @@ const TAG_BYTES: usize = 32;
 const KIND_REGISTER: u8 = 1;
 const KIND_TICK: u8 = 2;
 const KIND_BILL: u8 = 3;
+const KIND_QAUTH_KEY: u8 = 4;
 const REGISTER_PAYLOAD: usize = 1 + 32 + TabEscrow::LEN;
 const TICK_PAYLOAD: usize = 1 + TAB_TICK_WIRE_BYTES;
 const BILL_PAYLOAD: usize = 1 + 32 + 8 + 8;
+const QAUTH_KEY_PAYLOAD: usize = 1 + 32 + ED448_PUBLIC_KEY_LEN + 64;
 const MAX_PAYLOAD: usize = REGISTER_PAYLOAD;
+const COMPACT_AFTER_APPENDS: usize = 4_096;
 
 /// One journaled billing event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +45,12 @@ pub(crate) enum TabRecord {
     Tick { frame: [u8; TAB_TICK_WIRE_BYTES] },
     /// The bill of escrow `tab` after an answered query.
     Bill { tab: [u8; 32], last_seq: u64, answered_fee: u64 },
+    /// Final payer-authenticated Ed448 query key of escrow `tab`.
+    QAuthKey {
+        tab: [u8; 32],
+        ed448_pk: [u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: [u8; 64],
+    },
 }
 
 impl TabRecord {
@@ -65,6 +75,14 @@ impl TabRecord {
                 out.extend_from_slice(tab);
                 out.extend_from_slice(&last_seq.to_le_bytes());
                 out.extend_from_slice(&answered_fee.to_le_bytes());
+                out
+            }
+            Self::QAuthKey { tab, ed448_pk, payer_sig } => {
+                let mut out = Vec::with_capacity(QAUTH_KEY_PAYLOAD);
+                out.push(KIND_QAUTH_KEY);
+                out.extend_from_slice(tab);
+                out.extend_from_slice(ed448_pk);
+                out.extend_from_slice(payer_sig);
                 out
             }
         }
@@ -96,6 +114,14 @@ impl TabRecord {
                     answered_fee: u64::from_le_bytes(body[40..48].try_into().expect("8 B")),
                 })
             }
+            KIND_QAUTH_KEY => {
+                fixed(QAUTH_KEY_PAYLOAD)?;
+                Ok(Self::QAuthKey {
+                    tab: body[..32].try_into().expect("32 B"),
+                    ed448_pk: body[32..32 + ED448_PUBLIC_KEY_LEN].try_into().expect("Ed448 key"),
+                    payer_sig: body[32 + ED448_PUBLIC_KEY_LEN..].try_into().expect("payer signature"),
+                })
+            }
             other => Err(format!("unknown tab journal record kind {other}")),
         }
     }
@@ -124,18 +150,21 @@ fn truncate_tail(file: &mut File, len: u64) -> Result<(), String> {
 
 pub(crate) struct TabJournal {
     file: File,
+    path: PathBuf,
+    records: Vec<TabRecord>,
+    dirty: usize,
 }
 
 impl TabJournal {
     /// Open or create `path` and return every complete record, oldest first, after recovering a
     /// torn tail.
     pub(crate) fn open(path: impl AsRef<Path>) -> Result<(Self, Vec<TabRecord>), String> {
-        let path = path.as_ref();
+        let path = path.as_ref().to_path_buf();
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
-            .open(path)
+            .open(&path)
             .map_err(|e| format!("open tab journal {}: {e}", path.display()))?;
         let file_len = file.metadata().map_err(|e| format!("tab journal metadata: {e}"))?.len();
         if file_len < HEADER_BYTES as u64 {
@@ -143,7 +172,15 @@ impl TabJournal {
                 .and_then(|_| file.write_all(&journal_header()))
                 .and_then(|_| file.sync_data())
                 .map_err(|e| format!("write tab journal header: {e}"))?;
-            return Ok((Self { file }, Vec::new()));
+            return Ok((
+                Self {
+                    file,
+                    path,
+                    records: Vec::new(),
+                    dirty: 0,
+                },
+                Vec::new(),
+            ));
         }
         let mut bytes = Vec::new();
         file.seek(SeekFrom::Start(0))
@@ -185,13 +222,24 @@ impl TabJournal {
         }
         let compacted = compact(&records);
         if compacted.len() < records.len() {
-            file = rewrite(path, &compacted)?;
+            file = rewrite(&path, &compacted)?;
         }
-        Ok((Self { file }, compacted))
+        Ok((
+            Self {
+                file,
+                path,
+                records: compacted.clone(),
+                dirty: 0,
+            },
+            compacted,
+        ))
     }
 
     /// Append and sync one record; a failed append is rolled back to the previous length.
     pub(crate) fn append(&mut self, record: &TabRecord) -> Result<(), String> {
+        if self.dirty >= COMPACT_AFTER_APPENDS {
+            self.compact_now()?;
+        }
         let payload = record.encode();
         let length = (payload.len() as u32).to_le_bytes();
         let tag = record_tag(&length, &payload);
@@ -210,6 +258,17 @@ impl TabJournal {
             let _ = self.file.set_len(len_before).and_then(|_| self.file.sync_data());
             return Err(format!("tab journal append failed at {len_before}: {e}"));
         }
+        self.records.push(record.clone());
+        self.dirty += 1;
+        Ok(())
+    }
+
+    fn compact_now(&mut self) -> Result<(), String> {
+        let compacted = compact(&self.records);
+        let file = rewrite(&self.path, &compacted)?;
+        self.file = file;
+        self.records = compacted;
+        self.dirty = 0;
         Ok(())
     }
 }
@@ -220,6 +279,7 @@ impl TabJournal {
 fn compact(records: &[TabRecord]) -> Vec<TabRecord> {
     use std::collections::BTreeMap;
     let mut registers = BTreeMap::new();
+    let mut qauth_keys = BTreeMap::new();
     let mut ticks: BTreeMap<[u8; 64], (u32, [u8; TAB_TICK_WIRE_BYTES])> = BTreeMap::new();
     let mut bills = BTreeMap::new();
     for record in records {
@@ -238,10 +298,14 @@ fn compact(records: &[TabRecord]) -> Vec<TabRecord> {
             TabRecord::Bill { tab, .. } => {
                 bills.insert(*tab, record.clone());
             }
+            TabRecord::QAuthKey { tab, .. } => {
+                qauth_keys.insert(*tab, record.clone());
+            }
         }
     }
     registers
         .into_values()
+        .chain(qauth_keys.into_values())
         .chain(ticks.into_values().map(|(_, frame)| TabRecord::Tick { frame }))
         .chain(bills.into_values())
         .collect()
@@ -302,6 +366,7 @@ mod tests {
     fn records() -> Vec<TabRecord> {
         vec![
             TabRecord::Register { address: [1; 32], escrow: Box::new([7; TabEscrow::LEN]) },
+            TabRecord::QAuthKey { tab: [1; 32], ed448_pk: [5; ED448_PUBLIC_KEY_LEN], payer_sig: [6; 64] },
             TabRecord::Tick { frame: [9; TAB_TICK_WIRE_BYTES] },
             TabRecord::Bill { tab: [1; 32], last_seq: 41, answered_fee: 5_000 },
         ]
@@ -331,8 +396,8 @@ mod tests {
         journal.append(&TabRecord::Bill { tab: [1; 32], last_seq: 42, answered_fee: 6_000 }).unwrap();
         drop(journal);
         let (_, replayed) = TabJournal::open(&path).unwrap();
-        assert_eq!(replayed.len(), 3, "the older bill of the same escrow is compacted away");
-        assert_eq!(replayed[2], TabRecord::Bill { tab: [1; 32], last_seq: 42, answered_fee: 6_000 });
+        assert_eq!(replayed.len(), 4, "the older bill of the same escrow is compacted away");
+        assert_eq!(replayed[3], TabRecord::Bill { tab: [1; 32], last_seq: 42, answered_fee: 6_000 });
     }
 
     #[test]
@@ -357,6 +422,38 @@ mod tests {
         assert_eq!(replayed, vec![frame(2, 9), frame(5, 4)]);
         let (_, again) = TabJournal::open(&path).unwrap();
         assert_eq!(again, replayed);
+    }
+
+    #[test]
+    fn live_appends_compact_and_replay_only_the_latest_bill() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.journal");
+        let (mut journal, _) = TabJournal::open(&path).unwrap();
+        for seq in 0..(COMPACT_AFTER_APPENDS + 17) as u64 {
+            journal
+                .append(&TabRecord::Bill {
+                    tab: [1; 32],
+                    last_seq: seq,
+                    answered_fee: seq * 10,
+                })
+                .unwrap();
+        }
+        assert!(journal.records.len() <= 18, "dirty history must not grow with total query count");
+        assert!(journal.dirty < COMPACT_AFTER_APPENDS);
+        let compacted_len = std::fs::metadata(&path).unwrap().len();
+        let max_len = (HEADER_BYTES + 18 * (LENGTH_BYTES + BILL_PAYLOAD + TAG_BYTES)) as u64;
+        assert!(compacted_len <= max_len);
+        drop(journal);
+        let (_, replayed) = TabJournal::open(&path).unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(
+            replayed[0],
+            TabRecord::Bill {
+                tab: [1; 32],
+                last_seq: (COMPACT_AFTER_APPENDS + 16) as u64,
+                answered_fee: (COMPACT_AFTER_APPENDS + 16) as u64 * 10,
+            }
+        );
     }
 
     #[test]

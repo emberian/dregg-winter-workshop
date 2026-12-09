@@ -269,7 +269,7 @@ pub struct PqTabPayer {
     accepted_fee: u64,
     next_seq: u64,
     session_path: Option<PathBuf>,
-    session_lock: Option<SessionFileLock>,
+    _session_lock: Option<SessionFileLock>,
     /// Ticks and sequence numbers the session file may record ahead of the last release
     /// ([`Self::with_release_lease`]); `0` writes the file on every release.
     release_lease: u32,
@@ -351,7 +351,7 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
-            session_lock: None,
+            _session_lock: None,
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
@@ -398,6 +398,12 @@ impl PqTabPayer {
             refund_owner,
         )
         .ok_or(PqTabSessionError::Stream(TabVoucherError::InvalidConfig))?;
+        if open.unit_price == 0 {
+            return Err(PqTabSessionError::InvalidTerms("unit_price must be positive"));
+        }
+        u64::from(open.max_ticks)
+            .checked_mul(open.unit_price)
+            .ok_or(PqTabSessionError::InvalidTerms("max_ticks * unit_price overflows u64"))?;
         Ok(Self {
             program,
             payer: *refund_owner,
@@ -412,7 +418,7 @@ impl PqTabPayer {
             accepted_fee: 0,
             next_seq: 1,
             session_path: None,
-            session_lock: None,
+            _session_lock: None,
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
@@ -450,7 +456,7 @@ impl PqTabPayer {
         self.durable = Some(exact);
         self.durable_lease = 0;
         self.session_path = Some(path);
-        self.session_lock = Some(session_lock);
+        self._session_lock = Some(session_lock);
         Ok(self)
     }
 
@@ -582,7 +588,7 @@ impl PqTabPayer {
         session.durable_lease = file.lease;
         session.release_lease = file.lease;
         session.session_path = Some(path);
-        session.session_lock = Some(session_lock);
+        session._session_lock = Some(session_lock);
         Ok(session)
     }
 
@@ -2101,6 +2107,28 @@ mod tests {
                 Err(PqTabSessionError::InvalidTerms(_))
             ));
         }
+        let base = terms();
+        assert!(matches!(
+            PqTabPayer::for_pool(
+                program,
+                [0xA1; 32],
+                [0xA2; 32],
+                0,
+                &payer,
+                worker,
+                base.worker_ed448_id,
+                PoolTabTerms {
+                    pay_root: [0; 32],
+                    payer_pq_root: base.payer_pq_root,
+                    max_ticks: base.max_ticks,
+                    expiry_slot: base.expiry_slot,
+                    claim_grace_slots: base.claim_grace_slots,
+                    model_id: base.model_id,
+                },
+                [8; 32],
+            ),
+            Err(PqTabSessionError::InvalidTerms(_))
+        ));
     }
 
     #[test]

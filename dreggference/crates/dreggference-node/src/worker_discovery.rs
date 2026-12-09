@@ -333,9 +333,59 @@ pub enum DiscoveryError {
     StaleSlot,
     FutureSlot,
     IncompleteShardRoster,
-    ConflictingShardAssignment,
     SingleOperatorSybilRoster,
     NoHealthyWorker,
+    /// The advert claims a layer at or past the registered model's `num_layers`.
+    LayersOutOfModel,
+    /// The worker's advert does not claim a layer the caller is about to stage on it.
+    LayersNotHosted,
+    /// The operator already holds [`MAX_ENDPOINTS_PER_OPERATOR`] endpoints in this directory.
+    OperatorEndpointCap,
+}
+
+/// Most endpoints one operator may hold in a directory; a further endpoint is refused rather than
+/// letting one bond fill the client's memory.
+pub const MAX_ENDPOINTS_PER_OPERATOR: usize = 64;
+
+/// Canonical form of an advert endpoint: scheme and authority lowercased, the scheme's default port
+/// dropped, trailing `/` removed. Two spellings of one endpoint share a directory key.
+pub fn normalize_endpoint(url: &str) -> Result<String, DiscoveryError> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://").ok_or(DiscoveryError::Malformed("endpoint has no scheme"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return Err(DiscoveryError::Malformed("endpoint scheme is not http or https")),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(DiscoveryError::Malformed("endpoint authority is empty or carries userinfo"));
+    }
+    let mut authority = authority.to_ascii_lowercase();
+    if authority.ends_with(default_port) {
+        authority.truncate(authority.len() - default_port.len());
+    }
+    Ok(format!("{scheme}://{authority}{}", path.trim_end_matches('/')))
+}
+
+impl HostedLayers {
+    /// One past the highest layer this set names.
+    pub fn end_exclusive(&self) -> u32 {
+        match *self {
+            Self::Range { first, count } => first as u32 + count as u32,
+            Self::Bitmap { base, bits } => base as u32 + (128 - bits.leading_zeros()),
+        }
+    }
+
+    /// Whether every layer in `first..first + count` is in this set.
+    pub fn contains_all(&self, first: u16, count: u16) -> bool {
+        count > 0 && (first as u32 + count as u32) <= u16::MAX as u32 + 1
+            && (first as u32..first as u32 + count as u32).all(|l| self.contains(l as u16))
+    }
 }
 
 /// A verified worker candidate retained by the directory.
@@ -343,12 +393,35 @@ pub enum DiscoveryError {
 pub struct VerifiedWorker {
     pub advert: SignedWorkerAdvert,
     pub operator: [u8; 32],
+    /// [`normalize_endpoint`] of the advert's URL; with `operator`, the directory key.
+    pub endpoint: String,
+    /// `OperatorBond.bonded_amount` at the last chain check; the selection weight.
+    pub bonded_amount: u64,
     pub effective_price: u64,
     pub load_permille: u16,
     pub tiebreak: [u8; 32],
 }
 
+impl VerifiedWorker {
+    /// Check, before staging layers `first..first + count` on this worker, that its signed advert
+    /// claims them. A worker that then cannot serve a layer it claimed should be
+    /// [`WorkerClusterDirectory::evict_operator`]ed.
+    pub fn require_layers(&self, first: u16, count: u16) -> Result<(), DiscoveryError> {
+        if self.advert.payload.hosted_layers.contains_all(first, count) {
+            Ok(())
+        } else {
+            Err(DiscoveryError::LayersNotHosted)
+        }
+    }
+}
+
 /// Directory of verified worker adverts for exactly one `(cluster, program, model, manifest)`.
+///
+/// Entries are keyed by `(operator, normalized endpoint)`, so an advert can replace only an entry
+/// its own operator signed. Primary selection draws an *operator* in proportion to its bond, then
+/// that operator's cheapest, least-loaded endpoint: extra endpoints and zero advertised price or
+/// load buy no extra share of traffic. Bond and identity are re-read from chain by
+/// [`Self::revalidate_from_chain`] and [`Self::select_primary_live`], not only at ingest.
 pub struct WorkerClusterDirectory {
     pub cluster_genesis: [u8; 32],
     pub program_id: [u8; 32],
@@ -356,7 +429,7 @@ pub struct WorkerClusterDirectory {
     pub manifest_root: [u8; 32],
     pub min_bond: u64,
     pub max_advert_age_slots: u64,
-    workers: BTreeMap<String, VerifiedWorker>,
+    workers: BTreeMap<([u8; 32], String), VerifiedWorker>,
 }
 
 impl WorkerClusterDirectory {
@@ -367,11 +440,15 @@ impl WorkerClusterDirectory {
     pub fn verify_advert(&self, advert: &SignedWorkerAdvert, chain: &OperatorChainState, current_slot: u64) -> Result<VerifiedWorker, DiscoveryError> {
         advert.verify_signatures()?;
         let p = &advert.payload;
+        let endpoint = normalize_endpoint(&p.endpoint_url)?;
         if p.cluster_genesis != self.cluster_genesis { return Err(DiscoveryError::ClusterMismatch); }
         if p.program_id != self.program_id { return Err(DiscoveryError::ProgramMismatch); }
         if p.model_id != self.model_id { return Err(DiscoveryError::ModelMismatch); }
         if p.manifest_root != self.manifest_root { return Err(DiscoveryError::ManifestMismatch); }
         if chain.model.model_id != self.model_id || chain.model.ptq1_merkle_root != self.manifest_root { return Err(DiscoveryError::ModelMismatch); }
+        // Layer claims are self-declared; bound them by the registered model so a worker cannot
+        // claim layers that do not exist. Whether it holds them is checked when it is staged.
+        if p.hosted_layers.end_exclusive() > chain.model.num_layers { return Err(DiscoveryError::LayersOutOfModel); }
         if chain.identity.operator != p.operator_pubkey || chain.bond.operator != p.operator_pubkey { return Err(DiscoveryError::OperatorMismatch); }
         if chain.identity.ed448_pk != advert.ed448_pk { return Err(DiscoveryError::Ed448KeyMismatch); }
         let pinned = chain.identity.mldsa44_pk_hash;
@@ -389,28 +466,96 @@ impl WorkerClusterDirectory {
             load_permille: p.load_permille,
             tiebreak: advert.deterministic_tiebreak(),
             operator: p.operator_pubkey,
+            endpoint,
+            bonded_amount: chain.bond.bonded_amount,
             advert: advert.clone(),
         })
     }
 
-    /// Verify and insert/replace one advert keyed by endpoint. A fresher advert for the same
-    /// endpoint replaces an older one; a regressing slot is stale input and refused.
+    /// Verify and insert/replace one advert keyed by `(operator, normalized endpoint)`. Only a
+    /// strictly fresher advert from the same operator replaces an entry; another operator naming
+    /// the same URL gets its own entry and cannot evict this one.
     pub fn ingest_verified(&mut self, advert: &SignedWorkerAdvert, chain: &OperatorChainState, current_slot: u64) -> Result<(), DiscoveryError> {
         let verified = self.verify_advert(advert, chain, current_slot)?;
-        if let Some(old) = self.workers.get(advert.endpoint_url()) {
-            if advert.payload.announced_slot <= old.advert.payload.announced_slot { return Err(DiscoveryError::StaleSlot); }
+        let key = (verified.operator, verified.endpoint.clone());
+        match self.workers.get(&key) {
+            Some(old) => {
+                if advert.payload.announced_slot <= old.advert.payload.announced_slot { return Err(DiscoveryError::StaleSlot); }
+            }
+            None => {
+                let held = self.workers.keys().filter(|(op, _)| *op == verified.operator).count();
+                if held >= MAX_ENDPOINTS_PER_OPERATOR { return Err(DiscoveryError::OperatorEndpointCap); }
+            }
         }
-        self.workers.insert(advert.endpoint_url().to_string(), verified);
+        // The bond just read is the operator's current weight on every endpoint it holds.
+        for w in self.workers.values_mut().filter(|w| w.operator == verified.operator) {
+            w.bonded_amount = verified.bonded_amount;
+        }
+        self.workers.insert(key, verified);
         Ok(())
     }
 
     /// Fetch chain state and ingest one advert in one call.
     pub fn ingest_from_chain(&mut self, chain: &dyn ChainClient, advert: &SignedWorkerAdvert, current_slot: u64) -> Result<(), DiscoveryError> {
-        let program = Address::new_from_array(self.program_id);
-        let operator = Address::new_from_array(advert.payload.operator_pubkey);
-        let state = fetch_operator_chain_state(chain, &program, &operator, self.model_id)
-            .map_err(|_| DiscoveryError::Malformed("chain state unavailable"))?;
+        let state = self.fetch_state(chain, &advert.payload.operator_pubkey)?;
         self.ingest_verified(advert, &state, current_slot)
+    }
+
+    fn fetch_state(&self, chain: &dyn ChainClient, operator: &[u8; 32]) -> Result<OperatorChainState, DiscoveryError> {
+        let program = Address::new_from_array(self.program_id);
+        let operator = Address::new_from_array(*operator);
+        fetch_operator_chain_state(chain, &program, &operator, self.model_id)
+            .map_err(|_| DiscoveryError::Malformed("chain state unavailable"))
+    }
+
+    /// Re-check every advert of `operator` against fresh chain state. On any failure (unbonding,
+    /// inactive, bond below the floor, rotated key, stale advert) all of the operator's entries
+    /// are removed and the error is returned.
+    pub fn revalidate_operator(&mut self, operator: &[u8; 32], chain: &OperatorChainState, current_slot: u64) -> Result<(), DiscoveryError> {
+        let keys: Vec<_> = self.workers.keys().filter(|(op, _)| op == operator).cloned().collect();
+        let mut refreshed = Vec::with_capacity(keys.len());
+        for key in &keys {
+            match self.verify_advert(&self.workers[key].advert, chain, current_slot) {
+                Ok(v) => refreshed.push((key.clone(), v)),
+                Err(e) => {
+                    self.evict_operator(operator);
+                    return Err(e);
+                }
+            }
+        }
+        self.workers.extend(refreshed);
+        Ok(())
+    }
+
+    /// Re-read every listed operator's chain state and drop those that fail. A chain read that
+    /// fails also drops the operator: the directory never serves an operator it could not check.
+    /// Returns the number of operators removed.
+    pub fn revalidate_from_chain(&mut self, chain: &dyn ChainClient, current_slot: u64) -> usize {
+        let operators: BTreeSet<[u8; 32]> = self.workers.keys().map(|(op, _)| *op).collect();
+        let mut removed = 0;
+        for op in operators {
+            let ok = match self.fetch_state(chain, &op) {
+                Ok(state) => self.revalidate_operator(&op, &state, current_slot).is_ok(),
+                Err(_) => {
+                    self.evict_operator(&op);
+                    false
+                }
+            };
+            if !ok { removed += 1; }
+        }
+        removed
+    }
+
+    /// Remove every entry of `operator`: it failed a chain check, a receipt, or to serve a layer
+    /// or shard it advertised.
+    pub fn evict_operator(&mut self, operator: &[u8; 32]) {
+        self.workers.retain(|(op, _), _| op != operator);
+    }
+
+    /// Drop adverts older than `max_advert_age_slots` at `current_slot`.
+    pub fn prune_stale(&mut self, current_slot: u64) {
+        let max_age = self.max_advert_age_slots;
+        self.workers.retain(|_, w| current_slot.saturating_sub(w.advert.payload.announced_slot) <= max_age);
     }
 
     pub fn ranked_workers(&self) -> Vec<&VerifiedWorker> {
@@ -419,56 +564,136 @@ impl WorkerClusterDirectory {
         out
     }
 
-    /// Deterministic weighted/jittered primary selection. The weight falls with price and load and
-    /// the draw is keyed by caller/nonce rather than vector position, so every client does not hot-spot
-    /// whichever endpoint happened to be `workers[0]`.
+    /// Deterministic bond-weighted primary selection keyed by the caller's seed and nonce.
     pub fn select_primary(&self, client_seed: &[u8; 32], nonce: u64) -> Result<&VerifiedWorker, DiscoveryError> {
-        let workers = self.ranked_workers();
-        if workers.is_empty() { return Err(DiscoveryError::NoHealthyWorker); }
-        let mut weights = Vec::with_capacity(workers.len());
-        let mut total = 0u128;
-        for w in &workers {
-            let price_score = 4096u128 / (1u128 + (w.effective_price as u128).min(4096));
-            let load_score = 1001u128 - w.load_permille as u128;
-            let weight = (price_score * load_score).max(1);
-            total = total.saturating_add(weight);
-            weights.push(weight);
+        self.select_primary_hosting(client_seed, nonce, None)
+    }
+
+    /// As [`Self::select_primary`], restricted to endpoints whose advert claims every layer in
+    /// `layers = Some((first, count))`.
+    ///
+    /// Step 1 draws one operator with probability proportional to its bond; each operator counts
+    /// once however many endpoints it lists. Step 2 takes that operator's best eligible endpoint by
+    /// `(price, load, tiebreak)`. Advertised price and load therefore order an operator's own
+    /// endpoints and never its share against other operators.
+    pub fn select_primary_hosting(&self, client_seed: &[u8; 32], nonce: u64, layers: Option<(u16, u16)>) -> Result<&VerifiedWorker, DiscoveryError> {
+        let mut best: BTreeMap<[u8; 32], &VerifiedWorker> = BTreeMap::new();
+        for w in self.workers.values() {
+            if let Some((first, count)) = layers {
+                if w.require_layers(first, count).is_err() { continue; }
+            }
+            let slot = best.entry(w.operator).or_insert(w);
+            if (w.effective_price, w.load_permille, w.tiebreak) < (slot.effective_price, slot.load_permille, slot.tiebreak) {
+                *slot = w;
+            }
         }
-        let mut draw_bytes = [0u8; 32];
-        let mut key = Vec::with_capacity(32 + 8 + 32);
+        if best.is_empty() { return Err(DiscoveryError::NoHealthyWorker); }
+        let total: u128 = best.values().map(|w| (w.bonded_amount as u128).max(1)).sum();
+        let mut key = Vec::with_capacity(15 + 32 + 8 + 32);
         key.extend_from_slice(b"DRGWADV1/select");
         key.extend_from_slice(client_seed);
         key.extend_from_slice(&nonce.to_le_bytes());
         key.extend_from_slice(&self.manifest_root);
-        draw_bytes.copy_from_slice(&blake3::hash(&key).as_bytes()[..]);
-        let mut draw = (u128::from_le_bytes(draw_bytes[..16].try_into().expect("16")) % total) as u128;
-        for (w, weight) in workers.iter().zip(weights) {
+        let h = blake3::hash(&key);
+        let mut draw = u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes")) % total;
+        for w in best.values() {
+            let weight = (w.bonded_amount as u128).max(1);
             if draw < weight { return Ok(*w); }
             draw -= weight;
         }
-        workers.last().copied().ok_or(DiscoveryError::NoHealthyWorker)
+        unreachable!("draw < total = sum of weights")
     }
 
-    /// Assemble a complete `0..shard_count` column-shard roster. Every shard must be present exactly
-    /// once and every shard must be operated by a distinct bonded operator; otherwise the same operator
-    /// could reconstruct/censor the whole erasure-coded row.
+    /// Select a primary and re-check its operator against chain state read now. An operator that
+    /// fails is evicted and the draw repeats over the rest, so a bond that started unbonding after
+    /// ingest is never selected.
+    pub fn select_primary_live(
+        &mut self,
+        chain: &dyn ChainClient,
+        client_seed: &[u8; 32],
+        nonce: u64,
+        layers: Option<(u16, u16)>,
+        current_slot: u64,
+    ) -> Result<VerifiedWorker, DiscoveryError> {
+        loop {
+            let pick = self.select_primary_hosting(client_seed, nonce, layers)?;
+            let operator = pick.operator;
+            let key = (operator, pick.endpoint.clone());
+            match self.fetch_state(chain, &operator) {
+                Ok(state) if self.revalidate_operator(&operator, &state, current_slot).is_ok() => {
+                    return Ok(self.workers[&key].clone());
+                }
+                Ok(_) => {}
+                Err(_) => self.evict_operator(&operator),
+            }
+        }
+    }
+
+    /// Assemble a complete `0..shard_count` column-shard roster with a distinct bonded operator per
+    /// shard (one operator holding two shards could reconstruct or censor the coded row).
+    ///
+    /// A shard may have several claimants. The roster is a matching of shards to distinct
+    /// operators, preferring higher bond, so a second operator claiming an already-held shard adds a
+    /// candidate and cannot block assembly. Fails only when no such matching exists.
     pub fn assemble_col_shard_roster(&self, shard_count: u16) -> Result<Vec<&VerifiedWorker>, DiscoveryError> {
+        self.assemble_col_shard_roster_excluding(shard_count, &BTreeSet::new())
+    }
+
+    /// As [`Self::assemble_col_shard_roster`], never using an operator in `excluded`: a client that
+    /// caught a shard holder answering wrongly re-assembles without it.
+    pub fn assemble_col_shard_roster_excluding(&self, shard_count: u16, excluded: &BTreeSet<[u8; 32]>) -> Result<Vec<&VerifiedWorker>, DiscoveryError> {
         if shard_count == 0 { return Err(DiscoveryError::IncompleteShardRoster); }
-        let mut by_shard: Vec<Option<&VerifiedWorker>> = vec![None; shard_count as usize];
-        let mut operators = BTreeSet::new();
+        let n = shard_count as usize;
+        // Per shard, the best endpoint of each claiming operator, in preference order.
+        let mut cands: Vec<BTreeMap<[u8; 32], &VerifiedWorker>> = vec![BTreeMap::new(); n];
         for w in self.workers.values() {
             let Some((shard, count)) = w.advert.payload.col_shard_assignment else { continue };
-            if count != shard_count { continue; }
-            if shard >= count { return Err(DiscoveryError::ConflictingShardAssignment); }
-            let slot = &mut by_shard[shard as usize];
-            if slot.is_some() { return Err(DiscoveryError::ConflictingShardAssignment); }
-            if !operators.insert(w.operator) { return Err(DiscoveryError::SingleOperatorSybilRoster); }
-            *slot = Some(w);
+            if count != shard_count || shard >= count || excluded.contains(&w.operator) { continue; }
+            let slot = cands[shard as usize].entry(w.operator).or_insert(w);
+            if (w.effective_price, w.load_permille, w.tiebreak) < (slot.effective_price, slot.load_permille, slot.tiebreak) {
+                *slot = w;
+            }
         }
-        if operators.len() != shard_count as usize || by_shard.iter().any(Option::is_none) {
-            return Err(DiscoveryError::IncompleteShardRoster);
+        if cands.iter().any(BTreeMap::is_empty) { return Err(DiscoveryError::IncompleteShardRoster); }
+        let prefs: Vec<Vec<&VerifiedWorker>> = cands
+            .into_iter()
+            .map(|m| {
+                let mut v: Vec<_> = m.into_values().collect();
+                v.sort_by_key(|w| (std::cmp::Reverse(w.bonded_amount), w.effective_price, w.load_permille, w.tiebreak));
+                v
+            })
+            .collect();
+        // Kuhn's augmenting paths: shard -> operator, each operator matched at most once.
+        fn augment<'a>(
+            shard: usize,
+            prefs: &[Vec<&'a VerifiedWorker>],
+            owner: &mut BTreeMap<[u8; 32], usize>,
+            seen: &mut BTreeSet<[u8; 32]>,
+        ) -> bool {
+            for w in &prefs[shard] {
+                if !seen.insert(w.operator) { continue; }
+                let free = match owner.get(&w.operator) {
+                    None => true,
+                    Some(&other) => augment(other, prefs, owner, seen),
+                };
+                if free {
+                    owner.insert(w.operator, shard);
+                    return true;
+                }
+            }
+            false
         }
-        Ok(by_shard.into_iter().map(Option::unwrap).collect())
+        let mut owner: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        for shard in 0..n {
+            if !augment(shard, &prefs, &mut owner, &mut BTreeSet::new()) {
+                return Err(DiscoveryError::SingleOperatorSybilRoster);
+            }
+        }
+        let mut roster: Vec<Option<&VerifiedWorker>> = vec![None; n];
+        for (op, shard) in owner {
+            roster[shard] = prefs[shard].iter().copied().find(|w| w.operator == op);
+        }
+        Ok(roster.into_iter().map(|w| w.expect("every shard matched")).collect())
     }
 
     pub fn len(&self) -> usize { self.workers.len() }
@@ -521,7 +746,10 @@ mod tests {
         d.ingest_verified(&a, &st, 510).unwrap();
         assert_eq!(d.len(), 1);
         let json = SignedWorkerAdvertJson::from(&a);
-        let back = SignedWorkerAdvert::try_from(serde_json::from_value(serde_json::to_value(json).unwrap()).unwrap()).unwrap();
+        let back = SignedWorkerAdvert::try_from(
+            serde_json::from_value::<SignedWorkerAdvertJson>(serde_json::to_value(json).unwrap()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(back, a);
     }
 
@@ -579,5 +807,185 @@ mod tests {
             d.ingest_verified(&a, &st, 500).unwrap();
         }
         assert_eq!(d.assemble_col_shard_roster(2).unwrap_err(), DiscoveryError::SingleOperatorSybilRoster);
+    }
+
+    fn advert_with(seed: u8, url: &str, shard: Option<(u16, u16)>, price: u64, load: u16, slot: u64, bond: u64) -> (SignedWorkerAdvert, OperatorChainState) {
+        let (ed, pq) = keys(seed);
+        let mut p = payload(&ed, seed, shard, price, load, slot);
+        p.endpoint_url = url.to_string();
+        let a = SignedWorkerAdvert::sign(p, &ed, &pq).unwrap();
+        (a, chain_state([seed; 32], &ed, &pq, 1, 0, bond))
+    }
+
+    /// Review 2026-12-08 sec. 4: the directory was keyed by URL, so any bonded stranger with a
+    /// fresher slot replaced an honest operator's entry.
+    #[test]
+    fn stranger_naming_the_same_endpoint_cannot_evict_the_honest_advert() {
+        let mut d = directory();
+        let (honest, honest_st) = advert_with(40, "http://victim.test:8000", None, 10, 100, 500, 1_000);
+        d.ingest_verified(&honest, &honest_st, 500).unwrap();
+        for url in ["http://victim.test:8000", "HTTP://VICTIM.test:8000/", "http://victim.test:8000//"] {
+            let (stranger, st) = advert_with(41, url, None, 0, 0, 505, 1_000);
+            let _ = d.ingest_verified(&stranger, &st, 505);
+        }
+        let honest_entry = d.workers.get(&([40; 32], "http://victim.test:8000".to_string())).expect("honest entry survives");
+        assert_eq!(honest_entry.advert, honest);
+        assert_eq!(d.len(), 2, "the stranger gets its own (operator, endpoint) entry, once");
+        // Spellings of one endpoint are one key for the same operator: a re-spelled stale advert is stale.
+        let (respelled, st) = advert_with(40, "http://VICTIM.test:8000/", None, 10, 100, 500, 1_000);
+        assert_eq!(d.ingest_verified(&respelled, &st, 500).unwrap_err(), DiscoveryError::StaleSlot);
+        assert_eq!(normalize_endpoint("HTTPS://Host.Test:443/v1/").unwrap(), "https://host.test/v1");
+        assert!(normalize_endpoint("ftp://host").is_err());
+        assert!(normalize_endpoint("http://user@host").is_err());
+    }
+
+    /// Sec. 4: one extra claim on a held shard returned `ConflictingShardAssignment` and stopped
+    /// roster assembly for everyone.
+    #[test]
+    fn shard_squatters_cannot_halt_roster_assembly() {
+        let mut d = directory();
+        for seed in [20u8, 21, 22] {
+            let (a, st) = advert(seed, Some(((seed - 20) as u16, 3)), 10, 100, 500);
+            d.ingest_verified(&a, &st, 500).unwrap();
+        }
+        // One squatter operator, more bond than anyone, claims every shard from three endpoints.
+        for shard in 0..3u16 {
+            let (a, st) = advert_with(23, &format!("http://squat-{shard}.test"), Some((shard, 3)), 0, 0, 500, 9_000);
+            d.ingest_verified(&a, &st, 500).unwrap();
+        }
+        let roster = d.assemble_col_shard_roster(3).unwrap();
+        let ops: BTreeSet<_> = roster.iter().map(|w| w.operator).collect();
+        assert_eq!(ops.len(), 3, "distinct operator per shard");
+        for (i, w) in roster.iter().enumerate() {
+            assert_eq!(w.advert.payload.col_shard_assignment, Some((i as u16, 3)));
+        }
+        assert_eq!(roster.iter().filter(|w| w.operator == [23; 32]).count(), 1, "the squatter holds at most one shard");
+        // Caught answering wrongly, the squatter is excluded and the honest roster assembles.
+        let honest = d.assemble_col_shard_roster_excluding(3, &BTreeSet::from([[23u8; 32]])).unwrap();
+        assert_eq!(honest.iter().map(|w| w.operator).collect::<Vec<_>>(), vec![[20; 32], [21; 32], [22; 32]]);
+        // Without the honest shard-1 holder the only cover is reuse of one operator: refused.
+        d.evict_operator(&[21; 32]);
+        assert_eq!(d.assemble_col_shard_roster_excluding(3, &BTreeSet::from([[23u8; 32]])).unwrap_err(), DiscoveryError::IncompleteShardRoster);
+    }
+
+    /// Sec. 4: layer holdings were self-declared and never checked.
+    #[test]
+    fn layer_claims_are_bounded_by_the_model_and_checked_before_staging() {
+        let d = directory(); // ModelRecord.num_layers = 2
+        let (ed, pq) = keys(50);
+        let mut p = payload(&ed, 50, None, 10, 100, 500);
+        p.hosted_layers = HostedLayers::full_range(3);
+        let a = SignedWorkerAdvert::sign(p.clone(), &ed, &pq).unwrap();
+        let st = chain_state([50; 32], &ed, &pq, 1, 0, 1_000);
+        assert_eq!(d.verify_advert(&a, &st, 500).unwrap_err(), DiscoveryError::LayersOutOfModel);
+        p.hosted_layers = HostedLayers::Bitmap { base: 1, bits: 0b1 };
+        let a = SignedWorkerAdvert::sign(p.clone(), &ed, &pq).unwrap();
+        let w = d.verify_advert(&a, &st, 500).unwrap();
+        assert!(w.require_layers(1, 1).is_ok());
+        assert_eq!(w.require_layers(0, 2).unwrap_err(), DiscoveryError::LayersNotHosted);
+        p.hosted_layers = HostedLayers::Bitmap { base: 1, bits: 0b10 };
+        let a = SignedWorkerAdvert::sign(p, &ed, &pq).unwrap();
+        assert_eq!(d.verify_advert(&a, &st, 500).unwrap_err(), DiscoveryError::LayersOutOfModel);
+
+        let mut d = directory();
+        let (full, st) = advert(51, None, 10, 100, 500); // layers 0..2
+        d.ingest_verified(&full, &st, 500).unwrap();
+        let (ed, pq) = keys(52);
+        let mut p = payload(&ed, 52, None, 0, 0, 500);
+        p.hosted_layers = HostedLayers::Range { first: 0, count: 1 };
+        let partial = SignedWorkerAdvert::sign(p, &ed, &pq).unwrap();
+        d.ingest_verified(&partial, &chain_state([52; 32], &ed, &pq, 1, 0, 1_000_000), 500).unwrap();
+        for nonce in 0..64 {
+            assert_eq!(d.select_primary_hosting(&[1; 32], nonce, Some((1, 1))).unwrap().operator, [51; 32]);
+        }
+    }
+
+    /// Sec. 4: price 0 / load 0 adverts from many endpoints took almost every draw.
+    #[test]
+    fn zero_price_sybil_endpoints_cannot_monopolize_primary_selection() {
+        let mut d = directory();
+        for seed in [60u8, 61] {
+            let (a, st) = advert_with(seed, &format!("http://honest-{seed}.test"), None, 10, 500, 500, 1_000);
+            d.ingest_verified(&a, &st, 500).unwrap();
+        }
+        for i in 0..MAX_ENDPOINTS_PER_OPERATOR {
+            let (a, st) = advert_with(62, &format!("http://sybil-{i}.test"), None, 0, 0, 500, 1_000);
+            d.ingest_verified(&a, &st, 500).unwrap();
+        }
+        let (extra, st) = advert_with(62, "http://sybil-extra.test", None, 0, 0, 500, 1_000);
+        assert_eq!(d.ingest_verified(&extra, &st, 500).unwrap_err(), DiscoveryError::OperatorEndpointCap);
+        let draws = 3_000u64;
+        let sybil = (0..draws).filter(|&i| d.select_primary(&[7; 32], i).unwrap().operator == [62; 32]).count();
+        // Equal bonds: each operator's share is 1/3 however many endpoints it lists.
+        assert!((800..1_200).contains(&sybil), "sybil drew {sybil} of {draws}");
+        // Within an operator, its own cheapest endpoint is used.
+        let (cheap, st) = advert_with(60, "http://honest-60-cheap.test", None, 1, 0, 501, 1_000);
+        d.ingest_verified(&cheap, &st, 501).unwrap();
+        let picked: BTreeSet<_> = (0..draws)
+            .map(|i| d.select_primary(&[7; 32], i).unwrap())
+            .filter(|w| w.operator == [60; 32])
+            .map(|w| w.endpoint.clone())
+            .collect();
+        assert_eq!(picked, BTreeSet::from(["http://honest-60-cheap.test".to_string()]));
+    }
+
+    struct BondChain {
+        accounts: BTreeMap<Address, Vec<u8>>,
+    }
+
+    impl BondChain {
+        fn put(&mut self, program: &Address, st: &OperatorChainState) {
+            let op = Address::new_from_array(st.identity.operator);
+            let mut id = vec![0u8; OperatorNodeIdentity::LEN];
+            st.identity.pack(&mut id).unwrap();
+            self.accounts.insert(node_id_pda(program, &op).0, id);
+            let mut bond = vec![0u8; OperatorBond::LEN];
+            st.bond.pack(&mut bond).unwrap();
+            self.accounts.insert(dreggference_sdk::operator_bond_pda(program, &op).0, bond);
+            let mut model = vec![0u8; ModelRecord::LEN];
+            st.model.pack(&mut model).unwrap();
+            self.accounts.insert(dreggference_sdk::model_pda(program, st.model.model_id).0, model);
+        }
+    }
+
+    impl ChainClient for BondChain {
+        fn get_slot(&self) -> Result<u64, ChainError> { Ok(500) }
+        fn get_account_info(&self, _: &Address) -> Result<Option<crate::chain::AccountInfoSummary>, ChainError> { Ok(None) }
+        fn get_account_data(&self, a: &Address) -> Result<Option<Vec<u8>>, ChainError> { Ok(self.accounts.get(a).cloned()) }
+        fn get_account_owner(&self, _: &Address) -> Result<Option<Address>, ChainError> { Ok(None) }
+        fn get_lamports(&self, _: &Address) -> Result<u64, ChainError> { Ok(0) }
+        fn get_program_accounts(&self, _: &Address, _: &[u8; 8]) -> Result<Vec<crate::chain::ProgramAccount>, ChainError> { Ok(Vec::new()) }
+        fn send_and_confirm(&mut self, _: &[solana_instruction::Instruction], _: &dyn solana_signer::Signer, _: &[&dyn solana_signer::Signer]) -> Result<crate::chain::TxReceipt, ChainError> { unreachable!("read-only") }
+        fn request_airdrop(&mut self, _: &Address, _: u64) -> Result<String, ChainError> { unreachable!("read-only") }
+    }
+
+    /// Sec. 4: bond state was checked at ingest only; an operator that began unbonding stayed
+    /// selectable.
+    #[test]
+    fn live_chain_recheck_drops_an_operator_that_started_unbonding_after_ingest() {
+        let program = Address::new_from_array([9; 32]);
+        let mut chain = BondChain { accounts: BTreeMap::new() };
+        let mut d = directory();
+        let mut states = BTreeMap::new();
+        for seed in [70u8, 71] {
+            let (a, st) = advert(seed, None, 10, 100, 500);
+            chain.put(&program, &st);
+            d.ingest_from_chain(&chain, &a, 500).unwrap();
+            states.insert(seed, st);
+        }
+        // Operator 70 requests unbonding after its advert was accepted.
+        let mut unbonding = states.remove(&70).unwrap();
+        unbonding.bond.unbonding_amount = 1;
+        chain.put(&program, &unbonding);
+        for nonce in 0..32 {
+            let w = d.select_primary_live(&chain, &[3; 32], nonce, None, 500).unwrap();
+            assert_eq!(w.operator, [71; 32], "nonce {nonce}");
+        }
+        assert_eq!(d.len(), 1);
+        // A wholesale recheck also drops operators whose state can no longer be read.
+        chain.accounts.clear();
+        assert_eq!(d.revalidate_from_chain(&chain, 500), 1);
+        assert!(d.is_empty());
+        assert_eq!(d.select_primary_live(&chain, &[3; 32], 0, None, 500).unwrap_err(), DiscoveryError::NoHealthyWorker);
     }
 }

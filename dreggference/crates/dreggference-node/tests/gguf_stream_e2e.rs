@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::channel::StreamAnswer;
 use dreggference_node::dsketch::{
-    build_direct_dsketch_from_ptq1, direct_dsketch_entry_name, DsketchReader,
+    build_direct_dsketch_from_ptq1, direct_dsketch_entry_name, DsketchReader, SketchMacKey,
 };
 use dreggference_node::gguf_import::{import_gguf, ImportManifest};
 use dreggference_node::http_node::{
@@ -34,8 +34,9 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
     let dir = tempfile::tempdir().unwrap();
     let sketch_path = dir.path().join("model.dsketch");
     let params = security.stream_profile().params();
-    build_direct_dsketch_from_ptq1(&sketch_path, &params, &STREAM_CRS, 1, &[worker.clone()]).unwrap();
-    let loaded = DsketchReader::open(&sketch_path)
+    let sketch_key = SketchMacKey::from_secret(&[0x52; 32]);
+    build_direct_dsketch_from_ptq1(&sketch_path, &sketch_key, &params, &STREAM_CRS, 1, &[worker.clone()]).unwrap();
+    let loaded = DsketchReader::open(&sketch_path, &sketch_key)
         .unwrap()
         .load_direct(&direct_dsketch_entry_name(0))
         .unwrap();
@@ -92,6 +93,7 @@ fn stream_roundtrip(tiles_path: &Path, k: u32, n: u32, security: SecurityTier) {
                 min_slot: 0,
                 m_rows: 1,
                 session_id: Some(sid),
+                qauth: None,
                 query,
             },
         )

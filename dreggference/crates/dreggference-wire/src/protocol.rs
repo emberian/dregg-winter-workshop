@@ -30,6 +30,12 @@ pub const TOKEN_PROGRAM_ID: [u8; 32] = [
 /// Native SOL sentinel payment mint (`[0u8; 32]`).
 pub const NATIVE_SOL_MINT: [u8; 32] = [0u8; 32];
 
+/// Associated Token Account Program ID: `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`.
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: [u8; 32] = [
+    140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
+    255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89,
+];
+
 /// Solana native Ed25519 precompile ID: `Ed25519SigVerify111111111111111111111111111`.
 pub const ED25519_PROGRAM_ID: [u8; 32] = [
     3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39,
@@ -68,17 +74,46 @@ pub const COLUMN_REVIEW_SLOTS: u64 = 1_500;
 /// Below this many already-active disputes, opening another costs exactly the base bond.
 pub const DISPUTE_ESCALATION_THRESHOLD: u32 = 4;
 
+/// Largest multiple of the base bond the escalator charges (GLM-PE-A-1).
+///
+/// `active_disputes` counts every open case against the operator, including cases the operator
+/// opens against itself from its own tabs (a self-dispute costs it only locked capital: an
+/// exonerated or expired challenger bond is forfeited to the worker, that is, back to itself).
+/// Without a cap a guilty operator could open `N` such cases and price the honest victim's
+/// challenge at `base * (1 + N)`. With it the victim's bond never exceeds `16 * base`
+/// (`0.16 SOL`), while a griefer opening fake cases against an honest worker still pays the
+/// capped rate on every case past the twentieth.
+pub const DISPUTE_ESCALATION_MAX_MULTIPLIER: u64 = 16;
+
 /// Anti-grief bond for the next `OPEN_BOND_DISPUTE`. From four active disputes onward the linear
-/// escalator charges `base * (1 + active_disputes)`, so fifty concurrent fake cases no longer cost
-/// a flat cent-scale fee each. The Dispute58 PDA escrows this full amount: a winning challenger
-/// gets it all back plus the slash bounty; an exonerated/expired challenger forfeits it to the worker.
+/// escalator charges `base * (1 + active_disputes)`, capped at
+/// [`DISPUTE_ESCALATION_MAX_MULTIPLIER`]` * base`, so fifty concurrent fake cases no longer cost a
+/// flat cent-scale fee each and no count of cases the operator opens itself can price an honest
+/// challenger out. The Dispute58 PDA escrows this full amount: a winning challenger gets it all
+/// back plus the slash bounty; an exonerated/expired challenger forfeits it to the worker.
 pub fn required_challenger_bond_lamports(active_disputes: u32) -> Option<u64> {
     let multiplier = if active_disputes >= DISPUTE_ESCALATION_THRESHOLD {
-        1u64.checked_add(u64::from(active_disputes))?
+        1u64.checked_add(u64::from(active_disputes))?.min(DISPUTE_ESCALATION_MAX_MULTIPLIER)
     } else {
         1
     };
     COLUMN_BOND_LAMPORTS.checked_mul(multiplier)
+}
+
+/// The bond `OPEN_BOND_DISPUTE` escrows from `challenger` against an operator with
+/// `active_disputes` open cases, on a receipt whose `QAUTH` the tab client `client` signed.
+///
+/// The client the receipt was served to is the first party to a fraud on it, and its challenge
+/// always costs the base bond: `active_disputes` is the operator's to inflate (cases from its own
+/// Sybil tabs), so escalating on it would let a guilty operator price its own victims out
+/// (GLM-PE-A-1). Third-party finders pay the escalated bond, capped at
+/// [`DISPUTE_ESCALATION_MAX_MULTIPLIER`]` * base`.
+pub fn challenger_bond_for(active_disputes: u32, challenger: &[u8; 32], client: &[u8; 32]) -> Option<u64> {
+    if challenger == client {
+        Some(COLUMN_BOND_LAMPORTS)
+    } else {
+        required_challenger_bond_lamports(active_disputes)
+    }
 }
 
 /// Default bond-direct receipt challenge window (`~1.6 h` at `400 ms/slot`).
@@ -87,6 +122,12 @@ pub const DEFAULT_DISPUTE_OPEN_SLOTS: u64 = 14_400;
 /// The fastest bond-direct open is seven sequential transactions (ML-DSA-44 job open, four
 /// writes, one step, `OPEN_BOND_DISPUTE`); a window below this cannot fit them under congestion.
 pub const MIN_DISPUTE_WINDOW_SLOTS: u64 = 1_500;
+/// Shortest `ProtocolConfig::challenge_window_slots` the program itself accepts in `INIT_CONFIG`
+/// and `UPDATE_CONFIG` (GLM-PE-A-2b). A `0`/`1`-slot window makes every receipt unchallengeable
+/// in practice (the open is seven sequential transactions). The operator tooling holds the
+/// production floor [`MIN_DISPUTE_WINDOW_SLOTS`]; this on-chain floor stays low enough for the
+/// LiteSVM harnesses (`16`-slot windows) and still fits the seven transactions at one per slot.
+pub const MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS: u64 = 16;
 /// Settlement cushion after a `Dispute58` verdict (`150` slots).
 pub const COURT_SETTLE_CUSHION_SLOTS: u64 = 150;
 /// Longest `Dispute58` case (three worker turns, four challenger turns) plus the settlement
@@ -138,7 +179,8 @@ pub mod disc {
 /// [`crate::receipt::ix`], anon pool `17..=21`, `Ed448` identity and fraud slashing `22..=25` in
 /// [`crate::ed448_slash::ix`], `DRGTAB01` escrows `26..=29` in [`crate::tab_escrow::ix`],
 /// `ZkSpineVault` and spine tips `80..=90` in [`crate::spine_vault::ix`]), and the authority's
-/// parameter updates `7..=8`. Opcodes `9..=13` are unassigned.
+/// parameter updates `7..=8`, `DISPUTE_UNDECODABLE_SCALE` `9` and `CLOSE_OPERATOR` `10`. Opcodes
+/// `11..=13` are unassigned.
 pub mod ix {
     pub const INIT_CONFIG: u8 = 0;
     pub const REGISTER_MODEL: u8 = 1;
@@ -151,6 +193,15 @@ pub mod ix {
     pub const UPDATE_CONFIG: u8 = 7;
     /// [`super::UpdateModelRecordArgs`]; accounts `[signer, config, model (w)]`.
     pub const UPDATE_MODEL_RECORD: u8 = 8;
+    /// Permissionless: one `F16Scaled` weight block whose scale does not decode, proven in the
+    /// model's committed matrix, stops new tabs on the model (FPASS-2-03); accounts
+    /// `[model (w)]`, body `matrix_idx u32 | col_j u32 | g u32 | w_block[28] |
+    /// (num_layers > 1: ManifestEntry | manifest path) | wcol path | wmat path`.
+    pub const DISPUTE_UNDECODABLE_SCALE: u8 = 9;
+    /// The operator closes its fully drained bond and reclaims every lamport of rent its
+    /// operator accounts hold, once [`super::OperatorBond::close_block`] is `None`. Accounts
+    /// [`super::close_operator_accounts`]; empty body.
+    pub const CLOSE_OPERATOR: u8 = 10;
     pub const INIT_ANON_POOL: u8 = 17;
     pub const DEPOSIT_ANON_POOL_LEAF: u8 = 18;
     pub const OPEN_ANON_POOL_TAB: u8 = 19;
@@ -237,6 +288,10 @@ pub enum DreggError {
     /// `ROTATE_OPERATOR_NODE_ID` before the previous rotation's cooldown and slashing window
     /// both elapsed.
     NodeRotationCooldown = 58,
+    /// `CLOSE_OPERATOR` on a bond that still holds or owes stake, has open disputes, is inside
+    /// a tab or dispute withdraw lock, or whose replaced node keys are still slashable
+    /// ([`OperatorBond::close_block`]); or an operator job account that is not the operator's own.
+    OperatorNotClosable = 59,
     /// `ZkSpineVault`, spine tip, challenge or payout record missing, malformed, at the wrong
     /// address, or created with degenerate rules.
     SpineVaultInvalid = 80,
@@ -721,8 +776,68 @@ pub struct OperatorBond {
     pub last_clean_epoch: u64,
 }
 
+/// Account order of `CLOSE_OPERATOR` ([`ix::CLOSE_OPERATOR`]).
+///
+/// `vault` is the bond's Token-2022 `$DREGG` vault: any balance it still holds (a donation, or
+/// dust left after a slash; the bond itself accounts for none of it once drained) moves to
+/// `operator_dregg` first, so a third party cannot pin the account open by sending it one atom.
+/// `node_id`, `pop_job` and `rotate_job` are the operator's `[nodeid, operator]` identity and its
+/// own registration / rotation proof-of-possession jobs; each may be empty and is closed when not.
+pub mod close_operator_accounts {
+    pub const OPERATOR: usize = 0;
+    pub const CONFIG: usize = 1;
+    pub const BOND: usize = 2;
+    pub const VAULT: usize = 3;
+    pub const OPERATOR_DREGG: usize = 4;
+    pub const DREGG_MINT: usize = 5;
+    pub const TOKEN_2022: usize = 6;
+    pub const NODE_ID: usize = 7;
+    pub const POP_JOB: usize = 8;
+    pub const ROTATE_JOB: usize = 9;
+    pub const LEN: usize = 10;
+}
+
+/// Why `CLOSE_OPERATOR` refuses to close a bond ([`OperatorBond::close_block`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseOperatorBlock {
+    /// Stake is still bonded: `unbond` it first.
+    Bonded(u64),
+    /// An unbond is still pending: `withdraw-unbond` it first.
+    Unbonding(u64),
+    /// Disputes or fraud jobs against the operator are still open.
+    OpenDisputes(u32),
+    /// A tab or court lock holds the bond until this slot.
+    WithdrawLocked(u64),
+    /// Evidence signed by the node keys the last rotation replaced convicts until this slot.
+    ReplacedKeysSlashable(u64),
+}
+
 impl OperatorBond {
     pub const LEN: usize = 8 + 32 * 2 + 8 * 6 + 16 + 4 * 3 + 8 + 4 + 8;
+
+    /// `None` if `CLOSE_OPERATOR` closes this bond at `slot`, else the first reason it does not.
+    /// `replaced_keys_valid_until` is the operator identity's `prev_valid_until_slot` (`0` with no
+    /// identity or no rotation). The program and the operator tooling both decide with this.
+    pub fn close_block(&self, replaced_keys_valid_until: u64, slot: u64) -> Option<CloseOperatorBlock> {
+        if self.bonded_amount != 0 {
+            return Some(CloseOperatorBlock::Bonded(self.bonded_amount));
+        }
+        if self.unbonding_amount != 0 {
+            return Some(CloseOperatorBlock::Unbonding(self.unbonding_amount));
+        }
+        let open = self.active_disputes.saturating_add(self.active_challenges);
+        if open != 0 {
+            return Some(CloseOperatorBlock::OpenDisputes(open));
+        }
+        let locked = self.withdraw_locked_until_slot.max(self.unbond_ready_slot);
+        if slot < locked {
+            return Some(CloseOperatorBlock::WithdrawLocked(locked));
+        }
+        if slot < replaced_keys_valid_until {
+            return Some(CloseOperatorBlock::ReplacedKeysSlashable(replaced_keys_valid_until));
+        }
+        None
+    }
 
     pub fn can_compound(&self) -> bool {
         self.active != 0 && self.unbonding_amount == 0 && self.auto_compound != 0
@@ -1449,6 +1564,62 @@ fn read_u128(src: &[u8], o: &mut usize) -> u128 {
 mod tests {
     use super::*;
 
+    fn drained_bond() -> OperatorBond {
+        OperatorBond {
+            operator: [1; 32],
+            vault: [2; 32],
+            bonded_amount: 0,
+            unbonding_amount: 0,
+            unbond_requested_slot: 0,
+            unbond_ready_slot: 0,
+            withdraw_locked_until_slot: 900,
+            epochs_clean: 3,
+            reputation_weight: 0,
+            slashed_count: 0,
+            active_challenges: 0,
+            active_disputes: 0,
+            total_slashed: 0,
+            auto_compound: 0,
+            active: 0,
+            bump: 255,
+            vault_bump: 254,
+            last_clean_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn close_operator_waits_for_every_stake_dispute_lock_and_key_window() {
+        let b = drained_bond();
+        assert_eq!(b.close_block(0, 900), None);
+        assert_eq!(b.close_block(0, 899), Some(CloseOperatorBlock::WithdrawLocked(900)));
+        assert_eq!(
+            b.close_block(1_000, 999),
+            Some(CloseOperatorBlock::ReplacedKeysSlashable(1_000))
+        );
+        assert_eq!(b.close_block(1_000, 1_000), None);
+        assert_eq!(
+            OperatorBond { bonded_amount: 1, ..b }.close_block(0, u64::MAX),
+            Some(CloseOperatorBlock::Bonded(1))
+        );
+        assert_eq!(
+            OperatorBond { unbonding_amount: 7, ..b }.close_block(0, u64::MAX),
+            Some(CloseOperatorBlock::Unbonding(7))
+        );
+        assert_eq!(
+            OperatorBond { active_disputes: 1, ..b }.close_block(0, u64::MAX),
+            Some(CloseOperatorBlock::OpenDisputes(1))
+        );
+        assert_eq!(
+            OperatorBond { active_challenges: 2, ..b }.close_block(0, u64::MAX),
+            Some(CloseOperatorBlock::OpenDisputes(2))
+        );
+        // A pending unbond's cooldown also holds the close, even if the lock field is lower.
+        assert_eq!(
+            OperatorBond { unbond_ready_slot: 2_000, ..b }.close_block(0, 1_999),
+            Some(CloseOperatorBlock::WithdrawLocked(2_000))
+        );
+    }
+
     #[test]
     fn challenger_bond_stays_flat_below_four_then_escalates_linearly() {
         for active in 0..DISPUTE_ESCALATION_THRESHOLD {
@@ -1459,12 +1630,41 @@ mod tests {
             Some(5 * COLUMN_BOND_LAMPORTS)
         );
         assert_eq!(
-            required_challenger_bond_lamports(50),
-            Some(51 * COLUMN_BOND_LAMPORTS)
+            required_challenger_bond_lamports(15),
+            Some(DISPUTE_ESCALATION_MAX_MULTIPLIER * COLUMN_BOND_LAMPORTS)
         );
+    }
+
+    /// GLM-PE-A-1: an operator opening `N` cases against itself cannot raise an honest
+    /// challenger's bond past the cap, whatever `N`.
+    #[test]
+    fn self_opened_disputes_cannot_price_out_an_honest_challenger() {
+        let cap = DISPUTE_ESCALATION_MAX_MULTIPLIER * COLUMN_BOND_LAMPORTS;
+        for n in [16u32, 50, 1_000, u32::MAX] {
+            assert_eq!(required_challenger_bond_lamports(n), Some(cap), "{n}");
+        }
+        // Monotone and never above the cap.
+        let mut prev = 0;
+        for n in 0..200u32 {
+            let b = required_challenger_bond_lamports(n).unwrap();
+            assert!(b >= prev && b <= cap);
+            prev = b;
+        }
+    }
+
+    /// GLM-PE-A-1: the receipt's own client (the party a fraud on it wrongs) always pays the base
+    /// bond, however many cases the operator has had opened on itself; third parties pay the
+    /// capped escalation.
+    #[test]
+    fn the_receipts_own_client_challenges_at_the_base_bond() {
+        let (client, finder) = ([7u8; 32], [8u8; 32]);
+        for n in [0u32, 3, 4, 50, u32::MAX] {
+            assert_eq!(challenger_bond_for(n, &client, &client), Some(COLUMN_BOND_LAMPORTS));
+            assert_eq!(challenger_bond_for(n, &finder, &client), required_challenger_bond_lamports(n));
+        }
         assert_eq!(
-            required_challenger_bond_lamports(u32::MAX),
-            COLUMN_BOND_LAMPORTS.checked_mul(1 + u64::from(u32::MAX))
+            challenger_bond_for(1_000, &finder, &client),
+            Some(DISPUTE_ESCALATION_MAX_MULTIPLIER * COLUMN_BOND_LAMPORTS)
         );
     }
 

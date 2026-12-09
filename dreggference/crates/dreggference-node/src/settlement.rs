@@ -60,7 +60,7 @@ use solana_signer::Signer;
 use spl_token_2022_interface::state::Mint;
 use thiserror::Error;
 
-use crate::chain::{derive_ata, ChainClient, ChainError};
+use crate::chain::{derive_ata, missing_ata_ixs, ChainClient, ChainError};
 
 pub use dreggference_wire::pay_channel::{channel_payer, channel_verifier, release_commitment};
 
@@ -174,7 +174,7 @@ pub trait SettlementBackend {
 /// Vaults of `dreggference-program`, as `signer`: SOL vaults, or the vaults of one SPL /
 /// Token-2022 mint. A token vault moves tokens through associated token accounts: the signer's
 /// for its own deposits and withdrawals, and for a settlement those of the payee, the treasury
-/// and the split recipient, which must exist.
+/// and the split recipient, which a settlement creates (paid by the signer) when missing.
 pub struct SolanaSettlementBackend<C: ChainClient> {
     pub client: C,
     program: Address,
@@ -318,6 +318,54 @@ impl<C: ChainClient> SolanaSettlementBackend<C> {
     }
 }
 
+/// `SETTLE_PAY_CHANNEL` of `args` on the channel `(vault_address, channel_id)`, for a token vault
+/// preceded by the creation of each recipient token account it may pay that does not exist yet,
+/// funded by `fee_payer` (GLM-PE-U-7). The program pays a token settlement only into existing
+/// token accounts owned by the payee, the treasury and the split recipient, so the first USDC
+/// settlement to a payee that never held USDC would revert without them. A treasury account is
+/// created only when the vault pays a fee (not on a `$DREGG` vault) and a split recipient's only
+/// when the channel splits. `channel` is the channel as it is on chain before this settlement.
+/// One builder for every path that settles: the vault CLI, a payee's watcher, the backend.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_pay_channel_ixs<C: ChainClient + ?Sized>(
+    chain: &C,
+    program: &Address,
+    fee_payer: &Address,
+    vault_address: &Address,
+    vault: &UserVault,
+    channel_id: &Id32,
+    channel: &PayChannel,
+    cfg: &dreggference_wire::protocol::ProtocolConfig,
+    token: Option<TabToken>,
+    args: &SettleChannelArgs,
+) -> Result<Vec<Instruction>, ChainError> {
+    let payee = Address::new_from_array(channel.payee);
+    let treasury = Address::new_from_array(cfg.builder_treasury);
+    let split = (channel.split_bps != 0).then(|| Address::new_from_array(channel.split_recipient));
+    // A token vault pays each recipient at its associated token account.
+    let pays = |wallet: Address| token.map_or(wallet, |t| derive_ata(&wallet, &t.mint, &t.token_program));
+    let payees = ChannelPayees {
+        owner: Address::new_from_array(vault.owner),
+        payee: pays(payee),
+        treasury: pays(treasury),
+        split: split.map(pays),
+        payee_authority: payee,
+    };
+    let settle = ix_settle_pay_channel(program, vault_address, channel_id, &payees, args, token);
+    let Some(t) = token else {
+        return Ok(vec![settle]);
+    };
+    let mut wallets = vec![payee];
+    if vault.asset != cfg.dregg_mint && cfg.treasury_bps != 0 {
+        wallets.push(treasury);
+    }
+    wallets.extend(split);
+    // No explicit compute limit: the default budget grows by 200k CU per instruction.
+    let mut ixs = missing_ata_ixs(chain, fee_payer, &t.mint, &t.token_program, &wallets)?;
+    ixs.push(settle);
+    Ok(ixs)
+}
+
 impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
     fn settle_dom(&self) -> Id32 {
         self.program.to_bytes()
@@ -420,18 +468,7 @@ impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
         }
         let cfg = self.client.fetch_config(&self.program)?;
         let token = self.token_of(&vault)?;
-        // A token vault pays each recipient at its associated token account.
-        let pays = |recipient: &Id32| {
-            let recipient = Address::new_from_array(*recipient);
-            token.map_or(recipient, |token| derive_ata(&recipient, &token.mint, &token.token_program))
-        };
-        let payees = ChannelPayees {
-            owner: Address::new_from_array(vault.owner),
-            payee: pays(&channel.payee),
-            treasury: pays(&cfg.builder_treasury),
-            split: (channel.split_bps != 0).then(|| pays(&channel.split_recipient)),
-            payee_authority: Address::new_from_array(channel.payee),
-        };
+        let before = channel;
         // The program runs this same transition; running it here first gives the outcome and
         // keeps a voucher the program would refuse from costing a transaction.
         let fee_bps = if vault.asset == cfg.dregg_mint { 0 } else { cfg.treasury_bps };
@@ -448,7 +485,19 @@ impl<C: ChainClient> SettlementBackend for SolanaSettlementBackend<C> {
         let args = SettleChannelArgs::new(voucher.tick, voucher.preimage, release, voucher.path())
             .ok_or(SettlementError::Unexpected("voucher path longer than a segment allows"))?;
         let address = Address::new_from_array(*vault_id);
-        self.send(ix_settle_pay_channel(&self.program, &address, channel_id, &payees, &args, token))?;
+        let ixs = settle_pay_channel_ixs(
+            &self.client,
+            &self.program,
+            &self.signer.pubkey(),
+            &address,
+            &vault,
+            channel_id,
+            &before,
+            &cfg,
+            token,
+            &args,
+        )?;
+        self.client.send_and_confirm(&ixs, &self.signer, &[&self.signer])?;
         Ok(settled)
     }
 
@@ -818,11 +867,21 @@ mod tests {
         fn send_and_confirm(
             &mut self,
             ixs: &[Instruction],
-            _payer: &Keypair,
-            _signers: &[&Keypair],
+            _payer: &dyn Signer,
+            _signers: &[&dyn Signer],
         ) -> Result<TxReceipt, ChainError> {
+            let opcode = ixs.last().unwrap().data[0];
+            if !matches!(
+                opcode,
+                pq_ix::OPEN_MLDSA_RECEIPT_JOB
+                    | pq_ix::WRITE_MLDSA_RECEIPT_JOB
+                    | pq_ix::STEP_MLDSA_RECEIPT_JOB
+                    | pq_ix::CLOSE_MLDSA_RECEIPT_JOB
+            ) {
+                return Err(ChainError::Rpc("evidence staging reached".into()));
+            }
             self.sent.push(ixs.to_vec());
-            match ixs.last().unwrap().data[0] {
+            match opcode {
                 pq_ix::OPEN_MLDSA_RECEIPT_JOB => {
                     self.present = true;
                     self.header.state = job_state::WRITING;
@@ -880,11 +939,52 @@ mod tests {
         (SolanaSettlementBackend::new(client, program, signer), program, worker, digest)
     }
 
+    fn job_evidence(worker: &Address) -> InstantSlash {
+        InstantSlash {
+            dispute: OpenBondDisputeArgs {
+                receipt: StreamReceipt {
+                    tab: [0; 32],
+                    worker: worker.to_bytes(),
+                    model_id: 1,
+                    matrix_idx: 0,
+                    m_rows: 1,
+                    seq: 1,
+                    issued_slot: 1,
+                    query_root: [1; 32],
+                    ksk_root: [2; 32],
+                    y_root: [3; 32],
+                    b_star_root: [4; 32],
+                    fee: 1,
+                },
+                client_pubkey: [0; 32],
+                min_slot: 0,
+                worker_binding: None,
+                manifest: None,
+                h_manifest: None,
+                b_star_opening: None,
+            },
+            attestation: PqAttestation::UNSIGNED,
+            opening: Vec::new(),
+            classical: Some(ClassicalReceiptSigs {
+                client_qauth: [0; 64],
+                worker_attest: Some([0; 64]),
+                tab_payer: None,
+            }),
+        }
+    }
+
     #[test]
     fn instant_slash_resumes_the_real_mldsa_job_phase() {
         let attestation = PqAttestation::UNSIGNED;
-        let (mut accepted, program, worker, digest) = job_backend(job_state::ACCEPTED, true);
-        accepted.drive_mldsa_job(&worker, &digest, &attestation).unwrap();
+        let (mut accepted, program, worker, _digest) = job_backend(job_state::ACCEPTED, true);
+        let evidence = job_evidence(&worker);
+        accepted.client.header.receipt_digest = evidence.dispute.receipt_digest(sha256);
+        let error = accepted.submit_instant_slash(&evidence).unwrap_err();
+        assert!(matches!(
+            error,
+            SettlementError::Chain(ChainError::Rpc(ref message))
+                if message == "evidence staging reached"
+        ));
         assert!(accepted.client.opcodes(&program).is_empty());
 
         let (mut running, program, worker, digest) = job_backend(job_state::RUNNING, true);

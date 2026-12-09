@@ -7,15 +7,23 @@
 //! time, never the weights and never the whole file.
 //!
 //! ```text
-//! "DRGSKT04" | version u32 | reserved u32
-//! entry bodies, back to back
+//! "DRGSKT04" | version u32 (= 2) | reserved u32 | file_id [32]
+//! entry bodies, back to back; the last is "@provenance" (CRS seed + one WeightBinding per matrix)
 //! index:  count x { name_len u16 | name | kind u8 | offset u64 | len u64 | BLAKE3(entry) [32] }
-//! footer: index_offset u64 | index_len u64 | count u32 | reserved u32 | BLAKE3(index) [32] | "DRGSKT04"
+//! footer: index_offset u64 | index_len u64 | count u32 | reserved u32 | MAC [32] | "DRGSKT04"
 //! ```
+//!
+//! `MAC` is keyed BLAKE3 under this client's [`SketchMacKey`] (a 32-byte secret in a `0600` file
+//! that never leaves the client) over header, footer fields and index. Entry digests sit in the
+//! index, so the MAC authenticates every body: a planted or swapped file with the same format but
+//! different probes fails it and is refused. The provenance entry records the public matrix seed
+//! and, per logical matrix, the weight digest and the `Dispute58` `W` root the sketch was built
+//! from, which [`SketchProvenance::check_model_record`] compares with the on-chain
+//! `ModelRecord.w_mat_root` before any query.
 //!
 //! The file holds private probes. A sketch that retires (first relation failure) must not come back on
 //! reload: [`retire_entry`] overwrites that entry's body with zeros in place, after which it loads as
-//! [`DsketchError::Retired`].
+//! [`DsketchError::Retired`]. A [`SketchBank`] keeps its retirement mask under a separate keyed tag.
 //!
 //! [`build_dsketch_from_gguf`] streams a GGUF one tensor at a time: read the tensor, quantize it, run the
 //! fused single-pass streaming packed setup and Horner-step adjoint
@@ -30,6 +38,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -42,10 +51,17 @@ use dark_pouw::stream_reinspire::{
     StreamReject, StreamSession,
 };
 use dark_pouw::xof::{Digest, SeedSource};
+use dreggference_wire::protocol::ModelRecord;
+use dreggference_wire::receipt::{manifest_root, manifest_root_from_path, sha256, ManifestEntry};
+use rand_core::{OsRng, RngCore};
 use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::verified_receipt::{sketch_verify_packed, SketchVerifiedOutput};
 
 use crate::gguf_import::{
-    quantize_ptq1_columns, quantize_q4_0_columns, GgufHeader, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
+    quantize_ptq1_columns, quantize_q4_0_columns, transcode_tensor, w_matrix_root, w_matrix_root_from_ptq1_tiles,
+    GgufHeader, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
 };
 use crate::inference::{InferenceError, Ptq1MatrixWorker, StreamReinsPireServer};
 use crate::worker_ed448::WorkerStreamReceipt;
@@ -53,15 +69,20 @@ use crate::worker_ed448::WorkerStreamReceipt;
 /// Magic of the indexed, seekable cache, built in under `32 MiB` with one layer in memory at a
 /// time. `DRGSKT03` was retired: all production readers and writers use this container.
 pub const DSKETCH_MAGIC: [u8; 8] = *b"DRGSKT04";
-const DSKETCH_VERSION: u32 = 1;
-const HEADER_LEN: u64 = 16;
+/// Version 2: keyed container MAC, per-file identity, weight-commitment provenance entry, and
+/// authenticated sketch-bank retirement state. Version 1 files (unkeyed digests) are refused.
+const DSKETCH_VERSION: u32 = 2;
+const FILE_ID_LEN: usize = 32;
+const HEADER_LEN: u64 = 16 + FILE_ID_LEN as u64;
 const FOOTER_LEN: u64 = 8 + 8 + 4 + 4 + 32 + 8;
 const ENTRY_DIGEST_CONTEXT: &str = "DRGSKT04 entry v1";
-const INDEX_DIGEST_CONTEXT: &str = "DRGSKT04 index v1";
 /// Largest entry accepted on read (a `Standard128`, `R = 16`, `n_cols = 16384` record is ~70 MiB).
 pub const DSKETCH_MAX_ENTRY_BYTES: u64 = 256 << 20;
 const DSKETCH_MAX_ENTRIES: u32 = 1 << 16;
 const DSKETCH_MAX_NAME: usize = 1024;
+/// Name of the mandatory provenance entry every version-2 container carries.
+pub const DSKETCH_PROVENANCE_ENTRY: &str = "@provenance";
+const PROVENANCE_MAGIC: [u8; 8] = *b"DRGSKPV2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -72,6 +93,8 @@ pub enum DsketchKind {
     Packed = 2,
     /// Fixed-size mutable retirement state of one multi-slot packed sketch bank.
     SketchBankState = 3,
+    /// [`SketchProvenance`]: the CRS seed and the weight commitment every entry was built from.
+    Provenance = 4,
 }
 
 impl DsketchKind {
@@ -80,6 +103,7 @@ impl DsketchKind {
             1 => Some(Self::Direct),
             2 => Some(Self::Packed),
             3 => Some(Self::SketchBankState),
+            4 => Some(Self::Provenance),
             _ => None,
         }
     }
@@ -91,6 +115,10 @@ pub enum DsketchError {
     Io(#[from] std::io::Error),
     #[error("DRGSKT04: {0}")]
     Format(&'static str),
+    #[error("DRGSKT04: container MAC mismatch (not built under this client's sketch key, or modified)")]
+    Unauthenticated,
+    #[error("DRGSKT04 sketch key {path:?}: {reason}")]
+    Key { path: PathBuf, reason: String },
     #[error("DRGSKT04: no entry named {0:?}")]
     Missing(String),
     #[error("DRGSKT04: entry {0:?} was retired")]
@@ -109,6 +137,351 @@ pub enum DsketchError {
     Inference(#[from] InferenceError),
 }
 
+// ============================================================================
+// Client-local sketch MAC key
+// ============================================================================
+
+/// Length of the client-local secret a [`SketchMacKey`] is derived from.
+pub const SKETCH_SECRET_LEN: usize = 32;
+/// File name of the auto-created secret inside [`default_state_dir`].
+pub const SKETCH_KEYFILE_NAME: &str = "sketch-mac.key";
+const CONTAINER_MAC_CONTEXT: &str = "dreggference DRGSKT04 v2 container MAC";
+const BANK_TAG_CONTEXT: &str = "dreggference DRGSBK02 retirement-state tag";
+
+/// Keys under which this client authenticates every sketch container it trusts. Derived from one
+/// 32-byte secret that never leaves the client, with one domain-separated subkey per use: the
+/// container MAC (header, file identity, index and so every entry digest) and the sketch-bank
+/// retirement tag. A file built under another key, or edited after the build, is refused.
+#[derive(Clone)]
+pub struct SketchMacKey {
+    container: Zeroizing<[u8; 32]>,
+    bank: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for SketchMacKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SketchMacKey(..)")
+    }
+}
+
+/// Per-user state directory for client secrets: `$DREGG_STATE_DIR`, else
+/// `$XDG_STATE_HOME/dreggference`, else `$HOME/.local/state/dreggference`. Created `0700`; an
+/// existing directory must be owned by this user and not group- or world-writable.
+pub fn default_state_dir() -> Result<PathBuf, DsketchError> {
+    let dir = if let Some(d) = std::env::var_os("DREGG_STATE_DIR").filter(|d| !d.is_empty()) {
+        PathBuf::from(d)
+    } else if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+        PathBuf::from(d).join("dreggference")
+    } else if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        PathBuf::from(h).join(".local/state/dreggference")
+    } else {
+        return Err(DsketchError::Format("no DREGG_STATE_DIR, XDG_STATE_HOME or HOME for the sketch key"));
+    };
+    let key_err = |reason: String| DsketchError::Key { path: dir.clone(), reason };
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let md = std::fs::symlink_metadata(&dir)?;
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !md.is_dir() || md.uid() != uid || md.mode() & 0o022 != 0 {
+        return Err(key_err("state directory is not a directory owned by this user, or is group/world-writable".into()));
+    }
+    Ok(dir)
+}
+
+impl SketchMacKey {
+    /// Derive the subkeys from a 32-byte client secret.
+    pub fn from_secret(secret: &[u8; SKETCH_SECRET_LEN]) -> Self {
+        Self {
+            container: Zeroizing::new(blake3::derive_key(CONTAINER_MAC_CONTEXT, secret)),
+            bank: Zeroizing::new(blake3::derive_key(BANK_TAG_CONTEXT, secret)),
+        }
+    }
+
+    /// The key at `keyfile` (`--sketch-keyfile`), or the auto-created
+    /// `<default_state_dir>/sketch-mac.key` when `None`. Only a missing default keyfile is
+    /// created; an explicit path must already exist.
+    pub fn load_or_create(keyfile: Option<&Path>) -> Result<Self, DsketchError> {
+        match keyfile {
+            Some(path) => Self::load(path),
+            None => {
+                let path = default_state_dir()?.join(SKETCH_KEYFILE_NAME);
+                match Self::load(&path) {
+                    Err(DsketchError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Self::create(&path),
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// Read a secret file: a regular file (never a symlink) of exactly 32 bytes, owned by this
+    /// user, with no group or world permission bits.
+    pub fn load(path: &Path) -> Result<Self, DsketchError> {
+        let key_err = |reason: &str| DsketchError::Key { path: path.to_path_buf(), reason: reason.into() };
+        let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+        let md = f.metadata()?;
+        // SAFETY: `geteuid` has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !md.is_file() {
+            return Err(key_err("not a regular file"));
+        }
+        if md.uid() != uid {
+            return Err(key_err("not owned by this user"));
+        }
+        if md.mode() & 0o077 != 0 {
+            return Err(key_err("group- or world-accessible; chmod 600"));
+        }
+        if md.len() != SKETCH_SECRET_LEN as u64 {
+            return Err(key_err("must hold exactly 32 bytes"));
+        }
+        let mut secret = Zeroizing::new([0u8; SKETCH_SECRET_LEN]);
+        f.read_exact(&mut secret[..])?;
+        Ok(Self::from_secret(&secret))
+    }
+
+    /// Create a fresh `0600` secret at `path` (refusing to replace anything), `fsync` it and its
+    /// directory. A concurrent creator that wins the race is loaded instead.
+    pub fn create(path: &Path) -> Result<Self, DsketchError> {
+        let mut secret = Zeroizing::new([0u8; SKETCH_SECRET_LEN]);
+        OsRng.fill_bytes(&mut secret[..]);
+        let opened = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path);
+        let mut f = match opened {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Self::load(path),
+            Err(e) => return Err(e.into()),
+        };
+        f.write_all(&secret[..])?;
+        f.sync_all()?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        File::open(dir)?.sync_all()?;
+        Ok(Self::from_secret(&secret))
+    }
+
+    fn container_mac(&self, header: &[u8], footer_prefix: &[u8], index: &[u8]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_keyed(&self.container);
+        h.update(header).update(footer_prefix).update(index);
+        h.finalize().into()
+    }
+
+    fn bank_tag(&self, state_head: &[u8], file_id: &[u8; FILE_ID_LEN], entry_name: &str, mask: u64) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_keyed(&self.bank);
+        h.update(state_head)
+            .update(file_id)
+            .update(&(entry_name.len() as u64).to_le_bytes())
+            .update(entry_name.as_bytes())
+            .update(&mask.to_le_bytes());
+        h.finalize().into()
+    }
+}
+
+// ============================================================================
+// Weight-commitment provenance
+// ============================================================================
+
+/// The weight commitment one logical matrix entry was built from.
+///
+/// `w_mat_root` is the canonical `Dispute58` `W` matrix root (2-level SHA-256 tree over the
+/// court blocks of the `PTQ1_0` tiles, [`w_matrix_root_from_ptq1_tiles`]; a `+`-fused projection
+/// concatenates its parts' column roots), i.e. exactly what a registrar commits on chain as
+/// `ModelRecord.w_mat_root` for a one-matrix model or as `ManifestEntry.matrix_ptq1_root` of a
+/// multi-matrix manifest. It is `None` for a tensor with no court commitment (`Q4_0`).
+/// `w_digest` is the StreamReinsPIRe weight digest of the same integer matrix; every record
+/// loaded under this binding must carry it. `manifest_path` (empty for a cache that binds every
+/// matrix of its model) holds the `ModelManifest` sibling hashes proving this one matrix's entry
+/// under a multi-matrix model's `w_mat_root`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightBinding {
+    pub matrix_idx: u32,
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub w_digest: Digest,
+    pub w_mat_root: Option<[u8; 32]>,
+    pub manifest_path: Vec<[u8; 32]>,
+}
+
+/// Longest `ModelManifest` inclusion path (`512` matrices).
+const MAX_MANIFEST_PATH: usize = 9;
+
+/// The authenticated provenance entry of a version-2 container: the public matrix seed (CRS) and
+/// one [`WeightBinding`] per logical matrix name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SketchProvenance {
+    pub crs: Digest,
+    pub bindings: Vec<(String, WeightBinding)>,
+}
+
+impl SketchProvenance {
+    fn encode(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(48 + self.bindings.len() * 128);
+        o.extend_from_slice(&PROVENANCE_MAGIC);
+        o.extend_from_slice(&self.crs);
+        o.extend_from_slice(&(self.bindings.len() as u32).to_le_bytes());
+        for (name, b) in &self.bindings {
+            o.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            o.extend_from_slice(name.as_bytes());
+            o.extend_from_slice(&b.matrix_idx.to_le_bytes());
+            o.extend_from_slice(&b.dim_k.to_le_bytes());
+            o.extend_from_slice(&b.dim_n.to_le_bytes());
+            o.extend_from_slice(&b.w_digest);
+            match b.w_mat_root {
+                Some(root) => {
+                    o.push(1);
+                    o.extend_from_slice(&root);
+                }
+                None => o.push(0),
+            }
+            o.push(b.manifest_path.len() as u8);
+            for sib in &b.manifest_path {
+                o.extend_from_slice(sib);
+            }
+        }
+        o
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DsketchError> {
+        let bad = DsketchError::Format("bad provenance entry");
+        let mut src = body;
+        if take(&mut src, 8)? != PROVENANCE_MAGIC {
+            return Err(bad);
+        }
+        let crs: Digest = take(&mut src, 32)?.try_into().expect("32 bytes");
+        let count = u32::from_le_bytes(take(&mut src, 4)?.try_into().expect("4 bytes"));
+        if count > DSKETCH_MAX_ENTRIES {
+            return Err(bad);
+        }
+        let mut bindings = Vec::with_capacity(count as usize);
+        let mut names = HashSet::new();
+        for _ in 0..count {
+            let len = u16::from_le_bytes(take(&mut src, 2)?.try_into().expect("2 bytes")) as usize;
+            let name = std::str::from_utf8(take(&mut src, len)?).map_err(|_| DsketchError::Format("bad provenance entry"))?;
+            if name.is_empty() || len > DSKETCH_MAX_NAME || !names.insert(name.to_string()) {
+                return Err(DsketchError::Format("bad provenance entry"));
+            }
+            let u32_at = |s: &mut &[u8]| -> Result<u32, DsketchError> {
+                Ok(u32::from_le_bytes(take(s, 4)?.try_into().expect("4 bytes")))
+            };
+            let (matrix_idx, dim_k, dim_n) = (u32_at(&mut src)?, u32_at(&mut src)?, u32_at(&mut src)?);
+            let w_digest: Digest = take(&mut src, 32)?.try_into().expect("32 bytes");
+            let w_mat_root = match take(&mut src, 1)?[0] {
+                0 => None,
+                1 => Some(take(&mut src, 32)?.try_into().expect("32 bytes")),
+                _ => return Err(DsketchError::Format("bad provenance entry")),
+            };
+            let path_len = take(&mut src, 1)?[0] as usize;
+            if path_len > MAX_MANIFEST_PATH {
+                return Err(DsketchError::Format("bad provenance entry"));
+            }
+            let manifest_path = (0..path_len)
+                .map(|_| Ok(take(&mut src, 32)?.try_into().expect("32 bytes")))
+                .collect::<Result<Vec<[u8; 32]>, DsketchError>>()?;
+            bindings.push((
+                name.to_string(),
+                WeightBinding { matrix_idx, dim_k, dim_n, w_digest, w_mat_root, manifest_path },
+            ));
+        }
+        if !src.is_empty() {
+            return Err(DsketchError::Format("bad provenance entry"));
+        }
+        Ok(Self { crs, bindings })
+    }
+
+    pub fn binding(&self, name: &str) -> Option<&WeightBinding> {
+        self.bindings.iter().find(|(n, _)| n == name).map(|(_, b)| b)
+    }
+
+    /// The model-level weight commitment these bindings recompute: the single matrix's `W` root
+    /// for one binding, otherwise the SHA-256 `ModelManifest` root over
+    /// `ManifestEntry { matrix_idx, dim_k, dim_n, matrix_ptq1_root: w_mat_root }` in `matrix_idx`
+    /// order `0..count`. `None` when any matrix lacks a court commitment or the indices are not
+    /// exactly `0..count`.
+    pub fn model_w_mat_root(&self) -> Option<[u8; 32]> {
+        let mut entries = Vec::with_capacity(self.bindings.len());
+        for want in 0..self.bindings.len() as u32 {
+            let (_, b) = self.bindings.iter().find(|(_, b)| b.matrix_idx == want)?;
+            entries.push(ManifestEntry {
+                matrix_idx: want,
+                dim_k: b.dim_k,
+                dim_n: b.dim_n,
+                matrix_ptq1_root: b.w_mat_root?,
+            });
+        }
+        if entries.len() == 1 {
+            return Some(entries[0].matrix_ptq1_root);
+        }
+        manifest_root(sha256, &entries)
+    }
+
+    /// Refuse sketches built for another public matrix seed (deployment or CRS epoch).
+    pub fn require_crs(&self, crs: &Digest) -> Result<(), DsketchError> {
+        if &self.crs != crs {
+            return Err(DsketchError::Mismatch(
+                "cache was built under a different StreamReinsPIRe CRS seed (cluster genesis / CRS epoch)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse sketches whose weight commitment is not the on-chain `ModelRecord.w_mat_root`.
+    ///
+    /// One-matrix model: exactly one binding, with the registered dimensions and `W` root. A
+    /// multi-matrix model: either the bindings cover every matrix and recompute the manifest root,
+    /// or every binding carries a `ModelManifest` inclusion path from its entry to `w_mat_root`.
+    pub fn check_model_record(&self, record: &ModelRecord) -> Result<(), DsketchError> {
+        let refuse = |why: String| Err(DsketchError::Mismatch(format!("model {}: {why}", record.model_id)));
+        if record.w_mat_root == [0u8; 32] {
+            return refuse("no Dispute58 W commitment on chain".into());
+        }
+        if self.bindings.is_empty() || self.bindings.len() > record.num_layers as usize {
+            return refuse(format!("cache binds {} matrices, model registers {}", self.bindings.len(), record.num_layers));
+        }
+        if record.num_layers == 1 {
+            let b = &self.bindings[0].1;
+            if b.matrix_idx != 0 || b.dim_k != record.dim_k || b.dim_n != record.dim_n || !b.manifest_path.is_empty() {
+                return refuse(format!("cache matrix is {}x{}, model registers {}x{}", b.dim_k, b.dim_n, record.dim_k, record.dim_n));
+            }
+            return match b.w_mat_root {
+                Some(root) if root == record.w_mat_root => Ok(()),
+                Some(_) => refuse("cache weight commitment differs from the on-chain w_mat_root".into()),
+                None => refuse("cache matrix has no Dispute58 weight commitment".into()),
+            };
+        }
+        if self.bindings.len() == record.num_layers as usize && self.bindings.iter().all(|(_, b)| b.manifest_path.is_empty()) {
+            return match self.model_w_mat_root() {
+                Some(root) if root == record.w_mat_root => Ok(()),
+                Some(_) => refuse("cache weight commitment differs from the on-chain w_mat_root".into()),
+                None => refuse("cache carries no complete Dispute58 weight commitment".into()),
+            };
+        }
+        for (name, b) in &self.bindings {
+            let root = b.w_mat_root.ok_or_else(|| {
+                DsketchError::Mismatch(format!("model {}: matrix {name:?} has no Dispute58 weight commitment", record.model_id))
+            })?;
+            let entry = ManifestEntry { matrix_idx: b.matrix_idx, dim_k: b.dim_k, dim_n: b.dim_n, matrix_ptq1_root: root };
+            if manifest_root_from_path(sha256, record.num_layers, &entry, &b.manifest_path) != Some(record.w_mat_root) {
+                return refuse(format!("matrix {name:?} is not in the on-chain ModelManifest"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The logical matrix name of an entry: a sketch-bank slot `X.slot.N` or state `X.bank` belongs to `X`.
+fn logical_entry_name(name: &str) -> &str {
+    if let Some(base) = name.strip_suffix(".bank") {
+        return base;
+    }
+    if let Some((base, slot)) = name.rsplit_once(".slot.") {
+        if !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    name
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DsketchEntry {
     pub name: String,
@@ -120,14 +493,13 @@ pub struct DsketchEntry {
 
 fn entry_digest_for_kind(kind: DsketchKind, body: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key(ENTRY_DIGEST_CONTEXT);
-    // A sketch bank's retirement bitmask is the only mutable byte range in `DRGSKT04`. It is
-    // canonicalized to zero for the container digest so `sync_data` retirement does not make the
-    // bank state corrupt on reload. Every slot body remains covered by its own immutable entry
-    // digest; the mask is monotone local state, never a re-arming authorization.
-    if kind == DsketchKind::SketchBankState && body.len() >= SKETCH_BANK_MASK_END && body[..8] == SKETCH_BANK_MAGIC {
+    // A sketch bank's `mask || tag` is the only mutable byte range in `DRGSKT04`. It is
+    // canonicalized to zero for the container digest so retirement does not make the container
+    // MAC fail; the range is authenticated instead by its own keyed tag (`SketchMacKey::bank_tag`).
+    if kind == DsketchKind::SketchBankState && body.len() == SKETCH_BANK_STATE_LEN {
         h.update(&body[..SKETCH_BANK_MASK_AT]);
-        h.update(&[0u8; 8]);
-        h.update(&body[SKETCH_BANK_MASK_END..]);
+        h.update(&[0u8; SKETCH_BANK_MUTABLE_LEN]);
+        h.update(&body[SKETCH_BANK_TAG_END..]);
     } else {
         h.update(body);
     }
@@ -148,27 +520,58 @@ fn encode_index(entries: &[DsketchEntry]) -> Vec<u8> {
 }
 
 /// Appends entries to a fresh file and publishes it atomically on [`Self::finish`].
-pub struct DsketchWriter {
+///
+/// Every sketch entry is written with the [`WeightBinding`] of the matrix it was built from; the
+/// provenance entry, index and keyed container MAC are written on [`Self::finish`].
+pub struct DsketchWriter<'k> {
     out: BufWriter<tempfile::NamedTempFile>,
     path: PathBuf,
+    key: &'k SketchMacKey,
+    header: [u8; HEADER_LEN as usize],
+    provenance: SketchProvenance,
     entries: Vec<DsketchEntry>,
     offset: u64,
 }
 
-impl DsketchWriter {
-    pub fn create(path: &Path) -> Result<Self, DsketchError> {
+impl<'k> DsketchWriter<'k> {
+    /// A fresh container for sketches built under public matrix seed `crs`.
+    pub fn create(path: &Path, key: &'k SketchMacKey, crs: &Digest) -> Result<Self, DsketchError> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut out = BufWriter::new(tempfile::NamedTempFile::new_in(dir)?);
-        out.write_all(&DSKETCH_MAGIC)?;
-        out.write_all(&DSKETCH_VERSION.to_le_bytes())?;
-        out.write_all(&0u32.to_le_bytes())?;
-        Ok(Self { out, path: path.to_path_buf(), entries: Vec::new(), offset: HEADER_LEN })
+        let mut header = [0u8; HEADER_LEN as usize];
+        header[..8].copy_from_slice(&DSKETCH_MAGIC);
+        header[8..12].copy_from_slice(&DSKETCH_VERSION.to_le_bytes());
+        OsRng.fill_bytes(&mut header[16..]);
+        out.write_all(&header)?;
+        Ok(Self {
+            out,
+            path: path.to_path_buf(),
+            key,
+            header,
+            provenance: SketchProvenance { crs: *crs, bindings: Vec::new() },
+            entries: Vec::new(),
+            offset: HEADER_LEN,
+        })
     }
 
+    fn file_id(&self) -> [u8; FILE_ID_LEN] {
+        self.header[16..].try_into().expect("32 bytes")
+    }
+
+    /// Append a raw entry body. Sketch entries normally go through the typed appenders, which
+    /// also record the entry's [`WeightBinding`].
     pub fn append(&mut self, name: &str, kind: DsketchKind, body: &[u8]) -> Result<(), DsketchError> {
-        if name.is_empty() || name.len() > DSKETCH_MAX_NAME || self.entries.iter().any(|e| e.name == name) {
-            return Err(DsketchError::Format("entry name empty, too long or duplicated"));
+        if name.is_empty()
+            || name.len() > DSKETCH_MAX_NAME
+            || name == DSKETCH_PROVENANCE_ENTRY
+            || self.entries.iter().any(|e| e.name == name)
+        {
+            return Err(DsketchError::Format("entry name empty, too long, reserved or duplicated"));
         }
+        self.append_unchecked(name, kind, body)
+    }
+
+    fn append_unchecked(&mut self, name: &str, kind: DsketchKind, body: &[u8]) -> Result<(), DsketchError> {
         if body.is_empty() || body.len() as u64 > DSKETCH_MAX_ENTRY_BYTES || self.entries.len() as u32 >= DSKETCH_MAX_ENTRIES {
             return Err(DsketchError::Format("entry too large or too many entries"));
         }
@@ -184,7 +587,31 @@ impl DsketchWriter {
         Ok(())
     }
 
-    pub fn append_packed(&mut self, name: &str, rec: &PackedSketchRecord) -> Result<usize, DsketchError> {
+    /// Record the weight commitment logical matrix `name` was built from.
+    pub fn bind(&mut self, name: &str, binding: WeightBinding) -> Result<(), DsketchError> {
+        if name.is_empty() || name.len() > DSKETCH_MAX_NAME || self.provenance.binding(name).is_some() {
+            return Err(DsketchError::Format("binding name empty, too long or duplicated"));
+        }
+        self.provenance.bindings.push((name.to_string(), binding));
+        Ok(())
+    }
+
+    fn check_record_binding(&self, seed: &Digest, w_digest: &Digest, k: usize, n: usize, b: &WeightBinding) -> Result<(), DsketchError> {
+        if seed != &self.provenance.crs || w_digest != &b.w_digest || k != b.dim_k as usize || n != b.dim_n as usize {
+            return Err(DsketchError::Format("record does not match its weight binding or the container CRS"));
+        }
+        Ok(())
+    }
+
+    pub fn append_packed(&mut self, name: &str, rec: &PackedSketchRecord, binding: WeightBinding) -> Result<usize, DsketchError> {
+        let base = &rec.layer.base;
+        self.check_record_binding(&base.seed, &base.w_digest, base.k, base.n_cols, &binding)?;
+        let n = self.append_packed_body(name, rec)?;
+        self.bind(name, binding)?;
+        Ok(n)
+    }
+
+    fn append_packed_body(&mut self, name: &str, rec: &PackedSketchRecord) -> Result<usize, DsketchError> {
         if rec.sketch.is_retired() {
             return Err(DsketchError::Record(BundleError::Retired));
         }
@@ -193,42 +620,58 @@ impl DsketchWriter {
         Ok(body.len())
     }
 
-
     /// Append one logical matrix layer's multi-slot packed sketch bank. The slot records are
-    /// ordinary immutable `Packed` entries; the extra fixed-size state entry carries their durable
-    /// retirement bitmask and geometry. Independent slots must be built independently (fresh probe
-    /// entropy) but for the same packed layer and public mask.
-    pub fn append_packed_sketch_bank(&mut self, name: &str, records: &[PackedSketchRecord]) -> Result<usize, DsketchError> {
-        let state = encode_sketch_bank_state(records)?;
+    /// ordinary immutable `Packed` entries; the extra fixed-size state entry carries their
+    /// authenticated retirement mask and geometry. Independent slots must be built independently
+    /// (fresh probe entropy) but for the same packed layer and public mask.
+    pub fn append_packed_sketch_bank(
+        &mut self,
+        name: &str,
+        records: &[PackedSketchRecord],
+        binding: WeightBinding,
+    ) -> Result<usize, DsketchError> {
+        let first = records.first().ok_or(DsketchError::Format("sketch bank requires 1..=64 slots"))?;
+        let base = &first.layer.base;
+        self.check_record_binding(&base.seed, &base.w_digest, base.k, base.n_cols, &binding)?;
+        let mut state = encode_sketch_bank_state(records)?;
+        let tag = self.key.bank_tag(&state[..SKETCH_BANK_MASK_AT], &self.file_id(), name, 0);
+        state[SKETCH_BANK_TAG_AT..SKETCH_BANK_TAG_END].copy_from_slice(&tag);
         self.append(&sketch_bank_state_name(name), DsketchKind::SketchBankState, &state)?;
         let mut bytes = state.len();
         for (slot, record) in records.iter().enumerate() {
-            bytes += self.append_packed(&sketch_bank_slot_name(name, slot), record)?;
+            bytes += self.append_packed_body(&sketch_bank_slot_name(name, slot), record)?;
         }
+        self.bind(name, binding)?;
         Ok(bytes)
     }
 
     /// Refuses a retired sketch, as [`Self::append_packed`] does: a retired entry is zeros on disk.
-    pub fn append_direct(&mut self, name: &str, bundle: &SketchBundle) -> Result<usize, DsketchError> {
+    pub fn append_direct(&mut self, name: &str, bundle: &SketchBundle, binding: WeightBinding) -> Result<usize, DsketchError> {
+        let lp = &bundle.layer;
+        self.check_record_binding(&lp.seed, &lp.w_digest, lp.k, lp.n_cols, &binding)?;
         if bundle.sketch.is_retired() {
             return Err(DsketchError::Record(BundleError::Retired));
         }
         let body = bundle.encode();
         self.append(name, DsketchKind::Direct, &body)?;
+        self.bind(name, binding)?;
         Ok(body.len())
     }
 
-    /// Write index and footer, sync, and atomically replace `path`. Returns the file size.
+    /// Write provenance, index and the keyed footer MAC, sync, and atomically replace `path`.
+    /// Returns the file size.
     pub fn finish(mut self) -> Result<u64, DsketchError> {
+        let provenance = self.provenance.encode();
+        self.append_unchecked(DSKETCH_PROVENANCE_ENTRY, DsketchKind::Provenance, &provenance)?;
         let index = encode_index(&self.entries);
-        let index_digest: [u8; 32] =
-            blake3::Hasher::new_derive_key(INDEX_DIGEST_CONTEXT).update(&index).finalize().into();
+        let mut footer_prefix = [0u8; 24];
+        footer_prefix[..8].copy_from_slice(&self.offset.to_le_bytes());
+        footer_prefix[8..16].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        footer_prefix[16..20].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        let mac = self.key.container_mac(&self.header, &footer_prefix, &index);
         self.out.write_all(&index)?;
-        self.out.write_all(&self.offset.to_le_bytes())?;
-        self.out.write_all(&(index.len() as u64).to_le_bytes())?;
-        self.out.write_all(&(self.entries.len() as u32).to_le_bytes())?;
-        self.out.write_all(&0u32.to_le_bytes())?;
-        self.out.write_all(&index_digest)?;
+        self.out.write_all(&footer_prefix)?;
+        self.out.write_all(&mac)?;
         self.out.write_all(&DSKETCH_MAGIC)?;
         let tmp = self.out.into_inner().map_err(|e| e.into_error())?;
         tmp.as_file().sync_all()?;
@@ -237,10 +680,12 @@ impl DsketchWriter {
     }
 }
 
-/// Reads the footer and index on open; entries are read one at a time.
+/// Reads and authenticates the footer, index and provenance on open; entries are read one at a time.
 pub struct DsketchReader {
     file: File,
+    file_id: [u8; FILE_ID_LEN],
     entries: Vec<DsketchEntry>,
+    provenance: SketchProvenance,
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], DsketchError> {
@@ -253,7 +698,10 @@ fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], DsketchError> {
 }
 
 impl DsketchReader {
-    pub fn open(path: &Path) -> Result<Self, DsketchError> {
+    /// Open `path` and verify its container MAC under `key` before parsing the index. A file
+    /// built under another key, a version-1 (unkeyed) file, or any edit outside a bank's
+    /// separately tagged retirement state is refused.
+    pub fn open(path: &Path, key: &SketchMacKey) -> Result<Self, DsketchError> {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         if size < HEADER_LEN + FOOTER_LEN {
@@ -261,7 +709,7 @@ impl DsketchReader {
         }
         let mut header = [0u8; HEADER_LEN as usize];
         file.read_exact(&mut header)?;
-        if header[..8] != DSKETCH_MAGIC || header[8..12] != DSKETCH_VERSION.to_le_bytes() {
+        if header[..8] != DSKETCH_MAGIC || header[8..12] != DSKETCH_VERSION.to_le_bytes() || header[12..16] != [0; 4] {
             return Err(DsketchError::Format("bad magic or version"));
         }
         let mut footer = [0u8; FOOTER_LEN as usize];
@@ -271,6 +719,7 @@ impl DsketchReader {
         let (index_offset, index_len) = (word(0), word(8));
         let count = u32::from_le_bytes(footer[16..20].try_into().expect("4 bytes"));
         if footer[FOOTER_LEN as usize - 8..] != DSKETCH_MAGIC
+            || footer[20..24] != [0; 4]
             || count > DSKETCH_MAX_ENTRIES
             || index_offset < HEADER_LEN
             || index_offset.checked_add(index_len) != Some(size - FOOTER_LEN)
@@ -280,9 +729,9 @@ impl DsketchReader {
         let mut index = vec![0u8; index_len as usize];
         file.seek(SeekFrom::Start(index_offset))?;
         file.read_exact(&mut index)?;
-        let digest: [u8; 32] = blake3::Hasher::new_derive_key(INDEX_DIGEST_CONTEXT).update(&index).finalize().into();
-        if digest[..] != footer[24..56] {
-            return Err(DsketchError::Format("index digest mismatch"));
+        let mac = key.container_mac(&header, &footer[..24], &index);
+        if !constant_time_eq(&mac, &footer[24..56]) {
+            return Err(DsketchError::Unauthenticated);
         }
         let mut src = index.as_slice();
         let mut entries = Vec::with_capacity(count as usize);
@@ -307,7 +756,16 @@ impl DsketchReader {
         if !src.is_empty() || next != index_offset {
             return Err(DsketchError::Format("index does not cover the entry region"));
         }
-        Ok(Self { file, entries })
+        let file_id = header[16..].try_into().expect("32 bytes");
+        let mut reader = Self {
+            file,
+            file_id,
+            entries,
+            provenance: SketchProvenance { crs: [0; 32], bindings: Vec::new() },
+        };
+        let body = reader.read_kind(DSKETCH_PROVENANCE_ENTRY, DsketchKind::Provenance)?;
+        reader.provenance = SketchProvenance::decode(&body)?;
+        Ok(reader)
     }
 
     pub fn entries(&self) -> &[DsketchEntry] {
@@ -316,6 +774,15 @@ impl DsketchReader {
 
     pub fn entry(&self, name: &str) -> Option<&DsketchEntry> {
         self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// The authenticated CRS seed and weight bindings this container was built under.
+    pub fn provenance(&self) -> &SketchProvenance {
+        &self.provenance
+    }
+
+    fn file_id(&self) -> &[u8; FILE_ID_LEN] {
+        &self.file_id
     }
 
     /// The authenticated body of one entry.
@@ -342,11 +809,29 @@ impl DsketchReader {
         Ok(body)
     }
 
+    /// Check a decoded record against the container CRS and its logical matrix's binding.
+    fn check_bound(&self, name: &str, seed: &Digest, w_digest: &Digest, k: usize, n: usize) -> Result<(), DsketchError> {
+        let logical = logical_entry_name(name);
+        let b = self
+            .provenance
+            .binding(logical)
+            .ok_or_else(|| DsketchError::Mismatch(format!("entry {name:?} has no weight binding")))?;
+        if seed != &self.provenance.crs {
+            return Err(DsketchError::Mismatch(format!("entry {name:?} was built under another CRS seed")));
+        }
+        if w_digest != &b.w_digest || k != b.dim_k as usize || n != b.dim_n as usize {
+            return Err(DsketchError::Mismatch(format!("entry {name:?} disagrees with its weight binding")));
+        }
+        Ok(())
+    }
+
     pub fn load_packed(&mut self, name: &str) -> Result<PackedSketchRecord, DsketchError> {
         let record = PackedSketchRecord::decode(&self.read_kind(name, DsketchKind::Packed)?).map_err(DsketchError::Record)?;
         if record.sketch.is_retired() {
             return Err(DsketchError::Retired(name.to_string()));
         }
+        let base = &record.layer.base;
+        self.check_bound(name, &base.seed, &base.w_digest, base.k, base.n_cols)?;
         Ok(record)
     }
 
@@ -356,22 +841,38 @@ impl DsketchReader {
         if bundle.sketch.is_retired() {
             return Err(DsketchError::Retired(name.to_string()));
         }
+        let lp = &bundle.layer;
+        self.check_bound(name, &lp.seed, &lp.w_digest, lp.k, lp.n_cols)?;
         Ok(bundle)
     }
 }
 
-/// Zero entry `name`'s body in place and sync, so a retired sketch can never be reloaded.
-pub fn retire_entry(path: &Path, name: &str) -> Result<(), DsketchError> {
-    let e = DsketchReader::open(path)?.entry(name).cloned().ok_or_else(|| DsketchError::Missing(name.to_string()))?;
-    let mut f = OpenOptions::new().write(true).open(path)?;
-    f.seek(SeekFrom::Start(e.offset))?;
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn zero_range(f: &File, offset: u64, len: u64) -> Result<(), DsketchError> {
     let zeros = vec![0u8; 1 << 16];
-    let mut left = e.len as usize;
-    while left > 0 {
-        let n = left.min(zeros.len());
-        f.write_all(&zeros[..n])?;
-        left -= n;
+    let mut done = 0u64;
+    while done < len {
+        let n = (len - done).min(zeros.len() as u64) as usize;
+        f.write_all_at(&zeros[..n], offset + done)?;
+        done += n as u64;
     }
+    Ok(())
+}
+
+/// Zero entry `name`'s body in place and sync, so a retired sketch can never be reloaded.
+pub fn retire_entry(path: &Path, key: &SketchMacKey, name: &str) -> Result<(), DsketchError> {
+    let e = DsketchReader::open(path, key)?
+        .entry(name)
+        .cloned()
+        .ok_or_else(|| DsketchError::Missing(name.to_string()))?;
+    if matches!(e.kind, DsketchKind::Provenance | DsketchKind::SketchBankState) {
+        return Err(DsketchError::Format("only sketch entries retire"));
+    }
+    let f = OpenOptions::new().write(true).open(path)?;
+    zero_range(&f, e.offset, e.len)?;
     f.sync_all()?;
     Ok(())
 }
@@ -387,11 +888,15 @@ pub fn retire_entry(path: &Path, name: &str) -> Result<(), DsketchError> {
 pub const DEFAULT_SKETCH_BANK_SLOTS: usize = 8;
 /// The persistent mask is one `u64`, so a bank can hold at most 64 slots.
 pub const SKETCH_BANK_MAX_SLOTS: usize = 64;
-const SKETCH_BANK_MAGIC: [u8; 8] = *b"DRGSBK01";
-const SKETCH_BANK_VERSION: u32 = 1;
-const SKETCH_BANK_STATE_LEN: usize = 64;
-const SKETCH_BANK_MASK_AT: usize = 16;
-const SKETCH_BANK_MASK_END: usize = SKETCH_BANK_MASK_AT + 8;
+const SKETCH_BANK_MAGIC: [u8; 8] = *b"DRGSBK02";
+const SKETCH_BANK_VERSION: u32 = 2;
+/// `magic 8 | version 4 | slots 4 | layer 8 | packed_rows 4 | block_cols 4 | k 4 | n_cols 4 |
+/// probes 4 | reserved 4 || mask 8 | tag 32`.
+const SKETCH_BANK_STATE_LEN: usize = 88;
+const SKETCH_BANK_MASK_AT: usize = 48;
+const SKETCH_BANK_TAG_AT: usize = SKETCH_BANK_MASK_AT + 8;
+const SKETCH_BANK_TAG_END: usize = SKETCH_BANK_TAG_AT + 32;
+const SKETCH_BANK_MUTABLE_LEN: usize = SKETCH_BANK_TAG_END - SKETCH_BANK_MASK_AT;
 
 /// Name of the fixed-size bank-state entry belonging to logical matrix layer `name`.
 pub fn sketch_bank_state_name(name: &str) -> String {
@@ -419,30 +924,38 @@ fn encode_sketch_bank_state(records: &[PackedSketchRecord]) -> Result<Vec<u8>, D
     out[..8].copy_from_slice(&SKETCH_BANK_MAGIC);
     out[8..12].copy_from_slice(&SKETCH_BANK_VERSION.to_le_bytes());
     out[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
-    // Bytes 16..24 are the mutable persistent per-slot retirement bitmask, initially zero.
-    out[24..32].copy_from_slice(&first.layer.base.layer.to_le_bytes());
-    out[32..36].copy_from_slice(&(first.layer.packed_rows as u32).to_le_bytes());
-    out[36..40].copy_from_slice(&(first.layer.block_cols as u32).to_le_bytes());
-    out[40..44].copy_from_slice(&(first.layer.base.k as u32).to_le_bytes());
-    out[44..48].copy_from_slice(&(first.layer.base.n_cols as u32).to_le_bytes());
-    out[48..52].copy_from_slice(&(first.sketch.probes() as u32).to_le_bytes());
+    out[16..24].copy_from_slice(&first.layer.base.layer.to_le_bytes());
+    out[24..28].copy_from_slice(&(first.layer.packed_rows as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(first.layer.block_cols as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&(first.layer.base.k as u32).to_le_bytes());
+    out[36..40].copy_from_slice(&(first.layer.base.n_cols as u32).to_le_bytes());
+    out[40..44].copy_from_slice(&(first.sketch.probes() as u32).to_le_bytes());
+    // 48..56 is the retirement mask (initially zero), 56..88 its keyed tag.
     Ok(out)
 }
 
-fn decode_sketch_bank_state(body: &[u8]) -> Result<(usize, u64), DsketchError> {
+/// The immutable head and slot count of a bank state; the mask and tag are checked separately.
+fn decode_sketch_bank_state(body: &[u8]) -> Result<usize, DsketchError> {
     if body.len() != SKETCH_BANK_STATE_LEN
         || body[..8] != SKETCH_BANK_MAGIC
         || body[8..12] != SKETCH_BANK_VERSION.to_le_bytes()
-        || body[52..].iter().any(|&b| b != 0)
+        || body[44..SKETCH_BANK_MASK_AT].iter().any(|&b| b != 0)
     {
-        return Err(DsketchError::Format("bad sketch bank state"));
+        return Err(DsketchError::Format("bad or unauthenticated (pre-v2) sketch bank state"));
     }
     let slots = u32::from_le_bytes(body[12..16].try_into().expect("4 bytes")) as usize;
-    let mask = u64::from_le_bytes(body[SKETCH_BANK_MASK_AT..SKETCH_BANK_MASK_END].try_into().expect("8 bytes"));
-    if slots == 0 || slots > SKETCH_BANK_MAX_SLOTS || (slots < 64 && mask >> slots != 0) {
-        return Err(DsketchError::Format("bad sketch bank slot count or retirement mask"));
+    if slots == 0 || slots > SKETCH_BANK_MAX_SLOTS {
+        return Err(DsketchError::Format("bad sketch bank slot count"));
     }
-    Ok((slots, mask))
+    Ok(slots)
+}
+
+fn all_slots_mask(slots: usize) -> u64 {
+    if slots >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << slots) - 1
+    }
 }
 
 fn first_live_slot(mask: u64, slots: usize) -> Option<usize> {
@@ -476,7 +989,8 @@ impl std::fmt::Debug for SketchBankDispute {
 pub enum SketchBankError {
     #[error("DRGSKT04 sketch bank: {0}")]
     Dsketch(#[from] DsketchError),
-    /// Fail-closed exhaustion: every probe slot is retired and no two-time probe use is possible.
+    /// Fail-closed exhaustion: every probe slot is retired (or the retirement state failed its
+    /// tag) and no two-time probe use is possible.
     #[error("DRGSKT04 sketch bank {entry:?} exhausted: all {slots} probe slots are retired")]
     SketchBankExhausted { entry: String, slots: usize },
     /// The worker's algebraically wrong reply burned one slot. The dispute bundle is exported with
@@ -492,23 +1006,32 @@ pub enum SketchBankError {
 /// A file-backed multi-slot packed sketch bank on top of `DRGSKT04`.
 ///
 /// The slots are ordinary immutable `Packed` entries (`<name>.slot.N`), so the seekable container
-/// still loads one layer probe record at a time. The tiny `<name>.bank` entry carries exactly one
-/// mutable field: the persistent per-slot `retired` bitmask. Retirement updates only those eight
-/// bytes in place and calls `sync_data`; it never rewrites the file and never re-arms a probe.
+/// still loads one layer probe record at a time. The `<name>.bank` entry carries the only mutable
+/// bytes: the per-slot `retired` mask and a keyed tag over the bank geometry, this file's random
+/// identity, the entry name and the mask. Retirement writes `mask || tag` in one positioned write
+/// followed by `sync_data`, then zeroes the burned slot's body, so even a replayed older state
+/// cannot re-arm a burned probe. Any tag mismatch makes every slot retired.
 pub struct SketchBank {
     path: PathBuf,
+    key: SketchMacKey,
+    file_id: [u8; FILE_ID_LEN],
     entry_name: String,
     state_entry: DsketchEntry,
+    state_head: [u8; SKETCH_BANK_MASK_AT],
     slots_per_layer: usize,
     retired_mask: u64,
+    tag_failed: bool,
     active_slot: Option<usize>,
+    /// The live slot's decoded record, reloaded only when the slot changes.
+    cached: Option<(usize, PackedSketchRecord)>,
 }
 
 impl SketchBank {
     /// Open logical matrix layer `name`'s bank. Opening succeeds even when exhausted; verification
     /// is the operation that fails closed with [`SketchBankError::SketchBankExhausted`].
-    pub fn open(path: &Path, name: &str) -> Result<Self, DsketchError> {
-        let mut reader = DsketchReader::open(path)?;
+    pub fn open(path: &Path, key: &SketchMacKey, name: &str) -> Result<Self, DsketchError> {
+        let key = key.clone();
+        let mut reader = DsketchReader::open(path, &key)?;
         let state_name = sketch_bank_state_name(name);
         let state_entry = reader
             .entry(&state_name)
@@ -521,8 +1044,11 @@ impl SketchBank {
                 want: DsketchKind::SketchBankState,
             });
         }
-        let body = reader.read_kind(&sketch_bank_state_name(name), DsketchKind::SketchBankState)?;
-        let (slots_per_layer, retired_mask) = decode_sketch_bank_state(&body)?;
+        if reader.provenance().binding(name).is_none() {
+            return Err(DsketchError::Mismatch(format!("sketch bank {name:?} has no weight binding")));
+        }
+        let body = reader.read_kind(&state_name, DsketchKind::SketchBankState)?;
+        let slots_per_layer = decode_sketch_bank_state(&body)?;
         for slot in 0..slots_per_layer {
             let slot_name = sketch_bank_slot_name(name, slot);
             let entry = reader.entry(&slot_name).ok_or_else(|| DsketchError::Missing(slot_name.clone()))?;
@@ -530,14 +1056,56 @@ impl SketchBank {
                 return Err(DsketchError::Kind { name: slot_name, found: entry.kind, want: DsketchKind::Packed });
             }
         }
-        Ok(Self {
+        let state_head: [u8; SKETCH_BANK_MASK_AT] = body[..SKETCH_BANK_MASK_AT].try_into().expect("48 bytes");
+        let mut bank = Self {
             path: path.to_path_buf(),
+            key,
+            file_id: *reader.file_id(),
             entry_name: name.to_string(),
             state_entry,
+            state_head,
             slots_per_layer,
-            retired_mask,
-            active_slot: first_live_slot(retired_mask, slots_per_layer),
-        })
+            retired_mask: 0,
+            tag_failed: false,
+            active_slot: None,
+            cached: None,
+        };
+        let mutable: [u8; SKETCH_BANK_MUTABLE_LEN] =
+            body[SKETCH_BANK_MASK_AT..SKETCH_BANK_TAG_END].try_into().expect("40 bytes");
+        let mask = bank.authenticated_mask(&mutable);
+        bank.set_mask(mask);
+        Ok(bank)
+    }
+
+    /// The mask the on-disk `mask || tag` authenticates, or every slot when the tag fails or the
+    /// mask names a slot past the bank.
+    fn authenticated_mask(&mut self, mutable: &[u8; SKETCH_BANK_MUTABLE_LEN]) -> u64 {
+        let mask = u64::from_le_bytes(mutable[..8].try_into().expect("8 bytes"));
+        let tag = self.key.bank_tag(&self.state_head, &self.file_id, &self.entry_name, mask);
+        if !constant_time_eq(&tag, &mutable[8..]) || mask & !all_slots_mask(self.slots_per_layer) != 0 {
+            self.tag_failed = true;
+            return all_slots_mask(self.slots_per_layer);
+        }
+        mask
+    }
+
+    fn set_mask(&mut self, mask: u64) {
+        self.retired_mask = mask;
+        self.active_slot = first_live_slot(mask, self.slots_per_layer);
+        if self.cached.as_ref().is_some_and(|(slot, _)| Some(*slot) != self.active_slot) {
+            self.cached = None;
+        }
+    }
+
+    /// Fold in retirements another process persisted since open (and fail closed on a tag that
+    /// no longer verifies). Reads only the 40-byte `mask || tag`.
+    fn refresh_mask(&mut self) -> Result<(), DsketchError> {
+        let file = File::open(&self.path)?;
+        let mut mutable = [0u8; SKETCH_BANK_MUTABLE_LEN];
+        file.read_exact_at(&mut mutable, self.state_entry.offset + SKETCH_BANK_MASK_AT as u64)?;
+        let disk = self.authenticated_mask(&mutable);
+        self.set_mask(self.retired_mask | disk);
+        Ok(())
     }
 
     pub fn slots_per_layer(&self) -> usize {
@@ -552,32 +1120,67 @@ impl SketchBank {
         self.active_slot
     }
 
-    fn load_active_record(&self, slot: usize) -> Result<PackedSketchRecord, DsketchError> {
-        let mut reader = DsketchReader::open(&self.path)?;
+    /// `true` when the on-disk retirement state failed its keyed tag, which retires every slot.
+    pub fn tamper_detected(&self) -> bool {
+        self.tag_failed
+    }
+
+    /// The logical matrix name this bank serves.
+    pub fn entry_name(&self) -> &str {
+        &self.entry_name
+    }
+
+    /// Load the active slot's record (authenticated, CRS- and weight-bound), for the caller to
+    /// compare its public layer and mask with the worker's before querying.
+    pub fn active_record(&self) -> Result<PackedSketchRecord, SketchBankError> {
+        let slot = self.active_slot.ok_or_else(|| self.exhausted())?;
+        Ok(self.load_slot(slot)?)
+    }
+
+    fn exhausted(&self) -> SketchBankError {
+        SketchBankError::SketchBankExhausted { entry: self.entry_name.clone(), slots: self.slots_per_layer }
+    }
+
+    fn load_slot(&self, slot: usize) -> Result<PackedSketchRecord, DsketchError> {
+        let mut reader = DsketchReader::open(&self.path, &self.key)?;
+        if reader.file_id() != &self.file_id {
+            return Err(DsketchError::Mismatch("sketch bank file was replaced while open".into()));
+        }
         reader.load_packed(&sketch_bank_slot_name(&self.entry_name, slot))
     }
 
-    /// Persist `slot`'s retirement bit in place with `sync_data`, preserving any bits already on
-    /// disk. Only after this durable write does the in-memory bank advance to the next fresh slot.
+    /// Persist `slot`'s retirement: re-read and re-authenticate the on-disk `mask || tag` (a tag
+    /// failure there retires every slot), OR in `slot`, write `mask || tag` with one positioned
+    /// write and `sync_data`, then zero the slot's body and sync again. Only after the durable
+    /// state write does the in-memory bank advance to the next fresh slot.
     fn retire_slot(&mut self, slot: usize) -> Result<(), DsketchError> {
         if slot >= self.slots_per_layer {
             return Err(DsketchError::Format("sketch bank slot out of range"));
         }
-        let bit = 1u64 << slot;
-        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        let mask_at = self.state_entry.offset + SKETCH_BANK_MASK_AT as u64;
-        file.seek(SeekFrom::Start(mask_at))?;
-        let mut raw = [0u8; 8];
-        file.read_exact(&mut raw)?;
-        let disk_mask = u64::from_le_bytes(raw);
-        let new_mask = disk_mask | bit;
-        if new_mask != disk_mask {
-            file.seek(SeekFrom::Start(mask_at))?;
-            file.write_all(&new_mask.to_le_bytes())?;
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let mut header = [0u8; HEADER_LEN as usize];
+        file.read_exact_at(&mut header, 0)?;
+        if header[16..] != self.file_id {
+            return Err(DsketchError::Mismatch("sketch bank file was replaced while open".into()));
+        }
+        let state_at = self.state_entry.offset + SKETCH_BANK_MASK_AT as u64;
+        let mut mutable = [0u8; SKETCH_BANK_MUTABLE_LEN];
+        file.read_exact_at(&mut mutable, state_at)?;
+        let disk_mask = self.authenticated_mask(&mutable);
+        let new_mask = disk_mask | self.retired_mask | (1u64 << slot);
+        let mut out = [0u8; SKETCH_BANK_MUTABLE_LEN];
+        out[..8].copy_from_slice(&new_mask.to_le_bytes());
+        out[8..].copy_from_slice(&self.key.bank_tag(&self.state_head, &self.file_id, &self.entry_name, new_mask));
+        if out != mutable {
+            file.write_all_at(&out, state_at)?;
             file.sync_data()?;
         }
-        self.retired_mask = new_mask;
-        self.active_slot = first_live_slot(self.retired_mask, self.slots_per_layer);
+        self.set_mask(new_mask);
+        let slot_name = sketch_bank_slot_name(&self.entry_name, slot);
+        let reader = DsketchReader::open(&self.path, &self.key)?;
+        let e = reader.entry(&slot_name).ok_or_else(|| DsketchError::Missing(slot_name.clone()))?;
+        zero_range(&file, e.offset, e.len)?;
+        file.sync_data()?;
         Ok(())
     }
 
@@ -585,7 +1188,8 @@ impl SketchBank {
     /// algebraic mismatch the slot has already retired itself in the sketch object; this method
     /// persists that retirement before returning the exported public dispute bundle. The consumed
     /// query cannot be retried (by design of `PackedStreamPending`), but the next query uses the
-    /// next fresh slot without any weight rebuild.
+    /// next fresh slot without any weight rebuild. A slot whose body was already zeroed (a
+    /// retirement that crashed before its state write) is retired durably and skipped.
     pub fn verify_and_decrypt_packed(
         &mut self,
         session: &StreamSession,
@@ -594,16 +1198,29 @@ impl SketchBank {
         ksk: &KskUpload,
         resp: &PackedStreamResponse,
         receipt: &WorkerStreamReceipt,
-    ) -> Result<Vec<i64>, SketchBankError> {
-        let slot = self.active_slot.ok_or_else(|| SketchBankError::SketchBankExhausted {
-            entry: self.entry_name.clone(),
-            slots: self.slots_per_layer,
-        })?;
-        let record = self.load_active_record(slot)?;
-        let verified = session.verify_and_decrypt_packed(pending, &record.layer, resp, &record.mask, &record.sketch);
+    ) -> Result<(Vec<i64>, SketchVerifiedOutput), SketchBankError> {
+        self.refresh_mask()?;
+        let slot = loop {
+            let slot = self.active_slot.ok_or_else(|| self.exhausted())?;
+            if self.cached.as_ref().is_some_and(|(s, _)| *s == slot) {
+                break slot;
+            }
+            match self.load_slot(slot) {
+                Ok(record) => {
+                    self.cached = Some((slot, record));
+                    break slot;
+                }
+                Err(DsketchError::Retired(_)) => self.retire_slot(slot)?,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let (_, record) = self.cached.as_ref().expect("loaded above");
+        let verified = sketch_verify_packed(session, pending, &record.layer, resp, &record.mask, &record.sketch);
+        let burned = record.sketch.is_retired();
         match verified {
             Ok(out) => Ok(out),
-            Err(reject) if record.sketch.is_retired() => {
+            Err(reject) if burned => {
+                self.cached = None;
                 self.retire_slot(slot)?;
                 let dispute = Box::new(SketchBankDispute {
                     slot,
@@ -691,6 +1308,15 @@ pub fn bonsai_dsketch_spec_from_gguf(
     Ok(DsketchBuildSpec { params, crs, packed_rows, tensors })
 }
 
+/// One GGUF tensor (or `+`-fusion) read as the integer matrix the sketch is built from, plus its
+/// court commitment: the `Dispute58` `W` root of its transcoded `PTQ1_0` tiles (column roots of a
+/// fusion's parts concatenated, as `IntWeight::hstack` concatenates their columns), or `None`
+/// when any part is not `PTQ1_0` or does not transcode.
+struct GgufMatrix {
+    iw: IntWeight,
+    w_mat_root: Option<[u8; 32]>,
+}
+
 /// Read one real tensor or a `+`-joined same-input fusion into the exact integer matrix registered
 /// by `BonsaiFusedProj::fuse` followed by `ColMaxNorm7` quantization.
 fn read_gguf_int_weight<R: Read + Seek>(
@@ -698,9 +1324,10 @@ fn read_gguf_int_weight<R: Read + Seek>(
     r: &mut R,
     name: &str,
     max_tensor_bytes: &mut usize,
-) -> Result<IntWeight, DsketchError> {
+) -> Result<GgufMatrix, DsketchError> {
     let mut parts = Vec::new();
     let mut part_type = None;
+    let mut col_roots: Option<Vec<[u8; 32]>> = Some(Vec::new());
     for part_name in name.split('+') {
         let tensor = header.find_tensor(part_name).ok_or_else(|| DsketchError::Missing(part_name.to_string()))?;
         if part_type.is_some_and(|ty| ty != tensor.ggml_type) {
@@ -711,11 +1338,20 @@ fn read_gguf_int_weight<R: Read + Seek>(
             GGML_TYPE_PTQ1_0 => {
                 let (k, n, raw) = header.read_ptq1_bytes(r, part_name)?;
                 *max_tensor_bytes = (*max_tensor_bytes).max(raw.len());
+                let part_roots = transcode_tensor(&raw, k, n)
+                    .ok()
+                    .and_then(|(tiles, _)| w_matrix_root_from_ptq1_tiles(&tiles, k, n).ok())
+                    .map(|(_, roots)| roots);
+                col_roots = col_roots.zip(part_roots).map(|(mut all, part)| {
+                    all.extend(part);
+                    all
+                });
                 quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(part_name)?
             }
             GGML_TYPE_Q4_0 => {
                 let (k, n, raw) = header.read_q4_0_bytes(r, part_name)?;
                 *max_tensor_bytes = (*max_tensor_bytes).max(raw.len());
+                col_roots = None;
                 quantize_q4_0_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(part_name)?
             }
             _ => return Err(DsketchError::Format("tensor is neither PTQ1_0 nor Q4_0")),
@@ -725,11 +1361,25 @@ fn read_gguf_int_weight<R: Read + Seek>(
         }
         parts.push(iw);
     }
-    if parts.len() == 1 {
-        Ok(parts.pop().expect("one part"))
+    let iw = if parts.len() == 1 {
+        parts.pop().expect("one part")
     } else {
         let refs: Vec<&IntWeight> = parts.iter().collect();
-        Ok(IntWeight::hstack(name, &refs))
+        IntWeight::hstack(name, &refs)
+    };
+    let w_mat_root = col_roots.filter(|roots| roots.len() == iw.n).map(|roots| w_matrix_root(&roots));
+    Ok(GgufMatrix { iw, w_mat_root })
+}
+
+/// The [`WeightBinding`] of matrix `matrix_idx` read from a GGUF.
+fn gguf_binding(matrix_idx: usize, m: &GgufMatrix) -> WeightBinding {
+    WeightBinding {
+        matrix_idx: matrix_idx as u32,
+        dim_k: m.iw.k as u32,
+        dim_n: m.iw.n as u32,
+        w_digest: weight_digest_i8(&m.iw.w, m.iw.k, m.iw.n),
+        w_mat_root: m.w_mat_root,
+        manifest_path: Vec::new(),
     }
 }
 
@@ -737,8 +1387,8 @@ fn read_gguf_int_weight<R: Read + Seek>(
 /// geometry `bonsai-infer` would register. Decoding has already checked the mask digest and the
 /// sketch geometry; a record assembled any other way is re-checked here for a zero or non-canonical
 /// mask and a sketch that leaves a row unchecked. The mask and the probe images are not recomputed
-/// from the weight (that is the build this cache replaces), and the container digests are unkeyed:
-/// the file must come from this client's own build.
+/// from the weight (that is the build this cache replaces); their origin is the container's keyed
+/// MAC under this client's [`SketchMacKey`].
 pub fn validate_packed_record(
     rec: &PackedSketchRecord,
     params: &StreamParams,
@@ -775,29 +1425,37 @@ pub fn validate_packed_record(
     Ok(())
 }
 
-/// Validate every requested cache entry against `gguf`, one tensor and one record at a time.
-/// Extra entries (for example an MTP head unused by this run) are allowed.
+/// Validate every requested cache entry against `gguf`, one tensor and one record at a time: the
+/// container MAC under `key`, the CRS seed, each record's layer geometry and weight digest, and
+/// each matrix's recorded court commitment recomputed from the GGUF. Extra entries (for example an
+/// MTP head unused by this run) are allowed.
 pub fn validate_dsketch_from_gguf(
     gguf: &Path,
     cache: &Path,
+    key: &SketchMacKey,
     spec: &DsketchBuildSpec,
 ) -> Result<usize, DsketchError> {
-    let mut reader = DsketchReader::open(cache)?;
+    let mut reader = DsketchReader::open(cache, key)?;
+    reader.provenance().require_crs(&spec.crs)?;
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
     let mut max_tensor_bytes = 0usize;
-    for (name, layer) in &spec.tensors {
-        let iw = read_gguf_int_weight(&header, &mut f, name, &mut max_tensor_bytes)?;
+    for (idx, (name, layer)) in spec.tensors.iter().enumerate() {
+        let m = read_gguf_int_weight(&header, &mut f, name, &mut max_tensor_bytes)?;
+        if reader.provenance().binding(name) != Some(&gguf_binding(idx, &m)) {
+            return Err(DsketchError::Mismatch(format!("entry {name:?} weight binding differs from the GGUF")));
+        }
         let rec = reader.load_packed(name)?;
-        validate_packed_record(&rec, &spec.params, &spec.crs, *layer, &iw, spec.packed_rows)?;
+        validate_packed_record(&rec, &spec.params, &spec.crs, *layer, &m.iw, spec.packed_rows)?;
     }
     Ok(spec.tensors.len())
 }
 
-/// Build direct `matrix.N` entries for the binary/HTTP `query` client. No `DRGSKT03` bundle or
-/// optional self-signed wrapper is emitted; the worker's public layer and mask are pinned on load.
+/// Build direct `matrix.N` entries for the binary/HTTP `query` client, each bound to matrix `N`'s
+/// `Dispute58` `W` root over its `.ptq1` tiles.
 pub fn build_direct_dsketch_from_ptq1(
     out: &Path,
+    key: &SketchMacKey,
     params: &StreamParams,
     crs: &Digest,
     max_rows: usize,
@@ -808,14 +1466,24 @@ pub fn build_direct_dsketch_from_ptq1(
     {
         return Err(DsketchError::Format("direct cache requires 1..=512 matrices"));
     }
-    let mut writer = DsketchWriter::create(out)?;
+    let mut writer = DsketchWriter::create(out, key, crs)?;
     let mut report = DsketchBuildReport::default();
     for (i, worker) in workers.iter().enumerate() {
         let t0 = Instant::now();
         let name = direct_dsketch_entry_name(i as u32);
         let server = StreamReinsPireServer::setup(params, crs, i as u64, worker, max_rows)?;
+        let (w_mat_root, _) =
+            w_matrix_root_from_ptq1_tiles(worker.weight_tiles(), worker.k_cols as usize, worker.n_cols as usize)?;
+        let binding = WeightBinding {
+            matrix_idx: i as u32,
+            dim_k: worker.k_cols,
+            dim_n: worker.n_cols,
+            w_digest: server.layer.public.w_digest,
+            w_mat_root: Some(w_mat_root),
+            manifest_path: Vec::new(),
+        };
         let bundle = SketchBundle::new(server.layer.public, server.build_direct_sketch()?);
-        let bytes = writer.append_direct(&name, &bundle)?;
+        let bytes = writer.append_direct(&name, &bundle, binding)?;
         report.max_tensor_bytes = report.max_tensor_bytes.max(worker.weight_tiles().len());
         report.entries.push((
             name,
@@ -829,21 +1497,25 @@ pub fn build_direct_dsketch_from_ptq1(
     Ok(report)
 }
 
-/// Stream `gguf` one tensor at a time into a fresh `DRGSKT04` at `out`. Only `PTQ1_0` and `Q4_0`
-/// tensors (`ColMaxNorm7` integer weights) are accepted.
+/// Stream `gguf` one tensor at a time into a fresh `DRGSKT04` at `out`, MACed under `key`. Only
+/// `PTQ1_0` and `Q4_0` tensors (`ColMaxNorm7` integer weights) are accepted. Tensor `i` of the
+/// spec is matrix `i` of the recorded weight commitment.
 pub fn build_dsketch_from_gguf(
     gguf: &Path,
     out: &Path,
+    key: &SketchMacKey,
     spec: &DsketchBuildSpec,
     entropy: &SeedSource,
 ) -> Result<DsketchBuildReport, DsketchError> {
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
-    let mut writer = DsketchWriter::create(out)?;
+    let mut writer = DsketchWriter::create(out, key, &spec.crs)?;
     let mut report = DsketchBuildReport::default();
-    for (name, layer) in &spec.tensors {
+    for (idx, (name, layer)) in spec.tensors.iter().enumerate() {
         let t0 = Instant::now();
-        let iw = read_gguf_int_weight(&header, &mut f, name, &mut report.max_tensor_bytes)?;
+        let m = read_gguf_int_weight(&header, &mut f, name, &mut report.max_tensor_bytes)?;
+        let binding = gguf_binding(idx, &m);
+        let iw = m.iw;
         let bc = default_packed_block_cols(spec.params.n, iw.k, spec.packed_rows)
             .ok_or(DsketchError::Stream(StreamError::Shape))?;
         let (srv, mask, sketch) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
@@ -859,11 +1531,93 @@ pub fn build_dsketch_from_gguf(
         let (k, n_cols) = (iw.k, iw.n);
         drop(iw);
         let rec = PackedSketchRecord::new(srv.public, mask, sketch).map_err(DsketchError::Record)?;
-        let bytes = writer.append_packed(name, &rec)?;
+        let bytes = writer.append_packed(name, &rec, binding)?;
         report.entries.push((name.clone(), k, n_cols, bytes, t0.elapsed().as_secs_f64() * 1e3));
     }
     report.file_bytes = writer.finish()?;
     Ok(report)
+}
+
+/// Stream `gguf` into a fresh `DRGSKT04` of [`SketchBank`]s: `slots` independent single-use probe
+/// slots per tensor (`1..=64`), all for the tensor's one packed layer and public mask, MACed under
+/// `key` and bound like [`build_dsketch_from_gguf`]. Slot 0 comes from the fused streaming setup;
+/// every further slot draws fresh probes through the bounded-RAM streaming adjoint.
+pub fn build_dsketch_bank_from_gguf(
+    gguf: &Path,
+    out: &Path,
+    key: &SketchMacKey,
+    spec: &DsketchBuildSpec,
+    slots: usize,
+    entropy: &SeedSource,
+) -> Result<DsketchBuildReport, DsketchError> {
+    if slots == 0 || slots > SKETCH_BANK_MAX_SLOTS {
+        return Err(DsketchError::Format("sketch bank requires 1..=64 slots"));
+    }
+    let mut f = BufReader::new(File::open(gguf)?);
+    let header = GgufHeader::read(&mut f)?;
+    let mut writer = DsketchWriter::create(out, key, &spec.crs)?;
+    let mut report = DsketchBuildReport::default();
+    for (idx, (name, layer)) in spec.tensors.iter().enumerate() {
+        let t0 = Instant::now();
+        let m = read_gguf_int_weight(&header, &mut f, name, &mut report.max_tensor_bytes)?;
+        let binding = gguf_binding(idx, &m);
+        let iw = m.iw;
+        let bc = default_packed_block_cols(spec.params.n, iw.k, spec.packed_rows)
+            .ok_or(DsketchError::Stream(StreamError::Shape))?;
+        let (srv, mask, first) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
+            &spec.params,
+            &spec.crs,
+            *layer,
+            &iw,
+            spec.packed_rows,
+            bc,
+            entropy,
+        )
+        .map_err(DsketchError::Stream)?;
+        let mut records = Vec::with_capacity(slots);
+        records.push(PackedSketchRecord::new(srv.public, mask.clone(), first).map_err(DsketchError::Record)?);
+        for _ in 1..slots {
+            let sketch = dark_pouw::stream_reinspire::PackedDirectStreamSketch::build(&srv.public, &iw, entropy)
+                .map_err(DsketchError::Stream)?;
+            records.push(PackedSketchRecord::new(srv.public, mask.clone(), sketch).map_err(DsketchError::Record)?);
+        }
+        let bytes = writer.append_packed_sketch_bank(name, &records, binding)?;
+        report.entries.push((name.clone(), iw.k, iw.n, bytes, t0.elapsed().as_secs_f64() * 1e3));
+    }
+    report.file_bytes = writer.finish()?;
+    Ok(report)
+}
+
+/// Validate a sketch-bank cache against `gguf`: the container MAC under `key`, the CRS seed, every
+/// tensor's recorded weight binding recomputed from the GGUF, and the active slot's packed layer
+/// (all slots of a bank share one layer and mask, enforced when the bank was written).
+pub fn validate_dsketch_bank_from_gguf(
+    gguf: &Path,
+    cache: &Path,
+    key: &SketchMacKey,
+    spec: &DsketchBuildSpec,
+) -> Result<usize, DsketchError> {
+    let reader = DsketchReader::open(cache, key)?;
+    reader.provenance().require_crs(&spec.crs)?;
+    let mut f = BufReader::new(File::open(gguf)?);
+    let header = GgufHeader::read(&mut f)?;
+    let mut max_tensor_bytes = 0usize;
+    for (idx, (name, layer)) in spec.tensors.iter().enumerate() {
+        let m = read_gguf_int_weight(&header, &mut f, name, &mut max_tensor_bytes)?;
+        if reader.provenance().binding(name) != Some(&gguf_binding(idx, &m)) {
+            return Err(DsketchError::Mismatch(format!("bank {name:?} weight binding differs from the GGUF")));
+        }
+        let bank = SketchBank::open(cache, key, name)?;
+        match bank.active_record() {
+            Ok(rec) => validate_packed_record(&rec, &spec.params, &spec.crs, *layer, &m.iw, spec.packed_rows)?,
+            Err(SketchBankError::SketchBankExhausted { .. }) => {
+                return Err(DsketchError::Mismatch(format!("bank {name:?} is exhausted")))
+            }
+            Err(SketchBankError::Dsketch(e)) => return Err(e),
+            Err(e) => return Err(DsketchError::Mismatch(e.to_string())),
+        }
+    }
+    Ok(spec.tensors.len())
 }
 
 /// Peak resident set of this process so far, in bytes (`getrusage`).
@@ -889,6 +1643,21 @@ mod tests {
     use dreggference_wire::pq_receipt::PqAttestation;
 
     const CRS: [u8; 32] = [0x71; 32];
+
+    fn key() -> SketchMacKey {
+        SketchMacKey::from_secret(&[0x4B; SKETCH_SECRET_LEN])
+    }
+
+    fn binding(matrix_idx: u32, w: &IntWeight, w_mat_root: Option<[u8; 32]>) -> WeightBinding {
+        WeightBinding {
+            matrix_idx,
+            dim_k: w.k as u32,
+            dim_n: w.n as u32,
+            w_digest: weight_digest_i8(&w.w, w.k, w.n),
+            w_mat_root,
+            manifest_path: Vec::new(),
+        }
+    }
 
     fn weight(k: usize, n: usize, seed: u64) -> IntWeight {
         let mut s = seed;
@@ -947,23 +1716,26 @@ mod tests {
         let path = dir.path().join("model.dsketch");
         let p = StreamParams::insecure_test(64);
         let ws: Vec<IntWeight> = (0..3).map(|i| weight(32, 24 + 8 * i, 0xD5 + i as u64)).collect();
-        let mut writer = DsketchWriter::create(&path).unwrap();
+        let key = key();
+        let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
         let mut recs = Vec::new();
         for (i, w) in ws.iter().enumerate() {
             let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, i as u64, w, 2, 32).unwrap();
             let sk = PackedDirectStreamSketch::build(&srv.public, w, &SeedSource::OsEntropy).unwrap();
             let rec = PackedSketchRecord::new(srv.public, mask, sk).unwrap();
-            writer.append_packed(&format!("blk.{i}.w"), &rec).unwrap();
+            writer.append_packed(&format!("blk.{i}.w"), &rec, binding(i as u32, w, None)).unwrap();
             recs.push((srv, rec));
         }
         let (dsrv, _) = StreamServerLayer::setup(&p, &CRS, 9, &ws[0], 1).unwrap();
         let dsk = DirectStreamSketch::build(&dsrv.public, &ws[0], &SeedSource::OsEntropy).unwrap();
-        writer.append_direct("direct.w", &SketchBundle::new(dsrv.public, dsk)).unwrap();
+        writer.append_direct("direct.w", &SketchBundle::new(dsrv.public, dsk), binding(3, &ws[0], None)).unwrap();
         let size = writer.finish().unwrap();
         assert_eq!(size, std::fs::metadata(&path).unwrap().len());
 
-        let mut rd = DsketchReader::open(&path).unwrap();
-        assert_eq!(rd.entries().len(), 4);
+        let mut rd = DsketchReader::open(&path, &key).unwrap();
+        assert_eq!(rd.entries().len(), 5, "four sketch entries and the provenance entry");
+        rd.provenance().require_crs(&CRS).unwrap();
+        assert!(rd.provenance().require_crs(&[0x72; 32]).is_err());
         let back = rd.load_packed("blk.1.w").unwrap();
         assert_eq!(back.layer, recs[1].1.layer);
         assert_eq!(back.encode().unwrap(), recs[1].1.encode().unwrap());
@@ -991,8 +1763,8 @@ mod tests {
         assert_eq!(session.sk_reads(), 0);
         assert!(back.sketch.is_retired());
 
-        retire_entry(&path, "blk.1.w").unwrap();
-        let mut rd = DsketchReader::open(&path).unwrap();
+        retire_entry(&path, &key, "blk.1.w").unwrap();
+        let mut rd = DsketchReader::open(&path, &key).unwrap();
         assert!(matches!(rd.load_packed("blk.1.w"), Err(DsketchError::Retired(_))));
         assert!(rd.load_packed("blk.2.w").is_ok());
 
@@ -1001,12 +1773,12 @@ mod tests {
         let mut raw = std::fs::read(&path).unwrap();
         raw[(e.offset + e.len / 2) as usize] ^= 0x10;
         std::fs::write(&path, &raw).unwrap();
-        assert!(matches!(DsketchReader::open(&path).unwrap().load_packed("blk.2.w"), Err(DsketchError::Corrupt(_))));
-        // And a flipped index byte refuses the file.
+        assert!(matches!(DsketchReader::open(&path, &key).unwrap().load_packed("blk.2.w"), Err(DsketchError::Corrupt(_))));
+        // And a flipped index byte fails the container MAC.
         let idx_at = raw.len() - FOOTER_LEN as usize - 5;
         raw[idx_at] ^= 1;
         std::fs::write(&path, &raw).unwrap();
-        assert!(matches!(DsketchReader::open(&path), Err(DsketchError::Format(_))));
+        assert!(matches!(DsketchReader::open(&path, &key), Err(DsketchError::Unauthenticated)));
     }
 
     /// Three bad replies burn slots 0, 1 and 2 durably in place; slot 3 still verifies an honest
@@ -1032,8 +1804,9 @@ mod tests {
                 assert_ne!(records[i].encode().unwrap(), records[j].encode().unwrap());
             }
         }
-        let mut writer = DsketchWriter::create(&path).unwrap();
-        writer.append_packed_sketch_bank("matrix.0", &records).unwrap();
+        let key = key();
+        let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
+        writer.append_packed_sketch_bank("matrix.0", &records, binding(0, &w, None)).unwrap();
         writer.finish().unwrap();
         assert_eq!(DEFAULT_SKETCH_BANK_SLOTS, 8);
 
@@ -1052,7 +1825,7 @@ mod tests {
         };
 
         for slot in 0..3 {
-            let mut bank = SketchBank::open(&path, "matrix.0").unwrap();
+            let mut bank = SketchBank::open(&path, &key, "matrix.0").unwrap();
             assert_eq!(bank.slots_per_layer(), SLOTS);
             assert_eq!(bank.active_slot(), Some(slot));
             let (session, _x, query, pending, ksk, resp, receipt) = exchange(slot as u64, true);
@@ -1071,16 +1844,17 @@ mod tests {
                 other => panic!("expected slot-burning worker rejection, got {other:?}"),
             }
             // Reopen from disk: the retirement bit survives reload and the next fresh slot is active.
-            let bank = SketchBank::open(&path, "matrix.0").unwrap();
+            let bank = SketchBank::open(&path, &key, "matrix.0").unwrap();
             assert_eq!(bank.retired_mask(), (1u64 << (slot + 1)) - 1);
             assert_eq!(bank.active_slot(), Some(slot + 1));
         }
 
         // Slot 3, loaded only after three durable burns, still verifies and decrypts an honest reply.
-        let mut bank = SketchBank::open(&path, "matrix.0").unwrap();
+        let mut bank = SketchBank::open(&path, &key, "matrix.0").unwrap();
         assert_eq!(bank.active_slot(), Some(3));
         let (session, x, query, pending, ksk, resp, receipt) = exchange(3, false);
-        let got = bank.verify_and_decrypt_packed(&session, pending, &query, &ksk, &resp, &receipt).unwrap();
+        let (got, _sketch_pass) =
+            bank.verify_and_decrypt_packed(&session, pending, &query, &ksk, &resp, &receipt).unwrap();
         assert_eq!(got, clear_packed_product(&x, &w, rows));
         assert_eq!(bank.retired_mask(), 0b0111, "honest verification does not burn its slot");
 
@@ -1090,12 +1864,12 @@ mod tests {
             .verify_and_decrypt_packed(&session, pending, &query, &ksk, &resp, &receipt)
             .unwrap_err();
         assert!(matches!(err, SketchBankError::WorkerRejected { slot: 3, .. }));
-        let bank = SketchBank::open(&path, "matrix.0").unwrap();
+        let bank = SketchBank::open(&path, &key, "matrix.0").unwrap();
         assert_eq!(bank.retired_mask(), 0b1111);
         assert_eq!(bank.active_slot(), None);
 
         // Even a perfectly honest later reply fails closed: there is no fresh probe left to consume.
-        let mut bank = SketchBank::open(&path, "matrix.0").unwrap();
+        let mut bank = SketchBank::open(&path, &key, "matrix.0").unwrap();
         let (session, _x, query, pending, ksk, resp, receipt) = exchange(5, false);
         let err = bank
             .verify_and_decrypt_packed(&session, pending, &query, &ksk, &resp, &receipt)
@@ -1104,6 +1878,334 @@ mod tests {
             err,
             SketchBankError::SketchBankExhausted { ref entry, slots: SLOTS } if entry == "matrix.0"
         ));
+    }
+
+    /// A small `SLOTS`-slot bank on disk plus an exchange generator whose reply is optionally corrupted.
+    struct BankFixture {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        key: SketchMacKey,
+        p: StreamParams,
+        w: IntWeight,
+        srv: PackedStreamServerLayer,
+        layer: PackedStreamLayerParams,
+        worker: Ed448SigningKey,
+    }
+
+    type Exchange = (StreamSession, PackedStreamBatchQuery, PackedStreamPending, KskUpload, PackedStreamResponse, WorkerStreamReceipt);
+
+    impl BankFixture {
+        fn new(slots: usize) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bank.dsketch");
+            let p = StreamParams::insecure_test(64);
+            let w = weight(32, 24, 0xB0B);
+            let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, 3, &w, 2, 32).unwrap();
+            let records: Vec<_> = (0..slots)
+                .map(|_| {
+                    let sk = PackedDirectStreamSketch::build(&srv.public, &w, &SeedSource::OsEntropy).unwrap();
+                    PackedSketchRecord::new(srv.public, mask.clone(), sk).unwrap()
+                })
+                .collect();
+            let key = key();
+            let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
+            writer.append_packed_sketch_bank("matrix.0", &records, binding(0, &w, None)).unwrap();
+            writer.finish().unwrap();
+            let layer = records[0].layer;
+            Self { _dir: dir, path, key, p, w, srv, layer, worker: Ed448SigningKey::from_seed([0x6C; 57]) }
+        }
+
+        fn exchange(&self, seq: u64, corrupt: bool) -> Exchange {
+            let session = StreamSession::new_single(&self.p, &CRS, &SeedSource::OsEntropy).unwrap();
+            let (query, pending) = session.query_packed_rows(&self.layer, &vec![3i8; 2 * 32], 2).unwrap();
+            let ksk = session.upload()[0].clone();
+            let (mut resp, _, _) = self.srv.respond_packed_rows(&self.w, &query, &ksk).unwrap();
+            if corrupt {
+                resp.b_star[0] = (resp.b_star[0] + 1) % Q_STREAM;
+            }
+            let receipt = bank_test_receipt(&self.worker, &query, &ksk, &resp, seq);
+            (session, query, pending, ksk, resp, receipt)
+        }
+
+        fn run(&self, bank: &mut SketchBank, seq: u64, corrupt: bool) -> Result<Vec<i64>, SketchBankError> {
+            let (session, query, pending, ksk, resp, receipt) = self.exchange(seq, corrupt);
+            bank.verify_and_decrypt_packed(&session, pending, &query, &ksk, &resp, &receipt).map(|(y, _)| y)
+        }
+
+        /// File offset of the bank state's `mask || tag`.
+        fn mutable_at(&self) -> usize {
+            let rd = DsketchReader::open(&self.path, &self.key).unwrap();
+            (rd.entry(&sketch_bank_state_name("matrix.0")).unwrap().offset as usize) + SKETCH_BANK_MASK_AT
+        }
+    }
+
+    fn assert_all_retired(bank: &SketchBank, slots: usize) {
+        assert!(bank.tamper_detected());
+        assert_eq!(bank.retired_mask(), all_slots_mask(slots));
+        assert_eq!(bank.active_slot(), None);
+    }
+
+    /// GLM-PE-U-2a: clearing a burned slot's bit on disk does not re-arm it. The tag no longer
+    /// authenticates the mask, so every slot is retired and even an honest reply fails closed.
+    #[test]
+    fn sketch_bank_cleared_retired_bit_on_disk_retires_every_slot() {
+        let fx = BankFixture::new(4);
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert!(matches!(fx.run(&mut bank, 0, true), Err(SketchBankError::WorkerRejected { slot: 0, .. })));
+        let bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_eq!((bank.retired_mask(), bank.active_slot(), bank.tamper_detected()), (0b0001, Some(1), false));
+
+        let at = fx.mutable_at();
+        let mut raw = std::fs::read(&fx.path).unwrap();
+        assert_eq!(raw[at], 0b0001);
+        raw[at] = 0;
+        std::fs::write(&fx.path, &raw).unwrap();
+        // The container MAC still verifies (the mutable range is canonicalized out of it) ...
+        DsketchReader::open(&fx.path, &fx.key).unwrap();
+        // ... but the bank state does not.
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_all_retired(&bank, 4);
+        assert!(matches!(
+            fx.run(&mut bank, 1, false),
+            Err(SketchBankError::SketchBankExhausted { slots: 4, .. })
+        ));
+    }
+
+    /// Flipping any single byte of the 32-byte tag (or of the mask) retires every slot.
+    #[test]
+    fn sketch_bank_any_flipped_tag_or_mask_byte_retires_every_slot() {
+        let fx = BankFixture::new(3);
+        let at = fx.mutable_at();
+        let honest = std::fs::read(&fx.path).unwrap();
+        for i in 0..SKETCH_BANK_MUTABLE_LEN {
+            let mut raw = honest.clone();
+            raw[at + i] ^= 0x01;
+            std::fs::write(&fx.path, &raw).unwrap();
+            let bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+            assert_all_retired(&bank, 3);
+        }
+        std::fs::write(&fx.path, &honest).unwrap();
+        let bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_eq!((bank.retired_mask(), bank.active_slot(), bank.tamper_detected()), (0, Some(0), false));
+        // The same state under another client's key is not this client's state.
+        let other = SketchMacKey::from_secret(&[0x4C; SKETCH_SECRET_LEN]);
+        assert!(matches!(SketchBank::open(&fx.path, &other, "matrix.0"), Err(DsketchError::Unauthenticated)));
+    }
+
+    /// The re-read inside `retire_slot` re-authenticates the on-disk state: a tag tampered after
+    /// open makes the burn persist every slot as retired (under a valid tag), and the burned slot's
+    /// probes are zeroed, so replaying the old honest `mask || tag` cannot re-arm it either.
+    #[test]
+    fn sketch_bank_retire_reread_fails_closed_and_burned_probes_are_destroyed() {
+        let fx = BankFixture::new(4);
+        let at = fx.mutable_at();
+        let pristine = std::fs::read(&fx.path).unwrap();
+        let old_state = pristine[at..at + SKETCH_BANK_MUTABLE_LEN].to_vec();
+
+        // Honest burn of slot 0, then replay the pristine `mask = 0 || tag` bytes.
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert!(matches!(fx.run(&mut bank, 0, true), Err(SketchBankError::WorkerRejected { slot: 0, .. })));
+        let mut raw = std::fs::read(&fx.path).unwrap();
+        raw[at..at + SKETCH_BANK_MUTABLE_LEN].copy_from_slice(&old_state);
+        std::fs::write(&fx.path, &raw).unwrap();
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_eq!(bank.active_slot(), Some(0), "the replayed state authenticates");
+        assert!(matches!(bank.active_record(), Err(SketchBankError::Dsketch(DsketchError::Retired(_)))));
+        // Slot 0's probes are gone: verification skips it, re-retires it durably, and uses slot 1.
+        let y = fx.run(&mut bank, 1, false).unwrap();
+        assert_eq!(y, clear_packed_product(&vec![3i8; 64], &fx.w, 2));
+        assert_eq!(bank.retired_mask(), 0b0001);
+
+        // Tamper the tag after open: the next verification re-reads the state and fails closed.
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_eq!(bank.active_slot(), Some(1));
+        let good = std::fs::read(&fx.path).unwrap();
+        let mut raw = good.clone();
+        raw[at + 8] ^= 0x80;
+        std::fs::write(&fx.path, &raw).unwrap();
+        assert!(matches!(fx.run(&mut bank, 2, false), Err(SketchBankError::SketchBankExhausted { .. })));
+        // A burn whose state re-read fails the tag persists every slot as retired.
+        std::fs::write(&fx.path, &good).unwrap();
+        let mut bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert_eq!(bank.active_slot(), Some(1));
+        std::fs::write(&fx.path, &raw).unwrap();
+        bank.retire_slot(1).unwrap();
+        assert_eq!(bank.retired_mask(), 0b1111);
+        let bank = SketchBank::open(&fx.path, &fx.key, "matrix.0").unwrap();
+        assert!(!bank.tamper_detected(), "the fail-closed state was rewritten under a valid tag");
+        assert_eq!((bank.retired_mask(), bank.active_slot()), (0b1111, None));
+    }
+
+    /// GLM-PE-U-2b: a file with the right format but planted or swapped probes, built under any
+    /// key but this client's, is refused before any entry is read.
+    #[test]
+    fn dsketch_planted_or_swapped_container_fails_the_client_mac() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = StreamParams::insecure_test(64);
+        let w = weight(32, 24, 0x5A);
+        let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, 0, &w, 2, 32).unwrap();
+        let build = |path: &Path, key: &SketchMacKey| {
+            let sk = PackedDirectStreamSketch::build(&srv.public, &w, &SeedSource::OsEntropy).unwrap();
+            let rec = PackedSketchRecord::new(srv.public, mask.clone(), sk).unwrap();
+            let mut writer = DsketchWriter::create(path, key, &CRS).unwrap();
+            writer.append_packed("blk.0.w", &rec, binding(0, &w, None)).unwrap();
+            writer.finish().unwrap();
+        };
+        let ours = dir.path().join("ours.dsketch");
+        let planted = dir.path().join("planted.dsketch");
+        build(&ours, &key());
+        build(&planted, &SketchMacKey::from_secret(&[0xEE; SKETCH_SECRET_LEN]));
+        DsketchReader::open(&ours, &key()).unwrap().load_packed("blk.0.w").unwrap();
+        assert!(matches!(DsketchReader::open(&planted, &key()), Err(DsketchError::Unauthenticated)));
+
+        // Splicing the planted file's entry body and index into ours still fails our MAC.
+        let (a, b) = (std::fs::read(&ours).unwrap(), std::fs::read(&planted).unwrap());
+        assert_eq!(a.len(), b.len());
+        let mut spliced = a.clone();
+        spliced[HEADER_LEN as usize..a.len() - FOOTER_LEN as usize + 24]
+            .copy_from_slice(&b[HEADER_LEN as usize..b.len() - FOOTER_LEN as usize + 24]);
+        std::fs::write(&ours, &spliced).unwrap();
+        assert!(matches!(DsketchReader::open(&ours, &key()), Err(DsketchError::Unauthenticated)));
+
+        // A version-1 (unkeyed) header is refused outright.
+        let mut v1 = a;
+        v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&ours, &v1).unwrap();
+        assert!(matches!(DsketchReader::open(&ours, &key()), Err(DsketchError::Format(_))));
+    }
+
+    /// The keyfile is a `0600` regular file of 32 bytes owned by the user; anything else is refused.
+    #[test]
+    fn sketch_keyfile_is_created_private_and_refused_when_exposed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SKETCH_KEYFILE_NAME);
+        let created = SketchMacKey::create(&path).unwrap();
+        let md = std::fs::metadata(&path).unwrap();
+        assert_eq!((md.len(), md.mode() & 0o777), (32, 0o600));
+        // Same secret on reload, and `create` never replaces an existing secret.
+        assert_eq!(*SketchMacKey::load(&path).unwrap().container, *created.container);
+        assert_eq!(*SketchMacKey::create(&path).unwrap().bank, *created.bank);
+        assert_ne!(*created.container, *created.bank, "subkeys are domain-separated");
+
+        for mode in [0o640, 0o604, 0o660] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(SketchMacKey::load(&path), Err(DsketchError::Key { .. })), "mode {mode:o}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(SketchMacKey::load(&link).is_err(), "a symlinked keyfile is refused");
+        let short = dir.path().join("short.key");
+        std::fs::write(&short, [7u8; 31]).unwrap();
+        std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(SketchMacKey::load(&short), Err(DsketchError::Key { .. })));
+    }
+
+    fn model_record(num_layers: u32, dim_k: u32, dim_n: u32, w_mat_root: [u8; 32]) -> ModelRecord {
+        ModelRecord {
+            model_id: 41,
+            registrar: [5; 32],
+            ptq1_merkle_root: [3; 32],
+            dim_m: 1,
+            dim_k,
+            dim_n,
+            dim_r: 128,
+            num_layers,
+            block_admissible_flag: 1,
+            creator_royalty_pubkey: [0; 32],
+            royalty_bps: 0,
+            bump: 0,
+            w_mat_root,
+            h_mat_root: [0; 32],
+            case_a_len: 0,
+            scale_mode: 1,
+            scale_shift_s: 0,
+        }
+    }
+
+    /// ATL-13j / F11-GCB-05: a cache records the `Dispute58` `W` root of the tiles it was built
+    /// from, and is accepted only against a `ModelRecord` whose `w_mat_root` is that root (computed
+    /// here by the court's own `build_w_mat_tree_from_ptq1_tiles`). A cache built from other
+    /// weights, a relabelled record, or a manifest of the wrong shape is refused.
+    #[test]
+    fn dsketch_binds_to_onchain_w_mat_root_and_refuses_other_weights() {
+        use dreggference_wire::col_dispute::dispute58::host::build_w_mat_tree_from_ptq1_tiles;
+        let dir = tempfile::tempdir().unwrap();
+        let p = StreamParams::insecure_test(16);
+        let (k, n) = (5120u32, 128u32);
+        let tiles = crate::inference::bonsai_column::packed_weights();
+        // Other weights: one column's scale `q` changes (still a valid `1..=127` court scale).
+        let mut other_tiles = tiles.clone();
+        let q_at = crate::inference::PTQ1_TILE_BYTES - 128 + 5;
+        other_tiles[q_at] = if other_tiles[q_at] == 1 { 2 } else { other_tiles[q_at] - 1 };
+        let worker = |t: Vec<u8>| Ptq1MatrixWorker::new_with_k(1, k, n).unwrap().with_weight_tiles(t).unwrap();
+        let court_root = |t: &[u8]| build_w_mat_tree_from_ptq1_tiles(t, k as usize, n as usize, true).unwrap().0.root();
+        let (honest_root, other_root) = (court_root(&tiles), court_root(&other_tiles));
+        assert_ne!(honest_root, other_root);
+        let honest_record = model_record(1, k, n, honest_root);
+        let key = key();
+
+        let honest = dir.path().join("honest.dsketch");
+        build_direct_dsketch_from_ptq1(&honest, &key, &p, &CRS, 1, &[worker(tiles.clone())]).unwrap();
+        let rd = DsketchReader::open(&honest, &key).unwrap();
+        assert_eq!(rd.provenance().model_w_mat_root(), Some(honest_root));
+        rd.provenance().check_model_record(&honest_record).unwrap();
+        let mut zero = honest_record;
+        zero.w_mat_root = [0; 32];
+        assert!(rd.provenance().check_model_record(&zero).is_err());
+        let mut wide = honest_record;
+        wide.dim_n = 256;
+        assert!(rd.provenance().check_model_record(&wide).is_err());
+
+        let other = dir.path().join("other.dsketch");
+        build_direct_dsketch_from_ptq1(&other, &key, &p, &CRS, 1, &[worker(other_tiles.clone())]).unwrap();
+        let rd_other = DsketchReader::open(&other, &key).unwrap();
+        assert!(matches!(rd_other.provenance().check_model_record(&honest_record), Err(DsketchError::Mismatch(_))));
+        rd_other.provenance().check_model_record(&model_record(1, k, n, other_root)).unwrap();
+
+        // Relabelling: a record built from the other weights cannot be written under the honest
+        // binding, and an entry whose binding is absent never loads.
+        let srv_other = StreamReinsPireServer::setup(&p, &CRS, 0, &worker(other_tiles), 1).unwrap();
+        let bundle_other = SketchBundle::new(srv_other.layer.public, srv_other.build_direct_sketch().unwrap());
+        let honest_binding = rd.provenance().binding(&direct_dsketch_entry_name(0)).unwrap().clone();
+        let relabelled = dir.path().join("relabelled.dsketch");
+        let mut writer = DsketchWriter::create(&relabelled, &key, &CRS).unwrap();
+        assert!(writer.append_direct("matrix.0", &bundle_other, honest_binding).is_err());
+        writer.append("matrix.0", DsketchKind::Direct, &bundle_other.encode()).unwrap();
+        writer.finish().unwrap();
+        let mut rd_rel = DsketchReader::open(&relabelled, &key).unwrap();
+        assert!(matches!(rd_rel.load_direct("matrix.0"), Err(DsketchError::Mismatch(_))));
+        assert!(rd_rel.provenance().check_model_record(&honest_record).is_err());
+
+        // Two matrices: the model root is the SHA-256 ModelManifest root over the court W roots.
+        let two = dir.path().join("two.dsketch");
+        build_direct_dsketch_from_ptq1(&two, &key, &p, &CRS, 1, &[worker(tiles.clone()), worker(tiles)]).unwrap();
+        let entries: Vec<ManifestEntry> = (0..2)
+            .map(|i| ManifestEntry { matrix_idx: i, dim_k: k, dim_n: n, matrix_ptq1_root: honest_root })
+            .collect();
+        let manifest = manifest_root(sha256, &entries).unwrap();
+        let rd_two = DsketchReader::open(&two, &key).unwrap();
+        rd_two.provenance().check_model_record(&model_record(2, 0, 0, manifest)).unwrap();
+        assert!(rd_two.provenance().check_model_record(&model_record(3, 0, 0, manifest)).is_err());
+        assert!(rd_two.provenance().check_model_record(&honest_record).is_err());
+
+        // One matrix of that two-matrix model, carried with its ModelManifest inclusion path.
+        let (_, path1) = dreggference_wire::receipt::manifest_tree(sha256, &entries, 1).unwrap();
+        let one_of_two = |path: Vec<[u8; 32]>, root: [u8; 32]| SketchProvenance {
+            crs: CRS,
+            bindings: vec![(
+                "matrix.1".into(),
+                WeightBinding { matrix_idx: 1, dim_k: k, dim_n: n, w_digest: [0; 32], w_mat_root: Some(root), manifest_path: path },
+            )],
+        };
+        one_of_two(path1.clone(), honest_root).check_model_record(&model_record(2, 0, 0, manifest)).unwrap();
+        assert!(one_of_two(path1.clone(), other_root).check_model_record(&model_record(2, 0, 0, manifest)).is_err());
+        assert!(one_of_two(vec![[9; 32]], honest_root).check_model_record(&model_record(2, 0, 0, manifest)).is_err());
+        assert!(one_of_two(Vec::new(), honest_root).check_model_record(&model_record(2, 0, 0, manifest)).is_err());
+        // The encoding round-trips the path.
+        let prov = one_of_two(path1, honest_root);
+        assert_eq!(SketchProvenance::decode(&prov.encode()).unwrap(), prov);
     }
 
     /// R2-1: a cache entry whose probes, images and mask are all zero accepts every `b*` and decrypts to
@@ -1140,11 +2242,12 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vacuous.dsketch");
-        let mut writer = DsketchWriter::create(&path).unwrap();
+        let key = key();
+        let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
         writer.append("blk.0.w", DsketchKind::Packed, &bytes).unwrap();
         writer.finish().unwrap();
         assert!(matches!(
-            DsketchReader::open(&path).unwrap().load_packed("blk.0.w"),
+            DsketchReader::open(&path, &key).unwrap().load_packed("blk.0.w"),
             Err(DsketchError::Record(BundleError::Integrity))
         ));
     }
@@ -1167,16 +2270,17 @@ mod tests {
         assert!(bundle.sketch.is_retired());
 
         let path = dir.path().join("retired.dsketch");
-        let mut writer = DsketchWriter::create(&path).unwrap();
+        let key = key();
+        let mut writer = DsketchWriter::create(&path, &key, &CRS).unwrap();
         assert!(matches!(
-            writer.append_direct("direct.w", &bundle),
+            writer.append_direct("direct.w", &bundle, binding(0, &w, None)),
             Err(DsketchError::Record(BundleError::Retired))
         ));
         // The raw encoding still says so, for any other container.
         writer.append("direct.w", DsketchKind::Direct, &bundle.encode()).unwrap();
         writer.finish().unwrap();
         assert!(matches!(
-            DsketchReader::open(&path).unwrap().load_direct("direct.w"),
+            DsketchReader::open(&path, &key).unwrap().load_direct("direct.w"),
             Err(DsketchError::Retired(_))
         ));
     }
@@ -1199,7 +2303,8 @@ mod tests {
         let spec = DsketchBuildSpec { params, crs: CRS, packed_rows: 8, tensors };
         let rss0 = peak_rss_bytes();
         let t0 = Instant::now();
-        let rep = build_dsketch_from_gguf(Path::new(&gguf), &out, &spec, &SeedSource::OsEntropy).unwrap();
+        let key = SketchMacKey::load_or_create(std::env::var_os("DSKETCH_KEYFILE").as_deref().map(Path::new)).unwrap();
+        let rep = build_dsketch_from_gguf(Path::new(&gguf), &out, &key, &spec, &SeedSource::OsEntropy).unwrap();
         eprintln!(
             "DSKETCH_BUILD | {} tensors | {:.1} s | file {:.2} MiB | max tensor buffer {:.2} MiB | peak RSS {:.0} MiB (before {:.0} MiB)",
             rep.entries.len(),
@@ -1214,14 +2319,14 @@ mod tests {
         }
         for name in ["blk.0.attn_gate.weight", "blk.0.ffn_gate.weight"] {
             let t = Instant::now();
-            let mut rd = DsketchReader::open(&out).unwrap();
+            let mut rd = DsketchReader::open(&out, &key).unwrap();
             let rec = rd.load_packed(name).unwrap();
             eprintln!("DSKETCH_RELOAD | {name:24} | {:.2} ms | R = {}", t.elapsed().as_secs_f64() * 1e3, rec.layer.packed_rows);
         }
 
         // Two providers, each holding the public weights and one additive share of the client's probes.
         let name = "blk.0.attn_gate.weight";
-        let rec = DsketchReader::open(&out).unwrap().load_packed(name).unwrap();
+        let rec = DsketchReader::open(&out, &key).unwrap().load_packed(name).unwrap();
         let mut f = BufReader::new(File::open(&gguf).unwrap());
         let header = GgufHeader::read(&mut f).unwrap();
         let (k, n, raw) = header.read_ptq1_bytes(&mut f, name).unwrap();
@@ -1255,10 +2360,16 @@ mod tests {
     #[ignore = "needs DSKETCH_IN"]
     fn dsketch_reload_only_peak_rss() {
         let path = PathBuf::from(std::env::var("DSKETCH_IN").expect("DSKETCH_IN"));
+        let key = SketchMacKey::load_or_create(std::env::var_os("DSKETCH_KEYFILE").as_deref().map(Path::new)).unwrap();
         let rss0 = peak_rss_bytes();
         let t = Instant::now();
-        let mut rd = DsketchReader::open(&path).unwrap();
-        let names: Vec<String> = rd.entries().iter().map(|e| e.name.clone()).collect();
+        let mut rd = DsketchReader::open(&path, &key).unwrap();
+        let names: Vec<String> = rd
+            .entries()
+            .iter()
+            .filter(|e| e.kind == DsketchKind::Packed)
+            .map(|e| e.name.clone())
+            .collect();
         let mut worst = 0f64;
         for name in &names {
             let t1 = Instant::now();
