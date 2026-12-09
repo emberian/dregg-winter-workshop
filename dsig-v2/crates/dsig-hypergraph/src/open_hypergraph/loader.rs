@@ -496,7 +496,8 @@ pub fn model_circuit(name: &str) -> Result<OpenHypergraph, LoadError> {
     let req = model_req_for(name)?;
     let resp = call(CMD_COMPILE_MODEL, &req).map_err(|e| match e {
         DsigcError::Compiler(m) if m.contains("unknown circuit") => LoadError::Name,
-        _ => LoadError::Shape,
+        DsigcError::Compiler(_) => LoadError::Shape,
+        _ => LoadError::Unpinned,
     })?;
     let item = canonical_cbor(&resp)?;
     hypergraph_of(&item)

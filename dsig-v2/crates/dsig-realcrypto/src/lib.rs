@@ -1,8 +1,10 @@
 //! `dsig-realcrypto`: deployed cryptographic primitives implemented from their standards.
 //!
-//! * [`mlkem768`]: FIPS 203 ML-KEM-768, available without `std` for identity and transport crates.
-//!   It is not built for SBF (`target_os = "solana"`): no on-chain program decapsulates, and its
-//!   lattice routines need stack frames above the SBF limit.
+//! * [`mlkem768`] and [`mlkem1024`]: FIPS 203 ML-KEM-768 and ML-KEM-1024 (the CNSA 2.0 KEM), two
+//!   parameterisations of one constant-time core ([`mlkem`]) with a full-length, fault-hardened FO
+//!   ciphertext comparison. Available without `std` for identity and transport crates. Not built
+//!   for SBF (`target_os = "solana"`): no on-chain program decapsulates, and the lattice routines
+//!   need stack frames above the SBF limit.
 //! * [`sha256`]: FIPS 180-4 SHA-256 (message schedule and compression), with a per-round trace.
 //! * [`aes128_gcm`]: FIPS 197 AES-128 and NIST SP 800-38D GCM (GHASH over `GF(2^128)`).
 //! * [`mldsa65`]: FIPS 204 ML-DSA-65 verification (SHAKE via [`dsig_field::keccak`]).
@@ -14,6 +16,9 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(warnings)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 #[cfg(feature = "std")]
 pub mod aes128_gcm;
 #[cfg(feature = "std")]
@@ -24,6 +29,10 @@ pub mod mldsa65;
 pub mod mldsa65_circuit;
 #[cfg(feature = "std")]
 pub mod mldsa65_residue_circuit;
+#[cfg(not(target_os = "solana"))]
+pub mod mlkem;
+#[cfg(not(target_os = "solana"))]
+pub mod mlkem1024;
 #[cfg(not(target_os = "solana"))]
 pub mod mlkem768;
 #[cfg(feature = "std")]

@@ -31,6 +31,15 @@
 //! neither. Both are checked per block by [`verify_sheetpan_block`], which is the only verifier
 //! under which a receipt cannot enter the chain with an undischarged tag; a verifier with no
 //! earlier verified tip replays every block ([`verify_sheetpan_chain`]).
+//!
+//! That is enforced by type: [`verify_sheetpan_block`] takes and returns a
+//! [`VerifiedBlockBundle`], whose fields are private and which only [`VerifiedBlockBundle::genesis`]
+//! and the block verifiers make. The next step is sealed only over one
+//! ([`prove_sheetpan_block`] refuses a parent step other than the one the bundle verified), and a
+//! Spine tip is exported only from one ([`VerifiedBlockBundle::header`],
+//! [`export_sheetpan_akita_tip`], which verifies the block's object proofs and tree insertion
+//! before compressing the step). The bundle's binding is a hash chain over every verified
+//! block, its admitted VK root ([`SpineParams::admitted_vk_root`]) included.
 
 #![deny(warnings)]
 
@@ -54,9 +63,10 @@ pub mod vm;
 
 pub use block::{
     BlockError, FILLER_BUSHEL_ID, MAX_BLOCK_OBJECTS, OBLIGATION_WORDS, ObjectTransition, SEAL_BUSHEL_ID,
-    SEAL_LANE, SheetpanSpineBlock, SpineBlockBody, SpineParams, SpineTip, inner_statements_digest,
-    obligation_context, obligation_tag, prove_block_body, prove_sheetpan_block, receipt_obligation_words,
-    sealed_nft_state, spine_genesis_tip, verify_block_body, verify_sheetpan_block, verify_sheetpan_chain,
+    SEAL_LANE, SheetpanSpineBlock, SpineBlockBody, SpineHeader, SpineParams, SpineTip, VerifiedBlockBundle,
+    export_sheetpan_akita_tip, inner_statements_digest, obligation_context, obligation_tag, prove_block_body,
+    prove_sheetpan_block, receipt_obligation_words, sealed_nft_state, spine_genesis_tip, step_proof_digest,
+    verify_block_body, verify_sheetpan_block, verify_sheetpan_chain,
 };
 pub use circuit::{StepError, StepVk, synthesize_step_witness};
 pub use nft_step::{

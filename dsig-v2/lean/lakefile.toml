@@ -1,6 +1,6 @@
 name = "dsig"
 version = "0.1.0"
-defaultTargets = ["Dsig", "dsig-emit"]
+defaultTargets = ["Dsig", "dsig-emit", "dsigc"]
 
 [[lean_lib]]
 name = "Dsig"

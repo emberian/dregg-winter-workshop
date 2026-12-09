@@ -140,6 +140,8 @@ pub enum ChainError {
     Step { step: usize, err: AdjointError },
     Opening { table: usize, err: WhirError },
     AuxOpening { step: usize, err: WhirError },
+    /// A [`SegmentCarry`] whose lineage is not well formed (see [`SegmentCarry::check_lineage`]).
+    Lineage,
 }
 
 fn bind_chain(cs: &ChainStep, data: &[Example], commitments: &[Commitment], aux: &[Commitment], t: &mut Transcript) {
@@ -360,9 +362,93 @@ impl CarriedCommitment {
         }
         out
     }
+}
+
+/// Settled training: the number of segments whose carried end weights have been opened, so that
+/// every claim about them (the pending link claim included) has been checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DischargedEpisodeCount(pub u64);
+
+/// The one segment whose steps are verified but whose carried end commitment has not been
+/// opened yet: until the next segment or a reveal opens it, the carry may commit to weights the
+/// chain never reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingCarry {
+    pub segment_index: u64,
+}
+
+/// The parent digest of a genesis carry.
+pub const GENESIS_PARENT: [u8; 32] = [0; 32];
+
+/// A carried commitment with its place in the chain: how many segments produced it and the
+/// digest of the carry it was continued from. Both are absorbed into every segment that starts
+/// from it, so a segment proof is bound to one parent at one index.
+///
+/// The lineage is self-certifying in the sense of `GLM T2-4`: a carry that drops its pending
+/// claim to pass as a genesis commitment must also claim segment `0`, so it carries no
+/// discharged episodes. Two carries with the same `(segment_index, parent_digest)` are a fork
+/// of one state (`T2-5`), which whoever tracks the chain can see and refuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentCarry {
+    pub carried: CarriedCommitment,
+    /// Segments proved since genesis; `0` is the genesis commitment.
+    pub segment_index: u64,
+    /// [`SegmentCarry::digest`] of the carry this one was continued from; [`GENESIS_PARENT`]
+    /// for genesis.
+    pub parent_digest: [u8; 32],
+}
+
+impl SegmentCarry {
+    fn genesis(commitment: Commitment) -> Self {
+        Self { carried: CarriedCommitment { commitment, pending: Vec::new() }, segment_index: 0, parent_digest: GENESIS_PARENT }
+    }
+
+    /// Well formed iff a genesis carry (index `0`) has no pending claim and the genesis parent,
+    /// and every later carry has exactly its one link claim and a real parent.
+    pub fn check_lineage(&self) -> Result<(), ChainError> {
+        let ok = if self.segment_index == 0 {
+            self.carried.pending.is_empty() && self.parent_digest == GENESIS_PARENT
+        } else {
+            self.carried.pending.len() == 1 && self.parent_digest != GENESIS_PARENT
+        };
+        if ok { Ok(()) } else { Err(ChainError::Lineage) }
+    }
+
+    /// Canonical bytes: the carried commitment, the segment index and the parent digest.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = self.carried.canonical_bytes();
+        out.extend_from_slice(&self.segment_index.to_le_bytes());
+        out.extend_from_slice(&self.parent_digest);
+        out
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        let mut t = Transcript::new(b"chain/segment-carry/v1");
+        t.absorb(b"carry", &self.canonical_bytes());
+        t.challenge_bytes32()
+    }
+
+    /// The segments whose carries have been opened: all but the last one.
+    pub fn discharged_episodes(&self) -> DischargedEpisodeCount {
+        DischargedEpisodeCount(self.segment_index.saturating_sub(1))
+    }
+
+    /// The last segment, while its carry is unopened; `None` for genesis.
+    pub fn pending_carry(&self) -> Option<PendingCarry> {
+        (self.segment_index > 0).then_some(PendingCarry { segment_index: self.segment_index })
+    }
+
+    /// The carry a segment from `self` hands on: one segment further, with `self` as parent.
+    fn successor(&self, carry: Commitment, link: (Vec<Ext5>, Ext5)) -> Result<Self, ChainError> {
+        Ok(Self {
+            carried: CarriedCommitment { commitment: carry, pending: vec![link] },
+            segment_index: self.segment_index.checked_add(1).ok_or(ChainError::Lineage)?,
+            parent_digest: self.digest(),
+        })
+    }
 
     fn absorb(&self, t: &mut Transcript) {
-        t.absorb(b"chain/carried", &self.canonical_bytes());
+        t.absorb(b"chain/segment-carry", &self.canonical_bytes());
     }
 }
 
@@ -371,7 +457,7 @@ pub struct CarriedWeights {
     pub weights: Vec<Fp>,
     table: Vec<Fp>,
     state: ProverState,
-    public: CarriedCommitment,
+    public: SegmentCarry,
 }
 
 impl CarriedWeights {
@@ -382,10 +468,10 @@ impl CarriedWeights {
         }
         let table = hiding_table(w0, rng);
         let (commitment, state) = commit(&cs.whir_params(), &table, rng);
-        Ok(Self { weights: w0.to_vec(), table, state, public: CarriedCommitment { commitment, pending: Vec::new() } })
+        Ok(Self { weights: w0.to_vec(), table, state, public: SegmentCarry::genesis(commitment) })
     }
 
-    pub fn public(&self) -> &CarriedCommitment {
+    pub fn public(&self) -> &SegmentCarry {
         &self.public
     }
 }
@@ -401,9 +487,13 @@ pub struct SegmentProof {
     pub link_value: Ext5,
 }
 
-fn bind_segment(cs: &ChainStep, data: &[Example], start: &CarriedCommitment, proof_commitments: &[Commitment], aux: &[Commitment], carry: &Commitment, t: &mut Transcript) {
+/// Binds the start carry with its lineage, the index of the segment being proved and the digest
+/// of its parent (the start), so a segment proof cannot be relabelled onto another position.
+fn bind_segment(cs: &ChainStep, data: &[Example], start: &SegmentCarry, proof_commitments: &[Commitment], aux: &[Commitment], carry: &Commitment, t: &mut Transcript) {
     bind_chain(cs, data, proof_commitments, aux, t);
     start.absorb(t);
+    t.absorb(b"chain/segment-index", &start.segment_index.wrapping_add(1).to_le_bytes());
+    t.absorb(b"chain/parent", &start.digest());
     t.absorb(b"chain/carry", &carry.to_bytes());
 }
 
@@ -439,6 +529,7 @@ fn prove_chain_segment_carrying(
     if data.is_empty() || start.weights.len() != p {
         return Err(ChainError::Shape);
     }
+    start.public.check_lineage()?;
     let k = data.len();
     let mut params = vec![start.weights.clone()];
     for (i, ex) in data.iter().enumerate() {
@@ -448,7 +539,7 @@ fn prove_chain_segment_carrying(
     let (wp, ap) = (cs.whir_params(), cs.aux_params());
     let CarriedWeights { table: table0, state: state0, public: start_public, .. } = start;
     let mut tables = vec![table0];
-    let mut commitments = vec![start_public.commitment];
+    let mut commitments = vec![start_public.carried.commitment];
     let mut states = vec![Some(state0)];
     for w in &params[1..] {
         let tab = hiding_table(w, rng);
@@ -489,7 +580,7 @@ fn prove_chain_segment_carrying(
 
     let mut openings = Vec::with_capacity(k + 1);
     for j in 0..=k {
-        let mut cl = if j == 0 { start_public.pending.clone() } else { Vec::new() };
+        let mut cl = if j == 0 { start_public.carried.pending.clone() } else { Vec::new() };
         cl.extend(param_claims(&claims, j));
         if j == k {
             cl.push(link.clone());
@@ -507,7 +598,7 @@ fn prove_chain_segment_carrying(
         weights: carry_weights.map_or_else(|| params[k].clone(), <[Fp]>::to_vec),
         table: carry_table.unwrap_or(end_table),
         state: carry_state,
-        public: CarriedCommitment { commitment: carry, pending: vec![link] },
+        public: start_public.successor(carry, link)?,
     };
     Ok((params, SegmentProof { chain, carry, link_value }, carried))
 }
@@ -515,18 +606,24 @@ fn prove_chain_segment_carrying(
 /// Accept iff `proof` is `data.len()` SGD steps on `data`, with its public losses, from the
 /// weights `start` commits, and `start`'s pending claims hold. Returns the carried end weights:
 /// a commitment of the table of `C(W_K)` given its pending claim, which its opener checks.
+///
+/// Acceptance discharges `start` (its commitment is opened here), not the returned carry: the
+/// returned [`SegmentCarry::discharged_episodes`] counts every segment before this one, and this
+/// segment stays a [`PendingCarry`] until the next segment or [`verify_carried_reveal`] opens it.
+/// A payout or attestation over trained episodes must use the discharged count (`GLM T2-2`).
 pub fn verify_chain_segment(
     cs: &ChainStep,
     data: &[Example],
-    start: &CarriedCommitment,
+    start: &SegmentCarry,
     proof: &SegmentProof,
     t: &mut Transcript,
-) -> Result<CarriedCommitment, ChainError> {
+) -> Result<SegmentCarry, ChainError> {
     let (k, p) = (data.len(), cs.n_params());
     let c = &proof.chain;
+    start.check_lineage()?;
     if k == 0
         || c.commitments.len() != k + 1
-        || c.commitments[0] != start.commitment
+        || c.commitments[0] != start.carried.commitment
         || c.aux_commitments.len() != k
         || c.losses.len() != k
         || c.steps.len() != k
@@ -534,7 +631,7 @@ pub fn verify_chain_segment(
         || c.aux_openings.len() != k
         || c.initial.is_some()
         || c.last.is_some()
-        || start.pending.iter().any(|(point, _)| point.len() != hiding_vars(p))
+        || start.carried.pending.iter().any(|(point, _)| point.len() != hiding_vars(p))
         || data.iter().any(|ex| ex.x.len() != cs.step.n_data || ex.target.len() != cs.step.n_out)
     {
         return Err(ChainError::Shape);
@@ -555,7 +652,7 @@ pub fn verify_chain_segment(
     t.absorb_ext(b"chain/link-value", &[proof.link_value]);
     let link = (z, proof.link_value);
     for j in 0..=k {
-        let mut cl = if j == 0 { start.pending.clone() } else { Vec::new() };
+        let mut cl = if j == 0 { start.carried.pending.clone() } else { Vec::new() };
         cl.extend(param_claims(&claims, j));
         if j == k {
             cl.push(link.clone());
@@ -565,7 +662,7 @@ pub fn verify_chain_segment(
     for (i, cl) in claims.iter().enumerate() {
         verify(&ap, &c.aux_commitments[i], &cl.tables[2], &c.aux_openings[i], t).map_err(|err| ChainError::AuxOpening { step: i, err })?;
     }
-    Ok(CarriedCommitment { commitment: proof.carry, pending: vec![link] })
+    start.successor(proof.carry, link)
 }
 
 /// Carried weights published: the weights and the one opening of their commitment, at the
@@ -579,23 +676,27 @@ pub struct CarriedReveal {
 /// End the hiding of `carried`: publish its weights and open its commitment.
 pub fn prove_carried_reveal(cs: &ChainStep, carried: CarriedWeights, t: &mut Transcript) -> Result<CarriedReveal, ChainError> {
     let CarriedWeights { weights, state, public, .. } = carried;
+    public.check_lineage()?;
     public.absorb(t);
-    let mut cl = public.pending.clone();
+    let mut cl = public.carried.pending.clone();
     cl.push(reveal_claim(b"chain/carried-reveal", &weights, hiding_vars(cs.n_params()), t));
     let opening = open(&cs.whir_params(), state, &cl, t).map_err(|err| ChainError::Opening { table: 0, err })?;
     Ok(CarriedReveal { weights, opening })
 }
 
-/// Accept iff `carried` commits `reveal.weights` and its pending claims hold.
-pub fn verify_carried_reveal(cs: &ChainStep, carried: &CarriedCommitment, reveal: &CarriedReveal, t: &mut Transcript) -> Result<(), ChainError> {
+/// Accept iff `carried` commits `reveal.weights` and its pending claims hold. Returns the
+/// discharged episodes, which now include the last segment.
+pub fn verify_carried_reveal(cs: &ChainStep, carried: &SegmentCarry, reveal: &CarriedReveal, t: &mut Transcript) -> Result<DischargedEpisodeCount, ChainError> {
     let n = hiding_vars(cs.n_params());
-    if reveal.weights.len() != cs.n_params() || carried.pending.iter().any(|(point, _)| point.len() != n) {
+    carried.check_lineage()?;
+    if reveal.weights.len() != cs.n_params() || carried.carried.pending.iter().any(|(point, _)| point.len() != n) {
         return Err(ChainError::Shape);
     }
     carried.absorb(t);
-    let mut cl = carried.pending.clone();
+    let mut cl = carried.carried.pending.clone();
     cl.push(reveal_claim(b"chain/carried-reveal", &reveal.weights, n, t));
-    verify(&cs.whir_params(), &carried.commitment, &cl, &reveal.opening, t).map_err(|err| ChainError::Opening { table: 0, err })
+    verify(&cs.whir_params(), &carried.carried.commitment, &cl, &reveal.opening, t).map_err(|err| ChainError::Opening { table: 0, err })?;
+    Ok(DischargedEpisodeCount(carried.segment_index))
 }
 
 #[cfg(test)]
@@ -637,15 +738,36 @@ mod segment_tests {
         let (params1, seg1, carried1) = prove_chain_segment(&cs, carried, &examples(&cs, 1), &mut transcript(1), &mut rng).unwrap();
         let end = verify_chain_segment(&cs, &examples(&cs, 1), &mid, &seg1, &mut transcript(1)).unwrap();
         assert_eq!(params1[0], params[2]);
+        // T2-2: acceptance discharges the start, not the carry handed on.
+        assert_eq!((mid.segment_index, mid.discharged_episodes()), (1, DischargedEpisodeCount(0)));
+        assert_eq!(mid.pending_carry(), Some(PendingCarry { segment_index: 1 }));
+        assert_eq!((end.discharged_episodes(), end.parent_digest), (DischargedEpisodeCount(1), mid.digest()));
         let reveal = prove_carried_reveal(&cs, carried1, &mut transcript(2)).unwrap();
-        verify_carried_reveal(&cs, &end, &reveal, &mut transcript(2)).unwrap();
+        assert_eq!(verify_carried_reveal(&cs, &end, &reveal, &mut transcript(2)), Ok(DischargedEpisodeCount(2)));
         assert_eq!(reveal.weights, params1[2]);
+        // T2-4: the carry relabelled as a genesis commitment (pending claim dropped) is refused
+        // as it stands, and as a well-formed genesis it carries no discharged episodes and is
+        // not the start segment 1 was proved from.
+        let mut stripped = mid.clone();
+        stripped.carried.pending.clear();
+        assert_eq!(verify_chain_segment(&cs, &examples(&cs, 1), &stripped, &seg1, &mut transcript(1)), Err(ChainError::Lineage));
+        let relabelled = SegmentCarry { segment_index: 0, parent_digest: GENESIS_PARENT, ..stripped };
+        assert_eq!(relabelled.discharged_episodes(), DischargedEpisodeCount(0));
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &relabelled, &seg1, &mut transcript(1)).is_err());
+        // T2-5: the segment index and parent are bound, so segment 1 does not verify from its
+        // start at another position.
+        let mut moved = mid.clone();
+        moved.segment_index = 2;
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &moved, &seg1, &mut transcript(1)).is_err());
+        let mut reparented = mid.clone();
+        reparented.parent_digest[0] ^= 1;
+        assert!(verify_chain_segment(&cs, &examples(&cs, 1), &reparented, &seg1, &mut transcript(1)).is_err());
         // Segment 1 does not verify from the genesis commitment, nor under segment 0's transcript.
         assert!(verify_chain_segment(&cs, &examples(&cs, 1), &start, &seg1, &mut transcript(1)).is_err());
         assert!(verify_chain_segment(&cs, &examples(&cs, 1), &mid, &seg1, &mut transcript(0)).is_err());
         // A pending claim with another value is not discharged.
         let mut bent = mid.clone();
-        bent.pending[0].1 = bent.pending[0].1 + Fp::new(1);
+        bent.carried.pending[0].1 = bent.carried.pending[0].1 + Fp::new(1);
         assert!(verify_chain_segment(&cs, &examples(&cs, 1), &bent, &seg1, &mut transcript(1)).is_err());
 
         // Cheating: the carried table holds W_0 again (a rollback) while the chain ended at W_K.
