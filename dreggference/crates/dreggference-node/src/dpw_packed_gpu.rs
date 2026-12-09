@@ -56,12 +56,14 @@ use crate::binwire::PayTabTickBinResp;
 use crate::channel::PqTabPayer;
 use crate::row_bucket::{pad_rows_repeat_last, pad_speculative_rows_to_bucket, RowBucket};
 use crate::slot_clock::SlotClock;
-use crate::stream_failover::SLOT_WINDOW_PROBE_SKEW;
+use crate::verified_receipt::{ReceiptExpectation, VerifiedPayment, VerifiedReceipt};
 use crate::bonsai_engine::{
     public_balanced_radix_plan_i16, split_balanced_radix_i16, BonsaiProjStats,
     BonsaiProjectionBackend, BonsaiPtq1Weight, BonsaiWeightQuant,
 };
-use crate::dsketch::{retire_entry, validate_packed_record, DsketchReader};
+use crate::dsketch::{
+    retire_entry, validate_packed_record, DsketchReader, SketchBank, SketchBankError, SketchMacKey,
+};
 use crate::gguf_import::{
     quantize_activations_absmax, quantize_ptq1_columns, quantize_q4_0_columns,
     recombine_balanced_radix_i128, ScaleQuantMode,
@@ -254,6 +256,9 @@ fn write_dpw_frame<W: Write>(w: &mut W, msg_type: u32, payload: &[u8]) -> Result
     Ok(())
 }
 
+/// Fake-worker side of the test harness; production reads go through
+/// [`read_dpw_stream_frame_bounded`], which also bounds each socket read.
+#[cfg(test)]
 fn read_dpw_frame_bounded<R: Read>(
     r: &mut R,
     max_len: usize,
@@ -261,6 +266,7 @@ fn read_dpw_frame_bounded<R: Read>(
     read_dpw_frame_bounded_at(r, max_len, Instant::now() + DPW_DEFAULT_IO_TIMEOUT)
 }
 
+#[cfg(test)]
 fn read_dpw_frame_bounded_at<R: Read>(
     r: &mut R,
     max_len: usize,
@@ -483,9 +489,9 @@ pub struct DpwPackedGpuConfig {
     pub row_bucket: RowBucket,
     /// Live slot for `QAUTH.min_slot` and receipt freshness; `None` uses `qauth.current_slot`.
     pub slot_clock: Option<SlotClock>,
-    /// Synthetic tests only: let [`DpwPackedGpuClient::attach_tab_payer`] pay a worker without
-    /// `QAUTH` or an operator `ML-DSA-44` pin, i.e. for answers that carry no disputable receipt.
-    pub allow_unbacked_dev_payment: bool,
+    /// Synthetic unit tests only. Production library builds have no unbacked-payment escape hatch.
+    #[cfg(test)]
+    pub(crate) allow_unbacked_dev_payment: bool,
 }
 
 impl Default for DpwPackedGpuConfig {
@@ -504,6 +510,7 @@ impl Default for DpwPackedGpuConfig {
             barrier_multi: true,
             row_bucket: RowBucket::default(),
             slot_clock: None,
+            #[cfg(test)]
             allow_unbacked_dev_payment: false,
         }
     }
@@ -534,7 +541,26 @@ impl DpwPackedGpuConfig {
                 self.act_bits
             )));
         }
+        if self.qauth.is_some() && self.expected_mldsa44_pk_hash.is_none() {
+            return Err(client_err(
+                "QAUTH receipts require the operator's nonzero ML-DSA-44 pin",
+            ));
+        }
+        if self.expected_mldsa44_pk_hash == Some([0u8; 32]) {
+            return Err(client_err("operator ML-DSA-44 pin must be nonzero"));
+        }
         Ok(())
+    }
+
+    fn unbacked_dev_payment_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_unbacked_dev_payment
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 }
 
@@ -875,8 +901,52 @@ pub struct DpwPackedBatchRequest<'a> {
     pub expected_group_manifest_root: [u8; 32],
 }
 
-/// Verified & decrypted result of [`DpwPackedGpuClient::query_packed_batch`].
-#[derive(Clone, Debug)]
+/// Public slash evidence captured when an already verified worker receipt is followed by a sketch
+/// rejection. The private sketch probes are deliberately excluded; a watchtower can adjudicate from
+/// the signed query, KSK, response, QAUTH and receipt.
+#[derive(Clone)]
+pub struct DpwPackedGpuSlashEvidence {
+    pub gid: u64,
+    pub layer_idx: u64,
+    pub query: PackedStreamBatchQuery,
+    pub ksk: KskUpload,
+    pub response: PackedStreamResponse,
+    pub qauth: WorkerQueryAuth,
+    pub receipt: WorkerStreamReceipt,
+    pub reject: StreamReject,
+}
+
+impl DpwPackedGpuSlashEvidence {
+    /// Self-contained JSON form for `--dispute-evidence-out`: every signed or public byte a
+    /// watchtower needs to recompute the honest response and open the case. `params` is the
+    /// session geometry the KSK upload was encoded under.
+    pub fn to_json(&self, params: &StreamParams) -> serde_json::Value {
+        let hex = crate::channel::hex_encode;
+        serde_json::json!({
+            "format": "DRGPKEV1",
+            "gid": self.gid,
+            "layer_idx": self.layer_idx,
+            "reject": format!("{:?}", self.reject),
+            "worker_hex": hex(self.receipt.worker.as_bytes()),
+            "channel_hex": hex(&self.receipt.channel),
+            "seq": self.receipt.seq,
+            "issued_slot": self.receipt.issued_slot,
+            "fee": self.receipt.fee,
+            "y_root_hex": hex(&self.receipt.y_root),
+            "b_star_root_hex": hex(&self.receipt.b_star_root),
+            "receipt_digest_hex": hex(&self.receipt.digest()),
+            "receipt_wire_hex": hex(&self.receipt.to_bytes()),
+            "qauth_wire_hex": hex(&self.qauth.to_bytes()),
+            "query_wire_hex": hex(&self.query.to_bytes()),
+            "ksk_wire_hex": hex(&self.ksk.to_bytes(params)),
+            "response_wire_hex": hex(&self.response.to_bytes()),
+        })
+    }
+}
+
+/// Verified & decrypted result of [`DpwPackedGpuClient::query_packed_batch`]. Not `Clone`: its
+/// [`VerifiedPayment`] pays for this one response at most once.
+#[derive(Debug)]
 pub struct DpwPackedBatchResult {
     /// Decrypted exact integer outputs (`active_rows * n_cols`, row-major).
     pub decrypted: Vec<i64>,
@@ -887,6 +957,9 @@ pub struct DpwPackedBatchResult {
     pub worker_receipt: WorkerReceipt,
     /// Strictly verified `371 B` Ed448 `WorkerStreamReceipt` when `qauth` is configured.
     pub stream_receipt: Option<WorkerStreamReceipt>,
+    /// The verified receipt bound to this response's sketch-verified output: the capability the
+    /// payment gate consumes. `None` only for a non-paying, unpinned client.
+    pub verified_payment: Option<VerifiedPayment>,
     /// Post-verify `DPW_MSG_PAY_TAB_TICK` acknowledgement when a [`DpwPackedTabPayer`] is attached.
     pub tab_tick_ack: Option<PayTabTickBinResp>,
     pub scan_ms: f64,
@@ -1067,7 +1140,11 @@ pub struct DpwPackedGpuClient {
     pub cfg: DpwPackedGpuConfig,
     pub worker_info: DpwPackedWorkerInfo,
     groups: HashMap<String, RegisteredLocalPackedGroup>,
-    dsketch: Option<(PathBuf, DsketchReader)>,
+    dsketch: Option<(PathBuf, DsketchReader, SketchMacKey)>,
+    /// `--sketch-bank`: verify every registered group through its file-backed multi-slot bank.
+    sketch_bank: Option<(PathBuf, SketchMacKey)>,
+    /// Open bank of each registered group, by group id.
+    banks: HashMap<u64, SketchBank>,
     active_prestaged: Option<ActivePrestagedPackedSession>,
     next_prestaged: Option<ActivePrestagedPackedSession>,
     /// Limb sessions of `active_prestaged`, staged when a projection first splits into that limb.
@@ -1080,6 +1157,7 @@ pub struct DpwPackedGpuClient {
     next_qauth_seq: u64,
     last_receipt_seq: u64,
     pub last_receipt: Option<WorkerReceipt>,
+    pending_slash_evidence: Vec<DpwPackedGpuSlashEvidence>,
     stats: DpwPackedGpuStats,
 }
 
@@ -1212,6 +1290,8 @@ impl DpwPackedGpuClient {
             },
             groups: HashMap::new(),
             dsketch: None,
+            sketch_bank: None,
+            banks: HashMap::new(),
             active_prestaged: None,
             next_prestaged: None,
             active_limbs: StepLimbSessions::default(),
@@ -1222,6 +1302,7 @@ impl DpwPackedGpuClient {
             next_qauth_seq: 1,
             last_receipt_seq: 0,
             last_receipt: None,
+            pending_slash_evidence: Vec::new(),
             stats: DpwPackedGpuStats::default(),
         })
     }
@@ -1236,14 +1317,56 @@ impl DpwPackedGpuClient {
         &self.stats
     }
 
-    /// Attach an indexed DRGSKT04 cache. Every entry is authenticated and checked against its actual
-    /// quantized weight and packed public layer when registered; a mismatch fails closed.
-    pub fn load_dsketch(&mut self, path: &Path) -> Result<usize, InferenceError> {
-        let reader = DsketchReader::open(path)
+    pub fn pending_slash_evidence(&self) -> &[DpwPackedGpuSlashEvidence] {
+        &self.pending_slash_evidence
+    }
+
+    pub fn take_pending_slash_evidence(&mut self) -> Vec<DpwPackedGpuSlashEvidence> {
+        std::mem::take(&mut self.pending_slash_evidence)
+    }
+
+    /// Attach an indexed DRGSKT04 cache. The container MAC under `key` and its CRS seed (the
+    /// derived epoch CRS this client registers under) are checked now; every entry is checked
+    /// against its actual quantized weight and packed public layer when registered. A mismatch
+    /// fails closed.
+    pub fn load_dsketch(&mut self, path: &Path, key: &SketchMacKey) -> Result<usize, InferenceError> {
+        if self.sketch_bank.is_some() {
+            return Err(client_err("--dsketch and --sketch-bank are mutually exclusive"));
+        }
+        let reader = DsketchReader::open(path, key)
             .map_err(|e| client_err(format!("open DRGSKT04 {}: {e}", path.display())))?;
+        reader
+            .provenance()
+            .require_crs(&self.cfg.crs_seed)
+            .map_err(|e| client_err(format!("DRGSKT04 {}: {e}", path.display())))?;
         let entries = reader.entries().len();
-        self.dsketch = Some((path.to_path_buf(), reader));
+        self.dsketch = Some((path.to_path_buf(), reader, key.clone()));
         Ok(entries)
+    }
+
+    /// Attach a DRGSKT04 file of [`SketchBank`]s. Every group registered afterwards loads its bank,
+    /// checks the active slot against its quantized weight and packed public layer, and verifies
+    /// every reply through [`SketchBank::verify_and_decrypt_packed`], which persists a burned slot
+    /// before the error returns and advances to the next fresh slot without a weight rebuild.
+    /// Bank mode requires worker stream receipts (the burned-slot dispute export carries one).
+    pub fn load_sketch_bank(&mut self, path: &Path, key: &SketchMacKey) -> Result<usize, InferenceError> {
+        if self.dsketch.is_some() {
+            return Err(client_err("--dsketch and --sketch-bank are mutually exclusive"));
+        }
+        let reader = DsketchReader::open(path, key)
+            .map_err(|e| client_err(format!("open sketch bank {}: {e}", path.display())))?;
+        reader
+            .provenance()
+            .require_crs(&self.cfg.crs_seed)
+            .map_err(|e| client_err(format!("sketch bank {}: {e}", path.display())))?;
+        let banks = reader.provenance().bindings.len();
+        self.sketch_bank = Some((path.to_path_buf(), key.clone()));
+        Ok(banks)
+    }
+
+    /// The open sketch bank of group `gid`, when bank mode is on.
+    pub fn sketch_bank_of(&self, gid: u64) -> Option<&SketchBank> {
+        self.banks.get(&gid)
     }
 
     pub fn tab_payer(&self) -> Option<&DpwPackedTabPayer> {
@@ -1369,7 +1492,7 @@ impl DpwPackedGpuClient {
                 )));
             }
         }
-        if !self.cfg.allow_unbacked_dev_payment {
+        if !self.cfg.unbacked_dev_payment_allowed() {
             if self.cfg.qauth.is_none() {
                 return Err(client_err(
                     "refusing to pay a worker without recourse: a tab needs QAUTH (--dispute-keypair) so every paid answer carries a disputable ML-DSA-44 stream receipt",
@@ -1394,7 +1517,7 @@ impl DpwPackedGpuClient {
         })?;
         let mut resynced_ticks = 0u32;
         for frame in &catch_up {
-            let ack = self.pay_tab_tick(frame)?;
+            let ack = self.send_released_tab_tick(frame)?;
             resynced_ticks += ack.delta_ticks;
             payer.sent_ticks += ack.delta_ticks;
             payer.confirmed_ticks += ack.delta_ticks;
@@ -1421,7 +1544,7 @@ impl DpwPackedGpuClient {
                     .ok_or_else(|| client_err("tab claim tick overflows the escrow"))?;
             };
             for frame in &frames {
-                let ack = self.pay_tab_tick(frame)?;
+                let ack = self.send_released_tab_tick(frame)?;
                 claim_ticks += ack.delta_ticks;
                 payer.sent_ticks += ack.delta_ticks;
                 payer.confirmed_ticks += ack.delta_ticks;
@@ -1592,8 +1715,20 @@ impl DpwPackedGpuClient {
         }
 
         if let Some(iw) = maybe_iw {
-            let cached = match self.dsketch.as_mut() {
-                Some((_, reader)) => Some(load_validated_packed_record(
+            let mut bank = None;
+            let cached = match (self.dsketch.as_mut(), self.sketch_bank.as_ref()) {
+                (_, Some((path, key))) => {
+                    let opened = SketchBank::open(path, key, name)
+                        .map_err(|e| client_err(format!("open sketch bank {name:?}: {e}")))?;
+                    let rec = opened
+                        .active_record()
+                        .map_err(|e| client_err(format!("sketch bank {name:?}: {e}")))?;
+                    validate_packed_record(&rec, &self.cfg.params, &self.cfg.crs_seed, layer_id, &iw, self.cfg.packed_rows)
+                        .map_err(|e| client_err(format!("validate sketch bank {name:?}: {e}")))?;
+                    bank = Some(opened);
+                    Some(rec)
+                }
+                (Some((_, reader, _)), None) => Some(load_validated_packed_record(
                     reader,
                     name,
                     &self.cfg.params,
@@ -1602,8 +1737,11 @@ impl DpwPackedGpuClient {
                     &iw,
                     self.cfg.packed_rows,
                 )?),
-                None => None,
+                (None, None) => None,
             };
+            if let Some(bank) = bank {
+                self.banks.insert(gid, bank);
+            }
             let (plp, mask_public, sketch) = if let Some(rec) = cached {
                 self.stats.dsketch_hits += 1;
                 (rec.layer, rec.mask, rec.sketch)
@@ -1740,7 +1878,7 @@ impl DpwPackedGpuClient {
     }
 
     /// Stream one canonical `108 B` `DTIK0001` [`TabTickFrame`] via `DPW_MSG_PAY_TAB_TICK (16)`.
-    pub fn pay_tab_tick(&mut self, frame: &TabTickFrame) -> Result<PayTabTickBinResp, InferenceError> {
+    fn send_released_tab_tick(&mut self, frame: &TabTickFrame) -> Result<PayTabTickBinResp, InferenceError> {
         self.ensure_connected()?;
         let wire: [u8; TAB_TICK_WIRE_BYTES] = frame.to_wire_bytes();
         self.write_frame_checked(DPW_MSG_PAY_TAB_TICK, &wire)?;
@@ -1770,17 +1908,28 @@ impl DpwPackedGpuClient {
     fn pay_verified_query(
         &mut self,
         payer: &mut DpwPackedTabPayer,
+        payment: VerifiedPayment,
+    ) -> Result<Option<PayTabTickBinResp>, InferenceError> {
+        // Consume the capability here, after both receipt verification and successful decryption.
+        let (_receipt_digest, _output_digest) = (payment.receipt_digest(), payment.output_digest());
+        self.release_query_fee(payer, payer.fee_per_query)
+    }
+
+    fn release_query_fee(
+        &mut self,
+        payer: &mut DpwPackedTabPayer,
+        fee: u64,
     ) -> Result<Option<PayTabTickBinResp>, InferenceError> {
         let mut at = payer.session.released_ticks();
         let frames = payer
             .session
-            .pay(payer.fee_per_query)
+            .pay(fee)
             .map_err(|e| client_err(format!("tab payment failed: {e}")))?;
         let mut last = None;
         for frame in &frames {
             payer.sent_ticks += frame.tick - at;
             at = frame.tick;
-            let ack = self.pay_tab_tick(frame)?;
+            let ack = self.send_released_tab_tick(frame)?;
             payer.confirmed_ticks += ack.delta_ticks;
             payer.last_tick = Some(*frame);
             payer.last_ack = Some(ack);
@@ -1788,6 +1937,25 @@ impl DpwPackedGpuClient {
             last = Some(ack);
         }
         Ok(last)
+    }
+
+    fn defer_verified_barrier_fee(
+        payer: &mut DpwPackedTabPayer,
+        fee: u64,
+        payments: Vec<VerifiedPayment>,
+    ) -> Result<(), InferenceError> {
+        if payments.is_empty() {
+            return Err(client_err("refusing an unpaid barrier without verified outputs"));
+        }
+        for payment in payments {
+            let (_receipt_digest, _output_digest) = (payment.receipt_digest(), payment.output_digest());
+        }
+        let frames = payer
+            .session
+            .pay(fee)
+            .map_err(|e| client_err(format!("tab payment failed: {e}")))?;
+        payer.pending.extend(frames);
+        Ok(())
     }
 
     /// Build the `DPW_MSG_STREAM_PACKED_QUERY` payload of `req` (the same bytes ride inside a
@@ -1993,71 +2161,110 @@ impl DpwPackedGpuClient {
         }
         // Paying needs recourse: the stream receipt is what binds `resp.y_root` (and so the
         // column-dispute commitment) under the worker's Ed448 and ML-DSA-44 keys.
-        if self.tab_payer.is_some() && !self.cfg.allow_unbacked_dev_payment && stream_receipt.is_none() {
+        if self.tab_payer.is_some() && !self.cfg.unbacked_dev_payment_allowed() && stream_receipt.is_none() {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
         }
 
-        // 2. Strict pre-decrypt Ed448 + ML-DSA-44 WorkerStreamReceipt verification when QAUTH was sent.
+        // 2. The single proof-carrying constructor covers identity, model, matrix, rows, the
+        // operator's nonzero ML-DSA pin, QAUTH, both response roots, and the live slot clock.
+        let mut verified_receipt = None;
         if let (Some(qauth), Some(qa_cfg)) = (&prep.qauth, &self.cfg.qauth) {
             let Some(sr) = stream_receipt else {
                 return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
             };
-            let Some(b_batch_root) = resp.dispute58_b_star_root() else {
-                return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
+            let configured_slot = qa_cfg.current_slot;
+            let clock = self
+                .cfg
+                .slot_clock
+                .clone()
+                .unwrap_or_else(|| SlotClock::manual(self.live_slot(configured_slot)));
+            let expected = ReceiptExpectation {
+                expected_worker_pk: self.worker_info.worker_pubkey,
+                expected_model_id: qa_cfg.model_id,
+                expected_matrix_idx: req.plp.base.layer as u32,
+                expected_m_rows: send_rows as u32,
+                non_zero_mldsa44_pin: self
+                    .cfg
+                    .expected_mldsa44_pk_hash
+                    .expect("validated QAUTH configuration requires the pin"),
+                max_slot_skew: qa_cfg.max_slot_skew,
             };
-            let (model_id, configured_slot, max_skew) = (qa_cfg.model_id, qa_cfg.current_slot, qa_cfg.max_slot_skew);
-            if sr.worker.0 != self.worker_info.worker_pubkey
-                || sr.mldsa44_pk_hash() != self.worker_info.mldsa44_pk_hash
-                || sr.model_id != model_id
-                || sr.matrix_idx != req.plp.base.layer as u32
-                || sr.m_rows != send_rows as u32
-                || sr.y_root != resp.y_root
-            {
-                return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
-            }
-            let observed = self.live_slot(configured_slot);
-            if sr.verify_against_client_auth(qauth, &b_batch_root, observed, max_skew).is_err() {
-                if sr
-                    .verify_against_client_auth(qauth, &b_batch_root, observed, SLOT_WINDOW_PROBE_SKEW)
-                    .is_err()
-                {
-                    return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
-                }
-                // Only the slot window failed: our slot may be stale. Refresh and check again;
-                // a receipt still outside is a clock disagreement, not tamper, and nothing is paid.
-                let refreshed = self.cfg.slot_clock.as_ref().map_or(observed, |c| c.refresh().max(observed));
-                if sr.verify_against_client_auth(qauth, &b_batch_root, refreshed, max_skew).is_err() {
-                    return Err(client_err(format!(
-                        "SlotSkew: receipt issued_slot {} outside {max_skew} of client slot {refreshed}",
-                        sr.issued_slot
-                    )));
-                }
-            }
+            verified_receipt = Some(
+                VerifiedReceipt::verify(&sr, expected, qauth, &resp, &clock)
+                    .map_err(|_| record_pre_decrypt_reject(self, 0, StreamReject::Direct))?,
+            );
         } else if stream_receipt.is_some() {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
         }
 
         // 3. STRICT PRE-DECRYPT `PackedDirectStreamSketch` VERIFICATION (`sk_reads == 0` on tamper!)
         //    BEFORE decrypting AND BEFORE releasing any tick.
-        let dec_res = req.session.verify_and_decrypt_packed(
-            req.pending,
-            req.plp,
-            &resp,
-            req.mask_public,
-            req.sketch,
-        );
+        let dec_res = if let Some(mut bank) = self.banks.remove(&req.gid) {
+            // Bank mode: the bank's own slot record (same layer and mask, checked on registration)
+            // verifies, and a burned slot is durable before this returns.
+            let (Some(sr), Some(ksk)) = (stream_receipt.as_ref(), req.session.upload().first()) else {
+                self.banks.insert(req.gid, bank);
+                return Err(record_pre_decrypt_reject(self, 0, StreamReject::Direct));
+            };
+            let ksk = ksk.clone();
+            let res = bank.verify_and_decrypt_packed(req.session, req.pending, req.query, &ksk, &resp, sr);
+            self.banks.insert(req.gid, bank);
+            match res {
+                Ok(v) => Ok(v),
+                Err(SketchBankError::WorkerRejected { reject, .. }) | Err(SketchBankError::RejectedNoBurn(reject)) => {
+                    Err(reject)
+                }
+                Err(e) => {
+                    self.stats.rejected_queries += 1;
+                    return Err(client_err(format!("sketch bank (gid {}): {e}", req.gid)));
+                }
+            }
+        } else {
+            crate::verified_receipt::sketch_verify_packed(
+                req.session,
+                req.pending,
+                req.plp,
+                &resp,
+                req.mask_public,
+                req.sketch,
+            )
+        };
         let reads_delta = req.session.sk_reads().saturating_sub(before_reads);
-        let decrypted = match dec_res {
+        let (decrypted, sketch_pass) = match dec_res {
             Ok(v) => v,
             Err(reject) => {
                 debug_assert_eq!(
                     reads_delta, 0,
                     "PackedDirectStreamSketch must read 0 secret key material on rejection"
                 );
+                if verified_receipt.is_some() {
+                    let receipt = stream_receipt.expect("a verified packed receipt is present");
+                    let qauth = prep.qauth.expect("verified packed receipts have QAUTH");
+                    let ksk = req
+                        .session
+                        .upload()
+                        .first()
+                        .expect("packed queries have one KSK upload")
+                        .clone();
+                    self.pending_slash_evidence.push(DpwPackedGpuSlashEvidence {
+                        gid: req.gid,
+                        layer_idx: req.plp.base.layer,
+                        query: req.query.clone(),
+                        ksk,
+                        response: resp.clone(),
+                        qauth,
+                        receipt,
+                        reject,
+                    });
+                }
                 return Err(record_pre_decrypt_reject(self, reads_delta, reject));
             }
         };
 
+        let verified_payment = verified_receipt
+            .map(|v| v.bind_decrypted_output(sketch_pass))
+            .transpose()
+            .map_err(|e| client_err(e.to_string()))?;
         self.last_receipt_seq = worker_receipt.seq;
         self.last_receipt = Some(worker_receipt);
         self.stats.verified_receipts += 1;
@@ -2073,6 +2280,7 @@ impl DpwPackedGpuClient {
             per_row_y_roots,
             worker_receipt,
             stream_receipt,
+            verified_payment,
             tab_tick_ack: None,
             scan_ms,
             wait_pack_ms,
@@ -2113,7 +2321,15 @@ impl DpwPackedGpuClient {
         //    The session file, if any, records the release before a frame is written.
         res.tab_tick_ack = match self.tab_payer.take() {
             Some(mut payer) => {
-                let paid = self.pay_verified_query(&mut payer);
+                let paid = if self.cfg.unbacked_dev_payment_allowed() {
+                    let fee = payer.fee_per_query;
+                    self.release_query_fee(&mut payer, fee)
+                } else {
+                    match res.verified_payment.take() {
+                        Some(payment) => self.pay_verified_query(&mut payer, payment),
+                        None => Err(client_err("refusing payment without a VerifiedReceipt")),
+                    }
+                };
                 self.tab_payer = Some(payer);
                 paid?
             }
@@ -2251,18 +2467,28 @@ impl DpwPackedGpuClient {
 
         // Every query of the barrier passed: owe its fee now, deliver the ticks with the next barrier.
         if let Some(payer) = self.tab_payer.as_mut() {
-            let frames = payer
-                .session
-                .pay(fee)
-                .map_err(|e| client_err(format!("tab payment failed: {e}")))?;
-            payer.pending.extend(frames);
+            if self.cfg.unbacked_dev_payment_allowed() {
+                let frames = payer
+                    .session
+                    .pay(fee)
+                    .map_err(|e| client_err(format!("tab payment failed: {e}")))?;
+                payer.pending.extend(frames);
+            } else {
+                let mut payments = Vec::with_capacity(results.len());
+                for result in &mut results {
+                    payments.push(result.verified_payment.take().ok_or_else(|| {
+                        client_err("refusing barrier payment without every VerifiedReceipt")
+                    })?);
+                }
+                Self::defer_verified_barrier_fee(payer, fee, payments)?;
+            }
         }
         Ok(results)
     }
 
     /// Deliver one released tick with `DPW_MSG_PAY_TAB_TICK` and account for it.
     fn deliver_tick(&mut self, frame: &TabTickFrame) -> Result<PayTabTickBinResp, InferenceError> {
-        let ack = self.pay_tab_tick(frame)?;
+        let ack = self.send_released_tab_tick(frame)?;
         if let Some(payer) = self.tab_payer.as_mut() {
             payer.sent_ticks += frame.tick.saturating_sub(payer.last_tick.map_or(0, |t| t.tick));
             payer.confirmed_ticks += ack.delta_ticks;
@@ -2509,7 +2735,7 @@ impl DpwPackedGpuClient {
                 let retirement_error = if reg.sketch.is_retired() {
                     self.dsketch
                         .as_ref()
-                        .and_then(|(path, _)| retire_entry(path, &weight.name).err())
+                        .and_then(|(path, _, key)| retire_entry(path, key, &weight.name).err())
                 } else {
                     None
                 };
@@ -3639,11 +3865,25 @@ mod tests {
         let expected_bytes = record.encode().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.dsketch");
-        let mut writer = DsketchWriter::create(&path).unwrap();
-        writer.append_packed(&weight.name, &record).unwrap();
+        let key = SketchMacKey::from_secret(&[0x3C; 32]);
+        let binding = crate::dsketch::WeightBinding {
+            matrix_idx: 0,
+            dim_k: k as u32,
+            dim_n: n as u32,
+            w_digest: record.layer.base.w_digest,
+            w_mat_root: None,
+            manifest_path: Vec::new(),
+        };
+        let mut writer = DsketchWriter::create(&path, &key, &crs).unwrap();
+        writer.append_packed(&weight.name, &record, binding.clone()).unwrap();
         writer.finish().unwrap();
+        // The same records under another epoch's CRS seed are refused on attach.
+        let stale_path = dir.path().join("stale-epoch.dsketch");
+        let mut stale = DsketchWriter::create(&stale_path, &key, &[0xC4; 32]).unwrap();
+        assert!(stale.append_packed(&weight.name, &record, binding).is_err(), "record seed != container CRS");
+        stale.finish().unwrap();
 
-        let mut reader = DsketchReader::open(&path).unwrap();
+        let mut reader = DsketchReader::open(&path, &key).unwrap();
         let loaded = load_validated_packed_record(
             &mut reader, &weight.name, &params, &crs, layer, &iw, packed_rows,
         )
@@ -3684,12 +3924,108 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(client.load_dsketch(&path).unwrap(), 1);
+        let err = client.load_dsketch(&stale_path, &key).unwrap_err();
+        assert!(err.to_string().contains("CRS"), "{err}");
+        let other_key = SketchMacKey::from_secret(&[0x3D; 32]);
+        assert!(client.load_dsketch(&path, &other_key).is_err(), "a cache under another key is refused");
+        assert_eq!(client.load_dsketch(&path, &key).unwrap(), 2);
         client.prepare_weight(&weight).unwrap();
         assert_eq!(client.stats().dsketch_hits, 1);
         let group = client.groups.get(&weight.name).unwrap();
         assert!(group.plp == record.layer);
         assert!(group.mask_public == record.mask);
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    /// `--sketch-bank`: registration loads the group's bank and checks its active slot against the
+    /// quantized weight; a reply with no worker stream receipt (nothing to export if it burned a
+    /// slot) is refused before any secret is read and burns nothing.
+    #[test]
+    fn dpw_sketch_bank_registers_active_slot_and_refuses_receiptless_replies() {
+        use crate::dsketch::{DsketchWriter, WeightBinding};
+
+        let params = StreamParams::insecure_test(128);
+        let crs = [0xC5u8; 32];
+        let (k, n, packed_rows, layer) = (64usize, 48usize, 8usize, 1u64);
+        let weight = make_synth_q4_weight("blk.3.ffn_down.weight", k, n);
+        let iw = weight.to_col_max_norm7_int_weight().unwrap();
+        let block_cols = default_packed_block_cols(params.n, k, packed_rows).unwrap();
+        let (server, mask) =
+            PackedStreamServerLayer::setup(&params, &crs, layer, &iw, packed_rows, block_cols).unwrap();
+        let records: Vec<_> = (0..2)
+            .map(|_| {
+                let sk = PackedDirectStreamSketch::build(&server.public, &iw, &SeedSource::OsEntropy).unwrap();
+                PackedSketchRecord::new(server.public, mask.clone(), sk).unwrap()
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bank.dsketch");
+        let key = SketchMacKey::from_secret(&[0x3E; 32]);
+        let binding = WeightBinding {
+            matrix_idx: 0,
+            dim_k: k as u32,
+            dim_n: n as u32,
+            w_digest: server.public.base.w_digest,
+            w_mat_root: None,
+            manifest_path: Vec::new(),
+        };
+        let mut writer = DsketchWriter::create(&path, &key, &crs).unwrap();
+        writer.append_packed_sketch_bank(&weight.name, &records, binding).unwrap();
+        writer.finish().unwrap();
+
+        let worker_seed = [0x6Bu8; 57];
+        let worker_pk = Ed448SigningKey::from_seed(worker_seed).verifying_key().0;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = mock_dpw_packed_worker_multi(
+            listener,
+            worker_seed,
+            BTreeMap::new(),
+            HashMap::from([(weight.name.clone(), iw)]),
+            params,
+            crs,
+            false,
+        );
+        let mut client = DpwPackedGpuClient::connect_pinned(
+            &addr.to_string(),
+            worker_pk,
+            DpwPackedGpuConfig { params, crs_seed: crs, packed_rows, ..DpwPackedGpuConfig::default() },
+        )
+        .unwrap();
+        assert_eq!(client.load_sketch_bank(&path, &key).unwrap(), 1);
+        assert!(client.load_dsketch(&path, &key).is_err(), "one cache mode per client");
+        client.prepare_weight(&weight).unwrap();
+        assert_eq!(client.stats().dsketch_hits, 1);
+        let reg = client.groups.remove(&weight.name).unwrap();
+        let (gid, plp, mask_public, sketch, manifest) =
+            (reg.gid, reg.plp, &reg.mask_public, &reg.sketch, reg.group_manifest_root);
+        assert!(plp == records[0].layer && *mask_public == records[0].mask);
+        assert_eq!(client.sketch_bank_of(gid).unwrap().active_slot(), Some(0));
+
+        let session = StreamSession::new_single(&params, &crs, &SeedSource::OsEntropy).unwrap();
+        let ack = client.stage_packed_ksk(packed_rows, block_cols, &session).unwrap();
+        let x: Vec<i16> = (0..2 * k).map(|i| ((i % 5) as i16) - 2).collect();
+        let (query, pending) = session.query_packed_rows_i16(&plp, &x, 2).unwrap();
+        let err = client
+            .query_packed_batch(DpwPackedBatchRequest {
+                sid: ack.sid,
+                gid,
+                scale_mode: ScaleQuantMode::ColMaxNorm7,
+                limb_flags: DPW_LIMB_FLAG_I16_FUSED,
+                session: &session,
+                plp: &plp,
+                mask_public,
+                sketch,
+                query: &query,
+                pending,
+                expected_group_manifest_root: manifest,
+            })
+            .unwrap_err();
+        assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)), "{err}");
+        assert_eq!(session.sk_reads(), 0);
+        let bank = client.sketch_bank_of(gid).unwrap();
+        assert_eq!((bank.retired_mask(), bank.active_slot()), (0, Some(0)), "no slot burned");
         drop(client);
         handle.join().unwrap();
     }
@@ -3866,6 +4202,10 @@ mod tests {
 
         let mut cfg = DpwPackedGpuConfig {
             allow_unbacked_dev_payment: true,
+            // QAUTH receipts are accepted only under the operator's ML-DSA-44 pin.
+            expected_mldsa44_pk_hash: Some(
+                crate::receipt_pq::ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(worker_seed)).pk_hash(),
+            ),
             ..DpwPackedGpuConfig::default()
         };
         cfg.qauth = Some(DpwPackedQAuthConfig {

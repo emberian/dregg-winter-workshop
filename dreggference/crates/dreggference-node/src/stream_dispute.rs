@@ -74,7 +74,7 @@ use solana_transaction::Transaction;
 /// Canonical Solana legacy packet MTU ceiling enforced on every `Dispute58` court transaction.
 pub const DISPUTE58_LEGACY_TX_MTU: usize = 1232;
 
-/// Standalone `Dispute58` (`DRGD58OP1`) Solana bond-slashing proof ceiling (`<= 1,198 B`), strictly
+/// Standalone `Dispute58` (`DRGD58OP1`) court-open transaction ceiling (`<= 1,198 B`), strictly
 /// inside [`DISPUTE58_LEGACY_TX_MTU`] even at worst-case matrix depth.
 pub const DISPUTE58_STANDALONE_PROOF_MAX_BYTES: usize = 1_198;
 
@@ -361,6 +361,38 @@ pub fn produce_signed_stream_receipt(
     worker_sk: &SigningKey,
     pq_key: &ReceiptPqKey,
 ) -> Result<(SignedStreamReceipt, StreamWorkerDefense), String> {
+    let (receipt, defense) = build_stream_receipt_and_defense(
+        channel,
+        model_id,
+        matrix_idx,
+        seq,
+        issued_slot,
+        fee,
+        query,
+        upload,
+        resp,
+        y_row_major,
+        worker_sk.verifying_key().to_bytes(),
+    )?;
+    Ok((SignedStreamReceipt::sign_with(receipt, worker_sk, pq_key), defense))
+}
+
+/// The unsigned canonical 58-bit `StreamReceipt` naming Ed25519 key `worker`, and the honest
+/// `StreamWorkerDefense`, of a real `dark_pouw::stream_reinspire` execution.
+#[allow(clippy::too_many_arguments)]
+pub fn build_stream_receipt_and_defense(
+    channel: [u8; 32],
+    model_id: u64,
+    matrix_idx: u32,
+    seq: u64,
+    issued_slot: u64,
+    fee: u64,
+    query: &StreamQuery,
+    upload: &[KskUpload],
+    resp: &StreamResponse,
+    y_row_major: &[u64],
+    worker: [u8; 32],
+) -> Result<(StreamReceipt, StreamWorkerDefense), String> {
     if query.rows == 0
         || query.rows != upload.len()
         || query.rows != resp.rows
@@ -379,7 +411,7 @@ pub fn produce_signed_stream_receipt(
         .ok_or_else(|| "non-canonical b* residues".to_string())?;
     let receipt = StreamReceipt {
         tab: channel,
-        worker: worker_sk.verifying_key().to_bytes(),
+        worker,
         model_id,
         matrix_idx,
         m_rows: query.rows as u32,
@@ -391,7 +423,6 @@ pub fn produce_signed_stream_receipt(
         b_star_root: b_star_tree.root(),
         fee,
     };
-    let signed = SignedStreamReceipt::sign_with(receipt, worker_sk, pq_key);
     let defense = StreamWorkerDefense {
         m_rows: query.rows,
         dim_k: query.k,
@@ -401,7 +432,7 @@ pub fn produce_signed_stream_receipt(
         y_row_major: y_row_major.to_vec(),
         y_tree,
     };
-    Ok((signed, defense))
+    Ok((receipt, defense))
 }
 
 /// Produce an off-chain Ed448 [`crate::worker_ed448::WorkerStreamReceipt`] (`371 B`) and matching
@@ -1952,7 +1983,7 @@ impl From<DisputeTxError> for String {
 /// one key, read an account, read the slot, and wait for a slot. Every [`ChainClient`] is one, so
 /// the same driver runs against a live cluster and against an in-process SBF VM.
 pub trait DisputeTxExecutor {
-    fn submit(&mut self, ixs: &[Instruction], signer: &Keypair) -> Result<(), DisputeTxError>;
+    fn submit(&mut self, ixs: &[Instruction], signer: &dyn SolSigner) -> Result<(), DisputeTxError>;
     fn account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, String>;
     fn current_slot(&self) -> Result<u64, String>;
     /// Return once the cluster is at `slot` or later.
@@ -1960,7 +1991,7 @@ pub trait DisputeTxExecutor {
 }
 
 impl<C: ChainClient + ?Sized> DisputeTxExecutor for C {
-    fn submit(&mut self, ixs: &[Instruction], signer: &Keypair) -> Result<(), DisputeTxError> {
+    fn submit(&mut self, ixs: &[Instruction], signer: &dyn SolSigner) -> Result<(), DisputeTxError> {
         match self.send_and_confirm(ixs, signer, &[signer]) {
             Ok(_) => Ok(()),
             Err(ChainError::TransactionFailed { message, logs }) => {
@@ -2168,7 +2199,7 @@ fn court_send<E: DisputeTxExecutor + ?Sized>(
     exec: &mut E,
     log: &mut CourtTxLog,
     ixs: &[Instruction],
-    signer: &Keypair,
+    signer: &dyn SolSigner,
     label: &str,
 ) -> Result<(), DisputeTxError> {
     let unsigned = Transaction::new_unsigned(Message::new(ixs, Some(&signer.pubkey())));
@@ -2258,7 +2289,7 @@ fn worker_court_move<E: DisputeTxExecutor + ?Sized>(
     log: &mut CourtTxLog,
     court_id: &Address,
     pda: &Address,
-    worker: &Keypair,
+    worker: &dyn SolSigner,
     defense: &StreamWorkerDefense,
     model: &StreamModelCommitments,
     st: &[u8],
@@ -2329,7 +2360,7 @@ pub fn defend_dispute58_with_executor<E: DisputeTxExecutor + ?Sized>(
     exec: &mut E,
     court_id: Address,
     pda: Address,
-    worker: &Keypair,
+    worker: &dyn SolSigner,
     defense: &StreamWorkerDefense,
     model: &StreamModelCommitments,
 ) -> Result<Verdict, String> {
@@ -3286,7 +3317,9 @@ pub fn packed_batch_defense(
 
 /// Worker-side helper: compute canonical per-row `Dispute58` `y_root`s, per-row `DRGD58OP1`
 /// Ed25519 open signatures, and per-row [`StreamWorkerDefense`] bundles for a packed multi-row
-/// response `(query, upload_ksk, resp, y_row_major)`.
+/// response `(query, upload_ksk, resp, y_row_major)`. The open statements name
+/// `worker_ed25519_pk`; `sign_row_opens(court_id, bodies)` returns one signature per body (see
+/// [`crate::worker_signer::WorkerSigner::sign_packed_row_opens`]).
 #[allow(clippy::too_many_arguments)]
 pub fn produce_packed_row_d58_sigs_and_defenses(
     court_id: &Address,
@@ -3300,7 +3333,8 @@ pub fn produce_packed_row_d58_sigs_and_defenses(
     upload_ksk: &KskUpload,
     resp: &PackedStreamResponse,
     y_row_major: &[u64],
-    worker_ed25519_sk: &SigningKey,
+    worker_ed25519_pk: &[u8; 32],
+    sign_row_opens: impl FnOnce(&Address, &[[u8; OPEN_STMT_BODY_LEN]]) -> Result<Vec<[u8; 64]>, String>,
 ) -> Result<(Vec<[u8; 32]>, Vec<[u8; 64]>, Vec<StreamWorkerDefense>), String> {
     let r_count = query.packed_rows;
     if r_count == 0
@@ -3314,10 +3348,9 @@ pub fn produce_packed_row_d58_sigs_and_defenses(
     let ksk_root = ksk_upload_dispute58_root(ksk_single)
         .ok_or_else(|| "non-canonical packed KSK residues".to_string())?;
     let ksk_flat = upload_ksk.flatten_gadget_major();
-    let worker_pk = worker_ed25519_sk.verifying_key().to_bytes();
 
     let mut per_row_y_roots = Vec::with_capacity(r_count);
-    let mut per_row_sigs = Vec::with_capacity(r_count);
+    let mut bodies = Vec::with_capacity(r_count);
     let mut defenses = Vec::with_capacity(r_count);
     for r in 0..r_count {
         let q_row_root = query
@@ -3330,12 +3363,12 @@ pub fn produce_packed_row_d58_sigs_and_defenses(
         let y_tree = build_y58_tree(y_slice)
             .ok_or_else(|| format!("non-canonical packed row {r} Y residues"))?;
         let y_row_root = y_tree.root();
-        let (_body, msg) = packed_row_open_statement(
+        let (body, _msg) = packed_row_open_statement(
             court_id,
             scale_mode,
             scale_shift_s,
             receipt_digest,
-            &worker_pk,
+            worker_ed25519_pk,
             w_matrix_root,
             &h_matrix_roots_per_row[r],
             &q_row_root,
@@ -3346,9 +3379,8 @@ pub fn produce_packed_row_d58_sigs_and_defenses(
             resp.n_cols as u32,
             case_a_len,
         );
-        let sig = worker_ed25519_sk.sign(&msg).to_bytes();
         per_row_y_roots.push(y_row_root);
-        per_row_sigs.push(sig);
+        bodies.push(body);
         defenses.push(StreamWorkerDefense {
             m_rows: 1,
             dim_k: query.k,
@@ -3359,12 +3391,21 @@ pub fn produce_packed_row_d58_sigs_and_defenses(
             y_tree,
         });
     }
+    let per_row_sigs = sign_row_opens(court_id, &bodies)?;
+    if per_row_sigs.len() != r_count {
+        return Err("row-open signer returned the wrong number of signatures".into());
+    }
     Ok((per_row_y_roots, per_row_sigs, defenses))
 }
 
-/// Complete, self-verifying **standalone `Dispute58` (`DRGD58OP1`, `<= 1,198 B`)** Solana
-/// bond-slashing opening proof localized to a single corrupted entry `(row_slot, col_j)` inside a
-/// packed multi-row `PackedStreamResponse`.
+/// Complete, self-verifying **standalone `Dispute58` (`DRGD58OP1`, `<= 1,198 B`)** court-open
+/// transaction localized to a single corrupted entry `(row_slot, col_j)` inside a packed
+/// multi-row `PackedStreamResponse`.
+///
+/// A standalone case (`OP_OPEN_DISPUTE`, no source program) settles only its own escrow: the
+/// worker's staked bond is not touched by its verdict. The bond is slashed for a wrong column
+/// only through `OPEN_BOND_DISPUTE` (which opens the court case by CPI and slashes on
+/// `SETTLE_BOND_SLASH`) or `INSTANT_SCAN_COLUMN_SLASH`, both of which start from the signed receipt.
 #[derive(Clone, Debug)]
 pub struct StandaloneDispute58Proof {
     pub row_slot: usize,
@@ -3428,7 +3469,9 @@ impl StandaloneDispute58Proof {
         Ok(())
     }
 
-    /// Compact serialized proof bytes attached into `FraudProofEnvelope::aux_evidence`.
+    /// The `DRGD58P1` encoding of this proof, used as the fault evidence after the signed receipt
+    /// in an off-chain [`AttestedFraudProof::for_column`] bundle. No on-chain instruction parses
+    /// it: `OPEN_ED448_FRAUD_SLASH` carries no `aux_evidence`, and the court takes `open_ix` itself.
     pub fn to_aux_evidence_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             8 + 4 + 4 + 4 + self.ed25519_ix.data.len() + 4 + self.open_ix.data.len(),
@@ -3444,8 +3487,11 @@ impl StandaloneDispute58Proof {
     }
 }
 
-/// Verified off-chain Ed448 attribution + `dreggference_wire::ed448_slash` cursor verification
-/// result for a disputed packed multi-row worker receipt.
+/// Off-chain Ed448 attribution of a disputed packed multi-row worker receipt: the worker's
+/// `CorruptStreamColumn` commitment verifies under the same chunked cursor the on-chain Ed448 job
+/// runs. `fraud_digest` is `computational_fraud_digest` of that statement; the program keys no job
+/// on it, because a single `CorruptStreamColumn` statement is not slashable on chain (only a pair,
+/// as an equivocation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedEd448SlashVerification {
     pub operator_id: OperatorId,
@@ -3456,8 +3502,10 @@ pub struct PackedEd448SlashVerification {
 
 /// Verify a worker's Ed448 `WorkerStreamReceipt` + `WorkerEd448Signer` commitment and its
 /// `DRGMLJF1` attestation against [`AttestedFraudProof`], then run the exact chunked
-/// [`dregg_id::ed448::Ed448VerifyCursor`] stepped in [`DEFAULT_STEP_UNITS`] units mirroring
-/// `dreggference_wire::ed448_slash` on-chain SBPF verification!
+/// [`dregg_id::ed448::Ed448VerifyCursor`] stepped in [`DEFAULT_STEP_UNITS`] units, as
+/// `STEP_ED448_FRAUD_SLASH` would. This attributes the receipt to the worker's staked identity;
+/// it is not an on-chain slash, which for a wrong column goes through the receipt (see
+/// [`StandaloneDispute58Proof`]).
 pub fn verify_packed_ed448_slash_attribution(
     receipt: &crate::worker_ed448::WorkerStreamReceipt,
     commitment_sig: [u8; ED448_SIGNATURE_LEN],
@@ -3705,7 +3753,8 @@ impl PendingPackedDispute58Evidence {
     }
 }
 
-/// Complete outcome of a standalone packed multi-row `Dispute58` + `ed448_slash` adjudication.
+/// Complete outcome of a standalone packed multi-row `Dispute58` adjudication with off-chain
+/// Ed448 attribution.
 #[derive(Clone, Debug)]
 pub struct PackedDispute58Outcome {
     pub row_slot: usize,
@@ -3718,8 +3767,8 @@ pub struct PackedDispute58Outcome {
 /// Watcher/challenger driver for a disputed packed multi-row [`PackedStreamResponse`]:
 /// pinpoints any corrupted entry `(row_slot, col_j)` across all `packed_rows * dim_n` outputs,
 /// builds a valid standalone `Dispute58` (`DRGD58OP1`, `<= 1,198 B`) proof for row slot `row_slot`,
-/// verifies Ed448 attribution via `dreggference_wire::ed448_slash`, and drives the full 2-round
-/// `(Coarse, Fine)` standalone `Dispute58` court!
+/// checks the worker's Ed448 attribution off chain, and drives the full 2-round
+/// `(Coarse, Fine)` standalone `Dispute58` court.
 pub struct PackedStreamDisputeChallenger<'a> {
     pub model: &'a PackedModelCommitments,
     pub query: PackedStreamBatchQuery,
@@ -3810,8 +3859,8 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
         None
     }
 
-    /// Generate a verified **standalone `Dispute58` (`DRGD58OP1`, `<= 1,198 B`)** Solana
-    /// bond-slashing opening proof for `(row_slot, col_j)` (auto-localized if `explicit_cell` is `None`).
+    /// Generate a verified **standalone `Dispute58` (`DRGD58OP1`, `<= 1,198 B`)** court-open
+    /// transaction for `(row_slot, col_j)` (auto-localized if `explicit_cell` is `None`).
     pub fn build_standalone_dispute58_proof(
         &self,
         evidence: &PendingPackedDispute58Evidence,
@@ -3897,8 +3946,8 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
     /// 1. Verify full packed receipt + `QAUTH` + all `R` `DRGD58OP1` open signatures;
     /// 2. Pinpoint `(row_slot, col_j)` and build a verified standalone `Dispute58` (`DRGD58OP1`,
     ///    `<= 1,198 B`) proof;
-    /// 3. Verify worker Ed448 slash attribution via `verify_stream_column_envelope` +
-    ///    `dreggference_wire::ed448_slash` (`Ed448VerifyCursor` + `computational_fraud_digest`);
+    /// 3. Check the worker's Ed448 attribution off chain via `verify_stream_column_envelope` and
+    ///    the chunked `Ed448VerifyCursor` (no on-chain instruction takes this single statement);
     /// 4. Adjudicate the full standalone 2-round `(Coarse, Fine)` `Dispute58` court (`CaseBMatmul`,
     ///    `CaseAPacking`, timeout slashing, OR honest worker exoneration) through `DRGD58CL` close!
     #[allow(clippy::too_many_arguments)]
@@ -5127,8 +5176,12 @@ mod tests {
 
         let stranger = SigningKey::from_bytes(&[0x53; 32]);
         let mut wrong_worker = ev.clone();
+        wrong_worker.receipt.receipt.worker = stranger.verifying_key().to_bytes();
         wrong_worker.receipt = SignedStreamReceipt::sign(wrong_worker.receipt.receipt, &stranger);
-        assert!(wrong_worker.verify_admissibility(&expected, 5_005, 10).is_err());
+        assert!(wrong_worker
+            .verify_admissibility(&expected, 5_005, 10)
+            .expect_err("wrong worker must fail expectation admission")
+            .contains("independent expectation"));
         for field in 0..3 {
             let mut wrong = ev.clone();
             match field {
@@ -5353,7 +5406,11 @@ mod tests {
                     &upload_ksk,
                     &resp,
                     &y_all,
-                    &worker_ed25519,
+                    &worker_ed25519.verifying_key().to_bytes(),
+                    |court, bodies| {
+                        crate::worker_signer::sign_packed_row_opens_with(&worker_ed25519, court, bodies)
+                            .map_err(|e| e.to_string())
+                    },
                 )
                 .unwrap();
             PendingPackedDispute58Evidence {

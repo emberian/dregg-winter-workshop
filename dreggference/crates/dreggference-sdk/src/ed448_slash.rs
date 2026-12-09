@@ -296,3 +296,148 @@ pub fn signed_statement(
 ) -> ([u8; FraudStatement::WIRE_LEN], [u8; SIGNATURE_LEN]) {
     (stmt.to_bytes(), stmt.sign(sk).0)
 }
+
+/// The next transaction a registration of `want` needs, judged from what is on chain: the
+/// operator's `OperatorNodeIdentity` and its registration proof-of-possession job (`None` when
+/// the account does not exist). A registration is one `REGISTER` transaction, up to 64 `STEP`
+/// cranks and one `FINALIZE`; deciding each from the chain lets an interrupted run resume at the
+/// first transaction that did not land instead of starting over or failing on the existing PDA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeIdRegistrationStep {
+    /// No identity yet: send `REGISTER_OPERATOR_NODE_ID`.
+    Register,
+    /// The proof-of-possession cursor is still running: send a `STEP`.
+    Step,
+    /// The cursor reached a verdict: send `FINALIZE` (an accepted proof verifies the identity, a
+    /// rejected one closes the identity and the job).
+    Finalize { accepted: bool },
+    /// The identity is registered with exactly these keys and verified.
+    Done,
+}
+
+/// Plan the next registration transaction for `want` ([`NodeIdRegistrationStep`]). Refuses an
+/// identity, verified or pending, that commits to other keys than `want`: rotating is a separate
+/// instruction, and a pending registration with other keys must be finished with those keys (or
+/// closed with the operator's bond) before another can start.
+pub fn plan_node_id_registration(
+    identity: Option<&OperatorNodeIdentity>,
+    pop_job: Option<&dreggference_wire::ed448_slash::Ed448Job>,
+    want: &RegisterNodeIdArgs,
+) -> Result<NodeIdRegistrationStep, String> {
+    use dreggference_wire::ed448_slash::{job_state, purpose};
+    let Some(id) = identity else {
+        return match pop_job {
+            None => Ok(NodeIdRegistrationStep::Register),
+            Some(_) => Err("a registration proof-of-possession job exists without an OperatorNodeIdentity".into()),
+        };
+    };
+    let same_keys = id.ed448_pk == want.ed448_pk
+        && id.x448_pk == want.x448_pk
+        && id.pq_root == want.pq_root
+        && id.mldsa44_pk_hash == want.mldsa44_pk_hash;
+    if !same_keys {
+        return Err(if id.verified == 1 {
+            "the operator already has a verified OperatorNodeIdentity with other keys: rotate it instead".into()
+        } else {
+            "a pending registration with other keys exists: rerun with those keys, or close-operator to drop it".into()
+        });
+    }
+    if id.verified == 1 {
+        return Ok(NodeIdRegistrationStep::Done);
+    }
+    let job = pop_job.ok_or("the OperatorNodeIdentity is unverified but its proof-of-possession job is gone")?;
+    if job.purpose != purpose::POP || job.owner != id.operator || job.operator != id.operator {
+        return Err("the account at the registration job address is not this operator's proof-of-possession job".into());
+    }
+    Ok(match job.state {
+        job_state::RUNNING => NodeIdRegistrationStep::Step,
+        state => NodeIdRegistrationStep::Finalize { accepted: state == job_state::ACCEPTED },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_wire::ed448_slash::{job_state, purpose, Ed448Job};
+
+    fn want() -> RegisterNodeIdArgs {
+        RegisterNodeIdArgs {
+            ed448_pk: [1; 57],
+            x448_pk: [2; 56],
+            pq_root: [3; 32],
+            mldsa44_pk_hash: [4; 32],
+            pop_sig: [5; SIGNATURE_LEN],
+        }
+    }
+
+    fn identity(verified: u8) -> OperatorNodeIdentity {
+        let w = want();
+        OperatorNodeIdentity {
+            operator: [9; 32],
+            operator_id: [8; 32],
+            ed448_pk: w.ed448_pk,
+            x448_pk: w.x448_pk,
+            pq_root: w.pq_root,
+            verified,
+            bump: 255,
+            mldsa44_pk_hash: w.mldsa44_pk_hash,
+            prev_operator_id: [0; 32],
+            prev_ed448_pk: [0; 57],
+            prev_pq_root: [0; 32],
+            prev_mldsa44_pk_hash: [0; 32],
+            rotated_at_slot: 0,
+            prev_valid_until_slot: 0,
+            generation: 0,
+        }
+    }
+
+    fn job(state: u8) -> Ed448Job {
+        Ed448Job {
+            purpose: purpose::POP,
+            state,
+            sig_index: 0,
+            bump: 254,
+            owner: [9; 32],
+            operator: [9; 32],
+            digest: [7; 32],
+            challenger_bond: 0,
+            cluster_genesis: [0; 32],
+        }
+    }
+
+    #[test]
+    fn registration_resumes_from_the_first_transaction_that_did_not_land() {
+        use NodeIdRegistrationStep::*;
+        let w = want();
+        assert_eq!(plan_node_id_registration(None, None, &w), Ok(Register));
+        // `REGISTER` landed, the run died before (or between) the `STEP` cranks.
+        let pending = identity(0);
+        assert_eq!(plan_node_id_registration(Some(&pending), Some(&job(job_state::RUNNING)), &w), Ok(Step));
+        // Every crank landed, `FINALIZE` did not.
+        assert_eq!(
+            plan_node_id_registration(Some(&pending), Some(&job(job_state::ACCEPTED)), &w),
+            Ok(Finalize { accepted: true })
+        );
+        assert_eq!(
+            plan_node_id_registration(Some(&pending), Some(&job(job_state::REJECTED)), &w),
+            Ok(Finalize { accepted: false })
+        );
+        // `FINALIZE` landed: rerunning is a no-op.
+        assert_eq!(plan_node_id_registration(Some(&identity(1)), None, &w), Ok(Done));
+    }
+
+    #[test]
+    fn registration_never_resumes_onto_other_keys_or_a_foreign_job() {
+        let w = want();
+        let mut other = identity(1);
+        other.pq_root = [6; 32];
+        assert!(plan_node_id_registration(Some(&other), None, &w).unwrap_err().contains("rotate"));
+        other.verified = 0;
+        assert!(plan_node_id_registration(Some(&other), Some(&job(job_state::RUNNING)), &w).is_err());
+        let mut foreign = job(job_state::RUNNING);
+        foreign.purpose = purpose::EQUIVOCATION;
+        assert!(plan_node_id_registration(Some(&identity(0)), Some(&foreign), &w).is_err());
+        assert!(plan_node_id_registration(Some(&identity(0)), None, &w).is_err());
+        assert!(plan_node_id_registration(None, Some(&job(job_state::RUNNING)), &w).is_err());
+    }
+}

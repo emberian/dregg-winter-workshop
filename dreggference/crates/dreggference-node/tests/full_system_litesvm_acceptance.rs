@@ -16,19 +16,33 @@ use std::time::Duration;
 
 use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::binwire::{QueryBinReq, SessionSigner};
+use dreggference_node::chain::ChainClient;
 use dreggference_node::channel::{PqTabPayer, PqTabTerms};
 use dreggference_node::dpw_packed_gpu::{
     DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedQAuthConfig, DpwPackedTabPayer,
     DPW_MSG_REGISTER_TAB_VERIFIER,
 };
-use dreggference_node::http_node::{HttpWorkerClient, WorkerHttpServer};
+use dreggference_node::http_node::{qauth_key_bind_message, HttpWorkerClient, WorkerHttpServer};
 use dreggference_node::inference::{StreamReinsPireClient, DEFAULT_DIM_K};
+use dreggference_node::worker_ed448::WorkerQueryAuth;
+use dreggference_sdk::pay_channel::{
+    ix_open_pay_channel, ix_open_vault, ix_request_channel_close, pay_channel_pda, user_vault_pda,
+};
 use dreggference_sdk::pq_tab::pq_tab_pda;
+use dreggference_wire::pay_channel::{
+    channel_payer, release_commitment, split_payout, ChannelTerms, OpenVaultArgs, PayChannel,
+    CHANNEL_CLOSE_GRACE_SLOTS,
+};
+use dreggference_wire::protocol::DEFAULT_TREASURY_BPS;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
+use dreggference_wire::tab_voucher::merkle::{
+    keccak256_block104, merkle_capacity, MerklePaywordPayer, MerkleTabVoucher, MERKLE_VOUCHER_MAX_WIRE_BYTES,
+};
 use dreggference_wire::tab_voucher::DEFAULT_MAX_STEP_TICKS;
-use ed25519_dalek::SigningKey;
+use dark_pouw::stream_reinspire::ksk_upload_dispute58_root;
+use ed25519_dalek::{Signer as _, SigningKey};
 use full_system::cluster::{Deployment, MODEL_ID, OPERATOR_ED448_SEED};
 use full_system::dpw_hello;
 use solana_address::Address;
@@ -186,10 +200,11 @@ fn expired_escrow_refused_at_admit_session_and_charge_tab() {
                 min_slot: cutoff,
                 m_rows: 1,
                 session_id: Some("open-window".into()),
+                qauth: None,
                 query,
             },
         )
-        .unwrap_err()
+        .err().expect("the worker refuses this query")
         .to_string();
     assert!(err.contains("can be claimed only until slot"), "{err}");
 }
@@ -265,4 +280,168 @@ fn client_recourse_gate_refuses_before_any_worker_frame() {
     let (err, frames) = attempt(Some(qauth()), real_pin);
     assert!(err.is_some());
     assert_eq!(frames.first(), Some(&DPW_MSG_REGISTER_TAB_VERIFIER), "{frames:?}");
+}
+
+/// The next `DVCH0002` cold Merkle voucher of `payer`, wire-encoded as the client sends it.
+fn next_channel_voucher(payer: &mut MerklePaywordPayer) -> Vec<u8> {
+    let tick = payer.next_tick().unwrap();
+    let voucher = MerkleTabVoucher::new(
+        tick.frame.tab_id,
+        payer.segment().seg_id,
+        tick.frame.tick,
+        tick.frame.preimage,
+        tick.path(),
+    )
+    .unwrap();
+    let mut wire = [0u8; MERKLE_VOUCHER_MAX_WIRE_BYTES];
+    let len = voucher.write_wire_bytes(&mut wire);
+    wire[..len].to_vec()
+}
+
+fn pay_channel_at(d: &Deployment, channel: &Address) -> PayChannel {
+    let data = d.rpc.lock().chain.get_account_data(channel).unwrap().expect("channel account");
+    PayChannel::unpack(&data).expect("DRGPCHN1")
+}
+
+/// Tier 2, `UserVault` + `PayChannel` pays for inference end to end over `LiteSvmRpc`. The owner
+/// opens a SOL vault and a channel to the operator on the compiled program; the worker registers
+/// both from the chain; `DVCH0002` vouchers prepay queries billed to the channel's address, a
+/// query its vouchers do not cover is refused before it runs, and after the owner's
+/// `REQUEST_CHANNEL_CLOSE` the worker's own channel watcher lands `SETTLE_PAY_CHANNEL` for the
+/// highest voucher inside the close grace, moving exactly the vouchers' value out of the vault.
+#[test]
+fn pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close() {
+    let d = Deployment::boot();
+    let fee = 5_000u64;
+    let (srv, _) = d.worker(fee);
+    let client = HttpWorkerClient::new(srv.base_url());
+    let program = d.program_id;
+
+    // The owner's vault and a channel to the operator, one query per tick.
+    let owner = Keypair::new();
+    let owner_sk = SigningKey::from_bytes(&owner.to_bytes()[..32].try_into().unwrap());
+    let open_vault = OpenVaultArgs { nonce: [0x56; 32], deposit: 1_000_000_000, decimals: 9 };
+    let vault = user_vault_pda(&program, &owner.pubkey(), &open_vault.nonce).0;
+    let (log2_len, log2_chains) = (2, 2);
+    let cap_ticks = merkle_capacity(log2_len, log2_chains).unwrap();
+    let channel_id = [0xC7; 32];
+    let (mut payer, seg_root) = channel_payer(
+        program.as_array(),
+        vault.as_array(),
+        &channel_id,
+        log2_len,
+        log2_chains,
+        cap_ticks,
+        [0x78; 32],
+    )
+    .unwrap();
+    let terms = ChannelTerms {
+        channel_id,
+        payee: d.operator.pubkey().to_bytes(),
+        seg_root,
+        release_commit: release_commitment(vault.as_array(), &channel_id, &[0x5F; 32], keccak256_block104),
+        split_recipient: [0u8; 32],
+        unit_price: fee,
+        cap_ticks,
+        split_bps: 0,
+        log2_len,
+        log2_chains,
+    };
+    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
+    {
+        let mut ledger = d.rpc.lock();
+        ledger.chain.request_airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+        let ixs = [
+            ix_open_vault(&program, &owner.pubkey(), &open_vault, None),
+            ix_open_pay_channel(&program, &owner.pubkey(), &vault, &terms),
+        ];
+        ledger.chain.send_and_confirm(&ixs, &owner, &[&owner]).unwrap();
+    }
+
+    // The worker reads both accounts over RPC; the vault owner binds the channel's query key.
+    client.register_pay_channel(vault.as_array(), &channel_id).unwrap();
+    let qauth_sk = Ed448SigningKey::from_seed([0x47; 57]);
+    let qauth_pk = qauth_sk.verifying_key().0;
+    let bind_sig = owner_sk.sign(&qauth_key_bind_message(channel.as_array(), &qauth_pk)).to_bytes();
+    client.bind_tab_qauth(channel.as_array(), &qauth_pk, &bind_sig).unwrap();
+
+    // Two vouchers prepay two queries; the session is staged under the channel.
+    for _ in 0..2 {
+        client.pay_channel_voucher_bin(&next_channel_voucher(&mut payer)).unwrap();
+    }
+    let sp = client.stream_params().unwrap();
+    let (lp, _mask) = sp.to_layer_and_mask(false).unwrap();
+    let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+    let signer = SessionSigner::new(channel.to_bytes(), owner_sk.clone());
+    let bind = signer.bind_at("paid", sc.upload(), d.slot()).unwrap();
+    client.stage_ksk_bin(0, "paid", sc.upload(), Some(&bind)).unwrap();
+    let ksk_root = ksk_upload_dispute58_root(sc.upload()).unwrap();
+
+    let x: Vec<i8> = (0..DEFAULT_DIM_K).map(|k| (k % 7) as i8 - 3).collect();
+    let query = |seq: u64| {
+        let (query, stream_query, _pending) = sc.encrypt(&lp, &x).unwrap();
+        let min_slot = d.slot();
+        let qauth = WorkerQueryAuth::sign(
+            channel.to_bytes(),
+            seq,
+            stream_query.dispute58_query_root().unwrap(),
+            ksk_root,
+            min_slot,
+            fee,
+            &qauth_sk,
+        );
+        client.query_compact_bin(
+            0,
+            &QueryBinReq {
+                tab: channel.to_bytes(),
+                seq,
+                fee,
+                min_slot,
+                m_rows: 1,
+                session_id: Some("paid".into()),
+                qauth: Some(qauth),
+                query,
+            },
+        )
+    };
+    for seq in [1, 2] {
+        query(seq).unwrap_or_else(|e| panic!("prepaid query {seq}: {e}"));
+    }
+    // Two answered fees use up two ticks: the third query is refused before it runs.
+    let err = query(3).err().expect("the worker refuses this query").to_string();
+    assert!(err.contains("DVCH0002") && err.contains("would be billed"), "{err}");
+    let backlog = client.pay_channel_backlog().unwrap();
+    assert_eq!((backlog[0].answered_fee, backlog[0].highest_tick), (2 * fee, 2));
+
+    // A third voucher; then the owner starts the close clock.
+    client.pay_channel_voucher_bin(&next_channel_voucher(&mut payer)).unwrap();
+    let treasury = Address::new_from_array(d.rpc.lock().chain.fetch_config(&program).unwrap().builder_treasury);
+    let lamports = |a: &Address| d.rpc.lock().chain.get_lamports(a).unwrap();
+    let (vault_before, payee_before, treasury_before) =
+        (lamports(&vault), lamports(&d.operator.pubkey()), lamports(&treasury));
+    d.rpc
+        .lock()
+        .chain
+        .send_and_confirm(&[ix_request_channel_close(&program, &owner.pubkey(), &vault, &channel_id)], &owner, &[&owner])
+        .unwrap();
+    let close_requested_at = pay_channel_at(&d, &channel).close_requested_at;
+    assert!(close_requested_at > 0);
+
+    // The worker's watcher (no operator action) settles the highest voucher.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while pay_channel_at(&d, &channel).settled_tick < 3 {
+        assert!(std::time::Instant::now() < deadline, "the channel watcher never settled");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(d.slot() < close_requested_at + CHANNEL_CLOSE_GRACE_SLOTS, "settled inside the close grace");
+    let paid = 3 * fee;
+    let split = split_payout(paid, 0, DEFAULT_TREASURY_BPS).unwrap();
+    assert_eq!(lamports(&vault), vault_before - paid, "the vault pays exactly the settled vouchers");
+    assert_eq!(lamports(&treasury), treasury_before + split.fee);
+    // The operator signs and pays one 5,000-lamport signature fee for the settlement.
+    assert_eq!(lamports(&d.operator.pubkey()) + 5_000, payee_before + split.payee);
+
+    // A closing channel is settled, not spent: even a covered query is refused.
+    let err = query(3).err().expect("the worker refuses this query").to_string();
+    assert!(err.contains("close was requested"), "{err}");
 }

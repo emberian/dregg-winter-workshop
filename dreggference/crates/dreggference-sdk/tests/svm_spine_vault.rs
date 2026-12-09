@@ -282,8 +282,9 @@ fn honest_block(
     SpineBlock::build(&addr.to_bytes(), vault, objects, &seal_nf, nft, outbox).expect("a well-formed block")
 }
 
-fn filler_with_nullifier(nf: u8) -> SpineObject {
-    SpineObject { nullifier: [nf; 32], ..SpineObject::default() }
+/// A lane with no key: no payout, no nullifier, no agent step.
+fn filler() -> SpineObject {
+    SpineObject::default()
 }
 
 /// A keyed lane paying `amount` to `recipient` under nonce `[nonce; 32]`.
@@ -347,7 +348,7 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     let objects = [
         paying([0x0B; 32], 0x31, &alice, 1_250_000_000, 0xA1),
         paying([0x0B; 32], 0x33, &bob, 500_000_000, 0xB0),
-        filler_with_nullifier(0x32),
+        filler(),
     ];
     let block = honest_block(&vault, &v0, &mut nft, &objects, &mut outbox);
     assert_eq!((block.fields.payouts_total, block.fields.outbox_count), (1_750_000_000, 2));
@@ -447,7 +448,7 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
         payout: Some(OutboxPayout { recipient: [9; 32], amount_lamports: SOL, payout_nonce: [1; 32] }),
     };
     let mut nft = SpineNftTree::new();
-    let block = honest_block(&vault, &v0, &mut nft, &[object, filler_with_nullifier(0x40)], &mut outbox);
+    let block = honest_block(&vault, &v0, &mut nft, &[object, filler()], &mut outbox);
     let (object_witness, object_words) = lp.lane_witness(&block, &rules, 0);
     let object_stmt = block.lane_statement(&rules, 0);
     let asserter = funded(&mut env.svm, 5);
@@ -630,9 +631,13 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     send_err(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip, &asserter.pubkey())], &keeper, &[&keeper]);
     send_err(&mut env.svm, &[ix_slash_unanswered_spine_tip(&program, &gap_d)], &keeper, &[&keeper]);
 
-    // The self-challenge is refunded; the last refund closes the tip.
+    // The self-challenge left open on the cancelled tip forfeits its bond to the vault (only the
+    // account's rent goes back); closing the last challenge closes the tip.
+    let bond = env.vault(&vault).rules.challenger_bond_lamports;
     send(&mut env.svm, &[ix_close_spine_challenge(&program, &gap_d)], &keeper, &[&keeper]);
     assert!(closed(&env.svm, &tip));
+    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault + bond, "the open bond is forfeited");
+    assert_eq!(env.vault(&vault).total_slashed_in, to_vault + bond);
 
     // The honest block lands at the same height as tip number 2.
     let honest_asserter = funded(&mut env.svm, 3);
@@ -643,7 +648,7 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
     send(&mut env.svm, &[ix_finalize_spine_tip(&program, &vault, &tip2, &honest_asserter.pubkey())], &keeper, &[&keeper]);
     let v2 = env.vault(&vault);
     assert_eq!((v2.finalized_height, v2.finalized_tip_root, v2.outbox_liability), (1, honest.fields.tip_root, SOL / 2));
-    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault, "the vault is intact plus the slash");
+    assert_eq!(lamports(&env.svm, &vault), vault_before + to_vault + bond, "the vault is intact plus the slash");
 }
 
 #[test]
@@ -653,7 +658,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     let (vault, _) = env.open_vault(0x54, 4);
     let v0 = env.vault(&vault);
     let object = paying([0x0D; 32], 0x61, &Address::new_from_array([5; 32]), SOL, 5);
-    let block = honest_block(&vault, &v0, &mut SpineNftTree::new(), &[object, filler_with_nullifier(0x60)], &mut SpineOutbox::new(&vault));
+    let block = honest_block(&vault, &v0, &mut SpineNftTree::new(), &[object, filler()], &mut SpineOutbox::new(&vault));
     let asserter = funded(&mut env.svm, 5);
     let a_key = asserter.pubkey();
     send(&mut env.svm, &[ix_assert_spine_tip(&program, &a_key, &vault, 1, &block.fields)], &asserter, &[&asserter]);
@@ -688,6 +693,10 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     let t = env.tip(&tip);
     assert_eq!((t.open_challenges, t.challenge_deadline_slot), (1, t0 + 2 * WINDOW));
     assert!(!closed(&env.svm, &spine_challenge_pda(&program, &tip, gap).0), "answering one fault leaves the other open");
+    // The answered fault can never be challenged again (GLM V-2).
+    let again = funded(&mut env.svm, 2);
+    let e = send_err(&mut env.svm, &[ix_challenge_spine_tip(&program, &again.pubkey(), &vault, &tip, fold)], &again, &[&again]);
+    expect(&e, DreggError::SpineFaultInvalid);
 
     // Past the original window: a new fault can still be opened against the answered tip, and
     // nothing finalizes while a challenge is open.
@@ -827,7 +836,7 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     let objects = [
         paying([0x0B; 32], 0x31, &alice, 1_250_000_000, 0xA1),
         paying([0x0B; 32], 0x33, &bob, 500_000_000, 0xB0),
-        filler_with_nullifier(0x32),
+        filler(),
     ];
     let block = honest_block(&vault, &v0, &mut nft, &objects, &mut outbox);
     assert_eq!(outbox.len(), 2);

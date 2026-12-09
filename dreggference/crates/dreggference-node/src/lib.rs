@@ -7,6 +7,7 @@
 
 pub mod admissibility;
 pub mod binwire;
+pub mod blind_relay_pay;
 pub mod bonsai_engine;
 pub mod chain;
 pub mod channel;
@@ -25,16 +26,21 @@ pub mod mtp_conveyor;
 pub mod onion_transport;
 pub mod operator_keys;
 pub mod paychannel;
-pub mod passkey;
 pub mod preflight;
 pub mod receipt_pq;
 pub mod row_bucket;
 pub mod settlement;
+#[cfg(unix)]
+pub mod signer_daemon;
+pub mod sketch_pir;
 pub mod slot_clock;
 pub mod stream_dispute;
 pub mod stream_failover;
+pub mod verifiable_math;
+pub mod verified_receipt;
 pub mod worker_discovery;
 pub mod worker_ed448;
+pub mod worker_signer;
 
 pub use operator_keys::{
     derive_operator_keys, derive_operator_keys_from_file, derive_operator_keys_from_keypair,

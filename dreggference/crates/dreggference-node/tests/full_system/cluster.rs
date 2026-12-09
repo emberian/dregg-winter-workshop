@@ -48,8 +48,13 @@ pub fn deploy_so(name: &str) -> PathBuf {
 pub struct Deployment {
     pub rpc: LiteSvmRpc,
     pub program_id: Address,
+    /// The `Dispute58` column court the config names.
+    pub court_id: Address,
     /// A deployed SBF program that is not the escrow program: it can own escrow-shaped bytes.
+    /// It is the real `qsag` PQ treasury.
     pub foreign_id: Address,
+    /// The config and program upgrade authority (registers models, initializes pools).
+    pub authority: Keypair,
     pub operator: Keypair,
     pub operator_ed448_id: [u8; 32],
 }
@@ -134,7 +139,9 @@ impl Deployment {
         Self {
             rpc: LiteSvmRpc::serve(chain),
             program_id,
+            court_id,
             foreign_id,
+            authority,
             operator,
             operator_ed448_id,
         }
@@ -143,7 +150,8 @@ impl Deployment {
     /// Start a worker for the operator serving the deployment's model at `fee_per_prompt`, whose
     /// only view of the chain is the JSON-RPC bridge.
     pub fn worker(&self, fee_per_prompt: u64) -> (WorkerHttpServer, Ptq1MatrixWorker) {
-        let weights = Ptq1MatrixWorker::new(MODEL_ID, 128)
+        // One-row sessions, the shape every acceptance query uses.
+        let weights = Ptq1MatrixWorker::new(1, 128)
             .unwrap()
             .with_weight_tiles(bonsai_column::packed_weights())
             .unwrap();

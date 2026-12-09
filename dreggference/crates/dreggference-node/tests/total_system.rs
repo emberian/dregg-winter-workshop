@@ -27,7 +27,7 @@ use dreggference_node::channel::{PqTabPayer, PqTabTerms};
 use dreggference_node::gguf_import::{ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
 use dreggference_node::inference::{Ptq1MatrixWorker, DEFAULT_DIM_K};
 use dreggference_sdk::pq_tab::pq_tab_pda;
-use dreggference_wire::protocol::NATIVE_SOL_MINT;
+use dreggference_wire::protocol::{ModelRecord, NATIVE_SOL_MINT};
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
 use solana_address::Address;
@@ -226,6 +226,37 @@ fn open_tab(
     accounts.lock().unwrap().insert(tab.to_string(), data);
 }
 
+/// The `ModelRecord` a registrar would publish for these `K x 128` PTQ1_0 weights.
+fn register_admissible_model(accounts: &Accounts, program: &Address, model_id: u64, weights: &[u8]) {
+    let worker = Ptq1MatrixWorker::new_with_k(1, DEFAULT_DIM_K as u32, 128)
+        .unwrap()
+        .with_weight_tiles(weights.to_vec())
+        .unwrap();
+    let record = ModelRecord {
+        model_id,
+        registrar: [0x5E; 32],
+        ptq1_merkle_root: worker.weight_root().unwrap(),
+        dim_m: 1,
+        dim_k: DEFAULT_DIM_K as u32,
+        dim_n: 128,
+        dim_r: 128,
+        num_layers: 1,
+        block_admissible_flag: 1,
+        creator_royalty_pubkey: [0; 32],
+        royalty_bps: 0,
+        bump: 0,
+        w_mat_root: [0; 32],
+        h_mat_root: [0; 32],
+        case_a_len: 0,
+        scale_mode: 0,
+        scale_shift_s: 0,
+    };
+    let mut data = vec![0u8; ModelRecord::LEN];
+    record.pack(&mut data).unwrap();
+    let (pda, _) = dreggference_sdk::model_pda(program, model_id);
+    accounts.lock().unwrap().insert(pda.to_string(), data);
+}
+
 #[test]
 fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_cheat() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,6 +269,8 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let program = program_id.to_string();
     let accounts = Accounts::default();
     let rpc = chain_double(accounts.clone());
+    // `serve` refuses weights without an admissible on-chain model record committing to them.
+    register_admissible_model(&accounts, &program_id, 1, &weights);
 
     ok(&[
         "export-sketch",

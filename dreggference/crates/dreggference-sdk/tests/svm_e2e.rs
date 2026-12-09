@@ -5458,6 +5458,42 @@ fn pay_channel_owner_cannot_front_run_the_payee_release_at_settled_plus_one() {
     assert_eq!(lamports(&env.svm, &payee.pubkey()), payee_before + split.payee);
 }
 
+/// GLM-PE-R-3: a blind relay is paid as a `PayChannel` payee and needs no operator bond. A wallet
+/// that never bonded (no `OperatorBond` account) is the channel's payee, and a releaseless
+/// settlement of the highest voucher it holds (what the relay's settlement watcher submits) pays it.
+#[test]
+fn pay_channel_settles_to_a_relay_payee_that_never_bonded() {
+    let mut env = setup_env();
+    let program = env.program_id;
+    let (owner, relay) = (Keypair::new(), Keypair::new());
+    env.svm.airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    env.svm.airdrop(&relay.pubkey(), 1_000_000_000).unwrap();
+    assert!(
+        env.svm.get_account(&operator_bond_pda(&program, &relay.pubkey()).0).is_none(),
+        "the relay holds no OperatorBond"
+    );
+    let (vault, channel_id, _release, mut payer) =
+        open_sol_channel(&mut env, &owner, &relay.pubkey(), [0u8; 32], 0, 0x52);
+    let payees = ChannelPayees {
+        owner: owner.pubkey(),
+        payee: relay.pubkey(),
+        treasury: env.treasury_pk,
+        split: None,
+        payee_authority: relay.pubkey(),
+    };
+    let relay_before = lamports(&env.svm, &relay.pubkey());
+    let args = channel_settle_args(&env, &vault, &channel_id, &mut payer, 4_000, None);
+    let settle = ix_settle_pay_channel(&program, &vault, &channel_id, &payees, &args, None);
+    // Releaseless settlement is permissionless; a cranker pays the fee so the payout is exact.
+    let cranker = env.authority.insecure_clone();
+    send_tx(&mut env.svm, &[settle], &cranker, &[&cranker]);
+    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
+    let settled = PayChannel::unpack(&env.svm.get_account(&channel).expect("channel stays open").data).unwrap();
+    assert_eq!(settled.settled_tick, 4_000);
+    let split = split_payout(4_000 * 3, 0, DEFAULT_TREASURY_BPS).unwrap();
+    assert_eq!(lamports(&env.svm, &relay.pubkey()), relay_before + split.payee);
+}
+
 /// A channel cannot name its own vault or itself as the split recipient, and a split share too
 /// small to make an empty wallet rent-exempt goes to the payee rather than reverting the payee's
 /// settlement.
@@ -5648,6 +5684,8 @@ fn update_config_and_model_record_are_authority_gated_and_bounded() {
         UpdateConfigArgs { new_authority: [0; 32], ..good },
         UpdateConfigArgs { slash_bps: 0, ..good },
         UpdateConfigArgs { min_operator_bond: good.max_bond_cap + 1, ..good },
+        // GLM-PE-A-2b: a window too short to open a dispute in.
+        UpdateConfigArgs { challenge_window_slots: 1, unbond_slots: ProtocolConfig::min_required_unbond_slots(1).unwrap(), ..good },
     ] {
         let failed = send_tx_err(&mut env.svm, &[ix_update_config(&program, &authority.pubkey(), &bad)], &authority, &[&authority]);
         expect_custom(&failed, DreggError::InvalidBpsConfig);

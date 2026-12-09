@@ -85,7 +85,10 @@ use crate::stream_dispute::{
     SignedStreamQueryAuth, SignedStreamReceipt, StreamDisputeChallenger, StreamModelCommitments,
 };
 use crate::slot_clock::SlotClock;
-use crate::worker_ed448::{WorkerQueryAuth, WorkerReceiptError, WorkerStreamReceipt};
+use crate::verified_receipt::{
+    sketch_verify_direct, ReceiptExpectation, ReceiptProof, VerifiedPayment, VerifiedReceipt,
+};
+use crate::worker_ed448::{WorkerQueryAuth, WorkerStreamReceipt};
 
 pub mod colshard;
 
@@ -125,7 +128,11 @@ pub trait StreamAuthScheme:
     type ClientSk: Send + Sync;
     type WorkerKey: Copy + Eq + Ord + std::fmt::Debug + Send + Sync;
     type QueryAuth: Clone + std::fmt::Debug + Send + Sync;
-    type Receipt: Clone + std::fmt::Debug + Send + Sync;
+    /// Accepted only through [`VerifiedReceipt::verify`], against the worker's pinned keys.
+    type Receipt: ReceiptProof<WorkerKey = Self::WorkerKey, QueryAuth = Self::QueryAuth>
+        + std::fmt::Debug
+        + Send
+        + Sync;
 
     fn sign_query_auth(
         channel: [u8; 32],
@@ -140,14 +147,6 @@ pub trait StreamAuthScheme:
     fn auth_roots(auth: &Self::QueryAuth) -> ([u8; 32], [u8; 32]);
 
     fn receipt_header(receipt: &Self::Receipt) -> (Self::WorkerKey, u64, u32, u32);
-
-    fn verify_receipt_against_auth(
-        receipt: &Self::Receipt,
-        auth: &Self::QueryAuth,
-        resp: &StreamResponse,
-        observed_slot: u64,
-        max_skew: u64,
-    ) -> Result<(), &'static str>;
 }
 
 /// Solana L1 `Ed25519SigVerify` precompile auth (`216 B` `QAUTH` + `296 B` `SignedStreamReceipt`).
@@ -179,16 +178,6 @@ impl StreamAuthScheme for L1Ed25519Auth {
     fn receipt_header(receipt: &SignedStreamReceipt) -> ([u8; 32], u64, u32, u32) {
         let r = &receipt.receipt;
         (r.worker, r.model_id, r.matrix_idx, r.m_rows)
-    }
-
-    fn verify_receipt_against_auth(
-        receipt: &SignedStreamReceipt,
-        auth: &SignedStreamQueryAuth,
-        resp: &StreamResponse,
-        observed_slot: u64,
-        max_skew: u64,
-    ) -> Result<(), &'static str> {
-        receipt.verify_against_client_auth(auth, resp, observed_slot, max_skew)
     }
 }
 
@@ -234,44 +223,6 @@ impl StreamAuthScheme for WorkerEd448Auth {
             receipt.m_rows,
         )
     }
-
-    fn verify_receipt_against_auth(
-        receipt: &WorkerStreamReceipt,
-        auth: &WorkerQueryAuth,
-        resp: &StreamResponse,
-        observed_slot: u64,
-        max_skew: u64,
-    ) -> Result<(), &'static str> {
-        let expected_b_root = resp
-            .dispute58_b_star_root()
-            .ok_or("non-canonical or empty StreamResponse b*")?;
-        receipt
-            .verify_against_client_auth(auth, &expected_b_root, observed_slot, max_skew)
-            .map_err(|e| match e {
-                WorkerReceiptError::BadSignature => {
-                    "invalid worker Ed448 signature on WorkerStreamReceipt"
-                }
-                WorkerReceiptError::BadAuth => "invalid client Ed448 QAUTH signature",
-                WorkerReceiptError::AuthMismatch => {
-                    "WorkerStreamReceipt metadata or roots do not match client QAUTH"
-                }
-                WorkerReceiptError::DegenerateRoots => {
-                    "degenerate zero or equal y_root / b_star_root"
-                }
-                WorkerReceiptError::BStarMismatch => {
-                    "WorkerStreamReceipt b_star_root does not match StreamResponse b*"
-                }
-                WorkerReceiptError::StaleSlot => {
-                    "WorkerStreamReceipt issued_slot outside accepted window"
-                }
-                WorkerReceiptError::Envelope(_) | WorkerReceiptError::NotAReceiptCommitment => {
-                    "invalid WorkerStreamReceipt commitment"
-                }
-                WorkerReceiptError::BadFraudStatementPq => {
-                    "invalid fraud-statement ML-DSA-44 attestation"
-                }
-            })
-    }
 }
 
 /// Maps a concrete client signing key (`SigningKey` or `Ed448SigningKey`) directly to its
@@ -299,6 +250,10 @@ impl ClientSigningKey for Ed448SigningKey {
 pub trait StreamWorker<S: StreamAuthScheme = L1Ed25519Auth>: Send + Sync {
     /// The public key the worker signs receipts with (and is bonded under).
     fn worker_key(&self) -> S::WorkerKey;
+    /// SHA-256 of the operator's bonded ML-DSA-44 receipt key, as the client pinned it (from the
+    /// chain record or the verified worker directory), never as the worker reports it. Every
+    /// receipt must carry this key; a zero pin rejects every reply.
+    fn mldsa44_pin(&self) -> [u8; 32];
     /// Re-establish a transport after a timeout or worker error, before a recovery stage is attempted.
     /// In-process workers need no reconnect; transport-backed workers override this to clear broken I/O.
     fn reconnect(&self) -> Result<(), String> {
@@ -395,7 +350,7 @@ pub enum QuarantineReason {
     /// `Y + H' ksk_b` from the public commitments located a wrong cell (slashable).
     SketchReject,
     /// The receipt does not bind this worker, model, matrix, or the client's `QAUTH` and `b*`.
-    ReceiptRejected(&'static str),
+    ReceiptRejected(String),
     /// The response failed the shape or mask-digest check.
     Malformed(StreamReject),
     WorkerError(String),
@@ -407,7 +362,7 @@ pub enum QuarantineReason {
     /// The receipt is valid except that its `issued_slot` lies outside `max_skew` of the client's
     /// slot even after a slot refresh. Transient: a clock disagreement, not a protocol fault.
     SlotSkew,
-    /// [`MAX_SUSPECT_STRIKES`] consecutive transient failures without a verified answer.
+    /// [`MAX_SUSPECT_STRIKES`] transient failures in one failure episode without a verified answer.
     Flapping { strikes: u32 },
 }
 
@@ -580,6 +535,9 @@ pub struct FailoverStats {
 /// A projection answered and verified.
 pub struct Projection<S: StreamAuthScheme = L1Ed25519Auth> {
     pub output: Vec<i64>,
+    /// The serving worker's verified receipt bound to the sketch pass over the same response:
+    /// the capability a payer consumes to pay this projection's fee, once.
+    pub payment: VerifiedPayment,
     pub worker: S::WorkerKey,
     pub attempts: Vec<AttemptRecord<S>>,
     pub elapsed: Duration,
@@ -666,6 +624,8 @@ struct AbandonedOp {
 struct WorkerSlot<S: StreamAuthScheme> {
     worker: Arc<dyn StreamWorker<S>>,
     key: S::WorkerKey,
+    /// Captured once with `key`: what every receipt of this worker is verified against.
+    mldsa44_pin: [u8; 32],
     state: WorkerState,
     staged: Option<StagedSession>,
     /// Persistent single-worker dispatch channel (eliminates per-projection OS thread creation).
@@ -674,13 +634,15 @@ struct WorkerSlot<S: StreamAuthScheme> {
     abandoned: Option<AbandonedOp>,
     /// Transient failures in the current episode; reset by a verified answer or quiet-period decay.
     strikes: u32,
-    /// Last transient failure, retained across re-admission so idle standby strikes can age out.
+    /// Last transient failure or active recovery, retained across re-admission so idle standby
+    /// strikes can age out.
     last_strike: Option<Instant>,
 }
 
 impl<S: StreamAuthScheme> WorkerSlot<S> {
     fn decay_strikes(&mut self, cooldown: Duration, now: Instant) {
-        if matches!(self.state, WorkerState::Quarantined(_)) {
+        // Zero cooldown requests immediate retry, not instantaneous expiry of the failure history.
+        if cooldown.is_zero() || matches!(self.state, WorkerState::Quarantined(_)) {
             return;
         }
         if self
@@ -692,8 +654,16 @@ impl<S: StreamAuthScheme> WorkerSlot<S> {
         }
     }
 
-    fn stage_succeeded(&mut self, cooldown: Duration) {
-        self.decay_strikes(cooldown, Instant::now());
+    fn stage_succeeded(&mut self, cooldown: Duration, started: Instant) {
+        if matches!(self.state, WorkerState::Quarantined(_)) {
+            return;
+        }
+        // Only idle time before this staging attempt counts as quiet. A slow active recovery cannot
+        // decay its own recent failure streak merely by taking longer than the decay window.
+        self.decay_strikes(cooldown, started);
+        if self.strikes > 0 {
+            self.last_strike = Some(Instant::now());
+        }
     }
 
     fn verified_answer(&mut self) {
@@ -797,6 +767,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             .into_iter()
             .map(|worker| WorkerSlot {
                 key: worker.worker_key(),
+                mldsa44_pin: worker.mldsa44_pin(),
                 worker,
                 state: WorkerState::Live,
                 staged: None,
@@ -1135,6 +1106,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             let upload = session.upload().to_vec();
             let done = Arc::new(AtomicBool::new(false));
             let (stx, srx) = mpsc::channel::<Result<(), String>>();
+            let stage_started = Instant::now();
             let lane = self.workers[i].ensure_lane().clone();
             if lane
                 .send(LaneCmd::Stage { session_id: id, upload, done, reply: stx })
@@ -1146,7 +1118,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
             match srx.recv_timeout(self.cfg.deadline) {
                 Ok(Ok(())) => {
                     self.stats.upload_bytes += session.upload_bytes() as u64;
-                    self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
+                    self.workers[i].stage_succeeded(self.cfg.suspect_cooldown, stage_started);
                     self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
                 }
                 Ok(Err(e)) => self.quarantine(i, QuarantineReason::StageFailed(e)),
@@ -1191,7 +1163,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 Ok((i, Ok(()))) => {
                     if let Some((id, session)) = pending.remove(&i) {
                         self.stats.upload_bytes += session.upload_bytes() as u64;
-                        self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
+                        self.workers[i].stage_succeeded(self.cfg.suspect_cooldown, started);
                         self.workers[i].staged = Some(StagedSession { id, session, used_layers: BTreeSet::new() });
                     }
                 }
@@ -1331,7 +1303,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                     let served = record.outcome == AttemptOutcome::Served;
                     let worker = record.worker;
                     records.push(record);
-                    if let (true, Some(output)) = (served, output) {
+                    if let (true, Some((output, payment))) = (served, output) {
                         for loser in inflight.drain(..) {
                             self.workers[loser.slot].worker.drop_session(loser.staged.id);
                             self.workers[loser.slot].abandoned = Some(AbandonedOp {
@@ -1344,7 +1316,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                         if records.len() > 1 {
                             self.stats.failovers += 1;
                         }
-                        return Ok(Projection { output, worker, attempts: records, elapsed: started.elapsed() });
+                        return Ok(Projection { output, payment, worker, attempts: records, elapsed: started.elapsed() });
                     }
                 }
                 Err(_) => {
@@ -1406,6 +1378,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         let upload = session.upload().to_vec();
         let done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let stage_started = Instant::now();
         let lane = self.workers[i].ensure_lane().clone();
         if lane
             .send(LaneCmd::Stage { session_id: id, upload, done, reply: tx })
@@ -1416,7 +1389,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         match rx.recv_timeout(self.cfg.deadline) {
             Ok(Ok(())) => {
                 self.stats.upload_bytes += session.upload_bytes() as u64;
-                self.workers[i].stage_succeeded(self.cfg.suspect_cooldown);
+                self.workers[i].stage_succeeded(self.cfg.suspect_cooldown, stage_started);
                 Ok(Ok(StagedSession { id, session, used_layers: BTreeSet::new() }))
             }
             Ok(Err(e)) => Ok(Err(QuarantineReason::StageFailed(e))),
@@ -1534,8 +1507,9 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
         a: Attempt<S>,
         result: Result<WorkerReply<S>, String>,
         slot: u64,
-    ) -> Result<(AttemptRecord<S>, Option<Vec<i64>>), FailoverError<S>> {
+    ) -> Result<(AttemptRecord<S>, Option<(Vec<i64>, VerifiedPayment)>), FailoverError<S>> {
         let key = self.workers[a.slot].key;
+        let mldsa44_pin = self.workers[a.slot].mldsa44_pin;
         let reply = match result {
             Ok(r) => r,
             Err(e) => return Ok((self.fail(lp, a, QuarantineReason::WorkerError(e)), None)),
@@ -1556,40 +1530,68 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                 self.fail(
                     lp,
                     a,
-                    QuarantineReason::ReceiptRejected("receipt names another worker, model, matrix or row count"),
+                    QuarantineReason::ReceiptRejected("receipt names another worker, model, matrix or row count".into()),
                 ),
                 None,
             ));
         }
         let slot = self.live_slot(slot);
-        if let Err(e) = S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, slot, self.cfg.max_skew) {
-            // Only the observed-slot window failed: our slot may be stale. Refresh and check again;
-            // a worker still outside the window is suspect (transient), never quarantined for it.
-            if S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, slot, SLOT_WINDOW_PROBE_SKEW)
-                .is_err()
-            {
-                return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e)), None));
+        let clock = self.slot_clock.clone().unwrap_or_else(|| SlotClock::manual(slot));
+        let Ok(matrix_idx) = u32::try_from(lp.layer) else {
+            return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected("layer id exceeds u32".into())), None));
+        };
+        let expected = ReceiptExpectation {
+            expected_worker_pk: key,
+            expected_model_id: self.cfg.model_id,
+            expected_matrix_idx: matrix_idx,
+            expected_m_rows: r_m_rows,
+            non_zero_mldsa44_pin: mldsa44_pin,
+            max_slot_skew: self.cfg.max_skew,
+        };
+        // Only a failure of the observed-slot window alone triggers a refresh (inside `verify`);
+        // a worker still outside the window after it is suspect (transient), never quarantined.
+        let verified = match VerifiedReceipt::verify(&reply.receipt, expected, &a.auth, &reply.resp, &clock) {
+            Ok(v) => {
+                if v.slot_refreshed() {
+                    self.stats.slot_refreshes += 1;
+                }
+                v
             }
-            self.stats.slot_refreshes += 1;
-            // An RPC answer may clamp a future-dated clock outlier; do not restore the old local slot.
-            let refreshed = self.slot_clock.as_ref().map_or(slot, |c| c.refresh());
-            if S::verify_receipt_against_auth(&reply.receipt, &a.auth, &reply.resp, refreshed, self.cfg.max_skew)
-                .is_err()
-            {
+            Err(e) if e.slot_skew_only => {
+                self.stats.slot_refreshes += 1;
                 return Ok((self.fail(lp, a, QuarantineReason::SlotSkew), None));
             }
-        }
+            Err(e) => return Ok((self.fail(lp, a, QuarantineReason::ReceiptRejected(e.reason)), None)),
+        };
         let before_reads = a.staged.session.sk_reads();
         let verdict = {
             let layer = &self.layers[&lp.layer];
             let sketch = self.sketches.get(&lp.layer).expect("sketch ensured before launch");
-            a.staged.session.verify_and_decrypt(a.pending, &layer.lp, &reply.resp, &layer.mask, sketch)
+            sketch_verify_direct(&a.staged.session, a.pending, &layer.lp, &reply.resp, &layer.mask, sketch)
         };
         let reads_delta = a.staged.session.sk_reads() - before_reads;
         let Attempt { mut staged, query, auth, warm, slot: wslot, .. } = a;
         let (query_root, ksk_root) = S::auth_roots(&auth);
         match verdict {
-            Ok(output) => {
+            Ok((output, sketch_pass)) => {
+                let payment = match verified.bind_decrypted_output(sketch_pass) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.workers[wslot].worker.drop_session(staged.id);
+                        let reason = QuarantineReason::ReceiptRejected(e.reason);
+                        self.quarantine(wslot, reason.clone());
+                        let record = AttemptRecord {
+                            worker: key,
+                            session_id: staged.id,
+                            layer: lp.layer,
+                            query_root,
+                            ksk_root,
+                            warm,
+                            outcome: AttemptOutcome::Quarantined(reason),
+                        };
+                        return Ok((record, None));
+                    }
+                };
                 self.stats.sk_reads += reads_delta;
                 self.workers[wslot].verified_answer();
                 staged.used_layers.insert(lp.layer);
@@ -1603,7 +1605,7 @@ impl<S: StreamAuthScheme> GrieflessStreamWorkerPool<S> {
                     outcome: AttemptOutcome::Served,
                 };
                 self.workers[wslot].staged = Some(staged);
-                Ok((record, Some(output)))
+                Ok((record, Some((output, payment))))
             }
             Err(StreamReject::Direct) => {
                 self.stats.rejected_sk_reads += reads_delta;
@@ -1825,6 +1827,10 @@ mod tests {
             self.sk.verifying_key().to_bytes()
         }
 
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            crate::receipt_pq::ReceiptPqKey::from_ed25519(&self.sk).pk_hash()
+        }
+
         fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
             let pre = self.server.prestage(upload).map_err(|e| e.to_string())?;
             self.staged.lock().unwrap().insert(session_id, (upload.to_vec(), pre));
@@ -1885,6 +1891,9 @@ mod tests {
     impl StreamWorker for RecoverableWorker {
         fn worker_key(&self) -> [u8; 32] {
             self.inner.worker_key()
+        }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            self.inner.mldsa44_pin()
         }
 
         fn reconnect(&self) -> Result<(), String> {
@@ -2315,11 +2324,102 @@ mod tests {
         assert_eq!(q.worker_status(0), Some(WorkerStatus::Suspect(QuarantineReason::SlotSkew)));
     }
 
+    struct FutureRpcWorker {
+        inner: Arc<InProcessWorker>,
+        chain: Arc<std::sync::atomic::AtomicU64>,
+        clock: SlotClock,
+    }
+
+    impl StreamWorker for FutureRpcWorker {
+        fn worker_key(&self) -> [u8; 32] {
+            self.inner.worker_key()
+        }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            self.inner.mldsa44_pin()
+        }
+        fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+            self.inner.stage(session_id, upload)
+        }
+        fn query(&self, session_id: u64, query: &StreamQuery, auth: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            let reply = self.inner.query(session_id, query, auth)?;
+            // The honest receipt was signed at SLOT. One future-dated RPC answer arrives before the
+            // client verifies it; the next RPC answer is normal again.
+            self.chain.store(SLOT + 1_000_000, Ordering::Release);
+            assert_eq!(self.clock.refresh(), SLOT + 1_000_000);
+            self.chain.store(SLOT, Ordering::Release);
+            Ok(reply)
+        }
+        fn drop_session(&self, session_id: u64) {
+            self.inner.drop_session(session_id);
+        }
+    }
+
+    #[test]
+    fn stream_failover_lower_rpc_refresh_clamps_future_outlier_before_striking_worker() {
+        let f = small();
+        let x = activations(&f, 7);
+        let expected = reference(&f, &x);
+        let chain = Arc::new(std::sync::atomic::AtomicU64::new(SLOT));
+        let inner = InProcessWorker::on_chain(0x5C, &f.server, &chain);
+        let feed = Arc::clone(&chain);
+        let clock = SlotClock::sourced(SLOT, Duration::from_secs(3600), move || {
+            Some(feed.load(Ordering::Acquire))
+        });
+        let worker: Arc<dyn StreamWorker> = Arc::new(FutureRpcWorker {
+            inner,
+            chain,
+            clock: clock.clone(),
+        });
+        let mut p = pool(&f, vec![worker], 1, None, Duration::from_secs(30));
+        p.set_slot_clock(clock);
+
+        let out = p.project(0, &x, SLOT).expect("normal RPC re-anchor validates the honest receipt");
+        assert_eq!(out.output, expected);
+        assert_eq!(out.attempts.len(), 1);
+        assert_eq!(out.attempts[0].outcome, AttemptOutcome::Served);
+        assert_eq!(p.worker_status(0), Some(WorkerStatus::Live));
+        assert_eq!(p.stats().slot_refreshes, 1);
+        assert_eq!(p.slot_clock().unwrap().now(), SLOT);
+    }
+
+    #[test]
+    fn stream_failover_successful_standby_stage_decays_old_transient_strikes() {
+        let f = small();
+        let primary = InProcessWorker::new(0x5D, &f.server, Fault::Honest);
+        let standby = InProcessWorker::new(0x5E, &f.server, Fault::Honest);
+        let mut p = pool(&f, vec![primary, standby], 1, None, Duration::from_secs(30));
+        p.prepare().unwrap();
+
+        // Build a real suspect history through the public state-machine entry point. Recovery below
+        // successfully restages the standby, which has never answered a query.
+        for _ in 0..MAX_SUSPECT_STRIKES - 1 {
+            p.quarantine_worker(1, QuarantineReason::StageFailed("transient staging blip".into()));
+        }
+        assert_eq!(p.workers[1].strikes, MAX_SUSPECT_STRIKES - 1);
+        assert!(matches!(p.worker_status(1), Some(WorkerStatus::Suspect(_))));
+
+        let base = Duration::from_millis(20);
+        p.cfg.suspect_cooldown = base;
+        let old = Instant::now() - strike_decay_window(base) - Duration::from_millis(5);
+        p.workers[1].last_strike = Some(old);
+        match &mut p.workers[1].state {
+            WorkerState::Suspect { since, .. } => *since = old,
+            _ => panic!("transient staging blips did not leave the standby suspect"),
+        }
+        p.prepare().unwrap();
+        assert_eq!(p.worker_status(1), Some(WorkerStatus::Live));
+        assert_eq!(p.workers[1].strikes, 0, "successful recovery staging aged out the old episode");
+        assert_eq!(p.workers[1].last_strike, None);
+    }
+
     struct AlwaysFailing(Arc<InProcessWorker>);
 
     impl StreamWorker for AlwaysFailing {
         fn worker_key(&self) -> [u8; 32] {
             self.0.worker_key()
+        }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            self.0.mldsa44_pin()
         }
         fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
             self.0.stage(session_id, upload)
@@ -2348,6 +2448,7 @@ mod tests {
                 thread::sleep(suspect_cooldown(base, strike - 1) + Duration::from_millis(5));
             }
             assert!(matches!(p.project(0, &x, SLOT), Err(FailoverError::NoLiveWorker { .. })));
+            assert_eq!(p.workers[0].strikes, strike, "successful recovery stages must not erase an active query-failure streak");
             assert_eq!(
                 p.worker_status(0),
                 Some(WorkerStatus::Suspect(QuarantineReason::WorkerError("connection reset".into()))),
@@ -2364,9 +2465,10 @@ mod tests {
         }
         let flapping = Some(WorkerStatus::Quarantined(QuarantineReason::Flapping { strikes: MAX_SUSPECT_STRIKES }));
         assert_eq!(p.worker_status(0), flapping);
+        p.workers[0].last_strike = Some(Instant::now() - strike_decay_window(base) - Duration::from_millis(5));
         p.prepare().unwrap();
         assert!(p.project(0, &x, SLOT).is_err());
-        assert_eq!(p.worker_status(0), flapping, "no cooldown re-admits a flapping worker");
+        assert_eq!(p.worker_status(0), flapping, "no cooldown or time-based decay re-admits a flapping worker");
         assert_eq!(suspect_cooldown(Duration::from_secs(30), 3), Duration::from_secs(120));
         assert_eq!(suspect_cooldown(Duration::from_secs(30), 40), Duration::from_secs(480));
     }
@@ -2574,6 +2676,9 @@ mod tests {
         fn worker_key(&self) -> [u8; 32] {
             self.key
         }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            [0x5D; 32]
+        }
         fn stage(&self, _session_id: u64, _upload: &[KskUpload]) -> Result<(), String> {
             thread::sleep(self.delay);
             Ok(())
@@ -2593,6 +2698,9 @@ mod tests {
         fn worker_key(&self) -> [u8; 32] {
             self.inner.worker_key()
         }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            self.inner.mldsa44_pin()
+        }
         fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
             self.inner.stage(session_id, upload)
         }
@@ -2607,6 +2715,52 @@ mod tests {
         fn drop_session(&self, session_id: u64) {
             self.inner.drop_session(session_id);
         }
+    }
+
+    /// A worker answering under an ML-DSA-44 receipt key other than the one the client pinned for
+    /// it: its operator could disown the receipt in court. Every other binding is honest.
+    struct MispinnedWorker(Arc<InProcessWorker>);
+
+    impl StreamWorker for MispinnedWorker {
+        fn worker_key(&self) -> [u8; 32] {
+            self.0.worker_key()
+        }
+        fn mldsa44_pin(&self) -> [u8; 32] {
+            crate::receipt_pq::ReceiptPqKey::from_ed25519(&SigningKey::from_bytes(&[0xEE; 32])).pk_hash()
+        }
+        fn stage(&self, session_id: u64, upload: &[KskUpload]) -> Result<(), String> {
+            self.0.stage(session_id, upload)
+        }
+        fn query(&self, session_id: u64, query: &StreamQuery, auth: &SignedStreamQueryAuth) -> Result<WorkerReply, String> {
+            self.0.query(session_id, query, auth)
+        }
+        fn drop_session(&self, session_id: u64) {
+            self.0.drop_session(session_id);
+        }
+    }
+
+    #[test]
+    fn stream_failover_receipt_under_an_unpinned_mldsa_key_is_quarantined_and_the_payment_is_the_standbys() {
+        let f = small();
+        let x = activations(&f, 4);
+        let expected = reference(&f, &x);
+        let mispinned: Arc<dyn StreamWorker> =
+            Arc::new(MispinnedWorker(InProcessWorker::new(0x71, &f.server, Fault::Honest)));
+        let honest = InProcessWorker::new(0x72, &f.server, Fault::Honest);
+        let honest_pin = honest.mldsa44_pin();
+        let mut p = pool(&f, vec![mispinned, honest.clone()], 1, None, Duration::from_secs(30));
+        let out = p.project(0, &x, SLOT).unwrap();
+        assert_eq!(out.output, expected);
+        assert_eq!(out.worker, honest.worker_key());
+        assert!(matches!(
+            out.attempts[0].outcome,
+            AttemptOutcome::Quarantined(QuarantineReason::ReceiptRejected(_))
+        ));
+        assert_eq!(p.stats().sketches_retired, 0, "a pin mismatch is refused before the sketch");
+        assert_eq!(p.stats().rejected_sk_reads, 0);
+        // The capability returned is the standby's receipt, under the standby's pinned key.
+        assert_ne!(honest_pin, [0; 32]);
+        assert_ne!(out.payment.receipt_digest(), [0; 32]);
     }
 
     #[test]

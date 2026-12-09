@@ -34,7 +34,7 @@ use dreggference_wire::ed448_slash::{
     SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::pq_receipt::{fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind};
-use dreggference_wire::protocol::{DreggError, MAX_RECEIPT_FUTURE_SKEW_SLOTS};
+use dreggference_wire::protocol::{close_operator_accounts, DreggError, MAX_RECEIPT_FUTURE_SKEW_SLOTS};
 use pinocchio::{
     cpi::Seed,
     error::ProgramError,
@@ -106,6 +106,80 @@ fn create_job(
     header
         .write_header(&mut writable_data(job_acc)?)
         .ok_or(err(DreggError::Ed448JobInvalid))
+}
+
+/// `prev_valid_until_slot` of the operator's identity at
+/// [`close_operator_accounts::NODE_ID`] (`0` when the operator never registered one): until then
+/// evidence signed by the key set its last rotation replaced still convicts, so `CLOSE_OPERATOR`
+/// waits for it.
+#[inline(never)]
+pub(crate) fn replaced_keys_valid_until(
+    program: &Address,
+    accounts: &[AccountView],
+    op: &[u8; 32],
+) -> Result<u64, ProgramError> {
+    let id_acc = &accounts[close_operator_accounts::NODE_ID];
+    verify_pda(id_acc.address(), &[SEED_NODE_ID, op], program)?;
+    if id_acc.data_len() == 0 {
+        return Ok(0);
+    }
+    let id = load_node_id(id_acc, program)?;
+    if &id.operator != op {
+        return Err(err(DreggError::NodeIdentityInvalid));
+    }
+    Ok(id.prev_valid_until_slot)
+}
+
+/// `CLOSE_OPERATOR`'s identity half: close the operator's `OperatorNodeIdentity` and its own
+/// pending registration / rotation proof-of-possession jobs (each when present), rent to the
+/// operator. Only jobs the operator opened for itself close here; a challenger's fraud job pins
+/// `active_disputes` and so already blocks the close.
+#[inline(never)]
+pub(crate) fn close_operator_identity(
+    program: &Address,
+    accounts: &mut [AccountView],
+    op: &[u8; 32],
+) -> ProgramResult {
+    use close_operator_accounts as acc;
+    let generation = if accounts[acc::NODE_ID].data_len() == 0 {
+        0
+    } else {
+        let generation = load_node_id(&accounts[acc::NODE_ID], program)?.generation;
+        let (head, tail) = accounts.split_at_mut(acc::NODE_ID);
+        close_pda_account(&mut tail[0], &mut head[acc::OPERATOR])?;
+        generation
+    };
+    close_own_pop_job(program, accounts, acc::POP_JOB, &pop_job_digest(sha256, op), purpose::POP, op)?;
+    close_own_pop_job(
+        program,
+        accounts,
+        acc::ROTATE_JOB,
+        &rotate_job_digest(sha256, op, generation),
+        purpose::ROTATE_POP,
+        op,
+    )
+}
+
+/// Close the operator's own proof-of-possession job at `[SEED_ED448_JOB, digest, op]` if it
+/// exists, whatever its cursor state.
+fn close_own_pop_job(
+    program: &Address,
+    accounts: &mut [AccountView],
+    idx: usize,
+    digest: &[u8; 32],
+    want_purpose: u8,
+    op: &[u8; 32],
+) -> ProgramResult {
+    verify_pda(accounts[idx].address(), &[SEED_ED448_JOB, digest, op], program)?;
+    if accounts[idx].data_len() == 0 {
+        return Ok(());
+    }
+    let h = load_job(&accounts[idx], program)?;
+    if &h.owner != op || &h.operator != op || h.purpose != want_purpose || h.challenger_bond != 0 {
+        return Err(err(DreggError::OperatorNotClosable));
+    }
+    let (head, tail) = accounts.split_at_mut(idx);
+    close_pda_account(&mut tail[0], &mut head[close_operator_accounts::OPERATOR])
 }
 
 /// `REGISTER_OPERATOR_NODE_ID` (`22`). Accounts (`5`):

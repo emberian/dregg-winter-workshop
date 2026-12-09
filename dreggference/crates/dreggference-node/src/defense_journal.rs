@@ -9,28 +9,30 @@
 //! or a malformed final payload is truncated and synced. Corruption in a non-final frame is an
 //! error and never causes earlier valid records to be discarded.
 //!
-//! There is deliberately no on-disk compaction: disk use grows by one frame per append, including
-//! replacement values for an existing key. Reload collapses duplicates and evicts older entries
-//! before returning, so the caller's defense cache does not inherit an unbounded replay allocation.
+//! The active segment is sealed after a bounded observed-slot span. Sealed segments are deleted
+//! only when their newest receipt is older than the full open-plus-court retention window. Reload
+//! collapses duplicates and evicts older entries before returning, so the caller's defense cache
+//! does not inherit an unbounded replay allocation.
 //! Every in-budget record stays reachable through [`DefenseJournal::find_by_y_root`]: the journal
 //! indexes the `Y` root of each defense to the offset of its latest frame, so a defense the
 //! in-memory cache has evicted is read back (one seek, one frame) when a case names it. Records
 //! above the replay byte budget are ignored rather than retained or indexed.
-//! `y_tree` is derived data and is not serialized. It is rebuilt from canonical Y residues while
-//! decoding, so a reload cannot persist a tree that disagrees with `y_row_major`.
+//! `y_tree` itself is derived data and is not serialized. New records store each canonical root for
+//! indexing; selected replay records rebuild their trees and verify those roots.
 
 use crate::stream_dispute::StreamWorkerDefense;
 use dark_pouw::stream_reinspire::Q_STREAM;
 use dreggference_wire::col_dispute::dispute58::host::build_y58_tree;
 use dreggference_wire::col_dispute::dispute58::{valid_dispute58_dims, MAX_STREAM_ROWS};
-use std::collections::{BTreeMap, VecDeque};
+use dreggference_wire::protocol::{COURT_WINDOW_SLOTS, DEFAULT_DISPUTE_OPEN_SLOTS};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"DRGDEFJ\0";
 const JOURNAL_VERSION: u16 = 1;
-const HEADER_BYTES: usize = JOURNAL_MAGIC.len() + 2;
+const LEGACY_HEADER_BYTES: usize = JOURNAL_MAGIC.len() + 2;
 const LENGTH_BYTES: usize = 4;
 const TAG_BYTES: usize = 32;
 const KEY_BYTES: usize = 32 + 8;
@@ -42,6 +44,15 @@ const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - LENGTH_BYTES - TAG_BYTES;
 const MAX_DEFENSES_PER_RECORD: usize = 2 * MAX_STREAM_ROWS;
 const MAX_REPLAY_ENTRIES: usize = 4096;
 const MAX_REPLAY_BYTES: usize = 512 << 20;
+
+const SEGMENT_VERSION: u16 = 2;
+const SEGMENT_HEADER_BYTES: usize = JOURNAL_MAGIC.len() + 2 + 8 + 8;
+const SEGMENT_SLOT_BYTES: usize = 16;
+const SEGMENT_MIN_PAYLOAD_BYTES: usize = SEGMENT_SLOT_BYTES + MIN_PAYLOAD_BYTES;
+const SEGMENT_MIN_FRAME_BYTES: usize = LENGTH_BYTES + SEGMENT_MIN_PAYLOAD_BYTES + TAG_BYTES;
+const DEFENSE_RETENTION_SLOTS: u64 = DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS;
+const DEFENSE_SEGMENT_SPAN_SLOTS: u64 = 4096;
+const _: () = assert!(DEFENSE_RETENTION_SLOTS == 44_790);
 
 struct ReplayEntry {
     defenses: Vec<StreamWorkerDefense>,
@@ -164,14 +175,14 @@ fn defenses_bytes(defenses: &[StreamWorkerDefense]) -> Result<usize, String> {
         .ok_or_else(|| "defense byte geometry overflows".into())
 }
 
-pub(crate) struct DefenseJournal {
+struct LegacyDefenseJournal {
     file: File,
     /// `Y` root of every journaled defense -> byte offset of the latest frame holding it.
     by_y_root: BTreeMap<[u8; 32], u64>,
 }
 
-fn journal_header() -> [u8; HEADER_BYTES] {
-    let mut header = [0u8; HEADER_BYTES];
+fn journal_header() -> [u8; LEGACY_HEADER_BYTES] {
+    let mut header = [0u8; LEGACY_HEADER_BYTES];
     header[..JOURNAL_MAGIC.len()].copy_from_slice(JOURNAL_MAGIC);
     header[JOURNAL_MAGIC.len()..].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
     header
@@ -260,16 +271,7 @@ fn truncate_tail(file: &mut File, len: u64) -> Result<(), String> {
     Ok(())
 }
 
-impl DefenseJournal {
-    /// Open or create `path`, replay every valid complete record, and recover a torn/corrupt tail.
-    /// Duplicate keys collapse to their latest value without moving their original FIFO position.
-    /// Replay itself enforces the production count/byte budgets. No on-disk compaction is performed.
-    pub(crate) fn open(
-        path: impl AsRef<Path>,
-    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
-        Self::open_with_budget(path, MAX_REPLAY_ENTRIES, MAX_REPLAY_BYTES)
-    }
-
+impl LegacyDefenseJournal {
     fn open_with_budget(
         path: impl AsRef<Path>,
         max_entries: usize,
@@ -286,8 +288,7 @@ impl DefenseJournal {
             .metadata()
             .map_err(|e| format!("read defense journal metadata: {e}"))?
             .len();
-        if file_len < HEADER_BYTES as u64 {
-            // A crash while creating the fixed header leaves no recoverable records. Start it over.
+        if file_len < LEGACY_HEADER_BYTES as u64 {
             file.set_len(0)
                 .map_err(|e| format!("reset incomplete defense journal header: {e}"))?;
             file.seek(SeekFrom::Start(0))
@@ -297,11 +298,11 @@ impl DefenseJournal {
             file.sync_data()
                 .map_err(|e| format!("sync new defense journal header: {e}"))?;
             sync_parent_directory(path.as_ref())?;
-            file_len = HEADER_BYTES as u64;
+            file_len = LEGACY_HEADER_BYTES as u64;
         } else {
             file.seek(SeekFrom::Start(0))
                 .map_err(|e| format!("seek defense journal header: {e}"))?;
-            let mut header = [0u8; HEADER_BYTES];
+            let mut header = [0u8; LEGACY_HEADER_BYTES];
             file.read_exact(&mut header)
                 .map_err(|e| format!("read defense journal header: {e}"))?;
             if header != journal_header() {
@@ -311,7 +312,7 @@ impl DefenseJournal {
 
         let mut replay = ReplayCache::new(max_entries, max_bytes);
         let mut by_y_root = BTreeMap::new();
-        let mut offset = HEADER_BYTES as u64;
+        let mut offset = LEGACY_HEADER_BYTES as u64;
         while offset < file_len {
             let remaining = file_len - offset;
             if remaining < MIN_FRAME_BYTES as u64 {
@@ -391,22 +392,6 @@ impl DefenseJournal {
         Ok((Self { file, by_y_root }, records))
     }
 
-    /// The record holding a defense whose `Y` root is `y_root`, read back from disk. The frame is
-    /// re-verified (length bound, tag, canonical decode) before it is trusted.
-    pub(crate) fn find_by_y_root(
-        &mut self,
-        y_root: &[u8; 32],
-    ) -> Result<Option<(([u8; 32], u64), Vec<StreamWorkerDefense>)>, String> {
-        let Some(&offset) = self.by_y_root.get(y_root) else {
-            return Ok(None);
-        };
-        let record = self.read_frame_at(offset)?;
-        if !record.1.iter().any(|d| d.y_tree.root() == *y_root) {
-            return Err(format!("defense journal index names byte {offset}, which holds no such Y root"));
-        }
-        Ok(Some(record))
-    }
-
     fn read_frame_at(&mut self, offset: u64) -> Result<(([u8; 32], u64), Vec<StreamWorkerDefense>), String> {
         self.file
             .seek(SeekFrom::Start(offset))
@@ -434,61 +419,773 @@ impl DefenseJournal {
         decode_record(&payload)
     }
 
-    /// Append and durably sync one complete record. Any write or sync failure triggers a rollback
-    /// to the original file length, followed by another sync attempt before the error is returned.
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SegmentHeader {
+    id: u64,
+    start_slot: u64,
+}
+
+impl SegmentHeader {
+    fn encode(self) -> [u8; SEGMENT_HEADER_BYTES] {
+        let mut out = [0u8; SEGMENT_HEADER_BYTES];
+        out[..JOURNAL_MAGIC.len()].copy_from_slice(JOURNAL_MAGIC);
+        out[JOURNAL_MAGIC.len()..10].copy_from_slice(&SEGMENT_VERSION.to_le_bytes());
+        out[10..18].copy_from_slice(&self.id.to_le_bytes());
+        out[18..26].copy_from_slice(&self.start_slot.to_le_bytes());
+        out
+    }
+
+    fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() != SEGMENT_HEADER_BYTES
+            || src[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC[..]
+            || u16::from_le_bytes(src[8..10].try_into().ok()?) != SEGMENT_VERSION
+        {
+            return None;
+        }
+        Some(Self {
+            id: u64::from_le_bytes(src[10..18].try_into().ok()?),
+            start_slot: u64::from_le_bytes(src[18..26].try_into().ok()?),
+        })
+    }
+}
+
+struct Segment {
+    file: File,
+    path: PathBuf,
+    header: SegmentHeader,
+    sealed: bool,
+    records: u64,
+    max_issued_slot: Option<u64>,
+    max_observed_slot: u64,
+}
+
+impl Segment {
+    fn new(file: File, path: PathBuf, header: SegmentHeader, sealed: bool) -> Self {
+        Self {
+            file,
+            path,
+            header,
+            sealed,
+            records: 0,
+            max_issued_slot: None,
+            max_observed_slot: header.start_slot,
+        }
+    }
+
+    fn expired_at(&self, observed_slot: u64) -> bool {
+        self.sealed
+            && self.max_issued_slot.is_some_and(|issued| {
+                issued.checked_add(DEFENSE_RETENTION_SLOTS)
+                    .is_some_and(|retained_through| retained_through < observed_slot)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameLocation {
+    segment_id: u64,
+    offset: u64,
+}
+
+struct FrameMeta {
+    location: FrameLocation,
+    key: ([u8; 32], u64),
+    issued_slot: u64,
+    observed_slot: u64,
+    resident_bytes: usize,
+    y_roots: Vec<[u8; 32]>,
+}
+
+struct ReplayPlan {
+    entries: BTreeMap<([u8; 32], u64), (usize, usize)>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ReplayPlan {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            fifo: VecDeque::new(),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn insert(&mut self, index: usize, frame: &FrameMeta) -> Result<bool, String> {
+        let bytes = frame.resident_bytes;
+        if bytes > self.max_bytes {
+            return Ok(false);
+        }
+        if let Some((old_index, old_bytes)) = self.entries.get_mut(&frame.key) {
+            self.bytes = self
+                .bytes
+                .checked_sub(*old_bytes)
+                .and_then(|remaining| remaining.checked_add(bytes))
+                .ok_or_else(|| "defense replay replacement byte accounting overflow".to_string())?;
+            *old_index = index;
+            *old_bytes = bytes;
+        } else {
+            self.bytes = self
+                .bytes
+                .checked_add(bytes)
+                .ok_or_else(|| "defense replay byte accounting overflow".to_string())?;
+            self.fifo.push_back(frame.key);
+            self.entries.insert(frame.key, (index, bytes));
+        }
+        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
+            let oldest = self
+                .fifo
+                .pop_front()
+                .ok_or_else(|| "defense replay FIFO is empty while over budget".to_string())?;
+            let (_, old_bytes) = self
+                .entries
+                .remove(&oldest)
+                .ok_or_else(|| "defense replay FIFO references a missing key".to_string())?;
+            self.bytes = self
+                .bytes
+                .checked_sub(old_bytes)
+                .ok_or_else(|| "defense replay byte accounting underflow".to_string())?;
+        }
+        Ok(true)
+    }
+
+    fn into_indices(mut self) -> Result<Vec<usize>, String> {
+        let mut indices = try_vec_with_capacity(self.entries.len(), "replayed defense indices")?;
+        while let Some(key) = self.fifo.pop_front() {
+            let (index, _) = self
+                .entries
+                .remove(&key)
+                .ok_or_else(|| "defense replay output references a missing key".to_string())?;
+            indices.push(index);
+        }
+        if !self.entries.is_empty() {
+            return Err("defense replay output is missing FIFO entries".into());
+        }
+        Ok(indices)
+    }
+}
+
+fn sealed_segment_path(base: &Path, id: u64) -> PathBuf {
+    let mut path = base.as_os_str().to_os_string();
+    path.push(format!(".segment-{id:020}.sealed"));
+    PathBuf::from(path)
+}
+
+fn migration_path(base: &Path) -> PathBuf {
+    let mut path = base.as_os_str().to_os_string();
+    path.push(".migration.tmp");
+    PathBuf::from(path)
+}
+
+fn sealed_segment_id(base: &Path, path: &Path) -> Option<u64> {
+    let base = base.file_name()?.to_string_lossy();
+    let name = path.file_name()?.to_string_lossy();
+    name.strip_prefix(base.as_ref())?
+        .strip_prefix(".segment-")?
+        .strip_suffix(".sealed")?
+        .parse()
+        .ok()
+}
+
+fn create_segment(path: &Path, header: SegmentHeader) -> Result<Segment, String> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("create defense segment {}: {e}", path.display()))?;
+    file.write_all(&header.encode())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write defense segment header {}: {e}", path.display()))?;
+    sync_parent_directory(path)?;
+    Ok(Segment::new(file, path.to_path_buf(), header, false))
+}
+
+fn open_segment(path: &Path, sealed: bool) -> Result<Segment, String> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(!sealed)
+        .open(path)
+        .map_err(|e| format!("open defense segment {}: {e}", path.display()))?;
+    let mut bytes = [0u8; SEGMENT_HEADER_BYTES];
+    file.read_exact(&mut bytes)
+        .map_err(|e| format!("read defense segment header {}: {e}", path.display()))?;
+    let header = SegmentHeader::decode(&bytes)
+        .ok_or_else(|| format!("invalid defense segment header {}", path.display()))?;
+    Ok(Segment::new(file, path.to_path_buf(), header, sealed))
+}
+
+fn segment_record_tag(
+    header: &SegmentHeader,
+    length: &[u8; LENGTH_BYTES],
+    payload: &[u8],
+) -> [u8; TAG_BYTES] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header.encode());
+    hasher.update(length);
+    hasher.update(payload);
+    *hasher.finalize().as_bytes()
+}
+
+fn valid_segment_frame_at(
+    file: &mut File,
+    header: &SegmentHeader,
+    offset: u64,
+    file_len: u64,
+) -> Result<bool, String> {
+    if offset > file_len || file_len - offset < SEGMENT_MIN_FRAME_BYTES as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek possible segment successor at {offset}: {e}"))?;
+    let mut length = [0u8; LENGTH_BYTES];
+    file.read_exact(&mut length)
+        .map_err(|e| format!("read possible segment successor at {offset}: {e}"))?;
+    let payload_len = u32::from_le_bytes(length) as usize;
+    if !(SEGMENT_MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+        return Ok(false);
+    }
+    let frame_len = LENGTH_BYTES as u64 + payload_len as u64 + TAG_BYTES as u64;
+    if file_len - offset < frame_len {
+        return Ok(false);
+    }
+    let mut payload = try_vec_with_capacity(payload_len, "possible segment successor bytes")?;
+    payload.resize(payload_len, 0);
+    file.read_exact(&mut payload)
+        .map_err(|e| format!("read possible segment successor payload at {offset}: {e}"))?;
+    let mut tag = [0u8; TAG_BYTES];
+    file.read_exact(&mut tag)
+        .map_err(|e| format!("read possible segment successor tag at {offset}: {e}"))?;
+    Ok(tag == segment_record_tag(header, &length, &payload)
+        && scan_segment_record(&payload).is_ok())
+}
+
+fn segment_has_valid_successor(
+    file: &mut File,
+    header: &SegmentHeader,
+    offset: u64,
+    file_len: u64,
+) -> Result<bool, String> {
+    let Some(last_start) = file_len.checked_sub(SEGMENT_MIN_FRAME_BYTES as u64) else {
+        return Ok(false);
+    };
+    let mut candidate = offset
+        .checked_add(1)
+        .ok_or_else(|| "defense segment successor offset overflow".to_string())?;
+    while candidate <= last_start {
+        if valid_segment_frame_at(file, header, candidate, file_len)? {
+            return Ok(true);
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| "defense segment successor offset overflow".to_string())?;
+    }
+    Ok(false)
+}
+
+fn scan_segment(segment: &mut Segment) -> Result<Vec<FrameMeta>, String> {
+    let file_len = segment
+        .file
+        .metadata()
+        .map_err(|e| format!("read defense segment metadata: {e}"))?
+        .len();
+    let mut frames = Vec::new();
+    let mut offset = SEGMENT_HEADER_BYTES as u64;
+    while offset < file_len {
+        let remaining = file_len - offset;
+        if remaining < SEGMENT_MIN_FRAME_BYTES as u64 {
+            truncate_tail(&mut segment.file, offset)?;
+            break;
+        }
+        segment.file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek defense segment record at {offset}: {e}"))?;
+        let mut length = [0u8; LENGTH_BYTES];
+        segment.file.read_exact(&mut length)
+            .map_err(|e| format!("read defense segment length at {offset}: {e}"))?;
+        let payload_len = u32::from_le_bytes(length) as usize;
+        if !(SEGMENT_MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+            if segment_has_valid_successor(&mut segment.file, &segment.header, offset, file_len)? {
+                return Err(format!(
+                    "invalid defense segment record length {payload_len} at byte {offset} before a valid successor"
+                ));
+            }
+            truncate_tail(&mut segment.file, offset)?;
+            break;
+        }
+        let frame_len = LENGTH_BYTES + payload_len + TAG_BYTES;
+        if remaining < frame_len as u64 {
+            truncate_tail(&mut segment.file, offset)?;
+            break;
+        }
+        let is_tail = remaining == frame_len as u64;
+        let mut payload = try_vec_with_capacity(payload_len, "segment record bytes")?;
+        payload.resize(payload_len, 0);
+        segment.file.read_exact(&mut payload)
+            .map_err(|e| format!("read defense segment payload at {offset}: {e}"))?;
+        let mut tag = [0u8; TAG_BYTES];
+        segment.file.read_exact(&mut tag)
+            .map_err(|e| format!("read defense segment tag at {offset}: {e}"))?;
+        if tag != segment_record_tag(&segment.header, &length, &payload) {
+            if is_tail {
+                truncate_tail(&mut segment.file, offset)?;
+                break;
+            }
+            return Err(format!("non-tail defense segment checksum mismatch at byte {offset}"));
+        }
+        let scanned = match scan_segment_record(&payload) {
+            Ok(scanned) => scanned,
+            Err(_) if is_tail => {
+                truncate_tail(&mut segment.file, offset)?;
+                break;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "invalid non-tail defense segment record at byte {offset}: {e}"
+                ));
+            }
+        };
+        segment.records = segment.records.saturating_add(1);
+        segment.max_issued_slot = Some(
+            segment.max_issued_slot.map_or(scanned.issued_slot, |slot| slot.max(scanned.issued_slot)),
+        );
+        segment.max_observed_slot = segment.max_observed_slot.max(scanned.observed_slot);
+        frames.push(FrameMeta {
+            location: FrameLocation { segment_id: segment.header.id, offset },
+            key: scanned.key,
+            issued_slot: scanned.issued_slot,
+            observed_slot: scanned.observed_slot,
+            resident_bytes: scanned.resident_bytes,
+            y_roots: scanned.y_roots,
+        });
+        offset += frame_len as u64;
+    }
+    Ok(frames)
+}
+
+fn read_segment_frame(
+    segment: &mut Segment,
+    offset: u64,
+) -> Result<(([u8; 32], u64), u64, u64, Vec<StreamWorkerDefense>, usize), String> {
+    segment.file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek defense segment record at {offset}: {e}"))?;
+    let mut length = [0u8; LENGTH_BYTES];
+    segment.file.read_exact(&mut length)
+        .map_err(|e| format!("read defense segment length at {offset}: {e}"))?;
+    let payload_len = u32::from_le_bytes(length) as usize;
+    if !(SEGMENT_MIN_PAYLOAD_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+        return Err(format!("invalid defense segment record length {payload_len} at byte {offset}"));
+    }
+    let mut payload = try_vec_with_capacity(payload_len, "segment record bytes")?;
+    payload.resize(payload_len, 0);
+    segment.file.read_exact(&mut payload)
+        .map_err(|e| format!("read defense segment payload at {offset}: {e}"))?;
+    let mut tag = [0u8; TAG_BYTES];
+    segment.file.read_exact(&mut tag)
+        .map_err(|e| format!("read defense segment tag at {offset}: {e}"))?;
+    if tag != segment_record_tag(&segment.header, &length, &payload) {
+        return Err(format!("defense segment checksum mismatch at byte {offset}"));
+    }
+    decode_segment_record(&payload)
+}
+
+fn append_segment_record(
+    segment: &mut Segment,
+    key: ([u8; 32], u64),
+    issued_slot: u64,
+    observed_slot: u64,
+    defenses: &[StreamWorkerDefense],
+    max_resident_bytes: usize,
+) -> Result<u64, String> {
+    let resident_bytes = defenses_bytes(defenses)?;
+    if resident_bytes > max_resident_bytes {
+        return Err(format!(
+            "defense bundle reserves {resident_bytes} bytes, above its append byte budget {max_resident_bytes}"
+        ));
+    }
+    let payload = encode_segment_record(key, issued_slot, observed_slot, defenses)?;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| "defense segment payload exceeds u32 length encoding".to_string())?;
+    let length = payload_len.to_le_bytes();
+    let tag = segment_record_tag(&segment.header, &length, &payload);
+    let len_before = segment.file.metadata()
+        .map_err(|e| format!("read defense segment length before append: {e}"))?
+        .len();
+    let append_result = segment.file.write_all(&length)
+        .and_then(|_| segment.file.write_all(&payload))
+        .and_then(|_| segment.file.write_all(&tag))
+        .and_then(|_| segment.file.sync_data());
+    if let Err(error) = append_result {
+        let mut message = format!(
+            "defense segment append failed at {len_before}: {error}; rollback set_len({len_before})"
+        );
+        if let Err(e) = segment.file.set_len(len_before) {
+            message.push_str(&format!("; rollback truncation failed: {e}"));
+        }
+        if let Err(e) = segment.file.sync_data() {
+            message.push_str(&format!("; rollback sync failed: {e}"));
+        }
+        return Err(message);
+    }
+    segment.records = segment.records.saturating_add(1);
+    segment.max_issued_slot = Some(
+        segment.max_issued_slot.map_or(issued_slot, |slot| slot.max(issued_slot)),
+    );
+    segment.max_observed_slot = segment.max_observed_slot.max(observed_slot);
+    Ok(len_before)
+}
+
+fn migrate_legacy(base: &Path, id: u64, observed_slot: u64) -> Result<(), String> {
+    let (mut legacy, _) = LegacyDefenseJournal::open_with_budget(
+        base,
+        MAX_REPLAY_ENTRIES,
+        MAX_REPLAY_BYTES,
+    )?;
+    let offsets: BTreeSet<u64> = legacy.by_y_root.values().copied().collect();
+    let temporary = migration_path(base);
+    match std::fs::remove_file(&temporary) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("remove stale defense migration file: {e}"));
+        }
+        _ => {}
+    }
+    let mut segment = create_segment(&temporary, SegmentHeader { id, start_slot: observed_slot })?;
+    for offset in offsets {
+        let (key, defenses) = legacy.read_frame_at(offset)?;
+        append_segment_record(
+            &mut segment,
+            key,
+            observed_slot,
+            observed_slot,
+            &defenses,
+            MAX_REPLAY_BYTES,
+        )?;
+    }
+    segment.file.sync_all()
+        .map_err(|e| format!("sync migrated defense segment: {e}"))?;
+    drop(segment);
+    drop(legacy);
+    std::fs::rename(&temporary, base)
+        .map_err(|e| format!("install migrated defense journal {}: {e}", base.display()))?;
+    sync_parent_directory(base)
+}
+
+fn discover_segments(
+    base: &Path,
+    observed_slot: u64,
+) -> Result<(BTreeMap<u64, Segment>, u64), String> {
+    let dir = match base.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut segments = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| format!("read defense journal directory {}: {e}", dir.display()))?
+    {
+        let path = entry.map_err(|e| format!("read defense segment directory entry: {e}"))?.path();
+        let Some(id) = sealed_segment_id(base, &path) else {
+            continue;
+        };
+        let segment = open_segment(&path, true)?;
+        if segment.header.id != id {
+            return Err(format!("defense segment id does not match {}", path.display()));
+        }
+        if segments.insert(id, segment).is_some() {
+            return Err(format!("duplicate defense segment id {id}"));
+        }
+    }
+    let next_id = segments.keys().next_back().map_or(0, |id| id.saturating_add(1));
+    if !base.exists() {
+        let segment = create_segment(base, SegmentHeader { id: next_id, start_slot: observed_slot })?;
+        let id = segment.header.id;
+        segments.insert(id, segment);
+        return Ok((segments, id));
+    }
+    let file_len = std::fs::metadata(base)
+        .map_err(|e| format!("read defense journal metadata: {e}"))?
+        .len();
+    if file_len < LEGACY_HEADER_BYTES as u64 {
+        std::fs::remove_file(base)
+            .map_err(|e| format!("remove incomplete defense segment header: {e}"))?;
+        let segment = create_segment(base, SegmentHeader { id: next_id, start_slot: observed_slot })?;
+        let id = segment.header.id;
+        segments.insert(id, segment);
+        return Ok((segments, id));
+    }
+    let mut version = [0u8; LEGACY_HEADER_BYTES];
+    File::open(base).and_then(|mut file| file.read_exact(&mut version))
+        .map_err(|e| format!("read defense journal version: {e}"))?;
+    let version = u16::from_le_bytes(version[8..10].try_into().unwrap());
+    if version == JOURNAL_VERSION {
+        migrate_legacy(base, next_id, observed_slot)?;
+    } else if version == SEGMENT_VERSION && file_len < SEGMENT_HEADER_BYTES as u64 {
+        std::fs::remove_file(base)
+            .map_err(|e| format!("remove incomplete v2 defense segment header: {e}"))?;
+        let segment = create_segment(base, SegmentHeader { id: next_id, start_slot: observed_slot })?;
+        let id = segment.header.id;
+        segments.insert(id, segment);
+        return Ok((segments, id));
+    }
+    let current = open_segment(base, false)?;
+    if current.header.id <= segments.keys().next_back().copied().unwrap_or(0)
+        && !segments.is_empty()
+    {
+        return Err("current defense segment does not follow its sealed segments".into());
+    }
+    let id = current.header.id;
+    segments.insert(id, current);
+    Ok((segments, id))
+}
+
+pub(crate) struct DefenseJournal {
+    base_path: PathBuf,
+    segments: BTreeMap<u64, Segment>,
+    current_id: u64,
+    observed_slot: u64,
+    by_y_root: BTreeMap<[u8; 32], FrameLocation>,
+    max_replay_bytes: usize,
+}
+
+impl DefenseJournal {
+    #[cfg(test)]
+    pub(crate) fn open(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        Self::open_at_with_budget(path, 0, MAX_REPLAY_ENTRIES, MAX_REPLAY_BYTES)
+    }
+
+    pub(crate) fn open_at(
+        path: impl AsRef<Path>,
+        observed_slot: u64,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        Self::open_at_with_budget(path, observed_slot, MAX_REPLAY_ENTRIES, MAX_REPLAY_BYTES)
+    }
+
+    #[cfg(test)]
+    fn open_with_budget(
+        path: impl AsRef<Path>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        Self::open_at_with_budget(path, 0, max_entries, max_bytes)
+    }
+
+    fn open_at_with_budget(
+        path: impl AsRef<Path>,
+        observed_slot: u64,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(Self, Vec<(([u8; 32], u64), Vec<StreamWorkerDefense>)>), String> {
+        let base_path = path.as_ref().to_path_buf();
+        let (mut segments, current_id) = discover_segments(&base_path, observed_slot)?;
+        let mut frames_by_segment = BTreeMap::new();
+        let mut observed_slot = observed_slot;
+        for (id, segment) in &mut segments {
+            let frames = scan_segment(segment)?;
+            observed_slot = observed_slot.max(segment.max_observed_slot);
+            frames_by_segment.insert(*id, frames);
+        }
+
+        let expired: Vec<u64> = segments
+            .iter()
+            .filter(|(_, segment)| segment.expired_at(observed_slot))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            let segment = segments.remove(id).expect("expired segment is present");
+            std::fs::remove_file(&segment.path)
+                .map_err(|e| format!("prune expired defense segment {}: {e}", segment.path.display()))?;
+            frames_by_segment.remove(id);
+        }
+        if !expired.is_empty() {
+            sync_parent_directory(&base_path)?;
+        }
+
+        let mut frames = Vec::new();
+        for id in segments.keys() {
+            if let Some(mut segment_frames) = frames_by_segment.remove(id) {
+                frames.append(&mut segment_frames);
+            }
+        }
+        let mut plan = ReplayPlan::new(max_entries, max_bytes);
+        let mut by_y_root = BTreeMap::new();
+        for (index, frame) in frames.iter().enumerate() {
+            if plan.insert(index, frame)? {
+                for &root in &frame.y_roots {
+                    by_y_root.insert(root, frame.location);
+                }
+            }
+        }
+        let selected = plan.into_indices()?;
+        let mut records = try_vec_with_capacity(selected.len(), "recovered defense records")?;
+        for index in selected {
+            let frame = &frames[index];
+            let segment = segments
+                .get_mut(&frame.location.segment_id)
+                .ok_or_else(|| "replayed defense references a pruned segment".to_string())?;
+            let (key, issued_slot, record_observed_slot, defenses, resident_bytes) =
+                read_segment_frame(segment, frame.location.offset)?;
+            if key != frame.key
+                || issued_slot != frame.issued_slot
+                || record_observed_slot != frame.observed_slot
+                || resident_bytes != frame.resident_bytes
+            {
+                return Err("defense segment replay metadata mismatch".into());
+            }
+            records.push((key, defenses));
+        }
+        Ok((
+            Self {
+                base_path,
+                segments,
+                current_id,
+                observed_slot,
+                by_y_root,
+                max_replay_bytes: max_bytes,
+            },
+            records,
+        ))
+    }
+
+    fn prune_expired(&mut self, observed_slot: u64) -> Result<(), String> {
+        self.observed_slot = self.observed_slot.max(observed_slot);
+        let expired: Vec<u64> = self
+            .segments
+            .iter()
+            .filter(|(_, segment)| segment.expired_at(self.observed_slot))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            let path = self.segments.get(id).expect("expired segment is present").path.clone();
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("prune expired defense segment {}: {e}", path.display()))?;
+            self.segments.remove(id);
+            self.by_y_root.retain(|_, location| location.segment_id != *id);
+        }
+        if !expired.is_empty() {
+            sync_parent_directory(&self.base_path)?;
+        }
+        Ok(())
+    }
+
+    fn seal_current(&mut self, observed_slot: u64) -> Result<(), String> {
+        let current_id = self.current_id;
+        let current = self
+            .segments
+            .get_mut(&current_id)
+            .ok_or_else(|| "current defense segment is missing".to_string())?;
+        if current.records == 0 {
+            current.file.set_len(0)
+                .and_then(|_| current.file.seek(SeekFrom::Start(0)).map(|_| ()))
+                .map_err(|e| format!("reset empty current defense segment: {e}"))?;
+            current.header.start_slot = observed_slot;
+            current.max_observed_slot = observed_slot;
+            current.file.write_all(&current.header.encode())
+                .and_then(|_| current.file.sync_all())
+                .map_err(|e| format!("rewrite empty current defense segment: {e}"))?;
+            return Ok(());
+        }
+        current.file.sync_data()
+            .map_err(|e| format!("sync current defense segment before sealing: {e}"))?;
+        let sealed_path = sealed_segment_path(&self.base_path, current_id);
+        std::fs::rename(&current.path, &sealed_path)
+            .map_err(|e| format!("seal defense segment {current_id}: {e}"))?;
+        current.path = sealed_path;
+        current.sealed = true;
+        sync_parent_directory(&self.base_path)?;
+
+        let new_id = current_id
+            .checked_add(1)
+            .ok_or_else(|| "defense segment id overflow".to_string())?;
+        let new_segment = create_segment(
+            &self.base_path,
+            SegmentHeader { id: new_id, start_slot: observed_slot },
+        )?;
+        self.segments.insert(new_id, new_segment);
+        self.current_id = new_id;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn append(
         &mut self,
         key: ([u8; 32], u64),
         defenses: &[StreamWorkerDefense],
     ) -> Result<(), String> {
-        self.append_with_resident_budget(key, defenses, MAX_REPLAY_BYTES)
+        let observed_slot = self.observed_slot;
+        self.append_at(key, observed_slot, observed_slot, defenses)
     }
 
-    fn append_with_resident_budget(
+    pub(crate) fn append_at(
         &mut self,
         key: ([u8; 32], u64),
+        issued_slot: u64,
+        observed_slot: u64,
         defenses: &[StreamWorkerDefense],
-        max_resident_bytes: usize,
     ) -> Result<(), String> {
-        let resident_bytes = defenses_bytes(defenses)?;
-        if resident_bytes > max_resident_bytes {
-            return Err(format!(
-                "defense bundle reserves {resident_bytes} bytes, above its append byte budget {max_resident_bytes}"
-            ));
+        self.prune_expired(observed_slot)?;
+        let observed_slot = self.observed_slot;
+        let current = self
+            .segments
+            .get(&self.current_id)
+            .ok_or_else(|| "current defense segment is missing".to_string())?;
+        if observed_slot >= current.header.start_slot.saturating_add(DEFENSE_SEGMENT_SPAN_SLOTS) {
+            self.seal_current(observed_slot)?;
+            self.prune_expired(observed_slot)?;
         }
-        let payload = encode_record(key, defenses)?;
-        let payload_len = u32::try_from(payload.len())
-            .map_err(|_| "defense journal payload exceeds u32 length encoding".to_string())?;
-        let length = payload_len.to_le_bytes();
-        let tag = record_tag(&length, &payload);
-        let len_before = self
-            .file
-            .metadata()
-            .map_err(|e| format!("read defense journal length before append: {e}"))?
-            .len();
-
-        let append_result = self
-            .file
-            .write_all(&length)
-            .and_then(|_| self.file.write_all(&payload))
-            .and_then(|_| self.file.write_all(&tag))
-            .and_then(|_| self.file.sync_data());
-        if let Err(error) = append_result {
-            let mut message = format!(
-                "defense journal append failed at {len_before}: {error}; rollback set_len({len_before})"
-            );
-            if let Err(e) = self.file.set_len(len_before) {
-                message.push_str(&format!("; rollback truncation failed: {e}"));
-            }
-            if let Err(e) = self.file.sync_data() {
-                message.push_str(&format!("; rollback sync failed: {e}"));
-            }
-            return Err(message);
-        }
+        let current_id = self.current_id;
+        let current = self
+            .segments
+            .get_mut(&current_id)
+            .ok_or_else(|| "current defense segment is missing".to_string())?;
+        let offset = append_segment_record(
+            current,
+            key,
+            issued_slot,
+            observed_slot,
+            defenses,
+            self.max_replay_bytes,
+        )?;
         for defense in defenses {
-            self.by_y_root.insert(defense.y_tree.root(), len_before);
+            self.by_y_root.insert(
+                defense.y_tree.root(),
+                FrameLocation { segment_id: current_id, offset },
+            );
         }
         Ok(())
+    }
+
+    pub(crate) fn find_by_y_root(
+        &mut self,
+        y_root: &[u8; 32],
+    ) -> Result<Option<(([u8; 32], u64), Vec<StreamWorkerDefense>)>, String> {
+        let Some(&location) = self.by_y_root.get(y_root) else {
+            return Ok(None);
+        };
+        let segment = self
+            .segments
+            .get_mut(&location.segment_id)
+            .ok_or_else(|| "defense index references a missing segment".to_string())?;
+        let (key, _, _, defenses, _) = read_segment_frame(segment, location.offset)?;
+        if !defenses.iter().any(|defense| defense.y_tree.root() == *y_root) {
+            return Err(format!(
+                "defense segment index names byte {}, which holds no such Y root",
+                location.offset
+            ));
+        }
+        Ok(Some((key, defenses)))
+    }
+
+    #[cfg(test)]
+    fn live_segment_count(&self) -> usize {
+        self.segments.len()
     }
 }
 
@@ -762,6 +1459,212 @@ fn decode_record(payload: &[u8]) -> Result<(([u8; 32], u64), Vec<StreamWorkerDef
     Ok(((key, sequence), defenses))
 }
 
+struct ScannedSegmentRecord {
+    key: ([u8; 32], u64),
+    issued_slot: u64,
+    observed_slot: u64,
+    resident_bytes: usize,
+    y_roots: Vec<[u8; 32]>,
+    legacy_payload: std::ops::Range<usize>,
+}
+
+fn residue_bytes(len: usize) -> Result<usize, String> {
+    len.checked_mul(8)
+        .ok_or_else(|| "defense residue byte geometry overflow".to_string())
+}
+
+fn defense_resident_bytes(shape: [u32; 4]) -> Result<usize, String> {
+    validate_shape(shape)?;
+    let [m_rows, dim_k, dim_n, ksk_row_len] = shape.map(|value| value as usize);
+    let query_len = m_rows
+        .checked_mul(dim_k)
+        .ok_or_else(|| "defense query geometry overflow".to_string())?;
+    let y_len = m_rows
+        .checked_mul(dim_n)
+        .ok_or_else(|| "defense Y geometry overflow".to_string())?;
+    let leaves = y_len
+        .checked_next_power_of_two()
+        .ok_or_else(|| "defense Y tree geometry overflow".to_string())?;
+    let depth = if leaves == 1 { 0 } else { leaves.trailing_zeros() as usize };
+    (|| {
+        let mut bytes = std::mem::size_of::<StreamWorkerDefense>();
+        bytes = bytes.checked_add(m_rows.checked_mul(24)?)?;
+        bytes = bytes.checked_add((depth + 1).checked_mul(24)?)?;
+        bytes = bytes.checked_add(query_len.checked_mul(8)?)?;
+        bytes = bytes.checked_add(y_len.checked_mul(8)?)?;
+        for _ in 0..m_rows {
+            bytes = bytes
+                .checked_add(24)?
+                .checked_add(ksk_row_len.checked_mul(8)?)?;
+        }
+        let mut layer_len = leaves;
+        for _ in 0..=depth {
+            bytes = bytes
+                .checked_add(24)?
+                .checked_add(layer_len.checked_mul(32)?)?;
+            layer_len /= 2;
+        }
+        Some(bytes)
+    })()
+    .ok_or_else(|| "defense byte geometry overflows".to_string())
+}
+
+fn raw_u64s_are_canonical(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(8).all(|chunk| {
+        u64::from_le_bytes(chunk.try_into().expect("eight-byte residue")) < Q_STREAM
+    })
+}
+
+fn raw_i64s_are_canonical(bytes: &[u8]) -> bool {
+    let half_q = (Q_STREAM / 2) as i64;
+    bytes.chunks_exact(8).all(|chunk| {
+        let value = i64::from_le_bytes(chunk.try_into().expect("eight-byte residue"));
+        (-half_q..=half_q).contains(&value)
+    })
+}
+
+fn scan_legacy_record(payload: &[u8]) -> Result<(usize, u64), String> {
+    let mut cursor = Cursor::new(payload);
+    let _key = cursor.take(32)?;
+    let _sequence = cursor.u64()?;
+    let defense_count = cursor.u32()? as usize;
+    if defense_count > MAX_DEFENSES_PER_RECORD {
+        return Err(format!("decoded defense count {defense_count} exceeds bound"));
+    }
+    let mut resident_bytes = 0usize;
+    for _ in 0..defense_count {
+        let shape = [cursor.u32()?, cursor.u32()?, cursor.u32()?, cursor.u32()?];
+        validate_shape(shape)?;
+        let [m_rows, dim_k, dim_n, ksk_row_len] = shape.map(|value| value as usize);
+        let query_len = m_rows
+            .checked_mul(dim_k)
+            .ok_or_else(|| "scanned query shape overflow".to_string())?;
+        let y_len = m_rows
+            .checked_mul(dim_n)
+            .ok_or_else(|| "scanned Y shape overflow".to_string())?;
+        if !raw_i64s_are_canonical(cursor.take(residue_bytes(query_len)?)?) {
+            return Err("non-canonical centered query residue".into());
+        }
+        for _ in 0..m_rows {
+            if !raw_u64s_are_canonical(cursor.take(residue_bytes(ksk_row_len)?)?) {
+                return Err("non-canonical KSK residue".into());
+            }
+        }
+        if !raw_u64s_are_canonical(cursor.take(residue_bytes(y_len)?)?) {
+            return Err("non-canonical Y residue".into());
+        }
+        resident_bytes = resident_bytes
+            .checked_add(defense_resident_bytes(shape)?)
+            .ok_or_else(|| "defense resident byte geometry overflow".to_string())?;
+    }
+    cursor.finish()?;
+    Ok((resident_bytes, defense_count as u64))
+}
+
+fn scan_segment_record(payload: &[u8]) -> Result<ScannedSegmentRecord, String> {
+    if payload.len() < SEGMENT_MIN_PAYLOAD_BYTES {
+        return Err("truncated defense segment payload".into());
+    }
+    let issued_slot = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+    let observed_slot = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    let count_at = SEGMENT_SLOT_BYTES + KEY_BYTES;
+    let defense_count = u32::from_le_bytes(payload[count_at..count_at + 4].try_into().unwrap()) as usize;
+    if defense_count > MAX_DEFENSES_PER_RECORD {
+        return Err(format!("decoded defense count {defense_count} exceeds bound"));
+    }
+    let roots_len = defense_count
+        .checked_mul(32)
+        .ok_or_else(|| "defense root table overflow".to_string())?;
+    let body_end = payload
+        .len()
+        .checked_sub(roots_len)
+        .filter(|end| *end >= SEGMENT_SLOT_BYTES + MIN_PAYLOAD_BYTES)
+        .ok_or_else(|| "truncated defense segment root table".to_string())?;
+    let (resident_bytes, scanned_count) = scan_legacy_record(&payload[SEGMENT_SLOT_BYTES..body_end])?;
+    if scanned_count != defense_count as u64 {
+        return Err("defense segment defense count mismatch".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&payload[SEGMENT_SLOT_BYTES..SEGMENT_SLOT_BYTES + 32]);
+    let sequence = u64::from_le_bytes(
+        payload[SEGMENT_SLOT_BYTES + 32..SEGMENT_SLOT_BYTES + 40]
+            .try_into()
+            .unwrap(),
+    );
+    let mut y_roots = try_vec_with_capacity(defense_count, "defense Y roots")?;
+    for root in payload[body_end..].chunks_exact(32) {
+        y_roots.push(root.try_into().expect("32-byte Y root"));
+    }
+    Ok(ScannedSegmentRecord {
+        key: (key, sequence),
+        issued_slot,
+        observed_slot,
+        resident_bytes,
+        y_roots,
+        legacy_payload: SEGMENT_SLOT_BYTES..body_end,
+    })
+}
+
+fn encode_segment_record(
+    key: ([u8; 32], u64),
+    issued_slot: u64,
+    observed_slot: u64,
+    defenses: &[StreamWorkerDefense],
+) -> Result<Vec<u8>, String> {
+    let legacy = encode_record(key, defenses)?;
+    let roots_len = defenses
+        .len()
+        .checked_mul(32)
+        .ok_or_else(|| "defense root table overflow".to_string())?;
+    let payload_len = SEGMENT_SLOT_BYTES
+        .checked_add(legacy.len())
+        .and_then(|len| len.checked_add(roots_len))
+        .filter(|len| *len <= MAX_PAYLOAD_BYTES)
+        .ok_or_else(|| "defense segment record exceeds 512 MiB frame bound".to_string())?;
+    let mut out = try_vec_with_capacity(payload_len, "encoded segment record")?;
+    out.extend_from_slice(&issued_slot.to_le_bytes());
+    out.extend_from_slice(&observed_slot.to_le_bytes());
+    out.extend_from_slice(&legacy);
+    for defense in defenses {
+        out.extend_from_slice(&defense.y_tree.root());
+    }
+    debug_assert_eq!(out.len(), payload_len);
+    Ok(out)
+}
+
+fn decode_segment_record(
+    payload: &[u8],
+) -> Result<(([u8; 32], u64), u64, u64, Vec<StreamWorkerDefense>, usize), String> {
+    let scanned = scan_segment_record(payload)?;
+    let (key, defenses) = decode_record(&payload[scanned.legacy_payload.clone()])?;
+    if key != scanned.key
+        || defenses.len() != scanned.y_roots.len()
+        || defenses
+            .iter()
+            .zip(&scanned.y_roots)
+            .any(|(defense, root)| defense.y_tree.root() != *root)
+    {
+        return Err("defense segment Y root does not match its canonical residues".into());
+    }
+    let resident_bytes = defenses_bytes(&defenses)?;
+    if resident_bytes != scanned.resident_bytes {
+        return Err(format!(
+            "defense resident geometry mismatch: scanned {}, decoded {resident_bytes}",
+            scanned.resident_bytes
+        ));
+    }
+    #[cfg(test)]
+    for _ in &defenses {
+        Y_TREE_REBUILDS.with(|count| count.set(count.get() + 1));
+    }
+    Ok((key, scanned.issued_slot, scanned.observed_slot, defenses, resident_bytes))
+}
+
+#[cfg(test)]
+thread_local! {
+    static Y_TREE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,14 +1873,12 @@ mod tests {
     fn append_rejects_an_over_budget_resident_bundle_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("defenses.journal");
-        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
         let defense = test_defense(3, 1);
         let budget = defenses_bytes(&[test_defense(99, 1)]).unwrap() - 1;
+        let (mut journal, _) = DefenseJournal::open_with_budget(&path, 64, budget).unwrap();
         let len_before = std::fs::metadata(&path).unwrap().len();
 
-        let error = journal
-            .append_with_resident_budget(test_key(1, 10), &[defense], budget)
-            .unwrap_err();
+        let error = journal.append(test_key(1, 10), &[defense]).unwrap_err();
         assert!(error.contains("append byte budget"), "unexpected error: {error}");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len_before);
     }
@@ -1066,7 +1967,7 @@ mod tests {
             .unwrap();
         let full_len = std::fs::metadata(&middle_path).unwrap().len();
         drop(journal);
-        flip_byte(&middle_path, (HEADER_BYTES + LENGTH_BYTES) as u64);
+        flip_byte(&middle_path, (SEGMENT_HEADER_BYTES + LENGTH_BYTES) as u64);
         let error = match DefenseJournal::open(&middle_path) {
             Ok(_) => panic!("corrupt middle record was accepted"),
             Err(error) => error,
@@ -1082,14 +1983,14 @@ mod tests {
         let (_journal, _) = DefenseJournal::open(&path).unwrap();
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&u32::MAX.to_le_bytes()).unwrap();
-        file.write_all(&vec![0u8; MIN_FRAME_BYTES - LENGTH_BYTES])
+        file.write_all(&vec![0u8; SEGMENT_MIN_FRAME_BYTES - LENGTH_BYTES])
             .unwrap();
         file.sync_data().unwrap();
         drop(file);
 
         let (mut journal, recovered) = DefenseJournal::open(&path).unwrap();
         assert!(recovered.is_empty());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), HEADER_BYTES as u64);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SEGMENT_HEADER_BYTES as u64);
         journal.append(test_key(1, 10), &[test_defense(3, 1)]).unwrap();
     }
 
@@ -1125,7 +2026,7 @@ mod tests {
         drop(journal);
 
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.seek(SeekFrom::Start(HEADER_BYTES as u64)).unwrap();
+        file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES as u64)).unwrap();
         file.write_all(&[0u8; LENGTH_BYTES]).unwrap();
         file.sync_data().unwrap();
         drop(file);
@@ -1135,6 +2036,79 @@ mod tests {
         };
         assert!(error.contains("valid successor"), "unexpected error: {error}");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), full_len);
+    }
+
+    #[test]
+    fn sealed_live_segment_survives_ram_eviction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let first = test_defense(3, 1);
+        let first_root = first.y_tree.root();
+        let second = test_defense(5, 1);
+        let budget = defenses_bytes(&[test_defense(99, 1)]).unwrap();
+        let (mut journal, _) = DefenseJournal::open_at_with_budget(&path, 0, 1, budget).unwrap();
+        journal.append_at(test_key(1, 10), 100, 100, &[first]).unwrap();
+        let later = 100 + DEFENSE_SEGMENT_SPAN_SLOTS;
+        journal.append_at(test_key(2, 20), later, later, &[second]).unwrap();
+        assert_eq!(journal.live_segment_count(), 2);
+        assert!(journal.find_by_y_root(&first_root).unwrap().is_some());
+        drop(journal);
+
+        let (mut journal, recovered) =
+            DefenseJournal::open_at_with_budget(&path, later, 1, budget).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, test_key(2, 20));
+        let (key, defenses) = journal.find_by_y_root(&first_root).unwrap().unwrap();
+        assert_eq!(key, test_key(1, 10));
+        assert_same_defense(&test_defense(3, 1), &defenses[0]);
+    }
+
+    #[test]
+    fn expired_sealed_segment_is_pruned_only_after_its_full_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let old = test_defense(3, 1);
+        let old_root = old.y_tree.root();
+        let (mut journal, _) = DefenseJournal::open_at(&path, 0).unwrap();
+        journal.append_at(test_key(1, 10), 100, 100, &[old]).unwrap();
+        let boundary = 100 + DEFENSE_RETENTION_SLOTS;
+        journal
+            .append_at(test_key(2, 20), boundary, boundary, &[test_defense(5, 1)])
+            .unwrap();
+        assert!(journal.find_by_y_root(&old_root).unwrap().is_some());
+        assert_eq!(journal.live_segment_count(), 2);
+
+        journal
+            .append_at(test_key(3, 30), boundary + 1, boundary + 1, &[test_defense(7, 1)])
+            .unwrap();
+        assert!(journal.find_by_y_root(&old_root).unwrap().is_none());
+        assert_eq!(journal.live_segment_count(), 1);
+        drop(journal);
+        let (journal, _) = DefenseJournal::open_at(&path, boundary + 1).unwrap();
+        assert_eq!(journal.live_segment_count(), 1);
+    }
+
+    #[test]
+    fn replay_rebuilds_trees_only_for_resident_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("defenses.journal");
+        let (mut journal, _) = DefenseJournal::open(&path).unwrap();
+        let mut evicted_root = [0u8; 32];
+        for sequence in 0..5u64 {
+            let defense = test_defense(20 + sequence, 1);
+            if sequence == 0 {
+                evicted_root = defense.y_tree.root();
+            }
+            journal.append(test_key(7, sequence), &[defense]).unwrap();
+        }
+        drop(journal);
+        Y_TREE_REBUILDS.with(|count| count.set(0));
+        let (mut journal, recovered) =
+            DefenseJournal::open_with_budget(&path, 2, usize::MAX).unwrap();
+        assert_eq!(recovered.len(), 2);
+        Y_TREE_REBUILDS.with(|count| assert_eq!(count.get(), 2));
+        assert!(journal.find_by_y_root(&evicted_root).unwrap().is_some());
+        Y_TREE_REBUILDS.with(|count| assert_eq!(count.get(), 3));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=8`, `14..=34`, `45..=48`,
+//! Zero-alloc instruction processor for `dreggference-program` (opcodes `0..=10`, `14..=34`, `45..=48`,
 //! `64..=71` and `80..=90`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
@@ -22,7 +22,8 @@ use dreggference_wire::protocol::{
     ptq1_check_defect_noalloc, seeds, BondOperatorArgs, DisputeWinningTileArgs,
     DreggError, InitConfigArgs, ModelRecord, OperatorBond, ProtocolConfig, RegisterModelArgs,
     RegisterStreamModelArgs, UpdateConfigArgs, UpdateModelRecordArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
-    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
+    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS, NATIVE_SOL_MINT,
+    TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
@@ -47,9 +48,9 @@ use dreggference_wire::pay_channel::{accounts as vault_accounts, ix as vault_ix}
 use dreggference_wire::scan_slash::{accounts as scan_accounts, ix as scan_ix};
 use dreggference_wire::tab_escrow::{accounts as tab_accounts, ix as tab_ix};
 use crate::cpi::{
-    create_pda_account, err, is_token_2022_program, token_initialize_account3,
-    token_transfer_checked, validate_transfer_mint, verify_pda, writable_data,
-    SPL_TOKEN_ACCOUNT_LEN,
+    close_pda_account, create_pda_account, err, is_token_2022_program, token_account_amount,
+    token_close_account, token_initialize_account3, token_transfer_checked,
+    validate_transfer_mint, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 
 pub fn process_instruction(
@@ -102,6 +103,8 @@ pub fn process_instruction(
         ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
         ix::UPDATE_CONFIG => handle_update_config(program_id, accounts, body),
         ix::UPDATE_MODEL_RECORD => handle_update_model_record(program_id, accounts, body),
+        ix::DISPUTE_UNDECODABLE_SCALE => handle_dispute_undecodable_scale(program_id, accounts, body),
+        ix::CLOSE_OPERATOR => handle_close_operator(program_id, accounts, body),
         dispute_ix::OPEN_BOND_DISPUTE => {
             bond_dispute::open_bond_dispute(program_id, accounts, body)
         }
@@ -375,8 +378,9 @@ fn handle_init_config(
 }
 
 /// The bounds `INIT_CONFIG` and `UPDATE_CONFIG` both hold the operational parameters to: shares
-/// within `100%`, a nonzero slash, `0 < min_operator_bond <= max_bond_cap`, a nonzero challenge
-/// window, and an unbonding delay that outlasts the window plus the longest court case.
+/// within `100%`, a nonzero slash, `0 < min_operator_bond <= max_bond_cap`, a challenge window of
+/// at least [`MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS`], and an unbonding delay that outlasts the
+/// window plus the longest court case.
 fn config_params_valid(
     treasury_bps: u16,
     slash_bps: u16,
@@ -394,7 +398,7 @@ fn config_params_valid(
         && max_bond_cap != 0
         && min_operator_bond != 0
         && min_operator_bond <= max_bond_cap
-        && challenge_window_slots != 0
+        && challenge_window_slots >= MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS
         && unbond_slots >= min_unbond
 }
 
@@ -588,6 +592,79 @@ fn handle_register_model(
         scale_shift_s,
     };
     rec.pack(&mut writable_data(&mut accounts[2])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// `DISPUTE_UNDECODABLE_SCALE` (FPASS-2-03), accounts `[model (w)]`: anyone proves one weight
+/// block of the model's committed matrix whose scale does not decode under the model's
+/// `(scale_mode, scale_shift_s)`. Such a block makes `RESOLVE_CASE_B_STEP` (and the scan slash)
+/// fail with `InvalidScale` for every step over its column, so a worker lying about it could
+/// never be convicted. Registration commits only roots, so the check cannot run there; a proven
+/// block clears `block_admissible_flag` and no new `DRGTAB01` escrow opens on the model.
+#[inline(never)]
+fn handle_dispute_undecodable_scale(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    let [model_acc] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let mut model = load_model(model_acc, program_id)?;
+    let scale_mode = dreggference_wire::col_dispute::dispute58::ScaleMode::from_u8(model.scale_mode)
+        .ok_or(err(DreggError::TileDisputeFailed))?;
+    if model.block_admissible_flag != 1 || model.w_mat_root == [0u8; 32] || body.len() < 12 + PTQ1_BLOCK_BYTES {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    let sha_fn = |parts: &[&[u8]]| hashv(parts).to_bytes();
+    let matrix_idx = u32::from_le_bytes(body[0..4].try_into().unwrap());
+    let col_j = u32::from_le_bytes(body[4..8].try_into().unwrap());
+    let g = u32::from_le_bytes(body[8..12].try_into().unwrap());
+    let w_block: &[u8; PTQ1_BLOCK_BYTES] = body[12..12 + PTQ1_BLOCK_BYTES].try_into().unwrap();
+    let mut rest = &body[12 + PTQ1_BLOCK_BYTES..];
+    let (w_root, dim_k, dim_n) = if model.num_layers == 1 {
+        if matrix_idx != 0 {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        (model.w_mat_root, model.dim_k, model.dim_n)
+    } else {
+        let entry = ManifestEntry::decode(rest).ok_or(err(DreggError::TileDisputeFailed))?;
+        let path_len = expected_manifest_depth(model.num_layers) * 32;
+        let path = rest
+            .get(ManifestEntry::LEN..ManifestEntry::LEN + path_len)
+            .ok_or(err(DreggError::TileDisputeFailed))?;
+        if entry.matrix_idx != matrix_idx
+            || manifest_root_from_path_bytes(sha_fn, model.num_layers, &entry, path) != Some(model.w_mat_root)
+        {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        rest = &rest[ManifestEntry::LEN + path_len..];
+        (entry.matrix_ptq1_root, entry.dim_k, entry.dim_n)
+    };
+    if !dispute58_width(dim_k) || dim_n == 0 || dim_n % (TILE as u32) != 0 || (dim_n as usize) > COL_DISPUTE_MAX_N {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    let d_w = dreggference_wire::col_dispute::dispute58::tree_depth(dim_k as usize / TILE) * 32;
+    if rest.len() < d_w {
+        return Err(err(DreggError::TileDisputeFailed));
+    }
+    dreggference_wire::col_dispute::dispute58::verify_undecodable_block_scale(
+        sha_fn,
+        &w_root,
+        dim_k as usize,
+        dim_n as usize,
+        scale_mode,
+        model.scale_shift_s,
+        col_j,
+        g,
+        w_block,
+        &rest[..d_w],
+        &rest[d_w..],
+    )
+    .map_err(|_| err(DreggError::TileDisputeFailed))?;
+    model.block_admissible_flag = 0;
+    model
+        .pack(&mut writable_data(model_acc)?)
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
@@ -969,6 +1046,78 @@ fn handle_withdraw_unbond(
     bond.unbond_requested_slot = 0;
     bond.unbond_ready_slot = 0;
     store_bond(&mut accounts[2], &bond)
+}
+
+/// `CLOSE_OPERATOR` (`10`), accounts
+/// [`close_operator_accounts`](dreggference_wire::protocol::close_operator_accounts), empty body.
+///
+/// The bond's operator closes a bond that holds and owes nothing, once
+/// [`OperatorBond::close_block`] is `None` at the current slot: no stake bonded or unbonding, no
+/// open dispute or fraud job (each pins `active_disputes`), past every tab / court withdraw lock,
+/// and past the slashing window of the node keys its last rotation replaced. The vault's
+/// unaccounted balance moves to `operator_dregg`, then the vault, the `OperatorNodeIdentity` and
+/// the operator's own pending proof-of-possession jobs are closed and the bond last, every
+/// lamport of their rent going to the operator.
+#[inline(never)]
+fn handle_close_operator(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    use dreggference_wire::protocol::close_operator_accounts as acc;
+    if accounts.len() != acc::LEN || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    if !accounts[acc::OPERATOR].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !is_token_2022_program(accounts[acc::TOKEN_2022].address()) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let op_pk = *accounts[acc::OPERATOR].address().as_array();
+    let cfg = load_config(&accounts[acc::CONFIG], program_id)?;
+    let bond = load_bond(&accounts[acc::BOND], program_id)?;
+    if bond.operator != op_pk || bond.vault != *accounts[acc::VAULT].address().as_array() {
+        return Err(err(DreggError::Unauthorized));
+    }
+    if accounts[acc::DREGG_MINT].address().as_ref() != cfg.dregg_mint {
+        return Err(err(DreggError::MintMismatch));
+    }
+    let replaced_keys_until = ed448_slash::replaced_keys_valid_until(program_id, accounts, &op_pk)?;
+    if bond.close_block(replaced_keys_until, Clock::get()?.slot).is_some() {
+        return Err(err(DreggError::OperatorNotClosable));
+    }
+
+    let bump_s = [bond.bump];
+    let signer_seeds = [
+        Seed::from(seeds::OPERATOR),
+        Seed::from(&op_pk[..]),
+        Seed::from(&bump_s),
+    ];
+    let signers = [Signer::from(&signer_seeds)];
+    let residual = token_account_amount(&accounts[acc::VAULT], accounts[acc::TOKEN_2022].address())?;
+    if residual > 0 {
+        token_transfer_checked(
+            &accounts[acc::TOKEN_2022],
+            &accounts[acc::VAULT],
+            &accounts[acc::DREGG_MINT],
+            &accounts[acc::OPERATOR_DREGG],
+            &accounts[acc::BOND],
+            residual,
+            cfg.dregg_decimals,
+            &signers,
+        )?;
+    }
+    token_close_account(
+        &accounts[acc::TOKEN_2022],
+        &accounts[acc::VAULT],
+        &accounts[acc::OPERATOR],
+        &accounts[acc::BOND],
+        &signers,
+    )?;
+    ed448_slash::close_operator_identity(program_id, accounts, &op_pk)?;
+    let (head, tail) = accounts.split_at_mut(acc::BOND);
+    close_pda_account(&mut tail[0], &mut head[acc::OPERATOR])
 }
 
 /// Accounts: authority(signer), config, bond(w).
@@ -1487,5 +1636,25 @@ fn handle_deposit_anon_pool_leaf(
             )
         }
         _ => Err(err(DreggError::InvalidInstruction)),
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    /// GLM-PE-A-2b: `INIT_CONFIG` / `UPDATE_CONFIG` refuse a challenge window under the on-chain
+    /// floor (a `0`/`1`-slot window leaves no time to open a dispute) and accept the floor.
+    #[test]
+    fn challenge_window_floor_is_enforced_on_chain() {
+        let ok = |w: u64| {
+            config_params_valid(300, 5_000, ProtocolConfig::min_required_unbond_slots(w).unwrap(), w, 1_000_000, 1_000)
+        };
+        for w in [0, 1, 2, MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS - 1] {
+            assert!(!ok(w), "window {w} must be refused");
+        }
+        assert!(ok(MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS));
+        assert!(ok(dreggference_wire::protocol::MIN_DISPUTE_WINDOW_SLOTS));
+        assert!(ok(dreggference_wire::protocol::DEFAULT_DISPUTE_OPEN_SLOTS));
     }
 }
