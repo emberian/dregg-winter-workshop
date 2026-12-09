@@ -1,5 +1,12 @@
 {
   "spec_locks": {
+    "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "ed29f5511a80fef3cdc89658fa6a5c880414e72f0dd9f1739eeca1865c995f8b",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean": "891ceca1a9f81be6e532e6ea52b7ce62e7fe206f0924df047736189d7305f902",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkMirror.lean": "54792e3f8f0ed653af1660ec4fe49b355e2ea0bb405dd1e6481672ef99784c2c",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean": "1a2c2c5728fcb8ff52bcd70adc44f70a00485dfaa51985af19c9f05973a786d7",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean": "0d98dc9d7a38f15c8f1f64a46a31b57de13d88a550b6746919d60b1b57fc7cb1",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
+    "dsig-v2/lean/Dsig/Spine/WiringBlocks.lean": "b10c066bd83561ce8b8f961cb31f6986b8e80c1ba3cd1dfa5af7dcda75be3237",
     "panzk/lean/PanZk/Bushel/CommonsMindModel.lean": "fe4d37eaae0180bb38682e3371685ef80003c5b137c3b2239fcc492874321bd9",
     "panzk/lean/PanZk/Bushel/IdealVatWorld.lean": "f676568682a4eb0ef657bfd68e162a95183af6fe2a1c657812dd4f40a9c835f1",
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
