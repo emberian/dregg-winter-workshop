@@ -330,3 +330,91 @@ fn the_interpreter_is_the_only_slbc_loader() {
         .collect();
     assert_eq!(loaders, ["dsig-v2/crates/dsig-slab/src/slab_circuit.rs"]);
 }
+
+// ------------------------------------------------------------------------------------------------
+// Transparent provers (ATL-P11-3)
+// ------------------------------------------------------------------------------------------------
+
+/// Files whose non-test code opens a transparent (non-zero-knowledge) slab proof:
+/// `SlabProver::commit`, `SlabProver::commit_with_params` or `SlabAkitaProver::commit`, with
+/// their pinned site counts. Every proof over private witness data (pool spends, veiled pages,
+/// passkeys, zkTLS records, spine answers, agent continuations, membrane fills, Sheetpan object
+/// proofs) goes through the hiding `ZkSlabProver` instead, and its envelope states
+/// `dsig_slab::zk::assert_hiding` of its proof type. Sorted by path; the list only shrinks.
+///
+/// * Public witness: the Sheetpan receipt-chain step and its compressed tip (the receipts are
+///   published in the block body), and the nullifier-tree insertions (public eternal
+///   nullifiers and tree paths).
+/// * Hazards with no private-witness production caller (examples, the dev harness, tests), to be
+///   gated or deleted: `panzk-xorand` `prove_blake3_compress` / `prove_chacha20_poly1305`,
+///   `panzk-zkvm` `System::prove*`, `CompiledZkvmProgram::prove`, `prove_word_bundle`, and the
+///   `BinPcs` / `Akita` modes of `SemVmProgram::prove`.
+const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
+    ("dsig-v2/crates/dsig-sheetpan/src/nft_step.rs", 1),
+    ("dsig-v2/crates/dsig-sheetpan/src/sorted_gap_nft.rs", 1),
+    ("dsig-v2/crates/dsig-sheetpan/src/step.rs", 2),
+    ("hfhss/spikes/fhe_native/xorand_ddlgn/src/main.rs", 1),
+    ("panzk/crates/panzk-voleith/examples/scale.rs", 1),
+    ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
+    ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
+    ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
+    ("panzk/crates/panzk-xorand/src/chacha20.rs", 1),
+    ("panzk/crates/panzk-zkvm/src/bundle.rs", 2),
+    ("panzk/crates/panzk-zkvm/src/lib.rs", 1),
+    ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 2),
+];
+
+/// `(line)` of every transparent prover opened in the non-test code of `src`.
+fn transparent_sites(src: &str) -> Vec<usize> {
+    let t = drop_test_items(lex(src));
+    let at = |k: usize| t.get(k).map_or("", |x| x.s.as_str());
+    (0..t.len())
+        .filter(|&k| {
+            let commit = matches!(at(k + 2), "commit" | "commit_with_params");
+            matches!(at(k), "SlabProver" | "SlabAkitaProver") && at(k + 1) == "::" && commit
+        })
+        .map(|k| t[k].line)
+        .collect()
+}
+
+#[test]
+fn transparent_provers_open_only_where_the_witness_is_public() {
+    let files = tree();
+    let mut wrong = Vec::new();
+    for (path, text) in &files {
+        let found = transparent_sites(text);
+        let pinned = TRANSPARENT_PROVER_ALLOWLIST.iter().find(|(p, _)| p == path).map_or(0, |&(_, n)| n);
+        if found.len() != pinned {
+            wrong.push(format!("  {path}: {} sites, {pinned} pinned {found:?}", found.len()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "transparent slab provers differ from TRANSPARENT_PROVER_ALLOWLIST (prove private witnesses with \
+         ZkSlabProver / prove_slab_circuit; shrink or delete the entry of a migrated file):\n{}",
+        wrong.join("\n")
+    );
+    for pair in TRANSPARENT_PROVER_ALLOWLIST.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{} and {} are out of order or duplicated", pair[0].0, pair[1].0);
+    }
+    for &(path, pinned) in TRANSPARENT_PROVER_ALLOWLIST {
+        assert!(pinned > 0, "{path} pins zero sites: delete the entry");
+        if top_dir_present(path) {
+            assert!(files.iter().any(|(p, _)| p == path), "{path} no longer exists: delete the entry");
+        }
+    }
+}
+
+#[test]
+fn the_transparent_rule_bites_on_code_and_not_on_the_hiding_prover() {
+    let planted = r#"
+        fn leak(w: Vec<u64>) { let p = SlabProver::commit(l, w, t, s, &mut tr); }
+        fn leak2(w: Vec<u64>) { let p = dsig_slab::SlabProver::commit_with_params(l, w, pp, s, &mut tr); }
+        fn tip(w: Vec<u64>) { let p = SlabAkitaProver::commit(a, l, w, s, &mut r, &mut tr); }
+        fn hide(w: &[u64]) { let p = ZkSlabProver::commit(l, w, &sh, s, &mut r, &mut tr); }
+        // SlabProver::commit(l, w, t, s, &mut tr) in prose
+        #[cfg(test)]
+        mod tests { fn fixture() { SlabProver::commit(l, w, t, s, &mut tr); } }
+    "#;
+    assert_eq!(transparent_sites(planted), [2, 3, 4]);
+}

@@ -1,6 +1,6 @@
 [package]
 name = "dsig-realcrypto"
-description = "FIPS 203 ML-KEM-768 plus standard-reference SHA-256, AES-128-GCM, ML-DSA-65 and P-256 ECDSA with circuit witness traces"
+description = "FIPS 203 ML-KEM-768/1024 plus standard-reference SHA-256, AES-128-GCM, ML-DSA-65 and P-256 ECDSA with circuit witness traces"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
