@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dark_pouw::chain::{AsertParams, BondedWorkerSet, VerifiedDpwtCheckpoint};
 use dregg_tab::TAB_VOUCHER_WIRE_BYTES;
@@ -2061,6 +2061,14 @@ fn parse_mutation(request: &[u8]) -> Result<Mutation, SpinedError> {
 fn apply(host: &mut SpinedHost, request: &[u8]) -> Result<MutationOutcome, SpinedError> {
     match parse_mutation(request)? {
         Mutation::Checkpoint { block, batch } => {
+            // The wire carries the producer's `block.now_ms` only as block metadata. Timestamp
+            // validity is checked against this validator's own system clock (`F11-POW-F3`).
+            let validator_now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            host.set_validator_clock(validator_now_ms);
             let applied = match batch {
                 Some(batch) => host.apply_checkpoint_block_batched(&block, &batch),
                 None => host.apply_checkpoint_block(&block),

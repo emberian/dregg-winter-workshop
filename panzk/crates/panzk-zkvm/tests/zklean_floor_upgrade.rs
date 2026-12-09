@@ -86,7 +86,7 @@ fn signed(k: &MacKeyring, caller: PrincipalId, target: (BushelId, InstanceId), s
         op,
         tag: Vec::new(),
     };
-    c.tag = k.tag(caller, &c.message()).unwrap();
+    c.tag = k.tag(caller, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &c.message())).unwrap();
     c
 }
 

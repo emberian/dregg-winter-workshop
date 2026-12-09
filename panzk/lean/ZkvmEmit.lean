@@ -11,6 +11,7 @@ import PanZk.Pancake.Codec
 import PanZk.Layerless.WprgEmit
 import PanZk.Layerless.PermutedConservationSlab
 import PanZk.Bushel.CompiledExamples
+import PanZk.Bushel.TabStepEmit
 import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
 
@@ -47,6 +48,11 @@ open Dsig.Compiler.RegionDescriptor
 * `panzk-zkvm-emit bushel-tab OUT.wprog`:
   write the compiled circuit of the tab escrow (`PanZk.Bushel.Examples.tabProg`, through
   `PanZk.Bushel.Compiler`) as `WPRG` v1 bytes; `tabProgCert` and `tab_prog_fits` cover them.
+* `panzk-zkvm-emit bushel-tab-step OUT.wprog`:
+  write the compiled circuit of the whole tab escrow step, refusal reason included
+  (`PanZk.Bushel.Examples.tabStepProg`, the total step `TabStepTotal`) as `WPRG` v1 bytes;
+  `tabStepCert`, `tab_step_fits` and `tab_step_circuit_refines` cover them. The host computes every
+  tab step by evaluating these bytes (no Rust transcription of `tabStep`).
 * `panzk-zkvm-emit bushel-salted-cell-op OUT.slbc`:
   write the hidden-value balance operation on one cell of a shared salted object
   (`PanZk.Bushel.SaltedLeafSlab.cellOpLeg`) as `SLBC` bytes; `cellOpLeg_sound` and
@@ -209,6 +215,12 @@ def main (args : List String) : IO UInt32 := do
     let wc := PanZk.Bushel.opCircuit src PanZk.Bushel.Examples.tabProgBody
     IO.FS.writeBinFile outPath PanZk.Bushel.Examples.tabWprg
     IO.println s!"BUSHEL-TAB -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputOffset={wc.outputOffset}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, nvars={src.L.nvars}, ncells={src.L.ncells})"
+    return 0
+  | ["bushel-tab-step", outPath] =>
+    let src := PanZk.Bushel.Examples.tabStepSrc
+    let wc := PanZk.Bushel.opCircuit src PanZk.Bushel.Examples.tabStepBody
+    IO.FS.writeBinFile outPath PanZk.Bushel.Examples.tabStepWprg
+    IO.println s!"BUSHEL-TAB-STEP -> {outPath} (words={wc.numWords}, inputs={wc.inputWords}, outputOffset={wc.outputOffset}, outputs={wc.outputWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, nvars={src.L.nvars}, ncells={src.L.ncells})"
     return 0
   | ["bushel-salted-cell-op", outPath] =>
     let sc := PanZk.Bushel.SaltedLeafSlab.cellOpLeg

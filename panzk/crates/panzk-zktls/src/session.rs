@@ -63,9 +63,7 @@ use crate::http::{
     redact_tls13_http_request, response_body_pieces, split_tls13_padding,
 };
 use crate::json::{JsonKind, JsonPathSegment, extract_json_path};
-use crate::key_schedule::{
-    ServerCertificateEvidence, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight,
-};
+use crate::key_schedule::{CertPinPolicy, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight};
 use crate::provenance::{Digest50, check_body_opening, proxy_key_hash, request_commitment, request_reveals, sni_is_canonical};
 use crate::threshold_notary::{ExchangeWire, NotaryCommittee, SessionExchangeTranscript, ThresholdSessionAttestation};
 use crate::{
@@ -124,10 +122,10 @@ impl SessionAttestation {
     /// encrypted handshake records in order), the `SHTS` the client opened, and the record with
     /// its sequence number under the application traffic key.
     ///
-    /// `verify_certificate` is the notary's X.509 verifier: it must accept only a chain that is
-    /// valid now for `evidence.sni_hostname` under the notary's trust anchors and whose leaf key
-    /// signed `evidence.signed_content` under `evidence.signature_scheme`. `sign(message,
-    /// context)` is the notary's `ML-DSA-44` signer for `proxy_public_key`.
+    /// `certificates` is the notary's pinned certificate policy ([`CertPinPolicy`]); the chain and
+    /// `CertificateVerify` are checked under it for `evidence.sni_hostname` at `timestamp_unix_s`,
+    /// the time the notary attests. `sign(message, context)` is the notary's `ML-DSA-44` signer
+    /// for `proxy_public_key`.
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         proxy_public_key: &[u8],
@@ -141,16 +139,19 @@ impl SessionAttestation {
         aad: &[u8],
         ciphertext: &[u8],
         tag: &[u8; 16],
-        verify_certificate: impl FnOnce(&ServerCertificateEvidence) -> bool,
+        certificates: &CertPinPolicy,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Vec<u8>>,
     ) -> Result<Self, ZkTlsError> {
         let opening = open_server_handshake_flight(client_hello, server_hello, flight, server_handshake_traffic_secret)?;
         if !sni_is_canonical(&opening.certificate.sni_hostname) {
             return provenance("the server name is not a canonical lowercase hostname");
         }
-        if !verify_certificate(&opening.certificate) {
-            return provenance("the certificate verifier refused the server's chain or its CertificateVerify");
-        }
+        let Ok(now_unix_s) = i64::try_from(timestamp_unix_s) else {
+            return provenance("the attested timestamp is out of range");
+        };
+        certificates.verify(&opening.certificate, now_unix_s).map_err(|e| {
+            ZkTlsError::Provenance(format!("the certificate policy refused the server's chain or its CertificateVerify: {e:?}"))
+        })?;
         let binding = Tls13KeyBinding {
             direction,
             hello_hash: opening.hello_hash,
@@ -828,8 +829,9 @@ mod tests {
         let hello_hash = sha256(&[client_hello.clone(), server_hello.clone()].concat());
         let shts = server_handshake_traffic_secret(&handshake_secret, &hello_hash);
         let mut plain = msg(8, &[0, 0]);
-        plain.extend_from_slice(&msg(11, &[0, 0, 0, 8, 0, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0]));
-        plain.extend_from_slice(&msg(15, &[0x08, 0x04, 0, 2, 0xDE, 0xAD]));
+        plain.extend_from_slice(&crate::key_schedule::test_server::certificate_messages(
+            &[client_hello.as_slice(), server_hello.as_slice(), plain.as_slice()].concat(),
+        ));
         let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
         transcript.extend_from_slice(&plain);
         let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
@@ -863,6 +865,11 @@ mod tests {
 
         fn attest_with(&self, s: &Session, shts: &[u8; 32], accept_certificate: bool) -> Result<SessionAttestation, ZkTlsError> {
             let aad = tls13_record_aad(s.ciphertext.len()).unwrap();
+            let stranger_policy = CertPinPolicy::pinned_webpki_roots(vec![
+                crate::key_schedule::tests::test_pki(&["api.oracle.example"], false).root_der,
+            ])
+            .unwrap();
+            let pinned_policy = crate::key_schedule::test_server::pin_policy();
             SessionAttestation::issue(
                 &self.public_key,
                 NOW,
@@ -875,7 +882,12 @@ mod tests {
                 &aad,
                 &s.ciphertext,
                 &s.tag,
-                |evidence| accept_certificate && evidence.sni_hostname == SNI,
+                if accept_certificate {
+                    &pinned_policy
+                } else {
+                    // A policy pinning another root refuses the real flight.
+                    &stranger_policy
+                },
                 |message, context| ml_dsa_sign_deterministic(&self.signing_key, message, context),
             )
         }

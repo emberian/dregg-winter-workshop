@@ -14,6 +14,7 @@
 //! at that depth becomes the new root and every branch not descending from it is dropped.
 
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dsig_slab::slab_circuit::SlabBatchProof;
 
@@ -104,10 +105,27 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> ForkTracker<A, F> {
         block: &CheckpointBlock<A::Folded>,
         batch: Option<&SlabBatchProof>,
     ) -> Result<(AppliedCheckpoint, ForkOutcome), ForkError> {
+        let validator_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.accept_block_at(parent, block, batch, validator_now_ms)
+    }
+
+    /// Explicit-validator-clock form of [`Self::accept_block`]. The producer-controlled
+    /// `CheckpointBlock::now_ms` is never used for drift validation (`F11-POW-F3`).
+    pub fn accept_block_at(
+        &mut self,
+        parent: &Digest50,
+        block: &CheckpointBlock<A::Folded>,
+        batch: Option<&SlabBatchProof>,
+        validator_now_ms: u64,
+    ) -> Result<(AppliedCheckpoint, ForkOutcome), ForkError> {
         let mut host = self.host(parent).ok_or(ForkError::UnknownParent)?.clone();
         let applied = match batch {
-            Some(batch) => host.apply_checkpoint_block_batched(block, batch),
-            None => host.apply_checkpoint_block(block),
+            Some(batch) => host.apply_checkpoint_block_batched_at(block, batch, validator_now_ms),
+            None => host.apply_checkpoint_block_at(block, validator_now_ms),
         }
         .map_err(ForkError::Rejected)?;
         let tip = host.tip_hash();

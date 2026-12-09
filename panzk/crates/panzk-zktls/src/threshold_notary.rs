@@ -12,15 +12,20 @@
 //! The protocol, for any `1 <= t <= n` and a committee of distinct pinned `ML-DSA-44` keys
 //! ([`NotaryCommittee`]):
 //!
-//! 1. The handshake is run with the committee so that the RFC 8446 handshake secret ends up
-//!    Shamir-shared over `GF(2^8)`, byte by byte, at the points `1..=n` ([`deal_handshake_secret`]
-//!    stands in for that output). Member `i` holds `(share_i, blinding_i)`; every member holds the
-//!    vector of commitments `H(i, share_i, blinding_i)`. The client receives `SHTS` (it keys only
-//!    the server's handshake flight) and the client application keys it needs to send its request.
-//!    It never holds the handshake secret, so it cannot derive the server's application key.
+//! 1. The handshake is run by the committee itself ([`crate::distributed_handshake`]): the seats
+//!    hold additive shares of the client's `X25519MLKEM768` keys, decapsulate and compute the
+//!    RFC 8446 key schedule on shares, and open only `CHTS`, `SHTS` and the client application
+//!    secret. The handshake secret
+//!    ends up Shamir-shared over `GF(2^8)`, byte by byte, at the points `1..=n`
+//!    ([`reshare_handshake_secret`]), with no dealer. Member `i` holds `(share_i, blinding_i)`;
+//!    every member holds the vector of commitments `H(i, share_i, blinding_i)`. The client
+//!    receives `SHTS` (it keys only the server's handshake flight) and the client application keys
+//!    it needs to send its request. Nobody holds the handshake secret, so nobody can derive the
+//!    server's application key.
 //! 2. Every member relays the connection. It opens the server flight under `SHTS`, has the
-//!    certificate chain and `CertificateVerify` checked for the server name
-//!    ([`crate::key_schedule::verify_server_certificate`]), and signs
+//!    certificate chain and `CertificateVerify` checked for the server name under its pinned
+//!    [`crate::key_schedule::CertPinPolicy`] ([`crate::key_schedule::verify_server_certificate`]
+//!    for pinned WebPKI roots), and signs
 //!
 //!    ```text
 //!    "PZKTLS/THSESSION/v1" || t || n || H(committee) || H(share commitments) || len16(sni) || sni
@@ -67,10 +72,10 @@
 //! of the server the adversary controls. A corrupt member can publish its own opening early to
 //! stop honest members from signing; that costs liveness, not the statement.
 //!
-//! Limits. The distributed handshake itself (the shared `ECDHE` and the derivation of the client
-//! keys and `SHTS` from the shared handshake secret) is not implemented here; [`deal_handshake_secret`]
-//! is its trusted-dealer stand-in, and with it the dealer knows the secret. Shamir sharing hides
-//! the secret from `t - 1` shares unconditionally; the commitments hide it computationally. The
+//! Limits. The distributed handshake hides the secret from seats that follow its protocol; a seat
+//! that deviates during the handshake is outside its statement (see
+//! [`crate::distributed_handshake`] for exactly what that leaves open). Shamir sharing hides the
+//! secret from `t - 1` shares unconditionally; the commitments hide it computationally. The
 //! unmediated topology is a deployment requirement on how members reach the server.
 //!
 //! [`sign_exchange`]: ThresholdNotary::sign_exchange
@@ -81,7 +86,7 @@ use dsig_field::rng::XofRng;
 
 use crate::ZkTlsError;
 use crate::key_schedule::{
-    ServerCertificateEvidence, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight,
+    CertPinPolicy, Tls13Direction, Tls13KeyBinding, WireRecord, open_server_handshake_flight,
     server_handshake_traffic_secret,
 };
 use crate::provenance::{Digest50, proxy_key_hash, sni_is_canonical};
@@ -408,9 +413,54 @@ pub struct HandshakeSecretDealing {
     pub commitments: Vec<Digest50>,
 }
 
-/// Share `handshake_secret` `(t, n)` across `committee`. This is the trusted-dealer stand-in for
-/// the distributed handshake, whose output has exactly this form.
-pub fn deal_handshake_secret(
+/// Turn the seats' XOR shares of the handshake secret into a `(t, n)` dealing with no dealer.
+///
+/// Seat `i` splits its own XOR share `xor_shares[i]` with Shamir's scheme (its randomness
+/// `rngs[i]`) and sends the piece at the point `j + 1` to member `j` over a private channel.
+/// Member `j`'s share is the XOR of the pieces it received: Shamir sharing over `GF(2^8)` is
+/// linear over `GF(2)`, so those are shares of the XOR of the seats' secrets on a polynomial of
+/// degree below `t` that no seat knows. Each member then commits to its share under a blinding of
+/// its own. A coalition of fewer than `t` members holds fewer than `t` points of every honest
+/// seat's polynomial and learns nothing about that seat's XOR share.
+///
+/// A seat that sends pieces off a polynomial of degree below `t` produces a dealing that
+/// [`reconstruct_handshake_secret`] decodes around or refuses against `SHTS`; it cannot make a
+/// wrong secret reconstruct.
+pub fn reshare_handshake_secret(
+    xor_shares: &[[u8; 32]],
+    committee: &NotaryCommittee,
+    rngs: &mut [XofRng],
+) -> Result<HandshakeSecretDealing, ZkTlsError> {
+    let n = committee.size();
+    if xor_shares.len() != n || rngs.len() != n {
+        return provenance("resharing needs one XOR share and one source of randomness per committee member");
+    }
+    let mut values = vec![[0u8; 32]; n];
+    for (xor_share, rng) in xor_shares.iter().zip(rngs.iter_mut()) {
+        for (value, piece) in values.iter_mut().zip(shamir_split(xor_share, committee.threshold, n, rng)) {
+            for (v, p) in value.iter_mut().zip(piece) {
+                *v ^= p;
+            }
+        }
+    }
+    let shares: Vec<NotaryShare> = values
+        .into_iter()
+        .zip(rngs.iter_mut())
+        .enumerate()
+        .map(|(member, (share, rng))| {
+            let mut blinding = [0u8; 32];
+            rng.fill(&mut blinding);
+            NotaryShare { member, share, blinding }
+        })
+        .collect();
+    let commitments = shares.iter().map(|s| share_commitment(s.member, &s.share, &s.blinding)).collect();
+    Ok(HandshakeSecretDealing { shares, commitments })
+}
+
+/// Share a known `handshake_secret` `(t, n)` across `committee`: the trusted dealer the
+/// distributed handshake replaced, kept for tests that start from a fixed secret.
+#[cfg(test)]
+pub(crate) fn deal_handshake_secret(
     handshake_secret: &[u8; 32],
     committee: &NotaryCommittee,
     rng: &mut XofRng,
@@ -700,8 +750,9 @@ impl ThresholdNotary {
 
     /// Sign the exchange this member relayed. The member checks: it is the committee's member
     /// `self.member`, the dealt commitments hold its own share's at its place, the server flight
-    /// opens under `shts` and `verify_certificate` accepts its chain and `CertificateVerify` for
-    /// the server name, and `timestamp_unix_s` is within `max_skew_s` of its own clock `now_unix_s`.
+    /// opens under `shts` and its pinned certificate policy `certificates` ([`CertPinPolicy`])
+    /// accepts the chain and `CertificateVerify` for the server name at `now_unix_s`, and
+    /// `timestamp_unix_s` is within `max_skew_s` of its own clock `now_unix_s`.
     /// The records signed are the ones in `observation`, digested by the member itself, and they
     /// must be the session's first records (`request_seq == response_seq == 0`).
     ///
@@ -718,7 +769,7 @@ impl ThresholdNotary {
         timestamp_unix_s: u64,
         now_unix_s: u64,
         max_skew_s: u64,
-        verify_certificate: impl FnOnce(&ServerCertificateEvidence) -> bool,
+        certificates: &CertPinPolicy,
         sign: impl FnOnce(&[u8], &[u8]) -> Option<Vec<u8>>,
     ) -> Result<NotarySignature, ZkTlsError> {
         if self.shares_out {
@@ -734,9 +785,12 @@ impl ThresholdNotary {
         if !sni_is_canonical(&opening.certificate.sni_hostname) {
             return provenance("the server name is not a canonical lowercase hostname");
         }
-        if !verify_certificate(&opening.certificate) {
-            return provenance("the certificate verifier refused the server's chain or its CertificateVerify");
-        }
+        let Ok(member_clock) = i64::try_from(now_unix_s) else {
+            return provenance("this member's clock is out of range");
+        };
+        certificates.verify(&opening.certificate, member_clock).map_err(|e| {
+            ZkTlsError::Provenance(format!("the certificate policy refused the server's chain or its CertificateVerify: {e:?}"))
+        })?;
         let (request_digest, response_digest) = observation.wire.record_digests()?;
         let transcript = SessionExchangeTranscript {
             threshold: committee.threshold(),
@@ -971,6 +1025,13 @@ pub(crate) mod tests {
 
     impl Session {
         pub(crate) fn new(handshake_secret: [u8; 32], request: &[u8], response: &[u8]) -> Self {
+            let (client_hello, server_hello) = Self::fixed_hellos();
+            Self::with_hellos(handshake_secret, client_hello, server_hello, request, response)
+        }
+
+        /// A `ClientHello` and a `ServerHello` with no key shares, for sessions whose handshake
+        /// secret is given.
+        fn fixed_hellos() -> (Vec<u8>, Vec<u8>) {
             let mut name = vec![0u8, 0, SNI.len() as u8];
             name.extend_from_slice(SNI);
             let mut ext = vec![0, 0, 0, (name.len() + 2) as u8, 0, name.len() as u8];
@@ -983,12 +1044,23 @@ pub(crate) mod tests {
             let mut sh = vec![3, 3];
             sh.extend_from_slice(&[0x22; 32]);
             sh.extend_from_slice(&[0, 0x13, 0x03, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
-            let server_hello = msg(2, &sh);
+            (client_hello, msg(2, &sh))
+        }
+
+        /// The session a server runs from `handshake_secret` after these two hellos.
+        pub(crate) fn with_hellos(
+            handshake_secret: [u8; 32],
+            client_hello: Vec<u8>,
+            server_hello: Vec<u8>,
+            request: &[u8],
+            response: &[u8],
+        ) -> Self {
             let hello_hash = sha256(&[client_hello.clone(), server_hello.clone()].concat());
             let shts = server_handshake_traffic_secret(&handshake_secret, &hello_hash);
             let mut plain = msg(8, &[0, 0]);
-            plain.extend_from_slice(&msg(11, &[0, 0, 0, 8, 0, 0, 3, 0xAA, 0xBB, 0xCC, 0, 0]));
-            plain.extend_from_slice(&msg(15, &[0x04, 0x03, 0, 2, 0xDE, 0xAD]));
+            plain.extend_from_slice(&crate::key_schedule::test_server::certificate_messages(
+                &[client_hello.as_slice(), server_hello.as_slice(), plain.as_slice()].concat(),
+            ));
             let mut transcript = [client_hello.clone(), server_hello.clone()].concat();
             transcript.extend_from_slice(&plain);
             let finished_key = hkdf_expand_label(&shts, b"finished", b"", 32);
@@ -1045,11 +1117,23 @@ pub(crate) mod tests {
         pub(crate) commitments: Vec<Digest50>,
     }
 
+    pub(crate) fn committee_keys(n: usize) -> Vec<(Vec<u8>, MlDsaSigningKey)> {
+        (0..n).map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x40 + i as u8; 32])).collect()
+    }
+
     pub(crate) fn committee(t: usize, n: usize, handshake_secret: &[u8; 32]) -> Committee {
-        let keys: Vec<(Vec<u8>, MlDsaSigningKey)> =
-            (0..n).map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[0x40 + i as u8; 32])).collect();
+        let keys = committee_keys(n);
         let committee = NotaryCommittee::new(t, keys.iter().map(|(pk, _)| proxy_key_hash(pk)).collect()).unwrap();
         let dealing = deal_handshake_secret(handshake_secret, &committee, &mut XofRng::from_seed([0x5D; 32]));
+        committee_from_dealing(committee, keys, dealing)
+    }
+
+    /// The members of `committee` holding the shares of `dealing`, however it was produced.
+    pub(crate) fn committee_from_dealing(
+        committee: NotaryCommittee,
+        keys: Vec<(Vec<u8>, MlDsaSigningKey)>,
+        dealing: HandshakeSecretDealing,
+    ) -> Committee {
         let members = keys
             .into_iter()
             .zip(dealing.shares)
@@ -1072,7 +1156,7 @@ pub(crate) mod tests {
                 NOW,
                 NOW + 1,
                 30,
-                |evidence| evidence.sni_hostname == SNI,
+                &crate::key_schedule::test_server::pin_policy(),
                 signer,
             )
         }
@@ -1227,13 +1311,19 @@ pub(crate) mod tests {
         let Member { notary, signing_key } = &mut members[0];
         let key: &MlDsaSigningKey = signing_key;
         let signer = |m: &[u8], ctx: &[u8]| ml_dsa_sign_deterministic(key, m, ctx);
-        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW, 30, |_| false, signer).is_err());
-        assert!(notary.sign_exchange(committee, commitments, &observation, &[0x99; 32], NOW, NOW, 30, |_| true, signer).is_err());
-        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW + 31, 30, |_| true, signer).is_err());
+        let policy = crate::key_schedule::test_server::pin_policy();
+        // A policy pinning another root, and one pinning another leaf key, refuse the real flight.
+        let stranger = crate::key_schedule::tests::test_pki(&["api.oracle.example"], false);
+        let foreign = CertPinPolicy::pinned_webpki_roots(vec![stranger.root_der]).unwrap();
+        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW, 30, &foreign, signer).is_err());
+        let other_key = CertPinPolicy::pinned_spki_sha256(vec![[0x11; 32]]).unwrap();
+        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW, 30, &other_key, signer).is_err());
+        assert!(notary.sign_exchange(committee, commitments, &observation, &[0x99; 32], NOW, NOW, 30, &policy, signer).is_err());
+        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW + 31, 30, &policy, signer).is_err());
         let mut swapped = commitments.clone();
         swapped.swap(0, 1);
-        assert!(notary.sign_exchange(committee, &swapped, &observation, &s.shts, NOW, NOW, 30, |_| true, signer).is_err());
-        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW, 30, |_| true, signer).is_ok());
+        assert!(notary.sign_exchange(committee, &swapped, &observation, &s.shts, NOW, NOW, 30, &policy, signer).is_err());
+        assert!(notary.sign_exchange(committee, commitments, &observation, &s.shts, NOW, NOW, 30, &policy, signer).is_ok());
     }
 
     #[test]

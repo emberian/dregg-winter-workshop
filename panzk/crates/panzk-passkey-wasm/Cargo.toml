@@ -17,6 +17,9 @@ qsag-core = { workspace = true }
 dsig-realcrypto = { workspace = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3", default-features = false }
+# DRGSNAP2 TEE quorum enclave identities: hybrid strict Ed448 (`dregg-id`) + FIPS 204 ML-DSA-87.
+dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

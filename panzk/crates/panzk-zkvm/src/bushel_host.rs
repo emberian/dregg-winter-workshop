@@ -12,8 +12,10 @@
 //!   [`BushelHost::upgrade_bushel_vk`] and [`BushelHost::migrate_bushel`]. The bushel's id is
 //!   the instance id of its class object and never depends on `vk`, so an upgrade leaves the id,
 //!   and the id of every asset the bushel issues, where it was.
-//! * **Tab escrows.** Instances of the tab escrow bushel, stepped by [`tab_step`], which is the
-//!   Rust transcription of `PanZk.Bushel.Examples.tabStep`.
+//! * **Tab escrows.** Instances of the tab escrow bushel, stepped by [`tab_step`], which
+//!   evaluates the circuit Lean emits for the whole step, refusal reason included
+//!   (`PanZk.Bushel.TabStepEmit`, [`TAB_STEP_WPROG_BYTES`]) and decodes its cells; the host
+//!   holds no transcription of `PanZk.Bushel.Examples.tabStep`.
 //! * **The journal.** Every submitted call appends one entry: an [`AcceptedReceipt`] (nullifier,
 //!   next commitment, deltas, ordering domain) or a [`RefusalReceipt`] with a typed reason. A
 //!   refused call changes no state and advances no sequence number. Entries are hash-chained;
@@ -71,9 +73,10 @@
 //! refining the floor, for the new code leaving no live instance without a way on, and for a
 //! new layout reading every commitment the old one reads. Only the tab escrow has a
 //! circuit: when [`BushelHost::set_tab_circuit`] has loaded the `WPRG` bytes Lean emits for
-//! `PanZk.Bushel.Examples.tabProg`, every tab call is also run through that circuit and the
-//! host refuses to proceed if the circuit and [`tab_step`] disagree. The circuit reports accept
-//! or refuse and the cells; the typed reason of a refusal is the host's.
+//! `PanZk.Bushel.Examples.tabProg` (the proving circuit), every tab call is also run through
+//! that circuit and the host refuses to proceed if it and [`tab_step`] disagree. Both are
+//! Lean-emitted: `tabProg` reports accept or refuse and the cells, and the total-step circuit
+//! [`tab_step`] evaluates also reports the reason (`tab_step_circuit_refines`).
 
 use crate::bundle::{
     BinZkProfile, WordBundle, WordBundleSpec, WordBundleStatement, WordBundleZkProof,
@@ -101,7 +104,7 @@ pub mod identity;
 mod op_bond;
 mod pay_vault;
 mod snapshot;
-pub use agent::{agent_open_message, tool_call_tree_message};
+pub use agent::{agent_open_message, agent_twist_message, tool_call_tree_message};
 pub use op_bond::{
     BOND_SLASH_BPS, BOND_UNBOND_ERAS, BondLedger, BondOp, BondOutcome, BondRefusal, OperatorBond, ScanSlashClaim,
     ScanSlashed, ServedModel, SignedBondOp,
@@ -806,54 +809,62 @@ pub enum TabRefusal {
     ExpiryRegress,
 }
 
-/// `PanZk.Bushel.Examples.tabStep`, branch for branch.
-pub fn tab_step(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal> {
-    use StepOutcome::{Accepted, Refused};
-    match *op {
-        TabOp::Settle { tick } => {
-            if !(ctx.caller == s.payee && ctx.acts_for(TAB_SETTLE_BIT) == s.payer) {
-                return Refused(TabRefusal::UnauthorizedCaller);
-            }
-            if s.closed != 0 {
-                return Refused(TabRefusal::AlreadyClosed);
-            }
-            if s.settled >= tick {
-                return Refused(TabRefusal::StaleTick);
-            }
-            // The units drawn, `settled .. tick - 1`, are within the budget and all in the slice.
-            if !(tick <= s.budget && ctx.grant.offset <= s.settled && tick <= ctx.slice_end()) {
-                return Refused(TabRefusal::BudgetExceeded);
-            }
-            let delta = 0u64.wrapping_sub(tick.wrapping_sub(s.settled));
-            Accepted((TabState { settled: tick, ..*s }, vec![AssetDelta { asset: s.asset, delta }]))
-        }
-        TabOp::Roll { new_expiry } => {
-            if ctx.acts_for(TAB_ROLL_BIT) != s.payer {
-                return Refused(TabRefusal::UnauthorizedCaller);
-            }
-            if s.closed != 0 {
-                return Refused(TabRefusal::AlreadyClosed);
-            }
-            if s.expiry > new_expiry {
-                return Refused(TabRefusal::ExpiryRegress);
-            }
-            Accepted((TabState { expiry: new_expiry, ..*s }, Vec::new()))
-        }
-        TabOp::Expire => {
-            if ctx.acts_for(TAB_EXPIRE_BIT) != s.payer {
-                return Refused(TabRefusal::UnauthorizedCaller);
-            }
-            if s.closed != 0 {
-                return Refused(TabRefusal::AlreadyClosed);
-            }
-            let era = ctx.verified_era;
-            if !(s.expiry <= era && s.grace <= era.wrapping_sub(s.expiry)) {
-                return Refused(TabRefusal::GraceNotElapsed);
-            }
-            let delta = 0u64.wrapping_sub(s.budget.wrapping_sub(s.settled));
-            Accepted((TabState { closed: 1, ..*s }, vec![AssetDelta { asset: s.asset, delta }]))
+impl TabRefusal {
+    /// The reason with code `w` in the `why` cell (`PanZk.Bushel.Examples.tabWhyDecode`).
+    pub fn from_code(w: u64) -> Option<Self> {
+        match w {
+            1 => Some(Self::UnauthorizedCaller),
+            2 => Some(Self::BudgetExceeded),
+            3 => Some(Self::GraceNotElapsed),
+            4 => Some(Self::AlreadyClosed),
+            5 => Some(Self::StaleTick),
+            6 => Some(Self::ExpiryRegress),
+            _ => None,
         }
     }
+}
+
+/// The outcome the twelve output cells of the Lean total tab step from state `s` report
+/// (`PanZk.Bushel.Examples.tabDecode`): `why = 0` is an accepted call with the state in cells
+/// `0 .. 7` and, when `nDeltas = 1`, the delta in cells `8, 9` (both `0` when `nDeltas = 0`);
+/// any other `why` is the refusal with that code, the cells holding `s` and an empty delta port.
+/// Canonical: `None` for cells no total step from `s` produces, so no cell is ignored.
+pub fn tab_decode(s: &TabState, cells: &[u64; TAB_STEP_NCELLS]) -> Option<StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal>> {
+    let state = TabState {
+        asset: cells[0],
+        budget: cells[1],
+        grace: cells[2],
+        expiry: cells[3],
+        settled: cells[4],
+        closed: cells[5],
+        payer: cells[6],
+        payee: cells[7],
+    };
+    let (port, why, n_deltas) = ((cells[8], cells[9]), cells[10], cells[11]);
+    match (why, n_deltas) {
+        (0, 0) if port == (0, 0) => Some(StepOutcome::Accepted((state, Vec::new()))),
+        (0, 1) => Some(StepOutcome::Accepted((state, vec![AssetDelta { asset: port.0, delta: port.1 }]))),
+        (0, _) => None,
+        (why, 0) if state == *s && port == (0, 0) => TabRefusal::from_code(why).map(StepOutcome::Refused),
+        _ => None,
+    }
+}
+
+/// `PanZk.Bushel.Examples.tabStep`, computed by the circuit Lean emits for the total step
+/// ([`TabStepCircuit::pinned`], `panzk-zkvm-emit bushel-tab-step`) and decoded by
+/// [`tab_decode`]. `tab_step_circuit_refines` proves that every satisfying trace of that
+/// circuit carrying the encoded call returns `1` and has output cells whose `tabDecode` is
+/// `tabStep`; `tabTotalStep_accepted` that the step is total. Nothing of `tabStep` is written
+/// in Rust: the argument words are [`TabOp::args`] (`tabArgs`) and the cells [`TabState::cells`]
+/// (`tabCells`).
+pub fn tab_step(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal> {
+    let circuit = TabStepCircuit::pinned();
+    let mut cells = [0u64; TAB_STEP_NCELLS];
+    cells[..8].copy_from_slice(&s.cells());
+    let out = circuit
+        .run(&op.args(ctx), &cells)
+        .expect("the pinned Lean total tab step accepts every call (tabTotalStep_accepted)");
+    tab_decode(s, &out).expect("the output cells of the Lean total tab step decode (tab_step_decode)")
 }
 
 /// Self-bound tab step (`TabEscrowBushel.stepOn`): refuses any context whose `target` does not
@@ -1561,6 +1572,100 @@ pub const TAB_ESCROW_WPROG_SHA256: &str =
     "f462638668cfd194fec939b386f4d3ea22e88144414ddc59c4b1e12cd5f07262";
 
 static DEFAULT_TAB_CIRCUIT: OnceLock<TabCircuit> = OnceLock::new();
+
+/// The cells of the total tab step (`tabStepSg`): the escrow, the delta port, `why` and
+/// `nDeltas`.
+pub const TAB_STEP_NCELLS: usize = 12;
+
+/// The variable slots of the total tab step (`tabStepSrc.L.nvars`): the seven argument words of
+/// `tabArgs` and the fifteen temporaries of its `.small` bucket. The cells start at this port, so
+/// a loader pins it rather than inferring it from the port count.
+pub const TAB_STEP_NVARS: usize = 22;
+
+/// Exact Lean-emitted `WPRG` v1 bytes for `PanZk.Bushel.Examples.tabStepProg`, the whole tab
+/// escrow step with its refusal reason (`1,031,380 B`), emitted by
+/// `panzk-zkvm-emit bushel-tab-step`.
+pub const TAB_STEP_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_step.wprog");
+
+/// Pinned SHA-256 hex digest of [`TAB_STEP_WPROG_BYTES`].
+pub const TAB_STEP_WPROG_SHA256: &str =
+    "36edd308bf5525979638f3591c3d7fa15fecb33377df2d81d88018494921ce8e";
+
+static TAB_STEP_CIRCUIT: OnceLock<TabStepCircuit> = OnceLock::new();
+
+/// The `WPRG` circuit Lean emits for the total tab step (`tabStepSrc`), with the port layout of
+/// `PanZk.Compile.encodeP`: variable slots, the twelve cells, clock, ok, ret, rv, brk, cnt.
+/// This is the step semantics of the tab escrow on this host ([`tab_step`]).
+#[derive(Clone, Debug)]
+pub struct TabStepCircuit {
+    bundle: WordBundle,
+    nvars: usize,
+}
+
+impl TabStepCircuit {
+    /// The SHA-256-pinned Lean-emitted `tab_step.wprog`, loaded once.
+    ///
+    /// # Panics
+    /// If the bytes compiled into this crate are not the pinned ones or do not load, which no
+    /// input can cause; `pinned_tab_step_circuit_loads` checks it.
+    pub fn pinned() -> &'static Self {
+        TAB_STEP_CIRCUIT.get_or_init(|| {
+            let got_sha = hex_lower(&sha256(TAB_STEP_WPROG_BYTES));
+            assert_eq!(got_sha, TAB_STEP_WPROG_SHA256, "tab_step.wprog SHA-256");
+            Self::from_wprg_bytes(TAB_STEP_WPROG_BYTES).expect("the pinned Lean tab_step.wprog loads")
+        })
+    }
+
+    /// Load Lean-emitted `WPRG` v1 bytes of a total tab step (36-byte header).
+    pub fn from_wprg_bytes(bytes: &[u8]) -> Result<Self, HostError> {
+        if bytes.len() < 36 || &bytes[0..4] != b"WPRG" {
+            return Err(HostError::Circuit("not a Lean WPRG v1 program".into()));
+        }
+        let u32_at = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let (inputs, out_off, outputs) = (u32_at(12), u32_at(16), u32_at(20));
+        if inputs != outputs || inputs != TAB_STEP_NVARS + TAB_STEP_NCELLS + 6 {
+            return Err(HostError::Circuit(format!(
+                "not the total tab step layout ({TAB_STEP_NVARS} slots, {TAB_STEP_NCELLS} cells): {inputs} inputs, {outputs} outputs"
+            )));
+        }
+        let spec = WordBundleSpec {
+            name: "tab_step".into(),
+            pub_input_words: (0..inputs).collect(),
+            sec_input_words: Vec::new(),
+            pub_output_words: (out_off..out_off + outputs).collect(),
+            muls: Vec::new(),
+        };
+        let bundle = WordBundle::from_wprg_bytes(spec, bytes).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
+        Ok(Self { bundle, nvars: TAB_STEP_NVARS })
+    }
+
+    /// Number of variable slots (`nargs + ntmp`) in the compiled circuit layout.
+    pub fn nvars(&self) -> usize {
+        self.nvars
+    }
+
+    /// Run the circuit on a call at `clock = TAB_FUEL` and return its twelve output cells. The
+    /// total step accepts every call, so a returned word other than `1`, or a clock or ok flag
+    /// other than the bucket's, is an error.
+    pub fn run(&self, args: &[u64; TAB_NARGS], cells: &[u64; TAB_STEP_NCELLS]) -> Result<[u64; TAB_STEP_NCELLS], HostError> {
+        let nports = self.nvars + TAB_STEP_NCELLS + 2;
+        let mut input = vec![0u64; nports + 4];
+        input[..TAB_NARGS].copy_from_slice(args);
+        input[self.nvars..self.nvars + TAB_STEP_NCELLS].copy_from_slice(cells);
+        input[self.nvars + TAB_STEP_NCELLS] = TAB_FUEL;
+        input[self.nvars + TAB_STEP_NCELLS + 1] = 1;
+        let (_, out) = self.bundle.evaluate(&input, &[]).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
+        if out[self.nvars + TAB_STEP_NCELLS] != 0 || out[self.nvars + TAB_STEP_NCELLS + 1] != 1 {
+            return Err(HostError::CircuitDisagrees { what: "clock or ok flag" });
+        }
+        if out[nports + 1] != 1 {
+            return Err(HostError::CircuitDisagrees { what: "the total tab step refused a call" });
+        }
+        let mut cells_out = [0u64; TAB_STEP_NCELLS];
+        cells_out.copy_from_slice(&out[self.nvars..self.nvars + TAB_STEP_NCELLS]);
+        Ok(cells_out)
+    }
+}
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2989,6 +3094,11 @@ pub struct PeerTurn<P = core::convert::Infallible> {
     /// A fill of the session's pinned residual membrane.
     pub membrane: Option<(MembraneFillStatement, MembraneFillProof)>,
 }
+
+// A peer turn's step proof hides the hidden argument words of the call and the membrane fill
+// the hidden budget: both are hiding proofs.
+const _: () = dsig_slab::zk::assert_hiding::<WordBundleZkProof>();
+const _: () = dsig_slab::zk::assert_hiding::<MembraneFillProof>();
 
 /// The one entry an off-spine session folds into (`BushelSpec.settlement`): the commitment the
 /// session started from, the commitment and state it ended in, and the net deltas of its steps.
@@ -6091,6 +6201,196 @@ mod tests {
         assert_eq!(urv, 0);
         assert_eq!(ucells, tab_image_cells(&ts_after, &[]));
         assert_eq!(h.submit(&unauth_call).unwrap().refusal(), Some(Refusal::Tab(TabRefusal::UnauthorizedCaller)));
+    }
+
+    #[test]
+    fn pinned_tab_step_circuit_loads() {
+        assert_eq!(hex_lower(&sha256(TAB_STEP_WPROG_BYTES)), TAB_STEP_WPROG_SHA256);
+        assert_eq!(TAB_STEP_WPROG_BYTES.len(), 1_031_380);
+        let circuit = TabStepCircuit::pinned();
+        // `panzk-zkvm-emit bushel-tab-step`: nvars = 22, ncells = 12, 40 ports, 15,796 rows.
+        assert_eq!(circuit.nvars(), 22);
+        assert_eq!(circuit.bundle.system.word_count, 15_836);
+        assert_eq!(circuit.bundle.system.num_rows(), 15_796);
+        // The proving circuit's bytes are not a total step (ten cells): refused at load.
+        assert!(TabStepCircuit::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES).is_err());
+        assert!(TabStepCircuit::from_wprg_bytes(&TAB_STEP_WPROG_BYTES[..35]).is_err());
+    }
+
+    /// The reason codes of `PanZk.Bushel.Examples.tabWhy` and the shape `tabDecode` reads.
+    #[test]
+    fn tab_decode_reads_the_lean_codes_and_refuses_cells_no_total_step_produces() {
+        let mut cells = [0u64; TAB_STEP_NCELLS];
+        let s = open_tab_state();
+        cells[..8].copy_from_slice(&s.cells());
+        assert_eq!(tab_decode(&s, &cells), Some(StepOutcome::Accepted((s, Vec::new()))));
+        cells[8] = TAB_BUSHEL;
+        assert_eq!(tab_decode(&s, &cells), None, "no delta port without a delta");
+        cells[9] = 0u64.wrapping_sub(5);
+        cells[11] = 1;
+        assert_eq!(
+            tab_decode(&s, &cells),
+            Some(StepOutcome::Accepted((s, vec![AssetDelta { asset: TAB_BUSHEL, delta: 0u64.wrapping_sub(5) }])))
+        );
+        cells[11] = 2;
+        assert_eq!(tab_decode(&s, &cells), None, "a total step emits at most one delta");
+        let codes = [
+            (1, TabRefusal::UnauthorizedCaller),
+            (2, TabRefusal::BudgetExceeded),
+            (3, TabRefusal::GraceNotElapsed),
+            (4, TabRefusal::AlreadyClosed),
+            (5, TabRefusal::StaleTick),
+            (6, TabRefusal::ExpiryRegress),
+        ];
+        let (mut refused, moved) = ([0u64; TAB_STEP_NCELLS], TabState { settled: 1, ..s });
+        refused[..8].copy_from_slice(&s.cells());
+        for (code, r) in codes {
+            refused[10] = code;
+            assert_eq!(tab_decode(&s, &refused), Some(StepOutcome::Refused(r)));
+            assert_eq!(tab_decode(&moved, &refused), None, "a refusal leaves the state as it was");
+        }
+        for bad in [7, 0x100, u64::MAX] {
+            refused[10] = bad;
+            assert_eq!(tab_decode(&s, &refused), None, "no reason has code {bad}");
+        }
+    }
+
+    /// The retired hand transcription of `tabStep`, kept only as a regression oracle for the
+    /// Lean-emitted step: the host does not call it.
+    fn retired_tab_step_oracle(ctx: &AuthCtx, s: &TabState, op: &TabOp) -> StepOutcome<(TabState, Vec<AssetDelta>), TabRefusal> {
+        use StepOutcome::{Accepted, Refused};
+        let open = |bit| ctx.acts_for(bit) == s.payer;
+        match *op {
+            TabOp::Settle { .. } if !(ctx.caller == s.payee && open(TAB_SETTLE_BIT)) => Refused(TabRefusal::UnauthorizedCaller),
+            TabOp::Roll { .. } if !open(TAB_ROLL_BIT) => Refused(TabRefusal::UnauthorizedCaller),
+            TabOp::Expire if !open(TAB_EXPIRE_BIT) => Refused(TabRefusal::UnauthorizedCaller),
+            _ if s.closed != 0 => Refused(TabRefusal::AlreadyClosed),
+            TabOp::Settle { tick } if s.settled >= tick => Refused(TabRefusal::StaleTick),
+            TabOp::Settle { tick } if !(tick <= s.budget && ctx.grant.offset <= s.settled && tick <= ctx.slice_end()) => {
+                Refused(TabRefusal::BudgetExceeded)
+            }
+            TabOp::Settle { tick } => Accepted((
+                TabState { settled: tick, ..*s },
+                vec![AssetDelta { asset: s.asset, delta: 0u64.wrapping_sub(tick.wrapping_sub(s.settled)) }],
+            )),
+            TabOp::Roll { new_expiry } if s.expiry > new_expiry => Refused(TabRefusal::ExpiryRegress),
+            TabOp::Roll { new_expiry } => Accepted((TabState { expiry: new_expiry, ..*s }, Vec::new())),
+            TabOp::Expire if !(s.expiry <= ctx.verified_era && s.grace <= ctx.verified_era.wrapping_sub(s.expiry)) => {
+                Refused(TabRefusal::GraceNotElapsed)
+            }
+            TabOp::Expire => Accepted((
+                TabState { closed: 1, ..*s },
+                vec![AssetDelta { asset: s.asset, delta: 0u64.wrapping_sub(s.budget.wrapping_sub(s.settled)) }],
+            )),
+        }
+    }
+
+    /// Law #1 parity: the Lean-emitted total step agrees with the retired transcription on a
+    /// grid that reaches every arm of `tabStep` (every refusal reason, every accepting arm, the
+    /// unsigned-compare and wrap-around corners), and with the proving circuit `tabProg` on the
+    /// accept word and cells.
+    #[test]
+    fn lean_emitted_tab_step_matches_the_retired_transcription_and_the_proving_circuit() {
+        let proving = TabCircuit::default_pinned().unwrap();
+        let ctx = |caller: PrincipalId, root: PrincipalId, ops_mask: u64, offset: u64, cap: u64, era: u64| AuthCtx {
+            caller,
+            grant: AuthGrant { root, holder: caller, scope: GrantScope::Object(TAB_BUSHEL, 1), ops_mask, offset, cap, expiry_era: u64::MAX, caveats: Vec::new() },
+            target: (TAB_BUSHEL, 1),
+            verified_era: era,
+            amplifier: None,
+            discharges: Vec::new(),
+            call_digest: None,
+        };
+        let ctxs = [
+            ctx(PAYEE, PAYER, 1 << TAB_SETTLE_BIT, 0, 500, 0),
+            ctx(PAYEE, PAYER, 1 << TAB_SETTLE_BIT, 100, 50, 0),
+            ctx(PAYEE, PAYER, u64::MAX, 0, u64::MAX, 115),
+            ctx(PAYEE, PAYEE, u64::MAX, 0, 1000, 200),
+            ctx(PAYER, PAYER, u64::MAX, 0, u64::MAX, 109),
+            ctx(PAYER, PAYER, u64::MAX, 0, u64::MAX, 110),
+            ctx(PAYER, PAYER, u64::MAX, 0, u64::MAX, 99),
+            ctx(PAYER, PAYER, u64::MAX, 0, u64::MAX, u64::MAX),
+            ctx(STRANGER, STRANGER, u64::MAX, 0, u64::MAX, 500),
+            ctx(STRANGER, PAYER, 1 << TAB_ROLL_BIT, 0, 0, 500),
+            ctx(STRANGER, PAYER, 1 << TAB_EXPIRE_BIT, 0, 0, 500),
+        ];
+        let base = open_tab_state();
+        let states = [
+            base,
+            TabState { settled: 100, ..base },
+            TabState { settled: 1000, ..base },
+            TabState { closed: 1, ..base },
+            TabState { closed: u64::MAX, settled: 7, ..base },
+            TabState { expiry: u64::MAX - 3, grace: 2, ..base },
+            TabState { budget: u64::MAX, settled: u64::MAX - 1, ..base },
+        ];
+        let ops = [
+            TabOp::Settle { tick: 0 },
+            TabOp::Settle { tick: 1 },
+            TabOp::Settle { tick: 100 },
+            TabOp::Settle { tick: 150 },
+            TabOp::Settle { tick: 500 },
+            TabOp::Settle { tick: 501 },
+            TabOp::Settle { tick: 1000 },
+            TabOp::Settle { tick: 1001 },
+            TabOp::Settle { tick: u64::MAX },
+            TabOp::Roll { new_expiry: 0 },
+            TabOp::Roll { new_expiry: 100 },
+            TabOp::Roll { new_expiry: 101 },
+            TabOp::Roll { new_expiry: u64::MAX },
+            TabOp::Expire,
+        ];
+        let mut seen = BTreeSet::new();
+        for c in &ctxs {
+            for s in &states {
+                for op in &ops {
+                    let lean = tab_step(c, s, op);
+                    assert_eq!(lean, retired_tab_step_oracle(c, s, op), "ctx {c:?} state {s:?} op {op:?}");
+                    let (rv, cells) = proving.run(&op.args(c), &tab_image_cells(s, &[])).unwrap();
+                    match &lean {
+                        StepOutcome::Accepted((s2, ds)) => {
+                            assert_eq!((rv, cells), (1, tab_image_cells(s2, ds)));
+                            seen.insert(format!("accept-{}", op.bit()));
+                        }
+                        StepOutcome::Refused(r) => {
+                            assert_eq!((rv, cells), (0, tab_image_cells(s, &[])));
+                            seen.insert(format!("{r:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        // Every arm of `tabStep` was reached.
+        for arm in [
+            "accept-0", "accept-1", "accept-2", "UnauthorizedCaller", "BudgetExceeded", "GraceNotElapsed", "AlreadyClosed",
+            "StaleTick", "ExpiryRegress",
+        ] {
+            assert!(seen.contains(arm), "arm {arm} not reached");
+        }
+    }
+
+    /// Soundness of the decoding: no single-bit change of any of the twelve output cells decodes
+    /// to the honest outcome (`tabDecode` is canonical), so a host cannot be fed another outcome
+    /// than the one the circuit computed without the decode visibly changing or failing.
+    #[test]
+    fn tampered_total_step_cells_never_decode_to_the_honest_outcome() {
+        let c = payee_ctx(500);
+        let circuit = TabStepCircuit::pinned();
+        let s = open_tab_state();
+        for op in [TabOp::Settle { tick: 250 }, TabOp::Settle { tick: 600 }, TabOp::Expire, TabOp::Roll { new_expiry: 50 }] {
+            let mut cells = [0u64; TAB_STEP_NCELLS];
+            cells[..8].copy_from_slice(&s.cells());
+            let out = circuit.run(&op.args(&c), &cells).unwrap();
+            let honest = tab_decode(&s, &out).unwrap();
+            assert_eq!(honest, tab_step(&c, &s, &op));
+            for cell in 0..TAB_STEP_NCELLS {
+                for bit in 0..64 {
+                    let mut bad = out;
+                    bad[cell] ^= 1 << bit;
+                    assert_ne!(tab_decode(&s, &bad), Some(honest.clone()), "op {op:?} cell {cell} bit {bit}");
+                }
+            }
+        }
     }
 
     #[test]

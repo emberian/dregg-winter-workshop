@@ -27,6 +27,9 @@ panzk-zktls = { path = "../panzk-zktls" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred", features = ["cap-fold"], optional = true }
 
 [dev-dependencies]
+# The fixed test server identity (`key_schedule::test_server`), so the session tests run the
+# notary's real certificate policy.
+panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
 dregg-id = { path = "../../../identity/crates/dregg-id" }
 qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 

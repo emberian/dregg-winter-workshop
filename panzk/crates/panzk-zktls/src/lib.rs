@@ -44,9 +44,13 @@ use dsig_slab::word_ops::{
 use dsig_slab::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
 
 pub mod aead;
+pub mod distributed_handshake;
+pub mod fe25519;
 pub mod http;
 pub mod json;
 pub mod key_schedule;
+pub mod mpc_circuit;
+pub mod mpc_ot;
 pub mod provenance;
 mod schedule_circuit;
 pub mod session;
@@ -69,18 +73,19 @@ pub use provenance::{
 };
 pub use json::{JsonKind, JsonPathSegment, JsonValue, extract_json_path};
 pub use key_schedule::{
-    ServerCertificateEvidence, ServerHandshakeOpening, ServerTrust, Tls13Direction, Tls13KeyBinding, WireRecord,
-    open_server_handshake_flight, verify_server_certificate,
+    CertPinPolicy, ServerCertificateEvidence, ServerHandshakeOpening, ServerTrust, Tls13Direction, Tls13KeyBinding,
+    WireRecord, open_server_handshake_flight, spki_sha256, verify_server_certificate,
 };
 pub use session::{
     SESSION_ATTESTATION_DOMAIN, SessionAttestation, SessionExchangeClaim, SessionHttpExchangeReceipt, SessionPolicy,
     SessionRequestOpening, SessionResponseClaim, SessionResponseOpening, SessionResponseReceipt, ThresholdSessionPolicy,
     prove_session_exchange, prove_session_response, verify_session_exchange, verify_session_response,
 };
+pub use distributed_handshake::{DealerlessHandshake, HandshakeCost, HandshakeTrafficSecrets};
 pub use threshold_notary::{
-    ExchangeWire, NotaryCommittee, NotaryObservation, NotarySignature, NotaryShare, Reconstruction, ShareRelease,
+    ExchangeWire, HandshakeSecretDealing, NotaryCommittee, NotaryObservation, NotarySignature, NotaryShare, Reconstruction, ShareRelease,
     SessionExchangeTranscript, THRESHOLD_SESSION_DOMAIN, THRESHOLD_SHARE_DOMAIN, ThresholdNotary,
-    ThresholdSessionAttestation, deal_handshake_secret, reconstruct_handshake_secret, share_commitment,
+    ThresholdSessionAttestation, reconstruct_handshake_secret, reshare_handshake_secret, share_commitment,
 };
 
 /// Fixed-point 6-decimal USD price scale (`1_000_000 = $1.000000`) aligned with `dreggference` vaults.

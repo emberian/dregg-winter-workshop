@@ -9,6 +9,11 @@
 //! an accepted receipt that consumes the old boundary root and produces the new one.
 //! [`BushelHost::accept_tool_call_tree`] takes a whole [`ToolCallTree`] the same way, all hops
 //! or none, as one receipt from the first boundary to the last.
+//! [`BushelHost::step_agent_twist`] moves one `RwTwistPage` of a ready agent's umem along a
+//! verified hiding `UmemTwistZk` chain under a page key the host admitted
+//! ([`BushelHost::register_twist_page_vk`]), on its owner's tag; it is journaled the same way.
+//! It is the only way an agent's RAM changes between turns: the boundary root a later form
+//! pins is the `final_root` of a proved Twist turn, never an unproved write.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,8 +24,8 @@ use super::{
     LogEntry, PrincipalId, Submitted, Target, cap_turn_message, digest50, net_deltas, words_bytes,
 };
 use crate::agent_continuation::{
-    AgentPendingForm, ContinuationError, ResumeOutcome, ToolCallSpec, ToolCallTree, ToolFill, ToolKernels, UmemBoundary,
-    resume_message, tool_call_tree_root, verify_resume,
+    AgentPendingForm, ContinuationError, ResumeOutcome, ToolCallSpec, ToolCallTree, ToolFill, ToolKernels, TwistPageTurn,
+    TwistPageVk, UmemBoundary, resume_message, tool_call_tree_root, verify_resume,
 };
 
 #[derive(Clone, Debug)]
@@ -35,13 +40,21 @@ struct AgentSlot {
 #[derive(Clone, Debug, Default)]
 pub(super) struct AgentTable {
     kernels: ToolKernels,
-    slots: BTreeMap<Target, AgentSlot>
+    slots: BTreeMap<Target, AgentSlot>,
+    /// Page keys a [`TwistPageTurn`] may name, by digest.
+    twist_vks: BTreeMap<Digest50, TwistPageVk>,
 }
 
 impl AgentTable {
     pub(super) fn snapshot_is_empty(&self) -> bool {
-        self.slots.is_empty() && self.kernels.is_empty()
+        self.slots.is_empty() && self.kernels.is_empty() && self.twist_vks.is_empty()
     }
+}
+
+/// The message an owner tags to move a page of its agent: the agent, the boundary root the
+/// move starts from, and the turn ([`TwistPageTurn::digest`]: page, key and both page roots).
+pub fn agent_twist_message(owner: PrincipalId, target: Target, pre_root: &Digest50, turn: &TwistPageTurn) -> Digest50 {
+    digest50(b"bushel.agent.twist.v1", &[&words_bytes(&[owner, target.0, target.1]), pre_root, &turn.digest()])
 }
 
 /// The message an owner tags to open its agent instance at `genesis`.
@@ -89,6 +102,55 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// The kernels tool calls on this host may name.
     pub fn tool_kernels(&self) -> &ToolKernels {
         &self.agents.kernels
+    }
+
+    /// Let [`TwistPageTurn`]s name this page key. Returns its digest.
+    pub fn register_twist_page_vk(&mut self, vk: TwistPageVk) -> Digest50 {
+        let digest = vk.digest();
+        self.agents.twist_vks.insert(digest, vk);
+        digest
+    }
+
+    /// Move one `RwTwistPage` of the ready agent instance `(bushel_id, instance_id)` along the
+    /// proved Twist chain `turn`, on its owner's tag over [`agent_twist_message`]. The chain must
+    /// verify under a registered page key ([`TwistPageVk::verify`]) and start at the root the page
+    /// holds ([`UmemBoundary::step_twist`]). A suspended agent is refused: its pending form pins
+    /// the boundary, and a resume computes the next boundary from it. The journal entry consumes
+    /// the old boundary root and produces the new one; nothing moves value.
+    pub fn step_agent_twist(
+        &mut self,
+        bushel_id: BushelId,
+        instance_id: InstanceId,
+        turn: &TwistPageTurn,
+        tag: &[u8],
+    ) -> Result<Submitted, HostError> {
+        let target = (bushel_id, instance_id);
+        let Some(slot) = self.agents.slots.get(&target) else {
+            return no("agent instance is not open");
+        };
+        if self.frozen(bushel_id) {
+            return no("bushel frozen");
+        }
+        if slot.pending.is_some() {
+            return no("agent is suspended: its pending form pins the boundary");
+        }
+        let Some(vk) = self.agents.twist_vks.get(&turn.vk) else {
+            return no("twist turn names an unregistered page key");
+        };
+        let (owner, pre) = (slot.owner, slot.boundary.root());
+        if !self.verify_tag(owner, &agent_twist_message(owner, target, &pre, turn), tag) {
+            return no("twist turn tag");
+        }
+        let post_boundary = slot.boundary.step_twist(vk, turn).map_err(|e| HostError::PeerDisagrees {
+            what: match e {
+                ContinuationError::Store(_) => "twist turn does not start at the root the page holds",
+                ContinuationError::SpecMismatch(_) => "twist turn names another page key",
+                _ => "twist turn proof",
+            },
+        })?;
+        let post = post_boundary.root();
+        self.agents.slots.get_mut(&target).expect("checked above").boundary = post_boundary;
+        Ok(self.agent_receipt(target, pre, post, &[]))
     }
 
     /// Open the agent instance `(bushel_id, instance_id)` of a registered bushel for `owner` at

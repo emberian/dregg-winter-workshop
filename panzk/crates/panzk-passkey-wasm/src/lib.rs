@@ -1199,7 +1199,7 @@ pub unsafe extern "C" fn belt_restore_state(ptr: *const u8, len: usize) -> i32 {
 }
 
 /// Pin trusted distinct-vendor TEE quorum enclaves on the active session once at init.
-/// Fields: `trusted_enclaves (N * 33 B)`. Answers `0` (empty) or `1` with UTF-8 reason.
+/// Fields: `trusted_enclaves (N * 2,650 B)`. Answers `0` (empty) or `1` with UTF-8 reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -1267,7 +1267,7 @@ pub unsafe extern "C" fn snap2_mint_commit_challenge(ptr: *const u8, len: usize)
 }
 
 /// Advance a local armed in-flight latch that has been superseded by another device (`floor_quorum >= epoch`).
-/// Fields: `channel_pda (32)`, `floor_quotes (M * 201 B)`.
+/// Fields: `channel_pda (32)`, `floor_quotes (M * 4,878 B)`.
 /// Answers `0` with authenticated `DRGBLT2` idle bytes (`117 B`) or `1`.
 ///
 /// # Safety
@@ -1330,8 +1330,8 @@ fn decode_quorum_attestations(raw: &[u8]) -> Result<Vec<chan::QuorumFloorAttesta
 
 /// Verify a `DRGSNAP2/FLOOR/v1` 2-of-3 distinct-vendor TEE quorum floor response bound to
 /// `(chan_nym, challenge_nonce)`.
-/// Fields: `chan_nym (32)`, `challenge_nonce (32)`, `trusted_enclaves (N * 33 B)`,
-/// `attestations (M * 201 B)`. Answers `0` with `max_epoch (8, LE)` or `1` with UTF-8 reason.
+/// Fields: `chan_nym (32)`, `challenge_nonce (32)`, `trusted_enclaves (N * 2,650 B)`,
+/// `attestations (M * 4,878 B)`. Answers `0` with `max_epoch (8, LE)` or `1` with UTF-8 reason.
 ///
 /// # Safety
 /// `ptr..ptr + len` must be readable linear memory.
@@ -1364,7 +1364,7 @@ pub fn verify_snap2_quorum_floor(req: &[u8]) -> Result<Result<u64, String>, Stri
 /// Phase 1 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session (using pinned enclaves and
 /// vault-minted single-use floor challenge nonce).
 /// Fields: `channel_pda (32)`, `epoch (8 LE)`, `seq (8 LE)`, `cum_fee (8 LE)`, `mmr_root (32)`,
-/// `steering_hash (32)`, `kv_hash (32)`, `prev_tag (32)`, `floor_quotes (M * 201 B)`,
+/// `steering_hash (32)`, `kv_hash (32)`, `prev_tag (32)`, `floor_quotes (M * 4,878 B)`,
 /// `floor_chain_settled_seq (8 LE)`, `fresh_retry_salt (32)`.
 /// Answers `0` with packed fields `chan_nym (32)`, `epoch (8 LE)`, `msg_digest (32)`,
 /// `retry_salt (32)`, `aead_nonce (12)`, `sealed_belt_latched (193)`, `floor_quorum (8 LE)`,
@@ -1441,7 +1441,7 @@ pub fn begin_snap2_attempt_req(
 
 /// Phase 2 of `BeltLatch`-sealed `DRGSNAP2` on the active WASM session (using pinned enclaves and
 /// vault-minted single-use commit challenge nonce).
-/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `commit_quotes (M * 201 B)`.
+/// Fields: `channel_pda (32)`, `epoch (8 LE)`, `msg_digest (32)`, `commit_quotes (M * 4,878 B)`.
 /// Answers `0` with authenticated `DRGBLT2` idle bytes (`117 B`) or `1` with UTF-8 rejection reason.
 ///
 /// # Safety
