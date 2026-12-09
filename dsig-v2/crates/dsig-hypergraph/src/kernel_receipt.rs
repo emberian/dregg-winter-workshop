@@ -27,7 +27,7 @@ use dsig_field::{Fp, Transcript};
 use dsig_whir::Commitment;
 
 use crate::chained_training::{
-    CarriedCommitment, CarriedReveal, CarriedWeights, ChainError, ChainProof, ChainStep, Example, Reveal, SegmentProof, chain_step,
+    CarriedReveal, CarriedWeights, ChainError, DischargedEpisodeCount, SegmentCarry, ChainProof, ChainStep, Example, Reveal, SegmentProof, chain_step,
     prove_carried_reveal, prove_chain, prove_chain_segment, verify_carried_reveal, verify_chain, verify_chain_segment,
 };
 use crate::coeffects::{Coeffect, CoeffectError, check_region_coeffects};
@@ -457,13 +457,14 @@ pub fn prove_carried_learning(
 
 /// Accept iff `receipt` is for `kernel` and `context`, starts from the weights `start` commits
 /// (whose pending claims it discharges) and is a chain of SGD steps on its examples with its
-/// losses. Returns the carried end weights.
+/// losses. Returns the carried end weights, still pending: see
+/// [`crate::chained_training::verify_chain_segment`] for what acceptance discharges.
 pub fn verify_carried_learning(
     kernel: &ChainKernel,
-    start: &CarriedCommitment,
+    start: &SegmentCarry,
     receipt: &CarriedLearningReceipt,
     context: &[u8],
-) -> Result<CarriedCommitment, ReceiptError> {
+) -> Result<SegmentCarry, ReceiptError> {
     let digest = kernel.digest();
     if receipt.kernel != digest {
         return Err(ReceiptError::Kernel);
@@ -479,7 +480,8 @@ pub fn prove_weights_reveal(kernel: &ChainKernel, carried: CarriedWeights, conte
 }
 
 /// Accept iff `carried` commits `reveal.weights` and its pending claims hold, for `context`.
-pub fn verify_weights_reveal(kernel: &ChainKernel, carried: &CarriedCommitment, reveal: &CarriedReveal, context: &[u8]) -> Result<(), ReceiptError> {
+/// Returns the discharged episodes, the last one included.
+pub fn verify_weights_reveal(kernel: &ChainKernel, carried: &SegmentCarry, reveal: &CarriedReveal, context: &[u8]) -> Result<DischargedEpisodeCount, ReceiptError> {
     let mut t = receipt_transcript(b"dsig.kernel.chain.reveal.v1", &kernel.digest(), context);
     Ok(verify_carried_reveal(&kernel.step, carried, reveal, &mut t)?)
 }

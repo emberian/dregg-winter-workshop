@@ -1606,6 +1606,56 @@ impl ZkSlabVerifier {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Hiding proofs
+// ------------------------------------------------------------------------------------------------
+
+#[doc(hidden)]
+pub mod hiding_seal {
+    /// Implemented only through [`crate::impl_hiding_proof!`].
+    pub trait Sealed {}
+}
+
+/// A proof produced by a zero-knowledge prover: [`ZkSlabProver`] (blind half plus char-2
+/// sumcheck masks, hiding PCS openings) or a protocol built on it. A transparent
+/// [`crate::SlabProver`] opening (`SlabOpening`) is not one, nor is any type that may hold one.
+///
+/// Every envelope that carries a proof over private witness data (pool spends, veiled pages,
+/// passkeys, zkTLS records, spine answers, agent continuations, membrane fills, object proofs
+/// of a Sheetpan block) states [`assert_hiding`] of its proof type, so changing it to a
+/// transparent proof does not compile. A type becomes `HidingProof` only through
+/// [`crate::impl_hiding_proof!`], which is the reviewed, greppable claim that the type is
+/// produced by a hiding prover and holds nothing transparent.
+pub trait HidingProof: hiding_seal::Sealed {}
+
+/// Claim that each listed proof type is produced by a hiding prover ([`HidingProof`]).
+#[macro_export]
+macro_rules! impl_hiding_proof {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl $crate::zk::hiding_seal::Sealed for $t {}
+            impl $crate::zk::HidingProof for $t {}
+        )+
+    };
+}
+
+/// Compile-time assertion that `P` is a [`HidingProof`]: `const _: () = assert_hiding::<P>();`.
+pub const fn assert_hiding<P: HidingProof + ?Sized>() {}
+
+crate::impl_hiding_proof!(
+    ZkOpening,
+    ZkCosetBaseFoldOpening,
+    ZkSlabOpening,
+    crate::slab_circuit::SlabCircuitProof,
+    crate::slab_circuit::SlabBatchProof,
+    crate::word_ops::WordAndZkProof,
+    crate::intmul::IntMulZkProof,
+    crate::wiring::WiringZkProof,
+    crate::twist::UmemTwistSlabProof,
+    crate::twist::UmemTurnProof,
+    crate::twist::UmemChainProof,
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
