@@ -68,9 +68,12 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
 
     for r in &prog.regions {
         println!(
-            "  region {:<16} lane {:>4} words: {} subcall ports, {} arena ports, {} hash ports",
+            "  region {:<16} lane {:>4} words ({} used), {} rows (padded {}): {} subcall ports, {} arena ports, {} hash ports",
             r.name,
             1usize << r.system.transparent_word_vars(),
+            r.system.word_count,
+            r.system.num_rows(),
+            1usize << r.system.transparent_row_vars(),
             r.subcalls.len(),
             r.arena_reads.len(),
             r.hash_ops.len()
