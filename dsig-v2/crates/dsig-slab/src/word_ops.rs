@@ -886,13 +886,32 @@ impl WordSystem {
         }
     }
 
-    /// Replicate this already-loaded single-instance [`WordSystem`] across `2^lane_vars` slots at
-    /// power-of-two stride `1 << self.transparent_word_vars()` for [`WordAndZkCo`] while preserving
-    /// the exact [`SimdWordAndCo`] bit layout.
+    /// Replicate this already-loaded single-instance flat [`WordSystem`] across `2^lane_vars` slots
+    /// at power-of-two stride `1 << self.transparent_word_vars()` for [`WordAndZkCo`] while
+    /// preserving the exact [`SimdWordAndCo`] bit layout (slot `r`'s word `w` is word
+    /// `(r << word_vars) + w`).
+    ///
+    /// The copies are one [`UniformWordBlock`] (template: this system's rows; ref `w`:
+    /// `Affine { off: w, stride }`), not `2^lane_vars` copies of every row. [`unrolled`](Self::unrolled)
+    /// is the same rows written out. [`WordAndZkCo`]'s inner weights then hold one entry per slot
+    /// and referenced word rather than one per slot and term, and its verifier evaluates the
+    /// template once.
     pub fn tile_lanes(&self, lane_vars: usize) -> Self {
+        assert!(self.blocks.is_empty(), "tile_lanes requires a flat WordSystem");
         let stride = 1usize << self.transparent_word_vars();
-        let num_slots = 1usize << lane_vars;
-        self.repeat_with_stride(num_slots, stride)
+        let count = 1usize << lane_vars;
+        let refs = (0..self.word_count).map(|w| WordBlockRef::Affine { off: w, stride }).collect();
+        let block = UniformWordBlock {
+            count,
+            idx_base: 0,
+            refs,
+            terms: self.terms.clone(),
+            row_offs: self.row_offs.clone(),
+            consts: self.consts.clone(),
+        };
+        let mut out = Self::with_capacity(count * stride, 0, 0);
+        out.push_block(block);
+        out
     }
 
     /// The same rows with every [`UniformWordBlock`] expanded into flat rows, in Lean

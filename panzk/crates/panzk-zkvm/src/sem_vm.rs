@@ -76,8 +76,8 @@ use crate::simd_jit::CompiledWordWitness;
 
 const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v4";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v4";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v4";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v4";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v5";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v5";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM4";
