@@ -79,11 +79,24 @@ structure MortalRingCommit where
 def MortalRingCommit.lookup (r : MortalRingCommit) (exp : UInt64) : Option MortalBucketCommit :=
   r.buckets.find? fun b => b.expiryEra == exp
 
+/-- Insert a bucket before the first bucket of a later expiry era. On a list ordered by
+ascending `expiryEra` the result is ordered too (`insertByEra_ascending`). -/
+def MortalRingCommit.insertByEra : List MortalBucketCommit → MortalBucketCommit →
+    List MortalBucketCommit
+  | [], nb => [nb]
+  | b :: bs, nb =>
+    if nb.expiryEra.toNat < b.expiryEra.toNat then nb :: b :: bs
+    else b :: MortalRingCommit.insertByEra bs nb
+
+/-- Replace the bucket of `nb`'s expiry era, or insert `nb` in expiry order. The ring is kept in
+ascending `expiryEra` order (`spineStep_mortalRing_ascending`), the order in which
+`panzk_zkvm::layerless_spine::MortalNullifierRing::commit` lists it and `MortalRingCommit::digest`
+hashes it (`panzk/docs/DRIFT_LEDGER.md`, S-2). -/
 def MortalRingCommit.upsert (r : MortalRingCommit) (nb : MortalBucketCommit) : MortalRingCommit :=
   if r.buckets.any (fun b => b.expiryEra == nb.expiryEra) then
     { buckets := r.buckets.map fun b => if b.expiryEra == nb.expiryEra then nb else b }
   else
-    { buckets := r.buckets ++ [nb] }
+    { buckets := MortalRingCommit.insertByEra r.buckets nb }
 
 /-- Evict every mortal bucket strictly older than `newEra` (`expiryEra < newEra`) to `0` bytes. -/
 def MortalRingCommit.evictExpired (r : MortalRingCommit) (newEra : UInt64) : MortalRingCommit :=
@@ -657,16 +670,28 @@ def mortalBucketPre (P : SpineParams) (r : MortalRingCommit) (exp : UInt64) : Di
   | some b => (b.nftRoot, b.nftNextFree)
   | none => (P.mortalGenesisRoot, 1)
 
-/-- Verify one mortal expiry bucket's `SortedGapNft` batch insertion. -/
+/-- Verify one mortal expiry bucket's `SortedGapNft` batch insertion. A batch for a bucket the
+block's turns do not touch is refused: a block carries a batch for exactly the buckets it touches
+(`mortalBatchOk_touches`), so it has one encoding and one post-ring. Accepting an empty batch
+would upsert a genesis bucket that `panzk_zkvm::layerless_spine` never creates
+(`panzk/docs/DRIFT_LEDGER.md`, S-2). -/
 def mortalBatchOk (P : SpineParams) (s : NecessityState) (blk : SpineBlock)
     (mb : MortalBucketBatch) : Bool :=
   let nfs := mortalBucketNfs blk mb.expiryEra
   let (preRoot, preNext) := mortalBucketPre P s.mortalRing mb.expiryEra
   mortalWindowOk s.eraRing.era P.mortalWindowEras P.mortalBucketStride (some mb.expiryEra) &&
     decide (preNext.toNat + nfs.length < 2 ^ 64) &&
-    if nfs = [] then mb.postNftRoot == preRoot
+    if nfs = [] then false
     else verifyBatchInsert P.HLeaf P.HNode P.MAX P.depth preRoot mb.postNftRoot
       preNext.toNat (preNext.toNat + nfs.length) nfs mb.nftRuns
+
+/-- **A mortal batch is for a bucket the block touches (`mortalBatchOk_touches`).** -/
+theorem mortalBatchOk_touches {P : SpineParams} {s : NecessityState} {blk : SpineBlock}
+    {mb : MortalBucketBatch} (h : mortalBatchOk P s blk mb = true) :
+    mortalBucketNfs blk mb.expiryEra ≠ [] := by
+  intro hn
+  unfold mortalBatchOk at h
+  simp [hn] at h
 
 /-- Verify all mortal nullifier batches in `blk`: every touched mortal `expiryEra` has a verified
 batch proof in `blk.mortalBatches` with distinct expiry eras. -/
@@ -684,9 +709,91 @@ def mortalBatchesOk (P : SpineParams) (s : NecessityState) (blk : SpineBlock) : 
 def applyMortalBatches (P : SpineParams) (r : MortalRingCommit) (blk : SpineBlock) :
     MortalRingCommit :=
   blk.mortalBatches.foldl (fun acc mb =>
-    let nfs := mortalBucketNfs blk mb.expiryEra
-    let (_, preNext) := mortalBucketPre P acc mb.expiryEra
-    acc.upsert ⟨mb.expiryEra, mb.postNftRoot, UInt64.ofNat (preNext.toNat + nfs.length)⟩) r
+    acc.upsert ⟨mb.expiryEra, mb.postNftRoot,
+      UInt64.ofNat ((mortalBucketPre P acc mb.expiryEra).2.toNat +
+        (mortalBucketNfs blk mb.expiryEra).length)⟩) r
+
+/-- The ring lists its buckets in strictly ascending `expiryEra`. -/
+def MortalRingCommit.ErasAscending (r : MortalRingCommit) : Prop :=
+  r.buckets.Pairwise fun a b => a.expiryEra.toNat < b.expiryEra.toNat
+
+theorem MortalRingCommit.mem_insertByEra (nb : MortalBucketCommit) :
+    ∀ (bs : List MortalBucketCommit) (x : MortalBucketCommit),
+      x ∈ MortalRingCommit.insertByEra bs nb → x = nb ∨ x ∈ bs
+  | [], x, hx => by
+    simp only [MortalRingCommit.insertByEra, List.mem_singleton] at hx
+    exact .inl hx
+  | b :: bs, x, hx => by
+    unfold MortalRingCommit.insertByEra at hx
+    split at hx
+    · simpa using hx
+    · rcases List.mem_cons.mp hx with rfl | hx
+      · exact .inr List.mem_cons_self
+      · rcases MortalRingCommit.mem_insertByEra nb bs x hx with h | h
+        · exact .inl h
+        · exact .inr (List.mem_cons_of_mem b h)
+
+theorem MortalRingCommit.insertByEra_ascending (nb : MortalBucketCommit) :
+    ∀ (bs : List MortalBucketCommit),
+      bs.Pairwise (fun a b => a.expiryEra.toNat < b.expiryEra.toNat) →
+      (∀ b ∈ bs, b.expiryEra ≠ nb.expiryEra) →
+      (MortalRingCommit.insertByEra bs nb).Pairwise
+        (fun a b => a.expiryEra.toNat < b.expiryEra.toNat)
+  | [], _, _ => List.pairwise_singleton _ _
+  | b :: bs, hp, hne => by
+    rw [List.pairwise_cons] at hp
+    unfold MortalRingCommit.insertByEra
+    split
+    · rename_i hlt
+      refine List.Pairwise.cons (fun x hx => ?_) (List.Pairwise.cons hp.1 hp.2)
+      rcases List.mem_cons.mp hx with rfl | hx
+      · exact hlt
+      · exact Nat.lt_trans hlt (hp.1 x hx)
+    · rename_i hge
+      have hb : b.expiryEra.toNat < nb.expiryEra.toNat := by
+        have hneq : b.expiryEra.toNat ≠ nb.expiryEra.toNat := fun e =>
+          hne b List.mem_cons_self (UInt64.toNat_inj.mp e)
+        omega
+      refine List.Pairwise.cons (fun x hx => ?_)
+        (MortalRingCommit.insertByEra_ascending nb bs hp.2
+          (fun y hy => hne y (List.mem_cons_of_mem b hy)))
+      rcases MortalRingCommit.mem_insertByEra nb bs x hx with rfl | hx
+      · exact hb
+      · exact hp.1 x hx
+
+theorem MortalRingCommit.upsert_ascending (r : MortalRingCommit) (nb : MortalBucketCommit)
+    (h : r.ErasAscending) : (r.upsert nb).ErasAscending := by
+  unfold MortalRingCommit.upsert
+  split
+  · show (r.buckets.map _).Pairwise _
+    rw [List.pairwise_map]
+    refine h.imp fun {a b} hab => ?_
+    have hera : ∀ x : MortalBucketCommit,
+        (if x.expiryEra == nb.expiryEra then nb else x).expiryEra = x.expiryEra := by
+      intro x
+      split
+      · rename_i hx
+        exact (beq_iff_eq.mp hx).symm
+      · rfl
+    rw [hera a, hera b]
+    exact hab
+  · rename_i hnone
+    exact MortalRingCommit.insertByEra_ascending nb r.buckets h fun b hb e =>
+      hnone (List.any_eq_true.mpr ⟨b, hb, beq_iff_eq.mpr e⟩)
+
+theorem MortalRingCommit.evictExpired_ascending (r : MortalRingCommit) (era : UInt64)
+    (h : r.ErasAscending) : (r.evictExpired era).ErasAscending :=
+  h.sublist List.filter_sublist
+
+theorem applyMortalBatches_ascending (P : SpineParams) (blk : SpineBlock) :
+    ∀ r : MortalRingCommit, r.ErasAscending → (applyMortalBatches P r blk).ErasAscending := by
+  unfold applyMortalBatches
+  generalize blk.mortalBatches = l
+  induction l with
+  | nil => exact fun _ h => h
+  | cons mb l ih =>
+    intro r h
+    exact ih _ (MortalRingCommit.upsert_ascending r _ h)
 
 /-- New fee excess, as an integer. -/
 def newExcess (P : SpineParams) (s : NecessityState) (blk : SpineBlock) : Int :=
@@ -759,6 +866,16 @@ theorem spineStep_cumWork {P : SpineParams} {s s' : NecessityState} {blk : Spine
   obtain ⟨hok, rfl⟩ := spineStep_some h
   obtain ⟨_, _, _, _, _, hw, _, _⟩ := stepOk_parts hok
   simp [post, Nat.mod_eq_of_lt hw]
+
+/-- **The mortal ring stays in ascending expiry order (`spineStep_mortalRing_ascending`).** Every
+accepted step lists the ring's buckets by strictly ascending `expiryEra`, as the Rust host's
+`MortalRingCommit` (built from a `BTreeMap`) does; with `mortalBatchOk_touches` the ring after a
+block is the same list on both sides. -/
+theorem spineStep_mortalRing_ascending {P : SpineParams} {s s' : NecessityState}
+    {blk : SpineBlock} (h : spineStep P s blk = some s') (hs : s.mortalRing.ErasAscending) :
+    s'.mortalRing.ErasAscending := by
+  obtain ⟨_, rfl⟩ := spineStep_some h
+  exact MortalRingCommit.evictExpired_ascending _ _ (applyMortalBatches_ascending P blk _ hs)
 
 /-- **The fee excess telescopes exactly (`spineStep_excess`).** -/
 theorem spineStep_excess {P : SpineParams} {s s' : NecessityState} {blk : SpineBlock}
