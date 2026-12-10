@@ -760,8 +760,10 @@ written up to it. The anchor replays that log on its own copy of the leaf store,
 the result has the root the checkpoint commits to (`PeerExitModel.syncCheckpoint`), and after a
 challenge window in which a later checkpoint replaces an earlier one
 (`contestedPeerExit_stale_superseded`) pays each cell to its owner on the owner's opening alone
-(`PeerExitModel.exitCell`). The owner's grant is judged at the era the hold began, as for every
-contested exit. -/
+(`PeerExitModel.exitCell`). The call must act for the cell's owner on the cohort's object
+(`AuthCtx.actsForSelf`, operation `peerExitBit`): the owner on its own authority, or a delegate
+under a grant of the owner's that permits the exit, as for every other operation. Its context is
+authenticated at the era the hold began, as for every contested exit. -/
 
 /-- The public part of a cohort's shared object: the salted leaf digest of every cell. -/
 abbrev LeafStore := Nat → Digest50
@@ -818,9 +820,13 @@ def windowPassed (a : PeerAnchor) (window now : Nat) : Bool :=
 
 end PeerAnchor
 
+/-- The operation bit a grant must permit for its holder to exit a cell for the grant's root
+(`panzk_zkvm::bushel_host::PEER_EXIT_BIT`). -/
+def peerExitBit : Nat := 0
+
 /-- What is fixed when a cohort's object is put under an anchor: the commitment of a leaf store,
 the salted leaf and the value of an opening, the owner of each cell, the asset, the amount
-escrowed and the length of the challenge window. -/
+escrowed, the length of the challenge window, and the object itself. -/
 structure PeerExitModel (Opening : Type) where
   root : LeafStore → Digest50
   leafOf : Opening → Digest50
@@ -829,6 +835,7 @@ structure PeerExitModel (Opening : Type) where
   asset : AssetId
   escrow : Nat
   window : Nat
+  target : Target
 
 namespace PeerExitModel
 
@@ -844,13 +851,16 @@ def syncCheckpoint (M : PeerExitModel Opening) (now : Nat) (a : PeerAnchor) (cp 
     some (a.shown (syncLeaves a.leaves log) cp.seq now)
   else none
 
-/-- Pay one cell out. Accepted when the challenge window has passed, the grant is live at the
-frozen era and is the cell owner's, the cell has not been paid, the opening has the cell's leaf
-and the payout stays within the escrow. The delta is the amount leaving the object. -/
+/-- Pay one cell out. Accepted when the challenge window has passed, the call's context was
+authenticated at the frozen era (so its grant was live then), it acts for the cell's owner on the
+object (`actsForSelf`, `peerExitBit`), the cell has not been paid, the opening has the cell's leaf
+and the payout stays within the escrow. The delta is the amount leaving the object.
+`panzk_zkvm::bushel_host::BushelHost::contested_peer_cell_exit` checks the same conditions. -/
 def exitCell (M : PeerExitModel Opening) (clk : ContestedExitClock) (now : Nat) (a : PeerAnchor)
-    (g : AuthGrant) (cell : Nat) (o : Opening) : Option (PeerAnchor × AssetDelta) :=
-  if a.windowPassed M.window now = true ∧ grantLiveAt clk.freezeEra g = true ∧
-      M.owner cell = g.holder ∧ cell ∉ a.exited ∧ M.leafOf o = a.leaves cell ∧
+    (c : AuthCtx) (cell : Nat) (o : Opening) : Option (PeerAnchor × AssetDelta) :=
+  if a.windowPassed M.window now = true ∧ c.verifiedEra = clk.freezeEra ∧
+      M.owner cell = c.actsForSelf M.target peerExitBit ∧ cell ∉ a.exited ∧
+      M.leafOf o = a.leaves cell ∧
       a.paid + (M.valueOf o).toNat ≤ M.escrow then
     some (a.paidOut cell (M.valueOf o).toNat, AssetDelta.mk M.asset (-(M.valueOf o)))
   else none
@@ -869,10 +879,11 @@ theorem syncCheckpoint_some {M : PeerExitModel Opening} {now : Nat} {a a₁ : Pe
   · cases h
 
 theorem exitCell_some {M : PeerExitModel Opening} {clk : ContestedExitClock} {now : Nat}
-    {a : PeerAnchor} {g : AuthGrant} {cell : Nat} {o : Opening} {r : PeerAnchor × AssetDelta}
-    (h : M.exitCell clk now a g cell o = some r) :
-    (a.windowPassed M.window now = true ∧ grantLiveAt clk.freezeEra g = true ∧
-        M.owner cell = g.holder ∧ cell ∉ a.exited ∧ M.leafOf o = a.leaves cell ∧
+    {a : PeerAnchor} {c : AuthCtx} {cell : Nat} {o : Opening} {r : PeerAnchor × AssetDelta}
+    (h : M.exitCell clk now a c cell o = some r) :
+    (a.windowPassed M.window now = true ∧ c.verifiedEra = clk.freezeEra ∧
+        M.owner cell = c.actsForSelf M.target peerExitBit ∧ cell ∉ a.exited ∧
+        M.leafOf o = a.leaves cell ∧
         a.paid + (M.valueOf o).toNat ≤ M.escrow) ∧
       r = (a.paidOut cell (M.valueOf o).toNat, AssetDelta.mk M.asset (-(M.valueOf o))) := by
   unfold exitCell at h
@@ -881,6 +892,29 @@ theorem exitCell_some {M : PeerExitModel Opening} {clk : ContestedExitClock} {no
     cases h
     exact ⟨hc, rfl⟩
   · cases h
+
+/-- **The owner exits on its own authority.** A call the owner makes with its own grant acts for
+the owner on every object, so `exitCell`'s authority condition holds for it. -/
+theorem owner_self_acts (M : PeerExitModel Opening) (cell : Nat) (t : Target) (era : BitVec 64) :
+    (AuthCtx.self (M.owner cell) t era).actsForSelf M.target peerExitBit = M.owner cell := by
+  unfold AuthCtx.actsForSelf AuthCtx.actsForOn
+  split
+  · split <;> rfl
+  · rfl
+
+/-- **Only the owner or a holder of the owner's authority exits a cell.** A paid exit's caller is
+the owner, or the root of its grant is. -/
+theorem exitCell_acts_for_owner {M : PeerExitModel Opening} {clk : ContestedExitClock}
+    {now : Nat} {a : PeerAnchor} {c : AuthCtx} {cell : Nat} {o : Opening}
+    {r : PeerAnchor × AssetDelta} (h : M.exitCell clk now a c cell o = some r) :
+    c.caller = M.owner cell ∨ c.grant.root = M.owner cell := by
+  have hOwner := (exitCell_some h).1.2.2.1
+  unfold AuthCtx.actsForSelf AuthCtx.actsForOn at hOwner
+  split at hOwner
+  · split at hOwner
+    · exact .inr hOwner.symm
+    · exact .inl hOwner.symm
+  · exact .inl hOwner.symm
 
 end PeerExitModel
 
@@ -895,8 +929,8 @@ theorem silentPeer_blocks_unanimous (w : CohortWitness) (s : PrincipalId) (hs : 
 /-- Before a checkpoint is shown the anchor pays no cell, whatever the grant and the opening:
 a cohort that runs undisturbed is not exited behind its back at the state it was opened in. -/
 theorem contestedPeerExit_needs_shown_checkpoint {Opening : Type} (M : PeerExitModel Opening)
-    (clk : ContestedExitClock) (now : Nat) (a : PeerAnchor) (g : AuthGrant) (cell : Nat)
-    (o : Opening) (hNone : a.syncedAt = none) : M.exitCell clk now a g cell o = none := by
+    (clk : ContestedExitClock) (now : Nat) (a : PeerAnchor) (c : AuthCtx) (cell : Nat)
+    (o : Opening) (hNone : a.syncedAt = none) : M.exitCell clk now a c cell o = none := by
   have hw : a.windowPassed M.window now = false := by
     simp [PeerAnchor.windowPassed, hNone]
   unfold PeerExitModel.exitCell
@@ -907,29 +941,30 @@ theorem contestedPeerExit_needs_shown_checkpoint {Opening : Type} (M : PeerExitM
 
 /-- **Unilateral progress.** Let `cp` be the last checkpoint every member signed and `log` its
 public leaf log from the anchor's copy. Let one member `silent` sign nothing afterwards, so that
-no later step of the cohort is unanimous. Any owner of a cell whose grant was live when the hold
-began, and who can open its own leaf, still gets the checkpoint accepted and, at every anchor
+no later step of the cohort is unanimous. Any call that acts for the owner of a cell, authenticated
+at the era the hold began, that can open the cell's leaf still gets the checkpoint accepted and, at every anchor
 time past the challenge window, its cell paid: no step asks for a signature made after the
 checkpoint, and the grant is not judged at the era the exit lands, where it may have expired. -/
 theorem contestedPeerExit_unilateral_progress {Opening : Type} (M : PeerExitModel Opening)
     (clk : ContestedExitClock) (now : Nat) (a : PeerAnchor) (cp : CohortCheckpoint)
-    (log : List SaltedLeafDelta) (g : AuthGrant) (cell : Nat) (o : Opening)
+    (log : List SaltedLeafDelta) (c : AuthCtx) (cell : Nat) (o : Opening)
     (hSigned : cp.witness.unanimous = true)
     (hNewer : a.seq < cp.seq ∨ (a.seq = cp.seq ∧ a.syncedAt = none))
     (hFresh : a.exited = [])
     (hLog : M.root (syncLeaves a.leaves log) = cp.root)
-    (hOwner : M.owner cell = g.holder) (hLive : clk.holdEra.toNat ≤ g.expiryEra.toNat)
+    (hOwner : M.owner cell = c.actsForSelf M.target peerExitBit)
+    (hEra : c.verifiedEra = clk.freezeEra)
     (hOpen : M.leafOf o = syncLeaves a.leaves log cell)
     (hEscrow : a.paid + (M.valueOf o).toNat ≤ M.escrow)
     (silent : PrincipalId) (hIn : silent ∈ cp.witness.cohort)
     (after : CohortWitness) (hCohort : after.cohort = cp.witness.cohort)
     (hSilent : silent ∉ after.cosigners) :
     after.unanimous = false ∧
-      (g.expiryEra.toNat < clk.finalizationEra.toNat →
-        grantLiveAt clk.finalizationEra g = false) ∧
+      (c.grant.expiryEra.toNat < clk.finalizationEra.toNat →
+        grantLiveAt clk.finalizationEra c.grant = false) ∧
       M.syncCheckpoint now a cp log = some (a.shown (syncLeaves a.leaves log) cp.seq now) ∧
       ∀ later, now + M.window ≤ later →
-        M.exitCell clk later (a.shown (syncLeaves a.leaves log) cp.seq now) g cell o =
+        M.exitCell clk later (a.shown (syncLeaves a.leaves log) cp.seq now) c cell o =
           some ((a.shown (syncLeaves a.leaves log) cp.seq now).paidOut cell (M.valueOf o).toNat,
             AssetDelta.mk M.asset (-(M.valueOf o))) := by
   refine ⟨?_, ?_, ?_, ?_⟩
@@ -945,12 +980,9 @@ theorem contestedPeerExit_unilateral_progress {Opening : Type} (M : PeerExitMode
       first
         | exact decide_eq_true hLater
         | simp [PeerAnchor.windowPassed, PeerAnchor.shown, hLater]
-    have hl : grantLiveAt clk.freezeEra g = true := by
-      unfold grantLiveAt ContestedExitClock.freezeEra
-      exact decide_eq_true hLive
     have hNot : cell ∉ a.exited := by simp [hFresh]
     unfold PeerExitModel.exitCell
-    exact ite_eq_left ⟨hw, hl, hOwner, hNot, hOpen, hEscrow⟩
+    exact ite_eq_left ⟨hw, hEra, hOwner, hNot, hOpen, hEscrow⟩
 
 /-- **A later checkpoint replaces an earlier one.** While no cell has been paid, whoever holds a
 checkpoint every member signed with a higher sequence number gets it accepted over the one the
@@ -972,7 +1004,7 @@ theorem contestedPeerExit_stale_superseded {Opening : Type} (M : PeerExitModel O
 /-- **The payout is the committed value.** Two openings the anchor would pay the same cell on
 are the same opening, or they exhibit a collision of the salted leaf hash. -/
 theorem contestedPeerExit_binding {Opening : Type} (M : PeerExitModel Opening)
-    (clk₁ clk₂ : ContestedExitClock) (n₁ n₂ : Nat) (a : PeerAnchor) (g₁ g₂ : AuthGrant)
+    (clk₁ clk₂ : ContestedExitClock) (n₁ n₂ : Nat) (a : PeerAnchor) (g₁ g₂ : AuthCtx)
     (cell : Nat) (o₁ o₂ : Opening) (r₁ r₂ : PeerAnchor × AssetDelta)
     (h₁ : M.exitCell clk₁ n₁ a g₁ cell o₁ = some r₁)
     (h₂ : M.exitCell clk₂ n₂ a g₂ cell o₂ = some r₂) :
@@ -983,9 +1015,9 @@ theorem contestedPeerExit_binding {Opening : Type} (M : PeerExitModel Opening)
   · exact .inl he
   · exact .inr ⟨⟨o₁, o₂, he, e₁.trans e₂.symm⟩⟩
 
-/-- **A cell is paid once.** After a cell is paid, no grant and no opening gets it paid again. -/
+/-- **A cell is paid once.** After a cell is paid, no call and no opening gets it paid again. -/
 theorem contestedPeerExit_once {Opening : Type} (M : PeerExitModel Opening)
-    (clk clk' : ContestedExitClock) (now now' : Nat) (a : PeerAnchor) (g g' : AuthGrant)
+    (clk clk' : ContestedExitClock) (now now' : Nat) (a : PeerAnchor) (g g' : AuthCtx)
     (cell : Nat) (o o' : Opening) (r : PeerAnchor × AssetDelta)
     (h : M.exitCell clk now a g cell o = some r) :
     M.exitCell clk' now' r.1 g' cell o' = none := by
@@ -1001,7 +1033,7 @@ theorem contestedPeerExit_once {Opening : Type} (M : PeerExitModel Opening)
 another cell that the anchor would have accepted before is accepted after, with the same delta,
 as long as the escrow still covers it. -/
 theorem contestedPeerExit_independent {Opening : Type} (M : PeerExitModel Opening)
-    (clk clk' : ContestedExitClock) (now now' : Nat) (a : PeerAnchor) (g g' : AuthGrant)
+    (clk clk' : ContestedExitClock) (now now' : Nat) (a : PeerAnchor) (g g' : AuthCtx)
     (cell cell' : Nat) (o o' : Opening) (r r' : PeerAnchor × AssetDelta)
     (h : M.exitCell clk now a g cell o = some r)
     (h' : M.exitCell clk' now' a g' cell' o' = some r') (hne : cell' ≠ cell)
