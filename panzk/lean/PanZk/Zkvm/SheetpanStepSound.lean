@@ -366,8 +366,9 @@ theorem pow_query_product_count {A B : Type} (Sw : List A) (Sq : List B) (powOk 
 abbrev BinPcsCoin := (BinExt320 × BinExt320) × (List BinExt320 × (List BinExt320 × List Nat))
 abbrev SheetpanCoin := Nat × BinPcsCoin
 
-/-- Complete finite verifier coin space of `BinPcs` for `sheetpanSpec`. -/
-def sheetpanBinPcsCoins : List BinPcsCoin :=
+/-- Complete finite verifier coin space of `BinPcs` for `sheetpanSpec`. A probability space for the
+statements below, never evaluated (`noncomputable`: built from `BinExt320.elems`). -/
+noncomputable def sheetpanBinPcsCoins : List BinPcsCoin :=
   let S := BinExt320.elems
   coinPairs (coinPairs S S)
     (coinPairs (Dsig.Piop.Twist.tuples S sheetpanSpec.wordVars)
@@ -375,7 +376,7 @@ def sheetpanBinPcsCoins : List BinPcsCoin :=
         (words sheetpanSpec.numFibers sheetpanSpec.queries)))
 
 /-- Complete joint `(PoW word × BinPcs coins)` space for `N · 2^20` uniform PoW words. -/
-def sheetpanStepCoins (N : Nat) : List SheetpanCoin :=
+noncomputable def sheetpanStepCoins (N : Nat) : List SheetpanCoin :=
   coinPairs (List.range (N * 2 ^ sheetpanPowBits)) sheetpanBinPcsCoins
 
 /-- Concrete `BinPcs` prover/opening bundle for one `dsig-sheetpan` step. -/
