@@ -4,7 +4,7 @@
 //! (exec + arena + hash buses) at growing sizes and reports, per run:
 //! * committed bits per layout segment (the arena and hash pointer segments marked), so the cost
 //!   of linking the tables is visible;
-//! * transparent proof bytes per component (`arena_link`, `hash_link`, `exec_chan`, ...);
+//! * transparent proof bytes per component (`arena_link`, `hash_link`, `exec_link`, ...);
 //! * total prove and verify time.
 //!
 //! With `DSIG_SLAB_TRACE=1` the slab prover also prints the time of every commit, coprocessor run
@@ -125,7 +125,7 @@ fn bytes_report(p: &SemVmBinPcsProof) {
         ("keccak", opt(i.keccak.as_ref().map(|x| x.to_bytes()))),
         ("hash_link", opt(i.hash_link.as_ref().map(|x| x.to_bytes()))),
         ("intmul", opt(i.intmul.as_ref().map(|x| x.to_bytes()))),
-        ("exec_chan", i.exec_chan.to_bytes().len()),
+        ("exec_link", i.exec_link.to_bytes().len()),
         ("wiring", i.wiring.to_bytes().len()),
     ];
     let wire = p.to_bytes().len();
@@ -142,7 +142,7 @@ fn zk_bytes_report(p: &SemVmZkProof) {
         ("regions", p.regions.iter().map(|r| r.byte_len()).sum()),
         ("keccak", p.keccak.as_ref().map_or(0, |x| x.byte_len())),
         ("intmul", p.intmul.as_ref().map_or(0, |x| x.byte_len())),
-        ("exec_chan", p.exec_chan.byte_len()),
+        ("exec_link", p.exec_link.byte_len()),
         ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.byte_len())),
         ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.byte_len())),
         ("wiring", p.wiring.byte_len()),

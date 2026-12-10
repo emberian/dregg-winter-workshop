@@ -45,7 +45,7 @@ query table, no copy constraints.
   ports keeps a sponge table of at least two instances, and `validate_shape` requires it. A lookup
   has no coverage condition: the channel's multiset balance also demanded that every instance be
   read exactly once, which the region's semantics never needed.
-* `Wiring` sum-checks only the blocks of the layout its constraints touch (item 4 of section 5).
+* `Wiring` sum-checks only the blocks of the layout its constraints touch (item 4 of section 6).
 * Wire and transcript: `SVM3` / `SVA3`, `panzk-zkvm/sem-vm/{binpcs,akita}/v3`.
 * The hiding mode links both kinds of port with `PointerLinkZkCo` (`pointer_link_zk.rs`,
   section 4). Gone from it: `arena_q`, `arena_p`, `hash_p`, the arena and hash `ChannelZkCo`s, the
@@ -147,7 +147,129 @@ batch and the links. The transparent `ChannelCo` has no table-sized step (its co
 runs per port over `2^row_stride_vars` columns): 29 ms of `tree 10`'s 965 ms, 3.5 ms of
 `merkle 512`'s 673 ms.
 
-## 5. Open
+## 5. Calls and returns through pointers (design, 2026-12-09)
+
+The exec bus balanced, as multisets, the 8-word tuples
+`(region, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)` that callers emit (the entry's
+root call and every enabled subcall port of every region lane) against the tuples activations
+receive (every enabled region lane). The proposal on the table was Hotwire-style two-way
+pointers: each enabled subcall port points at its callee activation, each activation points back
+at its caller, the two maps are checked to be mutual inverses, and the call and return tuples are
+read through them. That makes the matching a bijection. This design uses less: **one lookup per
+caller port** of the whole 9-word record `(en, region, call_id, arg0, arg1, fuel_in, ret0,
+fuel_out, status)` in the union of the region tables, through a one-hot pointer beside the port.
+No back-pointers and no inverse check.
+
+**Why a lookup is enough.** `PanZk.Zkvm.ActivationChannel.proc_activation_trace_sound` assumes
+call balance, return balance, unique `(region, callId)` across activations, and every
+activation's local validity (`TreeExec`, including the fuel descent `subFuel < bound`). Its proof
+uses the balances only through `Perm.subset`, one direction each:
+* every subcall message `(callee, subId, arg, subFuel)` is the call message of some activation `b`;
+* every consumed return `(callee, subId, ret, retFuel)` is the return message of some activation `b'`;
+* likewise the entry call and the final return.
+
+`hUniqueId` exists only to prove `b = b'`, gluing the call to the return because they travel
+as separate messages. sem_vm never separates them: the channel's one tuple carries both halves.
+`sem_vm` never constrained call ids (the books take `child_call_id` from the prover); see
+`panzk/docs/ZKVM_INVENTORY.md`.
+A lookup of the whole record gives one activation `b` with `b.region = callee`, `b.callId = subId`,
+`b.arg = arg`, `b.fuelIn = subFuel`, `b.ret = ret` and `b.fuelOut = retFuel` at once. The theorem's
+strong induction on `fuelIn` then runs unchanged: `b` is enabled (the record's `en` column is `1`),
+so `b` satisfies its region's constraints, and `b.fuelIn = subFuel < a.fuelIn` (the region's
+`fuelOut <= prevFuel` borrow rows and `cost >= 1`). So `(ret, fuel_out, status)` of every enabled
+lane, and the entry's final return, are `evalProc` of the lane's call. Nothing uses multiplicities
+or unique call ids (the books compute `child_call_id` from the prover's counter and nothing in
+the circuit pins it).
+
+**Call ids are redundant.** With the combined record nothing in the argument reads `call_id`:
+`b`'s outputs are `evalProc` of `b`'s `(region, arg0, arg1, fuel_in)`, whatever its id. The column
+stays in the record (one more coordinate in the compression, no new commitment), but it could be
+dropped. Uniqueness does not become structural: no inverse map is checked. Two
+callers sharing a call id:
+* with records that differ elsewhere: at most one of them matches the lane, and the other is
+  rejected (`sem_vm::tests::exec_link_rejects_forged_swapped_dropped_and_claimed_calls`);
+* with records that are equal in every column: both read the same lane, and both receive the
+  correct result.
+
+**The argument does not use the arena.** Arena values are fixed by the committed table and read
+through their own link, so `evalProc` here is the semantics *relative to that arena*. The arena is
+not enforced write-once and not tied to `pre_root` (`ZKVM_INVENTORY.md`). That is a separate,
+open gap; nothing above depends on write-once.
+
+**What the multiset added and what it costs to drop.**
+* *Phantom activations* (an enabled lane no caller reads): the multiset rejected them; the lookup
+  accepts them. They are harmless. A phantom lane satisfies its region's constraints, so by the
+  same induction its outputs are `evalProc` of its own inputs, and nobody reads them. Its arena and
+  hash ports only read (lookups), so it changes nothing that another lane reads.
+* *Two callers reading one activation* (equal records): accepted, harmless for the same reason.
+  The two calls are the same deterministic call.
+* *Dropped calls, forged returns, swapped returns* (a caller whose record no enabled lane holds):
+  rejected by the lookup.
+* *Activation counts*: the multiset tied the number of enabled lanes to the number of calls. Nothing
+  public depends on that count. The transparent statement's activation counts are layout sizes, and
+  the oblivious envelope hides them.
+
+The cost is about what the arena and hash links cost: one pointer word per subcall port and lane,
+and one target lookup. No back-pointer column has to be added to the Lean region books, and
+there's no second link for the inverse.
+
+**A target made of parts.** `callee` is a word in the lane (dynamic dispatch), so a port must be
+able to read any region's lanes. `LinkTarget` becomes a list of *parts*, each a segment of
+`2^w_k` records of `2^s_k` bits with its own column offsets (one region's lanes: `s_k = 6 +
+word_vars`, columns at the region's `en`, `region_id`, ... words). The parts are placed at aligned
+offsets of one entry space of `2^w` slots, largest first. Entries of no part read as all-zero
+records (plus `idx(j)` for an indexed target). The exec record's `en` column is `1` on every
+enabled lane, so no enabled port can match a gap. A region segment is then both a host (its
+subcall ports) and a target part (its lanes).
+* Index side: `T_c~(r) = sum_k eq(r[w_k..], first_k >> w_k) T_c,k~(r[..w_k])`. The prover sends one
+  value per part and column, and each part's claims are batched on its own segment.
+* Hiding link: one revealed final per part and column, each blinded by its own chunk of `blind_seg`.
+
+The arena and the sponge are one-part targets.
+
+**What is not covered.** The region books pin `region_id` and make `en` boolean. A subcall port's
+`en` is the `call_en` word, `0` or `1`. The argument relies on those Lean facts. Mechanising the
+lookup version of `proc_activation_trace_sound` (subset hypotheses, one combined record, no
+`hUniqueId`) is a Lean task; it is listed in section 6.
+
+**Done (2026-12-09).** `LinkTarget` has parts (`TargetPart`, `LinkTarget::placement`) in both
+links (labels `pointer-link/v3`, `pointer-link-zk/v2`). `sem_vm` runs `LinkKind::Exec` in every
+mode; `build_channel_ports` and the exec `ChannelCo`/`ChannelZkCo` use are gone (wire `SVM4` /
+`SVA4`, transcripts `.../v4`).
+
+Tests:
+* `sem_vm::tests::exec_link_rejects_forged_swapped_dropped_and_claimed_calls`. Each lie is made in
+  the lanes' inputs, so every lane stays valid for its region. The exec link is then proved on its
+  own as well as in the full proof.
+  * Rejected: a forged return, a swapped return value, a dropped activation, and a second caller
+    naming another activation's call id.
+  * Accepted: a phantom activation in a padding lane.
+* `sem_vm_v2` scenario 9: a dropped activation in ZK mode is rejected by `exec_link`.
+* Scenarios 7 and 8: the oblivious silhouettes compare `exec_link`.
+
+Measurements (`sem_vm_bus_profile`, two runs each, load average 21-30). Every component the change
+did not touch (regions, sponge, commit, batch) ran 1.3-1.45x slower than in the before runs (load
+24-31), so compare with that factor in mind:
+
+| workload        | exec before (ms)  | exec link after (ms) | prove (ms) before -> after | proof (B) before -> after |
+|-----------------|-------------------|----------------------|----------------------------|---------------------------|
+| tree 10         | `ChannelCo` 28.7  | 38.3, 40.9           | 965 -> 1240, 1355          | 628,616 -> 620,397        |
+| merkle 512      | `ChannelCo` 3.5   | 11.1, 10.9           | 673 -> 900, 937            | 622,132 -> 618,877        |
+| tree zk 10      | `ChannelZkCo` 72  | 55.6, 55.6           | 503 -> 662, 654            | 847,086 -> 829,382        |
+| merkle zk 512   | `ChannelZkCo` 114 | 53.7, 55.9           | 1789 -> 2324, 2334         | 1,193,166 -> 1,177,574    |
+
+* **Transparent:** the link costs about what the channel did on the tree (29 ms at equal speed)
+  and a few ms more on the 513-activation Merkle path. Its proof is half the channel's
+  (12,636 B against 24,229 B on the tree).
+* **Hiding:** the link is half the streamed channel's time once normalised. The proof shrinks by
+  12-18 KB, and the mask bank shrinks from 1495 to 968 slots on the tree and from 1556 to 1142
+  on the Merkle path.
+* **The ZK arena link** now runs first among the table-streaming coprocessors. It reads about
+  85 ms where it read 48: it pays first-touch page faults on the word tables, which the exec
+  `ChannelZkCo` used to pay. The sum of the two link-phase runs (141 ms) is below the scaled
+  before-sum (about 160 ms).
+
+## 6. Open
 
 1. **Lean.** The pointer link is a PIOP in Rust with no mechanized soundness. The obligation is a
    `Dsig/Piop/PointerLink*.lean` in the style of `Twist*.lean`: the mirror lemma over a field of
@@ -176,7 +298,8 @@ runs per port over `2^row_stride_vars` columns): 29 ms of `tree 10`'s 965 ms, 3.
    pointer selects instead of a committed word, which needs the region's constraint sum-check to
    take reads; and the row side could run inside `RaggedSimdWordAndCo`'s sum-check instead of its
    own, as Hotwire runs it inside the constraint sum-check.
-7. **The exec bus** (calls and returns) is a tree, not Hotwire's state chain. A design with
-   two-way pointers (each enabled call port to its callee activation and back, checked as mutual
-   inverses) would replace it; at under 3% of transparent proving and about 6-14% of hiding proving
-   (section 4) it is the last to do.
+7. **The exec bus** (done 2026-12-09): section 5, as one lookup per call port, not two-way
+   pointers. Lean: `proc_activation_trace_sound` with `Perm` replaced by the subset hypotheses
+   the lookup gives, one combined call/return record, and no `hUniqueId` (a corollary of the
+   existing proof, which uses only `Perm.subset`); and the multi-part target in the PointerLink
+   Lean files (`T~(r)` as the selector-weighted sum of the parts).
