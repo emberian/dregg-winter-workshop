@@ -3,14 +3,14 @@
 //!
 //! Scenarios verified:
 //! 1. Recursive Tree / NanoBend-style ADT evaluator over `SelfShoutCo` write-once cons arena +
-//!    `ChannelCo` recursion + untaken region `n_k == 0` zero-cost check.
+//!    call-link recursion + untaken region `n_k == 0` zero-cost check.
 //! 2. Dynamic `while` loop over variable-depth lazy Merkle state DAG (`KeccakSponge1BlockCo` +
 //!    `SelfShoutCo`), touching only `O(visited)` nodes across distinct depths with the same program.
 //! 3. Dynamic dispatch (`Call(contract_id, arg)`) across an open region book with `IntMulCo` +
 //!    untaken contract region at `n_k == 0`.
 //! 4. Provable `OutOfFuel` atomic state revert (`settled_root == pre_root`) + falsifiers rejecting
 //!    forged `settled_root != pre_root` or fabricated `Ok` without fuel.
-//! 5. Adversarial falsifiers (forged return value in `ChannelCo`, corrupted `SelfShoutCo` cons
+//! 5. Adversarial falsifiers (forged return value, corrupted `SelfShoutCo` cons
 //!    read, forged lazy Merkle sibling) + compressed `SlabAkitaProof` (< 64 KiB) roundtrip &
 //!    size comparison vs `BinPcs` + hiding `ZkSlabProver` execution!
 
@@ -88,7 +88,7 @@ fn build_sample_tree(arena: &mut Vec<u64>, depth: usize, seed: u64) -> (u64, u64
 ///   - Branchless swap: `left = mux(is_right, sib, cur)`, `right = mux(is_right, cur, sib)`
 ///   - `parent[0..4] = hash_64(left[0..4] || right[0..4])` via `KeccakSponge1BlockCo`!
 ///   - `parent_ptr = hash_alloc(parent[0..4])` in the write-once `SelfShoutCo` arena!
-///   - Tail-recurse `R_0(parent_ptr, next_path_ptr)` via `ChannelCo`!
+///   - Tail-recurse `R_0(parent_ptr, next_path_ptr)` through the call link!
 fn build_lazy_merkle_loop_program(hash_kind: HashSpongeKind) -> SemVmProgram {
     SemVmProgram::embedded_lazy_merkle_loop(hash_kind).unwrap()
 }
@@ -134,7 +134,7 @@ fn build_merkle_path(
 
 /// Build an open dynamic-dispatch contract book:
 /// * `R_0` (`router`, cost = 1): reads a linked dispatch script of `(contract_id, arg)` pairs from
-///   the arena and invokes `Call(contract_id, acc, arg)` dynamically via `ChannelCo`, accumulating
+///   the arena and invokes `Call(contract_id, acc, arg)` dynamically through the call link, accumulating
 ///   the result across steps!
 /// * `R_1` (`contract_add_rot`, cost = 2): `(acc, x) -> rotr64(acc + x, 7) ^ 0x1337`
 /// * `R_2` (`contract_mul64`, cost = 3): `(acc, x) -> lo(acc * x) ^ hi(acc * x)` using `IntMulCo`!
@@ -354,7 +354,7 @@ fn scenario4_provable_out_of_fuel_atomic_state_revert_and_falsifiers() {
 
 #[test]
 fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
-    // --- Part A: Adversarial falsifiers on ChannelCo, the arena pointer link, and Lazy Merkle DAG ---
+    // --- Part A: Adversarial falsifiers on the call link, the arena pointer link, and Lazy Merkle DAG ---
     let tree_prog = build_recursive_tree_program();
     let mut tree_arena = Vec::new();
     let (root_ptr, _) = build_sample_tree(&mut tree_arena, 2, 0x4242_1337);
@@ -362,7 +362,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         .execute(0, root_ptr, 0, 100, [1, 2, 3, 4], tree_arena)
         .unwrap();
 
-    // Falsifier 1: Forged return value in `ChannelCo` (flip 1 bit of `ret0` in lane 0 of R_1).
+    // Falsifier 1: Forged return value (flip 1 bit of `ret0` in lane 0 of R_1).
     {
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
         tbl.flip_region_word_bit(&tree_prog.regions[1], 0, tree_prog.regions[1].ret0_word, 3);
@@ -378,7 +378,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
                 .verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp)
                 .is_err(),
         };
-        assert!(rejected, "forged ChannelCo return value MUST be rejected");
+        assert!(rejected, "forged return value MUST be rejected");
     }
 
     // Falsifier 2: Corrupted arena cons entry (flip 1 bit in committed arena word 0).
@@ -520,7 +520,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     bad_m_stmt.settled_root[0] ^= 1;
     assert!(merkle_prog.verify_akita(&bad_m_stmt, &akita_dec).is_err());
 
-    // --- Part C: Hiding Zero-Knowledge Mode (`WordAndZkCo` + `ChannelZkCo` + `PointerLinkZkCo`) ---
+    // --- Part C: Hiding Zero-Knowledge Mode (`WordAndZkCo` + `PointerLinkZkCo`) ---
     // 1. Recursive ADT tree evaluator in Hiding ZK mode via unified `prove` / `verify` API!
     let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
     let zk_tree = tree_prog.prove(&tree_exec, zk_mode, [0x55; 32]).unwrap();
@@ -538,7 +538,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     assert!(tree_prog.verify(&bad_t_stmt, zk_mode, &zk_tree).is_err());
 
     // 2. Lazy Merkle DAG `while` loop in Hiding ZK mode (depth 2, ZK WordSystem TurboShake12 +
-    //    arena and hash `PointerLinkZkCo` + ChannelZkCo + WordAndZkCo)!
+    //    call, arena and hash `PointerLinkZkCo` + WordAndZkCo)!
     let mut zk_m_arena = Vec::new();
     let zk_steps = vec![(false, [11, 22, 33, 44]), (true, [55, 66, 77, 88])];
     let (zk_leaf_ptr, zk_path_head, _) =
@@ -567,17 +567,17 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     );
     tree_prog.verify_akita(&tree_exec.statement, &tree_akita).unwrap();
 
-    // Mutate a valid BinPcs proof's `exec_chan` grand product and confirm verifier rejects!
+    // Mutate a valid BinPcs proof's call/return link and confirm verifier rejects!
     let mut bad_chan_proof = binpcs_proof.clone();
-    bad_chan_proof.inner.exec_chan.emit[0].port_prod ^= dsig_binfield::BinExt::ONE;
+    bad_chan_proof.inner.exec_link.rv ^= dsig_binfield::BinExt::ONE;
     assert!(
         merkle_prog
             .verify_binpcs(&m_exec.statement, BinTarget::Qrom128, &bad_chan_proof)
             .is_err(),
-        "mutated ChannelProof must be rejected by verifier"
+        "a mutated exec link proof must be rejected by verifier"
     );
 
-    // Dynamic dispatch with `IntMulZkCo` + `PointerLinkZkCo` + `ChannelZkCo` + `WordAndZkCo` in ZK mode!
+    // Dynamic dispatch with `IntMulZkCo` + `PointerLinkZkCo` + `WordAndZkCo` in ZK mode!
     let disp_prog = build_dynamic_dispatch_book();
     let mut d_arena = Vec::new();
     alloc_arena_cons(&mut d_arena, 0, 0);
@@ -650,9 +650,10 @@ fn scenario6_skewed_multi_region_ragged_sumcheck_benchmark_and_falsifiers() {
         vec![Some(0), Some(2), Some(4), Some(6), Some(8), None]
     );
     assert_eq!(binpcs_proof.inner.regions.num_regions(), 5);
-    // All 22 active ports in `exec_chan` across unequal depths `0..=8` collapse into ONE 8-layer `OnePad_ν` GKR walk!
-    let exec_gkr = binpcs_proof.inner.exec_chan.gkr.as_ref().expect("shared ragged channel GKR");
-    assert_eq!(exec_gkr.layers.len(), 8);
+    // Calls into five regions of unequal depths `0..=8` read one target of five parts
+    // (1 + 4 + 16 + 64 + 256 lanes, 2^9 entries): one index side of 9 rounds, one batch per part.
+    assert_eq!(binpcs_proof.inner.exec_link.index_rounds.len(), 9);
+    assert_eq!(binpcs_proof.inner.exec_link.target_batches.len(), 5);
     let binpcs_wire = binpcs_proof.to_bytes();
     let binpcs_dec = SemVmBinPcsProof::from_bytes(&binpcs_wire).unwrap();
     assert_eq!(binpcs_dec, binpcs_proof);
@@ -823,14 +824,13 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     for k in 0..4 {
         assert_eq!(proof_a.regions[k].byte_len(), proof_b.regions[k].byte_len());
     }
-    assert_eq!(proof_a.exec_chan.byte_len(), proof_b.exec_chan.byte_len());
+    assert_eq!(proof_a.exec_link.byte_len(), proof_b.exec_link.byte_len());
     assert_eq!(proof_a.wiring.byte_len(), proof_b.wiring.byte_len());
     assert_eq!(proof_a.opening.batch.byte_len(), proof_b.opening.batch.byte_len());
-    let ca = proof_a.exec_chan.active.as_ref().unwrap();
-    let cb = proof_b.exec_chan.active.as_ref().unwrap();
-    assert_eq!(ca.gkr.layers.len(), cb.gkr.layers.len());
-    assert_eq!(ca.leaf_sc.rounds.len(), cb.leaf_sc.rounds.len());
-    assert_eq!(ca.linear_sc.rounds.len(), cb.linear_sc.rounds.len());
+    let (ca, cb) = (&proof_a.exec_link, &proof_b.exec_link);
+    assert_eq!(ca.link.rounds.len(), cb.link.rounds.len());
+    assert_eq!(ca.finals.len(), cb.finals.len());
+    assert_eq!(ca.linear.rounds.len(), cb.linear.rounds.len());
 
     let pub_stmt_a = envelope.quantize_statement(&prog, &exec_a.statement);
     let pub_stmt_b = envelope.quantize_statement(&prog, &exec_b.statement);
@@ -925,7 +925,7 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
     for (a, b) in proof_short.regions.iter().zip(&proof_long.regions) {
         assert_eq!(a.byte_len(), b.byte_len());
     }
-    assert_eq!(proof_short.exec_chan.byte_len(), proof_long.exec_chan.byte_len());
+    assert_eq!(proof_short.exec_link.byte_len(), proof_long.exec_link.byte_len());
     assert_eq!(proof_short.wiring.byte_len(), proof_long.wiring.byte_len());
     assert_eq!(proof_short.opening.batch.byte_len(), proof_long.opening.batch.byte_len());
 
@@ -984,6 +984,14 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap();
     let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
     assert!(err.contains("hash_link"), "{err}");
+    // A dropped activation: the second activation's lane turned off (`en`, its first input).
+    // Every lane still satisfies its region; the call that reads it finds no record.
+    assert!(exec.region_lane_inputs[0].len() >= 2);
+    let mut lie = exec.clone();
+    lie.region_lane_inputs[0][1][0] = 0;
+    let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap();
+    let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
+    assert!(err.contains("exec_link"), "{err}");
 
     // Oblivious: two trees of different depth inside one envelope with an arena.
     let tree_prog = build_recursive_tree_program();
