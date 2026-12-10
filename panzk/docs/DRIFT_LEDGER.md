@@ -1,0 +1,244 @@
+# Rust / Lean drift ledger
+
+Decisions on the drifts listed in [`ZKVM_INVENTORY.md`](ZKVM_INVENTORY.md) section 4. For each:
+both sides with file and line (at the commit that fixed it), the decision, why, the fix, and the
+evidence.
+
+Decision codes:
+* **(a)** Rust is right; Lean changes and its theorems are re-proved.
+* **(b)** Lean is right; Rust changes.
+* **(c)** Both are wrong; the correct behaviour is a third one, and both change to it.
+* **(d)** The two are meant to differ (different roles); the difference is made explicit on both
+  sides and related by a test or theorem.
+
+Lean was checked on bb2 (`/tmp/dww-shared`, Lean v4.36.0, `swarm-build lake build`) with the
+changed modules and every module that imports them. Two of those importers,
+`PanZk.Bushel.SurfaceSyntax` and `PanZk.Bushel.VatProofs.CommonsMindSimulation`, fail at `HEAD`
+with or without these changes (checked by building them against the `HEAD` versions of the four
+changed files, 2026-12-10); `CommonsMindSimulation.lean` has uncommitted edits by another lane. Rust tests are run by name
+(`cargo test -p <crate> --lib <name>`). "Mutation-checked" means the test was run with the old
+behaviour restored and failed.
+
+## Summary
+
+| id | drift | decision | status |
+|---|---|---|---|
+| B-1 | slot grant may wrap past `2^64` | (b) | fixed, `98d991e0` |
+| B-4 | Rust refuses attenuation from a wrapping parent, Lean has no such condition | (d) | follows from B-1 |
+| S-1 | fork-choice tie-break byte order | (b) | fixed, `5300393d` |
+| S-2 | empty mortal batch / ring order | (c) | fixed, `5300393d` |
+| C-1 | CommonsMind `temperature = 0` | (a) | fixed, `b6f49d45` |
+| V2-8 | `sem_vm` arena not write-once, not bound to `pre_root` | design | decision write-up below; not implemented |
+| V2-6 | `hUniqueId` not discharged | superseded | by the exec pointer link, `dsig-v2/notes/pointer-link.md` section 5 |
+
+## B-1: slot authority skips `no_wrap` — (b) Rust changes
+
+**Lean.** A call context exists only for a grant whose slice ends within a word:
+`AuthCtx.no_wrap : grant.sliceHi < 2 ^ 64` (`panzk/lean/PanZk/Bushel/Authmesh.lean:566`), and
+`CapSys.slotCtx` takes it as a hypothesis `hnw` (`panzk/lean/PanZk/Bushel/CapGraph.lean`,
+`slotCtx`). `AuthCtx.sliceEnd_toNat` uses it to say the word the tab circuit receives is the real
+end of the slice.
+
+**Rust.** `CallAuthority::Slot` took the slot's grant as it was
+(`panzk/crates/panzk-zkvm/src/bushel_host.rs`, `authenticate_at_era_with_zkml`), `CapTable::genesis`
+installed any holder-matching grant, the snapshot decoder (`bushel_host/snapshot.rs`) likewise, and
+`AuthCtx::slice_end` computes `offset.wrapping_add(cap)`, documented as "the host builds no context
+from one that does not [fit]", which was false for slots. A genesis grant with
+`offset = 2^64 - 100, cap = 200` handed the Lean tab circuit `ceil = 100`.
+
+**Why Lean is right.** The other two authority modes already meet the Lean condition: a chain's
+last grant attenuates the root's own grant (`walk_chain`), and a folded grant is checked to
+(`grant.attenuates(&AuthGrant::own(root))`). A slot grant is the only door without it, and the
+tab circuit's `ceil` word is meaningful only when it does not wrap.
+
+**Fix.** The property is a capability-system invariant, so it is enforced where grants enter the
+table and checked where a context is built:
+* `CapTable::genesis` and the snapshot decoder refuse a grant whose `slice_end()` is `None`.
+  Turns cannot make one: `mint` puts the actor's own grant, `delegate` an attenuation.
+* `authenticate_at_era_with_zkml`'s `Slot` arm requires `cap.grant.attenuates(&AuthGrant::own(root))`
+  (`AuthFailure::NotAnAttenuation`), the same test the folded mode makes.
+* Lean: `CapSys.SlicesFit`, `step_slicesFit`, `run_slicesFit` (a system whose slots fit keeps them
+  fitting through any turns) and `invokeViaSlot_sliceHi_lt` (a slot invocation's grant discharges
+  `slotCtx`'s `hnw`), axioms checked with `#assert_std_axioms`.
+
+**Evidence.** `bushel_host::tests::a_slot_grant_whose_slice_wraps_makes_no_call_context`:
+genesis refuses the wrapping grant and accepts a fitting one at `2^64 - 200`; a table with a
+wrapping grant forced in refuses the call with `NotAnAttenuation` and leaves the escrow at 0; the
+snapshot of such a host does not load while the same snapshot with a fitting grant does.
+Mutation-checked three ways: without the `Slot` check the call reaches the tab and is refused as
+`Tab(BudgetExceeded)`; without the genesis check `genesis` accepts; without the decoder check the
+snapshot loads.
+
+## B-4: attenuation from a wrapping parent — (d)
+
+Rust `AuthGrant::attenuates` refuses when either slice does not fit a word; Lean `Attenuates`
+(`Authmesh.lean:172-179`) compares `sliceHi` over `Nat` and has no such condition. With B-1
+every grant Rust can hold fits (chains start from `own`, which ends at `2^64 - 1`; slots satisfy
+`SlicesFit`), so the extra Rust condition is never the deciding one: Rust is a word-level
+implementation of a `Nat` relation on the domain where the two agree. No change.
+
+## S-1: fork-choice tie-break byte order — (b) Rust changes
+
+**Lean.** `DpwtForkChoice.prefersChain` breaks a `cumWork` tie by
+`cand.tipHash.toNat < cur.tipHash.toNat` (`panzk/lean/PanZk/Layerless/DpwtForkChoice.lean`),
+`Digest50 = BitVec 400` read as an unsigned little-endian integer (`dsig-v2/lean/Dsig/Digest50.lean`,
+byte 49 most significant), the convention `cmp_digest50` implements in Rust.
+
+**Rust.** `layerless_spine::prefers_fork` compared `candidate_tip < current_tip` on `[u8; 50]`, byte
+0 first, i.e. big-endian; `dark_pouw::chain::prefers_chain` did the same on its 32-byte tip hash.
+Two nodes, one implementing each rule, pick different tips at equal work: a consensus split.
+
+**Why Lean is right.** Either order is a valid tie-break, but the repository has one integer
+reading of a digest (`Dsig.Digest50`, `cmp_digest50`, the sorted-gap NFT order) and the Lean rule
+is the one the fork-choice theorems are about. Changing Lean would introduce a second reading.
+
+**Fix.** `prefers_fork` compares with `cmp_digest50`; `dark_pouw::chain::prefers_chain` compares
+`tip_hash.iter().rev()` lexicographically (the little-endian integer order on equal-length
+arrays). Lean: `prefersChain_tie_is_little_endian`, a vector: at equal state the tip `01 00 .. 00`
+(integer 1) beats `00 .. 00 01` (integer `2^392`) and not the other way, proved by kernel
+evaluation of `Digest50.ofLeBytes`; the `prefersChain` doc names the order.
+
+**Evidence.** `layerless_spine::tests::fork_choice_ties_break_on_the_little_endian_digest` uses
+the same two byte strings as the Lean vector; `dark_pouw::chain::dpwt_consensus_tests::
+fork_choice_ties_break_on_the_little_endian_tip_hash` the 32-byte analogue. Both mutation-checked
+(byte comparison restored: both fail). `layerless_spine_dual_host_asert_fork_choice_rejects_
+longer_timestamp_jump_fork` passes; it had been failing at `HEAD` with `DpwtRejected(SigmaMismatch)`
+because its blocks were mined without the content binding `apply_block` checks since
+`spine_block_content_commitment` landed, then `InvalidTimestamp` because it passed the clock only
+in `now_ms`, which the host ignores (`F11-POW-F3`); it now mines content-bound checkpoints and
+applies with `apply_checkpoint_block_at`.
+
+**Not changed (d).** The tie key: Lean's `ChainTip.tipHash` is the checkpoint's `blockTip` field,
+which the model leaves free; Rust computes it as `tip_digest_from(dpwt_block_hash, post_state)`.
+The Lean theorems hold for any tip digest, so Rust's is one instance. Binding `blockTip` to a hash
+of the post-state in `dpwtSpineStep` would make the model say which digest; that is a separate
+strengthening, not a disagreement.
+
+## S-2: empty mortal batches and ring order — (c) both change
+
+**Lean (before).** `mortalBatchOk` accepted a batch for a bucket with no nullifiers when
+`postNftRoot = preRoot`, and `applyMortalBatches` then upserted `⟨exp, preRoot, preNext⟩`, creating
+a genesis bucket for an untouched expiry (`SpineTransition.lean`, `mortalBatchOk`,
+`applyMortalBatches`). `MortalRingCommit.upsert` appended new buckets at the end of the list.
+
+**Rust (before).** `apply_block` accepted an untouched bucket's batch only as
+`NftBatchProof::Empty` and ignored it (`layerless_spine.rs`, after the mortal loop), so no bucket
+was created; the ring commitment lists buckets in ascending expiry order (it is built from a
+`BTreeMap`, and `MortalRingCommit::upsert` sorts). Same block, different ring, different tip.
+
+**Why a third behaviour.** Neither empty-batch rule is useful. Lean's grows the ring with buckets
+no turn uses; Rust's lets one block have many encodings (any set of `Empty` batches in the window)
+that all mean the same thing. The honest producer
+(`LayerlessSpineHost::prepare_block_nullifier_proofs`) never emits a batch for an untouched bucket.
+So a block carries a batch for exactly the buckets its turns touch, on both sides. For the order,
+Rust's ascending order is the one the digest hashes; Lean's append order depended on batch order.
+
+**Fix.** Lean: `mortalBatchOk` refuses a batch whose bucket has no nullifiers
+(`mortalBatchOk_touches`); `upsert` inserts by ascending expiry (`insertByEra`), and
+`spineStep_mortalRing_ascending` proves every accepted step keeps the ring strictly ascending
+(with `insertByEra_ascending`, `upsert_ascending`, `evictExpired_ascending`,
+`applyMortalBatches_ascending`). `spineStep_mortal_fresh_or_collision` builds unchanged.
+Rust: any batch for an untouched bucket, `Empty` included, is refused with
+`MortalBucketRejected`.
+
+**Evidence.** `layerless_spine::tests::mortal_nullifier_ring_blocks_double_spend_and_evicts_
+expired_buckets_to_zero_bytes`: the live-window block padded with an `Empty` batch for bucket 4 is
+refused and the ring is unchanged; the unpadded block is accepted. Mutation-checked: with the old
+loop the padded block is accepted. That test was also red at `HEAD` (`SigmaMismatch`, as above);
+its two accepted blocks now mine content-bound checkpoints.
+
+## C-1: CommonsMind `temperature = 0` — (a) Lean changes
+
+**Lean (before).** `FrontierNotaryProof.tempZeroPinned` and the module doc required the frontier
+request to pin `temperature = 0` (`panzk/lean/PanZk/Bushel/CommonsMindModel.lean`).
+
+**Rust.** `commons_mind::validate_frontier_http11_request` refuses `temperature: 0`, a missing
+temperature and a negative one, and requires exactly one finite positive value
+(`panzk/crates/panzk-zkvm/src/commons_mind.rs`). `veil/CommonsMind/CognitionAntiReroll.lean`
+models the attack: with a deterministic request the keeper previews the completion on its own key
+and abandons the lease when it dislikes the answer (attack A2).
+
+**Why Rust is right.** The deferred-decryption notary withholds the completion from the keeper so
+that it cannot peek and discard. At temperature 0 the keeper does not need the notary to peek: it
+sends the same request itself. A positive temperature makes its own sample a different draw.
+The Lean field is a boolean the model never interprets beyond "the request is acceptable", so the
+theorems are unaffected; what was wrong was what the boolean claimed.
+
+**Fix.** The field is `positiveTemperaturePinned`, documented with the Rust check and the Veil
+attack; the module doc and the adversarial-action doc say the same; the tooth is
+`tooth_frontier_subthreshold_or_deterministic_temp_refused`. `CommonsMindModel.lean` is a locked
+spec; re-locked for this change.
+
+**Evidence.** The model's `#guard` checks and teeth build (bb2). The existing Rust test
+`commons_mind::tests` cases `"temperature zero"`, `"temperature zero point zero"` and
+`"missing temperature"` are the Rust side of the same rule.
+
+## V2-8: the `sem_vm` arena — design decision (not implemented)
+
+**What the circuit enforces today** (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean`,
+`panzk/crates/panzk-zkvm/src/sem_vm.rs`):
+* The arena is one committed table. Every read and every allocation is a lookup through a
+  one-hot pointer (`PointerLinkCo` / `PointerLinkZkCo`). `ConsAlloc` returns an oracle pointer
+  `p < 2^31` and checks that cells `2p, 2p+1` hold `(fst, snd)`; `HashAlloc` returns `p < 2^30`
+  and checks cells `2p .. 2p+3` hold the sponge output.
+* Within one proof every pointer names one immutable record: two reads of `p` see the same
+  words. Nothing relates allocation order to address, so allocation is not fresh: `ConsAlloc(f, s)`
+  may return any `p` whose cells already hold `(f, s)`. The native interpreter allocates by bump
+  (`cell_id = arena_words.len() / 2`), which is one prover strategy among many.
+* Cells no allocation in the trace constrains (the `initial_arena` passed to `execute`: input
+  trees, Merkle paths) are free. `pre_root` enters only the revert mux
+  (`settled_root = ok ? post_root : pre_root`); in `ArenaHashPtr` mode `post_root` is the hash
+  record at `ret0`.
+
+**What a statement therefore means.** "There is a heap `H`, consistent with every lookup, such
+that the entry call evaluated over `H` returns `(ret0, fuel_out, status)`." For a book with scalar
+inputs (fib, the dispatch book) that is the whole meaning. For the tree evaluator it says nothing
+about which tree. For the Merkle book the leaf and path are free, and `post_root` is not tied to
+`pre_root`: a "transition" from any `pre_root` to any root the prover can hash.
+
+**Write-once is not the missing property.** For a functional book (no pointer comparison, no
+mutation) a non-fresh allocation is unobservable: every read through `p` returns `(f, s)`. So the
+pointer-link argument of `pointer-link.md` section 5 (calls are pure functions of their inputs and
+the arena) holds with the arena as is. What is missing is a binding of the *input* part of the
+heap, and of `pre_root`, to something public. The `sem_vm.rs` module doc's "write-once
+(`birth_idx == addr`)" describes the honest prover, not the circuit.
+
+**Options.**
+* **A. Existential heap, made explicit (d).** Change no constraint; state the statement as above
+  in the docs and in a future Lean semantics, and require books whose inputs live in the arena to
+  authenticate them themselves. Cost: none. Leaves `pre_root` meaningless for `ArenaHashPtr`.
+* **B. Root-bound input.** The entry reads a 4-word hash record at an input pointer `in_ptr`
+  (four more arena ports, the mirror of the `post_root` rows) and constrains it to equal
+  `pre_root`. Books that read input from the arena read it as a hash-linked DAG: a node record
+  carries its children's digests, and a read of a child recomputes its hash (one sponge instance)
+  and compares it with the parent's digest. By collision resistance of the sponge the statement
+  becomes "`post_root` is the book's function of the state committed by `pre_root`", which is what
+  the settle mux presumes. Cost: entry +4 arena ports and about 5 rows; one Keccak-p per input node
+  read (the Merkle book already pays it; the tree evaluator would go from 0 to one per node).
+  Touches `entryCircuit` (Lean), the entry layout duplicated in `sem_vm.rs` (V2-4), and the books.
+* **C. Public input part.** With multi-part `LinkTarget`s (pointer-link section 5), the arena
+  becomes two parts: a public part whose words the verifier knows and whose multilinear value it
+  computes itself (`O(n_in)` verifier work, no hashing), and the witness part for allocations.
+  Reads of inputs are bound to public data. Cost: a "public part" kind in `dsig-slab`'s pointer
+  links (index side evaluated from public words, not from a committed segment) and verifier time
+  linear in the input. Good for small public inputs; does not give `pre_root` a meaning.
+* **D. Enforced write-once.** Thread an allocation counter through calls like fuel (`alloc_in`,
+  `alloc_out` in the exec record) and constrain each `ConsAlloc`'s address to the counter. Buys
+  freshness, which functional books do not observe. Most expensive (two more words in every exec
+  record and per-allocation rows), and it still leaves inputs free.
+
+**Recommendation.** B for `ArenaHashPtr` books, because it is the only option that makes the
+settlement statement (`pre_root -> settled_root`) mean a transition of committed state; C as the
+cheap path for books with public, non-state inputs; A's wording in the docs now; D only if a book
+needs pointer identity or mutation. Not implemented here: B changes `entryCircuit` and the entry
+layout in `sem_vm.rs`, and C changes `dsig-slab`'s pointer links, both files the region-book lane
+is editing. The `sem_vm.rs` doc claim is corrected in place (it said the arena is write-once).
+
+## V2-6: `hUniqueId` — superseded
+
+The inventory's drift (Rust's single 8-tuple exec channel vs `ActivationChannel`'s two channels
+and its unique-call-id hypothesis) is gone with the exec pointer link (commit `804b6323`,
+`dsig-v2/notes/pointer-link.md` section 5): one lookup of the combined call/return record per
+caller port, and the argument uses neither multiplicities nor unique call ids. What remains is the
+Lean statement of that argument (`proc_activation_trace_sound` with subset hypotheses and one
+combined record), listed in `pointer-link.md` section 6 item 7.
