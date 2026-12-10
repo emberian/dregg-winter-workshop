@@ -2,9 +2,9 @@ import Dsig.Emit.Dcbor
 
 /-! # `Dsig.Hypergraph.DcborFast`: a linear-time compiled `Dcbor.decode`
 
-`Dcbor.arg` tests `r.length < k` on the whole remaining input at every multi-byte head, so
-`Dcbor.decode` is quadratic in the input; the emitters decode megabyte bundles to check their
-roundtrip. `decode_eq_fast` is a `csimp` equality: code compiled with this module imported runs
+`Dcbor.arg` used to test `r.length < k` on the whole remaining input at every multi-byte head,
+which made `Dcbor.decode` quadratic in the input; it now tests `(r.take k).length < k`, so both are
+linear and this module only keeps `decodeFast`'s callers (`SatCheck`, `Dsigc`, `ModelEmit`). `decode_eq_fast` is a `csimp` equality: code compiled with this module imported runs
 `decodeFast`, which tests the same condition in `O(k)` (`shorterThan_eq`). Code that does not
 import it, and every proof, keep `Dcbor.decode`.
 -/
@@ -30,7 +30,7 @@ def argFast (k lo : Nat) (r : List UInt8) : Option (Nat × List UInt8) :=
 
 theorem arg_eq_fast : @arg = @argFast := by
   funext k lo r
-  simp only [arg, argFast, shorterThan_eq, decide_eq_true_eq]
+  simp only [arg, argFast, shorterThan_eq, decide_eq_true_eq, take_length_lt_iff]
 
 def decHeadFast : List UInt8 → Option (Nat × Nat × List UInt8)
   | [] => none
@@ -69,7 +69,8 @@ theorem dec_eq_fast : ∀ f, dec f = decFast f
   | 0 => rfl
   | f + 1 => by
     funext bs
-    simp only [dec, decFast, decHead_eq_fast, dec_eq_fast f, shorterThan_eq, decide_eq_true_eq]
+    simp only [dec, decFast, decHead_eq_fast, dec_eq_fast f, shorterThan_eq, decide_eq_true_eq,
+      take_length_lt_iff]
     rcases decHeadFast bs with _ | ⟨maj, n, r⟩ <;> rfl
 
 def decodeFast (bs : List UInt8) : Option Cbor :=
