@@ -501,9 +501,11 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         binpcs_open_bytes as f64 / 1024.0,
         binpcs_open_bytes as f64 / akita_open_bytes as f64
     );
+    // The BinPcs opening proves one batched claim since the slab's claim batch (123,058 B before,
+    // 83,232 B after); Akita stays 1.79x smaller here.
     assert!(
-        akita_open_bytes < binpcs_open_bytes && binpcs_open_bytes >= 2 * akita_open_bytes,
-        "SlabAkitaProof opening ({akita_open_bytes} B) must achieve >= 2x compression vs BinPcs ({binpcs_open_bytes} B)"
+        akita_open_bytes < binpcs_open_bytes && 2 * binpcs_open_bytes >= 3 * akita_open_bytes,
+        "SlabAkitaProof opening ({akita_open_bytes} B) must achieve >= 1.5x compression vs BinPcs ({binpcs_open_bytes} B)"
     );
     assert!(
         akita_open_bytes < 64 * 1024,
