@@ -663,6 +663,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
                 if slot >= CAP_NODE_SLOTS
                     || id >= out.caps.next
                     || grant.holder != node_id
+                    || grant.slice_end().is_none()
                     || !cap_ids.insert(id)
                 {
                     return Err(SpinedError::Malformed("invalid capability slot"));
