@@ -854,8 +854,9 @@ theorem runDpwtSpine_cumWork {Pk : Type} [DecidableEq Pk] {regDepth : Nat}
 
 /-- **ASERT difficulty-weighted fork choice (`prefersChain`)**:
 Strictly prefers higher `NecessityState.cumWork` (never block/subblock count), breaking exact ties
-by lexicographically smaller tip digest. Matches `dark-pouw::chain::prefers_chain` and
-`panzk_zkvm::layerless_spine::prefers_fork`. -/
+by the smaller tip digest read as an unsigned little-endian integer (`Digest50.toNat`; byte 49 is
+the most significant, `prefersChain_tie_is_little_endian`). Matches `dark-pouw::chain::prefers_chain`
+and `panzk_zkvm::layerless_spine::prefers_fork`. -/
 def prefersChain (cand cur : ChainTip) : Bool :=
   decide (cand.state.cumWork.toNat > cur.state.cumWork.toNat ∨
     (cand.state.cumWork.toNat = cur.state.cumWork.toNat ∧
@@ -881,6 +882,27 @@ theorem prefersChain_trans (a b c : ChainTip)
   unfold prefersChain at hab hbc ⊢
   simp only [decide_eq_true_eq] at hab hbc ⊢
   omega
+
+set_option exponentiation.threshold 512 in
+/-- **The tie-break reads the tip digest little-endian (`prefersChain_tie_is_little_endian`).**
+At equal `cumWork`, the tip whose 50 bytes are `01 00 .. 00` (the integer `1`) beats the tip
+whose bytes are `00 .. 00 01` (the integer `2^392`), although byte 0 alone would order them the
+other way. `panzk_zkvm::layerless_spine::prefers_fork` compares with `cmp_digest50` and its test
+`fork_choice_ties_break_on_the_little_endian_digest` checks these two byte strings
+(`panzk/docs/DRIFT_LEDGER.md`, S-1). -/
+theorem prefersChain_tie_is_little_endian (s : NecessityState) :
+    prefersChain ⟨s, Dsig.Digest50.ofLeBytes (1 :: List.replicate 49 0)⟩
+      ⟨s, Dsig.Digest50.ofLeBytes (List.replicate 49 0 ++ [1])⟩ = true ∧
+    prefersChain ⟨s, Dsig.Digest50.ofLeBytes (List.replicate 49 0 ++ [1])⟩
+      ⟨s, Dsig.Digest50.ofLeBytes (1 :: List.replicate 49 0)⟩ = false := by
+  have hlt : (Dsig.Digest50.ofLeBytes (1 :: List.replicate 49 0)).toNat <
+      (Dsig.Digest50.ofLeBytes (List.replicate 49 0 ++ [1])).toNat := by decide
+  refine ⟨?_, ?_⟩
+  · unfold prefersChain
+    exact decide_eq_true (Or.inr ⟨rfl, hlt⟩)
+  · unfold prefersChain
+    exact decide_eq_false fun h =>
+      h.elim (fun h => Nat.lt_irrefl _ h) (fun h => Nat.lt_asymm hlt h.2)
 
 theorem prefersChain_of_gt_cumWork (a b : ChainTip)
     (hgt : b.state.cumWork.toNat < a.state.cumWork.toNat) :
@@ -1207,5 +1229,11 @@ theorem tooth_height_fooled_but_cumWork_rejects_timestamp_fork :
 #assert_std_axioms uncapped_bonus_lets_self_dealing_undercut_idle
 
 #assert_std_axioms tooth_height_fooled_but_cumWork_rejects_timestamp_fork
+
+#assert_std_axioms prefersChain_tie_is_little_endian
+
+#assert_std_axioms mortalBatchOk_touches
+
+#assert_std_axioms spineStep_mortalRing_ascending
 
 end PanZk.Layerless.DpwtForkChoice
