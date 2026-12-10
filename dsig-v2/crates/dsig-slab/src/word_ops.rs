@@ -2860,8 +2860,8 @@ fn eval_step_weight(
 // `x = (j, row)`: `j` the six bit-in-word variables (bound first), `row` a word row of the packed
 // `A`, `B`, `C` words. Every word coprocessor's weight splits as `E(j, row) = eq(tau_j, j) e(row)`.
 //
-// **The six bit rounds stay in `GF(2)`** (the small-value sumcheck of Bagad, Domb and Thaler,
-// "Speeding Up Sum-Check Proving", ePrint 2025/1117, in characteristic 2). A product of two
+// **The six bit rounds stay in `GF(2)`** (the small-value sumcheck of Bagad, Dao, Domb and
+// Thaler, "Speeding Up Sum-Check Proving", ePrint 2025/1117, in characteristic 2). A product of two
 // multilinear polynomials has degree at most 2 in each variable, so in the basis
 // `L_0(r) = 1 + r`, `L_1(r) = r`, `L_inf(r) = r (1 + r)` of each variable it is
 // `A(r) B(r) = sum_{v in {0, 1, inf}^6} L_v(r) A(v) B(v)` with `A(v)` the bit `A` at a 0/1
