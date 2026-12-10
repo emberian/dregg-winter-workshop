@@ -87,7 +87,7 @@ pub use slab_circuit::{
     verify_slab_circuit,
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
-pub use wiring::{Wiring, WiringError, WiringProof, WordWiring, WordWiringProof};
+pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
     PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
     SimdWordAndProof, UniformWordBlock, WordAndCo, WordAndProof, WordBlockRef, WordSystem,
