@@ -10,9 +10,8 @@ globs = ["Aikwua.+"]
 name = "aikwua-emit"
 root = "Emit"
 
-# Pinned to the exact same dsig-v2 revision as `crates/aikwua-telemetry/Cargo.toml` (zero pin drift).
+# The workshop's dsig-v2, as `crates/aikwua-telemetry/Cargo.toml` uses it (zero pin drift);
+# scripts/release_over_wall.py rewrites this to a pinned git require on export.
 [[require]]
 name = "dsig"
-git = "https://github.com/emberian/dsig-v2"
-rev = "0150c033540a8cd608c6ae23384a50ebcf25622d"
-subDir = "lean"
+path = "../../dsig-v2/lean"
