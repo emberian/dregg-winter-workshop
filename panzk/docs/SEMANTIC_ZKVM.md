@@ -184,7 +184,7 @@ Measured on Linux AMD EPYC-Milan (32 threads, `--release`, `target-cpu=native`,
 
 ## 2. The commitment spine
 
-`crates/dsig-spine` in dsig-v2. **New.**
+`crates/dsig-slab` in dsig-v2 (named `dsig-spine` when this section was written). **New.**
 
 **One table.** A proof commits a single bit table `m : {0,1}^n → F_2` with `BinPcs`
 (`crates/dsig-binfield/src/pcs.rs`, **reused**): one committed bit per bit, a 50-byte Merkle
@@ -219,7 +219,7 @@ binding of the commitment and the soundness of its ring-switching and BaseFold p
 
 ### 2.1 The zero-knowledge spine
 
-`crates/dsig-spine/src/zk.rs`, `crates/dsig-binfield/src/zk_bitpcs.rs`,
+`crates/dsig-slab/src/zk.rs`, `crates/dsig-binfield/src/zk_bitpcs.rs`,
 `lean/Dsig/Crypto/ZkBaseFold.lean`, `lean/Dsig/Crypto/ZkBitPcs.lean` (dsig-v2). **New.**
 
 * **Hiding bit table.** `zk_bitpcs` commits a packed bit table and opens one claim; in the model
@@ -368,7 +368,7 @@ and bridging back costs what the compiled program cost before section 3.4. Secti
 
 ### 3.4 Boolean gate circuits over `GF(2)`
 
-`crates/dsig-spine/src/circuit.rs`, `lean/PanZk/Zkvm/BinaryCircuit.lean`,
+`crates/dsig-slab/src/circuit.rs`, `lean/PanZk/Zkvm/BinaryCircuit.lean`,
 `lean/PanZk/Zkvm/BinaryCompile.lean`. **New.**
 
 The compiler lowers a fragment statement to a boolean gate circuit (`regionGates` in
@@ -392,7 +392,7 @@ ports hold `1`, crepLang evaluates the statement from the state on the input row
 the output rows. Every port is a committed wire, so pinning any of them to public bits is the
 masked statement of section 1.3, with no range side condition. Teeth: a false output violates its
 row; without the operand copies it satisfies every row equation; the `x y` selector separates
-`xor` from `or`. In Rust (`crates/dsig-spine/tests/spine.rs`): on random well-formed tables a
+`xor` from `or`. In Rust (`crates/dsig-slab/tests/slab.rs`): on random well-formed tables a
 wrong output bit is rejected by the zero-check, and a row that reads a wrong operand but
 satisfies its own equation is rejected by the wiring and accepted without that one copy.
 
@@ -432,7 +432,7 @@ Lean (tested on random blocks). Zero knowledge: none.
 
 The argument is `crates/dsig-twist` with `notes/twist.md` and
 `lean/Dsig/Piop/Twist*.lean`, built by the `dsig-twist` lane. This lane's part is the adapter
-`crates/dsig-spine/src/twist.rs` and the way the slice uses it.
+`crates/dsig-slab/src/twist.rs` and the way the slice uses it.
 
 **Why Twist** (Setty–Thaler, ePrint 2025/105) and not timestamp checking (Blum et al., Spice).
 Timestamps need an order on integers, so a range check per access, and a grand product; neither
@@ -457,7 +457,7 @@ proving.
 **Soundness.** `Dsig.Piop.Twist.twist_identities_iff` (the pointwise identities are memory
 consistency) and `twist_read_write_zero_check` (the error of the batched zero-check), by the
 Twist lane; see `notes/twist.md` for what is open there. Teeth on the spine
-(`crates/dsig-spine/tests/spine.rs`): a wrong read value, a stale read, a read of an unwritten
+(`crates/dsig-slab/tests/slab.rs`): a wrong read value, a stale read, a read of an unwritten
 cell that claims a value (accepted only by a verifier told that initial image), and a flipped
 address bit, each rejected by the Twist verifier.
 
@@ -964,9 +964,9 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved; its sumcheck composition as in `notes/twist.md` |
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
 | 15 | deferred public columns | `prove_deferring` | tested |
-| 16 | `F_p` claims ⟸ one `E`-claim per table point (SHA-256 only) | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
-| 16b | the gate rows hold ⟸ the zero-check's claims | `crates/dsig-spine/src/circuit.rs` | tested; open in Lean |
-| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved; its sumcheck tested, open in Lean |
+| 16 | `F_p` claims ⟸ one `E`-claim per table point (SHA-256 only) | `crates/dsig-slab/src/piop.rs`, BitZ bridge | tested; open in Lean |
+| 16b | the gate rows hold ⟸ the zero-check's claims | `crates/dsig-slab/src/circuit.rs` | tested; open in Lean |
+| 17 | wiring holds ⟸ its claim | `crates/dsig-slab/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved; its sumcheck tested, open in Lean |
 | 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved |
 | 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved |
 | 20 | the batched statement ⟸ `BinPcs` accepts | `crates/dsig-binfield/src/pcs.rs` | not proved in Lean |

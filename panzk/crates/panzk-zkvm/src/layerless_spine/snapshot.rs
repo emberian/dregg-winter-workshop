@@ -1,4 +1,4 @@
-//! Canonical persistent state of a `LayerlessSpineHost` for `DRGSPNS1`.
+//! Canonical persistent state of a `LayerlessSpineHost` (`SPNSNAP1`).
 
 use super::*;
 use crate::spine_sheetpan::SHEETPAN_CURSOR_BYTES;
