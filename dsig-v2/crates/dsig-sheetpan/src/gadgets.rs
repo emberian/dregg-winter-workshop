@@ -3356,7 +3356,7 @@ mod tests {
             let mut tv_u = BinTranscript::new(b"kg-compact");
             let mut sv_u = dsig_slab::SlabVerifier::new(c_layout, &op_u.commitment, dsig_binfield::BinTarget::Classical128, b"kg", &mut tv_u).unwrap();
             sv_u.run(&uni, &pr_u, &mut tv_u).unwrap();
-            sv_u.finish(&op_u.pcs, &mut tv_u).unwrap();
+            sv_u.finish(&op_u, &mut tv_u).unwrap();
         }
 
         // 2b. Collapsed single-block sumcheck boundary lanes (all 5 kinds: deg2, deg2_lag, gruen, deg3, deg4)!

@@ -2019,7 +2019,7 @@ mod tests {
 
         let mut tv = BinTranscript::new(b"self-shout-test");
         let mut sv = SlabVerifier::new(s.layout.clone(), &opening.commitment, BinTarget::Classical128, b"st", &mut tv).unwrap();
-        let outcome = sv.run(&s.co, &decoded, &mut tv).and_then(|()| sv.finish(&opening.pcs, &mut tv).map_err(SlabError::Pcs));
+        let outcome = sv.run(&s.co, &decoded, &mut tv).and_then(|()| sv.finish(&opening, &mut tv).map_err(SlabError::from));
         (outcome, bytes.len())
     }
 

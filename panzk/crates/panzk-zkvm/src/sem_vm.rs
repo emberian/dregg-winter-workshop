@@ -2812,7 +2812,7 @@ impl SemVmProgram {
         let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
-        sv.finish(&proof.opening.pcs, &mut t)
+        sv.finish(&proof.opening, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
@@ -3774,7 +3774,7 @@ mod tests {
             let mut t = BinTranscript::new(b"exec-link-only");
             let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
             sv.run(&co, &proof, &mut t).map_err(|x| format!("{x:?}"))?;
-            sv.finish(&opening.pcs, &mut t).map_err(|x| format!("{x:?}"))
+            sv.finish(&opening, &mut t).map_err(|x| format!("{x:?}"))
         };
         let rejected = |e: &SemExecution| {
             assert!(run(e).is_err());

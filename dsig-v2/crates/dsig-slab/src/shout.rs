@@ -1766,7 +1766,7 @@ mod tests {
             let mut tv = BinTranscript::new(b"test-shout-plain");
             let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
-            sv.finish(&opening.pcs, &mut tv).unwrap();
+            sv.finish(&opening, &mut tv).unwrap();
 
             // Mutated lookup value must be rejected!
             let mut bad_words = words;

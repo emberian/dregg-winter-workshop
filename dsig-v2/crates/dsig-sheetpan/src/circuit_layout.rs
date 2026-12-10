@@ -989,6 +989,7 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
 
     let opening = SlabOpening {
         commitment: BinCommitment { root: root0 },
+        batch: None,
         pcs: BinPcsProof {
             lane_evals: vec![[BinExt::ZERO; 64]],
             ring_sumcheck: vec![[BinExt::ZERO; 2]; STEP_WORD_VARS],
@@ -1044,6 +1045,7 @@ pub fn record_parent_transcript(
     let keccak_unpacked = unpack_turboshake12_gkr_proof(&parent.keccak).ok_or("bad keccak proof")?;
     if keccak_unpacked.log_instances != STEP_KECCAK_LOG_INSTANCES
         || keccak_unpacked.layers.len() != KECCAK_GKR_LAYERS
+        || parent.opening.batch.is_some()
         || parent.opening.pcs.lane_evals.len() != 1
         || parent.opening.pcs.inner_roots.len() != 1
         || parent.opening.pcs.final_coeffs.len() != (1 << STEP_FINAL_VARS)

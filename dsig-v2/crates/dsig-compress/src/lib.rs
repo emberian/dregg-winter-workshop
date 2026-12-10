@@ -6,7 +6,7 @@
 //! proof. [`wrap`] commits the same table as an `Akita` bit column instead and replaces the
 //! opening by three steps on one transcript:
 //!
-//! * [`batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim, or
+//! * [`dsig_slab::claim_batch`]: the `GF(2^320)` claims on the table (two GKR boundaries and the wiring claim, or
 //!   arbitrary `dsig-slab` coprocessor claims via [`SlabAkitaProof`]) become one claim at a fresh
 //!   point, by a degree-2 sumcheck;
 //! * [`bridge`]: that claim crosses to `Fp61` as integer counts whose parities are checked in
@@ -25,14 +25,13 @@
 
 #![deny(warnings)]
 
-pub mod batch;
 pub mod bridge;
 pub mod labinius71;
 pub mod leanxmss;
 pub mod slab_circuit_slbz;
 pub mod wrap;
 
-pub use batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
+pub use dsig_slab::claim_batch::{BinClaim, ClaimBatchError, ClaimBatchProof, prove_claim_batch, verify_claim_batch};
 pub use bridge::{
     BridgeClaim, BridgeError, BridgeProof, prove_bridge, prove_bridge_with_masks,
     sample_bridge_masks, verify_bridge,

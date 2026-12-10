@@ -878,6 +878,6 @@ mod tests {
         let mut tv2 = BinTranscript::new(b"rf-uni");
         let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Classical128, b"rf", &mut tv2).unwrap();
         sv.run(&uni, &uproof, &mut tv2).unwrap();
-        sv.finish(&op.pcs, &mut tv2).unwrap();
+        sv.finish(&op, &mut tv2).unwrap();
     }
 }

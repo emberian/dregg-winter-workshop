@@ -1210,7 +1210,7 @@ impl CompiledZkvmProgram {
             coprocessor: "wiring".into(),
             reason: format!("{e:?}"),
         })?;
-        v.finish(&proof.opening.pcs, &mut t).map_err(|e| BundleError::Opening(format!("{e:?}")))
+        v.finish(&proof.opening, &mut t).map_err(|e| BundleError::Opening(format!("{e:?}")))
     }
 
     fn zk_parts(&self) -> Result<(XorAndZkCo<'_>, Vec<XorAndZkCo<'_>>, &TwistZkCo), BundleError> {
@@ -2038,7 +2038,7 @@ pub fn verify_word_bundle(
         coprocessor: "wiring".into(),
         reason: format!("{e:?}"),
     })?;
-    sv.finish(&proof.opening.pcs, &mut t)
+    sv.finish(&proof.opening, &mut t)
         .map_err(|e| BundleError::Opening(format!("{e:?}")))
 }
 

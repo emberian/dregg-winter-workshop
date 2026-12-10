@@ -417,7 +417,7 @@ mod sponge_tests {
         let mut tv = BinTranscript::new(b"sponge-test");
         let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
         sv.run(co, &decoded, &mut tv)?;
-        sv.finish(&opening.pcs, &mut tv).map_err(SlabError::Pcs)?;
+        sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
         Ok(bytes.len())
     }
 
@@ -484,7 +484,7 @@ mod sponge_tests {
         let mut tv = BinTranscript::new(b"bare");
         let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
         sv.run(&co.keccak, &proof, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
     }
 
     /// Absorbed with SHA3's `0x06` while the statement says Keccak-256's `0x01`: rejected.

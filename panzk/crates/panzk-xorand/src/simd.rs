@@ -896,7 +896,7 @@ mod tests {
         Shout(SlabError<dsig_slab::SelfShoutError>),
         Sponge(SlabError<dsig_slab::SpongeError>),
         Wiring(SlabError<dsig_slab::WiringError>),
-        Opening(dsig_binfield::BinPcsError),
+        Opening(dsig_slab::OpeningError),
     }
 
     /// The verifier, from bytes alone; the time of decoding and of each component.
@@ -926,7 +926,7 @@ mod tests {
         lap(3);
         sv.run(wiring, &p4, &mut t).map_err(Reject::Wiring)?;
         lap(4);
-        sv.finish(&opening.pcs, &mut t).map_err(Reject::Opening)?;
+        sv.finish(&opening, &mut t).map_err(Reject::Opening)?;
         lap(5);
         Ok(times)
     }

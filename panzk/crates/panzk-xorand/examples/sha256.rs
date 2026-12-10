@@ -92,7 +92,7 @@ fn xorand(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
-        v.finish(&opening.pcs, &mut t).unwrap();
+        v.finish(&opening, &mut t).unwrap();
         let verify = start.elapsed();
         out.push(Run { prove, co: co_time, open, verify, bytes: [sha.byte_len(), wire.byte_len(), opening.byte_len()] });
     }
@@ -137,7 +137,7 @@ fn fp(block: &[u8; 64], h: &[u32; 8], runs: usize) {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
-        v.finish(&opening.pcs, &mut t).unwrap();
+        v.finish(&opening, &mut t).unwrap();
         let verify = start.elapsed();
         out.push(Run { prove, co: co_time, open, verify, bytes: [sha.byte_len(), wire.byte_len(), opening.byte_len()] });
     }

@@ -587,7 +587,7 @@ pub fn verify_blake3_compress(
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    verifier.finish(&proof.opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    verifier.finish(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
 }
 
 fn zk_blake3_layout() -> Result<Layout, String> {

@@ -2264,7 +2264,7 @@ mod tests {
         let mut tv = BinTranscript::new(b"re-uni");
         let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Classical128, b"re", &mut tv).unwrap();
         sv.run(&uni, &uproof, &mut tv).unwrap();
-        sv.finish(&op.pcs, &mut tv).unwrap();
+        sv.finish(&op, &mut tv).unwrap();
     }
 
     #[test]
@@ -2418,7 +2418,7 @@ mod tests {
         let mut tv = BinTranscript::new(b"cb-sqz");
         let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"cs", &mut tv).unwrap();
         sv.run(&uni, &pr, &mut tv).unwrap();
-        sv.finish(&op.pcs, &mut tv).unwrap();
+        sv.finish(&op, &mut tv).unwrap();
 
         // Tampering 1 bit of a squeezed challenge must fail BOTH `check_witness` AND `UnifiedStepCo::verify`!
         let mut bad_words = words.clone();

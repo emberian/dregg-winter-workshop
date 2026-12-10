@@ -964,6 +964,77 @@ fn prove_product_sumcheck_gf64(
     (msgs, point, p_cur[0])
 }
 
+/// The 64 lane evaluations `s_u = m~(u, z_hi) = sum_y eq(z_hi, y) bit_u(word(y))` of a packed bit
+/// table of `n_words = 2^z_hi.len()` words. A table point `z` has `m~(z) = sum_u eq(z[..6], u) s_u`.
+///
+/// One pass over the blocks of `lo_len` words on which `eq(z_hi, .)` does not vanish
+/// ([`StreamingEq`]: `eq(z_hi, y) = lo(y mod lo_len) scale(y / lo_len)`). Within a block the
+/// words are read 4 at a time through a 16-entry subset table of `lo` per group position, built
+/// once; all-zero groups are skipped, and the block's 64 sums are multiplied by its scale once.
+pub fn lane_evals(n_words: usize, word: impl Fn(usize) -> u64 + Sync, z_hi: &[BinExt]) -> [BinExt; 64] {
+    const G: usize = 4;
+    assert_eq!(n_words, 1usize << z_hi.len(), "one word per point of the high cube");
+    let eq_hi = StreamingEq::new(z_hi);
+    let lo = eq_hi.lo_table();
+    let lo_len = lo.len();
+    if lo_len < G {
+        let mut acc = [BinExt::ZERO; 64];
+        for y in 0..n_words {
+            let e = eq_hi.eval_at(y);
+            let mut w = word(y);
+            while w != 0 {
+                acc[w.trailing_zeros() as usize] ^= e;
+                w &= w - 1;
+            }
+        }
+        return acc;
+    }
+    let groups = lo_len / G;
+    let mut tabs = vec![[BinExt::ZERO; 1 << G]; groups];
+    for (g, tab) in tabs.iter_mut().enumerate() {
+        for m in 1usize..1 << G {
+            tab[m] = tab[m & (m - 1)] ^ lo[G * g + m.trailing_zeros() as usize];
+        }
+    }
+    par::fold_range(
+        n_words / lo_len,
+        1,
+        || [BinExt::ZERO; 64],
+        |mut acc, blk| {
+            let scale = eq_hi.block_scale(blk);
+            if scale == BinExt::ZERO {
+                return acc;
+            }
+            let base = blk * lo_len;
+            let mut part = [BinExt::ZERO; 64];
+            let mut any = false;
+            for (g, tab) in tabs.iter().enumerate() {
+                let w: [u64; G] = core::array::from_fn(|k| word(base + G * g + k));
+                if w.iter().all(|&x| x == 0) {
+                    continue;
+                }
+                any = true;
+                for (u, slot) in part.iter_mut().enumerate() {
+                    let m = ((w[0] >> u) & 1) | (((w[1] >> u) & 1) << 1) | (((w[2] >> u) & 1) << 2) | (((w[3] >> u) & 1) << 3);
+                    *slot ^= tab[m as usize];
+                }
+            }
+            if any {
+                for (a, p) in acc.iter_mut().zip(&part) {
+                    *a ^= scale * *p;
+                }
+            }
+            acc
+        },
+        |mut a, b| {
+            for u in 0..64 {
+                a[u] ^= b[u];
+            }
+            a
+        },
+    )
+}
+
 enum OpenPow<'a> {
     Internal,
     External(&'a [u8]),
@@ -1097,75 +1168,10 @@ fn open_pre_and_post(
     bind_pcs_statement(params, &state.commitment, claims, t)?;
     let n_words = 1usize << params.word_vars;
 
-    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i` using streaming factored `eq`
-    //    (at most 80 KiB auxiliary RAM per claim instead of a full `2^(n - 6)` `eq_table`).
+    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i` ([`lane_evals`]).
     let mut lane_evals = Vec::with_capacity(claims.len());
     for (z, _) in claims {
-        let eq_hi = StreamingEq::new(&z[6..]);
-        let lo_tab = eq_hi.lo_table();
-        let lo_vars = eq_hi.lo_vars();
-        let lo_mask = eq_hi.lo_len() - 1;
-        // Group 8 words at a time with a 256-entry XOR subset table of `eq_hi` (scaled once per
-        // 8-word group when aligned within a single `lo_len` block).
-        let s_vec = par::fold_range(
-            n_words.div_ceil(8),
-            64,
-            || [BinExt::ZERO; 64],
-            |mut acc, g| {
-                let lo = 8 * g;
-                let hi = (lo + 8).min(n_words);
-                let mut sums = [BinExt::ZERO; 256];
-                if hi - lo == 8 && lo_vars >= 3 {
-                    let blk_scale = eq_hi.block_scale(lo >> lo_vars);
-                    if blk_scale == BinExt::ZERO {
-                        return acc;
-                    }
-                    let sub_lo = lo & lo_mask;
-                    for m in 1usize..256 {
-                        let b = m.trailing_zeros() as usize;
-                        sums[m] = sums[m & (m - 1)] ^ lo_tab[sub_lo + b];
-                    }
-                    let mut words = [0u64; 8];
-                    for (k, o) in words.iter_mut().enumerate() {
-                        *o = state.words[lo + k].0;
-                    }
-                    for u in 0..64 {
-                        let mut mask = 0usize;
-                        for k in 0..8 {
-                            mask |= (((words[k] >> u) & 1) as usize) << k;
-                        }
-                        if mask != 0 {
-                            acc[u] ^= blk_scale * sums[mask];
-                        }
-                    }
-                } else {
-                    for m in 1usize..1 << (hi - lo) {
-                        let b = m.trailing_zeros() as usize;
-                        sums[m] = sums[m & (m - 1)] ^ eq_hi.eval_at(lo + b);
-                    }
-                    let mut words = [0u64; 8];
-                    for (k, o) in words.iter_mut().take(hi - lo).enumerate() {
-                        *o = state.words[lo + k].0;
-                    }
-                    for u in 0..64 {
-                        let mut mask = 0usize;
-                        for k in 0..(hi - lo) {
-                            mask |= (((words[k] >> u) & 1) as usize) << k;
-                        }
-                        if mask != 0 {
-                            acc[u] ^= sums[mask];
-                        }
-                    }
-                }
-                acc
-            },
-            |mut a, b| {
-                for u in 0..64 {
-                    a[u] ^= b[u];
-                }
-                a
-            },
-        );
+        let s_vec = self::lane_evals(n_words, |w| state.words[w].0, &z[6..]);
         t.absorb_ext(b"binpcs/lanes", &s_vec);
         lane_evals.push(s_vec);
     }

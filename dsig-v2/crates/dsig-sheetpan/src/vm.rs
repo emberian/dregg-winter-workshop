@@ -2585,6 +2585,6 @@ mod tests {
         let mut tv = BinTranscript::new(b"vm-mb-test");
         let mut sv = SlabVerifier::new(layout, &op.commitment, BinTarget::Classical128, b"vm", &mut tv).unwrap();
         sv.run(&uni, &proof, &mut tv).unwrap();
-        sv.finish(&op.pcs, &mut tv).unwrap();
+        sv.finish(&op, &mut tv).unwrap();
     }
 }

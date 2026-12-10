@@ -399,7 +399,7 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
     sv.run(&uni_co, &proof.unified, &mut t)
         .map_err(|e| StepError::Verifier(format!("unified verify failed: {e:?}")))?;
 
-    sv.finish(&proof.opening.pcs, &mut t)
+    sv.finish(&proof.opening, &mut t)
         .map_err(|e| StepError::Verifier(format!("pcs verify failed: {e:?}")))?;
     Ok(())
 }
