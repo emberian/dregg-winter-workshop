@@ -661,8 +661,9 @@ def kprod {α : Type} (univ : List α) : Nat → List (List α)
   | 0 => [[]]
   | n + 1 => univ.flatMap fun x => (kprod univ n).map (x :: ·)
 
-/-- All `r × blocks` `VoleHash` keys over `BinExt320`: `|keys| = (2^320)^(blocks * r)`. -/
-def voleHashKeys (blocks r : Nat) : List (List (List BinExt320)) :=
+/-- All `r × blocks` `VoleHash` keys over `BinExt320`: `|keys| = (2^320)^(blocks * r)`. Never
+evaluated (`noncomputable`: built from `BinExt320.elems`). -/
+noncomputable def voleHashKeys (blocks r : Nat) : List (List (List BinExt320)) :=
   kprod (kprod BinExt320.elems blocks) r
 
 private theorem length_flatMap_const {α β : Type} (f : α → List β) (k : Nat)

@@ -117,8 +117,9 @@ instance instLawfulIntegralDomain : LawfulIntegralDomain GF2_64 :=
 
 /-! ## The field -/
 
-/-- All `2^64` elements (never evaluated). -/
-def elems : List GF2_64 := (List.range (2 ^ 64)).map ofNat
+/-- All `2^64` elements (never evaluated). `noncomputable`, with the field instance built from it:
+compiled code would build them when any program importing this module starts. -/
+noncomputable def elems : List GF2_64 := (List.range (2 ^ 64)).map ofNat
 
 theorem length_elems : elems.length = 2 ^ 64 := by rw [elems, List.length_map, List.length_range]
 
@@ -149,9 +150,13 @@ theorem nodup_elems : elems.Nodup :=
 /-- `GF2_64::inverse`: `a^(2^64 - 2)`, and `0⁻¹ = 0`. -/
 def inv (a : GF2_64) : GF2_64 := if a = zero then zero else powBin a (2 ^ 64 - 2)
 
-instance instLawfulField : LawfulField GF2_64 :=
-  fieldOfFinite elems nodup_elems mem_elems inv (by rw [inv, ite_eq_left rfl])
-    (fun a ha => by rw [inv, ite_eq_right ha, powBin_eq, length_elems])
+/-- `inv` is the data; `elems` (a finite field has `a^(N-2) = a⁻¹`) enters only the proof, so no
+compiled code mentions it. -/
+instance instLawfulField : LawfulField GF2_64 where
+  inv := inv
+  inv_zero := by rw [inv, ite_eq_left rfl]
+  mul_inv_cancel := (fieldOfFinite elems nodup_elems mem_elems inv (by rw [inv, ite_eq_left rfl])
+    (fun a ha => by rw [inv, ite_eq_right ha, powBin_eq, length_elems])).mul_inv_cancel
 
 end GF2_64
 

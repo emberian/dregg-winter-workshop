@@ -71,8 +71,9 @@ end BenOrCard
 
 namespace Fp61Elems
 
-/-- All `p61` elements. Proofs use its shape; nothing evaluates it. -/
-def elems : List Fp61 := (List.range p61).map Fp61.ofNat
+/-- All `p61` elements. Proofs use its shape; nothing evaluates it. `noncomputable`: compiled code
+would build all `2^61 - 1` of them when a program that imports this module starts. -/
+noncomputable def elems : List Fp61 := (List.range p61).map Fp61.ofNat
 
 theorem length_elems : elems.length = p61 := by simp [elems]
 

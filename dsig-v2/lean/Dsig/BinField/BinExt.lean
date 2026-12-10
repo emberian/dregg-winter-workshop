@@ -82,8 +82,8 @@ instance instLawfulIntegralDomain : LawfulIntegralDomain BinExt320 :=
 
 /-! ## The field -/
 
-/-- All `2^320` elements (never evaluated). -/
-def elems : List BinExt320 := K.elems mExt GF2_64.elems
+/-- All `2^320` elements (never evaluated; `noncomputable`, as `GF2_64.elems`). -/
+noncomputable def elems : List BinExt320 := K.elems mExt GF2_64.elems
 
 theorem length_elems : elems.length = 2 ^ 320 := by
   rw [elems, K.length_elems, GF2_64.length_elems, ← Nat.pow_mul,
@@ -97,9 +97,12 @@ theorem mem_elems (a : BinExt320) : a ∈ elems := K.mem_elems mExt GF2_64.mem_e
 through the norm to `GF2_64`). -/
 def inv (a : BinExt320) : BinExt320 := if a = zero then zero else powBin a (2 ^ 320 - 2)
 
-instance instLawfulField : LawfulField BinExt320 :=
-  fieldOfFinite elems nodup_elems mem_elems inv (by rw [inv, ite_eq_left rfl])
-    (fun a ha => by rw [inv, ite_eq_right ha, powBin_eq, length_elems])
+/-- `inv` is the data; `elems` enters only the proof, so no compiled code mentions it. -/
+instance instLawfulField : LawfulField BinExt320 where
+  inv := inv
+  inv_zero := by rw [inv, ite_eq_left rfl]
+  mul_inv_cancel := (fieldOfFinite elems nodup_elems mem_elems inv (by rw [inv, ite_eq_left rfl])
+    (fun a ha => by rw [inv, ite_eq_right ha, powBin_eq, length_elems])).mul_inv_cancel
 
 end BinExt320
 
