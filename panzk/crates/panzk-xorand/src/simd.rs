@@ -645,7 +645,7 @@ mod tests {
     use dsig_binfield::BinTarget;
     use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, Variant};
     use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
-    use dsig_slab::wiring::{Wiring, WiringProof};
+    use dsig_slab::wiring::{Wiring, WiringPart, WiringProof};
     use dsig_slab::{SlabError, SlabOpening, SlabProver, SlabVerifier};
     use std::time::{Duration, Instant};
 
@@ -1057,13 +1057,17 @@ mod tests {
         assert!(WiringProof::from_bytes(&[p.wiring.as_slice(), &[0]].concat()).is_none());
         let mut lie = p.wiring.clone();
         lie[0] ^= 1;
-        assert!(WiringProof::from_bytes(&lie).is_none(), "round count disagrees with the length");
-        // A golden vector of the layout: one round, `c0 = 1`, `c2 = basis(64)`, `value = 0`.
-        let golden = WiringProof { rounds: vec![[BinExt::ONE, BinExt::basis(64)]], value: BinExt::ZERO };
-        let mut want = vec![0u8; 124];
+        assert!(WiringProof::from_bytes(&lie).is_none(), "part count disagrees with the length");
+        // A golden vector of the layout: one block part with `sum = 0`, one round `c0 = 1`,
+        // `c2 = basis(64)`, and `value = 0`: `u32 parts | u32 rounds | sum | c0 | c2 | value`.
+        let golden = WiringProof {
+            parts: vec![WiringPart { sum: BinExt::ZERO, rounds: vec![[BinExt::ONE, BinExt::basis(64)]], value: BinExt::ZERO }],
+        };
+        let mut want = vec![0u8; 4 + 4 + 4 * 40];
         want[0] = 1;
         want[4] = 1;
-        want[4 + 40 + 8] = 1;
+        want[8 + 40] = 1;
+        want[8 + 80 + 8] = 1;
         assert_eq!(golden.to_bytes(), want);
         assert_eq!(WiringProof::from_bytes(&want), Some(golden));
     }
