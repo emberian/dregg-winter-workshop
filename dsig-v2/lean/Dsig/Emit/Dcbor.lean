@@ -77,9 +77,14 @@ def insertMapEntry (k v : Cbor) : List (Cbor × Cbor) → List (Cbor × Cbor)
 def mkCanonicalMap : List (Cbor × Cbor) → Cbor
   | kvs => .map (kvs.foldr (fun (k, v) acc => insertMapEntry k v acc) [])
 
+/-- `(r.take k).length < k` says `r` is shorter than `k` without walking all of `r`; the decoder
+asks it once per head, so asking `r.length` made decoding quadratic in the input. -/
+theorem take_length_lt_iff {α : Type} (r : List α) (k : Nat) : (r.take k).length < k ↔ r.length < k := by
+  simp only [List.length_take]; omega
+
 /-- `k`-byte argument, rejected when it would have fit a shorter head (`< lo`). -/
 def arg (k lo : Nat) (r : List UInt8) : Option (Nat × List UInt8) :=
-  if r.length < k then none
+  if (r.take k).length < k then none
   else if fromBE (r.take k) < lo then none
   else some (fromBE (r.take k), r.drop k)
 
@@ -184,9 +189,9 @@ def dec : Nat → Dec
     | some (maj, n, r) =>
       if maj = 0 then some (.uint n, r)
       else if maj = 1 then some (.nint n, r)
-      else if maj = 2 then (if r.length < n then none else some (.bytes (r.take n), r.drop n))
+      else if maj = 2 then (if (r.take n).length < n then none else some (.bytes (r.take n), r.drop n))
       else if maj = 3 then
-        (if r.length < n then none
+        (if (r.take n).length < n then none
          else if isValidUtf8 (r.take n) then some (.text (r.take n), r.drop n)
          else none)
       else if maj = 4 then (decL (dec f) n r).map fun (xs, r') => (.array xs, r')
@@ -331,7 +336,7 @@ theorem be_fromBE : ∀ l : List UInt8, be l.length (fromBE l) = l
 theorem arg_be (k lo n : Nat) (r : List UInt8) (hlo : lo ≤ n) (hn : n < 256 ^ k) :
     arg k lo (be k n ++ r) = some (n, r) := by
   have hl := be_length k n
-  simp only [arg, List.length_append, hl]
+  simp only [arg, take_length_lt_iff, List.length_append, hl]
   rw [ite_eq_right (by omega), List.take_left' hl, List.drop_left' hl, fromBE_be, Nat.mod_eq_of_lt hn,
     ite_eq_right (by omega)]
 
@@ -345,7 +350,7 @@ theorem arg_inv (k lo n : Nat) (r r' : List UInt8) (h : arg k lo r = some (n, r'
     · rename_i h1 h2
       simp only [Option.some.injEq, Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      have hlen : (r.take k).length = k := by simp [List.length_take]; omega
+      have hlen : (r.take k).length = k := by have := List.length_take_le k r; omega
       refine ⟨?_, by omega, ?_⟩
       · have := be_fromBE (r.take k)
         rw [hlen] at this
@@ -534,7 +539,7 @@ theorem dec_good : ∀ f, Good (dec f) := by
         · cases h
         · rename_i hl
           simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-          have hlen : (r0.take n).length = n := by simp [List.length_take]; omega
+          have hlen : (r0.take n).length = n := by have := List.length_take_le n r0; omega
           simp [enc, WF, hlen, hn, List.append_assoc]
       split at h
       · rename_i e; subst e
@@ -544,7 +549,7 @@ theorem dec_good : ∀ f, Good (dec f) := by
           split at h
           · rename_i hutf
             simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-            have hlen : (r0.take n).length = n := by simp [List.length_take]; omega
+            have hlen : (r0.take n).length = n := by have := List.length_take_le n r0; omega
             simp [enc, WF, hlen, hn, hutf, List.append_assoc]
           · cases h
       split at h
@@ -623,14 +628,12 @@ theorem dec_compl : ∀ f, Compl (dec f) f := by
     | bytes b =>
       simp only [WF, decide_eq_true_eq] at hw
       have hh := decHead_head 2 b.length (b ++ r) (by omega) hw
-      have hl : ¬ (b ++ r).length < b.length := by rw [List.length_append]; omega
-      simp only [enc, List.append_assoc, dec, hh, hl, Nat.reduceEqDiff, ↓reduceIte,
+      simp only [enc, List.append_assoc, dec, hh, Nat.lt_irrefl, Nat.reduceEqDiff, ↓reduceIte,
         List.take_left' rfl, List.drop_left' rfl]
     | text b =>
       simp only [WF, Bool.and_eq_true, decide_eq_true_eq] at hw
       have hh := decHead_head 3 b.length (b ++ r) (by omega) hw.1
-      have hl : ¬ (b ++ r).length < b.length := by rw [List.length_append]; omega
-      simp only [enc, List.append_assoc, dec, hh, hl, Nat.reduceEqDiff, ↓reduceIte,
+      simp only [enc, List.append_assoc, dec, hh, Nat.lt_irrefl, Nat.reduceEqDiff, ↓reduceIte,
         List.take_left' rfl, List.drop_left' rfl, hw.2]
     | array xs =>
       simp only [WF, Bool.and_eq_true, decide_eq_true_eq] at hw
