@@ -15,8 +15,9 @@ reserve projection on `S_floor * S_ext`, and constitutional upgrade rules:
      (`openWeights_unique_next_thought`) backed by a bonded, unslashed `DreggWorker` `ScanSlash`
      receipt. Defeats **Rerolling Keepers & Frontier Grinders**!
    - **Frontier API zkTLS (`frontierZkTls`):** Ticketed `(t, N)` Threshold Deferred-Decryption
-     Notary lease (`panzk-zktls::threshold_notary`) for `(agentId, episodeSeq)`: pins
-     `temperature = 0` in the canonical request JSON, locks a keeper `leaseBond` forfeited on
+     Notary lease (`panzk-zktls::threshold_notary`) for `(agentId, episodeSeq)`: pins a positive
+     `temperature` in the canonical request JSON (never `0`: a deterministic request lets the
+     keeper preview the completion on its own key and discard it), locks a keeper `leaseBond` forfeited on
      abandon (`forfeitAbandonedLease`), and withholds `SATS_0` until `t` notaries attest
      `(episodeSeq, reqDigest, respDigest)` so a keeper CANNOT peek-and-discard completions for
      free! Includes **constitutional dormancy fallback** (`fallbackAfterDormancy` after
@@ -202,7 +203,11 @@ structure FrontierNotaryProof where
   episodeSeq : Nat
   promptHash : Nat
   respDigest : Nat
-  tempZeroPinned : Bool
+  /-- The attested request pins a positive, finite `temperature`: ordinary sampling, which the keeper
+  cannot shadow-preview. `panzk_zkvm::commons_mind::validate_frontier_http11_request` refuses
+  `temperature: 0` and a missing or non-positive one, as `veil/CommonsMind/CognitionAntiReroll.lean`
+  requires (`panzk/docs/DRIFT_LEDGER.md`, C-1). -/
+  positiveTemperaturePinned : Bool
   satsDeferredReleased : Bool
   validNotarySigs : Nat
   deriving DecidableEq, Repr
@@ -211,7 +216,7 @@ def FrontierNotaryProof.valid (P : CMParams) (expectedEpisode expectedPrompt : N
     (p : FrontierNotaryProof) : Bool :=
   decide (p.episodeSeq = expectedEpisode) &&
   decide (p.promptHash = expectedPrompt) &&
-  p.tempZeroPinned &&
+  p.positiveTemperaturePinned &&
   p.satsDeferredReleased &&
   decide (0 < P.notaryThreshold) &&
   decide (P.notaryThreshold ≤ p.validNotarySigs) &&
@@ -835,7 +840,7 @@ def bfsActions (P : CMParams) (s : CMState) : List CMAction :=
 /-- Adversarial actions checked at EVERY reachable state `s`:
 1. Unpaid mail-pump (`gasPaid = 0`) and external-mail treasury spend (`proposedSpend = 1`);
 2. Frontier-grinding / unsealed open-weights step + prompt/seed mismatch + unbonded/slashed worker;
-3. Frontier zkTLS sub-threshold notary (`t - 1`), non-`temp=0`, un-deferred `SATS_0`, wrong lease holder;
+3. Frontier zkTLS sub-threshold notary (`t - 1`), no positive temperature, un-deferred `SATS_0`, wrong lease holder;
 4. Adversarial model overspend (`maxEpochSpend + 1 = 4`) & floor-reserve breach (`vaultFree` drain). -/
 def adversarialActions (P : CMParams) (s : CMState) : List CMAction :=
   let m := match s.phase with
@@ -999,7 +1004,7 @@ def buggyMailPumpDrainsVault (P : CMParams) (s : CMState) : CMAction → StepOut
     cmStep mcParamsFrontier (CMState.init mcParamsFrontier) (.postMail 0 0) =
       .refused .insufficientMailGas := rfl
 
-#tooth tooth_frontier_subthreshold_or_unpinned_temp_refused :
+#tooth tooth_frontier_subthreshold_or_deterministic_temp_refused :
     let s1 := cmNext mcParamsFrontier (CMState.init mcParamsFrontier) (.acquireNotaryLease 0)
     let pr := canonicalPrompt s1.constitutionId s1.cortexHash 0 0
     cmStep mcParamsFrontier s1
