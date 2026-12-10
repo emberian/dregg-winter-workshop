@@ -2473,6 +2473,12 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if cap.grant.root != call.root {
                     return Err(AuthFailure::NoCapability);
                 }
+                // `CapGraph.slotCtx` builds a context only from a grant whose slice ends within a
+                // word (`AuthCtx.no_wrap`); every grant of a chain or a folded proof attenuates
+                // the root's own grant, and so must the grant of a slot.
+                if !cap.grant.attenuates(&AuthGrant::own(call.root)) {
+                    return Err(AuthFailure::NotAnAttenuation);
+                }
                 cap.grant.clone()
             }
         };
@@ -5462,11 +5468,18 @@ impl CapTable {
     }
 
     /// The capabilities objects hold before any turn: each grant in a slot of its holder.
-    /// `None` when a grant is not its node's or two share a slot.
+    /// `None` when a grant is not its node's, two share a slot, or a grant's slice does not end
+    /// within a word. Turns keep that last property (`mint` puts the actor's own grant,
+    /// `delegate` an attenuation), so every slot's grant can make a call context
+    /// (`CapSys.run_slicesFit`, `CapGraph.slotCtx`).
     pub fn genesis(endowments: &[(PrincipalId, u32, AuthGrant)]) -> Option<Self> {
         let mut table = Self::new();
         for (holder, slot, grant) in endowments {
-            if grant.holder != *holder || *slot >= CAP_NODE_SLOTS || table.slot(*holder, *slot).is_some() {
+            if grant.holder != *holder
+                || *slot >= CAP_NODE_SLOTS
+                || table.slot(*holder, *slot).is_some()
+                || grant.slice_end().is_none()
+            {
                 return None;
             }
             table.put(*holder, *slot, Vec::new(), grant.clone());
@@ -7688,6 +7701,35 @@ mod tests {
         assert!(h.caps().slot(CAROL, 0).is_none());
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 60);
         assert!(h.verify_log());
+    }
+
+    /// Drift B-1 (`panzk/docs/DRIFT_LEDGER.md`): a slot's grant whose slice wraps past `2^64`
+    /// makes no call context, as `CapGraph.slotCtx` requires `sliceHi < 2^64`.
+    #[test]
+    fn a_slot_grant_whose_slice_wraps_makes_no_call_context() {
+        let wrapping = AuthGrant { offset: u64::MAX - 99, ..bob_tab_grant(CAROL, 200) };
+        assert_eq!(wrapping.slice_end(), None);
+        assert!(CapTable::genesis(&[(CAROL, 0, wrapping.clone())]).is_none());
+        let fitting = AuthGrant { offset: u64::MAX - 200, ..bob_tab_grant(CAROL, 200) };
+        assert!(CapTable::genesis(&[(CAROL, 0, fitting)]).is_some());
+
+        // A table that holds one anyway (built past `genesis`) does not authorize through it.
+        let (mut h, k) = cap_host();
+        h.caps.put(CAROL, 3, Vec::new(), wrapping);
+        let call = slot_settle(&h, &k, CAROL, 3, 60);
+        assert_eq!(h.submit(&call).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::NotAnAttenuation)));
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+
+        // Nor does a snapshot carry one back in, while the same snapshot with a fitting grant in
+        // that slot loads.
+        let host_id = h.host_id;
+        assert!(h.bind_pay_vaults(host_id));
+        let fitting = AuthGrant { offset: u64::MAX - 200, ..bob_tab_grant(CAROL, 200) };
+        let mut fits = h.clone();
+        fits.caps.put(CAROL, 3, Vec::new(), fitting);
+        assert!(BushelHost::from_snapshot_bytes(&fits, &fits.snapshot_bytes().unwrap()).is_ok());
+        let loaded = BushelHost::from_snapshot_bytes(&h, &h.snapshot_bytes().unwrap()).map(|_| ());
+        assert!(matches!(loaded, Err(crate::spined::SpinedError::Malformed("invalid capability slot"))));
     }
 
     #[test]
