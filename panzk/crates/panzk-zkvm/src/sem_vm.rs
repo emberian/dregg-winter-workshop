@@ -25,8 +25,13 @@
 //!   `ActivationChannel.proc_activation_trace_sound` with one combined record in place of its
 //!   call/return balances and unique call ids (`dsig-v2/notes/pointer-link.md`, section 5).
 //!   Forged, swapped and dropped returns are rejected; a valid lane nobody calls is harmless.
-//! * **Write-once ADT arena:** immutable `(fst, snd)` cons cells and 256-bit hash records live in
-//!   one committed write-once arena segment (`birth_idx == addr`). Every arena port
+//! * **Immutable ADT arena:** `(fst, snd)` cons cells and 256-bit hash records live in one
+//!   committed arena segment, so within a proof every pointer names one record and every read of
+//!   it agrees. The circuit does not make allocation fresh (an allocation pointer is an oracle
+//!   whose cells must hold the allocated words; the native interpreter's bump allocator is one
+//!   prover strategy) nor bind cells no allocation constrains (the `initial_arena` input) or
+//!   `pre_root` to anything: a statement is about *some* heap consistent with every read. Options
+//!   to bind the input heap and `pre_root` are in `panzk/docs/DRIFT_LEDGER.md` (V2-8). Every arena port
 //!   `(en, addr, val)` of the entry and of each active region is a lookup through a committed
 //!   one-hot pointer beside its lane (the lookup link of Hotwire, ePrint 2026/3226:
 //!   [`PointerLinkCo`] in the transparent and Akita modes, [`PointerLinkZkCo`] in the hiding mode):
