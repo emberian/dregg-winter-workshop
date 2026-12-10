@@ -8,16 +8,20 @@ proofs with a message of the wrong length, each cut before its WHIR openings, wi
 `decodeDescriptorBytes`, runs `PiopZkFs.verifyZkBytes` (the model `ZkVerifier.verifyZk` over the
 Fiat-Shamir channel) and renders its verdict in the Rust format: the rejection reason, or every
 claim on the committed columns, the Libra masks and the `psi` limbs with its point and value.
-The `#guard`s fail elaboration if any verdict differs.
+`kats_PiopZkKat` lists the checks that no verdict differs and that the cases cover each kind.
 
-The interpreter runs TurboSHAKE256 over every transcript, so `Dsig.lean` does not import this
-file; run it on a build box with
-`lake build Dsig.Piop.PiopZkFs Dsig.Piop.PiopZkKatData && lake env lean Dsig/Piop/PiopZkKat.lean`.
+They are run compiled by `lake exe dsig-kats` (the `--kats` gate of
+`scripts/check_lean_spec_lock.py`), not at elaboration, where the interpreter spent minutes on
+TurboSHAKE256. Nothing here is a theorem, and nothing imports this file but `KatMain.lean`.
 -/
 import Dsig.Piop.PiopZkFs
 import Dsig.Piop.PiopZkKatData
 
 namespace Dsig.Piop.PiopZkKat
+
+-- Compiled, an argument-free term is evaluated once at program start and kept for its lifetime;
+-- the checks below must run when `dsig-kats` calls them, and free what they allocate.
+set_option compiler.extract_closed false
 
 open Dsig.Ir Dsig.Piop.Verifier Dsig.Piop.ZkVerifier Dsig.Piop.PiopFs Dsig.Piop.PiopZkFs
 
@@ -67,18 +71,19 @@ def runCase (line : String) : String × String × String :=
   | _ => (line.take 40 |>.toString, "malformed line", "")
 
 /-- Every case on which the verdicts differ. -/
-def mismatches : List (String × String × String) :=
+def mismatches (_ : Unit) : List (String × String × String) :=
   (katLines.map runCase).filter (fun (_, got, want) => got != want)
 
-def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
+def verdicts (_ : Unit) : List String := katLines.map (fun l => (runCase l).2.2)
 
 /-- The first position at which two verdicts differ. -/
 def firstDiff (a b : String) : Nat :=
   ((a.toList.zip b.toList).findIdx (fun (x, y) => x != y))
 
--- Evaluate every case once (rather than re-running TurboSHAKE256 per `#guard`) and check all
--- verdicts, mismatch count, coverage of `K`, second-phase, and `eval_product` cases.
-#eval (
+-- Evaluate every case once and check all verdicts, mismatch count, coverage of `K`, second-phase,
+-- and `eval_product` cases; on a failure the panic names the failed checks and the first byte at
+-- which each mismatching verdict differs.
+def kat_PiopZkKat_report : Unit → Bool := fun _ => String.startsWith (
   let results := katLines.map runCase
   let mm := results.filter (fun (_, got, want) => got != want)
   let vs := results.map (fun r => r.2.2)
@@ -110,30 +115,11 @@ def firstDiff (a b : String) : Nat :=
       let i := firstDiff got want
       (n, i, (got.drop (i - min i 40)).take 200 |>.toString, (want.drop (i - min i 40)).take 200 |>.toString))
     panic! s!"PiopZkKat FAILED: checks={checks.filter (!·.2)} mismatches={badMm}"
-)
+) "PiopZkKat OK"
 
-#guard (
-  let results := katLines.map runCase
-  let vs := results.map (fun r => r.2.2)
-  let case2 := (katLines.zip results).filter (fun (l, _) => l.startsWith "case2 ")
-  let evals := (katLines.zip results).filter (fun (l, _) => l.startsWith "case eval_product")
-  katLines.length ≥ 25 &&
-  (results.filter (fun (_, got, want) => got != want)).isEmpty &&
-  katLines.any (·.startsWith "case box/") &&
-  katLines.any (·.startsWith "case box_k1/") &&
-  case2.length ≥ 4 &&
-  case2.any (fun (_, r) => r.2.2.startsWith "ok") &&
-  case2.any (fun (_, r) => !(r.2.2.startsWith "ok")) &&
-  evals.length ≥ 2 &&
-  evals.any (fun (_, r) => r.2.2.startsWith "ok") &&
-  evals.any (fun (_, r) => !(r.2.2.startsWith "ok")) &&
-  vs.any (·.startsWith "ok") &&
-  vs.any (·.startsWith "zerocheck:") &&
-  vs.any (·.startsWith "inverse:") &&
-  vs.any (· == "channel") &&
-  vs.any (· == "shape") &&
-  vs.any (fun v => v.startsWith "ok" && (v.splitOn ";c").length > 1 &&
-    (v.splitOn ";l").length > 1 && (v.splitOn ";p").length > 1)
-)
+/-- The checks above, run compiled by `lake exe dsig-kats` (`KatMain.lean`), not at elaboration. -/
+def kats_PiopZkKat : List (String × (Unit → Bool)) := [
+  ("kat_PiopZkKat_report", kat_PiopZkKat_report)
+]
 
 end Dsig.Piop.PiopZkKat

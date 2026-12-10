@@ -5,7 +5,7 @@ import Dsig.Emit.Aes128GcmPtGctr
 # Falsifiers of the AES-128-GCM descriptor with the plaintext
 
 A witness generator for the tables `rk`, `csb` and `ctr` of `aes128GcmPtDescriptor m n`, on top of
-the generator of `Dsig.Emit.Aes128GcmFalsifiers`, and evaluated checks (`#guard`) on a 13-byte message
+the generator of `Dsig.Emit.Aes128GcmFalsifiers`, and executable checks (`kat_*`, run by `lake exe dsig-kats`) on a 13-byte message
 (`m = 2`, `n = 1`, so the last three bytes of the block are absent) under a key with sixteen
 distinct nonzero bytes, disclosing plaintext bytes `1 .. 3`:
 
@@ -96,7 +96,7 @@ def pX : List Nat := ghashInput [] pCt
 /-- Plaintext bytes `1 .. 3` are disclosed. -/
 def pDisc : List (Option Nat) := [none] ++ (List.range 3).map (fun i => some (pPt.getD (i + 1) 0))
 
-#guard pX.length == 16 * 2
+def kat_Aes128GcmPtFalsifiers_1 : Unit → Bool := fun _ => decide (pX.length == 16 * 2)
 
 def ptDesc : CanonicalDescriptor := aes128GcmPtDescriptor 2 1
 
@@ -120,7 +120,7 @@ def honestOk : Bool :=
       | some v => pt.getD b 0 == v
       | none => true
 
-#guard honestOk
+def kat_Aes128GcmPtFalsifiers_2 : Unit → Bool := fun _ => decide (honestOk)
 
 /-- A tampered witness is rejected, accepted once `weak` drops the constraint it breaks, and `bad`
 holds of it. -/
@@ -135,21 +135,31 @@ def ptWrong (a : TableAssignment) : Bool := ptOf 2 1 a a pCt.length != gctr (key
 /- The block encrypts counter `3` instead of `2`, and its plaintext is the ciphertext XOR that
 keystream; nothing is disclosed. Only `c_in120` (bit 0 of byte 15, where `2` and `3` differ)
 fails. -/
-#guard falsifierOk [] { counter := fun c => c + 3 } (ptWithoutGate "c_in120") ptWrong
+def kat_Aes128GcmPtFalsifiers_3 : Unit → Bool := fun _ => decide (falsifierOk [] { counter := fun c => c + 3 } (ptWithoutGate "c_in120") ptWrong)
 
 /- Plaintext byte 4 has bit 0 flipped: the plaintext block does not match the keystream. Only
 `c_ct4` fails. -/
-#guard falsifierOk pDisc { pt := fun _ p => flip0 p 4 } (ptWithoutGate "c_ct4") ptWrong
+def kat_Aes128GcmPtFalsifiers_4 : Unit → Bool := fun _ => decide (falsifierOk pDisc { pt := fun _ p => flip0 p 4 } (ptWithoutGate "c_ct4") ptWrong)
 
 /- The public disclosed byte 2 has bit 0 flipped. Only `c_dp2` fails; the extracted plaintext is
 still GCTR of the ciphertext, and the disclosed byte is not its byte 2. -/
-#guard falsifierOk pDisc { cells := [(ctrT, bitCol "dp" 2, 10, pPt.getD 2 0 ^^^ 1)] } (ptWithoutGate "c_dp2")
-  fun a => !ptWrong a && (ptOf 2 1 a a pCt.length).getD 2 0 != (a ctrT (bitCol "dp" 2) 10).val
+def kat_Aes128GcmPtFalsifiers_5 : Unit → Bool := fun _ => decide (falsifierOk pDisc { cells := [(ctrT, bitCol "dp" 2, 10, pPt.getD 2 0 ^^^ 1)] } (ptWithoutGate "c_dp2")
+  fun a => !ptWrong a && (ptOf 2 1 a a pCt.length).getD 2 0 != (a ctrT (bitCol "dp" 2) 10).val)
 
 /- The disclosure names byte 14 of the 13-byte message, with the plaintext bits the witness chose
 there (`0`), so `c_dp14` holds. Only `c_dx14` fails; on the weakened descriptor a position outside
 the ciphertext is disclosed. -/
-#guard falsifierOk ((List.range 15).map fun b => if b == 14 then some 0 else none) {} (ptWithoutGate "c_dx14")
-  fun a => (a ctrT (bitCol "dm" 14) 10).val == 1 && pCt.length ≤ 14
+def kat_Aes128GcmPtFalsifiers_6 : Unit → Bool := fun _ => decide (falsifierOk ((List.range 15).map fun b => if b == 14 then some 0 else none) {} (ptWithoutGate "c_dx14")
+  fun a => (a ctrT (bitCol "dm" 14) 10).val == 1 && pCt.length ≤ 14)
+
+/-- The checks above, run compiled by `lake exe dsig-kats` (`KatMain.lean`), not at elaboration. -/
+def kats_Aes128GcmPtFalsifiers : List (String × (Unit → Bool)) := [
+  ("kat_Aes128GcmPtFalsifiers_1", kat_Aes128GcmPtFalsifiers_1),
+  ("kat_Aes128GcmPtFalsifiers_2", kat_Aes128GcmPtFalsifiers_2),
+  ("kat_Aes128GcmPtFalsifiers_3", kat_Aes128GcmPtFalsifiers_3),
+  ("kat_Aes128GcmPtFalsifiers_4", kat_Aes128GcmPtFalsifiers_4),
+  ("kat_Aes128GcmPtFalsifiers_5", kat_Aes128GcmPtFalsifiers_5),
+  ("kat_Aes128GcmPtFalsifiers_6", kat_Aes128GcmPtFalsifiers_6)
+]
 
 end Dsig.Emit.Aes128Gcm.PtFalsifiers

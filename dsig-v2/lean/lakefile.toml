@@ -23,5 +23,9 @@ name = "dsig-wiringkat"
 root = "WiringKat"
 
 [[lean_exe]]
+name = "dsig-kats"
+root = "KatMain"
+
+[[lean_exe]]
 name = "dsigc"
 root = "Dsigc"

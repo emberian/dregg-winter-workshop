@@ -185,5 +185,11 @@
       "package": "veil",
       "module": "CommonsMind"
     }
+  ],
+  "kat_exes": [
+    {
+      "package": "dsig-v2/lean",
+      "exe": "dsig-kats"
+    }
   ]
 }

@@ -4,8 +4,8 @@ import Dsig.Emit.Aes128GcmDescriptor
 /-!
 # Falsifiers of the AES-128-GCM descriptor
 
-An executable witness generator for `aes128GcmDescriptor m` and evaluated checks (`#guard`, so
-run by the evaluator and not by the kernel) on GCM test case 2 (`m = 2`):
+An executable witness generator for `aes128GcmDescriptor m` and executable checks (`kat_*`,
+run compiled by `lake exe dsig-kats`, not by the kernel or at elaboration) on GCM test case 2 (`m = 2`):
 
 * the honest witness satisfies the descriptor and its tag is the specification's tag;
 * each tampered witness deviates at one place and recomputes everything after it, so it breaks
@@ -204,7 +204,7 @@ def honestOk : Bool :=
   let (a, tag) := assignment 2 tcKey tcIv tcX {}
   accepts (aes128GcmDescriptor 2) a && tag == tcTag && tcTag == hx "ab6e47d42cec13bdf53a67b21257bddf"
 
-#guard honestOk
+def kat_Aes128GcmFalsifiers_1 : Unit → Bool := fun _ => decide (honestOk)
 
 /-- A tampered witness is rejected, accepted once `weak` drops the constraint it breaks, and
 carries a tag other than the honest one when `forged`, the honest tag otherwise. -/
@@ -217,34 +217,46 @@ def flip0 (b : List Nat) (i : Nat) : List Nat := b.set i (b.getD i 0 ^^^ 1)
 /- Round key 5 has bit 0 of byte 3 flipped, carried through the word chaining of the same key
 (bytes 7, 11, 15); later round keys and both encryptions follow it. Only the key-schedule gate
 `key24` (row 5) fails. -/
-#guard falsifierOk { key := fun r k => if r == 5 then flip0 (flip0 (flip0 (flip0 k 3) 7) 11) 15 else k }
-  (withoutGate "key24") true
+def kat_Aes128GcmFalsifiers_2 : Unit → Bool := fun _ => decide (falsifierOk { key := fun r k => if r == 5 then flip0 (flip0 (flip0 (flip0 k 3) 7) 11) 15 else k }
+  (withoutGate "key24") true)
 
 /- Round 3 of `E_K(0^128)` uses a wrong S-box output for byte 7; the round continues from it.
 Only the S-box pull `sb_h7` fails. -/
-#guard falsifierOk { sbox := fun r p i y => if r == 3 && p == "h" && i == 7 then y ^^^ 1 else y }
-  (withoutPull "sb_h7") true
+def kat_Aes128GcmFalsifiers_3 : Unit → Bool := fun _ => decide (falsifierOk { sbox := fun r p i y => if r == 3 && p == "h" && i == 7 then y ^^^ 1 else y }
+  (withoutPull "sb_h7") true)
 
 /- Round 4 of `E_K(J0)` leaves a state with bit 0 flipped; later rounds continue from it. Only
 the MixColumns gate `j_mc0` (row 4) fails. -/
-#guard falsifierOk { state := fun r p s => if r == 4 && p == "j" then flip0 s 0 else s }
-  (withoutGate "j_mc0") true
+def kat_Aes128GcmFalsifiers_4 : Unit → Bool := fun _ => decide (falsifierOk { state := fun r p s => if r == 4 && p == "j" then flip0 s 0 else s }
+  (withoutGate "j_mc0") true)
 
 /- GHASH row 77 produces `Z` with bit 5 flipped; later steps continue from it. Only the gate
 `gh_z0` (row 77) fails. -/
-#guard falsifierOk { z := fun r z => if r == 77 then z.set 5 (!z.getD 5 false) else z }
-  (withoutGate "gh_z0") true
+def kat_Aes128GcmFalsifiers_5 : Unit → Bool := fun _ => decide (falsifierOk { z := fun r z => if r == 77 then z.set 5 (!z.getD 5 false) else z }
+  (withoutGate "gh_z0") true)
 
 /- Round 6 of `E_K(0^128)` reads a state other than the one round 5 left; the round continues
 from it. Only the pull `aes_chain` fails. -/
-#guard falsifierOk { stateIn := fun r p s => if r == 6 && p == "h" then flip0 s 2 else s }
-  (withoutPull "aes_chain") true
+def kat_Aes128GcmFalsifiers_6 : Unit → Bool := fun _ => decide (falsifierOk { stateIn := fun r p s => if r == 6 && p == "h" then flip0 s 2 else s }
+  (withoutPull "aes_chain") true)
 
 /- The public tag has bit 0 of byte 0 flipped. Only the tag gate `tag0` fails. -/
-#guard falsifierOk { tag := fun t => flip0 t 0 } (withoutGate "tag0") true
+def kat_Aes128GcmFalsifiers_7 : Unit → Bool := fun _ => decide (falsifierOk { tag := fun t => flip0 t 0 } (withoutGate "tag0") true)
 
 /- The column `kp0` holds `2` on the padding row `13`, where no other constraint reads it. Only
 its booleanity gate `ab_kp0` fails; the tag is the honest one. -/
-#guard falsifierOk { cells := [(aesT, bitCol "kp" 0, 13, 2)] } (withoutGate "ab_kp0") false
+def kat_Aes128GcmFalsifiers_8 : Unit → Bool := fun _ => decide (falsifierOk { cells := [(aesT, bitCol "kp" 0, 13, 2)] } (withoutGate "ab_kp0") false)
+
+/-- The checks above, run compiled by `lake exe dsig-kats` (`KatMain.lean`), not at elaboration. -/
+def kats_Aes128GcmFalsifiers : List (String × (Unit → Bool)) := [
+  ("kat_Aes128GcmFalsifiers_1", kat_Aes128GcmFalsifiers_1),
+  ("kat_Aes128GcmFalsifiers_2", kat_Aes128GcmFalsifiers_2),
+  ("kat_Aes128GcmFalsifiers_3", kat_Aes128GcmFalsifiers_3),
+  ("kat_Aes128GcmFalsifiers_4", kat_Aes128GcmFalsifiers_4),
+  ("kat_Aes128GcmFalsifiers_5", kat_Aes128GcmFalsifiers_5),
+  ("kat_Aes128GcmFalsifiers_6", kat_Aes128GcmFalsifiers_6),
+  ("kat_Aes128GcmFalsifiers_7", kat_Aes128GcmFalsifiers_7),
+  ("kat_Aes128GcmFalsifiers_8", kat_Aes128GcmFalsifiers_8)
+]
 
 end Dsig.Emit.Aes128Gcm.Falsifiers

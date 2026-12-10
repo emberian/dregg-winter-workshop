@@ -4,6 +4,7 @@
     python3 scripts/check_lean_spec_lock.py --check              # all three source gates
     python3 scripts/check_lean_spec_lock.py --lock <relpath>...  # record/refresh a spec hash
     python3 scripts/check_lean_spec_lock.py --axioms [<root>...] # #print-axioms gate (built trees)
+    python3 scripts/check_lean_spec_lock.py --kats [<exe>...]    # compiled known-answer checks
     python3 scripts/check_lean_spec_lock.py --tighten            # drop baseline slack that vanished
 
 State lives in scripts/lean_spec_locks.json:
@@ -25,6 +26,9 @@ State lives in scripts/lean_spec_locks.json:
   ``.olean`` files, so it is separate from ``--check``; it runs
   ``scripts/lean_axiom_gate/AxiomGate.lean`` and fails if any theorem under the root depends on an
   axiom outside ``propext``, ``Classical.choice``, ``Quot.sound``.
+* ``kat_exes``: Lean executables that run the known-answer and falsifier checks compiled (they are
+  not theorems; as ``#guard`` they cost the build minutes of interpreter time). ``--kats`` runs
+  ``lake exe <exe>`` in each package and fails on a nonzero exit.
 """
 
 from __future__ import annotations
@@ -278,6 +282,20 @@ def run_axioms(state: dict, only: list[str]) -> list[str]:
     return errors
 
 
+def run_kats(state: dict, only: list[str]) -> list[str]:
+    errors = []
+    exes = [k for k in state.get("kat_exes", []) if not only or k["exe"] in only or k["package"] in only]
+    if only and not exes:
+        return [f"kats: no kat_exes entry matches {only}"]
+    for k in exes:
+        proc = subprocess.run(["lake", "exe", k["exe"]], cwd=REPO / k["package"], capture_output=True, text=True)
+        out = (proc.stdout + proc.stderr).strip()
+        print(out)
+        if proc.returncode != 0:
+            errors.append(f"kats: {k['package']} {k['exe']} rc={proc.returncode}")
+    return errors
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -286,6 +304,7 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="spec locks + anti-cheat scan + protected constructions")
     ap.add_argument("--lock", nargs="+", metavar="RELPATH", help="record the SHA-256 of these Lean spec files")
     ap.add_argument("--axioms", nargs="*", metavar="ROOT", help="run the axiom gate on built trees (all axiom_roots if none named)")
+    ap.add_argument("--kats", nargs="*", metavar="EXE", help="run the compiled known-answer checks (all kat_exes if none named)")
     ap.add_argument("--tighten", action="store_true", help="lower anti-cheat baseline caps to what the tree now has")
     args = ap.parse_args()
     state = load_state()
@@ -294,7 +313,7 @@ def main() -> int:
         return do_lock(state, args.lock)
     if args.tighten:
         return do_tighten(state)
-    if not args.check and args.axioms is None:
+    if not args.check and args.axioms is None and args.kats is None:
         args.check = True
 
     errors: list[str] = []
@@ -312,6 +331,8 @@ def main() -> int:
         )
     if args.axioms is not None:
         errors += run_axioms(state, args.axioms)
+    if args.kats is not None:
+        errors += run_kats(state, args.kats)
 
     for e in errors:
         print("FAIL " + e, file=sys.stderr)

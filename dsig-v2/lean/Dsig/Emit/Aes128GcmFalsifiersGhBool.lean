@@ -34,6 +34,11 @@ def ghBoolFalsifierOk : Bool :=
     !accepts d a && accepts { d with polyGates := d.polyGates.filter (·.name != "gb_w5") } a &&
     t == th
 
-#guard ghBoolFalsifierOk
+def kat_Aes128GcmFalsifiersGhBool_1 : Unit → Bool := fun _ => decide (ghBoolFalsifierOk)
+
+/-- The checks above, run compiled by `lake exe dsig-kats` (`KatMain.lean`), not at elaboration. -/
+def kats_Aes128GcmFalsifiersGhBool : List (String × (Unit → Bool)) := [
+  ("kat_Aes128GcmFalsifiersGhBool_1", kat_Aes128GcmFalsifiersGhBool_1)
+]
 
 end Dsig.Emit.Aes128Gcm.Falsifiers
