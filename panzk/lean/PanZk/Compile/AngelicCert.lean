@@ -2,6 +2,7 @@ import PanZk.Compile.TwistRam
 import PanZk.Zkvm.AppGlue
 import PanZk.Zkvm.CodecGlue
 import PanZk.Tactics.RegionSimp
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Verified Semantic zkVM Angelic Certificates & Multi-Word Arithmetic (`AngelicCert`)
@@ -2137,46 +2138,16 @@ theorem merkle_flipped_direction_bit_rejected :
 
 end PanZk.Compile.AngelicCert
 
-/--
-info: 'PanZk.Compile.AngelicCert.u256ModReduce_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.u256ModReduce_sound
+#assert_std_axioms PanZk.Compile.AngelicCert.u256ModReduce_sound
 
-/--
-info: 'PanZk.Compile.AngelicCert.u256RecordAdd_twistRam_binary_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.u256RecordAdd_twistRam_binary_sound
+#assert_std_axioms PanZk.Compile.AngelicCert.u256RecordAdd_twistRam_binary_sound
 
-/--
-info: 'PanZk.Compile.AngelicCert.farkas_cert_infeasible' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.farkas_cert_infeasible
+#assert_std_axioms PanZk.Compile.AngelicCert.farkas_cert_infeasible
 
-/--
-info: 'PanZk.Compile.AngelicCert.farkas_twistRam_binary_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.farkas_twistRam_binary_sound
+#assert_std_axioms PanZk.Compile.AngelicCert.farkas_twistRam_binary_sound
 
-/--
-info: 'PanZk.Compile.AngelicCert.farkas_unbounded_witness_wraparound_forges_feasible_system' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.farkas_unbounded_witness_wraparound_forges_feasible_system
+#assert_std_axioms PanZk.Compile.AngelicCert.farkas_unbounded_witness_wraparound_forges_feasible_system
 
-/--
-info: 'PanZk.Compile.AngelicCert.merkle_verify_angelic_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.merkle_verify_angelic_sound
+#assert_std_axioms PanZk.Compile.AngelicCert.merkle_verify_angelic_sound
 
-/-- info: 'PanZk.Compile.AngelicCert.merkle_flipped_direction_bit_rejected' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms PanZk.Compile.AngelicCert.merkle_flipped_direction_bit_rejected
+#assert_std_axioms PanZk.Compile.AngelicCert.merkle_flipped_direction_bit_rejected

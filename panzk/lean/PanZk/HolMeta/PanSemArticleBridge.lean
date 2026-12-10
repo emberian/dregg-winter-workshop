@@ -1,4 +1,5 @@
 import PanZk.HolMeta.PanSemPort
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Concrete Linked-Article Bridge: `articles/pancake/panSem.ot.art.xz` Export `[139]` → `PanEvaluateEquations`
@@ -2684,18 +2685,6 @@ theorem linked_article_pan_evaluate_port
 
 end PanZk.HolMeta.PanSemArticleBridge
 
-/--
-info: 'PanZk.HolMeta.PanSemArticleBridge.panEvaluateEquations_of_article_export' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.PanSemArticleBridge.panEvaluateEquations_of_article_export
+#assert_std_axioms PanZk.HolMeta.PanSemArticleBridge.panEvaluateEquations_of_article_export
 
-/--
-info: 'PanZk.HolMeta.PanSemArticleBridge.linked_article_pan_evaluate_port' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.PanSemArticleBridge.linked_article_pan_evaluate_port
+#assert_std_axioms PanZk.HolMeta.PanSemArticleBridge.linked_article_pan_evaluate_port

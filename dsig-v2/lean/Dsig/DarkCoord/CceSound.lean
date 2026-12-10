@@ -869,13 +869,13 @@ theorem negative_weight_signed_law_masks_positive_regret :
 /-! ## 6. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
-info: [IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCert_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCert, struct:Dsig.DarkCoord.CceSound.FiniteGame]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCertWithFarkas_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCertWithFarkas, struct:Dsig.DarkCoord.CceSound.FiniteGame]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.polymatrix_cce_bridge | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCert, Dsig.DarkCoord.CceSound.polymatrixToFiniteGame, struct:Dsig.CertCheckers.Cce.Polymatrix]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.oblivious_cdf_pick_correct | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.otp_delivery_hides_action | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.collision_free_profile_farkas_locked | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.forged_arbitrary_farkas_row_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCert_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCert, struct:Dsig.DarkCoord.CceSound.FiniteGame]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCertWithFarkas_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCertWithFarkas, struct:Dsig.DarkCoord.CceSound.FiniteGame]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.polymatrix_cce_bridge | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.CceSound.checkCceCert, Dsig.DarkCoord.CceSound.polymatrixToFiniteGame, struct:Dsig.CertCheckers.Cce.Polymatrix]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.oblivious_cdf_pick_correct | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.otp_delivery_hides_action | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.collision_free_profile_farkas_locked | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.forged_arbitrary_farkas_row_rejected | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

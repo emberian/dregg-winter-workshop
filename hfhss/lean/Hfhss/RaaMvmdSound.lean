@@ -1,5 +1,6 @@
 import Hfhss.LpnMask
 import Hfhss.StreamReinsPire
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Maverick RAA-Code Transparent `vMVMD` & Recursive Batch Soundness
@@ -1289,50 +1290,24 @@ theorem raa_public_gate_secret_independent {Pub Resp Sec Out : Type}
 
 end Hfhss.RaaMvmdSound
 
-/-- info: 'Hfhss.RaaMvmdSound.qStream_is_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.qStream_is_prime
+#assert_std_axioms Hfhss.RaaMvmdSound.qStream_is_prime
 
-/-- info: 'Hfhss.RaaMvmdSound.raa_adjoint_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.raa_adjoint_exact
+#assert_std_axioms Hfhss.RaaMvmdSound.raa_adjoint_exact
 
-/-- info: 'Hfhss.RaaMvmdSound.raa_mvmd_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.raa_mvmd_sound
+#assert_std_axioms Hfhss.RaaMvmdSound.raa_mvmd_sound
 
-/-- info: 'Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound
+#assert_std_axioms Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound
 
-/-- info: 'Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound
+#assert_std_axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound
 
-/-- info: 'Hfhss.RaaMvmdSound.repCode_codeDistance_quarter' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.repCode_codeDistance_quarter
+#assert_std_axioms Hfhss.RaaMvmdSound.repCode_codeDistance_quarter
 
-/-- info: 'Hfhss.RaaMvmdSound.raaEncode_identity_perms_not_codeDistance' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.raaEncode_identity_perms_not_codeDistance
+#assert_std_axioms Hfhss.RaaMvmdSound.raaEncode_identity_perms_not_codeDistance
 
-/--
-info: 'Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound_rep32' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound_rep32
+#assert_std_axioms Hfhss.RaaMvmdSound.standard128_qstream_recursive_sound_rep32
 
-/-- info: 'Hfhss.RaaMvmdSound.everyday80_qstream_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.everyday80_qstream_recursive_sound_rep32
+#assert_std_axioms Hfhss.RaaMvmdSound.everyday80_qstream_recursive_sound_rep32
 
-/-- info: 'Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound_rep32
+#assert_std_axioms Hfhss.RaaMvmdSound.everyday80_m31_recursive_sound_rep32
 
-/-- info: 'Hfhss.RaaMvmdSound.standard128_m31_recursive_sound_rep32' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RaaMvmdSound.standard128_m31_recursive_sound_rep32
+#assert_std_axioms Hfhss.RaaMvmdSound.standard128_m31_recursive_sound_rep32

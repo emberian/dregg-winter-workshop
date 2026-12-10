@@ -1,4 +1,5 @@
 import Hfhss.DeepSoundness
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Silent PCG, Revocable Custody & Rabin Irreducibility of `X^5 - X - 5` over `Fp61`
@@ -732,65 +733,35 @@ end Custody
 
 /-! ## 9. Axiom audit -/
 
-/-- info: 'Hfhss.SilentPcg.x5_x_5_irreducible_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms x5_x_5_irreducible_fp61
+#assert_std_axioms x5_x_5_irreducible_fp61
 
-/-- info: 'Hfhss.SilentPcg.x5_x_5_no_root_mod_p61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms x5_x_5_no_root_mod_p61
+#assert_std_axioms x5_x_5_no_root_mod_p61
 
-/-- info: 'Hfhss.SilentPcg.lpnExpand_add' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms lpnExpand_add
+#assert_std_axioms lpnExpand_add
 
-/-- info: 'Hfhss.SilentPcg.lpnExpand_smul' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms lpnExpand_smul
+#assert_std_axioms lpnExpand_smul
 
-/-- info: 'Hfhss.SilentPcg.pairZero_surjective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms pairZero_surjective
+#assert_std_axioms pairZero_surjective
 
-/-- info: 'Hfhss.SilentPcg.prodShare_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms prodShare_recon
+#assert_std_axioms prodShare_recon
 
-/-- info: 'Hfhss.SilentPcg.sacrifice_value' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sacrifice_value
+#assert_std_axioms sacrifice_value
 
-/-- info: 'Hfhss.SilentPcg.query_score_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms query_score_recon
+#assert_std_axioms query_score_recon
 
-/-- info: 'Hfhss.SilentPcg.revoke_eq_fresh_enroll' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms revoke_eq_fresh_enroll
+#assert_std_axioms revoke_eq_fresh_enroll
 
-/-- info: 'Hfhss.SilentPcg.refresh_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms refresh_unique
+#assert_std_axioms refresh_unique
 
-/-- info: 'Hfhss.SilentPcg.enroll_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms enroll_recon
+#assert_std_axioms enroll_recon
 
-/-- info: 'Hfhss.SilentPcg.pair_known_auth_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms pair_known_auth_recon
+#assert_std_axioms pair_known_auth_recon
 
-/-- info: 'Hfhss.SilentPcg.replicated_masked_open_recon' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms replicated_masked_open_recon
+#assert_std_axioms replicated_masked_open_recon
 
-/-- info: 'Hfhss.SilentPcg.rank1_bilinear_eq_dense' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms rank1_bilinear_eq_dense
+#assert_std_axioms rank1_bilinear_eq_dense
 
-/-- info: 'Hfhss.SilentPcg.rejects_x5_minus_x_factors' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms rejects_x5_minus_x_factors
+#assert_std_axioms rejects_x5_minus_x_factors
 
 end SilentPcg
 end Hfhss

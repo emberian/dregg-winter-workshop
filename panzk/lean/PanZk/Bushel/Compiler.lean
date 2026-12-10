@@ -1,4 +1,5 @@
 import PanZk.Bushel.Translate
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.Compiler` — a verified compiler from `BushelProg` to panLang and word circuits
 
@@ -2242,10 +2243,10 @@ theorem compileBushelProg_bytes_sound (sg : ProgSig) (p : BushelProg) (h : p.ok 
   cases hdec
   exact compileBushelProg_wprg_sound sg p h args cells tmp clock hargs hcells htmp hcl w hsat hin
 
-#print axioms progCode_entry
-#print axioms progBody_exec
-#print axioms compileBushelProg_wprg_sound
-#print axioms compileBushelProg_panSem_sound
-#print axioms compileBushelProg_bytes_sound
+#assert_std_axioms progCode_entry
+#assert_std_axioms progBody_exec
+#assert_std_axioms compileBushelProg_wprg_sound
+#assert_std_axioms compileBushelProg_panSem_sound
+#assert_std_axioms compileBushelProg_bytes_sound
 
 end PanZk.Bushel

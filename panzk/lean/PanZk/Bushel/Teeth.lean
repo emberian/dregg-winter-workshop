@@ -1,5 +1,6 @@
 import PanZk.Bushel.CompiledExamples
 import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.Teeth` — what the bushel theorems reject
 
@@ -330,56 +331,20 @@ binding when set, and cannot bypass self-bound dispatch when `AuthCtx.target` is
 
 end PanZk.Bushel.Teeth
 
-/--
-info: 'PanZk.Bushel.bushel_wprg_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.bushel_wprg_sound
+#assert_std_axioms PanZk.Bushel.bushel_wprg_sound
 
-/--
-info: 'PanZk.Bushel.bushel_wprg_complete' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.bushel_wprg_complete
+#assert_std_axioms PanZk.Bushel.bushel_wprg_complete
 
-/--
-info: 'PanZk.Bushel.bushel_wprg_hol_agree' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.bushel_wprg_hol_agree
+#assert_std_axioms PanZk.Bushel.bushel_wprg_hol_agree
 
-/--
-info: 'PanZk.Bushel.IConfluent.converge' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.IConfluent.converge
+#assert_std_axioms PanZk.Bushel.IConfluent.converge
 
-/--
-info: 'PanZk.Bushel.MixedJoint.commit_conserves' depends on axioms: [propext, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.MixedJoint.commit_conserves
+#assert_std_axioms PanZk.Bushel.MixedJoint.commit_conserves
 
-/--
-info: 'PanZk.Bushel.Examples.revCert' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.Examples.revCert
+#assert_std_axioms PanZk.Bushel.Examples.revCert
 
-/--
-info: 'PanZk.Bushel.Examples.tabProgCert' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.Examples.tabProgCert
+#assert_std_axioms PanZk.Bushel.Examples.tabProgCert
 
-/--
-info: 'PanZk.Bushel.Examples.lpCert' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.Examples.lpCert
+#assert_std_axioms PanZk.Bushel.Examples.lpCert
 
-/--
-info: 'PanZk.Bushel.Teeth.tooth_revoke_forged_rejected' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.Teeth.tooth_revoke_forged_rejected
+#assert_std_axioms PanZk.Bushel.Teeth.tooth_revoke_forged_rejected

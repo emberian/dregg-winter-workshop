@@ -1,5 +1,6 @@
 import Hfhss.SilentPcgAndRevocation
 import Hfhss.WeightRandomizer
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Honest Cryptographic Security Model of `N`-Custodian `ErasureReceipt` (`ErasureHonestModel.lean`)
@@ -2693,113 +2694,35 @@ end SignedChainedSoundness
 
 /-! ## 5. Kernel Axiom Audit -/
 
-/-- info: 'Hfhss.ErasureHonestModel.fp61Ext5Field' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms fp61Ext5Field
+#assert_std_axioms fp61Ext5Field
 
-/-- info: 'Hfhss.ErasureHonestModel.unsigned_erasure_receipt_forgeable' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms unsigned_erasure_receipt_forgeable
+#assert_std_axioms unsigned_erasure_receipt_forgeable
 
-/--
-info: 'Hfhss.ErasureHonestModel.all_corrupt_snapshots_recover_target' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms all_corrupt_snapshots_recover_target
+#assert_std_axioms all_corrupt_snapshots_recover_target
 
-/--
-info: 'Hfhss.ErasureHonestModel.replicated_cnf_two_corrupt_recovers_target' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms replicated_cnf_two_corrupt_recovers_target
+#assert_std_axioms replicated_cnf_two_corrupt_recovers_target
 
-/--
-info: 'Hfhss.ErasureHonestModel.one_honest_custodian_erasure_it_unrecoverable' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms one_honest_custodian_erasure_it_unrecoverable
+#assert_std_axioms one_honest_custodian_erasure_it_unrecoverable
 
-/--
-info: 'Hfhss.ErasureHonestModel.no_refresh_leaks_honest_target_share' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms no_refresh_leaks_honest_target_share
+#assert_std_axioms no_refresh_leaks_honest_target_share
 
-/--
-info: 'Hfhss.ErasureHonestModel.uniform_zero_sum_refresh_hides_target_share' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms uniform_zero_sum_refresh_hides_target_share
+#assert_std_axioms uniform_zero_sum_refresh_hides_target_share
 
-/--
-info: 'Hfhss.ErasureHonestModel.receipt_pi3_sum_eq_live_mac_residual' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms receipt_pi3_sum_eq_live_mac_residual
+#assert_std_axioms receipt_pi3_sum_eq_live_mac_residual
 
-/--
-info: 'Hfhss.ErasureHonestModel.prePostCorruptExceptTwoViewR_refresh_bijection' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms prePostCorruptExceptTwoViewR_refresh_bijection
+#assert_std_axioms prePostCorruptExceptTwoViewR_refresh_bijection
 
-/--
-info: 'Hfhss.ErasureHonestModel.corrupt_except_two_view_plus_peer_post_share_determines_target_sum' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms corrupt_except_two_view_plus_peer_post_share_determines_target_sum
+#assert_std_axioms corrupt_except_two_view_plus_peer_post_share_determines_target_sum
 
-/--
-info: 'Hfhss.ErasureHonestModel.corrupt_except_one_view_plus_honest_pre_share_determines_target' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms corrupt_except_one_view_plus_honest_pre_share_determines_target
+#assert_std_axioms corrupt_except_one_view_plus_honest_pre_share_determines_target
 
-/--
-info: 'Hfhss.ErasureHonestModel.corruptExceptOneViewR_of_dealt_sharing' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms corruptExceptOneViewR_of_dealt_sharing
+#assert_std_axioms corruptExceptOneViewR_of_dealt_sharing
 
-/--
-info: 'Hfhss.ErasureHonestModel.corrupt_except_one_full_view_hides_erased_target' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms corrupt_except_one_full_view_hides_erased_target
+#assert_std_axioms corrupt_except_one_full_view_hides_erased_target
 
-/-- info: 'Hfhss.ErasureHonestModel.ext5_mac_forgery_le_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms ext5_mac_forgery_le_one
+#assert_std_axioms ext5_mac_forgery_le_one
 
-/--
-info: 'Hfhss.ErasureHonestModel.signed_chained_erasure_blocks_lazy_and_stale' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms signed_chained_erasure_blocks_lazy_and_stale
+#assert_std_axioms signed_chained_erasure_blocks_lazy_and_stale
 
 set_option exponentiation.threshold 512 in
 /-- Concrete `Fp61Ext5` (`|E| = p61^5 > 2^304`) instantiation of `DeepSoundness`'s projected epoch
@@ -2836,17 +2759,9 @@ theorem fp61Ext5_sumcheck_sound {k : Nat} (f g : TableE Fp61Ext5 k)
     exact Nat.mul_pos (by omega) hpos_pow
   · exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hgt hc) h
 
-/--
-info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms fp61Ext5_epoch_soundness_lt_2_pow_neg304
+#assert_std_axioms fp61Ext5_epoch_soundness_lt_2_pow_neg304
 
-/-- info: 'Hfhss.ErasureHonestModel.fp61Ext5_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms fp61Ext5_sumcheck_sound
+#assert_std_axioms fp61Ext5_sumcheck_sound
 
 #audit_hfhss_theorem unsigned_erasure_receipt_forgeable
 #audit_hfhss_theorem no_refresh_leaks_honest_target_share

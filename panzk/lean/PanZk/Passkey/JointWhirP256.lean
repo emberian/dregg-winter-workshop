@@ -3,6 +3,7 @@ import Dsig.Piop.BatchedOpening
 import Dsig.Piop.PiopZkSoundMain
 import Dsig.ConcreteSecurity.Whir
 import Dsig.Emit.P256.EcdsaLinked
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Joint 3-Commitment Staggered P-256 WHIR Opening, `EvalCollapse` & 1-Bit Blinding HVZK
@@ -1204,41 +1205,26 @@ end EvalCollapseAndOneBitBlinding
 
 /-! ## 5. Axiom Verification Pins -/
 
-/-- info: 'PanZk.Passkey.JointWhirP256.mle_stackPoly' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms mle_stackPoly
+#assert_std_axioms mle_stackPoly
 
-/-- info: 'PanZk.Passkey.JointWhirP256.three_commit_staggered_stack_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms three_commit_staggered_stack_sound
+#assert_std_axioms three_commit_staggered_stack_sound
 
-/-- info: 'PanZk.Passkey.JointWhirP256.unweighted_late_merge_allows_forgery' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms unweighted_late_merge_allows_forgery
+#assert_std_axioms unweighted_late_merge_allows_forgery
 
-/-- info: 'PanZk.Passkey.JointWhirP256.joint_three_phase_claims_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms joint_three_phase_claims_sound
+#assert_std_axioms joint_three_phase_claims_sound
 
-/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedJointSchedule_3752663_ok' depends on axioms: [propext] -/
-#guard_msgs in #print axioms p256LinkedJointSchedule_3752663_ok
+#assert_std_axioms p256LinkedJointSchedule_3752663_ok
 
-/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedCompressedSchedule_ok' depends on axioms: [propext] -/
-#guard_msgs in #print axioms p256LinkedCompressedSchedule_ok
+#assert_std_axioms p256LinkedCompressedSchedule_ok
 
-/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedRing71TailSchedule_ok' does not depend on any axioms -/
-#guard_msgs in #print axioms p256LinkedRing71TailSchedule_ok
+#assert_std_axioms p256LinkedRing71TailSchedule_ok
 
-/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedRing71Tail_tight_rejected' does not depend on any axioms -/
-#guard_msgs in #print axioms p256LinkedRing71Tail_tight_rejected
+#assert_std_axioms p256LinkedRing71Tail_tight_rejected
 
-/-- info: 'PanZk.Passkey.JointWhirP256.dropped_query_schedule_rejected' depends on axioms: [propext] -/
-#guard_msgs in #print axioms dropped_query_schedule_rejected
+#assert_std_axioms dropped_query_schedule_rejected
 
-/--
-info: 'PanZk.Passkey.JointWhirP256.sparse_subcube_weight_ignores_neighbors' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms sparse_subcube_weight_ignores_neighbors
+#assert_std_axioms sparse_subcube_weight_ignores_neighbors
 
-/-- info: 'PanZk.Passkey.JointWhirP256.one_bit_blinding_hvzk_bijection' does not depend on any axioms -/
-#guard_msgs in #print axioms one_bit_blinding_hvzk_bijection
+#assert_std_axioms one_bit_blinding_hvzk_bijection
 
 end PanZk.Passkey.JointWhirP256

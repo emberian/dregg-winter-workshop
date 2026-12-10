@@ -1,5 +1,6 @@
 import PanZk.Bushel.Footprint
 import PanZk.Bushel.CompiledExamples
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.SparseCompile` — a compiled operation over a few cells of a large object
 
@@ -877,13 +878,13 @@ theorem tabSparse16_writes (post : List (BitVec 64)) :
 theorem tabSparse20_hashes : sparseVerifyHashes tabSparse20 ≤ 600 :=
   Nat.le_trans (sparseVerifyHashes_le tabSparse20) (by decide)
 
-#print axioms sparseBushelOp_wprg_merkle_sound
-#print axioms sparseBushelOp_wprg_reject_sound
-#print axioms sparseBushelOp_honest_accepted
-#print axioms sparseBushelOp_zk_turn_sound
-#print axioms publicLeafDeltas_reconstruct_all_paths
-#print axioms peer_turn_after_sync_accepted
-#print axioms saltedCellTurn_sound
-#print axioms saltedLeaf_hides_value
+#assert_std_axioms sparseBushelOp_wprg_merkle_sound
+#assert_std_axioms sparseBushelOp_wprg_reject_sound
+#assert_std_axioms sparseBushelOp_honest_accepted
+#assert_std_axioms sparseBushelOp_zk_turn_sound
+#assert_std_axioms publicLeafDeltas_reconstruct_all_paths
+#assert_std_axioms peer_turn_after_sync_accepted
+#assert_std_axioms saltedCellTurn_sound
+#assert_std_axioms saltedLeaf_hides_value
 
 end PanZk.Bushel

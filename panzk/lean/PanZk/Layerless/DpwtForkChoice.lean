@@ -1,4 +1,5 @@
 import PanZk.Layerless.SpineTransition
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PanZk.Layerless.DpwtForkChoice` — `DPWT` Useful-Inference Checkpoints to `NecessityState.cumWork` & Fork-Choice Soundness
@@ -1187,76 +1188,24 @@ theorem tooth_height_fooled_but_cumWork_rejects_timestamp_fork :
 
 /-! ## 7. Axiom Audit -/
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.weight_merkle_sound_or_collision' depends on axioms: [propext]
--/
-#guard_msgs in
-#print axioms weight_merkle_sound_or_collision
+#assert_std_axioms weight_merkle_sound_or_collision
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.dpwtSpineStep_cumWork_strict_mono' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms dpwtSpineStep_cumWork_strict_mono
+#assert_std_axioms dpwtSpineStep_cumWork_strict_mono
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.dpwtSpineStep_weight_sound_or_collision' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms dpwtSpineStep_weight_sound_or_collision
+#assert_std_axioms dpwtSpineStep_weight_sound_or_collision
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.ephemeral_miner_rejected_by_dpwtSpineStep' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms ephemeral_miner_rejected_by_dpwtSpineStep
+#assert_std_axioms ephemeral_miner_rejected_by_dpwtSpineStep
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.dpwtSpineStep_committee_free' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms dpwtSpineStep_committee_free
+#assert_std_axioms dpwtSpineStep_committee_free
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.dpwt_fork_choice_rejects_timestamp_accelerated_fork' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms dpwt_fork_choice_rejects_timestamp_accelerated_fork
+#assert_std_axioms dpwt_fork_choice_rejects_timestamp_accelerated_fork
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.dpwt_fork_choice_dominates_idle_chain' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms dpwt_fork_choice_dominates_idle_chain
+#assert_std_axioms dpwt_fork_choice_dominates_idle_chain
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.self_dealing_inference_no_cheaper_than_idle_pow' depends on axioms: [propext]
--/
-#guard_msgs in
-#print axioms self_dealing_inference_no_cheaper_than_idle_pow
+#assert_std_axioms self_dealing_inference_no_cheaper_than_idle_pow
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.uncapped_bonus_lets_self_dealing_undercut_idle' does not depend on any axioms
--/
-#guard_msgs in
-#print axioms uncapped_bonus_lets_self_dealing_undercut_idle
+#assert_std_axioms uncapped_bonus_lets_self_dealing_undercut_idle
 
-/--
-info: 'PanZk.Layerless.DpwtForkChoice.tooth_height_fooled_but_cumWork_rejects_timestamp_fork' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms tooth_height_fooled_but_cumWork_rejects_timestamp_fork
+#assert_std_axioms tooth_height_fooled_but_cumWork_rejects_timestamp_fork
 
 end PanZk.Layerless.DpwtForkChoice

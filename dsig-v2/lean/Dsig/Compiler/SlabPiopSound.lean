@@ -2,6 +2,7 @@ import Dsig.Compiler.SlabCircuit
 import Dsig.Compiler.SlabGadgets
 import Dsig.Spine.Batch
 import Dsig.Spine.Wiring
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Compiler.SlabPiopSound` — the coprocessor obligations of a lowered `SlabCircuit` imply `Sat`
@@ -752,12 +753,6 @@ theorem mul_upper_pin_load_bearing :
     unfold SlabMul64Row.Sat
     decide +kernel
 
-/--
-info: 'Dsig.Compiler.SlabPiopSound.slabClaimsHold_implies_slabCircuitSat' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms slabClaimsHold_implies_slabCircuitSat
+#assert_std_axioms slabClaimsHold_implies_slabCircuitSat
 
 end Dsig.Compiler.SlabPiopSound

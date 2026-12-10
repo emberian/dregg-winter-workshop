@@ -1,5 +1,6 @@
 import Dsig.Category.BlindedPortSlabEmit
 import PanZk.Bushel.SparseCompile
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PanZk.Bushel.SaltedLeafSlab` — a hidden-value cell turn on a shared salted object
@@ -233,7 +234,7 @@ theorem cellOpTurn_sound (node : List (BitVec 64) → List (BitVec 64) → List 
 /-- `SLBC` bytes of `cellOpLeg`. -/
 def cellOpLegSlbc : ByteArray := encodeSlabCircuitSlbc cellOpLeg
 
-#print axioms cellOpLeg_sound
-#print axioms cellOpTurn_sound
+#assert_std_axioms cellOpLeg_sound
+#assert_std_axioms cellOpTurn_sound
 
 end PanZk.Bushel.SaltedLeafSlab

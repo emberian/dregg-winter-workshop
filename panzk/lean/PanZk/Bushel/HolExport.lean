@@ -2,6 +2,7 @@ import PanZk.HolMeta.EndToEnd
 import PanZk.HolMeta.LinkCheck
 import PanZk.HolMeta.TypeDef
 import PanZk.OpenTheory.Tooth
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Lean 4 → OpenTheory export of `Word64` / `Bool` equational laws
@@ -1001,26 +1002,10 @@ def emitWordOfBool : String :=
 
 end PanZk.Bushel.HolExport
 
-/--
-info: 'PanZk.Bushel.HolExport.emitEqArticle_checks_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.HolExport.emitEqArticle_checks_sound
+#assert_std_axioms PanZk.Bushel.HolExport.emitEqArticle_checks_sound
 
-/--
-info: 'PanZk.Bushel.HolExport.emitEqArticle_checks_holds' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.HolExport.emitEqArticle_checks_holds
+#assert_std_axioms PanZk.Bushel.HolExport.emitEqArticle_checks_holds
 
-/--
-info: 'PanZk.Bushel.HolExport.repRep' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.HolExport.repRep
+#assert_std_axioms PanZk.Bushel.HolExport.repRep
 
-/--
-info: 'PanZk.Bushel.HolExport.add_absorb_bad_unsat' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Bushel.HolExport.add_absorb_bad_unsat
+#assert_std_axioms PanZk.Bushel.HolExport.add_absorb_bad_unsat

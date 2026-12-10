@@ -4,6 +4,7 @@ import Mathlib.Analysis.SpecialFunctions.ExpDeriv
 import Mathlib.Analysis.SpecialFunctions.Log.Base
 import Mathlib.Data.Fintype.BigOperators
 import Hfhss.BernsteinAndEveryday80
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Mechanized Bernstein Sub-Gaussian Tail Bound (`HfhssReal/Bernstein.lean`)
@@ -519,26 +520,14 @@ theorem deployed_ev80_k17408_l1_real_tail :
 
 end HfhssReal.Bernstein
 
-/-- info: 'HfhssReal.Bernstein.exp_le_bernstein_quad' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.exp_le_bernstein_quad
+#assert_std_axioms HfhssReal.Bernstein.exp_le_bernstein_quad
 
-/-- info: 'HfhssReal.Bernstein.bernstein_tail_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.bernstein_tail_bound
+#assert_std_axioms HfhssReal.Bernstein.bernstein_tail_bound
 
-/-- info: 'HfhssReal.Bernstein.bernstein_tail_le_two_pow_neg_of_cert' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.bernstein_tail_le_two_pow_neg_of_cert
+#assert_std_axioms HfhssReal.Bernstein.bernstein_tail_le_two_pow_neg_of_cert
 
-/-- info: 'HfhssReal.Bernstein.deployed_row_real_bernstein_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.deployed_row_real_bernstein_bound
+#assert_std_axioms HfhssReal.Bernstein.deployed_row_real_bernstein_bound
 
-/-- info: 'HfhssReal.Bernstein.deployed_std128_k17408_l127_real_tail' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.deployed_std128_k17408_l127_real_tail
+#assert_std_axioms HfhssReal.Bernstein.deployed_std128_k17408_l127_real_tail
 
-/-- info: 'HfhssReal.Bernstein.deployed_ev80_k17408_l1_real_tail' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms HfhssReal.Bernstein.deployed_ev80_k17408_l1_real_tail
+#assert_std_axioms HfhssReal.Bernstein.deployed_ev80_k17408_l1_real_tail

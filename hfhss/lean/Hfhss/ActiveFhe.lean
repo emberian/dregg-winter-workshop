@@ -1,6 +1,7 @@
 import Hfhss.Tactics
 import Lean
 import Hfhss.AuthenticatedShares
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Active security of the 3-custodian matrix-LWE path (`ActiveFhe.lean`)
@@ -419,9 +420,7 @@ theorem verify_partial_fingerprint_arithmetic {n : Nat} (hn : n < 2 ^ 40)
   rw [Int.zero_add]
 
 #audit_hfhss_theorem verify_partial_fingerprint_arithmetic
-/-- info: 'Hfhss.ActiveFhe.verify_partial_fingerprint_arithmetic' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms verify_partial_fingerprint_arithmetic
+#assert_std_axioms verify_partial_fingerprint_arithmetic
 
 /-- As a function of the `j`-th key coordinate, the integer fingerprint is affine with slope `e_j`. -/
 theorem dotInt_set : ∀ (e ξ : List Int) (j : Nat), j < e.length → j < ξ.length →

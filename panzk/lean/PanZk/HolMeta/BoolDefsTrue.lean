@@ -1,6 +1,7 @@
 import PanZk.HolMeta.BaseModel
 import PanZk.HolMeta.BoolDefsAx
 import PanZk.Tactics.HolMetaTac
+import Dsig.Tactics.StdAxioms
 
 /-!
 `bool_defs`' axioms are true in the standard HOL base, and so is every constant-definition-only
@@ -320,14 +321,8 @@ theorem linked_bool_no_fallback {arts : List (String × Report)}
 
 end PanZk.HolMeta
 
-/-- info: 'PanZk.HolMeta.boolDefs_sat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.boolDefs_sat
+#assert_std_axioms PanZk.HolMeta.boolDefs_sat
 
-/-- info: 'PanZk.HolMeta.linked_bool' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linked_bool
+#assert_std_axioms PanZk.HolMeta.linked_bool
 
-/-- info: 'PanZk.HolMeta.linked_bool_no_fallback' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linked_bool_no_fallback
+#assert_std_axioms PanZk.HolMeta.linked_bool_no_fallback

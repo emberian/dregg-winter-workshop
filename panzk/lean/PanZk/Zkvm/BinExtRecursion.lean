@@ -2,6 +2,7 @@ import Dsig.Piop.Core
 import Dsig.Piop.TwistZeroCheck
 import Dsig.BinField.BinExt
 import PanZk.Zkvm.BinExtVole
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.BinExtRecursion` — Formal Soundness of `BinExtMulCo` Frobenius Basis Tensor & Flat Block-Wide Linear `SpineStep` IVC
 
@@ -3038,76 +3039,30 @@ theorem flat_step_vs_binary_scan_merkle_openings
 
 /-! ## 4. Axiom Hygiene Verification -/
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.binExtSlot_eq_iff_bits_and_tail' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms binExtSlot_eq_iff_bits_and_tail
+#assert_std_axioms binExtSlot_eq_iff_bits_and_tail
 
-/--
-info: 'PanZk.Zkvm.BinExtRecursion.tail_unconstrained_without_pad_check' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms tail_unconstrained_without_pad_check
+#assert_std_axioms tail_unconstrained_without_pad_check
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.binExtMul_and_tail_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms binExtMul_and_tail_unique
+#assert_std_axioms binExtMul_and_tail_unique
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.frob_sumFinR_char2' does not depend on any axioms -/
-#guard_msgs in
-#print axioms frob_sumFinR_char2
+#assert_std_axioms frob_sumFinR_char2
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.tildeBetaFrob_eq_rank1_product' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms tildeBetaFrob_eq_rank1_product
+#assert_std_axioms tildeBetaFrob_eq_rank1_product
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.gf2_64_frob64_id' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms gf2_64_frob64_id
+#assert_std_axioms gf2_64_frob64_id
 
-/--
-info: 'PanZk.Zkvm.BinExtRecursion.tildeBetaFrob_eq_rank1_product_mod64' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms tildeBetaFrob_eq_rank1_product_mod64
+#assert_std_axioms tildeBetaFrob_eq_rank1_product_mod64
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.innerCubeSum_eq_folded_target' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms innerCubeSum_eq_folded_target
+#assert_std_axioms innerCubeSum_eq_folded_target
 
-/--
-info: 'PanZk.Zkvm.BinExtRecursion.mle_stepWeightTab_eq_evalStepWeight' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms mle_stepWeightTab_eq_evalStepWeight
+#assert_std_axioms mle_stepWeightTab_eq_evalStepWeight
 
-/--
-info: 'PanZk.Zkvm.BinExtRecursion.binExtMul_end_to_end_sound_binExt320' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms binExtMul_end_to_end_sound_binExt320
+#assert_std_axioms binExtMul_end_to_end_sound_binExt320
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.flatSpineStep_implies_chained_steps' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms flatSpineStep_implies_chained_steps
+#assert_std_axioms flatSpineStep_implies_chained_steps
 
-/-- info: 'PanZk.Zkvm.BinExtRecursion.missing_stepVk_pin_allows_rogue_history' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms missing_stepVk_pin_allows_rogue_history
+#assert_std_axioms missing_stepVk_pin_allows_rogue_history
 
-/--
-info: 'PanZk.Zkvm.BinExtRecursion.flat_step_vs_binary_scan_merkle_openings' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms flat_step_vs_binary_scan_merkle_openings
+#assert_std_axioms flat_step_vs_binary_scan_merkle_openings
 
 end PanZk.Zkvm.BinExtRecursion

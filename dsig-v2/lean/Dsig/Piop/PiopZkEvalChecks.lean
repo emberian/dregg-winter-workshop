@@ -21,6 +21,7 @@ import Dsig.Piop.PiopSoundEval
 import Dsig.Ir.EvalCheck
 import Dsig.Ir.SecondPhase
 import Dsig.Tactics.FieldAlg
+import Dsig.Tactics.StdAxioms
 
 namespace Dsig.Piop.ZkEvalChecks
 
@@ -771,20 +772,12 @@ end EvalBridge
 
 /-! ## 4. Axiom audit -/
 
-/-- info: 'Dsig.Piop.ZkEvalChecks.evalAdmissible_of_validate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms evalAdmissible_of_validate
+#assert_std_axioms evalAdmissible_of_validate
 
-/-- info: 'Dsig.Piop.ZkEvalChecks.sum_evalTables_eq_checkSum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sum_evalTables_eq_checkSum
+#assert_std_axioms sum_evalTables_eq_checkSum
 
-/-- info: 'Dsig.Piop.ZkEvalChecks.evalCheckAt_roots_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms evalCheckAt_roots_le
+#assert_std_axioms evalCheckAt_roots_le
 
-/-- info: 'Dsig.Piop.ZkEvalChecks.evalCoeffs_cons_evalChecks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms evalCoeffs_cons_evalChecks
+#assert_std_axioms evalCoeffs_cons_evalChecks
 
 end Dsig.Piop.ZkEvalChecks
