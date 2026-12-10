@@ -1,4 +1,5 @@
 import Hfhss.SettlementSoundness
+import Dsig.Tactics.StdAxioms
 
 /-!
 # LPN-masked delegation: exact output and settlement over `M31`
@@ -989,17 +990,11 @@ theorem deployed_t_minimal :
 
 end Hfhss.DarkPouw.LpnMask
 
-/-- info: 'Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare
+#assert_std_axioms Hfhss.DarkPouw.LpnMask.lpn_wrong_output_rare
 
-/-- info: 'Hfhss.DarkPouw.LpnMask.deployed_dual_ok' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnMask.deployed_dual_ok
+#assert_std_axioms Hfhss.DarkPouw.LpnMask.deployed_dual_ok
 
-/-- info: 'Hfhss.DarkPouw.LpnMask.deployed_t_minimal' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnMask.deployed_t_minimal
+#assert_std_axioms Hfhss.DarkPouw.LpnMask.deployed_t_minimal
 
 namespace Hfhss.DarkPouw.LpnMask
 
@@ -1024,6 +1019,4 @@ theorem epoch_fold_sound {l n : Nat} (W : Mat Int l n) (E : Mat Int 1 n) (j0 : F
 
 end Hfhss.DarkPouw.LpnMask
 
-/-- info: 'Hfhss.DarkPouw.LpnMask.epoch_fold_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnMask.epoch_fold_sound
+#assert_std_axioms Hfhss.DarkPouw.LpnMask.epoch_fold_sound

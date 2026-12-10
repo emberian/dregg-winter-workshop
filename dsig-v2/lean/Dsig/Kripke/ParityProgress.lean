@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Kripke.ParityProgress` — Jurdziński small progress measures as a flat certificate
@@ -552,8 +553,7 @@ theorem progressMeasure_winning (G : ParityGame V d) (ρ : V → ProgressVal (d 
       ⟨fun i hi hodd => cycle_odd_dominated hV c hpos h0 hstep i hi hodd,
         cycle_max_even hV c hpos h0 hstep⟩⟩
 
-/-- info: 'Dsig.Kripke.ParityProgress.progressMeasure_winning' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms progressMeasure_winning
+#assert_std_axioms progressMeasure_winning
 
 end Soundness
 
@@ -637,8 +637,7 @@ theorem packing_single_inequality {B W d : Nat} (hB : 0 < B) (hW : B ^ ((d + 1) 
     · exact Or.inl (hlt.mpr h2)
     · exact Or.inr (heq.mpr h2)
 
-/-- info: 'Dsig.Kripke.ParityProgress.packing_single_inequality' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms packing_single_inequality
+#assert_std_axioms packing_single_inequality
 
 /-- The progress relation on measures bounded by `m`, in base `B = m + 1`: one comparison of two
 `W`-bit words, strict exactly when the priority is odd. -/
@@ -665,8 +664,7 @@ theorem prog_iff_word {d m W : Nat} {n : Nat → Nat} (hn : ∀ k, k < d / 2 →
   · rw [ifNeg hodd, ifNeg hodd]
     exact h4
 
-/-- info: 'Dsig.Kripke.ParityProgress.prog_iff_word' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms prog_iff_word
+#assert_std_axioms prog_iff_word
 
 /-! ## 5. A valid measure -/
 
@@ -734,7 +732,6 @@ theorem falsifier_nonstrict_odd_admits_losing_self_loop :
       rw [hρ] at hP
       exact absurd (prog_some_odd (by decide) hP) (lexLt_irrefl _ _ _)
 
-/-- info: 'Dsig.Kripke.ParityProgress.falsifier_nonstrict_odd_admits_losing_self_loop' does not depend on any axioms -/
-#guard_msgs in #print axioms falsifier_nonstrict_odd_admits_losing_self_loop
+#assert_std_axioms falsifier_nonstrict_odd_admits_losing_self_loop
 
 end Dsig.Kripke.ParityProgress

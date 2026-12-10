@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Tactics
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Multi-Width `PTQ1_0` / `Dispute58` Court (`K ∈ {5120, 6144, 10240, 17408}`), Collision-Extracting Framing Immunity, `Ed448` Equivocation Soundness & `dark-pouw/kron-projection/v1` Admissibility
@@ -2420,98 +2421,48 @@ theorem equivocation_or_fault_witness_never_slashes_honest {PrivKey PubKey Sig W
 
 /-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
 
-/-- info: 'Dreggference.ColDispute.shipped_sbf_court_constants_exact' does not depend on any axioms -/
-#guard_msgs in
-#print axioms shipped_sbf_court_constants_exact
+#assert_std_axioms shipped_sbf_court_constants_exact
 
-/-- info: 'Dreggference.ColDispute.ptj1_encoded_length' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms ptj1_encoded_length
+#assert_std_axioms ptj1_encoded_length
 
-/-- info: 'Dreggference.ColDispute.signedI40Int_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms signedI40Int_bounds
+#assert_std_axioms signedI40Int_bounds
 
-/-- info: 'Dreggference.ColDispute.ptq1Trit_in_ternary' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms ptq1Trit_in_ternary
+#assert_std_axioms ptq1Trit_in_ternary
 
-/-- info: 'Dreggference.ColDispute.dotQ5_i64_exact_no_overflow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms dotQ5_i64_exact_no_overflow
+#assert_std_axioms dotQ5_i64_exact_no_overflow
 
-/-- info: 'Dreggference.ColDispute.importGroupSeq_unique_slices' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms importGroupSeq_unique_slices
+#assert_std_axioms importGroupSeq_unique_slices
 
-/-- info: 'Dreggference.ColDispute.honest_miner_never_slashed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms honest_miner_never_slashed
+#assert_std_axioms honest_miner_never_slashed
 
-/-- info: 'Dreggference.ColDispute.forged_cell_admits_slash' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms forged_cell_admits_slash
+#assert_std_axioms forged_cell_admits_slash
 
-/-- info: 'Dreggference.ColDispute.kronProjPreimage_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms kronProjPreimage_injective
+#assert_std_axioms kronProjPreimage_injective
 
-/-- info: 'Dreggference.ColDispute.echelon_pivots_le_factor_rank' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms echelon_pivots_le_factor_rank
+#assert_std_axioms echelon_pivots_le_factor_rank
 
-/-- info: 'Dreggference.ColDispute.kron_projection_rejects_pure_kronecker' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms kron_projection_rejects_pure_kronecker
+#assert_std_axioms kron_projection_rejects_pure_kronecker
 
-/-- info: 'Dreggference.ColDispute.kron_projection_rejects_kron_2x64' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms kron_projection_rejects_kron_2x64
+#assert_std_axioms kron_projection_rejects_kron_2x64
 
-/-- info: 'Dreggference.ColDispute.kron_projection_rejects_rank1_plus_sparse_edits' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms kron_projection_rejects_rank1_plus_sparse_edits
+#assert_std_axioms kron_projection_rejects_rank1_plus_sparse_edits
 
-/-- info: 'Dreggference.ColDispute.corner_4x4_bypass_closed_by_kron_projection' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms corner_4x4_bypass_closed_by_kron_projection
+#assert_std_axioms corner_4x4_bypass_closed_by_kron_projection
 
-/-- info: 'Dreggference.ColDispute.FutureI128Extension.k34816_q6_exceeds_i64_requires_i128' does not depend on any axioms -/
-#guard_msgs in
-#print axioms FutureI128Extension.k34816_q6_exceeds_i64_requires_i128
+#assert_std_axioms FutureI128Extension.k34816_q6_exceeds_i64_requires_i128
 
-/-- info: 'Dreggference.ColDispute.unsigned_scale_reinterpretation_frames_honest_miner' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms unsigned_scale_reinterpretation_frames_honest_miner
+#assert_std_axioms unsigned_scale_reinterpretation_frames_honest_miner
 
-/-- info: 'Dreggference.ColDispute.unbound_merkle_index_frames_honest_miner' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms unbound_merkle_index_frames_honest_miner
+#assert_std_axioms unbound_merkle_index_frames_honest_miner
 
-/-- info: 'Dreggference.ColDispute.reduce_q58_u128_exact_no_overflow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms reduce_q58_u128_exact_no_overflow
+#assert_std_axioms reduce_q58_u128_exact_no_overflow
 
-/-- info: 'Dreggference.ColDispute.dispute58_two_round_cheater_always_slashed' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms dispute58_two_round_cheater_always_slashed
+#assert_std_axioms dispute58_two_round_cheater_always_slashed
 
-/-- info: 'Dreggference.ColDispute.honest_worker_framing_immunity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms honest_worker_framing_immunity
+#assert_std_axioms honest_worker_framing_immunity
 
-/-- info: 'Dreggference.ColDispute.single_sig_fraud_statement_slashes_honest_floor' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms single_sig_fraud_statement_slashes_honest_floor
+#assert_std_axioms single_sig_fraud_statement_slashes_honest_floor
 
-/-- info: 'Dreggference.ColDispute.equivocation_or_fault_witness_never_slashes_honest' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms equivocation_or_fault_witness_never_slashes_honest
+#assert_std_axioms equivocation_or_fault_witness_never_slashes_honest
 
 end Dreggference.ColDispute

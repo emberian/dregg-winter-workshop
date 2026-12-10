@@ -1,6 +1,7 @@
 import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.TypeDefInh
 import PanZk.Tactics.HolMetaTac
+import Dsig.Tactics.StdAxioms
 
 /-!
 Semantic cross-article linking with type definitions and full provenance erasure.
@@ -2676,14 +2677,8 @@ theorem seqTrue_dropped_hyp_unsound (V : NeVar) :
 
 end PanZk.HolMeta
 
-/-- info: 'PanZk.HolMeta.linked_sem_sat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linked_sem_sat
+#assert_std_axioms PanZk.HolMeta.linked_sem_sat
 
-/-- info: 'PanZk.HolMeta.stdBaseAllAxioms_sat_linkModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.stdBaseAllAxioms_sat_linkModel
+#assert_std_axioms PanZk.HolMeta.stdBaseAllAxioms_sat_linkModel
 
-/-- info: 'PanZk.HolMeta.linked_sem_seqTrue' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linked_sem_seqTrue
+#assert_std_axioms PanZk.HolMeta.linked_sem_seqTrue

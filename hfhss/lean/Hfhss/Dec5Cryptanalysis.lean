@@ -1,6 +1,7 @@
 import Hfhss.StreamReinsPire
 import Hfhss.CarryRoundingAndFolding
 import Hfhss.DeepSoundness
+import Dsig.Tactics.StdAxioms
 
 /-!
 # December 5 Mechanized Cryptanalysis & Verified Algebraic Fixes (`Hfhss/Dec5Cryptanalysis.lean`)
@@ -1976,76 +1977,36 @@ end ChunkBufFixedPointDrift
 
 /-! ## 5. Kernel Axiom Verification (`#guard_msgs in #print axioms`) -/
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.trap2b_high_deg_backsub_leaks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms trap2b_high_deg_backsub_leaks
+#assert_std_axioms trap2b_high_deg_backsub_leaks
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.trap2b_top_coeffs_leaked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms trap2b_top_coeffs_leaked
+#assert_std_axioms trap2b_top_coeffs_leaked
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.trap2b_full_secret_leaked_of_gt' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms trap2b_full_secret_leaked_of_gt
+#assert_std_axioms trap2b_full_secret_leaked_of_gt
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.full_degree_mask_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms full_degree_mask_bijection
+#assert_std_axioms full_degree_mask_bijection
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.mersenne_wrap_bit_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms mersenne_wrap_bit_eq
+#assert_std_axioms mersenne_wrap_bit_eq
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.mersenne_wrap_boundary_sharp' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms mersenne_wrap_boundary_sharp
+#assert_std_axioms mersenne_wrap_boundary_sharp
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.nomai_alg8_zero_corrupts_to_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms nomai_alg8_zero_corrupts_to_neg_one
+#assert_std_axioms nomai_alg8_zero_corrupts_to_neg_one
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.unsigned_shift_trunc_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms unsigned_shift_trunc_exact
+#assert_std_axioms unsigned_shift_trunc_exact
 
-/--
-info: 'Hfhss.Dec5Cryptanalysis.scrape_separate_secret_mismatch_attack' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms scrape_separate_secret_mismatch_attack
+#assert_std_axioms scrape_separate_secret_mismatch_attack
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.mu_quotient_scrape_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms mu_quotient_scrape_sound
+#assert_std_axioms mu_quotient_scrape_sound
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.mu_quotient_scrape_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms mu_quotient_scrape_iff
+#assert_std_axioms mu_quotient_scrape_iff
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.mu_quotient_share_check_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms mu_quotient_share_check_sound
+#assert_std_axioms mu_quotient_share_check_sound
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.chunkBuf_matches_step_gdn' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms chunkBuf_matches_step_gdn
+#assert_std_axioms chunkBuf_matches_step_gdn
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.chunkBuf_fixedpoint_drift_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms chunkBuf_fixedpoint_drift_bound
+#assert_std_axioms chunkBuf_fixedpoint_drift_bound
 
-/--
-info: 'Hfhss.Dec5Cryptanalysis.factored_reciprocal_impossible_at_zero_gate' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms factored_reciprocal_impossible_at_zero_gate
+#assert_std_axioms factored_reciprocal_impossible_at_zero_gate
 
-/-- info: 'Hfhss.Dec5Cryptanalysis.undecayed_vs_decayed_error_feedback' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms undecayed_vs_decayed_error_feedback
+#assert_std_axioms undecayed_vs_decayed_error_feedback
 
 end Hfhss.Dec5Cryptanalysis

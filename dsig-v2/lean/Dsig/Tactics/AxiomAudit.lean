@@ -1,4 +1,5 @@
 import Lean
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Tactics.AxiomAudit` — Compile-Time IACR Theorem Auditor (`#audit_iacr_theorem`)
@@ -9,8 +10,9 @@ theorem declaration in Lean's compiled environment and hard-fails if:
 1. The declaration is not a kernel theorem (`.thmInfo`), e.g. a bare `axiom` or `opaque`.
 2. Its transitive axiom dependencies (`Lean.collectAxioms`) contain:
    * `sorryAx` (incomplete proof),
-   * `Lean.ofReduceBool` or `Lean.trustCompiler` (`native_decide` / untrusted compiler execution),
-   * any non-standard axiom outside `{propext, Classical.choice, Quot.sound}`.
+   * any other axiom outside `Dsig.Tactics.StdAxioms.standardAxioms`
+     (`{propext, Classical.choice, Quot.sound}`), which includes the auxiliary axioms that
+     `native_decide` / `bv_decide` add for compiled evaluation.
 3. Its statement or proof term exhibits **`P → P` vacuity / tautological triviality**:
    * conclusion is definitionally `True`,
    * any premise (or conjunct of a premise) is definitionally `False`,
@@ -20,7 +22,7 @@ theorem declaration in Lean's compiled environment and hard-fails if:
      (`fun ... h => h`, `fun ... h => h.1`, `True.intro`).
 
 Passing theorems emit a deterministic single-line certificate (pinnable via `#guard_msgs`)
-reporting exact sorted axioms, the total count of `Prop`-typed premises (`prop_hyps`), and EVERY
+reporting `axioms: std` (the exact set changes with the toolchain; the check above does not), the total count of `Prop`-typed premises (`prop_hyps`), and EVERY
 non-core `Prop` predicate constant, abstract `Prop`/oracle parameter, non-core function/oracle term
 nested inside core relations (`Eq`, `LE.le`, `LT.lt`, etc.), and `Type`-sorted structure hypothesis
 carrying `Prop` or function/oracle fields (such as `U : Unmodelled`) appearing anywhere in the
@@ -33,7 +35,7 @@ namespace Dsig.Tactics.AxiomAudit
 open Lean Meta Elab Command
 
 /-- The only axioms permitted in IACR / AFP-grade kernel-checked theorems. -/
-def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+def standardAxioms : List Name := Dsig.Tactics.StdAxioms.standardAxioms.toList
 
 /-- Core logical, equality, order, divisibility, and membership predicates that represent standard
     mathematical relations rather than custom domain/literature assumptions. Their arguments are
@@ -379,19 +381,15 @@ def auditTheorem (name : Name) : MetaM String := do
   let axioms := (← collectAxioms name).toList
   if axioms.contains ``sorryAx then
     throwError "[IACR-AUDIT FAIL] {disp}: depends on `sorryAx` (incomplete proof)"
-  if axioms.contains `Lean.ofReduceBool || axioms.contains `Lean.trustCompiler then
-    throwError "[IACR-AUDIT FAIL] {disp}: depends on compiler-trust axiom (`native_decide` / `Lean.ofReduceBool`)"
   let bad := axioms.filter fun a => !standardAxioms.contains a
   unless bad.isEmpty do
     throwError "[IACR-AUDIT FAIL] {disp}: depends on non-standard axioms {bad}"
   checkProofTermNotTrivial disp thmVal.value
   let (propCount, preds) ← checkTypeVacuityAndHyps disp thmVal.type
-  let axSorted := (axioms.map toString).toArray.qsort (· < ·) |>.toList
-  let axStr := if axSorted.isEmpty then "none" else ", ".intercalate axSorted
   let predStr := if preds.isEmpty then "none" else ", ".intercalate preds
-  return s!"[IACR-AUDIT PASS] {disp} | axioms: [{axStr}] | vacuity: clean | prop_hyps: {propCount} | pred_hyps: [{predStr}]"
+  return s!"[IACR-AUDIT PASS] {disp} | axioms: std | vacuity: clean | prop_hyps: {propCount} | pred_hyps: [{predStr}]"
 
-/-- Audit a single theorem for zero `sorryAx`, zero `Lean.ofReduceBool`, standard axioms only,
+/-- Audit a single theorem for zero `sorryAx`, standard axioms only,
     non-vacuity (`P → P` rejection), and full `Prop`-hypothesis visibility. -/
 elab "#audit_iacr_theorem " id:ident : command => do
   let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
@@ -414,7 +412,7 @@ section SelfTests
 
 private theorem sample_nonvacuous_add_comm (a b : Nat) : a + b = b + a := Nat.add_comm a b
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_nonvacuous_add_comm | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_nonvacuous_add_comm | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none] -/
 #guard_msgs in
 #audit_iacr_theorem sample_nonvacuous_add_comm
 
@@ -425,7 +423,7 @@ private theorem sample_undocumented_quantified_hyp (n : Nat) (Q : Prop)
   have h : n = 7 := hrel ()
   rw [h]
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_undocumented_quantified_hyp | axioms: [none] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Tactics.AxiomAudit.UndocumentedExternalRel, param:Q] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_undocumented_quantified_hyp | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Tactics.AxiomAudit.UndocumentedExternalRel, param:Q] -/
 #guard_msgs in
 #audit_iacr_theorem sample_undocumented_quantified_hyp
 
@@ -478,7 +476,7 @@ private theorem sample_bool_eq_oracle_hyp (n : Nat)
   simp [arbitraryOracle] at horacle
   omega
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_bool_eq_oracle_hyp | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.arbitraryOracle] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_bool_eq_oracle_hyp | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.arbitraryOracle] -/
 #guard_msgs in
 #audit_iacr_theorem sample_bool_eq_oracle_hyp
 
@@ -487,7 +485,7 @@ private def oracleCost (n : Nat) : Nat := n + 1
 private theorem sample_le_oracle_hyp (n : Nat) (h : oracleCost n ≤ 3) : n ≤ 2 := by
   unfold oracleCost at h; omega
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_le_oracle_hyp | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.oracleCost] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_le_oracle_hyp | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.oracleCost] -/
 #guard_msgs in
 #audit_iacr_theorem sample_le_oracle_hyp
 
@@ -495,7 +493,7 @@ private theorem sample_param_bool_oracle_hyp (oracle : Nat → Bool) (n : Nat)
     (h : oracle n = true) : (if oracle n then 1 else 0) = 1 := by
   rw [h]; rfl
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_param_bool_oracle_hyp | axioms: [none] | vacuity: clean | prop_hyps: 1 | pred_hyps: [param:oracle] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_param_bool_oracle_hyp | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [param:oracle] -/
 #guard_msgs in
 #audit_iacr_theorem sample_param_bool_oracle_hyp
 
@@ -505,7 +503,7 @@ private structure SampleOracleRecord where
 private theorem sample_type_oracle_struct_hyp (U : SampleOracleRecord) (n : Nat) :
     U.score n + 0 = U.score n := Nat.add_zero _
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_type_oracle_struct_hyp | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [struct:Dsig.Tactics.AxiomAudit.SampleOracleRecord] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_type_oracle_struct_hyp | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [struct:Dsig.Tactics.AxiomAudit.SampleOracleRecord] -/
 #guard_msgs in
 #audit_iacr_theorem sample_type_oracle_struct_hyp
 
@@ -518,7 +516,7 @@ private theorem sample_type_prop_struct_hyp (B : SamplePropBundle) : B.val + 1 =
   simp [arbitraryOracle] at h
   omega
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_type_prop_struct_hyp | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [Dsig.Tactics.AxiomAudit.arbitraryOracle, struct:Dsig.Tactics.AxiomAudit.SamplePropBundle] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_type_prop_struct_hyp | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [Dsig.Tactics.AxiomAudit.arbitraryOracle, struct:Dsig.Tactics.AxiomAudit.SamplePropBundle] -/
 #guard_msgs in
 #audit_iacr_theorem sample_type_prop_struct_hyp
 
@@ -541,7 +539,7 @@ private theorem sample_prop_struct_hyp (n : Nat) (h : SamplePropStruct n) : n + 
   simp [arbitraryOracle] at hw
   omega
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_prop_struct_hyp | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.SamplePropStruct, Dsig.Tactics.AxiomAudit.arbitraryOracle, struct:Dsig.Tactics.AxiomAudit.SamplePropStruct] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_prop_struct_hyp | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.SamplePropStruct, Dsig.Tactics.AxiomAudit.arbitraryOracle, struct:Dsig.Tactics.AxiomAudit.SamplePropStruct] -/
 #guard_msgs in
 #audit_iacr_theorem sample_prop_struct_hyp
 

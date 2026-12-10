@@ -1,5 +1,6 @@
 import PanZk.Bushel.ClockPad
 import PanZk.Bushel.Examples
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.CompiledExamples` — bushel operations through the generic compiler
 
@@ -273,11 +274,11 @@ theorem overBudget_refused :
     (padToBucket loopSg .small
       (.block (.forRange 5 .skip) .accept)).isNone = true := by decide
 
-#print axioms revProgCert
-#print axioms tabProgCert
-#print axioms tab_prog_fits
-#print axioms tab_circuit_refuses_unauthorized
-#print axioms lp_fits
-#print axioms branchLoop_padded_public
+#assert_std_axioms revProgCert
+#assert_std_axioms tabProgCert
+#assert_std_axioms tab_prog_fits
+#assert_std_axioms tab_circuit_refuses_unauthorized
+#assert_std_axioms lp_fits
+#assert_std_axioms branchLoop_padded_public
 
 end PanZk.Bushel.Examples

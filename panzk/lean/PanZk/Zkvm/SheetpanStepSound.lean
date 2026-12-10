@@ -2,6 +2,7 @@ import Dsig.Spine.Batch
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.Compiler.SlabPiopSound
 import PanZk.Zkvm.StraightlineIvcReduction
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PanZk.Zkvm.SheetpanStepSound` — `StraightlineIvcReduction.StepSound` for `dsig-sheetpan`
@@ -964,73 +965,35 @@ end ReceiptStep
 
 section AxiomAudit
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.encodeFramed_inj' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms encodeFramed_inj
+#assert_std_axioms encodeFramed_inj
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.framedXof_collision_of_log_collision' does not depend on any axioms -/
-#guard_msgs in
-#print axioms framedXof_collision_of_log_collision
+#assert_std_axioms framedXof_collision_of_log_collision
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_rbr_le_192' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sheetpan_rbr_le_192
+#assert_std_axioms sheetpan_rbr_le_192
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_classical128_sound' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sheetpan_classical128_sound
+#assert_std_axioms sheetpan_classical128_sound
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_q207_insufficient' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sheetpan_q207_insufficient
+#assert_std_axioms sheetpan_q207_insufficient
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_pow19_insufficient' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sheetpan_pow19_insufficient
+#assert_std_axioms sheetpan_pow19_insufficient
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_stepError_le_184' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sheetpan_stepError_le_184
+#assert_std_axioms sheetpan_stepError_le_184
 
-/--
-info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_pow_binPcs_opening_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms sheetpan_pow_binPcs_opening_sound
+#assert_std_axioms sheetpan_pow_binPcs_opening_sound
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_stepSound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sheetpan_stepSound
+#assert_std_axioms sheetpan_stepSound
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_ivc_knowledge_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sheetpan_ivc_knowledge_sound
+#assert_std_axioms sheetpan_ivc_knowledge_sound
 
-/--
-info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_ivc_unreachable_accept_bound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms sheetpan_ivc_unreachable_accept_bound
+#assert_std_axioms sheetpan_ivc_unreachable_accept_bound
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.sheetpan_ivc_q_query_union_budget' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms sheetpan_ivc_q_query_union_budget
+#assert_std_axioms sheetpan_ivc_q_query_union_budget
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_hslab' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms receipt_hslab
+#assert_std_axioms receipt_hslab
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_stepContract' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms receipt_stepContract
+#assert_std_axioms receipt_stepContract
 
-/-- info: 'PanZk.Zkvm.SheetpanStepSound.receipt_ivc_knowledge_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms receipt_ivc_knowledge_sound
+#assert_std_axioms receipt_ivc_knowledge_sound
 
 end AxiomAudit
 

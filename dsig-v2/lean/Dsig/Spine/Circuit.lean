@@ -431,9 +431,9 @@ theorem falsifier_two_failing_rows_cancel_unweighted_xor_but_rejected_by_weighte
   decide
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_sound_deg | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
-[IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_deg4_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
-[IACR-AUDIT PASS] Dsig.Spine.Circuit.deg3_verifier_rejects_honest_deg4_round | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_sound_deg | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
+[IACR-AUDIT PASS] Dsig.Spine.Circuit.circuit_sumcheck_deg4_sound | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Piop.UniPoly.eval, param:G, param:Tsum]
+[IACR-AUDIT PASS] Dsig.Spine.Circuit.deg3_verifier_rejects_honest_deg4_round | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

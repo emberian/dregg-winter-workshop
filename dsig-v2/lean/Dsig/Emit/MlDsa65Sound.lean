@@ -299,8 +299,8 @@ theorem mlDsa65_sound (aHat : Nat → Nat → Nat → Nat) (t1 : Nat → Nat →
 end
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65_sound_witness | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.KeccakPermutationRelation, Dsig.Emit.MlDsa.PublicAHat, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.KeccakPermutationRelation, Dsig.Emit.MlDsa.PublicAHat, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1, Dsig.Ir.Sat]
+info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65_sound_witness | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.KeccakPermutationRelation, Dsig.Emit.MlDsa.PublicAHat, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65_sound | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.KeccakPermutationRelation, Dsig.Emit.MlDsa.PublicAHat, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1, Dsig.Ir.Sat]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

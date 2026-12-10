@@ -1,5 +1,6 @@
 import Hfhss.StreamReinsPire
 import Hfhss.C127LeveledChain30
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Gap-Rich `ModRaise` Wrap Bound & 3-GDN + 1-Client-Softmax 4-Layer Reset Cadence
@@ -380,22 +381,12 @@ theorem uplift_fast30_limb_budget_n2048 :
 
 end Hfhss.PartialUplift
 
-/-- info: 'Hfhss.PartialUplift.modRaise_wrap_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.PartialUplift.modRaise_wrap_bound
+#assert_std_axioms Hfhss.PartialUplift.modRaise_wrap_bound
 
-/-- info: 'Hfhss.PartialUplift.modRaise_gap_rich_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.PartialUplift.modRaise_gap_rich_bound
+#assert_std_axioms Hfhss.PartialUplift.modRaise_gap_rich_bound
 
-/-- info: 'Hfhss.PartialUplift.rmsnorm_1scalar_blinded_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.PartialUplift.rmsnorm_1scalar_blinded_exact
+#assert_std_axioms Hfhss.PartialUplift.rmsnorm_1scalar_blinded_exact
 
-/-- info: 'Hfhss.PartialUplift.cadence4_envelope_depth_independent' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.PartialUplift.cadence4_envelope_depth_independent
+#assert_std_axioms Hfhss.PartialUplift.cadence4_envelope_depth_independent
 
-/-- info: 'Hfhss.PartialUplift.unreset_compounds_vs_cadence4' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.PartialUplift.unreset_compounds_vs_cadence4
+#assert_std_axioms Hfhss.PartialUplift.unreset_compounds_vs_cadence4

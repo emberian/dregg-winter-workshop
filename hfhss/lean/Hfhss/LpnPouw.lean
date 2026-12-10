@@ -3,6 +3,7 @@ import Hfhss.DarkPouw
 import Hfhss.LpnMask
 import Hfhss.WeightRandomizer
 import Hfhss.SettlementSoundness
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Single-Plane Exact `LPN-PoUW` over `GF(M31)` (`LpnPouw.lean`)
@@ -662,34 +663,16 @@ end ParallelWorkAndFees
 
 end Hfhss.DarkPouw.LpnPouw
 
-/-- info: 'Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform
-/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_skinny_denoise_m31' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_skinny_denoise_m31
-/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_gpu_denoise_m31' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_gpu_denoise_m31
-/-- info: 'Hfhss.DarkPouw.LpnPouw.red31_fold_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.red31_fold_exact
-/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_exact
-/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_wrong_output_rare' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_wrong_output_rare
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_skinny_denoise_m31
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_gpu_denoise_m31
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.red31_fold_exact
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_exact
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_wrong_output_rare
 
 #audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31
 #audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings
 #audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts
-/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31
-/-- info: 'Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings
-/-- info: 'Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings
+#assert_std_axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts

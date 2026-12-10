@@ -1,4 +1,5 @@
 import Dsig.Crypto.TailExtraction
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Crypto.PikkuFoldSound` — Formal Reductions for `TTRP-PikkuFold` & `Radix8-Ajtai-Dot4`
@@ -1030,44 +1031,16 @@ example :
 
 end ModuleExtraction
 
-/-- info: 'Dsig.Crypto.PikkuFoldSound.rmul_left_comm' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms rmul_left_comm
+#assert_std_axioms rmul_left_comm
 
-/-- info: 'Dsig.Crypto.PikkuFoldSound.pikku_relaxed_opening' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms pikku_relaxed_opening
+#assert_std_axioms pikku_relaxed_opening
 
-/--
-info: 'Dsig.Crypto.PikkuFoldSound.pikku_two_transcript_extract_or_sis' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms pikku_two_transcript_extract_or_sis
+#assert_std_axioms pikku_two_transcript_extract_or_sis
 
-/--
-info: 'Dsig.Crypto.PikkuFoldSound.pikku_cross_relaxed_extract_or_sis' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms pikku_cross_relaxed_extract_or_sis
+#assert_std_axioms pikku_cross_relaxed_extract_or_sis
 
-/--
-info: 'Dsig.Crypto.PikkuFoldSound.extractSisCollision_sound_for_deployed_params' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms extractSisCollision_sound_for_deployed_params
+#assert_std_axioms extractSisCollision_sound_for_deployed_params
 
-/--
-info: 'Dsig.Crypto.PikkuFoldSound.deployed_standard128_distinct_openings_sis' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms deployed_standard128_distinct_openings_sis
+#assert_std_axioms deployed_standard128_distinct_openings_sis
 
 end Dsig.Crypto.PikkuFoldSound

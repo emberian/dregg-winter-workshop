@@ -1,5 +1,6 @@
 import Dsig.Piop.PiopZkSoundMain
 import Dsig.Compiler.SlabPiopSound
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Piop.SlabExtractorBridge` — composed PIOP → `SlabCircuit.Sat` extraction
@@ -169,27 +170,10 @@ theorem tooth_missing_pubIoWords_prefix_breaks_sat_extraction :
     rw [publicPinTrace_zero] at hp
     exact (by decide : (0#64 : BitVec 64) ≠ 1#64) hp
 
-/--
-info: 'Dsig.Piop.SlabExtractorBridge.slab_circuit_knowledge_soundness_bridge' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms slab_circuit_knowledge_soundness_bridge
+#assert_std_axioms slab_circuit_knowledge_soundness_bridge
 
-/--
-info: 'Dsig.Piop.SlabExtractorBridge.slab_circuit_knowledge_soundness_exists' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms slab_circuit_knowledge_soundness_exists
+#assert_std_axioms slab_circuit_knowledge_soundness_exists
 
-/--
-info: 'Dsig.Piop.SlabExtractorBridge.tooth_missing_pubIoWords_prefix_breaks_sat_extraction' depends on axioms: [propext,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms tooth_missing_pubIoWords_prefix_breaks_sat_extraction
+#assert_std_axioms tooth_missing_pubIoWords_prefix_breaks_sat_extraction
 
 end Dsig.Piop.SlabExtractorBridge

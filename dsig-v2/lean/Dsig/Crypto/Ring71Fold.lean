@@ -925,19 +925,19 @@ end DeployedFoldPlans
 /-! ## 7. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_sz_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Crypto.OuterWrap.rdot]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_poly_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_multivar_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Crypto.OuterLabSound.hCrossCoeffs, Dsig.Crypto.OuterWrap.rdot]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_dot_sub_rhs | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_rlc_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Crypto.OuterLabSound.matVec, Dsig.Crypto.OuterLabSound.vsub, Dsig.Crypto.OuterWrap.rdot]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.fold_jl_3copy_instance_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.jlProvenSq, Dsig.Crypto.OuterLabSound.lift71, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:w]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:wIn]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_standard128 | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.rewinding_det_exceeds_p61_barrier | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_sz_28_9_sound | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Crypto.OuterWrap.rdot]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_poly_identity | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_multivar_28_9_sound | axioms: std | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Crypto.OuterLabSound.hCrossCoeffs, Dsig.Crypto.OuterWrap.rdot]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_dot_sub_rhs | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_rlc_sound | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Crypto.OuterLabSound.matVec, Dsig.Crypto.OuterLabSound.vsub, Dsig.Crypto.OuterWrap.rdot]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.fold_jl_3copy_instance_sound | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: std | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.jlProvenSq, Dsig.Crypto.OuterLabSound.lift71, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:w]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: std | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:wIn]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_standard128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.rewinding_det_exceeds_p61_barrier | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

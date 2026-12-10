@@ -1,5 +1,6 @@
 import Hfhss.Tactics
 import Hfhss.VectorSplineAndOneHot
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Authenticated shares of the 3-custodian Bonsai path (`AuthenticatedShares.lean`)
@@ -253,18 +254,10 @@ end AuthShares
 
 end Hfhss
 
-/-- info: 'Hfhss.FinFieldSpec.mac_stream_forgery_le_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.FinFieldSpec.mac_stream_forgery_le_one
+#assert_std_axioms Hfhss.FinFieldSpec.mac_stream_forgery_le_one
 
-/-- info: 'Hfhss.AuthShares.mac_stream_forgery_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.AuthShares.mac_stream_forgery_fp61
+#assert_std_axioms Hfhss.AuthShares.mac_stream_forgery_fp61
 
-/-- info: 'Hfhss.AuthShares.auth_pair_mac_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.AuthShares.auth_pair_mac_sum
+#assert_std_axioms Hfhss.AuthShares.auth_pair_mac_sum
 
-/-- info: 'Hfhss.AuthShares.rejects_mac_check_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.AuthShares.rejects_mac_check_discriminates
+#assert_std_axioms Hfhss.AuthShares.rejects_mac_check_discriminates

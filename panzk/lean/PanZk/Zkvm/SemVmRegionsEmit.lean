@@ -1,5 +1,6 @@
 import PanZk.Zkvm.WordCompile
 import Dsig.Compiler.SlabKeccak
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.SemVmRegionsEmit` — Verified Lean 4 Regions, Settlement, Keccak Sponges & `SVB1`/`WPRG` Emitter for `SemVm`
 
@@ -2079,34 +2080,12 @@ def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
 
 end PanZk.Zkvm.SemVmRegionsEmit
 
-/--
-info: 'PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64_sound
 
-/--
-info: 'PanZk.Zkvm.SemVmRegionsEmit.turboShake12Sponge64_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.SemVmRegionsEmit.turboShake12Sponge64_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.turboShake12Sponge64_sound
 
-/--
-info: 'PanZk.Zkvm.SemVmRegionsEmit.entryCircuit_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.SemVmRegionsEmit.entryCircuit_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.entryCircuit_sound
 
-/--
-info: 'PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_epilogue_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_epilogue_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_epilogue_sound
 
-/--
-info: 'PanZk.Zkvm.SemVmRegionsEmit.SemReg.subcall_fuel_descent_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.subcall_fuel_descent_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.subcall_fuel_descent_sound

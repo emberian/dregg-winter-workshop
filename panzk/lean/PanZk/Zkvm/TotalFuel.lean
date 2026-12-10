@@ -1,5 +1,6 @@
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.Events
+import Dsig.Tactics.StdAxioms
 
 /-! # Total Fuel-Metered Execution & Atomic State-Root Revert Soundness
 
@@ -985,20 +986,12 @@ theorem tooth_trap_oob_store_witness (preRoot postRoot : BitVec 256) :
 
 /-! ## 7. Axiom Hygiene Verification -/
 
-/-- info: 'PanZk.Zkvm.TotalFuel.word_compile_total_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms word_compile_total_sound
+#assert_std_axioms word_compile_total_sound
 
-/-- info: 'PanZk.Zkvm.TotalFuel.word_compile_total_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms word_compile_total_complete
+#assert_std_axioms word_compile_total_complete
 
-/-- info: 'PanZk.Zkvm.TotalFuel.settleRootRows_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms settleRootRows_sound
+#assert_std_axioms settleRootRows_sound
 
-/-- info: 'PanZk.Zkvm.TotalFuel.settleRootRows_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms settleRootRows_complete
+#assert_std_axioms settleRootRows_complete
 
 end PanZk.Zkvm.TotalFuel

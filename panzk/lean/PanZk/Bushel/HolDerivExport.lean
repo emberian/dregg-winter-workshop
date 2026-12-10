@@ -1,5 +1,6 @@
 import PanZk.ZkHol.Soundness
 import PanZk.Bushel.HolExport
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Bushel laws as primitive-rule HOL derivations
@@ -1122,14 +1123,14 @@ theorem axiomVar_strict_rejected :
       (admitByAxiom badVarLaw).concl = false :=
   admitByAxiom_strict_rejected badVarLaw _ _
 
-#print axioms importStrict_sound
-#print axioms axiomVar_exported
-#print axioms weqComm_pure
-#print axioms rollLww_pure
-#print axioms rollLwwFn_pure
-#print axioms revokeUnfold_pure
-#print axioms weqComm_concl
-#print axioms badOr_rejected
-#print axioms weqComm_wrong_premise_rejected
+#assert_std_axioms importStrict_sound
+#assert_std_axioms axiomVar_exported
+#assert_std_axioms weqComm_pure
+#assert_std_axioms rollLww_pure
+#assert_std_axioms rollLwwFn_pure
+#assert_std_axioms revokeUnfold_pure
+#assert_std_axioms weqComm_concl
+#assert_std_axioms badOr_rejected
+#assert_std_axioms weqComm_wrong_premise_rejected
 
 end PanZk.Bushel.HolDerivExport

@@ -515,12 +515,12 @@ theorem sib_omitted_sign_pull_changes_challenge :
   · simp only [sibStep, tau, hb1, hcond, ite_true, tab_getD _ (by decide : 0 < 256)]
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_bit | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_bit | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_val | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_val | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_fold_from_kout | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_omitted_sign_pull_changes_challenge | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_bit | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_bit | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.st_byte_val | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sp_sign_val | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_fold_from_kout | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.MlDsa.sibOutRow, Dsig.Ir.IntReflect.rowZ, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.sib_omitted_sign_pull_changes_challenge | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

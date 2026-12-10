@@ -5,3 +5,7 @@ defaultTargets = ["Dreggference"]
 [[lean_lib]]
 name = "Dreggference"
 globs = ["Dreggference", "Dreggference.+"]
+
+[[require]]
+name = "dsig"
+path = "../../dsig-v2/lean"

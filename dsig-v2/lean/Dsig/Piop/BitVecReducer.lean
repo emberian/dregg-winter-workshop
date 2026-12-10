@@ -1,4 +1,5 @@
 import Dsig.Piop.Core
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Piop.BitVecReducer` — multiplier-free reduction modulo `p61 = 2^61 - 2^54 + 1`
@@ -412,8 +413,7 @@ theorem rtlReduceP61Bv_eq_mod (x : BitVec 122) (_hx : x.toNat < p61 * p61) :
     (rtlReduceP61Bv x).toNat = x.toNat % p61 :=
   rtlReduceP61Bv_toNat x
 
-/-- info: 'Dsig.Piop.BitVecReducer.rtlReduceP61Bv_toNat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms rtlReduceP61Bv_toNat
+#assert_std_axioms rtlReduceP61Bv_toNat
 
 /-! ## 2. The Rust shift-cascade reducers -/
 
@@ -813,29 +813,21 @@ theorem hfhssReduce_at_two_p61_sq_sub_p61_sub_one :
       (2 * p61 * p61 - p61 - 1) % p61 := by
   decide
 
-/-- info: 'Dsig.Piop.BitVecReducer.rtlReduceP61Bv_eq_mod' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms rtlReduceP61Bv_eq_mod
+#assert_std_axioms rtlReduceP61Bv_eq_mod
 
-/-- info: 'Dsig.Piop.BitVecReducer.rustReduce122_eq_mod_of_lt_two_pow_122' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms rustReduce122_eq_mod_of_lt_two_pow_122
+#assert_std_axioms rustReduce122_eq_mod_of_lt_two_pow_122
 
-/-- info: 'Dsig.Piop.BitVecReducer.rustReduce122_eq_mod_of_lt_two_p61_sq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms rustReduce122_eq_mod_of_lt_two_p61_sq
+#assert_std_axioms rustReduce122_eq_mod_of_lt_two_p61_sq
 
-/-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_eq_mod_of_lt_two_p61_sq_sub_p61_sub_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms hfhssReduce_eq_mod_of_lt_two_p61_sq_sub_p61_sub_one
+#assert_std_axioms hfhssReduce_eq_mod_of_lt_two_p61_sq_sub_p61_sub_one
 
-/-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_at_two_p61_sq_sub_p61_sub_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms hfhssReduce_at_two_p61_sq_sub_p61_sub_one
+#assert_std_axioms hfhssReduce_at_two_p61_sq_sub_p61_sub_one
 
-/-- info: 'Dsig.Piop.BitVecReducer.rustReduce122_toNat' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms rustReduce122_toNat
+#assert_std_axioms rustReduce122_toNat
 
-/-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_toNat' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms hfhssReduce_toNat
+#assert_std_axioms hfhssReduce_toNat
 
-/-- info: 'Dsig.Piop.BitVecReducer.rustReduce122_second_sub_dead' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms rustReduce122_second_sub_dead
+#assert_std_axioms rustReduce122_second_sub_dead
 
 /-! ## 3. Falsifiers -/
 
@@ -863,14 +855,11 @@ theorem falsifier_hfhssLegacy_r_intermediate_wraps :
       (condSub P (condSub TWO_P (hfhssZLegacy x))).toNat = x.toNat % p61 := by
   decide
 
-/-- info: 'Dsig.Piop.BitVecReducer.falsifier_rust_reducers_fail_at_firstFailure' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms falsifier_rust_reducers_fail_at_firstFailure
+#assert_std_axioms falsifier_rust_reducers_fail_at_firstFailure
 
-/-- info: 'Dsig.Piop.BitVecReducer.falsifier_hfhssLegacy_r_intermediate_wraps' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms falsifier_hfhssLegacy_r_intermediate_wraps
+#assert_std_axioms falsifier_hfhssLegacy_r_intermediate_wraps
 
-/-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_r_no_wrap' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms hfhssReduce_r_no_wrap
+#assert_std_axioms hfhssReduce_r_no_wrap
 
 /-! ## 4. Unified Four-Way `p61` Reducer Equivalence (`Core.Fp61` ↔ RTL ↔ `rustReduce122` ↔ `hfhssReduce`) -/
 
@@ -947,11 +936,9 @@ theorem unify_p61_reducers_with_core :
   · simp only [Dsig.Piop.Fp61.ofNat, ← p61_eq_core]
     exact ⟨falsifier_rust_reducers_fail_at_firstFailure.1, falsifier_rust_reducers_fail_at_firstFailure.2.1⟩
 
-/-- info: 'Dsig.Piop.BitVecReducer.unify_fp61_mul_all_reducers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms unify_fp61_mul_all_reducers
+#assert_std_axioms unify_fp61_mul_all_reducers
 
-/-- info: 'Dsig.Piop.BitVecReducer.unify_p61_reducers_with_core' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms unify_p61_reducers_with_core
+#assert_std_axioms unify_p61_reducers_with_core
 
 /-! ## 5. `reduce128`: one fold of `2^61 ≡ 2^54 - 1`, then `reduce122`
 
@@ -1013,7 +1000,6 @@ theorem falsifier_reduce122_without_fold_at_two_pow_127 :
   refine ⟨by decide, ?_⟩
   rw [rustReduce128_toNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (a := 2 ^ 127) (b := 2 ^ 128) (by decide)]
 
-/-- info: 'Dsig.Piop.BitVecReducer.rustReduce128_toNat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms rustReduce128_toNat
+#assert_std_axioms rustReduce128_toNat
 
 end Dsig.Piop.BitVecReducer

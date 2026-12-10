@@ -2,6 +2,7 @@ import Hfhss.BernsteinAndEveryday80
 import Hfhss.C127LeveledChain30
 import Hfhss.LpnPouw
 import Hfhss.ActiveFhe
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Li-Micciancio `IND-CPA^D` Cryptanalysis, Exact Rounding, & Verify-Before-Decrypt Immunity
@@ -1257,83 +1258,31 @@ end C127Boundary
 
 /-! ## 5. Kernel Axiom Audit -/
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.approx_decryption_recovers_sk_equation' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms approx_decryption_recovers_sk_equation
+#assert_std_axioms approx_decryption_recovers_sk_equation
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.rlwe_single_query_sk_recovery' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms rlwe_single_query_sk_recovery
+#assert_std_axioms rlwe_single_query_sk_recovery
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.mlwe_d_query_full_sk_recovery' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms mlwe_d_query_full_sk_recovery
+#assert_std_axioms mlwe_d_query_full_sk_recovery
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.lpn_exact_recovery_zero_noise_leakage' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms lpn_exact_recovery_zero_noise_leakage
+#assert_std_axioms lpn_exact_recovery_zero_noise_leakage
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.int_cauchy_schwarz_sq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms int_cauchy_schwarz_sq
+#assert_std_axioms int_cauchy_schwarz_sq
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.exact_rounding_destroys_bounded_noise' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms exact_rounding_destroys_bounded_noise
+#assert_std_axioms exact_rounding_destroys_bounded_noise
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.deployed_rows_exact_rounding_zero_noise_leakage' depends on axioms: [propext,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms deployed_rows_exact_rounding_zero_noise_leakage
+#assert_std_axioms deployed_rows_exact_rounding_zero_noise_leakage
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.unverified_malformed_ct_leaks_noise_threshold' depends on axioms: [propext,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms unverified_malformed_ct_leaks_noise_threshold
+#assert_std_axioms unverified_malformed_ct_leaks_noise_threshold
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.settled_exact_uniquely_pins_yc' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms settled_exact_uniquely_pins_yc
+#assert_std_axioms settled_exact_uniquely_pins_yc
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.verify_before_decrypt_blocks_malformed_ct_oracle' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms verify_before_decrypt_blocks_malformed_ct_oracle
+#assert_std_axioms verify_before_decrypt_blocks_malformed_ct_oracle
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.post_settle_mutation_bypasses_verify_before_decrypt' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms post_settle_mutation_bypasses_verify_before_decrypt
+#assert_std_axioms post_settle_mutation_bypasses_verify_before_decrypt
 
-/--
-info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.c127_approx_requires_rounding_or_flooding' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms c127_approx_requires_rounding_or_flooding
+#assert_std_axioms c127_approx_requires_rounding_or_flooding
 
-/-- info: 'Hfhss.IndCpaDAndVerifyBeforeDecrypt.prod_uniform_tvd_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms prod_uniform_tvd_bounds
+#assert_std_axioms prod_uniform_tvd_bounds
 
 #audit_hfhss_theorem approx_decryption_recovers_sk_equation
 #audit_hfhss_theorem rlwe_single_query_sk_recovery

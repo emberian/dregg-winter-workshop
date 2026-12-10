@@ -4,3 +4,7 @@ defaultTargets = ["Hfhss"]
 
 [[lean_lib]]
 name = "Hfhss"
+
+[[require]]
+name = "dsig"
+path = "../../dsig-v2/lean"

@@ -1,5 +1,6 @@
 import Hfhss.Tactics
 import Hfhss.DeepSoundness
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Vector-payload DPF spline recombination and the one-hot sketch (`VectorSplineAndOneHot.lean`)
@@ -589,38 +590,20 @@ end VectorSpline
 
 end Hfhss
 
-/-- info: 'Hfhss.VectorSpline.vector_payload_spline_deg2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.vector_payload_spline_deg2
+#assert_std_axioms Hfhss.VectorSpline.vector_payload_spline_deg2
 
-/-- info: 'Hfhss.VectorSpline.vector_payload_spline_deg3' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.vector_payload_spline_deg3
+#assert_std_axioms Hfhss.VectorSpline.vector_payload_spline_deg3
 
-/-- info: 'Hfhss.VectorSpline.vector_payload_recombine_additive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.vector_payload_recombine_additive
+#assert_std_axioms Hfhss.VectorSpline.vector_payload_recombine_additive
 
-/-- info: 'Hfhss.VectorSpline.recombine_deg2_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.recombine_deg2_eq_spline
+#assert_std_axioms Hfhss.VectorSpline.recombine_deg2_eq_spline
 
-/-- info: 'Hfhss.VectorSpline.recombine_deg3_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.recombine_deg3_eq_spline
+#assert_std_axioms Hfhss.VectorSpline.recombine_deg3_eq_spline
 
-/-- info: 'Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot
+#assert_std_axioms Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot
 
-/-- info: 'Hfhss.FinFieldSpec.one_hot_sketch_complete' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.FinFieldSpec.one_hot_sketch_complete
+#assert_std_axioms Hfhss.FinFieldSpec.one_hot_sketch_complete
 
-/-- info: 'Hfhss.FinFieldSpec.one_hot_sketch_soundness' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.FinFieldSpec.one_hot_sketch_soundness
+#assert_std_axioms Hfhss.FinFieldSpec.one_hot_sketch_soundness
 
-/-- info: 'Hfhss.VectorSpline.one_hot_sketch_soundness_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VectorSpline.one_hot_sketch_soundness_fp61
+#assert_std_axioms Hfhss.VectorSpline.one_hot_sketch_soundness_fp61

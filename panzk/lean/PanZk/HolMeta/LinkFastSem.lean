@@ -1,5 +1,6 @@
 import PanZk.HolMeta.SemLink
 import PanZk.HolMeta.LinkFastBase
+import Dsig.Tactics.StdAxioms
 
 /-!
 Fast shared-store semantic link check covering both constant definitions (`cdef`)
@@ -2621,18 +2622,10 @@ theorem linkFastSem_residual_sound {arts : List (String × Report)}
 
 end PanZk.HolMeta
 
-/-- info: 'PanZk.HolMeta.linkFastSem_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linkFastSem_sound
+#assert_std_axioms PanZk.HolMeta.linkFastSem_sound
 
-/-- info: 'PanZk.HolMeta.linkFastSem_bool' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linkFastSem_bool
+#assert_std_axioms PanZk.HolMeta.linkFastSem_bool
 
-/-- info: 'PanZk.HolMeta.linkFastSem_residual_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linkFastSem_residual_sound
+#assert_std_axioms PanZk.HolMeta.linkFastSem_residual_sound
 
-/-- info: 'PanZk.HolMeta.linkFastSem_bool_consistent' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.linkFastSem_bool_consistent
+#assert_std_axioms PanZk.HolMeta.linkFastSem_bool_consistent

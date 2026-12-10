@@ -2,6 +2,7 @@ import PanZk.Zkvm.Events
 import PanZk.Zkvm.BinaryCompile
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Compile.TwistRam
+import Dsig.Tactics.StdAxioms
 
 /-! # General Lean-Emitted `ProgramBundle` & `WiringSpec` Soundness
 
@@ -1574,26 +1575,10 @@ theorem regionGatesBitFast_eq {a b : Nat} (r : Region a b) :
 
 end PanZk.Zkvm.ProgramBundle
 
-/--
-info: 'PanZk.Zkvm.ProgramBundle.regionGatesBitFast_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.ProgramBundle.regionGatesBitFast_eq
+#assert_std_axioms PanZk.Zkvm.ProgramBundle.regionGatesBitFast_eq
 
-/--
-info: 'PanZk.Zkvm.ProgramBundle.wiringSpec_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.ProgramBundle.wiringSpec_sound
+#assert_std_axioms PanZk.Zkvm.ProgramBundle.wiringSpec_sound
 
-/--
-info: 'PanZk.Zkvm.ProgramBundle.wiringSpec_xorand_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.ProgramBundle.wiringSpec_xorand_sound
+#assert_std_axioms PanZk.Zkvm.ProgramBundle.wiringSpec_xorand_sound
 
-/--
-info: 'PanZk.Zkvm.ProgramBundle.program_run_eq_runF' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.ProgramBundle.program_run_eq_runF
+#assert_std_axioms PanZk.Zkvm.ProgramBundle.program_run_eq_runF

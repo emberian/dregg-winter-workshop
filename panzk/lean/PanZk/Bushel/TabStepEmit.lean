@@ -1,4 +1,5 @@
 import PanZk.Bushel.CompiledExamples
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.TabStepEmit` — the whole tab escrow step, refusal reason included, as a circuit
 
@@ -306,9 +307,9 @@ theorem tab_step_circuit_refines (c : AuthCtx) (q : TabParams) (s : TabState) (w
   rw [hsome] at hrv hmem
   exact ⟨hrv, tabStepOut r, tabStepOut_length r, hmem, tab_step_decode c q (s, why) o r hr⟩
 
-#print axioms tabStepCert
-#print axioms tab_step_fits
-#print axioms tab_step_decode
-#print axioms tab_step_circuit_refines
+#assert_std_axioms tabStepCert
+#assert_std_axioms tab_step_fits
+#assert_std_axioms tab_step_decode
+#assert_std_axioms tab_step_circuit_refines
 
 end PanZk.Bushel.Examples

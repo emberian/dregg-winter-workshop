@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 /-!
 # `PanZk.Zkvm.StraightlineIvcReduction` — Straight-line RO-Log Knowledge Extraction for `FlatSpineStep` IVC
 
@@ -828,51 +829,17 @@ theorem collision_forges_unreachable_state :
 
 end Tooth
 
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.straightline_ivc_knowledge_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms straightline_ivc_knowledge_sound
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.straightline_ivc_knowledge_sound_cf' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms straightline_ivc_knowledge_sound_cf
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.extractIvcChain_cost_linear_in_H' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms extractIvcChain_cost_linear_in_H
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.birthday_collision_count' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms birthday_collision_count
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.straightline_ivc_error_bound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms straightline_ivc_error_bound
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.union_bound_heights' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms union_bound_heights
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.collision_forges_unreachable_state' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms collision_forges_unreachable_state
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.merkle_verifier_sound_of_injective' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms merkle_verifier_sound_of_injective
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.lookupRoot_unique' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms lookupRoot_unique
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.lookupRoot_collision' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms lookupRoot_collision
-/-- info: 'PanZk.Zkvm.StraightlineIvcReduction.extractIvcChain_unreachable_accept_bound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms extractIvcChain_unreachable_accept_bound
+#assert_std_axioms straightline_ivc_knowledge_sound
+#assert_std_axioms straightline_ivc_knowledge_sound_cf
+#assert_std_axioms extractIvcChain_cost_linear_in_H
+#assert_std_axioms birthday_collision_count
+#assert_std_axioms straightline_ivc_error_bound
+#assert_std_axioms union_bound_heights
+#assert_std_axioms collision_forges_unreachable_state
+#assert_std_axioms merkle_verifier_sound_of_injective
+#assert_std_axioms lookupRoot_unique
+#assert_std_axioms lookupRoot_collision
+#assert_std_axioms extractIvcChain_unreachable_accept_bound
 
 end PanZk.Zkvm.StraightlineIvcReduction
 

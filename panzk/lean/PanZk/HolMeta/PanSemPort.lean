@@ -2,6 +2,7 @@ import PanZk.HolMeta.LinkFastSem
 import PanZk.Pancake.Pan
 import PanZk.Tactics.PanStep
 import PanZk.Tactics.HolMetaTac
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Port Equation: HOL4 `panSem$evaluate` ↔ Lean `PanZk.Pancake.Pan.evaluate`
@@ -3357,22 +3358,12 @@ theorem pan_evaluate_port_oracle_noExtCall (M : Model) (R : PanSemRep M)
 
 end PanZk.HolMeta
 
-/-- info: 'PanZk.HolMeta.pan_evaluate_port' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.pan_evaluate_port
+#assert_std_axioms PanZk.HolMeta.pan_evaluate_port
 
-/-- info: 'PanZk.HolMeta.pan_evaluate_port_nonvacuous' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.pan_evaluate_port_nonvacuous
+#assert_std_axioms PanZk.HolMeta.pan_evaluate_port_nonvacuous
 
-/-- info: 'PanZk.HolMeta.checkPanSemEvaluateExport_clauses_hold' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.checkPanSemEvaluateExport_clauses_hold
+#assert_std_axioms PanZk.HolMeta.checkPanSemEvaluateExport_clauses_hold
 
-/-- info: 'PanZk.HolMeta.pan_evaluate_port_oracle_extCall' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.pan_evaluate_port_oracle_extCall
+#assert_std_axioms PanZk.HolMeta.pan_evaluate_port_oracle_extCall
 
-/-- info: 'PanZk.HolMeta.pan_evaluate_port_oracle_noExtCall' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.HolMeta.pan_evaluate_port_oracle_noExtCall
+#assert_std_axioms PanZk.HolMeta.pan_evaluate_port_oracle_noExtCall

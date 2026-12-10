@@ -1,4 +1,5 @@
 import PanZk.Zkvm.BinaryCompile
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.WordCompile` — direct 64-bit word constraint lowering & `WPRG` binary codec
 
@@ -2970,26 +2971,10 @@ theorem tooth_wprg_roundtrip_add :
 
 end PanZk.Zkvm.WordCompile
 
-/--
-info: 'PanZk.Zkvm.WordCompile.word_region_eval' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.WordCompile.word_region_eval
+#assert_std_axioms PanZk.Zkvm.WordCompile.word_region_eval
 
-/--
-info: 'PanZk.Zkvm.WordCompile.word_region_complete' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.WordCompile.word_region_complete
+#assert_std_axioms PanZk.Zkvm.WordCompile.word_region_complete
 
-/--
-info: 'PanZk.Zkvm.WordCompile.word_compile_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.WordCompile.word_compile_sound
+#assert_std_axioms PanZk.Zkvm.WordCompile.word_compile_sound
 
-/--
-info: 'PanZk.Zkvm.WordCompile.decodeWordCircuitWprg_encode' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Zkvm.WordCompile.decodeWordCircuitWprg_encode
+#assert_std_axioms PanZk.Zkvm.WordCompile.decodeWordCircuitWprg_encode

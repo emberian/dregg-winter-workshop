@@ -2,6 +2,7 @@ import Hfhss.Tactics
 import Hfhss.Riesel61
 import Hfhss.AuthenticatedShares
 import Hfhss.ErasureHonestModel
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Verifiable 3-Custodian `DPF`/`DCF` Splines & `B61Ext5` SPDZ MAC Soundness
@@ -347,37 +348,19 @@ theorem b61Ext5_spdz_mac_only_error_rejected (K macErr D : Fp61Ext5)
 
 end Ext5Mac
 
-/-- info: 'Hfhss.VerifiableDcfSpline.mask_bijection_unique' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms mask_bijection_unique
+#assert_std_axioms mask_bijection_unique
 
-/-- info: 'Hfhss.VerifiableDcfSpline.rejects_dealer_seeing_hatx_leaks_x' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms rejects_dealer_seeing_hatx_leaks_x
+#assert_std_axioms rejects_dealer_seeing_hatx_leaks_x
 
-/-- info: 'Hfhss.VerifiableDcfSpline.rejects_colluding_evaluators_unmask' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms rejects_colluding_evaluators_unmask
+#assert_std_axioms rejects_colluding_evaluators_unmask
 
-/-- info: 'Hfhss.VerifiableDcfSpline.cyclic_dpf_shifted_lut_identity' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms cyclic_dpf_shifted_lut_identity
+#assert_std_axioms cyclic_dpf_shifted_lut_identity
 
-/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms b61Ext5_spdz_mac_forgery_bound
+#assert_std_axioms b61Ext5_spdz_mac_forgery_bound
 
-/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_attained' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms b61Ext5_spdz_mac_forgery_attained
+#assert_std_axioms b61Ext5_spdz_mac_forgery_attained
 
-/--
-info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_only_error_rejected' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms b61Ext5_spdz_mac_only_error_rejected
+#assert_std_axioms b61Ext5_spdz_mac_only_error_rejected
 
 #audit_hfhss_theorem b61Ext5_spdz_mac_forgery_bound
 #audit_hfhss_theorem b61Ext5_spdz_mac_forgery_attained

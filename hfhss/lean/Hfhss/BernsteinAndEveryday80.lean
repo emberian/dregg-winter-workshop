@@ -4,6 +4,7 @@ import Hfhss.Tactics
 import Hfhss.ThreeCustodianNoise
 import Hfhss.SettlementSoundness
 import Hfhss.TracedMatrixHss
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Bernstein Sub-Gaussian Enclosures, `Standard128` vs. `Everyday80` Reductions, & Compact Mod-`Q` Hints
@@ -808,30 +809,16 @@ theorem pack_i16_dot_lossless (a u : Nat → Int) :
       omega
 
 #audit_hfhss_theorem ProbeField.mask_width
-/-- info: 'Hfhss.BernsteinAndEveryday80.ProbeField.mask_width' does not depend on any axioms -/
-#guard_msgs in
-#print axioms ProbeField.mask_width
+#assert_std_axioms ProbeField.mask_width
 #audit_hfhss_theorem probe_draw_uniform_fibers
-/-- info: 'Hfhss.BernsteinAndEveryday80.probe_draw_uniform_fibers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms probe_draw_uniform_fibers
+#assert_std_axioms probe_draw_uniform_fibers
 
 #audit_hfhss_theorem dense_chooser_windows_and_probes
-/-- info: 'Hfhss.BernsteinAndEveryday80.dense_chooser_windows_and_probes' does not depend on any axioms -/
-#guard_msgs in
-#print axioms dense_chooser_windows_and_probes
+#assert_std_axioms dense_chooser_windows_and_probes
 #audit_hfhss_theorem joint_round_exact_of_squared_norm_guard
 #audit_hfhss_theorem dual_prime_probe_settlement_sound
 #audit_hfhss_theorem standard128_row_settlement_sound
-/-- info: 'Hfhss.BernsteinAndEveryday80.joint_round_exact_of_squared_norm_guard' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms joint_round_exact_of_squared_norm_guard
-/-- info: 'Hfhss.BernsteinAndEveryday80.dual_prime_probe_settlement_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms dual_prime_probe_settlement_sound
+#assert_std_axioms joint_round_exact_of_squared_norm_guard
+#assert_std_axioms dual_prime_probe_settlement_sound
 
 end Hfhss.BernsteinAndEveryday80

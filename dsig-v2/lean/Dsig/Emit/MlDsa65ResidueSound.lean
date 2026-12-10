@@ -343,17 +343,17 @@ theorem mlDsa65Residue_out_of_norm_z_rejected {pub wit : TableAssignment}
   have hb := (zRes_bounds hsat.1 0 0 (by decide) (by decide)).2.1
   omega
 
-/-- info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.sharedPart_sub_residue | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.keccakPart_sub_residue | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.zRes_bounds | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.zNormOk_of_sat | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.kRow_bounds | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.wRow_bounds | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.cRes_spec | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.wRow_eq_wApprox_of_satEval | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_sound_witness | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
-[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_out_of_norm_z_rejected | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Emit.MlDsa.zResOf] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Emit.MlDsa.sharedPart_sub_residue | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.keccakPart_sub_residue | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.zRes_bounds | axioms: std | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.zNormOk_of_sat | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.kRow_bounds | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.wRow_bounds | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.cRes_spec | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.wRow_eq_wApprox_of_satEval | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_sound_witness | axioms: std | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_sound | axioms: std | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Emit.MlDsa.PublicAResidue, Dsig.Emit.MlDsa.PublicMu, Dsig.Emit.MlDsa.PublicT1Residue, Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65Residue_out_of_norm_z_rejected | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Emit.MlDsa.zResOf] -/
 #guard_msgs in
 #audit_iacr_theorems [
   sharedPart_sub_residue,

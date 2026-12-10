@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 /-! # `PanZk.ZkTls.ChaChaPolyEmit` — Single-Source Lean 4 `ChaCha20-Poly1305` Word-Spine Emitter & Soundness Proofs
 
 Authors and machine-checks the five data-independent 64-bit word sub-circuits used by `panzk-zktls`'s
@@ -3177,32 +3178,12 @@ def writeChaChaPolyArtifacts (outDir : System.FilePath) : IO Unit := do
 
 end PanZk.ZkTls.ChaChaPolyEmit
 
-/--
-info: 'PanZk.ZkTls.ChaChaPolyEmit.add32_entry_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.ChaChaPolyEmit.add32_entry_sound
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.add32_entry_sound
 
-/--
-info: 'PanZk.ZkTls.ChaChaPolyEmit.chacha20Otk_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20Otk_sound
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20Otk_sound
 
-/--
-info: 'PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlock_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlock_sound
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlock_sound
 
-/--
-info: 'PanZk.ZkTls.ChaChaPolyEmit.poly1305_mod1305_step_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.ChaChaPolyEmit.poly1305_mod1305_step_sound
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.poly1305_mod1305_step_sound
 
-/--
-info: 'PanZk.ZkTls.ChaChaPolyEmit.poly1305Finalize_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.ChaChaPolyEmit.poly1305Finalize_sound
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.poly1305Finalize_sound

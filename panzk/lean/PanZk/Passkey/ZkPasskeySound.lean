@@ -4,6 +4,7 @@ import PanZk.Passkey.MacLink
 import PanZk.Passkey.JointWhirP256
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.VoleQsRbr
+import Dsig.Tactics.StdAxioms
 
 /-! # Composed soundness and HVZK of `ZkPasskeySystem`
 
@@ -970,38 +971,16 @@ theorem zk_passkey_ring71_tail_rbr_sound
 
 /-! ## 9. Axiom Verification Pins -/
 
-/-- info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms zk_passkey_sound
+#assert_std_axioms zk_passkey_sound
 
-/-- info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_rbr_sound_qromS' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms zk_passkey_rbr_sound_qromS
+#assert_std_axioms zk_passkey_rbr_sound_qromS
 
-/--
-info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_joint_staggered_rbr_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms zk_passkey_joint_staggered_rbr_sound
+#assert_std_axioms zk_passkey_joint_staggered_rbr_sound
 
-/--
-info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_joint_3752663_rbr_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms zk_passkey_joint_3752663_rbr_sound
+#assert_std_axioms zk_passkey_joint_3752663_rbr_sound
 
-/--
-info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_compressed_staggered_rbr_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms zk_passkey_compressed_staggered_rbr_sound
+#assert_std_axioms zk_passkey_compressed_staggered_rbr_sound
 
-/--
-info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_ring71_tail_rbr_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms zk_passkey_ring71_tail_rbr_sound
+#assert_std_axioms zk_passkey_ring71_tail_rbr_sound
 
 end PanZk.Passkey.ZkPasskeySound

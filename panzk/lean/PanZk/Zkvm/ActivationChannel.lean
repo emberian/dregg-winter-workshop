@@ -1,6 +1,7 @@
 import Dsig.Piop.Core
 import Dsig.BinField.BinExt
 import PanZk.Zkvm.BinExtVole
+import Dsig.Tactics.StdAxioms
 
 /-! # Characteristic-2 UFD Multiplicative Channel & Dynamic Procedure Activation Soundness
 
@@ -694,28 +695,14 @@ theorem tooth_duplicate_callId_forges_return :
 
 /-! ## 6. Axiom Hygiene Verification -/
 
-/-- info: 'PanZk.Zkvm.ActivationChannel.char2_logup_unsound_duplication' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms char2_logup_unsound_duplication
+#assert_std_axioms char2_logup_unsound_duplication
 
-/-- info: 'PanZk.Zkvm.ActivationChannel.channel_poly_eq_iff_multiset_eq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms channel_poly_eq_iff_multiset_eq
+#assert_std_axioms channel_poly_eq_iff_multiset_eq
 
-/-- info: 'PanZk.Zkvm.ActivationChannel.channel_eval_sound_bound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms channel_eval_sound_bound
+#assert_std_axioms channel_eval_sound_bound
 
-/-- info: 'PanZk.Zkvm.ActivationChannel.proc_activation_trace_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms proc_activation_trace_sound
+#assert_std_axioms proc_activation_trace_sound
 
-/--
-info: 'PanZk.Zkvm.ActivationChannel.proc_activation_channel_poly_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms proc_activation_channel_poly_sound
+#assert_std_axioms proc_activation_channel_poly_sound
 
 end PanZk.Zkvm.ActivationChannel

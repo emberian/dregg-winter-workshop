@@ -1,4 +1,5 @@
 import Hfhss.VerifiedGates
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Bit-dealt truncation of the 3-custodian Bonsai path (`BitTruncation.lean`)
@@ -352,22 +353,12 @@ theorem spline_point_check_falsifier : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 
 end BitTruncation
 end Hfhss
 
-/-- info: 'Hfhss.BitTruncation.bit_trunc_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.BitTruncation.bit_trunc_exact
+#assert_std_axioms Hfhss.BitTruncation.bit_trunc_exact
 
-/-- info: 'Hfhss.BitTruncation.bit_range_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.BitTruncation.bit_range_sound
+#assert_std_axioms Hfhss.BitTruncation.bit_range_sound
 
-/-- info: 'Hfhss.BitTruncation.bit_range_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.BitTruncation.bit_range_complete
+#assert_std_axioms Hfhss.BitTruncation.bit_range_complete
 
-/-- info: 'Hfhss.BitTruncation.bit_check_residual' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.BitTruncation.bit_check_residual
+#assert_std_axioms Hfhss.BitTruncation.bit_check_residual
 
-/-- info: 'Hfhss.BitTruncation.carry_classes_bits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.BitTruncation.carry_classes_bits
+#assert_std_axioms Hfhss.BitTruncation.carry_classes_bits

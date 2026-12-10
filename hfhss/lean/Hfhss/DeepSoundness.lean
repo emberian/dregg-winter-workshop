@@ -1,6 +1,7 @@
 import Hfhss.Tactics
 import Hfhss.Riesel61
 import Hfhss.TracedMatrixHss
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Deep Algebraic, Cryptanalytic & Hardware Soundness (`DeepSoundness.lean`)
@@ -4814,26 +4815,14 @@ theorem epoch_replay_binds_claim :
 #audit_hfhss_theorem sumcheck_complete
 #audit_hfhss_theorem sumcheck_quadratic_sound
 #audit_hfhss_theorem fp61Sq_sumcheck_sound
-/-- info: 'Hfhss.epoch_replay_binds_claim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms epoch_replay_binds_claim
-/-- info: 'Hfhss.sumcheck_complete' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms sumcheck_complete
-/-- info: 'Hfhss.sumcheck_quadratic_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms sumcheck_quadratic_sound
-/-- info: 'Hfhss.fp61Sq_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms fp61Sq_sumcheck_sound
+#assert_std_axioms epoch_replay_binds_claim
+#assert_std_axioms sumcheck_complete
+#assert_std_axioms sumcheck_quadratic_sound
+#assert_std_axioms fp61Sq_sumcheck_sound
 #audit_hfhss_theorem epoch_diagonal_reduce_exact
 #audit_hfhss_theorem epoch_product_agrees
-/-- info: 'Hfhss.epoch_diagonal_reduce_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms epoch_diagonal_reduce_exact
-/-- info: 'Hfhss.epoch_product_agrees' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms epoch_product_agrees
+#assert_std_axioms epoch_diagonal_reduce_exact
+#assert_std_axioms epoch_product_agrees
 
 /-- **Theorem 4c (`ovf127_prefold_sound_and_no_wrap`)**:
     Hardware Stage-3 `ovf == 127` pre-fold certificate for `rtl/p61_systolic_pe.v`:
