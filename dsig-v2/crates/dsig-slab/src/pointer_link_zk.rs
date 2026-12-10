@@ -32,7 +32,8 @@
 //!
 //! **Blinding.** At `b = 1` the weight `(1 + b)` is zero, so the half adds nothing to the sum, and
 //! there every committed factor holds a blinding value `B` at `u = 0` (or `j = 0` for the target's
-//! columns). The sum-check ends at `(r, rho, rho_b)` and reveals, per target column and per port
+//! columns). The sum-check ends at `(r, rho, rho_b)` and reveals, per target part and column
+//! (`T_kc~(r_<w_k)`, which enter `M~(r)` weighted by the part selectors), and per port
 //! (`en`, its coordinates, its chunks at `r`, `s` and `1 + s`), the value
 //! `(1 + rho_b) data~ + rho_b c B`, with `c = eq(rho, 0)` (`eq(r, 0)` for a target column). Each
 //! `B` is the extension at `sigma` (9 variables) of its own 512-bit chunk of the uniformly random
@@ -74,7 +75,7 @@
 //! in the proof. The prover's running time is not: building `access` skips disabled ports (unlike
 //! [`crate::channel::ChannelZkCo`]'s constant-time oblivious mode).
 
-use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
@@ -84,11 +85,12 @@ use dsig_field::{Field, par};
 use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{
-    BIT_VARS, LinkHost, LinkTarget, PointerLinkCo, bits_point, chunk_mask, compress, fill_link_pointers, mirror_pi,
+    BIT_VARS, LinkHost, LinkTarget, PointerLinkCo, bits_point, chunk_mask, compress, entry_table, fill_link_pointers,
+    mirror_pi, part_columns,
 };
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
-const LABEL: &[u8] = b"dsig-spine/pointer-link-zk/v1";
+const LABEL: &[u8] = b"dsig-spine/pointer-link-zk/v2";
 const LABEL_LINK: &[u8] = b"dsig-spine/pointer-link-zk/link";
 const LABEL_FINALS: &[u8] = b"dsig-spine/pointer-link-zk/finals";
 const LABEL_LINEAR: &[u8] = b"dsig-spine/pointer-link-zk/linear";
@@ -117,7 +119,7 @@ pub enum PointerLinkZkError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PointerLinkZkProof {
     pub link: ZkSumcheckProof,
-    /// Blinded finals: per target column, then per host and port `en`, the coordinates (columns,
+    /// Blinded finals: per target part and column, then per host and port `en`, the coordinates (columns,
     /// then address), and the chunks at `r`, at `s` and at `1 + s`.
     pub finals: Vec<BinExt>,
     pub linear: ZkSumcheckProof,
@@ -171,18 +173,18 @@ struct Form {
 impl PointerLinkZkCo {
     /// Finals revealed by a link of `target` and `hosts` with `d` chunks.
     fn count_finals(target: &LinkTarget, hosts: &[LinkHost], d: usize) -> usize {
-        target.columns.len() + hosts.iter().map(|h| h.ports.len() * (1 + target.coords() + 3 * d)).sum::<usize>()
+        target.parts.len() * target.columns() + hosts.iter().map(|h| h.ports.len() * (1 + target.coords() + 3 * d)).sum::<usize>()
     }
 
     /// Variables of the blinding segment of a link of `target` and `hosts`: 512 bits per final.
     pub fn blind_seg_vars(target: &LinkTarget, hosts: &[LinkHost]) -> Option<usize> {
-        let d = PointerLinkCo::chunk_widths(target.entry_vars)?.len();
+        let d = PointerLinkCo::chunk_widths(target.entry_vars())?.len();
         let n = Self::count_finals(target, hosts, d).max(1);
         Some(BLIND_CHUNK_VARS + n.next_power_of_two().trailing_zeros() as usize)
     }
 
     pub fn new(layout: &Layout, target: LinkTarget, hosts: Vec<LinkHost>, blind_seg: SegId) -> Result<Self, PointerLinkZkError> {
-        let widths = PointerLinkCo::chunk_widths(target.entry_vars).ok_or(PointerLinkZkError::Segment)?;
+        let widths = PointerLinkCo::chunk_widths(target.entry_vars()).ok_or(PointerLinkZkError::Segment)?;
         let co = Self { target, hosts, blind_seg, widths };
         co.check(layout)?;
         Ok(co)
@@ -210,7 +212,7 @@ impl PointerLinkZkCo {
     }
 
     fn link_degrees(&self) -> Vec<usize> {
-        let mut v = vec![2; self.target.entry_vars];
+        let mut v = vec![2; self.target.entry_vars()];
         v.extend(std::iter::repeat_n(self.lane_degree(), self.lane_vars()));
         v.push(self.d() + 3);
         v
@@ -227,21 +229,10 @@ impl PointerLinkZkCo {
     fn check(&self, layout: &Layout) -> Result<(), PointerLinkZkError> {
         let segs = layout.segments();
         let t = &self.target;
-        let (s, w) = (t.slot_vars, t.entry_vars);
-        let target_ok = t.slot_vars >= BIT_VARS
-            && !t.columns.is_empty()
-            && segs.get(t.seg.0).is_some_and(|seg| {
-                seg.vars >= s + w
-                    && t.columns.iter().all(|&base| {
-                        base.is_multiple_of(64)
-                            && base < 1 << seg.vars
-                            && (base & ((1 << s) - 1)) + 64 <= 1 << s
-                            && (base >> s) & ((1 << w) - 1) == 0
-                    })
-            });
+        let target_ok = t.fits(layout);
         let blind_ok = Self::blind_seg_vars(t, &self.hosts)
             .is_some_and(|v| segs.get(self.blind_seg.0).is_some_and(|seg| seg.vars == v))
-            && self.blind_seg != t.seg;
+            && !t.has_seg(self.blind_seg);
         let ok = target_ok
             && blind_ok
             && !self.hosts.is_empty()
@@ -250,7 +241,7 @@ impl PointerLinkZkCo {
                 h.stride_vars >= BIT_VARS
                     && !h.ports.is_empty()
                     && h.ports.iter().all(|p| {
-                        p.val_words.len() == t.columns.len()
+                        p.val_words.len() == t.columns()
                             && p.addr_word.is_some() == t.indexed
                             && p.en_word < words
                             && p.coord_words().all(|x| x < words)
@@ -258,7 +249,7 @@ impl PointerLinkZkCo {
                     && segs.get(h.seg.0).is_some_and(|seg| seg.vars >= h.lane_vars + h.stride_vars)
                     && segs.get(h.ptr_seg.0).is_some_and(|seg| seg.vars == h.ptr_seg_vars())
                     && h.ptr_seg != h.seg
-                    && h.ptr_seg != t.seg
+                    && !t.has_seg(h.ptr_seg)
                     && self.blind_seg != h.seg
                     && self.blind_seg != h.ptr_seg
             });
@@ -280,8 +271,8 @@ impl PointerLinkZkCo {
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Coins, PointerLinkZkError> {
         self.check(layout)?;
         let tg = &self.target;
-        let mut desc = vec![tg.seg.0 as u64, tg.entry_vars as u64, tg.slot_vars as u64, u64::from(tg.indexed), tg.columns.len() as u64];
-        desc.extend(tg.columns.iter().map(|&c| c as u64));
+        let mut desc = Vec::new();
+        tg.describe(&mut desc);
         desc.push(self.blind_seg.0 as u64);
         desc.push(self.hosts.len() as u64);
         for h in &self.hosts {
@@ -302,7 +293,7 @@ impl PointerLinkZkCo {
             mu.push(t.challenge_exts(h.ports.len()));
             alpha.push(t.challenge_exts(h.ports.len() * d));
         }
-        let s = t.challenge_exts(tg.entry_vars);
+        let s = t.challenge_exts(tg.entry_vars());
         let lambda = t.challenge_ext();
         let sigma = t.challenge_exts(BLIND_CHUNK_VARS);
         Ok(Coins { tau_b, gamma, tau, mu, alpha, s, lambda, sigma })
@@ -354,7 +345,7 @@ impl PointerLinkZkCo {
             return BinExt::ZERO;
         }
         let idx = r.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &x)| acc ^ (eq_b[b] * x));
-        coins.gamma[self.target.columns.len()] * idx
+        coins.gamma[self.target.columns()] * idx
     }
 
     /// The linear forms of the finals (data parts at the link's point, then the blinding chunks),
@@ -369,7 +360,7 @@ impl PointerLinkZkCo {
         beta: BinExt,
     ) -> (Vec<Form>, BinExt) {
         let tg = &self.target;
-        let (w, s_vars, d, nc, lv) = (tg.entry_vars, tg.slot_vars, self.d(), tg.coords(), self.lane_vars());
+        let (w, d, nc, lv) = (tg.entry_vars(), self.d(), tg.coords(), self.lane_vars());
         let r = &point[..w];
         let rho = &point[w..w + lv];
         let rho_b = point[w + lv];
@@ -390,17 +381,12 @@ impl PointerLinkZkCo {
             *g *= beta;
             *idx += 1;
         };
-        let tvars = layout.segment(tg.seg).vars;
-        for &base in &tg.columns {
-            let local: Vec<BinExt> = coins
-                .tau_b
-                .iter()
-                .copied()
-                .chain(bits_point((base & ((1 << s_vars) - 1)) >> BIT_VARS, s_vars - BIT_VARS))
-                .chain(r.iter().copied())
-                .chain(bits_point(base >> (s_vars + w), tvars - s_vars - w))
-                .collect();
-            push(&mut forms, tg.seg, local, c_t, &mut g, &mut idx);
+        for part in &tg.parts {
+            let tvars = layout.segment(part.seg).vars;
+            for c in 0..part.columns.len() {
+                let local = part.column_point(tvars, c, &coins.tau_b, &r[..part.entry_vars]);
+                push(&mut forms, part.seg, local, c_t, &mut g, &mut idx);
+            }
         }
         let zero_bits = vec![BinExt::ZERO; BIT_VARS];
         for h in &self.hosts {
@@ -443,7 +429,7 @@ impl PointerLinkZkCo {
 
     /// Reject a point whose blinding coefficients vanish or whose `eq(sigma, .)` does not span.
     fn check_blinding(&self, coins: &Coins, point: &[BinExt]) -> Result<(), PointerLinkZkError> {
-        let (w, lv) = (self.target.entry_vars, self.lane_vars());
+        let (w, lv) = (self.target.entry_vars(), self.lane_vars());
         let rho_b = point[w + lv];
         if rho_b == BinExt::ZERO
             || eq_at_index(&point[..w], 0) == BinExt::ZERO
@@ -466,10 +452,13 @@ struct LinkOracle<'a> {
     co: &'a PointerLinkZkCo,
     coins: &'a Coins,
     round: usize,
-    /// Entry phase: `access`, `M`, and each target column (for its final).
+    /// Entry phase: `access` and `M`; each part's columns (evaluated at `r_<w_k` for the finals).
     access: Vec<BinExt>,
     m: Vec<BinExt>,
-    cols: Vec<Vec<BinExt>>,
+    part_cols: Vec<Vec<Vec<BinExt>>>,
+    /// After the entry phase: `T_kc~(r_<w_k)` (part-major) and the part selectors at `r`.
+    t_r: Vec<BinExt>,
+    sel: Vec<BinExt>,
     /// `K`, the sum over lanes of the `eq(j, 0)` part, and `eq(r_<t, 0)`.
     k_const: BinExt,
     c0: BinExt,
@@ -550,15 +539,21 @@ impl LinkOracle<'_> {
         out
     }
 
+    /// Part `k` column `c`'s value at node `x` of the `b` round (`kc` part-major).
+    fn target_at(&self, kc: usize, x: BinExt) -> BinExt {
+        ((BinExt::ONE ^ x) * self.t_r[kc]) ^ (x * self.c0 * self.blind[kc])
+    }
+
     /// `M(X)` and host `k`'s table values at node `x` of the `b` round.
     fn b_values(&self, x: BinExt) -> (BinExt, Vec<Vec<BinExt>>) {
-        let ncol = self.co.target.columns.len();
+        let ncol = self.co.target.columns();
         let one_x = BinExt::ONE ^ x;
         let mut m = self.idx_r;
-        for c in 0..ncol {
-            m ^= self.coins.gamma[c] * ((one_x * self.cols[c][0]) ^ (x * self.c0 * self.blind[c]));
+        for (k, &sk) in self.sel.iter().enumerate() {
+            let part = (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ (self.coins.gamma[c] * self.target_at(k * ncol + c, x)));
+            m ^= sk * part;
         }
-        let mut idx = ncol;
+        let mut idx = self.t_r.len();
         let vals = self
             .hosts
             .iter()
@@ -601,14 +596,26 @@ impl LinkOracle<'_> {
             }
         }
         self.m_r = self.m[0];
-        let ncol = co.target.columns.len();
-        self.idx_r = (0..ncol).fold(self.m_r, |acc, c| acc ^ (self.coins.gamma[c] * self.cols[c][0]));
+        let ncol = co.target.columns();
+        self.sel = co.target.part_selectors(r);
+        self.t_r = co
+            .target
+            .parts
+            .iter()
+            .zip(&self.part_cols)
+            .flat_map(|(p, cols)| cols.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect::<Vec<_>>())
+            .collect();
+        let mut cols_r = BinExt::ZERO;
+        for (k, &sk) in self.sel.iter().enumerate() {
+            cols_r ^= sk * (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ (self.coins.gamma[c] * self.t_r[k * ncol + c]));
+        }
+        self.idx_r = self.m_r ^ cols_r;
     }
 }
 
 impl RoundOracle for LinkOracle<'_> {
     fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        let (w, lv) = (self.co.target.entry_vars, self.co.lane_vars());
+        let (w, lv) = (self.co.target.entry_vars(), self.co.lane_vars());
         if self.round < w {
             self.entry_round()
         } else if self.round < w + lv {
@@ -619,13 +626,10 @@ impl RoundOracle for LinkOracle<'_> {
     }
 
     fn bind(&mut self, x: BinExt) {
-        let (w, lv) = (self.co.target.entry_vars, self.co.lane_vars());
+        let (w, lv) = (self.co.target.entry_vars(), self.co.lane_vars());
         if self.round < w {
             self.access = fold(&self.access, x);
             self.m = fold(&self.m, x);
-            for c in &mut self.cols {
-                *c = fold(c, x);
-            }
             self.c0 *= BinExt::ONE ^ x;
             self.point_r.push(x);
             self.round += 1;
@@ -652,9 +656,8 @@ impl RoundOracle for LinkOracle<'_> {
             return;
         }
         let (_, vals) = self.b_values(x);
-        let ncol = self.co.target.columns.len();
-        self.finals = (0..ncol)
-            .map(|c| ((BinExt::ONE ^ x) * self.cols[c][0]) ^ (x * self.c0 * self.blind[c]))
+        self.finals = (0..self.t_r.len())
+            .map(|kc| self.target_at(kc, x))
             .chain(vals.into_iter().flat_map(|v| v.into_iter().skip(1)))
             .collect();
         self.round += 1;
@@ -725,15 +728,18 @@ fn weight_at(layout: &Layout, forms: &[Form], z: &[BinExt]) -> BinExt {
 impl PointerLinkZkCo {
     /// The expected final value of the link sum-check from the finals.
     fn link_final(&self, coins: &Coins, point: &[BinExt], finals: &[BinExt]) -> BinExt {
-        let (w, lv, pp) = (self.target.entry_vars, self.lane_vars(), self.per_port());
+        let (w, lv, pp) = (self.target.entry_vars(), self.lane_vars(), self.per_port());
         let r = &point[..w];
         let rho = &point[w..w + lv];
         let rho_b = point[w + lv];
-        let ncol = self.target.columns.len();
+        let ncol = self.target.columns();
         let c0 = eq_at_index(r, 0);
         let eq_b = eq_table(&coins.tau_b);
-        let m = (0..ncol).fold(self.idx_term(coins, &eq_b, r), |acc, c| acc ^ (coins.gamma[c] * finals[c]));
-        let mut off = ncol;
+        let mut m = self.idx_term(coins, &eq_b, r);
+        for (k, &sk) in self.target.part_selectors(r).iter().enumerate() {
+            m ^= sk * (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ (coins.gamma[c] * finals[k * ncol + c]));
+        }
+        let mut off = self.target.parts.len() * ncol;
         let mut acc = BinExt::ZERO;
         for (k, h) in self.hosts.iter().enumerate() {
             let len = h.ports.len() * pp;
@@ -764,7 +770,7 @@ impl ZkCoProver for PointerLinkZkCo {
         let layout = table.layout;
         let coins = self.bind(layout, t)?;
         let tg = &self.target;
-        let (w, d, nc, ncol, pp) = (tg.entry_vars, self.d(), tg.coords(), tg.columns.len(), self.per_port());
+        let ((w, first), d, nc, pp) = (tg.placement(), self.d(), tg.coords(), self.per_port());
         let words = table.data_words;
         let eq_b = eq_table(&coins.tau_b);
         let es: Vec<[Vec<BinExt>; 2]> = (0..d)
@@ -832,18 +838,8 @@ impl ZkCoProver for PointerLinkZkCo {
         }
 
         // Entry tables.
-        let target = &words[layout.word_range(tg.seg)];
-        let cols: Vec<Vec<BinExt>> =
-            (0..ncol).map(|c| (0..1usize << w).map(|j| compress(&eq_b, target[tg.word_of(c, j)])).collect()).collect();
-        let m: Vec<BinExt> = (0..1usize << w)
-            .map(|j| {
-                let mut v = (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ (coins.gamma[c] * cols[c][j]));
-                if tg.indexed {
-                    v ^= coins.gamma[ncol] * compress(&eq_b, j as u64);
-                }
-                v
-            })
-            .collect();
+        let part_cols = part_columns(tg, layout, words, &eq_b);
+        let m = entry_table(tg, &part_cols, &first, w, &coins.gamma, &eq_b);
 
         // Blinding values: chunk `i` of `blind_seg` at `sigma`.
         let n_finals = Self::count_finals(tg, &self.hosts, d);
@@ -862,7 +858,9 @@ impl ZkCoProver for PointerLinkZkCo {
             round: 0,
             access,
             m,
-            cols,
+            part_cols,
+            t_r: Vec::new(),
+            sel: Vec::new(),
             k_const,
             c0: BinExt::ONE,
             hosts,

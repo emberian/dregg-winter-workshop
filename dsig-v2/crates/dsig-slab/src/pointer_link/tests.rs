@@ -147,7 +147,7 @@ fn a_pointer_to_an_equal_value_at_another_address_is_rejected() {
     let addr = f.words[host_word(&f, h, lane, port.addr_word.unwrap())] as usize;
     let other = addr ^ 0x41;
     let mut words = f.words.clone();
-    let arena = f.layout.word_range(f.co.target.seg).start;
+    let arena = f.layout.word_range(f.co.target.parts[0].seg).start;
     words[arena + other] = words[host_word(&f, h, lane, port.val_words[0])];
     words[ptr_word(&f, h, lane, p)] = PointerLinkCo::encode_pointer(f.co.widths(), other);
     assert!(check(&f, words.clone()).is_err());
@@ -235,7 +235,7 @@ fn a_tampered_proof_is_rejected() {
 fn a_weight_three_pointer_that_passes_the_lookup_fails_the_mirror() {
     let f = fixture(6);
     let w0 = f.co.widths()[0];
-    let arena = f.layout.word_range(f.co.target.seg).start;
+    let arena = f.layout.word_range(f.co.target.parts[0].seg).start;
     let mut ports = vec![];
     for (h, host) in f.co.hosts.iter().enumerate() {
         for lane in 0..1usize << host.lane_vars {
@@ -286,7 +286,7 @@ mod records {
         let layout = Layout::new(&[("tbl", 7 + W + 1), ("h", 2 + 8), ("p", 2 + 6)]).unwrap();
         let id = |n: &str| layout.id(n).unwrap();
         let upper = 1usize << (7 + W);
-        let target = LinkTarget { seg: id("tbl"), entry_vars: W, slot_vars: 7, columns: vec![64, upper], indexed: false };
+        let target = LinkTarget::records(vec![TargetPart { seg: id("tbl"), entry_vars: W, slot_vars: 7, columns: vec![64, upper] }]);
         let hosts = vec![LinkHost {
             seg: id("h"),
             lane_vars: 2,
@@ -305,8 +305,8 @@ mod records {
         for lane in 0..4usize {
             let j = (7 * lane + 3) % (1 << W);
             words[h0 + 4 * lane] = u64::from(lane != 2);
-            words[h0 + 4 * lane + 1] = words[t0 + co.target.word_of(0, j)];
-            words[h0 + 4 * lane + 2] = words[t0 + co.target.word_of(1, j)];
+            words[h0 + 4 * lane + 1] = words[t0 + co.target.parts[0].word_of(0, j)];
+            words[h0 + 4 * lane + 2] = words[t0 + co.target.parts[0].word_of(1, j)];
         }
         co.fill_pointers(&layout, &mut words);
         Rec { layout, co, words }
@@ -334,9 +334,9 @@ mod records {
         bad[h0 + 4 + 2] ^= 1 << 9;
         assert!(check_rec(&r, bad).is_err());
         // Columns taken from two different records: no record holds the pair.
-        let t0 = r.layout.word_range(r.co.target.seg).start;
+        let t0 = r.layout.word_range(r.co.target.parts[0].seg).start;
         let mut mixed = r.words.clone();
-        mixed[h0 + 2] = r.words[t0 + r.co.target.word_of(1, 9)];
+        mixed[h0 + 2] = r.words[t0 + r.co.target.parts[0].word_of(1, 9)];
         assert!(check_rec(&r, mixed).is_err());
         // The disabled lane may hold anything.
         let mut free = r.words.clone();
@@ -395,9 +395,9 @@ mod coin_order {
         };
 
         let tg = &co.target;
-        let (w, d, nc) = (tg.entry_vars, co.widths.len(), tg.coords());
+        let (w, d, nc) = (tg.entry_vars(), co.widths.len(), tg.coords());
         let eq_b = eq_table(&coins.tau_b);
-        let target = table.segment(tg.seg);
+        let target = table.segment(tg.parts[0].seg);
         let h = &co.hosts[0];
         let (host, ptrs) = (table.segment(h.seg), table.segment(h.ptr_seg));
         let (lane_words, ptr_lane_words, lanes) = (1usize << (h.stride_vars - 6), 1usize << h.port_vars(), 1usize << h.lane_vars);
@@ -420,7 +420,7 @@ mod coin_order {
             }
             access[sigma] ^= wt;
         }
-        let col: Vec<BinExt> = (0..1usize << w).map(|j| compress(&eq_b, target[tg.word_of(0, j)])).collect();
+        let col: Vec<BinExt> = (0..1usize << w).map(|j| compress(&eq_b, target[tg.parts[0].word_of(0, j)])).collect();
         let m: Vec<BinExt> = (0..1usize << w).map(|j| (coins.gamma[0] * col[j]) ^ (coins.gamma[1] * compress(&eq_b, j as u64))).collect();
         let l = access.iter().zip(&m).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
         assert_eq!(m.iter().fold(BinExt::ZERO, |a, &x| a ^ x), BinExt::ZERO, "S = 0 on an all-zero arena");
@@ -440,7 +440,8 @@ mod coin_order {
         let (access_r, t_vals) = (fin[0], fin[2..].to_vec());
         t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
         t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
-        let (target_batch, _) = PointerLinkCo::prove_batch(table, &co.target_claims(layout, &coins, &r, &t_vals), t);
+        let target_batches: Vec<ClaimBatchProof> =
+            co.target_claims(layout, &coins, &r, &t_vals).iter().map(|g| PointerLinkCo::prove_batch(table, g, t).0).collect();
 
         // Honest row tables; the true `A = access~(r)` without the shift.
         let chunk_eqs: Vec<(Vec<BinExt>, Vec<BinExt>)> = (0..d)
@@ -496,6 +497,97 @@ mod coin_order {
         let [hg, pg] = co.row_claims(&coins, 0, &r, &rho, &hp);
         hp.host_batch = PointerLinkCo::prove_batch(table, &hg, t).0;
         hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, t).0;
-        PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batch, hosts: vec![hp] }
+        PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp] }
+    }
+}
+
+/// A target of two parts with different record sizes: `a` (8 records of 2 words) at entries
+/// `0..8`, `b` (2 records of 4 words, columns at words 1 and 2) at `8..10`, and the empty
+/// entries `10..16`, which read as zero records.
+mod parts {
+    use super::*;
+
+    struct Parts {
+        layout: Layout,
+        co: PointerLinkCo,
+        words: Vec<u64>,
+    }
+
+    fn fixture() -> Parts {
+        let layout = Layout::new(&[("a", 7 + 3), ("b", 8 + 1), ("h", 3 + 8), ("p", 3 + 6)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let target = LinkTarget::records(vec![
+            TargetPart { seg: id("a"), entry_vars: 3, slot_vars: 7, columns: vec![0, 64] },
+            TargetPart { seg: id("b"), entry_vars: 1, slot_vars: 8, columns: vec![64, 128] },
+        ]);
+        assert_eq!(target.placement(), (4, vec![0, 8]));
+        let hosts = vec![LinkHost {
+            seg: id("h"),
+            lane_vars: 3,
+            stride_vars: 8,
+            ptr_seg: id("p"),
+            ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![1, 2] }],
+        }];
+        let co = PointerLinkCo::new(&layout, target, hosts).unwrap();
+        let mut rng = XofRng::from_seed([7; 32]);
+        let mut words: Vec<u64> = vec![0; layout.words()];
+        for seg in ["a", "b"] {
+            for w in &mut words[layout.word_range(id(seg))] {
+                *w = rng.next_u64() | 1;
+            }
+        }
+        // Lanes 0..5 read `a` entries, lanes 5 and 6 read the two `b` entries, lane 7 is off.
+        let h0 = layout.word_range(id("h")).start;
+        for lane in 0..7usize {
+            let (part, j) = if lane < 5 { (0, (3 * lane + 1) % 8) } else { (1, lane - 5) };
+            let tp = &co.target.parts[part];
+            let t0 = layout.word_range(tp.seg).start;
+            words[h0 + 4 * lane] = 1;
+            words[h0 + 4 * lane + 1] = words[t0 + tp.word_of(0, j)];
+            words[h0 + 4 * lane + 2] = words[t0 + tp.word_of(1, j)];
+        }
+        co.fill_pointers(&layout, &mut words);
+        Parts { layout, co, words }
+    }
+
+    fn check(f: &Parts, words: Vec<u64>) -> Result<(), String> {
+        let mut t = BinTranscript::new(b"parts");
+        let mut p = SlabProver::commit(f.layout.clone(), words, TARGET, b"", &mut t).unwrap();
+        let proof = p.run(&f.co, &mut XofRng::from_seed([1; 32]), &mut t).map_err(|e| format!("{e:?}"))?;
+        let opening = p.open(&mut t).unwrap();
+        assert_eq!(proof.target_batches.len(), 2);
+        assert_eq!(PointerLinkProof::from_bytes(&proof.to_bytes()).unwrap(), proof);
+        let mut t = BinTranscript::new(b"parts");
+        let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
+        v.run(&f.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    fn ptr(f: &Parts, lane: usize) -> usize {
+        f.layout.word_range(f.layout.id("p").unwrap()).start + lane
+    }
+
+    #[test]
+    fn lookups_read_every_part_and_nothing_else() {
+        let f = fixture();
+        let h0 = f.layout.word_range(f.layout.id("h").unwrap()).start;
+        check(&f, f.words.clone()).unwrap();
+        // A wrong value in a lane that reads part `b`.
+        let mut bad = f.words.clone();
+        bad[h0 + 4 * 6 + 2] ^= 1 << 33;
+        assert!(check(&f, bad).is_err());
+        // Lane 5 reads `b` entry 0 (global 8); its pointer moved to `a` entry 0 (global 0), which
+        // holds other values.
+        let mut moved = f.words.clone();
+        moved[ptr(&f, 5)] = PointerLinkCo::encode_pointer(f.co.widths(), 0);
+        assert!(check(&f, moved).is_err());
+        // A pointer into the empty entries reads the zero record: it serves a port holding zeros
+        // and nothing else.
+        let mut gap = f.words.clone();
+        gap[ptr(&f, 2)] = PointerLinkCo::encode_pointer(f.co.widths(), 12);
+        assert!(check(&f, gap.clone()).is_err());
+        gap[h0 + 4 * 2 + 1] = 0;
+        gap[h0 + 4 * 2 + 2] = 0;
+        check(&f, gap).unwrap();
     }
 }

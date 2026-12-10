@@ -3,7 +3,7 @@ use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 
 use super::*;
-use crate::pointer_link::{LinkPort, PointerLinkCo};
+use crate::pointer_link::{LinkPort, PointerLinkCo, TargetPart};
 use crate::zk::{ZkOpening, ZkSlabProver, ZkSlabVerifier};
 
 const W: usize = 8;
@@ -150,7 +150,7 @@ fn a_pointer_to_an_equal_value_at_another_address_is_rejected() {
     let addr = f.words[host_word(&f, h, lane, port.addr_word.unwrap())] as usize;
     let other = addr ^ 0x41;
     let mut words = f.words.clone();
-    let arena = f.layout.word_range(f.co.target.seg).start;
+    let arena = f.layout.word_range(f.co.target.parts[0].seg).start;
     words[arena + other] = words[host_word(&f, h, lane, port.val_words[0])];
     words[ptr_word(&f, h, lane, p)] = PointerLinkCo::encode_pointer(f.co.widths(), other);
     assert!(check(&f, &words).unwrap_err().contains("LinkFinal"));
@@ -236,7 +236,7 @@ fn a_tampered_proof_is_rejected() {
 fn a_weight_three_pointer_that_passes_the_lookup_fails_the_mirror() {
     let f = fixture(6);
     let w0 = f.co.widths()[0];
-    let arena = f.layout.word_range(f.co.target.seg).start;
+    let arena = f.layout.word_range(f.co.target.parts[0].seg).start;
     let mut ports = vec![];
     for (h, host) in f.co.hosts.iter().enumerate() {
         for lane in 0..1usize << host.lane_vars {
@@ -277,7 +277,7 @@ fn a_weight_three_pointer_that_passes_the_lookup_fails_the_mirror() {
 fn records_are_looked_up_by_pointer_alone() {
     const RW: usize = 5;
     let upper = 1usize << (7 + RW);
-    let mk_target = |seg| LinkTarget { seg, entry_vars: RW, slot_vars: 7, columns: vec![64, upper], indexed: false };
+    let mk_target = |seg| LinkTarget::records(vec![TargetPart { seg, entry_vars: RW, slot_vars: 7, columns: vec![64, upper] }]);
     let mk_hosts = |h, p| {
         vec![LinkHost { seg: h, lane_vars: 2, stride_vars: 8, ptr_seg: p, ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![1, 2] }] }]
     };
@@ -295,8 +295,8 @@ fn records_are_looked_up_by_pointer_alone() {
     for lane in 0..4usize {
         let j = (7 * lane + 3) % (1 << RW);
         words[h0 + 4 * lane] = u64::from(lane != 2);
-        words[h0 + 4 * lane + 1] = words[t0 + co.target.word_of(0, j)];
-        words[h0 + 4 * lane + 2] = words[t0 + co.target.word_of(1, j)];
+        words[h0 + 4 * lane + 1] = words[t0 + co.target.parts[0].word_of(0, j)];
+        words[h0 + 4 * lane + 2] = words[t0 + co.target.parts[0].word_of(1, j)];
     }
     co.fill_pointers(&layout, &mut words);
     co.fill_blind(&layout, &mut words, &mut rng);
@@ -306,11 +306,65 @@ fn records_are_looked_up_by_pointer_alone() {
     bad[h0 + 4 + 2] ^= 1 << 9;
     assert!(check(&f, &bad).unwrap_err().contains("LinkFinal"));
     let mut mixed = f.words.clone();
-    mixed[h0 + 2] = f.words[t0 + f.co.target.word_of(1, 9)];
+    mixed[h0 + 2] = f.words[t0 + f.co.target.parts[0].word_of(1, 9)];
     assert!(check(&f, &mixed).is_err());
     let mut free = f.words.clone();
     free[h0 + 8 + 1] ^= u64::MAX;
     check(&f, &free).unwrap();
+}
+
+/// A target of two parts (the transparent `parts` fixture): lookups into both, a moved pointer,
+/// and the zero record of the empty entries, in hiding mode.
+#[test]
+fn lookups_read_every_part_and_nothing_else() {
+    let mk_target = |a, b| {
+        LinkTarget::records(vec![
+            TargetPart { seg: a, entry_vars: 3, slot_vars: 7, columns: vec![0, 64] },
+            TargetPart { seg: b, entry_vars: 1, slot_vars: 8, columns: vec![64, 128] },
+        ])
+    };
+    let mk_hosts = |h, p| {
+        vec![LinkHost { seg: h, lane_vars: 3, stride_vars: 8, ptr_seg: p, ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![1, 2] }] }]
+    };
+    let bv = PointerLinkZkCo::blind_seg_vars(&mk_target(SegId(0), SegId(0)), &mk_hosts(SegId(0), SegId(0))).unwrap();
+    let layout =
+        Layout::new(&[("a", 7 + 3), ("b", 8 + 1), ("h", 3 + 8), ("p", 3 + 6), ("blind", bv), ("pad", 14)]).unwrap();
+    let id = |n: &str| layout.id(n).unwrap();
+    let co = PointerLinkZkCo::new(&layout, mk_target(id("a"), id("b")), mk_hosts(id("h"), id("p")), id("blind")).unwrap();
+    let mut rng = XofRng::from_seed([9; 32]);
+    let mut words = vec![0u64; layout.words()];
+    for seg in ["a", "b"] {
+        for w in &mut words[layout.word_range(id(seg))] {
+            *w = rng.next_u64() | 1;
+        }
+    }
+    let h0 = layout.word_range(id("h")).start;
+    for lane in 0..7usize {
+        let (part, j) = if lane < 5 { (0, (3 * lane + 1) % 8) } else { (1, lane - 5) };
+        let tp = &co.target.parts[part];
+        let t0 = layout.word_range(tp.seg).start;
+        words[h0 + 4 * lane] = 1;
+        words[h0 + 4 * lane + 1] = words[t0 + tp.word_of(0, j)];
+        words[h0 + 4 * lane + 2] = words[t0 + tp.word_of(1, j)];
+    }
+    co.fill_pointers(&layout, &mut words);
+    co.fill_blind(&layout, &mut words, &mut rng);
+    let p0 = layout.word_range(id("p")).start;
+    let widths = co.widths().to_vec();
+    let f = Fixture { layout, co, words };
+    check(&f, &f.words).unwrap();
+    let mut bad = f.words.clone();
+    bad[h0 + 4 * 6 + 2] ^= 1 << 33;
+    assert!(check(&f, &bad).unwrap_err().contains("LinkFinal"));
+    let mut moved = f.words.clone();
+    moved[p0 + 5] = PointerLinkCo::encode_pointer(&widths, 0);
+    assert!(check(&f, &moved).unwrap_err().contains("LinkFinal"));
+    let mut gap = f.words.clone();
+    gap[p0 + 2] = PointerLinkCo::encode_pointer(&widths, 12);
+    assert!(check(&f, &gap).is_err());
+    gap[h0 + 4 * 2 + 1] = 0;
+    gap[h0 + 4 * 2 + 2] = 0;
+    check(&f, &gap).unwrap();
 }
 
 /// The link's sum-check point and finals' data forms of a proof, replayed from the transcript as

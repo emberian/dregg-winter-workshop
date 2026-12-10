@@ -76,7 +76,7 @@ pub use channel::{
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
 pub use layout::{Layout, LayoutError, SegId, Segment};
-pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof};
+pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
 pub use pointer_link_zk::{PointerLinkZkCo, PointerLinkZkError, PointerLinkZkProof};
 pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
 pub use shout::{ShoutCo, ShoutProof};

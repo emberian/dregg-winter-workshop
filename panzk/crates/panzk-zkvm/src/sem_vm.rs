@@ -15,10 +15,16 @@
 //!   rounds across heterogeneous region widths in `O(sum_k 2^{w_k})` work, zero padding to `2^W`),
 //!   followed by rank-1 collapsed inner sumchecks so the verifier checks each active static region
 //!   once in `O(|R_k| + log n_k)` independent of recursion depth or loop trip count.
-//! * **Call/return balance (`ChannelCo` / `ChannelZkCo`):** every region has fuel cost `cost >= 1`
-//!   and enforces `c_fuel_out <= c_fuel_in` on enabled child calls, giving a strict well-founded
-//!   descent on `fuel_in in N` across the char-2 UFD multiplicative multiset channel (preventing
-//!   cycles, return swaps, dropped calls, and phantom activations with zero Twist columns).
+//! * **Calls and returns (pointer link):** every call port (the entry's root call and each subcall
+//!   of each lane) reads, through a committed one-hot pointer, the 9-word record
+//!   `(en, region, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)` of the activation it
+//!   calls, in a target made of every active region's lanes (one part per region; dynamic dispatch
+//!   picks the part). Every region has fuel cost `cost >= 1` and enforces `c_fuel_out <= c_fuel_in`
+//!   on enabled child calls, a strict well-founded descent on `fuel_in`; with the lookups that
+//!   gives every enabled lane's and the entry's return as the big-step semantics', which is
+//!   `ActivationChannel.proc_activation_trace_sound` with one combined record in place of its
+//!   call/return balances and unique call ids (`dsig-v2/notes/pointer-link.md`, section 5).
+//!   Forged, swapped and dropped returns are rejected; a valid lane nobody calls is harmless.
 //! * **Write-once ADT arena:** immutable `(fst, snd)` cons cells and 256-bit hash records live in
 //!   one committed write-once arena segment (`birth_idx == addr`). Every arena port
 //!   `(en, addr, val)` of the entry and of each active region is a lookup through a committed
@@ -36,7 +42,7 @@
 //!   `settled_root = if outcome == Ok { post_root } else { pre_root }`.
 //! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SlabOpening`]), compressed
 //!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`WordAndZkCo` +
-//!   `ChannelZkCo` for calls + `PointerLinkZkCo` for arena and hash ports).
+//!   `PointerLinkZkCo` for calls, arena and hash ports).
 
 use std::sync::OnceLock;
 
@@ -45,12 +51,11 @@ use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaV
 use dsig_field::keccak::{RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
-use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof, ChannelZkCo, ChannelZkProof};
 use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
-use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof};
+use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::pointer_link_zk::{PointerLinkZkCo, PointerLinkZkProof};
 use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
 use dsig_slab::word_ops::{
@@ -64,15 +69,15 @@ use dsig_slab::{CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, Sl
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
 
-const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v3";
-const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v3";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v3";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v3";
+const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v4";
+const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v4";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v4";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v4";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
-pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM3";
+pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM4";
 /// Canonical magic for serialized compressed [`SemVmAkitaProof`].
-pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA3";
+pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA4";
 
 const AKITA_MIN_BIT_VARS: usize = 12;
 
@@ -846,9 +851,9 @@ impl EnvelopeBucket {
 ///
 /// Every static region `R_k` is fixed to `1 << region_lane_vars[k]` lanes regardless of whether
 /// `0`, `1`, or up to `1 << region_lane_vars[k]` activations occurred in the private trace.
-/// Untaken branch arms and unused loop iterations pad with `en = 0` (`pad_jit_inputs`), so
-/// [`ChannelZkCo::new_oblivious`] evaluates every disabled row to multiplicative factor `1` inside
-/// fixed-depth segments without revealing branch choices or loop trip counts.
+/// Untaken branch arms and unused loop iterations pad with `en = 0` (`pad_jit_inputs`): no call
+/// reads those lanes, and the pointer links' transcripts have a shape fixed by the envelope, so
+/// branch choices and loop trip counts are not revealed.
 ///
 /// Remaining fuel `fuel_out` is quantized to [`EnvelopeBucket::fuel_envelope`] (defaulting to the
 /// deterministic envelope ceiling `sum_k (1 << region_lane_vars[k]) * region[k].cost` when
@@ -2170,6 +2175,9 @@ impl SemVmProgram {
                 specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
             }
         }
+        for host in self.link_hosts(LinkKind::Exec, &entry, &shape.region_lane_vars, false) {
+            specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+        }
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), IntMulCo::segment_vars(IntMulMode::General { log_n: lm })));
         }
@@ -2182,7 +2190,8 @@ impl SemVmProgram {
 
     /// The hosts of a pointer link: the entry and every active region with ports of that kind.
     /// Arena ports are `(en, addr, val)`; hash ports `(en, in[0..8], out[0..4])`, which only regions
-    /// have. In the hiding mode (`zk`) a host is a [`WordAndZkCo`] segment: its data half holds the
+    /// have; call ports (the entry's root call and every subcall) read the 9-word activation record
+    /// of [`Self::exec_parts`] with `en` as its first value. In the hiding mode (`zk`) a host is a [`WordAndZkCo`] segment: its data half holds the
     /// lanes (`2^max(lv + wv, 6)` words, so a region may have zero-filled `en = 0` lanes past its
     /// `2^lv`) and its blinding half, which the link never reads, is the segment's top variable.
     fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<LinkHostSpec> {
@@ -2198,18 +2207,55 @@ impl SemVmProgram {
                 })
                 .collect()
         };
+        let call = |ports: &[SubcallPort]| -> Vec<LinkPort> {
+            ports
+                .iter()
+                .map(|c| LinkPort {
+                    en_word: c.en_word,
+                    addr_word: None,
+                    val_words: vec![
+                        c.en_word,
+                        c.callee_word,
+                        c.call_id_word,
+                        c.arg0_word,
+                        c.arg1_word,
+                        c.fuel_in_word,
+                        c.ret0_word,
+                        c.fuel_out_word,
+                        c.status_word,
+                    ],
+                })
+                .collect()
+        };
         let prefix = match kind {
             LinkKind::Arena => "p",
             LinkKind::Hash => "q",
+            LinkKind::Exec => "c",
+        };
+        let entry_ports = match kind {
+            LinkKind::Arena => arena(&entry.arena_reads),
+            LinkKind::Hash => Vec::new(),
+            // The root call: the entry's call tuple, read from the activation it starts.
+            LinkKind::Exec => call(&[SubcallPort {
+                en_word: entry.w_en,
+                callee_word: entry.w_region,
+                call_id_word: entry.w_call_id,
+                arg0_word: entry.w_arg0,
+                arg1_word: entry.w_arg1,
+                fuel_in_word: entry.w_fuel_in,
+                ret0_word: entry.w_ret0,
+                fuel_out_word: entry.w_fuel_out,
+                status_word: entry.w_status,
+            }]),
         };
         let mut hosts = Vec::new();
-        if kind == LinkKind::Arena && !entry.arena_reads.is_empty() {
+        if !entry_ports.is_empty() {
             hosts.push(LinkHostSpec {
                 seg: "entry".into(),
                 ptr_seg: format!("{prefix}_entry"),
                 lane_vars: 0,
                 stride_vars: if zk { 6 + entry.sys.word_vars() } else { WordAndCo::segment_vars(&entry.sys) },
-                ports: arena(&entry.arena_reads),
+                ports: entry_ports,
             });
         }
         for (k, (r, opt_lv)) in self.regions.iter().zip(region_lane_vars).enumerate() {
@@ -2217,6 +2263,7 @@ impl SemVmProgram {
             let ports = match kind {
                 LinkKind::Arena => arena(&r.arena_reads),
                 LinkKind::Hash => hash(&r.hash_ops),
+                LinkKind::Exec => call(&r.subcalls),
             };
             if !ports.is_empty() {
                 let wv = r.system.transparent_word_vars();
@@ -2230,6 +2277,36 @@ impl SemVmProgram {
             }
         }
         hosts
+    }
+
+    /// The exec link's target: one part per active region, whose records are its lanes
+    /// `(en, region_id, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)` as
+    /// `(segment, entry_vars, slot_vars, column bit offsets)`. A call port reads the activation it
+    /// calls through its pointer (see `notes/pointer-link.md`, section 5). In the hiding mode a part
+    /// has the host geometry of [`Self::link_hosts`] (zero-filled `en = 0` lanes past `2^lv`).
+    fn exec_parts(&self, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<(String, usize, usize, Vec<usize>)> {
+        self.regions
+            .iter()
+            .zip(region_lane_vars)
+            .enumerate()
+            .filter_map(|(k, (r, opt_lv))| {
+                let lv = (*opt_lv)?;
+                let wv = r.system.transparent_word_vars();
+                let lanes = if zk { (lv + wv).max(6) - wv } else { lv };
+                let words = [
+                    r.en_word,
+                    r.region_id_word,
+                    r.call_id_word,
+                    r.arg0_word,
+                    r.arg1_word,
+                    r.fuel_in_word,
+                    r.ret0_word,
+                    r.fuel_out_word,
+                    r.status_word,
+                ];
+                Some((format!("r{k}"), lanes, 6 + wv, words.iter().map(|&w| w << 6).collect()))
+            })
+            .collect()
     }
 
     /// The target and hosts of the lookups of one kind of port: arena ports into the `"arena"`
@@ -2262,8 +2339,14 @@ impl SemVmProgram {
                     let upper = 1usize << (slot_vars + lh);
                     (slot_vars, (0..8).map(|j| j << 6).chain((0..4).map(|j| upper + (j << 6))).collect())
                 };
-                LinkTarget { seg: id("keccak")?, entry_vars: lh, slot_vars, columns, indexed: false }
+                LinkTarget::records(vec![TargetPart { seg: id("keccak")?, entry_vars: lh, slot_vars, columns }])
             }
+            LinkKind::Exec => LinkTarget::records(
+                self.exec_parts(&shape.region_lane_vars, zk)
+                    .into_iter()
+                    .map(|(seg, entry_vars, slot_vars, columns)| Ok(TargetPart { seg: id(&seg)?, entry_vars, slot_vars, columns }))
+                    .collect::<Result<Vec<_>, SemVmError>>()?,
+            ),
         };
         let hosts = self
             .link_hosts(kind, entry, &shape.region_lane_vars, zk)
@@ -2285,6 +2368,16 @@ impl SemVmProgram {
     ) -> Result<Option<PointerLinkCo>, SemVmError> {
         let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, false)? else { return Ok(None) };
         PointerLinkCo::new(layout, target, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
+    }
+
+    /// The transparent call/return link. Every trace has one: the entry's root call is a port.
+    fn exec_link(&self, layout: &Layout, entry: &EntrySystem, shape: &SemTraceShape) -> Result<PointerLinkCo, SemVmError> {
+        self.build_link(LinkKind::Exec, layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
+    }
+
+    /// The hiding call/return link ([`Self::exec_link`]).
+    fn exec_zk_link(&self, layout: &Layout, entry: &EntrySystem, shape: &SemTraceShape) -> Result<PointerLinkZkCo, SemVmError> {
+        self.build_zk_link(LinkKind::Exec, layout, entry, shape)?.ok_or_else(|| SemVmError::Layout("no exec link".into()))
     }
 
     /// The hiding lookups of one kind of port ([`Self::link_parts`]), blinded by the
@@ -2312,12 +2405,18 @@ impl SemVmProgram {
             .iter()
             .map(|h| LinkHost { seg: SegId(0), lane_vars: h.lane_vars, stride_vars: h.stride_vars, ptr_seg: SegId(0), ports: h.ports.clone() })
             .collect();
-        // Only the target's entry count and coordinate count size the blinding segment.
+        // Only the target's entry counts and coordinate count size the blinding segment.
         let target = match (kind, shape.arena, shape.hash_log_instances) {
             (LinkKind::Arena, Some(a), _) => LinkTarget::words(SegId(0), a.log_k),
             (LinkKind::Hash, _, Some(lh)) => {
-                LinkTarget { seg: SegId(0), entry_vars: lh, slot_vars: 6, columns: vec![0; 12], indexed: false }
+                LinkTarget::records(vec![TargetPart { seg: SegId(0), entry_vars: lh, slot_vars: 6, columns: vec![0; 12] }])
             }
+            (LinkKind::Exec, _, _) => LinkTarget::records(
+                self.exec_parts(&shape.region_lane_vars, true)
+                    .into_iter()
+                    .map(|(_, entry_vars, slot_vars, columns)| TargetPart { seg: SegId(0), entry_vars, slot_vars, columns })
+                    .collect(),
+            ),
             _ => return Vec::new(),
         };
         let mut out: Vec<(String, usize)> = specs.iter().map(|h| (h.ptr_seg.clone(), h.ptr_seg_vars())).collect();
@@ -2375,102 +2474,13 @@ impl SemVmProgram {
             specs.extend(self.zk_link_specs(LinkKind::Hash, &entry, shape));
             kz
         });
+        specs.extend(self.zk_link_specs(LinkKind::Exec, &entry, shape));
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), IntMulMode::General { log_n: lm }.segment_vars()));
         }
         let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let layout = Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))?;
         Ok(ZkPlan { entry, tiled_regions, keccak_zk, layout })
-    }
-
-    /// The exec channel's `(emit, recv)` ports, shared by transparent [`ChannelCo`] and hiding
-    /// [`ChannelZkCo`]. Arena and hash ports are pointer links in every mode.
-    fn build_channel_ports(
-        &self,
-        layout: &Layout,
-        entry: &EntrySystem,
-        shape: &SemTraceShape,
-    ) -> Result<(Vec<ChannelPort>, Vec<ChannelPort>), SemVmError> {
-        let map_e = |e| SemVmError::Layout(format!("channel port: {e:?}"));
-        let entry_seg = layout.id("entry").ok_or_else(|| SemVmError::Layout("missing entry seg".into()))?;
-        let entry_wv = entry.sys.transparent_word_vars();
-
-        // EXEC_CHAN: 8-word tuple `(region_id, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)`.
-        let mut exec_emit = vec![ChannelPort::from_word_layout(
-            entry_seg,
-            1,
-            entry_wv,
-            entry.w_en,
-            0,
-            &[
-                entry.w_region,
-                entry.w_call_id,
-                entry.w_arg0,
-                entry.w_arg1,
-                entry.w_fuel_in,
-                entry.w_ret0,
-                entry.w_fuel_out,
-                entry.w_status,
-            ],
-        )
-        .map_err(map_e)?];
-        let mut exec_recv = Vec::new();
-
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            let Some(lv) = *opt_lv else { continue };
-            let region = &self.regions[k];
-            let seg = layout
-                .id(&format!("r{k}"))
-                .ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
-            let num_lanes = 1usize << lv;
-            let wv = region.system.transparent_word_vars();
-
-            exec_recv.push(
-                ChannelPort::from_word_layout(
-                    seg,
-                    num_lanes,
-                    wv,
-                    region.en_word,
-                    0,
-                    &[
-                        region.region_id_word,
-                        region.call_id_word,
-                        region.arg0_word,
-                        region.arg1_word,
-                        region.fuel_in_word,
-                        region.ret0_word,
-                        region.fuel_out_word,
-                        region.status_word,
-                    ],
-                )
-                .map_err(map_e)?,
-            );
-
-            for sc in &region.subcalls {
-                exec_emit.push(
-                    ChannelPort::from_word_layout(
-                        seg,
-                        num_lanes,
-                        wv,
-                        sc.en_word,
-                        0,
-                        &[
-                            sc.callee_word,
-                            sc.call_id_word,
-                            sc.arg0_word,
-                            sc.arg1_word,
-                            sc.fuel_in_word,
-                            sc.ret0_word,
-                            sc.fuel_out_word,
-                            sc.status_word,
-                        ],
-                    )
-                    .map_err(map_e)?,
-                );
-            }
-        }
-
-        Ok((exec_emit, exec_recv))
     }
 
     /// Build public statement pins and cross-segment bridge [`Wiring`] (plain/Akita mode).
@@ -2639,7 +2649,12 @@ impl SemVmProgram {
             }
         }
 
-        // 5. Optional `IntMulCo`.
+        // 5. The pointer of every call port (the entry and the regions are filled).
+        if let Some(link) = self.build_link(LinkKind::Exec, &layout, &entry, &shape)? {
+            link.fill_pointers(&layout, &mut words);
+        }
+
+        // 6. Optional `IntMulCo`.
         if let Some(lm) = shape.intmul_log_n {
             let mul_co = IntMulCo::new(&layout, "intmul", IntMulMode::General { log_n: lm })
                 .map_err(|e| SemVmError::Prove(format!("intmul: {e:?}")))?;
@@ -2687,12 +2702,11 @@ impl SemVmProgram {
             }
             None => None,
         };
-        let (ee, er) = self.build_channel_ports(layout, &entry, shape)?;
-        let exec_co = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
-        let exec_chan = sp.run_co("exec_chan", &exec_co, rng, t)?;
+        let exec_co = self.exec_link(layout, &entry, shape)?;
+        let exec_link = sp.run_co("exec_link", &exec_co, rng, t)?;
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
         let wiring = sp.run_co("wiring", &wiring_co, rng, t)?;
-        Ok(SemTransparentInner { entry: entry_proof, regions, arena_link, keccak, hash_link, intmul, exec_chan, wiring })
+        Ok(SemTransparentInner { entry: entry_proof, regions, arena_link, keccak, hash_link, intmul, exec_link, wiring })
     }
 
     /// Replay [`Self::prove_transparent`]: the same coprocessors, in the same order.
@@ -2711,8 +2725,7 @@ impl SemVmProgram {
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
-        let (ee, er) = self.build_channel_ports(layout, &entry, shape)?;
-        let exec_co = ChannelCo::new(ee, er).map_err(|e| SemVmError::Layout(format!("exec_chan: {e:?}")))?;
+        let exec_co = self.exec_link(layout, &entry, shape)?;
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
 
         let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
@@ -2744,7 +2757,7 @@ impl SemVmProgram {
                 .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
             sv.run_co("intmul", &mul_co, p, t)?;
         }
-        sv.run_co("exec_chan", &exec_co, &inner.exec_chan, t)?;
+        sv.run_co("exec_link", &exec_co, &inner.exec_link, t)?;
         sv.run_co("wiring", &wiring_co, &inner.wiring, t)
     }
 
@@ -2849,7 +2862,7 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `ChannelZkCo` + `PointerLinkZkCo`).
+    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `PointerLinkZkCo`).
     pub fn prove_zk(
         &self,
         exec: &SemExecution,
@@ -2862,8 +2875,8 @@ impl SemVmProgram {
 
     /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
     /// [`CondSClkEnvelope`]. All regions (including untaken `0`-activation branch arms) are padded
-    /// with `en = 0` lanes to `1 << envelope.region_lane_vars[k]` and balanced through
-    /// [`ChannelZkCo::new_oblivious`], and remaining fuel is quantized to the public
+    /// with `en = 0` lanes to `1 << envelope.region_lane_vars[k]` (the call link's target parts),
+    /// and remaining fuel is quantized to the public
     /// [`EnvelopeBucket::fuel_envelope`] (verified in ZK via `actual_fuel_spent <= fuel_envelope`),
     /// hiding branch decisions and loop trip counts from both proof silhouette and public statement.
     ///
@@ -2988,14 +3001,12 @@ impl SemVmProgram {
         //    segments.
         let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, &shape)?;
         let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, &shape)?;
-        for link in arena_link.iter().chain(&hash_link) {
+        let exec_link = self.exec_zk_link(layout, &plan.entry, &shape)?;
+        for link in arena_link.iter().chain(&hash_link).chain([&exec_link]) {
             link.fill_pointers(layout, &mut data_words);
             link.fill_blind(layout, &mut data_words, &mut rng);
         }
 
-        let (ee, er) = self.build_channel_ports(layout, &plan.entry, &shape)?;
-        let exec_chan = if oblivious { ChannelZkCo::new_oblivious(ee, er) } else { ChannelZkCo::new(ee, er) }
-            .map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
         let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
@@ -3009,8 +3020,7 @@ impl SemVmProgram {
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
         }
-        shapes.push(exec_chan.mask_degrees(layout));
-        for link in arena_link.iter().chain(&hash_link) {
+        for link in arena_link.iter().chain(&hash_link).chain([&exec_link]) {
             shapes.push(ZkCoProver::mask_degrees(link, layout));
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
@@ -3044,7 +3054,6 @@ impl SemVmProgram {
             .as_ref()
             .map(|mc| sp.run(mc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("intmul zk: {e:?}"))))
             .transpose()?;
-        let exec_chan_p = sp.run(&exec_chan, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_chan zk: {e:?}")))?;
         let arena_link_p = arena_link
             .as_ref()
             .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("arena_link zk: {e:?}"))))
@@ -3053,6 +3062,7 @@ impl SemVmProgram {
             .as_ref()
             .map(|c| sp.run(c, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("hash_link zk: {e:?}"))))
             .transpose()?;
+        let exec_link_p = sp.run(&exec_link, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_link zk: {e:?}")))?;
         let wiring_p = sp.run(&wz, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("wiring zk: {e:?}")))?;
         let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("zk open: {e:?}")))?;
 
@@ -3063,9 +3073,9 @@ impl SemVmProgram {
             regions: region_ps,
             keccak: keccak_p,
             intmul: intmul_p,
-            exec_chan: exec_chan_p,
             arena_link: arena_link_p,
             hash_link: hash_link_p,
+            exec_link: exec_link_p,
             wiring: wiring_p,
         })
     }
@@ -3150,9 +3160,7 @@ impl SemVmProgram {
 
         let arena_link = self.build_zk_link(LinkKind::Arena, layout, &plan.entry, shape)?;
         let hash_link = self.build_zk_link(LinkKind::Hash, layout, &plan.entry, shape)?;
-        let (ee, er) = self.build_channel_ports(layout, &plan.entry, shape)?;
-        let exec_chan = if oblivious { ChannelZkCo::new_oblivious(ee, er) } else { ChannelZkCo::new(ee, er) }
-            .map_err(|e| SemVmError::Layout(format!("exec_chan zk: {e:?}")))?;
+        let exec_link = self.exec_zk_link(layout, &plan.entry, shape)?;
         let wiring = self.build_zk_wiring(&plan, stmt, shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
@@ -3178,8 +3186,7 @@ impl SemVmProgram {
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
         }
-        shapes.push(exec_chan.mask_degrees(layout));
-        for link in arena_link.iter().chain(&hash_link) {
+        for link in arena_link.iter().chain(&hash_link).chain([&exec_link]) {
             shapes.push(ZkCoProver::mask_degrees(link, layout));
         }
         shapes.push(ZkCoProver::mask_degrees(&wz, layout));
@@ -3221,10 +3228,6 @@ impl SemVmProgram {
                 reason: format!("{e:?}"),
             })?;
         }
-        sv.run(&exec_chan, &proof.exec_chan, &mut t).map_err(|e| SemVmError::Rejected {
-            coprocessor: "exec_chan".into(),
-            reason: format!("{e:?}"),
-        })?;
         if let (Some(c), Some(p)) = (&arena_link, &proof.arena_link) {
             sv.run(c, p, &mut t).map_err(|e| SemVmError::Rejected {
                 coprocessor: "arena_link".into(),
@@ -3237,6 +3240,10 @@ impl SemVmProgram {
                 reason: format!("{e:?}"),
             })?;
         }
+        sv.run(&exec_link, &proof.exec_link, &mut t).map_err(|e| SemVmError::Rejected {
+            coprocessor: "exec_link".into(),
+            reason: format!("{e:?}"),
+        })?;
         sv.run(&wz, &proof.wiring, &mut t).map_err(|e| SemVmError::Rejected {
             coprocessor: "wiring".into(),
             reason: format!("{e:?}"),
@@ -3343,6 +3350,8 @@ pub struct SemPlainTable {
 enum LinkKind {
     Arena,
     Hash,
+    /// Calls and returns: every call port reads the activation it calls.
+    Exec,
 }
 
 impl LinkKind {
@@ -3351,6 +3360,7 @@ impl LinkKind {
         match self {
             Self::Arena => "arena_blind",
             Self::Hash => "hash_blind",
+            Self::Exec => "exec_blind",
         }
     }
 }
@@ -3454,7 +3464,7 @@ pub enum SemOpeningMode {
     BinPcs(BinTarget),
     /// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`).
     Akita,
-    /// Hiding zero-knowledge [`ZkSlabProver`] (`WordAndZkCo` + `ChannelZkCo` + `PointerLinkZkCo`).
+    /// Hiding zero-knowledge [`ZkSlabProver`] (`WordAndZkCo` + `PointerLinkZkCo`).
     Zk(BinZkProfile),
 }
 
@@ -3469,7 +3479,8 @@ pub struct SemTransparentInner {
     /// The sponge lookups of every hash port ([`PointerLinkCo`]).
     pub hash_link: Option<PointerLinkProof>,
     pub intmul: Option<IntMulProof>,
-    pub exec_chan: ChannelProof,
+    /// The call/return lookups of every call port ([`PointerLinkCo`]).
+    pub exec_link: PointerLinkProof,
     pub wiring: WiringProof,
 }
 
@@ -3522,7 +3533,7 @@ impl SemTransparentInner {
         write_opt_blob(out, self.keccak.as_ref().map(SpongeProof::to_bytes));
         write_opt_blob(out, self.hash_link.as_ref().map(PointerLinkProof::to_bytes));
         write_opt_blob(out, self.intmul.as_ref().map(IntMulProof::to_bytes));
-        write_blob(out, &self.exec_chan.to_bytes());
+        write_blob(out, &self.exec_link.to_bytes());
         write_blob(out, &self.wiring.to_bytes());
     }
 
@@ -3546,7 +3557,7 @@ impl SemTransparentInner {
         let intmul = decode_opt(mb, IntMulProof::from_bytes)?;
         let (ecb, rem) = read_blob(rest)?;
         rest = rem;
-        let exec_chan = ChannelProof::from_bytes(ecb)?;
+        let exec_link = PointerLinkProof::from_bytes(ecb)?;
         let (wb, rem) = read_blob(rest)?;
         let wiring = WiringProof::from_bytes(wb)?;
         Some((
@@ -3557,7 +3568,7 @@ impl SemTransparentInner {
                 keccak,
                 hash_link,
                 intmul,
-                exec_chan,
+                exec_link,
                 wiring,
             },
             rem,
@@ -3645,9 +3656,10 @@ pub struct SemVmZkProof {
     pub regions: Vec<WordAndZkProof>,
     pub keccak: Option<WordAndZkProof>,
     pub intmul: Option<IntMulZkProof>,
-    pub exec_chan: ChannelZkProof,
     pub arena_link: Option<PointerLinkZkProof>,
     pub hash_link: Option<PointerLinkZkProof>,
+    /// The call/return lookups of every call port ([`PointerLinkZkCo`]).
+    pub exec_link: PointerLinkZkProof,
     pub wiring: WiringZkProof,
 }
 
@@ -3658,9 +3670,9 @@ impl SemVmZkProof {
             + self.regions.iter().map(WordAndZkProof::byte_len).sum::<usize>()
             + self.keccak.as_ref().map_or(0, WordAndZkProof::byte_len)
             + self.intmul.as_ref().map_or(0, IntMulZkProof::byte_len)
-            + self.exec_chan.byte_len()
             + self.arena_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
             + self.hash_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
+            + self.exec_link.byte_len()
             + self.wiring.byte_len()
     }
 }
@@ -3714,6 +3726,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The call/return link against lies that keep every lane valid for its region: each lie is
+    /// made in the lanes' inputs, so assembling the table re-runs every lane through its region's
+    /// code and only the link can notice. A forged or swapped return, or a dropped activation, is
+    /// rejected, and so is a second caller naming an activation that holds another call; a phantom
+    /// activation (a valid lane no caller reads) is accepted (`notes/pointer-link.md`, section 5).
+    #[test]
+    fn exec_link_rejects_forged_swapped_dropped_and_claimed_calls() {
+        let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+        let alloc = |arena: &mut Vec<u64>, a: u64, b: u64| {
+            let p = (arena.len() / 2) as u64;
+            arena.extend([a, b]);
+            p
+        };
+        // A root node whose two children are one shared subtree.
+        let mut arena = Vec::new();
+        let leaf_a = alloc(&mut arena, 0, 7);
+        let leaf_b = alloc(&mut arena, 0, 9);
+        let inner = alloc(&mut arena, leaf_a, leaf_b);
+        let sub = alloc(&mut arena, 1, inner);
+        let pair = alloc(&mut arena, sub, sub);
+        let root = alloc(&mut arena, 1, pair);
+        let exec = prog.execute(0, root, 0, 1 << 20, [1, 2, 3, 4], arena).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+
+        let run = |e: &SemExecution| -> Result<(), String> {
+            let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
+            let proof = prog.prove_plain_table_binpcs(&e.statement, tbl, BinTarget::Classical128, [3; 32]).map_err(|x| format!("{x:?}"))?;
+            prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).map_err(|x| format!("{x:?}"))
+        };
+        // The exec link alone on the assembled table (the same table `run` proves).
+        let link_only = |e: &SemExecution| -> Result<(), String> {
+            let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
+            let entry = load_entry_system(prog.root_mode, false);
+            let co = prog.exec_link(&tbl.layout, &entry, &tbl.shape).map_err(|x| format!("{x:?}"))?;
+            let mut t = BinTranscript::new(b"exec-link-only");
+            let mut sp = dsig_slab::SlabProver::commit(tbl.layout.clone(), tbl.words, BinTarget::Classical128, b"", &mut t).unwrap();
+            let proof = sp.run(&co, &mut XofRng::from_seed([4; 32]), &mut t).unwrap();
+            let opening = sp.open(&mut t).unwrap();
+            let mut t = BinTranscript::new(b"exec-link-only");
+            let mut sv = dsig_slab::SlabVerifier::new(tbl.layout, &opening.commitment, BinTarget::Classical128, b"", &mut t).unwrap();
+            sv.run(&co, &proof, &mut t).map_err(|x| format!("{x:?}"))?;
+            sv.finish(&opening.pcs, &mut t).map_err(|x| format!("{x:?}"))
+        };
+        let rejected = |e: &SemExecution| {
+            assert!(run(e).is_err());
+            let err = link_only(e).unwrap_err();
+            assert!(err.contains("RowFinal") || err.contains("IndexFinal") || err.contains("Shares"), "{err}");
+        };
+        run(&exec).unwrap();
+        link_only(&exec).unwrap();
+
+        // Every enabled call port: (region, lane, subcall), from the honest table.
+        let tbl = prog.assemble_plain_table(&exec, false).unwrap();
+        let lane_words = |k: usize, lane: usize| -> &[u64] {
+            let wv = prog.regions[k].system.transparent_word_vars();
+            let start = tbl.layout.word_range(tbl.layout.id(&format!("r{k}")).unwrap()).start + (lane << wv);
+            &tbl.words[start..start + (1 << wv)]
+        };
+        let input_of = |k: usize, word: usize| prog.regions[k].jit_inputs.iter().position(|&w| w == word).expect("an oracle input");
+        let mut calls = Vec::new();
+        for (k, r) in prog.regions.iter().enumerate() {
+            for lane in 0..exec.activation_counts[k] {
+                for (c, sc) in r.subcalls.iter().enumerate() {
+                    if lane_words(k, lane)[sc.en_word] == 1 {
+                        calls.push((k, lane, c));
+                    }
+                }
+            }
+        }
+        assert!(!calls.is_empty());
+
+        // A forged return: the caller lane takes another `ret0` from its subcall.
+        let (k, lane, c) = calls[0];
+        let mut lie = exec.clone();
+        lie.region_lane_inputs[k][lane][input_of(k, prog.regions[k].subcalls[c].ret0_word)] ^= 1 << 5;
+        rejected(&lie);
+
+        // A swapped return: a lane with two enabled calls of different results exchanges them.
+        let (k, lane, c0, c1) = calls
+            .iter()
+            .find_map(|&(k, lane, c0)| {
+                calls.iter().find(|&&(k2, l2, c1)| {
+                    let r = &prog.regions[k];
+                    let w = lane_words(k, lane);
+                    k2 == k && l2 == lane && c1 > c0 && w[r.subcalls[c0].ret0_word] != w[r.subcalls[c1].ret0_word]
+                })
+                .map(|&(_, _, c1)| (k, lane, c0, c1))
+            })
+            .expect("a lane with two calls of different results");
+        // (Only the values: swapping `fuel_out` too would break the caller's own fuel rows.)
+        let mut lie = exec.clone();
+        let r = &prog.regions[k];
+        lie.region_lane_inputs[k][lane].swap(input_of(k, r.subcalls[c0].ret0_word), input_of(k, r.subcalls[c1].ret0_word));
+        rejected(&lie);
+
+        // A dropped activation: a called lane turned off (`en = 0`).
+        let (k, lane, c) = calls[0];
+        let callee = lane_words(k, lane)[prog.regions[k].subcalls[c].callee_word] as usize;
+        let call_id = lane_words(k, lane)[prog.regions[k].subcalls[c].call_id_word];
+        let callee_lane = (0..exec.activation_counts[callee])
+            .find(|&l| lane_words(callee, l)[prog.regions[callee].call_id_word] == call_id)
+            .unwrap();
+        let mut lie = exec.clone();
+        lie.region_lane_inputs[callee][callee_lane][0] = 0;
+        rejected(&lie);
+
+        // Two callers claiming one activation: a lane's second call names the first callee's
+        // `call_id`. Its record (its own arguments and fuel) is held by no lane, so it is rejected.
+        // Two ports with equal records may read one lane; that is the same call twice and the
+        // dsig-slab link tests cover it.
+        let (k, lane, c0, c1) = calls
+            .iter()
+            .find_map(|&(k, lane, c0)| {
+                calls
+                    .iter()
+                    .find(|&&(k2, l2, c1)| {
+                        let r = &prog.regions[k];
+                        let w = lane_words(k, lane);
+                        k2 == k && l2 == lane && c1 > c0 && w[r.subcalls[c0].callee_word] == w[r.subcalls[c1].callee_word]
+                    })
+                    .map(|&(_, _, c1)| (k, lane, c0, c1))
+            })
+            .expect("a lane with two calls into one region");
+        let mut twice = exec.clone();
+        let r = &prog.regions[k];
+        let id0 = lane_words(k, lane)[r.subcalls[c0].call_id_word];
+        twice.region_lane_inputs[k][lane][input_of(k, r.subcalls[c1].call_id_word)] = id0;
+        rejected(&twice);
+
+        // A phantom activation in a padding lane: an extra valid lane that no caller reads. Accepted.
+        let (pk, n) = exec
+            .activation_counts
+            .iter()
+            .enumerate()
+            .find(|&(_, &n)| n > 0 && !n.is_power_of_two())
+            .map(|(k, &n)| (k, n))
+            .expect("a region with a padding lane");
+        let mut phantom = exec.clone();
+        let mut extra = exec.region_lane_inputs[pk][n - 1].clone();
+        extra[input_of(pk, prog.regions[pk].call_id_word)] ^= 1 << 40;
+        phantom.region_lane_inputs[pk].push(extra);
+        run(&phantom).unwrap();
+        link_only(&phantom).unwrap();
     }
 
     #[test]
