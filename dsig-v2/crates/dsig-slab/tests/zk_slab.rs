@@ -659,3 +659,79 @@ fn coset_basefold_zk_slab_end_to_end_word_channel_keccak_and_falsifiers() {
         assert_eq!(check_tamper(b_fib), ZkSlabError::BaseFold(ZkBaseFoldError::Merkle { tree: 0 }));
     }
 }
+
+/// `WordSystem::tile_lanes` writes the copies as one `UniformWordBlock`. Its rows are the base
+/// system's rows on every slot (`unrolled`), a satisfying slot-by-slot witness proves in
+/// `WordAndZkCo` and verifies, and a witness that breaks one row of one slot is rejected.
+#[test]
+fn tiled_lanes_are_one_block_with_the_rows_of_every_slot() {
+    use dsig_slab::word_ops::{ShiftOp, WordAndZkCo, WordLin, WordSystem};
+
+    // Base: 5 words `[x, y, z, s, en]`, `z = x & y`, `s = rotr(x, 9) ^ (y >> 3)` (through `AND 1`),
+    // `en in {0, 1}`; padded to an 8-word slot.
+    let mut base = WordSystem::new(5);
+    base.push_lin(&WordLin::word(0), &WordLin::word(1), &WordLin::word(2));
+    base.push_lin(
+        &WordLin::shifted(0, ShiftOp::Rotr64(9)).xor_with(&WordLin::shifted(1, ShiftOp::Srl(3))),
+        &WordLin::from_const(u64::MAX),
+        &WordLin::word(3),
+    );
+    base.push_lin(&WordLin::word(4), &WordLin::from_const(!1u64), &WordLin::zero());
+    let lane_vars = 4;
+    let tiled = base.tile_lanes(lane_vars);
+    assert!(tiled.terms.is_empty() && tiled.consts.is_empty() && tiled.blocks.len() == 1);
+    let stride = 1usize << base.transparent_word_vars();
+    assert_eq!(tiled.word_count, stride << lane_vars);
+    assert_eq!(tiled.segment_vars(), base.transparent_word_vars() + lane_vars + 6 + 1);
+
+    let mut rng = XofRng::from_seed([0x5a; 32]);
+    let mut wit = vec![0u64; tiled.word_count];
+    for slot in 0..1usize << lane_vars {
+        let (x, y) = (rng.next_u64(), rng.next_u64());
+        let w = &mut wit[slot * stride..];
+        w[..5].copy_from_slice(&[x, y, x & y, x.rotate_right(9) ^ (y >> 3), (slot & 1) as u64]);
+        // Padding words of a slot are read by no row.
+        w[5] = rng.next_u64();
+    }
+    assert!(tiled.eval_check(&wit) && tiled.unrolled().eval_check(&wit));
+    let unrolled = tiled.unrolled();
+    assert_eq!(unrolled.num_rows(), base.num_rows() << lane_vars);
+    // Every unrolled row is a base row on its slot's words.
+    for slot in 0..1usize << lane_vars {
+        for row in 0..base.num_rows() {
+            let got = unrolled.eval_flat_row(slot * base.num_rows() + row, &wit);
+            let want = base.eval_flat_row(row, &wit[slot * stride..slot * stride + base.word_count]);
+            assert_eq!(got, want, "slot {slot} row {row}");
+        }
+    }
+
+    let layout = Layout::new(&[("tiled", tiled.segment_vars()), ("other", 9)]).unwrap();
+    let co = WordAndZkCo::new(&layout, "tiled", &tiled).unwrap();
+    let shapes = vec![co.mask_degrees(&layout)];
+    let prove_verify = |wit: &[u64]| -> Result<(), String> {
+        let mut data = vec![0u64; layout.words()];
+        let mut fill_rng = XofRng::from_seed([0x31; 32]);
+        co.fill(&layout, wit, &mut data, &mut fill_rng);
+        let mut rng = XofRng::from_seed([0x42; 32]);
+        let mut tp = BinTranscript::new(b"zk-tiled");
+        let mut p = ZkSlabProver::commit(layout.clone(), &data, &shapes, b"stmt", &mut rng, &mut tp).unwrap();
+        let proof = p.run(&co, &mut rng, &mut tp).map_err(|e| format!("{e:?}"))?;
+        let opening = p.open(&mut tp).map_err(|e| format!("{e:?}"))?;
+        let mut tv = BinTranscript::new(b"zk-tiled");
+        let mut v = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"stmt", &mut tv).map_err(|e| format!("{e:?}"))?;
+        v.run(&co, &proof, &mut tv).map_err(|e| format!("{e:?}"))?;
+        v.finish(&opening, &mut tv).map_err(|e| format!("{e:?}"))
+    };
+    prove_verify(&wit).unwrap();
+    // One bit of one slot's `z`, `y` (read plain and shifted) and `en`.
+    for (slot, word, bit) in [(11usize, 2usize, 17u32), (6, 1, 5), (9, 4, 1)] {
+        let mut bad = wit.clone();
+        bad[slot * stride + word] ^= 1u64 << bit;
+        assert!(!tiled.eval_check(&bad));
+        assert!(prove_verify(&bad).is_err(), "slot {slot} word {word} bit {bit}");
+    }
+    // A padding word is free.
+    let mut pad = wit.clone();
+    pad[3 * stride + 6] ^= 1;
+    prove_verify(&pad).unwrap();
+}
