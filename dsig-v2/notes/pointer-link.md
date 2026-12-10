@@ -294,12 +294,100 @@ did not touch (regions, sponge, commit, batch) ran 1.3-1.45x slower than in the 
    `sumcheck_sound` on the block whose sum is false) is open.
 5. **Mirror elsewhere.** `dsig-twist`'s wide digits (identities (S) + (O)) and `SelfShoutCo`'s
    `Base4` zero-check could use the mirror identity at their existing points.
-6. **Reading through pointers** (Hotwire section 2.4). A port's `val` word could be the entry its
-   pointer selects instead of a committed word, which needs the region's constraint sum-check to
-   take reads; and the row side could run inside `RaggedSimdWordAndCo`'s sum-check instead of its
-   own, as Hotwire runs it inside the constraint sum-check.
+6. **Reading through pointers** (Hotwire section 2.4) and running the row side inside the
+   regions' constraint sum-check: measured and decided against at today's shapes (section 7).
+   The regions' sum-check itself is now 5-23% of transparent proving instead of 56-80%.
 7. **The exec bus** (done 2026-12-09): section 5, as one lookup per call port, not two-way
    pointers. Lean: `proc_activation_trace_sound` with `Perm` replaced by the subset hypotheses
    the lookup gives, one combined call/return record, and no `hUniqueId` (a corollary of the
    existing proof, which uses only `Perm.subset`); and the multi-part target in the PointerLink
    Lean files (`T~(r)` as the selector-weighted sum of the parts).
+
+## 7. The regions' constraint sum-check (2026-12-10)
+
+**Where the time went.** `RaggedSimdWordAndCo` took 745 ms of `tree 10`'s 961 ms (load 14). With
+phase timers (load 22-32): evaluating the rows' `A`, `B`, `C` words 2 ms, the inner sum-checks
+14 ms, and the outer zerocheck everything else: round 0 over a `2^24`-entry `eq` table (a quarter),
+unpacking three `2^23`-entry field tables and a second `eq` table (a third), rounds 1-23 folding
+them (the rest). The outer zerocheck ranges over `64 * 2^row_vars * 2^lane_vars` points
+(`eval_tree`: 104 rows padded to 128, 2048 lanes, so `2^24`). Its cost follows rows and lanes,
+not committed words.
+
+**What the lanes hold.** `eval_tree` uses 122 of its 128 words. Copies of values another table
+holds: the two `cons_read`s' `fst`/`snd` (4 words, arena) and the four subcall ports'
+`call_id, ret0, fuel_out, status` (16 words, the callee's record). `merkle_while_step` uses 96 of
+128: 12 arena values (two `cons_read`s, two `hash_read`s), the 4 hash outputs, the subcall's 4
+words. Everything else is computation. No row copies a value; the rows that exist because of
+ports compute addresses (`ptr << 1`, `^ 1`, `+ 2`, the range row: 3 per `cons_read`, 5 per
+`hash_read`), and every constant is a row (10 of `eval_tree`'s 104).
+
+**Read-through: not done.** Reading a port's value through its pointer removes the value's
+committed word, not a row: the constraints still consume the value. `eval_tree` would use 102
+words and `merkle_while_step` 76, both still padded to 128 per lane, so the commitment, the
+opening and the outer zerocheck (rows x lanes) would not move; the links would lose one
+coordinate per value in their row tables, a few microseconds. It would cost new Lean region
+circuits (a value word that is not committed, constraints that take `T(sigma)`), their soundness
+theorems and a protocol change. It pays when it removes rows or takes a lane's words under a
+power of two, and neither happens in these books.
+
+**Row side inside the regions' sum-check: not done.** A link's row side is a degree-`(d + 2)`
+sum-check over a host's lane variables: 12-13 ms of the tree's 29 ms arena link (2048 lanes, 6
+ports, `d = 4`), the exec link likewise. Inside the regions' zerocheck its summand would still
+be evaluated at every lane pair at that degree, so the work stays. What would go is the link's
+own 11 rounds (about 2.6 KB per host of a 600 KB proof) and one `2^24`-bit `fold_shared` pass per
+host (3.4-4.4 ms), for a transcript that binds the link's row point to the regions' lane point
+and a new Lean model of the link. Not worth it now.
+
+**Done: the six bit rounds in `GF(2)`** (`word_ops.rs`, "The outer zerocheck" section). Every word
+coprocessor's weight splits as `E(j, row) = eq(tau_j, j) e(row)`, `j` the six bit-in-word
+variables bound first. A product of two multilinear polynomials has degree at most 2 in each
+variable, so in the basis `1 + r`, `r`, `r (1 + r)` it is `sum_{v in {0, 1, inf}^6} L_v(r) A(v)
+B(v)`, where `A(v)` is a bit (at an `inf` coordinate the XOR of the two halves) and `C`, being
+multilinear, has no `inf` terms. So one pass over the rows builds 729 field sums
+`acc[v] = sum_row e(row) (A(v) B(v) + C(v))` by additions alone (64 rows at a time: a 64 x 64 bit
+transpose, the `{0, 1, inf}` butterfly, an 8-bit subset-sum table of the rows' weights), and the
+six round messages come from those sums (the small-value sum-check of Bagad, Dao, Domb and
+Thaler, ePrint 2025/1117, in characteristic 2). The words are then read once at `(r_0 .. r_5, row)` and
+the remaining rounds fold dense tables. One engine (`bit_round_sums`, `bit_round_evals`,
+`unpack_rows`, `folded_round_evals`, `prove_outer_zerocheck`) serves `WordAndCo`, `SimdWordAndCo`,
+`RaggedSimdWordAndCo` and the hiding `WordAndZkCo`; the three earlier implementations are gone.
+The SIMD inner collapse folds lanes 64 at a time through the same transpose (`fold_lanes`).
+
+The change is the prover's alone: the messages are the old algorithm's, bit for bit (a
+side-by-side test against the old ragged prover, and proof digests of `SimdWordAndCo`, block
+`WordAndCo`, `WordAndZkCo` and every hiding `sem_vm` proof, identical before and after). No
+transcript, label, wire format or Lean artifact changed.
+
+Same-load A/B of the outer zerocheck alone, messages asserted equal:
+
+| shape                                   | old (ms)   | new (ms) |
+|-----------------------------------------|------------|----------|
+| `w = 24` (`eval_tree`, 128 x 2048)      | 732, 619   | 29, 30   |
+| `w = 23` (`merkle_while_step`, 128 x 1024) | 310, 399 | 16, 32   |
+
+`sem_vm_bus_profile`, `--profile test`. Other lanes landed the slab's claim batch and changes to
+the sponge and the hiding opening during this work, so the totals mix their changes with this one;
+the regions' rows are this change's:
+
+| workload      | before: regions / prove (ms, load)          | after: regions / prove (ms, load 22-30) |
+|---------------|---------------------------------------------|-----------------------------------------|
+| tree 10       | 745 / 961 (14); 1442, 1554 / 2295, 2342 (22-32) | 36, 48 / 180, 212                    |
+| merkle 512    | 805 / 2360 (56)                             | 19, 16 / 285, 329                       |
+| tree zk 10    | r0 493 / 1393 (60-68)                       | r0 146, 171 / 696, 659                  |
+| merkle zk 512 | r0 220, sponge 2328 / 4554 (60-68)          | r0 72, 61, sponge 531, 629 / 2183, 2737 |
+
+**What remains.**
+1. *The hiding mode's inner sum-check.* The regions (and the sponge) in the hiding mode are
+   `WordAndZkCo` on a `tile_lanes` system, whose inner sum-check streams the whole segment
+   (`tree zk 10`'s `r0`: six streamed rounds of about 8 ms, then dense rounds over `2^19` words).
+   On a tiled system the data half's weight is `eq(r_inst, inst) W_template(j, word)`, so a prover
+   can run the rounds over `(j, template word)` on the lane-folded table (`2^(6 + s)` entries,
+   `fold_lanes`), the instance rounds on the `2^lv` per-instance values, and stream only the
+   blinding half (`3 * 2^mv` words, which then sets the floor). Same messages, prover only.
+2. *The links' row sum-check* runs through the generic `prove_multivariate_with` at degree
+   `d + 2` over `1 + np (1 + nc + 2 d)` tables (67 for the tree's arena host): 12-13 ms per
+   2048-lane host. A kernel specialised to its summand would cut it.
+3. Transparent `tree 10` is now spread out: commit 32, regions 39, arena link 31, exec link 32,
+   claim batch 22, opening 29 ms.
+4. Read-through becomes worth it for a book whose ports carry copy rows or whose value words take
+   a lane over a power of two.
