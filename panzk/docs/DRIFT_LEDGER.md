@@ -28,6 +28,9 @@ behaviour restored and failed.
 | S-1 | fork-choice tie-break byte order | (b) | fixed, `5300393d` |
 | S-2 | empty mortal batch / ring order | (c) | fixed, `5300393d` |
 | C-1 | CommonsMind `temperature = 0` | (a) | fixed, `b6f49d45` |
+| B-2 | peer exit: Lean owner-only, Rust admits the owner's delegates | (a) | fixed |
+| V1-11, S-9 | stale crate name / snapshot magic in docs | doc | fixed |
+| V1-10 | `ProgramBundle` doc cites a tooth that does not exist | open | obligation below |
 | V2-8 | `sem_vm` arena not write-once, not bound to `pre_root` | design | decision write-up below; not implemented |
 | V2-6 | `hUniqueId` not discharged | superseded | by the exec pointer link, `dsig-v2/notes/pointer-link.md` section 5 |
 
@@ -242,3 +245,56 @@ and its unique-call-id hypothesis) is gone with the exec pointer link (commit `8
 caller port, and the argument uses neither multiplicities nor unique call ids. What remains is the
 Lean statement of that argument (`proc_activation_trace_sound` with subset hypotheses and one
 combined record), listed in `pointer-link.md` section 6 item 7.
+
+## B-2: who may exit a cohort cell — (a) Lean changes
+
+**Lean (before).** `PeerExitModel.exitCell` took a bare `AuthGrant g` and required
+`M.owner cell = g.holder` and `grantLiveAt clk.freezeEra g`, ignoring the grant's root, mask and
+scope (`panzk/lean/PanZk/Bushel/Spec.lean`). An owner holding any grant at all, rooted anywhere,
+passed; a delegate of the owner did not.
+
+**Rust.** `BushelHost::contested_peer_cell_exit` authenticates the call at the freeze era and
+requires `owner == ctx.acts_for_self((b, i), PEER_EXIT_BIT)`: the owner on its own authority, or a
+delegate whose grant from the owner permits `PEER_EXIT_BIT` on this object
+(`panzk/crates/panzk-zkvm/src/bushel_host.rs`). Its test
+`a_silent_cohort_member_cannot_hold_the_other_members_cells` pays Bob's cell to Bob's delegate
+under a grant judged at the hold era, and refuses Alice on Bob's cell.
+
+**Why Rust is right.** Every other Bushel operation decides authority by `actsForOn` over a
+verified context; the exit is an operation like the others, and a cohort member who has handed
+its keys to an agent must be able to exit through it while the cohort is stalled. Lean's rule was
+both too wide (any grant held by the owner) and too narrow (no delegation).
+
+**Fix.** `exitCell` takes an `AuthCtx c` and requires `c.verifiedEra = clk.freezeEra` and
+`M.owner cell = c.actsForSelf M.target peerExitBit`; `PeerExitModel` gains the object `target`;
+`peerExitBit = 0` mirrors `PEER_EXIT_BIT`. `contestedPeerExit_unilateral_progress`,
+`_needs_shown_checkpoint`, `_binding`, `_once` and `_independent` are restated over contexts and
+re-proved. New: `owner_self_acts` (the owner's own context satisfies the condition) and
+`exitCell_acts_for_owner` (a paid exit's caller is the owner, or its grant's root is).
+
+**Evidence.** `Spec.lean` and its 26 importers build on bb2 (except the two pre-existing failures
+named at the top); the Rust test above passes unchanged.
+
+## V1-11, S-9: stale names — doc
+
+`panzk/docs/SEMANTIC_ZKVM.md` cited `crates/dsig-spine`; the crate is `dsig-slab` and its tests
+file is `tests/slab.rs`. `layerless_spine/snapshot.rs` named its magic `DRGSPNS1`; it is
+`SPNSNAP1`. The stale header of `SortedGapNftSlabEmit.lean` (`panzk-zkvm/src/sorted_gap_nft.rs`,
+now `dsig-sheetpan/src/sorted_gap_nft.rs`) is left for the next edit of that file: a module-doc
+change rebuilds its importers.
+
+## V1-10: `tooth_wiring_dropped_store_val_forges` — open obligation
+
+`ProgramBundle.lean`'s module doc lists three negative teeth; two exist
+(`tooth_wiring_dropped_response_forges`, `tooth_wiring_dropped_twist_forges`). The missing one is
+evidence that dropping the store-value link of `WiringSpec.Holds` admits a forgery. The doc is not
+shortened: the tooth should be written.
+
+## Not yet decided
+
+S-3, S-4, S-5, S-6, S-7, S-8, B-3, B-5, B-6, C-2 .. C-11, V1-1 .. V1-9, V2-1 .. V2-5, V2-7,
+V2-9 .. V2-12. Of these the soundness-relevant ones to take next are C-10 (the membrane vk's
+Rust-specialized `residual_outputs` is not checked against the Lean `slbc_bytes`, and sets the
+output arity), V2-9 (`statement_bytes` binds the Rust re-encoding of a WPRG, not the pinned Lean
+bytes) and S-5 (Rust's leg matching in cut elimination is stricter than `stepOk`). V2-1, V2-2 and
+V2-7 are documentation in files the region-book lane is editing.
