@@ -44,6 +44,7 @@ pub mod binext_mul;
 mod bit_stream;
 pub mod blinded_port;
 pub mod channel;
+pub mod claim_batch;
 pub mod circuit;
 pub mod ext5;
 #[cfg(feature = "vulkan")]
@@ -85,7 +86,7 @@ pub use slab_circuit::{
     SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs, prove_slab_circuit,
     verify_slab_circuit,
 };
-pub use slab::{Bits, Claim, CoProver, CoVerifier, SlabError, SlabOpening, SlabProver, SlabVerifier};
+pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use wiring::{Wiring, WiringError, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
     PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,

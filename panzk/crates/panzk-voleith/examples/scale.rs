@@ -116,7 +116,7 @@ fn main() {
             let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut tr).unwrap();
             v.run(&co, &sha, &mut tr).unwrap();
             v.run(&wiring, &wire, &mut tr).unwrap();
-            v.finish(&opening.pcs, &mut tr).unwrap();
+            v.finish(&opening, &mut tr).unwrap();
             println!(
                 "spine n={n}: wires {} table 2^{} prove {pt:?} verify {:?} proof {} bytes",
                 c.wires(),

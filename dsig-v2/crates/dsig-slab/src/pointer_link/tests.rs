@@ -66,7 +66,7 @@ fn verify(f: &Fixture, proof: &PointerLinkProof, opening: &SlabOpening) -> Resul
     let mut t = BinTranscript::new(b"pointer-link-test");
     let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
     v.run(&f.co, proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
 }
 
 fn check(f: &Fixture, words: Vec<u64>) -> Result<(), String> {
@@ -321,7 +321,7 @@ mod records {
         let mut t = BinTranscript::new(b"records");
         let mut v = SlabVerifier::new(r.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&r.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
 
     #[test]
@@ -560,7 +560,7 @@ mod parts {
         let mut t = BinTranscript::new(b"parts");
         let mut v = SlabVerifier::new(f.layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&f.co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
 
     fn ptr(f: &Parts, lane: usize) -> usize {

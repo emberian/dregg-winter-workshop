@@ -924,7 +924,7 @@ impl System {
             _ => return Err(SliceError::Rejected { coprocessor: "ram", reason: "proof presence".into() }),
         }
         v.run(&checks.wiring, &proof.wiring, &mut t).map_err(|e| rejected("wiring")(format!("{e:?}")))?;
-        v.finish(&proof.opening.pcs, &mut t).map_err(|e| SliceError::Opening(format!("{e:?}")))
+        v.finish(&proof.opening, &mut t).map_err(|e| SliceError::Opening(format!("{e:?}")))
     }
 }
 

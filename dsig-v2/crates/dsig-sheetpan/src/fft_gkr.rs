@@ -1088,7 +1088,7 @@ mod tests {
         let mut tv = BinTranscript::new(b"fft-test");
         let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"fft", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // Corrupt 1 bit of CW[17] and prove honestly -> verifier must reject!
         let mut bad_words = words.clone();
@@ -1099,7 +1099,7 @@ mod tests {
         let bad_opening = sp2.open(&mut tp2).unwrap();
         let mut tv2 = BinTranscript::new(b"fft-test");
         let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Classical128, b"fft", &mut tv2).unwrap();
-        let res = sv2.run(&co, &bad_proof, &mut tv2).and_then(|()| sv2.finish(&bad_opening.pcs, &mut tv2).map_err(dsig_slab::SlabError::Pcs));
+        let res = sv2.run(&co, &bad_proof, &mut tv2).and_then(|()| sv2.finish(&bad_opening, &mut tv2).map_err(dsig_slab::SlabError::from));
         assert!(res.is_err(), "corrupted CW must be rejected");
     }
 

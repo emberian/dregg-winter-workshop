@@ -2798,7 +2798,7 @@ mod word_wiring_tests {
         let mut sv =
             SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ww", &mut tv).unwrap();
         sv.run(&ww, &decoded, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // 1-bit tamper in a copied word must fail with `WiringError::Final`.
         let mut bad_copy = words.clone();
@@ -3017,7 +3017,7 @@ mod compact_wiring_tests {
         let mut tv = BinTranscript::new(b"compact-transparent");
         let mut sv = SlabVerifier::new(layout.clone(), &open.commitment, BinTarget::Classical128, b"cw", &mut tv).unwrap();
         sv.run(&w, &proof, &mut tv).unwrap();
-        sv.finish(&open.pcs, &mut tv).unwrap();
+        sv.finish(&open, &mut tv).unwrap();
 
         // Zero-knowledge mode roundtrip (directly via `WiringZk` + exact table MLE check).
         let blind: Vec<u64> = (0..32).map(|_| rng.next_u64()).collect();
@@ -3085,7 +3085,7 @@ mod block_wiring_tests {
         let mut t = BinTranscript::new(b"block-wiring");
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(w, proof, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
 
     #[test]

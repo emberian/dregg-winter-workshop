@@ -2301,7 +2301,7 @@ mod tests {
             SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"bx", &mut tv).unwrap();
         sv.run(&co, &dec, &mut tv).unwrap();
         sv.run(&ww, &ww_proof, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
         eprintln!("[bench] BinExtMulCo + WordWiring spine: prove={prove_elapsed:?}, verify={:?}", t_ver.elapsed());
 
         // 1. Wrong product bit in slot 6 -> `OuterFinal` rejection!
@@ -2410,7 +2410,7 @@ mod tests {
                 SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"sbx", &mut tv)
                     .unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
-            sv.finish(&opening.pcs, &mut tv).unwrap();
+            sv.finish(&opening, &mut tv).unwrap();
             eprintln!(
                 "[bench] SimdBinExtMulCo B={num_lanes} (lane_vars={lane_vars}): prove={dt_prove:?}, verify={:?}",
                 t_v.elapsed()

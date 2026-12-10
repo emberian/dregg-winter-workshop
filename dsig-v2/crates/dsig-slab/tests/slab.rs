@@ -58,7 +58,7 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, statement, &mut t).unwrap();
         v.run(&keccak, gkr, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(claim, bitz, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     };
     verify(b"stmt", &claim, &gkr, &bitz, &opening).unwrap();
     // A different statement, a different Ext5 value, and a tampered opening are each rejected.
@@ -84,7 +84,87 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
     let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
     v.run(&keccak, &gkr, &mut t).unwrap();
     v.run(&claim2, &bitz, &mut t).unwrap();
-    assert!(v.finish(&opening.pcs, &mut t).is_err(), "the batched opening is what binds the coprocessors to the table");
+    assert!(v.finish(&opening, &mut t).is_err(), "the batched opening is what binds the coprocessors to the table");
+}
+
+/// The opening batches two claims or more into one before `BinPcs`: the batch travels in the
+/// opening, is demanded exactly when there are two claims or more, and a false claim, a claim
+/// moved, dropped or added, or a stripped batch is rejected.
+#[test]
+fn the_opening_batches_its_claims_and_rejects_what_does_not_hold() {
+    use dsig_binfield::poly::mle_eval_bits;
+    use dsig_slab::claim_batch::ClaimBatchError;
+    use dsig_slab::{OpeningError, SlabOpening};
+    let mut rng = XofRng::from_seed([9; 32]);
+    let layout = Layout::new(&[("a", 12), ("b", 10), ("c", 7)]).unwrap();
+    let words: Vec<u64> = (0..layout.words()).map(|_| rng.next_u64()).collect();
+    let claims: Vec<(Vec<BinExt>, BinExt)> = ["a", "b", "c", "a"]
+        .iter()
+        .map(|name| {
+            let id = layout.id(name).unwrap();
+            let z: Vec<BinExt> = (0..layout.segment(id).vars).map(|_| BinExt::from_gf64(dsig_binfield::GF2_64(rng.next_u64()))).collect();
+            let z = layout.lift(id, &z);
+            let v = mle_eval_bits(&words, &z);
+            (z, v)
+        })
+        .collect();
+    let prove = |claims: &[(Vec<BinExt>, BinExt)]| {
+        let mut t = BinTranscript::new(b"spine-batch");
+        let mut p = SlabProver::commit(layout.clone(), words.clone(), TARGET, b"stmt", &mut t).unwrap();
+        p.push_claims(claims.iter().cloned()).unwrap();
+        p.open(&mut t).unwrap()
+    };
+    let verify = |claims: &[(Vec<BinExt>, BinExt)], opening: &SlabOpening| {
+        let mut t = BinTranscript::new(b"spine-batch");
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+        v.push_claims(claims.iter().cloned()).unwrap();
+        v.finish(opening, &mut t)
+    };
+
+    let opening = prove(&claims);
+    let batch = opening.batch.as_ref().expect("four claims are batched");
+    assert_eq!(batch.rounds.len(), layout.bit_vars());
+    assert_eq!(opening.pcs.lane_evals.len(), 1, "BinPcs opens the one reduced claim");
+    verify(&claims, &opening).unwrap();
+    let bytes = opening.to_bytes();
+    assert_eq!(bytes.len(), opening.byte_len());
+    assert_eq!(SlabOpening::from_bytes(&bytes).as_ref(), Some(&opening));
+    assert!(SlabOpening::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+
+    // One claim: no batch, and a batch is refused.
+    let single = prove(&claims[..1]);
+    assert!(single.batch.is_none());
+    verify(&claims[..1], &single).unwrap();
+    assert_eq!(SlabOpening::from_bytes(&single.to_bytes()).as_ref(), Some(&single));
+    let padded = SlabOpening { batch: opening.batch.clone(), ..single.clone() };
+    assert_eq!(verify(&claims[..1], &padded), Err(OpeningError::Batch(ClaimBatchError::Shape)));
+    // Two claims or more: a stripped batch is refused.
+    let stripped = SlabOpening { batch: None, ..opening.clone() };
+    assert_eq!(verify(&claims, &stripped), Err(OpeningError::Batch(ClaimBatchError::Shape)));
+    // An opening that names another commitment than the one the verifier bound.
+    let mut other = opening.clone();
+    other.commitment.root[0] ^= 1;
+    let mut t = BinTranscript::new(b"spine-batch");
+    let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).unwrap();
+    v.push_claims(claims.iter().cloned()).unwrap();
+    assert_eq!(v.finish(&other, &mut t), Err(OpeningError::Commitment));
+
+    // A false claim, proved as if true, on the honest table.
+    let mut lie = claims.clone();
+    lie[2].1 ^= BinExt::ONE;
+    assert!(verify(&lie, &prove(&lie)).is_err());
+    assert!(verify(&lie, &opening).is_err());
+    // A delta moved between two claims.
+    let mut moved = claims.clone();
+    moved[0].1 ^= BinExt::ONE;
+    moved[3].1 ^= BinExt::ONE;
+    assert!(verify(&moved, &prove(&moved)).is_err());
+    // A dropped claim and an added one.
+    assert!(verify(&claims[..3], &opening).is_err());
+    let mut more = claims.clone();
+    more.push(claims[1].clone());
+    assert!(verify(&more, &opening).is_err());
+    verify(&more, &prove(&more)).unwrap();
 }
 
 #[test]
@@ -117,7 +197,7 @@ fn wiring_accepts_what_holds_and_rejects_one_flipped_bit() {
         let mut t = BinTranscript::new(b"wiring-test");
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(wiring, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     };
     run(words.clone(), &wiring, &mut rng).unwrap();
 
@@ -201,7 +281,7 @@ fn sha256_compression_on_the_spine() {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, sha, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(&digest_wiring(h), wire, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     };
 
     let start = std::time::Instant::now();
@@ -235,7 +315,7 @@ fn sha256_compression_on_the_spine() {
         let mut t = BinTranscript::new(b"sha-spine");
         let mut v = SlabVerifier::new(layout.clone(), &opening_only.commitment, TARGET, b"", &mut t).unwrap();
         v.run(&PiopVerifier { map: &map, public: &public }, &sha_only, &mut t).unwrap();
-        v.finish(&opening_only.pcs, &mut t).unwrap();
+        v.finish(&opening_only, &mut t).unwrap();
     }
 
     // Falsifier 2: the prover commits a wrong digest and proves against it. The descriptor's
@@ -312,7 +392,7 @@ mod twist {
         let mut t = BinTranscript::new(b"twist-spine");
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
 
     /// The Twist verifier's own rejection, before the opening is looked at.
@@ -411,7 +491,7 @@ mod circuit {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(co, &gp, &mut t).map_err(|e| format!("gates: {e:?}"))?;
         v.run(wiring, &wp, &mut t).map_err(|e| format!("wiring: {e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("opening: {e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("opening: {e:?}"))
     }
 
     fn flip(words: &mut [u64], p: usize) {

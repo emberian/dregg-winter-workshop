@@ -2003,7 +2003,7 @@ mod tests {
             let mut tv = BinTranscript::new(b"test-intmul-plain");
             let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"m", &mut tv).unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
-            sv.finish(&opening.pcs, &mut tv).unwrap();
+            sv.finish(&opening, &mut tv).unwrap();
 
             // Tampering 1 bit of product `c` must fail MulGKR!
             let mut bad_insts = insts.clone();
