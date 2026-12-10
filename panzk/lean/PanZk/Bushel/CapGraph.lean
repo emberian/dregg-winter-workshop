@@ -515,6 +515,89 @@ theorem introduction_revoked (S : CapSys) (A C : PrincipalId) (sB sC dslot : Nat
   unfold invokeViaSlot
   simp only [hnone]
 
+/-! ## Every slot's slice fits a word
+
+`slotCtx` builds a call context only from a grant whose slice ends below `2^64`
+(`AuthCtx.no_wrap`). That is a property of the capability system, not of one call: `mint` puts
+the actor's own grant, whose slice ends at `2^64 - 1`, and `delegate` puts an attenuation, whose
+slice lies inside its parent's. So a system whose initial slots fit keeps them fitting through any
+turns (`run_slicesFit`), and every grant a slot invocation returns can make a context
+(`invokeViaSlot_sliceHi_lt`). `panzk_zkvm::bushel_host::CapTable::genesis` and the host
+snapshot decoder refuse a grant whose slice does not fit; turns cannot make one. -/
+
+/-- Every grant in every slot has a slice that ends within a word. -/
+def SlicesFit (S : CapSys) : Prop :=
+  ∀ a s c, S.nodes a s = some c → c.grant.sliceHi < 2 ^ 64
+
+theorem self_sliceHi_lt (p : PrincipalId) : (AuthGrant.self p).sliceHi < 2 ^ 64 := by
+  show (0#64).toNat + (18446744073709551615#64).toNat < 2 ^ 64
+  decide
+
+/-- **A turn keeps every slot's slice within a word.** -/
+theorem step_slicesFit (S : CapSys) (t : CapTurn) (h : SlicesFit S) : SlicesFit (S.step t) := by
+  intro x s c' hs
+  cases t with
+  | mint a sl =>
+    have hs' : ((S.mintSlot a sl).getD S).nodes x s = some c' := hs
+    cases hm : S.mintSlot a sl with
+    | none =>
+      rw [hm] at hs'
+      exact h x s c' hs'
+    | some S' =>
+      rw [hm] at hs'
+      obtain ⟨_, rfl⟩ := mintSlot_eq_some S a sl S' hm
+      rcases put_nodes S a sl _ x s c' hs' with ⟨_, _, hc⟩ | hold
+      · subst hc
+        exact self_sliceHi_lt a
+      · exact h x s c' hold
+  | delegate a cs vs g ds =>
+    have hs' : ((S.delegateSlot a cs vs g ds).getD S).nodes x s = some c' := hs
+    cases hm : S.delegateSlot a cs vs g ds with
+    | none =>
+      rw [hm] at hs'
+      exact h x s c' hs'
+    | some S' =>
+      rw [hm] at hs'
+      obtain ⟨c, v, hc, _, hatt, _, _, _, rfl⟩ := delegateSlot_eq_some S a cs vs g ds S' hm
+      rcases put_nodes S _ ds _ x s c' hs' with ⟨_, _, hce⟩ | hold
+      · subst hce
+        exact Nat.lt_of_le_of_lt hatt.slice_hi (h a cs c hc)
+      · exact h x s c' hold
+  | revoke a sl =>
+    have hs' : ((S.revokeSlot a sl).getD S).nodes x s = some c' := hs
+    cases hm : S.revokeSlot a sl with
+    | none =>
+      rw [hm] at hs'
+      exact h x s c' hs'
+    | some S' =>
+      rw [hm] at hs'
+      obtain ⟨c, _, hall⟩ := revokeSlot_eq_some S a sl S' hm
+      have hs'' : S'.nodes x s = some c' := hs'
+      rw [hall] at hs''
+      exact h x s c' (prune_some _ _ _ hs'').1
+  | drop a sl =>
+    have hs' : (if x = a ∧ s = sl then none else S.nodes x s) = some c' := hs
+    by_cases hc : x = a ∧ s = sl
+    · rw [sel_pos hc] at hs'
+      cases hs'
+    · rw [sel_neg hc] at hs'
+      exact h x s c' hs'
+
+/-- **Any run keeps every slot's slice within a word.** -/
+theorem run_slicesFit : ∀ (turns : List CapTurn) (S : CapSys), SlicesFit S →
+    SlicesFit (S.run turns)
+  | [], _, h => h
+  | t :: ts, S, h => run_slicesFit ts (S.step t) (step_slicesFit S t h)
+
+/-- The grant a slot invocation returns, in a system whose slots fit, discharges `slotCtx`'s
+`hnw`. -/
+theorem invokeViaSlot_sliceHi_lt (S : CapSys) (hfit : SlicesFit S) (actor : PrincipalId)
+    (slot : Nat) (t : Target) (bit : Nat) (g : AuthGrant)
+    (h : S.invokeViaSlot actor slot t bit = some g) : g.sliceHi < 2 ^ 64 := by
+  obtain ⟨c, hc, hg, _⟩ := invokeViaSlot_eq_some S actor slot t bit g h
+  rw [← hg]
+  exact hfit actor slot c hc
+
 /-! ## Slots and call contexts -/
 
 /-- The call context of an object that presents the grant of one of its slots. -/
@@ -723,5 +806,7 @@ end CapSys
 #assert_std_axioms CapSys.runLogged_sys_eq
 #assert_std_axioms CapSys.runLogged_chain_contiguous
 #assert_std_axioms CapSys.capLogHead_binding
+#assert_std_axioms CapSys.run_slicesFit
+#assert_std_axioms CapSys.invokeViaSlot_sliceHi_lt
 
 end PanZk.Bushel
