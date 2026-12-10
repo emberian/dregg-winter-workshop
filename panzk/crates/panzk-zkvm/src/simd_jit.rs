@@ -1520,7 +1520,7 @@ mod tests {
         let mut tv = BinTranscript::new(b"simd-jit-test");
         let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"jit", &mut tv).unwrap();
         sv.run(&co, &proof, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // 2. Full RFC 8439 ChaCha20 block (176 rows, Add32Recur + LaneRot32 + Rotr32) via compile_auto!
         let (ch_sys, ch_lay) = WordSystem::chacha20_block_system();

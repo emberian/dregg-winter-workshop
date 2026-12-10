@@ -100,7 +100,7 @@ fn main() {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut tv).unwrap();
         v.run(&co, &cp, &mut tv).unwrap();
         v.run(&wiring, &wp, &mut tv).unwrap();
-        v.finish(&opening.pcs, &mut tv).unwrap();
+        v.finish(&opening, &mut tv).unwrap();
         verify.push(t.elapsed());
         last = Some((cp, wp, opening));
     }
@@ -129,7 +129,7 @@ fn main() {
     let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut tv).unwrap();
     let refused = v.run(&co, &cp, &mut tv).is_err()
         || v.run(&wrong, &wp, &mut tv).is_err()
-        || v.finish(&opening.pcs, &mut tv).is_err();
+        || v.finish(&opening, &mut tv).is_err();
     assert!(refused, "the verifier accepted a statement with a flipped output bit");
     println!("flipped output bit {j}: refused");
 }

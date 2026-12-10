@@ -528,7 +528,7 @@ pub fn verify_sheetpan_nft_block(
         .map_err(|e| StepError::Verifier(format!("nft verify: {e:?}")))?;
     sv.run(&wiring, &proof.wiring, &mut t)
         .map_err(|e| StepError::Verifier(format!("wiring verify: {e:?}")))?;
-    sv.finish(&proof.opening.pcs, &mut t)
+    sv.finish(&proof.opening, &mut t)
         .map_err(|e| StepError::Verifier(format!("slab opening verify: {e:?}")))
 }
 

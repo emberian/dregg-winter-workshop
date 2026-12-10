@@ -5124,7 +5124,7 @@ mod tests {
         let mut tv = BinTranscript::new(b"test-word-and-plain");
         let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"st", &mut tv).unwrap();
         sv.run(&co, &dec, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // 1-bit witness tamper rejected!
         let mut bad_words = words;
@@ -5190,7 +5190,7 @@ mod tests {
             let mut tv = BinTranscript::new(b"test-simd-word-and");
             let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"simd", &mut tv).unwrap();
             sv.run(&co, &dec, &mut tv).unwrap();
-            sv.finish(&opening.pcs, &mut tv).unwrap();
+            sv.finish(&opening, &mut tv).unwrap();
 
             // 1-bit tamper in the last lane must be caught!
             let mut bad_words = words;
@@ -5402,7 +5402,7 @@ mod tests {
             SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"ragged", &mut tv)
                 .unwrap();
         sv.run(&ragged, &dec, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // Forged proof fields (`finals` and `seg_vals`) in any region must be rejected directly by verifier.
         for m in 0..3 {
@@ -5785,7 +5785,7 @@ mod tests {
         sv.run(&word_co, &wp, &mut tv).unwrap();
         sv.run(&mul_co, &mp, &mut tv).unwrap();
         sv.run(&wiring_plain, &wire_p, &mut tv).unwrap();
-        sv.finish(&opening.pcs, &mut tv).unwrap();
+        sv.finish(&opening, &mut tv).unwrap();
 
         // Negative transparent test 1: forging `p0_hi` (while updating `final_out` so WordAnd rows hold!)
         // MUST be caught by IntMulCo (already fails MulGkr at prove time when product != 1).

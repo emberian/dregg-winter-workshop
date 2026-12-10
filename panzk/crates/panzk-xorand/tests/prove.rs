@@ -60,7 +60,7 @@ impl Setup {
         }
         v.run(&Skipping(self.co(), skip), sha, &mut t).map_err(|e| format!("{e:?}"))?;
         v.run(&self.wiring(h), wire, &mut t).map_err(|e| format!("{e:?}"))?;
-        v.finish(&opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+        v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
     }
 }
 

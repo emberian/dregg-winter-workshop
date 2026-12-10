@@ -166,7 +166,7 @@ fn main() {
                 t.absorb_ext(b"extra", &[extra_v]);
                 let claims: Vec<BinClaim> = vec![(out_pt, claims[0].value), (in_pt, claims[1].value), (z, extra_v)];
                 let t0 = Instant::now();
-                let (point, value) = dsig_compress::verify_batch(&claims, &decoded.batch, &mut t).unwrap();
+                let (point, value) = dsig_compress::verify_claim_batch(&claims, &decoded.batch, &mut t).unwrap();
                 let batch_ms = ms(t0);
                 let t0 = Instant::now();
                 let form = dsig_compress::verify_bridge(&point, value, params.bridge_l1, &decoded.bridge, &mut t).unwrap();

@@ -2847,7 +2847,7 @@ mod tests {
             sv.run(&alg_co, &p_alg, &mut tv).map_err(|_| ())?;
             sv.run(&word_co, &p_w, &mut tv).map_err(|_| ())?;
             sv.run(&link_co, &p_l, &mut tv).map_err(|_| ())?;
-            sv.finish(&op.pcs, &mut tv).map_err(|_| ())
+            sv.finish(&op, &mut tv).map_err(|_| ())
         };
 
         assert!(run(words.clone()).is_ok());
@@ -2926,7 +2926,7 @@ mod tests {
             let mut tv = BinTranscript::new(b"gf64-pack");
             let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"g", &mut tv).unwrap();
             sv.run(&co, &p, &mut tv).map_err(|_| ())?;
-            sv.finish(&op.pcs, &mut tv).map_err(|_| ())
+            sv.finish(&op, &mut tv).map_err(|_| ())
         };
         assert!(run(words.clone()).is_ok());
         let mut bad = words.clone();

@@ -2050,7 +2050,7 @@ mod tests {
             let v_prior = sv.take_claims();
             let v_uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &v_prior };
             sv.run(&v_uni, &u_proof, &mut tv).map_err(|_| ())?;
-            sv.finish(&op.pcs, &mut tv).map_err(|_| ())
+            sv.finish(&op, &mut tv).map_err(|_| ())
         };
 
         assert!(run(words.clone(), pub_word_val).is_ok());

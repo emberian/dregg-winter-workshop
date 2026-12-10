@@ -701,7 +701,7 @@ mod tests {
             let mut tv = BinTranscript::new(b"bs-test");
             let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"b", &mut tv).unwrap();
             sv.run(&uni, &proof, &mut tv).map_err(|_| ())?;
-            sv.finish(&op.pcs, &mut tv).map_err(|_| ())
+            sv.finish(&op, &mut tv).map_err(|_| ())
         };
 
         assert!(run(words.clone()).is_ok());

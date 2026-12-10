@@ -180,7 +180,7 @@ fn regression_forged_inner_proofs_are_rejected() {
 
 #[test]
 fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() {
-    use dsig_compress::{prove_batch, prove_bridge_with_masks, sample_bridge_masks};
+    use dsig_compress::{prove_claim_batch, prove_bridge_with_masks, sample_bridge_masks};
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
 
     let params = WrapParams::new(INSTANCES).unwrap();
@@ -214,7 +214,7 @@ fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() 
     assert_ne!(mle_eval_bits(&table, &claims[0].0), claims[0].1);
     assert_eq!(mle_eval_bits(&table, &claims[1].0), claims[1].1);
 
-    let (batch, point) = prove_batch(&table, &claims, &mut t).unwrap();
+    let (batch, point) = prove_claim_batch(&table, &claims, &mut t).unwrap();
     let (root, _, opening, bridge) = state
         .open_once(
             &params.akita,
@@ -356,7 +356,7 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
 
 #[test]
 fn regression_a_wrong_midpoint_is_rejected() {
-    use dsig_compress::{prove_batch, prove_bridge_with_masks, sample_bridge_masks, verify_batch, verify_bridge};
+    use dsig_compress::{prove_claim_batch, prove_bridge_with_masks, sample_bridge_masks, verify_claim_batch, verify_bridge};
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
     use dsig_lattice_pcs::verifier::verify_open_linear_with_mask;
 
@@ -413,7 +413,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
     assert!(wrong.iter().any(|&w| w));
     assert!(!wrong[0] && !wrong[3]);
 
-    let (batch, point) = prove_batch(&table, &lifted, &mut t).unwrap();
+    let (batch, point) = prove_claim_batch(&table, &lifted, &mut t).unwrap();
     let (root, _, opening, bridge) = state
         .open_once(
             &params.akita,
@@ -435,7 +435,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
     let masks2 = sample_bridge_masks(params.bridge_l2(), &mut rng);
     let state2 = commit_bits_packed_with_mask(&params.akita, &table, masks2, [0x23; 32]);
     let mut pt = BinTranscript::new(b"wrap-test/ablation");
-    let (batch, point) = prove_batch(&table, &io_only, &mut pt).unwrap();
+    let (batch, point) = prove_claim_batch(&table, &io_only, &mut pt).unwrap();
     let (root2, _, opening, bridge) = state2
         .open_once(
             &params.akita,
@@ -450,7 +450,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
         )
         .unwrap();
     let mut vt = BinTranscript::new(b"wrap-test/ablation");
-    let (vpoint, vvalue) = verify_batch(&io_only, &batch, &mut vt).unwrap();
+    let (vpoint, vvalue) = verify_claim_batch(&io_only, &batch, &mut vt).unwrap();
     let vform = verify_bridge(&vpoint, vvalue, params.bridge_l1, &bridge, &mut vt).unwrap();
     let vmc = BridgeMaskClaim { eta_powers: &vform.eta_powers, mask_eval: vform.mask_eval };
     verify_open_linear_with_mask(

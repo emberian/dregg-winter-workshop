@@ -17,7 +17,7 @@
 //!      commitments `t_i^{(r)} = F^{(r)} * W_i (mod p_r)` run with **additions only** (`0` leaf
 //!      muls, `0` leaf NTTs).
 //! 2. **`GF(2^320)` -> `GF(2^162)` Ring-Switching (`O(N)` Tensor Verifier)**:
-//!    - Coprocessor claims are batched to one `T~(r) = v in GF(2^320)` via [`crate::batch`].
+//!    - Coprocessor claims are batched to one `T~(r) = v in GF(2^320)` via [`dsig_slab::claim_batch`].
 //!    - A `[DP24]` ring-switching reduction sends `128` partial evaluations `S_0..S_127 in GF(2^320)`
 //!      (implicitly constraining `coeffs 128..162 == 0` mod 2 at `(r_col, r_row)` with zero extra
 //!      constraints) and runs ONE `(N - 7)`-round degree-2 sumcheck over `GF(2^162)` whose final
@@ -87,7 +87,7 @@ use dsig_slab::zk::{
 };
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
-use crate::batch::{BatchError, BatchProof, prove_batch, verify_batch};
+use dsig_slab::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch, verify_claim_batch};
 
 /// Canonical 4-byte wire magic prefix for [`SlabLaBinius71Proof::to_bytes`].
 pub const SLAB_LABINIUS71_MAGIC: [u8; 4] = *b"SLB1";
@@ -1703,7 +1703,7 @@ impl SlabLaBinius71Bytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabLaBinius71Proof {
     pub root: AkitaCommitment,
-    pub batch: BatchProof,
+    pub batch: ClaimBatchProof,
     pub ring_switch: RingSwitchProof,
     pub row_evals: Vec<Gf162>,
     pub blinded_parity: [i64; R243_DEG],
@@ -1717,7 +1717,7 @@ pub enum LaBinius71Error {
     Shape,
     /// Opening proof carries a commitment root different from the verifier's bound root.
     RootMismatch,
-    Batch(BatchError),
+    Batch(ClaimBatchError),
     RingSwitchLowCheck,
     RingSwitchFinalCheck,
     RowEvalMismatch,
@@ -1737,8 +1737,8 @@ pub enum LaBinius71Error {
     Client { index: usize, err: Box<LaBinius71Error> },
 }
 
-impl From<BatchError> for LaBinius71Error {
-    fn from(e: BatchError) -> Self {
+impl From<ClaimBatchError> for LaBinius71Error {
+    fn from(e: ClaimBatchError) -> Self {
         Self::Batch(e)
     }
 }
@@ -1806,7 +1806,7 @@ impl SlabLaBinius71Proof {
         let (root_b, rest) = rest.split_at_checked(params.shape.commit_wire_bytes())?;
         let root = AkitaCommitment::from_wire_bytes(params.shape.kappa_root, root_b)?;
         let (batch_b, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * BIN_EXT_BYTES)?;
-        let batch = BatchProof::from_bytes(params.bit_vars, batch_b)?;
+        let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch_b)?;
         let (rs_b, rest) = rest.split_at_checked(RingSwitchProof::byte_len_for(params.bit_vars))?;
         let ring_switch = RingSwitchProof::from_bytes(params.bit_vars, rs_b)?;
         let row_bytes_len = (params.shape.m_rows * R243_DEG).div_ceil(8);
@@ -2384,7 +2384,7 @@ fn prove_core(
     t.absorb(LABEL_OPEN, &commit.root.to_wire_bytes());
 
     // 1. Batch all `GF(2^320)` coprocessor claims into one `(r, v)`.
-    let (batch, r_point) = prove_batch(words, claims, t)?;
+    let (batch, r_point) = prove_claim_batch(words, claims, t)?;
 
     // 2. Build packed `GF(2^162)` leaves (`W mod 2`) and run `[DP24]` ring-switching.
     let n_leaves = s.m_rows * s.n_col;
@@ -2744,7 +2744,7 @@ pub fn verify_slab_labinius71(
     t.absorb(LABEL_OPEN, &proof.root.to_wire_bytes());
 
     // 1. Verify claim batching sumcheck over `GF(2^320)`.
-    let (r_point, v_val) = verify_batch(claims, &proof.batch, t)?;
+    let (r_point, v_val) = verify_claim_batch(claims, &proof.batch, t)?;
 
     // 2. Verify `[DP24]` ring-switching (`O(N)` tensor verifier).
     let (s_point, w_star) = verify_ring_switch(&r_point, v_val, &proof.ring_switch, t)?;
@@ -6599,7 +6599,7 @@ pub fn simulate_zk_binary_view(
 // Module-SIS rank and no-wraparound check made for `U` still holds for `k`.
 //
 // A shielded batch aggregation is NOT provided. It would need: (1) the `SLBZ` client front end
-// (masked sumcheck, masked `S` and `Y`, hiding Tier-0 parity) instead of `prove_batch`;
+// (masked sumcheck, masked `S` and `Y`, hiding Tier-0 parity) instead of `prove_claim_batch`;
 // (2) a `z` that is statistically simulatable over `Z` (Lyubashevsky-masked with rejection, bounds
 // resized); (3) an aggregator that never holds the Tier-0 commitments, their digits or a parity
 // unblinder (hiding Tier-0 commitments with masked openings, or per-client proofs of the CRT and
@@ -7052,7 +7052,7 @@ impl AggregatedClientCommitState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tier0ClientTranscript {
     pub root: AkitaCommitment,
-    pub batch: BatchProof,
+    pub batch: ClaimBatchProof,
     pub ring_switch: RingSwitchProof,
     pub row_evals: Vec<Gf162>,
     /// Exact integers `P_k = <z, beta_col>_k`, `|P_k| <= p_max_honest`; bit `k` of
@@ -7085,7 +7085,7 @@ impl Tier0ClientTranscript {
         let (root_b, rest) = bytes.split_at_checked(s.commit_wire_bytes())?;
         let root = AkitaCommitment::from_wire_bytes(s.kappa_root, root_b)?;
         let (batch_b, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * BIN_EXT_BYTES)?;
-        let batch = BatchProof::from_bytes(params.bit_vars, batch_b)?;
+        let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch_b)?;
         let (rs_b, rest) = rest.split_at_checked(RingSwitchProof::byte_len_for(params.bit_vars))?;
         let ring_switch = RingSwitchProof::from_bytes(params.bit_vars, rs_b)?;
         let row_bytes_len = (s.m_rows * R243_DEG).div_ceil(8);
@@ -7416,7 +7416,7 @@ pub fn submit_tier0_folded_opening(
     t.absorb(LABEL_AGG_OPEN, &params.descriptor());
     t.absorb(LABEL_AGG_OPEN, &commit.root.to_wire_bytes());
 
-    let (batch, r_point) = prove_batch(table.words, claims, t)?;
+    let (batch, r_point) = prove_claim_batch(table.words, claims, t)?;
     let n_leaves = s.m_rows * s.n_col;
     let leaves: Vec<Gf162> = (0..n_leaves)
         .map(|idx| Gf162::from_128_bits(table.words[2 * idx], table.words[2 * idx + 1]))
@@ -7567,7 +7567,7 @@ fn verify_tier0_client_transcript(
     t.absorb(LABEL_AGG_OPEN, &params.descriptor());
     t.absorb(LABEL_AGG_OPEN, &tr_client.root.to_wire_bytes());
 
-    let (r_point, v_claim) = verify_batch(claims, &tr_client.batch, t)?;
+    let (r_point, v_claim) = verify_claim_batch(claims, &tr_client.batch, t)?;
     let (s_point, w_eval) = verify_ring_switch(&r_point, v_claim, &tr_client.ring_switch, t)?;
     let beta_col = gf162_eq_table(&s_point[..s.l_col]);
     let alpha_row = gf162_eq_table(&s_point[s.l_col..]);

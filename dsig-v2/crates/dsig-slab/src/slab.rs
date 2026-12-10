@@ -1,9 +1,13 @@
 //! The batched opening: commit once, run coprocessors, open every claim together.
+//!
+//! With two claims or more, the opening first reduces them to one by the claim batch
+//! ([`crate::claim_batch`]), so the `BinPcs` opening always proves a single claim.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
+use crate::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch, verify_claim_batch};
 use crate::layout::{Layout, SegId};
 
 /// `m~(z) = v` on the whole table (`z.len() == layout.bit_vars()`).
@@ -33,7 +37,37 @@ pub enum SlabError<E> {
     /// A coprocessor returned a claim whose point is not a table point.
     ClaimShape,
     Pcs(BinPcsError),
+    /// The claim batch before the opening failed.
+    Batch(ClaimBatchError),
+    /// The opening names another commitment than the one bound.
+    Commitment,
     Coprocessor(E),
+}
+
+/// Why [`SlabVerifier::finish`] rejected an opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpeningError {
+    /// The opening's commitment is not the one the verifier bound.
+    Commitment,
+    /// A batch proof is missing (two claims or more), present (fewer), or fails.
+    Batch(ClaimBatchError),
+    Pcs(BinPcsError),
+}
+
+impl From<BinPcsError> for OpeningError {
+    fn from(e: BinPcsError) -> Self {
+        Self::Pcs(e)
+    }
+}
+
+impl<E> From<OpeningError> for SlabError<E> {
+    fn from(e: OpeningError) -> Self {
+        match e {
+            OpeningError::Commitment => Self::Commitment,
+            OpeningError::Batch(b) => Self::Batch(b),
+            OpeningError::Pcs(p) => Self::Pcs(p),
+        }
+    }
 }
 
 /// The prover's view of the committed table.
@@ -71,35 +105,80 @@ pub trait CoVerifier {
     fn verify(&self, layout: &Layout, proof: &Self::Proof, t: &mut BinTranscript) -> Result<Vec<Claim>, Self::Error>;
 }
 
-/// The root and the one opening of every claim.
+/// The root, the claim batch (with two claims or more) and the one `BinPcs` opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabOpening {
     pub commitment: BinCommitment,
+    pub batch: Option<ClaimBatchProof>,
     pub pcs: BinPcsProof,
 }
 
 impl SlabOpening {
-    const WIRE_TAG: &'static [u8; 4] = b"SPO1";
+    const WIRE_TAG: &'static [u8; 4] = b"SPO2";
 
     pub fn byte_len(&self) -> usize {
-        Self::WIRE_TAG.len() + dsig_field::keccak::DIGEST_BYTES + self.pcs.to_bytes().len()
+        Self::WIRE_TAG.len()
+            + dsig_field::keccak::DIGEST_BYTES
+            + 4
+            + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
+            + self.pcs.to_bytes().len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let pcs = self.pcs.to_bytes();
-        let mut out = Vec::with_capacity(Self::WIRE_TAG.len() + dsig_field::keccak::DIGEST_BYTES + pcs.len());
+        let mut out = Vec::with_capacity(self.byte_len());
         out.extend_from_slice(Self::WIRE_TAG);
         out.extend_from_slice(&self.commitment.root);
+        let rounds = self.batch.as_ref().map_or(0, |b| b.rounds.len());
+        out.extend_from_slice(&(rounds as u32).to_le_bytes());
+        if let Some(b) = &self.batch {
+            out.extend_from_slice(&b.to_bytes());
+        }
         out.extend_from_slice(&pcs);
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let (root_bytes, pcs_bytes) = rest.split_at_checked(dsig_field::keccak::DIGEST_BYTES)?;
+        let (root_bytes, rest) = rest.split_at_checked(dsig_field::keccak::DIGEST_BYTES)?;
         let commitment = BinCommitment { root: root_bytes.try_into().ok()? };
+        let (rounds, rest) = rest.split_at_checked(4)?;
+        let rounds = u32::from_le_bytes(rounds.try_into().ok()?) as usize;
+        let (batch, pcs_bytes) = if rounds == 0 {
+            (None, rest)
+        } else {
+            // A table has at most 40 variables (`Layout`).
+            if rounds > 40 {
+                return None;
+            }
+            let (b, rest) = rest.split_at_checked((2 * rounds + 1) * dsig_binfield::BIN_EXT_BYTES)?;
+            (Some(ClaimBatchProof::from_bytes(rounds, b)?), rest)
+        };
         let pcs = BinPcsProof::from_bytes(pcs_bytes)?;
-        Some(Self { commitment, pcs })
+        Some(Self { commitment, batch, pcs })
+    }
+}
+
+/// With two claims or more, batch them into one; the claims the `BinPcs` opening proves.
+fn consolidate(words: &[u64], claims: &[Claim], t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof>, Vec<Claim>), BinPcsError> {
+    if claims.len() < 2 {
+        return Ok((None, claims.to_vec()));
+    }
+    let start = std::time::Instant::now();
+    // The claims' shapes were checked as they were collected; a batch can only refuse a shape.
+    let (batch, point) = prove_claim_batch(words, claims, t).map_err(|_| BinPcsError::Claims)?;
+    if trace_enabled() {
+        trace("claim batch", start, format_args!("{} claims -> 1", claims.len()));
+    }
+    let value = batch.value;
+    Ok((Some(batch), vec![(point, value)]))
+}
+
+fn consolidated(claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
+    match (claims.len() >= 2, batch) {
+        (false, None) => Ok(claims.to_vec()),
+        (true, Some(b)) => Ok(vec![verify_claim_batch(claims, b, t).map_err(OpeningError::Batch)?]),
+        _ => Err(OpeningError::Batch(ClaimBatchError::Shape)),
     }
 }
 
@@ -203,12 +282,13 @@ impl SlabProver {
 
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
+        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
         let start = std::time::Instant::now();
-        let pcs = pcs::open(&self.params, &self.state, &self.claims, t)?;
+        let pcs = pcs::open(&self.params, &self.state, &claims, t)?;
         if trace_enabled() {
-            trace("open", start, format_args!("{} claims", self.claims.len()));
+            trace("open", start, format_args!("{} claims", claims.len()));
         }
-        Ok(SlabOpening { commitment: self.state.commitment().clone(), pcs })
+        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
 
     /// Open every collected claim together and also return each stage's `2^min(canopy_depth, height)`
@@ -218,14 +298,16 @@ impl SlabProver {
         canopy_depth: usize,
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening, Vec<Vec<dsig_field::keccak::Digest>>), BinPcsError> {
-        let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &self.claims, canopy_depth, t)?;
-        Ok((SlabOpening { commitment: self.state.commitment().clone(), pcs }, canopies))
+        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
+        let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &claims, canopy_depth, t)?;
+        Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
     }
 
     /// Open every collected claim together using an external consensus PoW payload.
     pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let pcs = pcs::open_with_external_pow(&self.params, &self.state, &self.claims, external_pow, t)?;
-        Ok(SlabOpening { commitment: self.state.commitment().clone(), pcs })
+        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
+        let pcs = pcs::open_with_external_pow(&self.params, &self.state, &claims, external_pow, t)?;
+        Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
 
     /// Append externally produced table claims (for example from a batch reduction).
@@ -318,17 +400,25 @@ impl SlabVerifier {
 
     /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
     /// coprocessor accepted is established.
-    pub fn finish(self, opening: &BinPcsProof, t: &mut BinTranscript) -> Result<(), BinPcsError> {
-        pcs::verify(&self.params, &self.commitment, &self.claims, opening, t)
+    pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        if opening.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        let claims = consolidated(&self.claims, opening.batch.as_ref(), t)?;
+        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
     }
 
     /// Check the one opening using an external consensus PoW payload.
     pub fn finish_with_external_pow(
         self,
-        opening: &BinPcsProof,
+        opening: &SlabOpening,
         external_pow: &[u8],
         t: &mut BinTranscript,
-    ) -> Result<(), BinPcsError> {
-        pcs::verify_with_external_pow(&self.params, &self.commitment, &self.claims, opening, external_pow, t)
+    ) -> Result<(), OpeningError> {
+        if opening.commitment != self.commitment {
+            return Err(OpeningError::Commitment);
+        }
+        let claims = consolidated(&self.claims, opening.batch.as_ref(), t)?;
+        Ok(pcs::verify_with_external_pow(&self.params, &self.commitment, &claims, &opening.pcs, external_pow, t)?)
     }
 }

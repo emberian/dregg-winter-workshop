@@ -1,7 +1,7 @@
 //! A committed `Keccak-GKR` or general `dsig-slab` proof whose table opening is one `Ring71` +
 //! Outer-Committed `LaBRADOR` + Exact-`l_2` Tail proof.
 //!
-//! 1. [`crate::batch`]: all `GF(2^320)` claims on the table become one claim `T~(r) = v`;
+//! 1. [`dsig_slab::claim_batch`]: all `GF(2^320)` claims on the table become one claim `T~(r) = v`;
 //! 2. [`crate::bridge`]: that claim crosses to `Fp61` via **blinded parity counts**
 //!    (`c' = c + 2 * m`, with fresh OS-random `m` bound inside `root`) leaving one linear form
 //!    on the committed bits plus a mask evaluation claim;
@@ -26,7 +26,7 @@ use dsig_lattice_pcs::prover::AkitaProof;
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
 
-use crate::batch::{BatchError, BatchProof, BinClaim, prove_batch, verify_batch};
+use dsig_slab::claim_batch::{ClaimBatchError, ClaimBatchProof, BinClaim, prove_claim_batch, verify_claim_batch};
 use crate::bridge::{
     BIN_BITS, BridgeError, BridgeProof, prove_bridge_with_masks, sample_bridge_masks, verify_bridge,
 };
@@ -174,7 +174,7 @@ impl WrapParams {
 pub struct WrappedProof {
     pub root: AkitaCommitment,
     pub gkr: GkrProof,
-    pub batch: BatchProof,
+    pub batch: ClaimBatchProof,
     pub bridge: BridgeProof,
     pub opening: AkitaProof,
 }
@@ -206,7 +206,7 @@ pub enum WrapError {
     /// Opening proof carries a commitment root different from the verifier's bound root.
     RootMismatch,
     Gkr(GkrError),
-    Batch(BatchError),
+    Batch(ClaimBatchError),
     Bridge(BridgeError),
     Opening(AkitaVerifyError),
     Proving(dsig_lattice_pcs::jl::ProveError),
@@ -218,8 +218,8 @@ impl From<GkrError> for WrapError {
     }
 }
 
-impl From<BatchError> for WrapError {
-    fn from(e: BatchError) -> Self {
+impl From<ClaimBatchError> for WrapError {
+    fn from(e: ClaimBatchError) -> Self {
         Self::Batch(e)
     }
 }
@@ -259,7 +259,7 @@ impl WrappedProof {
         let (gkr, rest) = rest.split_at_checked(gkr_len)?;
         let gkr = GkrProof::from_bytes(gkr)?;
         let (batch, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * dsig_binfield::BIN_EXT_BYTES)?;
-        let batch = BatchProof::from_bytes(params.bit_vars, batch)?;
+        let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch)?;
         let (bridge, rest) = rest.split_at_checked(BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()))?;
         let bridge = BridgeProof::from_bytes(params.bridge_l1, params.bridge_l2(), bridge)?;
         let opening = AkitaProof::from_bytes(&params.akita, ColumnKind::Bit, rest)?;
@@ -397,7 +397,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let (more, x) = extra(t, &stacked[..io_words], &outputs)?;
     claims.extend(lift_extra(params, more).map_err(E::from)?);
 
-    let (batch, point) = prove_batch(&stacked, &claims, t).map_err(WrapError::from)?;
+    let (batch, point) = prove_claim_batch(&stacked, &claims, t).map_err(WrapError::from)?;
     let (root, value, opening, (bridge, form_val)) = state
         .open_once(
             &params.akita,
@@ -436,7 +436,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
     let mut claims = boundary_claims(params, &root_bytes, &proof.gkr, t).map_err(E::from)?;
     claims.extend(lift_extra(params, extra(t)?).map_err(E::from)?);
 
-    let (point, value) = verify_batch(&claims, &proof.batch, t).map_err(WrapError::from)?;
+    let (point, value) = verify_claim_batch(&claims, &proof.batch, t).map_err(WrapError::from)?;
     let form =
         verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t).map_err(WrapError::from)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
@@ -556,7 +556,7 @@ impl SlabAkitaBytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlabAkitaProof {
     pub root: AkitaCommitment,
-    pub batch: BatchProof,
+    pub batch: ClaimBatchProof,
     pub bridge: BridgeProof,
     pub opening: AkitaProof,
 }
@@ -594,7 +594,7 @@ impl SlabAkitaProof {
         let (root, rest) = rest.split_at_checked(params.akita.commit_wire_bytes())?;
         let root = AkitaCommitment::from_wire_bytes(params.akita.shape.kappa_0, root)?;
         let (batch, rest) = rest.split_at_checked((2 * params.bit_vars + 1) * dsig_binfield::BIN_EXT_BYTES)?;
-        let batch = BatchProof::from_bytes(params.bit_vars, batch)?;
+        let batch = ClaimBatchProof::from_bytes(params.bit_vars, batch)?;
         let (bridge, rest) = rest.split_at_checked(BridgeProof::byte_len_for(params.bridge_l1, params.bridge_l2()))?;
         let bridge = BridgeProof::from_bytes(params.bridge_l1, params.bridge_l2(), bridge)?;
         let opening = AkitaProof::from_bytes(&params.akita, ColumnKind::Bit, rest)?;
@@ -671,7 +671,7 @@ pub fn prove_slab_akita(
     }
     t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
-    let (batch, point) = prove_batch(table.words, claims, t)?;
+    let (batch, point) = prove_claim_batch(table.words, claims, t)?;
     let (root, value, opening, (bridge, form_val)) = commit
         .state
         .open_once(
@@ -715,7 +715,7 @@ pub fn verify_slab_akita(
     }
     t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
-    let (point, value) = verify_batch(claims, &proof.batch, t)?;
+    let (point, value) = verify_claim_batch(claims, &proof.batch, t)?;
     let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(

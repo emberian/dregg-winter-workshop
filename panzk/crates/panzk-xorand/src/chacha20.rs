@@ -840,7 +840,7 @@ pub fn verify_chacha20_poly1305(
         verifier.run(co, pr, &mut t).map_err(|e| format!("{e:?}"))?;
     }
     verifier.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
-    verifier.finish(&proof.opening.pcs, &mut t).map_err(|e| format!("{e:?}"))
+    verifier.finish(&proof.opening, &mut t).map_err(|e| format!("{e:?}"))
 }
 
 fn zk_aead_layout(chacha_names: &[String], poly_names: &[String]) -> Result<Layout, String> {

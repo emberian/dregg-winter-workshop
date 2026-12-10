@@ -51,7 +51,7 @@ fn main() {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Qrom128, b"", &mut t).unwrap();
         v.run(&co, &sha, &mut t).unwrap();
         v.run(&wiring, &wire, &mut t).unwrap();
-        v.finish(&opening.pcs, &mut t).unwrap();
+        v.finish(&opening, &mut t).unwrap();
         vt.push(start.elapsed());
         bytes = [sha.byte_len(), wire.byte_len(), opening.byte_len()];
     }

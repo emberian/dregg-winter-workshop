@@ -1428,7 +1428,7 @@ pub fn verify_batch_nullifier_insert(
     plan.verify_coprocessors(&layout, "", &mut sv, &proof.co, &mut t)?;
     sv.run(&wiring, &proof.wiring, &mut t)
         .map_err(|e| GapNftError::Verify(format!("wiring: {e:?}")))?;
-    sv.finish(&proof.opening.pcs, &mut t)
+    sv.finish(&proof.opening, &mut t)
         .map_err(|e| GapNftError::Verify(format!("opening: {e:?}")))
 }
 

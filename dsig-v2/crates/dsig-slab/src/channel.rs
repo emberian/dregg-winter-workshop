@@ -2882,7 +2882,7 @@ mod tests {
             Err(SlabError::Coprocessor(e)) => return Err(e),
             Err(other) => panic!("unexpected verifier SlabError: {other:?}"),
         }
-        v.finish(&opening.pcs, &mut tv).unwrap();
+        v.finish(&opening, &mut tv).unwrap();
         Ok(proof)
     }
 
