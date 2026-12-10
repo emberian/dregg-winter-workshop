@@ -29,6 +29,7 @@ import Dsig.Piop.PiopSoundSat
 import Dsig.Piop.PiopSoundEval
 import Dsig.Piop.PiopSoundPhase2
 import Dsig.Tactics.FieldAlg
+import Dsig.Tactics.StdAxioms
 
 namespace Dsig.Piop.ZkSound
 
@@ -4106,24 +4107,14 @@ end ZkPhase2
 
 /-! ## 6. Axiom audit -/
 
-/-- info: 'Dsig.Piop.ZkSound.piop_zk_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms piop_zk_sound
+#assert_std_axioms piop_zk_sound
 
-/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms piop_zk_extract
+#assert_std_axioms piop_zk_extract
 
-/-- info: 'Dsig.Piop.ZkSound.piop_zk_sound_phase2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms piop_zk_sound_phase2
+#assert_std_axioms piop_zk_sound_phase2
 
-/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract_phase2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms piop_zk_extract_phase2
+#assert_std_axioms piop_zk_extract_phase2
 
-/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract_phase2_exists' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms piop_zk_extract_phase2_exists
+#assert_std_axioms piop_zk_extract_phase2_exists
 
 end Dsig.Piop.ZkSound

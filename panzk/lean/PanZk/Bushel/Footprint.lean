@@ -1,4 +1,5 @@
 import PanZk.Bushel.Examples
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.Footprint` — openable state and the fields an operation touches
 
@@ -774,9 +775,9 @@ theorem tab_settle_roll_commute (base : Nat) (p : TabParams) (c₁ c₂ : AuthCt
       simp [Footprint.touched, tabFootprint, tabReads, tabWrites] at h₁ h₂
       omega) w
 
-#print axioms disjoint_rw_footprints_commute
-#print axioms mfold_binding
-#print axioms updateFields_sound
-#print axioms tab_settle_roll_commute
+#assert_std_axioms disjoint_rw_footprints_commute
+#assert_std_axioms mfold_binding
+#assert_std_axioms updateFields_sound
+#assert_std_axioms tab_settle_roll_commute
 
 end PanZk.Bushel

@@ -2,6 +2,7 @@ import PanZk.Compile.Correct
 import PanZk.Zkvm.BinaryCircuit
 import PanZk.Tactics.RegionSimp
 import Dsig.Piop.Twist
+import Dsig.Tactics.StdAxioms
 
 /-! # First-class Twist-RAM event lowering (`O(1)` per memory access)
 
@@ -2471,14 +2472,8 @@ theorem twist_gate_count_beats_mux :
 
 end PanZk.Compile.TwistRam
 
-/-- info: 'PanZk.Compile.TwistRam.twistRam_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.Compile.TwistRam.twistRam_sound
+#assert_std_axioms PanZk.Compile.TwistRam.twistRam_sound
 
-/-- info: 'PanZk.Compile.TwistRam.twistRam_binary_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.Compile.TwistRam.twistRam_binary_sound
+#assert_std_axioms PanZk.Compile.TwistRam.twistRam_binary_sound
 
-/-- info: 'PanZk.Compile.TwistRam.twistRam_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms PanZk.Compile.TwistRam.twistRam_complete
+#assert_std_axioms PanZk.Compile.TwistRam.twistRam_complete

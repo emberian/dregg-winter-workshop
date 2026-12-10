@@ -435,17 +435,17 @@ theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
 end SheetpanOpening
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_rbr_error_le_192 | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_classical128_pow_sound | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_queries_208_minimal | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_pow_required_for_q208 | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_step_error_le_184 | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.encodeFramed_inj | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed]
-[IACR-AUDIT PASS] Dsig.Spine.framed_xof_binding_or_collision | axioms: [none] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed, param:Xof]
-[IACR-AUDIT PASS] Dsig.Spine.unframed_concat_allows_boundary_ambiguity | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_q_query_union_bound | axioms: [propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_rbr_error_le_192 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_classical128_pow_sound | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_queries_208_minimal | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_pow_required_for_q208 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_step_error_le_184 | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.encodeFramed_inj | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed]
+[IACR-AUDIT PASS] Dsig.Spine.framed_xof_binding_or_collision | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed, param:Xof]
+[IACR-AUDIT PASS] Dsig.Spine.unframed_concat_allows_boundary_ambiguity | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_q_query_union_bound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

@@ -1,4 +1,5 @@
 import Hfhss.ScalarOneHot
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Binding a DPF spline key to its authenticated mask position (`MaskBinding.lean`)
@@ -667,94 +668,50 @@ end MaskBinding
 
 /-! Axiom audit: only `propext`, `Quot.sound`, `Classical.choice`. -/
 
-/-- info: 'Hfhss.FinFieldSpec.pow_inj_of_primitive' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.pow_inj_of_primitive
+#assert_std_axioms Hfhss.FinFieldSpec.pow_inj_of_primitive
 
-/-- info: 'Hfhss.FinFieldSpec.pow_eq_one_iff' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.pow_eq_one_iff
+#assert_std_axioms Hfhss.FinFieldSpec.pow_eq_one_iff
 
-/-- info: 'Hfhss.FinFieldSpec.mask_binding_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.mask_binding_sound
+#assert_std_axioms Hfhss.FinFieldSpec.mask_binding_sound
 
-/-- info: 'Hfhss.FinFieldSpec.mask_binding_sound_alpha' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.mask_binding_sound_alpha
+#assert_std_axioms Hfhss.FinFieldSpec.mask_binding_sound_alpha
 
-/-- info: 'Hfhss.FinFieldSpec.vector_mask_binding_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.vector_mask_binding_sound
+#assert_std_axioms Hfhss.FinFieldSpec.vector_mask_binding_sound
 
-/-- info: 'Hfhss.MaskBinding.omega4096_eq_gen_pow' does not depend on any axioms -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.omega4096_eq_gen_pow
+#assert_std_axioms Hfhss.MaskBinding.omega4096_eq_gen_pow
 
-/-- info: 'Hfhss.MaskBinding.omega4096_pow_4096' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.omega4096_pow_4096
+#assert_std_axioms Hfhss.MaskBinding.omega4096_pow_4096
 
-/-- info: 'Hfhss.MaskBinding.omega4096_pow_2048' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.omega4096_pow_2048
+#assert_std_axioms Hfhss.MaskBinding.omega4096_pow_2048
 
-/-- info: 'Hfhss.MaskBinding.omegaK_primitive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.omegaK_primitive
+#assert_std_axioms Hfhss.MaskBinding.omegaK_primitive
 
-/-- info: 'Hfhss.MaskBinding.omegaK_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.omegaK_injective
+#assert_std_axioms Hfhss.MaskBinding.omegaK_injective
 
-/-- info: 'Hfhss.MaskBinding.mask_binding_sound_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.mask_binding_sound_fp61
+#assert_std_axioms Hfhss.MaskBinding.mask_binding_sound_fp61
 
-/-- info: 'Hfhss.MaskBinding.rejects_shifted_alpha_passes_one_hot_fails_binding' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.rejects_shifted_alpha_passes_one_hot_fails_binding
+#assert_std_axioms Hfhss.MaskBinding.rejects_shifted_alpha_passes_one_hot_fails_binding
 
-/-- info: 'Hfhss.MaskBinding.rejects_vector_payload_wrong_power' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.rejects_vector_payload_wrong_power
+#assert_std_axioms Hfhss.MaskBinding.rejects_vector_payload_wrong_power
 
 
-/-- info: 'Hfhss.MaskBinding.bits_tie_top_eq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.bits_tie_top_eq
+#assert_std_axioms Hfhss.MaskBinding.bits_tie_top_eq
 
-/-- info: 'Hfhss.MaskBinding.bits_tie_low_eq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.bits_tie_low_eq
+#assert_std_axioms Hfhss.MaskBinding.bits_tie_low_eq
 
-/-- info: 'Hfhss.MaskBinding.wProd_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.wProd_eq
+#assert_std_axioms Hfhss.MaskBinding.wProd_eq
 
-/-- info: 'Hfhss.MaskBinding.mask_bound_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.mask_bound_key
+#assert_std_axioms Hfhss.MaskBinding.mask_bound_key
 
-/-- info: 'Hfhss.MaskBinding.rejects_nonbit_breaks_uniqueness' does not depend on any axioms -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.rejects_nonbit_breaks_uniqueness
+#assert_std_axioms Hfhss.MaskBinding.rejects_nonbit_breaks_uniqueness
 
-/-- info: 'Hfhss.MaskBinding.mask_bound_payload_of_support' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.mask_bound_payload_of_support
+#assert_std_axioms Hfhss.MaskBinding.mask_bound_payload_of_support
 
 
-/-- info: 'Hfhss.MaskBinding.mask_bound_payload' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.mask_bound_payload
+#assert_std_axioms Hfhss.MaskBinding.mask_bound_payload
 
-/-- info: 'Hfhss.FinFieldSpec.vector_support_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.vector_support_sound
+#assert_std_axioms Hfhss.FinFieldSpec.vector_support_sound
 
-/-- info: 'Hfhss.FinFieldSpec.lambda_keeps_entry' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs (whitespace := lax) in
-#print axioms Hfhss.FinFieldSpec.lambda_keeps_entry
+#assert_std_axioms Hfhss.FinFieldSpec.lambda_keeps_entry
 
 end Hfhss

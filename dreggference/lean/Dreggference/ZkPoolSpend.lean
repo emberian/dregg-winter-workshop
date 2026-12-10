@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Tactics
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `DRGPVLT4` Zero-Knowledge Pool Spend Gate (`PQVERF02` Receipt Verification)
@@ -815,40 +816,20 @@ theorem checkpoint_eviction_requires_4096_deposits {j n : Nat}
 
 /-! ## 6. Pinned Axiom Audit (`#guard_msgs`) -/
 
-/-- info: 'Dreggference.ZkPoolSpend.poolVault_encoded_length' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms poolVault_encoded_length
+#assert_std_axioms poolVault_encoded_length
 
-/-- info: 'Dreggference.ZkPoolSpend.poolNullifier_encoded_length' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms poolNullifier_encoded_length
+#assert_std_axioms poolNullifier_encoded_length
 
-/-- info: 'Dreggference.ZkPoolSpend.poolOpenClaim_encode_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms poolOpenClaim_encode_injective
+#assert_std_axioms poolOpenClaim_encode_injective
 
-/-- info: 'Dreggference.ZkPoolSpend.zkPoolSpend_requires_pinned_verifier_and_vk' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms zkPoolSpend_requires_pinned_verifier_and_vk
+#assert_std_axioms zkPoolSpend_requires_pinned_verifier_and_vk
 
-/-- info: 'Dreggference.ZkPoolSpend.zkPoolSpend_cross_program_replay_rejected' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms zkPoolSpend_cross_program_replay_rejected
+#assert_std_axioms zkPoolSpend_cross_program_replay_rejected
 
-/-- info: 'Dreggference.ZkPoolSpend.zkPoolSpend_nullifier_single_use' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms zkPoolSpend_nullifier_single_use
+#assert_std_axioms zkPoolSpend_nullifier_single_use
 
-/-- info: 'Dreggference.ZkPoolSpend.zkPoolSpend_liability_conserved' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms zkPoolSpend_liability_conserved
+#assert_std_axioms zkPoolSpend_liability_conserved
 
-/-- info: 'Dreggference.ZkPoolSpend.checkpoint_eviction_requires_4096_deposits' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms checkpoint_eviction_requires_4096_deposits
+#assert_std_axioms checkpoint_eviction_requires_4096_deposits
 
 end Dreggference.ZkPoolSpend

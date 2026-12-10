@@ -398,15 +398,15 @@ theorem no_collision_on_trace_satisfiable_for_compressing_hash :
 /-! ## 5. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
-info: [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_exact_residual | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_view_hiding | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.zero_sum_mask_view_hiding | axioms: [propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_catches_single_deviator | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.DarkCoord.CollabProverPrivacy.HasHashCollision, Dsig.DarkCoord.CollabProverPrivacy.viewCompareTrace, param:H, param:own, param:recv, param:trueVal]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_tamper_yields_hash_collision | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [param:H, param:own, param:recv, param:trueVal]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.reused_mask_u_reveals_secret_vector | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Crypto.OuterWrap.vadd, Dsig.DarkCoord.CollabProverPrivacy.vscale]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.compressing_hash_not_globally_injective | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.no_collision_on_trace_satisfiable_for_compressing_hash | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_exact_residual | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_view_hiding | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.zero_sum_mask_view_hiding | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_sound | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_catches_single_deviator | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.DarkCoord.CollabProverPrivacy.HasHashCollision, Dsig.DarkCoord.CollabProverPrivacy.viewCompareTrace, param:H, param:own, param:recv, param:trueVal]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_tamper_yields_hash_collision | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [param:H, param:own, param:recv, param:trueVal]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.reused_mask_u_reveals_secret_vector | axioms: std | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Crypto.OuterWrap.vadd, Dsig.DarkCoord.CollabProverPrivacy.vscale]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.compressing_hash_not_globally_injective | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.no_collision_on_trace_satisfiable_for_compressing_hash | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

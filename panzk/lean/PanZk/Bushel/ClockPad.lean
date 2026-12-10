@@ -1,4 +1,5 @@
 import PanZk.Bushel.Compiler
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.ClockPad` — synthesised clock padding for `BushelProg`
 
@@ -398,7 +399,7 @@ theorem progOpCert (B : BushelSpec) (sg : ProgSig) (bucket : EnvelopeBucket) (p 
     unfold OpSource.outSt OpSource.image
     cases B.step? c q s o <;> rfl
 
-#print axioms padToBucket_exact_fuel_all_paths
-#print axioms progOpCert
+#assert_std_axioms padToBucket_exact_fuel_all_paths
+#assert_std_axioms progOpCert
 
 end PanZk.Bushel

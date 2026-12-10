@@ -830,12 +830,12 @@ theorem tropical_no_walk_rejected {logEdges logNodes logRange : Nat}
     ¬ Sat (compileTropicalDualDescriptor logEdges logNodes logRange) pub w :=
   fun hsat => hno (compileTropicalDualDescriptor_sound hE hN hR1 hR24 pub w hsat).1
 
-/-- info: [IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.flow_extract_path | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.compileTropicalDualDescriptor_cert | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.compileTropicalDualDescriptor, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.compileTropicalDualDescriptor_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.compileTropicalDualDescriptor, Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropicalDualE16V8_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
-[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropical_suboptimal_claim_rejected | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Emit.Certs.TropicalSound.tropicalCost, Dsig.Emit.Certs.TropicalSound.tropicalGoal, Dsig.Emit.Certs.TropicalSound.tropicalGraph, Dsig.Emit.Certs.TropicalSound.tropicalSrc, Dsig.Kripke.Walk]
-[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropical_no_walk_rejected | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.TropicalSound.tropicalCost, Dsig.Emit.Certs.TropicalSound.tropicalGoal, Dsig.Emit.Certs.TropicalSound.tropicalGraph, Dsig.Emit.Certs.TropicalSound.tropicalSrc, Dsig.Kripke.Walk] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.flow_extract_path | axioms: std | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.compileTropicalDualDescriptor_cert | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.compileTropicalDualDescriptor, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.compileTropicalDualDescriptor_sound | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.compileTropicalDualDescriptor, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropicalDualE16V8_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropical_suboptimal_claim_rejected | axioms: std | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Emit.Certs.TropicalSound.tropicalCost, Dsig.Emit.Certs.TropicalSound.tropicalGoal, Dsig.Emit.Certs.TropicalSound.tropicalGraph, Dsig.Emit.Certs.TropicalSound.tropicalSrc, Dsig.Kripke.Walk]
+[IACR-AUDIT PASS] Dsig.Emit.Certs.TropicalSound.tropical_no_walk_rejected | axioms: std | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.Emit.Certs.TropicalSound.tropicalCost, Dsig.Emit.Certs.TropicalSound.tropicalGoal, Dsig.Emit.Certs.TropicalSound.tropicalGraph, Dsig.Emit.Certs.TropicalSound.tropicalSrc, Dsig.Kripke.Walk] -/
 #guard_msgs in
 #audit_iacr_theorems [
   flow_extract_path,

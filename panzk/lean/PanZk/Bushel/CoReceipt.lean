@@ -5,6 +5,7 @@ import PanZk.Bushel.Spec
 import PanZk.Bushel.Modality
 import PanZk.Bushel.SpineBridge
 import PanZk.Layerless.SpineTransition
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PanZk.Bushel.CoReceipt` — Asynchronous Two-Party Co-Receipt (`PendingForm`) Assembly
@@ -923,64 +924,26 @@ theorem spineStep_carries_batchCoReceipt {P : SpineParams} {s s' : NecessityStat
 
 /-! ## 6. Axiom Audit -/
 
-/--
-info: 'PanZk.Bushel.coReceipt_assembles_balanced_mixedJoint' depends on axioms: [propext, Quot.sound]
--/
-#guard_msgs in
-#print axioms coReceipt_assembles_balanced_mixedJoint
+#assert_std_axioms coReceipt_assembles_balanced_mixedJoint
 
-/--
-info: 'PanZk.Bushel.coReceipt_blind_assembly_sound_or_collision' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms coReceipt_blind_assembly_sound_or_collision
+#assert_std_axioms coReceipt_blind_assembly_sound_or_collision
 
-/--
-info: 'PanZk.Bushel.spineStep_carries_coReceipt' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms spineStep_carries_coReceipt
+#assert_std_axioms spineStep_carries_coReceipt
 
-/--
-info: 'PanZk.Layerless.Spine.mortal_nf_no_double_spend_while_live' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Layerless.Spine.mortal_nf_no_double_spend_while_live
+#assert_std_axioms PanZk.Layerless.Spine.mortal_nf_no_double_spend_while_live
 
-/--
-info: 'PanZk.Layerless.Spine.evicted_mortal_nf_unreplayable' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Layerless.Spine.evicted_mortal_nf_unreplayable
+#assert_std_axioms PanZk.Layerless.Spine.evicted_mortal_nf_unreplayable
 
-/--
-info: 'PanZk.Layerless.Spine.cutEliminateBatch_conserves' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.Layerless.Spine.cutEliminateBatch_conserves
+#assert_std_axioms PanZk.Layerless.Spine.cutEliminateBatch_conserves
 
-/--
-info: 'PanZk.Bushel.coReceipt_capHandoff_atomic_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms coReceipt_capHandoff_atomic_sound
+#assert_std_axioms coReceipt_capHandoff_atomic_sound
 
-/--
-info: 'PanZk.Bushel.coReceipt_capHandoff_preserves_confinement' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms coReceipt_capHandoff_preserves_confinement
+#assert_std_axioms coReceipt_capHandoff_preserves_confinement
 
-/--
-info: 'PanZk.Bushel.tooth_coreceipt_handoff_salt_mismatch_collision' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms tooth_coreceipt_handoff_salt_mismatch_collision
+#assert_std_axioms tooth_coreceipt_handoff_salt_mismatch_collision
 
-#print axioms batchCoReceipt_conserves_and_zero_leakage
-#print axioms spineStep_carries_batchCoReceipt
-#print axioms batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
+#assert_std_axioms batchCoReceipt_conserves_and_zero_leakage
+#assert_std_axioms spineStep_carries_batchCoReceipt
+#assert_std_axioms batchCoReceipt_matcher_fee_conserves_and_enforces_maker_policies
 
 end PanZk.Bushel

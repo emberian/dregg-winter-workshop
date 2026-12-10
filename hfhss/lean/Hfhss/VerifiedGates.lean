@@ -1,5 +1,6 @@
 import Hfhss.Tactics
 import Hfhss.AuthenticatedShares
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Verified nonlinear gates of the 3-custodian Bonsai path (`VerifiedGates.lean`)
@@ -252,30 +253,16 @@ end VerifiedGates
 
 end Hfhss
 
-/-- info: 'Hfhss.VerifiedGates.trunc_lin_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.trunc_lin_exact
+#assert_std_axioms Hfhss.VerifiedGates.trunc_lin_exact
 
-/-- info: 'Hfhss.VerifiedGates.range_check_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.range_check_sound
+#assert_std_axioms Hfhss.VerifiedGates.range_check_sound
 
-/-- info: 'Hfhss.VerifiedGates.range_out_of_domain_hi' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.range_out_of_domain_hi
+#assert_std_axioms Hfhss.VerifiedGates.range_out_of_domain_hi
 
-/-- info: 'Hfhss.VerifiedGates.range_out_of_domain_lo' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.range_out_of_domain_lo
+#assert_std_axioms Hfhss.VerifiedGates.range_out_of_domain_lo
 
-/-- info: 'Hfhss.VerifiedGates.carry_classes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.carry_classes
+#assert_std_axioms Hfhss.VerifiedGates.carry_classes
 
-/-- info: 'Hfhss.FinFieldSpec.root_poly_zero' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms Hfhss.FinFieldSpec.root_poly_zero
+#assert_std_axioms Hfhss.FinFieldSpec.root_poly_zero
 
-/-- info: 'Hfhss.VerifiedGates.rejects_range_tuple_sacrifice' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.VerifiedGates.rejects_range_tuple_sacrifice
+#assert_std_axioms Hfhss.VerifiedGates.rejects_range_tuple_sacrifice

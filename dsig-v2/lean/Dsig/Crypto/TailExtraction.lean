@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 /-!
 # `Dsig.Crypto.TailExtraction` — the extraction loss of a JL-bounded fold in the exact-l2 tail
 
@@ -784,24 +785,14 @@ theorem standard128_slb_union_bound :
 example : (List.range 3).map (conv 3 (-1) (fun i => if i ≤ 1 then 1 else 0) (fun i => if i = 0 ∨ i = 2 then 1 else 0))
     = [0, 1, 1] := by decide
 
-/-- info: 'Dsig.Crypto.TailExtraction.sis_rank_ring71_tiers_everyday80' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sis_rank_ring71_tiers_everyday80
+#assert_std_axioms sis_rank_ring71_tiers_everyday80
 
-/-- info: 'Dsig.Crypto.TailExtraction.sis_rank_ring71_tiers_standard128' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sis_rank_ring71_tiers_standard128
+#assert_std_axioms sis_rank_ring71_tiers_standard128
 
-/-- info: 'Dsig.Crypto.TailExtraction.sisRankOk71_standard128_imp_everyday80' does not depend on any axioms -/
-#guard_msgs in
-#print axioms sisRankOk71_standard128_imp_everyday80
+#assert_std_axioms sisRankOk71_standard128_imp_everyday80
 
-/-- info: 'Dsig.Crypto.TailExtraction.standard128_chal30_11_soundness_and_op2' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms standard128_chal30_11_soundness_and_op2
+#assert_std_axioms standard128_chal30_11_soundness_and_op2
 
-/-- info: 'Dsig.Crypto.TailExtraction.standard128_slb_union_bound' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms standard128_slb_union_bound
+#assert_std_axioms standard128_slb_union_bound
 
 end Dsig.Crypto.TailExtraction

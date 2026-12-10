@@ -4,6 +4,7 @@ import Hfhss.RnsTruncation
 import Hfhss.DarkPouw
 import Hfhss.WeightRandomizer
 import Hfhss.GdnChunk
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Low-Round Two-Plane 3PC Soundness, `Ext2P61`/`Ext2M61` Batched MACs, Parallel-Prefix GDN Scan, & 2-Step Newton `rsqrt`
@@ -2994,118 +2995,56 @@ end Ext2FieldsAndBatchMac
 #audit_hfhss_theorem ext2_two_plane_batch_mac_joint_sound
 #audit_hfhss_theorem rejects_product_ring_batch_weight_zero_divisor
 
-/-- info: 'Hfhss.TwoPlane3pcSound.product_ring_scalar_mac_zero_divisor_bound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms product_ring_scalar_mac_zero_divisor_bound
+#assert_std_axioms product_ring_scalar_mac_zero_divisor_bound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.scalar_mac_zero_divisor_forgery' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms scalar_mac_zero_divisor_forgery
+#assert_std_axioms scalar_mac_zero_divisor_forgery
 
-/-- info: 'Hfhss.TwoPlane3pcSound.ext2_product_mac_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms ext2_product_mac_sound
+#assert_std_axioms ext2_product_mac_sound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.gl2_coupled_mac_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms gl2_coupled_mac_sound
+#assert_std_axioms gl2_coupled_mac_sound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.affine_step_assoc' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms affine_step_assoc
+#assert_std_axioms affine_step_assoc
 
-/-- info: 'Hfhss.TwoPlane3pcSound.gdn_prefix_scan_eq_sequential' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms gdn_prefix_scan_eq_sequential
+#assert_std_axioms gdn_prefix_scan_eq_sequential
 
-/-- info: 'Hfhss.TwoPlane3pcSound.gdn_affine_step_matches_delta_rule' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms gdn_affine_step_matches_delta_rule
+#assert_std_axioms gdn_affine_step_matches_delta_rule
 
-/-- info: 'Hfhss.TwoPlane3pcSound.gdn_balanced_prefix_48_depth' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms gdn_balanced_prefix_48_depth
+#assert_std_axioms gdn_balanced_prefix_48_depth
 
-/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_residual_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms newton_rsqrt_two_step_residual_bound
+#assert_std_axioms newton_rsqrt_two_step_residual_bound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_rel_err_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms newton_rsqrt_two_step_rel_err_bound
+#assert_std_axioms newton_rsqrt_two_step_rel_err_bound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_twosided_rel_err_bound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms newton_rsqrt_two_step_twosided_rel_err_bound
+#assert_std_axioms newton_rsqrt_two_step_twosided_rel_err_bound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.u2_sub_3_no_root_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms u2_sub_3_no_root_fp61
+#assert_std_axioms u2_sub_3_no_root_fp61
 
-/-- info: 'Hfhss.TwoPlane3pcSound.i2_add_1_no_root_fm61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms i2_add_1_no_root_fm61
+#assert_std_axioms i2_add_1_no_root_fm61
 
-/-- info: 'Hfhss.TwoPlane3pcSound.neg_one_qnr_mod_m61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms neg_one_qnr_mod_m61
+#assert_std_axioms neg_one_qnr_mod_m61
 
-/-- info: 'Hfhss.TwoPlane3pcSound.quad_irreducible_of_no_root' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms quad_irreducible_of_no_root
+#assert_std_axioms quad_irreducible_of_no_root
 
-/-- info: 'Hfhss.TwoPlane3pcSound.u2_sub_3_irreducible_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms u2_sub_3_irreducible_fp61
+#assert_std_axioms u2_sub_3_irreducible_fp61
 
-/-- info: 'Hfhss.TwoPlane3pcSound.i2_add_1_irreducible_fm61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms i2_add_1_irreducible_fm61
+#assert_std_axioms i2_add_1_irreducible_fm61
 
-/-- info: 'Hfhss.TwoPlane3pcSound.normExt2P61_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms normExt2P61_ne_zero
+#assert_std_axioms normExt2P61_ne_zero
 
-/-- info: 'Hfhss.TwoPlane3pcSound.normExt2M61_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms normExt2M61_ne_zero
+#assert_std_axioms normExt2M61_ne_zero
 
-/-- info: 'Hfhss.TwoPlane3pcSound.p61_sq_gt_two_pow_121_97' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms p61_sq_gt_two_pow_121_97
+#assert_std_axioms p61_sq_gt_two_pow_121_97
 
-/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_mac_tot_eq_lincomb' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms ext2_batch_mac_tot_eq_lincomb
+#assert_std_axioms ext2_batch_mac_tot_eq_lincomb
 
-/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_mac_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms ext2_batch_mac_complete
+#assert_std_axioms ext2_batch_mac_complete
 
-/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_lincomb_sound_lt_2pow_neg121_97' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms ext2_batch_lincomb_sound_lt_2pow_neg121_97
+#assert_std_axioms ext2_batch_lincomb_sound_lt_2pow_neg121_97
 
-/-- info: 'Hfhss.TwoPlane3pcSound.corrupt_custodian_verify_eq_committed_lincomb' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms corrupt_custodian_verify_eq_committed_lincomb
+#assert_std_axioms corrupt_custodian_verify_eq_committed_lincomb
 
-/-- info: 'Hfhss.TwoPlane3pcSound.ext2_two_plane_batch_mac_joint_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms ext2_two_plane_batch_mac_joint_sound
+#assert_std_axioms ext2_two_plane_batch_mac_joint_sound
 
-/-- info: 'Hfhss.TwoPlane3pcSound.rejects_product_ring_batch_weight_zero_divisor' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms rejects_product_ring_batch_weight_zero_divisor
+#assert_std_axioms rejects_product_ring_batch_weight_zero_divisor
 
 end Hfhss.TwoPlane3pcSound

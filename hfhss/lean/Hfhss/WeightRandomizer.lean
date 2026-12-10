@@ -1,5 +1,6 @@
 import Hfhss.DarkPouw
 import Hfhss.Tactics
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `PTQ1_0`-Native Weight Binding & Matrix-Rank Admissibility (`WeightRandomizer.lean`)
@@ -465,53 +466,23 @@ theorem perm_offdiag_block_hasRankLe_10 [Semiring R] (π : Fin 128 → Fin 128) 
 
 end Hfhss.DarkPouw.WeightRandomizer
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
 
-/--
-info: 'Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
 
-/--
-info: 'Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.kronecker_unfolding_hasRankLe_one
 
-/--
-info: 'Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven
+#assert_std_axioms Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven
 
 #audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.perm_offdiag_block_hasRankLe_10
 #audit_hfhss_theorem Hfhss.DarkPouw.WeightRandomizer.diag_plus_rank1_offdiag_hasRankLe_one

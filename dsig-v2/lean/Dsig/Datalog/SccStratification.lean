@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 
 /-!
 # `Dsig.Datalog.SccStratification` — checked stratum assignments and perfect-model exactness
@@ -112,8 +113,7 @@ theorem no_negative_cycle (pred : α → PredId P) (stratum : PredId P → Nat)
     (p : PredId P) : ¬ Reach pred prog p p true := fun h =>
   Nat.lt_irrefl _ ((reach_stratum pred stratum prog hok h).2 rfl)
 
-/-- info: 'Dsig.Datalog.SccStratification.no_negative_cycle' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms no_negative_cycle
+#assert_std_axioms no_negative_cycle
 
 /-! ## 2. Saturation of one rule group -/
 
@@ -331,8 +331,7 @@ theorem stratum_permanence [DecidableEq α] (pred : α → PredId P) (stratum : 
       rw [stage_other pred stratum prog n _ a hne]
       exact ih h
 
-/-- info: 'Dsig.Datalog.SccStratification.stratum_permanence' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms stratum_permanence
+#assert_std_axioms stratum_permanence
 
 /-- **Negated premises stay as evaluated.** Under an accepted assignment, a negated premise `b`
 of a rule with head stratum `s` has, at every stage from `s` on (so in particular in the final
@@ -347,8 +346,7 @@ theorem negated_premise_stable [DecidableEq α] (pred : α → PredId P)
   stratum_permanence pred stratum prog b
     (((checkSccStratification_iff pred stratum prog).mp hok r hr).2 b hb) hn
 
-/-- info: 'Dsig.Datalog.SccStratification.negated_premise_stable' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms negated_premise_stable
+#assert_std_axioms negated_premise_stable
 
 theorem all_congr_mem {β : Type} (f g : β → Bool) :
     ∀ l : List β, (∀ x ∈ l, f x = g x) → l.all f = l.all g
@@ -375,8 +373,7 @@ theorem fires_final [DecidableEq α] (pred : α → PredId P) (stratum : PredId 
   unfold fires
   rw [all_congr_mem _ _ r.pos hp, all_congr_mem _ _ r.neg hq]
 
-/-- info: 'Dsig.Datalog.SccStratification.fires_final' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms fires_final
+#assert_std_axioms fires_final
 
 /-! ## 4. Perfect-model exactness -/
 
@@ -456,8 +453,7 @@ theorem evalStrat_stable [DecidableEq α] (pred : α → PredId P) (stratum : Pr
       rw [stratum_permanence pred stratum prog r.head (Nat.lt_succ_self _) hs]
       exact hhead
 
-/-- info: 'Dsig.Datalog.SccStratification.evalStrat_stable' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms evalStrat_stable
+#assert_std_axioms evalStrat_stable
 
 /-- If two interpretations agree below stratum `n`, derivations of atoms of stratum `≤ n`
 transfer from the reduct by one to the reduct by the other. -/
@@ -506,8 +502,7 @@ theorem stable_unique (pred : α → PredId P) (stratum : PredId P → Nat) (pro
       rw [hma] at this
       exact Bool.noConfusion this
 
-/-- info: 'Dsig.Datalog.SccStratification.stable_unique' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms stable_unique
+#assert_std_axioms stable_unique
 
 /-- **Perfect-model exactness.** Under an accepted assignment with strata `≤ S`, the stratified
 evaluator's result is the one stable model: any stable model equals it. -/
@@ -519,8 +514,7 @@ theorem evalStrat_perfect [DecidableEq α] (pred : α → PredId P) (stratum : P
   ⟨evalStrat_stable pred stratum prog hok S hS, fun M hM =>
     stable_unique pred stratum prog hok M _ hM (evalStrat_stable pred stratum prog hok S hS)⟩
 
-/-- info: 'Dsig.Datalog.SccStratification.evalStrat_perfect' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms evalStrat_perfect
+#assert_std_axioms evalStrat_perfect
 
 /-! ## 5. The positional-stratum bug -/
 
@@ -577,8 +571,7 @@ theorem falsifier_positional_strata_derive_permit_and_revoked :
    fun h => Example.not_deriv_permit _ ((h Example.permit).mp (by decide)) rfl,
    by decide, by decide, by decide, by decide⟩
 
-/-- info: 'Dsig.Datalog.SccStratification.falsifier_positional_strata_derive_permit_and_revoked' depends on axioms: [propext] -/
-#guard_msgs in #print axioms falsifier_positional_strata_derive_permit_and_revoked
+#assert_std_axioms falsifier_positional_strata_derive_permit_and_revoked
 
 /-- Dropping the strictness of the negative-edge condition admits a negative self-loop:
 `p ← ¬ p` passes a `≤`-only check with the constant assignment, the checker rejects it under
@@ -622,10 +615,6 @@ theorem falsifier_nonstrict_negative_edge_admits_self_negation :
       rw [hv] at this
       exact Bool.noConfusion this
 
-/--
-info: 'Dsig.Datalog.SccStratification.falsifier_nonstrict_negative_edge_admits_self_negation' depends on axioms: [propext,
- Quot.sound]
--/
-#guard_msgs in #print axioms falsifier_nonstrict_negative_edge_admits_self_negation
+#assert_std_axioms falsifier_nonstrict_negative_edge_admits_self_negation
 
 end Dsig.Datalog.SccStratification

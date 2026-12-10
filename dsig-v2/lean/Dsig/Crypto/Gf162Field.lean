@@ -358,8 +358,8 @@ instance instLawfulField : LawfulField Gf162 :=
   K.field m243 irreducible_m243 GF2.elems GF2.nodup_elems GF2.mem_elems
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Crypto.Gf162Field.ord243_two | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Gf162Field.irreducible_m243 | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Crypto.Gf162Field.ord243_two | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Gf162Field.irreducible_m243 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

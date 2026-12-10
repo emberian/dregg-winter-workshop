@@ -1,5 +1,6 @@
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.Passkey.Sha256Slab
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.ZkTls.HkdfSha256Emit` — the SHA-256 compression as a word-spine gadget for the TLS 1.3 key schedule
 
@@ -151,14 +152,6 @@ def main (args : List String) : IO UInt32 := do
 
 end PanZk.ZkTls.HkdfSha256Emit
 
-/--
-info: 'PanZk.ZkTls.HkdfSha256Emit.sha256Compress_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.HkdfSha256Emit.sha256Compress_sound
+#assert_std_axioms PanZk.ZkTls.HkdfSha256Emit.sha256Compress_sound
 
-/--
-info: 'PanZk.ZkTls.HkdfSha256Emit.xor3_sound' depends on axioms: [propext, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.HkdfSha256Emit.xor3_sound
+#assert_std_axioms PanZk.ZkTls.HkdfSha256Emit.xor3_sound

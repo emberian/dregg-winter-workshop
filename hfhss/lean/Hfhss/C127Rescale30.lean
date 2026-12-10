@@ -1,4 +1,5 @@
 import Hfhss.C127CoeffGemm
+import Dsig.Tactics.StdAxioms
 
 /-!
 # 30-Bit Hardware-Native RNS-CKKS Rescaling, Zero-`TMod` Channel Convolution, and Signed `u7 x i8` Dot4
@@ -147,22 +148,12 @@ theorem signed_u7_i8_fold_bound_tight : ¬ (132105 * (127 * 128) < 2 ^ 31) := by
 
 end Hfhss.C127Rescale30
 
-/-- info: 'Hfhss.C127Rescale30.rns30_add_fits_i32' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.C127Rescale30.rns30_add_fits_i32
+#assert_std_axioms Hfhss.C127Rescale30.rns30_add_fits_i32
 
-/-- info: 'Hfhss.C127Rescale30.ckks_rescale_phase_identity' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.C127Rescale30.ckks_rescale_phase_identity
+#assert_std_axioms Hfhss.C127Rescale30.ckks_rescale_phase_identity
 
-/-- info: 'Hfhss.C127Rescale30.channel_scalar_conv_bound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.C127Rescale30.channel_scalar_conv_bound
+#assert_std_axioms Hfhss.C127Rescale30.channel_scalar_conv_bound
 
-/-- info: 'Hfhss.C127Rescale30.signed_u7_i8_diagonals_54' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.C127Rescale30.signed_u7_i8_diagonals_54
+#assert_std_axioms Hfhss.C127Rescale30.signed_u7_i8_diagonals_54
 
-/-- info: 'Hfhss.C127Rescale30.signed_u7_i8_fits_i32_until_fold' does not depend on any axioms -/
-#guard_msgs in
-#print axioms Hfhss.C127Rescale30.signed_u7_i8_fits_i32_until_fold
+#assert_std_axioms Hfhss.C127Rescale30.signed_u7_i8_fits_i32_until_fold

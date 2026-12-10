@@ -5,3 +5,7 @@ defaultTargets = ["Spec"]
 [[lean_lib]]
 name = "Spec"
 globs = ["Spec", "Spec.+"]
+
+[[require]]
+name = "dsig"
+path = "../dsig-v2/lean"

@@ -1,4 +1,5 @@
 import PanZk.Bushel.Authmesh
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.CapGraph` — capabilities in slots, and how an object comes to hold one
 
@@ -714,13 +715,13 @@ theorem capLogHead_binding {D : Type} (chain : D → CapLogEntry D → D) :
 
 end CapSys
 
-#print axioms CapSys.step_edge
-#print axioms CapSys.only_connectivity_begets_connectivity
-#print axioms CapSys.isolated_component_never_connects
-#print axioms CapSys.three_party_introduction_sound
-#print axioms CapSys.introduction_revoked
-#print axioms CapSys.runLogged_sys_eq
-#print axioms CapSys.runLogged_chain_contiguous
-#print axioms CapSys.capLogHead_binding
+#assert_std_axioms CapSys.step_edge
+#assert_std_axioms CapSys.only_connectivity_begets_connectivity
+#assert_std_axioms CapSys.isolated_component_never_connects
+#assert_std_axioms CapSys.three_party_introduction_sound
+#assert_std_axioms CapSys.introduction_revoked
+#assert_std_axioms CapSys.runLogged_sys_eq
+#assert_std_axioms CapSys.runLogged_chain_contiguous
+#assert_std_axioms CapSys.capLogHead_binding
 
 end PanZk.Bushel

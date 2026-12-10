@@ -1,5 +1,6 @@
 import Hfhss.DeepSoundness
 import Hfhss.DarkPouw
+import Dsig.Tactics.StdAxioms
 
 /-!
 # Secret weights by 2-of-3 replicated sharing (`RssWeights.lean`)
@@ -326,46 +327,24 @@ end Hfhss.RssWeights
 
 /-! ## Axiom audit: standard kernel axioms only -/
 
-/-- info: 'Hfhss.RssWeights.rss_product_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_product_sum
+#assert_std_axioms Hfhss.RssWeights.rss_product_sum
 
-/-- info: 'Hfhss.RssWeights.rss_matmul_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_matmul_sum
+#assert_std_axioms Hfhss.RssWeights.rss_matmul_sum
 
-/-- info: 'Hfhss.RssWeights.rss_weight_mac_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_weight_mac_sum
+#assert_std_axioms Hfhss.RssWeights.rss_weight_mac_sum
 
-/-- info: 'Hfhss.RssWeights.rss_weight_copy_residual' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_weight_copy_residual
+#assert_std_axioms Hfhss.RssWeights.rss_weight_copy_residual
 
-/-- info: 'Hfhss.RssWeights.rss_view_same_law' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_view_same_law
+#assert_std_axioms Hfhss.RssWeights.rss_view_same_law
 
-/-- info: 'Hfhss.RssWeights.freivalds_batch_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.freivalds_batch_fp61
+#assert_std_axioms Hfhss.RssWeights.freivalds_batch_fp61
 
-/-- info: 'Hfhss.RssWeights.freivalds_batch_sound_ratProb' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.freivalds_batch_sound_ratProb
+#assert_std_axioms Hfhss.RssWeights.freivalds_batch_sound_ratProb
 
-/-- info: 'Hfhss.RssWeights.freivalds_batch_zero_accepts_all' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.freivalds_batch_zero_accepts_all
+#assert_std_axioms Hfhss.RssWeights.freivalds_batch_zero_accepts_all
 
-/-- info: 'Hfhss.RssWeights.freivalds_batch_rejects_example' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.freivalds_batch_rejects_example
+#assert_std_axioms Hfhss.RssWeights.freivalds_batch_rejects_example
 
-/-- info: 'Hfhss.RssWeights.rss_full_view_same_law' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_full_view_same_law
+#assert_std_axioms Hfhss.RssWeights.rss_full_view_same_law
 
-/-- info: 'Hfhss.RssWeights.rss_matmul_sum_masked' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms Hfhss.RssWeights.rss_matmul_sum_masked
+#assert_std_axioms Hfhss.RssWeights.rss_matmul_sum_masked

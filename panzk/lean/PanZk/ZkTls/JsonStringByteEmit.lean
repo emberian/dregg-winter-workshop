@@ -1,4 +1,5 @@
 import PanZk.ZkTls.ChaChaPolyEmit
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.ZkTls.JsonStringByteEmit` — a hidden JSON byte cannot change the document's structure
 
@@ -191,8 +192,4 @@ def main (args : List String) : IO UInt32 := do
 
 end PanZk.ZkTls.JsonStringByteEmit
 
-/--
-info: 'PanZk.ZkTls.JsonStringByteEmit.jsonStringByte_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.ZkTls.JsonStringByteEmit.jsonStringByte_sound
+#assert_std_axioms PanZk.ZkTls.JsonStringByteEmit.jsonStringByte_sound

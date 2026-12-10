@@ -5,6 +5,7 @@ import PanZk.Compile.CallInline
 import PanZk.Compile.TwistRam
 import PanZk.Compile.Subword
 import PanZk.Zkvm.AppGlue
+import Dsig.Tactics.StdAxioms
 
 /-!
 # End-to-End HOL4 `panSem.evaluate` ↔ Real Compiler Bridge (`CompilerBridge`)
@@ -531,82 +532,24 @@ theorem hol_linked_article_panSem_subword_twist_sound
 
 end PanZk.HolMeta.CompilerBridge
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_entry_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_entry_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_entry_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_params_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_params_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_params_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_callInline_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_callInline_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_callInline_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_twistRam_binary_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_twistRam_binary_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_twistRam_binary_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_subword_twist_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_subword_twist_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_subword_twist_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_panSem_appGlue_witness_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_panSem_appGlue_witness_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_panSem_appGlue_witness_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_entry_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_entry_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_entry_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_params_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_params_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_params_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_callInline_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_callInline_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_callInline_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_twistRam_binary_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_twistRam_binary_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_twistRam_binary_sound
 
-/--
-info: 'PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_subword_twist_sound' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in
-#print axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_subword_twist_sound
+#assert_std_axioms PanZk.HolMeta.CompilerBridge.hol_linked_article_panSem_subword_twist_sound

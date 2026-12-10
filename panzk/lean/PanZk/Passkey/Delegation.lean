@@ -1,4 +1,5 @@
 import PanZk.Passkey.ZkPasskeySound
+import Dsig.Tactics.StdAxioms
 
 /-! # Unlinkable Channel-Scoped Passkey Delegation (`DRGDEL02`) & Non-Vacuous Commitment Hiding
 
@@ -1593,36 +1594,20 @@ private def testVoucher : TabVoucherBinding := {
 #guard (decodeTabVoucherBinding ((encodeTabVoucherBinding testVoucher).drop 1)).isNone
 #guard (decodeTabVoucherBinding ([0x00] ++ (encodeTabVoucherBinding testVoucher).drop 1)).isNone
 
-/-- info: 'PanZk.Passkey.Delegation.passkey_channel_delegation_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms passkey_channel_delegation_sound
+#assert_std_axioms passkey_channel_delegation_sound
 
-/--
-info: 'PanZk.Passkey.Delegation.passkey_channel_delegation_rbr_sound_qromS' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms passkey_channel_delegation_rbr_sound_qromS
+#assert_std_axioms passkey_channel_delegation_rbr_sound_qromS
 
-/-- info: 'PanZk.Passkey.Delegation.salted_commitment_witness_indistinguishable' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms salted_commitment_witness_indistinguishable
+#assert_std_axioms salted_commitment_witness_indistinguishable
 
-/-- info: 'PanZk.Passkey.Delegation.salted_commitment_exact_count_wi' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms salted_commitment_exact_count_wi
+#assert_std_axioms salted_commitment_exact_count_wi
 
-/--
-info: 'PanZk.Passkey.Delegation.channel_salted_cross_channel_unlinkable' depends on axioms: [propext,
- Classical.choice,
- Quot.sound]
--/
-#guard_msgs in #print axioms channel_salted_cross_channel_unlinkable
+#assert_std_axioms channel_salted_cross_channel_unlinkable
 
-/-- info: 'PanZk.Passkey.Delegation.unblinded_fails_known_key_hiding_floor' does not depend on any axioms -/
-#guard_msgs in #print axioms unblinded_fails_known_key_hiding_floor
+#assert_std_axioms unblinded_fails_known_key_hiding_floor
 
-/-- info: 'PanZk.Passkey.Delegation.unblinded_and_static_fail_cross_channel_unlinkability' depends on axioms: [propext] -/
-#guard_msgs in #print axioms unblinded_and_static_fail_cross_channel_unlinkability
+#assert_std_axioms unblinded_and_static_fail_cross_channel_unlinkability
 
-/-- info: 'PanZk.Passkey.Delegation.delegation_cross_channel_mac_hvzk' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms delegation_cross_channel_mac_hvzk
+#assert_std_axioms delegation_cross_channel_mac_hvzk
 
 end PanZk.Passkey.Delegation
