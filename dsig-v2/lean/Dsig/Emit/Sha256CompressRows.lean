@@ -84,10 +84,10 @@ theorem env_lt (r : Nat) (c : String) : env pub wit r c < 2287828610704211969 :=
 
 theorem evalZ_carry3 (e : String → Int) (c : String) :
     evalZ e (carryE c 3) =
-      e (bitCol c 0) + (2 * (e (bitCol c 1) * 1) + (4 * (e (bitCol c 2) * 1) + 0)) := rfl
+      e (bitCol c 0) + (2 * (e (bitCol c 1) * 1) + (4 * (e (bitCol c 2) * 1) + 0)) := by rfl
 
 theorem evalZ_carry2 (e : String → Int) (c : String) :
-    evalZ e (carryE c 2) = e (bitCol c 0) + (2 * (e (bitCol c 1) * 1) + 0) := rfl
+    evalZ e (carryE c 2) = e (bitCol c 0) + (2 * (e (bitCol c 1) * 1) + 0) := by rfl
 
 theorem carry3_bounds (hsat : Sat desc pub wit) {c : String} (hc : (c, 3) ∈ carryCols) (r : Nat)
     (hr : r < 128) :

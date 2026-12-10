@@ -1157,7 +1157,7 @@ theorem inlineCalls_boundsWord (code : List (Name × Crep.Function)) (bound : Na
         cases hdl with
         | some _ => simp [inlineCalls] at h
         | none =>
-          simp only [inlineCalls] at h
+          unfold inlineCalls at h
           cases hargs : ofCrepExps args with
           | none => simp [hargs] at h
           | some args' =>
@@ -1721,7 +1721,7 @@ theorem inlineCalls_sound (L : Layout) (code : List (Name × Crep.Function)) (bo
         cases hdl with
         | some _ => simp [inlineCalls] at hin
         | none =>
-          simp only [inlineCalls] at hin
+          unfold inlineCalls at hin
           cases hargs : ofCrepExps args with
           | none => simp [hargs] at hin
           | some args' =>
