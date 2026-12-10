@@ -2078,7 +2078,10 @@ pub struct AppliedCheckpoint {
 
 /// Difficulty-weighted `DPWT` fork-choice rule matching `PanZk.Layerless.DpwtForkChoice.prefersChain`
 /// and `dark_pouw::chain::prefers_chain`: strictly prefers higher ASERT `cum_work` (NEVER block
-/// height / sub-block count), breaking exact ties by lexicographically smaller tip digest.
+/// height / sub-block count), breaking exact ties by the smaller tip digest read as an unsigned
+/// little-endian integer (`tipHash.toNat`, [`cmp_digest50`]). Comparing the byte arrays would
+/// read the digest big-endian and split from any implementation of the Lean rule
+/// (`panzk/docs/DRIFT_LEDGER.md`, S-1; vector `prefersChain_tie_is_little_endian`).
 pub fn prefers_fork(
     candidate: &NecessityState,
     candidate_tip: &Digest50,
@@ -2086,7 +2089,7 @@ pub fn prefers_fork(
     current_tip: &Digest50,
 ) -> bool {
     candidate.cum_work > current.cum_work
-        || (candidate.cum_work == current.cum_work && candidate_tip < current_tip)
+        || (candidate.cum_work == current.cum_work && cmp_digest50(candidate_tip, current_tip) == Ordering::Less)
 }
 
 fn tip_digest_from(dpwt_block_hash: &Digest32, state: &NecessityState) -> Digest50 {
@@ -3235,13 +3238,14 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             }
             mortal_nullifiers_inserted += nfs.len();
         }
-        // Reject extraneous non-empty mortal proofs for untouched buckets.
-        for (extra_exp, extra_proof) in mortal_proof_map {
-            if !matches!(extra_proof, NftBatchProof::Empty) {
-                return Err(SpineError::MortalBucketRejected(format!(
-                    "unexpected non-empty mortal batch proof for untouched expiry era {extra_exp}"
-                )));
-            }
+        // A block carries a mortal batch for exactly the buckets its turns touch
+        // (`PanZk.Layerless.Spine.mortalBatchOk` refuses a batch with no nullifiers): a batch for
+        // an untouched bucket, even an `Empty` one, is refused, so no two encodings of one block
+        // reach different rings (`panzk/docs/DRIFT_LEDGER.md`, S-2).
+        if let Some((extra_exp, _)) = mortal_proof_map.into_iter().next() {
+            return Err(SpineError::MortalBucketRejected(format!(
+                "mortal batch proof for untouched expiry era {extra_exp}"
+            )));
         }
 
         // 5. Stage the MMR output commitment appends.
@@ -4218,6 +4222,31 @@ mod tests {
         assert!(!prefers_fork(&longer_easy_fork, &[0x00; 50], &high_work_tip, &[0xFF; 50]));
     }
 
+    /// Drift S-1 (`panzk/docs/DRIFT_LEDGER.md`): at equal `cum_work` the tie goes to the tip whose
+    /// digest is the smaller little-endian integer, the vector of
+    /// `PanZk.Layerless.prefersChain_tie_is_little_endian`: `low` is `1`, `high` is `2^392`.
+    #[test]
+    fn fork_choice_ties_break_on_the_little_endian_digest() {
+        let state = NecessityState {
+            tct_root: [0; DIGEST_BYTES],
+            nft_root: [0; DIGEST_BYTES],
+            nft_next_free: 1,
+            era_ring: EraRing { era: 0, anchors: Vec::new() },
+            fee_excess: 0,
+            height: 5,
+            cum_work: 1_000,
+            weight_registry_root: [0; DIGEST_BYTES],
+            mortal_ring: MortalRingCommit::default(),
+        };
+        let mut low = [0u8; DIGEST_BYTES];
+        low[0] = 1;
+        let mut high = [0u8; DIGEST_BYTES];
+        high[DIGEST_BYTES - 1] = 1;
+        assert!(prefers_fork(&state, &low, &state, &high));
+        assert!(!prefers_fork(&state, &high, &state, &low));
+        assert!(!prefers_fork(&state, &low, &state, &low));
+    }
+
     #[test]
     fn layerless_spine_slab_nft_proof_and_adversarial_rejections() {
         let fx = make_dpwt_fixture(0xBADC_0FFE);
@@ -4639,7 +4668,8 @@ mod tests {
         .unwrap();
 
         // Shared genesis checkpoint block at height 0 -> 1, t = 1_000 ms.
-        let b0 = mine_useful_dpwt(&fx, base_host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 1, 1_000);
+        let empty = content_commitment_for_candidate(&base_host, &[], &[]);
+        let b0 = mine_content_bound_useful_dpwt(&fx, base_host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 1, 1_000, &empty);
         base_host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: Vec::new(),
@@ -4656,7 +4686,8 @@ mod tests {
 
         // Honest fork mines 3 on-schedule / slightly-fast blocks (`height = 4`, tighter ASERT target).
         for (i, ts) in [1_500u64, 2_000, 2_500].into_iter().enumerate() {
-            let dpwt = mine_useful_dpwt(
+            let empty = content_commitment_for_candidate(&honest, &[], &[]);
+            let dpwt = mine_content_bound_useful_dpwt(
                 &fx,
                 honest.dpwt_chain(),
                 &fx.sk_gen,
@@ -4664,16 +4695,20 @@ mod tests {
                 fx.id_gen,
                 10 + i as u64,
                 ts,
+                &empty,
             );
             honest
-                .apply_checkpoint_block(&CheckpointBlock {
-                    turns: Vec::new(),
-                    nft_proof: NftBatchProof::Empty,
-                    mortal_proofs: Vec::new(),
-                    ephemeral_links: Vec::new(),
-                    dpwt,
-                    now_ms: ts + 1_000,
-                })
+                .apply_checkpoint_block_at(
+                    &CheckpointBlock {
+                        turns: Vec::new(),
+                        nft_proof: NftBatchProof::Empty,
+                        mortal_proofs: Vec::new(),
+                        ephemeral_links: Vec::new(),
+                        dpwt,
+                        now_ms: ts + 1_000,
+                    },
+                    ts + 1_000,
+                )
                 .unwrap();
         }
 
@@ -4682,7 +4717,8 @@ mod tests {
         let mut att_t = 1_000u64;
         for i in 0..5u64 {
             att_t += 5_500;
-            let dpwt = mine_useful_dpwt(
+            let empty = content_commitment_for_candidate(&attacker, &[], &[]);
+            let dpwt = mine_content_bound_useful_dpwt(
                 &fx,
                 attacker.dpwt_chain(),
                 &fx.sk_gen,
@@ -4690,16 +4726,20 @@ mod tests {
                 fx.id_gen,
                 50 + i,
                 att_t,
+                &empty,
             );
             attacker
-                .apply_checkpoint_block(&CheckpointBlock {
-                    turns: Vec::new(),
-                    nft_proof: NftBatchProof::Empty,
-                    mortal_proofs: Vec::new(),
-                    ephemeral_links: Vec::new(),
-                    dpwt,
-                    now_ms: att_t + 1_000,
-                })
+                .apply_checkpoint_block_at(
+                    &CheckpointBlock {
+                        turns: Vec::new(),
+                        nft_proof: NftBatchProof::Empty,
+                        mortal_proofs: Vec::new(),
+                        ephemeral_links: Vec::new(),
+                        dpwt,
+                        now_ms: att_t + 1_000,
+                    },
+                    att_t + 1_000,
+                )
                 .unwrap();
         }
 
@@ -4935,7 +4975,25 @@ mod tests {
         assert_eq!(et_proof, NftBatchProof::Empty);
         assert_eq!(m_proofs.len(), 1);
         let eternal_root_before = host.state().nft_root;
-        let dpwt0 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 301, 1_500);
+        let content0 = content_commitment_for_candidate(&host, &[m_turn.clone()], &[]);
+        let dpwt0 = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 301, 1_500, &content0);
+        // Drift S-2 (`panzk/docs/DRIFT_LEDGER.md`): a batch for a bucket no turn touches, even an
+        // `Empty` one in the live window, is refused and the host does not move.
+        let mut padded = m_proofs.clone();
+        padded.push(MortalBucketBatchProof { expiry_era: 4, nft_proof: NftBatchProof::Empty });
+        let ring_before = host.state().mortal_ring.clone();
+        assert!(matches!(
+            host.apply_checkpoint_block(&CheckpointBlock {
+                turns: vec![m_turn.clone()],
+                nft_proof: et_proof.clone(),
+                mortal_proofs: padded,
+                ephemeral_links: Vec::new(),
+                dpwt: dpwt0.clone(),
+                now_ms: 2_000,
+            }),
+            Err(SpineError::MortalBucketRejected(_))
+        ));
+        assert_eq!(host.state().mortal_ring, ring_before);
         let app0 = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![m_turn],
@@ -4996,7 +5054,8 @@ mod tests {
         );
 
         // 4. Advance era 2 -> 3: bucket 2 is evicted down to ZERO bytes!
-        let dpwt1 = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 302, 2_500);
+        let content1 = content_commitment_for_candidate(&host, &[], &[]);
+        let dpwt1 = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 302, 2_500, &content1);
         let app1 = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: Vec::new(),

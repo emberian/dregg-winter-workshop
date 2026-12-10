@@ -794,10 +794,13 @@ impl ChainState {
 }
 
 /// Committee-free consensus fork-choice rule: strictly prefers higher ASERT difficulty-weighted
-/// `cum_work` (NEVER block/sub-block count), breaking exact ties by smaller `tip_hash`.
+/// `cum_work` (NEVER block/sub-block count), breaking exact ties by the smaller `tip_hash` read as
+/// an unsigned little-endian integer, the order of `PanZk.Layerless.DpwtForkChoice.prefersChain`
+/// (`tipHash.toNat`) and of `panzk_zkvm::layerless_spine::prefers_fork`.
 pub fn prefers_chain(candidate: &ChainState, current: &ChainState) -> bool {
     candidate.cum_work > current.cum_work
-        || (candidate.cum_work == current.cum_work && candidate.tip_hash < current.tip_hash)
+        || (candidate.cum_work == current.cum_work
+            && candidate.tip_hash.iter().rev().lt(current.tip_hash.iter().rev()))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2017,5 +2020,24 @@ mod dpwt_consensus_tests {
         assert!(honest.cum_work > attacker.cum_work, "honest chain has strictly higher ASERT cumulative work");
         assert!(prefers_chain(&honest, &attacker), "fork choice must select higher cum_work, not longer block count");
         assert!(!prefers_chain(&attacker, &honest));
+    }
+
+    /// At equal `cum_work` the tie goes to the tip hash that is the smaller little-endian
+    /// integer: `low` is `1`, `high` is `2^248`.
+    #[test]
+    fn fork_choice_ties_break_on_the_little_endian_tip_hash() {
+        let p = AsertParams::new(1_000, 2_000, 1, u64::MAX);
+        let mut low = ChainState::new(1u64 << 52, 0, p);
+        let mut high = low;
+        let mut low_hash = [0u8; 32];
+        low_hash[0] = 1;
+        let mut high_hash = [0u8; 32];
+        high_hash[31] = 1;
+        low.apply_verified_tip(low_hash, 0, 1_000);
+        high.apply_verified_tip(high_hash, 0, 1_000);
+        assert_eq!(low.cum_work, high.cum_work);
+        assert!(prefers_chain(&low, &high));
+        assert!(!prefers_chain(&high, &low));
+        assert!(!prefers_chain(&low, &low));
     }
 }
