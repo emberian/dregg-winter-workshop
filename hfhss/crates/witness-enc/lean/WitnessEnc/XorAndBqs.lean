@@ -1,4 +1,5 @@
 import PanZk.Zkvm.XorAnd
+import Dsig.Tactics.StdAxioms
 
 /-! # XOR-AND circuits as Boolean quadratic systems
 
@@ -753,12 +754,8 @@ theorem toBqs_sound (C : Circuit) (fixed want : List (Option Bool)) (u : Nat →
       exact hf
     exact stepOutputs_sound u (C.outputs.zip want) s1 s1.wires (by omega) hok1 ⟨[], by simp⟩ hrd hsat
 
-/-- info: 'WitnessEnc.parity_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms parity_sound
+#assert_std_axioms parity_sound
 
-/-- info: 'WitnessEnc.toBqs_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in
-#print axioms toBqs_sound
+#assert_std_axioms toBqs_sound
 
 end WitnessEnc
