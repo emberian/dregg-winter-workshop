@@ -553,6 +553,8 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     // openings (2026-12-11): at 2^18 bits (128 lanes) Akita 51,624 B against BinPcs Qrom128
     // 65,344 B (1.27x); at 2^20 (512 lanes) 62,838 B against 140,558 B (2.24x); at 2^21 Akita is
     // 67,273 B, over the 64 KiB bound below.
+    // Since the affine fold (2026-12-11, 267f0a22) BinPcs Qrom128 at 2^20 is 100,574 B (1.60x), so
+    // the assertion below is that Akita is the smaller one, not a fixed ratio.
     let lane_vars = 9usize;
     let n_lanes = 1usize << lane_vars;
     let simd_vars = SimdWordAndCo::segment_vars(&sys, lane_vars);
@@ -669,8 +671,8 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
         sizes
     );
     assert!(
-        wire.len() * 2 < ref_pcs_bytes && wire.len() < 64 * 1024,
-        "SlabAkitaProof ({} B) must compress >2x below BinPcs ({ref_pcs_bytes} B) and < 64 KiB ({sizes:?})",
+        wire.len() < ref_pcs_bytes && wire.len() < 64 * 1024,
+        "SlabAkitaProof ({} B) must be smaller than BinPcs ({ref_pcs_bytes} B) and < 64 KiB ({sizes:?})",
         wire.len()
     );
 
@@ -703,7 +705,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     claims.extend(c_sh);
     claims.extend(c_ch);
     let direct_open = prove_slab_akita(&params, &bits, cstate, &claims, &mut tp2).unwrap();
-    assert!(direct_open.to_bytes(&params).len() * 2 < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
+    assert!(direct_open.to_bytes(&params).len() < ref_pcs_bytes && direct_open.to_bytes(&params).len() < 64 * 1024);
 
     let mut tv2 = BinTranscript::new(b"spine-akita-direct");
     bind_slab_akita(&params, &direct_open.root, &mut tv2).unwrap();
