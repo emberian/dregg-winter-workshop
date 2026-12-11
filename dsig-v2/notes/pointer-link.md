@@ -493,3 +493,71 @@ call port reads it.
 * The abstraction from a region circuit to `TreeRun` (the circuit computes the `RegionTree`) is
   not mechanised. It is assumed here, as `TreeExec` was in `ActivationChannel`.
 * The masked sum-check's soundness and the hiding argument are not modelled.
+
+## 9. The prover reads the target as bits (2026-12-11)
+
+`state-across-proofs.md` stage 2 measured the link per entry of a target part (`link_cost`, bb2):
+0.46 µs for a one-word part and 10 µs for a 12-column record, most of it in passes that read bits
+as field elements. Three commits rewrote the prover side of both links; the verifier, transcripts,
+labels and wire formats did not change.
+
+* `fold_shared` (a part's or a host's lane values at the shared point, for its claim batch) was a
+  bit-at-a-time loop in one `par` chunk. It is `dsig_binfield::pcs::lane_evals_strided`: the
+  `BinPcs` lane pass, generalized in place to rows of several interleaved words (a record slot, a
+  host lane). `lane_evals` is its one-word case.
+* `part_columns` (every column materialized as `BinExt`, 40 bytes per word) is gone. `T_kc~(r)`
+  comes from the part's lane values at `r`, which the transparent link's claim batch then reuses,
+  so a part is read once after the index sum-check. The hiding link, which has no batch on the
+  part, reads only the columns' words (`column_values`): reading whole slots made its `sem_vm`
+  links 5-10% slower until that change.
+* `M` is never materialized (`EntryWords`). Round 0 of the index sum-check runs over the pairs
+  `access` touches (at most one per enabled port) and reads their entries through byte tables of
+  `gamma_c eq(tau_b, .)`. `M` folded at `r_0` is read from the words through tables scaled by
+  `1 + r_0` and `r_0`. Later rounds are SIMD pair products. The hiding link's entry rounds share
+  this.
+
+**Gates.** Keccak digests of `PointerLinkCo` and `PointerLinkZkCo` proofs with their openings
+(`link_cost digests`) on four fixtures: an indexed one-word target with a zero-lane host,
+12-column records, a multi-part indexed and a multi-part record target. They are identical before
+and after, on the M2 and on bb2 (the GFNI byte-table path). `sem_vm_bus_profile` now prints a
+proof digest: `tree 10` and `merkle 512`, transparent and hiding, are identical. The tests in
+`pointer_link/tests.rs`, `lane_passes`, check `fold_shared`, the entry values, `fold0`, `round0`,
+the sparse fold, `part_values`, `column_values` and the whole index sum-check against the old
+definitions on random tables. Those include zero words, high variables and a one-entry part at an
+odd offset. Each test was mutation-checked by breaking the strided index, the high bits, the `c2`
+term, the index term, the odd-offset table and the sparse fold, one at a time.
+
+**Measured** (bb2, release, 8 threads, five reps per point; *after* at load 12-16, *before* at
+load 1-3):
+
+| | one word: before → after | 12-column record: before → after |
+|---|---|---|
+| per entry of the part | 0.46 → 0.055 µs | 9.9 → 0.21 µs |
+| part of `2^20` entries | 0.50 s → 66 ms | 10.5 s → 0.24 s |
+| per read | 1.8-4.1 → 1.3-3.2 µs | 7.6-11 → 2.9-4.2 µs |
+| peak RSS, `w = 22` | 627 → 297 MB | 3,044 → 1,313 MB |
+
+On one thread a one-word part costs 0.13 µs per entry, against 0.50 µs before. The lane passes now
+use the thread pool.
+
+What is left per entry is the index sum-check's later rounds (35-44 ns on the EPYC, 8 ns on the
+M2: dense folds of field tables), one lane pass over the part and the target claim's lane pass in
+the slab's batch. These three are dense for a reason: the sum-check's factors are field-valued
+(`access` carries `eq(tau_k, u) mu_p`, and `M` is a `gamma`- and `tau_b`-compression), so the
+regions' small-value engine (section 7) does not apply past round 0. Only sparsity helps, and
+round 0 uses it.
+
+`sem_vm` (`DSIG_SLAB_TRACE=1`, sum of the proof's links, median of 5; bb2 load 13-27, so totals
+move within noise):
+
+| workload | links, release: before → after | links, `test`: before → after | prove, `test`: before → after |
+|---|---|---|---|
+| `tree 10` (2 links) | 161 → 128 ms | 167 → 133 ms | 607 → 493 ms |
+| `merkle 512` (3 links) | 120 → 92 ms | 152 → 114 ms | 947 → 751 ms |
+| `tree 10` hiding | 349 → 361 ms | 505 → 384 ms | 1794 → 1546 ms |
+| `merkle 512` hiding | 726 → 757 ms | 926 → 761 ms | 3497 → 3227 ms |
+
+The `sem_vm` targets are small (an arena of about `2^13` words, `2^10` Keccak records). There the
+link's time is its row side and, in hiding mode, the lane phase and the linear sum-check over the
+whole table. These changes did not touch either, so the hiding links' release times stay within
+the run's noise.

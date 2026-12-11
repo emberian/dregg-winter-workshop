@@ -481,17 +481,22 @@ already committed), and reads the phase timers `DSIG_SLAB_TRACE=1` prints (`link
 opening. The first rep of each point verifies the link and checks every claim it returns against
 the table.
 
-| quantity | 1 column (arena word) | 12-column record (16-word slot) |
+The prover was then rewritten without its dense passes (2026-12-11, commits 57b6f7b9, 3370202d,
+a5fa9b2e; `pointer-link.md` section 9; every proof byte unchanged). **Before** is the first
+measurement; **after** was taken on the same box with load 12-16 against 1-3 for a same-day
+re-run of *before* (`k = 256`), so the after-numbers are if anything pessimistic.
+
+| quantity | 1 column (arena word): before → after | 12-column record (16-word slot): before → after |
 |---|---|---|
-| per entry of the part, per proof (`w = 14..22`, fit `a 2^w + c`) | **0.46 µs** (R² 0.9996; 1 thread 0.50 µs; `test` 0.50 µs) | **10 µs** (R² 0.998; superlinear, log-log slope 1.14) |
-| of which `fold_shared` (the part's claim batch) | 0.32 µs (68%) | 9.0 µs (90%) |
-| of which `M` (`part_columns` + `entry_table`) | 0.073 µs | 0.61 µs |
-| of which the index sum-check | 0.040 µs | 0.033 µs |
-| of which `T_kc~(r)` (`mle_eval` per column) | 0.018 µs | 0.13-0.16 µs |
-| of which the target claim's lane pass (`lane_evals`, what the prior table's batch pays) | 0.016 µs | 0.10 µs |
-| whole part, `w = 10 / 16 / 20 / 22` | 1.4 ms / 38 ms / 0.50 s / 1.95 s | 5.8 ms / 0.39 s / 10.4 s / 41 s |
-| per read (row side + host and pointer lane passes, fit in `k = 16..65536`, R² > 0.996) | 1.8 µs (`w = 10`) to 4.1 µs (`w = 22`) | 7.6-11 µs |
-| peak RSS, `w = 16 / 20 / 22` (table included) | 44 / 173 / 643 MB | 119 / 872 / 3,358 MB |
+| per entry of the part, per proof (`w = 14..22`, fit `a 2^w + c`) | **0.46 µs → 0.055 µs** (8.3x; R² 0.985; 1 thread 0.50 → 0.13 µs; `test` 0.50 → 0.065 µs) | **10 µs → 0.21 µs** (48x; R² 0.97, now linear; 1 thread 10.3 → 1.05 µs; `test` 0.22 µs) |
+| of which `fold_shared` (the part's claim batch) | 0.32 µs → shared with the next row | 9.0 µs → shared with the next row |
+| of which the part's lane values at `r` (`T_kc~(r)` and the batch's `m`, one strided lane pass) | 0.018 µs (`mle_eval`) → 0.009 µs | 0.13-0.16 µs → 0.06 µs (whole slot) |
+| of which `M` (`part_columns` + `entry_table`) | 0.073 µs → inside round 0 | 0.61 µs → inside round 0 |
+| of which the index sum-check | 0.040 µs → 0.035 µs | 0.033 µs → 0.044 µs |
+| of which the target claim's lane pass in the prior table's batch | 0.016 µs → 0.012 µs | 0.10 µs → 0.10 µs |
+| whole part, `w = 10 / 16 / 20 / 22` | 1.4 ms / 38 ms / 0.50 s / 1.95 s → 0.48 ms / 5.1 ms / 66 ms / 0.22 s | 5.8 ms / 0.39 s / 10.4 s / 41 s → 3.2 ms / 27 ms / 0.24 s / 0.84 s |
+| per read (row side + host and pointer lane passes, fit in `k = 16..65536`, R² > 0.995) | 1.8-4.1 µs → 1.3-3.2 µs (`w = 10..22`) | 7.6-11 µs → 2.9-4.2 µs |
+| peak RSS, `w = 16 / 20 / 22` (table included) | 44 / 173 / 643 MB → 41 / 83 / 297 MB | 119 / 872 / 3,358 MB → 86 / 338 / 1,313 MB (the table is 1 GB) |
 
 | sponge, transparent, commit + coprocessor + opening | `2^6` | `2^8` | `2^10` | `2^12` instances | marginal (fit) |
 |---|---|---|---|---|---|
@@ -503,33 +508,37 @@ The sponge's per-instance cost still falls at `2^12` (a fixed ~100 ms of GKR rou
 at 8 threads), so `2^12` batches are used below; the commitment and opening are 10-15% of it.
 Peak RSS at `2^12` instances: 725 MB.
 
-**Where the per-entry time goes, and what is avoidable.** The link's per-entry work hardly uses
-the thread pool (8 threads 0.46 µs, 1 thread 0.50 µs); the sponge does (1 thread 523 µs, 8 threads
-232 µs). Three of the passes are dense passes over a bit table, written as field passes:
-* `fold_shared` (`pointer_link.rs:473`) computes the part's 64 (or 1,024) lane values at `r`, one
-  bit at a time with a branch, in a single `par` chunk because the output has fewer than `2^10`
-  entries. For one column this is exactly `lane_evals` of the segment at `r`, which the same run
-  measures at 0.016 µs per entry: **20x** cheaper. For the record it also walks the 16-word slots
-  with a 128-byte stride per output, which is where the superlinearity comes from.
-* `part_columns` materializes every column as `BinExt` (40 bytes per 64-bit word, so 2 GB of the
-  3.4 GB peak at `w = 22`, 12 columns) by `compress`, one field XOR per set bit, sequentially.
-* `mle_eval` re-reads those columns to get `T_kc~(r)`; folding them alongside the sum-check, or
-  a `lane_evals`-style pass over the words, gives the same values.
-The floor that remains is the index sum-check plus the lane pass, ~0.06 µs per entry for one
-column: about **8x** below the measured cost [I, not built]. Not optimized in this stage.
+**Where the per-entry time went, and what changed.** Before, the link's per-entry work hardly
+used the thread pool (8 threads 0.46 µs, 1 thread 0.50 µs) while the sponge did (523 → 232 µs),
+and three passes were dense passes over a bit table written as field passes: `fold_shared`
+computed a part's lane values one bit at a time with a branch, in one `par` chunk (20x the cost of
+`lane_evals` on the same bits, and cache-hostile on 16-word slots: the superlinearity);
+`part_columns` materialized every column as `BinExt` (2 GB of the 3.4 GB peak at `w = 22`, 12
+columns); `mle_eval` re-read those columns. After: one strided lane pass over the part
+(`lane_evals_strided`) serves both `T_kc~(r)` and the claim batch; `M` is never built (round 0 of
+the index sum-check runs on the touched pairs and the words, and `M` folded at `r_0` is read from
+the words through byte tables); the later rounds are SIMD pair products. What remains per entry is
+the index sum-check's dense rounds 1.. (35-44 ns; field multiplications, slower on this EPYC than
+on the M2: 8 ns per entry there), one lane pass over the part (9 ns per word column read) and the
+target claim's lane pass in the prior table's batch (12 ns per word; for a record it reads the
+whole 16-word slot, unused words included). That is the floor estimated before (~0.06 µs for one
+column), reached.
 
 ### 4.2 Per-operation costs
 
-* **Per read** (any table, own or prior): one pointer word committed, **1.8-4.1 µs** of row side
-  (one column; 7.6-11 µs for a 12-column record) [M], no hash. Section 4.1 of the first draft
+* **Per read** (any table, own or prior): one pointer word committed, **1.3-3.2 µs** of row side
+  (one column; 2.9-4.2 µs for a 12-column record; before the prover rewrite 1.8-4.1 and 7.6-11 µs)
+  [M], no hash. Section 4.1 of the first draft
   inferred 1-1.5 µs from `tree 10` [I]; the measured number rises with `w` because the pointer
   has more chunks.
 * **Per prior part read in a proof**: the index side over the part's `2^w` entries, the part's
-  claim batch and its lane pass in the prior table's batch: **0.46 µs per entry** for a one-word
-  part (0.5 s per `2^20`-entry part per proof), **10 µs per entry** for a 12-word record part
-  (0.83 µs per word, and superlinear) [M]. *Before the measurement* this note inferred "on the
-  order of 1 µs per entry, ~1 s per `2^20`-entry part" from one `tree 10` profile row: **2.2x too
-  high** for one-word parts, **10x too low** for 12-column records.
+  claim batch and its lane pass in the prior table's batch: **0.055 µs per entry** for a one-word
+  part (66 ms per `2^20`-entry part per proof), **0.21 µs per entry** for a 12-word record part
+  (17 ns per word) [M], after the prover rewrite; the first measurement, on the old prover, was
+  0.46 µs and 10 µs. *Before any measurement* this note inferred "on the order of 1 µs per entry,
+  ~1 s per `2^20`-entry part" from one `tree 10` profile row: 2.2x too high (one-word) and 10x too
+  low (records) for the old prover, and **18x too high** (one-word) and 4.8x too high (records) for
+  the current one.
 * **Per accumulated claim**: one lane pass over the claimed segment (0.016 µs per 64-bit word at
   8 threads [M]; ~0.7 ms per `2^25` bits in `claim-batch.md`) and ~`(2n + 1) · 40` bytes of batch
   rounds (~2 KB at `n = 25`).
@@ -541,48 +550,53 @@ column: about **8x** below the measured cost [I, not built]. Not optimized in th
 
 Reading `k` leaves of a hash tree of depth `d` costs `k d` sponge instances (twice that for a
 write path): **0.23 ms each** transparent with TurboSHAKE, 0.32 ms with Keccak-f, in batches of
-`2^12` at 8 threads (0.52 ms on one thread) [M]; hiding ~0.55-0.75 ms each [R, `hiding-sponge.md`].
-A pointer-link read of a prior part costs ~4 µs plus the part's pass `E(w)`. Crossover per proof,
-`k* = E(w) / (d c_hash - c_read)`, transparent TurboSHAKE, 8 threads:
+`2^12` at 8 threads (0.52 ms on one thread) [M]; re-measured with the rewritten `lane_evals` at
+load 3-4: 0.26 and 0.34 ms. Hiding ~0.55-0.75 ms each [R, `hiding-sponge.md`]. A pointer-link read
+of a prior part costs ~3 µs plus the part's pass `E(w)`. Crossover per proof,
+`k* = E(w) / (d c_hash - c_read)`, transparent TurboSHAKE, 8 threads (before → after the prover
+rewrite; after with `c_hash` = 0.26 ms):
 
 | part | `d = 20` | `d = 25` | `d = 30` |
 |---|---|---|---|
-| one word, `2^16` entries | 8 | 7 | 6 |
-| one word, `2^20` entries | **109** (Keccak-f 79) | 87 | 72 |
-| one word, `2^22` entries | - | 337 | 281 |
-| 12-word record, `2^16` entries | 85 | 68 | 57 |
-| 12-word record, `2^20` entries | **2,240** (Keccak-f 1,620) | 1,790 | 1,490 |
+| one word, `2^16` entries | 8 → **1** | 7 → 0.8 | 6 → 0.7 |
+| one word, `2^20` entries | 109 → **13** (Keccak-f 79 → 10) | 87 → 10 | 72 → 8.5 |
+| one word, `2^22` entries | - | 337 → 35 | 281 → 29 |
+| 12-word record, `2^16` entries | 85 → **5** | 68 → 4 | 57 → 3.5 |
+| 12-word record, `2^20` entries | 2,240 → **47** (Keccak-f 1,620 → 35) | 1,790 → 37 | 1,490 → 31 |
 
 On one thread hashing is 2.3x dearer and the link is not, so the crossovers halve (one word,
 `2^20`, `d = 20`: 51). The first draft inferred `k ≈ 170` for a one-word `2^20` part at `d = 20`
 (`k d · 0.3 ms ≈ 2^w · 1 µs`): measured 109 with TurboSHAKE and 79 with Keccak-f, so 1.6-2.2x
-high, inside the 4x the stage-2 falsifier allowed. For 12-column records it is 13x low: that part
-of section 4 is falsified, and the cause is the `fold_shared` pass above, not the protocol. The
-index-side cost is linear in `2^w` for one-word parts (log-log slope 0.95-0.99 for `w = 14..22`),
-so that falsifier does not fire for them; for records it is mildly superlinear (1.14), from cache
-behaviour of the same pass.
+high, inside the 4x the stage-2 falsifier allowed. For 12-column records it was 13x low: that part
+of section 4 was falsified, and the cause was the `fold_shared` pass above, not the protocol. The
+index-side cost was linear in `2^w` for one-word parts (log-log slope 0.95-0.99 for `w = 14..22`)
+and mildly superlinear for records (1.14), from cache behaviour of the same pass. After the
+rewrite both are linear (R² 0.97-0.99 against `a 2^w + c`), and the crossover at a `2^20`-entry
+one-word part is 13 reads, 13x below the first draft's inferred 170: a pointer link into a prior
+part beats Merkle paths from about one read per `2^16` entries of the part (`d = 20`).
 
 **Page size.** The hybrid pays per touched page `E(log2 P) + log2(N/P) c_hash`, with `E` the
-measured per-part cost (it has a fixed part of ~0.2 ms, so the linear rule
-`P* = c_hash / (c_entry ln 2)` is only a guide: 2^9.5 for one word). Measured, TurboSHAKE,
-8 threads, ms per touched page:
+measured per-part cost, which has a fixed part (round overheads, byte-table setup: 0.2-1 ms one
+word, 2-5 ms for records), so the linear rule `P* = c_hash / (c_entry ln 2)` is only a guide.
+Measured, TurboSHAKE, 8 threads, ms per touched page (median; records below `2^10` vary by up to
+1.5x between reps at this load):
 
-| page `P` | `2^6` | `2^7` | `2^8` | `2^9` | `2^10` | `2^11` | `2^12` | `2^14` |
-|---|---|---|---|---|---|---|---|---|
-| one word, `N = 2^20` | 3.49 | 3.36 | **3.29** | 3.30 | 3.71 | 4.9 | 7.7 | 11.0 |
-| one word, `N = 2^30` | 5.81 | 5.68 | **5.61** | 5.62 | 6.03 | 7.2 | 10.0 | 13.4 |
-| 12-word record, `N = 2^20` | 5.2 | 5.5 | **4.7** | 5.8 | 8.1 | 13.4 | 24.1 | 95 |
-| 12-word record, `N = 2^30` | 7.5 | 7.9 | **7.0** | 8.2 | 10.4 | 15.7 | 26.4 | 97 |
+| page `P` | `2^6` | `2^7` | `2^8` | `2^9` | `2^10` | `2^11` | `2^12` | `2^13` | `2^14` | `2^16` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| one word, `N = 2^20`, before | 3.49 | 3.36 | **3.29** | 3.30 | 3.71 | 4.9 | 7.7 | - | 11.0 | 39 |
+| one word, `N = 2^20`, after | 4.31 | 4.10 | 3.81 | 3.63 | 3.07 | 3.06 | **3.04** | 4.04 | 3.58 | 6.16 |
+| one word, `N = 2^30`, after | 6.90 | 6.69 | 6.39 | 6.22 | 5.66 | 5.65 | **5.63** | 6.63 | 6.17 | 8.75 |
+| 12-word record, `N = 2^20`, before | 5.2 | 5.5 | **4.7** | 5.8 | 8.1 | 13.4 | 24.1 | - | 95 | 394 |
+| 12-word record, `N = 2^20`, after | 8.7 | 8.5 | 8.6 | 9.1 | **5.8** | 7.1 | 9.4 | 10.8 | 15.6 | 28 |
+| 12-word record, `N = 2^30`, after | 11.3 | 11.1 | 11.2 | 11.6 | **8.4** | 9.7 | 12.0 | 13.4 | 18.2 | 31 |
 
-**Recommendation: pages of `2^8` entries** (`2^8`-`2^9` for one-word pages, `2^8` for records),
-for every `N` from `2^20` to `2^30`: the minimum does not move with `N` (the `log2 N` term adds
-the same `c_hash` per level whatever `P` is), and the curve is flat within 15% from `2^6` to `2^10`
-for one-word pages, then rises 2.3x by `2^12`. The first draft's `2^10`-`2^12` is too large by 4-16x
-in entries; at `2^12` a touched page costs 2.3x (one word) to 5x (record) the optimum. With
-Keccak-f the minimum is the same `2^8`-`2^9`. If `fold_shared` and `M` are rewritten as bit passes
-(section 4.1, ~8x on the per-entry cost [I]), `P*` moves up by about that factor, to ~`2^11`-`2^12`;
-re-run `link_cost` then. In hiding mode hashing is 2-3x more expensive and the balance moves to
-larger pages.
+**Recommendation: pages of `2^10` entries** (one-word pages anywhere in `2^10`-`2^12`: within 1%
+of each other; records `2^10`), for every `N` from `2^20` to `2^30`: the minimum does not move with
+`N` (the `log2 N` term adds the same `c_hash` per level whatever `P` is). With Keccak-f the
+minimum is the same. On the old prover the minimum was `2^8`; the first draft's inferred
+`2^10`-`2^12` is where the rewritten prover lands. The curve is flat over a wide range: a
+one-word page of `2^14` costs 18% more than the optimum, `2^16` twice. In hiding mode hashing is
+2-3x more expensive and the balance moves to larger pages.
 
 ### 4.4 Against recursion [I]
 
@@ -605,9 +619,10 @@ where named.
    `PointerLinkCo::prove` reports its phases under `DSIG_SLAB_TRACE=1`).** One-word parts: 0.46 µs
    per entry, linear in `2^w`; crossover 109 reads at `w = d = 20` against the inferred 170, inside
    4x. 12-word records: 10 µs per entry, superlinear, crossover 13x off, from `fold_shared`'s
-   bit-at-a-time pass. **Page size: `2^8` entries** (`2^8`-`2^9` for one-word pages), for
-   `N = 2^20 .. 2^30`. A bit-pass rewrite of `fold_shared` and `M` (~8x per entry [I]) would move it
-   to ~`2^11`-`2^12`; that is a separate prover change.
+   bit-at-a-time pass. The prover was then rewritten without its dense passes (prover only, proof
+   bytes unchanged): 0.055 µs per entry (one word) and 0.21 µs (records), linear; crossover 13 reads
+   at `w = d = 20`. **Page size: `2^10` entries** (`2^10`-`2^12` for one-word pages, within 1%),
+   for `N = 2^20 .. 2^30`.
 3. **Foreign claims and lag-one in `dsig-slab`.** `SlabVerifier` takes `priors` and `pending`,
    coprocessors may return claims on priors, `open_prior` makes one batch and one opening per
    prior. A two-proof chain of `WordAndCo` proofs where proof 2 opens proof 1's table. Falsifiers:
@@ -651,9 +666,13 @@ where named.
 
 * **The per-entry cost** was inferred at ~1 µs from one profile row; stage 2 measured it (section
   4.1): 0.46 µs for one-word parts (the inference was 2.2x high) and 10 µs for 12-word records (10x
-  low). Two thirds to nine tenths of it is `fold_shared`, a pass that `lane_evals` does 20x faster
-  on the same bits; I have not checked how far a bit-pass prover gets toward the ~0.06 µs floor of
-  the index sum-check plus lane pass, and the page size depends on it.
+  low), most of it in passes that read bits as field elements. With those removed it is 0.055 µs
+  and 0.21 µs (the inference 18x and 4.8x high), at the estimated floor of the index sum-check plus
+  the lane passes. What is left is open: the index sum-check's rounds after the first are dense
+  field folds of `access` and `M`, and they now dominate (35-44 ns per entry on the EPYC, 8 ns on
+  the M2). `access` stays sparse for `log2(2^w / k)` rounds; a prover that keeps `M` implicit for
+  more rounds (byte tables of `eq(r_<i, .)`-scaled weights, `2^i` table reads per output) trades
+  multiplications for table reads, which pays only where multiplication is slow. Not measured.
 * **Sparse index sides.** I argued that a fresh evaluation of a committed table is linear in its
   size, so no sparse algorithm avoids the pass. A deferred-claim variant that never evaluates
   until the checkpoint (regime c) avoids the per-proof pass but not the index side's need for
