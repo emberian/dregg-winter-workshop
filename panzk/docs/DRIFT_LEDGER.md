@@ -180,10 +180,11 @@ spec; re-locked for this change.
 
 **What the circuit enforces today** (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean`,
 `panzk/crates/panzk-zkvm/src/sem_vm.rs`):
-* The arena is one committed table. Every read and every allocation is a lookup through a
-  one-hot pointer (`PointerLinkCo` / `PointerLinkZkCo`). `ConsAlloc` returns an oracle pointer
-  `p < 2^31` and checks that cells `2p, 2p+1` hold `(fst, snd)`; `HashAlloc` returns `p < 2^30`
-  and checks cells `2p .. 2p+3` hold the sponge output.
+* The arena is one committed table of pair records (cell `c` is words `2c, 2c + 1`), indexed by
+  the cell number. Every read and every allocation is a lookup through a one-hot pointer
+  (`PointerLinkCo` / `PointerLinkZkCo`), so a pointer is bounded by the arena itself. A cons
+  allocation returns an oracle pointer `p` and checks that cell `p` holds `(fst, snd)`; a hash
+  allocation checks that cells `p` and `p ^ 1` hold the sponge output.
 * Within one proof every pointer names one immutable record: two reads of `p` see the same
   words. Nothing relates allocation order to address, so allocation is not fresh: `ConsAlloc(f, s)`
   may return any `p` whose cells already hold `(f, s)`. The native interpreter allocates by bump

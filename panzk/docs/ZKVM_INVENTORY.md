@@ -443,6 +443,8 @@ something a Lean theorem is cited for.
 - **V2-3** Preamble slots 6..11 are hard-coded twice in Rust (`sem_vm.rs:1724-1730`, comment says
   "words 6..12"; and `:495-500`) to match `SemReg.initState` (`SemVmRegionsEmit.lean:1130-1135`).
   `SVB1` carries the other port positions (`:1926-1929`) but not these. Completeness.
+  *2026-12-11: gone. Rust no longer writes preamble words; it solves the emitted rows in stages
+  (`SVB2`, `SemRegion::run_lane`).*
 - **V2-4** Entry circuit layout (`w_en=0 .. w_settled_root=17..20`, `w_fuel_envelope=21`, ...)
   duplicated in Rust (`sem_vm.rs:676-698`) from `entryW*` (`SemVmRegionsEmit.lean:702-731`); the
   entry `.wprog` carries no port metadata. Completeness.
@@ -452,10 +454,16 @@ something a Lean theorem is cited for.
   values must coincide with the constraints (e.g. `ConsAlloc` disabled at `:532-538` and again
   `:1800-1804`). The public statement's `ret0`, `fuel_out`, `outcome` come from this interpreter.
   Completeness for the circuit; but it is the only definition of what a book means.
+  *2026-12-11: the tape is gone. A book is a Lean source program (`SemSrc`, `SOp`) compiled by
+  `SemReg.compile`; Rust runs a lane by solving the emitted rows between the effects the book
+  lists, with each disabled effect's values fixed by Lean (`SemReg.compile_disabled`). A Lean
+  evaluator for `SemSrc` and its refinement theorem are not written yet.*
 - **V2-6** `ActivationChannel.lean` models two channels (Call, Return), one argument, strict
   `fuelIn` descent, and assumes unique `(region, callId)` (`hUniqueId` `:477`;
   `tooth_duplicate_callId_forges_return` `:649` shows the attack without it). Rust uses one channel
   of 8-tuples (`sem_vm.rs:2398-2470`) and `call_id` is an unconstrained oracle in the circuit
+  (*2026-12-11: there is no `call_id`; calls are lookups of the 8-word record
+  `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, `ExecLookup.exec_lookup_sound`*)
   (`SemVmRegionsEmit.lean:1429`); only the honest prover's counter makes it unique
   (`sem_vm.rs:1970`). Soundness-relevant: the hypothesis of the only Lean call theorem is not
   discharged by the shipped circuit. [I] The merged 8-tuple makes a return swap need identical
