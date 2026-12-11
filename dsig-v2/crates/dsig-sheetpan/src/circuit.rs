@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
-use dsig_binfield::pcs::{BinPcsParams, Subspaces, powers_alpha};
+use dsig_binfield::pcs::{BinPcsParams, OpenedFibers, Subspaces, powers_alpha};
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::keccak::{
     DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_RECEIPT_CHAIN, Digest, hash_node, keccak_p,
@@ -27,7 +27,7 @@ use crate::circuit_layout::{
     STEP_BSHOUT_DYN_END, STEP_BSHOUT_LOG_K, STEP_BSHOUT_LOG_N, STEP_CANOPY_D, STEP_CANOPY_DV,
     STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS, STEP_HEIGHT0, STEP_KECCAK_INSTANCES,
     STEP_KECCAK_LOG_INSTANCES, STEP_LOG_INV_RATE, STEP_MERKLE0_LEVELS, STEP_MERKLE1_LEVELS,
-    STEP_MIN_LINK_DIMS, STEP_POW_BITS, STEP_Q, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS, STEP_WORD_VARS,
+    STEP_MIN_LINK_DIMS, STEP_POW_BITS, STEP_Q, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS,
     SW_CTRL_LANE, SW_DIGESTS_LANE, SW_PARENT_BYTES_LANE, SW_PARENT_WORDS_LANE, SW_PVK_IN_LANE,
     SW_Q_LANE_BASE, SW_ROOTS_LANE, SW_SELF_WORDS_LANE, SW_TAIL_LANE, SW_TRANSPOSE_BASE,
     SW_TW_LANE_BASE, SW_W_FIB_ADDR, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
@@ -2028,12 +2028,12 @@ fn build_links(
         count: q,
         word_pairs: (0..5).map(|k| (k, k)).collect(),
     });
-    // Fold challenges `pcs_fold_chals[0..6]` -> `fold0` `chal_lane`, and `[6..10]` -> `alg_main` `layer1.chal_lane`.
+    // Fold challenges, the sum-check's first ten: `[0..6]` -> `fold0` `chal_lane`, `[6..10]` -> `alg_main` `layer1.chal_lane`.
     for k in 0..6usize {
-        link_ext(&mut lr, segs.alg_main, sc.pcs_fold_sc + k, 3, segs.fold0, gadgets.layer0.chal_lane(), k);
+        link_ext(&mut lr, segs.alg_main, sc.pcs_ring_sc + k, 3, segs.fold0, gadgets.layer0.chal_lane(), k);
     }
     for k in 0..4usize {
-        link_ext(&mut lr, segs.alg_main, sc.pcs_fold_sc + 6 + k, 3, segs.alg_main, gadgets.layer1.chal_lane, k);
+        link_ext(&mut lr, segs.alg_main, sc.pcs_ring_sc + 6 + k, 3, segs.alg_main, gadgets.layer1.chal_lane, k);
     }
 
     // 9. Bit-transpose input (`lane_evals[0..64]` -> `SW_TRANSPOSE_BASE`) & output (`+6*64` -> `SigmaLayout` in `alg_aux`) + `SigmaLayout` alpha/out!
@@ -2542,7 +2542,7 @@ pub fn synthesize_step_witness(
 
     // 5. Extract Stage 0 & Stage 1 fibers & bottom Merkle paths from `parent.opening.pcs.openings` (Octopus dedup -> per-query!).
     let (fibers0, sibs0) = extract_stage0_openings(parent, &pos0s)?;
-    let (fibers1, sibs1) = extract_stage1_openings(parent, &pos1s)?;
+    let (fibers1, sibs1) = extract_stage1_openings(&vk.pcs_params, parent, &pos0s, &pos1s, &trace.pcs_r_prime[..STEP_TOTAL_FOLDS])?;
 
     // 6. Fill `S_KECCAK` (`8,192` TurboShake12 permutations: transcript + Leaf0/1 + Merkle0/1 + Canopy01 + P_VK + P_PROG)!
     let mut k_in = vec![[0u64; 25]; STEP_KECCAK_INSTANCES];
@@ -2749,8 +2749,8 @@ pub fn synthesize_step_witness(
     // 8. Fill `fold0` (`Layer0BaseFoldLayout`) & `S_WORDS` twiddle lanes + `alg_main` (`Layer1BaseFoldLayout`)!
     let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
     let g0_invs = subspace_g0_invs(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
-    let fold0_chals: [BinExt; 6] = trace.pcs_fold_chals[0..6].try_into().unwrap();
-    let fold1_chals: [BinExt; 4] = trace.pcs_fold_chals[6..10].try_into().unwrap();
+    let fold0_chals: [BinExt; 6] = trace.pcs_r_prime[0..6].try_into().unwrap();
+    let fold1_chals: [BinExt; 4] = trace.pcs_r_prime[6..10].try_into().unwrap();
     let layer0_folded = {
         let f0_seg = &mut words[layout.word_range(segs.fold0)];
         vk.gadgets.layer0.fill(f0_seg, &pos0s, &fibers0, &fold0_chals, &subs, &g0_invs)
@@ -3013,7 +3013,6 @@ pub fn synthesize_step_witness(
         }
         write_slot(am, slots.uni_table_val, parent.unified.table_val);
 
-        write_slot(am, slots.pcs_p_eval, parent.opening.pcs.p_eval);
         write_slot(am, slots.pcs_sigma_mirror, sigma_val);
         write_slot(am, slots.pcs_final_mle_mirror, final_mle_val);
         write_slot(am, slots.pcs_w_eval_mirror, rf_w_eval_val);
@@ -3188,13 +3187,12 @@ pub fn synthesize_step_witness(
             }
         }
 
-        // Exact `uni_inner` init target + `pcs_ring_sc` + `pcs_fold_sc` + Deg-2 block boundary lanes!
+        // Exact `uni_inner` init target + `pcs_ring_sc` + Deg-2 block boundary lanes!
         let uni_inner_init = compute_uni_inner_init(vk, parent, &trace, am);
         let uni_inner_fin = fill_sumcheck_deg2(am, sc.uni_inner, uni_inner_init, &parent.unified.inner, &trace.uni_rho);
-        let pcs_ring_fin = fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &parent.opening.pcs.ring_sumcheck, &trace.pcs_r_prime);
-        fill_sumcheck_deg2(am, sc.pcs_fold_sc, parent.opening.pcs.p_eval, &parent.opening.pcs.fold_sumcheck, &trace.pcs_fold_chals);
+        fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &parent.opening.pcs.sumcheck, &trace.pcs_r_prime);
 
-        // Deg-2 block boundary lanes (`batch_inner -> keccak_wire[0..12] -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc -> pcs_fold_sc`).
+        // Deg-2 block boundary lanes (`batch_inner -> keccak_wire[0..12] -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
         fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_wire_inits[0]);
         for l_idx in 0..KECCAK_GKR_LAYERS {
             let next_init = if l_idx + 1 < KECCAK_GKR_LAYERS { kg_wire_inits[l_idx + 1] } else { bs_p.read };
@@ -3203,7 +3201,6 @@ pub fn synthesize_step_witness(
         fill_sumcheck_deg2_boundary(am, sc.bshout_k + STEP_BSHOUT_LOG_K, bshout_k_fin, rf_p.w_eval);
         fill_sumcheck_deg2_boundary(am, sc.rf_sc0 + RF_I_VARS, rf_sc0_fin, uni_inner_init);
         fill_sumcheck_deg2_boundary(am, sc.uni_inner + STEP_BIT_VARS, uni_inner_fin, sigma_val);
-        fill_sumcheck_deg2_boundary(am, sc.pcs_ring_sc + STEP_WORD_VARS, pcs_ring_fin, parent.opening.pcs.p_eval);
 
         // 11e. Fill the 4 `EqTreeLayout`s in `alg_main` (`r_outer[0..9]`, `uni_rho[9..18]`, `r_outer[6..14]`, `uni_rho[11..17]`).
         slots.eq_be_ri.fill(am, &trace.uni_r_outer[0..9]);
@@ -3419,10 +3416,15 @@ fn extract_stage0_openings(
 }
 
 /// Unpack Stage 1 Octopus-deduplicated `TreeOpening` (`openings[1]`) into per-query `16 x BinExt` fibers
-/// and `STEP_MERKLE1_LEVELS = 5` bottom sibling digests.
+/// and `STEP_MERKLE1_LEVELS = 5` bottom sibling digests. The proof sends a stage-1 fiber without the
+/// symbols stage 0 folds to; they are put back from the stage-0 fibers and the fold challenges
+/// ([`OpenedFibers::rebuild`]), and the fold gadgets constrain them.
 fn extract_stage1_openings(
+    pcs_params: &BinPcsParams,
     parent: &ParentProofInput,
+    pos0s: &[usize],
     pos1s: &[usize],
+    fold_challenges: &[BinExt],
 ) -> Result<(Vec<[BinExt; 16]>, Vec<[Digest; STEP_MERKLE1_LEVELS]>), StepError> {
     let op = &parent.opening.pcs.openings[1];
     if op.siblings.is_empty() && op.ext_fibers.len() == 16 && op.ext_fibers.iter().all(|&x| x == BinExt::ZERO) {
@@ -3435,16 +3437,23 @@ fn extract_stage1_openings(
         return Ok((vec![[BinExt::ZERO; 16]; pos1s.len()], vec![zero_sibs; pos1s.len()]));
     }
 
+    let mut unique0: Vec<usize> = pos0s.to_vec();
+    unique0.sort_unstable();
+    unique0.dedup();
+    let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
+    let rebuilt = OpenedFibers::rebuild(pcs_params, &parent.opening.pcs, unique0, fold_challenges, &subs)
+        .map_err(|_| StepError::BadParent("Stage 1 ext_fibers length mismatch"))?;
+    let stage1 = &rebuilt.stages[1];
     let mut unique: Vec<usize> = pos1s.to_vec();
     unique.sort_unstable();
     unique.dedup();
-    if op.ext_fibers.len() != unique.len() * 16 {
-        return Err(StepError::BadParent("Stage 1 ext_fibers length mismatch"));
+    if stage1.queries != unique {
+        return Err(StepError::BadParent("Stage 1 fiber indices"));
     }
     let mut fiber_map: BTreeMap<usize, [BinExt; 16]> = BTreeMap::new();
     let mut leaf_hashes: BTreeMap<usize, Digest> = BTreeMap::new();
-    for (idx, &pos) in unique.iter().enumerate() {
-        let fib: [BinExt; 16] = op.ext_fibers[idx * 16..(idx + 1) * 16].try_into().unwrap();
+    for (&pos, fib) in unique.iter().zip(stage1.fibers.chunks_exact(16)) {
+        let fib: [BinExt; 16] = fib.try_into().unwrap();
         leaf_hashes.insert(pos, hash_leaf_ext(&fib));
         fiber_map.insert(pos, fib);
     }

@@ -700,6 +700,336 @@ unsafe fn additive_fft_chunk_arm(
     }
 }
 
+/// `tw(x)` from a layer's byte lookup tables (`x < 2^32`): the twiddle at offset `x` of a half.
+#[inline(always)]
+fn byte_lut_twiddle(lut: &[[crate::gf64::GF2_64; 256]; 4], x: usize) -> u64 {
+    let b = (x as u32).to_le_bytes();
+    lut[0][b[0] as usize].0 ^ lut[1][b[1] as usize].0 ^ lut[2][b[2] as usize].0 ^ lut[3][b[3] as usize].0
+}
+
+/// The lanes [`additive_fft_group`] computes at once: its outputs come in runs of `lanes << g`
+/// words, and every half it reads must hold at least `lanes` words.
+pub(crate) fn additive_fft_group_lanes() -> usize {
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx512Vpclmul => 8,
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 => 4,
+        _ => 1,
+    }
+}
+
+/// `g` consecutive layers (`1 <= g <= 3`) of the additive FFT in one pass: the layers that
+/// [`additive_fft_chunk`] runs one at a time, from the layer whose half is `half` (`luts[0]`) to the
+/// one whose half is `half << (g - 1)` (`luts[g - 1]`).
+///
+/// A layer with half `h` maps, inside each block of `2h` words, `(src[j], src[h + j])` to
+/// `(out[2j], out[2j + 1]) = (src[j] + tw(j) src[h + j], out[2j] + src[h + j])`. Composed over `g`
+/// layers, the `2^g` outputs `out[B b + 2^g j .. B b + 2^g (j + 1)]` (`B = half << g`) depend only on
+/// the `2^g` inputs `src[B b + j + k half]`, `k < 2^g`; they are computed in registers for
+/// [`additive_fft_group_lanes`] consecutive `j` at a time. `dst` is the part of the output that
+/// starts at `dst_off`; both are multiples of `lanes << g`, and `half >= lanes`.
+pub(crate) fn additive_fft_group(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    let g = luts.len();
+    assert!((1..=3).contains(&g), "one to three layers");
+    let lanes = additive_fft_group_lanes();
+    assert!(half >= lanes && half.is_power_of_two(), "every half holds a run of lanes");
+    assert!(dst_off.is_multiple_of(lanes << g) && dst.len().is_multiple_of(lanes << g), "whole runs");
+    dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, (dst.len() / 2 * g) as u64);
+    dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (dst.len() / 2 * g) as u64);
+    macro_rules! dispatch {
+        ($f:ident) => {
+            match g {
+                1 => $f::<1>(src, dst, dst_off, half, luts),
+                2 => $f::<2>(src, dst, dst_off, half, luts),
+                _ => $f::<3>(src, dst, dst_off, half, luts),
+            }
+        };
+    }
+    match simd_level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `avx512f` + `avx512vl` + `vpclmulqdq` verified by `simd_level`.
+        SimdLevel::Avx512Vpclmul => unsafe { dispatch!(additive_fft_group_avx512) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `vpclmulqdq` + `avx2` verified by `simd_level`.
+        SimdLevel::VpclmulAvx2 => unsafe { dispatch!(additive_fft_group_avx2) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `pclmulqdq` + `avx2` verified by `simd_level`.
+        SimdLevel::PclmulAvx2 => unsafe { dispatch!(additive_fft_group_pclmul_avx2) },
+        _ => dispatch!(additive_fft_group_scalar),
+    }
+}
+
+/// The body of [`additive_fft_group`] for `$lanes` lanes, in the caller's `unsafe` block: `$load(ptr)`,
+/// `$store(ptr, v)`, `$xor`, `$mul(twiddles, values)`, `$set(&[u64; $lanes])`, functions with the
+/// caller's target features so that they inline.
+macro_rules! additive_fft_group_body {
+    ($G:ident, $src:ident, $dst:ident, $dst_off:ident, $half:ident, $luts:ident,
+     $lanes:literal, $zero:expr, $load:ident, $store:ident, $xor:ident, $mul:ident, $set:ident) => {{
+        let n_out: usize = 1 << $G;
+        let lanes: usize = $lanes;
+        let block = $half << $G;
+        // `small[t][q]`: lane `i` holds `tw_t(2^t i + q)`; `tw_t(2^t j0 + 2^t i + q)` is that plus
+        // `tw_t(2^t j0)`, the twiddles being `F_2`-linear in the offset and `j0` a multiple of `lanes`.
+        let mut small = [[$zero; 4]; 3];
+        for t in 0..$G {
+            for q in 0..1usize << t {
+                let mut w = [0u64; $lanes];
+                for (i, slot) in w.iter_mut().enumerate() {
+                    *slot = byte_lut_twiddle($luts[t], (i << t) + q);
+                }
+                small[t][q] = $set(&w);
+            }
+        }
+        let src_ptr = $src.as_ptr().cast::<u64>();
+        let mut o = 0usize;
+        while o < $dst.len() {
+            let at = $dst_off + o;
+            let (b, j0) = (at / block, (at % block) >> $G);
+            let base = b * block + j0;
+            let mut x = [$zero; 8];
+            for (k, slot) in x.iter_mut().enumerate().take(n_out) {
+                debug_assert!(base + k * $half + lanes <= $src.len());
+                // `j0 + lanes <= half`, so `lanes` words from `base + k half` lie in block `b`.
+                *slot = $load(src_ptr.add(base + k * $half));
+            }
+            for t in 0..$G {
+                let tb = byte_lut_twiddle($luts[t], j0 << t);
+                let tbv = $set(&[tb; $lanes]);
+                let mut y = [$zero; 8];
+                for a in 0..n_out >> (t + 1) {
+                    for q in 0..1usize << t {
+                        let u = x[((2 * a) << t) | q];
+                        let v = x[((2 * a + 1) << t) | q];
+                        let lo = $xor(u, $mul($xor(tbv, small[t][q]), v));
+                        y[(a << (t + 1)) + 2 * q] = lo;
+                        y[(a << (t + 1)) + 2 * q + 1] = $xor(lo, v);
+                    }
+                }
+                x = y;
+            }
+            let mut rows = [[0u64; $lanes]; 8];
+            for (row, v) in rows.iter_mut().zip(&x).take(n_out) {
+                $store(row.as_mut_ptr(), *v);
+            }
+            for i in 0..lanes {
+                for (q, row) in rows.iter().enumerate().take(n_out) {
+                    $dst[o + i * n_out + q] = crate::gf64::GF2_64(row[i]);
+                }
+            }
+            o += lanes * n_out;
+        }
+    }};
+}
+
+fn additive_fft_group_scalar<const G: usize>(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    #[inline(always)]
+    unsafe fn load(p: *const u64) -> u64 {
+        // SAFETY: the caller passes a readable word.
+        unsafe { *p }
+    }
+    #[inline(always)]
+    unsafe fn store(p: *mut u64, v: u64) {
+        // SAFETY: the caller passes a writable word.
+        unsafe { *p = v }
+    }
+    #[inline(always)]
+    fn xor(a: u64, b: u64) -> u64 {
+        a ^ b
+    }
+    #[inline(always)]
+    fn mul(a: u64, b: u64) -> u64 {
+        (crate::gf64::GF2_64(a) * crate::gf64::GF2_64(b)).0
+    }
+    #[inline(always)]
+    fn set(w: &[u64; 1]) -> u64 {
+        w[0]
+    }
+
+    // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 1, 0u64, load, store, xor, mul, set) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn additive_fft_group_avx2<const G: usize>(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    use core::arch::x86_64::*;
+
+    /// Four `GF(2^64)` products: two `vpclmulqdq` and the shift reduction of [`crate::gf64::reduce128`].
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    fn mul4(a: __m256i, b: __m256i) -> __m256i {
+        let p_even = _mm256_clmulepi64_epi128::<0x00>(a, b);
+        let p_odd = _mm256_clmulepi64_epi128::<0x11>(a, b);
+        let l = _mm256_unpacklo_epi64(p_even, p_odd);
+        let h = _mm256_unpackhi_epi64(p_even, p_odd);
+        let g = _mm256_xor_si256(
+            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
+            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
+        );
+        let lg = _mm256_xor_si256(l, g);
+        let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
+        _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load(p: *const u64) -> __m256i {
+        // SAFETY: the caller passes `4` readable words.
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store(p: *mut u64, v: __m256i) {
+        // SAFETY: the caller passes `4` writable words.
+        unsafe { _mm256_storeu_si256(p.cast(), v) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn xor(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_xor_si256(a, b)
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn set(w: &[u64; 4]) -> __m256i {
+        // SAFETY: `w` is `4` words.
+        unsafe { _mm256_loadu_si256(w.as_ptr().cast()) }
+    }
+
+    // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
+}
+
+/// [`additive_fft_group_avx2`] for CPUs with `pclmulqdq` but not `vpclmulqdq` (four 128-bit
+/// products per four lanes, the reduction in `AVX2`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,pclmulqdq")]
+unsafe fn additive_fft_group_pclmul_avx2<const G: usize>(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,pclmulqdq")]
+    fn mul4(a: __m256i, b: __m256i) -> __m256i {
+        let (a0, a1) = (_mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a));
+        let (b0, b1) = (_mm256_castsi256_si128(b), _mm256_extracti128_si256::<1>(b));
+        let p_even = _mm256_set_m128i(_mm_clmulepi64_si128::<0x00>(a1, b1), _mm_clmulepi64_si128::<0x00>(a0, b0));
+        let p_odd = _mm256_set_m128i(_mm_clmulepi64_si128::<0x11>(a1, b1), _mm_clmulepi64_si128::<0x11>(a0, b0));
+        let l = _mm256_unpacklo_epi64(p_even, p_odd);
+        let h = _mm256_unpackhi_epi64(p_even, p_odd);
+        let g = _mm256_xor_si256(
+            _mm256_xor_si256(h, _mm256_srli_epi64::<63>(h)),
+            _mm256_xor_si256(_mm256_srli_epi64::<61>(h), _mm256_srli_epi64::<60>(h)),
+        );
+        let lg = _mm256_xor_si256(l, g);
+        let g13 = _mm256_xor_si256(_mm256_slli_epi64::<1>(g), _mm256_slli_epi64::<3>(g));
+        _mm256_xor_si256(_mm256_xor_si256(lg, g13), _mm256_slli_epi64::<4>(g))
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load(p: *const u64) -> __m256i {
+        // SAFETY: the caller passes `4` readable words.
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store(p: *mut u64, v: __m256i) {
+        // SAFETY: the caller passes `4` writable words.
+        unsafe { _mm256_storeu_si256(p.cast(), v) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn xor(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_xor_si256(a, b)
+    }
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn set(w: &[u64; 4]) -> __m256i {
+        // SAFETY: `w` is `4` words.
+        unsafe { _mm256_loadu_si256(w.as_ptr().cast()) }
+    }
+
+    // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 4, _mm256_setzero_si256(), load, store, xor, mul4, set) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+unsafe fn additive_fft_group_avx512<const G: usize>(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    use core::arch::x86_64::*;
+
+    /// Eight `GF(2^64)` products, as in `additive_fft_chunk_avx512`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,vpclmulqdq")]
+    fn mul8(a: __m512i, b: __m512i) -> __m512i {
+        let p_even = _mm512_clmulepi64_epi128::<0x00>(a, b);
+        let p_odd = _mm512_clmulepi64_epi128::<0x11>(a, b);
+        let l = _mm512_unpacklo_epi64(p_even, p_odd);
+        let h = _mm512_unpackhi_epi64(p_even, p_odd);
+        let t = _mm512_ternarylogic_epi64::<0x96>(h, _mm512_srli_epi64::<63>(h), _mm512_srli_epi64::<61>(h));
+        let g = _mm512_xor_si512(t, _mm512_srli_epi64::<60>(h));
+        let lg = _mm512_xor_si512(l, g);
+        let lg13 = _mm512_ternarylogic_epi64::<0x96>(lg, _mm512_slli_epi64::<1>(g), _mm512_slli_epi64::<3>(g));
+        _mm512_xor_si512(lg13, _mm512_slli_epi64::<4>(g))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn load(p: *const u64) -> __m512i {
+        // SAFETY: the caller passes `8` readable words.
+        unsafe { _mm512_loadu_si512(p.cast()) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn store(p: *mut u64, v: __m512i) {
+        // SAFETY: the caller passes `8` writable words.
+        unsafe { _mm512_storeu_si512(p.cast(), v) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn xor(a: __m512i, b: __m512i) -> __m512i {
+        _mm512_xor_si512(a, b)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn set(w: &[u64; 8]) -> __m512i {
+        // SAFETY: `w` is `8` words.
+        unsafe { _mm512_loadu_si512(w.as_ptr().cast()) }
+    }
+
+    // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
+    unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 8, _mm512_setzero_si512(), load, store, xor, mul8, set) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

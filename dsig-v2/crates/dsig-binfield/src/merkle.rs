@@ -35,12 +35,19 @@ fn squeeze_digest50(s: &State, out: &mut Digest) {
 /// Hash `values.len() / width` contiguous `GF2_64` fibers into 50-byte leaf digests using 8-way
 /// SIMD `keccak_p12_batch` (bit-exact to [`hash_leaf_gf64`]).
 pub fn hash_leaves_gf64_batch(values: &[GF2_64], width: usize) -> Vec<Digest> {
+    assert!(width > 0 && values.len().is_multiple_of(width));
+    let mut out = vec![[0u8; DIGEST_BYTES]; values.len() / width];
+    hash_leaves_gf64_into(values, width, &mut out);
+    out
+}
+
+/// [`hash_leaves_gf64_batch`] into `out` (one digest per fiber), such as the leaf half of a
+/// [`MerkleTree::from_heap_nodes`] buffer.
+pub fn hash_leaves_gf64_into(values: &[GF2_64], width: usize, out: &mut [Digest]) {
     const RATE_LANES: usize = 17;
     const BATCH: usize = 8;
-    assert!(width > 0 && values.len().is_multiple_of(width));
-    let count = values.len() / width;
-    let mut out = vec![[0u8; DIGEST_BYTES]; count];
-    par::for_each_chunk_mut(&mut out, 256, |off, chunk| {
+    assert!(width > 0 && values.len() == out.len() * width);
+    par::for_each_chunk_mut(out, 256, |off, chunk| {
         let mut states = [[0u64; 25]; BATCH];
         let mut i = 0usize;
         while i < chunk.len() {
@@ -71,18 +78,23 @@ pub fn hash_leaves_gf64_batch(values: &[GF2_64], width: usize) -> Vec<Digest> {
             i += take;
         }
     });
-    out
 }
 
 /// Hash `values.len() / width` contiguous `BinExt` fibers into 50-byte leaf digests using 8-way
 /// SIMD `keccak_p12_batch` (bit-exact to [`hash_leaf_ext`]).
 pub fn hash_leaves_ext_batch(values: &[BinExt], width: usize) -> Vec<Digest> {
+    assert!(width > 0 && values.len().is_multiple_of(width));
+    let mut out = vec![[0u8; DIGEST_BYTES]; values.len() / width];
+    hash_leaves_ext_into(values, width, &mut out);
+    out
+}
+
+/// [`hash_leaves_ext_batch`] into `out` (one digest per fiber).
+pub fn hash_leaves_ext_into(values: &[BinExt], width: usize, out: &mut [Digest]) {
     const RATE_LANES: usize = 17;
     const BATCH: usize = 8;
-    assert!(width > 0 && values.len().is_multiple_of(width));
-    let count = values.len() / width;
-    let mut out = vec![[0u8; DIGEST_BYTES]; count];
-    par::for_each_chunk_mut(&mut out, 256, |off, chunk| {
+    assert!(width > 0 && values.len() == out.len() * width);
+    par::for_each_chunk_mut(out, 256, |off, chunk| {
         let mut states = [[0u64; 25]; BATCH];
         let mut i = 0usize;
         while i < chunk.len() {
@@ -115,7 +127,23 @@ pub fn hash_leaves_ext_batch(values: &[BinExt], width: usize) -> Vec<Digest> {
             i += take;
         }
     });
-    out
+}
+
+/// The Merkle tree over the `GF2_64` fibers of `width` words of `values`, its leaves hashed straight
+/// into the tree's buffer.
+pub fn tree_of_gf64_fibers(values: &[GF2_64], width: usize) -> MerkleTree {
+    let count = values.len() / width;
+    let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+    hash_leaves_gf64_into(values, width, &mut nodes[count..]);
+    MerkleTree::from_heap_nodes(nodes)
+}
+
+/// [`tree_of_gf64_fibers`] for `BinExt` fibers.
+pub fn tree_of_ext_fibers(values: &[BinExt], width: usize) -> MerkleTree {
+    let count = values.len() / width;
+    let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+    hash_leaves_ext_into(values, width, &mut nodes[count..]);
+    MerkleTree::from_heap_nodes(nodes)
 }
 
 /// Reverse the low `bits` of `x`; a zero-width reversal is zero.
