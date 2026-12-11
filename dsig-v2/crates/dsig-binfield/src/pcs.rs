@@ -46,11 +46,55 @@ const QROM_SLACK: f64 = 0.023;
 const LOG_QUERY_BUDGET: f64 = 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BinTarget {
     /// 128-bit `[CDHZ25]` multi-round QROM soundness at `t = 2^64` queries (unique decoding).
     Qrom128,
-    /// 128-bit classical ROM soundness (unique decoding, apples-to-apples with 128-bit STARKs).
+    /// 128-bit classical ROM soundness at `t = 2^64` queries (unique decoding): `192` bits of
+    /// round-by-round soundness.
     Classical128,
+    /// **For comparison only. Not a security target of this crate; never deploy it.**
+    ///
+    /// The accounting most hash-based proof systems quote as "128-bit": round-by-round
+    /// soundness of `128` bits with no query budget charged against it, and proximity counted at
+    /// the Johnson radius `1 - sqrt(rho)` (`log_inv_rate / 2` bits per query, `128` queries at
+    /// rate `1/4`, against `284` for [`BinTarget::Classical128`]). This crate does not accept
+    /// that analysis for its own code: its domains are additive and lie in a proper subfield of
+    /// the challenge field, where the Johnson threshold itself has exceptional challenges
+    /// (see [`proximity_radius`]). By this crate's accounting the same parameters give about
+    /// `87` bits of round-by-round soundness and about `23` bits at `2^64` queries
+    /// ([`BinPcsParams::rbr_bits`], [`BinPcsParams::classical_bits`]).
+    ///
+    /// It exists so that proof sizes and prover times can be set beside systems that use the
+    /// conventional accounting. The comparison is still not like for like: the challenge field
+    /// stays `GF(2^320)` (40-byte symbols) and Merkle digests stay 50 bytes. No Lean statement
+    /// covers it. It has no settlement wire code ([`BinTarget::is_deployable`]).
+    #[cfg(feature = "comparison-params")]
+    Conventional128,
+}
+
+impl BinTarget {
+    /// The byte that binds the target into transcripts and parameter descriptors: `0` for
+    /// [`BinTarget::Classical128`] and `1` for [`BinTarget::Qrom128`] (the flag those always
+    /// absorbed), `2` for the comparison-only target.
+    pub const fn transcript_tag(self) -> u8 {
+        match self {
+            BinTarget::Classical128 => 0,
+            BinTarget::Qrom128 => 1,
+            #[cfg(feature = "comparison-params")]
+            BinTarget::Conventional128 => 2,
+        }
+    }
+
+    /// Whether proofs at this target may be settled, relayed or accepted by a verifier that
+    /// stands for a security claim. `false` only for the comparison-only target.
+    pub const fn is_deployable(self) -> bool {
+        match self {
+            BinTarget::Classical128 | BinTarget::Qrom128 => true,
+            #[cfg(feature = "comparison-params")]
+            BinTarget::Conventional128 => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +158,13 @@ fn classical_bits_at(rbr: f64) -> f64 {
 /// superpolynomial exceptions below it on dense domains.
 pub fn proximity_radius(log_inv_rate: usize) -> f64 {
     (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
+}
+
+/// Bits per query at the Johnson radius `1 - sqrt(rho)`: `-log2(sqrt(rho))`. Used only to size
+/// [`BinTarget::Conventional128`]; this crate's own analysis stays at [`proximity_radius`].
+#[cfg(feature = "comparison-params")]
+fn conventional_bits_per_query(log_inv_rate: usize) -> f64 {
+    log_inv_rate as f64 / 2.0
 }
 
 impl BinPcsParams {
@@ -216,12 +267,29 @@ impl BinPcsParams {
                 }
                 q
             }
+            // Comparison only: `128` round-by-round bits at the Johnson radius, no query budget.
+            #[cfg(feature = "comparison-params")]
+            BinTarget::Conventional128 => {
+                let per_query = conventional_bits_per_query(log_inv_rate);
+                let bits = |q: usize| sum_bits(q as f64 * per_query + pow_classical, mca_bits);
+                if bits(q_max) < 128.0 {
+                    return Err(BinPcsError::Size);
+                }
+                let mut q = 1usize;
+                while bits(q) < 128.0 {
+                    q += 1;
+                }
+                q
+            }
         };
         let rbr_qrom = sum_bits(queries as f64 * per_query_bits + pow_qrom, mca_bits);
         let rbr_classical = sum_bits(queries as f64 * per_query_bits + pow_classical, mca_bits);
+        // For the comparison-only target these stay this crate's own (unique-decoding) figures.
         let rbr_bits = match target {
             BinTarget::Qrom128 => rbr_qrom,
             BinTarget::Classical128 => rbr_classical,
+            #[cfg(feature = "comparison-params")]
+            BinTarget::Conventional128 => rbr_classical,
         };
         let qrom_bits = qrom_bits_at(rbr_qrom, challenge_rounds);
         let classical_bits = classical_bits_at(rbr_classical);
@@ -241,12 +309,47 @@ impl BinPcsParams {
         })
     }
 
+    /// The parameters a default opening of a `2^bit_vars`-bit table uses at `target`: the one
+    /// place that choice is made. Every caller that is handed a [`BinTarget`] (the slab, the
+    /// Keccak GKR, Twist) goes through here.
+    ///
+    /// Today it is one fixed shape for every size and target: rate `1/4`, a uniform fold of
+    /// `3`, `2^6` final coefficients, no grinding ([`Self::DEFAULT_LOG_INV_RATE`],
+    /// [`Self::DEFAULT_FOLD`]). Nothing selects it; it is the first shape the scheme had.
+    /// [`Self::new_with_schedule`] already admits rates `1/2..1/16`, a fold per stage,
+    /// `2^6..2^12` final coefficients and pre-query grinding, and `dsig-whir` chooses among its
+    /// equivalents with a calculator and a generated, Lean-pinned plan table
+    /// (`dsig-whir/src/plans.rs`). `BinPcs` has neither yet (`notes/floor.md`, section 2).
+    pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
+        Self::new(bit_vars, Self::DEFAULT_LOG_INV_RATE, Self::DEFAULT_FOLD, target)
+    }
+
+    /// `log2` of the inverse rate of [`Self::for_target`].
+    pub const DEFAULT_LOG_INV_RATE: usize = 2;
+    /// The uniform fold arity (`log2`) of [`Self::for_target`].
+    pub const DEFAULT_FOLD: usize = 3;
+
     pub fn qrom_128(bit_vars: usize) -> Result<Self, BinPcsError> {
-        Self::new(bit_vars, 2, 3, BinTarget::Qrom128)
+        Self::for_target(bit_vars, BinTarget::Qrom128)
     }
 
     pub fn classical_128(bit_vars: usize) -> Result<Self, BinPcsError> {
-        Self::new(bit_vars, 2, 3, BinTarget::Classical128)
+        Self::for_target(bit_vars, BinTarget::Classical128)
+    }
+
+    /// Comparison only; see [`BinTarget::Conventional128`].
+    #[cfg(feature = "comparison-params")]
+    pub fn conventional_128(bit_vars: usize) -> Result<Self, BinPcsError> {
+        Self::for_target(bit_vars, BinTarget::Conventional128)
+    }
+
+    /// Round-by-round bits of these parameters under the conventional accounting (Johnson
+    /// radius, grinding credited in full, no query budget): the figure
+    /// [`BinTarget::Conventional128`] is sized by. Not a claim of this crate.
+    #[cfg(feature = "comparison-params")]
+    pub fn conventional_rbr_bits(&self) -> f64 {
+        let mca_bits = BIN_FIELD_BITS - (self.word_vars + self.log_inv_rate) as f64;
+        sum_bits(self.queries as f64 * conventional_bits_per_query(self.log_inv_rate) + self.pow_bits as f64, mca_bits)
     }
 
     /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, fold/schedule,
@@ -285,7 +388,7 @@ impl BinPcsParams {
 
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-binpcs/v1".to_vec();
-        for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, (self.target == BinTarget::Qrom128) as usize] {
+        for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, self.target.transcript_tag() as usize] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
         if !self.is_legacy_uniform() {
@@ -1734,7 +1837,7 @@ mod tests {
                 let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
                 let level = |rbr: f64| match target {
                     BinTarget::Qrom128 => qrom_bits_at(rbr, rounds),
-                    BinTarget::Classical128 => classical_bits_at(rbr),
+                    _ => classical_bits_at(rbr),
                 };
                 let need = |per_query: f64| (1..).find(|&q| level(sum_bits(q as f64 * per_query, mca)) >= 128.0).unwrap();
                 assert_eq!(p.queries, need(-(1.0 - delta).log2()), "{target:?}");
@@ -1834,7 +1937,7 @@ mod tests {
     }
 
     #[test]
-    fn infeasible_mca_domain_returns_size_error_and_deployed_queries_match_lean() {
+    fn infeasible_mca_domain_returns_size_error_and_default_query_counts_are_pinned() {
         for bit_vars in 13..=59 {
             let p = BinPcsParams::qrom_128(bit_vars).unwrap();
             let expected = match bit_vars {
@@ -1855,6 +1958,49 @@ mod tests {
             assert!(p.classical_bits >= 128.0);
         }
         assert_eq!(BinPcsParams::classical_128(65), Err(BinPcsError::Size));
+    }
+
+    #[test]
+    fn the_security_targets_keep_their_transcript_bytes() {
+        // The tag replaced `(target == Qrom128) as u8` at every site that binds a target.
+        assert_eq!(BinTarget::Classical128.transcript_tag(), 0);
+        assert_eq!(BinTarget::Qrom128.transcript_tag(), 1);
+        assert!(BinTarget::Classical128.is_deployable() && BinTarget::Qrom128.is_deployable());
+    }
+
+    /// The comparison-only target: sized by the conventional accounting, far below this crate's
+    /// own, bound apart from the security targets, and refused by their verifier.
+    #[cfg(feature = "comparison-params")]
+    #[test]
+    fn the_comparison_target_is_128_conventional_bits_and_no_security_target() {
+        assert!(!BinTarget::Conventional128.is_deployable());
+        assert_eq!(BinTarget::Conventional128.transcript_tag(), 2);
+        for bit_vars in [13usize, 25, 40] {
+            let p = BinPcsParams::conventional_128(bit_vars).unwrap();
+            assert_eq!(p.queries, 128, "conventional_128({bit_vars})");
+            assert!(p.conventional_rbr_bits() >= 128.0);
+            // This crate's accounting of the same parameters.
+            assert!((86.0..88.0).contains(&p.rbr_bits), "{}", p.rbr_bits);
+            assert!((22.0..24.0).contains(&p.classical_bits), "{}", p.classical_bits);
+            let c = BinPcsParams::classical_128(bit_vars).unwrap();
+            assert_eq!(c.queries, 284);
+            assert_ne!(p.descriptor(), c.descriptor());
+            assert_eq!(p.canonical().unwrap(), p);
+        }
+
+        let n = 14usize;
+        let conv = BinPcsParams::conventional_128(n).unwrap();
+        let words: Vec<u64> = (0..1u64 << (n - 6)).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 17)).collect();
+        let (commitment, state) = commit(&conv, &words);
+        let z: Vec<BinExt> = (0..n).map(|i| BinExt::basis(3 * i + 1)).collect();
+        let v = lane_evals(words.len(), |w| words[w], &z[6..]).iter().zip(eq_table(&z[..6])).fold(BinExt::ZERO, |a, (s, e)| a ^ (*s * e));
+        let claims = vec![(z, v)];
+        let proof = open(&conv, &state, &claims, &mut BinTranscript::new(b"conv")).unwrap();
+        assert_eq!(proof.openings[0].base_fibers.len() <= 128 << conv.fold_schedule[0], true);
+        verify(&conv, &commitment, &claims, &proof, &mut BinTranscript::new(b"conv")).unwrap();
+        // A verifier that stands for a security claim uses its own parameters and refuses it.
+        let classical = BinPcsParams::classical_128(n).unwrap();
+        assert!(verify(&classical, &commitment, &claims, &proof, &mut BinTranscript::new(b"conv")).is_err());
     }
 
     #[test]
