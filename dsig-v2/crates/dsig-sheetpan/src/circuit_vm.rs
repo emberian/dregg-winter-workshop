@@ -14,10 +14,10 @@ use dsig_slab::{Layout, SegId};
 use crate::circuit_layout::{
     ParentSlots, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV, STEP_CANOPY_D, STEP_CANOPY_DV,
     STEP_CANOPY_LOG_K, STEP_CANOPY_LOG_N, STEP_CANOPY_VAL_BITS, STEP_D0, STEP_D_FINAL,
-    STEP_FINAL_VARS, STEP_KECCAK_LOG_INSTANCES, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS,
+    KECCAK_IN_ROUNDS, KECCAK_PACK_ROUNDS, STEP_FINAL_VARS, STEP_KECCAK_LOG_INSTANCES, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS,
     STEP_WORD_VARS, StepSegs, SumcheckMap,
 };
-use crate::gadgets::KECCAK_GKR_LAYERS;
+use crate::keccak_gkr::KECCAK_GKR_LAYERS;
 use crate::ring_frob_gkr::{RF_FROB_COUNT, RF_I_VARS, RF_LAYER_WIRES, RF_WORD_VARS};
 use crate::stmt::STEP_STMT_WORDS;
 use crate::structured::{LaneRef, RowBinExtRegion, StructWordRegion};
@@ -205,14 +205,35 @@ pub fn compile_parent_verifier_vm(
     }
 
     // --------------------------------------------------------------------------------------------
-    // 2. Parent Coprocessor 1: `KeccakCo` (`12` wire_init links; main/chi/iota/wire_final live in `KeccakGkrLayout`!)
+    // 2. Parent Coprocessor 1: `KeccakCo`. The layers are `KeccakGkrLayout`'s; here, on its mirrors,
+    //    the top claim (`eq` weights) and the input reduction's `mu` factor.
     // --------------------------------------------------------------------------------------------
-    for l_idx in 0..KECCAK_GKR_LAYERS {
-        let [f0, f1, f2] = slots.keccak_finals[l_idx];
-        let g = slots.keccak_gamma[l_idx];
-        let t1 = vm.fma(g, f2, f1);
-        let wire_init = vm.fma(g, t1, f0);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.keccak_wire[l_idx]), wire_init);
+    {
+        let r0 = &slots.keccak_r0;
+        // The top claim: `mu = eq(r0[11..15])`, value `top + sum_{z in RC} eq(r0[..11], z)` (`kappa = 1`).
+        let eq_places = vm.eq_table(&r0[11..15]);
+        for (&m, &e) in slots.kg_top_mu.iter().zip(&eq_places) {
+            vm.assert_eq_if_nz(m, e);
+        }
+        let rc = dsig_keccak_gkr::layer_rcs(dsig_keccak_gkr::Variant::TurboShake12, KECCAK_GKR_LAYERS)[0];
+        let iota_terms: Vec<SlotId> = (0..64).filter(|z| rc >> z & 1 == 1).map(|z| vm.eq_at_index(&r0[..11], z)).collect();
+        let iota = vm.sum_xor(&iota_terms);
+        let top_value = vm.xor(slots.keccak_top, iota);
+        vm.assert_eq_if_nz(slots.kg_top_value, top_value);
+        // The top layer's end: `END_0 == w(rho_x) * F_0`, `w` the top claim's weights `eq(r0[..11])`
+        // on the `1600` state positions: `eq(z part) * sum_{lane < 25} eq(lane part)`.
+        let rho_x0 = SumcheckMap::deg3m_chals(sc.keccak_pos[0], 11);
+        let w_z = vm.eq_eval(&r0[..6], &rho_x0[..6]);
+        let w_lanes = vm.eq_shifted_range(&r0[6..11], &rho_x0[6..11], 0, 0, 25);
+        let w0 = vm.mul(w_z, w_lanes);
+        let end0 = vm.mul(w0, slots.kg_top_f);
+        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.keccak_pos[0], 11), end0);
+        // The input reduction's factor: `F_in = mu~(rho[11..15]) * below`.
+        let rho_in = SumcheckMap::deg2_chals(sc.keccak_in, KECCAK_IN_ROUNDS);
+        let eq_in = vm.eq_table(&rho_in[11..]);
+        let mu_at = vm.dot(&slots.kg_last_mu, &eq_in);
+        let f_in = vm.mul(mu_at, slots.keccak_below);
+        vm.assert_eq_if_nz(slots.kg_f_in, f_in);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -621,7 +642,7 @@ pub fn compile_parent_verifier_vm(
         let prior_vals = [
             slots.batch_seg_val,
             slots.keccak_top,
-            slots.keccak_below[KECCAK_GKR_LAYERS - 1],
+            slots.keccak_below,
             slots.ss_t_val,
             slots.ss_value,
         ];
@@ -856,12 +877,9 @@ pub fn compile_parent_verifier_vm(
             let s1 = vm.mul(sc_prior[1], sel_k);
             w_terms.push(vm.mul(s1, eq1_h));
 
-            // Prior 2: `keccak` Input (`keccak_wire[11][0..11] || keccak_main[11][0..log_k_inst] || 0`)
-            let k_ru11 = SumcheckMap::deg2_chals(sc.keccak_wire[11], 11);
-            let k_rb11 = SumcheckMap::gruen_chals(sc.keccak_main[11], STEP_KECCAK_LOG_INSTANCES);
-            let mut z2 = Vec::with_capacity(k_in_vars);
-            z2.extend_from_slice(&k_ru11);
-            z2.extend_from_slice(&k_rb11);
+            // Prior 2: `keccak` Input (the input reduction's positions and places, the last layer's packs, `0`)
+            let mut z2 = SumcheckMap::deg2_chals(sc.keccak_in, KECCAK_IN_ROUNDS);
+            z2.extend_from_slice(&SumcheckMap::gruen_chals(sc.keccak_pack[KECCAK_GKR_LAYERS - 1], KECCAK_PACK_ROUNDS));
             let eq2_lo = vm.eq_eval(&z2, &uni_rho[..k_in_vars]);
             let eq2_h = vm.mul_one_xor(eq2_lo, uni_rho[k_in_vars]);
             let s2 = vm.mul(sc_prior[2], sel_k);

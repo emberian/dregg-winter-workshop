@@ -46,6 +46,26 @@ impl GkrProof {
         1 << self.log_instances
     }
 
+    /// The top values: the `Output` claim's, then the `Midpoint`'s when checkpointed.
+    pub fn top(&self) -> &[BinExt] {
+        &self.top
+    }
+
+    /// One [`LayerProof`] per round, from the top.
+    pub fn layers(&self) -> &[LayerProof] {
+        &self.layers
+    }
+
+    /// The input reduction's rounds, `(c0, c2)` each.
+    pub fn bottom(&self) -> &[BinExt] {
+        &self.bottom
+    }
+
+    /// The boundary values below the last layer: `Input`, then `Midpoint` when checkpointed.
+    pub fn below(&self) -> &[BinExt] {
+        &self.below
+    }
+
     /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
     pub fn encoded_len(variant: Variant, instances: usize) -> usize {
         2 + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize)

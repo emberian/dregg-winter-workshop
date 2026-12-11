@@ -183,7 +183,7 @@ pub(crate) fn prove_trace(
 
 /// The round constants of GKR layer `l` (`1..=rounds`): one, or the low and high halves' when
 /// checkpointed.
-pub(crate) fn layer_rcs(variant: Variant, l: usize) -> Vec<u64> {
+pub fn layer_rcs(variant: Variant, l: usize) -> Vec<u64> {
     if variant.mixed() { vec![RC[l - 1], RC[12 + l - 1]] } else { vec![RC[variant.rc_index(l)]] }
 }
 
@@ -234,7 +234,7 @@ pub(crate) fn prove_trace_inner(
 
 /// The claim the layers start from: the multilinear extension of the top layer at `r0`
 /// (positions, places, packs), its value `value`.
-pub(crate) fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
+pub fn first_claim(r0: &[BinExt], shape: Shape, value: BinExt) -> Claim {
     let p = shape.pack_vars;
     let mut weights = eq_table(&r0[..ROW_VARS]);
     weights.truncate(STATE_BITS);

@@ -68,7 +68,7 @@ const MAX_SKIP: usize = 4;
 
 /// Pack geometry of a batch of `2^(pack_vars + y_vars)` halves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Shape {
+pub struct Shape {
     pub pack_vars: usize,
     pub y_vars: usize,
     /// Pack variables of a group, bound from the summand's values on `{0, 1, inf}^skip`.
@@ -76,7 +76,7 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    pub(crate) fn new(log_instances: usize, mixed: bool) -> Self {
+    pub fn new(log_instances: usize, mixed: bool) -> Self {
         let pack_vars = log_instances.min(4);
         let y_vars = log_instances - pack_vars + mixed as usize;
         Self { pack_vars, y_vars, skip: y_vars.min(MAX_SKIP) }
@@ -119,7 +119,7 @@ impl Shape {
 
 /// A weighted sum of one layer's bits (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Claim {
+pub struct Claim {
     pub value: BinExt,
     pub mu: Vec<BinExt>,
     pub point: Vec<BinExt>,
@@ -128,7 +128,7 @@ pub(crate) struct Claim {
 
 /// The messages of one layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LayerProof {
+pub struct LayerProof {
     pub product: Vec<BinExt>,
     pub packs: Vec<BinExt>,
     pub positions: Vec<BinExt>,
@@ -159,7 +159,7 @@ pub(crate) fn projection(mu: &[BinExt]) -> [BinExt; PRODUCT_BITS] {
 /// `kappa_mu * sum over segments of (segment weight) * sum_{z in RC} w[z]`: the claim's part
 /// carried by `iota`. `rcs` holds one round constant, or the low and high halves' when the last
 /// pack variable is the segment.
-pub(crate) fn iota_shift(claim: &Claim, rcs: &[u64]) -> BinExt {
+pub fn iota_shift(claim: &Claim, rcs: &[u64]) -> BinExt {
     let sum = |rc: u64| (0..64).filter(|z| rc >> z & 1 == 1).fold(BinExt::ZERO, |a, z| a ^ claim.weights[z]);
     let kappa = claim.mu.iter().fold(BinExt::ZERO, |a, &m| a ^ m);
     let per_segment = match rcs {
@@ -732,7 +732,7 @@ pub(crate) fn prove_layer(trace: &Trace, layer: usize, shape: Shape, claim: &Cla
 
 /// The verifier's side of [`prove_layer`]: the claim on the layer's input, or which check failed
 /// (`true` for the product polynomial's projection, `false` for the sum-checks' end).
-pub(crate) fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut BinTranscript) -> Result<Claim, bool> {
+pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut BinTranscript) -> Result<Claim, bool> {
     // 2. The product polynomial meets the claim.
     let pi = projection(&claim.mu);
     let projected = pi.iter().zip(&proof.product).fold(BinExt::ZERO, |a, (&p, &u)| a ^ p * u);
