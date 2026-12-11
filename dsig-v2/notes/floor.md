@@ -151,13 +151,23 @@ it loses the ring-switch rounds). The same statement shape, a sum-check against 
 committed codewords, is what an opening of several commitments at once needs (section 4), so
 the two should be designed as one change.
 
-The hiding opening is already built this way. [read, module docs and constructor of
-`dsig-binfield/src/zk_basefold.rs`] `ZkBaseFold` reduces a batch of claims to one linear query
-on the packed table and runs BaseFold in lockstep against that query's weight; it also searches
-fold schedules for the fewest bytes, grinds 20 bits, uses rate 1/8, and elides fiber symbols an
-earlier fold determines. The transparent `pcs.rs` has none of these: it is the older of the two
-openings, not a different design. Converging it onto the hiding opening's structure (the same
-protocol without mask, pads and salts) is the change this section and section 2 both point at.
+A hiding opening built this way exists, and `sem_vm` does not use it. [read]
+`dsig-binfield/src/zk_basefold.rs` (`ZkBaseFold`) reduces a batch of claims to one linear query on
+the packed table and runs BaseFold in lockstep against that query's weight; it also searches fold
+schedules for the fewest bytes, grinds 20 bits, uses rate 1/8, and elides fiber symbols an earlier
+fold determines. The transparent `pcs.rs` had none of these (the plan table and the fused
+sum-check are bringing it there). The hiding slab has two backends (`dsig-slab/src/zk.rs`,
+`ZkPcsMode`): one-level ZK-Ligero, the default, and `CosetBaseFold`, which is `ZkBaseFold`
+("polylogarithmic verifier"). `sem_vm`'s hiding mode calls `ZkSlabProver::commit_with_profile`,
+which is the Ligero backend; `CosetBaseFold` is reached only by the slab's own tests
+(`tests/zk_slab.rs`, `wfs_dual_rank.rs`, `conservation_byte_identity.rs`) and Twist. An earlier
+version of this paragraph said "the hiding opening is already built this way" from
+`zk_basefold.rs`'s documentation alone; that was true of the backend and wrong about what
+`sem_vm` runs. A Ligero opening and its verifier grow with the square root of the table:
+`sem_vm`'s hiding proofs are 0.6-3.0 MB against 0.3-0.5 MB transparent, and `verify_zk` of
+`tree 13` is 8.5M field multiplications, 210 times the transparent verifier
+(`notes/recursion.md` section 1.3). What `CosetBaseFold` costs on `sem_vm` tables is not
+measured.
 
 ## 4. One power-of-two table
 
