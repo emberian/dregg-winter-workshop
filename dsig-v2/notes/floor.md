@@ -210,6 +210,33 @@ over the full 1600-bit state to compress 64 bytes. TurboSHAKE12 halves the round
 narrower permutation is admissible depends on the digest width the security policy asks for
 (section 2).
 
+### 7.1 The Keccak GKR, like for like (lane K, 2026-12-11)
+
+The 316 µs a permutation behind "about 100x" was the sponge coprocessor alone at `2^12`, 24
+rounds, a dev build on the loaded Mac; ZoltraaK's under 3 µs was a whole leaf (1,300 XMSS
+verifications, 130,000 permutations, 12+12 rounds with a midpoint) on an i9-13980HX with GFNI.
+On one box (bb2, EPYC Milan VM, `PCLMULQDQ` only), release, `target-cpu=native`, same threads,
+same rounds, the GKR alone at `2^17` permutations [measured, min of 3; full tables in
+`keccak-gkr.md` section 4]:
+
+| permutations / s, `2^17` | 8 threads | 1 thread |
+|---|---:|---:|
+| ours before (24 rounds) | 8,104 | 1,329 |
+| ours after (24 rounds) | 80,562 | 14,057 |
+| leanVM, Hashcaster 2 layers (24 rounds) | 300,800 | 40,200 |
+| Hashcaster 2 (24 rounds) | 194,600 | 28,400 |
+| ours after / leanVM, 12+12 with midpoint | 79,009 / 307,000 | 13,115 / 40,000 |
+
+At `2^12` the after/leanVM rows are 13,896 / 65,300 (8 threads) and 13,365 / 33,900 (1 thread):
+our fixed per-layer cost is 0.6 ms on one thread and 5-10 ms on eight. The whole proof (commit,
+GKR, opening) at `2^17` on 8 threads is 40,209 a second for us (`Classical128`, the `BinPcs` of
+`5a4b93df`; 51,848 with lane O's `91386107`) against leanVM's 253,500, on 4,096 committed bits a
+permutation against 1,600. The new layers (`keccak-gkr.md`) close 10x of the GKR's gap on 8
+threads; of the 2.8x that remains on one thread, the `GF(2^320)` field accounts for about two
+thirds by the per-pass costs scaled to 128-bit weights [est]. In `sem_vm`, `merkle 4096` proves
+in 1,268 ms instead of 1,999 (sponge 991 -> 256 ms, 8 threads) and `merkle 512` in 374 ms instead
+of 681.
+
 ## 8. What the measurements so far did and did not show
 
 The read-cost numbers in `state-across-proofs.md` were taken through `fold_shared`; the
