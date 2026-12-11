@@ -16,8 +16,8 @@
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
     "panzk/lean/PanZk/Bushel/RefinementContract.lean": "802c4a02d3da854e08fd9b38a9cef3f155caf1af5c9a598b5557ba23d0262121",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "d4bba43cc0b3aee95cda7e49f3ec92ff4923371df6a1c5c9ade40ed90f6f8057",
-    "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "da0254fbf4962a1465358533cd73c80c5cb4d89d5028087a31f3efcbceca3fed",
-    "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "0ae234d0d46899ada27672ca6b64362c6d2852e906286ba64000aa2c2c72af23",
+    "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "586dfc63d1ee1fdb3effc1e2bf2f858bb77a07b9233588bd480c5f36b165fab8",
+    "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "c0e2626f6d8f6829dd031d6cca2cce9fd984a76ad5007fac3b1fcc4a68b4354f",
     "veil/CommonsMind.lean": "5a808e82090e1122218c39051bab60cfae44fd6e513115248033575c382efe74"
   },
   "anticheat": {

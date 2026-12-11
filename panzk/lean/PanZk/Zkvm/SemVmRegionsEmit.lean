@@ -2,33 +2,28 @@ import PanZk.Zkvm.WordCompile
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 
-/-! # `PanZk.Zkvm.SemVmRegionsEmit` — Verified Lean 4 Regions, Settlement, Keccak Sponges & `SVB1`/`WPRG` Emitter for `SemVm`
+/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB2`/`WPRG` emitter
 
-Authors and machine-checks every 64-bit word constraint system used by `panzk-zkvm`'s dynamic
-multi-region semantic VM (`sem_vm.rs`), emitting canonical `WPRG` v1 (`PanZk.Zkvm.WordCompile`)
-and `SVB1` region-book binaries so Rust performs zero handwritten `WordSystem` construction:
+Authors every 64-bit word constraint system `panzk-zkvm`'s `sem_vm.rs` loads and emits them as
+canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`) and `SVB2` region books. Rust builds no
+constraint system by hand and holds no copy of the compiler: it solves a region's rows in stages
+between the region's effects.
 
-1. **Fixed Runtime Infrastructure (`6` canonical `WPRG` v1 circuits):**
-   * `keccak256_64b.wprog` (`keccak256Sponge64Circuit`, `keccak256Sponge64_sound`) and
-     `turboshake12_64b.wprog` (`turboShake12Sponge64Circuit`, `turboShake12Sponge64_sound`):
-     1-block 64-byte sponges over `Keccak-p[1600, 24]` (domain `0x01`) and `Keccak-p[1600, 12]`
-     (domain `0x1F`), proved via `Dsig.Compiler.SlabKeccak.chiRow_sat_iff` and bridged to FIPS 202
-     `Dsig.Emit.MlDsa.keccakRound`.
-   * `entry_{retword,arenahash}_{plain,oblivious}.wprog` (`entryCircuit`, `entryCircuit_sound`):
-     top-level settlement boundary proving `status < 3`, non-aliasing `ret0 < 2^30` and contiguous
-     arena addresses in `ArenaHashPtr` mode, atomic state-root revert
-     `settled_root = if status = 0 then post_root else pre_root`, and exact zero-wraparound unsigned
-     `0 ≤ fuel_out ≤ fuel_in ∧ fuel_in - fuel_out ≤ fuel_envelope` in oblivious mode.
-
-2. **Verified `SemRegion` Compiler (`compileSemRegion`) & Program Books (`7` `SVB1` books, `21` regions):**
-   * Compiles straight-line 64-bit word ops, 64×64→128 `IntMul64Row` multiplications, write-once
-     arena cons/hash ops, 64-byte sponge hash calls, traps, and conditional dynamic subcalls into
-     a `WordCompile.WordCircuit` (serialized with `encodeWordCircuitWprg`) plus untrusted native
-     witness tape metadata (`SVB1`).
-   * Proves `compileSemRegion_preamble_sound`, `compileSemRegion_epilogue_sound`,
-     `compileSemRegion_subcall_fuel_descent`, and gadget soundness for every emitted row, plus
-     exact `WPRG` v1 binary roundtrip (`decodeWordCircuitWprg_encode`) and `WordCompile.word_region_eval`
-     consistency on pure word regions. -/
+1. **Infrastructure circuits:** the one-block 64-byte Keccak-256 and TurboSHAKE12 sponges
+   (`keccakSponge64_sound`) and the entry settlement circuit in its four modes
+   (`entryCircuit_sound`).
+2. **Region compiler (`SemReg.compile`):** a region is a source program (`SemSrc`, a list of `SOp`
+   over value ids, authored with the `SP` monad; Lean loops unroll at authoring time). A value is
+   a `WordLin`: constants, `xor`, `not` and one shift of a word cost nothing, and a word is
+   committed only for the output of a nonlinear row, an oracle, or a port coordinate (memoized per
+   value). Booleans are masks (all-zero or all-one, `IsMaskV`), and a comparison is one scan word
+   (`borrowRow`). Every effect (call, arena read, arena allocation, hash, multiplication) names its
+   enable, input and oracle words; a disabled effect's oracles are pinned (`pinRow`). Theorems:
+   `SemReg.preamble_rows_sound`, `SemReg.compile_epilogue_sound`,
+   `SemReg.compile_calls_fuel_strict`, `SemReg.compile_call_en`, `SemReg.compile_disabled`, all
+   read off the invariant `SemReg.Inv`, which every operation keeps (`SemReg.good_step`).
+3. **Books and codec:** the seven `SemBook`s (21 regions) and `encodeSemBook` (`SVB2`): per region
+   its circuit, the record words and the effect list. -/
 
 namespace PanZk.Zkvm.SemVmRegionsEmit
 
@@ -219,7 +214,8 @@ theorem shiftLinId_eval {op : ShiftOp}
     rw [← hop acc (w t.1)]
     exact ih (acc ^^^ w t.1) (fun u hu => hts u (List.mem_cons_of_mem t hu))
 
-/-! ## 2. Verified 64-Bit Word Gadgets (`add64Row`, `sub64BorrowRow`, `enBoolRow`, `muxRow`) -/
+
+/-! ## 2. Verified 64-Bit Word Gadgets (`add64Row`, `muxRow`, `borrowRow`, `pinRow`) and Masks -/
 
 /-- Single-row 64-bit wrapping addition `w sumWord = x + y + carryIn` (0 carry words). -/
 def add64Row (x y : WordLin) (sumWord : Nat) (carryIn : Bool) : WordAndRow :=
@@ -231,64 +227,9 @@ def add64Row (x y : WordLin) (sumWord : Nat) (carryIn : Bool) : WordAndRow :=
    shiftLinId (x.xorC s) (.sll 1),
    (xys.xorC cin).xorC (shiftLinId xys (.sll 1))⟩
 
-/-- Single-row unsigned borrow extraction from `diff = x - y = x + !y + 1`:
-* `mask = true`: sets `w dstWord = if x <u y then allOnes 64 else 0` via `Sar(63)`
-* `mask = false`: sets `w dstWord = if x <u y then 1 else 0` via `Srl(63)`. -/
-def sub64BorrowRow (x y : WordLin) (diffWord dstWord : Nat) (mask : Bool) : WordAndRow :=
-  let ny := y.notC
-  let d := WordLin.word diffWord
-  let sh := if mask then ShiftOp.sar 63 else ShiftOp.srl 63
-  let flip := if mask then BitVec.allOnes 64 else 1#64
-  ⟨shiftLinId (ny.xorC d) sh,
-   shiftLinId (x.xorC d) sh,
-   ((WordLin.word dstWord).xorC (shiftLinId ((x.xorC ny).xorC d) sh)).xorC (WordLin.const flip)⟩
-
-/-- Single-row booleanity constraint `w idx ∈ {0, 1}` via `(w idx &&& ~~~1#64) = 0`. -/
-def enBoolRow (idx : Nat) : WordAndRow :=
-  ⟨WordLin.word idx, WordLin.const (~~~1#64), WordLin.zero⟩
-
 /-- Single-row bitwise multiplexer `w dst = (mask &&& (t ^^^ f)) ^^^ f`. -/
 def muxRow (mask t f : WordLin) (dst : Nat) : WordAndRow :=
   ⟨mask, t.xorC f, (WordLin.word dst).xorC f⟩
-
-theorem enBoolRow_sat_iff (idx : Nat) (w : Nat → BitVec 64) :
-    (enBoolRow idx).Sat w ↔ w idx = 0#64 ∨ w idx = 1#64 := by
-  rw [WordAndRow.sat_iff]
-  simp only [enBoolRow, WordLin.eval_word, WordLin.eval_const, WordLin.eval_zero]
-  constructor
-  · intro h
-    cases hb0 : (w idx).getLsbD 0
-    · left
-      apply BitVec.eq_of_getLsbD_eq
-      intro i hi
-      cases i with
-      | zero => simpa using hb0
-      | succ j =>
-        have h' := congrArg (fun v => v.getLsbD (j + 1)) h
-        have h1 : (1#64 : BitVec 64).getLsbD (j + 1) = false := by
-          simp only [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hdiv : 1 / 2 ^ (j + 1) = 0 :=
-            Nat.div_eq_of_lt (Nat.one_lt_two_pow (by omega))
-          simp [hdiv]
-        simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true,
-          h1, Bool.not_false, Bool.and_true, BitVec.getLsbD_zero] at h'
-        rw [h', BitVec.getLsbD_zero]
-    · right
-      apply BitVec.eq_of_getLsbD_eq
-      intro i hi
-      cases i with
-      | zero => simpa using hb0
-      | succ j =>
-        have h' := congrArg (fun v => v.getLsbD (j + 1)) h
-        have h1 : (1#64 : BitVec 64).getLsbD (j + 1) = false := by
-          simp only [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hdiv : 1 / 2 ^ (j + 1) = 0 :=
-            Nat.div_eq_of_lt (Nat.one_lt_two_pow (by omega))
-          simp [hdiv]
-        simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true,
-          h1, Bool.not_false, Bool.and_true, BitVec.getLsbD_zero] at h'
-        rw [h', h1]
-  · rintro (h | h) <;> rw [h] <;> decide
 
 theorem muxRow_sat_iff (mask t f : WordLin) (dst : Nat) (w : Nat → BitVec 64) :
     (muxRow mask t f dst).Sat w ↔
@@ -423,121 +364,189 @@ theorem sub64Row_sound {x y : WordLin} (hx : x.AllId) (hy : y.AllId)
   rw [h1]
   omega
 
-private theorem eval_sll1 (v : BitVec 64) : (ShiftOp.sll 1).eval v = v <<< 1 := rfl
-private theorem eval_srl30 (v : BitVec 64) : (ShiftOp.srl 30).eval v = v >>> 30 := rfl
-private theorem eval_srl63 (v : BitVec 64) : (ShiftOp.srl 63).eval v = v >>> 63 := rfl
-private theorem eval_sar63 (v : BitVec 64) : (ShiftOp.sar 63).eval v = v.sshiftRight 63 := rfl
+/-- A word that is all-zero or all-one: the compiler's boolean. -/
+def IsMaskV (v : BitVec 64) : Prop := v = 0#64 ∨ v = BitVec.allOnes 64
 
-/-- Exact unsigned borrow extraction soundness for `sub64BorrowRow` (both `mask = true` and `false`). -/
-theorem sub64BorrowRow_sound {x y : WordLin} (hx : x.AllId) (hy : y.AllId)
-    (diffWord dstWord : Nat) (mask : Bool) (w : Nat → BitVec 64)
-    (hdiff : (add64Row x y.notC diffWord true).Sat w)
-    (hbor : (sub64BorrowRow x y diffWord dstWord mask).Sat w) :
-    w dstWord = if (x.eval w).toNat < (y.eval w).toNat then
-      (if mask then BitVec.allOnes 64 else 1#64) else 0#64 := by
-  have hny : y.notC.AllId := WordLin.allId_notC hy
-  have hnyd : (y.notC.xorC (WordLin.word diffWord)).AllId := WordLin.allId_xorC hny (WordLin.allId_word _)
-  have hxd : (x.xorC (WordLin.word diffWord)).AllId := WordLin.allId_xorC hx (WordLin.allId_word _)
-  have hxnyd : ((x.xorC y.notC).xorC (WordLin.word diffWord)).AllId :=
-    WordLin.allId_xorC (WordLin.allId_xorC hx hny) (WordLin.allId_word _)
-  have hdiff_eq :
-      ((((~~~(y.eval w) ^^^ w diffWord) <<< 1) &&& ((x.eval w ^^^ w diffWord) <<< 1)) ^^^
-        (((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord) ^^^ 1#64) ^^^
-          ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord) <<< 1))) = 0#64 := by
-    simp only [WordAndRow.Sat, add64Row, ↓reduceIte,
-      shiftLinId_eval shiftOp_sll1_xor hnyd, shiftLinId_eval shiftOp_sll1_xor hxd,
-      WordLin.eval_xorC, WordLin.eval_notC, WordLin.eval_const, WordLin.eval_word,
-      shiftLinId_eval shiftOp_sll1_xor hxnyd] at hdiff
-    exact hdiff
-  have hc63 : ((x.eval w).getLsbD 63 ^^ (~~~(y.eval w)).getLsbD 63 ^^ (w diffWord).getLsbD 63) =
-      BitVec.carry 63 (x.eval w) (~~~(y.eval w)) true :=
-    add64Carry1_carry hdiff_eq 63 (by decide)
-  have hcout63 :
-      (((~~~(y.eval w) ^^^ w diffWord) &&& (x.eval w ^^^ w diffWord)) ^^^
-        (x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord)).getLsbD 63 =
-        !decide ((x.eval w).toNat < (y.eval w).toNat) := by
-    have hmaj :
-        (((~~~(y.eval w) ^^^ w diffWord) &&& (x.eval w ^^^ w diffWord)) ^^^
-          (x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord)).getLsbD 63 =
-        Bool.atLeastTwo ((x.eval w).getLsbD 63) ((~~~(y.eval w)).getLsbD 63)
-          ((x.eval w).getLsbD 63 ^^ (~~~(y.eval w)).getLsbD 63 ^^ (w diffWord).getLsbD 63) := by
-      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and]
-      cases (x.eval w).getLsbD 63 <;> cases (~~~(y.eval w)).getLsbD 63 <;>
-        cases (w diffWord).getLsbD 63 <;> decide
-    rw [hmaj, hc63, ← BitVec.carry_succ 63]
-    rw [BitVec.carry, BitVec.toNat_not, Nat.mod_eq_of_lt (x.eval w).isLt,
-      Nat.mod_eq_of_lt (by have := (y.eval w).isLt; omega : 2 ^ 64 - 1 - (y.eval w).toNat < 2 ^ 64)]
-    have hxlt := (x.eval w).isLt
-    have hylt := (y.eval w).isLt
-    by_cases hlt : (x.eval w).toNat < (y.eval w).toNat
-    · have hge : ¬ ((x.eval w).toNat + (2 ^ 64 - 1 - (y.eval w).toNat) + 1 ≥ 2 ^ 64) := by omega
-      simp [hlt, hge]
-    · have hge : (x.eval w).toNat + (2 ^ 64 - 1 - (y.eval w).toNat) + 1 ≥ 2 ^ 64 := by omega
-      simp [hlt, hge]
-  cases mask with
-  | false =>
-    simp only [WordAndRow.Sat, sub64BorrowRow, Bool.false_eq_true, ↓reduceIte,
-      shiftLinId_eval shiftOp_srl63_xor hnyd, shiftLinId_eval shiftOp_srl63_xor hxd,
-      WordLin.eval_xorC, WordLin.eval_notC, WordLin.eval_const, WordLin.eval_word,
-      shiftLinId_eval shiftOp_srl63_xor hxnyd] at hbor
-    have hbor' : w dstWord =
-        ((((~~~(y.eval w) ^^^ w diffWord) >>> 63) &&& ((x.eval w ^^^ w diffWord) >>> 63)) ^^^
-          ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord) >>> 63)) ^^^ 1#64 := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro i _
-      have hi := congrArg (fun v => v.getLsbD i) hbor
-      simp only [eval_srl63, BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hi
-      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and]
-      revert hi
-      cases ((~~~(y.eval w) ^^^ w diffWord) >>> 63).getLsbD i <;>
-        cases ((x.eval w ^^^ w diffWord) >>> 63).getLsbD i <;>
-        cases ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord) >>> 63).getLsbD i <;>
-        cases (w dstWord).getLsbD i <;>
-        cases (1#64 : BitVec 64).getLsbD i <;> decide
-    have hcomb :
-        ((((~~~(y.eval w) ^^^ w diffWord) >>> 63) &&& ((x.eval w ^^^ w diffWord) >>> 63)) ^^^
-          ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord) >>> 63)) =
-        ((((~~~(y.eval w) ^^^ w diffWord) &&& (x.eval w ^^^ w diffWord)) ^^^
-          (x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord)) >>> 63) := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro i _
-      simp [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_xor, BitVec.getLsbD_and]
-    rw [hbor', hcomb, srl63_eq_bit63, hcout63]
-    by_cases hlt : (x.eval w).toNat < (y.eval w).toNat <;> simp [hlt]
-  | true =>
-    simp only [WordAndRow.Sat, sub64BorrowRow, ↓reduceIte,
-      shiftLinId_eval shiftOp_sar63_xor hnyd, shiftLinId_eval shiftOp_sar63_xor hxd,
-      WordLin.eval_xorC, WordLin.eval_notC, WordLin.eval_const, WordLin.eval_word,
-      shiftLinId_eval shiftOp_sar63_xor hxnyd] at hbor
-    have hbor' : w dstWord =
-        ((((~~~(y.eval w) ^^^ w diffWord).sshiftRight 63) &&& ((x.eval w ^^^ w diffWord).sshiftRight 63)) ^^^
-          ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord).sshiftRight 63)) ^^^ BitVec.allOnes 64 := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro i _
-      have hi := congrArg (fun v => v.getLsbD i) hbor
-      simp only [eval_sar63, BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at hi
-      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and]
-      revert hi
-      cases ((~~~(y.eval w) ^^^ w diffWord).sshiftRight 63).getLsbD i <;>
-        cases ((x.eval w ^^^ w diffWord).sshiftRight 63).getLsbD i <;>
-        cases ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord).sshiftRight 63).getLsbD i <;>
-        cases (w dstWord).getLsbD i <;>
-        cases (BitVec.allOnes 64).getLsbD i <;> decide
-    have hcomb :
-        ((((~~~(y.eval w) ^^^ w diffWord).sshiftRight 63) &&& ((x.eval w ^^^ w diffWord).sshiftRight 63)) ^^^
-          ((x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord).sshiftRight 63)) =
-        ((((~~~(y.eval w) ^^^ w diffWord) &&& (x.eval w ^^^ w diffWord)) ^^^
-          (x.eval w ^^^ ~~~(y.eval w) ^^^ w diffWord)).sshiftRight 63) := by
-      apply BitVec.eq_of_getLsbD_eq
-      intro i hi
-      have hnot : ¬ (64 ≤ i) := by omega
-      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_sshiftRight,
-        hnot, decide_false, Bool.not_false, Bool.true_and]
-      split
-      · simp
-      · simp [BitVec.msb_eq_getLsbD_last]
-    rw [hbor', hcomb, sar63_eq_mask, hcout63]
-    by_cases hlt : (x.eval w).toNat < (y.eval w).toNat <;> simp [hlt]
+theorem isMaskV_xor {a b : BitVec 64} (ha : IsMaskV a) (hb : IsMaskV b) : IsMaskV (a ^^^ b) := by
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> unfold IsMaskV <;> decide
+
+theorem isMaskV_and {a b : BitVec 64} (ha : IsMaskV a) (hb : IsMaskV b) : IsMaskV (a &&& b) := by
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> unfold IsMaskV <;> decide
+
+theorem isMaskV_not {a : BitVec 64} (ha : IsMaskV a) : IsMaskV (~~~a) := by
+  rcases ha with rfl | rfl <;> unfold IsMaskV <;> decide
+
+theorem eval_sar63 (v : BitVec 64) : (ShiftOp.sar 63).eval v = v.sshiftRight 63 := rfl
+
+theorem eval_srl63 (v : BitVec 64) : (ShiftOp.srl 63).eval v = v >>> 63 := rfl
+
+theorem eval_sll1 (v : BitVec 64) : (ShiftOp.sll 1).eval v = v <<< 1 := rfl
+
+theorem eval_sll63 (v : BitVec 64) : (ShiftOp.sll 63).eval v = v <<< 63 := rfl
+
+theorem isMaskV_sar63 (v : BitVec 64) : IsMaskV (v.sshiftRight 63) := by
+  rw [sar63_eq_mask]; unfold IsMaskV; split <;> simp
+
+theorem sar63_of_mask {v : BitVec 64} (h : IsMaskV v) : v.sshiftRight 63 = v := by
+  rcases h with rfl | rfl <;> decide
+
+/-- A linear form that is a mask at every assignment: a mask constant XOR `sar 63` terms. -/
+def _root_.PanZk.Zkvm.WordCompile.WordLin.isMask (l : WordLin) : Bool :=
+  (l.constWord == 0#64 || l.constWord == BitVec.allOnes 64) && l.terms.all (fun t => t.2 == ShiftOp.sar 63)
+
+/-- Every term uses `ShiftOp.id`. -/
+def _root_.PanZk.Zkvm.WordCompile.WordLin.allIdB (l : WordLin) : Bool :=
+  l.terms.all (fun t => t.2 == ShiftOp.id)
+
+theorem isMask_parts {l : WordLin} (h : l.isMask = true) :
+    IsMaskV l.constWord ∧ ∀ t ∈ l.terms, t.2 = .sar 63 := by
+  simp only [WordLin.isMask, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, List.all_eq_true] at h
+  exact ⟨h.1, h.2⟩
+
+theorem allIdB_allId {l : WordLin} (h : l.allIdB = true) : l.AllId := by
+  simp only [WordLin.allIdB, List.all_eq_true, beq_iff_eq] at h
+  exact h
+
+theorem isMask_eval {l : WordLin} (h : l.isMask = true) (w : Nat → BitVec 64) : IsMaskV (l.eval w) := by
+  obtain ⟨hc, ht⟩ := isMask_parts h
+  unfold WordLin.eval
+  suffices ∀ (ts : List (Nat × ShiftOp)) (acc : BitVec 64), IsMaskV acc → (∀ t ∈ ts, t.2 = .sar 63) →
+      IsMaskV (ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc) from this _ _ hc ht
+  intro ts
+  induction ts with
+  | nil => intro acc h _; exact h
+  | cons t ts ih =>
+    intro acc hacc hts
+    simp only [List.foldl_cons]
+    apply ih _ _ (fun u hu => hts u (List.mem_cons_of_mem _ hu))
+    rw [hts t List.mem_cons_self, eval_sar63]
+    exact isMaskV_xor hacc (isMaskV_sar63 _)
+
+theorem terms_xorC {P : Nat × ShiftOp → Prop} {x y : WordLin} (hx : ∀ t ∈ x.terms, P t)
+    (hy : ∀ t ∈ y.terms, P t) : ∀ t ∈ (x.xorC y).terms, P t := by
+  suffices ∀ (ys xs : List (Nat × ShiftOp)), (∀ t ∈ xs, P t) → (∀ t ∈ ys, P t) →
+      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, P t from this y.terms x.terms hx hy
+  intro ys
+  induction ys with
+  | nil => intro xs hxs _ t ht; exact hxs t ht
+  | cons hd tl ih =>
+    intro xs hxs hys t ht
+    refine ih (toggleTerm hd xs) ?_ (fun u hu => hys u (List.mem_cons_of_mem hd hu)) t ht
+    intro u hu
+    rcases mem_toggleTerm hu with rfl | hmem
+    · exact hys u List.mem_cons_self
+    · exact hxs u hmem
+
+theorem isMask_xorC {x y : WordLin} (hx : x.isMask = true) (hy : y.isMask = true) :
+    (x.xorC y).isMask = true := by
+  obtain ⟨hxc, hxt⟩ := isMask_parts hx
+  obtain ⟨hyc, hyt⟩ := isMask_parts hy
+  have hc := isMaskV_xor hxc hyc
+  have ht := terms_xorC (P := fun t => t.2 = .sar 63) hxt hyt
+  simp only [WordLin.isMask, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, List.all_eq_true]
+  exact ⟨hc, ht⟩
+
+theorem isMask_notC {x : WordLin} (hx : x.isMask = true) : x.notC.isMask = true :=
+  isMask_xorC hx (by decide)
+
+theorem isMask_sar (i : Nat) : (WordLin.shift i (.sar 63)).isMask = true := by
+  simp [WordLin.isMask, WordLin.shift]
+
+/-- `RowsSat rows w`: every row holds. -/
+def RowsSat (rows : List WordAndRow) (w : Nat → BitVec 64) : Prop := ∀ r ∈ rows, r.Sat w
+
+/-- The borrow scan of `x - y`: one committed word `c` with `Borrow64Eq x y c`. Its bit 63 is
+`x < y` and `x ^ y ^ (c << 1)` is `x - y`. -/
+def borrowRow (x y : WordLin) (c : Nat) : WordAndRow :=
+  ⟨x.xorC y, y.xorC (WordLin.shift c (.sll 1)), (WordLin.shift c (.sll 1)).xorC (WordLin.word c)⟩
+
+/-- A disabled port's oracle `o` holds `v`: `~en & (o ^ v) = 0`. -/
+def pinRow (enL : WordLin) (o : Nat) (v : WordLin) : WordAndRow :=
+  ⟨enL.notC, (WordLin.word o).xorC v, WordLin.zero⟩
+
+theorem borrowRow_sat {x y : WordLin} {c : Nat} {w : Nat → BitVec 64} (h : (borrowRow x y c).Sat w) :
+    Borrow64Eq (x.eval w) (y.eval w) (w c) := by
+  unfold WordAndRow.Sat borrowRow at h
+  simp only [WordLin.eval_xorC, WordLin.eval_shift, WordLin.eval_word, eval_sll1] at h
+  unfold Borrow64Eq
+  rw [BitVec.xor_assoc]
+  exact h
+
+theorem pinRow_sat {enL v : WordLin} {o : Nat} {w : Nat → BitVec 64} (h : (pinRow enL o v).Sat w)
+    (hen : enL.eval w = 0#64) : w o = v.eval w := by
+  rw [WordAndRow.sat_iff] at h
+  simp only [pinRow, WordLin.eval_notC, WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_zero, hen] at h
+  have h0 : (~~~(0#64 : BitVec 64)) = BitVec.allOnes 64 := by decide
+  rw [h0, BitVec.allOnes_and] at h
+  exact (bitvec_xor_eq_zero_iff _ _).mp h
+
+theorem pinRow_sat0 {enL : WordLin} {o : Nat} {w : Nat → BitVec 64} (h : (pinRow enL o WordLin.zero).Sat w)
+    (hen : enL.eval w = 0#64) : w o = 0#64 := pinRow_sat h hen
+
+theorem borrow_mask {x y c : BitVec 64} (h : Borrow64Eq x y c) :
+    c.sshiftRight 63 = if x.toNat < y.toNat then BitVec.allOnes 64 else 0#64 := by
+  rw [sar63_eq_mask, borrow64_sound h]
+  by_cases hlt : x.toNat < y.toNat <;> simp [hlt]
+
+theorem borrow_ge {x y c : BitVec 64} (h : Borrow64Eq x y c) (h0 : c >>> 63 = 0#64) :
+    y.toNat ≤ x.toNat := by
+  rw [borrow64_srl63 h] at h0
+  by_cases hlt : x.toNat < y.toNat
+  · simp only [hlt, ↓reduceIte] at h0; exact absurd h0 (by decide)
+  · omega
+
+theorem nz_mask {z c : BitVec 64} (h : Borrow64Eq 0#64 z c) :
+    c.sshiftRight 63 = if z = 0#64 then 0#64 else BitVec.allOnes 64 := by
+  rw [borrow_mask h]
+  by_cases hz : z = 0#64
+  · subst hz; simp
+  · have : 0 < z.toNat := by
+      rcases Nat.eq_zero_or_pos z.toNat with h0 | h0
+      · exact absurd (BitVec.eq_of_toNat_eq h0) hz
+      · exact h0
+    simp [hz, this]
+
+theorem borrow64_diff {x y c : BitVec 64} (h : Borrow64Eq x y c) :
+    x ^^^ y ^^^ (c <<< 1) = x - y := by
+  have hbit : ∀ i, i < 64 → c.getLsbD i =
+      (((x.getLsbD i ^^ y.getLsbD i) && (y.getLsbD i ^^ (c <<< 1).getLsbD i)) ^^ (c <<< 1).getLsbD i) := by
+    intro i _
+    have h0 := congrArg (fun v => v.getLsbD i) h
+    simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero] at h0
+    revert h0
+    cases x.getLsbD i <;> cases y.getLsbD i <;> cases (c <<< 1).getLsbD i <;> cases c.getLsbD i <;> decide
+  have hb : ∀ i, i < 64 → (c <<< 1).getLsbD i = !BitVec.carry i x (~~~y) true := by
+    intro i
+    induction i with
+    | zero => intro _; simp [BitVec.carry_zero]
+    | succ j ih =>
+      intro hj
+      have hs : (c <<< 1).getLsbD (j + 1) = c.getLsbD j := by
+        simp only [BitVec.getLsbD_shiftLeft, hj, decide_true, Bool.true_and,
+          show ¬ (j + 1 < 1) by omega, decide_false, Bool.not_false, Nat.add_sub_cancel]
+      rw [hs, hbit j (by omega), ih (by omega), BitVec.carry_succ, BitVec.getLsbD_not]
+      simp only [show j < 64 by omega, decide_true, Bool.true_and]
+      cases x.getLsbD j <;> cases y.getLsbD j <;> cases BitVec.carry j x (~~~y) true <;> rfl
+  have hsub : x - y = x + ~~~y + 1#64 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_not, BitVec.toNat_sub]
+    have hxlt := x.isLt
+    have hylt := y.isLt
+    have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
+    rw [h1]
+    omega
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h1 : (1#64 : BitVec 64) = BitVec.setWidth 64 (BitVec.ofBool true) := rfl
+  rw [hsub, h1, BitVec.getLsbD_add_add_bool hi]
+  simp only [BitVec.getLsbD_xor, hb i hi, BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
+  cases x.getLsbD i <;> cases y.getLsbD i <;> cases BitVec.carry i x (~~~y) true <;> rfl
+
+theorem mask_bit0 {v : BitVec 64} (h : IsMaskV v) : (v.getLsbD 0 = true ↔ v = BitVec.allOnes 64) := by
+  rcases h with rfl | rfl <;> decide
+
+theorem mask_bit0_false {v : BitVec 64} (h : IsMaskV v) : (v.getLsbD 0 = false ↔ v = 0#64) := by
+  rcases h with rfl | rfl <;> decide
 
 /-! ## 3. Fixed Runtime Infrastructure Circuits (`Keccak`, `entry`)
 
@@ -692,6 +701,7 @@ theorem turboShake12Sponge64_sound (w : Nat → BitVec 64) (hsat : turboShake12S
   intro i hi
   exact h i hi
 
+
 /-! ### 3c. Top-Level Entry Settlement Boundary Circuits (`entryCircuit`, all 4 modes) -/
 
 inductive SemRootMode where
@@ -699,120 +709,94 @@ inductive SemRootMode where
   | arenaHashPtr
   deriving DecidableEq, Repr
 
-/-- Word indices of the entry settlement boundary circuit (identical layout to `EntrySystem`). -/
+/-- Word indices of the entry settlement boundary circuit (the layout `EntrySystem` reads). The
+first eight are the root call's record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. -/
 def entryWEn : Nat := 0
 def entryWRegion : Nat := 1
-def entryWCallId : Nat := 2
-def entryWArg0 : Nat := 3
-def entryWArg1 : Nat := 4
-def entryWFuelIn : Nat := 5
-def entryWRet0 : Nat := 6
-def entryWFuelOut : Nat := 7
-def entryWStatus : Nat := 8
-def entryWPreRoot (j : Nat) : Nat := 9 + j
-def entryWPostRoot (j : Nat) : Nat := 13 + j
-def entryWSettledRoot (j : Nat) : Nat := 17 + j
-def entryWFuelEnv : Nat := 21
+def entryWArg0 : Nat := 2
+def entryWArg1 : Nat := 3
+def entryWFuelIn : Nat := 4
+def entryWRet0 : Nat := 5
+def entryWFuelOut : Nat := 6
+def entryWStatus : Nat := 7
+def entryWPreRoot (j : Nat) : Nat := 8 + j
+def entryWPostRoot (j : Nat) : Nat := 12 + j
+def entryWSettledRoot (j : Nat) : Nat := 16 + j
+def entryWFuelEnv : Nat := 20
 
-def entryBaseNext (oblivious : Bool) : Nat := if oblivious then 22 else 21
-def entryWStM1 (obl : Bool) : Nat := entryBaseNext obl
-def entryWIsOkMask (obl : Bool) : Nat := entryBaseNext obl + 1
-def entryWIsOkBit (obl : Bool) : Nat := entryBaseNext obl + 2
-def entryWStM3 (obl : Bool) : Nat := entryBaseNext obl + 3
-def entryWLt3Bit (obl : Bool) : Nat := entryBaseNext obl + 4
-
-def entryWA0 (obl : Bool) : Nat := entryBaseNext obl + 5
-def entryWA1 (obl : Bool) : Nat := entryBaseNext obl + 6
-def entryWA2 (obl : Bool) : Nat := entryBaseNext obl + 7
-def entryWA3 (obl : Bool) : Nat := entryBaseNext obl + 8
+def entryBase (obl : Bool) : Nat := if obl then 21 else 20
+/-- OR-scan of `status`: its `sar 63` is the mask `status ≠ 0`. -/
+def entryWNzScan (obl : Bool) : Nat := entryBase obl
+/-- Borrow scan of `status - 3`. -/
+def entryWLt3Scan (obl : Bool) : Nat := entryBase obl + 1
+def entryWIsOkBit (obl : Bool) : Nat := entryBase obl + 2
+/-- `ArenaHashPtr`: the second cell of the root's hash record, `ret0 ^ 1`. -/
+def entryWRet1 (obl : Bool) : Nat := entryBase obl + 3
 
 def entryAfterRootNext (rm : SemRootMode) (obl : Bool) : Nat :=
   match rm with
-  | .retWord => entryBaseNext obl + 5
-  | .arenaHashPtr => entryBaseNext obl + 9
+  | .retWord => entryBase obl + 3
+  | .arenaHashPtr => entryBase obl + 4
 
-def entryWFuelSpent (rm : SemRootMode) : Nat := entryAfterRootNext rm true
-def entryWBorrowIn (rm : SemRootMode) : Nat := entryAfterRootNext rm true + 1
-def entryWSlack (rm : SemRootMode) : Nat := entryAfterRootNext rm true + 2
-def entryWBorrowEnv (rm : SemRootMode) : Nat := entryAfterRootNext rm true + 3
+/-- Borrow scan of `fuel_in - fuel_out` (oblivious mode). -/
+def entryWSpentScan (rm : SemRootMode) : Nat := entryAfterRootNext rm true
+/-- Borrow scan of `fuel_envelope - (fuel_in - fuel_out)` (oblivious mode). -/
+def entryWEnvScan (rm : SemRootMode) : Nat := entryAfterRootNext rm true + 1
 
 def entryNumWords (rm : SemRootMode) (obl : Bool) : Nat :=
-  entryAfterRootNext rm obl + if obl then 4 else 0
+  entryAfterRootNext rm obl + if obl then 2 else 0
 
-/-- Construct the top-level `"entry"` settlement `WordCircuit` for `(rootMode, oblivious)`. -/
+def entryStatusRows (obl : Bool) : List WordAndRow :=
+  [ borrowRow WordLin.zero (WordLin.word entryWStatus) (entryWNzScan obl),
+    borrowRow (WordLin.word entryWStatus) (WordLin.const 3#64) (entryWLt3Scan obl),
+    WordAndRow.eqLin (WordLin.shift (entryWLt3Scan obl) (.srl 63)) (WordLin.const 1#64),
+    WordAndRow.eqLin (WordLin.word (entryWIsOkBit obl))
+      ((WordLin.shift (entryWNzScan obl) (.srl 63)).xorC (WordLin.const 1#64)) ]
+
+def entryRootRows (rm : SemRootMode) (obl : Bool) : List WordAndRow :=
+  match rm with
+  | .retWord =>
+    [ WordAndRow.eqLin (WordLin.word (entryWPostRoot 0)) (WordLin.word entryWRet0),
+      WordAndRow.eqLin (WordLin.word (entryWPostRoot 1)) WordLin.zero,
+      WordAndRow.eqLin (WordLin.word (entryWPostRoot 2)) WordLin.zero,
+      WordAndRow.eqLin (WordLin.word (entryWPostRoot 3)) WordLin.zero ]
+  | .arenaHashPtr =>
+    [ WordAndRow.eqLin (WordLin.word (entryWRet1 obl)) ((WordLin.word entryWRet0).xorC (WordLin.const 1#64)) ]
+
+def entrySettleRows (obl : Bool) : List WordAndRow :=
+  (List.range 4).map fun j =>
+    muxRow (WordLin.shift (entryWNzScan obl) (.sar 63)).notC (WordLin.word (entryWPostRoot j))
+      (WordLin.word (entryWPreRoot j)) (entryWSettledRoot j)
+
+def entryOblRows (rm : SemRootMode) : List WordAndRow :=
+  [ borrowRow (WordLin.word entryWFuelIn) (WordLin.word entryWFuelOut) (entryWSpentScan rm),
+    WordAndRow.eqLin (WordLin.shift (entryWSpentScan rm) (.srl 63)) WordLin.zero,
+    borrowRow (WordLin.word entryWFuelEnv)
+      (((WordLin.word entryWFuelIn).xorC (WordLin.word entryWFuelOut)).xorC
+        (WordLin.shift (entryWSpentScan rm) (.sll 1))) (entryWEnvScan rm),
+    WordAndRow.eqLin (WordLin.shift (entryWEnvScan rm) (.srl 63)) WordLin.zero ]
+
+/-- The top-level `"entry"` settlement `WordCircuit` for `(rootMode, oblivious)`. In
+`ArenaHashPtr` mode the root's hash record is read by two pair ports at `ret0` and `ret0 ^ 1`
+(Rust's `EntrySystem`); the arena link bounds `ret0` to the arena. -/
 def entryCircuit (rm : SemRootMode) (obl : Bool) : WordCircuit :=
-  let stM1 := entryWStM1 obl
-  let isOkMask := entryWIsOkMask obl
-  let isOkBit := entryWIsOkBit obl
-  let stM3 := entryWStM3 obl
-  let lt3Bit := entryWLt3Bit obl
-  let statusRows : List WordAndRow :=
-    [ add64Row (WordLin.word entryWStatus) (WordLin.const 1#64).notC stM1 true,
-      sub64BorrowRow (WordLin.word entryWStatus) (WordLin.const 1#64) stM1 isOkMask true,
-      ⟨WordLin.word isOkMask, WordLin.const 1#64, WordLin.word isOkBit⟩,
-      add64Row (WordLin.word entryWStatus) (WordLin.const 3#64).notC stM3 true,
-      sub64BorrowRow (WordLin.word entryWStatus) (WordLin.const 3#64) stM3 lt3Bit false,
-      WordAndRow.eqLin (WordLin.word lt3Bit) (WordLin.const 1#64) ]
-  let rootRows : List WordAndRow :=
-    match rm with
-    | .retWord =>
-      [ WordAndRow.eqLin (WordLin.word (entryWPostRoot 0)) (WordLin.word entryWRet0),
-        WordAndRow.eqLin (WordLin.word (entryWPostRoot 1)) WordLin.zero,
-        WordAndRow.eqLin (WordLin.word (entryWPostRoot 2)) WordLin.zero,
-        WordAndRow.eqLin (WordLin.word (entryWPostRoot 3)) WordLin.zero ]
-    | .arenaHashPtr =>
-      let a0 := entryWA0 obl
-      let a1 := entryWA1 obl
-      let a2 := entryWA2 obl
-      let a3 := entryWA3 obl
-      [ ⟨WordLin.shift entryWRet0 (.srl 30), WordLin.word isOkMask, WordLin.zero⟩,
-        WordAndRow.eqLin (WordLin.word a0) (WordLin.shift entryWRet0 (.sll 1)),
-        WordAndRow.eqLin (WordLin.word a1) ((WordLin.word a0).xorC (WordLin.const 1#64)),
-        add64Row (WordLin.word a0) (WordLin.const 2#64) a2 false,
-        WordAndRow.eqLin (WordLin.word a3) ((WordLin.word a2).xorC (WordLin.const 1#64)) ]
-  let settleRows : List WordAndRow :=
-    (List.range 4).map fun j =>
-      muxRow (WordLin.word isOkMask) (WordLin.word (entryWPostRoot j))
-        (WordLin.word (entryWPreRoot j)) (entryWSettledRoot j)
-  let oblRows : List WordAndRow :=
-    if obl then
-      let fSpent := entryWFuelSpent rm
-      let bIn := entryWBorrowIn rm
-      let slack := entryWSlack rm
-      let bEnv := entryWBorrowEnv rm
-      [ add64Row (WordLin.word entryWFuelIn) (WordLin.word entryWFuelOut).notC fSpent true,
-        sub64BorrowRow (WordLin.word entryWFuelIn) (WordLin.word entryWFuelOut) fSpent bIn false,
-        WordAndRow.eqLin (WordLin.word bIn) WordLin.zero,
-        add64Row (WordLin.word entryWFuelEnv) (WordLin.word fSpent).notC slack true,
-        sub64BorrowRow (WordLin.word entryWFuelEnv) (WordLin.word fSpent) slack bEnv false,
-        WordAndRow.eqLin (WordLin.word bEnv) WordLin.zero ]
-    else []
   { numWords := entryNumWords rm obl
     inputWords := 0
     outputOffset := 0
     outputWords := 0
-    andRows := statusRows ++ rootRows ++ settleRows ++ oblRows
+    andRows := entryStatusRows obl ++ entryRootRows rm obl ++ entrySettleRows obl ++
+      (if obl then entryOblRows rm else [])
     mulRows := [] }
 
-private theorem srl_eq_zero_lt {x : BitVec 64} {k : Nat} (_hk : k < 64)
-    (h : x >>> k = 0#64) : x.toNat < 2 ^ k := by
-  have h1 := congrArg BitVec.toNat h
-  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h1
-  have hzero : (0#64 : BitVec 64).toNat = 0 := rfl
-  rw [hzero] at h1
-  exact Nat.lt_of_not_ge fun hge => by
-    have hpos : 1 ≤ x.toNat / 2 ^ k := (Nat.le_div_iff_mul_le (Nat.two_pow_pos k)).mpr (by omega)
-    omega
-
 /-- **Soundness of `entryCircuit` (`entryCircuit_sound`).**
-For EVERY `(rm, obl)` and EVERY satisfying trace `w`:
-1. `status < 3` (valid `SemOutcome ∈ {0, 1, 2}`);
+For every `(rm, obl)` and every satisfying trace `w`:
+1. `status < 3` (a valid `SemOutcome`);
 2. `is_ok_bit = if status = 0 then 1 else 0`;
-3. `RetWord` binds `post_root = [ret0, 0, 0, 0]`; `ArenaHashPtr` enforces non-aliasing
-   `status = 0 → ret0 < 2^30` and contiguous arena addresses `a0..a3`;
-4. Atomic revert: for every `j < 4`, `settled_root[j] = if status = 0 then post_root[j] else pre_root[j]`;
-5. Oblivious fuel envelope: when `obl = true`, `fuel_out ≤ fuel_in` and
-   `fuel_in - fuel_out ≤ fuel_envelope` over exact natural numbers (zero wraparound). -/
+3. atomic revert: `settled_root[j] = if status = 0 then post_root[j] else pre_root[j]`;
+4. `RetWord` binds `post_root = [ret0, 0, 0, 0]`; `ArenaHashPtr` names the root record's second
+   cell `ret0 ^ 1`;
+5. oblivious fuel envelope: `fuel_out ≤ fuel_in` and `fuel_in - fuel_out ≤ fuel_envelope` over the
+   naturals. -/
 theorem entryCircuit_sound (rm : SemRootMode) (obl : Bool) (w : Nat → BitVec 64)
     (hsat : (entryCircuit rm obl).Sat w) :
     (w entryWStatus).toNat < 3 ∧
@@ -826,796 +810,1251 @@ theorem entryCircuit_sound (rm : SemRootMode) (obl : Bool) (w : Nat → BitVec 6
         w (entryWPostRoot 1) = 0#64 ∧
         w (entryWPostRoot 2) = 0#64 ∧
         w (entryWPostRoot 3) = 0#64
-      | .arenaHashPtr =>
-        (w entryWStatus = 0#64 → (w entryWRet0).toNat < 2 ^ 30) ∧
-        w (entryWA0 obl) = w entryWRet0 <<< 1 ∧
-        w (entryWA1 obl) = w (entryWA0 obl) ^^^ 1#64 ∧
-        w (entryWA2 obl) = w (entryWA0 obl) + 2#64 ∧
-        w (entryWA3 obl) = w (entryWA2 obl) ^^^ 1#64) ∧
+      | .arenaHashPtr => w (entryWRet1 obl) = w entryWRet0 ^^^ 1#64) ∧
     (obl = true →
       (w entryWFuelOut).toNat ≤ (w entryWFuelIn).toNat ∧
       (w entryWFuelIn).toNat - (w entryWFuelOut).toNat ≤ (w entryWFuelEnv).toNat) := by
   have hall := hsat.1
-  simp only [entryCircuit, List.mem_append] at hall
-  have hStatus : ∀ r ∈ [
-      add64Row (WordLin.word entryWStatus) (WordLin.const 1#64).notC (entryWStM1 obl) true,
-      sub64BorrowRow (WordLin.word entryWStatus) (WordLin.const 1#64) (entryWStM1 obl) (entryWIsOkMask obl) true,
-      ⟨WordLin.word (entryWIsOkMask obl), WordLin.const 1#64, WordLin.word (entryWIsOkBit obl)⟩,
-      add64Row (WordLin.word entryWStatus) (WordLin.const 3#64).notC (entryWStM3 obl) true,
-      sub64BorrowRow (WordLin.word entryWStatus) (WordLin.const 3#64) (entryWStM3 obl) (entryWLt3Bit obl) false,
-      WordAndRow.eqLin (WordLin.word (entryWLt3Bit obl)) (WordLin.const 1#64) ], r.Sat w :=
-    fun r hr => hall r (Or.inl (Or.inl (Or.inl hr)))
-  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hStatus
-  obtain ⟨hr0, hr1, hr2, hr3, hr4, hr5⟩ := hStatus
-  have hIsOkMask : w (entryWIsOkMask obl) =
-      if w entryWStatus = 0#64 then BitVec.allOnes 64 else 0#64 := by
-    have hb := sub64BorrowRow_sound (WordLin.allId_word entryWStatus) (WordLin.allId_const 1#64)
-      (entryWStM1 obl) (entryWIsOkMask obl) true w hr0 hr1
-    simp only [WordLin.eval_word, WordLin.eval_const, ↓reduceIte] at hb
-    rw [hb]
-    have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
-    rw [h1]
+  have hS : ∀ r ∈ entryStatusRows obl, r.Sat w := fun r hr =>
+    hall r (by simp only [entryCircuit, List.mem_append]; exact Or.inl (Or.inl (Or.inl hr)))
+  have hR : ∀ r ∈ entryRootRows rm obl, r.Sat w := fun r hr =>
+    hall r (by simp only [entryCircuit, List.mem_append]; exact Or.inl (Or.inl (Or.inr hr)))
+  have hM : ∀ r ∈ entrySettleRows obl, r.Sat w := fun r hr =>
+    hall r (by simp only [entryCircuit, List.mem_append]; exact Or.inl (Or.inr hr))
+  simp only [entryStatusRows, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+    and_true] at hS
+  obtain ⟨s0, s1, s2, s3⟩ := hS
+  have hNz := borrowRow_sat s0
+  simp only [WordLin.eval_zero, WordLin.eval_word] at hNz
+  have hLt := borrowRow_sat s1
+  simp only [WordLin.eval_word, WordLin.eval_const] at hLt
+  have e2 := (WordAndRow.sat_eqLin_iff _ _ w).mp s2
+  simp only [WordLin.eval_shift, eval_srl63, WordLin.eval_const] at e2
+  have e3 := (WordAndRow.sat_eqLin_iff _ _ w).mp s3
+  simp only [WordLin.eval_word, WordLin.eval_xorC, WordLin.eval_shift, eval_srl63,
+    WordLin.eval_const] at e3
+  have hpos : (0 < (w entryWStatus).toNat) ↔ w entryWStatus ≠ 0#64 := by
+    constructor
+    · intro h h0; rw [h0] at h; exact absurd h (by decide)
+    · intro h
+      rcases Nat.eq_zero_or_pos (w entryWStatus).toNat with h0 | h0
+      · exact absurd (BitVec.eq_of_toNat_eq h0) h
+      · exact h0
+  have hLt3 : (w entryWStatus).toNat < 3 := by
+    rw [borrow64_srl63 hLt] at e2
+    by_cases hlt : (w entryWStatus).toNat < (3#64 : BitVec 64).toNat
+    · exact hlt
+    · simp only [hlt, ↓reduceIte] at e2; exact absurd e2 (by decide)
+  have hOk : w (entryWIsOkBit obl) = (if w entryWStatus = 0#64 then 1#64 else 0#64) := by
+    rw [e3, borrow64_srl63 hNz]
     by_cases hz : w entryWStatus = 0#64
     · simp [hz]
-    · have hne : (w entryWStatus).toNat ≠ 0 := fun h0 => hz (BitVec.eq_of_toNat_eq h0)
-      have hnot : ¬ ((w entryWStatus).toNat < 1) := by omega
-      simp [hz, hnot]
-  have hIsOkBit : w (entryWIsOkBit obl) = if w entryWStatus = 0#64 then 1#64 else 0#64 := by
-    rw [WordAndRow.sat_iff] at hr2
-    simp only [WordLin.eval_word, WordLin.eval_const] at hr2
-    rw [← hr2, hIsOkMask]
-    by_cases hz : w entryWStatus = 0#64 <;> simp [hz]
-  have hLt3 : (w entryWStatus).toNat < 3 := by
-    have hb := sub64BorrowRow_sound (WordLin.allId_word entryWStatus) (WordLin.allId_const 3#64)
-      (entryWStM3 obl) (entryWLt3Bit obl) false w hr3 hr4
-    simp only [WordLin.eval_word, WordLin.eval_const, Bool.false_eq_true, ↓reduceIte] at hb
-    have heq1 := (WordAndRow.sat_eqLin_iff _ _ w).mp hr5
-    simp only [WordLin.eval_word, WordLin.eval_const] at heq1
-    rw [heq1] at hb
-    by_cases hlt : (w entryWStatus).toNat < 3
-    · exact hlt
-    · have h3 : (3#64 : BitVec 64).toNat = 3 := rfl
-      rw [h3] at hb
-      simp only [hlt, ↓reduceIte] at hb
-      exact absurd hb (by decide)
+    · have h0 : (w entryWStatus).toNat ≠ 0 := by have := hpos.mpr hz; omega
+      simp [hz, h0]
   have hSettle : ∀ j, j < 4 →
       w (entryWSettledRoot j) =
         if w entryWStatus = 0#64 then w (entryWPostRoot j) else w (entryWPreRoot j) := by
     intro j hj
-    have hmem : muxRow (WordLin.word (entryWIsOkMask obl)) (WordLin.word (entryWPostRoot j))
-        (WordLin.word (entryWPreRoot j)) (entryWSettledRoot j) ∈
-        (List.range 4).map (fun j =>
-          muxRow (WordLin.word (entryWIsOkMask obl)) (WordLin.word (entryWPostRoot j))
-            (WordLin.word (entryWPreRoot j)) (entryWSettledRoot j)) :=
-      List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩
-    have hm := (muxRow_sat_iff _ _ _ _ w).mp (hall _ (Or.inl (Or.inr hmem)))
-    simp only [WordLin.eval_word, hIsOkMask] at hm
+    have hm := (muxRow_sat_iff _ _ _ _ w).mp (hM _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))
+    simp only [WordLin.eval_notC, WordLin.eval_shift, eval_sar63, WordLin.eval_word, nz_mask hNz] at hm
     rw [hm]
     by_cases hz : w entryWStatus = 0#64
-    · simp only [hz, ↓reduceIte, BitVec.allOnes_and]
-      apply BitVec.eq_of_getLsbD_eq
-      intro i _; simp only [BitVec.getLsbD_xor]
+    · simp only [hz, ↓reduceIte]
+      have h1 : (~~~(0#64 : BitVec 64)) = BitVec.allOnes 64 := by decide
+      rw [h1, BitVec.allOnes_and]
+      apply BitVec.eq_of_getLsbD_eq; intro i _
+      simp only [BitVec.getLsbD_xor]
       cases (w (entryWPostRoot j)).getLsbD i <;> cases (w (entryWPreRoot j)).getLsbD i <;> rfl
     · simp [hz]
-  refine ⟨hLt3, hIsOkBit, hSettle, ?_, ?_⟩
+  refine ⟨hLt3, hOk, hSettle, ?_, ?_⟩
   · cases rm with
     | retWord =>
-      have hR : ∀ r ∈ [
-          WordAndRow.eqLin (WordLin.word (entryWPostRoot 0)) (WordLin.word entryWRet0),
-          WordAndRow.eqLin (WordLin.word (entryWPostRoot 1)) WordLin.zero,
-          WordAndRow.eqLin (WordLin.word (entryWPostRoot 2)) WordLin.zero,
-          WordAndRow.eqLin (WordLin.word (entryWPostRoot 3)) WordLin.zero ], r.Sat w :=
-        fun r hr => hall r (Or.inl (Or.inl (Or.inr hr)))
-      simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hR
+      simp only [entryRootRows, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+        and_true] at hR
       obtain ⟨r0, r1, r2, r3⟩ := hR
       have e0 := (WordAndRow.sat_eqLin_iff _ _ w).mp r0
       have e1 := (WordAndRow.sat_eqLin_iff _ _ w).mp r1
-      have e2 := (WordAndRow.sat_eqLin_iff _ _ w).mp r2
-      have e3 := (WordAndRow.sat_eqLin_iff _ _ w).mp r3
-      simp only [WordLin.eval_word, WordLin.eval_zero] at e0 e1 e2 e3
-      exact ⟨e0, e1, e2, e3⟩
+      have e2' := (WordAndRow.sat_eqLin_iff _ _ w).mp r2
+      have e3' := (WordAndRow.sat_eqLin_iff _ _ w).mp r3
+      simp only [WordLin.eval_word, WordLin.eval_zero] at e0 e1 e2' e3'
+      exact ⟨e0, e1, e2', e3'⟩
     | arenaHashPtr =>
-      have hR : ∀ r ∈ [
-          ⟨WordLin.shift entryWRet0 (.srl 30), WordLin.word (entryWIsOkMask obl), WordLin.zero⟩,
-          WordAndRow.eqLin (WordLin.word (entryWA0 obl)) (WordLin.shift entryWRet0 (.sll 1)),
-          WordAndRow.eqLin (WordLin.word (entryWA1 obl)) ((WordLin.word (entryWA0 obl)).xorC (WordLin.const 1#64)),
-          add64Row (WordLin.word (entryWA0 obl)) (WordLin.const 2#64) (entryWA2 obl) false,
-          WordAndRow.eqLin (WordLin.word (entryWA3 obl)) ((WordLin.word (entryWA2 obl)).xorC (WordLin.const 1#64)) ],
-          r.Sat w :=
-        fun r hr => hall r (Or.inl (Or.inl (Or.inr hr)))
-      simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hR
-      obtain ⟨ha_al, r0, r1, r2, r3⟩ := hR
-      have ha0 := (WordAndRow.sat_eqLin_iff _ _ w).mp r0
-      have ha1 := (WordAndRow.sat_eqLin_iff _ _ w).mp r1
-      have ha2 := add64Row_false_sound (WordLin.allId_word _) (WordLin.allId_const 2#64)
-        (entryWA2 obl) w r2
-      have ha3 := (WordAndRow.sat_eqLin_iff _ _ w).mp r3
-      simp only [WordLin.eval_word, WordLin.eval_shift, WordLin.eval_xorC, WordLin.eval_const,
-        eval_sll1] at ha0 ha1 ha2 ha3
-      refine ⟨?_, ha0, ha1, ha2, ha3⟩
-      intro hok
-      rw [WordAndRow.sat_iff] at ha_al
-      simp only [WordLin.eval_shift, WordLin.eval_word, WordLin.eval_zero, hIsOkMask, hok,
-        ↓reduceIte, BitVec.and_allOnes, eval_srl30] at ha_al
-      exact srl_eq_zero_lt (by decide) ha_al
+      simp only [entryRootRows, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+        and_true] at hR
+      have e0 := (WordAndRow.sat_eqLin_iff _ _ w).mp hR
+      simpa [WordLin.eval_xorC] using e0
   · intro hobl
     subst hobl
-    have hO : ∀ r ∈ [
-        add64Row (WordLin.word entryWFuelIn) (WordLin.word entryWFuelOut).notC (entryWFuelSpent rm) true,
-        sub64BorrowRow (WordLin.word entryWFuelIn) (WordLin.word entryWFuelOut) (entryWFuelSpent rm) (entryWBorrowIn rm) false,
-        WordAndRow.eqLin (WordLin.word (entryWBorrowIn rm)) WordLin.zero,
-        add64Row (WordLin.word entryWFuelEnv) (WordLin.word (entryWFuelSpent rm)).notC (entryWSlack rm) true,
-        sub64BorrowRow (WordLin.word entryWFuelEnv) (WordLin.word (entryWFuelSpent rm)) (entryWSlack rm) (entryWBorrowEnv rm) false,
-        WordAndRow.eqLin (WordLin.word (entryWBorrowEnv rm)) WordLin.zero ], r.Sat w :=
-      fun r hr => hall r (Or.inr hr)
-    simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hO
-    obtain ⟨ho0, ho1, ho2r, ho3, ho4, ho5r⟩ := hO
-    have ho2 := (WordAndRow.sat_eqLin_iff _ _ w).mp ho2r
-    have ho5 := (WordAndRow.sat_eqLin_iff _ _ w).mp ho5r
-    simp only [WordLin.eval_word, WordLin.eval_zero] at ho2 ho5
-    have hbin := sub64BorrowRow_sound (WordLin.allId_word entryWFuelIn) (WordLin.allId_word entryWFuelOut)
-      (entryWFuelSpent rm) (entryWBorrowIn rm) false w ho0 ho1
-    simp only [WordLin.eval_word, Bool.false_eq_true, ↓reduceIte, ho2] at hbin
-    have hle1 : (w entryWFuelOut).toNat ≤ (w entryWFuelIn).toNat := by
-      by_cases hlt : (w entryWFuelIn).toNat < (w entryWFuelOut).toNat
-      · simp only [hlt, ↓reduceIte] at hbin; exact absurd hbin (by decide)
-      · omega
-    have hsp := sub64Row_sound (WordLin.allId_word entryWFuelIn) (WordLin.allId_word entryWFuelOut)
-      (entryWFuelSpent rm) w ho0
-    simp only [WordLin.eval_word] at hsp
-    have hspNat : (w (entryWFuelSpent rm)).toNat = (w entryWFuelIn).toNat - (w entryWFuelOut).toNat := by
-      rw [hsp, BitVec.toNat_sub]
-      have h1 := (w entryWFuelIn).isLt
-      have h2 := (w entryWFuelOut).isLt
-      omega
-    have hbenv := sub64BorrowRow_sound (WordLin.allId_word entryWFuelEnv)
-      (WordLin.allId_word (entryWFuelSpent rm)) (entryWSlack rm) (entryWBorrowEnv rm) false w ho3 ho4
-    simp only [WordLin.eval_word, Bool.false_eq_true, ↓reduceIte, ho5, hspNat] at hbenv
-    have hle2 : (w entryWFuelIn).toNat - (w entryWFuelOut).toNat ≤ (w entryWFuelEnv).toNat := by
-      by_cases hlt : (w entryWFuelEnv).toNat < (w entryWFuelIn).toNat - (w entryWFuelOut).toNat
-      · simp only [hlt, ↓reduceIte] at hbenv; exact absurd hbenv (by decide)
-      · omega
-    exact ⟨hle1, hle2⟩
+    have hO : ∀ r ∈ entryOblRows rm, r.Sat w := fun r hr =>
+      hall r (by simp only [entryCircuit, List.mem_append, ↓reduceIte]; exact Or.inr hr)
+    simp only [entryOblRows, List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+      and_true] at hO
+    obtain ⟨o0, o1, o2, o3⟩ := hO
+    have hB1 := borrowRow_sat o0
+    simp only [WordLin.eval_word] at hB1
+    have z1 := (WordAndRow.sat_eqLin_iff _ _ w).mp o1
+    simp only [WordLin.eval_shift, eval_srl63, WordLin.eval_zero] at z1
+    have hle1 := borrow_ge hB1 z1
+    have hB2 := borrowRow_sat o2
+    simp only [WordLin.eval_word, WordLin.eval_xorC, WordLin.eval_shift, eval_sll1,
+      borrow64_diff hB1] at hB2
+    have z2 := (WordAndRow.sat_eqLin_iff _ _ w).mp o3
+    simp only [WordLin.eval_shift, eval_srl63, WordLin.eval_zero] at z2
+    have hle2 := borrow_ge hB2 z2
+    rw [BitVec.toNat_sub] at hle2
+    have h1 := (w entryWFuelIn).isLt
+    have h2 := (w entryWFuelOut).isLt
+    refine ⟨hle1, ?_⟩
+    have : (2 ^ 64 - (w entryWFuelOut).toNat + (w entryWFuelIn).toNat) % 2 ^ 64 =
+        (w entryWFuelIn).toNat - (w entryWFuelOut).toNat := by
+      have hdecomp : 2 ^ 64 - (w entryWFuelOut).toNat + (w entryWFuelIn).toNat =
+          ((w entryWFuelIn).toNat - (w entryWFuelOut).toNat) + 2 ^ 64 := by omega
+      rw [hdecomp, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    omega
 
 def entryRetWordPlain : WordCircuit := entryCircuit .retWord false
 def entryRetWordOblivious : WordCircuit := entryCircuit .retWord true
 def entryArenaHashPlain : WordCircuit := entryCircuit .arenaHashPtr false
 def entryArenaHashOblivious : WordCircuit := entryCircuit .arenaHashPtr true
 
-/-! ## 4. Verified `SemRegion` Compiler (`SemRegionBuilder` -> `CompiledSemRegion`) -/
+/-! ## 4. The Region Compiler (`SemReg.compile`)
 
-/-- Subcall channel port metadata (word indices inside a region). -/
-structure SubcallPortMeta where
-  enWord : Nat
-  calleeWord : Nat
-  callIdWord : Nat
-  arg0Word : Nat
-  arg1Word : Nat
-  fuelInWord : Nat
-  ret0Word : Nat
-  fuelOutWord : Nat
-  statusWord : Nat
+A region's record is `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. Words `0..6`
+are fixed: the inputs `en, arg0, arg1, fuel_in`, the region id, the fuel scan and `ok0`. The
+compiler folds the source program over a state (`SemReg.RSt`) holding the rows, the values, the
+memo of committed words, the running `ok` mask, status and fuel, and the effects; the epilogue
+commits `status`, `fuel_out` and `ret0`. -/
+
+/-- A call port: the callee's activation record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. -/
+structure CallPort where
+  en : Nat
+  callee : Nat
+  arg0 : Nat
+  arg1 : Nat
+  fuelIn : Nat
+  ret : Nat
+  fuelOut : Nat
+  status : Nat
   deriving DecidableEq, Repr
 
-/-- Write-once arena query channel port metadata. -/
-structure ArenaQueryPortMeta where
-  enWord : Nat
-  addrWord : Nat
-  valWord : Nat
+/-- An effect of a region: what the native executor performs between stages of solving the rows,
+and the ports the pointer links check. `en` is a mask word; `alloc`'s cells are `(addr, fst, snd)`. -/
+inductive Effect where
+  | call (p : CallPort)
+  | read (en addr fst snd : Nat)
+  | alloc (en ptr : Nat) (cells : List (Nat × Nat × Nat))
+  | hash (en : Nat) (ins outs : List Nat)
+  | mul (a b lo hi : Nat)
   deriving DecidableEq, Repr
 
-/-- 64-byte 1-block sponge hash channel port metadata. -/
-structure HashOpPortMeta where
-  enWord : Nat
-  inWords : List Nat
-  outWords : List Nat
+/-- The enable word of an effect (a multiplication has none: it always runs). -/
+def Effect.enWord? : Effect → Option Nat
+  | .call p => some p.en
+  | .read en .. => some en
+  | .alloc en .. => some en
+  | .hash en .. => some en
+  | .mul .. => none
+
+/-- The values a disabled effect's oracle words hold. -/
+def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
+  | .call p => w p.ret = 0#64 ∧ w p.fuelOut = w p.fuelIn ∧ w p.status = 0#64
+  | .read _ _ f s => w f = 0#64 ∧ w s = 0#64
+  | .alloc _ ptr _ => w ptr = 0#64
+  | .hash _ _ outs => ∀ o ∈ outs, w o = 0#64
+  | .mul .. => True
+
+/-- Fixed words of every region. -/
+def wEn : Nat := 0
+
+def wArg0 : Nat := 1
+
+def wArg1 : Nat := 2
+
+def wFuelIn : Nat := 3
+
+def wRegion : Nat := 4
+
+def wFuelScan : Nat := 5
+
+def wOk0 : Nat := 6
+
+/-- An enable word `en` is a mask, and set only in an enabled lane. -/
+def EnOk (w : Nat → BitVec 64) (en : Nat) : Prop :=
+  IsMaskV (w en) ∧ (w en = BitVec.allOnes 64 → w wEn = BitVec.allOnes 64)
+
+/-- What an effect's rows give at an assignment: the enable is a mask set only in an enabled lane,
+a disabled effect's oracles hold their disabled values, and an enabled call names a callee fuel
+below the lane's. -/
+def EffOk (w : Nat → BitVec 64) : Effect → Prop
+  | .call p => EnOk w p.en ∧
+      (w p.en = 0#64 → w p.ret = 0#64 ∧ w p.fuelOut = w p.fuelIn ∧ w p.status = 0#64) ∧
+      (w p.en = BitVec.allOnes 64 → (w p.fuelIn).toNat < (w wFuelIn).toNat)
+  | .read en _ f s => EnOk w en ∧ (w en = 0#64 → w f = 0#64 ∧ w s = 0#64)
+  | .alloc en ptr _ => EnOk w en ∧ (w en = 0#64 → w ptr = 0#64)
+  | .hash en _ outs => EnOk w en ∧ (w en = 0#64 → ∀ o ∈ outs, w o = 0#64)
+  | .mul .. => True
+
+/-- One operation of a source program over value ids (`0` and `1` are `arg0` and `arg1`; each
+operation appends `outs` values). Conditions and mux selectors are read as the mask of their
+bit 0. -/
+inductive SOp where
+  | const (c : BitVec 64)
+  | xor (a b : Nat)
+  | not (a : Nat)
+  | and (a b : Nat)
+  | or (a b : Nat)
+  | shift (a : Nat) (op : ShiftOp)
+  | add (a b : Nat)
+  | sub (a b : Nat)
+  | mul (a b : Nat)
+  | ltu (a b : Nat)
+  | isZero (a : Nat)
+  | neZero (a : Nat)
+  | bit0 (a : Nat)
+  | mux (m t f : Nat)
+  | trap (c : Nat)
+  | consRead (c p : Nat)
+  | consAlloc (c f s : Nat)
+  | hashRead (c p : Nat)
+  | hashAlloc (c : Nat) (vs : List Nat)
+  | hash (c : Nat) (ins : List Nat)
+  | call (c callee a0 a1 : Nat)
   deriving DecidableEq, Repr
 
-/-- Untrusted native witness-evaluator tape emitted alongside the verified `WPRG` circuit. -/
-inductive SemBodyOp where
-  | constU64 (dst : Nat) (val : BitVec 64)
-  | xor (dst a b : Nat)
-  | and (dst a b : Nat)
-  | or (dst a b : Nat)
-  | not (dst a : Nat)
-  | shift (dst a : Nat) (op : ShiftOp)
-  | add64 (dst a b : Nat)
-  | add64Const (dst a : Nat) (k : BitVec 64)
-  | sub64 (dst a b : Nat)
-  | sub64Const (dst a : Nat) (k : BitVec 64)
-  | ltMask (dst a b : Nat)
-  | ltBit (dst a b : Nat)
-  | eqMask (dst a b : Nat)
-  | eqBit (dst a b : Nat)
-  | bit0ToMask (dst bit : Nat)
-  | mux (dst mask t f : Nat)
-  | mul64 (lo hi a b : Nat)
-  | trapIf (condBit prevOkBit prevStatus trapEn trapMask nextStatus nextOkBit nextOkMask : Nat)
-  | consAlloc (condBit okBit opEn opEnMask fst snd ptr addrFst addrSnd : Nat)
-  | consRead (condBit okBit opEn opEnMask ptr addrFst addrSnd fst snd : Nat)
-  | hashAlloc (condBit okBit opEn opEnMask v0 v1 v2 v3 ptr a0 a1 a2 a3 : Nat)
-  | hashRead (condBit okBit opEn opEnMask ptr a0 a1 a2 a3 v0 v1 v2 v3 : Nat)
-  | arenaReadWord (condBit okBit opEn addr val : Nat)
-  | hash64 (condBit okBit opEn : Nat) (inputs : List Nat) (outputs : List Nat)
-  | subcall (condBit prevOkBit prevFuel prevStatus callEn callEnMask callee childCallId
-      arg0 arg1 ret0 fuelOut status nextFuel nextStatus nextOkBit nextOkMask : Nat)
+/-- Values an operation appends. -/
+def SOp.outs : SOp → Nat
+  | .mul .. => 2
+  | .consRead .. => 2
+  | .hashRead .. => 4
+  | .hash .. => 4
+  | .trap .. => 0
+  | _ => 1
+
+structure SemSrc where
+  regionId : Nat
+  name : String
+  cost : Nat
+  ops : List SOp
+  ret : Nat
   deriving DecidableEq, Repr
 
-/-- Compiled `SemRegion` pairing a canonical `WordCompile.WordCircuit` with channel/witness metadata. -/
+/-- A compiled region: its source, the circuit, the header words past the fixed `0..4`
+(`en, arg0, arg1, fuel_in, region`), and its effects in program order. -/
 structure CompiledSemRegion where
-  regionId : Nat
-  name : String
-  cost : Nat
+  src : SemSrc
   circuit : WordCircuit
-  enWord : Nat
-  regionIdWord : Nat
-  callIdWord : Nat
-  arg0Word : Nat
-  arg1Word : Nat
-  fuelInWord : Nat
-  ret0Word : Nat
-  fuelOutWord : Nat
   statusWord : Nat
-  epilogueRawRet0 : Nat
-  epilogueCurFuel : Nat
-  epilogueCurStatus : Nat
-  epilogueOofMask : Nat
-  oracleWords : List Nat
-  subcalls : List SubcallPortMeta
-  arenaReads : List ArenaQueryPortMeta
-  hashOps : List HashOpPortMeta
-  body : List SemBodyOp
+  fuelOutWord : Nat
+  ret0Word : Nat
+  effects : List Effect
   deriving DecidableEq, Repr
-
-/-- Builder state for authoring verified `SemRegion`s in Lean 4. -/
-structure SemRegSt where
-  regionId : Nat
-  name : String
-  cost : Nat
-  nextWord : Nat
-  revAndRows : List WordAndRow
-  revMulRows : List IntMul64Row
-  revOracles : List Nat
-  revSubcalls : List SubcallPortMeta
-  revArenaReads : List ArenaQueryPortMeta
-  revHashOps : List HashOpPortMeta
-  revBody : List SemBodyOp
-  wEn : Nat
-  wRegionId : Nat
-  wCallId : Nat
-  wArg0 : Nat
-  wArg1 : Nat
-  wFuelIn : Nat
-  wOofSelfMask : Nat
-  curFuel : Nat
-  curOkBit : Nat
-  curOkMask : Nat
-  curStatus : Nat
-  deriving Repr
-
-abbrev SemRegM := StateM SemRegSt
 
 namespace SemReg
 
-def arg0 : SemRegM Nat := do return (← get).wArg0
-def arg1 : SemRegM Nat := do return (← get).wArg1
-def fuelIn : SemRegM Nat := do return (← get).wFuelIn
-def callId : SemRegM Nat := do return (← get).wCallId
+structure RSt where
+  next : Nat
+  rows : List WordAndRow
+  muls : List IntMul64Row
+  env : List WordLin
+  mat : List (WordLin × Nat)
+  ens : List (WordLin × WordLin × Nat)
+  ok : WordLin
+  status : WordLin
+  fuel : WordLin
+  effects : List Effect
 
-def allocWord : SemRegM Nat := do
-  let st ← get
-  set { st with nextWord := st.nextWord + 1 }
-  return st.nextWord
+/-- The invariant of the compiler. -/
+def Inv (cost : Nat) (st : RSt) : Prop :=
+  st.ok.isMask = true ∧ (∀ e ∈ st.ens, e.1.isMask = true ∧ e.2.1.isMask = true) ∧
+  ∀ w, RowsSat st.rows w →
+    (IsMaskV (w wEn) ∧
+      (w wFuelScan).sshiftRight 63 = (if (w wFuelIn).toNat < cost then BitVec.allOnes 64 else 0#64)) ∧
+    (∀ m ∈ st.mat, w m.2 = m.1.eval w) ∧
+    (∀ e ∈ st.ens, w e.2.2 = (e.1.eval w &&& e.2.1.eval w)) ∧
+    (st.ok.eval w = BitVec.allOnes 64 ↔ (w wEn = BitVec.allOnes 64 ∧ st.status.eval w = 0#64)) ∧
+    (st.ok.eval w = BitVec.allOnes 64 → (st.fuel.eval w).toNat < (w wFuelIn).toNat) ∧
+    (∀ e ∈ st.effects, EffOk w e)
 
-def allocOracle : SemRegM Nat := do
-  let w ← allocWord
-  modify fun st => { st with revOracles := w :: st.revOracles }
-  return w
+variable {cost : Nat}
 
-def pushRow (r : WordAndRow) : SemRegM Unit :=
-  modify fun st => { st with revAndRows := r :: st.revAndRows }
+/-- `s'` only adds rows and keeps everything the invariant speaks of. -/
+structure Grow (s s' : RSt) : Prop where
+  rows : ∀ r ∈ s.rows, r ∈ s'.rows
+  mat : ∀ m ∈ s.mat, m ∈ s'.mat
+  ens : ∀ e ∈ s.ens, e ∈ s'.ens
+  ok : s'.ok = s.ok
+  status : s'.status = s.status
+  fuel : s'.fuel = s.fuel
+  effects : s'.effects = s.effects
 
-def pushMul (r : IntMul64Row) : SemRegM Unit :=
-  modify fun st => { st with revMulRows := r :: st.revMulRows }
+theorem Grow.refl (s : RSt) : Grow s s := ⟨fun _ h => h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl⟩
 
-def pushBody (op : SemBodyOp) : SemRegM Unit :=
-  modify fun st => { st with revBody := op :: st.revBody }
+theorem Grow.trans {a b c : RSt} (h1 : Grow a b) (h2 : Grow b c) : Grow a c :=
+  ⟨fun r h => h2.rows r (h1.rows r h), fun m h => h2.mat m (h1.mat m h), fun e h => h2.ens e (h1.ens e h),
+   h2.ok.trans h1.ok, h2.status.trans h1.status, h2.fuel.trans h1.fuel, h2.effects.trans h1.effects⟩
 
-def initState (regionId : Nat) (name : String) (cost : Nat) : SemRegSt :=
-  let wEn := 0
-  let wCallId := 1
-  let wArg0 := 2
-  let wArg1 := 3
-  let wFuelIn := 4
-  let wRegionId := 5
-  let enMask := 6
-  let fuelAfterSelf := 7
-  let oofSelfMask := 8
-  let execMask := 9
-  let execEn := 10
-  let initStatus := 11
-  let costLin := WordLin.const (BitVec.ofNat 64 cost)
-  let rows : List WordAndRow :=
-    [ enBoolRow wEn,
-      WordAndRow.eqLin (WordLin.word wRegionId) (WordLin.const (BitVec.ofNat 64 regionId)),
-      add64Row WordLin.zero (WordLin.word wEn).notC enMask true,
-      add64Row (WordLin.word wFuelIn) costLin.notC fuelAfterSelf true,
-      sub64BorrowRow (WordLin.word wFuelIn) costLin fuelAfterSelf oofSelfMask true,
-      ⟨WordLin.word enMask, (WordLin.word oofSelfMask).notC, WordLin.word execMask⟩,
-      ⟨WordLin.word execMask, WordLin.const 1#64, WordLin.word execEn⟩,
-      ⟨WordLin.word oofSelfMask, WordLin.const 1#64, WordLin.word initStatus⟩ ]
-  { regionId, name, cost
-    nextWord := 12
-    revAndRows := rows.reverse
-    revMulRows := []
-    revOracles := []
-    revSubcalls := []
-    revArenaReads := []
-    revHashOps := []
-    revBody := []
-    wEn, wRegionId, wCallId, wArg0, wArg1, wFuelIn
-    wOofSelfMask := oofSelfMask
-    curFuel := fuelAfterSelf
-    curOkBit := execEn
-    curOkMask := execMask
-    curStatus := initStatus }
+theorem RowsSat.mono {s s' : RSt} (h : Grow s s') {w : Nat → BitVec 64} (hw : RowsSat s'.rows w) :
+    RowsSat s.rows w := fun r hr => hw r (h.rows r hr)
 
-def constU64 (val : BitVec 64) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word dst) (WordLin.const val))
-  pushBody (.constU64 dst val)
-  return dst
+/-- Adding rows, words and values (and nothing the invariant speaks of) keeps it. -/
+theorem inv_of_rows {s s' : RSt} (hinv : Inv cost s) (hr : ∀ r ∈ s.rows, r ∈ s'.rows) (hmat : s'.mat = s.mat)
+    (hens : s'.ens = s.ens) (hok : s'.ok = s.ok) (hst : s'.status = s.status) (hf : s'.fuel = s.fuel)
+    (he : s'.effects = s.effects) : Inv cost s' := by
+  obtain ⟨h1, h2, h3⟩ := hinv
+  refine ⟨hok ▸ h1, hens ▸ h2, fun w hw => ?_⟩
+  rw [hmat, hens, hok, hst, hf, he]
+  exact h3 w (fun r hrr => hw r (hr r hrr))
 
-def xor (a b : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word dst) ((WordLin.word a).xorC (WordLin.word b)))
-  pushBody (.xor dst a b)
-  return dst
+def alloc (st : RSt) : Nat × RSt := (st.next, { st with next := st.next + 1 })
 
-def and (a b : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow ⟨WordLin.word a, WordLin.word b, WordLin.word dst⟩
-  pushBody (.and dst a b)
-  return dst
+def pushRows (rs : List WordAndRow) (st : RSt) : RSt := { st with rows := rs ++ st.rows }
 
-def or (a b : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow ⟨(WordLin.word a).notC, (WordLin.word b).notC, (WordLin.word dst).notC⟩
-  pushBody (.or dst a b)
-  return dst
+def pushVal (l : WordLin) (st : RSt) : RSt := { st with env := st.env ++ [l] }
 
-def not (a : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word dst) (WordLin.word a).notC)
-  pushBody (.not dst a)
-  return dst
+def val (st : RSt) (i : Nat) : WordLin := st.env.getD i WordLin.zero
 
-def shift (a : Nat) (op : ShiftOp) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word dst) (WordLin.shift a op))
-  pushBody (.shift dst a op)
-  return dst
+/-- The word index of a bare unshifted word. -/
+def bareWord? (l : WordLin) : Option Nat :=
+  match l with
+  | ⟨c, [(i, .id)]⟩ => if c = 0#64 then some i else none
+  | _ => none
 
-def shl (a : Nat) (s : UInt8) : SemRegM Nat := shift a (.sll s)
-def shr (a : Nat) (s : UInt8) : SemRegM Nat := shift a (.srl s)
-def sar (a : Nat) (s : UInt8) : SemRegM Nat := shift a (.sar s)
-def rotr64 (a : Nat) (s : UInt8) : SemRegM Nat := shift a (.rotr64 s)
+theorem bareWord?_eval {l : WordLin} {i : Nat} (h : bareWord? l = some i) (w : Nat → BitVec 64) :
+    w i = l.eval w := by
+  unfold bareWord? at h
+  split at h
+  · rename_i c j
+    split at h
+    · rename_i hc
+      cases h; subst hc
+      simp [WordLin.eval, ShiftOp.eval]
+    · cases h
+  · cases h
 
-def add64 (a b : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.word b) dst false)
-  pushBody (.add64 dst a b)
-  return dst
+/-- A fresh word pinned to `l`, remembered. -/
+def addMat (l : WordLin) (st : RSt) : Nat × RSt :=
+  (st.next, { st with next := st.next + 1, rows := WordAndRow.eqLin (WordLin.word st.next) l :: st.rows,
+                      mat := (l, st.next) :: st.mat })
 
-def add64Const (a : Nat) (k : BitVec 64) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.const k) dst false)
-  pushBody (.add64Const dst a k)
-  return dst
+theorem addMat_spec (l : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (addMat l st).2 ∧ Grow st (addMat l st).2 ∧
+    ∀ w, RowsSat (addMat l st).2.rows w → w (addMat l st).1 = l.eval w := by
+  obtain ⟨h1, h2, h3⟩ := hinv
+  have hg : Grow st (addMat l st).2 :=
+    ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => List.mem_cons_of_mem _ h, fun _ h => h,
+      rfl, rfl, rfl, rfl⟩
+  have hrow : ∀ w, RowsSat (addMat l st).2.rows w → w (addMat l st).1 = l.eval w := by
+    intro w hw
+    have := (WordAndRow.sat_eqLin_iff _ _ w).mp (hw _ List.mem_cons_self)
+    simpa [addMat] using this
+  refine ⟨⟨h1, h2, fun w hw => ?_⟩, hg, hrow⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun r hr => hw r (List.mem_cons_of_mem _ hr))
+  refine ⟨a1, ?_, a3, a4, a5, a6⟩
+  intro m hm
+  rcases List.mem_cons.mp hm with rfl | hm'
+  · exact hrow w hw
+  · exact a2 m hm'
 
-def sub64 (a b : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.word b).notC dst true)
-  pushBody (.sub64 dst a b)
-  return dst
+/-- A committed word equal to `l`: `l` itself when it is one word, else memoized. -/
+def materialize (l : WordLin) (st : RSt) : Nat × RSt :=
+  match bareWord? l with
+  | some i => (i, st)
+  | none =>
+    match st.mat.find? (fun m => m.1 == l) with
+    | some m => (m.2, st)
+    | none => addMat l st
 
-def sub64Const (a : Nat) (k : BitVec 64) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.const k).notC dst true)
-  pushBody (.sub64Const dst a k)
-  return dst
+theorem materialize_spec (l : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (materialize l st).2 ∧ Grow st (materialize l st).2 ∧
+    ∀ w, RowsSat (materialize l st).2.rows w → w (materialize l st).1 = l.eval w := by
+  unfold materialize
+  split
+  · rename_i i hb
+    exact ⟨hinv, Grow.refl _, fun w _ => bareWord?_eval hb w⟩
+  · split
+    · rename_i m hm
+      have hmem := List.mem_of_find?_eq_some hm
+      have hm1 : m.1 = l := by have := List.find?_some hm; simpa using this
+      refine ⟨hinv, Grow.refl _, fun w hw => ?_⟩
+      rw [← hm1]
+      exact (hinv.2.2 w hw).2.1 m hmem
+    · exact addMat_spec l st hinv
 
-def ltMask (a b : Nat) : SemRegM Nat := do
-  let diff ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.word b).notC diff true)
-  pushBody (.sub64 diff a b)
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word a) (WordLin.word b) diff dst true)
-  pushBody (.ltMask dst a b)
-  return dst
+/-- A condition as a mask: a mask form is kept, a constant becomes the mask of its bit 0, and
+anything else costs a word `t = c << 63` whose `sar 63` is the mask of bit 0. -/
+def asMask (c : WordLin) (st : RSt) : WordLin × RSt :=
+  if c.isMask then (c, st)
+  else if c.terms = [] then
+    (WordLin.const (if c.constWord.getLsbD 0 then BitVec.allOnes 64 else 0#64), st)
+  else
+    let r := materialize c st
+    let t := r.2.next
+    (WordLin.shift t (.sar 63),
+      { r.2 with next := t + 1,
+                 rows := WordAndRow.eqLin (WordLin.word t) (WordLin.shift r.1 (.sll 63)) :: r.2.rows })
 
-def ltBit (a b : Nat) : SemRegM Nat := do
-  let diff ← allocWord
-  pushRow (add64Row (WordLin.word a) (WordLin.word b).notC diff true)
-  pushBody (.sub64 diff a b)
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word a) (WordLin.word b) diff dst false)
-  pushBody (.ltBit dst a b)
-  return dst
+theorem asMask_spec (c : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (asMask c st).2 ∧ Grow st (asMask c st).2 ∧ (asMask c st).1.isMask = true := by
+  unfold asMask
+  split
+  · rename_i h; exact ⟨hinv, Grow.refl _, h⟩
+  · split
+    · refine ⟨hinv, Grow.refl _, ?_⟩
+      split <;> simp [WordLin.isMask, WordLin.const]
+    · obtain ⟨h1, h2, _⟩ := materialize_spec c st hinv
+      refine ⟨inv_of_rows h1 (fun r h => List.mem_cons_of_mem _ h) rfl rfl rfl rfl rfl rfl,
+        h2.trans ⟨fun r h => List.mem_cons_of_mem _ h, fun _ h => h, fun _ h => h, rfl, rfl, rfl, rfl⟩,
+        isMask_sar _⟩
 
-def eqMask (a b : Nat) : SemRegM Nat := do
-  let xw ← xor a b
-  let diff ← sub64Const xw 1#64
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word xw) (WordLin.const 1#64) diff dst true)
-  pushBody (.eqMask dst a b)
-  return dst
+/-- An operand of an addition: unshifted words only (`add64Row` shifts it). -/
+def asId (l : WordLin) (st : RSt) : WordLin × RSt :=
+  if l.allIdB then (l, st) else (WordLin.word (materialize l st).1, (materialize l st).2)
 
-def eqBit (a b : Nat) : SemRegM Nat := do
-  let xw ← xor a b
-  let diff ← sub64Const xw 1#64
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word xw) (WordLin.const 1#64) diff dst false)
-  pushBody (.eqBit dst a b)
-  return dst
+theorem asId_spec (l : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (asId l st).2 ∧ Grow st (asId l st).2 ∧ (asId l st).1.AllId := by
+  unfold asId
+  split
+  · rename_i h; exact ⟨hinv, Grow.refl _, allIdB_allId h⟩
+  · obtain ⟨h1, h2, _⟩ := materialize_spec l st hinv
+    exact ⟨h1, h2, WordLin.allId_word _⟩
 
-def isZeroMask (a : Nat) : SemRegM Nat := do
-  let diff ← sub64Const a 1#64
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word a) (WordLin.const 1#64) diff dst true)
-  let z ← constU64 0#64
-  pushBody (.eqMask dst a z)
-  return dst
+def matList : List WordLin → RSt → List Nat × RSt
+  | [], st => ([], st)
+  | l :: ls, st =>
+    let r := materialize l st
+    let rs := matList ls r.2
+    (r.1 :: rs.1, rs.2)
 
-def isZeroBit (a : Nat) : SemRegM Nat := do
-  let diff ← sub64Const a 1#64
-  let dst ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word a) (WordLin.const 1#64) diff dst false)
-  let z ← constU64 0#64
-  pushBody (.eqBit dst a z)
-  return dst
+theorem matList_spec : ∀ (ls : List WordLin) (st : RSt), Inv cost st →
+    Inv cost (matList ls st).2 ∧ Grow st (matList ls st).2
+  | [], st, h => ⟨h, Grow.refl _⟩
+  | l :: ls, st, h => by
+    obtain ⟨h1, h2, _⟩ := materialize_spec l st h
+    obtain ⟨h3, h4⟩ := matList_spec ls _ h1
+    exact ⟨h3, h2.trans h4⟩
 
-def neZeroBit (a : Nat) : SemRegM Nat := do
-  let z ← isZeroBit a
-  let one ← constU64 1#64
-  xor z one
+/-- The enable of an effect under condition `c`: `ok & c`, one word per distinct `(ok, c)`
+(memoized), or the materialized `ok` itself when `c` is true. Returns the word and its mask form. -/
+def enable (c : WordLin) (st : RSt) : (Nat × WordLin) × RSt :=
+  let r1 := asMask c st
+  let m := r1.1
+  let s1 := r1.2
+  if m = WordLin.const (BitVec.allOnes 64) then
+    let r2 := materialize s1.ok s1
+    ((r2.1, s1.ok), r2.2)
+  else
+    match s1.ens.find? (fun e => e.1 == s1.ok && e.2.1 == m) with
+    | some e => ((e.2.2, WordLin.shift e.2.2 (.sar 63)), s1)
+    | none =>
+      let e := s1.next
+      ((e, WordLin.shift e (.sar 63)),
+        { s1 with next := e + 1, rows := ⟨s1.ok, m, WordLin.word e⟩ :: s1.rows, ens := (s1.ok, m, e) :: s1.ens })
 
-def bit0ToMask (bit : Nat) : SemRegM Nat := do
-  let one ← constU64 1#64
-  let b0 ← and bit one
-  let dst ← allocWord
-  pushRow (add64Row WordLin.zero (WordLin.word b0).notC dst true)
-  pushBody (.bit0ToMask dst b0)
-  return dst
+/-- What an enable gives: its mask form, the word equal to it, and that it is set only when `ok` is. -/
+def EnFact (st : RSt) (en : Nat) (enL : WordLin) (s' : RSt) : Prop :=
+  enL.isMask = true ∧ ∀ w, RowsSat s'.rows w →
+    w en = enL.eval w ∧ (enL.eval w = BitVec.allOnes 64 → st.ok.eval w = BitVec.allOnes 64)
 
-def mux (mask t f : Nat) : SemRegM Nat := do
-  let dst ← allocWord
-  pushRow (muxRow (WordLin.word mask) (WordLin.word t) (WordLin.word f) dst)
-  pushBody (.mux dst mask t f)
-  return dst
+theorem enable_spec (c : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (enable c st).2 ∧ Grow st (enable c st).2 ∧
+      EnFact st (enable c st).1.1 (enable c st).1.2 (enable c st).2 := by
+  obtain ⟨hi1, hg1, hm1⟩ := asMask_spec c st hinv
+  unfold enable
+  generalize asMask c st = r1 at hi1 hg1 hm1 ⊢
+  obtain ⟨m, s1⟩ := r1
+  simp only at hi1 hg1 hm1 ⊢
+  have hok : s1.ok = st.ok := hg1.ok
+  split
+  · obtain ⟨h1, h2, h3⟩ := materialize_spec s1.ok s1 hi1
+    refine ⟨h1, hg1.trans h2, hi1.1, fun w hw => ⟨h3 w hw, fun h => by rw [← hok]; exact h⟩⟩
+  · split
+    · rename_i e he
+      have hmem := List.mem_of_find?_eq_some he
+      have hp := List.find?_some he
+      simp only [Bool.and_eq_true, beq_iff_eq] at hp
+      refine ⟨hi1, hg1, isMask_sar _, fun w hw => ?_⟩
+      obtain ⟨_, _, a3, _, _, _⟩ := hi1.2.2 w hw
+      have he3 := a3 e hmem
+      have hmo : IsMaskV (e.1.eval w) := isMask_eval (hi1.2.1 e hmem).1 w
+      have hmm : IsMaskV (e.2.1.eval w) := isMask_eval (hi1.2.1 e hmem).2 w
+      have hmask : IsMaskV (w e.2.2) := he3 ▸ isMaskV_and hmo hmm
+      simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
+      refine ⟨by simp, fun h => ?_⟩
+      rw [← hok, ← hp.1]
+      rw [he3] at h
+      rcases hmo with h0 | h0
+      · rw [h0, BitVec.zero_and] at h; exact absurd h (by decide)
+      · exact h0
+    · obtain ⟨h1, h2, h3⟩ := hi1
+      have hrow : ∀ w, RowsSat (⟨s1.ok, m, WordLin.word s1.next⟩ :: s1.rows) w →
+          w s1.next = s1.ok.eval w &&& m.eval w := by
+        intro w hw
+        have := (WordAndRow.sat_iff _ w).mp (hw _ List.mem_cons_self)
+        simpa using this.symm
+      refine ⟨⟨h1, ?_, fun w hw => ?_⟩, ?_, isMask_sar _, fun w hw => ?_⟩
+      · intro e he
+        rcases List.mem_cons.mp he with rfl | he'
+        · exact ⟨h1, hm1⟩
+        · exact h2 e he'
+      · obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun r hr => hw r (List.mem_cons_of_mem _ hr))
+        refine ⟨a1, a2, ?_, a4, a5, a6⟩
+        intro e he
+        rcases List.mem_cons.mp he with rfl | he'
+        · exact hrow w hw
+        · exact a3 e he'
+      · exact hg1.trans ⟨fun _ h => List.mem_cons_of_mem _ h, fun _ h => h, fun _ h => List.mem_cons_of_mem _ h,
+          rfl, rfl, rfl, rfl⟩
+      · have he3 := hrow w hw
+        have hmo : IsMaskV (s1.ok.eval w) := isMask_eval h1 w
+        have hmask : IsMaskV (w s1.next) := he3 ▸ isMaskV_and hmo (isMask_eval hm1 w)
+        simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
+        refine ⟨by simp, fun h => ?_⟩
+        rw [← hok]
+        rw [he3] at h
+        rcases hmo with h0 | h0
+        · rw [h0, BitVec.zero_and] at h; exact absurd h (by decide)
+        · exact h0
 
-/-- Exact 64×64→128 unsigned integer multiplication emitted as a canonical `IntMul64Row`. -/
-def mul64 (a b : Nat) : SemRegM (Nat × Nat) := do
-  let lo ← allocOracle
-  let hi ← allocOracle
-  pushMul ⟨WordLin.word a, WordLin.word b, WordLin.word lo, WordLin.word hi⟩
-  pushBody (.mul64 lo hi a b)
-  return (lo, hi)
+/-- An enable is a mask word set only in an enabled lane. -/
+theorem enOk_of {st s' : RSt} {en : Nat} {enL : WordLin} (hinv : Inv cost st) (hf : EnFact st en enL s')
+    (hg : Grow st s') {w : Nat → BitVec 64} (hw : RowsSat s'.rows w) : EnOk w en := by
+  obtain ⟨hm, hfw⟩ := hf
+  obtain ⟨hen, hsub⟩ := hfw w hw
+  refine ⟨hen ▸ isMask_eval hm w, fun h => ?_⟩
+  rw [hen] at h
+  exact ((hinv.2.2 w (RowsSat.mono hg hw)).2.2.2.1.mp (hsub h)).1
 
-def trapIf (condBit : Nat) : SemRegM Unit := do
-  let st ← get
-  let prevOkBit := st.curOkBit
-  let prevStatus := st.curStatus
-  let trapEn ← allocWord
-  pushRow ⟨WordLin.word prevOkBit, WordLin.word condBit, WordLin.word trapEn⟩
-  let trapMask ← allocWord
-  pushRow (add64Row WordLin.zero (WordLin.word trapEn).notC trapMask true)
-  let nextStatus ← allocWord
-  pushRow (muxRow (WordLin.word trapMask) (WordLin.const 2#64) (WordLin.word prevStatus) nextStatus)
-  let nextOkBit ← allocWord
-  pushRow ⟨WordLin.word prevOkBit, (WordLin.word trapEn).xorC (WordLin.const 1#64), WordLin.word nextOkBit⟩
-  let nextOkMask ← allocWord
-  pushRow (add64Row WordLin.zero (WordLin.word nextOkBit).notC nextOkMask true)
-  pushBody (.trapIf condBit prevOkBit prevStatus trapEn trapMask nextStatus nextOkBit nextOkMask)
-  modify fun s => { s with curStatus := nextStatus, curOkBit := nextOkBit, curOkMask := nextOkMask }
+theorem en_zero {st s' s'' : RSt} {en : Nat} {enL : WordLin} (hf : EnFact st en enL s') (hg : Grow s' s'')
+    {w : Nat → BitVec 64} (hw : RowsSat s''.rows w) (h0 : w en = 0#64) : enL.eval w = 0#64 := by
+  rw [← (hf.2 w (RowsSat.mono hg hw)).1]; exact h0
 
-def emitOpEnable (condBit : Nat) : SemRegM (Nat × Nat) := do
-  let st ← get
-  let opEn ← allocWord
-  pushRow ⟨WordLin.word st.curOkBit, WordLin.word condBit, WordLin.word opEn⟩
-  let opEnMask ← allocWord
-  pushRow (add64Row WordLin.zero (WordLin.word opEn).notC opEnMask true)
-  return (opEn, opEnMask)
+theorem inv_pushVal {s : RSt} (l : WordLin) (h : Inv cost s) : Inv cost (pushVal l s) :=
+  inv_of_rows h (fun _ h => h) rfl rfl rfl rfl rfl rfl
 
-def consAlloc (condBit fst snd : Nat) : SemRegM Nat := do
-  let okBit := (← get).curOkBit
-  let (opEn, opEnMask) ← emitOpEnable condBit
-  let ptr ← allocOracle
-  pushRow ⟨WordLin.shift ptr (.srl 31), WordLin.word opEnMask, WordLin.zero⟩
-  let addrFst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word addrFst) (WordLin.shift ptr (.sll 1)))
-  let addrSnd ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word addrSnd) ((WordLin.word addrFst).xorC (WordLin.const 1#64)))
-  modify fun s =>
-    { s with revArenaReads :=
-        ⟨opEn, addrSnd, snd⟩ :: ⟨opEn, addrFst, fst⟩ :: s.revArenaReads }
-  pushBody (.consAlloc condBit okBit opEn opEnMask fst snd ptr addrFst addrSnd)
-  return ptr
+theorem inv_plain {s : RSt} (h : Inv cost s) (rs : List WordAndRow) (n : Nat) (muls : List IntMul64Row) :
+    Inv cost { s with next := n, rows := rs ++ s.rows, muls := muls } :=
+  inv_of_rows h (fun _ h => List.mem_append_right _ h) rfl rfl rfl rfl rfl rfl
 
-def consRead (condBit ptr : Nat) : SemRegM (Nat × Nat) := do
-  let okBit := (← get).curOkBit
-  let (opEn, opEnMask) ← emitOpEnable condBit
-  pushRow ⟨WordLin.shift ptr (.srl 31), WordLin.word opEnMask, WordLin.zero⟩
-  let addrFst ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word addrFst) (WordLin.shift ptr (.sll 1)))
-  let addrSnd ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word addrSnd) ((WordLin.word addrFst).xorC (WordLin.const 1#64)))
-  let fst ← allocOracle
-  let snd ← allocOracle
-  modify fun s =>
-    { s with revArenaReads :=
-        ⟨opEn, addrSnd, snd⟩ :: ⟨opEn, addrFst, fst⟩ :: s.revArenaReads }
-  pushBody (.consRead condBit okBit opEn opEnMask ptr addrFst addrSnd fst snd)
-  return (fst, snd)
+theorem inv_effect {s : RSt} (hinv : Inv cost s) (rs : List WordAndRow) (es : List Effect) (n : Nat)
+    (muls : List IntMul64Row) (hok : ∀ w, RowsSat (rs ++ s.rows) w → ∀ e ∈ es, EffOk w e) :
+    Inv cost { s with next := n, rows := rs ++ s.rows, muls := muls, effects := es ++ s.effects } := by
+  obtain ⟨h1, h2, h3⟩ := hinv
+  refine ⟨h1, h2, fun w hw => ?_⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun r hr => hw r (List.mem_append_right _ hr))
+  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  rcases List.mem_append.mp he with he | he
+  · exact hok w hw e he
+  · exact a6 e he
 
-def hashAlloc (condBit v0 v1 v2 v3 : Nat) : SemRegM Nat := do
-  let okBit := (← get).curOkBit
-  let (opEn, opEnMask) ← emitOpEnable condBit
-  let ptr ← allocOracle
-  pushRow ⟨WordLin.shift ptr (.srl 30), WordLin.word opEnMask, WordLin.zero⟩
-  let a0 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a0) (WordLin.shift ptr (.sll 1)))
-  let a1 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a1) ((WordLin.word a0).xorC (WordLin.const 1#64)))
-  let a2 ← allocWord
-  pushRow (add64Row (WordLin.word a0) (WordLin.const 2#64) a2 false)
-  let a3 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a3) ((WordLin.word a2).xorC (WordLin.const 1#64)))
-  modify fun s =>
-    { s with revArenaReads :=
-        ⟨opEn, a3, v3⟩ :: ⟨opEn, a2, v2⟩ :: ⟨opEn, a1, v1⟩ :: ⟨opEn, a0, v0⟩ :: s.revArenaReads }
-  pushBody (.hashAlloc condBit okBit opEn opEnMask v0 v1 v2 v3 ptr a0 a1 a2 a3)
-  return ptr
+def opAnd (a b : WordLin) (st : RSt) : RSt :=
+  let d := st.next
+  pushVal (WordLin.word d) { st with next := d + 1, rows := [⟨a, b, WordLin.word d⟩] ++ st.rows }
 
-def hashRead (condBit ptr : Nat) : SemRegM (Nat × Nat × Nat × Nat) := do
-  let okBit := (← get).curOkBit
-  let (opEn, opEnMask) ← emitOpEnable condBit
-  pushRow ⟨WordLin.shift ptr (.srl 30), WordLin.word opEnMask, WordLin.zero⟩
-  let a0 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a0) (WordLin.shift ptr (.sll 1)))
-  let a1 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a1) ((WordLin.word a0).xorC (WordLin.const 1#64)))
-  let a2 ← allocWord
-  pushRow (add64Row (WordLin.word a0) (WordLin.const 2#64) a2 false)
-  let a3 ← allocWord
-  pushRow (WordAndRow.eqLin (WordLin.word a3) ((WordLin.word a2).xorC (WordLin.const 1#64)))
-  let v0 ← allocOracle
-  let v1 ← allocOracle
-  let v2 ← allocOracle
-  let v3 ← allocOracle
-  modify fun s =>
-    { s with revArenaReads :=
-        ⟨opEn, a3, v3⟩ :: ⟨opEn, a2, v2⟩ :: ⟨opEn, a1, v1⟩ :: ⟨opEn, a0, v0⟩ :: s.revArenaReads }
-  pushBody (.hashRead condBit okBit opEn opEnMask ptr a0 a1 a2 a3 v0 v1 v2 v3)
-  return (v0, v1, v2, v3)
+def opOr (a b : WordLin) (st : RSt) : RSt :=
+  let d := st.next
+  pushVal (WordLin.word d)
+    { st with next := d + 1, rows := [⟨a.notC, b.notC, (WordLin.word d).notC⟩] ++ st.rows }
 
-def arenaReadWord (condBit addr : Nat) : SemRegM Nat := do
-  let okBit := (← get).curOkBit
-  let opEn ← allocWord
-  pushRow ⟨WordLin.word okBit, WordLin.word condBit, WordLin.word opEn⟩
-  let val ← allocOracle
-  modify fun s => { s with revArenaReads := ⟨opEn, addr, val⟩ :: s.revArenaReads }
-  pushBody (.arenaReadWord condBit okBit opEn addr val)
-  return val
+def opShift (a : WordLin) (op : ShiftOp) (st : RSt) : RSt :=
+  match bareWord? a with
+  | some i => pushVal (WordLin.shift i op) st
+  | none =>
+    let r := materialize a st
+    pushVal (WordLin.shift r.1 op) r.2
 
-def hash64 (condBit : Nat) (inputs : List Nat) : SemRegM (Nat × Nat × Nat × Nat) := do
-  let okBit := (← get).curOkBit
-  let opEn ← allocWord
-  pushRow ⟨WordLin.word okBit, WordLin.word condBit, WordLin.word opEn⟩
-  let o0 ← allocOracle
-  let o1 ← allocOracle
-  let o2 ← allocOracle
-  let o3 ← allocOracle
-  let outs := [o0, o1, o2, o3]
-  modify fun s => { s with revHashOps := ⟨opEn, inputs, outs⟩ :: s.revHashOps }
-  pushBody (.hash64 condBit okBit opEn inputs outs)
-  return (o0, o1, o2, o3)
+/-- `a + b` (`sub = false`) or `a - b` (`sub = true`): one word. -/
+def opAdd (sub : Bool) (a b : WordLin) (st : RSt) : RSt :=
+  let r1 := asId a st
+  let r2 := asId b r1.2
+  let s := r2.2
+  let d := s.next
+  pushVal (WordLin.word d)
+    { s with next := d + 1,
+             rows := [if sub then add64Row r1.1 r2.1.notC d true else add64Row r1.1 r2.1 d false] ++ s.rows }
 
-def call (condBit calleeId a0 a1 : Nat) : SemRegM (Nat × Nat) := do
-  let st ← get
-  let prevOkBit := st.curOkBit
-  let prevFuel := st.curFuel
-  let prevStatus := st.curStatus
-  let (callEn, callEnMask) ← emitOpEnable condBit
-  let childCallId ← allocOracle
-  let ret0 ← allocOracle
-  let fuelOut ← allocOracle
-  let status ← allocOracle
-  -- Strict well-founded fuel descent: `fuelOut ≤ prevFuel` whenever `callEn == 1`.
-  let fDiff ← allocWord
-  pushRow (add64Row (WordLin.word prevFuel) (WordLin.word fuelOut).notC fDiff true)
-  let fBorrow ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word prevFuel) (WordLin.word fuelOut) fDiff fBorrow false)
-  pushRow ⟨WordLin.word fBorrow, WordLin.word callEn, WordLin.zero⟩
-  let nextFuel ← allocWord
-  pushRow (muxRow (WordLin.word callEnMask) (WordLin.word fuelOut) (WordLin.word prevFuel) nextFuel)
-  let stM1 ← allocWord
-  pushRow (add64Row (WordLin.word status) (WordLin.const 1#64).notC stM1 true)
-  let childOkMask ← allocWord
-  pushRow (sub64BorrowRow (WordLin.word status) (WordLin.const 1#64) stM1 childOkMask true)
-  let childFailMask ← allocWord
-  pushRow ⟨WordLin.word callEnMask, (WordLin.word childOkMask).notC, WordLin.word childFailMask⟩
-  let nextStatus ← allocWord
-  pushRow (muxRow (WordLin.word childFailMask) (WordLin.word status) (WordLin.word prevStatus) nextStatus)
-  let nextOkMask ← allocWord
-  let curOkMask := (← get).curOkMask
-  pushRow ⟨WordLin.word curOkMask, (WordLin.word childFailMask).notC, WordLin.word nextOkMask⟩
-  let nextOkBit ← allocWord
-  pushRow ⟨WordLin.word nextOkMask, WordLin.const 1#64, WordLin.word nextOkBit⟩
-  modify fun s =>
-    { s with
-      revSubcalls := ⟨callEn, calleeId, childCallId, a0, a1, prevFuel, ret0, fuelOut, status⟩ :: s.revSubcalls
-      curFuel := nextFuel
-      curStatus := nextStatus
-      curOkBit := nextOkBit
-      curOkMask := nextOkMask }
-  pushBody (.subcall condBit prevOkBit prevFuel prevStatus callEn callEnMask calleeId childCallId
-    a0 a1 ret0 fuelOut status nextFuel nextStatus nextOkBit nextOkMask)
-  return (ret0, status)
+/-- `a < b` (unsigned) as a mask: the borrow scan of `a - b`. -/
+def opLtu (a b : WordLin) (st : RSt) : RSt :=
+  let c := st.next
+  pushVal (WordLin.shift c (.sar 63)) { st with next := c + 1, rows := [borrowRow a b c] ++ st.rows }
 
-/-- Finalize a `SemRegM` program returning `rawRet0` into a canonical `CompiledSemRegion`. -/
-def compile (regionId : Nat) (name : String) (cost : Nat) (prog : SemRegM Nat) : CompiledSemRegion :=
-  let (rawRet0, st1) := prog.run (initState regionId name cost)
-  let epCurFuel := st1.curFuel
-  let epCurStatus := st1.curStatus
-  let epOofMask := st1.wOofSelfMask
-  let statusWord := st1.curStatus
-  let fuelOutWord := st1.nextWord
-  let stM1 := st1.nextWord + 1
-  let finalOkMask := st1.nextWord + 2
-  let ret0Word := st1.nextWord + 3
-  let epRows : List WordAndRow :=
-    [ muxRow (WordLin.word epOofMask) (WordLin.word st1.wFuelIn) (WordLin.word epCurFuel) fuelOutWord,
-      add64Row (WordLin.word statusWord) (WordLin.const 1#64).notC stM1 true,
-      sub64BorrowRow (WordLin.word statusWord) (WordLin.const 1#64) stM1 finalOkMask true,
-      ⟨WordLin.word rawRet0, WordLin.word finalOkMask, WordLin.word ret0Word⟩ ]
-  let circuit : WordCircuit :=
-    { numWords := st1.nextWord + 4
-      inputWords := 5
-      outputOffset := ret0Word
-      outputWords := 1
-      andRows := st1.revAndRows.reverse ++ epRows
-      mulRows := st1.revMulRows.reverse }
-  { regionId, name, cost, circuit
-    enWord := st1.wEn
-    regionIdWord := st1.wRegionId
-    callIdWord := st1.wCallId
-    arg0Word := st1.wArg0
-    arg1Word := st1.wArg1
-    fuelInWord := st1.wFuelIn
-    ret0Word, fuelOutWord, statusWord
-    epilogueRawRet0 := rawRet0
-    epilogueCurFuel := epCurFuel
-    epilogueCurStatus := epCurStatus
-    epilogueOofMask := epOofMask
-    oracleWords := st1.revOracles.reverse
-    subcalls := st1.revSubcalls.reverse
-    arenaReads := st1.revArenaReads.reverse
-    hashOps := st1.revHashOps.reverse
-    body := st1.revBody.reverse }
+/-- `a ≠ 0` (`neg = false`) or `a = 0` (`neg = true`) as a mask: the OR-scan of `a`. -/
+def opZero (neg : Bool) (a : WordLin) (st : RSt) : RSt :=
+  let c := st.next
+  let m := WordLin.shift c (.sar 63)
+  pushVal (if neg then m.notC else m) { st with next := c + 1, rows := [borrowRow WordLin.zero a c] ++ st.rows }
 
-/-- **Preamble & Epilogue Soundness of `SemReg.compile` (`compile_epilogue_sound`).**
-For ANY region compiled by `SemReg.compile` and ANY satisfying trace `w`:
-1. `fuel_out = if oof_mask = !0 then fuel_in else cur_fuel` (when `oof_mask ∈ {0, !0}`);
-2. `ret0 = if status = 0 then raw_ret0 else 0` (atomic return zeroing on `OutOfFuel` / `Trap`). -/
-theorem compile_epilogue_sound (regionId : Nat) (name : String) (cost : Nat)
-    (prog : SemRegM Nat) (w : Nat → BitVec 64)
-    (hsat : (compile regionId name cost prog).circuit.Sat w) :
-    let r := compile regionId name cost prog
-    w r.fuelOutWord =
-      ((w r.epilogueOofMask &&& (w r.fuelInWord ^^^ w r.epilogueCurFuel)) ^^^ w r.epilogueCurFuel) ∧
-    w r.ret0Word = (if w r.statusWord = 0#64 then w r.epilogueRawRet0 else 0#64) := by
-  dsimp only
-  let st1 := (prog.run (initState regionId name cost)).2
-  let rawRet0 := (prog.run (initState regionId name cost)).1
-  have hEp : ∀ row ∈ [
-      muxRow (WordLin.word st1.wOofSelfMask) (WordLin.word st1.wFuelIn) (WordLin.word st1.curFuel) st1.nextWord,
-      add64Row (WordLin.word st1.curStatus) (WordLin.const 1#64).notC (st1.nextWord + 1) true,
-      sub64BorrowRow (WordLin.word st1.curStatus) (WordLin.const 1#64) (st1.nextWord + 1) (st1.nextWord + 2) true,
-      ⟨WordLin.word rawRet0, WordLin.word (st1.nextWord + 2), WordLin.word (st1.nextWord + 3)⟩ ], row.Sat w := by
-    intro row hr
-    exact hsat.1 row (List.mem_append_right _ hr)
-  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hEp
-  obtain ⟨he0, he1, he2, he3⟩ := hEp
-  have hFuel := (muxRow_sat_iff _ _ _ _ w).mp he0
-  simp only [WordLin.eval_word] at hFuel
-  have hOkMask := sub64BorrowRow_sound (WordLin.allId_word st1.curStatus) (WordLin.allId_const 1#64)
-    (st1.nextWord + 1) (st1.nextWord + 2) true w he1 he2
-  simp only [WordLin.eval_word, WordLin.eval_const, ↓reduceIte] at hOkMask
-  have hRet := (WordAndRow.sat_iff _ w).mp he3
-  simp only [WordLin.eval_word] at hRet
-  refine ⟨hFuel, ?_⟩
-  rw [show (compile regionId name cost prog).ret0Word = st1.nextWord + 3 from rfl,
-    show (compile regionId name cost prog).statusWord = st1.curStatus from rfl,
-    show (compile regionId name cost prog).epilogueRawRet0 = rawRet0 from rfl,
-    ← hRet, hOkMask]
-  have h1 : (1#64 : BitVec 64).toNat = 1 := rfl
-  rw [h1]
-  by_cases hz : w st1.curStatus = 0#64
-  · rw [hz]
-    simp only [BitVec.toNat_zero, show (0 : Nat) < 1 by decide, ↓reduceIte, BitVec.and_allOnes]
-  · have hne : (w st1.curStatus).toNat ≠ 0 := fun h0 => hz (BitVec.eq_of_toNat_eq h0)
-    have hnot : ¬ ((w st1.curStatus).toNat < 1) := by omega
-    simp [hz, hnot]
+/-- The mask of bit 0 of `a`. -/
+def opBit0 (a : WordLin) (st : RSt) : RSt :=
+  let r := asMask a st
+  pushVal r.1 r.2
 
-/-- **Preamble Soundness (`preamble_rows_sound`).**
-The 8 preamble rows emitted by `initState` enforce `en ∈ {0, 1}`, pinned `region_id`,
-`oof_self_mask = (fuel_in < cost ? !0 : 0)`, `exec_en = (en == 1 ∧ ¬ (fuel_in < cost) ? 1 : 0)`,
-and `init_status = (fuel_in < cost ? 1 : 0)` (well-founded fuel guard!). -/
+def opMux (m t f : WordLin) (st : RSt) : RSt :=
+  let r := asMask m st
+  let s := r.2
+  let d := s.next
+  pushVal (WordLin.word d) { s with next := d + 1, rows := [muxRow r.1 t f d] ++ s.rows }
+
+def opMul (a b : WordLin) (st : RSt) : RSt :=
+  let r1 := materialize a st
+  let r2 := materialize b r1.2
+  let s := r2.2
+  let lo := s.next
+  pushVal (WordLin.word (lo + 1)) <| pushVal (WordLin.word lo)
+    { s with next := lo + 2, rows := [] ++ s.rows,
+             muls := ⟨WordLin.word r1.1, WordLin.word r2.1, WordLin.word lo, WordLin.word (lo + 1)⟩ :: s.muls,
+             effects := [Effect.mul r1.1 r2.1 lo (lo + 1)] ++ s.effects }
+
+def opRead (c p : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize p r1.2
+  let s := r2.2
+  let n := s.next
+  pushVal (WordLin.word (n + 1)) <| pushVal (WordLin.word n)
+    { s with next := n + 2,
+             rows := [pinRow r1.1.2 n WordLin.zero, pinRow r1.1.2 (n + 1) WordLin.zero] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.read r1.1.1 r2.1 n (n + 1)] ++ s.effects }
+
+def opAlloc (c f g : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize f r1.2
+  let r3 := materialize g r2.2
+  let s := r3.2
+  let p := s.next
+  pushVal (WordLin.word p)
+    { s with next := p + 1, rows := [pinRow r1.1.2 p WordLin.zero] ++ s.rows, muls := s.muls,
+             effects := [Effect.alloc r1.1.1 p [(p, r2.1, r3.1)]] ++ s.effects }
+
+/-- A hash record: cells `p` and `p ^ 1`. -/
+def opHashRead (c p : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize p r1.2
+  let r3 := materialize ((WordLin.word r2.1).xorC (WordLin.const 1#64)) r2.2
+  let s := r3.2
+  let n := s.next
+  let enL := r1.1.2
+  pushVal (WordLin.word (n + 3)) <| pushVal (WordLin.word (n + 2)) <|
+  pushVal (WordLin.word (n + 1)) <| pushVal (WordLin.word n)
+    { s with next := n + 4,
+             rows := [pinRow enL n WordLin.zero, pinRow enL (n + 1) WordLin.zero,
+                      pinRow enL (n + 2) WordLin.zero, pinRow enL (n + 3) WordLin.zero] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.read r1.1.1 r3.1 (n + 2) (n + 3), Effect.read r1.1.1 r2.1 n (n + 1)] ++ s.effects }
+
+def opHashAlloc (c : WordLin) (vs : List WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := matList vs r1.2
+  let s := r2.2
+  let p := s.next
+  let v := fun k => r2.1.getD k 0
+  pushVal (WordLin.word p)
+    { s with next := p + 2,
+             rows := [pinRow r1.1.2 p WordLin.zero,
+                      WordAndRow.eqLin (WordLin.word (p + 1)) ((WordLin.word p).xorC (WordLin.const 1#64))] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.alloc r1.1.1 p [(p, v 0, v 1), (p + 1, v 2, v 3)]] ++ s.effects }
+
+def opHash (c : WordLin) (ins : List WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := matList ins r1.2
+  let s := r2.2
+  let n := s.next
+  let outs := [n, n + 1, n + 2, n + 3]
+  (outs.foldl (fun acc o => pushVal (WordLin.word o) acc) ·)
+    { s with next := n + 4, rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ s.rows,
+             muls := s.muls, effects := [Effect.hash r1.1.1 r2.1 outs] ++ s.effects }
+
+/-- The state after a call's rows (see `opCall`). -/
+def callState (s : RSt) (en kw a0w a1w fw : Nat) (enL : WordLin) : RSt :=
+  { s with next := s.next + 5,
+           rows := [pinRow enL s.next WordLin.zero, pinRow enL (s.next + 1) (WordLin.word fw),
+                    pinRow enL (s.next + 2) WordLin.zero,
+                    borrowRow (WordLin.word fw) (WordLin.word (s.next + 1)) (s.next + 3),
+                    WordAndRow.eqLin (WordLin.shift (s.next + 3) (.srl 63)) WordLin.zero,
+                    borrowRow WordLin.zero (WordLin.word (s.next + 2)) (s.next + 4)] ++ s.rows,
+           effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2⟩] ++ s.effects,
+           ok := s.ok.xorC (WordLin.shift (s.next + 4) (.sar 63)),
+           status := s.status.xorC (WordLin.word (s.next + 2)),
+           fuel := WordLin.word (s.next + 1) }
+
+/-- The state after a trap's row (see `opTrap`). -/
+def trapState (s : RSt) (enL : WordLin) : RSt :=
+  { s with next := s.next + 1, rows := [⟨enL, WordLin.const 2#64, WordLin.word s.next⟩] ++ s.rows,
+           ok := s.ok.xorC enL, status := s.status.xorC (WordLin.word s.next) }
+
+/-- A call: three oracle words (`ret0`, `fuel_out`, `status`) pinned to `(0, fuel, 0)` when the
+port is disabled, one borrow scan for `fuel_out ≤ fuel`, one OR-scan of `status`. The running
+fuel becomes `fuel_out`, the status `status ^ child status`, the ok mask `ok ^ (child status ≠ 0)`. -/
+def opCall (c k a0 a1 : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize k r1.2
+  let r3 := materialize a0 r2.2
+  let r4 := materialize a1 r3.2
+  let r5 := materialize r4.2.fuel r4.2
+  pushVal (WordLin.word r5.2.next) (callState r5.2 r1.1.1 r2.1 r3.1 r4.1 r5.1 r1.1.2)
+
+/-- A trap: status `2` and ok cleared when enabled. -/
+def opTrap (c : WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  trapState r1.2 r1.1.2
+
+theorem good_and (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opAnd a b st) :=
+  inv_pushVal _ (inv_plain h _ _ _)
+
+theorem good_or (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opOr a b st) :=
+  inv_pushVal _ (inv_plain h _ _ _)
+
+theorem good_shift (a : WordLin) (op : ShiftOp) (st : RSt) (h : Inv cost st) : Inv cost (opShift a op st) := by
+  unfold opShift
+  split
+  · exact inv_pushVal _ h
+  · exact inv_pushVal _ (materialize_spec a st h).1
+
+theorem good_add (sub : Bool) (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opAdd sub a b st) := by
+  have h1 := (asId_spec a st h).1
+  exact inv_pushVal _ (inv_plain (asId_spec b _ h1).1 _ _ _)
+
+theorem good_ltu (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opLtu a b st) :=
+  inv_pushVal _ (inv_plain h _ _ _)
+
+theorem good_zero (neg : Bool) (a : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opZero neg a st) :=
+  inv_pushVal _ (inv_plain h _ _ _)
+
+theorem good_bit0 (a : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opBit0 a st) :=
+  inv_pushVal _ (asMask_spec a st h).1
+
+theorem good_mux (m t f : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opMux m t f st) :=
+  inv_pushVal _ (inv_plain (asMask_spec m st h).1 _ _ _)
+
+theorem good_mul (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opMul a b st) := by
+  have h1 := (materialize_spec a st h).1
+  have h2 := (materialize_spec b _ h1).1
+  refine inv_pushVal _ (inv_pushVal _ (inv_effect h2 _ _ _ _ ?_))
+  intro w _ e he
+  simp only [List.mem_singleton] at he
+  subst he
+  trivial
+
+theorem good_read (c p : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opRead c p st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec p _ hi1
+  refine inv_pushVal _ (inv_pushVal _ (inv_effect hi2 _ _ _ _ ?_))
+  intro w hw e he
+  have hs : RowsSat (materialize p (enable c st).2).2.rows w := fun r hr => hw r (List.mem_append_right _ hr)
+  simp only [List.mem_singleton] at he
+  subst he
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 => ?_⟩
+  have hE := en_zero hf1 hg2 hs h0
+  refine ⟨?_, ?_⟩ <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
+
+theorem good_alloc (c f g : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opAlloc c f g st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec f _ hi1
+  obtain ⟨hi3, hg3, _⟩ := materialize_spec g _ hi2
+  refine inv_pushVal _ (inv_effect hi3 _ _ _ _ ?_)
+  intro w hw e he
+  have hs : RowsSat (materialize g (materialize f (enable c st).2).2).2.rows w :=
+    fun r hr => hw r (List.mem_append_right _ hr)
+  simp only [List.mem_singleton] at he
+  subst he
+  have hg := hg2.trans hg3
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg hs), fun h0 => ?_⟩
+  have hE := en_zero hf1 hg hs h0
+  apply pinRow_sat0 ?_ hE; exact hw _ (by simp)
+
+theorem good_hashRead (c p : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opHashRead c p st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec p _ hi1
+  obtain ⟨hi3, hg3, _⟩ := materialize_spec ((WordLin.word (materialize p (enable c st).2).1).xorC
+    (WordLin.const 1#64)) _ hi2
+  refine inv_pushVal _ (inv_pushVal _ (inv_pushVal _ (inv_pushVal _ (inv_effect hi3 _ _ _ _ ?_))))
+  intro w hw e he
+  have hs : RowsSat (materialize ((WordLin.word (materialize p (enable c st).2).1).xorC
+      (WordLin.const 1#64)) (materialize p (enable c st).2).2).2.rows w :=
+    fun r hr => hw r (List.mem_append_right _ hr)
+  have hg := hg2.trans hg3
+  have hen := enOk_of hinv hf1 hg1 (RowsSat.mono hg hs)
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl
+  · refine ⟨hen, fun h0 => ?_⟩
+    have hE := en_zero hf1 hg hs h0
+    refine ⟨?_, ?_⟩ <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
+  · refine ⟨hen, fun h0 => ?_⟩
+    have hE := en_zero hf1 hg hs h0
+    refine ⟨?_, ?_⟩ <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
+
+theorem good_hashAlloc (c : WordLin) (vs : List WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opHashAlloc c vs st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2⟩ := matList_spec vs _ hi1
+  refine inv_pushVal _ (inv_effect hi2 _ _ _ _ ?_)
+  intro w hw e he
+  have hs : RowsSat (matList vs (enable c st).2).2.rows w := fun r hr => hw r (List.mem_append_right _ hr)
+  simp only [List.mem_singleton] at he
+  subst he
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 => ?_⟩
+  apply pinRow_sat0 ?_ (en_zero hf1 hg2 hs h0); exact hw _ (by simp)
+
+theorem good_hash (c : WordLin) (ins : List WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opHash c ins st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2⟩ := matList_spec ins _ hi1
+  have hfold : ∀ (os : List Nat) (s : RSt), Inv cost s → Inv cost (os.foldl (fun acc o => pushVal (WordLin.word o) acc) s) := by
+    intro os
+    induction os with
+    | nil => intro s h; exact h
+    | cons o os ih => intro s h; exact ih _ (inv_pushVal _ h)
+  apply hfold
+  apply inv_effect hi2
+  intro w hw e he
+  have hs := fun r hr => hw r (List.mem_append_right _ hr)
+  simp only [List.mem_singleton] at he
+  subst he
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 o ho => ?_⟩
+  have hE := en_zero hf1 hg2 hs h0
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
+  rcases ho with rfl | rfl | rfl | rfl <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
+
+theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (enL : WordLin)
+    (hinv : Inv cost st) (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) (hg2 : Grow s1 s2) (hg3 : Grow s2 s3)
+    (hg4 : Grow s3 s4) (hi5 : Inv cost s5) (hg5 : Grow s4 s5)
+    (hf5 : ∀ w, RowsSat s5.rows w → w fw = s4.fuel.eval w) :
+    Inv cost (callState s5 en kw a0w a1w fw enL) := by
+  have g : Grow s1 s5 := hg2.trans (hg3.trans (hg4.trans hg5))
+  have g0 : Grow st s5 := hg1.trans g
+  have hfu4 : s4.fuel = st.fuel := (hg1.trans (hg2.trans (hg3.trans hg4))).fuel
+  refine ⟨isMask_xorC hi5.1 (isMask_sar _), hi5.2.1, fun w hw => ?_⟩
+  have hs : RowsSat s5.rows w := fun r hr => hw r (List.mem_append_right _ hr)
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi5.2.2 w hs
+  obtain ⟨hen, hsub⟩ := hf1.2 w (RowsSat.mono g hs)
+  have hEm : IsMaskV (enL.eval w) := isMask_eval hf1.1 w
+  have hfw : w fw = st.fuel.eval w := by rw [hf5 w hs, hfu4]
+  have r_ret : (pinRow enL s5.next WordLin.zero).Sat w := hw _ (by simp [callState])
+  have r_fo : (pinRow enL (s5.next + 1) (WordLin.word fw)).Sat w := hw _ (by simp [callState])
+  have r_st : (pinRow enL (s5.next + 2) WordLin.zero).Sat w := hw _ (by simp [callState])
+  have r_b : (borrowRow (WordLin.word fw) (WordLin.word (s5.next + 1)) (s5.next + 3)).Sat w := hw _ (by simp [callState])
+  have r_b0 : (WordAndRow.eqLin (WordLin.shift (s5.next + 3) (.srl 63)) WordLin.zero).Sat w := hw _ (by simp [callState])
+  have r_s : (borrowRow WordLin.zero (WordLin.word (s5.next + 2)) (s5.next + 4)).Sat w := hw _ (by simp [callState])
+  have hB := borrowRow_sat r_b
+  simp only [WordLin.eval_word] at hB
+  have hB0 : w (s5.next + 3) >>> 63 = 0#64 := by
+    have := (WordAndRow.sat_eqLin_iff _ _ w).mp r_b0
+    simpa [eval_srl63] using this
+  have hle := borrow_ge hB hB0
+  have hS := borrowRow_sat r_s
+  simp only [WordLin.eval_word, WordLin.eval_zero] at hS
+  have hnz := nz_mask hS
+  have hstz : w (s5.next + 2) ≠ 0#64 → enL.eval w = BitVec.allOnes 64 := by
+    intro h
+    rcases hEm with h0 | h0
+    · exact absurd (pinRow_sat0 r_st h0) h
+    · exact h0
+  have hok : s5.ok = st.ok := g0.ok
+  have hfu : s5.fuel = st.fuel := g0.fuel
+  refine ⟨a1, a2, a3, ?_, ?_, ?_⟩
+  · simp only [callState, WordLin.eval_xorC, WordLin.eval_shift, eval_sar63, WordLin.eval_word]
+    by_cases hz : w (s5.next + 2) = 0#64
+    · rw [hnz, ite_eq_left hz, hz, BitVec.xor_zero, BitVec.xor_zero]; exact a4
+    · have hO : s5.ok.eval w = BitVec.allOnes 64 := by rw [hok]; exact hsub (hstz hz)
+      obtain ⟨_, hS0⟩ := a4.mp hO
+      rw [hnz, ite_eq_right hz, hO, hS0, BitVec.zero_xor]
+      constructor
+      · intro h; exact absurd h (by decide)
+      · intro h; exact absurd h.2 hz
+  · simp only [callState, WordLin.eval_xorC, WordLin.eval_shift, eval_sar63, WordLin.eval_word]
+    intro h
+    by_cases hz : w (s5.next + 2) = 0#64
+    · rw [hnz, ite_eq_left hz, BitVec.xor_zero] at h
+      have := a5 h
+      rw [hfu, ← hfw] at this
+      omega
+    · have hO : s5.ok.eval w = BitVec.allOnes 64 := by rw [hok]; exact hsub (hstz hz)
+      rw [hnz, ite_eq_right hz, hO] at h
+      exact absurd h (by decide)
+  · intro e he
+    rcases List.mem_append.mp he with he | he
+    · simp only [List.mem_singleton] at he
+      subst he
+      refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hs), fun h0 => ?_, fun h1 => ?_⟩
+      · have hE : enL.eval w = 0#64 := by rw [← hen]; exact h0
+        have hfo := pinRow_sat r_fo hE
+        simp only [WordLin.eval_word] at hfo
+        exact ⟨pinRow_sat0 r_ret hE, hfo, pinRow_sat0 r_st hE⟩
+      · have hO : st.ok.eval w = BitVec.allOnes 64 := hsub (by rw [← hen]; exact h1)
+        have := a5 (by rw [hok]; exact hO)
+        rw [hfu] at this
+        show (w fw).toNat < (w wFuelIn).toNat
+        rw [hfw]; exact this
+    · exact a6 e he
+
+theorem good_call (c k a0 a1 : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opCall c k a0 a1 st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec k _ hi1
+  obtain ⟨hi3, hg3, _⟩ := materialize_spec a0 _ hi2
+  obtain ⟨hi4, hg4, _⟩ := materialize_spec a1 _ hi3
+  obtain ⟨hi5, hg5, hf5⟩ := materialize_spec _ _ hi4
+  exact inv_pushVal _ (good_call_core st _ _ _ _ _ _ _ _ _ _ _ hinv hg1 hf1 hg2 hg3 hg4 hi5 hg5 hf5)
+
+theorem good_trap_core (st s1 : RSt) (en : Nat) (enL : WordLin) (hi1 : Inv cost s1)
+    (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) :
+    Inv cost (trapState s1 enL) := by
+  refine ⟨isMask_xorC hi1.1 hf1.1, hi1.2.1, fun w hw => ?_⟩
+  have hs : RowsSat s1.rows w := fun r hr => hw r (List.mem_append_right _ hr)
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi1.2.2 w hs
+  obtain ⟨_, hsub⟩ := hf1.2 w hs
+  have hEm := isMask_eval hf1.1 w
+  have rt : (⟨enL, WordLin.const 2#64, WordLin.word s1.next⟩ : WordAndRow).Sat w := hw _ (by simp [trapState])
+  have ht : w s1.next = enL.eval w &&& 2#64 := by
+    have := (WordAndRow.sat_iff _ w).mp rt
+    simpa using this.symm
+  simp only [trapState, WordLin.eval_xorC, WordLin.eval_word]
+  rcases hEm with h0 | h1
+  · refine ⟨a1, a2, a3, ?_, ?_, a6⟩
+    · rw [ht, h0, BitVec.zero_and, BitVec.xor_zero, BitVec.xor_zero]; exact a4
+    · rw [h0, BitVec.xor_zero]; exact a5
+  · have hO : s1.ok.eval w = BitVec.allOnes 64 := by rw [hg1.ok]; exact hsub h1
+    obtain ⟨_, hS⟩ := a4.mp hO
+    refine ⟨a1, a2, a3, ?_, ?_, a6⟩
+    · rw [ht, h1, hO, hS]
+      constructor
+      · intro h; exact absurd h (by decide)
+      · intro h; exact absurd h.2 (by decide)
+    · rw [h1, hO]; intro h; exact absurd h (by decide)
+
+theorem good_trap (c : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opTrap c st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  exact good_trap_core st _ _ _ hi1 hg1 hf1
+
+def stepOp (st : RSt) : SOp → RSt
+  | .const c => pushVal (WordLin.const c) st
+  | .xor a b => pushVal ((val st a).xorC (val st b)) st
+  | .not a => pushVal (val st a).notC st
+  | .and a b => opAnd (val st a) (val st b) st
+  | .or a b => opOr (val st a) (val st b) st
+  | .shift a op => opShift (val st a) op st
+  | .add a b => opAdd false (val st a) (val st b) st
+  | .sub a b => opAdd true (val st a) (val st b) st
+  | .mul a b => opMul (val st a) (val st b) st
+  | .ltu a b => opLtu (val st a) (val st b) st
+  | .isZero a => opZero true (val st a) st
+  | .neZero a => opZero false (val st a) st
+  | .bit0 a => opBit0 (val st a) st
+  | .mux m t f => opMux (val st m) (val st t) (val st f) st
+  | .trap c => opTrap (val st c) st
+  | .consRead c p => opRead (val st c) (val st p) st
+  | .consAlloc c f g => opAlloc (val st c) (val st f) (val st g) st
+  | .hashRead c p => opHashRead (val st c) (val st p) st
+  | .hashAlloc c vs => opHashAlloc (val st c) (vs.map (val st)) st
+  | .hash c ins => opHash (val st c) (ins.map (val st)) st
+  | .call c k a0 a1 => opCall (val st c) (val st k) (val st a0) (val st a1) st
+
+theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st op) := by
+  cases op with
+  | const c => exact inv_pushVal _ h
+  | xor a b => exact inv_pushVal _ h
+  | not a => exact inv_pushVal _ h
+  | and a b => exact good_and _ _ _ h
+  | or a b => exact good_or _ _ _ h
+  | shift a op => exact good_shift _ _ _ h
+  | add a b => exact good_add _ _ _ _ h
+  | sub a b => exact good_add _ _ _ _ h
+  | mul a b => exact good_mul _ _ _ h
+  | ltu a b => exact good_ltu _ _ _ h
+  | isZero a => exact good_zero _ _ _ h
+  | neZero a => exact good_zero _ _ _ h
+  | bit0 a => exact good_bit0 _ _ h
+  | mux m t f => exact good_mux _ _ _ _ h
+  | trap c => exact good_trap _ _ h
+  | consRead c p => exact good_read _ _ _ h
+  | consAlloc c f g => exact good_alloc _ _ _ _ h
+  | hashRead c p => exact good_hashRead _ _ _ h
+  | hashAlloc c vs => exact good_hashAlloc _ _ _ h
+  | hash c ins => exact good_hash _ _ _ h
+  | call c k a0 a1 => exact good_call _ _ _ _ _ h
+
+/-- The preamble: `en` a mask, the region id, the borrow scan of `fuel_in - cost` (its `sar 63`
+is the out-of-fuel mask, its `srl 63` the initial status, and `fuel_in ^ cost ^ (scan << 1)` the
+fuel after the region's own cost), and `ok0 = en & ~oof`. -/
+def preambleRows (regionId cost : Nat) : List WordAndRow :=
+  [ ⟨WordLin.shift wEn (.sar 63), (WordLin.shift wFuelScan (.sar 63)).notC, WordLin.word wOk0⟩,
+    borrowRow (WordLin.word wFuelIn) (WordLin.const (BitVec.ofNat 64 cost)) wFuelScan,
+    WordAndRow.eqLin (WordLin.word wRegion) (WordLin.const (BitVec.ofNat 64 regionId)),
+    WordAndRow.eqLin (WordLin.word wEn) (WordLin.shift wEn (.sar 63)) ]
+
+def fuel0 (cost : Nat) : WordLin :=
+  ((WordLin.word wFuelIn).xorC (WordLin.const (BitVec.ofNat 64 cost))).xorC (WordLin.shift wFuelScan (.sll 1))
+
+def initSt (regionId cost : Nat) : RSt :=
+  { next := 7
+    rows := preambleRows regionId cost
+    muls := []
+    env := [WordLin.word wArg0, WordLin.word wArg1]
+    mat := [(WordLin.const (BitVec.ofNat 64 regionId), wRegion), (WordLin.shift wOk0 (.sar 63), wOk0)]
+    ens := []
+    ok := WordLin.shift wOk0 (.sar 63)
+    status := WordLin.shift wFuelScan (.srl 63)
+    fuel := fuel0 cost
+    effects := [] }
+
+/-- **Preamble soundness.** `en` is a mask; the region word is the region id; with
+`oof = fuel_in < cost`: the scan's `sar 63` is the `oof` mask and its `srl 63` the initial status
+`oof ? 1 : 0`; `ok0 = (en ∧ ¬oof) ? !0 : 0`; and when not `oof`, the running fuel is
+`fuel_in - cost`. -/
 theorem preamble_rows_sound (regionId cost : Nat) (hcost : cost < 2 ^ 64) (w : Nat → BitVec 64)
-    (hpre : ∀ r ∈ (initState regionId "" cost).revAndRows, r.Sat w) :
-    (w 0 = 0#64 ∨ w 0 = 1#64) ∧
-    w 5 = BitVec.ofNat 64 regionId ∧
-    w 8 = (if (w 4).toNat < cost then BitVec.allOnes 64 else 0#64) ∧
-    w 10 = (if w 0 = 1#64 ∧ ¬ ((w 4).toNat < cost) then 1#64 else 0#64) ∧
-    w 11 = (if (w 4).toNat < cost then 1#64 else 0#64) := by
-  have hMem : ∀ r ∈ [
-      enBoolRow 0,
-      WordAndRow.eqLin (WordLin.word 5) (WordLin.const (BitVec.ofNat 64 regionId)),
-      add64Row WordLin.zero (WordLin.word 0).notC 6 true,
-      add64Row (WordLin.word 4) (WordLin.const (BitVec.ofNat 64 cost)).notC 7 true,
-      sub64BorrowRow (WordLin.word 4) (WordLin.const (BitVec.ofNat 64 cost)) 7 8 true,
-      ⟨WordLin.word 6, (WordLin.word 8).notC, WordLin.word 9⟩,
-      ⟨WordLin.word 9, WordLin.const 1#64, WordLin.word 10⟩,
-      ⟨WordLin.word 8, WordLin.const 1#64, WordLin.word 11⟩ ], r.Sat w := by
-    intro r hr
-    exact hpre r (List.mem_reverse.mpr hr)
-  simp only [List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true] at hMem
-  obtain ⟨hm0, hm1, hm2, hm3, hm4, hm5, hm6, hm7⟩ := hMem
-  have hEn := (enBoolRow_sat_iff 0 w).mp hm0
-  have hReg := (WordAndRow.sat_eqLin_iff _ _ w).mp hm1
-  simp only [WordLin.eval_word, WordLin.eval_const] at hReg
-  have hEnMask := sub64Row_sound WordLin.allId_zero (WordLin.allId_word 0) 6 w hm2
-  simp only [WordLin.eval_zero, WordLin.eval_word] at hEnMask
-  have hOof := sub64BorrowRow_sound (WordLin.allId_word 4) (WordLin.allId_const (BitVec.ofNat 64 cost))
-    7 8 true w hm3 hm4
-  simp only [WordLin.eval_word, WordLin.eval_const, ↓reduceIte, BitVec.toNat_ofNat,
-    Nat.mod_eq_of_lt hcost] at hOof
-  have hExecMask := (WordAndRow.sat_iff _ w).mp hm5
-  simp only [WordLin.eval_word, WordLin.eval_notC] at hExecMask
-  have hExecEn := (WordAndRow.sat_iff _ w).mp hm6
-  simp only [WordLin.eval_word, WordLin.eval_const] at hExecEn
-  have hInitSt := (WordAndRow.sat_iff _ w).mp hm7
-  simp only [WordLin.eval_word, WordLin.eval_const] at hInitSt
-  refine ⟨hEn, hReg, hOof, ?_, ?_⟩
-  · rw [← hExecEn, ← hExecMask, hEnMask, hOof]
-    rcases hEn with h0 | h1
-    · rw [h0]; by_cases hlt : (w 4).toNat < cost <;> simp [hlt]
-    · rw [h1]; by_cases hlt : (w 4).toNat < cost <;> simp [hlt]
-  · rw [← hInitSt, hOof]
-    by_cases hlt : (w 4).toNat < cost <;> simp [hlt]
+    (hpre : RowsSat (preambleRows regionId cost) w) :
+    IsMaskV (w wEn) ∧
+    w wRegion = BitVec.ofNat 64 regionId ∧
+    (w wFuelScan).sshiftRight 63 = (if (w wFuelIn).toNat < cost then BitVec.allOnes 64 else 0#64) ∧
+    w wFuelScan >>> 63 = (if (w wFuelIn).toNat < cost then 1#64 else 0#64) ∧
+    w wOk0 = (if w wEn = BitVec.allOnes 64 ∧ ¬ (w wFuelIn).toNat < cost then BitVec.allOnes 64 else 0#64) ∧
+    (¬ (w wFuelIn).toNat < cost → (fuel0 cost).eval w = w wFuelIn - BitVec.ofNat 64 cost) := by
+  have hc : (BitVec.ofNat 64 cost).toNat = cost := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hcost
+  have r0 := hpre _ (List.mem_cons_self)
+  have r1 := hpre _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  have r2 := hpre _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))
+  have r3 := hpre _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))
+  have hen : w wEn = (w wEn).sshiftRight 63 := by
+    have := (WordAndRow.sat_eqLin_iff _ _ w).mp r3
+    simpa [eval_sar63] using this
+  have hEm : IsMaskV (w wEn) := hen ▸ isMaskV_sar63 _
+  have hreg : w wRegion = BitVec.ofNat 64 regionId := by
+    have := (WordAndRow.sat_eqLin_iff _ _ w).mp r2
+    simpa using this
+  have hB := borrowRow_sat r1
+  simp only [WordLin.eval_word, WordLin.eval_const] at hB
+  have hmask := borrow_mask hB
+  have hbit := borrow64_srl63 hB
+  rw [hc] at hmask hbit
+  have hok : w wOk0 = (w wEn).sshiftRight 63 &&& ~~~((w wFuelScan).sshiftRight 63) := by
+    have := (WordAndRow.sat_iff _ w).mp r0
+    simpa [eval_sar63, WordLin.eval_notC] using this.symm
+  refine ⟨hEm, hreg, hmask, hbit, ?_, fun hge => ?_⟩
+  · rw [hok, sar63_of_mask hEm, hmask]
+    by_cases hlt : (w wFuelIn).toNat < cost <;> rcases hEm with h | h <;> rw [h] <;> simp [hlt]
+  · have hd := borrow64_diff hB
+    simp only [fuel0, WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_const, WordLin.eval_shift, eval_sll1]
+    exact hd
 
-/-- **Subcall Well-Founded Fuel Descent Soundness (`subcall_fuel_descent_sound`).**
-Whenever the 3 fuel-guard rows emitted by `SemReg.call` hold and `w callEn = 1#64`,
-`(w fuelOut).toNat ≤ (w prevFuel).toNat` over the naturals (zero wraparound). -/
-theorem subcall_fuel_descent_sound (prevFuel fuelOut fDiff fBorrow callEn : Nat)
-    (w : Nat → BitVec 64)
-    (hdiff : (add64Row (WordLin.word prevFuel) (WordLin.word fuelOut).notC fDiff true).Sat w)
-    (hbor : (sub64BorrowRow (WordLin.word prevFuel) (WordLin.word fuelOut) fDiff fBorrow false).Sat w)
-    (hguard : (⟨WordLin.word fBorrow, WordLin.word callEn, WordLin.zero⟩ : WordAndRow).Sat w)
-    (hen : w callEn = 1#64) :
-    (w fuelOut).toNat ≤ (w prevFuel).toNat := by
-  have hb := sub64BorrowRow_sound (WordLin.allId_word prevFuel) (WordLin.allId_word fuelOut)
-    fDiff fBorrow false w hdiff hbor
-  simp only [WordLin.eval_word, Bool.false_eq_true, ↓reduceIte] at hb
-  rw [WordAndRow.sat_iff] at hguard
-  simp only [WordLin.eval_word, WordLin.eval_zero, hen, hb] at hguard
-  by_cases hlt : (w prevFuel).toNat < (w fuelOut).toNat
-  · simp only [hlt, ↓reduceIte] at hguard
-    exact absurd hguard (by decide)
-  · omega
+theorem inv_init (regionId cost : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) : Inv cost (initSt regionId cost) := by
+  refine ⟨isMask_sar _, by intro e he; simp [initSt] at he, fun w hw => ?_⟩
+  obtain ⟨hEm, hreg, hmask, hbit, hok, hfuel⟩ := preamble_rows_sound regionId cost h64 w hw
+  have hokm : IsMaskV (w wOk0) := by rw [hok]; unfold IsMaskV; split <;> simp
+  have hokE : (WordLin.shift wOk0 (.sar 63)).eval w = w wOk0 := by
+    simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hokm]
+  refine ⟨⟨hEm, hmask⟩, ?_, by intro e he; simp [initSt] at he, ?_, ?_, by intro e he; simp [initSt] at he⟩
+  · intro m hm
+    simp only [initSt, List.mem_cons, List.not_mem_nil, or_false] at hm
+    rcases hm with rfl | rfl
+    · simpa using hreg
+    · exact hokE.symm
+  · show (WordLin.shift wOk0 (.sar 63)).eval w = _ ↔ _
+    rw [hokE, hok]
+    simp only [initSt, WordLin.eval_shift, eval_srl63, hbit]
+    by_cases hlt : (w wFuelIn).toNat < cost <;> simp [hlt]
+  · show (WordLin.shift wOk0 (.sar 63)).eval w = _ → _
+    rw [hokE, hok]
+    intro h
+    have hge : ¬ (w wFuelIn).toNat < cost := by
+      intro hlt; simp [hlt] at h
+    show ((fuel0 cost).eval w).toNat < _
+    rw [hfuel hge, BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt h64]
+    have := (w wFuelIn).isLt
+    omega
+
+def runOps (src : SemSrc) : RSt := src.ops.foldl stepOp (initSt src.regionId src.cost)
+
+theorem inv_foldl : ∀ (ops : List SOp) (st : RSt), Inv cost st → Inv cost (ops.foldl stepOp st)
+  | [], _, h => h
+  | op :: ops, st, h => inv_foldl ops _ (good_step st op h)
+
+theorem inv_runOps (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) : Inv src.cost (runOps src) :=
+  inv_foldl _ _ (inv_init _ _ h1 h64)
+
+/-- Epilogue rows: `fuel_out = oof ? fuel_in : fuel`, `ret0 = raw & ok`. -/
+def epilogueRows (st : RSt) (raw : WordLin) (fo : Nat) : List WordAndRow :=
+  [⟨raw, st.ok, WordLin.word (fo + 1)⟩,
+   muxRow (WordLin.shift wFuelScan (.sar 63)) (WordLin.word wFuelIn) st.fuel fo]
+
+def compile (src : SemSrc) : CompiledSemRegion :=
+  let st := runOps src
+  let r1 := materialize st.status st
+  let s := r1.2
+  let fo := s.next
+  { src
+    circuit := { numWords := fo + 2, inputWords := 4, outputOffset := fo + 1, outputWords := 1,
+                 andRows := (epilogueRows s (val st src.ret) fo ++ s.rows).reverse,
+                 mulRows := s.muls.reverse }
+    statusWord := r1.1
+    fuelOutWord := fo
+    ret0Word := fo + 1
+    effects := s.effects.reverse }
+
+theorem compile_rows (src : SemSrc) (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    RowsSat (epilogueRows (materialize (runOps src).status (runOps src)).2 (val (runOps src) src.ret)
+      (materialize (runOps src).status (runOps src)).2.next ++
+      (materialize (runOps src).status (runOps src)).2.rows) w :=
+  fun r hr => hsat.1 r (List.mem_reverse.mpr hr)
+
+/-- The invariant holds at the end of a region's body. -/
+theorem compile_inv (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) :
+    let s := (materialize (runOps src).status (runOps src)).2
+    Inv src.cost s ∧ RowsSat s.rows w ∧ Grow (runOps src) s ∧ w (compile src).statusWord = (runOps src).status.eval w := by
+  obtain ⟨hi, hg, hf⟩ := materialize_spec _ _ (inv_runOps src h1 h64)
+  have hrows := compile_rows src w hsat
+  have hs := fun r hr => hrows r (List.mem_append_right _ hr)
+  exact ⟨hi, hs, hg, hf w hs⟩
+
+/-- **Epilogue soundness.** `fuel_out` is `fuel_in` when the region could not pay its own cost and
+the running fuel otherwise; `ret0` is the body's value when the lane is enabled and its status is
+`0`, else `0`. -/
+theorem compile_epilogue_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    w (compile src).statusWord = (runOps src).status.eval w ∧
+    w (compile src).fuelOutWord =
+      (if (w wFuelIn).toNat < src.cost then w wFuelIn else (runOps src).fuel.eval w) ∧
+    w (compile src).ret0Word =
+      (if w wEn = BitVec.allOnes 64 ∧ w (compile src).statusWord = 0#64
+        then (val (runOps src) src.ret).eval w else 0#64) := by
+  obtain ⟨hi, hs, hg, hst⟩ := compile_inv src h1 h64 w hsat
+  have hrows := compile_rows src w hsat
+  have r_ret := hrows _ (List.mem_cons_self)
+  have r_fo := hrows _ (List.mem_cons_of_mem _ List.mem_cons_self)
+  obtain ⟨⟨_, hoof⟩, _, _, a4, _, _⟩ := hi.2.2 w hs
+  have hok : (materialize (runOps src).status (runOps src)).2.ok = (runOps src).ok := hg.ok
+  have hfu : (materialize (runOps src).status (runOps src)).2.fuel = (runOps src).fuel := hg.fuel
+  have hst' : (materialize (runOps src).status (runOps src)).2.status = (runOps src).status := hg.status
+  refine ⟨hst, ?_, ?_⟩
+  · have hm := (muxRow_sat_iff _ _ _ _ w).mp r_fo
+    simp only [WordLin.eval_shift, eval_sar63, WordLin.eval_word, hoof, hfu] at hm
+    show w (materialize (runOps src).status (runOps src)).2.next = _
+    rw [hm]
+    by_cases hlt : (w wFuelIn).toNat < src.cost
+    · simp only [hlt, ↓reduceIte, BitVec.allOnes_and]
+      apply BitVec.eq_of_getLsbD_eq; intro i _
+      simp only [BitVec.getLsbD_xor]
+      cases (w wFuelIn).getLsbD i <;> cases ((runOps src).fuel.eval w).getLsbD i <;> rfl
+    · simp [hlt]
+  · have hr := (WordAndRow.sat_iff _ w).mp r_ret
+    simp only [WordLin.eval_word] at hr
+    show w ((materialize (runOps src).status (runOps src)).2.next + 1) = _
+    rw [← hr, hok]
+    rw [hok, hst'] at a4
+    have hOm := isMask_eval (hg.ok ▸ hi.1) w
+    rw [hst]
+    by_cases hc2 : w wEn = BitVec.allOnes 64 ∧ (runOps src).status.eval w = 0#64
+    · rw [a4.mpr hc2, BitVec.and_allOnes, ite_eq_left hc2]
+    · rcases hOm with h0 | h0
+      · rw [h0, BitVec.and_zero, ite_eq_right hc2]
+      · exact absurd (a4.mp h0) hc2
+
+theorem compile_effOk (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) : ∀ e ∈ (compile src).effects, EffOk w e := by
+  obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
+  intro e he
+  exact (hi.2.2 w hs).2.2.2.2.2 e (List.mem_reverse.mp he)
+
+/-- **Strict fuel descent of every call port.** Every call port whose `en` word has bit 0 set (the
+pointer link's "enabled") names a callee `fuel_in` strictly below its lane's `fuel_in`. -/
+theorem compile_calls_fuel_strict (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    ∀ p, Effect.call p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
+      (w p.fuelIn).toNat < (w wFuelIn).toNat := by
+  intro p hp hb
+  obtain ⟨⟨hm, _⟩, _, h3⟩ := compile_effOk src h1 h64 w hsat _ hp
+  exact h3 ((mask_bit0 hm).mp hb)
+
+/-- **An enabled call port reads an enabled lane's `en`.** A call port with `en` bit 0 set has
+`en = !0`, the value of an enabled lane's `en` word (`!0`, and `0` for a disabled lane), and sits in
+an enabled lane. -/
+theorem compile_call_en (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    IsMaskV (w wEn) ∧
+    ∀ p, Effect.call p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
+      w p.en = BitVec.allOnes 64 ∧ w wEn = BitVec.allOnes 64 := by
+  obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
+  refine ⟨(hi.2.2 w hs).1.1, fun p hp hb => ?_⟩
+  obtain ⟨⟨hm, hl⟩, _, _⟩ := compile_effOk src h1 h64 w hsat _ hp
+  have := (mask_bit0 hm).mp hb
+  exact ⟨this, hl this⟩
+
+/-- **A disabled effect's oracles are its disabled values**: `ret0 = 0`, `fuel_out = fuel_in`,
+`status = 0` for a call, zero cells for a read, a zero pointer for an allocation, zero digests for
+a hash. -/
+theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    ∀ e ∈ (compile src).effects, ∀ en, e.enWord? = some en → (w en).getLsbD 0 = false →
+      e.Disabled w := by
+  intro e he en hen hb
+  have h := compile_effOk src h1 h64 w hsat e he
+  cases e with
+  | call p =>
+    cases hen
+    exact h.2.1 ((mask_bit0_false h.1.1).mp hb)
+  | read en' a f s =>
+    cases hen
+    exact h.2 ((mask_bit0_false h.1.1).mp hb)
+  | alloc en' ptr cells =>
+    cases hen
+    exact h.2 ((mask_bit0_false h.1.1).mp hb)
+  | hash en' ins outs =>
+    cases hen
+    exact h.2 ((mask_bit0_false h.1.1).mp hb)
+  | mul a b lo hi => cases hen
 
 end SemReg
+
+structure PB where
+  nvals : Nat
+  ops : List SOp
+
+/-- A source program under construction: a list of operations over value ids. -/
+abbrev SP := StateM PB
+
+namespace SP
+
+def emit (op : SOp) : SP Nat := do
+  let s ← get
+  set { nvals := s.nvals + op.outs, ops := op :: s.ops : PB }
+  return s.nvals
+
+def arg0 : SP Nat := pure 0
+def arg1 : SP Nat := pure 1
+def const (c : BitVec 64) : SP Nat := emit (.const c)
+def xor (a b : Nat) : SP Nat := emit (.xor a b)
+def not (a : Nat) : SP Nat := emit (.not a)
+def and (a b : Nat) : SP Nat := emit (.and a b)
+def or (a b : Nat) : SP Nat := emit (.or a b)
+def shift (a : Nat) (op : ShiftOp) : SP Nat := emit (.shift a op)
+def shl (a : Nat) (s : UInt8) : SP Nat := shift a (.sll s)
+def shr (a : Nat) (s : UInt8) : SP Nat := shift a (.srl s)
+def rotr64 (a : Nat) (s : UInt8) : SP Nat := shift a (.rotr64 s)
+def add (a b : Nat) : SP Nat := emit (.add a b)
+def sub (a b : Nat) : SP Nat := emit (.sub a b)
+def addK (a : Nat) (k : BitVec 64) : SP Nat := do let c ← const k; add a c
+def subK (a : Nat) (k : BitVec 64) : SP Nat := do let c ← const k; sub a c
+def mul (a b : Nat) : SP (Nat × Nat) := do let lo ← emit (.mul a b); return (lo, lo + 1)
+def ltu (a b : Nat) : SP Nat := emit (.ltu a b)
+def isZero (a : Nat) : SP Nat := emit (.isZero a)
+def neZero (a : Nat) : SP Nat := emit (.neZero a)
+def eq (a b : Nat) : SP Nat := do let x ← xor a b; isZero x
+def bit0 (a : Nat) : SP Nat := emit (.bit0 a)
+def mux (m t f : Nat) : SP Nat := emit (.mux m t f)
+def trapIf (c : Nat) : SP Unit := do let _ ← emit (.trap c); return ()
+def consRead (c p : Nat) : SP (Nat × Nat) := do let a ← emit (.consRead c p); return (a, a + 1)
+def consAlloc (c f s : Nat) : SP Nat := emit (.consAlloc c f s)
+def hashRead (c p : Nat) : SP (Nat × Nat × Nat × Nat) := do
+  let a ← emit (.hashRead c p); return (a, a + 1, a + 2, a + 3)
+def hashAlloc (c v0 v1 v2 v3 : Nat) : SP Nat := emit (.hashAlloc c [v0, v1, v2, v3])
+def hash64 (c : Nat) (ins : List Nat) : SP (Nat × Nat × Nat × Nat) := do
+  let a ← emit (.hash c ins); return (a, a + 1, a + 2, a + 3)
+def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1)
+
+/-- The source of a region whose body is `prog` (returning the value of `ret0`). -/
+def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc :=
+  { regionId, name, cost, ops := (prog.run { nvals := 2, ops := [] }).2.ops.reverse,
+    ret := (prog.run { nvals := 2, ops := [] }).1 }
+
+end SP
 
 /-! ## 5. All 7 `SemVmProgram` Books Authored in Lean 4 (`21` Regions) -/
 
@@ -1624,246 +2063,256 @@ inductive SemHashKind where
   | turboShake12
   deriving DecidableEq, Repr
 
+/-- A book: its regions' sources, compiled by `SemBook.regions`. -/
 structure SemBook where
   name : String
   hashKind : SemHashKind
   rootMode : SemRootMode
-  regions : List CompiledSemRegion
+  srcs : List SemSrc
   deriving DecidableEq, Repr
+
+def SemBook.regions (b : SemBook) : List CompiledSemRegion := b.srcs.map SemReg.compile
+
+/-- `eval_tree`: read the node `(tag, payload)`; a leaf (`tag = 0`) calls `leaf_transform`, a
+branch (`tag = 1`) reads its children, evaluates both, allocates their pair and mixes them, a bonus
+(`tag = 2`) calls `bonus_untaken`. -/
+def evalTreeSrc : SemSrc := SP.region 0 "eval_tree" 2 do
+  let one ← SP.const 1#64
+  let two ← SP.const 2#64
+  let seven ← SP.const 7#64
+  let r0Id ← SP.const 0#64
+  let r1Id ← SP.const 1#64
+  let r2Id ← SP.const 2#64
+  let zeroW ← SP.const 0#64
+  let a0 ← SP.arg0
+  let (tag, payload) ← SP.consRead one a0
+  let isLeaf ← SP.isZero tag
+  let isBranch ← SP.eq tag one
+  let isBonus ← SP.eq tag two
+  let leafRet ← SP.call isLeaf r1Id payload zeroW
+  let (leftPtr, rightPtr) ← SP.consRead isBranch payload
+  let leftVal ← SP.call isBranch r0Id leftPtr zeroW
+  let rightVal ← SP.call isBranch r0Id rightPtr zeroW
+  let _ ← SP.consAlloc isBranch leftVal rightVal
+  let sumLr ← SP.add leftVal rightVal
+  let andLr ← SP.and leftVal rightVal
+  let shlAnd ← SP.shl andLr 1
+  let mixed ← SP.xor sumLr shlAnd
+  let branchRet ← SP.add mixed seven
+  let bonusRet ← SP.call isBonus r2Id payload zeroW
+  let resLb ← SP.mux isBranch branchRet bonusRet
+  SP.mux isLeaf leafRet resLb
 
 /-- **Book 1: `nanobend_adt_tree` (`3` regions: `eval_tree`, `leaf_transform`, `bonus_untaken`).** -/
 def recursiveTreeBook : SemBook :=
-  let reg0 := SemReg.compile 0 "eval_tree" 2 do
-    let one ← SemReg.constU64 1#64
-    let two ← SemReg.constU64 2#64
-    let seven ← SemReg.constU64 7#64
-    let r0Id ← SemReg.constU64 0#64
-    let r1Id ← SemReg.constU64 1#64
-    let r2Id ← SemReg.constU64 2#64
-    let zeroW ← SemReg.constU64 0#64
-    let a0 ← SemReg.arg0
-    let (tag, payload) ← SemReg.consRead one a0
-    let isLeafBit ← SemReg.isZeroBit tag
-    let isBranchBit ← SemReg.eqBit tag one
-    let isBonusBit ← SemReg.eqBit tag two
-    let (leafRet, _) ← SemReg.call isLeafBit r1Id payload zeroW
-    let (leftPtr, rightPtr) ← SemReg.consRead isBranchBit payload
-    let (leftVal, _) ← SemReg.call isBranchBit r0Id leftPtr zeroW
-    let (rightVal, _) ← SemReg.call isBranchBit r0Id rightPtr zeroW
-    let _ ← SemReg.consAlloc isBranchBit leftVal rightVal
-    let sumLr ← SemReg.add64 leftVal rightVal
-    let andLr ← SemReg.and leftVal rightVal
-    let shlAnd ← SemReg.shl andLr 1
-    let mixed ← SemReg.xor sumLr shlAnd
-    let branchRet ← SemReg.add64 mixed seven
-    let (bonusRet, _) ← SemReg.call isBonusBit r2Id payload zeroW
-    let isLeafMask ← SemReg.bit0ToMask isLeafBit
-    let isBranchMask ← SemReg.bit0ToMask isBranchBit
-    let resLb ← SemReg.mux isBranchMask branchRet bonusRet
-    SemReg.mux isLeafMask leafRet resLb
-  let reg1 := SemReg.compile 1 "leaf_transform" 1 do
-    let x ← SemReg.arg0
-    let x2 ← SemReg.add64 x x
-    let x3 ← SemReg.add64 x2 x
-    let xShr2 ← SemReg.shr x 2
-    SemReg.xor x3 xShr2
-  let reg2 := SemReg.compile 2 "bonus_untaken" 1 do
-    let x ← SemReg.arg0
-    let rx ← SemReg.rotr64 x 13
-    let k ← SemReg.constU64 0xBEEF#64
-    SemReg.xor rx k
+  let reg1 := SP.region 1 "leaf_transform" 1 do
+    let x ← SP.arg0
+    let x2 ← SP.add x x
+    let x3 ← SP.add x2 x
+    let xShr2 ← SP.shr x 2
+    SP.xor x3 xShr2
+  let reg2 := SP.region 2 "bonus_untaken" 1 do
+    let x ← SP.arg0
+    let rx ← SP.rotr64 x 13
+    let k ← SP.const 0xBEEF#64
+    SP.xor rx k
   { name := "nanobend_adt_tree"
     hashKind := .keccak256
     rootMode := .retWord
-    regions := [reg0, reg1, reg2] }
+    srcs := [evalTreeSrc, reg1, reg2] }
+
+/-- `merkle_while_step`: while the path is not empty, read its step `(is_right, sibling)`, read the
+current and sibling hash records, hash them in order, allocate the parent and recurse on it. -/
+def merkleStepSrc : SemSrc := SP.region 0 "merkle_while_step" 3 do
+  let curPtr ← SP.arg0
+  let pathPtr ← SP.arg1
+  let selfId ← SP.const 0#64
+  let cont ← SP.neZero pathPtr
+  let (metaPtr, nextPathPtr) ← SP.consRead cont pathPtr
+  let (isRightBit, sibPtr) ← SP.consRead cont metaPtr
+  let isRight ← SP.bit0 isRightBit
+  let (c0, c1, c2, c3) ← SP.hashRead cont curPtr
+  let (s0, s1, s2, s3) ← SP.hashRead cont sibPtr
+  let l0 ← SP.mux isRight s0 c0
+  let r0 ← SP.mux isRight c0 s0
+  let l1 ← SP.mux isRight s1 c1
+  let r1 ← SP.mux isRight c1 s1
+  let l2 ← SP.mux isRight s2 c2
+  let r2 ← SP.mux isRight c2 s2
+  let l3 ← SP.mux isRight s3 c3
+  let r3 ← SP.mux isRight c3 s3
+  let (p0, p1, p2, p3) ← SP.hash64 cont [l0, l1, l2, l3, r0, r1, r2, r3]
+  let parentPtr ← SP.hashAlloc cont p0 p1 p2 p3
+  let loopRetPtr ← SP.call cont selfId parentPtr nextPathPtr
+  SP.mux cont loopRetPtr curPtr
 
 /-- **Book 2: `lazy_merkle_dag_while` (`1` region: `merkle_while_step`).** -/
 def lazyMerkleLoopBook : SemBook :=
-  let reg0 := SemReg.compile 0 "merkle_while_step" 3 do
-    let curPtr ← SemReg.arg0
-    let pathPtr ← SemReg.arg1
-    let selfId ← SemReg.constU64 0#64
-    let contBit ← SemReg.neZeroBit pathPtr
-    let contMask ← SemReg.bit0ToMask contBit
-    let (metaPtr, nextPathPtr) ← SemReg.consRead contBit pathPtr
-    let (isRightBit, sibPtr) ← SemReg.consRead contBit metaPtr
-    let isRightMask ← SemReg.bit0ToMask isRightBit
-    let (c0, c1, c2, c3) ← SemReg.hashRead contBit curPtr
-    let (s0, s1, s2, s3) ← SemReg.hashRead contBit sibPtr
-    let l0 ← SemReg.mux isRightMask s0 c0
-    let r0 ← SemReg.mux isRightMask c0 s0
-    let l1 ← SemReg.mux isRightMask s1 c1
-    let r1 ← SemReg.mux isRightMask c1 s1
-    let l2 ← SemReg.mux isRightMask s2 c2
-    let r2 ← SemReg.mux isRightMask c2 s2
-    let l3 ← SemReg.mux isRightMask s3 c3
-    let r3 ← SemReg.mux isRightMask c3 s3
-    let (p0, p1, p2, p3) ← SemReg.hash64 contBit [l0, l1, l2, l3, r0, r1, r2, r3]
-    let parentPtr ← SemReg.hashAlloc contBit p0 p1 p2 p3
-    let (loopRetPtr, _) ← SemReg.call contBit selfId parentPtr nextPathPtr
-    SemReg.mux contMask loopRetPtr curPtr
   { name := "lazy_merkle_dag_while"
     hashKind := .keccak256
     rootMode := .arenaHashPtr
-    regions := [reg0] }
+    srcs := [merkleStepSrc] }
 
 /-- **Book 3: `dynamic_contract_book` (`4` regions, incl. `IntMul64Row` in `contract_mul64`).** -/
 def dynamicDispatchBook : SemBook :=
-  let reg0 := SemReg.compile 0 "router" 1 do
-    let acc ← SemReg.arg0
-    let listPtr ← SemReg.arg1
-    let selfId ← SemReg.constU64 0#64
-    let cont ← SemReg.neZeroBit listPtr
-    let contMask ← SemReg.bit0ToMask cont
-    let (cmdPtr, nextList) ← SemReg.consRead cont listPtr
-    let (targetContractId, cmdArg) ← SemReg.consRead cont cmdPtr
-    let (newAcc, _) ← SemReg.call cont targetContractId acc cmdArg
-    let (finalAcc, _) ← SemReg.call cont selfId newAcc nextList
-    SemReg.mux contMask finalAcc acc
-  let reg1 := SemReg.compile 1 "contract_add_rot" 2 do
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let sum ← SemReg.add64 a0 a1
-    let rot ← SemReg.rotr64 sum 7
-    let k ← SemReg.constU64 0x1337#64
-    SemReg.xor rot k
-  let reg2 := SemReg.compile 2 "contract_mul64" 3 do
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let (lo, hi) ← SemReg.mul64 a0 a1
-    SemReg.xor lo hi
-  let reg3 := SemReg.compile 3 "contract_unused" 2 do
-    let a0 ← SemReg.arg0
-    let c ← SemReg.constU64 0xDEADBEEF#64
-    SemReg.xor a0 c
+  let reg0 := SP.region 0 "router" 1 do
+    let acc ← SP.arg0
+    let listPtr ← SP.arg1
+    let selfId ← SP.const 0#64
+    let cont ← SP.neZero listPtr
+    let (cmdPtr, nextList) ← SP.consRead cont listPtr
+    let (targetContractId, cmdArg) ← SP.consRead cont cmdPtr
+    let newAcc ← SP.call cont targetContractId acc cmdArg
+    let finalAcc ← SP.call cont selfId newAcc nextList
+    SP.mux cont finalAcc acc
+  let reg1 := SP.region 1 "contract_add_rot" 2 do
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let sum ← SP.add a0 a1
+    let rot ← SP.rotr64 sum 7
+    let k ← SP.const 0x1337#64
+    SP.xor rot k
+  let reg2 := SP.region 2 "contract_mul64" 3 do
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let (lo, hi) ← SP.mul a0 a1
+    SP.xor lo hi
+  let reg3 := SP.region 3 "contract_unused" 2 do
+    let a0 ← SP.arg0
+    let c ← SP.const 0xDEADBEEF#64
+    SP.xor a0 c
   { name := "dynamic_contract_book"
     hashKind := .keccak256
     rootMode := .retWord
-    regions := [reg0, reg1, reg2, reg3] }
+    srcs := [reg0, reg1, reg2, reg3] }
 
 /-- **Book 4: `guarded_trap` (`1` region: `guarded_op`, trapping when `arg0 == 0xBAD`).** -/
 def guardedTrapBook : SemBook :=
-  let reg0 := SemReg.compile 0 "guarded_op" 2 do
-    let a0 ← SemReg.arg0
-    let badK ← SemReg.constU64 0xBAD#64
-    let isBad ← SemReg.eqBit a0 badK
-    SemReg.trapIf isBad
-    SemReg.add64Const a0 1#64
+  let reg0 := SP.region 0 "guarded_op" 2 do
+    let a0 ← SP.arg0
+    let badK ← SP.const 0xBAD#64
+    let isBad ← SP.eq a0 badK
+    SP.trapIf isBad
+    SP.addK a0 1#64
   { name := "guarded_trap"
     hashKind := .keccak256
     rootMode := .retWord
-    regions := [reg0] }
+    srcs := [reg0] }
 
-private def makeSkewedTier (id : Nat) (name : String) (childId : Nat) : CompiledSemRegion :=
-  SemReg.compile id name 1 do
-    let one ← SemReg.constU64 1#64
-    let cid ← SemReg.constU64 (BitVec.ofNat 64 childId)
-    let x ← SemReg.arg0
-    let y ← SemReg.arg1
-    let mut acc ← SemReg.constU64 (0x9E3779B97F4A7C15#64 * BitVec.ofNat 64 (id + 1))
+private def skewedTierSrc (id : Nat) (name : String) (childId : Nat) : SemSrc :=
+  SP.region id name 1 do
+    let one ← SP.const 1#64
+    let cid ← SP.const (BitVec.ofNat 64 childId)
+    let x ← SP.arg0
+    let y ← SP.arg1
+    let mut acc ← SP.const (0x9E3779B97F4A7C15#64 * BitVec.ofNat 64 (id + 1))
     for arm in List.range 4 do
-      let subX ← SemReg.add64Const x (BitVec.ofNat 64 arm * 0x10000003#64 + 1#64)
-      let subY ← SemReg.rotr64 y (UInt8.ofNat ((arm * 7 + 3) % 64))
-      let (childRet, _) ← SemReg.call one cid subX subY
-      let mixed ← SemReg.add64 acc childRet
-      acc ← SemReg.rotr64 mixed (UInt8.ofNat ((arm * 11 + 5) % 64))
+      let subX ← SP.addK x (BitVec.ofNat 64 arm * 0x10000003#64 + 1#64)
+      let subY ← SP.rotr64 y (UInt8.ofNat ((arm * 7 + 3) % 64))
+      let childRet ← SP.call one cid subX subY
+      let mixed ← SP.add acc childRet
+      acc ← SP.rotr64 mixed (UInt8.ofNat ((arm * 11 + 5) % 64))
     return acc
 
 /-- **Book 5: `skewed_multi_region_book` (`6` regions: 4 fan-out tiers + hot kernel + untaken).** -/
 def skewedMultiRegionBook : SemBook :=
-  let reg0 := makeSkewedTier 0 "tier0_entry" 1
-  let reg1 := makeSkewedTier 1 "tier1_fanout" 2
-  let reg2 := makeSkewedTier 2 "tier2_fanout" 3
-  let reg3 := makeSkewedTier 3 "tier3_fanout" 4
-  let reg4 := SemReg.compile 4 "hot_inner_kernel" 1 do
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let mut s ← SemReg.add64 a0 a1
+  let reg4 := SP.region 4 "hot_inner_kernel" 1 do
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let mut s ← SP.add a0 a1
     for step in List.range 6 do
-      let rot ← SemReg.rotr64 s (UInt8.ofNat (step * 9 + 7))
-      let masked ← SemReg.and s rot
-      let shifted ← SemReg.shl masked (UInt8.ofNat ((step % 4) + 1))
-      let added ← SemReg.add64Const shifted (0x517CC1B727220A95#64 * BitVec.ofNat 64 (step + 1))
-      s ← SemReg.xor s added
+      let rot ← SP.rotr64 s (UInt8.ofNat (step * 9 + 7))
+      let masked ← SP.and s rot
+      let shifted ← SP.shl masked (UInt8.ofNat ((step % 4) + 1))
+      let added ← SP.addK shifted (0x517CC1B727220A95#64 * BitVec.ofNat 64 (step + 1))
+      s ← SP.xor s added
     return s
-  let reg5 := SemReg.compile 5 "untaken_fallback" 1 do
-    let a0 ← SemReg.arg0
-    let deadC ← SemReg.constU64 0xDEADC0DE#64
-    SemReg.xor a0 deadC
+  let reg5 := SP.region 5 "untaken_fallback" 1 do
+    let a0 ← SP.arg0
+    let deadC ← SP.const 0xDEADC0DE#64
+    SP.xor a0 deadC
   { name := "skewed_multi_region_book"
     hashKind := .keccak256
     rootMode := .retWord
-    regions := [reg0, reg1, reg2, reg3, reg4, reg5] }
+    srcs := [skewedTierSrc 0 "tier0_entry" 1, skewedTierSrc 1 "tier1_fanout" 2,
+      skewedTierSrc 2 "tier2_fanout" 3, skewedTierSrc 3 "tier3_fanout" 4, reg4, reg5] }
 
 /-- **Book 6: `oblivious_branch_and_loop` (`4` regions: `dispatch`, `branch_even`, `branch_odd`, `countdown_loop`).** -/
 def obliviousBranchLoopBook : SemBook :=
-  let reg0 := SemReg.compile 0 "dispatch" 1 do
-    let one ← SemReg.constU64 1#64
-    let r1Id ← SemReg.constU64 1#64
-    let r2Id ← SemReg.constU64 2#64
-    let r3Id ← SemReg.constU64 3#64
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let isOdd ← SemReg.and a0 one
-    let isEven ← SemReg.xor isOdd one
-    let isOddMask ← SemReg.bit0ToMask isOdd
-    let (evenRet, _) ← SemReg.call isEven r1Id a0 a1
-    let (oddRet, _) ← SemReg.call isOdd r2Id a0 a1
-    let brRet ← SemReg.mux isOddMask oddRet evenRet
-    let (loopRet, _) ← SemReg.call one r3Id brRet a1
-    return loopRet
-  let reg1 := SemReg.compile 1 "branch_even" 1 do
-    let a0 ← SemReg.arg0
-    SemReg.add64Const a0 0x1111#64
-  let reg2 := SemReg.compile 2 "branch_odd" 1 do
-    let a0 ← SemReg.arg0
-    let k2 ← SemReg.constU64 0x2222#64
-    let x2 ← SemReg.xor a0 k2
-    SemReg.add64Const x2 7#64
-  let reg3 := SemReg.compile 3 "countdown_loop" 1 do
-    let selfId ← SemReg.constU64 3#64
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let cont ← SemReg.neZeroBit a1
-    let contMask ← SemReg.bit0ToMask cont
-    let nextN ← SemReg.sub64Const a1 1#64
-    let rotAcc ← SemReg.rotr64 a0 5
-    let nextAcc ← SemReg.add64Const rotAcc 0x9E37#64
-    let (recRet, _) ← SemReg.call cont selfId nextAcc nextN
-    SemReg.mux contMask recRet a0
+  let reg0 := SP.region 0 "dispatch" 1 do
+    let one ← SP.const 1#64
+    let r1Id ← SP.const 1#64
+    let r2Id ← SP.const 2#64
+    let r3Id ← SP.const 3#64
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let isOdd ← SP.bit0 a0
+    let isEven ← SP.not isOdd
+    let evenRet ← SP.call isEven r1Id a0 a1
+    let oddRet ← SP.call isOdd r2Id a0 a1
+    let brRet ← SP.mux isOdd oddRet evenRet
+    SP.call one r3Id brRet a1
+  let reg1 := SP.region 1 "branch_even" 1 do
+    let a0 ← SP.arg0
+    SP.addK a0 0x1111#64
+  let reg2 := SP.region 2 "branch_odd" 1 do
+    let a0 ← SP.arg0
+    let k2 ← SP.const 0x2222#64
+    let x2 ← SP.xor a0 k2
+    SP.addK x2 7#64
+  let reg3 := SP.region 3 "countdown_loop" 1 do
+    let selfId ← SP.const 3#64
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let cont ← SP.neZero a1
+    let nextN ← SP.subK a1 1#64
+    let rotAcc ← SP.rotr64 a0 5
+    let nextAcc ← SP.addK rotAcc 0x9E37#64
+    let recRet ← SP.call cont selfId nextAcc nextN
+    SP.mux cont recRet a0
   { name := "oblivious_branch_and_loop"
     hashKind := .turboShake12
     rootMode := .retWord
-    regions := [reg0, reg1, reg2, reg3] }
+    srcs := [reg0, reg1, reg2, reg3] }
 
-/-- **Book 7: `secret_trip_count_oblivious` (`2` regions: `secret_loop_entry`, `secret_countdown`).** -/
+/-- **Book 7: `secret_trip_count_oblivious` (`2` regions: `secret_loop_entry`, `secret_countdown`).**
+The trip count is the first word of the arena cell `arg0`. -/
 def secretTripCountBook : SemBook :=
-  let reg0 := SemReg.compile 0 "secret_loop_entry" 2 do
-    let one ← SemReg.constU64 1#64
-    let r1Id ← SemReg.constU64 1#64
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let secretIters ← SemReg.arenaReadWord one a0
-    let _ ← SemReg.call one r1Id a1 secretIters
-    let tag ← SemReg.constU64 0xCAFEBABE#64
-    SemReg.xor a1 tag
-  let reg1 := SemReg.compile 1 "secret_countdown" 3 do
-    let selfId ← SemReg.constU64 1#64
-    let a0 ← SemReg.arg0
-    let a1 ← SemReg.arg1
-    let cont ← SemReg.neZeroBit a1
-    let contMask ← SemReg.bit0ToMask cont
-    let nextN ← SemReg.sub64Const a1 1#64
-    let rotAcc ← SemReg.rotr64 a0 13
-    let nextAcc ← SemReg.add64Const rotAcc 0x9E3779B9#64
-    let (recRet, _) ← SemReg.call cont selfId nextAcc nextN
-    SemReg.mux contMask recRet a0
+  let reg0 := SP.region 0 "secret_loop_entry" 2 do
+    let one ← SP.const 1#64
+    let r1Id ← SP.const 1#64
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let (secretIters, _) ← SP.consRead one a0
+    let _ ← SP.call one r1Id a1 secretIters
+    let tag ← SP.const 0xCAFEBABE#64
+    SP.xor a1 tag
+  let reg1 := SP.region 1 "secret_countdown" 3 do
+    let selfId ← SP.const 1#64
+    let a0 ← SP.arg0
+    let a1 ← SP.arg1
+    let cont ← SP.neZero a1
+    let nextN ← SP.subK a1 1#64
+    let rotAcc ← SP.rotr64 a0 13
+    let nextAcc ← SP.addK rotAcc 0x9E3779B9#64
+    let recRet ← SP.call cont selfId nextAcc nextN
+    SP.mux cont recRet a0
   { name := "secret_trip_count_oblivious"
     hashKind := .turboShake12
     rootMode := .retWord
-    regions := [reg0, reg1] }
+    srcs := [reg0, reg1] }
 
-/-! ## 6. Canonical Little-Endian `SVB1` Binary Codec & Artifact Manifest -/
+/-- The seven books whose artifacts `sem_vm` loads. -/
+def allSemBooks : List SemBook :=
+  [recursiveTreeBook, lazyMerkleLoopBook, dynamicDispatchBook, guardedTrapBook, skewedMultiRegionBook,
+    obliviousBranchLoopBook, secretTripCountBook]
+
+/-- Every region of every book pays a fuel cost of at least `1` (the hypothesis of the fuel and
+enable theorems). -/
+theorem allSemBooks_costs : ∀ b ∈ allSemBooks, ∀ s ∈ b.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
+  decide
+
+/-! ## 6. Canonical Little-Endian `SVB2` Binary Codec & Artifact Manifest -/
 
 private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
   (((ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))).push
@@ -1871,9 +2320,6 @@ private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
 
 private def pushU64Nat (ba : ByteArray) (v : Nat) : ByteArray :=
   pushU32 (pushU32 ba (v % 4294967296)) (v / 4294967296)
-
-private def pushU64BV (ba : ByteArray) (v : BitVec 64) : ByteArray :=
-  pushU64Nat ba v.toNat
 
 private def pushBytes (ba : ByteArray) (bs : ByteArray) : ByteArray :=
   (pushU32 ba bs.size) ++ bs
@@ -1887,64 +2333,30 @@ private def pushU32List (ba : ByteArray) (xs : List Nat) : ByteArray :=
 private def pushU32s (ba : ByteArray) (xs : List Nat) : ByteArray :=
   xs.foldl pushU32 ba
 
-private def encodeBodyOp (ba : ByteArray) : SemBodyOp → ByteArray
-  | .constU64 dst val => pushU64BV (pushU32 (ba.push 0) dst) val
-  | .xor dst a b => pushU32s (ba.push 1) [dst, a, b]
-  | .and dst a b => pushU32s (ba.push 2) [dst, a, b]
-  | .or dst a b => pushU32s (ba.push 3) [dst, a, b]
-  | .not dst a => pushU32s (ba.push 4) [dst, a]
-  | .shift dst a op =>
-    let (tag, arg) := op.encodeTag
-    ((pushU32s (ba.push 5) [dst, a]).push tag).push arg
-  | .add64 dst a b => pushU32s (ba.push 6) [dst, a, b]
-  | .add64Const dst a k => pushU64BV (pushU32s (ba.push 7) [dst, a]) k
-  | .sub64 dst a b => pushU32s (ba.push 8) [dst, a, b]
-  | .sub64Const dst a k => pushU64BV (pushU32s (ba.push 9) [dst, a]) k
-  | .ltMask dst a b => pushU32s (ba.push 10) [dst, a, b]
-  | .ltBit dst a b => pushU32s (ba.push 11) [dst, a, b]
-  | .eqMask dst a b => pushU32s (ba.push 12) [dst, a, b]
-  | .eqBit dst a b => pushU32s (ba.push 13) [dst, a, b]
-  | .bit0ToMask dst bit => pushU32s (ba.push 14) [dst, bit]
-  | .mux dst mask t f => pushU32s (ba.push 15) [dst, mask, t, f]
-  | .mul64 lo hi a b => pushU32s (ba.push 16) [lo, hi, a, b]
-  | .trapIf c po ps te tm ns nob nom => pushU32s (ba.push 17) [c, po, ps, te, tm, ns, nob, nom]
-  | .consAlloc c ok oe oem f s p af as_ => pushU32s (ba.push 18) [c, ok, oe, oem, f, s, p, af, as_]
-  | .consRead c ok oe oem p af as_ f s => pushU32s (ba.push 19) [c, ok, oe, oem, p, af, as_, f, s]
-  | .hashAlloc c ok oe oem v0 v1 v2 v3 p a0 a1 a2 a3 =>
-    pushU32s (ba.push 20) [c, ok, oe, oem, v0, v1, v2, v3, p, a0, a1, a2, a3]
-  | .hashRead c ok oe oem p a0 a1 a2 a3 v0 v1 v2 v3 =>
-    pushU32s (ba.push 21) [c, ok, oe, oem, p, a0, a1, a2, a3, v0, v1, v2, v3]
-  | .arenaReadWord c ok oe a v => pushU32s (ba.push 22) [c, ok, oe, a, v]
-  | .hash64 c ok oe ins outs => pushU32s (pushU32s (pushU32s (ba.push 23) [c, ok, oe]) ins) outs
-  | .subcall c po pf ps ce cem cal cid a0 a1 r0 fo st nf ns nob nom =>
-    pushU32s (ba.push 24) [c, po, pf, ps, ce, cem, cal, cid, a0, a1, r0, fo, st, nf, ns, nob, nom]
+/-- One effect: a tag byte and its words. -/
+private def encodeEffect (ba : ByteArray) : Effect → ByteArray
+  | .call p =>
+    pushU32s (ba.push 0) [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status]
+  | .read en addr f s => pushU32s (ba.push 1) [en, addr, f, s]
+  | .alloc en ptr cells =>
+    cells.foldl (fun acc c => pushU32s acc [c.1, c.2.1, c.2.2]) (pushU32s (ba.push 2) [en, ptr, cells.length])
+  | .hash en ins outs => pushU32List (pushU32List (pushU32 (ba.push 3) en) ins) outs
+  | .mul a b lo hi => pushU32s (ba.push 4) [a, b, lo, hi]
 
+/-- A region: id, name, cost, its `WPRG` circuit, the record words
+`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, and its effects in program order. -/
 private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray :=
-  let ba := pushU64Nat ba r.regionId
-  let ba := pushString ba r.name
-  let ba := pushU64Nat ba r.cost
+  let ba := pushU64Nat ba r.src.regionId
+  let ba := pushString ba r.src.name
+  let ba := pushU64Nat ba r.src.cost
   let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
-  let ba := pushU32s ba
-    [ r.enWord, r.regionIdWord, r.callIdWord, r.arg0Word, r.arg1Word, r.fuelInWord,
-      r.ret0Word, r.fuelOutWord, r.statusWord,
-      r.epilogueRawRet0, r.epilogueCurFuel, r.epilogueCurStatus, r.epilogueOofMask ]
-  let ba := pushU32List ba r.oracleWords
-  let ba := r.subcalls.foldl (fun acc sc =>
-    pushU32s acc [sc.enWord, sc.calleeWord, sc.callIdWord, sc.arg0Word, sc.arg1Word,
-      sc.fuelInWord, sc.ret0Word, sc.fuelOutWord, sc.statusWord])
-    (pushU32 ba r.subcalls.length)
-  let ba := r.arenaReads.foldl (fun acc ar =>
-    pushU32s acc [ar.enWord, ar.addrWord, ar.valWord])
-    (pushU32 ba r.arenaReads.length)
-  let ba := r.hashOps.foldl (fun acc ho =>
-    pushU32s (pushU32s (pushU32 acc ho.enWord) ho.inWords) ho.outWords)
-    (pushU32 ba r.hashOps.length)
-  r.body.foldl encodeBodyOp (pushU32 ba r.body.length)
+  let ba := pushU32s ba [wEn, wRegion, wArg0, wArg1, wFuelIn, r.ret0Word, r.fuelOutWord, r.statusWord]
+  r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
 
-/-- Encode a `SemBook` into canonical `SVB1` binary bytes (each region embeds canonical Lean `WPRG` v1 bytes). -/
+/-- Encode a `SemBook` into canonical `SVB2` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
 def encodeSemBook (book : SemBook) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x31] -- "SVB1"
-  let ba := pushU32 magic 1
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x32] -- "SVB2"
+  let ba := pushU32 magic 2
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
@@ -1960,7 +2372,7 @@ def allInfraWprgArtifacts : List (String × WordCircuit) :=
     ("entry_arenahash_plain.wprog", entryArenaHashPlain),
     ("entry_arenahash_oblivious.wprog", entryArenaHashOblivious) ]
 
-/-- All 7 `SemVm` program book `SVB1` artifacts emitted into `artifacts/sem_vm/`. -/
+/-- All 7 `SemVm` program book `SVB2` artifacts emitted into `artifacts/sem_vm/`. -/
 def allSemBookArtifacts : List (String × SemBook) :=
   [ ("recursive_tree.sembook", recursiveTreeBook),
     ("lazy_merkle_loop.sembook", lazyMerkleLoopBook),
@@ -1970,7 +2382,7 @@ def allSemBookArtifacts : List (String × SemBook) :=
     ("oblivious_branch_loop.sembook", obliviousBranchLoopBook),
     ("secret_trip_count.sembook", secretTripCountBook) ]
 
-/-! ## 7. `WordCompile` Pure-Region Bridge, Concrete Specs, `WPRG` Roundtrips & Negative Teeth -/
+/-! ## 7. `WordCompile` Pure-Region Bridge, `WPRG` Roundtrips & Negative Teeth -/
 
 /-- Pure 64-bit `WordCompile` region for `leaf_transform`: `(x + x + x) ^ (x >> 2)`. -/
 def leafTransformWordRegion : Region 1 1 :=
@@ -2007,13 +2419,23 @@ theorem tooth_wprg_roundtrip_entryArenaHashOblivious :
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, ?_⟩
   decide
 
-/-- Negative tooth: the `en ∈ {0, 1}` row of the region preamble rejects non-boolean `en = 2`. -/
-theorem tooth_enBoolRow_rejects_en2 (w : Nat → BitVec 64) (h0 : w 0 = 2#64) :
-    ¬ (enBoolRow 0).Sat w := by
+/-- Negative tooth: the preamble's `en` row rejects `en = 1` (bit 0 set, not a mask), so a lane
+is enabled only with `en = !0`. -/
+theorem tooth_en_row_rejects_en1 (w : Nat → BitVec 64) (h0 : w wEn = 1#64) :
+    ¬ (WordAndRow.eqLin (WordLin.word wEn) (WordLin.shift wEn (.sar 63))).Sat w := by
   intro hsat
-  have hb := (enBoolRow_sat_iff 0 w).mp hsat
-  rw [h0] at hb
-  rcases hb with h | h <;> exact absurd h (by decide)
+  have h := (WordAndRow.sat_eqLin_iff _ _ w).mp hsat
+  simp only [WordLin.eval_word, WordLin.eval_shift, eval_sar63, h0] at h
+  exact absurd h (by decide)
+
+/-- Negative tooth: a disabled call port's pin rejects a nonzero child status (`en = 0`,
+`status = 1`): a call that did not run cannot fail the caller. -/
+theorem tooth_disabled_pin_rejects_status (enL : WordLin) (o : Nat) (w : Nat → BitVec 64)
+    (hen : enL.eval w = 0#64) (ho : w o = 1#64) : ¬ (pinRow enL o WordLin.zero).Sat w := by
+  intro h
+  have := pinRow_sat0 h hen
+  rw [ho] at this
+  exact absurd this (by decide)
 
 /-- Negative tooth: `entryRetWordPlain` rejects forged `settled_root ≠ pre_root` when `status = 1` (`OutOfFuel`). -/
 theorem tooth_entry_rejects_forged_revert (w : Nat → BitVec 64)
@@ -2041,16 +2463,16 @@ theorem tooth_entry_oblivious_rejects_over_budget (w : Nat → BitVec 64)
   rw [hin, hout, henv] at hle
   exact absurd hle (by decide)
 
-/-- Negative tooth: `entryArenaHashPlain` rejects aliased `ret0 = 2^30` when `status = 0` (`Ok`). -/
-theorem tooth_entry_arena_rejects_alias_ptr (w : Nat → BitVec 64)
-    (hst : w entryWStatus = 0#64)
-    (hbad : w entryWRet0 = (1#64 <<< 30)) :
+/-- Negative tooth: `entryArenaHashPlain` rejects a root record whose second cell is not `ret0 ^ 1`
+(`ret0 = 6`, second cell `8`). -/
+theorem tooth_entry_arena_rejects_wrong_second_cell (w : Nat → BitVec 64)
+    (hr : w entryWRet0 = 6#64) (h1 : w (entryWRet1 false) = 8#64) :
     ¬ entryArenaHashPlain.Sat w := by
   intro hsat
   have ⟨_, _, _, hRoot, _⟩ := entryCircuit_sound .arenaHashPtr false w hsat
-  have hlt := hRoot.1 hst
-  rw [hbad] at hlt
-  exact absurd hlt (by decide)
+  simp only at hRoot
+  rw [hr, h1] at hRoot
+  exact absurd hRoot (by decide)
 
 /-- Negative tooth: `entryRetWordPlain` rejects invalid `status = 3`. -/
 theorem tooth_entry_rejects_invalid_status3 (w : Nat → BitVec 64) (hst : w entryWStatus = 3#64) :
@@ -2062,7 +2484,13 @@ theorem tooth_entry_rejects_invalid_status3 (w : Nat → BitVec 64) (hst : w ent
 
 /-- `dynamicDispatchBook` emits `1` `IntMul64Row` in `contract_mul64` (`R_2`). -/
 theorem tooth_dynamicDispatch_mul_row_count :
-    (dynamicDispatchBook.regions[2]?).map (fun r => r.circuit.mulRows.length) = some 1 := rfl
+    (dynamicDispatchBook.regions[2]?).map (fun r => r.circuit.mulRows.length) = some 1 := by
+  decide +kernel
+
+/-- The two hot regions fit a 64-word lane. -/
+theorem hot_regions_fit_64 :
+    (SemReg.compile evalTreeSrc).circuit.numWords ≤ 64 ∧ (SemReg.compile merkleStepSrc).circuit.numWords ≤ 64 := by
+  decide +kernel
 
 /-- Write all 6 fixed infrastructure `.wprog` files and all 7 `.sembook` files into `outDir`. -/
 def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
@@ -2077,6 +2505,8 @@ def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
     let path := s!"{outDir}/{fname}"
     IO.FS.writeBinFile path bytes
     IO.println s!"SEMBOOK {path} (name={book.name}, regions={book.regions.length}, bytes={bytes.size})"
+    for r in book.regions do
+      IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, mulRows={r.circuit.mulRows.length}, effects={r.effects.length}"
 
 end PanZk.Zkvm.SemVmRegionsEmit
 
@@ -2086,6 +2516,24 @@ end PanZk.Zkvm.SemVmRegionsEmit
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.entryCircuit_sound
 
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.borrow64_diff
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.preamble_rows_sound
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.good_step
+
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_epilogue_sound
 
-#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.subcall_fuel_descent_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_calls_fuel_strict
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_call_en
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_disabled
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.allSemBooks_costs
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.hot_regions_fit_64
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.tooth_en_row_rejects_en1
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.tooth_entry_arena_rejects_wrong_second_cell
