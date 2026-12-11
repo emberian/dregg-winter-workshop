@@ -75,18 +75,19 @@
 //! in the proof. The prover's running time is not: building `access` skips disabled ports (unlike
 //! [`crate::channel::ChannelZkCo`]'s constant-time oblivious mode).
 
-use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval};
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::zk_bitpcs::eq_spans_gf320;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
+use dsig_field::sumcheck::pair_products;
 use dsig_field::{Field, par};
 
 use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{
     BIT_VARS, LinkHost, LinkTarget, PointerLinkCo, bits_point, chunk_mask, compress, entry_table, fill_link_pointers,
-    mirror_pi, part_columns,
+    mirror_pi, part_lanes, part_values, scaled_lut,
 };
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
@@ -451,11 +452,14 @@ impl PointerLinkZkCo {
 struct LinkOracle<'a> {
     co: &'a PointerLinkZkCo,
     coins: &'a Coins,
+    /// The table's data words (each part's columns are read at `r_<w_k` for the finals).
+    layout: &'a Layout,
+    words: &'a [u64],
+    eq_b: Vec<BinExt>,
     round: usize,
-    /// Entry phase: `access` and `M`; each part's columns (evaluated at `r_<w_k` for the finals).
+    /// Entry phase: `access` and `M`.
     access: Vec<BinExt>,
     m: Vec<BinExt>,
-    part_cols: Vec<Vec<Vec<BinExt>>>,
     /// After the entry phase: `T_kc~(r_<w_k)` (part-major) and the part selectors at `r`.
     t_r: Vec<BinExt>,
     sel: Vec<BinExt>,
@@ -480,23 +484,12 @@ struct LinkOracle<'a> {
 }
 
 impl LinkOracle<'_> {
+    /// `sum_j access(j) M(j)` at the nodes `0, 1, x_2` from one SIMD pass of pair products:
+    /// `s2 = s0 + x_2 (s0 + s1 + c2) + x_2^2 c2` with `c2 = sum (a0 + a1)(m0 + m1)`.
     fn entry_round(&self) -> Vec<BinExt> {
         let x2 = BinExt::domain_node(2);
-        let half = self.access.len() / 2;
-        let (a, m) = (&self.access, &self.m);
-        let [s0, s1, s2] = par::fold_range(
-            half,
-            1 << 10,
-            || [BinExt::ZERO; 3],
-            |mut acc, j| {
-                let (a0, a1, m0, m1) = (a[2 * j], a[2 * j + 1], m[2 * j], m[2 * j + 1]);
-                acc[0] ^= a0 * m0;
-                acc[1] ^= a1 * m1;
-                acc[2] ^= lerp(a0, a1, x2) * lerp(m0, m1, x2);
-                acc
-            },
-            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
-        );
+        let [s0, s1, c2] = pair_products(&self.access, &self.m);
+        let s2 = s0 ^ (x2 * (s0 ^ s1 ^ c2)) ^ (x2 * x2 * c2);
         let kc = self.k_const * self.c0;
         vec![s0 ^ kc, s1, s2 ^ (kc * (BinExt::ONE ^ x2))]
     }
@@ -602,8 +595,7 @@ impl LinkOracle<'_> {
             .target
             .parts
             .iter()
-            .zip(&self.part_cols)
-            .flat_map(|(p, cols)| cols.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect::<Vec<_>>())
+            .flat_map(|p| part_values(p, &part_lanes(self.layout, self.words, p, r), &self.eq_b))
             .collect();
         let mut cols_r = BinExt::ZERO;
         for (k, &sk) in self.sel.iter().enumerate() {
@@ -773,6 +765,7 @@ impl ZkCoProver for PointerLinkZkCo {
         let ((w, first), d, nc, pp) = (tg.placement(), self.d(), tg.coords(), self.per_port());
         let words = table.data_words;
         let eq_b = eq_table(&coins.tau_b);
+        let lut_b = scaled_lut(&eq_b, BinExt::ONE);
         let es: Vec<[Vec<BinExt>; 2]> = (0..d)
             .map(|i| {
                 let [_, s, s1] = self.chunk_points(i, &vec![BinExt::ZERO; w], &coins.s);
@@ -801,7 +794,7 @@ impl ZkCoProver for PointerLinkZkCo {
                     tabs[b][lane] = BinExt::from_bit(en);
                     let mut val = BinExt::ZERO;
                     for (c, x) in port.coord_words().enumerate() {
-                        let v = compress(&eq_b, lw[x]);
+                        let v = lut_b.eval(lw[x]);
                         tabs[b + 1 + c][lane] = v;
                         val ^= coins.gamma[c] * v;
                     }
@@ -838,8 +831,7 @@ impl ZkCoProver for PointerLinkZkCo {
         }
 
         // Entry tables.
-        let part_cols = part_columns(tg, layout, words, &eq_b);
-        let m = entry_table(tg, &part_cols, &first, w, &coins.gamma, &eq_b);
+        let m = entry_table(tg, layout, words, &first, w, &coins.gamma, &eq_b);
 
         // Blinding values: chunk `i` of `blind_seg` at `sigma`.
         let n_finals = Self::count_finals(tg, &self.hosts, d);
@@ -855,10 +847,12 @@ impl ZkCoProver for PointerLinkZkCo {
         let mut oracle = LinkOracle {
             co: self,
             coins: &coins,
+            layout,
+            words,
+            eq_b,
             round: 0,
             access,
             m,
-            part_cols,
             t_r: Vec::new(),
             sel: Vec::new(),
             k_const,

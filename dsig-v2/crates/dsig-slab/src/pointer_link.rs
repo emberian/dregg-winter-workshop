@@ -69,12 +69,13 @@
 
 use std::collections::HashMap;
 
-use dsig_binfield::poly::{eq_at_index, mle_eval};
+use dsig_binfield::pcs::lane_evals_strided;
+use dsig_binfield::poly::{WordBitMap, eq_at_index};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::par;
-use dsig_field::poly::{eq_eval, eq_table};
+use dsig_field::poly::{eq_eval, eq_table, fold};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_field::sumcheck::{pair_products, prove_multivariate_with, transcript_channel, verify_rounds};
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
@@ -469,26 +470,46 @@ impl SegClaims {
 }
 
 /// `m(x) = sum_j eq(shared, j) bit(x_low | j << lo | x_high << (lo + k))` over the free variables
-/// `x = x_low | x_high << lo` of a segment: one pass over its bits.
-fn fold_shared(seg: &[u64], g: &SegClaims) -> Vec<BinExt> {
-    let (lo, k) = (g.lo, g.shared.len());
-    let eq_s = eq_table(&g.shared);
-    let bit = |pos: usize| (seg[pos >> 6] >> (pos & 63)) & 1 == 1;
-    let mut m = vec![BinExt::ZERO; 1 << g.free_vars()];
-    par::for_each_chunk_mut(&mut m, 1 << 10, |off, part| {
-        for (i, out) in part.iter_mut().enumerate() {
-            let x = off + i;
-            let base = (x & ((1 << lo) - 1)) | ((x >> lo) << (lo + k));
-            let mut acc = BinExt::ZERO;
-            for (j, &e) in eq_s.iter().enumerate() {
-                if bit(base | (j << lo)) {
-                    acc ^= e;
-                }
-            }
-            *out = acc;
+/// `x = x_low | x_high << lo` of a segment of `vars` variables whose block `lo .. lo + k` is bound
+/// to `shared`: for each `x_high` and each word `q` of `x_low`, the 64 lane values of the words
+/// `q | j << (lo - 6) | x_high << (lo - 6 + k)` at `shared` ([`lane_evals_strided`], one pass over
+/// the segment's words, `2^(lo - 6)` interleaved word columns at a time).
+pub(crate) fn fold_shared(seg: &[u64], vars: usize, lo: usize, shared: &[BinExt]) -> Vec<BinExt> {
+    let k = shared.len();
+    debug_assert!(lo >= BIT_VARS && vars >= lo + k && seg.len() == 1 << (vars - BIT_VARS));
+    let stride = 1usize << (lo - BIT_VARS);
+    let mut m = vec![BinExt::ZERO; 1 << (vars - k)];
+    for h in 0..1usize << (vars - lo - k) {
+        let base = h << (lo - BIT_VARS + k);
+        let lanes = lane_evals_strided(1 << k, stride, |i| seg[base + i], shared);
+        for (q, s) in lanes.iter().enumerate() {
+            m[(h << lo) | (q << BIT_VARS)..][..64].copy_from_slice(s);
         }
-    });
+    }
     m
+}
+
+/// The index sum-check `sum_j access(j) M(j)`: the messages of [`prove_multivariate_with`] on
+/// `[access, M]` with `f = v0 v1` and degree 2, `[h(0), h(x_2)]` at the domain node `x_2`, from
+/// one SIMD pass of pair products per round (`h(0) = sum a0 m0`, `h(1) = sum a1 m1`,
+/// `c2 = sum (a0 + a1)(m0 + m1)`, so `h(x_2) = h(0) + x_2 (h(0) + h(1) + c2) + x_2^2 c2`).
+/// Returns the point and `[access~(r), M~(r)]`.
+fn prove_index(
+    mut a: Vec<BinExt>,
+    mut m: Vec<BinExt>,
+    mut send: impl FnMut(&[BinExt]) -> BinExt,
+) -> (Vec<BinExt>, [BinExt; 2]) {
+    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+    let mut point = Vec::with_capacity(a.len().trailing_zeros() as usize);
+    while a.len() > 1 {
+        let [h0, h1, c2] = pair_products(&a, &m);
+        let h2 = h0 ^ (x2 * (h0 ^ h1 ^ c2)) ^ (x2 * x2 * c2);
+        let r = send(&[h0, h2]);
+        a = fold(&a, r);
+        m = fold(&m, r);
+        point.push(r);
+    }
+    (point, [a[0], m[0]])
 }
 
 /// Write every pointer word of `hosts` from the host and target words already in `words` (see
@@ -526,43 +547,62 @@ pub(crate) fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[u
     }
 }
 
-/// Per part and column, the compressed column `T_kc,tau(j) = sum_b eq(tau_b, b) T_kc(j)_b` over the
-/// part's entries.
-pub(crate) fn part_columns(t: &LinkTarget, layout: &Layout, words: &[u64], eq_b: &[BinExt]) -> Vec<Vec<Vec<BinExt>>> {
-    t.parts
-        .iter()
-        .map(|p| {
-            let seg = &words[layout.word_range(p.seg)];
-            (0..p.columns.len()).map(|c| (0..1usize << p.entry_vars).map(|j| compress(eq_b, seg[p.word_of(c, j)])).collect()).collect()
-        })
-        .collect()
+/// `sum_b weights[b] bit_b(word)` for `weights = scale * eq_b` (byte tables, [`WordBitMap`]).
+pub(crate) fn scaled_lut(eq_b: &[BinExt], scale: BinExt) -> WordBitMap {
+    WordBitMap::new(&core::array::from_fn(|b| scale * eq_b[b]))
 }
 
 /// `M(j) = sum_c gamma_c T_c,tau(j) (+ gamma_a idx_tau(j))` over the `2^w` entries: the parts at
-/// their offsets, zero records elsewhere.
+/// their offsets, zero records elsewhere. Each coordinate of an entry is one byte-table read of
+/// its word ([`scaled_lut`] of `gamma_c eq(tau_b, .)`); no column is materialized.
 pub(crate) fn entry_table(
     t: &LinkTarget,
-    part_cols: &[Vec<Vec<BinExt>>],
+    layout: &Layout,
+    words: &[u64],
     first: &[usize],
     w: usize,
     gamma: &[BinExt],
     eq_b: &[BinExt],
 ) -> Vec<BinExt> {
     let ncol = t.columns();
+    let luts: Vec<WordBitMap> = gamma.iter().map(|&g| scaled_lut(eq_b, g)).collect();
     let mut m = vec![BinExt::ZERO; 1 << w];
-    for (cols, &f) in part_cols.iter().zip(first) {
-        for (c, col) in cols.iter().enumerate() {
-            for (j, &v) in col.iter().enumerate() {
-                m[f + j] ^= gamma[c] * v;
+    for (p, &f) in t.parts.iter().zip(first) {
+        let seg = &words[layout.word_range(p.seg)];
+        par::for_each_chunk_mut(&mut m[f..f + (1 << p.entry_vars)], 1 << 12, |off, out| {
+            for (i, o) in out.iter_mut().enumerate() {
+                let j = off + i;
+                *o = (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j)]));
             }
-        }
+        });
     }
     if t.indexed {
-        for (j, x) in m.iter_mut().enumerate() {
-            *x ^= gamma[ncol] * compress(eq_b, j as u64);
-        }
+        par::for_each_chunk_mut(&mut m, 1 << 12, |off, out| {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o ^= luts[ncol].eval((off + i) as u64);
+            }
+        });
     }
     m
+}
+
+/// Part `p`'s [`fold_shared`] at its entry point `r_<w_p`: its segment's lane values over the
+/// slot and high variables.
+pub(crate) fn part_lanes(layout: &Layout, words: &[u64], p: &TargetPart, r: &[BinExt]) -> Vec<BinExt> {
+    fold_shared(&words[layout.word_range(p.seg)], layout.segment(p.seg).vars, p.slot_vars, &r[..p.entry_vars])
+}
+
+/// `T_pc,tau~(r_<w_p)` per column of part `p` from its [`part_lanes`]: column `c`'s 64 lane
+/// values weighted by `eq(tau_b, .)`.
+pub(crate) fn part_values(p: &TargetPart, lanes: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
+    let (s, w) = (p.slot_vars, p.entry_vars);
+    p.columns
+        .iter()
+        .map(|&base| {
+            let at = ((base >> (s + w)) << s) | (base & ((1 << s) - 1));
+            lanes[at..at + 64].iter().zip(eq_b).fold(BinExt::ZERO, |acc, (&l, &e)| acc ^ (l * e))
+        })
+        .collect()
 }
 
 impl PointerLinkCo {
@@ -786,9 +826,10 @@ impl PointerLinkCo {
         ]
     }
 
-    fn prove_batch(table: &Bits<'_>, g: &SegClaims, t: &mut BinTranscript) -> (ClaimBatchProof, Claim) {
+    /// `m`: the segment's [`fold_shared`] at the claims' shared block, when the caller has it.
+    fn prove_batch(table: &Bits<'_>, g: &SegClaims, m: Option<Vec<BinExt>>, t: &mut BinTranscript) -> (ClaimBatchProof, Claim) {
         let beta = t.challenge_ext();
-        let m = fold_shared(table.segment(g.seg), g);
+        let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
         let mut rounds = Vec::with_capacity(g.free_vars());
         let (x, fin) = prove_multivariate_with(
             vec![g.weights(beta), m],
@@ -833,9 +874,10 @@ impl CoProver for PointerLinkCo {
         };
 
         // The coordinates of a port, compressed, and the entries its pointer selects.
-        let port_value = |lw: &[u64], port: &LinkPort| {
-            port.coord_words().zip(&coins.gamma).fold(BinExt::ZERO, |acc, (x, &g)| acc ^ (g * compress(&eq_b, lw[x])))
-        };
+        let coord_luts: Vec<WordBitMap> = coins.gamma.iter().map(|&g| scaled_lut(&eq_b, g)).collect();
+        let lut_b = scaled_lut(&eq_b, BinExt::ONE);
+        let port_value =
+            |lw: &[u64], port: &LinkPort| port.coord_words().zip(&coord_luts).fold(BinExt::ZERO, |acc, (x, l)| acc ^ l.eval(lw[x]));
         let mut rv = BinExt::ZERO;
         let mut access = vec![BinExt::ZERO; 1 << w];
         for (k, h) in self.hosts.iter().enumerate() {
@@ -868,32 +910,23 @@ impl CoProver for PointerLinkCo {
         lap("link/access");
 
         // Index side: `access` and `M`; each part's columns `T_kc,tau` for their values at `r`.
-        let part_cols = part_columns(tg, table.layout, table.words, &eq_b);
-        let m = entry_table(tg, &part_cols, &first, w, &coins.gamma, &eq_b);
+        let m = entry_table(tg, layout, table.words, &first, w, &coins.gamma, &eq_b);
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
-        let (r, fin) = prove_multivariate_with(
-            vec![access, m],
-            2,
-            |v: &[BinExt]| v[0] * v[1],
-            transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds),
-        );
+        let (r, fin) = prove_index(access, m, transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
-        let t_vals: Vec<BinExt> = tg
-            .parts
-            .iter()
-            .zip(&part_cols)
-            .flat_map(|(p, cols)| cols.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect::<Vec<_>>())
-            .collect();
+        // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
+        let lanes: Vec<Vec<BinExt>> = tg.parts.iter().map(|p| part_lanes(layout, table.words, p, &r)).collect();
+        let t_vals: Vec<BinExt> = tg.parts.iter().zip(&lanes).flat_map(|(p, l)| part_values(p, l, &eq_b)).collect();
         debug_assert_eq!(fin[1], self.entry_eval(&coins, &eq_b, &t_vals, &r));
         t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
         t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
         lap("link/part-evals");
         let mut claims = Vec::new();
         let mut target_batches = Vec::with_capacity(tg.parts.len());
-        for g in self.target_claims(layout, &coins, &r, &t_vals) {
-            let (b, c) = Self::prove_batch(table, &g, t);
+        for (g, m) in self.target_claims(layout, &coins, &r, &t_vals).iter().zip(lanes) {
+            let (b, c) = Self::prove_batch(table, g, Some(m), t);
             target_batches.push(b);
             claims.push(c);
         }
@@ -921,7 +954,7 @@ impl CoProver for PointerLinkCo {
                 for (p, port) in h.ports.iter().enumerate() {
                     tabs[1 + p][lane] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
                     for (c, x) in port.coord_words().enumerate() {
-                        tabs[o_coord + p * nc + c][lane] = compress(&eq_b, lw[x]);
+                        tabs[o_coord + p * nc + c][lane] = lut_b.eval(lw[x]);
                     }
                     let pw = ptrs[lane * ptr_lane_words + p];
                     for (i, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
@@ -974,8 +1007,8 @@ impl CoProver for PointerLinkCo {
                 ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
             };
             let [host_g, ptr_g] = self.row_claims(&coins, k, &r, &rho, &hp);
-            let (hb, hc) = Self::prove_batch(table, &host_g, t);
-            let (pb, pc) = Self::prove_batch(table, &ptr_g, t);
+            let (hb, hc) = Self::prove_batch(table, &host_g, None, t);
+            let (pb, pc) = Self::prove_batch(table, &ptr_g, None, t);
             claims.extend([hc, pc]);
             (hp.host_batch, hp.ptr_batch) = (hb, pb);
             hosts.push(hp);

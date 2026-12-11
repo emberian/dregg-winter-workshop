@@ -966,25 +966,41 @@ fn prove_product_sumcheck_gf64(
 
 /// The 64 lane evaluations `s_u = m~(u, z_hi) = sum_y eq(z_hi, y) bit_u(word(y))` of a packed bit
 /// table of `n_words = 2^z_hi.len()` words. A table point `z` has `m~(z) = sum_u eq(z[..6], u) s_u`.
-///
-/// One pass over the blocks of `lo_len` words on which `eq(z_hi, .)` does not vanish
-/// ([`StreamingEq`]: `eq(z_hi, y) = lo(y mod lo_len) scale(y / lo_len)`). Within a block the
-/// words are read 4 at a time through a 16-entry subset table of `lo` per group position, built
-/// once; all-zero groups are skipped, and the block's 64 sums are multiplied by its scale once.
+/// The one-word-per-row case of [`lane_evals_strided`].
 pub fn lane_evals(n_words: usize, word: impl Fn(usize) -> u64 + Sync, z_hi: &[BinExt]) -> [BinExt; 64] {
+    lane_evals_strided(n_words, 1, word, z_hi)[0]
+}
+
+/// For each `q < stride`, the 64 lane evaluations `s_qu = sum_y eq(z_hi, y) bit_u(word(y stride + q))`
+/// over `n_rows = 2^z_hi.len()` rows of `stride` words: the lane values of `stride` interleaved
+/// bit tables at one point (the words of a record slot, of a host lane), read in one pass.
+///
+/// One pass over the blocks of `lo_len` rows on which `eq(z_hi, .)` does not vanish
+/// ([`StreamingEq`]: `eq(z_hi, y) = lo(y mod lo_len) scale(y / lo_len)`). Within a block the
+/// rows are read 4 at a time through a 16-entry subset table of `lo` per group position, built
+/// once; all-zero groups are skipped, and each block's sums are multiplied by its scale once.
+pub fn lane_evals_strided(
+    n_rows: usize,
+    stride: usize,
+    word: impl Fn(usize) -> u64 + Sync,
+    z_hi: &[BinExt],
+) -> Vec<[BinExt; 64]> {
     const G: usize = 4;
-    assert_eq!(n_words, 1usize << z_hi.len(), "one word per point of the high cube");
+    assert_eq!(n_rows, 1usize << z_hi.len(), "one row per point of the high cube");
+    assert!(stride >= 1, "at least one word per row");
     let eq_hi = StreamingEq::new(z_hi);
     let lo = eq_hi.lo_table();
     let lo_len = lo.len();
     if lo_len < G {
-        let mut acc = [BinExt::ZERO; 64];
-        for y in 0..n_words {
+        let mut acc = vec![[BinExt::ZERO; 64]; stride];
+        for y in 0..n_rows {
             let e = eq_hi.eval_at(y);
-            let mut w = word(y);
-            while w != 0 {
-                acc[w.trailing_zeros() as usize] ^= e;
-                w &= w - 1;
+            for (q, a) in acc.iter_mut().enumerate() {
+                let mut w = word(y * stride + q);
+                while w != 0 {
+                    a[w.trailing_zeros() as usize] ^= e;
+                    w &= w - 1;
+                }
             }
         }
         return acc;
@@ -996,43 +1012,53 @@ pub fn lane_evals(n_words: usize, word: impl Fn(usize) -> u64 + Sync, z_hi: &[Bi
             tab[m] = tab[m & (m - 1)] ^ lo[G * g + m.trailing_zeros() as usize];
         }
     }
-    par::fold_range(
-        n_words / lo_len,
+    // Per worker: the running sums, and one block's partial sums with their nonzero flags.
+    let fresh = || (vec![[BinExt::ZERO; 64]; stride], vec![[BinExt::ZERO; 64]; stride], vec![false; stride]);
+    let (acc, _, _) = par::fold_range(
+        n_rows / lo_len,
         1,
-        || [BinExt::ZERO; 64],
-        |mut acc, blk| {
+        fresh,
+        |(mut acc, mut part, mut any), blk| {
             let scale = eq_hi.block_scale(blk);
             if scale == BinExt::ZERO {
-                return acc;
+                return (acc, part, any);
             }
             let base = blk * lo_len;
-            let mut part = [BinExt::ZERO; 64];
-            let mut any = false;
+            part.iter_mut().for_each(|p| *p = [BinExt::ZERO; 64]);
+            any.iter_mut().for_each(|a| *a = false);
             for (g, tab) in tabs.iter().enumerate() {
-                let w: [u64; G] = core::array::from_fn(|k| word(base + G * g + k));
-                if w.iter().all(|&x| x == 0) {
-                    continue;
-                }
-                any = true;
-                for (u, slot) in part.iter_mut().enumerate() {
-                    let m = ((w[0] >> u) & 1) | (((w[1] >> u) & 1) << 1) | (((w[2] >> u) & 1) << 2) | (((w[3] >> u) & 1) << 3);
-                    *slot ^= tab[m as usize];
-                }
-            }
-            if any {
-                for (a, p) in acc.iter_mut().zip(&part) {
-                    *a ^= scale * *p;
+                let row = base + G * g;
+                for q in 0..stride {
+                    let w: [u64; G] = core::array::from_fn(|k| word((row + k) * stride + q));
+                    if w.iter().all(|&x| x == 0) {
+                        continue;
+                    }
+                    any[q] = true;
+                    for (u, slot) in part[q].iter_mut().enumerate() {
+                        let m = ((w[0] >> u) & 1) | (((w[1] >> u) & 1) << 1) | (((w[2] >> u) & 1) << 2) | (((w[3] >> u) & 1) << 3);
+                        *slot ^= tab[m as usize];
+                    }
                 }
             }
-            acc
+            for q in 0..stride {
+                if any[q] {
+                    for (a, p) in acc[q].iter_mut().zip(&part[q]) {
+                        *a ^= scale * *p;
+                    }
+                }
+            }
+            (acc, part, any)
         },
-        |mut a, b| {
-            for u in 0..64 {
-                a[u] ^= b[u];
+        |(mut a, p, f), (b, _, _)| {
+            for (x, y) in a.iter_mut().zip(&b) {
+                for u in 0..64 {
+                    x[u] ^= y[u];
+                }
             }
-            a
+            (a, p, f)
         },
-    )
+    );
+    acc
 }
 
 enum OpenPow<'a> {
