@@ -813,6 +813,22 @@ impl RowBinExtRegion {
         Ok(())
     }
 
+    /// Every `(lane, row)` whose row equation fails (the zero tails are [`Self::check_witness`]'s).
+    pub fn violations(&self, seg_words: &[u64]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (ri, row) in self.rows.iter().enumerate() {
+            for l in row.active_start..row.active_start + row.active_count {
+                let va = Self::eval_lin_words(&row.a, seg_words, self.slot_vars, l);
+                let vb = Self::eval_lin_words(&row.b, seg_words, self.slot_vars, l);
+                let vc = Self::eval_lin_words(&row.c, seg_words, self.slot_vars, l);
+                if (va * vb) ^ vc != BinExt::ZERO {
+                    out.push((l, ri));
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn append_digest_bytes(&self, out: &mut Vec<u8>) {
         let (t_start, t_end) = self.tail_lane_range();
         for x in [self.seg.0, self.lane_vars, self.slot_vars, self.min_row_vars, t_start, t_end, self.rows.len()] {

@@ -50,6 +50,7 @@ pub mod circuit_layout;
 pub mod circuit_vm;
 pub mod fft_gkr;
 pub mod gadgets;
+pub mod keccak_gkr;
 pub mod nft_step;
 pub mod receipt_step;
 pub mod ring_frob_gkr;
