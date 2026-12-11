@@ -76,8 +76,8 @@ use crate::simd_jit::CompiledWordWitness;
 
 const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v4";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v4";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v5";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v5";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v6";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v6";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM4";
@@ -2197,8 +2197,9 @@ impl SemVmProgram {
     /// Arena ports are `(en, addr, val)`; hash ports `(en, in[0..8], out[0..4])`, which only regions
     /// have; call ports (the entry's root call and every subcall) read the 9-word activation record
     /// of [`Self::exec_parts`] with `en` as its first value. In the hiding mode (`zk`) a host is a [`WordAndZkCo`] segment: its data half holds the
-    /// lanes (`2^max(lv + wv, 6)` words, so a region may have zero-filled `en = 0` lanes past its
-    /// `2^lv`) and its blinding half, which the link never reads, is the segment's top variable.
+    /// lanes (`2^max(lv + wv, 6)` words, so a region host may have lanes past its `2^lv` that no
+    /// circuit constrains: their ports only read, and no target part includes them) and its
+    /// blinding half, which the link never reads, is the segment's top variable.
     fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<LinkHostSpec> {
         let arena = |reads: &[ArenaQueryPort]| -> Vec<LinkPort> {
             reads.iter().map(|p| LinkPort::indexed(p.en_word, p.addr_word, p.val_word)).collect()
@@ -2287,9 +2288,14 @@ impl SemVmProgram {
     /// The exec link's target: one part per active region, whose records are its lanes
     /// `(en, region_id, call_id, arg0, arg1, fuel_in, ret0, fuel_out, status)` as
     /// `(segment, entry_vars, slot_vars, column bit offsets)`. A call port reads the activation it
-    /// calls through its pointer (see `notes/pointer-link.md`, section 5). In the hiding mode a part
-    /// has the host geometry of [`Self::link_hosts`] (zero-filled `en = 0` lanes past `2^lv`).
-    fn exec_parts(&self, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<(String, usize, usize, Vec<usize>)> {
+    /// calls through its pointer (see `notes/pointer-link.md`, section 5).
+    ///
+    /// A part is exactly the `2^lv` lanes the region's circuit constrains, in every mode. A hiding
+    /// segment's data half can be larger (`2^max(lv + wv, 6)` words); the words past the lanes
+    /// are constrained by nothing, so a part that reached them would let a call read a record the
+    /// prover wrote freely (`notes/pointer-link.md`, section 8; Lean
+    /// `PanZk.Zkvm.ExecLookup.tooth_unconstrained_lane_forges`).
+    fn exec_parts(&self, region_lane_vars: &[Option<usize>]) -> Vec<(String, usize, usize, Vec<usize>)> {
         self.regions
             .iter()
             .zip(region_lane_vars)
@@ -2297,7 +2303,6 @@ impl SemVmProgram {
             .filter_map(|(k, (r, opt_lv))| {
                 let lv = (*opt_lv)?;
                 let wv = r.system.transparent_word_vars();
-                let lanes = if zk { (lv + wv).max(6) - wv } else { lv };
                 let words = [
                     r.en_word,
                     r.region_id_word,
@@ -2309,7 +2314,7 @@ impl SemVmProgram {
                     r.fuel_out_word,
                     r.status_word,
                 ];
-                Some((format!("r{k}"), lanes, 6 + wv, words.iter().map(|&w| w << 6).collect()))
+                Some((format!("r{k}"), lv, 6 + wv, words.iter().map(|&w| w << 6).collect()))
             })
             .collect()
     }
@@ -2347,7 +2352,7 @@ impl SemVmProgram {
                 LinkTarget::records(vec![TargetPart { seg: id("keccak")?, entry_vars: lh, slot_vars, columns }])
             }
             LinkKind::Exec => LinkTarget::records(
-                self.exec_parts(&shape.region_lane_vars, zk)
+                self.exec_parts(&shape.region_lane_vars)
                     .into_iter()
                     .map(|(seg, entry_vars, slot_vars, columns)| Ok(TargetPart { seg: id(&seg)?, entry_vars, slot_vars, columns }))
                     .collect::<Result<Vec<_>, SemVmError>>()?,
@@ -2417,7 +2422,7 @@ impl SemVmProgram {
                 LinkTarget::records(vec![TargetPart { seg: SegId(0), entry_vars: lh, slot_vars: 6, columns: vec![0; 12] }])
             }
             (LinkKind::Exec, _, _) => LinkTarget::records(
-                self.exec_parts(&shape.region_lane_vars, true)
+                self.exec_parts(&shape.region_lane_vars)
                     .into_iter()
                     .map(|(_, entry_vars, slot_vars, columns)| TargetPart { seg: SegId(0), entry_vars, slot_vars, columns })
                     .collect(),
@@ -2875,7 +2880,7 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         let shape = self.compute_shape(exec, true, false);
-        self.prove_zk_with_shape(exec, &exec.statement, shape, None, profile, seed)
+        self.prove_zk_with_shape(exec, &exec.statement, shape, None, profile, seed, None)
     }
 
     /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
@@ -2907,9 +2912,12 @@ impl SemVmProgram {
             )));
         }
         let pub_stmt = envelope.quantize_statement(self, &exec.statement);
-        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), profile, seed)
+        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), profile, seed, None)
     }
 
+    /// `tamper` edits the table after every segment is filled and before the pointers are derived
+    /// from it: the hiding counterpart of proving a doctored [`SemPlainTable`], for falsifiers.
+    #[allow(clippy::too_many_arguments)]
     fn prove_zk_with_shape(
         &self,
         exec: &SemExecution,
@@ -2918,6 +2926,7 @@ impl SemVmProgram {
         fuel_envelope: Option<u64>,
         profile: BinZkProfile,
         seed: [u8; 32],
+        tamper: Option<&dyn Fn(&Layout, &mut [u64])>,
     ) -> Result<SemVmZkProof, SemVmError> {
         let oblivious = fuel_envelope.is_some();
         self.validate_shape(&shape, true)?;
@@ -3001,6 +3010,10 @@ impl SemVmProgram {
         } else {
             None
         };
+
+        if let Some(f) = tamper {
+            f(layout, &mut data_words);
+        }
 
         // 6. Pointer links: every pointer (once its host and target are filled) and the blinding
         //    segments.
@@ -3876,6 +3889,106 @@ mod tests {
         phantom.region_lane_inputs[pk].push(extra);
         run(&phantom).unwrap();
         link_only(&phantom).unwrap();
+    }
+
+    /// A hiding-mode call may only read a lane its region's circuit constrains
+    /// (Lean `PanZk.Zkvm.ExecLookup.tooth_unconstrained_lane_forges`). A region of `2^lv` lanes of
+    /// `2^wv` words with `lv + wv < 6` leaves unconstrained words in its segment's data half (a
+    /// hiding segment has at least 64 data words). The forger writes a lane-shaped record with a
+    /// return value of its choice there, has the root lane take that value from its call, and
+    /// claims the statement that follows. Every region circuit holds; only the call link's target
+    /// decides. It must not reach past the `2^lv` constrained lanes.
+    #[test]
+    fn a_hiding_call_cannot_read_an_unconstrained_lane() {
+        let prog = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
+        let exec = prog.execute(0, 100, 1, 50, [1, 2, 3, 4], vec![]).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        assert_eq!(exec.activation_counts, vec![1, 1, 0, 2]);
+        let profile = BinZkProfile::Everyday80;
+        let honest = prog.prove_zk(&exec, profile, [5; 32]).unwrap();
+        prog.verify_zk(&exec.statement, profile, &honest).unwrap();
+
+        // The root lane (`dispatch`, region 0) and its call into `branch_even` (region 1): one
+        // activation of 32-word lanes, so the hiding data half has a second, unconstrained lane.
+        let (caller, callee) = (&prog.regions[0], &prog.regions[1]);
+        let wv = callee.system.transparent_word_vars();
+        assert!(wv < 6, "the callee's single lane leaves free words in a 64-word data half");
+        let eval = |inputs: &[u64]| {
+            let mut lane = vec![0u64; caller.jit.lane_stride()];
+            caller.jit.eval_batch(&[inputs], &mut lane);
+            lane
+        };
+        let honest_lane = eval(&exec.region_lane_inputs[0][0]);
+        let port = caller
+            .subcalls
+            .iter()
+            .find(|sc| honest_lane[sc.en_word] == 1 && honest_lane[sc.callee_word] == 1)
+            .expect("the root lane calls branch_even");
+        let ret_input = caller.jit_inputs.iter().position(|&w| w == port.ret0_word).expect("ret0 is an oracle input");
+
+        // The lie: `branch_even` returned 999. The root lane passes that on to its next call
+        // (`countdown_loop`, region 3), so that call is re-run honestly on the forged argument and
+        // its lanes and results replace the honest ones. Every lane then satisfies its region.
+        let input_of = |k: usize, word: usize| prog.regions[k].jit_inputs.iter().position(|&w| w == word).expect("an oracle input");
+        let mut lie = exec.clone();
+        lie.region_lane_inputs[0][0][ret_input] = 999;
+        let after_branch = eval(&lie.region_lane_inputs[0][0]);
+        assert_eq!(after_branch[port.ret0_word], 999);
+        let next = caller
+            .subcalls
+            .iter()
+            .find(|sc| after_branch[sc.en_word] == 1 && after_branch[sc.callee_word] == 3)
+            .expect("the root lane calls countdown_loop");
+        let rerun = prog
+            .execute(3, after_branch[next.arg0_word], after_branch[next.arg1_word], after_branch[next.fuel_in_word], [1, 2, 3, 4], vec![])
+            .unwrap();
+        assert_eq!(rerun.activation_counts[3], exec.activation_counts[3]);
+        let id_input = input_of(3, prog.regions[3].call_id_word);
+        let mut loop_lanes = rerun.region_lane_inputs[3].clone();
+        // The re-run's root activation carries the entry's call id 1; the caller's port names its own.
+        let root = loop_lanes.iter().position(|l| l[id_input] == 1).expect("the re-run's root activation");
+        loop_lanes[root][id_input] = after_branch[next.call_id_word];
+        lie.region_lane_inputs[3] = loop_lanes;
+        lie.region_lane_inputs[0][0][input_of(0, next.ret0_word)] = rerun.statement.ret0;
+        lie.region_lane_inputs[0][0][input_of(0, next.fuel_out_word)] = rerun.statement.fuel_out;
+        lie.region_lane_inputs[0][0][input_of(0, next.status_word)] = rerun.statement.outcome as u64;
+        let forged_lane = eval(&lie.region_lane_inputs[0][0]);
+        for w in [next.en_word, next.callee_word, next.call_id_word, next.arg0_word, next.arg1_word, next.fuel_in_word] {
+            assert_eq!(forged_lane[w], after_branch[w], "the re-run answers the call the lane makes");
+        }
+        lie.statement.ret0 = forged_lane[caller.ret0_word];
+        lie.statement.fuel_out = forged_lane[caller.fuel_out_word];
+        lie.statement.outcome = SemOutcome::from_u64(forged_lane[caller.status_word]).unwrap();
+        assert_eq!((prog.root_mode, lie.statement.outcome), (StateRootMode::RetWord, SemOutcome::Ok));
+        lie.post_root = [lie.statement.ret0, 0, 0, 0];
+        lie.statement.settled_root = lie.post_root;
+        assert_ne!(lie.statement.ret0, exec.statement.ret0, "the forged statement is false");
+
+        // The record the forged call reads, written into the callee's unconstrained second lane.
+        let record = [
+            (callee.en_word, forged_lane[port.en_word]),
+            (callee.region_id_word, forged_lane[port.callee_word]),
+            (callee.call_id_word, forged_lane[port.call_id_word]),
+            (callee.arg0_word, forged_lane[port.arg0_word]),
+            (callee.arg1_word, forged_lane[port.arg1_word]),
+            (callee.fuel_in_word, forged_lane[port.fuel_in_word]),
+            (callee.ret0_word, forged_lane[port.ret0_word]),
+            (callee.fuel_out_word, forged_lane[port.fuel_out_word]),
+            (callee.status_word, forged_lane[port.status_word]),
+        ];
+        let plant = move |layout: &Layout, words: &mut [u64]| {
+            let lane1 = layout.word_range(layout.id("r1").unwrap()).start + (1 << wv);
+            for (w, v) in record {
+                words[lane1 + w] = v;
+            }
+        };
+        let shape = prog.compute_shape(&lie, true, false);
+        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, profile, [6; 32], Some(&plant));
+        // With the planted lane outside every part, no entry holds the forged record: the forger's
+        // pointer has nowhere to go and the call link refuses.
+        let verdict = prog.verify_zk(&lie.statement, profile, &forged.expect("the forger still produces a proof"));
+        let err = format!("{:?}", verdict.expect_err("a false statement was proved through an unconstrained lane"));
+        assert!(err.contains("exec_link"), "{err}");
     }
 
     #[test]
