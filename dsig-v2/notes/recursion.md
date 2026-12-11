@@ -53,11 +53,20 @@ the Keccak GKR and the opening while this was written (section 7).
   shape, at 90-99% of its capacity, with no Lean connection (section 2.1). Do not build
   accumulation (B) now.
 * **Projected cost of one recursion step** at the fixed point (a 2^28-bit table verifying a
-  2^28-bit child): **4-5 s on bb2 at 8 threads with today's unit costs, ~1.5 s** if lane K's
+  2^28-bit child): **3.2-4.0 s on bb2 at 8 threads with today's unit costs, 1.3-1.9 s** if lane K's
   Keccak GKR and a word-level inner sum-check for field rows land [E from measured unit costs,
   section 1.5]. For comparison, measured for this note on the same box: **sheetpan's step takes
   32.3 s, 89% of it in one coprocessor** (`UnifiedStepCo`), not in the recursion's hashing (2.2 s)
-  or commit (0.43 s) [M]. ZoltraaK's root costs ~33 ms per child amortized over 16 [R].
+  or commit (0.43 s) [M]. On matching terms, per child of a 16-child aggregation, ours would be
+  ~3.0-3.5 s [E] against ZoltraaK's 33-44 ms [R], with 1.6-2.1x their committed bits per child
+  (section 1.7).
+* **Hiding proofs** [M, section 1.8]: `sem_vm`'s hiding mode opens with ZK-Ligero, whose
+  verifier grows with the square root of the table (8.5M multiplications at `tree 13`, 210x the
+  transparent one). The slab's other backend, `CosetBaseFold`, needs only a switch in `sem_vm`:
+  its verifier is 172k multiplications and 14.6-18.9k permutations at `tree 13` (4.3x and
+  1.8-2.3x the transparent verifier) and nearly flat in the table, and its proofs are 0.45-1.34 MB
+  against Ligero's 0.63-3.96 MB. Its prover is 2.9-4.0x slower at 8 threads with 2-3x the
+  memory, all of it in the commitment and opening.
 * **First stage**: native `GF(2^320)` rows in `sem_vm` regions (section 8.1). It leaves every
   existing book unchanged, and measures what a field multiplication costs inside the machine.
 
@@ -141,11 +150,15 @@ layer, independent of the number of hashed blocks [C from the counts].
   (512x the reads) moves them from 6.2k to 9.9k multiplications [M].
 * Qrom128 costs 32% more permutations at `tree 13` (10,933) and 18% more multiplications
   (47,442) [M], from its 2^64-budget QROM query count.
-* The **hiding** proof is a different matter: `verify_zk` (ZK-Ligero, `Standard128`) of
-  `tree 13` is **8,484,386** multiplications, 4.6M `GF(2^64)` multiplications and 19,028
-  permutations; `tree 10` 1.1M; `merkle 512` 4.3M [M]: 210x the transparent verifier at
-  `tree 13`. A Ligero-style verifier's work grows with the square root of the table times the
-  query count. Recursion over hiding proofs in this form is out of reach (section 6).
+* The **hiding** proof depends on its opening backend (section 1.8). `sem_vm`'s hiding mode
+  opens with ZK-Ligero today: `verify_zk` (`Standard128`) of `tree 13` is **8,484,386**
+  multiplications, 4.6M `GF(2^64)` multiplications and 19,028 permutations; `tree 10` 1.1M;
+  `merkle 512` 4.3M; `merkle 4096` 33.8M [M]: 210x the transparent verifier at `tree 13`, growing
+  with the square root of the table times the query count. The slab's other backend,
+  `ZkPcsMode::CosetBaseFold`, verifies the same `tree 13` proof in 171,743 multiplications and
+  18,932 permutations (14,561 at `Everyday80`) [M]: 4.3x the transparent verifier's
+  multiplications and 1.8-2.3x its permutations. Recursion over hiding proofs is out of reach on
+  Ligero and within reach on BaseFold, whose prover is 3-4x slower (section 1.8).
 
 ### 1.4 In-circuit unit costs
 
@@ -184,14 +197,21 @@ The recursion table verifies a child of its own size. Per child at 2^28 bits, wi
   30-70M. In all 110-150M bits, 2^26.7-2^27.2: a 2^28-bit table, so 2^28 is a fixed point. Sheetpan
   fills 235.7M of its 2^28 bits (87.8%) for a comparable verifier [C, helper count from
   `circuit_layout.rs:205-239`].
-* **Prover time at today's unit costs**: hashing 9.2k x 134-232 µs = 1.2-2.1 s; field rows 56k x
-  23 µs = 1.3 s; commit and opening of 2^28 bits 0.6-0.9 s; regions, links, wiring ~0.5 s. **4-5 s
-  per child.**
-* **With lane K's GKR** (assume 10 µs per permutation) **and a word-level inner sum-check for field
-  rows** (assume 5 µs per row): 0.1 + 0.3 + 0.7 + 0.5, **~1.5 s**, of which the commit and opening
-  of the table is now the largest term (lane T's subject).
-* **Without C**, a hash-using child adds ~233k field rows: 5.4 s at today's 23 µs. C is the
-  difference between ~5 s and ~10 s for such a child.
+* **Prover time at today's unit costs.** Each unit cost is a coprocessor's own time; the table's
+  commit and opening are counted once, at the end. Hashing: 9.2k x 134-147 µs (`KeccakCo` inside
+  sheetpan's step, coprocessor only) = 1.2-1.4 s. Field rows: 56k x 18.7-19.5 µs (`BinExtMulCo`,
+  coprocessor only) = 1.0-1.1 s. Regions, links, wiring: ~0.5 s. One commit and opening of the
+  2^28-bit table: the commit 0.43-0.45 s [M], the claim batch and opening at most 0.58-0.60 s
+  (the untraced remainder of sheetpan's 2^28-bit step in two runs, which also holds its witness
+  work [M]), so 0.45-1.05 s. **3.2-4.0 s per child.** An earlier version said 4-5 s: it
+  multiplied unit costs that contain a commit and opening of their own table (23 µs per field
+  row, 232 µs per permutation through `sem_vm`'s sponge) and then added the recursion table's
+  commit and opening again.
+* **With lane K's GKR** (assume 10 µs per permutation, coprocessor only) **and a word-level inner
+  sum-check for field rows** (assume 5 µs per row): 0.1 + 0.3 + 0.5 + (0.45-1.0) = **1.3-1.9 s**,
+  of which the commit and opening of the table is the largest term (lane T's subject).
+* **Without C**, a hash-using child adds ~233k field rows: 4.4-4.5 s at 18.7-19.5 µs. C is the
+  difference between ~3.5 s and ~8 s for such a child.
 
 ### 1.6 Against an accumulation step
 
@@ -218,18 +238,197 @@ conjectures our policy refuses, and are measured against FRI or Fractal verifier
 
 ### 1.7 Against ZoltraaK's root and sheetpan's step
 
-| | per child verified in-circuit | per-step prover time | accounting |
-|---|---|---|---|
-| ZoltraaK root (16 children) | ~5.7k Keccak-f[1600] (24 rounds) [E from code, section 2.3], ~2^20 committed words | 0.529 s at 8 threads, 0.782 s at 4, root only, with native re-verification of the children and witness generation [R, paper] | 125-bit round-by-round per message over `2^128`, Johnson-regime WHIR with grinding, 109 queries at rate 1/4, no query budget |
-| sheetpan step (1 parent) | 11,939 Keccak-p[1600,12] [C], 25,046 VM operations [R] | 32.2-32.3 s on bb2 at 8 threads (h = 0, 1), 89% in `UnifiedStepCo` [M]; 45-54 s on persvati [R, old log] | Classical128-style, 208 queries at rate 1/8, 20 grinding bits, `2^64` budget |
-| `sem_vm` child, `tree 13` | 8,292 Keccak-p[1600,12], 40,104 GF(2^320) mults [M] | section 1.5 | Classical128, 205 queries |
+ZoltraaK's published figure and our step of section 1.5 measure different things. Theirs is one
+root over 16 children: it amortizes one table commit and one opening over the 16, it is proved at
+rate 1/2 over children proved at rate 1/4 (`README.md:20-21`), and its timer
+(`examples/aggregate_scale/harness.rs:94-124`) covers preparing the children (their native
+re-verification included), packing and proving, but not the receiver's decision
+(`AggregateProgram::verify`, `src/programs/aggregate/mod.rs:262-276`, which runs `decide_pair`
+on the carried matrix claims). Its proof size counts the execution proof stream; the header and
+the deferred claims travel separately (`README.md:39-41`). Ours is one child per step at the
+fixed point, paying a whole table's commit and opening. On matching terms:
 
-In Keccak rounds our child costs less than theirs (8.3k x 12 against ~5.7k x 24), although we
-query more: WHIR's query count falls level by level (109, 44, 28, 21, 18), ours stays at ~205 per
-stage, and their transcript and statement hashing are heavier. The gap is per operation: our
-Keccak instance costs 134-232 µs at 8 threads against their ~3 µs [R, lane K's brief], a
-`GF(2^320)` multiplication is 15 carry-less products against 3-4 for their `GF(2^128)`, and their
-16-child root commits 17.6M words (2^30 bits) and proves in 0.71 s on 16 vCPUs [R, `README.md`].
+| | ZoltraaK root, per child of 16 [R] | ours, per child of 16 [E] | ours, fixed-point step, 1 child [E] | sheetpan step, 1 parent [M] |
+|---|---|---|---|---|
+| verified in-circuit per child | ~5.7k Keccak-f[1600] (24 rounds) [E from code, section 2.3] | 9.2k Keccak-p[1600,12], ~56k field rows (section 1.5) | the same | 11,939 Keccak-p[1600,12] [C], 25,046 VM operations [R] |
+| committed bits per child | ~70M: the root's 17,581,330 64-bit words / 16 (`README.md:44-46`) | 110-150M | 110-150M, in a 2^28-bit table | 235.7M filled of 2^28 [C] |
+| prover time per child | 33 ms (0.529 s / 16, paper, 8 threads) to 44 ms (0.710 s / 16, `README.md`, 16 vCPUs, median of 5) | ~3.0-3.5 s | 3.2-4.0 s; 1.3-1.9 s with lane K's GKR and word-level field rows | 32.2-32.3 s at 8 threads (h = 0, 1), 89% in `UnifiedStepCo`; 45-54 s on persvati [R, old log] |
+| what the time includes | children's preparation with native re-verification, packing, proving; not the decider | coprocessors for one child, plus 1/16 of one commit and opening of a 2^31-2^32-bit table | coprocessors, one commit and opening | everything: witness, commit, coprocessors, batch, opening |
+| proof size | 271,937 B for the root, execution stream only | not estimated | not estimated | 694,281 B, whole proof |
+| accounting | 125-bit round-by-round per message over `2^128`, Johnson-regime WHIR with grinding, 109 queries per child opening (children at rate 1/4), no query budget | Classical128, ~205 queries | Classical128 | Classical128-style, 208 queries at rate 1/8, 20 grinding bits |
+
+Our per-child figure in a 16-child aggregation [E]: per child, hashing 1.2-1.4 s, field rows
+1.0-1.1 s and regions and links ~0.5 s (section 1.5, coprocessor-only unit costs); once, the
+commit of 16 x (110-150M) = 1.8-2.4G bits, a 2^31- or 2^32-bit table (3.4-7.2 s if the commit
+scales linearly from 0.43-0.45 s at 2^28 bits), and its opening (~0.6 s), 0.25-0.5 s per child.
+About 3.0-3.5 s per child against their 33-44 ms: ~70-105x, with 1.6-2.1x their committed bits
+per child, so ~30-70x per committed bit.
+
+The gap is per operation. In Keccak rounds our child costs less than theirs (9.2k x 12 against
+~5.7k x 24) although we query more: WHIR's query count falls level by level (109, 44, 28, 21, 18),
+ours stays at ~205 per stage, and their transcript and statement hashing are heavier. But our
+Keccak instance costs 134-147 µs at 8 threads in its coprocessor against their ~3 µs [R, lane K's
+brief], and a `GF(2^320)` multiplication is 15 carry-less products against 3-4 for their
+`GF(2^128)`.
+
+### 1.8 The hiding mode on its BaseFold backend
+
+The hiding slab has two opening backends (`dsig-v2/crates/dsig-slab/src/zk.rs:59-67`,
+`ZkPcsMode`): one-level ZK-Ligero (`ZKO2`, the default) and `CosetBaseFold` (`ZKB1`), the
+disjoint-coset interleaved ZK BaseFold of `dsig-v2/crates/dsig-binfield/src/zk_basefold.rs`.
+`sem_vm`'s hiding mode commits with `ZkSlabProver::commit_with_profile` (`sem_vm.rs:2525` at
+`3fc78dd2`) and verifies with `ZkSlabVerifier::new_with_profile` and `finish` (`:2691`, `:2743`):
+Ligero, the backend of the counts in section 1.3. The other backend needs no new protocol code in
+`sem_vm`, only the switch; the default stays Ligero until it is decided.
+
+**Method.** A bb2 copy of `3fc78dd2` with `measure.patch` and `zk-backend.patch`
+(`dsig-v2/notes/recursion/`, applied to the copy only). With `SEMVM_ZK_PCS=basefold`,
+`prove_zk_with_shape` calls `commit_with_mode(.., ZkPcsMode::CosetBaseFold, ..)` and
+`open_slab`, `SemVmZkProof::opening` is a `ZkSlabOpening`, and `verify_zk_inner` calls
+`new_with_mode` and `finish_slab`. The coprocessors, their masks, the batching sum-check and the
+blinding checks are the same code for both backends. The harness `sem_vm_zk_backends.rs` proves
+and verifies each workload, prints the opening's parts, and flips one byte three quarters into
+the opening, which must be refused. Times: release, `swarm-build` (nice 10, no pinning), under
+`bb2-bench`, `DSIG_THREADS` = 8 or 1, min over 3 proves and 3 verifications (one prove for
+`tree 13` and `merkle 4096` at one thread), prove phases from `DSIG_SLAB_TRACE=1`, peak RSS from
+GNU `time`; load average 11-13 at the start (other users' builds), 1-3 later. Counts: the same
+copy built with `--features dsig-field/opcount`, one verification each, which also gives the
+phases below. Raw output: `dsig-v2/notes/recursion/measurements-zk.txt`.
+
+**Nothing refused.** Both backends prove and verify all four workloads under both profiles, and
+the flipped byte is refused in all 16 cases. Neither size bound binds: the Ligero trace accepts
+data halves up to 2^40 bits (`zk_ligero.rs:1343`), the BaseFold trace up to 2^54 with
+`d0 < 64` and at most `2^(d0 - f0)` queries (`zk_basefold.rs:658-833`); both need
+`blind_words <= data_words`, which the slab's 32-word prefix meets. The blinding-span check and
+the mask bank are the slab's, run before either backend sees the claims.
+
+Measured, bb2, per workload [M] ("8t / 1t": 8 threads / one thread):
+
+**Everyday80** (32-byte digests, 191 BaseFold / 192 Ligero queries):
+
+| workload (hiding table) | backend | proof (opening share) | prove 8t / 1t (s) | verify 8t / 1t (ms) | verifier GF(2^320) mults (+ by GF(2^64)) | GF(2^64) mults | permutations | peak RSS 8t / 1t (GB) |
+|---|---|---|---|---|---|---|---|---|
+| `tree 10` (2^25) | Ligero | 0.63 MB (93%) | 0.91 / 1.3 | 60 / 67 | 1,115,015 (+21,387) | 2,150,594 | 7,711 | 0.27 / 0.22 |
+| `tree 10` (2^25) | BaseFold | 0.45 MB (90%) | 2.74 / 7.2 | 78 / 79 | 130,247 (+63,875) | 121,715 | 10,708 | 0.55 / 0.53 |
+| `tree 13` (2^28) | Ligero | 1.56 MB (97%) | 4.74 / 10.6 | 145 / 366 | 8,484,194 (+21,422) | 4,610,854 | 14,946 | 1.61 / 1.55 |
+| `tree 13` (2^28) | BaseFold | 0.61 MB (92%) | 15.92 / 70.5 | 225 / 224 | 171,639 (+63,910) | 116,575 | 14,561 | 4.08 / 4.03 |
+| `merkle 512` (2^27) | Ligero | 1.17 MB (95%) | 2.76 / 5.9 | 106 / 209 | 4,320,053 (+21,447) | 4,612,679 | 13,618 | 0.98 / 0.78 |
+| `merkle 512` (2^27) | BaseFold | 0.56 MB (90%) | 8.59 / 34.2 | 205 / 200 | 207,393 (+63,935) | 126,339 | 15,288 | 2.17 / 2.03 |
+| `merkle 4096` (2^30) | Ligero | 3.02 MB (98%) | 13.94 / 43.3 | 420 / 1380 | 33,793,200 (+21,491) | 9,858,878 | 27,648 | 6.04 / 5.81 |
+| `merkle 4096` (2^30) | BaseFold | 0.73 MB (91%) | 56.28 / 301.1 | 195 / 194 | 263,805 (+63,979) | 121,868 | 19,709 | 16.24 / 16.08 |
+
+**Standard128** (50-byte digests, 307 BaseFold / 297 Ligero queries):
+
+| workload (hiding table) | backend | proof (opening share) | prove 8t / 1t (s) | verify 8t / 1t (ms) | verifier GF(2^320) mults (+ by GF(2^64)) | GF(2^64) mults | permutations | peak RSS 8t / 1t (GB) |
+|---|---|---|---|---|---|---|---|---|
+| `tree 10` (2^25) | Ligero | 0.80 MB (95%) | 0.98 / 1.3 | 59 / 67 | 1,115,231 (+21,387) | 2,150,594 | 9,238 | 0.28 / 0.23 |
+| `tree 10` (2^25) | BaseFold | 0.81 MB (95%) | 2.87 / 7.1 | 95 / 96 | 133,929 (+64,803) | 121,715 | 15,241 | 0.60 / 0.58 |
+| `tree 13` (2^28) | Ligero | 2.06 MB (98%) | 4.75 / 10.7 | 145 / 368 | 8,484,386 (+21,422) | 4,610,854 | 19,028 | 1.62 / 1.55 |
+| `tree 13` (2^28) | BaseFold | 1.10 MB (95%) | 16.03 / 71.7 | 277 / 275 | 171,743 (+64,838) | 229,215 | 18,932 | 4.49 / 4.44 |
+| `merkle 512` (2^27) | Ligero | 1.45 MB (96%) | 2.84 / 5.8 | 119 / 210 | 4,320,255 (+21,447) | 4,612,679 | 16,145 | 0.98 / 0.81 |
+| `merkle 512` (2^27) | BaseFold | 1.00 MB (95%) | 8.74 / 35.2 | 244 / 243 | 205,713 (+64,863) | 238,979 | 19,727 | 2.38 / 2.23 |
+| `merkle 4096` (2^30) | Ligero | 3.96 MB (98%) | 14.09 / 43.1 | 441 / 1392 | 33,793,402 (+21,491) | 9,858,878 | 34,970 | 6.05 / 5.82 |
+| `merkle 4096` (2^30) | BaseFold | 1.34 MB (95%) | 55.72 / 303.7 | 236 / 242 | 261,904 (+64,907) | 234,508 | 26,153 | 17.86 / 17.71 |
+
+The hiding tables are the ZK layout's data half: 2^25, 2^28, 2^27 and 2^30 bits against the
+plain tables' 2^24, 2^27, 2^23 and 2^26 (section 0). Twice for the tree; 16 times for the Merkle
+loop, whose hiding sponge is a word-level trace with a 1,024-word slot per Keccak-f instance
+(`keccak_zk_instance`, `sem_vm.rs:258` at `3fc78dd2`: 25 x 25 words for Keccak-256, padded to 1,024), where
+the transparent proof runs the Keccak GKR [C].
+
+**What recursion would pay.** The BaseFold verifier of `tree 13` is 171,639 `GF(2^320)`
+products, 63,910 by `GF(2^64)` and 14,561 permutations (Everyday80), 18,932 (Standard128): 4.3x
+the transparent verifier's products (40,104 at `5a4b93df`, section 1.2) and 1.8-2.3x its
+permutations (8,292). Ligero's is 8.48M products, 50x the BaseFold one, with about as many
+permutations. The BaseFold verifier grows slowly with the table (130k to 264k products from
+2^25 to 2^30 bits, half of the growth in the coprocessors, half in the folded weight below);
+Ligero's grows with its square root (1.1M to 33.8M). By phase, `tree 13`, Everyday80 [M]:
+
+| phase | `GF(2^320)` products (+ by `GF(2^64)`) | permutations |
+|---|---|---|
+| statement binding; coprocessors' masked sum-checks (entry, regions, links, wiring) | 56,188 (+273) | 1,284 |
+| batching sum-check, `eq` at the claims, mask queries | 11,603 | 90 |
+| opening: statement, trace-zero values, fold transcript, grinding, query sampling | 0 | 1,158 |
+| opening: folded weight of the trace-zero reduction and the mask bank | 96,395 (+62,080) | 0 |
+| opening: final codeword (`2^9` coefficients onto `2^12` points) | 30 (94,529 `GF(2^64)`) | 0 |
+| opening: stage 0, 191 fibers of 8 symbols, salted leaves, folds, Merkle | 2,865 (+1,528) | 3,552 |
+| opening: four inner stages | 4,558 | 8,477 |
+
+The folded weight (`eval_folded_trace_weight_and_target`, `zk_basefold.rs:3235`) is the one term
+the transparent opening has no counterpart for: every committed slot outside the data (32
+blinding words, 335 trace words, 5 limbs per mask slot, 1,090 slots at `tree 13`) is folded
+through `eq_at_index` over all 14 fold challenges. A shared `eq` table over the low fold
+variables would cut it [E, not tried]. The coprocessors' masked sum-checks are about 3.5x their
+transparent counterparts (56k against 16k products at `tree 13`). For `merkle` books the hiding
+sponge is verified as a `WordAndZkCo` (41,556 products at `merkle 512`), not as the Keccak GKR
+(233,010), so there the hiding BaseFold verifier (207k products) is cheaper in field work than the
+transparent one (265k), paid for with a 16x larger table.
+
+**Verify time** does not follow the counts. The BaseFold verifier runs on one thread: 195-277 ms
+at 8 threads and at 1, nearly flat in the table. Ligero's is parallel and grows: 59-441 ms at 8
+threads, 67-1,392 ms at 1. BaseFold verifies faster at one thread from 2^27 bits up, and at 8
+threads only at `merkle 4096`. Phase timing (`LANEV_TMARK=1`, 8 threads, min of
+2, same copy) says why: 166-252 ms of the BaseFold verifier's 197-277 ms is
+`ZkBaseFoldTraceParams::new` (`zk_basefold.rs:658`), the byte-optimal fold-schedule search,
+which the verifier reruns for every proof (~32k candidate schedules at `tree 13`, each a
+fixed-point solve of the query count [C]) and the prover reruns at commit. The verification
+proper takes 22-25 ms at `tree 13` and 31-34 ms at `merkle 4096`, of which the BaseFold opening
+is 8-12 ms; Ligero's takes 126-141 ms and 423-449 ms, its opening 111-122 ms and 399-424 ms [M].
+With the schedule cached or tabulated, as `pcs_plan_rows.rs` does for the transparent opening,
+the BaseFold verifier would be 5-6x faster than Ligero's at `tree 13` and 12-15x at
+`merkle 4096` [E from the phase times].
+
+**Proof bytes.** BaseFold is smaller everywhere but Standard128 `tree 10` (0.81 MB against
+0.80 MB): 0.45-0.73 MB against 0.63-3.02 MB at Everyday80, 0.81-1.34 MB against 0.80-3.96 MB at
+Standard128. The opening is 90-95% of it; at `tree 13` (Everyday80) its 555 KB are 89 KB of
+stage-0 Merkle siblings, 76 KB of stage-0 fibers and salts (61 KB of them the `GF(2^320)` mask
+symbols), 182 KB of inner fibers and 180 KB of inner siblings, 20 KB of final coefficients.
+
+**The prover is where BaseFold loses**: 2.9-4.0x Ligero's time at 8 threads, 5.4-7.1x at one,
+2.0-3.0x its peak memory. The coprocessors and the batch take the same time under both backends;
+the difference is the commitment and the opening. `tree 13`, 8 threads: commit 5.5 s against
+0.36 s, open 6.5 s against 0.52 s; one thread: 29.6 s against 2.8 s and 34.3 s against 1.3 s.
+`merkle 4096` at one thread proves in 301-304 s against 43 s, with 16-18 GB resident.
+
+**What the BaseFold backend commits that the transparent opening does not**
+(`commit_zk_basefold_trace`, `zk_basefold.rs:3355-3453`) [R]:
+
+* The message `P_M` holds, after the data words, the 32-word blinding prefix, 320 trace-zero
+  masks `t_k`, `r_trace` and `r_trace^2` (5 words each), the one-time pad `p_otp` (5 words), every
+  sum-check mask of every coprocessor and of the batch (5 words per `GF(2^320)` slot), and
+  uniform pads on the top subcube (`2^pad_vars >= queries x 2^f0 + 2^f0` words: 2^11 at
+  Everyday80, 2^12 at Standard128). The data half is a power of two, so these extras double the
+  message: `2^23` words for `tree 13`'s `2^22`. (Ligero's matrix doubles it too: 512 rows of
+  16,384 columns, 287 of them reserved for queries and the row mask.)
+* An independent uniform mask message `omega` of `2^m` `GF(2^320)` elements, encoded beside `P_M`
+  and interleaved with it symbol by symbol (Protocol 7.1: the folds run on
+  `(1 + gamma) P_M + gamma omega`). Each code symbol is 8 bytes of data and 40 of mask.
+* The code is additive Reed-Solomon at rate 1/8 on the coset `X^d0 + U` disjoint from every
+  folding subspace; a stage-0 leaf is a fiber of `2^f0` = 8 symbols of both codewords plus a
+  16-byte (Everyday80) or 32-byte (Standard128) salt.
+
+For `tree 13` that is a `2^26`-symbol codeword of 48-byte symbols, 3 GiB, against 0.5 GiB for
+Ligero's 518 x 2^17 `GF(2^64)` matrix and 128 MiB for the transparent opening's `2^24` symbols of
+the 2^27-bit plain table [C]. The commit runs six `2^26`-point FFTs (one for `P_M`, five limbs of
+`omega`) and hashes `2^23` leaves of 400 bytes, three permutations each, ~34M permutations in all,
+against ~4M for Ligero's columns [C]. The opening re-encodes `omega` whole, limb by limb, to read
+the 191 opened fibers (`:3565`), re-encodes the first fold (`:3544`), and commits four inner
+`GF(2^320)` codewords.
+
+**Prover memory at 2^27 bits** (`merkle 512`, data half 2^27, `m = 22`, `d0 = 25`): measured peak
+2.17 GB at 8 threads and 2.03 GB at one, against 0.98 and 0.78 GB for Ligero. The peak is the
+commit, which holds `Enc(omega)` whole (`2^25 x 40 B` = 1.25 GiB) beside `Enc(P_M)` (256 MiB), the
+stage-0 tree (`2^22` leaves, ~256 MiB of 32-byte digests), the salts (64 MiB) and the messages
+`P_M` and `omega` (32 + 160 MiB): ~2.0 GiB [C], as measured. The opening holds `W` and `P^gamma`
+(160 MiB each), the first folded codeword (`2^24 x 40 B` = 640 MiB) and the inner codewords and
+trees, and re-encodes `Enc(omega)` 256 MiB at a time.
+
+**Levers, not tried** [E]: a mask `omega` of fewer than `2^m` independent symbols would cut five
+sixths of the committed bytes and five of the six commit FFTs (only `queries x 2^f0` symbols
+per stage are ever revealed, but exact HVZK of the folds as `zk_basefold.rs` argues it uses a
+uniform `omega`; a smaller mask needs its own argument). Keeping `Enc(omega)` from the commit
+saves its re-encoding at the opening for 2.5 GiB at `tree 13`. Placing the extras inside the data
+half's unused words, where a layout has them, halves the message.
 
 ## 2. The assets, checked
 
@@ -482,8 +681,9 @@ What would change it:
 * If a proximity theory appears that lets accumulation use fewer queries than the opening under
   unique decoding (it would have to beat the `(1 - delta)^t` term per query), B becomes worth its
   prover cost.
-* If intermediate proofs must be hiding (distributed PCD with mutually distrusting provers), the
-  hiding opening has to change first (section 6).
+* If intermediate proofs must be hiding (distributed PCD with mutually distrusting provers),
+  `sem_vm`'s hiding mode has to move to its `CosetBaseFold` backend first, and that backend's
+  prover (3-4x Ligero's, section 1.8) becomes a cost of every step (section 6).
 
 ## 5. Authoring the verifier in Lean
 
@@ -546,22 +746,28 @@ book trace whose port omits one Merkle check).
 * **What stays assumed on every route**: the random oracle instantiated by TurboSHAKE256 inside
   the circuit (leanVM's "recursion composes"); BaseFold proximity (`Batch.lean:1011`, resting on
   `BCIKS20_Thm4_1`, which minidregg proves); the QROM target has no recursion analysis anywhere.
-* **Zero knowledge.** `sem_vm`'s hiding proofs open with ZK-Ligero, whose verifier is 200x the
-  transparent one (section 1.3). Two cases:
+* **Zero knowledge.** `sem_vm`'s hiding proofs open with ZK-Ligero by default, whose verifier is
+  210x the transparent one; the slab's `CosetBaseFold` backend, which `sem_vm` does not select,
+  verifies the same proofs at 4.3x the transparent multiplications and 1.8-2.3x its permutations,
+  for a prover 3-4x slower than Ligero's (sections 1.3, 1.8). Two cases:
   * Single prover (one party builds the whole chain or tree): recurse over transparent proofs and
     make only the root hiding: one hiding proof of the root's statement, which is itself a `sem_vm`
     statement (the ZoltraaK and leanVM answer). Cheap; needs nothing new.
   * Distributed PCD (each node's prover hides its witness from the next): every intermediate proof
     must hide. Hash-based ZK accumulation exists nowhere; the ZK-PCD recipe of 2026/289 (a random
-    satisfying instance accumulated each step, ZK sum-check) is group-based. For us the practical
-    path is hiding BaseFold openings (`dsig-binfield/src/zk_basefold.rs`, already used by Twist)
-    in place of ZK-Ligero for recursion-bound proofs, so the in-circuit verifier stays a BaseFold
-    verifier plus masks. Not designed here.
+    satisfying instance accumulated each step, ZK sum-check) is group-based. For us the path is
+    the `CosetBaseFold` backend for recursion-bound proofs: it is already in the slab (Twist uses
+    it) and `sem_vm` needs only the switch (section 1.8). The in-circuit verifier is then a
+    BaseFold verifier plus the trace-zero and mask-bank weight and the coprocessors' masked
+    sum-checks: ~170k field rows and ~15-19k permutations at `tree 13` [M]. The cost moves to the
+    prover: committing a `GF(2^320)` mask codeword beside the data, 3 GiB of codeword at `tree 13`
+    (section 1.8). The in-circuit verifier for this case is not designed here.
 
 ## 7. What the design needs from lanes K, O and T
 
 * **K (Keccak GKR).** The recursion is hashing-bound: ~9k Keccak-p[1600,12] per child. It needs
-  (1) the per-instance cost down (today 134-232 µs at 8 threads, 4,096 committed bits per
+  (1) the per-instance cost down (today 134-147 µs in `KeccakCo`, coprocessor only, 232 µs through
+  `sem_vm`'s sponge with its own commit and opening, at 8 threads; 4,096 committed bits per
   instance); (2) a full-state permutation instance usable as a port (25 words in, 25 out,
   12 rounds; the child's transcript and Merkle trees are TurboSHAKE256), next to the one-block
   sponge; (3) a verifier whose per-layer work on fixed data is an evaluation of a fixed matrix at
@@ -647,3 +853,11 @@ own segment.
   and its subfield-code soundness beyond Appendix D's sketch: open in the literature.
 * Whether leanVM's Lean knowledge-soundness proof uses axioms beyond the standard ones (not
   audited).
+* How much of the `CosetBaseFold` backend's zero knowledge and soundness the Lean covers.
+  `Dsig/Crypto/CosetZkBaseFold.lean` states pad independence on the disjoint coset, the
+  interleaved mask fold, trace masking and a round-0 simulator bijection; whether it covers the
+  slab's trace variant (blinding prefix, `p_otp`, mask bank) and every fold stage I did not read.
+  Section 1.8 measured the backend and checked one refusal per workload, nothing more.
+* Section 1.8 is at `3fc78dd2`. Since then `sem_vm` gained field rows (`f4b43f05`) and the
+  transparent opening changed (`91386107`); `zk-backend.patch` applies to `3fc78dd2` after
+  `measure.patch`, and the transparent counts it is compared with are those of `5a4b93df`.
