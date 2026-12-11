@@ -16,6 +16,9 @@ pub(crate) type Poly5 = [u64; 5];
 /// A sum of products of power-basis elements by polynomials of degree below 64 (degree below 383).
 pub(crate) type Poly6 = [u64; 6];
 
+/// Bytes above word five a reduced product may have (degree below 344).
+const FOLD_BYTES: usize = 3;
+
 /// Words of an accumulated product, and bytes of its evaluation tables.
 const EVAL_WORDS: usize = 6;
 const EVAL_BYTES: usize = 8 * EVAL_WORDS;
@@ -49,6 +52,9 @@ pub(crate) struct PowerBasis {
     to_poly: Vec<[Poly5; 256]>,
     /// Evaluation at `s` by bytes: entry `[d][v]` is `sum_b v_b s^(8 d + b)`.
     eval: Vec<[BinExt; 256]>,
+    /// Reduction of the bits `320..344` by bytes: entry `[d][v]` is the power-basis form of
+    /// `sum_b v_b s^(320 + 8 d + b)`, so a polynomial of degree below 344 reduces to five words.
+    fold: Vec<[Poly5; 256]>,
 }
 
 impl PowerBasis {
@@ -57,26 +63,27 @@ impl PowerBasis {
         // Row `b` is `(s^b | e_b)`; reducing the left halves to the identity leaves row `t` as
         // `(e_t | c)` with `sum_b c_b s^b = e_t`, since every row operation keeps
         // `left = sum_b right_b s^b`.
-        let mut rows: Vec<([u64; 5], [u64; 5])> = Vec::with_capacity(320);
+        let mut rows: Vec<[u64; 10]> = Vec::with_capacity(320);
         let mut p = BinExt::ONE;
         for b in 0..320 {
-            let mut right = [0u64; 5];
-            right[b / 64] = 1 << (b % 64);
-            rows.push((p.0.map(|c| c.0), right));
+            let mut row = [0u64; 10];
+            for (k, c) in p.0.iter().enumerate() {
+                row[k] = c.0;
+            }
+            row[5 + b / 64] = 1 << (b % 64);
+            rows.push(row);
             p *= s;
         }
         for t in 0..320 {
-            let (w, bit) = (t / 64, 1u64 << (t % 64));
-            let pivot = (t..320).find(|&r| rows[r].0[w] & bit != 0)?;
+            let (w, bit) = (t / 64, t % 64);
+            let pivot = (t..320).find(|&r| rows[r][w] >> bit & 1 == 1)?;
             rows.swap(t, pivot);
-            let (head, tail) = rows.split_at_mut(t);
-            let (piv, tail) = tail.split_first_mut().expect("pivot row");
-            for row in head.iter_mut().chain(tail.iter_mut()) {
-                if row.0[w] & bit != 0 {
-                    for k in 0..5 {
-                        row.0[k] ^= piv.0[k];
-                        row.1[k] ^= piv.1[k];
-                    }
+            let piv = rows[t];
+            for (r, row) in rows.iter_mut().enumerate() {
+                // Branch-free: every other row with bit `t` set takes the pivot row.
+                let m = 0u64.wrapping_sub((row[w] >> bit) & 1 & (r != t) as u64);
+                for k in 0..10 {
+                    row[k] ^= piv[k] & m;
                 }
             }
         }
@@ -85,7 +92,7 @@ impl PowerBasis {
             for v in 1usize..256 {
                 let low = v.trailing_zeros() as usize;
                 let prev = table[v & (v - 1)];
-                let unit = rows[8 * d + low].1;
+                let unit: [u64; 5] = rows[8 * d + low][5..].try_into().expect("five words");
                 table[v] = core::array::from_fn(|k| prev[k] ^ unit[k]);
             }
         }
@@ -102,7 +109,18 @@ impl PowerBasis {
                 table[v] = table[v & (v - 1)] ^ powers[8 * d + low];
             }
         }
-        Some(Self { to_poly, eval })
+        let mut basis = Self { to_poly, eval, fold: Vec::new() };
+        let mut fold = vec![[[0u64; 5]; 256]; FOLD_BYTES];
+        for (d, table) in fold.iter_mut().enumerate() {
+            for v in 1usize..256 {
+                let low = v.trailing_zeros() as usize;
+                let unit = basis.to_poly(powers[320 + 8 * d + low]);
+                let prev = table[v & (v - 1)];
+                table[v] = core::array::from_fn(|k| prev[k] ^ unit[k]);
+            }
+        }
+        basis.fold = fold;
+        Some(basis)
     }
 
     /// The power-basis form of `a`.
@@ -114,6 +132,21 @@ impl PowerBasis {
                 for k in 0..5 {
                     out[k] ^= e[k];
                 }
+            }
+        }
+        out
+    }
+
+    /// A polynomial of degree below 344 (six words) reduced modulo the minimal polynomial of `s`
+    /// to five words: the same value at `s`.
+    #[cfg_attr(not(all(target_arch = "x86_64", target_feature = "pclmulqdq", target_feature = "ssse3")), allow(dead_code))]
+    pub(crate) fn reduce(&self, p: &Poly6) -> Poly5 {
+        debug_assert!(p[5] >> (8 * FOLD_BYTES) == 0);
+        let mut out: Poly5 = core::array::from_fn(|k| p[k]);
+        for (d, table) in self.fold.iter().enumerate() {
+            let e = &table[(p[5] >> (8 * d)) as usize & 0xff];
+            for k in 0..5 {
+                out[k] ^= e[k];
             }
         }
         out
@@ -184,6 +217,21 @@ mod tests {
                 p *= s;
             }
             assert_eq!(basis.eval(&acc), a * qs);
+        }
+    }
+
+    #[test]
+    fn reduction_keeps_the_value_at_s() {
+        let mut rng = SplitMix64::new(13);
+        let s = rand_ext(&mut rng);
+        let basis = PowerBasis::new(s).unwrap();
+        for _ in 0..50 {
+            let mut p: Poly6 = core::array::from_fn(|_| rng.next_u64());
+            p[5] &= (1 << 24) - 1;
+            let r = basis.reduce(&p);
+            let mut q = [0u64; 6];
+            q[..5].copy_from_slice(&r);
+            assert_eq!(basis.eval(&q), basis.eval(&p));
         }
     }
 
