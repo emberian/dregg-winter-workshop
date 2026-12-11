@@ -3,6 +3,7 @@
     "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "ed29f5511a80fef3cdc89658fa6a5c880414e72f0dd9f1739eeca1865c995f8b",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean": "891ceca1a9f81be6e532e6ea52b7ce62e7fe206f0924df047736189d7305f902",
     "dsig-v2/lean/Dsig/Piop/PointerLinkMirror.lean": "54792e3f8f0ed653af1660ec4fe49b355e2ea0bb405dd1e6481672ef99784c2c",
+    "dsig-v2/lean/Dsig/Piop/PointerLinkParts.lean": "9afe0cfea0bd31f98b9fc966cc1cd169bcdfdda8c16e32f466591701ebe2723b",
     "dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean": "1a2c2c5728fcb8ff52bcd70adc44f70a00485dfaa51985af19c9f05973a786d7",
     "dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean": "0d98dc9d7a38f15c8f1f64a46a31b57de13d88a550b6746919d60b1b57fc7cb1",
     "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
@@ -13,6 +14,8 @@
     "panzk/lean/PanZk/Bushel/PrefixUmem.lean": "a64e3a5e5400fe6e19cafae9fceb964d83461a8632d073c5e206395b023eafac",
     "panzk/lean/PanZk/Bushel/RefinementContract.lean": "802c4a02d3da854e08fd9b38a9cef3f155caf1af5c9a598b5557ba23d0262121",
     "panzk/lean/PanZk/Bushel/UmemPcm.lean": "d4bba43cc0b3aee95cda7e49f3ec92ff4923371df6a1c5c9ade40ed90f6f8057",
+    "panzk/lean/PanZk/Zkvm/ExecLookup.lean": "f64e2f5fd3cc7a0e96a307f3418f177c5dc9d5a689cf7e41b5e40e0560fb63bb",
+    "panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean": "0ae234d0d46899ada27672ca6b64362c6d2852e906286ba64000aa2c2c72af23",
     "veil/CommonsMind.lean": "5a808e82090e1122218c39051bab60cfae44fd6e513115248033575c382efe74"
   },
   "anticheat": {

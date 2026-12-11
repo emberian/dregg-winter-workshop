@@ -63,6 +63,7 @@ import Dsig.Piop.PointerLinkSound
 import Dsig.Piop.PointerLinkRust
 import Dsig.Piop.PointerLinkBinExt
 import Dsig.Piop.PointerLinkZk
+import Dsig.Piop.PointerLinkParts
 import Dsig.Kripke.ModalFixpoint
 import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut

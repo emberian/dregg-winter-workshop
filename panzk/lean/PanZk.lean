@@ -111,6 +111,8 @@ import PanZk.Zkvm.SheetpanStepSound
 import PanZk.Zkvm.SortedGapNft
 import PanZk.Zkvm.SortedGapNftSlabEmit
 import PanZk.Zkvm.SemVmRegionsEmit
+import PanZk.Zkvm.SemVmFuelDescent
+import PanZk.Zkvm.ExecLookup
 import PanZk.Layerless.NecessityLaws
 import PanZk.Layerless.ConservationKernel
 import PanZk.Layerless.WprgEmit
