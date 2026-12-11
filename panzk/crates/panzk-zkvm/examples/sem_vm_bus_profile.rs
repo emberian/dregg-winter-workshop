@@ -10,6 +10,9 @@
 //! With `DSIG_SLAB_TRACE=1` the slab prover also prints the time of every commit, coprocessor run
 //! and opening, which splits the prove time by coprocessor.
 //!
+//! Each run also prints a Keccak-256 digest of the proof (`digest ...`; for the hiding proof, of
+//! its `Debug` rendering), so a prover-only change can be checked to leave every byte unchanged.
+//!
 //! With the argument `zk` anywhere, each run proves and verifies in the hiding mode
 //! (`prove_zk` / `verify_zk`, `Everyday80`) instead, reporting that proof's components.
 //!
@@ -104,6 +107,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
         prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).expect("verify zk");
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         zk_bytes_report(&proof);
+        println!("digest {}", hex(&dsig_field::keccak::keccak256(format!("{proof:?}").as_bytes())));
         println!("zk prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
         return;
     }
@@ -114,7 +118,12 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
     prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).expect("verify");
     let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
     bytes_report(&proof);
+    println!("digest {}", hex(&dsig_field::keccak::keccak256(&proof.to_bytes())));
     println!("prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+}
+
+fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn bytes_report(p: &SemVmBinPcsProof) {

@@ -17,6 +17,11 @@
 //! (one Merkle node: two 32-byte children), transparent. Each rep commits the table, runs the
 //! sponge and opens; the first rep verifies.
 //!
+//! `digests`: Keccak-256 digests of `PointerLinkCo` and `PointerLinkZkCo` proofs (with their slab
+//! openings) on fixed fixtures (an indexed one-word target with a zero-lane host, 12-column
+//! records, multi-part indexed and multi-part record targets) at fixed seeds. A prover-only change
+//! must leave every line identical.
+//!
 //! Every rep prints one `REP` line on stdout after its phase lines on stderr; run with `2>&1` and
 //! parse. `DSIG_THREADS` sets the worker count. The build profile is printed (`test` has debug
 //! assertions, `release` does not).
@@ -30,7 +35,11 @@ use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, Variant};
-use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, LinkHost, LinkPort, LinkTarget, PointerLinkCo, SlabProver, SlabVerifier, TargetPart};
+use dsig_slab::zk::{ZkCoProver, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{
+    Bits, Claim, CoProver, CoVerifier, Layout, LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkZkCo, SegId, SlabProver,
+    SlabVerifier, TargetPart,
+};
 
 fn profile() -> &'static str {
     if cfg!(debug_assertions) { "test" } else { "release" }
@@ -178,6 +187,161 @@ fn run_sponge(variant: Variant, log_n: usize, reps: usize) {
     }
 }
 
+/// A digest fixture: target parts `(entry_vars, slot_vars)` with `cols` columns at the low words of
+/// a slot, `indexed` or not, and hosts `(lane_vars, ports)`.
+struct DigestCase {
+    name: &'static str,
+    parts: &'static [(usize, usize)],
+    cols: usize,
+    indexed: bool,
+    hosts: &'static [(usize, usize)],
+}
+
+const DIGEST_CASES: &[DigestCase] = &[
+    DigestCase { name: "words-indexed", parts: &[(8, 6)], cols: 1, indexed: true, hosts: &[(3, 2), (0, 1)] },
+    DigestCase { name: "records-12", parts: &[(7, 10)], cols: 12, indexed: false, hosts: &[(4, 1)] },
+    DigestCase { name: "multipart-indexed", parts: &[(4, 7), (6, 7), (4, 7)], cols: 2, indexed: true, hosts: &[(3, 2), (2, 1)] },
+    DigestCase { name: "multipart-records", parts: &[(5, 6), (3, 6), (5, 6)], cols: 1, indexed: false, hosts: &[(4, 3)] },
+];
+
+/// Layout, target, hosts and a filled table (without pointers or blinding) for `case`; `zk` gives
+/// every host one more variable (a hiding host's blinding half) and adds the blinding segment.
+fn digest_fixture(case: &DigestCase, zk: bool, seed: u8) -> (Layout, LinkTarget, Vec<LinkHost>, Vec<u64>) {
+    let max_ports = case.hosts.iter().map(|&(_, np)| np).max().unwrap();
+    let stride = 6 + (max_ports * (case.cols + 2)).max(4).next_power_of_two().trailing_zeros() as usize;
+    let word_of = |p: &TargetPart, c: usize, j: usize| (p.columns[c] >> 6) + (j << (p.slot_vars - 6));
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for (i, &(w, s)) in case.parts.iter().enumerate() {
+        names.push((format!("t{i}"), w + s));
+    }
+    for (i, &(lv, np)) in case.hosts.iter().enumerate() {
+        names.push((format!("h{i}"), lv + stride + usize::from(zk)));
+        let pv = np.max(1).next_power_of_two().trailing_zeros() as usize;
+        names.push((format!("p{i}"), lv + 6 + pv));
+    }
+    let mk_target = |id: &dyn Fn(&str) -> SegId| LinkTarget {
+        parts: case
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, s))| TargetPart { seg: id(&format!("t{i}")), entry_vars: w, slot_vars: s, columns: (0..case.cols).map(|c| 64 * c).collect() })
+            .collect(),
+        indexed: case.indexed,
+    };
+    let mk_hosts = |id: &dyn Fn(&str) -> SegId| -> Vec<LinkHost> {
+        case.hosts
+            .iter()
+            .enumerate()
+            .map(|(i, &(lv, np))| LinkHost {
+                seg: id(&format!("h{i}")),
+                lane_vars: lv,
+                stride_vars: stride,
+                ptr_seg: id(&format!("p{i}")),
+                ports: (0..np)
+                    .map(|p| {
+                        let base = p * (case.cols + 2);
+                        LinkPort {
+                            en_word: base,
+                            addr_word: case.indexed.then_some(base + 1),
+                            val_words: (0..case.cols).map(|c| base + 2 + c).collect(),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    };
+    if zk {
+        let probe = mk_target(&|_| SegId(0));
+        let bv = PointerLinkZkCo::blind_seg_vars(&probe, &mk_hosts(&|_| SegId(0))).unwrap();
+        names.push(("blind".into(), bv));
+    }
+    let specs: Vec<(&str, usize)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+    let layout = Layout::new(&specs).unwrap();
+    let id = |n: &str| layout.id(n).unwrap();
+    let (target, hosts) = (mk_target(&id), mk_hosts(&id));
+    let mut rng = XofRng::from_seed([seed; 32]);
+    let mut words = vec![0u64; layout.words()];
+    for p in &target.parts {
+        let off = layout.word_range(p.seg).start;
+        for j in 0..1usize << p.entry_vars {
+            for c in 0..p.columns.len() {
+                words[off + word_of(p, c, j)] = rng.next_u64();
+            }
+        }
+    }
+    let (_, first) = target.placement();
+    for h in &hosts {
+        let base = layout.word_range(h.seg).start;
+        let lane_words = 1usize << (h.stride_vars - 6);
+        for lane in 0..1usize << h.lane_vars {
+            for (p, port) in h.ports.iter().enumerate() {
+                let lw = base + lane * lane_words;
+                let enabled = (lane + p) % 3 != 2;
+                let k = (rng.next_u64() as usize) % target.parts.len();
+                let part = &target.parts[k];
+                let j = (rng.next_u64() as usize) & ((1 << part.entry_vars) - 1);
+                let off = layout.word_range(part.seg).start;
+                words[lw + port.en_word] = u64::from(enabled) | (rng.next_u64() << 1 & 0xF0);
+                if let Some(a) = port.addr_word {
+                    words[lw + a] = if enabled { (first[k] + j) as u64 } else { rng.next_u64() };
+                }
+                for (c, &v) in port.val_words.iter().enumerate() {
+                    words[lw + v] = if enabled { words[off + word_of(part, c, j)] } else { rng.next_u64() };
+                }
+            }
+        }
+        if zk {
+            // The host's own blinding half: random words the link never reads.
+            let r = layout.word_range(h.seg);
+            let half = r.len() / 2;
+            for w in &mut words[r.start + half..r.end] {
+                *w = rng.next_u64();
+            }
+        }
+    }
+    (layout, target, hosts, words)
+}
+
+fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_digests() {
+    for case in DIGEST_CASES {
+        let (layout, target, hosts, mut words) = digest_fixture(case, false, 11);
+        let co = PointerLinkCo::new(&layout, target, hosts).expect("transparent fixture");
+        co.fill_pointers(&layout, &mut words);
+        let mut t = BinTranscript::new(b"link-digest");
+        let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Classical128, b"d", &mut t).unwrap();
+        let proof = sp.run(&co, &mut XofRng::from_seed([5; 32]), &mut t).expect("prove");
+        let opening = sp.open(&mut t).unwrap();
+        let mut tv = BinTranscript::new(b"link-digest");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"d", &mut tv).unwrap();
+        sv.run(&co, &proof, &mut tv).expect("verify");
+        sv.finish(&opening, &mut tv).expect("opening");
+        let bytes = [proof.to_bytes(), opening.to_bytes()].concat();
+        println!("DIGEST transparent {:<18} {} ({} B)", case.name, hex(&dsig_field::keccak::keccak256(&bytes)), bytes.len());
+
+        let (layout, target, hosts, mut words) = digest_fixture(case, true, 12);
+        let blind = layout.id("blind").unwrap();
+        let co = PointerLinkZkCo::new(&layout, target, hosts, blind).expect("hiding fixture");
+        co.fill_pointers(&layout, &mut words);
+        co.fill_blind(&layout, &mut words, &mut XofRng::from_seed([13; 32]));
+        let shapes = vec![ZkCoProver::mask_degrees(&co, &layout)];
+        let mut rng = XofRng::from_seed([14; 32]);
+        let mut t = BinTranscript::new(b"link-digest-zk");
+        let mut zp = ZkSlabProver::commit(layout.clone(), &words, &shapes, b"d", &mut rng, &mut t).unwrap();
+        let proof = zp.run(&co, &mut rng, &mut t).expect("prove zk");
+        let opening = zp.open(&mut t).unwrap();
+        let mut tv = BinTranscript::new(b"link-digest-zk");
+        let mut zv = ZkSlabVerifier::new(layout.clone(), &shapes, &opening, b"d", &mut tv).unwrap();
+        zv.run(&co, &proof, &mut tv).expect("verify zk");
+        zv.finish(&opening, &mut tv).expect("opening zk");
+        let text = format!("{proof:?}{opening:?}");
+        println!("DIGEST hiding      {:<18} {} ({} B)", case.name, hex(&dsig_field::keccak::keccak256(text.as_bytes())), proof.byte_len());
+    }
+}
+
 fn main() {
     // The link's phases are reported through the slab's trace hook.
     // SAFETY: set before any thread is spawned or the variable is read.
@@ -197,6 +361,7 @@ fn main() {
             };
             run_sponge(variant, num(2), num(3));
         }
-        _ => eprintln!("usage: link_cost link <1|12> <w> <k,..> <reps> | sponge <turboshake|keccak> <log2 n> <reps>"),
+        Some("digests") => run_digests(),
+        _ => eprintln!("usage: link_cost link <1|12> <w> <k,..> <reps> | sponge <turboshake|keccak> <log2 n> <reps> | digests"),
     }
 }
