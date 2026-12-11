@@ -130,8 +130,11 @@ const LABEL_PAD_VALUE: &[u8] = b"dsig-spine/keccak-sponge/pad-value";
 /// is the multilinear extension of the difference at a random point: a wrong bit survives with
 /// probability `(ROW_VARS + log2 instances) / |E|`. Since `sum_i eq(tau_i, i) = 1` the public
 /// part is `sum_{b in P} eq(tau_b, b) pad(b)`, and one degree-2 sumcheck over the `Input` half
-/// (`ROW_VARS + log2 instances` rounds) reduces the rest to one claim on it. The verifier's
-/// weight is `eq(tau_i, rho_i) sum_{b in P} eq(tau_b, b) eq(rho_b, b)`: `O(2048 + log instances)`,
+/// (`ROW_VARS + log2 instances` rounds, the instance variables first) reduces the rest to one
+/// claim on it. Binding the instances first, the prover's tables are `F(i) = sum_b w(b)
+/// Input_i[b]` (`instances` elements) and then the `Input` half folded at the instance point
+/// (2048 elements): the weight table `eq(tau_i, i) w(b)` is never formed. The verifier's weight
+/// is `eq(tau_i, rho_i) sum_{b in P} eq(tau_b, b) eq(rho_b, b)`: `O(2048 + log instances)`,
 /// independent of the number of instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeccakSponge1BlockCo {
@@ -303,33 +306,26 @@ impl CoProver for KeccakSponge1BlockCo {
         let (tau_b, tau_i) = self.bind_pad(t);
         let wb = self.pad_weights(&tau_b);
         let input = &table.segment(self.keccak.seg)[..WORDS_PER_STATE * self.keccak.instances];
-        let et_i = eq_table(&tau_i);
-        let mut w = Vec::with_capacity(input.len() * 64);
-        for &ei in &et_i {
-            let start = w.len();
-            w.resize(start + wb.len(), BinExt::ZERO);
-            dsig_binfield::ext::scale_slice(ei, &wb, &mut w[start..]);
-        }
-        // Bit-packed round 0 + SIMD `pair_products_c02` for rounds `1..vars` (avoids 40x bit expansion).
-        let vars = ROW_VARS + self.log_instances();
-        let mut pad_rounds = Vec::with_capacity(vars);
-        let mut rho = Vec::with_capacity(vars);
-        let mut claim = self.pad_target(&wb);
-        // Round 0 directly over packed `u64` words of `input`:
-        let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
-        for (wi, &word) in input.iter().enumerate() {
-            let base = wi * 64;
-            for p in 0..32usize {
-                let b0 = (word >> (2 * p)) & 1;
-                let b1 = (word >> (2 * p + 1)) & 1;
-                if b0 != 0 {
-                    c0 ^= w[base + 2 * p];
-                }
-                if (b0 ^ b1) != 0 {
-                    c2 ^= w[base + 2 * p] ^ w[base + 2 * p + 1];
+        let first = 8 * self.msg_bytes;
+        // `F(i) = sum_{b >= first} w(b) Input_i[b]`, over the set bits of each instance's input.
+        let mut f: Vec<BinExt> = dsig_field::par::map_range(self.keccak.instances, 64, |i| {
+            let words = &input[i * WORDS_PER_STATE..(i + 1) * WORDS_PER_STATE];
+            let mut acc = BinExt::ZERO;
+            for (k, &word) in words.iter().enumerate() {
+                let lo = 64 * k;
+                let mut v = if lo + 64 <= first { 0 } else if lo >= first { word } else { word & !((1u64 << (first - lo)) - 1) };
+                while v != 0 {
+                    acc ^= wb[lo + v.trailing_zeros() as usize];
+                    v &= v - 1;
                 }
             }
-        }
+            acc
+        });
+        let mut e = eq_table(&tau_i);
+        let log_n = self.log_instances();
+        let mut pad_rounds = Vec::with_capacity(ROW_VARS + log_n);
+        let mut rho_i = Vec::with_capacity(log_n);
+        let mut claim = self.pad_target(&wb);
         let send_round = |c0: BinExt, c2: BinExt, claim: &mut BinExt, tr: &mut BinTranscript, out: &mut Vec<Vec<BinExt>>| -> BinExt {
             let c1 = *claim ^ c2;
             let g2 = c0 ^ (c1 ^ c2.mul_x()).mul_x();
@@ -340,27 +336,40 @@ impl CoProver for KeccakSponge1BlockCo {
             out.push(msg);
             r
         };
-        let r0 = send_round(c0, c2, &mut claim, t, &mut pad_rounds);
-        rho.push(r0);
-        let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
-        let mut m: Vec<BinExt> = Vec::with_capacity(input.len() * 32);
-        for &word in input {
-            for p in 0..32usize {
-                m.push(folded[((word >> (2 * p)) & 3) as usize]);
+        // The instance variables, on `eq(tau_i, i)` and `F`.
+        for _ in 0..log_n {
+            let [c0, c2] = dsig_binfield::ext::pair_products_c02(&e, &f);
+            let r = send_round(c0, c2, &mut claim, t, &mut pad_rounds);
+            rho_i.push(r);
+            e = fold(&e, r);
+            f = fold(&f, r);
+        }
+        // The positions, on `eq(tau_i, rho_i) w(b)` and `Input~(rho_i, b)`.
+        let eq_i = eq_table(&rho_i);
+        let mut m = vec![BinExt::ZERO; STATE_SLOT_BITS];
+        dsig_field::par::for_each_aligned_chunk_mut(&mut m, 64, 4, |off, chunk| {
+            let (k0, k1) = (off / 64, (off + chunk.len()) / 64);
+            for (i, &ei) in eq_i.iter().enumerate() {
+                for k in k0..k1 {
+                    let mut v = input[i * WORDS_PER_STATE + k];
+                    while v != 0 {
+                        chunk[64 * k + v.trailing_zeros() as usize - off] ^= ei;
+                        v &= v - 1;
+                    }
+                }
             }
+        });
+        let mut w = vec![BinExt::ZERO; STATE_SLOT_BITS];
+        dsig_binfield::ext::scale_slice(e[0], &wb, &mut w);
+        let mut rho = Vec::with_capacity(ROW_VARS + log_n);
+        for _ in 0..ROW_VARS {
+            let [c0, c2] = dsig_binfield::ext::pair_products_c02(&w, &m);
+            let r = send_round(c0, c2, &mut claim, t, &mut pad_rounds);
+            rho.push(r);
+            w = fold(&w, r);
+            m = fold(&m, r);
         }
-        w = fold(&w, r0);
-        for _ in 1..vars {
-            let [rc0, rc2] = if w.len() >= 1 << 12 {
-                dsig_field::sumcheck::quadratic_message(&w, &m)
-            } else {
-                dsig_binfield::ext::pair_products_c02(&w, &m)
-            };
-            let rk = send_round(rc0, rc2, &mut claim, t, &mut pad_rounds);
-            rho.push(rk);
-            w = fold(&w, rk);
-            m = fold(&m, rk);
-        }
+        rho.extend_from_slice(&rho_i);
         let pad_value = m[0];
         t.absorb_ext(LABEL_PAD_VALUE, &[pad_value]);
         claims.push(self.pad_claim(table.layout, &rho, pad_value));
@@ -378,11 +387,14 @@ impl CoVerifier for KeccakSponge1BlockCo {
         let (tau_b, tau_i) = self.bind_pad(t);
         let wb = self.pad_weights(&tau_b);
         let vars = ROW_VARS + self.log_instances();
-        let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_PAD_ROUND, self.pad_target(&wb), &proof.pad_rounds, vars, 2)
+        let (bound, reduced) = verify_rounds(t.inner_mut(), LABEL_PAD_ROUND, self.pad_target(&wb), &proof.pad_rounds, vars, 2)
             .ok_or(SpongeError::PadShape)?;
         t.absorb_ext(LABEL_PAD_VALUE, &[proof.pad_value]);
-        let er_b = eq_table(&rho[..ROW_VARS]);
-        let weight = eq_eval(&tau_i, &rho[ROW_VARS..]) * wb.iter().zip(&er_b).fold(BinExt::ZERO, |acc, (&x, &y)| acc ^ (x * y));
+        // Bound instances first, then positions; the claim's point is positions first.
+        let (rho_i, rho_b) = bound.split_at(self.log_instances());
+        let rho: Vec<BinExt> = rho_b.iter().chain(rho_i).copied().collect();
+        let er_b = eq_table(rho_b);
+        let weight = eq_eval(&tau_i, rho_i) * wb.iter().zip(&er_b).fold(BinExt::ZERO, |acc, (&x, &y)| acc ^ (x * y));
         if reduced != weight * proof.pad_value {
             return Err(SpongeError::PadFinal);
         }
@@ -485,6 +497,34 @@ mod sponge_tests {
         let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"s", &mut tv).unwrap();
         sv.run(&co.keccak, &proof, &mut tv).unwrap();
         sv.finish(&opening, &mut tv).unwrap();
+    }
+
+    /// Many instances: honest sponges pass, and one wrong padding or capacity bit in any one
+    /// instance (the pad check binds the instance variables first) is refused.
+    #[test]
+    fn a_wrong_bit_in_one_of_many_instances_is_rejected() {
+        let n = 64;
+        let layout = Layout::new(&[("sponge", KeccakCo::vars(n))]).unwrap();
+        let co = KeccakSponge1BlockCo::new(Variant::TurboShake12, SegId(0), n, 64, 0x1F).unwrap();
+        let ms = msgs(n, 64);
+        let mut words = vec![0u64; layout.words()];
+        co.fill(&layout, &ms, &mut words);
+        assert!(run(&co, &layout, &words).is_ok());
+        for (inst, bit) in [(0usize, 8 * 64), (37, 1087), (63, 1599), (21, 1300)] {
+            let mut inputs: Vec<State> = ms.iter().map(|m| co.input_state(m)).collect();
+            inputs[inst][bit / 64] ^= 1 << (bit % 64);
+            let outputs: Vec<State> = inputs
+                .iter()
+                .map(|s| {
+                    let mut s = *s;
+                    dsig_field::keccak::keccak_p(&mut s, 12);
+                    s
+                })
+                .collect();
+            let mut forged = vec![0u64; layout.words()];
+            co.fill_states(&layout, &inputs, &outputs, &mut forged);
+            assert_eq!(run(&co, &layout, &forged), Err(SlabError::Coprocessor(SpongeError::PadFinal)), "instance {inst} bit {bit}");
+        }
     }
 
     /// Absorbed with SHA3's `0x06` while the statement says Keccak-256's `0x01`: rejected.
