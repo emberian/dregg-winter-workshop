@@ -4,7 +4,7 @@
 //!    constant `StepVk` (`step_vk_digest`) with `SSP1` serialization round-trips.
 //! 2. `SheetpanAkitaTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
 //! 3. Verifier-level, recursive-prover-level, and direct witness-level adversarial soundness
-//!    falsifiers covering `fold_sumcheck`, `ring_sumcheck`, Merkle siblings/fibers/canopies,
+//!    falsifiers covering the opening's sum-check rounds, stage-1 fibers, Merkle siblings/fibers/canopies,
 //!    state chaining, `step_vk_digest`, genesis state, `nz_bit` (`H1`), `bshout_ind` (`H2`),
 //!    `UnifiedStepCo` / `EvalVm` witness tampering, and receipt forgeries (a lowered last
 //!    nullifier, an inflated balance, a receipt word swapped after the slot circuit saw it).
@@ -257,25 +257,27 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     // --------------------------------------------------------------------------------------------
     // 3. Adversarial Soundness Falsifiers (Verifier + In-Circuit Recursive Prover + Direct Witness)
     // --------------------------------------------------------------------------------------------
-    // 3a. Tampered parent `fold_sumcheck` rejected both externally and in-circuit.
-    {
+    // 3a. A tampered round of the opening's sum-check, in its folding part and in its last rounds,
+    //     rejected both externally and in-circuit.
+    for (k, seed) in [(0usize, 0x31u8), (15, 0x32)] {
         let mut bad = pi_1.clone();
-        bad.opening.pcs.fold_sumcheck[0][0] ^= BinExt::ONE;
-        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered fold_sumcheck must fail verify");
+        bad.opening.pcs.sumcheck[k][0] ^= BinExt::ONE;
+        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered sum-check round {k} must fail verify");
         assert!(
-            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [0x31; 32]).is_err(),
-            "tampered fold_sumcheck must fail in-circuit witness check"
+            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [seed; 32]).is_err(),
+            "tampered sum-check round {k} must fail in-circuit witness check"
         );
     }
 
-    // 3b. Tampered parent `ring_sumcheck` rejected both externally and in-circuit.
+    // 3b. A tampered sent symbol of a stage-1 fiber (the folded ones are not sent) rejected both
+    //     externally and in-circuit.
     {
         let mut bad = pi_1.clone();
-        bad.opening.pcs.ring_sumcheck[0][0] ^= BinExt::ONE;
-        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered ring_sumcheck must fail verify");
+        bad.opening.pcs.openings[1].ext_fibers[0] ^= BinExt::ONE;
+        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered Stage 1 fiber must fail verify");
         assert!(
-            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [0x32; 32]).is_err(),
-            "tampered ring_sumcheck must fail in-circuit witness check"
+            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [0x30; 32]).is_err(),
+            "tampered Stage 1 fiber must fail in-circuit"
         );
     }
 

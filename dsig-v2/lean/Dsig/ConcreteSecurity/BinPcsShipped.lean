@@ -20,48 +20,48 @@ def shippedRows : List Row :=
    ⟨14, .classical128, 1, [2], 6, 0, 463⟩,
    ⟨15, .classical128, 1, [3], 6, 0, 463⟩,
    ⟨16, .classical128, 1, [4], 6, 8, 444⟩,
-   ⟨17, .classical128, 1, [4], 7, 8, 444⟩,
+   ⟨17, .classical128, 1, [4, 1], 6, 8, 444⟩,
    ⟨18, .classical128, 1, [4], 8, 16, 425⟩,
    ⟨19, .classical128, 2, [4], 9, 16, 260⟩,
    ⟨20, .classical128, 2, [5], 9, 18, 257⟩,
    ⟨21, .classical128, 2, [5], 10, 18, 257⟩,
-   ⟨22, .classical128, 2, [5], 11, 18, 257⟩,
+   ⟨22, .classical128, 2, [5, 2], 9, 18, 257⟩,
    ⟨23, .classical128, 2, [5, 2], 10, 20, 254⟩,
    ⟨24, .classical128, 3, [5, 3], 10, 18, 210⟩,
    ⟨25, .classical128, 4, [6, 3], 10, 18, 191⟩,
-   ⟨26, .classical128, 4, [6, 3], 11, 20, 189⟩,
+   ⟨26, .classical128, 3, [5, 3, 2], 10, 22, 205⟩,
    ⟨27, .classical128, 3, [6, 3, 2], 10, 22, 205⟩,
    ⟨28, .classical128, 3, [6, 3, 3], 10, 22, 205⟩,
-   ⟨29, .classical128, 3, [6, 3, 3], 11, 22, 205⟩,
+   ⟨29, .classical128, 3, [6, 3, 3, 2], 9, 22, 205⟩,
    ⟨30, .classical128, 3, [6, 3, 3, 2], 10, 24, 203⟩,
    ⟨31, .classical128, 3, [6, 3, 3, 3], 10, 24, 203⟩,
    ⟨32, .classical128, 3, [6, 4, 3, 3], 10, 24, 203⟩,
-   ⟨33, .classical128, 3, [6, 4, 3, 3], 11, 24, 203⟩,
+   ⟨33, .classical128, 3, [6, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨34, .classical128, 3, [6, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨35, .classical128, 3, [6, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨36, .classical128, 3, [6, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨37, .classical128, 3, [6, 4, 4, 3, 3], 11, 24, 203⟩,
+   ⟨37, .classical128, 3, [6, 4, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨38, .classical128, 3, [6, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨39, .classical128, 3, [6, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨40, .classical128, 3, [6, 4, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨41, .classical128, 3, [6, 4, 4, 4, 3, 3], 11, 24, 203⟩,
+   ⟨41, .classical128, 3, [6, 4, 4, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨42, .classical128, 3, [6, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨43, .classical128, 3, [6, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨44, .classical128, 3, [7, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨45, .classical128, 3, [7, 4, 4, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨46, .classical128, 3, [7, 4, 4, 4, 4, 3, 3], 11, 24, 203⟩,
+   ⟨46, .classical128, 3, [6, 4, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨47, .classical128, 3, [7, 4, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨48, .classical128, 3, [7, 4, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨49, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨50, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3], 11, 24, 203⟩,
+   ⟨50, .classical128, 3, [7, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨51, .classical128, 3, [7, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨52, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨53, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨54, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3], 11, 24, 203⟩,
+   ⟨54, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨55, .classical128, 3, [7, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨56, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨57, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3], 10, 24, 203⟩,
-   ⟨58, .classical128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3], 10, 24, 203⟩,
+   ⟨58, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 2], 10, 24, 203⟩,
    ⟨59, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], 10, 24, 203⟩,
    ⟨60, .classical128, 3, [7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
    ⟨61, .classical128, 3, [7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], 10, 24, 203⟩,
@@ -72,20 +72,20 @@ def shippedRows : List Row :=
    ⟨14, .qrom128, 1, [2], 6, 0, 637⟩,
    ⟨15, .qrom128, 1, [3], 6, 0, 637⟩,
    ⟨16, .qrom128, 1, [4], 6, 0, 637⟩,
-   ⟨17, .qrom128, 1, [5], 6, 8, 628⟩,
-   ⟨18, .qrom128, 1, [4], 8, 12, 623⟩,
+   ⟨17, .qrom128, 1, [4, 1], 6, 8, 628⟩,
+   ⟨18, .qrom128, 1, [4, 1, 1], 6, 12, 623⟩,
    ⟨19, .qrom128, 1, [4], 9, 16, 618⟩,
    ⟨20, .qrom128, 2, [4], 10, 18, 377⟩,
    ⟨21, .qrom128, 3, [5], 10, 18, 308⟩,
    ⟨22, .qrom128, 3, [5], 11, 16, 309⟩,
-   ⟨23, .qrom128, 3, [6], 11, 18, 308⟩,
+   ⟨23, .qrom128, 3, [5, 2], 10, 18, 308⟩,
    ⟨24, .qrom128, 3, [5, 3], 10, 18, 308⟩,
    ⟨25, .qrom128, 3, [5, 3], 11, 20, 307⟩,
    ⟨26, .qrom128, 3, [6, 3], 11, 22, 306⟩,
    ⟨27, .qrom128, 3, [6, 3, 2], 10, 22, 306⟩,
    ⟨28, .qrom128, 3, [6, 3, 3], 10, 22, 306⟩,
    ⟨29, .qrom128, 3, [6, 3, 3], 11, 22, 306⟩,
-   ⟨30, .qrom128, 3, [6, 4, 3], 11, 24, 305⟩,
+   ⟨30, .qrom128, 3, [6, 3, 3, 2], 10, 24, 305⟩,
    ⟨31, .qrom128, 3, [6, 3, 3, 3], 10, 24, 305⟩,
    ⟨32, .qrom128, 3, [6, 3, 3, 3], 11, 24, 305⟩,
    ⟨33, .qrom128, 3, [6, 4, 3, 3], 11, 24, 305⟩,
@@ -130,105 +130,105 @@ theorem shippedRows_opening_sound : ∀ r ∈ shippedRows, r.OpeningSound :=
 #assert_std_axioms shippedRows_meet shippedRows_tight shippedRows_opening_sound
 
 /--
-info: binpcs n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 k=19
-binpcs n=14 target=c rate=1 folds=2 final=6 pow=0 q=463 k=21
-binpcs n=15 target=c rate=1 folds=3 final=6 pow=0 q=463 k=23
-binpcs n=16 target=c rate=1 folds=4 final=6 pow=8 q=444 k=26
-binpcs n=17 target=c rate=1 folds=4 final=7 pow=8 q=444 k=28
-binpcs n=18 target=c rate=1 folds=4 final=8 pow=16 q=425 k=30
-binpcs n=19 target=c rate=2 folds=4 final=9 pow=16 q=260 k=32
-binpcs n=20 target=c rate=2 folds=5 final=9 pow=18 q=257 k=34
-binpcs n=21 target=c rate=2 folds=5 final=10 pow=18 q=257 k=36
-binpcs n=22 target=c rate=2 folds=5 final=11 pow=18 q=257 k=38
-binpcs n=23 target=c rate=2 folds=5,2 final=10 pow=20 q=254 k=41
-binpcs n=24 target=c rate=3 folds=5,3 final=10 pow=18 q=210 k=43
-binpcs n=25 target=c rate=4 folds=6,3 final=10 pow=18 q=191 k=45
-binpcs n=26 target=c rate=4 folds=6,3 final=11 pow=20 q=189 k=47
-binpcs n=27 target=c rate=3 folds=6,3,2 final=10 pow=22 q=205 k=50
-binpcs n=28 target=c rate=3 folds=6,3,3 final=10 pow=22 q=205 k=52
-binpcs n=29 target=c rate=3 folds=6,3,3 final=11 pow=22 q=205 k=54
-binpcs n=30 target=c rate=3 folds=6,3,3,2 final=10 pow=24 q=203 k=57
-binpcs n=31 target=c rate=3 folds=6,3,3,3 final=10 pow=24 q=203 k=59
-binpcs n=32 target=c rate=3 folds=6,4,3,3 final=10 pow=24 q=203 k=61
-binpcs n=33 target=c rate=3 folds=6,4,3,3 final=11 pow=24 q=203 k=63
-binpcs n=34 target=c rate=3 folds=6,3,3,3,3 final=10 pow=24 q=203 k=66
-binpcs n=35 target=c rate=3 folds=6,4,3,3,3 final=10 pow=24 q=203 k=68
-binpcs n=36 target=c rate=3 folds=6,4,4,3,3 final=10 pow=24 q=203 k=70
-binpcs n=37 target=c rate=3 folds=6,4,4,3,3 final=11 pow=24 q=203 k=72
-binpcs n=38 target=c rate=3 folds=6,4,3,3,3,3 final=10 pow=24 q=203 k=75
-binpcs n=39 target=c rate=3 folds=6,4,4,3,3,3 final=10 pow=24 q=203 k=77
-binpcs n=40 target=c rate=3 folds=6,4,4,4,3,3 final=10 pow=24 q=203 k=79
-binpcs n=41 target=c rate=3 folds=6,4,4,4,3,3 final=11 pow=24 q=203 k=81
-binpcs n=42 target=c rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 q=203 k=84
-binpcs n=43 target=c rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 q=203 k=86
-binpcs n=44 target=c rate=3 folds=7,4,4,4,3,3,3 final=10 pow=24 q=203 k=88
-binpcs n=45 target=c rate=3 folds=7,4,4,4,4,3,3 final=10 pow=24 q=203 k=90
-binpcs n=46 target=c rate=3 folds=7,4,4,4,4,3,3 final=11 pow=24 q=203 k=92
-binpcs n=47 target=c rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=95
-binpcs n=48 target=c rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=97
-binpcs n=49 target=c rate=3 folds=7,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=99
-binpcs n=50 target=c rate=3 folds=7,4,4,4,4,4,3,3 final=11 pow=24 q=203 k=101
-binpcs n=51 target=c rate=3 folds=7,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=104
-binpcs n=52 target=c rate=3 folds=7,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=106
-binpcs n=53 target=c rate=3 folds=7,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=108
-binpcs n=54 target=c rate=3 folds=7,4,4,4,4,4,4,3,3 final=11 pow=24 q=203 k=110
-binpcs n=55 target=c rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=113
-binpcs n=56 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=115
-binpcs n=57 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=117
-binpcs n=58 target=c rate=3 folds=7,5,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=119
-binpcs n=59 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=122
-binpcs n=60 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=124
-binpcs n=61 target=c rate=3 folds=7,5,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=126
-binpcs n=62 target=c rate=3 folds=7,5,4,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=128
-binpcs n=63 target=c rate=3 folds=6,5,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=131
-binpcs n=64 target=c rate=2 folds=6,5,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=248 k=133
-binpcs n=13 target=q rate=1 folds=1 final=6 pow=0 q=637 k=19
-binpcs n=14 target=q rate=1 folds=2 final=6 pow=0 q=637 k=21
-binpcs n=15 target=q rate=1 folds=3 final=6 pow=0 q=637 k=23
-binpcs n=16 target=q rate=1 folds=4 final=6 pow=0 q=637 k=25
-binpcs n=17 target=q rate=1 folds=5 final=6 pow=8 q=628 k=28
-binpcs n=18 target=q rate=1 folds=4 final=8 pow=12 q=623 k=30
-binpcs n=19 target=q rate=1 folds=4 final=9 pow=16 q=618 k=32
-binpcs n=20 target=q rate=2 folds=4 final=10 pow=18 q=377 k=34
-binpcs n=21 target=q rate=3 folds=5 final=10 pow=18 q=308 k=36
-binpcs n=22 target=q rate=3 folds=5 final=11 pow=16 q=309 k=38
-binpcs n=23 target=q rate=3 folds=6 final=11 pow=18 q=308 k=40
-binpcs n=24 target=q rate=3 folds=5,3 final=10 pow=18 q=308 k=43
-binpcs n=25 target=q rate=3 folds=5,3 final=11 pow=20 q=307 k=45
-binpcs n=26 target=q rate=3 folds=6,3 final=11 pow=22 q=306 k=47
-binpcs n=27 target=q rate=3 folds=6,3,2 final=10 pow=22 q=306 k=50
-binpcs n=28 target=q rate=3 folds=6,3,3 final=10 pow=22 q=306 k=52
-binpcs n=29 target=q rate=3 folds=6,3,3 final=11 pow=22 q=306 k=54
-binpcs n=30 target=q rate=3 folds=6,4,3 final=11 pow=24 q=305 k=56
-binpcs n=31 target=q rate=3 folds=6,3,3,3 final=10 pow=24 q=305 k=59
-binpcs n=32 target=q rate=3 folds=6,3,3,3 final=11 pow=24 q=305 k=61
-binpcs n=33 target=q rate=3 folds=6,4,3,3 final=11 pow=24 q=305 k=63
-binpcs n=34 target=q rate=3 folds=6,3,3,3,3 final=10 pow=24 q=305 k=66
-binpcs n=35 target=q rate=3 folds=6,4,3,3,3 final=10 pow=24 q=305 k=68
-binpcs n=36 target=q rate=3 folds=6,4,3,3,3 final=11 pow=24 q=305 k=70
-binpcs n=37 target=q rate=3 folds=6,4,4,3,3 final=11 pow=24 q=305 k=72
-binpcs n=38 target=q rate=3 folds=6,4,3,3,3,3 final=10 pow=24 q=305 k=75
-binpcs n=39 target=q rate=3 folds=6,4,4,3,3,3 final=10 pow=24 q=305 k=77
-binpcs n=40 target=q rate=3 folds=6,4,4,3,3,3 final=11 pow=24 q=305 k=79
-binpcs n=41 target=q rate=3 folds=6,4,4,4,3,3 final=11 pow=24 q=305 k=81
-binpcs n=42 target=q rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 q=305 k=84
-binpcs n=43 target=q rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 q=305 k=86
-binpcs n=44 target=q rate=3 folds=6,4,4,4,3,3,3 final=11 pow=24 q=305 k=88
-binpcs n=45 target=q rate=3 folds=7,4,4,4,3,3,3 final=11 pow=24 q=305 k=90
-binpcs n=46 target=q rate=3 folds=7,4,4,4,4,3,3 final=11 pow=24 q=305 k=92
-binpcs n=47 target=q rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=95
-binpcs n=48 target=q rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=97
-binpcs n=49 target=q rate=3 folds=7,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=99
-binpcs n=50 target=q rate=3 folds=7,4,4,4,4,4,3,3 final=11 pow=24 q=305 k=101
-binpcs n=51 target=q rate=3 folds=7,4,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=104
-binpcs n=52 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=106
-binpcs n=53 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=108
-binpcs n=54 target=q rate=3 folds=7,4,4,4,4,4,4,3,3 final=11 pow=24 q=305 k=110
-binpcs n=55 target=q rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=113
-binpcs n=56 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=115
-binpcs n=57 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=117
-binpcs n=58 target=q rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=11 pow=24 q=306 k=119
-binpcs n=59 target=q rate=2 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=375 k=122
+info: binpcs n=13 target=c rate=1 folds=1 final=6 pow=0 q=463 k=12
+binpcs n=14 target=c rate=1 folds=2 final=6 pow=0 q=463 k=13
+binpcs n=15 target=c rate=1 folds=3 final=6 pow=0 q=463 k=14
+binpcs n=16 target=c rate=1 folds=4 final=6 pow=8 q=444 k=16
+binpcs n=17 target=c rate=1 folds=4,1 final=6 pow=8 q=444 k=18
+binpcs n=18 target=c rate=1 folds=4 final=8 pow=16 q=425 k=18
+binpcs n=19 target=c rate=2 folds=4 final=9 pow=16 q=260 k=19
+binpcs n=20 target=c rate=2 folds=5 final=9 pow=18 q=257 k=20
+binpcs n=21 target=c rate=2 folds=5 final=10 pow=18 q=257 k=21
+binpcs n=22 target=c rate=2 folds=5,2 final=9 pow=18 q=257 k=23
+binpcs n=23 target=c rate=2 folds=5,2 final=10 pow=20 q=254 k=24
+binpcs n=24 target=c rate=3 folds=5,3 final=10 pow=18 q=210 k=25
+binpcs n=25 target=c rate=4 folds=6,3 final=10 pow=18 q=191 k=26
+binpcs n=26 target=c rate=3 folds=5,3,2 final=10 pow=22 q=205 k=28
+binpcs n=27 target=c rate=3 folds=6,3,2 final=10 pow=22 q=205 k=29
+binpcs n=28 target=c rate=3 folds=6,3,3 final=10 pow=22 q=205 k=30
+binpcs n=29 target=c rate=3 folds=6,3,3,2 final=9 pow=22 q=205 k=32
+binpcs n=30 target=c rate=3 folds=6,3,3,2 final=10 pow=24 q=203 k=33
+binpcs n=31 target=c rate=3 folds=6,3,3,3 final=10 pow=24 q=203 k=34
+binpcs n=32 target=c rate=3 folds=6,4,3,3 final=10 pow=24 q=203 k=35
+binpcs n=33 target=c rate=3 folds=6,3,3,3,2 final=10 pow=24 q=203 k=37
+binpcs n=34 target=c rate=3 folds=6,3,3,3,3 final=10 pow=24 q=203 k=38
+binpcs n=35 target=c rate=3 folds=6,4,3,3,3 final=10 pow=24 q=203 k=39
+binpcs n=36 target=c rate=3 folds=6,4,4,3,3 final=10 pow=24 q=203 k=40
+binpcs n=37 target=c rate=3 folds=6,4,3,3,3,2 final=10 pow=24 q=203 k=42
+binpcs n=38 target=c rate=3 folds=6,4,3,3,3,3 final=10 pow=24 q=203 k=43
+binpcs n=39 target=c rate=3 folds=6,4,4,3,3,3 final=10 pow=24 q=203 k=44
+binpcs n=40 target=c rate=3 folds=6,4,4,4,3,3 final=10 pow=24 q=203 k=45
+binpcs n=41 target=c rate=3 folds=6,4,4,3,3,3,2 final=10 pow=24 q=203 k=47
+binpcs n=42 target=c rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 q=203 k=48
+binpcs n=43 target=c rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 q=203 k=49
+binpcs n=44 target=c rate=3 folds=7,4,4,4,3,3,3 final=10 pow=24 q=203 k=50
+binpcs n=45 target=c rate=3 folds=7,4,4,4,4,3,3 final=10 pow=24 q=203 k=51
+binpcs n=46 target=c rate=3 folds=6,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=53
+binpcs n=47 target=c rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=54
+binpcs n=48 target=c rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=55
+binpcs n=49 target=c rate=3 folds=7,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=56
+binpcs n=50 target=c rate=3 folds=7,4,4,4,4,3,3,3,2 final=10 pow=24 q=203 k=58
+binpcs n=51 target=c rate=3 folds=7,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=59
+binpcs n=52 target=c rate=3 folds=7,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=60
+binpcs n=53 target=c rate=3 folds=7,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=61
+binpcs n=54 target=c rate=3 folds=7,4,4,4,4,4,3,3,3,2 final=10 pow=24 q=203 k=63
+binpcs n=55 target=c rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=64
+binpcs n=56 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=65
+binpcs n=57 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=66
+binpcs n=58 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3,2 final=10 pow=24 q=203 k=68
+binpcs n=59 target=c rate=3 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=69
+binpcs n=60 target=c rate=3 folds=7,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=70
+binpcs n=61 target=c rate=3 folds=7,5,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=203 k=71
+binpcs n=62 target=c rate=3 folds=7,5,4,4,4,4,4,4,4,3,3 final=10 pow=24 q=203 k=72
+binpcs n=63 target=c rate=3 folds=6,5,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=203 k=74
+binpcs n=64 target=c rate=2 folds=6,5,4,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=248 k=75
+binpcs n=13 target=q rate=1 folds=1 final=6 pow=0 q=637 k=12
+binpcs n=14 target=q rate=1 folds=2 final=6 pow=0 q=637 k=13
+binpcs n=15 target=q rate=1 folds=3 final=6 pow=0 q=637 k=14
+binpcs n=16 target=q rate=1 folds=4 final=6 pow=0 q=637 k=15
+binpcs n=17 target=q rate=1 folds=4,1 final=6 pow=8 q=628 k=18
+binpcs n=18 target=q rate=1 folds=4,1,1 final=6 pow=12 q=623 k=20
+binpcs n=19 target=q rate=1 folds=4 final=9 pow=16 q=618 k=19
+binpcs n=20 target=q rate=2 folds=4 final=10 pow=18 q=377 k=20
+binpcs n=21 target=q rate=3 folds=5 final=10 pow=18 q=308 k=21
+binpcs n=22 target=q rate=3 folds=5 final=11 pow=16 q=309 k=22
+binpcs n=23 target=q rate=3 folds=5,2 final=10 pow=18 q=308 k=24
+binpcs n=24 target=q rate=3 folds=5,3 final=10 pow=18 q=308 k=25
+binpcs n=25 target=q rate=3 folds=5,3 final=11 pow=20 q=307 k=26
+binpcs n=26 target=q rate=3 folds=6,3 final=11 pow=22 q=306 k=27
+binpcs n=27 target=q rate=3 folds=6,3,2 final=10 pow=22 q=306 k=29
+binpcs n=28 target=q rate=3 folds=6,3,3 final=10 pow=22 q=306 k=30
+binpcs n=29 target=q rate=3 folds=6,3,3 final=11 pow=22 q=306 k=31
+binpcs n=30 target=q rate=3 folds=6,3,3,2 final=10 pow=24 q=305 k=33
+binpcs n=31 target=q rate=3 folds=6,3,3,3 final=10 pow=24 q=305 k=34
+binpcs n=32 target=q rate=3 folds=6,3,3,3 final=11 pow=24 q=305 k=35
+binpcs n=33 target=q rate=3 folds=6,4,3,3 final=11 pow=24 q=305 k=36
+binpcs n=34 target=q rate=3 folds=6,3,3,3,3 final=10 pow=24 q=305 k=38
+binpcs n=35 target=q rate=3 folds=6,4,3,3,3 final=10 pow=24 q=305 k=39
+binpcs n=36 target=q rate=3 folds=6,4,3,3,3 final=11 pow=24 q=305 k=40
+binpcs n=37 target=q rate=3 folds=6,4,4,3,3 final=11 pow=24 q=305 k=41
+binpcs n=38 target=q rate=3 folds=6,4,3,3,3,3 final=10 pow=24 q=305 k=43
+binpcs n=39 target=q rate=3 folds=6,4,4,3,3,3 final=10 pow=24 q=305 k=44
+binpcs n=40 target=q rate=3 folds=6,4,4,3,3,3 final=11 pow=24 q=305 k=45
+binpcs n=41 target=q rate=3 folds=6,4,4,4,3,3 final=11 pow=24 q=305 k=46
+binpcs n=42 target=q rate=3 folds=6,4,4,3,3,3,3 final=10 pow=24 q=305 k=48
+binpcs n=43 target=q rate=3 folds=6,4,4,4,3,3,3 final=10 pow=24 q=305 k=49
+binpcs n=44 target=q rate=3 folds=6,4,4,4,3,3,3 final=11 pow=24 q=305 k=50
+binpcs n=45 target=q rate=3 folds=7,4,4,4,3,3,3 final=11 pow=24 q=305 k=51
+binpcs n=46 target=q rate=3 folds=7,4,4,4,4,3,3 final=11 pow=24 q=305 k=52
+binpcs n=47 target=q rate=3 folds=7,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=54
+binpcs n=48 target=q rate=3 folds=7,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=55
+binpcs n=49 target=q rate=3 folds=7,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=56
+binpcs n=50 target=q rate=3 folds=7,4,4,4,4,4,3,3 final=11 pow=24 q=305 k=57
+binpcs n=51 target=q rate=3 folds=7,4,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=59
+binpcs n=52 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=60
+binpcs n=53 target=q rate=3 folds=7,4,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=61
+binpcs n=54 target=q rate=3 folds=7,4,4,4,4,4,4,3,3 final=11 pow=24 q=305 k=62
+binpcs n=55 target=q rate=3 folds=7,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=305 k=64
+binpcs n=56 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=10 pow=24 q=305 k=65
+binpcs n=57 target=q rate=3 folds=7,4,4,4,4,4,4,3,3,3 final=11 pow=24 q=305 k=66
+binpcs n=58 target=q rate=3 folds=7,4,4,4,4,4,4,4,3,3 final=11 pow=24 q=306 k=67
+binpcs n=59 target=q rate=2 folds=7,4,4,4,4,4,4,3,3,3,3 final=10 pow=24 q=375 k=69
 -/
 #guard_msgs in
 #eval IO.println ("\n".intercalate (shippedRows.map Row.line))

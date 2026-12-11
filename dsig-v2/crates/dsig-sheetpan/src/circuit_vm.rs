@@ -101,8 +101,6 @@ pub fn compile_parent_verifier_vm(
     let sc = &slots.sc;
     let uni_rho = SumcheckMap::deg2_chals(sc.uni_inner, STEP_BIT_VARS);
     let uni_r_outer = SumcheckMap::deg3_chals(sc.uni_outer, spec.max_outer_vars());
-    let pcs_r_prime = SumcheckMap::deg2_chals(sc.pcs_ring_sc, STEP_WORD_VARS);
-    let pcs_fold_chals = SumcheckMap::deg2_chals(sc.pcs_fold_sc, STEP_TOTAL_FOLDS);
 
     // Zero-VM-op `EqTree` lookup slices (`eq(r_outer[0..9])`, `eq(uni_rho[9..18])`, `eq(r_outer[6..14])`).
     let eq_be_ri: Vec<SlotId> = (0..(1usize << slots.eq_be_ri.vars))
@@ -1902,16 +1900,11 @@ pub fn compile_parent_verifier_vm(
             vm.assert_eq_if_nz(slots.pcs_rf_t_tab_mirror[b], exp_tb);
         }
 
-        // 5c. Ring-Sumcheck: `init == sigma`, `final == p_eval * w_eval`.
+        // 5c. The opening's sum-check: `init == sigma`, `final == P_final~(r'[10..]) * w_eval(r')`
+        //     (its first ten challenges fold the code, linked to the fold gadgets).
         vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.pcs_ring_sc), slots.pcs_sigma_mirror);
-        let ring_rhs = vm.mul(slots.pcs_p_eval, slots.pcs_w_eval_mirror);
+        let ring_rhs = vm.mul(slots.pcs_final_mle_mirror, slots.pcs_w_eval_mirror);
         vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.pcs_ring_sc, STEP_WORD_VARS), ring_rhs);
-
-        // 5d. BaseFold sumcheck: `init == p_eval`, `final == eq_eval(r_prime[..10], fold_chals) * final_mle`.
-        vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.pcs_fold_sc), slots.pcs_p_eval);
-        let eq_pref = vm.eq_eval(&pcs_r_prime[..STEP_TOTAL_FOLDS], &pcs_fold_chals);
-        let fold_rhs = vm.mul(eq_pref, slots.pcs_final_mle_mirror);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.pcs_fold_sc, STEP_TOTAL_FOLDS), fold_rhs);
         #[cfg(test)]
         eprintln!("[VM-PROF] after 5 (pcs FINAL): {}", vm.usage_summary());
     }

@@ -102,6 +102,13 @@ impl MerkleTree {
         self.leaves
     }
 
+    /// The `2^min(depth, log2 leaves)` nodes `depth` levels below the root, left to right (the
+    /// tree's canopy at that depth).
+    pub fn level(&self, depth: usize) -> &[Digest] {
+        let depth = depth.min(self.leaves.trailing_zeros() as usize);
+        &self.nodes[1 << depth..2 << depth]
+    }
+
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
     pub fn open(&self, indices: &[usize]) -> Vec<Digest> {
         debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));

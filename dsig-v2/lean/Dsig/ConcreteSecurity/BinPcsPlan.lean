@@ -69,8 +69,8 @@ def shape (r : Row) : BinPcsShape := ⟨r.bitVars, r.logInvRate, r.folds, r.fina
 def wordVars (r : Row) : Nat := r.shape.wordVars
 
 /-- The challenge rounds the QROM envelope charges (`BinPcsParams::challenge_rounds_of`): the
-shape's (`eta` and `alpha`, a round per variable of each of the two sum-checks, one per tree,
-the query challenge) and the grinding challenge when there is one. -/
+shape's (`eta` and `alpha`, a round per variable of the sum-check, one per tree, the query
+challenge and one more) and the grinding challenge when there is one. -/
 def challengeRounds (r : Row) : Nat :=
   r.shape.challengeRounds + (if 0 < r.powBits then 1 else 0)
 
@@ -141,10 +141,10 @@ theorem rbr_le_of_meets {r : Row} (h : r.meets = true) : r.rbr ≤ Frac.twoNeg r
 
 /-- A valid shape has at most `256` rounds (`wordVars ≤ 59`, `totalFolds ≤ wordVars`). -/
 theorem rounds_le_256_of_meets {r : Row} (h : r.meets = true) :
-    3 + r.shape.wordVars + 2 * r.shape.totalFolds ≤ 256 := by
+    3 + r.shape.wordVars + r.shape.totalFolds ≤ 256 := by
   unfold meets shapeOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  show 3 + (r.bitVars - 6) + 2 * (r.bitVars - 6 - r.finalVars) ≤ 256
+  show 3 + (r.bitVars - 6) + (r.bitVars - 6 - r.finalVars) ≤ 256
   omega
 
 theorem rbrBits_eq (r : Row) : r.rbrBits = r.openingBits + 8 := by
@@ -172,11 +172,13 @@ def Row.OpeningSound (r : Row) : Prop :=
     (_ : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
+    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
     (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
+    (trueFinal : List BinExt320 → List BinExt320)
     (_ : ∀ η α, Tsum η α [] =
       query 320 (2 ^ r.shape.wordVars)
         (fun k y => extBit (combinedHiWeight r.shape.wordVars claims η y) k)
@@ -188,22 +190,23 @@ def Row.OpeningSound (r : Row) : Prop :=
     (_ : ∀ η α pref, pref.length < r.shape.wordVars → (Gring η α pref).coeffs.length ≤ 3)
     (_ : ∀ η α pref, pref.length < r.shape.wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
-      List Nat → Bool)
+    (_ : ∀ rPrime, rPrime.length = r.shape.wordVars →
+      finalEval (trueFinal (rPrime.take r.shape.totalFolds)) (rPrime.drop r.shape.totalFolds) = trueP rPrime)
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
     (merkleCollision : Prop)
-    (_ : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound r.shape (baseFoldAccepts η α) trueP
+    (_ : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound r.shape (baseFoldAccepts η α) trueFinal
       merkleCollision)
     (_ : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (_ : ¬ merkleCollision),
     let p := r.shape
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
     let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2.1 c.2.2.2.2
+      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits
 
 theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
@@ -216,12 +219,12 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
 (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`), the claim count, and the row's
 round-by-round level. -/
 theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound := by
-  intro N hN wTable claims hK hclLen laneEvals ringP pEvalOf Tsum Gring wEval trueP hT0 hTfin
-    hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  intro N hN wTable claims hK hclLen laneEvals ringP finalOf finalEval Tsum Gring wEval trueP trueFinal
+    hT0 hTfin hGring hGdeg hGsum hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll
   intro p S AllCoins AllCoinsPow accPow
   have hpow := binPcs_pow_opening_sound r.shape r.powBits r.credit r.credit_le N hN wTable claims
-    hclLen laneEvals ringP pEvalOf Tsum Gring wEval trueP hT0 hTfin hGring hGdeg hGsum
-    baseFoldAccepts merkleCollision hbf hfalse hnocoll
+    hclLen laneEvals ringP finalOf finalEval Tsum Gring wEval trueP trueFinal hT0 hTfin hGring hGdeg
+    hGsum hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll
   have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr r.shape r.credit claims.length
   have hrbr : binPcsRbrErrorPow r.shape r.credit claims.length ≤ Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]

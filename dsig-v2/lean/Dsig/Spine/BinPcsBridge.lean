@@ -9,8 +9,8 @@ were stated on `binPcsRbrError`, which nothing connected to the verifier theorem
 
 1. **Bridge (`binPcsSoundnessError_le_rounds_mul_rbr`, any `BinPcsShape`).** The interactive error that
    `binPcs_opening_sound` proves for `binPcsVerifyAt`,
-   `(K - 1 + 319 + 2 w + f (2 + 2^d0)) / 2^320 + ((2^r + 1)/2^(r+1))^q`, is at most
-   `(3 + w + 2 f) · binPcsRbrError p K` (`w = wordVars`, `f = totalFolds`).
+   `(K - 1 + 319 + 2 w + f 2^d0) / 2^320 + ((2^r + 1)/2^(r+1))^q`, is at most
+   `(3 + w + f) · binPcsRbrError p K` (`w = wordVars`, `f = totalFolds`).
 2. **Uniform-shape opening soundness (`uniform_binPcs_classical128_opening_sound`,
    `uniform_binPcs_qrom128_opening_sound`).** For every uniform parameter set and up to `1024`
    claims, the fraction of verifier coins on which `binPcsVerifyAt` accepts a false claim is
@@ -65,12 +65,12 @@ private theorem le_rbr_query (p : BinPcsShape) (K : Nat) :
     (Frac.le_trans (Whir.Frac.le_max_right _ _) (Whir.Frac.le_max_right _ _))
 
 /-- **Bridge (`binPcsSoundnessError_le_rounds_mul_rbr`).** The concrete interactive error of
-`binPcs_opening_sound` is at most `3 + wordVars + 2 · totalFolds` times the per-round RBR error:
-one batching round, one ring-switch round, `wordVars` ring sumcheck rounds, `totalFolds` BaseFold
-sumcheck rounds, `totalFolds` correlated-agreement terms, and the query round. -/
+`binPcs_opening_sound` is at most `3 + wordVars + totalFolds` times the per-round RBR error: one
+batching round, one ring-switch round, `wordVars` sum-check rounds, `totalFolds`
+correlated-agreement terms, and the query round. -/
 theorem binPcsSoundnessError_le_rounds_mul_rbr (p : BinPcsShape) (K : Nat) :
     binPcsSoundnessError p K ≤
-      (⟨3 + p.wordVars + 2 * p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrError p K := by
+      (⟨3 + p.wordVars + p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrError p K := by
   have h1 := le_rbr_batch p K
   have h2 := le_rbr_alpha p K
   have h3 := le_rbr_sc p K
@@ -78,7 +78,7 @@ theorem binPcsSoundnessError_le_rounds_mul_rbr (p : BinPcsShape) (K : Nat) :
   have h5 := le_rbr_query p K
   generalize binPcsRbrError p K = e at h1 h2 h3 h4 h5 ⊢
   have hdef : binPcsSoundnessError p K =
-      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0), 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
+      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
         (binPcsAgreement p.logInvRate) ^ p.queries := rfl
   rw [hdef]
   generalize (binPcsAgreement p.logInvRate) ^ p.queries = a at h5 ⊢
@@ -86,17 +86,16 @@ theorem binPcsSoundnessError_le_rounds_mul_rbr (p : BinPcsShape) (K : Nat) :
   obtain ⟨an, ad, had⟩ := a
   rw [Frac.le_def] at h1 h2 h3 h4 h5 ⊢
   simp only [binPcsFieldSize] at h1 h2 h3 h4 h5
-  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0)) * ad + an * 2 ^ 320) *
-      (1 * ed) ≤ (3 + p.wordVars + 2 * p.totalFolds) * en * (2 ^ 320 * ad)
+  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0) * ad + an * 2 ^ 320) *
+      (1 * ed) ≤ (3 + p.wordVars + p.totalFolds) * en * (2 ^ 320 * ad)
   generalize (2 : Nat) ^ 320 = F at h1 h2 h3 h4 h5 ⊢
   generalize 2 ^ p.d0 = D at h4 ⊢
   generalize p.wordVars = w
   generalize p.totalFolds = f
   have k1 := Nat.mul_le_mul_left w h3
-  have k2 := Nat.mul_le_mul_left f h3
   have k3 := Nat.mul_le_mul_left f h4
-  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (2 * ed) + f * (D * ed)) * ad ≤
-      ((2 + w + 2 * f) * (en * F)) * ad := by
+  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (D * ed)) * ad ≤
+      ((2 + w + f) * (en * F)) * ad := by
     apply Nat.mul_le_mul_right; grind
   have k5 := Nat.mul_le_mul_left F h5
   grind
@@ -112,8 +111,8 @@ theorem binPcsRbrError_mono_claims (p : BinPcsShape) {K₁ K₂ : Nat} (h : K₁
 
 /-- The number of challenge rounds of a uniform `BinPcs` shape is below `2^8`. -/
 theorem rounds_lt_256 (bitVars r f q : Nat) (h : bitVars ≤ 64) :
-    3 + (BinPcsSpec.mk bitVars r f q).wordVars + 2 * (BinPcsSpec.mk bitVars r f q).totalFolds ≤ 256 := by
-  show 3 + (bitVars - 6) + 2 * (bitVars - 6 - 6) ≤ 256
+    3 + (BinPcsSpec.mk bitVars r f q).wordVars + (BinPcsSpec.mk bitVars r f q).totalFolds ≤ 256 := by
+  show 3 + (bitVars - 6) + (bitVars - 6 - 6) ≤ 256
   omega
 
 /-- At most `256` rounds of error `≤ 2^-(k + 8)` each sum to at most `2^-k`. -/
@@ -144,11 +143,13 @@ theorem uniform_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVars
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (uniformClassical128Spec bitVars).wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
+    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
     (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
+    (trueFinal : List BinExt320 → List BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
       query 320 (2 ^ (uniformClassical128Spec bitVars).wordVars)
         (fun k y => extBit (combinedHiWeight (uniformClassical128Spec bitVars).wordVars claims η y) k)
@@ -161,24 +162,25 @@ theorem uniform_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVars
       (Gring η α pref).coeffs.length ≤ 3)
     (hGsum : ∀ η α pref, pref.length < (uniformClassical128Spec bitVars).wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
-      List Nat → Bool)
+    (hfinal : ∀ rPrime, rPrime.length = (uniformClassical128Spec bitVars).wordVars →
+      finalEval (trueFinal (rPrime.take (uniformClassical128Spec bitVars).totalFolds)) (rPrime.drop (uniformClassical128Spec bitVars).totalFolds) = trueP rPrime)
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
     (merkleCollision : Prop)
     (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (uniformClassical128Spec bitVars)
-      (baseFoldAccepts η α) trueP merkleCollision)
+      (baseFoldAccepts η α) trueFinal merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
     let p := uniformClassical128Spec bitVars
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
     let acc := AllCoins.filter fun c =>
-      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-        c.1.1 c.1.2 c.2.1 c.2.2.1 c.2.2.2
+      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+        c.1.1 c.1.2 c.2.1 c.2.2
     Frac.ofDiv acc.length AllCoins.length ≤ Frac.twoNeg 184 := by
   intro p S AllCoins acc
-  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP pEvalOf Tsum Gring
-    wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP finalOf finalEval Tsum Gring
+    wEval trueP trueFinal hT0 hTfin hGring hGdeg hGsum hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll
   have hbridge := binPcsSoundnessError_le_rounds_mul_rbr p claims.length
   have hrbr : binPcsRbrError p claims.length ≤ Frac.twoNeg 192 :=
     Frac.le_trans (binPcsRbrError_mono_claims p hK) (uniform_binPcs_classical128_sound bitVars hhi).1
@@ -192,11 +194,13 @@ theorem uniform_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (uniformQrom128Spec bitVars).wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
+    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
     (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
+    (trueFinal : List BinExt320 → List BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
       query 320 (2 ^ (uniformQrom128Spec bitVars).wordVars)
         (fun k y => extBit (combinedHiWeight (uniformQrom128Spec bitVars).wordVars claims η y) k)
@@ -209,29 +213,30 @@ theorem uniform_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 
       (Gring η α pref).coeffs.length ≤ 3)
     (hGsum : ∀ η α pref, pref.length < (uniformQrom128Spec bitVars).wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
-      List Nat → Bool)
+    (hfinal : ∀ rPrime, rPrime.length = (uniformQrom128Spec bitVars).wordVars →
+      finalEval (trueFinal (rPrime.take (uniformQrom128Spec bitVars).totalFolds)) (rPrime.drop (uniformQrom128Spec bitVars).totalFolds) = trueP rPrime)
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
     (merkleCollision : Prop)
     (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (uniformQrom128Spec bitVars)
-      (baseFoldAccepts η α) trueP merkleCollision)
+      (baseFoldAccepts η α) trueFinal merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
     let p := uniformQrom128Spec bitVars
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
     let acc := AllCoins.filter fun c =>
-      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-        c.1.1 c.1.2 c.2.1 c.2.2.1 c.2.2.2
+      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+        c.1.1 c.1.2 c.2.1 c.2.2
     Frac.ofDiv acc.length AllCoins.length ≤ Frac.twoNeg 256 := by
   intro p S AllCoins acc
-  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP pEvalOf Tsum Gring
-    wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP finalOf finalEval Tsum Gring
+    wEval trueP trueFinal hT0 hTfin hGring hGdeg hGsum hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll
   have hbridge := binPcsSoundnessError_le_rounds_mul_rbr p claims.length
   have hrbr : binPcsRbrError p claims.length ≤ Frac.twoNeg 264 :=
     Frac.le_trans (binPcsRbrError_mono_claims p hK) (uniform_binPcs_qrom128_sound bitVars hhi).1
-  have hround : 3 + p.wordVars + 2 * p.totalFolds ≤ 256 := by
-    show 3 + (bitVars - 6) + 2 * (bitVars - 6 - 6) ≤ 256
+  have hround : 3 + p.wordVars + p.totalFolds ≤ 256 := by
+    show 3 + (bitVars - 6) + (bitVars - 6 - 6) ≤ 256
     omega
   exact Frac.le_trans hsound (Frac.le_trans hbridge (rounds_mul_twoNeg _ 256 hround _ hrbr))
 
@@ -269,9 +274,9 @@ def binPcsRbrErrorPow (p : BinPcsShape) (credit numClaims : Nat) : Frac :=
   Frac.max (Frac.max tBatch tAlpha) (Frac.max tSc tQueryMca)
 
 /-- Interactive `BinPcs` error with `credit` bits of pre-query PoW grinding:
-`(K - 1 + 319 + 2 w + f (2 + 2^d0)) / 2^320 + ((2^r + 1)/2^(r+1))^q · 2^-credit`. -/
+`(K - 1 + 319 + 2 w + f 2^d0) / 2^320 + ((2^r + 1)/2^(r+1))^q · 2^-credit`. -/
 def binPcsSoundnessErrorPow (p : BinPcsShape) (credit numClaims : Nat) : Frac :=
-  ⟨numClaims - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0),
+  ⟨numClaims - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0,
     binPcsFieldSize, binPcsFieldSize_pos⟩ +
   (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit
 
@@ -308,10 +313,10 @@ theorem binPcsRbrErrorPow_mono_claims (p : BinPcsShape) (credit : Nat) {K₁ K�
   · exact Whir.Frac.le_max_right _ _
 
 /-- **PoW Interactive-to-RBR Bridge (`binPcsSoundnessErrorPow_le_rounds_mul_rbr`)**:
-`binPcsSoundnessErrorPow p credit K ≤ (3 + wordVars + 2 * totalFolds) · binPcsRbrErrorPow p credit K`. -/
+`binPcsSoundnessErrorPow p credit K ≤ (3 + wordVars + totalFolds) · binPcsRbrErrorPow p credit K`. -/
 theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsShape) (credit K : Nat) :
     binPcsSoundnessErrorPow p credit K ≤
-      (⟨3 + p.wordVars + 2 * p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow p credit K := by
+      (⟨3 + p.wordVars + p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow p credit K := by
   have h1 := le_rbrPow_batch p credit K
   have h2 := le_rbrPow_alpha p credit K
   have h3 := le_rbrPow_sc p credit K
@@ -319,7 +324,7 @@ theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsShape) (credit K : 
   have h5 := le_rbrPow_query p credit K
   generalize binPcsRbrErrorPow p credit K = e at h1 h2 h3 h4 h5 ⊢
   have hdef : binPcsSoundnessErrorPow p credit K =
-      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0), 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
+      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
         (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit := rfl
   rw [hdef]
   generalize (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit = a at h5 ⊢
@@ -327,17 +332,16 @@ theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsShape) (credit K : 
   obtain ⟨an, ad, had⟩ := a
   rw [Frac.le_def] at h1 h2 h3 h4 h5 ⊢
   simp only [binPcsFieldSize] at h1 h2 h3 h4 h5
-  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0)) * ad + an * 2 ^ 320) *
-      (1 * ed) ≤ (3 + p.wordVars + 2 * p.totalFolds) * en * (2 ^ 320 * ad)
+  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0) * ad + an * 2 ^ 320) *
+      (1 * ed) ≤ (3 + p.wordVars + p.totalFolds) * en * (2 ^ 320 * ad)
   generalize (2 : Nat) ^ 320 = F at h1 h2 h3 h4 h5 ⊢
   generalize 2 ^ p.d0 = D at h4 ⊢
   generalize p.wordVars = w
   generalize p.totalFolds = f
   have k1 := Nat.mul_le_mul_left w h3
-  have k2 := Nat.mul_le_mul_left f h3
   have k3 := Nat.mul_le_mul_left f h4
-  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (2 * ed) + f * (D * ed)) * ad ≤
-      ((2 + w + 2 * f) * (en * F)) * ad := by
+  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (D * ed)) * ad ≤
+      ((2 + w + f) * (en * F)) * ad := by
     apply Nat.mul_le_mul_right; grind
   have k5 := Nat.mul_le_mul_left F h5
   grind
@@ -440,7 +444,7 @@ them to the query term is weaker. -/
 private theorem twoNeg_mul_binPcsSoundnessError_le (p : BinPcsShape) {b c : Nat} (hcb : c ≤ b)
     (K : Nat) : Frac.twoNeg b * binPcsSoundnessError p K ≤ binPcsSoundnessErrorPow p c K := by
   unfold binPcsSoundnessError binPcsSoundnessErrorPow
-  let poly : Frac := ⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0),
+  let poly : Frac := ⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0,
     binPcsFieldSize, binPcsFieldSize_pos⟩
   let qterm : Frac := (binPcsAgreement p.logInvRate) ^ p.queries
   change Frac.twoNeg b * (poly + qterm) ≤ poly + qterm * Frac.twoNeg c
@@ -474,11 +478,13 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
+    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
     (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
+    (trueFinal : List BinExt320 → List BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
       query 320 (2 ^ p.wordVars) (fun k y => extBit (combinedHiWeight p.wordVars claims η y) k)
         (fun y => ofLimb0 (wTable y)) α)
@@ -488,28 +494,29 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
     (hGdeg : ∀ η α pref, pref.length < p.wordVars → (Gring η α pref).coeffs.length ≤ 3)
     (hGsum : ∀ η α pref, pref.length < p.wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
-      List Nat → Bool)
+    (hfinal : ∀ rPrime, rPrime.length = p.wordVars →
+      finalEval (trueFinal (rPrime.take p.totalFolds)) (rPrime.drop p.totalFolds) = trueP rPrime)
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
     (merkleCollision : Prop)
-    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound p (baseFoldAccepts η α) trueP merkleCollision)
+    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound p (baseFoldAccepts η α) trueFinal merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
     let Sw := List.range (N * 2 ^ powBits)
     let AllCoinsPow := coinPairs Sw AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ powBits == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2.1 c.2.2.2.2
+      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ binPcsSoundnessErrorPow p credit claims.length := by
   intro S AllCoins Sw AllCoinsPow accPow
-  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP pEvalOf Tsum Gring
-    wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
-  let qAcc := fun c : (BinExt320 × BinExt320) × (List BinExt320 × (List BinExt320 × List Nat)) =>
-    binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-      c.1.1 c.1.2 c.2.1 c.2.2.1 c.2.2.2
+  have hsound := binPcs_opening_sound p wTable claims hclLen laneEvals ringP finalOf finalEval Tsum Gring
+    wEval trueP trueFinal hT0 hTfin hGring hGdeg hGsum hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  let qAcc := fun c : (BinExt320 × BinExt320) × (List BinExt320 × List Nat) =>
+    binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+      c.1.1 c.1.2 c.2.1 c.2.2
   have hprod : accPow.length = N * (AllCoins.filter qAcc).length := by
     have h1 := pow_query_product_count Sw AllCoins (fun w => w % 2 ^ powBits == 0) qAcc
     have h2 := pow_pass_count N powBits
@@ -518,17 +525,14 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
     simp [AllCoinsPow, Sw, length_coinPairs]
   have hApos : 0 < AllCoins.length := by
     change 0 < (coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))).length
-    rw [length_coinPairs, length_coinPairs, length_coinPairs, length_coinPairs,
-      length_tuples_eq, length_tuples_eq, length_words]
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))).length
+    rw [length_coinPairs, length_coinPairs, length_coinPairs, length_tuples_eq, length_words]
     have hSlen : S.length = 2 ^ 320 := BinExt320.length_elems
     rw [hSlen]
     have h2pos : 0 < 2 := Nat.zero_lt_succ 1
     have hQpos : 0 < 2 ^ 320 := Nat.pow_pos h2pos
     have hfib : 0 < p.numFibers ^ p.queries := Nat.pow_pos (Nat.pow_pos h2pos)
-    exact Nat.mul_pos (Nat.mul_pos hQpos hQpos)
-      (Nat.mul_pos (Nat.pow_pos hQpos)
-        (Nat.mul_pos (Nat.pow_pos hQpos) hfib))
+    exact Nat.mul_pos (Nat.mul_pos hQpos hQpos) (Nat.mul_pos (Nat.pow_pos hQpos) hfib)
   have hfrac : Frac.ofDiv accPow.length AllCoinsPow.length ≤
       Frac.twoNeg powBits * Frac.ofDiv (AllCoins.filter qAcc).length AllCoins.length := by
     rw [hprod, hlen]
@@ -621,9 +625,9 @@ end Pow
 
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessError_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_classical128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformClassical128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_qrom128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformQrom128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_classical128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 12 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.totalFolds, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformClassical128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:finalEval, param:merkleCollision, param:trueFinal, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_qrom128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 12 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.totalFolds, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformQrom128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:finalEval, param:merkleCollision, param:trueFinal, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 12 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsShape.totalFolds, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:finalEval, param:merkleCollision, param:trueFinal, param:trueP, param:wEval, param:wTable]
 [IACR-AUDIT PASS] Dsig.Spine.pow_pass_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.pow_query_product_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_pow_classical128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]

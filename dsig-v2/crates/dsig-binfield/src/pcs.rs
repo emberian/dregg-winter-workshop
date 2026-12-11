@@ -19,13 +19,18 @@
 //!    Merkle tree.
 //! 3. **Ring-Switching ([DP24] §4)**: To open `K` multilinear bit claims `m~(z^(i)_lo, z^(i)_hi) = v^(i)`,
 //!    the prover sends `s^(i) in E^64` (`s^(i)_u = m~(u, z^(i)_hi)`). The verifier checks
-//!    `<s^(i), eq(z^(i)_lo, .)> = v^(i)`, draws `eta, alpha in E`, and checks the 320 `GF2_64`
-//!    basis projections via one `(n - 6)`-round degree-2 sumcheck on `sum_y P(y) * W(y) = sigma`,
-//!    where `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` is evaluated at the final point `r''`
-//!    by the verifier in `O(n)` steps via the factored rank-1 tensor in `E (x)_{F_2} E`.
-//! 4. **Lockstep BaseFold**: Opening `P~(r'') = p_eval` runs BaseFold at rate `rho = 2^-log_inv_rate`
-//!    with Merkle trees every `fold` steps down to `FINAL_VARS = 6` (`64` final `BinExt` coeffs)
-//!    and one correlated Octopus-deduplicated query phase of `queries` trajectories.
+//!    `<s^(i), eq(z^(i)_lo, .)> = v^(i)`, draws `eta, alpha in E`, and reduces the 320 `GF2_64` basis
+//!    projections to one claim `sum_y P(y) W(y) = sigma`, where
+//!    `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))`.
+//! 4. **One sum-check, lockstep BaseFold**: a degree-2 sum-check on `sum_y P(y) W(y) = sigma` over the
+//!    `n - 6` word variables, lowest first. Its first `n - 6 - final_vars` challenges also fold the
+//!    code (BaseFold at rate `rho = 2^-log_inv_rate`, a Merkle tree after each stage of the fold
+//!    schedule but the last); the prover then sends `P(r_fold, .)` as `2^final_vars` coefficients, and
+//!    the sum-check's last `final_vars` rounds run on that polynomial. The verifier ends with
+//!    `P~(r') W~(r')`, evaluating `W~(r')` in `O(n)` steps through the factored rank-1 tensor in
+//!    `E (x)_{F_2} E`, then runs one correlated Octopus-deduplicated query phase of `queries`
+//!    trajectories. An opened fiber after stage 0 omits the symbols the verifier folds from the
+//!    stage before.
 
 use dsig_field::keccak::Digest;
 use dsig_field::par;
@@ -34,13 +39,34 @@ use crate::accounting;
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64, pair_products_c02, pair_products_c02_gf64, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
-    MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves_ext_batch, hash_leaves_gf64_batch,
-    root_from_opening,
+    MerkleTree, hash_leaf_ext, hash_leaf_gf64, root_from_opening,
 };
 use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
 use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
+
+/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] to stderr.
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// The phase timer [`trace_enabled`] reports through: `lap(what)` prints the time since the last lap.
+struct PhaseTrace(Option<std::time::Instant>);
+
+impl PhaseTrace {
+    fn start() -> Self {
+        Self(trace_enabled().then(std::time::Instant::now))
+    }
+
+    fn lap(&mut self, what: core::fmt::Arguments<'_>) {
+        if let Some(t) = &mut self.0 {
+            eprintln!("[pcs] {:>9.3} ms  {what}", t.elapsed().as_secs_f64() * 1e3);
+            *t = std::time::Instant::now();
+        }
+    }
+}
 /// Merkle digest bits of every `BinPcs` tree (`50`-byte `TurboSHAKE256`).
 const DIGEST_BITS: f64 = 400.0;
 
@@ -117,7 +143,8 @@ pub enum BinPcsError {
     Size,
     Claims,
     RingSwitch,
-    RingSumcheck,
+    /// The sum-check's last claim is not `P~(r') W~(r')` at the final polynomial.
+    Sumcheck,
     BaseFoldSumcheck,
     FinalPoly,
     Pow,
@@ -350,12 +377,11 @@ impl BinPcsParams {
     }
 
     /// The challenge rounds `k` the QROM envelope charges (`qrom_bits_at`): the two challenges
-    /// `eta, alpha`, one per round of the ring-switching and BaseFold sum-checks (`2 word_vars`),
-    /// one per inner tree root and the final message, the query challenge, and the grinding
-    /// challenge when there is one. `Dsig.ConcreteSecurity.BinPcsShipped.challengeRounds` is the
-    /// same function of the shape.
+    /// `eta, alpha`, one per round of the sum-check (`word_vars`), one per inner tree root and the
+    /// final message, the query challenge, one more, and the grinding challenge when there is one.
+    /// `Dsig.Spine.BinPcsShape.challengeRounds` is the same function of the shape.
     pub const fn challenge_rounds_of(word_vars: usize, num_trees: usize, pow_bits: u32) -> usize {
-        4 + 2 * word_vars + num_trees + (pow_bits > 0) as usize
+        4 + word_vars + num_trees + (pow_bits > 0) as usize
     }
 
     /// [`Self::challenge_rounds_of`] for these parameters.
@@ -403,18 +429,16 @@ impl BinPcsParams {
         const DIGEST: f64 = 50.0;
         let ext = BIN_EXT_BYTES as f64;
         let stages = self.fold_schedule.len();
-        let fiber_bytes = fibers
-            .iter()
-            .zip(&self.fold_schedule)
-            .enumerate()
-            .map(|(i, (&u, &k))| u * (1usize << k) as f64 * if i == 0 { 8.0 } else { ext })
+        let fiber_bytes = (0..stages)
+            .map(|i| {
+                let symbols = fibers[i] * (1usize << self.fold_schedule[i]) as f64;
+                if i == 0 { symbols * 8.0 } else { (symbols - fibers[i - 1]) * ext }
+            })
             .collect();
         ProofBytes {
-            framing: 4.0 * (6 + 3 * stages) as f64,
+            framing: 4.0 * (5 + 3 * stages) as f64,
             lane_evals: (claims * 64) as f64 * ext,
-            ring_sumcheck: (2 * self.word_vars) as f64 * ext,
-            p_eval: ext,
-            fold_sumcheck: (2 * (self.word_vars - self.final_vars)) as f64 * ext,
+            sumcheck: (2 * self.word_vars) as f64 * ext,
             inner_roots: (stages - 1) as f64 * DIGEST,
             final_coeffs: (1usize << self.final_vars) as f64 * ext,
             fibers: fiber_bytes,
@@ -426,7 +450,7 @@ impl BinPcsParams {
     /// Every integer of the shape, for binding into a transcript: size, rate, first fold, query
     /// count, target, grinding bits, final size and the schedule.
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = b"dsig-binpcs/v1".to_vec();
+        let mut out = b"dsig-binpcs/v2".to_vec();
         for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, self.target.transcript_tag() as usize] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
@@ -497,37 +521,127 @@ fn bit_reverse(x: usize, bits: usize) -> usize {
     if bits == 0 { 0 } else { x.reverse_bits() >> (usize::BITS as usize - bits) }
 }
 
-/// Lin–Chung–Han Additive FFT evaluating `2^m` Novel-Basis coefficients on `U^(0)` of size `2^d`.
-fn additive_fft(coeffs: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
-    let m = coeffs.len().trailing_zeros() as usize;
-    assert_eq!(coeffs.len(), 1 << m);
-    assert!(d >= m);
-    let n = 1usize << d;
-    let mut cur = vec![GF2_64::ZERO; n];
-    par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
+/// `log2` of the words of a block [`additive_fft`] transforms in cache before it goes out to
+/// memory: two blocks of `2^14` words are `256 KiB`.
+const FFT_CACHE_BITS: usize = 14;
+
+/// `out[i] = src[bit_reverse(i, m)]` (`src.len() = 2^m`), a tile of `2^5 x 2^5` words at a time so
+/// that both sides are read and written along cache lines.
+fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
+    const B: usize = 5;
+    const T: usize = 1 << B;
+    let n = src.len();
+    assert!(n.is_power_of_two());
+    let m = n.trailing_zeros() as usize;
+    if m < 2 * B {
+        return (0..n).map(|i| src[bit_reverse(i, m)]).collect();
+    }
+    // `i = (a, y, c)`: `B` top bits, `m - 2B` middle bits, `B` low bits; `bit_reverse(i)` is
+    // `(rev c, rev y, rev a)`, so the tile of `src` at middle `rev y` lands, transposed, at `y`.
+    let mid_bits = m - 2 * B;
+    let mut out = vec![GF2_64::ZERO; n];
+    struct Dst(*mut GF2_64);
+    // SAFETY: the workers write disjoint rows of `out` (one middle value `y` each), and `out`
+    // outlives them.
+    unsafe impl Sync for Dst {}
+    let dst = Dst(out.as_mut_ptr());
+    let tiles = 1usize << mid_bits;
+    let workers = par::threads().min(tiles);
+    par::for_each_worker(workers, |w| {
+        let dst = &dst;
+        let mut tile = [[GF2_64::ZERO; T]; T];
+        for y in w * tiles / workers..(w + 1) * tiles / workers {
+            let ry = bit_reverse(y, mid_bits);
+            for a in 0..T {
+                let row = &src[(a << (m - B)) | (ry << B)..][..T];
+                for (c, &v) in row.iter().enumerate() {
+                    tile[bit_reverse(c, B)][bit_reverse(a, B)] = v;
+                }
+            }
+            for (x, row) in tile.iter().enumerate() {
+                // SAFETY: row `(x, y)` of `out` is `T` words at `(x << (m - B)) | (y << B)`, inside `out`,
+                // and only this worker writes it.
+                unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), dst.0.add((x << (m - B)) | (y << B)), T) };
+            }
         }
     });
-    if m == 0 {
-        return cur;
-    }
+    out
+}
+
+/// Lin–Chung–Han Additive FFT evaluating `2^m` Novel-Basis coefficients on `U^(0)` of size `2^d`,
+/// given in bit-reversed order (`coeffs_rev[i]` is coefficient `bit_reverse(i, m)`).
+///
+/// The transform is `m` layers, the one with half `2^(d - s - 1)` for `s = m - 1` down to `0`; a layer
+/// works inside blocks of twice its half ([`crate::clmul::additive_fft_chunk`]). The layers whose
+/// blocks fit in `2^FFT_CACHE_BITS` words run on one such block at a time, from the coefficients to
+/// the block's words in memory; the rest run three at a time
+/// ([`crate::clmul::additive_fft_group`]), one pass over the codeword per three layers.
+fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
+    let m = coeffs_rev.len().trailing_zeros() as usize;
+    assert_eq!(coeffs_rev.len(), 1 << m);
+    assert!(d >= m);
+    let n = 1usize << d;
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+    let spread = |off: usize, out: &mut [GF2_64]| {
+        for (k, slot) in out.iter_mut().enumerate() {
+            *slot = coeffs_rev[(off + k) >> (d - m)];
+        }
+    };
+    let c = d.min(FFT_CACHE_BITS);
+    // Layers `s >= s_cache` have blocks of at most `2^c` words.
+    let s_cache = (d - c).min(m);
+    let mut trace = PhaseTrace::start();
+    let mut cur = vec![GF2_64::ZERO; n];
+    par::for_each_aligned_chunk_mut(&mut cur, 1 << c, 1, |off, part| {
+        let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
+        for (i, out) in part.chunks_exact_mut(1 << c).enumerate() {
+            spread(off + (i << c), &mut a);
+            let mut s = m;
+            while s > s_cache {
+                let g = fft_layers_in_one_pass(d, s, s_cache);
+                fft_pass(&a, &mut b, 0, d, s, g, &luts);
+                core::mem::swap(&mut a, &mut b);
+                s -= g;
+            }
+            out.copy_from_slice(&a);
+        }
+    });
+    trace.lap(format_args!("fft: spread and layers {s_cache}..{m} in cache"));
     let mut next = vec![GF2_64::ZERO; n];
-    for s in (0..m).rev() {
-        let half_bits = d - s - 1;
-        let half = 1usize << half_bits;
-        let half_mask = half - 1;
-        let block = half << 1;
-        let lut = subs.byte_luts(s);
+    let mut s = s_cache;
+    while s > 0 {
+        let g = fft_layers_in_one_pass(d, s, 0);
         let src = &cur[..];
-        let next_pairs: &mut [[GF2_64; 2]] = next.as_chunks_mut::<2>().0;
-        par::for_each_chunk_mut(next_pairs, 1 << 13, |p_start, pair_chunk| {
-            let flat: &mut [GF2_64] = pair_chunk.as_flattened_mut();
-            crate::clmul::additive_fft_chunk(src, flat, p_start, half_bits, half, half_mask, block, &lut);
-        });
+        par::for_each_aligned_chunk_mut(&mut next, 1 << 6, 1 << 7, |off, out| fft_pass(src, out, off, d, s, g, &luts));
         core::mem::swap(&mut cur, &mut next);
+        trace.lap(format_args!("fft: layers {}..{s}", s - g));
+        s -= g;
     }
     cur
+}
+
+/// How many of the layers `s - 1, s - 2, ..` (down to `s_lo`) one pass runs: three when their halves
+/// hold a run of [`crate::clmul::additive_fft_group_lanes`] words, else one.
+fn fft_layers_in_one_pass(d: usize, s: usize, s_lo: usize) -> usize {
+    let half = 1usize << (d - s);
+    if half >= crate::clmul::additive_fft_group_lanes() { (s - s_lo).min(3) } else { 1 }
+}
+
+/// Layers `s - 1` down to `s - g` of the transform from `src` to `out`, the part of the output at
+/// `out_off`; `src` starts at a block boundary of layer `s - g`.
+fn fft_pass(src: &[GF2_64], out: &mut [GF2_64], out_off: usize, d: usize, s: usize, g: usize, luts: &[[[GF2_64; 256]; 4]]) {
+    let half_bits = d - s;
+    let half = 1usize << half_bits;
+    let lanes = crate::clmul::additive_fft_group_lanes();
+    if half >= lanes && out.len().is_multiple_of(lanes << g) {
+        let layer_luts: Vec<&[[GF2_64; 256]; 4]> = (0..g).map(|t| &luts[s - 1 - t]).collect();
+        crate::clmul::additive_fft_group(src, out, out_off, half, &layer_luts);
+    } else {
+        assert_eq!(g, 1, "a pass of one layer");
+        let pairs: &mut [[GF2_64; 2]] = out.as_chunks_mut::<2>().0;
+        let flat: &mut [GF2_64] = pairs.as_flattened_mut();
+        crate::clmul::additive_fft_chunk(src, flat, out_off / 2, half_bits, half, half - 1, half << 1, &luts[s - 1]);
+    }
 }
 
 fn fold_code_gf64(code: &[GF2_64], step: usize, r: BinExt, subs: &Subspaces) -> Vec<BinExt> {
@@ -570,29 +684,10 @@ impl BinProverState {
         &self.commitment
     }
 
-    /// Recompute the `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
+    /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
     pub fn stage0_canopy(&self, depth: usize) -> Vec<Digest> {
-        let f0 = 1usize << self.params.fold_schedule[0];
-        let digests = hash_leaves_gf64_batch(&self.code0, f0);
-        canopy_from_leaves(&digests, depth)
+        self.tree0.level(depth).to_vec()
     }
-}
-
-/// Reduce `leaves` (power-of-two length `L`) bottom-up to the `2^min(depth, log2 L)` nodes at `depth`
-/// below the root, matching [`MerkleTree`] internal hashing (`hash_nodes_batch`).
-pub fn canopy_from_leaves(leaves: &[Digest], depth: usize) -> Vec<Digest> {
-    assert!(leaves.len().is_power_of_two() && !leaves.is_empty());
-    let target = (1usize << depth).min(leaves.len());
-    let mut cur = leaves.to_vec();
-    while cur.len() > target {
-        let half = cur.len() / 2;
-        let mut next = vec![[0u8; 50]; half];
-        par::for_each_chunk_mut(&mut next, 512, |off, chunk| {
-            dsig_field::keccak::hash_nodes_batch(&cur[2 * off..2 * (off + chunk.len())], chunk);
-        });
-        cur = next;
-    }
-    cur
 }
 
 /// What the query phase opened in one stage: distinct fibers and Merkle siblings.
@@ -605,12 +700,12 @@ pub struct OpenedCounts {
 impl OpenedCounts {
     /// The counts of each stage of `proof`, opened under `params`.
     pub fn of(params: &BinPcsParams, proof: &BinPcsProof) -> Vec<Self> {
-        proof
-            .openings
-            .iter()
-            .zip(&params.fold_schedule)
-            .map(|(op, &k)| Self { fibers: (op.base_fibers.len() + op.ext_fibers.len()) >> k, siblings: op.siblings.len() })
-            .collect()
+        let mut out: Vec<Self> = Vec::with_capacity(proof.openings.len());
+        for (op, &k) in proof.openings.iter().zip(&params.fold_schedule) {
+            let elided = out.last().map_or(0, |prev| prev.fibers);
+            out.push(Self { fibers: (op.base_fibers.len() + op.ext_fibers.len() + elided) >> k, siblings: op.siblings.len() });
+        }
+        out
     }
 
     /// The counts of each stage when the stage-0 fiber indices `sampled` (with repeats, in any
@@ -653,22 +748,18 @@ impl OpenedCounts {
 /// [`BinPcsParams::proof_bytes`], expected values for [`BinPcsParams::expected_proof_bytes`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofBytes {
-    /// The `u32` lengths: six vectors, and three per stage opening (`24 + 12 stages`).
+    /// The `u32` lengths: five vectors, and three per stage opening (`20 + 12 stages`).
     pub framing: f64,
     /// `64` lane values per claim (`2560 K`).
     pub lane_evals: f64,
-    /// `(c0, c2)` per round of the ring-switching sum-check (`80 word_vars`).
-    pub ring_sumcheck: f64,
-    /// The claimed `P~(r')` that sum-check ends in (`40`).
-    pub p_eval: f64,
-    /// `(c0, c2)` per round of the BaseFold sum-check (`80 (word_vars - final_vars)`).
-    pub fold_sumcheck: f64,
+    /// `(c0, c2)` per round of the sum-check (`80 word_vars`).
+    pub sumcheck: f64,
     /// One `50`-byte root per inner tree.
     pub inner_roots: f64,
     /// `2^final_vars` coefficients of `40` bytes.
     pub final_coeffs: f64,
-    /// Per stage, the opened fibers: `2^f_0` symbols of `8` bytes in stage 0, `2^f_i` of `40`
-    /// bytes later.
+    /// Per stage, the opened fibers: `2^f_0` symbols of `8` bytes in stage 0; in stage `i > 0`,
+    /// `2^f_i` symbols of `40` bytes per fiber less one per fiber opened in stage `i - 1`.
     pub fibers: Vec<f64>,
     /// Per stage, `50` bytes per Merkle sibling.
     pub siblings: Vec<f64>,
@@ -680,9 +771,7 @@ impl ProofBytes {
     pub fn total(&self) -> f64 {
         self.framing
             + self.lane_evals
-            + self.ring_sumcheck
-            + self.p_eval
-            + self.fold_sumcheck
+            + self.sumcheck
             + self.inner_roots
             + self.final_coeffs
             + self.fibers.iter().sum::<f64>()
@@ -704,13 +793,14 @@ const POW_TRAILER_MAGIC: &[u8; 4] = b"BPOW";
 pub struct BinPcsProof {
     /// Per claim, the 64 Ring-Switching lane evaluations `s_u = m~(u, z_hi)`.
     pub lane_evals: Vec<[BinExt; 64]>,
-    /// `(c0, c2)` per round of the `(n - 6)`-round Ring-Switching sumcheck `sum_y P(y) W(y) = sigma`.
-    pub ring_sumcheck: Vec<[BinExt; 2]>,
-    pub p_eval: BinExt,
-    /// `(c0, c2)` per round of the BaseFold sumcheck `sum_y P(y) eq(r'', y) = p_eval`.
-    pub fold_sumcheck: Vec<[BinExt; 2]>,
+    /// `(c0, c2)` per round of the `word_vars`-round sum-check `sum_y P(y) W(y) = sigma`, whose first
+    /// `word_vars - final_vars` challenges fold the code.
+    pub sumcheck: Vec<[BinExt; 2]>,
     pub inner_roots: Vec<Digest>,
+    /// `P(r_fold, .)` as `2^final_vars` multilinear monomial coefficients.
     pub final_coeffs: Vec<BinExt>,
+    /// Per stage, the opened fibers and their Merkle siblings; a fiber of stage `i > 0` without the
+    /// symbols the verifier folds from stage `i - 1`.
     pub openings: Vec<TreeOpening>,
     /// Pre-query PoW grinding nonce (`0` when `params.pow_bits == 0` or external consensus PoW is used).
     pub pow_nonce: u64,
@@ -726,14 +816,8 @@ impl BinPcsProof {
                 out.extend_from_slice(&e.to_bytes());
             }
         }
-        put_u32(&mut out, self.ring_sumcheck.len());
-        for [c0, c2] in &self.ring_sumcheck {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
-        }
-        out.extend_from_slice(&self.p_eval.to_bytes());
-        put_u32(&mut out, self.fold_sumcheck.len());
-        for [c0, c2] in &self.fold_sumcheck {
+        put_u32(&mut out, self.sumcheck.len());
+        for [c0, c2] in &self.sumcheck {
             out.extend_from_slice(&c0.to_bytes());
             out.extend_from_slice(&c2.to_bytes());
         }
@@ -799,16 +883,10 @@ impl BinPcsProof {
             }
             lane_evals.push(s);
         }
-        let n_ring = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
-        let mut ring_sumcheck = Vec::with_capacity(n_ring);
-        for _ in 0..n_ring {
-            ring_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
-        }
-        let p_eval = ext(&mut at)?;
-        let n_fold = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
-        let mut fold_sumcheck = Vec::with_capacity(n_fold);
-        for _ in 0..n_fold {
-            fold_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
+        let n_rounds = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
+        let mut sumcheck = Vec::with_capacity(n_rounds);
+        for _ in 0..n_rounds {
+            sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
         }
         let n_roots = count(&mut at, 64, 50)?;
         let mut inner_roots = Vec::with_capacity(n_roots);
@@ -852,31 +930,27 @@ impl BinPcsProof {
         } else {
             return None;
         };
-        (at == bytes.len()).then_some(Self {
-            lane_evals,
-            ring_sumcheck,
-            p_eval,
-            fold_sumcheck,
-            inner_roots,
-            final_coeffs,
-            openings,
-            pow_nonce,
-        })
+        (at == bytes.len()).then_some(Self { lane_evals, sumcheck, inner_roots, final_coeffs, openings, pow_nonce })
     }
 }
 
 /// Commit a packed bit-table (`words.len() == 1 << (bit_vars - 6)`).
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
+    let mut trace = PhaseTrace::start();
     let words: Vec<GF2_64> = bit_words.iter().map(|&w| GF2_64(w)).collect();
-    let mut coeffs = words.clone();
+    // The Möbius transform acts on every index bit alike, so it commutes with reversing the bits.
+    let mut coeffs = bit_reversed(&words);
+    trace.lap(format_args!("commit: copy 2^{} words, and bit-reversed", params.word_vars));
     mobius_gf64(&mut coeffs);
+    trace.lap(format_args!("commit: mobius"));
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars);
     let code0 = additive_fft(&coeffs, d0, &subs);
+    trace.lap(format_args!("commit: additive fft to 2^{d0}"));
     let f0 = 1usize << params.fold_schedule[0];
-    let digests = hash_leaves_gf64_batch(&code0, f0);
-    let tree0 = MerkleTree::new(digests);
+    let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
+    trace.lap(format_args!("commit: merkle tree of 2^{} leaves of {f0} words", d0 - params.fold_schedule[0]));
     let commitment = BinCommitment { root: tree0.root() };
     (
         commitment.clone(),
@@ -1131,73 +1205,83 @@ fn bind_pcs_statement(
     Ok(())
 }
 
-/// Prove degree-2 sumcheck `sum_y A(y) * B(y) = claim` in characteristic 2.
-///
-/// For `q(X) = c0 + c1 X + c2 X^2`, `q(0) = c0` and `q(1) = c0 ^ c1 ^ c2`, so
-/// `q(0) ^ q(1) = c1 ^ c2 = claim`. The prover sends `[c0, c2]` and the verifier derives
-/// `c1 = claim ^ c2`.
-fn prove_product_sumcheck_gf64(
-    p_words: &[GF2_64],
-    mut w_table: Vec<BinExt>,
-    mut claim: BinExt,
-    t: &mut BinTranscript,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    let rounds = p_words.len().trailing_zeros() as usize;
-    let mut msgs = Vec::with_capacity(rounds);
-    let mut point = Vec::with_capacity(rounds);
-
-    // Round 0: `p_words` is in `GF2_64` (lazy SIMD `pair_products_c02_gf64`).
+/// One round of the degree-2 sum-check `sum_y P(y) W(y) = claim` in characteristic 2, over its
+/// lowest variable: `[c0, c2]` of `q(X) = c0 + c1 X + c2 X^2`, `q(X) = sum_y P(X, y) W(X, y)`. The verifier
+/// derives `c1 = claim + c2` (`q(0) + q(1) = c1 + c2`).
+fn sumcheck_round(p: &[BinExt], w: &[BinExt]) -> [BinExt; 2] {
     const SC_PAIRS: usize = 1 << 11;
-    let [c0_0, c2_0] = {
-        let blocks = (p_words.len() / 2).div_ceil(SC_PAIRS);
-        par::fold_range(
-            blocks,
-            2,
-            || [BinExt::ZERO; 2],
-            |[a0, a2], b| {
-                let lo = 2 * SC_PAIRS * b;
-                let hi = (lo + 2 * SC_PAIRS).min(p_words.len());
-                let [p0, p2] = pair_products_c02_gf64(&w_table[lo..hi], &p_words[lo..hi]);
-                [a0 ^ p0, a2 ^ p2]
-            },
-            |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
-        )
-    };
-    let c1_0 = claim ^ c2_0;
-    t.absorb_ext(b"binpcs/sumcheck", &[c0_0, c2_0]);
-    let r0 = t.challenge_ext();
-    claim = c0_0 ^ (r0 * (c1_0 ^ (r0 * c2_0)));
-    msgs.push([c0_0, c2_0]);
-    point.push(r0);
-    let mut p_cur = fold_gf64(p_words, r0);
-    w_table = fold(&w_table, r0);
+    par::fold_range(
+        (p.len() / 2).div_ceil(SC_PAIRS),
+        2,
+        || [BinExt::ZERO; 2],
+        |[a0, a2], b| {
+            let lo = 2 * SC_PAIRS * b;
+            let hi = (lo + 2 * SC_PAIRS).min(p.len());
+            let [p0, p2] = pair_products_c02(&p[lo..hi], &w[lo..hi]);
+            [a0 ^ p0, a2 ^ p2]
+        },
+        |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
+    )
+}
 
-    for _ in 1..rounds {
-        let [c0, c2] = {
-            let blocks = (p_cur.len() / 2).div_ceil(SC_PAIRS);
-            par::fold_range(
-                blocks,
-                2,
-                || [BinExt::ZERO; 2],
-                |[a0, a2], b| {
-                    let lo = 2 * SC_PAIRS * b;
-                    let hi = (lo + 2 * SC_PAIRS).min(p_cur.len());
-                    let [p0, p2] = pair_products_c02(&p_cur[lo..hi], &w_table[lo..hi]);
-                    [a0 ^ p0, a2 ^ p2]
-                },
-                |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
-            )
-        };
-        let c1 = claim ^ c2;
-        t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
-        let r = t.challenge_ext();
-        claim = c0 ^ (r * (c1 ^ (r * c2)));
-        msgs.push([c0, c2]);
-        point.push(r);
-        p_cur = fold(&p_cur, r);
-        w_table = fold(&w_table, r);
+/// [`sumcheck_round`] for `GF2_64` values of `P` (its first round, on the committed words).
+fn sumcheck_round_gf64(p: &[GF2_64], w: &[BinExt]) -> [BinExt; 2] {
+    const SC_PAIRS: usize = 1 << 11;
+    par::fold_range(
+        (p.len() / 2).div_ceil(SC_PAIRS),
+        2,
+        || [BinExt::ZERO; 2],
+        |[a0, a2], b| {
+            let lo = 2 * SC_PAIRS * b;
+            let hi = (lo + 2 * SC_PAIRS).min(p.len());
+            let [p0, p2] = pair_products_c02_gf64(&w[lo..hi], &p[lo..hi]);
+            [a0 ^ p0, a2 ^ p2]
+        },
+        |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
+    )
+}
+
+/// Bind a sum-check message and draw its challenge `r`: the claim becomes `q(r)`.
+fn sumcheck_challenge(t: &mut BinTranscript, claim: &mut BinExt, [c0, c2]: [BinExt; 2]) -> BinExt {
+    let c1 = *claim ^ c2;
+    t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
+    let r = t.challenge_ext();
+    *claim = c0 ^ (r * (c1 ^ (r * c2)));
+    r
+}
+
+/// Hypercube values `P(y)` (`y in {0, 1}^k`) to the multilinear monomial coefficients, and back:
+/// the transform is its own inverse over `GF(2)`.
+fn hypercube_monomial_transform(v: &mut [BinExt]) {
+    let mut half = 1usize;
+    while half < v.len() {
+        for blk in v.chunks_exact_mut(half << 1) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (a, b) in lo.iter().zip(hi.iter_mut()) {
+                *b ^= *a;
+            }
+        }
+        half <<= 1;
     }
-    (msgs, point, p_cur[0])
+}
+
+/// The positions of the code of stage `i + 1` inside the fibers `fibers` (sorted) of `2^k` symbols that
+/// the verifier computes itself, by folding the fibers `known` (sorted) it checked in stage `i`: an opened
+/// fiber of stage `i + 1` is sent without them. Calls `f(fiber_index, offset, Some(rank in known))` for an
+/// elided symbol and `f(fiber_index, offset, None)` for a sent one, in wire order.
+fn for_each_inner_symbol(fibers: &[usize], k: usize, known: &[usize], mut f: impl FnMut(usize, usize, Option<usize>)) {
+    let width = 1usize << k;
+    let mut at = 0usize;
+    for (idx, &q) in fibers.iter().enumerate() {
+        for off in 0..width {
+            let pos = (q << k) | off;
+            while at < known.len() && known[at] < pos {
+                at += 1;
+            }
+            let elided = at < known.len() && known[at] == pos;
+            f(idx, off, elided.then_some(at));
+        }
+    }
 }
 
 /// The 64 lane evaluations `s_u = m~(u, z_hi) = sum_y eq(z_hi, y) bit_u(word(y))` of a packed bit
@@ -1427,6 +1511,7 @@ fn open_pre_and_post(
     if *params != state.params {
         return Err(BinPcsError::Shape);
     }
+    let mut trace = PhaseTrace::start();
     bind_pcs_statement(params, &state.commitment, claims, t)?;
     let n_words = 1usize << params.word_vars;
 
@@ -1478,135 +1563,70 @@ fn open_pre_and_post(
             *slot = phi.apply(*slot);
         }
     });
+    trace.lap(format_args!("open: {} claims' lanes and the ring-switching weight", claims.len()));
 
-    // 2. Ring-Switching `(n - 6)`-round sumcheck `sum_y P(y) * W(y) = sigma`.
-    let (ring_sumcheck, r_prime, p_eval) = prove_product_sumcheck_gf64(&state.words, w_table, sigma, t);
-    t.absorb_ext(b"binpcs/p_eval", &[p_eval]);
-
-    // 3. Lockstep BaseFold for `P~(r_prime) = p_eval`.
-    //    Round 0 streams `eq(r_prime[0], b) * eq(r_prime[1..], j)` from a half-sized `eq_hi`
-    //    (`2^(word_vars - 1)` entries) so we never allocate a full `2^word_vars` `eq_r` table.
+    // 2. One sum-check `sum_y P(y) W(y) = sigma` over the `word_vars` variables, lowest first. Its first
+    //    `total_folds` challenges also fold the code (lockstep BaseFold), with a tree after every stage
+    //    but the last; then the prover sends `P(r_fold, .)` as `2^final_vars` monomial coefficients and
+    //    the last `final_vars` rounds run on it.
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars);
-    let r_prime_0 = r_prime[0];
-    let one_plus_rp0 = BinExt::ONE ^ r_prime_0;
-    let mut e_hyp = eq_table(&r_prime[1..]);
-    let mut p_hyp: Vec<BinExt> = Vec::new();
-    let mut code_ext: Vec<BinExt> = Vec::new();
-    let mut cur_claim = p_eval;
-
-    let total_folds = params.word_vars - params.final_vars;
-    let mut fold_sumcheck = Vec::with_capacity(total_folds);
+    let mut claim = sigma;
+    let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut canopies: Vec<Vec<Digest>> = Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
     if let Some(depth) = canopy_depth {
         canopies.push(state.stage0_canopy(depth));
     }
-
+    let mut p_cur: Vec<BinExt> = Vec::new();
+    let mut code_ext: Vec<BinExt> = Vec::new();
     let mut step = 0usize;
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
-            let (c0, c2) = if step == 0 {
-                // `e0 = (1 ^ r_prime_0) * e_hi[j]`, `e1 = r_prime_0 * e_hi[j]`, so
-                // `sum e0 * p0 = (1 ^ r_prime_0) * sum e_hi[j] * p0` and `sum (e0 ^ e1) * (p0 ^ p1) = sum e_hi[j] * (p0 ^ p1)`.
-                const CHUNK: usize = 1 << 11;
-                let half = state.words.len() / 2;
-                let blocks = half.div_ceil(CHUNK);
-                let (s0, c2) = par::fold_range(
-                    blocks,
-                    2,
-                    || (BinExt::ZERO, BinExt::ZERO),
-                    |(a0, a2), b| {
-                        let lo = b * CHUNK;
-                        let hi = (lo + CHUNK).min(half);
-                        let mut p0_buf = [GF2_64::ZERO; CHUNK];
-                        let mut pd_buf = [GF2_64::ZERO; CHUNK];
-                        for (k, j) in (lo..hi).enumerate() {
-                            let w0 = state.words[2 * j];
-                            let w1 = state.words[2 * j + 1];
-                            p0_buf[k] = w0;
-                            pd_buf[k] = w0 ^ w1;
-                        }
-                        let len = hi - lo;
-                        (
-                            a0 ^ dot_gf64(&e_hyp[lo..hi], &p0_buf[..len]),
-                            a2 ^ dot_gf64(&e_hyp[lo..hi], &pd_buf[..len]),
-                        )
-                    },
-                    |(x0, x2), (y0, y2)| (x0 ^ y0, x2 ^ y2),
-                );
-                (one_plus_rp0 * s0, c2)
-            } else {
-                const SC_PAIRS: usize = 1 << 11;
-                let blocks = (p_hyp.len() / 2).div_ceil(SC_PAIRS);
-                let [c0, c2] = par::fold_range(
-                    blocks,
-                    2,
-                    || [BinExt::ZERO; 2],
-                    |[a0, a2], b| {
-                        let lo = 2 * SC_PAIRS * b;
-                        let hi = (lo + 2 * SC_PAIRS).min(p_hyp.len());
-                        let [p0, p2] = pair_products_c02(&p_hyp[lo..hi], &e_hyp[lo..hi]);
-                        [a0 ^ p0, a2 ^ p2]
-                    },
-                    |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
-                );
-                (c0, c2)
-            };
-            let c1 = cur_claim ^ c2;
-            t.absorb_ext(b"binpcs/fold_sc", &[c0, c2]);
-            let r = t.challenge_ext();
-            cur_claim = c0 ^ (r * (c1 ^ (r * c2)));
-            fold_sumcheck.push([c0, c2]);
-
+            let msg = if step == 0 { sumcheck_round_gf64(&state.words, &w_table) } else { sumcheck_round(&p_cur, &w_table) };
+            sumcheck.push(msg);
+            let r = sumcheck_challenge(t, &mut claim, msg);
             if step == 0 {
-                p_hyp = fold_gf64(&state.words, r);
+                p_cur = fold_gf64(&state.words, r);
                 code_ext = fold_code_gf64(&state.code0, 0, r, &subs);
-                let scale0 = one_plus_rp0 ^ r;
-                par::for_each_chunk_mut(&mut e_hyp, 4096, |_, chunk| {
-                    for slot in chunk {
-                        *slot *= scale0;
-                    }
-                });
             } else {
-                p_hyp = fold(&p_hyp, r);
-                code_ext = fold_code_ext(&code_ext, step, r, &subs);
-                e_hyp = fold(&e_hyp, r);
+                p_cur = fold(&p_cur, r);
+                let src = if code_ext.is_empty() { &inner_trees.last().expect("a stage was committed").0 } else { &code_ext };
+                code_ext = fold_code_ext(src, step, r, &subs);
             }
+            w_table = fold(&w_table, r);
             step += 1;
         }
+        trace.lap(format_args!("open: stage {stage_idx}, {k_fold} rounds and folds"));
         if stage_idx + 1 < params.fold_schedule.len() {
             let next_fold = params.fold_schedule[stage_idx + 1];
-            let f_width = 1usize << next_fold;
-            let leaf_digests = hash_leaves_ext_batch(&code_ext, f_width);
+            let tree = crate::merkle::tree_of_ext_fibers(&code_ext, 1 << next_fold);
             if let Some(depth) = canopy_depth {
-                canopies.push(canopy_from_leaves(&leaf_digests, depth));
+                canopies.push(tree.level(depth).to_vec());
             }
-            let tree = MerkleTree::new(leaf_digests);
             let root = tree.root();
             t.absorb_digest(b"binpcs/inner_root", &root);
             inner_roots.push(root);
-            inner_trees.push((code_ext.clone(), tree, next_fold));
+            inner_trees.push((core::mem::take(&mut code_ext), tree, next_fold));
+            trace.lap(format_args!("open: tree {}", stage_idx + 1));
         }
     }
-
-    // `p_hyp` now has `2^final_vars` hypercube evaluations; convert to Novel-Basis (= multilinear monomial) coeffs.
-    let mut final_coeffs = p_hyp;
-    for half_log in 0..params.final_vars {
-        let half = 1usize << half_log;
-        let step_sz = half << 1;
-        for blk in final_coeffs.chunks_exact_mut(step_sz) {
-            let (lo, hi) = blk.split_at_mut(half);
-            for (a, b) in lo.iter().zip(hi.iter_mut()) {
-                *b ^= *a;
-            }
-        }
-    }
+    let mut final_coeffs = p_cur.clone();
+    hypercube_monomial_transform(&mut final_coeffs);
     t.absorb_ext(b"binpcs/final", &final_coeffs);
+    for _ in 0..params.final_vars {
+        let msg = sumcheck_round(&p_cur, &w_table);
+        sumcheck.push(msg);
+        let r = sumcheck_challenge(t, &mut claim, msg);
+        p_cur = fold(&p_cur, r);
+        w_table = fold(&w_table, r);
+    }
+    drop((p_cur, w_table, code_ext));
 
     // Optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW binding.
     let (pow_nonce, ext_pow) = apply_pow(t, params.pow_bits)?;
+    trace.lap(format_args!("open: final rounds and grinding ({} bits)", params.pow_bits));
 
     // 4. Sample correlated query trajectories on Tree 0's fiber index space `0 .. 2^(d0 - fold0)`.
     let top_fiber_bits = d0 - params.fold_schedule[0];
@@ -1624,33 +1644,27 @@ fn open_pre_and_post(
         }
         openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings: state.tree0.open(&queries) });
     }
-    // Later stage openings (`BinExt` fibers); after folding stage `i`, fiber index `q` lands at
-    // codeword index `q` of stage `i+1`, which sits inside fiber `q >> fold_{i+1}`.
+    // Later stage openings (`BinExt` fibers): after folding stage `i`, fiber index `q` lands at codeword
+    // index `q` of stage `i + 1`, inside fiber `q >> fold_{i+1}`. The verifier folds those symbols itself,
+    // so each opened fiber goes without them ([`for_each_inner_symbol`]).
     let mut stage_queries = queries;
     for (fibers_code, tree, k_fold) in &inner_trees {
         let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> *k_fold).collect();
-        next_q.sort_unstable();
         next_q.dedup();
         let width = 1usize << *k_fold;
-        let mut ext_fibers = Vec::with_capacity(next_q.len() * width);
-        for &q in &next_q {
-            ext_fibers.extend_from_slice(&fibers_code[q * width..(q + 1) * width]);
-        }
+        let mut ext_fibers = Vec::with_capacity(next_q.len() * width - stage_queries.len());
+        for_each_inner_symbol(&next_q, *k_fold, &stage_queries, |idx, off, elided| {
+            if elided.is_none() {
+                ext_fibers.push(fibers_code[next_q[idx] * width + off]);
+            }
+        });
         openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings: tree.open(&next_q) });
         stage_queries = next_q;
     }
+    trace.lap(format_args!("open: queries"));
 
     Ok((
-        BinPcsProof {
-            lane_evals,
-            ring_sumcheck,
-            p_eval,
-            fold_sumcheck,
-            inner_roots,
-            final_coeffs,
-            openings,
-            pow_nonce,
-        },
+        BinPcsProof { lane_evals, sumcheck, inner_roots, final_coeffs, openings, pow_nonce },
         ext_pow,
         canopies,
     ))
@@ -1696,8 +1710,7 @@ fn verify_inner(
     let total_folds = params.word_vars - params.final_vars;
     let n_stages = params.fold_schedule.len();
     if proof.lane_evals.len() != claims.len()
-        || proof.ring_sumcheck.len() != params.word_vars
-        || proof.fold_sumcheck.len() != total_folds
+        || proof.sumcheck.len() != params.word_vars
         || proof.inner_roots.len() != n_stages - 1
         || proof.final_coeffs.len() != (1 << params.final_vars)
         || proof.openings.len() != n_stages
@@ -1738,60 +1751,37 @@ fn verify_inner(
         sigma ^= pows[k].mul_gf64(GF2_64(ck));
     }
 
-    // Replay Ring-Switching sumcheck.
+    // Replay the sum-check: its first `total_folds` challenges are the fold challenges, an inner root
+    // after every stage but the last, then the final coefficients and the last `final_vars` rounds.
+    let mut claim = sigma;
     let mut r_prime = Vec::with_capacity(params.word_vars);
-    for &[c0, c2] in &proof.ring_sumcheck {
-        let c1 = sigma ^ c2;
-        t.absorb_ext(b"binpcs/sumcheck", &[c0, c2]);
-        let r = t.challenge_ext();
-        sigma = c0 ^ (r * (c1 ^ (r * c2)));
-        r_prime.push(r);
-    }
-    t.absorb_ext(b"binpcs/p_eval", &[proof.p_eval]);
-    let frob = RingFrobCoeffs::new(&pows);
-    let mut w_eval = BinExt::ZERO;
-    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
-        w_eval ^= frob.eval(&r_prime, &z[6..], ep);
-    }
-    if sigma != proof.p_eval * w_eval {
-        return Err(BinPcsError::RingSumcheck);
-    }
-
-    // Replay BaseFold sumcheck and inner commitments.
-    let mut fold_challenges = Vec::with_capacity(total_folds);
-    let mut cur_claim = proof.p_eval;
-    let mut sc_iter = proof.fold_sumcheck.iter();
+    let mut rounds = proof.sumcheck.iter();
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
-            let &[c0, c2] = sc_iter.next().unwrap();
-            let c1 = cur_claim ^ c2;
-            t.absorb_ext(b"binpcs/fold_sc", &[c0, c2]);
-            let r = t.challenge_ext();
-            cur_claim = c0 ^ (r * (c1 ^ (r * c2)));
-            fold_challenges.push(r);
+            r_prime.push(sumcheck_challenge(t, &mut claim, *rounds.next().expect("word_vars rounds")));
         }
         if stage_idx + 1 < n_stages {
             t.absorb_digest(b"binpcs/inner_root", &proof.inner_roots[stage_idx]);
         }
     }
     t.absorb_ext(b"binpcs/final", &proof.final_coeffs);
-
-    // Check final BaseFold sumcheck claim against `final_coeffs` and `eq(r_prime, (fold_challenges, .))`.
-    let eq_prefix = crate::poly::eq_eval(&r_prime[..total_folds], &fold_challenges);
-    let mut final_hyp = proof.final_coeffs.clone();
-    for half_log in 0..params.final_vars {
-        let half = 1usize << half_log;
-        let step_sz = half << 1;
-        for blk in final_hyp.chunks_exact_mut(step_sz) {
-            let (lo, hi) = blk.split_at_mut(half);
-            for (a, b) in lo.iter().zip(hi.iter_mut()) {
-                *b ^= *a;
-            }
-        }
+    for msg in rounds {
+        r_prime.push(sumcheck_challenge(t, &mut claim, *msg));
     }
+    let fold_challenges = &r_prime[..total_folds];
+
+    // The sum-check ends in `P~(r') W~(r')`, `r' = (r_fold, r_tail)`, with `P~(r_fold, .)` the final
+    // polynomial and `W~(r') = sum_i phi_alpha`-weighted `eq` evaluated by the verifier.
+    let mut final_hyp = proof.final_coeffs.clone();
+    hypercube_monomial_transform(&mut final_hyp);
     let final_mle = crate::poly::mle_eval(&final_hyp, &r_prime[total_folds..]);
-    if cur_claim != eq_prefix * final_mle {
-        return Err(BinPcsError::BaseFoldSumcheck);
+    let frob = RingFrobCoeffs::new(&pows);
+    let mut w_eval = BinExt::ZERO;
+    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
+        w_eval ^= frob.eval(&r_prime, &z[6..], ep);
+    }
+    if claim != final_mle * w_eval {
+        return Err(BinPcsError::Sumcheck);
     }
 
     // Verify optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW before sampling queries.
@@ -1856,99 +1846,112 @@ fn verify_inner(
     queries.sort_unstable();
     queries.dedup();
 
-    let mut step_offset = 0usize;
+    let fibers = OpenedFibers::rebuild(params, proof, queries, fold_challenges, &subs)?;
     let mut d_cur = d0;
-    let mut stage_queries = queries;
-    let mut folded_targets: Vec<(usize, BinExt)>;
-
-    for stage_idx in 0..n_stages {
+    for (stage_idx, stage) in fibers.stages.iter().enumerate() {
         let k_fold = params.fold_schedule[stage_idx];
         let width = 1usize << k_fold;
-        let height = d_cur - k_fold;
-        let op = &proof.openings[stage_idx];
-        let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
-
-        let mut leaf_digests = Vec::with_capacity(stage_queries.len());
-        folded_targets = Vec::with_capacity(stage_queries.len());
-
-        if stage_idx == 0 {
-            if op.base_fibers.len() != stage_queries.len() * width || !op.ext_fibers.is_empty() {
-                return Err(BinPcsError::Shape);
-            }
-            for (idx, &q) in stage_queries.iter().enumerate() {
-                let slice = &op.base_fibers[idx * width..(idx + 1) * width];
-                leaf_digests.push((q, hash_leaf_gf64(slice)));
-                let mut cur: Vec<BinExt> = slice.iter().map(|&x| BinExt::from_gf64(x)).collect();
-                for local in 0..k_fold {
-                    let r = fold_challenges[step_offset + local];
-                    let base_j = q << (k_fold - 1 - local);
-                    cur = (0..cur.len() / 2)
-                        .map(|u| {
-                            let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
-                            let tw = subs.twiddle(step_offset + local, base_j + u);
-                            lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
-                        })
-                        .collect();
-                }
-                folded_targets.push((q, cur[0]));
-            }
+        let leaf_digests: Vec<(usize, Digest)> = if stage_idx == 0 {
+            stage.queries.iter().zip(proof.openings[0].base_fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_gf64(f))).collect()
         } else {
-            if !op.base_fibers.is_empty() || op.ext_fibers.len() != stage_queries.len() * width {
-                return Err(BinPcsError::Shape);
-            }
-            for (idx, &q) in stage_queries.iter().enumerate() {
-                let slice = &op.ext_fibers[idx * width..(idx + 1) * width];
-                leaf_digests.push((q, hash_leaf_ext(slice)));
-                let mut cur = slice.to_vec();
-                for local in 0..k_fold {
-                    let r = fold_challenges[step_offset + local];
-                    let base_j = q << (k_fold - 1 - local);
-                    cur = (0..cur.len() / 2)
-                        .map(|u| {
-                            let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
-                            let tw = subs.twiddle(step_offset + local, base_j + u);
-                            lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
-                        })
-                        .collect();
-                }
-                folded_targets.push((q, cur[0]));
-            }
-        }
-
-        if root_from_opening(height, &leaf_digests, &op.siblings).as_ref() != Some(&expected_root) {
+            stage.queries.iter().zip(stage.fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_ext(f))).collect()
+        };
+        let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
+        if root_from_opening(d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref() != Some(&expected_root) {
             return Err(BinPcsError::Merkle { tree: stage_idx });
         }
-
-        if stage_idx + 1 < n_stages {
-            let next_fold = params.fold_schedule[stage_idx + 1];
-            let next_width = 1usize << next_fold;
-            let mut next_q: Vec<usize> = stage_queries.iter().map(|&q| q >> next_fold).collect();
-            next_q.sort_unstable();
-            next_q.dedup();
-            let next_op = &proof.openings[stage_idx + 1];
-            if next_op.ext_fibers.len() != next_q.len() * next_width {
-                return Err(BinPcsError::Shape);
-            }
-            for &(pos, expected_val) in &folded_targets {
-                let fib = pos >> next_fold;
-                let off = pos & (next_width - 1);
-                let fib_idx = next_q.binary_search(&fib).map_err(|_| BinPcsError::Shape)?;
-                if next_op.ext_fibers[fib_idx * next_width + off] != expected_val {
-                    return Err(BinPcsError::FoldConsistency { tree: stage_idx + 1 });
-                }
-            }
-            stage_queries = next_q;
-        } else {
-            for &(pos, expected_val) in &folded_targets {
-                if final_codeword[pos] != expected_val {
-                    return Err(BinPcsError::FinalPoly);
-                }
-            }
-        }
-        step_offset += k_fold;
         d_cur -= k_fold;
     }
+    for &(pos, folded) in &fibers.last_folds {
+        if final_codeword[pos] != folded {
+            return Err(BinPcsError::FinalPoly);
+        }
+    }
     Ok(())
+}
+
+/// One stage of [`OpenedFibers`]: the queried fiber indices (sorted, distinct) and, after stage 0,
+/// their `2^f_i` symbols each in that order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageFibers {
+    pub queries: Vec<usize>,
+    pub fibers: Vec<BinExt>,
+}
+
+/// The query phase's fibers as the verifier sees them: per stage the queried fibers, those after
+/// stage 0 with the symbols it folds from the stage before put back into them, and the folded
+/// values of the last stage, which the final codeword must have at those positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedFibers {
+    pub stages: Vec<StageFibers>,
+    pub last_folds: Vec<(usize, BinExt)>,
+}
+
+impl OpenedFibers {
+    /// Rebuild the fibers of `proof` at the stage-0 fiber indices `queries` (sorted, distinct) and the
+    /// fold challenges, checking only the lengths of what the proof sends ([`BinPcsError::Shape`]).
+    pub fn rebuild(
+        params: &BinPcsParams,
+        proof: &BinPcsProof,
+        queries: Vec<usize>,
+        fold_challenges: &[BinExt],
+        subs: &Subspaces,
+    ) -> Result<Self, BinPcsError> {
+        let n_stages = params.fold_schedule.len();
+        if proof.openings.len() != n_stages || fold_challenges.len() != params.word_vars - params.final_vars {
+            return Err(BinPcsError::Shape);
+        }
+        let f0 = params.fold_schedule[0];
+        let op0 = &proof.openings[0];
+        if op0.base_fibers.len() != queries.len() << f0 || !op0.ext_fibers.is_empty() {
+            return Err(BinPcsError::Shape);
+        }
+        // Fold each fiber of `2^k` symbols at fiber index `q` with the stage's challenges.
+        let fold_fiber = |fiber: Vec<BinExt>, q: usize, k: usize, step: usize| {
+            let mut cur = fiber;
+            for local in 0..k {
+                let r = fold_challenges[step + local];
+                let base_j = q << (k - 1 - local);
+                cur = (0..cur.len() / 2)
+                    .map(|u| {
+                        let (lo, hi) = (cur[2 * u], cur[2 * u + 1]);
+                        lo ^ ((BinExt::from_gf64(subs.twiddle(step + local, base_j + u)) ^ r) * (lo ^ hi))
+                    })
+                    .collect();
+            }
+            cur[0]
+        };
+        let mut folds: Vec<BinExt> = queries
+            .iter()
+            .zip(op0.base_fibers.chunks_exact(1 << f0))
+            .map(|(&q, f)| fold_fiber(f.iter().map(|&x| BinExt::from_gf64(x)).collect(), q, f0, 0))
+            .collect();
+        let mut stages = vec![StageFibers { queries, fibers: Vec::new() }];
+        let mut step = f0;
+        for stage_idx in 1..n_stages {
+            let k = params.fold_schedule[stage_idx];
+            let prev = &stages[stage_idx - 1].queries;
+            let mut next_q: Vec<usize> = prev.iter().map(|&q| q >> k).collect();
+            next_q.dedup();
+            let op = &proof.openings[stage_idx];
+            if !op.base_fibers.is_empty() || op.ext_fibers.len() != (next_q.len() << k) - prev.len() {
+                return Err(BinPcsError::Shape);
+            }
+            let mut fibers = Vec::with_capacity(next_q.len() << k);
+            let mut sent = op.ext_fibers.iter();
+            for_each_inner_symbol(&next_q, k, prev, |_, _, elided| {
+                fibers.push(match elided {
+                    Some(rank) => folds[rank],
+                    None => *sent.next().expect("length checked"),
+                });
+            });
+            folds = next_q.iter().zip(fibers.chunks_exact(1 << k)).map(|(&q, f)| fold_fiber(f.to_vec(), q, k, step)).collect();
+            stages.push(StageFibers { queries: next_q, fibers });
+            step += k;
+        }
+        let last_folds = stages[n_stages - 1].queries.iter().copied().zip(folds).collect();
+        Ok(Self { stages, last_folds })
+    }
 }
 
 #[cfg(test)]
@@ -1987,7 +1990,7 @@ mod tests {
     fn additive_fft_folds_to_multilinear_evaluation() {
         let mut rng = SplitMix64::new(606);
         let evals: Vec<GF2_64> = (0..128).map(|_| GF2_64(rng.next_u64())).collect();
-        let mut coeffs = evals.clone();
+        let mut coeffs = bit_reversed(&evals);
         mobius_gf64(&mut coeffs);
         let subs = Subspaces::new(9, 7);
         let code0 = additive_fft(&coeffs, 9, &subs);
@@ -2000,6 +2003,36 @@ mod tests {
         let expected = crate::poly::mle_eval_gf64(&evals, &r);
         for v in cur {
             assert_eq!(v, expected);
+        }
+    }
+
+    /// The cache-blocked transform equals the transform one layer per pass, at every rate and
+    /// across the cache block boundary (`d` past `FFT_CACHE_BITS`).
+    #[test]
+    fn blocked_additive_fft_matches_one_layer_per_pass() {
+        fn one_layer_per_pass(coeffs: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
+            let m = coeffs.len().trailing_zeros() as usize;
+            let mut cur: Vec<GF2_64> = (0..1usize << d).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
+            let mut next = cur.clone();
+            for s in (0..m).rev() {
+                let half_bits = d - s - 1;
+                let half = 1usize << half_bits;
+                crate::clmul::additive_fft_chunk(&cur, &mut next, 0, half_bits, half, half - 1, half << 1, &subs.byte_luts(s));
+                core::mem::swap(&mut cur, &mut next);
+            }
+            cur
+        }
+        let mut rng = SplitMix64::new(0xFF7_B10C);
+        for m in [0usize, 3, 9, 10, 11, 17] {
+            let v: Vec<GF2_64> = (0..1u64 << m).map(GF2_64).collect();
+            let want: Vec<GF2_64> = (0..1usize << m).map(|i| GF2_64(bit_reverse(i, m) as u64)).collect();
+            assert_eq!(bit_reversed(&v), want, "bit reversal of 2^{m}");
+        }
+        for (m, r) in [(0, 1), (1, 1), (3, 2), (6, 1), (9, 4), (12, 2), (13, 1), (14, 3), (15, 2), (16, 1), (13, 4)] {
+            let d = m + r;
+            let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
+            let subs = Subspaces::new(d, m);
+            assert_eq!(additive_fft(&bit_reversed(&coeffs), d, &subs), one_layer_per_pass(&coeffs, d, &subs), "m = {m}, rate 2^-{r}");
         }
     }
 
@@ -2055,6 +2088,49 @@ mod tests {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
+    }
+
+    /// The fused opening refuses, each at its own check: a final polynomial that is not the folded
+    /// one, a changed round message of the folding part or of the last `final_vars` rounds, a sent
+    /// symbol of an inner fiber, a fiber with a symbol too few, and the other target's parameters.
+    #[test]
+    fn fused_opening_refuses_forged_rounds_final_and_inner_fibers() {
+        let mut rng = SplitMix64::new(0xF05E);
+        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap();
+        let words: Vec<u64> = (0..1 << 13).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let z: Vec<BinExt> = (0..19).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let proof = open(&params, &state, &claims, &mut BinTranscript::new(b"fused")).unwrap();
+        let check = |p: &BinPcsProof| verify(&params, &comm, &claims, p, &mut BinTranscript::new(b"fused"));
+        check(&proof).unwrap();
+        assert_eq!(proof.sumcheck.len(), params.word_vars);
+        let total_folds = params.word_vars - params.final_vars;
+
+        // The final polynomial changed in one coefficient: the sum-check's last claim no longer holds.
+        let mut bad = proof.clone();
+        bad.final_coeffs[3] ^= BinExt::ONE;
+        assert_eq!(check(&bad), Err(BinPcsError::Sumcheck));
+        // A round message of the folding rounds, and of the last rounds.
+        for k in [0, total_folds - 1, total_folds, params.word_vars - 1] {
+            let mut bad = proof.clone();
+            bad.sumcheck[k][1] ^= BinExt::ONE;
+            assert!(check(&bad).is_err(), "round {k}");
+        }
+        // A sent symbol of a stage-1 fiber fails that tree's Merkle check.
+        let mut bad = proof.clone();
+        bad.openings[1].ext_fibers[0] ^= BinExt::ONE;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 1 }));
+        // The folded symbols are not sent: one more or one fewer symbol is a shape error.
+        let mut bad = proof.clone();
+        bad.openings[1].ext_fibers.pop();
+        assert_eq!(check(&bad), Err(BinPcsError::Shape));
+        let mut bad = proof.clone();
+        bad.openings[1].ext_fibers.push(BinExt::ZERO);
+        assert_eq!(check(&bad), Err(BinPcsError::Shape));
+        // The same shape at the other target is other parameters, and they refuse the proof.
+        let qrom = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Qrom128, 0).unwrap();
+        assert!(verify(&qrom, &comm, &claims, &proof, &mut BinTranscript::new(b"fused")).is_err());
     }
 
     /// The explicit uniform shape `new(_, 2, 3, _)` (rate `1/4`, folds of `3`, final `2^6`, no

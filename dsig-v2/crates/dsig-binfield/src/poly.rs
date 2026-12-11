@@ -539,23 +539,59 @@ fn for_each_block_mut<T: Send>(data: &mut [T], block: usize, min_len: usize, f: 
     par::for_each_aligned_chunk_mut(data, block, min_len.div_ceil(block).max(1), |_, part| f(part));
 }
 
-/// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs.
+/// In-place binary Möbius (= zeta) transform over `{0, 1}^k`: pure `u64` XORs, in two passes over
+/// memory. The layers inside blocks of `2^13` words run block by block; the rest act on the columns of
+/// the `(n / 2^13) x 2^13` matrix of blocks, and run on `64` columns at a time.
 pub fn mobius_gf64(values: &mut [GF2_64]) {
+    const C: usize = 1 << 13;
+    const W: usize = 64;
     let n = values.len();
     assert!(n.is_power_of_two());
-    let mut half = 1;
-    while half < n {
-        let step = half << 1;
-        for_each_block_mut(values, step, 1 << 14, |chunk| {
-            for blk in chunk.chunks_exact_mut(step) {
-                let (lo, hi) = blk.split_at_mut(half);
+    let c = n.min(C);
+    let xor_layers = |blk: &mut [GF2_64]| {
+        let mut half = 1;
+        while half < blk.len() {
+            for pair in blk.chunks_exact_mut(half << 1) {
+                let (lo, hi) = pair.split_at_mut(half);
                 for (a, b) in lo.iter().zip(hi.iter_mut()) {
                     *b ^= *a;
                 }
             }
-        });
-        half = step;
+            half <<= 1;
+        }
+    };
+    par::for_each_aligned_chunk_mut(values, c, 1, |_, part| part.chunks_exact_mut(c).for_each(xor_layers));
+    let rows = n / c;
+    if rows == 1 {
+        return;
     }
+    struct Cols(*mut GF2_64);
+    // SAFETY: every worker reads and writes only its own columns `j0..j0 + W` of every row.
+    unsafe impl Sync for Cols {}
+    let cols = Cols(values.as_mut_ptr());
+    let chunks = c / W;
+    let workers = par::threads().min(chunks);
+    par::for_each_worker(workers, |w| {
+        let cols = &cols;
+        for chunk in w * chunks / workers..(w + 1) * chunks / workers {
+            let j0 = chunk * W;
+            let mut half = 1;
+            while half < rows {
+                for a in (0..rows).filter(|a| a & half == 0) {
+                    // SAFETY: rows `a` and `a + half` are distinct rows of `values`; the `W` words at
+                    // `j0` of each lie inside the row and belong to this worker's columns.
+                    unsafe {
+                        let lo = cols.0.add(a * c + j0);
+                        let hi = cols.0.add((a + half) * c + j0);
+                        for k in 0..W {
+                            *hi.add(k) ^= *lo.add(k);
+                        }
+                    }
+                }
+                half <<= 1;
+            }
+        }
+    });
 }
 
 /// In-place binary Möbius / XOR transform over `{0, 1}^k` for `BinExt` (involution over `GF(2)`),
@@ -719,6 +755,23 @@ mod tests {
         mobius_gf64(&mut cur);
         mobius_gf64(&mut cur);
         assert_eq!(cur, orig);
+
+        // The two-pass transform is the transform: `out[i] = sum_{j subset of i} v[j]`, below and
+        // above its `2^13`-word block.
+        for k in [0usize, 5, 13, 15] {
+            let v: Vec<GF2_64> = (0..1usize << k).map(|_| GF2_64(rng.next_u64())).collect();
+            let mut got = v.clone();
+            mobius_gf64(&mut got);
+            let mut want = v.clone();
+            for bit in 0..k {
+                for i in 0..want.len() {
+                    if i >> bit & 1 == 1 {
+                        want[i] = want[i] + want[i ^ (1 << bit)];
+                    }
+                }
+            }
+            assert_eq!(got, want, "2^{k}");
+        }
     }
 
     #[test]

@@ -80,23 +80,23 @@ theorem sheetpan_step_error_le_184 {K : Nat} (hK : K ≤ 1024) :
   have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr sheetpanBaseSpec 20 K
   have hrbr : binPcsRbrErrorPow sheetpanBaseSpec 20 K ≤ Frac.twoNeg 192 :=
     Frac.le_trans (binPcsRbrErrorPow_mono_claims sheetpanBaseSpec 20 hK) sheetpan_rbr_error_le_192
-  have hrounds : 3 + sheetpanBaseSpec.wordVars + 2 * sheetpanBaseSpec.totalFolds ≤ 256 :=
+  have hrounds : 3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds ≤ 256 :=
     rounds_lt_256 28 3 6 208 (by decide)
-  have hmul : (⟨3 + sheetpanBaseSpec.wordVars + 2 * sheetpanBaseSpec.totalFolds, 1, Nat.one_pos⟩ : Frac) *
+  have hmul : (⟨3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds, 1, Nat.one_pos⟩ : Frac) *
       binPcsRbrErrorPow sheetpanBaseSpec 20 K ≤ Frac.twoNeg 184 := by
     generalize binPcsRbrErrorPow sheetpanBaseSpec 20 K = e at hrbr ⊢
     obtain ⟨en, ed, hed⟩ := e
     rw [Frac.le_def] at hrbr ⊢
     change en * 2 ^ 192 ≤ 1 * ed at hrbr
     rw [Nat.one_mul] at hrbr
-    change (3 + sheetpanBaseSpec.wordVars + 2 * sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤ 1 * (1 * ed)
+    change (3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤ 1 * (1 * ed)
     have h192 : en * (2 ^ 184 * 2 ^ 8) ≤ ed := by
       rw [← Nat.pow_add]
       exact hrbr
     have h192' : 2 ^ 8 * en * 2 ^ 184 ≤ ed := by
       have heq : 2 ^ 8 * en * 2 ^ 184 = en * (2 ^ 184 * 2 ^ 8) := by ac_rfl
       rw [heq]; exact h192
-    have hc : (3 + sheetpanBaseSpec.wordVars + 2 * sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤
+    have hc : (3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤
         2 ^ 8 * en * 2 ^ 184 :=
       Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hrounds)
     rw [Nat.one_mul, Nat.one_mul]
@@ -191,11 +191,13 @@ theorem sheetpan_binPcs_pow_opening_sound
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + sheetpanBaseSpec.wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
+    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
     (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
+    (trueFinal : List BinExt320 → List BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
       query 320 (2 ^ sheetpanBaseSpec.wordVars)
         (fun k y => extBit (combinedHiWeight sheetpanBaseSpec.wordVars claims η y) k)
@@ -208,28 +210,30 @@ theorem sheetpan_binPcs_pow_opening_sound
       (Gring η α pref).coeffs.length ≤ 3)
     (hGsum : ∀ η α pref, pref.length < sheetpanBaseSpec.wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
-      List Nat → Bool)
+    (hfinal : ∀ rPrime, rPrime.length = sheetpanBaseSpec.wordVars →
+      finalEval (trueFinal (rPrime.take sheetpanBaseSpec.totalFolds)) (rPrime.drop sheetpanBaseSpec.totalFolds) =
+        trueP rPrime)
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
     (merkleCollision : Prop)
     (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound sheetpanBaseSpec
-      (baseFoldAccepts η α) trueP merkleCollision)
+      (baseFoldAccepts η α) trueFinal merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
     let p := sheetpanBaseSpec
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
     let Sw := List.range (N * 2 ^ 20)
     let AllCoinsPow := coinPairs Sw AllCoins
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ 20 == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
-        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2.1 c.2.2.2.2
+      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
+        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg 184 :=
   Frac.le_trans
     (binPcs_pow_opening_sound sheetpanBaseSpec 20 20 (Nat.le_refl 20) N hN wTable claims hclLen
-      laneEvals ringP pEvalOf Tsum Gring wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts
-      merkleCollision hbf hfalse hnocoll)
+      laneEvals ringP finalOf finalEval Tsum Gring wEval trueP trueFinal hT0 hTfin hGring hGdeg hGsum
+      hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll)
     (sheetpan_step_error_le_184 hK)
 
 /-- **Explicit `Q`-query union bound (`sheetpan_q_query_union_bound`)**:
@@ -293,7 +297,7 @@ info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | a
 [IACR-AUDIT PASS] Dsig.Spine.encodeFramed_inj | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed]
 [IACR-AUDIT PASS] Dsig.Spine.framed_xof_binding_or_collision | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed, param:Xof]
 [IACR-AUDIT PASS] Dsig.Spine.unframed_concat_allows_boundary_ambiguity | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 12 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.totalFolds, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:finalEval, param:merkleCollision, param:trueFinal, param:trueP, param:wEval, param:wTable]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_q_query_union_bound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in

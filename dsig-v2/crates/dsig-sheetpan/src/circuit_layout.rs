@@ -263,8 +263,9 @@ pub struct SumcheckMap {
     pub bshout_k: usize,
     pub rf_sc0: usize,
     pub uni_inner: usize,
+    /// The opening's one sum-check (`STEP_WORD_VARS` rounds); its first `STEP_TOTAL_FOLDS`
+    /// challenges are the fold challenges.
     pub pcs_ring_sc: usize,
-    pub pcs_fold_sc: usize,
     pub deg2_end: usize,
 
     // Deg-2 Lagrange `[p0, p2]` block (`1,040..1,077`, `37` lanes, `slot 7` free).
@@ -308,7 +309,6 @@ impl SumcheckMap {
         let rf_sc0 = take(&mut cur, RF_I_VARS);
         let uni_inner = take(&mut cur, STEP_BIT_VARS);
         let pcs_ring_sc = take(&mut cur, STEP_WORD_VARS);
-        let pcs_fold_sc = take(&mut cur, STEP_TOTAL_FOLDS);
         let deg2_end = cur;
 
         let deg2_lag_start = cur;
@@ -340,7 +340,6 @@ impl SumcheckMap {
             rf_sc0,
             uni_inner,
             pcs_ring_sc,
-            pcs_fold_sc,
             deg2_end,
             deg2_lag_start,
             ss_k,
@@ -463,7 +462,6 @@ pub struct ParentSlots {
     pub par_re_w_a_sum: SlotId,
     pub uni_table_val: SlotId,
 
-    pub pcs_p_eval: SlotId,
     pub pcs_sigma_mirror: SlotId,
     pub pcs_final_mle_mirror: SlotId,
     pub pcs_w_eval_mirror: SlotId,
@@ -629,7 +627,6 @@ impl ParentSlots {
         let par_re_w_a_sum = alloc1(&mut cur_slot);
         let uni_table_val = alloc1(&mut cur_slot);
 
-        let pcs_p_eval = alloc1(&mut cur_slot);
         let pcs_sigma_mirror = alloc1(&mut cur_slot);
         let pcs_final_mle_mirror = alloc1(&mut cur_slot);
         let pcs_w_eval_mirror = alloc1(&mut cur_slot);
@@ -778,7 +775,6 @@ impl ParentSlots {
             par_re_w_out_refill,
             par_re_w_a_sum,
             uni_table_val,
-            pcs_p_eval,
             pcs_sigma_mirror,
             pcs_final_mle_mirror,
             pcs_w_eval_mirror,
@@ -882,7 +878,6 @@ pub struct ParentTranscriptTrace {
     pub uni_tr_eta: BinExt,
     pub pcs_alpha: BinExt,
     pub pcs_r_prime: Vec<BinExt>,
-    pub pcs_fold_chals: Vec<BinExt>,
 }
 
 /// Build a canonical self-consistent all-zero dummy [`ParentProofInput`] used both by
@@ -992,9 +987,7 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
         batch: None,
         pcs: BinPcsProof {
             lane_evals: vec![[BinExt::ZERO; 64]],
-            ring_sumcheck: vec![[BinExt::ZERO; 2]; STEP_WORD_VARS],
-            p_eval: BinExt::ZERO,
-            fold_sumcheck: vec![[BinExt::ZERO; 2]; STEP_TOTAL_FOLDS],
+            sumcheck: vec![[BinExt::ZERO; 2]; STEP_WORD_VARS],
             inner_roots: vec![root1],
             final_coeffs: vec![BinExt::ZERO; 1 << STEP_FINAL_VARS],
             openings: vec![
@@ -1663,22 +1656,23 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_eta);
     let pcs_alpha = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_alpha);
 
+    // The opening's one sum-check: rounds `0..10` fold the code (the stage-1 root after round 5),
+    // then the final coefficients, then rounds `10..20` on the final polynomial.
+    if parent.opening.pcs.sumcheck.len() != STEP_WORD_VARS {
+        return Err("parent PCS sum-check length");
+    }
     let mut pcs_r_prime = Vec::with_capacity(STEP_WORD_VARS);
-    for (k, msg) in parent.opening.pcs.ring_sumcheck.iter().enumerate() {
+    for (k, msg) in parent.opening.pcs.sumcheck.iter().enumerate() {
+        if k == STEP_TOTAL_FOLDS {
+            rec.absorb_witness_exts(
+                b"binpcs/final",
+                segs.alg_aux,
+                loc_word(AUX_FINAL_MLE_COEFFS, 0),
+                &parent.opening.pcs.final_coeffs,
+            );
+        }
         rec.absorb_witness_exts(b"binpcs/sumcheck", segs.alg_main, loc_word(slots.sc.pcs_ring_sc + k, 1), msg);
         pcs_r_prime.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_ring_sc + k, 3));
-    }
-    rec.absorb_witness_exts(
-        b"binpcs/p_eval",
-        segs.alg_main,
-        slot_word(slots.pcs_p_eval),
-        &[parent.opening.pcs.p_eval],
-    );
-
-    let mut pcs_fold_chals = Vec::with_capacity(STEP_TOTAL_FOLDS);
-    for (k, msg) in parent.opening.pcs.fold_sumcheck.iter().enumerate() {
-        rec.absorb_witness_exts(b"binpcs/fold_sc", segs.alg_main, loc_word(slots.sc.pcs_fold_sc + k, 1), msg);
-        pcs_fold_chals.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_fold_sc + k, 3));
         if k == 5 {
             rec.absorb_witness_raw(
                 b"binpcs/inner_root",
@@ -1688,12 +1682,6 @@ pub fn record_parent_transcript(
             );
         }
     }
-    rec.absorb_witness_exts(
-        b"binpcs/final",
-        segs.alg_aux,
-        loc_word(AUX_FINAL_MLE_COEFFS, 0),
-        &parent.opening.pcs.final_coeffs,
-    );
 
     // Pre-query PoW nonce & check word.
     rec.absorb_witness_raw(
@@ -1762,7 +1750,6 @@ pub fn record_parent_transcript(
         uni_tr_eta,
         pcs_alpha,
         pcs_r_prime,
-        pcs_fold_chals,
     })
 }
 

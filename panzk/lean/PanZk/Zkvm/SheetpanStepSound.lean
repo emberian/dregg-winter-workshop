@@ -182,7 +182,7 @@ def binPcsRbrErrorPow (p : BinPcsSpec) (credit numClaims : Nat) : Frac :=
 
 /-- Interactive `BinPcs` soundness error with `credit` bits of PoW grinding. -/
 def binPcsSoundnessErrorPow (p : BinPcsSpec) (credit numClaims : Nat) : Frac :=
-  ⟨numClaims - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0),
+  ⟨numClaims - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0,
     binPcsFieldSize, binPcsFieldSize_pos⟩ +
   (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit
 
@@ -252,7 +252,7 @@ theorem binPcsRbrErrorPow_mono_claims (p : BinPcsSpec) (credit : Nat) {K₁ K₂
 
 theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsSpec) (credit K : Nat) :
     binPcsSoundnessErrorPow p credit K ≤
-      (⟨3 + p.wordVars + 2 * p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow p credit K := by
+      (⟨3 + p.wordVars + p.totalFolds, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow p credit K := by
   have h1 := le_rbrPow_batch p credit K
   have h2 := le_rbrPow_alpha p credit K
   have h3 := le_rbrPow_sc p credit K
@@ -260,7 +260,7 @@ theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsSpec) (credit K : N
   have h5 := le_rbrPow_query p credit K
   generalize binPcsRbrErrorPow p credit K = e at h1 h2 h3 h4 h5 ⊢
   have hdef : binPcsSoundnessErrorPow p credit K =
-      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0), 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
+      (⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0, 2 ^ 320, Nat.two_pow_pos 320⟩ : Frac) +
         (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit := rfl
   rw [hdef]
   generalize (binPcsAgreement p.logInvRate) ^ p.queries * Frac.twoNeg credit = a at h5 ⊢
@@ -268,17 +268,16 @@ theorem binPcsSoundnessErrorPow_le_rounds_mul_rbr (p : BinPcsSpec) (credit K : N
   obtain ⟨an, ad, had⟩ := a
   rw [Frac.le_def] at h1 h2 h3 h4 h5 ⊢
   simp only [binPcsFieldSize] at h1 h2 h3 h4 h5
-  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0)) * ad + an * 2 ^ 320) *
-      (1 * ed) ≤ (3 + p.wordVars + 2 * p.totalFolds) * en * (2 ^ 320 * ad)
+  show ((K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0) * ad + an * 2 ^ 320) *
+      (1 * ed) ≤ (3 + p.wordVars + p.totalFolds) * en * (2 ^ 320 * ad)
   generalize (2 : Nat) ^ 320 = F at h1 h2 h3 h4 h5 ⊢
   generalize 2 ^ p.d0 = D at h4 ⊢
   generalize p.wordVars = w
   generalize p.totalFolds = f
   have k1 := Nat.mul_le_mul_left w h3
-  have k2 := Nat.mul_le_mul_left f h3
   have k3 := Nat.mul_le_mul_left f h4
-  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (2 * ed) + f * (D * ed)) * ad ≤
-      ((2 + w + 2 * f) * (en * F)) * ad := by
+  have k4 : ((K - 1) * ed + 319 * ed + w * (2 * ed) + f * (D * ed)) * ad ≤
+      ((2 + w + f) * (en * F)) * ad := by
     apply Nat.mul_le_mul_right; grind
   have k5 := Nat.mul_le_mul_left F h5
   grind
@@ -290,22 +289,22 @@ theorem sheetpan_stepError_le_184 {K : Nat} (hK : K ≤ 1024) :
   have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr sheetpanSpec 20 K
   have hrbr : sheetpanRbrError K ≤ Frac.twoNeg 192 :=
     Frac.le_trans (binPcsRbrErrorPow_mono_claims sheetpanSpec 20 hK) sheetpan_rbr_le_192
-  have hrounds : 3 + sheetpanSpec.wordVars + 2 * sheetpanSpec.totalFolds ≤ 256 := by decide
-  have hmul : (⟨3 + sheetpanSpec.wordVars + 2 * sheetpanSpec.totalFolds, 1, Nat.one_pos⟩ : Frac) *
+  have hrounds : 3 + sheetpanSpec.wordVars + sheetpanSpec.totalFolds ≤ 256 := by decide
+  have hmul : (⟨3 + sheetpanSpec.wordVars + sheetpanSpec.totalFolds, 1, Nat.one_pos⟩ : Frac) *
       sheetpanRbrError K ≤ Frac.twoNeg 184 := by
     generalize sheetpanRbrError K = e at hrbr ⊢
     obtain ⟨en, ed, hed⟩ := e
     rw [Frac.le_def] at hrbr ⊢
     change en * 2 ^ 192 ≤ 1 * ed at hrbr
     rw [Nat.one_mul] at hrbr
-    change (3 + sheetpanSpec.wordVars + 2 * sheetpanSpec.totalFolds) * en * 2 ^ 184 ≤ 1 * (1 * ed)
+    change (3 + sheetpanSpec.wordVars + sheetpanSpec.totalFolds) * en * 2 ^ 184 ≤ 1 * (1 * ed)
     have h192 : en * (2 ^ 184 * 2 ^ 8) ≤ ed := by
       rw [← Nat.pow_add]
       exact hrbr
     have h192' : 2 ^ 8 * en * 2 ^ 184 ≤ ed := by
       have heq : 2 ^ 8 * en * 2 ^ 184 = en * (2 ^ 184 * 2 ^ 8) := by ac_rfl
       rw [heq]; exact h192
-    have hc : (3 + sheetpanSpec.wordVars + 2 * sheetpanSpec.totalFolds) * en * 2 ^ 184 ≤
+    have hc : (3 + sheetpanSpec.wordVars + sheetpanSpec.totalFolds) * en * 2 ^ 184 ≤
         2 ^ 8 * en * 2 ^ 184 :=
       Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hrounds)
     rw [Nat.one_mul, Nat.one_mul]
@@ -363,7 +362,7 @@ theorem pow_query_product_count {A B : Type} (Sw : List A) (Sq : List B) (powOk 
       rw [e]; simp only [List.filter_cons, h, ↓reduceIte, List.length_cons, Nat.succ_mul]; omega
 
 /-- Concrete `(PoW word × BinPcs verifier coins)` space for one `dsig-sheetpan` step. -/
-abbrev BinPcsCoin := (BinExt320 × BinExt320) × (List BinExt320 × (List BinExt320 × List Nat))
+abbrev BinPcsCoin := (BinExt320 × BinExt320) × (List BinExt320 × List Nat)
 abbrev SheetpanCoin := Nat × BinPcsCoin
 
 /-- Complete finite verifier coin space of `BinPcs` for `sheetpanSpec`. A probability space for the
@@ -372,8 +371,7 @@ noncomputable def sheetpanBinPcsCoins : List BinPcsCoin :=
   let S := BinExt320.elems
   coinPairs (coinPairs S S)
     (coinPairs (Dsig.Piop.Twist.tuples S sheetpanSpec.wordVars)
-      (coinPairs (Dsig.Piop.Twist.tuples S sheetpanSpec.totalFolds)
-        (words sheetpanSpec.numFibers sheetpanSpec.queries)))
+      (words sheetpanSpec.numFibers sheetpanSpec.queries))
 
 /-- Complete joint `(PoW word × BinPcs coins)` space for `N · 2^20` uniform PoW words. -/
 noncomputable def sheetpanStepCoins (N : Nat) : List SheetpanCoin :=
@@ -385,12 +383,14 @@ structure SheetpanPcsBundle where
   claims : List (Claim BinExt320)
   laneEvals : Nat → Nat → BinExt320
   ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320
-  pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320
+  finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320
+  finalEval : List BinExt320 → List BinExt320 → BinExt320
   Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320
   Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320
   wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320
   trueP : List BinExt320 → BinExt320
-  baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List Nat → Bool
+  trueFinal : List BinExt320 → List BinExt320
+  baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool
 
 /-- Well-formedness hypotheses of `Dsig.Spine.binPcs_opening_sound` for a concrete `SheetpanPcsBundle`. -/
 def SheetpanPcsBundle.WellFormed (b : SheetpanPcsBundle) (merkleCollision : Prop) : Prop :=
@@ -408,14 +408,17 @@ def SheetpanPcsBundle.WellFormed (b : SheetpanPcsBundle) (merkleCollision : Prop
     (b.Gring η α pref).coeffs.length ≤ 3) ∧
   (∀ η α pref, pref.length < sheetpanSpec.wordVars →
     b.Tsum η α pref = add (b.Tsum η α (pref ++ [zero])) (b.Tsum η α (pref ++ [one]))) ∧
-  (∀ η α, BCIKS20_UniqueDecodingBaseFoldSound sheetpanSpec (b.baseFoldAccepts η α) b.trueP merkleCollision)
+  (∀ rPrime, rPrime.length = sheetpanSpec.wordVars →
+    b.finalEval (b.trueFinal (rPrime.take sheetpanSpec.totalFolds)) (rPrime.drop sheetpanSpec.totalFolds) =
+      b.trueP rPrime) ∧
+  (∀ η α, BCIKS20_UniqueDecodingBaseFoldSound sheetpanSpec (b.baseFoldAccepts η α) b.trueFinal merkleCollision)
 
-/-- Concrete `dsig-sheetpan` step verifier on coin `(powWord, (η, α, rPrime, rFold, qIdx))`:
+/-- Concrete `dsig-sheetpan` step verifier on coin `(powWord, (η, α, rPrime, qIdx))`:
 checks BOTH the `20`-bit pre-query PoW gate (`powWord % 2^20 == 0`) AND `binPcsVerifyAt`. -/
 def sheetpanVerifyWithPow (b : SheetpanPcsBundle) (coin : SheetpanCoin) : Bool :=
   (coin.1 % 2 ^ sheetpanPowBits == 0) &&
-  binPcsVerifyAt sheetpanSpec b.claims b.laneEvals b.ringP b.pEvalOf b.wEval b.baseFoldAccepts
-    coin.2.1.1 coin.2.1.2 coin.2.2.1 coin.2.2.2.1 coin.2.2.2.2
+  binPcsVerifyAt sheetpanSpec b.claims b.laneEvals b.ringP b.finalOf b.finalEval b.wEval b.baseFoldAccepts
+    coin.2.1.1 coin.2.1.2 coin.2.2.1 coin.2.2.2
 
 private theorem frac_ofDiv_pow_scale (N P m L : Nat) (hN : 0 < N) (hP : 0 < P) (hL : 0 < L) :
     Frac.ofDiv (N * m) ((N * P) * L) ≤ ⟨1, P, hP⟩ * Frac.ofDiv m L := by
@@ -447,7 +450,7 @@ private theorem frac_ofDiv_le_twoNeg_mul (n d k : Nat) (hd : 0 < d)
 private theorem twoNeg_mul_soundness_le (p : BinPcsSpec) (b K : Nat) :
     Frac.twoNeg b * binPcsSoundnessError p K ≤ binPcsSoundnessErrorPow p b K := by
   unfold binPcsSoundnessError binPcsSoundnessErrorPow
-  let poly : Frac := ⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0),
+  let poly : Frac := ⟨K - 1 + 319 + 2 * p.wordVars + p.totalFolds * 2 ^ p.d0,
     binPcsFieldSize, binPcsFieldSize_pos⟩
   let qterm : Frac := (binPcsAgreement p.logInvRate) ^ p.queries
   change Frac.twoNeg b * (poly + qterm) ≤ poly + qterm * Frac.twoNeg b
@@ -484,13 +487,13 @@ theorem sheetpan_pow_binPcs_opening_sound
     (hnocoll : ¬ merkleCollision) :
     ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length * 2 ^ 184 ≤
       (sheetpanStepCoins N).length := by
-  obtain ⟨hK, hclLen, hT0, hTfin, hGring, hGdeg, hGsum, hbf⟩ := hwf
+  obtain ⟨hK, hclLen, hT0, hTfin, hGring, hGdeg, hGsum, hfinal, hbf⟩ := hwf
   have hsound := binPcs_opening_sound sheetpanSpec b.wTable b.claims hclLen b.laneEvals b.ringP
-    b.pEvalOf b.Tsum b.Gring b.wEval b.trueP hT0 hTfin hGring hGdeg hGsum b.baseFoldAccepts
-    merkleCollision hbf hfalse hnocoll
+    b.finalOf b.finalEval b.Tsum b.Gring b.wEval b.trueP b.trueFinal hT0 hTfin hGring hGdeg hGsum
+    hfinal b.baseFoldAccepts merkleCollision hbf hfalse hnocoll
   let qAcc : BinPcsCoin → Bool := fun c =>
-    binPcsVerifyAt sheetpanSpec b.claims b.laneEvals b.ringP b.pEvalOf b.wEval b.baseFoldAccepts
-      c.1.1 c.1.2 c.2.1 c.2.2.1 c.2.2.2
+    binPcsVerifyAt sheetpanSpec b.claims b.laneEvals b.ringP b.finalOf b.finalEval b.wEval b.baseFoldAccepts
+      c.1.1 c.1.2 c.2.1 c.2.2
   have hprod : ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length =
       N * (sheetpanBinPcsCoins.filter qAcc).length := by
     have h1 := pow_query_product_count (List.range (N * 2 ^ sheetpanPowBits)) sheetpanBinPcsCoins
@@ -504,14 +507,12 @@ theorem sheetpan_pow_binPcs_opening_sound
   have hApos : 0 < sheetpanBinPcsCoins.length := by
     unfold sheetpanBinPcsCoins
     dsimp only
-    rw [length_coinPairs, length_coinPairs, length_coinPairs, length_coinPairs,
-      length_tuples_eq, length_tuples_eq, length_words, BinExt320.length_elems]
+    rw [length_coinPairs, length_coinPairs, length_coinPairs, length_tuples_eq, length_words,
+      BinExt320.length_elems]
     have h2pos : 0 < 2 := Nat.zero_lt_succ 1
     have hQpos : 0 < 2 ^ 320 := Nat.pow_pos h2pos
     have hfib : 0 < sheetpanSpec.numFibers ^ sheetpanSpec.queries := Nat.pow_pos (Nat.pow_pos h2pos)
-    exact Nat.mul_pos (Nat.mul_pos hQpos hQpos)
-      (Nat.mul_pos (Nat.pow_pos hQpos)
-        (Nat.mul_pos (Nat.pow_pos hQpos) hfib))
+    exact Nat.mul_pos (Nat.mul_pos hQpos hQpos) (Nat.mul_pos (Nat.pow_pos hQpos) hfib)
   have hTotPos : 0 < (sheetpanStepCoins N).length := by
     rw [hlen]; exact Nat.mul_pos (Nat.mul_pos hN (Nat.pow_pos (Nat.zero_lt_succ 1))) hApos
   have hfrac : Frac.ofDiv ((sheetpanStepCoins N).filter (sheetpanVerifyWithPow b)).length
