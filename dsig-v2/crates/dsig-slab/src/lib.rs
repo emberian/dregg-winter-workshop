@@ -5,9 +5,10 @@
 //! a proof system for one relation on some segments: it runs on the shared Fiat-Shamir transcript
 //! after the table's root has been absorbed, writes its own messages, and returns multilinear
 //! [`Claim`]s `m~(z) = v` over `GF(2^320)`. All claims of all coprocessors are proved by one
-//! [`dsig_binfield::pcs::open`], which batches them by powers of a challenge.
+//! [`dsig_binfield::pcs::open`], after the claim batch ([`claim_batch`]) reduces them to one.
 //!
-//! * [`layout`]: segments, and lifting a claim on a segment to a claim on the table.
+//! * [`layout`]: segments, lifting a claim on a segment to a claim on the table, and the tiling
+//!   that commits only a segment's live entries and one padding instance.
 //! * [`slab`]: [`SlabProver`] / [`SlabVerifier`], the traits [`CoProver`] / [`CoVerifier`].
 //! * [`wiring`]: public copy and constant constraints between table positions.
 //! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), transparent [`WordAndCo`],
@@ -76,7 +77,7 @@ pub use channel::{
 };
 pub use intmul::{IntMulCo, IntMulProof, mul_u64_to_u128};
 pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
-pub use layout::{Layout, LayoutError, SegId, Segment};
+pub use layout::{Axis, Layout, LayoutError, Pad, PaddingError, SegId, Segment};
 pub use pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkError, PointerLinkProof, TargetPart};
 pub use pointer_link_zk::{PointerLinkZkCo, PointerLinkZkError, PointerLinkZkProof};
 pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, SelfShoutZkCo, SelfShoutZkProof};
