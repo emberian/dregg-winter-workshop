@@ -1,0 +1,873 @@
+# Raw measurements for dsig-v2/notes/recursion.md section 1.8 (lane V, 2026-12-11)
+# sem_vm hiding mode, ZK-Ligero against CosetBaseFold. Tree: a copy of 3fc78dd2 with measure.patch and
+# zk-backend.patch applied, on bb2 (AMD EPYC-Milan, 32 vCPU), release, swarm-build (nice 10), under bb2-bench.
+# Counts (ops-*): --features dsig-field/opcount, DSIG_THREADS=8, one verification. Times (t<threads>-*):
+# DSIG_THREADS=8|1, DSIG_SLAB_TRACE=1, min over 3 proves / 3 verifications (1 prove for tree 13 and
+# merkle 4096 at one thread), peak RSS from GNU time. Verifier phases (tm-*): LANEV_TMARK=1, 8 threads, min of 2.
+# The full per-rep prover traces are in the lane's scratch logs (logs/bench2/*.err).
+# uptime (ops start, time start, time end, phase timing start, end):
+ 18:38:43 up 41 days, 31 min, 19 users,  load average: 11.02, 8.31, 4.85
+ 18:43:25 up 41 days, 36 min, 19 users,  load average: 12.96, 11.36, 7.07
+ 19:14:03 up 41 days,  1:06, 18 users,  load average: 1.08, 1.72, 3.33
+ 19:24:23 up 41 days,  1:17, 17 users,  load average: 0.19, 2.22, 3.20
+ 19:30:38 up 41 days,  1:23, 18 users,  load average: 7.94, 4.83, 3.99
+
+## summary (table_bench2.py)
+
+e80:
+
+| workload (hiding table) | backend | proof (opening share) | prove 8t / 1t (s) | verify 8t / 1t (ms) | verifier GF(2^320) mults (+ by GF(2^64)) | GF(2^64) mults | permutations | peak RSS 8t / 1t (GB) |
+|---|---|---|---|---|---|---|---|---|
+| `tree 10` (2^25) | Ligero | 0.63 MB (93%) | 0.91 / 1.3 | 60 / 67 | 1,115,015 (+21,387) | 2,150,594 | 7,711 | 0.27 / 0.22 |
+| `tree 10` (2^25) | BaseFold | 0.45 MB (90%) | 2.74 / 7.2 | 78 / 79 | 130,247 (+63,875) | 121,715 | 10,708 | 0.55 / 0.53 |
+| `tree 13` (2^28) | Ligero | 1.56 MB (97%) | 4.74 / 10.6 | 145 / 366 | 8,484,194 (+21,422) | 4,610,854 | 14,946 | 1.61 / 1.55 |
+| `tree 13` (2^28) | BaseFold | 0.61 MB (92%) | 15.92 / 70.5 | 225 / 224 | 171,639 (+63,910) | 116,575 | 14,561 | 4.08 / 4.03 |
+| `merkle 512` (2^27) | Ligero | 1.17 MB (95%) | 2.76 / 5.9 | 106 / 209 | 4,320,053 (+21,447) | 4,612,679 | 13,618 | 0.98 / 0.78 |
+| `merkle 512` (2^27) | BaseFold | 0.56 MB (90%) | 8.59 / 34.2 | 205 / 200 | 207,393 (+63,935) | 126,339 | 15,288 | 2.17 / 2.03 |
+| `merkle 4096` (2^30) | Ligero | 3.02 MB (98%) | 13.94 / 43.3 | 420 / 1380 | 33,793,200 (+21,491) | 9,858,878 | 27,648 | 6.04 / 5.81 |
+| `merkle 4096` (2^30) | BaseFold | 0.73 MB (91%) | 56.28 / 301.1 | 195 / 194 | 263,805 (+63,979) | 121,868 | 19,709 | 16.24 / 16.08 |
+
+s128:
+
+| workload (hiding table) | backend | proof (opening share) | prove 8t / 1t (s) | verify 8t / 1t (ms) | verifier GF(2^320) mults (+ by GF(2^64)) | GF(2^64) mults | permutations | peak RSS 8t / 1t (GB) |
+|---|---|---|---|---|---|---|---|---|
+| `tree 10` (2^25) | Ligero | 0.80 MB (95%) | 0.98 / 1.3 | 59 / 67 | 1,115,231 (+21,387) | 2,150,594 | 9,238 | 0.28 / 0.23 |
+| `tree 10` (2^25) | BaseFold | 0.81 MB (95%) | 2.87 / 7.1 | 95 / 96 | 133,929 (+64,803) | 121,715 | 15,241 | 0.60 / 0.58 |
+| `tree 13` (2^28) | Ligero | 2.06 MB (98%) | 4.75 / 10.7 | 145 / 368 | 8,484,386 (+21,422) | 4,610,854 | 19,028 | 1.62 / 1.55 |
+| `tree 13` (2^28) | BaseFold | 1.10 MB (95%) | 16.03 / 71.7 | 277 / 275 | 171,743 (+64,838) | 229,215 | 18,932 | 4.49 / 4.44 |
+| `merkle 512` (2^27) | Ligero | 1.45 MB (96%) | 2.84 / 5.8 | 119 / 210 | 4,320,255 (+21,447) | 4,612,679 | 16,145 | 0.98 / 0.81 |
+| `merkle 512` (2^27) | BaseFold | 1.00 MB (95%) | 8.74 / 35.2 | 244 / 243 | 205,713 (+64,863) | 238,979 | 19,727 | 2.38 / 2.23 |
+| `merkle 4096` (2^30) | Ligero | 3.96 MB (98%) | 14.09 / 43.1 | 441 / 1392 | 33,793,402 (+21,491) | 9,858,878 | 34,970 | 6.05 / 5.82 |
+| `merkle 4096` (2^30) | BaseFold | 1.34 MB (95%) | 55.72 / 303.7 | 236 / 242 | 261,904 (+64,907) | 234,508 | 26,153 | 17.86 / 17.71 |
+
+## prover phases, seconds (parse_bench2.py; 'rest' = prove min - sum of phase mins)
+| threads | profile | workload | table | backend | proof B | opening B | prove s | commit | coprocs | batch | open | rest | verify ms | peak RSS GB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | e80 | tree 10 | 2^25 | basefold | 453,571 | 410,383 | 2.74 | 0.83 | 0.43 | 0.21 | 1.15 | 0.13 | 77.7 | 0.55 |
+| 8 | e80 | tree 10 | 2^25 | ligero | 629,110 | 585,922 | 0.91 | 0.07 | 0.51 | 0.22 | 0.10 | 0.02 | 60.1 | 0.27 |
+| 8 | e80 | tree 13 | 2^28 | basefold | 605,451 | 555,047 | 15.92 | 5.52 | 2.48 | 1.01 | 6.54 | 0.37 | 224.7 | 4.08 |
+| 8 | e80 | tree 13 | 2^28 | ligero | 1,559,382 | 1,508,978 | 4.74 | 0.36 | 2.60 | 1.11 | 0.52 | 0.14 | 144.6 | 1.61 |
+| 8 | e80 | merkle 512 | 2^27 | basefold | 556,619 | 503,287 | 8.59 | 2.95 | 1.43 | 0.72 | 3.46 | 0.04 | 205.4 | 2.17 |
+| 8 | e80 | merkle 512 | 2^27 | ligero | 1,168,262 | 1,114,930 | 2.76 | 0.19 | 1.63 | 0.63 | 0.26 | 0.06 | 106.0 | 0.98 |
+| 8 | e80 | merkle 4096 | 2^30 | basefold | 727,355 | 664,455 | 56.28 (x3) | 20.83 | 6.80 | 3.81 | 24.76 | 0.08 | 195.2 | 16.24 |
+| 8 | e80 | merkle 4096 | 2^30 | ligero | 3,021,238 | 2,958,338 | 13.94 | 1.40 | 6.81 | 3.80 | 1.55 | 0.37 | 420.4 | 6.04 |
+| 8 | s128 | tree 10 | 2^25 | basefold | 807,799 | 764,611 | 2.87 (x3) | 0.84 | 0.56 | 0.28 | 1.14 | 0.07 | 94.9 | 0.60 |
+| 8 | s128 | tree 10 | 2^25 | ligero | 796,594 | 753,406 | 0.98 | 0.06 | 0.52 | 0.23 | 0.10 | 0.06 | 59.2 | 0.28 |
+| 8 | s128 | tree 13 | 2^28 | basefold | 1,100,805 | 1,050,401 | 16.03 (x3) | 5.50 | 2.78 | 1.08 | 6.50 | 0.17 | 277.2 | 4.49 |
+| 8 | s128 | tree 13 | 2^28 | ligero | 2,059,274 | 2,008,870 | 4.75 | 0.36 | 2.59 | 1.08 | 0.56 | 0.16 | 144.7 | 1.62 |
+| 8 | s128 | merkle 512 | 2^27 | basefold | 997,243 | 943,911 | 8.74 (x3) | 3.00 | 1.47 | 0.71 | 3.48 | 0.08 | 244.4 | 2.38 |
+| 8 | s128 | merkle 512 | 2^27 | ligero | 1,453,736 | 1,400,404 | 2.84 | 0.19 | 1.61 | 0.69 | 0.29 | 0.07 | 119.0 | 0.98 |
+| 8 | s128 | merkle 4096 | 2^30 | basefold | 1,337,399 | 1,274,499 | 55.72 (x3) | 20.66 | 6.94 | 3.71 | 23.99 | 0.43 | 236.3 | 17.86 |
+| 8 | s128 | merkle 4096 | 2^30 | ligero | 3,959,832 | 3,896,932 | 14.09 | 1.39 | 6.56 | 3.93 | 1.63 | 0.59 | 440.9 | 6.05 |
+| 1 | e80 | tree 10 | 2^25 | basefold | 453,571 | 410,383 | 7.22 (x3) | 2.92 | 0.50 | 0.31 | 3.47 | 0.01 | 78.8 | 0.53 |
+| 1 | e80 | tree 10 | 2^25 | ligero | 629,110 | 585,922 | 1.30 (x3) | 0.31 | 0.48 | 0.31 | 0.20 | 0.01 | 66.8 | 0.22 |
+| 1 | e80 | tree 13 | 2^28 | basefold | 605,451 | 555,047 | 70.48 (x1) | 29.64 | 4.07 | 2.42 | 34.28 | 0.07 | 223.9 | 4.03 |
+| 1 | e80 | tree 13 | 2^28 | ligero | 1,559,382 | 1,508,978 | 10.57 (x1) | 2.77 | 4.05 | 2.42 | 1.26 | 0.07 | 366.3 | 1.55 |
+| 1 | e80 | merkle 512 | 2^27 | basefold | 556,619 | 503,287 | 34.17 (x3) | 14.20 | 2.42 | 1.52 | 16.00 | 0.01 | 199.6 | 2.03 |
+| 1 | e80 | merkle 512 | 2^27 | ligero | 1,168,262 | 1,114,930 | 5.89 (x3) | 1.26 | 2.43 | 1.52 | 0.65 | 0.03 | 209.4 | 0.78 |
+| 1 | e80 | merkle 4096 | 2^30 | basefold | 727,355 | 664,455 | 301.11 (x1) | 126.53 | 14.27 | 12.00 | 148.24 | 0.07 | 193.6 | 16.08 |
+| 1 | e80 | merkle 4096 | 2^30 | ligero | 3,021,238 | 2,958,338 | 43.28 (x1) | 11.55 | 14.41 | 12.06 | 5.19 | 0.07 | 1380.0 | 5.81 |
+| 1 | s128 | tree 10 | 2^25 | basefold | 807,799 | 764,611 | 7.13 (x3) | 3.02 | 0.49 | 0.31 | 3.29 | 0.02 | 95.5 | 0.58 |
+| 1 | s128 | tree 10 | 2^25 | ligero | 796,594 | 753,406 | 1.32 (x3) | 0.31 | 0.47 | 0.31 | 0.22 | 0.01 | 67.2 | 0.23 |
+| 1 | s128 | tree 13 | 2^28 | basefold | 1,100,805 | 1,050,401 | 71.72 (x1) | 30.57 | 4.05 | 2.47 | 34.54 | 0.07 | 274.9 | 4.44 |
+| 1 | s128 | tree 13 | 2^28 | ligero | 2,059,274 | 2,008,870 | 10.70 (x1) | 2.74 | 4.03 | 2.40 | 1.45 | 0.07 | 368.1 | 1.55 |
+| 1 | s128 | merkle 512 | 2^27 | basefold | 997,243 | 943,911 | 35.15 (x3) | 14.78 | 2.40 | 1.51 | 16.29 | 0.18 | 243.1 | 2.23 |
+| 1 | s128 | merkle 512 | 2^27 | ligero | 1,453,736 | 1,400,404 | 5.85 (x3) | 1.26 | 2.38 | 1.52 | 0.68 | 0.01 | 210.4 | 0.81 |
+| 1 | s128 | merkle 4096 | 2^30 | basefold | 1,337,399 | 1,274,499 | 303.69 (x1) | 129.12 | 14.41 | 12.21 | 147.88 | 0.08 | 241.7 | 17.71 |
+| 1 | s128 | merkle 4096 | 2^30 | ligero | 3,959,832 | 3,896,932 | 43.07 (x1) | 11.41 | 14.40 | 12.14 | 5.04 | 0.08 | 1392.5 | 5.82 |
+
+## verifier op counts by phase (parse_ops2.py, ops-* .err marks)
+## merkle 512 | CosetBaseFold | Everyday80
+  co     extmul    92,278 extscal     299 basemul    21,827 p12  2,823
+  batch  extmul    15,960 extscal      28 basemul     2,044 p12     86
+  open   extmul    99,155 extscal  63,608 basemul   102,468 p12 12,379
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,197
+      bf: folded weight and target                     extmul    92,474 extscal  62,080 basemul     8,064 p12      0
+      bf: fold sumcheck, domain, final code            extmul        28 extscal       0 basemul    94,404 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     2,865 extscal   1,528 basemul         0 p12  3,342
+      bf: inner stages                                 extmul     3,788 extscal       0 basemul         0 p12  7,840
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 4096 | CosetBaseFold | Everyday80
+  co     extmul   110,609 extscal     340 basemul    24,820 p12  3,011
+  batch  extmul    16,314 extscal      31 basemul     2,263 p12     95
+  open   extmul   136,882 extscal  63,608 basemul    94,785 p12 16,603
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,326
+      bf: folded weight and target                     extmul   128,829 extscal  62,080 basemul         0 p12      0
+      bf: fold sumcheck, domain, final code            extmul        34 extscal       0 basemul    94,785 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     2,865 extscal   1,528 basemul         0 p12  3,947
+      bf: inner stages                                 extmul     5,154 extscal       0 basemul         0 p12 11,330
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 10 | CosetBaseFold | Everyday80
+  co     extmul    45,244 extscal     241 basemul    17,593 p12  1,142
+  batch  extmul    11,291 extscal      26 basemul     1,898 p12     81
+  open   extmul    73,712 extscal  63,608 basemul   102,224 p12  9,485
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,055
+      bf: folded weight and target                     extmul    67,598 extscal  62,080 basemul     8,064 p12      0
+      bf: fold sumcheck, domain, final code            extmul        24 extscal       0 basemul    94,160 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     2,865 extscal   1,528 basemul         0 p12  2,968
+      bf: inner stages                                 extmul     3,225 extscal       0 basemul         0 p12  5,462
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 13 | CosetBaseFold | Everyday80
+  co     extmul    56,188 extscal     273 basemul    19,929 p12  1,284
+  batch  extmul    11,603 extscal      29 basemul     2,117 p12     90
+  open   extmul   103,848 extscal  63,608 basemul    94,529 p12 13,187
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,158
+      bf: folded weight and target                     extmul    96,395 extscal  62,080 basemul         0 p12      0
+      bf: fold sumcheck, domain, final code            extmul        30 extscal       0 basemul    94,529 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     2,865 extscal   1,528 basemul         0 p12  3,552
+      bf: inner stages                                 extmul     4,558 extscal       0 basemul         0 p12  8,477
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 512 | CosetBaseFold | Standard128
+  co     extmul    92,289 extscal     299 basemul    21,827 p12  2,823
+  batch  extmul    15,976 extscal      28 basemul     2,044 p12     87
+  open   extmul    97,448 extscal  64,536 basemul   215,108 p12 16,817
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,358
+      bf: folded weight and target                     extmul    86,433 extscal  62,080 basemul     8,064 p12      0
+      bf: fold sumcheck, domain, final code            extmul        26 extscal       0 basemul   207,044 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     4,605 extscal   2,456 basemul         0 p12  5,480
+      bf: inner stages                                 extmul     6,384 extscal       0 basemul         0 p12  9,979
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 4096 | CosetBaseFold | Standard128
+  co     extmul   110,609 extscal     340 basemul    24,820 p12  3,011
+  batch  extmul    16,314 extscal      31 basemul     2,263 p12     95
+  open   extmul   134,981 extscal  64,536 basemul   207,425 p12 23,047
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,488
+      bf: folded weight and target                     extmul   121,783 extscal  62,080 basemul         0 p12      0
+      bf: fold sumcheck, domain, final code            extmul        32 extscal       0 basemul   207,425 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     4,605 extscal   2,456 basemul         0 p12  6,401
+      bf: inner stages                                 extmul     8,561 extscal       0 basemul         0 p12 15,158
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 10 | CosetBaseFold | Standard128
+  co     extmul    45,242 extscal     241 basemul    17,593 p12  1,143
+  batch  extmul    11,297 extscal      26 basemul     1,898 p12     81
+  open   extmul    77,390 extscal  64,536 basemul   102,224 p12 14,017
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,069
+      bf: folded weight and target                     extmul    67,598 extscal  62,080 basemul     8,064 p12      0
+      bf: fold sumcheck, domain, final code            extmul        24 extscal       0 basemul    94,160 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     4,605 extscal   2,456 basemul         0 p12  4,850
+      bf: inner stages                                 extmul     5,163 extscal       0 basemul         0 p12  8,098
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 13 | CosetBaseFold | Standard128
+  co     extmul    56,162 extscal     273 basemul    19,929 p12  1,284
+  batch  extmul    11,606 extscal      29 basemul     2,117 p12     90
+  open   extmul   103,975 extscal  64,536 basemul   207,169 p12 17,558
+      bf: bind, trace, fold transcript, pow, queries   extmul         0 extscal       0 basemul         0 p12  1,320
+      bf: folded weight and target                     extmul    90,509 extscal  62,080 basemul         0 p12      0
+      bf: fold sumcheck, domain, final code            extmul        28 extscal       0 basemul   207,169 p12      0
+      bf: stage0 leaves, folds, merkle                 extmul     4,605 extscal   2,456 basemul         0 p12  5,752
+      bf: inner stages                                 extmul     8,833 extscal       0 basemul         0 p12 10,486
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 512 | Ligero | Everyday80
+  co     extmul    92,296 extscal     299 basemul    21,827 p12  2,822
+  batch  extmul    15,956 extscal      28 basemul     2,044 p12     87
+  open   extmul 4,211,801 extscal  21,120 basemul 4,588,808 p12 10,709
+      lig: trace, challenges, query weights            extmul 2,107,901 extscal  21,120 basemul         0 p12    962
+      lig: columns, merkle                             extmul 2,103,900 extscal       0 basemul 4,588,808 p12  9,747
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 4096 | Ligero | Everyday80
+  co     extmul   110,605 extscal     340 basemul    24,820 p12  3,010
+  batch  extmul    16,322 extscal      31 basemul     2,263 p12     96
+  open   extmul 33,666,273 extscal  21,120 basemul 9,831,795 p12 24,542
+      lig: trace, challenges, query weights            extmul 16,880,504 extscal  21,120 basemul         0 p12  1,081
+      lig: columns, merkle                             extmul 16,785,769 extscal       0 basemul 9,831,795 p12 23,461
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 10 | Ligero | Everyday80
+  co     extmul    45,262 extscal     241 basemul    17,593 p12  1,142
+  batch  extmul    11,288 extscal      26 basemul     1,898 p12     81
+  open   extmul 1,058,465 extscal  21,120 basemul 2,131,103 p12  6,488
+      lig: trace, challenges, query weights            extmul   528,523 extscal  21,120 basemul         0 p12    829
+      lig: columns, merkle                             extmul   529,942 extscal       0 basemul 2,131,103 p12  5,659
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 13 | Ligero | Everyday80
+  co     extmul    56,174 extscal     273 basemul    19,929 p12  1,283
+  batch  extmul    11,609 extscal      29 basemul     2,117 p12     90
+  open   extmul 8,416,411 extscal  21,120 basemul 4,588,808 p12 13,573
+      lig: trace, challenges, query weights            extmul 4,215,242 extscal  21,120 basemul         0 p12    923
+      lig: columns, merkle                             extmul 4,201,169 extscal       0 basemul 4,588,808 p12 12,650
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 512 | Ligero | Standard128
+  co     extmul    92,296 extscal     299 basemul    21,827 p12  2,822
+  batch  extmul    15,948 extscal      28 basemul     2,044 p12     87
+  open   extmul 4,212,011 extscal  21,120 basemul 4,588,808 p12 13,236
+      lig: trace, challenges, query weights            extmul 2,107,901 extscal  21,120 basemul         0 p12    963
+      lig: columns, merkle                             extmul 2,104,110 extscal       0 basemul 4,588,808 p12 12,273
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## merkle 4096 | Ligero | Standard128
+  co     extmul   110,605 extscal     340 basemul    24,820 p12  3,010
+  batch  extmul    16,314 extscal      31 basemul     2,263 p12     96
+  open   extmul 33,666,483 extscal  21,120 basemul 9,831,795 p12 31,864
+      lig: trace, challenges, query weights            extmul 16,880,504 extscal  21,120 basemul         0 p12  1,081
+      lig: columns, merkle                             extmul 16,785,979 extscal       0 basemul 9,831,795 p12 30,783
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 10 | Ligero | Standard128
+  co     extmul    45,253 extscal     241 basemul    17,593 p12  1,142
+  batch  extmul    11,303 extscal      26 basemul     1,898 p12     81
+  open   extmul 1,058,675 extscal  21,120 basemul 2,131,103 p12  8,015
+      lig: trace, challenges, query weights            extmul   528,523 extscal  21,120 basemul         0 p12    829
+      lig: columns, merkle                             extmul   530,152 extscal       0 basemul 2,131,103 p12  7,186
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+## tree 13 | Ligero | Standard128
+  co     extmul    56,162 extscal     273 basemul    19,929 p12  1,284
+  batch  extmul    11,603 extscal      29 basemul     2,117 p12     89
+  open   extmul 8,416,621 extscal  21,120 basemul 4,588,808 p12 17,655
+      lig: trace, challenges, query weights            extmul 4,215,242 extscal  21,120 basemul         0 p12    923
+      lig: columns, merkle                             extmul 4,201,379 extscal       0 basemul 4,588,808 p12 16,732
+      zk: opening tail                                 extmul         0 extscal       0 basemul         0 p12      0
+
+## verifier wall time by phase (parse_tmark.py, tm-* .err marks)
+## basefold-e80-merkle4096: verify min 197.08 ms; sum of phase mins 196.8 ms
+   zk: validate, systems, bind                          0.403 ms
+   zk co: entry                                         1.622 ms
+   zk co: regions                                       1.719 ms
+   zk co: keccak sponge                                 2.507 ms
+   zk co: intmul, arena+hash links                      1.946 ms
+   zk co: exec_link                                     0.829 ms
+   zk co: wiring                                        0.296 ms
+   zk: batch sumcheck, eq, mask queries                12.183 ms
+   zk: opening params (schedule search)               166.381 ms
+   bf: canonical params, proof shape                    0.058 ms
+   bf: bind, trace, fold transcript, pow, queries       0.385 ms
+   bf: folded weight and target                         4.869 ms
+   bf: fold sumcheck, domain, final code                0.545 ms
+   bf: stage0 leaves, folds, merkle                     0.787 ms
+   bf: inner stages                                     2.166 ms
+   zk: opening tail                                     0.113 ms
+## basefold-e80-tree13: verify min 224.93 ms; sum of phase mins 224.8 ms
+   zk: validate, systems, bind                          0.061 ms
+   zk co: entry                                         1.634 ms
+   zk co: regions                                       3.414 ms
+   zk co: keccak sponge                                 0.083 ms
+   zk co: intmul, arena+hash links                      0.866 ms
+   zk co: exec_link                                     1.020 ms
+   zk co: wiring                                        0.221 ms
+   zk: batch sumcheck, eq, mask queries                 7.081 ms
+   zk: opening params (schedule search)               202.648 ms
+   bf: canonical params, proof shape                    0.062 ms
+   bf: bind, trace, fold transcript, pow, queries       0.333 ms
+   bf: folded weight and target                         4.399 ms
+   bf: fold sumcheck, domain, final code                0.540 ms
+   bf: stage0 leaves, folds, merkle                     0.717 ms
+   bf: inner stages                                     1.654 ms
+   zk: opening tail                                     0.102 ms
+## basefold-s128-merkle4096: verify min 236.43 ms; sum of phase mins 236.1 ms
+   zk: validate, systems, bind                          0.397 ms
+   zk co: entry                                         1.639 ms
+   zk co: regions                                       1.719 ms
+   zk co: keccak sponge                                 2.543 ms
+   zk co: intmul, arena+hash links                      1.935 ms
+   zk co: exec_link                                     0.817 ms
+   zk co: wiring                                        0.312 ms
+   zk: batch sumcheck, eq, mask queries                12.362 ms
+   zk: opening params (schedule search)               202.414 ms
+   bf: canonical params, proof shape                    0.065 ms
+   bf: bind, trace, fold transcript, pow, queries       0.422 ms
+   bf: folded weight and target                         4.988 ms
+   bf: fold sumcheck, domain, final code                1.355 ms
+   bf: stage0 leaves, folds, merkle                     1.490 ms
+   bf: inner stages                                     3.477 ms
+   zk: opening tail                                     0.123 ms
+## basefold-s128-tree13: verify min 277.35 ms; sum of phase mins 276.6 ms
+   zk: validate, systems, bind                          0.060 ms
+   zk co: entry                                         1.625 ms
+   zk co: regions                                       3.343 ms
+   zk co: keccak sponge                                 0.082 ms
+   zk co: intmul, arena+hash links                      0.881 ms
+   zk co: exec_link                                     1.037 ms
+   zk co: wiring                                        0.221 ms
+   zk: batch sumcheck, eq, mask queries                 6.964 ms
+   zk: opening params (schedule search)               252.034 ms
+   bf: canonical params, proof shape                    0.059 ms
+   bf: bind, trace, fold transcript, pow, queries       0.365 ms
+   bf: folded weight and target                         4.253 ms
+   bf: fold sumcheck, domain, final code                1.785 ms
+   bf: stage0 leaves, folds, merkle                     1.352 ms
+   bf: inner stages                                     2.480 ms
+   zk: opening tail                                     0.107 ms
+## ligero-e80-merkle4096: verify min 448.58 ms; sum of phase mins 448.4 ms
+   zk: validate, systems, bind                          0.404 ms
+   zk co: entry                                         1.638 ms
+   zk co: regions                                       1.722 ms
+   zk co: keccak sponge                                 2.551 ms
+   zk co: intmul, arena+hash links                      1.953 ms
+   zk co: exec_link                                     0.819 ms
+   zk co: wiring                                        0.293 ms
+   zk: batch sumcheck, eq, mask queries                12.325 ms
+   zk: opening params (schedule search)                 0.097 ms
+   lig: trace, challenges, query weights              214.562 ms
+   lig: columns, merkle                               209.759 ms
+   zk: opening tail                                     2.307 ms
+## ligero-e80-tree13: verify min 140.87 ms; sum of phase mins 136.9 ms
+   zk: validate, systems, bind                          0.066 ms
+   zk co: entry                                         1.638 ms
+   zk co: regions                                       3.409 ms
+   zk co: keccak sponge                                 0.096 ms
+   zk co: intmul, arena+hash links                      0.891 ms
+   zk co: exec_link                                     1.016 ms
+   zk co: wiring                                        0.223 ms
+   zk: batch sumcheck, eq, mask queries                 6.902 ms
+   zk: opening params (schedule search)                 0.107 ms
+   lig: trace, challenges, query weights               71.844 ms
+   lig: columns, merkle                                49.999 ms
+   zk: opening tail                                     0.751 ms
+## ligero-s128-merkle4096: verify min 423.39 ms; sum of phase mins 422.8 ms
+   zk: validate, systems, bind                          0.405 ms
+   zk co: entry                                         1.658 ms
+   zk co: regions                                       1.707 ms
+   zk co: keccak sponge                                 2.526 ms
+   zk co: intmul, arena+hash links                      1.930 ms
+   zk co: exec_link                                     0.815 ms
+   zk co: wiring                                        0.294 ms
+   zk: batch sumcheck, eq, mask queries                12.320 ms
+   zk: opening params (schedule search)                 0.092 ms
+   lig: trace, challenges, query weights              211.885 ms
+   lig: columns, merkle                               186.856 ms
+   zk: opening tail                                     2.320 ms
+## ligero-s128-tree13: verify min 138.98 ms; sum of phase mins 126.3 ms
+   zk: validate, systems, bind                          0.066 ms
+   zk co: entry                                         1.628 ms
+   zk co: regions                                       3.347 ms
+   zk co: keccak sponge                                 0.083 ms
+   zk co: intmul, arena+hash links                      0.882 ms
+   zk co: exec_link                                     1.030 ms
+   zk co: wiring                                        0.251 ms
+   zk: batch sumcheck, eq, mask queries                 6.788 ms
+   zk: opening params (schedule search)                 0.115 ms
+   lig: trace, challenges, query weights               59.541 ms
+   lig: columns, merkle                                51.765 ms
+   zk: opening tail                                     0.770 ms
+
+## ops-basefold-e80-merkle.out
+
+=== merkle 512 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+verify ops: ExtMul=207393 ExtScalarMul=63935 ExtSquare=4482 BaseMul=126339 Clmul=3714164 Permutation12=15288 Permutation24=0
+proof 556619 B, opening 503287 B (90.4%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 82528 | inner fibers 151360 siblings 166272
+prove min 10.032 s, verify min 202.81 ms (over 1)
+refusal (byte 377465 of 503287 flipped): rejected
+
+=== merkle 4096 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+verify ops: ExtMul=263805 ExtScalarMul=63979 ExtSquare=5442 BaseMul=121868 Clmul=4564193 Permutation12=19709 Permutation24=0
+proof 727355 B, opening 664455 B (91.4%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1280 (16 folds) | inner_roots 160 (5) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 101888 | inner fibers 206120 siblings 252800
+prove min 73.963 s, verify min 199.30 ms (over 1)
+refusal (byte 498341 of 664455 flipped): rejected
+rc=0
+
+## ops-basefold-e80-tree.out
+
+=== tree 10 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+verify ops: ExtMul=130247 ExtScalarMul=63875 ExtSquare=3842 BaseMul=121715 Clmul=2544350 Permutation12=10708 Permutation24=0
+proof 453571 B, opening 410383 B (90.5%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 96 (3) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 70560 | inner fibers 128800 siblings 108256
+prove min 2.910 s, verify min 104.15 ms (over 1)
+refusal (byte 307787 of 410383 flipped): rejected
+
+=== tree 13 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+verify ops: ExtMul=171639 ExtScalarMul=63910 ExtSquare=4802 BaseMul=116575 Clmul=3167690 Permutation12=14561 Permutation24=0
+proof 605451 B, opening 555047 B (91.7%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1120 (14 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 89248 | inner fibers 182160 siblings 180352
+prove min 20.578 s, verify min 312.52 ms (over 1)
+refusal (byte 416285 of 555047 flipped): rejected
+rc=0
+
+## ops-basefold-s128-merkle.out
+
+=== merkle 512 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+verify ops: ExtMul=205713 ExtScalarMul=64863 ExtSquare=4162 BaseMul=238979 Clmul=3812324 Permutation12=19727 Permutation24=0
+proof 997243 B, opening 943911 B (94.7%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 960 (12 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 197300 | inner fibers 255040 siblings 316700
+prove min 11.146 s, verify min 264.48 ms (over 1)
+refusal (byte 707933 of 943911 flipped): rejected
+
+=== merkle 4096 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+verify ops: ExtMul=261904 ExtScalarMul=64907 ExtSquare=5122 BaseMul=234508 Clmul=4659038 Permutation12=26153 Permutation24=0
+proof 1337399 B, opening 1274499 B (95.3%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1200 (15 folds) | inner_roots 200 (4) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 243350 | inner fibers 342240 siblings 513500
+prove min 67.282 s, verify min 242.53 ms (over 1)
+refusal (byte 955874 of 1274499 flipped): rejected
+rc=0
+
+## ops-basefold-s128-tree.out
+
+=== tree 10 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+verify ops: ExtMul=133929 ExtScalarMul=64803 ExtSquare=3842 BaseMul=121715 Clmul=2604220 Permutation12=15241 Permutation24=0
+proof 807799 B, opening 764611 B (94.7%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 150 (3) | final 20480 (2^9) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 165800 | inner fibers 205960 siblings 238700
+prove min 3.187 s, verify min 97.26 ms (over 1)
+refusal (byte 573458 of 764611 flipped): rejected
+
+=== tree 13 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+verify ops: ExtMul=171743 ExtScalarMul=64838 ExtSquare=4482 BaseMul=229215 Clmul=3292610 Permutation12=18932 Permutation24=0
+proof 1100805 B, opening 1050401 B (95.4%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 210900 | inner fibers 352920 siblings 311550
+prove min 20.501 s, verify min 323.30 ms (over 1)
+refusal (byte 787800 of 1050401 flipped): rejected
+rc=0
+
+## ops-ligero-e80-merkle.out
+
+=== merkle 512 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+verify ops: ExtMul=4320053 ExtScalarMul=21447 ExtSquare=330 BaseMul=4612679 Clmul=70038644 Permutation12=13618 Permutation24=0
+proof 1168262 B, opening 1114930 B (95.4%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 402432 (50304 words) | siblings 51424
+prove min 3.687 s, verify min 106.02 ms (over 1)
+refusal (byte 836197 of 1114930 flipped): rejected
+
+=== merkle 4096 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+verify ops: ExtMul=33793200 ExtScalarMul=21491 ExtSquare=332 BaseMul=9858878 Clmul=518368618 Permutation12=27648 Permutation24=0
+proof 3021238 B, opening 2958338 B (97.9%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 1582080 (197760 words) | siblings 59424
+prove min 22.841 s, verify min 396.70 ms (over 1)
+refusal (byte 2218753 of 2958338 flipped): rejected
+rc=0
+
+## ops-ligero-e80-tree.out
+
+=== tree 10 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+verify ops: ExtMul=1115015 ExtScalarMul=21387 ExtSquare=329 BaseMul=2150594 Clmul=19250424 Permutation12=7711 Permutation24=0
+proof 629110 B, opening 585922 B (93.1%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 205824 (25728 words) | siblings 46944
+prove min 1.116 s, verify min 64.53 ms (over 1)
+refusal (byte 439441 of 585922 flipped): rejected
+
+=== tree 13 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+verify ops: ExtMul=8484194 ExtScalarMul=21422 ExtSquare=331 BaseMul=4610854 Clmul=132742699 Permutation12=14946 Permutation24=0
+proof 1559382 B, opening 1508978 B (96.8%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 795648 (99456 words) | siblings 52096
+prove min 6.717 s, verify min 195.31 ms (over 1)
+refusal (byte 1131733 of 1508978 flipped): rejected
+rc=0
+
+## ops-ligero-s128-merkle.out
+
+=== merkle 512 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+verify ops: ExtMul=4320255 ExtScalarMul=21447 ExtSquare=330 BaseMul=4612679 Clmul=70176074 Permutation12=16145 Permutation24=0
+proof 1453736 B, opening 1400404 B (96.3%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 622512 (77814 words) | siblings 116800
+prove min 3.383 s, verify min 160.10 ms (over 1)
+refusal (byte 1050303 of 1400404 flipped): rejected
+
+=== merkle 4096 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+verify ops: ExtMul=33793402 ExtScalarMul=21491 ExtSquare=332 BaseMul=9858878 Clmul=518909248 Permutation12=34970 Permutation24=0
+proof 3959832 B, opening 3896932 B (98.4%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 2447280 (305910 words) | siblings 132800
+prove min 16.652 s, verify min 602.20 ms (over 1)
+refusal (byte 2922699 of 3896932 flipped): rejected
+rc=0
+
+## ops-ligero-s128-tree.out
+
+=== tree 10 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+verify ops: ExtMul=1115231 ExtScalarMul=21387 ExtSquare=329 BaseMul=2150594 Clmul=19320864 Permutation12=9238 Permutation24=0
+proof 796594 B, opening 753406 B (94.6%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 318384 (39798 words) | siblings 101850
+prove min 1.321 s, verify min 69.80 ms (over 1)
+refusal (byte 565054 of 753406 flipped): rejected
+
+=== tree 13 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+verify ops: ExtMul=8484386 ExtScalarMul=21422 ExtSquare=331 BaseMul=4610854 Clmul=133014379 Permutation12=19028 Permutation24=0
+proof 2059274 B, opening 2008870 B (97.6%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 1230768 (153846 words) | siblings 116850
+prove min 6.644 s, verify min 271.08 ms (over 1)
+refusal (byte 1506652 of 2008870 flipped): rejected
+rc=0
+
+## t1-basefold-e80-merkle4096.out
+
+=== merkle 4096 | CosetBaseFold | Everyday80 | threads 1 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 727355 B, opening 664455 B (91.4%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1280 (16 folds) | inner_roots 160 (5) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 101888 | inner fibers 206120 siblings 252800
+prove min 301.108 s (over 1), verify min 193.64 ms (over 3)
+refusal (byte 498341 of 664455 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2060756 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 4096
+maxrss_kb 16863244 wall_s 301.91
+
+## t1-basefold-e80-merkle512.out
+
+=== merkle 512 | CosetBaseFold | Everyday80 | threads 1 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 556619 B, opening 503287 B (90.4%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 82528 | inner fibers 151360 siblings 166272
+prove min 34.167 s (over 3), verify min 199.55 ms (over 3)
+refusal (byte 377465 of 503287 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2059598 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 512
+maxrss_kb 2127188 wall_s 104.17
+
+## t1-basefold-e80-tree10.out
+
+=== tree 10 | CosetBaseFold | Everyday80 | threads 1 ===
+zk table: data half 2^25 bits (524288 words)
+proof 453571 B, opening 410383 B (90.5%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 96 (3) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 70560 | inner fibers 128800 siblings 108256
+prove min 7.218 s (over 3), verify min 78.75 ms (over 3)
+refusal (byte 307787 of 410383 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2058547 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 10
+maxrss_kb 554248 wall_s 22.17
+
+## t1-basefold-e80-tree13.out
+
+=== tree 13 | CosetBaseFold | Everyday80 | threads 1 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 605451 B, opening 555047 B (91.7%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1120 (14 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 89248 | inner fibers 182160 siblings 180352
+prove min 70.480 s (over 1), verify min 223.92 ms (over 3)
+refusal (byte 416285 of 555047 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2058730 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 13
+maxrss_kb 4228380 wall_s 71.46
+
+## t1-basefold-s128-merkle4096.out
+
+=== merkle 4096 | CosetBaseFold | Standard128 | threads 1 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 1337399 B, opening 1274499 B (95.3%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1200 (15 folds) | inner_roots 200 (4) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 243350 | inner fibers 342240 siblings 513500
+prove min 303.686 s (over 1), verify min 241.74 ms (over 3)
+refusal (byte 955874 of 1274499 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2071705 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 4096
+maxrss_kb 18567384 wall_s 304.68
+
+## t1-basefold-s128-merkle512.out
+
+=== merkle 512 | CosetBaseFold | Standard128 | threads 1 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 997243 B, opening 943911 B (94.7%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 960 (12 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 197300 | inner fibers 255040 siblings 316700
+prove min 35.152 s (over 3), verify min 243.08 ms (over 3)
+refusal (byte 707933 of 943911 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2070795 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 512
+maxrss_kb 2340476 wall_s 106.53
+
+## t1-basefold-s128-tree10.out
+
+=== tree 10 | CosetBaseFold | Standard128 | threads 1 ===
+zk table: data half 2^25 bits (524288 words)
+proof 807799 B, opening 764611 B (94.7%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 150 (3) | final 20480 (2^9) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 165800 | inner fibers 205960 siblings 238700
+prove min 7.132 s (over 3), verify min 95.51 ms (over 3)
+refusal (byte 573458 of 764611 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2069425 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 10
+maxrss_kb 605124 wall_s 21.99
+
+## t1-basefold-s128-tree13.out
+
+=== tree 13 | CosetBaseFold | Standard128 | threads 1 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 1100805 B, opening 1050401 B (95.4%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 210900 | inner fibers 352920 siblings 311550
+prove min 71.716 s (over 1), verify min 274.89 ms (over 3)
+refusal (byte 787800 of 1050401 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2069720 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 13
+maxrss_kb 4653236 wall_s 72.91
+
+## t1-ligero-e80-merkle4096.out
+
+=== merkle 4096 | Ligero | Everyday80 | threads 1 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 3021238 B, opening 2958338 B (97.9%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 1582080 (197760 words) | siblings 59424
+prove min 43.283 s (over 1), verify min 1380.02 ms (over 3)
+refusal (byte 2218753 of 2958338 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2056166 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 4096
+maxrss_kb 6094212 wall_s 49.02
+
+## t1-ligero-e80-merkle512.out
+
+=== merkle 512 | Ligero | Everyday80 | threads 1 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 1168262 B, opening 1114930 B (95.4%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 402432 (50304 words) | siblings 51424
+prove min 5.892 s (over 3), verify min 209.44 ms (over 3)
+refusal (byte 836197 of 1114930 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2055984 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 512
+maxrss_kb 817376 wall_s 18.73
+
+## t1-ligero-e80-tree10.out
+
+=== tree 10 | Ligero | Everyday80 | threads 1 ===
+zk table: data half 2^25 bits (524288 words)
+proof 629110 B, opening 585922 B (93.1%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 205824 (25728 words) | siblings 46944
+prove min 1.301 s (over 3), verify min 66.77 ms (over 3)
+refusal (byte 439441 of 585922 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2055772 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 10
+maxrss_kb 235028 wall_s 4.36
+
+## t1-ligero-e80-tree13.out
+
+=== tree 13 | Ligero | Everyday80 | threads 1 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 1559382 B, opening 1508978 B (96.8%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 795648 (99456 words) | siblings 52096
+prove min 10.572 s (over 1), verify min 366.31 ms (over 3)
+refusal (byte 1131733 of 1508978 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2055812 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 13
+maxrss_kb 1624376 wall_s 12.15
+
+## t1-ligero-s128-merkle4096.out
+
+=== merkle 4096 | Ligero | Standard128 | threads 1 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 3959832 B, opening 3896932 B (98.4%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 2447280 (305910 words) | siblings 132800
+prove min 43.067 s (over 1), verify min 1392.48 ms (over 3)
+refusal (byte 2922699 of 3896932 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2058148 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 4096
+maxrss_kb 6103332 wall_s 48.84
+
+## t1-ligero-s128-merkle512.out
+
+=== merkle 512 | Ligero | Standard128 | threads 1 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 1453736 B, opening 1400404 B (96.3%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 622512 (77814 words) | siblings 116800
+prove min 5.850 s (over 3), verify min 210.36 ms (over 3)
+refusal (byte 1050303 of 1400404 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2057974 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 512
+maxrss_kb 845440 wall_s 18.76
+
+## t1-ligero-s128-tree10.out
+
+=== tree 10 | Ligero | Standard128 | threads 1 ===
+zk table: data half 2^25 bits (524288 words)
+proof 796594 B, opening 753406 B (94.6%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 318384 (39798 words) | siblings 101850
+prove min 1.320 s (over 3), verify min 67.24 ms (over 3)
+refusal (byte 565054 of 753406 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2057859 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 10
+maxrss_kb 237972 wall_s 4.43
+
+## t1-ligero-s128-tree13.out
+
+=== tree 13 | Ligero | Standard128 | threads 1 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 2059274 B, opening 2008870 B (97.6%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 1230768 (153846 words) | siblings 116850
+prove min 10.700 s (over 1), verify min 368.06 ms (over 3)
+refusal (byte 1506652 of 2008870 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2057897 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=1 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 13
+maxrss_kb 1629556 wall_s 12.31
+
+## t8-basefold-e80-merkle4096.out
+
+=== merkle 4096 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 727355 B, opening 664455 B (91.4%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1280 (16 folds) | inner_roots 160 (5) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 101888 | inner fibers 206120 siblings 252800
+prove min 56.281 s (over 3), verify min 195.24 ms (over 3)
+refusal (byte 498341 of 664455 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2053790 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 4096
+maxrss_kb 17025532 wall_s 172.35
+
+## t8-basefold-e80-merkle512.out
+
+=== merkle 512 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 556619 B, opening 503287 B (90.4%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 82528 | inner fibers 151360 siblings 166272
+prove min 8.590 s, verify min 205.37 ms (over 3)
+refusal (byte 377465 of 503287 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2053529 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 512
+maxrss_kb 2278136 wall_s 27.81
+
+## t8-basefold-e80-tree10.out
+
+=== tree 10 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+proof 453571 B, opening 410383 B (90.5%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 96 (3) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 70560 | inner fibers 128800 siblings 108256
+prove min 2.739 s, verify min 77.74 ms (over 3)
+refusal (byte 307787 of 410383 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2052655 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 10
+maxrss_kb 572692 wall_s 8.71
+
+## t8-basefold-e80-tree13.out
+
+=== tree 13 | CosetBaseFold | Everyday80 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 605451 B, opening 555047 B (91.7%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1120 (14 folds) | inner_roots 128 (4) | final 20480 (2^9) | queries 191 | stage0 fibers_m 12224 fibers_omega 61120 salts 3056 siblings 89248 | inner fibers 182160 siblings 180352
+prove min 15.924 s, verify min 224.66 ms (over 3)
+refusal (byte 416285 of 555047 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2052810 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 13
+maxrss_kb 4282404 wall_s 51.18
+
+## t8-basefold-s128-merkle4096.out
+
+=== merkle 4096 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 1337399 B, opening 1274499 B (95.3%), coprocessors 62900 B
+opening parts: basefold: batch 2524 | u_trace+a+mask 2640 | fold_sc 1200 (15 folds) | inner_roots 200 (4) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 243350 | inner fibers 342240 siblings 513500
+prove min 55.721 s (over 3), verify min 236.34 ms (over 3)
+refusal (byte 955874 of 1274499 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2054792 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 4096
+maxrss_kb 18728436 wall_s 169.79
+
+## t8-basefold-s128-merkle512.out
+
+=== merkle 512 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 997243 B, opening 943911 B (94.7%), coprocessors 53332 B
+opening parts: basefold: batch 2284 | u_trace+a+mask 2640 | fold_sc 960 (12 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 197300 | inner fibers 255040 siblings 316700
+prove min 8.740 s (over 3), verify min 244.37 ms (over 3)
+refusal (byte 707933 of 943911 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2054692 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 512
+maxrss_kb 2491400 wall_s 27.41
+
+## t8-basefold-s128-tree10.out
+
+=== tree 10 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+proof 807799 B, opening 764611 B (94.7%), coprocessors 43188 B
+opening parts: basefold: batch 2124 | u_trace+a+mask 2640 | fold_sc 880 (11 folds) | inner_roots 150 (3) | final 20480 (2^9) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 165800 | inner fibers 205960 siblings 238700
+prove min 2.872 s (over 3), verify min 94.93 ms (over 3)
+refusal (byte 573458 of 764611 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2054475 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 10
+maxrss_kb 625260 wall_s 9.13
+
+## t8-basefold-s128-tree13.out
+
+=== tree 13 | CosetBaseFold | Standard128 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 1100805 B, opening 1050401 B (95.4%), coprocessors 50404 B
+opening parts: basefold: batch 2364 | u_trace+a+mask 2640 | fold_sc 1040 (13 folds) | inner_roots 150 (3) | final 40960 (2^10) | queries 307 | stage0 fibers_m 19648 fibers_omega 98240 salts 9824 siblings 210900 | inner fibers 352920 siblings 311550
+prove min 16.032 s (over 3), verify min 277.21 ms (over 3)
+refusal (byte 787800 of 1050401 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2054520 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=basefold DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 13
+maxrss_kb 4708228 wall_s 49.49
+
+## t8-ligero-e80-merkle4096.out
+
+=== merkle 4096 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 3021238 B, opening 2958338 B (97.9%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 1582080 (197760 words) | siblings 59424
+prove min 13.941 s, verify min 420.38 ms (over 3)
+refusal (byte 2218753 of 2958338 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2050715 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 4096
+maxrss_kb 6330928 wall_s 44.74
+
+## t8-ligero-e80-merkle512.out
+
+=== merkle 512 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 1168262 B, opening 1114930 B (95.4%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 402432 (50304 words) | siblings 51424
+prove min 2.764 s, verify min 106.02 ms (over 3)
+refusal (byte 836197 of 1114930 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2050663 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle e80 3 512
+maxrss_kb 1023572 wall_s 9.21
+
+## t8-ligero-e80-tree10.out
+
+=== tree 10 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+proof 629110 B, opening 585922 B (93.1%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 205824 (25728 words) | siblings 46944
+prove min 0.913 s, verify min 60.10 ms (over 3)
+refusal (byte 439441 of 585922 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2050547 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 10
+maxrss_kb 287824 wall_s 3.31
+
+## t8-ligero-e80-tree13.out
+
+=== tree 13 | Ligero | Everyday80 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 1559382 B, opening 1508978 B (96.8%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 795648 (99456 words) | siblings 52096
+prove min 4.740 s, verify min 144.60 ms (over 3)
+refusal (byte 1131733 of 1508978 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2050572 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree e80 3 13
+maxrss_kb 1683928 wall_s 15.32
+
+## t8-ligero-s128-merkle4096.out
+
+=== merkle 4096 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^30 bits (16777216 words)
+proof 3959832 B, opening 3896932 B (98.4%), coprocessors 62900 B
+opening parts: ligero: batch 2524 | u_trace+a 2600 | row_sc 880 | z_blind 1310720 (32768 ext) | opened_cols 2447280 (305910 words) | siblings 132800
+prove min 14.090 s, verify min 440.90 ms (over 3)
+refusal (byte 2922699 of 3896932 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2051783 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 4096
+maxrss_kb 6342564 wall_s 45.14
+
+## t8-ligero-s128-merkle512.out
+
+=== merkle 512 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^27 bits (2097152 words)
+proof 1453736 B, opening 1400404 B (96.3%), coprocessors 53332 B
+opening parts: ligero: batch 2284 | u_trace+a 2600 | row_sc 720 | z_blind 655360 (16384 ext) | opened_cols 622512 (77814 words) | siblings 116800
+prove min 2.839 s, verify min 118.98 ms (over 3)
+refusal (byte 1050303 of 1400404 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2051582 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time merkle s128 3 512
+maxrss_kb 1024160 wall_s 9.15
+
+## t8-ligero-s128-tree10.out
+
+=== tree 10 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^25 bits (524288 words)
+proof 796594 B, opening 753406 B (94.6%), coprocessors 43188 B
+opening parts: ligero: batch 2124 | u_trace+a 2600 | row_sc 640 | z_blind 327680 (8192 ext) | opened_cols 318384 (39798 words) | siblings 101850
+prove min 0.985 s, verify min 59.24 ms (over 3)
+refusal (byte 565054 of 753406 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2051409 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 10
+maxrss_kb 290476 wall_s 3.32
+
+## t8-ligero-s128-tree13.out
+
+=== tree 13 | Ligero | Standard128 | threads 8 ===
+zk table: data half 2^28 bits (4194304 words)
+proof 2059274 B, opening 2008870 B (97.6%), coprocessors 50404 B
+opening parts: ligero: batch 2364 | u_trace+a 2600 | row_sc 800 | z_blind 655360 (16384 ext) | opened_cols 1230768 (153846 words) | siblings 116850
+prove min 4.746 s, verify min 144.66 ms (over 3)
+refusal (byte 1506652 of 2008870 flipped): rejected
+rc=0
+swarm-build: swarm-dww-lane-v-2051462 cap=48G :: /usr/bin/time -f maxrss_kb %M wall_s %e env SEMVM_ZK_PCS=ligero DSIG_THREADS=8 DSIG_SLAB_TRACE=1 bin/zk_time tree s128 3 13
+maxrss_kb 1703244 wall_s 15.09
