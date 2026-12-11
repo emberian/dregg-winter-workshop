@@ -62,7 +62,7 @@ use dsig_field::par;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, hash_leaves_ext_batch, root_from_opening};
-use crate::pcs::{BinPcsError, BinPcsParams, BinTarget, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
+use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
 
@@ -80,17 +80,28 @@ pub struct ZkPcsParams {
 
 impl ZkPcsParams {
     /// The 128-bit QROM shape for `l + 1` word variables: rate `1/4`, folds of `3` down to
-    /// `FINAL_VARS`, and the accounting's query count for it. This opening has no grinding and
-    /// folds to `2^FINAL_VARS` only, so it keeps the explicit uniform shape
-    /// ([`BinPcsParams::new`]) rather than the table row of [`BinPcsParams::qrom_128`], whose
-    /// query count is credited with grinding this opening does not do.
+    /// `FINAL_VARS`, no grinding, and the unique-decoding query count for it
+    /// ([`crate::accounting::unique_decoding_qrom_queries`]): this opening folds with the scalar
+    /// combiner, so it keeps the unique-decoding radius the transparent opening ([`BinPcsParams`],
+    /// the affine fold) has left.
     pub fn qrom_128(vars: usize) -> Result<Self, BinPcsError> {
-        let base = BinPcsParams::new(vars + 1 + 6, 2, 3, BinTarget::Qrom128)?;
-        let pads = base.queries << base.fold_schedule[0];
+        const LOG_INV_RATE: usize = 2;
+        const FOLD: usize = 3;
+        let word_vars = vars + 1;
+        if !(FINAL_VARS + 1..=60 - LOG_INV_RATE).contains(&word_vars) {
+            return Err(BinPcsError::Size);
+        }
+        let total_folds = word_vars - FINAL_VARS;
+        let num_trees = total_folds.div_ceil(FOLD);
+        let mut fold_schedule = vec![FOLD; num_trees];
+        fold_schedule[num_trees - 1] = total_folds - FOLD * (num_trees - 1);
+        let rounds = BinPcsParams::challenge_rounds_of(word_vars, num_trees, 0);
+        let queries = crate::accounting::unique_decoding_qrom_queries(word_vars, LOG_INV_RATE, rounds).ok_or(BinPcsError::Size)?;
+        let pads = queries << fold_schedule[0];
         if pads > 1 << vars {
             return Err(BinPcsError::Size);
         }
-        Ok(Self { vars, log_inv_rate: base.log_inv_rate, fold_schedule: base.fold_schedule, queries: base.queries, pads })
+        Ok(Self { vars, log_inv_rate: LOG_INV_RATE, fold_schedule, queries, pads })
     }
 
     fn v(&self) -> usize {

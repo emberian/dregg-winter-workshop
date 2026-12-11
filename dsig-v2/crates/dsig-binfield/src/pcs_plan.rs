@@ -26,6 +26,11 @@ pub struct BinPlan {
     pub folds: &'static [usize],
     pub final_vars: usize,
     pub pow_bits: u32,
+    /// The proximity witness ([`crate::accounting::proximity`]): query agreement
+    /// `agreement / 2^AGREEMENT_BITS` and the interpolation pair `(mca_m, mca_d)`.
+    pub agreement: u32,
+    pub mca_m: u32,
+    pub mca_d: u32,
     pub queries: usize,
 }
 
@@ -133,13 +138,23 @@ impl BinPcsParams {
     /// The parameters of a table row, built from its integers: no query search, no floating
     /// point decides anything. The `f64` levels are filled in for reporting.
     pub fn from_row(row: &BinPlan) -> Result<Self, BinPcsError> {
-        Self::with_queries(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits, row.queries)
+        Self::with_queries(
+            row.bit_vars,
+            row.log_inv_rate,
+            row.folds.to_vec(),
+            row.final_vars,
+            row.target,
+            row.pow_bits,
+            (row.agreement, row.mca_m, row.mca_d),
+            row.queries,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounting;
     use crate::merkle::MerkleTree;
     use crate::pcs::{self, OpenedCounts};
     use crate::poly::mle_eval_bits;
@@ -157,9 +172,9 @@ mod tests {
         }
     }
 
-    /// Every row builds from its integers; the accounting's own search gives the row's query
-    /// count for its shape, which meets the target, and one query fewer does not; the verifier's
-    /// `canonical` returns the row.
+    /// Every row builds from its integers; the accounting's own search gives the row's witness
+    /// and query count for its shape, which meets the target exactly, and one query fewer does
+    /// not; the verifier's `canonical` returns the row.
     #[test]
     fn every_row_is_the_accountings_least_query_count() {
         assert!(!rows::BIN_PLANS.is_empty());
@@ -170,8 +185,11 @@ mod tests {
                     .unwrap();
             assert_eq!(searched, p, "{row:?}");
             assert!(level(&p) >= 128.0, "{row:?}");
-            let fewer = BinPcsParams::with_queries(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits, row.queries - 1).unwrap();
-            assert!(level(&fewer) < 128.0, "{row:?}");
+            let qrom = (row.target == BinTarget::Qrom128).then_some(p.challenge_rounds());
+            let credit = if row.target == BinTarget::Qrom128 { row.pow_bits / 2 } else { row.pow_bits };
+            let prox = p.proximity();
+            assert!(accounting::meets(&accounting::rbr(&prox, row.queries, credit, crate::pcs::MAX_CLAIMS), qrom), "{row:?}");
+            assert!(!accounting::meets(&accounting::rbr(&prox, row.queries - 1, credit, crate::pcs::MAX_CLAIMS), qrom), "{row:?}");
             assert_eq!(p.canonical().unwrap(), p, "{row:?}");
         }
     }
