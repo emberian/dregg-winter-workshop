@@ -1,0 +1,196 @@
+# Ports: three ways to connect a port of a `sem_vm` row
+
+A *port* is a group of words in a row of a region (a call's record, a memory cell, a hash
+instance) that must equal a record somewhere else. Until 2026-12-11 every port was a lookup. This
+note adds two cheaper kinds for regular data flow, fixed per port by the program, says what each
+costs, and what the Lean says. Code at `2e17caa4`; measurements against `4a566064` (the tree
+state the work started from). Tags: **[M]** measured, **[C]** from code, **[E]** estimated.
+
+## 1. The kinds
+
+| kind | the fact | protocol | committed | claims |
+|---|---|---|---|---|
+| lookup (`PointerLinkCo`) | the port's record is the record of *some* row of a target, chosen by a pointer | index sum-check over the target, row sum-check (degree `d + 2`) per host, part / host / pointer batches | one pointer word per port per lane | 1 per part + 2 per host |
+| adjacent (`dsig-slab/src/adjacent_link.rs`) | an enabled port of lane `u` holds the record of lane `u + 1` of the same region | shift check (degree 3 over the lanes), lane batch through the successor relation (degree 2), word batch (degree 2 over the lane's words) | nothing | 1 per host |
+| aligned (`dsig-slab/src/aligned_link.rs`) | the port of lane `u` holds entry `u` of a companion table, in every lane | per column one value at a random point `(tau_b, rho)`: one claim on the host, one on the companion; each side's claims batched | nothing | 1 per host + 1 per companion |
+
+**Adjacent.** With `N_c(u) = A_c,tau(u + 1)` (zero at the last lane):
+`sum_u eq(tau, u) sum_p mu_p en_p(u) sum_c gamma_c (P_pc,tau(u) + N_c(u)) = 0`. The check ends at
+`rho` with `N_c(rho)`, which is not a point evaluation; `N_c(rho) = sum_v S(rho, v) A_c(v)` with
+`S` the successor relation, whose extension the verifier computes in `O(lane_vars)`
+(`successor_eval`: `sum_k prod_{i<k} x_i (1 + y_i) (1 + x_k) y_k prod_{i>k} eq(x_i, y_i)`). One
+degree-2 sum-check over the lanes batches `N_c(rho)` with the port columns at `rho`; it ends at
+`rho2`, where every column's claim shares the lane point and one more sum-check over the lane's
+words reduces them to one claim. A port's first value word is its own `en` word (the co checks
+it), so an enabled port's tuple is never the zero tuple: an enabled port at the last lane, or one
+whose next lane is padding, is refused.
+
+**Aligned.** The companion holds an entry for *every* row, disabled and padding rows included:
+an aligned port has no enable. In `sem_vm` an aligned hash (`Effect.hashAl`) is performed in every
+lane, and the companion's padding instance (tiling's one copied instance) is the hash of the
+padding lane's inputs. Companions: `KeccakCo` for the 25-word Keccak-p permutation (`SP.perm`,
+50 columns), `KeccakSponge1BlockCo` for the one-block 64-byte sponge (`SP.hashAl ins 4`, 12
+columns), both on the book's hash kind.
+
+**Placement.** The executor records a lane when it ends, so a callee ends before its caller. It
+also records, per lane, the lane of its adjacent callee, and lays each region out as its chains
+one after another (`chain_order`, `sem_vm.rs`): a chain ends where its port is disabled; the next
+lane starts another chain or is padding. Several chains in a region (a loop entered from several
+places) work; two enabled adjacent calls from one lane are refused by the executor.
+
+**Carried inputs.** Loop state wider than `(arg0, arg1)` travels in the row's words: a region has
+`ncarry` carried inputs (`SemSrc.ncarry`, words `wCarry i`), part of its record
+`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status, carry..)`. A call passes them
+(`SOp.call .. carry adj`). Lookup links are split by record width (a pointer link needs one column
+count); a shape whose call ports of some width have no active region of that width is refused.
+
+## 2. Counts [M]
+
+bb2 (32 cores), release, `-C target-cpu=native`, `Classical128`, `--features dsig-field/opcount`,
+one run each (counts are deterministic except the prover's `Permutation12`, which includes
+grinding). Raw: `dsig-v2/notes/ports/measure-1.log`.
+
+**Whole programs** (the same program written with lookups and with the new kinds; verifier
+`GF(2^320)` multiplications and permutations, proof bytes, the committed table):
+
+| workload | variant | committed | proof B | verify ExtMul | verify Perm12 | prove ExtMul | exec+hash link B |
+|---|---|---|---|---|---|---|---|
+| `merkle 512` | lookup | 2^22 | 330,396 | 176,029 | 6,515 | 5.25M | 8,068 + 6,228 |
+| | adjacent + aligned | 2^22 | 325,271 | 175,767 | 6,419 | 5.35M | 4,308 (root call) |
+| | digest carried | 2^22 | 330,798 | 182,026 | 6,685 | 5.33M | 3,428 |
+| `merkle 4096` | lookup | 2^25 | 468,972 | 185,880 | 8,223 | 29.48M | 9,468 + 7,548 |
+| | adjacent + aligned | 2^25 | 467,873 | 185,471 | 8,222 | 29.42M | 4,628 |
+| | digest carried | 2^25 | 471,118 | 192,298 | 8,446 | 27.56M | 3,428 |
+| `sumcheck 2^12` (stage 1) | lookup | 2^26 | 426,848 | 37,213 | 7,930 | 31.50M | 9,348 |
+| | adjacent | 2^26 | 425,098 | 37,068 | 7,906 | 31.23M | 4,628 |
+| `sumcheck 2^14` | lookup | 2^28 | 529,878 | 48,209 | 8,921 | 133.70M | 10,628 |
+| | adjacent | 2^28 | 530,228 | 47,764 | 8,941 | 131.68M | 4,868 |
+| `Digest50` climb, depth 16 | carried + aligned perm | 2^18 | 138,416 | 106,646 | 3,042 | 3.26M | |
+| perm chain, 64 rows | carried + aligned perm | 2^19 | 158,669 | 95,488 | 3,146 | 3.14M | |
+
+The lookup rows match the `4a566064` build to within the proof's own variation (`merkle 512`
+verify 175,921 / 6,405 before, 176,029 / 6,515 after: the codec and labels changed, the protocol
+did not).
+
+**The links alone** (`ports_bench`, `dsig-v2/notes/ports/ports_bench.rs`: one host, the same
+words, each link run by itself):
+
+| link | lanes | committed extra | proof B | prove ExtMul | verify ExtMul | prove ms (8 thr / 1 thr) | verify ms (8 / 1) |
+|---|---|---|---|---|---|---|---|
+| call, lookup (8 columns) | 2^10 | 65,536 | 5,668 | 157,394 | 2,295 | 10.1 / 4.0 | 0.27 / 0.11 |
+| call, adjacent | 2^10 | 0 | 4,236 | 98,382 | 1,616 | 6.8 / 2.5 | 0.15 / 0.08 |
+| call, lookup | 2^14 | 1,048,576 | 7,908 | 3,208,601 | 3,271 | 82.1 / 75.4 | 0.41 / 0.15 |
+| call, adjacent | 2^14 | 0 | 5,036 | 1,066,077 | 1,960 | 57.1 / 35.2 | 0.24 / 0.10 |
+| permutation, lookup (50 columns) | 2^10 | 65,536 | 9,348 | 1,035,757 | 4,835 | 45.5 / 20.8 | 0.45 / 0.19 |
+| permutation, aligned | 2^10 | 0 | 4,028 | 640,756 | 3,422 | 26.7 / 10.8 | 0.28 / 0.12 |
+| permutation, lookup | 2^14 | 1,048,576 | 11,588 | 9,404,223 | 5,811 | 171.1 / 271.8 | 0.54 / 0.22 |
+| permutation, aligned | 2^14 | 0 | 4,028 | 737,761 | 3,422 | 26.8 / 52.8 | 0.29 / 0.12 |
+| the companion (`KeccakCo`, either kind) | 2^14 | | 50,722 | 6,095,787 | 69,352 | 185.3 / 608.3 | 3.4 / 1.4 |
+
+## 3. Timings [M]
+
+Same box and build without `opcount`, min of 3, 8 and 1 threads (`DSIG_THREADS`), both versions
+from one tree state (`after` = `4a566064` + this work; the lookup rows are the same programs).
+Load average 2.9-5.2 at the start of the run (another tenant), 1.6-4.3 at the end: differences
+under ~20% are noise (the lookup `merkle 512` at one thread took 166 ms in the `before` build and
+199 ms in the `after` build, with no protocol change).
+
+| workload | lookup prove / verify ms (8 thr) | new kinds (8 thr) | lookup (1 thr) | new kinds (1 thr) |
+|---|---|---|---|---|
+| `merkle 512` | 194 / 4.7 | adjacent 249 / 4.9; carried 235 / 9.0 | 199 / 4.6 | adjacent 288 / 4.6; carried 196 / 4.8 |
+| `merkle 4096` | 952 / 16.0 | adjacent 991 / 14.6; carried 997 / 15.2 | 1,266 / 5.8 | adjacent 1,537 / 5.9; carried 1,546 / 6.1 |
+| `sumcheck 2^12` | 737 / 7.1 | 742 / 7.1 | 1,150 / 2.9 | 1,621 / 2.8 |
+| `sumcheck 2^14` | 2,067 / 8.3 | 1,903 / 8.2 | 5,058 / 3.7 | 5,054 / 3.7 |
+| `Digest50` climb 16 | | 92 / 2.9 | | 72 / 3.3 |
+
+## 4. What the numbers say
+
+* **In isolation the new kinds are what the design promised**: no committed bits (the pointer
+  segment was a word per port per lane), 1.4-1.7x fewer verifier multiplications, a 1.5-3x cheaper
+  prover for a call, 1.6-13x for a 50-column permutation port (the lookup's row side grows with
+  columns times lanes; the aligned prover reads each column once through byte tables).
+* **In these programs the connections were not the cost.** The verifier is the opening and, for
+  hashes, the Keccak GKR (69k multiplications of the companion alone); the links are 1-3k of
+  37-192k. The pointer segments are a few percent of a lane, and did not cross a power of two of
+  the committed table in any workload. Prover times moved within noise, except:
+* **An aligned hash costs one instance per row, padded to the rows' power of two.** The Merkle
+  walk has 513 rows for 512 hashes (the loop's last row hashes nothing useful), so its companion
+  has 1,024 sponge instances against the lookup's 512: twice the GKR prover work (`Permutation24`
+  1,024 vs 512 in the prover counts), which is why `merkle` adjacent proves slower. Aligned pays
+  when (nearly) every row hashes and the rows are not just past a power of two.
+* **The stage-1 cost per field row is not in the links.** Making the sum-check loop adjacent
+  removed a 9 KB lookup and changed nothing measurable in the prover; the 24 µs per field row of
+  `recursion.md` 8.1 is elsewhere (the six arena reads per round, the region's own segment, the
+  opening). The variant with the round's data as advice words in the row was not built (section 7).
+
+## 5. What the Lean says
+
+* `SemVmRegionsEmit`: `CallPort.carry`, `CallPort.adj`, `Effect.hashAl`, `SemSrc.ncarry`;
+  `execPorts_kinds` and `hashPorts_kinds` (every port has exactly the kind the program gives it);
+  `compile_ports_sound` extended (an aligned port's enable is the lane's). Codec `SVB5`.
+* `SemVmRefine`: `compile_refines` gains the carried inputs as an argument (`carryOf`); its
+  conclusion is otherwise the same. `book_sound`'s statement is unchanged. `book_sound_ports`:
+  the lookups, `AdjFact` (what the shift check certifies) and `AlignedFact` (the aligned check and
+  the companion's own coprocessor) give `book_sound`'s `hExec` and `hHash`
+  (`adjacent_gives_hExec`, `aligned_gives_hHash`, `hExec_of_kinds`, `hHash_of_kinds`). Teeth:
+  `tooth_book_sound_ports_satisfiable`, `tooth_adjacent_last_row`, `tooth_adjacent_second_row`,
+  `tooth_aligned_other_row`.
+* `PortChecks`: `shift_link_rejects` (the adjacent defect is the pointer link's with
+  `sigma(u) = u + 1`; a corollary of `lookup_link_rejects`, error `(6 + C + m + P) / |S|`),
+  `shift_check_sound` (with the degree-3 sum-check: `(6 + C + m + P + 3 m) / |S|`),
+  `aligned_link_rejects` / `aligned_link_sound` (`(6 + m) / |S|`), `succEval` with
+  `succEval_bits` and `succ_sum` (the verifier's closed form is the successor relation's
+  extension, the identity the lane batch uses). Teeth over `Int`: a holding chain, a chain whose
+  second row disagrees, an enabled port at the last lane, a swapped companion row, and
+  `tooth_last_zero_tuple` (an enabled port holding the zero tuple at the last lane would pass:
+  the reason for the co's "first value is the `en` word" check).
+* Not in Lean: the lane batch's and word batch's sum-checks composed with `shift_check_sound`
+  (they are ordinary claim batches, `claim_batch_sound`'s shape), a compiled book with an adjacent
+  call as a concrete instance, and the meaning of the `Digest50` climb as TurboSHAKE256 (Rust
+  tests it against `dsig_field::keccak::turboshake256`).
+
+## 6. Hiding and oblivious modes
+
+The hiding prover refuses books with adjacent or aligned ports or carried inputs. What each needs:
+the adjacent check's three sum-checks and the aligned check's evaluation values reveal column
+values at random points, so they need masked sum-checks and blinded claims as `pointer_link_zk.rs`
+does for the lookup (a blinding segment summed into the claimed sums, the final values opened
+from the masked table); the aligned check also needs the companion as a hiding table
+(`WordAndZkCo` over the tiled sponge, as the lookup's target already is). For the oblivious mode
+the chains' placement is data-dependent but every lane is constrained the same way; the envelope
+fixes the lane counts, so nothing more is needed beyond the hiding mode.
+
+## 7. Where the design in the brief was wrong or changed
+
+1. **Loop state does not fit the call record.** A record carries `arg0, arg1`; a 25-word sponge
+   state or a 400-bit digest needs carried inputs in the record. That changes `Query.call`,
+   `SRec`, `evalSrc` and `compile_refines`' statement (one more argument), not `book_sound`'s.
+2. **An aligned port has no enable.** The companion proves its relation in every row, so a
+   disabled row must hold a real instance: aligned hashes are always performed.
+3. **The shift check is three sum-checks, not one.** It needs the enable (degree 3), and it ends
+   at `A(rho + 1)`, which is not a point claim: a lane batch through the successor relation, then
+   a word batch. "No sum-check" for the aligned check is also not quite so: each side's column
+   claims are batched by a sum-check over the row's words (the pointer link's batch).
+4. **The last row is refused through the record's contents**, so the co requires each port's
+   first value to be its `en` word.
+5. **Lanes end callee-first**; adjacency needs an explicit layout step, not just placement.
+6. **Lookup exec links split by record width**, and a wide callee region must be active.
+7. **The 24-round permutation with a midpoint** was not built: `KeccakCo` still refuses
+   `Keccak24Checkpointed` (no midpoint segment); Keccak-256 books run `Keccak24`.
+
+## 8. Not done
+
+* (b)'s variant with the round's data as advice words (a new prover-chosen effect).
+* The general sponge: TurboSHAKE256 over a message of any length and Keccak-256 as a library
+  region absorbing a block per row. Built instead: the one-block `Digest50` node climb (100-byte
+  messages, domain `0x1B`), and the chain of bare permutations; a multi-block absorb is the same
+  row with a block read from the arena, and padding checked by the region.
+* The hiding mode (section 6).
+
+## 9. Files
+
+`dsig-v2/crates/dsig-slab/src/{adjacent_link,aligned_link}.rs`; `panzk/crates/panzk-zkvm/src/sem_vm.rs`
+(loader, executor, layout, links); `panzk/crates/panzk-zkvm/tests/sem_vm_ports.rs`;
+`panzk/lean/PanZk/Zkvm/{SemVmRegionsEmit,SemVmRefine,PortChecks}.lean`; measurement examples
+`dsig-v2/notes/ports/{ports_measure,ports_bench}.rs` (copy into `panzk-zkvm/examples/` and
+`dsig-slab/examples/`), raw output `dsig-v2/notes/ports/measure-1.log`.
