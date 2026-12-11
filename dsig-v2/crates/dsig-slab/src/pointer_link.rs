@@ -823,6 +823,14 @@ impl CoProver for PointerLinkCo {
         let tg = &self.target;
         let ((w, first), d, nc) = (tg.placement(), self.widths.len(), tg.coords());
         let eq_b = eq_table(&coins.tau_b);
+        // `DSIG_SLAB_TRACE=1`: the wall time of each prover phase, by name `link/<phase>`.
+        let mut phase = std::time::Instant::now();
+        let mut lap = |what: &str| {
+            if crate::slab::trace_enabled() {
+                crate::slab::trace(what, phase, format_args!("w={w} parts={} hosts={}", tg.parts.len(), self.hosts.len()));
+            }
+            phase = std::time::Instant::now();
+        };
 
         // The coordinates of a port, compressed, and the entries its pointer selects.
         let port_value = |lw: &[u64], port: &LinkPort| {
@@ -857,10 +865,12 @@ impl CoProver for PointerLinkCo {
             }
         }
         t.absorb_ext(LABEL_RV, &[rv]);
+        lap("link/access");
 
         // Index side: `access` and `M`; each part's columns `T_kc,tau` for their values at `r`.
         let part_cols = part_columns(tg, table.layout, table.words, &eq_b);
         let m = entry_table(tg, &part_cols, &first, w, &coins.gamma, &eq_b);
+        lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
         let (r, fin) = prove_multivariate_with(
             vec![access, m],
@@ -869,6 +879,7 @@ impl CoProver for PointerLinkCo {
             transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds),
         );
         let access_r = fin[0];
+        lap("link/index-sumcheck");
         let t_vals: Vec<BinExt> = tg
             .parts
             .iter()
@@ -878,6 +889,7 @@ impl CoProver for PointerLinkCo {
         debug_assert_eq!(fin[1], self.entry_eval(&coins, &eq_b, &t_vals, &r));
         t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
         t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
+        lap("link/part-evals");
         let mut claims = Vec::new();
         let mut target_batches = Vec::with_capacity(tg.parts.len());
         for g in self.target_claims(layout, &coins, &r, &t_vals) {
@@ -885,6 +897,7 @@ impl CoProver for PointerLinkCo {
             target_batches.push(b);
             claims.push(c);
         }
+        lap("link/target-batches");
 
         let chunk_eqs: Vec<(Vec<BinExt>, Vec<BinExt>)> = (0..d)
             .map(|i| {
@@ -935,6 +948,7 @@ impl CoProver for PointerLinkCo {
             row_tables.push((tabs, share_access, share_rv));
         }
         Self::draw_row_coins(&mut coins, t);
+        lap("link/row-tables");
         let mut hosts = Vec::with_capacity(self.hosts.len());
         for (k, (h, (tabs, share_access, share_rv))) in self.hosts.iter().zip(row_tables).enumerate() {
             let (np, nc) = (h.ports.len(), self.target.coords());
@@ -947,6 +961,7 @@ impl CoProver for PointerLinkCo {
             );
             let vals = &fin[1..];
             t.absorb_ext(LABEL_ROW_FINALS, vals);
+            lap("link/row-sumcheck");
             let mut hp = HostLinkProof {
                 access: share_access,
                 rv: share_rv,
@@ -964,6 +979,7 @@ impl CoProver for PointerLinkCo {
             claims.extend([hc, pc]);
             (hp.host_batch, hp.ptr_batch) = (hb, pb);
             hosts.push(hp);
+            lap("link/row-batches");
         }
         Ok((PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts }, claims))
     }
