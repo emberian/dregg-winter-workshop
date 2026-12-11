@@ -18,10 +18,9 @@ use crate::fft_gkr::{
     Radix4FftLayerProof,
 };
 use crate::gadgets::{
-    EqTreeLayout, FinalMleLayout, KECCAK_GKR_LAYERS, KeccakGkrCompactLayout, Layer0BaseFoldLayout,
-    Layer1BaseFoldLayout, SigmaLayout, SumcheckHighDegLayout, UnpackedGkrProof,
-    unpack_turboshake12_gkr_proof,
+    EqTreeLayout, FinalMleLayout, Layer0BaseFoldLayout, Layer1BaseFoldLayout, SigmaLayout, SumcheckHighDegLayout,
 };
+use crate::keccak_gkr::{KECCAK_GKR_LAYERS, KeccakGkrLayout};
 use crate::ring_frob_gkr::{
     LABEL_RF_LAYER, LABEL_RF_LAYER_FIN, LABEL_RF_SC0, LABEL_RF_SC0_FIN, LABEL_RF_W_EVAL,
     RF_I_VARS, RF_LAYER_WIRES, RingFrobGkrProof, RingFrobGkrSpec, RingFrobLayerProof,
@@ -60,6 +59,17 @@ pub const STEP_MERKLE1_LEVELS: usize = STEP_HEIGHT1 - CANOPY_DEPTH; // 7
 
 pub const STEP_KECCAK_INSTANCES: usize = 16384;
 pub const STEP_KECCAK_LOG_INSTANCES: usize = 14;
+/// Rounds of a Keccak GKR layer's pack sum-check (`log_instances - 4`: sixteen instances a pack).
+pub const KECCAK_PACK_ROUNDS: usize = STEP_KECCAK_LOG_INSTANCES - 4;
+/// Rounds of the Keccak GKR's input reduction (`11` positions, `4` places).
+pub const KECCAK_IN_ROUNDS: usize = 11 + 4;
+/// `EvalVm` constants beyond the Deg-2 block's `192`, in `slot 7` of Gruen/Deg-3 monomial lanes
+/// (a multiple of `2`: `P_PROG` hashes them `16` words a permutation).
+pub const CONST_SLOT7_LANES: usize = 32;
+/// Chain-free lanes ending the Deg-2 block, keeping it at the length its `slot 5, 6, 7` tenants
+/// were sized against (the twelve `12`-lane wiring chains it held before the RMFE layers, less
+/// the input reduction's `16`).
+pub const DEG2_FREE_LANES: usize = KECCAK_GKR_LAYERS * 12 - (KECCAK_IN_ROUNDS + 1);
 
 pub const STEP_CANOPY_LOG_K: usize = 18;
 pub const STEP_CANOPY_D: usize = STEP_CANOPY_LOG_K / 2; // 9
@@ -78,7 +88,7 @@ pub const STEP_BSHOUT_DYN_END: usize = STEP_Q; // 4-aligned
 
 pub const STEP_NUM_PRIOR_CLAIMS: usize = 5; // batch(1) + keccak(2) + canopy(2)
 pub const STEP_NUM_WORD_REGIONS: usize = 6; // keccak, words, wf_reg, cq_reg, cq_tail_reg, bshout_ind
-pub const STEP_NUM_BINEXT_REGIONS: usize = 9; // fold0, alg_main, alg_aux, keccak_gkr, keccak_gkr_vm, canopy_vm, alg_vm1, alg_vm2, alg_vm3
+pub const STEP_NUM_BINEXT_REGIONS: usize = 10; // fold0, alg_main, alg_aux, keccak_gkr (KA, KB), keccak_gkr_vm, canopy_vm, alg_vm1, alg_vm2, alg_vm3
 pub const STEP_OUTER_VARS: usize = 27; // max(keccak: 6+6+15=27)
 pub const STEP_MIN_LINK_DIMS: [usize; 3] = [8, 12, 5]; // shared (r_vars, l_vars, p_vars)
 
@@ -168,9 +178,9 @@ pub const AUX_SIGMA_BASE: usize = 2048; // 65 lanes (2048..2113)
 pub const AUX_VM_BASE: usize = 2176; // 1,920 external VM lanes (2176..4096, multiple of 8!)
 pub const AUX_VM_LANES: usize = 1920;
 
-// `keccak_gkr` (`vars = 22`, `1,024` eqv 8-slot lanes):
-// `KeccakGkrCompactLayout` uses lanes `0..12` (`512`-slot) = eqv 8-slot lanes `0..768`;
-// co-resident `keccak_gkr_vm` uses eqv 8-slot lanes `768..1024` (`256` external VM lanes!).
+// `keccak_gkr` (`vars = 23`, `32` lanes of `512` slots = `2,048` eqv 8-slot lanes): `KeccakGkrLayout`'s
+// two regions use `512`-slot lanes `0..12` and `16..30` (eqv `0..768`, `1,024..1,920`); the
+// co-resident `keccak_gkr_vm` uses eqv 8-slot lanes `768..1024` (`512`-slot lanes `12..16`).
 pub const KG_VM_BASE_LANE: usize = 768;
 pub const KG_VM_LANES: usize = 256;
 
@@ -223,7 +233,7 @@ pub fn build_step_layout() -> (Layout, StepSegs) {
         ("alg_aux", 24),
         ("bshout_ind", 23),
         ("words", 22),
-        ("keccak_gkr", 22),
+        ("keccak_gkr", 23),
         ("canopy_q", 19),
         ("batch", 18),
     ])
@@ -265,16 +275,20 @@ pub fn build_step_pcs_params() -> BinPcsParams {
 /// Starting lanes of every `SumcheckChain` inside `alg_main`.
 #[derive(Clone, Debug)]
 pub struct SumcheckMap {
-    // Deg-2 `[c0, c2]` block (`801..1,040`, `239` lanes, `slots 5, 6, 7` free).
+    // Deg-2 `[c0, c2]` block (`slots 5, 6, 7` free).
     pub deg2_start: usize,
     pub batch_inner: usize,
-    pub keccak_wire: [usize; KECCAK_GKR_LAYERS],
+    /// The Keccak GKR's input reduction (`11` position then `4` place rounds).
+    pub keccak_in: usize,
     pub bshout_k: usize,
     pub rf_sc0: usize,
     pub uni_inner: usize,
     /// The opening's one sum-check (`STEP_WORD_VARS` rounds); its first `STEP_TOTAL_FOLDS`
     /// challenges are the fold challenges.
     pub pcs_ring_sc: usize,
+    /// Lanes past the last chain (zeros under the rows): their `slots 5, 6, 7` hold constants,
+    /// assert targets and `EqTree` tables.
+    pub deg2_free: usize,
     pub deg2_end: usize,
 
     // Deg-2 Lagrange `[p0, p2]` block (`1,040..1,077`, `37` lanes, `slot 7` free).
@@ -283,10 +297,15 @@ pub struct SumcheckMap {
     pub ss_lin: usize,
     pub deg2_lag_end: usize,
 
-    // Gruen `[c1, c2]` block (`1,077..1,377`, `300` lanes, `slot 7` free).
+    // Gruen `[c1, c2]` block (`slot 7` free): the Keccak GKR layers' pack sum-checks.
     pub gruen_start: usize,
-    pub keccak_main: [usize; KECCAK_GKR_LAYERS],
+    pub keccak_pack: [usize; KECCAK_GKR_LAYERS],
     pub gruen_end: usize,
+
+    // Deg-3 monomial `[c0, c2, c3]` block right after it (`slot 7` free): the layers' position sum-checks.
+    pub deg3m_start: usize,
+    pub keccak_pos: [usize; KECCAK_GKR_LAYERS],
+    pub deg3m_end: usize,
 
     // Deg-3 `[p0, p2, p3]` block (`1,377..1,503`, `126` lanes).
     pub deg3_start: usize,
@@ -313,11 +332,13 @@ impl SumcheckMap {
             s
         }
         let batch_inner = take(&mut cur, 12);
-        let keccak_wire = core::array::from_fn(|_| take(&mut cur, 11));
+        let keccak_in = take(&mut cur, KECCAK_IN_ROUNDS);
         let bshout_k = take(&mut cur, STEP_BSHOUT_LOG_K);
         let rf_sc0 = take(&mut cur, RF_I_VARS);
         let uni_inner = take(&mut cur, STEP_BIT_VARS);
         let pcs_ring_sc = take(&mut cur, STEP_WORD_VARS);
+        let deg2_free = cur;
+        cur += DEG2_FREE_LANES;
         let deg2_end = cur;
 
         let deg2_lag_start = cur;
@@ -326,8 +347,12 @@ impl SumcheckMap {
         let deg2_lag_end = cur;
 
         let gruen_start = cur;
-        let keccak_main = core::array::from_fn(|_| take(&mut cur, 11 + STEP_KECCAK_LOG_INSTANCES));
+        let keccak_pack = core::array::from_fn(|_| take(&mut cur, KECCAK_PACK_ROUNDS));
         let gruen_end = cur;
+
+        let deg3m_start = cur;
+        let keccak_pos = core::array::from_fn(|_| take(&mut cur, 11));
+        let deg3m_end = cur;
 
         let deg3_start = cur;
         let batch_outer = take(&mut cur, 17);
@@ -344,19 +369,23 @@ impl SumcheckMap {
         Self {
             deg2_start,
             batch_inner,
-            keccak_wire,
+            keccak_in,
             bshout_k,
             rf_sc0,
             uni_inner,
             pcs_ring_sc,
+            deg2_free,
             deg2_end,
             deg2_lag_start,
             ss_k,
             ss_lin,
             deg2_lag_end,
             gruen_start,
-            keccak_main,
+            keccak_pack,
             gruen_end,
+            deg3m_start,
+            keccak_pos,
+            deg3m_end,
             deg3_start,
             batch_outer,
             ss_oh,
@@ -396,6 +425,11 @@ impl SumcheckMap {
     }
 
     #[inline]
+    pub fn deg3m_chals(start: usize, rounds: usize) -> Vec<SlotId> {
+        (0..rounds).map(|k| Self::slot_of(start + k, 4)).collect()
+    }
+
+    #[inline]
     pub fn deg3_chals(start: usize, rounds: usize) -> Vec<SlotId> {
         (0..rounds).map(|k| Self::slot_of(start + k, 4)).collect()
     }
@@ -414,6 +448,8 @@ pub struct ParentSlots {
 
     // Free-slot allocations inside `alg_main` Deg-2 (`801..1,040`) and Gruen (`1,077..1,377`) blocks.
     pub const_slots: Vec<SlotId>,
+    /// First lane of the `const_slots` in `slot 7` (after the `192` in the Deg-2 block).
+    pub const_slot7_lane_start: usize,
     pub assert_ranges: Vec<(usize, usize, usize)>, // `(lane_start, lane_count, slot_idx)`
     pub z_pow_lane_start: usize, // 136 lanes in `slot 6` (`Z_POW[0..136] = zeta^0..zeta^135`)
     pub nz_bit_lane: usize,
@@ -434,8 +470,15 @@ pub struct ParentSlots {
     pub batch_seg_val: SlotId,
 
     pub keccak_top: SlotId,
-    pub keccak_finals: [[SlotId; 3]; KECCAK_GKR_LAYERS],
-    pub keccak_below: [SlotId; KECCAK_GKR_LAYERS],
+    pub keccak_below: SlotId,
+    /// Mirrors of `KeccakGkrLayout`'s boundary slots, checked by the `EvalVm`: the top claim's `mu`
+    /// (`eq` of the top point's places) and value (with its `iota`), the top layer's `F`, the last
+    /// layer's `mu` and the input reduction's factor `F_in = mu~(rho) * below`.
+    pub kg_top_mu: [SlotId; 16],
+    pub kg_top_value: SlotId,
+    pub kg_top_f: SlotId,
+    pub kg_last_mu: [SlotId; 16],
+    pub kg_f_in: SlotId,
 
     pub ss_read: SlotId,
     pub ss_t_val: SlotId,
@@ -490,8 +533,7 @@ pub struct ParentSlots {
     pub batch_tau_l: Vec<SlotId>,
     pub batch_gamma: SlotId,
 
-    pub keccak_r0: Vec<SlotId>, // 24
-    pub keccak_gamma: [SlotId; KECCAK_GKR_LAYERS],
+    pub keccak_r0: Vec<SlotId>, // 25
 
     pub ss_tau_j: Vec<SlotId>, // 6
     pub ss_tau_i: Vec<SlotId>, // 12
@@ -549,7 +591,8 @@ impl ParentSlots {
         let sc = SumcheckMap::build();
 
         // Free slots on Deg-2 `[c0, c2]` lanes `sc.deg2_start .. sc.deg2_end` (`245` lanes):
-        // - `const_slots` (`192`): `slot 5` of `d0 .. d0 + 128` (`128`) + `slot 6` of `d0 .. d0 + 64` (`64`).
+        // - `const_slots` (`192 + CONST_SLOT7_LANES`): `slot 5` of `d0 .. d0 + 128` (`128`) + `slot 6` of
+        //   `d0 .. d0 + 64` (`64`), and (below) `slot 7` of `CONST_SLOT7_LANES` Gruen/Deg-3 monomial lanes.
         let d0 = sc.deg2_start;
         let mut const_slots = Vec::with_capacity(192);
         for l in d0..d0 + 128 {
@@ -598,14 +641,12 @@ impl ParentSlots {
         let batch_seg_val = alloc1(&mut cur_slot);
 
         let keccak_top = alloc1(&mut cur_slot);
-        // Pack each layer's `[finals[0..3], below]` in 4 contiguous 4-aligned slots (`stride_log = 5` words!).
-        cur_slot = cur_slot.next_multiple_of(4);
-        let mut keccak_finals = [[0u16; 3]; KECCAK_GKR_LAYERS];
-        let mut keccak_below = [0u16; KECCAK_GKR_LAYERS];
-        for l in 0..KECCAK_GKR_LAYERS {
-            keccak_finals[l] = [alloc1(&mut cur_slot), alloc1(&mut cur_slot), alloc1(&mut cur_slot)];
-            keccak_below[l] = alloc1(&mut cur_slot);
-        }
+        let keccak_below = alloc1(&mut cur_slot);
+        let kg_top_mu: [SlotId; 16] = alloc_n(&mut cur_slot, 16).try_into().unwrap();
+        let kg_top_value = alloc1(&mut cur_slot);
+        let kg_top_f = alloc1(&mut cur_slot);
+        let kg_last_mu: [SlotId; 16] = alloc_n(&mut cur_slot, 16).try_into().unwrap();
+        let kg_f_in = alloc1(&mut cur_slot);
 
         let ss_read = alloc1(&mut cur_slot);
         let ss_t_val = alloc1(&mut cur_slot);
@@ -660,7 +701,6 @@ impl ParentSlots {
         let batch_gamma = alloc1(&mut cur_slot);
 
         let keccak_r0 = alloc_n(&mut cur_slot, 11 + STEP_KECCAK_LOG_INSTANCES);
-        let keccak_gamma = core::array::from_fn(|_| alloc1(&mut cur_slot));
 
         let ss_tau_j = alloc_n(&mut cur_slot, STEP_CANOPY_VAL_BITS);
         let ss_tau_i = alloc_n(&mut cur_slot, STEP_CANOPY_LOG_N);
@@ -707,7 +747,8 @@ impl ParentSlots {
         assert!(next_free_lane <= 1760, "scalar+chal overflow: {next_free_lane}");
 
         // Place `EqTreeLayout`s (`eq_be_ri`, `eq_word_ri`, `eq_rho_kl_lo`) + `parent_stmt_ext` + `r4fft_t3`
-        // in free `slot 7` of Deg-2 (`801..1,040`), and `eq_kg_slot` (`72` lanes) in free `slot 7` of Gruen (`1,277..1,377`)!
+        // in free `slot 7` of Deg-2, and `eq_kg_slot` in free `slot 7` of the Gruen and Deg-3 monomial blocks
+        // (contiguous) after the dynamic fibers.
         let mut s7_cur = sc.deg2_start;
         let eq_be_ri = EqTreeLayout { base_lane: next_free_lane, vars: 9, hi_slot7_base: s7_cur };
         s7_cur += eq_be_ri.hi_slot7_lanes_used(); // +72 -> 873
@@ -716,9 +757,17 @@ impl ParentSlots {
         let eq_kg_slot = EqTreeLayout {
             base_lane: l_after_be,
             vars: 9,
-            hi_slot7_base: dyn_fiber_lane_start + STEP_Q, // 1,277..1,349 <= 1,377!
+            hi_slot7_base: dyn_fiber_lane_start + STEP_Q,
         };
-        assert!(eq_kg_slot.hi_slot7_base + eq_kg_slot.hi_slot7_lanes_used() <= sc.gruen_end);
+        assert_eq!(sc.gruen_end, sc.deg3m_start);
+        assert!(eq_kg_slot.hi_slot7_base + eq_kg_slot.hi_slot7_lanes_used() <= sc.deg3m_end);
+        // `CONST_SLOT7_LANES` more `const_slots` in the free `slot 7`s after it.
+        let const_slot7_lane_start = eq_kg_slot.hi_slot7_base + eq_kg_slot.hi_slot7_lanes_used();
+        assert!(const_slot7_lane_start + CONST_SLOT7_LANES <= sc.deg3m_end);
+        let mut const_slots = const_slots;
+        for l in const_slot7_lane_start..const_slot7_lane_start + CONST_SLOT7_LANES {
+            const_slots.push(SumcheckMap::slot_of(l, 7));
+        }
         let l_after_kg = l_after_be + eq_kg_slot.total_lanes();
 
         let eq_word_ri = EqTreeLayout { base_lane: l_after_kg, vars: 8, hi_slot7_base: s7_cur };
@@ -743,6 +792,7 @@ impl ParentSlots {
         Self {
             sc,
             const_slots,
+            const_slot7_lane_start,
             assert_ranges,
             z_pow_lane_start,
             nz_bit_lane,
@@ -760,8 +810,12 @@ impl ParentSlots {
             batch_finals,
             batch_seg_val,
             keccak_top,
-            keccak_finals,
             keccak_below,
+            kg_top_mu,
+            kg_top_value,
+            kg_top_f,
+            kg_last_mu,
+            kg_f_in,
             ss_read,
             ss_t_val,
             ss_e_val,
@@ -807,7 +861,6 @@ impl ParentSlots {
             batch_tau_l,
             batch_gamma,
             keccak_r0,
-            keccak_gamma,
             ss_tau_j,
             ss_tau_i,
             ss_tau_m,
@@ -873,14 +926,16 @@ pub struct ParentTranscriptTrace {
     pub squeeze_dst_spans: Vec<SqueezeDstSpan>,
     pub pow_sqz: (u64, usize, usize),
     pub raw_queries: Vec<(u64, usize, usize)>,
-    pub keccak_unpacked: UnpackedGkrProof,
     pub batch_r_outer: Vec<BinExt>,
     pub batch_rho_step: Vec<BinExt>,
+    /// The Keccak GKR's top point, each layer's `s`, pack and position challenges and `beta`
+    /// (from the top), and the input reduction's point.
     pub keccak_r0: Vec<BinExt>,
-    pub keccak_layer_rho_b: Vec<Vec<BinExt>>,
-    pub keccak_layer_rho_x: Vec<Vec<BinExt>>,
-    pub keccak_layer_ru: Vec<Vec<BinExt>>,
-    pub keccak_layer_gamma: Vec<BinExt>,
+    pub keccak_s: Vec<BinExt>,
+    pub keccak_rho_y: Vec<Vec<BinExt>>,
+    pub keccak_rho_x: Vec<Vec<BinExt>>,
+    pub keccak_beta: Vec<BinExt>,
+    pub keccak_rho_in: Vec<BinExt>,
     pub ss_r_k: Vec<BinExt>,
     pub ss_r_i: Vec<BinExt>,
     pub ss_zp: Vec<BinExt>,
@@ -929,14 +984,9 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
         root1 = hash_node(&root1, &root1);
     }
 
-    let gkr_n = 11 + STEP_KECCAK_LOG_INSTANCES;
-    let mut gkr_bytes = Vec::new();
-    gkr_bytes.push(1u8); // Variant::TurboShake12 tag
-    gkr_bytes.push(STEP_KECCAK_LOG_INSTANCES as u8);
-    gkr_bytes.extend_from_slice(&[0u8; 40]); // top[1]
-    for _ in 0..KECCAK_GKR_LAYERS {
-        gkr_bytes.resize(gkr_bytes.len() + (2 * gkr_n + 3 + 2 * 11 + 1) * 40, 0);
-    }
+    let mut gkr_bytes = vec![0u8; GkrProof::encoded_len(Variant::TurboShake12, STEP_KECCAK_INSTANCES)];
+    gkr_bytes[0] = Variant::TurboShake12.tag();
+    gkr_bytes[1] = STEP_KECCAK_LOG_INSTANCES as u8;
     let keccak = GkrProof::from_bytes(&gkr_bytes).expect("zero TurboShake12 GkrProof");
 
     let batch = SimdWordAndProof {
@@ -1060,9 +1110,12 @@ pub fn record_parent_transcript(
     spec_digest_wit: &Digest,
     parent: &ParentProofInput,
 ) -> Result<ParentTranscriptTrace, &'static str> {
-    let keccak_unpacked = unpack_turboshake12_gkr_proof(&parent.keccak).ok_or("bad keccak proof")?;
-    if keccak_unpacked.log_instances != STEP_KECCAK_LOG_INSTANCES
-        || keccak_unpacked.layers.len() != KECCAK_GKR_LAYERS
+    let keccak = &parent.keccak;
+    if keccak.variant() != Variant::TurboShake12
+        || keccak.num_instances() != STEP_KECCAK_INSTANCES
+        || keccak.layers().len() != KECCAK_GKR_LAYERS
+        || keccak.layers().iter().any(|lp| lp.packs.len() != 2 * KECCAK_PACK_ROUNDS)
+        || keccak.bottom().len() != 2 * KECCAK_IN_ROUNDS
         || parent.opening.batch.is_some()
         || parent.opening.pcs.lane_evals.len() != 1
         || parent.opening.pcs.inner_roots.len() != 1
@@ -1206,58 +1259,60 @@ pub fn record_parent_transcript(
     rec.absorb_const(b"keccak-bin-gkr/params", &[1u8, STEP_KECCAK_LOG_INSTANCES as u8]);
     rec.absorb_const(b"keccak-bin-gkr/statement-boundary", b"dsig-spine/keccak");
     let keccak_r0 = squeeze_vec(&mut rec, segs.alg_main, &slots.keccak_r0);
-    rec.absorb_witness_exts(b"keccak-gkr/top", segs.alg_main, slot_word(slots.keccak_top), &[keccak_unpacked.top]);
+    rec.absorb_witness_exts(b"keccak-gkr/top", segs.alg_main, slot_word(slots.keccak_top), keccak.top());
 
-    let mut keccak_layer_rho_b = Vec::with_capacity(KECCAK_GKR_LAYERS);
-    let mut keccak_layer_rho_x = Vec::with_capacity(KECCAK_GKR_LAYERS);
-    let mut keccak_layer_ru = Vec::with_capacity(KECCAK_GKR_LAYERS);
-    let mut keccak_layer_gamma = Vec::with_capacity(KECCAK_GKR_LAYERS);
-
-    for (l_idx, lp) in keccak_unpacked.layers.iter().enumerate() {
-        let mut rho_b = Vec::with_capacity(STEP_KECCAK_LOG_INSTANCES);
+    // A `KeccakGkrLayout` slot as an 8-slot location of the segment.
+    let kg_loc = |lane: usize, slot: usize| ((lane << (KeccakGkrLayout::SLOT_VARS - 3)) | (slot >> 3), slot & 7);
+    let mut keccak_s = Vec::with_capacity(KECCAK_GKR_LAYERS);
+    let mut keccak_rho_y = Vec::with_capacity(KECCAK_GKR_LAYERS);
+    let mut keccak_rho_x = Vec::with_capacity(KECCAK_GKR_LAYERS);
+    let mut keccak_beta = Vec::with_capacity(KECCAK_GKR_LAYERS);
+    for (l, lp) in keccak.layers().iter().enumerate() {
+        let kb = KeccakGkrLayout::kb_lane(l);
+        rec.absorb_witness_exts(
+            b"keccak-gkr/product",
+            segs.keccak_gkr,
+            KeccakGkrLayout::slot_word_off(kb, KeccakGkrLayout::B_U),
+            &lp.product,
+        );
+        let (sl, ss) = kg_loc(kb, KeccakGkrLayout::B_S);
+        let s = squeeze_to_loc(&mut rec, segs.keccak_gkr, sl, ss);
+        // The verifier redraws an `s` in a proper subfield (probability below `2^-159`); the circuit
+        // takes the first draw and checks that it generates.
+        if !dsig_keccak_gkr::generates(s) {
+            return Err("parent Keccak GKR: s lies in a proper subfield");
+        }
+        let mut rho_y = Vec::with_capacity(KECCAK_PACK_ROUNDS);
+        for (k, chunk) in lp.packs.chunks_exact(2).enumerate() {
+            let lane = slots.sc.keccak_pack[l] + k;
+            rec.absorb_witness_exts(b"keccak-gkr/pack", segs.alg_main, loc_word(lane, 1), chunk);
+            rho_y.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 4));
+        }
         let mut rho_x = Vec::with_capacity(11);
-        for (k, chunk) in lp.main.chunks_exact(2).enumerate() {
-            rec.absorb_witness_exts(
-                b"keccak-gkr/main",
-                segs.alg_main,
-                loc_word(slots.sc.keccak_main[l_idx] + k, 1),
-                chunk,
-            );
-            let x = squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.keccak_main[l_idx] + k, 4);
-            if k < STEP_KECCAK_LOG_INSTANCES {
-                rho_b.push(x);
-            } else {
-                rho_x.push(x);
-            }
+        for (k, chunk) in lp.positions.chunks_exact(3).enumerate() {
+            let lane = slots.sc.keccak_pos[l] + k;
+            rec.absorb_witness_exts(b"keccak-gkr/position", segs.alg_main, loc_word(lane, 1), chunk);
+            rho_x.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 4));
         }
         rec.absorb_witness_exts(
-            b"keccak-gkr/finals",
-            segs.alg_main,
-            slot_word(slots.keccak_finals[l_idx][0]),
-            &lp.finals,
+            b"keccak-gkr/values",
+            segs.keccak_gkr,
+            KeccakGkrLayout::slot_word_off(kb, KeccakGkrLayout::B_T),
+            &lp.values,
         );
-        let gamma = squeeze_to_slot(&mut rec, segs.alg_main, slots.keccak_gamma[l_idx]);
-        let mut ru = Vec::with_capacity(11);
-        for (k, chunk) in lp.wiring.chunks_exact(2).enumerate() {
-            rec.absorb_witness_exts(
-                b"keccak-gkr/wire",
-                segs.alg_main,
-                loc_word(slots.sc.keccak_wire[l_idx] + k, 1),
-                chunk,
-            );
-            ru.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.keccak_wire[l_idx] + k, 3));
-        }
-        rec.absorb_witness_exts(
-            b"keccak-gkr/below",
-            segs.alg_main,
-            slot_word(slots.keccak_below[l_idx]),
-            &[lp.below],
-        );
-        keccak_layer_rho_b.push(rho_b);
-        keccak_layer_rho_x.push(rho_x);
-        keccak_layer_ru.push(ru);
-        keccak_layer_gamma.push(gamma);
+        let (bl, bs) = kg_loc(l, KeccakGkrLayout::A_BETA);
+        keccak_beta.push(squeeze_to_loc(&mut rec, segs.keccak_gkr, bl, bs));
+        keccak_s.push(s);
+        keccak_rho_y.push(rho_y);
+        keccak_rho_x.push(rho_x);
     }
+    let mut keccak_rho_in = Vec::with_capacity(KECCAK_IN_ROUNDS);
+    for (k, chunk) in keccak.bottom().chunks_exact(2).enumerate() {
+        let lane = slots.sc.keccak_in + k;
+        rec.absorb_witness_exts(b"keccak-gkr/input", segs.alg_main, loc_word(lane, 1), chunk);
+        keccak_rho_in.push(squeeze_to_loc(&mut rec, segs.alg_main, lane, 3));
+    }
+    rec.absorb_witness_exts(b"keccak-gkr/below", segs.alg_main, slot_word(slots.keccak_below), keccak.below());
 
     // --------------------------------------------------------------------------------------------
     // 3. Coprocessor 2 (`runs = 2`): SelfShoutCo(canopy, canopy_q, 16, 12, 6, Base4)
@@ -1414,35 +1469,31 @@ pub fn record_parent_transcript(
                 FramedPart::Const(&sel_b),
             ],
         );
-        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.keccak_top), &[keccak_unpacked.top]);
+        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.keccak_top), keccak.top());
     }
     // Prior claim 2: `keccak` Input
     {
         let sel_b = sel_const_bytes(segs.keccak, 12 + STEP_KECCAK_LOG_INSTANCES, 0);
         let mut parts: Vec<FramedPart<'_>> = Vec::with_capacity(13 + STEP_KECCAK_LOG_INSTANCES);
-        for k in 0..11 {
+        // The input point: the reduction's positions and places, then the last layer's packs.
+        for k in 0..KECCAK_IN_ROUNDS {
             parts.push(FramedPart::WitExts {
                 seg: segs.alg_main,
-                base_word: loc_word(slots.sc.keccak_wire[11] + k, 3),
-                values: &keccak_layer_ru[11][k..k + 1],
+                base_word: loc_word(slots.sc.keccak_in + k, 3),
+                values: &keccak_rho_in[k..k + 1],
             });
         }
-        for k in 0..STEP_KECCAK_LOG_INSTANCES {
+        for k in 0..KECCAK_PACK_ROUNDS {
             parts.push(FramedPart::WitExts {
                 seg: segs.alg_main,
-                base_word: loc_word(slots.sc.keccak_main[11] + k, 4),
-                values: &keccak_layer_rho_b[11][k..k + 1],
+                base_word: loc_word(slots.sc.keccak_pack[KECCAK_GKR_LAYERS - 1] + k, 4),
+                values: &keccak_rho_y[KECCAK_GKR_LAYERS - 1][k..k + 1],
             });
         }
         parts.push(FramedPart::Const(&zero_ext_b));
         parts.push(FramedPart::Const(&sel_b));
         rec.absorb_framed_parts(LABEL_UNI_PRIOR, &parts);
-        rec.absorb_witness_exts(
-            LABEL_UNI_PRIOR,
-            segs.alg_main,
-            slot_word(slots.keccak_below[11]),
-            &[keccak_unpacked.layers[11].below],
-        );
+        rec.absorb_witness_exts(LABEL_UNI_PRIOR, segs.alg_main, slot_word(slots.keccak_below), keccak.below());
     }
     // Prior claim 3: `canopy` arena
     {
@@ -1762,14 +1813,14 @@ pub fn record_parent_transcript(
         squeeze_dst_spans: squeeze_dst_spans.into_inner(),
         pow_sqz,
         raw_queries,
-        keccak_unpacked,
         batch_r_outer,
         batch_rho_step,
         keccak_r0,
-        keccak_layer_rho_b,
-        keccak_layer_rho_x,
-        keccak_layer_ru,
-        keccak_layer_gamma,
+        keccak_s,
+        keccak_rho_y,
+        keccak_rho_x,
+        keccak_beta,
+        keccak_rho_in,
         ss_r_k,
         ss_r_i,
         ss_zp,
@@ -1971,7 +2022,7 @@ pub struct StepGadgets {
     pub final_mle: FinalMleLayout,
     pub bshout_prod: SumcheckHighDegLayout,
     pub canopy_prod: SumcheckHighDegLayout,
-    pub keccak_gkr: KeccakGkrCompactLayout,
+    pub keccak_gkr: KeccakGkrLayout,
     pub ring_frob: RingFrobGkrSpec,
     pub fft_gkr: Radix4FftGkrSpec,
     pub sigma: SigmaLayout,
@@ -2002,7 +2053,7 @@ impl StepGadgets {
                 count: STEP_CANOPY_LOG_N,
                 deg: STEP_CANOPY_D + 1,
             },
-            keccak_gkr: KeccakGkrCompactLayout { seg: segs.keccak_gkr },
+            keccak_gkr: KeccakGkrLayout { seg: segs.keccak_gkr },
             ring_frob: RingFrobGkrSpec {
                 seg: segs.alg_aux,
                 lane_vars: 12,

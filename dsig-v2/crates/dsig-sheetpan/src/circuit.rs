@@ -22,7 +22,7 @@ use crate::circuit_layout::{
     CANOPY_VM_BASE_LANE, CANOPY_VM_LANES, CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CTRL_BASE_MASK,
     CTRL_H_CARRY, CTRL_NZ_BIT, CTRL_NZ_MASK, CTRL_OR1, CTRL_OR2, CTRL_OR4, CTRL_OR8, CTRL_OR16,
     CTRL_OR32, CTRL_POW_NONCE, CTRL_POW_SQZ, CTRL_PREV_STATE, CTRL_TX_CARRY, CTRL_ZERO_WORD,
-    FOLD0_VM_BASE, FOLD0_VM_LANES, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput, RECEIPT_PERMS,
+    CONST_SLOT7_LANES, FOLD0_VM_BASE, FOLD0_VM_LANES, KECCAK_IN_ROUNDS, KECCAK_PACK_ROUNDS, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput, RECEIPT_PERMS,
     ParentSlots, ParentTranscriptTrace, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV,
     STEP_BSHOUT_DYN_END, STEP_BSHOUT_LOG_K, STEP_BSHOUT_LOG_N, STEP_CANOPY_D, STEP_CANOPY_DV,
     STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS, STEP_HEIGHT0, STEP_WORD_VARS, STEP_KECCAK_INSTANCES,
@@ -39,14 +39,14 @@ use crate::circuit_layout::{
 use crate::circuit_vm::compile_parent_verifier_vm;
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
-    KECCAK_GKR_LAYERS, KECCAK_RC_BITS, KeccakGkrCompactLayout, KeccakLayerInputs,
-    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_rows,
-    emit_sumcheck_deg4_monomial_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
+    emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_monomial_rows,
+    emit_sumcheck_deg3_rows, emit_sumcheck_deg4_monomial_rows, emit_sumcheck_gruen_rows, extract_ring_frob_factors,
     fill_sumcheck_deg2, fill_sumcheck_deg2_boundary, fill_sumcheck_deg2_lagrange,
     fill_sumcheck_deg2_lagrange_boundary, fill_sumcheck_deg3, fill_sumcheck_deg3_boundary,
-    fill_sumcheck_deg4_monomial, fill_sumcheck_deg4_monomial_boundary, fill_sumcheck_gruen,
-    fill_sumcheck_gruen_boundary, subspace_g0_invs,
+    fill_sumcheck_deg3_monomial, fill_sumcheck_deg3_monomial_boundary, fill_sumcheck_deg4_monomial,
+    fill_sumcheck_deg4_monomial_boundary, fill_sumcheck_gruen, fill_sumcheck_gruen_boundary, subspace_g0_invs,
 };
+use crate::keccak_gkr::{KECCAK_GKR_LAYERS, KECCAK_RC_BITS, KeccakGkrLayout, KeccakLayerWitness};
 use crate::ring_frob_gkr::{RF_I_VARS, RF_WORD_VARS};
 use crate::receipt_step::{
     ABSORB_AMT_IN, ABSORB_AMT_OUT, ABSORB_ASSET, ABSORB_ERA, ABSORB_NET_NEXT, ABSORB_NULLIFIER,
@@ -220,7 +220,7 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
     let ext_eq2 = vec![
         VmLaneBank {
             seg: segs.keccak_gkr,
-            lane_vars: 10,
+            lane_vars: 11,
             lane_start: KG_VM_BASE_LANE,
             num_lanes: KG_VM_LANES,
             mirror_lane_start: alloc_mirror(KG_VM_LANES / 8),
@@ -344,17 +344,17 @@ impl StepVk {
             slot_idx: 7,
         });
         let q_rc_start = STEP_BSHOUT_DYN_END;
-        // [STEP_Q..+84]: pin all `7 * 12 = 84` `KeccakGkrCompactLayout` `RC` bits in `keccak_gkr` (`lane_vars=4, slot_vars=9`)!
+        // [STEP_Q..+84]: pin all `7 * 12 = 84` `KeccakGkrLayout` next-layer `RC` bits (`KB` lanes).
         let mut cur_q = q_rc_start;
         for k in 0..7usize {
             bshout_val_sources.push(BinExtShoutValRange {
                 q_start: cur_q,
                 count: KECCAK_GKR_LAYERS,
                 seg: segs.keccak_gkr,
-                lane_vars: KeccakGkrCompactLayout::LANE_VARS,
-                slot_vars: KeccakGkrCompactLayout::SLOT_VARS,
-                lane_start: 0,
-                slot_idx: KeccakGkrCompactLayout::SLOT_RC_BITS + k,
+                lane_vars: KeccakGkrLayout::LANE_VARS,
+                slot_vars: KeccakGkrLayout::SLOT_VARS,
+                lane_start: KeccakGkrLayout::kb_lane(0),
+                slot_idx: KeccakGkrLayout::B_RC + k,
             });
             cur_q += KECCAK_GKR_LAYERS;
         }
@@ -557,6 +557,12 @@ impl StepVk {
 }
 
 /// Assemble the exact static `bshout_ind` query addresses `[200 .. q_end]` (RC bits + `Z_PK` + `EQ_A_LO` + `EvalVm`).
+/// The round constant of the layer after layer `l` (from the top; `0` after the last: the input
+/// reduction has no `iota`).
+fn keccak_rc_next(l: usize) -> u64 {
+    if l + 1 < KECCAK_GKR_LAYERS { dsig_field::keccak::RC[23 - (l + 1)] } else { 0 }
+}
+
 fn build_static_bshout_addrs(
     slots: &ParentSlots,
     vm_program: &EvalVmProgram,
@@ -569,10 +575,10 @@ fn build_static_bshout_addrs(
     debug_assert_eq!(vm_program.const_pool[1], BinExt::ONE);
 
     let mut addrs = Vec::new();
-    // 1. `KeccakGkrLayout` `RC` bits (`7` slots x `12` layers).
+    // 1. `KeccakGkrLayout` next-layer `RC` bits (`7` slots x `12` layers, zero for the last).
     for k in 0..7usize {
         for l_idx in 0..KECCAK_GKR_LAYERS {
-            let rc = dsig_field::keccak::RC[23 - l_idx];
+            let rc = keccak_rc_next(l_idx);
             let bit = ((rc >> KECCAK_RC_BITS[k]) & 1) == 1;
             addrs.push(if bit { one_slot } else { zero_slot });
         }
@@ -1364,8 +1370,8 @@ fn build_word_regions(
     vec![k_reg, w_reg, wf_reg, cq_reg, cq_tail_reg, bi_reg]
 }
 
-/// Build the 9 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`, `keccak_gkr_vm`,
-/// `canopy_vm`, `alg_vm1`, `alg_vm2`, `alg_vm3`).
+/// Build the 10 [`RowBinExtRegion`]s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr`'s `KA` and `KB`,
+/// `keccak_gkr_vm`, `canopy_vm`, `alg_vm1`, `alg_vm2`, `alg_vm3`).
 fn build_binext_regions(
     segs: &StepSegs,
     slots: &ParentSlots,
@@ -1393,6 +1399,7 @@ fn build_binext_regions(
     emit_sumcheck_deg2_rows(&mut r_main, sc.deg2_start, sc.deg2_end - 1 - sc.deg2_start);
     emit_sumcheck_deg2_lagrange_rows(&mut r_main, sc.deg2_lag_start, sc.deg2_lag_end - 1 - sc.deg2_lag_start);
     emit_sumcheck_gruen_rows(&mut r_main, sc.gruen_start, sc.gruen_end - 1 - sc.gruen_start);
+    emit_sumcheck_deg3_monomial_rows(&mut r_main, sc.deg3m_start, sc.deg3m_end - 1 - sc.deg3m_start);
     emit_sumcheck_deg3_rows(&mut r_main, sc.deg3_start, sc.deg3_end - 1 - sc.deg3_start);
     emit_sumcheck_deg4_monomial_rows(
         &mut r_main,
@@ -1446,19 +1453,16 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_aux);
     assert!(r_aux.rows.len() <= 256, "alg_aux rows exceeded 256: {}", r_aux.rows.len());
 
-    // 3. `keccak_gkr` (`KeccakGkrCompactLayout`: `lane_vars = 4`, `slot_vars = 9`, lanes `0..12`, `406` rows).
-    let mut r_kg = RowBinExtRegion::new(segs.keccak_gkr, KeccakGkrCompactLayout::LANE_VARS, KeccakGkrCompactLayout::SLOT_VARS);
-    r_kg.min_row_vars = 9;
-    r_kg.tail_lane_start = 0;
-    r_kg.tail_lane_end = KECCAK_GKR_LAYERS;
-    gadgets.keccak_gkr.emit_rows(&mut r_kg);
-    assert!(r_kg.rows.len() <= 512, "keccak_gkr rows exceeded 512: {}", r_kg.rows.len());
+    // 3. `keccak_gkr`: `KeccakGkrLayout`'s two regions (`KA` lanes `0..12`, `KB` lanes `16..30`).
+    let (mut r_ka, mut r_kb) = gadgets.keccak_gkr.regions();
+    gadgets.keccak_gkr.emit_rows(&mut r_ka, &mut r_kb);
+    assert!(r_ka.rows.len() <= 512 && r_kb.rows.len() <= 512, "keccak_gkr rows: {} {}", r_ka.rows.len(), r_kb.rows.len());
 
-    // 4. `keccak_gkr_vm` (co-resident external VM tail on `segs.keccak_gkr`: lanes `768..1024`).
-    let mut r_kg_vm = RowBinExtRegion::new(segs.keccak_gkr, 10, 3);
+    // 4. `keccak_gkr_vm` (co-resident external VM tail on `segs.keccak_gkr`: eqv lanes `768..1024`).
+    let mut r_kg_vm = RowBinExtRegion::new(segs.keccak_gkr, 11, 3);
     r_kg_vm.min_row_vars = 3;
     r_kg_vm.tail_lane_start = KG_VM_BASE_LANE;
-    r_kg_vm.tail_lane_end = 1024;
+    r_kg_vm.tail_lane_end = KG_VM_BASE_LANE + KG_VM_LANES;
     geom.emit_rows_for_region(&mut r_kg_vm);
     assert!(r_kg_vm.rows.len() <= 8, "keccak_gkr_vm rows: {}", r_kg_vm.rows.len());
 
@@ -1486,7 +1490,7 @@ fn build_binext_regions(
     geom.emit_rows_for_region(&mut r_vm3);
     assert!(r_vm3.rows.len() <= 16, "alg_vm3 rows: {}", r_vm3.rows.len());
 
-    vec![r_fold0, r_main, r_aux, r_kg, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3]
+    vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3]
 }
 
 /// Build ALL `LinkRangeRule`s and `LinkTripleRule`s wiring every segment and gadget together
@@ -1525,7 +1529,7 @@ fn build_links(
         });
     };
 
-    // 1. `EvalVm` external bank output mirrors (`KeccakGkrCompactLayout` has ZERO internal links!).
+    // 1. `EvalVm` external bank output mirrors.
     geom.emit_mirror_links(&mut lr);
 
     // 2. The 400-bit `Digest50` receipt chain. `S_BATCH` block `l` is one 64-word receipt under
@@ -1703,10 +1707,7 @@ fn build_links(
         src_word_base: SW_CTRL_LANE * 32 + CTRL_NZ_BIT,
         src_stride_log: 0,
         dst_seg: segs.keccak_gkr,
-        dst_word_base: KeccakGkrCompactLayout::slot_word_off(
-            KeccakGkrCompactLayout::NZ_BIT_LANE,
-            KeccakGkrCompactLayout::SLOT_NZ_BIT,
-        ),
+        dst_word_base: KeccakGkrLayout::slot_word_off(KeccakGkrLayout::NZ_LANE, KeccakGkrLayout::A_NZ),
         dst_stride_log: 0,
         count: 1,
         word_pairs: vec![(0, 0)],
@@ -1909,7 +1910,7 @@ fn build_links(
             word_triples: (0..16).map(|w| (w, w, w)).collect(),
         });
     }
-    // Bind `const_pool[0..192]` (`alg_main`, all 8 words/slot so words `5..8 == 0` are automatically pinned
+    // Bind `const_pool` (`alg_main`, all 8 words/slot so words `5..8 == 0` are automatically pinned
     // by `alg_main`'s `RowBinExtRegion` tail check -> zero slack bits in `P_PROG`!) into `canopy`!
     let const_canopy_base = CANOPY_PROG_BASE + const_bytes_words + pw_words;
     lr.push(LinkRangeRule {
@@ -1930,6 +1931,16 @@ fn build_links(
         dst_word_base: const_canopy_base + 128 * 8,
         dst_stride_log: 3,
         count: 64,
+        word_pairs: (0..8).map(|k| (k, k)).collect(),
+    });
+    lr.push(LinkRangeRule {
+        src_seg: segs.alg_main,
+        src_word_base: loc_word(slots.const_slot7_lane_start, 7),
+        src_stride_log: 6,
+        dst_seg: segs.canopy,
+        dst_word_base: const_canopy_base + 192 * 8,
+        dst_stride_log: 3,
+        count: CONST_SLOT7_LANES,
         word_pairs: (0..8).map(|k| (k, k)).collect(),
     });
     // `P_VK` input (`SW_PVK_IN_LANE[0..13]`) -> `keccak In[k_p_vk][0..13]`.
@@ -2065,13 +2076,13 @@ fn build_links(
         let b = slots.pcs_fold_beta[6 + k] as usize;
         link_ext(&mut lr, segs.alg_main, b >> 3, b & 7, segs.alg_main, gadgets.layer1.chal_lane, 4 + k);
     }
-    // `L_q` (`S_WORDS`) -> the layer-1 twiddle word 6.
+    // `L_q` (`S_WORDS`) -> the layer-1 `cw` lane's `slot 2`.
     lr.push(LinkRangeRule {
         src_seg: segs.words,
         src_word_base: SW_L_LANE_BASE * 32 + SW_W_L,
         src_stride_log: 5,
         dst_seg: segs.alg_main,
-        dst_word_base: loc_word(gadgets.layer1.split_tw_lane(0), 7) + 6,
+        dst_word_base: loc_word(gadgets.layer1.cw_base(), 2),
         dst_stride_log: 6,
         count: q,
         word_pairs: vec![(0, 0)],
@@ -2145,157 +2156,70 @@ fn build_links(
         link_ext(&mut lr, segs.alg_aux, AUX_BSHOUT_PROD_BASE + k, 1, segs.alg_main, (ds as usize) >> 3, (ds as usize) & 7);
     }
 
-    // `KeccakGkrLayout` inputs + Gruen `r_t` (`slot 3` of `keccak_main[l]`) across all 12 layers!
-    for l_idx in 0..KECCAK_GKR_LAYERS {
-        // Gruen `r_t`: `k in 0..13` = `r_cur_b`, `k in 13..24` = `r_cur_x`!
-        if l_idx == 0 {
-            for k in 0..STEP_KECCAK_LOG_INSTANCES {
-                let s = slots.keccak_r0[11 + k];
-                link_ext(&mut lr, segs.alg_main, (s as usize) >> 3, (s as usize) & 7, segs.alg_main, sc.keccak_main[0] + k, 3);
-            }
-            for k in 0..11usize {
-                let s = slots.keccak_r0[k];
-                link_ext(&mut lr, segs.alg_main, (s as usize) >> 3, (s as usize) & 7, segs.alg_main, sc.keccak_main[0] + STEP_KECCAK_LOG_INSTANCES + k, 3);
-            }
-        } else {
-            // `r_cur_b` = `keccak_main[l_idx - 1]` `chals[0..13]` (`1` `LinkRangeRule` with `count = 13`!)
-            lr.push(LinkRangeRule {
-                src_seg: segs.alg_main,
-                src_word_base: loc_word(sc.keccak_main[l_idx - 1], 4),
-                src_stride_log: 6,
-                dst_seg: segs.alg_main,
-                dst_word_base: loc_word(sc.keccak_main[l_idx], 3),
-                dst_stride_log: 6,
-                count: STEP_KECCAK_LOG_INSTANCES,
-                word_pairs: (0..5).map(|k| (k, k)).collect(),
-            });
-            // `r_cur_x` = `keccak_wire[l_idx - 1]` `chals[0..11]` (`1` `LinkRangeRule` with `count = 11`!)
-            lr.push(LinkRangeRule {
-                src_seg: segs.alg_main,
-                src_word_base: loc_word(sc.keccak_wire[l_idx - 1], 3),
-                src_stride_log: 6,
-                dst_seg: segs.alg_main,
-                dst_word_base: loc_word(sc.keccak_main[l_idx] + STEP_KECCAK_LOG_INSTANCES, 3),
-                dst_stride_log: 6,
-                count: 11,
-                word_pairs: (0..5).map(|k| (k, k)).collect(),
-            });
-        }
-
-        // `KeccakGkrCompactLayout` per-layer multi-lane input links (`rx[0..11]`, `rho_x[0..11]`, `ru[0..11]`)!
-        if l_idx == 0 {
-            lr.push(LinkRangeRule {
-                src_seg: segs.alg_main,
-                src_word_base: slot_word(slots.keccak_r0[0]),
-                src_stride_log: 3,
-                dst_seg: segs.keccak_gkr,
-                dst_word_base: KeccakGkrCompactLayout::slot_word_off(0, KeccakGkrCompactLayout::SLOT_RX),
-                dst_stride_log: 3,
-                count: 11,
-                word_pairs: (0..5).map(|k| (k, k)).collect(),
-            });
-        } else {
-            lr.push(LinkRangeRule {
-                src_seg: segs.alg_main,
-                src_word_base: loc_word(sc.keccak_wire[l_idx - 1], 3),
-                src_stride_log: 6,
-                dst_seg: segs.keccak_gkr,
-                dst_word_base: KeccakGkrCompactLayout::slot_word_off(l_idx, KeccakGkrCompactLayout::SLOT_RX),
-                dst_stride_log: 3,
-                count: 11,
-                word_pairs: (0..5).map(|k| (k, k)).collect(),
-            });
-        }
-        lr.push(LinkRangeRule {
-            src_seg: segs.alg_main,
-            src_word_base: loc_word(sc.keccak_main[l_idx] + STEP_KECCAK_LOG_INSTANCES, 4),
-            src_stride_log: 6,
-            dst_seg: segs.keccak_gkr,
-            dst_word_base: KeccakGkrCompactLayout::slot_word_off(l_idx, KeccakGkrCompactLayout::SLOT_RHO_X),
-            dst_stride_log: 3,
-            count: 11,
-            word_pairs: (0..5).map(|k| (k, k)).collect(),
-        });
-        lr.push(LinkRangeRule {
-            src_seg: segs.alg_main,
-            src_word_base: loc_word(sc.keccak_wire[l_idx], 3),
-            src_stride_log: 6,
-            dst_seg: segs.keccak_gkr,
-            dst_word_base: KeccakGkrCompactLayout::slot_word_off(l_idx, KeccakGkrCompactLayout::SLOT_RU),
-            dst_stride_log: 3,
-            count: 11,
-            word_pairs: (0..5).map(|k| (k, k)).collect(),
-        });
-
-        // Per-layer scalar links (`main_init`, `main_final`, `wire_final`, and `l=0 claim_in`).
-        let mut push_kg_scalar = |src_word: usize, dst_slot: usize| {
-            lr.push(LinkRangeRule {
-                src_seg: segs.alg_main,
-                src_word_base: src_word,
-                src_stride_log: 0,
-                dst_seg: segs.keccak_gkr,
-                dst_word_base: KeccakGkrCompactLayout::slot_word_off(l_idx, dst_slot),
-                dst_stride_log: 0,
-                count: 1,
-                word_pairs: (0..5).map(|k| (k, k)).collect(),
-            });
-        };
-        if l_idx == 0 {
-            push_kg_scalar(slot_word(slots.keccak_top), KeccakGkrCompactLayout::SLOT_CLAIM_IN);
-        }
-        push_kg_scalar(loc_word(sc.keccak_main[l_idx], 0), KeccakGkrCompactLayout::SLOT_MAIN_INIT);
-        push_kg_scalar(
-            loc_word(sc.keccak_main[l_idx] + 11 + STEP_KECCAK_LOG_INSTANCES, 0),
-            KeccakGkrCompactLayout::SLOT_MAIN_FINAL,
-        );
-        push_kg_scalar(loc_word(sc.keccak_wire[l_idx] + 11, 0), KeccakGkrCompactLayout::SLOT_WIRE_FINAL);
-    }
-
-    // Cross-layer multi-lane links for `KeccakGkrCompactLayout` (`gamma`, `[finals[0..3], below]`, `claim_in[1..12]`)!
-    lr.push(LinkRangeRule {
-        src_seg: segs.alg_main,
-        src_word_base: slot_word(slots.keccak_gamma[0]),
-        src_stride_log: 3,
-        dst_seg: segs.keccak_gkr,
-        dst_word_base: KeccakGkrCompactLayout::slot_word_off(0, KeccakGkrCompactLayout::SLOT_GAMMA),
-        dst_stride_log: 12,
-        count: KECCAK_GKR_LAYERS,
-        word_pairs: (0..5).map(|k| (k, k)).collect(),
-    });
+    // `KeccakGkrLayout` and the Keccak GKR chains (`keccak_pack`, `keccak_pos`, `keccak_in`).
     {
-        // `[finals[0..3], below]` packed at 4-slot stride (`stride_log = 5` words) in `alg_main` ->
-        // `SLOT_FINALS..+3` (`482..485`) and `SLOT_BELOW` (`489`) in `keccak_gkr` (`stride_log = 12` words)!
-        let mut pairs = Vec::with_capacity(20);
-        for f in 0..3usize {
-            for limb in 0..5usize {
-                pairs.push((f * 8 + limb, f * 8 + limb));
+        type K = KeccakGkrLayout;
+        let kg = |lane: usize, slot: usize| ((lane << (K::SLOT_VARS - 3)) | (slot >> 3), slot & 7);
+        let ext_range = |src_seg: SegId, src_word_base: usize, src_stride_log: usize, dst_seg: SegId, dst_word_base: usize, dst_stride_log: usize, count: usize| {
+            LinkRangeRule {
+                src_seg,
+                src_word_base,
+                src_stride_log,
+                dst_seg,
+                dst_word_base,
+                dst_stride_log,
+                count,
+                word_pairs: (0..5).map(|k| (k, k)).collect(),
             }
+        };
+        for l in 0..KECCAK_GKR_LAYERS {
+            let last = l + 1 == KECCAK_GKR_LAYERS;
+            // The pack sum-check's `r_t`: the claim's pack point (the top point's packs, then the
+            // previous layer's pack challenges).
+            lr.push(if l == 0 {
+                ext_range(segs.alg_main, slot_word(slots.keccak_r0[11 + 4]), 3, segs.alg_main, loc_word(sc.keccak_pack[0], 3), 6, KECCAK_PACK_ROUNDS)
+            } else {
+                ext_range(segs.alg_main, loc_word(sc.keccak_pack[l - 1], 4), 6, segs.alg_main, loc_word(sc.keccak_pack[l], 3), 6, KECCAK_PACK_ROUNDS)
+            });
+            // `U(s)` starts the packs, the packs' end starts the positions.
+            let (ul, us) = kg(K::kb_lane(l), K::B_UEVAL);
+            link_ext(&mut lr, segs.keccak_gkr, ul, us, segs.alg_main, sc.keccak_pack[l], 0);
+            link_ext(&mut lr, segs.alg_main, sc.keccak_pack[l] + KECCAK_PACK_ROUNDS, 0, segs.alg_main, sc.keccak_pos[l], 0);
+            // `KA` lane `l`: `X` = this layer's positions, `UX` and `END_NEXT` = the next layer's
+            // positions and their end (the input reduction's for the last layer).
+            lr.push(ext_range(segs.alg_main, loc_word(sc.keccak_pos[l], 4), 6, segs.keccak_gkr, K::slot_word_off(l, K::A_X), 3, 11));
+            let (ux_src, ux_stride, end_lane) = if last {
+                (loc_word(sc.keccak_in, 3), 6, sc.keccak_in + KECCAK_IN_ROUNDS)
+            } else {
+                (loc_word(sc.keccak_pos[l + 1], 4), 6, sc.keccak_pos[l + 1] + 11)
+            };
+            lr.push(ext_range(segs.alg_main, ux_src, ux_stride, segs.keccak_gkr, K::slot_word_off(l, K::A_UX), 3, 11));
+            let (el, es) = kg(l, K::A_END_NEXT);
+            link_ext(&mut lr, segs.alg_main, end_lane, 0, segs.keccak_gkr, el, es);
         }
-        let below_slot_delta = KeccakGkrCompactLayout::SLOT_BELOW - KeccakGkrCompactLayout::SLOT_FINALS;
-        for limb in 0..5usize {
-            pairs.push((3 * 8 + limb, below_slot_delta * 8 + limb));
-        }
-        lr.push(LinkRangeRule {
-            src_seg: segs.alg_main,
-            src_word_base: slot_word(slots.keccak_finals[0][0]),
-            src_stride_log: 5,
-            dst_seg: segs.keccak_gkr,
-            dst_word_base: KeccakGkrCompactLayout::slot_word_off(0, KeccakGkrCompactLayout::SLOT_FINALS),
-            dst_stride_log: 12,
-            count: KECCAK_GKR_LAYERS,
-            word_pairs: pairs,
-        });
+        // The last layer's claim value starts the input reduction.
+        let (vl, vs) = kg(K::kb_lane(KECCAK_GKR_LAYERS - 1), K::B_V);
+        link_ext(&mut lr, segs.keccak_gkr, vl, vs, segs.alg_main, sc.keccak_in, 0);
+        // Boundary mirrors for the `EvalVm`: the top claim (`KB` lane `16`), the top layer's `F`, the
+        // last layer's `mu`, the input reduction's factor (`KB` lane `29`).
+        let top = K::kb_lane(0) - 1;
+        lr.push(ext_range(segs.keccak_gkr, K::slot_word_off(top, K::B_MU), 3, segs.alg_main, slot_word(slots.kg_top_mu[0]), 3, 16));
+        let (tl, ts) = kg(top, K::B_V);
+        link_ext(&mut lr, segs.keccak_gkr, tl, ts, segs.alg_main, (slots.kg_top_value as usize) >> 3, (slots.kg_top_value as usize) & 7);
+        let (fl, fs) = kg(K::kb_lane(0), K::B_F);
+        link_ext(&mut lr, segs.keccak_gkr, fl, fs, segs.alg_main, (slots.kg_top_f as usize) >> 3, (slots.kg_top_f as usize) & 7);
+        lr.push(ext_range(
+            segs.keccak_gkr,
+            K::slot_word_off(K::kb_lane(KECCAK_GKR_LAYERS - 1), K::B_MU),
+            3,
+            segs.alg_main,
+            slot_word(slots.kg_last_mu[0]),
+            3,
+            16,
+        ));
+        let (il, is) = kg(K::kb_lane(KECCAK_GKR_LAYERS), K::B_F);
+        link_ext(&mut lr, segs.keccak_gkr, il, is, segs.alg_main, (slots.kg_f_in as usize) >> 3, (slots.kg_f_in as usize) & 7);
     }
-    lr.push(LinkRangeRule {
-        src_seg: segs.alg_main,
-        src_word_base: slot_word(slots.keccak_below[0]),
-        src_stride_log: 5,
-        dst_seg: segs.keccak_gkr,
-        dst_word_base: KeccakGkrCompactLayout::slot_word_off(1, KeccakGkrCompactLayout::SLOT_CLAIM_IN),
-        dst_stride_log: 12,
-        count: KECCAK_GKR_LAYERS - 1,
-        word_pairs: (0..5).map(|k| (k, k)).collect(),
-    });
 
     // Bind input challenge vectors for the 4 `EqTreeLayout`s (`r_outer[0..9]`, `uni_rho[9..18]`, `r_outer[6..14]`, `uni_rho[11..17]`).
     lr.push(LinkRangeRule {
@@ -2948,9 +2872,51 @@ pub fn synthesize_step_witness(
         vk.gadgets.bshout_prod.fill(aux_seg, bs_p.e_val, &bs_p.prod_rounds, &trace.bs_r_i)
     };
 
+    // 10b. The Keccak GKR lanes, first with placeholder chain ends: their `U(s)` start the pack
+    //      chains, whose ends section 12 fills them with.
+    let keccak = &parent.keccak;
+    let kg_nz = BinExt::from_bit(stmt.height != 0);
+    let kg_top_mu: [BinExt; 16] = dsig_binfield::poly::eq_table(&trace.keccak_r0[11..15]).try_into().unwrap();
+    let kg_top_value = {
+        let shape = dsig_keccak_gkr::Shape::new(STEP_KECCAK_LOG_INSTANCES, false);
+        let claim = dsig_keccak_gkr::first_claim(&trace.keccak_r0, shape, keccak.top()[0]);
+        claim.value ^ dsig_keccak_gkr::iota_shift(&claim, &dsig_keccak_gkr::layer_rcs(dsig_keccak_gkr::Variant::TurboShake12, KECCAK_GKR_LAYERS))
+    };
+    let kg_witness = |ends: &[BinExt; KECCAK_GKR_LAYERS], end_in: BinExt| -> [KeccakLayerWitness; KECCAK_GKR_LAYERS] {
+        core::array::from_fn(|l| {
+            let lp = &keccak.layers()[l];
+            let last = l + 1 == KECCAK_GKR_LAYERS;
+            let next_x: &[BinExt] = if last { &trace.keccak_rho_in[..11] } else { &trace.keccak_rho_x[l + 1] };
+            KeccakLayerWitness {
+                s: trace.keccak_s[l],
+                product: lp.product.clone(),
+                values: lp.values,
+                rho_x: trace.keccak_rho_x[l].as_slice().try_into().unwrap(),
+                next_rho_x: next_x.try_into().unwrap(),
+                beta: trace.keccak_beta[l],
+                end_next: if last { end_in } else { ends[l + 1] },
+                rc_next: keccak_rc_next(l),
+            }
+        })
+    };
+    let kg_first = vk.gadgets.keccak_gkr.fill(
+        &mut words[layout.word_range(segs.keccak_gkr)],
+        kg_nz,
+        &kg_top_mu,
+        kg_top_value,
+        BinExt::ZERO,
+        &kg_witness(&[BinExt::ZERO; KECCAK_GKR_LAYERS], BinExt::ZERO),
+    );
+    let kg_f_in = {
+        let eq_places = dsig_binfield::poly::eq_table(&trace.keccak_rho_in[11..15]);
+        let mu_at = kg_first[KECCAK_GKR_LAYERS - 1].mu.iter().zip(&eq_places).fold(BinExt::ZERO, |a, (&m, &e)| a ^ m * e);
+        mu_at * keccak.below()[0]
+    };
+    let mut kg_ends = [BinExt::ZERO; KECCAK_GKR_LAYERS];
+    let kg_end_in;
+
     // 11. Fill ALL scalar proof values, challenges, SumcheckChains, `Z_POW`, `nz_bit`, `parent_stmt_ext`,
     //     `dyn_fiber`, `RefillEval` scalars, and `EqTree`s in `alg_main`!
-    let mut keccak_layer_inputs: Vec<KeccakLayerInputs> = Vec::with_capacity(KECCAK_GKR_LAYERS);
     {
         let am = &mut words[layout.word_range(segs.alg_main)];
         let write_slot = |am: &mut [u64], s: SlotId, v: BinExt| {
@@ -3022,11 +2988,15 @@ pub fn synthesize_step_witness(
         for k in 0..3 { write_slot(am, slots.batch_finals[k], parent.batch.finals[k]); }
         write_slot(am, slots.batch_seg_val, parent.batch.seg_val);
 
-        write_slot(am, slots.keccak_top, trace.keccak_unpacked.top);
-        for l_idx in 0..KECCAK_GKR_LAYERS {
-            for k in 0..3 { write_slot(am, slots.keccak_finals[l_idx][k], trace.keccak_unpacked.layers[l_idx].finals[k]); }
-            write_slot(am, slots.keccak_below[l_idx], trace.keccak_unpacked.layers[l_idx].below);
+        write_slot(am, slots.keccak_top, keccak.top()[0]);
+        write_slot(am, slots.keccak_below, keccak.below()[0]);
+        for i in 0..16 {
+            write_slot(am, slots.kg_top_mu[i], kg_top_mu[i]);
+            write_slot(am, slots.kg_last_mu[i], kg_first[KECCAK_GKR_LAYERS - 1].mu[i]);
         }
+        write_slot(am, slots.kg_top_value, kg_top_value);
+        write_slot(am, slots.kg_top_f, kg_first[0].f);
+        write_slot(am, slots.kg_f_in, kg_f_in);
 
         write_slot(am, slots.ss_read, parent.canopy.read);
         write_slot(am, slots.ss_t_val, parent.canopy.t_val);
@@ -3104,73 +3074,22 @@ pub fn synthesize_step_witness(
         };
         let batch_inner_fin = fill_sumcheck_deg2(am, sc.batch_inner, batch_init_inner, &parent.batch.inner, &trace.batch_rho_step);
 
-        // `keccak_main[0..12]` & `keccak_wire[0..12]`
-        let mut kg_main_inits = [BinExt::ZERO; KECCAK_GKR_LAYERS];
-        let mut kg_main_fins = [BinExt::ZERO; KECCAK_GKR_LAYERS];
-        let mut kg_wire_inits = [BinExt::ZERO; KECCAK_GKR_LAYERS];
-        let mut kg_wire_fins = [BinExt::ZERO; KECCAK_GKR_LAYERS];
-        for l_idx in 0..KECCAK_GKR_LAYERS {
-            let lp = &trace.keccak_unpacked.layers[l_idx];
-            let rx: [BinExt; 11] = if l_idx == 0 {
-                trace.keccak_r0[..11].try_into().unwrap()
-            } else {
-                trace.keccak_layer_ru[l_idx - 1].as_slice().try_into().unwrap()
-            };
-            let rb: Vec<BinExt> = if l_idx == 0 {
-                trace.keccak_r0[11..].to_vec()
-            } else {
-                trace.keccak_layer_rho_b[l_idx - 1].clone()
-            };
-            let claim_in = if l_idx == 0 { trace.keccak_unpacked.top } else { trace.keccak_unpacked.layers[l_idx - 1].below };
-            let ej_r = dsig_binfield::poly::eq_table(&rx);
-            let mut rc = dsig_field::keccak::RC[23 - l_idx];
-            let mut iota = BinExt::ZERO;
-            while rc != 0 {
-                iota ^= ej_r[rc.trailing_zeros() as usize];
-                rc &= rc - 1;
-            }
-            let main_init = claim_in ^ iota;
-            let mut r_ts = Vec::with_capacity(11 + STEP_KECCAK_LOG_INSTANCES);
-            r_ts.extend_from_slice(&rb);
-            r_ts.extend_from_slice(&rx);
-            let mut main_chals = Vec::with_capacity(11 + STEP_KECCAK_LOG_INSTANCES);
-            main_chals.extend_from_slice(&trace.keccak_layer_rho_b[l_idx]);
-            main_chals.extend_from_slice(&trace.keccak_layer_rho_x[l_idx]);
-            let main_final = fill_sumcheck_gruen(am, sc.keccak_main[l_idx], main_init, &lp.main, &r_ts, &main_chals);
-
-            let gamma = trace.keccak_layer_gamma[l_idx];
-            let wire_init = lp.finals[0] ^ (gamma * (lp.finals[1] ^ (gamma * lp.finals[2])));
-            let wire_pairs: Vec<[BinExt; 2]> = lp.wiring.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-            let wire_final = fill_sumcheck_deg2(am, sc.keccak_wire[l_idx], wire_init, &wire_pairs, &trace.keccak_layer_ru[l_idx]);
-
-            kg_main_inits[l_idx] = main_init;
-            kg_main_fins[l_idx] = main_final;
-            kg_wire_inits[l_idx] = wire_init;
-            kg_wire_fins[l_idx] = wire_final;
-
-            keccak_layer_inputs.push(KeccakLayerInputs {
-                rx,
-                rho_x: trace.keccak_layer_rho_x[l_idx].as_slice().try_into().unwrap(),
-                ru: trace.keccak_layer_ru[l_idx].as_slice().try_into().unwrap(),
-                gamma,
-                finals: lp.finals,
-                claim_in,
-                main_init,
-                main_final,
-                wire_init,
-                wire_final,
-                below: lp.below,
-            });
+        // The Keccak GKR layers' pack (Gruen) and position (deg-3 monomial) chains, and the input reduction.
+        let mut kg_pack_fins = [BinExt::ZERO; KECCAK_GKR_LAYERS];
+        for l in 0..KECCAK_GKR_LAYERS {
+            let lp = &keccak.layers()[l];
+            let r_ts: &[BinExt] = if l == 0 { &trace.keccak_r0[15..] } else { &trace.keccak_rho_y[l - 1] };
+            kg_pack_fins[l] = fill_sumcheck_gruen(am, sc.keccak_pack[l], kg_first[l].u_at_s, &lp.packs, r_ts, &trace.keccak_rho_y[l]);
+            let rounds: Vec<[BinExt; 3]> = lp.positions.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            kg_ends[l] = fill_sumcheck_deg3_monomial(am, sc.keccak_pos[l], kg_pack_fins[l], &rounds, &trace.keccak_rho_x[l]);
         }
-        // Gruen block boundary lanes (`0..11`).
-        for l_idx in 0..(KECCAK_GKR_LAYERS - 1) {
-            fill_sumcheck_gruen_boundary(
-                am,
-                sc.keccak_main[l_idx] + 11 + STEP_KECCAK_LOG_INSTANCES,
-                kg_main_fins[l_idx],
-                kg_main_inits[l_idx + 1],
-            );
+        for l in 0..(KECCAK_GKR_LAYERS - 1) {
+            fill_sumcheck_gruen_boundary(am, sc.keccak_pack[l] + KECCAK_PACK_ROUNDS, kg_pack_fins[l], kg_first[l + 1].u_at_s);
+            fill_sumcheck_deg3_monomial_boundary(am, sc.keccak_pos[l] + 11, kg_ends[l], kg_pack_fins[l + 1]);
         }
+        let kg_in_init = kg_first[KECCAK_GKR_LAYERS - 1].v_next;
+        let in_rounds: Vec<[BinExt; 2]> = keccak.bottom().chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        kg_end_in = fill_sumcheck_deg2(am, sc.keccak_in, kg_in_init, &in_rounds, &trace.keccak_rho_in);
 
         // `SelfShoutCo` (`ss_k`, `ss_oh`, `ss_lin`) + Deg-2 Lagrange boundary lane!
         let ss_k_fin = fill_sumcheck_deg2_lagrange(am, sc.ss_k, parent.canopy.read, &parent.canopy.k_rounds, &trace.ss_r_k);
@@ -3269,12 +3188,9 @@ pub fn synthesize_step_witness(
             .collect();
         fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &chain_msgs, &trace.pcs_r_prime);
 
-        // Deg-2 block boundary lanes (`batch_inner -> keccak_wire[0..12] -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
-        fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_wire_inits[0]);
-        for l_idx in 0..KECCAK_GKR_LAYERS {
-            let next_init = if l_idx + 1 < KECCAK_GKR_LAYERS { kg_wire_inits[l_idx + 1] } else { bs_p.read };
-            fill_sumcheck_deg2_boundary(am, sc.keccak_wire[l_idx] + 11, kg_wire_fins[l_idx], next_init);
-        }
+        // Deg-2 block boundary lanes (`batch_inner -> keccak_in -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
+        fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_in_init);
+        fill_sumcheck_deg2_boundary(am, sc.keccak_in + KECCAK_IN_ROUNDS, kg_end_in, bs_p.read);
         fill_sumcheck_deg2_boundary(am, sc.bshout_k + STEP_BSHOUT_LOG_K, bshout_k_fin, rf_p.w_eval);
         fill_sumcheck_deg2_boundary(am, sc.rf_sc0 + RF_I_VARS, rf_sc0_fin, uni_inner_init);
         fill_sumcheck_deg2_boundary(am, sc.uni_inner + STEP_BIT_VARS, uni_inner_fin, sigma_val);
@@ -3286,12 +3202,11 @@ pub fn synthesize_step_witness(
         slots.eq_rho_kl_lo.fill(am, &trace.uni_rho[11..17]);
     }
 
-    // 12. Fill `KeccakGkrCompactLayout` (`keccak_gkr`), and `Z_PK` & `EQ_A_LO` (`alg_aux`)!
+    // 12. Fill `KeccakGkrLayout` (`keccak_gkr`) with the chains' ends, and `Z_PK` & `EQ_A_LO` (`alg_aux`)!
     {
-        let nz_ext = BinExt::from_bit(stmt.height != 0);
         let kg = &mut words[layout.word_range(segs.keccak_gkr)];
-        let layers_arr: [KeccakLayerInputs; KECCAK_GKR_LAYERS] = keccak_layer_inputs.try_into().unwrap();
-        vk.gadgets.keccak_gkr.fill(kg, nz_ext, &layers_arr);
+        let kg_out = vk.gadgets.keccak_gkr.fill(kg, kg_nz, &kg_top_mu, kg_top_value, kg_f_in, &kg_witness(&kg_ends, kg_end_in));
+        debug_assert_eq!(kg_out.map(|o| (o.u_at_s, o.v_next, o.f)), kg_first.map(|o| (o.u_at_s, o.v_next, o.f)));
 
         let aux = &mut words[layout.word_range(segs.alg_aux)];
         let eq_rho_lo6 = dsig_binfield::poly::eq_table(&trace.uni_rho[11..17]);
@@ -3352,8 +3267,8 @@ fn compute_uni_inner_init(
     let mut target = BinExt::ZERO;
     for v in [
         parent.batch.seg_val,
-        trace.keccak_unpacked.top,
-        trace.keccak_unpacked.layers[KECCAK_GKR_LAYERS - 1].below,
+        parent.keccak.top()[0],
+        parent.keccak.below()[0],
         parent.canopy.t_val,
         parent.canopy.value,
     ] {

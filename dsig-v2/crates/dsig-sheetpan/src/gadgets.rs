@@ -1,9 +1,9 @@
 //! High-throughput SIMD `RowBinExtRegion` gadgets for flat `SpineStep` recursive verification:
-//! 1. [`SumcheckChainGadget`]: degree-2 (`[c0, c2]`), Gruen (`[c1, c2]`), and degree-3 (`[p0, p2, p3]`);
+//! 1. Sum-check chains: degree-2 (`[c0, c2]`), Gruen (`[c1, c2]`), degree-3 Lagrange
+//!    (`[p0, p2, p3]`) and degree-3 monomial (`[c0, c2, c3]`);
 //! 2. [`SumcheckHighDegLayout`]: degree-8 (`bshout.prod`) and degree-9 (`SelfShout.prod`) Lagrange
 //!    chains using zero-mul char-2 pair polynomials `q_m(r) = r^2 ^ r ^ C_m`;
-//! 3. [`KeccakGkrLayout`]: power-of-2 aligned 12-layer `TurboShake12` Keccak-GKR verifier
-//!    (`iota_eval`, `ChiGate::eval`, and `ChiGate::wiring_eval` via side-by-side `8x8` Karatsuba);
+//! 3. (the Keccak GKR verifier is [`crate::keccak_gkr`]);
 //! 4. [`FinalMleLayout`]: 10-step binary-tree `final_mle` evaluation;
 //! 5. [`Layer0BaseFoldLayout`] & [`Layer1BaseFoldLayout`]: the affine BaseFold
 //!    `lo + (alpha + x + beta y)(lo + hi)` with the in-circuit Frobenius twiddle recurrence
@@ -11,63 +11,8 @@
 
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::Field;
-use dsig_field::keccak::{PI_SRC, RC, RHO};
-use dsig_slab::SegId;
 
-use crate::structured::{LaneRef, LinkRangeRule, RowBinExtLin, RowBinExtRegion, RowBinExtTerm};
-
-/// Unpacked view of a non-mixed `TurboShake12` [`dsig_keccak_gkr::GkrProof`] decoded from canonical
-/// `to_bytes()` wire representation.
-#[derive(Clone, Debug)]
-pub struct UnpackedGkrLayer {
-    pub main: Vec<BinExt>,
-    pub finals: [BinExt; 3],
-    pub wiring: Vec<BinExt>,
-    pub below: BinExt,
-}
-
-#[derive(Clone, Debug)]
-pub struct UnpackedGkrProof {
-    pub log_instances: usize,
-    pub top: BinExt,
-    pub layers: Vec<UnpackedGkrLayer>,
-}
-
-/// Unpack a `TurboShake12` `GkrProof` from its canonical byte encoding.
-pub fn unpack_turboshake12_gkr_proof(proof: &dsig_keccak_gkr::GkrProof) -> Option<UnpackedGkrProof> {
-    let bytes = proof.to_bytes();
-    if bytes.len() < 2 || bytes[0] != 1 {
-        return None;
-    }
-    let log_instances = bytes[1] as usize;
-    let n = 11 + log_instances;
-    let mut rest = &bytes[2..];
-    let mut take = |count: usize| -> Option<Vec<BinExt>> {
-        let (head, tail) = rest.split_at_checked(count * dsig_binfield::BIN_EXT_BYTES)?;
-        rest = tail;
-        Some(
-            head.chunks_exact(dsig_binfield::BIN_EXT_BYTES)
-                .map(|c| BinExt::from_bytes(c.try_into().unwrap()))
-                .collect(),
-        )
-    };
-    let top = take(1)?[0];
-    let mut layers = Vec::with_capacity(12);
-    for _ in 0..12 {
-        let main = take(2 * n)?;
-        let fin_v = take(3)?;
-        let wiring = take(2 * 11)?;
-        let below = take(1)?[0];
-        layers.push(UnpackedGkrLayer { main, finals: [fin_v[0], fin_v[1], fin_v[2]], wiring, below });
-    }
-    if !rest.is_empty() {
-        return None;
-    }
-    Some(UnpackedGkrProof { log_instances, top, layers })
-}
-
-/// Bit positions that can ever be set in any FIPS 202 `Keccak-f[1600]` round constant `RC[0..24]`.
-pub const KECCAK_RC_BITS: [usize; 7] = [0, 1, 3, 7, 15, 31, 63];
+use crate::structured::{LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm};
 
 /// Compute `(s_tab[0..64], t_tab[0..5])` matching `RingFrobCoeffs::new(&pows)` directly via
 /// Euler's trace-dual identities.
@@ -330,6 +275,59 @@ pub fn fill_sumcheck_gruen_boundary(seg_words: &mut [u64], lane: usize, final_cl
     RowBinExtRegion::write_slot(seg_words, 3, lane, 4, BinExt::ZERO);
     RowBinExtRegion::write_slot(seg_words, 3, lane, 5, diff);
     RowBinExtRegion::write_slot(seg_words, 3, lane, 6, BinExt::ZERO);
+}
+
+/// Emit 3 `RowBinExtRow`s enforcing `count` chained degree-3 monomial rounds `[c0, c2, c3]`
+/// (`c1 = claim + c2 + c3`, next claim `c0 + r (c1 + r (c2 + r c3))`: the Keccak GKR positions).
+///
+/// Lane `l` holds: `0: claim, 1: c0, 2: c2, 3: c3, 4: r, 5: t = r c3, 6: u = r (c2 + t)` (`slot 7` free).
+/// Writes `next_claim` into `Shift(+1)` `slot 0`.
+pub fn emit_sumcheck_deg3_monomial_rows(reg: &mut RowBinExtRegion, start: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    reg.push_mul(start, count, RowBinExtLin::same(4), RowBinExtLin::same(3), RowBinExtLin::same(5));
+    reg.push_mul(start, count, RowBinExtLin::same(4), RowBinExtLin::same(2).with_same(5), RowBinExtLin::same(6));
+    reg.push_mul(
+        start,
+        count,
+        RowBinExtLin::same(4),
+        RowBinExtLin::same(0).with_same(2).with_same(3).with_same(6),
+        RowBinExtLin::same(1).with_term(RowBinExtTerm::shifted(0, 0, 1)),
+    );
+}
+
+/// Fill `count` chained degree-3 monomial `[c0, c2, c3]` rounds starting at `start`, returning `f_final`.
+pub fn fill_sumcheck_deg3_monomial(
+    seg_words: &mut [u64],
+    start: usize,
+    init_claim: BinExt,
+    rounds: &[[BinExt; 3]],
+    challenges: &[BinExt],
+) -> BinExt {
+    assert_eq!(rounds.len(), challenges.len());
+    let mut claim = init_claim;
+    for (k, (&[c0, c2, c3], &r)) in rounds.iter().zip(challenges).enumerate() {
+        let t = r * c3;
+        let u = r * (c2 ^ t);
+        let next = c0 ^ r * (claim ^ c2 ^ c3 ^ u);
+        for (slot, v) in [claim, c0, c2, c3, r, t, u].into_iter().enumerate() {
+            RowBinExtRegion::write_slot(seg_words, 3, start + k, slot, v);
+        }
+        claim = next;
+    }
+    RowBinExtRegion::write_slot(seg_words, 3, start + rounds.len(), 0, claim);
+    claim
+}
+
+/// Write a boundary lane terminating a degree-3 monomial chain (`final_claim` in `slot 0`) and
+/// starting the next (`next_init` in `Shift(+1)` `slot 0`).
+pub fn fill_sumcheck_deg3_monomial_boundary(seg_words: &mut [u64], lane: usize, final_claim: BinExt, next_init: BinExt) {
+    RowBinExtRegion::write_slot(seg_words, 3, lane, 0, final_claim);
+    RowBinExtRegion::write_slot(seg_words, 3, lane, 1, next_init);
+    for slot in 2..7 {
+        RowBinExtRegion::write_slot(seg_words, 3, lane, slot, BinExt::ZERO);
+    }
 }
 
 /// Emit 4 `RowBinExtRow`s enforcing `count` chained degree-3 Lagrange rounds (`[p0, p2, p3]`).
@@ -939,1170 +937,6 @@ impl SumcheckHighDegLayout {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 3. KeccakGkrLayout: 100% power-of-2 aligned 12-layer TurboShake12 verifier (`~330` rows, `1,024` lanes)
-// ------------------------------------------------------------------------------------------------
-
-pub const KECCAK_GKR_LAYERS: usize = 12;
-pub const KECCAK_GKR_STRIDE: usize = 16;
-
-/// Inputs for one layer (`l_idx in 0..12`, GKR layer `12 - l_idx`, `RC[23 - l_idx]`) of [`KeccakGkrLayout`].
-#[derive(Clone, Debug)]
-pub struct KeccakLayerInputs {
-    pub rx: [BinExt; 11],
-    pub rho_x: [BinExt; 11],
-    pub ru: [BinExt; 11],
-    pub gamma: BinExt,
-    pub finals: [BinExt; 3],
-    pub claim_in: BinExt,
-    pub main_init: BinExt,
-    pub main_final: BinExt,
-    pub wire_init: BinExt,
-    pub wire_final: BinExt,
-    pub below: BinExt,
-}
-
-fn keccak_used_rotations() -> Vec<usize> {
-    let mut used = [false; 64];
-    for &rot in &RHO {
-        let r = rot as usize;
-        used[r] = true;
-        used[(r + 1) & 63] = true;
-    }
-    (0..64).filter(|&r| used[r]).collect()
-}
-
-/// 100% power-of-2 aligned 12-layer `TurboShake12` Keccak-GKR verifier (`<= 1,024` lanes, `<= 335` rows,
-/// `<= 4` terms per row) using side-by-side `K_EQ3` (`64`-aligned), `K_KARAT` (`32`-aligned),
-/// `K_EQ25` (`32`-aligned), and materialized `c_lo`/`hi_rot`/`c_u`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeccakGkrLayout {
-    /// Must be a multiple of `64` inside its `RowBinExtRegion`.
-    pub base_lane: usize,
-    pub seg: SegId,
-    /// Fixed lane/slot holding `nz_bit` (`0` at genesis, `1` at `height >= 1`).
-    pub nz_bit_lane: usize,
-    pub nz_bit_slot: u32,
-}
-
-// Fixed relative lane offsets inside `KeccakGkrLayout` (all power-of-2 aligned!).
-const KG_IN_OFF: usize = 0;       // 11 * 16 = 176 lanes (`0..176`, inputs + iota + chi + wire_check)
-const KG_EQ3_OFF: usize = 192;    // 64 lanes (`192..256`, 4 tables side-by-side: X_lo, X_hi, U_lo, U_hi)
-const KG_KARAT_OFF: usize = 256;  // 6 * 32 = 192 lanes (`256..448`: 4*32 Karat prods + 2*32 materialized c_lo/c_hi)
-const KG_EQ25_OFF: usize = 448;   // 5 * 32 = 160 lanes (`448..608`: 1*32 inputs + 4*32 E_lane_x/E_lane_u)
-const KG_HIROT_PACKED: usize = 176; // 16 lanes (`176..192`: materialized `hi_rot[0..8]`)
-const KG_CU_PACKED: usize = 608;    // 16 lanes (`608..624`: materialized `c_u[0..5]`)
-const KG_ZTW_PACKED: usize = 624;   // 26 * 16 = 416 lanes (`624..1040`: Z, T, W)
-
-impl KeccakGkrLayout {
-    pub const NUM_LANES: usize = KG_ZTW_PACKED + 26 * 16; // 1,040 lanes!
-
-    /// Slot `(lane, slot)` for each input block `blk in 0..7`, `slot in 0..8`, `l_idx in 0..12`.
-    pub fn input_loc(&self, blk: usize, slot: usize, l_idx: usize) -> (usize, usize) {
-        (self.base_lane + KG_IN_OFF + blk * 16 + l_idx, slot)
-    }
-
-    /// Emit the 6 `LinkRangeRule`s feeding `K_EQ3` and `K_EQ25` inputs from `K_IN` (`count = 12`).
-    pub fn emit_input_links(&self, out: &mut Vec<LinkRangeRule>) {
-        let b = self.base_lane;
-        let link3 = |src_l: usize, src_s: usize, dst_l: usize| -> LinkRangeRule {
-            let mut pairs = Vec::with_capacity(15);
-            for k in 0..3usize {
-                for limb in 0..5usize {
-                    pairs.push(((src_s + k) * 8 + limb, k * 8 + limb));
-                }
-            }
-            LinkRangeRule {
-                src_seg: self.seg,
-                src_word_base: src_l * 64,
-                src_stride_log: 6,
-                dst_seg: self.seg,
-                dst_word_base: dst_l * 64,
-                dst_stride_log: 6,
-                count: KECCAK_GKR_LAYERS,
-                word_pairs: pairs,
-            }
-        };
-        // `K_EQ3`: X_lo (`rho_x[0..3]` at blk 2 s 0..3), X_hi (`rho_x[3..6]` at blk 2 s 3..6),
-        //          U_lo (`ru[0..3]` at blk 4 s 0..3), U_hi (`ru[3..6]` at blk 4 s 3..6).
-        out.push(link3(b + 2 * 16, 0, b + KG_EQ3_OFF));
-        out.push(link3(b + 2 * 16, 3, b + KG_EQ3_OFF + 16));
-        out.push(link3(b + 4 * 16, 0, b + KG_EQ3_OFF + 32));
-        out.push(link3(b + 4 * 16, 3, b + KG_EQ3_OFF + 48));
-
-        // `K_EQ25`: `rho_x[6..11]` (blk 2 s 6..8 + blk 3 s 0..3) -> `KG_EQ25_OFF + 0..12`,
-        //           `ru[6..11]` (blk 4 s 6..8 + blk 5 s 0..3) -> `KG_EQ25_OFF + 16..28`.
-        for (src_blk_lo, dst_off) in [(2usize, 0usize), (4usize, 16usize)] {
-            let mut p_lo = Vec::with_capacity(10);
-            for k in 0..2usize {
-                for limb in 0..5usize {
-                    p_lo.push(((6 + k) * 8 + limb, k * 8 + limb));
-                }
-            }
-            out.push(LinkRangeRule {
-                src_seg: self.seg,
-                src_word_base: (b + src_blk_lo * 16) * 64,
-                src_stride_log: 6,
-                dst_seg: self.seg,
-                dst_word_base: (b + KG_EQ25_OFF + dst_off) * 64,
-                dst_stride_log: 6,
-                count: KECCAK_GKR_LAYERS,
-                word_pairs: p_lo,
-            });
-            let mut p_hi = Vec::with_capacity(15);
-            for k in 0..3usize {
-                for limb in 0..5usize {
-                    p_hi.push((k * 8 + limb, (2 + k) * 8 + limb));
-                }
-            }
-            out.push(LinkRangeRule {
-                src_seg: self.seg,
-                src_word_base: (b + (src_blk_lo + 1) * 16) * 64,
-                src_stride_log: 6,
-                dst_seg: self.seg,
-                dst_word_base: (b + KG_EQ25_OFF + dst_off) * 64,
-                dst_stride_log: 6,
-                count: KECCAK_GKR_LAYERS,
-                word_pairs: p_hi,
-            });
-        }
-    }
-
-    pub fn emit_rows(&self, reg: &mut RowBinExtRegion) {
-        assert_eq!(reg.seg, self.seg);
-        assert!(self.base_lane.is_multiple_of(64));
-        let base = self.base_lane;
-        let nz = RowBinExtLin::zero().with_term(RowBinExtTerm {
-            slot: self.nz_bit_slot,
-            frob: 0,
-            gf64_word: None,
-            lane_ref: LaneRef::Fixed(self.nz_bit_lane as u32),
-        });
-
-        // Helper: `RowBinExtLin` referencing `(abs_off_from_base, slot)` relative to `base`.
-        let abs_ref = |off: usize, sl: u32| -> RowBinExtLin {
-            if off == 0 {
-                RowBinExtLin::same(sl)
-            } else {
-                RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(sl, 0, off as i32))
-            }
-        };
-        let emit_mul_at = |reg: &mut RowBinExtRegion, dst_off: usize, cnt: usize, dst_sl: u32, a: &RowBinExtLin, b: &RowBinExtLin| {
-            let d = -(dst_off as i32);
-            reg.push_mul(base + dst_off, cnt, shift_lin(a, d), shift_lin(b, d), RowBinExtLin::same(dst_sl));
-        };
-        let emit_lin_at = |reg: &mut RowBinExtRegion, dst_off: usize, cnt: usize, dst_sl: u32, rhs: &RowBinExtLin| {
-            let d = -(dst_off as i32);
-            reg.push_lin(base + dst_off, cnt, shift_lin(rhs, d).with_term(RowBinExtTerm::same(dst_sl)));
-        };
-
-        // --- 1. `K_IN` + `iota_eval` + `ChiGate::eval` (`11` blocks of `16`, `active_count = 12`) ---
-        let rx: [RowBinExtLin; 11] = core::array::from_fn(|i| {
-            if i < 8 { abs_ref(0, i as u32) } else { abs_ref(16, (i - 8) as u32) }
-        });
-        let gamma = abs_ref(16, 3);
-        let g2 = RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(3, 1, 16));
-        let finals = [abs_ref(16, 4), abs_ref(16, 5), abs_ref(16, 6)];
-        let claim_in = abs_ref(16, 7);
-        let main_init = abs_ref(3 * 16, 3);
-        let main_final = abs_ref(3 * 16, 4);
-        let wire_final = abs_ref(3 * 16, 6);
-        let below = abs_ref(3 * 16, 7);
-        let rc_bits: [RowBinExtLin; 7] = core::array::from_fn(|i| abs_ref(6 * 16, i as u32));
-
-        let mut in_cur = 7 * 8usize;
-        let mut alloc_in = || -> (usize, u32) {
-            let idx = in_cur;
-            in_cur += 1;
-            ((idx / 8) * 16, (idx % 8) as u32)
-        };
-        let mut pref_1: Vec<RowBinExtLin> = Vec::with_capacity(7);
-        pref_1.push(RowBinExtLin::constant(BinExt::ONE));
-        pref_1.push(rx[0].clone());
-        for k in 2..=6 {
-            let (off, sl) = alloc_in();
-            emit_mul_at(reg, off, 12, sl, &pref_1[k - 1], &rx[k - 1]);
-            pref_1.push(abs_ref(off, sl));
-        }
-        let mut suff_0 = vec![RowBinExtLin::zero(); 11];
-        suff_0[10] = RowBinExtLin::constant(BinExt::ONE).xor_with(&rx[10]);
-        for k in (0..10).rev() {
-            let (off, sl) = alloc_in();
-            let one_rx = RowBinExtLin::constant(BinExt::ONE).xor_with(&rx[k]);
-            emit_mul_at(reg, off, 12, sl, &suff_0[k + 1], &one_rx);
-            suff_0[k] = abs_ref(off, sl);
-        }
-        let mut iota = RowBinExtLin::zero();
-        for k in 0..7 {
-            let (oe, se) = alloc_in();
-            emit_mul_at(reg, oe, 12, se, &pref_1[k], &suff_0[k]);
-            let (or, sr) = alloc_in();
-            emit_mul_at(reg, or, 12, sr, &rc_bits[k], &abs_ref(oe, se));
-            iota = iota.xor_with(&abs_ref(or, sr));
-        }
-        // Check `nz * (main_init ^ claim_in ^ iota) == 0`.
-        let main_diff = main_init.xor_with(&claim_in).xor_with(&iota);
-        reg.push_mul(base + 6 * 16, 12, nz.clone(), shift_lin(&main_diff, -(6 * 16)), RowBinExtLin::zero());
-
-        // `ChiGate::eval`: `finals[1] * finals[2]` in `(6*16, slot 7)`.
-        emit_mul_at(reg, 6 * 16, 12, 7, &finals[1], &finals[2]);
-        let chi_diff = main_final.xor_with(&finals[0]).xor_with(&finals[2]).xor_with(&abs_ref(6 * 16, 7));
-        reg.push_mul(base + 6 * 16, 12, nz.clone(), shift_lin(&chi_diff, -(6 * 16)), RowBinExtLin::zero());
-
-        // --- 2. `K_EQ3` (`64` lanes at `KG_EQ3_OFF`: X_lo, X_hi, U_lo, U_hi in parallel, `5` rows!) ---
-        // Each lane holds `slots 0, 1, 2 = v0, v1, v2`; computes `slot 3 = m01`, `slots 4..8 = hi[0..4]`.
-        reg.push_mul(base + KG_EQ3_OFF, 64, RowBinExtLin::same(0), RowBinExtLin::same(1), RowBinExtLin::same(3));
-        let e2_same = [
-            RowBinExtLin::constant(BinExt::ONE)
-                .with_term(RowBinExtTerm::same(0))
-                .with_term(RowBinExtTerm::same(1))
-                .with_term(RowBinExtTerm::same(3)),
-            RowBinExtLin::same(0).with_term(RowBinExtTerm::same(3)),
-            RowBinExtLin::same(1).with_term(RowBinExtTerm::same(3)),
-            RowBinExtLin::same(3),
-        ];
-        for u in 0..4usize {
-            reg.push_mul(base + KG_EQ3_OFF, 64, e2_same[u].clone(), RowBinExtLin::same(2), RowBinExtLin::same((4 + u) as u32));
-        }
-
-        // --- 3. `K_KARAT` (`c_lo` at `0..12`, `c_hi` at `16..28` in `32`-aligned blocks at `KG_KARAT_OFF`) ---
-        // Relative to `KG_KARAT_OFF` (offset 0 for `c_lo`, +16 for `c_hi`):
-        // `X` is at `KG_EQ3_OFF` (`shift = KG_EQ3_OFF - KG_KARAT_OFF = -64`),
-        // `U` is at `KG_EQ3_OFF + 32` (`shift = -32`).
-        let eq3_of = |off: usize| -> [RowBinExtLin; 8] {
-            let v0 = abs_ref(off, 0);
-            let v1 = abs_ref(off, 1);
-            let m01 = abs_ref(off, 3);
-            let hi = [abs_ref(off, 4), abs_ref(off, 5), abs_ref(off, 6), abs_ref(off, 7)];
-            let e2_0 = RowBinExtLin::constant(BinExt::ONE).xor_with(&v0).xor_with(&v1).xor_with(&m01);
-            let e2_1 = v0.xor_with(&m01);
-            let e2_2 = v1.xor_with(&m01);
-            let e2_3 = m01;
-            [
-                e2_0.xor_with(&hi[0]),
-                e2_1.xor_with(&hi[1]),
-                e2_2.xor_with(&hi[2]),
-                e2_3.xor_with(&hi[3]),
-                hi[0].clone(),
-                hi[1].clone(),
-                hi[2].clone(),
-                hi[3].clone(),
-            ]
-        };
-        let x_eq3 = eq3_of(KG_EQ3_OFF);
-        let u_eq3 = eq3_of(KG_EQ3_OFF + 32);
-        let u_rev: [RowBinExtLin; 8] = core::array::from_fn(|i| u_eq3[7 - i].clone());
-
-        let mut k_next = 0usize;
-        let c_lin = karatsuba_lin_strided(&x_eq3, &u_rev, reg, base, KG_KARAT_OFF, 32, 32, &mut k_next);
-        debug_assert_eq!(k_next, 27);
-        // Materialize `c_lo[0..15]` (at `0..12`) and `c_hi[0..15]` (at `16..28`) into blocks `4, 5` of `KG_KARAT_OFF` (`15` rows!).
-        let c_mat_off = KG_KARAT_OFF + 4 * 32;
-        for d in 0..15usize {
-            let dst_off = c_mat_off + (d / 8) * 32;
-            let dst_sl = (d % 8) as u32;
-            emit_lin_at(reg, dst_off, 32, dst_sl, &c_lin[d]);
-        }
-        // Materialize `hi_rot[0..8]` into `KG_HIROT_PACKED` (`16` lanes, `active_count = 12`, `8` linear rows).
-        // `c_hi[d]` is at `c_mat_off + 16 + (d/8)*32`, `slot d%8`!
-        let c_lo_ref = |d: usize| abs_ref(c_mat_off + (d / 8) * 32, (d % 8) as u32);
-        let c_hi_ref = |d: usize| abs_ref(c_mat_off + 16 + (d / 8) * 32, (d % 8) as u32);
-        for r in 0..8usize {
-            let hr = if r == 0 { c_hi_ref(7) } else { c_hi_ref(7 + r).xor_with(&c_hi_ref(r - 1)) };
-            emit_lin_at(reg, KG_HIROT_PACKED, 12, r as u32, &hr);
-        }
-        let hi_rot_ref = |r: usize| abs_ref(KG_HIROT_PACKED, r as u32);
-
-        // --- 4. `K_EQ25` (`E_lane_x` at `0..12`, `E_lane_u` at `16..28` in `32`-aligned blocks at `KG_EQ25_OFF`) ---
-        // Block 0 (`KG_EQ25_OFF`): `slots 0..5 = v0..v4`, `slot 5 = m01`, `slot 6 = m34`, `slot 7 = q24`.
-        // Block 1 (`+32`): `slots 0..4 = hi[0..4]` (eq3), `slots 4..8 = q0[0..4]`.
-        // Block 2 (`+64`): `slots 0..4 = q0[4..8]`, `slots 4..8 = q1[0..4]`.
-        // Block 3 (`+96`): `slots 0..4 = q1[4..8]`, `slots 4..8 = q2[0..4]`.
-        // Block 4 (`+128`): `slots 0..4 = q2[4..8]` (`4` spare slots).
-        let eq25_v: [RowBinExtLin; 5] = core::array::from_fn(|i| abs_ref(KG_EQ25_OFF, i as u32));
-        emit_mul_at(reg, KG_EQ25_OFF, 32, 5, &eq25_v[0], &eq25_v[1]);
-        let m01_25 = abs_ref(KG_EQ25_OFF, 5);
-        let e2_25 = [
-            RowBinExtLin::constant(BinExt::ONE).xor_with(&eq25_v[0]).xor_with(&eq25_v[1]).xor_with(&m01_25),
-            eq25_v[0].xor_with(&m01_25),
-            eq25_v[1].xor_with(&m01_25),
-            m01_25,
-        ];
-        for u in 0..4usize {
-            emit_mul_at(reg, KG_EQ25_OFF + 32, 32, u as u32, &e2_25[u], &eq25_v[2]);
-        }
-        let lo_25: [RowBinExtLin; 8] = core::array::from_fn(|u| {
-            if u < 4 {
-                e2_25[u].xor_with(&abs_ref(KG_EQ25_OFF + 32, u as u32))
-            } else {
-                abs_ref(KG_EQ25_OFF + 32, (u - 4) as u32)
-            }
-        });
-        emit_mul_at(reg, KG_EQ25_OFF, 32, 6, &eq25_v[3], &eq25_v[4]);
-        let m34 = abs_ref(KG_EQ25_OFF, 6);
-        let hi0 = RowBinExtLin::constant(BinExt::ONE).xor_with(&eq25_v[3]).xor_with(&eq25_v[4]).xor_with(&m34);
-        let hi1 = eq25_v[3].xor_with(&m34);
-        let hi2 = eq25_v[4].xor_with(&m34);
-        let hi3 = m34;
-
-        let q_slot = |idx: usize| -> (usize, u32) {
-            // idx 0..24 maps to slots 4..28 across blocks 1..5 (`+32 .. +160`), idx 24 maps to `(KG_EQ25_OFF, 7)`.
-            if idx == 24 {
-                (KG_EQ25_OFF, 7)
-            } else {
-                let s_abs = 4 + idx;
-                (KG_EQ25_OFF + (1 + s_abs / 8) * 32, (s_abs % 8) as u32)
-            }
-        };
-        for u in 0..8usize {
-            let (o0, s0) = q_slot(u);
-            emit_mul_at(reg, o0, 32, s0, &lo_25[u], &hi0);
-            let (o1, s1) = q_slot(8 + u);
-            emit_mul_at(reg, o1, 32, s1, &lo_25[u], &hi1);
-            let (o2, s2) = q_slot(16 + u);
-            emit_mul_at(reg, o2, 32, s2, &lo_25[u], &hi2);
-        }
-        let (o24, s24) = q_slot(24);
-        emit_mul_at(reg, o24, 32, s24, &lo_25[0], &hi3);
-
-        let e_lane_x: [RowBinExtLin; 25] = core::array::from_fn(|i| {
-            let (o, s) = q_slot(i);
-            abs_ref(o, s)
-        });
-        let e_lane_u: [RowBinExtLin; 25] = core::array::from_fn(|i| {
-            let (o, s) = q_slot(i);
-            abs_ref(o + 16, s)
-        });
-
-        // --- 5. Materialize `c_u[0..5]` into `KG_CU_PACKED` (`5` linear rows) ---
-        for x in 0..5usize {
-            let cu_x = e_lane_u[x]
-                .xor_with(&e_lane_u[x + 5])
-                .xor_with(&e_lane_u[x + 10])
-                .xor_with(&e_lane_u[x + 15])
-                .xor_with(&e_lane_u[x + 20]);
-            emit_lin_at(reg, KG_CU_PACKED, 12, x as u32, &cu_x);
-        }
-        let c_u: [RowBinExtLin; 5] = core::array::from_fn(|x| abs_ref(KG_CU_PACKED, x as u32));
-
-        // --- 6. `Z_shift[43]` (`81` muls), `T[25]` (`50` muls), `eg1+eg2+W_b*T` (`75` muls) in `KG_ZTW_PACKED` (`26 * 16`) ---
-        let mut ztw_cur = 0usize;
-        let mut alloc_ztw = || -> (usize, u32) {
-            let idx = ztw_cur;
-            ztw_cur += 1;
-            (KG_ZTW_PACKED + (idx / 8) * 16, (idx % 8) as u32)
-        };
-
-        let used_rots = keccak_used_rotations();
-        let mut z_shift: Vec<Option<RowBinExtLin>> = vec![None; 64];
-        for &r in &used_rots {
-            let r_lo = r & 7;
-            let r_hi = r >> 3;
-            let (o0, s0) = alloc_ztw();
-            emit_mul_at(reg, o0, 12, s0, &c_lo_ref(7 + r_lo), &hi_rot_ref(r_hi));
-            if r_lo == 0 {
-                z_shift[r] = Some(abs_ref(o0, s0));
-            } else {
-                let (o1, s1) = alloc_ztw();
-                emit_mul_at(reg, o1, 12, s1, &c_lo_ref(r_lo - 1), &hi_rot_ref((r_hi + 1) & 7));
-                z_shift[r] = Some(abs_ref(o0, s0).xor_with(&abs_ref(o1, s1)));
-            }
-        }
-
-        let mut t_vec: Vec<RowBinExtLin> = Vec::with_capacity(25);
-        for src in 0..25usize {
-            let x = src % 5;
-            let rot = RHO[src] as usize;
-            let u0 = e_lane_u[src].xor_with(&c_u[(x + 4) % 5]);
-            let u1 = &c_u[(x + 1) % 5];
-            let (o0, s0) = alloc_ztw();
-            emit_mul_at(reg, o0, 12, s0, &u0, z_shift[rot].as_ref().unwrap());
-            let (o1, s1) = alloc_ztw();
-            emit_mul_at(reg, o1, 12, s1, u1, z_shift[(rot + 1) & 63].as_ref().unwrap());
-            t_vec.push(abs_ref(o0, s0).xor_with(&abs_ref(o1, s1)));
-        }
-
-        let mut eg1 = Vec::with_capacity(25);
-        let mut eg2 = Vec::with_capacity(25);
-        for i in 0..25 {
-            let (o1, s1) = alloc_ztw();
-            emit_mul_at(reg, o1, 12, s1, &gamma, &e_lane_x[i]);
-            eg1.push(abs_ref(o1, s1));
-            let (o2, s2) = alloc_ztw();
-            emit_mul_at(reg, o2, 12, s2, &g2, &e_lane_x[i]);
-            eg2.push(abs_ref(o2, s2));
-        }
-
-        let mut w_eval = RowBinExtLin::zero();
-        for b_lane in 0..25usize {
-            let (x, y) = (b_lane % 5, b_lane / 5);
-            let p1 = (x + 4) % 5 + 5 * y;
-            let p2 = (x + 3) % 5 + 5 * y;
-            let wb = e_lane_x[b_lane].xor_with(&eg1[p1]).xor_with(&eg2[p2]);
-            let (od, sd) = alloc_ztw();
-            emit_mul_at(reg, od, 12, sd, &wb, &t_vec[PI_SRC[b_lane]]);
-            w_eval = w_eval.xor_with(&abs_ref(od, sd));
-        }
-        // Final `w_eval * below == wire_final` gated by `nz_bit`.
-        let (ow, sw) = alloc_ztw();
-        emit_mul_at(reg, ow, 12, sw, &w_eval, &below);
-        let wire_diff = wire_final.xor_with(&abs_ref(ow, sw));
-        reg.push_mul(base + ow, 12, nz, shift_lin(&wire_diff, -(ow as i32)), RowBinExtLin::zero());
-        debug_assert!(ztw_cur <= 26 * 8);
-    }
-
-    /// Fill all witness slots for all 12 layers inside `seg_words`.
-    pub fn fill(&self, seg_words: &mut [u64], layers: &[KeccakLayerInputs; KECCAK_GKR_LAYERS]) {
-        let base = self.base_lane;
-        let used_rots = keccak_used_rotations();
-
-        for (l_idx, inp) in layers.iter().enumerate() {
-            let set = |seg_words: &mut [u64], lane_off: usize, sl: usize, v: BinExt| {
-                RowBinExtRegion::write_slot(seg_words, 3, base + lane_off + l_idx, sl, v);
-            };
-            // 1. Inputs & iota & chi.
-            for i in 0..8 {
-                set(seg_words, 0, i, inp.rx[i]);
-                set(seg_words, 2 * 16, i, inp.rho_x[i]);
-                set(seg_words, 4 * 16, i, inp.ru[i]);
-            }
-            for i in 0..3 {
-                set(seg_words, 16, i, inp.rx[8 + i]);
-                set(seg_words, 3 * 16, i, inp.rho_x[8 + i]);
-                set(seg_words, 5 * 16, i, inp.ru[8 + i]);
-            }
-            set(seg_words, 16, 3, inp.gamma);
-            set(seg_words, 16, 4, inp.finals[0]);
-            set(seg_words, 16, 5, inp.finals[1]);
-            set(seg_words, 16, 6, inp.finals[2]);
-            set(seg_words, 16, 7, inp.claim_in);
-            set(seg_words, 3 * 16, 3, inp.main_init);
-            set(seg_words, 3 * 16, 4, inp.main_final);
-            set(seg_words, 3 * 16, 5, inp.wire_init);
-            set(seg_words, 3 * 16, 6, inp.wire_final);
-            set(seg_words, 3 * 16, 7, inp.below);
-
-            let rc = RC[23 - l_idx];
-            let rc_bits: [BinExt; 7] = core::array::from_fn(|k| BinExt::from_bit(((rc >> KECCAK_RC_BITS[k]) & 1) == 1));
-            for k in 0..7 {
-                set(seg_words, 6 * 16, k, rc_bits[k]);
-            }
-            set(seg_words, 6 * 16, 7, inp.finals[1] * inp.finals[2]);
-
-            let mut in_cur = 7 * 8usize;
-            let mut put_in = |seg_words: &mut [u64], v: BinExt| {
-                let idx = in_cur;
-                in_cur += 1;
-                set(seg_words, (idx / 8) * 16, idx % 8, v);
-                v
-            };
-            let mut pref_1 = [BinExt::ONE; 7];
-            pref_1[1] = inp.rx[0];
-            for k in 2..=6 {
-                pref_1[k] = put_in(seg_words, pref_1[k - 1] * inp.rx[k - 1]);
-            }
-            let mut suff_0 = [BinExt::ZERO; 11];
-            suff_0[10] = BinExt::ONE ^ inp.rx[10];
-            for k in (0..10).rev() {
-                suff_0[k] = put_in(seg_words, suff_0[k + 1] * (BinExt::ONE ^ inp.rx[k]));
-            }
-            for k in 0..7 {
-                let ej_k = put_in(seg_words, pref_1[k] * suff_0[k]);
-                put_in(seg_words, rc_bits[k] * ej_k);
-            }
-
-            // 2. K_EQ3 (4 tables at `KG_EQ3_OFF + {0, 16, 32, 48}`).
-            let fill_eq3 = |seg_words: &mut [u64], off: usize, v: [BinExt; 3]| -> [BinExt; 8] {
-                set(seg_words, off, 0, v[0]);
-                set(seg_words, off, 1, v[1]);
-                set(seg_words, off, 2, v[2]);
-                let m01 = v[0] * v[1];
-                set(seg_words, off, 3, m01);
-                let e2 = [BinExt::ONE ^ v[0] ^ v[1] ^ m01, v[0] ^ m01, v[1] ^ m01, m01];
-                let mut hi = [BinExt::ZERO; 4];
-                for u in 0..4 {
-                    hi[u] = e2[u] * v[2];
-                    set(seg_words, off, 4 + u, hi[u]);
-                }
-                [e2[0] ^ hi[0], e2[1] ^ hi[1], e2[2] ^ hi[2], e2[3] ^ hi[3], hi[0], hi[1], hi[2], hi[3]]
-            };
-            let x_lo = fill_eq3(seg_words, KG_EQ3_OFF, [inp.rho_x[0], inp.rho_x[1], inp.rho_x[2]]);
-            let x_hi = fill_eq3(seg_words, KG_EQ3_OFF + 16, [inp.rho_x[3], inp.rho_x[4], inp.rho_x[5]]);
-            let u_lo = fill_eq3(seg_words, KG_EQ3_OFF + 32, [inp.ru[0], inp.ru[1], inp.ru[2]]);
-            let u_hi = fill_eq3(seg_words, KG_EQ3_OFF + 48, [inp.ru[3], inp.ru[4], inp.ru[5]]);
-
-            // 3. K_KARAT (`c_lo` at `+0`, `c_hi` at `+16`) + materialized `c_lo, c_hi, hi_rot`.
-            let u_lo_rev: [BinExt; 8] = core::array::from_fn(|i| u_lo[7 - i]);
-            let u_hi_rev: [BinExt; 8] = core::array::from_fn(|i| u_hi[7 - i]);
-            let mut k_next = 0usize;
-            let c_lo = karatsuba_fill_strided(&x_lo, &u_lo_rev, seg_words, base + KG_KARAT_OFF + l_idx, 32, &mut k_next);
-            k_next = 0;
-            let c_hi = karatsuba_fill_strided(&x_hi, &u_hi_rev, seg_words, base + KG_KARAT_OFF + 16 + l_idx, 32, &mut k_next);
-
-            let c_mat_off = KG_KARAT_OFF + 4 * 32;
-            for d in 0..15 {
-                set(seg_words, c_mat_off + (d / 8) * 32, d % 8, c_lo[d]);
-                set(seg_words, c_mat_off + 16 + (d / 8) * 32, d % 8, c_hi[d]);
-            }
-            let hi_rot: [BinExt; 8] = core::array::from_fn(|r| if r == 0 { c_hi[7] } else { c_hi[7 + r] ^ c_hi[r - 1] });
-            for r in 0..8 {
-                set(seg_words, KG_HIROT_PACKED, r, hi_rot[r]);
-            }
-
-            // 4. K_EQ25 (`E_lane_x` at `+0`, `E_lane_u` at `+16`).
-            let fill_eq25 = |seg_words: &mut [u64], sub_off: usize, v: [BinExt; 5]| -> [BinExt; 25] {
-                for i in 0..5 {
-                    set(seg_words, KG_EQ25_OFF + sub_off, i, v[i]);
-                }
-                let m01 = v[0] * v[1];
-                set(seg_words, KG_EQ25_OFF + sub_off, 5, m01);
-                let e2 = [BinExt::ONE ^ v[0] ^ v[1] ^ m01, v[0] ^ m01, v[1] ^ m01, m01];
-                let mut hi = [BinExt::ZERO; 4];
-                for u in 0..4 {
-                    hi[u] = e2[u] * v[2];
-                    set(seg_words, KG_EQ25_OFF + 32 + sub_off, u, hi[u]);
-                }
-                let lo = [e2[0] ^ hi[0], e2[1] ^ hi[1], e2[2] ^ hi[2], e2[3] ^ hi[3], hi[0], hi[1], hi[2], hi[3]];
-                let m34 = v[3] * v[4];
-                set(seg_words, KG_EQ25_OFF + sub_off, 6, m34);
-                let hi0 = BinExt::ONE ^ v[3] ^ v[4] ^ m34;
-                let hi1 = v[3] ^ m34;
-                let hi2 = v[4] ^ m34;
-                let hi3 = m34;
-                let mut out = [BinExt::ZERO; 25];
-                let write_q = |seg_words: &mut [u64], idx: usize, val: BinExt| {
-                    if idx == 24 {
-                        set(seg_words, KG_EQ25_OFF + sub_off, 7, val);
-                    } else {
-                        let s_abs = 4 + idx;
-                        set(seg_words, KG_EQ25_OFF + (1 + s_abs / 8) * 32 + sub_off, s_abs % 8, val);
-                    }
-                };
-                for u in 0..8 {
-                    out[u] = lo[u] * hi0;
-                    write_q(seg_words, u, out[u]);
-                    out[8 + u] = lo[u] * hi1;
-                    write_q(seg_words, 8 + u, out[8 + u]);
-                    out[16 + u] = lo[u] * hi2;
-                    write_q(seg_words, 16 + u, out[16 + u]);
-                }
-                out[24] = lo[0] * hi3;
-                write_q(seg_words, 24, out[24]);
-                out
-            };
-            let e_lane_x = fill_eq25(seg_words, 0, [inp.rho_x[6], inp.rho_x[7], inp.rho_x[8], inp.rho_x[9], inp.rho_x[10]]);
-            let e_lane_u = fill_eq25(seg_words, 16, [inp.ru[6], inp.ru[7], inp.ru[8], inp.ru[9], inp.ru[10]]);
-
-            // 5. Materialized `c_u[0..5]`.
-            let c_u: [BinExt; 5] = core::array::from_fn(|x| {
-                let v = e_lane_u[x] ^ e_lane_u[x + 5] ^ e_lane_u[x + 10] ^ e_lane_u[x + 15] ^ e_lane_u[x + 20];
-                set(seg_words, KG_CU_PACKED, x, v);
-                v
-            });
-
-            // 6. Z_shift, T, eg1/eg2, W_b * T, w_eval * below.
-            let mut ztw_cur = 0usize;
-            let mut put_ztw = |seg_words: &mut [u64], v: BinExt| {
-                let idx = ztw_cur;
-                ztw_cur += 1;
-                set(seg_words, KG_ZTW_PACKED + (idx / 8) * 16, idx % 8, v);
-                v
-            };
-            let mut z_shift = [BinExt::ZERO; 64];
-            for &r in &used_rots {
-                let r_lo = r & 7;
-                let r_hi = r >> 3;
-                let p0 = put_ztw(seg_words, c_lo[7 + r_lo] * hi_rot[r_hi]);
-                if r_lo == 0 {
-                    z_shift[r] = p0;
-                } else {
-                    let p1 = put_ztw(seg_words, c_lo[r_lo - 1] * hi_rot[(r_hi + 1) & 7]);
-                    z_shift[r] = p0 ^ p1;
-                }
-            }
-            let mut t_vec = [BinExt::ZERO; 25];
-            for src in 0..25usize {
-                let x = src % 5;
-                let rot = RHO[src] as usize;
-                let p0 = put_ztw(seg_words, (e_lane_u[src] ^ c_u[(x + 4) % 5]) * z_shift[rot]);
-                let p1 = put_ztw(seg_words, c_u[(x + 1) % 5] * z_shift[(rot + 1) & 63]);
-                t_vec[src] = p0 ^ p1;
-            }
-            let g2 = inp.gamma.square();
-            let mut eg1 = [BinExt::ZERO; 25];
-            let mut eg2 = [BinExt::ZERO; 25];
-            for i in 0..25 {
-                eg1[i] = put_ztw(seg_words, inp.gamma * e_lane_x[i]);
-                eg2[i] = put_ztw(seg_words, g2 * e_lane_x[i]);
-            }
-            let mut w_eval = BinExt::ZERO;
-            for b_lane in 0..25usize {
-                let (x, y) = (b_lane % 5, b_lane / 5);
-                let p1 = (x + 4) % 5 + 5 * y;
-                let p2 = (x + 3) % 5 + 5 * y;
-                let wb = e_lane_x[b_lane] ^ eg1[p1] ^ eg2[p2];
-                w_eval ^= put_ztw(seg_words, wb * t_vec[PI_SRC[b_lane]]);
-            }
-            put_ztw(seg_words, w_eval * inp.below);
-        }
-
-        // Fill padding lanes `12..16` for power-of-2 aligned `K_EQ3` (`64`), `K_KARAT` (`32`), and `K_EQ25` (`32`)
-        // with zero inputs so their constant-`1` `eq(0, 0) = 1` terms satisfy all rows across the full block!
-        let zero_3 = [BinExt::ZERO; 3];
-        let zero_5 = [BinExt::ZERO; 5];
-        for pad_idx in KECCAK_GKR_LAYERS..16 {
-            let set_p = |seg_words: &mut [u64], lane_off: usize, sl: usize, v: BinExt| {
-                RowBinExtRegion::write_slot(seg_words, 3, base + lane_off + pad_idx, sl, v);
-            };
-            let fill_eq3_p = |seg_words: &mut [u64], off: usize| -> [BinExt; 8] {
-                for s in 0..8 {
-                    set_p(seg_words, off, s, BinExt::ZERO);
-                }
-                let _ = zero_3;
-                [BinExt::ONE, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO]
-            };
-            let x_lo = fill_eq3_p(seg_words, KG_EQ3_OFF);
-            let x_hi = fill_eq3_p(seg_words, KG_EQ3_OFF + 16);
-            let u_lo = fill_eq3_p(seg_words, KG_EQ3_OFF + 32);
-            let u_hi = fill_eq3_p(seg_words, KG_EQ3_OFF + 48);
-            let u_rev: [BinExt; 8] = core::array::from_fn(|i| u_lo[7 - i]);
-            let u_hi_rev: [BinExt; 8] = core::array::from_fn(|i| u_hi[7 - i]);
-            let mut k_next = 0usize;
-            let c_lo = karatsuba_fill_strided(&x_lo, &u_rev, seg_words, base + KG_KARAT_OFF + pad_idx, 32, &mut k_next);
-            k_next = 0;
-            let c_hi = karatsuba_fill_strided(&x_hi, &u_hi_rev, seg_words, base + KG_KARAT_OFF + 16 + pad_idx, 32, &mut k_next);
-            let c_mat_off = KG_KARAT_OFF + 4 * 32;
-            for d in 0..15 {
-                set_p(seg_words, c_mat_off + (d / 8) * 32, d % 8, c_lo[d]);
-                set_p(seg_words, c_mat_off + 16 + (d / 8) * 32, d % 8, c_hi[d]);
-            }
-            for sub_off in [0usize, 16usize] {
-                for i in 0..5 {
-                    set_p(seg_words, KG_EQ25_OFF + sub_off, i, zero_5[i]);
-                }
-                set_p(seg_words, KG_EQ25_OFF + sub_off, 5, BinExt::ZERO);
-                set_p(seg_words, KG_EQ25_OFF + sub_off, 6, BinExt::ZERO);
-                set_p(seg_words, KG_EQ25_OFF + sub_off, 7, BinExt::ZERO);
-                for u in 0..4 {
-                    set_p(seg_words, KG_EQ25_OFF + 32 + sub_off, u, BinExt::ZERO);
-                }
-                // `lo_25[0] = 1, hi0 = 1 -> q[0] = 1`, all other `q[1..24] = 0`.
-                for idx in 0..24 {
-                    let s_abs = 4 + idx;
-                    let val = if idx == 0 { BinExt::ONE } else { BinExt::ZERO };
-                    set_p(seg_words, KG_EQ25_OFF + (1 + s_abs / 8) * 32 + sub_off, s_abs % 8, val);
-                }
-            }
-        }
-    }
-}
-
-/// Single-`LaneKey` SSA `RowBinExtRegion(lane_vars = 4, slot_vars = 9)` 12-layer `TurboShake12`
-/// Keccak-GKR verifier (`16` lanes x `512` slots, active lanes `0..12`, `tail_lane_end = 12`).
-///
-/// Every SSA row `i in 0..KG_SSA_ROWS (408)` enforces `A_i * B_i ^ slot(i) == 0` with `C_i = slot(i)`
-/// alone (zero extra terms in `C_i`!), collapsing the entire `C`-side inner weight across 408 rows
-/// into a single `eq_shifted_range(r_row, rho_slot, 0, 0, 408)` evaluation (`~6` VM lanes instead
-/// of `204` `Dot2` lanes) with ZERO internal `LinkRangeRule`s!
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeccakGkrCompactLayout {
-    pub seg: SegId,
-}
-
-impl KeccakGkrCompactLayout {
-    pub const SLOT_VARS: usize = 9;
-    pub const LANE_VARS: usize = 4;
-    pub const IN_BASE: usize = 448;
-    pub const SLOT_RX: usize = Self::IN_BASE; // 448..459 (11)
-    pub const SLOT_RHO_X: usize = Self::SLOT_RX + 11; // 459..470 (11)
-    pub const SLOT_RU: usize = Self::SLOT_RHO_X + 11; // 470..481 (11)
-    pub const SLOT_GAMMA: usize = Self::SLOT_RU + 11; // 481
-    pub const SLOT_FINALS: usize = Self::SLOT_GAMMA + 1; // 482..485 (3)
-    pub const SLOT_CLAIM_IN: usize = Self::SLOT_FINALS + 3; // 485
-    pub const SLOT_MAIN_INIT: usize = Self::SLOT_CLAIM_IN + 1; // 486
-    pub const SLOT_MAIN_FINAL: usize = Self::SLOT_MAIN_INIT + 1; // 487
-    pub const SLOT_WIRE_FINAL: usize = Self::SLOT_MAIN_FINAL + 1; // 488
-    pub const SLOT_BELOW: usize = Self::SLOT_WIRE_FINAL + 1; // 489
-    pub const SLOT_RC_BITS: usize = Self::SLOT_BELOW + 1; // 490..497 (7)
-    /// Lane `0`, slot `497` holds `nz_bit` (`0` at genesis, `1` at `height >= 1`).
-    pub const SLOT_NZ_BIT: usize = Self::SLOT_RC_BITS + 7; // 497
-    pub const NZ_BIT_LANE: usize = 0;
-
-    /// Word offset inside `seg` of `(layer, slot)` (`lane * 4096 + slot * 8`).
-    #[inline]
-    pub fn slot_word_off(layer: usize, slot: usize) -> usize {
-        ((layer << Self::SLOT_VARS) | slot) * 8
-    }
-
-    pub fn emit_rows(&self, reg: &mut RowBinExtRegion) {
-        assert_eq!(reg.seg, self.seg);
-        assert_eq!(reg.lane_vars, Self::LANE_VARS);
-        assert_eq!(reg.slot_vars, Self::SLOT_VARS);
-        assert!(reg.rows.is_empty(), "KeccakGkrCompactLayout requires SSA rows to start at row 0");
-
-        let mut next_slot = 0usize;
-        let push_mul = |reg: &mut RowBinExtRegion, next_slot: &mut usize, a: RowBinExtLin, b: RowBinExtLin| -> RowBinExtLin {
-            let s = *next_slot;
-            assert_eq!(reg.rows.len(), s);
-            assert!(s < Self::IN_BASE, "KeccakGkrCompactLayout SSA slot overflow: {s}");
-            reg.push_mul(0, KECCAK_GKR_LAYERS, a, b, RowBinExtLin::same(s as u32));
-            *next_slot += 1;
-            RowBinExtLin::same(s as u32)
-        };
-        // Materialize linear combination as `rhs * ONE ^ slot(s) == 0` so `C_s` stays pure `slot(s)`!
-        let push_mat = |reg: &mut RowBinExtRegion, next_slot: &mut usize, rhs: RowBinExtLin| -> RowBinExtLin {
-            push_mul(reg, next_slot, rhs, RowBinExtLin::constant(BinExt::ONE))
-        };
-
-        let rx: [RowBinExtLin; 11] = core::array::from_fn(|i| RowBinExtLin::same((Self::SLOT_RX + i) as u32));
-        let rho_x: [RowBinExtLin; 11] = core::array::from_fn(|i| RowBinExtLin::same((Self::SLOT_RHO_X + i) as u32));
-        let ru: [RowBinExtLin; 11] = core::array::from_fn(|i| RowBinExtLin::same((Self::SLOT_RU + i) as u32));
-        let gamma = RowBinExtLin::same(Self::SLOT_GAMMA as u32);
-        let g2 = RowBinExtLin::zero().with_term(RowBinExtTerm::same_frob(Self::SLOT_GAMMA as u32, 1));
-        let finals: [RowBinExtLin; 3] = core::array::from_fn(|i| RowBinExtLin::same((Self::SLOT_FINALS + i) as u32));
-        let claim_in = RowBinExtLin::same(Self::SLOT_CLAIM_IN as u32);
-        let main_init = RowBinExtLin::same(Self::SLOT_MAIN_INIT as u32);
-        let main_final = RowBinExtLin::same(Self::SLOT_MAIN_FINAL as u32);
-        let wire_final = RowBinExtLin::same(Self::SLOT_WIRE_FINAL as u32);
-        let below = RowBinExtLin::same(Self::SLOT_BELOW as u32);
-        let rc_bits: [RowBinExtLin; 7] = core::array::from_fn(|i| RowBinExtLin::same((Self::SLOT_RC_BITS + i) as u32));
-        let nz = RowBinExtLin::zero().with_term(RowBinExtTerm::fixed(Self::SLOT_NZ_BIT as u32, 0, Self::NZ_BIT_LANE as u32));
-
-        // 1. `iota_eval` (`29` SSA rows) + `ChiGate::eval` (`1` SSA row).
-        let mut pref_1: Vec<RowBinExtLin> = Vec::with_capacity(7);
-        pref_1.push(RowBinExtLin::constant(BinExt::ONE));
-        pref_1.push(rx[0].clone());
-        for k in 2..=6 {
-            let v = push_mul(reg, &mut next_slot, pref_1[k - 1].clone(), rx[k - 1].clone());
-            pref_1.push(v);
-        }
-        let mut suff_0 = vec![RowBinExtLin::zero(); 11];
-        suff_0[10] = RowBinExtLin::constant(BinExt::ONE).xor_with(&rx[10]);
-        for k in (0..10).rev() {
-            let one_rx = RowBinExtLin::constant(BinExt::ONE).xor_with(&rx[k]);
-            suff_0[k] = push_mul(reg, &mut next_slot, suff_0[k + 1].clone(), one_rx);
-        }
-        let mut iota = RowBinExtLin::zero();
-        for k in 0..7 {
-            let ej = push_mul(reg, &mut next_slot, pref_1[k].clone(), suff_0[k].clone());
-            let term = push_mul(reg, &mut next_slot, rc_bits[k].clone(), ej);
-            iota = iota.xor_with(&term);
-        }
-        let f1_f2 = push_mul(reg, &mut next_slot, finals[1].clone(), finals[2].clone());
-
-        // 2. `K_EQ3` (`4` tables x `5` muls = `20` SSA rows).
-        let mut emit_eq3 = |v: [&RowBinExtLin; 3]| -> [RowBinExtLin; 8] {
-            let m01 = push_mul(reg, &mut next_slot, v[0].clone(), v[1].clone());
-            let e2 = [
-                RowBinExtLin::constant(BinExt::ONE).xor_with(v[0]).xor_with(v[1]).xor_with(&m01),
-                v[0].xor_with(&m01),
-                v[1].xor_with(&m01),
-                m01,
-            ];
-            let hi: [RowBinExtLin; 4] = core::array::from_fn(|u| push_mul(reg, &mut next_slot, e2[u].clone(), v[2].clone()));
-            [
-                e2[0].xor_with(&hi[0]),
-                e2[1].xor_with(&hi[1]),
-                e2[2].xor_with(&hi[2]),
-                e2[3].xor_with(&hi[3]),
-                hi[0].clone(),
-                hi[1].clone(),
-                hi[2].clone(),
-                hi[3].clone(),
-            ]
-        };
-        let x_lo = emit_eq3([&rho_x[0], &rho_x[1], &rho_x[2]]);
-        let x_hi = emit_eq3([&rho_x[3], &rho_x[4], &rho_x[5]]);
-        let u_lo = emit_eq3([&ru[0], &ru[1], &ru[2]]);
-        let u_hi = emit_eq3([&ru[3], &ru[4], &ru[5]]);
-
-        // 3. `K_KARAT` (`27 + 27` muls + `15 + 15` mat = `84` SSA rows).
-        let u_lo_rev: [RowBinExtLin; 8] = core::array::from_fn(|i| u_lo[7 - i].clone());
-        let u_hi_rev: [RowBinExtLin; 8] = core::array::from_fn(|i| u_hi[7 - i].clone());
-        let c_lo_raw = karatsuba_ssa(&x_lo, &u_lo_rev, reg, &mut next_slot);
-        let c_hi_raw = karatsuba_ssa(&x_hi, &u_hi_rev, reg, &mut next_slot);
-        let c_lo: [RowBinExtLin; 15] = core::array::from_fn(|d| push_mat(reg, &mut next_slot, c_lo_raw[d].clone()));
-        let c_hi: [RowBinExtLin; 15] = core::array::from_fn(|d| push_mat(reg, &mut next_slot, c_hi_raw[d].clone()));
-        let hi_rot: [RowBinExtLin; 8] = core::array::from_fn(|r| {
-            if r == 0 { c_hi[7].clone() } else { c_hi[7 + r].xor_with(&c_hi[r - 1]) }
-        });
-
-        // 4. `K_EQ25` (`2` tables x `31` muls = `62` SSA rows) + `c_u` (`5` mat rows).
-        let mut emit_eq25 = |v: [&RowBinExtLin; 5]| -> [RowBinExtLin; 25] {
-            let m01 = push_mul(reg, &mut next_slot, v[0].clone(), v[1].clone());
-            let e2 = [
-                RowBinExtLin::constant(BinExt::ONE).xor_with(v[0]).xor_with(v[1]).xor_with(&m01),
-                v[0].xor_with(&m01),
-                v[1].xor_with(&m01),
-                m01,
-            ];
-            let hi3: [RowBinExtLin; 4] = core::array::from_fn(|u| push_mul(reg, &mut next_slot, e2[u].clone(), v[2].clone()));
-            let lo8: [RowBinExtLin; 8] = [
-                e2[0].xor_with(&hi3[0]),
-                e2[1].xor_with(&hi3[1]),
-                e2[2].xor_with(&hi3[2]),
-                e2[3].xor_with(&hi3[3]),
-                hi3[0].clone(),
-                hi3[1].clone(),
-                hi3[2].clone(),
-                hi3[3].clone(),
-            ];
-            let m34 = push_mul(reg, &mut next_slot, v[3].clone(), v[4].clone());
-            let hi_top = [
-                RowBinExtLin::constant(BinExt::ONE).xor_with(v[3]).xor_with(v[4]).xor_with(&m34),
-                v[3].xor_with(&m34),
-                v[4].xor_with(&m34),
-                m34,
-            ];
-            let mut out = Vec::with_capacity(25);
-            for h in 0..3 {
-                for u in 0..8 {
-                    out.push(push_mul(reg, &mut next_slot, lo8[u].clone(), hi_top[h].clone()));
-                }
-            }
-            out.push(push_mul(reg, &mut next_slot, lo8[0].clone(), hi_top[3].clone()));
-            out.try_into().unwrap()
-        };
-        let e_lane_x = emit_eq25([&rho_x[6], &rho_x[7], &rho_x[8], &rho_x[9], &rho_x[10]]);
-        let e_lane_u = emit_eq25([&ru[6], &ru[7], &ru[8], &ru[9], &ru[10]]);
-        let c_u: [RowBinExtLin; 5] = core::array::from_fn(|x| {
-            let cu_x = e_lane_u[x]
-                .xor_with(&e_lane_u[x + 5])
-                .xor_with(&e_lane_u[x + 10])
-                .xor_with(&e_lane_u[x + 15])
-                .xor_with(&e_lane_u[x + 20]);
-            push_mat(reg, &mut next_slot, cu_x)
-        });
-
-        // 5. `z_shift` (`81` muls), `T[25]` (`50` muls), `eg1 + eg2 + W_b*T` (`75` muls), `w_eval*below` (`1` mul).
-        let used_rots = keccak_used_rotations();
-        let mut z_shift: Vec<Option<RowBinExtLin>> = vec![None; 64];
-        for &r in &used_rots {
-            let r_lo = r & 7;
-            let r_hi = r >> 3;
-            let p0 = push_mul(reg, &mut next_slot, c_lo[7 + r_lo].clone(), hi_rot[r_hi].clone());
-            if r_lo == 0 {
-                z_shift[r] = Some(p0);
-            } else {
-                let p1 = push_mul(reg, &mut next_slot, c_lo[r_lo - 1].clone(), hi_rot[(r_hi + 1) & 7].clone());
-                z_shift[r] = Some(p0.xor_with(&p1));
-            }
-        }
-        let mut t_vec: Vec<RowBinExtLin> = Vec::with_capacity(25);
-        for src in 0..25usize {
-            let x = src % 5;
-            let rot = RHO[src] as usize;
-            let u0 = e_lane_u[src].xor_with(&c_u[(x + 4) % 5]);
-            let p0 = push_mul(reg, &mut next_slot, u0, z_shift[rot].as_ref().unwrap().clone());
-            let p1 = push_mul(reg, &mut next_slot, c_u[(x + 1) % 5].clone(), z_shift[(rot + 1) & 63].as_ref().unwrap().clone());
-            t_vec.push(p0.xor_with(&p1));
-        }
-        let mut eg1 = Vec::with_capacity(25);
-        let mut eg2 = Vec::with_capacity(25);
-        for i in 0..25 {
-            eg1.push(push_mul(reg, &mut next_slot, gamma.clone(), e_lane_x[i].clone()));
-            eg2.push(push_mul(reg, &mut next_slot, g2.clone(), e_lane_x[i].clone()));
-        }
-        let mut w_eval = RowBinExtLin::zero();
-        for b_lane in 0..25usize {
-            let (x, y) = (b_lane % 5, b_lane / 5);
-            let p1 = (x + 4) % 5 + 5 * y;
-            let p2 = (x + 3) % 5 + 5 * y;
-            let wb = e_lane_x[b_lane].xor_with(&eg1[p1]).xor_with(&eg2[p2]);
-            let prod = push_mul(reg, &mut next_slot, wb, t_vec[PI_SRC[b_lane]].clone());
-            w_eval = w_eval.xor_with(&prod);
-        }
-        let w_below = push_mul(reg, &mut next_slot, w_eval, below);
-        debug_assert_eq!(next_slot, 402);
-
-        // 6. Final 3 `nz_bit`-gated verification checks + 1 limb-zero pin on `nz_bit` (`406` rows total!).
-        let main_diff = main_init.xor_with(&claim_in).xor_with(&iota);
-        reg.push_mul(0, KECCAK_GKR_LAYERS, nz.clone(), main_diff, RowBinExtLin::zero());
-        let chi_diff = main_final.xor_with(&finals[0]).xor_with(&finals[2]).xor_with(&f1_f2);
-        reg.push_mul(0, KECCAK_GKR_LAYERS, nz.clone(), chi_diff, RowBinExtLin::zero());
-        let wire_diff = wire_final.xor_with(&w_below);
-        reg.push_mul(0, KECCAK_GKR_LAYERS, nz, wire_diff, RowBinExtLin::zero());
-        reg.push_lin(
-            Self::NZ_BIT_LANE,
-            1,
-            RowBinExtLin::same(Self::SLOT_NZ_BIT as u32)
-                .with_term(RowBinExtTerm::same_gf64(Self::SLOT_NZ_BIT as u32, 0)),
-        );
-    }
-
-    /// Fill all witness slots for all 12 layers + `nz_bit` in lane `0`, slot `497`.
-    pub fn fill(&self, seg_words: &mut [u64], nz_bit: BinExt, layers: &[KeccakLayerInputs; KECCAK_GKR_LAYERS]) {
-        let used_rots = keccak_used_rotations();
-        RowBinExtRegion::write_slot(seg_words, Self::SLOT_VARS, Self::NZ_BIT_LANE, Self::SLOT_NZ_BIT, nz_bit);
-
-        for (l_idx, inp) in layers.iter().enumerate() {
-            let set = |seg_words: &mut [u64], slot: usize, v: BinExt| {
-                RowBinExtRegion::write_slot(seg_words, Self::SLOT_VARS, l_idx, slot, v);
-            };
-            for i in 0..11 {
-                set(seg_words, Self::SLOT_RX + i, inp.rx[i]);
-                set(seg_words, Self::SLOT_RHO_X + i, inp.rho_x[i]);
-                set(seg_words, Self::SLOT_RU + i, inp.ru[i]);
-            }
-            set(seg_words, Self::SLOT_GAMMA, inp.gamma);
-            for i in 0..3 {
-                set(seg_words, Self::SLOT_FINALS + i, inp.finals[i]);
-            }
-            set(seg_words, Self::SLOT_CLAIM_IN, inp.claim_in);
-            set(seg_words, Self::SLOT_MAIN_INIT, inp.main_init);
-            set(seg_words, Self::SLOT_MAIN_FINAL, inp.main_final);
-            set(seg_words, Self::SLOT_WIRE_FINAL, inp.wire_final);
-            set(seg_words, Self::SLOT_BELOW, inp.below);
-
-            let rc = RC[23 - l_idx];
-            let rc_bits: [BinExt; 7] = core::array::from_fn(|k| BinExt::from_bit(((rc >> KECCAK_RC_BITS[k]) & 1) == 1));
-            for k in 0..7 {
-                set(seg_words, Self::SLOT_RC_BITS + k, rc_bits[k]);
-            }
-
-            let mut cur = 0usize;
-            let put = |seg_words: &mut [u64], cur: &mut usize, v: BinExt| -> BinExt {
-                let s = *cur;
-                *cur += 1;
-                RowBinExtRegion::write_slot(seg_words, Self::SLOT_VARS, l_idx, s, v);
-                v
-            };
-
-            // 1. iota + chi
-            let mut pref_1 = [BinExt::ONE; 7];
-            pref_1[1] = inp.rx[0];
-            for k in 2..=6 {
-                pref_1[k] = put(seg_words, &mut cur, pref_1[k - 1] * inp.rx[k - 1]);
-            }
-            let mut suff_0 = [BinExt::ZERO; 11];
-            suff_0[10] = BinExt::ONE ^ inp.rx[10];
-            for k in (0..10).rev() {
-                suff_0[k] = put(seg_words, &mut cur, suff_0[k + 1] * (BinExt::ONE ^ inp.rx[k]));
-            }
-            for k in 0..7 {
-                let ej = put(seg_words, &mut cur, pref_1[k] * suff_0[k]);
-                put(seg_words, &mut cur, rc_bits[k] * ej);
-            }
-            put(seg_words, &mut cur, inp.finals[1] * inp.finals[2]);
-
-            // 2. K_EQ3
-            let fill_eq3 = |seg_words: &mut [u64], cur: &mut usize, v: [BinExt; 3]| -> [BinExt; 8] {
-                let m01 = put(seg_words, cur, v[0] * v[1]);
-                let e2 = [BinExt::ONE ^ v[0] ^ v[1] ^ m01, v[0] ^ m01, v[1] ^ m01, m01];
-                let hi: [BinExt; 4] = core::array::from_fn(|u| put(seg_words, cur, e2[u] * v[2]));
-                [e2[0] ^ hi[0], e2[1] ^ hi[1], e2[2] ^ hi[2], e2[3] ^ hi[3], hi[0], hi[1], hi[2], hi[3]]
-            };
-            let x_lo = fill_eq3(seg_words, &mut cur, [inp.rho_x[0], inp.rho_x[1], inp.rho_x[2]]);
-            let x_hi = fill_eq3(seg_words, &mut cur, [inp.rho_x[3], inp.rho_x[4], inp.rho_x[5]]);
-            let u_lo = fill_eq3(seg_words, &mut cur, [inp.ru[0], inp.ru[1], inp.ru[2]]);
-            let u_hi = fill_eq3(seg_words, &mut cur, [inp.ru[3], inp.ru[4], inp.ru[5]]);
-
-            // 3. K_KARAT
-            let u_lo_rev: [BinExt; 8] = core::array::from_fn(|i| u_lo[7 - i]);
-            let u_hi_rev: [BinExt; 8] = core::array::from_fn(|i| u_hi[7 - i]);
-            let c_lo = karatsuba_ssa_fill(&x_lo, &u_lo_rev, seg_words, l_idx, &mut cur);
-            let c_hi = karatsuba_ssa_fill(&x_hi, &u_hi_rev, seg_words, l_idx, &mut cur);
-            for d in 0..15 {
-                put(seg_words, &mut cur, c_lo[d]);
-            }
-            for d in 0..15 {
-                put(seg_words, &mut cur, c_hi[d]);
-            }
-            let hi_rot: [BinExt; 8] = core::array::from_fn(|r| if r == 0 { c_hi[7] } else { c_hi[7 + r] ^ c_hi[r - 1] });
-
-            // 4. K_EQ25 + c_u
-            let fill_eq25 = |seg_words: &mut [u64], cur: &mut usize, v: [BinExt; 5]| -> [BinExt; 25] {
-                let m01 = put(seg_words, cur, v[0] * v[1]);
-                let e2 = [BinExt::ONE ^ v[0] ^ v[1] ^ m01, v[0] ^ m01, v[1] ^ m01, m01];
-                let hi3: [BinExt; 4] = core::array::from_fn(|u| put(seg_words, cur, e2[u] * v[2]));
-                let lo8 = [e2[0] ^ hi3[0], e2[1] ^ hi3[1], e2[2] ^ hi3[2], e2[3] ^ hi3[3], hi3[0], hi3[1], hi3[2], hi3[3]];
-                let m34 = put(seg_words, cur, v[3] * v[4]);
-                let hi_top = [BinExt::ONE ^ v[3] ^ v[4] ^ m34, v[3] ^ m34, v[4] ^ m34, m34];
-                let mut out = [BinExt::ZERO; 25];
-                for h in 0..3 {
-                    for u in 0..8 {
-                        out[8 * h + u] = put(seg_words, cur, lo8[u] * hi_top[h]);
-                    }
-                }
-                out[24] = put(seg_words, cur, lo8[0] * hi_top[3]);
-                out
-            };
-            let e_lane_x = fill_eq25(seg_words, &mut cur, [inp.rho_x[6], inp.rho_x[7], inp.rho_x[8], inp.rho_x[9], inp.rho_x[10]]);
-            let e_lane_u = fill_eq25(seg_words, &mut cur, [inp.ru[6], inp.ru[7], inp.ru[8], inp.ru[9], inp.ru[10]]);
-            let c_u: [BinExt; 5] = core::array::from_fn(|x| {
-                put(seg_words, &mut cur, e_lane_u[x] ^ e_lane_u[x + 5] ^ e_lane_u[x + 10] ^ e_lane_u[x + 15] ^ e_lane_u[x + 20])
-            });
-
-            // 5. z_shift, T, eg1, eg2, W_b * T, w_eval * below
-            let mut z_shift = [BinExt::ZERO; 64];
-            for &r in &used_rots {
-                let r_lo = r & 7;
-                let r_hi = r >> 3;
-                let p0 = put(seg_words, &mut cur, c_lo[7 + r_lo] * hi_rot[r_hi]);
-                if r_lo == 0 {
-                    z_shift[r] = p0;
-                } else {
-                    let p1 = put(seg_words, &mut cur, c_lo[r_lo - 1] * hi_rot[(r_hi + 1) & 7]);
-                    z_shift[r] = p0 ^ p1;
-                }
-            }
-            let mut t_vec = [BinExt::ZERO; 25];
-            for src in 0..25usize {
-                let x = src % 5;
-                let rot = RHO[src] as usize;
-                let p0 = put(seg_words, &mut cur, (e_lane_u[src] ^ c_u[(x + 4) % 5]) * z_shift[rot]);
-                let p1 = put(seg_words, &mut cur, c_u[(x + 1) % 5] * z_shift[(rot + 1) & 63]);
-                t_vec[src] = p0 ^ p1;
-            }
-            let g2 = inp.gamma.square();
-            let mut eg1 = [BinExt::ZERO; 25];
-            let mut eg2 = [BinExt::ZERO; 25];
-            for i in 0..25 {
-                eg1[i] = put(seg_words, &mut cur, inp.gamma * e_lane_x[i]);
-                eg2[i] = put(seg_words, &mut cur, g2 * e_lane_x[i]);
-            }
-            let mut w_eval = BinExt::ZERO;
-            for b_lane in 0..25usize {
-                let (x, y) = (b_lane % 5, b_lane / 5);
-                let p1 = (x + 4) % 5 + 5 * y;
-                let p2 = (x + 3) % 5 + 5 * y;
-                let wb = e_lane_x[b_lane] ^ eg1[p1] ^ eg2[p2];
-                w_eval ^= put(seg_words, &mut cur, wb * t_vec[PI_SRC[b_lane]]);
-            }
-            put(seg_words, &mut cur, w_eval * inp.below);
-            debug_assert_eq!(cur, 402);
-        }
-    }
-}
-
-fn karatsuba_ssa(
-    a: &[RowBinExtLin],
-    b: &[RowBinExtLin],
-    reg: &mut RowBinExtRegion,
-    next_slot: &mut usize,
-) -> Vec<RowBinExtLin> {
-    let n = a.len();
-    if n == 1 {
-        let s = *next_slot;
-        assert_eq!(reg.rows.len(), s);
-        reg.push_mul(0, KECCAK_GKR_LAYERS, a[0].clone(), b[0].clone(), RowBinExtLin::same(s as u32));
-        *next_slot += 1;
-        return vec![RowBinExtLin::same(s as u32)];
-    }
-    let m = n / 2;
-    let a_sum: Vec<RowBinExtLin> = (0..m).map(|i| a[i].xor_with(&a[m + i])).collect();
-    let b_sum: Vec<RowBinExtLin> = (0..m).map(|i| b[i].xor_with(&b[m + i])).collect();
-    let z0 = karatsuba_ssa(&a[..m], &b[..m], reg, next_slot);
-    let z2 = karatsuba_ssa(&a[m..], &b[m..], reg, next_slot);
-    let z1 = karatsuba_ssa(&a_sum, &b_sum, reg, next_slot);
-    let mut out = vec![RowBinExtLin::zero(); 2 * n - 1];
-    for i in 0..(2 * m - 1) {
-        out[i] = out[i].xor_with(&z0[i]);
-        let mid = z1[i].xor_with(&z0[i]).xor_with(&z2[i]);
-        out[i + m] = out[i + m].xor_with(&mid);
-        out[i + 2 * m] = out[i + 2 * m].xor_with(&z2[i]);
-    }
-    out
-}
-
-fn karatsuba_ssa_fill(
-    a: &[BinExt],
-    b: &[BinExt],
-    seg_words: &mut [u64],
-    layer: usize,
-    next_slot: &mut usize,
-) -> Vec<BinExt> {
-    let n = a.len();
-    if n == 1 {
-        let s = *next_slot;
-        *next_slot += 1;
-        let v = a[0] * b[0];
-        RowBinExtRegion::write_slot(seg_words, KeccakGkrCompactLayout::SLOT_VARS, layer, s, v);
-        return vec![v];
-    }
-    let m = n / 2;
-    let a_sum: Vec<BinExt> = (0..m).map(|i| a[i] ^ a[m + i]).collect();
-    let b_sum: Vec<BinExt> = (0..m).map(|i| b[i] ^ b[m + i]).collect();
-    let z0 = karatsuba_ssa_fill(&a[..m], &b[..m], seg_words, layer, next_slot);
-    let z2 = karatsuba_ssa_fill(&a[m..], &b[m..], seg_words, layer, next_slot);
-    let z1 = karatsuba_ssa_fill(&a_sum, &b_sum, seg_words, layer, next_slot);
-    let mut out = vec![BinExt::ZERO; 2 * n - 1];
-    for i in 0..(2 * m - 1) {
-        out[i] ^= z0[i];
-        out[i + m] ^= z1[i] ^ z0[i] ^ z2[i];
-        out[i + 2 * m] ^= z2[i];
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn karatsuba_lin_strided(
-    a: &[RowBinExtLin],
-    b: &[RowBinExtLin],
-    reg: &mut RowBinExtRegion,
-    base_lane: usize,
-    prod_base_off: usize,
-    stride: usize,
-    active_count: usize,
-    next_slot: &mut usize,
-) -> Vec<RowBinExtLin> {
-    let n = a.len();
-    if n == 1 {
-        let idx = *next_slot;
-        *next_slot += 1;
-        let off = prod_base_off + (idx / 8) * stride;
-        let sl = (idx % 8) as u32;
-        let d = -(off as i32);
-        reg.push_mul(base_lane + off, active_count, shift_lin(&a[0], d), shift_lin(&b[0], d), RowBinExtLin::same(sl));
-        return vec![RowBinExtLin::zero().with_term(RowBinExtTerm::shifted(sl, 0, off as i32))];
-    }
-    let m = n / 2;
-    let a_sum: Vec<RowBinExtLin> = (0..m).map(|i| a[i].xor_with(&a[m + i])).collect();
-    let b_sum: Vec<RowBinExtLin> = (0..m).map(|i| b[i].xor_with(&b[m + i])).collect();
-    let z0 = karatsuba_lin_strided(&a[..m], &b[..m], reg, base_lane, prod_base_off, stride, active_count, next_slot);
-    let z2 = karatsuba_lin_strided(&a[m..], &b[m..], reg, base_lane, prod_base_off, stride, active_count, next_slot);
-    let z1 = karatsuba_lin_strided(&a_sum, &b_sum, reg, base_lane, prod_base_off, stride, active_count, next_slot);
-    let mut out = vec![RowBinExtLin::zero(); 2 * n - 1];
-    for i in 0..(2 * m - 1) {
-        out[i] = out[i].xor_with(&z0[i]);
-        let mid = z1[i].xor_with(&z0[i]).xor_with(&z2[i]);
-        out[i + m] = out[i + m].xor_with(&mid);
-        out[i + 2 * m] = out[i + 2 * m].xor_with(&z2[i]);
-    }
-    out
-}
-
-fn karatsuba_fill_strided(
-    a: &[BinExt],
-    b: &[BinExt],
-    seg_words: &mut [u64],
-    base_lane_for_layer: usize,
-    stride: usize,
-    next_slot: &mut usize,
-) -> Vec<BinExt> {
-    let n = a.len();
-    if n == 1 {
-        let idx = *next_slot;
-        *next_slot += 1;
-        let v = a[0] * b[0];
-        RowBinExtRegion::write_slot(seg_words, 3, base_lane_for_layer + (idx / 8) * stride, idx % 8, v);
-        return vec![v];
-    }
-    let m = n / 2;
-    let a_sum: Vec<BinExt> = (0..m).map(|i| a[i] ^ a[m + i]).collect();
-    let b_sum: Vec<BinExt> = (0..m).map(|i| b[i] ^ b[m + i]).collect();
-    let z0 = karatsuba_fill_strided(&a[..m], &b[..m], seg_words, base_lane_for_layer, stride, next_slot);
-    let z2 = karatsuba_fill_strided(&a[m..], &b[m..], seg_words, base_lane_for_layer, stride, next_slot);
-    let z1 = karatsuba_fill_strided(&a_sum, &b_sum, seg_words, base_lane_for_layer, stride, next_slot);
-    let mut out = vec![BinExt::ZERO; 2 * n - 1];
-    for i in 0..(2 * m - 1) {
-        out[i] ^= z0[i];
-        out[i + m] ^= z1[i] ^ z0[i] ^ z2[i];
-        out[i + 2 * m] ^= z2[i];
-    }
-    out
-}
-
-// ------------------------------------------------------------------------------------------------
 // 4. FinalMleLayout (`final_vars = 10`, `258` lanes)
 // ------------------------------------------------------------------------------------------------
 
@@ -2596,7 +1430,9 @@ impl Layer1BaseFoldLayout {
         self.chal_lane + 1
     }
 
-    /// `q_count` lanes whose `slot 0` holds the final codeword of the low coefficients at the query.
+    /// `q_count` lanes whose `slot 0` holds the final codeword of the low coefficients at the query,
+    /// `slot 1` the step-9 `y` and `slot 2` `L_q` (both `GF2_64` in word `0`: the twiddle slot `7`
+    /// of the `s1` lanes is a `BinExt` slot, its words `5..8` the zero tail).
     pub const fn cw_base(&self) -> usize {
         self.m_base() + self.q_count
     }
@@ -2635,37 +1471,47 @@ impl Layer1BaseFoldLayout {
         let r_chal = |local: u32| RowBinExtLin::zero().with_term(chal(local));
         let beta = |local: u32| chal(4 + local);
 
-        // 5 Frobenius recurrence rows: `word 4 = tw5_aligned` -> `words 0..4 = tw_base1[0..4]` -> `word 5`.
-        for (src_w, dst_w, step_global) in [(4u8, 0u8, 6usize), (0, 1, 7), (1, 2, 8), (2, 3, 9), (3, 5, 10)] {
+        // 5 Frobenius recurrence rows: `word 4 = tw5_aligned` -> `words 0..4 = tw_base1[0..4]` -> the
+        // step-9 `y` (`slot 1` of the `cw` lane).
+        let to_cw = (self.cw_base() as i32) - (s1_base as i32);
+        let y9_term = RowBinExtTerm::shifted_gf64(1, 0, to_cw);
+        for (src_w, dst, step_global) in [
+            (4u8, RowBinExtTerm::same_gf64(7, 0), 6usize),
+            (0, RowBinExtTerm::same_gf64(7, 1), 7),
+            (1, RowBinExtTerm::same_gf64(7, 2), 8),
+            (2, RowBinExtTerm::same_gf64(7, 3), 9),
+            (3, y9_term, 10),
+        ] {
             let sq = RowBinExtTerm { slot: 7, frob: 1, gf64_word: Some(src_w), lane_ref: LaneRef::Same };
             reg.push_mul(
                 s1_base,
                 qn,
                 RowBinExtLin::zero().with_term(sq).with_term(RowBinExtTerm::same_gf64(7, src_w)),
                 RowBinExtLin::constant(BinExt::from_gf64(g0_invs[step_global])),
-                RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(7, dst_w)),
+                RowBinExtLin::zero().with_term(dst),
             );
         }
 
         // The `beta * y` products.
         let mb = self.m_base();
         let to_s1 = (s1_base as i32) - (mb as i32);
-        let m_rows: [(u32, u8, GF2_64); 8] = [
-            (0, 1, subs.twiddle(7, 0)),
-            (0, 1, subs.twiddle(7, 1)),
-            (0, 1, subs.twiddle(7, 2)),
-            (0, 1, subs.twiddle(7, 3)),
-            (1, 2, subs.twiddle(8, 0)),
-            (1, 2, subs.twiddle(8, 1)),
-            (2, 3, GF2_64::ZERO),
-            (3, 5, GF2_64::ZERO),
+        let to_cw_m = (self.cw_base() as i32) - (mb as i32);
+        let m_rows: [(u32, RowBinExtTerm, GF2_64); 8] = [
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 0)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 1)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 2)),
+            (0, RowBinExtTerm::shifted_gf64(7, 1, to_s1), subs.twiddle(7, 3)),
+            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), subs.twiddle(8, 0)),
+            (1, RowBinExtTerm::shifted_gf64(7, 2, to_s1), subs.twiddle(8, 1)),
+            (2, RowBinExtTerm::shifted_gf64(7, 3, to_s1), GF2_64::ZERO),
+            (3, RowBinExtTerm::shifted_gf64(1, 0, to_cw_m), GF2_64::ZERO),
         ];
-        for (slot, &(local, word, c)) in m_rows.iter().enumerate() {
+        for (slot, &(local, y, c)) in m_rows.iter().enumerate() {
             reg.push_mul(
                 mb,
                 qn,
                 RowBinExtLin::zero().with_term(beta(local)),
-                RowBinExtLin::zero().with_term(RowBinExtTerm::shifted_gf64(7, word, to_s1)).with_const(BinExt::from_gf64(c)),
+                RowBinExtLin::zero().with_term(y).with_const(BinExt::from_gf64(c)),
                 RowBinExtLin::same(slot as u32),
             );
         }
@@ -2750,8 +1596,8 @@ impl Layer1BaseFoldLayout {
             s1_base,
             qn,
             RowBinExtLin::zero().with_term(RowBinExtTerm::fixed(hs as u32, 0, hl as u32)),
-            RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(7, 6)),
-            RowBinExtLin::same(6).with_term(RowBinExtTerm::shifted(0, 0, (self.cw_base() as i32) - (s1_base as i32))),
+            RowBinExtLin::zero().with_term(RowBinExtTerm::shifted_gf64(2, 0, to_cw)),
+            RowBinExtLin::same(6).with_term(RowBinExtTerm::shifted(0, 0, to_cw)),
         );
     }
 
@@ -2806,8 +1652,8 @@ impl Layer1BaseFoldLayout {
                 seg_words[tw_word_off + step] = w[step].0;
             }
             seg_words[tw_word_off + 4] = tw5_aligned.0;
-            seg_words[tw_word_off + 5] = y9.0;
-            seg_words[tw_word_off + 6] = l_q.0;
+            RowBinExtRegion::write_slot(seg_words, 3, self.cw_base() + q_idx, 1, BinExt::from_gf64(y9));
+            RowBinExtRegion::write_slot(seg_words, 3, self.cw_base() + q_idx, 2, BinExt::from_gf64(l_q));
 
             let m = [
                 betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 0)),
@@ -3371,157 +2217,6 @@ mod tests {
             reg.check_witness(&seg_w).unwrap();
         }
 
-        // 2. Aligned KeccakGkrLayout against a REAL `dsig_keccak_gkr::prove` TurboShake12 proof!
-        {
-            let states: Vec<[u64; 25]> = (0..64).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
-            let mut tp = BinTranscript::new(b"kgkr");
-            let (_bndry, proof) = dsig_keccak_gkr::prove(dsig_keccak_gkr::Variant::TurboShake12, b"st", &states, &mut tp);
-
-            let mut tv = BinTranscript::new(b"kgkr");
-            let mut tv_ref = tv.clone();
-            let _ = dsig_keccak_gkr::verify(dsig_keccak_gkr::Variant::TurboShake12, 64, b"st", &proof, &mut tv_ref).unwrap();
-
-            let unpacked = unpack_turboshake12_gkr_proof(&proof).unwrap();
-            tv.absorb(b"keccak-bin-gkr/params", &[1u8, 6u8]);
-            tv.absorb(b"keccak-bin-gkr/statement-boundary", b"st");
-            let r0 = tv.challenge_exts(11 + 6);
-            tv.absorb_ext(b"keccak-gkr/top", &[unpacked.top]);
-            let mut claim = unpacked.top;
-            let mut point = r0;
-            let mut layer_inps = Vec::with_capacity(12);
-            for (lp, l) in unpacked.layers.iter().zip((1..=12usize).rev()) {
-                let (rx_s, rb_s) = point.split_at(11);
-                let ej_r = dsig_binfield::poly::eq_table(rx_s);
-                let mut v = RC[12 + (l - 1)];
-                let mut iota = BinExt::ZERO;
-                while v != 0 {
-                    iota ^= ej_r[v.trailing_zeros() as usize];
-                    v &= v - 1;
-                }
-                let main_init = claim ^ iota;
-                let mut cur = main_init;
-                let mut rho_b = Vec::with_capacity(6);
-                let mut rho_x = Vec::with_capacity(11);
-                let mut chunks = lp.main.chunks_exact(2);
-                for &r_t in rb_s {
-                    let c = chunks.next().unwrap();
-                    let c0 = cur ^ (r_t * (c[0] ^ c[1]));
-                    tv.absorb_ext(b"keccak-gkr/main", c);
-                    let x = tv.challenge_ext();
-                    cur = c0 ^ (x * (c[0] ^ (x * c[1])));
-                    rho_b.push(x);
-                }
-                for &r_t in rx_s {
-                    let c = chunks.next().unwrap();
-                    let c0 = cur ^ (r_t * (c[0] ^ c[1]));
-                    tv.absorb_ext(b"keccak-gkr/main", c);
-                    let x = tv.challenge_ext();
-                    cur = c0 ^ (x * (c[0] ^ (x * c[1])));
-                    rho_x.push(x);
-                }
-                let main_final = cur;
-                tv.absorb_ext(b"keccak-gkr/finals", &lp.finals);
-                let gamma = tv.challenge_ext();
-                let wire_init = lp.finals[0] ^ (gamma * (lp.finals[1] ^ (gamma * lp.finals[2])));
-                let mut wclaim = wire_init;
-                let mut ru = Vec::with_capacity(11);
-                for c in lp.wiring.chunks_exact(2) {
-                    let c1 = wclaim ^ c[1];
-                    tv.absorb_ext(b"keccak-gkr/wire", c);
-                    let x = tv.challenge_ext();
-                    wclaim = c[0] ^ (x * (c1 ^ (x * c[1])));
-                    ru.push(x);
-                }
-                tv.absorb_ext(b"keccak-gkr/below", &[lp.below]);
-                layer_inps.push(KeccakLayerInputs {
-                    rx: rx_s.try_into().unwrap(),
-                    rho_x: rho_x.try_into().unwrap(),
-                    ru: ru.clone().try_into().unwrap(),
-                    gamma,
-                    finals: lp.finals,
-                    claim_in: claim,
-                    main_init,
-                    main_final,
-                    wire_init,
-                    wire_final: wclaim,
-                    below: lp.below,
-                });
-                point = ru.into_iter().chain(rho_b).collect();
-                claim = lp.below;
-            }
-            let arr: [KeccakLayerInputs; 12] = layer_inps.try_into().unwrap();
-            let layout = Layout::new(&[("k", 23)]).unwrap(); // 2048 lanes x 8 slots
-            let seg = layout.id("k").unwrap();
-            let kg = KeccakGkrLayout { base_lane: 64, seg, nz_bit_lane: 0, nz_bit_slot: 0 };
-            let mut reg = RowBinExtRegion::new(seg, 11, 3);
-            kg.emit_rows(&mut reg);
-            assert!(reg.rows.len() <= 345, "aligned KeccakGkr rows = {}", reg.rows.len());
-
-            let mut links = Vec::new();
-            kg.emit_input_links(&mut links);
-            assert_eq!(links.len(), 8);
-
-            let mut seg_w = vec![0u64; layout.words()];
-            RowBinExtRegion::write_slot(&mut seg_w, 3, 0, 0, BinExt::ONE);
-            kg.fill(&mut seg_w, &arr);
-            reg.check_witness(&seg_w).unwrap();
-            for r in &links {
-                let ss = layout.word_range(r.src_seg).start + r.src_word_base;
-                let ds = layout.word_range(r.dst_seg).start + r.dst_word_base;
-                for l in 0..r.count {
-                    for &(sw, dw) in &r.word_pairs {
-                        assert_eq!(seg_w[ss + (l << r.src_stride_log) + sw], seg_w[ds + (l << r.dst_stride_log) + dw]);
-                    }
-                }
-            }
-
-            // Also verify `KeccakGkrCompactLayout` (single `LaneKey`, `slot_vars = 9`, `lane_vars = 4`, `tail_lane_end = 12`)
-            // AND prove it inside `UnifiedStepCo` with non-zero co-resident data in lanes `12..16`!
-            let c_layout = Layout::new(&[("kg", 22)]).unwrap();
-            let c_seg = c_layout.id("kg").unwrap();
-            let c_kg = KeccakGkrCompactLayout { seg: c_seg };
-            let mut c_reg = RowBinExtRegion::new(c_seg, 4, 9);
-            c_reg.tail_lane_end = KECCAK_GKR_LAYERS;
-            c_kg.emit_rows(&mut c_reg);
-            assert_eq!(c_reg.rows.len(), 406);
-            let mut c_words = vec![0u64; c_layout.words()];
-            c_kg.fill(&mut c_words, BinExt::ONE, &arr);
-            // Write non-zero tail words in lane 12 (outside `tail_lane_end = 12`) to verify co-resident isolation!
-            c_words[KeccakGkrCompactLayout::slot_word_off(12, 0) + 5] = 0xDEAD_BEEF;
-            c_reg.check_witness(&c_words).unwrap();
-
-            // Tampering any layer's `below` must fail `c_reg.check_witness` when `nz_bit == 1`.
-            let mut bad_words = c_words.clone();
-            bad_words[KeccakGkrCompactLayout::slot_word_off(3, KeccakGkrCompactLayout::SLOT_BELOW)] ^= 1;
-            assert!(c_reg.check_witness(&bad_words).is_err());
-
-            // Prove & verify `c_reg` inside `UnifiedStepCo`!
-            let spec = crate::unified::UnifiedStepSpec {
-                word_regions: vec![],
-                binext_regions: vec![c_reg],
-                link_ranges: vec![],
-                link_triples: vec![],
-                dynamic_positions: vec![],
-                min_link_dims: [0; 3],
-                bshout: None,
-                ring_frob: None,
-                fft_gkr: None,
-                refill_eval: None,
-                transcript: None,
-                squeeze: None,
-            };
-            let mut xrng = dsig_field::rng::XofRng::from_seed([7; 32]);
-            let mut tp_u = BinTranscript::new(b"kg-compact");
-            let mut sp_u = dsig_slab::SlabProver::commit(c_layout.clone(), c_words, dsig_binfield::BinTarget::Classical128, b"kg", &mut tp_u).unwrap();
-            let uni = crate::unified::UnifiedStepCo { spec: &spec, vk_digest: [0x11; 50], dynamic_values: &[], prior_claims: &[] };
-            let pr_u = sp_u.run(&uni, &mut xrng, &mut tp_u).unwrap();
-            let op_u = sp_u.open(&mut tp_u).unwrap();
-            let mut tv_u = BinTranscript::new(b"kg-compact");
-            let mut sv_u = dsig_slab::SlabVerifier::new(c_layout, &op_u.commitment, dsig_binfield::BinTarget::Classical128, b"kg", &mut tv_u).unwrap();
-            sv_u.run(&uni, &pr_u, &mut tv_u).unwrap();
-            sv_u.finish(&op_u, &mut tv_u).unwrap();
-        }
-
         // 2b. Collapsed single-block sumcheck boundary lanes (all 5 kinds: deg2, deg2_lag, gruen, deg3, deg4)!
         {
             let layout = Layout::new(&[("b", 19)]).unwrap(); // 128 lanes
@@ -3537,6 +2232,8 @@ mod tests {
             emit_sumcheck_deg3_rows(&mut reg, 30, 5);
             // 2 deg-4 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 40..45, t3 at 50..55)
             emit_sumcheck_deg4_monomial_rows(&mut reg, 40, 5, 50);
+            // 2 deg-3 monomial chains (len 2 + boundary + len 2 -> 5 active lanes at 60..65)
+            emit_sumcheck_deg3_monomial_rows(&mut reg, 60, 5);
 
             let mut w = vec![0u64; layout.words()];
             let r2a: Vec<[BinExt; 2]> = (0..3).map(|_| [ext(&mut rng), ext(&mut rng)]).collect();
@@ -3603,7 +2300,28 @@ mod tests {
             fill_sumcheck_deg4_monomial_boundary(&mut w, 42, 52, fin_4a, i4_b);
             fill_sumcheck_deg4_monomial(&mut w, 43, 53, i4_b, &m4_b, &c4_b);
 
+            // Degree-3 monomial `[c0, c2, c3]`: the next claim is `q(r)`, `q(0) + q(1) = claim`.
+            let m3m: Vec<[BinExt; 3]> = (0..4).map(|_| core::array::from_fn(|_| ext(&mut rng))).collect();
+            let c3m: Vec<BinExt> = (0..4).map(|_| ext(&mut rng)).collect();
+            let (i3m_a, i3m_b) = (ext(&mut rng), ext(&mut rng));
+            let expect = |init: BinExt, m: &[[BinExt; 3]], c: &[BinExt]| {
+                m.iter().zip(c).fold(init, |claim, (&[c0, c2, c3], &r)| {
+                    let c1 = claim ^ c2 ^ c3;
+                    c0 ^ c1 * r ^ c2 * r.square() ^ c3 * r.square() * r
+                })
+            };
+            let fin_3m_a = fill_sumcheck_deg3_monomial(&mut w, 60, i3m_a, &m3m[..2], &c3m[..2]);
+            assert_eq!(fin_3m_a, expect(i3m_a, &m3m[..2], &c3m[..2]));
+            fill_sumcheck_deg3_monomial_boundary(&mut w, 62, fin_3m_a, i3m_b);
+            let fin_3m_b = fill_sumcheck_deg3_monomial(&mut w, 63, i3m_b, &m3m[2..], &c3m[2..]);
+            assert_eq!(fin_3m_b, expect(i3m_b, &m3m[2..], &c3m[2..]));
+
             reg.check_witness(&w).unwrap();
+            // A changed `c3` of the first monomial round is refused.
+            let mut bad = w.clone();
+            let c3_word = ((60 << 3) | 3) * 8;
+            bad[c3_word] ^= 1;
+            assert!(reg.check_witness(&bad).is_err());
         }
 
         // 3. FinalMleLayout (`final_vars = 12`)

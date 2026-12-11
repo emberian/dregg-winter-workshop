@@ -4,7 +4,8 @@
 //!    constant `StepVk` (`step_vk_digest`) with `SSP1` serialization round-trips.
 //! 2. `SheetpanAkitaTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
 //! 3. Verifier-level, recursive-prover-level, and direct witness-level adversarial soundness
-//!    falsifiers covering the opening's sum-check rounds and fold terms, its high coefficient, stage-1 fibers, Merkle siblings/fibers/canopies,
+//!    falsifiers covering the opening's sum-check rounds and fold terms, its high coefficient, the Keccak GKR's
+//!    product, pack, position, value and input-reduction messages, stage-1 fibers, Merkle siblings/fibers/canopies,
 //!    state chaining, `step_vk_digest`, genesis state, `nz_bit` (`H1`), `bshout_ind` (`H2`),
 //!    `UnifiedStepCo` / `EvalVm` witness tampering, and receipt forgeries (a lowered last
 //!    nullifier, an inflated balance, a receipt word swapped after the slot circuit saw it).
@@ -288,6 +289,34 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
             prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [0x3C; 32]).is_err(),
             "tampered high coefficient must fail in-circuit witness check"
         );
+    }
+
+    // 3a''. Tampered Keccak GKR messages (a product coefficient, a pack round, a position round, a
+    //       value, an input-reduction round), rejected both externally and in-circuit.
+    {
+        let lp0 = &pi_1.keccak.layers()[0];
+        let per_layer = lp0.product.len() + lp0.packs.len() + lp0.positions.len() + lp0.values.len();
+        let top = pi_1.keccak.top().len();
+        let elem = |l: usize, off: usize| top + l * per_layer + off;
+        let (packs, positions, values) = (lp0.product.len(), lp0.product.len() + lp0.packs.len(), per_layer - 3);
+        let bottom = top + pi_1.keccak.layers().len() * per_layer;
+        for (what, e, seed) in [
+            ("product coefficient", elem(4, 9), 0x3Du8),
+            ("pack round", elem(7, packs + 3), 0x3E),
+            ("position round", elem(2, positions + 5), 0x3F),
+            ("value", elem(11, values + 2), 0x40),
+            ("input round", bottom + 7, 0x41),
+        ] {
+            let mut bytes = pi_1.keccak.to_bytes();
+            bytes[2 + 40 * e] ^= 1;
+            let mut bad = pi_1.clone();
+            bad.keccak = dsig_keccak_gkr::GkrProof::from_bytes(&bytes).unwrap();
+            assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered Keccak GKR {what} must fail verify");
+            assert!(
+                prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [seed; 32]).is_err(),
+                "tampered Keccak GKR {what} must fail in-circuit witness check"
+            );
+        }
     }
 
     // 3b. A tampered sent symbol of a stage-1 fiber (the folded ones are not sent) rejected both

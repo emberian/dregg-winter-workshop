@@ -26,7 +26,8 @@ pub enum Variant {
 }
 
 impl Variant {
-    pub(crate) fn tag(self) -> u8 {
+    /// The variant's byte in [`crate::GkrProof::to_bytes`].
+    pub fn tag(self) -> u8 {
         match self {
             Variant::TurboShake12 => 1,
             Variant::Keccak24 => 2,

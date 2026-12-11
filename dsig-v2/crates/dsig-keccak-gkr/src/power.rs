@@ -25,7 +25,7 @@ const EVAL_BYTES: usize = 8 * EVAL_WORDS;
 
 /// Whether `s` lies outside `GF(2^160)` and `GF(2^64)`, the maximal proper subfields of
 /// `GF(2^320)`.
-pub(crate) fn generates(s: BinExt) -> bool {
+pub fn generates(s: BinExt) -> bool {
     if s.frobenius(1) == s {
         return false;
     }
