@@ -535,7 +535,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     use dsig_slab::slab::{Bits, CoProver, CoVerifier};
     use dsig_slab::word_ops::{ShiftOp, SimdWordAndCo, WordLin, WordSystem};
 
-    // 1. WordSystem for 16 parallel lanes (6 words/lane -> word_vars = 3, lane_vars = 4 -> 13 bits):
+    // 1. WordSystem of 6 words per lane (word_vars = 3), `2^lane_vars` lanes:
     //    w0 = en (0/1), w1 = a, w2 = b, w3 = a & rotl64(b, 7), w4 = (w3 ^ (a >> 3)) & (b ^ 0x55..55), w5 = tag
     let mut sys = WordSystem::new(6);
     sys.push_lin(
@@ -548,7 +548,13 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
         &WordLin::word(2).xor_with(&WordLin::from_const(0x5555_5555_5555_5555)),
         &WordLin::word(4),
     );
-    let lane_vars = 7usize; // 128 lanes (nv = 18 -> real Akita compression over BinPcs)
+    // 512 lanes, a 2^20-bit table. Akita's opening barely grows with the table and BinPcs's
+    // does, so whether Akita compresses is a property of the size. Measured with the plan-table
+    // openings (2026-12-11): at 2^18 bits (128 lanes) Akita 51,624 B against BinPcs Qrom128
+    // 65,344 B (1.27x); at 2^20 (512 lanes) 62,838 B against 140,558 B (2.24x); at 2^21 Akita is
+    // 67,273 B, over the 64 KiB bound below.
+    let lane_vars = 9usize;
+    let n_lanes = 1usize << lane_vars;
     let simd_vars = SimdWordAndCo::segment_vars(&sys, lane_vars);
 
     // 2. SelfShoutCo: 16-entry write-once 64-bit arena, 16 Base4 queries.
@@ -558,7 +564,7 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     let arena_vars = SelfShoutCo::arena_vars(log_k, val_bit_vars);
     let query_vars = SelfShoutCo::query_vars(log_k, log_n, val_bit_vars, ShoutDigitBase::Base4);
 
-    // 3. Receive segment for ChannelCo (16 rows * 8 words/row -> 13 bits) + inactive segment.
+    // 3. Receive segment for ChannelCo (one 8-word row per lane) + inactive segment.
     let recv_vars = simd_vars;
 
     let layout = Layout::new(&[
@@ -571,15 +577,15 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     .unwrap();
     let simd_co = SimdWordAndCo::new(&layout, "simd", &sys, lane_vars).unwrap();
     let shout_co = SelfShoutCo::new(&layout, "arena", "reads", log_k, log_n, val_bit_vars, ShoutDigitBase::Base4).unwrap();
-    let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), 128, 3, 0, 0, &[1, 3, 4]).unwrap();
-    let recv_port = ChannelPort::from_word_layout(layout.id("recv").unwrap(), 128, 3, 0, 0, &[1, 3, 4]).unwrap();
+    let emit_port = ChannelPort::from_word_layout(layout.id("simd").unwrap(), n_lanes, 3, 0, 0, &[1, 3, 4]).unwrap();
+    let recv_port = ChannelPort::from_word_layout(layout.id("recv").unwrap(), n_lanes, 3, 0, 0, &[1, 3, 4]).unwrap();
     let idle_port = ChannelPort::inactive(layout.id("idle").unwrap());
     let chan_co = ChannelCo::new(vec![emit_port, idle_port], vec![recv_port]).unwrap();
 
     // Populate witness table.
     let mut table = vec![0u64; layout.words()];
-    let mut lanes = Vec::with_capacity(128);
-    for l in 0..128usize {
+    let mut lanes = Vec::with_capacity(n_lanes);
+    for l in 0..n_lanes {
         let en = u64::from(l % 3 != 0);
         let a = 0x1020_3040_5060_7080u64.wrapping_mul(l as u64 + 1).wrapping_add(0x9e37_79b9_7f4a_7c15);
         let b = 0xfedc_ba98_7654_3210u64.wrapping_mul(l as u64 + 3) ^ ((l as u64) << 17);
@@ -590,11 +596,11 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     }
     simd_co.fill(&layout, &lanes, &mut table);
 
-    // Fill permuted receive lanes (cyclic shift by 5 mod 16).
+    // Fill permuted receive lanes (cyclic shift by 37).
     let recv_seg = layout.id("recv").unwrap();
     let recv_base = layout.word_range(recv_seg).start;
-    for l in 0..128usize {
-        let dst = (l + 37) % 128;
+    for l in 0..n_lanes {
+        let dst = (l + 37) % n_lanes;
         let row = recv_base + (dst << 3);
         table[row] = lanes[l][0];
         table[row + 1] = lanes[l][1];
@@ -785,8 +791,8 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
     // and opens table B against `other_root`. Both `SlabAkitaVerifier::finish` and
     // `verify_slab_akita` MUST reject with `WrapError::RootMismatch`.
     let mut other_table = vec![0u64; layout.words()];
-    let mut other_lanes = Vec::with_capacity(128);
-    for l in 0..128usize {
+    let mut other_lanes = Vec::with_capacity(n_lanes);
+    for l in 0..n_lanes {
         let en = u64::from(l % 2 == 0);
         let a = 0x5566_7788_99aa_bbccu64.wrapping_mul(l as u64 + 7) ^ 0x1337_beef_cafe_0001;
         let b = 0x0123_4567_89ab_cdefu64.wrapping_mul(l as u64 + 5) ^ ((l as u64) << 11);
@@ -795,8 +801,8 @@ fn spine_akita_multi_coprocessor_simd_self_shout_channel_compresses_opening() {
         other_lanes.push([en, a, b, w3, w4, (l ^ 0x55) as u64]);
     }
     simd_co.fill(&layout, &other_lanes, &mut other_table);
-    for l in 0..128usize {
-        let dst = (l + 37) % 128;
+    for l in 0..n_lanes {
+        let dst = (l + 37) % n_lanes;
         let row = recv_base + (dst << 3);
         other_table[row] = other_lanes[l][0];
         other_table[row + 1] = other_lanes[l][1];
