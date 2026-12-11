@@ -86,8 +86,8 @@ use dsig_field::{Field, par};
 use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{
-    BIT_VARS, LinkHost, LinkTarget, PointerLinkCo, bits_point, chunk_mask, compress, entry_table, fill_link_pointers,
-    column_values, mirror_pi, scaled_lut,
+    BIT_VARS, EntryWords, LinkHost, LinkTarget, PointerLinkCo, at_node2, bits_point, chunk_mask, column_values, compress,
+    fill_link_pointers, fold_pairs_sparse, mirror_pi, scaled_lut, touched_pairs,
 };
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
@@ -455,10 +455,12 @@ struct LinkOracle<'a> {
     /// The table's data words (each part's columns are read at `r_<w_k` for the finals).
     layout: &'a Layout,
     words: &'a [u64],
-    eq_b: Vec<BinExt>,
     round: usize,
-    /// Entry phase: `access` and `M`.
+    /// Entry phase: `access`, the pairs where it can be nonzero (round 0), and `M`: read from the
+    /// words in round 0 and materialized folded at `r_0` ([`EntryWords::fold0`]).
     access: Vec<BinExt>,
+    pairs: Vec<usize>,
+    entries: EntryWords<'a>,
     m: Vec<BinExt>,
     /// After the entry phase: `T_kc~(r_<w_k)` (part-major) and the part selectors at `r`.
     t_r: Vec<BinExt>,
@@ -484,12 +486,13 @@ struct LinkOracle<'a> {
 }
 
 impl LinkOracle<'_> {
-    /// `sum_j access(j) M(j)` at the nodes `0, 1, x_2` from one SIMD pass of pair products:
-    /// `s2 = s0 + x_2 (s0 + s1 + c2) + x_2^2 c2` with `c2 = sum (a0 + a1)(m0 + m1)`.
+    /// `sum_j access(j) M(j)` at the nodes `0, 1, x_2` from its pair products: in round 0 over the
+    /// touched pairs and the words ([`EntryWords::round0`]), later in one SIMD pass.
     fn entry_round(&self) -> Vec<BinExt> {
         let x2 = BinExt::domain_node(2);
-        let [s0, s1, c2] = pair_products(&self.access, &self.m);
-        let s2 = s0 ^ (x2 * (s0 ^ s1 ^ c2)) ^ (x2 * x2 * c2);
+        let sums = if self.round == 0 { self.entries.round0(&self.access, &self.pairs) } else { pair_products(&self.access, &self.m) };
+        let [s0, s1, _] = sums;
+        let s2 = at_node2(sums);
         let kc = self.k_const * self.c0;
         vec![s0 ^ kc, s1, s2 ^ (kc * (BinExt::ONE ^ x2))]
     }
@@ -595,7 +598,7 @@ impl LinkOracle<'_> {
             .target
             .parts
             .iter()
-            .flat_map(|p| column_values(self.layout, self.words, p, r, &self.eq_b))
+            .flat_map(|p| column_values(self.layout, self.words, p, r, &self.entries.eq_b))
             .collect();
         let mut cols_r = BinExt::ZERO;
         for (k, &sk) in self.sel.iter().enumerate() {
@@ -620,8 +623,13 @@ impl RoundOracle for LinkOracle<'_> {
     fn bind(&mut self, x: BinExt) {
         let (w, lv) = (self.co.target.entry_vars(), self.co.lane_vars());
         if self.round < w {
-            self.access = fold(&self.access, x);
-            self.m = fold(&self.m, x);
+            if self.round == 0 {
+                self.access = fold_pairs_sparse(&self.access, &self.pairs, x);
+                self.m = self.entries.fold0(x);
+            } else {
+                self.access = fold(&self.access, x);
+                self.m = fold(&self.m, x);
+            }
             self.c0 *= BinExt::ONE ^ x;
             self.point_r.push(x);
             self.round += 1;
@@ -762,7 +770,7 @@ impl ZkCoProver for PointerLinkZkCo {
         let layout = table.layout;
         let coins = self.bind(layout, t)?;
         let tg = &self.target;
-        let ((w, first), d, nc, pp) = (tg.placement(), self.d(), tg.coords(), self.per_port());
+        let (w, d, nc, pp) = (tg.entry_vars(), self.d(), tg.coords(), self.per_port());
         let words = table.data_words;
         let eq_b = eq_table(&coins.tau_b);
         let lut_b = scaled_lut(&eq_b, BinExt::ONE);
@@ -775,6 +783,7 @@ impl ZkCoProver for PointerLinkZkCo {
 
         // Host tables, `access` and `K`; no branch on `en` or on a pointer changes what is sent.
         let mut access = vec![BinExt::ZERO; 1 << w];
+        let mut touched = Vec::new();
         let mut k_const = BinExt::ZERO;
         let mut hosts = Vec::with_capacity(self.hosts.len());
         let mut ptr_words = Vec::with_capacity(self.hosts.len());
@@ -821,6 +830,7 @@ impl ZkCoProver for PointerLinkZkCo {
                         }
                         for s in sigmas {
                             access[s] ^= weight;
+                            touched.push(s);
                         }
                     }
                 }
@@ -831,7 +841,7 @@ impl ZkCoProver for PointerLinkZkCo {
         }
 
         // Entry tables.
-        let m = entry_table(tg, layout, words, &first, w, &coins.gamma, &eq_b);
+        let entries = EntryWords::new(tg, layout, words, &coins.gamma, &eq_b);
 
         // Blinding values: chunk `i` of `blind_seg` at `sigma`.
         let n_finals = Self::count_finals(tg, &self.hosts, d);
@@ -849,10 +859,11 @@ impl ZkCoProver for PointerLinkZkCo {
             coins: &coins,
             layout,
             words,
-            eq_b,
             round: 0,
             access,
-            m,
+            pairs: touched_pairs(touched),
+            entries,
+            m: Vec::new(),
             t_r: Vec::new(),
             sel: Vec::new(),
             k_const,
