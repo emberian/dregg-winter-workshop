@@ -1,13 +1,20 @@
 # Tiling: pay for the bits we use
 
-2026-12-11, lane T, phase 1 (measure, design, prototype; no change to the slab or the PCS).
-Tags: **[exact]** counted from the assembled tables (`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs`)
-or from a layout formula read in the code; **[measured]** with the machine, threads and runs
-stated; **[est]** a model, not built. The prototype is the example above; run it with
-`cargo run --profile test -p panzk-zkvm --example sem_vm_tiling [tree|merkle] [sizes] [bench [nogrind] [runs=N]] [qrom]`.
+2026-12-11, lane T. Phase 1 (sections 1-6): measure, design, prototype. Phase 2 (section 7):
+tiling built in the slab (`7fe5b596`), with linear claims in the claim batch and the Lean model.
+Tags: **[exact]** counted from the assembled tables (`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs`,
+`cargo run --profile test -p panzk-zkvm --example sem_vm_tiling [tree|merkle] [sizes]`) or from a
+layout formula read in the code; **[measured]** with the machine, threads and runs stated;
+**[est]** a model, not built.
 
 ## 0. Summary
 
+* **Phase 2, built** (section 7). The slab commits the dense table of each segment's live pieces
+  (`Layout::tiled`) and proves the coprocessors' claims as linear claims on it. `sem_vm`'s Merkle
+  tables halve (`2^23 -> 2^22`, `2^26 -> 2^25`) and their proofs lose 10-16% of their bytes
+  (openings 14-23%); the tree tables stay at `2^24` and `2^27` [measured]. Every other slab user
+  is byte-identical. The claim batch is about 12 pool dispatches instead of about 55: on bb2 at 8
+  threads it takes 0.35-0.5 of the old batch, which was slower at 8 threads than at 1 [measured].
 * **Where the bits go** [exact]. The plain `sem_vm` tables are 47-54% data. The rest is padding
   inside an instance (unused words of a lane, unused ports, the 448 unused bits of a 2048-bit
   sponge row, the arena rounded to an even `log_k`: 12-20%), padding instances (lanes past the
@@ -306,8 +313,10 @@ Three things make that work:
 
 ## 3. Prototype and measurements
 
-`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs`. For each workload it builds the plain table,
-cuts every segment into canonical pieces (policy `All`: every axis by its live extent; `Instances`:
+`panzk/crates/panzk-zkvm/examples/sem_vm_tiling.rs` as of `4912d5a7` (since phase 2 it keeps only
+the bit accounting, reading the plain table's axes from its tiled layout; the tiling and the
+bench below are superseded by section 7). For each workload it built the plain table,
+cut every segment into canonical pieces (policy `All`: every axis by its live extent; `Instances`:
 instance axes only), places them with `Layout::new`, and copies the words.
 
 **Checks** [measured, Mac]: for every segment of all four workloads, `P_s~(z)` from today's table
@@ -383,6 +392,8 @@ meaningful (one parallel commit per row; 50.7 against 55.7 ms at `tree 10`).
 
 ## 4. Recommendation
 
+Item 1 is built (section 7); items 2 and 3 are open.
+
 1. **Tiling in the slab, with linear claims** (phase 2, my files). `Layout` stays the logical
    layout the coprocessors see. A `Tiling` built from the logical layout and per-segment axes with
    public counts gives the pieces and the dense layout; `SlabProver::commit` commits the dense
@@ -413,6 +424,8 @@ meaningful (one parallel commit per row; 50.7 against 55.7 ms at `tree 10`).
 
 ## 5. Lean
 
+As planned in phase 1; what was built is section 7.3.
+
 * `Dsig/Spine/ClaimBatch.lean` (spec-locked; relock with `scripts/check_lean_spec_lock.py
   --lock`): a claim becomes `(List (R × List R)) × R`, holding when
   `sum_k c_k mle z_k m = v`; `batchWeight` is `sum_i eta^i sum_k c_ik eqCube z_ik`;
@@ -440,8 +453,204 @@ meaningful (one parallel commit per row; 50.7 against 55.7 ms at `tree 10`).
 * Whether the opening's sum-check work should also follow `D`: with the row variables bound
   first it stays at `2^m`. A low-variables-first order would let every round skip the zero tail
   but forbids the row code. Which costs more depends on `R` and on O's fused sum-check.
-* How many pieces a real linear-claim batch can take before the per-piece passes show; the
-  prototype's split claims pay 0.05-0.2 ms per piece claim at one thread on bb2 and about 0.5 ms
-  at eight.
+* (Settled in phase 2.) A linear-claim batch pays a per-term setup (two `eq` tables of at most
+  `2^10` entries) that shows at one thread on the tree, whose 87-108 pieces give a few hundred
+  terms: 30.2 -> 33.3 ms at `tree 10` (section 7.6).
 * The hiding numbers are sizes, not times; the blinding-piece size per claim (`c`) needs the span
   check on real points.
+
+## 7. Phase 2: tiling in the slab (built, `7fe5b596`)
+
+Recommendation 1 of section 4, as built. Tags as in the header.
+
+### 7.1 What the slab commits
+
+* **Axes.** `Layout::tiled(&[(name, &[Axis])])` takes each segment as axes above the 64 bits of a
+  word, least significant first: `Axis { vars, live, pad }`, `pad` `Zero` (unused words, ports,
+  state rows, the arena's tail) or `Repeat` (entries past `live` are copies of entry `live`, the
+  padding instance). `Layout::new(&[(name, vars)])` is the special case of one whole axis per
+  segment.
+* **Pieces.** Each axis that is not whole is cut by the binary digits of `live` into aligned blocks
+  at the canonical offsets, plus one copy cover for a `Repeat` axis; a segment's pieces are the
+  products of its axes' covers, packed like segments into the committed table (`committed_vars`,
+  `committed_words`). Both sides derive them from the axes; nothing about them is sent.
+* **The logical table** is what the coprocessors read (`Bits`) and claim on, unchanged in shape.
+  It is the tiled view of the committed table: a covered position reads its piece, and every
+  other position (zero padding, the table past the last segment) reads zero. The prover checks
+  that the logical table it was given is that view (`Layout::committed_table`, which refuses set
+  padding or a padding lane that is not the padding instance: `SlabError::Padding`), so the
+  coprocessors' claims are claims on the committed data.
+* **Claims.** `Layout::terms(z)` turns a logical claim into the linear claim
+  `sum_T c_T(z) W~(pi_T(z) ++ sel_T)`; `c_T` is `eq(z_top, sel_s)` (the segment the claim is
+  lifted from) times `eq(z_a[free..], offset >> free)` per block axis and `1 + prefix(z_a, live)`
+  per copy axis, `prefix` by an `O(vars)` recursion (`prefix_eq`).
+* **No cut axis, no change.** A layout whose axes are all whole commits its logical table as is
+  and a claim is its own single term, so every slab user other than `sem_vm` produces the same
+  bytes as before (the batch's streamed prover is checked against the dense protocol on the
+  identity view).
+* **The opening** batches whenever there are two claims or more or the layout is tiled, so the
+  `BinPcs` (or Akita) opening proves one plain claim on the committed table.
+
+### 7.2 The claim batch takes linear claims
+
+* A `Term` is `coef * <m, w>` with `w(u, y) = prod_j lane_j[u_j] * eq(point, y)`: the six in-word
+  variables in product form, one pair per variable (`eq` is `(1 + z_j, z_j)`; a word view is
+  `(1, X^(2^j))`, which batches unchanged, test `word_view_terms_batch_like_bit_claims`), the word
+  variables by an `eq` point. The verifier's weight is the product formula (`Term::weight_at`).
+* The batch absorbs the claims as the coprocessors made them, `(z, v)`, and expands them through
+  a public `ClaimView` (`Identity`, or the `Layout` bound with the commitment), so a tiled claim
+  costs the transcript what a plain one did.
+* Prover: one parallel pass gives every term's 64 lane values over its support (the aligned block
+  its Boolean tail selects); the terms of a claim share one 64-entry weight table in the six
+  in-word rounds; one pass builds `K'`, one `M`; each word round folds both tables and computes
+  the next message in one pass. A batch is about 12 pool dispatches; the old one was about 55
+  (two per claim, three per word round above the parallel threshold).
+
+### 7.3 Lean
+
+* `Dsig.Spine.ClaimBatch` (relocked): a claim is `LinClaim R = List (R × Weight R) × R`, a weight
+  a list of pairs (`weightCube`, `weightPt`, `wval`); `claim_batch_sound` keeps its statement and
+  bound `((K - 1)|S| + |S| 2n) |S|^n / |S|` for linear claims; `ofClaim_holds` embeds a plain
+  claim (`wval_eqPairs`: `eq`'s pairs give the multilinear extension). Falsifiers: the moved value
+  and the late values as before, and `falsifier_dropped_coefficients` (a two-term claim whose
+  coefficients are dropped is false; a non-`eq` pair is a claim too).
+* `Dsig.Spine.Tiling` (new, locked): `Cover.block f s` / `Cover.rep live`, a piece as one cover
+  per axis; `mle_pieceAt` (one piece's extension is `pieceWeight · src~(piecePoint)`),
+  `mle_tiledView` and `tiled_claim_iff` (a claim on the logical segment is the linear claim of
+  its pieces on `W`, the claim batch's `LinClaim` with `eq` pairs). `eqAt` and `prefixW` are the
+  verifier's recursions; `mle_eqInd`, `mle_lt`, `mle_ge` show they extend `[x = k]`, `[x < n]`,
+  `[x >= n]`. `instance_wf` / `instance_identity`: a 1-bit word by 3 live lanes of 4, its three
+  canonical pieces in an 8-entry `W`, the hypotheses met and the identity at a point over `Int`.
+  Teeth: `tooth_misplaced_piece` (the lane-2 piece read at offset 2) and `tooth_copy_weight`
+  (the copy weighted by `prefix`) give values that are not the logical segment's.
+* Not modeled: the layout's segment selector factor (a lifted claim's `eq(z_top, sel_s)` is
+  `mle_lift`, `Dsig.Spine.Batch`), and the composition of the coprocessors' contracts with the
+  tiled view, which is `tiled_claim_iff` applied claim by claim.
+
+### 7.4 Users
+
+* `sem_vm` (transparent and Akita): the trace shape carries `SemTileCounts` (exact activations,
+  arena words, hash count), bound in the statement and checked against the powers of two; the
+  hiding shape carries none (the oblivious envelopes still produce identical shapes, scenarios 7
+  and 8). `build_plain_layout` cuts a region as words (`word_count` of `2^wv`) by lanes
+  (activations, the padding lane repeated), a pointer segment as ports by the host's lanes, the
+  sponge as 25 of 32 words by hashes (the zero-message instance repeated) by the two halves, the
+  arena by its words; the entry, the multiplier and the Akita pad are whole. Lane R's field rows
+  sit inside `word_count`, so they are live data.
+* The Akita slab (`dsig-compress` wrap): `SlabAkitaParams::for_layout` sizes the committed
+  table; the commit state keeps the dense table; `verify_slab_akita_in` takes the view.
+* Every other user (`sheetpan`, `xorand`, `zktls`, `passkey`, `voleith`, `layerless_spine`'s
+  hiding slab, the slab's own coprocessor tests, Twist) uses whole segments: unchanged bytes.
+  `dsig-agg::leanxmss` and `batch` do not commit through the slab (the leanXMSS table is
+  `dsig-keccak-gkr`'s, opened with `pcs::open` directly), so they are controls here.
+
+### 7.5 The claim batch at eight threads
+
+[measured, bb2: KVM guest on AMD EPYC-Milan, 32 vCPUs; `--release`, `-C target-cpu=native`;
+`prove_claim_batch` alone on a synthetic table with claims lifted onto sub-cubes of `2^(n-1)` ..
+`2^(n-6)` bits, as coprocessors make them; min of 5; old = `4912d5a7`'s batch, new = this one,
+built from one tree]
+
+| table, claims | old, 1 thread | old, 8 threads | new, 1 thread | new, 8 threads |
+|---|---|---|---|---|
+| `2^23`, 18 | 23.9 ms | 48.9 ms | 24.7 ms | 25.2 ms |
+| `2^24`, 14 | 44.9 ms | 72.9 ms | 42.7 ms | 38.0 ms |
+| `2^26`, 19 | 199.1 ms | 243.3 ms | 198.8 ms | 96.3 ms |
+| `2^27`, 13 | 324.8 ms | 372.1 ms | 314.3 ms | 130.6 ms |
+
+Why the old one got slower with threads: on this guest an empty eight-thread dispatch costs
+71-94 us back to back and 125-180 us after 200 us of serial work [measured, the same `par` in
+both builds], and the old batch made about 55 of them (two passes per claim, each a dispatch
+over the whole table that skipped the blocks off its support; three per word round above the
+parallel threshold), and allocated a fresh pair of tables for every word round, touched first
+inside the parallel fold. The new batch makes about 12 dispatches and allocates the round
+buffers once.
+
+Whole-process counts for the bench (table generation, the batch five times, and 1,000 empty
+dispatches; `perf stat`, 8 threads) agree for the larger table: at `2^27` the old build takes
+16,024 page faults and 13,712 context switches, the new one 7,311 and 9,703; at `2^23`, where
+the table generation dominates, 8,776 / 11,810 against 9,352 / 11,125 [measured, one run each].
+
+### 7.6 Before and after
+
+[measured, bb2 (KVM guest on AMD EPYC-Milan, 32 vCPUs); `--release`, `-C target-cpu=native`;
+`DSIG_THREADS` 1 or 8; `sem_vm_bus_profile` with `DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1`. Before
+and after are built back to back from one tree state (the shared tree at `7fe5b596`'s parent with
+lanes K, O and R's work in it), differing only by this change, and run alternately. Commit and
+claim batch: min of 6 runs over two sessions; opening and total: min of 3 with the PCS trace; verify:
+median of 6. Load average 0.6-3.7. The plan rows are the shipped ones, with grinding; since a
+proof is deterministic, its nonce search costs the same in every run and differs between the two
+sides by luck alone, so it is shown apart ("grind", with the row's bits) and left out of "open"
+and "prove".]
+
+Bits and bytes (identical in every run):
+
+| workload | committed table | proof, `Classical128` | opening | proof, `Qrom128` | opening |
+|---|---|---|---|---|---|
+| `tree 10` | `2^24 -> 2^24` | 312,000 -> 308,928 | 284,724 -> 281,612 | 400,238 -> 401,442 | 372,962 -> 374,126 |
+| `tree 13` | `2^27 -> 2^27` | 477,062 -> 469,452 | 446,066 -> 438,416 | 645,504 -> 640,654 | 614,508 -> 609,618 |
+| `merkle 512` | `2^23 -> 2^22` | 370,856 -> 329,920 (-11.0%) | 245,944 -> 204,984 (-16.7%) | 435,744 -> 365,540 (-16.1%) | 310,832 -> 240,604 (-22.6%) |
+| `merkle 4096` | `2^26 -> 2^25` | 524,438 -> 470,042 (-10.4%) | 388,366 -> 333,946 (-14.0%) | 659,004 -> 582,792 (-11.6%) | 522,932 -> 446,696 (-14.6%) |
+
+The tree's bytes move by query sampling (the table is the same size); the transparent shape adds
+`8 (regions + 2)` bytes of counts.
+
+Times in ms, `Classical128`:
+
+| workload | threads | commit | claim batch | open | prove | verify | grind (bits) |
+|---|---|---|---|---|---|---|---|
+| `tree 10` | 1 | 55.1 -> 54.1 | 30.2 -> 33.3 | 73.9 -> 77.1 | 271.6 -> 273.4 | 2.3 -> 2.6 | 7.5 -> 243.6 (18) |
+| `tree 13` | 1 | 431.9 -> 428.8 | 258.9 -> 245.6 | 584.2 -> 584.6 | 2159.2 -> 2141.0 | 3.1 -> 3.5 | 219.8 -> 114.7 (22) |
+| `merkle 512` | 1 | 16.1 -> 12.0 | 18.2 -> 11.2 | 24.9 -> 13.1 | 237.3 -> 228.1 | 4.8 -> 4.7 | 329.9 -> 24.8 (20 -> 18) |
+| `merkle 4096` | 1 | 219.4 -> 194.9 | 152.8 -> 85.4 | 304.4 -> 230.8 | 1791.8 -> 1621.0 | 5.6 -> 6.2 | 683.7 -> 9.3 (22 -> 18) |
+| `tree 10` | 8 | 30.9 -> 34.8 | 38.9 -> 23.8 | 57.8 -> 56.4 | 261.2 -> 259.1 | 5.8 -> 6.4 | 3.9 -> 48.6 (18) |
+| `tree 13` | 8 | 168.5 -> 169.3 | 236.0 -> 130.0 | 220.7 -> 204.0 | 1354.0 -> 1155.2 | 5.7 -> 8.6 | 31.8 -> 16.2 (22) |
+| `merkle 512` | 8 | 16.0 -> 7.3 | 27.5 -> 8.5 | 22.8 -> 13.5 | 323.9 -> 279.6 | 4.9 -> 4.8 | 61.6 -> 9.9 (20 -> 18) |
+| `merkle 4096` | 8 | 99.6 -> 89.0 | 177.9 -> 50.7 | 159.9 -> 119.6 | 1362.4 -> 1216.7 | 13.9 -> 17.0 | 115.0 -> 3.3 (22 -> 18) |
+
+Times in ms, `Qrom128`:
+
+| workload | threads | commit | claim batch | open | prove | verify | grind (bits) |
+|---|---|---|---|---|---|---|---|
+| `tree 10` | 1 | 54.9 -> 55.3 | 30.0 -> 33.2 | 73.2 -> 76.9 | 267.9 -> 275.9 | 2.6 -> 3.0 | 3.0 -> 33.5 (18) |
+| `tree 13` | 1 | 429.4 -> 430.0 | 260.5 -> 244.7 | 593.3 -> 588.1 | 2159.5 -> 2134.9 | 3.8 -> 4.2 | 574.5 -> 621.8 (22) |
+| `merkle 512` | 1 | 27.5 -> 15.0 | 18.2 -> 11.2 | 36.9 -> 16.5 | 258.3 -> 221.1 | 5.3 -> 5.4 | 8.4 -> 4.7 (18 -> 16) |
+| `merkle 4096` | 1 | 209.8 -> 109.2 | 149.7 -> 86.6 | 295.1 -> 152.1 | 1776.9 -> 1474.9 | 6.6 -> 6.3 | 101.9 -> 27.1 (22 -> 20) |
+| `tree 10` | 8 | 33.0 -> 32.7 | 37.1 -> 23.3 | 56.9 -> 57.5 | 269.6 -> 253.4 | 6.7 -> 8.1 | 1.8 -> 13.3 (18) |
+| `tree 13` | 8 | 161.1 -> 165.6 | 252.2 -> 116.9 | 252.7 -> 212.5 | 1317.1 -> 1177.2 | 9.4 -> 10.4 | 85.1 -> 89.9 (22) |
+| `merkle 512` | 8 | 20.8 -> 14.7 | 30.5 -> 8.6 | 34.0 -> 15.4 | 342.7 -> 292.4 | 7.3 -> 5.5 | 3.8 -> 2.6 (18 -> 16) |
+| `merkle 4096` | 8 | 94.9 -> 56.8 | 186.3 -> 46.0 | 151.4 -> 88.5 | 1393.6 -> 1132.7 | 16.9 -> 17.2 | 28.0 -> 10.2 (22 -> 20) |
+
+* **Merkle.** The committed table halves, the claim batch takes 0.25-0.62 of its old time, the
+  opening (without grinding) 0.45-0.76, and the whole proof 0.81-0.96 (the coprocessors, which run
+  over the logical table, are most of it). The commit halves at `Qrom128` but at `Classical128`
+  `merkle 4096` falls only 11% (219.4 -> 194.9 ms): the plan row at `2^25` is rate 1/16 and the
+  one at `2^26` rate 1/8, so the codeword is `2^29` symbols either way. That is the plan table's
+  choice (it buys proof bytes), not tiling's. The rows' grinding falls with the table (22 -> 18
+  bits at `Classical128`, 20 -> 18 at `merkle 512`): 16x and 4x fewer expected hashes, whatever
+  one transcript's luck.
+* **Tree.** Nothing shrinks; tiling costs the copy (`tile`: 1.3-2.2 ms at `tree 10`, 5.5-7.0 ms
+  at `tree 13`, in the commit column's run but not in it) and, at one thread, about 3 ms of claim
+  batch at `tree 10` (a few hundred terms' setup). At eight threads the new batch is 0.29-0.63
+  of the old on every workload.
+* **Verify** grows 0.3-0.6 ms at one thread (the verifier expands each claim into its terms).
+  At eight threads it is two to three times the one-thread time on both sides and swings by run
+  (13.8-18.1 ms before at `merkle 4096`, with an occasional 5.7): the pool's dispatch cost on this
+  guest, in verifier code this change does not touch.
+* **Control** (the same builds): `dsig-agg`'s `bench_leanxmss 700` does not commit through the
+  slab or use the claim batch; its proofs are byte-identical (705,680 and 912,740 B) and its times
+  agree within 1-4% (`Classical128`, one thread: 14,698.5 -> 15,303.4 ms; eight: 3,508.5 ->
+  3,453.0 ms; min of 3), which is the noise of these runs.
+
+### 7.7 Open
+
+* The tree workloads need the row-interleaved first stage (section 2.3 (a), recommendation 2),
+  which is lane O's `pcs.rs` and opening model; its constraint on O's fused sum-check (the first
+  `k` rounds bind the top word variables) stands.
+* The hiding slab is unchanged: a tiled layout given to `ZkSlabProver` commits its logical table
+  as is (section 2.5, recommendation 3).
+* The batch's per-term setup could share `eq` prefixes between the pieces of one claim (they take
+  the same coordinates of `z` in the same order); worth it only if the tree's one-thread batch
+  matters before the row commitment lands.
+* A coprocessor that reads its segment's padding (none does today) must now find the padding
+  instance or zeros there; `committed_table` refuses a table that does not.
