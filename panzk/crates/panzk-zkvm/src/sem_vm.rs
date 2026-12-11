@@ -2338,6 +2338,14 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
+    /// The layout of the data half [`Self::prove_zk`] commits for `exec` (the plain counterpart
+    /// is [`SemPlainTable::layout`]).
+    pub fn zk_layout(&self, exec: &SemExecution) -> Result<Layout, SemVmError> {
+        let shape = self.compute_shape(exec, true, false);
+        self.validate_shape(&shape, true)?;
+        Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
+    }
+
     /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `PointerLinkZkCo`).
     pub fn prove_zk(
         &self,
