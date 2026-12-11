@@ -209,7 +209,11 @@ host over `1 + ports (1 + columns + 2 chunks)` tables of field elements, one per
 from bits and words up front. [read] At `tree 10`: row sum-check 13 and 9 ms, row batches 6 and
 7.5, row tables 2.4 and 2.0, for the arena and call links; the two links are a third of the
 prove. [measured] Fewer ports and columns (section 1) cut it directly; its first rounds could
-run on bits as the regions' zerocheck does.
+run on bits as the regions' zerocheck does. A port whose target is the next row or the row's own
+companion no longer needs a lookup (`ports.md`, 2026-12-11): alone, an adjacent call link proves
+in a third of the lookup's multiplications at 2^14 lanes and an aligned 50-column permutation port
+in a thirteenth, with no pointer segment; in the measured programs the links were 1-3% of the
+verifier and their prover share moved within noise. [measured]
 
 ## 6. Threads
 
