@@ -75,9 +75,17 @@ target, hence GF(2^320): every folded codeword symbol in the opening is 40 bytes
 multiplication is 15 carry-less products (`ext.rs`, already Karatsuba and SIMD). Merkle digests
 are 50 bytes for both targets.
 
-This is deliberate, and the source says why it stops at unique decoding (exceptional challenges
-at the Johnson threshold for additive domains in a proper subfield, ePrint 2026/2424). It is a
-policy, not a flaw. But "Classical128" here is not what others call 128-bit: by the usual
+This is deliberate. What the source cites (Dao-Kominers-Thaler-Zheng, ePrint 2026/2424:
+exceptional challenges at the Johnson threshold and superpolynomially many beyond it, for additive
+domains in a proper subfield) rules out anything *beyond* the Johnson radius on our domains. It
+does not by itself force unique decoding: staying at `(1 - rho)/2` is the stricter choice of
+resting only on `[BCIKS20]` Theorem 1.4. Inside the Johnson radius there is now a proved mutual
+correlated agreement bound over every finite field and every evaluation domain, for the affine
+combiner `f + (alpha + beta x) g` with one coordinate of agreement loss (Chiesa-Weissenberg-
+Yogev-Zheng, arXiv 2611.15128, November 2026; in `~/paperbin`; read here: abstract, the worked
+`GF(2^128)` example and the related-work section, not the proofs). leanVM's binary WHIR and
+ZoltraaK fold with it. Using it would change how `BinPcs` folds, and by the per-query formula
+would cut queries by roughly 35-50% [est]. Not evaluated. It is a policy, not a flaw. But "Classical128" here is not what others call 128-bit: by the usual
 accounting (RBR >= 128, Johnson radius) the same code would use about 128 queries, and a
 128-bit field would make fibers 2.5x smaller. The opening is 80-93% of proof bytes, so our
 proof sizes are a statement about this policy first. The hiding numbers quoted so far are at
