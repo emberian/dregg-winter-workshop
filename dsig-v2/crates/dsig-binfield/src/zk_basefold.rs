@@ -57,13 +57,15 @@ use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+use crate::accounting::{self, sum_bits};
 use crate::ext::{
     BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, coset_fold_ext_slice, dot, dot_gf64, lerp_gf64_ext_slice,
     pair_products_c02, scale_slice,
 };
 use crate::merkle::{MerkleTree32, bit_reverse, root_from_opening32};
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
-use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables, proximity_radius};
+use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables};
+use crate::accounting::proximity_radius;
 use crate::poly::{StreamingEq, eq_at_index, eq_table, fold, mobius_gf64, xor_transform_ext};
 use crate::transcript::BinTranscript;
 use crate::zk_bitpcs::lanes;
@@ -100,11 +102,6 @@ pub const DEFAULT_POW_BITS: u32 = 20;
 /// Default inverse rate exponent (`rho = 2^-3 = 1/8`).
 pub const DEFAULT_LOG_INV_RATE: usize = 3;
 
-const QROM_RBR_CONST: f64 = 8.322;
-const QROM_MERKLE_CONST: f64 = 12.640;
-const QROM_SLACK: f64 = 0.023;
-const CLASSICAL_LOG_QUERY_BUDGET: f64 = 64.0;
-
 const WIRE_MAGIC: &[u8; 4] = b"ZKBF";
 const WIRE_VERSION: u8 = 1;
 
@@ -122,26 +119,12 @@ pub enum ZkBaseFoldError {
     Merkle { tree: usize },
 }
 
-fn sum_bits(a: f64, b: f64) -> f64 {
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    if hi == f64::INFINITY {
-        return lo;
-    }
-    lo - (1.0 + (lo - hi).exp2()).log2()
-}
-
 fn qrom_bits_at_budget(rbr: f64, k: usize, log_t: f64, digest_bits: f64) -> f64 {
-    let pair = 2.0 * log_t + (2.0 * k as f64 + 1.0) * (-log_t).exp2() * std::f64::consts::LOG2_E;
-    let rbr_term = rbr - QROM_RBR_CONST - pair;
-    let merkle_term = digest_bits - QROM_MERKLE_CONST - 3.0 * log_t;
-    sum_bits(rbr_term, merkle_term) - QROM_SLACK
+    accounting::qrom_bits(rbr, k, log_t, digest_bits)
 }
 
 fn classical_bits_at_budget(rbr: f64, digest_bits: f64) -> f64 {
-    sum_bits(
-        rbr - CLASSICAL_LOG_QUERY_BUDGET,
-        digest_bits - 2.0 - 2.0 * CLASSICAL_LOG_QUERY_BUDGET,
-    )
+    accounting::classical_bits(rbr, digest_bits)
 }
 
 #[inline]
@@ -159,20 +142,6 @@ const fn profile_targets(profile: BinZkProfile) -> (f64, f64, f64, f64) {
         BinZkProfile::Everyday80 => (80.0, 40.0, 104.0, (DIGEST32_BYTES * 8) as f64),
         BinZkProfile::Standard128 => (128.0, 64.0, 200.0, (DIGEST_BYTES * 8) as f64),
     }
-}
-
-/// Exact expected Octopus-deduplicated Merkle sibling count for `q` random queries into `leaves`.
-fn octopus_expected_siblings(leaves: usize, q: f64) -> f64 {
-    let n = leaves as f64;
-    let height = leaves.trailing_zeros() as usize;
-    let mut sibs = 0.0f64;
-    for k in 0..height {
-        let s = (1usize << k) as f64;
-        let p_none_one = (1.0 - s / n).powf(q);
-        let p_none_both = (1.0 - (2.0 * s) / n).max(0.0).powf(q);
-        sibs += (n / s) * (p_none_one - p_none_both);
-    }
-    sibs
 }
 
 /// Upper pad subcube range `P_r = {y in {0,1}^m : y_kappa = ... = y_{m-1} = 1} = [2^m - 2^kappa, 2^m)`.
@@ -569,13 +538,13 @@ fn estimated_proof_bytes_core(
         if idx == 0 {
             let w0 = 1usize << k;
             tot += cur_q * (w0 * (GF2_64::BYTES + BIN_EXT_BYTES) + salt_bytes) as f64;
-            tot += octopus_expected_siblings(leaves, cur_q) * digest_bytes as f64;
+            tot += accounting::expected_siblings(leaves, cur_q) * digest_bytes as f64;
         } else {
             let prev_q = cur_q;
-            cur_q = (leaves as f64) * (1.0 - (1.0 - 1.0 / (leaves as f64)).powf(prev_q));
+            cur_q = accounting::expected_distinct(leaves, prev_q);
             let missing = (cur_q * ((1usize << k) as f64) - prev_q).max(0.0);
             tot += 8.0 + missing * BIN_EXT_BYTES as f64;
-            tot += octopus_expected_siblings(leaves, cur_q) * digest_bytes as f64;
+            tot += accounting::expected_siblings(leaves, cur_q) * digest_bytes as f64;
         }
         d_cur -= k;
     }

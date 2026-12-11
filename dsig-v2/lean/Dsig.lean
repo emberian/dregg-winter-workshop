@@ -209,6 +209,8 @@ import Dsig.ConcreteSecurity.TargetSum
 import Dsig.ConcreteSecurity.HashSig
 import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
+import Dsig.ConcreteSecurity.BinPcsPlan
+import Dsig.ConcreteSecurity.BinPcsShipped
 import Dsig.Spine.Batch
 import Dsig.Spine.ClaimBatch
 import Dsig.ConcreteSecurity.Audit

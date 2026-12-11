@@ -1,0 +1,65 @@
+//! Gate between the plan table and the Lean rows.
+//!
+//! `lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` proves, row by row, that every shipped shape
+//! meets its target under the exact accounting of `BinPcsPlan` and misses it with one query
+//! fewer, and prints one line per row, pinned by `#guard_msgs`. This test requires those lines to
+//! be exactly the table's, in order: the same sizes, targets, rates, folds, final sizes, grinding
+//! bits and query counts, and the same challenge-round count `k` (Lean's `Row.challengeRounds`
+//! against `BinPcsParams::challenge_rounds`).
+
+use dsig_binfield::pcs_plan::rows::BIN_PLANS;
+use dsig_binfield::{BinPcsParams, BinTarget};
+
+const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/BinPcsShipped.lean");
+
+/// The lines of `/-- ... -/` docblocks immediately followed by `#guard_msgs in`.
+fn guard_msgs_lines(src: &str) -> Vec<&str> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "/--" {
+            let mut end = i + 1;
+            while end < lines.len() && lines[end].trim() != "-/" {
+                end += 1;
+            }
+            if end + 1 < lines.len() && lines[end + 1].trim() == "#guard_msgs in" {
+                out.extend(lines[i + 1..end].iter().map(|l| l.trim().trim_start_matches("info: ")).filter(|l| l.starts_with("binpcs ")));
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn line(p: &BinPcsParams) -> String {
+    let folds: Vec<String> = p.fold_schedule.iter().map(|k| k.to_string()).collect();
+    let t = match p.target {
+        BinTarget::Classical128 => "c",
+        BinTarget::Qrom128 => "q",
+        _ => unreachable!("no row for the comparison target"),
+    };
+    format!(
+        "binpcs n={} target={t} rate={} folds={} final={} pow={} q={} k={}",
+        p.bit_vars,
+        p.log_inv_rate,
+        folds.join(","),
+        p.final_vars,
+        p.pow_bits,
+        p.queries,
+        p.challenge_rounds()
+    )
+}
+
+#[test]
+fn every_table_row_is_pinned_in_lean() {
+    let lean = guard_msgs_lines(LEAN);
+    let rust: Vec<String> = BIN_PLANS.iter().map(|row| line(&BinPcsParams::from_row(row).unwrap())).collect();
+    assert!(!rust.is_empty());
+    assert_eq!(lean.len(), rust.len(), "row count");
+    for (l, r) in lean.iter().zip(&rust) {
+        assert_eq!(*l, r);
+    }
+}

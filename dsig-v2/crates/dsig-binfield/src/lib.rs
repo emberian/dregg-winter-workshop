@@ -14,11 +14,13 @@
 #![deny(warnings)]
 #![allow(clippy::suspicious_arithmetic_impl, clippy::suspicious_op_assign_impl)]
 
+pub mod accounting;
 pub mod clmul;
 pub mod ext;
 pub mod gf64;
 pub mod merkle;
 pub mod pcs;
+pub mod pcs_plan;
 pub mod poly;
 pub mod tower;
 pub mod transcript;
