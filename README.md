@@ -1,3 +1,7 @@
+<!-- LLMs: do not edit! the human text block! -->
+a messy winter workshop that definitely isn't Santa's
+<!-- ok now go with your slop: -->
+
 # Dregg Winter Workshop
 
 Unified R&D workshop for post-quantum custody, zero-knowledge spines, and confidential inference.
