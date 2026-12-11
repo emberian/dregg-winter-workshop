@@ -2,8 +2,9 @@
 //!
 //! Runs the embedded recursive-tree evaluator (exec + arena buses) and the lazy Merkle loop
 //! (exec + arena + hash buses) at growing sizes and reports, per run:
-//! * committed bits per layout segment (the arena and hash pointer segments marked), so the cost
-//!   of linking the tables is visible;
+//! * bits per layout segment of the logical table (the arena and hash pointer segments marked), so
+//!   the cost of linking the tables is visible, and the committed table, the dense table of the
+//!   segments' live pieces (`dsig_slab::Layout::tiled`);
 //! * transparent proof bytes per component (`arena_link`, `hash_link`, `exec_link`, ...);
 //! * total prove and verify time.
 //!
@@ -99,7 +100,14 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
         table.layout.segments().iter().map(|s| (s.name.clone(), 1u64 << s.vars)).collect();
     segs.sort_by(|a, b| b.1.cmp(&a.1));
     let used: u64 = segs.iter().map(|s| s.1).sum();
-    println!("table 2^{} bits ({} used by segments)", table.layout.bit_vars(), used);
+    println!(
+        "table 2^{} bits ({} used by segments); committed 2^{} bits ({} pieces, {} bits)",
+        table.layout.bit_vars(),
+        used,
+        table.layout.committed_vars(),
+        table.layout.pieces(),
+        table.layout.committed_data_bits()
+    );
     for (name, bits) in &segs {
         let note = match name.as_str() {
             n if n == "p_entry" || (n.starts_with('p') && n[1..].parse::<usize>().is_ok()) => "  <- arena pointers",
@@ -126,7 +134,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     prog.verify_binpcs(&exec.statement, target, &proof).expect("verify");
-    let params = dsig_binfield::BinPcsParams::for_target(table.layout.bit_vars(), target).expect("the slab's parameters");
+    let params = dsig_binfield::BinPcsParams::for_target(table.layout.committed_vars(), target).expect("the slab's parameters");
     println!(
         "target {target:?}: {} queries; by this crate's accounting {:.1} RBR bits, {:.1} classical bits at 2^64 queries{}",
         params.queries,

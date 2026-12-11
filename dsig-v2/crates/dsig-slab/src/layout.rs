@@ -1,11 +1,40 @@
-//! Segments of the committed table.
+//! Segments of the logical table, and the dense table committed for them.
 //!
-//! A segment of `vars` variables occupies the table positions `offset .. offset + 2^vars` with
-//! `offset` a multiple of `2^vars`, so it is the sub-cube obtained by fixing the table's top
+//! **Logical table.** A segment of `vars` variables occupies the positions `offset .. offset + 2^vars`
+//! with `offset` a multiple of `2^vars`, so it is the sub-cube obtained by fixing the table's top
 //! `n - vars` index bits to the bits of `offset >> vars`. For a point `z` of the segment,
-//! `seg~(z) = m~(z, sel)` with `sel` those bits as field constants ([`Layout::lift`]).
+//! `seg~(z) = P~(z, sel)` with `sel` those bits as field constants ([`Layout::lift`]). Coprocessors
+//! read this table ([`crate::Bits`]) and make their claims on it.
+//!
+//! **Axes.** Above the 64 bits of a word, a segment's index is a list of [`Axis`] (least
+//! significant first): `vars` variables of which entries `0 .. live` hold data, entries past `live`
+//! being zeros ([`Pad::Zero`]: unused words of a lane, unused ports, the arena's tail) or copies of
+//! entry `live` ([`Pad::Repeat`]: one padding instance standing for every padding lane). A segment
+//! given by its size alone ([`Layout::new`]) is one whole axis.
+//!
+//! **Tiling.** If no axis is cut, the committed table *is* the logical table. Otherwise
+//! ([`Layout::tiled`]) each axis is cut into the aligned blocks of the binary digits of `live`, in
+//! decreasing size at the canonical offsets, plus for [`Pad::Repeat`] one copy cover mapping every
+//! entry past `live` to entry `live`; the *pieces* of a segment are the products of its axes'
+//! covers, and the committed table `W` is the pieces packed like segments. Both sides derive the
+//! pieces from the axes; nothing about them is sent. The logical table is the tiled view of `W`:
+//! a covered position reads its piece's entry, and every other position (zero padding, the table
+//! past the last segment) reads zero. A claim `P~(z) = v` on it is the linear claim
+//!
+//! ```text
+//! sum_T c_T(z) W~(pi_T(z)) = v,
+//! c_T(z) = eq(z_top, sel_s) * prod_{block axes} eq(z_a[free..], offset >> free)
+//!                           * prod_{repeat axes} (1 + prefix(z_a, live)),
+//! ```
+//!
+//! `pi_T(z)` the free coordinates of `z` in axis order followed by the piece's selector bits in `W`,
+//! and `prefix(z, n) = sum_{l < n} eq(z, l)` ([`Layout::terms`]; Lean `Dsig.Spine.Tiling`). The
+//! claim batch ([`crate::claim_batch`]) proves these linear claims on `W`.
 
 use dsig_binfield::BinExt;
+use dsig_field::par;
+
+use crate::claim_batch::{ClaimView, Term};
 
 /// Index of a segment in its [`Layout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,8 +45,48 @@ pub struct Segment {
     pub name: String,
     /// Number of index variables: the segment holds `2^vars` bits.
     pub vars: usize,
-    /// First table position, a multiple of `2^vars`.
+    /// First position in the logical table, a multiple of `2^vars`.
     pub offset: usize,
+}
+
+/// What the entries of an [`Axis`] past its live extent hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pad {
+    /// Zeros.
+    Zero,
+    /// Copies of entry `live`, the padding instance.
+    Repeat,
+}
+
+/// One index axis of a segment above the bits of a word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Axis {
+    /// Index variables of the axis (at least one).
+    pub vars: usize,
+    /// Entries `0 .. live` hold data (`1 <= live <= 2^vars`).
+    pub live: usize,
+    pub pad: Pad,
+}
+
+impl Axis {
+    /// Every entry holds data.
+    pub const fn whole(vars: usize) -> Self {
+        Self { vars, live: 1 << vars, pad: Pad::Zero }
+    }
+
+    /// Entries past `live` are zero.
+    pub const fn zero(vars: usize, live: usize) -> Self {
+        Self { vars, live, pad: Pad::Zero }
+    }
+
+    /// Entries past `live` are copies of entry `live`.
+    pub const fn repeat(vars: usize, live: usize) -> Self {
+        Self { vars, live, pad: Pad::Repeat }
+    }
+
+    fn is_whole(&self) -> bool {
+        self.live == 1 << self.vars
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,58 +95,253 @@ pub enum LayoutError {
     /// exceed 2^40 bits.
     Size,
     DuplicateName,
+    /// An axis has no variables, or a live extent outside `1 ..= 2^vars`.
+    Axis,
 }
 
-/// The segments of one table of `2^bit_vars` bits.
+/// Why a logical table cannot be committed under its tiled [`Layout`]: the honest table reads
+/// zero in every zero padding and repeats its padding instance, and the tiling commits only that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaddingError {
+    /// A zero padding position of the segment is set, or a padding instance differs from entry
+    /// `live` of its axis.
+    Segment(SegId),
+    /// A position past the last segment is set.
+    Tail,
+}
+
+/// How a piece covers one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cover {
+    /// Entries `offset .. offset + 2^free` (`offset` a multiple of `2^free`).
+    Block { free: usize, offset: usize },
+    /// Entries `live ..`, every one read from entry `live`.
+    Repeat { live: usize },
+}
+
+impl Cover {
+    fn free(&self) -> usize {
+        match *self {
+            Cover::Block { free, .. } => free,
+            Cover::Repeat { .. } => 0,
+        }
+    }
+}
+
+/// A piece of a segment, placed in the committed table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Piece {
+    seg: usize,
+    /// One cover per axis of the segment.
+    covers: Vec<Cover>,
+    /// `6 + sum of free`.
+    vars: usize,
+    /// Position in the committed table, a multiple of `2^vars`.
+    offset: usize,
+}
+
+/// The segments of one logical table of `2^bit_vars` bits, and the table committed for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     bit_vars: usize,
     segments: Vec<Segment>,
+    axes: Vec<Vec<Axis>>,
+    /// Empty when no axis is cut: the committed table is the logical table.
+    pieces: Vec<Piece>,
+    /// The pieces of segment `s` are `pieces[piece_range[s]]`.
+    piece_range: Vec<core::ops::Range<usize>>,
+    /// Piece indices in order of committed offset.
+    by_offset: Vec<usize>,
+    committed_vars: usize,
 }
 
 /// Fewest variables a `BinPcs` table can have.
 pub const MIN_TABLE_VARS: usize = 13;
 
+/// Offsets of blocks of `2^vars[i]` packed in order of decreasing size (stable), which keeps every
+/// offset aligned, and the bits used.
+fn pack(vars: &[usize]) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..vars.len()).collect();
+    order.sort_by_key(|&i| core::cmp::Reverse(vars[i]));
+    let mut placed = vec![0usize; vars.len()];
+    let mut next = 0usize;
+    for i in order {
+        placed[i] = next;
+        next += 1 << vars[i];
+    }
+    (placed, next)
+}
+
+fn table_vars(used: usize) -> usize {
+    (used.max(1).next_power_of_two().trailing_zeros() as usize).max(MIN_TABLE_VARS)
+}
+
+/// The covers of an axis: the blocks of the binary digits of `live` in decreasing size, each at
+/// the canonical offset (the sum of the larger digits), and for [`Pad::Repeat`] the copy cover.
+fn covers(a: &Axis) -> Vec<Cover> {
+    if a.is_whole() {
+        return vec![Cover::Block { free: a.vars, offset: 0 }];
+    }
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for b in (0..a.vars).rev() {
+        if (a.live >> b) & 1 == 1 {
+            out.push(Cover::Block { free: b, offset });
+            offset += 1 << b;
+        }
+    }
+    if a.pad == Pad::Repeat {
+        out.push(Cover::Repeat { live: a.live });
+    }
+    out
+}
+
+/// `eq(z, k)` at the Boolean point of the bits of `k`.
+fn eq_bits(z: &[BinExt], k: usize) -> BinExt {
+    z.iter()
+        .enumerate()
+        .fold(BinExt::ONE, |acc, (i, &r)| acc * if (k >> i) & 1 == 1 { r } else { BinExt::ONE ^ r })
+}
+
+/// `(prefix(z, n), eq(z, n))` with `prefix(z, n) = sum_{l < min(n, 2^|z|)} eq(z, l)` and
+/// `eq(z, n) = 0` for `n >= 2^|z|`, in `O(|z|)`: with `n = 2q + b`, the `l < n` are the `l' < q`
+/// with either low bit, and for `b = 1` also `2q`. Lean: `Dsig.Spine.Tiling.prefixEq`.
+fn prefix_eq(z: &[BinExt], n: usize) -> (BinExt, BinExt) {
+    match z.split_first() {
+        None => {
+            if n == 0 {
+                (BinExt::ZERO, BinExt::ONE)
+            } else {
+                (BinExt::ONE, BinExt::ZERO)
+            }
+        }
+        Some((&z0, rest)) => {
+            let (p, e) = prefix_eq(rest, n >> 1);
+            if n & 1 == 1 { (p ^ ((BinExt::ONE ^ z0) * e), z0 * e) } else { (p, (BinExt::ONE ^ z0) * e) }
+        }
+    }
+}
+
+/// `prefix(z, n) = sum_{l < n} eq(z, l)`.
+pub fn prefix_weight(z: &[BinExt], n: usize) -> BinExt {
+    prefix_eq(z, n).0
+}
+
 impl Layout {
-    /// Place the named segments (`(name, vars)`, `vars >= 6`). Segments are packed in order of
-    /// decreasing size, which keeps every offset aligned; the table is the next power of two, at
-    /// least `2^13` bits. [`SegId`]s index `segments` in the order given.
+    /// Place the named segments (`(name, vars)`, `vars >= 6`), every one whole. Segments are
+    /// packed in order of decreasing size, which keeps every offset aligned; the table is the next
+    /// power of two, at least `2^13` bits, and it is committed as is. [`SegId`]s index `segments`
+    /// in the order given.
     pub fn new(segments: &[(&str, usize)]) -> Result<Self, LayoutError> {
         if segments.iter().any(|&(_, v)| !(6..=40).contains(&v)) {
             return Err(LayoutError::Size);
+        }
+        let shaped: Vec<(&str, Vec<Axis>)> =
+            segments.iter().map(|&(name, v)| (name, if v > 6 { vec![Axis::whole(v - 6)] } else { Vec::new() })).collect();
+        Self::build(&shaped)
+    }
+
+    /// Place the named segments, each given by its axes above the 64 bits of a word (least
+    /// significant first; a segment has `6 + sum vars` variables). The logical table is placed as by
+    /// [`Layout::new`]; if an axis is cut, the committed table is the dense table of the pieces.
+    pub fn tiled(segments: &[(&str, &[Axis])]) -> Result<Self, LayoutError> {
+        let shaped: Vec<(&str, Vec<Axis>)> = segments.iter().map(|&(name, axes)| (name, axes.to_vec())).collect();
+        Self::build(&shaped)
+    }
+
+    fn build(segments: &[(&str, Vec<Axis>)]) -> Result<Self, LayoutError> {
+        for (_, axes) in segments {
+            if axes.iter().any(|a| a.vars == 0 || a.vars > 34 || a.live == 0 || a.live > 1 << a.vars) {
+                return Err(LayoutError::Axis);
+            }
+            if 6 + axes.iter().map(|a| a.vars).sum::<usize>() > 40 {
+                return Err(LayoutError::Size);
+            }
         }
         for (i, (name, _)) in segments.iter().enumerate() {
             if segments[..i].iter().any(|(other, _)| other == name) {
                 return Err(LayoutError::DuplicateName);
             }
         }
-        let mut order: Vec<usize> = (0..segments.len()).collect();
-        order.sort_by_key(|&i| core::cmp::Reverse(segments[i].1));
-        let mut placed = vec![0usize; segments.len()];
-        let mut next = 0usize;
-        for i in order {
-            placed[i] = next;
-            next += 1 << segments[i].1;
-        }
-        let bit_vars = (next.max(1).next_power_of_two().trailing_zeros() as usize).max(MIN_TABLE_VARS);
+        let vars: Vec<usize> = segments.iter().map(|(_, axes)| 6 + axes.iter().map(|a| a.vars).sum::<usize>()).collect();
+        let (placed, used) = pack(&vars);
+        let bit_vars = table_vars(used);
         if bit_vars > 40 {
             return Err(LayoutError::Size);
         }
-        let segments = segments
+        let segs: Vec<Segment> = segments
             .iter()
+            .zip(&vars)
             .zip(placed)
-            .map(|(&(name, vars), offset)| Segment { name: name.to_string(), vars, offset })
+            .map(|((&(name, _), &vars), offset)| Segment { name: name.to_string(), vars, offset })
             .collect();
-        Ok(Self { bit_vars, segments })
+        let axes: Vec<Vec<Axis>> = segments.iter().map(|(_, a)| a.clone()).collect();
+
+        let tiled = axes.iter().flatten().any(|a| !a.is_whole());
+        let (mut pieces, mut piece_range) = (Vec::new(), Vec::new());
+        if tiled {
+            for (s, seg_axes) in axes.iter().enumerate() {
+                let start = pieces.len();
+                let mut combos: Vec<Vec<Cover>> = vec![Vec::new()];
+                for a in seg_axes {
+                    let options = covers(a);
+                    combos = combos.iter().flat_map(|c| options.iter().map(move |o| [c.as_slice(), &[*o]].concat())).collect();
+                }
+                for covers in combos {
+                    let vars = 6 + covers.iter().map(Cover::free).sum::<usize>();
+                    pieces.push(Piece { seg: s, covers, vars, offset: 0 });
+                }
+                piece_range.push(start..pieces.len());
+            }
+            let (placed, used) = pack(&pieces.iter().map(|p| p.vars).collect::<Vec<_>>());
+            for (p, off) in pieces.iter_mut().zip(placed) {
+                p.offset = off;
+            }
+            let committed_vars = table_vars(used);
+            let mut by_offset: Vec<usize> = (0..pieces.len()).collect();
+            by_offset.sort_by_key(|&i| pieces[i].offset);
+            return Ok(Self { bit_vars, segments: segs, axes, pieces, piece_range, by_offset, committed_vars });
+        }
+        Ok(Self { bit_vars, segments: segs, axes, pieces, piece_range, by_offset: Vec::new(), committed_vars: bit_vars })
     }
 
+    /// Variables of the logical table.
     pub fn bit_vars(&self) -> usize {
         self.bit_vars
     }
 
-    /// Number of `u64` words of the table.
+    /// Number of `u64` words of the logical table.
     pub fn words(&self) -> usize {
         1 << (self.bit_vars - 6)
+    }
+
+    /// Variables of the committed table (`bit_vars` unless the layout is tiled).
+    pub fn committed_vars(&self) -> usize {
+        self.committed_vars
+    }
+
+    /// Number of `u64` words of the committed table.
+    pub fn committed_words(&self) -> usize {
+        1 << (self.committed_vars - 6)
+    }
+
+    /// Whether some axis is cut, so the committed table is the dense table of the pieces.
+    pub fn is_tiled(&self) -> bool {
+        !self.pieces.is_empty()
+    }
+
+    /// Number of pieces (`0` unless tiled).
+    pub fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Bits of the committed table that hold pieces (the segments when not tiled).
+    pub fn committed_data_bits(&self) -> usize {
+        if self.is_tiled() {
+            self.pieces.iter().map(|p| 1usize << p.vars).sum()
+        } else {
+            self.segments.iter().map(|s| 1usize << s.vars).sum()
+        }
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -86,6 +350,11 @@ impl Layout {
 
     pub fn segment(&self, id: SegId) -> &Segment {
         &self.segments[id.0]
+    }
+
+    /// The axes of segment `id` above the bits of a word.
+    pub fn axes(&self, id: SegId) -> &[Axis] {
+        &self.axes[id.0]
     }
 
     pub fn id(&self, name: &str) -> Option<SegId> {
@@ -120,13 +389,13 @@ impl Layout {
         self.lift(id, &z)
     }
 
-    /// The word range of segment `id` in the packed table.
+    /// The word range of segment `id` in the logical table.
     pub fn word_range(&self, id: SegId) -> core::ops::Range<usize> {
         let s = &self.segments[id.0];
         s.offset / 64..(s.offset + (1 << s.vars)) / 64
     }
 
-    /// Canonical bytes, absorbed with the commitment.
+    /// Canonical bytes, absorbed with the commitment. A tiled layout appends every segment's axes.
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-spine/layout/v1".to_vec();
         out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
@@ -137,20 +406,190 @@ impl Layout {
             out.extend_from_slice(&(s.vars as u64).to_le_bytes());
             out.extend_from_slice(&(s.offset as u64).to_le_bytes());
         }
+        if self.is_tiled() {
+            out.extend_from_slice(b"dsig-spine/layout/tiling");
+            for axes in &self.axes {
+                out.extend_from_slice(&(axes.len() as u64).to_le_bytes());
+                for a in axes {
+                    out.extend_from_slice(&(a.vars as u64).to_le_bytes());
+                    out.extend_from_slice(&(a.live as u64).to_le_bytes());
+                    out.push(match a.pad {
+                        Pad::Zero => 0,
+                        Pad::Repeat => 1,
+                    });
+                }
+            }
+        }
         out
+    }
+
+    /// `c_T(z)` and the free coordinates `pi_T(z)` (without the selector) of piece `p` at a point
+    /// `z` of its segment.
+    fn weight_and_point(&self, p: &Piece, z: &[BinExt]) -> (BinExt, Vec<BinExt>) {
+        let mut c = BinExt::ONE;
+        let mut pt = Vec::with_capacity(p.vars);
+        pt.extend_from_slice(&z[..6]);
+        let mut at = 6;
+        for (a, cov) in self.axes[p.seg].iter().zip(&p.covers) {
+            let za = &z[at..at + a.vars];
+            match *cov {
+                Cover::Block { free, offset } => {
+                    pt.extend_from_slice(&za[..free]);
+                    c *= eq_bits(&za[free..], offset >> free);
+                }
+                Cover::Repeat { live } => c *= BinExt::ONE ^ prefix_weight(za, live),
+            }
+            at += a.vars;
+        }
+        (c, pt)
+    }
+
+    /// The terms of the claim `P~(z) = v` on the committed table (`z` a logical table point):
+    /// `P~(z) = sum_k coef_k W~(z_k)`. With no axis cut, the claim itself.
+    pub fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+        assert_eq!(z.len(), self.bit_vars, "a logical table point");
+        if !self.is_tiled() {
+            return vec![Term::eq(BinExt::ONE, z)];
+        }
+        let mut out = Vec::new();
+        for (s, seg) in self.segments.iter().enumerate() {
+            let f = eq_bits(&z[seg.vars..], seg.offset >> seg.vars);
+            if f == BinExt::ZERO {
+                continue;
+            }
+            for p in &self.pieces[self.piece_range[s].clone()] {
+                let (c, mut point) = self.weight_and_point(p, &z[..seg.vars]);
+                let c = c * f;
+                if c == BinExt::ZERO {
+                    continue;
+                }
+                let sel = p.offset >> p.vars;
+                point.extend((0..self.committed_vars - p.vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1)));
+                out.push(Term::eq(c, &point));
+            }
+        }
+        out
+    }
+
+    /// The committed table for the logical table `logical` (`words()` words): `None` when the
+    /// layout is not tiled (the logical table is committed), else the dense table of the pieces,
+    /// after checking that `logical` is the tiled view of it.
+    pub fn committed_table(&self, logical: &[u64]) -> Result<Option<Vec<u64>>, PaddingError> {
+        assert_eq!(logical.len(), self.words(), "the logical table");
+        if !self.is_tiled() {
+            return Ok(None);
+        }
+        for (s, seg) in self.segments.iter().enumerate() {
+            let words = &logical[self.word_range(SegId(s))];
+            if seg.vars > 6 && !conforms(&self.axes[s], words) {
+                return Err(PaddingError::Segment(SegId(s)));
+            }
+        }
+        let used = self.segments.iter().map(|s| 1usize << s.vars).sum::<usize>() / 64;
+        if logical[used..].iter().any(|&w| w != 0) {
+            return Err(PaddingError::Tail);
+        }
+        let mut dense = vec![0u64; self.committed_words()];
+        par::for_each_chunk_mut(&mut dense, 1 << 12, |off, part| {
+            let end = off + part.len();
+            let first = self.by_offset.partition_point(|&i| {
+                let p = &self.pieces[i];
+                (p.offset + (1 << p.vars)) / 64 <= off
+            });
+            for &i in &self.by_offset[first..] {
+                let p = &self.pieces[i];
+                let (ps, pe) = (p.offset / 64, (p.offset + (1 << p.vars)) / 64);
+                if ps >= end {
+                    break;
+                }
+                let src = &logical[self.word_range(SegId(p.seg))];
+                self.copy_piece(p, src, ps.max(off) - ps..pe.min(end) - ps, &mut part[ps.max(off) - off..]);
+            }
+        });
+        Ok(Some(dense))
+    }
+
+    /// Copy the words `local` of piece `p` from its segment's logical words `src` into `dst`.
+    fn copy_piece(&self, p: &Piece, src: &[u64], local: core::ops::Range<usize>, dst: &mut [u64]) {
+        let axes = &self.axes[p.seg];
+        // Runs along the lowest axis are contiguous in both tables.
+        let run = match p.covers.first() {
+            Some(&Cover::Block { free, .. }) => 1usize << free,
+            _ => 1,
+        };
+        let mut s = local.start;
+        while s < local.end {
+            let start = s & !(run - 1);
+            let take = (start + run).min(local.end) - s;
+            let (mut rest, mut idx, mut shift) = (start, 0usize, 0usize);
+            for (a, c) in axes.iter().zip(&p.covers) {
+                let e = match *c {
+                    Cover::Block { free, offset } => {
+                        let e = offset + (rest & ((1 << free) - 1));
+                        rest >>= free;
+                        e
+                    }
+                    Cover::Repeat { live } => live,
+                };
+                idx |= e << shift;
+                shift += a.vars;
+            }
+            let from = idx + (s - start);
+            dst[s - local.start..s - local.start + take].copy_from_slice(&src[from..from + take]);
+            s += take;
+        }
+    }
+}
+
+/// Whether the words of a segment with these axes (least significant first) are zero in every
+/// zero padding and repeat entry `live` of every repeat axis.
+fn conforms(axes: &[Axis], words: &[u64]) -> bool {
+    let Some((top, lower)) = axes.split_last() else { return true };
+    let sub = words.len() >> top.vars;
+    let block = |e: usize| &words[e * sub..(e + 1) * sub];
+    (0..1usize << top.vars).all(|e| {
+        if e < top.live || (e == top.live && top.pad == Pad::Repeat) {
+            conforms(lower, block(e))
+        } else {
+            match top.pad {
+                Pad::Zero => block(e).iter().all(|&w| w == 0),
+                Pad::Repeat => block(e) == block(top.live),
+            }
+        }
+    })
+}
+
+impl ClaimView for Layout {
+    fn claim_vars(&self) -> usize {
+        self.bit_vars
+    }
+
+    fn committed_vars(&self) -> usize {
+        self.committed_vars
+    }
+
+    fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+        Layout::terms(self, z)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_binfield::GF2_64;
     use dsig_binfield::poly::mle_eval_bits;
     use dsig_field::rng::XofRng;
+
+    fn rand_ext(rng: &mut XofRng) -> BinExt {
+        BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
+    }
 
     #[test]
     fn segments_are_aligned_and_disjoint() {
         let l = Layout::new(&[("a", 7), ("b", 12), ("c", 6), ("d", 12)]).unwrap();
         assert_eq!(l.bit_vars(), 14);
+        assert!(!l.is_tiled());
+        assert_eq!(l.committed_vars(), l.bit_vars());
         let mut used = vec![false; 1 << l.bit_vars()];
         for s in l.segments() {
             assert_eq!(s.offset % (1 << s.vars), 0);
@@ -160,6 +599,13 @@ mod tests {
         }
         assert_eq!(Layout::new(&[("a", 5)]), Err(LayoutError::Size));
         assert_eq!(Layout::new(&[("a", 6), ("a", 6)]), Err(LayoutError::DuplicateName));
+        assert_eq!(Layout::tiled(&[("a", &[Axis::zero(3, 9)])]), Err(LayoutError::Axis));
+        assert_eq!(Layout::tiled(&[("a", &[Axis::zero(3, 0)])]), Err(LayoutError::Axis));
+        assert_eq!(Layout::tiled(&[("a", &[Axis::whole(0)])]), Err(LayoutError::Axis));
+        // Whole axes cut nothing: the same layout as by sizes, committed as is.
+        let w = Layout::tiled(&[("a", &[Axis::whole(1)]), ("b", &[Axis::whole(6)]), ("c", &[]), ("d", &[Axis::whole(6)])]).unwrap();
+        assert_eq!(w, l);
+        assert_eq!(w.descriptor(), l.descriptor());
     }
 
     #[test]
@@ -171,6 +617,129 @@ mod tests {
             let z: Vec<BinExt> = (0..l.segment(id).vars).map(|_| BinExt::from_gf64(dsig_binfield::GF2_64(rng.next_u64()))).collect();
             let seg = &words[l.word_range(id)];
             assert_eq!(mle_eval_bits(seg, &z), mle_eval_bits(&words, &l.lift(id, &z)));
+            assert_eq!(l.terms(&l.lift(id, &z)), vec![Term::eq(BinExt::ONE, &l.lift(id, &z))]);
         }
+    }
+
+    #[test]
+    fn prefix_weight_is_the_sum_of_eq_below_n() {
+        let mut rng = XofRng::from_seed([3; 32]);
+        for len in 0..6 {
+            let z: Vec<BinExt> = (0..len).map(|_| rand_ext(&mut rng)).collect();
+            for n in 0..=(1usize << len) + 3 {
+                let want = (0..n.min(1 << len)).fold(BinExt::ZERO, |acc, l| acc ^ eq_bits(&z, l));
+                assert_eq!(prefix_weight(&z, n), want, "len {len} n {n}");
+            }
+        }
+    }
+
+    /// A layout of a region-like segment (words 52 of 64, lanes 9 of 16 repeating), a
+    /// pointer-like one (ports 3 of 4, lanes 5 of 8 repeating), an arena (words 100 of 128), a
+    /// sponge-like one (rows 25 of 32, instances 3 of 4 repeating, two halves) and a whole one.
+    fn sample() -> (Layout, Vec<u64>) {
+        let l = Layout::tiled(&[
+            ("region", &[Axis::zero(6, 52), Axis::repeat(4, 9)]),
+            ("ptr", &[Axis::zero(2, 3), Axis::repeat(3, 5)]),
+            ("arena", &[Axis::zero(7, 100)]),
+            ("sponge", &[Axis::zero(5, 25), Axis::repeat(2, 3), Axis::whole(1)]),
+            ("entry", &[Axis::whole(3)]),
+        ])
+        .unwrap();
+        let mut words = vec![0u64; l.words()];
+        for s in 0..l.segments().len() {
+            let axes = l.axes(SegId(s)).to_vec();
+            let range = l.word_range(SegId(s));
+            for w in 0..range.len() {
+                // Entry of each axis, a repeat axis past `live` reading entry `live`.
+                let (mut rest, mut src, mut shift, mut zero) = (w, 0usize, 0usize, false);
+                for a in &axes {
+                    let mut e = rest & ((1 << a.vars) - 1);
+                    rest >>= a.vars;
+                    if e >= a.live {
+                        match a.pad {
+                            Pad::Zero => zero = true,
+                            Pad::Repeat => e = a.live,
+                        }
+                    }
+                    src |= e << shift;
+                    shift += a.vars;
+                }
+                if !zero {
+                    words[range.start + w] = ((src as u64) ^ ((s as u64) << 40)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                }
+            }
+        }
+        (l, words)
+    }
+
+    #[test]
+    fn tiled_claims_recompose_every_segment_and_read_zero_padding() {
+        let (l, words) = sample();
+        assert!(l.is_tiled());
+        assert!(l.committed_vars() < l.bit_vars(), "the dense table is smaller: 2^{} of 2^{}", l.committed_vars(), l.bit_vars());
+        let dense = l.committed_table(&words).unwrap().expect("tiled");
+        let mut rng = XofRng::from_seed([5; 32]);
+        let check = |words: &[u64], dense: &[u64], z: &[BinExt]| {
+            let via = l.terms(z).iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(dense));
+            assert_eq!(mle_eval_bits(words, z), via);
+        };
+        for s in 0..l.segments().len() {
+            for _ in 0..3 {
+                let z: Vec<BinExt> = (0..l.segment(SegId(s)).vars).map(|_| rand_ext(&mut rng)).collect();
+                check(&words, &dense, &l.lift(SegId(s), &z));
+            }
+            // A Boolean point inside a padding instance, and a sub-cube claim.
+            let z: Vec<BinExt> = (0..l.segment(SegId(s)).vars).map(|i| BinExt::from_bit(i % 3 == 1)).collect();
+            check(&words, &dense, &l.lift(SegId(s), &z));
+            let half: Vec<BinExt> = (0..l.segment(SegId(s)).vars - 1).map(|_| rand_ext(&mut rng)).collect();
+            check(&words, &dense, &l.lift_sub(SegId(s), &half, 1));
+        }
+        // A point of the whole table: every segment's terms, and zero past the last segment.
+        let z: Vec<BinExt> = (0..l.bit_vars()).map(|_| rand_ext(&mut rng)).collect();
+        check(&words, &dense, &z);
+
+        // Padding that is not zero, or a padding lane that is not the padding instance, is refused.
+        let region = l.word_range(SegId(0));
+        let mut bad = words.clone();
+        bad[region.start + 60] ^= 1;
+        assert_eq!(l.committed_table(&bad), Err(PaddingError::Segment(SegId(0))));
+        let mut bad = words.clone();
+        bad[region.start + 64 * 15 + 3] ^= 4;
+        assert_eq!(l.committed_table(&bad), Err(PaddingError::Segment(SegId(0))));
+        let mut bad = words.clone();
+        *bad.last_mut().unwrap() = 1;
+        assert_eq!(l.committed_table(&bad), Err(PaddingError::Tail));
+        // A bit flipped in a piece changes its segment's claims.
+        let mut flipped = dense.clone();
+        flipped[3] ^= 1 << 9;
+        let z = l.lift(SegId(0), &(0..l.segment(SegId(0)).vars).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>());
+        let at = |d: &[u64]| l.terms(&z).iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(d));
+        assert_ne!(at(&flipped), at(&dense));
+    }
+
+    /// The teeth of the weights: a copy cover weighted by `prefix` instead of `1 + prefix`, or a
+    /// piece read at another selector, gives a wrong value.
+    #[test]
+    fn misweighted_or_misplaced_pieces_give_wrong_values() {
+        let (l, words) = sample();
+        let dense = l.committed_table(&words).unwrap().unwrap();
+        let mut rng = XofRng::from_seed([9; 32]);
+        let z = l.lift(SegId(0), &(0..l.segment(SegId(0)).vars).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>());
+        let want = mle_eval_bits(&words, &z);
+        let terms = l.terms(&z);
+        let value = |ts: &[Term]| ts.iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(&dense));
+        assert_eq!(value(&terms), want);
+        // The repeat pieces are the ones whose lane coordinates are not in the point.
+        let region = &l.pieces[l.piece_range[0].clone()];
+        let rep = region.iter().position(|p| matches!(p.covers[1], Cover::Repeat { .. })).unwrap();
+        let zs = &z[..l.segment(SegId(0)).vars];
+        let za = &zs[12..16];
+        let mut wrong = terms.clone();
+        wrong[rep].coef = wrong[rep].coef * (BinExt::ONE ^ prefix_weight(za, 9)).inverse() * prefix_weight(za, 9);
+        assert_ne!(value(&wrong), want);
+        let mut moved = terms.clone();
+        let last = moved[0].point.len() - 1;
+        moved[0].point[last] ^= BinExt::ONE;
+        assert_ne!(value(&moved), want);
     }
 }

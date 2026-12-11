@@ -1,39 +1,49 @@
-//! Several multilinear claims on one packed bit table, reduced to one before the opening.
+//! Several claims on one packed bit table, reduced to one before the opening.
 //!
-//! Claims `m~(z_i) = v_i` on the table `m : {0,1}^n -> {0,1}` (bit `b` of word `w` is index
-//! `64 w + b`) become, with a challenge `gamma` drawn after every claim is absorbed, the single sum
-//! `sum_x m(x) W(x) = sum_i gamma^i v_i` for `W = sum_i gamma^i eq(z_i, .)`. A degree-2 sum-check,
-//! variable `0` first, reduces it to `m~(r) = v` at a fresh point `r`; the verifier evaluates
-//! `W~(r) = sum_i gamma^i eq(z_i, r)` itself. Each round sends `(c0, c2)` of
-//! `g(X) = c0 + c1 X + c2 X^2`; in characteristic 2 the round claim `g(0) + g(1)` is `c1 + c2`,
-//! which fixes `c1`.
+//! **Linear claims.** The claims are made on a table `P` that is a public linear image of the
+//! committed table `m : {0,1}^n -> {0,1}` (bit `b` of word `w` is index `64 w + b`), given by a
+//! [`ClaimView`]: a claim `P~(z) = v` is the linear claim `sum_k c_k <m, w_k> = v`, each [`Term`]
+//! `c_k w_k` a weight on `m`'s positions in product form, `w(u, y) = prod_j lane_j[u_j] eq(point, y)`
+//! for bit `u` of word `y`. With `lane_j = (1 + z_j, z_j)`, `<m, w> = m~(z)`; other lane pairs
+//! weigh the bits of a word otherwise (`(1, X^(2^j))` evaluates the word as a `GF(2^64)` element).
+//! [`Identity`] is `m` itself (one term, `m~(z)`); a tiled [`crate::Layout`] maps a logical claim
+//! to its pieces.
 //!
-//! The slab ([`crate::slab`]) runs it whenever there are two claims or more, so its `BinPcs`
-//! opening always proves one claim: the opening's per-claim cost (64 lane values, 2,560 bytes,
-//! and a pass over the claim's words) is paid once. `dsig-compress` uses it for the claims its
-//! Akita wrap discharges.
+//! **Batch.** With a challenge `gamma` drawn after every claim is absorbed, the claims become the
+//! single sum `sum_x m(x) K(x) = sum_i gamma^i v_i` for `K = sum_i gamma^i sum_k c_ik w_ik`. A
+//! degree-2 sum-check, variable `0` first, reduces it to `m~(r) = v` at a fresh point `r`; the
+//! verifier evaluates `K~(r)` itself, each term's weight being a product
+//! ([`Term::weight_at`]). Each round sends `(c0, c2)` of `g(X) = c0 + c1 X + c2 X^2`; in
+//! characteristic 2 the round claim `g(0) + g(1)` is `c1 + c2`, which fixes `c1`. The transcript
+//! absorbs the claims as made (`(z, v)`); their terms are a public function of `z` and the view,
+//! which the caller has bound (the slab absorbs its layout with the commitment).
 //!
-//! **Prover.** Nothing of size `2^n` is built. With `z_i = (lo_i, hi_i)`, `lo_i` the six
-//! bit-in-word coordinates, `W(u, y) = sum_i gamma^i eq(lo_i, u) eq(hi_i, y)`, so after binding
-//! `rho` among the first six variables the remaining sum is
-//! `sum_i sum_u gamma^i eq~(lo_i, (rho, u)) s_i~(rho, u)` with
-//! `s_i(u) = sum_y eq(hi_i, y) m(u, y)` the claim's 64 lane values
-//! ([`dsig_binfield::pcs::lane_evals`], one pass over the words `eq(hi_i, .)` does not vanish on;
-//! a claim lifted from a segment reads only that segment's words). The six in-word rounds fold
-//! these 64-entry tables. After them, `M(y) = m~(rho, y)` (one byte-table pass) and
-//! `W'(y) = sum_i gamma^i eq~(lo_i, rho) eq(hi_i, y)` are tables of `2^(n-6)` entries, folded by
-//! the remaining rounds.
+//! The slab ([`crate::slab`]) runs it whenever there are two claims or more, or the layout is
+//! tiled, so its `BinPcs` opening always proves one plain claim: the opening's per-claim cost
+//! (64 lane values, 2,560 bytes, and a pass over the claim's words) is paid once. `dsig-compress`
+//! uses it for the claims its Akita wrap discharges.
 //!
-//! **Soundness** (Lean: `Dsig.Spine.ClaimBatch.claim_batch_sound`). If some claim is false,
-//! `sum_i gamma^i (m~(z_i) - v_i)` is a nonzero polynomial in `gamma` of degree below the number
-//! of claims `K`, so at most `K - 1` values of `gamma` hide it; for every other `gamma` the
-//! batched sum is false and the sum-check ends at a point where the reduced claim is false
-//! except on a `2n / 2^320` fraction of its challenges. Every claim is absorbed before `gamma`:
-//! values chosen after it can cancel (`v_0 + gamma d`, `v_1 + d`).
+//! **Prover.** Nothing of size `2^n` is built per claim. A term's word point has a Boolean tail
+//! (a claim lifted from a segment, a piece's selector), so `eq(point, .)` lives on one aligned
+//! block of words, its *support*. One parallel pass gives every term's 64 lane values
+//! `s(u) = sum_y eq(point, y) m(u, y)` over its support ([`dsig_binfield::pcs::lane_evals`]);
+//! terms with the same lane pairs (the terms of one claim) share a 64-entry weight table and sum
+//! their scaled lane values, and the six in-word rounds fold these. After them, at `rho`,
+//! `M(y) = m~(rho, y)` (one byte-table pass) and `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)`
+//! (one pass over the supports) are tables of `2^(n-6)` entries; each remaining round folds both
+//! and computes the next round's message in the same pass.
+//!
+//! **Soundness** (Lean: `Dsig.Spine.ClaimBatch.claim_batch_sound`, over linear claims with
+//! product-form weights). If some claim is false, `sum_i gamma^i (P~(z_i) - v_i)` is a nonzero
+//! polynomial in `gamma` of degree below the number of claims `K`, so at most `K - 1` values of
+//! `gamma` hide it; for every other `gamma` the batched sum is false and the sum-check ends at a
+//! point where the reduced claim is false except on a `2n / 2^320` fraction of its challenges.
+//! Every claim is absorbed before `gamma`: values chosen after it can cancel (`v_0 + gamma d`,
+//! `v_1 + d`).
 
-use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::lane_evals;
-use dsig_binfield::poly::{StreamingEq, eq_eval, eq_table, fold};
+use dsig_binfield::poly::{StreamingEq, eq_eval};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 
@@ -51,6 +61,103 @@ const LABEL_FINAL: &[u8] = b"dsig-slab/claim-batch/final";
 /// Bit-in-word variables, bound first.
 const LANE_VARS: usize = 6;
 
+/// One term `coef * <m, w>` of a linear claim, `w(u, y) = prod_j lane[j][u_j] * eq(point, y)` for
+/// bit `u` of word `y`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    pub coef: BinExt,
+    /// The weight of the six bit-in-word variables, one pair per variable: bit `u` of a word
+    /// weighs `prod_j lane[j][u_j]`. `eq(z, .)` is `lane[j] = [1 + z_j, z_j]`.
+    pub lane: [[BinExt; 2]; LANE_VARS],
+    /// The point of the word variables.
+    pub point: Vec<BinExt>,
+}
+
+impl Term {
+    /// `coef * m~(z)` (`z` a table point, bit-in-word coordinates first).
+    pub fn eq(coef: BinExt, z: &[BinExt]) -> Self {
+        assert!(z.len() >= LANE_VARS, "a point of whole words");
+        Self { coef, lane: core::array::from_fn(|j| [BinExt::ONE ^ z[j], z[j]]), point: z[LANE_VARS..].to_vec() }
+    }
+
+    /// The term's weight extended to the table point `r`:
+    /// `coef * prod_j ((1 + r_j) lane[j][0] + r_j lane[j][1]) * eq(point, r[6..])`.
+    pub fn weight_at(&self, r: &[BinExt]) -> BinExt {
+        assert_eq!(r.len(), LANE_VARS + self.point.len());
+        self.coef * lane_at(&self.lane, &r[..LANE_VARS]) * eq_eval(&self.point, &r[LANE_VARS..])
+    }
+
+    /// The term's value `coef * <m, w>` on the packed table `words`.
+    pub fn eval(&self, words: &[u64]) -> BinExt {
+        assert_eq!(words.len(), 1 << self.point.len());
+        let s = support_lanes(words, &self.point);
+        let w = lane_table(&self.lane);
+        self.coef * w.iter().zip(&s).fold(BinExt::ZERO, |acc, (a, b)| acc ^ (*a * *b))
+    }
+}
+
+/// `prod_j ((1 + r_j) a_j + r_j b_j)`: the extension of the product-form lane weight at `r`.
+fn lane_at(lane: &[[BinExt; 2]; LANE_VARS], r: &[BinExt]) -> BinExt {
+    lane.iter().zip(r).fold(BinExt::ONE, |acc, ([a, b], &rj)| acc * (*a ^ (rj * (*a ^ *b))))
+}
+
+/// The 64 lane weights `prod_j lane[j][u_j]`.
+fn lane_table(lane: &[[BinExt; 2]; LANE_VARS]) -> Vec<BinExt> {
+    let mut t = vec![BinExt::ZERO; 1 << LANE_VARS];
+    t[0] = BinExt::ONE;
+    for (j, [a, b]) in lane.iter().enumerate() {
+        for i in 0..1usize << j {
+            let v = t[i];
+            t[i] = v * *a;
+            t[i | 1 << j] = v * *b;
+        }
+    }
+    t
+}
+
+/// The aligned block of words on which `eq(point, .)` does not vanish: `point[k..]` is Boolean
+/// with bits `sel`, so the block is words `sel << k ..` of length `2^k`. `(k, sel << k)`.
+fn support(point: &[BinExt]) -> (usize, usize) {
+    let k = point.iter().rposition(|&c| c != BinExt::ZERO && c != BinExt::ONE).map_or(0, |i| i + 1);
+    let sel = point[k..].iter().enumerate().fold(0usize, |acc, (i, &c)| acc | (usize::from(c == BinExt::ONE) << i));
+    (k, sel << k)
+}
+
+/// The 64 lane values `s(u) = sum_y eq(point, y) bit_u(words[y])`, read over the support.
+fn support_lanes(words: &[u64], point: &[BinExt]) -> [BinExt; 64] {
+    let (k, base) = support(point);
+    lane_evals(1 << k, |w| words[base + w], &point[..k])
+}
+
+/// The claims' table as a public linear image of the committed table: the claim `P~(z) = v` is
+/// `sum_k terms(z)_k = v` on the committed table. The view must be fixed (bound into the
+/// transcript, or a public parameter) before the claims are absorbed.
+pub trait ClaimView {
+    /// Variables of the claims' table: the length of a claim's point.
+    fn claim_vars(&self) -> usize;
+    /// Variables of the committed table.
+    fn committed_vars(&self) -> usize;
+    /// The terms of a claim at `z`; their points have `committed_vars() - 6` coordinates.
+    fn terms(&self, z: &[BinExt]) -> Vec<Term>;
+}
+
+/// The committed table itself, of `.0` variables: `terms(z) = [m~(z)]`.
+pub struct Identity(pub usize);
+
+impl ClaimView for Identity {
+    fn claim_vars(&self) -> usize {
+        self.0
+    }
+
+    fn committed_vars(&self) -> usize {
+        self.0
+    }
+
+    fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+        vec![Term::eq(BinExt::ONE, z)]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimBatchProof {
     /// `(c0, c2)` of each round polynomial, variable `0` first.
@@ -61,10 +168,10 @@ pub struct ClaimBatchProof {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimBatchError {
-    /// No claims, claims on different numbers of variables, fewer than 7 variables, a table of
-    /// the wrong size, or a proof with the wrong round count.
+    /// No claims, claims not on the view's table, fewer than 7 variables, a table of the wrong
+    /// size, a view whose terms do not fit its table, or a proof with the wrong round count.
     Shape,
-    /// The final round claim is not `value * W~(r)`.
+    /// The final round claim is not `value * K~(r)`.
     FinalCheck,
 }
 
@@ -114,6 +221,23 @@ fn shape(claims: &[BinClaim]) -> Result<usize, ClaimBatchError> {
     Ok(n)
 }
 
+/// Every claim's terms with `gamma^i` folded into the coefficient, checked against the view's
+/// table.
+fn expand<V: ClaimView + ?Sized>(view: &V, claims: &[BinClaim], gammas: &[BinExt]) -> Result<Vec<Term>, ClaimBatchError> {
+    let words_vars = view.committed_vars() - LANE_VARS;
+    let mut out = Vec::new();
+    for ((z, _), &g) in claims.iter().zip(gammas) {
+        for mut term in view.terms(z) {
+            if term.point.len() != words_vars {
+                return Err(ClaimBatchError::Shape);
+            }
+            term.coef *= g;
+            out.push(term);
+        }
+    }
+    Ok(out)
+}
+
 /// `g(r)` for the round polynomial with `g(0) = c0`, leading coefficient `c2` and
 /// `g(0) + g(1) = claim`.
 #[inline]
@@ -126,21 +250,49 @@ fn send(t: &mut BinTranscript, msg: [BinExt; 2]) -> BinExt {
     t.challenge_ext()
 }
 
+/// Entries per parallel job of a word round; below `PAR_ENTRIES` a round runs on the caller.
+const ROUND_JOB: usize = 1 << 11;
+const PAR_ENTRIES: usize = 1 << 13;
+
 /// `(c0, c2)` of `sum_j (a_{2j} + X (a_{2j} + a_{2j+1})) (b_{2j} + X (b_{2j} + b_{2j+1}))`.
 fn round_msg(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
-    const PAIRS: usize = 1 << 11;
+    if a.len() < PAR_ENTRIES {
+        return pair_products_c02(a, b);
+    }
     par::fold_range(
-        (a.len() / 2).div_ceil(PAIRS),
+        a.len().div_ceil(ROUND_JOB),
         2,
         || [BinExt::ZERO; 2],
         |[x0, x2], blk| {
-            let lo = 2 * PAIRS * blk;
-            let hi = (lo + 2 * PAIRS).min(a.len());
+            let lo = ROUND_JOB * blk;
+            let hi = (lo + ROUND_JOB).min(a.len());
             let [p0, p2] = pair_products_c02(&a[lo..hi], &b[lo..hi]);
             [x0 ^ p0, x2 ^ p2]
         },
         |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
     )
+}
+
+/// Fold `(sk, sm)` at `r` into `(dk, dm)` and return the next round's message on them (zero
+/// once a single entry is left), in one pass.
+fn fold_round(sk: &[BinExt], sm: &[BinExt], r: BinExt, dk: &mut [BinExt], dm: &mut [BinExt]) -> [BinExt; 2] {
+    let msg_of = |k: &[BinExt], m: &[BinExt]| if k.len() >= 2 { pair_products_c02(k, m) } else { [BinExt::ZERO; 2] };
+    if dk.len() < PAR_ENTRIES {
+        fold_slice(sk, r, dk);
+        fold_slice(sm, r, dm);
+        return msg_of(dk, dm);
+    }
+    let mut jobs: Vec<(&mut [BinExt], &mut [BinExt], [BinExt; 2])> =
+        dk.chunks_mut(ROUND_JOB).zip(dm.chunks_mut(ROUND_JOB)).map(|(k, m)| (k, m, [BinExt::ZERO; 2])).collect();
+    par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
+        for (i, (k, m, msg)) in part.iter_mut().enumerate() {
+            let at = 2 * (off + i) * ROUND_JOB;
+            fold_slice(&sk[at..at + 2 * k.len()], r, k);
+            fold_slice(&sm[at..at + 2 * m.len()], r, m);
+            *msg = msg_of(k, m);
+        }
+    });
+    jobs.iter().fold([BinExt::ZERO; 2], |[x0, x2], (_, _, [y0, y2])| [x0 ^ *y0, x2 ^ *y2])
 }
 
 /// Reduce `claims` on the packed bit table `words` to one claim. Returns the proof and the point
@@ -153,24 +305,43 @@ pub fn prove_claim_batch(
     claims: &[BinClaim],
     t: &mut BinTranscript,
 ) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
+    prove_claim_batch_in(&Identity(shape(claims)?), words, claims, t)
+}
+
+/// [`prove_claim_batch`] for claims on the table `view` makes of the committed table `words`.
+pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
+    view: &V,
+    words: &[u64],
+    claims: &[BinClaim],
+    t: &mut BinTranscript,
+) -> Result<(ClaimBatchProof, Vec<BinExt>), ClaimBatchError> {
     let n = shape(claims)?;
-    if words.len() != 1usize << (n - LANE_VARS) {
+    let nc = view.committed_vars();
+    if n != view.claim_vars() || nc <= LANE_VARS || words.len() != 1usize << (nc - LANE_VARS) {
         return Err(ClaimBatchError::Shape);
     }
-    let coef = bind_claims(t, n, claims);
-    let mut rounds = Vec::with_capacity(n);
-    let mut point = Vec::with_capacity(n);
+    let gammas = bind_claims(t, n, claims);
+    let terms = expand(view, claims, &gammas)?;
+    let mut rounds = Vec::with_capacity(nc);
+    let mut point = Vec::with_capacity(nc);
 
-    // In-word rounds: per claim the 64-entry weight `gamma^i eq(lo_i, .)` and lane table `s_i`.
-    let mut tables: Vec<(Vec<BinExt>, Vec<BinExt>)> = claims
-        .iter()
-        .zip(&coef)
-        .map(|((z, _), &c)| {
-            let weight = eq_table(&z[..LANE_VARS]).into_iter().map(|e| c * e).collect();
-            let lanes = lane_evals(words.len(), |w| words[w], &z[LANE_VARS..]).to_vec();
-            (weight, lanes)
-        })
-        .collect();
+    // In-word rounds. Consecutive terms with the same lane pairs (the terms of one claim) share
+    // the weight table `prod_j lane_j` and sum their scaled lane values.
+    let lanes: Vec<[BinExt; 64]> = par::map_range(terms.len(), 1, |i| support_lanes(words, &terms[i].point));
+    let mut group_of = Vec::with_capacity(terms.len());
+    let mut groups: Vec<([[BinExt; 2]; LANE_VARS], Vec<BinExt>)> = Vec::new();
+    for (term, s) in terms.iter().zip(&lanes) {
+        if groups.last().is_none_or(|(lane, _)| *lane != term.lane) {
+            groups.push((term.lane, vec![BinExt::ZERO; 1 << LANE_VARS]));
+        }
+        let g = groups.len() - 1;
+        for (acc, v) in groups[g].1.iter_mut().zip(s) {
+            *acc ^= term.coef * *v;
+        }
+        group_of.push(g);
+    }
+    let mut tables: Vec<(Vec<BinExt>, Vec<BinExt>)> = groups.into_iter().map(|(lane, s)| (lane_table(&lane), s)).collect();
+    let mut scratch = (vec![BinExt::ZERO; 1 << (LANE_VARS - 1)], vec![BinExt::ZERO; 1 << (LANE_VARS - 1)]);
     for _ in 0..LANE_VARS {
         let msg = tables.iter().fold([BinExt::ZERO; 2], |[x0, x2], (w, s)| {
             let [p0, p2] = pair_products_c02(w, s);
@@ -180,13 +351,18 @@ pub fn prove_claim_batch(
         rounds.push(msg);
         point.push(r);
         for (w, s) in &mut tables {
-            *w = fold(w, r);
-            *s = fold(s, r);
+            let half = w.len() / 2;
+            fold_slice(w, r, &mut scratch.0[..half]);
+            fold_slice(s, r, &mut scratch.1[..half]);
+            w.truncate(half);
+            s.truncate(half);
+            w.copy_from_slice(&scratch.0[..half]);
+            s.copy_from_slice(&scratch.1[..half]);
         }
     }
 
-    // Word rounds over `W'(y)` and `M(y) = m~(rho, y)`.
-    let lut = ByteLut::new(eq_table(&point).as_slice().try_into().expect("six bound variables"));
+    // Word rounds over `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)` and `M(y) = m~(rho, y)`.
+    let lut = ByteLut::new(dsig_binfield::poly::eq_table(&point).as_slice().try_into().expect("six bound variables"));
     let mut m = vec![BinExt::ZERO; words.len()];
     par::for_each_chunk_mut(&mut m, 1 << 12, |off, part| {
         let mut chunks = part.chunks_exact_mut(8);
@@ -203,19 +379,50 @@ pub fn prove_claim_batch(
             at += 1;
         }
     });
+    // Per term: its support, its streamed `eq`, and its scale `c_k lane_k(rho)`.
+    let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = par::map_range(terms.len(), 1, |i| {
+        let scale = tables[group_of[i]].0[0] * terms[i].coef;
+        if scale == BinExt::ZERO {
+            return None;
+        }
+        let (k, base) = support(&terms[i].point);
+        Some((base, 1usize << k, StreamingEq::new(&terms[i].point[..k]), scale))
+    });
     let mut w = vec![BinExt::ZERO; words.len()];
-    for ((z, _), (wt, _)) in claims.iter().zip(&tables) {
-        StreamingEq::new(&z[LANE_VARS..]).accumulate_scaled(&mut w, wt[0]);
-    }
-    for _ in LANE_VARS..n {
-        let msg = round_msg(&w, &m);
+    par::for_each_aligned_chunk_mut(&mut w, 1 << 10, 4, |start, chunk| {
+        let end = start + chunk.len();
+        for (base, len, eq, scale) in streams.iter().flatten() {
+            let (lo, hi) = ((*base).max(start), (base + len).min(end));
+            if lo >= hi {
+                continue;
+            }
+            let step = eq.lo_len();
+            for at in (lo..hi).step_by(step) {
+                let s = *scale * eq.block_scale((at - base) / step);
+                if s != BinExt::ZERO {
+                    mul_add_slice(s, eq.lo_table(), &mut chunk[at - start..at - start + step]);
+                }
+            }
+        }
+    });
+    drop(streams);
+
+    let words_vars = nc - LANE_VARS;
+    let mut msg = round_msg(&w, &m);
+    let (mut w2, mut m2) = (vec![BinExt::ZERO; words.len() / 2], vec![BinExt::ZERO; words.len() / 2]);
+    let mut len = words.len();
+    for i in 0..words_vars {
         let r = send(t, msg);
         rounds.push(msg);
         point.push(r);
-        w = fold(&w, r);
-        m = fold(&m, r);
+        msg = if i % 2 == 0 {
+            fold_round(&w[..len], &m[..len], r, &mut w2[..len / 2], &mut m2[..len / 2])
+        } else {
+            fold_round(&w2[..len], &m2[..len], r, &mut w[..len / 2], &mut m[..len / 2])
+        };
+        len /= 2;
     }
-    let value = m[0];
+    let value = if words_vars % 2 == 1 { m2[0] } else { m[0] };
     t.absorb_ext(LABEL_FINAL, &[value]);
     Ok((ClaimBatchProof { rounds, value }, point))
 }
@@ -227,19 +434,32 @@ pub fn verify_claim_batch(
     proof: &ClaimBatchProof,
     t: &mut BinTranscript,
 ) -> Result<BinClaim, ClaimBatchError> {
+    verify_claim_batch_in(&Identity(shape(claims)?), claims, proof, t)
+}
+
+/// [`verify_claim_batch`] for claims on the table `view` makes of the committed table; the
+/// reduced claim is on the committed table.
+pub fn verify_claim_batch_in<V: ClaimView + ?Sized>(
+    view: &V,
+    claims: &[BinClaim],
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<BinClaim, ClaimBatchError> {
     let n = shape(claims)?;
-    if proof.rounds.len() != n {
+    let nc = view.committed_vars();
+    if n != view.claim_vars() || nc <= LANE_VARS || proof.rounds.len() != nc {
         return Err(ClaimBatchError::Shape);
     }
-    let coef = bind_claims(t, n, claims);
-    let mut claim = claims.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
-    let mut point = Vec::with_capacity(n);
+    let gammas = bind_claims(t, n, claims);
+    let terms = expand(view, claims, &gammas)?;
+    let mut claim = claims.iter().zip(&gammas).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
+    let mut point = Vec::with_capacity(nc);
     for msg in &proof.rounds {
         let r = send(t, *msg);
         claim = round_eval(claim, *msg, r);
         point.push(r);
     }
-    let w_at = claims.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * eq_eval(z, &point)));
+    let w_at = terms.iter().fold(BinExt::ZERO, |acc, term| acc ^ term.weight_at(&point));
     if claim != proof.value * w_at {
         return Err(ClaimBatchError::FinalCheck);
     }

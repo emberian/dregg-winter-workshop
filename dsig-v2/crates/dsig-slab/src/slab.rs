@@ -1,16 +1,19 @@
 //! The batched opening: commit once, run coprocessors, open every claim together.
 //!
-//! With two claims or more, the opening first reduces them to one by the claim batch
-//! ([`crate::claim_batch`]), so the `BinPcs` opening always proves a single claim.
+//! The coprocessors read and claim on the layout's logical table; the commitment is of the
+//! layout's committed table, the dense table of its pieces when the layout is tiled
+//! ([`crate::layout`]). With two claims or more, or any claim on a tiled layout, the opening first
+//! reduces them to one claim on the committed table by the claim batch ([`crate::claim_batch`]), so
+//! the `BinPcs` opening always proves a single plain claim.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
-use crate::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch, verify_claim_batch};
-use crate::layout::{Layout, SegId};
+use crate::claim_batch::{ClaimBatchError, ClaimBatchProof, prove_claim_batch_in, verify_claim_batch_in};
+use crate::layout::{Layout, PaddingError, SegId};
 
-/// `m~(z) = v` on the whole table (`z.len() == layout.bit_vars()`).
+/// `P~(z) = v` on the whole logical table (`z.len() == layout.bit_vars()`).
 pub type Claim = (Vec<BinExt>, BinExt);
 
 const LABEL_LAYOUT: &[u8] = b"dsig-spine/layout";
@@ -34,6 +37,9 @@ pub(crate) fn trace(what: &str, start: std::time::Instant, detail: core::fmt::Ar
 pub enum SlabError<E> {
     /// The table does not have `layout.words()` words.
     TableSize,
+    /// The logical table is not the tiled view of a committed table: set zero padding, or a
+    /// padding instance that is not a copy.
+    Padding(PaddingError),
     /// A coprocessor returned a claim whose point is not a table point.
     ClaimShape,
     Pcs(BinPcsError),
@@ -70,7 +76,7 @@ impl<E> From<OpeningError> for SlabError<E> {
     }
 }
 
-/// The prover's view of the committed table.
+/// The prover's view of the logical table.
 pub struct Bits<'a> {
     pub layout: &'a Layout,
     pub words: &'a [u64],
@@ -159,14 +165,20 @@ impl SlabOpening {
     }
 }
 
-/// With two claims or more, batch them into one; the claims the `BinPcs` opening proves.
-fn consolidate(words: &[u64], claims: &[Claim], t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof>, Vec<Claim>), BinPcsError> {
-    if claims.len() < 2 {
+/// Whether the claims go through the claim batch: two or more, or any on a tiled layout (whose
+/// claims are linear claims on the committed table).
+fn batched(layout: &Layout, claims: &[Claim]) -> bool {
+    claims.len() >= 2 || (layout.is_tiled() && !claims.is_empty())
+}
+
+/// Batch the claims into one when [`batched`]; the claims the `BinPcs` opening proves.
+fn consolidate(layout: &Layout, committed: &[u64], claims: &[Claim], t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof>, Vec<Claim>), BinPcsError> {
+    if !batched(layout, claims) {
         return Ok((None, claims.to_vec()));
     }
     let start = std::time::Instant::now();
     // The claims' shapes were checked as they were collected; a batch can only refuse a shape.
-    let (batch, point) = prove_claim_batch(words, claims, t).map_err(|_| BinPcsError::Claims)?;
+    let (batch, point) = prove_claim_batch_in(layout, committed, claims, t).map_err(|_| BinPcsError::Claims)?;
     if trace_enabled() {
         trace("claim batch", start, format_args!("{} claims -> 1", claims.len()));
     }
@@ -174,10 +186,10 @@ fn consolidate(words: &[u64], claims: &[Claim], t: &mut BinTranscript) -> Result
     Ok((Some(batch), vec![(point, value)]))
 }
 
-fn consolidated(claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
-    match (claims.len() >= 2, batch) {
+fn consolidated(layout: &Layout, claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
+    match (batched(layout, claims), batch) {
         (false, None) => Ok(claims.to_vec()),
-        (true, Some(b)) => Ok(vec![verify_claim_batch(claims, b, t).map_err(OpeningError::Batch)?]),
+        (true, Some(b)) => Ok(vec![verify_claim_batch_in(layout, claims, b, t).map_err(OpeningError::Batch)?]),
         _ => Err(OpeningError::Batch(ClaimBatchError::Shape)),
     }
 }
@@ -191,7 +203,7 @@ fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment
 }
 
 fn params<E>(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, SlabError<E>> {
-    BinPcsParams::for_target(layout.bit_vars(), target).map_err(SlabError::Pcs)
+    BinPcsParams::for_target(layout.committed_vars(), target).map_err(SlabError::Pcs)
 }
 
 fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>> {
@@ -201,15 +213,18 @@ fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>
 pub struct SlabProver {
     layout: Layout,
     params: BinPcsParams,
+    /// The logical table.
     words: Vec<u64>,
+    /// The committed table, when the layout is tiled (else `words` is committed).
+    dense: Option<Vec<u64>>,
     state: BinProverState,
     claims: Vec<Claim>,
     runs: u64,
 }
 
 impl SlabProver {
-    /// Commit `words` (the whole table, `layout.words()` words) and bind the layout, the public
-    /// `statement` and the root into `t`.
+    /// Commit the logical table `words` (`layout.words()` words; under a tiled layout its committed
+    /// table) and bind the layout, the public `statement` and the root into `t`.
     pub fn commit(
         layout: Layout,
         words: Vec<u64>,
@@ -222,7 +237,7 @@ impl SlabProver {
     }
 
     /// Commit `words` under explicit canonical [`BinPcsParams`] (for example with pre-query PoW
-    /// grinding or a custom folding schedule) matching `layout.bit_vars()`.
+    /// grinding or a custom folding schedule) matching `layout.committed_vars()`.
     pub fn commit_with_params(
         layout: Layout,
         words: Vec<u64>,
@@ -234,16 +249,21 @@ impl SlabProver {
             return Err(SlabError::TableSize);
         }
         let canonical = pcs_params.canonical().map_err(SlabError::Pcs)?;
-        if pcs_params != canonical || pcs_params.bit_vars != layout.bit_vars() {
+        if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let start = std::time::Instant::now();
-        let (commitment, state) = pcs::commit(&pcs_params, &words);
+        let dense = layout.committed_table(&words).map_err(SlabError::Padding)?;
+        if trace_enabled() && dense.is_some() {
+            trace("tile", start, format_args!("2^{} -> 2^{} bits, {} pieces", layout.bit_vars(), layout.committed_vars(), layout.pieces()));
+        }
+        let start = std::time::Instant::now();
+        let (commitment, state) = pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words));
         if trace_enabled() {
-            trace("commit", start, format_args!("2^{} bits", layout.bit_vars()));
+            trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
         }
         bind(&layout, &pcs_params, statement, &commitment, t);
-        Ok(Self { layout, params: pcs_params, words, state, claims: Vec::new(), runs: 0 })
+        Ok(Self { layout, params: pcs_params, words, dense, state, claims: Vec::new(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -278,9 +298,15 @@ impl SlabProver {
         Ok(proof)
     }
 
+    /// The committed table: the dense table of the pieces when the layout is tiled, else the
+    /// logical table.
+    pub fn committed_words(&self) -> &[u64] {
+        self.dense.as_deref().unwrap_or(&self.words)
+    }
+
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
         let start = std::time::Instant::now();
         let pcs = pcs::open(&self.params, &self.state, &claims, t)?;
         if trace_enabled() {
@@ -296,14 +322,14 @@ impl SlabProver {
         canopy_depth: usize,
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening, Vec<Vec<dsig_field::keccak::Digest>>), BinPcsError> {
-        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
         let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
     }
 
     /// Open every collected claim together using an external consensus PoW payload.
     pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
-        let (batch, claims) = consolidate(&self.words, &self.claims, t)?;
+        let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
         let pcs = pcs::open_with_external_pow(&self.params, &self.state, &claims, external_pow, t)?;
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
@@ -321,7 +347,7 @@ impl SlabProver {
         core::mem::take(&mut self.claims)
     }
 
-    /// Read-only access to the committed table words.
+    /// Read-only access to the logical table's words.
     pub fn words(&self) -> &[u64] {
         &self.words
     }
@@ -349,7 +375,7 @@ impl SlabVerifier {
     }
 
     /// Bind the layout, the public `statement`, and `commitment` under explicit canonical
-    /// [`BinPcsParams`] matching `layout.bit_vars()`.
+    /// [`BinPcsParams`] matching `layout.committed_vars()`.
     pub fn new_with_params(
         layout: Layout,
         commitment: &BinCommitment,
@@ -358,7 +384,7 @@ impl SlabVerifier {
         t: &mut BinTranscript,
     ) -> Result<Self, SlabError<core::convert::Infallible>> {
         let canonical = pcs_params.canonical().map_err(SlabError::Pcs)?;
-        if pcs_params != canonical || pcs_params.bit_vars != layout.bit_vars() {
+        if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         bind(&layout, &pcs_params, statement, commitment, t);
@@ -402,7 +428,7 @@ impl SlabVerifier {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        let claims = consolidated(&self.claims, opening.batch.as_ref(), t)?;
+        let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
         Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
     }
 
@@ -416,7 +442,7 @@ impl SlabVerifier {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        let claims = consolidated(&self.claims, opening.batch.as_ref(), t)?;
+        let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
         Ok(pcs::verify_with_external_pow(&self.params, &self.commitment, &claims, &opening.pcs, external_pow, t)?)
     }
 }
