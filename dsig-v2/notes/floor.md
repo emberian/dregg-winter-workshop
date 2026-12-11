@@ -69,17 +69,17 @@ accounting it has 86.8 RBR bits and 22.8 bits against `2^64` queries; it is not 
 [measured] `sem_vm_bus_profile <workload> conventional`: `tree 10` 324,677 B against 600,751 B at
 `Classical128` and 752,145 B at `Qrom128`; `merkle 512` 361,091 B against 575,175 B.
 
-Separately from the policy, nothing chooses the shape of the opening. [read] Every caller that
-is handed a target reached `BinPcsParams::new(bit_vars, 2, 3, target)` (four copies of the
-literal; now one, `BinPcsParams::for_target`): rate 1/4, a uniform fold of 3, `2^6` final
-coefficients, no grinding, at every size. `new_with_schedule` already takes rates 1/2..1/16, a
-fold per stage, up to `2^12` final coefficients and pre-query grinding, and only `dsig-sheetpan`
-uses it (rate 1/8, `[6,4]`, final 10, 26-bit grinding). `dsig-whir` picks among its equivalents
-with a calculator and a generated plan table pinned in Lean (`plans.rs`, `WhirShipped.lean`,
-`notes/explore-pcs.md`); `BinPcs` has neither, and its test that named Lean
-(`deployed_queries_match_lean`) had no Lean counterpart. [est] By the size formula a chosen
-schedule under the same policy cuts the opening by 30-40% (for example rate 1/8, folds `[6,3,..]`,
-final 10). Not built.
+Separately from the policy, the shape of the opening. [read] Every caller that is handed a target
+goes through `BinPcsParams::for_target`, which still returns the legacy shape: rate 1/4, a
+uniform fold of 3, `2^6` final coefficients, no grinding, at every size (its query counts are
+pinned in Lean by `Dsig.Spine.Batch`, `deployed_binPcs_qrom128_sound` and
+`deployed_binPcs_classical128_sound`). Beside it there is now a plan table chosen under the same
+policy (`dsig-binfield/src/pcs_plan.rs`, `pcs_plan_rows.rs`, generated with its Lean rows
+`Dsig/ConcreteSecurity/BinPcsShipped.lean` by `examples/binpcs_plan_table.rs`; `notes/explore-pcs.md`
+section 9). [measured, bb2, 8 threads] By the size formula it makes the opening 36-40% smaller
+at `Classical128` and 31-36% at `Qrom128` from `2^24` bits up (45-55% at `2^16..2^20`), with
+prover time within 1.25x of the legacy shape and verifier time within 1.25x. The table is not
+read by `for_target` yet; reading it changes every digest pinned to today's bytes.
 
 ## 3. Three dense sum-checks over the table, back to back
 
