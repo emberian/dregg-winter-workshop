@@ -324,7 +324,7 @@ mod host {
     fn slbc_mixed_v2_proves_and_cranks_single_and_batched() {
         let (c, wv) = mixed_circuit(0x77);
         let bytes = c.encode();
-        let out = prove_slbc_for_sbf(&bytes, &[&wv], 7).expect("proves");
+        let out = prove_slbc_for_sbf(&bytes, &[&wv], &[7; 32]).expect("proves");
         let steps = host_verify_steps(&out.vk_payload, &out.proved).expect("single statement verifies");
         let vk = VkView::parse(&out.vk_payload).unwrap();
         // The two `IntMul` record runs (`2 * 520` words) put this circuit above `2^9` words.
@@ -338,7 +338,7 @@ mod host {
         let (mut small, wv_small) = mixed_circuit(0x77);
         small.mul_rows.clear();
         let bytes = small.encode();
-        let out = prove_slbc_for_sbf(&bytes, &[&wv_small], 8).expect("proves");
+        let out = prove_slbc_for_sbf(&bytes, &[&wv_small], &[8; 32]).expect("proves");
         let vk = VkView::parse(&out.vk_payload).unwrap();
         assert!(!vk.wprg.needs_scratch_tail());
         let steps = host_verify_steps(&out.vk_payload, &out.proved).expect("fixed-scratch circuit verifies");
@@ -349,7 +349,7 @@ mod host {
 
         let (_, wv2) = mixed_circuit(0x9191);
         assert_ne!(wv2, wv);
-        let out2 = prove_slbc_for_sbf(&bytes, &[&wv, &wv2], 9).expect("proves batch");
+        let out2 = prove_slbc_for_sbf(&bytes, &[&wv, &wv2], &[9; 32]).expect("proves batch");
         host_verify(&out2.vk_payload, &out2.proved).expect("B = 2 verifies");
     }
 
@@ -359,9 +359,9 @@ mod host {
         let bytes = c.encode();
         let mut bad = wv.clone();
         bad[2] ^= 4;
-        assert!(matches!(prove_slbc_for_sbf(&bytes, &[&bad], 1), Err(SlbcProveError::Unsatisfied(0))));
+        assert!(matches!(prove_slbc_for_sbf(&bytes, &[&bad], &[1; 32]), Err(SlbcProveError::Unsatisfied(0))));
 
-        let out = prove_slbc_for_sbf(&bytes, &[&wv], 3).unwrap();
+        let out = prove_slbc_for_sbf(&bytes, &[&wv], &[3; 32]).unwrap();
         let p = &out.proved.proof_bytes;
         for at in [PROOF_HEADER_FLIP, p.len() / 3, p.len() / 2, p.len() - 9] {
             let mut t = clone_proved(&out.proved);
@@ -372,10 +372,10 @@ mod host {
         // A statement that does not name exactly the circuit's `pubIoWords` is refused.
         let ext = extend_slbc_witness(&bytes, &wv).unwrap();
         let fewer = [(0u16, ext[0]), (LO1 as u16, ext[LO1 as usize])];
-        let forged = prove_solana_slab_batch(&out.vk_payload, &[&ext], &[&fewer], 5);
+        let forged = prove_solana_slab_batch(&out.vk_payload, &[&ext], &[&fewer], &[5; 32]);
         assert_eq!(host_verify(&out.vk_payload, &forged), Err(ERR_PUBLIC_IO_MISMATCH));
         let other = [(0u16, ext[0]), (LO2 as u16, ext[LO2 as usize]), (Z as u16, ext[Z as usize])];
-        let forged = prove_solana_slab_batch(&out.vk_payload, &[&ext], &[&other], 5);
+        let forged = prove_solana_slab_batch(&out.vk_payload, &[&ext], &[&other], &[5; 32]);
         assert_eq!(host_verify(&out.vk_payload, &forged), Err(ERR_PUBLIC_IO_MISMATCH));
     }
 
@@ -403,7 +403,7 @@ mod host {
             c.and_rows.push([word(NW + k), lin(0, &[(Z, 0, 0)]), lin(0xABCD & (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15), &[])]);
         }
         let bytes = c.encode();
-        let out = prove_slbc_for_sbf(&bytes, &[&wv], 11).expect("proves");
+        let out = prove_slbc_for_sbf(&bytes, &[&wv], &[11; 32]).expect("proves");
         let vk = VkView::parse(&out.vk_payload).unwrap();
         assert!(vk.wprg.needs_scratch_tail() && vk.wprg.num_and_rows > 512);
         let steps = host_verify_steps(&out.vk_payload, &out.proved).expect("verifies");
@@ -429,10 +429,10 @@ mod host {
         for (a, b) in [(u64::MAX, u64::MAX), (0, u64::MAX), (1 << 63, 3), (0xDEAD_BEEF_0123_4567, 0x89AB_CDEF_7654_3210)] {
             let m = a as u128 * b as u128;
             let wv = [a, b, m as u64, (m >> 64) as u64];
-            let out = prove_slbc_for_sbf(&bytes, &[&wv], a ^ b).expect("honest product proves");
+            let out = prove_slbc_for_sbf(&bytes, &[&wv], &[0xAB; 32]).expect("honest product proves");
             host_verify(&out.vk_payload, &out.proved).expect("verifies");
             let wrong = [a, b, m as u64, ((m >> 64) as u64) ^ 1];
-            assert!(prove_slbc_for_sbf(&bytes, &[&wrong], 1).is_err());
+            assert!(prove_slbc_for_sbf(&bytes, &[&wrong], &[1; 32]).is_err());
         }
     }
 

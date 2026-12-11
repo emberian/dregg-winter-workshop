@@ -13,6 +13,14 @@ pub const MAX_WORD_VARS: usize = 13;
 pub const MIN_WORD_VARS: usize = 8;
 /// Maximum supported `WordAndRow`s per statement (`2^13 = 8,192`).
 pub const MAX_ROW_VARS: usize = 13;
+/// Floor of [`WprgView::row_vars`] and `SlbcVk::row_vars` (`16` rows). Zero knowledge depends on
+/// it: each outer zerocheck final is masked by `64 << blind_row_vars` blind bits, which must be
+/// able to cover a `GF(2^192)` element; the prover checks the span on every proof.
+pub const MIN_ROW_VARS: usize = 4;
+const _: () = {
+    let min_blind_row_vars = if MIN_ROW_VARS < MIN_WORD_VARS - 2 { MIN_ROW_VARS } else { MIN_WORD_VARS - 2 };
+    assert!(64 << min_blind_row_vars >= 192, "outer finals would leak: too few blind row variables");
+};
 /// Largest word-index and row-index variable counts whose `eq` tables fit the fixed stage
 /// scratch (`2^9 = 512` entries each). A circuit above either one keeps its tables in the stage
 /// scratch tail ([`WprgView::needs_scratch_tail`]).
@@ -374,10 +382,10 @@ impl<'a> WprgView<'a> {
         (self.row_table_entries() + self.word_table_entries() + WEIGHT_BUCKETS) * 24
     }
 
-    /// Row-index variable count (`>= 4` so blinding quadrant sizing matches `WordAndZk`).
+    /// Row-index variable count, at least [`MIN_ROW_VARS`] (the outer finals' blinding needs it).
     #[inline]
     pub fn row_vars(&self) -> usize {
-        self.num_and_rows.max(16).next_power_of_two().trailing_zeros() as usize
+        self.num_and_rows.max(1 << MIN_ROW_VARS).next_power_of_two().trailing_zeros() as usize
     }
 
     /// Blinding sub-word variable count `word_vars - 2` (4 quadrants in `b = 1`).

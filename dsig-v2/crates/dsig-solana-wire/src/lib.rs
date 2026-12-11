@@ -1,7 +1,8 @@
 //! Zero-alloc `#![no_std]` `SolanaKeccakSlab` post-quantum verifier core, 32-peak Keccak-256 MMR
 //! accumulator, wire layouts, and host prover (`feature = "std"`) for Lean `WPRG` v1 and `SLBC`
 //! v1/v2 circuits ([`slbc`]). Proofs are honest-verifier zero-knowledge exactly when
-//! [`wprg::VkView::hvzk`] holds: every `SLBC` VK, and every `WPRG` VK without `ShoutRead` reads.
+//! [`wprg::VkView::hvzk`] holds (every `SLBC` VK, and every `WPRG` VK without `ShoutRead` reads)
+//! and the prover's 32-byte entropy is secret: privacy is bounded by that entropy.
 
 #![no_std]
 

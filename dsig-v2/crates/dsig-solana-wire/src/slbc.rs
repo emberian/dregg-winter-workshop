@@ -971,10 +971,11 @@ impl<'a> SlbcVk<'a> {
         Self::from_frozen(payload).ok_or(Malformed)
     }
 
-    /// Row-index variables of the whole circuit (`>= 4`, matching the blinding quadrant sizing).
+    /// Row-index variables of the whole circuit, at least [`crate::wprg::MIN_ROW_VARS`] (the
+    /// outer finals' blinding needs it).
     #[inline]
     pub fn row_vars(&self) -> usize {
-        self.row_span.max(16).next_power_of_two().trailing_zeros() as usize
+        self.row_span.max(1 << crate::wprg::MIN_ROW_VARS).next_power_of_two().trailing_zeros() as usize
     }
 
     /// Block `i` (`i < n_blocks`) of a frozen payload.
