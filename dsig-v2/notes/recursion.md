@@ -838,6 +838,35 @@ own segment.
   batch's word-level pass in the same stage.
 * **Not in stage 1**: transcript, hashing, proof decoding.
 
+**Stage 1, done (2026-12-11, commits `351e860c`, `f4b43f05`, `b7efdfc5`).**
+
+* What changed against the plan: `SimdBinExtMulCo` put the lane in the low bit variables and
+  checked the tail of every slot of its segment, so it could not share a region's segment. It now
+  takes a region's layout (lanes in the high variables) with the slots an aligned block of each
+  lane (`slotBase`); the rest of the lane is not read. The test book reads each round's record
+  `claim, p(0), p(X), r` and the next claim from the arena (13 cell reads), and computes `p(r)`
+  in four field rows (`c2 = K1 claim + K2 (p(X) + p(0))`, `m = c2 (1 + r)`, `y = r (claim + m)`;
+  no term carries a Frobenius power). A lane is 128 words: about 60 of body, a block of 8 slots.
+  The native executor needed an explicit stack of suspended lanes for 2^14-deep self-calls.
+* Measured [M] (bb2, 8 threads, release, load 2.7-3.7, min of 3, one tree state: `b7efdfc5` with
+  lane T's working `dsig-slab` layout files), per field row, at 2^12 / 2^14 / 2^16 rounds
+  (16k / 66k / 262k rows; tables 2^26 / 2^28 / 2^30 bits):
+
+  | | total | outer product check | inner reduction to bits | machine (commit, regions, links, batch, opening) |
+  |---|---|---|---|---|
+  | bare `BinExtMulCo` row (2^12 / 2^14 / 2^16 rows) | 27.2 / 24.8 / 21.8 µs | 0.47 / 0.47 / 0.48 | 22.4 / 21.8 / 18.0 | commit and opening 4.2 / 2.6 / 3.3 |
+  | in the book | 51.2 / 28.8 / 24.3 µs | 1.82 / 1.57 / 1.56 | 0.35 / 0.35 / 0.34 (lane fold) | 49.0 / 26.9 / 22.4 |
+
+  At 2^16 the machine's part is links 8.5, opening 4.1, regions 3.7, commit 3.1 µs per field row.
+  Bits: 4,096 committed bits per field row (2,048 of them the region lane, 1,024 the slot block;
+  the rest the arena and its pointers), against 512 for a bare row.
+* The 5x rule, applied to the outer check plus the machine (as the coordinator set it): 24.0 µs
+  against the bare row's 21.8 at 2^16, 1.1x. Field rows stay in regions. The inner reduction
+  costs nothing in the machine (the lane fold folds the lanes before it), so the word-level pass
+  for field rows is not needed. The machine's cost is the round's I/O: 13 arena reads and a call
+  per four field rows, and the read words duplicated into slot words. The outer check is 3.3x the
+  bare one because a lane's 4 rows are padded to 16.
+
 ## 9. What I could not settle
 
 * Why sheetpan's `UnifiedStepCo` takes 28.9 s: I measured that it does (section 2.1), not what
