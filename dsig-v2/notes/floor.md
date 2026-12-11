@@ -114,6 +114,14 @@ it loses the ring-switch rounds). The same statement shape, a sum-check against 
 committed codewords, is what an opening of several commitments at once needs (section 4), so
 the two should be designed as one change.
 
+The hiding opening is already built this way. [read, module docs and constructor of
+`dsig-binfield/src/zk_basefold.rs`] `ZkBaseFold` reduces a batch of claims to one linear query
+on the packed table and runs BaseFold in lockstep against that query's weight; it also searches
+fold schedules for the fewest bytes, grinds 20 bits, uses rate 1/8, and elides fiber symbols an
+earlier fold determines. The transparent `pcs.rs` has none of these: it is the older of the two
+openings, not a different design. Converging it onto the hiding opening's structure (the same
+protocol without mask, pads and salts) is the change this section and section 2 both point at.
+
 ## 4. One power-of-two table
 
 Segments are powers of two inside a power-of-two table: 63-76% of the table is used by segments
