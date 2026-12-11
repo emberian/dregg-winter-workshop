@@ -1117,9 +1117,7 @@ pub fn record_parent_transcript(
     // --------------------------------------------------------------------------------------------
     rec.absorb_const(b"dsig-spine/layout", &layout.descriptor());
     rec.absorb_const(b"dsig-spine/layout", &[pcs_params.target.transcript_tag()]);
-    if !pcs_params.is_legacy_uniform() {
-        rec.absorb_const(b"dsig-spine/pcs-params", &pcs_params.descriptor());
-    }
+    rec.absorb_const(b"dsig-spine/pcs-params", &pcs_params.descriptor());
     let parent_stmt_bytes = parent.stmt.to_bytes();
     rec.absorb_witness_raw(b"dsig-spine/statement", segs.words, SW_PARENT_BYTES_LANE * 32, &parent_stmt_bytes);
     rec.absorb_witness_raw(

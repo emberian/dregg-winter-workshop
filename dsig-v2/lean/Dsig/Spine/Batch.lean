@@ -28,9 +28,10 @@ proves all of them:
   and `α` ring-switching (`RingSwitchSubfield`), degree-2 ring-switching sumcheck, and lockstep
   BaseFold sumcheck + `[BCIKS20, Thm. 1.4]` unique-decoding fold correlated agreement + trajectory
   query counting (`fiber_queries_bad_le`) — composed end-to-end with `spine_sound`.
-* `deployed_binPcs_qrom128_sound`, `deployed_binPcs_classical128_sound`, &
+* `uniform_binPcs_qrom128_sound`, `uniform_binPcs_classical128_sound`, &
   `infeasible_binPcs_qrom128_from_60`: exact kernel-checked RBR (`≤ 2^-264` / `≤ 2^-192`) and
-  QROM/ROM (`≤ 2^-128` at `t = 2^64` queries) bounds for every deployed `BinPcsParams` shape. -/
+  QROM/ROM (`≤ 2^-128` at `t = 2^64` queries) bounds for every uniform `BinPcsParams::new(_, 2, 3, _)`
+  shape (the default before the plan table; the deployed rows are `Dsig.ConcreteSecurity.BinPcsShipped`). -/
 
 namespace Dsig.Spine
 
@@ -904,7 +905,8 @@ theorem two_stage_weighted_le {A B : Type} (S₁ : List A) (S₂ : List B)
     Nat.mul_le_mul_right _ (Nat.add_le_add_right (Nat.mul_le_mul_right D₂ h1) _)
   exact Nat.le_trans h0 h1'
 
-/-- Deployed / canonical shape of a `BinPcs` instance (`crates/dsig-binfield/src/pcs.rs:53`). -/
+/-- A uniform-fold `BinPcs` shape (`BinPcsParams::new`, `crates/dsig-binfield/src/pcs.rs`): folds of
+`fold` down to `2^6` final coefficients. -/
 structure BinPcsSpec where
   bitVars : Nat
   logInvRate : Nat
@@ -1491,22 +1493,27 @@ theorem forged_leaf_rejected_by_binpcs :
 
 end OpeningSound
 
-/-! ## Deployed `BinPcsParams` Concrete Security (`qrom_128` and `classical_128`) -/
+/-! ## The uniform shape `BinPcsParams::new(_, 2, 3, _)`: concrete security
 
-section Deployed
+Rate `1/4`, folds of `3`, `2^6` final coefficients, no grinding: what `qrom_128` and
+`classical_128` returned until they read the plan table. The deployed shapes are its rows
+(`Dsig.ConcreteSecurity.BinPcsShipped`, `Row.openingSound_of_meets`); these theorems are the
+same model at the uniform instance. -/
+
+section Uniform
 
 open Dsig.ConcreteSecurity
 
 set_option exponentiation.threshold 2048
 set_option maxRecDepth 200000
 
-/-- Deployed `BinPcsParams::qrom_128(bitVars)` (`log_inv_rate = 2`, `fold = 3`, `13 ≤ bitVars ≤ 59`). -/
-def deployedQrom128Spec (bitVars : Nat) : BinPcsSpec :=
+/-- `BinPcsParams::new(bitVars, 2, 3, Qrom128)` (`13 ≤ bitVars ≤ 59`). -/
+def uniformQrom128Spec (bitVars : Nat) : BinPcsSpec :=
   let queries := if bitVars ≤ 55 then 390 else if bitVars ≤ 58 then 391 else 392
   ⟨bitVars, 2, 3, queries⟩
 
-/-- Deployed `BinPcsParams::classical_128(bitVars)` (`log_inv_rate = 2`, `fold = 3`, `13 ≤ bitVars ≤ 64`). -/
-def deployedClassical128Spec (bitVars : Nat) : BinPcsSpec :=
+/-- `BinPcsParams::new(bitVars, 2, 3, Classical128)` (`13 ≤ bitVars ≤ 64`). -/
+def uniformClassical128Spec (bitVars : Nat) : BinPcsSpec :=
   ⟨bitVars, 2, 3, 284⟩
 
 /-- Classical ROM soundness envelope at `t = 2^64` queries and 400-bit `TurboSHAKE256` Merkle
@@ -1590,61 +1597,61 @@ theorem qromEnvelope_mono {k₁ k₂ : Nat} {e₁ e₂ : Frac} (hk : k₁ ≤ k�
   · exact Nat.add_le_add_right (Nat.add_le_add_left hk _) 1
   · exact Nat.add_le_add_left hk _
 
-private theorem deployed_qrom128_55 :
-    binPcsRbrError (deployedQrom128Spec 55) 1024 ≤ Frac.twoNeg 264 ∧
-      qromEnvelope (deployedQrom128Spec 55).challengeRounds (binPcsRbrError (deployedQrom128Spec 55) 1024) ≤ Frac.twoNeg 128 := by
+private theorem uniform_qrom128_55 :
+    binPcsRbrError (uniformQrom128Spec 55) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (uniformQrom128Spec 55).challengeRounds (binPcsRbrError (uniformQrom128Spec 55) 1024) ≤ Frac.twoNeg 128 := by
   constructor <;> rbr_bound
 
-private theorem deployed_qrom128_58 :
-    binPcsRbrError (deployedQrom128Spec 58) 1024 ≤ Frac.twoNeg 264 ∧
-      qromEnvelope (deployedQrom128Spec 58).challengeRounds (binPcsRbrError (deployedQrom128Spec 58) 1024) ≤ Frac.twoNeg 128 := by
+private theorem uniform_qrom128_58 :
+    binPcsRbrError (uniformQrom128Spec 58) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (uniformQrom128Spec 58).challengeRounds (binPcsRbrError (uniformQrom128Spec 58) 1024) ≤ Frac.twoNeg 128 := by
   constructor <;> rbr_bound
 
-private theorem deployed_qrom128_59 :
-    binPcsRbrError (deployedQrom128Spec 59) 1024 ≤ Frac.twoNeg 264 ∧
-      qromEnvelope (deployedQrom128Spec 59).challengeRounds (binPcsRbrError (deployedQrom128Spec 59) 1024) ≤ Frac.twoNeg 128 := by
+private theorem uniform_qrom128_59 :
+    binPcsRbrError (uniformQrom128Spec 59) 1024 ≤ Frac.twoNeg 264 ∧
+      qromEnvelope (uniformQrom128Spec 59).challengeRounds (binPcsRbrError (uniformQrom128Spec 59) 1024) ≤ Frac.twoNeg 128 := by
   constructor <;> rbr_bound
 
-private theorem deployed_classical128_64 :
-    binPcsRbrError (deployedClassical128Spec 64) 1024 ≤ Frac.twoNeg 192 ∧
-      classicalRomEnvelope (binPcsRbrError (deployedClassical128Spec 64) 1024) ≤ Frac.twoNeg 128 := by
+private theorem uniform_classical128_64 :
+    binPcsRbrError (uniformClassical128Spec 64) 1024 ≤ Frac.twoNeg 192 ∧
+      classicalRomEnvelope (binPcsRbrError (uniformClassical128Spec 64) 1024) ≤ Frac.twoNeg 128 := by
   constructor <;> rbr_bound
 
-/-- **Deployed `BinPcsParams::qrom_128` concrete soundness (`bitVars ≤ 59`).**
-Every deployed `qrom_128` parameter set achieves per-round RBR error `≤ 2^-264` (for up to
+/-- **Uniform-shape `Qrom128` concrete soundness (`bitVars ≤ 59`).**
+Every uniform `Qrom128` parameter set achieves per-round RBR error `≤ 2^-264` (for up to
 `1024` batched claims) and `[CDHZ25]` QROM soundness `≤ 2^-128` at `t = 2^64` queries.
 Proved via exact endpoint verification (`bitVars ∈ {55, 58, 59}`) and monotonicity in `bitVars`. -/
-theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (hhi : bitVars ≤ 59) :
-    let p := deployedQrom128Spec bitVars
+theorem uniform_binPcs_qrom128_sound (bitVars : Nat) (hhi : bitVars ≤ 59) :
+    let p := uniformQrom128Spec bitVars
     binPcsRbrError p 1024 ≤ Frac.twoNeg 264 ∧
       qromEnvelope p.challengeRounds (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
   by_cases h55 : bitVars ≤ 55
   · have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 390) (K := 1024) h55
     have hk := challengeRounds_mono_bitVars (r := 2) (f := 3) (q := 390) h55
-    have hspec : deployedQrom128Spec bitVars = ⟨bitVars, 2, 3, 390⟩ := by simp [deployedQrom128Spec, h55]
+    have hspec : uniformQrom128Spec bitVars = ⟨bitVars, 2, 3, 390⟩ := by simp [uniformQrom128Spec, h55]
     rw [hspec]
-    exact ⟨Frac.le_trans hr deployed_qrom128_55.1,
-      Frac.le_trans (qromEnvelope_mono hk hr) deployed_qrom128_55.2⟩
+    exact ⟨Frac.le_trans hr uniform_qrom128_55.1,
+      Frac.le_trans (qromEnvelope_mono hk hr) uniform_qrom128_55.2⟩
   · by_cases h58 : bitVars ≤ 58
     · have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 391) (K := 1024) h58
       have hk := challengeRounds_mono_bitVars (r := 2) (f := 3) (q := 391) h58
-      have hspec : deployedQrom128Spec bitVars = ⟨bitVars, 2, 3, 391⟩ := by simp [deployedQrom128Spec, h55, h58]
+      have hspec : uniformQrom128Spec bitVars = ⟨bitVars, 2, 3, 391⟩ := by simp [uniformQrom128Spec, h55, h58]
       rw [hspec]
-      exact ⟨Frac.le_trans hr deployed_qrom128_58.1,
-        Frac.le_trans (qromEnvelope_mono hk hr) deployed_qrom128_58.2⟩
+      exact ⟨Frac.le_trans hr uniform_qrom128_58.1,
+        Frac.le_trans (qromEnvelope_mono hk hr) uniform_qrom128_58.2⟩
     · have h59 : bitVars = 59 := by omega
-      subst h59; exact deployed_qrom128_59
+      subst h59; exact uniform_qrom128_59
 
-/-- **Deployed `BinPcsParams::classical_128` concrete soundness (`bitVars ≤ 64`).**
-Every deployed `classical_128` parameter set achieves per-round RBR error `≤ 2^-192` and
+/-- **Uniform-shape `Classical128` concrete soundness (`bitVars ≤ 64`).**
+Every uniform `Classical128` parameter set achieves per-round RBR error `≤ 2^-192` and
 classical ROM soundness `≤ 2^-128` at `t = 2^64` queries. -/
-theorem deployed_binPcs_classical128_sound (bitVars : Nat) (hhi : bitVars ≤ 64) :
-    let p := deployedClassical128Spec bitVars
+theorem uniform_binPcs_classical128_sound (bitVars : Nat) (hhi : bitVars ≤ 64) :
+    let p := uniformClassical128Spec bitVars
     binPcsRbrError p 1024 ≤ Frac.twoNeg 192 ∧
       classicalRomEnvelope (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
   have hr := binPcsRbrError_mono_bitVars (r := 2) (f := 3) (q := 284) (K := 1024) hhi
-  exact ⟨Frac.le_trans hr deployed_classical128_64.1,
-    Frac.le_trans (classicalRomEnvelope_mono hr) deployed_classical128_64.2⟩
+  exact ⟨Frac.le_trans hr uniform_classical128_64.1,
+    Frac.le_trans (classicalRomEnvelope_mono hr) uniform_classical128_64.2⟩
 
 private theorem qrom_floor_check :
     decide (Frac.twoNeg 128 < qromEnvelope 0 ⟨2 ^ 56, binPcsFieldSize, binPcsFieldSize_pos⟩) = true := by
@@ -1677,18 +1684,18 @@ theorem infeasible_binPcs_qrom128_from_60 (bitVars queries : Nat) (h60 : 60 ≤ 
 
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcs_opening_sound | axioms: std | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_qrom128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_classical128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
   binPcs_opening_sound,
-  deployed_binPcs_qrom128_sound,
-  deployed_binPcs_classical128_sound,
+  uniform_binPcs_qrom128_sound,
+  uniform_binPcs_classical128_sound,
   infeasible_binPcs_qrom128_from_60
 ]
 
-end Deployed
+end Uniform
 
 end Dsig.Spine

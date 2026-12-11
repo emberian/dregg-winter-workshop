@@ -73,7 +73,7 @@ fn shape(p: &BinPcsParams) -> String {
 fn parse_shape(s: &str, bit_vars: usize, target: BinTarget) -> BinPcsParams {
     match s {
         "legacy" => return legacy(bit_vars, target),
-        "plan" => return BinPcsParams::from_plan(bit_vars, target).expect("plan row"),
+        "plan" => return BinPcsParams::for_target(bit_vars, target).expect("plan row"),
         _ => {}
     }
     let parts: Vec<&str> = s.split(':').collect();

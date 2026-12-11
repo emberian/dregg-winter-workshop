@@ -185,9 +185,7 @@ fn consolidated(claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTr
 fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
     t.absorb(LABEL_LAYOUT, &layout.descriptor());
     t.absorb(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
-    if !pcs_params.is_legacy_uniform() {
-        t.absorb(b"dsig-spine/pcs-params", &pcs_params.descriptor());
-    }
+    t.absorb(b"dsig-spine/pcs-params", &pcs_params.descriptor());
     t.absorb(LABEL_STATEMENT, statement);
     t.absorb_digest(LABEL_ROOT, &commitment.root);
 }

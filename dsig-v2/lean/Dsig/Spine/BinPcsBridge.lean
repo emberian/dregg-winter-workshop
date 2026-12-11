@@ -3,7 +3,7 @@ import Dsig.Spine.Batch
 /-!
 # `Dsig.Spine.BinPcsBridge` — Tying `binPcsRbrError` to `binPcs_opening_sound`, and `[HKKTW26]` PoW
 
-Closes `L7` for `BinPcs`: the deployed concrete bounds of `Dsig.Spine.Batch`
+Closes `L7` for `BinPcs`: the uniform-shape concrete bounds of `Dsig.Spine.Batch`
 were stated on `binPcsRbrError`, which nothing connected to the verifier theorem
 `binPcs_opening_sound`.
 
@@ -11,19 +11,19 @@ were stated on `binPcsRbrError`, which nothing connected to the verifier theorem
    `binPcs_opening_sound` proves for `binPcsVerifyAt`,
    `(K - 1 + 319 + 2 w + f (2 + 2^d0)) / 2^320 + ((2^r + 1)/2^(r+1))^q`, is at most
    `(3 + w + 2 f) · binPcsRbrError p K` (`w = wordVars`, `f = totalFolds`).
-2. **Deployed opening soundness (`deployed_binPcs_classical128_opening_sound`,
-   `deployed_binPcs_qrom128_opening_sound`).** For every deployed parameter set and up to `1024`
+2. **Uniform-shape opening soundness (`uniform_binPcs_classical128_opening_sound`,
+   `uniform_binPcs_qrom128_opening_sound`).** For every uniform parameter set and up to `1024`
    claims, the fraction of verifier coins on which `binPcsVerifyAt` accepts a false claim is
    `≤ 2^-184` (`classical_128`) and `≤ 2^-256` (`qrom_128`), under the same hypotheses as
    `binPcs_opening_sound`.
 3. **`[HKKTW26]` pre-query PoW (`BinPcsPowSpec`).** `powBits` bits of grinding multiply the
    query-round term by `2^-powBits` classically (`pow_query_product_count`: the PoW word and the
    query coins are independent oracle outputs, and exactly a `2^-b` fraction of words pass,
-   `pow_pass_count`) and by `2^-⌊powBits/2⌋` in the QROM (Grover). The deployed
-   `Classical128` rows `(bitVars, r, fold) = (24, 4, 4)` at `powBits = 20, 24, 32` need
-   `queries = 189, 185, 176` (`deployed_binPcs_pow_classical128`), the `Qrom128` rows need
-   `279, 277, 273` (`deployed_binPcs_pow_qrom128`), and one query fewer fails each target
-   (`deployed_binPcs_pow_minimal`). `pow32_queries137_insufficient`: `137` queries at
+   `pow_pass_count`) and by `2^-⌊powBits/2⌋` in the QROM (Grover). The
+   `Classical128` rows `new_with_pow(24, 4, 4, _, powBits)` at `powBits = 20, 24, 32` need
+   `queries = 189, 185, 176` (`uniform_binPcs_pow_classical128`), the `Qrom128` rows need
+   `279, 277, 273` (`uniform_binPcs_pow_qrom128`), and one query fewer fails each target
+   (`uniform_binPcs_pow_minimal`). `pow32_queries137_insufficient`: `137` queries at
    `powBits = 32` is far from `2^-128`. `grover_full_credit_unsound`: the query count a
    full-credit QROM accounting would select (`268` at `powBits = 20`) fails the Grover-halved
    envelope. `binPcs_pow_opening_sound` ties grinding to the verifier at any `BinPcsShape`: over
@@ -110,7 +110,7 @@ theorem binPcsRbrError_mono_claims (p : BinPcsShape) {K₁ K₂ : Nat} (h : K₁
   · exact Frac.le_trans (Whir.Frac.le_max_right _ _) (Whir.Frac.le_max_left _ _)
   · exact Whir.Frac.le_max_right _ _
 
-/-- The number of challenge rounds of a deployed `BinPcs` is below `2^8`. -/
+/-- The number of challenge rounds of a uniform `BinPcs` shape is below `2^8`. -/
 theorem rounds_lt_256 (bitVars r f q : Nat) (h : bitVars ≤ 64) :
     3 + (BinPcsSpec.mk bitVars r f q).wordVars + 2 * (BinPcsSpec.mk bitVars r f q).totalFolds ≤ 256 := by
   show 3 + (bitVars - 6) + 2 * (bitVars - 6 - 6) ≤ 256
@@ -131,17 +131,17 @@ theorem rounds_mul_twoNeg (c k : Nat) (hc : c ≤ 256) (e : Frac) (he : e ≤ Fr
 
 end Bridge
 
-section DeployedOpening
+section UniformOpening
 
 open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist CommRingOps
 
-/-- **Deployed `classical_128` opening soundness, tied to the verifier.** Under the hypotheses of
-`binPcs_opening_sound` at `p = deployedClassical128Spec bitVars` (`bitVars ≤ 64`) and with at most
+/-- **Uniform-shape `Classical128` opening soundness, tied to the verifier.** Under the hypotheses of
+`binPcs_opening_sound` at `p = uniformClassical128Spec bitVars` (`bitVars ≤ 64`) and with at most
 `1024` claims, if any claim is false on the committed table then `binPcsVerifyAt` accepts on at
 most a `2^-184` fraction of verifier coin tuples. -/
-theorem deployed_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 64)
+theorem uniform_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 64)
     (wTable : Nat → GF2_64) (claims : List (Claim BinExt320)) (hK : claims.length ≤ 1024)
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (deployedClassical128Spec bitVars).wordVars)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (uniformClassical128Spec bitVars).wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
@@ -150,25 +150,25 @@ theorem deployed_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVar
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
-      query 320 (2 ^ (deployedClassical128Spec bitVars).wordVars)
-        (fun k y => extBit (combinedHiWeight (deployedClassical128Spec bitVars).wordVars claims η y) k)
+      query 320 (2 ^ (uniformClassical128Spec bitVars).wordVars)
+        (fun k y => extBit (combinedHiWeight (uniformClassical128Spec bitVars).wordVars claims η y) k)
         (fun y => ofLimb0 (wTable y)) α)
-    (hTfin : ∀ η α rPrime, rPrime.length = (deployedClassical128Spec bitVars).wordVars →
+    (hTfin : ∀ η α rPrime, rPrime.length = (uniformClassical128Spec bitVars).wordVars →
       Tsum η α rPrime = mul (trueP rPrime) (wEval η α rPrime))
-    (hGring : ∀ η α pref r, pref.length < (deployedClassical128Spec bitVars).wordVars →
+    (hGring : ∀ η α pref r, pref.length < (uniformClassical128Spec bitVars).wordVars →
       (Gring η α pref).eval r = Tsum η α (pref ++ [r]))
-    (hGdeg : ∀ η α pref, pref.length < (deployedClassical128Spec bitVars).wordVars →
+    (hGdeg : ∀ η α pref, pref.length < (uniformClassical128Spec bitVars).wordVars →
       (Gring η α pref).coeffs.length ≤ 3)
-    (hGsum : ∀ η α pref, pref.length < (deployedClassical128Spec bitVars).wordVars →
+    (hGsum : ∀ η α pref, pref.length < (uniformClassical128Spec bitVars).wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
     (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
       List Nat → Bool)
     (merkleCollision : Prop)
-    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (deployedClassical128Spec bitVars)
+    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (uniformClassical128Spec bitVars)
       (baseFoldAccepts η α) trueP merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
-    let p := deployedClassical128Spec bitVars
+    let p := uniformClassical128Spec bitVars
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
       (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
@@ -181,15 +181,15 @@ theorem deployed_binPcs_classical128_opening_sound (bitVars : Nat) (hhi : bitVar
     wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
   have hbridge := binPcsSoundnessError_le_rounds_mul_rbr p claims.length
   have hrbr : binPcsRbrError p claims.length ≤ Frac.twoNeg 192 :=
-    Frac.le_trans (binPcsRbrError_mono_claims p hK) (deployed_binPcs_classical128_sound bitVars hhi).1
+    Frac.le_trans (binPcsRbrError_mono_claims p hK) (uniform_binPcs_classical128_sound bitVars hhi).1
   exact Frac.le_trans hsound (Frac.le_trans hbridge
     (rounds_mul_twoNeg _ 184 (rounds_lt_256 bitVars 2 3 284 hhi) _ hrbr))
 
-/-- **Deployed `qrom_128` opening soundness, tied to the verifier** (`bitVars ≤ 59`, `≤ 1024`
+/-- **Uniform-shape `Qrom128` opening soundness, tied to the verifier** (`bitVars ≤ 59`, `≤ 1024`
 claims): the accepting fraction of verifier coin tuples is `≤ 2^-256`. -/
-theorem deployed_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 59)
+theorem uniform_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤ 59)
     (wTable : Nat → GF2_64) (claims : List (Claim BinExt320)) (hK : claims.length ≤ 1024)
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (deployedQrom128Spec bitVars).wordVars)
+    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + (uniformQrom128Spec bitVars).wordVars)
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
@@ -198,25 +198,25 @@ theorem deployed_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤
     (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
     (trueP : List BinExt320 → BinExt320)
     (hT0 : ∀ η α, Tsum η α [] =
-      query 320 (2 ^ (deployedQrom128Spec bitVars).wordVars)
-        (fun k y => extBit (combinedHiWeight (deployedQrom128Spec bitVars).wordVars claims η y) k)
+      query 320 (2 ^ (uniformQrom128Spec bitVars).wordVars)
+        (fun k y => extBit (combinedHiWeight (uniformQrom128Spec bitVars).wordVars claims η y) k)
         (fun y => ofLimb0 (wTable y)) α)
-    (hTfin : ∀ η α rPrime, rPrime.length = (deployedQrom128Spec bitVars).wordVars →
+    (hTfin : ∀ η α rPrime, rPrime.length = (uniformQrom128Spec bitVars).wordVars →
       Tsum η α rPrime = mul (trueP rPrime) (wEval η α rPrime))
-    (hGring : ∀ η α pref r, pref.length < (deployedQrom128Spec bitVars).wordVars →
+    (hGring : ∀ η α pref r, pref.length < (uniformQrom128Spec bitVars).wordVars →
       (Gring η α pref).eval r = Tsum η α (pref ++ [r]))
-    (hGdeg : ∀ η α pref, pref.length < (deployedQrom128Spec bitVars).wordVars →
+    (hGdeg : ∀ η α pref, pref.length < (uniformQrom128Spec bitVars).wordVars →
       (Gring η α pref).coeffs.length ≤ 3)
-    (hGsum : ∀ η α pref, pref.length < (deployedQrom128Spec bitVars).wordVars →
+    (hGsum : ∀ η α pref, pref.length < (uniformQrom128Spec bitVars).wordVars →
       Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
     (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
       List Nat → Bool)
     (merkleCollision : Prop)
-    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (deployedQrom128Spec bitVars)
+    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound (uniformQrom128Spec bitVars)
       (baseFoldAccepts η α) trueP merkleCollision)
     (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
     (hnocoll : ¬ merkleCollision) :
-    let p := deployedQrom128Spec bitVars
+    let p := uniformQrom128Spec bitVars
     let S := BinExt320.elems
     let AllCoins := coinPairs (coinPairs S S)
       (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
@@ -229,13 +229,13 @@ theorem deployed_binPcs_qrom128_opening_sound (bitVars : Nat) (hhi : bitVars ≤
     wEval trueP hT0 hTfin hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
   have hbridge := binPcsSoundnessError_le_rounds_mul_rbr p claims.length
   have hrbr : binPcsRbrError p claims.length ≤ Frac.twoNeg 264 :=
-    Frac.le_trans (binPcsRbrError_mono_claims p hK) (deployed_binPcs_qrom128_sound bitVars hhi).1
+    Frac.le_trans (binPcsRbrError_mono_claims p hK) (uniform_binPcs_qrom128_sound bitVars hhi).1
   have hround : 3 + p.wordVars + 2 * p.totalFolds ≤ 256 := by
     show 3 + (bitVars - 6) + 2 * (bitVars - 6 - 6) ≤ 256
     omega
   exact Frac.le_trans hsound (Frac.le_trans hbridge (rounds_mul_twoNeg _ 256 hround _ hrbr))
 
-end DeployedOpening
+end UniformOpening
 
 /-! ## `[HKKTW26]` pre-query proof-of-work grinding -/
 
@@ -542,17 +542,17 @@ theorem binPcs_pow_opening_sound (p : BinPcsShape) (powBits credit : Nat) (hcred
 
 end PowOpening
 
-/-! ### Deployed PoW rows -/
+/-! ### Uniform shapes with grinding: `new_with_pow(24, 4, 4, _, powBits)` -/
 
 /-- **`Classical128` with PoW (`pcs.rs` `new_with_pow(24, 4, 4, Classical128, b)`).** -/
-theorem deployed_binPcs_pow_classical128 :
+theorem uniform_binPcs_pow_classical128 :
     classicalPowEnvelope (powRow 189 20) 1024 ≤ Frac.twoNeg 128 ∧
     classicalPowEnvelope (powRow 185 24) 1024 ≤ Frac.twoNeg 128 ∧
     classicalPowEnvelope (powRow 176 32) 1024 ≤ Frac.twoNeg 128 := by
   refine ⟨?_, ?_, ?_⟩ <;> decide +kernel
 
 /-- **`Qrom128` with Grover-halved PoW (`pcs.rs` `new_with_pow(24, 4, 4, Qrom128, b)`).** -/
-theorem deployed_binPcs_pow_qrom128 :
+theorem uniform_binPcs_pow_qrom128 :
     qromPowEnvelope (powRow 279 20) 1024 ≤ Frac.twoNeg 128 ∧
     qromPowEnvelope (powRow 277 24) 1024 ≤ Frac.twoNeg 128 ∧
     qromPowEnvelope (powRow 273 32) 1024 ≤ Frac.twoNeg 128 := by
@@ -560,7 +560,7 @@ theorem deployed_binPcs_pow_qrom128 :
 
 /-- **Minimality.** One query fewer misses the target on every row (matching the `pcs.rs`
 search, which returns the least passing `q`). -/
-theorem deployed_binPcs_pow_minimal :
+theorem uniform_binPcs_pow_minimal :
     ¬ classicalPowEnvelope (powRow 188 20) 1024 ≤ Frac.twoNeg 128 ∧
     ¬ classicalPowEnvelope (powRow 184 24) 1024 ≤ Frac.twoNeg 128 ∧
     ¬ classicalPowEnvelope (powRow 175 32) 1024 ≤ Frac.twoNeg 128 ∧
@@ -570,7 +570,7 @@ theorem deployed_binPcs_pow_minimal :
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
 /-- **`137` queries at `powBits = 32` is insufficient** for `Classical128` (and for `Qrom128`):
-the deployed count is `176`. -/
+the accounting's count is `176`. -/
 theorem pow32_queries137_insufficient :
     ¬ classicalPowEnvelope (powRow 137 32) 1024 ≤ Frac.twoNeg 128 ∧
     ¬ qromPowEnvelope (powRow 137 32) 1024 ≤ Frac.twoNeg 128 := by
@@ -621,14 +621,14 @@ end Pow
 
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessError_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.deployedClassical128Spec, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.deployedQrom128Spec, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_classical128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformClassical128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_qrom128_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, Dsig.Spine.uniformQrom128Spec, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
 [IACR-AUDIT PASS] Dsig.Spine.binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 11 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
 [IACR-AUDIT PASS] Dsig.Spine.pow_pass_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.pow_query_product_count | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_pow_classical128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_pow_qrom128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_pow_minimal | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_pow_classical128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_pow_qrom128 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_pow_minimal | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.pow32_queries137_insufficient | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.grover_full_credit_unsound | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.external_pow_zero_bits_replay | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
@@ -637,14 +637,14 @@ info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessError_le_rounds_mul_rbr | axio
 #guard_msgs in
 #audit_iacr_theorems [
   binPcsSoundnessError_le_rounds_mul_rbr,
-  deployed_binPcs_classical128_opening_sound,
-  deployed_binPcs_qrom128_opening_sound,
+  uniform_binPcs_classical128_opening_sound,
+  uniform_binPcs_qrom128_opening_sound,
   binPcs_pow_opening_sound,
   pow_pass_count,
   pow_query_product_count,
-  deployed_binPcs_pow_classical128,
-  deployed_binPcs_pow_qrom128,
-  deployed_binPcs_pow_minimal,
+  uniform_binPcs_pow_classical128,
+  uniform_binPcs_pow_qrom128,
+  uniform_binPcs_pow_minimal,
   pow32_queries137_insufficient,
   grover_full_credit_unsound,
   external_pow_zero_bits_replay,

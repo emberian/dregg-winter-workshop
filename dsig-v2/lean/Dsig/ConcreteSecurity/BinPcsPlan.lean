@@ -5,10 +5,10 @@ import Dsig.Tactics.StdAxioms
 # `BinPcs` plan rows: the accounting, in exact arithmetic, and the opening at each row
 
 A row of the transparent opening's plan table (`crates/dsig-binfield/src/pcs_plan.rs`,
-`BinPlan`) is the size and target with every integer the opening's wire depends on: the rate
+`BinPlan`), the shape `BinPcsParams::for_target` deploys for its size and target, is the size and target with every integer the opening's wire depends on: the rate
 `2^-logInvRate`, a fold per stage, `2^finalVars` final coefficients, the grinding bits and the
 query count. Its shape `Row.shape` is a `Dsig.Spine.BinPcsShape`, the shape the opening's model
-in `Dsig.Spine.Batch` is stated over; the uniform-fold `BinPcsSpec`s of `BinPcsParams::new` are
+in `Dsig.Spine.Batch` is stated over; the uniform-fold `BinPcsSpec`s of `BinPcsParams::new` (the default before the table) are
 the instances `BinPcsSpec.toShape`.
 
 `Row.soundness` is the accounting of `BinPcsParams` (`pcs.rs`, `build_params`) over exact
@@ -25,14 +25,14 @@ fractions:
   `BinPcsParams::challenge_rounds_of`.
 
 `Row.meets` decides the shape limits of `BinPcsParams::new_with_schedule`, the round-by-round
-level the legacy shapes are held to (`2^-192` classical, `2^-264` QROM, as
-`deployed_binPcs_classical128_sound` and `deployed_binPcs_qrom128_sound`), and the target;
+level the uniform shapes are held to (`2^-192` classical, `2^-264` QROM, as
+`uniform_binPcs_classical128_sound` and `uniform_binPcs_qrom128_sound`), and the target;
 `Row.tight` that one query fewer misses the target. The generated module
 `Dsig.ConcreteSecurity.BinPcsShipped` holds the rows and proves both for each by kernel
 reduction.
 
-`rows_opening_sound` is the verifier statement the legacy shapes have
-(`deployed_binPcs_classical128_opening_sound`, `deployed_binPcs_qrom128_opening_sound`), at each
+`rows_opening_sound` is the verifier statement the uniform shapes have
+(`uniform_binPcs_classical128_opening_sound`, `uniform_binPcs_qrom128_opening_sound`), at each
 row's shape and with its grinding: under the same `[BCIKS20]` hypothesis
 `BCIKS20_UniqueDecodingBaseFoldSound`, now at the row's shape, the verifier accepts a false
 claim on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding words and coins. -/
@@ -86,13 +86,13 @@ def maxClaims : Nat := 1024
 /-- The round-by-round error of the row's shape under the accounting. -/
 def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit maxClaims
 
-/-- The round-by-round level the legacy shapes are held to: `2^-192` classical, `2^-264` QROM. -/
+/-- The round-by-round level the uniform shapes are held to: `2^-192` classical, `2^-264` QROM. -/
 def rbrBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 192
   | .qrom128 => 264
 
-/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: the legacy shapes'
+/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: the uniform shapes'
 `2^-184` and `2^-256`. -/
 def openingBits (r : Row) : Nat :=
   match r.target with
@@ -165,7 +165,7 @@ every `N > 0` (the `N · 2^powBits` grinding words): if the strategy's BaseFold 
 satisfies `BCIKS20_UniqueDecodingBaseFoldSound` at the row's shape and no Merkle collision
 occurs, the grinding check and `binPcsVerifyAt` together accept on at most a `2^-openingBits`
 fraction of the joint words and verifier coins. The hypotheses are those of
-`deployed_binPcs_classical128_opening_sound`, with the shape the row's. -/
+`uniform_binPcs_classical128_opening_sound`, with the shape the row's. -/
 def Row.OpeningSound (r : Row) : Prop :=
   ∀ (N : Nat) (_ : 0 < N) (wTable : Nat → GF2_64) (claims : List (Claim BinExt320))
     (_ : claims.length ≤ Row.maxClaims)

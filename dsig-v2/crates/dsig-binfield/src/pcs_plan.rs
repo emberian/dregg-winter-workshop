@@ -135,12 +135,6 @@ impl BinPcsParams {
     pub fn from_row(row: &BinPlan) -> Result<Self, BinPcsError> {
         Self::with_queries(row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits, row.queries)
     }
-
-    /// [`Self::from_row`] of the table row for `(bit_vars, target)`; [`BinPcsError::Size`] if
-    /// the table has none.
-    pub fn from_plan(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        Self::from_row(plan(bit_vars, target).ok_or(BinPcsError::Size)?)
-    }
 }
 
 #[cfg(test)]
@@ -189,8 +183,8 @@ mod tests {
             let sizes: Vec<usize> = rows::BIN_PLANS.iter().filter(|p| p.target == target).map(|p| p.bit_vars).collect();
             let want: Vec<usize> = (13..=66).filter(|&n| BinPcsParams::new(n, 2, 3, target).is_ok()).collect();
             assert_eq!(sizes, want, "{target:?}");
-            assert_eq!(BinPcsParams::from_plan(12, target), Err(BinPcsError::Size));
-            assert_eq!(BinPcsParams::from_plan(65, target), Err(BinPcsError::Size));
+            assert_eq!(BinPcsParams::for_target(12, target), Err(BinPcsError::Size));
+            assert_eq!(BinPcsParams::for_target(65, target), Err(BinPcsError::Size));
         }
     }
 
@@ -232,7 +226,7 @@ mod tests {
             let words: Vec<u64> = (0..1usize << (n - 6)).map(|_| rng.next_u64()).collect();
             let claims = claim(&words, n, &mut rng);
             for target in TARGETS {
-                let p = BinPcsParams::from_plan(n, target).unwrap();
+                let p = BinPcsParams::for_target(n, target).unwrap();
                 let (comm, state) = pcs::commit(&p, &words);
                 let proof = pcs::open(&p, &state, &claims, &mut BinTranscript::new(b"plan-rt")).unwrap();
                 let wire = proof.to_bytes();
@@ -245,7 +239,7 @@ mod tests {
                 bad[0].1 ^= BinExt::ONE;
                 assert!(pcs::verify(&p, &comm, &bad, &proof, &mut BinTranscript::new(b"plan-rt")).is_err());
                 let other = TARGETS.into_iter().find(|&t| t != target).unwrap();
-                let q = BinPcsParams::from_plan(n, other).unwrap();
+                let q = BinPcsParams::for_target(n, other).unwrap();
                 assert!(pcs::verify(&q, &comm, &claims, &proof, &mut BinTranscript::new(b"plan-rt")).is_err(), "n = {n} {target:?}");
                 let legacy = BinPcsParams::new(n, 2, 3, target).unwrap();
                 assert!(pcs::verify(&legacy, &comm, &claims, &proof, &mut BinTranscript::new(b"plan-rt")).is_err(), "n = {n} {target:?}");

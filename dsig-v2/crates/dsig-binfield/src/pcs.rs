@@ -144,12 +144,14 @@ fn conventional_bits_per_query(log_inv_rate: usize) -> f64 {
 }
 
 impl BinPcsParams {
+    /// An explicit uniform shape: folds of `fold` down to `2^6` final coefficients (the last
+    /// stage takes the remainder), no grinding. For callers that need that shape on purpose; an
+    /// opening at a target uses [`Self::for_target`].
     pub fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, target: BinTarget) -> Result<Self, BinPcsError> {
         Self::new_with_pow(bit_vars, log_inv_rate, fold, target, 0)
     }
 
-    /// Build parameters with optional `[HKKTW26]` pre-query proof-of-work grinding (`pow_bits` in `0..=63`).
-    /// When `pow_bits == 0`, this is identical to [`Self::new`] and preserves legacy wire bytes.
+    /// [`Self::new`] with `[HKKTW26]` pre-query proof-of-work grinding (`pow_bits` in `0..=63`).
     pub fn new_with_pow(
         bit_vars: usize,
         log_inv_rate: usize,
@@ -282,24 +284,26 @@ impl BinPcsParams {
         })
     }
 
-    /// The parameters a default opening of a `2^bit_vars`-bit table uses at `target`: the one
-    /// place that choice is made. Every caller that is handed a [`BinTarget`] (the slab, the
-    /// Keccak GKR, Twist) goes through here.
+    /// The parameters an opening of a `2^bit_vars`-bit table uses at `target`: the one place
+    /// that choice is made. Every caller that is handed a [`BinTarget`] (the slab, the Keccak
+    /// GKR, Twist, the batch and bridge openings) goes through here.
     ///
-    /// Today it is still the legacy shape at every size and target: rate `1/4`, a uniform fold
-    /// of `3`, `2^6` final coefficients, no grinding ([`Self::DEFAULT_LOG_INV_RATE`],
-    /// [`Self::DEFAULT_FOLD`]). The chosen shapes are in the plan table beside it
-    /// ([`crate::pcs_plan`], [`Self::from_plan`]), generated with their Lean rows
-    /// (`Dsig.ConcreteSecurity.BinPcsShipped`); reading the table here changes proof bytes and
-    /// every digest pinned to them, and is a separate step (`notes/explore-pcs.md`, section 9).
+    /// For the security targets it is the plan table's row ([`crate::pcs_plan`],
+    /// [`Self::from_row`]): the rate, the fold per stage, the final size, the grinding bits and
+    /// the query count the measurements chose (`notes/explore-pcs.md`, section 9), pinned in Lean
+    /// (`Dsig.ConcreteSecurity.BinPcsShipped`). Sizes the table does not cover are
+    /// [`BinPcsError::Size`]. The comparison-only [`BinTarget::Conventional128`] takes the
+    /// `Classical128` row's shape and sizes its queries by the conventional accounting.
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        Self::new(bit_vars, Self::DEFAULT_LOG_INV_RATE, Self::DEFAULT_FOLD, target)
+        match target {
+            #[cfg(feature = "comparison-params")]
+            BinTarget::Conventional128 => {
+                let row = crate::pcs_plan::plan(bit_vars, BinTarget::Classical128).ok_or(BinPcsError::Size)?;
+                Self::new_with_schedule(bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, target, row.pow_bits)
+            }
+            _ => Self::from_row(crate::pcs_plan::plan(bit_vars, target).ok_or(BinPcsError::Size)?),
+        }
     }
-
-    /// `log2` of the inverse rate of [`Self::for_target`].
-    pub const DEFAULT_LOG_INV_RATE: usize = 2;
-    /// The uniform fold arity (`log2`) of [`Self::for_target`].
-    pub const DEFAULT_FOLD: usize = 3;
 
     pub fn qrom_128(bit_vars: usize) -> Result<Self, BinPcsError> {
         Self::for_target(bit_vars, BinTarget::Qrom128)
@@ -324,7 +328,7 @@ impl BinPcsParams {
         accounting::sum_bits(self.queries as f64 * conventional_bits_per_query(self.log_inv_rate) + self.pow_bits as f64, mca_bits)
     }
 
-    /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, fold/schedule,
+    /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, schedule,
     /// final_vars, target, pow_bits)` for verifier validation. A shape that is the plan table's
     /// row for its size and target ([`crate::pcs_plan`]) takes the row's query count; any other
     /// shape is sized by the accounting.
@@ -335,13 +339,6 @@ impl BinPcsParams {
         {
             return Self::from_row(row);
         }
-        if self.final_vars == FINAL_VARS && (2..=6).contains(&self.fold) {
-            if let Ok(cand) = Self::new_with_pow(self.bit_vars, self.log_inv_rate, self.fold, self.target, self.pow_bits) {
-                if cand == *self {
-                    return Ok(cand);
-                }
-            }
-        }
         Self::new_with_schedule(
             self.bit_vars,
             self.log_inv_rate,
@@ -350,20 +347,6 @@ impl BinPcsParams {
             self.target,
             self.pow_bits,
         )
-    }
-
-    pub fn is_legacy_uniform(&self) -> bool {
-        if self.pow_bits != 0 || self.final_vars != FINAL_VARS || !(2..=6).contains(&self.fold) {
-            return false;
-        }
-        let total_folds = self.word_vars - FINAL_VARS;
-        let num_trees = total_folds.div_ceil(self.fold);
-        if self.fold_schedule.len() != num_trees {
-            return false;
-        }
-        let mut expected = vec![self.fold; num_trees];
-        expected[num_trees - 1] = total_folds - self.fold * (num_trees - 1);
-        self.fold_schedule == expected
     }
 
     /// The challenge rounds `k` the QROM envelope charges (`qrom_bits_at`): the two challenges
@@ -440,18 +423,18 @@ impl BinPcsParams {
         }
     }
 
+    /// Every integer of the shape, for binding into a transcript: size, rate, first fold, query
+    /// count, target, grinding bits, final size and the schedule.
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-binpcs/v1".to_vec();
         for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, self.target.transcript_tag() as usize] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
-        if !self.is_legacy_uniform() {
-            out.extend_from_slice(&(self.pow_bits as u64).to_le_bytes());
-            out.extend_from_slice(&(self.final_vars as u64).to_le_bytes());
-            out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
-            for &k in &self.fold_schedule {
-                out.extend_from_slice(&(k as u64).to_le_bytes());
-            }
+        out.extend_from_slice(&(self.pow_bits as u64).to_le_bytes());
+        out.extend_from_slice(&(self.final_vars as u64).to_le_bytes());
+        out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
+        for &k in &self.fold_schedule {
+            out.extend_from_slice(&(k as u64).to_le_bytes());
         }
         out
     }
@@ -2074,11 +2057,12 @@ mod tests {
         }
     }
 
-    /// When `d0 = word_vars + log_inv_rate >= 56`, `[BCIKS20]` correlated-agreement bits
-    /// `320 - d0 <= 264` cannot reach 128-bit QROM soundness at `t = 2^64` queries regardless of
-    /// `queries`; `BinPcsParams::new` must reject immediately with `BinPcsError::Size` rather than
-    /// spinning forever, and the feasible deployed schedules (`13..=59` for QROM, `13..=64` for
-    /// classical) match the query counts certified in `Dsig.Spine.Batch`.
+    /// The explicit uniform shape `new(_, 2, 3, _)` (rate `1/4`, folds of `3`, final `2^6`, no
+    /// grinding) keeps the query counts `Dsig.Spine.Batch` proves for it (`legacy_binPcs_*`):
+    /// 390/391/392 under QROM, 284 classically. When `d0 = word_vars + log_inv_rate >= 56`,
+    /// `[BCIKS20]` correlated-agreement bits `320 - d0 <= 264` cannot reach 128-bit QROM soundness
+    /// at `t = 2^64` queries regardless of `queries`, and the constructor returns
+    /// `BinPcsError::Size` rather than searching forever.
     #[test]
     fn extreme_input_dimensions_return_size_errors() {
         for (bits, rate) in [(13, usize::MAX), (usize::MAX, 4), (usize::MAX, usize::MAX)] {
@@ -2087,24 +2071,25 @@ mod tests {
     }
 
     #[test]
-    fn infeasible_mca_domain_returns_size_error_and_default_query_counts_are_pinned() {
+    fn infeasible_mca_domain_returns_size_error_and_uniform_query_counts_are_pinned() {
         for bit_vars in 13..=59 {
-            let p = BinPcsParams::qrom_128(bit_vars).unwrap();
+            let p = BinPcsParams::new(bit_vars, 2, 3, BinTarget::Qrom128).unwrap();
             let expected = match bit_vars {
                 13..=55 => 390,
                 56..=58 => 391,
                 59 => 392,
                 _ => unreachable!(),
             };
-            assert_eq!(p.queries, expected, "qrom_128({bit_vars})");
+            assert_eq!(p.queries, expected, "uniform qrom({bit_vars})");
             assert!(p.qrom_bits >= 128.0);
         }
         for bit_vars in 60..=66 {
+            assert_eq!(BinPcsParams::new(bit_vars, 2, 3, BinTarget::Qrom128), Err(BinPcsError::Size), "uniform qrom({bit_vars})");
             assert_eq!(BinPcsParams::qrom_128(bit_vars), Err(BinPcsError::Size), "qrom_128({bit_vars})");
         }
         for bit_vars in 13..=64 {
-            let p = BinPcsParams::classical_128(bit_vars).unwrap();
-            assert_eq!(p.queries, 284, "classical_128({bit_vars})");
+            let p = BinPcsParams::new(bit_vars, 2, 3, BinTarget::Classical128).unwrap();
+            assert_eq!(p.queries, 284, "uniform classical({bit_vars})");
             assert!(p.classical_bits >= 128.0);
         }
         assert_eq!(BinPcsParams::classical_128(65), Err(BinPcsError::Size));
@@ -2127,13 +2112,16 @@ mod tests {
         assert_eq!(BinTarget::Conventional128.transcript_tag(), 2);
         for bit_vars in [13usize, 25, 40] {
             let p = BinPcsParams::conventional_128(bit_vars).unwrap();
-            assert_eq!(p.queries, 128, "conventional_128({bit_vars})");
-            assert!(p.conventional_rbr_bits() >= 128.0);
-            // This crate's accounting of the same parameters.
-            assert!((86.0..88.0).contains(&p.rbr_bits), "{}", p.rbr_bits);
-            assert!((22.0..24.0).contains(&p.classical_bits), "{}", p.classical_bits);
             let c = BinPcsParams::classical_128(bit_vars).unwrap();
-            assert_eq!(c.queries, 284);
+            // The `Classical128` row's shape, fewer queries.
+            assert_eq!(
+                (p.log_inv_rate, &p.fold_schedule, p.final_vars, p.pow_bits),
+                (c.log_inv_rate, &c.fold_schedule, c.final_vars, c.pow_bits)
+            );
+            assert!(p.queries < c.queries, "conventional_128({bit_vars})");
+            assert!(p.conventional_rbr_bits() >= 128.0);
+            // This crate's accounting of the same parameters misses its own target by far.
+            assert!(p.classical_bits < 100.0, "{}", p.classical_bits);
             assert_ne!(p.descriptor(), c.descriptor());
             assert_eq!(p.canonical().unwrap(), p);
         }
@@ -2146,7 +2134,7 @@ mod tests {
         let v = lane_evals(words.len(), |w| words[w], &z[6..]).iter().zip(eq_table(&z[..6])).fold(BinExt::ZERO, |a, (s, e)| a ^ (*s * e));
         let claims = vec![(z, v)];
         let proof = open(&conv, &state, &claims, &mut BinTranscript::new(b"conv")).unwrap();
-        assert_eq!(proof.openings[0].base_fibers.len() <= 128 << conv.fold_schedule[0], true);
+        assert!(proof.openings[0].base_fibers.len() <= conv.queries << conv.fold_schedule[0]);
         verify(&conv, &commitment, &claims, &proof, &mut BinTranscript::new(b"conv")).unwrap();
         // A verifier that stands for a security claim uses its own parameters and refuses it.
         let classical = BinPcsParams::classical_128(n).unwrap();

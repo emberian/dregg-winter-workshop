@@ -62,7 +62,7 @@ use dsig_field::par;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, hash_leaves_ext_batch, root_from_opening};
-use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
+use crate::pcs::{BinPcsError, BinPcsParams, BinTarget, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
 
@@ -79,9 +79,13 @@ pub struct ZkPcsParams {
 }
 
 impl ZkPcsParams {
-    /// The 128-bit QROM query count of [`BinPcsParams::qrom_128`] for `l + 1` word variables.
+    /// The 128-bit QROM shape for `l + 1` word variables: rate `1/4`, folds of `3` down to
+    /// `FINAL_VARS`, and the accounting's query count for it. This opening has no grinding and
+    /// folds to `2^FINAL_VARS` only, so it keeps the explicit uniform shape
+    /// ([`BinPcsParams::new`]) rather than the table row of [`BinPcsParams::qrom_128`], whose
+    /// query count is credited with grinding this opening does not do.
     pub fn qrom_128(vars: usize) -> Result<Self, BinPcsError> {
-        let base = BinPcsParams::qrom_128(vars + 1 + 6)?;
+        let base = BinPcsParams::new(vars + 1 + 6, 2, 3, BinTarget::Qrom128)?;
         let pads = base.queries << base.fold_schedule[0];
         if pads > 1 << vars {
             return Err(BinPcsError::Size);
