@@ -1,0 +1,113 @@
+# What hides the floor
+
+2026-12-11. A reading of the prover's code paths for costs that belong to how we built things,
+not to the construction, so that measurements taken through them say little about the
+construction. Tags: **[read]** from the source, **[measured]** on the Mac (M-series, 8 P-cores,
+load ~8, `sem_vm_bus_profile` at HEAD e7dafede, min of 3, test profile), **[est]** an estimate
+not built. `pointer_link`'s index side is being fixed separately (`state-across-proofs.md`
+section 4); it is not repeated here.
+
+Measured shape at 8 threads, `tree 10` (2^25-bit table), 145 ms: commit 22, regions 28, arena
+link 25, call link 25, claim batch 20, opening 22. One thread: 375 ms.
+
+## 1. The region compiler commits a word for every operation
+
+`SemReg` (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean:1163-1464`) allocates a committed 64-bit
+word and a row for each op, including the ones a `WordAndRow` could carry as an operand: a row is
+`A & B = C` with `A, B, C` XOR-combinations of shifted words plus a constant (`WordLin`), so
+constants, `xor`, `not`, single shifts and addresses (`ptr << 1`, `addr ^ 1`) need no word.
+[read]
+
+`eval_tree` is 122 words, counted op by op [read]: preamble 12, seven constants 7, three tag
+tests 9, **four call ports 60** (15 each: enable and its mask, four oracle words, fuel
+difference and borrow, three muxed "next" values, status test, fail mask, next ok mask and bit),
+two `consRead` 12, `consAlloc` 5, the node's arithmetic 5, two bit-to-mask conversions 6, two
+muxes 2, epilogue 4. `merkle_while_step` is 96 the same way.
+
+* About 30 of the 122 and 34 of the 96 are linear in other words (constants, XOR, shifts,
+  addresses, a mask next to its bit; four of the eight Merkle swap muxes are `l ^ c ^ s`). [read]
+* Booleans are kept twice, as a bit and as a mask, with an add row to convert. Kept as masks
+  only, the bit is the single term `mask >> 63`. [read]
+* Arena cells are read one word per port: a cons cell is two lookups with two address words, a
+  hash record four with four. The link now supports records; a pair-indexed arena makes a cons
+  one port addressed by `ptr` itself. Ports: `eval_tree` 6 -> 3, Merkle step 16 -> 8. [read]
+* `call_id` is carried in every record and port and is redundant under the lookup design
+  (`pointer-link.md` section 5; `ExecLookup.exec_lookup_sound` has no id hypothesis). [read]
+* Lanes pad to a power of two in words. 122 and 96 both pad to 128; at or below 64 the dominant
+  segment halves, and for `tree 10` so does the table (2^25 -> 2^24; 64% of it is used now).
+  It is a cliff: 122 -> 65 buys nothing. [read]
+
+[est] Both regions fit 64 words with linear inlining, mask booleans and pair reads. Commit,
+claim batch and opening follow the table; the links' row side follows ports times columns; the
+zerocheck follows rows. Roughly 1.7-2x on `tree 10`, not built. The emitted circuits are
+Lean-authored with soundness theorems, so this is a change to `SemReg` and its lemmas, then
+re-emitted books.
+
+## 2. The security accounting sets three multipliers at once
+
+`dsig-binfield/src/pcs.rs:43-117, 198-219` [read]. Both targets charge a `2^64` query budget
+against round-by-round soundness, so `Classical128` needs 192 RBR bits and `Qrom128` 264. The
+proximity radius is unique decoding, `(1 - rho)/2`: 0.678 bits per query at rate 1/4. Hence
+**284 and 390 queries** (pinned by `deployed_queries_match_lean`). The challenge field must
+exceed the RBR target, hence GF(2^320): every folded codeword symbol in the opening is 40
+bytes and every field multiplication is 15 carry-less products (`ext.rs`, already Karatsuba and
+SIMD). Merkle digests are 50 bytes for both targets.
+
+This is deliberate, and the source says why it stops at unique decoding (exceptional challenges
+at the Johnson threshold for additive domains in a proper subfield, ePrint 2026/2424). It is a
+policy, not a flaw. But "Classical128" here is not what others call 128-bit: by the usual
+accounting (RBR >= 128, Johnson radius) the same code would use about 128 queries, and a
+128-bit field would make fibers 2.5x smaller. The opening is 80-93% of proof bytes, so our
+proof sizes are a statement about this policy first. The hiding numbers quoted so far are at
+`Everyday80` (192 queries, 32-byte digests, 20-bit grinding), not `Standard128` (297 queries,
+50-byte digests): the cost at the headline hiding level is unmeasured.
+
+## 3. Two dense sum-checks over the table, back to back
+
+The slab's claim batch (`claim_batch.rs`) folds `M(y) = m~(rho, y)` and the batched weight over
+all `2^(n-6)` words; the opening's ring-switch sum-check (`pcs.rs:1236-1247`) then folds the
+table against a weight again. [read] Claim batch: 20 of 145 ms at `tree 10`, 165 of 1121 at
+`tree 13`. [measured] After the six in-word rounds all claims share the low point, so the
+opening could take the combination directly (one set of 64 lane values, one dense sum-check).
+That keeps the batch's byte saving and drops its dense rounds; it changes `BinPcs`'s interface
+and Lean model. Already listed as open in `claim-batch.md`.
+
+## 4. One power-of-two table
+
+Segments are powers of two inside a power-of-two table: 63-76% of the table is used by segments
+across the grid [measured], and commit, claim batch and opening pay for `2^n`. A commitment per
+segment with one batched opening would cost the sum of the sizes. The same change is what
+cross-proof reads want (a prior table is a separate commitment, `state-across-proofs.md`) and
+what binding to a published table wants (`docs/foundations/open-world.md`, P2). The single table
+may be hiding the natural unit, not only wasting a third.
+
+## 5. The links' row side
+
+Each link runs the generic `prove_multivariate_with` (`dsig-field/src/sumcheck.rs:294`) per
+host over `1 + ports (1 + columns + 2 chunks)` tables of field elements, one per lane, built
+from bits and words up front. [read] At `tree 10`: row sum-check 13 and 9 ms, row batches 6 and
+7.5, row tables 2.4 and 2.0, for the arena and call links; the two links are a third of the
+prove. [measured] Fewer ports and columns (section 1) cut it directly; its first rounds could
+run on bits as the regions' zerocheck does.
+
+## 6. Threads
+
+Eight threads give 2.6-2.7x on the tree workload (375 -> 145 ms; 2998 -> 1121 at `tree 13`).
+Commit, regions and opening scale 3.4-4.4x; claim batch 2.1x; link row sum-check 1.3x at
+`tree 10`; link access and row tables 1.0x; the Keccak sponge 1.0x at 64 hashes and 1.4x at 512.
+[measured, on a loaded machine] Serial sections bound the whole.
+
+## 7. The hash dominates Merkle-shaped work
+
+`KeccakSponge1BlockCo` is 55-65% of the Merkle proofs (708 of 1276 ms at 4096 hashes, 8
+threads; 0.68 ms per hash on one thread). [measured] The book hashes with 24-round Keccak-256
+over the full 1600-bit state to compress 64 bytes. TurboSHAKE12 halves the rounds; whether a
+narrower permutation is admissible depends on the digest width the security policy asks for
+(section 2).
+
+## 8. What the measurements so far did and did not show
+
+The read-cost numbers in `state-across-proofs.md` were taken through `fold_shared`; the
+"dense pass" they suggest is mostly that function. The per-node cost of the tree evaluator
+(about 71 µs and 10-16 kbit committed per node at 8 threads) is mostly sections 1-5. Until those
+are fixed, a statement about the construction's cost per step is a statement about them.
