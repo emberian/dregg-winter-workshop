@@ -477,7 +477,7 @@ pub fn compile_parent_verifier_vm(
     // 4d. `Radix4FftGkrSpec` (`5` layers, `35` deg-4 monomial rounds).
     let fg_spec = spec.fft_gkr.as_ref().expect("step fft_gkr spec");
     let (r4fft_r_coeffs, r4fft_coeffs_val) = {
-        let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
+        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
         let mut r_cur = slots.r4fft_r0.clone();
         let mut v_cur = slots.r4fft_cw_val;
         for l in 0..STEP_R4FFT_LAYERS {
@@ -1900,9 +1900,18 @@ pub fn compile_parent_verifier_vm(
             vm.assert_eq_if_nz(slots.pcs_rf_t_tab_mirror[b], exp_tb);
         }
 
-        // 5c. The opening's sum-check: `init == sigma`, `final == P_final~(r'[10..]) * w_eval(r')`
-        //     (its first ten challenges fold the code, linked to the fold gadgets).
+        // 5c. The opening's sum-check: `init == sigma`, `final == P_low~(r_tail) * w_eval(r')`,
+        //     `r' = (alpha_0..alpha_9, r_tail)`. A fold round's chain `slot 1` is the sent `c0` plus
+        //     the `beta` term, `c0 + beta (e0 + alpha e1)`, so the chain's claim update is the
+        //     affine round's `c0 + alpha (c1 + alpha c2) + beta (e0 + alpha e1)`. Its `alpha`s and
+        //     `beta`s fold the code (linked to the fold gadgets).
         vm.assert_eq_if_nz(SumcheckMap::deg2_init(sc.pcs_ring_sc), slots.pcs_sigma_mirror);
+        for k in 0..STEP_TOTAL_FOLDS {
+            let alpha_k = SumcheckMap::slot_of(sc.pcs_ring_sc + k, 3);
+            let e = vm.fma(alpha_k, slots.pcs_fold_terms[2 * k + 1], slots.pcs_fold_terms[2 * k]);
+            let c0_shifted = vm.fma(slots.pcs_fold_beta[k], e, slots.pcs_fold_c0[k]);
+            vm.assert_eq_if_nz(SumcheckMap::slot_of(sc.pcs_ring_sc + k, 1), c0_shifted);
+        }
         let ring_rhs = vm.mul(slots.pcs_final_mle_mirror, slots.pcs_w_eval_mirror);
         vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.pcs_ring_sc, STEP_WORD_VARS), ring_rhs);
         #[cfg(test)]

@@ -50,7 +50,7 @@ pub const STEP_TOTAL_FOLDS: usize = STEP_WORD_VARS - STEP_FINAL_VARS; // 10
 pub const STEP_D0: usize = STEP_WORD_VARS + STEP_LOG_INV_RATE; // 25
 pub const STEP_D_FINAL: usize = STEP_FINAL_VARS + STEP_LOG_INV_RATE; // 15
 pub const STEP_POW_BITS: u32 = 20;
-pub const STEP_Q: usize = 208;
+pub const STEP_Q: usize = 116;
 pub const CANOPY_DEPTH: usize = 8;
 pub const CANOPY_LEAVES: usize = 1 << CANOPY_DEPTH; // 256
 pub const STEP_HEIGHT0: usize = STEP_D0 - 6; // 19
@@ -74,7 +74,7 @@ pub const STEP_BSHOUT_LOG_K: usize = 16;
 pub const STEP_BSHOUT_D: usize = STEP_BSHOUT_LOG_K / 2; // 8
 pub const STEP_BSHOUT_DV: usize = 3; // 2^3 = 8
 pub const STEP_BSHOUT_LOG_N: usize = 17;
-pub const STEP_BSHOUT_DYN_END: usize = STEP_Q; // 208 is 4-aligned!
+pub const STEP_BSHOUT_DYN_END: usize = STEP_Q; // 4-aligned
 
 pub const STEP_NUM_PRIOR_CLAIMS: usize = 5; // batch(1) + keccak(2) + canopy(2)
 pub const STEP_NUM_WORD_REGIONS: usize = 6; // keccak, words, wf_reg, cq_reg, cq_tail_reg, bshout_ind
@@ -116,6 +116,14 @@ pub const SW_W_TW5_T0: usize = 27;
 pub const SW_W_TW5_T1: usize = 28;
 pub const SW_W_TW5_T2: usize = 29;
 pub const SW_W_TW5_ALIGNED: usize = 30;
+/// `STEP_Q` lanes after the twiddle lanes computing `L_q = point(22, p >> 12)` (`p = pos0 >> 4` the
+/// query's final-domain point) from the bits `16..19` of `pos0`: words `18..21` hold
+/// `pos0 << (63 - b)`, `21, 22` two masked basis words, `23` `L_q`.
+pub const SW_L_LANE_BASE: usize = SW_TW_LANE_BASE + STEP_Q;
+pub const SW_W_L_SH: usize = 18;
+pub const SW_W_L_T0: usize = 21;
+pub const SW_W_L_T1: usize = 22;
+pub const SW_W_L: usize = 23;
 
 // Control-plane lanes (`1024..1032`, using ONLY words `0..18`, safely above `t_refill <= 1024`!).
 pub const SW_CTRL_LANE: usize = 1024;
@@ -166,9 +174,10 @@ pub const AUX_VM_LANES: usize = 1920;
 pub const KG_VM_BASE_LANE: usize = 768;
 pub const KG_VM_LANES: usize = 256;
 
-// `fold0` (`vars = 24`, `4,096` lanes): `Layer0BaseFold` uses `10 * 208 + 1 = 2,081` lanes (`0..2,081`).
-pub const FOLD0_VM_BASE: usize = 2088; // 2,008 external VM lanes (2,088..4,096, multiple of 8!)
-pub const FOLD0_VM_LANES: usize = 2008;
+// `fold0` (`vars = 24`, `4,096` lanes): `Layer0BaseFold` uses `18 * STEP_Q + 2` lanes, the
+// external `Dot2` VM bank the `768` lanes above `FOLD0_VM_BASE`.
+pub const FOLD0_VM_BASE: usize = (18 * STEP_Q + 2).next_multiple_of(8);
+pub const FOLD0_VM_LANES: usize = 768;
 
 /// Bundle of one parent `SpineStep` proof plus untrusted Top-8 Merkle canopy hints.
 #[derive(Clone, Debug)]
@@ -238,7 +247,7 @@ pub fn build_step_layout() -> (Layout, StepSegs) {
     (layout, segs)
 }
 
-/// Canonical `BinPcsParams` for `SpineStep` (`bit_vars = 26, log_inv_rate = 3, schedule = [6, 4], final_vars = 10, Classical128, pow_bits = 26`).
+/// Canonical `BinPcsParams` for `SpineStep` (`bit_vars = 28, log_inv_rate = 3, schedule = [6, 4], final_vars = 12, Classical128, pow_bits = 20`).
 pub fn build_step_pcs_params() -> BinPcsParams {
     let p = BinPcsParams::new_with_schedule(
         STEP_BIT_VARS,
@@ -296,7 +305,7 @@ pub struct SumcheckMap {
 
 impl SumcheckMap {
     pub fn build() -> Self {
-        let mut cur = 4 * STEP_Q + 1;
+        let mut cur = StepGadgets::layer1_layout().end_lane();
         let deg2_start = cur;
         fn take(cur: &mut usize, n: usize) -> usize {
             let s = *cur;
@@ -467,6 +476,12 @@ pub struct ParentSlots {
     pub pcs_w_eval_mirror: SlotId,
     pub pcs_rf_f_alpha_mirror: SlotId,
     pub pcs_rf_t_tab_mirror: [SlotId; 5],
+    /// Per fold round of the opening's sum-check: the sent `c0` (the chain's `slot 1` holds
+    /// `c0 + beta (e0 + alpha e1)`), the sent `(e0, e1)` (contiguous, absorbed whole) and the
+    /// squeezed `beta`.
+    pub pcs_fold_c0: Vec<SlotId>,
+    pub pcs_fold_terms: Vec<SlotId>,
+    pub pcs_fold_beta: Vec<SlotId>,
 
     // Squeezed non-sumcheck challenges in `alg_main` (all packed contiguously from `chal_slot_start`!).
     pub chal_slot_start: SlotId,
@@ -632,6 +647,8 @@ impl ParentSlots {
         let pcs_w_eval_mirror = alloc1(&mut cur_slot);
         let pcs_rf_f_alpha_mirror = alloc1(&mut cur_slot);
         let pcs_rf_t_tab_mirror: [SlotId; 5] = alloc_n(&mut cur_slot, 5).try_into().unwrap();
+        let pcs_fold_c0 = alloc_n(&mut cur_slot, STEP_TOTAL_FOLDS);
+        let pcs_fold_terms = alloc_n(&mut cur_slot, 2 * STEP_TOTAL_FOLDS);
 
         // Align squeezed challenges to an 8-slot lane boundary.
         cur_slot = cur_slot.next_multiple_of(8);
@@ -684,6 +701,7 @@ impl ParentSlots {
 
         let pcs_eta = alloc1(&mut cur_slot);
         let pcs_alpha = alloc1(&mut cur_slot);
+        let pcs_fold_beta = alloc_n(&mut cur_slot, STEP_TOTAL_FOLDS);
 
         let next_free_lane = cur_slot.div_ceil(8);
         assert!(next_free_lane <= 1760, "scalar+chal overflow: {next_free_lane}");
@@ -780,6 +798,9 @@ impl ParentSlots {
             pcs_w_eval_mirror,
             pcs_rf_f_alpha_mirror,
             pcs_rf_t_tab_mirror,
+            pcs_fold_c0,
+            pcs_fold_terms,
+            pcs_fold_beta,
             chal_slot_start,
             batch_tau_j,
             batch_tau_i,
@@ -877,7 +898,10 @@ pub struct ParentTranscriptTrace {
     pub uni_tr_zeta: BinExt,
     pub uni_tr_eta: BinExt,
     pub pcs_alpha: BinExt,
+    /// `r' = (alpha_0 .. alpha_(F-1), r_tail)`: the fold rounds' `alpha`, then the tail challenges.
     pub pcs_r_prime: Vec<BinExt>,
+    /// The fold rounds' `beta`.
+    pub pcs_betas: Vec<BinExt>,
 }
 
 /// Build a canonical self-consistent all-zero dummy [`ParentProofInput`] used both by
@@ -988,8 +1012,9 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
         pcs: BinPcsProof {
             lane_evals: vec![[BinExt::ZERO; 64]],
             sumcheck: vec![[BinExt::ZERO; 2]; STEP_WORD_VARS],
+            fold_terms: vec![[BinExt::ZERO; 2]; STEP_TOTAL_FOLDS],
             inner_roots: vec![root1],
-            final_coeffs: vec![BinExt::ZERO; 1 << STEP_FINAL_VARS],
+            final_coeffs: vec![BinExt::ZERO; (1 << STEP_FINAL_VARS) + 1],
             openings: vec![
                 TreeOpening {
                     base_fibers: vec![GF2_64::ZERO; 64],
@@ -1041,7 +1066,9 @@ pub fn record_parent_transcript(
         || parent.opening.batch.is_some()
         || parent.opening.pcs.lane_evals.len() != 1
         || parent.opening.pcs.inner_roots.len() != 1
-        || parent.opening.pcs.final_coeffs.len() != (1 << STEP_FINAL_VARS)
+        || parent.opening.pcs.final_coeffs.len() != (1 << STEP_FINAL_VARS) + 1
+        || parent.opening.pcs.sumcheck.len() != STEP_WORD_VARS
+        || parent.opening.pcs.fold_terms.len() != STEP_TOTAL_FOLDS
     {
         return Err("bad parent proof shape");
     }
@@ -1656,31 +1683,42 @@ pub fn record_parent_transcript(
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_eta);
     let pcs_alpha = squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_alpha);
 
-    // The opening's one sum-check: rounds `0..10` fold the code (the stage-1 root after round 5),
-    // then the final coefficients, then rounds `10..20` on the final polynomial.
-    if parent.opening.pcs.sumcheck.len() != STEP_WORD_VARS {
-        return Err("parent PCS sum-check length");
-    }
+    // The opening's one sum-check. A fold round (`0..10`) absorbs `(c0, c2)` (`c0` from its own
+    // slot, `c2` from the chain) and `(e0, e1)`, and squeezes `alpha` into the chain and `beta`;
+    // the stage-1 root follows round 5. Then the final polynomial (its `2^12` low coefficients in
+    // `alg_aux`, its high coefficient in the layer-1 gadget) and the tail rounds `10..22`.
+    let pcs = &parent.opening.pcs;
     let mut pcs_r_prime = Vec::with_capacity(STEP_WORD_VARS);
-    for (k, msg) in parent.opening.pcs.sumcheck.iter().enumerate() {
+    let mut pcs_betas = Vec::with_capacity(STEP_TOTAL_FOLDS);
+    for (k, msg) in pcs.sumcheck.iter().enumerate() {
+        if k < STEP_TOTAL_FOLDS {
+            rec.absorb_framed_parts(
+                b"binpcs/sumcheck",
+                &[
+                    FramedPart::WitExts { seg: segs.alg_main, base_word: slot_word(slots.pcs_fold_c0[k]), values: &msg[..1] },
+                    FramedPart::WitExts { seg: segs.alg_main, base_word: loc_word(slots.sc.pcs_ring_sc + k, 2), values: &msg[1..] },
+                ],
+            );
+            rec.absorb_witness_exts(b"binpcs/fold_terms", segs.alg_main, slot_word(slots.pcs_fold_terms[2 * k]), &pcs.fold_terms[k]);
+            pcs_r_prime.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_ring_sc + k, 3));
+            pcs_betas.push(squeeze_to_slot(&mut rec, segs.alg_main, slots.pcs_fold_beta[k]));
+            if k == 5 {
+                rec.absorb_witness_raw(b"binpcs/inner_root", segs.words, SW_ROOTS_LANE * 32 + 7, &pcs.inner_roots[0]);
+            }
+            continue;
+        }
         if k == STEP_TOTAL_FOLDS {
-            rec.absorb_witness_exts(
+            let (hl, hs) = StepGadgets::layer1_layout().high_loc();
+            rec.absorb_framed_parts(
                 b"binpcs/final",
-                segs.alg_aux,
-                loc_word(AUX_FINAL_MLE_COEFFS, 0),
-                &parent.opening.pcs.final_coeffs,
+                &[
+                    FramedPart::WitExts { seg: segs.alg_aux, base_word: loc_word(AUX_FINAL_MLE_COEFFS, 0), values: &pcs.final_coeffs[..1 << STEP_FINAL_VARS] },
+                    FramedPart::WitExts { seg: segs.alg_main, base_word: loc_word(hl, hs), values: &pcs.final_coeffs[1 << STEP_FINAL_VARS..] },
+                ],
             );
         }
         rec.absorb_witness_exts(b"binpcs/sumcheck", segs.alg_main, loc_word(slots.sc.pcs_ring_sc + k, 1), msg);
         pcs_r_prime.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.pcs_ring_sc + k, 3));
-        if k == 5 {
-            rec.absorb_witness_raw(
-                b"binpcs/inner_root",
-                segs.words,
-                SW_ROOTS_LANE * 32 + 7,
-                &parent.opening.pcs.inner_roots[0],
-            );
-        }
     }
 
     // Pre-query PoW nonce & check word.
@@ -1702,7 +1740,7 @@ pub fn record_parent_transcript(
         elem_words: 1,
     });
 
-    // Sample `STEP_Q = 200` raw query words (`challenge_index(17)`).
+    // Sample `STEP_Q` raw query words.
     let raw_q_off = rec.squeezed_words();
     let mut raw_queries = Vec::with_capacity(STEP_Q);
     for _ in 0..STEP_Q {
@@ -1750,6 +1788,7 @@ pub fn record_parent_transcript(
         uni_tr_eta,
         pcs_alpha,
         pcs_r_prime,
+        pcs_betas,
     })
 }
 
@@ -1939,15 +1978,16 @@ pub struct StepGadgets {
 }
 
 impl StepGadgets {
+    /// The layer-1 fold gadget at the bottom of `alg_main` (its fibers at lane `0`, where the
+    /// stage-0 to stage-1 lookups address them).
+    pub const fn layer1_layout() -> Layer1BaseFoldLayout {
+        Layer1BaseFoldLayout { fiber_base: 0, fold_base: 2 * STEP_Q, chal_lane: 4 * STEP_Q, q_count: STEP_Q }
+    }
+
     pub fn build(segs: &StepSegs) -> Self {
         Self {
             layer0: Layer0BaseFoldLayout { q_count: STEP_Q },
-            layer1: Layer1BaseFoldLayout {
-                fiber_base: 0,
-                fold_base: 2 * STEP_Q,
-                chal_lane: 4 * STEP_Q,
-                q_count: STEP_Q,
-            },
+            layer1: Self::layer1_layout(),
             final_mle: FinalMleLayout {
                 coeffs_base: AUX_FINAL_MLE_COEFFS,
                 fold_base: AUX_FINAL_MLE_FOLD,

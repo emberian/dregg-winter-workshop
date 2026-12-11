@@ -22,17 +22,17 @@ use crate::circuit_layout::{
     CANOPY_VM_BASE_LANE, CANOPY_VM_LANES, CANOPY0_ARENA_BASE, CANOPY1_ARENA_BASE, CTRL_BASE_MASK,
     CTRL_H_CARRY, CTRL_NZ_BIT, CTRL_NZ_MASK, CTRL_OR1, CTRL_OR2, CTRL_OR4, CTRL_OR8, CTRL_OR16,
     CTRL_OR32, CTRL_POW_NONCE, CTRL_POW_SQZ, CTRL_PREV_STATE, CTRL_TX_CARRY, CTRL_ZERO_WORD,
-    FOLD0_VM_BASE, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput, RECEIPT_PERMS,
+    FOLD0_VM_BASE, FOLD0_VM_LANES, KG_VM_BASE_LANE, KG_VM_LANES, KeccakPlan, ParentProofInput, RECEIPT_PERMS,
     ParentSlots, ParentTranscriptTrace, STEP_BIT_VARS, STEP_BSHOUT_D, STEP_BSHOUT_DV,
     STEP_BSHOUT_DYN_END, STEP_BSHOUT_LOG_K, STEP_BSHOUT_LOG_N, STEP_CANOPY_D, STEP_CANOPY_DV,
-    STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS, STEP_HEIGHT0, STEP_KECCAK_INSTANCES,
+    STEP_D_FINAL, STEP_D0, STEP_FINAL_VARS, STEP_HEIGHT0, STEP_WORD_VARS, STEP_KECCAK_INSTANCES,
     STEP_KECCAK_LOG_INSTANCES, STEP_LOG_INV_RATE, STEP_MERKLE0_LEVELS, STEP_MERKLE1_LEVELS,
     STEP_MIN_LINK_DIMS, STEP_POW_BITS, STEP_Q, STEP_R4FFT_LAYERS, STEP_TOTAL_FOLDS,
     SW_CTRL_LANE, SW_DIGESTS_LANE, SW_PARENT_BYTES_LANE, SW_PARENT_WORDS_LANE, SW_PVK_IN_LANE,
     SW_Q_LANE_BASE, SW_ROOTS_LANE, SW_SELF_WORDS_LANE, SW_TAIL_LANE, SW_TRANSPOSE_BASE,
     SW_TW_LANE_BASE, SW_W_FIB_ADDR, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
     SW_W_QIDX, SW_W_RAW_Q, SW_W_TOP0, SW_W_TOP1, SW_W_TW0_BASE, SW_W_TW0_SUB, SW_W_TW5_ALIGNED,
-    SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, SumcheckMap,
+    SW_L_LANE_BASE, SW_W_L, SW_W_L_SH, SW_W_L_T0, SW_W_L_T1, SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, SumcheckMap,
     WF_PAIR_BASE, build_fixed_coprocessors, build_genesis_dummy_parent, build_step_layout,
     build_step_pcs_params, record_parent_transcript,
 };
@@ -193,8 +193,8 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
             seg: segs.fold0,
             lane_vars: 12,
             lane_start: FOLD0_VM_BASE,
-            num_lanes: 768,
-            mirror_lane_start: alloc_mirror(96),
+            num_lanes: FOLD0_VM_LANES,
+            mirror_lane_start: alloc_mirror(FOLD0_VM_LANES / 8),
         },
     ];
 
@@ -408,8 +408,8 @@ impl StepVk {
         let kp = KeccakPlan::build(t_abs, t_refill, n_prog);
 
         // 3. Build ALL 6 `StructWordRegion`s (`keccak`, `words`, `wf_reg`, `cq_reg`, `cq_tail_reg`, `bshout_ind`).
-        let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
-        let g0_invs = subspace_g0_invs(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
+        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
 
         let word_regions = build_word_regions(&segs, &kp, &subs, const_bytes_words, pw_lanes);
 
@@ -945,6 +945,30 @@ fn build_word_regions(
             .with_term(StructWordTerm::same(SW_W_TW5_T0 as u32, ShiftOp::Id))
             .with_term(StructWordTerm::same(SW_W_TW5_T1 as u32, ShiftOp::Id))
             .with_term(StructWordTerm::same(SW_W_TW5_T2 as u32, ShiftOp::Id)),
+    );
+    // `L_q = b_0 + b_1 tau_0 + b_2 tau_1` (`tau = subs.step_basis(22)`, `b_i` bit `12 + i` of
+    // `p = pos0 >> 4`), the coordinate the final polynomial's high coefficient is multiplied by.
+    let d_l = (SW_Q_LANE_BASE as i32) - (SW_L_LANE_BASE as i32);
+    for i in 0..3usize {
+        w_reg.push_xor(
+            SW_L_LANE_BASE,
+            q,
+            StructWordLin::same((SW_W_L_SH + i) as u32)
+                .with_term(StructWordTerm::shifted(SW_W_POS0 as u32, ShiftOp::Sll((63 - (4 + STEP_FINAL_VARS + i)) as u8), d_l)),
+        );
+    }
+    let tau = subs.step_basis(STEP_WORD_VARS);
+    let mask_l = |i: usize| StructWordLin::zero().with_term(StructWordTerm::same((SW_W_L_SH + i) as u32, ShiftOp::Sar(63)));
+    w_reg.push_and(SW_L_LANE_BASE, q, StructWordLin::from_const(1), mask_l(0), StructWordLin::same(SW_W_L_T0 as u32));
+    w_reg.push_and(SW_L_LANE_BASE, q, StructWordLin::from_const(tau[0].0), mask_l(1), StructWordLin::same(SW_W_L_T1 as u32));
+    w_reg.push_and(
+        SW_L_LANE_BASE,
+        q,
+        StructWordLin::from_const(tau[1].0),
+        mask_l(2),
+        StructWordLin::same(SW_W_L as u32)
+            .with_term(StructWordTerm::same(SW_W_L_T0 as u32, ShiftOp::Id))
+            .with_term(StructWordTerm::same(SW_W_L_T1 as u32, ShiftOp::Id)),
     );
 
     // 1d. Control plane on `SW_CTRL_LANE (923)`: `H1` (`nz_bit`), genesis/recursive checks, PoW check, `CTRL_ZERO_WORD`.
@@ -1939,13 +1963,13 @@ fn build_links(
     }
 
     // 7. `canopy_q` values (16-packed + 3-slot tail -> 5 compact rules instead of 17!):
-    //    - `CW[0..5]` (words `0, 2, 4, 6, 8` of lane `q`, stride 32) -> `Layer1_folded`!
+    //    - `CW[0..5]` (words `0, 2, 4, 6, 8` of lane `q`, stride 32) -> the layer-1 gadget's `cw` slot.
     lr.push(LinkRangeRule {
         src_seg: segs.canopy_q,
         src_word_base: 0,
         src_stride_log: 5,
         dst_seg: segs.alg_main,
-        dst_word_base: loc_word(gadgets.layer1.split_out_loc(0).0, 6),
+        dst_word_base: loc_word(gadgets.layer1.cw_base(), 0),
         dst_stride_log: 6,
         count: q,
         word_pairs: (0..5).map(|limb| (2 * limb, limb)).collect(),
@@ -2028,13 +2052,30 @@ fn build_links(
         count: q,
         word_pairs: (0..5).map(|k| (k, k)).collect(),
     });
-    // Fold challenges, the sum-check's first ten: `[0..6]` -> `fold0` `chal_lane`, `[6..10]` -> `alg_main` `layer1.chal_lane`.
+    // Fold challenges: `alpha_k` (the sum-check's `slot 3`) and `beta_k`, `[0..6]` -> `fold0`,
+    // `[6..10]` -> `alg_main` `layer1.chal_lane`.
     for k in 0..6usize {
         link_ext(&mut lr, segs.alg_main, sc.pcs_ring_sc + k, 3, segs.fold0, gadgets.layer0.chal_lane(), k);
+        let (bl, bs) = gadgets.layer0.beta_loc(k);
+        let b = slots.pcs_fold_beta[k] as usize;
+        link_ext(&mut lr, segs.alg_main, b >> 3, b & 7, segs.fold0, bl, bs);
     }
     for k in 0..4usize {
         link_ext(&mut lr, segs.alg_main, sc.pcs_ring_sc + 6 + k, 3, segs.alg_main, gadgets.layer1.chal_lane, k);
+        let b = slots.pcs_fold_beta[6 + k] as usize;
+        link_ext(&mut lr, segs.alg_main, b >> 3, b & 7, segs.alg_main, gadgets.layer1.chal_lane, 4 + k);
     }
+    // `L_q` (`S_WORDS`) -> the layer-1 twiddle word 6.
+    lr.push(LinkRangeRule {
+        src_seg: segs.words,
+        src_word_base: SW_L_LANE_BASE * 32 + SW_W_L,
+        src_stride_log: 5,
+        dst_seg: segs.alg_main,
+        dst_word_base: loc_word(gadgets.layer1.split_tw_lane(0), 7) + 6,
+        dst_stride_log: 6,
+        count: q,
+        word_pairs: vec![(0, 0)],
+    });
 
     // 9. Bit-transpose input (`lane_evals[0..64]` -> `SW_TRANSPOSE_BASE`) & output (`+6*64` -> `SigmaLayout` in `alg_aux`) + `SigmaLayout` alpha/out!
     for s in 0..8usize {
@@ -2541,8 +2582,10 @@ pub fn synthesize_step_witness(
     }
 
     // 5. Extract Stage 0 & Stage 1 fibers & bottom Merkle paths from `parent.opening.pcs.openings` (Octopus dedup -> per-query!).
+    let fold_pairs: Vec<(BinExt, BinExt)> =
+        trace.pcs_r_prime[..STEP_TOTAL_FOLDS].iter().copied().zip(trace.pcs_betas.iter().copied()).collect();
     let (fibers0, sibs0) = extract_stage0_openings(parent, &pos0s)?;
-    let (fibers1, sibs1) = extract_stage1_openings(&vk.pcs_params, parent, &pos0s, &pos1s, &trace.pcs_r_prime[..STEP_TOTAL_FOLDS])?;
+    let (fibers1, sibs1) = extract_stage1_openings(&vk.pcs_params, parent, &pos0s, &pos1s, &fold_pairs)?;
 
     // 6. Fill `S_KECCAK` (`8,192` TurboShake12 permutations: transcript + Leaf0/1 + Merkle0/1 + Canopy01 + P_VK + P_PROG)!
     let mut k_in = vec![[0u64; 25]; STEP_KECCAK_INSTANCES];
@@ -2724,8 +2767,9 @@ pub fn synthesize_step_witness(
     words[layout.word_range(segs.keccak)].copy_from_slice(&dsig_keccak_gkr::stacked_boundary_words(&k_in, &k_out));
 
     // 7. Fill `canopy` arena (`CW` planar + `Canopy0` + `Canopy1` + `P_w || const_pool`) AND `canopy_q`!
+    let (final_low, final_high) = parent.opening.pcs.final_coeffs.split_at(1 << STEP_FINAL_VARS);
     let fft_layers = eval_additive_fft_layers(
-        &parent.opening.pcs.final_coeffs,
+        final_low,
         STEP_D0,
         STEP_TOTAL_FOLDS,
         STEP_FINAL_VARS,
@@ -2747,13 +2791,15 @@ pub fn synthesize_step_witness(
     }
 
     // 8. Fill `fold0` (`Layer0BaseFoldLayout`) & `S_WORDS` twiddle lanes + `alg_main` (`Layer1BaseFoldLayout`)!
-    let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
-    let g0_invs = subspace_g0_invs(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
-    let fold0_chals: [BinExt; 6] = trace.pcs_r_prime[0..6].try_into().unwrap();
-    let fold1_chals: [BinExt; 4] = trace.pcs_r_prime[6..10].try_into().unwrap();
+    let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+    let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
+    let alphas0: [BinExt; 6] = trace.pcs_r_prime[0..6].try_into().unwrap();
+    let alphas1: [BinExt; 4] = trace.pcs_r_prime[6..10].try_into().unwrap();
+    let betas0: [BinExt; 6] = trace.pcs_betas[0..6].try_into().unwrap();
+    let betas1: [BinExt; 4] = trace.pcs_betas[6..10].try_into().unwrap();
     let layer0_folded = {
         let f0_seg = &mut words[layout.word_range(segs.fold0)];
-        vk.gadgets.layer0.fill(f0_seg, &pos0s, &fibers0, &fold0_chals, &subs, &g0_invs)
+        vk.gadgets.layer0.fill(f0_seg, &pos0s, &fibers0, &alphas0, &betas0, &subs, &g0_invs)
     };
     {
         let sw = &mut words[layout.word_range(segs.words)];
@@ -2775,12 +2821,24 @@ pub fn synthesize_step_witness(
             sw[lb + SW_W_TW5_T1] = t1;
             sw[lb + SW_W_TW5_T2] = t2;
             sw[lb + SW_W_TW5_ALIGNED] = tw5_pos0 ^ t0 ^ t1 ^ t2 ^ t3;
+            let ll = (SW_L_LANE_BASE + q) * 32;
+            let tau = subs.step_basis(STEP_WORD_VARS);
+            let mut l_terms = [0u64; 3];
+            for i in 0..3usize {
+                let bit = 4 + STEP_FINAL_VARS + i;
+                sw[ll + SW_W_L_SH + i] = (pos0s[q] as u64) << (63 - bit);
+                l_terms[i] = [1, tau[0].0, tau[1].0][i] & mask_b(bit);
+            }
+            sw[ll + SW_W_L_T0] = l_terms[0];
+            sw[ll + SW_W_L_T1] = l_terms[1];
+            sw[ll + SW_W_L] = l_terms[0] ^ l_terms[1] ^ l_terms[2];
         }
     }
-    let layer1_folded = {
+    {
         let am_seg = &mut words[layout.word_range(segs.alg_main)];
-        vk.gadgets.layer1.fill(am_seg, &pos1s, &fibers1, &fold1_chals, &subs, &g0_invs)
-    };
+        let cw_low: Vec<BinExt> = pos1s.iter().map(|&p| cw[p]).collect();
+        vk.gadgets.layer1.fill(am_seg, &pos1s, &fibers1, &alphas1, &betas1, final_high[0], &cw_low, &subs, &g0_invs);
+    }
 
     // Populate `canopy_q` (`4,096` queries: 16-packed slots `0..16` at `16*q + s` + 3-slot tail at `CANOPY_Q_TAIL_BASES`)!
     {
@@ -2788,8 +2846,7 @@ pub fn synthesize_step_witness(
         for q in 0..STEP_Q {
             for limb in 0..5usize {
                 let addr = (limb << STEP_D_FINAL) | pos1s[q];
-                let val = if stmt.height == 0 { cw[pos1s[q]].0[limb].0 } else { layer1_folded[q].0[limb].0 };
-                cq_queries[16 * q + limb] = (addr, val);
+                cq_queries[16 * q + limb] = (addr, cw[pos1s[q]].0[limb].0);
             }
             for w in 0..7usize {
                 cq_queries[16 * q + (5 + w)] = (CANOPY0_ARENA_BASE + (top0s[q] << 3) + w, m0_top_digests[q][w]);
@@ -2863,7 +2920,7 @@ pub fn synthesize_step_witness(
     // 10. Fill `FinalMleLayout` & `RingFrobGkr` & `SumcheckHighDeg` (`ss_prod`, `bs_prod`) in `alg_aux`!
     let final_mle_val = {
         let aux_seg = &mut words[layout.word_range(segs.alg_aux)];
-        vk.gadgets.final_mle.fill(aux_seg, &parent.opening.pcs.final_coeffs, &trace.pcs_r_prime[STEP_TOTAL_FOLDS..])
+        vk.gadgets.final_mle.fill(aux_seg, final_low, &trace.pcs_r_prime[STEP_TOTAL_FOLDS..])
     };
     let (rf_w_eval_val, rf_f_alpha_val, rf_t_tab_val) = {
         let pows = powers_alpha(trace.pcs_alpha);
@@ -3190,7 +3247,27 @@ pub fn synthesize_step_witness(
         // Exact `uni_inner` init target + `pcs_ring_sc` + Deg-2 block boundary lanes!
         let uni_inner_init = compute_uni_inner_init(vk, parent, &trace, am);
         let uni_inner_fin = fill_sumcheck_deg2(am, sc.uni_inner, uni_inner_init, &parent.unified.inner, &trace.uni_rho);
-        fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &parent.opening.pcs.sumcheck, &trace.pcs_r_prime);
+        // The opening's sum-check: a fold round's `slot 1` is `c0 + beta (e0 + alpha e1)` (the EvalVm
+        // asserts it from the sent `c0, e0, e1` in their own slots), so the chain's row gives
+        // `c0 + alpha (c1 + alpha c2) + beta (e0 + alpha e1)`.
+        let pcs = &parent.opening.pcs;
+        let chain_msgs: Vec<[BinExt; 2]> = pcs
+            .sumcheck
+            .iter()
+            .enumerate()
+            .map(|(k, &[c0, c2])| {
+                if k < STEP_TOTAL_FOLDS {
+                    let [e0, e1] = pcs.fold_terms[k];
+                    write_slot(am, slots.pcs_fold_c0[k], c0);
+                    write_slot(am, slots.pcs_fold_terms[2 * k], e0);
+                    write_slot(am, slots.pcs_fold_terms[2 * k + 1], e1);
+                    [c0 ^ (trace.pcs_betas[k] * (e0 ^ (trace.pcs_r_prime[k] * e1))), c2]
+                } else {
+                    [c0, c2]
+                }
+            })
+            .collect();
+        fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &chain_msgs, &trace.pcs_r_prime);
 
         // Deg-2 block boundary lanes (`batch_inner -> keccak_wire[0..12] -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
         fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_wire_inits[0]);
@@ -3424,7 +3501,7 @@ fn extract_stage1_openings(
     parent: &ParentProofInput,
     pos0s: &[usize],
     pos1s: &[usize],
-    fold_challenges: &[BinExt],
+    fold_challenges: &[(BinExt, BinExt)],
 ) -> Result<(Vec<[BinExt; 16]>, Vec<[Digest; STEP_MERKLE1_LEVELS]>), StepError> {
     let op = &parent.opening.pcs.openings[1];
     if op.siblings.is_empty() && op.ext_fibers.len() == 16 && op.ext_fibers.iter().all(|&x| x == BinExt::ZERO) {
@@ -3440,7 +3517,7 @@ fn extract_stage1_openings(
     let mut unique0: Vec<usize> = pos0s.to_vec();
     unique0.sort_unstable();
     unique0.dedup();
-    let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
+    let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
     let rebuilt = OpenedFibers::rebuild(pcs_params, &parent.opening.pcs, unique0, fold_challenges, &subs)
         .map_err(|_| StepError::BadParent("Stage 1 ext_fibers length mismatch"))?;
     let stage1 = &rebuilt.stages[1];
@@ -3521,6 +3598,33 @@ mod tests {
     use super::*;
     use crate::receipt_step::ReceiptChainParams;
 
+    /// The final codeword of the parent's `2^12 + 1` coefficients is the codeword of the low
+    /// `2^12` (what the FFT GKR proves `CW` to be) plus `c_H` times the step-22 coordinate of the
+    /// point, which is what the layer-1 gadget checks at each query; and the words region's
+    /// `L_q = b_0 + b_1 tau_0 + b_2 tau_1` is that coordinate.
+    #[test]
+    fn final_codeword_is_low_codeword_plus_high_coordinate() {
+        let params = build_step_pcs_params();
+        assert_eq!(params.queries, STEP_Q);
+        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let mut rng = dsig_field::rng::SplitMix64::new(0xF1A1);
+        let coeffs: Vec<BinExt> = (0..(1usize << STEP_FINAL_VARS) + 1)
+            .map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let full = dsig_binfield::pcs::final_codeword(&params, &coeffs, &subs);
+        let low = &eval_additive_fft_layers(&coeffs[..1 << STEP_FINAL_VARS], STEP_D0, STEP_TOTAL_FOLDS, STEP_FINAL_VARS, STEP_LOG_INV_RATE)[0];
+        let high = coeffs[1 << STEP_FINAL_VARS];
+        let tau = subs.step_basis(STEP_WORD_VARS);
+        assert_eq!(full.len(), 1 << STEP_D_FINAL);
+        for p in 0..1usize << STEP_D_FINAL {
+            let l = subs.point(STEP_WORD_VARS, p >> STEP_FINAL_VARS);
+            assert_eq!(full[p], low[p] ^ high.mul_gf64(l), "point {p}");
+            let bit = |i: usize| ((p >> (STEP_FINAL_VARS + i)) & 1) as u64;
+            assert_eq!(l.0, bit(0) ^ (tau[0].0 & 0u64.wrapping_sub(bit(1))) ^ (tau[1].0 & 0u64.wrapping_sub(bit(2))));
+        }
+        assert!(full.iter().zip(low).any(|(a, b)| a != b));
+    }
+
     #[test]
     fn measure_vm_demand() {
         let (layout, segs) = build_step_layout();
@@ -3548,8 +3652,8 @@ mod tests {
         let pw_words = pw_lanes.next_multiple_of(16);
         let n_prog = (const_bytes_words + pw_words + geom.max_consts() * 8) / 16;
         let kp = KeccakPlan::build(t_abs, t_refill, n_prog);
-        let subs = Subspaces::new(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
-        let g0_invs = subspace_g0_invs(STEP_D0, STEP_TOTAL_FOLDS + STEP_FINAL_VARS);
+        let subs = Subspaces::new(STEP_D0, STEP_WORD_VARS + 1);
+        let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_bytes_words, pw_lanes);
         let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
         let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_bytes_words, pw_words);
