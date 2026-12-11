@@ -187,3 +187,62 @@ another name is to be checked.
 `frame_arity` say a zipper frame is exactly as wide as the constructor cell it suspends, for
 every description and across erased indices [found]. The one-hole context is conserved in
 space, which is the in-memory counterpart of "an opening is the structure with a hole".
+
+## 8. Probes this suggests (2026-12-11)
+
+None of these is a result. Each names what would show it wrong.
+
+**P1. Protocols as typed terms, then search.** A transcript is a telescope: prover messages and
+challenges, each challenge a hash of its dependency cone. Three typing disciplines fall out of the
+frame:
+- *Challenges are guarded.* A Schwartz–Zippel or special-soundness step may use challenge `r` on a
+  polynomial only if all its coefficients lie in `r`'s cone. The coin-order attack on
+  `PointerLinkCo` (`Dsig.Piop.PointerLinkSound.rust_order_attack`) is then a type error.
+- *Claims are relevant resources* (contraction allowed, weakening not). Batching by a random
+  linear combination is contraction; dropping a claim is the forbidden weakening. An accumulator is
+  an open context of undischarged claims, folding is cut without cut elimination, the decider is
+  the closing substitution, lag-one settlement leaves exactly one hole per proof.
+- *Soundness error is a grade that adds* (section 4: ε is a distance).
+This week's wins were rewrites with side conditions: bus → lookup (admit contraction and
+weakening), dense → per-block (restrict to support), index + row sides fused (parallel
+composition sharing variables), claim batching (contraction), lag-one (defer a cut), small-value
+zerocheck (change representation, same messages). With protocols as typed terms and those as
+rewrite rules with cost grades, alternatives can be searched (equality saturation) instead of
+found one paper at a time. Substrate: ArkLib's compositional oracle reductions with round-by-round
+soundness ✓ (blueprint, Sept 2026; `dsig-v2/lean-arklib`). A Kagi search found no type discipline
+for challenge ordering; that is weak evidence of absence.
+*Wrong if:* no type system rejects the unsound coin order without also rejecting protocols we
+know sound (e.g. ones that legitimately reuse a challenge), or compositional soundness needs
+side conditions too global to type.
+
+**P2. Binding from the world instead of from the proof.** The opening is 80–93% of our proof
+bytes. A data-availability layer already publishes a tensor/Reed–Solomon encoding that samplers
+query; that encoding can serve as the polynomial commitment ✓ (Evans–Angeris, "The Accidental
+Computer", ePrint 2025/918; ZODA; FRIDA, Crypto 2024, DAS from FRI). **[mine]** For us: a
+cross-proof pointer link whose target is a *published* table needs no deferred opening from a
+prover; whoever keeps the table available answers its openings. Deferred openings
+(`state-across-proofs.md`) and availability (ingredient 5) are one mechanism, and the in-circuit
+hashing that binds public inputs at the edge disappears for data that is published anyway.
+*Wrong if:* the DA encoding and BinPcs cannot share a code and field without losing either the
+sampling guarantee or our binary-field arithmetic, or the bytes published exceed the bytes saved
+for the workloads that matter.
+
+**P3. Soundness distributed over bounded observers.** If codewords are published, the query phase
+need not be in the proof: each verifier samples a few positions itself (real interaction, nothing
+to grind), local soundness is weak, and one detection is a transferable refutation. System
+soundness is then a statement about the population of samplers. minidregg's optimistic-regime
+theorems give the exact obligations (`∃ i, Honest i ∧ Knows i`, `Actuated`) [found].
+*Wrong if:* targeted deception of a single verifier matters for the application (the known
+weakness of availability sampling), or too few samplers exist.
+
+**P4. One annotation, two costs.** A language with a monotone core and *declared closures*:
+monotone rules (joins, lookups, attenuation) need no coordination and compile to lookup
+arguments; every non-monotone step (negation, aggregation, spend) names the closure it relies on
+(a seal, a finalized prefix, a completeness certificate) and compiles to a permutation,
+sortedness or non-membership argument plus a finality dependency. The same marker gives the
+coordination cost and the proof cost. Seeds ✓: Dedalus and Bloom (Datalog in time and space,
+with non-monotonic "points of order"), authorization logics with `says`
+(Abadi–Burrows–Lampson–Plotkin, in `~/paperbin`), Biscuit tokens (Datalog, attenuation by
+appending blocks), ZKSQL. In ember's repos [found]: minidregg `Pred/CoordinationDial`, obend
+`Lsafe` tokens, degg-research's cutoff seal.
+*Wrong if:* real programs put closures everywhere, so the annotation separates nothing.
