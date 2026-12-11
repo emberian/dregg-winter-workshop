@@ -562,7 +562,7 @@ mod tests {
         }
         let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
         let input = outbox.payout_witness(&program, 3).unwrap();
-        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C5).expect("an honest payout proves");
+        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], &[0x0B; 32]).expect("an honest payout proves");
         assert_eq!(out.vk_payload, vk_payload);
         assert_eq!(out.pub_words, vec![input.public_words.clone()]);
         assert_eq!(vk_digest, dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST, "the pinned digest is the Lean circuit's");
@@ -578,7 +578,7 @@ mod tests {
         let stranger = payout_leaf(&vault.to_bytes(), &[0x77; 32], 1_000_000, &[0x55; 32]);
         let forged_claim = SpineOutboxClaim { recipient: [0x77; 32], amount_lamports: 1_000_000, payout_nonce: [0x55; 32], ..input.claim };
         let forged = spine_outbox_witness(&stranger, 3, &outbox.tree.siblings(3).unwrap(), &forged_claim.salt(&program.to_bytes()));
-        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&forged], 1).expect("a consistent trace proves its own statement");
+        let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&forged], &[1; 32]).expect("a consistent trace proves its own statement");
         let wanted: Vec<(u16, u64)> = SPINE_OUTBOX_PUB_WORD_INDEX.into_iter().zip(forged_claim.public_words(&program.to_bytes())).collect();
         assert_ne!(out.pub_words[0][..14], wanted[..14]);
         assert_eq!(out.pub_words[0][14..], wanted[14..]);

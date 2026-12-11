@@ -3440,7 +3440,7 @@ fn anon_pool_e2e_zk_spend_opens_a_tab_through_the_pinned_verifier_and_the_worker
         .collect();
     let t0 = std::time::Instant::now();
     let proved =
-        dsig_solana_sbf::prover::prove_solana_slab(&vk_payload, &witness, &pub_words, 0x9001_5EED);
+        dsig_solana_sbf::prover::prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x90; 32]);
     assert_eq!(proved.vk_digest, POOL_SPEND_VK_DIGEST);
     assert_eq!(proved.statements_root, claim.spend_statements_root(&program_bytes));
     let proof = proved.proof_bytes;

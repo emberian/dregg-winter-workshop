@@ -7,7 +7,11 @@ description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier c
 
 [features]
 default = []
-std = []
+# Host prover: its random tape is `dsig_field::rng::XofRng` (TurboSHAKE256), keyed per proof.
+std = ["dep:dsig-field"]
+
+[dependencies]
+dsig-field = { path = "../dsig-field", default-features = false, optional = true }
 
 [dev-dependencies]
 dsig-field = { path = "../dsig-field", default-features = false }
