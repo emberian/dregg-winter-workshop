@@ -2,16 +2,17 @@ import PanZk.Zkvm.WordCompile
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 
-/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB2`/`WPRG` emitter
+/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB3`/`SVE1`/`WPRG` emitter
 
 Authors every 64-bit word constraint system `panzk-zkvm`'s `sem_vm.rs` loads and emits them as
-canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`) and `SVB2` region books. Rust builds no
+canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB3` region
+books. Rust builds no
 constraint system by hand and holds no copy of the compiler: it solves a region's rows in stages
-between the region's effects.
+between the region's effects, and reads every port and layout word from the artifacts.
 
 1. **Infrastructure circuits:** the one-block 64-byte Keccak-256 and TurboSHAKE12 sponges
    (`keccakSponge64_sound`) and the entry settlement circuit in its four modes
-   (`entryCircuit_sound`).
+   (`entryCircuit_sound`), with its record, root words and ports (`entry_ports_sound`).
 2. **Region compiler (`SemReg.compile`):** a region is a source program (`SemSrc`, a list of `SOp`
    over value ids, authored with the `SP` monad; Lean loops unroll at authoring time). A value is
    a `WordLin`: constants, `xor`, `not` and one shift of a word cost nothing, and a word is
@@ -21,9 +22,12 @@ between the region's effects.
    enable, input and oracle words; a disabled effect's oracles are pinned (`pinRow`). Theorems:
    `SemReg.preamble_rows_sound`, `SemReg.compile_epilogue_sound`,
    `SemReg.compile_calls_fuel_strict`, `SemReg.compile_call_en`, `SemReg.compile_disabled`, all
-   read off the invariant `SemReg.Inv`, which every operation keeps (`SemReg.good_step`).
-3. **Books and codec:** the seven `SemBook`s (21 regions) and `encodeSemBook` (`SVB2`): per region
-   its circuit, the record words and the effect list. -/
+   `SemReg.compile_ports_sound`, all read off the invariant `SemReg.Inv`, which every operation
+   keeps (`SemReg.good_step`). A region's ports (`CompiledSemRegion.execPorts`, `arenaPorts`,
+   `hashPorts`) are functions of its effects (`mem_execPorts`, ...). What a satisfying assignment
+   means for the source program is `PanZk.Zkvm.SemVmRefine`.
+3. **Books and codec:** the seven `SemBook`s (21 regions), `encodeSemBook` (`SVB3`: per region its
+   circuit, record words, effects and ports) and `encodeSemEntry` (`SVE1`). -/
 
 namespace PanZk.Zkvm.SemVmRegionsEmit
 
@@ -709,7 +713,16 @@ inductive SemRootMode where
   | arenaHashPtr
   deriving DecidableEq, Repr
 
-/-- Word indices of the entry settlement boundary circuit (the layout `EntrySystem` reads). The
+/-- A port: one lookup of a lane's words into a link's target, checked when bit 0 of the `en`
+word is set. `addr` is the indexed coordinate (the arena's cell), `vals` the looked-up words in the
+order of the target's columns. Rust loads ports from the artifacts and derives none. -/
+structure Port where
+  en : Nat
+  addr : Option Nat
+  vals : List Nat
+  deriving DecidableEq, Repr
+
+/-- Word indices of the entry settlement boundary circuit (emitted in its `SVE1` layout). The
 first eight are the root call's record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. -/
 def entryWEn : Nat := 0
 def entryWRegion : Nat := 1
@@ -778,7 +791,7 @@ def entryOblRows (rm : SemRootMode) : List WordAndRow :=
 
 /-- The top-level `"entry"` settlement `WordCircuit` for `(rootMode, oblivious)`. In
 `ArenaHashPtr` mode the root's hash record is read by two pair ports at `ret0` and `ret0 ^ 1`
-(Rust's `EntrySystem`); the arena link bounds `ret0` to the arena. -/
+(`entryArenaPorts`); the arena link bounds `ret0` to the arena. -/
 def entryCircuit (rm : SemRootMode) (obl : Bool) : WordCircuit :=
   { numWords := entryNumWords rm obl
     inputWords := 0
@@ -912,6 +925,58 @@ theorem entryCircuit_sound (rm : SemRootMode) (obl : Bool) (w : Nat → BitVec 6
       rw [hdecomp, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
     omega
 
+/-- The entry's record: the root call's `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`,
+in the order of a region lane's record. -/
+def entryRecord : List Nat :=
+  [entryWEn, entryWRegion, entryWArg0, entryWArg1, entryWFuelIn, entryWRet0, entryWFuelOut, entryWStatus]
+
+/-- The entry's exec port: the root call reads the record of the activation it starts. -/
+def entryExecPorts : List Port := [⟨entryWEn, none, entryRecord⟩]
+
+/-- The entry's arena ports: in `ArenaHashPtr` mode the root's hash record, cells `ret0` and
+`ret0 ^ 1` holding `post_root`, read when `is_ok_bit` is set. -/
+def entryArenaPorts (rm : SemRootMode) (obl : Bool) : List Port :=
+  match rm with
+  | .retWord => []
+  | .arenaHashPtr =>
+    [⟨entryWIsOkBit obl, some entryWRet0, [entryWPostRoot 0, entryWPostRoot 1]⟩,
+     ⟨entryWIsOkBit obl, some (entryWRet1 obl), [entryWPostRoot 2, entryWPostRoot 3]⟩]
+
+/-- The words the statement pins (`fuel_env` only in the oblivious mode). -/
+def entryPreRoots : List Nat := (List.range 4).map entryWPreRoot
+def entryPostRoots : List Nat := (List.range 4).map entryWPostRoot
+def entrySettledRoots : List Nat := (List.range 4).map entryWSettledRoot
+def entryFuelEnv (obl : Bool) : Option Nat := if obl then some entryWFuelEnv else none
+
+/-- **The entry's ports read what the link needs.** At a satisfying assignment the exec port's
+words are the root record, enabled by `en`; in `ArenaHashPtr` mode the two arena ports read cells
+`ret0` and `ret0 ^ 1`, holding `post_root[0..2]` and `post_root[2..4]`, and are enabled exactly
+when `status = 0` (`is_ok_bit` is `1`, else `0`). -/
+theorem entry_ports_sound (rm : SemRootMode) (obl : Bool) (w : Nat → BitVec 64)
+    (hsat : (entryCircuit rm obl).Sat w) :
+    entryExecPorts = [⟨entryWEn, none, entryRecord⟩] ∧
+    ∀ (i : Nat) (p : Port), (entryArenaPorts rm obl)[i]? = some p →
+      rm = .arenaHashPtr ∧ i < 2 ∧
+      (∃ a, p.addr = some a ∧ w a = w entryWRet0 ^^^ BitVec.ofNat 64 i) ∧
+      p.vals = [entryWPostRoot (2 * i), entryWPostRoot (2 * i + 1)] ∧
+      ((w p.en).getLsbD 0 = true ↔ w entryWStatus = 0#64) := by
+  obtain ⟨_, hok, _, hroot, _⟩ := entryCircuit_sound rm obl w hsat
+  refine ⟨rfl, fun i p hp => ?_⟩
+  have hbit : ((w (entryWIsOkBit obl)).getLsbD 0 = true ↔ w entryWStatus = 0#64) := by
+    rw [hok]; by_cases h : w entryWStatus = 0#64 <;> simp [h]
+  cases rm with
+  | retWord => simp [entryArenaPorts] at hp
+  | arenaHashPtr =>
+    simp only at hroot
+    match i, hp with
+    | 0, hp =>
+      simp [entryArenaPorts] at hp; subst hp
+      exact ⟨rfl, by decide, ⟨_, rfl, by simp⟩, rfl, hbit⟩
+    | 1, hp =>
+      simp [entryArenaPorts] at hp; subst hp
+      exact ⟨rfl, by decide, ⟨_, rfl, by rw [hroot]⟩, rfl, hbit⟩
+    | i + 2, hp => simp [entryArenaPorts] at hp
+
 def entryRetWordPlain : WordCircuit := entryCircuit .retWord false
 def entryRetWordOblivious : WordCircuit := entryCircuit .retWord true
 def entryArenaHashPlain : WordCircuit := entryCircuit .arenaHashPtr false
@@ -982,6 +1047,11 @@ def wOk0 : Nat := 6
 def EnOk (w : Nat → BitVec 64) (en : Nat) : Prop :=
   IsMaskV (w en) ∧ (w en = BitVec.allOnes 64 → w wEn = BitVec.allOnes 64)
 
+/-- An allocation's cells are `ptr ^ i`: the first is the pointer, the second (a hash record's)
+its pair cell `ptr ^ 1`. -/
+def CellsAt (w : Nat → BitVec 64) (ptr : Nat) (cells : List (Nat × Nat × Nat)) : Prop :=
+  ∀ (i : Nat) (c : Nat × Nat × Nat), cells[i]? = some c → w c.1 = w ptr ^^^ BitVec.ofNat 64 i
+
 /-- What an effect's rows give at an assignment: the enable is a mask set only in an enabled lane,
 a disabled effect's oracles hold their disabled values, and an enabled call names a callee fuel
 below the lane's. -/
@@ -990,7 +1060,7 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
       (w p.en = 0#64 → w p.ret = 0#64 ∧ w p.fuelOut = w p.fuelIn ∧ w p.status = 0#64) ∧
       (w p.en = BitVec.allOnes 64 → (w p.fuelIn).toNat < (w wFuelIn).toNat)
   | .read en _ f s => EnOk w en ∧ (w en = 0#64 → w f = 0#64 ∧ w s = 0#64)
-  | .alloc en ptr _ => EnOk w en ∧ (w en = 0#64 → w ptr = 0#64)
+  | .alloc en ptr cells => EnOk w en ∧ (w en = 0#64 → w ptr = 0#64) ∧ CellsAt w ptr cells
   | .hash en _ outs => EnOk w en ∧ (w en = 0#64 → ∀ o ∈ outs, w o = 0#64)
   | .mul .. => True
 
@@ -1016,7 +1086,7 @@ inductive SOp where
   | consRead (c p : Nat)
   | consAlloc (c f s : Nat)
   | hashRead (c p : Nat)
-  | hashAlloc (c : Nat) (vs : List Nat)
+  | hashAlloc (c v0 v1 v2 v3 : Nat)
   | hash (c : Nat) (ins : List Nat)
   | call (c callee a0 a1 : Nat)
   deriving DecidableEq, Repr
@@ -1048,6 +1118,74 @@ structure CompiledSemRegion where
   ret0Word : Nat
   effects : List Effect
   deriving DecidableEq, Repr
+
+/-- A lane's record: `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, the columns of
+the exec link's target. -/
+def CompiledSemRegion.record (r : CompiledSemRegion) : List Nat :=
+  [wEn, wRegion, wArg0, wArg1, wFuelIn, r.ret0Word, r.fuelOutWord, r.statusWord]
+
+/-- An effect's exec port: a call reads the callee's whole record. -/
+def Effect.execPorts : Effect → List Port
+  | .call p => [⟨p.en, none, [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status]⟩]
+  | _ => []
+
+/-- An effect's arena ports: a read, and each cell an allocation writes, is a pair-record lookup
+`(cell; fst, snd)`. -/
+def Effect.arenaPorts : Effect → List Port
+  | .read en addr f s => [⟨en, some addr, [f, s]⟩]
+  | .alloc en _ cells => cells.map fun c => ⟨en, some c.1, [c.2.1, c.2.2]⟩
+  | _ => []
+
+/-- An effect's hash port: the sponge instance `(ins; outs)`. -/
+def Effect.hashPorts : Effect → List Port
+  | .hash en ins outs => [⟨en, none, ins ++ outs⟩]
+  | _ => []
+
+def CompiledSemRegion.execPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.execPorts
+def CompiledSemRegion.arenaPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.arenaPorts
+def CompiledSemRegion.hashPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.hashPorts
+
+theorem mem_execPorts {r : CompiledSemRegion} {p : Port} :
+    p ∈ r.execPorts ↔ ∃ cp, Effect.call cp ∈ r.effects ∧
+      p = ⟨cp.en, none, [cp.en, cp.callee, cp.arg0, cp.arg1, cp.fuelIn, cp.ret, cp.fuelOut, cp.status]⟩ := by
+  simp only [CompiledSemRegion.execPorts, List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e <;> simp [Effect.execPorts] at hp
+    subst hp; exact ⟨_, he, rfl⟩
+  · rintro ⟨cp, he, rfl⟩
+    exact ⟨_, he, by simp [Effect.execPorts]⟩
+
+theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
+    p ∈ r.arenaPorts ↔
+      (∃ en a f s, Effect.read en a f s ∈ r.effects ∧ p = ⟨en, some a, [f, s]⟩) ∨
+      (∃ en ptr cells c, Effect.alloc en ptr cells ∈ r.effects ∧ c ∈ cells ∧
+        p = ⟨en, some c.1, [c.2.1, c.2.2]⟩) := by
+  simp only [CompiledSemRegion.arenaPorts, List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e with
+    | read en a f s => simp [Effect.arenaPorts] at hp; subst hp; exact Or.inl ⟨_, _, _, _, he, rfl⟩
+    | alloc en ptr cells =>
+      simp only [Effect.arenaPorts, List.mem_map] at hp
+      obtain ⟨c, hc, rfl⟩ := hp
+      exact Or.inr ⟨_, _, _, _, he, hc, rfl⟩
+    | call _ => simp [Effect.arenaPorts] at hp
+    | hash _ _ _ => simp [Effect.arenaPorts] at hp
+    | mul _ _ _ _ => simp [Effect.arenaPorts] at hp
+  · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
+    · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
+    · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
+
+theorem mem_hashPorts {r : CompiledSemRegion} {p : Port} :
+    p ∈ r.hashPorts ↔ ∃ en ins outs, Effect.hash en ins outs ∈ r.effects ∧ p = ⟨en, none, ins ++ outs⟩ := by
+  simp only [CompiledSemRegion.hashPorts, List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e <;> simp [Effect.hashPorts] at hp
+    subst hp; exact ⟨_, _, _, he, rfl⟩
+  · rintro ⟨en, ins, outs, he, rfl⟩
+    exact ⟨_, he, by simp [Effect.hashPorts]⟩
 
 namespace SemReg
 
@@ -1558,9 +1696,13 @@ theorem good_alloc (c f g : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost 
   simp only [List.mem_singleton] at he
   subst he
   have hg := hg2.trans hg3
-  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg hs), fun h0 => ?_⟩
-  have hE := en_zero hf1 hg hs h0
-  apply pinRow_sat0 ?_ hE; exact hw _ (by simp)
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg hs), fun h0 => ?_, ?_⟩
+  · have hE := en_zero hf1 hg hs h0
+    apply pinRow_sat0 ?_ hE; exact hw _ (by simp)
+  · intro i c hc
+    cases i with
+    | zero => simp at hc; subst hc; simp
+    | succ i => simp at hc
 
 theorem good_hashRead (c p : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opHashRead c p st) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
@@ -1592,8 +1734,17 @@ theorem good_hashAlloc (c : WordLin) (vs : List WordLin) (st : RSt) (hinv : Inv 
   have hs : RowsSat (matList vs (enable c st).2).2.rows w := fun r hr => hw r (List.mem_append_right _ hr)
   simp only [List.mem_singleton] at he
   subst he
-  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 => ?_⟩
-  apply pinRow_sat0 ?_ (en_zero hf1 hg2 hs h0); exact hw _ (by simp)
+  refine ⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hs), fun h0 => ?_, ?_⟩
+  · apply pinRow_sat0 ?_ (en_zero hf1 hg2 hs h0); exact hw _ (by simp)
+  · intro i c hc
+    match i, hc with
+    | 0, hc => simp at hc; subst hc; simp
+    | 1, hc =>
+      simp at hc; subst hc
+      have r := hw _ (List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self))
+      have := (WordAndRow.sat_eqLin_iff _ _ w).mp r
+      simpa [WordLin.eval_xorC] using this
+    | i + 2, hc => simp at hc
 
 theorem good_hash (c : WordLin) (ins : List WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opHash c ins st) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
@@ -1743,7 +1894,7 @@ def stepOp (st : RSt) : SOp → RSt
   | .consRead c p => opRead (val st c) (val st p) st
   | .consAlloc c f g => opAlloc (val st c) (val st f) (val st g) st
   | .hashRead c p => opHashRead (val st c) (val st p) st
-  | .hashAlloc c vs => opHashAlloc (val st c) (vs.map (val st)) st
+  | .hashAlloc c v0 v1 v2 v3 => opHashAlloc (val st c) [val st v0, val st v1, val st v2, val st v3] st
   | .hash c ins => opHash (val st c) (ins.map (val st)) st
   | .call c k a0 a1 => opCall (val st c) (val st k) (val st a0) (val st a1) st
 
@@ -1767,7 +1918,7 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | consRead c p => exact good_read _ _ _ h
   | consAlloc c f g => exact good_alloc _ _ _ _ h
   | hashRead c p => exact good_hashRead _ _ _ h
-  | hashAlloc c vs => exact good_hashAlloc _ _ _ h
+  | hashAlloc c v0 v1 v2 v3 => exact good_hashAlloc _ _ _ h
   | hash c ins => exact good_hash _ _ _ h
   | call c k a0 a1 => exact good_call _ _ _ _ _ h
 
@@ -1995,11 +2146,28 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | alloc en' ptr cells =>
     cases hen
-    exact h.2 ((mask_bit0_false h.1.1).mp hb)
+    exact h.2.1 ((mask_bit0_false h.1.1).mp hb)
   | hash en' ins outs =>
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | mul a b lo hi => cases hen
+
+/-- **Every port of a compiled region reads what its link needs.** At a satisfying assignment every
+port's `en` is a mask set only in an enabled lane (so bit 0 set means `en = !0` in an enabled
+lane), and an allocation's arena ports read the cells `ptr ^ i`. -/
+theorem compile_ports_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    (∀ p ∈ (compile src).execPorts ++ (compile src).arenaPorts ++ (compile src).hashPorts, EnOk w p.en) ∧
+    (∀ en ptr cells, Effect.alloc en ptr cells ∈ (compile src).effects → CellsAt w ptr cells) := by
+  have hE := compile_effOk src h1 h64 w hsat
+  refine ⟨fun p hp => ?_, fun en ptr cells he => (hE _ he).2.2⟩
+  simp only [List.mem_append] at hp
+  rcases hp with (hp | hp) | hp
+  · obtain ⟨cp, he, rfl⟩ := mem_execPorts.mp hp; exact (hE _ he).1
+  · rcases mem_arenaPorts.mp hp with ⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, _, rfl⟩
+    · exact (hE _ he).1
+    · exact (hE _ he).1
+  · obtain ⟨en, ins, outs, he, rfl⟩ := mem_hashPorts.mp hp; exact (hE _ he).1
 
 end SemReg
 
@@ -2044,7 +2212,7 @@ def consRead (c p : Nat) : SP (Nat × Nat) := do let a ← emit (.consRead c p);
 def consAlloc (c f s : Nat) : SP Nat := emit (.consAlloc c f s)
 def hashRead (c p : Nat) : SP (Nat × Nat × Nat × Nat) := do
   let a ← emit (.hashRead c p); return (a, a + 1, a + 2, a + 3)
-def hashAlloc (c v0 v1 v2 v3 : Nat) : SP Nat := emit (.hashAlloc c [v0, v1, v2, v3])
+def hashAlloc (c v0 v1 v2 v3 : Nat) : SP Nat := emit (.hashAlloc c v0 v1 v2 v3)
 def hash64 (c : Nat) (ins : List Nat) : SP (Nat × Nat × Nat × Nat) := do
   let a ← emit (.hash c ins); return (a, a + 1, a + 2, a + 3)
 def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1)
@@ -2312,7 +2480,7 @@ enable theorems). -/
 theorem allSemBooks_costs : ∀ b ∈ allSemBooks, ∀ s ∈ b.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
   decide
 
-/-! ## 6. Canonical Little-Endian `SVB2` Binary Codec & Artifact Manifest -/
+/-! ## 6. Canonical Little-Endian `SVB3`/`SVE1` Binary Codec & Artifact Manifest -/
 
 private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
   (((ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))).push
@@ -2343,36 +2511,67 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
   | .hash en ins outs => pushU32List (pushU32List (pushU32 (ba.push 3) en) ins) outs
   | .mul a b lo hi => pushU32s (ba.push 4) [a, b, lo, hi]
 
-/-- A region: id, name, cost, its `WPRG` circuit, the record words
-`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, and its effects in program order. -/
+/-- A port: `en`, the indexed coordinate (flag byte, then the word), the looked-up words. -/
+private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
+  let ba := pushU32 ba p.en
+  let ba := match p.addr with
+    | none => ba.push 0
+    | some a => pushU32 (ba.push 1) a
+  pushU32List ba p.vals
+
+private def pushPorts (ba : ByteArray) (ps : List Port) : ByteArray :=
+  ps.foldl pushPort (pushU32 ba ps.length)
+
+/-- A region: id, name, cost, its `WPRG` circuit, its record words
+`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, its effects in program order, and its
+exec, arena and hash ports. -/
 private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray :=
   let ba := pushU64Nat ba r.src.regionId
   let ba := pushString ba r.src.name
   let ba := pushU64Nat ba r.src.cost
   let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
-  let ba := pushU32s ba [wEn, wRegion, wArg0, wArg1, wFuelIn, r.ret0Word, r.fuelOutWord, r.statusWord]
-  r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
+  let ba := pushU32s ba r.record
+  let ba := r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
+  pushPorts (pushPorts (pushPorts ba r.execPorts) r.arenaPorts) r.hashPorts
 
-/-- Encode a `SemBook` into canonical `SVB2` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
+/-- Encode a `SemBook` into canonical `SVB3` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
 def encodeSemBook (book : SemBook) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x32] -- "SVB2"
-  let ba := pushU32 magic 2
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x33] -- "SVB3"
+  let ba := pushU32 magic 3
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
   let ba := pushU32 ba book.regions.length
   book.regions.foldl encodeSemRegion ba
 
-/-- All 6 fixed infrastructure `WPRG` v1 artifacts emitted into `artifacts/sem_vm/`. -/
+/-- An entry circuit with its layout (`SVE1`): root mode and oblivious bytes, its `WPRG` v1 bytes,
+the record words, `pre_root`, `post_root`, `settled_root`, the optional `fuel_env` word (flag byte,
+then the word), and its exec and arena ports. -/
+def encodeSemEntry (rm : SemRootMode) (obl : Bool) : ByteArray :=
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x45, 0x31] -- "SVE1"
+  let ba := pushU32 magic 1
+  let ba := ba.push (match rm with | .retWord => 0 | .arenaHashPtr => 1)
+  let ba := ba.push (if obl then 1 else 0)
+  let ba := pushBytes ba (encodeWordCircuitWprg (entryCircuit rm obl))
+  let ba := pushU32s ba (entryRecord ++ entryPreRoots ++ entryPostRoots ++ entrySettledRoots)
+  let ba := match entryFuelEnv obl with
+    | none => ba.push 0
+    | some e => pushU32 (ba.push 1) e
+  pushPorts (pushPorts ba entryExecPorts) (entryArenaPorts rm obl)
+
+/-- The 2 fixed sponge `WPRG` v1 artifacts emitted into `artifacts/sem_vm/`. -/
 def allInfraWprgArtifacts : List (String × WordCircuit) :=
   [ ("keccak256_64b.wprog", keccak256Sponge64Circuit),
-    ("turboshake12_64b.wprog", turboShake12Sponge64Circuit),
-    ("entry_retword_plain.wprog", entryRetWordPlain),
-    ("entry_retword_oblivious.wprog", entryRetWordOblivious),
-    ("entry_arenahash_plain.wprog", entryArenaHashPlain),
-    ("entry_arenahash_oblivious.wprog", entryArenaHashOblivious) ]
+    ("turboshake12_64b.wprog", turboShake12Sponge64Circuit) ]
 
-/-- All 7 `SemVm` program book `SVB2` artifacts emitted into `artifacts/sem_vm/`. -/
+/-- The 4 entry artifacts (`SVE1`) emitted into `artifacts/sem_vm/`. -/
+def allSemEntryArtifacts : List (String × SemRootMode × Bool) :=
+  [ ("entry_retword_plain.sementry", .retWord, false),
+    ("entry_retword_oblivious.sementry", .retWord, true),
+    ("entry_arenahash_plain.sementry", .arenaHashPtr, false),
+    ("entry_arenahash_oblivious.sementry", .arenaHashPtr, true) ]
+
+/-- All 7 `SemVm` program book `SVB3` artifacts emitted into `artifacts/sem_vm/`. -/
 def allSemBookArtifacts : List (String × SemBook) :=
   [ ("recursive_tree.sembook", recursiveTreeBook),
     ("lazy_merkle_loop.sembook", lazyMerkleLoopBook),
@@ -2492,7 +2691,7 @@ theorem hot_regions_fit_64 :
     (SemReg.compile evalTreeSrc).circuit.numWords ≤ 64 ∧ (SemReg.compile merkleStepSrc).circuit.numWords ≤ 64 := by
   decide +kernel
 
-/-- Write all 6 fixed infrastructure `.wprog` files and all 7 `.sembook` files into `outDir`. -/
+/-- Write the 2 sponge `.wprog` files, the 4 `.sementry` files and the 7 `.sembook` files into `outDir`. -/
 def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
   for (fname, wc) in allInfraWprgArtifacts do
@@ -2500,6 +2699,11 @@ def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
     let path := s!"{outDir}/{fname}"
     IO.FS.writeBinFile path bytes
     IO.println s!"WPROG {path} (words={wc.numWords}, andRows={wc.andRows.length}, mulRows={wc.mulRows.length}, bytes={bytes.size})"
+  for (fname, rm, obl) in allSemEntryArtifacts do
+    let bytes := encodeSemEntry rm obl
+    let path := s!"{outDir}/{fname}"
+    IO.FS.writeBinFile path bytes
+    IO.println s!"SEMENTRY {path} (words={(entryCircuit rm obl).numWords}, bytes={bytes.size})"
   for (fname, book) in allSemBookArtifacts do
     let bytes := encodeSemBook book
     let path := s!"{outDir}/{fname}"
@@ -2537,3 +2741,7 @@ end PanZk.Zkvm.SemVmRegionsEmit
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.tooth_en_row_rejects_en1
 
 #assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.tooth_entry_arena_rejects_wrong_second_cell
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.entry_ports_sound
+
+#assert_std_axioms PanZk.Zkvm.SemVmRegionsEmit.SemReg.compile_ports_sound

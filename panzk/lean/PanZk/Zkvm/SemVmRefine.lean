@@ -1,0 +1,1534 @@
+import PanZk.Zkvm.ExecLookup
+import Dsig.Tactics.StdAxioms
+
+/-! # `PanZk.Zkvm.SemVmRefine` — what a satisfying assignment of a compiled region means
+
+`SemVmRegionsEmit.SemReg.compile` turns a source program (`SemSrc`) into a word circuit. This
+module gives the source program a meaning and proves the circuit has no other.
+
+1. **The evaluator (`evalSrc`).** A pure function of a lane's inputs `(arg0, arg1, fuel_in)` and
+   an oracle trace: the replies, in order, to the queries the program makes (`Query`: a call
+   `(callee, arg0, arg1, fuel)` answered by `(ret0, fuel_out, status)`, an arena read of a cell
+   answered by its `(fst, snd)`, an allocation of one or two pair cells answered by the pointer, a
+   sponge instance answered by its four output words). It returns `ret0`, `fuel_out`, `status` and
+   the log of `(query, reply)` pairs it made. An effect runs when its condition's bit 0 is set and
+   the status is `0`; a callee's nonzero status becomes the caller's.
+2. **Refinement (`compile_refines`).** For every `src` and every assignment satisfying
+   `(compile src).circuit` with an enabled lane (`en = !0`): `evalSrc` on the lane's inputs and on
+   the replies its enabled ports hold returns exactly the lane's `ret0`, `fuel_out` and `status`
+   words, and its log is exactly the enabled ports, in program order, each with the query its
+   words name and the reply its oracle words hold.
+3. **What an accepted trace means (`book_sound`, `entry_sound`).** A book's semantics over a heap
+   (cell to pair) and a sponge (a relation on instance records) is `BookSem`: the records that
+   derive, a record deriving when its region `Runs` with calls that derive
+   (`ExecLookup.Derives`). If every lane satisfies its region's circuit, every enabled exec port's
+   words are some lane's record (the exec link), every enabled arena port reads the heap (the
+   arena link), and every enabled hash port is a sponge instance (the hash link and the sponge
+   circuit), then every enabled lane's record and the entry's are in `BookSem`. Those three are
+   the only hypotheses. The semantics is a relation because an allocation may return any cell
+   holding its pairs.
+4. **Teeth.** `tooth_book_sound_satisfiable`: a two-lane trace meets every hypothesis.
+   `tooth_heap_load_bearing`: a lane that reads `999` where the heap holds `0` satisfies its
+   circuit and is outside the semantics.
+-/
+
+namespace PanZk.Zkvm.SemVmRefine
+
+open PanZk.Zkvm.WordCompile
+open PanZk.Zkvm.SemVmRegionsEmit
+open PanZk.Zkvm.SemVmRegionsEmit.SemReg
+
+set_option autoImplicit false
+
+/-! ## 1. The evaluator -/
+
+/-- A query a region makes of its environment. -/
+inductive Query where
+  | call (callee arg0 arg1 fuel : BitVec 64)
+  | read (cell : BitVec 64)
+  | alloc (cells : List (BitVec 64 × BitVec 64))
+  | hash (ins : List (BitVec 64))
+  deriving DecidableEq, Repr
+
+/-- A reply: `(ret0, fuel_out, status)` to a call, `(fst, snd)` to a read, the pointer to an
+allocation, the four output words to a hash. -/
+abbrev Reply := List (BitVec 64)
+
+def maskOf (b : Bool) : BitVec 64 := if b then BitVec.allOnes 64 else 0#64
+
+/-- The evaluator's state: the values, the status and running fuel, the replies not yet read, and
+the log of queries made with their replies. -/
+structure ESt where
+  vals : List (BitVec 64)
+  status : BitVec 64
+  fuel : BitVec 64
+  rs : List Reply
+  log : List (Query × Reply)
+
+namespace ESt
+
+def v (es : ESt) (i : Nat) : BitVec 64 := es.vals.getD i 0#64
+
+def pushAll (xs : List (BitVec 64)) (es : ESt) : ESt := { es with vals := es.vals ++ xs }
+
+def push (x : BitVec 64) (es : ESt) : ESt := es.pushAll [x]
+
+/-- The next reply. -/
+def reply (es : ESt) : Reply := es.rs.headD []
+
+/-- Ask `q`: the next reply is read and logged with it. -/
+def ask (q : Query) (es : ESt) : ESt := { es with rs := es.rs.tail, log := es.log ++ [(q, es.reply)] }
+
+/-- An effect under condition `c` runs: the status is `0` and bit 0 of `c` is set. -/
+def runs (es : ESt) (c : BitVec 64) : Bool := decide (es.status = 0#64) && c.getLsbD 0
+
+end ESt
+
+open ESt
+
+def readOp (en : Bool) (p : BitVec 64) (es : ESt) : ESt :=
+  if en then (es.ask (.read p)).pushAll [es.reply.getD 0 0#64, es.reply.getD 1 0#64]
+  else es.pushAll [0#64, 0#64]
+
+def allocOp (en : Bool) (cells : List (BitVec 64 × BitVec 64)) (es : ESt) : ESt :=
+  if en then (es.ask (.alloc cells)).push (es.reply.getD 0 0#64) else es.push 0#64
+
+/-- A hash record: cells `p` and `p ^ 1`. -/
+def hashReadOp (en : Bool) (p : BitVec 64) (es : ESt) : ESt :=
+  if en then
+    let e1 := es.ask (.read p)
+    (e1.ask (.read (p ^^^ 1#64))).pushAll
+      [es.reply.getD 0 0#64, es.reply.getD 1 0#64, e1.reply.getD 0 0#64, e1.reply.getD 1 0#64]
+  else es.pushAll [0#64, 0#64, 0#64, 0#64]
+
+def hashOp (en : Bool) (ins : List (BitVec 64)) (es : ESt) : ESt :=
+  if en then (es.ask (.hash ins)).pushAll
+      [es.reply.getD 0 0#64, es.reply.getD 1 0#64, es.reply.getD 2 0#64, es.reply.getD 3 0#64]
+  else es.pushAll [0#64, 0#64, 0#64, 0#64]
+
+/-- A call with the running fuel: the reply's `fuel_out` becomes the running fuel and its status
+the caller's. -/
+def callOp (en : Bool) (k a0 a1 : BitVec 64) (es : ESt) : ESt :=
+  if en then
+    ({ es.ask (.call k a0 a1 es.fuel) with fuel := es.reply.getD 1 0#64, status := es.reply.getD 2 0#64 } : ESt).push
+      (es.reply.getD 0 0#64)
+  else es.push 0#64
+
+def trapOp (en : Bool) (es : ESt) : ESt := if en then { es with status := 2#64 } else es
+
+def estep (es : ESt) : SOp → ESt
+  | .const c => es.push c
+  | .xor a b => es.push (es.v a ^^^ es.v b)
+  | .not a => es.push (~~~es.v a)
+  | .and a b => es.push (es.v a &&& es.v b)
+  | .or a b => es.push (es.v a ||| es.v b)
+  | .shift a op => es.push (op.eval (es.v a))
+  | .add a b => es.push (es.v a + es.v b)
+  | .sub a b => es.push (es.v a - es.v b)
+  | .mul a b => es.pushAll [BitVec.ofNat 64 ((es.v a).toNat * (es.v b).toNat),
+      BitVec.ofNat 64 ((es.v a).toNat * (es.v b).toNat / 2 ^ 64)]
+  | .ltu a b => es.push (maskOf (decide ((es.v a).toNat < (es.v b).toNat)))
+  | .isZero a => es.push (maskOf (decide (es.v a = 0#64)))
+  | .neZero a => es.push (maskOf (decide (es.v a ≠ 0#64)))
+  | .bit0 a => es.push (maskOf ((es.v a).getLsbD 0))
+  | .mux m t f => es.push (if (es.v m).getLsbD 0 then es.v t else es.v f)
+  | .trap c => trapOp (es.runs (es.v c)) es
+  | .consRead c p => readOp (es.runs (es.v c)) (es.v p) es
+  | .consAlloc c f g => allocOp (es.runs (es.v c)) [(es.v f, es.v g)] es
+  | .hashRead c p => hashReadOp (es.runs (es.v c)) (es.v p) es
+  | .hashAlloc c v0 v1 v2 v3 => allocOp (es.runs (es.v c)) [(es.v v0, es.v v1), (es.v v2, es.v v3)] es
+  | .hash c ins => hashOp (es.runs (es.v c)) (ins.map es.v) es
+  | .call c k a0 a1 => callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) es
+
+/-- What a lane returns, and the queries it made with their replies. -/
+structure Outcome where
+  ret : BitVec 64
+  fuelOut : BitVec 64
+  status : BitVec 64
+  log : List (Query × Reply)
+  deriving DecidableEq, Repr
+
+/-- The start of a lane: status `1` (out of fuel) when `fuel_in < cost`, running fuel
+`fuel_in - cost`. -/
+def einit (src : SemSrc) (a0 a1 fuelIn : BitVec 64) (rs : List Reply) : ESt :=
+  { vals := [a0, a1], status := if fuelIn.toNat < src.cost then 1#64 else 0#64,
+    fuel := fuelIn - BitVec.ofNat 64 src.cost, rs, log := [] }
+
+/-- **The meaning of a source program.** Run its operations on `(arg0, arg1, fuel_in)` with the
+replies `rs`: `ret0` is the return value when the status is `0` (else `0`), `fuel_out` is
+`fuel_in` when the region cannot pay its cost (else the running fuel). -/
+def evalSrc (src : SemSrc) (a0 a1 fuelIn : BitVec 64) (rs : List Reply) : Outcome :=
+  let es := src.ops.foldl estep (einit src a0 a1 fuelIn rs)
+  { ret := if es.status = 0#64 then es.v src.ret else 0#64
+    fuelOut := if fuelIn.toNat < src.cost then fuelIn else es.fuel
+    status := es.status
+    log := es.log }
+
+/-- The query and reply of an effect's port, when its `en` is `!0`. -/
+def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
+  | .call p => if w p.en = BitVec.allOnes 64 then
+      some (.call (w p.callee) (w p.arg0) (w p.arg1) (w p.fuelIn), [w p.ret, w p.fuelOut, w p.status]) else none
+  | .read en a f s => if w en = BitVec.allOnes 64 then some (.read (w a), [w f, w s]) else none
+  | .alloc en ptr cells => if w en = BitVec.allOnes 64 then
+      some (.alloc (cells.map fun c => (w c.2.1, w c.2.2)), [w ptr]) else none
+  | .hash en ins outs => if w en = BitVec.allOnes 64 then some (.hash (ins.map w), outs.map w) else none
+  | .mul .. => none
+
+/-! ## 2. Value facts of the compiler's helpers -/
+
+variable {cost : Nat}
+
+theorem maskOf_and (a b : Bool) : maskOf a &&& maskOf b = maskOf (a && b) := by
+  cases a <;> cases b <;> decide
+
+theorem maskOf_eq_allOnes (b : Bool) : maskOf b = BitVec.allOnes 64 ↔ b = true := by
+  cases b <;> decide
+
+theorem maskOf_eq_zero (b : Bool) : maskOf b = 0#64 ↔ b = false := by
+  cases b <;> decide
+
+theorem mask_eq_maskOf {v : BitVec 64} (h : IsMaskV v) : v = maskOf (v.getLsbD 0) := by
+  rcases h with rfl | rfl <;> decide
+
+theorem sar63_sll63 (v : BitVec 64) : (v <<< 63).sshiftRight 63 = maskOf (v.getLsbD 0) := by
+  rw [sar63_eq_mask]
+  have : (v <<< 63).getLsbD 63 = v.getLsbD 0 := by simp
+  rw [this]; rfl
+
+theorem getD_map_eval (l : List WordLin) (w : Nat → BitVec 64) :
+    ∀ i, (l.map (fun x => x.eval w)).getD i 0#64 = (l.getD i WordLin.zero).eval w := by
+  induction l with
+  | nil => intro i; simp
+  | cons a l ih =>
+    intro i
+    cases i with
+    | zero => rfl
+    | succ n => exact ih n
+
+/-- Helpers keep the values and multiplication rows. -/
+def Keep (s s' : RSt) : Prop := s'.env = s.env ∧ s'.muls = s.muls
+
+theorem Keep.trans {a b c : RSt} (h1 : Keep a b) (h2 : Keep b c) : Keep a c :=
+  ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
+
+theorem materialize_keep (l : WordLin) (st : RSt) : Keep st (materialize l st).2 := by
+  unfold materialize
+  split
+  · exact ⟨rfl, rfl⟩
+  · split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, rfl⟩
+
+theorem asMask_keep (c : WordLin) (st : RSt) : Keep st (asMask c st).2 := by
+  unfold asMask
+  split
+  · exact ⟨rfl, rfl⟩
+  · split
+    · exact ⟨rfl, rfl⟩
+    · exact materialize_keep c st
+
+theorem asId_keep (l : WordLin) (st : RSt) : Keep st (asId l st).2 := by
+  unfold asId
+  split
+  · exact ⟨rfl, rfl⟩
+  · exact materialize_keep l st
+
+theorem enable_keep (c : WordLin) (st : RSt) : Keep st (enable c st).2 := by
+  have h1 := asMask_keep c st
+  unfold enable
+  generalize asMask c st = r1 at h1 ⊢
+  obtain ⟨m, s1⟩ := r1
+  simp only at h1 ⊢
+  split
+  · exact h1.trans (materialize_keep _ _)
+  · split
+    · exact h1
+    · exact h1
+
+theorem matList_keep : ∀ (ls : List WordLin) (st : RSt), Keep st (matList ls st).2
+  | [], _ => ⟨rfl, rfl⟩
+  | l :: ls, st => (materialize_keep l st).trans (matList_keep ls _)
+
+theorem matList_val : ∀ (ls : List WordLin) (st : RSt), Inv cost st → ∀ w,
+    RowsSat (matList ls st).2.rows w → (matList ls st).1.map w = ls.map (fun l => l.eval w)
+  | [], _, _, _, _ => rfl
+  | l :: ls, st, h, w, hr => by
+    obtain ⟨h1, _, h3⟩ := materialize_spec l st h
+    have hg := (matList_spec ls _ h1).2
+    show w (materialize l st).1 :: (matList ls (materialize l st).2).1.map w = l.eval w :: ls.map _
+    rw [h3 w (RowsSat.mono hg hr), matList_val ls _ h1 w hr]
+
+theorem asId_val (l : WordLin) (st : RSt) (hinv : Inv cost st) (w : Nat → BitVec 64)
+    (hr : RowsSat (asId l st).2.rows w) : (asId l st).1.eval w = l.eval w := by
+  by_cases h : l.allIdB = true
+  · simp only [asId, h, ↓reduceIte]
+  · simp only [asId, h, ↓reduceIte, Bool.false_eq_true] at hr ⊢
+    rw [WordLin.eval_word]
+    exact (materialize_spec l st hinv).2.2 w hr
+
+theorem asMask_val (c : WordLin) (st : RSt) (hinv : Inv cost st) (w : Nat → BitVec 64)
+    (hr : RowsSat (asMask c st).2.rows w) : (asMask c st).1.eval w = maskOf ((c.eval w).getLsbD 0) := by
+  by_cases hm : c.isMask = true
+  · simp only [asMask, hm, ↓reduceIte]
+    exact mask_eq_maskOf (isMask_eval hm w)
+  · by_cases ht : c.terms = []
+    · simp only [asMask, hm, ht, ↓reduceIte, Bool.false_eq_true]
+      have : c.eval w = c.constWord := by
+        obtain ⟨k, ts⟩ := c
+        simp only at ht; subst ht; rfl
+      rw [this, WordLin.eval_const]; rfl
+    · simp only [asMask, hm, ht, ↓reduceIte, Bool.false_eq_true] at hr ⊢
+      have hmat := (materialize_spec c st hinv).2.2 w (fun r h => hr r (List.mem_cons_of_mem _ h))
+      have hrow := (WordAndRow.sat_eqLin_iff _ _ w).mp (hr _ List.mem_cons_self)
+      simp only [WordLin.eval_word, WordLin.eval_shift] at hrow
+      rw [WordLin.eval_shift, eval_sar63, hrow, eval_sll63, hmat, sar63_sll63]
+
+/-- In an enabled lane the `ok` mask is set exactly when the status is `0`. -/
+theorem ok_val {st : RSt} (hinv : Inv cost st) {w : Nat → BitVec 64} (hr : RowsSat st.rows w)
+    (hen : w wEn = BitVec.allOnes 64) : st.ok.eval w = maskOf (decide (st.status.eval w = 0#64)) := by
+  have hm := isMask_eval hinv.1 w
+  have h4 := (hinv.2.2 w hr).2.2.2.1
+  by_cases hs : st.status.eval w = 0#64
+  · simp only [hs, decide_true]; exact h4.mpr ⟨hen, hs⟩
+  · simp only [hs, decide_false]
+    rcases hm with h | h
+    · exact h
+    · exact absurd (h4.mp h).2 hs
+
+theorem enable_val (c : WordLin) (st : RSt) (hinv : Inv cost st) (w : Nat → BitVec 64)
+    (hr : RowsSat (enable c st).2.rows w) :
+    w (enable c st).1.1 = (enable c st).1.2.eval w ∧
+    (enable c st).1.2.eval w = st.ok.eval w &&& maskOf ((c.eval w).getLsbD 0) := by
+  obtain ⟨_, _, hf⟩ := enable_spec c st hinv
+  refine ⟨(hf.2 w hr).1, ?_⟩
+  have hmv := asMask_val c st hinv w
+  obtain ⟨hi1, hg1, hm1⟩ := asMask_spec c st hinv
+  unfold enable at hr ⊢
+  generalize asMask c st = r1 at hi1 hg1 hm1 hmv hr ⊢
+  obtain ⟨m, s1⟩ := r1
+  simp only at hi1 hg1 hm1 hmv hr ⊢
+  have hok : s1.ok = st.ok := hg1.ok
+  by_cases hc : m = WordLin.const (BitVec.allOnes 64)
+  · rw [ite_eq_left hc] at hr ⊢
+    have hr1 : RowsSat s1.rows w := RowsSat.mono (materialize_spec s1.ok s1 hi1).2.1 hr
+    have h := hmv hr1
+    rw [hc, WordLin.eval_const] at h
+    rw [hok, ← h, BitVec.and_allOnes]
+  · rw [ite_eq_right hc] at hr ⊢
+    cases he : List.find? (fun e => e.fst == s1.ok && e.snd.fst == m) s1.ens with
+    | some e =>
+      simp only [he] at hr ⊢
+      have hmem := List.mem_of_find?_eq_some he
+      have hp := List.find?_some he
+      simp only [Bool.and_eq_true, beq_iff_eq] at hp
+      obtain ⟨_, _, a3, _, _, _⟩ := hi1.2.2 w hr
+      have he3 := a3 e hmem
+      have hmo : IsMaskV (e.1.eval w) := isMask_eval (hi1.2.1 e hmem).1 w
+      have hmm : IsMaskV (e.2.1.eval w) := isMask_eval (hi1.2.1 e hmem).2 w
+      have hmask : IsMaskV (w e.2.2) := he3 ▸ isMaskV_and hmo hmm
+      simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
+      rw [he3, hp.1, hp.2, hok, hmv hr]
+    | none =>
+      simp only [he] at hr ⊢
+      have hrow : w s1.next = s1.ok.eval w &&& m.eval w := by
+        have := (WordAndRow.sat_iff _ w).mp (hr _ List.mem_cons_self)
+        simpa using this.symm
+      have hr1 : RowsSat s1.rows w := fun r h => hr r (List.mem_cons_of_mem _ h)
+      have hmask : IsMaskV (w s1.next) := hrow ▸ isMaskV_and (isMask_eval hi1.1 w) (isMask_eval hm1 w)
+      simp only [WordLin.eval_shift, eval_sar63, sar63_of_mask hmask]
+      rw [hrow, hok, hmv hr1]
+
+/-! ## 3. The simulation relation and one step -/
+
+/-- The compiler's state `st` at assignment `w` and the evaluator's state `es` agree: the values,
+status and running fuel evaluate to the evaluator's, and the log is the enabled ports so far. -/
+structure Rel (w : Nat → BitVec 64) (st : RSt) (es : ESt) : Prop where
+  vals : st.env.map (fun l => l.eval w) = es.vals
+  status : st.status.eval w = es.status
+  fuel : st.fuel.eval w = es.fuel
+  log : es.log = st.effects.reverse.filterMap (portQR w)
+
+theorem Rel.val {w : Nat → BitVec 64} {st : RSt} {es : ESt} (h : Rel w st es) (i : Nat) :
+    (val st i).eval w = es.v i := by
+  unfold SemReg.val ESt.v; rw [← h.vals, getD_map_eval]
+
+def MulsSat (ms : List IntMul64Row) (w : Nat → BitVec 64) : Prop := ∀ m ∈ ms, m.Sat w
+
+/-- `s'` keeps `st`'s rows and multiplication rows. -/
+def Mono (st s' : RSt) : Prop := (∀ r ∈ st.rows, r ∈ s'.rows) ∧ (∀ m ∈ st.muls, m ∈ s'.muls)
+
+theorem Mono.trans {a b c : RSt} (h1 : Mono a b) (h2 : Mono b c) : Mono a c :=
+  ⟨fun r h => h2.1 r (h1.1 r h), fun m h => h2.2 m (h1.2 m h)⟩
+
+/-- One step simulated: it adds the effects `E`, and from every evaluator state related to `st`
+whose next replies are those of `E`'s enabled ports, `f` reads exactly those and reaches a state
+related to `s'`. -/
+def StepSim (w : Nat → BitVec 64) (st s' : RSt) (f : ESt → ESt) : Prop :=
+  ∃ E : List Effect, s'.effects = E ++ st.effects ∧ ∀ (es : ESt) (T : List Reply), Rel w st es →
+    es.rs = (E.reverse.filterMap (portQR w)).map Prod.snd ++ T → Rel w s' (f es) ∧ (f es).rs = T
+
+theorem StepSim.congr {w : Nat → BitVec 64} {st s' : RSt} {f g : ESt → ESt} (h : StepSim w st s' f)
+    (hfg : ∀ es, Rel w st es → f es = g es) : StepSim w st s' g := by
+  obtain ⟨E, he, h⟩ := h
+  exact ⟨E, he, fun es T hrel hrs => hfg es hrel ▸ h es T hrel hrs⟩
+
+theorem rel_mk {w : Nat → BitVec 64} {st s' : RSt} {es es' : ESt} (hrel : Rel w st es) (E : List Effect)
+    (he : s'.effects = E ++ st.effects) (ys : List (BitVec 64))
+    (henv : s'.env.map (fun l => l.eval w) = st.env.map (fun l => l.eval w) ++ ys)
+    (hvals : es'.vals = es.vals ++ ys) (hst : s'.status.eval w = es'.status) (hfu : s'.fuel.eval w = es'.fuel)
+    (hlog : es'.log = es.log ++ E.reverse.filterMap (portQR w)) : Rel w s' es' := by
+  refine ⟨?_, hst, hfu, ?_⟩
+  · rw [henv, hrel.vals, hvals]
+  · rw [hlog, hrel.log, he, List.reverse_append, List.filterMap_append]
+
+/-- The evaluator's condition for an effect under `c`, read off the compiler's state. -/
+def runsW (w : Nat → BitVec 64) (st : RSt) (c : WordLin) : Bool :=
+  decide (st.status.eval w = 0#64) && (c.eval w).getLsbD 0
+
+theorem runs_eq {w : Nat → BitVec 64} {st : RSt} {es : ESt} (hrel : Rel w st es) (c : Nat) :
+    es.runs (es.v c) = runsW w st (val st c) := by
+  unfold ESt.runs runsW; rw [hrel.status, hrel.val]
+
+/-- An effect's enable is the mask of the evaluator's condition. -/
+theorem en_runs (c : WordLin) (st : RSt) (hinv : Inv cost st) (w : Nat → BitVec 64)
+    (hen : w wEn = BitVec.allOnes 64) (hr : RowsSat (enable c st).2.rows w) :
+    w (enable c st).1.1 = maskOf (runsW w st c) ∧ (enable c st).1.2.eval w = maskOf (runsW w st c) := by
+  obtain ⟨h1, h2⟩ := enable_val c st hinv w hr
+  have hr0 : RowsSat st.rows w := RowsSat.mono (enable_spec c st hinv).2.1 hr
+  rw [ok_val hinv hr0 hen, maskOf_and] at h2
+  exact ⟨h1.trans h2, h2⟩
+
+theorem runs_status {w : Nat → BitVec 64} {st : RSt} {c : WordLin} (h : runsW w st c = true) :
+    st.status.eval w = 0#64 := by
+  unfold runsW at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact h.1
+
+/-- A step that only pushes a value `x`. -/
+theorem sim_push_core (w : Nat → BitVec 64) (st s : RSt) (hk : Keep st s) (hrows : ∀ r ∈ st.rows, r ∈ s.rows)
+    (hst : s.status = st.status) (hfu : s.fuel = st.fuel) (he : s.effects = st.effects)
+    (l : WordLin) (x : BitVec 64) (hx : RowsSat s.rows w → l.eval w = x) :
+    Mono st (pushVal l s) ∧ (RowsSat (pushVal l s).rows w → StepSim w st (pushVal l s) (fun es => es.push x)) := by
+  refine ⟨⟨hrows, fun m h => by show m ∈ s.muls; rw [hk.2]; exact h⟩, fun hr => ?_⟩
+  refine ⟨[], by simp [pushVal, he], fun es T hrel hrs => ⟨?_, ?_⟩⟩
+  · refine rel_mk hrel [] (by simp [pushVal, he]) [x] ?_ rfl (by simp [pushVal, ESt.push, ESt.pushAll, hst, hrel.status])
+      (by simp [pushVal, ESt.push, ESt.pushAll, hfu, hrel.fuel]) (by simp [ESt.push, ESt.pushAll])
+    simp [pushVal, hk.1, hx hr]
+  · simpa [ESt.push, ESt.pushAll] using hrs
+
+theorem or_of_not {x a b : BitVec 64} (h : ~~~a &&& ~~~b = ~~~x) : x = a ||| b := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  have := congrArg (fun v => v.getLsbD i) h
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_or, hi, decide_true, Bool.true_and] at this ⊢
+  revert this
+  cases x.getLsbD i <;> cases a.getLsbD i <;> cases b.getLsbD i <;> decide
+
+theorem mux_maskOf (b : Bool) (t f : BitVec 64) : (maskOf b &&& (t ^^^ f)) ^^^ f = if b then t else f := by
+  cases b
+  · simp [maskOf]
+  · simp only [maskOf, ↓reduceIte, BitVec.allOnes_and]
+    apply BitVec.eq_of_getLsbD_eq; intro i _
+    simp only [BitVec.getLsbD_xor]
+    cases t.getLsbD i <;> cases f.getLsbD i <;> rfl
+
+theorem mul_words {a b lo hi : BitVec 64} (h : a.toNat * b.toNat = lo.toNat + 2 ^ 64 * hi.toNat) :
+    lo = BitVec.ofNat 64 (a.toNat * b.toNat) ∧ hi = BitVec.ofNat 64 (a.toNat * b.toNat / 2 ^ 64) := by
+  have hl := lo.isLt
+  have hh := hi.isLt
+  constructor
+  · apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, h]; omega
+  · apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, h]; omega
+
+theorem sim_and (w : Nat → BitVec 64) (a b : WordLin) (st : RSt) :
+    Mono st (opAnd a b st) ∧ (RowsSat (opAnd a b st).rows w →
+      StepSim w st (opAnd a b st) (fun es => es.push (a.eval w &&& b.eval w))) := by
+  unfold opAnd
+  exact sim_push_core w st _ (by exact ⟨rfl, rfl⟩) (by exact fun _ h => List.mem_append_right _ h)
+    (by exact rfl) (by exact rfl) (by exact rfl) _ _ fun hr => by
+    have := (WordAndRow.sat_iff _ w).mp (hr _ List.mem_cons_self)
+    simpa using this.symm
+
+theorem sim_or (w : Nat → BitVec 64) (a b : WordLin) (st : RSt) :
+    Mono st (opOr a b st) ∧ (RowsSat (opOr a b st).rows w →
+      StepSim w st (opOr a b st) (fun es => es.push (a.eval w ||| b.eval w))) := by
+  unfold opOr
+  exact sim_push_core w st _ (by exact ⟨rfl, rfl⟩) (by exact fun _ h => List.mem_append_right _ h)
+    (by exact rfl) (by exact rfl) (by exact rfl) _ _ fun hr => by
+    have := (WordAndRow.sat_iff _ w).mp (hr _ List.mem_cons_self)
+    simp only [WordLin.eval_notC, WordLin.eval_word] at this
+    simpa using or_of_not this
+
+theorem sim_shift (w : Nat → BitVec 64) (a : WordLin) (op : ShiftOp) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opShift a op st) ∧ (RowsSat (opShift a op st).rows w →
+      StepSim w st (opShift a op st) (fun es => es.push (op.eval (a.eval w)))) := by
+  unfold opShift
+  split
+  · rename_i i hb
+    exact sim_push_core w st st ⟨rfl, rfl⟩ (fun _ h => h) rfl rfl rfl _ _ fun _ => by
+      rw [WordLin.eval_shift, bareWord?_eval hb w]
+  · obtain ⟨_, hg, hv⟩ := materialize_spec a st hinv
+    exact sim_push_core w st _ (materialize_keep a st) hg.rows hg.status hg.fuel hg.effects _ _ fun hr => by
+      rw [WordLin.eval_shift, hv w hr]
+
+theorem sim_add (w : Nat → BitVec 64) (sub : Bool) (a b : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opAdd sub a b st) ∧ (RowsSat (opAdd sub a b st).rows w →
+      StepSim w st (opAdd sub a b st) (fun es => es.push (if sub then a.eval w - b.eval w else a.eval w + b.eval w))) := by
+  obtain ⟨h1, g1, i1⟩ := asId_spec a st hinv
+  obtain ⟨_, g2, i2⟩ := asId_spec b _ h1
+  have hk := (asId_keep a st).trans (asId_keep b _)
+  have g := g1.trans g2
+  unfold opAdd
+  refine sim_push_core w st _ (by exact hk) (by exact fun r h => List.mem_append_right _ (g.rows r h))
+    (by exact g.status) (by exact g.fuel) (by exact g.effects) _ _ fun hr => ?_
+  have hs : RowsSat (asId b (asId a st).2).2.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have va := asId_val a st hinv w (RowsSat.mono g2 hs)
+  have vb := asId_val b _ h1 w hs
+  have hrow := hr _ List.mem_cons_self
+  cases sub
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hrow ⊢
+    rw [WordLin.eval_word, add64Row_false_sound i1 i2 _ w hrow, va, vb]
+  · simp only [↓reduceIte] at hrow ⊢
+    rw [WordLin.eval_word, sub64Row_sound i1 i2 _ w hrow, va, vb]
+
+theorem sim_ltu (w : Nat → BitVec 64) (a b : WordLin) (st : RSt) :
+    Mono st (opLtu a b st) ∧ (RowsSat (opLtu a b st).rows w →
+      StepSim w st (opLtu a b st) (fun es => es.push (maskOf (decide ((a.eval w).toNat < (b.eval w).toNat))))) := by
+  unfold opLtu
+  exact sim_push_core w st _ (by exact ⟨rfl, rfl⟩) (by exact fun _ h => List.mem_append_right _ h)
+    (by exact rfl) (by exact rfl) (by exact rfl) _ _ fun hr => by
+    have hB := borrowRow_sat (hr _ List.mem_cons_self)
+    rw [WordLin.eval_shift, eval_sar63, borrow_mask hB]
+    by_cases h : (a.eval w).toNat < (b.eval w).toNat <;> simp [h, maskOf]
+
+theorem sim_zero (w : Nat → BitVec 64) (neg : Bool) (a : WordLin) (st : RSt) :
+    Mono st (opZero neg a st) ∧ (RowsSat (opZero neg a st).rows w →
+      StepSim w st (opZero neg a st)
+        (fun es => es.push (if neg then maskOf (decide (a.eval w = 0#64)) else maskOf (decide (a.eval w ≠ 0#64))))) := by
+  unfold opZero
+  exact sim_push_core w st _ (by exact ⟨rfl, rfl⟩) (by exact fun _ h => List.mem_append_right _ h)
+    (by exact rfl) (by exact rfl) (by exact rfl) _ _ fun hr => by
+    have hB := borrowRow_sat (hr _ List.mem_cons_self)
+    simp only [WordLin.eval_zero] at hB
+    have hm := nz_mask hB
+    cases neg
+    · simp only [Bool.false_eq_true, ↓reduceIte, WordLin.eval_shift, eval_sar63, hm]
+      by_cases h : a.eval w = 0#64 <;> simp [h, maskOf]
+    · simp only [↓reduceIte, WordLin.eval_notC, WordLin.eval_shift, eval_sar63, hm]
+      by_cases h : a.eval w = 0#64 <;> simp [h, maskOf]
+
+theorem sim_bit0 (w : Nat → BitVec 64) (a : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opBit0 a st) ∧ (RowsSat (opBit0 a st).rows w →
+      StepSim w st (opBit0 a st) (fun es => es.push (maskOf ((a.eval w).getLsbD 0)))) := by
+  obtain ⟨_, g, _⟩ := asMask_spec a st hinv
+  unfold opBit0
+  exact sim_push_core w st _ (asMask_keep a st) g.rows g.status g.fuel g.effects _ _ fun hr =>
+    asMask_val a st hinv w hr
+
+theorem sim_mux (w : Nat → BitVec 64) (m t f : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opMux m t f st) ∧ (RowsSat (opMux m t f st).rows w →
+      StepSim w st (opMux m t f st) (fun es => es.push (if (m.eval w).getLsbD 0 then t.eval w else f.eval w))) := by
+  obtain ⟨_, g, _⟩ := asMask_spec m st hinv
+  unfold opMux
+  refine sim_push_core w st _ (by exact asMask_keep m st) (by exact fun r h => List.mem_append_right _ (g.rows r h))
+    (by exact g.status) (by exact g.fuel) (by exact g.effects) _ _ fun hr => ?_
+  have hs : RowsSat (asMask m st).2.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have hrow := (muxRow_sat_iff _ _ _ _ w).mp (hr _ List.mem_cons_self)
+  rw [WordLin.eval_word, hrow, asMask_val m st hinv w hs, mux_maskOf]
+
+theorem sim_mul (w : Nat → BitVec 64) (a b : WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opMul a b st) ∧ (RowsSat (opMul a b st).rows w → MulsSat (opMul a b st).muls w →
+      StepSim w st (opMul a b st) (fun es => es.pushAll [BitVec.ofNat 64 ((a.eval w).toNat * (b.eval w).toNat),
+        BitVec.ofNat 64 ((a.eval w).toNat * (b.eval w).toNat / 2 ^ 64)])) := by
+  obtain ⟨h1, g1, v1⟩ := materialize_spec a st hinv
+  obtain ⟨_, g2, v2⟩ := materialize_spec b _ h1
+  have hk := (materialize_keep a st).trans (materialize_keep b _)
+  have g := g1.trans g2
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => ?_⟩, fun hr hmu => ?_⟩
+  · show m ∈ _ :: _; rw [hk.2]; exact List.mem_cons_of_mem _ h
+  have hs : RowsSat (materialize b (materialize a st).2).2.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have hm := hmu _ List.mem_cons_self
+  simp only [IntMul64Row.Sat, WordLin.eval_word] at hm
+  rw [v1 w (RowsSat.mono g2 hs), v2 w hs] at hm
+  obtain ⟨hlo, hhi⟩ := mul_words hm
+  have he : (opMul a b st).effects = [Effect.mul (materialize a st).1 (materialize b (materialize a st).2).1
+      (materialize b (materialize a st).2).2.next ((materialize b (materialize a st).2).2.next + 1)] ++ st.effects := by
+    simp [opMul, pushVal, g.effects]
+  have hq : ∀ x y z u, portQR w (Effect.mul x y z u) = none := fun _ _ _ _ => rfl
+  refine ⟨_, he, fun es T hrel hrs => ⟨?_, ?_⟩⟩
+  · refine rel_mk hrel _ he _ ?_ rfl
+      (by simp [opMul, pushVal, ESt.pushAll, g.status, hrel.status]) (by simp [opMul, pushVal, ESt.pushAll, g.fuel, hrel.fuel])
+      (by simp [ESt.pushAll, hq])
+    simp [opMul, pushVal, hk.1, hlo, hhi]
+  · simpa [ESt.pushAll, hq] using hrs
+
+theorem maskOf_false : maskOf false = 0#64 := rfl
+theorem maskOf_true : maskOf true = BitVec.allOnes 64 := rfl
+
+theorem sim_read (w : Nat → BitVec 64) (c p : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opRead c p st) ∧ (RowsSat (opRead c p st).rows w →
+      StepSim w st (opRead c p st) (readOp (runsW w st c) (p.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨_, g2, v2⟩ := materialize_spec p _ i1
+  have hk := (enable_keep c st).trans (materialize_keep p (enable c st).2)
+  have g := g1.trans g2
+  have hev := en_runs c st hinv w hen
+  unfold opRead
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize p s1 = r2 at *
+  obtain ⟨pw, S⟩ := r2
+  try dsimp only at *
+  try dsimp only at g1 g2 v2 hk g hev ⊢
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono g2 hS)
+  have hpw := v2 w hS
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p1 : (pinRow enL (S.next + 1) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word (S.next + 1)) (pushVal (WordLin.word S.next)
+      { S with next := S.next + 2, rows := [pinRow enL S.next WordLin.zero, pinRow enL (S.next + 1) WordLin.zero] ++ S.rows,
+               muls := S.muls, effects := [Effect.read en pw S.next (S.next + 1)] ++ S.effects })).effects =
+      [Effect.read en pw S.next (S.next + 1)] ++ st.effects := by simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hn := pinRow_sat0 p0 henL
+    have hn1 := pinRow_sat0 p1 henL
+    have hq : portQR w (Effect.read en pw S.next (S.next + 1)) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64, 0#64] ?_ (by simp [readOp, ESt.pushAll])
+      (by simp [readOp, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [readOp, ESt.pushAll, pushVal, g.fuel, hrel.fuel]) (by simp [readOp, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, hn, hn1]
+    · simp [readOp, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.read en pw S.next (S.next + 1)) =
+        some (.read (p.eval w), [w S.next, w (S.next + 1)]) := by
+      simp [portQR, hen1, maskOf_true, hpw]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next, w (S.next + 1)] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next, w (S.next + 1)] ?_ (by simp [readOp, ESt.pushAll, ESt.ask, hrep])
+      (by simp [readOp, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [readOp, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [readOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [readOp, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_alloc (w : Nat → BitVec 64) (c f g' : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opAlloc c f g' st) ∧ (RowsSat (opAlloc c f g' st).rows w →
+      StepSim w st (opAlloc c f g' st) (allocOp (runsW w st c) [(f.eval w, g'.eval w)])) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨i2, g2, v2⟩ := materialize_spec f _ i1
+  obtain ⟨_, g3, v3⟩ := materialize_spec g' _ i2
+  have hk := ((enable_keep c st).trans (materialize_keep f (enable c st).2)).trans
+    (materialize_keep g' (materialize f (enable c st).2).2)
+  have g := (g1.trans g2).trans g3
+  have hev := en_runs c st hinv w hen
+  unfold opAlloc
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize f s1 = r2 at *
+  obtain ⟨fw, s2⟩ := r2
+  try dsimp only at *
+  generalize materialize g' s2 = r3 at *
+  obtain ⟨gw, S⟩ := r3
+  try dsimp only at g1 g2 g3 v2 v3 hk g hev ⊢
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono (g2.trans g3) hS)
+  have hfw := v2 w (RowsSat.mono g3 hS)
+  have hgw := v3 w hS
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word S.next)
+      { S with next := S.next + 1, rows := [pinRow enL S.next WordLin.zero] ++ S.rows, muls := S.muls,
+               effects := [Effect.alloc en S.next [(S.next, fw, gw)]] ++ S.effects }).effects =
+      [Effect.alloc en S.next [(S.next, fw, gw)]] ++ st.effects := by simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hn := pinRow_sat0 p0 henL
+    have hq : portQR w (Effect.alloc en S.next [(S.next, fw, gw)]) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64] ?_ (by simp [allocOp, ESt.push, ESt.pushAll])
+      (by simp [allocOp, ESt.push, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [allocOp, ESt.push, ESt.pushAll, pushVal, g.fuel, hrel.fuel]) (by simp [allocOp, ESt.push, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, hn]
+    · simp [allocOp, ESt.push, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.alloc en S.next [(S.next, fw, gw)]) =
+        some (.alloc [(f.eval w, g'.eval w)], [w S.next]) := by
+      simp [portQR, hen1, maskOf_true, hfw, hgw]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next] ?_ (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hrep])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_trap (w : Nat → BitVec 64) (c : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opTrap c st) ∧ (RowsSat (opTrap c st).rows w →
+      StepSim w st (opTrap c st) (trapOp (runsW w st c))) := by
+  obtain ⟨_, g1, _⟩ := enable_spec c st hinv
+  have hk := enable_keep c st
+  have hev := en_runs c st hinv w hen
+  unfold opTrap trapState
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, S⟩ := r1
+  try dsimp only at *
+  try dsimp only at g1 hk hev ⊢
+  refine ⟨⟨fun r h => List.mem_append_right _ (g1.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨_, henL⟩ := hev hS
+  have ht : w S.next = enL.eval w &&& 2#64 := by
+    have := (WordAndRow.sat_iff _ w).mp (hr _ List.mem_cons_self)
+    simpa using this.symm
+  refine ⟨[], by simp [g1.effects], fun es T hrel hrs => ?_⟩
+  simp only [List.reverse_nil, List.filterMap_nil, List.map_nil, List.nil_append] at hrs
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at henL
+    rw [henL, maskOf_false, BitVec.zero_and] at ht
+    refine ⟨rel_mk hrel [] (by simp [g1.effects]) [] (by simp [hk.1]) (by simp [trapOp])
+      (by simp [trapOp, WordLin.eval_xorC, ht, g1.status, hrel.status]) (by simp [trapOp, g1.fuel, hrel.fuel])
+      (by simp [trapOp]), by simp [trapOp, hrs]⟩
+  | true =>
+    rw [hb] at henL
+    rw [henL, maskOf_true, BitVec.allOnes_and] at ht
+    have h0 := runs_status hb
+    refine ⟨rel_mk hrel [] (by simp [g1.effects]) [] (by simp [hk.1]) (by simp [trapOp])
+      (by simp [trapOp, WordLin.eval_xorC, ht, g1.status, h0]) (by simp [trapOp, g1.fuel, hrel.fuel])
+      (by simp [trapOp]), by simp [trapOp, hrs]⟩
+
+theorem sim_hashRead (w : Nat → BitVec 64) (c p : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opHashRead c p st) ∧ (RowsSat (opHashRead c p st).rows w →
+      StepSim w st (opHashRead c p st) (hashReadOp (runsW w st c) (p.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨i2, g2, v2⟩ := materialize_spec p _ i1
+  obtain ⟨_, g3, v3⟩ := materialize_spec ((WordLin.word (materialize p (enable c st).2).1).xorC
+    (WordLin.const 1#64)) _ i2
+  have hk := ((enable_keep c st).trans (materialize_keep p (enable c st).2)).trans
+    (materialize_keep ((WordLin.word (materialize p (enable c st).2).1).xorC (WordLin.const 1#64))
+      (materialize p (enable c st).2).2)
+  have g := (g1.trans g2).trans g3
+  have hev := en_runs c st hinv w hen
+  unfold opHashRead
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize p s1 = r2 at *
+  obtain ⟨pw, s2⟩ := r2
+  try dsimp only at *
+  generalize materialize ((WordLin.word pw).xorC (WordLin.const 1#64)) s2 = r3 at *
+  obtain ⟨p1w, S⟩ := r3
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono (g2.trans g3) hS)
+  have hpw := v2 w (RowsSat.mono g3 hS)
+  have hp1w := v3 w hS
+  simp only [WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_const, hpw] at hp1w
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p1 : (pinRow enL (S.next + 1) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p2 : (pinRow enL (S.next + 2) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p3 : (pinRow enL (S.next + 3) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word (S.next + 3)) <| pushVal (WordLin.word (S.next + 2)) <|
+      pushVal (WordLin.word (S.next + 1)) <| pushVal (WordLin.word S.next)
+      { S with next := S.next + 4,
+               rows := [pinRow enL S.next WordLin.zero, pinRow enL (S.next + 1) WordLin.zero,
+                        pinRow enL (S.next + 2) WordLin.zero, pinRow enL (S.next + 3) WordLin.zero] ++ S.rows,
+               muls := S.muls,
+               effects := [Effect.read en p1w (S.next + 2) (S.next + 3), Effect.read en pw S.next (S.next + 1)] ++
+                 S.effects }).effects =
+      [Effect.read en p1w (S.next + 2) (S.next + 3), Effect.read en pw S.next (S.next + 1)] ++ st.effects := by
+    simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hq : ∀ a f s, portQR w (Effect.read en a f s) = none := by
+      intro a f s; simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64, 0#64, 0#64, 0#64] ?_ (by simp [hashReadOp, ESt.pushAll])
+      (by simp [hashReadOp, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [hashReadOp, ESt.pushAll, pushVal, g.fuel, hrel.fuel]) (by simp [hashReadOp, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, pinRow_sat0 p0 henL, pinRow_sat0 p1 henL, pinRow_sat0 p2 henL, pinRow_sat0 p3 henL]
+    · simp [hashReadOp, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq0 : portQR w (Effect.read en pw S.next (S.next + 1)) =
+        some (.read (p.eval w), [w S.next, w (S.next + 1)]) := by simp [portQR, hen1, maskOf_true, hpw]
+    have hq1 : portQR w (Effect.read en p1w (S.next + 2) (S.next + 3)) =
+        some (.read (p.eval w ^^^ 1#64), [w (S.next + 2), w (S.next + 3)]) := by
+      simp [portQR, hen1, maskOf_true, hp1w]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.filterMap_cons, hq0, hq1,
+      List.filterMap_nil, List.map_cons, List.map_nil] at hrs
+    have hrep : es.reply = [w S.next, w (S.next + 1)] := by simp [ESt.reply, hrs]
+    have hrep1 : (es.ask (.read (p.eval w))).reply = [w (S.next + 2), w (S.next + 3)] := by
+      simp [ESt.reply, ESt.ask, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)] ?_
+      (by simp only [hashReadOp, ↓reduceIte, ESt.pushAll, hrep1]; simp [ESt.ask, hrep])
+      (by simp [hashReadOp, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [hashReadOp, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [hashReadOp, ESt.pushAll, ESt.ask, ESt.reply, hq0, hq1, hrs]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [hashReadOp, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_hashAlloc (w : Nat → BitVec 64) (c l0 l1 l2 l3 : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opHashAlloc c [l0, l1, l2, l3] st) ∧ (RowsSat (opHashAlloc c [l0, l1, l2, l3] st).rows w →
+      StepSim w st (opHashAlloc c [l0, l1, l2, l3] st)
+        (allocOp (runsW w st c) [(l0.eval w, l1.eval w), (l2.eval w, l3.eval w)])) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨_, g2⟩ := matList_spec [l0, l1, l2, l3] _ i1
+  have hmv := matList_val [l0, l1, l2, l3] _ i1 w
+  have hk := (enable_keep c st).trans (matList_keep [l0, l1, l2, l3] (enable c st).2)
+  have g := g1.trans g2
+  have hev := en_runs c st hinv w hen
+  unfold opHashAlloc
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize matList [l0, l1, l2, l3] s1 = r2 at *
+  obtain ⟨vw, S⟩ := r2
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono g2 hS)
+  have hv := hmv hS
+  have hlen : vw.length = 4 := by simpa using congrArg List.length hv
+  rcases vw with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | ⟨a4, t⟩⟩⟩⟩⟩ <;> simp at hlen
+  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hv
+  obtain ⟨h0, h1, h2, h3⟩ := hv
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word S.next)
+      { S with next := S.next + 2,
+               rows := [pinRow enL S.next WordLin.zero,
+                        WordAndRow.eqLin (WordLin.word (S.next + 1)) ((WordLin.word S.next).xorC (WordLin.const 1#64))] ++
+                 S.rows,
+               muls := S.muls,
+               effects := [Effect.alloc en S.next [(S.next, a0, a1), (S.next + 1, a2, a3)]] ++ S.effects }).effects =
+      [Effect.alloc en S.next [(S.next, a0, a1), (S.next + 1, a2, a3)]] ++ st.effects := by
+    simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.alloc en S.next [(S.next, a0, a1), (S.next + 1, a2, a3)]) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64] ?_ (by simp [allocOp, ESt.push, ESt.pushAll])
+      (by simp [allocOp, ESt.push, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [allocOp, ESt.push, ESt.pushAll, pushVal, g.fuel, hrel.fuel]) (by simp [allocOp, ESt.push, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, pinRow_sat0 p0 henL]
+    · simp [allocOp, ESt.push, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.alloc en S.next [(S.next, a0, a1), (S.next + 1, a2, a3)]) =
+        some (.alloc [(l0.eval w, l1.eval w), (l2.eval w, l3.eval w)], [w S.next]) := by
+      simp [portQR, hen1, maskOf_true, h0, h1, h2, h3]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next] ?_ (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hrep])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [allocOp, ESt.push, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_hash (w : Nat → BitVec 64) (c : WordLin) (ins : List WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opHash c ins st) ∧ (RowsSat (opHash c ins st).rows w →
+      StepSim w st (opHash c ins st) (hashOp (runsW w st c) (ins.map fun l => l.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨_, g2⟩ := matList_spec ins _ i1
+  have hmv := matList_val ins _ i1 w
+  have hk := (enable_keep c st).trans (matList_keep ins (enable c st).2)
+  have g := g1.trans g2
+  have hev := en_runs c st hinv w hen
+  unfold opHash
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize matList ins s1 = r2 at *
+  obtain ⟨iw, S⟩ := r2
+  try dsimp only at *
+  simp only [List.foldl_cons, List.foldl_nil, List.map_cons, List.map_nil]
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono g2 hS)
+  have hv := hmv hS
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p1 : (pinRow enL (S.next + 1) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p2 : (pinRow enL (S.next + 2) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p3 : (pinRow enL (S.next + 3) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word (S.next + 3)) <| pushVal (WordLin.word (S.next + 2)) <|
+      pushVal (WordLin.word (S.next + 1)) <| pushVal (WordLin.word S.next)
+      { S with next := S.next + 4,
+               rows := [pinRow enL S.next WordLin.zero, pinRow enL (S.next + 1) WordLin.zero,
+                        pinRow enL (S.next + 2) WordLin.zero, pinRow enL (S.next + 3) WordLin.zero] ++ S.rows,
+               muls := S.muls,
+               effects := [Effect.hash en iw [S.next, S.next + 1, S.next + 2, S.next + 3]] ++ S.effects }).effects =
+      [Effect.hash en iw [S.next, S.next + 1, S.next + 2, S.next + 3]] ++ st.effects := by
+    simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.hash en iw [S.next, S.next + 1, S.next + 2, S.next + 3]) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64, 0#64, 0#64, 0#64] ?_ (by simp [hashOp, ESt.pushAll])
+      (by simp [hashOp, ESt.pushAll, pushVal, g.status, hrel.status])
+      (by simp [hashOp, ESt.pushAll, pushVal, g.fuel, hrel.fuel]) (by simp [hashOp, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, pinRow_sat0 p0 henL, pinRow_sat0 p1 henL, pinRow_sat0 p2 henL, pinRow_sat0 p3 henL]
+    · simp [hashOp, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.hash en iw [S.next, S.next + 1, S.next + 2, S.next + 3]) =
+        some (.hash (ins.map fun l => l.eval w), [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)]) := by
+      simp [portQR, hen1, maskOf_true, hv]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)] ?_
+      (by simp [hashOp, ESt.pushAll, ESt.ask, hrep])
+      (by simp [hashOp, ESt.pushAll, ESt.ask, pushVal, g.status, hrel.status])
+      (by simp [hashOp, ESt.pushAll, ESt.ask, pushVal, g.fuel, hrel.fuel])
+      (by simp [hashOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [hashOp, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_call (w : Nat → BitVec 64) (c k a0 a1 : WordLin) (st : RSt) (hinv : Inv cost st)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opCall c k a0 a1 st) ∧ (RowsSat (opCall c k a0 a1 st).rows w →
+      StepSim w st (opCall c k a0 a1 st) (callOp (runsW w st c) (k.eval w) (a0.eval w) (a1.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨i2, g2, v2⟩ := materialize_spec k _ i1
+  obtain ⟨i3, g3, v3⟩ := materialize_spec a0 _ i2
+  obtain ⟨i4, g4, v4⟩ := materialize_spec a1 _ i3
+  obtain ⟨_, g5, v5⟩ := materialize_spec (materialize a1 (materialize a0 (materialize k (enable c st).2).2).2).2.fuel _ i4
+  have hk := ((((enable_keep c st).trans (materialize_keep k _)).trans (materialize_keep a0 _)).trans
+    (materialize_keep a1 _)).trans
+    (materialize_keep (materialize a1 (materialize a0 (materialize k (enable c st).2).2).2).2.fuel _)
+  have g := (((g1.trans g2).trans g3).trans g4).trans g5
+  have gf4 := (((g1.trans g2).trans g3).trans g4).fuel
+  have hev := en_runs c st hinv w hen
+  unfold opCall callState
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize k s1 = r2 at *
+  obtain ⟨kw, s2⟩ := r2
+  try dsimp only at *
+  generalize materialize a0 s2 = r3 at *
+  obtain ⟨a0w, s3⟩ := r3
+  try dsimp only at *
+  generalize materialize a1 s3 = r4 at *
+  obtain ⟨a1w, s4⟩ := r4
+  try dsimp only at *
+  generalize materialize s4.fuel s4 = r5 at *
+  obtain ⟨fw, S⟩ := r5
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have h5 : RowsSat s4.rows w := RowsSat.mono g5 hS
+  have h4 : RowsSat s3.rows w := RowsSat.mono g4 h5
+  have h3 : RowsSat s2.rows w := RowsSat.mono g3 h4
+  have h2 : RowsSat s1.rows w := RowsSat.mono g2 h3
+  obtain ⟨hen1, henL⟩ := hev h2
+  have hkw := v2 w h3
+  have ha0 := v3 w h4
+  have ha1 := v4 w h5
+  have hfw : w fw = st.fuel.eval w := by rw [v5 w hS, gf4]
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have p1 : (pinRow enL (S.next + 1) (WordLin.word fw)).Sat w := hr _ (by simp [pushVal])
+  have p2 : (pinRow enL (S.next + 2) WordLin.zero).Sat w := hr _ (by simp [pushVal])
+  have he : (pushVal (WordLin.word S.next)
+      { S with next := S.next + 5,
+               rows := [pinRow enL S.next WordLin.zero, pinRow enL (S.next + 1) (WordLin.word fw),
+                        pinRow enL (S.next + 2) WordLin.zero,
+                        borrowRow (WordLin.word fw) (WordLin.word (S.next + 1)) (S.next + 3),
+                        WordAndRow.eqLin (WordLin.shift (S.next + 3) (.srl 63)) WordLin.zero,
+                        borrowRow WordLin.zero (WordLin.word (S.next + 2)) (S.next + 4)] ++ S.rows,
+               effects := [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2⟩] ++ S.effects,
+               ok := S.ok.xorC (WordLin.shift (S.next + 4) (.sar 63)),
+               status := S.status.xorC (WordLin.word (S.next + 2)),
+               fuel := WordLin.word (S.next + 1) }).effects =
+      [Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2⟩] ++ st.effects := by
+    simp [pushVal, g.effects]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hr0 := pinRow_sat0 p0 henL
+    have hr1 := pinRow_sat p1 henL
+    have hr2 := pinRow_sat0 p2 henL
+    simp only [WordLin.eval_word] at hr1
+    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2⟩) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel _ he [0#64] ?_ (by simp [callOp, ESt.push, ESt.pushAll])
+      (by simp [callOp, ESt.push, ESt.pushAll, pushVal, WordLin.eval_xorC, hr2, g.status, hrel.status])
+      (by simp [callOp, ESt.push, ESt.pushAll, pushVal, hr1, hfw, hrel.fuel])
+      (by simp [callOp, ESt.push, ESt.pushAll, hq]), ?_⟩
+    · simp [pushVal, hk.1, hr0]
+    · simp [callOp, ESt.push, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have h0 := runs_status hb
+    have hq : portQR w (Effect.call ⟨en, kw, a0w, a1w, fw, S.next, S.next + 1, S.next + 2⟩) =
+        some (.call (k.eval w) (a0.eval w) (a1.eval w) es.fuel, [w S.next, w (S.next + 1), w (S.next + 2)]) := by
+      simp [portQR, hen1, maskOf_true, hkw, ha0, ha1, hfw, hrel.fuel]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next, w (S.next + 1), w (S.next + 2)] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel _ he [w S.next] ?_ (by simp [callOp, ESt.push, ESt.pushAll, ESt.ask, hrep])
+      (by simp [callOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, WordLin.eval_xorC, g.status, h0, hrep])
+      (by simp [callOp, ESt.push, ESt.pushAll, ESt.ask, pushVal, hrep])
+      (by simp [callOp, ESt.push, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [pushVal, hk.1]
+    · simp [callOp, ESt.push, ESt.pushAll, ESt.ask, hrs]
+
+theorem lift {w : Nat → BitVec 64} {st s' : RSt} {f g : ESt → ESt}
+    (h : Mono st s' ∧ (RowsSat s'.rows w → StepSim w st s' f)) (hfg : ∀ es, Rel w st es → f es = g es) :
+    Mono st s' ∧ (RowsSat s'.rows w → MulsSat s'.muls w → StepSim w st s' g) :=
+  ⟨h.1, fun hr _ => (h.2 hr).congr hfg⟩
+
+/-- **One operation.** The compiler's step and the evaluator's step agree. -/
+theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (stepOp st op) ∧ (RowsSat (stepOp st op).rows w → MulsSat (stepOp st op).muls w →
+      StepSim w st (stepOp st op) (fun es => estep es op)) := by
+  cases op with
+  | const c =>
+    exact lift (sim_push_core w st st ⟨rfl, rfl⟩ (fun _ h => h) rfl rfl rfl _ c fun _ => WordLin.eval_const _ _)
+      fun es _ => rfl
+  | xor a b =>
+    exact lift (sim_push_core w st st ⟨rfl, rfl⟩ (fun _ h => h) rfl rfl rfl _ _ fun _ => WordLin.eval_xorC _ _ _)
+      fun es hrel => by simp only [estep, hrel.val]
+  | not a =>
+    exact lift (sim_push_core w st st ⟨rfl, rfl⟩ (fun _ h => h) rfl rfl rfl _ _ fun _ => WordLin.eval_notC _ _)
+      fun es hrel => by simp only [estep, hrel.val]
+  | and a b => exact lift (sim_and w _ _ st) fun es hrel => by simp only [estep, hrel.val]
+  | or a b => exact lift (sim_or w _ _ st) fun es hrel => by simp only [estep, hrel.val]
+  | shift a op => exact lift (sim_shift w _ op st hinv) fun es hrel => by simp only [estep, hrel.val]
+  | add a b => exact lift (sim_add w false _ _ st hinv) fun es hrel => by simp only [estep, hrel.val, Bool.false_eq_true, ↓reduceIte]
+  | sub a b => exact lift (sim_add w true _ _ st hinv) fun es hrel => by simp only [estep, hrel.val, ↓reduceIte]
+  | mul a b =>
+    obtain ⟨hm, hs⟩ := sim_mul w (val st a) (val st b) st hinv
+    exact ⟨hm, fun hr hmu => (hs hr hmu).congr fun es hrel => by simp only [estep, hrel.val]⟩
+  | ltu a b => exact lift (sim_ltu w _ _ st) fun es hrel => by simp only [estep, hrel.val]
+  | isZero a => exact lift (sim_zero w true _ st) fun es hrel => by simp only [estep, hrel.val, ↓reduceIte]
+  | neZero a => exact lift (sim_zero w false _ st) fun es hrel => by simp only [estep, hrel.val, Bool.false_eq_true, ↓reduceIte]
+  | bit0 a => exact lift (sim_bit0 w _ st hinv) fun es hrel => by simp only [estep, hrel.val]
+  | mux m t f => exact lift (sim_mux w _ _ _ st hinv) fun es hrel => by simp only [estep, hrel.val]
+  | trap c => exact lift (sim_trap w _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
+  | consRead c p => exact lift (sim_read w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | consAlloc c f g => exact lift (sim_alloc w _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | hashRead c p => exact lift (sim_hashRead w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | hashAlloc c v0 v1 v2 v3 => exact lift (sim_hashAlloc w _ _ _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | hash c ins => exact lift (sim_hash w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, List.map_map, Function.comp_def, hrel.val]
+  | call c k a0 a1 => exact lift (sim_call w _ _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+
+/-- **A program.** The fold of the compiler and the fold of the evaluator agree. -/
+theorem fold_sim (w : Nat → BitVec 64) (hen : w wEn = BitVec.allOnes 64) :
+    ∀ (ops : List SOp) (st : RSt), Inv cost st →
+      Mono st (ops.foldl stepOp st) ∧
+      (RowsSat (ops.foldl stepOp st).rows w → MulsSat (ops.foldl stepOp st).muls w →
+        StepSim w st (ops.foldl stepOp st) (fun es => ops.foldl estep es))
+  | [], st, _ => ⟨⟨fun _ h => h, fun _ h => h⟩, fun _ _ =>
+      ⟨[], by simp, fun es T hrel hrs => ⟨hrel, by simpa using hrs⟩⟩⟩
+  | op :: ops, st, hinv => by
+    obtain ⟨m1, s1⟩ := step_sim w st op hinv hen
+    obtain ⟨m2, s2⟩ := fold_sim w hen ops (stepOp st op) (good_step st op hinv)
+    refine ⟨m1.trans m2, fun hr hm => ?_⟩
+    have hr1 : RowsSat (stepOp st op).rows w := fun r h => hr r (m2.1 r h)
+    have hm1 : MulsSat (stepOp st op).muls w := fun m h => hm m (m2.2 m h)
+    obtain ⟨E, he, hE⟩ := s1 hr1 hm1
+    obtain ⟨D, hd, hD⟩ := s2 hr hm
+    refine ⟨D ++ E, by rw [List.foldl_cons, hd, he, List.append_assoc], fun es T hrel hrs => ?_⟩
+    have hrs' : es.rs = (E.reverse.filterMap (portQR w)).map Prod.snd ++
+        ((D.reverse.filterMap (portQR w)).map Prod.snd ++ T) := by
+      rw [hrs, List.reverse_append, List.filterMap_append, List.map_append, List.append_assoc]
+    obtain ⟨hrel1, hrs1⟩ := hE es _ hrel hrs'
+    exact hD (estep es op) T hrel1 hrs1
+
+/-- **The preamble.** The lane's start is the evaluator's start on its inputs. -/
+theorem init_rel (src : SemSrc) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hr : RowsSat (initSt src.regionId src.cost).rows w) (rs : List Reply) :
+    Rel w (initSt src.regionId src.cost) (einit src (w wArg0) (w wArg1) (w wFuelIn) rs) := by
+  obtain ⟨_, _, _, hbit, _, _⟩ := preamble_rows_sound src.regionId src.cost h64 w hr
+  have r1 : (borrowRow (WordLin.word wFuelIn) (WordLin.const (BitVec.ofNat 64 src.cost)) wFuelScan).Sat w :=
+    hr _ (by simp [initSt, preambleRows])
+  have hB := borrowRow_sat r1
+  simp only [WordLin.eval_word, WordLin.eval_const] at hB
+  have hd := borrow64_diff hB
+  refine ⟨by simp [initSt, einit], ?_, ?_, by simp [initSt, einit]⟩
+  · simp only [initSt, einit, WordLin.eval_shift, eval_srl63, hbit]
+  · simp only [initSt, einit, fuel0, WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_const, WordLin.eval_shift,
+      eval_sll1]
+    exact hd
+
+/-- **Refinement.** For every source program and every assignment satisfying its compiled circuit
+with an enabled lane: run on the lane's `(arg0, arg1, fuel_in)` and on the replies its enabled ports
+hold, the evaluator returns the lane's `ret0`, `fuel_out` and `status` words, and its log of
+`(query, reply)` pairs is exactly the lane's enabled ports in program order, each with the query
+its words name and the reply its oracle words hold. -/
+theorem compile_refines (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hen : w wEn = BitVec.allOnes 64) :
+    evalSrc src (w wArg0) (w wArg1) (w wFuelIn) (((compile src).effects.filterMap (portQR w)).map Prod.snd) =
+      { ret := w (compile src).ret0Word, fuelOut := w (compile src).fuelOutWord,
+        status := w (compile src).statusWord, log := (compile src).effects.filterMap (portQR w) } := by
+  obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
+  have hrR : RowsSat (runOps src).rows w := RowsSat.mono hg hs
+  have hmR : MulsSat (runOps src).muls w := fun m hm =>
+    hsat.2 m (List.mem_reverse.mpr (by rw [(materialize_keep (runOps src).status (runOps src)).2]; exact hm))
+  obtain ⟨hmono, hfold⟩ := fold_sim w hen src.ops (initSt src.regionId src.cost) (inv_init _ _ h1 h64)
+  obtain ⟨D, hD, hsim⟩ := hfold hrR hmR
+  have hce : (compile src).effects = (runOps src).effects.reverse := by
+    show (materialize (runOps src).status (runOps src)).2.effects.reverse = _
+    rw [hg.effects]
+  have hDr : (runOps src).effects = D := by
+    have : (runOps src).effects = D ++ [] := hD
+    rw [this, List.append_nil]
+  have hinit := init_rel src h64 w (fun r h => hrR r (hmono.1 r h))
+    (((compile src).effects.filterMap (portQR w)).map Prod.snd)
+  obtain ⟨hrel0, _⟩ := hsim _ [] hinit (by simp [einit, hce, hDr])
+  have hrel : Rel w (runOps src) (src.ops.foldl estep (einit src (w wArg0) (w wArg1) (w wFuelIn)
+      (((compile src).effects.filterMap (portQR w)).map Prod.snd))) := hrel0
+  obtain ⟨e1, e2, e3⟩ := compile_epilogue_sound src h1 h64 w hsat
+  have hV := hrel.val src.ret
+  have hS := hrel.status
+  have hF := hrel.fuel
+  have hL := hrel.log
+  simp only [evalSrc]
+  generalize src.ops.foldl estep (einit src (w wArg0) (w wArg1) (w wFuelIn)
+    (((compile src).effects.filterMap (portQR w)).map Prod.snd)) = es at hV hS hF hL
+  rw [e3, e2, e1, hce, ← hL, ← hS, ← hF, ← hV]
+  simp [hen]
+
+/-! ## 5. The books: what an accepted trace means -/
+
+open PanZk.Zkvm.ExecLookup (Lane Derives exec_lookup_derives)
+
+/-- An activation record `(region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. -/
+structure SRec where
+  region : BitVec 64
+  arg0 : BitVec 64
+  arg1 : BitVec 64
+  fuelIn : BitVec 64
+  ret : BitVec 64
+  fuelOut : BitVec 64
+  status : BitVec 64
+  deriving DecidableEq, Repr
+
+/-- The record held by the 8 words `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`. -/
+def recOfVals (vs : List (BitVec 64)) : SRec :=
+  ⟨vs.getD 1 0#64, vs.getD 2 0#64, vs.getD 3 0#64, vs.getD 4 0#64, vs.getD 5 0#64, vs.getD 6 0#64, vs.getD 7 0#64⟩
+
+/-- The callee record of a logged call. -/
+def callRec (qr : Query × Reply) : Option SRec :=
+  match qr.1 with
+  | .call k a0 a1 f => some ⟨k, a0, a1, f, qr.2.getD 0 0#64, qr.2.getD 1 0#64, qr.2.getD 2 0#64⟩
+  | _ => none
+
+/-- A reply the heap and the sponge allow: a read returns the cell's pair, an allocation a pointer
+`p` whose cells `p ^ i` hold the pairs written, a hash outputs the sponge allows on its inputs.
+Calls are answered by records (`Runs`). -/
+def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) :
+    Query × Reply → Prop
+  | (.read cell, r) => r = [(heap cell).1, (heap cell).2]
+  | (.alloc cells, r) => ∃ p, r = [p] ∧ ∀ (i : Nat) (c : BitVec 64 × BitVec 64), cells[i]? = some c →
+      heap (p ^^^ BitVec.ofNat 64 i) = c
+  | (.hash ins, r) => sponge (ins ++ r)
+  | (.call .., _) => True
+
+/-- **A region of a book runs.** Record `r` is a run of the book's region named by `r.region`
+on `(arg0, arg1, fuel_in)`: for some replies, the evaluator returns `r`'s `ret0`, `fuel_out` and
+`status`, its call queries are answered by `calls` in order, and every other query by the heap and
+the sponge. -/
+def Runs (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (r : SRec) (calls : List SRec) : Prop :=
+  ∃ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = r.region ∧ ∃ rs : List Reply,
+    (evalSrc src r.arg0 r.arg1 r.fuelIn rs).ret = r.ret ∧
+    (evalSrc src r.arg0 r.arg1 r.fuelIn rs).fuelOut = r.fuelOut ∧
+    (evalSrc src r.arg0 r.arg1 r.fuelIn rs).status = r.status ∧
+    (evalSrc src r.arg0 r.arg1 r.fuelIn rs).log.filterMap callRec = calls ∧
+    ∀ q ∈ (evalSrc src r.arg0 r.arg1 r.fuelIn rs).log, ReplyOk heap sponge q
+
+/-- **The big-step semantics of a book** over a heap and a sponge: a record derives when its
+region runs with calls that derive (a finite derivation). An allocation may return any cell that
+holds its pairs, so this is a relation, not a function. -/
+def BookSem (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) :
+    SRec → Prop :=
+  Derives (Runs b heap sponge)
+
+/-- The calls of a lane: the records its enabled exec ports read, in order. -/
+def laneCalls (r : CompiledSemRegion) (w : Nat → BitVec 64) : List SRec :=
+  (r.execPorts.filter (fun p => (w p.en).getLsbD 0)).map (fun p => recOfVals (p.vals.map w))
+
+/-- The logged calls are the enabled exec ports' records. -/
+theorem calls_of_ports (w : Nat → BitVec 64) :
+    ∀ effs : List Effect, (∀ cp, Effect.call cp ∈ effs → IsMaskV (w cp.en)) →
+      (effs.filterMap (portQR w)).filterMap callRec =
+        ((effs.flatMap Effect.execPorts).filter (fun p => (w p.en).getLsbD 0)).map (fun p => recOfVals (p.vals.map w))
+  | [], _ => rfl
+  | e :: effs, h => by
+    have ih := calls_of_ports w effs (fun cp hc => h cp (List.mem_cons_of_mem _ hc))
+    cases e with
+    | call cp =>
+      rcases h cp List.mem_cons_self with h0 | h1
+      · simp [portQR, h0, Effect.execPorts, ih]
+      · simp [portQR, h1, Effect.execPorts, callRec, recOfVals, ih]
+    | read en a f s =>
+      by_cases hc : w en = BitVec.allOnes 64
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
+        simpa [Effect.execPorts] using ih
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
+        simpa [Effect.execPorts] using ih
+    | alloc en ptr cells =>
+      by_cases hc : w en = BitVec.allOnes 64
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
+        simpa [Effect.execPorts] using ih
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
+        simpa [Effect.execPorts] using ih
+    | hash en ins outs =>
+      by_cases hc : w en = BitVec.allOnes 64
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
+        simpa [Effect.execPorts] using ih
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
+        simpa [Effect.execPorts] using ih
+    | mul a b lo hi => simp [List.filterMap_cons, portQR, Effect.execPorts, ih]
+
+/-- Every logged query's reply is one the heap and the sponge allow, when every enabled arena port
+reads the heap and every enabled hash port is a sponge instance. -/
+theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (hArena : ∀ p ∈ (compile src).arenaPorts, (w p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map w = [(heap (w a)).1, (heap (w a)).2])
+    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w)) :
+    ∀ q ∈ (compile src).effects.filterMap (portQR w), ReplyOk heap sponge q := by
+  have hcells := (compile_ports_sound src h1 h64 w hsat).2
+  intro q hq
+  obtain ⟨e, he, hqe⟩ := List.mem_filterMap.mp hq
+  have hall : (BitVec.allOnes 64 : BitVec 64).getLsbD 0 = true := by decide
+  cases e with
+  | call cp =>
+    simp only [portQR] at hqe; split at hqe
+    · cases hqe; trivial
+    · cases hqe
+  | read en a f s =>
+    simp only [portQR] at hqe; split at hqe
+    · rename_i hc; cases hqe
+      obtain ⟨a', ha', hv⟩ := hArena _ (mem_arenaPorts.mpr (Or.inl ⟨_, _, _, _, he, rfl⟩)) (by rw [hc]; exact hall)
+      cases ha'
+      simpa [ReplyOk] using hv
+    · cases hqe
+  | alloc en ptr cells =>
+    simp only [portQR] at hqe; split at hqe
+    · rename_i hc; cases hqe
+      refine ⟨w ptr, rfl, fun i c hic => ?_⟩
+      simp only [List.getElem?_map, Option.map_eq_some_iff] at hic
+      obtain ⟨cell, hcell, rfl⟩ := hic
+      have hmem : cell ∈ cells := List.mem_of_getElem? hcell
+      obtain ⟨a', ha', hv⟩ := hArena _ (mem_arenaPorts.mpr (Or.inr ⟨_, _, _, _, he, hmem, rfl⟩)) (by rw [hc]; exact hall)
+      cases ha'
+      simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hv
+      rw [← hcells _ _ _ he i cell hcell, Prod.ext_iff]
+      exact ⟨hv.1.symm, hv.2.symm⟩
+    · cases hqe
+  | hash en ins outs =>
+    simp only [portQR] at hqe; split at hqe
+    · rename_i hc; cases hqe
+      have := hHash _ (mem_hashPorts.mpr ⟨_, _, _, he, rfl⟩) (by rw [hc]; exact hall)
+      simpa [ReplyOk] using this
+    · cases hqe
+  | mul a b lo hi => simp [portQR] at hqe
+
+/-- The words of a lane's record. -/
+theorem recOfVals_record (r : CompiledSemRegion) (w : Nat → BitVec 64) :
+    recOfVals (r.record.map w) =
+      ⟨w wRegion, w wArg0, w wArg1, w wFuelIn, w r.ret0Word, w r.fuelOutWord, w r.statusWord⟩ := rfl
+
+/-- **An enabled lane of a compiled book region runs.** -/
+theorem lane_runs (b : SemBook) (src : SemSrc) (hsrc : src ∈ b.srcs) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hen : w wEn = BitVec.allOnes 64)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (hArena : ∀ p ∈ (compile src).arenaPorts, (w p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map w = [(heap (w a)).1, (heap (w a)).2])
+    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w)) :
+    Runs b heap sponge (recOfVals ((compile src).record.map w)) (laneCalls (compile src) w) := by
+  have href := compile_refines src h1 h64 w hsat hen
+  obtain ⟨hmono, _⟩ := fold_sim w hen src.ops (initSt src.regionId src.cost) (inv_init _ _ h1 h64)
+  obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
+  have hpre : RowsSat (preambleRows src.regionId src.cost) w :=
+    fun r h => hs r (hg.rows r (hmono.1 r h))
+  have hreg := (preamble_rows_sound src.regionId src.cost h64 w hpre).2.1
+  have hmask : ∀ cp, Effect.call cp ∈ (compile src).effects → IsMaskV (w cp.en) :=
+    fun cp hc => (compile_effOk src h1 h64 w hsat _ hc).1.1
+  rw [recOfVals_record]
+  refine ⟨src, hsrc, hreg.symm, ((compile src).effects.filterMap (portQR w)).map Prod.snd, ?_⟩
+  simp only [href, true_and]
+  exact ⟨calls_of_ports w _ hmask, log_ok src h1 h64 w hsat heap sponge hArena hHash⟩
+
+/-- **Soundness of an accepted `sem_vm` trace.** Take the lanes of a book's regions, each an
+assignment satisfying its region's compiled circuit. Assume what the three pointer links and the
+sponge give: every enabled exec port's words are some lane's record (`hExec`), every enabled arena
+port reads the cell of one heap (`hArena`), and every enabled hash port is an instance the sponge
+allows (`hHash`). Then every enabled lane's record is in the big-step semantics of the book. -/
+theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
+    (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2)) :
+    ∀ l ∈ lanes, l.2 wEn = BitVec.allOnes 64 →
+      BookSem b heap sponge (recOfVals ((compile l.1).record.map l.2)) := by
+  let G : SemSrc × (Nat → BitVec 64) → Lane SRec := fun l =>
+    ⟨decide (l.2 wEn = BitVec.allOnes 64), recOfVals ((compile l.1).record.map l.2), laneCalls (compile l.1) l.2⟩
+  have hall : (BitVec.allOnes 64 : BitVec 64).getLsbD 0 = true := by decide
+  have key := exec_lookup_derives (fun r : SRec => r.fuelIn.toNat) (Runs b heap sponge) (lanes.map G)
+    (fun a ha hen => by
+      obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
+      have hen' : l.2 wEn = BitVec.allOnes 64 := by simpa [G] using hen
+      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨c1, c64⟩ := hcost _ hsrc
+      exact lane_runs b l.1 hsrc c1 c64 l.2 hsat hen' heap sponge (hArena l hl) (hHash l hl))
+    (fun a ha hen c hc => by
+      obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
+      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨c1, c64⟩ := hcost _ hsrc
+      simp only [G, laneCalls, List.mem_map, List.mem_filter] at hc
+      obtain ⟨p, ⟨hp, hpen⟩, rfl⟩ := hc
+      obtain ⟨cp, hcp, rfl⟩ := mem_execPorts.mp hp
+      have := compile_calls_fuel_strict l.1 c1 c64 l.2 hsat cp hcp hpen
+      simpa [G, recOfVals, CompiledSemRegion.record] using this)
+    (fun a ha hen c hc => by
+      obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
+      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨c1, c64⟩ := hcost _ hsrc
+      simp only [G, laneCalls, List.mem_map, List.mem_filter] at hc
+      obtain ⟨p, ⟨hp, hpen⟩, rfl⟩ := hc
+      obtain ⟨m, hm, hv⟩ := hExec l hl p hp hpen
+      refine ⟨G m, List.mem_map.mpr ⟨m, hm, rfl⟩, ?_, by simp only [G, hv]⟩
+      obtain ⟨cp, hcp, rfl⟩ := mem_execPorts.mp hp
+      have hon := (compile_call_en l.1 c1 c64 l.2 hsat).2 cp hcp hpen
+      have h0 := congrArg (fun l => l.head?) hv
+      simp [CompiledSemRegion.record] at h0
+      simp [G, ← h0, hon.1])
+  intro l hl hen
+  exact key (G l) (List.mem_map.mpr ⟨l, hl, rfl⟩) (by simp [G, hen])
+
+/-- **The entry returns the big-step semantics.** If the entry's root call (its `en` pinned to
+`!0` by the statement) reads the record of a lane, that record, the entry's
+`(region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, is in the book's semantics. -/
+theorem entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
+    (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (we : Nat → BitVec 64) (hwe : we entryWEn = BitVec.allOnes 64)
+    (hRoot : ∃ m ∈ lanes, entryRecord.map we = (compile m.1).record.map m.2) :
+    BookSem b heap sponge (recOfVals (entryRecord.map we)) := by
+  obtain ⟨m, hm, hv⟩ := hRoot
+  have h0 := congrArg (fun l => l.head?) hv
+  simp [entryRecord, CompiledSemRegion.record, hwe] at h0
+  rw [hv]
+  exact book_sound b hcost heap sponge lanes hSat hExec hArena hHash m hm h0.symm
+
+/-- **The seven books.** `book_sound` with the cost hypothesis discharged. -/
+theorem books_sound (b : SemBook) (hb : b ∈ allSemBooks)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
+    (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2)) :
+    ∀ l ∈ lanes, l.2 wEn = BitVec.allOnes 64 →
+      BookSem b heap sponge (recOfVals ((compile l.1).record.map l.2)) :=
+  book_sound b (allSemBooks_costs b hb) heap sponge lanes hSat hExec hArena hHash
+
+/-! ## 6. Teeth: the hypotheses are satisfiable, and the heap's is load-bearing -/
+
+/-- Region 1: returns `arg0`. -/
+def idSrc : SemSrc := SP.region 1 "id" 1 SP.arg0
+
+/-- Region 0: calls region 1 on `(arg0, arg1)` and returns its answer. -/
+def callerSrc : SemSrc := SP.region 0 "caller" 1 do
+  let one ← SP.const 1#64
+  SP.call one one 0 1
+
+/-- Region 0: reads cell `arg0` and returns its first word. -/
+def rdSrc : SemSrc := SP.region 0 "rd" 1 do
+  let one ← SP.const 1#64
+  let (f, _) ← SP.consRead one 0
+  return f
+
+def tinyBook : SemBook := ⟨"tiny", .keccak256, .retWord, [callerSrc, idSrc]⟩
+def rdBook : SemBook := ⟨"rd", .keccak256, .retWord, [rdSrc]⟩
+
+def wOf (l : List (BitVec 64)) : Nat → BitVec 64 := fun i => l.getD i 0#64
+
+/-- The `id` lane on `(7, 0)` with fuel `4`: returns `7` with fuel `3`. -/
+def wId : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 7#64, 0#64, 4#64, 1#64, 3#64, BitVec.allOnes 64, 0#64, 3#64, 7#64]
+
+/-- The `caller` lane on `(7, 0)` with fuel `5`: calls `id` with fuel `4`, which returns `(7, 3, 0)`. -/
+def wCaller : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 7#64, 0#64, 5#64, 0#64, 0#64, BitVec.allOnes 64, 1#64, 4#64, 7#64, 3#64, 0#64, 3#64,
+    0#64, 0#64, 3#64, 7#64]
+
+/-- The `rd` lane on cell `42` with fuel `3`, its read answered `(999, 0)`. -/
+def wRd : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 42#64, 0#64, 3#64, 0#64, 0#64, BitVec.allOnes 64, 999#64, 0#64, 0#64, 2#64, 999#64]
+
+theorem tiny_lanes_sat :
+    (compile callerSrc).circuit.Sat wCaller ∧ (compile idSrc).circuit.Sat wId ∧ (compile rdSrc).circuit.Sat wRd := by
+  simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
+  decide +kernel
+
+/-- **`compile_refines` pins the outputs.** The `id` lane with `ret0 = 6` (its `arg0` is `7`) satisfies
+no row set of its circuit. -/
+theorem tooth_refines_rejects_wrong_ret :
+    ¬ (compile idSrc).circuit.Sat
+      (wOf [BitVec.allOnes 64, 7#64, 0#64, 4#64, 1#64, 3#64, BitVec.allOnes 64, 0#64, 3#64, 6#64]) := by
+  simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
+  decide +kernel
+
+/-- The `caller` lane's record. -/
+theorem caller_record : recOfVals ((compile callerSrc).record.map wCaller) = ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64⟩ := by
+  decide +kernel
+
+/-- **`book_sound`'s hypotheses hold for a two-lane trace.** `caller` calls `id` with fuel `4`;
+both lanes satisfy their circuits, the call port reads the `id` lane's record, and there are no
+arena or hash ports. The caller's record `(0, 7, 0, 5, 7, 3, 0)` is in the book's semantics. -/
+theorem tooth_book_sound_satisfiable :
+    BookSem tinyBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64⟩ := by
+  obtain ⟨hc, hi, _⟩ := tiny_lanes_sat
+  have h := book_sound tinyBook (by decide) (fun _ => (0#64, 0#64)) (fun _ => True)
+    [(callerSrc, wCaller), (idSrc, wId)]
+    (by
+      intro l hl
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl
+      · exact ⟨by simp [tinyBook], hc⟩
+      · exact ⟨by simp [tinyBook], hi⟩)
+    (by
+      intro l hl
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl <;> decide +kernel)
+    (by
+      intro l hl
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl <;> decide +kernel)
+    (by
+      intro l hl
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl <;> decide +kernel)
+    (callerSrc, wCaller) List.mem_cons_self rfl
+  rw [caller_record] at h
+  exact h
+
+theorem rdSrc_eq : rdSrc = ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3⟩ := by decide
+
+theorem rd_record : recOfVals ((compile rdSrc).record.map wRd) = ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64⟩ := by
+  decide +kernel
+
+/-- **The heap hypothesis is load-bearing.** The `rd` lane answers its read of cell `42` with
+`(999, 0)` and satisfies its circuit; it has no exec or hash port. If the heap holds `(999, 0)` at
+cell `42` its record (returning `999`) is in the semantics; if the heap holds `(0, 0)` there (the
+arena hypothesis fails) it is not: every run reads `0`. -/
+theorem tooth_heap_load_bearing :
+    BookSem rdBook (fun _ => (999#64, 0#64)) (fun _ => True) ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64⟩ ∧
+    ¬ BookSem rdBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64⟩ := by
+  obtain ⟨_, _, hr⟩ := tiny_lanes_sat
+  refine ⟨?_, fun h => ?_⟩
+  · have h := book_sound rdBook (by decide) (fun _ => (999#64, 0#64)) (fun _ => True) [(rdSrc, wRd)]
+      (by
+        intro l hl
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+        subst hl
+        exact ⟨by simp [rdBook], hr⟩)
+      (by
+        intro l hl
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+        subst hl; decide +kernel)
+      (by
+        intro l hl
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+        subst hl; decide +kernel)
+      (by
+        intro l hl
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+        subst hl; decide +kernel)
+      (rdSrc, wRd) List.mem_cons_self rfl
+    rw [rd_record] at h
+    exact h
+  · cases h with
+    | mk r calls hrun _ =>
+      obtain ⟨src, hsrc, _, rs, hret, _, _, _, hok⟩ := hrun
+      simp only [rdBook, List.mem_cons, List.not_mem_nil, or_false] at hsrc
+      subst hsrc
+      simp only at hret hok
+      rw [rdSrc_eq] at hret hok
+      have hlog : (evalSrc ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3⟩ 42#64 0#64 3#64 rs).log =
+          [(.read 42#64, rs.headD [])] := by
+        simp [evalSrc, einit, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
+      have h0 := hok _ (by rw [hlog]; exact List.mem_cons_self)
+      simp only [ReplyOk] at h0
+      simp [evalSrc, einit, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
+      cases rs with
+      | nil => simp at h0
+      | cons r rs' =>
+        simp only [List.headD_cons] at h0
+        subst h0
+        simp at hret
+
+end PanZk.Zkvm.SemVmRefine
+
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.compile_refines
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.book_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.entry_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.books_sound
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tiny_lanes_sat
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_refines_rejects_wrong_ret
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_heap_load_bearing

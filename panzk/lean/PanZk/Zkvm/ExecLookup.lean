@@ -21,6 +21,13 @@ then every enabled lane's `(ret, fuel_out)` and the entry's result are `evalProc
 No call id, no multiplicities; phantom (uncalled) lanes and several callers of one lane are
 allowed (`tooth_lookup_phantom_lanes`).
 
+Both are instances of `exec_lookup_derives`, which holds for any record type and any relational
+region semantics `Runs`: if every enabled lane runs, its calls name smaller fuel, and each is an
+enabled lane's record, every enabled lane's record `Derives` (a finite big-step derivation). With
+`TreeRun` of a deterministic `prog` a derivation is `evalProc` (`derives_evalProc`). The compiled
+`sem_vm` books are the relational instance: an allocation may return any cell holding its pairs,
+so their semantics is not a function (`PanZk.Zkvm.SemVmRefine.book_sound`).
+
 ## What carries the weight (sections 3–4)
 
 * **Strict descent.** `tooth_equal_fuel_cycle_forges`: with `subFuel ≤ fuelIn` a lane that calls
@@ -86,54 +93,89 @@ inductive TreeRun {K : Nat} {Val : Type} (bound : Nat) :
         (⟨callee, subArg, subFuel, retVal, retFuel⟩ :: rest) finalVal finalFuel
 
 /-- A lane of a region: its `en` bit, its record, and the records its enabled call ports read. -/
-structure Lane (K : Nat) (Val : Type) where
+structure Lane (R : Type) where
   en : Bool
-  rcd : Rec K Val
-  calls : List (Rec K Val)
+  rcd : R
+  calls : List R
   deriving DecidableEq, Repr
+
+/-- The big-step semantics of a relational region semantics `Runs` (record `r` is a run whose
+call ports read `calls`): a record derives when it runs with calls that derive. Inductive, so a
+derivation is a finite tree. -/
+inductive Derives {R : Type} (Runs : R → List R → Prop) : R → Prop where
+  | mk (r : R) (calls : List R) : Runs r calls → (∀ c ∈ calls, Derives Runs c) → Derives Runs r
+
+/-- Every call a region run makes names a fuel below the run's budget. -/
+theorem treeRun_calls_lt {K : Nat} {Val : Type} {bound : Nat} {tree : RegionTree K Val}
+    {calls : List (Rec K Val)} {v : Val} {fo : Nat} (h : TreeRun bound tree calls v fo) :
+    ∀ c ∈ calls, c.fuelIn < bound := by
+  induction h with
+  | ret => intro c hc; cases hc
+  | call _ _ _ _ _ _ _ _ _ hlt _ ih =>
+    intro c hc
+    rcases List.mem_cons.mp hc with rfl | hc
+    · exact hlt
+    · exact ih c hc
+
+/-- A region run whose calls return `evalProc` returns `evalTreeWith` of its tree. -/
+theorem treeRun_eval {K : Nat} {Val : Type} (prog : Fin K → Val → Nat → RegionTree K Val) {bound : Nat}
+    {tree : RegionTree K Val} {calls : List (Rec K Val)} {v : Val} {fo : Nat} (h : TreeRun bound tree calls v fo)
+    (hc : ∀ c ∈ calls, (c.ret, c.fuelOut) = evalProc prog c.region c.arg c.fuelIn) :
+    (v, fo) = evalTreeWith (bound := bound) (fun callee subArg subFuel _ => evalProc prog callee subArg subFuel) tree := by
+  induction h with
+  | ret v fo => rfl
+  | call callee subArg subFuel cont retVal retFuel rest fv ff hlt _ ih =>
+    have hsub := hc _ List.mem_cons_self
+    simp only [evalTreeWith, hlt, ↓reduceDIte]
+    rw [← hsub]
+    exact ih (fun c hc' => hc c (List.mem_cons_of_mem _ hc'))
+
+/-- With a deterministic semantics (`TreeRun` of `prog`), a derivation is `evalProc`. -/
+theorem derives_evalProc {K : Nat} {Val : Type} (prog : Fin K → Val → Nat → RegionTree K Val) (r : Rec K Val)
+    (h : Derives (fun r calls => TreeRun r.fuelIn (prog r.region r.arg r.fuelIn) calls r.ret r.fuelOut) r) :
+    (r.ret, r.fuelOut) = evalProc prog r.region r.arg r.fuelIn := by
+  induction h with
+  | mk r calls hrun _ ih =>
+    rw [evalProc]
+    exact treeRun_eval prog hrun ih
 
 /-! ## 2. Lookup soundness -/
 
+/-- **Every enabled lane derives.** For any record type, region semantics `Runs` and fuel
+measure: if every enabled lane runs (`hValid`), every call an enabled lane reads names a smaller
+fuel than its own (`hDesc`), and every such call is the record of an enabled lane (`hLook`, the
+link's conclusion), then every enabled lane's record derives. -/
+theorem exec_lookup_derives {R : Type} (fuel : R → Nat) (Runs : R → List R → Prop) (lanes : List (Lane R))
+    (hValid : ∀ a ∈ lanes, a.en = true → Runs a.rcd a.calls)
+    (hDesc : ∀ a ∈ lanes, a.en = true → ∀ c ∈ a.calls, fuel c < fuel a.rcd)
+    (hLook : ∀ a ∈ lanes, a.en = true → ∀ c ∈ a.calls, ∃ b ∈ lanes, b.en = true ∧ b.rcd = c) :
+    ∀ a ∈ lanes, a.en = true → Derives Runs a.rcd := by
+  have key : ∀ (f : Nat) (a : Lane R), a ∈ lanes → a.en = true → fuel a.rcd ≤ f → Derives Runs a.rcd := by
+    intro f
+    induction f using Nat.strongRecOn with
+    | ind f ih =>
+      intro a ha hen hle
+      refine Derives.mk _ _ (hValid a ha hen) fun c hc => ?_
+      obtain ⟨b, hb, hben, rfl⟩ := hLook a ha hen c hc
+      have := hDesc a ha hen _ hc
+      exact ih (fuel b.rcd) (by omega) b hb hben (Nat.le_refl _)
+  exact fun a ha hen => key _ a ha hen (Nat.le_refl _)
+
 /-- **Every enabled lane is the big-step semantics of its call.** -/
 theorem exec_lookup_lane_sound {K : Nat} {Val : Type}
-    (prog : Fin K → Val → Nat → RegionTree K Val) (lanes : List (Lane K Val))
+    (prog : Fin K → Val → Nat → RegionTree K Val) (lanes : List (Lane (Rec K Val)))
     (hValid : ∀ a ∈ lanes, a.en = true →
       TreeRun a.rcd.fuelIn (prog a.rcd.region a.rcd.arg a.rcd.fuelIn) a.calls a.rcd.ret a.rcd.fuelOut)
     (hLook : ∀ a ∈ lanes, a.en = true → ∀ c ∈ a.calls, ∃ b ∈ lanes, b.en = true ∧ b.rcd = c) :
     ∀ a ∈ lanes, a.en = true →
-      (a.rcd.ret, a.rcd.fuelOut) = evalProc prog a.rcd.region a.rcd.arg a.rcd.fuelIn := by
-  have key : ∀ (f : Nat) (a : Lane K Val), a ∈ lanes → a.en = true → a.rcd.fuelIn ≤ f →
-      (a.rcd.ret, a.rcd.fuelOut) = evalProc prog a.rcd.region a.rcd.arg a.rcd.fuelIn := by
-    intro f
-    induction f using Nat.strongRecOn with
-    | ind f ihf =>
-      intro a ha hen hle
-      have hTree : ∀ {tree : RegionTree K Val} {calls : List (Rec K Val)} {v : Val} {fo : Nat},
-          TreeRun a.rcd.fuelIn tree calls v fo →
-          (∀ c ∈ calls, ∃ b ∈ lanes, b.en = true ∧ b.rcd = c) →
-          (v, fo) = evalTreeWith (bound := a.rcd.fuelIn)
-            (fun callee subArg subFuel _ => evalProc prog callee subArg subFuel) tree := by
-        intro tree calls v fo ht
-        induction ht with
-        | ret v fo => intro _; rfl
-        | call callee subArg subFuel cont retVal retFuel rest fv ff hlt _ ih =>
-          intro hc
-          obtain ⟨b, hb, hben, hbrec⟩ := hc _ List.mem_cons_self
-          have hsub : (retVal, retFuel) = evalProc prog callee subArg subFuel := by
-            have := ihf subFuel (by omega) b hb hben (by rw [hbrec]; exact Nat.le_refl _)
-            rw [hbrec] at this
-            exact this
-          simp only [evalTreeWith, hlt, ↓reduceDIte]
-          rw [← hsub]
-          exact ih (fun c hc' => hc c (List.mem_cons_of_mem _ hc'))
-      rw [evalProc]
-      exact hTree (hValid a ha hen) (hLook a ha hen)
-  exact fun a ha hen => key _ a ha hen (Nat.le_refl _)
+      (a.rcd.ret, a.rcd.fuelOut) = evalProc prog a.rcd.region a.rcd.arg a.rcd.fuelIn := fun a ha hen =>
+  derives_evalProc prog _ (exec_lookup_derives (fun r => r.fuelIn) _ lanes hValid
+    (fun a ha hen => treeRun_calls_lt (hValid a ha hen)) hLook a ha hen)
 
 /-- **Exec lookup soundness.** The entry's root call reads the record `root` of an enabled lane;
 its `(ret, fuel_out)` is `evalProc` of `(region, arg, fuel_in)`. -/
 theorem exec_lookup_sound {K : Nat} {Val : Type}
-    (prog : Fin K → Val → Nat → RegionTree K Val) (lanes : List (Lane K Val))
+    (prog : Fin K → Val → Nat → RegionTree K Val) (lanes : List (Lane (Rec K Val)))
     (hValid : ∀ a ∈ lanes, a.en = true →
       TreeRun a.rcd.fuelIn (prog a.rcd.region a.rcd.arg a.rcd.fuelIn) a.calls a.rcd.ret a.rcd.fuelOut)
     (hLook : ∀ a ∈ lanes, a.en = true → ∀ c ∈ a.calls, ∃ b ∈ lanes, b.en = true ∧ b.rcd = c)
@@ -155,7 +197,7 @@ theorem treeRun_call_lt {K : Nat} {Val : Type} {bound : Nat} {c : Fin K} {x : Va
 
 /-- Lanes of `toothRecProg` (`sumTo 2 = 3` by mutual recursion), a phantom enabled lane nobody
 calls, and a disabled padding lane holding a garbage record. -/
-def toothLanes : List (Lane 2 Nat) :=
+def toothLanes : List (Lane (Rec 2 Nat)) :=
   [ ⟨true, ⟨0, 2, 4, 3, 0⟩, [⟨1, 2, 3, 3, 0⟩]⟩,
     ⟨true, ⟨1, 2, 3, 3, 0⟩, [⟨0, 1, 2, 1, 0⟩]⟩,
     ⟨true, ⟨0, 1, 2, 1, 0⟩, [⟨1, 1, 1, 1, 0⟩]⟩,
@@ -190,7 +232,7 @@ theorem tooth_lookup_phantom_lanes :
 
 /-- The lanes of the return swap of `tooth_duplicate_callId_forges_return`: the caller's two
 records `(1, 10, 0, 20, 0)` and `(1, 20, 0, 10, 0)`. -/
-def swapLanes : List (Lane 2 Nat) :=
+def swapLanes : List (Lane (Rec 2 Nat)) :=
   [ ⟨true, ⟨0, 0, 1, 20, 0⟩, [⟨1, 10, 0, 20, 0⟩, ⟨1, 20, 0, 10, 0⟩]⟩,
     ⟨true, ⟨1, 10, 0, 10, 0⟩, []⟩,
     ⟨true, ⟨1, 20, 0, 20, 0⟩, []⟩ ]
@@ -218,7 +260,7 @@ def loopProg : Fin 1 → Nat → Nat → RegionTree 1 Nat :=
   fun _ x f => .call 0 x f (fun v fo => .ret v fo)
 
 /-- One lane of `loopProg` that reads its own record. -/
-def loopLane : Lane 1 Nat := ⟨true, ⟨0, 5, 3, 42, 3⟩, [⟨0, 5, 3, 42, 3⟩]⟩
+def loopLane : Lane (Rec 1 Nat) := ⟨true, ⟨0, 5, 3, 42, 3⟩, [⟨0, 5, 3, 42, 3⟩]⟩
 
 /-- **Strict descent is load-bearing.** With `subFuel ≤ fuelIn`, a lane that reads its own record
 satisfies its region and the lookup and returns `42`; `evalProc` returns `(5, 0)`; the strict
@@ -305,12 +347,12 @@ def evenProg : Fin 2 → Nat → Nat → RegionTree 2 Nat := fun k x f =>
 
 /-- The constrained lanes: the dispatch lane, whose call port reads `(1, 2, 9, 999, 9)`, and
 the one constrained (honest) `branch_even` lane. -/
-def forgedCl : List (Lane 2 Nat) :=
+def forgedCl : List (Lane (Rec 2 Nat)) :=
   [ ⟨true, ⟨0, 2, 10, 999, 9⟩, [⟨1, 2, 9, 999, 9⟩]⟩,
     ⟨true, ⟨1, 2, 9, 4371, 9⟩, []⟩ ]
 
 /-- The free lane (lane 1 of region 1's hiding data half): `en = 1`, `ret = 999`. -/
-def forgedFree : Lane 2 Nat := ⟨true, ⟨1, 2, 9, 999, 9⟩, []⟩
+def forgedFree : Lane (Rec 2 Nat) := ⟨true, ⟨1, 2, 9, 999, 9⟩, []⟩
 
 /-- **A target that includes a free lane accepts a forged return.** Region constraints hold on the
 constrained lanes, every enabled call port reads an enabled lane of the target (constrained lanes
@@ -334,6 +376,8 @@ theorem tooth_unconstrained_lane_forges :
     · exact TreeRun.ret _ _
   · exact absurd (treeRun_ret_val h) (by decide)
 
+#assert_std_axioms exec_lookup_derives
+#assert_std_axioms derives_evalProc
 #assert_std_axioms exec_lookup_lane_sound
 #assert_std_axioms exec_lookup_sound
 #assert_std_axioms tooth_lookup_phantom_lanes
