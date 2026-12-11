@@ -34,18 +34,24 @@ allowed (`tooth_lookup_phantom_and_shared_ids`).
   of some part `k`; it is a lane the region circuit constrains only if the part has no more
   entries than the region has constrained lanes (`hcov`).
 
-## Defect: the hiding exec link reads unconstrained lanes (section 4)
+## Why a part is exactly the constrained lanes (section 4)
 
-In the hiding mode `exec_parts(.., zk = true)` gives region `k` a part of
-`2^(max(lv + wv, 6) - wv)` lanes (the data half of its `WordAndZkCo` segment), but the tiled
-region system (`WordSystem::tile_lanes(lv)`) constrains only the first `2^lv`; the lanes past it
+Until 2026-12-11 the Rust hiding mode (`exec_parts(.., zk = true)`) gave region `k` a part of
+`2^(max(lv + wv, 6) - wv)` lanes, the data half of its `WordAndZkCo` segment, while the tiled
+region system (`WordSystem::tile_lanes(lv)`) constrains only the first `2^lv`. The lanes past it
 are zero only in the honest witness (`WordAndZkCo::fill`), and nothing (no row, no `Wiring` pin)
-binds them. When `lv + wv < 6` (`zkPartVars_gt_iff`) a prover writes any record with `en = 1`
-there and a call port reads it. `branch_even` of `oblivious_branch_and_loop` has 17 words
-(`wv = 5`) and runs once (`lv = 0`): its part has 2 lanes, lane 1 unconstrained
+binds them. When `lv + wv < 6` (`zkPartVars_gt_iff`) a prover wrote any record with `en = 1`
+there and a call port read it. `branch_even` of `oblivious_branch_and_loop` has 17 words
+(`wv = 5`) and runs once (`lv = 0`): its data half has 2 lanes, lane 1 unconstrained
 (`branch_even_zk_part_has_free_lane`); `tooth_unconstrained_lane_forges` is the forged trace (the
-entry returns `999` where `evalProc` gives `0x1111 + 2`). The transparent and Akita modes use
-`lanes = lv` and are not affected.
+entry returns `999` where `evalProc` gives `0x1111 + 2`). The transparent and Akita modes always
+used `lanes = lv`.
+
+The Rust now gives every part exactly `2^lv` lanes in every mode, which is the hypothesis `hcov`
+of `exec_port_reads_lane`. Hiding *hosts* still have the data-half geometry `zkPartVars`, which is
+harmless: a port in an unconstrained host lane only reads, and no part includes that lane. The
+Rust regression test is `sem_vm::tests::a_hiding_call_cannot_read_an_unconstrained_lane`: the
+forged proof verified before the fix and is refused at `exec_link` after it.
 -/
 
 namespace PanZk.Zkvm.ExecLookup
@@ -233,7 +239,7 @@ theorem tooth_equal_fuel_cycle_forges :
   · intro h
     exact absurd (treeRun_call_lt h) (by decide)
 
-/-! ## 4. Target geometry, gaps, and the hiding-mode defect -/
+/-! ## 4. Target geometry, gaps, and why a part must not exceed the constrained lanes -/
 
 open Dsig.Piop.PointerLink (entryAt placeAlong rustOrder placeAlong_keys rust_order_mem)
 
@@ -266,11 +272,12 @@ theorem exec_port_reads_lane (ws : List Nat) (lane : Nat → Nat → List Nat) (
     refine ⟨k, σ - f, hk, by omega, ?_, hport.symm⟩
     exact Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by decide) (hcov k hk))
 
-/-- The lanes of a region's part in the hiding mode (`exec_parts(.., zk = true)`):
-`(lv + wv).max(6) - wv` lane variables. -/
+/-- The lane variables of a region's data half in the hiding mode, `(lv + wv).max(6) - wv`: the
+geometry of a hiding host (`link_hosts`), and of a hiding target part before the fix described in
+the module header. -/
 def zkPartVars (lv wv : Nat) : Nat := max (lv + wv) 6 - wv
 
-/-- The part has more lanes than the `2^lv` the tiled region constrains exactly when
+/-- The data half has more lanes than the `2^lv` the tiled region constrains exactly when
 `lv + wv < 6`. -/
 theorem zkPartVars_gt_iff (lv wv : Nat) : lv < zkPartVars lv wv ↔ lv + wv < 6 := by
   unfold zkPartVars; omega
@@ -279,8 +286,8 @@ theorem zkPartVars_gt_iff (lv wv : Nat) : lv < zkPartVars lv wv ↔ lv + wv < 6 
 def wordVars (n : Nat) : Nat := Dsig.Piop.PointerLink.clog2 n
 
 open PanZk.Zkvm.SemVmRegionsEmit in
-/-- **`branch_even` has an unconstrained lane in the hiding exec target.** Region 1 of
-`oblivious_branch_and_loop` has 17 words (`wv = 5`); run once (`lv = 0`) its hiding part has
+/-- **`branch_even` has an unconstrained lane in its hiding data half.** Region 1 of
+`oblivious_branch_and_loop` has 17 words (`wv = 5`); run once (`lv = 0`) its hiding data half has
 `2^1` lanes, and the tiled system constrains `2^0`. Region 0 (`dispatch`) has 71 words
 (`wv = 7`): no free lane. -/
 theorem branch_even_zk_part_has_free_lane :
@@ -301,13 +308,13 @@ def forgedCl : List (Lane 2 Nat Nat) :=
   [ ⟨true, ⟨0, 1, 2, 10, 999, 9⟩, [⟨1, 0, 2, 9, 999, 9⟩]⟩,
     ⟨true, ⟨1, 0, 2, 9, 4371, 9⟩, []⟩ ]
 
-/-- The free lane (lane 1 of region 1's hiding part): `en = 1`, `ret = 999`. -/
+/-- The free lane (lane 1 of region 1's hiding data half): `en = 1`, `ret = 999`. -/
 def forgedFree : Lane 2 Nat Nat := ⟨true, ⟨1, 0, 2, 9, 999, 9⟩, []⟩
 
-/-- **The hiding exec link accepts a forged return.** Region constraints hold on the constrained
-lanes, every enabled call port reads an enabled lane of the target (constrained lanes and the
-free lane), and the root call reads the dispatch lane, whose result `999` is not `evalProc`'s
-`4371`. The lane read is the free one, which satisfies no region constraint. -/
+/-- **A target that includes a free lane accepts a forged return.** Region constraints hold on the
+constrained lanes, every enabled call port reads an enabled lane of the target (constrained lanes
+and the free lane), and the root call reads the dispatch lane, whose result `999` is not
+`evalProc`'s `4371`. The lane read is the free one, which satisfies no region constraint. -/
 theorem tooth_unconstrained_lane_forges :
     (∀ a ∈ forgedCl, a.en = true →
       TreeRun a.rcd.fuelIn (evenProg a.rcd.region a.rcd.arg a.rcd.fuelIn) a.calls a.rcd.ret a.rcd.fuelOut) ∧
