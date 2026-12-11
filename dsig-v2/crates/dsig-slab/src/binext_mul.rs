@@ -471,56 +471,6 @@ impl BinExtSystem {
         BinExt([GF2_64(src[0]), GF2_64(src[1]), GF2_64(src[2]), GF2_64(src[3]), GF2_64(src[4])])
     }
 
-    /// Write `val` into `(lane, slot)` of a SIMD segment slice `seg_words`, packing bit `b in 0..512`
-    /// at segment bit index `(((slot << 9) | b) << lane_vars) | lane` and clearing tail bits `320..512`.
-    #[inline]
-    pub fn write_lane_slot(seg_words: &mut [u64], lane_vars: usize, lane: usize, slot: usize, val: BinExt) {
-        assert!(lane < (1usize << lane_vars), "lane out of range");
-        if lane_vars == 0 {
-            Self::write_slot(seg_words, slot, val);
-            return;
-        }
-        let slot_base = slot << SLOT_BIT_VARS;
-        for k in 0..5 {
-            let limb = val.0[k].0;
-            let k_base = slot_base | (k << 6);
-            for j in 0..64 {
-                let bit_idx = ((k_base | j) << lane_vars) | lane;
-                let mask = 1u64 << (bit_idx & 63);
-                if ((limb >> j) & 1) != 0 {
-                    seg_words[bit_idx >> 6] |= mask;
-                } else {
-                    seg_words[bit_idx >> 6] &= !mask;
-                }
-            }
-        }
-        for b in BINEXT_BITS..(1usize << SLOT_BIT_VARS) {
-            let bit_idx = ((slot_base | b) << lane_vars) | lane;
-            seg_words[bit_idx >> 6] &= !(1u64 << (bit_idx & 63));
-        }
-    }
-
-    /// Read `BinExt` from `(lane, slot)` of a SIMD segment slice `seg_words`.
-    #[inline]
-    pub fn read_lane_slot(seg_words: &[u64], lane_vars: usize, lane: usize, slot: usize) -> BinExt {
-        assert!(lane < (1usize << lane_vars), "lane out of range");
-        if lane_vars == 0 {
-            return Self::read_slot(seg_words, slot);
-        }
-        let slot_base = slot << SLOT_BIT_VARS;
-        let mut limbs = [GF2_64::ZERO; 5];
-        for k in 0..5 {
-            let k_base = slot_base | (k << 6);
-            let mut w = 0u64;
-            for j in 0..64 {
-                let bit_idx = ((k_base | j) << lane_vars) | lane;
-                w |= ((seg_words[bit_idx >> 6] >> (bit_idx & 63)) & 1) << j;
-            }
-            limbs[k] = GF2_64(w);
-        }
-        BinExt(limbs)
-    }
-
     /// Evaluate `(A_i(slots), B_i(slots), C_i(slots))` for row `i` given slot values `slots`.
     #[inline]
     pub fn eval_row_slots(&self, row: usize, slots: &[BinExt]) -> [BinExt; 3] {
@@ -559,38 +509,6 @@ impl BinExtSystem {
             let base = s * SLOT_WORD_STRIDE;
             if seg_words[base + 5] != 0 || seg_words[base + 6] != 0 || seg_words[base + 7] != 0 {
                 return Err(self.num_rows() + s);
-            }
-        }
-        Ok(())
-    }
-
-    /// Check a multi-lane SIMD witness slice across all `2^lane_vars` lanes, including zero tail bits.
-    pub fn check_simd_witness(&self, seg_words: &[u64], lane_vars: usize) -> Result<(), (usize, usize)> {
-        let num_slots = self.num_slots();
-        let num_lanes = 1usize << lane_vars;
-        let total_bits = (num_slots << SLOT_BIT_VARS).checked_shl(lane_vars as u32).ok_or((0, 0))?;
-        if seg_words.len() < total_bits.div_ceil(64) || self.validate().is_err() {
-            return Err((0, 0));
-        }
-        let mut slots = vec![BinExt::ZERO; num_slots];
-        for lane in 0..num_lanes {
-            for (s, dst) in slots.iter_mut().enumerate() {
-                *dst = Self::read_lane_slot(seg_words, lane_vars, lane, s);
-            }
-            for i in 0..self.num_rows() {
-                let [va, vb, vc] = self.eval_row_slots(i, &slots);
-                if (va * vb) ^ vc != BinExt::ZERO {
-                    return Err((lane, i));
-                }
-            }
-            for s in 0..num_slots {
-                let slot_base = s << SLOT_BIT_VARS;
-                for b in BINEXT_BITS..(1usize << SLOT_BIT_VARS) {
-                    let bit_idx = ((slot_base | b) << lane_vars) | lane;
-                    if ((seg_words[bit_idx >> 6] >> (bit_idx & 63)) & 1) != 0 {
-                        return Err((lane, self.num_rows() + s));
-                    }
-                }
             }
         }
         Ok(())
@@ -732,6 +650,14 @@ pub enum BinExtMulError {
     InnerFinal,
     /// Malformed or out-of-bounds binary encoding.
     Codec,
+}
+
+/// `DSIG_SLAB_TRACE=1`: the wall time of a prover phase, by name `<co>/<phase>`.
+fn lap(phase: &mut std::time::Instant, what: &str) {
+    if crate::slab::trace_enabled() {
+        crate::slab::trace(what, *phase, format_args!(""));
+    }
+    *phase = std::time::Instant::now();
 }
 
 fn compute_const_sum(sys: &BinExtSystem, eq_r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> BinExt {
@@ -1232,6 +1158,7 @@ impl CoProver for BinExtMulCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(BinExtMulProof, Vec<Claim>), BinExtMulError> {
+        let mut phase = std::time::Instant::now();
         let tau_i = self.bind(table.layout, t)?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();
@@ -1254,6 +1181,7 @@ impl CoProver for BinExtMulCo<'_> {
         }
 
         let (outer, r_i, finals) = prove_ext_outer_zerocheck(rv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_PLAIN_OUTER, t);
+        lap(&mut phase, "binext/outer");
         t.absorb_ext(LABEL_PLAIN_FINALS, &finals);
         let gamma = t.challenge_ext();
         let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
@@ -1270,8 +1198,10 @@ impl CoProver for BinExtMulCo<'_> {
             gamma,
             &mut w_tbl,
         );
+        lap(&mut phase, "binext/weights");
 
         let (inner, rho, seg_val) = prove_quad_inner_bits(w_tbl, seg_words, LABEL_PLAIN_INNER, t);
+        lap(&mut phase, "binext/inner");
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
         t.absorb_ext(LABEL_PLAIN_VAL, &[seg_val]);
 
@@ -1383,57 +1313,102 @@ impl SimdBinExtMulProof {
     }
 }
 
-/// Transparent SIMD coprocessor proving `B = 2^lane_vars` independent lanes of [`BinExtSystem`]
-/// packed at bit index `(((slot << 9) | bit_in_slot) << lane_vars) | lane`, with rank-1 inner
-/// collapse so the inner sumcheck always runs in `9 + slot_vars` rounds regardless of `B`.
+/// Transparent SIMD coprocessor proving `B = 2^lane_vars` independent lanes of [`BinExtSystem`].
+///
+/// The segment is `2^lane_vars` lanes of `2^lane_bit_vars` bits each, lane-major (the layout of a
+/// `sem_vm` region's lanes, [`crate::word_ops::RaggedSimdWordAndCo`]): lane `l` is bits
+/// `l << lane_bit_vars ..`. In every lane the system's `2^slot_vars` slots are the aligned block
+/// `block` of `2^(9 + slot_vars)` bits, so bit `b` of slot `s` of lane `l` is segment bit
+/// `(l << lane_bit_vars) | (block << (9 + slot_vars)) | (s << 9) | b`. The rest of each lane is
+/// not read. A rank-1 inner collapse folds the lanes, so the inner sumcheck runs in
+/// `9 + slot_vars` rounds whatever `B`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SimdBinExtMulCo<'a> {
     pub system: &'a BinExtSystem,
     pub seg: SegId,
     pub lane_vars: usize,
+    pub lane_bit_vars: usize,
+    pub block: usize,
     digest: [u8; 32],
 }
 
 impl<'a> SimdBinExtMulCo<'a> {
+    /// Segment variable count when a lane is exactly the slot block (`9 + slot_vars + lane_vars`).
     pub fn segment_vars(system: &BinExtSystem, lane_vars: usize) -> usize {
         system.simd_segment_vars(lane_vars)
     }
 
+    /// Lanes that are exactly the slot block.
     pub fn new(layout: &Layout, name: &str, system: &'a BinExtSystem, lane_vars: usize) -> Result<Self, BinExtMulError> {
         let seg = layout.id(name).ok_or(BinExtMulError::Segment)?;
-        Self::from_seg(layout, seg, system, lane_vars)
+        Self::from_seg(layout, seg, system, lane_vars, SLOT_BIT_VARS + system.slot_vars, 0)
     }
 
+    /// Lanes of `2^lane_bit_vars` bits whose slots are block `block`.
     pub fn from_seg(
         layout: &Layout,
         seg: SegId,
         system: &'a BinExtSystem,
         lane_vars: usize,
+        lane_bit_vars: usize,
+        block: usize,
     ) -> Result<Self, BinExtMulError> {
         system.validate()?;
-        if layout.segments().get(seg.0).is_none_or(|s| s.vars != system.simd_segment_vars(lane_vars)) {
+        let co = Self { system, seg, lane_vars, lane_bit_vars, block, digest: system.digest() };
+        co.check_layout(layout)?;
+        Ok(co)
+    }
+
+    fn step_vars(&self) -> usize {
+        SLOT_BIT_VARS + self.system.slot_vars
+    }
+
+    fn check_layout(&self, layout: &Layout) -> Result<(), BinExtMulError> {
+        let sv = self.step_vars();
+        if self.lane_bit_vars < sv
+            || self.lane_bit_vars >= usize::BITS as usize - 1
+            || ((self.block + 1) << sv) > (1usize << self.lane_bit_vars)
+            || layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.lane_bit_vars + self.lane_vars)
+        {
             return Err(BinExtMulError::Segment);
         }
-        Ok(Self { system, seg, lane_vars, digest: system.digest() })
+        Ok(())
     }
 
     pub fn num_lanes(&self) -> usize {
         1usize << self.lane_vars
     }
 
+    /// Word offset, inside the segment, of word `limb in 0..8` of `slot` in `lane`.
+    pub fn lane_slot_word(&self, lane: usize, slot: usize, limb: usize) -> usize {
+        assert!(lane < self.num_lanes() && slot < self.system.num_slots() && limb < SLOT_WORD_STRIDE);
+        (lane << (self.lane_bit_vars - 6)) + (self.block << (self.step_vars() - 6)) + slot * SLOT_WORD_STRIDE + limb
+    }
+
     /// Global bit position in the spine table of `bit_in_slot in 0..512` of `(lane, slot)`.
     pub fn bit_position(&self, layout: &Layout, lane: usize, slot: usize, bit_in_slot: usize) -> usize {
         assert!(lane < self.num_lanes() && slot < self.system.num_slots() && bit_in_slot < (1 << SLOT_BIT_VARS));
-        let step_idx = (slot << SLOT_BIT_VARS) | bit_in_slot;
-        layout.position(self.seg, (step_idx << self.lane_vars) | lane)
+        let idx = (lane << self.lane_bit_vars) | (self.block << self.step_vars()) | (slot << SLOT_BIT_VARS) | bit_in_slot;
+        layout.position(self.seg, idx)
+    }
+
+    /// The segment point of `(rho_step, rho_lane)`: the block's index bits are constants.
+    fn full_point(&self, rho_step: &[BinExt], rho_lane: &[BinExt]) -> Vec<BinExt> {
+        let mut rho = Vec::with_capacity(self.lane_bit_vars + self.lane_vars);
+        rho.extend_from_slice(rho_step);
+        for i in 0..self.lane_bit_vars - self.step_vars() {
+            rho.push(if (self.block >> i) & 1 == 1 { BinExt::ONE } else { BinExt::ZERO });
+        }
+        rho.extend_from_slice(rho_lane);
+        rho
     }
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
-        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.simd_segment_vars(self.lane_vars)) {
-            return Err(BinExtMulError::Segment);
-        }
+        self.check_layout(layout)?;
         t.absorb(LABEL_SIMD, &self.digest);
         t.absorb(LABEL_SIMD, &(self.lane_vars as u64).to_le_bytes());
+        t.absorb(LABEL_SIMD, &(self.lane_bit_vars as u64).to_le_bytes());
+        t.absorb(LABEL_SIMD, &(self.block as u64).to_le_bytes());
         t.absorb(LABEL_SIMD, &(self.seg.0 as u64).to_le_bytes());
         let tau_i = t.challenge_exts(self.system.row_vars());
         let tau_l = t.challenge_exts(self.lane_vars);
@@ -1451,6 +1426,7 @@ impl CoProver for SimdBinExtMulCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
+        let mut phase = std::time::Instant::now();
         let (tau_i, tau_l) = self.bind(table.layout, t)?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();
@@ -1460,6 +1436,11 @@ impl CoProver for SimdBinExtMulCo<'_> {
         let num_slots = self.system.num_slots();
         let m = self.system.num_rows();
         let outer_size = 1usize << (rv + lv);
+        let block_words = num_slots * SLOT_WORD_STRIDE;
+        let lane_block = |lane: usize| -> &[u64] {
+            let base = self.lane_slot_word(lane, 0, 0);
+            &seg_words[base..base + block_words]
+        };
 
         let eq_tau_i = eq_table(&tau_i);
         let eq_tau_l = eq_table(&tau_l);
@@ -1470,8 +1451,9 @@ impl CoProver for SimdBinExtMulCo<'_> {
         let mut lane_slots = vec![BinExt::ZERO; num_slots];
 
         for lane in 0..num_lanes {
+            let blk = lane_block(lane);
             for (s, dst) in lane_slots.iter_mut().enumerate() {
-                *dst = BinExtSystem::read_lane_slot(seg_words, lv, lane, s);
+                *dst = BinExtSystem::read_slot(blk, s);
             }
             let etl = eq_tau_l[lane];
             let base = lane << rv;
@@ -1486,6 +1468,7 @@ impl CoProver for SimdBinExtMulCo<'_> {
 
         let (outer, r_outer, finals) =
             prove_ext_outer_zerocheck(rv + lv, e_tbl, a_tbl, b_tbl, c_tbl, LABEL_SIMD_OUTER, t);
+        lap(&mut phase, "simd-binext/outer");
         t.absorb_ext(LABEL_SIMD_FINALS, &finals);
         let gamma = t.challenge_ext();
         let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
@@ -1494,59 +1477,22 @@ impl CoProver for SimdBinExtMulCo<'_> {
         let r_i = &r_outer[..rv];
         let rho_lane = &r_outer[rv..];
 
-        // Fold `seg_words` across `rho_lane` (low `lane_vars` bits of segment bit index) with ZERO field muls!
+        // Fold the lanes' blocks at `rho_lane` (the high variables): every set bit of lane `l`
+        // adds `eq(rho_lane, l)` to its step entry, with no field multiplications.
         let step_bits = 1usize << (SLOT_BIT_VARS + sv);
         let eq_rho_lane = eq_table(rho_lane);
         let mut m_folded = vec![BinExt::ZERO; step_bits];
-        if lv == 0 {
-            for idx in 0..step_bits {
-                if ((seg_words[idx >> 6] >> (idx & 63)) & 1) != 0 {
-                    m_folded[idx] = BinExt::ONE;
-                }
-            }
-        } else if lv >= 6 {
-            let words_per_step = 1usize << (lv - 6);
-            let mut lut = vec![[[BinExt::ZERO; 256]; 8]; words_per_step];
-            for w_sub in 0..words_per_step {
-                let eq_base = w_sub << 6;
-                for byte_idx in 0..8 {
-                    for mask in 1usize..256 {
-                        let lsb = mask.trailing_zeros() as usize;
-                        lut[w_sub][byte_idx][mask] =
-                            lut[w_sub][byte_idx][mask & (mask - 1)] ^ eq_rho_lane[eq_base + 8 * byte_idx + lsb];
-                    }
-                }
-            }
-            for (step_idx, dst) in m_folded.iter_mut().enumerate() {
-                let w_off = step_idx * words_per_step;
-                let mut acc = BinExt::ZERO;
-                for w_sub in 0..words_per_step {
-                    let word = seg_words[w_off + w_sub];
-                    if word == 0 {
-                        continue;
-                    }
-                    let bytes = word.to_le_bytes();
-                    for byte_idx in 0..8 {
-                        acc ^= lut[w_sub][byte_idx][bytes[byte_idx] as usize];
-                    }
-                }
-                *dst = acc;
-            }
-        } else {
-            let lane_mask = num_lanes - 1;
-            for (w_idx, &word) in seg_words.iter().enumerate() {
+        for (lane, &e) in eq_rho_lane.iter().enumerate() {
+            for (w_idx, &word) in lane_block(lane).iter().enumerate() {
                 let mut x = word;
-                let base_bit = w_idx << 6;
                 while x != 0 {
                     let b = x.trailing_zeros() as usize;
-                    let global_bit = base_bit | b;
-                    let lane = global_bit & lane_mask;
-                    let step_idx = global_bit >> lv;
-                    m_folded[step_idx] ^= eq_rho_lane[lane];
+                    m_folded[(w_idx << 6) | b] ^= e;
                     x &= x - 1;
                 }
             }
         }
+        lap(&mut phase, "simd-binext/fold");
 
         let eq_r_i = eq_table(r_i);
         let mut w_step = vec![BinExt::ZERO; step_bits];
@@ -1559,11 +1505,11 @@ impl CoProver for SimdBinExtMulCo<'_> {
             gamma,
             &mut w_step,
         );
+        lap(&mut phase, "simd-binext/weights");
 
         let (inner, rho_step, seg_val) = prove_quad_inner(w_step, m_folded, LABEL_SIMD_INNER, t);
-        let mut rho_full = Vec::with_capacity(lv + SLOT_BIT_VARS + sv);
-        rho_full.extend_from_slice(rho_lane);
-        rho_full.extend_from_slice(&rho_step);
+        lap(&mut phase, "simd-binext/inner");
+        let rho_full = self.full_point(&rho_step, rho_lane);
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
         t.absorb_ext(LABEL_SIMD_VAL, &[seg_val]);
 
@@ -1611,7 +1557,7 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
         }
 
         // Rank-1 inner collapse (`sum_lane eq(rho_lane, lane) == 1`): `const_sum` and `eval_step_weight`
-        // run ONCE in `O(|terms| + slot_vars)` completely independent of `B = 2^lane_vars`!
+        // run once, in `O(|terms| + slot_vars)`, whatever `B = 2^lane_vars`.
         let const_sum = compute_const_sum(self.system, &eq_r_i, BinExt::ONE, gamma);
         let g2 = gamma.square();
         let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
@@ -1637,10 +1583,7 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
             return Err(BinExtMulError::InnerFinal);
         }
 
-        let mut rho_full = Vec::with_capacity(lv + SLOT_BIT_VARS + sv);
-        rho_full.extend_from_slice(rho_lane);
-        rho_full.extend_from_slice(&rho_step);
-        Ok(vec![(layout.lift(self.seg, &rho_full), proof.seg_val)])
+        Ok(vec![(layout.lift(self.seg, &self.full_point(&rho_step, rho_lane)), proof.seg_val)])
     }
 }
 
@@ -2367,24 +2310,35 @@ mod tests {
         sys.pad_to_power_of_two();
 
         let expected_inner_rounds = SLOT_BIT_VARS + sys.slot_vars;
-        for lane_vars in [1usize, 3, 6, 8] {
+        // Lanes that are exactly the block, and lanes twice the block with the slots in the upper
+        // half and random words in the lower half (a `sem_vm` region lane's layout).
+        for (lane_vars, extra) in [(1usize, 0usize), (3, 1), (6, 0), (8, 1)] {
             let num_lanes = 1usize << lane_vars;
-            let layout = Layout::new(&[("simd_bx", SimdBinExtMulCo::segment_vars(&sys, lane_vars))]).unwrap();
-            let co = SimdBinExtMulCo::new(&layout, "simd_bx", &sys, lane_vars).unwrap();
+            let lane_bit_vars = SLOT_BIT_VARS + sys.slot_vars + extra;
+            let layout = Layout::new(&[("simd_bx", lane_bit_vars + lane_vars)]).unwrap();
+            let co = if extra == 0 {
+                SimdBinExtMulCo::new(&layout, "simd_bx", &sys, lane_vars).unwrap()
+            } else {
+                SimdBinExtMulCo::from_seg(&layout, layout.id("simd_bx").unwrap(), &sys, lane_vars, lane_bit_vars, 1).unwrap()
+            };
             let seg_range = layout.word_range(co.seg);
             let mut words = vec![0u64; layout.words()];
+            for w in &mut words[seg_range.clone()] {
+                *w = rng.next_u64();
+            }
 
             for lane in 0..num_lanes {
                 let x0 = rand_ext(&mut rng);
                 let x1 = rand_ext(&mut rng);
                 let x2 = x0 * apply_frob(x1, 64);
                 let x3 = (apply_frob(x2, 3) ^ c_pub) * apply_frob(x0, 129);
+                let blk = seg_range.start + co.lane_slot_word(lane, 0, 0);
                 for (s, val) in [x0, x1, x2, x3].into_iter().enumerate() {
-                    BinExtSystem::write_lane_slot(&mut words[seg_range.clone()], lane_vars, lane, s, val);
-                    assert_eq!(BinExtSystem::read_lane_slot(&words[seg_range.clone()], lane_vars, lane, s), val);
+                    BinExtSystem::write_slot(&mut words[blk..], s, val);
+                    assert_eq!(BinExtSystem::read_slot(&words[blk..], s), val);
                 }
+                assert_eq!(sys.check_witness(&words[blk..]), Ok(()));
             }
-            assert_eq!(sys.check_simd_witness(&words[seg_range.clone()], lane_vars), Ok(()));
 
             let t0 = Instant::now();
             let mut tp = BinTranscript::new(b"test-simd-bx");
