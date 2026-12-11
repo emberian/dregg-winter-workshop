@@ -11,8 +11,9 @@
 //! The constants are those of leanVM's Keccak GKR (`crates/verifier/src/keccak.rs`,
 //! `RMFE_EMBED` / `RMFE_PROJECT`, after Hashcaster 2's RMFE-in-polynomials packing). Because
 //! both maps are linear and the product is bilinear, the identity on the `16 x 16` pairs of unit
-//! vectors is the identity everywhere ([`tests`] checks the units and random pairs;
-//! `Dsig.Piop.KeccakRmfe` in Lean checks the units).
+//! vectors is the identity everywhere: `Dsig.Piop.KeccakRmfe.project_clmul_embed` proves it for
+//! all sixteen-bit `a`, `b` on these constants, and `chi_pack` the per-pack polynomial the layers
+//! use; [`tests`] checks the units and random pairs against this file's tables.
 
 /// Instances per pack.
 pub const PACK: usize = 16;

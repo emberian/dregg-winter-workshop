@@ -38,10 +38,12 @@ Specializations that stay, and why:
 - `dsig-dark-coord` Spartan rounds: in the replicated three-party mode a round message is a sum
   of cross-share products (`l_i (r_i + r_j) + l_j r_i`), computed share-locally. The round step
   and the Libra term are the shared ones.
-- `dsig-keccak-gkr` main and wiring sumchecks: bitsliced trace, byte lookup tables over the
-  `eq` weights and the eq-factored `c1` recovery. Its first lane round is the exported
-  `dsig_keccak_gkr::FirstLaneRound`, which the GPU kernel's CPU reference in
-  `dsig-vulkan/src/cpu.rs` calls instead of carrying a copy.
+- `dsig-keccak-gkr` layers (2026-12-11, `keccak-gkr.md`): sixteen instances to an RMFE pack, the
+  product polynomial summed by weight-byte digit groups, the first four pack rounds from the
+  summand on `{0, 1, inf}^4` in the power basis of `s`, then a table of field elements; the
+  position rounds are cubic with the weights as a factor. The old protocol's first lane round
+  (`FirstLaneRound`) now lives in `dsig-vulkan/src/cpu.rs` as the CPU reference of the GPU
+  kernel that ports it; the prover no longer runs it.
 - `dsig-twist/src/sumcheck.rs`: round steps, binding and round encoding come from the engine.
   Its `dense_round` stepped binary nodes with the `GF(2^64)` scalar product; the engine now does
   the same through `Field::mul_node`, so `dense_round` is `multivariate_message` and the Twist

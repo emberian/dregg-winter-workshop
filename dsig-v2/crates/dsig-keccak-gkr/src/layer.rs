@@ -469,7 +469,7 @@ fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &
             group_linear(trace, layer, shape, g, &mut bs);
             let mut acc: Vec<Poly6> = vec![[0u64; 6]; n_mixed];
             for r in c * rows..(c + 1) * rows {
-                crate::mixed::add_row(&bs, &locs, mask, &wpoly, r / 64, r % 64, &steps, &mut scratch, &mut acc);
+                crate::mixed::add_row(&bs, &locs, mask, &wpoly, r / 64, r % 64, &steps, basis, &mut scratch, &mut acc);
             }
             for (o, a) in out.iter_mut().zip(&acc) {
                 *o ^= eq_hi[g] * basis.eval(a);
@@ -961,6 +961,41 @@ mod tests {
             let mut t = BinTranscript::new(b"time");
             std::hint::black_box(prove_layer(&trace, 3, shape, &claim, &mut t));
         });
+    }
+
+    /// A pack coordinate at zero makes the table round compute `q(1)` directly instead of
+    /// dividing by the coordinate; the layer still proves and verifies, and a wrong claim is
+    /// still refused there.
+    #[test]
+    fn a_zero_pack_coordinate_takes_the_direct_path() {
+        let mut rng = SplitMix64::new(21);
+        let count = 1024;
+        let inputs: Vec<crate::State> = (0..count).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+        let (trace, _, _) = Trace::build(Variant::Keccak24, &inputs);
+        let shape = Shape::new(10, false);
+        assert!(shape.y_vars > shape.skip + 1, "two table rounds");
+        let mut point: Vec<BinExt> = (0..shape.y_vars).map(|_| rand_ext(&mut rng)).collect();
+        point[shape.skip] = BinExt::ZERO;
+        let mut claim = Claim {
+            value: BinExt::ZERO,
+            mu: (0..shape.pack()).map(|_| rand_ext(&mut rng)).collect(),
+            point,
+            weights: (0..STATE_BITS).map(|_| rand_ext(&mut rng)).collect(),
+        };
+        // The true value of the claim on layer 7's `chi(u)` (iota excluded): the projection of
+        // the honest product polynomial.
+        let per_pack = product_sums(&trace, 6, shape, &claim);
+        let eq_lo = eq_table(&claim.point[..shape.skip]);
+        let pi = projection(&claim.mu);
+        claim.value = (0..PRODUCT_BITS)
+            .map(|c| pi[c] * per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
+            .fold(BinExt::ZERO, |a, x| a ^ x);
+        let (proof, next) = prove_layer(&trace, 7, shape, &claim, &mut BinTranscript::new(b"zero"));
+        assert_eq!(verify_layer(shape, &claim, &proof, &mut BinTranscript::new(b"zero")), Ok(next));
+        let mut bad = claim.clone();
+        bad.value ^= BinExt::ONE;
+        let (proof, _) = prove_layer(&trace, 7, shape, &bad, &mut BinTranscript::new(b"zero"));
+        assert_eq!(verify_layer(shape, &bad, &proof, &mut BinTranscript::new(b"zero")), Err(true));
     }
 
     #[test]

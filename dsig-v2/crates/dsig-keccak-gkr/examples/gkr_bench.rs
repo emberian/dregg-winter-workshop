@@ -3,7 +3,9 @@
 //!
 //! `cargo run --release -p dsig-keccak-gkr --example gkr_bench -- [variant] [log2 instances...] [reps]`
 //! with `variant` one of `keccak24`, `checkpointed`, `turboshake12` (default `keccak24 12 14 17 3`).
-//! Thread count from `DSIG_THREADS`. `gkr_bench field` times the field instead.
+//! Thread count from `DSIG_THREADS`. `gkr_bench field` times the field instead, and
+//! `gkr_bench committed [classical|qrom] [log2 instances...] [reps]` the whole committed proof of
+//! `Keccak24` ([`prove_committed`]: trace, commitment of `Input || Output`, GKR, `BinPcs` opening).
 //!
 //! Prints, per size, the minimum over `reps` runs of the prover and verifier times, permutations
 //! per second, and the proof bytes.
@@ -11,9 +13,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BinExt, BinTarget, BinTranscript, GF2_64};
 use dsig_field::rng::SplitMix64;
-use dsig_keccak_gkr::{State, Variant, prove, verify};
+use dsig_keccak_gkr::{State, Variant, WORDS_PER_STATE, prove, prove_committed, verify, verify_committed_with_target};
 
 fn states(count: usize, seed: u64) -> Vec<State> {
     let mut rng = SplitMix64::new(seed);
@@ -73,10 +75,52 @@ fn field() {
     });
 }
 
+/// The whole committed proof of `Keccak24` at `target`.
+fn committed(target: BinTarget, logs: &[usize], reps: usize) {
+    println!("committed Keccak24, {target:?}, threads {}, reps {reps} (min)", dsig_field::par::threads());
+    for &log in logs {
+        let count = 1usize << log;
+        let inputs = states(count, log as u64);
+        let (mut prove_s, mut verify_s, mut bytes) = (f64::MAX, f64::MAX, 0);
+        for _ in 0..reps {
+            let t = Instant::now();
+            let (_, proof) = prove_committed(Variant::Keccak24, &inputs, target, &mut BinTranscript::new(b"gkr-bench")).expect("prove");
+            prove_s = prove_s.min(t.elapsed().as_secs_f64());
+            bytes = proof.to_bytes().len();
+            let t = Instant::now();
+            verify_committed_with_target(Variant::Keccak24, count, target, &proof.commitment, &proof, &mut BinTranscript::new(b"gkr-bench"))
+                .expect("verifies");
+            verify_s = verify_s.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "2^{log:<2} perms: prove {:9.2} ms ({:10.0} perm/s, {:7.2} us/perm), verify {:7.2} ms, proof {bytes} B, committed {} bits/perm",
+            prove_s * 1e3,
+            count as f64 / prove_s,
+            prove_s * 1e6 / count as f64,
+            verify_s * 1e3,
+            2 * 64 * WORDS_PER_STATE,
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("field") {
         field();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("committed") {
+        let target = match args.get(1).map(String::as_str) {
+            Some("qrom") => BinTarget::Qrom128,
+            _ => BinTarget::Classical128,
+        };
+        let nums: Vec<usize> = args.iter().skip(2).map(|s| s.parse().expect("integer")).collect();
+        let (logs, reps) = match nums.len() {
+            0 => (vec![12, 14, 17], 3),
+            1 => (nums.clone(), 3),
+            n => (nums[..n - 1].to_vec(), nums[n - 1]),
+        };
+        committed(target, &logs, reps);
         return;
     }
     let variant = match args.first().map(String::as_str) {
