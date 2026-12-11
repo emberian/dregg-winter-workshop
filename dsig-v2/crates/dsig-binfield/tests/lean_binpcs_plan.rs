@@ -4,7 +4,7 @@
 //! meets its target under the exact accounting of `BinPcsPlan` and misses it with one query
 //! fewer, and prints one line per row, pinned by `#guard_msgs`. This test requires those lines to
 //! be exactly the table's, in order: the same sizes, targets, rates, folds, final sizes, grinding
-//! bits and query counts, and the same challenge-round count `k` (Lean's `Row.challengeRounds`
+//! bits, proximity witnesses (`theta`, `m`, `D`) and query counts, and the same challenge-round count `k` (Lean's `Row.challengeRounds`
 //! against `BinPcsParams::challenge_rounds`).
 
 use dsig_binfield::pcs_plan::rows::BIN_PLANS;
@@ -42,12 +42,15 @@ fn line(p: &BinPcsParams) -> String {
         _ => unreachable!("no row for the comparison target"),
     };
     format!(
-        "binpcs n={} target={t} rate={} folds={} final={} pow={} q={} k={}",
+        "binpcs n={} target={t} rate={} folds={} final={} pow={} theta={} m={} D={} q={} k={}",
         p.bit_vars,
         p.log_inv_rate,
         folds.join(","),
         p.final_vars,
         p.pow_bits,
+        p.agreement,
+        p.mca_m,
+        p.mca_d,
         p.queries,
         p.challenge_rounds()
     )

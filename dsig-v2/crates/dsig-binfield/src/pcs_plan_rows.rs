@@ -7,203 +7,213 @@
 use super::BinPlan;
 use crate::pcs::BinTarget::{Classical128, Qrom128};
 
-// n = 13, c: 11945 -> 7873 expected bytes (-34.1%), times of n = 13
-// n = 14, c: 14774 -> 9947 expected bytes (-32.7%), times of n = 14
-// n = 15, c: 20350 -> 14014 expected bytes (-31.1%), times of n = 15
-// n = 16, c: 38230 -> 22038 expected bytes (-42.4%), times of n = 16
-// n = 17, c: 62179 -> 36842 expected bytes (-40.7%), times of n = 17
-// n = 18, c: 101702 -> 59284 expected bytes (-41.7%), times of n = 18
-// n = 19, c: 144479 -> 84948 expected bytes (-41.2%), times of n = 19
-// n = 20, c: 189700 -> 115460 expected bytes (-39.1%), times of n = 20
-// n = 21, c: 247502 -> 149654 expected bytes (-39.5%), times of n = 21
-// n = 22, c: 306671 -> 200518 expected bytes (-34.6%), times of n = 22
-// n = 23, c: 367229 -> 245042 expected bytes (-33.3%), times of n = 23
-// n = 24, c: 439809 -> 281035 expected bytes (-36.1%), times of n = 24
-// n = 25, c: 513471 -> 330579 expected bytes (-35.6%), times of n = 25
-// n = 26, c: 588375 -> 387751 expected bytes (-34.1%), times of n = 26
-// n = 27, c: 675229 -> 440290 expected bytes (-34.8%), times of n = 27
-// n = 28, c: 763127 -> 493319 expected bytes (-35.4%), times of n = 28
-// n = 29, c: 852249 -> 563774 expected bytes (-33.8%), times of n = 29
-// n = 30, c: 953312 -> 620373 expected bytes (-34.9%), times of n = 30
-// n = 31, c: 1055415 -> 683033 expected bytes (-35.3%), times of n = 30
-// n = 32, c: 1158740 -> 758211 expected bytes (-34.6%), times of n = 30
-// n = 33, c: 1274004 -> 834315 expected bytes (-34.5%), times of n = 30
-// n = 34, c: 1390307 -> 907125 expected bytes (-34.8%), times of n = 30
-// n = 35, c: 1507833 -> 982313 expected bytes (-34.9%), times of n = 30
-// n = 36, c: 1637297 -> 1067642 expected bytes (-34.8%), times of n = 30
-// n = 37, c: 1767800 -> 1153896 expected bytes (-34.7%), times of n = 30
-// n = 38, c: 1899526 -> 1236856 expected bytes (-34.9%), times of n = 30
-// n = 39, c: 2043190 -> 1322194 expected bytes (-35.3%), times of n = 30
-// n = 40, c: 2187893 -> 1417673 expected bytes (-35.2%), times of n = 30
-// n = 41, c: 2333819 -> 1514077 expected bytes (-35.1%), times of n = 30
-// n = 42, c: 2491683 -> 1607186 expected bytes (-35.5%), times of n = 30
-// n = 43, c: 2650586 -> 1702675 expected bytes (-35.8%), times of n = 30
-// n = 44, c: 2810711 -> 1806691 expected bytes (-35.7%), times of n = 30
-// n = 45, c: 2982776 -> 1912320 expected bytes (-35.9%), times of n = 30
-// n = 46, c: 3155879 -> 2018117 expected bytes (-36.1%), times of n = 30
-// n = 47, c: 3330204 -> 2122133 expected bytes (-36.3%), times of n = 30
-// n = 48, c: 3516469 -> 2227772 expected bytes (-36.6%), times of n = 30
-// n = 49, c: 3703772 -> 2343551 expected bytes (-36.7%), times of n = 30
-// n = 50, c: 3892297 -> 2460255 expected bytes (-36.8%), times of n = 30
-// n = 51, c: 4092762 -> 2573664 expected bytes (-37.1%), times of n = 30
-// n = 52, c: 4294265 -> 2689453 expected bytes (-37.4%), times of n = 30
-// n = 53, c: 4496990 -> 2815382 expected bytes (-37.4%), times of n = 30
-// n = 54, c: 4711655 -> 2942236 expected bytes (-37.6%), times of n = 30
-// n = 55, c: 4927358 -> 3065795 expected bytes (-37.8%), times of n = 30
-// n = 56, c: 5144283 -> 3191734 expected bytes (-38.0%), times of n = 30
-// n = 57, c: 5373148 -> 3327812 expected bytes (-38.1%), times of n = 30
-// n = 58, c: 5603051 -> 3464817 expected bytes (-38.2%), times of n = 30
-// n = 59, c: 5834176 -> 3598526 expected bytes (-38.3%), times of n = 30
-// n = 60, c: 6077241 -> 3734615 expected bytes (-38.5%), times of n = 30
-// n = 61, c: 6328728 -> 3874765 expected bytes (-38.8%), times of n = 30
-// n = 62, c: 6559853 -> 4020993 expected bytes (-38.7%), times of n = 30
-// n = 63, c: 6802918 -> 4122325 expected bytes (-39.4%), times of n = 30
-// n = 64, c: 6981701 -> 5011271 expected bytes (-28.2%), times of n = 30
-// n = 13, q: 11392 -> 7789 expected bytes (-31.6%), times of n = 13
-// n = 14, q: 14678 -> 9903 expected bytes (-32.5%), times of n = 14
-// n = 15, q: 21170 -> 14052 expected bytes (-33.6%), times of n = 15
-// n = 16, q: 39927 -> 22268 expected bytes (-44.2%), times of n = 16
-// n = 17, q: 68360 -> 37967 expected bytes (-44.5%), times of n = 17
-// n = 18, q: 115922 -> 65008 expected bytes (-43.9%), times of n = 18
-// n = 19, q: 170631 -> 102691 expected bytes (-39.8%), times of n = 19
-// n = 20, q: 230573 -> 141459 expected bytes (-38.6%), times of n = 20
-// n = 21, q: 304931 -> 182231 expected bytes (-40.2%), times of n = 21
-// n = 22, q: 383167 -> 239393 expected bytes (-37.5%), times of n = 22
-// n = 23, q: 464724 -> 309886 expected bytes (-33.3%), times of n = 23
-// n = 24, q: 559667 -> 373781 expected bytes (-33.2%), times of n = 24
-// n = 25, q: 657952 -> 445102 expected bytes (-32.4%), times of n = 25
-// n = 26, q: 759286 -> 522403 expected bytes (-31.2%), times of n = 26
-// n = 27, q: 873867 -> 608185 expected bytes (-30.4%), times of n = 27
-// n = 28, q: 991722 -> 687046 expected bytes (-30.7%), times of n = 28
-// n = 29, q: 1112591 -> 774520 expected bytes (-30.4%), times of n = 29
-// n = 30, q: 1246689 -> 873152 expected bytes (-30.0%), times of n = 30
-// n = 31, q: 1384052 -> 966994 expected bytes (-30.1%), times of n = 30
-// n = 32, q: 1524425 -> 1069558 expected bytes (-29.8%), times of n = 30
-// n = 33, q: 1678026 -> 1182474 expected bytes (-29.5%), times of n = 30
-// n = 34, q: 1834890 -> 1294557 expected bytes (-29.4%), times of n = 30
-// n = 35, q: 1994764 -> 1407484 expected bytes (-29.4%), times of n = 30
-// n = 36, q: 2167865 -> 1525299 expected bytes (-29.6%), times of n = 30
-// n = 37, q: 2344229 -> 1653466 expected bytes (-29.5%), times of n = 30
-// n = 38, q: 2523603 -> 1780799 expected bytes (-29.4%), times of n = 30
-// n = 39, q: 2716204 -> 1908975 expected bytes (-29.7%), times of n = 30
-// n = 40, q: 2912068 -> 2042040 expected bytes (-29.9%), times of n = 30
-// n = 41, q: 3110942 -> 2185457 expected bytes (-29.7%), times of n = 30
-// n = 42, q: 3323043 -> 2328040 expected bytes (-29.9%), times of n = 30
-// n = 43, q: 3538407 -> 2471467 expected bytes (-30.2%), times of n = 30
-// n = 44, q: 3756781 -> 2619782 expected bytes (-30.3%), times of n = 30
-// n = 45, q: 3988382 -> 2776022 expected bytes (-30.4%), times of n = 30
-// n = 46, q: 4223247 -> 2934689 expected bytes (-30.5%), times of n = 30
-// n = 47, q: 4461120 -> 3092522 expected bytes (-30.7%), times of n = 30
-// n = 48, q: 4712221 -> 3251199 expected bytes (-31.0%), times of n = 30
-// n = 49, q: 4966586 -> 3414763 expected bytes (-31.2%), times of n = 30
-// n = 50, q: 5223960 -> 3588681 expected bytes (-31.3%), times of n = 30
-// n = 51, q: 5494561 -> 3761764 expected bytes (-31.5%), times of n = 30
-// n = 52, q: 5768425 -> 3935690 expected bytes (-31.8%), times of n = 30
-// n = 53, q: 6045299 -> 4114505 expected bytes (-31.9%), times of n = 30
-// n = 54, q: 6335400 -> 4303672 expected bytes (-32.1%), times of n = 30
-// n = 55, q: 6628764 -> 4492005 expected bytes (-32.2%), times of n = 30
-// n = 56, q: 6941773 -> 4681182 expected bytes (-32.6%), times of n = 30
-// n = 57, q: 7252129 -> 4875247 expected bytes (-32.8%), times of n = 30
-// n = 58, q: 7565774 -> 5095300 expected bytes (-32.7%), times of n = 30
-// n = 59, q: 7901410 -> 6215031 expected bytes (-21.3%), times of n = 30
+// n = 13, c: 12385 -> 7997 expected bytes (-35.4%), times of n = 13
+// n = 14, c: 14882 -> 10147 expected bytes (-31.8%), times of n = 14
+// n = 15, c: 19717 -> 14302 expected bytes (-27.5%), times of n = 15
+// n = 16, c: 36510 -> 22421 expected bytes (-38.6%), times of n = 16
+// n = 17, c: 56694 -> 37359 expected bytes (-34.1%), times of n = 17
+// n = 18, c: 89702 -> 51835 expected bytes (-42.2%), times of n = 18
+// n = 19, c: 124360 -> 66626 expected bytes (-46.4%), times of n = 19
+// n = 20, c: 159721 -> 83162 expected bytes (-47.9%), times of n = 20
+// n = 21, c: 205969 -> 123117 expected bytes (-40.2%), times of n = 21
+// n = 22, c: 252716 -> 158301 expected bytes (-37.4%), times of n = 22
+// n = 23, c: 299539 -> 193722 expected bytes (-35.3%), times of n = 23
+// n = 24, c: 356923 -> 188536 expected bytes (-47.2%), times of n = 24
+// n = 25, c: 414639 -> 188815 expected bytes (-54.5%), times of n = 25
+// n = 26, c: 472347 -> 211459 expected bytes (-55.2%), times of n = 26
+// n = 27, c: 540573 -> 278165 expected bytes (-48.5%), times of n = 27
+// n = 28, c: 609110 -> 314342 expected bytes (-48.4%), times of n = 28
+// n = 29, c: 677629 -> 352760 expected bytes (-47.9%), times of n = 29
+// n = 30, c: 756660 -> 386152 expected bytes (-49.0%), times of n = 30
+// n = 31, c: 836001 -> 427051 expected bytes (-48.9%), times of n = 30
+// n = 32, c: 915320 -> 469757 expected bytes (-48.7%), times of n = 30
+// n = 33, c: 1005153 -> 513472 expected bytes (-48.9%), times of n = 30
+// n = 34, c: 1095293 -> 556551 expected bytes (-49.2%), times of n = 30
+// n = 35, c: 1185413 -> 601809 expected bytes (-49.2%), times of n = 30
+// n = 36, c: 1286045 -> 650266 expected bytes (-49.4%), times of n = 30
+// n = 37, c: 1386986 -> 701271 expected bytes (-49.4%), times of n = 30
+// n = 38, c: 1487906 -> 750150 expected bytes (-49.6%), times of n = 30
+// n = 39, c: 1599338 -> 799568 expected bytes (-50.0%), times of n = 30
+// n = 40, c: 1711078 -> 853774 expected bytes (-50.1%), times of n = 30
+// n = 41, c: 1822798 -> 912271 expected bytes (-50.0%), times of n = 30
+// n = 42, c: 1945031 -> 966117 expected bytes (-50.3%), times of n = 30
+// n = 43, c: 2067571 -> 1020327 expected bytes (-50.7%), times of n = 30
+// n = 44, c: 2190091 -> 1079367 expected bytes (-50.7%), times of n = 30
+// n = 45, c: 2323123 -> 1139323 expected bytes (-51.0%), times of n = 30
+// n = 46, c: 2456464 -> 1204126 expected bytes (-51.0%), times of n = 30
+// n = 47, c: 2589784 -> 1263166 expected bytes (-51.2%), times of n = 30
+// n = 48, c: 2733616 -> 1323125 expected bytes (-51.6%), times of n = 30
+// n = 49, c: 2877757 -> 1388832 expected bytes (-51.7%), times of n = 30
+// n = 50, c: 3021877 -> 1459727 expected bytes (-51.7%), times of n = 30
+// n = 51, c: 3176509 -> 1524175 expected bytes (-52.0%), times of n = 30
+// n = 52, c: 3331449 -> 1589884 expected bytes (-52.3%), times of n = 30
+// n = 53, c: 3486370 -> 1661341 expected bytes (-52.3%), times of n = 30
+// n = 54, c: 3651802 -> 1737986 expected bytes (-52.4%), times of n = 30
+// n = 55, c: 3817542 -> 1808183 expected bytes (-52.6%), times of n = 30
+// n = 56, c: 3983262 -> 1879643 expected bytes (-52.8%), times of n = 30
+// n = 57, c: 4159495 -> 1956849 expected bytes (-53.0%), times of n = 30
+// n = 58, c: 4336035 -> 2036359 expected bytes (-53.0%), times of n = 30
+// n = 59, c: 4512555 -> 2115192 expected bytes (-53.1%), times of n = 30
+// n = 60, c: 4699587 -> 2192402 expected bytes (-53.3%), times of n = 30
+// n = 61, c: 4892544 -> 2271912 expected bytes (-53.6%), times of n = 30
+// n = 62, c: 5069064 -> 2354868 expected bytes (-53.5%), times of n = 30
+// n = 63, c: 5256096 -> 2417141 expected bytes (-54.0%), times of n = 30
+// n = 64, c: 5393757 -> 3568784 expected bytes (-33.8%), times of n = 30
+// n = 13, q: 12001 -> 7913 expected bytes (-34.1%), times of n = 13
+// n = 14, q: 14976 -> 10106 expected bytes (-32.5%), times of n = 14
+// n = 15, q: 20766 -> 14337 expected bytes (-31.0%), times of n = 15
+// n = 16, q: 38884 -> 22638 expected bytes (-41.8%), times of n = 16
+// n = 17, q: 63553 -> 38452 expected bytes (-39.5%), times of n = 17
+// n = 18, q: 104275 -> 61722 expected bytes (-40.8%), times of n = 18
+// n = 19, q: 148651 -> 79976 expected bytes (-46.2%), times of n = 19
+// n = 20, q: 195806 -> 101473 expected bytes (-48.2%), times of n = 20
+// n = 21, q: 255810 -> 130198 expected bytes (-49.1%), times of n = 21
+// n = 22, q: 317426 -> 173030 expected bytes (-45.5%), times of n = 22
+// n = 23, q: 380671 -> 209588 expected bytes (-44.9%), times of n = 23
+// n = 24, q: 456158 -> 246067 expected bytes (-46.1%), times of n = 24
+// n = 25, q: 532943 -> 289452 expected bytes (-45.7%), times of n = 25
+// n = 26, q: 611198 -> 340947 expected bytes (-44.2%), times of n = 26
+// n = 27, q: 701616 -> 385845 expected bytes (-45.0%), times of n = 27
+// n = 28, q: 793290 -> 430846 expected bytes (-45.7%), times of n = 28
+// n = 29, q: 886417 -> 491765 expected bytes (-44.5%), times of n = 29
+// n = 30, q: 991694 -> 542036 expected bytes (-45.3%), times of n = 30
+// n = 31, q: 1098224 -> 595265 expected bytes (-45.8%), times of n = 30
+// n = 32, q: 1206202 -> 659056 expected bytes (-45.4%), times of n = 30
+// n = 33, q: 1326331 -> 725655 expected bytes (-45.3%), times of n = 30
+// n = 34, q: 1447711 -> 787483 expected bytes (-45.6%), times of n = 30
+// n = 35, q: 1570540 -> 851282 expected bytes (-45.8%), times of n = 30
+// n = 36, q: 1705519 -> 923674 expected bytes (-45.8%), times of n = 30
+// n = 37, q: 1841749 -> 998872 expected bytes (-45.8%), times of n = 30
+// n = 38, q: 1979428 -> 1069301 expected bytes (-46.0%), times of n = 30
+// n = 39, q: 2129257 -> 1141700 expected bytes (-46.4%), times of n = 30
+// n = 40, q: 2280337 -> 1222691 expected bytes (-46.4%), times of n = 30
+// n = 41, q: 2432866 -> 1306490 expected bytes (-46.3%), times of n = 30
+// n = 42, q: 2597545 -> 1385518 expected bytes (-46.7%), times of n = 30
+// n = 43, q: 2763476 -> 1466517 expected bytes (-46.9%), times of n = 30
+// n = 44, q: 2930855 -> 1554741 expected bytes (-47.0%), times of n = 30
+// n = 45, q: 3110383 -> 1644333 expected bytes (-47.1%), times of n = 30
+// n = 46, q: 3291164 -> 1736136 expected bytes (-47.2%), times of n = 30
+// n = 47, q: 3473393 -> 1824360 expected bytes (-47.5%), times of n = 30
+// n = 48, q: 3667771 -> 1913959 expected bytes (-47.8%), times of n = 30
+// n = 49, q: 3863402 -> 2012151 expected bytes (-47.9%), times of n = 30
+// n = 50, q: 4060481 -> 2110933 expected bytes (-48.0%), times of n = 30
+// n = 51, q: 4269710 -> 2209378 expected bytes (-48.3%), times of n = 30
+// n = 52, q: 4480190 -> 2307577 expected bytes (-48.5%), times of n = 30
+// n = 53, q: 4692119 -> 2413262 expected bytes (-48.6%), times of n = 30
+// n = 54, q: 4916198 -> 2519438 expected bytes (-48.8%), times of n = 30
+// n = 55, q: 5141528 -> 2628796 expected bytes (-48.9%), times of n = 30
+// n = 56, q: 5368307 -> 2735595 expected bytes (-49.0%), times of n = 30
+// n = 57, q: 5607236 -> 2847418 expected bytes (-49.2%), times of n = 30
+// n = 58, q: 5847417 -> 2962144 expected bytes (-49.3%), times of n = 30
+// n = 59, q: 6089046 -> 3080294 expected bytes (-49.4%), times of n = 30
+// n = 60, q: 6342824 -> 3198012 expected bytes (-49.6%), times of n = 30
+// n = 61, q: 6605577 -> 3315774 expected bytes (-49.8%), times of n = 30
+// n = 62, q: 6847206 -> 3433924 expected bytes (-49.8%), times of n = 30
+// n = 63, q: 7100984 -> 3524026 expected bytes (-50.4%), times of n = 30
+// n = 64, q: 7287705 -> 5217010 expected bytes (-28.4%), times of n = 30
 pub const BIN_PLANS: &[BinPlan] = &[
-    BinPlan { bit_vars: 13, target: Classical128, log_inv_rate: 1, folds: &[1], final_vars: 6, pow_bits: 0, queries: 463 },
-    BinPlan { bit_vars: 14, target: Classical128, log_inv_rate: 1, folds: &[2], final_vars: 6, pow_bits: 0, queries: 463 },
-    BinPlan { bit_vars: 15, target: Classical128, log_inv_rate: 1, folds: &[3], final_vars: 6, pow_bits: 0, queries: 463 },
-    BinPlan { bit_vars: 16, target: Classical128, log_inv_rate: 1, folds: &[4], final_vars: 6, pow_bits: 8, queries: 444 },
-    BinPlan { bit_vars: 17, target: Classical128, log_inv_rate: 1, folds: &[4, 1], final_vars: 6, pow_bits: 8, queries: 444 },
-    BinPlan { bit_vars: 18, target: Classical128, log_inv_rate: 1, folds: &[4], final_vars: 8, pow_bits: 16, queries: 425 },
-    BinPlan { bit_vars: 19, target: Classical128, log_inv_rate: 2, folds: &[4], final_vars: 9, pow_bits: 16, queries: 260 },
-    BinPlan { bit_vars: 20, target: Classical128, log_inv_rate: 2, folds: &[5], final_vars: 9, pow_bits: 18, queries: 257 },
-    BinPlan { bit_vars: 21, target: Classical128, log_inv_rate: 2, folds: &[5], final_vars: 10, pow_bits: 18, queries: 257 },
-    BinPlan { bit_vars: 22, target: Classical128, log_inv_rate: 2, folds: &[5, 2], final_vars: 9, pow_bits: 18, queries: 257 },
-    BinPlan { bit_vars: 23, target: Classical128, log_inv_rate: 2, folds: &[5, 2], final_vars: 10, pow_bits: 20, queries: 254 },
-    BinPlan { bit_vars: 24, target: Classical128, log_inv_rate: 3, folds: &[5, 3], final_vars: 10, pow_bits: 18, queries: 210 },
-    BinPlan { bit_vars: 25, target: Classical128, log_inv_rate: 4, folds: &[6, 3], final_vars: 10, pow_bits: 18, queries: 191 },
-    BinPlan { bit_vars: 26, target: Classical128, log_inv_rate: 3, folds: &[5, 3, 2], final_vars: 10, pow_bits: 22, queries: 205 },
-    BinPlan { bit_vars: 27, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 2], final_vars: 10, pow_bits: 22, queries: 205 },
-    BinPlan { bit_vars: 28, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 10, pow_bits: 22, queries: 205 },
-    BinPlan { bit_vars: 29, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 9, pow_bits: 22, queries: 205 },
-    BinPlan { bit_vars: 30, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 31, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 32, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 33, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 34, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 35, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 36, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 37, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 38, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 39, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 40, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 41, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 42, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 43, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 44, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 45, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 46, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 47, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 48, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 49, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 50, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 51, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 52, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 53, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 54, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 55, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 56, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 57, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 58, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 59, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 60, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 61, target: Classical128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 62, target: Classical128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 63, target: Classical128, log_inv_rate: 3, folds: &[6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 203 },
-    BinPlan { bit_vars: 64, target: Classical128, log_inv_rate: 2, folds: &[6, 5, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 248 },
-    BinPlan { bit_vars: 13, target: Qrom128, log_inv_rate: 1, folds: &[1], final_vars: 6, pow_bits: 0, queries: 637 },
-    BinPlan { bit_vars: 14, target: Qrom128, log_inv_rate: 1, folds: &[2], final_vars: 6, pow_bits: 0, queries: 637 },
-    BinPlan { bit_vars: 15, target: Qrom128, log_inv_rate: 1, folds: &[3], final_vars: 6, pow_bits: 0, queries: 637 },
-    BinPlan { bit_vars: 16, target: Qrom128, log_inv_rate: 1, folds: &[4], final_vars: 6, pow_bits: 0, queries: 637 },
-    BinPlan { bit_vars: 17, target: Qrom128, log_inv_rate: 1, folds: &[4, 1], final_vars: 6, pow_bits: 8, queries: 628 },
-    BinPlan { bit_vars: 18, target: Qrom128, log_inv_rate: 1, folds: &[4, 1, 1], final_vars: 6, pow_bits: 12, queries: 623 },
-    BinPlan { bit_vars: 19, target: Qrom128, log_inv_rate: 1, folds: &[4], final_vars: 9, pow_bits: 16, queries: 618 },
-    BinPlan { bit_vars: 20, target: Qrom128, log_inv_rate: 2, folds: &[4], final_vars: 10, pow_bits: 18, queries: 377 },
-    BinPlan { bit_vars: 21, target: Qrom128, log_inv_rate: 3, folds: &[5], final_vars: 10, pow_bits: 18, queries: 308 },
-    BinPlan { bit_vars: 22, target: Qrom128, log_inv_rate: 3, folds: &[5], final_vars: 11, pow_bits: 16, queries: 309 },
-    BinPlan { bit_vars: 23, target: Qrom128, log_inv_rate: 3, folds: &[5, 2], final_vars: 10, pow_bits: 18, queries: 308 },
-    BinPlan { bit_vars: 24, target: Qrom128, log_inv_rate: 3, folds: &[5, 3], final_vars: 10, pow_bits: 18, queries: 308 },
-    BinPlan { bit_vars: 25, target: Qrom128, log_inv_rate: 3, folds: &[5, 3], final_vars: 11, pow_bits: 20, queries: 307 },
-    BinPlan { bit_vars: 26, target: Qrom128, log_inv_rate: 3, folds: &[6, 3], final_vars: 11, pow_bits: 22, queries: 306 },
-    BinPlan { bit_vars: 27, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 2], final_vars: 10, pow_bits: 22, queries: 306 },
-    BinPlan { bit_vars: 28, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 10, pow_bits: 22, queries: 306 },
-    BinPlan { bit_vars: 29, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 11, pow_bits: 22, queries: 306 },
-    BinPlan { bit_vars: 30, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 31, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 32, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 33, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 34, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 35, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 36, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 37, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 38, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 39, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 40, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 41, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 42, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 43, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 44, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 45, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 46, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 47, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 48, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 49, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 50, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 51, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 52, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 53, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 54, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 55, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 56, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 57, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, queries: 305 },
-    BinPlan { bit_vars: 58, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, queries: 306 },
-    BinPlan { bit_vars: 59, target: Qrom128, log_inv_rate: 2, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, queries: 375 },
+    BinPlan { bit_vars: 13, target: Classical128, log_inv_rate: 1, folds: &[1], final_vars: 6, pow_bits: 0, agreement: 786433, mca_m: 18, mca_d: 53, queries: 463 },
+    BinPlan { bit_vars: 14, target: Classical128, log_inv_rate: 1, folds: &[2], final_vars: 6, pow_bits: 0, agreement: 790529, mca_m: 18, mca_d: 53, queries: 472 },
+    BinPlan { bit_vars: 15, target: Classical128, log_inv_rate: 1, folds: &[3], final_vars: 6, pow_bits: 0, agreement: 790529, mca_m: 18, mca_d: 53, queries: 472 },
+    BinPlan { bit_vars: 16, target: Classical128, log_inv_rate: 1, folds: &[4], final_vars: 6, pow_bits: 8, agreement: 790529, mca_m: 18, mca_d: 53, queries: 452 },
+    BinPlan { bit_vars: 17, target: Classical128, log_inv_rate: 1, folds: &[4, 1], final_vars: 6, pow_bits: 8, agreement: 790529, mca_m: 18, mca_d: 53, queries: 452 },
+    BinPlan { bit_vars: 18, target: Classical128, log_inv_rate: 3, folds: &[4], final_vars: 8, pow_bits: 0, agreement: 386561, mca_m: 265, mca_d: 4250, queries: 134 },
+    BinPlan { bit_vars: 19, target: Classical128, log_inv_rate: 3, folds: &[5], final_vars: 8, pow_bits: 8, agreement: 386561, mca_m: 265, mca_d: 4250, queries: 128 },
+    BinPlan { bit_vars: 20, target: Classical128, log_inv_rate: 3, folds: &[5], final_vars: 9, pow_bits: 8, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 127 },
+    BinPlan { bit_vars: 21, target: Classical128, log_inv_rate: 2, folds: &[5], final_vars: 10, pow_bits: 18, agreement: 533761, mca_m: 4135, mca_d: 80216, queries: 179 },
+    BinPlan { bit_vars: 22, target: Classical128, log_inv_rate: 2, folds: &[5, 2], final_vars: 9, pow_bits: 18, agreement: 538113, mca_m: 283, mca_d: 3911, queries: 181 },
+    BinPlan { bit_vars: 23, target: Classical128, log_inv_rate: 2, folds: &[5, 3], final_vars: 9, pow_bits: 20, agreement: 538113, mca_m: 283, mca_d: 3911, queries: 179 },
+    BinPlan { bit_vars: 24, target: Classical128, log_inv_rate: 3, folds: &[6, 3], final_vars: 9, pow_bits: 18, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 120 },
+    BinPlan { bit_vars: 25, target: Classical128, log_inv_rate: 4, folds: &[6, 3], final_vars: 10, pow_bits: 18, agreement: 268033, mca_m: 2172, mca_d: 101919, queries: 89 },
+    BinPlan { bit_vars: 26, target: Classical128, log_inv_rate: 4, folds: &[6, 3, 2], final_vars: 9, pow_bits: 20, agreement: 270465, mca_m: 3440, mca_d: 116081, queries: 88 },
+    BinPlan { bit_vars: 27, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 9, pow_bits: 22, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 117 },
+    BinPlan { bit_vars: 28, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 10, pow_bits: 22, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 116 },
+    BinPlan { bit_vars: 29, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 9, pow_bits: 22, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 117 },
+    BinPlan { bit_vars: 30, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 31, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 32, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 33, target: Classical128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 34, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 35, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 36, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 37, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 38, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 39, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 40, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 41, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 3], final_vars: 9, pow_bits: 24, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 116 },
+    BinPlan { bit_vars: 42, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 43, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 44, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 45, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 46, target: Classical128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 47, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 48, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 49, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 50, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 51, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 52, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 53, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 54, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 55, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 56, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 57, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 58, target: Classical128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 59, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 60, target: Classical128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 61, target: Classical128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 62, target: Classical128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 63, target: Classical128, log_inv_rate: 3, folds: &[6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 115 },
+    BinPlan { bit_vars: 64, target: Classical128, log_inv_rate: 2, folds: &[6, 5, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 533761, mca_m: 4135, mca_d: 80216, queries: 173 },
+    BinPlan { bit_vars: 13, target: Qrom128, log_inv_rate: 1, folds: &[1], final_vars: 6, pow_bits: 0, agreement: 786433, mca_m: 18, mca_d: 53, queries: 637 },
+    BinPlan { bit_vars: 14, target: Qrom128, log_inv_rate: 1, folds: &[2], final_vars: 6, pow_bits: 0, agreement: 790529, mca_m: 18, mca_d: 53, queries: 649 },
+    BinPlan { bit_vars: 15, target: Qrom128, log_inv_rate: 1, folds: &[3], final_vars: 6, pow_bits: 0, agreement: 790529, mca_m: 18, mca_d: 53, queries: 649 },
+    BinPlan { bit_vars: 16, target: Qrom128, log_inv_rate: 1, folds: &[4], final_vars: 6, pow_bits: 0, agreement: 790529, mca_m: 18, mca_d: 53, queries: 649 },
+    BinPlan { bit_vars: 17, target: Qrom128, log_inv_rate: 1, folds: &[4, 1], final_vars: 6, pow_bits: 8, agreement: 790529, mca_m: 18, mca_d: 53, queries: 639 },
+    BinPlan { bit_vars: 18, target: Qrom128, log_inv_rate: 3, folds: &[4], final_vars: 8, pow_bits: 0, agreement: 386561, mca_m: 265, mca_d: 4250, queries: 184 },
+    BinPlan { bit_vars: 19, target: Qrom128, log_inv_rate: 3, folds: &[4], final_vars: 9, pow_bits: 8, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 179 },
+    BinPlan { bit_vars: 20, target: Qrom128, log_inv_rate: 3, folds: &[5], final_vars: 9, pow_bits: 16, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 176 },
+    BinPlan { bit_vars: 21, target: Qrom128, log_inv_rate: 3, folds: &[5], final_vars: 10, pow_bits: 18, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 174 },
+    BinPlan { bit_vars: 22, target: Qrom128, log_inv_rate: 3, folds: &[5, 2], final_vars: 9, pow_bits: 16, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 176 },
+    BinPlan { bit_vars: 23, target: Qrom128, log_inv_rate: 3, folds: &[5, 3], final_vars: 9, pow_bits: 16, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 176 },
+    BinPlan { bit_vars: 24, target: Qrom128, log_inv_rate: 3, folds: &[5, 3], final_vars: 10, pow_bits: 18, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 174 },
+    BinPlan { bit_vars: 25, target: Qrom128, log_inv_rate: 3, folds: &[6, 3], final_vars: 10, pow_bits: 20, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 173 },
+    BinPlan { bit_vars: 26, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 2], final_vars: 9, pow_bits: 22, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 174 },
+    BinPlan { bit_vars: 27, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 9, pow_bits: 22, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 174 },
+    BinPlan { bit_vars: 28, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3], final_vars: 10, pow_bits: 20, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 173 },
+    BinPlan { bit_vars: 29, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 9, pow_bits: 22, agreement: 381697, mca_m: 876, mca_d: 19458, queries: 174 },
+    BinPlan { bit_vars: 30, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 31, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 32, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 33, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 34, target: Qrom128, log_inv_rate: 3, folds: &[6, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 35, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 36, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 37, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 38, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 39, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 40, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 41, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 2], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 42, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 43, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 44, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 45, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 46, target: Qrom128, log_inv_rate: 3, folds: &[6, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 47, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 48, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 49, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 50, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 51, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 52, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 53, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 54, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 55, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 56, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 57, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 58, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 59, target: Qrom128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 60, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 10, pow_bits: 24, agreement: 378369, mca_m: 315402, mca_d: 9771902, queries: 172 },
+    BinPlan { bit_vars: 61, target: Qrom128, log_inv_rate: 3, folds: &[7, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 62, target: Qrom128, log_inv_rate: 3, folds: &[7, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 63, target: Qrom128, log_inv_rate: 3, folds: &[6, 5, 5, 4, 4, 4, 4, 4, 4, 3, 3], final_vars: 11, pow_bits: 24, agreement: 376129, mca_m: 22663, mca_d: 980713, queries: 171 },
+    BinPlan { bit_vars: 64, target: Qrom128, log_inv_rate: 2, folds: &[6, 5, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3], final_vars: 11, pow_bits: 24, agreement: 531073, mca_m: 1273, mca_d: 34338, queries: 258 },
 ];

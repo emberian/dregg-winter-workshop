@@ -42,7 +42,7 @@ const MAX_SLOWDOWN: f64 = 1.25;
 const POW_LEVELS: &[u32] = &[0, 8, 12, 16, 18, 20, 22, 24];
 /// The sizes the table covers: every size the legacy shape accepted.
 const CLASSICAL_SIZES: std::ops::RangeInclusive<usize> = 13..=64;
-const QROM_SIZES: std::ops::RangeInclusive<usize> = 13..=59;
+const QROM_SIZES: std::ops::RangeInclusive<usize> = 13..=64;
 
 fn target_of(s: &str) -> BinTarget {
     match s {
@@ -350,13 +350,16 @@ fn lean_target(t: BinTarget) -> &'static str {
 fn line(p: &BinPcsParams) -> String {
     let folds: Vec<String> = p.fold_schedule.iter().map(|k| k.to_string()).collect();
     format!(
-        "binpcs n={} target={} rate={} folds={} final={} pow={} q={} k={}",
+        "binpcs n={} target={} rate={} folds={} final={} pow={} theta={} m={} D={} q={} k={}",
         p.bit_vars,
         target_code(p.target),
         p.log_inv_rate,
         folds.join(","),
         p.final_vars,
         p.pow_bits,
+        p.agreement,
+        p.mca_m,
+        p.mca_d,
         p.queries,
         p.challenge_rounds()
     )
@@ -387,32 +390,15 @@ theorem shippedRows_meet : shippedRows.all Row.meets = true := by decide +kernel
 /-- On every row of the plan table, one query fewer misses the target. -/
 theorem shippedRows_tight : shippedRows.all Row.tight = true := by decide +kernel
 
-/-- At every row of the plan table, under `[BCIKS20]` at the row's shape, the verifier accepts a
-false claim on at most `2^-184` (classical) or `2^-256` (QROM) of its coins and grinding words. -/
+/-- At every row of the plan table, under `[CWYZ26]` at the row's shape, the verifier accepts a
+claim false on every list member on at most `2^-184` (classical) or `2^-256` (QROM) of its coins
+and grinding words. -/
 theorem shippedRows_opening_sound : ∀ r ∈ shippedRows, r.OpeningSound :=
   rows_opening_sound shippedRows shippedRows_meet
 
 #assert_std_axioms shippedRows_meet shippedRows_tight shippedRows_opening_sound
 
 "#;
-
-/// The `f64` level of `p`'s shape at `queries` queries, as `build_params` computes it.
-fn level_at(p: &BinPcsParams, queries: usize) -> f64 {
-    use dsig_binfield::accounting::{CLASSICAL_LOG_QUERY_BUDGET, classical_bits, qrom_bits, rbr_bits};
-    let d0 = p.word_vars + p.log_inv_rate;
-    match p.target {
-        BinTarget::Classical128 => classical_bits(rbr_bits(queries, p.log_inv_rate, p.pow_bits as f64, d0), 400.0),
-        _ => qrom_bits(rbr_bits(queries, p.log_inv_rate, (p.pow_bits / 2) as f64, d0), p.challenge_rounds(), CLASSICAL_LOG_QUERY_BUDGET, 400.0),
-    }
-}
-
-/// How far from the `128`-bit threshold the `f64` accounting decides each shape's query count:
-/// the least margin above it at the chosen count and below it one query fewer.
-fn margins<'a>(ps: impl Iterator<Item = &'a BinPcsParams>) -> (f64, f64) {
-    ps.fold((f64::INFINITY, f64::INFINITY), |(a, b), p| {
-        (a.min(level_at(p, p.queries) - 128.0), b.min(128.0 - level_at(p, p.queries - 1)))
-    })
-}
 
 fn write() {
     let m = read_measurements();
@@ -451,12 +437,15 @@ fn write() {
         let t = if p.target == BinTarget::Classical128 { "Classical128" } else { "Qrom128" };
         writeln!(
             rs,
-            "    BinPlan {{ bit_vars: {}, target: {t}, log_inv_rate: {}, folds: &[{}], final_vars: {}, pow_bits: {}, queries: {} }},",
+            "    BinPlan {{ bit_vars: {}, target: {t}, log_inv_rate: {}, folds: &[{}], final_vars: {}, pow_bits: {}, agreement: {}, mca_m: {}, mca_d: {}, queries: {} }},",
             p.bit_vars,
             p.log_inv_rate,
             folds.join(", "),
             p.final_vars,
             p.pow_bits,
+            p.agreement,
+            p.mca_m,
+            p.mca_d,
             p.queries
         )
         .unwrap();
@@ -471,7 +460,7 @@ fn write() {
         let folds: Vec<String> = p.fold_schedule.iter().map(|k| k.to_string()).collect();
         writeln!(
             ln,
-            "  {}⟨{}, {}, {}, [{}], {}, {}, {}⟩{}",
+            "  {}⟨{}, {}, {}, [{}], {}, {}, {}, {}, {}, {}⟩{}",
             if i == 0 { "[" } else { " " },
             p.bit_vars,
             lean_target(p.target),
@@ -479,6 +468,9 @@ fn write() {
             folds.join(", "),
             p.final_vars,
             p.pow_bits,
+            p.agreement,
+            p.mca_m,
+            p.mca_d,
             p.queries,
             if i + 1 == rows.len() { "]" } else { "," }
         )
@@ -501,8 +493,6 @@ fn write() {
     for (_, note) in &rows {
         println!("{note}");
     }
-    let (above, below) = margins(rows.iter().map(|(p, _)| p));
-    println!("float margins: least level - 128 at a row's count {above:.3e} bits; least 128 - level one query below {below:.3e} bits");
     println!("wrote {} rows (the table had {})", rows.len(), BIN_PLANS.len());
 }
 

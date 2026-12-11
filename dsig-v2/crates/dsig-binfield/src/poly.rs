@@ -626,6 +626,21 @@ pub struct StreamingEq {
     eq_lo: Vec<BinExt>,
     eq_mid: Vec<BinExt>,
     top: Vec<BinExt>,
+    monomial: bool,
+}
+
+/// The monomial table `z^c = prod_{i in c} z_i` over `c in {0, 1}^k`: the dual of `eq(z, .)` under the
+/// Möbius transform, `sum_{y >= c} eq(z, y) = z^c`.
+pub fn monomial_table(point: &[BinExt]) -> Vec<BinExt> {
+    let mut table = vec![BinExt::ZERO; 1 << point.len()];
+    table[0] = BinExt::ONE;
+    for (i, &z) in point.iter().enumerate() {
+        let (lo, hi) = table[..2 << i].split_at_mut(1 << i);
+        for (h, &l) in hi.iter_mut().zip(lo.iter()) {
+            *h = l * z;
+        }
+    }
+    table
 }
 
 impl StreamingEq {
@@ -635,7 +650,26 @@ impl StreamingEq {
         let eq_lo = eq_table(&point[..lo_vars]);
         let eq_mid = eq_table(&point[lo_vars..lo_vars + mid_vars]);
         let top = point[lo_vars + mid_vars..].to_vec();
-        Self { lo_vars, mid_vars, eq_lo, eq_mid, top }
+        Self { lo_vars, mid_vars, eq_lo, eq_mid, top, monomial: false }
+    }
+
+    /// The same streaming form of the monomial table `z^c` ([`monomial_table`]) in place of
+    /// `eq(z, .)`.
+    pub fn new_monomial(point: &[BinExt]) -> Self {
+        let lo_vars = point.len().min(10);
+        let mid_vars = (point.len() - lo_vars).min(10);
+        let eq_lo = monomial_table(&point[..lo_vars]);
+        let eq_mid = monomial_table(&point[lo_vars..lo_vars + mid_vars]);
+        let top = point[lo_vars + mid_vars..].to_vec();
+        Self { lo_vars, mid_vars, eq_lo, eq_mid, top, monomial: true }
+    }
+
+    fn top_factor(&self, idx: usize) -> BinExt {
+        if self.monomial {
+            self.top.iter().enumerate().filter(|(i, _)| (idx >> i) & 1 == 1).fold(BinExt::ONE, |acc, (_, &z)| acc * z)
+        } else {
+            eq_at_index(&self.top, idx)
+        }
     }
 
     #[inline(always)]
@@ -658,14 +692,14 @@ impl StreamingEq {
         1usize << (self.lo_vars + self.mid_vars + self.top.len())
     }
 
-    /// High factor `eq(point[lo_vars..], block_idx)` for `block_idx = idx >> lo_vars`.
+    /// High factor `eq(point[lo_vars..], block_idx)` (or its monomial) for `block_idx = idx >> lo_vars`.
     #[inline(always)]
     pub fn block_scale(&self, block_idx: usize) -> BinExt {
         if self.top.is_empty() {
             self.eq_mid[block_idx]
         } else {
             let mid_mask = (1usize << self.mid_vars) - 1;
-            self.eq_mid[block_idx & mid_mask] * eq_at_index(&self.top, block_idx >> self.mid_vars)
+            self.eq_mid[block_idx & mid_mask] * self.top_factor(block_idx >> self.mid_vars)
         }
     }
 
@@ -702,6 +736,32 @@ mod tests {
     use super::*;
     use dsig_field::Field;
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn streaming_monomial_matches_the_mobius_dual_of_eq() {
+        let mut rng = SplitMix64::new(808);
+        for k in [0usize, 1, 5, 10, 11, 14] {
+            let pt: Vec<BinExt> = (0..k).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            let mono = StreamingEq::new_monomial(&pt);
+            let mut dual = if k <= 11 { eq_table(&pt) } else { Vec::new() };
+            // `sum_{y >= c} eq(z, y)`: the transpose of the Möbius transform, `lo ^= hi` per layer.
+            let mut half = 1;
+            while half < dual.len() {
+                for blk in dual.chunks_exact_mut(half << 1) {
+                    let (lo, hi) = blk.split_at_mut(half);
+                    lo.iter_mut().zip(hi.iter()).for_each(|(l, h)| *l ^= *h);
+                }
+                half <<= 1;
+            }
+            let table = monomial_table(&pt);
+            for i in (0..1usize << k).step_by(if k > 11 { 997 } else { 1 }) {
+                assert_eq!(mono.eval_at(i), table[i], "k={k} i={i}");
+                if k <= 11 {
+                    assert_eq!(table[i], dual[i], "k={k} i={i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn streaming_eq_matches_full_eq_table_across_widths() {
