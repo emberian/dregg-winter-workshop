@@ -21,15 +21,27 @@ module gives the source program a meaning and proves the circuit has no other.
 3. **What an accepted trace means (`book_sound`, `entry_sound`).** A book's semantics over a heap
    (cell to pair) and a sponge (a relation on instance records) is `BookSem`: the records that
    derive, a record deriving when its region `Runs` with calls that derive
-   (`ExecLookup.Derives`). If every lane satisfies its region's circuit, every enabled exec port's
+   (`ExecLookup.Derives`). If every lane satisfies its region's circuit and field system (what the
+   region and field coprocessors prove), every enabled exec port's
    words are some lane's record (the exec link), every enabled arena port reads the heap (the
    arena link), and every enabled hash port is a sponge instance (the hash link and the sponge
    circuit), then every enabled lane's record and the entry's are in `BookSem`. Those three are
    the only hypotheses. The semantics is a relation because an allocation may return any cell
    holding its pairs.
-4. **Teeth.** `tooth_book_sound_satisfiable`: a two-lane trace meets every hypothesis.
+4. **Field values.** A region may compute in `GF(2^320)`: the evaluator gives `SOp.extLin`,
+   `extMul`, `extFromWords` and `extToWords` their meaning in `BinExt320` (`estepX`), and
+   `compile_refines` takes, beside the word circuit, the region's field system (`FieldSat`: every
+   field row holds on the lane's slots, and every slot of the block has zero tail words). Its slots
+   then hold the canonical encodings of their values (`compile_slots_canonical`), and a lane that
+   fails its field system is refused by the field coprocessor's protocol
+   (`field_rows_rejected`, `BinExtRecursion.binExtMul_end_to_end_sound_binExt320` on the compiled
+   rows).
+5. **Teeth.** `tooth_book_sound_satisfiable`: a two-lane trace meets every hypothesis.
    `tooth_heap_load_bearing`: a lane that reads `999` where the heap holds `0` satisfies its
-   circuit and is outside the semantics.
+   circuit and is outside the semantics. `tooth_field_satisfiable`, `tooth_field_rows_load_bearing`
+   (a lane claiming `X (X + 1) = 7` satisfies its word circuit, fails its field system, and the
+   evaluator says `6`) and `tooth_field_tail_load_bearing` (a nonzero tail word passes every field
+   row and leaves the slot non-canonical).
 -/
 
 namespace PanZk.Zkvm.SemVmRefine
@@ -37,6 +49,12 @@ namespace PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRegionsEmit.SemReg
+open Dsig.BinField (BinExt320)
+open PanZk.Zkvm.BinExtRecursion (BinExtLin BinExtRow BinExtTerm evalLin evalLinTerms evalSlot TailZero frob frob_add
+  frob_eq_npow frob_add_char2 frob_zero binExt320_isChar2 canonicalSlot evalSlot_canonicalSlot tailZero_canonicalSlot
+  binExtSlot_eq_iff_bits_and_tail evalSlot_eq_fromBits)
+open PanZk.Zkvm.BinExtVole (limbOf fromBits packBits testBit_packBits limbOf_ofWords_0 limbOf_ofWords_1
+  limbOf_ofWords_2 limbOf_ofWords_3 limbOf_ofWords_4)
 
 set_option autoImplicit false
 
@@ -139,6 +157,25 @@ def estep (es : ESt) : SOp → ESt
   | .hashAlloc c v0 v1 v2 v3 => allocOp (es.runs (es.v c)) [(es.v v0, es.v v1), (es.v v2, es.v v3)] es
   | .hash c ins => hashOp (es.runs (es.v c)) (ins.map es.v) es
   | .call c k a0 a1 => callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) es
+  | .extLin .. => es
+  | .extMul .. => es
+  | .extFromWords .. => es
+  | .extToWords .. => es
+
+/-- The five 64-bit limbs of a field element. -/
+def limbs (x : BinExt320) : List (BitVec 64) := (List.range 5).map fun k => BitVec.ofNat 64 (limbOf x k)
+
+def xv (xs : List BinExt320) (i : Nat) : BinExt320 := xs.getD i 0
+
+/-- One operation with the field values (`GF(2^320)`, `BinExt320`). -/
+def estepX (p : ESt × List BinExt320) : SOp → ESt × List BinExt320
+  | .extLin c ts => (p.1, p.2 ++ [ts.foldl (fun acc t => acc + frob t.2 (xv p.2 t.1)) c])
+  | .extMul a b => (p.1, p.2 ++ [xv p.2 a * xv p.2 b])
+  | .extFromWords ws =>
+    (p.1, p.2 ++ [BinExt320.ofWords ((ws.map p.1.v).getD 0 0#64).toNat ((ws.map p.1.v).getD 1 0#64).toNat
+      ((ws.map p.1.v).getD 2 0#64).toNat ((ws.map p.1.v).getD 3 0#64).toNat ((ws.map p.1.v).getD 4 0#64).toNat])
+  | .extToWords a => (p.1.pushAll (limbs (xv p.2 a)), p.2)
+  | op => (estep p.1 op, p.2)
 
 /-- What a lane returns, and the queries it made with their replies. -/
 structure Outcome where
@@ -158,7 +195,7 @@ def einit (src : SemSrc) (a0 a1 fuelIn : BitVec 64) (rs : List Reply) : ESt :=
 replies `rs`: `ret0` is the return value when the status is `0` (else `0`), `fuel_out` is
 `fuel_in` when the region cannot pay its cost (else the running fuel). -/
 def evalSrc (src : SemSrc) (a0 a1 fuelIn : BitVec 64) (rs : List Reply) : Outcome :=
-  let es := src.ops.foldl estep (einit src a0 a1 fuelIn rs)
+  let es := (src.ops.foldl estepX (einit src a0 a1 fuelIn rs, [])).1
   { ret := if es.status = 0#64 then es.v src.ret else 0#64
     fuelOut := if fuelIn.toNat < src.cost then fuelIn else es.fuel
     status := es.status
@@ -173,6 +210,7 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
       some (.alloc (cells.map fun c => (w c.2.1, w c.2.2)), [w ptr]) else none
   | .hash en ins outs => if w en = BitVec.allOnes 64 then some (.hash (ins.map w), outs.map w) else none
   | .mul .. => none
+  | .field .. => none
 
 /-! ## 2. Value facts of the compiler's helpers -/
 
@@ -1024,6 +1062,10 @@ theorem lift {w : Nat → BitVec 64} {st s' : RSt} {f g : ESt → ESt}
     Mono st s' ∧ (RowsSat s'.rows w → MulsSat s'.muls w → StepSim w st s' g) :=
   ⟨h.1, fun hr _ => (h.2 hr).congr hfg⟩
 
+theorem sim_id (w : Nat → BitVec 64) (st : RSt) :
+    Mono st st ∧ (RowsSat st.rows w → StepSim w st st (fun es => es)) :=
+  ⟨⟨fun _ h => h, fun _ h => h⟩, fun _ => ⟨[], by simp, fun _ _ hrel hrs => ⟨hrel, by simpa using hrs⟩⟩⟩
+
 /-- **One operation.** The compiler's step and the evaluator's step agree. -/
 theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
     Mono st (stepOp st op) ∧ (RowsSat (stepOp st op).rows w → MulsSat (stepOp st op).muls w →
@@ -1058,6 +1100,10 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | hashAlloc c v0 v1 v2 v3 => exact lift (sim_hashAlloc w _ _ _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
   | hash c ins => exact lift (sim_hash w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, List.map_map, Function.comp_def, hrel.val]
   | call c k a0 a1 => exact lift (sim_call w _ _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
+  | extLin _ _ => exact lift (sim_id w st) fun _ _ => rfl
+  | extMul _ _ => exact lift (sim_id w st) fun _ _ => rfl
+  | extFromWords _ => exact lift (sim_id w st) fun _ _ => rfl
+  | extToWords _ => exact lift (sim_id w st) fun _ _ => rfl
 
 /-- **A program.** The fold of the compiler and the fold of the evaluator agree. -/
 theorem fold_sim (w : Nat → BitVec 64) (hen : w wEn = BitVec.allOnes 64) :
@@ -1098,43 +1144,490 @@ theorem init_rel (src : SemSrc) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64
       eval_sll1]
     exact hd
 
+/-! ## 4b. Field values: the slot block and the paired simulation -/
+
+/-- `x^(2^320) = x` in `GF(2^320)`. -/
+theorem frob_320 (x : BinExt320) : frob 320 x = x := by
+  rw [frob_eq_npow, ← BinExt320.length_elems]
+  exact Dsig.BinField.fermat _ BinExt320.nodup_elems BinExt320.mem_elems x
+
+theorem frob_mul320 (x : BinExt320) : ∀ q : Nat, frob (320 * q) x = x
+  | 0 => rfl
+  | q + 1 => by rw [Nat.mul_succ, frob_add, frob_mul320 x q, frob_320]
+
+theorem frob_mod (n : Nat) (x : BinExt320) : frob (n % 320) x = frob n x := by
+  calc frob (n % 320) x
+    _ = frob (n % 320) (frob (320 * (n / 320)) x) := by rw [frob_mul320]
+    _ = frob (320 * (n / 320) + n % 320) x := (frob_add _ _ x).symm
+    _ = frob n x := by rw [Nat.div_add_mod]
+
+theorem frob_addE (f : Nat) (x y : BinExt320) : frob f (x + y) = frob f x + frob f y :=
+  frob_add_char2 binExt320_isChar2 f x y
+
+theorem frob_zeroE (f : Nat) : frob f (0 : BinExt320) = 0 := frob_zero f
+
+theorem evalLinTerms_append (S : Nat → Fin 512 → Bool) :
+    ∀ a b : List BinExtTerm, evalLinTerms S (a ++ b) = evalLinTerms S a + evalLinTerms S b
+  | [], b => by simp only [List.nil_append, evalLinTerms]; grind
+  | t :: a, b => by simp only [List.cons_append, evalLinTerms, evalLinTerms_append S a b]; grind
+
+theorem eval_const (S : Nat → Fin 512 → Bool) (c : BinExt320) : evalLin S (ELin.const c) = c := by
+  simp only [evalLin, ELin.const, evalLinTerms]; grind
+
+theorem eval_slot (S : Nat → Fin 512 → Bool) (s : Nat) : evalLin S (ELin.slot s) = evalSlot (S s) := by
+  simp only [evalLin, ELin.slot, evalLinTerms]; show 0 + (evalSlot (S s) + 0) = _; grind
+
+theorem eval_add (S : Nat → Fin 512 → Bool) (x y : BinExtLin) :
+    evalLin S (ELin.add x y) = evalLin S x + evalLin S y := by
+  simp only [evalLin, ELin.add, evalLinTerms_append]; grind
+
+theorem evalLinTerms_frob (S : Nat → Fin 512 → Bool) (g : Nat) :
+    ∀ ts : List BinExtTerm, evalLinTerms S (ts.map fun t => ⟨t.slot, (t.frob + g) % 320⟩) = frob g (evalLinTerms S ts)
+  | [] => by simp only [List.map_nil, evalLinTerms]; exact (frob_zeroE g).symm
+  | t :: ts => by
+    simp only [List.map_cons, evalLinTerms, evalLinTerms_frob S g ts]
+    rw [frob_addE, frob_mod, frob_add]
+
+theorem eval_frobBy (S : Nat → Fin 512 → Bool) (f : Nat) (x : BinExtLin) :
+    evalLin S (ELin.frobBy f x) = frob f (evalLin S x) := by
+  simp only [evalLin, ELin.frobBy, evalLinTerms_frob, frob_addE, frob_mod]
+
+theorem getD_eval (S : Nat → Fin 512 → Bool) (env : List BinExtLin) (xs : List BinExt320)
+    (h : env.map (evalLin S) = xs) (i : Nat) : evalLin S (env.getD i (ELin.const 0)) = xs.getD i 0 := by
+  subst h
+  induction env generalizing i with
+  | nil => simp [eval_const]
+  | cons l env ih => cases i with
+    | zero => rfl
+    | succ n => exact ih n
+
+theorem eval_ofTerms (S : Nat → Fin 512 → Bool) (env : List BinExtLin) (xs : List BinExt320)
+    (h : env.map (evalLin S) = xs) (c : BinExt320) (ts : List (Nat × Nat)) :
+    evalLin S (ELin.ofTerms c env ts) = ts.foldl (fun acc t => acc + frob t.2 (xs.getD t.1 0)) c := by
+  unfold ELin.ofTerms
+  suffices ∀ (L : BinExtLin) (v : BinExt320), evalLin S L = v →
+      evalLin S (ts.foldl (fun acc t => ELin.add acc (ELin.frobBy t.2 (env.getD t.1 (ELin.const 0)))) L) =
+        ts.foldl (fun acc t => acc + frob t.2 (xs.getD t.1 0)) v from this _ _ (eval_const S c)
+  induction ts with
+  | nil => intro L v hv; exact hv
+  | cons t ts ih =>
+    intro L v hv
+    exact ih _ _ (by rw [eval_add, eval_frobBy, getD_eval S env xs h, hv])
+
+theorem eval_bareSlot (S : Nat → Fin 512 → Bool) {l : BinExtLin} {s : Nat} (h : ELin.bareSlot? l = some s) :
+    evalLin S l = evalSlot (S s) := by
+  obtain ⟨c, ts⟩ := l
+  unfold ELin.bareSlot? at h
+  split at h
+  · rename_i t ht
+    split at h
+    · rename_i hc
+      cases h
+      obtain ⟨hc0, hf⟩ := hc
+      simp only at hc0
+      obtain ⟨sl, fr⟩ := t
+      simp only at hf
+      subst hc0 hf ht
+      simp only [evalLin, evalLinTerms]; show 0 + (evalSlot (S sl) + 0) = _; grind
+    · cases h
+  · cases h
+
+theorem packBits_toNat (x : BitVec 64) (f : Nat → Bool) (hf : ∀ b < 64, f b = x.getLsbD b) :
+    packBits 64 f = x.toNat := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [testBit_packBits]
+  by_cases hi : i < 64
+  · simp [hi, hf i hi, BitVec.testBit_toNat]
+  · have : x.toNat < 2 ^ i := Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by decide) (by omega))
+    simp [hi, Nat.testBit_lt_two_pow this]
+
+/-- **A slot's value is its five limb words.** -/
+theorem evalSlot_laneSlots (w : Nat → BitVec 64) (sb s : Nat) :
+    evalSlot (laneSlots w sb s) = BinExt320.ofWords (w (slotWord sb s 0)).toNat (w (slotWord sb s 1)).toNat
+      (w (slotWord sb s 2)).toNat (w (slotWord sb s 3)).toNat (w (slotWord sb s 4)).toNat := by
+  rw [evalSlot_eq_fromBits]
+  unfold fromBits
+  have key : ∀ k, k < 5 → ∀ b < 64,
+      (if h : 64 * k + b < 512 then laneSlots w sb s ⟨64 * k + b, h⟩ else false) = (w (slotWord sb s k)).getLsbD b := by
+    intro k hk b hb
+    rw [dite_eq_left (by omega)]
+    simp only [laneSlots]
+    rw [show (64 * k + b) / 64 = k by omega, show (64 * k + b) % 64 = b by omega]
+  congr 1
+  · exact packBits_toNat _ _ fun b hb => by simpa using key 0 (by decide) b hb
+  · exact packBits_toNat _ _ fun b hb => by simpa using key 1 (by decide) b hb
+  · exact packBits_toNat _ _ fun b hb => by simpa using key 2 (by decide) b hb
+  · exact packBits_toNat _ _ fun b hb => by simpa using key 3 (by decide) b hb
+  · exact packBits_toNat _ _ fun b hb => by simpa using key 4 (by decide) b hb
+
+/-- The limb words of a field element. -/
+theorem limbs_ofWords (a b c d e : BitVec 64) :
+    limbs (BinExt320.ofWords a.toNat b.toNat c.toNat d.toNat e.toNat) = [a, b, c, d, e] := by
+  have hx : ∀ x : BitVec 64, BitVec.ofNat 64 (x.toNat % 2 ^ 64) = x := fun x => by
+    apply BitVec.eq_of_toNat_eq; simp [Nat.mod_eq_of_lt x.isLt]
+  simp only [limbs, List.range, List.range.loop, List.map_cons, List.map_nil, limbOf_ofWords_0, limbOf_ofWords_1,
+    limbOf_ofWords_2, limbOf_ofWords_3, limbOf_ofWords_4, hx]
+
+theorem limbs_slot (w : Nat → BitVec 64) (sb s : Nat) :
+    limbs (evalSlot (laneSlots w sb s)) = (slotVals sb s).map (fun l => l.eval w) := by
+  rw [evalSlot_laneSlots, limbs_ofWords]
+  simp [slotVals, List.range, List.range.loop, WordLin.eval_word]
+
+/-- The field rows hold on the slots. -/
+def BxSat (bx : List BinExtRow) (S : Nat → Fin 512 → Bool) : Prop :=
+  ∀ row ∈ bx, evalLin S row.a * evalLin S row.b + evalLin S row.c = 0
+
+/-- A row naming a fresh slot gives the slot its value. -/
+theorem fieldRow_val (S : Nat → Fin 512 → Bool) (a b c : BinExtLin) (s : Nat)
+    (h : evalLin S a * evalLin S b + evalLin S (ELin.add c (ELin.slot s)) = 0) :
+    evalSlot (S s) = evalLin S a * evalLin S b + evalLin S c := by
+  rw [eval_add, eval_slot] at h
+  grind
+
+/-- The compiler's paired state and the evaluator's agree: the words (`Rel`) and the field values. -/
+structure Rel2 (w : Nat → BitVec 64) (sb : Nat) (p : RSt × XSt) (q : ESt × List BinExt320) : Prop where
+  rel : Rel w p.1 q.1
+  ext : p.2.eenv.map (evalLin (laneSlots w sb)) = q.2
+
+def Mono2 (p p' : RSt × XSt) : Prop := Mono p.1 p'.1 ∧ ∀ r ∈ p.2.bx, r ∈ p'.2.bx
+
+theorem Mono2.trans {a b c : RSt × XSt} (h1 : Mono2 a b) (h2 : Mono2 b c) : Mono2 a c :=
+  ⟨h1.1.trans h2.1, fun r h => h2.2 r (h1.2 r h)⟩
+
+/-- Everything the rows of a paired state give. -/
+def Sat2 (w : Nat → BitVec 64) (sb : Nat) (p : RSt × XSt) : Prop :=
+  RowsSat p.1.rows w ∧ MulsSat p.1.muls w ∧ BxSat p.2.bx (laneSlots w sb)
+
+theorem Sat2.mono {w : Nat → BitVec 64} {sb : Nat} {p p' : RSt × XSt} (h : Mono2 p p') (hs : Sat2 w sb p') :
+    Sat2 w sb p :=
+  ⟨fun r hr => hs.1 r (h.1.1 r hr), fun m hm => hs.2.1 m (h.1.2 m hm), fun r hr => hs.2.2 r (h.2 r hr)⟩
+
+def StepSim2 (w : Nat → BitVec 64) (sb : Nat) (p p' : RSt × XSt) (f : ESt × List BinExt320 → ESt × List BinExt320) : Prop :=
+  ∃ E : List Effect, p'.1.effects = E ++ p.1.effects ∧ ∀ (q : ESt × List BinExt320) (T : List Reply), Rel2 w sb p q →
+    q.1.rs = (E.reverse.filterMap (portQR w)).map Prod.snd ++ T → Rel2 w sb p' (f q) ∧ (f q).1.rs = T
+
+theorem lift2 {w : Nat → BitVec 64} {sb : Nat} {p : RSt × XSt} {s' : RSt} {f : ESt → ESt}
+    (h : Mono p.1 s' ∧ (RowsSat s'.rows w → MulsSat s'.muls w → StepSim w p.1 s' f)) :
+    Mono2 p (s', p.2) ∧ (Sat2 w sb (s', p.2) → StepSim2 w sb p (s', p.2) (fun q => (f q.1, q.2))) := by
+  refine ⟨⟨h.1, fun _ h => h⟩, fun hs => ?_⟩
+  obtain ⟨E, he, hE⟩ := h.2 hs.1 hs.2.1
+  exact ⟨E, he, fun q T hrel hrs => ⟨⟨(hE q.1 T hrel.rel hrs).1, hrel.ext⟩, (hE q.1 T hrel.rel hrs).2⟩⟩
+
+theorem rel_field {w : Nat → BitVec 64} {st : RSt} {es : ESt} (h : Rel w st es) (i s : Nat) :
+    Rel w { st with effects := [Effect.field i s] ++ st.effects } es :=
+  ⟨h.vals, h.status, h.fuel, by rw [h.log]; simp [portQR]⟩
+
+theorem xval_eval {w : Nat → BitVec 64} {sb : Nat} {p : RSt × XSt} {q : ESt × List BinExt320} (h : Rel2 w sb p q)
+    (i : Nat) : evalLin (laneSlots w sb) (xval p.2 i) = xv q.2 i :=
+  getD_eval _ _ _ h.ext i
+
+theorem sim_extLin (w : Nat → BitVec 64) (sb : Nat) (c : BinExt320) (ts : List (Nat × Nat)) (p : RSt × XSt) :
+    Mono2 p (stepX sb p (.extLin c ts)) ∧ (Sat2 w sb (stepX sb p (.extLin c ts)) →
+      StepSim2 w sb p (stepX sb p (.extLin c ts)) (fun q => estepX q (.extLin c ts))) := by
+  refine ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun _ h => h⟩, fun _ => ⟨[], by simp [stepX], fun q T hrel hrs => ⟨⟨hrel.rel, ?_⟩, ?_⟩⟩⟩
+  · simp only [stepX, estepX, List.map_append, List.map_cons, List.map_nil, hrel.ext]
+    rw [eval_ofTerms _ _ _ hrel.ext]; rfl
+  · simpa [estepX] using hrs
+
+theorem sim_extMul (w : Nat → BitVec 64) (sb : Nat) (a b : Nat) (p : RSt × XSt) :
+    Mono2 p (stepX sb p (.extMul a b)) ∧ (Sat2 w sb (stepX sb p (.extMul a b)) →
+      StepSim2 w sb p (stepX sb p (.extMul a b)) (fun q => estepX q (.extMul a b))) := by
+  refine ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun r h => by simp [stepX, fieldRow, h]⟩, fun hs => ?_⟩
+  refine ⟨[Effect.field p.2.bx.length p.2.nslot], by simp [stepX, fieldRow], fun q T hrel hrs => ⟨⟨?_, ?_⟩, ?_⟩⟩
+  · exact rel_field hrel.rel _ _
+  · have hrow := hs.2.2 ⟨xval p.2 a, xval p.2 b, ELin.add (ELin.const 0) (ELin.slot p.2.nslot)⟩
+      (by simp [stepX, fieldRow])
+    have hv := fieldRow_val _ _ _ _ _ hrow
+    simp only [stepX, fieldRow, estepX, List.map_append, List.map_cons, List.map_nil, hrel.ext, eval_slot]
+    rw [hv, eval_const, xval_eval hrel, xval_eval hrel]
+    grind
+  · have hq : portQR w (Effect.field p.2.bx.length p.2.nslot) = none := rfl
+    simpa [estepX, hq] using hrs
+
+theorem wordsGetD_eval {w : Nat → BitVec 64} {st : RSt} {es : ESt} (h : Rel w st es) (ws : List Nat) (k : Nat) :
+    ((ws.map (val st)).getD k WordLin.zero).eval w = (ws.map es.v).getD k 0#64 := by
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases ws[k]? with
+  | none => simp [WordLin.eval, WordLin.zero]
+  | some i => simp [h.val i]
+
+theorem sim_extFromWords (w : Nat → BitVec 64) (sb : Nat) (ws : List Nat) (p : RSt × XSt) :
+    Mono2 p (stepX sb p (.extFromWords ws)) ∧ (Sat2 w sb (stepX sb p (.extFromWords ws)) →
+      StepSim2 w sb p (stepX sb p (.extFromWords ws)) (fun q => estepX q (.extFromWords ws))) := by
+  refine ⟨⟨⟨fun r h => by simp [stepX, h], fun _ h => h⟩, fun _ h => h⟩, fun hs => ?_⟩
+  refine ⟨[], by simp [stepX], fun q T hrel hrs =>
+    ⟨⟨⟨hrel.rel.vals, hrel.rel.status, hrel.rel.fuel, hrel.rel.log⟩, ?_⟩, by simpa [estepX] using hrs⟩⟩
+  have hpin : ∀ k, k < 5 → w (slotWord sb p.2.nslot k) = (ws.map q.1.v).getD k 0#64 := by
+    intro k hk
+    have hr := hs.1 (WordAndRow.eqLin (WordLin.word (slotWord sb p.2.nslot k)) ((ws.map (val p.1)).getD k WordLin.zero))
+      (by simp only [stepX, slotPins, List.mem_append, List.mem_map, List.mem_range]; exact Or.inl ⟨k, hk, rfl⟩)
+    have := (WordAndRow.sat_eqLin_iff _ _ w).mp hr
+    rw [WordLin.eval_word] at this
+    rw [this, wordsGetD_eval hrel.rel]
+  simp only [stepX, estepX, List.map_append, List.map_cons, List.map_nil, hrel.ext, eval_slot, evalSlot_laneSlots,
+    hpin 0 (by decide), hpin 1 (by decide), hpin 2 (by decide), hpin 3 (by decide), hpin 4 (by decide)]
+
+theorem sim_extToWords (w : Nat → BitVec 64) (sb : Nat) (a : Nat) (p : RSt × XSt) :
+    Mono2 p (stepX sb p (.extToWords a)) ∧ (Sat2 w sb (stepX sb p (.extToWords a)) →
+      StepSim2 w sb p (stepX sb p (.extToWords a)) (fun q => estepX q (.extToWords a))) := by
+  cases hb : ELin.bareSlot? (xval p.2 a) with
+  | some s =>
+    have hst : stepX sb p (.extToWords a) = ({ p.1 with env := p.1.env ++ slotVals sb s }, p.2) := by
+      simp [stepX, hb]
+    rw [hst]
+    refine ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun _ h => h⟩, fun _ => ⟨[], by simp, fun q T hrel hrs => ⟨⟨?_, hrel.ext⟩, ?_⟩⟩⟩
+    · have hv : xv q.2 a = evalSlot (laneSlots w sb s) := by rw [← xval_eval hrel, eval_bareSlot _ hb]
+      refine ⟨?_, hrel.rel.status, hrel.rel.fuel, by simpa [estepX, ESt.pushAll] using hrel.rel.log⟩
+      simp only [estepX, ESt.pushAll, List.map_append, hrel.rel.vals, hv, limbs_slot]
+    · simpa [estepX, ESt.pushAll] using hrs
+  | none =>
+    have hst : stepX sb p (.extToWords a) =
+        ({ (fieldRow (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2).2.1 with
+            env := p.1.env ++ slotVals sb p.2.nslot }, (fieldRow (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2).2.2) := by
+      simp [stepX, hb, fieldRow]
+    rw [hst]
+    refine ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun r h => by simp [fieldRow, h]⟩, fun hs => ?_⟩
+    refine ⟨[Effect.field p.2.bx.length p.2.nslot], by simp [fieldRow], fun q T hrel hrs => ⟨⟨?_, ?_⟩, ?_⟩⟩
+    · have hrow := hs.2.2 ⟨ELin.const 0, ELin.const 0, ELin.add (xval p.2 a) (ELin.slot p.2.nslot)⟩
+        (by simp [fieldRow])
+      have hv0 := fieldRow_val _ _ _ _ _ hrow
+      rw [eval_const, xval_eval hrel] at hv0
+      have hv : xv q.2 a = evalSlot (laneSlots w sb p.2.nslot) := by rw [hv0]; grind
+      refine ⟨?_, hrel.rel.status, hrel.rel.fuel, ?_⟩
+      · simp only [estepX, ESt.pushAll, List.map_append, hrel.rel.vals, hv, limbs_slot]
+      · simp only [fieldRow, estepX, ESt.pushAll]; rw [hrel.rel.log]; simp [portQR]
+    · simpa [fieldRow, estepX] using hrel.ext
+    · have hq : portQR w (Effect.field p.2.bx.length p.2.nslot) = none := rfl
+      simpa [estepX, ESt.pushAll, hq] using hrs
+
+/-- **One operation, with the field values.** -/
+theorem step_sim2 (w : Nat → BitVec 64) (sb : Nat) (p : RSt × XSt) (op : SOp) (hinv : Inv cost p.1)
+    (hen : w wEn = BitVec.allOnes 64) :
+    Mono2 p (stepX sb p op) ∧ (Sat2 w sb (stepX sb p op) → StepSim2 w sb p (stepX sb p op) (fun q => estepX q op)) := by
+  cases op
+  case extLin c ts => exact sim_extLin w sb c ts p
+  case extMul a b => exact sim_extMul w sb a b p
+  case extFromWords ws => exact sim_extFromWords w sb ws p
+  case extToWords a => exact sim_extToWords w sb a p
+  all_goals exact lift2 (step_sim w p.1 _ hinv hen)
+
+/-- **A program, with the field values.** -/
+theorem fold_sim2 (w : Nat → BitVec 64) (sb : Nat) (hen : w wEn = BitVec.allOnes 64) :
+    ∀ (ops : List SOp) (p : RSt × XSt), Inv cost p.1 →
+      Mono2 p (ops.foldl (stepX sb) p) ∧
+      (Sat2 w sb (ops.foldl (stepX sb) p) → StepSim2 w sb p (ops.foldl (stepX sb) p) (fun q => ops.foldl estepX q))
+  | [], p, _ => ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun _ h => h⟩, fun _ =>
+      ⟨[], by simp, fun q T hrel hrs => ⟨hrel, by simpa using hrs⟩⟩⟩
+  | op :: ops, p, hinv => by
+    obtain ⟨m1, s1⟩ := step_sim2 w sb p op hinv hen
+    obtain ⟨m2, s2⟩ := fold_sim2 w sb hen ops (stepX sb p op) (good_stepX sb p op hinv)
+    refine ⟨m1.trans m2, fun hs => ?_⟩
+    obtain ⟨E, he, hE⟩ := s1 (Sat2.mono m2 hs)
+    obtain ⟨D, hd, hD⟩ := s2 hs
+    refine ⟨D ++ E, by rw [List.foldl_cons, hd, he, List.append_assoc], fun q T hrel hrs => ?_⟩
+    have hrs' : q.1.rs = (E.reverse.filterMap (portQR w)).map Prod.snd ++
+        ((D.reverse.filterMap (portQR w)).map Prod.snd ++ T) := by
+      rw [hrs, List.reverse_append, List.filterMap_append, List.map_append, List.append_assoc]
+    obtain ⟨hrel1, hrs1⟩ := hE q _ hrel hrs'
+    exact hD (estepX q op) T hrel1 hrs1
+
+/-- A region without field values satisfies its (empty) field system. -/
+theorem fieldSat_of_empty (r : CompiledSemRegion) (w : Nat → BitVec 64) (hn : r.nslot = 0) (hb : r.bx = []) :
+    r.FieldSat w :=
+  ⟨by simp [hb], fun s hs => by simp [CompiledSemRegion.blockSlots, hn] at hs⟩
+
 /-- **Refinement.** For every source program and every assignment satisfying its compiled circuit
 with an enabled lane: run on the lane's `(arg0, arg1, fuel_in)` and on the replies its enabled ports
 hold, the evaluator returns the lane's `ret0`, `fuel_out` and `status` words, and its log of
 `(query, reply)` pairs is exactly the lane's enabled ports in program order, each with the query
 its words name and the reply its oracle words hold. -/
 theorem compile_refines (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
-    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hen : w wEn = BitVec.allOnes 64) :
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hfield : (compile src).FieldSat w)
+    (hen : w wEn = BitVec.allOnes 64) :
     evalSrc src (w wArg0) (w wArg1) (w wFuelIn) (((compile src).effects.filterMap (portQR w)).map Prod.snd) =
       { ret := w (compile src).ret0Word, fuelOut := w (compile src).fuelOutWord,
         status := w (compile src).statusWord, log := (compile src).effects.filterMap (portQR w) } := by
   obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
   have hrR : RowsSat (runOps src).rows w := RowsSat.mono hg hs
   have hmR : MulsSat (runOps src).muls w := fun m hm =>
-    hsat.2 m (List.mem_reverse.mpr (by rw [(materialize_keep (runOps src).status (runOps src)).2]; exact hm))
-  obtain ⟨hmono, hfold⟩ := fold_sim w hen src.ops (initSt src.regionId src.cost) (inv_init _ _ h1 h64)
-  obtain ⟨D, hD, hsim⟩ := hfold hrR hmR
+    hsat.2 m (List.mem_reverse.mpr (by
+      show m ∈ (materialize (runOps src).status (runOps src)).2.muls
+      rw [(materialize_keep (runOps src).status (runOps src)).2]; exact hm))
+  have hbR : BxSat (runX src).bx (laneSlots w src.slotBase) := hfield.1
+  obtain ⟨hmono, hfold⟩ := fold_sim2 w src.slotBase hen src.ops (initSt src.regionId src.cost, x0) (inv_init _ _ h1 h64)
+  obtain ⟨D, hD, hsim⟩ := hfold ⟨hrR, hmR, hbR⟩
   have hce : (compile src).effects = (runOps src).effects.reverse := by
     show (materialize (runOps src).status (runOps src)).2.effects.reverse = _
     rw [hg.effects]
   have hDr : (runOps src).effects = D := by
     have : (runOps src).effects = D ++ [] := hD
     rw [this, List.append_nil]
-  have hinit := init_rel src h64 w (fun r h => hrR r (hmono.1 r h))
-    (((compile src).effects.filterMap (portQR w)).map Prod.snd)
+  have hinit : Rel2 w src.slotBase (initSt src.regionId src.cost, x0)
+      (einit src (w wArg0) (w wArg1) (w wFuelIn) (((compile src).effects.filterMap (portQR w)).map Prod.snd), []) :=
+    ⟨init_rel src h64 w (fun r h => hrR r (hmono.1.1 r h)) _, rfl⟩
   obtain ⟨hrel0, _⟩ := hsim _ [] hinit (by simp [einit, hce, hDr])
-  have hrel : Rel w (runOps src) (src.ops.foldl estep (einit src (w wArg0) (w wArg1) (w wFuelIn)
-      (((compile src).effects.filterMap (portQR w)).map Prod.snd))) := hrel0
+  have hrel : Rel w (runOps src) (src.ops.foldl estepX (einit src (w wArg0) (w wArg1) (w wFuelIn)
+      (((compile src).effects.filterMap (portQR w)).map Prod.snd), [])).1 := hrel0.rel
   obtain ⟨e1, e2, e3⟩ := compile_epilogue_sound src h1 h64 w hsat
   have hV := hrel.val src.ret
   have hS := hrel.status
   have hF := hrel.fuel
   have hL := hrel.log
   simp only [evalSrc]
-  generalize src.ops.foldl estep (einit src (w wArg0) (w wArg1) (w wFuelIn)
-    (((compile src).effects.filterMap (portQR w)).map Prod.snd)) = es at hV hS hF hL
+  generalize (src.ops.foldl estepX (einit src (w wArg0) (w wArg1) (w wFuelIn)
+    (((compile src).effects.filterMap (portQR w)).map Prod.snd), [])).1 = es at hV hS hF hL
   rw [e3, e2, e1, hce, ← hL, ← hS, ← hF, ← hV]
   simp [hen]
+
+/-! ## 4c. Field values: canonical slots, and the field coprocessor's protocol -/
+
+/-- **Every slot of a lane satisfying its field system holds the canonical encoding of its value**
+(`BinExtRecursion.binExtSlot_eq_iff_bits_and_tail`): all 512 bits of a slot are a function of the
+field element it holds. -/
+theorem compile_slots_canonical (r : CompiledSemRegion) (w : Nat → BitVec 64) (h : r.FieldSat w) :
+    ∀ s < r.blockSlots, laneSlots w r.src.slotBase s = canonicalSlot (evalSlot (laneSlots w r.src.slotBase s)) :=
+  fun s hs => (binExtSlot_eq_iff_bits_and_tail _ _ (h.2 s hs) (tailZero_canonicalSlot _)).mp
+    (evalSlot_canonicalSlot _).symm
+
+/-- Every term of a field value or row names a slot already allocated. -/
+def SlotsLt (n : Nat) (l : BinExtLin) : Prop := ∀ t ∈ l.terms, t.slot < n
+
+def XInv (x : XSt) : Prop :=
+  (∀ l ∈ x.eenv, SlotsLt x.nslot l) ∧ ∀ r ∈ x.bx, SlotsLt x.nslot r.a ∧ SlotsLt x.nslot r.b ∧ SlotsLt x.nslot r.c
+
+theorem SlotsLt.mono {n m : Nat} (h : n ≤ m) {l : BinExtLin} (hl : SlotsLt n l) : SlotsLt m l :=
+  fun t ht => Nat.lt_of_lt_of_le (hl t ht) h
+
+theorem slotsLt_const (n : Nat) (c : BinExt320) : SlotsLt n (ELin.const c) := fun _ h => (nomatch h)
+
+theorem slotsLt_slot {n s : Nat} (h : s < n) : SlotsLt n (ELin.slot s) := by
+  intro t ht; simp only [ELin.slot, List.mem_singleton] at ht; subst ht; exact h
+
+theorem slotsLt_add {n : Nat} {x y : BinExtLin} (hx : SlotsLt n x) (hy : SlotsLt n y) : SlotsLt n (ELin.add x y) := by
+  intro t ht; simp only [ELin.add, List.mem_append] at ht
+  rcases ht with h | h
+  · exact hx t h
+  · exact hy t h
+
+theorem slotsLt_frobBy {n : Nat} (f : Nat) {x : BinExtLin} (hx : SlotsLt n x) : SlotsLt n (ELin.frobBy f x) := by
+  intro t ht; simp only [ELin.frobBy, List.mem_map] at ht; obtain ⟨u, hu, rfl⟩ := ht; exact hx u hu
+
+theorem slotsLt_getD {n : Nat} {env : List BinExtLin} (h : ∀ l ∈ env, SlotsLt n l) (i : Nat) :
+    SlotsLt n (env.getD i (ELin.const 0)) := by
+  rw [List.getD_eq_getElem?_getD]
+  cases hi : env[i]? with
+  | none => exact slotsLt_const n 0
+  | some l => exact h l (List.mem_of_getElem? hi)
+
+theorem slotsLt_ofTerms {n : Nat} {env : List BinExtLin} (h : ∀ l ∈ env, SlotsLt n l) (c : BinExt320)
+    (ts : List (Nat × Nat)) : SlotsLt n (ELin.ofTerms c env ts) := by
+  unfold ELin.ofTerms
+  suffices ∀ L, SlotsLt n L → SlotsLt n (ts.foldl (fun acc t => ELin.add acc (ELin.frobBy t.2 (env.getD t.1 (ELin.const 0)))) L)
+    from this _ (slotsLt_const n c)
+  induction ts with
+  | nil => exact fun _ h => h
+  | cons t ts ih => exact fun L hL => ih _ (slotsLt_add hL (slotsLt_frobBy _ (slotsLt_getD h _)))
+
+theorem xinv_field {x : XSt} (h : XInv x) (a b c : BinExtLin) (st : RSt) (ha : SlotsLt x.nslot a)
+    (hb : SlotsLt x.nslot b) (hc : SlotsLt x.nslot c) :
+    XInv { (fieldRow a b c st x).2.2 with eenv := (fieldRow a b c st x).2.2.eenv ++ [ELin.slot x.nslot] } ∧
+    XInv (fieldRow a b c st x).2.2 := by
+  have hle : x.nslot ≤ x.nslot + 1 := Nat.le_succ _
+  have hrow : ∀ r ∈ x.bx ++ [⟨a, b, ELin.add c (ELin.slot x.nslot)⟩],
+      SlotsLt (x.nslot + 1) r.a ∧ SlotsLt (x.nslot + 1) r.b ∧ SlotsLt (x.nslot + 1) r.c := by
+    intro r hr
+    simp only [List.mem_append, List.mem_singleton] at hr
+    rcases hr with hr | rfl
+    · obtain ⟨h1, h2, h3⟩ := h.2 r hr; exact ⟨h1.mono hle, h2.mono hle, h3.mono hle⟩
+    · exact ⟨ha.mono hle, hb.mono hle, slotsLt_add (hc.mono hle) (slotsLt_slot (Nat.lt_succ_self _))⟩
+  refine ⟨⟨fun l hl => ?_, hrow⟩, ⟨fun l hl => (h.1 l hl).mono hle, hrow⟩⟩
+  simp only [fieldRow, List.mem_append, List.mem_singleton] at hl
+  rcases hl with hl | rfl
+  · exact (h.1 l hl).mono hle
+  · exact slotsLt_slot (Nat.lt_succ_self _)
+
+theorem xinv_step (sb : Nat) (p : RSt × XSt) (op : SOp) (h : XInv p.2) : XInv (stepX sb p op).2 := by
+  have hv : ∀ i, SlotsLt p.2.nslot (xval p.2 i) := fun i => slotsLt_getD h.1 i
+  cases op
+  case extLin c ts =>
+    refine ⟨fun l hl => ?_, h.2⟩
+    simp only [stepX, List.mem_append, List.mem_singleton] at hl
+    rcases hl with hl | rfl
+    · exact h.1 l hl
+    · exact slotsLt_ofTerms h.1 c ts
+  case extMul a b => exact (xinv_field h _ _ _ p.1 (hv a) (hv b) (slotsLt_const _ 0)).1
+  case extFromWords ws =>
+    have hle : p.2.nslot ≤ p.2.nslot + 1 := Nat.le_succ _
+    refine ⟨fun l hl => ?_, fun r hr => ?_⟩
+    · simp only [stepX, List.mem_append, List.mem_singleton] at hl
+      rcases hl with hl | rfl
+      · exact (h.1 l hl).mono hle
+      · exact slotsLt_slot (Nat.lt_succ_self _)
+    · obtain ⟨h1, h2, h3⟩ := h.2 r hr; exact ⟨h1.mono hle, h2.mono hle, h3.mono hle⟩
+  case extToWords a =>
+    simp only [stepX]
+    split
+    · exact h
+    · exact (xinv_field h _ _ _ p.1 (slotsLt_const _ 0) (slotsLt_const _ 0) (hv a)).2
+  all_goals exact h
+
+theorem xinv_fold (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), XInv p.2 → XInv (ops.foldl (stepX sb) p).2
+  | [], _, h => h
+  | op :: ops, p, h => xinv_fold sb ops _ (xinv_step sb p op h)
+
+theorem le_two_pow_clog2 (n : Nat) : n ≤ 2 ^ clog2 n := by
+  unfold clog2
+  split
+  · simp; omega
+  · have := Nat.lt_log2_self (n := n - 1); omega
+
+/-- The field system as `BinExtRecursion` reads it: row `i`, a zero row past the end. -/
+def fieldRows (r : CompiledSemRegion) : Nat → BinExtRow := fun i => r.bx.getD i ⟨ELin.const 0, ELin.const 0, ELin.const 0⟩
+
+theorem fieldRows_valid (src : SemSrc) (m : Nat) :
+    PanZk.Zkvm.BinExtRecursion.BinExtSystemValid (fieldRows (compile src)) m (compile src).slotVars := by
+  have hx : XInv (runX src) := xinv_fold _ _ _ ⟨fun _ h => (nomatch h), fun _ h => (nomatch h)⟩
+  have hle := le_two_pow_clog2 (runX src).nslot
+  intro i _
+  simp only [fieldRows, List.getD_eq_getElem?_getD]
+  cases hi : (compile src).bx[i]? with
+  | none => exact ⟨fun _ h => (nomatch h), fun _ h => (nomatch h), fun _ h => (nomatch h)⟩
+  | some r =>
+    obtain ⟨h1, h2, h3⟩ := hx.2 r (List.mem_of_getElem? hi)
+    exact ⟨fun t ht => Nat.lt_of_lt_of_le (h1 t ht) hle, fun t ht => Nat.lt_of_lt_of_le (h2 t ht) hle,
+      fun t ht => Nat.lt_of_lt_of_le (h3 t ht) hle⟩
+
+/-- **The field coprocessor's protocol, composed.** If a lane of a region with field values does
+not satisfy its field system (a row fails or a slot of the block has a nonzero tail word), then the
+`BinExtMulCo` protocol on that system and the lane's slots accepts at most a
+`(4 m + 3 s + 29) / 2^320` fraction of the verifier's challenges
+(`BinExtRecursion.binExtMul_end_to_end_sound_binExt320`). That theorem models the single-lane
+coprocessor; `sem_vm` runs the lane-batched `SimdBinExtMulCo`. -/
+theorem field_rows_rejected (src : SemSrc) (w : Nat → BitVec 64) (m : Nat) (hm : (compile src).bx.length ≤ 2 ^ m)
+    (hn : (compile src).nslot ≠ 0) (hbad : ¬ (compile src).FieldSat w)
+    (P_outer : List BinExt320 → List BinExt320 → Dsig.Piop.UniPoly BinExt320)
+    (P_finals : List BinExt320 → List BinExt320 → (BinExt320 × BinExt320 × BinExt320))
+    (P_inner : List BinExt320 → List BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → Dsig.Piop.UniPoly BinExt320) :
+    ((Dsig.Piop.Twist.tuples BinExt320.elems (2 * m + 1 + 2 * (9 + (compile src).slotVars))).filter
+      (PanZk.Zkvm.BinExtRecursion.binExtMulProtocolAccepts (fieldRows (compile src)) m (compile src).slotVars
+        (laneSlots w src.slotBase) P_outer P_finals P_inner)).length * 2 ^ 320 ≤
+      (4 * m + 3 * (compile src).slotVars + 29) * (2 ^ 320) ^ (2 * m + 1 + 2 * (9 + (compile src).slotVars)) := by
+  apply PanZk.Zkvm.BinExtRecursion.binExtMul_end_to_end_sound_binExt320 _ m _ (fieldRows_valid src m)
+  by_cases hrows : ∀ row ∈ (compile src).bx, evalLin (laneSlots w src.slotBase) row.a * evalLin (laneSlots w src.slotBase) row.b +
+      evalLin (laneSlots w src.slotBase) row.c = 0
+  · right
+    have : ¬ ∀ s < (compile src).blockSlots, TailZero (laneSlots w src.slotBase s) := fun ht => hbad ⟨hrows, ht⟩
+    simp only [CompiledSemRegion.blockSlots, hn, ite_false, Classical.not_forall] at this
+    obtain ⟨s, hs, ht⟩ := this
+    exact ⟨s, hs, ht⟩
+  · left
+    simp only [Classical.not_forall] at hrows
+    obtain ⟨row, hrow, hne⟩ := hrows
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hrow
+    refine ⟨i, Nat.lt_of_lt_of_le hi hm, ?_⟩
+    simp only [fieldRows, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
+    exact hne
 
 /-! ## 5. The books: what an accepted trace means -/
 
@@ -1228,6 +1721,7 @@ theorem calls_of_ports (w : Nat → BitVec 64) :
       · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
         simpa [Effect.execPorts] using ih
     | mul a b lo hi => simp [List.filterMap_cons, portQR, Effect.execPorts, ih]
+    | field _ _ => simp [List.filterMap_cons, portQR, Effect.execPorts, ih]
 
 /-- Every logged query's reply is one the heap and the sponge allow, when every enabled arena port
 reads the heap and every enabled hash port is a sponge instance. -/
@@ -1273,6 +1767,7 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
       simpa [ReplyOk] using this
     · cases hqe
   | mul a b lo hi => simp [portQR] at hqe
+  | field _ _ => simp [portQR] at hqe
 
 /-- The words of a lane's record. -/
 theorem recOfVals_record (r : CompiledSemRegion) (w : Nat → BitVec 64) :
@@ -1281,17 +1776,18 @@ theorem recOfVals_record (r : CompiledSemRegion) (w : Nat → BitVec 64) :
 
 /-- **An enabled lane of a compiled book region runs.** -/
 theorem lane_runs (b : SemBook) (src : SemSrc) (hsrc : src ∈ b.srcs) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
-    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hen : w wEn = BitVec.allOnes 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hfield : (compile src).FieldSat w)
+    (hen : w wEn = BitVec.allOnes 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (hArena : ∀ p ∈ (compile src).arenaPorts, (w p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map w = [(heap (w a)).1, (heap (w a)).2])
     (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w)) :
     Runs b heap sponge (recOfVals ((compile src).record.map w)) (laneCalls (compile src) w) := by
-  have href := compile_refines src h1 h64 w hsat hen
-  obtain ⟨hmono, _⟩ := fold_sim w hen src.ops (initSt src.regionId src.cost) (inv_init _ _ h1 h64)
+  have href := compile_refines src h1 h64 w hsat hfield hen
+  obtain ⟨hmono, _⟩ := fold_sim2 w src.slotBase hen src.ops (initSt src.regionId src.cost, x0) (inv_init _ _ h1 h64)
   obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
   have hpre : RowsSat (preambleRows src.regionId src.cost) w :=
-    fun r h => hs r (hg.rows r (hmono.1 r h))
+    fun r h => hs r (hg.rows r (hmono.1.1 r h))
   have hreg := (preamble_rows_sound src.regionId src.cost h64 w hpre).2.1
   have hmask : ∀ cp, Effect.call cp ∈ (compile src).effects → IsMaskV (w cp.en) :=
     fun cp hc => (compile_effOk src h1 h64 w hsat _ hc).1.1
@@ -1308,7 +1804,7 @@ allows (`hHash`). Then every enabled lane's record is in the big-step semantics 
 theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (lanes : List (SemSrc × (Nat → BitVec 64)))
-    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
     (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
@@ -1323,12 +1819,12 @@ theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧
     (fun a ha hen => by
       obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
       have hen' : l.2 wEn = BitVec.allOnes 64 := by simpa [G] using hen
-      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨hsrc, hsat, hfield⟩ := hSat l hl
       obtain ⟨c1, c64⟩ := hcost _ hsrc
-      exact lane_runs b l.1 hsrc c1 c64 l.2 hsat hen' heap sponge (hArena l hl) (hHash l hl))
+      exact lane_runs b l.1 hsrc c1 c64 l.2 hsat hfield hen' heap sponge (hArena l hl) (hHash l hl))
     (fun a ha hen c hc => by
       obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
-      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨hsrc, hsat, _⟩ := hSat l hl
       obtain ⟨c1, c64⟩ := hcost _ hsrc
       simp only [G, laneCalls, List.mem_map, List.mem_filter] at hc
       obtain ⟨p, ⟨hp, hpen⟩, rfl⟩ := hc
@@ -1337,7 +1833,7 @@ theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧
       simpa [G, recOfVals, CompiledSemRegion.record] using this)
     (fun a ha hen c hc => by
       obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
-      obtain ⟨hsrc, hsat⟩ := hSat l hl
+      obtain ⟨hsrc, hsat, _⟩ := hSat l hl
       obtain ⟨c1, c64⟩ := hcost _ hsrc
       simp only [G, laneCalls, List.mem_map, List.mem_filter] at hc
       obtain ⟨p, ⟨hp, hpen⟩, rfl⟩ := hc
@@ -1357,7 +1853,7 @@ theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧
 theorem entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (lanes : List (SemSrc × (Nat → BitVec 64)))
-    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
     (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
@@ -1376,7 +1872,7 @@ theorem entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost �
 theorem books_sound (b : SemBook) (hb : b ∈ allSemBooks)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (lanes : List (SemSrc × (Nat → BitVec 64)))
-    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2)
+    (hSat : ∀ l ∈ lanes, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
     (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
@@ -1449,8 +1945,8 @@ theorem tooth_book_sound_satisfiable :
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
       rcases hl with rfl | rfl
-      · exact ⟨by simp [tinyBook], hc⟩
-      · exact ⟨by simp [tinyBook], hi⟩)
+      · exact ⟨by simp [tinyBook], hc, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩
+      · exact ⟨by simp [tinyBook], hi, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
     (by
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
@@ -1467,7 +1963,7 @@ theorem tooth_book_sound_satisfiable :
   rw [caller_record] at h
   exact h
 
-theorem rdSrc_eq : rdSrc = ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3⟩ := by decide
+theorem rdSrc_eq : rdSrc = ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3, 0⟩ := by decide
 
 theorem rd_record : recOfVals ((compile rdSrc).record.map wRd) = ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64⟩ := by
   decide +kernel
@@ -1486,7 +1982,7 @@ theorem tooth_heap_load_bearing :
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
         subst hl
-        exact ⟨by simp [rdBook], hr⟩)
+        exact ⟨by simp [rdBook], hr, fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
       (by
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
@@ -1509,18 +2005,100 @@ theorem tooth_heap_load_bearing :
       subst hsrc
       simp only at hret hok
       rw [rdSrc_eq] at hret hok
-      have hlog : (evalSrc ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3⟩ 42#64 0#64 3#64 rs).log =
+      have hlog : (evalSrc ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3, 0⟩ 42#64 0#64 3#64 rs).log =
           [(.read 42#64, rs.headD [])] := by
-        simp [evalSrc, einit, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
+        simp [evalSrc, einit, estepX, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
       have h0 := hok _ (by rw [hlog]; exact List.mem_cons_self)
       simp only [ReplyOk] at h0
-      simp [evalSrc, einit, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
+      simp [evalSrc, einit, estepX, estep, readOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
       cases rs with
       | nil => simp at h0
       | cons r rs' =>
         simp only [List.headD_cons] at h0
         subst h0
         simp at hret
+
+/-! ### Field values: satisfiable, and the field rows and the tail check are load-bearing -/
+
+/-- Region 0: the product of the field elements whose low limbs are `arg0` and `arg1`; returns the
+product's low limb. -/
+def fmulSrc : SemSrc := SP.region 0 "fmul" 1 do
+  let a ← SP.arg0
+  let b ← SP.arg1
+  let z ← SP.const 0#64
+  let x ← SP.extFromWords [a, z, z, z, z]
+  let y ← SP.extFromWords [b, z, z, z, z]
+  let p ← SP.extMul x y
+  let ws ← SP.extToWords p
+  return ws.getD 0 0
+
+/-- The `fmul` lane on `(2, 3)` (`X` and `X + 1`) with fuel `4`, its product slot's low limb
+`prod`, its fifth word (the first tail word) `tail`, and `ret0 = ret`. -/
+def fmulW (ret prod tail : BitVec 64) : Nat → BitVec 64 :=
+  wOf ([BitVec.allOnes 64, 2#64, 3#64, 4#64, 0#64, 3#64, BitVec.allOnes 64, 0#64, 3#64, ret] ++
+    List.replicate 22 0#64 ++ (2#64 :: List.replicate 7 0#64) ++ (3#64 :: List.replicate 7 0#64) ++
+    [prod, 0#64, 0#64, 0#64, 0#64, tail, 0#64, 0#64] ++ List.replicate 8 0#64)
+
+theorem fmul_layout : (compile fmulSrc).src.slotBase = 32 ∧ (compile fmulSrc).blockSlots = 4 ∧
+    (compile fmulSrc).bx = [⟨ELin.slot 0, ELin.slot 1, ELin.add (ELin.const 0) (ELin.slot 2)⟩] := by
+  decide +kernel
+
+theorem fmul_words_sat (p t : BitVec 64) (hp : p = 6#64 ∨ p = 7#64) (ht : t = 0#64 ∨ t = 1#64) :
+    (compile fmulSrc).circuit.Sat (fmulW p p t) := by
+  rcases hp with rfl | rfl <;> rcases ht with rfl | rfl <;>
+  · simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
+    decide +kernel
+
+theorem fmul_rows (p t : BitVec 64) :
+    BxSat (compile fmulSrc).bx (laneSlots (fmulW p p t) (compile fmulSrc).src.slotBase) ↔
+      BinExt320.ofWords 2 0 0 0 0 * BinExt320.ofWords 3 0 0 0 0 + BinExt320.ofWords p.toNat 0 0 0 0 = 0 := by
+  obtain ⟨hb, _, hx⟩ := fmul_layout
+  rw [hx, hb]
+  simp only [BxSat, List.mem_singleton, forall_eq, eval_slot, eval_add, eval_const, evalSlot_laneSlots]
+  have h0 : (0 : BinExt320) + BinExt320.ofWords p.toNat 0 0 0 0 = BinExt320.ofWords p.toNat 0 0 0 0 := by grind
+  simp only [slotWord, fmulW, wOf]
+  constructor <;> intro h <;> simpa [h0] using h
+
+/-- **The field system is satisfiable**: the `fmul` lane with product `6 = X (X + 1)` satisfies its
+circuit and its field system, and `compile_refines` gives `6`. -/
+theorem tooth_field_satisfiable :
+    (compile fmulSrc).circuit.Sat (fmulW 6#64 6#64 0#64) ∧ (compile fmulSrc).FieldSat (fmulW 6#64 6#64 0#64) ∧
+    (evalSrc fmulSrc 2#64 3#64 4#64 []).ret = 6#64 := by
+  obtain ⟨hb, hk, _⟩ := fmul_layout
+  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inl rfl), ⟨?_, ?_⟩, by decide +kernel⟩
+  · rw [← hb] at *; exact (fmul_rows 6#64 0#64).mpr (by decide +kernel)
+  · rw [hk, hb]
+    show ∀ s < 4, ∀ t : Fin 512, 320 ≤ t.val → laneSlots (fmulW 6#64 6#64 0#64) 32 s t = false
+    decide +kernel
+
+/-- **The field rows are load-bearing.** A lane claiming `X (X + 1) = 7` satisfies its word circuit
+(the product is an oracle to the word rows) and fails its field system; without the field system
+`compile_refines` would be false: the evaluator returns `6`, the lane `7`. -/
+theorem tooth_field_rows_load_bearing :
+    (compile fmulSrc).circuit.Sat (fmulW 7#64 7#64 0#64) ∧ ¬ (compile fmulSrc).FieldSat (fmulW 7#64 7#64 0#64) ∧
+    (evalSrc fmulSrc 2#64 3#64 4#64 []).ret ≠ fmulW 7#64 7#64 0#64 (compile fmulSrc).ret0Word := by
+  refine ⟨fmul_words_sat _ _ (Or.inr rfl) (Or.inl rfl), fun h => ?_, by decide +kernel⟩
+  have := (fmul_rows 7#64 0#64).mp h.1
+  revert this; decide +kernel
+
+/-- **The tail check is load-bearing** (`BinExtRecursion.tail_unconstrained_without_pad_check` in a
+lane). With the product slot's first tail word set, the lane satisfies its word circuit and every
+field row, yet fails its field system, and that slot is not the canonical encoding of its value:
+without the tail check a slot's bits are not a function of the field element. -/
+theorem tooth_field_tail_load_bearing :
+    (compile fmulSrc).circuit.Sat (fmulW 6#64 6#64 1#64) ∧
+    BxSat (compile fmulSrc).bx (laneSlots (fmulW 6#64 6#64 1#64) (compile fmulSrc).src.slotBase) ∧
+    ¬ (compile fmulSrc).FieldSat (fmulW 6#64 6#64 1#64) ∧
+    laneSlots (fmulW 6#64 6#64 1#64) 32 2 ≠ canonicalSlot (evalSlot (laneSlots (fmulW 6#64 6#64 1#64) 32 2)) := by
+  obtain ⟨hb, hk, _⟩ := fmul_layout
+  have hne : ¬ TailZero (laneSlots (fmulW 6#64 6#64 1#64) 32 2) := by
+    intro h
+    have := h ⟨320, by decide⟩ (by decide)
+    revert this; decide +kernel
+  refine ⟨fmul_words_sat _ _ (Or.inl rfl) (Or.inr rfl), (fmul_rows 6#64 1#64).mpr (by decide +kernel), fun h => ?_, ?_⟩
+  · exact hne (by have := h.2 2 (by rw [hk]; decide); rwa [hb] at this)
+  · intro h
+    exact hne (h ▸ tailZero_canonicalSlot _)
 
 end PanZk.Zkvm.SemVmRefine
 
@@ -1532,3 +2110,8 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_refines_rejects_wrong_ret
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_heap_load_bearing
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.compile_slots_canonical
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.field_rows_rejected
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_rows_load_bearing
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_tail_load_bearing
