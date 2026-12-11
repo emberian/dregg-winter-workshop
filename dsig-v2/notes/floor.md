@@ -186,6 +186,17 @@ cross-proof reads want (a prior table is a separate commitment, `state-across-pr
 what binding to a published table wants (`docs/foundations/open-world.md`, P2). The single table
 may be hiding the natural unit, not only wasting a third.
 
+**Tiling (built 2026-12-11, `7fe5b596`; `tiling.md` section 7).** Inside the segments the plain
+`sem_vm` tables were 47-54% data [exact]: unused words of a lane, the sponge's 448 unused bits a
+row, and padding lanes (29% of the Merkle tables). The slab now commits the dense table of each
+segment's live pieces and one padding instance per segment, and proves the coprocessors' claims
+as linear claims on it. The Merkle tables halve (`2^23 -> 2^22`, `2^26 -> 2^25`); their claim
+batch takes 0.25-0.62 of its old time, the opening without grinding 0.45-0.76, and the proof
+loses 10-16% of its bytes [measured, bb2, 1 and 8 threads]. The tree tables are 53.9% data, so they
+stay at `2^24` and `2^27`; what is left there is the final power of two, which only a commitment
+that pays for its live rows removes (`tiling.md` 2.3 (a), in `pcs.rs`). The coprocessors still run
+over the padded logical segments, so on Merkle the whole proof falls only to 0.81-0.96 of before.
+
 ## 5. The links' row side
 
 Each link runs the generic `prove_multivariate_with` (`dsig-field/src/sumcheck.rs:294`) per
