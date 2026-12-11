@@ -13,7 +13,8 @@ so four of their findings had moved by the time this was read back against the t
 place and marked "at `f2033804`": the opening's Lean elaborates again and its spec lock passes (section 4.2);
 `BCIKS20_UniqueDecodingBaseFoldSound` is gone from every Lean file (section 4.1); the sheetpan Lean states
 `STEP_Q = 116`, matching the Rust (section 4.2); `BinPcsPlan.Row` has ten fields (section 7). Two findings
-are newer than the surveys: sheetpan's step and IVC tests fail on `main` since `dac2c327` (section 4.2), and
+are newer than the surveys: sheetpan's step and IVC tests failed on `main` from `dac2c327` until `e2ae7a47`
+(section 4.2), and
 none of the constructions section 5 proposes to retire is on the gate's protected list (section 5).
 
 Names used throughout:
@@ -337,12 +338,13 @@ is a `Prop` over an infinite domain and a finite digest, so it always holds:
 `BinPcsShipped.lean` failed its spec lock; lean-assumption-ledger §3.1 item 6, §5 O1). That was the affine
 fold in flight. At `f2033804` the spec lock passes, and `lake build Dsig` (753 jobs) and `lake build PanZk.Zkvm.SheetpanStepSound` (84 jobs) both complete on bb2's shared tree after a fresh sync of the sources.
 
-**Red on `main`: sheetpan's step and IVC.** `cargo test -p dsig-sheetpan --test spine_block_e2e` fails in
-0.01 s at `circuit_layout.rs:940` ("zero TurboShake12 GkrProof"), run at `f2033804`. `dac2c327` replaced the
+**Sheetpan's step and IVC were red on `main` from `dac2c327` to `e2ae7a47`.** `dac2c327` replaced the
 Keccak GKR layer protocol (RMFE-packed layers, no wiring sum-check) and changed the `GkrProof` wire format;
-sheetpan's in-circuit Keccak verifier and its hand-laid zero proof still speak the old one. The crate
-compiles, so only its tests show it. This is the hand-laid in-circuit verifier of the bullet above, and it
-is the only working recursion in the tree.
+sheetpan's in-circuit Keccak verifier and its hand-laid zero proof still spoke the old one
+(`spine_block_e2e` failed in 0.01 s at `circuit_layout.rs:940`). The crate compiled, so only its tests
+showed it. `e2ae7a47` ports the in-circuit verifier to the new layers (`dsig-sheetpan/src/keccak_gkr.rs`),
+with a test that compares each layer against the native `verify_layer` and refuses four kinds of tampering.
+It is still the hand-laid Rust verifier of the bullet above, with no Lean model.
 
 ---
 
