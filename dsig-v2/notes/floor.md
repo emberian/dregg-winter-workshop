@@ -48,10 +48,10 @@ re-emitted books.
 `dsig-binfield/src/pcs.rs:43-117, 198-219` [read]. Both targets charge a `2^64` query budget
 against round-by-round soundness, so `Classical128` needs 192 RBR bits and `Qrom128` 264. The
 proximity radius is unique decoding, `(1 - rho)/2`: 0.678 bits per query at rate 1/4. Hence
-**284 and 390 queries** (pinned by `deployed_queries_match_lean`). The challenge field must
-exceed the RBR target, hence GF(2^320): every folded codeword symbol in the opening is 40
-bytes and every field multiplication is 15 carry-less products (`ext.rs`, already Karatsuba and
-SIMD). Merkle digests are 50 bytes for both targets.
+**284 and 390 queries** (pinned by a test in `pcs.rs`). The challenge field must exceed the RBR
+target, hence GF(2^320): every folded codeword symbol in the opening is 40 bytes and every field
+multiplication is 15 carry-less products (`ext.rs`, already Karatsuba and SIMD). Merkle digests
+are 50 bytes for both targets.
 
 This is deliberate, and the source says why it stops at unique decoding (exceptional challenges
 at the Johnson threshold for additive domains in a proper subfield, ePrint 2026/2424). It is a
@@ -61,6 +61,25 @@ accounting (RBR >= 128, Johnson radius) the same code would use about 128 querie
 proof sizes are a statement about this policy first. The hiding numbers quoted so far are at
 `Everyday80` (192 queries, 32-byte digests, 20-bit grinding), not `Standard128` (297 queries,
 50-byte digests): the cost at the headline hiding level is unmeasured.
+
+For comparing against systems that use the usual accounting there is now `BinTarget::
+Conventional128`, behind the `comparison-params` feature and refused by the settlement paths: 128
+queries at the Johnson radius, no query budget, same field and digests. By this crate's own
+accounting it has 86.8 RBR bits and 22.8 bits against `2^64` queries; it is not a security target.
+[measured] `sem_vm_bus_profile <workload> conventional`: `tree 10` 324,677 B against 600,751 B at
+`Classical128` and 752,145 B at `Qrom128`; `merkle 512` 361,091 B against 575,175 B.
+
+Separately from the policy, nothing chooses the shape of the opening. [read] Every caller that
+is handed a target reached `BinPcsParams::new(bit_vars, 2, 3, target)` (four copies of the
+literal; now one, `BinPcsParams::for_target`): rate 1/4, a uniform fold of 3, `2^6` final
+coefficients, no grinding, at every size. `new_with_schedule` already takes rates 1/2..1/16, a
+fold per stage, up to `2^12` final coefficients and pre-query grinding, and only `dsig-sheetpan`
+uses it (rate 1/8, `[6,4]`, final 10, 26-bit grinding). `dsig-whir` picks among its equivalents
+with a calculator and a generated plan table pinned in Lean (`plans.rs`, `WhirShipped.lean`,
+`notes/explore-pcs.md`); `BinPcs` has neither, and its test that named Lean
+(`deployed_queries_match_lean`) had no Lean counterpart. [est] By the size formula a chosen
+schedule under the same policy cuts the opening by 30-40% (for example rate 1/8, folds `[6,3,..]`,
+final 10). Not built.
 
 ## 3. Two dense sum-checks over the table, back to back
 

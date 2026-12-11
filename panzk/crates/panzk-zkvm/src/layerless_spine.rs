@@ -2490,6 +2490,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         if nfs.is_empty() {
             return Ok(NftBatchProof::Empty);
         }
+        if !target.is_deployable() {
+            return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
+        }
         nfs.sort_by(cmp_digest50);
         let mut preview = self.nft_tree.clone();
         let wit = preview.apply_batch(&nfs)?;
@@ -3128,6 +3131,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         post_state_digest: nft_state_digest(post_nft_root, post_nft_next_free),
                         nullifiers: sorted_nfs.clone(),
                     };
+                    if !target.is_deployable() {
+                        return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
+                    }
                     verify_batch_nullifier_insert(&stmt, proof, *target)?;
                     *post_nft_root
                 }
@@ -3224,6 +3230,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         post_state_digest: nft_state_digest(post_nft_root, expected_post_next),
                         nullifiers: nfs.clone(),
                     };
+                    if !target.is_deployable() {
+                        return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
+                    }
                     verify_batch_nullifier_insert(&stmt, proof, *target)?;
                     *post_nft_root
                 }

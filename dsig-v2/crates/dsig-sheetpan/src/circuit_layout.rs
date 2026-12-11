@@ -1116,7 +1116,7 @@ pub fn record_parent_transcript(
     // 0. SlabVerifier::new_with_params
     // --------------------------------------------------------------------------------------------
     rec.absorb_const(b"dsig-spine/layout", &layout.descriptor());
-    rec.absorb_const(b"dsig-spine/layout", &[(pcs_params.target == BinTarget::Qrom128) as u8]);
+    rec.absorb_const(b"dsig-spine/layout", &[pcs_params.target.transcript_tag()]);
     if !pcs_params.is_legacy_uniform() {
         rec.absorb_const(b"dsig-spine/pcs-params", &pcs_params.descriptor());
     }
