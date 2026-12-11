@@ -30,7 +30,8 @@
 use dsig_field::keccak::Digest;
 use dsig_field::par;
 
-use crate::ext::{BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, dot, dot_gf64, pair_products_c02, pair_products_c02_gf64, scale_slice};
+use crate::accounting;
+use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64, pair_products_c02, pair_products_c02_gf64, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
     MerkleTree, hash_leaf_ext, hash_leaf_gf64, hash_leaves_ext_batch, hash_leaves_gf64_batch,
@@ -40,10 +41,8 @@ use crate::poly::{StreamingEq, eq_table, fold, fold_gf64, mobius_gf64};
 use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
-const QROM_RBR_CONST: f64 = 8.322;
-const QROM_MERKLE_CONST: f64 = 12.640;
-const QROM_SLACK: f64 = 0.023;
-const LOG_QUERY_BUDGET: f64 = 64.0;
+/// Merkle digest bits of every `BinPcs` tree (`50`-byte `TurboSHAKE256`).
+const DIGEST_BITS: f64 = 400.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -127,38 +126,15 @@ pub enum BinPcsError {
     Shape,
 }
 
-fn sum_bits(a: f64, b: f64) -> f64 {
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    if hi == f64::INFINITY {
-        return lo;
-    }
-    lo - (1.0 + (lo - hi).exp2()).log2()
-}
-
 fn qrom_bits_at(rbr: f64, k: usize) -> f64 {
-    let pair = 2.0 * LOG_QUERY_BUDGET + (2.0 * k as f64 + 1.0) * (-LOG_QUERY_BUDGET).exp2() * std::f64::consts::LOG2_E;
-    let rbr_term = rbr - QROM_RBR_CONST - pair;
-    let merkle_term = 400.0 - QROM_MERKLE_CONST - 3.0 * LOG_QUERY_BUDGET;
-    sum_bits(rbr_term, merkle_term) - QROM_SLACK
+    accounting::qrom_bits(rbr, k, accounting::CLASSICAL_LOG_QUERY_BUDGET, DIGEST_BITS)
 }
 
-/// Classical ROM soundness at `t = 2^LOG_QUERY_BUDGET` queries (`t * eps_RBR + 4 * t^2 / 2^400`),
-/// matching `dsig_whir::schedule::classical_bits`.
 fn classical_bits_at(rbr: f64) -> f64 {
-    sum_bits(rbr - LOG_QUERY_BUDGET, 400.0 - 2.0 - 2.0 * LOG_QUERY_BUDGET)
+    accounting::classical_bits(rbr, DIGEST_BITS)
 }
 
-/// The proximity radius `BinPcs` is analysed at: the unique-decoding radius `(1 - rho) / 2`,
-/// where `[BCIKS20]` Theorem 1.4 bounds mutual correlated agreement on lines by `n / |E|` over
-/// every field, characteristic 2 and additive domains included. It is below the Johnson radius
-/// `1 - sqrt(rho)` at every supported rate. Nothing beyond Johnson may be used here: on additive
-/// domains in a proper subfield of the challenge field, the case of `GF(2^64)` domains and
-/// `GF(2^320)` challenges, Dao-Kominers-Thaler-Zheng (ePrint 2026/2424, Lean-checked) give
-/// `(N - 1)(N - 2)/6` exceptional challenges at the Johnson threshold itself (rate 1/16) and
-/// superpolynomial exceptions below it on dense domains.
-pub fn proximity_radius(log_inv_rate: usize) -> f64 {
-    (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
-}
+pub use crate::accounting::proximity_radius;
 
 /// Bits per query at the Johnson radius `1 - sqrt(rho)`: `-log2(sqrt(rho))`. Used only to size
 /// [`BinTarget::Conventional128`]; this crate's own analysis stays at [`proximity_radius`].
@@ -192,7 +168,7 @@ impl BinPcsParams {
         let num_trees = total_folds.div_ceil(fold);
         let mut fold_schedule = vec![fold; num_trees];
         fold_schedule[num_trees - 1] = total_folds - fold * (num_trees - 1);
-        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, FINAL_VARS, target, pow_bits)
+        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, FINAL_VARS, target, pow_bits, None)
     }
 
     /// Build parameters with an explicit folding schedule, `final_vars` (`FINAL_VARS..=12`), and
@@ -205,24 +181,47 @@ impl BinPcsParams {
         target: BinTarget,
         pow_bits: u32,
     ) -> Result<Self, BinPcsError> {
+        Self::check_schedule(bit_vars, log_inv_rate, &fold_schedule, final_vars)?;
+        let fold = fold_schedule[0];
+        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, final_vars, target, pow_bits, None)
+    }
+
+    /// Parameters with an explicit schedule and an explicit query count, which is taken as given
+    /// (a table row's, [`crate::pcs_plan`]); the `f64` levels are computed for reporting only.
+    pub(crate) fn with_queries(
+        bit_vars: usize,
+        log_inv_rate: usize,
+        fold_schedule: Vec<usize>,
+        final_vars: usize,
+        target: BinTarget,
+        pow_bits: u32,
+        queries: usize,
+    ) -> Result<Self, BinPcsError> {
+        Self::check_schedule(bit_vars, log_inv_rate, &fold_schedule, final_vars)?;
+        if queries == 0 {
+            return Err(BinPcsError::Size);
+        }
+        let fold = fold_schedule[0];
+        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, final_vars, target, pow_bits, Some(queries))
+    }
+
+    /// The shape limits of [`Self::new_with_schedule`].
+    fn check_schedule(bit_vars: usize, log_inv_rate: usize, fold_schedule: &[usize], final_vars: usize) -> Result<(), BinPcsError> {
         if !(1..=4).contains(&log_inv_rate)
             || !(FINAL_VARS..=12).contains(&final_vars)
             || !(6 + final_vars + 1..=66 - log_inv_rate).contains(&bit_vars)
             || fold_schedule.is_empty()
             || fold_schedule.len() > 64
             || fold_schedule.iter().any(|&k| !(1..=8).contains(&k))
+            || fold_schedule.iter().sum::<usize>() != bit_vars - 6 - final_vars
         {
             return Err(BinPcsError::Size);
         }
-        let word_vars = bit_vars - 6;
-        let total_folds = word_vars - final_vars;
-        if fold_schedule.iter().sum::<usize>() != total_folds {
-            return Err(BinPcsError::Size);
-        }
-        let fold = fold_schedule[0];
-        Self::build_params(bit_vars, log_inv_rate, fold, fold_schedule, final_vars, target, pow_bits)
+        Ok(())
     }
 
+    /// The accounting: the least query count meeting `target`, unless `queries` gives one.
+    #[allow(clippy::too_many_arguments)]
     fn build_params(
         bit_vars: usize,
         log_inv_rate: usize,
@@ -231,59 +230,33 @@ impl BinPcsParams {
         final_vars: usize,
         target: BinTarget,
         pow_bits: u32,
+        queries: Option<usize>,
     ) -> Result<Self, BinPcsError> {
         if pow_bits > 63 {
             return Err(BinPcsError::Size);
         }
         let word_vars = bit_vars - 6;
-        let num_trees = fold_schedule.len();
-        let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
-        let challenge_rounds = 4 + 2 * word_vars + num_trees + usize::from(pow_bits > 0);
-        let mca_bits = BIN_FIELD_BITS - (word_vars + log_inv_rate) as f64;
-        let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
-        let pow_classical = pow_bits as f64;
+        let d0 = word_vars + log_inv_rate;
+        let challenge_rounds = Self::challenge_rounds_of(word_vars, fold_schedule.len(), pow_bits);
         // Under QROM, Grover halves PoW security using integer floor division (`pow_bits / 2`) matching
         // the formal reduction, whereas classical ROM credits full `pow_bits`.
-        let pow_qrom = (pow_bits / 2) as f64;
-
-        let queries = match target {
-            BinTarget::Qrom128 => {
-                if qrom_bits_at(sum_bits(q_max as f64 * per_query_bits + pow_qrom, mca_bits), challenge_rounds) < 128.0 {
-                    return Err(BinPcsError::Size);
-                }
-                let mut q = 1usize;
-                while qrom_bits_at(sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits), challenge_rounds) < 128.0 {
-                    q += 1;
-                }
-                q
-            }
-            BinTarget::Classical128 => {
-                if classical_bits_at(sum_bits(q_max as f64 * per_query_bits + pow_classical, mca_bits)) < 128.0 {
-                    return Err(BinPcsError::Size);
-                }
-                let mut q = 1usize;
-                while classical_bits_at(sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits)) < 128.0 {
-                    q += 1;
-                }
-                q
-            }
+        let (pow_qrom, pow_classical) = ((pow_bits / 2) as f64, pow_bits as f64);
+        let rbr_qrom = |q: usize| accounting::rbr_bits(q, log_inv_rate, pow_qrom, d0);
+        let rbr_classical = |q: usize| accounting::rbr_bits(q, log_inv_rate, pow_classical, d0);
+        let search = || match target {
+            BinTarget::Qrom128 => accounting::least_queries(log_inv_rate, d0, |q| qrom_bits_at(rbr_qrom(q), challenge_rounds) >= 128.0),
+            BinTarget::Classical128 => accounting::least_queries(log_inv_rate, d0, |q| classical_bits_at(rbr_classical(q)) >= 128.0),
             // Comparison only: `128` round-by-round bits at the Johnson radius, no query budget.
             #[cfg(feature = "comparison-params")]
-            BinTarget::Conventional128 => {
-                let per_query = conventional_bits_per_query(log_inv_rate);
-                let bits = |q: usize| sum_bits(q as f64 * per_query + pow_classical, mca_bits);
-                if bits(q_max) < 128.0 {
-                    return Err(BinPcsError::Size);
-                }
-                let mut q = 1usize;
-                while bits(q) < 128.0 {
-                    q += 1;
-                }
-                q
-            }
+            BinTarget::Conventional128 => accounting::least_queries(log_inv_rate, d0, |q| {
+                accounting::sum_bits(q as f64 * conventional_bits_per_query(log_inv_rate) + pow_classical, accounting::mca_bits(d0)) >= 128.0
+            }),
         };
-        let rbr_qrom = sum_bits(queries as f64 * per_query_bits + pow_qrom, mca_bits);
-        let rbr_classical = sum_bits(queries as f64 * per_query_bits + pow_classical, mca_bits);
+        let queries = match queries {
+            Some(q) => q,
+            None => search().ok_or(BinPcsError::Size)?,
+        };
+        let (rbr_qrom, rbr_classical) = (rbr_qrom(queries), rbr_classical(queries));
         // For the comparison-only target these stay this crate's own (unique-decoding) figures.
         let rbr_bits = match target {
             BinTarget::Qrom128 => rbr_qrom,
@@ -313,13 +286,12 @@ impl BinPcsParams {
     /// place that choice is made. Every caller that is handed a [`BinTarget`] (the slab, the
     /// Keccak GKR, Twist) goes through here.
     ///
-    /// Today it is one fixed shape for every size and target: rate `1/4`, a uniform fold of
-    /// `3`, `2^6` final coefficients, no grinding ([`Self::DEFAULT_LOG_INV_RATE`],
-    /// [`Self::DEFAULT_FOLD`]). Nothing selects it; it is the first shape the scheme had.
-    /// [`Self::new_with_schedule`] already admits rates `1/2..1/16`, a fold per stage,
-    /// `2^6..2^12` final coefficients and pre-query grinding, and `dsig-whir` chooses among its
-    /// equivalents with a calculator and a generated, Lean-pinned plan table
-    /// (`dsig-whir/src/plans.rs`). `BinPcs` has neither yet (`notes/floor.md`, section 2).
+    /// Today it is still the legacy shape at every size and target: rate `1/4`, a uniform fold
+    /// of `3`, `2^6` final coefficients, no grinding ([`Self::DEFAULT_LOG_INV_RATE`],
+    /// [`Self::DEFAULT_FOLD`]). The chosen shapes are in the plan table beside it
+    /// ([`crate::pcs_plan`], [`Self::from_plan`]), generated with their Lean rows
+    /// (`Dsig.ConcreteSecurity.BinPcsShipped`); reading the table here changes proof bytes and
+    /// every digest pinned to them, and is a separate step (`notes/explore-pcs.md`, section 9).
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
         Self::new(bit_vars, Self::DEFAULT_LOG_INV_RATE, Self::DEFAULT_FOLD, target)
     }
@@ -348,13 +320,21 @@ impl BinPcsParams {
     /// [`BinTarget::Conventional128`] is sized by. Not a claim of this crate.
     #[cfg(feature = "comparison-params")]
     pub fn conventional_rbr_bits(&self) -> f64 {
-        let mca_bits = BIN_FIELD_BITS - (self.word_vars + self.log_inv_rate) as f64;
-        sum_bits(self.queries as f64 * conventional_bits_per_query(self.log_inv_rate) + self.pow_bits as f64, mca_bits)
+        let mca_bits = accounting::mca_bits(self.word_vars + self.log_inv_rate);
+        accounting::sum_bits(self.queries as f64 * conventional_bits_per_query(self.log_inv_rate) + self.pow_bits as f64, mca_bits)
     }
 
     /// Recompute canonical parameters matching `self`'s `(bit_vars, log_inv_rate, fold/schedule,
-    /// final_vars, target, pow_bits)` for verifier validation.
+    /// final_vars, target, pow_bits)` for verifier validation. A shape that is the plan table's
+    /// row for its size and target ([`crate::pcs_plan`]) takes the row's query count; any other
+    /// shape is sized by the accounting.
     pub fn canonical(&self) -> Result<Self, BinPcsError> {
+        if let Some(row) = crate::pcs_plan::plan(self.bit_vars, self.target)
+            && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
+                == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
+        {
+            return Self::from_row(row);
+        }
         if self.final_vars == FINAL_VARS && (2..=6).contains(&self.fold) {
             if let Ok(cand) = Self::new_with_pow(self.bit_vars, self.log_inv_rate, self.fold, self.target, self.pow_bits) {
                 if cand == *self {
@@ -384,6 +364,80 @@ impl BinPcsParams {
         let mut expected = vec![self.fold; num_trees];
         expected[num_trees - 1] = total_folds - self.fold * (num_trees - 1);
         self.fold_schedule == expected
+    }
+
+    /// The challenge rounds `k` the QROM envelope charges (`qrom_bits_at`): the two challenges
+    /// `eta, alpha`, one per round of the ring-switching and BaseFold sum-checks (`2 word_vars`),
+    /// one per inner tree root and the final message, the query challenge, and the grinding
+    /// challenge when there is one. `Dsig.ConcreteSecurity.BinPcsShipped.challengeRounds` is the
+    /// same function of the shape.
+    pub const fn challenge_rounds_of(word_vars: usize, num_trees: usize, pow_bits: u32) -> usize {
+        4 + 2 * word_vars + num_trees + (pow_bits > 0) as usize
+    }
+
+    /// [`Self::challenge_rounds_of`] for these parameters.
+    pub fn challenge_rounds(&self) -> usize {
+        Self::challenge_rounds_of(self.word_vars, self.fold_schedule.len(), self.pow_bits)
+    }
+
+    /// `log2` of the number of leaves of each stage's Merkle tree: stage `i` commits the code on
+    /// `2^(d0 - f_0 - ... - f_(i-1))` points in fibers of `2^f_i` symbols.
+    pub fn stage_leaf_bits(&self) -> Vec<usize> {
+        let mut d = self.word_vars + self.log_inv_rate;
+        self.fold_schedule
+            .iter()
+            .map(|&k| {
+                d -= k;
+                d
+            })
+            .collect()
+    }
+
+    /// The bytes of [`BinPcsProof::to_bytes`] for `claims` claims, given what the query phase
+    /// opened in each stage (`opened[i]`: distinct fibers and Merkle siblings of tree `i`) and
+    /// whether the grinding nonce is nonzero (the trailer is omitted for a zero nonce).
+    pub fn proof_bytes(&self, claims: usize, opened: &[OpenedCounts], nonzero_nonce: bool) -> ProofBytes {
+        assert_eq!(opened.len(), self.fold_schedule.len(), "one count per stage");
+        let fibers = opened.iter().map(|o| o.fibers as f64).collect();
+        let siblings = opened.iter().map(|o| o.siblings as f64).collect();
+        self.bytes_with(claims, fibers, siblings, if nonzero_nonce { 1.0 } else { 0.0 })
+    }
+
+    /// The expected bytes of a proof for `claims` claims: [`Self::proof_bytes`] at the expected
+    /// distinct fibers and Merkle siblings of `queries` uniform samples (with replacement) of the
+    /// stage-0 fiber index, which land uniformly in every later stage
+    /// ([`accounting::expected_distinct`], [`accounting::expected_siblings`]). The trailer is counted whenever the
+    /// opening grinds (a zero nonce has probability `2^-pow_bits`).
+    pub fn expected_proof_bytes(&self, claims: usize) -> ProofBytes {
+        let q = self.queries as f64;
+        let bits = self.stage_leaf_bits();
+        let fibers = bits.iter().map(|&h| accounting::expected_distinct(1 << h, q)).collect();
+        let siblings = bits.iter().map(|&h| accounting::expected_siblings(1 << h, q)).collect();
+        self.bytes_with(claims, fibers, siblings, if self.pow_bits > 0 { 1.0 } else { 0.0 })
+    }
+
+    fn bytes_with(&self, claims: usize, fibers: Vec<f64>, siblings: Vec<f64>, trailer: f64) -> ProofBytes {
+        const DIGEST: f64 = 50.0;
+        let ext = BIN_EXT_BYTES as f64;
+        let stages = self.fold_schedule.len();
+        let fiber_bytes = fibers
+            .iter()
+            .zip(&self.fold_schedule)
+            .enumerate()
+            .map(|(i, (&u, &k))| u * (1usize << k) as f64 * if i == 0 { 8.0 } else { ext })
+            .collect();
+        ProofBytes {
+            framing: 4.0 * (6 + 3 * stages) as f64,
+            lane_evals: (claims * 64) as f64 * ext,
+            ring_sumcheck: (2 * self.word_vars) as f64 * ext,
+            p_eval: ext,
+            fold_sumcheck: (2 * (self.word_vars - self.final_vars)) as f64 * ext,
+            inner_roots: (stages - 1) as f64 * DIGEST,
+            final_coeffs: (1usize << self.final_vars) as f64 * ext,
+            fibers: fiber_bytes,
+            siblings: siblings.iter().map(|s| s * DIGEST).collect(),
+            pow_trailer: 12.0 * trailer,
+        }
     }
 
     pub fn descriptor(&self) -> Vec<u8> {
@@ -556,6 +610,102 @@ pub fn canopy_from_leaves(leaves: &[Digest], depth: usize) -> Vec<Digest> {
         cur = next;
     }
     cur
+}
+
+/// What the query phase opened in one stage: distinct fibers and Merkle siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenedCounts {
+    pub fibers: usize,
+    pub siblings: usize,
+}
+
+impl OpenedCounts {
+    /// The counts of each stage of `proof`, opened under `params`.
+    pub fn of(params: &BinPcsParams, proof: &BinPcsProof) -> Vec<Self> {
+        proof
+            .openings
+            .iter()
+            .zip(&params.fold_schedule)
+            .map(|(op, &k)| Self { fibers: (op.base_fibers.len() + op.ext_fibers.len()) >> k, siblings: op.siblings.len() })
+            .collect()
+    }
+
+    /// The counts of each stage when the stage-0 fiber indices `sampled` (with repeats, in any
+    /// order) are queried: the opening's own sort, dedup and shift per stage, and the siblings
+    /// [`MerkleTree::open`] sends (a node's sibling, unless that sibling is itself on a path).
+    pub fn of_queries(params: &BinPcsParams, sampled: &[usize]) -> Vec<Self> {
+        let mut q: Vec<usize> = sampled.to_vec();
+        let mut out = Vec::with_capacity(params.fold_schedule.len());
+        for (i, &h) in params.stage_leaf_bits().iter().enumerate() {
+            if i > 0 {
+                let k = params.fold_schedule[i];
+                q.iter_mut().for_each(|x| *x >>= k);
+            }
+            q.sort_unstable();
+            q.dedup();
+            let mut siblings = 0;
+            let mut level = q.clone();
+            for _ in 0..h {
+                let mut k = 0;
+                let mut next = Vec::with_capacity(level.len());
+                while k < level.len() {
+                    if k + 1 < level.len() && level[k + 1] == level[k] ^ 1 {
+                        k += 2;
+                    } else {
+                        siblings += 1;
+                        k += 1;
+                    }
+                    next.push(level[k - 1] >> 1);
+                }
+                next.dedup();
+                level = next;
+            }
+            out.push(Self { fibers: q.len(), siblings });
+        }
+        out
+    }
+}
+
+/// The bytes of a [`BinPcsProof`], itemized as [`BinPcsProof::to_bytes`] writes them; exact for
+/// [`BinPcsParams::proof_bytes`], expected values for [`BinPcsParams::expected_proof_bytes`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProofBytes {
+    /// The `u32` lengths: six vectors, and three per stage opening (`24 + 12 stages`).
+    pub framing: f64,
+    /// `64` lane values per claim (`2560 K`).
+    pub lane_evals: f64,
+    /// `(c0, c2)` per round of the ring-switching sum-check (`80 word_vars`).
+    pub ring_sumcheck: f64,
+    /// The claimed `P~(r')` that sum-check ends in (`40`).
+    pub p_eval: f64,
+    /// `(c0, c2)` per round of the BaseFold sum-check (`80 (word_vars - final_vars)`).
+    pub fold_sumcheck: f64,
+    /// One `50`-byte root per inner tree.
+    pub inner_roots: f64,
+    /// `2^final_vars` coefficients of `40` bytes.
+    pub final_coeffs: f64,
+    /// Per stage, the opened fibers: `2^f_0` symbols of `8` bytes in stage 0, `2^f_i` of `40`
+    /// bytes later.
+    pub fibers: Vec<f64>,
+    /// Per stage, `50` bytes per Merkle sibling.
+    pub siblings: Vec<f64>,
+    /// `12` bytes when the grinding nonce is nonzero.
+    pub pow_trailer: f64,
+}
+
+impl ProofBytes {
+    pub fn total(&self) -> f64 {
+        self.framing
+            + self.lane_evals
+            + self.ring_sumcheck
+            + self.p_eval
+            + self.fold_sumcheck
+            + self.inner_roots
+            + self.final_coeffs
+            + self.fibers.iter().sum::<f64>()
+            + self.siblings.iter().sum::<f64>()
+            + self.pow_trailer
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1833,13 +1983,13 @@ mod tests {
             assert!(delta < 1.0 - rho.sqrt(), "rate 2^-{log_inv_rate}");
             for target in [BinTarget::Qrom128, BinTarget::Classical128] {
                 let p = BinPcsParams::new(20, log_inv_rate, 4, target).unwrap();
-                let mca = BIN_FIELD_BITS - (p.word_vars + log_inv_rate) as f64;
-                let rounds = 4 + 2 * p.word_vars + p.fold_schedule.len();
+                let mca = accounting::mca_bits(p.word_vars + log_inv_rate);
+                let rounds = p.challenge_rounds();
                 let level = |rbr: f64| match target {
                     BinTarget::Qrom128 => qrom_bits_at(rbr, rounds),
                     _ => classical_bits_at(rbr),
                 };
-                let need = |per_query: f64| (1..).find(|&q| level(sum_bits(q as f64 * per_query, mca)) >= 128.0).unwrap();
+                let need = |per_query: f64| (1..).find(|&q| level(accounting::sum_bits(q as f64 * per_query, mca)) >= 128.0).unwrap();
                 assert_eq!(p.queries, need(-(1.0 - delta).log2()), "{target:?}");
                 assert!(need(-rho.sqrt().log2()) < p.queries, "{target:?}: Johnson would claim fewer queries");
             }
