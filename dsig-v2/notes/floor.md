@@ -213,10 +213,90 @@ run on bits as the regions' zerocheck does.
 
 ## 6. Threads
 
-Eight threads give 2.6-2.7x on the tree workload (375 -> 145 ms; 2998 -> 1121 at `tree 13`).
-Commit, regions and opening scale 3.4-4.4x; claim batch 2.1x; link row sum-check 1.3x at
-`tree 10`; link access and row tables 1.0x; the Keccak sponge 1.0x at 64 hashes and 1.4x at 512.
-[measured, on a loaded machine] Serial sections bound the whole.
+Before 2026-12-11: eight threads gave 2.6-2.7x on the tree workload (375 -> 145 ms; 2998 -> 1121 at `tree 13`) [measured, on a loaded Mac].
+
+**What a dispatch cost, and why.** `dsig_field::par` ran on a `rayon` pool. A call from outside
+the pool injects a job, wakes one sleeping worker, and blocks the caller on a condition variable;
+`rayon` splits the job by recursive `join`, so each worker is woken by another, a chain of about
+`log2(threads)` wake-ups, and an idle worker goes back to sleep after a few microseconds of polling,
+so nearly every dispatch paid the chain. A wake-up on bb2 (a KVM guest) costs tens of microseconds.
+An empty 8-thread dispatch took 63 us median back to back and 159 us after 2 ms of serial work (16
+threads: 150 and 434 us); the last worker joined a dispatch 178 us after it began; a split paid only
+above about `2^14` elements of 5 ns work (80 us). The pool's threads were also free to share a
+physical core, and the default thread count was the logical CPUs (32 on bb2, 16 cores).
+[measured, bb2, `par_dispatch` example, medians of 2000]
+
+**The pool now** (`par.rs`, no `rayon`): persistent workers, and the calling thread is one of them.
+A dispatch claims the idle workers from a bitmask, posts the job to each worker's own cache line,
+and every participant takes tasks from a shared counter; the caller takes the tasks of workers
+that have not arrived and hands such workers back without waiting for them. An idle worker polls
+for 200 us (`DSIG_SPIN_US`) before it sleeps. Task boundaries are those of before (they depend only
+on the length, the grain and `threads()`), so results are unchanged. On Linux the default thread
+count is the physical cores of the process's CPU set, and worker `i` is pinned to one hardware
+thread of a distinct core (`DSIG_PIN=0` turns this off). A dispatch from inside a task claims the
+workers still idle or runs on its own thread. `DSIG_PAR_TRACE=1` records every call by call site
+(`par::trace_summary`).
+
+| bb2, `par_dispatch`, medians | before 8 thr | after 8 thr | before 16 | after 16 |
+|---|---:|---:|---:|---:|
+| empty dispatch, back to back | 62.7 us | 2.0 us | 149.6 us | 6.6 us |
+| empty dispatch, after 2 ms serial | 159.0 us | 29.2 us | 434.1 us | 71.7 us |
+| last worker joins, after 2 ms serial | 177.7 us | 49.4 us | 331.0 us | 94.7 us |
+| split of `2^10` x 5 ns (5.3 us on one thread) | 21.1 us | 3.2 us | | |
+| split of `2^12` x 5 ns (21 us on one thread) | 74.3 us | 5.5 us | | |
+
+**Before and after, 8 threads over 1** [measured, bb2: 16-core EPYC-Milan KVM guest, `--release`,
+`-C target-cpu=native`, threads unpinned by `taskset`, min of 5, before and after alternating, built
+from one tree (`15da1c58`) differing only by `dsig-field`; load average 1-10 from other lanes' builds
+during the runs]. Times in ms at 1 / 8 threads; the 1-thread times of both builds agree within
+noise (a quieter control, min of 8: `tree 13` 2257.7 / 2268.3, `merkle 512` 179.8 / 176.8):
+
+| workload | phase | 1 thread | before, 8 | after, 8 | 8/1 before | 8/1 after | 16/1 after |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `tree 13` | prove | 2262 | 1130 | 786 | 2.00 | 2.93 | 2.71 |
+| | commit | 435 | 140 | 114 | 3.11 | 3.82 | 4.06 |
+| | regions (`RaggedSimdWordAndCo`) | 417 | 296 | 166 | 1.41 | 2.52 | 2.15 |
+| | pointer links | 387 | 254 | 190 | 1.52 | 2.08 | 1.87 |
+| | claim batch | 245 | 139 | 85 | 1.77 | 2.86 | 3.34 |
+| | open | 696 | 200 | 158 | 3.48 | 4.42 | 4.20 |
+| `tree 10` | prove | 520 | 286 | 207 | 1.82 | 2.50 | 2.67 |
+| | open | 321 | 101 | 81 | 3.18 | 3.95 | 4.75 |
+| `merkle 4096` | prove | 1264 | 920 | 649 | 1.37 | 1.93 | 1.94 |
+| | Keccak sponge | 287 | 254 | 160 | 1.13 | 1.82 | 1.79 |
+| | pointer links | 240 | 214 | 155 | 1.12 | 1.57 | 1.45 |
+| | open | 233 | 101 | 73 | 2.31 | 3.19 | 3.24 |
+| `merkle 512` | prove | 177 | 256 | 178 | 0.69 | 1.01 | 0.98 |
+| | Keccak sponge | 67 | 117 | 86 | 0.57 | 0.79 | 0.80 |
+| Keccak GKR alone | `2^12` | 321 | 304 | 161 | 1.05 | 1.99 | 1.92 |
+| | `2^17` | 8966 | 1753 | 1426 | 5.11 | 6.28 | 7.88 |
+| `BinPcs`, `2^26` bits | commit | 214 | 70 | 44 | 3.08 | 4.94 | 3.93 |
+| | open | 364 | 107 | 91 | 3.41 | 4.00 | 4.38 |
+| claim batch alone | `2^23`, 18 claims | 28.3 | 20.5 | 16.2 | 1.38 | 1.75 | 2.07 |
+| | `2^27`, 13 claims | 316 | 116 | 95 | 2.71 | 3.35 | 3.20 |
+
+Placement, 8 threads, `DSIG_PIN=0` against pinned [measured, min of 3]: `tree 13` 986 / 786 ms,
+Keccak GKR `2^17` 1636 / 1426, the `2^26` commit 52.2 / 43.7; `merkle 4096` 615 / 649 (noise
+level). A 1 ms poll window instead of 200 us helped `merkle 4096` (575) and hurt `tree 13` (922);
+the default stays.
+
+**What still does not scale** is the work, not the dispatch: a proof makes a few hundred dispatches
+(`merkle 4096`: about 480 split calls), so at 2-30 us each they cost 1-15 ms. By call site (`DSIG_PAR_TRACE`, 1
+against 8 threads, `tree 13` unless noted) [measured, one run each]:
+
+* `dsig-binfield/src/pcs.rs` `coeff_round_ext` (the opening's sum-check rounds): 177.7 -> 182.8 ms,
+  0.97x over 248 calls (`tree 10`: 0.70x). Each 2048-pair block collects four or five `Vec`s of up to
+  80 KB per task.
+* `dsig-field/src/sumcheck.rs` `multivariate_message`: 241.5 -> 111.9 ms, 2.2x (`tree 10`: 0.87x,
+  `merkle 512`: 0.98x); `poly.rs` `fold_into`: 1.6x over 2013 calls.
+* `dsig-keccak-gkr/src/layer.rs` `product_sums` (`layer.rs:385`): 0.71x at `merkle 512` (15.0 -> 21.2
+  ms over 24 layers), 1.66x at `2^12` instances, 7.9x at `2^17`; the per-layer cost at `2^12` is now
+  about 0.9 ms on eight threads (it was 5-10 ms, `keccak-gkr.md` section 4) against 0.6 on one.
+* The link's row tables and access (`pointer_link`): 0.9-1.0x.
+* Large single passes (the commit's encode and Merkle tree, `word_ops` regions) scale 3-7x.
+
+On this guest a thread's speed on the same loop also varies over time by up to 2.5x (an opaque
+5 ns call measured at 5 and at 13 ns in alternating minutes; 8 processes each on its own core run
+at full speed together), so only interleaved minima compare. [measured]
 
 ## 7. The hash dominates Merkle-shaped work
 
