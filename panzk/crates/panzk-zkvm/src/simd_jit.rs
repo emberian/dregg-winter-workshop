@@ -32,6 +32,8 @@ pub enum SimdJitError {
     DuplicateInput(usize),
     /// Some non-input witness words could not be resolved into a straight-line 1-pass schedule.
     UnresolvableWords { remaining_words: usize },
+    /// A word needed at the end of stage `stage` is not solvable from the inputs known by then.
+    UnsolvedAtStage { stage: usize, word: usize },
 }
 
 /// Pre-unpacked 8-byte term stored contiguously in [`CompiledWordWitness::terms`].
@@ -152,6 +154,8 @@ pub struct CompiledWordWitness {
     lane_stride: usize,
     input_words: Vec<u32>,
     steps: Vec<CompiledStep>,
+    /// `stage_ends[s]`: the steps solvable once the inputs of stages `0..=s` are known.
+    stage_ends: Vec<usize>,
     terms: Vec<FlatTerm>,
     self_terms: Vec<FlatTerm>,
 }
@@ -305,88 +309,109 @@ impl CompiledWordWitness {
     /// Every non-input word in `0..sys.word_count` must be uniquely determined by a topological
     /// ordering of the rows of `sys`.
     pub fn compile(sys: &WordSystem, input_words: &[usize]) -> Result<Self, SimdJitError> {
+        Self::compile_staged(sys, &[input_words], &[])
+    }
+
+    /// Compile with inputs that become known in stages: `stages[s]` are known from stage `s` on
+    /// (stage `s > 0` follows whatever produced them, such as an effect of a semantic-VM region).
+    /// The schedule solves, in stage `s`, every row solvable from the inputs of stages `0..=s`, so
+    /// [`Self::eval_stage`] can run a lane one stage at a time; `needs[s]` must be solved by the
+    /// end of stage `s`. The inputs of [`Self::eval_1`] and [`Self::eval_batch`] are the stages'
+    /// words in order, and the schedule as a whole is the same topological order `compile` builds.
+    pub fn compile_staged(sys: &WordSystem, stages: &[&[usize]], needs: &[&[usize]]) -> Result<Self, SimdJitError> {
         sys.validate().map_err(|_| SimdJitError::InvalidSystem)?;
         let wc = sys.word_count;
         let mut defined = vec![false; wc];
-        let mut inputs_u32 = Vec::with_capacity(input_words.len());
-        for &w in input_words {
-            if w >= wc {
-                return Err(SimdJitError::InputOutOfRange { word: w, word_count: wc });
-            }
-            if defined[w] {
-                return Err(SimdJitError::DuplicateInput(w));
-            }
-            defined[w] = true;
-            inputs_u32.push(w as u32);
-        }
+        let input_count: usize = stages.iter().map(|s| s.len()).sum();
+        let mut inputs_u32 = Vec::with_capacity(input_count);
 
         let m = sys.num_rows();
         let mut row_used = vec![false; m];
-        let mut steps = Vec::with_capacity(wc.saturating_sub(input_words.len()));
+        let mut steps = Vec::with_capacity(wc.saturating_sub(input_count));
+        let mut stage_ends = Vec::with_capacity(stages.len());
         let mut terms = Vec::with_capacity(sys.num_terms());
         let mut self_terms = Vec::new();
 
-        loop {
-            let mut progress = false;
-            for row in 0..m {
-                if row_used[row] {
-                    continue;
+        for (stage, stage_inputs) in stages.iter().enumerate() {
+            for &w in *stage_inputs {
+                if w >= wc {
+                    return Err(SimdJitError::InputOutOfRange { word: w, word_count: wc });
                 }
-                if let Some((dst, mut kind, a_ext, b_ext, c_ext, sa, sb, sc)) =
-                    classify_row(sys, row, &defined)
-                {
-                    let a_off = terms.len() as u32;
-                    let a_len = u16::try_from(a_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                    terms.extend_from_slice(&a_ext);
-                    let b_off = terms.len() as u32;
-                    let b_len = u16::try_from(b_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                    terms.extend_from_slice(&b_ext);
-                    let c_off = terms.len() as u32;
-                    let c_len = u16::try_from(c_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                    terms.extend_from_slice(&c_ext);
+                if defined[w] {
+                    return Err(SimdJitError::DuplicateInput(w));
+                }
+                defined[w] = true;
+                inputs_u32.push(w as u32);
+            }
 
-                    if let StepKind::GeneralBitRecur {
-                        self_a_off,
-                        self_a_len,
-                        self_b_off,
-                        self_b_len,
-                        self_c_off,
-                        self_c_len,
-                        ..
-                    } = &mut kind
-                    {
-                        *self_a_off = self_terms.len() as u32;
-                        *self_a_len = u16::try_from(sa.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                        self_terms.extend_from_slice(&sa);
-                        *self_b_off = self_terms.len() as u32;
-                        *self_b_len = u16::try_from(sb.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                        self_terms.extend_from_slice(&sb);
-                        *self_c_off = self_terms.len() as u32;
-                        *self_c_len = u16::try_from(sc.len()).map_err(|_| SimdJitError::InvalidSystem)?;
-                        self_terms.extend_from_slice(&sc);
+            loop {
+                let mut progress = false;
+                for row in 0..m {
+                    if row_used[row] {
+                        continue;
                     }
+                    if let Some((dst, mut kind, a_ext, b_ext, c_ext, sa, sb, sc)) =
+                        classify_row(sys, row, &defined)
+                    {
+                        let a_off = terms.len() as u32;
+                        let a_len = u16::try_from(a_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                        terms.extend_from_slice(&a_ext);
+                        let b_off = terms.len() as u32;
+                        let b_len = u16::try_from(b_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                        terms.extend_from_slice(&b_ext);
+                        let c_off = terms.len() as u32;
+                        let c_len = u16::try_from(c_ext.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                        terms.extend_from_slice(&c_ext);
 
-                    let [const_a, const_b, const_c] = sys.consts[row];
-                    steps.push(CompiledStep {
-                        dst: dst as u32,
-                        kind,
-                        a_off,
-                        a_len,
-                        b_off,
-                        b_len,
-                        c_off,
-                        c_len,
-                        const_a,
-                        const_b,
-                        const_c,
-                    });
-                    defined[dst] = true;
-                    row_used[row] = true;
-                    progress = true;
+                        if let StepKind::GeneralBitRecur {
+                            self_a_off,
+                            self_a_len,
+                            self_b_off,
+                            self_b_len,
+                            self_c_off,
+                            self_c_len,
+                            ..
+                        } = &mut kind
+                        {
+                            *self_a_off = self_terms.len() as u32;
+                            *self_a_len = u16::try_from(sa.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                            self_terms.extend_from_slice(&sa);
+                            *self_b_off = self_terms.len() as u32;
+                            *self_b_len = u16::try_from(sb.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                            self_terms.extend_from_slice(&sb);
+                            *self_c_off = self_terms.len() as u32;
+                            *self_c_len = u16::try_from(sc.len()).map_err(|_| SimdJitError::InvalidSystem)?;
+                            self_terms.extend_from_slice(&sc);
+                        }
+
+                        let [const_a, const_b, const_c] = sys.consts[row];
+                        steps.push(CompiledStep {
+                            dst: dst as u32,
+                            kind,
+                            a_off,
+                            a_len,
+                            b_off,
+                            b_len,
+                            c_off,
+                            c_len,
+                            const_a,
+                            const_b,
+                            const_c,
+                        });
+                        defined[dst] = true;
+                        row_used[row] = true;
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
                 }
             }
-            if !progress {
-                break;
+            stage_ends.push(steps.len());
+            if let Some(&need) = needs.get(stage) {
+                if let Some(&word) = need.iter().find(|&&w| w >= wc || !defined[w]) {
+                    return Err(SimdJitError::UnsolvedAtStage { stage, word });
+                }
             }
         }
 
@@ -403,6 +428,7 @@ impl CompiledWordWitness {
             lane_stride,
             input_words: inputs_u32,
             steps,
+            stage_ends,
             terms,
             self_terms,
         })
@@ -576,8 +602,25 @@ impl CompiledWordWitness {
         for (&w_idx, &val) in self.input_words.iter().zip(inputs) {
             out_words[w_idx as usize] = val;
         }
+        self.eval_steps(&self.steps, out_words);
+    }
+
+    /// The number of stages of a [`Self::compile_staged`] schedule.
+    pub fn num_stages(&self) -> usize {
+        self.stage_ends.len()
+    }
+
+    /// Run stage `stage` of the schedule on one lane: the steps solvable once the inputs of stages
+    /// `0..=stage` are in `out_words` (the caller writes each stage's inputs before running it).
+    pub fn eval_stage(&self, stage: usize, out_words: &mut [u64]) {
+        assert!(out_words.len() >= self.word_count, "output buffer shorter than word_count");
+        let start = if stage == 0 { 0 } else { self.stage_ends[stage - 1] };
+        self.eval_steps(&self.steps[start..self.stage_ends[stage]], out_words);
+    }
+
+    fn eval_steps(&self, steps: &[CompiledStep], out_words: &mut [u64]) {
         let terms = &self.terms;
-        for step in &self.steps {
+        for step in steps {
             let mut vc = step.const_c;
             let c_slice = &terms[step.c_off as usize..step.c_off as usize + step.c_len as usize];
             for &t in c_slice {

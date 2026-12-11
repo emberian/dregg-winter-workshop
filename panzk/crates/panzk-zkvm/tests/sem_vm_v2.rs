@@ -55,7 +55,11 @@ fn alloc_arena_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
     ptr
 }
 
+/// A hash record: cells `p` and `p ^ 1`, so `p` is even (an odd next cell is skipped).
 fn alloc_arena_hash(arena: &mut Vec<u64>, h: [u64; 4]) -> u64 {
+    if !(arena.len() / 2).is_multiple_of(2) {
+        arena.extend([0, 0]);
+    }
     let ptr = (arena.len() / 2) as u64;
     arena.extend_from_slice(&h);
     ptr
@@ -405,9 +409,9 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     // first arena port of `eval_tree` lane 0, which reads the root's cons cell).
     {
         let r0 = &tree_prog.regions[0];
-        let port = r0.arena_reads[0];
+        let port = r0.arena_ports[0];
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
-        tbl.flip_region_word_bit(r0, 0, port.val_word, 11);
+        tbl.flip_region_word_bit(r0, 0, port.fst_word, 11);
         let rejected = match tree_prog.prove_plain_table_binpcs(&tree_exec.statement, tbl, BinTarget::Classical128, [0x5b; 32]) {
             Err(_) => true,
             Ok(bp) => tree_prog.verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp).is_err(),
@@ -476,9 +480,9 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     }
 
     // --- Part B: Compressed `SlabAkitaProof` roundtrip & < BinPcs opening size ---
-    // Measured on this 4-step path (2026-12-09): a 2^17-bit table, Akita 46,638 B against BinPcs
-    // 123,058 B. The BinPcs opening grows with the table and Akita's barely does, so the ratio is a
-    // property of the table size: it was 4.3x at 2^18 bits, before the arena's bus bridge left.
+    // Measured on this 4-step path (2026-12-11): a 2^16-bit table, Akita 40,952 B against BinPcs
+    // (Qrom128) 52,654 B. The BinPcs opening grows with the table and Akita's barely does, so the
+    // ratio is a property of the table size: 4.3x at 2^18 bits, 1.79x at 2^17, 1.29x at 2^16.
     let binpcs_proof = merkle_prog.prove_binpcs(&m_exec, BinTarget::Qrom128, [0x54; 32]).unwrap();
     merkle_prog
         .verify_binpcs(&m_exec.statement, BinTarget::Qrom128, &binpcs_proof)
@@ -501,11 +505,9 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         binpcs_open_bytes as f64 / 1024.0,
         binpcs_open_bytes as f64 / akita_open_bytes as f64
     );
-    // The BinPcs opening proves one batched claim since the slab's claim batch (123,058 B before,
-    // 83,232 B after); Akita stays 1.79x smaller here.
     assert!(
-        akita_open_bytes < binpcs_open_bytes && 2 * binpcs_open_bytes >= 3 * akita_open_bytes,
-        "SlabAkitaProof opening ({akita_open_bytes} B) must achieve >= 1.5x compression vs BinPcs ({binpcs_open_bytes} B)"
+        akita_open_bytes < binpcs_open_bytes && 4 * binpcs_open_bytes >= 5 * akita_open_bytes,
+        "SlabAkitaProof opening ({akita_open_bytes} B) must achieve >= 1.25x compression vs BinPcs ({binpcs_open_bytes} B)"
     );
     assert!(
         akita_open_bytes < 64 * 1024,
@@ -986,11 +988,13 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x63; 32]).unwrap();
     let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
     assert!(err.contains("hash_link"), "{err}");
-    // A dropped activation: the second activation's lane turned off (`en`, its first input).
-    // Every lane still satisfies its region; the call that reads it finds no record.
+    // A dropped activation: the second activation's lane run disabled (`en = 0`, its effects at
+    // their disabled values). Every lane still satisfies its region; the call that reads it finds
+    // no record.
     assert!(exec.region_lane_inputs[0].len() >= 2);
     let mut lie = exec.clone();
-    lie.region_lane_inputs[0][1][0] = 0;
+    let l1 = &exec.region_lane_inputs[0][1];
+    lie.region_lane_inputs[0][1] = merkle_prog.regions[0].disabled_lane_inputs(l1[1], l1[2], l1[3]).unwrap();
     let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x66; 32]).unwrap();
     let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
     assert!(err.contains("exec_link"), "{err}");
