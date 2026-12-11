@@ -267,15 +267,6 @@ impl WrappedProof {
     }
 }
 
-/// Bytes of the `Keccak-GKR` proof of `variant` over `instances` permutations.
-pub fn gkr_proof_len(variant: Variant, instances: usize) -> usize {
-    let mixed = variant == Variant::Keccak24Checkpointed;
-    let n = ROW_VARS + instances.trailing_zeros() as usize + mixed as usize;
-    let top = 1 + mixed as usize;
-    let elements = top + variant.gkr_rounds() * (2 * n + 3 + 2 * ROW_VARS + 1) + mixed as usize;
-    2 + dsig_binfield::BIN_EXT_BYTES * elements
-}
-
 fn lift(params: &WrapParams, table: Boundary, mut point: Vec<BinExt>) -> Vec<BinExt> {
     let (io_bit, mid_bit) = match table {
         Boundary::Input => (BinExt::ZERO, BinExt::ZERO),

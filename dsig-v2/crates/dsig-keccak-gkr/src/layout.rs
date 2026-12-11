@@ -55,10 +55,6 @@ impl Variant {
         matches!(self, Variant::Keccak24Checkpointed)
     }
 
-    pub(crate) const fn log_halves(self, log_instances: usize) -> usize {
-        log_instances + self.mixed() as usize
-    }
-
     /// Round index in `RC[0..24]` for non-mixed variants at GKR layer `l` (`1..=gkr_rounds`).
     pub(crate) const fn rc_index(self, layer: usize) -> usize {
         match self {

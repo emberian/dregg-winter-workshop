@@ -9,8 +9,9 @@ use dsig_agg::leanxmss::{AggregateError, AggregateStatement, Hint, Signature, tr
 use dsig_agg::wiring::{self, WiringError, WiringProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 use dsig_field::keccak::State;
+use dsig_keccak_gkr::GkrProof;
 
-use crate::wrap::{WrapError, WrapParams, WrappedProof, gkr_proof_len, prove_wrapped, verify_wrapped};
+use crate::wrap::{WrapError, WrapParams, WrappedProof, prove_wrapped, verify_wrapped};
 
 /// One wrapped proof that every claim of a statement has a valid signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +140,7 @@ impl WrappedAggregate {
         let family_evals = (0..families).map(|_| ext(&mut rest)).collect::<Option<_>>()?;
         let lo_rounds = pairs(&mut rest, lo)?;
         let table_eval = ext(&mut rest)?;
-        let proof = WrappedProof::from_bytes(params, gkr_proof_len(params.variant, params.instances), rest)?;
+        let proof = WrappedProof::from_bytes(params, GkrProof::encoded_len(params.variant, params.instances), rest)?;
         Some(Self { hints, wiring: WiringProof { hi_rounds, family_evals, lo_rounds, table_eval }, proof })
     }
 }

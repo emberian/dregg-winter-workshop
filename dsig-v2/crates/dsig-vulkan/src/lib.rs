@@ -4,8 +4,9 @@
 //!
 //! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and VRAM-resident
 //!   bitsliced 64-instance block layout for the binary-field Keccak GKR prover);
-//! * [`gkr`]: the first instance-variable round of the GKR main (`chi`) sumcheck over a full
-//!   bitsliced layer table, with `GF(2^320)` arithmetic on the device;
+//! * [`gkr`]: the first instance-variable round of a `chi` sum-check over a full bitsliced layer
+//!   table (the Keccak GKR's main sum-check before its RMFE packing), with `GF(2^320)` arithmetic
+//!   on the device;
 //! * [`merkle`]: `TurboSHAKE256` 400-bit and 256-bit tree-salted/index-tweaked Merkle trees,
 //!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
