@@ -740,3 +740,106 @@ most `3 + w + f` times the round-by-round error; `challengeRounds` is `4 + w + S
 uniform-instance, grinding, plan-row, sheetpan and `PanZk.Zkvm.SheetpanStepSound` statements are
 the same theorems at the new verifier, with `hfinal` (the honest final polynomial evaluates to
 `trueP`) beside `hTfin`.
+
+## 10. `BinPcs` inside the Johnson radius: the affine fold (design, lane AFFINE, 2026-12-11)
+
+ember's decision: fold with the affine combiner `f + (alpha + beta x) g` of Chiesa, Weissenberg,
+Yogev, Zheng, "Affine Combiners for Reed-Solomon Proximity Gaps" (arXiv 2611.15128, `[CWYZ26]`
+below; `~/paperbin/2026-affine-combiners-reed-solomon-proximity-gaps-2611.15128.txt`). Targets,
+the `2^64` query budget, `GF(2^320)` and the 50-byte digests stay; the fold, the proximity
+accounting and the query counts change. The hiding openings are not in this lane.
+
+**Lockstep BaseFold carries it; no WHIR level structure is needed.** Fold `j` splits the stage
+polynomial `P_j(X) = A(Y) + X B(Y)` (`Y = q(X)` the next domain's normalized coordinate, the
+additive-FFT split the current fold already uses: `B = lo + hi`, `A = lo + x_lo B`) and sends the
+code to `P_(j+1)(Y) = A(Y) + (alpha + beta Y) B(Y)`, i.e. per pair `lo + (x_lo + alpha + beta Y)(lo + hi)`.
+With `deg P_j <= 2^m` the parts have `deg A <= 2^(m-1)`, `deg B <= 2^(m-1) - 1`: exactly the
+asymmetric degrees of `[CWYZ26]` Thm 1.1 (`F` of degree `d`, `G` of degree `d - 1`, combined
+degree `d`), so the original combiner applies at every fold with `d = 2^(w-j-1)`, `n = 2^(w-j-1+R)`,
+`rho = d/n = 2^-R`, and the equal-degree variant (its extra `theta`) is not needed. Degree growth
+does not accumulate under domain halving: `P_(j+1)` has `2^(w-j-1)` low coefficients and one high
+coefficient (the novel-basis index `2^(w-j-1)`, globally `What_w`); the final polynomial is sent
+as `2^F + 1` coefficients and evaluated on the final domain by the existing transform at `F + 1`
+variables.
+
+**The multilinear claim (the paper's "linear coefficient claims", Section 5).** The prover runs the
+fused sum-check in coefficient form: `p` the novel-basis (= multilinear monomial) coefficients,
+`W^ = M^T W` the weight in the dual basis (`W^_c = sum_(y >= c) W(y)`; for `W = eq(z, .)` it is the
+monomial table `z^c`, so it is built like the `eq` table with factors `(1, z_i)`), and
+`sum_y P(y) W(y) = <p, W^>`. A fold round sends `q(X) = <p_e + X p_o, (W^_e + W^_o) + X W^_e>` as
+`(c0, c2)` as now, and two more scalars `e0 = <low(Y p_o), W^_e + W^_o>`, `e1 = <low(Y p_o), W^_e>`
+(`Y p_o`: multiplication by the coordinate in the novel basis, `Y X_c = sum_(i<t) A_i X_(c, bits below i cleared) + A_t X_(c+1)`,
+`t` the trailing ones of `c`, `A_i = a_s ... a_(s+i-1)`, `a_s = W_(s+1)(v_(s+1)) / W_s(v_s)^2`,
+the leading basis element of the next step's subspace before normalization). Then `(alpha, beta)`,
+and `claim <- q(alpha) + beta (e0 + alpha e1)`, `p <- p_e + alpha p_o + beta low(Y p_o)`,
+`W^ <- W^_e + W^_o + alpha W^_e`. After all `w` rounds `W^` is `W~(r')` at `r'` = the alphas
+then the tail challenges, so the verifier's last check is unchanged. Wire: `+80 B` per fold round,
+`+40 B` (the high coefficient). The tail rounds and fiber elision are unchanged.
+
+**Soundness, term by term.** For the stage-0 fibers whose whole trajectory passes, `G`, with
+`|G| >= theta N`: at the final level `f_end` agrees with `P_end` on the passing set; at fold
+`j - 1`, if the folded word agrees with the witness of level `j` on at least `A_j` points,
+`[CWYZ26]` **Theorem 4.10** (the finite form of Thm 1.1, bound (4.13), hypotheses `M >= 1`,
+interpolation inequality (4.5) of Lemma 4.2, `B^2 > n(d + 1)`) gives, outside `eps_j`, witnesses
+`(A^, B^)` agreeing on all but one point of that set (agreement loss `s = 1`); pulling back
+through the fiber map, the lost points double per level, so level `j` loses `L_j = 2^(k-j+1) - 2`
+points (`k = w - F` folds, `L_k = 0`). The thresholds:
+
+* level `j = 1..k`: `A_j = ceil(theta n_j) - L_j`, `eta_j = A_j/n_j - sqrt(rho)` (the largest `eta`
+  with `ceil((sqrt rho + eta) n_j) = A_j`), `B_j = ceil((A_j + ceil(sqrt(d_j n_j)))/2) - 1`
+  (the paper's `ceil((sqrt rho + eta/2) n) - 1`, in integers), and one interpolation pair
+  `(m, D)` for all levels (the smallest feasible at the smallest level, `n_k = 2^(F+R)`, checked at
+  every level);
+* `eps_j = floor(n(B - d - 1)/(B^2 - n(d + 1))) max(q, C(n,2)) / q^2 + (D^2 + 4 d^2 M^2 D^3 (n/(A - B))^2) / q^2`, exactly (4.13);
+* level 0: the witness has degree `<= 2^w` (one more than committed: the affine theorem allows
+  `deg F = d` at the first fold) and agreement `A_L = ceil(theta n_0) - (2^(k+1) - 2)`; the list of
+  such polynomials has at most `l = floor(n_0 (A_L - 2^w) / (A_L^2 - n_0 2^w))` members (Johnson,
+  `[CWYZ26]` Lemma 3.2).
+
+Outside `sum_j eps_j`, a final polynomial that passes a `theta` fraction of fibers is the fold of a
+list member; if every member fails a claim, the ring switch and batching (`(K - 1 + 319)/q`) and
+the sum-check (a fold round is a bivariate test `(q - Q)(alpha) + beta (e - E)(alpha)` of total
+degree 2: `2/q`; a tail round `2/q`) catch it, per member, so `l` times. Round-by-round:
+`max(l (K-1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + sum_j eps_j)`, the last the query round
+charged with the folds' MCA. Section 6 is why the affine combiner is used: scalar MCA at this
+threshold is `Omega(n/q)` (Prop. 6.1) and, without agreement loss, so is affine (Prop. 6.2); in
+characteristic 2 on additive domains no scalar MCA bound at the Johnson radius is available to us.
+At `q = 2^320` every `eps_j` is about `2^-310` and the `l/q` terms about `2^-300`: the field is not
+what limits a row, the radius is.
+
+**`eta`.** Smaller is always better for the query count here (the MCA terms are far below target
+at any feasible `eta`); what bounds it is feasibility of (4.5) at the smallest level, `n = 2^(F+R)`,
+where `M = min(D, floor((m A - D - 1)/d))` forces `m A > D ~ m^2/(3 rho)`. So per shape the
+accounting takes the least `theta = c/2^20` for which every level's hypotheses hold with one
+`(m, D)`, and the least `t` meeting the target at that `theta`. `theta - sqrt(rho)` comes out
+`0.005..0.013` (smaller with a larger final size).
+
+**List decoding and binding.** Inside Johnson the committed word may have up to `l` close
+polynomials. The opening proves: some list member satisfies every claim (except the error above).
+A consumer whose claims' points are drawn after the commitment can pick the member after seeing
+them, so its own post-commitment error terms multiply by `l` (`log2 l` is 4..7 bits on terms near
+`2^-280` at our rows). WHIR and leanVM remove this with an out-of-domain sample right after the
+commitment (one `E` value bound with the root, one more weight in the opening: 40 bytes, and every
+consumer absorbing it with the root). Not built here; it is the owner's decision. The Lean model
+states the opening for a list of members.
+
+**Query counts at today's row shapes** (same rate, folds, final size, grinding; exact accounting
+prototype, `1024` claims; the regenerated table follows the rule and may change shapes):
+
+| bits | `Classical128` | `Qrom128` |
+|---|---|---|
+| `2^20` | 257 -> 181 | 377 -> 263 |
+| `2^22` | 257 -> 181 | 309 -> 174 |
+| `2^24` | 210 -> 119 | 308 -> 174 |
+| `2^25` | 191 -> 89 | 307 -> 172 |
+| `2^26` | 205 -> 116 | 306 -> 172 |
+| `2^28` | 205 -> 116 | 306 -> 173 |
+| `2^30` | 203 -> 115 | 305 -> 172 |
+
+**What moves.** `pcs.rs` (fold, `OpenedFibers::rebuild`, prover in coefficient form, final
+polynomial `2^F + 1`, descriptor `dsig-binpcs/v3`), `accounting.rs` (the exact integer bound,
+`BinPlan` carrying `theta`, `m`, `D`), the plan generator and table, every verifier of these
+openings (slab, Keccak GKR, Twist, `dsig-agg`, ring-switch bridge, `dsig-compress`, `sem_vm`,
+sheetpan's in-circuit verifier and its Lean constants), and the Lean opening model:
+`CWYZ26_AffineBaseFoldSound` replaces `BCIKS20_UniqueDecodingBaseFoldSound`, the verifier coins
+gain a `beta` per fold, and the plan pins re-prove over the new table.
