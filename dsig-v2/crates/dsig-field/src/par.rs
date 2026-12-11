@@ -1,91 +1,521 @@
-//! Data parallelism: a persistent `rayon` thread pool under `std`; without it every operation
-//! runs sequentially on the calling thread, so no-`std` targets (Solana SBF, embedded) compile
-//! the same call sites unchanged.
+//! Data parallelism: a persistent pool of worker threads under `std`; without it every operation
+//! runs sequentially on the calling thread, so no-`std` targets (Solana SBF, embedded) compile the
+//! same call sites unchanged.
 //!
-//! Under `std`, honors `DSIG_THREADS` first, then `RAYON_NUM_THREADS`, then
-//! `std::thread::available_parallelism`.
+//! Every operation cuts its work into a fixed list of tasks (chunks of a slice, ranges of an index
+//! set) whose boundaries depend only on the input length, the caller's grain and [`threads`], so a
+//! result never depends on which thread ran which task. A dispatch claims the workers that are idle
+//! at that moment, and the calling thread and the claimed workers take tasks from a shared counter
+//! until none are left. Workers a dispatch did not need (the caller finished every task before they
+//! picked the job up) are handed back without waiting for them; a dispatch made from inside a task
+//! claims whatever workers are still idle, or runs its tasks on its own thread.
+//!
+//! An idle worker polls for its next job for a while (`DSIG_SPIN_US`) before it sleeps, so a
+//! sequence of dispatches (a sum-check's rounds) costs about a cache-line transfer each rather
+//! than a wake-up of every worker; a guest VM pays tens of microseconds per wake-up.
+//!
+//! Configuration, read once from the environment:
+//! * `DSIG_THREADS`: threads per dispatch, the calling thread included (default: on Linux the
+//!   physical cores of the process's CPU set, elsewhere `std::thread::available_parallelism`).
+//! * `DSIG_PIN`: on Linux, unless `0`, worker `i` is pinned to the `i`-th CPU of the process's
+//!   CPU set in the order "one hardware thread of every physical core, then the second of every
+//!   core, ...", so no two of the first `cores` threads share a core (worker 0 is the caller,
+//!   which is not pinned; its slot is the first core).
+//! * `DSIG_SPIN_US`: how long an idle worker polls before it sleeps (default 200).
+//! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them.
 
 #[cfg(feature = "std")]
 mod imp {
-    use std::sync::OnceLock;
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::panic::{self, AssertUnwindSafe, Location};
+    use std::ptr;
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
+    use std::sync::{Mutex, OnceLock};
+    use std::thread::{self, Thread};
+    use std::time::{Duration, Instant};
 
-    use rayon::prelude::*;
+    /// Largest supported thread count (the idle set is a fixed bitmask).
+    const MAX_THREADS: usize = 256;
+    const MASK_WORDS: usize = MAX_THREADS / 64;
+    const DEFAULT_SPIN_US: u64 = 200;
 
-    /// Worker thread count: `DSIG_THREADS` if set and > 0, else `RAYON_NUM_THREADS` if set and > 0,
-    /// else the system's available parallelism (at least 1).
-    pub fn threads() -> usize {
-        static N: OnceLock<usize> = OnceLock::new();
-        *N.get_or_init(|| {
+    struct Config {
+        threads: usize,
+        /// Per worker id, the CPU to pin it to (empty: leave placement to the OS).
+        cpus: Vec<usize>,
+        spin: Duration,
+        trace: bool,
+    }
+
+    fn env_usize(name: &str) -> Option<usize> {
+        std::env::var(name).ok().and_then(|s| s.trim().parse::<usize>().ok())
+    }
+
+    fn config() -> &'static Config {
+        static C: OnceLock<Config> = OnceLock::new();
+        C.get_or_init(|| {
             // `wasm32` has no OS threads: every call site takes its sequential path.
             if cfg!(target_arch = "wasm32") {
-                return 1;
+                return Config { threads: 1, cpus: Vec::new(), spin: Duration::ZERO, trace: false };
             }
-            std::env::var("DSIG_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
+            // One hardware thread of every physical core, then the second of every core, and so on.
+            let cores = topology::cores();
+            let depth = cores.iter().map(Vec::len).max().unwrap_or(0);
+            let order: Vec<usize> =
+                (0..depth).flat_map(|d| cores.iter().filter_map(move |c| c.get(d).copied())).collect();
+            let threads = env_usize("DSIG_THREADS")
                 .filter(|&n| n > 0)
-                .or_else(|| {
-                    std::env::var("RAYON_NUM_THREADS")
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|&n| n > 0)
+                .unwrap_or_else(|| match cores.len() {
+                    0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    n => n,
                 })
-                .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-                .max(1)
+                .clamp(1, MAX_THREADS);
+            let pin = std::env::var("DSIG_PIN").map_or(true, |v| v.trim() != "0");
+            let cpus = if pin && !order.is_empty() {
+                (0..threads).map(|i| order[i % order.len()]).collect()
+            } else {
+                Vec::new()
+            };
+            Config {
+                threads,
+                cpus,
+                spin: Duration::from_micros(env_usize("DSIG_SPIN_US").map_or(DEFAULT_SPIN_US, |v| v as u64)),
+                trace: std::env::var("DSIG_PAR_TRACE").is_ok_and(|v| v.trim() == "1"),
+            }
         })
     }
 
-    /// Shared persistent thread pool sized to [`threads`].
-    pub fn pool() -> &'static rayon::ThreadPool {
-        static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads())
-                .thread_name(|i| format!("dsig-worker-{i}"))
-                .build()
-                .expect("failed to build dsig rayon thread pool")
-        })
-    }
+    #[cfg(target_os = "linux")]
+    mod topology {
+        /// The hardware threads of the process's CPU set grouped by physical core, cores in the
+        /// order of their first CPU (a CPU without topology files is a core of its own).
+        pub fn cores() -> Vec<Vec<usize>> {
+            let read = |cpu: usize, file: &str| -> Option<usize> {
+                std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{file}"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+            };
+            let mut cores: Vec<((usize, usize), Vec<usize>)> = Vec::new();
+            for cpu in allowed_cpus() {
+                let key = match (read(cpu, "physical_package_id"), read(cpu, "core_id")) {
+                    (Some(p), Some(c)) => (p, c),
+                    _ => (usize::MAX, cpu),
+                };
+                match cores.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, v)) => v.push(cpu),
+                    None => cores.push((key, vec![cpu])),
+                }
+            }
+            cores.into_iter().map(|(_, v)| v).collect()
+        }
 
-    /// Execute `op` inside the shared persistent thread pool.
-    #[inline]
-    pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-        if threads() <= 1 {
-            op()
-        } else {
-            pool().install(op)
+        fn allowed_cpus() -> Vec<usize> {
+            // SAFETY: `cpu_set_t` is plain data; `sched_getaffinity` writes at most its size.
+            unsafe {
+                let mut set: libc::cpu_set_t = core::mem::zeroed();
+                if libc::sched_getaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                    return Vec::new();
+                }
+                (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect()
+            }
+        }
+
+        /// Pin the calling thread to `cpu` (a refused call leaves it where the OS puts it).
+        pub fn pin_current(cpu: usize) {
+            // SAFETY: `cpu_set_t` is plain data and `cpu < CPU_SETSIZE` (it came from the set).
+            unsafe {
+                let mut set: libc::cpu_set_t = core::mem::zeroed();
+                libc::CPU_SET(cpu, &mut set);
+                libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
         }
     }
 
-    /// Run two closures concurrently on the shared persistent thread pool.
+    /// No placement elsewhere: macOS has no thread-to-core binding, and Apple silicon no SMT.
+    #[cfg(not(target_os = "linux"))]
+    mod topology {
+        pub fn cores() -> Vec<Vec<usize>> {
+            Vec::new()
+        }
+
+        pub fn pin_current(_cpu: usize) {}
+    }
+
+    /// Threads per dispatch, the calling thread included: `DSIG_THREADS` if set and > 0, else the
+    /// default of the module docs (at least 1).
+    pub fn threads() -> usize {
+        config().threads
+    }
+
+    /// One dispatch: `tasks` calls of `task`, handed out by `next`. Lives on the dispatching
+    /// thread's stack until `pending` (claimed workers not yet done with it) is zero.
+    struct Job<'a> {
+        task: &'a (dyn Fn(usize) + Sync),
+        tasks: usize,
+        next: AtomicUsize,
+        pending: AtomicUsize,
+        panic: Mutex<Option<Box<dyn Any + Send>>>,
+    }
+
+    impl Job<'_> {
+        /// Take and run tasks until none are left; a panicking task stops the handing out and its
+        /// payload is kept for the dispatcher.
+        fn run(&self) {
+            loop {
+                let i = self.next.fetch_add(1, Relaxed);
+                if i >= self.tasks {
+                    return;
+                }
+                if let Err(p) = panic::catch_unwind(AssertUnwindSafe(|| (self.task)(i))) {
+                    self.next.store(usize::MAX / 2, Relaxed);
+                    self.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(p);
+                }
+            }
+        }
+    }
+
+    /// A worker's mailbox, one cache line apart from its neighbours'.
+    #[repr(align(128))]
+    struct Slot {
+        job: AtomicPtr<Job<'static>>,
+        sleeping: AtomicBool,
+        thread: OnceLock<Thread>,
+    }
+
+    struct Pool {
+        slots: Box<[Slot]>,
+        /// Bit `i` set: worker `i` is idle and may be claimed.
+        idle: [AtomicU64; MASK_WORDS],
+        spin: Duration,
+    }
+
+    type Claimed = [u64; MASK_WORDS];
+
+    impl Pool {
+        fn get() -> &'static Pool {
+            static POOL: OnceLock<&'static Pool> = OnceLock::new();
+            POOL.get_or_init(|| {
+                let cfg = config();
+                let workers = cfg.threads - 1;
+                let slots: Box<[Slot]> = (0..workers)
+                    .map(|_| Slot { job: AtomicPtr::new(ptr::null_mut()), sleeping: AtomicBool::new(false), thread: OnceLock::new() })
+                    .collect();
+                let idle = core::array::from_fn(|w| {
+                    let lo = w * 64;
+                    let bits = workers.saturating_sub(lo).min(64);
+                    AtomicU64::new(if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 })
+                });
+                let pool: &'static Pool = Box::leak(Box::new(Pool { slots, idle, spin: cfg.spin }));
+                for id in 0..workers {
+                    let cpu = cfg.cpus.get(id + 1).copied();
+                    let handle = thread::Builder::new()
+                        .name(format!("dsig-worker-{}", id + 1))
+                        .spawn(move || {
+                            if let Some(cpu) = cpu {
+                                topology::pin_current(cpu);
+                            }
+                            pool.worker(id)
+                        })
+                        .expect("failed to spawn a dsig worker thread");
+                    let _ = pool.slots[id].thread.set(handle.thread().clone());
+                }
+                pool
+            })
+        }
+
+        /// Claim up to `want` idle workers, lowest ids first.
+        fn claim(&self, want: usize) -> (Claimed, usize) {
+            let mut got = [0u64; MASK_WORDS];
+            let mut n = 0;
+            for (w, word) in self.idle.iter().enumerate() {
+                if n == want {
+                    break;
+                }
+                let mut cur = word.load(Relaxed);
+                while cur != 0 {
+                    let (mut take, mut rest, mut k) = (0u64, cur, 0);
+                    while rest != 0 && n + k < want {
+                        let bit = rest.isolate_lowest_one();
+                        take |= bit;
+                        rest ^= bit;
+                        k += 1;
+                    }
+                    match word.compare_exchange_weak(cur, cur & !take, Acquire, Relaxed) {
+                        Ok(_) => {
+                            got[w] = take;
+                            n += k;
+                            break;
+                        }
+                        Err(now) => cur = now,
+                    }
+                }
+            }
+            (got, n)
+        }
+
+        fn release(&self, id: usize) {
+            self.idle[id / 64].fetch_or(1 << (id % 64), Release);
+        }
+
+        fn worker(&'static self, id: usize) -> ! {
+            let slot = &self.slots[id];
+            loop {
+                let job = self.wait(slot);
+                // SAFETY: the dispatcher keeps the job alive until `pending` reaches zero, which
+                // needs this worker's decrement below.
+                let job = unsafe { &*job };
+                job.run();
+                self.release(id);
+                job.pending.fetch_sub(1, Release);
+            }
+        }
+
+        /// Poll the mailbox for `spin`, then sleep until a dispatcher posts and wakes.
+        fn wait(&self, slot: &Slot) -> *const Job<'static> {
+            let mut since = Instant::now();
+            let mut polls = 0u32;
+            loop {
+                let p = slot.job.load(Acquire);
+                if !p.is_null() && slot.job.compare_exchange(p, ptr::null_mut(), Acquire, Relaxed).is_ok() {
+                    return p;
+                }
+                core::hint::spin_loop();
+                polls = polls.wrapping_add(1);
+                if polls.is_multiple_of(64) && since.elapsed() >= self.spin {
+                    // Paired with `post`: either the dispatcher sees `sleeping` and unparks, or this
+                    // load sees its job.
+                    slot.sleeping.store(true, SeqCst);
+                    if slot.job.load(SeqCst).is_null() {
+                        thread::park();
+                    }
+                    slot.sleeping.store(false, Relaxed);
+                    since = Instant::now();
+                }
+            }
+        }
+
+        fn post(&self, id: usize, job: *mut Job<'static>) {
+            let slot = &self.slots[id];
+            slot.job.store(job, SeqCst);
+            if slot.sleeping.load(SeqCst)
+                && let Some(t) = slot.thread.get()
+            {
+                t.unpark();
+            }
+        }
+
+        /// Take back a posted job a worker has not picked up; `true` if it was still there.
+        fn retract(&self, id: usize, job: *mut Job<'static>) -> bool {
+            self.slots[id].job.compare_exchange(job, ptr::null_mut(), AcqRel, Relaxed).is_ok()
+        }
+    }
+
+    fn for_each_claimed(claimed: &Claimed, mut f: impl FnMut(usize)) {
+        for (w, &bits) in claimed.iter().enumerate() {
+            let mut b = bits;
+            while b != 0 {
+                f(w * 64 + b.trailing_zeros() as usize);
+                b &= b - 1;
+            }
+        }
+    }
+
+    /// Run `task(0..tasks)` on the calling thread and the idle workers; returns when all have run.
+    /// A panic in any task is re-raised here after every claimed worker has let go of the job.
+    fn dispatch(tasks: usize, task: &(dyn Fn(usize) + Sync)) {
+        if tasks <= 1 || threads() <= 1 {
+            (0..tasks).for_each(task);
+            return;
+        }
+        let pool = Pool::get();
+        let (claimed, n) = pool.claim((tasks - 1).min(pool.slots.len()));
+        if n == 0 {
+            (0..tasks).for_each(task);
+            return;
+        }
+        let job = Job { task, tasks, next: AtomicUsize::new(0), pending: AtomicUsize::new(n), panic: Mutex::new(None) };
+        let jp: *mut Job<'static> = (&job as *const Job<'_>).cast_mut().cast();
+        for_each_claimed(&claimed, |id| pool.post(id, jp));
+        job.run();
+        for_each_claimed(&claimed, |id| {
+            if pool.retract(id, jp) {
+                pool.release(id);
+                job.pending.fetch_sub(1, Relaxed);
+            }
+        });
+        let mut polls = 0u32;
+        while job.pending.load(Acquire) != 0 {
+            core::hint::spin_loop();
+            polls = polls.wrapping_add(1);
+            if polls >= 1 << 14 {
+                thread::yield_now();
+            }
+        }
+        trace::helped(n);
+        if let Some(p) = job.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            panic::resume_unwind(p);
+        }
+    }
+
+    /// Calls by call site (`DSIG_PAR_TRACE=1`): every call of a public operation, split or not.
+    mod trace {
+        use super::*;
+        use std::cell::Cell;
+
+        #[derive(Default, Clone, Copy)]
+        pub struct Site {
+            pub calls: u64,
+            pub nanos: u64,
+            pub split: u64,
+            pub helpers: u64,
+        }
+
+        thread_local! {
+            /// Workers the last dispatch on this thread claimed (0: it ran on this thread alone).
+            static HELPERS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub fn sites() -> &'static Mutex<HashMap<&'static Location<'static>, Site>> {
+            static S: OnceLock<Mutex<HashMap<&'static Location<'static>, Site>>> = OnceLock::new();
+            S.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+
+        #[inline]
+        pub fn start() -> Option<Instant> {
+            config().trace.then(Instant::now)
+        }
+
+        #[inline]
+        pub fn helped(n: usize) {
+            if config().trace {
+                HELPERS.set(n);
+            }
+        }
+
+        /// Close the call opened by `start` (a no-op when tracing is off).
+        #[inline]
+        pub fn record(at: &'static Location<'static>, start: Option<Instant>) {
+            if let Some(s) = start {
+                let nanos = s.elapsed().as_nanos() as u64;
+                let helpers = HELPERS.replace(0);
+                let mut m = sites().lock().unwrap_or_else(|e| e.into_inner());
+                let e = m.entry(at).or_default();
+                e.calls += 1;
+                e.nanos += nanos;
+                e.split += u64::from(helpers > 0);
+                e.helpers += helpers as u64;
+            }
+        }
+    }
+
+    /// With `DSIG_PAR_TRACE=1`, the calls so far by call site, most total time first: calls, total
+    /// and mean wall time, the share of calls that were split, and the mean workers a split call
+    /// claimed. `None` when tracing is off.
+    pub fn trace_summary() -> Option<String> {
+        use core::fmt::Write as _;
+        if !config().trace {
+            return None;
+        }
+        let m = trace::sites().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<_> = m.iter().map(|(l, s)| (*l, *s)).collect();
+        rows.sort_by_key(|r| core::cmp::Reverse(r.1.nanos));
+        let mut out = String::from("par calls: count, total ms, mean us, split %, workers per split, call site\n");
+        for (l, s) in rows {
+            let c = s.calls.max(1) as f64;
+            let _ = writeln!(
+                out,
+                "{:>8} {:>10.2} {:>9.1} {:>5.0} {:>5.1}  {}:{}",
+                s.calls,
+                s.nanos as f64 / 1e6,
+                s.nanos as f64 / 1e3 / c,
+                100.0 * s.split as f64 / c,
+                s.helpers as f64 / s.split.max(1) as f64,
+                l.file(),
+                l.line()
+            );
+        }
+        Some(out)
+    }
+
+    /// A raw pointer that the tasks of one dispatch share; each task touches a disjoint part.
+    struct Shared<T>(*mut T);
+    // SAFETY: every use hands each task a disjoint region of a `&mut [T]` with `T: Send`.
+    unsafe impl<T: Send> Send for Shared<T> {}
+    unsafe impl<T: Send> Sync for Shared<T> {}
+    impl<T> Shared<T> {
+        fn get(&self) -> *mut T {
+            self.0
+        }
+    }
+
+    /// Run `body` as one call of a public operation, recorded under its caller when tracing.
+    #[track_caller]
     #[inline]
+    fn traced<R>(body: impl FnOnce() -> R) -> R {
+        let at = Location::caller();
+        let start = trace::start();
+        let r = body();
+        trace::record(at, start);
+        r
+    }
+
+    /// Run two closures concurrently: `a` on the calling thread, `b` on an idle worker if there is
+    /// one (else after `a`, on the calling thread).
+    #[track_caller]
     pub fn join<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
-        if threads() <= 1 {
-            (a(), b())
-        } else {
-            pool().join(a, b)
-        }
+        traced(|| {
+            if threads() <= 1 {
+                return (a(), b());
+            }
+            let (a, b) = (Mutex::new(Some(a)), Mutex::new(Some(b)));
+            let (ra, rb) = (Mutex::new(None), Mutex::new(None));
+            dispatch(2, &|i| {
+                if i == 0 {
+                    let f = a.lock().unwrap().take().unwrap();
+                    *ra.lock().unwrap() = Some(f());
+                } else {
+                    let f = b.lock().unwrap().take().unwrap();
+                    *rb.lock().unwrap() = Some(f());
+                }
+            });
+            (ra.into_inner().unwrap().unwrap(), rb.into_inner().unwrap().unwrap())
+        })
     }
 
     /// Run `f(offset, chunk)` over contiguous chunks of `data` in parallel; chunks are at least
     /// `min_chunk` long, so small inputs stay on the calling thread without pool dispatch overhead.
+    #[track_caller]
     pub fn for_each_chunk_mut<T: Send>(data: &mut [T], min_chunk: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+        traced(|| split_chunks(data, min_chunk, &f))
+    }
+
+    fn split_chunks<T: Send>(data: &mut [T], min_chunk: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
         let n = data.len();
         let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
         if workers == 1 {
             f(0, data);
             return;
         }
-        let chunk = n.div_ceil(workers);
-        pool().install(|| {
-            data.par_chunks_mut(chunk).enumerate().for_each(|(k, part)| {
-                f(k * chunk, part);
-            });
+        chunks(data, n.div_ceil(workers), f);
+    }
+
+    /// Dispatch `f` over the chunks of length `chunk` (the last one shorter) of `data`.
+    fn chunks<T: Send>(data: &mut [T], chunk: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
+        let n = data.len();
+        let base = Shared(data.as_mut_ptr());
+        dispatch(n.div_ceil(chunk), &|k| {
+            let off = k * chunk;
+            // SAFETY: task `k` alone touches `data[off..off + len]`, inside `data`.
+            let part = unsafe { core::slice::from_raw_parts_mut(base.get().add(off), chunk.min(n - off)) };
+            f(off, part);
         });
     }
 
     /// Like [`for_each_chunk_mut`], keeping every chunk offset and interior boundary a multiple of
     /// `align` elements (`align >= 1`).
+    #[track_caller]
     pub fn for_each_aligned_chunk_mut<T: Send>(
         data: &mut [T],
         align: usize,
@@ -93,42 +523,43 @@ mod imp {
         f: impl Fn(usize, &mut [T]) + Sync,
     ) {
         assert!(align >= 1);
-        let units = data.len().div_ceil(align);
-        let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
-        if workers <= 1 || units <= 1 {
-            if !data.is_empty() {
-                f(0, data);
+        traced(|| {
+            let units = data.len().div_ceil(align);
+            let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
+            if workers <= 1 || units <= 1 {
+                if !data.is_empty() {
+                    f(0, data);
+                }
+                return;
             }
-            return;
-        }
-        let chunk = units.div_ceil(workers) * align;
-        pool().install(|| {
-            data.par_chunks_mut(chunk).enumerate().for_each(|(k, part)| {
-                f(k * chunk, part);
-            });
-        });
+            chunks(data, units.div_ceil(workers) * align, &f);
+        })
     }
 
     /// `(0..n).map(f).collect()` in parallel, in order, written straight into the output buffer.
     ///
-    /// If `f` panics the panic propagates out of the scope before the length is set, so the
+    /// If `f` panics the panic propagates out of the dispatch before the length is set, so the
     /// already-written values are leaked (never dropped, never read) and the buffer is freed empty.
     #[cfg(feature = "alloc")]
+    #[track_caller]
     pub fn map_range<R: Send>(n: usize, min_chunk: usize, f: impl Fn(usize) -> R + Sync) -> alloc::vec::Vec<R> {
-        let mut out: alloc::vec::Vec<R> = alloc::vec::Vec::with_capacity(n);
-        for_each_chunk_mut(&mut out.spare_capacity_mut()[..n], min_chunk, |off, part| {
-            for (k, slot) in part.iter_mut().enumerate() {
-                slot.write(f(off + k));
-            }
-        });
-        // SAFETY: `for_each_chunk_mut` returned normally, so its chunks (which tile `0..n`) were all
-        // visited and every slot in `0..n` was initialized exactly once by `slot.write`.
-        unsafe { out.set_len(n) };
-        out
+        traced(|| {
+            let mut out: alloc::vec::Vec<R> = alloc::vec::Vec::with_capacity(n);
+            split_chunks(&mut out.spare_capacity_mut()[..n], min_chunk, &|off, part| {
+                for (k, slot) in part.iter_mut().enumerate() {
+                    slot.write(f(off + k));
+                }
+            });
+            // SAFETY: `split_chunks` returned normally, so its chunks (which tile `0..n`) were all
+            // visited and every slot in `0..n` was initialized exactly once by `slot.write`.
+            unsafe { out.set_len(n) };
+            out
+        })
     }
 
     /// Reduce `(0..n)` in parallel: each worker folds a contiguous range with `f`, the partial
     /// results are combined with `combine` in order.
+    #[track_caller]
     pub fn fold_range<R: Send>(
         n: usize,
         min_chunk: usize,
@@ -136,60 +567,66 @@ mod imp {
         f: impl Fn(R, usize) -> R + Sync,
         combine: impl Fn(R, R) -> R,
     ) -> R {
-        let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
-        if workers == 1 {
-            return (0..n).fold(init(), &f);
-        }
-        let chunk = n.div_ceil(workers);
-        let parts: alloc::vec::Vec<R> = pool().install(|| {
-            (0..workers)
-                .into_par_iter()
-                .map(|w| (w * chunk..((w + 1) * chunk).min(n)).fold(init(), &f))
-                .collect()
-        });
-        parts.into_iter().reduce(combine).unwrap_or_else(init)
+        traced(|| {
+            let workers = threads().min(n.div_ceil(min_chunk.max(1))).max(1);
+            if workers == 1 {
+                return (0..n).fold(init(), &f);
+            }
+            let chunk = n.div_ceil(workers);
+            let mut parts: alloc::vec::Vec<Option<R>> = (0..workers).map(|_| None).collect();
+            let base = Shared(parts.as_mut_ptr());
+            dispatch(workers, &|w| {
+                let part = (w * chunk..((w + 1) * chunk).min(n)).fold(init(), &f);
+                // SAFETY: task `w` alone writes `parts[w]`, `w < workers`.
+                unsafe { *base.get().add(w) = Some(part) };
+            });
+            parts.into_iter().map(|p| p.expect("every task ran")).reduce(combine).unwrap_or_else(init)
+        })
     }
 
     /// Run `f(worker_idx)` across `workers` tasks concurrently on the persistent pool.
+    #[track_caller]
     pub fn for_each_worker(workers: usize, f: impl Fn(usize) + Sync) {
-        let w = workers.max(1);
-        if w == 1 {
-            f(0);
-            return;
-        }
-        pool().install(|| {
-            (0..w).into_par_iter().for_each(&f);
-        });
+        traced(|| dispatch(workers.max(1), &f))
     }
 
     /// Parallelize jointly across `(block, butterfly_segment)` for radix-2 DIF/DIT stages where each
     /// `block_len`-element block splits into `(lo, hi)` halves of length `block_len / 2`.
+    #[track_caller]
     pub fn for_each_block_pair_mut<T: Send>(
         data: &mut [T],
         block_len: usize,
         min_butterflies: usize,
         f: impl Fn(usize, &mut [T], &mut [T]) + Sync,
     ) {
-        let half = block_len / 2;
-        let total_butterflies = data.len() / 2;
-        let workers = threads().min(total_butterflies.div_ceil(min_butterflies.max(1))).max(1);
-        if workers == 1 {
-            for block in data.chunks_exact_mut(block_len) {
-                let (lo, hi) = block.split_at_mut(half);
-                f(0, lo, hi);
+        traced(|| {
+            let half = block_len / 2;
+            let total_butterflies = data.len() / 2;
+            let workers = threads().min(total_butterflies.div_ceil(min_butterflies.max(1))).max(1);
+            if workers == 1 {
+                for block in data.chunks_exact_mut(block_len) {
+                    let (lo, hi) = block.split_at_mut(half);
+                    f(0, lo, hi);
+                }
+                return;
             }
-            return;
-        }
-        let seg = total_butterflies.div_ceil(workers).min(half).max(1);
-        pool().install(|| {
-            data.par_chunks_exact_mut(block_len).for_each(|block| {
-                let (lo, hi) = block.split_at_mut(half);
-                lo.par_chunks_mut(seg)
-                    .zip(hi.par_chunks_mut(seg))
-                    .enumerate()
-                    .for_each(|(k, (lp, hp))| f(k * seg, lp, hp));
+            let seg = total_butterflies.div_ceil(workers).min(half).max(1);
+            let segs = half.div_ceil(seg);
+            let blocks = data.len() / block_len;
+            let base = Shared(data.as_mut_ptr());
+            dispatch(blocks * segs, &|t| {
+                let (b, s) = (t / segs, t % segs);
+                let off = s * seg;
+                let len = seg.min(half - off);
+                // SAFETY: task `t` alone touches `[off, off + len)` of block `b`'s two halves, which
+                // lie inside `data` (`b < blocks`, `off + len <= half`).
+                let (lo, hi) = unsafe {
+                    let lo = base.get().add(b * block_len + off);
+                    (core::slice::from_raw_parts_mut(lo, len), core::slice::from_raw_parts_mut(lo.add(half), len))
+                };
+                f(off, lo, hi);
             });
-        });
+        })
     }
 }
 
@@ -198,12 +635,6 @@ mod imp {
     /// Sequential fallback: one worker, the calling thread.
     pub fn threads() -> usize {
         1
-    }
-
-    /// Sequential fallback for `install`: run `op` on the calling thread.
-    #[inline]
-    pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-        op()
     }
 
     /// Sequential fallback for `join`: run `a` then `b` on the calling thread.
@@ -271,3 +702,117 @@ mod imp {
 }
 
 pub use imp::*;
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    #[test]
+    fn chunks_tile_the_slice_once() {
+        for n in [0usize, 1, 2, 7, 64, 1000, 4097] {
+            for min_chunk in [1usize, 3, 64, 5000] {
+                let mut v = vec![0u32; n];
+                for_each_chunk_mut(&mut v, min_chunk, |off, part| {
+                    for (k, x) in part.iter_mut().enumerate() {
+                        *x += (off + k) as u32 + 1;
+                    }
+                });
+                assert!(v.iter().enumerate().all(|(i, &x)| x == i as u32 + 1), "n {n} min_chunk {min_chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_chunks_keep_alignment() {
+        for n in [1usize, 10, 333, 4096] {
+            let mut v = vec![0u8; n];
+            for_each_aligned_chunk_mut(&mut v, 7, 1, |off, part| {
+                assert_eq!(off % 7, 0);
+                if off + part.len() < n {
+                    assert_eq!(part.len() % 7, 0);
+                }
+                part.iter_mut().for_each(|x| *x += 1);
+            });
+            assert!(v.iter().all(|&x| x == 1));
+        }
+    }
+
+    #[test]
+    fn fold_combines_in_order() {
+        // Concatenation is not commutative: any reordering of the partial results shows.
+        let got = fold_range(
+            1000,
+            1,
+            Vec::new,
+            |mut a, i| {
+                a.push(i);
+                a
+            },
+            |mut a, b| {
+                a.extend(b);
+                a
+            },
+        );
+        assert_eq!(got, (0..1000).collect::<Vec<_>>());
+        assert_eq!(map_range(777, 1, |i| i * 3), (0..777).map(|i| i * 3).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn block_pairs_match_sequential() {
+        for (n, block) in [(1usize << 12, 1usize << 12), (1 << 12, 1 << 4), (1 << 10, 2)] {
+            let mut v: Vec<u64> = (0..n as u64).collect();
+            for_each_block_pair_mut(&mut v, block, 1, |off, lo, hi| {
+                for (k, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                    *a = *a * 1_000_003 + (off + k) as u64;
+                    *b = *b * 7 + *a;
+                }
+            });
+            let mut w: Vec<u64> = (0..n as u64).collect();
+            for blk in w.chunks_exact_mut(block) {
+                let (lo, hi) = blk.split_at_mut(block / 2);
+                for (k, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                    *a = *a * 1_000_003 + k as u64;
+                    *b = *b * 7 + *a;
+                }
+            }
+            assert_eq!(v, w, "n {n} block {block}");
+        }
+    }
+
+    #[test]
+    fn nested_and_concurrent_dispatches_complete() {
+        let ran = AtomicUsize::new(0);
+        // Dispatches from several outside threads at once, each nesting another dispatch.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for round in 0..300 {
+                        for_each_worker(5, |w| {
+                            let inner = fold_range(64 + round, 1, || 0usize, |a, i| a + i, |a, b| a + b);
+                            assert_eq!(inner, (64 + round) * (63 + round) / 2);
+                            ran.fetch_add(w + 1, Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+        assert_eq!(ran.load(Relaxed), 4 * 300 * 15);
+        let (a, b) = join(|| map_range(100, 1, |i| i).len(), || fold_range(100, 1, || 0, |a, i| a + i, |a, b| a + b));
+        assert_eq!((a, b), (100, 4950));
+    }
+
+    #[test]
+    fn a_task_panic_reaches_the_caller_and_the_pool_survives() {
+        let r = std::panic::catch_unwind(|| {
+            for_each_worker(16, |w| {
+                if w == 11 {
+                    panic!("task 11");
+                }
+            })
+        });
+        let msg = r.expect_err("the panic must propagate");
+        assert_eq!(msg.downcast_ref::<&str>(), Some(&"task 11"));
+        assert_eq!(map_range(5000, 1, |i| i as u64).iter().sum::<u64>(), 4999 * 5000 / 2);
+    }
+}

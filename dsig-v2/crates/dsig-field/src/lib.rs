@@ -2,8 +2,8 @@
 //! canonical dCBOR for `dsig-v2`: the base field `F_p` (`p = 2^61 - 2^54 + 1`), the challenge
 //! field `E = F_p[X]/(X^5 - X - 5)`, `Keccak-p[1600]` with Keccak-256 and RFC 9861
 //! TurboSHAKE256, 400-bit Steiner/Octopus Merkle trees, Fiat–Shamir transcripts, generic
-//! multilinear/sumcheck helpers, randomness, and scoped-thread parallelism. Zero external deps
-//! beyond an optional `rayon`.
+//! multilinear/sumcheck helpers, randomness, and a persistent worker pool ([`par`]). Zero external
+//! deps beyond `libc` on Linux under `std` (thread placement).
 //!
 //! `#![no_std]`-compatible: with `default-features = false` the crate is zero-allocator
 //! (`Fp`, `Ext5`, TurboSHAKE256, [`rng::XofRng`], the fixed-buffer [`Transcript`], and the
