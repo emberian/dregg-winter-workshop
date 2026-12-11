@@ -482,25 +482,57 @@ impl SemRegion {
         inputs: [u64; 4],
         mut perform: impl FnMut(&SemEffect, &[u64]) -> Result<Vec<u64>, SemVmError>,
     ) -> Result<Vec<u64>, SemVmError> {
+        let mut words = self.lane_start(inputs);
+        let mut stage = 0;
+        while let Some(call) = self.lane_advance(&mut words, &mut stage, &mut perform)? {
+            let vals = perform(&self.effects[call], &words)?;
+            self.lane_resume(&mut words, &mut stage, &vals);
+        }
+        Ok(words)
+    }
+
+    /// A lane's words before its first stage: its inputs `(en, arg0, arg1, fuel_in)`.
+    fn lane_start(&self, inputs: [u64; 4]) -> Vec<u64> {
         let mut words = vec![0u64; self.system.word_count];
         for (w, v) in [self.en_word, self.arg0_word, self.arg1_word, self.fuel_in_word].into_iter().zip(inputs) {
             words[w] = v;
         }
-        for (stage, eff) in self.effects.iter().enumerate() {
-            self.jit.eval_stage(stage, &mut words);
+        words
+    }
+
+    /// Run a lane from `stage` (its rows not yet solved): solve each stage and perform its effect,
+    /// field rows natively and every other enabled effect but a call with `perform`, until an
+    /// enabled call is due (returns its effect index; the stage's rows are solved) or the lane
+    /// ends (returns `None`).
+    fn lane_advance(
+        &self,
+        words: &mut [u64],
+        stage: &mut usize,
+        perform: &mut impl FnMut(&SemEffect, &[u64]) -> Result<Vec<u64>, SemVmError>,
+    ) -> Result<Option<usize>, SemVmError> {
+        loop {
+            self.jit.eval_stage(*stage, words);
+            let Some(eff) = self.effects.get(*stage) else { return Ok(None) };
             let vals = if let SemEffect::Field { row, .. } = eff {
-                self.field_value(*row, &words)?
+                self.field_value(*row, words)?
             } else if eff.en_word().is_none_or(|en| words[en] & 1 == 1) {
-                perform(eff, &words)?
+                if matches!(eff, SemEffect::Call(_)) {
+                    return Ok(Some(*stage));
+                }
+                perform(eff, words)?
             } else {
-                eff.disabled(&words)
+                eff.disabled(words)
             };
-            for (w, v) in eff.oracles().into_iter().zip(vals) {
-                words[w] = v;
-            }
+            self.lane_resume(words, stage, &vals);
         }
-        self.jit.eval_stage(self.effects.len(), &mut words);
-        Ok(words)
+    }
+
+    /// Write the oracle values of the effect at `stage` and move to the next stage.
+    fn lane_resume(&self, words: &mut [u64], stage: &mut usize, vals: &[u64]) {
+        for (w, &v) in self.effects[*stage].oracles().into_iter().zip(vals) {
+            words[w] = v;
+        }
+        *stage += 1;
     }
 
     /// The limbs of field row `row` at a lane whose output slot is still zero: `A * B + C`.
@@ -1634,8 +1666,10 @@ impl SemVmProgram {
         })
     }
 
-    /// Run one enabled activation of `region_id`: its lane, with every enabled effect performed
-    /// (a call recursively), recorded as a lane of its region. Returns `(ret0, fuel_out, status)`.
+    /// Run one enabled activation of `region_id` with every enabled effect performed, each call
+    /// an activation of its own on an explicit stack of suspended lanes (so the depth of the
+    /// calls is bounded by memory, not by the thread's stack); every activation is recorded as a
+    /// lane of its region when it ends. Returns `(ret0, fuel_out, status)`.
     fn exec_region(
         &self,
         region_id: u64,
@@ -1644,24 +1678,56 @@ impl SemVmProgram {
         fuel_in: u64,
         st: &mut ExecState,
     ) -> Result<(u64, u64, SemOutcome), SemVmError> {
-        let Some(region) = self.regions.get(region_id as usize) else {
-            return Err(SemVmError::Execution(format!("unknown target region_id {region_id}")));
+        struct Frame<'r> {
+            region_id: usize,
+            region: &'r SemRegion,
+            words: Vec<u64>,
+            stage: usize,
+        }
+        let open = |region_id: u64, inputs: [u64; 4]| -> Result<Frame<'_>, SemVmError> {
+            let region = self
+                .regions
+                .get(region_id as usize)
+                .ok_or_else(|| SemVmError::Execution(format!("unknown target region_id {region_id}")))?;
+            Ok(Frame { region_id: region_id as usize, region, words: region.lane_start(inputs), stage: 0 })
         };
-        let words = region.run_lane([u64::MAX, arg0, arg1, fuel_in], |eff, words| self.perform(eff, words, st))?;
-        let status = words[region.status_word];
-        let outcome = SemOutcome::from_u64(status).ok_or_else(|| SemVmError::Execution(format!("invalid status {status}")))?;
-        st.region_lane_inputs[region_id as usize].push(region.lane_inputs(&words));
-        Ok((words[region.ret0_word], words[region.fuel_out_word], outcome))
+        let mut stack = vec![open(region_id, [u64::MAX, arg0, arg1, fuel_in])?];
+        loop {
+            let top = stack.last_mut().expect("an activation is running");
+            let (region, mut stage) = (top.region, top.stage);
+            let due = region.lane_advance(&mut top.words, &mut stage, &mut |eff, words| self.perform(eff, words, st))?;
+            top.stage = stage;
+            if let Some(call) = due {
+                let SemEffect::Call(p) = &region.effects[call] else { unreachable!("only a call is left due") };
+                let w = &top.words;
+                let inputs = [u64::MAX, w[p.arg0_word], w[p.arg1_word], w[p.fuel_in_word]];
+                let callee = w[p.callee_word];
+                stack.push(open(callee, inputs)?);
+                continue;
+            }
+            let done = stack.pop().expect("the finished activation");
+            let words = &done.words;
+            let status = words[region.status_word];
+            let outcome =
+                SemOutcome::from_u64(status).ok_or_else(|| SemVmError::Execution(format!("invalid status {status}")))?;
+            st.region_lane_inputs[done.region_id].push(region.lane_inputs(words));
+            let ret = (words[region.ret0_word], words[region.fuel_out_word], outcome);
+            match stack.last_mut() {
+                None => return Ok(ret),
+                Some(parent) => {
+                    let vals = [ret.0, ret.1, ret.2 as u64];
+                    let mut stage = parent.stage;
+                    parent.region.lane_resume(&mut parent.words, &mut stage, &vals);
+                    parent.stage = stage;
+                }
+            }
+        }
     }
 
     /// Perform one enabled effect of a lane: the values of its oracle words.
     fn perform(&self, eff: &SemEffect, words: &[u64], st: &mut ExecState) -> Result<Vec<u64>, SemVmError> {
         match eff {
-            SemEffect::Call(p) => {
-                let (r, f, s) =
-                    self.exec_region(words[p.callee_word], words[p.arg0_word], words[p.arg1_word], words[p.fuel_in_word], st)?;
-                Ok(vec![r, f, s as u64])
-            }
+            SemEffect::Call(_) => Err(SemVmError::Execution("a call is an activation of its own".into())),
             SemEffect::Read(p) => Ok(st.read_cell(words[p.addr_word])?.to_vec()),
             SemEffect::Alloc { cells, .. } => {
                 // Records of `n` cells are aligned to `n`, so a hash record's second cell is `p ^ 1`.

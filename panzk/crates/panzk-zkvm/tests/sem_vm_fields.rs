@@ -56,6 +56,10 @@ fn field_rows_sumcheck_rounds_native() {
     let mut bad = rounds_arena(k, 1);
     bad[32 * 3 + 10] ^= 1 << 17;
     assert_eq!(run(&prog, k, bad).statement.outcome, SemOutcome::Trap);
+    // Calls nest as deep as the rounds: the executor keeps suspended lanes on its own stack.
+    let deep = 1 << 14;
+    let exec = run(&prog, deep, rounds_arena(deep, 1));
+    assert_eq!((exec.statement.outcome, exec.activation_counts.clone()), (SemOutcome::Ok, vec![deep]));
     // So does a wrong final claim.
     let mut bad = rounds_arena(k, 1);
     bad[32 * k + 4] ^= 1;
