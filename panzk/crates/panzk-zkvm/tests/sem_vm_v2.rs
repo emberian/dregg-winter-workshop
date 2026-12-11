@@ -480,16 +480,27 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     }
 
     // --- Part B: Compressed `SlabAkitaProof` roundtrip & < BinPcs opening size ---
-    // Measured on this 4-step path (2026-12-11): a 2^16-bit table, Akita 40,952 B against BinPcs
-    // (Qrom128) 52,654 B. The BinPcs opening grows with the table and Akita's barely does, so the
-    // ratio is a property of the table size: 4.3x at 2^18 bits, 1.79x at 2^17, 1.29x at 2^16.
-    let binpcs_proof = merkle_prog.prove_binpcs(&m_exec, BinTarget::Qrom128, [0x54; 32]).unwrap();
+    // The BinPcs opening grows with the table and Akita's barely does, so whether Akita compresses
+    // is a property of the table size. Measured with the plan-table openings (2026-12-11), BinPcs
+    // (Qrom128) against Akita: 24,078 / 40,952 B at 2^16 bits (4 steps), 40,302 / 46,633 at 2^17,
+    // 68,208 / 51,834 at 2^18, 104,144 / 57,965 at 2^19 (32 steps), 143,598 / 62,798 at 2^20. Below
+    // about 2^18 bits plain BinPcs is the smaller proof, so this part proves a 32-step path.
+    let mut b_arena = Vec::new();
+    let b_steps: Vec<(bool, [u64; 4])> = (0..32)
+        .map(|d| ((d & 1) == 0, [70 + d as u64, 80 + d as u64, 90 + d as u64, 110 + d as u64]))
+        .collect();
+    let (b_leaf, b_head, _) =
+        build_merkle_path(&mut b_arena, HashSpongeKind::TurboShake12, [1, 2, 3, 4], &b_steps);
+    let b_exec = merkle_prog
+        .execute(0, b_leaf, b_head, 1_000, [5, 6, 7, 8], b_arena)
+        .unwrap();
+    let binpcs_proof = merkle_prog.prove_binpcs(&b_exec, BinTarget::Qrom128, [0x54; 32]).unwrap();
     merkle_prog
-        .verify_binpcs(&m_exec.statement, BinTarget::Qrom128, &binpcs_proof)
+        .verify_binpcs(&b_exec.statement, BinTarget::Qrom128, &binpcs_proof)
         .unwrap();
     let binpcs_open_bytes = binpcs_proof.opening.to_bytes().len();
 
-    let akita_proof = merkle_prog.prove_akita(&m_exec, [0x54; 32]).unwrap();
+    let akita_proof = merkle_prog.prove_akita(&b_exec, [0x54; 32]).unwrap();
     let akita_params = merkle_prog.akita_params(&akita_proof.trace_shape).unwrap();
     let akita_open_bytes = akita_proof.opening.to_bytes(&akita_params).len();
     let akita_wire = akita_proof.to_bytes(&akita_params);
@@ -517,10 +528,10 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     let akita_dec = SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire).unwrap();
     assert_eq!(akita_dec, akita_proof);
     assert!(SemVmAkitaProof::from_bytes(&merkle_prog, &akita_wire[..akita_wire.len() - 1]).is_none());
-    merkle_prog.verify_akita(&m_exec.statement, &akita_dec).unwrap();
+    merkle_prog.verify_akita(&b_exec.statement, &akita_dec).unwrap();
 
     // Wrong statement rejected by Akita verifier.
-    let mut bad_m_stmt = m_exec.statement.clone();
+    let mut bad_m_stmt = b_exec.statement.clone();
     bad_m_stmt.settled_root[0] ^= 1;
     assert!(merkle_prog.verify_akita(&bad_m_stmt, &akita_dec).is_err());
 
