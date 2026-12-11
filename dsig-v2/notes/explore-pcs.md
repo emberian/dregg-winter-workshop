@@ -531,18 +531,32 @@ and `num_masks` and were not enumerated. Making it table-driven too would key th
 
 ### Lean
 
-`Dsig/ConcreteSecurity/BinPcsPlan.lean` states the accounting over exact fractions through the
-definitions `Dsig.Spine` already had for the uniform-fold shapes (`binPcsRbrErrorPow` with 1024
-claims, `classicalRomEnvelope`, `qromEnvelope` with `Row.challengeRounds`, the same function of the
-shape as `BinPcsParams::challenge_rounds_of`), and `rows_secure`: every row that `meets` has
-`U.rom` or `U.qrom` at most `2^-128` for every `U` under three named hypotheses
-(`RbrAsAnalysed`, `QromEnvelope`, `RomEnvelope`), which `accounting_satisfies` shows jointly
-satisfiable. The generated `BinPcsShipped.lean` proves `shippedRows_meet` (every row is a valid shape
-meeting its target) and `shippedRows_tight` (one query fewer misses it) by `decide +kernel` over the
-list, so a regenerated table needs no hand proof; `tests/lean_binpcs_plan.rs` requires its pinned
-lines to equal the Rust table row for row, `k` included. The opening's verifier model
-(`binPcs_opening_sound`) covers uniform folds with `2^6` final coefficients only; for the rows'
-schedules the round-by-round bound is the hypothesis `RbrAsAnalysed`.
+The opening's model in `Dsig/Spine/Batch.lean` is stated over `BinPcsShape` (rate, a fold per
+stage, final size, queries); the uniform-fold `BinPcsSpec` of `BinPcsParams::new` is the instance
+`BinPcsSpec.toShape` (`[3,3,3,3,1]`, final 6 at `2^25`). `BCIKS20_UniqueDecodingBaseFoldSound`,
+`binPcs_opening_sound`, `binPcsSoundnessError_le_rounds_mul_rbr` and, in `BinPcsBridge.lean`,
+`binPcs_pow_opening_sound` (the opening with grinding: joint grinding words and coins) take any
+shape; the legacy theorems (`deployed_binPcs_{classical,qrom}128_{sound,opening_sound}`, the
+grinding rows, `sheetpan_binPcs_pow_opening_sound`) are those at the legacy instances, with
+unchanged statements.
+
+`Dsig/ConcreteSecurity/BinPcsPlan.lean` states the accounting of a row over exact fractions
+(`binPcsRbrErrorPow` with 1024 claims, `classicalRomEnvelope`, `qromEnvelope` with
+`Row.challengeRounds`, the same function of the shape as `BinPcsParams::challenge_rounds_of`).
+`Row.meets` holds a row to what the legacy shapes are held to: round-by-round error at most `2^-192`
+(classical) or `2^-264` (QROM), and the envelope at most `2^-128`. `Row.openingSound_of_meets`: a
+row that meets has `Row.OpeningSound`, the legacy shapes' verifier statement at its shape: under
+`[BCIKS20]` (`BCIKS20_UniqueDecodingBaseFoldSound` at the row's shape) the verifier with its
+grinding accepts a false claim on at most `2^-184` or `2^-256` of the joint words and coins. The
+generated `BinPcsShipped.lean` proves `shippedRows_meet`, `shippedRows_tight` (one query fewer
+misses) by `decide +kernel` over the list, and `shippedRows_opening_sound`; `tests/lean_binpcs_plan.rs`
+requires its pinned lines to equal the Rust table row for row, `k` included.
+
+So a row rests on what a legacy shape rests on. Neither has more in Lean: the model proves the
+interactive acceptance bound, and the step from the accounting's round-by-round error to the
+compiled argument (round-by-round soundness of the opening at that level, then `[CDHZ25]` or the
+classical envelope) is not stated for either; the envelope bounds are numeric facts about
+`binPcsRbrErrorPow`.
 
 When the two sum-checks are fused, `challenge_rounds_of` and `Row.challengeRounds` both lose the
 `w` term, the QROM counts may move, and `binpcs_plan_table write` regenerates both files from the
