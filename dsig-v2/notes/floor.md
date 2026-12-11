@@ -126,6 +126,11 @@ the nonce search alone averages 26 ms at 18 bits, 115 ms at 20 and 480 ms at 22 
 87 ms), so the 1-thread prover is 10-39% slower. Verify times are 2-19 ms before and after; at one
 thread they are within 15% either way.
 
+Since `91386107` the opening runs one sum-check (no `p_eval`, no second sum-check), sends inner
+fibers without the symbols the verifier folds, and commits about twice as fast (cache-blocked
+FFT); the table was regenerated for the new byte formula (`notes/explore-pcs.md` section 9, last
+subsection). [measured, bb2] `sem_vm` transparent proofs shrink a further 0.9-5.4%.
+
 ## 3. Three dense sum-checks over the table, back to back
 
 [read] A proof runs three sum-checks over all `2^(n-6)` words, one after the other:

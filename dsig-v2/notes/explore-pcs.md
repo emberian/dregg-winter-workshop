@@ -366,7 +366,9 @@ final size `2^F`, stage folds `f_i`:
     + 50 sum_i b_i                 (Merkle siblings)
     + 12 [nonce != 0]              (grinding trailer)
 
-with `u_i` the distinct fibers opened in stage `i` and `b_i` the siblings of its tree.
+with `u_i` the distinct fibers opened in stage `i` and `b_i` the siblings of its tree. (This is the
+protocol this section measured. Since the fused opening below, the sum-check lines are `80 w`, the
+lengths `20 + 12 S`, and stage `i > 0` sends `(u_i 2^(f_i) - u_(i-1)) 40` bytes of fibers.)
 `BinPcsParams::proof_bytes` is this formula, itemized (`ProofBytes`); it equals `to_bytes().len()`
 on every proof made in the measurements below (all 180 size, target and shape combinations, every
 repetition, asserted) and in `pcs_plan::tests`. `expected_proof_bytes` puts in the expectations:
@@ -622,6 +624,78 @@ is most of the opening's increase (`tree 13`: open 566 -> 1106 ms, of which ~480
 search) and the commit at rates 1/8 and 1/16 the rest (`merkle 4096` classical, rate 1/16: commit
 310 -> 835 ms). A single-threaded deployment would want a table chosen at one thread.
 
+### One sum-check, elided fibers, and the commit's engineering (lane O, 2026-12-11, `91386107`)
+
+**Commit throughput.** [measured, bb2 (EPYC-Milan KVM guest: AVX2 and PCLMULQDQ, no VPCLMULQDQ,
+no AVX-512), `-C target-cpu=native`, least of 3, `DSIG_PCS_TRACE=1`] At `2^26` bits on the row
+then shipped (rate 1/16, `[6,3]`) the commit was 172.6 ms at 8 threads (791 ms at 1): the additive
+FFT 163 ms (672), leaf hashing 14 (100), the Merkle tree 13 (24), Möbius 6 (3), the copy 1. The
+FFT ran one pass over the codeword per layer (20 passes of 128 MiB at `2^24` points), with
+per-element twiddles and a 2-product scalar kernel on this CPU, and read its coefficients through
+a bit-reversed gather. Now: the layers whose blocks fit in `2^14` words run per block in cache,
+the rest three per pass (`clmul::additive_fft_group`, kernels for AVX-512, AVX2+VPCLMUL,
+AVX2+PCLMUL and scalar), the words are bit-reversed in tiles before Möbius (which commutes with
+it), Möbius runs in two passes, and leaves hash straight into the tree. Commit at the shipped rows,
+`taskset -c 0-15`, 8 threads / 1 thread:
+
+| bits | before | after |
+|---|---|---|
+| `2^20` | 4.6 / 2.5 | 2.1 / 1.4 |
+| `2^24` | 53.1 / 88.6 | 33.9 / 49.6 |
+| `2^26` | 172.6 / 791 | 82.0 / 396 |
+| `2^28` | 401 / 1980 | 186 / 911 |
+
+Same box, leanVM-morgana `14dd2731` (`stable_pcs` `throughput` bench: WHIR commit of `2^20` `K`
+words = `2^26` bits, its 64-lane interleaved code, Keccak-f[1600] 24 rounds, 32-byte digests;
+mean of 3, same affinity) against ours at `2^26` bits, rate by rate (shape `r:6,3:11:0`):
+
+| rate | ours before, 8 / 1 thr | ours after | leanVM |
+|---|---|---|---|
+| 1/2 | 58 / 99 | 37 / 58 | 12 / 63 |
+| 1/4 | 70 / 205 | 58 / 110 | 21 / 119 |
+| 1/8 | 118 / 408 | 92 / 213 | 41 / 236 |
+| 1/16 | 193 / 813 | 97 / 409 | 82 / 476 |
+
+At one thread ours is now the faster at every rate; at 8 threads it scales 1.6-4x against
+leanVM's 5-6x (phase 1 and the hashing of a `2^20`-word table are short; the pool's threads also
+land on SMT siblings: with 8 distinct physical cores the `2^26` row commits in 94 ms, the FFT in
+62). What is policy: the rate. 1/16 against 1/2 is 351 ms at 1 thread and 60 ms at 8. The 50-byte
+digest costs no commit time (one permutation per node or leaf block at either size); our
+permutation is 12 rounds to leanVM's 24. leanVM's level-0 code is 64 interleaved RS codes, which
+skips the first 6 FFT layers (14 against our 20 at rate 1/16): a protocol choice, not taken here.
+
+**The opening.** One degree-2 sum-check on `sum_y P(y) W(y) = sigma` over the `w` word
+variables: its first `w - F` challenges fold the code (BaseFold, a tree after each stage but the
+last), the prover then sends `P(r_fold, .)` as `2^F` coefficients, and the last `F` rounds run on
+that polynomial; the verifier ends with `P_final~(r_tail) W~(r')`. Not the cube check
+`sum_y P_final(y) W~(r_fold, y)`: sheetpan's in-circuit verifier would have to evaluate `W~` on
+`2^F` points (320 MLE evaluations of `P_final` by Frobenius); the tail rounds cost `80 F` bytes
+and keep its point gadgets. Gone: `p_eval`, the second sum-check (`80 (w - F) + 40` bytes) and half
+the prover's sum-check work. Stage `i > 0` fibers omit the `u_(i-1)` symbols the verifier folds
+(`OpenedFibers::rebuild`; a wrong folded value fails that stage's Merkle check). Descriptor
+`dsig-binpcs/v2`; `challenge_rounds_of = 4 + w + S (+1)`. The table regenerated from the same
+measurements changes 15 rows' shapes, among them `2^26` classical: rate 1/8, `[5,3,2]`, final 10,
+22 bits (was 1/16, `[6,3]`, 11, 20).
+
+[measured, bb2, `pcs` alone, plan rows, least of 3, 8 threads / 1 thread, commit + open ms and
+bytes; before = `5a4b93df`, after = it plus this change]
+
+| bits, target | bytes | commit | open |
+|---|---|---|---|
+| `2^24` c | 291,990 -> 279,558 | 51 -> 36 / 90 -> 49 | 58 -> 42 / 94 -> 81 |
+| `2^26` c (new row) | 396,528 -> 386,088 | 220 -> 65 / 841 -> 216 | 165 -> 102 / 590 -> 373 |
+| `2^26` q | 533,650 -> 519,456 | 136 -> 65 / 441 -> 208 | 127 -> 99 / 389 -> 331 |
+| `2^28` c | 509,862 -> 490,118 | 531 -> 250 / 1865 -> 905 | 488 -> 329 / 1766 -> 1334 |
+| `2^28` q | 715,364 -> 683,290 | 410 -> 196 / 1904 -> 906 | 618 -> 371 / 1894 -> 1821 |
+
+`sem_vm_bus_profile`, same binaries, no affinity, `DSIG_SLAB_TRACE=1`, least of 3: proof bytes
+`tree 10` 320,634 -> 311,656 (c), 418,880 -> 396,282 (q); `tree 13` 492,912 -> 472,698,
+663,644 -> 642,000; `merkle 512` 353,598 -> 341,434, 415,604 -> 409,532; `merkle 4096`
+504,314 -> 499,794, 642,174 -> 632,764. Prove ms 8 thr / 1 thr: `tree 10` c 355 -> 277 /
+419 -> 293, `tree 13` c 1576 -> 1311 / 3302 -> 2203, `merkle 512` c 601 -> 659 / 585 -> 645,
+`merkle 4096` c 2226 -> 2081 / 5311 -> 5115 (its row now grinds 22 bits: open at 1 thread
+525 -> 919 ms). Hiding digests unchanged (`bf44a01d`, `c0c75b0f`, `cb1fb8db`, `8d362a40`).
+
 ### Lean
 
 The opening's model in `Dsig/Spine/Batch.lean` is stated over `BinPcsShape` (rate, a fold per
@@ -651,6 +725,18 @@ compiled argument (round-by-round soundness of the opening at that level, then `
 classical envelope) is not stated for either; the envelope bounds are numeric facts about
 `binPcsRbrErrorPow`.
 
-When the two sum-checks are fused, `challenge_rounds_of` and `Row.challengeRounds` both lose the
-`w` term, the QROM counts may move, and `binpcs_plan_table write` regenerates both files from the
-same measurements.
+Since the fused opening (below), `binPcsVerifyAt` is that protocol: coins `((eta, alpha), (r', q))`,
+one sum-check along `r'` whose last claim must be `finalEval (finalOf eta alpha r_fold) r_tail *
+wEval r'`, then the query phase on `r_fold = r'.take totalFolds` and the final polynomial.
+`BCIKS20_UniqueDecodingBaseFoldSound p baseFoldAccepts trueFinal mc` now reads: for every
+strategy `finalOf` choosing the final polynomial from `r_fold`, a query phase that accepts a final
+polynomial other than `trueFinal r_fold` has `r_fold` in an exceptional set of at most
+`totalFolds 2^d0 / 2^320` or every query in a `(2^r + 1)/2^(r+1)` fraction of the fibers
+(`BCIKS20_UniqueDecodingBaseFoldSound_of_rejects`: it is satisfiable at every shape). The proof
+of `binPcs_opening_sound` splits `r'` by its prefix (`length_filter_take_tuples`): the
+sum-check's `2w / 2^320` covers a true final polynomial, the hypothesis a false one. The error is
+`(K - 1 + 319 + 2w + f 2^d0) / 2^320 + agreement^q` (the BaseFold sum-check's `2f` is gone), at
+most `3 + w + f` times the round-by-round error; `challengeRounds` is `4 + w + S`. The
+uniform-instance, grinding, plan-row, sheetpan and `PanZk.Zkvm.SheetpanStepSound` statements are
+the same theorems at the new verifier, with `hfinal` (the honest final polynomial evaluates to
+`trueP`) beside `hTfin`.
