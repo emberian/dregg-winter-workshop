@@ -1,0 +1,251 @@
+diff -ru -x examples m/dsig-v2/crates/dsig-binfield/src/zk_basefold.rs b/dsig-v2/crates/dsig-binfield/src/zk_basefold.rs
+--- a/dsig-v2/crates/dsig-binfield/src/zk_basefold.rs	2026-12-11 13:38:54
++++ b/dsig-v2/crates/dsig-binfield/src/zk_basefold.rs	2026-12-11 13:44:39
+@@ -2840,6 +2840,7 @@
+     let dom = CosetDomain::new(core.d0(), core.code_word_vars, core.coset_shift);
+     let d_final = core.final_vars + core.log_inv_rate;
+     let final_code = coset_additive_fft_ext(&proof.final_coeffs, d_final, &dom, core.total_folds());
++    dsig_field::opcount::mark("bf: fold sumcheck, domain, final code");
+ 
+     // Stage 0: verify interleaved `(Enc_coset(P_M), Enc_coset(omega), salt)` Merkle opening and
+     // emulate `Enc_coset(P^gamma) = (1 + gamma) * Enc_coset(P_M) + gamma * Enc_coset(omega)`.
+@@ -2871,6 +2872,7 @@
+     if !verify_merkle_opening(commitment.root, core.d0() - f0, &leaves0, &op0.siblings) {
+         return Err(ZkBaseFoldError::Merkle { tree: 0 });
+     }
++    dsig_field::opcount::mark("bf: stage0 leaves, folds, merkle");
+ 
+     // Inner stages: reconstruct full fibers by combining known folded targets with `missing_fibers`,
+     // check Merkle opening (enforcing fold consistency), and fold to the next stage.
+@@ -2923,6 +2925,7 @@
+             return Err(ZkBaseFoldError::FinalPoly);
+         }
+     }
++    dsig_field::opcount::mark("bf: inner stages");
+     Ok(())
+ }
+ 
+@@ -3607,6 +3610,7 @@
+         return Err(ZkBaseFoldError::Shape);
+     }
+     check_proof_shape_core(params.core(), commitment, proof)?;
++    dsig_field::opcount::mark("bf: canonical params, proof shape");
+     let has_top = validate_trace_basefold_inputs(params, z, extra_queries)?;
+     bind_trace_basefold_statement(params, commitment, z, mu_blind, extra_queries, t);
+ 
+@@ -3648,6 +3652,7 @@
+         return Err(ZkBaseFoldError::Shape);
+     }
+     let queries = sample_distinct_queries(params.core(), t);
++    dsig_field::opcount::mark("bf: bind, trace, fold transcript, pow, queries");
+ 
+     let (w_final, s_total) = eval_folded_trace_weight_and_target(
+         params,
+@@ -3662,6 +3667,7 @@
+         extra_queries,
+         &fold_challenges,
+     );
++    dsig_field::opcount::mark("bf: folded weight and target");
+     verify_basefold_after_weight(
+         params.core(),
+         commitment,
+diff -ru -x examples m/dsig-v2/crates/dsig-binfield/src/zk_ligero.rs b/dsig-v2/crates/dsig-binfield/src/zk_ligero.rs
+--- a/dsig-v2/crates/dsig-binfield/src/zk_ligero.rs	2026-12-11 13:38:54
++++ b/dsig-v2/crates/dsig-binfield/src/zk_ligero.rs	2026-12-11 13:34:47
+@@ -1968,8 +1968,11 @@
+         eta_masks,
+         extra_queries,
+     );
++    dsig_field::opcount::mark("lig: trace, challenges, query weights");
+ 
+-    verify_ligero_bound(&params.ligero, &commitment.0, &w_total, s_total, &proof.ligero, t)
++    let r = verify_ligero_bound(&params.ligero, &commitment.0, &w_total, s_total, &proof.ligero, t);
++    dsig_field::opcount::mark("lig: columns, merkle");
++    r
+ }
+ 
+ #[cfg(test)]
+diff -ru -x examples m/dsig-v2/crates/dsig-field/src/opcount.rs b/dsig-v2/crates/dsig-field/src/opcount.rs
+--- a/dsig-v2/crates/dsig-field/src/opcount.rs	2026-12-11 13:38:54
++++ b/dsig-v2/crates/dsig-field/src/opcount.rs	2026-12-11 13:44:39
+@@ -77,8 +77,29 @@
+     let _ = n;
+ }
+ 
++#[cfg(feature = "std")]
++static TMARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++#[cfg(feature = "std")]
++static TLAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++
++/// Lane-V measurement copy only: with `LANEV_TMARK=1`, print the wall time since the previous mark.
++#[cfg(feature = "std")]
++fn tmark(label: &str, reset: bool) {
++    if !*TMARK.get_or_init(|| std::env::var("LANEV_TMARK").as_deref() == Ok("1")) {
++        return;
++    }
++    let now = std::time::Instant::now();
++    let mut last = TLAST.lock().unwrap();
++    if let (false, Some(prev)) = (reset, *last) {
++        std::eprintln!("[time] {label:<44} {:>10.3} ms", now.duration_since(prev).as_secs_f64() * 1e3);
++    }
++    *last = Some(now);
++}
++
+ /// Lane-V measurement copy only: print the operations since the previous mark.
+ pub fn mark(label: &str) {
++    #[cfg(feature = "std")]
++    tmark(label, false);
+     #[cfg(all(feature = "opcount", feature = "std"))]
+     {
+         let now = snapshot();
+@@ -103,6 +124,8 @@
+ 
+ /// Lane-V measurement copy only: start counting from now without printing.
+ pub fn mark_reset() {
++    #[cfg(feature = "std")]
++    tmark("", true);
+     #[cfg(all(feature = "opcount", feature = "std"))]
+     {
+         let now = snapshot();
+diff -ru -x examples m/dsig-v2/crates/dsig-slab/src/zk.rs b/dsig-v2/crates/dsig-slab/src/zk.rs
+--- a/dsig-v2/crates/dsig-slab/src/zk.rs	2026-12-11 13:38:54
++++ b/dsig-v2/crates/dsig-slab/src/zk.rs	2026-12-11 13:44:39
+@@ -1567,8 +1567,10 @@
+             return Err(ZkSlabError::Commitment);
+         }
+         let (bit_vars, blind_words, rho, extra) = self.prepare_finish(&opening.batch, opening.mu_blind, t)?;
++        dsig_field::opcount::mark("zk: batch sumcheck, eq, mask queries");
+         let params = ZkTraceParams::new(bit_vars, blind_words, self.num_masks, self.profile)
+             .map_err(ZkSlabError::Ligero)?;
++        dsig_field::opcount::mark("zk: opening params (schedule search)");
+         zk_ligero::verify_trace(&params, &opening.commitment, &rho, opening.mu_blind, &extra, &opening.trace, t)
+             .map_err(ZkSlabError::Ligero)
+     }
+@@ -1594,8 +1596,10 @@
+             return Err(ZkSlabError::Commitment);
+         }
+         let (bit_vars, blind_words, rho, extra) = self.prepare_finish(&opening.batch, opening.mu_blind, t)?;
++        dsig_field::opcount::mark("zk: batch sumcheck, eq, mask queries");
+         let params = ZkBaseFoldTraceParams::new(bit_vars, blind_words, self.num_masks, self.profile)
+             .map_err(ZkSlabError::BaseFold)?;
++        dsig_field::opcount::mark("zk: opening params (schedule search)");
+         zk_basefold::verify_zk_basefold_trace(
+             &params,
+             &opening.commitment,
+diff -ru -x examples m/panzk/crates/panzk-zkvm/src/sem_vm.rs b/panzk/crates/panzk-zkvm/src/sem_vm.rs
+--- a/panzk/crates/panzk-zkvm/src/sem_vm.rs	2026-12-11 13:38:54
++++ b/panzk/crates/panzk-zkvm/src/sem_vm.rs	2026-12-11 13:34:20
+@@ -75,7 +75,16 @@
+     SimdWordAndCo, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
+     WordCircuitBundle, WordSystem,
+ };
+-use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
++use dsig_slab::zk::{ZkCoProver, ZkPcsMode, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier};
++
++/// Lane-V measurement copy only: the hiding opening's backend, from `SEMVM_ZK_PCS`
++/// (`basefold` selects `ZkPcsMode::CosetBaseFold`; anything else, or unset, `Ligero`).
++pub fn zk_pcs_mode() -> ZkPcsMode {
++    match std::env::var("SEMVM_ZK_PCS").as_deref() {
++        Ok("basefold") => ZkPcsMode::CosetBaseFold,
++        _ => ZkPcsMode::Ligero,
++    }
++}
+ use dsig_slab::{CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
+ 
+ use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
+@@ -2538,12 +2547,13 @@
+         if let Some(fe) = fuel_envelope {
+             stmt_bytes.extend_from_slice(&fe.to_le_bytes());
+         }
+-        let mut sp = ZkSlabProver::commit_with_profile(
++        let mut sp = ZkSlabProver::commit_with_mode(
+             layout.clone(),
+             &data_words,
+             &shapes,
+             &stmt_bytes,
+             profile,
++            zk_pcs_mode(),
+             &mut rng,
+             &mut t,
+         )
+@@ -2572,7 +2582,7 @@
+             .transpose()?;
+         let exec_link_p = sp.run(&exec_link, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("exec_link zk: {e:?}")))?;
+         let wiring_p = sp.run(&wz, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("wiring zk: {e:?}")))?;
+-        let opening = sp.open(&mut t).map_err(|e| SemVmError::Prove(format!("zk open: {e:?}")))?;
++        let opening = sp.open_slab(&mut t).map_err(|e| SemVmError::Prove(format!("zk open: {e:?}")))?;
+ 
+         Ok(SemVmZkProof {
+             trace_shape: shape,
+@@ -2704,32 +2714,37 @@
+         if let Some(fe) = fuel_envelope {
+             stmt_bytes.extend_from_slice(&fe.to_le_bytes());
+         }
+-        let mut sv = ZkSlabVerifier::new_with_profile(
++        let mut sv = ZkSlabVerifier::new_with_mode(
+             layout.clone(),
+             &shapes,
+             &proof.opening,
+             &stmt_bytes,
+             profile,
++            zk_pcs_mode(),
+             &mut t,
+         )
+         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
++        dsig_field::opcount::mark("zk: validate, systems, bind");
+ 
+         sv.run(&entry_co, &proof.entry, &mut t).map_err(|e| SemVmError::Rejected {
+             coprocessor: "entry".into(),
+             reason: format!("{e:?}"),
+         })?;
++        dsig_field::opcount::mark("zk co: entry");
+         for (idx, (rco, rp)) in region_cos.iter().zip(&proof.regions).enumerate() {
+             sv.run(rco, rp, &mut t).map_err(|e| SemVmError::Rejected {
+                 coprocessor: format!("r[{idx}]"),
+                 reason: format!("{e:?}"),
+             })?;
+         }
++        dsig_field::opcount::mark("zk co: regions");
+         if let (Some(kc), Some(kp)) = (&keccak_co, &proof.keccak) {
+             sv.run(kc, kp, &mut t).map_err(|e| SemVmError::Rejected {
+                 coprocessor: "keccak".into(),
+                 reason: format!("{e:?}"),
+             })?;
+         }
++        dsig_field::opcount::mark("zk co: keccak sponge");
+         if let Some(mc) = &mul_co {
+             sv.run(mc, proof.intmul.as_ref().unwrap(), &mut t).map_err(|e| SemVmError::Rejected {
+                 coprocessor: "intmul".into(),
+@@ -2748,16 +2763,21 @@
+                 reason: format!("{e:?}"),
+             })?;
+         }
++        dsig_field::opcount::mark("zk co: intmul, arena+hash links");
+         sv.run(&exec_link, &proof.exec_link, &mut t).map_err(|e| SemVmError::Rejected {
+             coprocessor: "exec_link".into(),
+             reason: format!("{e:?}"),
+         })?;
++        dsig_field::opcount::mark("zk co: exec_link");
+         sv.run(&wz, &proof.wiring, &mut t).map_err(|e| SemVmError::Rejected {
+             coprocessor: "wiring".into(),
+             reason: format!("{e:?}"),
+         })?;
+-        sv.finish(&proof.opening, &mut t)
+-            .map_err(|e| SemVmError::Opening(format!("{e:?}")))
++        dsig_field::opcount::mark("zk co: wiring");
++        let r = sv.finish_slab(&proof.opening, &mut t)
++            .map_err(|e| SemVmError::Opening(format!("{e:?}")));
++        dsig_field::opcount::mark("zk: opening tail");
++        r
+     }
+ 
+     /// Unified proving entry point across all three opening backends (`BinPcs`, `Akita`, `Zk`).
+@@ -3165,7 +3185,7 @@
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct SemVmZkProof {
+     pub trace_shape: SemTraceShape,
+-    pub opening: ZkOpening,
++    pub opening: ZkSlabOpening,
+     pub entry: WordAndZkProof,
+     pub regions: Vec<WordAndZkProof>,
+     pub keccak: Option<WordAndZkProof>,
