@@ -156,9 +156,9 @@ receive (every enabled region lane). The proposal on the table was Hotwire-style
 pointers: each enabled subcall port points at its callee activation, each activation points back
 at its caller, the two maps are checked to be mutual inverses, and the call and return tuples are
 read through them. That makes the matching a bijection. This design uses less: **one lookup per
-caller port** of the whole 9-word record `(en, region, call_id, arg0, arg1, fuel_in, ret0,
-fuel_out, status)` in the union of the region tables, through a one-hot pointer beside the port.
-No back-pointers and no inverse check.
+caller port** of the whole 8-word record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out,
+status)` in the union of the region tables, through a one-hot pointer beside the port. No
+back-pointers and no inverse check. (Until 2026-12-11 the record also carried a `call_id`.)
 
 **Why a lookup is enough.** `PanZk.Zkvm.ActivationChannel.proc_activation_trace_sound` assumes
 call balance, return balance, unique `(region, callId)` across activations, and every
@@ -169,27 +169,20 @@ uses the balances only through `Perm.subset`, one direction each:
 * likewise the entry call and the final return.
 
 `hUniqueId` exists only to prove `b = b'`, gluing the call to the return because they travel
-as separate messages. sem_vm never separates them: the channel's one tuple carries both halves.
-`sem_vm` never constrained call ids (the books take `child_call_id` from the prover); see
-`panzk/docs/ZKVM_INVENTORY.md`.
-A lookup of the whole record gives one activation `b` with `b.region = callee`, `b.callId = subId`,
-`b.arg = arg`, `b.fuelIn = subFuel`, `b.ret = ret` and `b.fuelOut = retFuel` at once. The theorem's
-strong induction on `fuelIn` then runs unchanged: `b` is enabled (the record's `en` column is `1`),
-so `b` satisfies its region's constraints, and `b.fuelIn = subFuel < a.fuelIn` (the region's
-`fuelOut <= prevFuel` borrow rows and `cost >= 1`). So `(ret, fuel_out, status)` of every enabled
-lane, and the entry's final return, are `evalProc` of the lane's call. Nothing uses multiplicities
-or unique call ids (the books compute `child_call_id` from the prover's counter and nothing in
-the circuit pins it).
+as separate messages. sem_vm never separates them: one record carries both halves.
+A lookup of the whole record gives one activation `b` with `b.region = callee`, `b.arg = arg`,
+`b.fuelIn = subFuel`, `b.ret = ret` and `b.fuelOut = retFuel` at once. The theorem's strong
+induction on `fuelIn` then runs unchanged: `b` is enabled (the record's `en` column is `!0`), so
+`b` satisfies its region's constraints, and `b.fuelIn = subFuel < a.fuelIn` (the region's
+`fuel_out <= fuel` borrow scan and `cost >= 1`). So `(ret, fuel_out, status)` of every enabled
+lane, and the entry's final return, are `evalProc` of the lane's call. Nothing uses
+multiplicities.
 
-**Call ids are redundant.** With the combined record nothing in the argument reads `call_id`:
-`b`'s outputs are `evalProc` of `b`'s `(region, arg0, arg1, fuel_in)`, whatever its id. The column
-stays in the record (one more coordinate in the compression, no new commitment), but it could be
-dropped. Uniqueness does not become structural: no inverse map is checked. Two
-callers sharing a call id:
-* with records that differ elsewhere: at most one of them matches the lane, and the other is
-  rejected (`sem_vm::tests::exec_link_rejects_forged_swapped_dropped_and_claimed_calls`);
-* with records that are equal in every column: both read the same lane, and both receive the
-  correct result.
+**No call ids.** Nothing in the argument reads a call id: `b`'s outputs are `evalProc` of `b`'s
+`(region, arg0, arg1, fuel_in)`. Uniqueness is not structural: no inverse map is checked. Two
+callers whose records are equal in every column read the same lane and both receive the correct
+result; a caller whose record no enabled lane holds is rejected
+(`sem_vm::tests::exec_link_rejects_forged_swapped_and_dropped_calls`).
 
 **The argument does not use the arena.** Arena values are fixed by the committed table and read
 through their own link, so `evalProc` here is the semantics *relative to that arena*. The arena is
@@ -218,17 +211,20 @@ able to read any region's lanes. `LinkTarget` becomes a list of *parts*, each a 
 `2^w_k` records of `2^s_k` bits with its own column offsets (one region's lanes: `s_k = 6 +
 word_vars`, columns at the region's `en`, `region_id`, ... words). The parts are placed at aligned
 offsets of one entry space of `2^w` slots, largest first. Entries of no part read as all-zero
-records (plus `idx(j)` for an indexed target). The exec record's `en` column is `1` on every
-enabled lane, so no enabled port can match a gap. A region segment is then both a host (its
+records (plus `idx(j)` for an indexed target). The exec record's `en` column is `!0` on every
+enabled lane and on every enabled port, so no enabled port can match a gap. A region segment is then both a host (its
 subcall ports) and a target part (its lanes).
 * Index side: `T_c~(r) = sum_k eq(r[w_k..], first_k >> w_k) T_c,k~(r[..w_k])`. The prover sends one
   value per part and column, and each part's claims are batched on its own segment.
 * Hiding link: one revealed final per part and column, each blinded by its own chunk of `blind_seg`.
 
-The arena and the sponge are one-part targets.
+The arena and the sponge are one-part targets. The arena's records are pairs (cons cells, two
+words, entry `p` = cell `p`, indexed by the cell number), so an address outside the arena
+matches no entry (`sem_vm::tests::arena_link_refuses_a_cell_outside_the_arena`).
 
-**What is not covered.** The region books pin `region_id` and make `en` boolean. A subcall port's
-`en` is the `call_en` word, `0` or `1`. The argument relies on those Lean facts. Mechanising the
+**What the region books give.** They pin `region_id`; a lane's `en` is a mask, and a call port
+whose `en` has bit 0 set has `en = !0` in a lane whose `en` is `!0`
+(`SemVmFuelDescent.books_call_en`). Mechanising the
 lookup version of `proc_activation_trace_sound` (subset hypotheses, one combined record, no
 `hUniqueId`) is a Lean task; it is listed in section 6.
 
@@ -238,11 +234,11 @@ mode; `build_channel_ports` and the exec `ChannelCo`/`ChannelZkCo` use are gone 
 `SVA4`, transcripts `.../v4`).
 
 Tests:
-* `sem_vm::tests::exec_link_rejects_forged_swapped_dropped_and_claimed_calls`. Each lie is made in
-  the lanes' inputs, so every lane stays valid for its region. The exec link is then proved on its
-  own as well as in the full proof.
-  * Rejected: a forged return, a swapped return value, a dropped activation, and a second caller
-    naming another activation's call id.
+* `sem_vm::tests::exec_link_rejects_forged_swapped_and_dropped_calls`. Each lie is made in the
+  lanes' inputs, so every lane stays valid for its region (the test checks each lane's rows). The
+  exec link is then proved on its own as well as in the full proof.
+  * Rejected: a forged return, a swapped return value, a dropped activation (the callee lane run
+    disabled).
   * Accepted: a phantom activation in a padding lane.
 * `sem_vm_v2` scenario 9: a dropped activation in ZK mode is rejected by `exec_link`.
 * Scenarios 7 and 8: the oblivious silhouettes compare `exec_link`.
@@ -461,33 +457,30 @@ call port reads it.
   record and strict fuel descent. Every record that an enabled lane's call reads is the record of
   an enabled lane satisfying its region.
 * Conclusion: every enabled lane's `(ret, fuel_out)`, and the root's, is `evalProc` of its call.
-* No unique call ids, no multiplicities. Phantom lanes and shared ids are allowed
-  (`tooth_lookup_phantom_and_shared_ids`). The lookup refutes the return swap that the balanced
+* No call ids, no multiplicities. Phantom lanes are allowed (`tooth_lookup_phantom_lanes`). The lookup refutes the return swap that the balanced
   multisets accepted (`tooth_lookup_rejects_swapped_returns`).
 * Strict descent is load-bearing (`tooth_equal_fuel_cycle_forges`: a lane at equal fuel reads its
   own record and returns anything).
-* `exec_port_reads_lane`: a port whose `en` value is `1` never reads a gap, and reads a
+* `exec_port_reads_lane`: a port whose `en` value is nonzero never reads a gap, and reads a
   constrained lane exactly when every part has no more lanes than its region constrains. That is
   the hypothesis the hiding mode breaks.
-* `en` is a full word in both places:
-  * The port's `en` word is the `call_en` word. It is `ok_bit & cond` with `ok_bit ∈ {0, 1}`, so
-    `call_en` is `0` or `1` (`SemVmFuelDescent.FuelInv`).
-  * The lane's `en` is boolean (`enBoolRow`).
-  * Comparing bit 0 only would not open the lane side. The gap protection, though, needs a column
-    that no enabled port can set to zero.
+* `en` is a full word in both places, a mask:
+  * The port's `en` is its enable `ok & cond`, a mask; with bit 0 set it is `!0`, and so is its
+    lane's `en` (`SemReg.compile_call_en`, `SemVmFuelDescent.books_call_en`).
+  * The lane's `en` is a mask (the preamble row `en = en sar 63`).
+  * The gap protection needs a column that no enabled port can set to zero: `en = !0`.
 * Semantics are relative to the committed arena: `evalProc`'s program reads the arena the arena
   link fixes. It is not bound to `pre_root` or write-once (drift V2-8).
 
 **Strict fuel descent in the regions (`SemVmFuelDescent`).**
-* `compile_subcall_fuel_strict`: for any region program built from the `SemReg` ops, and any
-  assignment satisfying its compiled circuit, every subcall port with `en = 1` has
-  `fuel_in < ` the lane's `fuel_in`.
+* `SemReg.compile_calls_fuel_strict`: for any source program, any `1 ≤ cost`, and any
+  assignment satisfying its compiled circuit, every call port whose `en` has bit 0 set has
+  `fuel_in <` the lane's `fuel_in`.
 * `books_fuel_strict` applies it to all 21 regions of the seven books.
-* The invariant runs through the preamble, every `call` and every `trapIf`; every other op only
-  adds rows.
+* The compiler's invariant `SemReg.Inv` is kept by every operation (`SemReg.good_step`); only a
+  call and a trap change the running `ok`, status and fuel.
 * `cost ≥ 1` is load-bearing (`tooth_cost_zero_no_descent`). Rust checks the book's `cost` field,
-  and for Lean-emitted books that field and the circuit's constant come from the same
-  `CompiledSemRegion`. Nothing ties them for a hand-built `SemRegion`.
+  and for Lean-emitted books that field and the circuit's constant come from the same `SemSrc`.
 
 **Still open.**
 * The abstraction from a region circuit to `TreeRun` (the circuit computes the `RegionTree`) is

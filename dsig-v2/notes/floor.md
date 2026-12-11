@@ -10,38 +10,61 @@ section 4); it is not repeated here.
 Measured shape at 8 threads, `tree 10` (2^25-bit table), 145 ms: commit 22, regions 28, arena
 link 25, call link 25, claim batch 20, opening 22. One thread: 375 ms.
 
-## 1. The region compiler commits a word for every operation
+## 1. The region compiler commits a word only for a nonlinear row, an oracle or a port (built 2026-12-11)
 
-`SemReg` (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean:1163-1464`) allocates a committed 64-bit
-word and a row for each op, including the ones a `WordAndRow` could carry as an operand: a row is
-`A & B = C` with `A, B, C` XOR-combinations of shifted words plus a constant (`WordLin`), so
-constants, `xor`, `not`, single shifts and addresses (`ptr << 1`, `addr ^ 1`) need no word.
-[read]
+Until 2026-12-11 `SemReg` committed a word and a row for every operation (`eval_tree` 122 words,
+`merkle_while_step` 96, both padded to 128 a lane).
 
-`eval_tree` is 122 words, counted op by op [read]: preamble 12, seven constants 7, three tag
-tests 9, **four call ports 60** (15 each: enable and its mask, four oracle words, fuel
-difference and borrow, three muxed "next" values, status test, fail mask, next ok mask and bit),
-two `consRead` 12, `consAlloc` 5, the node's arithmetic 5, two bit-to-mask conversions 6, two
-muxes 2, epilogue 4. `merkle_while_step` is 96 the same way.
+What it does now [read] (`panzk/lean/PanZk/Zkvm/SemVmRegionsEmit.lean` section 4): a region is a
+source program (`SemSrc`, a list of `SOp` over value ids) and `SemReg.compile` folds it. A value is
+a `WordLin`, so constants, `xor`, `not` and one shift of a word cost nothing; a word is committed
+for the output of a nonlinear row, for an oracle, or for a port coordinate (memoized per value, so
+a constant used as a coordinate costs one word per region). Booleans are masks. A comparison is
+one borrow or OR scan word: its `sar 63` is the mask and `x ^ y ^ (scan << 1)` is `x - y`, so the
+preamble's fuel test also gives `fuel_in - cost`. A call is one enable per distinct `(ok, cond)`,
+three oracles pinned to `(0, fuel, 0)` when disabled, one scan for `fuel_out <= fuel` and one
+OR-scan of the status; the running fuel is the `fuel_out` oracle, the status and `ok` are tracked
+linearly. The arena is pair records indexed by the cell (no address words, no range rows), and
+the record has no `call_id`. Rust runs a lane by solving the emitted rows in stages between the
+effects; it holds no copy of the compiler.
 
-* About 30 of the 122 and 34 of the 96 are linear in other words (constants, XOR, shifts,
-  addresses, a mask next to its bit; four of the eight Merkle swap muxes are `l ^ c ^ s`). [read]
-* Booleans are kept twice, as a bit and as a mask, with an add row to convert. Kept as masks
-  only, the bit is the single term `mask >> 63`. [read]
-* Arena cells are read one word per port: a cons cell is two lookups with two address words, a
-  hash record four with four. The link now supports records; a pair-indexed arena makes a cons
-  one port addressed by `ptr` itself. Ports: `eval_tree` 6 -> 3, Merkle step 16 -> 8. [read]
-* `call_id` is carried in every record and port and is redundant under the lookup design
-  (`pointer-link.md` section 5; `ExecLookup.exec_lookup_sound` has no id hypothesis). [read]
-* Lanes pad to a power of two in words. 122 and 96 both pad to 128; at or below 64 the dominant
-  segment halves, and for `tree 10` so does the table (2^25 -> 2^24; 64% of it is used now).
-  It is a cliff: 122 -> 65 buys nothing. [read]
+Words (rows) [measured, Lean emitter], all 21 regions:
 
-[est] Both regions fit 64 words with linear inlining, mask booleans and pair reads. Commit,
-claim batch and opening follow the table; the links' row side follows ports times columns; the
-zerocheck follows rows. Roughly 1.7-2x on `tree 10`, not built. The emitted circuits are
-Lean-authored with soundness theorems, so this is a change to `SemReg` and its lemmas, then
-re-emitted books.
+| book | region | before | after |
+|---|---|---|---|
+| recursive_tree | eval_tree | 122 (104) | **52** (53) |
+| | leaf_transform, bonus_untaken | 20 (16), 19 (15) | 12 (9), 10 (7) |
+| lazy_merkle_loop | merkle_while_step | 96 (77) | **48** (46) |
+| dynamic_dispatch | router, add_rot, mul64, unused | 68, 20, 19, 18 | 29, 11, 12, 10 |
+| guarded_trap | guarded_op | 26 (22) | 14 (11) |
+| skewed_multi_region | four tiers, hot kernel, fallback | 95 each, 47, 18 | 50 each, 34, 10 |
+| oblivious_branch_loop | dispatch, even, odd, countdown | 71, 17, 19, 44 | 34, 11, 11, 22 |
+| secret_trip_count | entry, countdown | 37, 44 | 19, 22 |
+
+Prove time [measured] (`sem_vm_bus_profile`, `--profile test`, Mac, the before and after binaries
+alternated run by run, min of 3, `Classical128` / `Everyday80`; load average 8-137 across the
+runs, so single cells can be off by 2x, e.g. `tree 13 zk` at 8 threads):
+
+| workload | table bits | proof B | prove ms, 8 threads | prove ms, 1 thread |
+|---|---|---|---|---|
+| tree 10 | 2^25 -> 2^24 | 600,751 -> 509,259 | 192 -> 126 | 374 -> 196 |
+| tree 13 | 2^28 -> 2^27 | 852,773 -> 764,551 | 1085 -> 628 | 3018 -> 1603 |
+| tree 10 zk | 2^25 -> 2^24 | 828,710 -> 628,982 | 471 -> 272 | 1434 -> 742 |
+| tree 13 zk | 2^28 -> 2^27 | 2,224,494 -> 1,559,318 | 8270 -> 2007 | 11574 -> 6040 |
+| merkle 512 | 2^24 -> 2^23 | 575,175 -> 503,755 | 312 -> 254 | 568 -> 474 |
+| merkle 4096 | 2^27 -> 2^26 | 834,987 -> 743,907 | 1298 -> 1072 | 4316 -> 3703 |
+| merkle 512 zk | 2^24 -> 2^23 | 1,177,702 -> 1,168,934 | 1738 -> 1189 | 3218 -> 3006 |
+| merkle 4096 zk | 2^27 -> 2^26 | 3,026,542 -> 3,020,438 | 6633 -> 6326 | 25590 -> 23968 |
+
+By phase (`tree 10`, 8 threads, ms): commit 36 -> 20, regions 38 -> 23, links 57 -> 35, claim
+batch 25 -> 14, opening 33 -> 20. Everything that follows the table halved, close to the
+estimate. The Merkle workloads move less because the sponge does not shrink (section 7): at
+`merkle 512`, 8 threads, it is 172 of 312 ms before and 174 of 254 after; in the hiding mode the
+zk commit is the sponge's `WordAndZkCo` table (`2^27` bits), unchanged.
+
+Left: `eval_tree` has 12 words to spare, `merkle_while_step` 16. A Lean semantics for `SemSrc` and
+a refinement theorem from a satisfying assignment to an evaluation (discharging
+`ExecLookup.exec_lookup_sound`'s `hValid` for the books) are not written.
 
 ## 2. The security accounting sets three multipliers at once
 
