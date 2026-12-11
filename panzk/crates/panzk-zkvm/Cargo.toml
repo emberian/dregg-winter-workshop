@@ -40,3 +40,6 @@ cap-fold = ["dep:qsag-cred"]
 # Send large `ZkSlab` sumchecks and `ZK-Ligero` commitments to a Vulkan device when one is present
 # (`dsig_slab::gpu`); proofs are byte-identical to the CPU's.
 vulkan = ["dsig-slab/vulkan"]
+# `BinTarget::Conventional128` in the profiling example: parameters for comparisons with systems
+# that use the conventional accounting. Never a security target (`dsig-binfield`).
+comparison-params = ["dsig-binfield/comparison-params"]

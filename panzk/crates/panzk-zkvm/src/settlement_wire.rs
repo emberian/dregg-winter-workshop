@@ -1011,9 +1011,12 @@ fn put_nft_proof(out: &mut WireWriter, proof: &NftBatchProof) {
             out.u8(2);
             out.raw(post_nft_root);
             put_nft_slab_proof(out, proof);
+            // Only the security targets have a wire code; any other target (the comparison-only
+            // parameters) is written as a byte the decoder refuses.
             out.u8(match target {
                 BinTarget::Qrom128 => 0,
                 BinTarget::Classical128 => 1,
+                _ => 0xFF,
             });
         }
     }

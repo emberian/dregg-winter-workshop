@@ -127,11 +127,7 @@ pub enum CommittedError {
 }
 
 fn pcs_params(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, CommittedError> {
-    match target {
-        BinTarget::Qrom128 => BinPcsParams::qrom_128(layout.bit_vars),
-        BinTarget::Classical128 => BinPcsParams::classical_128(layout.bit_vars),
-    }
-    .map_err(CommittedError::Pcs)
+    BinPcsParams::for_target(layout.bit_vars, target).map_err(CommittedError::Pcs)
 }
 
 /// The transcript of the committed instantiation, with the commitment absorbed.

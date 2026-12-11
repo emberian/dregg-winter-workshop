@@ -16,7 +16,13 @@
 //! With the argument `zk` anywhere, each run proves and verifies in the hiding mode
 //! (`prove_zk` / `verify_zk`, `Everyday80`) instead, reporting that proof's components.
 //!
-//! `cargo run --release -p panzk-zkvm --example sem_vm_bus_profile [tree|merkle] [zk] [sizes...]`
+//! The transparent proofs are at `BinTarget::Classical128`, or `Qrom128` with the argument `qrom`.
+//! Built with `--features comparison-params`, the argument `conventional` selects
+//! `BinTarget::Conventional128`, a parameter set for comparisons with systems that use the
+//! conventional accounting; it is not a security target (see its docs in `dsig-binfield`), and
+//! each run prints what it is worth by this crate's accounting.
+//!
+//! `cargo run --release -p panzk-zkvm --example sem_vm_bus_profile [tree|merkle] [zk|qrom|conventional] [sizes...]`
 
 use std::time::Instant;
 
@@ -59,7 +65,7 @@ fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
     (leaf_ptr, next)
 }
 
-fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
+fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, target: BinTarget) {
     println!("\n=== {label} ===");
     println!(
         "activations {:?}, arena words {}, arena queries {}, hash ops {}",
@@ -112,10 +118,18 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool) {
         return;
     }
     let t0 = Instant::now();
-    let proof = prog.prove_binpcs(exec, BinTarget::Classical128, [0x5a; 32]).expect("prove");
+    let proof = prog.prove_binpcs(exec, target, [0x5a; 32]).expect("prove");
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
-    prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).expect("verify");
+    prog.verify_binpcs(&exec.statement, target, &proof).expect("verify");
+    let params = dsig_binfield::BinPcsParams::for_target(table.layout.bit_vars(), target).expect("the slab's parameters");
+    println!(
+        "target {target:?}: {} queries; by this crate's accounting {:.1} RBR bits, {:.1} classical bits at 2^64 queries{}",
+        params.queries,
+        params.rbr_bits,
+        params.classical_bits,
+        if target.is_deployable() { "" } else { "  (COMPARISON ONLY, not a security target)" }
+    );
     let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
     bytes_report(&proof);
     println!("digest {}", hex(&dsig_field::keccak::keccak256(&proof.to_bytes())));
@@ -169,6 +183,18 @@ fn zk_bytes_report(p: &SemVmZkProof) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let zk = args.iter().any(|a| a == "zk");
+    let target = if args.iter().any(|a| a == "qrom") {
+        BinTarget::Qrom128
+    } else if args.iter().any(|a| a == "conventional") {
+        #[cfg(feature = "comparison-params")]
+        {
+            BinTarget::Conventional128
+        }
+        #[cfg(not(feature = "comparison-params"))]
+        panic!("`conventional` needs a build with `--features comparison-params`")
+    } else {
+        BinTarget::Classical128
+    };
     let which = args.iter().find(|a| matches!(a.as_str(), "tree" | "merkle" | "both")).map_or("both", String::as_str);
     let sizes: Vec<usize> = args.iter().filter_map(|s| s.parse().ok()).collect();
 
@@ -178,7 +204,7 @@ fn main() {
             let mut arena = Vec::new();
             let root = sample_tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
             let exec = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).expect("execute");
-            report(&format!("tree depth {depth}"), &prog, &exec, zk);
+            report(&format!("tree depth {depth}"), &prog, &exec, zk, target);
         }
     }
     if which == "merkle" || which == "both" {
@@ -187,7 +213,7 @@ fn main() {
             let mut arena = Vec::new();
             let (leaf, head) = merkle_path(&mut arena, depth);
             let exec = prog.execute(0, leaf, head, 1 << 40, [5, 6, 7, 8], arena).expect("execute");
-            report(&format!("merkle depth {depth}"), &prog, &exec, zk);
+            report(&format!("merkle depth {depth}"), &prog, &exec, zk, target);
         }
     }
 }

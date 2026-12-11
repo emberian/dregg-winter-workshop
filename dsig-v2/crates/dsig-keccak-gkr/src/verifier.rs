@@ -226,9 +226,9 @@ pub fn verify_committed_with<E: From<GkrError>>(
     }
     let log_b = num_instances.trailing_zeros() as usize;
     let bit_vars = ROW_VARS + log_b + 1;
-    let pcs_params = BinPcsParams::new(bit_vars, 2, 3, target).map_err(GkrError::Pcs)?;
+    let pcs_params = BinPcsParams::for_target(bit_vars, target).map_err(GkrError::Pcs)?;
 
-    transcript.absorb(b"keccak-bin-gkr/target", &[(target == BinTarget::Qrom128) as u8]);
+    transcript.absorb(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
     let claims = verify(variant, num_instances, &expected_commitment.root, &proof.gkr, transcript)?;
     debug_assert_eq!(claims.len(), 2);
     // In `stacked_boundary_words(inputs, outputs)`, top bit `0` = `Input`, `1` = `Output`.

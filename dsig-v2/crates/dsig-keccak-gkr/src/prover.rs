@@ -155,12 +155,12 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     let count = inputs.len();
     let log_b = count.trailing_zeros() as usize;
     let bit_vars = ROW_VARS + log_b + 1;
-    let pcs_params = BinPcsParams::new(bit_vars, 2, 3, target)?;
+    let pcs_params = BinPcsParams::for_target(bit_vars, target)?;
 
     let (trace, outputs, _) = Trace::build(variant, inputs);
     let stacked = stacked_boundary_words(inputs, &outputs);
     let (commitment, pcs_state) = pcs::commit(&pcs_params, &stacked);
-    transcript.absorb(b"keccak-bin-gkr/target", &[(target == BinTarget::Qrom128) as u8]);
+    transcript.absorb(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
     let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, transcript);
     let out_val = gkr.top[0];

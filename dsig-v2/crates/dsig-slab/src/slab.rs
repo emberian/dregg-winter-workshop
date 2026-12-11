@@ -184,7 +184,7 @@ fn consolidated(claims: &[Claim], batch: Option<&ClaimBatchProof>, t: &mut BinTr
 
 fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
     t.absorb(LABEL_LAYOUT, &layout.descriptor());
-    t.absorb(LABEL_LAYOUT, &[(pcs_params.target == BinTarget::Qrom128) as u8]);
+    t.absorb(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
     if !pcs_params.is_legacy_uniform() {
         t.absorb(b"dsig-spine/pcs-params", &pcs_params.descriptor());
     }
@@ -193,7 +193,7 @@ fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment
 }
 
 fn params<E>(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, SlabError<E>> {
-    BinPcsParams::new(layout.bit_vars(), 2, 3, target).map_err(SlabError::Pcs)
+    BinPcsParams::for_target(layout.bit_vars(), target).map_err(SlabError::Pcs)
 }
 
 fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>> {
