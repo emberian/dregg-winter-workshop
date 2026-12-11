@@ -81,15 +81,38 @@ with a calculator and a generated plan table pinned in Lean (`plans.rs`, `WhirSh
 schedule under the same policy cuts the opening by 30-40% (for example rate 1/8, folds `[6,3,..]`,
 final 10). Not built.
 
-## 3. Two dense sum-checks over the table, back to back
+## 3. Three dense sum-checks over the table, back to back
 
-The slab's claim batch (`claim_batch.rs`) folds `M(y) = m~(rho, y)` and the batched weight over
-all `2^(n-6)` words; the opening's ring-switch sum-check (`pcs.rs:1236-1247`) then folds the
-table against a weight again. [read] Claim batch: 20 of 145 ms at `tree 10`, 165 of 1121 at
-`tree 13`. [measured] After the six in-word rounds all claims share the low point, so the
-opening could take the combination directly (one set of 64 lane values, one dense sum-check).
-That keeps the batch's byte saving and drops its dense rounds; it changes `BinPcs`'s interface
-and Lean model. Already listed as open in `claim-batch.md`.
+[read] A proof runs three sum-checks over all `2^(n-6)` words, one after the other:
+
+1. the slab's claim batch (`claim_batch.rs`): `M(y) = m~(rho, y)` against the batched weight,
+   ending at one point;
+2. inside the opening, the ring-switch sum-check `sum_y P(y) W(y) = sigma` with
+   `W = phi_alpha(sum_i eta^i eq(z_i, .))` (`pcs.rs`, `prove_product_sumcheck_gf64`), over every
+   word variable, ending at `r'` with the value `p_eval = P~(r')`;
+3. inside the opening, BaseFold's own `sum_y P(y) eq(r', y) = p_eval`, in lockstep with the code
+   folding (`open_pre_and_post`).
+
+The first version of this note counted two; the opening itself has two.
+
+Claim batch: 20 of 145 ms at `tree 10`, 165 of 1121 at `tree 13`. [measured] The opening's two
+are inside "opening 22".
+
+One is enough. BaseFold's sum-check works for any weight the verifier can evaluate at the end,
+not only `eq(r', .)`; the verifier already evaluates `W~` at a point (`RingFrobCoeffs::eval`,
+for the ring-switch final check). So the folding can run in lockstep with `sum_y P(y) W(y) =
+sigma` directly: no second sum-check, no `p_eval`, and the final check compares the last claim
+with `sum_y P_final(y) W~(r_fold, y)` over the `2^final_vars` cube. And after the claim batch's
+six in-word rounds every claim shares the low point, so the opening can take the combination
+`sum_i a_i m~(rho, hi_i)` as its statement (one set of 64 lane values) and the batch's word
+rounds go too (`claim-batch.md`, section 5). That leaves one dense sum-check per proof.
+
+[est] About 15-20 ms of the 145 at `tree 10`, a `2^(n-6)`-entry weight table less in memory,
+and about 3 KB. It changes `BinPcs`'s protocol for a single claim as well, so the sheetpan step's
+in-circuit verifier and `Dsig/Spine/BinPcsBridge.lean` change with it (the circuit gets smaller:
+it loses the ring-switch rounds). The same statement shape, a sum-check against a weight over
+committed codewords, is what an opening of several commitments at once needs (section 4), so
+the two should be designed as one change.
 
 ## 4. One power-of-two table
 
