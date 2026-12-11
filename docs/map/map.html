@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workshop constructions: the grid</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #5f6368; --line: #d0d4da; --head: #f3f4f6;
+    --p-bg: #dff3e4; --p-bd: #2f7d46;
+    --t-bg: #fbeccc; --t-bd: #a86b00;
+    --n-bg: #e6e6e6; --n-bd: #6b6b6b;
+    --u-bg: #ffffff; --u-bd: #6b6b6b;
+    --badge-bg: #1d1d1f; --badge-fg: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a; --fg: #e8e8ea; --muted: #a0a4ab; --line: #3a3d44; --head: #22242a;
+      --p-bg: #1d3a26; --p-bd: #5cbf7a;
+      --t-bg: #3d3016; --t-bd: #e0a440;
+      --n-bg: #2c2d31; --n-bd: #8a8d93;
+      --u-bg: #16171a; --u-bd: #a0a4ab;
+      --badge-bg: #e8e8ea; --badge-fg: #16171a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px 20px 40px; background: var(--bg); color: var(--fg);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  p.note { color: var(--muted); margin: 4px 0 12px; max-width: 70em; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 8px 0 14px; font-size: 12px; }
+  .legend span.sw { display: inline-block; width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; border: 1.5px solid; border-radius: 3px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; }
+  table.grid { border-collapse: collapse; width: 100%; min-width: 1100px; table-layout: fixed; }
+  table.grid th, table.grid td { border: 1px solid var(--line); vertical-align: top; padding: 4px; }
+  table.grid thead th { background: var(--head); font-size: 12px; text-align: left; position: sticky; top: 0; }
+  table.grid thead th small { display: block; font-weight: normal; color: var(--muted); }
+  table.grid th.layer { width: 110px; background: var(--head); font-size: 12px; text-align: left; }
+  .box { display: block; margin: 0 0 3px; padding: 2px 4px; border: 1.5px solid; border-radius: 4px;
+         font-size: 11.5px; line-height: 1.25; overflow-wrap: anywhere; }
+  .box.P { background: var(--p-bg); border-color: var(--p-bd); }
+  .box.T { background: var(--t-bg); border-color: var(--t-bd); }
+  .box.N { background: var(--n-bg); border-color: var(--n-bd); }
+  .box.U { background: var(--u-bg); border-color: var(--u-bd); border-style: dashed; }
+  .badge { display: inline-block; min-width: 1.6em; text-align: center; font-size: 10px; font-weight: 600;
+           padding: 0 3px; margin-left: 3px; border-radius: 3px; background: var(--badge-bg); color: var(--badge-fg); }
+  .use { font-size: 10px; font-weight: 600; margin-right: 3px; }
+  ul.bridges { margin: 0; padding-left: 20px; max-width: 75em; }
+  ul.bridges li { margin: 3px 0; }
+  table.paths { border-collapse: collapse; width: 100%; min-width: 900px; font-size: 12.5px; }
+  table.paths th, table.paths td { border: 1px solid var(--line); padding: 4px 6px; vertical-align: top; text-align: left; }
+  table.paths th { background: var(--head); }
+  td.lvl-e80 { font-weight: 600; }
+  code { font-size: 0.95em; }
+</style>
+</head>
+<body>
+<h1>Workshop constructions: the grid</h1>
+<p class="note">Drawn from <code>docs/map/MAP.md</code> section 2, which cites the seven surveys in
+<code>docs/map/survey/</code> (commit <code>9a122570</code>, 2026-12-11), reviewed against the tree at
+<code>f2033804</code>. Columns are proof-system families, rows are
+layers. Each box is one construction: its fill shows who uses it, its badge shows what the Lean proves about it.
+Every Lean result except qsag's Aeneas extraction is a hand-written model of the Rust.</p>
+
+<div class="legend" aria-label="legend">
+  <span><span class="sw" style="background:var(--p-bg);border-color:var(--p-bd)"></span>P production caller</span>
+  <span><span class="sw" style="background:var(--t-bg);border-color:var(--t-bd)"></span>T tests or examples only</span>
+  <span><span class="sw" style="background:var(--n-bg);border-color:var(--n-bd)"></span>N no caller</span>
+  <span><span class="sw" style="background:var(--u-bg);border-color:var(--u-bd);border-style:dashed"></span>? not established</span>
+  <span><span class="badge">pr</span> protocol theorem (soundness or ZK)</span>
+  <span><span class="badge">rel</span> relation only</span>
+  <span><span class="badge">mi</span> model / parameters mirrored by hand</span>
+  <span><span class="badge">—</span> no Lean</span>
+  <span><span class="badge">ex</span> Lean about extracted Rust</span>
+</div>
+
+<div class="scroll"><table class="grid" id="grid"></table></div>
+
+<h2>Bridges between proof systems</h2>
+<ul class="bridges" id="bridges"></ul>
+
+<h2>End-to-end paths</h2>
+<p class="note">From <code>consumers-and-paths</code> section 2. "Est." is what establishes the claim. Bold levels are the
+on-chain E80 tier, the single tier the on-chain verifier has.</p>
+<div class="scroll"><table class="paths" id="paths"></table></div>
+
+<script>
+const systems = [
+  ["B", "Binary slab", "GF(2^64) / GF(2^320), TurboSHAKE"],
+  ["F", "Fp61 + WHIR", "Fp61 / Ext5"],
+  ["L", "Ring71 lattice", "Fp61[X]/Φ71"],
+  ["C", "Circle-P256", "F_p256 circle group"],
+  ["S", "SolanaKeccakSlab", "GF(2^192), Keccak-256, on chain"],
+  ["Q", "qsag Hem", "Goldilocks Fp5 + WHIR"],
+  ["V", "VOLE-in-the-head", "GF(2^320) MACs"]
+];
+// [label, use: P|T|N|U, lean: pr|rel|mi|-|ex]
+const grid = [
+ ["Field", {
+  B: [["GF(2^64)","P","mi"],["BinExt = GF(2^320)","P","mi"],["Wiedemann tower","U","-"]],
+  F: [["Fp61, Ext5","P","mi"]],
+  L: [["Ring71","P","mi"],["R_243 Tier-0","P","-"],["R_q49 (PikkuFold)","N","-"],["Ring64","T","-"]],
+  C: [["F_p256 circle, Fp256Ext2","P","mi"]],
+  S: [["GF(2^16)⊂GF(2^64)⊂GF(2^192)","P","-"]],
+  Q: [["Goldilocks Fp5","P","ex"]],
+  V: [["GF(2^320) MACs","N","mi"]]}],
+ ["Hash, Merkle", {
+  B: [["TurboSHAKE256 Merkle 50 B / 32 B (shared with F)","P","-"],["BinTranscript, PoW","P","-"]],
+  F: [["Transcript (dsig-field)","P","-"],["Poseidon2 ×2 copies","P","mi"]],
+  L: [["dsig_field transcript","P","-"],["SHA-256 FS (PikkuFold)","N","-"]],
+  C: [["TurboSHAKE PoW","P","-"]],
+  S: [["Keccak-256 Merkle + transcript","P","-"],["statement MMR","P","-"]],
+  Q: [["TurboShake400 / Poseidon2Gl24, cSHAKE256","P","ex"]],
+  V: []}],
+ ["Commitment, opening", {
+  B: [["BinPcs (affine, Johnson)","P","pr"],["ZK-Ligero ZKO2 (default hiding)","P","-"],["coset ZK-BaseFold ZKB1","P","pr"],["zk_pcs (Diamond)","P","pr"],["zk_bitpcs","P","pr"],["umem ZkBitPcs","T","-"]],
+  F: [["WHIR single","P","mi"],["WHIR pair / staggered","P","mi"],["WHIR Round-0","U","-"],["hiding WHIR","P","-"]],
+  L: [["Akita 2-tier","T","pr"],["LNP-Lite","P","pr"]],
+  C: [["hiding Circle-BaseFold","P","mi"]],
+  S: [["SolanaKeccakBaseFold (UD, 190 q)","P","-"]],
+  Q: [["WHIR over Fp5","P","pr"]],
+  V: [["VOLE commitments","N","mi"]]}],
+ ["Claim reduction", {
+  B: [["claim batch","P","pr"],["tiling","P","pr"],["char-2 masked sum-check","P","pr"],["MaskBank","P","-"],["Frigo–shelat trace packing","P","pr"],["hiding masked batch (zk.rs)","P","-"],["bitz_gkr grand product","P","pr"],["BitZ bridge plain","P","mi"],["BitZ bridge ZK","N","pr"]],
+  F: [["plain PIOP","T","pr"],["hiding PIOP","P","pr"],["unified ZKU1 / ZKU2","T","-"],["Libra mask","P","pr"],["ring switch over WHIR","P","pr"],["optic reverse-adjoint","P","pr"]],
+  L: [["OuterLab","P","mi"],["parity bridge","T","pr"],["ring switch → GF(2^162)","P","pr"]],
+  C: [["ZK Quad-GKR","P","rel"]],
+  S: [["sum-checks, Shout GKR, ring switch","P","-"]],
+  Q: [["front R1CS sum-checks","U","-"]],
+  V: [["Quicksilver check","N","mi"]]}],
+ ["Relation, coprocessor", {
+  B: [["Wiring","P","pr"],["WordWiring, WiringZk","P","-"],["pointer link (±ZK)","T","pr"],["adjacent, aligned links","T","pr"],["ChannelCo","U","rel"],["ChannelZkCo","T","rel"],["public Shout (±ZK)","N","-"],["self-Shout (±ZK)","P","rel"],["Twist memory","P","pr"],["word AND family","P","rel"],["integer multiply","P","rel"],["BinExtMulCo","T","pr"],["SimdBinExtMul, BinExtMulZk","T","-"],["gate CircuitCo","T","pr"],["Keccak-p GKR","P","mi"],["KeccakCo, Sponge1Block","P","-"],["hiding Keccak GKR","U","-"],["dsig-agg sponge wiring","U","rel"],["XOR-AND co (±ZK)","P","rel"]],
+  F: [["gates, LogUp, LinMem","P","pr"],["Shout, Optic+Shout","P","rel"],["veiled regions, umem ports","P","-"]],
+  L: [],
+  C: [["ECDSA relation (Rust-built)","P","rel"]],
+  S: [["AND rows, ShoutRead","P","-"]],
+  Q: [["R1CS + Poseidon2 + LogUp","U","-"]],
+  V: [["XOR-AND satisfaction","N","-"]]}],
+ ["Constraint format", {
+  B: [["SLBC v1/v2","P","rel"],["WPRG (2 encodings)","P","rel"],["gate text","T","-"],["XOR-AND text","P","rel"],["SVB5 / SVE1","T","rel"]],
+  F: [["dCBOR descriptor","P","rel"],["R1CS tape","P","rel"],["hypergraph bundles","P","-"]],
+  L: [["consumes SLBC (SLZ2)","P","-"]],
+  C: [["QuadProgram in Rust","P","-"]],
+  S: [["own WPRG/SLBC readers → SLIR","P","-"]],
+  Q: [],
+  V: [["xorand Circuit","N","-"]]}],
+ ["Machine", {
+  B: [["sem_vm","T","pr"],["W word runtime","P","rel"],["M1","T","rel"],["M2","T","rel"],["zkHOL, ZkLean","P","rel"],["Twist umem chains","P","-"]],
+  F: [["veiled regions + umem","P","-"]],
+  L: [], C: [], S: [], Q: [],
+  V: [["M3 app-glue","T","-"]]}],
+ ["Compiler", {
+  B: [["SemReg.compile","T","pr"],["Bushel → WPRG","P","pr"],["Pancake compileWordRegion","P","pr"],["WRegion / Futamura → SLBC","P","pr"],["passkey glue_gen (Rust)","P","-"],["sheetpan in-circuit verifier","T","-"]],
+  F: [["compileRegionW","N","pr"],["weld lowerChecked","P","pr"],["dsig-catena","N","-"],["MultiBackendPiop, Rvsdg","N","-"]],
+  L: [], C: [], S: [], Q: [],
+  V: [["app-glue compiler (Rust)","T","-"]]}],
+ ["Program, statement", {
+  B: [["SLBC statements (stamps, cap-fold, prefix spine, ...)","P","rel"],["tab step WPRG","P","rel"],["conservation kernel","P","rel"],["zkTLS gadgets","U","rel"],["WebAuthn SLBC","N","rel"],["leanXMSS / SPHINCS / XMSS","U","mi"]],
+  F: [["realcrypto SHA-256","P","rel"],["AES-GCM, P-256, ML-DSA","T","rel"],["guardrail turn","P","rel"],["NFA absence","P","rel"],["zkstripe","T","rel"],["aikwua telemetry","N","-"],["kernel receipts, zkML","P","-"],["certs Datalog/Horn/...","U","rel"]],
+  L: [],
+  C: [["passkey-linked ECDSA","P","rel"]],
+  S: [["poolSpendCircuit","P","rel"],["prefixSpineSlabCircuit 4","P","rel"]],
+  Q: [["Hem K-to-1 aggregation","P","pr"],["zk-Hem multisig, migration","U","pr"]],
+  V: []}],
+ ["Wrap, recursion, aggregation", {
+  B: [["sheetpan IVC step SSP1 (tests red since dac2c327)","T","pr"],["sorted-gap NFT block SNB1","P","rel"],["dsig-agg Keccak aggregation","U","mi"],["slab-circuit batch","P","-"]],
+  F: [["two-phase link","T","pr"],["dark-coord collaborative prover","P","-"]],
+  L: [["Akita SPA1","T","pr"],["SLB1","T","pr"],["SLBZ / SLZ2","P","pr"],["SLBA","T","-"],["fold_ring71","T","pr"],["PikkuFold","N","pr"]],
+  C: [],
+  S: [["statement batching B ≤ 8","P","-"]],
+  Q: [["Hem aggregate, QSAGIVC2 (batching)","P","pr"]],
+  V: []}],
+ ["On chain", {
+  B: [], F: [], L: [], C: [],
+  S: [["dsig-solana-sbf verifier, PQVERF02","P","-"],["statement MMR","P","-"]],
+  Q: [], V: []}],
+ ["Host protocol", {
+  B: [["onion stamps, cap-fold","P","rel"],["blinded port","P","-"],["sheetpan block bundle","T","-"],["Bushel host, layerless spine","P","mi"],["passkey delegation","P","pr"],["zkTLS host protocols","U","mi"]],
+  F: [["guardrail envelope","P","rel"],["zkstripe receipts","T","rel"],["dual committed seam","T","-"],["symphony tick discharge","U","-"]],
+  L: [],
+  C: [["passkey composition","P","pr"]],
+  S: [["spine vault, pool spend, outbox","P","mi"]],
+  Q: [], V: []}]
+];
+const leanLabel = {pr:"pr", rel:"rel", mi:"mi", "-":"—", ex:"ex"};
+const leanTitle = {pr:"protocol theorem", rel:"relation only", mi:"model mirrored by hand", "-":"no Lean", ex:"extracted Rust"};
+const useTitle = {P:"production", T:"tests only", N:"no caller", U:"not established"};
+
+const g = document.getElementById("grid");
+let h = "<thead><tr><th class='layer'>layer</th>";
+for (const [k, name, sub] of systems) h += `<th>${k} · ${name}<small>${sub}</small></th>`;
+h += "</tr></thead><tbody>";
+for (const [layer, cells] of grid) {
+  h += `<tr><th class="layer" scope="row">${layer}</th>`;
+  for (const [k] of systems) {
+    const items = cells[k] || [];
+    h += "<td>";
+    for (const [label, use, lean] of items) {
+      const u = use === "U" ? "?" : use;
+      h += `<span class="box ${use}" title="${useTitle[use]}; Lean: ${leanTitle[lean]}"><span class="use">${u}</span>${label}<span class="badge">${leanLabel[lean]}</span></span>`;
+    }
+    h += "</td>";
+  }
+  h += "</tr>";
+}
+g.innerHTML = h + "</tbody>";
+
+const bridges = [
+  "F → B · BitZ bridge: an Ext5 claim on BinPcs-committed bits becomes one GF(2^320) claim (slab piop/ext5). Plain bridge not ZK; ZK bridge has no caller.",
+  "F → B · ring switch over WHIR: WHIR-committed bits give an Ext5 and a GF(2^320) value; dsig-agg symphony tick discharges Keccak boundary claims with it.",
+  "B → L · Akita wrap: claim batch + parity bridge + Ring71 opening (SPA1, tests only).",
+  "B → L · LaBinius71: claim batch + ring switch to GF(2^162) + R_243 Tier-0 + OuterLab (SLB1 tests; SLBZ/SLZ2 production).",
+  "F → L · ZKU2: WHIR Round-0 closed by a Ring71 LaBRADOR tail; below the QROM target, rejected by default verifiers.",
+  "B ↔ C · passkey MAC link: 3× GF(2^128) MAC over 768 interface bits; Lean composition is stated for a VOLE binary half.",
+  "B ↔ S · shared SLBC and WPRG bytes, decoded independently on each side; no proof crosses.",
+  "F ↔ B (Lean only) · SlabExtractorBridge through SlabPiopCompilation, which nothing constructs.",
+  "B → S (optimistic) · sheetpan tips reach the chain only as bonded claims with fraud proofs over a re-implemented keccak nullifier tree.",
+  "Q, V · no bridge in production (V links to F only in realcrypto's P-256 link tests)."
+];
+document.getElementById("bridges").innerHTML = bridges.map(b => `<li>${b}</li>`).join("");
+
+const paths = [
+ ["P1","pool spend on chain","proof (S)","on chain","≥81.29 q / 109.99 c, E80 only",true,"single E80 tier; unlinkability needs a relayer"],
+ ["P1b","qsag-funded deposit","sig (Jorts threshold)","on chain","E80-1TX default",false,"2-of-3 committee"],
+ ["P2","pool open (node)","proof (B+C) + Baggy sig","worker node","E80 ≥80 q / S128 128 q",false,"E80 admitted; DRGPOOL2 tree has no on-chain twin"],
+ ["P3","spine-vault tip","court; fault 3 by proof (S)","on chain","lanes E80; optimistic part unstated",true,"watcher and data availability"],
+ ["P3b","outbox payout","proof (S)","on chain","E80",true,"inherits P3"],
+ ["P4","tab tick","hash chain","on chain","128 q / 256 c derived",false,"client release discipline"],
+ ["P4b","pay-channel settle","Merkle PayWord","on chain","as P4",false,"worker close watcher"],
+ ["P5","inference response","check (Freivalds) + sig","client","miss ≤2^-116; privacy E80 84.2 q",false,"privacy at E80; PIR registrar trust"],
+ ["P6","receipt dispute","court","on chain","exact",false,"bond floor is a constant"],
+ ["P7","Ed448 fraud slash","sig cranks","on chain","Ed448 224 c / 0 q",false,"crank cost"],
+ ["P8","discovery advert","sig","client","none stated",false,"not wired into worker lists"],
+ ["P9","keygate signing","sig + macaroon + optional proof (F)","broker","passkey E80/S128",false,"one Ed25519 key, one process"],
+ ["P10","passkey credential","proof (B+C)","keygate, node","E80/S128",false,"P-256 classical"],
+ ["P11","zkTLS","proof (B) + notaries","oracle","S128 or E80",false,"classical handshake; no consumer"],
+ ["P12","onion stamp","proof (B) + ML-DSA-44","relay","S128",false,"pins coset ZK-BaseFold, still at unique decoding"],
+ ["P13","3PC inference","MPC with MACs","custodians","MAC <2^-121.97",false,"40-bit masks; test-only caller"],
+ ["P14","single-server FHE","check (ring Freivalds)","client","<2^-112",false,"key switching unchecked; no caller"],
+ ["P15","Dragon's Breath","check (spark Freivalds)","client","80.9 q",false,"LPN cost model"],
+ ["P16","aikwua telemetry","proof (F)","any","E80",false,"archived; stale pin"],
+ ["P17","cap-fold presentation","proof (B)","Bushel host","S128",false,"registry root authenticity"],
+ ["P18","off-chain settlement","daemon + sheetpan proofs","node","none stated",false,"the daemon; proofs unjournaled"]
+];
+let ph = "<thead><tr><th>#</th><th>path</th><th>est.</th><th>verified</th><th>stated level</th><th>weakest link</th></tr></thead><tbody>";
+for (const [id, name, est, where, lvl, e80, weak] of paths)
+  ph += `<tr><td>${id}</td><td>${name}</td><td>${est}</td><td>${where}</td><td class="${e80 ? "lvl-e80" : ""}">${lvl}</td><td>${weak}</td></tr>`;
+document.getElementById("paths").innerHTML = ph + "</tbody>";
+</script>
+</body>
+</html>
