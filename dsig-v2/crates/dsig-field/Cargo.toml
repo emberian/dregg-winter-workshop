@@ -7,8 +7,8 @@ publish.workspace = true
 
 [features]
 default = ["std"]
-# OS threads, environment access, `/dev/urandom`, the rayon pool, and the counting allocator.
-std = ["alloc", "dep:rayon"]
+# OS threads, environment access, `/dev/urandom`, the worker pool (`par`), and the counting allocator.
+std = ["alloc", "dep:libc"]
 # Heap-allocated helpers (`Vec` tables, Merkle trees, dCBOR, multilinear/sumcheck engines).
 # Without it the crate is zero-allocator: `Fp`, `Ext5`, TurboSHAKE256, `XofRng`, the
 # fixed-buffer `Transcript`, and the bitstream reader all run on the stack alone.
@@ -18,8 +18,9 @@ opcount = []
 # Count live heap bytes per prover phase (`memstat` module) with a counting global allocator.
 memstat = ["std"]
 
-[dependencies]
-rayon = { version = "1.11", optional = true }
+# `par` pins its workers to physical cores (`sched_getaffinity` / `sched_setaffinity`).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true

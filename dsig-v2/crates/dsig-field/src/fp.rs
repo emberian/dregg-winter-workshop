@@ -456,36 +456,18 @@ pub fn ntt_twiddles(log_len: usize) -> &'static [Fp] {
     CACHE[log_len].get_or_init(|| {
         let half = 1usize << (log_len - 1);
         let w_len = Fp::two_adic_generator(log_len);
-        // Never enter the work-stealing `rayon` pool inside `OnceLock::get_or_init`: if multiple
-        // pool workers call `ntt_twiddles(log_len)` concurrently (e.g. `domain::encode` when
-        // `2^s >= threads`), work-stealing from inside `get_or_init` would steal a sibling task
-        // that re-enters the same `OnceLock` on the initializing thread and deadlock.
-        if half < (1 << 18) || crate::par::threads() <= 1 {
-            let mut tw = Vec::with_capacity(half);
-            let mut cur = Fp::ONE;
-            for _ in 0..half {
-                tw.push(cur);
+        // Below `2^18` twiddles one thread; above, chunks of at least `2^15`, each from its own
+        // power of `w_len` (a dispatch from inside `get_or_init` only runs these chunks).
+        let mut tw = vec![Fp::ZERO; half];
+        let min_chunk = if half < (1 << 18) { half } else { 1 << 15 };
+        crate::par::for_each_chunk_mut(&mut tw, min_chunk, |off, chunk| {
+            let mut cur = w_len.pow(off as u64);
+            for slot in chunk {
+                *slot = cur;
                 cur *= w_len;
             }
-            tw
-        } else {
-            let workers = crate::par::threads().min(half >> 15).max(1);
-            let chunk_len = half.div_ceil(workers);
-            let mut tw = vec![Fp::ZERO; half];
-            std::thread::scope(|s| {
-                for (k, chunk) in tw.chunks_mut(chunk_len).enumerate() {
-                    let off = k * chunk_len;
-                    s.spawn(move || {
-                        let mut cur = w_len.pow(off as u64);
-                        for slot in chunk {
-                            *slot = cur;
-                            cur *= w_len;
-                        }
-                    });
-                }
-            });
-            tw
-        }
+        });
+        tw
     })
 }
 
@@ -502,9 +484,9 @@ pub fn ntt(values: &mut [Fp]) {
         let half = len / 2;
         let twiddles = ntt_twiddles(log_len);
         if n >= (1 << 14) && n / len >= 2 {
-            let blocks = n / len;
+            // Chunks of whole blocks: an unaligned chunk would leave a partial block unbutterflied.
             let min_blocks = (1usize << 13).div_ceil(len).max(1);
-            crate::par::for_each_chunk_mut(values, min_blocks * len, |_, part| {
+            crate::par::for_each_aligned_chunk_mut(values, len, min_blocks, |_, part| {
                 for chunk in part.chunks_exact_mut(len) {
                     let (lo, hi) = chunk.split_at_mut(half);
                     for ((a, b), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(twiddles) {
@@ -514,27 +496,14 @@ pub fn ntt(values: &mut [Fp]) {
                     }
                 }
             });
-            let _ = blocks;
         } else if n >= (1 << 14) && half >= (1 << 13) {
-            for chunk in values.chunks_exact_mut(len) {
-                let (lo, hi) = chunk.split_at_mut(half);
-                let workers = crate::par::threads().min(half.div_ceil(1 << 13)).max(1);
-                let seg = half.div_ceil(workers);
-                crate::par::pool().install(|| {
-                    use rayon::prelude::*;
-                    lo.par_chunks_mut(seg)
-                        .zip(hi.par_chunks_mut(seg))
-                        .enumerate()
-                        .for_each(|(widx, (lp, hp))| {
-                            let tw = &twiddles[widx * seg..widx * seg + lp.len()];
-                            for ((a, b), &w) in lp.iter_mut().zip(hp.iter_mut()).zip(tw) {
-                                let t = *b * w;
-                                *b = *a - t;
-                                *a += t;
-                            }
-                        });
-                });
-            }
+            crate::par::for_each_block_pair_mut(values, len, 1 << 13, |off, lo, hi| {
+                for ((a, b), &w) in lo.iter_mut().zip(hi.iter_mut()).zip(&twiddles[off..]) {
+                    let t = *b * w;
+                    *b = *a - t;
+                    *a += t;
+                }
+            });
         } else {
             for chunk in values.chunks_exact_mut(len) {
                 let (lo, hi) = chunk.split_at_mut(half);
@@ -699,6 +668,24 @@ mod tests {
             let x = w.pow(i as u64);
             let direct = coeffs.iter().rev().fold(Fp::ZERO, |acc, c| acc * x + *c);
             assert_eq!(*e, direct);
+        }
+        intt(&mut evals);
+        assert_eq!(evals, coeffs);
+    }
+
+    /// `2^19` points: the twiddle table is built in parallel chunks, and the last stages split
+    /// each block's butterflies across workers (`par::for_each_block_pair_mut`).
+    #[test]
+    fn large_ntt_is_evaluation() {
+        let mut rng = SplitMix64::new(4);
+        let coeffs: Vec<Fp> = (0..1 << 19).map(|_| rng.fp()).collect();
+        let mut evals = coeffs.clone();
+        ntt(&mut evals);
+        let w = Fp::two_adic_generator(19);
+        for i in [0usize, 1, 7, (1 << 18) - 1, 1 << 18, (1 << 19) - 1] {
+            let x = w.pow(i as u64);
+            let direct = coeffs.iter().rev().fold(Fp::ZERO, |acc, c| acc * x + *c);
+            assert_eq!(evals[i], direct, "point {i}");
         }
         intt(&mut evals);
         assert_eq!(evals, coeffs);
