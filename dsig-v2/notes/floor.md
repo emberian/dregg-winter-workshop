@@ -62,9 +62,8 @@ estimate. The Merkle workloads move less because the sponge does not shrink (sec
 `merkle 512`, 8 threads, it is 172 of 312 ms before and 174 of 254 after; in the hiding mode the
 zk commit is the sponge's `WordAndZkCo` table (`2^27` bits), unchanged.
 
-Left: `eval_tree` has 12 words to spare, `merkle_while_step` 16. A Lean semantics for `SemSrc` and
-a refinement theorem from a satisfying assignment to an evaluation (discharging
-`ExecLookup.exec_lookup_sound`'s `hValid` for the books) are not written.
+Left: `eval_tree` has 12 words to spare, `merkle_while_step` 16. What a satisfying assignment
+means for the source program is `PanZk.Zkvm.SemVmRefine` (`compile_refines`, `book_sound`).
 
 ## 2. The security accounting sets three multipliers at once
 
