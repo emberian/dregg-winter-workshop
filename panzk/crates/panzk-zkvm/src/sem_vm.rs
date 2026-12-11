@@ -9,6 +9,8 @@
 //!   multiplications) in program order. A lane runs by solving the rows in stages between the
 //!   effects ([`CompiledWordWitness::compile_staged`]); an effect whose enable has bit 0 clear
 //!   takes its disabled values. Rust holds no copy of the compiler: the circuit is the program.
+//!   The ports each link reads, and the entry circuit's layout and ports, are emitted by Lean
+//!   (`SVB3`, `SVE1`) and loaded; Rust checks their shape and derives none.
 //! * **Untaken regions cost zero (`n_k == 0`):** any region executed `0` times in a trace
 //!   allocates zero segment bits and zero prover/verifier work.
 //! * **Active regions (`n_k > 0`):** all `n_k` activations of region `R_k` (padded to
@@ -24,10 +26,10 @@
 //!   target made of every active region's lanes (one part per region; dynamic dispatch picks the
 //!   part). `en` is a mask: `!0` in an enabled lane and in an enabled port, `0` in a disabled lane
 //!   (Lean `SemVmFuelDescent.books_call_en`). Every region has fuel cost `cost >= 1` and every
-//!   call port names a callee `fuel_in` below its lane's (`books_fuel_strict`); with the lookups
-//!   that gives every enabled lane's and the entry's return as the big-step semantics', which is
-//!   `ActivationChannel.proc_activation_trace_sound` with one combined record in place of its
-//!   call/return balances and call ids (`dsig-v2/notes/pointer-link.md`, section 5).
+//!   call port names a callee `fuel_in` below its lane's (`books_fuel_strict`). With the lookups,
+//!   and the arena and hash ports consistent with a heap and the sponge, every enabled lane's and
+//!   the entry's record is in the big-step semantics of the book's source programs (Lean
+//!   `SemVmRefine.book_sound`, `entry_sound`; `dsig-v2/notes/pointer-link.md`, section 5).
 //!   Forged, swapped and dropped returns are rejected; a valid lane nobody calls is harmless.
 //! * **Immutable ADT arena:** `(fst, snd)` cons cells and 256-bit hash records live in one
 //!   committed arena segment, so within a proof every pointer names one record and every read of
@@ -79,15 +81,15 @@ use dsig_slab::{CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, Sl
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
 
-const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v5";
-const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v5";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v7";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v7";
+const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v6";
+const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v6";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v8";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v8";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
-pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM5";
+pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM6";
 /// Canonical magic for serialized compressed [`SemVmAkitaProof`].
-pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA5";
+pub const SEM_AKITA_PROOF_MAGIC: [u8; 4] = *b"SVA6";
 
 const AKITA_MIN_BIT_VARS: usize = 12;
 
@@ -189,8 +191,11 @@ pub enum SemVmError {
 // Pinned Lean-emitted `WPRG` v1 infrastructure circuits (`PanZk.Zkvm.SemVmRegionsEmit`)
 // ------------------------------------------------------------------------------------------------
 
-/// Canonical magic for Lean-emitted `SemVm` region books (`SVB2`).
-pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB2";
+/// Canonical magic for Lean-emitted `SemVm` region books (`SVB3`).
+pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB3";
+
+/// Magic of a Lean-emitted entry layout (`SemVmRegionsEmit.encodeSemEntry`).
+pub const SEM_ENTRY_MAGIC: [u8; 4] = *b"SVE1";
 
 /// Lean-emitted 64-byte 1-block Keccak-256 sponge `WPRG` (`PanZk.Zkvm.SemVmRegionsEmit.keccak256Sponge64Circuit`).
 pub const KECCAK256_64B_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/keccak256_64b.wprog");
@@ -201,39 +206,39 @@ pub const TURBOSHAKE12_64B_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/tu
 pub const TURBOSHAKE12_64B_SHA256: &str = "86ba564e238cb37c06dacb6c65068de0cdc43295b0f7a9244873162f3a6dbd6d";
 
 /// Lean-emitted entry settlement boundary `WPRG`s (`PanZk.Zkvm.SemVmRegionsEmit.entryCircuit`).
-pub const ENTRY_RETWORD_PLAIN_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_plain.wprog");
-pub const ENTRY_RETWORD_PLAIN_SHA256: &str = "cf683bcddaffe3e5f0458e424cad1173ca13987ce574f5834b4a8600c8d53181";
+pub const ENTRY_RETWORD_PLAIN_SEMENTRY: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_plain.sementry");
+pub const ENTRY_RETWORD_PLAIN_SHA256: &str = "98172af8c1ecc7f62d8b617940b0a8184141e13aed3ad443897132684c583da9";
 
-pub const ENTRY_RETWORD_OBLIVIOUS_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_oblivious.wprog");
-pub const ENTRY_RETWORD_OBLIVIOUS_SHA256: &str = "466284df92350575b62ef33255dcc9573e34b09d25bfd0dae7a12e7eb9bbf7ff";
+pub const ENTRY_RETWORD_OBLIVIOUS_SEMENTRY: &[u8] = include_bytes!("../artifacts/sem_vm/entry_retword_oblivious.sementry");
+pub const ENTRY_RETWORD_OBLIVIOUS_SHA256: &str = "f9019ddc50834ca52b5ad0f707c52134d6a3ca562a90fe5d2a9db738d2203abb";
 
-pub const ENTRY_ARENAHASH_PLAIN_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_plain.wprog");
-pub const ENTRY_ARENAHASH_PLAIN_SHA256: &str = "f17e5ab4dece886a5e542e7e0ab360cafff687c737a9e8a52b60c02254dba581";
+pub const ENTRY_ARENAHASH_PLAIN_SEMENTRY: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_plain.sementry");
+pub const ENTRY_ARENAHASH_PLAIN_SHA256: &str = "0d23e6512b085018e17ad6ed69f5f3a5a65b5ed5b193ec337d3a210ca7e50dd2";
 
-pub const ENTRY_ARENAHASH_OBLIVIOUS_WPROG: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_oblivious.wprog");
-pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "01b8c34d4732867cedef1ca7aa75b828bb54fb8823c41310e88dac81f9cfbad0";
+pub const ENTRY_ARENAHASH_OBLIVIOUS_SEMENTRY: &[u8] = include_bytes!("../artifacts/sem_vm/entry_arenahash_oblivious.sementry");
+pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "2b01a7f375fdd6c254b42667f97b6bffc7ece7da5c3a43b78c8b6cf710fe2b38";
 
-/// Lean-emitted `SVB2` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
+/// Lean-emitted `SVB3` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
 pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
-pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "2f0d340da9c39090e7bbcc952dfb91401701389c8813814147212de8944f3a14";
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "f2288bd5182c9379c4d328f2754fa42a7dff990fa4add615d30d3d6eeda03ffd";
 
 pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
-pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "654fcbcf1c9b3c38cc7128ca1ce40a6e2ebe12eaa4f27fe810227d4de1c5f8cc";
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "5d1616f0fdeea732cb76ff0278044c2eb099bde14615c27f3a2ded610e417866";
 
 pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
-pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "fe210e131c2a464eaefe9d528ffda5d3e9b0a1812ad53076d078bbc113e2d87f";
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "6897fbdaae5df58a5b2a7f11c327cfa0052ed8a7ec0f41d09b6c4a8f040abb7c";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "14078bfed54b127134d8fbfd980e64f22be51389945cf89ffcc83173bd29062a";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "05f8fcd542db7ac56cfbed3260431fa73dcfe93006d00ac97ac4491c9ddb1336";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
-pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "2072722064f193c972d811041a4b98ad321f91f529c2a86a5fe6caaf2a79626e";
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "e678a93dda243f55440fdefdad03174268fc878d84ff6ad4cdcd21f3ca90d080";
 
 pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
-pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "f0528177f922d20de3026ac1d157de4155bba1c9c42c2af3c34dfceb567ba495";
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "f90d9a2b5422f0381a6f3d79bdc1a4d42bf28b305e94ae58dd587be02ae0e109";
 
 pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
-pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "4dc89b7453472df6a43fece1e94dedd2dd666d95cbc0c2b5e444c47c6d54d0cc";
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "03115563d138328cc4e51c93ecf7d0317252cea66ebf8ed413fc59639b14999e";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -307,7 +312,7 @@ fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Lean-emitted Region Metadata & `SVB2` Book Loader (`SemRegion` / `SemVmProgram`)
+// Lean-emitted Region Metadata & `SVB3` Book Loader (`SemRegion` / `SemVmProgram`)
 // ------------------------------------------------------------------------------------------------
 
 /// A call port: the callee's activation record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out,
@@ -421,9 +426,13 @@ pub struct SemRegion {
     pub fuel_out_word: usize,
     pub status_word: usize,
     pub effects: Vec<SemEffect>,
-    pub subcalls: Vec<SubcallPort>,
-    pub arena_ports: Vec<ArenaPort>,
-    pub hash_ops: Vec<HashOpPort>,
+    /// The ports, as Lean emits them (`CompiledSemRegion.execPorts`, `arenaPorts`, `hashPorts`):
+    /// exec ports read the callee's 8-word record, arena ports a pair record `(cell; fst, snd)`,
+    /// hash ports a sponge instance `(in[0..8]; out[0..4])`. Lean proves they are the effects'
+    /// words (`SemReg.compile_ports_sound`, `SemVmRefine.book_sound`); Rust checks their shape.
+    pub exec_ports: Vec<LinkPort>,
+    pub arena_ports: Vec<LinkPort>,
+    pub hash_ports: Vec<LinkPort>,
     pub muls: Vec<WordMulBinding>,
     /// Word indices fed as inputs to `jit.eval_batch`: `[en, arg0, arg1, fuel_in]`, then every
     /// effect's oracle words in program order.
@@ -493,6 +502,10 @@ impl SemRegion {
 // Top-level `"entry"` settlement boundary `WordSystem`
 // ------------------------------------------------------------------------------------------------
 
+/// The entry circuit and its layout, all read from its Lean-emitted `SVE1` artifact
+/// (`SemVmRegionsEmit.encodeSemEntry`): the root record's words, the root words, the optional
+/// fuel envelope word, and its exec and arena ports.
+#[derive(Clone, Debug)]
 struct EntrySystem {
     sys: WordSystem,
     w_en: usize,
@@ -510,76 +523,93 @@ struct EntrySystem {
     /// ZK via `actual_fuel_spent = w_fuel_in - w_fuel_out <= w_fuel_envelope` without pinning
     /// cleartext `w_fuel_out`.
     w_fuel_envelope: Option<usize>,
-    /// `ArenaHashPtr`: the root's hash record, cells `ret0` and `ret0 ^ 1`, read when `status = 0`.
-    arena_ports: Vec<ArenaPort>,
+    /// The root call, reading the record of the activation it starts (Lean `entryExecPorts`).
+    exec_ports: Vec<LinkPort>,
+    /// `ArenaHashPtr`: the root's hash record, cells `ret0` and `ret0 ^ 1`, read when
+    /// `status = 0` (Lean `entryArenaPorts`, `entry_ports_sound`).
+    arena_ports: Vec<LinkPort>,
 }
 
-/// Load the pinned Lean-authored top-level `"entry"` settlement boundary [`WordSystem`]
+/// Decode an `SVE1` entry artifact for `(root_mode, oblivious)`, checking only its shape.
+fn decode_entry(bytes: &[u8], root_mode: StateRootMode, oblivious: bool) -> Result<EntrySystem, SemVmError> {
+    let mut rd = ByteReader { b: bytes, pos: 0 };
+    if rd.take(4)? != SEM_ENTRY_MAGIC || rd.u32()? != 1 {
+        return Err(SemVmError::Codec);
+    }
+    let rm = match rd.u8()? {
+        0 => StateRootMode::RetWord,
+        1 => StateRootMode::ArenaHashPtr,
+        _ => return Err(SemVmError::Codec),
+    };
+    let obl = match rd.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(SemVmError::Codec),
+    };
+    if rm != root_mode || obl != oblivious {
+        return Err(SemVmError::InvalidProgram("entry artifact of another mode".into()));
+    }
+    let sys = WordSystem::from_lean_wprg_bytes(rd.bytes()?)
+        .map_err(|e| SemVmError::InvalidProgram(format!("entry WPRG: {e:?}")))?;
+    let wc = sys.word_count;
+    let [w_en, w_region, w_arg0, w_arg1, w_fuel_in, w_ret0, w_fuel_out, w_status] = rd.words::<8>(wc)?;
+    let w_pre_root = rd.words::<4>(wc)?;
+    let w_post_root = rd.words::<4>(wc)?;
+    let w_settled_root = rd.words::<4>(wc)?;
+    let w_fuel_envelope = match rd.u8()? {
+        0 => None,
+        1 => Some(rd.word(wc)?),
+        _ => return Err(SemVmError::Codec),
+    };
+    let exec_ports = rd.ports(wc)?;
+    check_ports(&exec_ports, false, 8, "entry", "exec")?;
+    let arena_ports = rd.ports(wc)?;
+    check_ports(&arena_ports, true, 2, "entry", "arena")?;
+    if rd.pos != bytes.len() || exec_ports.len() != 1 || w_fuel_envelope.is_some() != oblivious {
+        return Err(SemVmError::Codec);
+    }
+    Ok(EntrySystem {
+        sys,
+        w_en,
+        w_region,
+        w_arg0,
+        w_arg1,
+        w_fuel_in,
+        w_ret0,
+        w_fuel_out,
+        w_status,
+        w_pre_root,
+        w_post_root,
+        w_settled_root,
+        w_fuel_envelope,
+        exec_ports,
+        arena_ports,
+    })
+}
+
+/// Load the pinned Lean-authored top-level `"entry"` settlement circuit and layout
 /// (`PanZk.Zkvm.SemVmRegionsEmit.entryCircuit`) for `(root_mode, oblivious)`.
 fn load_entry_system(root_mode: StateRootMode, oblivious: bool) -> EntrySystem {
-    static RETWORD_PLAIN: OnceLock<WordSystem> = OnceLock::new();
-    static RETWORD_OBL: OnceLock<WordSystem> = OnceLock::new();
-    static ARENAHASH_PLAIN: OnceLock<WordSystem> = OnceLock::new();
-    static ARENAHASH_OBL: OnceLock<WordSystem> = OnceLock::new();
-    let sys = match (root_mode, oblivious) {
-        (StateRootMode::RetWord, false) => RETWORD_PLAIN.get_or_init(|| {
-            load_pinned_lean_wprg(
-                ENTRY_RETWORD_PLAIN_WPROG,
-                ENTRY_RETWORD_PLAIN_SHA256,
-                "entry_retword_plain",
-            )
-        }),
-        (StateRootMode::RetWord, true) => RETWORD_OBL.get_or_init(|| {
-            load_pinned_lean_wprg(
-                ENTRY_RETWORD_OBLIVIOUS_WPROG,
-                ENTRY_RETWORD_OBLIVIOUS_SHA256,
-                "entry_retword_oblivious",
-            )
-        }),
-        (StateRootMode::ArenaHashPtr, false) => ARENAHASH_PLAIN.get_or_init(|| {
-            load_pinned_lean_wprg(
-                ENTRY_ARENAHASH_PLAIN_WPROG,
-                ENTRY_ARENAHASH_PLAIN_SHA256,
-                "entry_arenahash_plain",
-            )
-        }),
-        (StateRootMode::ArenaHashPtr, true) => ARENAHASH_OBL.get_or_init(|| {
-            load_pinned_lean_wprg(
-                ENTRY_ARENAHASH_OBLIVIOUS_WPROG,
-                ENTRY_ARENAHASH_OBLIVIOUS_SHA256,
-                "entry_arenahash_oblivious",
-            )
-        }),
-    }
-    .clone();
-
-    let w_post_root = [12, 13, 14, 15];
-    let base = if oblivious { 21 } else { 20 };
-    let is_ok_bit = base + 2;
-    let ret1 = base + 3;
-    let arena_ports = match root_mode {
-        StateRootMode::RetWord => Vec::new(),
-        StateRootMode::ArenaHashPtr => vec![
-            ArenaPort { en_word: is_ok_bit, addr_word: 5, fst_word: w_post_root[0], snd_word: w_post_root[1] },
-            ArenaPort { en_word: is_ok_bit, addr_word: ret1, fst_word: w_post_root[2], snd_word: w_post_root[3] },
-        ],
+    static CACHE: [OnceLock<EntrySystem>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let (k, bytes, sha, label) = match (root_mode, oblivious) {
+        (StateRootMode::RetWord, false) => (0, ENTRY_RETWORD_PLAIN_SEMENTRY, ENTRY_RETWORD_PLAIN_SHA256, "entry_retword_plain"),
+        (StateRootMode::RetWord, true) => {
+            (1, ENTRY_RETWORD_OBLIVIOUS_SEMENTRY, ENTRY_RETWORD_OBLIVIOUS_SHA256, "entry_retword_oblivious")
+        }
+        (StateRootMode::ArenaHashPtr, false) => {
+            (2, ENTRY_ARENAHASH_PLAIN_SEMENTRY, ENTRY_ARENAHASH_PLAIN_SHA256, "entry_arenahash_plain")
+        }
+        (StateRootMode::ArenaHashPtr, true) => {
+            (3, ENTRY_ARENAHASH_OBLIVIOUS_SEMENTRY, ENTRY_ARENAHASH_OBLIVIOUS_SHA256, "entry_arenahash_oblivious")
+        }
     };
-    EntrySystem {
-        sys,
-        w_en: 0,
-        w_region: 1,
-        w_arg0: 2,
-        w_arg1: 3,
-        w_fuel_in: 4,
-        w_ret0: 5,
-        w_fuel_out: 6,
-        w_status: 7,
-        w_pre_root: [8, 9, 10, 11],
-        w_post_root,
-        w_settled_root: [16, 17, 18, 19],
-        w_fuel_envelope: oblivious.then_some(20),
-        arena_ports,
-    }
+    CACHE[k]
+        .get_or_init(|| {
+            assert_eq!(sha256_hex(bytes), sha, "pinned Lean entry artifact '{label}' SHA-256 mismatch");
+            decode_entry(bytes, root_mode, oblivious)
+                .unwrap_or_else(|e| panic!("pinned Lean entry artifact '{label}' failed decode: {e:?}"))
+        })
+        .clone()
 }
 
 fn fill_entry_witness(
@@ -679,10 +709,9 @@ impl SemVmStatement {
 /// Write-once arena geometry for a dynamic trace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaShape {
-    /// `2^log_k` committed 64-bit arena words (`log_k >= 2`, even).
+    /// `2^log_k` committed 64-bit arena words (`log_k >= 2`, even): `2^(log_k - 1)` pair cells,
+    /// the entries of the arena link's indexed target.
     pub log_k: usize,
-    /// `2^log_n` bounds the arena words read or written (`log_n >= 1`).
-    pub log_n: usize,
 }
 
 /// Public fuel quantization bucket ceiling for control-flow-oblivious ZK proofs.
@@ -801,7 +830,7 @@ impl CondSClkEnvelope {
                 "CondSClkEnvelope missing arena envelope for program with arena operations".into(),
             ));
         }
-        let needs_hash = program.regions.iter().any(|r| !r.hash_ops.is_empty());
+        let needs_hash = program.regions.iter().any(|r| !r.hash_ports.is_empty());
         if needs_hash && self.hash_log_instances.is_none() {
             return Err(SemVmError::InvalidStatement(
                 "CondSClkEnvelope missing hash_log_instances envelope for program with hash operations".into(),
@@ -854,9 +883,6 @@ impl CondSClkEnvelope {
                 if exec.arena_words.len() > (1usize << a.log_k) {
                     return Err(SemVmError::InvalidStatement("execution arena_words exceed CondSClkEnvelope".into()));
                 }
-                if exec.arena_queries.len() > (1usize << a.log_n) {
-                    return Err(SemVmError::InvalidStatement("execution arena_queries exceed CondSClkEnvelope".into()));
-                }
             }
         }
         match self.hash_log_instances {
@@ -906,7 +932,6 @@ impl SemTraceShape {
             Some(a) => {
                 out.push(1);
                 out.push(u8::try_from(a.log_k).expect("log_k fits u8"));
-                out.push(u8::try_from(a.log_n).expect("log_n fits u8"));
             }
         }
         match self.hash_log_instances {
@@ -946,13 +971,13 @@ impl SemTraceShape {
         let arena = match has_arena {
             0 => None,
             1 => {
-                let (ab, rem2) = rest.split_at_checked(2)?;
+                let (&kb, rem2) = rest.split_first()?;
                 rest = rem2;
-                let (log_k, log_n) = (ab[0] as usize, ab[1] as usize);
-                if log_k < 2 || !log_k.is_multiple_of(2) || log_k > 32 || log_n < 1 || log_n > 24 {
+                let log_k = kb as usize;
+                if log_k < 2 || !log_k.is_multiple_of(2) || log_k > 32 {
                     return None;
                 }
-                Some(ArenaShape { log_k, log_n })
+                Some(ArenaShape { log_k })
             }
             _ => return None,
         };
@@ -1008,8 +1033,8 @@ pub struct SemExecution {
     pub region_lane_inputs: Vec<Vec<Vec<u64>>>,
     /// Write-once ADT arena words (cell `c` at `2c`, `2c + 1`).
     pub arena_words: Vec<u64>,
-    /// The arena words `(addr, val)` read or written by enabled arena ports, two per cell.
-    pub arena_queries: Vec<(usize, u64)>,
+    /// The cells `(cell, [fst, snd])` read or written by enabled arena ports, one per port.
+    pub arena_queries: Vec<(u64, [u64; 2])>,
     /// Verified 64-byte 1-block sponge hashes `(in_words, out_words)`.
     pub hash_ops: Vec<([u64; 8], [u64; 4])>,
 }
@@ -1017,13 +1042,13 @@ pub struct SemExecution {
 /// The heap and records of a native execution in progress.
 struct ExecState {
     arena_words: Vec<u64>,
-    arena_queries: Vec<(usize, u64)>,
+    arena_queries: Vec<(u64, [u64; 2])>,
     hash_ops: Vec<([u64; 8], [u64; 4])>,
     region_lane_inputs: Vec<Vec<Vec<u64>>>,
 }
 
 impl ExecState {
-    /// The words of cell `cell`, recorded as two arena queries.
+    /// The words of cell `cell`, recorded as an arena query.
     fn read_cell(&mut self, cell: u64) -> Result<[u64; 2], SemVmError> {
         let a = usize::try_from(cell)
             .ok()
@@ -1031,10 +1056,91 @@ impl ExecState {
             .filter(|&a| a + 2 <= self.arena_words.len())
             .ok_or_else(|| SemVmError::Execution(format!("arena cell {cell} out of bounds ({} cells)", self.arena_words.len() / 2)))?;
         let v = [self.arena_words[a], self.arena_words[a + 1]];
-        self.arena_queries.push((a, v[0]));
-        self.arena_queries.push((a + 1, v[1]));
+        self.arena_queries.push((cell, v));
         Ok(v)
     }
+}
+
+/// A little-endian reader of Lean-emitted artifact bytes (`SVB3`, `SVE1`).
+struct ByteReader<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SemVmError> {
+        let end = self.pos.checked_add(n).ok_or(SemVmError::Codec)?;
+        if end > self.b.len() {
+            return Err(SemVmError::Codec);
+        }
+        let slice = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, SemVmError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<usize, SemVmError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+    }
+    fn u64(&mut self) -> Result<u64, SemVmError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    /// A word index of a circuit of `wc` words.
+    fn word(&mut self, wc: usize) -> Result<usize, SemVmError> {
+        let w = self.u32()?;
+        if w >= wc {
+            return Err(SemVmError::Codec);
+        }
+        Ok(w)
+    }
+    fn words<const N: usize>(&mut self, wc: usize) -> Result<[usize; N], SemVmError> {
+        let mut out = [0usize; N];
+        for slot in &mut out {
+            *slot = self.word(wc)?;
+        }
+        Ok(out)
+    }
+    fn bytes(&mut self) -> Result<&'a [u8], SemVmError> {
+        let len = self.u32()?;
+        self.take(len)
+    }
+    fn string(&mut self) -> Result<String, SemVmError> {
+        let raw = self.bytes()?;
+        String::from_utf8(raw.to_vec()).map_err(|_| SemVmError::Codec)
+    }
+    /// A port (Lean `Port`): `en`, a flag byte and the indexed coordinate, the looked-up words.
+    fn port(&mut self, wc: usize) -> Result<LinkPort, SemVmError> {
+        let en_word = self.word(wc)?;
+        let addr_word = match self.u8()? {
+            0 => None,
+            1 => Some(self.word(wc)?),
+            _ => return Err(SemVmError::Codec),
+        };
+        let n = self.u32()?;
+        if n > wc {
+            return Err(SemVmError::Codec);
+        }
+        let val_words = (0..n).map(|_| self.word(wc)).collect::<Result<Vec<_>, _>>()?;
+        Ok(LinkPort { en_word, addr_word, val_words })
+    }
+    fn ports(&mut self, wc: usize) -> Result<Vec<LinkPort>, SemVmError> {
+        let n = self.u32()?;
+        if n > wc {
+            return Err(SemVmError::Codec);
+        }
+        (0..n).map(|_| self.port(wc)).collect()
+    }
+}
+
+/// The shape a link reads: an indexed coordinate or none, and `cols` looked-up words.
+fn check_ports(ports: &[LinkPort], indexed: bool, cols: usize, name: &str, kind: &str) -> Result<(), SemVmError> {
+    for p in ports {
+        if p.addr_word.is_some() != indexed || p.val_words.len() != cols {
+            return Err(SemVmError::InvalidProgram(format!("'{name}': a {kind} port of the wrong shape")));
+        }
+    }
+    Ok(())
 }
 
 /// Book of Semantic zkVM v2 regions together with hash and state-root configuration.
@@ -1080,63 +1186,17 @@ impl SemVmProgram {
         self
     }
 
-    /// Decode a canonical Lean-emitted `SVB2` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
+    /// Decode a canonical Lean-emitted `SVB3` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
     /// loading every region's constraint system strictly through [`WordCircuitBundle::from_lean_wprg_bytes`].
-    /// A region is its circuit, its record words and its effects; the witness schedule is staged at
-    /// the effects, and the `en = 0` padding lane is run once and checked against the circuit.
+    /// A region is its circuit, its record words, its effects and its exec, arena and hash ports;
+    /// the witness schedule is staged at the effects, and the `en = 0` padding lane is run once and
+    /// checked against the circuit.
     pub fn from_lean_book_bytes(bytes: &[u8]) -> Result<Self, SemVmError> {
-        struct Rd<'a> {
-            b: &'a [u8],
-            pos: usize,
-        }
-        impl<'a> Rd<'a> {
-            fn take(&mut self, n: usize) -> Result<&'a [u8], SemVmError> {
-                let end = self.pos.checked_add(n).ok_or(SemVmError::Codec)?;
-                if end > self.b.len() {
-                    return Err(SemVmError::Codec);
-                }
-                let slice = &self.b[self.pos..end];
-                self.pos = end;
-                Ok(slice)
-            }
-            fn u8(&mut self) -> Result<u8, SemVmError> {
-                Ok(self.take(1)?[0])
-            }
-            fn u32(&mut self) -> Result<usize, SemVmError> {
-                Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
-            }
-            fn u64(&mut self) -> Result<u64, SemVmError> {
-                Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-            }
-            fn word(&mut self, wc: usize) -> Result<usize, SemVmError> {
-                let w = self.u32()?;
-                if w >= wc {
-                    return Err(SemVmError::Codec);
-                }
-                Ok(w)
-            }
-            fn words<const N: usize>(&mut self, wc: usize) -> Result<[usize; N], SemVmError> {
-                let mut out = [0usize; N];
-                for slot in &mut out {
-                    *slot = self.word(wc)?;
-                }
-                Ok(out)
-            }
-            fn bytes(&mut self) -> Result<&'a [u8], SemVmError> {
-                let len = self.u32()?;
-                self.take(len)
-            }
-            fn string(&mut self) -> Result<String, SemVmError> {
-                let raw = self.bytes()?;
-                String::from_utf8(raw.to_vec()).map_err(|_| SemVmError::Codec)
-            }
-        }
-
-        let mut rd = Rd { b: bytes, pos: 0 };
+        let mut rd = ByteReader { b: bytes, pos: 0 };
         if rd.take(4)? != SEM_BOOK_MAGIC {
             return Err(SemVmError::Codec);
         }
-        if rd.u32()? != 2 {
+        if rd.u32()? != 3 {
             return Err(SemVmError::Codec);
         }
         let book_name = rd.string()?;
@@ -1250,21 +1310,12 @@ impl SemVmProgram {
             if effect_muls != muls {
                 return Err(SemVmError::InvalidProgram(format!("region '{name}': mul effects differ from its IntMul rows")));
             }
-            let subcalls: Vec<SubcallPort> =
-                effects.iter().filter_map(|e| if let SemEffect::Call(p) = e { Some(*p) } else { None }).collect();
-            let arena_ports: Vec<ArenaPort> = effects
-                .iter()
-                .flat_map(|e| match e {
-                    SemEffect::Read(p) => vec![*p],
-                    SemEffect::Alloc { en_word, cells, .. } => cells
-                        .iter()
-                        .map(|c| ArenaPort { en_word: *en_word, addr_word: c[0], fst_word: c[1], snd_word: c[2] })
-                        .collect(),
-                    _ => Vec::new(),
-                })
-                .collect();
-            let hash_ops: Vec<HashOpPort> =
-                effects.iter().filter_map(|e| if let SemEffect::Hash(h) = e { Some(*h) } else { None }).collect();
+            let exec_ports = rd.ports(wc)?;
+            check_ports(&exec_ports, false, 8, &name, "exec")?;
+            let arena_ports = rd.ports(wc)?;
+            check_ports(&arena_ports, true, 2, &name, "arena")?;
+            let hash_ports = rd.ports(wc)?;
+            check_ports(&hash_ports, false, 12, &name, "hash")?;
 
             // Stage 0 knows the lane's inputs; stage `s + 1` also the oracles of effect `s`, whose
             // inputs must be solved by the end of stage `s`.
@@ -1292,9 +1343,9 @@ impl SemVmProgram {
                 fuel_out_word,
                 status_word,
                 effects,
-                subcalls,
+                exec_ports,
                 arena_ports,
-                hash_ops,
+                hash_ports,
                 muls,
                 jit_inputs,
                 pad_jit_inputs: Vec::new(),
@@ -1313,7 +1364,7 @@ impl SemVmProgram {
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
         if sha256_hex(bytes) != expected_sha256 {
             return Err(SemVmError::InvalidProgram(format!(
-                "pinned Lean SVB2 book '{label}' SHA-256 mismatch"
+                "pinned Lean SVB3 book '{label}' SHA-256 mismatch"
             )));
         }
         Self::from_lean_book_bytes(bytes)
@@ -1473,8 +1524,7 @@ impl SemVmProgram {
                 let ptr = st.arena_words.len() / 2;
                 for c in cells {
                     let (f, s) = (words[c[1]], words[c[2]]);
-                    st.arena_queries.push((st.arena_words.len(), f));
-                    st.arena_queries.push((st.arena_words.len() + 1, s));
+                    st.arena_queries.push(((st.arena_words.len() / 2) as u64, [f, s]));
                     st.arena_words.extend([f, s]);
                 }
                 Ok(vec![ptr as u64])
@@ -1516,8 +1566,7 @@ impl SemVmProgram {
             if !log_k.is_multiple_of(2) {
                 log_k += 1;
             }
-            let log_n = exec.arena_queries.len().max(2).next_power_of_two().trailing_zeros() as usize;
-            Some(ArenaShape { log_k, log_n })
+            Some(ArenaShape { log_k })
         };
 
         // Every mode keeps a sponge table (of at least two instances, so a pointer has a bit)
@@ -1584,7 +1633,7 @@ impl SemVmProgram {
             }
         }
         if let Some(a) = shape.arena {
-            if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 || a.log_n < 1 {
+            if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 {
                 return Err(SemVmError::InvalidStatement("invalid arena shape".into()));
             }
         } else if !self.link_hosts(LinkKind::Arena, &load_entry_system(self.root_mode, false), &shape.region_lane_vars, false).is_empty() {
@@ -1662,59 +1711,15 @@ impl SemVmProgram {
     /// circuit constrains: their ports only read, and no target part includes them) and its
     /// blinding half, which the link never reads, is the segment's top variable.
     fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<LinkHostSpec> {
-        let arena = |ports: &[ArenaPort]| -> Vec<LinkPort> {
-            ports
-                .iter()
-                .map(|p| LinkPort { en_word: p.en_word, addr_word: Some(p.addr_word), val_words: vec![p.fst_word, p.snd_word] })
-                .collect()
-        };
-        let hash = |ops: &[HashOpPort]| -> Vec<LinkPort> {
-            ops.iter()
-                .map(|h| LinkPort {
-                    en_word: h.en_word,
-                    addr_word: None,
-                    val_words: h.in_words.iter().chain(&h.out_words).copied().collect(),
-                })
-                .collect()
-        };
-        let call = |ports: &[SubcallPort]| -> Vec<LinkPort> {
-            ports
-                .iter()
-                .map(|c| LinkPort {
-                    en_word: c.en_word,
-                    addr_word: None,
-                    val_words: vec![
-                        c.en_word,
-                        c.callee_word,
-                        c.arg0_word,
-                        c.arg1_word,
-                        c.fuel_in_word,
-                        c.ret0_word,
-                        c.fuel_out_word,
-                        c.status_word,
-                    ],
-                })
-                .collect()
-        };
         let prefix = match kind {
             LinkKind::Arena => "p",
             LinkKind::Hash => "q",
             LinkKind::Exec => "c",
         };
         let entry_ports = match kind {
-            LinkKind::Arena => arena(&entry.arena_ports),
+            LinkKind::Arena => entry.arena_ports.clone(),
             LinkKind::Hash => Vec::new(),
-            // The root call: the entry's call tuple, read from the activation it starts.
-            LinkKind::Exec => call(&[SubcallPort {
-                en_word: entry.w_en,
-                callee_word: entry.w_region,
-                arg0_word: entry.w_arg0,
-                arg1_word: entry.w_arg1,
-                fuel_in_word: entry.w_fuel_in,
-                ret0_word: entry.w_ret0,
-                fuel_out_word: entry.w_fuel_out,
-                status_word: entry.w_status,
-            }]),
+            LinkKind::Exec => entry.exec_ports.clone(),
         };
         let mut hosts = Vec::new();
         if !entry_ports.is_empty() {
@@ -1729,9 +1734,9 @@ impl SemVmProgram {
         for (k, (r, opt_lv)) in self.regions.iter().zip(region_lane_vars).enumerate() {
             let Some(lv) = *opt_lv else { continue };
             let ports = match kind {
-                LinkKind::Arena => arena(&r.arena_ports),
-                LinkKind::Hash => hash(&r.hash_ops),
-                LinkKind::Exec => call(&r.subcalls),
+                LinkKind::Arena => r.arena_ports.clone(),
+                LinkKind::Hash => r.hash_ports.clone(),
+                LinkKind::Exec => r.exec_ports.clone(),
             };
             if !ports.is_empty() {
                 let wv = r.system.transparent_word_vars();
@@ -3174,6 +3179,11 @@ pub enum SemVmProof {
 mod tests {
     use super::*;
 
+    /// The call effects of a region, in program order.
+    fn subcalls(r: &SemRegion) -> Vec<SubcallPort> {
+        r.effects.iter().filter_map(|e| if let SemEffect::Call(p) = e { Some(*p) } else { None }).collect()
+    }
+
     #[test]
     fn zk_keccak_word_system_matches_reference_sponge_bit_for_bit() {
         for kind in [HashSpongeKind::Keccak256, HashSpongeKind::TurboShake12] {
@@ -3284,7 +3294,7 @@ mod tests {
         let mut calls = Vec::new();
         for (k, r) in prog.regions.iter().enumerate() {
             for lane in 0..exec.activation_counts[k] {
-                for (c, sc) in r.subcalls.iter().enumerate() {
+                for (c, sc) in subcalls(r).iter().enumerate() {
                     if lane_words(k, lane)[sc.en_word] == u64::MAX {
                         calls.push((k, lane, c));
                     }
@@ -3296,7 +3306,7 @@ mod tests {
         // A forged return: the caller lane takes another `ret0` from its subcall.
         let (k, lane, c) = calls[0];
         let mut lie = exec.clone();
-        lie.region_lane_inputs[k][lane][input_of(k, prog.regions[k].subcalls[c].ret0_word)] ^= 1 << 5;
+        lie.region_lane_inputs[k][lane][input_of(k, subcalls(&prog.regions[k])[c].ret0_word)] ^= 1 << 5;
         rejected(&lie);
 
         // A swapped return: a lane with two enabled calls of different results exchanges them.
@@ -3306,7 +3316,7 @@ mod tests {
                 calls.iter().find(|&&(k2, l2, c1)| {
                     let r = &prog.regions[k];
                     let w = lane_words(k, lane);
-                    k2 == k && l2 == lane && c1 > c0 && w[r.subcalls[c0].ret0_word] != w[r.subcalls[c1].ret0_word]
+                    k2 == k && l2 == lane && c1 > c0 && w[subcalls(r)[c0].ret0_word] != w[subcalls(r)[c1].ret0_word]
                 })
                 .map(|&(_, _, c1)| (k, lane, c0, c1))
             })
@@ -3314,14 +3324,14 @@ mod tests {
         // (Only the values: swapping `fuel_out` too would break the caller's own fuel rows.)
         let mut lie = exec.clone();
         let r = &prog.regions[k];
-        lie.region_lane_inputs[k][lane].swap(input_of(k, r.subcalls[c0].ret0_word), input_of(k, r.subcalls[c1].ret0_word));
+        lie.region_lane_inputs[k][lane].swap(input_of(k, subcalls(r)[c0].ret0_word), input_of(k, subcalls(r)[c1].ret0_word));
         rejected(&lie);
 
         // A dropped activation: a called lane run again disabled (`en = 0`, so its own effects take
         // their disabled values and it holds its rows), with the record its caller reads otherwise
         // unchanged.
         let (k, lane, c) = calls[0];
-        let sc = prog.regions[k].subcalls[c];
+        let sc = subcalls(&prog.regions[k])[c];
         let call = lane_words(k, lane);
         let callee = call[sc.callee_word] as usize;
         let cr = &prog.regions[callee];
@@ -3380,8 +3390,8 @@ mod tests {
         lie.statement.arg0 = far;
         let lane = r0.jit.eval_1_vec(&lie.region_lane_inputs[0][root_lane]);
         assert!(r0.system.eval_check(&lane), "the root lane still holds its rows");
-        let port = r0.arena_ports[0];
-        assert_eq!((lane[port.en_word], lane[port.addr_word]), (u64::MAX, far));
+        let port = &r0.arena_ports[0];
+        assert_eq!((lane[port.en_word], lane[port.addr_word.unwrap()]), (u64::MAX, far));
 
         let tbl = prog.assemble_plain_table(&lie, false).unwrap();
         let forged = prog.prove_plain_table_binpcs(&lie.statement, tbl, BinTarget::Classical128, [9; 32]).unwrap();
@@ -3417,9 +3427,8 @@ mod tests {
             lane
         };
         let honest_lane = eval(&exec.region_lane_inputs[0][0]);
-        let port = caller
-            .subcalls
-            .iter()
+        let port = subcalls(caller)
+            .into_iter()
             .find(|sc| honest_lane[sc.en_word] == u64::MAX && honest_lane[sc.callee_word] == 1)
             .expect("the root lane calls branch_even");
         let ret_input = caller.jit_inputs.iter().position(|&w| w == port.ret0_word).expect("ret0 is an oracle input");
@@ -3432,9 +3441,8 @@ mod tests {
         lie.region_lane_inputs[0][0][ret_input] = 999;
         let after_branch = eval(&lie.region_lane_inputs[0][0]);
         assert_eq!(after_branch[port.ret0_word], 999);
-        let next = caller
-            .subcalls
-            .iter()
+        let next = subcalls(caller)
+            .into_iter()
             .find(|sc| after_branch[sc.en_word] == u64::MAX && after_branch[sc.callee_word] == 3)
             .expect("the root lane calls countdown_loop");
         let rerun = prog
@@ -3498,9 +3506,23 @@ mod tests {
             for obl in [false, true] {
                 let e = load_entry_system(rm, obl);
                 assert!(e.sys.validate().is_ok());
+                assert_eq!(e.arena_ports.len(), if rm == StateRootMode::ArenaHashPtr { 2 } else { 0 });
             }
         }
-        // Verify all 7 Lean-emitted SVB2 region books load & validate cleanly.
+        // An entry artifact read for another mode, or cut short, is refused.
+        assert!(decode_entry(ENTRY_RETWORD_PLAIN_SEMENTRY, StateRootMode::ArenaHashPtr, false).is_err());
+        assert!(decode_entry(ENTRY_RETWORD_PLAIN_SEMENTRY, StateRootMode::RetWord, true).is_err());
+        let n = ENTRY_ARENAHASH_PLAIN_SEMENTRY.len();
+        assert!(decode_entry(&ENTRY_ARENAHASH_PLAIN_SEMENTRY[..n - 4], StateRootMode::ArenaHashPtr, false).is_err());
+        // A region book whose last hash port is short of a word is refused by its shape.
+        let book = LAZY_MERKLE_LOOP_SEMBOOK;
+        let mut cut = book.to_vec();
+        let k = cut.len() - 4 * 12 - 4;
+        cut[k..k + 4].copy_from_slice(&11u32.to_le_bytes());
+        cut.truncate(cut.len() - 4);
+        let err = format!("{:?}", SemVmProgram::from_lean_book_bytes(&cut).unwrap_err());
+        assert!(err.contains("hash port of the wrong shape"), "{err}");
+        // Verify all 7 Lean-emitted SVB3 region books load & validate cleanly.
         assert_eq!(SemVmProgram::embedded_recursive_tree().unwrap().regions.len(), 3);
         assert_eq!(SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).unwrap().regions.len(), 1);
         let disp = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
@@ -3511,7 +3533,7 @@ mod tests {
         assert_eq!(SemVmProgram::embedded_oblivious_branch_and_loop().unwrap().regions.len(), 4);
         assert_eq!(SemVmProgram::embedded_secret_trip_count_oblivious().unwrap().regions.len(), 2);
 
-        // Negative controls: truncated SVB2, bad magic, and tampered WPRG byte rejected.
+        // Negative controls: truncated SVB3, bad magic, and tampered WPRG byte rejected.
         assert!(SemVmProgram::from_lean_book_bytes(&GUARDED_TRAP_SEMBOOK[..GUARDED_TRAP_SEMBOOK.len() - 1]).is_err());
         let mut bad_magic = GUARDED_TRAP_SEMBOOK.to_vec();
         bad_magic[0] ^= 0xFF;

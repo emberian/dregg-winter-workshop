@@ -81,15 +81,15 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
 
     for r in &prog.regions {
         println!(
-            "  region {:<16} lane {:>4} words ({} used), {} rows (padded {}): {} subcall ports, {} arena ports, {} hash ports",
+            "  region {:<16} lane {:>4} words ({} used), {} rows (padded {}): {} exec ports, {} arena ports, {} hash ports",
             r.name,
             1usize << r.system.transparent_word_vars(),
             r.system.word_count,
             r.system.num_rows(),
             1usize << r.system.transparent_row_vars(),
-            r.subcalls.len(),
+            r.exec_ports.len(),
             r.arena_ports.len(),
-            r.hash_ops.len()
+            r.hash_ports.len()
         );
     }
 

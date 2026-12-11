@@ -409,9 +409,9 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     // first arena port of `eval_tree` lane 0, which reads the root's cons cell).
     {
         let r0 = &tree_prog.regions[0];
-        let port = r0.arena_ports[0];
+        let fst_word = r0.arena_ports[0].val_words[0];
         let mut tbl = tree_prog.assemble_plain_table(&tree_exec, false).unwrap();
-        tbl.flip_region_word_bit(r0, 0, port.fst_word, 11);
+        tbl.flip_region_word_bit(r0, 0, fst_word, 11);
         let rejected = match tree_prog.prove_plain_table_binpcs(&tree_exec.statement, tbl, BinTarget::Classical128, [0x5b; 32]) {
             Err(_) => true,
             Ok(bp) => tree_prog.verify_binpcs(&tree_exec.statement, BinTarget::Classical128, &bp).is_err(),
@@ -448,7 +448,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     {
         let mut tbl = merkle_prog.assemble_plain_table(&m_exec, false).unwrap();
         let r0 = &merkle_prog.regions[0];
-        tbl.flip_region_word_bit(r0, 0, r0.hash_ops[0].in_words[4], 5);
+        tbl.flip_region_word_bit(r0, 0, r0.hash_ports[0].val_words[4], 5);
         let res = merkle_prog.prove_plain_table_binpcs(
             &m_exec.statement,
             tbl,
@@ -906,7 +906,7 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
 
     // Public `CondSClkEnvelope` with an explicit `EnvelopeBucket` ceiling of `32` fuel units!
     let bucket = EnvelopeBucket::new(32);
-    let envelope = CondSClkEnvelope::new(vec![0, 3], Some(ArenaShape { log_k: 2, log_n: 1 }), None)
+    let envelope = CondSClkEnvelope::new(vec![0, 3], Some(ArenaShape { log_k: 2 }), None)
         .with_fuel_bucket(bucket);
 
     // Quantized public statements are BIT-IDENTICAL across both secret trip counts!
@@ -977,8 +977,8 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let rejected_by = |e: panzk_zkvm::sem_vm::SemVmError| format!("{e:?}");
     // An arena cell that a port reads, changed after the execution.
     let mut lie = exec.clone();
-    let (addr, _) = lie.arena_queries[0];
-    lie.arena_words[addr] ^= 1 << 17;
+    let (cell, _) = lie.arena_queries[0];
+    lie.arena_words[2 * cell as usize] ^= 1 << 17;
     let p = merkle_prog.prove_zk(&lie, BinZkProfile::Everyday80, [0x62; 32]).unwrap();
     let err = rejected_by(merkle_prog.verify_zk(&lie.statement, BinZkProfile::Everyday80, &p).unwrap_err());
     assert!(err.contains("arena_link"), "{err}");
@@ -1011,8 +1011,7 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
     let lanes: Vec<usize> = big.activation_counts.iter().map(|&n| n.max(1).next_power_of_two().trailing_zeros() as usize).collect();
     let mut log_k = big.arena_words.len().next_power_of_two().trailing_zeros() as usize;
     log_k += log_k % 2;
-    let log_n = big.arena_queries.len().next_power_of_two().trailing_zeros() as usize;
-    let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k, log_n }), None);
+    let envelope = CondSClkEnvelope::new(lanes, Some(ArenaShape { log_k }), None);
     let pa = tree_prog.prove_zk_oblivious(&small, &envelope, BinZkProfile::Everyday80, [0x64; 32]).unwrap();
     let pb = tree_prog.prove_zk_oblivious(&big, &envelope, BinZkProfile::Everyday80, [0x65; 32]).unwrap();
     let (la, lb) = (pa.arena_link.as_ref().unwrap(), pb.arena_link.as_ref().unwrap());
