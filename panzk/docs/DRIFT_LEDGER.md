@@ -219,7 +219,7 @@ heap, and of `pre_root`, to something public. The `sem_vm.rs` module doc's "writ
   becomes "`post_root` is the book's function of the state committed by `pre_root`", which is what
   the settle mux presumes. Cost: entry +4 arena ports and about 5 rows; one Keccak-p per input node
   read (the Merkle book already pays it; the tree evaluator would go from 0 to one per node).
-  Touches `entryCircuit` (Lean), the entry layout duplicated in `sem_vm.rs` (V2-4), and the books.
+  Touches `entryCircuit` (Lean) and its emitted layout and ports (`SVE1`), and the books.
 * **C. Public input part.** With multi-part `LinkTarget`s (pointer-link section 5), the arena
   becomes two parts: a public part whose words the verifier knows and whose multilinear value it
   computes itself (`O(n_in)` verifier work, no hashing), and the witness part for allocations.

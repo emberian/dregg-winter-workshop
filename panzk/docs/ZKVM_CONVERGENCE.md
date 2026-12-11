@@ -132,7 +132,8 @@ until the conditions in `ZKVM_INVENTORY.md` section 5 hold.
   output (V2-12). Same for `prefix_spine_d4.slbc`, which is on chain and has no regenerate path
   (S-8), and for the ZkHol/ZkLean emitter mains (make them `lean_exe`s).
 - `SVB1` carries the preamble and entry layouts (V2-3, V2-4), so Rust reads positions instead of
-  restating them. Add a Lean `decodeSemBook` and **`decodeSemBook_encode`**, matching the WPRG
+  restating them. (Done 2026-12-11: `SVB3` carries each region's ports, `SVE1` the entry's layout
+  and ports.) Add a Lean `decodeSemBook` and **`decodeSemBook_encode`**, matching the WPRG
   treatment.
 - Fix the docstrings and notes: V2-1 (`compileSemRegion`), V2-2, V2-7, V1-10, V1-11, S-9.
 - Merge `ShiftOp` tag 8 into `WordCompile.ShiftOp` (V2-10) so `decodeWordCircuitWprg_encode`

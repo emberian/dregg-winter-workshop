@@ -469,8 +469,29 @@ call port reads it.
     lane's `en` (`SemReg.compile_call_en`, `SemVmFuelDescent.books_call_en`).
   * The lane's `en` is a mask (the preamble row `en = en sar 63`).
   * The gap protection needs a column that no enabled port can set to zero: `en = !0`.
-* Semantics are relative to the committed arena: `evalProc`'s program reads the arena the arena
-  link fixes. It is not bound to `pre_root` or write-once (drift V2-8).
+* Semantics are relative to the committed arena: a book's semantics (`SemVmRefine.BookSem`) is
+  over any heap the arena ports agree with. It is not bound to `pre_root` or write-once (drift
+  V2-8).
+
+**What an accepted trace means (`SemVmRefine`, 2026-12-11).**
+* `evalSrc`: a source program's meaning, a pure function of `(arg0, arg1, fuel_in)` and the
+  replies to its queries (calls, arena reads, allocations, sponge instances), returning
+  `(ret0, fuel_out, status)` and the log of queries with their replies.
+* `compile_refines`: for every source program, every assignment satisfying its compiled circuit
+  with `en = !0` is an evaluation: the lane's `ret0`, `fuel_out`, `status` words are the
+  evaluator's on the replies its enabled ports hold, and its log is exactly those ports in order.
+* `ExecLookup.exec_lookup_derives`: the exec link argument for any record type and any relational
+  region semantics; `exec_lookup_lane_sound` (`TreeRun`, `evalProc`) is now its deterministic
+  instance (`derives_evalProc`).
+* `book_sound`, `entry_sound`: if every lane satisfies its circuit, every enabled exec port's
+  words are a lane's record, every enabled arena port reads one heap, and every enabled hash port
+  is a sponge instance, then every enabled lane's and the entry's record derives in the book's
+  big-step semantics. The semantics is a relation: an allocation may return any cell holding its
+  pairs, so there is no `evalProc` to equal.
+* The ports these hypotheses name are the ones Lean emits (`SVB3`, `SVE1`) and Rust loads.
+* Teeth: `tooth_book_sound_satisfiable` (a two-lane trace meets every hypothesis),
+  `tooth_heap_load_bearing` (a lane reading `999` where the heap holds `0` satisfies its circuit
+  and is outside the semantics).
 
 **Strict fuel descent in the regions (`SemVmFuelDescent`).**
 * `SemReg.compile_calls_fuel_strict`: for any source program, any `1 ≤ cost`, and any
@@ -483,8 +504,8 @@ call port reads it.
   and for Lean-emitted books that field and the circuit's constant come from the same `SemSrc`.
 
 **Still open.**
-* The abstraction from a region circuit to `TreeRun` (the circuit computes the `RegionTree`) is
-  not mechanised. It is assumed here, as `TreeExec` was in `ActivationChannel`.
+* The link soundness, the heap, and the sponge circuit's soundness are the hypotheses of
+  `book_sound`; they are not composed with the `dsig-slab` lookup theorems into one statement.
 * The masked sum-check's soundness and the hiding argument are not modelled.
 
 ## 9. The prover reads the target as bits (2026-12-11)
