@@ -332,3 +332,218 @@ Historical 32-byte prototype measurements on a 32-core EPYC build server (`--rel
 | P-256 ECDSA-A shared | — | **831,369 B** | — | 416,016 B (50.0%) | 60.3 s / 106 ms | — |
 | ML-DSA-65 `residue` | 1,760,030 B | **1,077,445 B** | **-38.8%** | 536,647 B | 26.4 s / 128 ms | 1,439 MiB |
 | ML-DSA-65 `verify` | 2,055,324 B | **1,352,415 B** | **-34.2%** | 805,674 B (-44.3% WHIR) | 61.0 s / 172 ms | 4,649 MiB (was 5,712 MiB) |
+
+## 9. `BinPcs`: the shape of the transparent opening (2026-12-11)
+
+`dsig-binfield`'s transparent opening (`pcs.rs`) had one shape at every size: rate 1/4, a uniform
+fold of 3, `2^6` final coefficients, no grinding. Under its accounting, which does not change here
+(unique-decoding radius, `2^64` query budget, `Classical128` and `Qrom128`), the shape is now
+chosen per size and target by a calculator and a rule, written to a table, and pinned in Lean.
+`BinPcsParams::for_target` still returns the legacy shape; switching it to the table is a separate
+step, because it changes every digest pinned to today's bytes.
+
+**Code.** `src/accounting.rs`: the accounting and the expected-size helpers, shared by the
+transparent and the hiding opening (`zk_basefold.rs` carried its own copy of the constants and of
+the Octopus estimate; it now calls these, with its numerics unchanged: the `sem_vm_bus_profile`
+digests of `tree 10` and `merkle 512`, hiding and transparent, are identical before and after).
+`src/pcs_plan.rs`: `best_schedule` (for a rate and a grinding level, the folds and final size with
+the fewest expected bytes, by a shortest path over stages), `BinPlan`, `plan`, and
+`BinPcsParams::from_row` / `from_plan`, which build parameters from a row's integers. `src/pcs_plan_rows.rs`
+and `lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` are generated together by
+`examples/binpcs_plan_table.rs write` from the measurements in `examples/binpcs_plan_table.tsv`.
+
+### The size formula
+
+`BinPcsProof::to_bytes` writes, for `K` claims, `S` stages, `w = bit_vars - 6` word variables,
+final size `2^F`, stage folds `f_i`:
+
+    24 + 12 S                      (u32 lengths)
+    + 2560 K                       (64 lane values of 40 B per claim)
+    + 80 w + 40                    (ring-switching sum-check, two values a round; p_eval)
+    + 80 (w - F)                   (BaseFold sum-check)
+    + 50 (S - 1) + 40 * 2^F        (inner roots; final coefficients)
+    + sum_i u_i 2^(f_i) s_i        (opened fibers; s_0 = 8 B, s_i = 40 B after)
+    + 50 sum_i b_i                 (Merkle siblings)
+    + 12 [nonce != 0]              (grinding trailer)
+
+with `u_i` the distinct fibers opened in stage `i` and `b_i` the siblings of its tree.
+`BinPcsParams::proof_bytes` is this formula, itemized (`ProofBytes`); it equals `to_bytes().len()`
+on every proof made in the measurements below (all 180 size, target and shape combinations, every
+repetition, asserted) and in `pcs_plan::tests`. `expected_proof_bytes` puts in the expectations:
+the `q` queries are uniform with replacement on stage 0's fiber index and stay uniform after each
+shift, so `E u_i = N_i (1 - (1 - 1/N_i)^q)` on `N_i = 2^(d0 - f_0 - ... - f_i)` leaves, and the
+Octopus siblings are summed per level. Against real proofs it is within -2.3% .. +1.1% (mean
+0.5%, 176 proofs); `opened_counts_match_merkle_open_and_their_expectation` checks the per-stage
+counts against `MerkleTree::open` and the expectation against 400 sampled query sets.
+
+Where the bytes are, `2^25` bits, `Classical128` (expected bytes):
+
+| | legacy (1/4, `[3,3,3,3,1]`, 6, 0 bits) | row (1/16, `[6,3]`, 10, 18 bits) |
+|---|---|---|
+| lane values, sum-checks, roots, framing | 5,444 | 4,938 |
+| final coefficients | 2,560 | 40,960 |
+| fibers per stage | 18,166 / 90,489 / 87,811 / 69,806 / 13,741 | 97,721 / 60,767 |
+| siblings per stage | 127,294 / 84,854 / 43,517 / 9,754 / 3,485 | 81,542 / 53,037 |
+| total | 556,922 | 338,978 |
+
+The legacy shape pays for stages whose trees are nearly fully opened: at 284 queries the last
+two stages open most of their 512 and 256 fibers, and each inner stage repeats the 40-byte
+symbols of the whole query set. A wide first fold (stage-0 symbols are 8 bytes), two or three
+stages and a final size of `2^10..2^11` remove most of that.
+
+Siblings are shared within a tree (one Octopus frontier per stage, `MerkleTree::open`) and not
+across stages, which are different trees. A cap does not shrink a single Octopus opening
+(section 2 of `explore-pcs-merkle.md`: it sends `2^c` digests where the frontier above depth `c`
+sends at most `2^c - 1`). What is left on the table is in the protocol, not the shape: each inner
+stage's opened fibers contain the values the verifier has just computed by folding the previous
+stage (the hiding opening elides them), and the ring-switching sum-check runs beside BaseFold's
+(the hiding opening runs one). By the formula, at the rows: elision saves 2.3-3.4% at `2^24..2^28`
+(nothing at `2^20`, one stage) and fusion `80 w + 40` bytes (0.25-1%); on the legacy shape
+elision would have been 6.6-10.9%.
+
+### What each knob costs (bb2, 8 threads, release, `-C target-cpu=native`)
+
+Measured per size `2^13..2^30` and target: the legacy shape and the byte-optimal shape of each rate
+without grinding (commit and open, verify; least of 15/7/3 runs, each verify the least of 9). The
+front at four sizes (bytes relative to legacy by the calculator; times relative to legacy as
+measured at that size):
+
+| size | target | rate | expected bytes / legacy at grind 0 / 16 / 20 / 24 | prover / legacy (grind 0) | verifier / legacy |
+|---|---|---|---|---|---|
+| 2^20 | Classical128 | legacy 1/4, fold 3, final 6 | 211,475 B | 10.5 ms | 0.92 ms |
+| | | 1/2 `1:4:10:0` | 0.636 / 0.614 / 0.608 / 0.601 | 0.68 | 0.87 |
+| | | 1/4 `2:5:9:0` | 0.583 / 0.552 / 0.544 / 0.536 | 0.86 | 0.85 |
+| | | 1/8 `3:5:9:0` | 0.573 / 0.542 / 0.534 / 0.525 | 1.13 | 0.90 |
+| | | 1/16 `4:5:9:0` | 0.590 / 0.555 / 0.548 / 0.540 | 1.41 | 1.09 |
+| 2^20 | Qrom128 | legacy 1/4, fold 3, final 6 | 259,471 B | 10.4 ms | 1.10 ms |
+| | | 1/2 `1:4:10:0` | 0.594 / 0.587 / 0.585 / 0.583 | 0.72 | 0.86 |
+| | | 1/4 `2:4:10:0` | 0.556 / 0.548 / 0.546 / 0.544 | 0.87 | 0.83 |
+| | | 1/8 `3:4:10:0` | 0.565 / 0.555 / 0.553 / 0.551 | 0.96 | 0.98 |
+| | | 1/16 `4:4:10:0` | 0.592 / 0.582 / 0.580 / 0.577 | 1.40 | 1.34 |
+| 2^24 | Classical128 | legacy 1/4, fold 3, final 6 | 474,034 B | 106.9 ms | 1.71 ms |
+| | | 1/2 `1:5,2:11:0` | 0.905 / 0.855 / 0.841 / 0.826 | 0.62 | 1.19 |
+| | | 1/4 `2:5,3:10:0` | 0.705 / 0.661 / 0.650 / 0.639 | 0.86 | 0.91 |
+| | | 1/8 `3:5,3:10:0` | 0.659 / 0.618 / 0.608 / 0.597 | 1.18 | 0.96 |
+| | | 1/16 `4:5,3:10:0` | 0.659 / 0.616 / 0.607 / 0.597 | 1.46 | 1.19 |
+| 2^24 | Qrom128 | legacy 1/4, fold 3, final 6 | 605,872 B | 102.0 ms | 2.17 ms |
+| | | 1/2 `1:5,2:11:0` | 0.872 / 0.854 / 0.850 / 0.846 | 0.66 | 1.16 |
+| | | 1/4 `2:5,3:10:0` | 0.699 / 0.684 / 0.680 / 0.676 | 1.04 | 0.88 |
+| | | 1/8 `3:5,3:10:0` | 0.656 / 0.640 / 0.637 / 0.634 | 1.22 | 0.91 |
+| | | 1/16 `4:5,3:10:0` | 0.658 / 0.642 / 0.639 / 0.635 | 1.60 | 1.08 |
+| 2^25 | Classical128 | legacy 1/4, fold 3, final 6 | 556,922 B | 201.2 ms | 2.02 ms |
+| | | 1/2 `1:5,3:11:0` | 0.939 / 0.885 / 0.870 / 0.856 | 0.69 | 1.11 |
+| | | 1/4 `2:5,3:11:0` | 0.727 / 0.682 / 0.670 / 0.658 | 0.74 | 0.96 |
+| | | 1/8 `3:6,3:10:0` | 0.667 / 0.624 / 0.613 / 0.602 | 1.12 | 0.97 |
+| | | 1/16 `4:6,3:10:0` | 0.658 / 0.614 / 0.604 / 0.594 | 1.20 | 1.14 |
+| 2^25 | Qrom128 | legacy 1/4, fold 3, final 6 | 715,940 B | 202.6 ms | 2.59 ms |
+| | | 1/2 `1:5,3:11:0` | 0.915 / 0.895 / 0.890 / 0.886 | 0.72 | 1.08 |
+| | | 1/4 `2:5,3:11:0` | 0.705 / 0.691 / 0.687 / 0.683 | 0.84 | 0.90 |
+| | | 1/8 `3:5,3:11:0` | 0.658 / 0.643 / 0.640 / 0.637 | 1.17 | 1.01 |
+| | | 1/16 `4:5,3:11:0` | 0.655 / 0.641 / 0.637 / 0.634 | 1.17 | 1.34 |
+| 2^28 | Classical128 | legacy 1/4, fold 3, final 6 | 818,177 B | 888.2 ms | 2.85 ms |
+| | | 1/2 `1:5,3,3:11:0` | 1.054 / 0.986 / 0.968 / 0.948 | 0.76 | 1.16 |
+| | | 1/4 `2:6,3,3:10:0` | 0.765 / 0.711 / 0.698 / 0.684 | 0.81 | 0.93 |
+| | | 1/8 `3:6,3,3:10:0` | 0.691 / 0.644 / 0.632 / 0.619 | 1.03 | 0.91 |
+| | | 1/16 `4:6,3,3:10:0` | 0.678 / 0.630 / 0.619 / 0.608 | 1.50 | 1.03 |
+| 2^28 | Qrom128 | legacy 1/4, fold 3, final 6 | 1,065,548 B | 870.6 ms | 3.68 ms |
+| | | 1/2 `1:5,3,3:11:0` | 1.039 / 1.015 / 1.008 / 1.003 | 0.77 | 1.15 |
+| | | 1/4 `2:6,3,3:10:0` | 0.764 / 0.746 / 0.741 / 0.736 | 0.84 | 0.92 |
+| | | 1/8 `3:6,3,3:10:0` | 0.692 / 0.674 / 0.671 / 0.667 | 1.07 | 0.88 |
+| | | 1/16 `4:6,3,3:10:0` | 0.680 / 0.663 / 0.659 / 0.655 | 1.49 | 0.97 |
+
+Rate is the prover's knob: commit and the first folds scale with the codeword. Rate 1/8 costs
+0.96-1.26x of legacy at `2^20..2^30` once its first fold is 5-6 (stage 0's tree has 4-8x fewer
+nodes than at fold 3), against 1.8-2.5x at `2^13..2^18`; rate 1/16 costs 1.2-1.9x from `2^19`.
+Later folds and the final size move bytes, not time. The verifier stays at 0.8-1.3x of legacy for
+rates 1/2..1/8 (rate 1/16 reaches 1.9x at some sizes); a larger final size adds a
+`2^(F + r)`-point evaluation that is still under a millisecond.
+
+Grinding, the nonce search alone (64 transcripts, mean / largest, ms):
+
+| bits | 8 | 12 | 16 | 18 | 20 | 22 | 24 |
+|---|---|---|---|---|---|---|---|
+| mean | 0.26 | 1.39 | 1.63 | 3.93 | 15.7 | 61.8 | 261 |
+| largest | 0.57 | 1.71 | 5.81 | 18.6 | 53.7 | 258 | 1426 |
+
+Classically `g` bits remove `g / 0.678` queries at rate 1/4 (`g / 0.83` at 1/8); under QROM only
+`g / 2` bits are credited. 20 bits buy about 3-4% of the bytes classically and 1-1.5% in the QROM.
+
+### The rule and the table
+
+Per size and target: the fewest expected bytes among shapes whose prover time is at most 1.25x
+the legacy shape's and whose verifier time is at most 1.25x (`MAX_SLOWDOWN` in the generator;
+the legacy shape always qualifies). A rate is admitted by its measured ratios, the median over the
+three measured sizes nearest (single-size timings swing by tens of percent on a shared box); a
+grinding level by that prover time plus the mean nonce search. Sizes above `2^30` take `2^30`'s
+verdicts, which admits no more grinding than at `2^30` (legacy prover time grows, the search does
+not).
+
+The result, 99 rows (`2^13..2^64` classical, `2^13..2^59` QROM, every size the legacy shape
+accepted). Classical: rate 1/2 at `2^13..2^18`, 1/4 at `2^19..2^23`, 1/8 at `2^24` and
+`2^27..2^63`, 1/16 at `2^25..2^26`, 1/4 at `2^64` (rate 1/8 is infeasible there). QROM: 1/2 at
+`2^13..2^19`, 1/4 at `2^20`, 1/8 at `2^21..2^58`, 1/4 at `2^59`. First fold 4-7, final
+`2^9..2^11` from `2^17` up. Grinding: none below `2^16`, 8-16 bits at `2^16..2^19`, 16-20 bits at
+`2^20..2^26`, 22 bits at `2^26..2^29` (`2^27..2^29` classical), 24 bits from `2^30`. Expected bytes
+against legacy:
+
+| size | `Classical128` | `Qrom128` |
+|---|---|---|
+| `2^16` | 47,320 -> 22,402 (-52.7%) | 51,217 -> 22,632 (-55.8%) |
+| `2^20` | 211,475 -> 115,904 (-45.2%) | 259,471 -> 141,823 (-45.3%) |
+| `2^24` | 474,034 -> 290,106 (-38.8%) | 605,872 -> 386,757 (-36.2%) |
+| `2^25` | 556,922 -> 338,978 (-39.1%) | 715,940 -> 458,052 (-36.0%) |
+| `2^28` | 818,177 -> 510,709 (-37.6%) | 1,065,548 -> 712,498 (-33.1%) |
+| `2^30` | 1,010,735 -> 645,869 (-36.1%) | 1,324,571 -> 910,782 (-31.2%) |
+| `2^40` | 2,289,343 -> 1,460,223 (-36.2%) | 3,049,255 -> 2,104,908 (-31.0%) |
+
+Re-measured beside legacy (bytes exact; least of 7 runs, 3 at `2^28`): `2^25` classical
+558,500 -> 339,190 B, prover 189 -> 201 ms, verifier 2.02 -> 2.20 ms; `2^25` QROM 721,544 ->
+457,766 B, 180 -> 133 ms; `2^28` classical 823,792 -> 509,862 B, 907 -> 1,010 ms; `2^28` QROM
+1,059,856 -> 715,364 B, 846 -> 915 ms. The least of a few runs understates a grinding shape's
+mean less than its spread: at `2^20` classical the 18-bit row's open took 7.8 and 11.5 ms (least
+of 15, two runs) against 6.5 without grinding.
+
+`dsig-sheetpan`'s step opening (`2^26`, `Classical128`, rate 1/8, `[6,4]`, final 10, 26 bits)
+keeps its explicit schedule: its recursion circuit is laid out for it, and the table's `2^26`
+classical row is a different shape (rate 1/16, `[6,3]`, final 11, 20 bits).
+
+### Floating point
+
+`build_params` finds the least query count with `f64` `log2` and `exp2`, which Rust does not
+promise bit-identical across platforms, and the verifier rebuilds its parameters. The table carries
+every integer the wire depends on, `from_row` builds the parameters from them without a search, and
+`canonical` returns a table row's own parameters for a table shape, so nothing wire-relevant is
+decided in floating point at run time on the table path. The `f64` accounting stays a checked
+bound: `every_row_is_the_accountings_least_query_count` requires the search to give each row's
+count and one fewer to fall short. Measured margins over all 99 rows: the level at the row's count
+is at least 0.034 bits above 128, and one query fewer at least 0.0022 bits below, many orders above
+any ulp-level disagreement; so the legacy search did not in fact disagree across platforms at these
+shapes, and the table removes the question. Shapes outside the table (sheetpan's, tests) are still
+sized by the search.
+
+The hiding opening (`ZkBaseFoldParams::new`) searches schedules by `f64` estimated bytes in its
+constructor, on every construction, prover and verifier. Over its default domain (`2^10..2^54`, both
+profiles, rate 1/8, 20 bits) the least relative gap between the chosen schedule's estimate and the
+next is 3.4e-4, and the query count's level is at least 0.20 bits above target and one query fewer
+at least 0.34 bits below. Its trace parameters (`ZkBaseFoldTraceParams`) depend on `blind_words`
+and `num_masks` and were not enumerated. Making it table-driven too would key the table by
+`(code_word_vars, pad_vars, num_trees, profile)`; not done here.
+
+### Lean
+
+`Dsig/ConcreteSecurity/BinPcsPlan.lean` states the accounting over exact fractions through the
+definitions `Dsig.Spine` already had for the uniform-fold shapes (`binPcsRbrErrorPow` with 1024
+claims, `classicalRomEnvelope`, `qromEnvelope` with `Row.challengeRounds`, the same function of the
+shape as `BinPcsParams::challenge_rounds_of`), and `rows_secure`: every row that `meets` has
+`U.rom` or `U.qrom` at most `2^-128` for every `U` under three named hypotheses
+(`RbrAsAnalysed`, `QromEnvelope`, `RomEnvelope`), which `accounting_satisfies` shows jointly
+satisfiable. The generated `BinPcsShipped.lean` proves `shippedRows_meet` (every row is a valid shape
+meeting its target) and `shippedRows_tight` (one query fewer misses it) by `decide +kernel` over the
+list, so a regenerated table needs no hand proof; `tests/lean_binpcs_plan.rs` requires its pinned
+lines to equal the Rust table row for row, `k` included. The opening's verifier model
+(`binPcs_opening_sound`) covers uniform folds with `2^6` final coefficients only; for the rows'
+schedules the round-by-round bound is the hypothesis `RbrAsAnalysed`.
+
+When the two sum-checks are fused, `challenge_rounds_of` and `Row.challengeRounds` both lose the
+`w` term, the QROM counts may move, and `binpcs_plan_table write` regenerates both files from the
+same measurements.
