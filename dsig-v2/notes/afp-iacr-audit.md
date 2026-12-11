@@ -116,8 +116,8 @@ Every apex theorem below is checked at compile time via `#guard_msgs in #audit_i
 [IACR-AUDIT PASS] Dsig.Emit.MlDsa.mlDsa65_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
 
 -- Dsig/Spine/Batch.lean
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.uniform_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
 ```
 

@@ -93,16 +93,31 @@ accounting it has 86.8 RBR bits and 22.8 bits against `2^64` queries; it is not 
 `Classical128` and 752,145 B at `Qrom128`; `merkle 512` 361,091 B against 575,175 B.
 
 Separately from the policy, the shape of the opening. [read] Every caller that is handed a target
-goes through `BinPcsParams::for_target`, which still returns the legacy shape: rate 1/4, a
-uniform fold of 3, `2^6` final coefficients, no grinding, at every size (its query counts are
-pinned in Lean by `Dsig.Spine.Batch`, `deployed_binPcs_qrom128_sound` and
-`deployed_binPcs_classical128_sound`). Beside it there is now a plan table chosen under the same
-policy (`dsig-binfield/src/pcs_plan.rs`, `pcs_plan_rows.rs`, generated with its Lean rows
-`Dsig/ConcreteSecurity/BinPcsShipped.lean` by `examples/binpcs_plan_table.rs`; `notes/explore-pcs.md`
-section 9). [measured, bb2, 8 threads] By the size formula it makes the opening 36-40% smaller
-at `Classical128` and 31-36% at `Qrom128` from `2^24` bits up (45-55% at `2^16..2^20`), with
-prover time within 1.25x of the legacy shape and verifier time within 1.25x. The table is not
-read by `for_target` yet; reading it changes every digest pinned to today's bytes.
+goes through `BinPcsParams::for_target`. Until 2026-12-11 it returned one shape at every size
+(rate 1/4, a uniform fold of 3, `2^6` final coefficients, no grinding); it now returns the plan
+table's row (`dsig-binfield/src/pcs_plan.rs`, `pcs_plan_rows.rs`, generated with its Lean rows
+`Dsig/ConcreteSecurity/BinPcsShipped.lean`; `notes/explore-pcs.md` section 9): per size and
+target, the fewest expected bytes with prover and verifier time within 1.25x of the old shape at
+8 threads. At the `sem_vm` sizes the rows are rate 1/4..1/16, two or three stages with a first
+fold of 5-6, final `2^10..2^11`, and 18-22 bits of grinding. The old shape stays only as an explicit
+`BinPcsParams::new(_, 2, 3, _)`, for `zk_pcs` (which has neither grinding nor a final size other
+than `2^6`) and for tests; Lean states it as the uniform instance (`uniform_binPcs_*`).
+
+[measured, bb2 (EPYC Milan), release, `-C target-cpu=native`, least of 3, before and after built
+from the same tree] `sem_vm_bus_profile`, transparent proof bytes and prove time:
+
+| workload | table | `Classical128` bytes | `Qrom128` bytes | prove, 8 threads (c / q) | prove, 1 thread (c / q) |
+|---|---|---|---|---|---|
+| `tree 10` | `2^24` | 509,259 -> 318,441 (-37.5%) | 641,813 -> 416,079 (-35.2%) | +2% / +17% | +22% / +25% |
+| `tree 13` | `2^27` | 764,551 -> 491,303 (-35.7%) | 971,355 -> 666,485 (-31.4%) | +3% / +7% | +36% / +39% |
+| `merkle 512` | `2^23` | 503,755 -> 354,345 (-29.7%) | 606,261 -> 419,829 (-30.8%) | -9% / +3% | +10% / +16% |
+| `merkle 4096` | `2^26` | 743,907 -> 504,035 (-32.2%) | 935,911 -> 648,789 (-30.7%) | 0% / +12% | +21% / +10% |
+
+The opening is now 72-95% of the proof instead of 81-97%. The prover pays in the commit (rates
+1/8 and 1/16 encode 2-4x more) and in grinding, which the rule priced at 8 threads: at one thread
+the nonce search alone averages 26 ms at 18 bits, 115 ms at 20 and 480 ms at 22 (8 threads: 7, 25,
+87 ms), so the 1-thread prover is 10-39% slower. Verify times are 2-19 ms before and after; at one
+thread they are within 15% either way.
 
 ## 3. Three dense sum-checks over the table, back to back
 
