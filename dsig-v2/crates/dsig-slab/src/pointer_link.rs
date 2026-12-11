@@ -425,12 +425,12 @@ struct Coins {
 /// The claims on one segment of `vars` variables that share the values `shared` of the block of
 /// variables `lo .. lo + shared.len()`. Each claim gives the other variables (the `lo` below the
 /// block, then those above it) and a value.
-struct SegClaims {
-    seg: SegId,
-    vars: usize,
-    lo: usize,
-    shared: Vec<BinExt>,
-    claims: Vec<(Vec<BinExt>, BinExt)>,
+pub(crate) struct SegClaims {
+    pub(crate) seg: SegId,
+    pub(crate) vars: usize,
+    pub(crate) lo: usize,
+    pub(crate) shared: Vec<BinExt>,
+    pub(crate) claims: Vec<(Vec<BinExt>, BinExt)>,
 }
 
 impl SegClaims {
@@ -925,7 +925,7 @@ impl PointerLinkCo {
     }
 
     /// `m`: the segment's [`fold_shared`] at the claims' shared block, when the caller has it.
-    fn prove_batch(table: &Bits<'_>, g: &SegClaims, m: Option<Vec<BinExt>>, t: &mut BinTranscript) -> (ClaimBatchProof, Claim) {
+    pub(crate) fn prove_batch(table: &Bits<'_>, g: &SegClaims, m: Option<Vec<BinExt>>, t: &mut BinTranscript) -> (ClaimBatchProof, Claim) {
         let beta = t.challenge_ext();
         let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
         let mut rounds = Vec::with_capacity(g.free_vars());
@@ -940,7 +940,7 @@ impl PointerLinkCo {
         (ClaimBatchProof { rounds, value: fin[1] }, claim)
     }
 
-    fn verify_batch(layout: &Layout, g: &SegClaims, b: &ClaimBatchProof, t: &mut BinTranscript) -> Result<Claim, PointerLinkError> {
+    pub(crate) fn verify_batch(layout: &Layout, g: &SegClaims, b: &ClaimBatchProof, t: &mut BinTranscript) -> Result<Claim, PointerLinkError> {
         let beta = t.challenge_ext();
         let (x, reduced) =
             verify_rounds(t.inner_mut(), LABEL_BATCH, g.target(beta), &b.rounds, g.free_vars(), 2).ok_or(PointerLinkError::ProofShape)?;
