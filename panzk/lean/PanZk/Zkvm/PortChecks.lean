@@ -1,0 +1,734 @@
+import Dsig.Piop.PointerLinkSound
+import Dsig.Piop.TwistClosedForms
+import Dsig.Tactics.StdAxioms
+
+/-! # `PanZk.Zkvm.PortChecks` — the adjacent and aligned links of `dsig-slab`
+
+`dsig-v2/crates/dsig-slab/src/adjacent_link.rs` (`AdjacentLinkCo`) and
+`dsig-v2/crates/dsig-slab/src/aligned_link.rs` (`AlignedLinkCo`) link a port of lane `u` to a
+record with nothing committed beside the table. Words are compressed as in
+`Dsig.Piop.PointerLink` (`compress`, `coord`, `portDefect`); the Rust's `1 + a` and `P + N` are
+`1 - a` and `N - P` in characteristic 2, and are written that way here.
+
+## 1. Adjacent link: the shift defect
+
+An enabled port of lane `u` claims the record of lane `u + 1`; the last lane's next record is the
+zero tuple (`nextRec`). The shift defect is the lookup defect of `Dsig.Piop.PointerLink` with one
+host and the pointer `u ↦ u + 1` (`shiftDefect`).
+
+* `shift_link_rejects` (and `_next`, `_last`): an enabled port whose tuple differs from
+  `nextRec (u + 1)` makes the defect vanish on at most `(6 + C + m + P) / |S|` of the coins
+  `(τ_b, γ, τ, μ)`. A corollary of `lookup_link_rejects`.
+* `shift_link_complete`: if every enabled port holds the next record, the defect is zero at every
+  coin.
+* `shiftDefect_cube`: the defect is `Σ_u eq(τ, u) · summand(u)`, the summand being the Rust
+  `shift_summand` (`shiftSummand`) of lane `u`'s values (`laneEn`, `lanePort`, `laneNext`), so
+  it is the hypercube sum the degree-3 shift sum-check proves zero.
+* `shift_check_sound`: the shift sum-check composed with the rejection. If an enabled port is
+  wrong, the coins and challenges `(z, ρ)` on which the verifier accepts *and* the values the
+  prover sends at `ρ` are the true ones number at most `((6 + C + m + P) + 3 m) / |S|` of all.
+  As in `Dsig.Spine.ClaimBatch.claim_batch_sound` the true partial sums `Tsum` and round
+  polynomials `G` are hypotheses, tied to the defect at the start (`hinit`) and to
+  `eq(τ, ρ) · shiftSummand` of the true values at the end (`hfinal`).
+
+## 2. The successor relation (the lane batch)
+
+`succEval` is the Rust `successor_eval`:
+`Σ_k Π_{i<k} x_i (1 - y_i) · (1 - x_k) y_k · Π_{i>k} eq(x_i, y_i)`, low bit first.
+
+* `succEval_bits`: on Boolean points it is `[y = x + 1]` (no wrap).
+* `succEval_bits_snd`: at any `ρ` and a Boolean `v`, it is `eq(ρ, v - 1)` (`0` at `v = 0`).
+* `succ_sum`: `N~(ρ) = Σ_v S(ρ, v) f(v)` for `N(u) = f(u + 1)` below the last lane and `0` at
+  it: the identity the lane batch uses for `N_c(ρ)`.
+* `mle_succTab`: `succEval ρ y` is the multilinear extension in `y` of `v ↦ succEval ρ (bits v)`,
+  so the verifier's `S~(ρ, ρ₂)` is the extension the lane batch's last round needs.
+
+## 3. Aligned link
+
+Every lane's port word equals entry `u` of the companion; per column, one value `v` at `(τ_b, ρ)`
+is claimed on both sides (`alignedVal`).
+
+* `aligned_link_rejects`: a lane whose word differs makes the two values agree on at most
+  `(6 + m) / |S|` of the coins `(τ_b, ρ)`.
+* `aligned_link_sound`: for any value the prover sends, both claims hold on at most that
+  fraction; what remains is the claim batch (`claim_batch_sound`).
+
+## 4. Teeth (over `Int`)
+
+`tooth_chain_holds`, `tooth_chain_breaks`, `tooth_last_enabled`, `tooth_last_zero_tuple`,
+`tooth_aligned_swapped`. The last-lane tooth with a zero tuple is accepted: an enabled port at
+the last lane is refused only because the record's `en` word is nonzero.
+-/
+
+namespace PanZk.Zkvm.PortChecks
+
+set_option autoImplicit false
+
+open Dsig.Piop Dsig.Piop.Twist Dsig.Piop.PointerLink CommRingOps LawfulCommRing
+
+/-! ## 0. List and sum helpers -/
+
+section Helpers
+
+variable {R : Type} [LawfulCommRing R]
+
+theorem getD_cons_zero' {α : Type} (a : α) (as : List α) (d : α) : (a :: as).getD 0 d = a := by
+  simp
+
+theorem getD_cons_succ' {α : Type} (a : α) (as : List α) (i : Nat) (d : α) :
+    (a :: as).getD (i + 1) d = as.getD i d := by
+  simp
+
+theorem getD_range_map {α : Type} (P : Nat) (f : Nat → α) (d : α) {p : Nat} (hp : p < P) :
+    ((List.range P).map f).getD p d = f p := by
+  simp [List.getD_eq_getElem?_getD, hp]
+
+/-- `Σ_c γ_c v_c` with the lists read by index. -/
+theorem dot_getD : ∀ (γ l : List R),
+    dotList γ l = sumTo (fun c => mul (γ.getD c zero) (l.getD c zero)) γ.length
+  | [], l => by cases l <;> rfl
+  | g :: gs, [] => by
+    show (zero : R) = _
+    refine (sumTo_eq_zero _ (fun c _ => ?_)).symm
+    simp [LawfulCommRing.mul_zero]
+  | g :: gs, v :: vs => by
+    show add (mul g v) (dotList gs vs) = _
+    rw [List.length_cons, sumTo_succ_left', dot_getD gs vs]
+    simp
+
+end Helpers
+
+section Compress
+
+variable {R : Type} [LawfulIntegralDomain R]
+
+theorem compress_zero (τb : List R) : compress τb 0 = zero := by
+  unfold compress
+  have h : (wordBits 0 : Nat → R) = fun _ => zero := funext fun b => by simp [wordBits, bitVal]
+  rw [h, mle_const]
+
+theorem getD_map_compress (τb : List R) : ∀ (l : List Nat) (c : Nat),
+    (l.map (compress τb)).getD c zero = compress τb (l.getD c 0)
+  | [], _ => by simp [compress_zero]
+  | x :: xs, 0 => by simp
+  | x :: xs, c + 1 => by
+    rw [List.map_cons, getD_cons_succ', getD_cons_succ']
+    exact getD_map_compress τb xs c
+
+theorem coord_sum (τb γ : List R) (C : Nat) (hγ : γ.length = C) (ws : List Nat) :
+    coord τb γ ws = sumTo (fun c => mul (γ.getD c zero) (compress τb (ws.getD c 0))) C := by
+  unfold coord
+  rw [linComb_eq_dot, zero_add, dot_getD, hγ]
+  exact sumTo_congr C (fun c _ => by rw [getD_map_compress])
+
+/-- The port defect, column by column. -/
+theorem portDefect_sum (τb γ : List R) (C : Nat) (hγ : γ.length = C) (e p : List Nat) :
+    portDefect τb γ e p
+      = sumTo (fun c => mul (γ.getD c zero)
+          (sub (compress τb (e.getD c 0)) (compress τb (p.getD c 0)))) C := by
+  unfold portDefect
+  rw [coord_sum τb γ C hγ, coord_sum τb γ C hγ, ← pl_sumTo_sub]
+  exact sumTo_congr C (fun c _ => (LawfulCommRing.mul_sub _ _ _).symm)
+
+end Compress
+
+/-! ## 1. The adjacent link -/
+
+section Shift
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- The record lane `j - 1`'s port must hold: lane `j`'s record below `2^m`, the zero tuple of
+`C` words at `j = 2^m` (the last lane has no next lane). -/
+def nextRec (m C : Nat) (rec : Nat → List Nat) (j : Nat) : List Nat :=
+  if j < 2 ^ m then rec j else List.replicate C 0
+
+/-- The shift defect at the coins `(τ_b, γ, τ, μ)`: one host of `2^m` lanes, `P` ports, pointer
+`u ↦ u + 1` into `nextRec`. -/
+def shiftDefect (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat) (τb γ τ μ : List R) : R :=
+  lookupDefect [m] (fun _ => 0) P en (fun _ u => u + 1) port (nextRec m C rec) τb γ τ μ
+
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem hostPt_one (m : Nat) (τ : List R) (hτ : τ.length = m) : hostPt [m] 0 τ = τ := by
+  unfold hostPt
+  rw [List.take_zero, List.sum_nil, List.drop_zero]
+  exact List.take_of_length_le (by simp [hτ])
+
+/-- **The adjacent link rejects.** If an enabled port of lane `u₀` holds a tuple different from
+`nextRec (u₀ + 1)` (lane `u₀ + 1`'s record, or the zero tuple at the last lane), the shift defect
+vanishes on at most `(6 + C + m + P) · |S|^(n-1)` of the coins in `S^n`,
+`n = 6 + C + m + P`. -/
+theorem shift_link_rejects (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
+    (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hlr : u₀ + 1 < 2 ^ m → (rec (u₀ + 1)).length = C)
+    (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwr : u₀ + 1 < 2 ^ m → ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64)
+    (hbad : nextRec m C rec (u₀ + 1) ≠ port s₀ u₀) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (shiftDefect m P C en port rec ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) := by
+  have hle : (nextRec m C rec (u₀ + 1)).length = C := by
+    unfold nextRec
+    split
+    · exact hlr ‹_›
+    · simp
+  have hwe : ∀ x ∈ nextRec m C rec (u₀ + 1), x < 2 ^ 64 := by
+    unfold nextRec
+    split
+    · exact hwr ‹_›
+    · intro x hx
+      rw [List.eq_of_mem_replicate hx]
+      decide
+  exact lookup_link_rejects S hS [m] (fun _ => 0) P C en (fun _ u => u + 1) port
+    (nextRec m C rec) s₀ u₀ hs (by simp) hu hen hlp hle hwp hwe hbad
+
+/-- A port that differs from the next lane's record. -/
+theorem shift_link_rejects_next (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
+    (hnext : u₀ + 1 < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hlr : (rec (u₀ + 1)).length = C) (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwr : ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64) (hbad : rec (u₀ + 1) ≠ port s₀ u₀) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (shiftDefect m P C en port rec ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) :=
+  shift_link_rejects S hS m P C en port rec s₀ u₀ hs (by omega) hen hlp (fun _ => hlr) hwp
+    (fun _ => hwr) (by unfold nextRec; rw [ite_eq_left hnext]; exact hbad)
+
+/-- An enabled port at the last lane whose tuple is not all zero. -/
+theorem shift_link_rejects_last (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
+    (hlast : u₀ + 1 = 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64) (hbad : port s₀ u₀ ≠ List.replicate C 0) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (shiftDefect m P C en port rec ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) :=
+  shift_link_rejects S hS m P C en port rec s₀ u₀ hs (by omega) hen hlp
+    (fun h => absurd h (by omega)) hwp (fun h => absurd h (by omega))
+    (by unfold nextRec; rw [ite_eq_right (by omega)]; exact fun h => hbad h.symm)
+
+/-- **Completeness.** If every enabled port holds the next record, the shift defect is zero at
+every coin. -/
+theorem shift_link_complete (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat)
+    (hok : ∀ s u, s < P → u < 2 ^ m → en s u ≠ zero → port s u = nextRec m C rec (u + 1))
+    (τb γ τ μ : List R) (hτ : τ.length = m) :
+    shiftDefect m P C en port rec τb γ τ μ = zero := by
+  unfold shiftDefect lookupDefect
+  apply sumTo_eq_zero
+  intro s hs
+  have hz : mle (fun u => mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))) τ
+      = zero := by
+    rw [mle_congr τ (w := fun _ => (zero : R)) ?_, mle_const]
+    intro u hu
+    by_cases he : en s u = zero
+    · show mul (en s u) _ = zero
+      rw [he, LawfulCommRing.zero_mul]
+    · show mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u)) = zero
+      rw [hok s u hs (by rw [hτ] at hu; exact hu) he]
+      unfold portDefect
+      rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
+  rw [hostPt_one m τ hτ]
+  show mul (μ.getD s zero)
+    (mle (fun u => mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))) τ) = zero
+  rw [hz, LawfulCommRing.mul_zero]
+
+/-- The Rust `shift_summand` without `eq(τ, u)`, on the values it ends with: `en` per port, the
+coordinates per port, the next record. `Σ_p μ_p en_p Σ_c γ_c (N_c - P_pc)`. -/
+def shiftSummand (P C : Nat) (γ μ enV : List R) (portV : List (List R)) (nextV : List R) : R :=
+  sumTo (fun p => mul (mul (μ.getD p zero) (enV.getD p zero))
+    (sumTo (fun c => mul (γ.getD c zero)
+      (sub (nextV.getD c zero) ((portV.getD p []).getD c zero))) C)) P
+
+/-- Lane `u`'s `en` per port. -/
+def laneEn (P : Nat) (en : Nat → Nat → R) (u : Nat) : List R := (List.range P).map (fun p => en p u)
+
+/-- Lane `u`'s compressed coordinates per port. -/
+def lanePort (P : Nat) (port : Nat → Nat → List Nat) (τb : List R) (u : Nat) : List (List R) :=
+  (List.range P).map (fun p => (port p u).map (compress τb))
+
+/-- Lane `u`'s compressed next record (`0` at the last lane). -/
+def laneNext (m C : Nat) (rec : Nat → List Nat) (τb : List R) (u : Nat) : List R :=
+  (nextRec m C rec (u + 1)).map (compress τb)
+
+omit [DecidableEq R] in
+/-- **The shift defect is the shift sum-check's hypercube sum**:
+`Σ_u eq(τ, u) · shift_summand(lane u's values)`. -/
+theorem shiftDefect_cube (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat) (τb γ τ μ : List R) (hτ : τ.length = m) (hγ : γ.length = C) :
+    shiftDefect m P C en port rec τb γ τ μ
+      = sumTo (fun u => mul (eqTab τ u) (shiftSummand P C γ μ (laneEn P en u)
+          (lanePort P port τb u) (laneNext m C rec τb u))) (2 ^ m) := by
+  have h0 : shiftDefect m P C en port rec τb γ τ μ
+      = sumTo (fun s => sumTo (fun u => mul (μ.getD s zero) (mul (eqTab τ u)
+          (mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))))) (2 ^ m)) P := by
+    unfold shiftDefect lookupDefect
+    apply sumTo_congr
+    intro s _
+    rw [hostPt_one m τ hτ, ← sum_eq_mul_eq_mle τ, hτ]
+    exact (pl_sumTo_mul_left _ _ _).symm
+  rw [h0, pl_sumTo_swap]
+  apply sumTo_congr
+  intro u _
+  unfold shiftSummand
+  rw [← pl_sumTo_mul_left]
+  apply sumTo_congr
+  intro p hp
+  unfold laneEn lanePort laneNext
+  rw [getD_range_map _ _ _ hp, getD_range_map _ _ _ hp, portDefect_sum τb γ C hγ]
+  simp only [getD_map_compress]
+  rw [← mul_assoc (μ.getD p zero), mul_comm (μ.getD p zero) (eqTab τ u), mul_assoc,
+    ← mul_assoc (μ.getD p zero) (en p u)]
+
+/-- The values the shift check ends with: `en` per port, coordinates per port, next record. -/
+abbrev ShiftVals (R : Type) := List R × List (List R) × List R
+
+/-- The shift verifier at the coins `z = (τ_b, γ, τ, μ)` and the challenges `ρ`: the degree-3
+sum-check from the claim `0` (prover strategy `Prv z`) passes every round and ends at
+`eq(τ, ρ) · shift_summand` of the values `vals z ρ` the prover sends. -/
+def shiftAccepts (m P C : Nat) (Prv : List R → List R → UniPoly R)
+    (vals : List R → List R → ShiftVals R) (z ρ : List R) : Bool :=
+  match scRun (Prv z) (fun _ => 3) [] zero ρ with
+  | some c => decide (c = mul (eqPoints ((z.drop (6 + C)).take m) ρ)
+      (shiftSummand P C ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).drop m)
+        (vals z ρ).1 (vals z ρ).2.1 (vals z ρ).2.2))
+  | none => false
+
+/-- **Soundness of the shift check.** If an enabled port of lane `u₀` holds a tuple different
+from `nextRec (u₀ + 1)`, the coins and challenges `(z, ρ) ∈ S^n × S^m` on which the verifier
+accepts and the prover's values at `ρ` are the true ones number at most
+`((6 + C + m + P) + 3 m) · |S|^(n + m) / |S|`, `n = 6 + C + m + P`. -/
+theorem shift_check_sound (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
+    (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hlr : u₀ + 1 < 2 ^ m → (rec (u₀ + 1)).length = C)
+    (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwr : u₀ + 1 < 2 ^ m → ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64)
+    (hbad : nextRec m C rec (u₀ + 1) ≠ port s₀ u₀)
+    (Tsum : List R → List R → R) (G : List R → List R → UniPoly R)
+    (hinit : ∀ z, Tsum z [] = shiftDefect m P C en port rec ((z.take (6 + C)).take 6)
+      ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m))
+    (hG : ∀ z pref x, pref.length < m → (G z pref).eval x = Tsum z (pref ++ [x]))
+    (hdeg : ∀ z pref, pref.length < m → (G z pref).coeffs.length ≤ 4)
+    (hsum : ∀ z pref, pref.length < m →
+      Tsum z pref = add (Tsum z (pref ++ [zero])) (Tsum z (pref ++ [one])))
+    (trueVals : List R → List R → ShiftVals R)
+    (hfinal : ∀ z ρ, ρ.length = m → Tsum z ρ = mul (eqPoints ((z.drop (6 + C)).take m) ρ)
+      (shiftSummand P C ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).drop m)
+        (trueVals z ρ).1 (trueVals z ρ).2.1 (trueVals z ρ).2.2))
+    (Prv : List R → List R → UniPoly R) (vals : List R → List R → ShiftVals R) :
+    ((tuples S (((6 + C) + (m + P)) + m)).filter (fun w =>
+        shiftAccepts m P C Prv vals (w.take ((6 + C) + (m + P))) (w.drop ((6 + C) + (m + P)))
+        && decide (vals (w.take ((6 + C) + (m + P))) (w.drop ((6 + C) + (m + P)))
+          = trueVals (w.take ((6 + C) + (m + P))) (w.drop ((6 + C) + (m + P)))))).length
+        * S.length
+      ≤ (((6 + C) + (m + P)) + m * 3) * S.length ^ (((6 + C) + (m + P)) + m) := by
+  have hA := shift_link_rejects S hS m P C en port rec s₀ u₀ hs hu hen hlp hlr hwp hwr hbad
+  refine count_compose S _ m _ (m * 3) _ _ hA (fun z hz hAz => ?_)
+  have hlz := tuples_length S _ z hz
+  have hclaim : (zero : R) ≠ Tsum z [] := by
+    rw [hinit]
+    intro h0
+    rw [decide_eq_true h0.symm] at hAz
+    exact absurd hAz (by decide)
+  have hsc := sumcheck_sound S hS m (fun _ => 3) (Tsum z) (G z) (hG z) (hdeg z) (hsum z) (Prv z)
+    zero hclaim
+  rw [degSum_const _ 3 m 0 (fun _ _ => rfl)] at hsc
+  refine Nat.le_trans (Nat.mul_le_mul_right S.length (length_filter_mono (tuples S m) _ _
+    (fun ρ hρ hacc => ?_))) hsc
+  have hρl := tuples_length S m ρ hρ
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hacc
+  rw [← hlz, List.take_left, List.drop_left] at hacc
+  obtain ⟨hacc, htrue⟩ := hacc
+  unfold shiftAccepts at hacc
+  split at hacc
+  · rename_i c hrun
+    have hc := of_decide_eq_true hacc
+    apply decide_eq_true
+    rw [hrun, hc, htrue, ← hfinal z ρ hρl]
+  · exact absurd hacc (by decide)
+
+end Shift
+
+/-! ## 2. The successor relation -/
+
+section Successor
+
+variable {R : Type} [LawfulCommRing R]
+
+local instance addAssoc : Std.Associative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_assoc⟩
+local instance addComm : Std.Commutative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_comm⟩
+
+/-- `Π_{i<k} x_i (1 - y_i)`: the carry runs through bits `0 .. k-1`. -/
+def succPre (x y : List R) (k : Nat) : R :=
+  prodTo (fun i => mul (x.getD i zero) (sub one (y.getD i zero))) k
+
+/-- `Π_{i>k} eq(x_i, y_i)`. -/
+def succSuf (x y : List R) (k : Nat) : R :=
+  prodTo (fun i => eqBit (x.getD (k + 1 + i) zero) (y.getD (k + 1 + i) zero)) (x.length - (k + 1))
+
+/-- The term `k`: the carry stops at bit `k`. -/
+def succTerm (x y : List R) (k : Nat) : R :=
+  mul (mul (mul (succPre x y k) (sub one (x.getD k zero))) (y.getD k zero)) (succSuf x y k)
+
+/-- Rust `successor_eval(x, y)`:
+`Σ_k Π_{i<k} x_i (1 - y_i) · (1 - x_k) y_k · Π_{i>k} eq(x_i, y_i)`, low bit first. -/
+def succEval (x y : List R) : R := sumTo (succTerm x y) x.length
+
+theorem eqPoints_prod : ∀ (xs ys : List R), xs.length = ys.length →
+    eqPoints xs ys = prodTo (fun i => eqBit (xs.getD i zero) (ys.getD i zero)) xs.length
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | a :: as, b :: bs, h => by
+    show mul (eqBit a b) (eqPoints as bs) = _
+    rw [List.length_cons, prodTo_succ_left, eqPoints_prod as bs (by simpa using h),
+      getD_cons_zero', getD_cons_zero']
+    congr 1
+
+theorem succPre_cons (a b : R) (as bs : List R) (k : Nat) :
+    succPre (a :: as) (b :: bs) (k + 1) = mul (mul a (sub one b)) (succPre as bs k) := by
+  unfold succPre
+  rw [prodTo_succ_left, getD_cons_zero', getD_cons_zero']
+  congr 1
+
+theorem succSuf_cons (a b : R) (as bs : List R) (k : Nat) :
+    succSuf (a :: as) (b :: bs) (k + 1) = succSuf as bs k := by
+  unfold succSuf
+  rw [List.length_cons, show as.length + 1 - (k + 1 + 1) = as.length - (k + 1) by omega]
+  exact prodTo_congr _ (fun i _ => by
+    rw [show k + 1 + 1 + i = (k + 1 + i) + 1 by omega, getD_cons_succ', getD_cons_succ'])
+
+theorem succSuf_zero_cons (a b : R) (as bs : List R) (h : as.length = bs.length) :
+    succSuf (a :: as) (b :: bs) 0 = eqPoints as bs := by
+  unfold succSuf
+  rw [List.length_cons, show as.length + 1 - (0 + 1) = as.length by omega, eqPoints_prod as bs h]
+  exact prodTo_congr _ (fun i _ => by
+    rw [show 0 + 1 + i = i + 1 by omega, getD_cons_succ', getD_cons_succ'])
+
+/-- The recurrence on the low bit: the carry stops at bit 0, or bit 0 is `1 → 0` and the
+carry goes on. -/
+theorem succEval_cons (a b : R) (as bs : List R) (h : as.length = bs.length) :
+    succEval (a :: as) (b :: bs)
+      = add (mul (mul (sub one a) b) (eqPoints as bs)) (mul (mul a (sub one b)) (succEval as bs)) := by
+  unfold succEval
+  rw [List.length_cons, sumTo_succ_left']
+  congr 1
+  · unfold succTerm
+    rw [succSuf_zero_cons a b as bs h, getD_cons_zero', getD_cons_zero']
+    show mul (mul (mul one (sub one a)) b) (eqPoints as bs) = _
+    rw [one_mul]
+  · rw [← pl_sumTo_mul_left]
+    apply sumTo_congr
+    intro k _
+    unfold succTerm
+    rw [succPre_cons, succSuf_cons, getD_cons_succ', getD_cons_succ']
+    simp only [mul_assoc]
+
+theorem coef_bits (x u : Nat) :
+    ((if u % 2 = 1 then bitVal (x % 2 == 1) else sub one (bitVal (x % 2 == 1))) : R)
+      = bitVal (decide (u % 2 = x % 2)) := by
+  rcases Nat.mod_two_eq_zero_or_one x with hx | hx <;>
+    rcases Nat.mod_two_eq_zero_or_one u with hu | hu <;>
+    simp [hx, hu, bitVal, LawfulCommRing.sub_self, LawfulCommRing.sub_zero]
+
+/-- `eq(bits x, u) = [u = x]`. -/
+theorem eqTab_bits : ∀ (n x u : Nat), x < 2 ^ n → u < 2 ^ n →
+    eqTab ((bitsOf n x).map bitVal : List R) u = bitVal (decide (u = x))
+  | 0, x, u, hx, hu => by
+    simp at hx hu
+    subst hx
+    subst hu
+    rfl
+  | n + 1, x, u, hx, hu => by
+    have hp : 2 ^ (n + 1) = 2 ^ n * 2 := by rw [Nat.pow_succ]
+    show mul (if u % 2 = 1 then bitVal (x % 2 == 1) else sub one (bitVal (x % 2 == 1)))
+        (eqTab ((bitsOf n (x / 2)).map bitVal) (u / 2)) = _
+    rw [coef_bits, eqTab_bits n (x / 2) (u / 2) (by omega) (by omega), bitVal_mul,
+      ← Bool.decide_and]
+    congr 1
+    exact decide_eq_decide.mpr ⟨fun h => by omega, fun h => by omega⟩
+
+/-- **At a Boolean second argument the successor is `eq(ρ, v - 1)`** (`0` at `v = 0`). -/
+theorem succEval_bits_snd : ∀ (ρ : List R) (v : Nat), v < 2 ^ ρ.length →
+    succEval ρ ((bitsOf ρ.length v).map bitVal) = if 0 < v then eqTab ρ (v - 1) else zero
+  | [], v, hv => by
+    have : v = 0 := by simp at hv; omega
+    subst this
+    rfl
+  | r :: rs, v, hv => by
+    have hp : 2 ^ (rs.length + 1) = 2 ^ rs.length * 2 := by rw [Nat.pow_succ]
+    have hv' : v < 2 ^ (rs.length + 1) := hv
+    have hw : v / 2 < 2 ^ rs.length := by omega
+    have hlen : rs.length = ((bitsOf rs.length (v / 2)).map (bitVal (R := R))).length := by
+      simp [bitsOf_length]
+    have hE : eqPoints rs ((bitsOf rs.length (v / 2)).map bitVal) = eqTab rs (v / 2) := by
+      rw [eqPoints_bits rs _ (by rw [bitsOf_length]), bitIndex_bitsOf _ _ hw]
+    show succEval (r :: rs) (bitVal (v % 2 == 1) :: (bitsOf rs.length (v / 2)).map bitVal) = _
+    rw [succEval_cons r _ rs _ hlen, hE, succEval_bits_snd rs (v / 2) hw]
+    rcases Nat.mod_two_eq_zero_or_one v with h0 | h1
+    · have hb : (v % 2 == 1) = false := by simp [h0]
+      rw [hb]
+      show add (mul (mul (sub one r) zero) _) (mul (mul r (sub one zero)) _) = _
+      rw [LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, zero_add, LawfulCommRing.sub_zero,
+        mul_one]
+      by_cases hv0 : v = 0
+      · subst hv0
+        simp [LawfulCommRing.mul_zero]
+      · have hpos : 0 < v / 2 := by omega
+        have e1 : (v - 1) % 2 = 1 := by omega
+        have e2 : (v - 1) / 2 = v / 2 - 1 := by omega
+        rw [ite_eq_left hpos, ite_eq_left (by omega : 0 < v)]
+        show _ = mul (if (v - 1) % 2 = 1 then r else sub one r) (eqTab rs ((v - 1) / 2))
+        rw [e1, e2, ite_eq_left rfl]
+    · have hb : (v % 2 == 1) = true := by simp [h1]
+      rw [hb]
+      show add (mul (mul (sub one r) one) _) (mul (mul r (sub one one)) _) = _
+      rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, add_zero,
+        mul_one]
+      have e1 : (v - 1) % 2 = 0 := by omega
+      have e2 : (v - 1) / 2 = v / 2 := by omega
+      rw [ite_eq_left (by omega : 0 < v)]
+      show _ = mul (if (v - 1) % 2 = 1 then r else sub one r) (eqTab rs ((v - 1) / 2))
+      rw [e1, e2, ite_eq_right (by decide)]
+
+/-- **On Boolean points the successor is `[y = x + 1]`**, with no wrap at `2^n - 1`. -/
+theorem succEval_bits (n x y : Nat) (hx : x < 2 ^ n) (hy : y < 2 ^ n) :
+    succEval ((bitsOf n x).map bitVal : List R) ((bitsOf n y).map bitVal)
+      = bitVal (decide (y = x + 1)) := by
+  have hl : ((bitsOf n x).map (bitVal (R := R))).length = n := by simp [bitsOf_length]
+  have h := succEval_bits_snd ((bitsOf n x).map (bitVal (R := R))) y (by rw [hl]; exact hy)
+  rw [hl] at h
+  rw [h]
+  by_cases hy0 : 0 < y
+  · rw [ite_eq_left hy0, eqTab_bits n x (y - 1) hx (by omega)]
+    congr 1
+    exact decide_eq_decide.mpr ⟨fun h => by omega, fun h => by omega⟩
+  · rw [ite_eq_right hy0, decide_eq_false (by omega)]
+    rfl
+
+/-- `N(u) = f(u + 1)` below the last lane, `0` at it. -/
+def nextTab (n : Nat) (f : Nat → R) (u : Nat) : R := if u + 1 < 2 ^ n then f (u + 1) else zero
+
+/-- **The lane batch's identity**: `N~(ρ) = Σ_u eq(ρ, u) N(u) = Σ_v S~(ρ, v) f(v)`. -/
+theorem succ_sum (ρ : List R) (f : Nat → R) :
+    mle (nextTab ρ.length f) ρ
+      = sumTo (fun v => mul (succEval ρ ((bitsOf ρ.length v).map bitVal)) (f v))
+          (2 ^ ρ.length) := by
+  rw [← sum_eq_mul_eq_mle]
+  obtain ⟨K, hK⟩ : ∃ K, 2 ^ ρ.length = K + 1 :=
+    ⟨2 ^ ρ.length - 1, by have := Nat.two_pow_pos ρ.length; omega⟩
+  have hR : sumTo (fun v => mul (succEval ρ ((bitsOf ρ.length v).map bitVal)) (f v)) (K + 1)
+      = sumTo (fun u => mul (eqTab ρ u) (f (u + 1))) K := by
+    rw [sumTo_succ_left']
+    rw [succEval_bits_snd ρ 0 (by omega), ite_eq_right (by omega), LawfulCommRing.zero_mul, zero_add]
+    exact sumTo_congr K (fun u hu => by
+      rw [succEval_bits_snd ρ (u + 1) (by omega), ite_eq_left (by omega), Nat.add_sub_cancel])
+  rw [hK, hR]
+  show add (sumTo (fun u => mul (eqTab ρ u) (nextTab ρ.length f u)) K)
+    (mul (eqTab ρ K) (nextTab ρ.length f K)) = _
+  have hlast : nextTab ρ.length f K = zero := by
+    unfold nextTab
+    rw [ite_eq_right (by omega)]
+  rw [hlast, LawfulCommRing.mul_zero, add_zero]
+  exact sumTo_congr K (fun u hu => by
+    unfold nextTab
+    rw [ite_eq_left (by omega)])
+
+theorem fold_succ (r c S E : R) :
+    add (mul r S) (mul c (sub (mul (sub one r) E) (mul r S)))
+      = add (mul (mul r (sub one c)) S) (mul (mul (sub one r) c) E) := by
+  rw [LawfulCommRing.mul_sub c (mul (sub one r) E) (mul r S), ← mul_assoc c (sub one r) E,
+    mul_comm c (sub one r), mul_left_comm' c r S, mul_assoc r (sub one c) S,
+    LawfulCommRing.sub_mul one c S, one_mul, LawfulCommRing.mul_sub r S (mul c S)]
+  simp only [sub_eq_add_neg]
+  ac_rfl
+
+/-- **`S~(ρ, y)` is the multilinear extension in `y`** of `v ↦ S(ρ, bits v)`. -/
+theorem mle_succTab : ∀ (ρ y : List R), ρ.length = y.length →
+    mle (fun v => succEval ρ ((bitsOf ρ.length v).map bitVal)) y = succEval ρ y
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | r :: rs, c :: cs, h => by
+    have hl : rs.length = cs.length := by simpa using h
+    have hT : ∀ v, succEval (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal)
+        = add (mul (mul (sub one r) (bitVal (v % 2 == 1)))
+            (eqPoints rs ((bitsOf rs.length (v / 2)).map bitVal)))
+          (mul (mul r (sub one (bitVal (v % 2 == 1))))
+            (succEval rs ((bitsOf rs.length (v / 2)).map bitVal))) :=
+      fun v => succEval_cons r _ rs _ (by simp [bitsOf_length])
+    have hfold : foldLow (fun v => succEval (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal)) c
+        = fun j => add (mul (mul r (sub one c)) (succEval rs ((bitsOf rs.length j).map bitVal)))
+            (mul (mul (sub one r) c) (eqPoints rs ((bitsOf rs.length j).map bitVal))) := by
+      funext j
+      show add (succEval (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal))
+          (mul c (sub (succEval (r :: rs) ((bitsOf (rs.length + 1) (2 * j + 1)).map bitVal))
+            (succEval (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal)))) = _
+      have b0 : (bitVal ((2 * j) % 2 == 1) : R) = zero := by
+        rw [show (2 * j) % 2 = 0 by omega]; rfl
+      have b1 : (bitVal ((2 * j + 1) % 2 == 1) : R) = one := by
+        rw [show (2 * j + 1) % 2 = 1 by omega]; rfl
+      have d0 : (2 * j) / 2 = j := by omega
+      have d1 : (2 * j + 1) / 2 = j := by omega
+      rw [hT (2 * j), hT (2 * j + 1), b0, b1, d0, d1]
+      simp only [LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, zero_add, add_zero,
+        LawfulCommRing.sub_zero, mul_one, LawfulCommRing.sub_self]
+      exact fold_succ r c _ _
+    have hE : mle (fun j => eqPoints rs ((bitsOf rs.length j).map bitVal)) cs = eqPoints rs cs := by
+      rw [mle_congr cs (w := eqTab rs) (fun j hj => by
+        rw [eqPoints_bits rs _ (by rw [bitsOf_length]),
+          bitIndex_bitsOf _ _ (by rw [hl]; exact hj)]), mle_eqTab rs cs hl]
+    show mle (foldLow (fun v => succEval (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal)) c) cs
+      = _
+    rw [hfold, mle_add, mle_scale, mle_scale, mle_succTab rs cs hl, hE,
+      succEval_cons r c rs cs hl, add_comm]
+
+end Successor
+
+/-! ## 3. The aligned link -/
+
+section Aligned
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- `x_τ~(ρ)`: a column of words, one per lane, compressed at `τ_b` and extended at `ρ`. -/
+def alignedVal (τb ρ : List R) (col : Nat → Nat) : R := mle (fun u => compress τb (col u)) ρ
+
+/-- **The aligned link rejects.** If the host's word of lane `u₀` differs from the companion's
+entry `u₀` (same column), the two compressed values at `(τ_b, ρ)` agree on at most
+`(6 + m) · |S|^(5 + m)` of the coins in `S^(6 + m)`. -/
+theorem aligned_link_rejects (S : List R) (hS : S.Nodup) (m : Nat) (host comp : Nat → Nat)
+    (u₀ : Nat) (hu : u₀ < 2 ^ m) (hh : host u₀ < 2 ^ 64) (hc : comp u₀ < 2 ^ 64)
+    (hne : host u₀ ≠ comp u₀) :
+    ((tuples S (6 + m)).filter (fun z => decide
+        (alignedVal (z.take 6) (z.drop 6) host = alignedVal (z.take 6) (z.drop 6) comp))).length
+        * S.length
+      ≤ (6 + m) * S.length ^ (6 + m) := by
+  obtain ⟨b, hb, hbne⟩ := wordBits_differ (R := R) hh hc hne
+  let diff : Nat → R := fun x => sub (wordBits (host u₀) x) (wordBits (comp u₀) x)
+  refine count_compose S 6 m 6 m (fun τb => decide (mle diff τb = zero)) _
+    (mle_zero_count S hS diff 6 ⟨b, hb, hbne⟩) (fun τb hτ hA => ?_)
+  have hlτ := tuples_length S 6 τb hτ
+  let tab : Nat → R := fun u => sub (compress τb (host u)) (compress τb (comp u))
+  have htab : tab u₀ ≠ zero := by
+    show sub (mle (wordBits (host u₀)) τb) (mle (wordBits (comp u₀)) τb) ≠ zero
+    rw [← mle_sub]
+    intro h0
+    rw [decide_eq_true h0] at hA
+    exact absurd hA (by decide)
+  have hcg : (tuples S m).filter (fun s => decide
+        (alignedVal ((τb ++ s).take 6) ((τb ++ s).drop 6) host
+          = alignedVal ((τb ++ s).take 6) ((τb ++ s).drop 6) comp))
+      = (tuples S m).filter (fun ρ => decide (mle tab ρ = zero)) := by
+    apply List.filter_congr
+    intro s _
+    rw [← hlτ, List.take_left, List.drop_left]
+    have e : mle tab s = sub (mle (fun u => compress τb (host u)) s)
+        (mle (fun u => compress τb (comp u)) s) := mle_sub _ _ _
+    rw [e]
+    unfold alignedVal
+    exact decide_eq_decide.mpr
+      ⟨fun h => by rw [h, LawfulCommRing.sub_self], fun h => eq_of_sub_eq_zero h⟩
+  rw [hcg]
+  exact mle_zero_count S hS tab m ⟨u₀, hu, htab⟩
+
+/-- **The aligned check.** For any value `v z` the prover sends at the coins `z = (τ_b, ρ)`, the
+host claim `x_τ~(ρ) = v` and the companion claim `y_τ~(ρ) = v` both hold on at most
+`(6 + m) / |S|` of the coins. -/
+theorem aligned_link_sound (S : List R) (hS : S.Nodup) (m : Nat) (host comp : Nat → Nat)
+    (u₀ : Nat) (hu : u₀ < 2 ^ m) (hh : host u₀ < 2 ^ 64) (hc : comp u₀ < 2 ^ 64)
+    (hne : host u₀ ≠ comp u₀) (v : List R → R) :
+    ((tuples S (6 + m)).filter (fun z =>
+        decide (alignedVal (z.take 6) (z.drop 6) host = v z)
+          && decide (alignedVal (z.take 6) (z.drop 6) comp = v z))).length * S.length
+      ≤ (6 + m) * S.length ^ (6 + m) :=
+  Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun z _ h => by
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact decide_eq_true (h.1.trans h.2.symm))))
+    (aligned_link_rejects S hS m host comp u₀ hu hh hc hne)
+
+end Aligned
+
+/-! ## 4. Teeth, over `Int`, two lanes (`m = 1`), one port, one-word records -/
+
+section Teeth
+
+/-- Records `(5), (9)`. -/
+def chainRec : Nat → List Nat := fun u => if u = 0 then [5] else [9]
+
+/-- Lane 0's port is enabled and holds `(9)`; lane 1's is disabled. -/
+def chainEn : Nat → Nat → Int := fun _ u => if u = 0 then 1 else 0
+def chainPort : Nat → Nat → List Nat := fun _ u => if u = 0 then [9] else [0]
+
+/-- **A two-lane chain whose port is the next record has zero defect at every coin.** -/
+theorem tooth_chain_holds (τb γ τ μ : List Int) (hτ : τ.length = 1) :
+    shiftDefect 1 1 1 chainEn chainPort chainRec τb γ τ μ = zero := by
+  refine shift_link_complete 1 1 1 chainEn chainPort chainRec (fun s u hs hu hen => ?_)
+    τb γ τ μ hτ
+  obtain rfl : s = 0 := by omega
+  have hu' : u = 0 ∨ u = 1 := by
+    have : (2 : Nat) ^ 1 = 2 := rfl
+    omega
+  rcases hu' with rfl | rfl
+  · decide
+  · exact absurd rfl hen
+
+/-- The second row disagrees with the first row's port: record `(8)`, port `(9)`. -/
+def brokenRec : Nat → List Nat := fun u => if u = 0 then [5] else [8]
+
+/-- **The broken chain has a nonzero defect** at `τ_b = 0` (bit 0 of each word), `γ = μ = 1`,
+`τ = 0` (lane 0). -/
+theorem tooth_chain_breaks :
+    shiftDefect 1 1 1 chainEn chainPort brokenRec [0, 0, 0, 0, 0, 0] [1] [0] [1] ≠ (zero : Int) := by
+  decide
+
+/-- Lane 1, the last lane, has an enabled port holding `(1)`. -/
+def lastEn : Nat → Nat → Int := fun _ u => if u = 1 then 1 else 0
+def lastPort : Nat → Nat → List Nat := fun _ u => if u = 1 then [1] else [0]
+
+/-- **An enabled port at the last lane has a nonzero defect** (at `τ = 1`, lane 1). -/
+theorem tooth_last_enabled :
+    shiftDefect 1 1 1 lastEn lastPort chainRec [0, 0, 0, 0, 0, 0] [1] [1] [1] ≠ (zero : Int) := by
+  decide
+
+/-- Both ports enabled; the last lane's port holds the zero tuple. -/
+def zeroEn : Nat → Nat → Int := fun _ _ => 1
+def zeroPort : Nat → Nat → List Nat := fun _ u => if u = 0 then [9] else [0]
+
+/-- **An enabled port at the last lane holding the zero tuple is accepted**: the defect is zero
+at every coin. Refusing an enabled call at the last lane rests on the record holding a nonzero
+word (the zkVM's `en = !0`). -/
+theorem tooth_last_zero_tuple (τb γ τ μ : List Int) (hτ : τ.length = 1) :
+    shiftDefect 1 1 1 zeroEn zeroPort chainRec τb γ τ μ = zero := by
+  refine shift_link_complete 1 1 1 zeroEn zeroPort chainRec (fun s u hs hu _ => ?_) τb γ τ μ hτ
+  obtain rfl : s = 0 := by omega
+  have hu' : u = 0 ∨ u = 1 := by
+    have : (2 : Nat) ^ 1 = 2 := rfl
+    omega
+  rcases hu' with rfl | rfl <;> decide
+
+/-- A hash host and a companion whose entries are swapped: row 0's instance is row 1's. -/
+def hashHost : Nat → Nat := fun u => if u = 0 then 1 else 0
+def hashComp : Nat → Nat := fun u => hashHost (1 - u)
+
+/-- **The swapped companion is caught**: at `τ_b = 0`, `ρ = 0` the two values differ. -/
+theorem tooth_aligned_swapped :
+    alignedVal ([0, 0, 0, 0, 0, 0] : List Int) [0] hashHost
+      ≠ alignedVal ([0, 0, 0, 0, 0, 0] : List Int) [0] hashComp := by
+  decide
+
+end Teeth
+
+#assert_std_axioms shift_link_rejects shift_link_rejects_next shift_link_rejects_last
+  shift_link_complete shiftDefect_cube shift_check_sound
+#assert_std_axioms succEval_cons succEval_bits succEval_bits_snd succ_sum mle_succTab
+#assert_std_axioms aligned_link_rejects aligned_link_sound
+#assert_std_axioms tooth_chain_holds tooth_chain_breaks tooth_last_enabled tooth_last_zero_tuple
+  tooth_aligned_swapped
+
+end PanZk.Zkvm.PortChecks

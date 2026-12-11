@@ -1,0 +1,163 @@
+//! `sem_vm` programs written with adjacent and aligned ports (Lean `SemVmRegionsEmit`, section
+//! "Books written with adjacent and aligned ports"): each returns what the same program written
+//! with lookups returns, or what a reference implementation computes, and proves.
+
+use dsig_binfield::BinTarget;
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram};
+
+fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
+    let ptr = (arena.len() / 2) as u64;
+    arena.extend([fst, snd]);
+    ptr
+}
+
+fn alloc_hash(arena: &mut Vec<u64>, h: [u64; 4]) -> u64 {
+    if !(arena.len() / 2).is_multiple_of(2) {
+        arena.extend([0, 0]);
+    }
+    let ptr = (arena.len() / 2) as u64;
+    arena.extend_from_slice(&h);
+    ptr
+}
+
+fn merkle_path(arena: &mut Vec<u64>, depth: usize) -> (u64, u64) {
+    alloc_cons(arena, 0, 0);
+    let leaf_ptr = alloc_hash(arena, [0xAA01, 0xBB02, 0xCC03, 0xDD04]);
+    let mut next = 0u64;
+    for d in (0..depth).rev() {
+        let d = d as u64;
+        let sib = alloc_hash(arena, [0x1000 + d, 0x2000 + 3 * d, 0x3000 + 7 * d, 0x4000 + 11 * d]);
+        let meta = alloc_cons(arena, d & 1, sib);
+        next = alloc_cons(arena, meta, next);
+    }
+    (leaf_ptr, next)
+}
+
+fn prove_verify(prog: &SemVmProgram, e: &SemExecution) -> Result<(), SemVmError> {
+    let proof = prog.prove_binpcs(e, BinTarget::Classical128, [3; 32])?;
+    prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof)
+}
+
+/// The Merkle walk three ways (lookups; the hash aligned and the loop adjacent; the digest carried
+/// by adjacency) reaches the same root, and each proves.
+#[test]
+fn merkle_walk_three_ways_same_root() {
+    let depth = 9;
+    let run = |prog: SemVmProgram| {
+        let mut arena = Vec::new();
+        let (leaf, head) = merkle_path(&mut arena, depth);
+        let exec = prog.execute(0, leaf, head, 1 << 40, [5, 6, 7, 8], arena).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        prove_verify(&prog, &exec).unwrap();
+        exec
+    };
+    let k = HashSpongeKind::Keccak256;
+    let lookup = run(SemVmProgram::embedded_lazy_merkle_loop(k).unwrap());
+    let adjacent = run(SemVmProgram::embedded_lazy_merkle_adjacent(k).unwrap());
+    let carried = run(SemVmProgram::embedded_lazy_merkle_carried(k).unwrap());
+    assert_eq!(adjacent.post_root, lookup.post_root);
+    assert_eq!(carried.post_root, lookup.post_root);
+    // The adjacent walk is one chain of `depth + 1` rows; the carried one a start row and a chain.
+    assert_eq!(adjacent.activation_counts, vec![depth + 1]);
+    assert_eq!(carried.activation_counts, vec![1, depth + 1]);
+    // No lookup hash (no sponge table) once the hash is aligned.
+    assert!(adjacent.hash_ops.is_empty() && carried.hash_ops.is_empty());
+    assert_eq!(lookup.hash_ops.len(), depth);
+}
+
+/// Seven words of a 50-byte digest (the seventh holds two bytes).
+fn d50_words(d: &[u8; 50]) -> [u64; 7] {
+    let mut b = [0u8; 56];
+    b[..50].copy_from_slice(d);
+    core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
+}
+
+/// The workshop's `Digest50` node: TurboSHAKE256 (domain `0x1B`) of `left ‖ right`, 50 bytes.
+fn d50_node(l: &[u8; 50], r: &[u8; 50]) -> [u8; 50] {
+    let mut m = [0u8; 100];
+    m[..50].copy_from_slice(l);
+    m[50..].copy_from_slice(r);
+    let mut out = [0u8; 50];
+    dsig_field::keccak::turboshake256(&m, 0x1B, &mut out);
+    out
+}
+
+/// A `Digest50` path of `depth` levels and the arena the climb reads: the leaf at `arg0` (four
+/// cells), the list head at `arg1` (cell `(rootPtr, first step)`), each step `(meta, next)`,
+/// `meta = (isRight, siblingPtr)`. `root` overrides the expected root.
+fn digest50_path(depth: usize, root: Option<[u8; 50]>) -> (Vec<u64>, u64, u64, [u8; 50]) {
+    let mut arena = vec![0u64, 0];
+    let cells = |arena: &mut Vec<u64>, w: [u64; 7]| -> u64 {
+        let p = (arena.len() / 2) as u64;
+        arena.extend_from_slice(&w);
+        arena.push(0);
+        p
+    };
+    let leaf: [u8; 50] = core::array::from_fn(|i| i as u8 ^ 0x5A);
+    let leaf_ptr = cells(&mut arena, d50_words(&leaf));
+    let mut cur = leaf;
+    let mut steps = Vec::new();
+    for d in 0..depth {
+        let sib: [u8; 50] = core::array::from_fn(|i| (i * 7 + d * 13) as u8);
+        let right = d % 3 == 1;
+        let sib_ptr = cells(&mut arena, d50_words(&sib));
+        cur = if right { d50_node(&sib, &cur) } else { d50_node(&cur, &sib) };
+        steps.push((right as u64, sib_ptr));
+    }
+    let root_ptr = cells(&mut arena, d50_words(&root.unwrap_or(cur)));
+    let mut next = 0u64;
+    for &(right, sib_ptr) in steps.iter().rev() {
+        let meta = alloc_cons(&mut arena, right, sib_ptr);
+        next = alloc_cons(&mut arena, meta, next);
+    }
+    let head = alloc_cons(&mut arena, root_ptr, next);
+    (arena, leaf_ptr, head, cur)
+}
+
+/// The `Digest50` climb agrees with TurboSHAKE256: it returns `1` on the right root and traps on a
+/// wrong one; the honest climb of depth 16 proves (sixteen aligned permutations, the digest carried
+/// by adjacency).
+#[test]
+fn digest50_climb_matches_turboshake256() {
+    let prog = SemVmProgram::embedded_digest50_climb().unwrap();
+    let depth = 16;
+    let (arena, leaf, head, root) = digest50_path(depth, None);
+    let exec = prog.execute(0, leaf, head, 1 << 40, [0; 4], arena).unwrap();
+    assert_eq!((exec.statement.outcome, exec.statement.ret0), (SemOutcome::Ok, 1));
+    assert_eq!(exec.activation_counts, vec![1, depth + 1]);
+    prove_verify(&prog, &exec).unwrap();
+
+    let mut wrong = root;
+    wrong[49] ^= 1;
+    let (arena, leaf, head, _) = digest50_path(depth, Some(wrong));
+    let exec = prog.execute(0, leaf, head, 1 << 40, [0; 4], arena).unwrap();
+    assert_eq!(exec.statement.outcome, SemOutcome::Trap, "a root that differs in its last byte");
+}
+
+/// The sum-check rounds with the loop adjacent return what the lookup version returns, and prove.
+#[test]
+fn sumcheck_rounds_adjacent_matches_lookup() {
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_field::rng::XofRng;
+    use dsig_field::sumcheck::reduce_round;
+    let n = 16usize;
+    let mut rng = XofRng::from_seed([7; 32]);
+    let mut ext = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+    let mut words = vec![0u64; 32 * (n + 1)];
+    let mut claim = ext();
+    for i in 0..n {
+        let (p0, p2, r) = (ext(), ext(), ext());
+        for (j, v) in [claim, p0, p2, r].into_iter().enumerate() {
+            words[32 * i + 5 * j..32 * i + 5 * j + 5].copy_from_slice(&v.0.map(|l| l.0));
+        }
+        claim = reduce_round(claim, &[p0, p2], 2, r).unwrap();
+    }
+    words[32 * n..32 * n + 5].copy_from_slice(&claim.0.map(|l| l.0));
+    let lookup = SemVmProgram::embedded_sumcheck_rounds().unwrap();
+    let adjacent = SemVmProgram::embedded_sumcheck_rounds_adjacent().unwrap();
+    let a = lookup.execute(0, 0, n as u64, n as u64 + 4, [0; 4], words.clone()).unwrap();
+    let b = adjacent.execute(0, 0, n as u64, n as u64 + 4, [0; 4], words).unwrap();
+    assert_eq!(a.statement, b.statement);
+    assert_eq!(b.statement.outcome, SemOutcome::Ok);
+    prove_verify(&adjacent, &b).unwrap();
+}

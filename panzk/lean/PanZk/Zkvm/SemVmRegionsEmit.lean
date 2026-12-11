@@ -3,10 +3,10 @@ import PanZk.Zkvm.BinExtRecursion
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 
-/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB4`/`SVE1`/`WPRG` emitter
+/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB5`/`SVE1`/`WPRG` emitter
 
 Authors every 64-bit word constraint system `panzk-zkvm`'s `sem_vm.rs` loads and emits them as
-canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB4` region
+canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB5` region
 books. Rust builds no
 constraint system by hand and holds no copy of the compiler: it solves a region's rows in stages
 between the region's effects, and reads every port and layout word from the artifacts.
@@ -30,8 +30,15 @@ between the region's effects, and reads every port and layout word from the arti
    `GF(2^320)`: field values are affine forms over 8-word slots in an aligned block of the lane,
    products are rows of the region's field system (`BXPR`, proved by `SimdBinExtMulCo`), and a
    field value's limbs are words to the word rows (`SOp.extFromWords`, `SOp.extToWords`).
-3. **Books and codec:** the eight `SemBook`s (22 regions), `encodeSemBook` (`SVB4`: per region its
-   circuit, record words, effects, ports, slot base and field system) and `encodeSemEntry` (`SVE1`). -/
+3. **Books and codec:** the thirteen `SemBook`s, `encodeSemBook` (`SVB5`: per region its circuit,
+   record words, effects, ports by kind, slot base and field system) and `encodeSemEntry` (`SVE1`).
+4. **Port kinds.** A call port is a lookup (through a committed pointer) or adjacent
+   (`CallPort.adj`: answered by the next lane of the caller's region, `SP.callNext`); a hash port is
+   a lookup or aligned (`Effect.hashAl`: performed in every lane, its instance entry `u` of a
+   companion table in lane `u`; `SP.hashAl`, `SP.perm` for the 25-word Keccak-p permutation). The
+   kind is fixed per port by the program (`execPorts_kinds`, `hashPorts_kinds`). A region may take
+   carried inputs (`SemSrc.ncarry`, words `wCarry i`), part of its record: loop state of any width
+   crosses an adjacent call in the row's words. -/
 
 namespace PanZk.Zkvm.SemVmRegionsEmit
 
@@ -1006,6 +1013,11 @@ structure CallPort where
   ret : Nat
   fuelOut : Nat
   status : Nat
+  /-- Words passed after the record's eight, the callee's carried inputs (`SemSrc.ncarry`). -/
+  carry : List Nat
+  /-- An adjacent port: the callee is the next lane of the caller's own region (a shift check
+  certifies it), not a lane found through a pointer. -/
+  adj : Bool
   deriving DecidableEq, Repr
 
 /-- An effect of a region: what the native executor performs between stages of solving the rows,
@@ -1019,6 +1031,9 @@ inductive Effect where
   /-- A field row: slot `slot` holds the value of row `row` of the region's field system, whose
   `C` side names `slot` (`A * B + C = 0`). Always performed. -/
   | field (row slot : Nat)
+  /-- An aligned hash: the outputs are the sponge's reply to the inputs, always (no enable), and
+  the instance is the companion table's entry at the lane's own index. -/
+  | hashAl (ins outs : List Nat)
   deriving DecidableEq, Repr
 
 /-- The enable word of an effect (a multiplication or a field row has none: it always runs). -/
@@ -1029,6 +1044,7 @@ def Effect.enWord? : Effect → Option Nat
   | .hash en .. => some en
   | .mul .. => none
   | .field .. => none
+  | .hashAl .. => none
 
 /-- The values a disabled effect's oracle words hold. -/
 def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
@@ -1038,6 +1054,7 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .hash _ _ outs => ∀ o ∈ outs, w o = 0#64
   | .mul .. => True
   | .field .. => True
+  | .hashAl .. => True
 
 /-- Fixed words of every region. -/
 def wEn : Nat := 0
@@ -1053,6 +1070,9 @@ def wRegion : Nat := 4
 def wFuelScan : Nat := 5
 
 def wOk0 : Nat := 6
+
+/-- Carried input `i` of a region with carried inputs (`SemSrc.ncarry`): the words after `ok0`. -/
+def wCarry (i : Nat) : Nat := 7 + i
 
 /-- An enable word `en` is a mask, and set only in an enabled lane. -/
 def EnOk (w : Nat → BitVec 64) (en : Nat) : Prop :=
@@ -1075,6 +1095,7 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .hash en _ outs => EnOk w en ∧ (w en = 0#64 → ∀ o ∈ outs, w o = 0#64)
   | .mul .. => True
   | .field .. => True
+  | .hashAl .. => True
 
 instance : Repr BinExt320 := ⟨fun x _ => repr (x.1.map (·.val))⟩
 deriving instance DecidableEq, Repr for BinExtLin
@@ -1145,7 +1166,12 @@ inductive SOp where
   | hashRead (c p : Nat)
   | hashAlloc (c v0 v1 v2 v3 : Nat)
   | hash (c : Nat) (ins : List Nat)
-  | call (c callee a0 a1 : Nat)
+  /-- A call of `callee` on `(a0, a1)` and the carried words `carry`; `adj` makes it an adjacent
+  call (answered by the next lane of the caller's region). -/
+  | call (c callee a0 a1 : Nat) (carry : List Nat) (adj : Bool)
+  /-- An aligned hash of `ins` with `nout` output words: performed in every lane, its instance the
+  companion table's entry at the lane's index. -/
+  | hashAl (ins : List Nat) (nout : Nat)
   /-- The field value `c + Σ_i x_{a_i}^(2^{f_i})` over field values `(a_i, f_i)`. -/
   | extLin (c : BinExt320) (ts : List (Nat × Nat))
   /-- The product of two field values. -/
@@ -1162,6 +1188,7 @@ def SOp.outs : SOp → Nat
   | .consRead .. => 2
   | .hashRead .. => 4
   | .hash .. => 4
+  | .hashAl _ n => n
   | .trap .. => 0
   | .extLin .. => 0
   | .extMul .. => 0
@@ -1177,6 +1204,8 @@ structure SemSrc where
   ret : Nat
   /-- Word offset of the slot block, aligned to its size (`0` without field values). -/
   slotBase : Nat
+  /-- Carried inputs: words `wCarry i` (`i < ncarry`), value ids `2 ..`, part of the record. -/
+  ncarry : Nat := 0
   deriving DecidableEq, Repr
 
 /-- A compiled region: its source, the circuit, the header words past the fixed `0..4`
@@ -1208,11 +1237,26 @@ def CompiledSemRegion.FieldSat (r : CompiledSemRegion) (w : Nat → BitVec 64) :
 /-- A lane's record: `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, the columns of
 the exec link's target. -/
 def CompiledSemRegion.record (r : CompiledSemRegion) : List Nat :=
-  [wEn, wRegion, wArg0, wArg1, wFuelIn, r.ret0Word, r.fuelOutWord, r.statusWord]
+  [wEn, wRegion, wArg0, wArg1, wFuelIn, r.ret0Word, r.fuelOutWord, r.statusWord] ++
+    (List.range r.src.ncarry).map wCarry
+
+/-- The words a call port reads: the callee's whole record, its carried inputs last. -/
+def CallPort.vals (p : CallPort) : List Nat :=
+  [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status] ++ p.carry
 
 /-- An effect's exec port: a call reads the callee's whole record. -/
 def Effect.execPorts : Effect → List Port
-  | .call p => [⟨p.en, none, [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status]⟩]
+  | .call p => [⟨p.en, none, p.vals⟩]
+  | _ => []
+
+/-- The exec ports a lookup certifies (a call through a pointer). -/
+def Effect.lookupExecPorts : Effect → List Port
+  | .call p => if p.adj then [] else [⟨p.en, none, p.vals⟩]
+  | _ => []
+
+/-- The exec ports the shift check certifies (a call answered by the next lane). -/
+def Effect.adjPorts : Effect → List Port
+  | .call p => if p.adj then [⟨p.en, none, p.vals⟩] else []
   | _ => []
 
 /-- An effect's arena ports: a read, and each cell an allocation writes, is a pair-record lookup
@@ -1222,18 +1266,73 @@ def Effect.arenaPorts : Effect → List Port
   | .alloc en _ cells => cells.map fun c => ⟨en, some c.1, [c.2.1, c.2.2]⟩
   | _ => []
 
-/-- An effect's hash port: the sponge instance `(ins; outs)`. -/
+/-- An effect's hash port: the sponge instance `(ins; outs)`. An aligned hash's port is enabled
+with its lane (`wEn`): it is checked in every lane. -/
 def Effect.hashPorts : Effect → List Port
   | .hash en ins outs => [⟨en, none, ins ++ outs⟩]
+  | .hashAl ins outs => [⟨wEn, none, ins ++ outs⟩]
+  | _ => []
+
+/-- The hash ports a lookup certifies. -/
+def Effect.lookupHashPorts : Effect → List Port
+  | .hash en ins outs => [⟨en, none, ins ++ outs⟩]
+  | _ => []
+
+/-- The hash ports the aligned check certifies (entry `u` of a companion in lane `u`). -/
+def Effect.alignedPorts : Effect → List Port
+  | .hashAl ins outs => [⟨wEn, none, ins ++ outs⟩]
   | _ => []
 
 def CompiledSemRegion.execPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.execPorts
 def CompiledSemRegion.arenaPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.arenaPorts
 def CompiledSemRegion.hashPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.hashPorts
+def CompiledSemRegion.lookupExecPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.lookupExecPorts
+def CompiledSemRegion.adjPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.adjPorts
+def CompiledSemRegion.lookupHashPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.lookupHashPorts
+def CompiledSemRegion.alignedPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.alignedPorts
+
+/-- **Every exec port has one kind**: a lookup or an adjacent port, fixed by the program. -/
+theorem execPorts_kinds (r : CompiledSemRegion) (p : Port) :
+    p ∈ r.execPorts ↔ p ∈ r.lookupExecPorts ∨ p ∈ r.adjPorts := by
+  simp only [CompiledSemRegion.execPorts, CompiledSemRegion.lookupExecPorts, CompiledSemRegion.adjPorts,
+    List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e with
+    | call cp =>
+      cases ha : cp.adj
+      · exact Or.inl ⟨_, he, by simpa [Effect.lookupExecPorts, ha, Effect.execPorts] using hp⟩
+      · exact Or.inr ⟨_, he, by simpa [Effect.adjPorts, ha, Effect.execPorts] using hp⟩
+    | _ => simp [Effect.execPorts] at hp
+  · rintro (⟨e, he, hp⟩ | ⟨e, he, hp⟩)
+    · refine ⟨e, he, ?_⟩
+      cases e with
+      | call cp => cases ha : cp.adj <;> simp_all [Effect.lookupExecPorts, Effect.execPorts]
+      | _ => simp [Effect.lookupExecPorts] at hp
+    · refine ⟨e, he, ?_⟩
+      cases e with
+      | call cp => cases ha : cp.adj <;> simp_all [Effect.adjPorts, Effect.execPorts]
+      | _ => simp [Effect.adjPorts] at hp
+
+/-- **Every hash port has one kind**: a lookup or an aligned port, fixed by the program. -/
+theorem hashPorts_kinds (r : CompiledSemRegion) (p : Port) :
+    p ∈ r.hashPorts ↔ p ∈ r.lookupHashPorts ∨ p ∈ r.alignedPorts := by
+  simp only [CompiledSemRegion.hashPorts, CompiledSemRegion.lookupHashPorts, CompiledSemRegion.alignedPorts,
+    List.mem_flatMap]
+  constructor
+  · rintro ⟨e, he, hp⟩
+    cases e with
+    | hash en ins outs => exact Or.inl ⟨_, he, by simpa [Effect.lookupHashPorts, Effect.hashPorts] using hp⟩
+    | hashAl ins outs => exact Or.inr ⟨_, he, by simpa [Effect.alignedPorts, Effect.hashPorts] using hp⟩
+    | _ => simp [Effect.hashPorts] at hp
+  · rintro (⟨e, he, hp⟩ | ⟨e, he, hp⟩)
+    · refine ⟨e, he, ?_⟩
+      cases e <;> simp_all [Effect.lookupHashPorts, Effect.hashPorts]
+    · refine ⟨e, he, ?_⟩
+      cases e <;> simp_all [Effect.alignedPorts, Effect.hashPorts]
 
 theorem mem_execPorts {r : CompiledSemRegion} {p : Port} :
-    p ∈ r.execPorts ↔ ∃ cp, Effect.call cp ∈ r.effects ∧
-      p = ⟨cp.en, none, [cp.en, cp.callee, cp.arg0, cp.arg1, cp.fuelIn, cp.ret, cp.fuelOut, cp.status]⟩ := by
+    p ∈ r.execPorts ↔ ∃ cp, Effect.call cp ∈ r.effects ∧ p = ⟨cp.en, none, cp.vals⟩ := by
   simp only [CompiledSemRegion.execPorts, List.mem_flatMap]
   constructor
   · rintro ⟨e, he, hp⟩
@@ -1260,19 +1359,24 @@ theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
     | hash _ _ _ => simp [Effect.arenaPorts] at hp
     | mul _ _ _ _ => simp [Effect.arenaPorts] at hp
     | field _ _ => simp [Effect.arenaPorts] at hp
+    | hashAl _ _ => simp [Effect.arenaPorts] at hp
   · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
     · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
     · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
 
 theorem mem_hashPorts {r : CompiledSemRegion} {p : Port} :
-    p ∈ r.hashPorts ↔ ∃ en ins outs, Effect.hash en ins outs ∈ r.effects ∧ p = ⟨en, none, ins ++ outs⟩ := by
+    p ∈ r.hashPorts ↔ (∃ en ins outs, Effect.hash en ins outs ∈ r.effects ∧ p = ⟨en, none, ins ++ outs⟩) ∨
+      (∃ ins outs, Effect.hashAl ins outs ∈ r.effects ∧ p = ⟨wEn, none, ins ++ outs⟩) := by
   simp only [CompiledSemRegion.hashPorts, List.mem_flatMap]
   constructor
   · rintro ⟨e, he, hp⟩
-    cases e <;> simp [Effect.hashPorts] at hp
-    subst hp; exact ⟨_, _, _, he, rfl⟩
-  · rintro ⟨en, ins, outs, he, rfl⟩
-    exact ⟨_, he, by simp [Effect.hashPorts]⟩
+    cases e with
+    | hash en ins outs => simp [Effect.hashPorts] at hp; subst hp; exact Or.inl ⟨_, _, _, he, rfl⟩
+    | hashAl ins outs => simp [Effect.hashPorts] at hp; subst hp; exact Or.inr ⟨_, _, he, rfl⟩
+    | _ => simp [Effect.hashPorts] at hp
+  · rintro (⟨en, ins, outs, he, rfl⟩ | ⟨ins, outs, he, rfl⟩)
+    · exact ⟨_, he, by simp [Effect.hashPorts]⟩
+    · exact ⟨_, he, by simp [Effect.hashPorts]⟩
 
 namespace SemReg
 
@@ -1690,14 +1794,14 @@ def opHash (c : WordLin) (ins : List WordLin) (st : RSt) : RSt :=
              muls := s.muls, effects := [Effect.hash r1.1.1 r2.1 outs] ++ s.effects }
 
 /-- The state after a call's rows (see `opCall`). -/
-def callState (s : RSt) (en kw a0w a1w fw : Nat) (enL : WordLin) : RSt :=
+def callState (s : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool) (enL : WordLin) : RSt :=
   { s with next := s.next + 5,
            rows := [pinRow enL s.next WordLin.zero, pinRow enL (s.next + 1) (WordLin.word fw),
                     pinRow enL (s.next + 2) WordLin.zero,
                     borrowRow (WordLin.word fw) (WordLin.word (s.next + 1)) (s.next + 3),
                     WordAndRow.eqLin (WordLin.shift (s.next + 3) (.srl 63)) WordLin.zero,
                     borrowRow WordLin.zero (WordLin.word (s.next + 2)) (s.next + 4)] ++ s.rows,
-           effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2⟩] ++ s.effects,
+           effects := [Effect.call ⟨en, kw, a0w, a1w, fw, s.next, s.next + 1, s.next + 2, cw, adj⟩] ++ s.effects,
            ok := s.ok.xorC (WordLin.shift (s.next + 4) (.sar 63)),
            status := s.status.xorC (WordLin.word (s.next + 2)),
            fuel := WordLin.word (s.next + 1) }
@@ -1710,13 +1814,22 @@ def trapState (s : RSt) (enL : WordLin) : RSt :=
 /-- A call: three oracle words (`ret0`, `fuel_out`, `status`) pinned to `(0, fuel, 0)` when the
 port is disabled, one borrow scan for `fuel_out ≤ fuel`, one OR-scan of `status`. The running
 fuel becomes `fuel_out`, the status `status ^ child status`, the ok mask `ok ^ (child status ≠ 0)`. -/
-def opCall (c k a0 a1 : WordLin) (st : RSt) : RSt :=
+def opCall (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) : RSt :=
   let r1 := enable c st
   let r2 := materialize k r1.2
   let r3 := materialize a0 r2.2
   let r4 := materialize a1 r3.2
-  let r5 := materialize r4.2.fuel r4.2
-  pushVal (WordLin.word r5.2.next) (callState r5.2 r1.1.1 r2.1 r3.1 r4.1 r5.1 r1.1.2)
+  let rc := matList cs r4.2
+  let r5 := materialize rc.2.fuel rc.2
+  pushVal (WordLin.word r5.2.next) (callState r5.2 r1.1.1 r2.1 r3.1 r4.1 r5.1 rc.1 adj r1.1.2)
+
+/-- An aligned hash: the inputs committed, `nout` oracle words, no rows. -/
+def opHashAl (ins : List WordLin) (nout : Nat) (st : RSt) : RSt :=
+  let r := matList ins st
+  let s := r.2
+  let n := s.next
+  let outs := (List.range nout).map (n + ·)
+  { s with next := n + nout, env := s.env ++ outs.map WordLin.word, effects := [Effect.hashAl r.1 outs] ++ s.effects }
 
 /-- A trap: status `2` and ok cleared when enabled. -/
 def opTrap (c : WordLin) (st : RSt) : RSt :=
@@ -1852,11 +1965,12 @@ theorem good_hash (c : WordLin) (ins : List WordLin) (st : RSt) (hinv : Inv cost
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ho
   rcases ho with rfl | rfl | rfl | rfl <;> (apply pinRow_sat0 ?_ hE; exact hw _ (by simp))
 
-theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (enL : WordLin)
+theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (cw : List Nat) (adj : Bool)
+    (enL : WordLin)
     (hinv : Inv cost st) (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) (hg2 : Grow s1 s2) (hg3 : Grow s2 s3)
     (hg4 : Grow s3 s4) (hi5 : Inv cost s5) (hg5 : Grow s4 s5)
     (hf5 : ∀ w, RowsSat s5.rows w → w fw = s4.fuel.eval w) :
-    Inv cost (callState s5 en kw a0w a1w fw enL) := by
+    Inv cost (callState s5 en kw a0w a1w fw cw adj enL) := by
   have g : Grow s1 s5 := hg2.trans (hg3.trans (hg4.trans hg5))
   have g0 : Grow st s5 := hg1.trans g
   have hfu4 : s4.fuel = st.fuel := (hg1.trans (hg2.trans (hg3.trans hg4))).fuel
@@ -1924,13 +2038,26 @@ theorem good_call_core (st s1 s2 s3 s4 s5 : RSt) (en kw a0w a1w fw : Nat) (enL :
         rw [hfw]; exact this
     · exact a6 e he
 
-theorem good_call (c k a0 a1 : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opCall c k a0 a1 st) := by
+theorem good_call (c k a0 a1 : WordLin) (cs : List WordLin) (adj : Bool) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opCall c k a0 a1 cs adj st) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
   obtain ⟨hi2, hg2, _⟩ := materialize_spec k _ hi1
   obtain ⟨hi3, hg3, _⟩ := materialize_spec a0 _ hi2
   obtain ⟨hi4, hg4, _⟩ := materialize_spec a1 _ hi3
-  obtain ⟨hi5, hg5, hf5⟩ := materialize_spec _ _ hi4
-  exact inv_pushVal _ (good_call_core st _ _ _ _ _ _ _ _ _ _ _ hinv hg1 hf1 hg2 hg3 hg4 hi5 hg5 hf5)
+  obtain ⟨hic, hgc⟩ := matList_spec cs _ hi4
+  obtain ⟨hi5, hg5, hf5⟩ := materialize_spec _ _ hic
+  exact inv_pushVal _ (good_call_core st _ _ _ _ _ _ _ _ _ _ _ _ _ hinv hg1 hf1 hg2 hg3 (hg4.trans hgc) hi5 hg5 hf5)
+
+theorem good_hashAl (ins : List WordLin) (nout : Nat) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opHashAl ins nout st) := by
+  obtain ⟨⟨h1, h2, h3⟩, _⟩ := matList_spec ins _ hinv
+  refine ⟨h1, h2, fun w hw => ?_⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w hw
+  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  simp only [opHashAl, List.mem_append, List.mem_singleton] at he
+  rcases he with rfl | he
+  · trivial
+  · exact a6 e he
 
 theorem good_trap_core (st s1 : RSt) (en : Nat) (enL : WordLin) (hi1 : Inv cost s1)
     (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) :
@@ -1983,7 +2110,8 @@ def stepOp (st : RSt) : SOp → RSt
   | .hashRead c p => opHashRead (val st c) (val st p) st
   | .hashAlloc c v0 v1 v2 v3 => opHashAlloc (val st c) [val st v0, val st v1, val st v2, val st v3] st
   | .hash c ins => opHash (val st c) (ins.map (val st)) st
-  | .call c k a0 a1 => opCall (val st c) (val st k) (val st a0) (val st a1) st
+  | .call c k a0 a1 cs adj => opCall (val st c) (val st k) (val st a0) (val st a1) (cs.map (val st)) adj st
+  | .hashAl ins nout => opHashAl (ins.map (val st)) nout st
   | .extLin .. => st
   | .extMul .. => st
   | .extFromWords .. => st
@@ -2011,7 +2139,8 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | hashRead c p => exact good_hashRead _ _ _ h
   | hashAlloc c v0 v1 v2 v3 => exact good_hashAlloc _ _ _ h
   | hash c ins => exact good_hash _ _ _ h
-  | call c k a0 a1 => exact good_call _ _ _ _ _ h
+  | call c k a0 a1 cs adj => exact good_call _ _ _ _ _ _ _ h
+  | hashAl ins nout => exact good_hashAl _ _ _ h
   | extLin _ _ => exact h
   | extMul _ _ => exact h
   | extFromWords _ => exact h
@@ -2093,11 +2222,14 @@ def preambleRows (regionId cost : Nat) : List WordAndRow :=
 def fuel0 (cost : Nat) : WordLin :=
   ((WordLin.word wFuelIn).xorC (WordLin.const (BitVec.ofNat 64 cost))).xorC (WordLin.shift wFuelScan (.sll 1))
 
-def initSt (regionId cost : Nat) : RSt :=
-  { next := 7
+/-- The carried inputs' words, as values. -/
+def carryVals (ncarry : Nat) : List WordLin := (List.range ncarry).map fun i => WordLin.word (wCarry i)
+
+def initSt (regionId cost ncarry : Nat) : RSt :=
+  { next := 7 + ncarry
     rows := preambleRows regionId cost
     muls := []
-    env := [WordLin.word wArg0, WordLin.word wArg1]
+    env := [WordLin.word wArg0, WordLin.word wArg1] ++ carryVals ncarry
     mat := [(WordLin.const (BitVec.ofNat 64 regionId), wRegion), (WordLin.shift wOk0 (.sar 63), wOk0)]
     ens := []
     ok := WordLin.shift wOk0 (.sar 63)
@@ -2144,7 +2276,8 @@ theorem preamble_rows_sound (regionId cost : Nat) (hcost : cost < 2 ^ 64) (w : N
     simp only [fuel0, WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_const, WordLin.eval_shift, eval_sll1]
     exact hd
 
-theorem inv_init (regionId cost : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) : Inv cost (initSt regionId cost) := by
+theorem inv_init (regionId cost ncarry : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) :
+    Inv cost (initSt regionId cost ncarry) := by
   refine ⟨isMask_sar _, by intro e he; simp [initSt] at he, fun w hw => ?_⟩
   obtain ⟨hEm, hreg, hmask, hbit, hok, hfuel⟩ := preamble_rows_sound regionId cost h64 w hw
   have hokm : IsMaskV (w wOk0) := by rw [hok]; unfold IsMaskV; split <;> simp
@@ -2171,7 +2304,8 @@ theorem inv_init (regionId cost : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) :
     omega
 
 /-- The fold of a region's operations from the preamble. -/
-def run2 (src : SemSrc) : RSt × XSt := src.ops.foldl (stepX src.slotBase) (initSt src.regionId src.cost, x0)
+def run2 (src : SemSrc) : RSt × XSt :=
+  src.ops.foldl (stepX src.slotBase) (initSt src.regionId src.cost src.ncarry, x0)
 
 def runOps (src : SemSrc) : RSt := (run2 src).1
 
@@ -2186,7 +2320,7 @@ theorem inv_foldl : ∀ (ops : List SOp) (st : RSt), Inv cost st → Inv cost (o
   | op :: ops, st, h => inv_foldl ops _ (good_step st op h)
 
 theorem inv_runOps (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) : Inv src.cost (runOps src) :=
-  inv_foldlX _ _ _ (inv_init _ _ h1 h64)
+  inv_foldlX _ _ _ (inv_init _ _ _ h1 h64)
 
 /-- Epilogue rows: `fuel_out = oof ? fuel_in : fuel`, `ret0 = raw & ok`. -/
 def epilogueRows (st : RSt) (raw : WordLin) (fo : Nat) : List WordAndRow :=
@@ -2328,6 +2462,7 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | mul a b lo hi => cases hen
   | field _ _ => cases hen
+  | hashAl _ _ => cases hen
 
 /-- **Every port of a compiled region reads what its link needs.** At a satisfying assignment every
 port's `en` is a mask set only in an enabled lane (so bit 0 set means `en = !0` in an enabled
@@ -2344,7 +2479,10 @@ theorem compile_ports_sound (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost
   · rcases mem_arenaPorts.mp hp with ⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, _, rfl⟩
     · exact (hE _ he).1
     · exact (hE _ he).1
-  · obtain ⟨en, ins, outs, he, rfl⟩ := mem_hashPorts.mp hp; exact (hE _ he).1
+  · rcases mem_hashPorts.mp hp with ⟨en, ins, outs, he, rfl⟩ | ⟨ins, outs, _, rfl⟩
+    · exact (hE _ he).1
+    · obtain ⟨hi, hs, _, _⟩ := compile_inv src h1 h64 w hsat
+      exact ⟨(hi.2.2 w hs).1.1, fun h => h⟩
 
 end SemReg
 
@@ -2399,7 +2537,16 @@ def hashRead (c p : Nat) : SP (Nat × Nat × Nat × Nat) := do
 def hashAlloc (c v0 v1 v2 v3 : Nat) : SP Nat := emit (.hashAlloc c v0 v1 v2 v3)
 def hash64 (c : Nat) (ins : List Nat) : SP (Nat × Nat × Nat × Nat) := do
   let a ← emit (.hash c ins); return (a, a + 1, a + 2, a + 3)
-def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1)
+def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1 [] false)
+/-- A call that also passes the carried words `carry` (the callee's `ncarry` of them). -/
+def callC (c callee a0 a1 : Nat) (carry : List Nat) : SP Nat := emit (.call c callee a0 a1 carry false)
+/-- An adjacent call: answered by the next lane of this region (`callee` must be its id). -/
+def callNext (c callee a0 a1 : Nat) (carry : List Nat := []) : SP Nat := emit (.call c callee a0 a1 carry true)
+/-- An aligned hash of `ins` with `nout` output words (their first id). -/
+def hashAl (ins : List Nat) (nout : Nat) : SP Nat := emit (.hashAl ins nout)
+/-- The aligned Keccak-p permutation of a 25-word state. -/
+def perm (st : List Nat) : SP (List Nat) := do
+  let a ← hashAl st 25; return (List.range 25).map (a + ·)
 def extLin (c : BinExt320) (ts : List (Nat × Nat)) : SP Nat := emitE (.extLin c ts)
 def extConst (c : BinExt320) : SP Nat := extLin c []
 def extAdd (a b : Nat) : SP Nat := extLin 0 [(a, 0), (b, 0)]
@@ -2411,14 +2558,20 @@ def extToWords (a : Nat) : SP (List Nat) := do
 /-- The source of a region whose body is `prog` (returning the value of `ret0`). With field
 values, the slot block goes at the first multiple of its size past the body's words (the body's
 word count does not depend on where the block is). -/
-def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc :=
-  let r := prog.run { nvals := 2, nexts := 0, ops := [] }
-  let src : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0 }
+def regionC (regionId : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat) : SemSrc :=
+  let r := prog.run { nvals := 2 + ncarry, nexts := 0, ops := [] }
+  let src : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0, ncarry }
   let n := (SemReg.runX src).nslot
   if n = 0 then src else
     let blk := 8 * 2 ^ SemReg.clog2 n
     let body := (SemReg.compile { src with slotBase := 2 ^ 40 }).ret0Word + 1
     { src with slotBase := (body + blk - 1) / blk * blk }
+
+/-- A region without carried inputs. -/
+def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc := regionC regionId name cost 0 prog
+
+/-- Carried input `i`'s value id (after `arg0`, `arg1`). -/
+def carryIn (i : Nat) : SP Nat := pure (2 + i)
 
 end SP
 
@@ -2488,8 +2641,10 @@ def recursiveTreeBook : SemBook :=
     srcs := [evalTreeSrc, reg1, reg2] }
 
 /-- `merkle_while_step`: while the path is not empty, read its step `(is_right, sibling)`, read the
-current and sibling hash records, hash them in order, allocate the parent and recurse on it. -/
-def merkleStepSrc : SemSrc := SP.region 0 "merkle_while_step" 3 do
+current and sibling hash records, hash them in order, allocate the parent and recurse on it. With
+`kinds` the hash is an aligned port and the self-call an adjacent one (the same program; only the
+connections differ). -/
+def merkleStepSrcK (kinds : Bool) : SemSrc := SP.region 0 "merkle_while_step" 3 do
   let curPtr ← SP.arg0
   let pathPtr ← SP.arg1
   let selfId ← SP.const 0#64
@@ -2507,10 +2662,15 @@ def merkleStepSrc : SemSrc := SP.region 0 "merkle_while_step" 3 do
   let r2 ← SP.mux isRight c2 s2
   let l3 ← SP.mux isRight s3 c3
   let r3 ← SP.mux isRight c3 s3
-  let (p0, p1, p2, p3) ← SP.hash64 cont [l0, l1, l2, l3, r0, r1, r2, r3]
+  let (p0, p1, p2, p3) ← if kinds then do
+      let a ← SP.hashAl [l0, l1, l2, l3, r0, r1, r2, r3] 4
+      pure (a, a + 1, a + 2, a + 3)
+    else SP.hash64 cont [l0, l1, l2, l3, r0, r1, r2, r3]
   let parentPtr ← SP.hashAlloc cont p0 p1 p2 p3
-  let loopRetPtr ← SP.call cont selfId parentPtr nextPathPtr
+  let loopRetPtr ← if kinds then SP.callNext cont selfId parentPtr nextPathPtr else SP.call cont selfId parentPtr nextPathPtr
   SP.mux cont loopRetPtr curPtr
+
+def merkleStepSrc : SemSrc := merkleStepSrcK false
 
 /-- **Book 2: `lazy_merkle_dag_while` (`1` region: `merkle_while_step`).** -/
 def lazyMerkleLoopBook : SemBook :=
@@ -2682,7 +2842,7 @@ theorem scK2_spec : scK2 * (scX * (scX + 1)) = 1 := by decide +kernel
 is at cell `arg0 + 16`. With `p(1) = claim + p(0)`, `p(r) = p(0) + r (claim + c2 (1 + r))` where
 `c2 = K1 claim + K2 (p(X) + p(0))`: four field rows. A round whose `p(r)` is not the next claim
 traps; with `arg1 > 1` rounds left the region runs the next round by calling itself. -/
-def sumcheckRoundSrc : SemSrc := SP.region 0 "sumcheck_round" 1 do
+def sumcheckRoundSrcK (adj : Bool) : SemSrc := SP.region 0 "sumcheck_round" 1 do
   let p ← SP.arg0
   let n ← SP.arg1
   let one ← SP.const 1#64
@@ -2740,8 +2900,10 @@ def sumcheckRoundSrc : SemSrc := SP.region 0 "sumcheck_round" 1 do
   let more ← SP.ltu one n
   let nm1 ← SP.subK n 1#64
   let selfId ← SP.const 0#64
-  let _ ← SP.call more selfId nx nm1
+  let _ ← if adj then SP.callNext more selfId nx nm1 else SP.call more selfId nx nm1
   SP.const 0#64
+
+def sumcheckRoundSrc : SemSrc := sumcheckRoundSrcK false
 
 /-- `arg1` rounds of a degree-2 sum-check from the round at cell `arg0` (stage 1 of the recursion:
 field rows in a region). -/
@@ -2751,17 +2913,175 @@ def sumcheckRoundsBook : SemBook :=
     rootMode := .retWord
     srcs := [sumcheckRoundSrc] }
 
-/-- The eight books whose artifacts `sem_vm` loads. -/
+/-! ### Books written with adjacent and aligned ports
+
+The same programs with other connections, and the ones only the new kinds make cheap: a loop's
+state carried by adjacency in the row's words, a Keccak permutation per row by an aligned port. -/
+
+/-- `lazyMerkleLoopBook` with its hash aligned and its loop adjacent. -/
+def lazyMerkleAdjBook : SemBook :=
+  { name := "lazy_merkle_adjacent", hashKind := .keccak256, rootMode := .arenaHashPtr, srcs := [merkleStepSrcK true] }
+
+/-- `sumcheckRoundsBook` with its loop adjacent. -/
+def sumcheckRoundsAdjBook : SemBook :=
+  { name := "sumcheck_rounds_adjacent", hashKind := .keccak256, rootMode := .retWord, srcs := [sumcheckRoundSrcK true] }
+
+/-- **The phase-1 instance: a permutation chain.** Region 0 (called by the entry) starts a chain
+of `arg0 ≥ 1` rows of region 1 on the zero state; each row of region 1 permutes its carried
+25-word state with an aligned Keccak-p port and passes the result to the next row by an adjacent
+call; the last row returns word 0 of `Keccak-p^arg0(0)`. -/
+def permChainBook : SemBook :=
+  let start := SP.region 0 "perm_chain_start" 1 do
+    let one ← SP.const 1#64
+    let chainId ← SP.const 1#64
+    let z ← SP.const 0#64
+    let n ← SP.arg0
+    SP.callC one chainId n z (List.replicate 25 z)
+  let chain := SP.regionC 1 "perm_chain_row" 1 25 do
+    let one ← SP.const 1#64
+    let selfId ← SP.const 1#64
+    let n ← SP.arg0
+    let st ← (List.range 25).mapM SP.carryIn
+    let out ← SP.perm st
+    let more ← SP.ltu one n
+    let n1 ← SP.subK n 1#64
+    let z ← SP.const 0#64
+    let r ← SP.callNext more selfId n1 z out
+    SP.mux more r (out.getD 0 0)
+  { name := "perm_chain", hashKind := .turboShake12, rootMode := .retWord, srcs := [start, chain] }
+
+/-- The Merkle-path walk with the running digest carried by adjacency (no arena write or read of
+it per level): region 0 reads the leaf and starts the chain; each row of region 1 hashes its
+carried digest with the sibling (aligned) and passes the parent to the next row; the last row
+writes the root to the arena and returns its pointer. -/
+def lazyMerkleCarryBook : SemBook :=
+  let start := SP.region 0 "merkle_carry_start" 1 do
+    let one ← SP.const 1#64
+    let chainId ← SP.const 1#64
+    let z ← SP.const 0#64
+    let (c0, c1, c2, c3) ← SP.hashRead one (← SP.arg0)
+    SP.callC one chainId (← SP.arg1) z [c0, c1, c2, c3]
+  let chain := SP.regionC 1 "merkle_carry_row" 3 4 do
+    let selfId ← SP.const 1#64
+    let z ← SP.const 0#64
+    let pathPtr ← SP.arg0
+    let c0 ← SP.carryIn 0
+    let c1 ← SP.carryIn 1
+    let c2 ← SP.carryIn 2
+    let c3 ← SP.carryIn 3
+    let cont ← SP.neZero pathPtr
+    let fin ← SP.isZero pathPtr
+    let (metaPtr, nextPathPtr) ← SP.consRead cont pathPtr
+    let (isRightBit, sibPtr) ← SP.consRead cont metaPtr
+    let isRight ← SP.bit0 isRightBit
+    let (s0, s1, s2, s3) ← SP.hashRead cont sibPtr
+    let l0 ← SP.mux isRight s0 c0
+    let r0 ← SP.mux isRight c0 s0
+    let l1 ← SP.mux isRight s1 c1
+    let r1 ← SP.mux isRight c1 s1
+    let l2 ← SP.mux isRight s2 c2
+    let r2 ← SP.mux isRight c2 s2
+    let l3 ← SP.mux isRight s3 c3
+    let r3 ← SP.mux isRight c3 s3
+    let p ← SP.hashAl [l0, l1, l2, l3, r0, r1, r2, r3] 4
+    let loopRet ← SP.callNext cont selfId nextPathPtr z [p, p + 1, p + 2, p + 3]
+    let rootPtr ← SP.hashAlloc fin c0 c1 c2 c3
+    SP.mux cont loopRet rootPtr
+  { name := "lazy_merkle_carried", hashKind := .keccak256, rootMode := .arenaHashPtr, srcs := [start, chain] }
+
+/-- Bytes `8 k .. 8 k + 7` of `left50 ‖ right50`, the TurboSHAKE256 block of a `Digest50` node
+before padding, from the digests' seven words each (the seventh holds two bytes). -/
+def digest50BlockWord (l r : List Nat) (k : Nat) : SP Nat := do
+  if k < 6 then pure (l.getD k 0)
+  else if k = 6 then
+    let lo ← SP.const 0xFFFF#64
+    let a ← SP.and (l.getD 6 0) lo
+    let b ← SP.shl (r.getD 0 0) 16
+    SP.xor a b
+  else if k < 13 then
+    -- bytes `8 k ..`: right bytes `8 k - 50 ..`, i.e. `r[k-7] >> 48 | r[k-6] << 16`
+    let a ← SP.shr (r.getD (k - 7) 0) 48
+    let b ← SP.shl (r.getD (k - 6) 0) 16
+    SP.xor a b
+  else SP.const 0#64
+
+/-- **A `Digest50` Merkle climb.** TurboSHAKE256 (domain `0x1B`) with 50-byte digests, one
+permutation per level by an aligned port, the running digest (seven words) carried by adjacency.
+Region 0 reads the leaf (`arg0`, four cells) and starts the chain on the path (`arg1`, cons cells
+`(meta, next)`, `meta = (isRight, sibling)`); each row of region 1 hashes its digest with the
+sibling; the last row compares the digest with the expected root (cells at the chain's `arg1`)
+and traps if they differ, else returns `1`. -/
+def digest50ClimbBook : SemBook :=
+  let start := SP.region 0 "digest50_start" 1 do
+    let one ← SP.const 1#64
+    let chainId ← SP.const 1#64
+    let leaf ← SP.arg0
+    let path ← SP.arg1
+    let (d0, d1) ← SP.consRead one leaf
+    let (d2, d3) ← SP.consRead one (← SP.addK leaf 1#64)
+    let (d4, d5) ← SP.consRead one (← SP.addK leaf 2#64)
+    let (d6, _) ← SP.consRead one (← SP.addK leaf 3#64)
+    let d6m ← SP.and d6 (← SP.const 0xFFFF#64)
+    let (rootPtr, pathHead) ← SP.consRead one path
+    SP.callC one chainId pathHead rootPtr [d0, d1, d2, d3, d4, d5, d6m]
+  let chain := SP.regionC 1 "digest50_row" 2 7 do
+    let selfId ← SP.const 1#64
+    let pathPtr ← SP.arg0
+    let rootPtr ← SP.arg1
+    let cur ← (List.range 7).mapM SP.carryIn
+    let cont ← SP.neZero pathPtr
+    let fin ← SP.isZero pathPtr
+    let (metaPtr, nextPathPtr) ← SP.consRead cont pathPtr
+    let (isRightBit, sibPtr) ← SP.consRead cont metaPtr
+    let isRight ← SP.bit0 isRightBit
+    let (s0, s1) ← SP.consRead cont sibPtr
+    let (s2, s3) ← SP.consRead cont (← SP.addK sibPtr 1#64)
+    let (s4, s5) ← SP.consRead cont (← SP.addK sibPtr 2#64)
+    let (s6, _) ← SP.consRead cont (← SP.addK sibPtr 3#64)
+    let s6m ← SP.and s6 (← SP.const 0xFFFF#64)
+    let sib := [s0, s1, s2, s3, s4, s5, s6m]
+    let l ← (List.range 7).mapM fun i => SP.mux isRight (sib.getD i 0) (cur.getD i 0)
+    let r ← (List.range 7).mapM fun i => SP.mux isRight (cur.getD i 0) (sib.getD i 0)
+    let body ← (List.range 13).mapM (digest50BlockWord l r)
+    -- byte 100 = word 12 byte 4: the domain; byte 135 = word 16 byte 7: `0x80`
+    let dom ← SP.const 0x1B00000000#64
+    let w12 ← SP.xor (body.getD 12 0) dom
+    let last ← SP.const 0x8000000000000000#64
+    let z ← SP.const 0#64
+    let block := body.take 12 ++ [w12, z, z, z, last] ++ List.replicate 8 z
+    let out ← SP.perm block
+    let mask ← SP.const 0xFFFF#64
+    let o6 ← SP.and (out.getD 6 0) mask
+    let next := out.take 6 ++ [o6]
+    let loopRet ← SP.callNext cont selfId nextPathPtr rootPtr next
+    -- the last row: compare with the root's seven words (cells `rootPtr .. rootPtr + 3`)
+    let (e0, e1) ← SP.consRead fin rootPtr
+    let (e2, e3) ← SP.consRead fin (← SP.addK rootPtr 1#64)
+    let (e4, e5) ← SP.consRead fin (← SP.addK rootPtr 2#64)
+    let (e6, _) ← SP.consRead fin (← SP.addK rootPtr 3#64)
+    let e6m ← SP.and e6 (← SP.const 0xFFFF#64)
+    let exp := [e0, e1, e2, e3, e4, e5, e6m]
+    let diffs ← (List.range 7).mapM fun i => SP.xor (exp.getD i 0) (cur.getD i 0)
+    let acc ← diffs.foldlM (fun a d => SP.or a d) z
+    let bad ← SP.neZero acc
+    let badFin ← SP.and bad fin
+    SP.trapIf badFin
+    let one ← SP.const 1#64
+    SP.mux cont loopRet one
+  { name := "digest50_climb", hashKind := .turboShake12, rootMode := .retWord, srcs := [start, chain] }
+
+/-- The books whose artifacts `sem_vm` loads. -/
 def allSemBooks : List SemBook :=
   [recursiveTreeBook, lazyMerkleLoopBook, dynamicDispatchBook, guardedTrapBook, skewedMultiRegionBook,
-    obliviousBranchLoopBook, secretTripCountBook, sumcheckRoundsBook]
+    obliviousBranchLoopBook, secretTripCountBook, sumcheckRoundsBook, lazyMerkleAdjBook, sumcheckRoundsAdjBook,
+    permChainBook, lazyMerkleCarryBook, digest50ClimbBook]
 
 /-- Every region of every book pays a fuel cost of at least `1` (the hypothesis of the fuel and
 enable theorems). -/
 theorem allSemBooks_costs : ∀ b ∈ allSemBooks, ∀ s ∈ b.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
   decide +kernel
 
-/-! ## 6. Canonical Little-Endian `SVB4`/`SVE1` Binary Codec & Artifact Manifest -/
+/-! ## 6. Canonical Little-Endian `SVB5`/`SVE1` Binary Codec & Artifact Manifest -/
 
 private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
   (((ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))).push
@@ -2785,13 +3105,15 @@ private def pushU32s (ba : ByteArray) (xs : List Nat) : ByteArray :=
 /-- One effect: a tag byte and its words. -/
 private def encodeEffect (ba : ByteArray) : Effect → ByteArray
   | .call p =>
-    pushU32s (ba.push 0) [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status]
+    (pushU32List (pushU32s (ba.push 0) [p.en, p.callee, p.arg0, p.arg1, p.fuelIn, p.ret, p.fuelOut, p.status])
+      p.carry).push (if p.adj then 1 else 0)
   | .read en addr f s => pushU32s (ba.push 1) [en, addr, f, s]
   | .alloc en ptr cells =>
     cells.foldl (fun acc c => pushU32s acc [c.1, c.2.1, c.2.2]) (pushU32s (ba.push 2) [en, ptr, cells.length])
   | .hash en ins outs => pushU32List (pushU32List (pushU32 (ba.push 3) en) ins) outs
   | .mul a b lo hi => pushU32s (ba.push 4) [a, b, lo, hi]
   | .field row slot => pushU32s (ba.push 5) [row, slot]
+  | .hashAl ins outs => pushU32List (pushU32List (ba.push 6) ins) outs
 
 private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
   (ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))
@@ -2824,24 +3146,25 @@ private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
 private def pushPorts (ba : ByteArray) (ps : List Port) : ByteArray :=
   ps.foldl pushPort (pushU32 ba ps.length)
 
-/-- A region: id, name, cost, its `WPRG` circuit, its record words
-`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, its effects in program order, its
-exec, arena and hash ports, and its field block: the slot base word and the `BXPR` system (empty
-without field values). -/
+/-- A region: id, name, cost, its `WPRG` circuit, its carried-input count and record words
+`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status, carry..)`, its effects in program
+order, its ports by kind (lookup exec, adjacent exec, arena, lookup hash, aligned hash), and its
+field block: the slot base word and the `BXPR` system (empty without field values). -/
 private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray :=
   let ba := pushU64Nat ba r.src.regionId
   let ba := pushString ba r.src.name
   let ba := pushU64Nat ba r.src.cost
   let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
-  let ba := pushU32s ba r.record
+  let ba := pushU32List ba r.record
   let ba := r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
-  let ba := pushPorts (pushPorts (pushPorts ba r.execPorts) r.arenaPorts) r.hashPorts
+  let ba := pushPorts (pushPorts ba r.lookupExecPorts) r.adjPorts
+  let ba := pushPorts (pushPorts (pushPorts ba r.arenaPorts) r.lookupHashPorts) r.alignedPorts
   pushBytes (pushU32 ba r.src.slotBase) (if r.nslot = 0 then ByteArray.empty else encodeBxpr r.slotVars r.bx)
 
-/-- Encode a `SemBook` into canonical `SVB4` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
+/-- Encode a `SemBook` into canonical `SVB5` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
 def encodeSemBook (book : SemBook) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x34] -- "SVB4"
-  let ba := pushU32 magic 4
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x35] -- "SVB5"
+  let ba := pushU32 magic 5
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
@@ -2875,7 +3198,7 @@ def allSemEntryArtifacts : List (String × SemRootMode × Bool) :=
     ("entry_arenahash_plain.sementry", .arenaHashPtr, false),
     ("entry_arenahash_oblivious.sementry", .arenaHashPtr, true) ]
 
-/-- All 8 `SemVm` program book `SVB4` artifacts emitted into `artifacts/sem_vm/`. -/
+/-- The `SemVm` program book `SVB5` artifacts emitted into `artifacts/sem_vm/`. -/
 def allSemBookArtifacts : List (String × SemBook) :=
   [ ("recursive_tree.sembook", recursiveTreeBook),
     ("lazy_merkle_loop.sembook", lazyMerkleLoopBook),
@@ -2884,7 +3207,12 @@ def allSemBookArtifacts : List (String × SemBook) :=
     ("skewed_multi_region.sembook", skewedMultiRegionBook),
     ("oblivious_branch_loop.sembook", obliviousBranchLoopBook),
     ("secret_trip_count.sembook", secretTripCountBook),
-    ("sumcheck_rounds.sembook", sumcheckRoundsBook) ]
+    ("sumcheck_rounds.sembook", sumcheckRoundsBook),
+    ("lazy_merkle_adjacent.sembook", lazyMerkleAdjBook),
+    ("sumcheck_rounds_adjacent.sembook", sumcheckRoundsAdjBook),
+    ("perm_chain.sembook", permChainBook),
+    ("lazy_merkle_carried.sembook", lazyMerkleCarryBook),
+    ("digest50_climb.sembook", digest50ClimbBook) ]
 
 /-! ## 7. `WordCompile` Pure-Region Bridge, `WPRG` Roundtrips & Negative Teeth -/
 

@@ -11,6 +11,9 @@
 //!   that commits only a segment's live entries and one padding instance.
 //! * [`slab`]: [`SlabProver`] / [`SlabVerifier`], the traits [`CoProver`] / [`CoVerifier`].
 //! * [`wiring`]: public copy and constant constraints between table positions.
+//! * [`pointer_link`], [`adjacent_link`], [`aligned_link`]: the three ways a port of a lane is
+//!   connected to a record elsewhere: a lookup through a committed pointer, the record of the next
+//!   lane (a shift check), and entry `u` of a companion table in lane `u` (two evaluation claims).
 //! * [`word_ops`]: contiguous CSR [`WordSystem`] (`WPRG` binary codec), transparent [`WordAndCo`],
 //!   rank-1 lane-collapsed [`SimdWordAndCo`], ragged multi-region [`RaggedSimdWordAndCo`], and
 //!   hiding `WordAndZkCo`.
@@ -41,6 +44,8 @@
 
 #![deny(warnings)]
 
+pub mod adjacent_link;
+pub mod aligned_link;
 pub mod binext_mul;
 mod bit_stream;
 pub mod blinded_port;
@@ -65,6 +70,8 @@ pub mod wiring;
 pub mod word_ops;
 pub mod zk;
 
+pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};
+pub use aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkError, AlignedLinkProof, AlignedPort};
 pub use binext_mul::{
     BinExtLin, BinExtMulCo, BinExtMulError, BinExtMulProof, BinExtMulZkCo, BinExtMulZkProof,
     BinExtSystem, PackedBinExtTerm, SLOT_BIT_VARS, SLOT_WORD_STRIDE, SimdBinExtMulCo,
