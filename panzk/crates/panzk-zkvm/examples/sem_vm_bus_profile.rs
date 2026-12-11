@@ -36,7 +36,11 @@ fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
     ptr
 }
 
+/// A hash record: cells `p` and `p ^ 1`, so `p` is even (an odd next cell is skipped).
 fn alloc_hash(arena: &mut Vec<u64>, h: [u64; 4]) -> u64 {
+    if !(arena.len() / 2).is_multiple_of(2) {
+        arena.extend([0, 0]);
+    }
     let ptr = (arena.len() / 2) as u64;
     arena.extend_from_slice(&h);
     ptr
@@ -84,7 +88,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
             r.system.num_rows(),
             1usize << r.system.transparent_row_vars(),
             r.subcalls.len(),
-            r.arena_reads.len(),
+            r.arena_ports.len(),
             r.hash_ops.len()
         );
     }
