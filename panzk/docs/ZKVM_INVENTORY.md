@@ -448,6 +448,9 @@ something a Lean theorem is cited for.
 - **V2-4** Entry circuit layout (`w_en=0 .. w_settled_root=17..20`, `w_fuel_envelope=21`, ...)
   duplicated in Rust (`sem_vm.rs:676-698`) from `entryW*` (`SemVmRegionsEmit.lean:702-731`); the
   entry `.wprog` carries no port metadata. Completeness.
+  *2026-12-11: gone. Lean emits the entry circuit with its layout and ports (`SVE1`,
+  `encodeSemEntry`, `entry_ports_sound`) and each region's exec, arena and hash ports (`SVB3`,
+  `compile_ports_sound`); Rust loads them and checks their shape.*
 - **V2-5** The body tape has no Lean semantics (`SemBodyOp` is "untrusted native witness-evaluator
   tape", `SemVmRegionsEmit.lean:1013`). Its meaning exists only in Rust, twice: `exec_region`
   (`sem_vm.rs:1733-2021`) and the `en = 0` padding interpreter (`:502-603`), whose disabled-case
@@ -456,8 +459,10 @@ something a Lean theorem is cited for.
   Completeness for the circuit; but it is the only definition of what a book means.
   *2026-12-11: the tape is gone. A book is a Lean source program (`SemSrc`, `SOp`) compiled by
   `SemReg.compile`; Rust runs a lane by solving the emitted rows between the effects the book
-  lists, with each disabled effect's values fixed by Lean (`SemReg.compile_disabled`). A Lean
-  evaluator for `SemSrc` and its refinement theorem are not written yet.*
+  lists, with each disabled effect's values fixed by Lean (`SemReg.compile_disabled`). `SemVmRefine.evalSrc` gives a source
+  program its meaning and `compile_refines` proves every satisfying assignment is an evaluation;
+  `book_sound` is the end-to-end statement, with the exec link, the heap and the sponge as its
+  only hypotheses.*
 - **V2-6** `ActivationChannel.lean` models two channels (Call, Return), one argument, strict
   `fuelIn` descent, and assumes unique `(region, callId)` (`hUniqueId` `:477`;
   `tooth_duplicate_callId_forges_return` `:649` shows the attack without it). Rust uses one channel
