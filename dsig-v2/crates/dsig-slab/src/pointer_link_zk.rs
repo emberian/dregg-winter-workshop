@@ -87,7 +87,7 @@ use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{
     BIT_VARS, LinkHost, LinkTarget, PointerLinkCo, bits_point, chunk_mask, compress, entry_table, fill_link_pointers,
-    mirror_pi, part_lanes, part_values, scaled_lut,
+    column_values, mirror_pi, scaled_lut,
 };
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
@@ -595,7 +595,7 @@ impl LinkOracle<'_> {
             .target
             .parts
             .iter()
-            .flat_map(|p| part_values(p, &part_lanes(self.layout, self.words, p, r), &self.eq_b))
+            .flat_map(|p| column_values(self.layout, self.words, p, r, &self.eq_b))
             .collect();
         let mut cols_r = BinExt::ZERO;
         for (k, &sk) in self.sel.iter().enumerate() {

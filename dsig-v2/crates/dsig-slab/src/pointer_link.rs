@@ -592,6 +592,19 @@ pub(crate) fn part_lanes(layout: &Layout, words: &[u64], p: &TargetPart, r: &[Bi
     fold_shared(&words[layout.word_range(p.seg)], layout.segment(p.seg).vars, p.slot_vars, &r[..p.entry_vars])
 }
 
+/// `T_pc,tau~(r_<w_p)` per column of part `p`, reading only the columns' words: one lane pass
+/// per column ([`lane_evals_strided`] over the column's words). For the hiding link, which has
+/// no claim batch on the part; the transparent link takes them from its [`part_lanes`] instead.
+pub(crate) fn column_values(layout: &Layout, words: &[u64], p: &TargetPart, r: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
+    let seg = &words[layout.word_range(p.seg)];
+    (0..p.columns.len())
+        .map(|c| {
+            let lanes = lane_evals_strided(1 << p.entry_vars, 1, |j| seg[p.word_of(c, j)], &r[..p.entry_vars]);
+            lanes[0].iter().zip(eq_b).fold(BinExt::ZERO, |acc, (&l, &e)| acc ^ (l * e))
+        })
+        .collect()
+}
+
 /// `T_pc,tau~(r_<w_p)` per column of part `p` from its [`part_lanes`]: column `c`'s 64 lane
 /// values weighted by `eq(tau_b, .)`.
 pub(crate) fn part_values(p: &TargetPart, lanes: &[BinExt], eq_b: &[BinExt]) -> Vec<BinExt> {
