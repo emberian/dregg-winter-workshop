@@ -1,12 +1,18 @@
 //! Host-side `SolanaKeccakSlab` v2 prover (`std` feature): builds single-instance (`B = 1`) and
 //! algebraically batched (`B = 2^{log_b}`, `1 <= B <= 8`) Lean `WPRG` + `ShoutRead` + `PublicIO`
 //! proofs over the Wiedemann binary tower `GF(2^16) ⊂ GF(2^64) ⊂ GF(2^192)` and Keccak-256
-//! (`sol_keccak256`-identical) with parallel `[HKKTW26]` PoW grinding and exact HVZK BaseFold openings.
+//! (`sol_keccak256`-identical) with parallel `[HKKTW26]` PoW grinding and HVZK BaseFold openings.
+//!
+//! Every blinding value (blind words, pads, mask coefficients, `omega`, Stage-0 salts) comes from a
+//! `ProverTape` keyed by the caller's 32 bytes of entropy ([`os_entropy`] in production), so a
+//! proof hides its witness only as well as that entropy is secret and fresh.
 
 extern crate std;
 
 use std::vec;
 use std::vec::Vec;
+
+use dsig_field::rng::XofRng;
 
 use crate::field::{
     CosetDomain, Ext3, GF2_64, bit_reverse, eq_at_index, fill_eq_table, mle_u64_with_eq,
@@ -26,21 +32,49 @@ use crate::slbc::{
 };
 use crate::wprg::{LeanShiftOp, VkView, WprgView};
 
-/// Deterministic host PRNG (SplitMix64) for reproducible tests & blinding pads.
-#[derive(Clone, Debug)]
-pub struct HostRng(u64);
+/// 32 bytes of operating-system randomness (`/dev/urandom`, as `dsig_field::rng::XofRng::from_os`)
+/// for the `entropy` argument of [`prove_solana_slab`], [`prove_solana_slab_batch`] and
+/// [`prove_slbc_for_sbf`]. Fixed entropy is for reproducible test vectors only.
+pub fn os_entropy() -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut e = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut e)?;
+    Ok(e)
+}
 
-impl HostRng {
-    pub fn from_seed(seed: u64) -> Self {
-        Self(seed)
+const TAPE_DOMAIN: &[u8] = b"dsig-solana-wire/prover-tape/v1";
+
+/// The random tape of one proving attempt: TurboSHAKE256 ([`XofRng`]) keyed by
+/// `keccak256(TAPE_DOMAIN | entropy | vk_digest | statements_root | witness_digest | attempt)`.
+///
+/// Keying by the statement and the witness as well as the entropy hedges a repeated or constant
+/// `entropy`: proofs of distinct witnesses never share a tape, so the joint linear system that
+/// recovers witnesses from proofs sharing one (the HVZK audit's R-1) does not arise.
+pub(crate) struct ProverTape(XofRng);
+
+impl ProverTape {
+    fn derive(
+        entropy: &[u8; 32],
+        vk_digest: &Digest,
+        statements_root: &Digest,
+        witness_digest: &Digest,
+        attempt: u64,
+    ) -> Self {
+        let mut key_in = Vec::with_capacity(TAPE_DOMAIN.len() + 4 * 32 + 8);
+        key_in.extend_from_slice(TAPE_DOMAIN);
+        key_in.extend_from_slice(entropy);
+        key_in.extend_from_slice(vk_digest);
+        key_in.extend_from_slice(statements_root);
+        key_in.extend_from_slice(witness_digest);
+        key_in.extend_from_slice(&attempt.to_le_bytes());
+        Self(XofRng::from_seed(host_keccak256(&key_in)))
     }
 
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+    fn next_u64(&mut self) -> u64 {
+        let v = self.0.next_u64();
+        #[cfg(test)]
+        hvzk_tests::TAPE_TRACE.with(|t| t.borrow_mut().push(v));
+        v
     }
 
     pub fn next_ext3(&mut self) -> Ext3 {
@@ -266,6 +300,14 @@ fn eq_spans_gf192(rho_w: &[Ext3]) -> bool {
     false
 }
 
+/// Whether the blind weights `{eq(r_rows_lo, i) eq(r_j, j)}` of an outer final span `GF(2^192)`
+/// over `GF(2)`, i.e. whether the final is uniformly masked. Impossible below two blind row
+/// variables (`64 << 1 < 192` weights), which `wprg::MIN_ROW_VARS` rules out.
+fn outer_finals_masked(r_j: &[Ext3], r_rows_lo: &[Ext3]) -> bool {
+    let vars: Vec<Ext3> = r_j.iter().chain(r_rows_lo).copied().collect();
+    eq_spans_gf192(&vars)
+}
+
 /// Encode public I/O word constraints `[(word_idx, value)]` into canonical bytes and return `(bytes, digest)`.
 pub fn encode_public_io(pub_words: &[(u16, u64)]) -> (Vec<u8>, Digest) {
     assert!(pub_words.len() <= 64);
@@ -420,24 +462,26 @@ pub struct ProvedSlab {
     pub security_tier: u8,
 }
 
-/// Prove a single (`B = 1`) Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`.
+/// Prove a single (`B = 1`) Lean `WPRG` + optional `ShoutRead` + `PublicIO` statement under `Everyday80`,
+/// blinded from `entropy` (see `ProverTape`; [`os_entropy`] for production).
 pub fn prove_solana_slab(
     vk_payload: &[u8],
     witness: &[u64],
     pub_words: &[(u16, u64)],
-    seed: u64,
+    entropy: &[u8; 32],
 ) -> ProvedSlab {
-    prove_solana_slab_batch(vk_payload, &[witness], &[pub_words], seed)
+    prove_solana_slab_batch(vk_payload, &[witness], &[pub_words], entropy)
 }
 
 /// Prove `B = 2^{log_b}` (`1 <= B <= 8`) independent statements of the same frozen `WprgVk` inside
 /// ONE unified `SolanaKeccakSlab` v2 proof sharing ONE outer zerocheck, ONE `ShoutRead` GKR + table
-/// check, ONE Ring-Switch, and ONE 190-query Disjoint-Coset `ZkBaseFold` opening.
+/// check, ONE Ring-Switch, and ONE 190-query Disjoint-Coset `ZkBaseFold` opening, blinded from
+/// `entropy` (see `ProverTape`; [`os_entropy`] for production).
 pub fn prove_solana_slab_batch(
     vk_payload: &[u8],
     witnesses: &[&[u64]],
     pub_words_batch: &[&[(u16, u64)]],
-    seed: u64,
+    entropy: &[u8; 32],
 ) -> ProvedSlab {
     let batch_count = witnesses.len();
     assert_eq!(batch_count, pub_words_batch.len());
@@ -470,10 +514,20 @@ pub fn prove_solana_slab_batch(
 
     let single_words = 1usize << wv_s;
     let half_words = 1usize << wv_total;
+    // Each outer final carries `64 << mv` blind bits, which must be able to cover `GF(2^192)`.
+    let mv = rv_total.min(wv_total - 2);
+    assert!(64usize << mv >= 192, "outer finals cannot be blinded with {mv} blind row variables");
+
+    let mut witness_bytes = Vec::with_capacity(8 * batch_count * vk.wprg.num_words);
+    for w in witnesses {
+        w.iter().for_each(|x| witness_bytes.extend_from_slice(&x.to_le_bytes()));
+    }
+    let witness_digest = host_keccak256(&witness_bytes);
+    drop(witness_bytes);
 
     let mut attempt = 0u64;
     loop {
-        let mut rng = HostRng::from_seed(seed ^ attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = ProverTape::derive(entropy, &vk_digest, &statements_root, &witness_digest, attempt);
         attempt += 1;
 
         let mut data_words = vec![0u64; half_words];
@@ -570,7 +624,6 @@ pub fn prove_solana_slab_batch(
         let outer_vars = 6 + rv_total + 1;
         let outer_size = 1usize << outer_vars;
         let sub_total = wv_total - 2;
-        let mv = rv_total.min(sub_total);
         let quad_stride = 1usize << sub_total;
 
         let mut e_tbl = vec![Ext3::ZERO; outer_size];
@@ -652,6 +705,12 @@ pub fn prove_solana_slab_batch(
         let r_rows = &r_outer[6..6 + rv_total];
         let r_rb = r_outer[6 + rv_total];
         if r_rb.is_zero() || r_rb == Ext3::ONE {
+            continue;
+        }
+        // Each final is `(1 + r_rb) data + r_rb pad_tail sum_{i,j} eq(r_rows_lo, i) eq(r_j, j) blind(i, j)`:
+        // uniform given the data exactly when `pad_tail != 0` and those weights span `GF(2^192)`.
+        let pad_tail = r_rows[mv..rv_total].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
+        if pad_tail.is_zero() || !outer_finals_masked(r_j, &r_rows[..mv]) {
             continue;
         }
         let scale_data = Ext3::ONE ^ r_rb;
@@ -822,7 +881,6 @@ pub fn prove_solana_slab_batch(
         // Blinding half (`b = 1`): WPRG blinding quadrants 0, 1, 2 across unified `r_rows`.
         let mut eq_r_rows_lo = vec![Ext3::ZERO; 1usize << mv];
         fill_eq_table(&r_rows[..mv], &mut eq_r_rows_lo);
-        let pad_tail = r_rows[mv..rv_total].iter().fold(Ext3::ONE, |acc, &x| acc * (Ext3::ONE ^ x));
         let scale_blind = r_rb * pad_tail;
         for i in 0..(1usize << mv) {
             let si = scale_blind * eq_r_rows_lo[i];
@@ -890,6 +948,11 @@ pub fn prove_solana_slab_batch(
 
         let mask = InnerMask::new(&mask_coeffs, inner_vars);
         let mask_sum = mask.hypercube_sum();
+        // Test-only cheat: publish `G + e` for the mask sum (then fix up `g(rho)` below).
+        #[cfg(test)]
+        let forge_e = hvzk_tests::FORGE_MASK_SUM.with(|f| f.get());
+        #[cfg(test)]
+        let mask_sum = mask_sum ^ forge_e.unwrap_or(Ext3::ZERO);
         proof.extend_from_slice(&mask_sum.to_bytes());
         t.absorb_ext3(&h, TAG_ZK_MASK_SUM, &[mask_sum]);
         let zk_lambda = t.challenge_nonzero_ext3(&h);
@@ -903,6 +966,10 @@ pub fn prove_solana_slab_batch(
             });
         proof.extend_from_slice(&seg_val.to_bytes());
         t.absorb_ext3(&h, TAG_SEG_VAL, &[seg_val]);
+        // The cheat's `e` reaches the verifier's last inner claim as `lambda e prod rho`; claiming
+        // `g(rho) + e prod rho` passes the inner check, so only the `g(rho)` binding can catch it.
+        #[cfg(test)]
+        let mask_eval = mask_eval ^ forge_e.map_or(Ext3::ZERO, |e| rho.iter().fold(e, |acc, &r| acc * r));
         proof.extend_from_slice(&mask_eval.to_bytes());
         t.absorb_ext3(&h, TAG_ZK_MASK_EVAL, &[mask_eval]);
 
@@ -1489,8 +1556,12 @@ pub struct SlbcSbfProof {
 
 /// Prove `B = lean_witnesses.len()` (`1, 2, 4` or `8`) satisfying Lean witnesses of one `SLBC`
 /// v1/v2 circuit as one `SolanaKeccakSlab` proof that the `#![no_std]` crank verifies against the
-/// payload from [`encode_slbc_vk_payload`].
-pub fn prove_slbc_for_sbf(slbc: &[u8], lean_witnesses: &[&[u64]], seed: u64) -> Result<SlbcSbfProof, SlbcProveError> {
+/// payload from [`encode_slbc_vk_payload`], blinded from `entropy` ([`os_entropy`] for production).
+pub fn prove_slbc_for_sbf(
+    slbc: &[u8],
+    lean_witnesses: &[&[u64]],
+    entropy: &[u8; 32],
+) -> Result<SlbcSbfProof, SlbcProveError> {
     let b = lean_witnesses.len();
     if b == 0 || !b.is_power_of_two() || b > MAX_BATCH_COUNT {
         return Err(SlbcProveError::BatchSize);
@@ -1517,7 +1588,7 @@ pub fn prove_slbc_for_sbf(slbc: &[u8], lean_witnesses: &[&[u64]], seed: u64) -> 
     }
     let ext_refs: Vec<&[u64]> = exts.iter().map(Vec::as_slice).collect();
     let pub_refs: Vec<&[(u16, u64)]> = pub_words.iter().map(Vec::as_slice).collect();
-    let proved = prove_solana_slab_batch(&vk_payload, &ext_refs, &pub_refs, seed);
+    let proved = prove_solana_slab_batch(&vk_payload, &ext_refs, &pub_refs, entropy);
     Ok(SlbcSbfProof { vk_payload, proved, pub_words })
 }
 
@@ -1648,7 +1719,7 @@ mod hvzk_tests {
     use crate::field::quad_next_claim;
     use crate::slab::{verify_crank_step, zk_mask_limb_basis, zk_mask_monomials, zk_mask_weight_mle};
     use crate::wire::*;
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
 
     /// One inner round as the prover saw it: unmasked `(f0, f2)`, published `(c0, c2)`, and the
     /// first two entries of the weight and word tables before the fold.
@@ -1663,6 +1734,14 @@ mod hvzk_tests {
 
     std::thread_local! {
         pub(super) static INNER_TRACE: RefCell<Vec<RoundTrace>> = const { RefCell::new(Vec::new()) };
+        /// Every word the prover drew from its tape, in order, across attempts.
+        pub(super) static TAPE_TRACE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        /// Makes the prover publish `G + e` and the matching unbound `g(rho)` (see the prover).
+        pub(super) static FORGE_MASK_SUM: Cell<Option<Ext3>> = const { Cell::new(None) };
+    }
+
+    fn take_tape() -> Vec<u64> {
+        TAPE_TRACE.with(|t| core::mem::take(&mut *t.borrow_mut()))
     }
 
     fn take_trace() -> Vec<RoundTrace> {
@@ -1682,14 +1761,15 @@ mod hvzk_tests {
         v
     }
 
-    fn ext_rng(seed: u64) -> HostRng {
-        HostRng::from_seed(seed)
+    /// Test data (not prover randomness): a tape keyed by `tag` alone.
+    fn ext_rng(tag: u8) -> ProverTape {
+        ProverTape(XofRng::from_seed([tag; 32]))
     }
 
     #[test]
     fn masked_sumcheck_matches_brute_force_mask_polynomial() {
         let n = 5;
-        let mut rng = ext_rng(0x5EED);
+        let mut rng = ext_rng(0x5E);
         let w: Vec<Ext3> = (0..1 << n).map(|_| rng.next_ext3()).collect();
         let m: Vec<Ext3> = (0..1 << n).map(|_| Ext3::from_bit(rng.next_u64() & 1 == 1)).collect();
         let coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext3()).collect();
@@ -1729,7 +1809,7 @@ mod hvzk_tests {
 
     #[test]
     fn mask_weight_mle_matches_dense_fold_and_limb_packing() {
-        let mut rng = ext_rng(0xFACE);
+        let mut rng = ext_rng(0xFA);
         let n = 15;
         let rho: Vec<Ext3> = (0..n).map(|_| rng.next_ext3()).collect();
         let coeffs: Vec<Ext3> = (0..zk_mask_coeff_count(n)).map(|_| rng.next_ext3()).collect();
@@ -1764,6 +1844,11 @@ mod hvzk_tests {
     }
 
     fn host_verify(vk_payload: &[u8], proof: &ProvedSlab) -> Result<(), u32> {
+        host_verify_at(vk_payload, proof).map_err(|(_, e)| e)
+    }
+
+    /// Crank to the end; on rejection, the step that rejected and its error code.
+    fn host_verify_at(vk_payload: &[u8], proof: &ProvedSlab) -> Result<(), (u8, u32)> {
         let vk = VkView::parse(vk_payload).expect("payload parses");
         let p = &proof.proof_bytes;
         let mut stage = vec![0u8; STAGE_PAYLOAD_OFF + p.len() + vk.wprg.scratch_tail_bytes()];
@@ -1776,7 +1861,13 @@ mod hvzk_tests {
         stage[STAGE_BATCH_COUNT..STAGE_RESERVED].copy_from_slice(&proof.batch_count.to_le_bytes());
         stage[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + p.len()].copy_from_slice(p);
         let mut n = 0;
-        while !verify_crank_step(&HostKeccak256, &vk, &mut stage, DEFAULT_ROW_CHUNK)? {
+        loop {
+            let step = stage[STAGE_CRANK_STEP];
+            match verify_crank_step(&HostKeccak256, &vk, &mut stage, DEFAULT_ROW_CHUNK) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => return Err((step, e)),
+            }
             n += 1;
             assert!(n < 20_000);
         }
@@ -1793,11 +1884,11 @@ mod hvzk_tests {
         let secret_word = 3usize;
         let mut residuals = Vec::new();
         for secret in [0u64, 5, 11, 15] {
-            for seed in [11u64, 12] {
+            for entropy in [[11u8; 32], [12; 32]] {
                 let (a, b) = (0xF0F0_1234_5678_9ABCu64, 0x0FF0_FFFF_0000_1111u64);
                 let witness = [a, b, a & b, 0xDEAD_BEEF_0000_0000 | secret];
                 let _ = take_trace();
-                let proved = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], seed);
+                let proved = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], &entropy);
                 let trace = take_trace();
                 host_verify(&vk_payload, &proved).expect("masked proof verifies");
 
@@ -1867,5 +1958,106 @@ mod hvzk_tests {
         let n = 6 + 8 + 1;
         assert!(zk_mask_offset(11) + ZK_MASK_SLOTS <= (1 << 11) - (1 << p.pad_vars));
         assert!(zk_mask_coeff_count(n) <= ZK_MASK_MAX_COEFFS);
+    }
+
+    /// Prove the secret-word circuit with secret `secret` under `entropy`; return the proof and
+    /// every word the prover drew from its tape.
+    fn prove_secret(secret: u64, entropy: &[u8; 32]) -> (Vec<u8>, ProvedSlab, Vec<u64>) {
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let (a, b) = (0xF0F0_1234_5678_9ABCu64, 0x0FF0_FFFF_0000_1111u64);
+        let witness = [a, b, a & b, secret];
+        let _ = take_tape();
+        let proved = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], entropy);
+        let tape = take_tape();
+        let _ = take_trace();
+        host_verify(&vk_payload, &proved).expect("honest proof verifies");
+        (vk_payload, proved, tape)
+    }
+
+    /// Positions at which two tapes drew the same word (over their common prefix).
+    fn shared_words(x: &[u64], y: &[u64]) -> usize {
+        x.iter().zip(y).filter(|(a, b)| a == b).count()
+    }
+
+    /// Audit R-1: the tape was `SplitMix64(u64 seed)`, so one constant seed gave every proof the same
+    /// blind words, pads, mask coefficients, `omega` and salts, and ten such proofs determine all ten
+    /// witnesses from Stage-0 bytes. The tape is now keyed by entropy, statement and witness:
+    /// * one witness under two entropies: no tape word in common, and the proofs differ;
+    /// * two witnesses of one statement under ONE entropy (the audit's constant-seed caller): no
+    ///   tape word in common, so there is no shared unknown for the joint system to solve for;
+    /// * same entropy, witness and statement: byte-identical proofs (fixed test vectors stay fixed).
+    #[test]
+    fn r1_tape_is_fresh_per_entropy_and_per_witness() {
+        let (_, p1, t1) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x11; 32]);
+        let (_, p2, t2) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x22; 32]);
+        assert!(t1.len() > 4096 && t2.len() > 4096, "the tape covers blind words, pads, mask, omega, salts");
+        assert_eq!(shared_words(&t1, &t2), 0, "two entropies share tape words");
+        assert_eq!(p1.statements_root, p2.statements_root);
+        let root0 = PROOF_HEADER_BYTES - 32..PROOF_HEADER_BYTES;
+        assert_ne!(p1.proof_bytes[root0.clone()], p2.proof_bytes[root0.clone()], "Stage-0 roots coincide");
+
+        let (_, q1, u1) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x33; 32]);
+        let (_, q2, u2) = prove_secret(0xDEAD_BEEF_0000_000B, &[0x33; 32]);
+        assert_eq!(q1.statements_root, q2.statements_root, "one public statement, two secret witnesses");
+        assert_eq!(shared_words(&u1, &u2), 0, "one entropy gave two witnesses a shared tape");
+
+        let (_, again, t1_again) = prove_secret(0xDEAD_BEEF_0000_0005, &[0x11; 32]);
+        assert_eq!(t1_again, t1);
+        assert_eq!(again.proof_bytes, p1.proof_bytes);
+    }
+
+    #[test]
+    fn os_entropy_is_fresh() {
+        let (e1, e2) = (os_entropy().unwrap(), os_entropy().unwrap());
+        assert_ne!(e1, e2);
+        assert_ne!(e1, [0; 32]);
+    }
+
+    /// Audit R-2/R-4: `g(rho)` is published after the last inner round, so the inner check alone
+    /// accepts any claim the prover can solve for. The cheat publishes `G + e` and
+    /// `g(rho) + e prod rho`, which passes `STEP_INNER_FINAL` exactly; the `mu * g(rho)` term of the
+    /// ring-switch target against the committed mask's `mu * L` weight must reject it in
+    /// `STEP_BF_WFINAL`.
+    #[test]
+    fn r2_unbound_mask_evaluation_is_rejected_by_the_ring_switch_binding() {
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let (a, b) = (0x1234_5678_9ABC_DEF0u64, 0x0F0F_0F0F_F0F0_F0F0u64);
+        let witness = [a, b, a & b, 7];
+        for (k, e) in [Ext3([1, 0, 0]), Ext3([0x5EED, 0xC0DE, 0xF00D])].into_iter().enumerate() {
+            FORGE_MASK_SUM.with(|f| f.set(Some(e)));
+            let forged = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], &[0x40 + k as u8; 32]);
+            FORGE_MASK_SUM.with(|f| f.set(None));
+            let _ = (take_trace(), take_tape());
+            assert_eq!(
+                host_verify_at(&vk_payload, &forged),
+                Err((STEP_BF_WFINAL, ERR_BASEFOLD_SUMCHECK)),
+                "a forged g(rho) passed the inner sumcheck and must die at the binding"
+            );
+        }
+        let honest = prove_solana_slab(&vk_payload, &witness, &[(2, a & b)], &[0x40; 32]);
+        let _ = (take_trace(), take_tape());
+        host_verify_at(&vk_payload, &honest).expect("the same statement proves honestly");
+    }
+
+    /// Audit R-5: an outer final is masked by `64 << mv` blind bits (`mv = min(rv, wv - 2)`), so it
+    /// leaks below `mv = 2` whatever the challenges. `row_vars` floors at `MIN_ROW_VARS`, a
+    /// one-row circuit sits on that floor, and the prover's per-proof span check holds there.
+    #[test]
+    fn r5_row_floor_is_what_masks_the_outer_finals() {
+        use crate::wprg::MIN_ROW_VARS;
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let vk = VkView::parse(&vk_payload).unwrap();
+        assert_eq!(vk.wprg.num_and_rows, 1);
+        assert_eq!(vk.row_vars(), MIN_ROW_VARS, "a one-row circuit sits on the floor");
+        let mv = vk.row_vars().min(vk.wprg.word_vars() - 2);
+
+        let mut rng = ext_rng(0x55);
+        let r: Vec<Ext3> = (0..6 + MIN_ROW_VARS).map(|_| rng.next_ext3()).collect();
+        for blind_rows in 0..2 {
+            assert!(!outer_finals_masked(&r[..6], &r[6..6 + blind_rows]), "{} weights spanned GF(2^192)", 64 << blind_rows);
+        }
+        assert!(outer_finals_masked(&r[..6], &r[6..6 + mv]));
+        // And a proof at the floor goes through the prover's check (it would loop on a VK below it).
+        prove_secret(3, &[0x66; 32]);
     }
 }

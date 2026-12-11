@@ -579,9 +579,9 @@ fn host_prover_and_nostd_verifier_roundtrip_single_and_batched() {
     let p_refs: Vec<&[(u16, u64)]> = b4_p.iter().map(|v| v.as_slice()).collect();
 
     let cases = [
-        ("zklean_b1_m10", vk1.as_slice(), d1, prove_solana_slab(&vk1, &w1, &p1, 0xA1B2_C3D4)),
-        ("conservation_k4_b1_m11", vk2.as_slice(), d2, prove_solana_slab(&vk2, &w2, &p2, 0xB2C3_D4E5)),
-        ("zklean_b4_m12", vk1.as_slice(), d1, prove_solana_slab_batch(&vk1, &w_refs, &p_refs, 0xC3D4_E5F6)),
+        ("zklean_b1_m10", vk1.as_slice(), d1, prove_solana_slab(&vk1, &w1, &p1, &[0xA1; 32])),
+        ("conservation_k4_b1_m11", vk2.as_slice(), d2, prove_solana_slab(&vk2, &w2, &p2, &[0xB2; 32])),
+        ("zklean_b4_m12", vk1.as_slice(), d1, prove_solana_slab_batch(&vk1, &w_refs, &p_refs, &[0xC3; 32])),
     ];
 
     for (name, vk_payload, vk_digest, proved) in cases {
@@ -618,7 +618,7 @@ fn host_conservation_k4_split_run_verdict_cannot_be_forged() {
     let verdict_word = pub_words[2].0 as usize;
     assert_eq!(witness[verdict_word], 0, "splitEnv verdict must be 0 (tooth_split_rejected)");
 
-    let proved = prove_solana_slab(&vk, &witness, &pub_words, 0xD4E5_F607);
+    let proved = prove_solana_slab(&vk, &witness, &pub_words, &[0xD4; 32]);
     host_verify(&vk, vk_digest, proved.statements_root, 1, proved.security_tier, &proved.proof_bytes)
         .expect("honest verdict-0 statement verifies");
 
@@ -695,7 +695,7 @@ fn litesvm_close_vk_and_mmr_refuse_strangers_and_reclaim_rent_for_the_owner() {
 #[test]
 fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1A2B_3C4D);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x1A; 32]);
     let mut h = SvmHarness::new();
 
     // A one-lamport donation used to make plain CreateAccount fail permanently for each PDA.
@@ -779,7 +779,7 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
 #[test]
 fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x1111_2222);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x11; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     println!(
         "\n=== Benchmark 1: zkLean Word + 16x256 ShoutRead (B=1, m=11, Everyday80 >=81.364634b QROM@2^40 / >=113.893740b classical@2^64) ==="
@@ -888,7 +888,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
 #[test]
 fn litesvm_sbfv3_benchmark2_conservation_k4_b1_and_mmr() {
     let (vk_payload, vk_digest, witness, pub_words) = conservation_k4_honest();
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x3333_4444);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x33; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     println!(
         "\n=== Benchmark 2: Lean K=4 Conservation Kernel conservation_k4.wprog (B=1, m=11, Everyday80) ==="
@@ -1032,7 +1032,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
     }
     let w_refs: Vec<&[u64]> = witnesses.iter().map(|v| v.as_slice()).collect();
     let p_refs: Vec<&[(u16, u64)]> = pub_words_owned.iter().map(|v| v.as_slice()).collect();
-    let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, 0x7777_8888);
+    let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, &[0x77; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
 
     println!(
@@ -1120,7 +1120,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
     // Use a distinct `B = 1` verified proof at `leaf_index = 0` and `B = 4` verified proofs at
     // `leaf_index = 1..17` so `leaf 0 != leaf 1` and wrong-index tamper testing is cryptographically strict!
     let (_, _, w0_single, p0_single) = build_zklean_word_shout_circuit();
-    let proved_leaf0 = prove_solana_slab(&vk_payload, &w0_single, &p0_single, 0x1010_2020);
+    let proved_leaf0 = prove_solana_slab(&vk_payload, &w0_single, &p0_single, &[0x10; 32]);
     let schedule_b1 = [
         (2u8, "B1-1"),
         (3u8, "B1-2"),
@@ -1250,7 +1250,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
     }
     let w_refs: Vec<&[u64]> = witnesses.iter().map(|v| v.as_slice()).collect();
     let p_refs: Vec<&[(u16, u64)]> = pub_words_owned.iter().map(|v| v.as_slice()).collect();
-    let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, 0x8888_9999);
+    let proved = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, &[0x88; 32]);
     println!(
         "\n=== Benchmark 4: B=8 Batched zkLean Word + 16x256 ShoutRead in ONE Proof (m=13, Everyday80 >=81.350876b QROM@2^40 / >=111.972692b classical@2^64) ==="
     );
@@ -1310,7 +1310,7 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
 #[test]
 fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     let (vk_payload, vk_digest, witness, pub_words) = build_zklean_word_shout_circuit();
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x5555_6666);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x55; 32]);
     let vk_view = VkView::parse(&vk_payload).unwrap();
     let rv = vk_view.wprg.row_vars();
     let wv = vk_view.wprg.word_vars();
@@ -1350,7 +1350,7 @@ fn litesvm_sbfv3_adversarial_tamper_suite_batch_instance_and_all_phases() {
     }
     let w_refs: Vec<&[u64]> = witnesses_b4.iter().map(|v| v.as_slice()).collect();
     let p_refs: Vec<&[(u16, u64)]> = pubs_b4.iter().map(|v| v.as_slice()).collect();
-    let proved_b4 = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, 0x9999_AAAA);
+    let proved_b4 = prove_solana_slab_batch(&vk_payload, &w_refs, &p_refs, &[0x99; 32]);
 
     // Offset to instance `b = 2`'s output value inside proof_bytes:
     // Each pub_io block has 3 words -> `2 + 3 * 10 = 32 B`, so instance 2 starts at `44 + 2 * 32 = 108`.
@@ -1487,7 +1487,7 @@ fn host_scratch_tail_circuit_roundtrip_and_tamper() {
     assert!(vk_view.wprg.needs_scratch_tail());
     assert_eq!(vk_view.wprg.scratch_tail_bytes(), (1024 + 1024 + 1536) * 24);
 
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x7A11_0001);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x7A; 32]);
     let steps = host_verify(
         &vk_payload,
         vk_digest,
@@ -1542,7 +1542,7 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     let tail = vk_view.wprg.scratch_tail_bytes();
     assert_eq!(tail, (4096 + 4096 + 1536) * 24);
     let t0 = std::time::Instant::now();
-    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, 0x7A11_0002);
+    let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x7B; 32]);
     println!(
         "\n=== Benchmark 5: dense 3,793-row circuit (B=1, m=14, scratch tail {tail} B) ===\n\
          VK payload: {} B (words={}, rows={}, terms={}) | Proof: {} B ({:.2} KiB) | host prove {:.1} s",
@@ -1762,7 +1762,7 @@ fn build_slbc_v2_instance(with_mul: bool, seed: u64) -> (Vec<u8>, Vec<u64>) {
 fn host_slbc_v2_roundtrip_and_tamper() {
     for with_mul in [false, true] {
         let (slbc, w) = build_slbc_v2_instance(with_mul, 0x5B1C);
-        let out = prove_slbc_for_sbf(&slbc, &[&w], 0xA11CE).expect("honest SLBC witness proves");
+        let out = prove_slbc_for_sbf(&slbc, &[&w], &[0xA1; 32]).expect("honest SLBC witness proves");
         let p = &out.proved;
         let steps = host_verify(&out.vk_payload, p.vk_digest, p.statements_root, 1, p.security_tier, &p.proof_bytes)
             .expect("no_std crank verifies an SLBC proof");
@@ -1772,7 +1772,7 @@ fn host_slbc_v2_roundtrip_and_tamper() {
         assert!(host_verify(&out.vk_payload, p.vk_digest, p.statements_root, 1, p.security_tier, &bad).is_err());
         let mut wrong = w.clone();
         wrong[21] ^= 0x100;
-        assert!(prove_slbc_for_sbf(&slbc, &[&wrong], 1).is_err());
+        assert!(prove_slbc_for_sbf(&slbc, &[&wrong], &[1; 32]).is_err());
         println!("SLBC v2 (IntMul: {with_mul}) host crank: {steps} sub-steps");
     }
 }
@@ -1782,7 +1782,7 @@ fn host_slbc_v2_roundtrip_and_tamper() {
 fn run_slbc_on_chain(h: &mut SvmHarness, with_mul: bool, salt: u8) {
     let (slbc, w) = build_slbc_v2_instance(with_mul, 0xC0FFEE ^ salt as u64);
     let t0 = std::time::Instant::now();
-    let out = prove_slbc_for_sbf(&slbc, &[&w], 0x51BC ^ salt as u64).expect("proves");
+    let out = prove_slbc_for_sbf(&slbc, &[&w], &[0x51 ^ salt; 32]).expect("proves");
     let (vk_payload, proved) = (&out.vk_payload, &out.proved);
     let vk_view = VkView::parse(vk_payload).unwrap();
     let s = vk_view.slbc.unwrap();

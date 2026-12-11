@@ -172,7 +172,7 @@ impl Env {
         public_words: &[(u16, u64)],
         statements_root: [u8; 32],
     ) -> Address {
-        let proved = dsig_solana_sbf::prover::prove_solana_slab(&self.vk_payload, witness, public_words, 0x5917_E5EED);
+        let proved = dsig_solana_sbf::prover::prove_solana_slab(&self.vk_payload, witness, public_words, &[0x59; 32]);
         assert_eq!(proved.vk_digest, POOL_SPEND_VK_DIGEST);
         assert_eq!(proved.statements_root, statements_root);
         let proof = proved.proof_bytes;
@@ -853,7 +853,7 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     // Alice's payout under the Lean circuit.
     let input = outbox.payout_witness(&program, 0).unwrap();
     let claim = input.claim;
-    let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C5).expect("an honest payout proves");
+    let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], &[0x0B; 32]).expect("an honest payout proves");
     assert_eq!(out.proved.vk_digest, vk_digest);
     assert_eq!(out.proved.statements_root, claim.statements_root(&program.to_bytes()));
     let stage = env.stage_proved(&keeper, [0x31; 32], &spine_vk, &vk_payload, &out.proved);
@@ -895,7 +895,7 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     assert_eq!((v2.outbox_liability, v2.total_paid_out), (500_000_000, 1_250_000_000));
 
     // A second, freshly verified proof of the same payout pays nothing.
-    let again = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], 0x0B0C6).unwrap();
+    let again = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], &[0x0C; 32]).unwrap();
     let stage2 = env.stage_proved(&keeper, [0x32; 32], &spine_vk, &vk_payload, &again.proved);
     send_err(&mut env.svm, &claim_ix(&claim, &stage2), &keeper, &[&keeper]);
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
