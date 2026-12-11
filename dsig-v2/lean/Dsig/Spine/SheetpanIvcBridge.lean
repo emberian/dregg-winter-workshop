@@ -1,29 +1,29 @@
-import Dsig.Spine.BinPcsBridge
+import Dsig.ConcreteSecurity.BinPcsPlan
 
 /-!
-# `Dsig.Spine.SheetpanIvcBridge` — Concrete `dsig-sheetpan` (`bit_vars = 28, Q = 208, pow_bits = 20`) RBR + PoW + Framed-XOF Bridge
+# `Dsig.Spine.SheetpanIvcBridge` — the `dsig-sheetpan` step opening (`bit_vars = 28, Q = 116, pow_bits = 20`)
 
-Instantiates `Dsig.Spine.BinPcsBridge` for the deployed self-recursive `dsig-sheetpan` IVC step
-parameters (`crates/dsig-sheetpan/src/circuit_layout.rs`: `STEP_BIT_VARS = 28`, `STEP_LOG_INV_RATE = 3`,
-`STEP_FINAL_VARS = 12`, `fold_schedule = [6, 4]`, `STEP_Q = 208`, `STEP_POW_BITS = 20`, `Classical128`):
+Instantiates the `BinPcs` model of `Dsig.Spine.Batch` / `Dsig.Spine.BinPcsBridge` at the deployed
+self-recursive `dsig-sheetpan` IVC step parameters (`crates/dsig-sheetpan/src/circuit_layout.rs`,
+`build_step_pcs_params`: `STEP_BIT_VARS = 28`, `STEP_LOG_INV_RATE = 3`, `fold_schedule = [6, 4]`,
+`STEP_FINAL_VARS = 12`, `STEP_POW_BITS = 20`, `STEP_Q = 116`, `Classical128`), as a plan row
+`sheetpanRow` with the proximity witness the accounting's search gives that shape
+(`agreement = 374561`, `(m, D) = (5751, 348857)`):
 
-1. **Exact Deployed Parameters & Sharp Minimality (`sheetpan_rbr_error_le_192`,
-   `sheetpan_classical128_pow_sound`, `sheetpan_queries_208_minimal`, `sheetpan_pow_required_for_q208`)**:
-   Kernel-verifies that `binPcsRbrErrorPow ⟨28, 3, 6, 208⟩ 20 1024 ≤ 2^-192`, that
-   `classicalPowEnvelope ⟨⟨28, 3, 6, 208⟩, 20⟩ 1024 ≤ 2^-128` at `t = 2^64` RO queries, and that
-   both `Q = 207` (one query fewer) and `powBits = 19` (one PoW bit fewer) fail `2^-128`.
-2. **Interactive PoW Step Error Bridge (`sheetpan_step_error_le_184`,
-   `sheetpan_binPcs_pow_opening_sound`)**: `binPcs_pow_opening_sound` (`Dsig.Spine.BinPcsBridge`)
-   at the sheetpan shape, over the joint `(PoW word × BinPcs verifier coins)` space, bounding false-claim acceptance of the
-   concrete `(bitVars = 28, Q = 208, powBits = 20)` step verifier by `2^-184`.
+1. **The accounting at the step (`sheetpan_meets`, `sheetpan_queries_116_minimal`,
+   `sheetpan_pow_required_for_q116`).** The step's shape is valid, `[CWYZ26]` Theorem 4.10 holds at
+   every one of its `10` folds, its round-by-round error is at most `2^-192` and its classical ROM
+   envelope at most `2^-128`; one query fewer, or one grinding bit fewer, misses.
+2. **The step's opening (`sheetpan_binPcs_pow_opening_sound`).** `Row.openingSound_of_meets` at the
+   step: over the joint `(PoW word × verifier coins)` space, for any committed word whose list
+   members all fail some claim, the step verifier accepts on at most `2^-184`.
 3. **Constructive Framed-XOF Collision Witness (`encodeFramed_inj`, `FramedXofCollision`,
    `framed_xof_binding_or_collision`, `unframed_concat_allows_boundary_ambiguity`)**:
-   Proves injectivity of length-prefixed transcript framing (`le64(label.len) || label || le64(data.len) || data`,
-   matching `transcript_tape.rs`) so equal sponge digests for distinct `(label, data)` pairs
-   constructively exhibit a `FramedXofCollision` witness without assuming hash injectivity.
-4. **Explicit `Q`-Query Union Budget (`sheetpan_q_query_union_bound`)**:
-   Composes the per-step PoW+RBR bound with an explicit `Q_ro`-query union factor and birthday
-   collision term over digest space `N`.
+   length-prefixed transcript framing (`le64(label.len) || label || le64(data.len) || data`,
+   `transcript_tape.rs`) is injective, so equal sponge digests for distinct `(label, data)` pairs
+   exhibit a `FramedXofCollision` witness without assuming hash injectivity.
+4. **Explicit `Q`-Query Union Budget (`sheetpan_q_query_union_bound`)**: the step's round-by-round
+   error with an explicit `Q_ro`-query union factor over `H + 1` heights.
 -/
 
 namespace Dsig.Spine
@@ -31,77 +31,43 @@ namespace Dsig.Spine
 set_option autoImplicit false
 
 open Dsig.ConcreteSecurity
+open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
 section SheetpanParams
 
-set_option exponentiation.threshold 4096
+set_option exponentiation.threshold 8192
 set_option maxRecDepth 200000
 
-/-- Base `BinPcsSpec` for `dsig-sheetpan` (`bitVars = 28, logInvRate = 3, fold = 6, queries = 208`).
-Note `wordVars = 22`, `d0 = 25`, `binPcsAgreement 3 = 9/16`; `BinPcsSpec.totalFolds = 16` upper-bounds
-the deployed schedule's `STEP_TOTAL_FOLDS = 10` (`final_vars = 12, schedule = [6, 4]`), so all error
-bounds proved here are sound (and conservative on the sumcheck/MCA round factor) for `dsig-sheetpan`. -/
-def sheetpanBaseSpec : BinPcsSpec := ⟨28, 3, 6, 208⟩
+/-- The deployed `dsig-sheetpan` step opening as a plan row: `bit_vars = 28`, `Classical128`,
+rate `1/8`, folds `[6, 4]`, `2^12` final coefficients, `20` grinding bits, query agreement
+`374561 / 2^20`, interpolation pair `(5751, 348857)`, `116` queries. -/
+def sheetpanRow : Row := ⟨28, .classical128, 3, [6, 4], 12, 20, 374561, 5751, 348857, 116⟩
 
-/-- Deployed `dsig-sheetpan` `BinPcsPowSpec` (`bit_vars = 28, log_inv_rate = 3, Q = 208, pow_bits = 20`). -/
-def sheetpanPowSpec : BinPcsPowSpec := ⟨sheetpanBaseSpec, 20⟩
+/-- The step's opening shape. -/
+def sheetpanShape : BinPcsShape := sheetpanRow.shape
 
-/-- Deployed `STEP_TOTAL_FOLDS = 10` (`schedule = [6, 4], final_vars = 12`). -/
-def sheetpanDeployedFolds : Nat := 10
+/-- **The step meets `Classical128`**: a valid shape, Theorem 4.10 at every fold with the witness,
+round-by-round error `≤ 2^-192`, classical ROM envelope `≤ 2^-128` at `t = 2^64`. -/
+theorem sheetpan_meets : sheetpanRow.meets = true := by decide +kernel
 
-/-- **Per-round RBR bound for `dsig-sheetpan` (`bit_vars = 28, Q = 208, pow_bits = 20`)**:
-for up to `1024` batched claims, `binPcsRbrErrorPow ≤ 2^-192`. -/
-theorem sheetpan_rbr_error_le_192 :
-    binPcsRbrErrorPow sheetpanBaseSpec 20 1024 ≤ Frac.twoNeg 192 := by
+/-- **Query minimality**: at `115` queries the step misses its level or its target. -/
+theorem sheetpan_queries_116_minimal : sheetpanRow.tight = true := by decide +kernel
+
+/-- The step with one grinding bit fewer. -/
+def sheetpanRowPow19 : Row := ⟨28, .classical128, 3, [6, 4], 12, 19, 374561, 5751, 348857, 116⟩
+
+/-- **Grinding is needed**: with `19` grinding bits at `116` queries the step misses. -/
+theorem sheetpan_pow_required_for_q116 : sheetpanRowPow19.levelOk = false := by
   decide +kernel
 
-/-- **Classical-128 ROM soundness for `dsig-sheetpan` (`bit_vars = 28, Q = 208, pow_bits = 20`)**:
-at `t = 2^64` RO queries and `≤ 1024` claims, `classicalPowEnvelope ≤ 2^-128`. -/
-theorem sheetpan_classical128_pow_sound :
-    classicalPowEnvelope sheetpanPowSpec 1024 ≤ Frac.twoNeg 128 := by
-  decide +kernel
+/-- The step's round-by-round error is at most `2^-192`. -/
+theorem sheetpan_rbr_error_le_192 : sheetpanRow.rbr ≤ Frac.twoNeg 192 :=
+  Row.rbr_le_of_meets sheetpan_meets
 
-/-- **Exact query minimality**: one query fewer (`Q = 207` at `bit_vars = 28, pow_bits = 20`)
-fails `Classical128` (`> 2^-128`). -/
-theorem sheetpan_queries_208_minimal :
-    ¬ classicalPowEnvelope ⟨⟨28, 3, 6, 207⟩, 20⟩ 1024 ≤ Frac.twoNeg 128 := by
-  decide +kernel
-
-/-- **Exact PoW sharpness**: one PoW bit fewer (`pow_bits = 19` at `bit_vars = 28, Q = 208`)
-fails `Classical128` (`> 2^-128`). -/
-theorem sheetpan_pow_required_for_q208 :
-    ¬ classicalPowEnvelope ⟨⟨28, 3, 6, 208⟩, 19⟩ 1024 ≤ Frac.twoNeg 128 := by
-  decide +kernel
-
-/-- **Interactive PoW step soundness bound**: for `K ≤ 1024`,
-`binPcsSoundnessErrorPow sheetpanBaseSpec 20 K ≤ 2^-184`. -/
-theorem sheetpan_step_error_le_184 {K : Nat} (hK : K ≤ 1024) :
-    binPcsSoundnessErrorPow sheetpanBaseSpec 20 K ≤ Frac.twoNeg 184 := by
-  have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr sheetpanBaseSpec 20 K
-  have hrbr : binPcsRbrErrorPow sheetpanBaseSpec 20 K ≤ Frac.twoNeg 192 :=
-    Frac.le_trans (binPcsRbrErrorPow_mono_claims sheetpanBaseSpec 20 hK) sheetpan_rbr_error_le_192
-  have hrounds : 3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds ≤ 256 :=
-    rounds_lt_256 28 3 6 208 (by decide)
-  have hmul : (⟨3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds, 1, Nat.one_pos⟩ : Frac) *
-      binPcsRbrErrorPow sheetpanBaseSpec 20 K ≤ Frac.twoNeg 184 := by
-    generalize binPcsRbrErrorPow sheetpanBaseSpec 20 K = e at hrbr ⊢
-    obtain ⟨en, ed, hed⟩ := e
-    rw [Frac.le_def] at hrbr ⊢
-    change en * 2 ^ 192 ≤ 1 * ed at hrbr
-    rw [Nat.one_mul] at hrbr
-    change (3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤ 1 * (1 * ed)
-    have h192 : en * (2 ^ 184 * 2 ^ 8) ≤ ed := by
-      rw [← Nat.pow_add]
-      exact hrbr
-    have h192' : 2 ^ 8 * en * 2 ^ 184 ≤ ed := by
-      have heq : 2 ^ 8 * en * 2 ^ 184 = en * (2 ^ 184 * 2 ^ 8) := by ac_rfl
-      rw [heq]; exact h192
-    have hc : (3 + sheetpanBaseSpec.wordVars + sheetpanBaseSpec.totalFolds) * en * 2 ^ 184 ≤
-        2 ^ 8 * en * 2 ^ 184 :=
-      Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ hrounds)
-    rw [Nat.one_mul, Nat.one_mul]
-    exact Nat.le_trans hc h192'
-  exact Frac.le_trans hbridge hmul
+/-- The step's classical ROM envelope at `t = 2^64` is at most `2^-128`. -/
+theorem sheetpan_classical128_pow_sound : classicalRomEnvelope sheetpanRow.rbr ≤ Frac.twoNeg 128 := by
+  rw [← Row.soundness_of_classical rfl]
+  exact Row.soundness_le_of_meets sheetpan_meets
 
 end SheetpanParams
 
@@ -171,83 +137,33 @@ theorem unframed_concat_allows_boundary_ambiguity :
 
 end FramedXof
 
-/-! ## Self-Contained PoW + `binPcsVerifyAt` Opening Soundness for `dsig-sheetpan` -/
+/-! ## The step's opening, tied to the verifier -/
 
 section SheetpanOpening
 
-set_option exponentiation.threshold 4096
+set_option exponentiation.threshold 8192
+set_option maxRecDepth 200000
 
-open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist CommRingOps
-
-/-- **Self-Contained `dsig-sheetpan` PoW + `binPcsVerifyAt` Soundness (`sheetpan_binPcs_pow_opening_sound`)**:
-Over the joint coin space `AllCoinsPow = coinPairs (List.range (N * 2^20)) AllCoins` (`0 < N`,
-independent `pow_bits = 20` PoW word and `BinPcs` verifier coins at `bit_vars = 28, log_inv_rate = 3, Q = 208`),
-if any of the `≤ 1024` step claims is false on the committed word table `wTable` and no Merkle/XOF
-collision occurred, then the joint PoW + `binPcsVerifyAt` verifier accepts on at most a
-`binPcsSoundnessErrorPow sheetpanBaseSpec 20 claims.length ≤ 2^-184` fraction of `AllCoinsPow`. -/
-theorem sheetpan_binPcs_pow_opening_sound
-    (N : Nat) (hN : 0 < N)
-    (wTable : Nat → GF2_64) (claims : List (Claim BinExt320)) (hK : claims.length ≤ 1024)
-    (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + sheetpanBaseSpec.wordVars)
-    (laneEvals : Nat → Nat → BinExt320)
-    (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (finalOf : BinExt320 → BinExt320 → List BinExt320 → List BinExt320)
-    (finalEval : List BinExt320 → List BinExt320 → BinExt320)
-    (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
-    (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
-    (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
-    (trueP : List BinExt320 → BinExt320)
-    (trueFinal : List BinExt320 → List BinExt320)
-    (hT0 : ∀ η α, Tsum η α [] =
-      query 320 (2 ^ sheetpanBaseSpec.wordVars)
-        (fun k y => extBit (combinedHiWeight sheetpanBaseSpec.wordVars claims η y) k)
-        (fun y => ofLimb0 (wTable y)) α)
-    (hTfin : ∀ η α rPrime, rPrime.length = sheetpanBaseSpec.wordVars →
-      Tsum η α rPrime = mul (trueP rPrime) (wEval η α rPrime))
-    (hGring : ∀ η α pref r, pref.length < sheetpanBaseSpec.wordVars →
-      (Gring η α pref).eval r = Tsum η α (pref ++ [r]))
-    (hGdeg : ∀ η α pref, pref.length < sheetpanBaseSpec.wordVars →
-      (Gring η α pref).coeffs.length ≤ 3)
-    (hGsum : ∀ η α pref, pref.length < sheetpanBaseSpec.wordVars →
-      Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
-    (hfinal : ∀ rPrime, rPrime.length = sheetpanBaseSpec.wordVars →
-      finalEval (trueFinal (rPrime.take sheetpanBaseSpec.totalFolds)) (rPrime.drop sheetpanBaseSpec.totalFolds) =
-        trueP rPrime)
-    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → List BinExt320 → List Nat → Bool)
-    (merkleCollision : Prop)
-    (hbf : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound sheetpanBaseSpec
-      (baseFoldAccepts η α) trueFinal merkleCollision)
-    (hfalse : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
-    (hnocoll : ¬ merkleCollision) :
-    let p := sheetpanBaseSpec
-    let S := BinExt320.elems
-    let AllCoins := coinPairs (coinPairs S S)
-      (coinPairs (tuples S p.wordVars) (words p.numFibers p.queries))
-    let Sw := List.range (N * 2 ^ 20)
-    let AllCoinsPow := coinPairs Sw AllCoins
-    let accPow := AllCoinsPow.filter fun c =>
-      (c.1 % 2 ^ 20 == 0) &&
-      binPcsVerifyAt p claims laneEvals ringP finalOf finalEval wEval baseFoldAccepts
-        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
-    Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg 184 :=
-  Frac.le_trans
-    (binPcs_pow_opening_sound sheetpanBaseSpec 20 20 (Nat.le_refl 20) N hN wTable claims hclLen
-      laneEvals ringP finalOf finalEval Tsum Gring wEval trueP trueFinal hT0 hTfin hGring hGdeg hGsum
-      hfinal baseFoldAccepts merkleCollision hbf hfalse hnocoll)
-    (sheetpan_step_error_le_184 hK)
+/-- **`dsig-sheetpan` PoW + `binPcsVerifyAt` soundness (`sheetpan_binPcs_pow_opening_sound`)**:
+`Row.OpeningSound` at the step: over the joint space of `N · 2^20` grinding words and the verifier's
+coins, for at most `1024` step claims and any committed word whose list members (at most the
+step's list bound, by the `CWYZ26` hypothesis) each fail some claim, with no Merkle/XOF collision,
+the step verifier accepts on at most a `2^-184` fraction. -/
+theorem sheetpan_binPcs_pow_opening_sound : sheetpanRow.OpeningSound :=
+  BinPcsPlan.Row.openingSound_of_meets sheetpan_meets
 
 /-- **Explicit `Q`-query union bound (`sheetpan_q_query_union_bound`)**:
-Over `Q_ro` RO queries across `H + 1` IVC heights with digest space `N`, if each step query has
-RBR error `≤ ε`, the combined failure budget `(H + 1) * Q_ro * ε + 4 * Q_ro^2 / 2^400` satisfies
-the explicit algebraic bound, and for single-step `H = 0, Q_ro = 2^64` matches `classicalPowEnvelope ≤ 2^-128`. -/
+over `Q_ro ≤ 2^64` RO queries across `H + 1` IVC heights, the single-step classical budget
+`Q_ro · rbr + 4 Q_ro^2 / 2^400` is at most `2^-128`, and the `(H + 1)`-height union
+`(H + 1) · Q_ro · rbr` at most `(H + 1) · 2^-128`. -/
 theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
-    (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow sheetpanBaseSpec 20 1024 +
+    (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr +
       ⟨4 * Q_ro ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ ≤ Frac.twoNeg 128 ∧
-    (⟨(H + 1) * Q_ro, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow sheetpanBaseSpec 20 1024 ≤
+    (⟨(H + 1) * Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr ≤
       (⟨H + 1, 1, Nat.one_pos⟩ : Frac) * Frac.twoNeg 128 := by
   constructor
-  · have h1 : (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow sheetpanBaseSpec 20 1024 ≤
-        (⟨2 ^ 64, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow sheetpanBaseSpec 20 1024 := by
+  · have h1 : (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr ≤
+        (⟨2 ^ 64, 1, Nat.one_pos⟩ : Frac) * sheetpanRow.rbr := by
       have : (⟨Q_ro, 1, Nat.one_pos⟩ : Frac) ≤ ⟨2 ^ 64, 1, Nat.one_pos⟩ := by
         rw [Frac.le_def]; exact Nat.mul_le_mul_right 1 hQ
       exact frac_mul_le_mul this (Frac.le_refl _)
@@ -257,12 +173,9 @@ theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
       apply Nat.mul_le_mul_right
       apply Nat.mul_le_mul_left
       exact Nat.pow_le_pow_left hQ 2
-    have hcl : (⟨2 ^ 64, 1, Nat.one_pos⟩ : Frac) * binPcsRbrErrorPow sheetpanBaseSpec 20 1024 +
-        ⟨4 * (2 ^ 64) ^ 2, 2 ^ 400, Nat.two_pow_pos 400⟩ ≤ Frac.twoNeg 128 :=
-      sheetpan_classical128_pow_sound
-    exact Frac.le_trans (Frac.add_le_add h1 h2) hcl
+    exact Frac.le_trans (Frac.add_le_add h1 h2) sheetpan_classical128_pow_sound
   · have hrbr := sheetpan_rbr_error_le_192
-    generalize binPcsRbrErrorPow sheetpanBaseSpec 20 1024 = e at hrbr ⊢
+    generalize sheetpanRow.rbr = e at hrbr ⊢
     obtain ⟨en, ed, hed⟩ := e
     rw [Frac.le_def] at hrbr ⊢
     change en * 2 ^ 192 ≤ 1 * ed at hrbr
@@ -288,26 +201,24 @@ theorem sheetpan_q_query_union_bound (H Q_ro : Nat) (hQ : Q_ro ≤ 2 ^ 64) :
 end SheetpanOpening
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Spine.binPcsSoundnessErrorPow_le_rounds_mul_rbr | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Spine.sheetpan_meets | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_queries_116_minimal | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_pow_required_for_q116 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_rbr_error_le_192 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_classical128_pow_sound | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_queries_208_minimal | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_pow_required_for_q208 | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_step_error_le_184 | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.encodeFramed_inj | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed]
 [IACR-AUDIT PASS] Dsig.Spine.framed_xof_binding_or_collision | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Spine.encodeFramed, param:Xof]
 [IACR-AUDIT PASS] Dsig.Spine.unframed_concat_allows_boundary_ambiguity | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 12 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.toShape, Dsig.Spine.BinPcsSpec.totalFolds, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:finalEval, param:merkleCollision, param:trueFinal, param:trueP, param:wEval, param:wTable]
+[IACR-AUDIT PASS] Dsig.Spine.sheetpan_binPcs_pow_opening_sound | axioms: std | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.sheetpan_q_query_union_bound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
-  binPcsSoundnessErrorPow_le_rounds_mul_rbr,
+  sheetpan_meets,
+  sheetpan_queries_116_minimal,
+  sheetpan_pow_required_for_q116,
   sheetpan_rbr_error_le_192,
   sheetpan_classical128_pow_sound,
-  sheetpan_queries_208_minimal,
-  sheetpan_pow_required_for_q208,
-  sheetpan_step_error_le_184,
   encodeFramed_inj,
   framed_xof_binding_or_collision,
   unframed_concat_allows_boundary_ambiguity,
