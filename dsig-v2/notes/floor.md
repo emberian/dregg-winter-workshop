@@ -67,6 +67,13 @@ means for the source program is `PanZk.Zkvm.SemVmRefine` (`compile_refines`, `bo
 
 ## 2. The security accounting sets three multipliers at once
 
+**Update (2026-12-11, `267f0a22`).** `BinPcs` now folds with the affine combiner and is analysed
+inside the Johnson radius in exact arithmetic (`notes/explore-pcs.md` section 10): at the plan
+rows `2^24..2^28` the queries fell from 205-210 to 88-120 (classical) and from 306-308 to 173-174
+(QROM), and the opening bytes by 33-46% [measured, bb2]. The targets, the `2^64` budget,
+GF(2^320) and the digests are unchanged; the hiding openings are still at unique decoding. The
+rest of this section is the analysis before that change.
+
 `dsig-binfield/src/pcs.rs:43-117, 198-219` [read]. Both targets charge a `2^64` query budget
 against round-by-round soundness, so `Classical128` needs 192 RBR bits and `Qrom128` 264. The
 proximity radius is unique decoding, `(1 - rho)/2`: 0.678 bits per query at rate 1/4. Hence
