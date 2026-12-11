@@ -441,7 +441,7 @@ mod coin_order {
         t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
         t.absorb_ext(LABEL_INDEX_FINALS, &[access_r]);
         let target_batches: Vec<ClaimBatchProof> =
-            co.target_claims(layout, &coins, &r, &t_vals).iter().map(|g| PointerLinkCo::prove_batch(table, g, t).0).collect();
+            co.target_claims(layout, &coins, &r, &t_vals).iter().map(|g| PointerLinkCo::prove_batch(table, g, None, t).0).collect();
 
         // Honest row tables; the true `A = access~(r)` without the shift.
         let chunk_eqs: Vec<(Vec<BinExt>, Vec<BinExt>)> = (0..d)
@@ -495,8 +495,8 @@ mod coin_order {
             ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
         };
         let [hg, pg] = co.row_claims(&coins, 0, &r, &rho, &hp);
-        hp.host_batch = PointerLinkCo::prove_batch(table, &hg, t).0;
-        hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, t).0;
+        hp.host_batch = PointerLinkCo::prove_batch(table, &hg, None, t).0;
+        hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, None, t).0;
         PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp] }
     }
 }
@@ -589,5 +589,107 @@ mod parts {
         gap[h0 + 4 * 2 + 1] = 0;
         gap[h0 + 4 * 2 + 2] = 0;
         check(&f, gap).unwrap();
+    }
+}
+
+/// The prover's byte-table and lane-pass computations against the definitions they replaced
+/// (kept here, bit by bit and column by column, as the reference), on random tables with
+/// zero words, high variables above the shared block, and blocks of 0 to 12 variables.
+mod lane_passes {
+    use dsig_binfield::poly::mle_eval;
+    use dsig_field::sumcheck::prove_multivariate_with;
+
+    use super::*;
+
+    /// The bit-at-a-time `fold_shared` of the first pointer link.
+    fn fold_shared_reference(seg: &[u64], vars: usize, lo: usize, shared: &[BinExt]) -> Vec<BinExt> {
+        let k = shared.len();
+        let eq_s = eq_table(shared);
+        let bit = |pos: usize| (seg[pos >> 6] >> (pos & 63)) & 1 == 1;
+        (0..1usize << (vars - k))
+            .map(|x| {
+                let base = (x & ((1 << lo) - 1)) | ((x >> lo) << (lo + k));
+                eq_s.iter().enumerate().filter(|&(j, _)| bit(base | (j << lo))).fold(BinExt::ZERO, |acc, (_, &e)| acc ^ e)
+            })
+            .collect()
+    }
+
+    fn random_words(rng: &mut XofRng, n: usize) -> Vec<u64> {
+        (0..n).map(|_| if rng.next_u64() % 4 == 0 { 0 } else { rng.next_u64() }).collect()
+    }
+
+    #[test]
+    fn fold_shared_is_the_bitwise_fold() {
+        let mut rng = XofRng::from_seed([41; 32]);
+        let mut t = BinTranscript::new(b"fold-shared-reference");
+        for (vars, lo, k) in [(6, 6, 0), (7, 6, 1), (9, 6, 3), (14, 8, 6), (13, 6, 2), (19, 6, 12), (20, 10, 9), (17, 7, 4)] {
+            let seg = random_words(&mut rng, 1 << (vars - 6));
+            let shared = t.challenge_exts(k);
+            assert_eq!(fold_shared(&seg, vars, lo, &shared), fold_shared_reference(&seg, vars, lo, &shared), "vars {vars} lo {lo} k {k}");
+        }
+    }
+
+    /// `M`, and each part's column values at the entry point, against the materialized compressed
+    /// columns of the first pointer link (`compress` per word, `mle_eval` per column), on an
+    /// indexed and a record target of several parts with columns in high words of the slot.
+    #[test]
+    fn entry_table_and_part_values_are_the_column_definitions() {
+        let mut rng = XofRng::from_seed([42; 32]);
+        let mut t = BinTranscript::new(b"entry-table-reference");
+        let layout = Layout::new(&[("a", 5 + 8), ("b", 3 + 8), ("c", 3 + 8 + 1)]).unwrap();
+        let id = |n: &str| layout.id(n).unwrap();
+        let words = random_words(&mut rng, layout.words());
+        let part = |seg: SegId, w: usize, columns: Vec<usize>| TargetPart { seg, entry_vars: w, slot_vars: 8, columns };
+        // `c`'s second column sits in the segment's high half (bit `slot + w` of its offset).
+        let c_cols = vec![64, (1 << (8 + 3)) | 192];
+        for indexed in [true, false] {
+            let tg = LinkTarget { parts: vec![part(id("a"), 5, vec![0, 128]), part(id("b"), 3, vec![64, 192]), part(id("c"), 3, c_cols.clone())], indexed };
+            let (w, first) = tg.placement();
+            let eq_b = eq_table(&t.challenge_exts(BIT_VARS));
+            let gamma = t.challenge_exts(tg.coords());
+            let r = t.challenge_exts(w);
+            let cols: Vec<Vec<Vec<BinExt>>> = tg
+                .parts
+                .iter()
+                .map(|p| {
+                    let seg = &words[layout.word_range(p.seg)];
+                    (0..p.columns.len()).map(|c| (0..1usize << p.entry_vars).map(|j| compress(&eq_b, seg[p.word_of(c, j)])).collect()).collect()
+                })
+                .collect();
+            let mut m = vec![BinExt::ZERO; 1 << w];
+            for (pc, &f) in cols.iter().zip(&first) {
+                for (c, col) in pc.iter().enumerate() {
+                    for (j, &v) in col.iter().enumerate() {
+                        m[f + j] ^= gamma[c] * v;
+                    }
+                }
+            }
+            if indexed {
+                for (j, x) in m.iter_mut().enumerate() {
+                    *x ^= gamma[tg.columns()] * compress(&eq_b, j as u64);
+                }
+            }
+            assert_eq!(entry_table(&tg, &layout, &words, &first, w, &gamma, &eq_b), m, "indexed {indexed}");
+            for (p, pc) in tg.parts.iter().zip(&cols) {
+                let want: Vec<BinExt> = pc.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect();
+                assert_eq!(part_values(p, &part_lanes(&layout, &words, p, &r), &eq_b), want);
+            }
+        }
+    }
+
+    /// The index sum-check sends what the generic degree-2 prover sends and ends at the same point.
+    #[test]
+    fn prove_index_is_the_generic_product_sumcheck() {
+        let mut t = BinTranscript::new(b"index-reference");
+        for w in [1, 2, 5, 11] {
+            let a = t.challenge_exts(1 << w);
+            let m = t.challenge_exts(1 << w);
+            let mut tx = dsig_field::Transcript::new(b"index");
+            let mut ty = dsig_field::Transcript::new(b"index");
+            let (mut mx, mut my) = (Vec::new(), Vec::new());
+            let (px, fx) = prove_index(a.clone(), m.clone(), transcript_channel(&mut tx, b"r", &mut mx));
+            let (py, fy) = prove_multivariate_with(vec![a, m], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(&mut ty, b"r", &mut my));
+            assert_eq!((mx, px, fx.to_vec()), (my, py, fy), "w {w}");
+        }
     }
 }
