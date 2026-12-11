@@ -391,3 +391,100 @@ the regions' rows are this change's:
    claim batch 22, opening 29 ms.
 4. Read-through becomes worth it for a book whose ports carry copy rows or whose value words take
    a lane over a power of two.
+
+## 8. Lean model of multi-part targets and of the exec link (2026-12-10)
+
+Files: `dsig-v2/lean/Dsig/Piop/PointerLinkParts.lean`, `panzk/lean/PanZk/Zkvm/ExecLookup.lean`,
+`panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean`.
+
+**Defect: the hiding exec link reads lanes no region constrains.** `exec_parts(.., zk = true)`
+gives region `k` a target part of `2^(max(lv + wv, 6) - wv)` lanes, the data half of its
+`WordAndZkCo` segment. The tiled system (`WordSystem::tile_lanes(lv)`) constrains the first
+`2^lv` only. The words past them are zero in the honest witness (`WordAndZkCo::fill`) and bound
+by nothing: no row reads them, and `build_zk_wiring` pins none. Whenever `lv + wv < 6`
+(`ExecLookup.zkPartVars_gt_iff`), a prover writes any record with `en = 1` in a free lane, and a
+call port reads it.
+* The condition is common. Nine of the 21 book regions have 17 to 26 words (`wv = 5`), so any of
+  them run exactly once (`lv = 0`) has one free lane. Examples are `leaf_transform`,
+  `contract_*`, `guarded_op`, `branch_even` and `branch_odd`.
+* Counterexample (`branch_even_zk_part_has_free_lane`, `tooth_unconstrained_lane_forges`): take
+  `oblivious_branch_and_loop` with an even `arg0`. `dispatch` (71 words) calls `branch_even`
+  (17 words) once. In the hiding exec target, `branch_even`'s part holds 2 lanes.
+  * Lane 0 of `branch_even` is the honest activation.
+  * Lane 1 is free. The prover writes `(en 1, region 1, arg0, arg1, fuel_in F', ret0 999,
+    fuel_out F', status 0)` there.
+  * `dispatch`'s first call port holds the same `(ret0, fuel_out, status)` oracle words, with its
+    pointer at the free lane's entry. Each region circuit holds, every lookup holds, and the entry returns a
+    value computed from `999` instead of `arg0 + 0x1111`.
+  * The transparent and Akita modes use `lanes = lv` and are not affected.
+* Minimal fix: `exec_parts` should use `entry_vars = lv` in the hiding mode too. A part may be
+  smaller than its segment's lane space: `TargetPart::fits` only asks `seg.vars >= s + w`, and the
+  column points read the first `2^lv` lanes of the data half. The hosts may keep the data-half
+  geometry, because a port in a free lane only reads. The other fix is to pin the `en` word of
+  every lane in `[2^lv, 2^zkPartVars)` to `0` with `Wiring::fix_word` in `build_zk_wiring`.
+* Regression test: a hiding-mode tamper hook (none exists; `prove_zk` builds the table itself)
+  that writes the lane-1 record above and redirects `dispatch`'s port. It should be accepted
+  today and rejected after the fix.
+
+**Multi-part targets (`PointerLinkParts`).**
+* The Rust placement (a stable sort by decreasing `w_k`, then a running sum) has three
+  properties: every offset is a multiple of its part's size, the intervals are disjoint, and they
+  fit in `2^w` (`rust_placement_sound`; `rust_placement_example` checks the order on concrete
+  sizes).
+* The verifier's selector formula is the extension of the summed table (`mle_entryTable`).
+  `entry_table`'s `M(j)` is the compressed record of the covering part, or of the all-zero record
+  in a gap (`entryTable_eq_coord`).
+* The per-part lookup conclusion follows: a port reads `rec k u` when `σ = first_k + u`, and the
+  zero record in a gap (`parts_lookup_rejects`).
+* Falsifiers:
+  * placed smallest first, the selector formula evaluates a table other than the summed one
+    (`misaligned_selector_wrong`);
+  * overlapping parts XOR into one slot, and a port reading `x ^ y` passes against records `x`
+    and `y` (`overlap_xor_forges`);
+  * a gap passes any all-zero port (`gap_zero_port_passes`).
+* Chunk boundaries do not interact with part boundaries: `pointer_product` is over the global
+  index `σ`.
+* Transcript order, transparent link: the part values `t_vals` are absorbed after the index
+  sum-check fixes `r`. Each part's claim batch draws its `β` after them, and `λ, λ2` come after the
+  shares, as before (`lambda_separation`).
+* Transcript order, hiding link: every coin is drawn before the prover's first message, and
+  multi-part adds only finals after the sum-check.
+* No new ordering issue.
+
+**Calls and returns as lookups (`ExecLookup`).** `exec_lookup_sound`:
+* Hypotheses: every enabled lane runs its region body, with each call answered by one full
+  record and strict fuel descent. Every record that an enabled lane's call reads is the record of
+  an enabled lane satisfying its region.
+* Conclusion: every enabled lane's `(ret, fuel_out)`, and the root's, is `evalProc` of its call.
+* No unique call ids, no multiplicities. Phantom lanes and shared ids are allowed
+  (`tooth_lookup_phantom_and_shared_ids`). The lookup refutes the return swap that the balanced
+  multisets accepted (`tooth_lookup_rejects_swapped_returns`).
+* Strict descent is load-bearing (`tooth_equal_fuel_cycle_forges`: a lane at equal fuel reads its
+  own record and returns anything).
+* `exec_port_reads_lane`: a port whose `en` value is `1` never reads a gap, and reads a
+  constrained lane exactly when every part has no more lanes than its region constrains. That is
+  the hypothesis the hiding mode breaks.
+* `en` is a full word in both places:
+  * The port's `en` word is the `call_en` word. It is `ok_bit & cond` with `ok_bit ∈ {0, 1}`, so
+    `call_en` is `0` or `1` (`SemVmFuelDescent.FuelInv`).
+  * The lane's `en` is boolean (`enBoolRow`).
+  * Comparing bit 0 only would not open the lane side. The gap protection, though, needs a column
+    that no enabled port can set to zero.
+* Semantics are relative to the committed arena: `evalProc`'s program reads the arena the arena
+  link fixes. It is not bound to `pre_root` or write-once (drift V2-8).
+
+**Strict fuel descent in the regions (`SemVmFuelDescent`).**
+* `compile_subcall_fuel_strict`: for any region program built from the `SemReg` ops, and any
+  assignment satisfying its compiled circuit, every subcall port with `en = 1` has
+  `fuel_in < ` the lane's `fuel_in`.
+* `books_fuel_strict` applies it to all 21 regions of the seven books.
+* The invariant runs through the preamble, every `call` and every `trapIf`; every other op only
+  adds rows.
+* `cost ≥ 1` is load-bearing (`tooth_cost_zero_no_descent`). Rust checks the book's `cost` field,
+  and for Lean-emitted books that field and the circuit's constant come from the same
+  `CompiledSemRegion`. Nothing ties them for a hand-built `SemRegion`.
+
+**Still open.**
+* The abstraction from a region circuit to `TreeRun` (the circuit computes the `RegionTree`) is
+  not mechanised. It is assumed here, as `TreeExec` was in `ActivationChannel`.
+* The masked sum-check's soundness and the hiding argument are not modelled.
