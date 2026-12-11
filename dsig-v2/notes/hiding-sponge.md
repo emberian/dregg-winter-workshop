@@ -26,8 +26,8 @@ per slot and *referenced word* (the template's shifts of a word fold into one 64
 profile), and the verifier evaluates the template once (`O(template + log count)`). The ZK
 regions of `sem_vm` use `tile_lanes` too and get the same.
 
-The system digest absorbed by `WordAndZkCo` changes, so hiding transcripts change:
-`panzk-zkvm/sem-vm/{zk,zk-oblivious}/v5`.
+The system digest absorbed by `WordAndZkCo` changes, so hiding transcripts changed to
+`panzk-zkvm/sem-vm/{zk,zk-oblivious}/v5` (now `v6`: `pointer-link.md` section 8).
 
 Test: `tests/zk_slab.rs::tiled_lanes_are_one_block_with_the_rows_of_every_slot` (rows of
 `unrolled` are the base rows on every slot; an honest tiled witness proves and verifies in
