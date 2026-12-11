@@ -63,6 +63,7 @@ use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaV
 use dsig_field::keccak::{RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
+use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
 use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
@@ -76,7 +77,7 @@ use dsig_slab::word_ops::{
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
-use dsig_slab::{CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
+use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
@@ -192,7 +193,7 @@ pub enum SemVmError {
 // ------------------------------------------------------------------------------------------------
 
 /// Canonical magic for Lean-emitted `SemVm` region books (`SVB3`).
-pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB3";
+pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB4";
 
 /// Magic of a Lean-emitted entry layout (`SemVmRegionsEmit.encodeSemEntry`).
 pub const SEM_ENTRY_MAGIC: [u8; 4] = *b"SVE1";
@@ -220,25 +221,28 @@ pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "2b01a7f375fdd6c254b42667f97b
 
 /// Lean-emitted `SVB3` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
 pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
-pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "f2288bd5182c9379c4d328f2754fa42a7dff990fa4add615d30d3d6eeda03ffd";
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "82019c9acfc51cee0636195d4add88156049cf73ec9accfe59f59c5a7ef83b8a";
 
 pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
-pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "5d1616f0fdeea732cb76ff0278044c2eb099bde14615c27f3a2ded610e417866";
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "26e3a904bc874fc276d8243600f89e63bedf649c6087064402ff119134b76fa8";
 
 pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
-pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "6897fbdaae5df58a5b2a7f11c327cfa0052ed8a7ec0f41d09b6c4a8f040abb7c";
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "d82bf302ce4f0b5b184d166b5514b8bcf01a0ae49bfe3f31c21e5cb0e1e3df23";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "05f8fcd542db7ac56cfbed3260431fa73dcfe93006d00ac97ac4491c9ddb1336";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "bcc46fe089e9dea7f3f5ac14dac66d95c0759972ba0bce79a4176f602c8fb869";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
-pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "e678a93dda243f55440fdefdad03174268fc878d84ff6ad4cdcd21f3ca90d080";
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "cc95f70e51c7e71355a4837da2bfd92cf8620cf60d4097f4188a6f9daab0f593";
 
 pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
-pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "f90d9a2b5422f0381a6f3d79bdc1a4d42bf28b305e94ae58dd587be02ae0e109";
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "eb963cab8ce3e92848511c243a8e20b0c63f4a2aaf8dfdb380a7114c8d8c6b9a";
 
 pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
-pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "03115563d138328cc4e51c93ecf7d0317252cea66ebf8ed413fc59639b14999e";
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "98d9a980de08511a88f07cd84db6ec1a538505a9ac11ca370ed07eb061d30ce9";
+
+pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "9419ff1ad018da3376f019b8edca3ed7bca0973dfc23d378eeda7673b74f49c3";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -362,6 +366,10 @@ pub enum SemEffect {
     Hash(HashOpPort),
     /// A 64x64 -> 128 multiplication: oracles `lo, hi`; always performed.
     Mul(WordMulBinding),
+    /// A field row (Lean `Effect.field`): the five limb words of slot `slot` are the value of row
+    /// `row` of the region's field system, `A * B + C'` where `C'` is `C` without `slot`; inputs are
+    /// the limbs of every other slot the row names. Always performed.
+    Field { row: usize, slot: usize, out_words: [usize; 5], in_words: Vec<usize> },
 }
 
 impl SemEffect {
@@ -371,7 +379,7 @@ impl SemEffect {
             SemEffect::Read(p) => Some(p.en_word),
             SemEffect::Alloc { en_word, .. } => Some(*en_word),
             SemEffect::Hash(h) => Some(h.en_word),
-            SemEffect::Mul(_) => None,
+            SemEffect::Mul(_) | SemEffect::Field { .. } => None,
         }
     }
 
@@ -383,6 +391,7 @@ impl SemEffect {
             SemEffect::Alloc { ptr_word, .. } => vec![*ptr_word],
             SemEffect::Hash(h) => h.out_words.to_vec(),
             SemEffect::Mul(m) => vec![m.lo_word, m.hi_word],
+            SemEffect::Field { out_words, .. } => out_words.to_vec(),
         }
     }
 
@@ -396,6 +405,7 @@ impl SemEffect {
             }
             SemEffect::Hash(h) => core::iter::once(h.en_word).chain(h.in_words).collect(),
             SemEffect::Mul(m) => vec![m.a_word, m.b_word],
+            SemEffect::Field { in_words, .. } => in_words.clone(),
         }
     }
 
@@ -405,6 +415,20 @@ impl SemEffect {
             SemEffect::Call(p) => vec![0, words[p.fuel_in_word], 0],
             _ => vec![0; self.oracles().len()],
         }
+    }
+}
+
+/// A region's field system (Lean `CompiledSemRegion.bx`, `BXPR`): its `2^slot_vars` slots are the
+/// lane words `slot_base + 8 s ..` (five limbs, three zero words), an aligned block of the lane.
+#[derive(Clone, Debug)]
+pub struct FieldBlock {
+    pub slot_base: usize,
+    pub system: BinExtSystem,
+}
+
+impl FieldBlock {
+    fn block_words(&self) -> usize {
+        self.system.num_slots() * SLOT_WORD_STRIDE
     }
 }
 
@@ -434,6 +458,8 @@ pub struct SemRegion {
     pub arena_ports: Vec<LinkPort>,
     pub hash_ports: Vec<LinkPort>,
     pub muls: Vec<WordMulBinding>,
+    /// The field system, when the region computes in `GF(2^320)`.
+    pub field: Option<FieldBlock>,
     /// Word indices fed as inputs to `jit.eval_batch`: `[en, arg0, arg1, fuel_in]`, then every
     /// effect's oracle words in program order.
     jit_inputs: Vec<usize>,
@@ -462,7 +488,9 @@ impl SemRegion {
         }
         for (stage, eff) in self.effects.iter().enumerate() {
             self.jit.eval_stage(stage, &mut words);
-            let vals = if eff.en_word().is_none_or(|en| words[en] & 1 == 1) {
+            let vals = if let SemEffect::Field { row, .. } = eff {
+                self.field_value(*row, &words)?
+            } else if eff.en_word().is_none_or(|en| words[en] & 1 == 1) {
                 perform(eff, &words)?
             } else {
                 eff.disabled(&words)
@@ -473,6 +501,15 @@ impl SemRegion {
         }
         self.jit.eval_stage(self.effects.len(), &mut words);
         Ok(words)
+    }
+
+    /// The limbs of field row `row` at a lane whose output slot is still zero: `A * B + C`.
+    fn field_value(&self, row: usize, words: &[u64]) -> Result<Vec<u64>, SemVmError> {
+        let fb = self.field.as_ref().ok_or(SemVmError::Codec)?;
+        let blk = &words[fb.slot_base..fb.slot_base + fb.block_words()];
+        let slots: Vec<_> = (0..fb.system.num_slots()).map(|s| BinExtSystem::read_slot(blk, s)).collect();
+        let [a, b, c] = fb.system.eval_row_slots(row, &slots);
+        Ok(((a * b) ^ c).0.iter().map(|l| l.0).collect())
     }
 
     /// A lane's inputs to `jit.eval_batch`.
@@ -853,6 +890,7 @@ impl CondSClkEnvelope {
             hash_log_instances: self.hash_log_instances,
             intmul_log_n,
             akita_pad: false,
+            tiles: None,
         };
         program.validate_shape(&shape, true)?;
         Ok(shape)
@@ -916,6 +954,22 @@ pub struct SemTraceShape {
     pub intmul_log_n: Option<usize>,
     /// Whether a minimal `12`-var zero pad segment was added to meet Akita's `bit_vars >= 12` floor.
     pub akita_pad: bool,
+    /// The exact counts in the transparent modes (`None` in the hiding mode, which publishes only
+    /// the powers of two).
+    pub tiles: Option<SemTileCounts>,
+}
+
+/// The exact counts behind a transparent shape's powers of two. Both sides cut the plain table's
+/// segments by them ([`dsig_slab::Layout::tiled`]): the opening commits the live lanes, sponge
+/// instances and arena words, and one padding instance per segment, not the padded table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemTileCounts {
+    /// Activations of each region (`0` for an untaken one).
+    pub activations: Vec<usize>,
+    /// Words of the arena (`0` without one).
+    pub arena_words: usize,
+    /// Sponge hashes (`0` without a sponge table).
+    pub hash_ops: usize,
 }
 
 impl SemTraceShape {
@@ -943,9 +997,15 @@ impl SemTraceShape {
             Some(lm) => out.push(u8::try_from(lm).expect("log_m fits u8")),
         }
         out.push(u8::from(self.akita_pad));
+        if let Some(c) = &self.tiles {
+            for &n in c.activations.iter().chain([&c.arena_words, &c.hash_ops]) {
+                out.extend_from_slice(&(n as u64).to_le_bytes());
+            }
+        }
     }
 
-    fn read_from<'a>(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
+    /// Decode a shape; `tiled` for the transparent modes' shapes, which carry [`SemTileCounts`].
+    fn read_from<'a>(bytes: &'a [u8], tiled: bool) -> Option<(Self, &'a [u8])> {
         let (n_b, mut rest) = bytes.split_at_checked(4)?;
         let n = u32::from_le_bytes(n_b.try_into().ok()?) as usize;
         if n > rest.len() {
@@ -999,10 +1059,22 @@ impl SemTraceShape {
         } else {
             return None;
         };
-        let (&pad_b, rem) = rest.split_first()?;
+        let (&pad_b, mut rem) = rest.split_first()?;
         if pad_b > 1 {
             return None;
         }
+        let tiles = if tiled {
+            let mut next = || -> Option<usize> {
+                let (b, r) = rem.split_at_checked(8)?;
+                rem = r;
+                usize::try_from(u64::from_le_bytes(b.try_into().ok()?)).ok()
+            };
+            let activations = (0..region_lane_vars.len()).map(|_| next()).collect::<Option<Vec<_>>>()?;
+            let (arena_words, hash_ops) = (next()?, next()?);
+            Some(SemTileCounts { activations, arena_words, hash_ops })
+        } else {
+            None
+        };
         Some((
             Self {
                 region_lane_vars,
@@ -1010,6 +1082,7 @@ impl SemTraceShape {
                 hash_log_instances,
                 intmul_log_n,
                 akita_pad: pad_b != 0,
+                tiles,
             },
             rem,
         ))
@@ -1143,6 +1216,51 @@ fn check_ports(ports: &[LinkPort], indexed: bool, cols: usize, name: &str, kind:
     Ok(())
 }
 
+/// Read a region's field block: empty `BXPR` bytes mean none (and slot base `0`, no field effect).
+/// Checks shape only: the block is aligned in the lane, and each field effect names a row whose
+/// `C` side holds its slot; its words are the slot's limbs and every other slot the row names.
+fn load_field_block(
+    slot_base: usize,
+    bx: &[u8],
+    wc: usize,
+    effects: &mut [SemEffect],
+    name: &str,
+) -> Result<Option<FieldBlock>, SemVmError> {
+    let bad = |what: &str| SemVmError::InvalidProgram(format!("region '{name}': {what}"));
+    if bx.is_empty() {
+        if slot_base != 0 || effects.iter().any(|e| matches!(e, SemEffect::Field { .. })) {
+            return Err(bad("field effects without a field system"));
+        }
+        return Ok(None);
+    }
+    let system = BinExtSystem::from_bytes(bx).ok_or(SemVmError::Codec)?;
+    let fb = FieldBlock { slot_base, system };
+    let bw = fb.block_words();
+    if !slot_base.is_multiple_of(bw) || slot_base + bw > wc {
+        return Err(bad("slot block not aligned inside the lane"));
+    }
+    let limbs = |s: usize| -> [usize; 5] { core::array::from_fn(|k| slot_base + s * SLOT_WORD_STRIDE + k) };
+    for eff in effects.iter_mut() {
+        if let SemEffect::Field { row, slot, out_words, in_words } = eff {
+            if *row >= fb.system.num_rows()
+                || *slot >= fb.system.num_slots()
+                || !fb.system.row_terms(*row, 2).contains(&dsig_slab::binext_mul::PackedBinExtTerm::id(*slot as u32))
+            {
+                return Err(bad("a field effect does not name its row's slot"));
+            }
+            *out_words = limbs(*slot);
+            let mut ins: Vec<usize> = (0..3)
+                .flat_map(|side| fb.system.row_terms(*row, side).iter().map(|t| t.slot as usize).collect::<Vec<_>>())
+                .filter(|s| s != slot)
+                .collect();
+            ins.sort_unstable();
+            ins.dedup();
+            *in_words = ins.into_iter().flat_map(limbs).collect();
+        }
+    }
+    Ok(Some(fb))
+}
+
 /// Book of Semantic zkVM v2 regions together with hash and state-root configuration.
 #[derive(Clone, Debug)]
 pub struct SemVmProgram {
@@ -1196,7 +1314,7 @@ impl SemVmProgram {
         if rd.take(4)? != SEM_BOOK_MAGIC {
             return Err(SemVmError::Codec);
         }
-        if rd.u32()? != 3 {
+        if rd.u32()? != 4 {
             return Err(SemVmError::Codec);
         }
         let book_name = rd.string()?;
@@ -1301,6 +1419,10 @@ impl SemVmProgram {
                         let [a, b, lo, hi] = rd.words::<4>(wc)?;
                         SemEffect::Mul(WordMulBinding { a_word: a, b_word: b, lo_word: lo, hi_word: hi })
                     }
+                    5 => {
+                        let (row, slot) = (rd.u32()?, rd.u32()?);
+                        SemEffect::Field { row, slot, out_words: [0; 5], in_words: Vec::new() }
+                    }
                     _ => return Err(SemVmError::Codec),
                 };
                 effects.push(eff);
@@ -1316,6 +1438,8 @@ impl SemVmProgram {
             check_ports(&arena_ports, true, 2, &name, "arena")?;
             let hash_ports = rd.ports(wc)?;
             check_ports(&hash_ports, false, 12, &name, "hash")?;
+            let slot_base = rd.u32()?;
+            let field = load_field_block(slot_base, rd.bytes()?, wc, &mut effects, &name)?;
 
             // Stage 0 knows the lane's inputs; stage `s + 1` also the oracles of effect `s`, whose
             // inputs must be solved by the end of stage `s`.
@@ -1324,7 +1448,24 @@ impl SemVmProgram {
             let needs: Vec<Vec<usize>> = effects.iter().map(SemEffect::inputs).collect();
             let stages: Vec<&[usize]> = core::iter::once(&lane_in[..]).chain(oracles.iter().map(Vec::as_slice)).collect();
             let need_refs: Vec<&[usize]> = needs.iter().map(Vec::as_slice).collect();
-            let jit = CompiledWordWitness::compile_staged(&system, &stages, &need_refs)
+            // The slot block's words that no row reads and no field row writes hold zero: the tail
+            // words, and the limbs of a slot the region does not use.
+            let zeros: Vec<usize> = match &field {
+                None => Vec::new(),
+                Some(fb) => {
+                    let mut used = vec![false; wc];
+                    for t in &system.terms {
+                        used[t.word_idx as usize] = true;
+                    }
+                    for e in &effects {
+                        if let SemEffect::Field { out_words, .. } = e {
+                            out_words.iter().for_each(|&w| used[w] = true);
+                        }
+                    }
+                    (fb.slot_base..fb.slot_base + fb.block_words()).filter(|&w| !used[w]).collect()
+                }
+            };
+            let jit = CompiledWordWitness::compile_staged(&system, &stages, &need_refs, &zeros)
                 .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' witness schedule: {e:?}")))?;
             let jit_inputs: Vec<usize> = stages.concat();
 
@@ -1347,6 +1488,7 @@ impl SemVmProgram {
                 arena_ports,
                 hash_ports,
                 muls,
+                field,
                 jit_inputs,
                 pad_jit_inputs: Vec::new(),
             };
@@ -1364,7 +1506,7 @@ impl SemVmProgram {
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
         if sha256_hex(bytes) != expected_sha256 {
             return Err(SemVmError::InvalidProgram(format!(
-                "pinned Lean SVB3 book '{label}' SHA-256 mismatch"
+                "pinned Lean SVB4 book '{label}' SHA-256 mismatch"
             )));
         }
         Self::from_lean_book_bytes(bytes)
@@ -1424,6 +1566,12 @@ impl SemVmProgram {
             SECRET_TRIP_COUNT_SEMBOOK_SHA256,
             "secret_trip_count",
         )
+    }
+
+    /// `arg1` rounds of a degree-2 sum-check from the round record at cell `arg0`, one region lane
+    /// per round with its `GF(2^320)` arithmetic as field rows (Lean `sumcheckRoundsBook`).
+    pub fn embedded_sumcheck_rounds() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(SUMCHECK_ROUNDS_SEMBOOK, SUMCHECK_ROUNDS_SEMBOOK_SHA256, "sumcheck_rounds")
     }
 
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
@@ -1539,6 +1687,7 @@ impl SemVmProgram {
                 let p = mul_u64_to_u128(words[m.a_word], words[m.b_word]);
                 Ok(vec![p as u64, (p >> 64) as u64])
             }
+            SemEffect::Field { .. } => Err(SemVmError::Execution("a field row is solved by its lane".into())),
         }
     }
 
@@ -1590,16 +1739,22 @@ impl SemVmProgram {
             Some((total_muls.next_power_of_two().trailing_zeros() as usize).max(min_log))
         };
 
+        let tiles = (!zk).then(|| SemTileCounts {
+            activations: exec.activation_counts.clone(),
+            arena_words: if arena.is_some() { exec.arena_words.len() } else { 0 },
+            hash_ops: if hash_log_instances.is_some() { exec.hash_ops.len() } else { 0 },
+        });
         let mut shape = SemTraceShape {
             region_lane_vars,
             arena,
             hash_log_instances,
             intmul_log_n,
             akita_pad: false,
+            tiles,
         };
         if akita {
             let trial_layout = self.build_plain_layout(&shape).expect("trial layout");
-            if trial_layout.bit_vars() < AKITA_MIN_BIT_VARS {
+            if trial_layout.committed_vars() < AKITA_MIN_BIT_VARS {
                 shape.akita_pad = true;
             }
         }
@@ -1609,6 +1764,24 @@ impl SemVmProgram {
     fn validate_shape(&self, shape: &SemTraceShape, zk: bool) -> Result<(), SemVmError> {
         if shape.region_lane_vars.len() != self.regions.len() {
             return Err(SemVmError::InvalidStatement("trace_shape region count mismatch".into()));
+        }
+        match (&shape.tiles, zk) {
+            (None, true) => {}
+            (Some(c), false) => {
+                let fits = |n: usize, log: Option<usize>| log.map_or(n == 0, |l| n <= 1usize << l);
+                if c.activations.len() != self.regions.len()
+                    || c.activations.iter().zip(&shape.region_lane_vars).any(|(&n, lv)| !fits(n, *lv) || (lv.is_some() && n == 0))
+                    || !fits(c.arena_words, shape.arena.map(|a| a.log_k))
+                    || !fits(c.hash_ops, shape.hash_log_instances)
+                {
+                    return Err(SemVmError::InvalidStatement("trace_shape counts do not fit its powers of two".into()));
+                }
+            }
+            _ => {
+                return Err(SemVmError::InvalidStatement(
+                    "a transparent trace_shape carries exact counts and a hiding one none".into(),
+                ));
+            }
         }
         if shape.region_lane_vars.iter().all(Option::is_none) {
             return Err(SemVmError::InvalidStatement("at least one region must be active".into()));
@@ -1664,43 +1837,78 @@ impl SemVmProgram {
             let wprg = r.to_wprg_bytes();
             out.extend_from_slice(&(wprg.len() as u64).to_le_bytes());
             out.extend_from_slice(&wprg);
+            match &r.field {
+                None => out.push(0),
+                Some(fb) => {
+                    out.push(1);
+                    out.extend_from_slice(&(fb.slot_base as u64).to_le_bytes());
+                    let bx = fb.system.to_bytes();
+                    out.extend_from_slice(&(bx.len() as u64).to_le_bytes());
+                    out.extend_from_slice(&bx);
+                }
+            }
         }
         out.extend_from_slice(&stmt.to_bytes());
         shape.write_to(&mut out);
         out
     }
 
+    /// The plain table's layout. With exact counts ([`SemTileCounts`]) its segments are cut by
+    /// them: a region's lanes are `word_count` live words of `2^wv` by its activations, the padding
+    /// lane repeated; a pointer segment's lanes are its ports by the host's activations; the sponge
+    /// is 25 live words of 32 by its hashes, the zero-message instance repeated, by the two
+    /// halves; the arena its words. The entry, the multiplier and the Akita pad are whole.
     fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
         let entry = load_entry_system(self.root_mode, false);
-        let mut specs: Vec<(String, usize)> = vec![("entry".into(), WordAndCo::segment_vars(&entry.sys))];
+        let tiles = shape.tiles.as_ref();
+        // Axes of a segment of `vars` variables; whole without counts. Axes without variables drop.
+        let cut = |vars: usize, axes: Vec<Axis>| -> Result<Vec<Axis>, SemVmError> {
+            let axes = if tiles.is_some() { axes } else { vec![Axis::whole(vars - 6)] };
+            let axes: Vec<Axis> = axes.into_iter().filter(|a| a.vars > 0).collect();
+            if 6 + axes.iter().map(|a| a.vars).sum::<usize>() != vars {
+                return Err(SemVmError::Layout(format!("axes do not cover a segment of {vars} variables")));
+            }
+            Ok(axes)
+        };
+        let acts = |k: usize| tiles.map_or(0, |c| c.activations[k]);
+        let host_axes = |host: &LinkHostSpec| {
+            let pv = host.ports.len().max(1).next_power_of_two().trailing_zeros() as usize;
+            let lanes = host.region.map_or(1, acts);
+            cut(host.ptr_seg_vars(), vec![Axis::zero(pv, host.ports.len()), Axis::repeat(host.lane_vars, lanes)])
+        };
+        let whole = |vars: usize| -> Vec<Axis> { (vars > 6).then(|| Axis::whole(vars - 6)).into_iter().collect() };
+        let mut specs: Vec<(String, Vec<Axis>)> = vec![("entry".into(), whole(WordAndCo::segment_vars(&entry.sys)))];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
-                specs.push((format!("r{k}"), SimdWordAndCo::segment_vars(&self.regions[k].system, lv)));
+                let sys = &self.regions[k].system;
+                let axes = vec![Axis::zero(sys.transparent_word_vars(), sys.word_count), Axis::repeat(lv, acts(k))];
+                specs.push((format!("r{k}"), cut(SimdWordAndCo::segment_vars(sys, lv), axes)?));
             }
         }
         if let Some(a) = shape.arena {
-            specs.push(("arena".into(), 6 + a.log_k));
+            specs.push(("arena".into(), cut(6 + a.log_k, vec![Axis::zero(a.log_k, tiles.map_or(0, |c| c.arena_words))])?));
             for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars, false) {
-                specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+                specs.push((host.ptr_seg.clone(), host_axes(&host)?));
             }
         }
         if let Some(lh) = shape.hash_log_instances {
-            specs.push(("keccak".into(), KeccakCo::vars(1usize << lh)));
+            let hashes = tiles.map_or(0, |c| c.hash_ops);
+            specs.push(("keccak".into(), cut(KeccakCo::vars(1usize << lh), vec![Axis::zero(5, 25), Axis::repeat(lh, hashes), Axis::whole(1)])?));
             for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars, false) {
-                specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+                specs.push((host.ptr_seg.clone(), host_axes(&host)?));
             }
         }
         for host in self.link_hosts(LinkKind::Exec, &entry, &shape.region_lane_vars, false) {
-            specs.push((host.ptr_seg.clone(), host.ptr_seg_vars()));
+            specs.push((host.ptr_seg.clone(), host_axes(&host)?));
         }
         if let Some(lm) = shape.intmul_log_n {
-            specs.push(("intmul".into(), IntMulCo::segment_vars(IntMulMode::General { log_n: lm })));
+            specs.push(("intmul".into(), whole(IntMulCo::segment_vars(IntMulMode::General { log_n: lm }))));
         }
         if shape.akita_pad {
-            specs.push(("akita_pad".into(), AKITA_MIN_BIT_VARS));
+            specs.push(("akita_pad".into(), whole(AKITA_MIN_BIT_VARS)));
         }
-        let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
-        Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+        let refs: Vec<(&str, &[Axis])> = specs.iter().map(|(n, a)| (n.as_str(), a.as_slice())).collect();
+        Layout::tiled(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
     }
 
     /// The hosts of a pointer link: the entry and every active region with ports of that kind.
@@ -1726,6 +1934,7 @@ impl SemVmProgram {
             hosts.push(LinkHostSpec {
                 seg: "entry".into(),
                 ptr_seg: format!("{prefix}_entry"),
+                region: None,
                 lane_vars: 0,
                 stride_vars: if zk { 6 + entry.sys.word_vars() } else { WordAndCo::segment_vars(&entry.sys) },
                 ports: entry_ports,
@@ -1743,6 +1952,7 @@ impl SemVmProgram {
                 hosts.push(LinkHostSpec {
                     seg: format!("r{k}"),
                     ptr_seg: format!("{prefix}{k}"),
+                    region: Some(k),
                     lane_vars: if zk { (lv + wv).max(6) - wv } else { lv },
                     stride_vars: 6 + wv,
                     ports,
@@ -1925,6 +2135,30 @@ impl SemVmProgram {
         }
         RaggedSimdWordAndCo::new(layout, &specs)
             .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
+    }
+
+    /// One [`SimdBinExtMulCo`] per active region with a field system, on the region's own segment:
+    /// its lanes are the region's lanes, its slots the block at `slot_base`.
+    fn field_cos<'a>(&'a self, layout: &Layout, shape: &SemTraceShape) -> Result<Vec<SimdBinExtMulCo<'a>>, SemVmError> {
+        let mut cos = Vec::new();
+        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
+            let (Some(lv), Some(fb)) = (*opt_lv, &self.regions[k].field) else { continue };
+            let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
+            let seg_vars = layout.segments()[seg.0].vars;
+            let co = SimdBinExtMulCo::from_seg(layout, seg, &fb.system, lv, seg_vars - lv, fb.slot_base / fb.block_words())
+                .map_err(|e| SemVmError::Layout(format!("field r{k}: {e:?}")))?;
+            cos.push(co);
+        }
+        Ok(cos)
+    }
+
+    /// The hiding mode has no field coprocessor (`BinExtMulZkCo` proves one lane in its own
+    /// blinded segment, not a region's lanes), so it refuses books with field rows.
+    fn refuse_fields_in_zk(&self) -> Result<(), SemVmError> {
+        if self.regions.iter().any(|r| r.field.is_some()) {
+            return Err(SemVmError::InvalidProgram("the hiding mode proves no field rows".into()));
+        }
+        Ok(())
     }
 
     fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
@@ -2158,6 +2392,10 @@ impl SemVmProgram {
         let entry_proof = sp.run_co("entry", &entry_co, rng, t)?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
         let regions = sp.run_co("regions", &regions_co, rng, t)?;
+        let mut fields = Vec::new();
+        for co in self.field_cos(layout, shape)? {
+            fields.push(sp.run_co("field", &co, rng, t)?);
+        }
         let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)? {
             Some(co) => Some(sp.run_co("arena_link", &co, rng, t)?),
             None => None,
@@ -2182,7 +2420,7 @@ impl SemVmProgram {
         let exec_link = sp.run_co("exec_link", &exec_co, rng, t)?;
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
         let wiring = sp.run_co("wiring", &wiring_co, rng, t)?;
-        Ok(SemTransparentInner { entry: entry_proof, regions, arena_link, keccak, hash_link, intmul, exec_link, wiring })
+        Ok(SemTransparentInner { entry: entry_proof, regions, fields, arena_link, keccak, hash_link, intmul, exec_link, wiring })
     }
 
     /// Replay [`Self::prove_transparent`]: the same coprocessors, in the same order.
@@ -2199,6 +2437,7 @@ impl SemVmProgram {
         let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let field_cos = self.field_cos(layout, shape)?;
         let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?;
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
         let exec_co = self.exec_link(layout, &entry, shape)?;
@@ -2206,6 +2445,7 @@ impl SemVmProgram {
 
         let active_regions = shape.region_lane_vars.iter().filter(|x| x.is_some()).count();
         if inner.regions.num_regions() != active_regions
+            || inner.fields.len() != field_cos.len()
             || inner.arena_link.is_some() != arena_link.is_some()
             || inner.keccak.is_some() != shape.hash_log_instances.is_some()
             || inner.hash_link.is_some() != hash_link.is_some()
@@ -2219,6 +2459,9 @@ impl SemVmProgram {
 
         sv.run_co("entry", &entry_co, &inner.entry, t)?;
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
+        for (co, p) in field_cos.iter().zip(&inner.fields) {
+            sv.run_co("field", co, p, t)?;
+        }
         if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
             sv.run_co("arena_link", co, p, t)?;
         }
@@ -2403,6 +2646,7 @@ impl SemVmProgram {
         tamper: Option<&dyn Fn(&Layout, &mut [u64])>,
     ) -> Result<SemVmZkProof, SemVmError> {
         let oblivious = fuel_envelope.is_some();
+        self.refuse_fields_in_zk()?;
         self.validate_shape(&shape, true)?;
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
@@ -2612,6 +2856,7 @@ impl SemVmProgram {
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
+        self.refuse_fields_in_zk()?;
         let oblivious = fuel_envelope.is_some();
         let shape = &proof.trace_shape;
         if let Some(exp) = expected_shape {
@@ -2867,6 +3112,8 @@ impl LinkKind {
 struct LinkHostSpec {
     seg: String,
     ptr_seg: String,
+    /// The host region (`None` for the entry).
+    region: Option<usize>,
     lane_vars: usize,
     stride_vars: usize,
     ports: Vec<LinkPort>,
@@ -2971,6 +3218,8 @@ pub enum SemOpeningMode {
 pub struct SemTransparentInner {
     pub entry: WordAndProof,
     pub regions: RaggedSimdWordAndProof,
+    /// The field rows of each active region with a field system, in region order ([`SimdBinExtMulCo`]).
+    pub fields: Vec<SimdBinExtMulProof>,
     /// The arena lookups of every arena port ([`PointerLinkCo`]).
     pub arena_link: Option<PointerLinkProof>,
     pub keccak: Option<SpongeProof>,
@@ -3027,6 +3276,10 @@ impl SemTransparentInner {
     fn write_to(&self, out: &mut Vec<u8>) {
         write_blob(out, &self.entry.to_bytes());
         write_blob(out, &self.regions.to_bytes());
+        out.extend_from_slice(&u32::try_from(self.fields.len()).expect("field proofs fit u32").to_le_bytes());
+        for f in &self.fields {
+            write_blob(out, &f.to_bytes());
+        }
         write_opt_blob(out, self.arena_link.as_ref().map(PointerLinkProof::to_bytes));
         write_opt_blob(out, self.keccak.as_ref().map(SpongeProof::to_bytes));
         write_opt_blob(out, self.hash_link.as_ref().map(PointerLinkProof::to_bytes));
@@ -3041,6 +3294,15 @@ impl SemTransparentInner {
         let (rb, rem) = read_blob(rest)?;
         rest = rem;
         let regions = RaggedSimdWordAndProof::from_bytes(rb)?;
+        let (nb, rem) = rest.split_at_checked(4)?;
+        rest = rem;
+        let n = u32::from_le_bytes(nb.try_into().ok()?) as usize;
+        let mut fields = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            let (fb, rem) = read_blob(rest)?;
+            rest = rem;
+            fields.push(SimdBinExtMulProof::from_bytes(fb)?);
+        }
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
         let arena_link = decode_opt(ab, PointerLinkProof::from_bytes)?;
@@ -3062,6 +3324,7 @@ impl SemTransparentInner {
             Self {
                 entry,
                 regions,
+                fields,
                 arena_link,
                 keccak,
                 hash_link,
@@ -3095,7 +3358,7 @@ impl SemVmBinPcsProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(SEM_BINPCS_PROOF_MAGIC.as_slice())?;
         let (sb, rest) = read_blob(rest)?;
-        let (trace_shape, s_rem) = SemTraceShape::read_from(sb)?;
+        let (trace_shape, s_rem) = SemTraceShape::read_from(sb, true)?;
         if !s_rem.is_empty() {
             return None;
         }
@@ -3130,7 +3393,7 @@ impl SemVmAkitaProof {
     pub fn from_bytes(program: &SemVmProgram, bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(SEM_AKITA_PROOF_MAGIC.as_slice())?;
         let (sb, rest) = read_blob(rest)?;
-        let (trace_shape, s_rem) = SemTraceShape::read_from(sb)?;
+        let (trace_shape, s_rem) = SemTraceShape::read_from(sb, true)?;
         if !s_rem.is_empty() {
             return None;
         }
@@ -3523,14 +3786,28 @@ mod tests {
         let n = ENTRY_ARENAHASH_PLAIN_SEMENTRY.len();
         assert!(decode_entry(&ENTRY_ARENAHASH_PLAIN_SEMENTRY[..n - 4], StateRootMode::ArenaHashPtr, false).is_err());
         // A region book whose last hash port is short of a word is refused by its shape.
+        // (The region ends with its field block: slot base `0` and an empty field system.)
         let book = LAZY_MERKLE_LOOP_SEMBOOK;
         let mut cut = book.to_vec();
-        let k = cut.len() - 4 * 12 - 4;
+        let end = cut.len() - 8;
+        let k = end - 4 * 12 - 4;
         cut[k..k + 4].copy_from_slice(&11u32.to_le_bytes());
-        cut.truncate(cut.len() - 4);
+        cut.drain(end - 4..end);
         let err = format!("{:?}", SemVmProgram::from_lean_book_bytes(&cut).unwrap_err());
         assert!(err.contains("hash port of the wrong shape"), "{err}");
-        // Verify all 7 Lean-emitted SVB3 region books load & validate cleanly.
+        // A field block that is not aligned in the lane, or a field system cut short, is refused.
+        let sc = SemVmProgram::embedded_sumcheck_rounds().unwrap();
+        let bx_len = sc.regions[0].field.as_ref().unwrap().system.to_bytes().len();
+        let base_at = SUMCHECK_ROUNDS_SEMBOOK.len() - bx_len - 8;
+        let mut moved = SUMCHECK_ROUNDS_SEMBOOK.to_vec();
+        moved[base_at..base_at + 4].copy_from_slice(&72u32.to_le_bytes());
+        let err = format!("{:?}", SemVmProgram::from_lean_book_bytes(&moved).unwrap_err());
+        assert!(err.contains("slot block not aligned"), "{err}");
+        let mut short = SUMCHECK_ROUNDS_SEMBOOK.to_vec();
+        short[base_at + 4..base_at + 8].copy_from_slice(&((bx_len - 6) as u32).to_le_bytes());
+        short.truncate(short.len() - 6);
+        assert!(matches!(SemVmProgram::from_lean_book_bytes(&short), Err(SemVmError::Codec)));
+        // Verify all 8 Lean-emitted SVB4 region books load & validate cleanly.
         assert_eq!(SemVmProgram::embedded_recursive_tree().unwrap().regions.len(), 3);
         assert_eq!(SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).unwrap().regions.len(), 1);
         let disp = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
@@ -3540,8 +3817,9 @@ mod tests {
         assert_eq!(SemVmProgram::embedded_skewed_multi_region().unwrap().regions.len(), 6);
         assert_eq!(SemVmProgram::embedded_oblivious_branch_and_loop().unwrap().regions.len(), 4);
         assert_eq!(SemVmProgram::embedded_secret_trip_count_oblivious().unwrap().regions.len(), 2);
+        assert_eq!(sc.regions.len(), 1);
 
-        // Negative controls: truncated SVB3, bad magic, and tampered WPRG byte rejected.
+        // Negative controls: truncated SVB4, bad magic, and tampered WPRG byte rejected.
         assert!(SemVmProgram::from_lean_book_bytes(&GUARDED_TRAP_SEMBOOK[..GUARDED_TRAP_SEMBOOK.len() - 1]).is_err());
         let mut bad_magic = GUARDED_TRAP_SEMBOOK.to_vec();
         bad_magic[0] ^= 0xFF;

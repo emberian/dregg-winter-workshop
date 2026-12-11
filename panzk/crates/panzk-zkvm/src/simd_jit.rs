@@ -309,7 +309,7 @@ impl CompiledWordWitness {
     /// Every non-input word in `0..sys.word_count` must be uniquely determined by a topological
     /// ordering of the rows of `sys`.
     pub fn compile(sys: &WordSystem, input_words: &[usize]) -> Result<Self, SimdJitError> {
-        Self::compile_staged(sys, &[input_words], &[])
+        Self::compile_staged(sys, &[input_words], &[], &[])
     }
 
     /// Compile with inputs that become known in stages: `stages[s]` are known from stage `s` on
@@ -318,10 +318,22 @@ impl CompiledWordWitness {
     /// [`Self::eval_stage`] can run a lane one stage at a time; `needs[s]` must be solved by the
     /// end of stage `s`. The inputs of [`Self::eval_1`] and [`Self::eval_batch`] are the stages'
     /// words in order, and the schedule as a whole is the same topological order `compile` builds.
-    pub fn compile_staged(sys: &WordSystem, stages: &[&[usize]], needs: &[&[usize]]) -> Result<Self, SimdJitError> {
+    /// `zeros` are words no row determines that hold `0` (a field slot's tail words); the
+    /// schedule leaves them as the lane buffer has them, zero.
+    pub fn compile_staged(
+        sys: &WordSystem,
+        stages: &[&[usize]],
+        needs: &[&[usize]],
+        zeros: &[usize],
+    ) -> Result<Self, SimdJitError> {
         sys.validate().map_err(|_| SimdJitError::InvalidSystem)?;
         let wc = sys.word_count;
         let mut defined = vec![false; wc];
+        for &w in zeros {
+            if w >= wc || core::mem::replace(&mut defined[w], true) {
+                return Err(SimdJitError::InputOutOfRange { word: w, word_count: wc });
+            }
+        }
         let input_count: usize = stages.iter().map(|s| s.len()).sum();
         let mut inputs_u32 = Vec::with_capacity(input_count);
 
