@@ -673,6 +673,7 @@ mod lane_passes {
             for (p, pc) in tg.parts.iter().zip(&cols) {
                 let want: Vec<BinExt> = pc.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect();
                 assert_eq!(part_values(p, &part_lanes(&layout, &words, p, &r), &eq_b), want);
+                assert_eq!(column_values(&layout, &words, p, &r, &eq_b), want);
             }
         }
     }
