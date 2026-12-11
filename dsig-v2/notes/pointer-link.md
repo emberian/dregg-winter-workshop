@@ -397,8 +397,8 @@ the regions' rows are this change's:
 Files: `dsig-v2/lean/Dsig/Piop/PointerLinkParts.lean`, `panzk/lean/PanZk/Zkvm/ExecLookup.lean`,
 `panzk/lean/PanZk/Zkvm/SemVmFuelDescent.lean`.
 
-**Defect: the hiding exec link reads lanes no region constrains.** `exec_parts(.., zk = true)`
-gives region `k` a target part of `2^(max(lv + wv, 6) - wv)` lanes, the data half of its
+**Defect (fixed, see below): the hiding exec link read lanes no region constrains.**
+`exec_parts(.., zk = true)` gave region `k` a target part of `2^(max(lv + wv, 6) - wv)` lanes, the data half of its
 `WordAndZkCo` segment. The tiled system (`WordSystem::tile_lanes(lv)`) constrains the first
 `2^lv` only. The words past them are zero in the honest witness (`WordAndZkCo::fill`) and bound
 by nothing: no row reads them, and `build_zk_wiring` pins none. Whenever `lv + wv < 6`
@@ -417,14 +417,19 @@ call port reads it.
     pointer at the free lane's entry. Each region circuit holds, every lookup holds, and the entry returns a
     value computed from `999` instead of `arg0 + 0x1111`.
   * The transparent and Akita modes use `lanes = lv` and are not affected.
-* Minimal fix: `exec_parts` should use `entry_vars = lv` in the hiding mode too. A part may be
-  smaller than its segment's lane space: `TargetPart::fits` only asks `seg.vars >= s + w`, and the
-  column points read the first `2^lv` lanes of the data half. The hosts may keep the data-half
-  geometry, because a port in a free lane only reads. The other fix is to pin the `en` word of
-  every lane in `[2^lv, 2^zkPartVars)` to `0` with `Wiring::fix_word` in `build_zk_wiring`.
-* Regression test: a hiding-mode tamper hook (none exists; `prove_zk` builds the table itself)
-  that writes the lane-1 record above and redirects `dispatch`'s port. It should be accepted
-  today and rejected after the fix.
+* **Fixed 2026-12-11.** `exec_parts` gives every part exactly the `2^lv` constrained lanes, in
+  every mode. A part may be smaller than its segment's lane space (`TargetPart::fits` only asks
+  `seg.vars >= s + w`; the column points read the first `2^lv` lanes of the data half). Hosts keep
+  the data-half geometry: a port in a free host lane only reads, and no part includes it.
+  Hiding transcripts are `panzk-zkvm/sem-vm/{zk,zk-oblivious}/v6`.
+* Regression test: `sem_vm::tests::a_hiding_call_cannot_read_an_unconstrained_lane`, through a
+  tamper hook on the hiding prover (`prove_zk_with_shape(.., tamper)`). The forger plants the
+  record in `branch_even`'s second lane, re-runs `countdown_loop` honestly on the forged argument
+  so every lane satisfies its region, and claims the resulting (false) statement. Before the fix
+  the proof verified; after it the verifier refuses at `exec_link`.
+* The same question for the other hiding targets: the sponge part has exactly the `2^lh` tiled
+  instances, all constrained; the arena is free witness by design (section V2-8 of
+  `panzk/docs/DRIFT_LEDGER.md`).
 
 **Multi-part targets (`PointerLinkParts`).**
 * The Rust placement (a stable sort by decreasing `w_k`, then a running sum) has three
