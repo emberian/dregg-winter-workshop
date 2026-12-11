@@ -24,9 +24,12 @@ use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::AkitaProof;
 use dsig_lattice_pcs::verifier::{AkitaVerifyError, verify_open_linear_with_mask};
-use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout};
+use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, PaddingError};
 
-use dsig_slab::claim_batch::{ClaimBatchError, ClaimBatchProof, BinClaim, prove_claim_batch, verify_claim_batch};
+use dsig_slab::claim_batch::{
+    BinClaim, ClaimBatchError, ClaimBatchProof, ClaimView, Identity, prove_claim_batch, prove_claim_batch_in,
+    verify_claim_batch, verify_claim_batch_in,
+};
 use crate::bridge::{
     BIN_BITS, BridgeError, BridgeProof, prove_bridge_with_masks, sample_bridge_masks, verify_bridge,
 };
@@ -210,6 +213,8 @@ pub enum WrapError {
     Bridge(BridgeError),
     Opening(AkitaVerifyError),
     Proving(dsig_lattice_pcs::jl::ProveError),
+    /// The logical table is not the tiled view of a committed table under its tiled [`Layout`].
+    Padding(PaddingError),
 }
 
 impl From<GkrError> for WrapError {
@@ -466,9 +471,9 @@ impl SlabAkitaParams {
         Self::with_bridge_l2(bit_vars, DEFAULT_SLAB_BRIDGE_L2)
     }
 
-    /// Build parameters directly from a `dsig-slab` [`Layout`].
+    /// Build parameters directly from a `dsig-slab` [`Layout`], for its committed table.
     pub fn for_layout(layout: &Layout) -> Option<Self> {
-        Self::new(layout.bit_vars())
+        Self::new(layout.committed_vars())
     }
 
     /// Build parameters with explicit bridge slice count `2^l2` (`320 * 2^l2` blinded counts).
@@ -519,6 +524,8 @@ impl SlabAkitaParams {
 /// openings in safe Rust.
 pub struct SlabAkitaCommitState {
     state: AkitaMaskedProverState,
+    /// The committed table when the layout is tiled (else the logical table is committed).
+    dense: Option<Vec<u64>>,
 }
 
 impl SlabAkitaCommitState {
@@ -593,8 +600,9 @@ impl SlabAkitaProof {
     }
 }
 
-/// Commit a `dsig-slab` [`Bits`] table under [`SlabAkitaParams`] using `rng` and bind the
-/// parameters and commitment root into `t` before any coprocessor runs.
+/// Commit a `dsig-slab` [`Bits`] table (its layout's committed table: the dense table of the
+/// pieces when the layout is tiled) under [`SlabAkitaParams`] using `rng` and bind the parameters
+/// and commitment root into `t` before any coprocessor runs.
 pub fn commit_slab_akita(
     params: &SlabAkitaParams,
     table: &Bits<'_>,
@@ -602,16 +610,17 @@ pub fn commit_slab_akita(
     t: &mut BinTranscript,
 ) -> Result<SlabAkitaCommitState, WrapError> {
     params.check()?;
-    if table.layout.bit_vars() != params.bit_vars || table.words.len() != table.layout.words() {
+    if table.layout.committed_vars() != params.bit_vars || table.words.len() != table.layout.words() {
         return Err(WrapError::Shape);
     }
+    let dense = table.layout.committed_table(table.words).map_err(WrapError::Padding)?;
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
-    let state = commit_bits_packed_with_mask(&params.akita, table.words, masks, blinder_seed);
+    let state = commit_bits_packed_with_mask(&params.akita, dense.as_deref().unwrap_or(table.words), masks, blinder_seed);
     t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
     t.absorb(LABEL_SPINE_ROOT, &state.root().to_wire_bytes());
-    Ok(SlabAkitaCommitState { state })
+    Ok(SlabAkitaCommitState { state, dense })
 }
 
 /// [`commit_slab_akita`] seeded from the OS CSPRNG (`XofRng::from_os()`).
@@ -639,8 +648,8 @@ pub fn bind_slab_akita(
     Ok(())
 }
 
-/// Discharge an arbitrary non-empty slice of `dsig-slab` [`Claim`]s against a committed
-/// [`SlabAkitaCommitState`] on the shared [`BinTranscript`].
+/// Discharge an arbitrary non-empty slice of `dsig-slab` [`Claim`]s (on the logical table of
+/// `table.layout`) against a committed [`SlabAkitaCommitState`] on the shared [`BinTranscript`].
 ///
 /// Consumes `commit` by value so the commit-time one-time parity mask `mask_raw` cannot be reused
 /// across two openings.
@@ -652,24 +661,25 @@ pub fn prove_slab_akita(
     t: &mut BinTranscript,
 ) -> Result<SlabAkitaProof, WrapError> {
     params.check()?;
-    if table.layout.bit_vars() != params.bit_vars
+    if table.layout.committed_vars() != params.bit_vars
         || table.words.len() != table.layout.words()
         || commit.state.root().0.len() != params.akita.shape.kappa_0
         || claims.is_empty()
-        || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
+        || claims.iter().any(|(z, _)| z.len() != table.layout.bit_vars())
     {
         return Err(WrapError::Shape);
     }
     t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
-    let (batch, point) = prove_claim_batch(table.words, claims, t)?;
-    let (root, value, opening, (bridge, form_val)) = commit
-        .state
+    let SlabAkitaCommitState { state, dense } = commit;
+    let words = dense.as_deref().unwrap_or(table.words);
+    let (batch, point) = prove_claim_batch_in(table.layout, words, claims, t)?;
+    let (root, value, opening, (bridge, form_val)) = state
         .open_once(
             &params.akita,
             t,
             |mask_raw, tr| {
-                let (bridge, form) = prove_bridge_with_masks(table.words, &point, params.bridge_l1, mask_raw, tr)?;
+                let (bridge, form) = prove_bridge_with_masks(words, &point, params.bridge_l1, mask_raw, tr)?;
                 let eta_powers = form.eta_powers.clone();
                 let mask_eval = form.mask_eval;
                 let form_val = form.value;
@@ -685,10 +695,23 @@ pub fn prove_slab_akita(
     Ok(SlabAkitaProof { root, batch, bridge, opening })
 }
 
-/// Verify a [`SlabAkitaProof`] discharging `claims` against `expected_root` on the shared
-/// [`BinTranscript`].
+/// Verify a [`SlabAkitaProof`] discharging `claims` on the committed table itself against
+/// `expected_root` on the shared [`BinTranscript`].
 pub fn verify_slab_akita(
     params: &SlabAkitaParams,
+    expected_root: &AkitaCommitment,
+    claims: &[Claim],
+    proof: &SlabAkitaProof,
+    t: &mut BinTranscript,
+) -> Result<(), WrapError> {
+    verify_slab_akita_in(params, &Identity(params.bit_vars), expected_root, claims, proof, t)
+}
+
+/// [`verify_slab_akita`] for claims on the table `view` makes of the committed table (a
+/// [`Layout`]'s logical table).
+pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
+    params: &SlabAkitaParams,
+    view: &V,
     expected_root: &AkitaCommitment,
     claims: &[Claim],
     proof: &SlabAkitaProof,
@@ -699,14 +722,15 @@ pub fn verify_slab_akita(
         return Err(WrapError::RootMismatch);
     }
     if claims.is_empty()
+        || view.committed_vars() != params.bit_vars
         || proof.root.0.len() != params.akita.shape.kappa_0
-        || claims.iter().any(|(z, _)| z.len() != params.bit_vars)
+        || claims.iter().any(|(z, _)| z.len() != view.claim_vars())
     {
         return Err(WrapError::Shape);
     }
     t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
     t.absorb(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
-    let (point, value) = verify_claim_batch(claims, &proof.batch, t)?;
+    let (point, value) = verify_claim_batch_in(view, claims, &proof.batch, t)?;
     let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
     verify_open_linear_with_mask(
@@ -734,7 +758,8 @@ pub struct SlabAkitaProver {
 }
 
 impl SlabAkitaProver {
-    /// Commit `words` (length `layout.words()`), bind `statement` and the Akita root into `t`.
+    /// Commit the logical table `words` (length `layout.words()`; under a tiled layout its
+    /// committed table), bind `statement` and the Akita root into `t`.
     pub fn commit(
         params: SlabAkitaParams,
         layout: Layout,
@@ -743,7 +768,7 @@ impl SlabAkitaProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, WrapError> {
-        if layout.bit_vars() != params.bit_vars || words.len() != layout.words() {
+        if layout.committed_vars() != params.bit_vars || words.len() != layout.words() {
             return Err(WrapError::Shape);
         }
         t.absorb(LABEL_SPINE_STATEMENT, statement);
@@ -800,7 +825,7 @@ impl SlabAkitaVerifier {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, WrapError> {
-        if layout.bit_vars() != params.bit_vars {
+        if layout.committed_vars() != params.bit_vars {
             return Err(WrapError::Shape);
         }
         t.absorb(LABEL_SPINE_STATEMENT, statement);
@@ -831,6 +856,6 @@ impl SlabAkitaVerifier {
         if opening.root != self.root {
             return Err(WrapError::RootMismatch);
         }
-        verify_slab_akita(&self.params, &self.root, &self.claims, opening, t)
+        verify_slab_akita_in(&self.params, &self.layout, &self.root, &self.claims, opening, t)
     }
 }

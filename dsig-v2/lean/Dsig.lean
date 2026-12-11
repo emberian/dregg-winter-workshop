@@ -213,6 +213,7 @@ import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.ConcreteSecurity.BinPcsShipped
 import Dsig.Spine.Batch
 import Dsig.Spine.ClaimBatch
+import Dsig.Spine.Tiling
 import Dsig.ConcreteSecurity.Audit
 import Dsig.Spine.Wiring
 import Dsig.Spine.WiringBlocks

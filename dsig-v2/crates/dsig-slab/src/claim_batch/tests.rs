@@ -1,6 +1,8 @@
-use dsig_binfield::poly::mle_eval_bits;
+use dsig_binfield::GF2_64;
+use dsig_binfield::poly::{eq_at_index, fold, mle_eval_bits};
 
 use super::*;
+use crate::layout::{Axis, Layout, SegId};
 
 fn table(n: usize, seed: u64) -> Vec<u64> {
     let mut x = seed | 1;
@@ -40,20 +42,22 @@ fn lifted_claims_on(words: &[u64], n: usize, subs: &[(usize, usize)]) -> Vec<Bin
         .collect()
 }
 
-/// The protocol written out over the dense `2^n` tables: the streamed prover must send the same
-/// messages.
-fn dense_reference(words: &[u64], claims: &[BinClaim], t: &mut BinTranscript) -> (ClaimBatchProof, Vec<BinExt>) {
+/// The protocol written out over the dense `2^n` tables of the committed table: the streamed
+/// prover must send the same messages.
+fn dense_reference<V: ClaimView>(view: &V, words: &[u64], claims: &[BinClaim], t: &mut BinTranscript) -> (ClaimBatchProof, Vec<BinExt>) {
     let n = claims[0].0.len();
-    let coef = bind_claims(t, n, claims);
-    let mut w = vec![BinExt::ZERO; 1 << n];
-    for ((z, _), c) in claims.iter().zip(&coef) {
-        for (slot, e) in w.iter_mut().zip(eq_table(z)) {
-            *slot ^= *c * e;
+    let nc = view.committed_vars();
+    let gammas = bind_claims(t, n, claims);
+    let mut w = vec![BinExt::ZERO; 1 << nc];
+    for term in expand(view, claims, &gammas).unwrap() {
+        let lane = lane_table(&term.lane);
+        for (x, slot) in w.iter_mut().enumerate() {
+            *slot ^= term.coef * lane[x & 63] * eq_at_index(&term.point, x >> 6);
         }
     }
-    let mut m: Vec<BinExt> = (0..1usize << n).map(|i| BinExt::from_bit((words[i >> 6] >> (i & 63)) & 1 == 1)).collect();
+    let mut m: Vec<BinExt> = (0..1usize << nc).map(|i| BinExt::from_bit((words[i >> 6] >> (i & 63)) & 1 == 1)).collect();
     let (mut rounds, mut point) = (Vec::new(), Vec::new());
-    for _ in 0..n {
+    for _ in 0..nc {
         let msg = pair_products_c02(&w, &m);
         let r = send(t, msg);
         rounds.push(msg);
@@ -69,16 +73,20 @@ fn check(claims: &[BinClaim], proof: &ClaimBatchProof) -> Result<BinClaim, Claim
     verify_claim_batch(claims, proof, &mut BinTranscript::new(b"claim-batch-test"))
 }
 
+fn rand_ext(t: &mut BinTranscript) -> BinExt {
+    t.challenge_ext()
+}
+
 #[test]
 fn streamed_prover_matches_the_dense_protocol_and_reduces_to_the_table() {
-    for (n, count) in [(7usize, 1usize), (9, 3), (14, 4), (16, 2)] {
+    for (n, count) in [(7usize, 1usize), (9, 3), (14, 4), (16, 2), (18, 2)] {
         let words = table(n, 0x9e37 + n as u64);
         let mut claims = claims_on(&words, n, count);
-        claims.extend(lifted_claims_on(&words, n, &[(n - 2, 1), (8, 3), (n - 1, 0)]));
+        claims.extend(lifted_claims_on(&words, n, &[(n - 2, 1), (8, 3), (n - 1, 0), (6, 2)]));
         let mut tp = BinTranscript::new(b"claim-batch-test");
         let (proof, point) = prove_claim_batch(&words, &claims, &mut tp).unwrap();
         let mut tr = BinTranscript::new(b"claim-batch-test");
-        let (dense, dense_point) = dense_reference(&words, &claims, &mut tr);
+        let (dense, dense_point) = dense_reference(&Identity(n), &words, &claims, &mut tr);
         assert_eq!((&proof, &point), (&dense, &dense_point), "n = {n}");
         assert_eq!(proof.value, mle_eval_bits(&words, &point));
         let mut tv = BinTranscript::new(b"claim-batch-test");
@@ -89,6 +97,168 @@ fn streamed_prover_matches_the_dense_protocol_and_reduces_to_the_table() {
         assert_eq!(ClaimBatchProof::from_bytes(n, &proof.to_bytes()).unwrap(), proof);
         assert!(ClaimBatchProof::from_bytes(n + 1, &proof.to_bytes()).is_none());
     }
+}
+
+/// Claims on a tiled layout's logical table: the batch runs on the dense committed table, the
+/// streamed prover matches the dense protocol, and the reduced claim is the dense table's.
+#[test]
+fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
+    let layout = Layout::tiled(&[
+        ("region", &[Axis::zero(6, 52), Axis::repeat(4, 13)]),
+        ("ptr", &[Axis::zero(2, 3), Axis::repeat(3, 5)]),
+        ("arena", &[Axis::zero(7, 100)]),
+        ("entry", &[Axis::whole(3)]),
+    ])
+    .unwrap();
+    assert!(layout.committed_vars() < layout.bit_vars());
+    // A conforming logical table: data in the live box, the padding instance repeated, zeros.
+    let mut logical = vec![0u64; layout.words()];
+    for s in 0..layout.segments().len() {
+        let axes = layout.axes(SegId(s)).to_vec();
+        let range = layout.word_range(SegId(s));
+        for w in 0..range.len() {
+            let (mut rest, mut src, mut shift, mut zero) = (w, 0usize, 0usize, false);
+            for a in &axes {
+                let mut e = rest & ((1 << a.vars) - 1);
+                rest >>= a.vars;
+                if e >= a.live {
+                    match a.pad {
+                        crate::layout::Pad::Zero => zero = true,
+                        crate::layout::Pad::Repeat => e = a.live,
+                    }
+                }
+                src |= e << shift;
+                shift += a.vars;
+            }
+            if !zero {
+                logical[range.start + w] = (src as u64).wrapping_mul(0xd134_2543_de82_ef95) ^ ((s as u64) << 50);
+            }
+        }
+    }
+    let dense = layout.committed_table(&logical).unwrap().unwrap();
+    let mut pts = BinTranscript::new(b"claim-batch-test/tiled");
+    let mut claims: Vec<BinClaim> = Vec::new();
+    for s in 0..layout.segments().len() {
+        for _ in 0..2 {
+            let z: Vec<BinExt> = (0..layout.segment(SegId(s)).vars).map(|_| rand_ext(&mut pts)).collect();
+            let lz = layout.lift(SegId(s), &z);
+            let v = mle_eval_bits(&logical, &lz);
+            claims.push((lz, v));
+        }
+    }
+    let lz: Vec<BinExt> = (0..layout.bit_vars()).map(|_| rand_ext(&mut pts)).collect();
+    claims.push((lz.clone(), mle_eval_bits(&logical, &lz)));
+
+    let mut tp = BinTranscript::new(b"claim-batch-test");
+    let (proof, point) = prove_claim_batch_in(&layout, &dense, &claims, &mut tp).unwrap();
+    let mut tr = BinTranscript::new(b"claim-batch-test");
+    let (reference, ref_point) = dense_reference(&layout, &dense, &claims, &mut tr);
+    assert_eq!((&proof, &point), (&reference, &ref_point));
+    assert_eq!(point.len(), layout.committed_vars());
+    assert_eq!(proof.value, mle_eval_bits(&dense, &point));
+    let (r, v) = verify_claim_batch_in(&layout, &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")).unwrap();
+    assert_eq!((r, v), (point, proof.value));
+    // A false logical claim is refused, and its forged proof reduces to a false committed claim.
+    let mut bad = claims.clone();
+    bad[1].1 ^= BinExt::ONE;
+    assert_eq!(
+        verify_claim_batch_in(&layout, &bad, &proof, &mut BinTranscript::new(b"claim-batch-test")),
+        Err(ClaimBatchError::FinalCheck)
+    );
+    let (forged, fpoint) = prove_claim_batch_in(&layout, &dense, &bad, &mut BinTranscript::new(b"claim-batch-test")).unwrap();
+    assert_eq!(forged.value, mle_eval_bits(&dense, &fpoint));
+    assert_eq!(
+        verify_claim_batch_in(&layout, &bad, &forged, &mut BinTranscript::new(b"claim-batch-test")),
+        Err(ClaimBatchError::FinalCheck)
+    );
+    // The view's coefficients matter: dropping them (every coefficient one) refuses the honest
+    // proof.
+    struct Dropped<'a>(&'a Layout);
+    impl ClaimView for Dropped<'_> {
+        fn claim_vars(&self) -> usize {
+            self.0.bit_vars()
+        }
+        fn committed_vars(&self) -> usize {
+            self.0.committed_vars()
+        }
+        fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+            self.0.terms(z).into_iter().map(|t| Term { coef: BinExt::ONE, ..t }).collect()
+        }
+    }
+    assert_eq!(
+        verify_claim_batch_in(&Dropped(&layout), &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")),
+        Err(ClaimBatchError::FinalCheck)
+    );
+    // The wrong table size is a shape error.
+    assert_eq!(
+        prove_claim_batch_in(&layout, &logical, &claims, &mut BinTranscript::new(b"x")).unwrap_err(),
+        ClaimBatchError::Shape
+    );
+}
+
+/// Terms with lane pairs other than `eq`'s: `(1, X^(2^j))` weighs bit `u` of a word by `X^u`, so
+/// the term is the word table's `GF(2^64)` values at a word point. The batch proves such claims
+/// unchanged.
+#[test]
+fn word_view_terms_batch_like_bit_claims() {
+    struct WordView {
+        vars: usize,
+        x: BinExt,
+    }
+    impl ClaimView for WordView {
+        fn claim_vars(&self) -> usize {
+            self.vars
+        }
+        fn committed_vars(&self) -> usize {
+            self.vars
+        }
+        fn terms(&self, z: &[BinExt]) -> Vec<Term> {
+            let mut pow = self.x;
+            let lane = core::array::from_fn(|_| {
+                let p = [BinExt::ONE, pow];
+                pow *= pow;
+                p
+            });
+            vec![Term { coef: BinExt::ONE, lane, point: z[LANE_VARS..].to_vec() }, Term::eq(z[0], z)]
+        }
+    }
+    let n = 12;
+    let words = table(n, 41);
+    let view = WordView { vars: n, x: BinExt::from_gf64(GF2_64(0x1b)) };
+    // The word-view value: `sum_y eq(point, y) sum_u X^u bit_u(words[y])`, plus `z_0 m~(z)`.
+    let mut pts = BinTranscript::new(b"claim-batch-test/words");
+    let claims: Vec<BinClaim> = (0..3)
+        .map(|_| {
+            let z = pts.challenge_exts(n);
+            let words_at = (0..words.len()).fold(BinExt::ZERO, |acc, y| {
+                let mut word = BinExt::ZERO;
+                let mut pw = BinExt::ONE;
+                for u in 0..64 {
+                    if (words[y] >> u) & 1 == 1 {
+                        word ^= pw;
+                    }
+                    pw *= view.x;
+                }
+                acc ^ (eq_at_index(&z[LANE_VARS..], y) * word)
+            });
+            (z.clone(), words_at ^ (z[0] * mle_eval_bits(&words, &z)))
+        })
+        .collect();
+    for (z, v) in &claims {
+        assert_eq!(view.terms(z).iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(&words)), *v);
+    }
+    let mut tp = BinTranscript::new(b"claim-batch-test");
+    let (proof, point) = prove_claim_batch_in(&view, &words, &claims, &mut tp).unwrap();
+    let (reference, ref_point) = dense_reference(&view, &words, &claims, &mut BinTranscript::new(b"claim-batch-test"));
+    assert_eq!((&proof, &point), (&reference, &ref_point));
+    assert_eq!(proof.value, mle_eval_bits(&words, &point));
+    verify_claim_batch_in(&view, &claims, &proof, &mut BinTranscript::new(b"claim-batch-test")).unwrap();
+    let mut bad = claims.clone();
+    bad[2].1 ^= view.x;
+    assert_eq!(
+        verify_claim_batch_in(&view, &bad, &proof, &mut BinTranscript::new(b"claim-batch-test")),
+        Err(ClaimBatchError::FinalCheck)
+    );
 }
 
 /// Each lie is told in the statement; the honest proof, and a proof made for the lie, are both
@@ -113,9 +283,8 @@ fn false_moved_and_dropped_claims_are_rejected() {
         assert_eq!(check(&bad, &forged), Err(ClaimBatchError::FinalCheck));
         // The forger's only way through the final check is a value that is not the table's.
         let mut lying = forged.clone();
-        let (r, _) = (point.clone(), ());
         let coef = bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad);
-        let w_at = bad.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * eq_eval(z, &r)));
+        let w_at = bad.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((z, _), c)| acc ^ (*c * eq_eval(z, &point)));
         let mut running = bad.iter().zip(&coef).fold(BinExt::ZERO, |acc, ((_, v), c)| acc ^ (*c * *v));
         let mut tt = BinTranscript::new(b"claim-batch-test");
         bind_claims(&mut tt, n, &bad);

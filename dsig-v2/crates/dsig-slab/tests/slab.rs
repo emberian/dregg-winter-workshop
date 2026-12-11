@@ -87,6 +87,90 @@ fn keccak_and_an_ext5_claim_share_one_opening() {
     assert!(v.finish(&opening, &mut t).is_err(), "the batched opening is what binds the coprocessors to the table");
 }
 
+/// A tiled layout: a sponge of 5 live instances in 8 slots (the padding instances `Keccak-f(0)`,
+/// one committed for all three) and a segment of 20 live words in 32. The coprocessors run on the
+/// logical table, the opening proves their claims on the dense table, which is half the logical
+/// one; padding that is not the padding instance, a forged output, a tampered opening, a stripped
+/// batch and a verifier that does not tile are each refused.
+#[test]
+fn a_tiled_layout_commits_its_pieces_and_opens_the_logical_claims() {
+    use dsig_slab::{Axis, PaddingError};
+    let mut rng = XofRng::from_seed([5; 32]);
+    let mut inputs: Vec<State> = (0..5).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
+    inputs.resize(8, [0u64; 25]);
+    let axes_keccak = [Axis::zero(5, 25), Axis::repeat(3, 5), Axis::whole(1)];
+    let axes_other = [Axis::zero(5, 20)];
+    let layout = Layout::tiled(&[("other", &axes_other), ("keccak", &axes_keccak)]).unwrap();
+    assert_eq!((layout.bit_vars(), layout.committed_vars()), (16, 15));
+    let seg = layout.id("keccak").unwrap();
+    assert_eq!(layout.segment(seg).vars, KeccakCo::vars(8));
+    let mut words = keccak_table(&layout, seg, &inputs);
+    let other = layout.word_range(layout.id("other").unwrap());
+    words[other.start..other.start + 20].iter_mut().for_each(|w| *w = rng.next_u64());
+    let keccak = KeccakCo { variant: Variant::Keccak24, seg, instances: 8 };
+    let r_p: Vec<Ext5> = (0..KeccakCo::vars(8)).map(|_| rng.ext5()).collect();
+    let claim = Ext5Claim::of(&Bits { layout: &layout, words: &words }, seg, r_p).unwrap();
+
+    let prove = |layout: &Layout, words: Vec<u64>, rng: &mut XofRng| {
+        let mut t = BinTranscript::new(b"spine-test");
+        let mut p = SlabProver::commit(layout.clone(), words, TARGET, b"stmt", &mut t)?;
+        let gkr = p.run(&keccak, rng, &mut t).unwrap();
+        let bitz = p.run(&claim, rng, &mut t).unwrap();
+        Ok::<_, SlabError<core::convert::Infallible>>((gkr, bitz, p.open(&mut t).unwrap()))
+    };
+    let verify = |layout: &Layout, claim: &Ext5Claim, gkr, bitz, opening: &dsig_slab::SlabOpening| -> Result<(), String> {
+        let mut t = BinTranscript::new(b"spine-test");
+        let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"stmt", &mut t).map_err(|e| format!("{e:?}"))?;
+        v.run(&keccak, gkr, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.run(claim, bitz, &mut t).map_err(|e| format!("{e:?}"))?;
+        v.finish(opening, &mut t).map_err(|e| format!("{e:?}"))
+    };
+    let (gkr, bitz, opening) = prove(&layout, words.clone(), &mut rng).unwrap();
+    verify(&layout, &claim, &gkr, &bitz, &opening).unwrap();
+    assert!(opening.batch.is_some(), "claims on a tiled layout are linear: always batched");
+    assert_eq!(opening.batch.as_ref().unwrap().rounds.len(), layout.committed_vars());
+    assert_eq!(dsig_slab::SlabOpening::from_bytes(&opening.to_bytes()).as_ref(), Some(&opening));
+
+    // The same segments untiled: a table twice the size, and the tiled proof is not its proof.
+    let whole = Layout::new(&[("other", 11), ("keccak", KeccakCo::vars(8))]).unwrap();
+    assert_eq!(whole.committed_vars(), 16);
+    assert!(verify(&whole, &claim, &gkr, &bitz, &opening).is_err());
+    let (wg, wb, wo) = prove(&whole, words.clone(), &mut rng).unwrap();
+    verify(&whole, &claim, &wg, &wb, &wo).unwrap();
+    assert!(wo.byte_len() > opening.byte_len(), "{} vs {}", wo.byte_len(), opening.byte_len());
+
+    // A padding instance that is not a copy of the first, and set zero padding, are not committed.
+    let mut bad = words.clone();
+    bad[layout.word_range(seg).start + 32 * 7 + 3] = 1;
+    assert_eq!(prove(&layout, bad, &mut rng).err(), Some(SlabError::Padding(PaddingError::Segment(seg))));
+    let mut bad = words.clone();
+    bad[other.start + 25] = 1;
+    assert_eq!(prove(&layout, bad, &mut rng).err(), Some(SlabError::Padding(PaddingError::Segment(layout.id("other").unwrap()))));
+
+    // Tampered opening, stripped batch, a wrong Ext5 value.
+    let mut tampered = opening.clone();
+    tampered.pcs.final_coeffs[0] ^= BinExt::ONE;
+    assert!(verify(&layout, &claim, &gkr, &bitz, &tampered).is_err());
+    let mut stripped = opening.clone();
+    stripped.batch = None;
+    assert!(verify(&layout, &claim, &gkr, &bitz, &stripped).is_err());
+    let wrong = Ext5Claim { v_p: claim.v_p + Ext5::ONE, ..claim.clone() };
+    assert!(verify(&layout, &wrong, &gkr, &bitz, &opening).is_err());
+
+    // An Output half that is not Keccak of its Input half, in a live instance: the GKR's claims
+    // are false of the logical table, and the opening of the dense table refuses them.
+    let mut forged = words;
+    let out_bit = layout.position(seg, (1 << (KeccakCo::vars(8) - 1)) + 64 * 33 + 5);
+    forged[out_bit / 64] ^= 1 << (out_bit % 64);
+    let claim2 = Ext5Claim::of(&Bits { layout: &layout, words: &forged }, seg, claim.r_p.clone()).unwrap();
+    let mut t = BinTranscript::new(b"spine-test");
+    let mut p = SlabProver::commit(layout.clone(), forged, TARGET, b"stmt", &mut t).unwrap();
+    let gkr = p.run(&keccak, &mut rng, &mut t).unwrap();
+    let bitz = p.run(&claim2, &mut rng, &mut t).unwrap();
+    let opening = p.open(&mut t).unwrap();
+    assert!(verify(&layout, &claim2, &gkr, &bitz, &opening).is_err());
+}
+
 /// The opening batches two claims or more into one before `BinPcs`: the batch travels in the
 /// opening, is demanded exactly when there are two claims or more, and a false claim, a claim
 /// moved, dropped or added, or a stripped batch is rejected.
