@@ -1,11 +1,12 @@
 import PanZk.Zkvm.WordCompile
+import PanZk.Zkvm.BinExtRecursion
 import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 
-/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB3`/`SVE1`/`WPRG` emitter
+/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB4`/`SVE1`/`WPRG` emitter
 
 Authors every 64-bit word constraint system `panzk-zkvm`'s `sem_vm.rs` loads and emits them as
-canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB3` region
+canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB4` region
 books. Rust builds no
 constraint system by hand and holds no copy of the compiler: it solves a region's rows in stages
 between the region's effects, and reads every port and layout word from the artifacts.
@@ -25,9 +26,12 @@ between the region's effects, and reads every port and layout word from the arti
    `SemReg.compile_ports_sound`, all read off the invariant `SemReg.Inv`, which every operation
    keeps (`SemReg.good_step`). A region's ports (`CompiledSemRegion.execPorts`, `arenaPorts`,
    `hashPorts`) are functions of its effects (`mem_execPorts`, ...). What a satisfying assignment
-   means for the source program is `PanZk.Zkvm.SemVmRefine`.
-3. **Books and codec:** the seven `SemBook`s (21 regions), `encodeSemBook` (`SVB3`: per region its
-   circuit, record words, effects and ports) and `encodeSemEntry` (`SVE1`). -/
+   means for the source program is `PanZk.Zkvm.SemVmRefine`. A region may also compute in
+   `GF(2^320)`: field values are affine forms over 8-word slots in an aligned block of the lane,
+   products are rows of the region's field system (`BXPR`, proved by `SimdBinExtMulCo`), and a
+   field value's limbs are words to the word rows (`SOp.extFromWords`, `SOp.extToWords`).
+3. **Books and codec:** the eight `SemBook`s (22 regions), `encodeSemBook` (`SVB4`: per region its
+   circuit, record words, effects, ports, slot base and field system) and `encodeSemEntry` (`SVE1`). -/
 
 namespace PanZk.Zkvm.SemVmRegionsEmit
 
@@ -37,6 +41,8 @@ open Dsig.Compiler.SlabKeccak (keccakRoundBV rc12 keccakP12 chiRow roundRows chi
   keccakRound_bridge)
 open Dsig.Emit.MlDsa (keccakRC)
 open Dsig.Compiler.PanCatenaWeld (Region BOp evalBOp W64)
+open Dsig.BinField (BinExt320)
+open PanZk.Zkvm.BinExtRecursion (BinExtLin BinExtRow BinExtTerm evalLin TailZero frob)
 
 set_option autoImplicit false
 
@@ -1010,15 +1016,19 @@ inductive Effect where
   | alloc (en ptr : Nat) (cells : List (Nat × Nat × Nat))
   | hash (en : Nat) (ins outs : List Nat)
   | mul (a b lo hi : Nat)
+  /-- A field row: slot `slot` holds the value of row `row` of the region's field system, whose
+  `C` side names `slot` (`A * B + C = 0`). Always performed. -/
+  | field (row slot : Nat)
   deriving DecidableEq, Repr
 
-/-- The enable word of an effect (a multiplication has none: it always runs). -/
+/-- The enable word of an effect (a multiplication or a field row has none: it always runs). -/
 def Effect.enWord? : Effect → Option Nat
   | .call p => some p.en
   | .read en .. => some en
   | .alloc en .. => some en
   | .hash en .. => some en
   | .mul .. => none
+  | .field .. => none
 
 /-- The values a disabled effect's oracle words hold. -/
 def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
@@ -1027,6 +1037,7 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .alloc _ ptr _ => w ptr = 0#64
   | .hash _ _ outs => ∀ o ∈ outs, w o = 0#64
   | .mul .. => True
+  | .field .. => True
 
 /-- Fixed words of every region. -/
 def wEn : Nat := 0
@@ -1063,6 +1074,52 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .alloc en ptr cells => EnOk w en ∧ (w en = 0#64 → w ptr = 0#64) ∧ CellsAt w ptr cells
   | .hash en _ outs => EnOk w en ∧ (w en = 0#64 → ∀ o ∈ outs, w o = 0#64)
   | .mul .. => True
+  | .field .. => True
+
+instance : Repr BinExt320 := ⟨fun x _ => repr (x.1.map (·.val))⟩
+deriving instance DecidableEq, Repr for BinExtLin
+deriving instance DecidableEq, Repr for BinExtRow
+
+/-! ### Field values
+
+A field value (`GF(2^320)`, `BinExt320`) is an affine form over the region's slots with Frobenius
+terms, `c + Σ X_s^(2^f)` (`BinExtRecursion.BinExtLin`): constants, sums and Frobenius powers cost
+nothing. Slot `s` is the eight words `slotBase + 8 s ..`: five limbs and three zero words. A slot
+is committed for a product (`extMul`), for a value read from words (`extFromWords`, whose limbs are
+pinned by word rows) and for a value whose limbs are read as words (`extToWords`) when it is not
+already one slot. The field rows `A * B + C = 0` form the region's field system, proved by
+`SimdBinExtMulCo` on the region's segment. -/
+
+namespace ELin
+
+def const (c : BinExt320) : BinExtLin := ⟨c, []⟩
+
+def slot (s : Nat) : BinExtLin := ⟨0, [⟨s, 0⟩]⟩
+
+def add (x y : BinExtLin) : BinExtLin := ⟨x.constVal + y.constVal, x.terms ++ y.terms⟩
+
+/-- `x^(2^f)`: exponents are kept below `320` (`x^(2^320) = x`). -/
+def frobBy (f : Nat) (x : BinExtLin) : BinExtLin :=
+  ⟨frob (f % 320) x.constVal, x.terms.map fun t => ⟨t.slot, (t.frob + f % 320) % 320⟩⟩
+
+/-- `c + Σ_i env[a_i]^(2^{f_i})`. -/
+def ofTerms (c : BinExt320) (env : List BinExtLin) (ts : List (Nat × Nat)) : BinExtLin :=
+  ts.foldl (fun acc t => add acc (frobBy t.2 (env.getD t.1 (const 0)))) (const c)
+
+/-- The slot of a value that is exactly one slot. -/
+def bareSlot? (l : BinExtLin) : Option Nat :=
+  match l.terms with
+  | [t] => if l.constVal = 0 ∧ t.frob = 0 then some t.slot else none
+  | _ => none
+
+end ELin
+
+/-- Word `k` of slot `s` in a lane whose slot block starts at word `sb`. -/
+def slotWord (sb s k : Nat) : Nat := sb + 8 * s + k
+
+/-- The 512 bits of every slot of a lane at assignment `w`. -/
+def laneSlots (w : Nat → BitVec 64) (sb : Nat) : Nat → Fin 512 → Bool :=
+  fun s b => (w (slotWord sb s (b.val / 64))).getLsbD (b.val % 64)
 
 /-- One operation of a source program over value ids (`0` and `1` are `arg0` and `arg1`; each
 operation appends `outs` values). Conditions and mux selectors are read as the mask of their
@@ -1089,15 +1146,27 @@ inductive SOp where
   | hashAlloc (c v0 v1 v2 v3 : Nat)
   | hash (c : Nat) (ins : List Nat)
   | call (c callee a0 a1 : Nat)
+  /-- The field value `c + Σ_i x_{a_i}^(2^{f_i})` over field values `(a_i, f_i)`. -/
+  | extLin (c : BinExt320) (ts : List (Nat × Nat))
+  /-- The product of two field values. -/
+  | extMul (a b : Nat)
+  /-- The field value whose five 64-bit limbs are the words `ws`. -/
+  | extFromWords (ws : List Nat)
+  /-- The five limbs of a field value, as words. -/
+  | extToWords (a : Nat)
   deriving DecidableEq, Repr
 
-/-- Values an operation appends. -/
+/-- Word values an operation appends. -/
 def SOp.outs : SOp → Nat
   | .mul .. => 2
   | .consRead .. => 2
   | .hashRead .. => 4
   | .hash .. => 4
   | .trap .. => 0
+  | .extLin .. => 0
+  | .extMul .. => 0
+  | .extFromWords .. => 0
+  | .extToWords .. => 5
   | _ => 1
 
 structure SemSrc where
@@ -1106,6 +1175,8 @@ structure SemSrc where
   cost : Nat
   ops : List SOp
   ret : Nat
+  /-- Word offset of the slot block, aligned to its size (`0` without field values). -/
+  slotBase : Nat
   deriving DecidableEq, Repr
 
 /-- A compiled region: its source, the circuit, the header words past the fixed `0..4`
@@ -1117,7 +1188,22 @@ structure CompiledSemRegion where
   fuelOutWord : Nat
   ret0Word : Nat
   effects : List Effect
+  /-- The slot block holds `2 ^ slotVars` slots, `nslot` of them used. -/
+  slotVars : Nat
+  nslot : Nat
+  /-- The field system's rows, in order (`Effect.field` names them by index). -/
+  bx : List BinExtRow
   deriving DecidableEq, Repr
+
+/-- The number of slots the field coprocessor checks: the block, or none without field values. -/
+def CompiledSemRegion.blockSlots (r : CompiledSemRegion) : Nat := if r.nslot = 0 then 0 else 2 ^ r.slotVars
+
+/-- A lane satisfies its region's field system: every row holds on the lane's slots and every
+slot of the block has zero tail words (what `SimdBinExtMulCo` proves). -/
+def CompiledSemRegion.FieldSat (r : CompiledSemRegion) (w : Nat → BitVec 64) : Prop :=
+  (∀ row ∈ r.bx, evalLin (laneSlots w r.src.slotBase) row.a * evalLin (laneSlots w r.src.slotBase) row.b +
+      evalLin (laneSlots w r.src.slotBase) row.c = 0) ∧
+  ∀ s < r.blockSlots, TailZero (laneSlots w r.src.slotBase s)
 
 /-- A lane's record: `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, the columns of
 the exec link's target. -/
@@ -1173,6 +1259,7 @@ theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
     | call _ => simp [Effect.arenaPorts] at hp
     | hash _ _ _ => simp [Effect.arenaPorts] at hp
     | mul _ _ _ _ => simp [Effect.arenaPorts] at hp
+    | field _ _ => simp [Effect.arenaPorts] at hp
   · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
     · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
     · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
@@ -1897,6 +1984,10 @@ def stepOp (st : RSt) : SOp → RSt
   | .hashAlloc c v0 v1 v2 v3 => opHashAlloc (val st c) [val st v0, val st v1, val st v2, val st v3] st
   | .hash c ins => opHash (val st c) (ins.map (val st)) st
   | .call c k a0 a1 => opCall (val st c) (val st k) (val st a0) (val st a1) st
+  | .extLin .. => st
+  | .extMul .. => st
+  | .extFromWords .. => st
+  | .extToWords .. => st
 
 theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st op) := by
   cases op with
@@ -1921,6 +2012,74 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | hashAlloc c v0 v1 v2 v3 => exact good_hashAlloc _ _ _ h
   | hash c ins => exact good_hash _ _ _ h
   | call c k a0 a1 => exact good_call _ _ _ _ _ h
+  | extLin _ _ => exact h
+  | extMul _ _ => exact h
+  | extFromWords _ => exact h
+  | extToWords _ => exact h
+
+/-! ### Field operations -/
+
+/-- The compiler's field state: slots allocated, the field values, and the field rows in order. -/
+structure XSt where
+  nslot : Nat
+  eenv : List BinExtLin
+  bx : List BinExtRow
+
+def x0 : XSt := ⟨0, [], []⟩
+
+def xval (x : XSt) (i : Nat) : BinExtLin := x.eenv.getD i (ELin.const 0)
+
+/-- A fresh slot holding `A * B + C`: the row is `A * B + (C + slot) = 0`, and the executor
+computes the slot (`Effect.field`). -/
+def fieldRow (a b c : BinExtLin) (st : RSt) (x : XSt) : Nat × RSt × XSt :=
+  (x.nslot, { st with effects := [Effect.field x.bx.length x.nslot] ++ st.effects },
+    { x with nslot := x.nslot + 1, bx := x.bx ++ [⟨a, b, ELin.add c (ELin.slot x.nslot)⟩] })
+
+/-- The five limb words of slot `s`. -/
+def slotVals (sb s : Nat) : List WordLin := (List.range 5).map fun k => WordLin.word (slotWord sb s k)
+
+/-- The pins of a slot read from words: limb `k` is the word value `ws[k]`. -/
+def slotPins (sb s : Nat) (vs : List WordLin) : List WordAndRow :=
+  (List.range 5).map fun k => WordAndRow.eqLin (WordLin.word (slotWord sb s k)) (vs.getD k WordLin.zero)
+
+/-- One operation, with the field state; word operations leave it alone. -/
+def stepX (sb : Nat) (p : RSt × XSt) : SOp → RSt × XSt
+  | .extLin c ts => (p.1, { p.2 with eenv := p.2.eenv ++ [ELin.ofTerms c p.2.eenv ts] })
+  | .extMul a b =>
+    let r := fieldRow (xval p.2 a) (xval p.2 b) (ELin.const 0) p.1 p.2
+    (r.2.1, { r.2.2 with eenv := r.2.2.eenv ++ [ELin.slot r.1] })
+  | .extFromWords ws =>
+    ({ p.1 with rows := slotPins sb p.2.nslot (ws.map (val p.1)) ++ p.1.rows },
+     { p.2 with nslot := p.2.nslot + 1, eenv := p.2.eenv ++ [ELin.slot p.2.nslot] })
+  | .extToWords a =>
+    let r : Nat × RSt × XSt := match ELin.bareSlot? (xval p.2 a) with
+      | some s => (s, p.1, p.2)
+      | none => fieldRow (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2
+    ({ r.2.1 with env := r.2.1.env ++ slotVals sb r.1 }, r.2.2)
+  | op => (stepOp p.1 op, p.2)
+
+theorem inv_field (a b c : BinExtLin) (st : RSt) (x : XSt) (h : Inv cost st) :
+    Inv cost (fieldRow a b c st x).2.1 := by
+  obtain ⟨h1, h2, h3⟩ := h
+  refine ⟨h1, h2, fun w hw => ?_⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w hw
+  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  simp only [fieldRow, List.mem_append, List.mem_singleton] at he
+  rcases he with rfl | he
+  · trivial
+  · exact a6 e he
+
+theorem good_stepX (sb : Nat) (p : RSt × XSt) (op : SOp) (h : Inv cost p.1) : Inv cost (stepX sb p op).1 := by
+  cases op
+  case extLin c ts => exact h
+  case extMul a b => exact inv_field (xval p.2 a) (xval p.2 b) (ELin.const 0) p.1 p.2 h
+  case extFromWords ws => exact inv_of_rows h (fun _ hr => List.mem_append_right _ hr) rfl rfl rfl rfl rfl rfl
+  case extToWords a =>
+    simp only [stepX]
+    split
+    · exact inv_of_rows h (fun _ hr => hr) rfl rfl rfl rfl rfl rfl
+    · exact inv_of_rows (inv_field (ELin.const 0) (ELin.const 0) (xval p.2 a) p.1 p.2 h) (fun _ hr => hr) rfl rfl rfl rfl rfl rfl
+  all_goals exact good_step _ _ h
 
 /-- The preamble: `en` a mask, the region id, the borrow scan of `fuel_in - cost` (its `sar 63`
 is the out-of-fuel mask, its `srl 63` the initial status, and `fuel_in ^ cost ^ (scan << 1)` the
@@ -2011,33 +2170,50 @@ theorem inv_init (regionId cost : Nat) (h1 : 1 ≤ cost) (h64 : cost < 2 ^ 64) :
     have := (w wFuelIn).isLt
     omega
 
-def runOps (src : SemSrc) : RSt := src.ops.foldl stepOp (initSt src.regionId src.cost)
+/-- The fold of a region's operations from the preamble. -/
+def run2 (src : SemSrc) : RSt × XSt := src.ops.foldl (stepX src.slotBase) (initSt src.regionId src.cost, x0)
+
+def runOps (src : SemSrc) : RSt := (run2 src).1
+
+def runX (src : SemSrc) : XSt := (run2 src).2
+
+theorem inv_foldlX (sb : Nat) : ∀ (ops : List SOp) (p : RSt × XSt), Inv cost p.1 → Inv cost (ops.foldl (stepX sb) p).1
+  | [], _, h => h
+  | op :: ops, p, h => inv_foldlX sb ops _ (good_stepX sb p op h)
 
 theorem inv_foldl : ∀ (ops : List SOp) (st : RSt), Inv cost st → Inv cost (ops.foldl stepOp st)
   | [], _, h => h
   | op :: ops, st, h => inv_foldl ops _ (good_step st op h)
 
 theorem inv_runOps (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) : Inv src.cost (runOps src) :=
-  inv_foldl _ _ (inv_init _ _ h1 h64)
+  inv_foldlX _ _ _ (inv_init _ _ h1 h64)
 
 /-- Epilogue rows: `fuel_out = oof ? fuel_in : fuel`, `ret0 = raw & ok`. -/
 def epilogueRows (st : RSt) (raw : WordLin) (fo : Nat) : List WordAndRow :=
   [⟨raw, st.ok, WordLin.word (fo + 1)⟩,
    muxRow (WordLin.shift wFuelScan (.sar 63)) (WordLin.word wFuelIn) st.fuel fo]
 
+/-- The least `k` with `n ≤ 2 ^ k`. -/
+def clog2 (n : Nat) : Nat := if n ≤ 1 then 0 else Nat.log2 (n - 1) + 1
+
 def compile (src : SemSrc) : CompiledSemRegion :=
-  let st := runOps src
+  let p := run2 src
+  let st := p.1
   let r1 := materialize st.status st
   let s := r1.2
   let fo := s.next
   { src
-    circuit := { numWords := fo + 2, inputWords := 4, outputOffset := fo + 1, outputWords := 1,
+    circuit := { numWords := if p.2.nslot = 0 then fo + 2 else max (fo + 2) (src.slotBase + 8 * 2 ^ clog2 p.2.nslot),
+                 inputWords := 4, outputOffset := fo + 1, outputWords := 1,
                  andRows := (epilogueRows s (val st src.ret) fo ++ s.rows).reverse,
                  mulRows := s.muls.reverse }
     statusWord := r1.1
     fuelOutWord := fo
     ret0Word := fo + 1
-    effects := s.effects.reverse }
+    effects := s.effects.reverse
+    slotVars := clog2 p.2.nslot
+    nslot := p.2.nslot
+    bx := p.2.bx }
 
 theorem compile_rows (src : SemSrc) (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
     RowsSat (epilogueRows (materialize (runOps src).status (runOps src)).2 (val (runOps src) src.ret)
@@ -2151,6 +2327,7 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
   | mul a b lo hi => cases hen
+  | field _ _ => cases hen
 
 /-- **Every port of a compiled region reads what its link needs.** At a satisfying assignment every
 port's `en` is a mask set only in an enabled lane (so bit 0 set means `en = !0` in an enabled
@@ -2173,6 +2350,7 @@ end SemReg
 
 structure PB where
   nvals : Nat
+  nexts : Nat
   ops : List SOp
 
 /-- A source program under construction: a list of operations over value ids. -/
@@ -2182,8 +2360,14 @@ namespace SP
 
 def emit (op : SOp) : SP Nat := do
   let s ← get
-  set { nvals := s.nvals + op.outs, ops := op :: s.ops : PB }
+  set { s with nvals := s.nvals + op.outs, ops := op :: s.ops : PB }
   return s.nvals
+
+/-- Emit an operation producing a field value; returns its id. -/
+def emitE (op : SOp) : SP Nat := do
+  let s ← get
+  set { s with nexts := s.nexts + 1, ops := op :: s.ops : PB }
+  return s.nexts
 
 def arg0 : SP Nat := pure 0
 def arg1 : SP Nat := pure 1
@@ -2216,11 +2400,25 @@ def hashAlloc (c v0 v1 v2 v3 : Nat) : SP Nat := emit (.hashAlloc c v0 v1 v2 v3)
 def hash64 (c : Nat) (ins : List Nat) : SP (Nat × Nat × Nat × Nat) := do
   let a ← emit (.hash c ins); return (a, a + 1, a + 2, a + 3)
 def call (c callee a0 a1 : Nat) : SP Nat := emit (.call c callee a0 a1)
+def extLin (c : BinExt320) (ts : List (Nat × Nat)) : SP Nat := emitE (.extLin c ts)
+def extConst (c : BinExt320) : SP Nat := extLin c []
+def extAdd (a b : Nat) : SP Nat := extLin 0 [(a, 0), (b, 0)]
+def extMul (a b : Nat) : SP Nat := emitE (.extMul a b)
+def extFromWords (ws : List Nat) : SP Nat := emitE (.extFromWords ws)
+def extToWords (a : Nat) : SP (List Nat) := do
+  let i ← emit (.extToWords a); return [i, i + 1, i + 2, i + 3, i + 4]
 
-/-- The source of a region whose body is `prog` (returning the value of `ret0`). -/
+/-- The source of a region whose body is `prog` (returning the value of `ret0`). With field
+values, the slot block goes at the first multiple of its size past the body's words (the body's
+word count does not depend on where the block is). -/
 def region (regionId : Nat) (name : String) (cost : Nat) (prog : SP Nat) : SemSrc :=
-  { regionId, name, cost, ops := (prog.run { nvals := 2, ops := [] }).2.ops.reverse,
-    ret := (prog.run { nvals := 2, ops := [] }).1 }
+  let r := prog.run { nvals := 2, nexts := 0, ops := [] }
+  let src : SemSrc := { regionId, name, cost, ops := r.2.ops.reverse, ret := r.1, slotBase := 0 }
+  let n := (SemReg.runX src).nslot
+  if n = 0 then src else
+    let blk := 8 * 2 ^ SemReg.clog2 n
+    let body := (SemReg.compile { src with slotBase := 2 ^ 40 }).ret0Word + 1
+    { src with slotBase := (body + blk - 1) / blk * blk }
 
 end SP
 
@@ -2470,17 +2668,100 @@ def secretTripCountBook : SemBook :=
     rootMode := .retWord
     srcs := [reg0, reg1] }
 
-/-- The seven books whose artifacts `sem_vm` loads. -/
+/-- `X = domain_node(2)`, and the weights `1 / (X + 1)`, `1 / (X (X + 1))` of a degree-2 round
+message `[p(0), p(X)]` (`dsig_field::sumcheck::verifier_round`). -/
+def scX : BinExt320 := BinExt320.ofWords 2 0 0 0 0
+def scK1 : BinExt320 := BinExt320.ofWords 0xfffffffffffffff6 0 0 0 0
+def scK2 : BinExt320 := BinExt320.ofWords 0x7ffffffffffffffb 0 0 0 0
+
+theorem scK1_spec : scK1 * (scX + 1) = 1 := by decide +kernel
+theorem scK2_spec : scK2 * (scX * (scX + 1)) = 1 := by decide +kernel
+
+/-- One round of a degree-2 sum-check, the inner loop of every verifier: the round at cell
+`arg0` holds `claim, p(0), p(X), r` (twenty words, cells `arg0 .. arg0 + 10`), the next round's claim
+is at cell `arg0 + 16`. With `p(1) = claim + p(0)`, `p(r) = p(0) + r (claim + c2 (1 + r))` where
+`c2 = K1 claim + K2 (p(X) + p(0))`: four field rows. A round whose `p(r)` is not the next claim
+traps; with `arg1 > 1` rounds left the region runs the next round by calling itself. -/
+def sumcheckRoundSrc : SemSrc := SP.region 0 "sumcheck_round" 1 do
+  let p ← SP.arg0
+  let n ← SP.arg1
+  let one ← SP.const 1#64
+  let (c0, c1, c2, c3) ← SP.hashRead one p
+  let q2 ← SP.const 2#64
+  let p2 ← SP.xor p q2
+  let (c4, a0, a1, a2) ← SP.hashRead one p2
+  let q4 ← SP.const 4#64
+  let p4 ← SP.xor p q4
+  let (a3, a4, b0, b1) ← SP.hashRead one p4
+  let q6 ← SP.const 6#64
+  let p6 ← SP.xor p q6
+  let (b2, b3, b4, r0) ← SP.hashRead one p6
+  let q8 ← SP.const 8#64
+  let p8 ← SP.xor p q8
+  let (r1, r2, r3, r4) ← SP.hashRead one p8
+  let nx ← SP.addK p 16#64
+  let (v0, v1, v2, v3) ← SP.hashRead one nx
+  let nx2 ← SP.xor nx q2
+  let (v4, _) ← SP.consRead one nx2
+  let d0 ← SP.xor b0 a0
+  let d1 ← SP.xor b1 a1
+  let d2 ← SP.xor b2 a2
+  let d3 ← SP.xor b3 a3
+  let d4 ← SP.xor b4 a4
+  let claim ← SP.extFromWords [c0, c1, c2, c3, c4]
+  let dX ← SP.extFromWords [d0, d1, d2, d3, d4]
+  let r ← SP.extFromWords [r0, r1, r2, r3, r4]
+  let k1 ← SP.extConst scK1
+  let k2 ← SP.extConst scK2
+  let e1 ← SP.extMul k1 claim
+  let e2 ← SP.extMul k2 dX
+  let cc ← SP.extAdd e1 e2
+  let rp1 ← SP.extLin 1 [(r, 0)]
+  let m ← SP.extMul cc rp1
+  let cm ← SP.extAdd claim m
+  let y ← SP.extMul r cm
+  let ys ← SP.extToWords y
+  let z0 ← SP.xor (ys.getD 0 0) a0
+  let z1 ← SP.xor (ys.getD 1 0) a1
+  let z2 ← SP.xor (ys.getD 2 0) a2
+  let z3 ← SP.xor (ys.getD 3 0) a3
+  let z4 ← SP.xor (ys.getD 4 0) a4
+  let u0 ← SP.xor z0 v0
+  let u1 ← SP.xor z1 v1
+  let u2 ← SP.xor z2 v2
+  let u3 ← SP.xor z3 v3
+  let u4 ← SP.xor z4 v4
+  let o1 ← SP.or u0 u1
+  let o2 ← SP.or o1 u2
+  let o3 ← SP.or o2 u3
+  let o4 ← SP.or o3 u4
+  let bad ← SP.neZero o4
+  SP.trapIf bad
+  let more ← SP.ltu one n
+  let nm1 ← SP.subK n 1#64
+  let selfId ← SP.const 0#64
+  let _ ← SP.call more selfId nx nm1
+  SP.const 0#64
+
+/-- `arg1` rounds of a degree-2 sum-check from the round at cell `arg0` (stage 1 of the recursion:
+field rows in a region). -/
+def sumcheckRoundsBook : SemBook :=
+  { name := "sumcheck_rounds"
+    hashKind := .keccak256
+    rootMode := .retWord
+    srcs := [sumcheckRoundSrc] }
+
+/-- The eight books whose artifacts `sem_vm` loads. -/
 def allSemBooks : List SemBook :=
   [recursiveTreeBook, lazyMerkleLoopBook, dynamicDispatchBook, guardedTrapBook, skewedMultiRegionBook,
-    obliviousBranchLoopBook, secretTripCountBook]
+    obliviousBranchLoopBook, secretTripCountBook, sumcheckRoundsBook]
 
 /-- Every region of every book pays a fuel cost of at least `1` (the hypothesis of the fuel and
 enable theorems). -/
 theorem allSemBooks_costs : ∀ b ∈ allSemBooks, ∀ s ∈ b.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
-  decide
+  decide +kernel
 
-/-! ## 6. Canonical Little-Endian `SVB3`/`SVE1` Binary Codec & Artifact Manifest -/
+/-! ## 6. Canonical Little-Endian `SVB4`/`SVE1` Binary Codec & Artifact Manifest -/
 
 private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
   (((ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))).push
@@ -2510,6 +2791,27 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
     cells.foldl (fun acc c => pushU32s acc [c.1, c.2.1, c.2.2]) (pushU32s (ba.push 2) [en, ptr, cells.length])
   | .hash en ins outs => pushU32List (pushU32List (pushU32 (ba.push 3) en) ins) outs
   | .mul a b lo hi => pushU32s (ba.push 4) [a, b, lo, hi]
+  | .field row slot => pushU32s (ba.push 5) [row, slot]
+
+private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
+  (ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))
+
+/-- A field element: its five limbs, little-endian (`BinExt::to_bytes`). -/
+private def pushExt (ba : ByteArray) (x : BinExt320) : ByteArray :=
+  x.1.foldl (fun acc c => pushU64Nat acc c.val) ba
+
+/-- A field system in `BXPR` v1 (`binext_mul.rs` `BinExtSystem::to_bytes`): header, the CSR offsets
+of the `A, B, C` sides of each row, the rows' constants, and the `(slot, frob)` terms. -/
+def encodeBxpr (sv : Nat) (rows : List BinExtRow) : ByteArray :=
+  let lins := rows.flatMap fun r => [r.a, r.b, r.c]
+  let offs := (lins.foldl (fun (acc : List Nat × Nat) l =>
+    ((acc.2 + l.terms.length) :: acc.1, acc.2 + l.terms.length)) ([0], 0)).1.reverse
+  let terms := lins.flatMap BinExtLin.terms
+  let ba := ByteArray.mk #[0x42, 0x58, 0x50, 0x52] -- "BXPR"
+  let ba := pushU32 (pushU32 (pushU32 (pushU32 ba 1) sv) rows.length) terms.length
+  let ba := pushU32s ba offs
+  let ba := rows.foldl (fun acc r => pushExt (pushExt (pushExt acc r.a.constVal) r.b.constVal) r.c.constVal) ba
+  terms.foldl (fun acc t => pushU16 (pushU32 acc t.slot) (t.frob % 320)) ba
 
 /-- A port: `en`, the indexed coordinate (flag byte, then the word), the looked-up words. -/
 private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
@@ -2523,8 +2825,9 @@ private def pushPorts (ba : ByteArray) (ps : List Port) : ByteArray :=
   ps.foldl pushPort (pushU32 ba ps.length)
 
 /-- A region: id, name, cost, its `WPRG` circuit, its record words
-`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, its effects in program order, and its
-exec, arena and hash ports. -/
+`(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status)`, its effects in program order, its
+exec, arena and hash ports, and its field block: the slot base word and the `BXPR` system (empty
+without field values). -/
 private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray :=
   let ba := pushU64Nat ba r.src.regionId
   let ba := pushString ba r.src.name
@@ -2532,12 +2835,13 @@ private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray
   let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
   let ba := pushU32s ba r.record
   let ba := r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
-  pushPorts (pushPorts (pushPorts ba r.execPorts) r.arenaPorts) r.hashPorts
+  let ba := pushPorts (pushPorts (pushPorts ba r.execPorts) r.arenaPorts) r.hashPorts
+  pushBytes (pushU32 ba r.src.slotBase) (if r.nslot = 0 then ByteArray.empty else encodeBxpr r.slotVars r.bx)
 
-/-- Encode a `SemBook` into canonical `SVB3` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
+/-- Encode a `SemBook` into canonical `SVB4` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
 def encodeSemBook (book : SemBook) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x33] -- "SVB3"
-  let ba := pushU32 magic 3
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x34] -- "SVB4"
+  let ba := pushU32 magic 4
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
@@ -2571,7 +2875,7 @@ def allSemEntryArtifacts : List (String × SemRootMode × Bool) :=
     ("entry_arenahash_plain.sementry", .arenaHashPtr, false),
     ("entry_arenahash_oblivious.sementry", .arenaHashPtr, true) ]
 
-/-- All 7 `SemVm` program book `SVB3` artifacts emitted into `artifacts/sem_vm/`. -/
+/-- All 8 `SemVm` program book `SVB4` artifacts emitted into `artifacts/sem_vm/`. -/
 def allSemBookArtifacts : List (String × SemBook) :=
   [ ("recursive_tree.sembook", recursiveTreeBook),
     ("lazy_merkle_loop.sembook", lazyMerkleLoopBook),
@@ -2579,7 +2883,8 @@ def allSemBookArtifacts : List (String × SemBook) :=
     ("guarded_trap.sembook", guardedTrapBook),
     ("skewed_multi_region.sembook", skewedMultiRegionBook),
     ("oblivious_branch_loop.sembook", obliviousBranchLoopBook),
-    ("secret_trip_count.sembook", secretTripCountBook) ]
+    ("secret_trip_count.sembook", secretTripCountBook),
+    ("sumcheck_rounds.sembook", sumcheckRoundsBook) ]
 
 /-! ## 7. `WordCompile` Pure-Region Bridge, `WPRG` Roundtrips & Negative Teeth -/
 
@@ -2710,7 +3015,7 @@ def emitAllSemVmArtifacts (outDir : String) : IO Unit := do
     IO.FS.writeBinFile path bytes
     IO.println s!"SEMBOOK {path} (name={book.name}, regions={book.regions.length}, bytes={bytes.size})"
     for r in book.regions do
-      IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, mulRows={r.circuit.mulRows.length}, effects={r.effects.length}"
+      IO.println s!"  region {r.src.name}: words={r.circuit.numWords}, andRows={r.circuit.andRows.length}, mulRows={r.circuit.mulRows.length}, effects={r.effects.length}, slotBase={r.src.slotBase}, slots={r.nslot}/{r.blockSlots}, fieldRows={r.bx.length}"
 
 end PanZk.Zkvm.SemVmRegionsEmit
 
