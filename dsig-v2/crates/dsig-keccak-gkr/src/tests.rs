@@ -58,7 +58,9 @@ fn lying_about_one_layer_bit_is_caught() {
             assert!(!accepted(variant, count, &inputs, &bad), "{variant:?} layer {layer} isolated lie");
 
             // Propagating a corrupted bit from `layer >= 1` through `layer+1..=rounds` still
-            // disagrees with `layer - 1`, so `verify` itself rejects at `MainSumcheck { layer }`.
+            // disagrees with `layer - 1`: the product polynomial the prover computes from
+            // `layer - 1` does not project to the claim on `layer`, so `verify` itself rejects
+            // at `Product { layer }`.
             if !variant.mixed() && layer < honest.rounds {
                 let blk_idx = half / 64;
                 let mask = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
@@ -73,7 +75,7 @@ fn lying_about_one_layer_bit_is_caught() {
                 let proof = prove_trace(variant, b"prop-boundary", &bad, &mut BinTranscript::new(b"prop"));
                 assert_eq!(
                     verify(variant, count, b"prop-boundary", &proof, &mut BinTranscript::new(b"prop")),
-                    Err(crate::verifier::GkrError::MainSumcheck { layer })
+                    Err(crate::verifier::GkrError::Product { layer })
                 );
             }
         }

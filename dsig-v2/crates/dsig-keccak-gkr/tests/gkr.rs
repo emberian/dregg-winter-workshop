@@ -162,13 +162,22 @@ fn small_batches() {
 }
 
 #[test]
-fn tampered_round_coefficient_and_wrong_midpoint_caught() {
+fn tampered_messages_are_caught_where_they_are_checked() {
     let r = run(Variant::TurboShake12, 64, 30);
-    let bad = tamper_element(&r.proof, 1);
-    assert_eq!(verify(Variant::TurboShake12, 64, b"gkr-test-boundary", &bad, &mut transcript()), Err(GkrError::MainSumcheck { layer: 12 }));
-    let main = 2 * (11 + 6);
-    let bad = tamper_element(&r.proof, 1 + main + 3);
-    assert_eq!(verify(Variant::TurboShake12, 64, b"gkr-test-boundary", &bad, &mut transcript()), Err(GkrError::Wiring { layer: 12 }));
+    let verdict = |e: usize| verify(Variant::TurboShake12, 64, b"gkr-test-boundary", &tamper_element(&r.proof, e), &mut transcript());
+    // Layout at 64 instances: the top value, then layer 12's 47 product coefficients, 2 x 2
+    // pack-round coefficients, 3 x 11 position-round coefficients and 3 values.
+    let (product, packs, positions) = (1, 1 + 47, 1 + 47 + 4);
+    let values = positions + 33;
+    assert_eq!(verdict(product), Err(GkrError::Product { layer: 12 }));
+    assert_eq!(verdict(product + 46), Err(GkrError::Product { layer: 12 }));
+    assert_eq!(verdict(packs), Err(GkrError::Layer { layer: 12 }));
+    assert_eq!(verdict(positions + 1), Err(GkrError::Layer { layer: 12 }));
+    assert_eq!(verdict(values + 2), Err(GkrError::Layer { layer: 12 }));
+    let elements = (r.proof.proof_size_bytes() - 2) / BIN_EXT_BYTES;
+    assert_eq!(verdict(elements - 2), Err(GkrError::Input), "an input-round coefficient");
+    // The value below is checked against the input reduction too.
+    assert_eq!(verdict(elements - 1), Err(GkrError::Input), "the input value");
 
     let mut rc = run(Variant::Keccak24Checkpointed, 64, 31);
     rc.tables.midpoint[17 * 32 + 3] ^= 1u64 << 40;

@@ -1,47 +1,17 @@
-//! First instance-variable round (`k = 0`) of the binary-field Keccak GKR main sumcheck on the
-//! GPU, and the public-API glue that ties it to the dsig-keccak-gkr prover.
-//!
-//! Ported: the `k == 0` branch of `prove_main` (dsig-keccak-gkr `sumcheck.rs`) over the full
-//! bitsliced layer table: `chi_inputs` (theta, rho, pi and the two `chi` neighbour shifts) on
-//! every 64-instance block, the even/odd pair masks, and the `GF(2^320)` accumulation
-//! `XOR_g eq_blk[g] * XOR_j eq_x[j] * L(mask)` with `eq_x[j] = eq_lo[j mod 32] * eq_hi[j / 32]`
-//! so that the inner sum is XOR-only.
+//! The first instance-variable round of a `chi` sum-check on the GPU: the `k = 0` round of the
+//! binary-field Keccak GKR's main sum-check as its layer protocol was before the RMFE packing
+//! (dsig-keccak-gkr, 2026-12-11), over the full bitsliced layer table: `chi_inputs` (theta, rho,
+//! pi and the two `chi` neighbour shifts) on every 64-instance block, the even/odd pair masks,
+//! and the `GF(2^320)` accumulation `XOR_g eq_blk[g] * XOR_j eq_x[j] * L(mask)` with
+//! `eq_x[j] = eq_lo[j mod 32] * eq_hi[j / 32]` so that the inner sum is XOR-only. The prover no
+//! longer runs this round; [`crate::cpu::gkr_chi_round`] is its reference.
 
 use dsig_binfield::poly::eq_table;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_keccak_gkr::{GkrProof, Variant};
+use dsig_binfield::{BinExt, GF2_64};
 
 use crate::cpu::{RoundSums, STATE_BITS, check_round_shape};
 use crate::keccak::GpuTrace;
 use crate::{Device, Error, Kernel, Step, words_as_bytes};
-
-fn variant_tag(v: Variant) -> u8 {
-    match v {
-        Variant::TurboShake12 => 1,
-        Variant::Keccak24 => 2,
-        Variant::Keccak24Checkpointed => 3,
-    }
-}
-
-/// The GKR prover's initial point `r0` (`11 + log_instances` challenges) for a non-mixed
-/// variant: the transcript `prove` starts from, after its parameter binding.
-pub fn initial_point(variant: Variant, log_instances: usize, boundary_statement: &[u8], transcript: &mut BinTranscript) -> Vec<BinExt> {
-    transcript.absorb(b"keccak-bin-gkr/params", &[variant_tag(variant), log_instances as u8]);
-    transcript.absorb(b"keccak-bin-gkr/statement-boundary", boundary_statement);
-    transcript.challenge_exts(11 + log_instances)
-}
-
-/// Whether `sums` (computed on the top layer's input table at the proof's initial point)
-/// reproduce the first main-sumcheck message `[c1, c2]` of `proof`.
-pub fn check_first_round(proof: &GkrProof, sums: &RoundSums) -> bool {
-    let bytes = proof.to_bytes();
-    let top = if proof.variant() == Variant::Keccak24Checkpointed { 2 } else { 1 };
-    let at = 2 + BIN_EXT_BYTES * top;
-    if bytes.len() < at + 2 * BIN_EXT_BYTES {
-        return false;
-    }
-    bytes[at..at + BIN_EXT_BYTES] == sums.c1.to_bytes() && bytes[at + BIN_EXT_BYTES..at + 2 * BIN_EXT_BYTES] == sums.c2.to_bytes()
-}
 
 #[inline(always)]
 fn push_ext(out: &mut Vec<u64>, e: BinExt) {

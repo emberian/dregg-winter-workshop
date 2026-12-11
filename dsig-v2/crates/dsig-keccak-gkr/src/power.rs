@@ -1,0 +1,207 @@
+//! `GF(2^320)` in the power basis of a challenge `s`: an element is its 320 coefficients on
+//! `1, s, ..., s^319`, so a product by a binary polynomial of small degree is a carry-less
+//! product, and a sum of such products is reduced to a field element once, by evaluating it at
+//! `s`.
+//!
+//! The basis exists when `s` generates the field over `F_2`, which fails exactly when `s` lies in
+//! a proper subfield, all of which lie in `GF(2^160)` or `GF(2^64)`. [`draw_generator`] is how both
+//! parties draw such an `s`: the probability of a redraw is below `2^-159`.
+
+use dsig_binfield::{BinExt, BinTranscript};
+#[cfg(test)]
+use dsig_binfield::GF2_64;
+
+/// Coefficients of a power-basis element, low word first.
+pub(crate) type Poly5 = [u64; 5];
+/// A sum of products of power-basis elements by polynomials of degree below 64 (degree below 383).
+pub(crate) type Poly6 = [u64; 6];
+
+/// Words of an accumulated product, and bytes of its evaluation tables.
+const EVAL_WORDS: usize = 6;
+const EVAL_BYTES: usize = 8 * EVAL_WORDS;
+
+/// Whether `s` lies outside `GF(2^160)` and `GF(2^64)`, the maximal proper subfields of
+/// `GF(2^320)`.
+pub(crate) fn generates(s: BinExt) -> bool {
+    if s.frobenius(1) == s {
+        return false;
+    }
+    let mut t = s;
+    for _ in 0..160 {
+        t = t.square();
+    }
+    t != s
+}
+
+/// Draw `s` with `label`, again while it lies in a proper subfield.
+pub(crate) fn draw_generator(t: &mut BinTranscript) -> BinExt {
+    loop {
+        let s = t.challenge_ext();
+        if generates(s) {
+            return s;
+        }
+    }
+}
+
+pub(crate) struct PowerBasis {
+    /// `to_poly` by bytes: entry `[d][v]` is the power-basis form of the standard-basis element
+    /// whose byte `d` is `v` and whose other bytes are zero.
+    to_poly: Vec<[Poly5; 256]>,
+    /// Evaluation at `s` by bytes: entry `[d][v]` is `sum_b v_b s^(8 d + b)`.
+    eval: Vec<[BinExt; 256]>,
+}
+
+impl PowerBasis {
+    /// `None` when `s` does not generate the field.
+    pub(crate) fn new(s: BinExt) -> Option<Self> {
+        // Row `b` is `(s^b | e_b)`; reducing the left halves to the identity leaves row `t` as
+        // `(e_t | c)` with `sum_b c_b s^b = e_t`, since every row operation keeps
+        // `left = sum_b right_b s^b`.
+        let mut rows: Vec<([u64; 5], [u64; 5])> = Vec::with_capacity(320);
+        let mut p = BinExt::ONE;
+        for b in 0..320 {
+            let mut right = [0u64; 5];
+            right[b / 64] = 1 << (b % 64);
+            rows.push((p.0.map(|c| c.0), right));
+            p *= s;
+        }
+        for t in 0..320 {
+            let (w, bit) = (t / 64, 1u64 << (t % 64));
+            let pivot = (t..320).find(|&r| rows[r].0[w] & bit != 0)?;
+            rows.swap(t, pivot);
+            let (head, tail) = rows.split_at_mut(t);
+            let (piv, tail) = tail.split_first_mut().expect("pivot row");
+            for row in head.iter_mut().chain(tail.iter_mut()) {
+                if row.0[w] & bit != 0 {
+                    for k in 0..5 {
+                        row.0[k] ^= piv.0[k];
+                        row.1[k] ^= piv.1[k];
+                    }
+                }
+            }
+        }
+        let mut to_poly = vec![[[0u64; 5]; 256]; 40];
+        for (d, table) in to_poly.iter_mut().enumerate() {
+            for v in 1usize..256 {
+                let low = v.trailing_zeros() as usize;
+                let prev = table[v & (v - 1)];
+                let unit = rows[8 * d + low].1;
+                table[v] = core::array::from_fn(|k| prev[k] ^ unit[k]);
+            }
+        }
+        let mut powers = Vec::with_capacity(8 * EVAL_BYTES);
+        let mut p = BinExt::ONE;
+        for _ in 0..8 * EVAL_BYTES {
+            powers.push(p);
+            p *= s;
+        }
+        let mut eval = vec![[BinExt::ZERO; 256]; EVAL_BYTES];
+        for (d, table) in eval.iter_mut().enumerate() {
+            for v in 1usize..256 {
+                let low = v.trailing_zeros() as usize;
+                table[v] = table[v & (v - 1)] ^ powers[8 * d + low];
+            }
+        }
+        Some(Self { to_poly, eval })
+    }
+
+    /// The power-basis form of `a`.
+    pub(crate) fn to_poly(&self, a: BinExt) -> Poly5 {
+        let mut out = [0u64; 5];
+        for (limb, c) in a.0.iter().enumerate() {
+            for (byte, &v) in c.0.to_le_bytes().iter().enumerate() {
+                let e = &self.to_poly[8 * limb + byte][v as usize];
+                for k in 0..5 {
+                    out[k] ^= e[k];
+                }
+            }
+        }
+        out
+    }
+
+    /// The value at `s` of a binary polynomial of degree below 384.
+    pub(crate) fn eval(&self, p: &Poly6) -> BinExt {
+        let mut out = BinExt::ZERO;
+        for (w, &word) in p.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            for (byte, &v) in word.to_le_bytes().iter().enumerate() {
+                out ^= self.eval[8 * w + byte][v as usize];
+            }
+        }
+        out
+    }
+}
+
+/// `acc += a * q` for a power-basis element `a` and a binary polynomial `q` of degree below 64.
+#[cfg(test)]
+pub(crate) fn add_mul(acc: &mut Poly6, a: &Poly5, q: u64) {
+    for k in 0..5 {
+        let p = dsig_binfield::clmul::clmul_u64(a[k], q);
+        acc[k] ^= p as u64;
+        acc[k + 1] ^= (p >> 64) as u64;
+    }
+}
+
+/// The standard-basis element with the given limbs.
+#[cfg(test)]
+pub(crate) fn ext(limbs: [u64; 5]) -> BinExt {
+    BinExt(limbs.map(GF2_64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::rng::SplitMix64;
+
+    fn rand_ext(rng: &mut SplitMix64) -> BinExt {
+        ext(core::array::from_fn(|_| rng.next_u64()))
+    }
+
+    #[test]
+    fn power_basis_round_trips_and_products_evaluate() {
+        let mut rng = SplitMix64::new(11);
+        let s = rand_ext(&mut rng);
+        assert!(generates(s));
+        let basis = PowerBasis::new(s).expect("a random element generates");
+        for _ in 0..50 {
+            let a = rand_ext(&mut rng);
+            let poly = basis.to_poly(a);
+            let mut acc = [0u64; 6];
+            acc[..5].copy_from_slice(&poly);
+            assert_eq!(basis.eval(&acc), a, "eval(to_poly(a)) = a");
+            // A product by a binary polynomial `q` evaluates to `a * q(s)`.
+            let q = rng.next_u64() >> 17;
+            let mut acc = [0u64; 6];
+            add_mul(&mut acc, &poly, q);
+            let mut qs = BinExt::ZERO;
+            let mut p = BinExt::ONE;
+            for b in 0..64 {
+                if q >> b & 1 == 1 {
+                    qs ^= p;
+                }
+                p *= s;
+            }
+            assert_eq!(basis.eval(&acc), a * qs);
+        }
+    }
+
+    #[test]
+    fn subfield_elements_do_not_generate() {
+        // `GF(2^64)` and `GF(2^160)` elements: a `GF(2^64)` scalar, and a norm-like fixed point
+        // `x^(2^160) = x` built as `y + y^(2^160)` for a random `y`.
+        let mut rng = SplitMix64::new(3);
+        let base = ext([rng.next_u64(), 0, 0, 0, 0]);
+        assert!(!generates(base));
+        assert!(PowerBasis::new(base).is_none());
+        let y = rand_ext(&mut rng);
+        let mut y160 = y;
+        for _ in 0..160 {
+            y160 = y160.square();
+        }
+        let fixed = y ^ y160;
+        assert!(!generates(fixed));
+        assert!(PowerBasis::new(fixed).is_none());
+    }
+}

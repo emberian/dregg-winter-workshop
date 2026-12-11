@@ -4,10 +4,9 @@
 //! `cargo run --release -p dsig-compress --features opcount --example gkr_verifier_ops [log2 B ...]`
 
 use dsig_binfield::BinTranscript;
-use dsig_compress::wrap::gkr_proof_len;
 use dsig_field::keccak::State;
 use dsig_field::opcount::{ENABLED, OPS, snapshot};
-use dsig_keccak_gkr::Variant;
+use dsig_keccak_gkr::{GkrProof, Variant};
 
 fn main() {
     assert!(ENABLED, "build with --features opcount");
@@ -33,7 +32,7 @@ fn main() {
             let counts: Vec<String> = OPS.iter().zip(before.iter().zip(after)).map(|(op, (b, a))| format!("{op:?}={}", a - b)).collect();
             println!(
                 "2^{log_b} {variant:?}: proof {} B, {} claims; {}",
-                gkr_proof_len(variant, inputs.len()),
+                GkrProof::encoded_len(variant, inputs.len()),
                 claims.len(),
                 counts.join(" ")
             );

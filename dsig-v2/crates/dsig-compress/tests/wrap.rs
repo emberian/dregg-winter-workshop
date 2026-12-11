@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::{BinExt, BinTranscript};
-use dsig_compress::wrap::gkr_proof_len;
 use dsig_compress::{
     BinClaim, BridgeError, WrapError, WrapParams, WrappedProof, prove_wrapped, verify_wrapped,
 };
 use dsig_field::Ext5;
 use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
-use dsig_keccak_gkr::{Variant, stacked_boundary_words};
+use dsig_keccak_gkr::{GkrProof, Variant, stacked_boundary_words};
 use dsig_lattice_pcs::fold_rel::BridgeMaskClaim;
 use dsig_lattice_pcs::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
 use dsig_lattice_pcs::params::{BRIDGE_MASK_MAX, ColumnKind};
@@ -74,7 +73,7 @@ fn honest_wrap_verifies_round_trips_and_caches_crs() {
     let bytes = proof.to_bytes(&params);
     let sizes = proof.bytes(&params);
     assert_eq!(bytes.len(), sizes.total());
-    assert_eq!(sizes.gkr, gkr_proof_len(Variant::Keccak24, INSTANCES));
+    assert_eq!(sizes.gkr, GkrProof::encoded_len(Variant::Keccak24, INSTANCES));
     let back = WrappedProof::from_bytes(&params, sizes.gkr, &bytes).unwrap();
     assert_eq!(back, proof);
     verify(&params, &back).unwrap();
@@ -324,8 +323,8 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
     let proof = prove_v(&half, &ins);
     verify_v(&half, &proof).unwrap();
     let sizes = proof.bytes(&half);
-    assert_eq!(sizes.gkr, gkr_proof_len(Variant::Keccak24Checkpointed, INSTANCES));
-    assert!(100 * sizes.gkr < 53 * gkr_proof_len(Variant::Keccak24, INSTANCES), "{} bytes", sizes.gkr);
+    assert_eq!(sizes.gkr, GkrProof::encoded_len(Variant::Keccak24Checkpointed, INSTANCES));
+    assert!(100 * sizes.gkr < 53 * GkrProof::encoded_len(Variant::Keccak24, INSTANCES), "{} bytes", sizes.gkr);
     let bytes = proof.to_bytes(&half);
     assert_eq!(bytes.len(), sizes.total());
     let back = WrappedProof::from_bytes(&half, sizes.gkr, &bytes).unwrap();
@@ -497,8 +496,8 @@ fn turboshake12_wrap_verifies_round_trips_and_rejects_cross_variant_and_tamper()
         .unwrap();
 
     let sizes = proof.bytes(&ts_params);
-    assert_eq!(sizes.gkr, gkr_proof_len(Variant::TurboShake12, INSTANCES));
-    assert!(sizes.gkr < gkr_proof_len(Variant::Keccak24, INSTANCES));
+    assert_eq!(sizes.gkr, GkrProof::encoded_len(Variant::TurboShake12, INSTANCES));
+    assert!(sizes.gkr < GkrProof::encoded_len(Variant::Keccak24, INSTANCES));
     let bytes = proof.to_bytes(&ts_params);
     assert_eq!(bytes.len(), sizes.total());
     let back = WrappedProof::from_bytes(&ts_params, sizes.gkr, &bytes).unwrap();

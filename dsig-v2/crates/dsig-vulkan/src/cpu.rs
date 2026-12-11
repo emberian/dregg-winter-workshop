@@ -1,10 +1,12 @@
 //! Explicit CPU reference implementations of every GPU kernel, built only on the public APIs of
 //! the dsig-v2 crates. The bitsliced trace runs the shared `dsig_field::keccak::bitsliced`
-//! rounds and the `k = 0` main-sumcheck round runs `dsig_keccak_gkr::FirstLaneRound`, the
-//! prover's own kernels, so CPU timings measure the production code path; the tests tie it to
-//! the prover through its public proof bytes.
+//! rounds. The `chi` round ([`gkr_chi_round`]) is the first instance-variable round of the
+//! Keccak GKR's main sum-check as the layer protocol was before its RMFE packing (2026-12-11):
+//! the prover no longer runs it, and the kernel and this reference are kept as a GPU port of a
+//! bit-level sum-check round.
 
 use dsig_binfield::BinExt;
+use dsig_binfield::ext::dot;
 use dsig_binfield::poly::eq_table;
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, P};
@@ -12,7 +14,7 @@ use dsig_field::keccak::bitsliced::{self, Block};
 use dsig_field::keccak::{DIGEST32_BYTES, DOMAIN_SALTED_LEAF, Digest, Digest32, RC, Sponge, State, hash_leaf, round};
 use dsig_field::merkle::{MerkleTree, SaltedMerkleTree};
 use dsig_field::par;
-use dsig_keccak_gkr::{FirstLaneRound, Variant};
+use dsig_keccak_gkr::Variant;
 
 use crate::Error;
 use crate::ring::{CRT71_LEN, DEG71, ntt_tables};
@@ -92,8 +94,9 @@ pub(crate) fn check_round_shape(words: usize, count: usize, layers: usize, layer
     Ok(blocks)
 }
 
-/// The `k = 0` branch of the prover's main sumcheck on trace layer `layer` (the prover's
-/// `layer_idx - 1`) at target point `(rx, rb)`, with `need_c1` always on.
+/// The first instance-variable round of `sum_{x, b} eq(rx, x) eq(rb, b) chi(W)(x, b)` over the
+/// `chi` operands `W` of trace layer `layer`, at `(rx, rb)`: `(c0, c1, c2)`, the values at `0`
+/// and `1` and the quadratic coefficient, before the `eq` weight of `rb[0]`.
 pub fn gkr_chi_round(trace: &[u64], count: usize, layers: usize, layer: usize, rx: &[BinExt], rb: &[BinExt]) -> Result<RoundSums, Error> {
     let blocks = check_round_shape(trace.len(), count, layers, layer, rx, rb)?;
     let first = FirstLaneRound::new(rx, &rb[1..6]);
@@ -113,6 +116,104 @@ pub fn gkr_chi_round(trace: &[u64], count: usize, layers: usize, layer: usize, r
         |(x0, x1, x2), (y0, y1, y2)| (x0 ^ y0, x1 ^ y1, x2 ^ y2),
     );
     Ok(RoundSums { c0, c1, c2 })
+}
+
+/// Extract even-indexed bits (`0, 2, ..., 62`) of `x` into `u32`.
+#[inline(always)]
+fn even_bits(mut x: u64) -> u32 {
+    x &= 0x5555_5555_5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
+    x = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
+    x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff;
+    x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff;
+    (x | (x >> 16)) as u32
+}
+
+/// The `k = 0` round on one 64-instance block: the round's lane pairs are the even/odd bits of
+/// every trace word, split by SWAR, and the `eq` weights over the remaining lane variables are
+/// read from byte lookup tables. The GPU kernel's CPU reference.
+struct FirstLaneRound {
+    eq_x: Vec<BinExt>,
+    eq_sub: Vec<BinExt>,
+    valid_mask: u32,
+}
+
+impl FirstLaneRound {
+    /// `rx` binds the 11 row variables; `rb_lanes` the lane variables after the first (at most
+    /// five: `2^|rb_lanes|` pairs per word).
+    fn new(rx: &[BinExt], rb_lanes: &[BinExt]) -> Self {
+        assert!(rx.len() == 11 && rb_lanes.len() <= 5);
+        let pairs = 1usize << rb_lanes.len();
+        let eq_sub = eq_table(rb_lanes);
+        let valid_mask = if pairs == 32 { u32::MAX } else { (1u32 << pairs) - 1 };
+        Self { eq_x: eq_table(rx), eq_sub, valid_mask }
+    }
+
+    /// `(c0, c1, c2)` of the block with chi operands `(w0, w1, w2)`, before the block's `eq`
+    /// weight; `c1` (the direct sum at 1) only when `need_c1`, else zero.
+    ///
+    /// Swaps the `j in 0..1600` and `q in 0..pairs` sums: accumulates `eq_x[j]` into at most 32
+    /// per-pair XOR buckets (zero field multiplications in the 1600-row loop), then contracts once
+    /// against `eq_sub` via a single SIMD `dot` (at most 64 muls instead of 3,200).
+    fn block_sums(&self, w0: &Block, w1: &Block, w2: &Block, need_c1: bool) -> (BinExt, BinExt, BinExt) {
+        let pairs = self.eq_sub.len();
+        let mut acc0 = [BinExt::ZERO; 32];
+        let mut acc2 = [BinExt::ZERO; 32];
+        if !need_c1 {
+            for j in 0..STATE_BITS {
+                let ex = self.eq_x[j];
+                let (w0e, w1e, w2e) = (even_bits(w0[j]), even_bits(w1[j]), even_bits(w2[j]));
+                let (w1o, w2o) = (even_bits(w1[j] >> 1), even_bits(w2[j] >> 1));
+                let mut m0 = ((w0e ^ w2e) ^ (w1e & w2e)) & self.valid_mask;
+                let mut m2 = ((w1e ^ w1o) & (w2e ^ w2o)) & self.valid_mask;
+                while m0 != 0 {
+                    let q = m0.trailing_zeros() as usize;
+                    acc0[q] ^= ex;
+                    m0 &= m0 - 1;
+                }
+                while m2 != 0 {
+                    let q = m2.trailing_zeros() as usize;
+                    acc2[q] ^= ex;
+                    m2 &= m2 - 1;
+                }
+            }
+            (dot(&acc0[..pairs], &self.eq_sub), BinExt::ZERO, dot(&acc2[..pairs], &self.eq_sub))
+        } else {
+            let mut acc1 = [BinExt::ZERO; 32];
+            for j in 0..STATE_BITS {
+                let ex = self.eq_x[j];
+                let (w0e, w0o) = (even_bits(w0[j]), even_bits(w0[j] >> 1));
+                let (w1e, w1o) = (even_bits(w1[j]), even_bits(w1[j] >> 1));
+                let (w2e, w2o) = (even_bits(w2[j]), even_bits(w2[j] >> 1));
+                let m0 = ((w0e ^ w2e) ^ (w1e & w2e)) & self.valid_mask;
+                let m2 = ((w1e ^ w1o) & (w2e ^ w2o)) & self.valid_mask;
+                let m1 = ((w0o ^ w2o) ^ (w1o & w2o)) & self.valid_mask;
+                let mut m0w = m0;
+                while m0w != 0 {
+                    let q = m0w.trailing_zeros() as usize;
+                    acc0[q] ^= ex;
+                    m0w &= m0w - 1;
+                }
+                let mut m2w = m2;
+                while m2w != 0 {
+                    let q = m2w.trailing_zeros() as usize;
+                    acc2[q] ^= ex;
+                    m2w &= m2w - 1;
+                }
+                let mut m1w = m0 ^ m1 ^ m2;
+                while m1w != 0 {
+                    let q = m1w.trailing_zeros() as usize;
+                    acc1[q] ^= ex;
+                    m1w &= m1w - 1;
+                }
+            }
+            (
+                dot(&acc0[..pairs], &self.eq_sub),
+                dot(&acc1[..pairs], &self.eq_sub),
+                dot(&acc2[..pairs], &self.eq_sub),
+            )
+        }
+    }
 }
 
 /// Leaf digests of rows of `leaf_words` 8-byte little-endian words (`hash_field_leaf` for Fp
@@ -535,23 +636,46 @@ mod tests {
         }
     }
 
+    /// The round against its definition, summed bit by bit over a small trace.
     #[test]
-    fn chi_round_matches_the_prover_first_main_message() {
+    fn chi_round_matches_its_definition() {
         let n = 128;
         let inp = states(n, 5);
-        let variant = Variant::Keccak24;
-        let bits = keccak_trace_bitsliced(variant, &inp).unwrap();
-        let t0 = dsig_binfield::BinTranscript::new(b"dsig-vulkan/round-test");
-        let mut tp = t0.clone();
-        let (_, proof) = dsig_keccak_gkr::prove(variant, b"stmt", &inp, &mut tp);
-        let mut tv = t0.clone();
-        let point = crate::gkr::initial_point(variant, 7, b"stmt", &mut tv);
-        let sums = gkr_chi_round(&bits, n, 25, 23, &point[..11], &point[11..]).unwrap();
-        assert!(crate::gkr::check_first_round(&proof, &sums));
+        let bits = keccak_trace_bitsliced(Variant::Keccak24, &inp).unwrap();
+        let mut rng = SplitMix64::new(9);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let rx: Vec<BinExt> = (0..11).map(|_| ext()).collect();
+        let rb: Vec<BinExt> = (0..7).map(|_| ext()).collect();
+        let layer = 23;
+        let sums = gkr_chi_round(&bits, n, 25, layer, &rx, &rb).unwrap();
+        let (ex, eb) = (eq_table(&rx), eq_table(&rb[1..]));
+        let (mut c0, mut c1, mut c2) = (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
+        for g in 0..n / 64 {
+            let base = (g * 25 + layer) * STATE_BITS;
+            let blk: &Block = bits[base..base + STATE_BITS].try_into().unwrap();
+            let (w0, w1, w2) = bitsliced::chi_inputs(blk);
+            for j in 0..STATE_BITS {
+                for q in 0..32 {
+                    let bit = |w: &Block, h: usize| (w[j] >> (2 * q + h)) & 1 == 1;
+                    let chi = |h: usize| bit(&w0, h) ^ (!bit(&w1, h) & bit(&w2, h));
+                    let quad = (bit(&w1, 0) ^ bit(&w1, 1)) & (bit(&w2, 0) ^ bit(&w2, 1));
+                    let e = ex[j] * eb[32 * g + q];
+                    if chi(0) {
+                        c0 ^= e;
+                    }
+                    if chi(0) ^ chi(1) ^ quad {
+                        c1 ^= e;
+                    }
+                    if quad {
+                        c2 ^= e;
+                    }
+                }
+            }
+        }
+        assert_eq!((sums.c0, sums.c1, sums.c2), (c0, c1, c2));
         let mut bad = bits.clone();
-        bad[23 * STATE_BITS + 77] ^= 1 << 3;
-        let tampered = gkr_chi_round(&bad, n, 25, 23, &point[..11], &point[11..]).unwrap();
-        assert!(!crate::gkr::check_first_round(&proof, &tampered));
+        bad[layer * STATE_BITS + 77] ^= 1 << 3;
+        assert_ne!(gkr_chi_round(&bad, n, 25, layer, &rx, &rb).unwrap(), sums);
     }
 
     #[test]

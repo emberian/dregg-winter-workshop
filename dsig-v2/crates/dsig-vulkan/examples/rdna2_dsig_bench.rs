@@ -20,7 +20,7 @@ use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
 use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS};
 use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
-use dsig_vulkan::{Device, cpu, gkr};
+use dsig_vulkan::{Device, cpu};
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -97,12 +97,12 @@ fn main() {
         rows.push(Row { kernel: "keccak24_bitsliced_trace", size_label: "instances", size: n, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 
-    // (a) GKR main-sumcheck round k = 0 on the top layer table (trace resident on the GPU).
+    // (a) The `chi` sum-check round k = 0 on the top layer table (trace resident on the GPU).
     for log in pick(&[12, 14, 16], &[10]) {
         let n = 1usize << log;
         let inp = states(n, 50 + log as u64);
         let mut t = BinTranscript::new(b"dsig-vulkan/bench");
-        let point = gkr::initial_point(Variant::Keccak24, log, b"bench", &mut t);
+        let point = t.challenge_exts(11 + log);
         let (rx, rb) = point.split_at(11);
         let resident = dev.keccak_trace_resident(Variant::Keccak24, &inp).unwrap();
         let (gpu_ms, g) = time(reps, || dev.gkr_chi_round(&resident, 23, rx, rb).unwrap());
@@ -111,12 +111,7 @@ fn main() {
         });
         let trace = cpu::keccak_trace_bitsliced(Variant::Keccak24, &inp).unwrap();
         let (cpu_ms, c) = time(cpu_reps, || cpu::gkr_chi_round(&trace, n, 25, 23, rx, rb).unwrap());
-        let mut matched = g == c;
-        if log <= 12 {
-            let mut tp = BinTranscript::new(b"dsig-vulkan/bench");
-            let (_, proof) = dsig_keccak_gkr::prove(Variant::Keccak24, b"bench", &inp, &mut tp);
-            matched &= gkr::check_first_round(&proof, &g);
-        }
+        let matched = g == c;
         rows.push(Row { kernel: "gkr_chi_round_k0", size_label: "instances", size: n, gpu_ms, gpu_kernel_ms: gk, cpu_ms, matched });
     }
 

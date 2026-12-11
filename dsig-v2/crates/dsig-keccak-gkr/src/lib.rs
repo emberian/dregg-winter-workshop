@@ -13,16 +13,28 @@
 //! * `iota` (round-constant XOR) is **additive** over `E`, subtracted directly from the layer
 //!   claim before sumcheck.
 //! * `chi` (`a ^ (!b & c) = (a ^ c) ^ (b * c)`) is **quadratic (degree 2)**, so every round of
-//!   `Keccak-f[1600]` is **one** degree-2 layer evaluated 64 permutations at a time via bitsliced
-//!   `[u64; 1600]` blocks (12 layers for `TurboShake12` and `Keccak24Checkpointed`, 24 layers for
-//!   direct midpoint-free `Keccak24`).
+//!   `Keccak-f[1600]` is **one** GKR layer (12 layers for `TurboShake12` and
+//!   `Keccak24Checkpointed`, 24 layers for direct midpoint-free `Keccak24`).
+//!
+//! # The layers ([`layer`])
+//!
+//! Sixteen instances form a pack, embedded by a reverse multiplication-friendly embedding
+//! ([`rmfe`], after Hashcaster 2) so that one carry-less product of two 24-bit polynomials carries
+//! `chi`'s AND for all sixteen. A layer's prover sends the claim's weighted sum of those products
+//! (47 coefficients), the verifier evaluates it at a random `s`, and two sum-checks bind the packs
+//! and the bit positions; the linear map is a transpose on the claim's position weights, with no
+//! sum-check of its own. The hiding variant ([`zk`]) keeps its own layer protocol.
 
 #![deny(warnings)]
 
+mod layer;
 mod layers;
 mod layout;
+mod mixed;
+mod power;
 mod proof;
 mod prover;
+pub mod rmfe;
 mod sumcheck;
 mod verifier;
 pub mod zk;
@@ -35,7 +47,6 @@ pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcs
 pub use dsig_field::keccak::State;
 pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
 pub use proof::GkrProof;
-pub use sumcheck::FirstLaneRound;
 pub use prover::{BatchCommitProof, BoundaryStates, prove, prove_committed, prove_committed_with};
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, verify, verify_committed, verify_committed_with, verify_committed_with_target,
