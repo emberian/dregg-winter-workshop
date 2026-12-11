@@ -629,22 +629,34 @@ mod lane_passes {
         }
     }
 
-    /// `M`, and each part's column values at the entry point, against the materialized compressed
-    /// columns of the first pointer link (`compress` per word, `mle_eval` per column), on an
-    /// indexed and a record target of several parts with columns in high words of the slot.
+    /// `M` (read from the words, folded at `r_0`, and in the first round's pair products), each
+    /// part's column values at the entry point, and the whole index sum-check, against the
+    /// materialized compressed columns of the first pointer link (`compress` per word, `mle_eval`
+    /// per column, the generic degree-2 prover), on an indexed and a record target of several
+    /// parts: columns in high words of the slot and above the part, and a one-entry part at an odd
+    /// offset (its pair is shared with another part's entry).
     #[test]
-    fn entry_table_and_part_values_are_the_column_definitions() {
+    fn entries_and_index_sumcheck_are_the_column_definitions() {
         let mut rng = XofRng::from_seed([42; 32]);
         let mut t = BinTranscript::new(b"entry-table-reference");
-        let layout = Layout::new(&[("a", 5 + 8), ("b", 3 + 8), ("c", 3 + 8 + 1)]).unwrap();
+        let layout = Layout::new(&[("a", 5 + 8), ("b", 3 + 8), ("c", 3 + 8 + 1), ("d", 8), ("e", 8)]).unwrap();
         let id = |n: &str| layout.id(n).unwrap();
         let words = random_words(&mut rng, layout.words());
         let part = |seg: SegId, w: usize, columns: Vec<usize>| TargetPart { seg, entry_vars: w, slot_vars: 8, columns };
-        // `c`'s second column sits in the segment's high half (bit `slot + w` of its offset).
         let c_cols = vec![64, (1 << (8 + 3)) | 192];
         for indexed in [true, false] {
-            let tg = LinkTarget { parts: vec![part(id("a"), 5, vec![0, 128]), part(id("b"), 3, vec![64, 192]), part(id("c"), 3, c_cols.clone())], indexed };
+            let tg = LinkTarget {
+                parts: vec![
+                    part(id("a"), 5, vec![0, 128]),
+                    part(id("b"), 3, vec![64, 192]),
+                    part(id("c"), 3, c_cols.clone()),
+                    part(id("d"), 0, vec![0, 64]),
+                    part(id("e"), 0, vec![128, 192]),
+                ],
+                indexed,
+            };
             let (w, first) = tg.placement();
+            assert!(first.iter().any(|f| f % 2 == 1), "a one-entry part sits at an odd offset");
             let eq_b = eq_table(&t.challenge_exts(BIT_VARS));
             let gamma = t.challenge_exts(tg.coords());
             let r = t.challenge_exts(w);
@@ -669,28 +681,31 @@ mod lane_passes {
                     *x ^= gamma[tg.columns()] * compress(&eq_b, j as u64);
                 }
             }
-            assert_eq!(entry_table(&tg, &layout, &words, &first, w, &gamma, &eq_b), m, "indexed {indexed}");
+            let entries = EntryWords::new(&tg, &layout, &words, &gamma, &eq_b);
+            let luts = entries.luts(BinExt::ONE);
+            assert!((0..1usize << w).all(|j| entries.value(&luts, j) == m[j]), "indexed {indexed}");
+            assert_eq!(entries.fold0(r[0]), fold(&m, r[0]), "indexed {indexed}");
+            // A sparse `access` (every fifth entry): the touched pairs' sums are the dense ones.
+            let touched: Vec<usize> = (0..1usize << w).filter(|j| j % 5 == 0).collect();
+            let mut access = vec![BinExt::ZERO; 1 << w];
+            for &j in &touched {
+                access[j] = t.challenge_ext();
+            }
+            let pairs = touched_pairs(touched);
+            assert_eq!(entries.round0(&access, &pairs), dsig_field::sumcheck::pair_products(&access, &m));
+            assert_eq!(fold_pairs_sparse(&access, &pairs, r[1]), fold(&access, r[1]));
+            let mut tx = dsig_field::Transcript::new(b"index");
+            let mut ty = dsig_field::Transcript::new(b"index");
+            let (mut mx, mut my) = (Vec::new(), Vec::new());
+            let (px, fx) = prove_index(access.clone(), &pairs, &entries, transcript_channel(&mut tx, b"r", &mut mx));
+            let (py, fy) =
+                prove_multivariate_with(vec![access, m], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(&mut ty, b"r", &mut my));
+            assert_eq!((mx, px, fx.to_vec()), (my, py, fy), "indexed {indexed}");
             for (p, pc) in tg.parts.iter().zip(&cols) {
                 let want: Vec<BinExt> = pc.iter().map(|col| mle_eval(col, &r[..p.entry_vars])).collect();
                 assert_eq!(part_values(p, &part_lanes(&layout, &words, p, &r), &eq_b), want);
                 assert_eq!(column_values(&layout, &words, p, &r, &eq_b), want);
             }
-        }
-    }
-
-    /// The index sum-check sends what the generic degree-2 prover sends and ends at the same point.
-    #[test]
-    fn prove_index_is_the_generic_product_sumcheck() {
-        let mut t = BinTranscript::new(b"index-reference");
-        for w in [1, 2, 5, 11] {
-            let a = t.challenge_exts(1 << w);
-            let m = t.challenge_exts(1 << w);
-            let mut tx = dsig_field::Transcript::new(b"index");
-            let mut ty = dsig_field::Transcript::new(b"index");
-            let (mut mx, mut my) = (Vec::new(), Vec::new());
-            let (px, fx) = prove_index(a.clone(), m.clone(), transcript_channel(&mut tx, b"r", &mut mx));
-            let (py, fy) = prove_multivariate_with(vec![a, m], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(&mut ty, b"r", &mut my));
-            assert_eq!((mx, px, fx.to_vec()), (my, py, fy), "w {w}");
         }
     }
 }

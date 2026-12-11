@@ -489,27 +489,59 @@ pub(crate) fn fold_shared(seg: &[u64], vars: usize, lo: usize, shared: &[BinExt]
     m
 }
 
+/// `h(x_2)` of a degree-2 round from its pair products `[h(0), h(1), c2]`, with
+/// `c2 = sum (a0 + a1)(m0 + m1)` the leading coefficient: `h(0) + x_2 (h(0) + h(1) + c2) + x_2^2 c2`.
+pub(crate) fn at_node2([h0, h1, c2]: [BinExt; 3]) -> BinExt {
+    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+    h0 ^ (x2 * (h0 ^ h1 ^ c2)) ^ (x2 * x2 * c2)
+}
+
 /// The index sum-check `sum_j access(j) M(j)`: the messages of [`prove_multivariate_with`] on
-/// `[access, M]` with `f = v0 v1` and degree 2, `[h(0), h(x_2)]` at the domain node `x_2`, from
-/// one SIMD pass of pair products per round (`h(0) = sum a0 m0`, `h(1) = sum a1 m1`,
-/// `c2 = sum (a0 + a1)(m0 + m1)`, so `h(x_2) = h(0) + x_2 (h(0) + h(1) + c2) + x_2^2 c2`).
-/// Returns the point and `[access~(r), M~(r)]`.
+/// `[access, M]` with `f = v0 v1` and degree 2, `[h(0), h(x_2)]` at the domain node `x_2`.
+/// Round 0 reads only the pairs `pairs` where `access` can be nonzero and their entries' words
+/// ([`EntryWords::round0`]), and builds `M` folded at `r_0` from the words
+/// ([`EntryWords::fold0`]): `M` itself is never materialized. The later rounds run one SIMD
+/// pass of pair products each. Returns the point and `[access~(r), M~(r)]`.
 fn prove_index(
-    mut a: Vec<BinExt>,
-    mut m: Vec<BinExt>,
+    access: Vec<BinExt>,
+    pairs: &[usize],
+    entries: &EntryWords<'_>,
     mut send: impl FnMut(&[BinExt]) -> BinExt,
 ) -> (Vec<BinExt>, [BinExt; 2]) {
-    let x2 = <BinExt as dsig_field::Field>::domain_node(2);
-    let mut point = Vec::with_capacity(a.len().trailing_zeros() as usize);
+    let sums = entries.round0(&access, pairs);
+    let r0 = send(&[sums[0], at_node2(sums)]);
+    let mut point = vec![r0];
+    let mut a = fold_pairs_sparse(&access, pairs, r0);
+    drop(access);
+    let mut m = entries.fold0(r0);
     while a.len() > 1 {
-        let [h0, h1, c2] = pair_products(&a, &m);
-        let h2 = h0 ^ (x2 * (h0 ^ h1 ^ c2)) ^ (x2 * x2 * c2);
-        let r = send(&[h0, h2]);
+        let sums = pair_products(&a, &m);
+        let r = send(&[sums[0], at_node2(sums)]);
         a = fold(&a, r);
         m = fold(&m, r);
         point.push(r);
     }
     (point, [a[0], m[0]])
+}
+
+/// `access` folded at `r0` where only the pairs `pairs` can be nonzero.
+pub(crate) fn fold_pairs_sparse(access: &[BinExt], pairs: &[usize], r0: BinExt) -> Vec<BinExt> {
+    let mut out = vec![BinExt::ZERO; access.len() / 2];
+    for &y in pairs {
+        let (a0, a1) = (access[2 * y], access[2 * y + 1]);
+        out[y] = a0 ^ (r0 * (a0 ^ a1));
+    }
+    out
+}
+
+/// The distinct pairs `j >> 1` of the touched entries `touched`.
+pub(crate) fn touched_pairs(mut touched: Vec<usize>) -> Vec<usize> {
+    for j in &mut touched {
+        *j >>= 1;
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    touched
 }
 
 /// Write every pointer word of `hosts` from the host and target words already in `words` (see
@@ -552,38 +584,91 @@ pub(crate) fn scaled_lut(eq_b: &[BinExt], scale: BinExt) -> WordBitMap {
     WordBitMap::new(&core::array::from_fn(|b| scale * eq_b[b]))
 }
 
-/// `M(j) = sum_c gamma_c T_c,tau(j) (+ gamma_a idx_tau(j))` over the `2^w` entries: the parts at
-/// their offsets, zero records elsewhere. Each coordinate of an entry is one byte-table read of
-/// its word ([`scaled_lut`] of `gamma_c eq(tau_b, .)`); no column is materialized.
-pub(crate) fn entry_table(
-    t: &LinkTarget,
-    layout: &Layout,
-    words: &[u64],
-    first: &[usize],
-    w: usize,
-    gamma: &[BinExt],
-    eq_b: &[BinExt],
-) -> Vec<BinExt> {
-    let ncol = t.columns();
-    let luts: Vec<WordBitMap> = gamma.iter().map(|&g| scaled_lut(eq_b, g)).collect();
-    let mut m = vec![BinExt::ZERO; 1 << w];
-    for (p, &f) in t.parts.iter().zip(first) {
-        let seg = &words[layout.word_range(p.seg)];
-        par::for_each_chunk_mut(&mut m[f..f + (1 << p.entry_vars)], 1 << 12, |off, out| {
-            for (i, o) in out.iter_mut().enumerate() {
-                let j = off + i;
-                *o = (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j)]));
-            }
-        });
+/// The entry table `M(j) = sum_c gamma_c T_c,tau(j) (+ gamma_a idx_tau(j))` over the `2^w`
+/// entries (the parts at their offsets, zero records elsewhere), read from the target's words:
+/// each coordinate of an entry is one byte-table read of its word ([`scaled_lut`] of
+/// `scale gamma_c eq(tau_b, .)`). No column and no `M` is materialized.
+pub(crate) struct EntryWords<'a> {
+    t: &'a LinkTarget,
+    layout: &'a Layout,
+    words: &'a [u64],
+    first: Vec<usize>,
+    gamma: Vec<BinExt>,
+    pub(crate) eq_b: Vec<BinExt>,
+}
+
+impl<'a> EntryWords<'a> {
+    pub(crate) fn new(t: &'a LinkTarget, layout: &'a Layout, words: &'a [u64], gamma: &[BinExt], eq_b: &[BinExt]) -> Self {
+        Self { t, layout, words, first: t.placement().1, gamma: gamma.to_vec(), eq_b: eq_b.to_vec() }
     }
-    if t.indexed {
-        par::for_each_chunk_mut(&mut m, 1 << 12, |off, out| {
-            for (i, o) in out.iter_mut().enumerate() {
-                *o ^= luts[ncol].eval((off + i) as u64);
-            }
-        });
+
+    /// One byte table per coordinate for the weights `scale gamma_c eq(tau_b, .)`.
+    fn luts(&self, scale: BinExt) -> Vec<WordBitMap> {
+        self.gamma.iter().map(|&g| scaled_lut(&self.eq_b, g * scale)).collect()
     }
-    m
+
+    /// `M(j)` under the coordinate tables `luts` (scaled `M`).
+    fn value(&self, luts: &[WordBitMap], j: usize) -> BinExt {
+        let ncol = self.t.columns();
+        let mut v = if self.t.indexed { luts[ncol].eval(j as u64) } else { BinExt::ZERO };
+        for (p, &f) in self.t.parts.iter().zip(&self.first) {
+            if (f..f + (1 << p.entry_vars)).contains(&j) {
+                let seg = &self.words[self.layout.word_range(p.seg)];
+                v = (0..ncol).fold(v, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j - f)]));
+                break;
+            }
+        }
+        v
+    }
+
+    /// `[sum a0 m0, sum a1 m1, sum (a0 + a1)(m0 + m1)]` over the pairs `(2y, 2y + 1)` of `pairs`:
+    /// the first round's pair products when `access` vanishes on every other pair.
+    pub(crate) fn round0(&self, access: &[BinExt], pairs: &[usize]) -> [BinExt; 3] {
+        let luts = self.luts(BinExt::ONE);
+        par::fold_range(
+            pairs.len(),
+            1 << 8,
+            || [BinExt::ZERO; 3],
+            |[h0, h1, c2], i| {
+                let y = pairs[i];
+                let (a0, a1) = (access[2 * y], access[2 * y + 1]);
+                let (m0, m1) = (self.value(&luts, 2 * y), self.value(&luts, 2 * y + 1));
+                [h0 ^ (a0 * m0), h1 ^ (a1 * m1), c2 ^ ((a0 ^ a1) * (m0 ^ m1))]
+            },
+            |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
+        )
+    }
+
+    /// `M` folded at `r0`, `(1 + r0) M(2y) + r0 M(2y + 1)`, from the words: two scaled tables per
+    /// coordinate, no field multiplication per entry.
+    pub(crate) fn fold0(&self, r0: BinExt) -> Vec<BinExt> {
+        let (l0, l1) = (self.luts(BinExt::ONE ^ r0), self.luts(r0));
+        let ncol = self.t.columns();
+        let mut m = vec![BinExt::ZERO; 1 << (self.t.entry_vars() - 1)];
+        for (p, &f) in self.t.parts.iter().zip(&self.first) {
+            let seg = &self.words[self.layout.word_range(p.seg)];
+            let entry = |luts: &[WordBitMap], j: usize| (0..ncol).fold(BinExt::ZERO, |acc, c| acc ^ luts[c].eval(seg[p.word_of(c, j)]));
+            if p.entry_vars == 0 {
+                m[f >> 1] ^= entry(if f & 1 == 0 { &l0 } else { &l1 }, 0);
+                continue;
+            }
+            par::for_each_chunk_mut(&mut m[f >> 1..(f >> 1) + (1 << (p.entry_vars - 1))], 1 << 11, |off, out| {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let j = 2 * (off + i);
+                    *o ^= entry(&l0, j) ^ entry(&l1, j + 1);
+                }
+            });
+        }
+        if self.t.indexed {
+            par::for_each_chunk_mut(&mut m, 1 << 12, |off, out| {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let j = 2 * (off + i);
+                    *o ^= l0[ncol].eval(j as u64) ^ l1[ncol].eval(j as u64 + 1);
+                }
+            });
+        }
+        m
+    }
 }
 
 /// Part `p`'s [`fold_shared`] at its entry point `r_<w_p`: its segment's lane values over the
@@ -875,7 +960,7 @@ impl CoProver for PointerLinkCo {
         let layout = table.layout;
         let mut coins = self.bind(layout, t)?;
         let tg = &self.target;
-        let ((w, first), d, nc) = (tg.placement(), self.widths.len(), tg.coords());
+        let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
         let eq_b = eq_table(&coins.tau_b);
         // `DSIG_SLAB_TRACE=1`: the wall time of each prover phase, by name `link/<phase>`.
         let mut phase = std::time::Instant::now();
@@ -893,6 +978,7 @@ impl CoProver for PointerLinkCo {
             |lw: &[u64], port: &LinkPort| port.coord_words().zip(&coord_luts).fold(BinExt::ZERO, |acc, (x, l)| acc ^ l.eval(lw[x]));
         let mut rv = BinExt::ZERO;
         let mut access = vec![BinExt::ZERO; 1 << w];
+        let mut touched = Vec::new();
         for (k, h) in self.hosts.iter().enumerate() {
             let host = table.segment(h.seg);
             let ptrs = table.segment(h.ptr_seg);
@@ -915,6 +1001,7 @@ impl CoProver for PointerLinkCo {
                     }
                     for s in sigmas {
                         access[s] ^= weight;
+                        touched.push(s);
                     }
                 }
             }
@@ -922,11 +1009,12 @@ impl CoProver for PointerLinkCo {
         t.absorb_ext(LABEL_RV, &[rv]);
         lap("link/access");
 
-        // Index side: `access` and `M`; each part's columns `T_kc,tau` for their values at `r`.
-        let m = entry_table(tg, layout, table.words, &first, w, &coins.gamma, &eq_b);
+        // Index side: `access` and `M` (read from the words); each part's lane values at `r`.
+        let entries = EntryWords::new(tg, layout, table.words, &coins.gamma, &eq_b);
+        let pairs = touched_pairs(touched);
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
-        let (r, fin) = prove_index(access, m, transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds));
+        let (r, fin) = prove_index(access, &pairs, &entries, transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
         // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
