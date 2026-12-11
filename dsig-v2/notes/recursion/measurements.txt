@@ -1,0 +1,233 @@
+# Raw measurements for dsig-v2/notes/recursion.md (lane V, 2026-12-11)
+# Tree: a copy of 5a4b93df with measure.patch applied, on bb2 (AMD EPYC-Milan, 32 vCPU).
+# Op counts: cargo run --release -p panzk-zkvm --features dsig-field/opcount --example sem_vm_verifier_ops <tree|merkle> [qrom|zk] <sizes>
+# The first verification in each process also pays one-time static tables (8,128 GF(2^64)
+# multiplications, 320 squarings, in `pcs: ring W eval`): tree 4 and merkle 8 below include them.
+# Times: DSIG_THREADS=8, release, under bb2-bench; uptime before/after:
+ 18:08:58 up 41 days, 1 min, 18 users,  load average: 0.39, 1.23, 2.04
+ 18:10:10 up 41 days, 3 min, 17 users,  load average: 2.75, 1.68, 2.12
+
+## verifier op counts by component (parse_ops.py over the [ops] marks; Classical128 unless the run says Qrom128)
+
+## tree depth 4  total extmul 19900 extscal 2504 extsq 4480 basemul 19088 p12 1831
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 4.5%)
+  regions+entry                  extmul    3808 (19.1%)  extscal     27  extsq   320  basemul   1971  p12   218 (11.9%)
+  links                          extmul    6211 (31.2%)  extscal    109  extsq     0  basemul   7957  p12   433 (23.6%)
+  wiring                         extmul     288 ( 1.4%)  extscal      0  extsq     0  basemul      0  p12    43 ( 2.3%)
+  claim_batch                    extmul     544 ( 2.7%)  extscal      0  extsq     0  basemul      0  p12   137 ( 7.5%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    61 ( 3.3%)
+  pcs_ringswitch                 extmul    4697 (23.6%)  extscal    320  extsq  4160  basemul   8128  p12    56 ( 3.1%)
+  pcs_fold_sc+final              extmul     272 ( 1.4%)  extscal      0  extsq     0  basemul      0  p12    87 ( 4.8%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal   2048  extsq     0  basemul   1032  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    4080 (20.5%)  extscal      0  extsq     0  basemul      0  p12   272 (14.9%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12   441 (24.1%)
+
+## tree depth 7  total extmul 26516 extscal 20950 extsq 5120 basemul 12315 p12 2985
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 2.8%)
+  regions+entry                  extmul    3924 (14.8%)  extscal     30  extsq     0  basemul   2190  p12   230 ( 7.7%)
+  links                          extmul    7033 (26.5%)  extscal    120  extsq     0  basemul   8760  p12   480 (16.1%)
+  wiring                         extmul     412 ( 1.6%)  extscal      0  extsq     0  basemul      0  p12    42 ( 1.4%)
+  claim_batch                    extmul     628 ( 2.4%)  extscal      0  extsq     0  basemul      0  p12   158 ( 5.3%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    42 ( 1.4%)
+  pcs_ringswitch                 extmul    5663 (21.4%)  extscal    320  extsq  5120  basemul      0  p12    64 ( 2.1%)
+  pcs_fold_sc+final              extmul    1044 ( 3.9%)  extscal      0  extsq     0  basemul      0  p12   316 (10.6%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  20480  extsq     0  basemul   1365  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    7812 (29.5%)  extscal      0  extsq     0  basemul      0  p12   504 (16.9%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  1066 (35.7%)
+
+## tree depth 10  total extmul 29349 extscal 41446 extsq 6080 basemul 13846 p12 5493
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 1.5%)
+  regions+entry                  extmul    4065 (13.9%)  extscal     33  extsq     0  basemul   2409  p12   242 ( 4.4%)
+  links                          extmul    8363 (28.5%)  extscal    133  extsq     0  basemul   9709  p12   543 ( 9.9%)
+  wiring                         extmul     596 ( 2.0%)  extscal      0  extsq     0  basemul      0  p12    43 ( 0.8%)
+  claim_batch                    extmul     712 ( 2.4%)  extscal      0  extsq     0  basemul      0  p12   178 ( 3.2%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    35 ( 0.6%)
+  pcs_ringswitch                 extmul    6629 (22.6%)  extscal    320  extsq  6080  basemul      0  p12    74 ( 1.3%)
+  pcs_fold_sc+final              extmul    1056 ( 3.6%)  extscal      0  extsq     0  basemul      0  p12   325 ( 5.9%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  40960  extsq     0  basemul   1728  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    7928 (27.0%)  extscal      0  extsq     0  basemul      0  p12  1039 (18.9%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  2931 (53.4%)
+
+## tree depth 13  total extmul 40104 extscal 41460 extsq 7040 basemul 15219 p12 8292
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 1.0%)
+  regions+entry                  extmul    4206 (10.5%)  extscal     36  extsq     0  basemul   2628  p12   253 ( 3.1%)
+  links                          extmul    9899 (24.7%)  extscal    144  extsq     0  basemul  10512  p12   602 ( 7.3%)
+  wiring                         extmul    1588 ( 4.0%)  extscal      0  extsq     0  basemul      0  p12    42 ( 0.5%)
+  claim_batch                    extmul     796 ( 2.0%)  extscal      0  extsq     0  basemul      0  p12   198 ( 2.4%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    38 ( 0.5%)
+  pcs_ringswitch                 extmul    7595 (18.9%)  extscal    320  extsq  7040  basemul      0  p12    82 ( 1.0%)
+  pcs_fold_sc+final              extmul    1068 ( 2.7%)  extscal      0  extsq     0  basemul      0  p12   334 ( 4.0%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  40960  extsq     0  basemul   2079  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul   14952 (37.3%)  extscal      0  extsq     0  basemul      0  p12  1838 (22.2%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  4822 (58.2%)
+
+## merkle depth 8  total extmul 252646 extscal 1405 extsq 3864 basemul 22860 p12 3556
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    58 ( 1.6%)
+  regions+entry                  extmul    2967 ( 1.2%)  extscal     26  extsq     0  basemul   1898  p12   181 ( 5.1%)
+  links                          extmul    8578 ( 3.4%)  extscal    149  extsq     0  basemul  10877  p12   609 (17.1%)
+  keccak_gkr                     extmul  232386 (92.0%)  extscal     14  extsq    24  basemul   1022  p12  1874 (52.7%)
+  wiring                         extmul     308 ( 0.1%)  extscal      0  extsq     0  basemul      0  p12    43 ( 1.2%)
+  claim_batch                    extmul     738 ( 0.3%)  extscal      0  extsq     0  basemul      0  p12   166 ( 4.7%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    62 ( 1.7%)
+  pcs_ringswitch                 extmul    4375 ( 1.7%)  extscal    320  extsq  3840  basemul   8128  p12    53 ( 1.5%)
+  pcs_fold_sc+final              extmul     144 ( 0.1%)  extscal      0  extsq     0  basemul      0  p12    50 ( 1.4%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal    896  extsq     0  basemul    935  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    3150 ( 1.2%)  extscal      0  extsq     0  basemul      0  p12   210 ( 5.9%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12   250 ( 7.0%)
+
+## merkle depth 64  total extmul 259920 extscal 9748 extsq 4824 basemul 16736 p12 4803
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    58 ( 1.2%)
+  regions+entry                  extmul    3108 ( 1.2%)  extscal     29  extsq     0  basemul   2117  p12   193 ( 4.0%)
+  links                          extmul    9488 ( 3.7%)  extscal    166  extsq     0  basemul  12118  p12   670 (13.9%)
+  keccak_gkr                     extmul  232698 (89.5%)  extscal     17  extsq    24  basemul   1241  p12  2090 (43.5%)
+  wiring                         extmul     362 ( 0.1%)  extscal      0  extsq     0  basemul      0  p12    42 ( 0.9%)
+  claim_batch                    extmul     858 ( 0.3%)  extscal      0  extsq     0  basemul      0  p12   192 ( 4.0%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    41 ( 0.9%)
+  pcs_ringswitch                 extmul    5341 ( 2.1%)  extscal    320  extsq  4800  basemul      0  p12    62 ( 1.3%)
+  pcs_fold_sc+final              extmul     532 ( 0.2%)  extscal      0  extsq     0  basemul      0  p12   165 ( 3.4%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal   9216  extsq     0  basemul   1260  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    7533 ( 2.9%)  extscal      0  extsq     0  basemul      0  p12   486 (10.1%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12   804 (16.7%)
+
+## merkle depth 512  total extmul 265036 extscal 21037 extsq 5784 basemul 18882 p12 7603
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    58 ( 0.8%)
+  regions+entry                  extmul    3249 ( 1.2%)  extscal     32  extsq     0  basemul   2336  p12   205 ( 2.7%)
+  links                          extmul   11154 ( 4.2%)  extscal    185  extsq     0  basemul  13505  p12   758 (10.0%)
+  keccak_gkr                     extmul  233010 (87.9%)  extscal     20  extsq    24  basemul   1460  p12  2309 (30.4%)
+  wiring                         extmul     736 ( 0.3%)  extscal      0  extsq     0  basemul      0  p12    42 ( 0.6%)
+  claim_batch                    extmul     978 ( 0.4%)  extscal      0  extsq     0  basemul      0  p12   218 ( 2.9%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    40 ( 0.5%)
+  pcs_ringswitch                 extmul    6307 ( 2.4%)  extscal    320  extsq  5760  basemul      0  p12    70 ( 0.9%)
+  pcs_fold_sc+final              extmul    1052 ( 0.4%)  extscal      0  extsq     0  basemul      0  p12   322 ( 4.2%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  20480  extsq     0  basemul   1581  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul    8550 ( 3.2%)  extscal      0  extsq     0  basemul      0  p12   996 (13.1%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  2585 (34.0%)
+
+## merkle depth 4096  total extmul 274858 extscal 180804 extsq 6744 basemul 20980 p12 9362
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    58 ( 0.6%)
+  regions+entry                  extmul    3390 ( 1.2%)  extscal     35  extsq     0  basemul   2555  p12   217 ( 2.3%)
+  links                          extmul   13308 ( 4.8%)  extscal    202  extsq     0  basemul  14746  p12   847 ( 9.0%)
+  keccak_gkr                     extmul  233322 (84.9%)  extscal     23  extsq    24  basemul   1679  p12  2529 (27.0%)
+  wiring                         extmul    1160 ( 0.4%)  extscal      0  extsq     0  basemul      0  p12    43 ( 0.5%)
+  claim_batch                    extmul    1098 ( 0.4%)  extscal      0  extsq     0  basemul      0  p12   243 ( 2.6%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    35 ( 0.4%)
+  pcs_ringswitch                 extmul    7273 ( 2.6%)  extscal    320  extsq  6720  basemul      0  p12    79 ( 0.8%)
+  pcs_fold_sc+final              extmul    2084 ( 0.8%)  extscal      0  extsq     0  basemul      0  p12   629 ( 6.7%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal 180224  extsq     0  basemul   2000  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul   13223 ( 4.8%)  extscal      0  extsq     0  basemul      0  p12  1320 (14.1%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  3362 (35.9%)
+
+## tree depth 10  total extmul 33022 extscal 41446 extsq 6400 basemul 21974 p12 7037
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 1.2%)
+  regions+entry                  extmul    4090 (12.4%)  extscal     33  extsq   320  basemul   2409  p12   242 ( 3.4%)
+  links                          extmul    8363 (25.3%)  extscal    133  extsq     0  basemul   9709  p12   543 ( 7.7%)
+  wiring                         extmul     596 ( 1.8%)  extscal      0  extsq     0  basemul      0  p12    43 ( 0.6%)
+  claim_batch                    extmul     712 ( 2.2%)  extscal      0  extsq     0  basemul      0  p12   178 ( 2.5%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    48 ( 0.7%)
+  pcs_ringswitch                 extmul    6629 (20.1%)  extscal    320  extsq  6080  basemul   8128  p12    74 ( 1.1%)
+  pcs_fold_sc+final              extmul    1056 ( 3.2%)  extscal      0  extsq     0  basemul      0  p12   325 ( 4.6%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  40960  extsq     0  basemul   1728  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul   11576 (35.1%)  extscal      0  extsq     0  basemul      0  p12  1519 (21.6%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  3982 (56.6%)
+
+## tree depth 13  total extmul 47442 extscal 41460 extsq 7040 basemul 15219 p12 10933
+  bind/setup                     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    83 ( 0.8%)
+  regions+entry                  extmul    4206 ( 8.9%)  extscal     36  extsq     0  basemul   2628  p12   253 ( 2.3%)
+  links                          extmul    9899 (20.9%)  extscal    144  extsq     0  basemul  10512  p12   602 ( 5.5%)
+  wiring                         extmul    1588 ( 3.3%)  extscal      0  extsq     0  basemul      0  p12    42 ( 0.4%)
+  claim_batch                    extmul     796 ( 1.7%)  extscal      0  extsq     0  basemul      0  p12   198 ( 1.8%)
+  pcs_other(bind,pow,sample)     extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12    50 ( 0.5%)
+  pcs_ringswitch                 extmul    7595 (16.0%)  extscal    320  extsq  7040  basemul      0  p12    82 ( 0.8%)
+  pcs_fold_sc+final              extmul    1068 ( 2.3%)  extscal      0  extsq     0  basemul      0  p12   334 ( 3.1%)
+  pcs_final_fft                  extmul       0 ( 0.0%)  extscal  40960  extsq     0  basemul   2079  p12     0 ( 0.0%)
+  pcs_query_leaves_folds         extmul   22290 (47.0%)  extscal      0  extsq     0  basemul      0  p12  2727 (24.9%)
+  pcs_merkle_nodes               extmul       0 ( 0.0%)  extscal      0  extsq     0  basemul      0  p12  6562 (60.0%)
+
+## totals
+  === tree depth 4 ===
+  Classical128 verify ops: ExtMul=19900 ExtScalarMul=2504 ExtSquare=4480 BaseMul=19088 Clmul=388228 Permutation12=1831 Permutation24=0
+  === tree depth 7 ===
+  Classical128 verify ops: ExtMul=26516 ExtScalarMul=20950 ExtSquare=5120 BaseMul=12315 Clmul=577175 Permutation12=2985 Permutation24=0
+  === tree depth 10 ===
+  Classical128 verify ops: ExtMul=29349 ExtScalarMul=41446 ExtSquare=6080 BaseMul=13846 Clmul=729681 Permutation12=5493 Permutation24=0
+  === tree depth 13 ===
+  Classical128 verify ops: ExtMul=40104 ExtScalarMul=41460 ExtSquare=7040 BaseMul=15219 Clmul=898299 Permutation12=8292 Permutation24=0
+  === merkle depth 8 ===
+  Classical128 verify ops: ExtMul=252646 ExtScalarMul=1405 ExtSquare=3864 BaseMul=22860 Clmul=4454590 Permutation12=3556 Permutation24=0
+  === merkle depth 64 ===
+  Classical128 verify ops: ExtMul=259920 ExtScalarMul=9748 ExtSquare=4824 BaseMul=16736 Clmul=4605816 Permutation12=4803 Permutation24=0
+  === merkle depth 512 ===
+  Classical128 verify ops: ExtMul=265036 ExtScalarMul=21037 ExtSquare=5784 BaseMul=18882 Clmul=4747822 Permutation12=7603 Permutation24=0
+  === merkle depth 4096 ===
+  Classical128 verify ops: ExtMul=274858 ExtScalarMul=180804 ExtSquare=6744 BaseMul=20980 Clmul=5702610 Permutation12=9362 Permutation24=0
+  === tree depth 10 ===
+  Qrom128 verify ops: ExtMul=33022 ExtScalarMul=41446 ExtSquare=6400 BaseMul=21974 Clmul=794504 Permutation12=7037 Permutation24=0
+  === tree depth 13 ===
+  Qrom128 verify ops: ExtMul=47442 ExtScalarMul=41460 ExtSquare=7040 BaseMul=15219 Clmul=1008369 Permutation12=10933 Permutation24=0
+  === tree depth 10 ===
+  zk Standard128 proof 796594 B; verify ops: ExtMul=1115231 ExtScalarMul=21387 ExtSquare=329 BaseMul=2150594 Clmul=19320864 Permutation12=9238 Permutation24=0
+  === tree depth 13 ===
+  zk Standard128 proof 2059274 B; verify ops: ExtMul=8484386 ExtScalarMul=21422 ExtSquare=331 BaseMul=4610854 Clmul=133014379 Permutation12=19028 Permutation24=0
+  === merkle depth 512 ===
+  zk Standard128 proof 1453736 B; verify ops: ExtMul=4320255 ExtScalarMul=21447 ExtSquare=330 BaseMul=4612679 Clmul=70176074 Permutation12=16145 Permutation24=0
+
+## transcript: challenges, absorb calls, absorbed bytes per component (tree 13, merkle 512)
+=== tree depth 13 ===
+[ops] sem: validate shape + layout       chal      0 absorbs      0 absorbed_bytes        0
+[ops] sem: bind statement+root           chal      0 absorbs      5 absorbed_bytes     5130
+[ops] sem: build coprocessors (setup)    chal      0 absorbs      0 absorbed_bytes        0
+[ops] co: entry                          chal     22 absorbs     16 absorbed_bytes     1088
+[ops] co: regions                        chal     50 absorbs     29 absorbed_bytes     2128
+[ops] co: arena_link                     chal     43 absorbs     10 absorbed_bytes     2016
+[ops] co: exec_link                      chal     61 absorbs     15 absorbed_bytes     5176
+[ops] co: wiring                         chal     21 absorbs     15 absorbed_bytes     1296
+[ops] slab: claims before batch (prev)   chal      0 absorbs      0 absorbed_bytes        0
+[ops] slab: claim batch                  chal     28 absorbs     55 absorbed_bytes    16776
+[ops] pcs: bind statement                chal      0 absorbs      5 absorbed_bytes     1280
+[ops] pcs: lane evals                    chal      0 absorbs      1 absorbed_bytes     2560
+[ops] pcs: ring-switch sigma             chal      2 absorbs      0 absorbed_bytes        0
+[ops] pcs: ring sumcheck rounds          chal     21 absorbs     21 absorbed_bytes     1680
+[ops] pcs: ring W eval (frob)            chal      0 absorbs      1 absorbed_bytes       40
+[ops] pcs: fold sumcheck rounds+roots    chal     11 absorbs     13 absorbed_bytes      980
+[ops] pcs: final absorb+final check      chal      0 absorbs      1 absorbed_bytes    40960
+[ops] pcs: pow                           chal      0 absorbs      1 absorbed_bytes        8
+[ops] pcs: final codeword fft            chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: query sampling                chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 0 leaves+fold (k=6)     chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 0 merkle nodes          chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 1 leaves+fold (k=3)     chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 1 merkle nodes          chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 2 leaves+fold (k=2)     chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: stage 2 merkle nodes          chal      0 absorbs      0 absorbed_bytes        0
+[ops] pcs: tail                          chal      0 absorbs      0 absorbed_bytes        0
+[ops] (after finish)                     chal      0 absorbs      0 absorbed_bytes        0
+
+## BinExtMulCo unit cost (binext_mul_cost, 3 runs)
+slots 2^12 (4094 mul rows), table 2^21 bits: commit 10.1 ms, coprocessor 122.1 ms, open 12.7 ms, total 144.9 ms = 35.38 us/mul; co proof 3280 B, opening 148904 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^14 (16382 mul rows), table 2^23 bits: commit 17.2 ms, coprocessor 366.5 ms, open 74.8 ms, total 458.5 ms = 27.99 us/mul; co proof 3680 B, opening 255558 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^16 (65534 mul rows), table 2^25 bits: commit 146.4 ms, coprocessor 1276.1 ms, open 168.3 ms, total 1590.8 ms = 24.27 us/mul; co proof 4080 B, opening 338560 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^12 (4094 mul rows), table 2^21 bits: commit 10.9 ms, coprocessor 107.4 ms, open 12.3 ms, total 130.7 ms = 31.92 us/mul; co proof 3280 B, opening 148904 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^14 (16382 mul rows), table 2^23 bits: commit 15.5 ms, coprocessor 355.7 ms, open 70.2 ms, total 441.4 ms = 26.95 us/mul; co proof 3680 B, opening 255558 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^16 (65534 mul rows), table 2^25 bits: commit 132.0 ms, coprocessor 1224.7 ms, open 155.8 ms, total 1512.4 ms = 23.08 us/mul; co proof 4080 B, opening 338560 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^12 (4094 mul rows), table 2^21 bits: commit 10.4 ms, coprocessor 114.3 ms, open 13.3 ms, total 138.0 ms = 33.72 us/mul; co proof 3280 B, opening 148904 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^14 (16382 mul rows), table 2^23 bits: commit 17.3 ms, coprocessor 361.0 ms, open 75.0 ms, total 453.3 ms = 27.67 us/mul; co proof 3680 B, opening 255558 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+slots 2^16 (65534 mul rows), table 2^25 bits: commit 137.2 ms, coprocessor 1260.2 ms, open 163.5 ms, total 1560.8 ms = 23.82 us/mul; co proof 4080 B, opening 338560 B; verify ExtMul=0 ExtScalarMul=0 ExtSquare=0 BaseMul=0 Clmul=0 Permutation12=0 Permutation24=0
+
+## sheetpan step (sheetpan_step_profile, DSIG_SLAB_TRACE=1)
+vk 34.4 ms | bit_vars 28 | keccak 11938 (t_abs 3088 t_refill 879 n_prog 1435)
+h=0 prove 32247.7 ms
+h=1 prove 32300.5 ms
+h=1 verify 64.8 ms, proof 694281 B
+rc=0
+--- h=0
+[slab]   448.087 ms  commit  2^28 bits
+[slab]     2.419 ms  dsig_slab::word_ops::SimdWordAndCo<'_>  +1 claims
+[slab]  2403.805 ms  dsig_slab::keccak::KeccakCo  +2 claims
+[slab]   178.262 ms  dsig_slab::self_shout::SelfShoutCo  +2 claims
+[slab] 28635.587 ms  dsig_sheetpan::unified::UnifiedStepCo<'_>  +1 claims
+--- h=1
+[slab]   433.566 ms  commit  2^28 bits
+[slab]     2.463 ms  dsig_slab::word_ops::SimdWordAndCo<'_>  +1 claims
+[slab]  2189.136 ms  dsig_slab::keccak::KeccakCo  +2 claims
+[slab]   190.443 ms  dsig_slab::self_shout::SelfShoutCo  +2 claims
+[slab] 28883.084 ms  dsig_sheetpan::unified::UnifiedStepCo<'_>  +1 claims
