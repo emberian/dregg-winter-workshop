@@ -5,8 +5,9 @@
 //! 3. [`KeccakGkrLayout`]: power-of-2 aligned 12-layer `TurboShake12` Keccak-GKR verifier
 //!    (`iota_eval`, `ChiGate::eval`, and `ChiGate::wiring_eval` via side-by-side `8x8` Karatsuba);
 //! 4. [`FinalMleLayout`]: 10-step binary-tree `final_mle` evaluation;
-//! 5. [`Layer0BaseFoldLayout`] & [`Layer1BaseFoldLayout`]: BaseFold butterfly verification with
-//!    in-circuit Frobenius subspace twiddle recurrence `(tw^2 ^ tw) * g0_inv[s] == tw_next`.
+//! 5. [`Layer0BaseFoldLayout`] & [`Layer1BaseFoldLayout`]: the affine BaseFold
+//!    `lo + (alpha + x + beta y)(lo + hi)` with the in-circuit Frobenius twiddle recurrence
+//!    `(tw^2 ^ tw) * g0_inv[s] == tw_next` (which is also `y = f(x)`).
 
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::Field;
@@ -2255,17 +2256,26 @@ impl FinalMleLayout {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 5. Layer0BaseFoldLayout & Layer1BaseFoldLayout (with full Frobenius twiddle recurrence!)
+// 5. Layer0BaseFoldLayout & Layer1BaseFoldLayout (affine fold, Frobenius twiddle recurrence)
 // ------------------------------------------------------------------------------------------------
 
+/// The map `f_s(t) = (t^2 + t) g0_inv[s + 1]` that takes the step-`s` coordinate of a pair to the
+/// next step's: `f_s(twiddle(s, j)) = point(s + 1, j)`, the `y` of the affine fold of pair `j`.
+#[inline]
+pub fn next_coordinate(t: GF2_64, g0_inv_next: GF2_64) -> GF2_64 {
+    (t.square() ^ t) * g0_inv_next
+}
+
 /// Layer 0 BaseFold (`64 GF2_64 -> 1 BinExt` across `q_count` queries, steps `0..6`) inside `fold0`
-/// (`packed_gf64_slots = 0b11`, `10 * q_count + 1` lanes).
+/// (`packed_gf64_slots = 0b11`, `18 * q_count + 2` lanes). Each pair `(lo, hi)` at the step-`s`
+/// coordinate `x` folds to `lo + (alpha_s + x + beta_s y)(lo + hi)`, `y = f_s(x)`
+/// ([`next_coordinate`], `dsig_binfield::pcs::fold_pair`).
 ///
 /// For each lane `l = 8*q + sub` (`sub in 0..8`):
 /// - `slot 0` (`packed_gf64`): `8` `GF2_64` fiber symbols `f[8*sub .. 8*sub + 8]`.
-/// - `slot 1` (`packed_gf64`): `word 0 = tw0_lane = ((pos0[q] << 3) | sub) << 3` (pinned from `S_WORDS`!),
-///   `words 1..6 = tw1_lane..tw5_lane` enforced by 5 Frobenius recurrence rows
-///   `(tw_{s-1}^2 ^ tw_{s-1}) * g0_inv[s] == tw_s`!
+/// - `slot 1` (`packed_gf64`): `word 0 = tw0_lane = ((pos0[q] << 3) | sub) << 3` (pinned from `S_WORDS`),
+///   `words 1..7 = tw1_lane..tw6_lane` enforced by 6 Frobenius recurrence rows
+///   `tw_s = f_(s-1)(tw_(s-1))`.
 /// - `slots 2..6`: `4` Step-0 outputs using `tw0_lane ^ const(subs.twiddle(0, u))`.
 /// - `slots 6..8`: `2` Step-1 outputs using `tw1_lane ^ const(subs.twiddle(1, u))`.
 ///
@@ -2274,6 +2284,15 @@ impl FinalMleLayout {
 /// - `slots 4..6`: `2` Step-3 outputs (reading `tw3_lane` in `slot 1, word 3` of `Stride4(s4_off + 2*u)`),
 /// - `slot 6`: `1` Step-4 output (reading `tw4_lane` in `slot 1, word 4` of `Stride4(s4_off)`),
 /// - `slot 7`: (at even lane `step2_base + 2*q`) `layer0_folded[q]` (reading `tw5_lane` in `slot 1, word 5` of `Stride4(s4_off)`).
+///
+/// `chal_lane()`: `slots 0..6` the `alpha`s, `slots 6, 7` `beta_0, beta_1`; `chal_lane() + 1`:
+/// `slots 0..4` `beta_2..beta_5`.
+///
+/// For `m_base() + l` (one lane per lane `l` of the first block), the products `beta_s * y`:
+/// `slot 0 = beta_0 tw1`, `slot 1 = beta_0 (tw1 + twiddle(1, 1))`, `slot 2 = beta_1 tw2`, and
+/// `slot 1 + s = beta_s tw_(s+1)` for `s in 2..6`. A step-0 pair `u` has `y = tw1 + (u & 1) +
+/// twiddle(1, u >> 1)`, a step-1 pair `u` has `y = tw2 + u`, and from step 2 on `y` is the next
+/// twiddle word of the lane whose twiddle is `x`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer0BaseFoldLayout {
     pub q_count: usize,
@@ -2288,8 +2307,18 @@ impl Layer0BaseFoldLayout {
         10 * self.q_count
     }
 
+    /// `(lane, slot)` of `beta_step` (`step in 0..6`).
+    pub fn beta_loc(&self, step: usize) -> (usize, usize) {
+        assert!(step < 6);
+        if step < 2 { (self.chal_lane(), 6 + step) } else { (self.chal_lane() + 1, step - 2) }
+    }
+
+    pub fn m_base(&self) -> usize {
+        10 * self.q_count + 2
+    }
+
     pub fn total_lanes(&self) -> usize {
-        10 * self.q_count + 1
+        self.m_base() + 8 * self.q_count
     }
 
     /// Location of `layer0_folded[q]` inside `fold0`: `(step2_base + 2 * q, slot 7)`.
@@ -2301,41 +2330,60 @@ impl Layer0BaseFoldLayout {
         let qn = self.q_count;
         let s2 = self.step2_base();
         let cl = self.chal_lane() as u32;
-        let r_chal = |step: u32| {
-            RowBinExtLin::zero().with_term(RowBinExtTerm {
-                slot: step,
-                frob: 0,
-                gf64_word: None,
-                lane_ref: LaneRef::Fixed(cl),
-            })
-        };
+        let mb = self.m_base() as i32;
+        let fixed = |(l, s): (usize, usize)| RowBinExtTerm { slot: s as u32, frob: 0, gf64_word: None, lane_ref: LaneRef::Fixed(l as u32) };
+        let r_chal = |step: u32| RowBinExtLin::zero().with_term(RowBinExtTerm { slot: step, frob: 0, gf64_word: None, lane_ref: LaneRef::Fixed(cl) });
+        let beta = |step: usize| fixed(self.beta_loc(step));
 
-        // 5 Frobenius twiddle recurrence rows (`s = 1..6`):
-        // `(tw_{s-1}^2 ^ tw_{s-1}) * g0_inv[s] == tw_s` in `slot 1`, `words 0..6`.
-        for step in 1..6usize {
+        // 6 Frobenius twiddle recurrence rows (`s = 1..7`): `tw_s = f_(s-1)(tw_(s-1))` in `slot 1`.
+        for step in 1..7usize {
             let prev_w = (step - 1) as u8;
-            let cur_w = step as u8;
             let sq_term = RowBinExtTerm { slot: 1, frob: 1, gf64_word: Some(prev_w), lane_ref: LaneRef::Same };
-            let id_term = RowBinExtTerm::same_gf64(1, prev_w);
             reg.push_mul(
                 0,
                 8 * qn,
-                RowBinExtLin::zero().with_term(sq_term).with_term(id_term),
+                RowBinExtLin::zero().with_term(sq_term).with_term(RowBinExtTerm::same_gf64(1, prev_w)),
                 RowBinExtLin::constant(BinExt::from_gf64(g0_invs[step])),
-                RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(1, cur_w)),
+                RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(1, step as u8)),
             );
         }
+
+        // The `beta_s * y` products, one lane per first-block lane.
+        let m_rows: [(usize, u8, GF2_64); 7] = [
+            (0, 1, GF2_64::ZERO),
+            (0, 1, subs.twiddle(1, 1)),
+            (1, 2, GF2_64::ZERO),
+            (2, 3, GF2_64::ZERO),
+            (3, 4, GF2_64::ZERO),
+            (4, 5, GF2_64::ZERO),
+            (5, 6, GF2_64::ZERO),
+        ];
+        for (slot, &(step, word, c)) in m_rows.iter().enumerate() {
+            reg.push_mul(
+                self.m_base(),
+                8 * qn,
+                RowBinExtLin::zero().with_term(beta(step)),
+                RowBinExtLin::zero().with_term(RowBinExtTerm::shifted_gf64(1, word, -mb)).with_const(BinExt::from_gf64(c)),
+                RowBinExtLin::same(slot as u32),
+            );
+        }
+        let m_same = |slot: u32| RowBinExtTerm::shifted(slot, 0, mb);
 
         // Step 0 (`8 GF2_64 -> 4 BinExt`).
         for u in 0..4u8 {
             let f_lo = RowBinExtTerm::same_gf64(0, 2 * u);
             let f_hi = RowBinExtTerm::same_gf64(0, 2 * u + 1);
-            let tw = RowBinExtTerm::same_gf64(1, 0);
-            let tw_c = BinExt::from_gf64(subs.twiddle(0, u as usize));
+            let mut a = r_chal(0)
+                .with_term(RowBinExtTerm::same_gf64(1, 0))
+                .with_const(BinExt::from_gf64(subs.twiddle(0, u as usize)))
+                .with_term(m_same((u >> 1) as u32));
+            if u & 1 == 1 {
+                a = a.with_term(beta(0));
+            }
             reg.push_mul(
                 0,
                 8 * qn,
-                r_chal(0).with_term(tw).with_const(tw_c),
+                a,
                 RowBinExtLin::zero().with_term(f_lo).with_term(f_hi),
                 RowBinExtLin::zero().with_term(f_lo).with_term(RowBinExtTerm::same(2 + u as u32)),
             );
@@ -2343,183 +2391,197 @@ impl Layer0BaseFoldLayout {
 
         // Step 1 (`4 BinExt -> 2 BinExt`).
         for u in 0..2u8 {
-            let tw = RowBinExtTerm::same_gf64(1, 1);
-            let tw_c = BinExt::from_gf64(subs.twiddle(1, u as usize));
+            let mut a = r_chal(1)
+                .with_term(RowBinExtTerm::same_gf64(1, 1))
+                .with_const(BinExt::from_gf64(subs.twiddle(1, u as usize)))
+                .with_term(m_same(2));
+            if u == 1 {
+                a = a.with_term(beta(1));
+            }
             reg.push_mul(
                 0,
                 8 * qn,
-                r_chal(1).with_term(tw).with_const(tw_c),
+                a,
                 RowBinExtLin::same(2 + 2 * u as u32).with_term(RowBinExtTerm::same(2 + 2 * u as u32 + 1)),
                 RowBinExtLin::same(2 + 2 * u as u32).with_term(RowBinExtTerm::same(6 + u as u32)),
             );
         }
 
-        // Step 2 (`16 -> 8`, reading `Stride4` `slots 6, 7` and `tw2_lane` in `slot 1, word 2`).
+        // Steps 2..6 read the twiddle `x` of a first-block lane through `Stride4` and its `beta y` at
+        // the same offset in the `m` block.
         let s4_off = -(4 * s2 as i32);
+        let tw_at = |word: u8, off: i32| RowBinExtTerm { slot: 1, frob: 0, gf64_word: Some(word), lane_ref: LaneRef::Stride4(s4_off + off) };
+        let m_at = |slot: u32, off: i32| RowBinExtTerm { slot, frob: 0, gf64_word: None, lane_ref: LaneRef::Stride4(s4_off + off + mb) };
+
+        // Step 2 (`16 -> 8`, reading `Stride4` `slots 6, 7`).
         for k in 0..4i32 {
-            let tw = RowBinExtTerm {
-                slot: 1,
-                frob: 0,
-                gf64_word: Some(2),
-                lane_ref: LaneRef::Stride4(s4_off + k),
-            };
             let lo = RowBinExtTerm { slot: 6, frob: 0, gf64_word: None, lane_ref: LaneRef::Stride4(s4_off + k) };
             let hi = RowBinExtTerm { slot: 7, frob: 0, gf64_word: None, lane_ref: LaneRef::Stride4(s4_off + k) };
             reg.push_mul(
                 s2,
                 2 * qn,
-                r_chal(2).with_term(tw),
+                r_chal(2).with_term(tw_at(2, k)).with_term(m_at(3, k)),
                 RowBinExtLin::zero().with_term(lo).with_term(hi),
                 RowBinExtLin::zero().with_term(lo).with_term(RowBinExtTerm::same(k as u32)),
             );
         }
 
-        // Step 3 (`8 -> 4`, reading `tw3_lane` in `slot 1, word 3` at `Stride4(s4_off + 2*u)`).
+        // Step 3 (`8 -> 4`).
         for u in 0..2i32 {
-            let tw = RowBinExtTerm {
-                slot: 1,
-                frob: 0,
-                gf64_word: Some(3),
-                lane_ref: LaneRef::Stride4(s4_off + 2 * u),
-            };
             reg.push_mul(
                 s2,
                 2 * qn,
-                r_chal(3).with_term(tw),
+                r_chal(3).with_term(tw_at(3, 2 * u)).with_term(m_at(4, 2 * u)),
                 RowBinExtLin::same((2 * u) as u32).with_term(RowBinExtTerm::same((2 * u + 1) as u32)),
                 RowBinExtLin::same((2 * u) as u32).with_term(RowBinExtTerm::same((4 + u) as u32)),
             );
         }
 
-        // Step 4 (`4 -> 2`, reading `tw4_lane` in `slot 1, word 4` at `Stride4(s4_off)`).
-        let tw4 = RowBinExtTerm {
-            slot: 1,
-            frob: 0,
-            gf64_word: Some(4),
-            lane_ref: LaneRef::Stride4(s4_off),
-        };
+        // Step 4 (`4 -> 2`).
         reg.push_mul(
             s2,
             2 * qn,
-            r_chal(4).with_term(tw4),
+            r_chal(4).with_term(tw_at(4, 0)).with_term(m_at(5, 0)),
             RowBinExtLin::same(4).with_term(RowBinExtTerm::same(5)),
             RowBinExtLin::same(4).with_term(RowBinExtTerm::same(6)),
         );
 
-        // Step 5 (`2 -> 1`, reading `tw5_lane` in `slot 1, word 5` at `Stride4(s4_off)`).
-        let tw5 = RowBinExtTerm {
-            slot: 1,
-            frob: 0,
-            gf64_word: Some(5),
-            lane_ref: LaneRef::Stride4(s4_off),
-        };
+        // Step 5 (`2 -> 1`).
         reg.push_mul(
             s2,
             2 * qn - 1,
-            r_chal(5).with_term(tw5),
+            r_chal(5).with_term(tw_at(5, 0)).with_term(m_at(6, 0)),
             RowBinExtLin::same(6).with_term(RowBinExtTerm::shifted(6, 0, 1)),
             RowBinExtLin::same(6).with_term(RowBinExtTerm::same(7)),
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &self,
         seg_words: &mut [u64],
         queries: &[usize],
         fibers: &[[GF2_64; 64]],
-        fold_challenges: &[BinExt; 6],
+        alphas: &[BinExt; 6],
+        betas: &[BinExt; 6],
         subs: &dsig_binfield::pcs::Subspaces,
         g0_invs: &[GF2_64],
     ) -> Vec<BinExt> {
+        use dsig_binfield::pcs::fold_pair;
         let qn = self.q_count;
         assert_eq!(queries.len(), qn);
         assert_eq!(fibers.len(), qn);
         let s2 = self.step2_base();
-        let cl = self.chal_lane();
+        let mb = self.m_base();
 
-        for (step, &rc) in fold_challenges.iter().enumerate() {
-            RowBinExtRegion::write_slot(seg_words, 3, cl, step, rc);
+        for (step, &a) in alphas.iter().enumerate() {
+            RowBinExtRegion::write_slot(seg_words, 3, self.chal_lane(), step, a);
+        }
+        for (step, &b) in betas.iter().enumerate() {
+            let (l, s) = self.beta_loc(step);
+            RowBinExtRegion::write_slot(seg_words, 3, l, s, b);
         }
 
         let mut folded_out = Vec::with_capacity(qn);
+        let mut all_tws = vec![[GF2_64::ZERO; 7]; 8 * qn];
         for q_idx in 0..qn {
             let q = queries[q_idx];
             let fib = &fibers[q_idx];
             let mut s1_vals = [BinExt::ZERO; 16];
-            let mut lane_tws = [[GF2_64::ZERO; 6]; 8];
             for sub in 0..8usize {
                 let lane = 8 * q_idx + sub;
-                let base0 = ((lane << 3) | 0) * 8;
+                let base0 = (lane << 3) * 8;
                 let base1 = ((lane << 3) | 1) * 8;
                 for w in 0..8 {
                     seg_words[base0 + w] = fib[8 * sub + w].0;
                 }
-                let mut cur_tw = GF2_64((((q << 3) | sub) as u64) << 3);
-                lane_tws[sub][0] = cur_tw;
-                seg_words[base1] = cur_tw.0;
-                for step in 1..6usize {
-                    cur_tw = (cur_tw.square() ^ cur_tw) * g0_invs[step];
-                    lane_tws[sub][step] = cur_tw;
-                    seg_words[base1 + step] = cur_tw.0;
+                let tws = &mut all_tws[lane];
+                tws[0] = GF2_64((((q << 3) | sub) as u64) << 3);
+                for step in 1..7usize {
+                    tws[step] = next_coordinate(tws[step - 1], g0_invs[step]);
+                }
+                for (w, t) in tws.iter().enumerate() {
+                    seg_words[base1 + w] = t.0;
+                }
+                let tws = *tws;
+                let m = [
+                    betas[0].mul_gf64(tws[1]),
+                    betas[0].mul_gf64(tws[1] ^ subs.twiddle(1, 1)),
+                    betas[1].mul_gf64(tws[2]),
+                    betas[2].mul_gf64(tws[3]),
+                    betas[3].mul_gf64(tws[4]),
+                    betas[4].mul_gf64(tws[5]),
+                    betas[5].mul_gf64(tws[6]),
+                ];
+                for (slot, &v) in m.iter().enumerate() {
+                    RowBinExtRegion::write_slot(seg_words, 3, mb + lane, slot, v);
                 }
                 let mut s0 = [BinExt::ZERO; 4];
                 for u in 0..4 {
-                    let tw0 = lane_tws[sub][0] ^ subs.twiddle(0, u);
+                    let x = tws[0] ^ subs.twiddle(0, u);
                     let lo = BinExt::from_gf64(fib[8 * sub + 2 * u]);
                     let hi = BinExt::from_gf64(fib[8 * sub + 2 * u + 1]);
-                    s0[u] = lo ^ ((BinExt::from_gf64(tw0) ^ fold_challenges[0]) * (lo ^ hi));
+                    s0[u] = fold_pair(lo, hi, x, next_coordinate(x, g0_invs[1]), alphas[0], betas[0]);
                     RowBinExtRegion::write_slot(seg_words, 3, lane, 2 + u, s0[u]);
                 }
                 for u in 0..2 {
-                    let tw1 = lane_tws[sub][1] ^ subs.twiddle(1, u);
-                    let v = s0[2 * u] ^ ((BinExt::from_gf64(tw1) ^ fold_challenges[1]) * (s0[2 * u] ^ s0[2 * u + 1]));
+                    let x = tws[1] ^ subs.twiddle(1, u);
+                    let v = fold_pair(s0[2 * u], s0[2 * u + 1], x, next_coordinate(x, g0_invs[2]), alphas[1], betas[1]);
                     s1_vals[2 * sub + u] = v;
                     RowBinExtRegion::write_slot(seg_words, 3, lane, 6 + u, v);
                 }
             }
+            let tw = |sub: usize, step: usize| all_tws[8 * q_idx + sub][step];
             let mut s4_vals = [BinExt::ZERO; 2];
             for half in 0..2usize {
                 let l_dst = s2 + 2 * q_idx + half;
                 let mut s2_v = [BinExt::ZERO; 4];
                 for k in 0..4 {
-                    let tw2 = lane_tws[4 * half + k][2];
-                    let lo = s1_vals[8 * half + 2 * k];
-                    let hi = s1_vals[8 * half + 2 * k + 1];
-                    s2_v[k] = lo ^ ((BinExt::from_gf64(tw2) ^ fold_challenges[2]) * (lo ^ hi));
+                    let sub = 4 * half + k;
+                    let (lo, hi) = (s1_vals[2 * sub], s1_vals[2 * sub + 1]);
+                    s2_v[k] = fold_pair(lo, hi, tw(sub, 2), tw(sub, 3), alphas[2], betas[2]);
                     RowBinExtRegion::write_slot(seg_words, 3, l_dst, k, s2_v[k]);
                 }
                 let mut s3_v = [BinExt::ZERO; 2];
                 for u in 0..2 {
-                    let tw3 = lane_tws[4 * half + 2 * u][3];
-                    s3_v[u] = s2_v[2 * u] ^ ((BinExt::from_gf64(tw3) ^ fold_challenges[3]) * (s2_v[2 * u] ^ s2_v[2 * u + 1]));
+                    let sub = 4 * half + 2 * u;
+                    s3_v[u] = fold_pair(s2_v[2 * u], s2_v[2 * u + 1], tw(sub, 3), tw(sub, 4), alphas[3], betas[3]);
                     RowBinExtRegion::write_slot(seg_words, 3, l_dst, 4 + u, s3_v[u]);
                 }
-                let tw4 = lane_tws[4 * half][4];
-                s4_vals[half] = s3_v[0] ^ ((BinExt::from_gf64(tw4) ^ fold_challenges[4]) * (s3_v[0] ^ s3_v[1]));
+                s4_vals[half] = fold_pair(s3_v[0], s3_v[1], tw(4 * half, 4), tw(4 * half, 5), alphas[4], betas[4]);
                 RowBinExtRegion::write_slot(seg_words, 3, l_dst, 6, s4_vals[half]);
             }
-            let tw5 = lane_tws[0][5];
-            let out5 = s4_vals[0] ^ ((BinExt::from_gf64(tw5) ^ fold_challenges[5]) * (s4_vals[0] ^ s4_vals[1]));
+            let out5 = fold_pair(s4_vals[0], s4_vals[1], tw(0, 5), tw(0, 6), alphas[5], betas[5]);
             RowBinExtRegion::write_slot(seg_words, 3, s2 + 2 * q_idx, 7, out5);
             folded_out.push(out5);
         }
-        // Satisfy Step 5 row on odd lanes `s2 + 2*q_idx + 1` (`q_idx < qn - 1`).
+        // Satisfy the step-5 row on odd lanes `s2 + 2*q_idx + 1` (`q_idx < qn - 1`): it reads the
+        // twiddles of lane `8*q_idx + 4`.
         for q_idx in 0..qn.saturating_sub(1) {
             let odd_l = s2 + 2 * q_idx + 1;
             let lo = RowBinExtRegion::read_slot(seg_words, 3, odd_l, 6);
             let hi = RowBinExtRegion::read_slot(seg_words, 3, odd_l + 1, 6);
-            let odd_tw5 = GF2_64(seg_words[(((8 * q_idx + 4) << 3) | 1) * 8 + 5]);
-            let v = lo ^ ((BinExt::from_gf64(odd_tw5) ^ fold_challenges[5]) * (lo ^ hi));
-            RowBinExtRegion::write_slot(seg_words, 3, odd_l, 7, v);
+            let t = all_tws[8 * q_idx + 4];
+            RowBinExtRegion::write_slot(seg_words, 3, odd_l, 7, fold_pair(lo, hi, t[5], t[6], alphas[5], betas[5]));
         }
         folded_out
     }
 }
 
-/// Layer 1 BaseFold (`16 BinExt -> 1 BinExt` across `q_count` queries, steps `6..10`, `4 * q_count + 1` lanes).
+/// Layer 1 BaseFold (`16 BinExt -> 1 BinExt` across `q_count` queries, steps `6..10`) and the check
+/// of its output against the final codeword, `5 * q_count + 2` lanes from `fiber_base`.
 ///
-/// `slot 7` (`packed_gf64`) of `fold_base + q_count + q` stores `words 0..4 = tw_base1[0..4]` and
-/// `word 4 = tw5_aligned` (copied from `S_WORDS`), constrained by 4 Frobenius recurrence rows!
+/// `slot 7` (`packed_gf64`) of `fold_base + q_count + q` stores `words 0..4 = tw_base1[0..4]` (the
+/// step `6..10` twiddles), `word 4 = tw5_aligned` (from `S_WORDS`), `word 5 = f_9(tw_base1[3])`
+/// (the step-9 `y`), all constrained by 5 Frobenius recurrence rows, and `word 6 = L_q` (from
+/// `S_WORDS`), the coordinate `point(22, p >> 12)` of the query's final-domain point `p` that
+/// multiplies the final polynomial's high coefficient.
+///
+/// `chal_lane`: `slots 0..4` the `alpha`s, `slots 4..8` the `beta`s of steps `6..10`.
+/// `m_base() + q`: `slots 0..4 = beta_6 (tw_base1[1] + twiddle(7, v))`, `slots 4, 5 = beta_7
+/// (tw_base1[2] + twiddle(8, v))`, `slot 6 = beta_8 tw_base1[3]`, `slot 7 = beta_9 word 5`.
+/// `cw_base() + q`, `slot 0`: the codeword of the final polynomial's low coefficients at `p`
+/// (looked up in `CW`); the gadget enforces `folded = cw + c_H L_q`, `c_H` at [`Self::high_loc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer1BaseFoldLayout {
     pub fiber_base: usize,
@@ -2529,6 +2591,26 @@ pub struct Layer1BaseFoldLayout {
 }
 
 impl Layer1BaseFoldLayout {
+    /// `q_count` lanes of `beta * y` products, one lane per query (after `chal_lane`).
+    pub const fn m_base(&self) -> usize {
+        self.chal_lane + 1
+    }
+
+    /// `q_count` lanes whose `slot 0` holds the final codeword of the low coefficients at the query.
+    pub const fn cw_base(&self) -> usize {
+        self.m_base() + self.q_count
+    }
+
+    /// The final polynomial's high coefficient `c_H`.
+    pub const fn high_loc(&self) -> (usize, usize) {
+        (self.cw_base() + self.q_count, 0)
+    }
+
+    /// One past the gadget's last lane.
+    pub const fn end_lane(&self) -> usize {
+        self.high_loc().0 + 1
+    }
+
     pub fn split_out_loc(&self, q: usize) -> (usize, usize) {
         (self.fold_base + self.q_count + q, 6)
     }
@@ -2537,45 +2619,76 @@ impl Layer1BaseFoldLayout {
         self.fold_base + self.q_count + q
     }
 
+    /// `L_q` from the step-9 `y` (`point(10, p)`): `f_21 ... f_10`, which takes `point(10, p)` to
+    /// `point(22, p >> 12)` (`f_s(1) = 0`).
+    pub fn high_coordinate(y9: GF2_64, g0_invs: &[GF2_64]) -> GF2_64 {
+        (11..=22).fold(y9, |t, s| next_coordinate(t, g0_invs[s]))
+    }
+
     pub fn emit_rows(&self, reg: &mut RowBinExtRegion, subs: &dsig_binfield::pcs::Subspaces, g0_invs: &[GF2_64]) {
         let qn = self.q_count;
         let fb = self.fiber_base;
         let s0_base = self.fold_base;
         let s1_base = self.fold_base + qn;
         let cl = self.chal_lane as u32;
-        let r_chal = |local: u32| {
-            RowBinExtLin::zero().with_term(RowBinExtTerm {
-                slot: local,
-                frob: 0,
-                gf64_word: None,
-                lane_ref: LaneRef::Fixed(cl),
-            })
-        };
+        let chal = |slot: u32| RowBinExtTerm { slot, frob: 0, gf64_word: None, lane_ref: LaneRef::Fixed(cl) };
+        let r_chal = |local: u32| RowBinExtLin::zero().with_term(chal(local));
+        let beta = |local: u32| chal(4 + local);
 
-        // 4 Frobenius twiddle recurrence rows from `word 4 = tw5_aligned` -> `words 0..4 = tw_base1[0..4]`.
-        for (src_w, dst_w, step_global) in [(4u8, 0u8, 6usize), (0, 1, 7), (1, 2, 8), (2, 3, 9)] {
+        // 5 Frobenius recurrence rows: `word 4 = tw5_aligned` -> `words 0..4 = tw_base1[0..4]` -> `word 5`.
+        for (src_w, dst_w, step_global) in [(4u8, 0u8, 6usize), (0, 1, 7), (1, 2, 8), (2, 3, 9), (3, 5, 10)] {
             let sq = RowBinExtTerm { slot: 7, frob: 1, gf64_word: Some(src_w), lane_ref: LaneRef::Same };
-            let id = RowBinExtTerm::same_gf64(7, src_w);
             reg.push_mul(
                 s1_base,
                 qn,
-                RowBinExtLin::zero().with_term(sq).with_term(id),
+                RowBinExtLin::zero().with_term(sq).with_term(RowBinExtTerm::same_gf64(7, src_w)),
                 RowBinExtLin::constant(BinExt::from_gf64(g0_invs[step_global])),
                 RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(7, dst_w)),
             );
         }
 
+        // The `beta * y` products.
+        let mb = self.m_base();
+        let to_s1 = (s1_base as i32) - (mb as i32);
+        let m_rows: [(u32, u8, GF2_64); 8] = [
+            (0, 1, subs.twiddle(7, 0)),
+            (0, 1, subs.twiddle(7, 1)),
+            (0, 1, subs.twiddle(7, 2)),
+            (0, 1, subs.twiddle(7, 3)),
+            (1, 2, subs.twiddle(8, 0)),
+            (1, 2, subs.twiddle(8, 1)),
+            (2, 3, GF2_64::ZERO),
+            (3, 5, GF2_64::ZERO),
+        ];
+        for (slot, &(local, word, c)) in m_rows.iter().enumerate() {
+            reg.push_mul(
+                mb,
+                qn,
+                RowBinExtLin::zero().with_term(beta(local)),
+                RowBinExtLin::zero().with_term(RowBinExtTerm::shifted_gf64(7, word, to_s1)).with_const(BinExt::from_gf64(c)),
+                RowBinExtLin::same(slot as u32),
+            );
+        }
+
+        // Step 6 (on the `s0` lanes).
         let f_child_off = (fb as i32) - 2 * (s0_base as i32);
         let tw0_term = RowBinExtTerm { slot: 7, frob: 0, gf64_word: Some(0), lane_ref: LaneRef::Shift(qn as i32) };
+        let m_from_s0 = (mb as i32) - (s0_base as i32);
         for u in 0..8usize {
             let c_off = f_child_off + (u / 4) as i32;
             let s_lo = (2 * (u % 4)) as u32;
             let s_hi = s_lo + 1;
-            let tw_const = BinExt::from_gf64(subs.twiddle(6, u));
+            let mut a = r_chal(0)
+                .with_term(tw0_term)
+                .with_const(BinExt::from_gf64(subs.twiddle(6, u)))
+                .with_term(RowBinExtTerm::shifted((u >> 1) as u32, 0, m_from_s0));
+            if u & 1 == 1 {
+                a = a.with_term(beta(0));
+            }
             reg.push_mul(
                 s0_base,
                 qn,
-                r_chal(0).with_term(tw0_term).with_const(tw_const),
+                a,
                 RowBinExtLin::zero()
                     .with_term(RowBinExtTerm::child(s_lo, 0, c_off))
                     .with_term(RowBinExtTerm::child(s_hi, 0, c_off)),
@@ -2585,13 +2698,20 @@ impl Layer1BaseFoldLayout {
             );
         }
 
-        let tw1_term = RowBinExtTerm::same_gf64(7, 1);
+        // Steps 7, 8, 9 (on the `s1` lanes).
+        let m_from_s1 = -to_s1;
         for u in 0..4usize {
-            let tw_const = BinExt::from_gf64(subs.twiddle(7, u));
+            let mut a = r_chal(1)
+                .with_term(RowBinExtTerm::same_gf64(7, 1))
+                .with_const(BinExt::from_gf64(subs.twiddle(7, u)))
+                .with_term(RowBinExtTerm::shifted(4 + (u >> 1) as u32, 0, m_from_s1));
+            if u & 1 == 1 {
+                a = a.with_term(beta(1));
+            }
             reg.push_mul(
                 s1_base,
                 qn,
-                r_chal(1).with_term(tw1_term).with_const(tw_const),
+                a,
                 RowBinExtLin::zero()
                     .with_term(RowBinExtTerm::shifted((2 * u) as u32, 0, -(qn as i32)))
                     .with_term(RowBinExtTerm::shifted((2 * u + 1) as u32, 0, -(qn as i32))),
@@ -2600,46 +2720,70 @@ impl Layer1BaseFoldLayout {
                     .with_term(RowBinExtTerm::same(u as u32)),
             );
         }
-
-        let tw2_term = RowBinExtTerm::same_gf64(7, 2);
         for u in 0..2usize {
-            let tw_const = BinExt::from_gf64(subs.twiddle(8, u));
+            let mut a = r_chal(2)
+                .with_term(RowBinExtTerm::same_gf64(7, 2))
+                .with_const(BinExt::from_gf64(subs.twiddle(8, u)))
+                .with_term(RowBinExtTerm::shifted(6, 0, m_from_s1));
+            if u == 1 {
+                a = a.with_term(beta(2));
+            }
             reg.push_mul(
                 s1_base,
                 qn,
-                r_chal(2).with_term(tw2_term).with_const(tw_const),
+                a,
                 RowBinExtLin::same((2 * u) as u32).with_term(RowBinExtTerm::same((2 * u + 1) as u32)),
                 RowBinExtLin::same((2 * u) as u32).with_term(RowBinExtTerm::same((4 + u) as u32)),
             );
         }
-
-        let tw3_term = RowBinExtTerm::same_gf64(7, 3);
         reg.push_mul(
             s1_base,
             qn,
-            r_chal(3).with_term(tw3_term),
+            r_chal(3).with_term(RowBinExtTerm::same_gf64(7, 3)).with_term(RowBinExtTerm::shifted(7, 0, m_from_s1)),
             RowBinExtLin::same(4).with_term(RowBinExtTerm::same(5)),
             RowBinExtLin::same(4).with_term(RowBinExtTerm::same(6)),
         );
+
+        // The final codeword at `p`: `c_H * L_q == folded + cw_low[p]`.
+        let (hl, hs) = self.high_loc();
+        reg.push_mul(
+            s1_base,
+            qn,
+            RowBinExtLin::zero().with_term(RowBinExtTerm::fixed(hs as u32, 0, hl as u32)),
+            RowBinExtLin::zero().with_term(RowBinExtTerm::same_gf64(7, 6)),
+            RowBinExtLin::same(6).with_term(RowBinExtTerm::shifted(0, 0, (self.cw_base() as i32) - (s1_base as i32))),
+        );
     }
 
+    /// Fill the gadget; `cw_low[q]` is the low coefficients' final codeword at query `q`'s point.
+    /// Returns the folded values.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill(
         &self,
         seg_words: &mut [u64],
         queries_layer1: &[usize],
         fibers: &[[BinExt; 16]],
-        fold_challenges: &[BinExt; 4],
+        alphas: &[BinExt; 4],
+        betas: &[BinExt; 4],
+        high: BinExt,
+        cw_low: &[BinExt],
         subs: &dsig_binfield::pcs::Subspaces,
         g0_invs: &[GF2_64],
     ) -> Vec<BinExt> {
+        use dsig_binfield::pcs::fold_pair;
         let qn = self.q_count;
         assert_eq!(queries_layer1.len(), qn);
         assert_eq!(fibers.len(), qn);
-        for (k, &rc) in fold_challenges.iter().enumerate() {
-            RowBinExtRegion::write_slot(seg_words, 3, self.chal_lane, k, rc);
+        assert_eq!(cw_low.len(), qn);
+        for k in 0..4 {
+            RowBinExtRegion::write_slot(seg_words, 3, self.chal_lane, k, alphas[k]);
+            RowBinExtRegion::write_slot(seg_words, 3, self.chal_lane, 4 + k, betas[k]);
         }
+        let (hl, hs) = self.high_loc();
+        RowBinExtRegion::write_slot(seg_words, 3, hl, hs, high);
         let s0_base = self.fold_base;
         let s1_base = self.fold_base + qn;
+        let mb = self.m_base();
         let mut out = Vec::with_capacity(qn);
         for q_idx in 0..qn {
             let q1 = queries_layer1[q_idx];
@@ -2649,38 +2793,57 @@ impl Layer1BaseFoldLayout {
                 RowBinExtRegion::write_slot(seg_words, 3, self.fiber_base + 2 * q_idx + 1, u, fib[8 + u]);
             }
             let tw5_aligned = subs.twiddle(5, q1 << 4);
-            let mut tw_bases = [GF2_64::ZERO; 4];
+            let mut w = [GF2_64::ZERO; 4];
             let mut cur = tw5_aligned;
-            for step in 0..4usize {
-                cur = (cur.square() ^ cur) * g0_invs[6 + step];
-                tw_bases[step] = cur;
+            for (step, wk) in w.iter_mut().enumerate() {
+                cur = next_coordinate(cur, g0_invs[6 + step]);
+                *wk = cur;
             }
+            let y9 = next_coordinate(w[3], g0_invs[10]);
+            let l_q = Self::high_coordinate(y9, g0_invs);
             let tw_word_off = (((s1_base + q_idx) << 3) | 7) * 8;
             for step in 0..4 {
-                seg_words[tw_word_off + step] = tw_bases[step].0;
+                seg_words[tw_word_off + step] = w[step].0;
             }
             seg_words[tw_word_off + 4] = tw5_aligned.0;
+            seg_words[tw_word_off + 5] = y9.0;
+            seg_words[tw_word_off + 6] = l_q.0;
+
+            let m = [
+                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 0)),
+                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 1)),
+                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 2)),
+                betas[0].mul_gf64(w[1] ^ subs.twiddle(7, 3)),
+                betas[1].mul_gf64(w[2] ^ subs.twiddle(8, 0)),
+                betas[1].mul_gf64(w[2] ^ subs.twiddle(8, 1)),
+                betas[2].mul_gf64(w[3]),
+                betas[3].mul_gf64(y9),
+            ];
+            for (slot, &v) in m.iter().enumerate() {
+                RowBinExtRegion::write_slot(seg_words, 3, mb + q_idx, slot, v);
+            }
 
             let mut s0 = [BinExt::ZERO; 8];
             for u in 0..8 {
-                let tw = tw_bases[0] ^ subs.twiddle(6, u);
-                s0[u] = fib[2 * u] ^ ((BinExt::from_gf64(tw) ^ fold_challenges[0]) * (fib[2 * u] ^ fib[2 * u + 1]));
+                let x = w[0] ^ subs.twiddle(6, u);
+                s0[u] = fold_pair(fib[2 * u], fib[2 * u + 1], x, next_coordinate(x, g0_invs[7]), alphas[0], betas[0]);
                 RowBinExtRegion::write_slot(seg_words, 3, s0_base + q_idx, u, s0[u]);
             }
             let mut s1 = [BinExt::ZERO; 4];
             for u in 0..4 {
-                let tw = tw_bases[1] ^ subs.twiddle(7, u);
-                s1[u] = s0[2 * u] ^ ((BinExt::from_gf64(tw) ^ fold_challenges[1]) * (s0[2 * u] ^ s0[2 * u + 1]));
+                let x = w[1] ^ subs.twiddle(7, u);
+                s1[u] = fold_pair(s0[2 * u], s0[2 * u + 1], x, next_coordinate(x, g0_invs[8]), alphas[1], betas[1]);
                 RowBinExtRegion::write_slot(seg_words, 3, s1_base + q_idx, u, s1[u]);
             }
             let mut s2 = [BinExt::ZERO; 2];
             for u in 0..2 {
-                let tw = tw_bases[2] ^ subs.twiddle(8, u);
-                s2[u] = s1[2 * u] ^ ((BinExt::from_gf64(tw) ^ fold_challenges[2]) * (s1[2 * u] ^ s1[2 * u + 1]));
+                let x = w[2] ^ subs.twiddle(8, u);
+                s2[u] = fold_pair(s1[2 * u], s1[2 * u + 1], x, next_coordinate(x, g0_invs[9]), alphas[2], betas[2]);
                 RowBinExtRegion::write_slot(seg_words, 3, s1_base + q_idx, 4 + u, s2[u]);
             }
-            let v3 = s2[0] ^ ((BinExt::from_gf64(tw_bases[3]) ^ fold_challenges[3]) * (s2[0] ^ s2[1]));
+            let v3 = fold_pair(s2[0], s2[1], w[3], y9, alphas[3], betas[3]);
             RowBinExtRegion::write_slot(seg_words, 3, s1_base + q_idx, 6, v3);
+            RowBinExtRegion::write_slot(seg_words, 3, self.cw_base() + q_idx, 0, cw_low[q_idx]);
             out.push(v3);
         }
         out
@@ -3468,63 +3631,105 @@ mod tests {
             reg.check_witness(&seg_w).unwrap();
         }
 
-        // 4. Layer0BaseFoldLayout + Layer1BaseFoldLayout with Frobenius twiddle recurrence!
+    }
+
+    /// The layer-0 and layer-1 fold gadgets compute the affine fold of the native verifier
+    /// (`dsig_binfield::pcs::fold_pair` at `(twiddle(s, j), point(s + 1, j))`) and refuse a changed
+    /// `beta y` product, the scalar fold's output, and a final codeword without the high
+    /// coefficient's term.
+    #[test]
+    fn affine_fold_gadgets_match_the_native_fold() {
+        let mut rng = SplitMix64::new(0xAFF1);
+        let ext = |rng: &mut SplitMix64| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        // The affine fold of every opened pair, against `dsig_binfield::pcs::fold_pair` at `(twiddle(s, j), point(s + 1, j))`, and the
+        //    layer-1 output against `cw_low + c_H * L_q`.
         {
-            let subs = Subspaces::new(23, 20);
-            let g0_invs = subspace_g0_invs(23, 12);
+            use dsig_binfield::pcs::fold_pair;
+            let subs = Subspaces::new(23, 23);
+            let g0_invs = subspace_g0_invs(23, 23);
             let qn = 8usize;
-            let queries0: Vec<usize> = (0..qn).map(|i| (i * 1337 + 42) & ((1 << 17) - 1)).collect();
+            // Odd queries have the top bit set, so their `L_q` is not zero.
+            let queries0: Vec<usize> = (0..qn).map(|i| ((i * 1337 + 42) | ((i & 1) << 16)) & ((1 << 17) - 1)).collect();
             let queries1: Vec<usize> = queries0.iter().map(|&q| q >> 4).collect();
-            let chals0: [BinExt; 6] = core::array::from_fn(|_| ext(&mut rng));
-            let chals1: [BinExt; 4] = core::array::from_fn(|_| ext(&mut rng));
+            let alphas0: [BinExt; 6] = core::array::from_fn(|_| ext(&mut rng));
+            let betas0: [BinExt; 6] = core::array::from_fn(|_| ext(&mut rng));
+            let alphas1: [BinExt; 4] = core::array::from_fn(|_| ext(&mut rng));
+            let betas1: [BinExt; 4] = core::array::from_fn(|_| ext(&mut rng));
             let fibs0: Vec<[GF2_64; 64]> = (0..qn).map(|_| core::array::from_fn(|_| GF2_64(rng.next_u64()))).collect();
             let fibs1: Vec<[BinExt; 16]> = (0..qn).map(|_| core::array::from_fn(|_| ext(&mut rng))).collect();
-
-            let layout0 = Layout::new(&[("f0", 19)]).unwrap(); // 128 lanes
-            let mut reg0 = RowBinExtRegion::new(layout0.id("f0").unwrap(), 7, 3);
-            reg0.packed_gf64_slots = 0b11;
-            let s0 = Layer0BaseFoldLayout { q_count: qn };
-            s0.emit_rows(&mut reg0, &subs, &g0_invs);
-            let mut w0 = vec![0u64; layout0.words()];
-            let got0 = s0.fill(&mut w0, &queries0, &fibs0, &chals0, &subs, &g0_invs);
-            reg0.check_witness(&w0).unwrap();
-
-            for (idx, &q) in queries0.iter().enumerate() {
-                let mut cur: Vec<BinExt> = fibs0[idx].iter().map(|&x| BinExt::from_gf64(x)).collect();
-                for local in 0..6 {
-                    let base_j = q << (5 - local);
+            let fold = |mut cur: Vec<BinExt>, q: usize, step0: usize, alphas: &[BinExt], betas: &[BinExt]| {
+                let k = cur.len().trailing_zeros() as usize;
+                for local in 0..k {
+                    let base_j = q << (k - 1 - local);
+                    let s = step0 + local;
                     cur = (0..cur.len() / 2)
                         .map(|u| {
-                            let tw = subs.twiddle(local, base_j + u);
-                            cur[2 * u] ^ ((BinExt::from_gf64(tw) ^ chals0[local]) * (cur[2 * u] ^ cur[2 * u + 1]))
+                            let j = base_j + u;
+                            fold_pair(cur[2 * u], cur[2 * u + 1], subs.twiddle(s, j), subs.point(s + 1, j), alphas[local], betas[local])
                         })
                         .collect();
                 }
-                assert_eq!(got0[idx], cur[0]);
+                cur[0]
+            };
+
+            let layout0 = Layout::new(&[("f0", 20)]).unwrap(); // 256 lanes
+            let mut reg0 = RowBinExtRegion::new(layout0.id("f0").unwrap(), 8, 3);
+            reg0.packed_gf64_slots = 0b11;
+            let s0 = Layer0BaseFoldLayout { q_count: qn };
+            assert!(s0.total_lanes() <= 256);
+            s0.emit_rows(&mut reg0, &subs, &g0_invs);
+            let mut w0 = vec![0u64; layout0.words()];
+            let got0 = s0.fill(&mut w0, &queries0, &fibs0, &alphas0, &betas0, &subs, &g0_invs);
+            reg0.check_witness(&w0).unwrap();
+            for (idx, &q) in queries0.iter().enumerate() {
+                let fib: Vec<BinExt> = fibs0[idx].iter().map(|&x| BinExt::from_gf64(x)).collect();
+                assert_eq!(got0[idx], fold(fib, q, 0, &alphas0, &betas0));
             }
+            // Refusals: a changed `beta y` product, a fold output of the scalar fold (`beta = 0`)
+            // in place of the affine one.
+            let mut bad = w0.clone();
+            let v = RowBinExtRegion::read_slot(&bad, 3, s0.m_base() + 3, 4);
+            RowBinExtRegion::write_slot(&mut bad, 3, s0.m_base() + 3, 4, v ^ BinExt::ONE);
+            assert!(reg0.check_witness(&bad).is_err());
+            let mut scalar = vec![0u64; layout0.words()];
+            let got_scalar = s0.fill(&mut scalar, &queries0, &fibs0, &alphas0, &[BinExt::ZERO; 6], &subs, &g0_invs);
+            assert_ne!(got_scalar[0], got0[0]);
+            let mut bad = w0.clone();
+            let (ol, os) = s0.out_loc(0);
+            RowBinExtRegion::write_slot(&mut bad, 3, ol, os, got_scalar[0]);
+            assert!(reg0.check_witness(&bad).is_err());
 
             let layout1 = Layout::new(&[("f1", 18)]).unwrap(); // 64 lanes
             let mut reg1 = RowBinExtRegion::new(layout1.id("f1").unwrap(), 6, 3);
             reg1.packed_gf64_slots = 1 << 7;
             let s1 = Layer1BaseFoldLayout { fiber_base: 0, fold_base: 2 * qn, chal_lane: 4 * qn, q_count: qn };
+            assert!(s1.end_lane() <= 64);
             s1.emit_rows(&mut reg1, &subs, &g0_invs);
-            let mut w1 = vec![0u64; layout1.words()];
-            let got1 = s1.fill(&mut w1, &queries1, &fibs1, &chals1, &subs, &g0_invs);
-            reg1.check_witness(&w1).unwrap();
-
-            for (idx, &q1) in queries1.iter().enumerate() {
-                let mut cur = fibs1[idx].to_vec();
-                for local in 0..4 {
-                    let base_j = q1 << (3 - local);
-                    cur = (0..cur.len() / 2)
-                        .map(|u| {
-                            let tw = subs.twiddle(6 + local, base_j + u);
-                            cur[2 * u] ^ ((BinExt::from_gf64(tw) ^ chals1[local]) * (cur[2 * u] ^ cur[2 * u + 1]))
-                        })
-                        .collect();
-                }
-                assert_eq!(got1[idx], cur[0]);
+            let high = ext(&mut rng);
+            let expect1: Vec<BinExt> = queries1.iter().zip(&fibs1).map(|(&q1, f)| fold(f.to_vec(), q1, 6, &alphas1, &betas1)).collect();
+            // `L_q` is the step-22 coordinate of the query's final-domain point (`d_final = 13` here).
+            for &q1 in &queries1 {
+                let y9 = subs.point(10, q1);
+                assert_eq!(Layer1BaseFoldLayout::high_coordinate(y9, &g0_invs), subs.point(22, q1 >> 12));
             }
+            let cw_low: Vec<BinExt> = queries1
+                .iter()
+                .zip(&expect1)
+                .map(|(&q1, &e)| e ^ high.mul_gf64(subs.point(22, q1 >> 12)))
+                .collect();
+            let mut w1 = vec![0u64; layout1.words()];
+            let got1 = s1.fill(&mut w1, &queries1, &fibs1, &alphas1, &betas1, high, &cw_low, &subs, &g0_invs);
+            assert_eq!(got1, expect1);
+            reg1.check_witness(&w1).unwrap();
+            // Refusals: the codeword without the high coefficient's term, and another high coefficient.
+            let mut bad = w1.clone();
+            assert_ne!(cw_low[1], expect1[1]);
+            RowBinExtRegion::write_slot(&mut bad, 3, s1.cw_base() + 1, 0, expect1[1]);
+            assert!(reg1.check_witness(&bad).is_err());
+            let mut bad = w1.clone();
+            let (hl, hs) = s1.high_loc();
+            RowBinExtRegion::write_slot(&mut bad, 3, hl, hs, high ^ BinExt::ONE);
+            assert!(reg1.check_witness(&bad).is_err());
         }
     }
 }

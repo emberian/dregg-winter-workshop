@@ -4,7 +4,7 @@
 //!    constant `StepVk` (`step_vk_digest`) with `SSP1` serialization round-trips.
 //! 2. `SheetpanAkitaTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
 //! 3. Verifier-level, recursive-prover-level, and direct witness-level adversarial soundness
-//!    falsifiers covering the opening's sum-check rounds, stage-1 fibers, Merkle siblings/fibers/canopies,
+//!    falsifiers covering the opening's sum-check rounds and fold terms, its high coefficient, stage-1 fibers, Merkle siblings/fibers/canopies,
 //!    state chaining, `step_vk_digest`, genesis state, `nz_bit` (`H1`), `bshout_ind` (`H2`),
 //!    `UnifiedStepCo` / `EvalVm` witness tampering, and receipt forgeries (a lowered last
 //!    nullifier, an inflated balance, a receipt word swapped after the slot circuit saw it).
@@ -266,6 +266,27 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
         assert!(
             prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [seed; 32]).is_err(),
             "tampered sum-check round {k} must fail in-circuit witness check"
+        );
+    }
+
+    // 3a'. A tampered `beta` term `(e0, e1)` of a fold round, and the final polynomial's high
+    //      coefficient, rejected both externally and in-circuit.
+    for (k, i, seed) in [(0usize, 0usize, 0x3Au8), (9, 1, 0x3B)] {
+        let mut bad = pi_1.clone();
+        bad.opening.pcs.fold_terms[k][i] ^= BinExt::ONE;
+        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered fold term {k}.{i} must fail verify");
+        assert!(
+            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [seed; 32]).is_err(),
+            "tampered fold term {k}.{i} must fail in-circuit witness check"
+        );
+    }
+    {
+        let mut bad = pi_1.clone();
+        *bad.opening.pcs.final_coeffs.last_mut().unwrap() ^= BinExt::ONE;
+        assert!(verify_sheetpan_step(&vk, &bad).is_err(), "tampered high coefficient must fail verify");
+        assert!(
+            prove_sheetpan_step(&vk, &g_tip, &tip_c1, &txs_2, Some(&bad), [0x3C; 32]).is_err(),
+            "tampered high coefficient must fail in-circuit witness check"
         );
     }
 
