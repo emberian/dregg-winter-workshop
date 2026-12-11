@@ -1,24 +1,41 @@
-//! The soundness accounting and the size estimate shared by the two BaseFold openings, the
-//! transparent [`crate::pcs`] and the hiding [`crate::zk_basefold`].
+//! The soundness accounting and the size estimates of the two BaseFold openings.
 //!
-//! Proximity is analysed at the unique-decoding radius ([`proximity_radius`]). A shape with `q`
-//! queries, `g` grinding bits credited and an initial domain of `2^d0` points has
-//! round-by-round soundness `-log2(((1 + rho)/2)^q 2^-g + 2^d0 / |E|)` bits ([`rbr_bits`]:
-//! the query term and `[BCIKS20]` Theorem 1.4's correlated-agreement term `n / |E|`, with
-//! `|E| = 2^320`). Against an adversary making `2^log_t` queries that becomes
+//! **The transparent opening [`crate::pcs`]** folds with the affine combiner
+//! `f + (alpha + beta x) g` of `[CWYZ26]` (Chiesa, Weissenberg, Yogev, Zheng, "Affine Combiners for
+//! Reed-Solomon Proximity Gaps", arXiv 2611.15128) and is analysed inside the Johnson radius, in
+//! exact integer arithmetic ([`Proximity`], [`rbr`], [`meets`]). A shape has `w` word variables,
+//! rate `2^-R`, `F` final variables and so `k = w - F` folds; fold `j - 1` lands on level `j`, the
+//! Reed-Solomon code of degree `d_j = 2^(w-j)` on `n_j = 2^(w-j+R)` points. For a query agreement
+//! `theta = c / 2^AGREEMENT_BITS`:
 //!
-//! * QROM ([`qrom_bits`], `[CDHZ25]`): `-log2(2^8.322 t^2 e^((2k+1)/t) eps + 2^12.640 t^3 / 2^D)`
-//!   less `0.023` bits, for `k` challenge rounds and `D`-bit Merkle digests;
-//!   `2^8.322 >= 320`, `2^12.640 >= 6380` and `t^2 e^((2k+1)/t) >= (t + k + 1)(t + k)`, so this
-//!   is at most the exact `slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^D)` with
-//!   `slack >= 2^0.023` that `Dsig.ConcreteSecurity.Whir.qromEnvelope` states;
-//! * classical ROM ([`classical_bits`]): `-log2(t eps + 4 t^2 / 2^D)` at `t = 2^64`.
+//! * level `j = 1..k` is held to `A_j = ceil(theta n_j) - L_j` agreements, `L_j = 2^(k-j+1) - 2` the
+//!   coordinates the one-coordinate agreement loss of the later folds costs once pulled back through
+//!   the fiber maps; `[CWYZ26]` Theorem 4.10 at `(n_j, d_j, A_j)` with `eta = A_j/n_j - sqrt(rho)`,
+//!   `B_j = ceil((sqrt rho + eta/2) n_j) - 1`, and one interpolation pair `(m, D)` for every level,
+//!   bounds the fold's MCA error by `(4.13)`;
+//! * level `0`: the extracted witness has degree at most `2^w` and at least
+//!   `A_L = ceil(theta n_0) - (2^(k+1) - 2)` agreements, so the list of such polynomials has at most
+//!   `l = floor(n_0 (A_L - 2^w) / (A_L^2 - n_0 2^w))` members (`[CWYZ26]` Lemma 3.2);
+//! * round by round, `max(l (K - 1)/q, 319 l / q, 2 l / q, theta^t 2^-g + sum_j eps_j)` for `K`
+//!   claims, `t` queries and `g` grinding bits credited, `q = 2^320`.
 //!
-//! These are `f64` computations. The transparent opening's deployed shapes do not run them: they
-//! are read from a generated table (`crate::pcs_plans`), and the Lean module
-//! `Dsig.ConcreteSecurity.BinPcsShipped` proves every row in exact arithmetic.
+//! The envelopes turn that into the targets: classical ROM `t eps + 4 t^2 / 2^400` at `t = 2^64`,
+//! and `[CDHZ25]` QROM `slack (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)` with
+//! `slack = 1016071/10^6 >= 2^0.023`, `k` the challenge rounds. `Dsig.ConcreteSecurity.BinPcsPlan`
+//! states the same arithmetic over exact fractions and proves every table row.
+//!
+//! **The hiding openings** ([`crate::zk_basefold`], [`crate::zk_pcs`]) fold with the scalar
+//! combiner and stay at the unique-decoding radius ([`proximity_radius`]): `((1 + rho)/2)^q 2^-g`
+//! plus `[BCIKS20]` Theorem 1.4's `n / |E|`, in `f64`, through the same envelopes
+//! ([`qrom_bits`], [`classical_bits`]).
+
+use core::cmp::Ordering;
 
 use crate::ext::BIN_FIELD_BITS;
+
+// ---------------------------------------------------------------------------------------------
+// Envelopes (`f64`), shared
+// ---------------------------------------------------------------------------------------------
 
 /// `log2(320)` rounded up.
 const QROM_RBR_CONST: f64 = 8.322;
@@ -29,28 +46,6 @@ const QROM_SLACK: f64 = 0.023;
 /// `log2` of the classical adversary's query budget.
 pub const CLASSICAL_LOG_QUERY_BUDGET: f64 = 64.0;
 
-/// The proximity radius both openings are analysed at: the unique-decoding radius `(1 - rho)/2`,
-/// where `[BCIKS20]` Theorem 1.4 bounds mutual correlated agreement on lines by `n / |E|` over
-/// every field, characteristic 2 and additive domains included. It is below the Johnson radius
-/// `1 - sqrt(rho)` at every supported rate. Nothing beyond Johnson may be used here: on additive
-/// domains in a proper subfield of the challenge field, the case of `GF(2^64)` domains and
-/// `GF(2^320)` challenges, Dao-Kominers-Thaler-Zheng (ePrint 2026/2424, Lean-checked) give
-/// `(N - 1)(N - 2)/6` exceptional challenges at the Johnson threshold itself (rate 1/16) and
-/// superpolynomial exceptions below it on dense domains.
-pub fn proximity_radius(log_inv_rate: usize) -> f64 {
-    (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
-}
-
-/// Bits one query buys at [`proximity_radius`]: `-log2((1 + rho)/2)`.
-pub fn per_query_bits(log_inv_rate: usize) -> f64 {
-    -(1.0 - proximity_radius(log_inv_rate)).log2()
-}
-
-/// Bits of the correlated-agreement term `2^d0 / |E|` on an initial domain of `2^d0` points.
-pub fn mca_bits(d0: usize) -> f64 {
-    BIN_FIELD_BITS - d0 as f64
-}
-
 /// `-log2(2^-a + 2^-b)`.
 pub fn sum_bits(a: f64, b: f64) -> f64 {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
@@ -58,11 +53,6 @@ pub fn sum_bits(a: f64, b: f64) -> f64 {
         return lo;
     }
     lo - (1.0 + (lo - hi).exp2()).log2()
-}
-
-/// Round-by-round bits of `queries` queries with `pow_credit` grinding bits on a `2^d0` domain.
-pub fn rbr_bits(queries: usize, log_inv_rate: usize, pow_credit: f64, d0: usize) -> f64 {
-    sum_bits(queries as f64 * per_query_bits(log_inv_rate) + pow_credit, mca_bits(d0))
 }
 
 /// `[CDHZ25]` QROM bits at `2^log_t` queries for round-by-round bits `rbr`, `k` challenge
@@ -79,6 +69,33 @@ pub fn classical_bits(rbr: f64, digest_bits: f64) -> f64 {
     sum_bits(rbr - CLASSICAL_LOG_QUERY_BUDGET, digest_bits - 2.0 - 2.0 * CLASSICAL_LOG_QUERY_BUDGET)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Unique decoding (`f64`): the hiding openings
+// ---------------------------------------------------------------------------------------------
+
+/// The hiding openings' proximity radius: the unique-decoding radius `(1 - rho)/2`, where
+/// `[BCIKS20]` Theorem 1.4 bounds mutual correlated agreement on scalar lines by `n / |E|` over
+/// every field, characteristic 2 and additive domains included.
+pub fn proximity_radius(log_inv_rate: usize) -> f64 {
+    (1.0 - 0.5f64.powi(log_inv_rate as i32)) * 0.5
+}
+
+/// Bits one query buys at [`proximity_radius`]: `-log2((1 + rho)/2)`.
+pub fn per_query_bits(log_inv_rate: usize) -> f64 {
+    -(1.0 - proximity_radius(log_inv_rate)).log2()
+}
+
+/// Bits of the correlated-agreement term `2^d0 / |E|` on an initial domain of `2^d0` points.
+pub fn mca_bits(d0: usize) -> f64 {
+    BIN_FIELD_BITS - d0 as f64
+}
+
+/// Round-by-round bits of `queries` queries with `pow_credit` grinding bits on a `2^d0` domain,
+/// at the unique-decoding radius.
+pub fn rbr_bits(queries: usize, log_inv_rate: usize, pow_credit: f64, d0: usize) -> f64 {
+    sum_bits(queries as f64 * per_query_bits(log_inv_rate) + pow_credit, mca_bits(d0))
+}
+
 /// The least query count `q` with `meets(q)`, if the most useful count
 /// `ceil((mca_bits + 64) / per_query_bits)` (past which the correlated-agreement term dominates)
 /// meets it; `meets` is monotone in `q`.
@@ -89,6 +106,591 @@ pub fn least_queries(log_inv_rate: usize, d0: usize, meets: impl Fn(usize) -> bo
     }
     (1..=q_max).find(|&q| meets(q))
 }
+
+/// The unique-decoding query count of a scalar-fold BaseFold with no grinding on `word_vars` word
+/// variables at rate `2^-log_inv_rate` for the QROM target (`[CDHZ25]` at `2^64` queries,
+/// `challenge_rounds` rounds, 400-bit digests): what [`crate::zk_pcs`] opens with.
+pub fn unique_decoding_qrom_queries(word_vars: usize, log_inv_rate: usize, challenge_rounds: usize) -> Option<usize> {
+    let d0 = word_vars + log_inv_rate;
+    least_queries(log_inv_rate, d0, |q| qrom_bits(rbr_bits(q, log_inv_rate, 0.0, d0), challenge_rounds, CLASSICAL_LOG_QUERY_BUDGET, 400.0) >= 128.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact arithmetic
+// ---------------------------------------------------------------------------------------------
+
+/// A natural number, little-endian 64-bit limbs without leading zeros.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Big(Vec<u64>);
+
+impl Big {
+    pub fn zero() -> Self {
+        Big(Vec::new())
+    }
+
+    pub fn from_u128(x: u128) -> Self {
+        Big(vec![x as u64, (x >> 64) as u64]).norm()
+    }
+
+    /// `2^k`.
+    pub fn pow2(k: u64) -> Self {
+        let mut v = vec![0u64; (k / 64) as usize + 1];
+        v[(k / 64) as usize] = 1 << (k % 64);
+        Big(v)
+    }
+
+    fn norm(mut self) -> Self {
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        self
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The number of bits, `0` for zero.
+    pub fn bits(&self) -> u64 {
+        match self.0.last() {
+            None => 0,
+            Some(&top) => 64 * (self.0.len() as u64 - 1) + (64 - top.leading_zeros() as u64),
+        }
+    }
+
+    pub fn add(&self, o: &Big) -> Big {
+        let n = self.0.len().max(o.0.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u128;
+        for i in 0..n {
+            let s = *self.0.get(i).unwrap_or(&0) as u128 + *o.0.get(i).unwrap_or(&0) as u128 + carry;
+            out.push(s as u64);
+            carry = s >> 64;
+        }
+        out.push(carry as u64);
+        Big(out).norm()
+    }
+
+    /// `self - o`, for `self >= o`.
+    pub fn sub(&self, o: &Big) -> Big {
+        assert!(*self >= *o, "Big::sub underflow");
+        let mut out = Vec::with_capacity(self.0.len());
+        let mut borrow = 0i128;
+        for i in 0..self.0.len() {
+            let mut s = self.0[i] as i128 - *o.0.get(i).unwrap_or(&0) as i128 - borrow;
+            borrow = 0;
+            if s < 0 {
+                s += 1i128 << 64;
+                borrow = 1;
+            }
+            out.push(s as u64);
+        }
+        Big(out).norm()
+    }
+
+    pub fn mul(&self, o: &Big) -> Big {
+        if self.is_zero() || o.is_zero() {
+            return Big::zero();
+        }
+        let mut out = vec![0u64; self.0.len() + o.0.len()];
+        for (i, &a) in self.0.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &b) in o.0.iter().enumerate() {
+                let t = a as u128 * b as u128 + out[i + j] as u128 + carry;
+                out[i + j] = t as u64;
+                carry = t >> 64;
+            }
+            out[i + o.0.len()] = carry as u64;
+        }
+        Big(out).norm()
+    }
+
+    pub fn mul_u128(&self, x: u128) -> Big {
+        self.mul(&Big::from_u128(x))
+    }
+
+    pub fn shl(&self, k: u64) -> Big {
+        if self.is_zero() {
+            return Big::zero();
+        }
+        let (limbs, bits) = ((k / 64) as usize, (k % 64) as u32);
+        let mut out = vec![0u64; limbs];
+        let mut carry = 0u64;
+        for &x in &self.0 {
+            out.push(if bits == 0 { x } else { (x << bits) | carry });
+            carry = if bits == 0 { 0 } else { x >> (64 - bits) };
+        }
+        out.push(carry);
+        Big(out).norm()
+    }
+
+    fn shr1(&self) -> Big {
+        let mut out = self.0.clone();
+        for i in 0..out.len() {
+            out[i] = (out[i] >> 1) | if i + 1 < out.len() { out[i + 1] << 63 } else { 0 };
+        }
+        Big(out).norm()
+    }
+
+    pub fn pow(&self, mut e: u64) -> Big {
+        let (mut base, mut acc) = (self.clone(), Big::from_u128(1));
+        while e > 0 {
+            if e & 1 == 1 {
+                acc = acc.mul(&base);
+            }
+            e >>= 1;
+            if e > 0 {
+                base = base.mul(&base);
+            }
+        }
+        acc
+    }
+
+    /// `floor(self / d)` and the remainder, `d > 0` (binary long division).
+    pub fn divrem(&self, d: &Big) -> (Big, Big) {
+        assert!(!d.is_zero(), "Big::divrem by zero");
+        if self < d {
+            return (Big::zero(), self.clone());
+        }
+        let shift = self.bits() - d.bits();
+        let mut rem = self.clone();
+        let mut q = Big::zero();
+        let mut dd = d.shl(shift);
+        for i in (0..=shift).rev() {
+            if rem >= dd {
+                rem = rem.sub(&dd);
+                q = q.add(&Big::pow2(i));
+            }
+            dd = dd.shr1();
+        }
+        (q, rem)
+    }
+
+    pub fn div_floor(&self, d: &Big) -> Big {
+        self.divrem(d).0
+    }
+
+    pub fn div_ceil(&self, d: &Big) -> Big {
+        let (q, r) = self.divrem(d);
+        if r.is_zero() { q } else { q.add(&Big::from_u128(1)) }
+    }
+
+    /// `log2(self)` to `f64` precision, `-inf` for zero.
+    pub fn log2(&self) -> f64 {
+        let b = self.bits();
+        if b == 0 {
+            return f64::NEG_INFINITY;
+        }
+        // The top 64 bits as a float, then the shift.
+        let shift = b.saturating_sub(64);
+        let top = self.divrem(&Big::pow2(shift)).0;
+        let t = top.0.first().copied().unwrap_or(0) as f64;
+        t.log2() + shift as f64
+    }
+
+    /// The value, if it fits in a `u128`.
+    pub fn to_u128(&self) -> Option<u128> {
+        match self.0.len() {
+            0 => Some(0),
+            1 => Some(self.0[0] as u128),
+            2 => Some(self.0[0] as u128 | (self.0[1] as u128) << 64),
+            _ => None,
+        }
+    }
+}
+
+impl PartialOrd for Big {
+    fn partial_cmp(&self, o: &Big) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl Ord for Big {
+    fn cmp(&self, o: &Big) -> Ordering {
+        self.0.len().cmp(&o.0.len()).then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
+    }
+}
+
+/// A non-negative fraction `num / den`, `den > 0`.
+#[derive(Clone, Debug)]
+pub struct Rat {
+    pub num: Big,
+    pub den: Big,
+}
+
+impl Rat {
+    pub fn new(num: Big, den: Big) -> Self {
+        assert!(!den.is_zero(), "Rat with zero denominator");
+        Rat { num, den }
+    }
+
+    pub fn int(x: u128) -> Self {
+        Rat::new(Big::from_u128(x), Big::from_u128(1))
+    }
+
+    /// `2^-k`.
+    pub fn two_neg(k: u64) -> Self {
+        Rat::new(Big::from_u128(1), Big::pow2(k))
+    }
+
+    pub fn add(&self, o: &Rat) -> Rat {
+        Rat::new(self.num.mul(&o.den).add(&o.num.mul(&self.den)), self.den.mul(&o.den))
+    }
+
+    pub fn mul(&self, o: &Rat) -> Rat {
+        Rat::new(self.num.mul(&o.num), self.den.mul(&o.den))
+    }
+
+    pub fn le(&self, o: &Rat) -> bool {
+        self.num.mul(&o.den) <= o.num.mul(&self.den)
+    }
+
+    pub fn max(self, o: Rat) -> Rat {
+        if self.le(&o) { o } else { self }
+    }
+
+    /// `-log2(self)` in `f64`: the bits of security the fraction stands for.
+    pub fn bits(&self) -> f64 {
+        self.den.log2() - self.num.log2()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The transparent opening: Johnson radius, affine fold `[CWYZ26]`
+// ---------------------------------------------------------------------------------------------
+
+/// `log2 |E|`, `E = GF(2^320)` the challenge field.
+pub const LOG_FIELD: u64 = 320;
+/// The query agreement is `theta = agreement / 2^AGREEMENT_BITS`.
+pub const AGREEMENT_BITS: u32 = 20;
+/// The largest interpolation multiplicity `m` the search tries.
+const MAX_MULTIPLICITY: u128 = 1 << 20;
+
+/// `ceil(sqrt(x))`.
+pub fn ceil_sqrt(x: u128) -> u128 {
+    if x == 0 {
+        return 0;
+    }
+    let mut s = (x as f64).sqrt() as u128;
+    while s.checked_mul(s).is_none_or(|v| v > x) {
+        s -= 1;
+    }
+    while (s + 1).checked_mul(s + 1).is_some_and(|v| v <= x) {
+        s += 1;
+    }
+    if s * s == x { s } else { s + 1 }
+}
+
+/// `(sum_{j<=J} 1, sum j, sum j^2)`.
+fn power_sums(j: u128) -> (Big, Big, Big) {
+    let j1 = Big::from_u128(j + 1);
+    let jj = Big::from_u128(j).mul(&j1);
+    let s1 = jj.div_floor(&Big::from_u128(2));
+    let s2 = jj.mul_u128(2 * j + 1).div_floor(&Big::from_u128(6));
+    (j1, s1, s2)
+}
+
+/// `M = min(D, floor((m A - D - 1) / d))`, when it is at least `1` (`[CWYZ26]` (4.1)).
+pub fn interpolation_m(d: u128, a: u128, m: u128, big_d: u128) -> Option<u128> {
+    let c = m.checked_mul(a)?.checked_sub(big_d)?.checked_sub(1)?;
+    let big_m = big_d.min(c / d);
+    (big_m >= 1).then_some(big_m)
+}
+
+/// The interpolation inequality `[CWYZ26]` (4.5), exactly:
+/// `sum_{j=0}^{M} (mA - D - dj)(D - j + 1) > n sum_{s=0}^{min(m-1, M)} (m - s)(D - s + 1)`,
+/// in the closed form `c e S0 + d S2 + n (m + e) T1 > (c + d e) S1 + n (m e T0 + T2)` with
+/// `c = mA - D`, `e = D + 1`, `S` the power sums to `M` and `T` those to `min(m - 1, M)`. Every
+/// summand on the left is positive (`j <= M <= floor((mA - D - 1)/d)`). `M` when it holds.
+pub fn interpolation_holds(n: u128, d: u128, a: u128, m: u128, big_d: u128) -> Option<u128> {
+    let big_m = interpolation_m(d, a, m, big_d)?;
+    let c = Big::from_u128(m * a - big_d);
+    let e = Big::from_u128(big_d + 1);
+    let (dd, nn, mm) = (Big::from_u128(d), Big::from_u128(n), Big::from_u128(m));
+    let (s0, s1, s2) = power_sums(big_m);
+    let (t0, t1, t2) = power_sums((m - 1).min(big_m));
+    let lhs = c.mul(&e).mul(&s0).add(&dd.mul(&s2)).add(&nn.mul(&mm.add(&e)).mul(&t1));
+    let rhs = c.add(&dd.mul(&e)).mul(&s1).add(&nn.mul(&mm.mul(&e).mul(&t0).add(&t2)));
+    (lhs > rhs).then_some(big_m)
+}
+
+/// The ratio of the two sides of (4.5) in `f64`, to steer the search (never to decide it).
+fn interpolation_ratio(n: f64, d: f64, a: f64, m: f64, big_d: f64) -> f64 {
+    let big_m = big_d.min(((m * a - big_d - 1.0) / d).floor());
+    if big_m < 1.0 {
+        return 0.0;
+    }
+    let (c, e) = (m * a - big_d, big_d + 1.0);
+    let sums = |j: f64| (j + 1.0, j * (j + 1.0) / 2.0, j * (j + 1.0) * (2.0 * j + 1.0) / 6.0);
+    let (s0, s1, s2) = sums(big_m);
+    let (t0, t1, t2) = sums((m - 1.0).min(big_m));
+    (c * e * s0 + d * s2 - (c + d * e) * s1) / (n * (m * e * t0 + t2 - (m + e) * t1))
+}
+
+/// For multiplicity `m`, the smallest `D` satisfying (4.5): a ternary search on the float ratio
+/// finds its peak, then a bisection on the exact test the smallest feasible `D` below it.
+fn smallest_big_d(n: u128, d: u128, a: u128, m: u128) -> Option<u128> {
+    let lo = ((m * a).checked_sub(1)? / d).max(1);
+    let hi = m * a / 2;
+    if lo >= hi {
+        return None;
+    }
+    let ratio = |big_d: u128| interpolation_ratio(n as f64, d as f64, a as f64, m as f64, big_d as f64);
+    let (mut x, mut y) = (lo, hi);
+    while y - x > 3 {
+        let (x1, y1) = (x + (y - x) / 3, y - (y - x) / 3);
+        if ratio(x1) < ratio(y1) { x = x1 + 1 } else { y = y1 }
+    }
+    let peak = (x..=y).find(|&big_d| interpolation_holds(n, d, a, m, big_d).is_some())?;
+    let (mut x, mut y) = (lo, peak);
+    while x < y {
+        let mid = x + (y - x) / 2;
+        if interpolation_holds(n, d, a, m, mid).is_some() { y = mid } else { x = mid + 1 }
+    }
+    Some(x)
+}
+
+/// The interpolation pair `(m, D)` with the smallest feasible `m` and its smallest `D` at
+/// `(n, d, A)`.
+pub fn interpolation(n: u128, d: u128, a: u128) -> Option<(u128, u128)> {
+    let gap = a.checked_mul(a)?.checked_sub(n.checked_mul(d)?).filter(|&g| g > 0)?;
+    let mut lo = (n * d / gap).max(1);
+    let mut hi = lo;
+    while smallest_big_d(n, d, a, hi).is_none() {
+        lo = hi + 1;
+        hi *= 2;
+        if hi > MAX_MULTIPLICITY {
+            return None;
+        }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if smallest_big_d(n, d, a, mid).is_some() { hi = mid } else { lo = mid + 1 }
+    }
+    Some((hi, smallest_big_d(n, d, a, hi)?))
+}
+
+/// `[CWYZ26]` Lemma 3.2: at most `floor(n (a - b) / (a^2 - n b))` subsets of `[n]` of size at
+/// least `a` with pairwise intersections at most `b`, when `a > b` and `a^2 > n b`.
+pub fn johnson_list(n: u128, agree: u128, inter: u128) -> Option<Big> {
+    if agree <= inter {
+        return None;
+    }
+    let (nn, aa) = (Big::from_u128(n), Big::from_u128(agree));
+    let a2 = aa.mul(&aa);
+    let nb = nn.mul_u128(inter);
+    if a2 <= nb {
+        return None;
+    }
+    Some(nn.mul_u128(agree - inter).div_floor(&a2.sub(&nb)))
+}
+
+/// One level's `[CWYZ26]` Theorem 4.10 at `RS[n, d]`, threshold `a`, interpolation pair `(m, D)`:
+/// `None` unless every hypothesis holds (`a <= n`, `d + 1 < B < a`, `B^2 > n (d + 1)`, `M >= 1`
+/// and (4.5)); otherwise the integer `N` with `eps <= N / q^2`:
+/// `N = l_B q + D^2 + ceil(4 d^2 M^2 D^3 n^2 / (a - B)^2)`, `l_B = floor(n (B - d - 1) / (B^2 - n (d + 1)))`,
+/// `B = ceil((a + ceil(sqrt(d n))) / 2) - 1`. (`max(q, C(n, 2)) = q`: `n <= 2^64`.)
+pub fn level_bound(n: u128, d: u128, a: u128, m: u128, big_d: u128) -> Option<Big> {
+    if a > n || n > 1 << 64 {
+        return None;
+    }
+    let root = ceil_sqrt(d.checked_mul(n)?);
+    let b = (a + root).div_ceil(2).checked_sub(1)?;
+    if !(d + 1 < b && b < a) {
+        return None;
+    }
+    let l_b = johnson_list(n, b, d + 1)?;
+    let big_m = interpolation_holds(n, d, a, m, big_d)?;
+    let (dd, mm, bd, nn) = (Big::from_u128(d), Big::from_u128(big_m), Big::from_u128(big_d), Big::from_u128(n));
+    let gap = Big::from_u128(a - b);
+    let interp = Big::from_u128(4).mul(&dd).mul(&dd).mul(&mm).mul(&mm).mul(&bd.pow(3)).mul(&nn).mul(&nn);
+    Some(l_b.mul(&Big::pow2(LOG_FIELD)).add(&bd.mul(&bd)).add(&interp.div_ceil(&gap.mul(&gap))))
+}
+
+/// The shape the proximity analysis depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FoldShape {
+    pub word_vars: usize,
+    pub log_inv_rate: usize,
+    pub final_vars: usize,
+}
+
+impl FoldShape {
+    pub fn folds(&self) -> usize {
+        self.word_vars - self.final_vars
+    }
+
+    /// `(n_j, d_j, A_j)` of level `j = 1..=k` at agreement `c`.
+    fn level(&self, j: usize, c: u128) -> Option<(u128, u128, u128)> {
+        let (w, r, k) = (self.word_vars, self.log_inv_rate, self.folds());
+        let n = 1u128 << (w - j + r);
+        let d = 1u128 << (w - j);
+        let loss = (1u128 << (k - j + 1)) - 2;
+        let a = (c * n).div_ceil(1 << AGREEMENT_BITS).checked_sub(loss)?;
+        Some((n, d, a))
+    }
+
+    /// Level 0's agreement and list bound at agreement `c`.
+    fn list(&self, c: u128) -> Option<Big> {
+        let (w, r, k) = (self.word_vars, self.log_inv_rate, self.folds());
+        let n = 1u128 << (w + r);
+        let a = Big::from_u128(c).shl((w + r) as u64).div_ceil(&Big::pow2(AGREEMENT_BITS as u64));
+        let a = a.to_u128()?.checked_sub((1u128 << (k + 1)) - 2)?;
+        johnson_list(n, a, 1u128 << w)
+    }
+}
+
+/// The proximity analysis of a shape at query agreement `theta = agreement / 2^AGREEMENT_BITS`
+/// with interpolation pair `(m, D)` at every level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proximity {
+    pub agreement: u32,
+    pub m: u32,
+    pub big_d: u32,
+    /// `l`: the most list members a committed word can have at level 0's agreement.
+    pub list: Big,
+    /// `sum_j eps_j <= mca / q^2`.
+    pub mca: Big,
+}
+
+type ProximityKey = (FoldShape, u32, u32, u32);
+
+/// The analyses computed so far: they are pure functions of their arguments, and every opening
+/// and verification of a shape asks for the same one.
+fn proximity_cache() -> &'static std::sync::Mutex<std::collections::HashMap<ProximityKey, Option<Proximity>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<ProximityKey, Option<Proximity>>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The analysis at `(agreement, m, D)`, if every level's hypotheses hold and the list is bounded.
+pub fn proximity(shape: FoldShape, agreement: u32, m: u32, big_d: u32) -> Option<Proximity> {
+    let key = (shape, agreement, m, big_d);
+    if let Some(hit) = proximity_cache().lock().expect("cache").get(&key) {
+        return hit.clone();
+    }
+    let out = proximity_uncached(shape, agreement, m, big_d);
+    proximity_cache().lock().expect("cache").insert(key, out.clone());
+    out
+}
+
+fn proximity_uncached(shape: FoldShape, agreement: u32, m: u32, big_d: u32) -> Option<Proximity> {
+    let c = agreement as u128;
+    if c > 1 << AGREEMENT_BITS || shape.final_vars == 0 || shape.final_vars >= shape.word_vars {
+        return None;
+    }
+    let list = shape.list(c)?;
+    let mut mca = Big::zero();
+    for j in 1..=shape.folds() {
+        let (n, d, a) = shape.level(j, c)?;
+        mca = mca.add(&level_bound(n, d, a, m as u128, big_d as u128)?);
+    }
+    Some(Proximity { agreement, m, big_d, list, mca })
+}
+
+/// The analysis at `agreement`, with the least feasible `(m, D)` at the smallest level.
+fn proximity_at(shape: FoldShape, agreement: u32) -> Option<Proximity> {
+    let (n, d, a) = shape.level(shape.folds(), agreement as u128)?;
+    let (m, big_d) = interpolation(n, d, a)?;
+    proximity(shape, agreement, u32::try_from(m).ok()?, u32::try_from(big_d).ok()?)
+}
+
+/// The least agreement (bisection over `floor(sqrt(rho) 2^AGREEMENT_BITS) .. 2^AGREEMENT_BITS`)
+/// at which the analysis holds, with its interpolation pair.
+pub fn least_proximity(shape: FoldShape) -> Option<Proximity> {
+    type Least = std::collections::HashMap<FoldShape, Option<Proximity>>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Least>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().expect("cache").get(&shape) {
+        return hit.clone();
+    }
+    let out = least_proximity_uncached(shape);
+    cache.lock().expect("cache").insert(shape, out.clone());
+    out
+}
+
+fn least_proximity_uncached(shape: FoldShape) -> Option<Proximity> {
+    let top = 1u32 << AGREEMENT_BITS;
+    let mut lo = (ceil_sqrt(1u128 << (2 * AGREEMENT_BITS as usize - shape.log_inv_rate)) - 1) as u32;
+    let mut hi = top;
+    proximity_at(shape, hi)?;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if proximity_at(shape, mid).is_some() { hi = mid } else { lo = mid + 1 }
+    }
+    proximity_at(shape, hi)
+}
+
+/// The round-by-round error: `max(l (K - 1)/q, 319 l/q, 2 l/q, theta^t 2^-credit + mca/q^2)`.
+pub fn rbr(p: &Proximity, queries: usize, credit: u32, claims: usize) -> Rat {
+    let q = Big::pow2(LOG_FIELD);
+    let per_q = |x: Big| Rat::new(x, q.clone());
+    let batch = per_q(p.list.mul_u128(claims.saturating_sub(1) as u128));
+    let alpha = per_q(p.list.mul_u128(319));
+    let sumcheck = per_q(p.list.mul_u128(2));
+    let query = Rat::new(
+        Big::from_u128(p.agreement as u128).pow(queries as u64),
+        Big::pow2(AGREEMENT_BITS as u64 * queries as u64 + credit as u64),
+    );
+    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * LOG_FIELD));
+    batch.max(alpha).max(sumcheck.max(query.add(&mca)))
+}
+
+/// The interactive soundness error of one opening of `claims` claims:
+/// `l (K - 1 + 319 + 2 w)/q + mca/q^2 + theta^t 2^-credit`.
+pub fn soundness_error(p: &Proximity, word_vars: usize, queries: usize, credit: u32, claims: usize) -> Rat {
+    let terms = p.list.mul_u128((claims.saturating_sub(1) + 319 + 2 * word_vars) as u128);
+    let field = Rat::new(terms, Big::pow2(LOG_FIELD));
+    let mca = Rat::new(p.mca.clone(), Big::pow2(2 * LOG_FIELD));
+    let query = Rat::new(
+        Big::from_u128(p.agreement as u128).pow(queries as u64),
+        Big::pow2(AGREEMENT_BITS as u64 * queries as u64 + credit as u64),
+    );
+    field.add(&mca).add(&query)
+}
+
+/// Classical ROM at `t = 2^64` queries, 400-bit digests: `t eps + 4 t^2 / 2^400`.
+pub fn classical_envelope(eps: &Rat) -> Rat {
+    Rat::int(1 << 64).mul(eps).add(&Rat::new(Big::from_u128(4).shl(128), Big::pow2(400)))
+}
+
+/// `[CDHZ25]` QROM at `t = 2^64` queries, `k` rounds, 400-bit digests:
+/// `(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)`.
+pub fn qrom_envelope(k: usize, eps: &Rat) -> Rat {
+    let t = Big::pow2(64);
+    let tk = t.add(&Big::from_u128(k as u128));
+    let pair = Big::from_u128(320).mul(&tk.add(&Big::from_u128(1))).mul(&tk);
+    let merkle = Rat::new(Big::from_u128(6380).mul(&t.pow(3)), Big::pow2(400));
+    let slack = Rat::new(Big::from_u128(1_016_071), Big::from_u128(1_000_000));
+    slack.mul(&Rat::new(pair, Big::from_u128(1)).mul(eps).add(&merkle))
+}
+
+/// Whether a round-by-round error meets a target: classical (`qrom_rounds = None`) at most
+/// `2^-192` round by round and `2^-128` in the envelope; QROM at most `2^-264` and `2^-128`.
+pub fn meets(eps: &Rat, qrom_rounds: Option<usize>) -> bool {
+    match qrom_rounds {
+        None => eps.le(&Rat::two_neg(192)) && classical_envelope(eps).le(&Rat::two_neg(128)),
+        Some(k) => eps.le(&Rat::two_neg(264)) && qrom_envelope(k, eps).le(&Rat::two_neg(128)),
+    }
+}
+
+/// The least query count meeting the target, searched up to `MAX_QUERIES`.
+pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_rounds: Option<usize>) -> Option<usize> {
+    const MAX_QUERIES: usize = 4096;
+    let ok = |t: usize| meets(&rbr(p, t, credit, claims), qrom_rounds);
+    if !ok(MAX_QUERIES) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1usize, MAX_QUERIES);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    Some(hi)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Expected opening sizes, shared
+// ---------------------------------------------------------------------------------------------
 
 /// The expected number of distinct leaves among `q` uniform samples of `leaves` leaves.
 pub fn expected_distinct(leaves: usize, q: f64) -> f64 {
@@ -109,4 +711,78 @@ pub fn expected_siblings(leaves: usize, q: f64) -> f64 {
         sibs += (n / s) * (p_none_one - p_none_both);
     }
     sibs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn big_arithmetic_matches_u128() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..500 {
+            let (a, b) = (next() as u128 * (next() >> 3) as u128, (next() >> 1) as u128 + 1);
+            let (ba, bb) = (Big::from_u128(a), Big::from_u128(b));
+            assert_eq!(ba.add(&bb).to_u128(), a.checked_add(b));
+            if a >= b {
+                assert_eq!(ba.sub(&bb).to_u128(), Some(a - b));
+            }
+            assert_eq!(ba.divrem(&bb), (Big::from_u128(a / b), Big::from_u128(a % b)));
+            assert_eq!(ba.div_ceil(&bb).to_u128(), Some(a.div_ceil(b)));
+            assert_eq!(Big::from_u128(b >> 70).mul(&Big::from_u128(a >> 64)).to_u128(), Some((b >> 70) * (a >> 64)));
+            assert_eq!(ba.cmp(&bb), a.cmp(&b));
+            assert_eq!(Big::from_u128(b >> 4).shl(3).to_u128(), Some((b >> 4) << 3));
+        }
+        assert_eq!(Big::pow2(130).bits(), 131);
+        assert_eq!(Big::from_u128(3).pow(81).div_floor(&Big::from_u128(3).pow(80)).to_u128(), Some(3));
+        assert!((Big::pow2(500).mul_u128(3).log2() - (500.0 + 3f64.log2())).abs() < 1e-9);
+        for x in [0u128, 1, 2, 3, 4, 15, 16, 17, 1 << 100, (1 << 101) + 7, u128::MAX] {
+            let s = ceil_sqrt(x);
+            assert!(s.checked_mul(s).is_none_or(|v| v >= x) && (s == 0 || (s - 1) * (s - 1) < x), "{x}");
+        }
+    }
+
+    /// `[CWYZ26]` Remark 5.3's instance: `n = 2^20`, `d = 2^18`, `A = 576717`, `m = 3`, `D = 49`
+    /// satisfy the interpolation inequality with `M = 6`; the paper's `B = 567980` has `l_B = 6`.
+    #[test]
+    fn remark_5_3_instance() {
+        let (n, d, a) = (1u128 << 20, 1u128 << 18, 576_717u128);
+        assert_eq!(interpolation_holds(n, d, a, 3, 49), Some(6));
+        assert_eq!(johnson_list(n, 567_980, d + 1).and_then(|l| l.to_u128()), Some(6));
+        assert_eq!(johnson_list(n, a - 1, d).and_then(|l| l.to_u128()), Some(5));
+        // Our `B` (the largest `eta` for this `A`) is `ceil((A + 2^19)/2) - 1 = 550502`.
+        let bound = level_bound(n, d, a, 3, 49).unwrap();
+        let l_b = johnson_list(n, 550_502, d + 1).unwrap();
+        assert!(bound >= l_b.mul(&Big::pow2(LOG_FIELD)));
+        // The closed form against the sums it replaces.
+        for (m, big_d) in [(3u128, 49u128), (2, 30), (5, 100), (1, 7)] {
+            let reference = interpolation_m(d, a, m, big_d).and_then(|big_m| {
+                let unknowns: u128 = (0..=big_m).map(|j| (m * a - big_d - d * j) * (big_d - j + 1)).sum();
+                let equations: u128 = n * (0..=(m - 1).min(big_m)).map(|s| (m - s) * (big_d - s + 1)).sum::<u128>();
+                (unknowns > equations).then_some(big_m)
+            });
+            assert_eq!(interpolation_holds(n, d, a, m, big_d), reference, "m {m} D {big_d}");
+        }
+    }
+
+    /// The least agreement is least for its search: one step lower, no interpolation pair at the
+    /// smallest level passes every level.
+    #[test]
+    fn least_proximity_is_least_and_inside_johnson() {
+        for (w, r, f) in [(14usize, 2usize, 9usize), (18, 3, 10), (20, 3, 10), (24, 4, 11), (16, 1, 8)] {
+            let shape = FoldShape { word_vars: w, log_inv_rate: r, final_vars: f };
+            let p = least_proximity(shape).unwrap();
+            assert!(proximity_at(shape, p.agreement - 1).is_none(), "{shape:?}");
+            let theta = p.agreement as f64 / (1u64 << AGREEMENT_BITS) as f64;
+            let sqrt_rho = 0.5f64.powf(r as f64 / 2.0);
+            assert!(theta > sqrt_rho && theta < sqrt_rho + 0.02, "{shape:?}: theta {theta}");
+            assert!(p.mca.log2() - 2.0 * (LOG_FIELD as f64) < -300.0);
+        }
+    }
 }
