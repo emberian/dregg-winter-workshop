@@ -1,7 +1,7 @@
 {
   "spec_locks": {
-    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "e9e2d00509ad0ff19ac4a788b9684b3e473090f3a2ca845a126a2f300300fdb8",
-    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "bfa01f5eba03dc02574ca120d363a573e9e0dc6c65092374a13f800de20b626f",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "c7d952ba70a2632888db46f8e2477d1ca79e63ab0381aa7c07def45279c8ba4f",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "f49afd20a2a6e4d6a246bf5f4014d03cfb45c65a8030e0ef5f603ff079ce0887",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "ed29f5511a80fef3cdc89658fa6a5c880414e72f0dd9f1739eeca1865c995f8b",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean": "891ceca1a9f81be6e532e6ea52b7ce62e7fe206f0924df047736189d7305f902",
     "dsig-v2/lean/Dsig/Piop/PointerLinkMirror.lean": "54792e3f8f0ed653af1660ec4fe49b355e2ea0bb405dd1e6481672ef99784c2c",

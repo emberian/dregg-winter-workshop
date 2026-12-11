@@ -2,14 +2,17 @@ import Dsig.Spine.BinPcsBridge
 import Dsig.Tactics.StdAxioms
 
 /-!
-# `BinPcs` plan rows: the accounting, in exact arithmetic
+# `BinPcs` plan rows: the accounting, in exact arithmetic, and the opening at each row
 
 A row of the transparent opening's plan table (`crates/dsig-binfield/src/pcs_plan.rs`,
 `BinPlan`) is the size and target with every integer the opening's wire depends on: the rate
 `2^-logInvRate`, a fold per stage, `2^finalVars` final coefficients, the grinding bits and the
-query count. `Row.soundness` is the accounting of `BinPcsParams` (`pcs.rs`, `build_params`)
-over exact fractions, through the definitions `Dsig.Spine` already states for the uniform-fold
-shapes:
+query count. Its shape `Row.shape` is a `Dsig.Spine.BinPcsShape`, the shape the opening's model
+in `Dsig.Spine.Batch` is stated over; the uniform-fold `BinPcsSpec`s of `BinPcsParams::new` are
+the instances `BinPcsSpec.toShape`.
+
+`Row.soundness` is the accounting of `BinPcsParams` (`pcs.rs`, `build_params`) over exact
+fractions:
 
 * the round-by-round error `binPcsRbrErrorPow`: the largest of the claim-batching term
   (`1024` claims, the most `bind_pcs_statement` accepts), the ring-switch term, a sum-check
@@ -21,24 +24,25 @@ shapes:
   `2^-128`, with `k = Row.challengeRounds`, the same function of the shape as
   `BinPcsParams::challenge_rounds_of`.
 
-`Row.meets` decides the shape limits of `BinPcsParams::new_with_schedule` and the target;
+`Row.meets` decides the shape limits of `BinPcsParams::new_with_schedule`, the round-by-round
+level the legacy shapes are held to (`2^-192` classical, `2^-264` QROM, as
+`deployed_binPcs_classical128_sound` and `deployed_binPcs_qrom128_sound`), and the target;
 `Row.tight` that one query fewer misses the target. The generated module
 `Dsig.ConcreteSecurity.BinPcsShipped` holds the rows and proves both for each by kernel
 reduction.
 
-`rows_secure` turns `meets` into bounds on the soundness of the compiled opening for every
-`Unmodelled` meeting three named hypotheses. They are hypotheses: the opening's verifier is
-modelled in `Dsig.Spine.Batch` (`binPcs_opening_sound`) for uniform-fold shapes with `2^6`
-final coefficients only, and its link to `binPcsRbrError` (`Dsig.Spine.BinPcsBridge`) likewise.
-The rows have a fold per stage and larger final sizes; extending that model to them is open.
--/
+`rows_opening_sound` is the verifier statement the legacy shapes have
+(`deployed_binPcs_classical128_opening_sound`, `deployed_binPcs_qrom128_opening_sound`), at each
+row's shape and with its grinding: under the same `[BCIKS20]` hypothesis
+`BCIKS20_UniqueDecodingBaseFoldSound`, now at the row's shape, the verifier accepts a false
+claim on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding words and coins. -/
 
 namespace Dsig.ConcreteSecurity.BinPcsPlan
 
 set_option exponentiation.threshold 4096
 
 open Dsig.ConcreteSecurity
-open Dsig.Spine (BinPcsSpec binPcsRbrErrorPow classicalRomEnvelope qromEnvelope)
+open Dsig.Spine (BinPcsShape binPcsRbrErrorPow classicalRomEnvelope qromEnvelope)
 
 /-- The two security targets (`BinTarget::Classical128`, `BinTarget::Qrom128`). -/
 inductive Target
@@ -59,13 +63,16 @@ structure Row where
 
 namespace Row
 
-def wordVars (r : Row) : Nat := r.bitVars - 6
+/-- The opening's shape. -/
+def shape (r : Row) : BinPcsShape := ⟨r.bitVars, r.logInvRate, r.folds, r.finalVars, r.queries⟩
 
-/-- The challenge rounds the QROM envelope charges (`BinPcsParams::challenge_rounds_of`): `eta`
-and `alpha`, a round per variable of each of the two sum-checks, one per tree, the query
-challenge, and the grinding challenge when there is one. -/
+def wordVars (r : Row) : Nat := r.shape.wordVars
+
+/-- The challenge rounds the QROM envelope charges (`BinPcsParams::challenge_rounds_of`): the
+shape's (`eta` and `alpha`, a round per variable of each of the two sum-checks, one per tree,
+the query challenge) and the grinding challenge when there is one. -/
 def challengeRounds (r : Row) : Nat :=
-  4 + 2 * r.wordVars + r.folds.length + (if 0 < r.powBits then 1 else 0)
+  r.shape.challengeRounds + (if 0 < r.powBits then 1 else 0)
 
 /-- Grinding bits credited: all of them classically, `⌊powBits / 2⌋` in the QROM (Grover). -/
 def credit (r : Row) : Nat :=
@@ -76,12 +83,21 @@ def credit (r : Row) : Nat :=
 /-- The most claims one opening accepts (`bind_pcs_statement`). -/
 def maxClaims : Nat := 1024
 
-/-- The `BinPcsSpec` whose round-by-round terms the row has: `binPcsRbrErrorPow` reads its rate,
-its queries and `d0 = wordVars + logInvRate`, none of which depends on the folds. -/
-def spec (r : Row) : BinPcsSpec := ⟨r.bitVars, r.logInvRate, r.folds.headD 0, r.queries⟩
-
 /-- The round-by-round error of the row's shape under the accounting. -/
-def rbr (r : Row) : Frac := binPcsRbrErrorPow r.spec r.credit maxClaims
+def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit maxClaims
+
+/-- The round-by-round level the legacy shapes are held to: `2^-192` classical, `2^-264` QROM. -/
+def rbrBits (r : Row) : Nat :=
+  match r.target with
+  | .classical128 => 192
+  | .qrom128 => 264
+
+/-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: the legacy shapes'
+`2^-184` and `2^-256`. -/
+def openingBits (r : Row) : Nat :=
+  match r.target with
+  | .classical128 => 184
+  | .qrom128 => 256
 
 /-- The soundness error at `2^64` adversary queries for the row's target. -/
 def soundness (r : Row) : Frac :=
@@ -99,8 +115,9 @@ def shapeOk (r : Row) : Bool :=
     && decide (r.folds.sum + r.finalVars = r.wordVars)
     && decide (r.powBits ≤ 63) && decide (0 < r.queries)
 
-/-- The row is a valid shape and meets its target. -/
-def meets (r : Row) : Bool := r.shapeOk && decide (r.soundness ≤ Frac.twoNeg 128)
+/-- The row is a valid shape, has round-by-round error at most `2^-rbrBits`, and meets its target. -/
+def meets (r : Row) : Bool :=
+  r.shapeOk && decide (r.rbr ≤ Frac.twoNeg r.rbrBits) && decide (r.soundness ≤ Frac.twoNeg 128)
 
 /-- One query fewer misses the target: the row's count is the least the accounting admits. -/
 def tight (r : Row) : Bool := !decide ({ r with queries := r.queries - 1 }.soundness ≤ Frac.twoNeg 128)
@@ -117,69 +134,109 @@ theorem soundness_le_of_meets {r : Row} (h : r.meets = true) : r.soundness ≤ F
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.2
 
+theorem rbr_le_of_meets {r : Row} (h : r.meets = true) : r.rbr ≤ Frac.twoNeg r.rbrBits := by
+  unfold meets at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
+
+/-- A valid shape has at most `256` rounds (`wordVars ≤ 59`, `totalFolds ≤ wordVars`). -/
+theorem rounds_le_256_of_meets {r : Row} (h : r.meets = true) :
+    3 + r.shape.wordVars + 2 * r.shape.totalFolds ≤ 256 := by
+  unfold meets shapeOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  show 3 + (r.bitVars - 6) + 2 * (r.bitVars - 6 - r.finalVars) ≤ 256
+  omega
+
+theorem rbrBits_eq (r : Row) : r.rbrBits = r.openingBits + 8 := by
+  unfold rbrBits openingBits; cases r.target <;> rfl
+
 end Row
 
-/-! ## What the accounting stands for -/
+/-! ## The opening at a row's shape -/
 
-/-- **Uninterpreted quantities.** Nothing here models the opening for a per-stage schedule;
-these fields stand for, at a row's shape: `rbr r` the round-by-round soundness error of the
-`BinPcs` opening (ring switching, then BaseFold with the row's folds) for up to `1024` claims;
-`qrom r` the soundness error of its compiled argument against `2^64` quantum random-oracle
-queries; `rom r` the same against `2^64` classical queries. -/
-structure Unmodelled where
-  rbr : Row → Frac
-  qrom : Row → Frac
-  rom : Row → Frac
+section Opening
 
-/-- **Named hypothesis.** The opening's round-by-round error is at most the accounting's
-(`[BCIKS20]` Theorem 1.4 per fold, the fiber-query count `fiber_queries_bad_le`, grinding by
-`pow_query_product_count`): what `binPcs_opening_sound` and `binPcsSoundnessError_le_rounds_mul_rbr`
-prove for uniform-fold shapes, assumed for the rows' schedules. -/
-def RbrAsAnalysed (U : Unmodelled) : Prop :=
-  ∀ r : Row, r.shapeOk = true → U.rbr r ≤ r.rbr
+open Dsig.Spine
+open Dsig.BinField Dsig.Piop Dsig.Crypto.RingSwitchSubfield Dsig.Piop.Twist CommRingOps
 
-/-- **Named hypothesis.** `[CDHZ25]`'s QROM envelope with the row's challenge rounds. -/
-def QromEnvelope (U : Unmodelled) : Prop :=
-  ∀ (r : Row) (eps : Frac), U.rbr r ≤ eps → U.qrom r ≤ qromEnvelope r.challengeRounds eps
+/-- **The verifier statement at a row.** For every committed word table, every list of at most
+`1024` claims on `6 + wordVars` variables of which one is false, every prover strategy, and
+every `N > 0` (the `N · 2^powBits` grinding words): if the strategy's BaseFold acceptance
+satisfies `BCIKS20_UniqueDecodingBaseFoldSound` at the row's shape and no Merkle collision
+occurs, the grinding check and `binPcsVerifyAt` together accept on at most a `2^-openingBits`
+fraction of the joint words and verifier coins. The hypotheses are those of
+`deployed_binPcs_classical128_opening_sound`, with the shape the row's. -/
+def Row.OpeningSound (r : Row) : Prop :=
+  ∀ (N : Nat) (_ : 0 < N) (wTable : Nat → GF2_64) (claims : List (Claim BinExt320))
+    (_ : claims.length ≤ Row.maxClaims)
+    (_ : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
+    (laneEvals : Nat → Nat → BinExt320)
+    (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (Tsum : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (Gring : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
+    (wEval : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
+    (trueP : List BinExt320 → BinExt320)
+    (_ : ∀ η α, Tsum η α [] =
+      query 320 (2 ^ r.shape.wordVars)
+        (fun k y => extBit (combinedHiWeight r.shape.wordVars claims η y) k)
+        (fun y => ofLimb0 (wTable y)) α)
+    (_ : ∀ η α rPrime, rPrime.length = r.shape.wordVars →
+      Tsum η α rPrime = mul (trueP rPrime) (wEval η α rPrime))
+    (_ : ∀ η α pref x, pref.length < r.shape.wordVars →
+      (Gring η α pref).eval x = Tsum η α (pref ++ [x]))
+    (_ : ∀ η α pref, pref.length < r.shape.wordVars → (Gring η α pref).coeffs.length ≤ 3)
+    (_ : ∀ η α pref, pref.length < r.shape.wordVars →
+      Tsum η α pref = add (Tsum η α (pref ++ [zero])) (Tsum η α (pref ++ [one])))
+    (baseFoldAccepts : BinExt320 → BinExt320 → List BinExt320 → BinExt320 → List BinExt320 →
+      List Nat → Bool)
+    (merkleCollision : Prop)
+    (_ : ∀ η α, BCIKS20_UniqueDecodingBaseFoldSound r.shape (baseFoldAccepts η α) trueP
+      merkleCollision)
+    (_ : ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable wTable))
+    (_ : ¬ merkleCollision),
+    let p := r.shape
+    let S := BinExt320.elems
+    let AllCoins := coinPairs (coinPairs S S)
+      (coinPairs (tuples S p.wordVars) (coinPairs (tuples S p.totalFolds) (words p.numFibers p.queries)))
+    let AllCoinsPow := coinPairs (List.range (N * 2 ^ r.powBits)) AllCoins
+    let accPow := AllCoinsPow.filter fun c =>
+      (c.1 % 2 ^ r.powBits == 0) &&
+      binPcsVerifyAt p claims laneEvals ringP pEvalOf wEval baseFoldAccepts
+        c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2.1 c.2.2.2.2
+    Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits
 
-/-- **Named hypothesis.** The classical random-oracle envelope `t eps + 4 t^2 / 2^400`. -/
-def RomEnvelope (U : Unmodelled) : Prop :=
-  ∀ (r : Row) (eps : Frac), U.rbr r ≤ eps → U.rom r ≤ classicalRomEnvelope eps
+theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
+  unfold Row.credit; cases r.target
+  · exact Nat.le_refl _
+  · exact Nat.div_le_self _ _
 
-/-- Every row of a list whose rows all `meet` has, for every `U` under the three hypotheses,
-soundness error at most `2^-128` at its target: `U.rom` for `Classical128`, `U.qrom` for
-`Qrom128`. -/
-theorem rows_secure (U : Unmodelled) (hR : RbrAsAnalysed U) (hQ : QromEnvelope U) (hC : RomEnvelope U)
-    (rows : List Row) (h : rows.all Row.meets = true) :
-    ∀ r ∈ rows, (r.target = .classical128 → U.rom r ≤ Frac.twoNeg 128)
-      ∧ (r.target = .qrom128 → U.qrom r ≤ Frac.twoNeg 128) := by
-  intro r hr
-  have hm : r.meets = true := List.all_eq_true.mp h r hr
-  have hs := Row.soundness_le_of_meets hm
-  have hok : r.shapeOk = true := by
-    unfold Row.meets at hm
-    simp only [Bool.and_eq_true] at hm
-    exact hm.1
-  have hrbr := hR r hok
-  refine ⟨fun ht => ?_, fun ht => ?_⟩
-  · have hs' : classicalRomEnvelope r.rbr ≤ Frac.twoNeg 128 := by
-      simpa [Row.soundness, ht] using hs
-    exact Frac.le_trans (hC r _ hrbr) hs'
-  · have hs' : qromEnvelope r.challengeRounds r.rbr ≤ Frac.twoNeg 128 := by
-      simpa [Row.soundness, ht] using hs
-    exact Frac.le_trans (hQ r _ hrbr) hs'
+/-- **`Row.openingSound_of_meets`.** A row that meets its target has the verifier statement:
+`binPcs_pow_opening_sound` at the row's shape, then the round count
+(`binPcsSoundnessErrorPow_le_rounds_mul_rbr`), the claim count, and the row's
+round-by-round level. -/
+theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound := by
+  intro N hN wTable claims hK hclLen laneEvals ringP pEvalOf Tsum Gring wEval trueP hT0 hTfin
+    hGring hGdeg hGsum baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  intro p S AllCoins AllCoinsPow accPow
+  have hpow := binPcs_pow_opening_sound r.shape r.powBits r.credit r.credit_le N hN wTable claims
+    hclLen laneEvals ringP pEvalOf Tsum Gring wEval trueP hT0 hTfin hGring hGdeg hGsum
+    baseFoldAccepts merkleCollision hbf hfalse hnocoll
+  have hbridge := binPcsSoundnessErrorPow_le_rounds_mul_rbr r.shape r.credit claims.length
+  have hrbr : binPcsRbrErrorPow r.shape r.credit claims.length ≤ Frac.twoNeg (r.openingBits + 8) := by
+    rw [← Row.rbrBits_eq]
+    exact Frac.le_trans (binPcsRbrErrorPow_mono_claims r.shape r.credit hK) (Row.rbr_le_of_meets h)
+  exact Frac.le_trans hpow (Frac.le_trans hbridge
+    (rounds_mul_twoNeg _ r.openingBits (Row.rounds_le_256_of_meets h) _ hrbr))
 
-/-- The three hypotheses are jointly satisfiable: the accounting itself, with the envelopes at it,
-meets them (so `rows_secure` is not vacuous). It is not a model of the opening. -/
-def Unmodelled.accounting : Unmodelled :=
-  ⟨Row.rbr, fun r => qromEnvelope r.challengeRounds r.rbr, fun r => classicalRomEnvelope r.rbr⟩
+/-- **`rows_opening_sound`.** Every row of a list whose rows all `meet` has the verifier
+statement `Row.OpeningSound`. -/
+theorem rows_opening_sound (rows : List Row) (h : rows.all Row.meets = true) :
+    ∀ r ∈ rows, r.OpeningSound :=
+  fun r hr => Row.openingSound_of_meets (List.all_eq_true.mp h r hr)
 
-theorem accounting_satisfies :
-    RbrAsAnalysed .accounting ∧ QromEnvelope .accounting ∧ RomEnvelope .accounting :=
-  ⟨fun _ _ => Frac.le_refl _,
-   fun _ _ h => Dsig.Spine.qromEnvelope_mono (Nat.le_refl _) h,
-   fun _ _ h => Dsig.Spine.classicalRomEnvelope_mono h⟩
+end Opening
 
-#assert_std_axioms rows_secure accounting_satisfies
+#assert_std_axioms Row.openingSound_of_meets rows_opening_sound
 
 end Dsig.ConcreteSecurity.BinPcsPlan

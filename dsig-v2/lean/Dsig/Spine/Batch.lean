@@ -927,6 +927,65 @@ def wf (p : BinPcsSpec) : Prop :=
 
 end BinPcsSpec
 
+/-- Shape of a `BinPcs` opening (`BinPcsParams::new_with_schedule`, `crates/dsig-binfield/src/pcs.rs`):
+rate `2^-logInvRate`, a fold per stage (`folds`, stage `0` first), `2^finalVars` final
+coefficients, and the query count. The opening's model below (`BCIKS20_UniqueDecodingBaseFoldSound`,
+`binPcs_opening_sound`) reads the shape through `wordVars`, `totalFolds` (the BaseFold sum-check
+rounds, one fold challenge each), `d0` and `numFibers` (the stage-`0` fibers the queries index).
+A `BinPcsSpec` is the uniform-fold instance `BinPcsSpec.toShape`. -/
+structure BinPcsShape where
+  bitVars : Nat
+  logInvRate : Nat
+  folds : List Nat
+  finalVars : Nat
+  queries : Nat
+  deriving DecidableEq, Repr
+
+namespace BinPcsShape
+
+def wordVars (s : BinPcsShape) : Nat := s.bitVars - 6
+def totalFolds (s : BinPcsShape) : Nat := s.wordVars - s.finalVars
+def d0 (s : BinPcsShape) : Nat := s.wordVars + s.logInvRate
+def numFibers (s : BinPcsShape) : Nat := 2 ^ (s.d0 - s.folds.headD 0)
+/-- `eta`, `alpha`, a round per variable of the ring-switching and BaseFold sum-checks, one per
+tree, and the query challenge (`BinPcsParams::challenge_rounds_of` without grinding). -/
+def challengeRounds (s : BinPcsShape) : Nat := 4 + 2 * s.wordVars + s.folds.length
+
+end BinPcsShape
+
+namespace BinPcsSpec
+
+/-- The fold schedule `BinPcsParams::new` builds: `numTrees` stages of `fold`, the last one taking
+what remains of `totalFolds`. -/
+def schedule (p : BinPcsSpec) : List Nat :=
+  p.fold0 :: (if p.numTrees ≤ 1 then [] else
+    List.replicate (p.numTrees - 2) p.fold ++ [p.totalFolds - p.fold * (p.numTrees - 1)])
+
+/-- The uniform-fold shape: `schedule` and `2^6` final coefficients (`FINAL_VARS`). -/
+@[coe] def toShape (p : BinPcsSpec) : BinPcsShape := ⟨p.bitVars, p.logInvRate, p.schedule, 6, p.queries⟩
+
+instance : Coe BinPcsSpec BinPcsShape := ⟨toShape⟩
+
+theorem toShape_wordVars (p : BinPcsSpec) : (p : BinPcsShape).wordVars = p.wordVars := rfl
+theorem toShape_totalFolds (p : BinPcsSpec) : (p : BinPcsShape).totalFolds = p.totalFolds := rfl
+theorem toShape_d0 (p : BinPcsSpec) : (p : BinPcsShape).d0 = p.d0 := rfl
+theorem toShape_numFibers (p : BinPcsSpec) : (p : BinPcsShape).numFibers = p.numFibers := rfl
+
+/-- The schedule has `numTrees` stages and folds `totalFolds` variables, as `BinPcsParams::new`
+checks, so the shape's challenge rounds are the spec's. -/
+theorem schedule_length (p : BinPcsSpec) (h : 1 ≤ p.numTrees) : p.schedule.length = p.numTrees := by
+  unfold schedule
+  split
+  · simp; omega
+  · simp; omega
+
+theorem toShape_challengeRounds (p : BinPcsSpec) (h : 1 ≤ p.numTrees) :
+    (p : BinPcsShape).challengeRounds = p.challengeRounds := by
+  show 4 + 2 * p.wordVars + p.schedule.length = 4 + 2 * p.wordVars + p.numTrees
+  rw [schedule_length p h]
+
+end BinPcsSpec
+
 /-- Combined high-variable equality weight `Σ_{i < K} η^i eq(z_{i,hi}, y)` (`pcs.rs:745`). -/
 def combinedHiWeight (wordVars : Nat) (claims : List (Claim BinExt320)) (η : BinExt320) (y : Nat) :
     BinExt320 :=
@@ -939,13 +998,15 @@ def combinedProverLane (K : Nat) (laneEvals : Nat → Nat → BinExt320) (η : B
 
 /-- **Named hypothesis (`[BCIKS20, Thm. 1.4]`, unique-decoding fold correlated agreement).**
 When a committed stage-0 oracle `f₀` and prover evaluation claim `pEval ≠ P~(r')` enter lockstep
-BaseFold on `totalFolds` folding steps at initial subspace dimension `d0` and rate `2^-logInvRate`
+BaseFold on `totalFolds` folding steps, grouped into stages by the shape's `folds`, at initial
+subspace dimension `d0` and rate `2^-logInvRate`
 (analysed strictly inside Johnson at `δ = (1 - ρ) / 2`, `proximityRadius_strictly_inside_johnson`),
 either the degree-2 BaseFold sumcheck errs (`≤ 2 · totalFolds / 2^320`), a folding step hits the
 `[BCIKS20, Thm. 1.4]` correlated-agreement exceptional set (`≤ totalFolds · 2^d0 / 2^320`), or at
 most fraction `(2^logInvRate + 1) / 2^(logInvRate + 1)` of stage-0 fibers pass fold-consistency and
-final-codeword verification (`fiber_queries_bad_le`), up to a Merkle collision (`merkleCollision`). -/
-def BCIKS20_UniqueDecodingBaseFoldSound (p : BinPcsSpec)
+final-codeword verification (`fiber_queries_bad_le`), up to a Merkle collision (`merkleCollision`).
+The fibers are those of stage `0`, `numFibers = 2^(d0 - folds[0])`. -/
+def BCIKS20_UniqueDecodingBaseFoldSound (p : BinPcsShape)
     (baseFoldAccepts : List BinExt320 → BinExt320 → List BinExt320 → List Nat → Bool)
     (trueP : List BinExt320 → BinExt320) (merkleCollision : Prop) : Prop :=
   ∀ (rPrime : List BinExt320) (pEval : BinExt320),
@@ -967,9 +1028,9 @@ def binPcsFieldSize : Nat := 2 ^ 320
 theorem binPcsFieldSize_pos : 0 < binPcsFieldSize := two_pow_pos 320
 
 /-- Exact rational upper bound on the total interactive soundness error of `BinPcs.verify`
-(summing across all challenge rounds) for `numClaims` claims on `p : BinPcsSpec`:
+(summing across all challenge rounds) for `numClaims` claims on `p : BinPcsShape`:
 `(numClaims - 1 + 319 + 2 · wordVars + totalFolds · (2 + 2^d0)) / 2^320 + ((2^r + 1) / 2^(r + 1))^queries`. -/
-def binPcsSoundnessError (p : BinPcsSpec) (numClaims : Nat) : Frac :=
+def binPcsSoundnessError (p : BinPcsShape) (numClaims : Nat) : Frac :=
   ⟨numClaims - 1 + 319 + 2 * p.wordVars + p.totalFolds * (2 + 2 ^ p.d0),
     2 ^ 320, two_pow_pos 320⟩ + (binPcsAgreement p.logInvRate) ^ p.queries
 
@@ -980,7 +1041,7 @@ def binPcsSoundnessError (p : BinPcsSpec) (numClaims : Nat) : Frac :=
 * each degree-2 sumcheck round: `2 / 2^320`,
 * query + `[BCIKS20]` correlated-agreement round (`sum_bits(q · per_query_bits, mca_bits)`):
   `((2^logInvRate + 1) / 2^(logInvRate + 1))^queries + 2^d0 / 2^320`. -/
-def binPcsRbrError (p : BinPcsSpec) (numClaims : Nat) : Frac :=
+def binPcsRbrError (p : BinPcsShape) (numClaims : Nat) : Frac :=
   let tBatch : Frac := ⟨numClaims - 1, binPcsFieldSize, binPcsFieldSize_pos⟩
   let tAlpha : Frac := ⟨319, binPcsFieldSize, binPcsFieldSize_pos⟩
   let tSc : Frac := ⟨2, binPcsFieldSize, binPcsFieldSize_pos⟩
@@ -998,7 +1059,7 @@ private theorem frac_mk_le_iff {n d : Nat} (hd : 0 < d) (b : Frac) :
     (⟨n, d, hd⟩ : Frac) ≤ b ↔ n * b.den ≤ b.num * d := Iff.rfl
 
 /-- Full interactive `BinPcs` verifier predicate over coins `(η, α, rPrime, rFold, qIdx)`. -/
-def binPcsVerifyAt (_p : BinPcsSpec) (claims : List (Claim BinExt320))
+def binPcsVerifyAt (_p : BinPcsShape) (claims : List (Claim BinExt320))
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List BinExt320 → UniPoly BinExt320)
     (pEvalOf : BinExt320 → BinExt320 → List BinExt320 → BinExt320)
@@ -1018,12 +1079,12 @@ theorem getD_eq_getElem_claim (claims : List (Claim BinExt320)) {i : Nat} (hi : 
   rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some]
 
 /-- **`binPcs_opening_sound` (`theorem-chain.md` P0 #4).**
-For any `BinPcsSpec` `p`, committed `GF2_64` word table `wTable`, `claims` of length `K` on
+For any `BinPcsShape` `p`, committed `GF2_64` word table `wTable`, `claims` of length `K` on
 `6 + p.wordVars` variables, and any prover strategy `(laneEvals, ringP, pEvalOf, baseFoldAccepts)`:
 if any claim in `claims` fails on `committedBitTable wTable` and no Merkle collision occurs, then
 the fraction of verifier coin tuples `((η, α), (rPrime, (rFold, qIdx)))` on which `binPcsVerifyAt`
 accepts is at most `binPcsSoundnessError p K`. -/
-theorem binPcs_opening_sound (p : BinPcsSpec) (wTable : Nat → GF2_64)
+theorem binPcs_opening_sound (p : BinPcsShape) (wTable : Nat → GF2_64)
     (claims : List (Claim BinExt320))
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (laneEvals : Nat → Nat → BinExt320)
@@ -1309,7 +1370,7 @@ Composes `Coprocessor` soundness contracts directly with `binPcs_opening_sound` 
 if any coprocessor's relation fails on `committedBitTable wTable`, `binPcsVerifyAt` accepts on at
 most `binPcsSoundnessError p (allClaims cops).length` of the verifier coin space (up to a Merkle
 collision). -/
-theorem spine_binPcs_sound (p : BinPcsSpec) (wTable : Nat → GF2_64)
+theorem spine_binPcs_sound (p : BinPcsShape) (wTable : Nat → GF2_64)
     (cops : List (Coprocessor BinExt320))
     (contract : ∀ c ∈ cops, (∀ cl ∈ c.claims, cl.Holds (committedBitTable wTable)) → c.relation)
     (failed : ∃ c ∈ cops, ¬ c.relation)
@@ -1475,7 +1536,7 @@ private theorem frac_max_tree_mono (a b c q m₁ m₂ : Frac) (hm : m₁ ≤ m�
 
 /-- Monotonicity of `binPcsRbrError` in `bitVars` for fixed `(logInvRate, fold, queries)`. -/
 theorem binPcsRbrError_mono_bitVars {b₁ b₂ r f q K : Nat} (h : b₁ ≤ b₂) :
-    binPcsRbrError ⟨b₁, r, f, q⟩ K ≤ binPcsRbrError ⟨b₂, r, f, q⟩ K := by
+    binPcsRbrError (BinPcsSpec.mk b₁ r f q) K ≤ binPcsRbrError (BinPcsSpec.mk b₂ r f q) K := by
   have hd0 : (BinPcsSpec.mk b₁ r f q).d0 ≤ (BinPcsSpec.mk b₂ r f q).d0 :=
     Nat.add_le_add_right (Nat.sub_le_sub_right h 6) r
   have hd : (⟨2 ^ (BinPcsSpec.mk b₁ r f q).d0, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤
@@ -1510,7 +1571,7 @@ private theorem frac_le_max_tree (a b c q m : Frac) :
     (Frac.le_trans (frac_le_max_right c (q + m))
       (frac_le_max_right (Frac.max a b) (Frac.max c (q + m))))
 
-theorem le_binPcsRbrError_mca (p : BinPcsSpec) (numClaims : Nat) :
+theorem le_binPcsRbrError_mca (p : BinPcsShape) (numClaims : Nat) :
     (⟨2 ^ p.d0, binPcsFieldSize, binPcsFieldSize_pos⟩ : Frac) ≤ binPcsRbrError p numClaims :=
   frac_le_max_tree _ _ _ _ _
 
@@ -1615,7 +1676,7 @@ theorem infeasible_binPcs_qrom128_from_60 (bitVars queries : Nat) (h60 : 60 ≤ 
   exact Frac.not_le_of_lt (of_decide_eq_true qrom_floor_check) (Frac.le_trans henvFloor hle)
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Spine.binPcs_opening_sound | axioms: std | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
+info: [IACR-AUDIT PASS] Dsig.Spine.binPcs_opening_sound | axioms: std | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsShape.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
 [IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: std | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
