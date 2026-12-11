@@ -1,13 +1,16 @@
 //! Binary-tower Keccak GKR verifier and committed PCS discharge verifier.
 
+use dsig_binfield::ext::dot;
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams};
-use dsig_binfield::poly::eq_table;
+use dsig_binfield::poly::{eq_table, mle_eval};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 
-use crate::layers::ChiGate;
-use crate::layout::{ROW_VARS, Variant};
-use crate::proof::{GkrProof, layer_shape, top_len};
-use crate::prover::{BatchCommitProof, bind_params, combine_claims, combine_halves};
+use crate::layer::{Claim, Shape, iota_shift, layer_shape, verify_layer};
+use crate::layout::{ROW_VARS, STATE_BITS, Variant};
+use crate::proof::{GkrProof, bottom_rounds, boundary_len};
+use crate::prover::{
+    BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, first_claim, layer_rcs,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boundary {
@@ -28,7 +31,15 @@ pub enum GkrError {
     InstanceCount,
     ProofShape,
     CommitmentMismatch,
+    /// Layer `layer`'s product polynomial does not project to its claim.
+    Product { layer: usize },
+    /// Layer `layer`'s sum-checks do not end at its sent values.
+    Layer { layer: usize },
+    /// The input reduction does not end at its sent values.
+    Input,
+    /// The hiding variant's main sum-check ([`crate::zk`]).
     MainSumcheck { layer: usize },
+    /// The hiding variant's wiring sum-check ([`crate::zk`]).
     Wiring { layer: usize },
     Batch,
     Blinding,
@@ -44,19 +55,22 @@ impl core::fmt::Display for GkrError {
 impl std::error::Error for GkrError {}
 
 fn check_shape(variant: Variant, log_instances: usize, proof: &GkrProof) -> Result<(), GkrError> {
-    let rounds = variant.gkr_rounds();
+    let shape = Shape::new(log_instances, variant.mixed());
+    let (a, b, c, _) = layer_shape(shape);
     let ok = proof.variant == variant
         && proof.log_instances as usize == log_instances
-        && proof.top.len() == top_len(variant)
-        && proof.layers.len() == rounds
-        && proof.layers.iter().zip((1..=rounds).rev()).all(|(lp, l)| {
-            (lp.main.len(), lp.finals.len(), lp.wiring.len(), lp.below.len()) == layer_shape(variant, log_instances, l)
-        });
+        && proof.top.len() == boundary_len(variant)
+        && proof.layers.len() == variant.gkr_rounds()
+        && proof.layers.iter().all(|lp| (lp.product.len(), lp.packs.len(), lp.positions.len()) == (a, b, c))
+        && proof.bottom.len() == 2 * bottom_rounds(shape)
+        && proof.below.len() == boundary_len(variant);
     if ok { Ok(()) } else { Err(GkrError::ProofShape) }
 }
 
 /// Verify a batch of `num_instances` permutations against an explicit `boundary_statement`
-/// (absorbed before squeezing the initial GKR point) and return the boundary bit-table claims.
+/// (absorbed before squeezing the initial GKR point) and return the boundary bit-table claims:
+/// `[Output, Input]`, or `[Output, Midpoint, Midpoint, Input]` when checkpointed (the first two
+/// at the top point, the last two at the bottom point).
 #[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
 pub fn verify(
     variant: Variant,
@@ -71,9 +85,8 @@ pub fn verify(
     let log_instances = num_instances.trailing_zeros() as usize;
     check_shape(variant, log_instances, proof)?;
     let mixed = variant.mixed();
-    let m = variant.log_halves(log_instances);
-    let n = ROW_VARS + m;
-    let rounds = variant.gkr_rounds();
+    let shape = Shape::new(log_instances, mixed);
+    let n = ROW_VARS + log_instances + mixed as usize;
 
     bind_params(transcript, variant, log_instances, boundary_statement);
     let r0 = transcript.challenge_exts(n);
@@ -88,85 +101,50 @@ pub fn verify(
         claims.push(BoundaryClaim { table: Boundary::Output, point: r0.clone(), value: proof.top[0] });
     }
 
-    let mut claim = if mixed { combine_halves(&proof.top, r0[n - 1]) } else { proof.top[0] };
-    let mut point = r0;
-
-    for (lp, l) in proof.layers.iter().zip((1..=rounds).rev()) {
-        let (rx, rb) = point.split_at(ROW_VARS);
-        let ej_r = eq_table(rx);
-        let iota = if variant == Variant::Keccak24 {
-            let mut v = dsig_field::keccak::RC[l - 1];
-            let mut s = BinExt::ZERO;
-            while v != 0 {
-                s ^= ej_r[v.trailing_zeros() as usize];
-                v &= v - 1;
-            }
-            s
-        } else {
-            ChiGate::iota_eval(l - 1, mixed, variant == Variant::TurboShake12, &ej_r, rb)
-        };
-        let mut cur = claim ^ iota;
-
-        // Replay Gruen's degree-2 main sumcheck: `m` instance rounds (`rb`), then `11` row rounds (`rx`).
-        let mut rho_b = Vec::with_capacity(m);
-        let mut rho_x = Vec::with_capacity(ROW_VARS);
-        let mut chunks = lp.main.chunks_exact(2);
-        for &r_t in rb {
-            let c = chunks.next().unwrap();
-            let (c1, c2) = (c[0], c[1]);
-            let c0 = cur ^ (r_t * (c1 ^ c2));
-            transcript.absorb_ext(b"keccak-gkr/main", c);
-            let x = transcript.challenge_ext();
-            cur = c0 ^ (x * (c1 ^ (x * c2)));
-            rho_b.push(x);
-        }
-        for &r_t in rx {
-            let c = chunks.next().unwrap();
-            let (c1, c2) = (c[0], c[1]);
-            let c0 = cur ^ (r_t * (c1 ^ c2));
-            transcript.absorb_ext(b"keccak-gkr/main", c);
-            let x = transcript.challenge_ext();
-            cur = c0 ^ (x * (c1 ^ (x * c2)));
-            rho_x.push(x);
-        }
-
-        transcript.absorb_ext(b"keccak-gkr/finals", &lp.finals);
-        if cur != ChiGate::eval(lp.finals[0], lp.finals[1], lp.finals[2]) {
-            return Err(GkrError::MainSumcheck { layer: l });
-        }
-
-        let gamma = transcript.challenge_ext();
-        let mut wclaim = combine_claims(&lp.finals, gamma);
-        let mut ru = Vec::with_capacity(ROW_VARS);
-        for c in lp.wiring.chunks_exact(2) {
-            let (c0, c2) = (c[0], c[1]);
-            let c1 = wclaim ^ c2;
-            transcript.absorb_ext(b"keccak-gkr/wire", c);
-            let x = transcript.challenge_ext();
-            wclaim = c0 ^ (x * (c1 ^ (x * c2)));
-            ru.push(x);
-        }
-        transcript.absorb_ext(b"keccak-gkr/below", &lp.below);
-        let h = if mixed { rho_b[rho_b.len() - 1] } else { BinExt::ONE };
-        let val_below = if l == 1 && mixed { combine_halves(&lp.below, h) } else { lp.below[0] };
-        let ej_rho = eq_table(&rho_x);
-        let eu = eq_table(&ru);
-        if wclaim != ChiGate::wiring_eval(&ej_rho, &eu, gamma) * val_below {
-            return Err(GkrError::Wiring { layer: l });
-        }
-        point = ru.into_iter().chain(rho_b).collect();
-        claim = val_below;
+    let mut claim = first_claim(&r0, shape, combine_halves(&proof.top, r0[n - 1]));
+    for (lp, l) in proof.layers.iter().zip((1..=variant.gkr_rounds()).rev()) {
+        claim.value ^= iota_shift(&claim, &layer_rcs(variant, l));
+        claim = verify_layer(shape, &claim, lp, transcript).map_err(|bad_product| {
+            if bad_product { GkrError::Product { layer: l } } else { GkrError::Layer { layer: l } }
+        })?;
     }
 
-    let bottom = &proof.layers[rounds - 1].below;
+    let point = verify_inputs(shape, mixed, &claim, &proof.bottom, &proof.below, transcript)?;
     if mixed {
-        let p = point[..n - 1].to_vec();
-        claims.push(BoundaryClaim { table: Boundary::Midpoint, point: p.clone(), value: bottom[1] });
-        claims.push(BoundaryClaim { table: Boundary::Input, point: p, value: bottom[0] });
-    } else {
-        claims.push(BoundaryClaim { table: Boundary::Input, point, value: bottom[0] });
+        claims.push(BoundaryClaim { table: Boundary::Midpoint, point: point.clone(), value: proof.below[1] });
     }
+    claims.push(BoundaryClaim { table: Boundary::Input, point, value: proof.below[0] });
     Ok(claims)
+}
+
+/// The verifier's side of the input reduction: the point of the `Input` (and `Midpoint`) claim.
+fn verify_inputs(
+    shape: Shape,
+    mixed: bool,
+    claim: &Claim,
+    rounds: &[BinExt],
+    below: &[BinExt],
+    t: &mut BinTranscript,
+) -> Result<Vec<BinExt>, GkrError> {
+    let rest = if mixed { &claim.point[..shape.y_vars - 1] } else { &claim.point[..] };
+    let mut value = claim.value;
+    let mut rho = Vec::with_capacity(rounds.len() / 2);
+    for c in rounds.chunks_exact(2) {
+        let (c0, c2) = (c[0], c[1]);
+        let c1 = value ^ c2;
+        t.absorb_ext(LABEL_INPUT_ROUND, c);
+        let x = t.challenge_ext();
+        value = c0 ^ x * (c1 ^ x * c2);
+        rho.push(x);
+    }
+    t.absorb_ext(LABEL_INPUT_VALUES, below);
+    let h = if mixed { *claim.point.last().expect("segment") } else { BinExt::ONE };
+    let w_at = dot(&claim.weights, &eq_table(&rho[..ROW_VARS])[..STATE_BITS]);
+    let mu_at = mle_eval(&claim.mu, &rho[ROW_VARS..]);
+    if value != w_at * mu_at * combine_halves(below, h) {
+        return Err(GkrError::Input);
+    }
+    Ok(rho.into_iter().chain(rest.iter().copied()).collect())
 }
 
 /// Verify a committed `BatchCommitProof` at the mandatory 128-bit QROM (`t = 2^64`) target against

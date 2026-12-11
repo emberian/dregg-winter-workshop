@@ -1,7 +1,7 @@
 //! GPU vs CPU differential tests across small and multi-stage sizes. Without a Vulkan GPU every
 //! test prints "skipped: no Vulkan device" and returns; with `DSIG_VULKAN_REQUIRE_GPU=1` it fails instead.
 
-use dsig_binfield::BinTranscript;
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::State;
@@ -12,7 +12,7 @@ use dsig_keccak_gkr::Variant;
 use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS};
 use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
 use dsig_vulkan::keccak::TraceOutputs;
-use dsig_vulkan::{Device, Error, cpu, gkr};
+use dsig_vulkan::{Device, Error, cpu};
 
 fn gpu(test: &str) -> Option<Device> {
     match Device::open() {
@@ -58,38 +58,33 @@ fn keccak_trace_matches_cpu_and_prover() {
 }
 
 #[test]
-fn gkr_chi_round_matches_cpu_and_the_prover_message() {
+fn gkr_chi_round_matches_cpu() {
     let Some(dev) = gpu("gkr_chi_round") else { return };
+    let mut rng = SplitMix64::new(12);
     for (variant, log) in [(Variant::Keccak24, 7usize), (Variant::TurboShake12, 8), (Variant::Keccak24, 6)] {
         let n = 1usize << log;
         let rounds = variant.gkr_rounds();
         let inp = states(n, 7 + log as u64);
-        let t0 = BinTranscript::new(b"dsig-vulkan/gkr-diff");
-        let mut tp = t0.clone();
-        let (_, proof) = dsig_keccak_gkr::prove(variant, b"boundary", &inp, &mut tp);
-        let mut tv = t0.clone();
-        let point = gkr::initial_point(variant, log, b"boundary", &mut tv);
+        let point: Vec<BinExt> = (0..11 + log).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
         let (rx, rb) = point.split_at(11);
 
         let resident = dev.keccak_trace_resident(variant, &inp).unwrap();
-        let gpu_sums = dev.gkr_chi_round(&resident, rounds - 1, rx, rb).unwrap();
         let cpu_trace = cpu::keccak_trace_bitsliced(variant, &inp).unwrap();
         assert_eq!(dev.download_trace(&resident).unwrap(), cpu_trace);
-        let cpu_sums = cpu::gkr_chi_round(&cpu_trace, n, rounds + 1, rounds - 1, rx, rb).unwrap();
-        assert_eq!(gpu_sums, cpu_sums, "{variant:?} log={log}");
-        assert!(gkr::check_first_round(&proof, &gpu_sums), "{variant:?} log={log}: GPU round disagrees with the prover");
-        for layer in [0, rounds / 2] {
-            assert_eq!(dev.gkr_chi_round(&resident, layer, rx, rb).unwrap(), cpu::gkr_chi_round(&cpu_trace, n, rounds + 1, layer, rx, rb).unwrap());
+        for layer in [0, rounds / 2, rounds - 1] {
+            let gpu_sums = dev.gkr_chi_round(&resident, layer, rx, rb).unwrap();
+            let cpu_sums = cpu::gkr_chi_round(&cpu_trace, n, rounds + 1, layer, rx, rb).unwrap();
+            assert_eq!(gpu_sums, cpu_sums, "{variant:?} log={log} layer={layer}");
         }
 
         let mut bad = inp.clone();
         bad[n / 3][4] ^= 1 << 17;
         let bad_trace = dev.keccak_trace_resident(variant, &bad).unwrap();
-        let bad_sums = dev.gkr_chi_round(&bad_trace, rounds - 1, rx, rb).unwrap();
-        assert!(!gkr::check_first_round(&proof, &bad_sums), "{variant:?} log={log}: tampered trace accepted");
+        let good = dev.gkr_chi_round(&resident, rounds - 1, rx, rb).unwrap();
+        assert_ne!(dev.gkr_chi_round(&bad_trace, rounds - 1, rx, rb).unwrap(), good, "{variant:?} log={log}: a changed trace");
     }
     let small = dev.keccak_trace_resident(Variant::Keccak24, &states(32, 1)).unwrap();
-    let pt = vec![dsig_binfield::BinExt::ONE; 16];
+    let pt = vec![BinExt::ONE; 16];
     assert!(matches!(dev.gkr_chi_round(&small, 0, &pt[..11], &pt[11..]), Err(Error::Shape(_))));
 }
 
