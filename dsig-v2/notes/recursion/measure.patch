@@ -1,0 +1,289 @@
+--- a/dsig-v2/crates/dsig-field/src/opcount.rs
++++ b/dsig-v2/crates/dsig-field/src/opcount.rs
+@@ -45,3 +45,72 @@
+ 
+ /// Whether counting is compiled in.
+ pub const ENABLED: bool = cfg!(feature = "opcount");
++
++#[cfg(all(feature = "opcount", feature = "std"))]
++static LAST: [core::sync::atomic::AtomicU64; OPS.len()] = [const { core::sync::atomic::AtomicU64::new(0) }; OPS.len()];
++
++#[cfg(feature = "opcount")]
++static CHAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++#[cfg(feature = "opcount")]
++static ABS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++#[cfg(feature = "opcount")]
++static ABSB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++#[cfg(feature = "opcount")]
++static LASTX: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
++
++/// Lane-V: one `GF(2^320)` (or other) challenge squeezed.
++#[inline(always)]
++pub fn note_challenge() {
++    #[cfg(feature = "opcount")]
++    CHAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++}
++
++/// Lane-V: one absorb call of `n` payload bytes.
++#[inline(always)]
++pub fn note_absorb(n: usize) {
++    #[cfg(feature = "opcount")]
++    {
++        ABS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++        ABSB.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
++    }
++    #[cfg(not(feature = "opcount"))]
++    let _ = n;
++}
++
++/// Lane-V measurement copy only: print the operations since the previous mark.
++pub fn mark(label: &str) {
++    #[cfg(all(feature = "opcount", feature = "std"))]
++    {
++        let now = snapshot();
++        let mut d = [0u64; OPS.len()];
++        for i in 0..OPS.len() {
++            let prev = LAST[i].swap(now[i], core::sync::atomic::Ordering::Relaxed);
++            d[i] = now[i].wrapping_sub(prev);
++        }
++        let x = [CHAL.load(core::sync::atomic::Ordering::Relaxed), ABS.load(core::sync::atomic::Ordering::Relaxed), ABSB.load(core::sync::atomic::Ordering::Relaxed)];
++        let mut dx = [0u64; 3];
++        for i in 0..3 {
++            dx[i] = x[i].wrapping_sub(LASTX[i].swap(x[i], core::sync::atomic::Ordering::Relaxed));
++        }
++        std::eprintln!(
++            "[ops] {label:<34} extmul {:>9} extscal {:>9} extsq {:>7} basemul {:>9} clmul {:>10} p12 {:>7} p24 {:>6} chal {:>6} absorbs {:>6} absorbed_bytes {:>8}",
++            d[0], d[1], d[2], d[3], d[4], d[5], d[6], dx[0], dx[1], dx[2]
++        );
++    }
++    #[cfg(not(all(feature = "opcount", feature = "std")))]
++    let _ = label;
++}
++
++/// Lane-V measurement copy only: start counting from now without printing.
++pub fn mark_reset() {
++    #[cfg(all(feature = "opcount", feature = "std"))]
++    {
++        let now = snapshot();
++        for i in 0..OPS.len() {
++            LAST[i].store(now[i], core::sync::atomic::Ordering::Relaxed);
++        }
++        LASTX[0].store(CHAL.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
++        LASTX[1].store(ABS.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
++        LASTX[2].store(ABSB.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
++    }
++}
+--- a/dsig-v2/crates/dsig-binfield/src/transcript.rs
++++ b/dsig-v2/crates/dsig-binfield/src/transcript.rs
+@@ -26,21 +26,25 @@
+ 
+     #[inline]
+     pub fn absorb(&mut self, label: &[u8], data: &[u8]) {
++        dsig_field::opcount::note_absorb(data.len());
+         self.0.absorb(label, data);
+     }
+ 
+     #[inline]
+     pub fn absorb_gf64(&mut self, label: &[u8], values: &[GF2_64]) {
++        dsig_field::opcount::note_absorb(8 * values.len());
+         self.0.absorb_field(label, values);
+     }
+ 
+     #[inline]
+     pub fn absorb_ext(&mut self, label: &[u8], values: &[BinExt]) {
++        dsig_field::opcount::note_absorb(40 * values.len());
+         self.0.absorb_field(label, values);
+     }
+ 
+     #[inline]
+     pub fn absorb_digest(&mut self, label: &[u8], digest: &Digest) {
++        dsig_field::opcount::note_absorb(digest.len());
+         self.0.absorb_digest(label, digest);
+     }
+ 
+@@ -58,11 +62,15 @@
+     /// A uniform element of `GF(2^320)` (every 320-bit string is canonical, zero rejection).
+     #[inline]
+     pub fn challenge_ext(&mut self) -> BinExt {
++        dsig_field::opcount::note_challenge();
+         self.0.challenge()
+     }
+ 
+     #[inline]
+     pub fn challenge_exts(&mut self, count: usize) -> Vec<BinExt> {
++        for _ in 0..count {
++            dsig_field::opcount::note_challenge();
++        }
+         self.0.challenges(count)
+     }
+ 
+--- a/dsig-v2/crates/dsig-binfield/src/pcs.rs
++++ b/dsig-v2/crates/dsig-binfield/src/pcs.rs
+@@ -1693,6 +1693,8 @@
+         return Err(BinPcsError::Shape);
+     }
+     bind_pcs_statement(params, commitment, claims, t)?;
++    dsig_field::opcount::mark("pcs: bind statement");
++    eprintln!("[ops] pcs: params word_vars {} rate 2^-{} folds {:?} final_vars {} queries {} pow {}", params.word_vars, params.log_inv_rate, params.fold_schedule, params.final_vars, params.queries, params.pow_bits);
+     let total_folds = params.word_vars - params.final_vars;
+     let n_stages = params.fold_schedule.len();
+     if proof.lane_evals.len() != claims.len()
+@@ -1713,6 +1715,7 @@
+             return Err(BinPcsError::RingSwitch);
+         }
+     }
++    dsig_field::opcount::mark("pcs: lane evals");
+ 
+     let eta = t.challenge_ext();
+     let alpha = t.challenge_ext();
+@@ -1738,6 +1741,7 @@
+         sigma ^= pows[k].mul_gf64(GF2_64(ck));
+     }
+ 
++    dsig_field::opcount::mark("pcs: ring-switch sigma");
+     // Replay Ring-Switching sumcheck.
+     let mut r_prime = Vec::with_capacity(params.word_vars);
+     for &[c0, c2] in &proof.ring_sumcheck {
+@@ -1747,6 +1751,7 @@
+         sigma = c0 ^ (r * (c1 ^ (r * c2)));
+         r_prime.push(r);
+     }
++    dsig_field::opcount::mark("pcs: ring sumcheck rounds");
+     t.absorb_ext(b"binpcs/p_eval", &[proof.p_eval]);
+     let frob = RingFrobCoeffs::new(&pows);
+     let mut w_eval = BinExt::ZERO;
+@@ -1756,6 +1761,7 @@
+     if sigma != proof.p_eval * w_eval {
+         return Err(BinPcsError::RingSumcheck);
+     }
++    dsig_field::opcount::mark("pcs: ring W eval (frob)");
+ 
+     // Replay BaseFold sumcheck and inner commitments.
+     let mut fold_challenges = Vec::with_capacity(total_folds);
+@@ -1774,6 +1780,7 @@
+             t.absorb_digest(b"binpcs/inner_root", &proof.inner_roots[stage_idx]);
+         }
+     }
++    dsig_field::opcount::mark("pcs: fold sumcheck rounds+roots");
+     t.absorb_ext(b"binpcs/final", &proof.final_coeffs);
+ 
+     // Check final BaseFold sumcheck claim against `final_coeffs` and `eq(r_prime, (fold_challenges, .))`.
+@@ -1793,6 +1800,7 @@
+     if cur_claim != eq_prefix * final_mle {
+         return Err(BinPcsError::BaseFoldSumcheck);
+     }
++    dsig_field::opcount::mark("pcs: final absorb+final check");
+ 
+     // Verify optional pre-query `[HKKTW26]` PoW grinding or external consensus PoW before sampling queries.
+     match external_pow {
+@@ -1819,6 +1827,7 @@
+         }
+     }
+ 
++    dsig_field::opcount::mark("pcs: pow");
+     // Evaluate `final_coeffs` on its `2^(final_vars + log_inv_rate)` subspace `U^(total_folds)` to check final queries.
+     let d0 = params.word_vars + params.log_inv_rate;
+     let subs = Subspaces::new(d0, params.word_vars);
+@@ -1852,9 +1861,11 @@
+ 
+     // Sample and verify query chains across all Merkle trees.
+     let top_fiber_bits = d0 - params.fold_schedule[0];
++    dsig_field::opcount::mark("pcs: final codeword fft");
+     let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+     queries.sort_unstable();
+     queries.dedup();
++    dsig_field::opcount::mark("pcs: query sampling");
+ 
+     let mut step_offset = 0usize;
+     let mut d_cur = d0;
+@@ -1915,9 +1926,12 @@
+             }
+         }
+ 
++        dsig_field::opcount::mark(&format!("pcs: stage {stage_idx} leaves+fold (k={k_fold})"));
++        eprintln!("[ops] pcs: stage {stage_idx} distinct queries {} width {} height {} siblings {}", stage_queries.len(), width, height, op.siblings.len());
+         if root_from_opening(height, &leaf_digests, &op.siblings).as_ref() != Some(&expected_root) {
+             return Err(BinPcsError::Merkle { tree: stage_idx });
+         }
++        dsig_field::opcount::mark(&format!("pcs: stage {stage_idx} merkle nodes"));
+ 
+         if stage_idx + 1 < n_stages {
+             let next_fold = params.fold_schedule[stage_idx + 1];
+--- a/dsig-v2/crates/dsig-slab/src/slab.rs
++++ b/dsig-v2/crates/dsig-slab/src/slab.rs
+@@ -402,8 +402,13 @@
+         if opening.commitment != self.commitment {
+             return Err(OpeningError::Commitment);
+         }
++        dsig_field::opcount::mark("slab: claims before batch (prev)");
++        eprintln!("[ops] slab: {} claims into the batch, bit_vars {}", self.claims.len(), self.layout.bit_vars());
+         let claims = consolidated(&self.claims, opening.batch.as_ref(), t)?;
+-        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
++        dsig_field::opcount::mark("slab: claim batch");
++        let r = pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t);
++        dsig_field::opcount::mark("pcs: tail");
++        Ok(r?)
+     }
+ 
+     /// Check the one opening using an external consensus PoW payload.
+--- a/panzk/crates/panzk-zkvm/src/sem_vm.rs
++++ b/panzk/crates/panzk-zkvm/src/sem_vm.rs
+@@ -2217,24 +2217,38 @@
+             });
+         }
+ 
++        let sponge = match shape.hash_log_instances { Some(lh) => Some(self.sponge_co(layout, lh)?), None => None };
++        let mul_co = match shape.intmul_log_n {
++            Some(lm) => Some(IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
++                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?),
++            None => None,
++        };
++        dsig_field::opcount::mark("sem: build coprocessors (setup)");
+         sv.run_co("entry", &entry_co, &inner.entry, t)?;
++        dsig_field::opcount::mark("co: entry");
+         sv.run_co("regions", &regions_co, &inner.regions, t)?;
++        dsig_field::opcount::mark("co: regions");
+         if let (Some(co), Some(p)) = (&arena_link, &inner.arena_link) {
+             sv.run_co("arena_link", co, p, t)?;
++            dsig_field::opcount::mark("co: arena_link");
+         }
+-        if let (Some(lh), Some(kp)) = (shape.hash_log_instances, &inner.keccak) {
+-            sv.run_co("keccak", &self.sponge_co(layout, lh)?, kp, t)?;
++        if let (Some(kc), Some(kp)) = (&sponge, &inner.keccak) {
++            sv.run_co("keccak", kc, kp, t)?;
++            dsig_field::opcount::mark("co: keccak sponge");
+         }
+         if let (Some(co), Some(p)) = (&hash_link, &inner.hash_link) {
+             sv.run_co("hash_link", co, p, t)?;
++            dsig_field::opcount::mark("co: hash_link");
+         }
+-        if let (Some(lm), Some(p)) = (shape.intmul_log_n, &inner.intmul) {
+-            let mul_co = IntMulCo::new(layout, "intmul", IntMulMode::General { log_n: lm })
+-                .map_err(|e| SemVmError::Layout(format!("intmul: {e:?}")))?;
+-            sv.run_co("intmul", &mul_co, p, t)?;
++        if let (Some(mc), Some(p)) = (&mul_co, &inner.intmul) {
++            sv.run_co("intmul", mc, p, t)?;
++            dsig_field::opcount::mark("co: intmul");
+         }
+         sv.run_co("exec_link", &exec_co, &inner.exec_link, t)?;
+-        sv.run_co("wiring", &wiring_co, &inner.wiring, t)
++        dsig_field::opcount::mark("co: exec_link");
++        let r = sv.run_co("wiring", &wiring_co, &inner.wiring, t);
++        dsig_field::opcount::mark("co: wiring");
++        r
+     }
+ 
+     /// Prove a transparent `BinPcs` (`SPO1` [`SlabOpening`]) proof from an assembled table.
+@@ -2278,10 +2292,12 @@
+         let shape = &proof.trace_shape;
+         self.validate_shape(shape, false)?;
+         let layout = self.build_plain_layout(shape)?;
++        dsig_field::opcount::mark("sem: validate shape + layout");
+         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+         let stmt_bytes = self.statement_bytes(stmt, shape);
+         let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
+             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
++        dsig_field::opcount::mark("sem: bind statement+root");
+         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
+         sv.finish(&proof.opening, &mut t)
+             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
