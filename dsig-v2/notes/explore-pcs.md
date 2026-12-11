@@ -339,8 +339,8 @@ Historical 32-byte prototype measurements on a 32-core EPYC build server (`--rel
 fold of 3, `2^6` final coefficients, no grinding. Under its accounting, which does not change here
 (unique-decoding radius, `2^64` query budget, `Classical128` and `Qrom128`), the shape is now
 chosen per size and target by a calculator and a rule, written to a table, and pinned in Lean.
-`BinPcsParams::for_target` still returns the legacy shape; switching it to the table is a separate
-step, because it changes every digest pinned to today's bytes.
+`BinPcsParams::for_target` returns the table's row (since the flip, below); the old shape stays
+only as the explicit `BinPcsParams::new(_, 2, 3, _)`.
 
 **Code.** `src/accounting.rs`: the accounting and the expected-size helpers, shared by the
 transparent and the hiding opening (`zk_basefold.rs` carried its own copy of the constants and of
@@ -529,6 +529,99 @@ at least 0.34 bits below. Its trace parameters (`ZkBaseFoldTraceParams`) depend 
 and `num_masks` and were not enumerated. Making it table-driven too would key the table by
 `(code_word_vars, pad_vars, num_trees, profile)`; not done here.
 
+### Deployed: `for_target` reads the table
+
+`BinPcsParams::for_target(bit_vars, target)` is `from_row` of the table's row (`BinPcsError::Size`
+outside it; the comparison-only `Conventional128` takes the `Classical128` row's shape and sizes
+its queries conventionally). Removed: `DEFAULT_LOG_INV_RATE`, `DEFAULT_FOLD`, `from_plan` (now
+`for_target`), `is_legacy_uniform`. `descriptor()` always carries the whole shape (grinding, final
+size, schedule) and the slab and sheetpan's in-circuit recorder always bind it; before, they bound
+it only for shapes other than the old uniform one, to keep that shape's transcript bytes, which no
+deployed shape has any more (sheetpan's shape was never uniform, so its bytes are unchanged).
+`canonical()` is the row for a table shape, else the accounting's count for the explicit schedule.
+
+Moved with it: the slab (and so `sem_vm` transparent), the Keccak GKR, Twist's committed opening,
+`dsig-agg`'s batch, `dsig-ring-switch`'s `bitz_bridge` (data and mask tables). Not moved:
+`ZkPcsParams::qrom_128` keeps `BinPcsParams::new(_, 2, 3, Qrom128)`: `zk_pcs` folds to `2^6` only
+and has no grinding, so a row's query count, credited with grinding, would undercount it. The
+hiding `sem_vm` mode (`ZkBaseFold`) and Akita (its own `Ring71` opening) do not use `BinPcs`; the
+four hiding digests below are unchanged. Nothing downstream sized buffers from the old shape:
+the proof is self-describing (`BinPcsProof::from_bytes`) and every consumer takes its parameters
+from `for_target`. No protocol label changed: wherever a `BinPcs` opening is verified, the
+parameters are a function of `(bit_vars, target)` that both sides compute, and the slab binds
+the descriptor in full.
+
+Tests run after the flip (all pass): `dsig-binfield --lib -- pcs_plan:: pcs::tests zk_pcs::` (29,
+with `comparison-params`), `--test proof_decode` (2), `--test zk_bitpcs` (3), `--test
+lean_binpcs_plan` (1); `dsig-twist --lib -- tests::` (35, including the committed opening's
+binding test; its pinned digest covers the PIOP proof only and is unchanged);
+`dsig-keccak-gkr --test gkr -- committed_gkr_plus_binpcs_end_to_end` (1); `dsig-slab --test slab`
+filtered to the three opening tests (3); `dsig-ring-switch --test seam` (3) and `--lib` filtered to
+`bitz_opening_roundtrip`, `regression_*`, `masked_round_is_simulatable` (4); `dsig-agg --lib --
+batch::` (1); `panzk-zkvm --test sem_vm_v2` filtered to `scenario1_*` and `trap_outcome_*` (2).
+
+[measured] `sem_vm_bus_profile`, before and after built from the same source (HEAD `5b92e2c9`,
+then the flip's six files), `--release`, `-C target-cpu=native`, on bb2 (EPYC Milan), interleaved,
+least of 3 (prove and verify are each the least over the three runs; phases are those of the
+fastest run), `DSIG_SLAB_TRACE=1`:
+
+| workload | target | thr | table | proof B before -> after | change | opening B before -> after | q | prove ms | verify ms | digest |
+|---|---|---|---|---|---|---|---|---|---|---|
+| tree10 | c | 8 | 2^24 | 509,259 -> 318,441 | -37.5% | 481,986 -> 291,168 | 284 -> 210 | 287.3 -> 293.1 | 2.70 -> 4.60 | af254aa9 -> 540c59b5 |
+| tree10 | c | 1 | 2^24 | 509,259 -> 318,441 | -37.5% | 481,986 -> 291,168 | 284 -> 210 | 281.7 -> 342.8 | 2.50 -> 2.30 | af254aa9 -> 540c59b5 |
+| tree10 | qrom | 8 | 2^24 | 641,813 -> 416,079 | -35.2% | 614,540 -> 388,806 | 390 -> 308 | 263.5 -> 308.7 | 3.00 -> 6.70 | 94bae33d -> f2df86d3 |
+| tree10 | qrom | 1 | 2^24 | 641,813 -> 416,079 | -35.2% | 614,540 -> 388,806 | 390 -> 308 | 279.0 -> 349.7 | 3.00 -> 2.70 | 94bae33d -> f2df86d3 |
+| tree13 | c | 8 | 2^27 | 764,551 -> 491,303 | -35.7% | 733,558 -> 460,310 | 284 -> 205 | 1507.5 -> 1547.3 | 8.40 -> 7.70 | ec4cb715 -> c1dac461 |
+| tree13 | c | 1 | 2^27 | 764,551 -> 491,303 | -35.7% | 733,558 -> 460,310 | 284 -> 205 | 2278.5 -> 3093.9 | 3.40 -> 3.10 | ec4cb715 -> c1dac461 |
+| tree13 | qrom | 8 | 2^27 | 971,355 -> 666,485 | -31.4% | 940,362 -> 635,492 | 390 -> 306 | 1455.3 -> 1553.8 | 9.60 -> 3.90 | 07b6c49c -> d05f15c0 |
+| tree13 | qrom | 1 | 2^27 | 971,355 -> 666,485 | -31.4% | 940,362 -> 635,492 | 390 -> 306 | 2272.0 -> 3148.7 | 4.10 -> 3.80 | 07b6c49c -> d05f15c0 |
+| merkle512 | c | 8 | 2^23 | 503,755 -> 354,345 | -29.7% | 406,006 -> 256,596 | 284 -> 254 | 698.3 -> 637.9 | 6.10 -> 6.00 | 4a4f574f -> 02d4cc07 |
+| merkle512 | c | 1 | 2^23 | 503,755 -> 354,345 | -29.7% | 406,006 -> 256,596 | 284 -> 254 | 583.3 -> 639.3 | 6.00 -> 5.80 | 4a4f574f -> 02d4cc07 |
+| merkle512 | qrom | 8 | 2^23 | 606,261 -> 419,829 | -30.8% | 508,512 -> 322,080 | 390 -> 308 | 678.0 -> 698.1 | 6.60 -> 16.90 | 291bb84c -> b76f42ac |
+| merkle512 | qrom | 1 | 2^23 | 606,261 -> 419,829 | -30.8% | 508,512 -> 322,080 | 390 -> 308 | 582.9 -> 677.2 | 6.40 -> 6.80 | 291bb84c -> b76f42ac |
+| merkle4096 | c | 8 | 2^26 | 743,907 -> 504,035 | -32.2% | 634,998 -> 395,126 | 284 -> 189 | 2262.5 -> 2267.5 | 15.80 -> 8.10 | bb5b5969 -> 676d89fc |
+| merkle4096 | c | 1 | 2^26 | 743,907 -> 504,035 | -32.2% | 634,998 -> 395,126 | 284 -> 189 | 4529.5 -> 5502.9 | 6.90 -> 7.90 | bb5b5969 -> 676d89fc |
+| merkle4096 | qrom | 8 | 2^26 | 935,911 -> 648,789 | -30.7% | 827,002 -> 539,880 | 390 -> 306 | 2058.7 -> 2314.8 | 17.60 -> 19.10 | a7b4a8d1 -> 41c362cd |
+| merkle4096 | qrom | 1 | 2^26 | 935,911 -> 648,789 | -30.7% | 827,002 -> 539,880 | 390 -> 306 | 4492.6 -> 4938.2 | 7.60 -> 7.70 | a7b4a8d1 -> 41c362cd |
+
+| workload | target | thr | commit ms | coprocessors ms | claim batch ms | open ms |
+|---|---|---|---|---|---|---|
+| tree10 | c | 8 | 43.0 -> 58.0 | 128.2 -> 103.4 | 38.4 -> 39.3 | 64.6 -> 82.8 |
+| tree10 | c | 1 | 67.5 -> 94.4 | 96.4 -> 95.3 | 35.1 -> 30.3 | 73.3 -> 109.2 |
+| tree10 | qrom | 8 | 37.2 -> 55.7 | 102.0 -> 110.7 | 43.7 -> 39.5 | 71.6 -> 93.4 |
+| tree10 | qrom | 1 | 67.2 -> 94.3 | 95.5 -> 95.4 | 32.9 -> 30.2 | 74.0 -> 116.3 |
+| tree13 | c | 8 | 199.9 -> 259.1 | 596.8 -> 528.4 | 270.8 -> 278.6 | 374.5 -> 416.9 |
+| tree13 | c | 1 | 574.0 -> 861.6 | 812.2 -> 803.9 | 262.3 -> 259.8 | 566.1 -> 1106.4 |
+| tree13 | qrom | 8 | 196.8 -> 254.6 | 570.2 -> 513.1 | 274.0 -> 280.6 | 348.3 -> 439.7 |
+| tree13 | qrom | 1 | 579.1 -> 867.3 | 804.1 -> 811.2 | 263.7 -> 256.9 | 561.8 -> 1150.0 |
+| merkle512 | c | 8 | 31.9 -> 18.7 | 583.4 -> 527.2 | 32.8 -> 32.7 | 38.4 -> 54.0 |
+| merkle512 | c | 1 | 39.8 -> 39.1 | 487.5 -> 488.5 | 18.2 -> 18.2 | 32.7 -> 82.9 |
+| merkle512 | qrom | 8 | 29.8 -> 27.9 | 569.2 -> 551.6 | 34.6 -> 35.0 | 32.8 -> 78.0 |
+| merkle512 | qrom | 1 | 35.3 -> 57.9 | 487.9 -> 485.0 | 18.1 -> 18.3 | 32.2 -> 105.1 |
+| merkle4096 | c | 8 | 131.1 -> 240.3 | 1659.9 -> 1483.8 | 200.0 -> 201.1 | 236.6 -> 307.9 |
+| merkle4096 | c | 1 | 310.2 -> 835.0 | 3745.2 -> 3782.8 | 153.7 -> 153.5 | 287.7 -> 699.5 |
+| merkle4096 | qrom | 8 | 143.7 -> 180.7 | 1475.8 -> 1600.3 | 193.4 -> 197.5 | 213.3 -> 279.7 |
+| merkle4096 | qrom | 1 | 274.6 -> 427.0 | 3748.2 -> 3794.9 | 154.3 -> 151.9 | 283.5 -> 531.9 |
+
+Hiding mode (`zk`, `Everyday80`), digest and bytes before = after: `tree 10` `508a2d70`, 628,982 B;
+`tree 13` `52d43652`, 1,559,318 B; `merkle 512` `007148ee`, 1,168,934 B; `merkle 4096` `8f7aa26f`,
+3,020,438 B.
+
+Grinding inside the opening, the nonce search alone at these rows' bits (64 transcripts, mean /
+largest ms, same box and build):
+
+| bits | 8 threads | 1 thread |
+|---|---|---|
+| 18 | 6.7 / 28 | 26 / 128 |
+| 20 | 25 / 84 | 115 / 428 |
+| 22 | 87 / 388 | 480 / 2049 |
+
+The rows at these sizes grind 18 bits (`2^24`, and `2^23` QROM), 20 (`2^23` and `2^26` classical)
+and 22 (`2^26` QROM, `2^27`). The rule priced the prover at 8 threads only; at one thread grinding
+is most of the opening's increase (`tree 13`: open 566 -> 1106 ms, of which ~480 ms is the 22-bit
+search) and the commit at rates 1/8 and 1/16 the rest (`merkle 4096` classical, rate 1/16: commit
+310 -> 835 ms). A single-threaded deployment would want a table chosen at one thread.
+
 ### Lean
 
 The opening's model in `Dsig/Spine/Batch.lean` is stated over `BinPcsShape` (rate, a fold per
@@ -536,7 +629,7 @@ stage, final size, queries); the uniform-fold `BinPcsSpec` of `BinPcsParams::new
 `BinPcsSpec.toShape` (`[3,3,3,3,1]`, final 6 at `2^25`). `BCIKS20_UniqueDecodingBaseFoldSound`,
 `binPcs_opening_sound`, `binPcsSoundnessError_le_rounds_mul_rbr` and, in `BinPcsBridge.lean`,
 `binPcs_pow_opening_sound` (the opening with grinding: joint grinding words and coins) take any
-shape; the legacy theorems (`deployed_binPcs_{classical,qrom}128_{sound,opening_sound}`, the
+shape; the uniform-instance theorems (`uniform_binPcs_{classical,qrom}128_{sound,opening_sound}`, the
 grinding rows, `sheetpan_binPcs_pow_opening_sound`) are those at the legacy instances, with
 unchanged statements.
 
