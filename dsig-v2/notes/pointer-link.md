@@ -544,8 +544,8 @@ What is left per entry is the index sum-check's later rounds (35-44 ns on the EP
 M2: dense folds of field tables), one lane pass over the part and the target claim's lane pass in
 the slab's batch. These three are dense for a reason: the sum-check's factors are field-valued
 (`access` carries `eq(tau_k, u) mu_p`, and `M` is a `gamma`- and `tau_b`-compression), so the
-regions' small-value engine (section 7) does not apply past round 0. Only sparsity helps, and
-round 0 uses it.
+regions' small-value engine (section 7) does not apply: neither factor is a bit. What helps is
+that `access` is sparse, and round 0 uses that.
 
 `sem_vm` (`DSIG_SLAB_TRACE=1`, sum of the proof's links, median of 5; bb2 load 13-27, so totals
 move within noise):
