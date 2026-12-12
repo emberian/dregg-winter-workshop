@@ -67,7 +67,7 @@ use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, Sim
 use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
-use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, StaticTarget};
+use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
@@ -196,7 +196,7 @@ pub enum SemVmError {
 // ------------------------------------------------------------------------------------------------
 
 /// Canonical magic for Lean-emitted `SemVm` region books.
-pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB5";
+pub const SEM_BOOK_MAGIC: [u8; 4] = *b"SVB6";
 
 /// Magic of a Lean-emitted entry layout (`SemVmRegionsEmit.encodeSemEntry`).
 pub const SEM_ENTRY_MAGIC: [u8; 4] = *b"SVE1";
@@ -224,49 +224,52 @@ pub const ENTRY_ARENAHASH_OBLIVIOUS_SHA256: &str = "2b01a7f375fdd6c254b42667f97b
 
 /// Lean-emitted `SVB3` region books (`PanZk.Zkvm.SemVmRegionsEmit.allSemBookArtifacts`).
 pub const RECURSIVE_TREE_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/recursive_tree.sembook");
-pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "c1a7d16aba927f954d5fe9d834c58f2af4e84033f05afe953827a41c272ef8bf";
+pub const RECURSIVE_TREE_SEMBOOK_SHA256: &str = "08ef94822d2ed4a40b08a657708b6af3e3e84345ed715fca13939ddcd43cf24c";
 
 pub const LAZY_MERKLE_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_loop.sembook");
-pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "f60645a0deef02befbfbec91738327c78f639fa087fe5e93d13ae00f2f950f07";
+pub const LAZY_MERKLE_LOOP_SEMBOOK_SHA256: &str = "cf0d37ae5d74b153aa490b06b097fe0c60c648a54f836f825fc7d0c2a87d9587";
 
 pub const DYNAMIC_DISPATCH_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/dynamic_dispatch.sembook");
-pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "92f6ccbb2006f2ac7f3f38ecb91c1a271c2cbb93344e6314ff3e7f92186e9a91";
+pub const DYNAMIC_DISPATCH_SEMBOOK_SHA256: &str = "7eecf7380abb85ab640076fedafe4d8b567d956de30ef2a35c29ca1b1eac43e7";
 
 pub const GUARDED_TRAP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/guarded_trap.sembook");
-pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "fb93d9ab0a3766011f7e2ebe859f0ca9f1a6a670a32001bd6b7d44b0cac2c446";
+pub const GUARDED_TRAP_SEMBOOK_SHA256: &str = "8a98376a0ef07c8dc34762b9ccf45911ed1b036e2f45c39540ddb7d4322e6c3e";
 
 pub const SKEWED_MULTI_REGION_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/skewed_multi_region.sembook");
-pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "f3c1ce7b965646706d1727096d25a515f84aa5b52b380f34622a47b36bbd1cc7";
+pub const SKEWED_MULTI_REGION_SEMBOOK_SHA256: &str = "a23929c790e9b77f861d31ad3a1ed2399614960cd5d51c147d29c199977ec7ff";
 
 pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/oblivious_branch_loop.sembook");
-pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "d76f593269eec893b3ead37a3baee0cc5819dff1e3d96d56251b466c8b74a008";
+pub const OBLIVIOUS_BRANCH_LOOP_SEMBOOK_SHA256: &str = "a6bccc7397126f3aa68815327e090c3eccd25907776f493116234f3e486c7441";
 
 pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/secret_trip_count.sembook");
-pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "4908f03ed1da8140a2666af36efe7d48169c473c8e0a807f080bb652720e2b78";
+pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "2e306e38085ea1661e92de4333fca386d175815bb3eed73783340e9524802739";
 
 pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
-pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "f545b2a98eab36ed20a8f267ed6a93599d0d2de78266a94030973bcce1f7ebcd";
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "580c17b45b273ad709c467c0d7f8b0a3962b5c5e11faba04e7b0e6a8208fded2";
 
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_adjacent.sembook");
-pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "28fe076ec59b86229827a29de41fdf7797d1779fbf05588aaf163a3c3e344a7b";
+pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "54144302e6df02fed0e5057028a4b0bd7b3a93e82e951eff401584abd200fc46";
 
 pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds_adjacent.sembook");
-pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "e9bf8380819d030525c6d974ac2dd617c7dc64e398d859068c10a41722ba5ae7";
+pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "52f80f5fbae00d1c49194768398dd4dc664bd8367f06c026521fbd1bd9f374c7";
 
 pub const PERM_CHAIN_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/perm_chain.sembook");
-pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "9e89cd322c9578abf9dd5194f831be3e1e1269f87942c655236d3fdfabe726db";
+pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "79a50b2eb363029d6b1764afb26d07bb9a38f58c323688c67fa7b00401d0e7ea";
 
 pub const LAZY_MERKLE_CARRIED_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_carried.sembook");
-pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "ac6560dc03bccc7320d6e62f17aaecd563ca931fb92b1b4af893c315c5333f9d";
+pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "ca5941e12586795f3007146040629b649d9a5dba9472b3acae9481c097e2d22d";
 
 pub const DIGEST50_CLIMB_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/digest50_climb.sembook");
-pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "ac66d86cf5e0b54db1af5303c0be04e9493407f734b9c7dcbc877af49112936f";
+pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "b143e5421809d0493cf5ad3c98d421728975378e343539774752d51d24bd6f53";
 
 pub const FC_BUTTERFLY_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly.sembook");
-pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "d01cf744c6b64021715def5000726728a4b6c21a979a778160bcba20b8bad6db";
+pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "8016476ebddc03d319bb156ac0ff66b315f9cb1972852bf21378a6257c62807c";
 
 pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly_rows.sembook");
-pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "63284e7e5c30186f09005e4ccdc60e759288205af86225633ed680f0acecdd81";
+pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "3f7940346b116fca544637da2b2bc5e4dfdfb407ca83faac3cdeba0fb08613f6";
+
+pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
+pub const STATIC_READS_SEMBOOK_SHA256: &str = "7f2138d0026684c3e8d7f5ea543e898465a6ed5ac4b6829aa06f865610cd1f4b";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -370,6 +373,32 @@ pub struct ArenaPort {
     pub snd_word: usize,
 }
 
+/// A static read (Lean `LookPort`): the record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out,
+/// status, carry..)` of a lane of region `src`, read in the reader's lane without a call. The lane
+/// is a fixed function of the reader's own row `u` in its region's table: row `u + s` or row `r`
+/// of `src`'s table ([`StaticTarget`]), certified by a static link of [`AdjacentLinkCo`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookPort {
+    pub en_word: usize,
+    pub src: usize,
+    /// A word pinned to `src`.
+    pub region_word: usize,
+    /// The oracle words: `arg0, arg1, fuel_in, ret0, fuel_out, status`, the carried inputs.
+    pub val_words: Vec<usize>,
+    pub target: StaticTarget,
+}
+
+impl LookPort {
+    /// The port's words in the record's order.
+    fn link_port(&self) -> LinkPort {
+        LinkPort {
+            en_word: self.en_word,
+            addr_word: None,
+            val_words: [self.en_word, self.region_word].into_iter().chain(self.val_words.iter().copied()).collect(),
+        }
+    }
+}
+
 /// Channel endpoint for one conditional 64-byte 1-block sponge hash `(en, in[0..8], out[0..4])`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HashOpPort {
@@ -402,6 +431,8 @@ pub enum SemEffect {
     /// one-block sponge), or a 25-word state to its `Keccak-p` permutation. Always performed; its
     /// instance is entry `u` of a companion table in lane `u`.
     HashAl { in_words: Vec<usize>, out_words: Vec<usize> },
+    /// A static read: oracles the read lane's record past `en, region`; disabled zeros.
+    Look(LookPort),
 }
 
 impl SemEffect {
@@ -411,6 +442,7 @@ impl SemEffect {
             SemEffect::Read(p) => Some(p.en_word),
             SemEffect::Alloc { en_word, .. } => Some(*en_word),
             SemEffect::Hash(h) => Some(h.en_word),
+            SemEffect::Look(p) => Some(p.en_word),
             SemEffect::Mul(_) | SemEffect::Field { .. } | SemEffect::HashAl { .. } => None,
         }
     }
@@ -425,6 +457,7 @@ impl SemEffect {
             SemEffect::Mul(m) => vec![m.lo_word, m.hi_word],
             SemEffect::Field { out_words, .. } => out_words.to_vec(),
             SemEffect::HashAl { out_words, .. } => out_words.clone(),
+            SemEffect::Look(p) => p.val_words.clone(),
         }
     }
 
@@ -442,6 +475,7 @@ impl SemEffect {
             SemEffect::Mul(m) => vec![m.a_word, m.b_word],
             SemEffect::Field { in_words, .. } => in_words.clone(),
             SemEffect::HashAl { in_words, .. } => in_words.clone(),
+            SemEffect::Look(p) => vec![p.en_word],
         }
     }
 
@@ -509,6 +543,9 @@ pub struct SemRegion {
     /// (`SemReg.compile_ports_sound`, `SemVmRefine.book_sound`); Rust checks their shape.
     pub exec_ports: Vec<LinkPort>,
     pub adj_ports: Vec<LinkPort>,
+    /// The static reads' ports, in the order of their [`SemEffect::Look`] effects (Lean
+    /// `CompiledSemRegion.staticPorts`).
+    pub static_ports: Vec<LinkPort>,
     pub arena_ports: Vec<LinkPort>,
     pub hash_ports: Vec<LinkPort>,
     pub aligned_ports: Vec<LinkPort>,
@@ -1212,39 +1249,51 @@ pub struct SemExecution {
     pub hash_ops: Vec<([u64; 8], [u64; 4])>,
 }
 
+/// A lane that has ended in a chain whose head is still running: it answered an adjacent call.
+struct EndedLane {
+    inputs: Vec<u64>,
+    record: Vec<u64>,
+    /// Its adjacent callee, among its region's pending lanes.
+    next: Option<usize>,
+    /// The row it was run as, when it made a static read (whose rows are relative to it).
+    read_at: Option<usize>,
+}
+
 /// The heap and records of a native execution in progress.
 struct ExecState {
     arena_words: Vec<u64>,
     arena_queries: Vec<(u64, [u64; 2])>,
     hash_ops: Vec<([u64; 8], [u64; 4])>,
+    /// Per region, its table so far: the lanes of every finished chain (a lane, its adjacent
+    /// callee, that one's, ...), one chain after another in the order their heads end, so that
+    /// every adjacent call is answered by the next lane. A row once laid out does not move.
     region_lane_inputs: Vec<Vec<Vec<u64>>>,
-    /// Per region and lane (in the order lanes end): the lane of its adjacent callee.
-    adj_next: Vec<Vec<Option<usize>>>,
-}
-
-/// A region's lanes laid out so that every adjacent call is answered by the next lane: the chains
-/// (a lane, its adjacent callee, that one's, ...) one after another, each from its head.
-fn chain_order(lanes: Vec<Vec<u64>>, next: &[Option<usize>]) -> Vec<Vec<u64>> {
-    let mut is_child = vec![false; lanes.len()];
-    for &c in next.iter().flatten() {
-        is_child[c] = true;
-    }
-    let mut lanes: Vec<Option<Vec<u64>>> = lanes.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(lanes.len());
-    for head in 0..lanes.len() {
-        if is_child[head] {
-            continue;
-        }
-        let mut i = Some(head);
-        while let Some(l) = i {
-            out.push(lanes[l].take().expect("a lane is in one chain"));
-            i = next[l];
-        }
-    }
-    out
+    /// The records of those lanes, which a static read reads.
+    region_records: Vec<Vec<Vec<u64>>>,
+    /// Per region, the ended lanes of chains whose head is still running.
+    pending: Vec<Vec<Option<EndedLane>>>,
 }
 
 impl ExecState {
+    /// Lay out a finished chain of region `k` from its head. A lane that made a static read ran
+    /// as the row its chain was predicted to start at plus its depth; it must land there.
+    fn lay_chain(&mut self, k: usize, head: EndedLane) -> Result<(), SemVmError> {
+        let mut cur = Some(head);
+        while let Some(l) = cur {
+            if l.read_at.is_some_and(|r| r != self.region_lane_inputs[k].len()) {
+                return Err(SemVmError::Execution(format!(
+                    "a lane of region {k} made a static read as row {} and was laid out at row {}",
+                    l.read_at.unwrap_or(0),
+                    self.region_lane_inputs[k].len()
+                )));
+            }
+            self.region_lane_inputs[k].push(l.inputs);
+            self.region_records[k].push(l.record);
+            cur = l.next.map(|i| self.pending[k][i].take().expect("a lane is in one chain"));
+        }
+        Ok(())
+    }
+
     /// The words of cell `cell`, recorded as an arena query.
     fn read_cell(&mut self, cell: u64) -> Result<[u64; 2], SemVmError> {
         let a = usize::try_from(cell)
@@ -1446,7 +1495,7 @@ impl SemVmProgram {
         if rd.take(4)? != SEM_BOOK_MAGIC {
             return Err(SemVmError::Codec);
         }
-        if rd.u32()? != 5 {
+        if rd.u32()? != 6 {
             return Err(SemVmError::Codec);
         }
         let book_name = rd.string()?;
@@ -1586,6 +1635,25 @@ impl SemVmProgram {
                         }
                         SemEffect::HashAl { in_words, out_words }
                     }
+                    7 => {
+                        let en = rd.word(wc)?;
+                        let src = rd.u32()?;
+                        let region_word = rd.word(wc)?;
+                        let n = rd.u32()?;
+                        if n.saturating_mul(4) > rd.b.len() - rd.pos {
+                            return Err(SemVmError::Codec);
+                        }
+                        let val_words = (0..n).map(|_| rd.word(wc)).collect::<Result<Vec<_>, _>>()?;
+                        let target = match rd.u8()? {
+                            0 => StaticTarget::Shift(rd.u32()?),
+                            1 => StaticTarget::Row(rd.u32()?),
+                            _ => return Err(SemVmError::Codec),
+                        };
+                        if val_words.len() < 6 || matches!(target, StaticTarget::Shift(0)) {
+                            return Err(SemVmError::InvalidProgram(format!("region '{name}': a static read of the wrong shape")));
+                        }
+                        SemEffect::Look(LookPort { en_word: en, src, region_word, val_words, target })
+                    }
                     _ => return Err(SemVmError::Codec),
                 };
                 effects.push(eff);
@@ -1601,6 +1669,12 @@ impl SemVmProgram {
             }
             let adj_ports = rd.ports(wc)?;
             check_ports(&adj_ports, false, record.len(), &name, "adjacent")?;
+            let static_ports = rd.ports(wc)?;
+            let looks: Vec<LinkPort> =
+                effects.iter().filter_map(|e| if let SemEffect::Look(p) = e { Some(p.link_port()) } else { None }).collect();
+            if static_ports != looks {
+                return Err(SemVmError::InvalidProgram(format!("'{name}': static ports differ from its static reads")));
+            }
             let arena_ports = rd.ports(wc)?;
             check_ports(&arena_ports, true, 2, &name, "arena")?;
             let hash_ports = rd.ports(wc)?;
@@ -1659,6 +1733,7 @@ impl SemVmProgram {
                 effects,
                 exec_ports,
                 adj_ports,
+                static_ports,
                 arena_ports,
                 hash_ports,
                 aligned_ports,
@@ -1676,13 +1751,22 @@ impl SemVmProgram {
         if rd.pos != bytes.len() {
             return Err(SemVmError::Codec);
         }
+        for r in &regions {
+            for e in &r.effects {
+                if let SemEffect::Look(p) = e
+                    && !regions.get(p.src).is_some_and(|s| s.record.len() == 2 + p.val_words.len())
+                {
+                    return Err(SemVmError::InvalidProgram(format!("'{}': a static read of a record of another width", r.name)));
+                }
+            }
+        }
         Self::new(book_name, regions, hash_kind, root_mode)
     }
 
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
         if sha256_hex(bytes) != expected_sha256 {
             return Err(SemVmError::InvalidProgram(format!(
-                "pinned Lean SVB4 book '{label}' SHA-256 mismatch"
+                "pinned Lean SVB6 book '{label}' SHA-256 mismatch"
             )));
         }
         Self::from_lean_book_bytes(bytes)
@@ -1790,6 +1874,13 @@ impl SemVmProgram {
         Self::from_pinned_sembook(FC_BUTTERFLY_ROWS_SEMBOOK, FC_BUTTERFLY_ROWS_SEMBOOK_SHA256, "fc_butterfly_rows")
     }
 
+    /// Lean `staticReadsBook`: a chain of rows carrying a state, and a chain whose row `u` reads
+    /// row `u + 1` of the first (a shift across regions) and its row `0` (a broadcast) without a
+    /// call.
+    pub fn embedded_static_reads() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(STATIC_READS_SEMBOOK, STATIC_READS_SEMBOOK_SHA256, "static_reads")
+    }
+
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
     /// optional pre-populated write-once `initial_arena` (pairs of words: cell `c` is words
     /// `2c, 2c + 1`; a hash record is the cells `p` and `p ^ 1`).
@@ -1810,7 +1901,8 @@ impl SemVmProgram {
             arena_queries: Vec::new(),
             hash_ops: Vec::new(),
             region_lane_inputs: vec![Vec::new(); self.regions.len()],
-            adj_next: vec![Vec::new(); self.regions.len()],
+            region_records: vec![Vec::new(); self.regions.len()],
+            pending: (0..self.regions.len()).map(|_| Vec::new()).collect(),
         };
         let (ret0, fuel_out, outcome) = self.exec_region(entry_region, arg0, arg1, fuel_limit, &mut st)?;
 
@@ -1828,9 +1920,9 @@ impl SemVmProgram {
         };
 
         let settled_root = if outcome == SemOutcome::Ok { post_root } else { pre_root };
+        debug_assert!(st.pending.iter().flatten().all(Option::is_none), "every chain is finished");
         let activation_counts = st.region_lane_inputs.iter().map(Vec::len).collect();
-        let region_lane_inputs: Vec<Vec<Vec<u64>>> =
-            st.region_lane_inputs.into_iter().zip(&st.adj_next).map(|(lanes, next)| chain_order(lanes, next)).collect();
+        let region_lane_inputs = st.region_lane_inputs;
         let statement = SemVmStatement {
             entry_region,
             arg0,
@@ -1855,9 +1947,12 @@ impl SemVmProgram {
 
     /// Run one enabled activation of `region_id` with every enabled effect performed, each call
     /// an activation of its own on an explicit stack of suspended lanes (so the depth of the
-    /// calls is bounded by memory, not by the thread's stack); every activation is recorded as a
-    /// lane of its region when it ends, with the lane of its adjacent callee ([`chain_order`] lays
-    /// them out). Returns `(ret0, fuel_out, status)`.
+    /// calls is bounded by memory, not by the thread's stack). A lane ends callee-first; a chain
+    /// (a lane, its adjacent callee, ...) is laid out in its region's table when its head ends
+    /// ([`ExecState::lay_chain`]). Each activation runs as a predicted row of that table: a
+    /// chain's head as the next free row when it starts, an adjacent callee as its caller's row
+    /// plus one; a static read reads the row its target names from that, which must already be
+    /// laid out. Returns `(ret0, fuel_out, status)`.
     fn exec_region(
         &self,
         region_id: u64,
@@ -1873,10 +1968,14 @@ impl SemVmProgram {
             stage: usize,
             /// The call this activation answers is adjacent.
             adj: bool,
-            /// The lane of this activation's adjacent callee, once it has ended.
+            /// The pending lane of this activation's adjacent callee, once it has ended.
             adj_child: Option<usize>,
+            /// The row of its region's table this activation runs as.
+            row: usize,
+            /// It made a static read.
+            read: bool,
         }
-        let open = |region_id: u64, inputs: &[u64], adj: bool| -> Result<Frame<'_>, SemVmError> {
+        let open = |region_id: u64, inputs: &[u64], adj: bool, row: usize| -> Result<Frame<'_>, SemVmError> {
             let region = self
                 .regions
                 .get(region_id as usize)
@@ -1884,14 +1983,20 @@ impl SemVmProgram {
             if inputs.len() != 4 + region.carry_words().len() {
                 return Err(SemVmError::Execution(format!("a call passes {} carried words to region {region_id}", inputs.len() - 4)));
             }
-            Ok(Frame { region_id: region_id as usize, region, words: region.lane_start(inputs), stage: 0, adj, adj_child: None })
+            Ok(Frame { region_id: region_id as usize, region, words: region.lane_start(inputs), stage: 0, adj, adj_child: None, row, read: false })
         };
-        let mut stack = vec![open(region_id, &[u64::MAX, arg0, arg1, fuel_in], false)?];
+        let head_row = |st: &ExecState, region_id: u64| st.region_lane_inputs.get(region_id as usize).map_or(0, Vec::len);
+        let mut stack = vec![open(region_id, &[u64::MAX, arg0, arg1, fuel_in], false, head_row(st, region_id))?];
         loop {
             let top = stack.last_mut().expect("an activation is running");
-            let (region, mut stage) = (top.region, top.stage);
-            let due = region.lane_advance(&mut top.words, &mut stage, &mut |eff, words| self.perform(eff, words, st))?;
+            let (region, mut stage, row) = (top.region, top.stage, top.row);
+            let mut read = false;
+            let due = region.lane_advance(&mut top.words, &mut stage, &mut |eff, words| {
+                read |= matches!(eff, SemEffect::Look(_));
+                self.perform(eff, words, row, st)
+            })?;
             top.stage = stage;
+            top.read |= read;
             if let Some(call) = due {
                 let SemEffect::Call(p) = &region.effects[call] else { unreachable!("only a call is left due") };
                 let w = &top.words;
@@ -1904,7 +2009,8 @@ impl SemVmProgram {
                     return Err(SemVmError::Execution("an adjacent call to another region".into()));
                 }
                 let adj = p.adj;
-                stack.push(open(callee, &inputs, adj)?);
+                let row = if adj { row + 1 } else { head_row(st, callee) };
+                stack.push(open(callee, &inputs, adj, row)?);
                 continue;
             }
             let done = stack.pop().expect("the finished activation");
@@ -1912,14 +2018,24 @@ impl SemVmProgram {
             let status = words[region.status_word];
             let outcome =
                 SemOutcome::from_u64(status).ok_or_else(|| SemVmError::Execution(format!("invalid status {status}")))?;
-            let lane = st.region_lane_inputs[done.region_id].len();
-            st.region_lane_inputs[done.region_id].push(region.lane_inputs(words));
-            st.adj_next[done.region_id].push(done.adj_child);
+            let lane = EndedLane {
+                inputs: region.lane_inputs(words),
+                record: region.record.iter().map(|&w| words[w]).collect(),
+                next: done.adj_child,
+                read_at: done.read.then_some(done.row),
+            };
             let ret = (words[region.ret0_word], words[region.fuel_out_word], outcome);
+            let pending = if done.adj {
+                st.pending[done.region_id].push(Some(lane));
+                Some(st.pending[done.region_id].len() - 1)
+            } else {
+                st.lay_chain(done.region_id, lane)?;
+                None
+            };
             match stack.last_mut() {
                 None => return Ok(ret),
                 Some(parent) => {
-                    if done.adj && parent.adj_child.replace(lane).is_some() {
+                    if done.adj && parent.adj_child.replace(pending.expect("an adjacent lane is pending")).is_some() {
                         return Err(SemVmError::Execution("a lane makes two adjacent calls".into()));
                     }
                     let vals = [ret.0, ret.1, ret.2 as u64];
@@ -1931,9 +2047,28 @@ impl SemVmProgram {
         }
     }
 
-    /// Perform one enabled effect of a lane: the values of its oracle words.
-    fn perform(&self, eff: &SemEffect, words: &[u64], st: &mut ExecState) -> Result<Vec<u64>, SemVmError> {
+    /// Perform one enabled effect of a lane that runs as row `row` of its region's table: the
+    /// values of its oracle words.
+    fn perform(&self, eff: &SemEffect, words: &[u64], row: usize, st: &mut ExecState) -> Result<Vec<u64>, SemVmError> {
         match eff {
+            SemEffect::Look(p) => {
+                let at = match p.target {
+                    StaticTarget::Shift(s) => row + s,
+                    StaticTarget::Row(r) => r,
+                };
+                let rec = st.region_records.get(p.src).and_then(|t| t.get(at)).ok_or_else(|| {
+                    SemVmError::Execution(format!("a static read of row {at} of region {} before it is laid out", p.src))
+                })?;
+                #[allow(unused_mut)]
+                let mut vals = rec[2..].to_vec();
+                #[cfg(test)]
+                if let Some((k, r, w, x)) = LOOK_LIE.with(|l| l.get())
+                    && (k, r) == (p.src, at)
+                {
+                    vals[w] ^= x;
+                }
+                Ok(vals)
+            }
             SemEffect::Call(_) => Err(SemVmError::Execution("a call is an activation of its own".into())),
             SemEffect::Read(p) => Ok(st.read_cell(words[p.addr_word])?.to_vec()),
             SemEffect::Alloc { cells, .. } => {
@@ -2300,17 +2435,48 @@ impl SemVmProgram {
         out
     }
 
-    /// The adjacent link of the active regions with adjacent ports.
+    /// The static links of the active regions: each region's adjacent ports against its next lane,
+    /// and its static reads, grouped by source region and target row, against the source's table
+    /// (another region's, or its own). A test may switch either kind off (`skip_check`).
     fn adjacent_co(&self, layout: &Layout, shape: &SemTraceShape) -> Result<Option<AdjacentLinkCo>, SemVmError> {
+        let seg_of = |k: usize| layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")));
         let mut hosts = Vec::new();
         for (k, (r, opt_lv)) in self.regions.iter().zip(&shape.region_lane_vars).enumerate() {
             let Some(lv) = *opt_lv else { continue };
-            if r.adj_ports.is_empty() {
+            let stride_vars = 6 + r.system.transparent_word_vars();
+            if !r.adj_ports.is_empty() && !skip_check("adjacent") {
+                hosts.push(AdjacentHost {
+                    seg: seg_of(k)?,
+                    lane_vars: lv,
+                    stride_vars,
+                    target: StaticTarget::Shift(1),
+                    source: None,
+                    record: r.record.clone(),
+                    ports: r.adj_ports.clone(),
+                });
+            }
+            if skip_check("static") {
                 continue;
             }
-            let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
-            let stride_vars = 6 + r.system.transparent_word_vars();
-            hosts.push(AdjacentHost { seg, lane_vars: lv, stride_vars, target: StaticTarget::Shift(1), source: None, record: r.record.clone(), ports: r.adj_ports.clone() });
+            let mut groups: Vec<(usize, StaticTarget, Vec<LinkPort>)> = Vec::new();
+            for e in &r.effects {
+                let SemEffect::Look(p) = e else { continue };
+                match groups.iter_mut().find(|g| g.0 == p.src && g.1 == p.target) {
+                    Some(g) => g.2.push(p.link_port()),
+                    None => groups.push((p.src, p.target, vec![p.link_port()])),
+                }
+            }
+            for (src, target, ports) in groups {
+                let source = if src == k {
+                    None
+                } else {
+                    let slv = shape.region_lane_vars.get(src).copied().flatten().ok_or_else(|| {
+                        SemVmError::Layout(format!("region {k} reads region {src}, which has no lanes"))
+                    })?;
+                    Some(StaticSource { seg: seg_of(src)?, lane_vars: slv, stride_vars: 6 + self.regions[src].system.transparent_word_vars() })
+                };
+                hosts.push(AdjacentHost { seg: seg_of(k)?, lane_vars: lv, stride_vars, target, source, record: self.regions[src].record.clone(), ports });
+            }
         }
         if hosts.is_empty() {
             return Ok(None);
@@ -2584,10 +2750,12 @@ impl SemVmProgram {
         if self.regions.iter().any(|r| r.field.is_some()) {
             return Err(SemVmError::InvalidProgram("the hiding mode proves no field rows".into()));
         }
-        // A hiding adjacent or aligned check needs its claims masked and its row sum-checks
-        // zero-knowledge (`notes/ports.md`); until then the hiding mode refuses them.
-        if self.regions.iter().any(|r| !r.adj_ports.is_empty() || !r.aligned_ports.is_empty() || r.record.len() != RECORD_WORDS) {
-            return Err(SemVmError::InvalidProgram("the hiding mode proves no adjacent or aligned ports and no carried inputs".into()));
+        // A hiding static (adjacent, static read) or aligned check needs its claims masked and its
+        // row sum-checks zero-knowledge (`notes/ports.md`); until then the hiding mode refuses them.
+        if self.regions.iter().any(|r| {
+            !r.adj_ports.is_empty() || !r.static_ports.is_empty() || !r.aligned_ports.is_empty() || r.record.len() != RECORD_WORDS
+        }) {
+            return Err(SemVmError::InvalidProgram("the hiding mode proves no adjacent ports, static reads or aligned ports and no carried inputs".into()));
         }
         Ok(())
     }
@@ -2858,8 +3026,8 @@ impl SemVmProgram {
             wide_exec_links.push(sp.run_co("wide_exec_link", &co, rng, t)?);
         }
         let adjacent = match self.adjacent_co(layout, shape)? {
-            Some(co) if !skip_check("adjacent") => Some(sp.run_co("adjacent_link", &co, rng, t)?),
-            _ => None,
+            Some(co) => Some(sp.run_co("adjacent_link", &co, rng, t)?),
+            None => None,
         };
         let perm = match self.perm_co(layout, shape)? {
             Some(co) if !skip_check("perm") => Some(sp.run_co("perm", &co, rng, t)?),
@@ -2912,7 +3080,7 @@ impl SemVmProgram {
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
         let exec_co = self.exec_link(layout, &entry, shape)?;
         let wide_cos = self.wide_exec_links(layout, &entry, shape)?;
-        let adjacent_co = self.adjacent_co(layout, shape)?.filter(|_| !skip_check("adjacent"));
+        let adjacent_co = self.adjacent_co(layout, shape)?;
         let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
@@ -3637,6 +3805,10 @@ impl Companion {
 #[cfg(test)]
 thread_local! {
     static SKIP_CHECK: core::cell::Cell<&'static str> = const { core::cell::Cell::new("") };
+    /// A test's lie in the native executor: every static read of row `.1` of region `.0` has word
+    /// `.2` of its values XORed with `.3`, and the run goes on from there (a forgery consistent
+    /// everywhere but at the static links).
+    static LOOK_LIE: core::cell::Cell<Option<(usize, usize, usize, u64)>> = const { core::cell::Cell::new(None) };
 }
 
 fn skip_check(name: &str) -> bool {
@@ -4390,6 +4562,80 @@ mod tests {
         st
     }
 
+    /// The static-reads book's answer, natively.
+    fn static_reads_ref(n: u64, s0: u64) -> u64 {
+        let mut s = vec![s0];
+        for i in 0..n.saturating_sub(1) {
+            let last = *s.last().unwrap();
+            s.push(last.rotate_right(7) ^ i.wrapping_add(0x9e37_79b9_7f4a_7c15));
+        }
+        (0..n).fold(0, |acc, u| acc ^ if u + 1 < n { s[(u + 1) as usize] } else { 0 } ^ (s0 << 3))
+    }
+
+    /// Run the static-reads book with a lie in the executor (`LOOK_LIE`).
+    fn static_reads_lie(prog: &SemVmProgram, n: u64, s0: u64, lie: (usize, usize, usize, u64)) -> SemExecution {
+        LOOK_LIE.with(|l| l.set(Some(lie)));
+        let e = prog.execute(0, n, s0, 1 << 30, [0; 4], vec![]);
+        LOOK_LIE.with(|l| l.set(None));
+        e.unwrap()
+    }
+
+    /// Static reads end to end: the reader's row `u` reads row `u + 1` of another region's table and
+    /// its row `0`, without a call. The answer is the reference's and it proves; a run whose reads
+    /// return another value of the named row (a state word of a shift read, of the broadcast, or
+    /// the fuel a read lane ended with), consistent everywhere else, is refused at the static
+    /// links and verifies with them switched off.
+    #[test]
+    fn static_reads_prove_and_refuse_lies_at_the_static_links() {
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let (n, s0) = (7u64, 0x0123_4567_89ab_cdefu64);
+        let exec = prog.execute(0, n, s0, 1 << 30, [0; 4], vec![]).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        assert_eq!(exec.statement.ret0, static_reads_ref(n, s0));
+        assert_eq!(exec.activation_counts, vec![1, n as usize, n as usize]);
+        prove_verify(&prog, &exec, "").unwrap();
+        let holds = |e: &SemExecution| {
+            for (k, r) in prog.regions.iter().enumerate() {
+                for (u, l) in e.region_lane_inputs[k].iter().enumerate() {
+                    assert!(r.system.eval_check(&r.jit.eval_1_vec(l)), "region {k} lane {u}: the lie keeps every lane's rows");
+                }
+            }
+        };
+        holds(&exec);
+        // The carried state is word 6 of a read's values; the fuel a lane ended with is word 4.
+        for (what, lie) in [("shift", (1, 3, 6, 1u64 << 40)), ("broadcast", (1, 0, 6, 1)), ("fuel_out", (1, 2, 4, 1 << 40))] {
+            let e = static_reads_lie(&prog, n, s0, lie);
+            assert_eq!(e.statement.outcome, SemOutcome::Ok, "{what}");
+            if what != "fuel_out" {
+                assert_ne!(e.statement.ret0, exec.statement.ret0, "{what}: the lie changes the answer");
+            }
+            holds(&e);
+            let err = prove_verify(&prog, &e, "").expect_err(what);
+            assert!(err.contains("adjacent_link"), "{what}: {err}");
+            prove_verify(&prog, &e, "static").unwrap_or_else(|x| panic!("{what}: without the static links the lie verifies: {x}"));
+        }
+    }
+
+    /// A static read names a lane that ran before its reader: a lane whose read claims its source
+    /// ended with less fuel than the reader has left (a lane that ran after it) fails its own rows,
+    /// so its proof is refused.
+    #[test]
+    fn a_static_read_names_a_lane_that_ran_before() {
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        // One row: its shift read is disabled and row 0 of the source exists.
+        let one = prog.execute(0, 1, 5, 1 << 30, [0; 4], vec![]).unwrap();
+        assert_eq!(one.statement.ret0, static_reads_ref(1, 5));
+        prove_verify(&prog, &one, "").unwrap();
+        // Lower the fuel row 2 of the source ended with, as row 1 of the reader reads it, below
+        // the reader's: bit 29 of `2^30 - k` is set.
+        let (n, s0) = (7u64, 9u64);
+        let lie = static_reads_lie(&prog, n, s0, (1, 2, 4, 1 << 29));
+        let rd = &prog.regions[2];
+        assert!(!rd.system.eval_check(&rd.jit.eval_1_vec(&lie.region_lane_inputs[2][1])), "the reader's fuel row refuses it");
+        let err = prove_verify(&prog, &lie, "").unwrap_err();
+        assert!(!err.contains("adjacent_link"), "{err}");
+    }
+
     /// Phase 1, end to end: a chain of rows carrying a 25-word state by adjacency, each permuting it
     /// by an aligned Keccak-p port. Its statement is right, it proves, and the two lies below are
     /// refused by the new checks and by nothing else (each forgery verifies with its check off).
@@ -4520,7 +4766,7 @@ mod tests {
         short[base_at + 4..base_at + 8].copy_from_slice(&((bx_len - 6) as u32).to_le_bytes());
         short.truncate(short.len() - 6);
         assert!(matches!(SemVmProgram::from_lean_book_bytes(&short), Err(SemVmError::Codec)));
-        // Verify all 8 Lean-emitted SVB4 region books load & validate cleanly.
+        // Verify all 8 Lean-emitted SVB6 region books load & validate cleanly.
         assert_eq!(SemVmProgram::embedded_recursive_tree().unwrap().regions.len(), 3);
         assert_eq!(SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256).unwrap().regions.len(), 1);
         let disp = SemVmProgram::embedded_dynamic_dispatch_book().unwrap();
@@ -4532,7 +4778,7 @@ mod tests {
         assert_eq!(SemVmProgram::embedded_secret_trip_count_oblivious().unwrap().regions.len(), 2);
         assert_eq!(sc.regions.len(), 1);
 
-        // Negative controls: truncated SVB4, bad magic, and tampered WPRG byte rejected.
+        // Negative controls: truncated SVB6, bad magic, and tampered WPRG byte rejected.
         assert!(SemVmProgram::from_lean_book_bytes(&GUARDED_TRAP_SEMBOOK[..GUARDED_TRAP_SEMBOOK.len() - 1]).is_err());
         let mut bad_magic = GUARDED_TRAP_SEMBOOK.to_vec();
         bad_magic[0] ^= 0xFF;

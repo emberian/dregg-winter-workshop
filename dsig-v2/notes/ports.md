@@ -275,3 +275,43 @@ slots, and the words between a small body and its aligned slot block).
 **Not built.** The `SemSrc` syntax for static links (a read of a record at a row fixed by the
 reader's own row, with its meaning in `evalSrc` and `book_sound_ports`), and the executor's layout
 of two regions so that lane `u` of one meets lane `u + s` of the other.
+
+## 11. Static reads in the program language (2026-12-11)
+
+A region reads a lane's record without calling it: `SP.look c src pos ncarry` (Lean `SOp.look`,
+`Effect.look`, `LookPort`; codec `SVB6`, effect tag 7 and a static-port list after the adjacent
+ports). `pos` is `StaticAt.shift s` (row `u + s` of `src`'s table for the reader's row `u`) or
+`StaticAt.row r` (a broadcast). Its values are the record's `arg0, arg1, fuel_in, ret0, fuel_out,
+status, carry..`.
+
+**Meaning.** To the region semantics a static read is a call that spends nothing: its reply is a
+record of region `src` that derives (`callRec` adds it to `Runs`' list, so `BookSem` derives it
+like a callee). A derivation is finite because an enabled read names a lane that ended with more
+fuel than its reader has at the read (one borrow scan per read, `FuelAfter`), and a call's reply
+`fuel_out` is at least the caller's later fuel; `book_sound` orders records by
+`derivMeasure r = (2^64 - fuel_out) 2^64 + fuel_in` (`compile_fuel_out`,
+`compile_calls_fuel_strict`). The compiler invariant `Inv` gained that fuel fact
+(`FuelAfter.mono`), which every existing region already met. `book_sound`'s statement is
+unchanged; `book_sound_ports` gains `StaticFact` (an enabled read of row `i` holds the record of
+row `pos.rowOf i` of its source's table), `static_gives_hExec`, `tooth_static_wrong_row`.
+
+**Placement.** The executor lays a region's table out chain by chain as each chain's head ends
+(replacing `chain_order`); a lane runs as a predicted row (a head: the next free row; an adjacent
+callee: its caller's row plus one), a read is answered from rows already laid out, and a lane that
+read is checked to land on its predicted row. The prover adds one static host per (source,
+target) group to `AdjacentLinkCo`.
+
+**Test book** `static_reads` (`staticReadsBook`): a state chain, and a chain whose row `u` reads
+row `u + 1` of the first (shift across regions) and its row `0` (broadcast). Tests
+`sem_vm::tests::static_reads_prove_and_refuse_lies_at_the_static_links` (a lie in a shift read, in
+the broadcast and in a read lane's `fuel_out`, consistent everywhere else, is refused at
+`adjacent_link` and verifies with `skip_check("static")`) and
+`a_static_read_names_a_lane_that_ran_before` (a read claiming less `fuel_out` than its reader has
+fails the reader's rows). Counts [M, Mac, opcount, `measure-4-static-reads.txt`]: 1,024 / 4,096
+rows per chain, table 2^23 / 2^25, proof 231,944 / 228,944 B of which the adjacent link (two
+adjacent hosts, one shift and one broadcast host) 16,484 / 17,924 B, verifier 34,095 / 36,261
+`GF(2^320)` products and 4,472 / 4,214 permutations.
+
+**Not done.** A compiled-book instance of `book_sound_ports` with a read enabled; the source-side sum-check of a shift
+across regions of different lane counts in Lean (still Rust-tested only); the hiding mode refuses
+static reads.

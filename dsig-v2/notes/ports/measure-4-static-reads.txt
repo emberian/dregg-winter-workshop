@@ -1,0 +1,26 @@
+=== static static 1024 threads=
+activations [1, 1024, 1024] arena_words 0 hash_ops 0
+table logical 2^23 committed 2^23 pieces 12 data_bits 4394688
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^21
+  seg r2         2^22
+  seg c_entry    2^6
+  seg c9_0       2^7
+proof 231944 B: opening 196286 entry 2252 regions 5864 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968 adjacent_link 16484
+prove ops: ExtMul=3267033 ExtScalarMul=980794 ExtSquare=0 BaseMul=8981767 Clmul=69061202 Permutation12=738077 Permutation24=0
+verify ops: ExtMul=34095 ExtScalarMul=17506 ExtSquare=6080 BaseMul=28180 Clmul=701955 Permutation12=4472 Permutation24=0
+prove_ms 880.52 verify_ms 2.09 (min of 1)
+=== static static 4096 threads=
+activations [1, 4096, 4096] arena_words 0 hash_ops 0
+table logical 2^25 committed 2^25 pieces 12 data_bits 17567424
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^23
+  seg r2         2^24
+  seg c_entry    2^6
+  seg c9_0       2^7
+proof 228944 B: opening 191446 entry 2252 regions 6104 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968 adjacent_link 17924
+prove ops: ExtMul=13878014 ExtScalarMul=13352249 ExtSquare=0 BaseMul=159649661 Clmul=459244526 Permutation12=1012976 Permutation24=0
+verify ops: ExtMul=36261 ExtScalarMul=96932 ExtSquare=6720 BaseMul=29798 Clmul=1137743 Permutation12=4214 Permutation24=0
+prove_ms 13592.14 verify_ms 2.72 (min of 1)
