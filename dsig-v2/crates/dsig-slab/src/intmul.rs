@@ -32,7 +32,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
-use dsig_binfield::zk_bitpcs::eq_spans_gf320;
+use dsig_binfield::zk_bitpcs::{eq_spans_gf320, spans_gf320};
 use dsig_binfield::zk_masks::SparseQuery;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -1430,7 +1430,12 @@ fn check_intmul_blinding(
     if z_rb == BinExt::ZERO || z_rb == BinExt::ONE {
         return Err(IntMulError::Blinding);
     }
-    if !eq_spans_gf320(&z_bilin[..BILIN_K_VARS + log_n]) {
+    // The blinding bits of the bilinear half are the entries `(k, i)` with `k in 1..256` (`k = 0`
+    // carries `R_Q` at `i = 0` and nothing elsewhere), weighted by `eq(z_k, k) eq(z_i, i)`: their
+    // span, not the whole table's, must be all of `GF(2^320)`.
+    let (z_k, z_i) = z_bilin[..BILIN_K_VARS + log_n].split_at(BILIN_K_VARS);
+    let (eq_k, eq_i) = (eq_table(z_k), eq_table(z_i));
+    if !spans_gf320(eq_i.iter().flat_map(|&ei| eq_k[1..].iter().map(move |&ek| ek * ei))) {
         return Err(IntMulError::Blinding);
     }
     if rho[1] == base_pt[1] || rho[1] == mul_pt[1] {
@@ -1929,6 +1934,26 @@ mod tests {
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::zk::{ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinTarget;
+
+    /// A bilinear point with `z_k = 0` puts all of `eq(z_k, .)` on `k = 0`, which holds no
+    /// blinding bit: the whole table still spans `GF(2^320)` through `eq(z_i, .)` (`2^9`
+    /// instances), but the blinding entries `k >= 1` are all weighted zero and hide nothing. The
+    /// check refuses it; a random point passes.
+    #[test]
+    fn bilinear_blinding_span_counts_only_the_blinding_entries() {
+        let mut rng = XofRng::from_seed([0xB1; 32]);
+        let mut ext = || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+        let mode = IntMulMode::General { log_n: 9 };
+        let log_n = mode.log_n();
+        let base_pt: Vec<BinExt> = (0..4).map(|_| ext()).collect();
+        let mul_pt: Vec<BinExt> = (0..4).map(|_| ext()).collect();
+        let rho: Vec<BinExt> = (0..SLOT_VARS + log_n + 1).map(|_| ext()).collect();
+        let mut z_bilin: Vec<BinExt> = (0..BILIN_K_VARS + log_n + 1).map(|_| ext()).collect();
+        assert_eq!(check_intmul_blinding(mode, &base_pt, &mul_pt, &z_bilin, &rho), Ok(()));
+        z_bilin[..BILIN_K_VARS].fill(BinExt::ZERO);
+        assert!(eq_spans_gf320(&z_bilin[..BILIN_K_VARS + log_n]), "the whole table spans");
+        assert_eq!(check_intmul_blinding(mode, &base_pt, &mul_pt, &z_bilin, &rho), Err(IntMulError::Blinding));
+    }
 
     #[test]
     fn generator_order_and_poly1305_rfc8439_vector() {

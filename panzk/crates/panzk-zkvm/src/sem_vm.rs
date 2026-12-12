@@ -3354,6 +3354,11 @@ impl SemVmProgram {
     }
 
     /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `PointerLinkZkCo`).
+    ///
+    /// The proof hides the table's contents but publishes its size classes in
+    /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded up
+    /// to a power of two, and the power-of-two classes of the arena, the hash operations and the
+    /// multiplications. Only [`Self::prove_zk_oblivious`] hides them, behind a public envelope.
     pub fn prove_zk(
         &self,
         exec: &SemExecution,
@@ -3396,6 +3401,52 @@ impl SemVmProgram {
         self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), profile, seed, None)
     }
 
+    /// The hiding prover's generator: keyed on the caller's `seed` and on everything the
+    /// execution's table is built from (both statements, the post-state root, every region's
+    /// activation inputs, the arena and its queries, the hash operations). The segments' blinding
+    /// halves are drawn from it before the table exists, so it cannot wait for the slab's own
+    /// rekeying over the finished table; a seed reused with another execution still gives
+    /// unrelated blinds.
+    fn zk_prover_rng(
+        &self,
+        exec: &SemExecution,
+        pub_stmt: &SemVmStatement,
+        shape: &SemTraceShape,
+        fuel_envelope: Option<u64>,
+        seed: [u8; 32],
+    ) -> XofRng {
+        let public = self.statement_bytes(pub_stmt, shape);
+        let private = self.statement_bytes(&exec.statement, shape);
+        let fuel = fuel_envelope.map_or([0u8; 9], |f| {
+            let mut b = [1u8; 9];
+            b[1..].copy_from_slice(&f.to_le_bytes());
+            b
+        });
+        let mut words: Vec<u64> = Vec::new();
+        words.extend_from_slice(&exec.post_root);
+        words.push(exec.activation_counts.len() as u64);
+        words.extend(exec.activation_counts.iter().map(|&n| n as u64));
+        words.push(exec.region_lane_inputs.len() as u64);
+        for region in &exec.region_lane_inputs {
+            words.push(region.len() as u64);
+            for act in region {
+                words.push(act.len() as u64);
+                words.extend_from_slice(act);
+            }
+        }
+        words.push(exec.arena_queries.len() as u64);
+        for (cell, pair) in &exec.arena_queries {
+            words.push(*cell);
+            words.extend_from_slice(pair);
+        }
+        words.push(exec.hash_ops.len() as u64);
+        for (input, out) in &exec.hash_ops {
+            words.extend_from_slice(input);
+            words.extend_from_slice(out);
+        }
+        XofRng::bound(seed, b"panzk-zkvm/sem_vm/prove_zk/rng/v1", &[&public, &private, &fuel], &[&words, &exec.arena_words])
+    }
+
     /// `tamper` edits the table after every segment is filled and before the pointers are derived
     /// from it: the hiding counterpart of proving a doctored [`SemPlainTable`], for falsifiers.
     #[allow(clippy::too_many_arguments)]
@@ -3414,7 +3465,7 @@ impl SemVmProgram {
         self.validate_shape(&shape, true)?;
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
-        let mut rng = XofRng::from_seed(seed);
+        let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
         let mut data_words = vec![0u64; layout.words()];
 
         // 1. Entry segment (`WordAndZkCo`).
@@ -4937,5 +4988,59 @@ mod tests {
         bad_magic[0] ^= 0xFF;
         assert!(SemVmProgram::from_lean_book_bytes(&bad_magic).is_err());
         assert!(SemVmProgram::from_pinned_sembook(&bad_magic, GUARDED_TRAP_SEMBOOK_SHA256, "guarded_trap").is_err());
+    }
+
+    /// Both pointer links read a port as enabled when bit 0 of its enable word is set, which
+    /// agrees with the regions' own reading only because every enable is a mask (`0` or `!0`):
+    /// `SemVmRegionsEmit.EnOk`, proved of every compiled region (`enOk_of`). Here on an honest
+    /// table: every enable word is a mask, and a region's system refuses a lane whose enable is
+    /// moved to a non-mask with the same bit 0 (`!0 -> 1`, `0 -> 2`).
+    #[test]
+    fn every_enable_word_is_a_mask_the_region_system_pins() {
+        let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+        let exec = prog.execute(0, 3, 0, 100, [1, 2, 3, 4], vec![0, 10, 0, 15, 0, 1, 1, 2]).unwrap();
+        let tbl = prog.assemble_plain_table(&exec, false).unwrap();
+        let (mut on, mut off) = (0, 0);
+        for (k, r) in prog.regions.iter().enumerate() {
+            let Some(id) = tbl.layout.id(&format!("r{k}")) else { continue };
+            let wv = r.system.transparent_word_vars();
+            let seg = tbl.layout.word_range(id);
+            for lane in 0..exec.activation_counts[k] {
+                let lw = &tbl.words[seg.start + (lane << wv)..seg.start + ((lane + 1) << wv)];
+                assert!(r.system.eval_check(&lw[..r.system.word_count]), "honest lane r{k}[{lane}]");
+                for en in r.effects.iter().filter_map(SemEffect::en_word) {
+                    let (v, moved) = match lw[en] {
+                        u64::MAX => (&mut on, 1u64),
+                        0 => (&mut off, 2u64),
+                        x => panic!("r{k}[{lane}] enable word {en} = {x:#x} is not a mask"),
+                    };
+                    *v += 1;
+                    let mut bad = lw[..r.system.word_count].to_vec();
+                    bad[en] = moved;
+                    assert!(!r.system.eval_check(&bad), "r{k}[{lane}] enable word {en} moved to {moved:#x}");
+                }
+            }
+        }
+        assert!(on > 0 && off > 0, "both kinds seen ({on} enabled, {off} disabled)");
+    }
+
+    /// The hiding prover's generator under one seed: the same for the same execution, unrelated
+    /// for two executions of the same shape (whose segment blinds it draws before the table
+    /// exists), and the proof it gives is reproducible.
+    #[test]
+    fn zk_prover_rng_is_bound_to_the_execution() {
+        let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+        // A depth-1 tree: leaves `(0, leaf)` and `(0, leaf ^ 5)` in cells 0 and 1, their pair in
+        // cell 2, the branch `(1, 2)` in cell 3.
+        let exec_of = |leaf: u64| prog.execute(0, 3, 0, 100, [1, 2, 3, 4], vec![0, leaf, 0, leaf ^ 5, 0, 1, 1, 2]).unwrap();
+        let (a, b) = (exec_of(10), exec_of(11));
+        let shape = prog.compute_shape(&a, true, false);
+        assert_eq!(shape, prog.compute_shape(&b, true, false), "same shape");
+        let seed = [0x5E; 32];
+        let first = |e: &SemExecution| prog.zk_prover_rng(e, &e.statement, &shape, None, seed).next_u64();
+        assert_eq!(first(&a), first(&a));
+        assert_ne!(first(&a), first(&b), "one seed, two executions");
+        let pa = prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap();
+        assert_eq!(pa, prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap(), "one seed, one execution: one proof");
     }
 }

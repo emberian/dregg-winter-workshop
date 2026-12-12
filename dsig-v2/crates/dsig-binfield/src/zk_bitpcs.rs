@@ -161,6 +161,14 @@ pub fn eq_spans_gf320(z_span: &[BinExt]) -> bool {
     false
 }
 
+/// Whether the `GF(2)`-span of `values` is all of `GF(2^320)` (stops at the first 320
+/// independent ones).
+pub fn spans_gf320(values: impl IntoIterator<Item = BinExt>) -> bool {
+    let mut basis: Vec<[u64; 5]> = Vec::with_capacity(320);
+    let mut pivots: Vec<usize> = Vec::with_capacity(320);
+    values.into_iter().any(|v| gf2_insert(&mut basis, &mut pivots, v))
+}
+
 /// Whether the claim point `z` hides the lanes: its blinding coordinate is nonzero and the
 /// `GF(2)`-span of `{eq(z', y)}_y` (`z'` the coordinates between the lanes and the blinding
 /// variable) is all of `GF(2^320)`.

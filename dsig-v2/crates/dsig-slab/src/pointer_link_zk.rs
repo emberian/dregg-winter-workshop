@@ -69,6 +69,14 @@
 //! * `blind_seg`: [`PointerLinkZkCo::blind_seg_vars`] variables of uniform bits (fill with
 //!   [`PointerLinkZkCo::fill_blind`]), 512 bits per revealed final.
 //!
+//! **Enables.** `en_kp` is bit 0 of the port's enable word, read at the host's bit `0` (as the
+//! transparent link and `sem_vm`'s executor read it); the other 63 bits are not read. The link is
+//! sound for that reading on any host. It agrees with a host system that gives the enable another
+//! meaning only if that system makes every enable a mask (`0` or `!0`): `sem_vm`'s compiled regions
+//! do (`PanZk.Zkvm.SemVmRegionsEmit.EnOk`, proved of every compiled region by `enOk_of`, and
+//! checked on a table by `sem_vm`'s `every_enable_word_is_a_mask_the_region_system_pins`); a new
+//! host family has to show the same before it relies on the link for anything but bit 0.
+//!
 //! Disabled ports and padding lanes enter the transcript exactly like enabled ones: its shape
 //! depends only on the public hosts, lanes and ports, and every value that depends on `en` or on a
 //! pointer is blinded, so an oblivious envelope's padding lanes are indistinguishable from used ones
@@ -799,6 +807,7 @@ impl ZkCoProver for PointerLinkZkCo {
                 let lw = &host[lane * lane_words..(lane + 1) * lane_words];
                 for (p, port) in h.ports.iter().enumerate() {
                     let b = 1 + p * pp;
+                    // Bit 0 only: see the module's **Enables**.
                     let en = lw[port.en_word] & 1 == 1;
                     tabs[b][lane] = BinExt::from_bit(en);
                     let mut val = BinExt::ZERO;
