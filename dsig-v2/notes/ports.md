@@ -194,3 +194,84 @@ fixes the lane counts, so nothing more is needed beyond the hiding mode.
 `panzk/lean/PanZk/Zkvm/{SemVmRegionsEmit,SemVmRefine,PortChecks}.lean`; measurement examples
 `dsig-v2/notes/ports/{ports_measure,ports_bench}.rs` (copy into `panzk-zkvm/examples/` and
 `dsig-slab/examples/`), raw output `dsig-v2/notes/ports/measure-1.log`.
+
+## 10. Since: the permutation in place, static links, coefficients (2026-12-12)
+
+Commits `726fd092`, `b87697ba` (round 2), `16715033`, `7acc3a58` (round 3). Raw runs:
+`dsig-v2/notes/ports/{measure-2-inplace-shift,bench-2-inplace-shift,measure-3-coef}.txt`.
+
+**The permutation in place** (`dsig-slab/src/keccak_in_place.rs`). The Keccak GKR's instance table
+is every permutation port of every host, block by block, read in place from the region's own
+words: no companion, no aligned link, and one GKR per book (padding instances are `Keccak-p(0)`,
+which the verifier adds itself). Lean: `PortChecks.mle_blocks`, `SemVmRefine.AlignedFact` (a
+permutation port is an instance in every lane). Committed bits per permutation: 7,745 → 4,545 on
+the chain, 12,231 → 9,029 on a Merkle-node row.
+
+**Static links** (`dsig-slab/src/adjacent_link.rs`). A port of lane `u` reads the record of a row
+that is a fixed function of `u`: lane `u + s` of its own region (the shift check summed over
+gamma-compressed columns, `2 P + 2` tables), lane `u + s` of another region of any lane count, or
+one fixed row `r` of any region for every lane (a broadcast). The verifier's `S_s~` is a two-state
+carry automaton (`shift_eval`). At `2^14` consumer lanes and an 8-column record, GF(2^320)
+products [M, Mac opcount]:
+
+| link | prover | verifier | committed |
+|---|---|---|---|
+| lookup (`PointerLinkCo`) | 3,208,601 | 3,271 | 1,048,576 bits |
+| adjacent (own region, shift 1) | 443,973 | 1,912 | 0 |
+| across regions (shift 3) | 366,145 | 2,175 | 0 |
+| broadcast (row 5 of a `2^10`-lane source) | 275,000 | 1,681 | 0 |
+
+A static link across regions or to one row sends the host's columns at the shift check's point and
+takes one word batch there, then reduces `N(rho)` on the source (a word batch at the Boolean row
+`r`, or one degree-2 sum-check `sum_v S_s(rho, v) A(v)` with both points padded to `max(m, mB)`
+bits). Two claims per host instead of one; its prover is cheaper than the local link's lane batch.
+Lean (`PortChecks`): `staticDefect` with any pointer `σ` that is a fixed function of the row, into
+any entries: `static_link_rejects`, `static_link_complete`, `staticDefect_cube`,
+`static_check_sound`, `row_link_rejects`, `cross_shift_link_rejects`; `shiftW_bits` (the automaton
+is `[y = x + s]` on the cube) and `mle_shiftTab` (it is the multilinear extension in its second
+argument at every first argument).
+
+**Coefficients on field terms.** A term is `κ · X_slot^(2^f)`: `κ` scales each bit's weight, so a
+product by a constant costs one product per term in the prover's weights and the verifier's closed
+form, and no row. `SOp.extLin` takes `(a, f, κ)` (`SP.extLinC`, `SP.extScale`), BXPR v2.
+Lean: `BinExtRecursion` (`evalLinTerms`, `linWeightTab`, `evalLinWeight` and the two transpose
+proofs), `ELin.frobBy` / `ELin.scale`, `estepX`; `SemVmRefine.tooth_coef_satisfiable`,
+`tooth_coef_load_bearing`. Workloads [M, bb2 opcount]:
+
+| workload | field rows per lane | lane words | committed bits | prover products | verifier products |
+|---|---|---|---|---|---|
+| final-codeword butterfly ×1,024 (`fc_butterfly_rows` → `fc_butterfly`) | 32 → 15 | 1,024 → 512 | 67.1M → 33.6M | 34.06M → 22.00M | 34,371 → 30,348 |
+| sum-check rounds ×4,096 | 4 → 2 | 128 → 128 | 45.6M → 45.6M | 36.217M → 36.209M | 34,752 → 34,733 |
+
+The butterfly is 16 points with the `2^27` row's final twiddles (`Subspaces::new(24, 22)`, steps
+`12..15`; 15 of its 32 twiddles are zero and cost nothing either way). The sum-check round's slot
+block is 8 slots with 7 or 5 of them used, so its two saved rows save no committed bits.
+
+Timings [M, bb2, 8 threads, min of 5; each run started only when the 1-minute load read under
+1.5, and it read 1.21 to 1.48]:
+
+| workload | before (`0471adc8`) | after (`16715033`) |
+|---|---|---|
+| permutation chain, 4,096 / 8,192 rows | 334 / 606 ms | 350 / 524 ms |
+| `Digest50` climb, 1,024 / 4,096 rows | 304 / 744 ms | 324 / 815 ms |
+| sum-check rounds, 4,096 | 630 ms | 640 ms |
+| final-codeword butterfly, 1,024 rows | (rows) 516 ms | (coefficients) 422 ms |
+
+The chain and the climb run the same code in both trees, so their spread (up to 14%) is the noise.
+The chain costs 42 µs per permutation at the margin (4,096 → 8,192) and 64 µs on average at 8,192;
+a Merkle-node row of the climb 160 µs at the margin. The butterfly's 17 fewer rows per lane save
+94 ms at 1,024 lanes, and its 32 field rows per lane cost at most 516 ms / 32,768 = 15.7 µs each,
+everything else in the lane included.
+
+**A linear form grows.** Free products by constants and free sums mean a value can be a long
+linear form: a butterfly output after `L` layers has up to `2^L` terms, and the verifier pays one
+product per term per row that uses it. The codeword at the queried positions only (117 of `2^12`
+at `2^27`) is `117 · 513` terms [E] if every queried point is one form of the 513 coefficients; the
+whole final FFT as forms is not worth materializing.
+
+**The schedule.** A word that no row reads and nothing writes holds zero (the slot tails, unused
+slots, and the words between a small body and its aligned slot block).
+
+**Not built.** The `SemSrc` syntax for static links (a read of a record at a row fixed by the
+reader's own row, with its meaning in `evalSrc` and `book_sound_ports`), and the executor's layout
+of two regions so that lane `u` of one meets lane `u + s` of the other.
