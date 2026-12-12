@@ -2176,6 +2176,10 @@ impl OpenedFibers {
 }
 
 #[cfg(test)]
+#[path = "pcs_verify_kat.rs"]
+mod verify_kat;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::poly::mle_eval_bits;
