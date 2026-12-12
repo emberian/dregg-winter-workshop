@@ -66,8 +66,9 @@
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
+use dsig_field::sumcheck::prove_multivariate_with;
 
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{BIT_VARS, ClaimBatchProof, LinkPort, PointerLinkCo, SegClaims, bits_point, fold_shared, scaled_lut};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
@@ -408,15 +409,17 @@ impl AdjacentLinkCo {
     }
 
     /// The shift check's summand without `eq(tau, u)`, on the values in the order of
-    /// [`AdjacentHost::values`].
-    fn shift_summand(h: &AdjacentHost, coins: &Coins, k: usize, v: &[BinExt]) -> BinExt {
+    /// [`AdjacentHost::values`]: one product of two of them per port.
+    fn shift_summand<A: Algebra>(a: &mut A, h: &AdjacentHost, coins: &Coins, k: usize, v: &[A::V]) -> A::V {
         let np = h.ports.len();
-        (0..np).fold(BinExt::ZERO, |acc, p| acc ^ (coins.mu[k][p] * v[p] * (v[np + p] ^ v[2 * np])))
+        (0..np).fold(A::V::from(BinExt::ZERO), |acc, p| {
+            acc + a.mul(v[p].clone(), v[np + p].clone() + v[2 * np].clone()) * coins.mu[k][p]
+        })
     }
 
     /// `sum_c gamma_c x_c` of per-column values.
-    fn compress(gamma: &[BinExt], xs: &[BinExt]) -> BinExt {
-        xs.iter().zip(gamma).fold(BinExt::ZERO, |acc, (&x, &g)| acc ^ (g * x))
+    fn compress<V: Val>(gamma: &[BinExt], xs: &[V]) -> V {
+        xs.iter().zip(gamma).fold(V::from(BinExt::ZERO), |acc, (x, &g)| acc + x.clone() * g)
     }
 
     /// `[g_0, g_1, ..]` with `g_i = beta^i`.
@@ -432,18 +435,18 @@ impl AdjacentLinkCo {
 
     /// `(X, Y)` of the lane batch from the per-column values `v` at `rho2` (in the order of
     /// [`AdjacentHost::lane_values`]), compressed with `gamma`.
-    fn lane_xy(h: &AdjacentHost, coins: &Coins, g: &[BinExt], v: &[BinExt]) -> (BinExt, BinExt) {
+    fn lane_xy<V: Val>(h: &AdjacentHost, coins: &Coins, g: &[BinExt], v: &[V]) -> (V, V) {
         let (np, nc) = (h.ports.len(), h.cols());
         let gamma = &coins.gamma[..nc];
-        let x = (0..np).fold(BinExt::ZERO, |acc, p| {
-            acc ^ (g[p] * v[p]) ^ (g[np + p] * Self::compress(gamma, &v[np + p * nc..np + (p + 1) * nc]))
+        let x = (0..np).fold(V::from(BinExt::ZERO), |acc, p| {
+            acc + v[p].clone() * g[p] + Self::compress(gamma, &v[np + p * nc..np + (p + 1) * nc]) * g[np + p]
         });
-        (x, g[2 * np] * Self::compress(gamma, &v[np + np * nc..]))
+        (x, Self::compress(gamma, &v[np + np * nc..]) * g[2 * np])
     }
 
     /// The word batch's claims at `rho2`: each column's point over the lane's bit and word
     /// variables, with its value.
-    fn word_claims(h: &AdjacentHost, coins: &Coins, rho2: &[BinExt], vals: &[BinExt]) -> SegClaims {
+    fn word_claims<V: Val>(h: &AdjacentHost, coins: &Coins, rho2: &[BinExt], vals: &[V]) -> SegClaims<V> {
         let wv = h.stride_vars - BIT_VARS;
         let at = |bits: Vec<BinExt>, word: usize| -> Vec<BinExt> { bits.into_iter().chain(bits_point(word, wv)).collect() };
         let zero_bits = vec![BinExt::ZERO; BIT_VARS];
@@ -452,7 +455,7 @@ impl AdjacentLinkCo {
             words.extend(p.val_words.iter().map(|&w| (coins.tau_b.clone(), w)));
         }
         words.extend(h.record.iter().map(|&w| (coins.tau_b.clone(), w)));
-        let claims = words.into_iter().zip(vals).map(|((bits, w), &v)| (at(bits, w), v)).collect();
+        let claims = words.into_iter().zip(vals).map(|((bits, w), v)| (at(bits, w), v.clone())).collect();
         SegClaims { seg: h.seg, vars: h.lane_vars + h.stride_vars, lo: h.stride_vars, shared: rho2.to_vec(), claims }
     }
 }
@@ -469,26 +472,26 @@ fn word_val(m: &[BinExt], bits: &[BinExt], word: usize) -> BinExt {
 
 impl AdjacentLinkCo {
     /// A static host's claims on itself at `rho`: `en` per port (bit 0), then every port coordinate.
-    fn host_claims(h: &AdjacentHost, coins: &Coins, rho: &[BinExt], vals: &[BinExt]) -> SegClaims {
+    fn host_claims<V: Val>(h: &AdjacentHost, coins: &Coins, rho: &[BinExt], vals: &[V]) -> SegClaims<V> {
         let wv = h.stride_vars - BIT_VARS;
         let at = |bits: Vec<BinExt>, word: usize| -> Vec<BinExt> { bits.into_iter().chain(bits_point(word, wv)).collect() };
         let mut words: Vec<(Vec<BinExt>, usize)> = h.ports.iter().map(|p| (vec![BinExt::ZERO; BIT_VARS], p.en_word)).collect();
         for p in &h.ports {
             words.extend(p.val_words.iter().map(|&w| (coins.tau_b.clone(), w)));
         }
-        let claims = words.into_iter().zip(vals).map(|((bits, w), &v)| (at(bits, w), v)).collect();
+        let claims = words.into_iter().zip(vals).map(|((bits, w), v)| (at(bits, w), v.clone())).collect();
         SegClaims { seg: h.seg, vars: h.lane_vars + h.stride_vars, lo: h.stride_vars, shared: rho.to_vec(), claims }
     }
 
     /// A static host's claims on its source at the lane point `point`: every record column.
-    fn record_claims(h: &AdjacentHost, coins: &Coins, point: &[BinExt], vals: &[BinExt]) -> SegClaims {
+    fn record_claims<V: Val>(h: &AdjacentHost, coins: &Coins, point: &[BinExt], vals: &[V]) -> SegClaims<V> {
         let src = h.src().expect("a segment source");
         let wv = src.stride_vars - BIT_VARS;
         let claims = h
             .record
             .iter()
             .zip(vals)
-            .map(|(&w, &v)| (coins.tau_b.iter().copied().chain(bits_point(w, wv)).collect(), v))
+            .map(|(&w, v)| (coins.tau_b.iter().copied().chain(bits_point(w, wv)).collect(), v.clone()))
             .collect();
         SegClaims { seg: src.seg, vars: src.lane_vars + src.stride_vars, lo: src.stride_vars, shared: point.to_vec(), claims }
     }
@@ -516,7 +519,7 @@ impl AdjacentLinkCo {
         }
     }
 
-    fn prove_static(&self, table: &Bits<'_>, coins: &Coins, eq_b: &[BinExt], k: usize, t: &mut BinTranscript) -> (AdjacentHostProof, Vec<Claim>) {
+    fn prove_static(&self, table: &Bits<'_>, coins: &Coins, eq_b: &[BinExt], k: usize, tx: &mut Tx<'_>) -> (AdjacentHostProof, Vec<Claim>) {
         let h = &self.hosts[k];
         let seg = table.segment(h.seg);
         let (lanes, lw) = (1usize << h.lane_vars, 1usize << (h.stride_vars - BIT_VARS));
@@ -552,19 +555,18 @@ impl AdjacentLinkCo {
         let (rho, fin) = prove_multivariate_with(
             tabs,
             3,
-            |v: &[BinExt]| v[0] * Self::shift_summand(h, coins, k, &v[1..]),
-            transcript_channel(t.inner_mut(), LABEL_SHIFT, &mut shift_rounds),
+            |v: &[BinExt]| v[0] * Self::shift_summand(&mut Plain, h, coins, k, &v[1..]),
+            tx.rounds(LABEL_SHIFT, &mut shift_rounds),
         );
         // The host's columns at `rho`, and `N(rho)`.
         let m = fold_shared(seg, h.lane_vars + h.stride_vars, h.stride_vars, &rho);
-        let mut shift_vals: Vec<BinExt> = h.ports.iter().map(|p| m[p.en_word << BIT_VARS]).collect();
+        let mut shift_at: Vec<BinExt> = h.ports.iter().map(|p| m[p.en_word << BIT_VARS]).collect();
         for p in &h.ports {
-            shift_vals.extend(p.val_words.iter().map(|&wd| word_val(&m, eq_b, wd)));
+            shift_at.extend(p.val_words.iter().map(|&wd| word_val(&m, eq_b, wd)));
         }
-        let n_rho = fin[1 + 2 * np];
-        shift_vals.push(n_rho);
-        t.absorb_ext(LABEL_SHIFT_FINALS, &shift_vals);
-        let (batch, claim) = PointerLinkCo::prove_batch(table, &Self::host_claims(h, coins, &rho, &shift_vals), Some(m), t);
+        shift_at.push(fin[1 + 2 * np]);
+        let shift_vals = tx.send(LABEL_SHIFT_FINALS, &shift_at);
+        let (batch, claim) = PointerLinkCo::prove_batch_in(table, &Self::host_claims(h, coins, &rho, &shift_at), Some(m), tx);
         let Some(src) = h.src() else {
             // A public table: the verifier computes `N(rho)` itself.
             let hp = AdjacentHostProof { shift_rounds, shift_vals, lane_rounds: vec![], lane_vals: vec![], batch, src_batch: None };
@@ -579,12 +581,7 @@ impl AdjacentLinkCo {
                 let mut st = shift_table(&pad(&rho, n), s);
                 st.truncate(slanes);
                 let mut rounds = Vec::with_capacity(src.lane_vars);
-                let (rho2, _) = prove_multivariate_with(
-                    vec![st, y],
-                    2,
-                    |v: &[BinExt]| v[0] * v[1],
-                    transcript_channel(t.inner_mut(), LABEL_LANE, &mut rounds),
-                );
+                let (rho2, _) = prove_multivariate_with(vec![st, y], 2, |v: &[BinExt]| v[0] * v[1], tx.rounds(LABEL_LANE, &mut rounds));
                 let ms = fold_shared(sseg, src.lane_vars + src.stride_vars, src.stride_vars, &rho2);
                 (rounds, rho2, ms)
             }
@@ -594,13 +591,22 @@ impl AdjacentLinkCo {
                 (Vec::new(), bits_point(r, src.lane_vars), ms)
             }
         };
-        let lane_vals: Vec<BinExt> = h.record.iter().map(|&wd| word_val(&ms, eq_b, wd)).collect();
-        t.absorb_ext(LABEL_LANE_FINALS, &lane_vals);
-        let (src_batch, sclaim) = PointerLinkCo::prove_batch(table, &Self::record_claims(h, coins, &point, &lane_vals), Some(ms), t);
+        let lane_at: Vec<BinExt> = h.record.iter().map(|&wd| word_val(&ms, eq_b, wd)).collect();
+        let lane_vals = tx.send(LABEL_LANE_FINALS, &lane_at);
+        let (src_batch, sclaim) = PointerLinkCo::prove_batch_in(table, &Self::record_claims(h, coins, &point, &lane_at), Some(ms), tx);
         (AdjacentHostProof { shift_rounds, shift_vals, lane_rounds, lane_vals, batch, src_batch: Some(src_batch) }, vec![claim, sclaim])
     }
 
-    fn verify_static(&self, layout: &Layout, coins: &Coins, k: usize, hp: &AdjacentHostProof, t: &mut BinTranscript) -> Result<Vec<Claim>, AdjacentLinkError> {
+    #[allow(clippy::type_complexity)]
+    fn verify_static<A: Algebra>(
+        &self,
+        layout: &Layout,
+        coins: &Coins,
+        k: usize,
+        hp: &AdjacentHostProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, AdjacentLinkError> {
         let h = &self.hosts[k];
         let (np, nc) = (h.ports.len(), h.cols());
         let row = matches!(h.target, StaticTarget::Row(_));
@@ -614,22 +620,23 @@ impl AdjacentLinkCo {
             return Err(AdjacentLinkError::ProofShape);
         }
         let gamma = &coins.gamma[..nc];
-        let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_SHIFT, BinExt::ZERO, &hp.shift_rounds, h.lane_vars, 3)
+        let (rho, reduced) = hidden::verify_rounds(a, t, LABEL_SHIFT, A::V::from(BinExt::ZERO), &hp.shift_rounds, h.lane_vars, 3)
             .ok_or(AdjacentLinkError::ProofShape)?;
-        let n_rho = hp.shift_vals[np + np * nc];
-        let mut v = hp.shift_vals[..np].to_vec();
-        v.extend((0..np).map(|p| Self::compress(gamma, &hp.shift_vals[np + p * nc..np + (p + 1) * nc])));
-        v.push(n_rho);
-        if reduced != eq_eval(&coins.tau[k], &rho) * Self::shift_summand(h, coins, k, &v) {
+        let sv = a.recv(t, LABEL_SHIFT_FINALS, &hp.shift_vals);
+        let n_rho = sv[np + np * nc].clone();
+        let mut v = sv[..np].to_vec();
+        v.extend((0..np).map(|p| Self::compress(gamma, &sv[np + p * nc..np + (p + 1) * nc])));
+        v.push(n_rho.clone());
+        let summand = Self::shift_summand(a, h, coins, k, &v);
+        if !a.zero(reduced + summand * eq_eval(&coins.tau[k], &rho)) {
             return Err(AdjacentLinkError::ShiftFinal);
         }
-        t.absorb_ext(LABEL_SHIFT_FINALS, &hp.shift_vals);
-        let claim = PointerLinkCo::verify_batch(layout, &Self::host_claims(h, coins, &rho, &hp.shift_vals), &hp.batch, t)
+        let claim = PointerLinkCo::verify_batch_in(a, layout, &Self::host_claims(h, coins, &rho, &sv), &hp.batch, t)
             .map_err(|_| AdjacentLinkError::BatchFinal)?;
         let (src, src_batch) = match (&h.source, h.src(), &hp.src_batch) {
             (RecordSource::Public(tbl), _, _) => {
                 let y = Self::public_y(h, tbl, coins, &eq_table(&coins.tau_b));
-                if n_rho != Self::public_n(h, tbl, &rho, &y) {
+                if !a.zero(n_rho + A::V::from(Self::public_n(h, tbl, &rho, &y))) {
                     return Err(AdjacentLinkError::LaneFinal);
                 }
                 return Ok(vec![claim]);
@@ -637,25 +644,26 @@ impl AdjacentLinkCo {
             (_, Some(src), Some(b)) => (src, b),
             _ => return Err(AdjacentLinkError::ProofShape),
         };
-        let point = match h.target {
+        let (point, lv) = match h.target {
             StaticTarget::Shift(s) => {
-                let (rho2, reduced) = verify_rounds(t.inner_mut(), LABEL_LANE, n_rho, &hp.lane_rounds, src.lane_vars, 2)
+                let (rho2, reduced) = hidden::verify_rounds(a, t, LABEL_LANE, n_rho, &hp.lane_rounds, src.lane_vars, 2)
                     .ok_or(AdjacentLinkError::ProofShape)?;
+                let lv = a.recv(t, LABEL_LANE_FINALS, &hp.lane_vals);
                 let n = h.lane_vars.max(src.lane_vars);
-                if reduced != shift_eval(&pad(&rho, n), &pad(&rho2, n), s) * Self::compress(gamma, &hp.lane_vals) {
+                if !a.zero(reduced + Self::compress(gamma, &lv) * shift_eval(&pad(&rho, n), &pad(&rho2, n), s)) {
                     return Err(AdjacentLinkError::LaneFinal);
                 }
-                rho2
+                (rho2, lv)
             }
             StaticTarget::Row(r) => {
-                if n_rho != Self::compress(gamma, &hp.lane_vals) {
+                let lv = a.recv(t, LABEL_LANE_FINALS, &hp.lane_vals);
+                if !a.zero(n_rho + Self::compress(gamma, &lv)) {
                     return Err(AdjacentLinkError::LaneFinal);
                 }
-                bits_point(r, src.lane_vars)
+                (bits_point(r, src.lane_vars), lv)
             }
         };
-        t.absorb_ext(LABEL_LANE_FINALS, &hp.lane_vals);
-        let sclaim = PointerLinkCo::verify_batch(layout, &Self::record_claims(h, coins, &point, &hp.lane_vals), src_batch, t)
+        let sclaim = PointerLinkCo::verify_batch_in(a, layout, &Self::record_claims(h, coins, &point, &lv), src_batch, t)
             .map_err(|_| AdjacentLinkError::BatchFinal)?;
         Ok(vec![claim, sclaim])
     }
@@ -665,14 +673,57 @@ impl CoProver for AdjacentLinkCo {
     type Proof = AdjacentLinkProof;
     type Error = AdjacentLinkError;
 
-    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(AdjacentLinkProof, Vec<Claim>), AdjacentLinkError> {
-        let coins = self.bind(table.layout, t)?;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(AdjacentLinkProof, Vec<Claim>), AdjacentLinkError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for AdjacentLinkCo {
+    type Proof = AdjacentLinkProof;
+    type Error = AdjacentLinkError;
+
+    fn verify(&self, layout: &Layout, proof: &AdjacentLinkProof, t: &mut BinTranscript) -> Result<Vec<Claim>, AdjacentLinkError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`crate::hidden`]): the prover
+/// sends its rounds and values through the channel, and the verifier's checks are stated on the
+/// mode's values. In the hiding mode every round message and every value at `rho`, `rho2` and the
+/// batch points is padded, and the one product per port of the shift check's summand
+/// (`en_p (P_p + N)`) is a product of hidden values.
+impl Coprocessor for AdjacentLinkCo {
+    type Proof = AdjacentLinkProof;
+    type Error = AdjacentLinkError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let mut shape = HiddenShape { sends: 0, products: 0 };
+        for h in &self.hosts {
+            let (np, nc) = (h.ports.len(), h.cols());
+            // A word batch: two values a round over the lane's bit and word variables, and its value.
+            let batch = |stride_vars: usize| 2 * stride_vars + 1;
+            shape.products += np;
+            shape.sends += 3 * h.lane_vars + batch(h.stride_vars);
+            shape.sends += match (h.local_shift(), h.src()) {
+                (Some(_), _) => h.values() + 2 * h.lane_vars + h.lane_values(),
+                (None, None) => h.static_values(),
+                (None, Some(src)) => {
+                    let lane = if matches!(h.target, StaticTarget::Shift(_)) { 2 * src.lane_vars } else { 0 };
+                    h.static_values() + lane + nc + batch(src.stride_vars)
+                }
+            };
+        }
+        shape
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(AdjacentLinkProof, Vec<Claim>), AdjacentLinkError> {
+        let coins = self.bind(table.layout, tx.t())?;
         let eq_b = eq_table(&coins.tau_b);
         let mut hosts = Vec::with_capacity(self.hosts.len());
         let mut claims = Vec::with_capacity(self.hosts.len());
         for (k, h) in self.hosts.iter().enumerate() {
             let Some(shift) = h.local_shift() else {
-                let (hp, cs) = self.prove_static(table, &coins, &eq_b, k, t);
+                let (hp, cs) = self.prove_static(table, &coins, &eq_b, k, tx);
                 hosts.push(hp);
                 claims.extend(cs);
                 continue;
@@ -703,14 +754,13 @@ impl CoProver for AdjacentLinkCo {
             let (rho, fin) = prove_multivariate_with(
                 tabs,
                 3,
-                |v: &[BinExt]| v[0] * Self::shift_summand(h, &coins, k, &v[1..]),
-                transcript_channel(t.inner_mut(), LABEL_SHIFT, &mut shift_rounds),
+                |v: &[BinExt]| v[0] * Self::shift_summand(&mut Plain, h, &coins, k, &v[1..]),
+                tx.rounds(LABEL_SHIFT, &mut shift_rounds),
             );
-            let shift_vals = fin[1..].to_vec();
-            t.absorb_ext(LABEL_SHIFT_FINALS, &shift_vals);
+            let shift_vals = tx.send(LABEL_SHIFT_FINALS, &fin[1..]);
 
             // 2. The lane batch: `X` from the words with one scaled byte table per column.
-            let g = Self::powers(t.challenge_ext(), h.values());
+            let g = Self::powers(tx.t().challenge_ext(), h.values());
             let bit0 = |gi: BinExt, word: u64| if word & 1 == 1 { gi } else { BinExt::ZERO };
             let coord_luts: Vec<_> = (0..np * nc).map(|i| scaled_lut(&eq_b, g[np + i / nc] * coins.gamma[i % nc])).collect();
             let rec_luts: Vec<_> = (0..nc).map(|c| scaled_lut(&eq_b, g[2 * np] * coins.gamma[c])).collect();
@@ -733,35 +783,33 @@ impl CoProver for AdjacentLinkCo {
                 vec![eq_table(&rho), x_tab, shift_table(&rho, shift), y_tab],
                 2,
                 |v: &[BinExt]| (v[0] * v[1]) ^ (v[2] * v[3]),
-                transcript_channel(t.inner_mut(), LABEL_LANE, &mut lane_rounds),
+                tx.rounds(LABEL_LANE, &mut lane_rounds),
             );
             // Every column at `rho2`, from the segment folded at `rho2`.
             let m = fold_shared(seg, h.lane_vars + h.stride_vars, h.stride_vars, &rho2);
-            let word_val = |bits: &[BinExt], word: usize| -> BinExt {
-                bits.iter().enumerate().fold(BinExt::ZERO, |acc, (b, &e)| acc ^ (e * m[(word << BIT_VARS) | b]))
-            };
-            let mut lane_vals: Vec<BinExt> = h.ports.iter().map(|p| m[p.en_word << BIT_VARS]).collect();
+            let mut lane_at: Vec<BinExt> = h.ports.iter().map(|p| m[p.en_word << BIT_VARS]).collect();
             for p in &h.ports {
-                lane_vals.extend(p.val_words.iter().map(|&wd| word_val(&eq_b, wd)));
+                lane_at.extend(p.val_words.iter().map(|&wd| word_val(&m, &eq_b, wd)));
             }
-            lane_vals.extend(h.record.iter().map(|&wd| word_val(&eq_b, wd)));
-            t.absorb_ext(LABEL_LANE_FINALS, &lane_vals);
+            lane_at.extend(h.record.iter().map(|&wd| word_val(&m, &eq_b, wd)));
+            let lane_vals = tx.send(LABEL_LANE_FINALS, &lane_at);
 
             // 3. The word batch.
-            let g_claims = Self::word_claims(h, &coins, &rho2, &lane_vals);
-            let (batch, claim) = PointerLinkCo::prove_batch(table, &g_claims, Some(m), t);
+            let g_claims = Self::word_claims(h, &coins, &rho2, &lane_at);
+            let (batch, claim) = PointerLinkCo::prove_batch_in(table, &g_claims, Some(m), tx);
             claims.push(claim);
             hosts.push(AdjacentHostProof { shift_rounds, shift_vals, lane_rounds, lane_vals, batch, src_batch: None });
         }
         Ok((AdjacentLinkProof { hosts }, claims))
     }
-}
 
-impl CoVerifier for AdjacentLinkCo {
-    type Proof = AdjacentLinkProof;
-    type Error = AdjacentLinkError;
-
-    fn verify(&self, layout: &Layout, proof: &AdjacentLinkProof, t: &mut BinTranscript) -> Result<Vec<Claim>, AdjacentLinkError> {
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &AdjacentLinkProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, AdjacentLinkError> {
         let coins = self.bind(layout, t)?;
         if proof.hosts.len() != self.hosts.len() {
             return Err(AdjacentLinkError::ProofShape);
@@ -769,29 +817,30 @@ impl CoVerifier for AdjacentLinkCo {
         let mut claims = Vec::with_capacity(self.hosts.len());
         for (k, (h, hp)) in self.hosts.iter().zip(&proof.hosts).enumerate() {
             let Some(shift) = h.local_shift() else {
-                claims.extend(self.verify_static(layout, &coins, k, hp, t)?);
+                claims.extend(self.verify_static(layout, &coins, k, hp, a, t)?);
                 continue;
             };
             if hp.shift_vals.len() != h.values() || hp.lane_vals.len() != h.lane_values() || hp.src_batch.is_some() {
                 return Err(AdjacentLinkError::ProofShape);
             }
-            let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_SHIFT, BinExt::ZERO, &hp.shift_rounds, h.lane_vars, 3)
+            let (rho, reduced) = hidden::verify_rounds(a, t, LABEL_SHIFT, A::V::from(BinExt::ZERO), &hp.shift_rounds, h.lane_vars, 3)
                 .ok_or(AdjacentLinkError::ProofShape)?;
-            if reduced != eq_eval(&coins.tau[k], &rho) * Self::shift_summand(h, &coins, k, &hp.shift_vals) {
+            let sv = a.recv(t, LABEL_SHIFT_FINALS, &hp.shift_vals);
+            let summand = Self::shift_summand(a, h, &coins, k, &sv);
+            if !a.zero(reduced + summand * eq_eval(&coins.tau[k], &rho)) {
                 return Err(AdjacentLinkError::ShiftFinal);
             }
-            t.absorb_ext(LABEL_SHIFT_FINALS, &hp.shift_vals);
             let g = Self::powers(t.challenge_ext(), h.values());
-            let claimed = g.iter().zip(&hp.shift_vals).fold(BinExt::ZERO, |acc, (&gi, &v)| acc ^ (gi * v));
-            let (rho2, reduced) = verify_rounds(t.inner_mut(), LABEL_LANE, claimed, &hp.lane_rounds, h.lane_vars, 2)
+            let claimed = g.iter().zip(&sv).fold(A::V::from(BinExt::ZERO), |acc, (&gi, v)| acc + v.clone() * gi);
+            let (rho2, reduced) = hidden::verify_rounds(a, t, LABEL_LANE, claimed, &hp.lane_rounds, h.lane_vars, 2)
                 .ok_or(AdjacentLinkError::ProofShape)?;
-            let (x, y) = Self::lane_xy(h, &coins, &g, &hp.lane_vals);
-            if reduced != (eq_eval(&rho, &rho2) * x) ^ (shift_eval(&rho, &rho2, shift) * y) {
+            let lv = a.recv(t, LABEL_LANE_FINALS, &hp.lane_vals);
+            let (x, y) = Self::lane_xy(h, &coins, &g, &lv);
+            if !a.zero(reduced + x * eq_eval(&rho, &rho2) + y * shift_eval(&rho, &rho2, shift)) {
                 return Err(AdjacentLinkError::LaneFinal);
             }
-            t.absorb_ext(LABEL_LANE_FINALS, &hp.lane_vals);
-            let g_claims = Self::word_claims(h, &coins, &rho2, &hp.lane_vals);
-            let claim = PointerLinkCo::verify_batch(layout, &g_claims, &hp.batch, t).map_err(|_| AdjacentLinkError::BatchFinal)?;
+            let g_claims = Self::word_claims(h, &coins, &rho2, &lv);
+            let claim = PointerLinkCo::verify_batch_in(a, layout, &g_claims, &hp.batch, t).map_err(|_| AdjacentLinkError::BatchFinal)?;
             claims.push(claim);
         }
         Ok(claims)
@@ -1075,5 +1124,263 @@ mod tests {
             // The stride's ports read with another stride.
             assert!(run_shift(4, s + 1, strided(4, s), true).is_err(), "shift {s} read at {}", s + 1);
         }
+    }
+
+    // --- The hiding mode: this coprocessor has no hiding twin; `crate::hidden` runs it hidden. ---
+
+    use crate::hidden::{DROP_CHECK, HiddenProof, Recorder};
+    use crate::zk::{ZkPcsMode, ZkSlabProver, ZkSlabVerifier};
+    use dsig_binfield::zk_ligero::BinZkProfile;
+
+    fn local_link(layout: &Layout, lv: usize, shift: usize) -> AdjacentLinkCo {
+        let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
+        let host = AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 9, target: StaticTarget::Shift(shift), source: RecordSource::Host, record: vec![0, 1, 2], ports: vec![port] };
+        AdjacentLinkCo::new(layout, vec![host]).unwrap()
+    }
+
+    /// Prove `co` on `table` with the hiding slab and verify; `Err("prove: ..")`, `Err("run: ..")`
+    /// (the coprocessor's verifier) or `Err("finish: ..")` (the opening). `Ok` is the bytes of the
+    /// link's proof and of what the hiding run added. `drop` is the check each party skips
+    /// (prover, verifier): a prover that skips a check is one that ignores it, since the honest
+    /// prover refuses a witness that fails a check.
+    fn hidden_run_dropping(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, mode: ZkPcsMode, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
+        let shapes = vec![co.hidden_shape(layout).mask_shape()];
+        let profile = BinZkProfile::Everyday80;
+        let mut rng = XofRng::from_seed([0x51; 32]);
+        let mut t = BinTranscript::new(b"adj-hidden");
+        let mut sp = ZkSlabProver::commit_with_mode(layout.clone(), table, &shapes, b"stmt", profile, mode, &mut rng, &mut t)
+            .map_err(|e| format!("prove: {e:?}"))?;
+        DROP_CHECK.set(drop.0);
+        let proof = sp.run_hidden(co, &mut rng, &mut t);
+        DROP_CHECK.set(drop.1);
+        let proof: HiddenProof<AdjacentLinkProof> = proof.map_err(|e| format!("prove: {e:?}"))?;
+        let opening = sp.open_slab(&mut t).map_err(|e| format!("prove: {e:?}"))?;
+        let mut t = BinTranscript::new(b"adj-hidden");
+        let mut sv = ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &opening, b"stmt", profile, mode, &mut t)
+            .map_err(|e| format!("run: {e:?}"))?;
+        let ran = sv.run_hidden(co, &proof, &mut t);
+        DROP_CHECK.set(None);
+        ran.map_err(|e| format!("run: {e:?}"))?;
+        sv.finish_slab(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))?;
+        Ok((proof.inner.to_bytes().len(), dsig_binfield::BIN_EXT_BYTES * (proof.products.len() + proof.cross.len() + proof.opened.len())))
+    }
+
+    fn hidden_run(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, mode: ZkPcsMode) -> Result<(usize, usize), String> {
+        hidden_run_dropping(layout, table, co, mode, (None, None))
+    }
+
+    /// The one-segment table of a host of `2^lv` lanes.
+    fn host_table(lv: usize, words: &[u64]) -> (Layout, Vec<u64>) {
+        let layout = Layout::new(&[("host", lv + 9)]).unwrap();
+        let mut table = vec![0u64; layout.words()];
+        table[layout.word_range(SegId(0))].copy_from_slice(words);
+        (layout, table)
+    }
+
+    fn hidden_local_dropping(lv: usize, shift: usize, words: &[u64], mode: ZkPcsMode, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
+        let (layout, table) = host_table(lv, words);
+        hidden_run_dropping(&layout, &table, &local_link(&layout, lv, shift), mode, drop)
+    }
+
+    fn hidden_local(lv: usize, shift: usize, words: &[u64], mode: ZkPcsMode) -> Result<(usize, usize), String> {
+        hidden_local_dropping(lv, shift, words, mode, (None, None))
+    }
+
+    /// The link, hiding, on both openings: chains and strides are accepted; the transparent
+    /// proof's bytes are the hiding proof's bytes plus three field elements per port.
+    #[test]
+    fn the_hiding_link_accepts_what_the_transparent_link_accepts() {
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let (inner, added) = hidden_local(4, 1, &chains(4, &[3, 5, 1, 4]), mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(added, 3 * dsig_binfield::BIN_EXT_BYTES, "one product, for the one port");
+            // The transparent proof of the same table has the same shape.
+            let (layout, words) = host_table(4, &chains(4, &[3, 5, 1, 4]));
+            let bits = Bits { layout: &layout, words: &words };
+            let (plain, _) = local_link(&layout, 4, 1).prove(&bits, &mut XofRng::from_seed([1; 32]), &mut BinTranscript::new(b"p")).unwrap();
+            assert_eq!(plain.to_bytes().len(), inner);
+            hidden_local(3, 1, &chains(3, &[3, 5]), mode).unwrap();
+            hidden_local(4, 3, &strided(4, 3), mode).unwrap();
+        }
+    }
+
+    /// A false table, three ways. The honest prover refuses it (the shift check fails of its
+    /// pads). A prover that ignores the shift check is refused by the verifier, and at the
+    /// opening: the coprocessor's verifier on hidden values accepts any proof of the right shape,
+    /// since its checks are queries the opening discharges. With the shift check dropped by both
+    /// parties the false table is accepted: that query is what carries the relation.
+    #[test]
+    fn the_hiding_link_refuses_lies_at_the_opening_and_accepts_them_without_the_shift_check() {
+        let mut lie = chains(4, &[3, 5]);
+        lie[8 + 2] ^= 1 << 9;
+        let mut last = chains(3, &[3, 5]);
+        last[8 * 7 + 3] = u64::MAX;
+        last[8 * 7 + 4] = u64::MAX;
+        // Check 0 is the shift check's (`ShiftFinal`); 1 and 2 are the lane and word batches'.
+        let shift_check = Some(0);
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            for (lv, shift, words) in [(4, 1, &lie), (3, 1, &last), (4, 4, &strided(4, 3))] {
+                let honest = hidden_local(lv, shift, words, mode).unwrap_err();
+                assert_eq!(honest, "prove: Masks", "{mode:?}");
+                let cheat = hidden_local_dropping(lv, shift, words, mode, (shift_check, None)).unwrap_err();
+                assert!(cheat.starts_with("finish: "), "{mode:?}: {cheat}");
+                hidden_local_dropping(lv, shift, words, mode, (shift_check, shift_check))
+                    .unwrap_or_else(|e| panic!("{mode:?}: the lie without the shift check: {e}"));
+            }
+        }
+        // A true table: a prover that drops a check the verifier makes is refused whichever check
+        // it is (the two parties' queries differ), and accepted when both drop it.
+        for i in 0..5 {
+            let words = chains(3, &[3, 5]);
+            let one_sided = hidden_local_dropping(3, 1, &words, ZkPcsMode::Ligero, (Some(i), None)).unwrap_err();
+            assert!(one_sided.starts_with("finish: "), "check {i}: {one_sided}");
+            hidden_local_dropping(3, 1, &words, ZkPcsMode::Ligero, (Some(i), Some(i))).unwrap();
+        }
+    }
+
+    /// Static links hiding: to another segment by a shift and by a broadcast row, and to a public
+    /// table; each accepted when true and refused at the opening when one coordinate lies. These
+    /// are the declared shapes of every branch of `hidden_shape`.
+    #[test]
+    fn the_hiding_link_runs_static_links_and_public_tables() {
+        let run = |lva: usize, lvb: usize, target: StaticTarget, host: &[u64], src: &[u64], source: RecordSource| {
+            let layout = Layout::new(&[("host", lva + 9), ("src", lvb + 9)]).unwrap();
+            let mut table = vec![0u64; layout.words()];
+            table[layout.word_range(SegId(0))].copy_from_slice(host);
+            table[layout.word_range(SegId(1))].copy_from_slice(src);
+            let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
+            let h = AdjacentHost { seg: SegId(0), lane_vars: lva, stride_vars: 9, target, source, record: vec![0, 1, 2], ports: vec![port] };
+            hidden_run(&layout, &table, &AdjacentLinkCo::new(&layout, vec![h]).unwrap(), ZkPcsMode::Ligero)
+        };
+        for (lva, lvb, target) in [(3, 4, StaticTarget::Shift(5)), (4, 3, StaticTarget::Shift(2)), (4, 3, StaticTarget::Row(6))] {
+            let src = source(lvb);
+            let host = reader(lva, target, &src);
+            let seg = RecordSource::Segment(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 9 });
+            run(lva, lvb, target, &host, &src, seg.clone()).unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            let mut lie = host.clone();
+            lie[8 + 6] ^= 1 << 21;
+            assert_eq!(run(lva, lvb, target, &lie, &src, seg).unwrap_err(), "prove: Masks", "{target:?}: a lie");
+        }
+        for (lva, lvb, rows, target) in [(3, 3, 8, StaticTarget::Shift(0)), (3, 4, 13, StaticTarget::Shift(2)), (4, 3, 7, StaticTarget::Row(6))] {
+            let mut src = source(lvb);
+            src[8 * rows..].iter_mut().for_each(|w| *w = 0);
+            let tbl = PublicTable { lane_vars: lvb, rows: (0..rows).map(|v| src[8 * v..8 * v + 3].to_vec()).collect() };
+            let public = RecordSource::Public(std::sync::Arc::new(tbl));
+            let host = reader(lva, target, &src[..8 * rows]);
+            run(lva, lvb, target, &host, &src, public.clone()).unwrap_or_else(|e| panic!("public {target:?}: {e}"));
+            let mut lie = host.clone();
+            lie[8 + 6] ^= 1 << 21;
+            assert_eq!(run(lva, lvb, target, &lie, &src, public).unwrap_err(), "prove: Masks", "public {target:?}: a lie");
+        }
+    }
+
+    /// The field elements of a proof in the order the prover sent them.
+    fn sent_in_order(proof: &AdjacentLinkProof) -> Vec<BinExt> {
+        let mut log = Vec::new();
+        for h in &proof.hosts {
+            log.extend(h.shift_rounds.iter().flatten().copied());
+            log.extend(&h.shift_vals);
+            log.extend(h.lane_rounds.iter().flatten().copied());
+            log.extend(&h.lane_vals);
+            log.extend(h.batch.rounds.iter().flatten().copied());
+            log.push(h.batch.value);
+        }
+        log
+    }
+
+    /// Everything a hiding run shows before the opening: the padded messages, the products'
+    /// messages, the queries and the claims' public parts; and the pads it ran under.
+    #[allow(clippy::type_complexity)]
+    fn hidden_view(
+        layout: &Layout,
+        co: &AdjacentLinkCo,
+        words: &[u64],
+        sends: Result<&[BinExt], &[BinExt]>,
+        product_pads: &dyn Fn(&[(BinExt, BinExt)], &[BinExt]) -> Vec<BinExt>,
+    ) -> (Vec<BinExt>, (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>), Vec<dsig_binfield::zk_masks::SparseQuery>, Vec<(Vec<BinExt>, crate::hidden::Hid)>, Vec<BinExt>) {
+        let shape = co.hidden_shape(layout);
+        let bits = Bits { layout, words };
+        let mut t = BinTranscript::new(b"view");
+        let replay = t.clone();
+        // `Ok(pads)`: the committed pads. `Err(view)`: the padded values, the pads derived.
+        let (proof, true_claims, send_pads) = match sends {
+            Ok(pads) => {
+                let mut tx = Tx::padded(&mut t, pads);
+                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+                assert!(tx.used_exactly(shape.sends));
+                (p, c, pads.to_vec())
+            }
+            Err(view) => {
+                let mut tx = Tx::explaining(&mut t, view);
+                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+                (p, c, tx.explained_pads())
+            }
+        };
+        assert_eq!(send_pads.len(), shape.sends);
+        // The factors of the products depend on the message pads only (no product feeds another here).
+        let mut pads = send_pads.clone();
+        pads.resize(shape.slots(), BinExt::ZERO);
+        let factors = {
+            let mut rec = Recorder::prover(0, shape, &pads);
+            co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
+            rec.factor_values()
+        };
+        pads.truncate(shape.sends);
+        pads.extend(product_pads(&factors, &send_pads));
+        let mut rec = Recorder::prover(0, shape, &pads);
+        let claims = co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
+        let (msgs, queries) = rec.seal_prover(&mut t).unwrap();
+        for ((z, v), (tz, tv)) in claims.iter().zip(&true_claims) {
+            assert_eq!((z, v.eval(|s| pads[s])), (tz, *tv), "a hidden claim is the true claim under the pads");
+        }
+        assert!(queries.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads[s]) == q.value), "every query holds of the pads");
+        (sent_in_order(&proof), msgs, queries, claims, pads)
+    }
+
+    /// Zero knowledge of the run, as a statement about pads: take the view of one witness under
+    /// uniform pads; for another witness of the same shape there are pads (the first witness's,
+    /// shifted) under which its honest run shows exactly that view, with the same queries, all of
+    /// them true, and the same public parts of its claims. The pads are in bijection, so under
+    /// uniform pads the two views are identically distributed. What is left is the opening.
+    #[test]
+    fn the_pads_of_one_witness_explain_the_view_of_another() {
+        let lv = 4;
+        let layout = Layout::new(&[("host", lv + 9)]).unwrap();
+        let co = local_link(&layout, lv, 1);
+        let shape = co.hidden_shape(&layout);
+        let (wa, wb) = (chains(lv, &[3, 5, 1, 4]), chains(lv, &[9, 2, 2]));
+        assert_ne!(wa, wb);
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let pads_a: Vec<BinExt> = (0..shape.slots()).map(|_| ext()).collect();
+        let a = hidden_view(&layout, &co, &wa, Ok(&pads_a[..shape.sends]), &|_, _| pads_a[shape.sends..].to_vec());
+
+        // The verifier's `e` of the products, from the view alone.
+        let sent = a.0.clone();
+        assert_eq!(sent.len(), shape.sends);
+        let (products, cross, opened) = &a.1;
+        let e = {
+            let mut t = BinTranscript::new(b"view");
+            let mut tx = Tx::explaining(&mut t, &sent);
+            let bits = Bits { layout: &layout, words: &wb };
+            co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+            t.absorb_ext(crate::hidden::LABEL_PRODUCTS, products);
+            t.absorb_ext(crate::hidden::LABEL_PRODUCTS, cross);
+            t.challenge_ext()
+        };
+        // The second witness's pads: its messages' pads are derived from the view; per product,
+        // `alpha' = z + e a'`, and the two pads that keep `w'` and `t'`.
+        let b = hidden_view(&layout, &co, &wb, Err(&sent), &|factors, _| {
+            factors
+                .iter()
+                .enumerate()
+                .flat_map(|(j, &(fa, fb))| {
+                    let alpha = opened[j] + e * fa;
+                    [products[j] + fa * fb, alpha, cross[j] + alpha * fb]
+                })
+                .collect()
+        });
+        assert_eq!((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2), "one view, two witnesses");
+        assert_eq!(a.3, b.3, "the claims' points, public parts and pads");
+        assert_ne!(a.4, b.4, "under different pads");
     }
 }

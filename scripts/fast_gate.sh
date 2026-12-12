@@ -45,7 +45,7 @@ run "compile, qsag-cred without and with cap-fold" bash -c \
 run "thread pool" cargo test -p dsig-field --lib -- par::
 run "opening, plan table, verifier cases" cargo test -p dsig-binfield --lib -- pcs:: pcs_plan::
 run "plan table against Lean" cargo test -p dsig-binfield --test lean_binpcs_plan
-run "slab: field rows, links, in-place Keccak" cargo test -p dsig-slab --lib -- binext_mul adjacent_link keccak_in_place
+run "slab: field rows, links, in-place Keccak, hidden values" cargo test -p dsig-slab --lib -- binext_mul adjacent_link keccak_in_place hidden::
 run "slab end to end" cargo test -p dsig-slab --test slab
 run "lattice wrap" cargo test -p dsig-compress --test wrap
 run "sheetpan: VK build, gadgets, Keccak layers" cargo test -p dsig-sheetpan --lib -- \
