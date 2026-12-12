@@ -1825,6 +1825,7 @@ mod tests {
                         z_blind: vec![BinExt::basis(11); 4],
                         pow_nonce: 42,
                         opened_cols: vec![GF2_64(99); 8],
+                        opened_salts: vec![0x5A; profile.salt_bytes()],
                         digest_bytes: profile.digest_bytes() as u8,
                         siblings: vec![0xAB; 2 * profile.digest_bytes()],
                     },
