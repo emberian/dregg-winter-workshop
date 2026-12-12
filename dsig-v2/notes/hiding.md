@@ -30,10 +30,13 @@ program, so it needs (1) to (3) anyway and adds the verifier's hashing as witnes
 Built since the first version of this note (section 3a): the word rows of `sem_vm`'s hiding mode
 (the entry, every region, the sponge) are the transparent word coprocessors under `run_hidden`.
 `tree 13` hiding went from 3.27 s to 1.60 s and from 1.56 MB to 1.16 MB with only those moved.
-Next, in order: the single opening for `sem_vm`'s hiding mode (section 5; ember: prototype, test,
-mechanise the mask argument, measure, then decide), the wiring and the multiplier, and the pointer
-link once lane-structure's "ports as rows" lands (one link sum-check to pad instead of one per
-port). The twins are deleted as their callers move; deployed callers move on ember's word.
+
+The single opening (section 5) is tested, not built. The test settles where the uniform words
+of a hiding table must sit (one pad block in each row of the first fold, the code evaluated on a
+coset) and finds three things the proposal lacked: the opening sends 440 words of view before
+any uniform row is folded in, the bank's linear queries need a claim the transparent opening
+does not have, and the data must be cut around the uniform words. Section 5.3 says what each
+takes; section 8 is the list of what remains, written for whoever continues this.
 
 ## 1. What exists [C]
 
@@ -278,7 +281,7 @@ stamp, a cap-fold, a passkey half). VEIL's introduction rejects it for the same 
 turns, sheetpan): there the last step's wrapper should be the verifier program under `run_hidden`,
 which is the generic layer again. So: not instead of (1), and only after it.
 
-## 5. The opening: which should exist
+## 5. The opening: one opening, on the transparent one
 
 Both hiding openings do (2) and (3); they differ in cost. bb2, Everyday80, `tree 13` (2^28 bits),
 8 threads [M, `recursion.md` 1.8]: Ligero commits in 0.36 s and opens in 0.52 s, proof 1.56 MB,
@@ -286,41 +289,202 @@ verifier 8.48 M products; coset BaseFold commits in 5.5 s and opens in 6.5 s, pr
 verifier 172 k products, 2.5x the memory. BaseFold's cost is its mask: a second, independent
 message `omega` of `GF(2^320)` elements as long as the table, five sixths of the committed bytes.
 
-**Proposal (ember's decision; nothing here is built).** The hiding opening should be the
-transparent `BinPcs` on a table that also holds the bank, `q 2^f0` uniform words at the low end
-(the queried fibers' pads), and `J >= 5` uniform rows of the first fold stage (the mask), with the
-messages sent before the first fold completes padded by the bank and the bit claim reduced by the
-trace layer. Argument for the mask [E, not mechanised]: after the first stage of arity `f0` the
-folded message is `sum_u eq(r, u) P(u, .)`; with `J` uniform rows whose weights `eq(r, u_j)` span
-`GF(2^320)` over `GF(2^64)` it is uniform, and conditioned on the `q` opened fibers it stays
-uniform on its coset, because the kernel of "encode and read `q` positions" over `GF(2^320)` is
-the kernel over `GF(2^64)` tensored up. Everything after stage 0 is a function of that message.
-Cost [E]: `J / 2^f0` more table (8/64 at `f0 = 6`), `q 2^f0` words of pads, proof and verifier
-those of the transparent opening plus the bank's folded weight; soundness is the transparent
-opening's own accounting and Lean (`BinPcsPlan`, the affine fold), which the hiding openings do
-not have. It would replace both `zk_ligero.rs` and `zk_basefold.rs`. It changes every hiding
-proof and invalidates stored coset ZK-BaseFold commitments; it needs a first fold stage of arity
-`f0` in the plan table, which is `dsig-binfield`'s policy. Until it is decided: keep both, Ligero
-as the default (prover time), and do not move coset ZK-BaseFold to the affine fold on its own,
-since this proposal would retire it.
+**Proposal (ember: "prototype and test first"; the test is done, the opening is not built).** The
+hiding opening is the transparent `BinPcs` on a table that also holds uniform words: a pad block
+in every row of the first fold stage, and a few rows that are uniform throughout. Its soundness
+is then the transparent opening's own accounting and Lean, which neither hiding opening has. The
+experiment below settles where the uniform words must sit and how many, and finds three things
+the proposal as first written did not have (5.3). So this section ends in a changed plan, not in
+a built opening.
 
-The cheapest experiment that could show the proposal wrong: in a test, commit a table with mask
-rows through plain `BinPcs`, open at a point, and check on two tables that the stage-1 message
-and the opened fibers are explained by a shift of the mask rows and pads (the analogue of
-`the_pads_of_one_witness_explain_the_view_of_another`). Not run.
+### 5.1 The experiment
 
-**A correction to the fiber pads, by analysis, not yet tested** [E]. `BinPcs` encodes the table's
-Möbius transform, so the symbol at a domain point `x` is the table's multilinear extension at
-`(W_0(x), .., W_{k-1}(x))`, the normalised subspace polynomials. For `x` in the first `2^k` points
-of the domain (a fraction `rho` of the positions) that point has a `1` at the top coordinate `t`
-of `x` and zeros above it: the symbol reads only the table's words `[2^t, 2^(t+1))`. Uniform words
-at the low end of the table therefore hide the queried fibers everywhere except on that fraction.
-The pads have to be one block of `q 2^f0` words at the low end of each level `[2^t, 2^(t+1))`,
-about `k - log2(q 2^f0)` blocks (about 1% of a 2^27-bit table, more than a 2^17-bit table holds),
-or the code has to be evaluated off the first `2^k` points, which is what coset ZK-BaseFold's
-"disjoint coset" is and is not the transparent opening as it stands. Likewise the `J` uniform rows
-cost `J / 2^f0` of the table whatever the level structure. The prototype has to settle these with
-the test above before anything else; ember's answer to the proposal is "prototype and test first".
+`dsig-binfield/src/pcs_fiber_pads.rs` (six tests, `cargo test -p dsig-binfield --lib -- fiber_pads::`,
+4.7 s on the Mac in the dev profile) [M]. Once the verifier's coins are fixed, everything an
+opening shows of the table is linear over `GF(2^64)` in the table's words: the 64 lane
+evaluations (as the 320 words `c_k` the verifier packs them into), `(c0, c2, e0, e1)` of each
+fold round of the first stage, the polynomial after the first stage (every later message, tree
+and fiber is a function of it), and the opened stage-0 fibers. "Hidden" is then linear algebra:
+every change of the data is matched by a change of the uniform words that leaves all of it
+unchanged. The tests decide that by elimination over `GF(2^64)`, running the opening's own
+prover functions (`first_round`, `fold_round`, `lane_evals_by`) with the coins injected.
+
+* **The model is the opening** (`the_model_is_the_opening`). A real `commit`, `open` and `verify`
+  at `2^16` bits, rate 1/4, one stage of fold 4; the verifier's coins and positions are replayed
+  from its transcript, and the model gives the proof's lane evaluations, its first-stage rounds,
+  its final polynomial and its opened fibers.
+* **Pads at the low end do not reach the message subspace**
+  (`a_low_end_block_does_not_reach_the_fibers_of_the_message_subspace`). The table is `2^f0` rows
+  of the first stage (row `u` is the words `u + 2^f0 y`), and the fiber at index `o` shows, of
+  each row, its multilinear extension at `(What_f0(o), ..)`. For `o` in the first `2^k` points of
+  the domain that point is `(.., 1, 0, .., 0)` with the `1` at `o`'s top bit `t`: it reads the
+  row's entries `[2^t, 2^(t+1))` and nothing else. With a block of `2^s = 8` uniform entries at
+  the low end of each row, 56 of the 256 fibers (21.9%, `rho - 2^(s + f0 - d0)` of all positions)
+  cannot be moved by the pads at all: the test checks that every pad word has weight zero in all
+  16 symbols of each of them. This is the tooth the correction of the earlier version predicted.
+* **Three layouts work** (`the_three_layouts_explain_two_to_the_s_opened_fibers_and_no_more`).
+  For `2^s` opened fibers in the worst places, the pads take them to any values with (A) one
+  block at the low end of each level `[2^t, 2^(t+1))` of every row, any position opened; (B) one
+  block per row and the code evaluated on the coset `X^d0 + U`, any position opened; (C) one
+  block per row and no position opened inside the first `2^k` points. One fiber more than `2^s`
+  is out of reach in each, and one position inside the message subspace breaks (C).
+* **Uniform rows and the first stage** (`five_uniform_rows_are_one_element_short_under_the_affine_fold`).
+  With the plain fold `p_e + alpha p_o` the polynomial after the stage is `sum_u c_u f_u`, `c_u`
+  in `GF(2^320)`, and five uniform rows explain it, four do not. The opening's fold is the affine
+  one, `p_e + (alpha + beta Y) p_o`: a row's weight becomes `c_u0 + c_u1 Y`
+  (`FiberPads.affine_fold_weights`), the polynomial has one more coefficient, and five rows are
+  short by exactly that element (five words) when the pad blocks are all used by opened fibers.
+  A sixth row closes it, or two spare entries in each pad block. Four seeds each.
+* **Two tables, one view**
+  (`a_shift_of_the_uniform_words_explains_stage_one_and_the_fibers_of_another_table`). With six
+  uniform rows of sixteen and a pad block in each other row, the data of a second table is given
+  uniform words under which its polynomial after the first stage and its six opened fibers are
+  those of the first table, at the same coins and positions; the equality is recomputed from the
+  shifted table, not read off the solver. **The same shift does not explain the lane evaluations
+  or the first stage's rounds: both differ** (asserted).
+* **What is sent before the first stage ends**
+  (`uniform_rows_in_general_position_explain_the_lanes_and_the_first_rounds`). The lanes are 320
+  words of view and the rounds `20 f0`. At `2^17` bits the whole view is 1,141 words; eight
+  uniform rows (1,088 words with the pads) do not explain it (one seed) and nine (1,208) do
+  (three seeds). So uniform rows explain everything as soon as they have the words, **in general
+  position**: I have no argument that the position is general for every choice of coins, only
+  these instances.
+
+Lean (`Dsig/Crypto/FiberPads.lean`, standard axioms, an instance and a tooth each): a coordinate
+equal to `1` kills a pad's weight (`padWeight_eq_zero`, `symbol_ignores_pad`); where the weight
+is a unit one pad explains one position (`one_pad_explains`) and a block of two explains two
+positions with different coordinates and not two with equal ones (`two_pads_explain`,
+`two_pads_do_not_explain_equal_coordinates`); the affine fold's row weights (`affine_split`,
+`affine_fold_weights`, `plain_fold_keeps_constants`, `affine_fold_leaves_constants`). These are
+the identities, not a zero-knowledge statement: nothing in Lean speaks of `2^s` positions, of
+the rows' span or of the opening's view.
+
+### 5.2 The layout, from numbers
+
+Per row of the plan table (`Classical128`; `s = ceil(log2(queries + 2))`; the pad block is
+`2^(f0 + s)` committed words; capacity is what is left for data with 6 uniform rows) [C, from
+`pcs_plan_rows.rs`]:
+
+| table | rate, `f0`, queries | one pad block (B, C) | per-level blocks (A) | data capacity, B or C | data capacity, A |
+|---|---|---|---|---|---|
+| 2^17 bits | 1/2, 4, 452 | 8,192 words, 4x the table | does not fit | none | none |
+| 2^20 | 1/8, 5, 127 | 50% | 100% | 40.6% | none |
+| 2^21 | 1/4, 5, 179 | 25% | 75% | 60.9% | 20.3% |
+| 2^22 | 1/4, 5, 181 | 12.5% | 50% | 71.1% | 40.6% |
+| 2^25 | 1/16, 6, 89 | 1.6% | 10.9% | 89.2% | 80.7% |
+| 2^27 | 1/8, 6, 117 | 0.4% | 3.5% | 90.3% | 87.4% |
+
+The smallest table that holds a payload: 2^17 bits of data need a 2^20-bit table with one block
+(8x) and 2^21 with per-level blocks (16x); 2^22 bits need 2^23 and 2^27 need 2^28 either way (a
+full power of two always doubles; `tree 13`'s 72 M bits fit in 2^27 either way).
+
+What each changes in the transparent opening as it stands:
+
+* **(A) per-level blocks:** nothing in the opening. The layout must keep `q 2^f0` words free at
+  the low end of every level of the committed table, and no table below 2^21 bits can hold them.
+* **(B) the code on a coset:** the domain. `Subspaces` gets an offset (`X^d0`, so the points are
+  the second half of the next larger subspace): the encoder's lookup tables, `fold_code`'s and
+  the verifier's `twiddle` and `point`, `final_codeword`, and one more integer in the
+  descriptor. The sum-check, the messages and the proof's size do not change. The accounting's
+  arithmetic takes a length and a dimension only (`BinPcsAffine.lean`, `accounting::proximity`),
+  so no row changes, provided the proximity theorem it instantiates holds for a Reed-Solomon code
+  on that evaluation set. I have not checked that against the statement lane-proximity is
+  porting (`notes/proximity-lean.md`); it is the one thing to check before choosing (B).
+* **(C) no query in the message subspace** (the coordinator's candidate): the sampler's range,
+  `[2^(k - f0), 2^(d0 - f0))`. The proximity test is then of the code punctured to the
+  complement: length `n (1 - rho)`, rate `rho / (1 - rho)`. At `-log2 sqrt(rate)` a query that is
+  2.4% more queries at rate 1/16, 6.9% at 1/8, 26% at 1/4, and **no code at all at rate 1/2**
+  (punctured rate 1), which is the rate of every row up to 2^17 bits. The fold maps the
+  complement onto the next level's complement and the final comparison is only at folded
+  positions, so the checks stay right; the rows, the query counts and the Lean rows would all be
+  new for the punctured code.
+
+**Chosen: (B), one block per row and the code on a coset**, subject to the check above. It has
+(C)'s table and none of its accounting change, and it is one parameter of the one opening:
+transparent proofs keep offset zero. (A) is the fallback that needs no change to the opening and
+costs 3.5% of a 2^27-bit table and half of a 2^22-bit one. Whatever the layout, **small hiding
+tables need rows of their own**: at the transparent rows nothing below 2^20 bits can hold its
+pad block, because those rows have 450 queries at rate 1/2. A row at rate 1/16 with a small
+first fold would hold a 2^17-bit payload in 2^19 bits [E]. That is a plan-table proposal for
+ember, not something to change in rows transparent proofs use.
+
+### 5.3 What the first version of the proposal did not have
+
+1. **The opening speaks before it folds.** The 64 lane evaluations and four elements a round of
+   the first stage are sent before any uniform row is folded in: 440 words of view at `f0 = 6`.
+   The first version said "padded by the bank". That is circular: the bank's linear queries are
+   settled by this same opening, and the coefficients of the relation those pads would have to
+   satisfy are the first stage's own coins. The test shows uniform rows explain them in general
+   position. Three ways to make that a statement: (i) the prover checks, before it sends
+   anything, that its uniform words explain the view at the coins it drew (a rank of 440 on the
+   free part of the rows) and aborts otherwise; zero knowledge is then exact and the unproved
+   fact is a completeness error, which can be measured; (ii) prove general position; (iii) keep
+   a full-length mask as coset ZK-BaseFold does, which is exact and is the cost this proposal
+   exists to remove. I would build (i).
+2. **The bank's linear queries need a claim the opening does not have.** The hiding slab hands
+   its opening one evaluation claim and linear queries on the bank
+   (`zk_ligero::open_trace(state, rho, mu_blind, extra, t)`). `BinPcs` proves evaluation claims
+   only. With the bank inside the table as words, a combined query is `sum_y P(y) V(y) = c` for a
+   sparse `V` with `GF(2^320)` weights: one more term in the weight of the opening's one
+   sum-check (its dual is supported on the same block when the bank sits at the low end), about
+   30 lines in `open_pre_and_post` and 30 in `verify_inner`, and a change to the claim binding.
+   The evaluation itself is then revealed in the clear (the uniform rows make it uniform), so
+   `p_otp` and the trace layer go.
+3. **The uniform rows are counted by three needs, not one.** Six rows explain the first stage
+   (5.1). An unopened leaf of the stage-0 tree is hashed without a salt, and what the view
+   leaves free of it is `64 (J - 5)` bits for `J` uniform rows [E, by the same count]; 256 bits
+   need `J = 9`. An argument that does not lean on general position for the first stage needs
+   the rows' weights `(c_u0, c_u1)` to span `GF(2^320)^2` over `GF(2^64)`: ten rows [E, argued,
+   not tested]. So: 8 of 64 rows (an aligned eighth, 12.5% of the table) if general position is
+   accepted, 16 of 64 (a quarter) for margin on all three. The first version said 5 to 8.
+4. **Rows are rows of the committed table, so data must be cut around them.** A row is the
+   words with the same low `f0` bits of the committed index. Committing the logical table with
+   its top `f0` word-index bits moved to the bottom makes the uniform rows one aligned block of
+   the logical table (its top eighth) and the pad blocks one aligned block of `2^(f0 - 3 + s)`
+   words in each of its other eighths. No data segment may contain a pad block, so a segment
+   larger than a sixteenth of the table has to be cut. That is tiling, by public counts, and it
+   is what the transparent claim batch already does (claims as terms on a dense table): the
+   single opening, the claim batch with padded messages and tiling in hiding are one piece of
+   work, not three.
+
+### 5.4 What it would cost
+
+Proof bytes of the openings alone on equal tables, one evaluation claim (and two mask queries
+for Ligero), from `examples/zk_opening_profile.rs` at `1f60faf5` (sizes do not depend on the
+machine; run on the Mac in the dev profile) [M]:
+
+| table | transparent `Classical128` | transparent `Qrom128` | ZK-Ligero `Everyday80` |
+|---|---|---|---|
+| 2^27 bits, 833 mask slots | 274,786 B | 387,940 B | 795,837 B |
+| 2^26 bits, 950 mask slots | 214,188 B | not run | 593,133 B |
+| 2^20 / 2^21 bits | 82,386 / 123,208 B | not run | 104,213 B at 2^19, 78,293 B at 2^17 |
+
+ZK-Ligero's numbers are after `7a6dbf94` (it now commits only the rows that hold payload), so
+they are below section 3a's 1,116,726 B for the same table. Coset ZK-BaseFold was not run on
+these tables, and no times were taken with this example: hbox stayed above the load limit.
+
+For `tree 13` the single opening would commit the same 2^27-bit table (72 M bits of data, an
+eighth of uniform rows, 0.4% of pads and the bank fit in it), so its opening is the first
+column's, at a higher target than `Everyday80`: about 0.27 MB of opening and 0.04 MB of
+coprocessor messages against 1.16 MB measured in section 3a, with the transparent opening's
+commit and open times (101 ms and 101 ms in section 3a's transparent run, against 116 ms and
+175 ms) [E, from measured parts]. An `Everyday80`-level row (168 round-by-round bits in place
+of 192, 32-byte digests) would be about 0.19 MB at 2^27 [E: queries 117 to about 102, the
+digest-dependent 60% of the bytes scaled by 32/50]. For small tables the single opening does not
+win on bytes at the transparent rows: a 2^17-bit payload is 82 KB (in a 2^20-bit table, at
+`Classical128`) against Ligero's 78 KB (at `Everyday80`). Which tier hiding paths run at is
+ember's decision.
+
+**Accounting.** Soundness is the transparent opening's, unchanged: the uniform words are table
+content, the word-weight claim adds one term to the claim-batching count the accounting already
+charges at `MAX_CLAIMS`, and (B) changes no length or dimension. The new term is on the
+zero-knowledge side only: the probability that the coins are not in general position, which
+route (i) turns into a completeness error.
+
+**Decisions for ember, with the next agent's first week depending on them:** (B) against (C)
+against (A); route (i) for what is sent before the first fold; 8 or 16 uniform rows; hiding rows
+for small tables; and, later, the target hiding paths run at. Until then: keep both hiding
+openings, Ligero as the default, and do not move coset ZK-BaseFold to the affine fold on its own.
 
 ## 6. A zero-knowledge statement for what ships
 
@@ -329,8 +493,10 @@ coprocessor run; (b) the batch's masked sum-check, `ZkSumcheckChar2.
 char2_masked_sumcheck_simulator_bijection`, with claim and final value now functions of public
 parts; (c) a hypothesis `OpeningZk`: the opening's view is determined by the queries, their values,
 `rho`, `mu_blind` and coins independent of the table. (a) and (b) are proved; (c) is the open
-obligation for either opening and would be discharged by section 5's argument for the proposed
-one. For proofs that still run twins, `ZkSpine.lean` models an older slab (ledger Z-1) and nothing
+obligation for either opening. For the proposed one it is section 5.1's linear algebra, of which
+Lean has the two identities (`FiberPads.lean`) and the tests have instances; the general
+statement (any `2^s` positions, the rows' span, general position or the prover's check of it) is
+not written. For proofs that still run twins, `ZkSpine.lean` models an older slab (ledger Z-1) and nothing
 changes until the twins go.
 
 ## 7. Open, and not done
@@ -343,6 +509,13 @@ changes until the twins go.
   carried inputs (`refuse_fields_in_zk`), and its links, multiplier and wiring are twins.
 * 2026/2880 and 2026/391 are not read.
 
+Tests of the opening experiment (section 5.1): `dsig-binfield` `pcs::fiber_pads::`
+`the_model_is_the_opening`, `a_low_end_block_does_not_reach_the_fibers_of_the_message_subspace`,
+`the_three_layouts_explain_two_to_the_s_opened_fibers_and_no_more`,
+`five_uniform_rows_are_one_element_short_under_the_affine_fold`,
+`a_shift_of_the_uniform_words_explains_stage_one_and_the_fibers_of_another_table`,
+`uniform_rows_in_general_position_explain_the_lanes_and_the_first_rounds`.
+
 Tests of the word rows on the layer: `dsig-slab` `word_ops::tests::`
 `the_word_coprocessors_run_hiding_on_their_transparent_segments`,
 `a_false_row_is_refused_hiding_and_accepted_without_the_outer_final_check`,
@@ -352,3 +525,93 @@ Tests of the word rows on the layer: `dsig-slab` `word_ops::tests::`
 `the_hiding_word_rows_refuse_a_false_row_and_a_changed_proof`,
 `a_hiding_call_cannot_read_an_unconstrained_lane`, and the hiding scenarios of `tests/sem_vm_v2.rs`
 (5, 7, 8, 9). Lean: `HiddenAlgebra.quadNext_eq`, `Hid.eval_quadNext`.
+
+## 8. What remains, for the next agent
+
+Written for someone who has not read the conversations behind this note. Paths are from the
+repository root; line numbers are at `1f60faf5` and will drift, so each item names the symbol
+too. Read sections 0, 3, 3a and 5 first. The numbers to measure against are section 3a's
+(hbox, 8 threads, `Everyday80`, `sem_vm_bus_profile tree zk 13` and `merkle zk 512`), and the
+binaries for "before" (`profile.base-6a9d481b`) and "word rows on the layer"
+(`profile.layer-words`) may still be in `/home/hbox/lanes/dww-lane-hiding-design/bin`.
+
+**How a coprocessor goes onto the layer** (do this the same way each time). Implement
+`dsig_slab::hidden::Coprocessor` for the *transparent* coprocessor: its prover sends through a
+`Tx`, its verifier is generic in `A: Algebra` and states every check with `A::zero`
+(`dsig-v2/crates/dsig-slab/src/hidden.rs`; worked examples `adjacent_link.rs:695`,
+`word_ops.rs:3955`, `4202`, `4570`). `CoProver`/`CoVerifier` become delegations with `Plain`.
+Then the caller swaps the twin for `ZkSlabProver::run_hidden` / `ZkSlabVerifier::run_hidden`
+(`dsig-slab/src/zk.rs:1257`, `1649`) on the transparent segment and drops the twin's blinding
+segment from its layout. Tests to copy: `hidden::harness::{run, refusals, one_view_two_witnesses}`
+gives the round trip, the refusal with its check off, and two witnesses under one view. The
+transparent transcript must not change: the control is the gate's transparent suites
+(`scripts/hbox_gate.sh lane-<name> <paths>`), not a byte pin.
+
+1. **The wiring and the multiplier of `sem_vm`'s hiding mode.** Twins: `WiringZk`
+   (`dsig-slab/src/wiring.rs:2241`, the masked sum-check over the whole table at `2654` on) and
+   `IntMulZkCo` (`dsig-slab/src/intmul.rs:1238`, 36 masked sum-checks). Callers in `sem_vm`:
+   `panzk/crates/panzk-zkvm/src/sem_vm.rs` `prove_zk` (`3561` to `3587`) and `verify_zk` (`3715`,
+   `3723`), layout in `build_zk_systems_and_layout` (`2884`, the multiplier at `2976`). Measure
+   against: wiring 187 ms hiding and 0.1 ms transparent, `tree 13`; the multiplier is not in
+   `tree` or `merkle`, so pick a workload with `MulU64` rows before starting. Blocked by
+   nothing. `WiringZk` has many other callers (below); only `sem_vm`'s moves.
+2. **The pointer link.** Twin: `PointerLinkZkCo` (`dsig-slab/src/pointer_link_zk.rs:147`).
+   Callers: `sem_vm.rs` only (`exec_zk_link` at `2770`, the arena and hash links at `2782`,
+   blinding sizes at `2814`). The transparent link became "ports as rows" in `855f02f3`
+   (`pointer_link.rs`, `notes/pointer-link.md`), so the padded values per link no longer grow
+   with the ports. Measure against: call link 416 ms and arena link 309 ms hiding, 44 ms and
+   23 ms transparent, `tree 13`; three links of about 100 ms each at `merkle 512`. Keep
+   `a_hiding_call_cannot_read_an_unconstrained_lane` (`sem_vm.rs`, tests) passing: it is the
+   forgery of 2026-12-10. This is the largest single gain left: the two links and the wiring are
+   912 ms of `tree 13`'s 1,599.
+3. **What `sem_vm`'s hiding mode refuses** (`refuse_fields_in_zk`, `sem_vm.rs:2862`): field
+   rows, adjacent ports, static reads, table reads, aligned ports and carried inputs. The
+   adjacent link is already on the layer in every variant (`adjacent_link.rs`), so adjacent
+   ports, static reads and table reads need only `prove_zk` to run it under `run_hidden` and
+   the refusal lifted, with a test each. Field rows need `BinExtMulCo`
+   (`dsig-slab/src/binext_mul.rs`) on the layer; its twin `BinExtMulZkCo` (`1725`) proves one
+   lane in its own segment and is not what a region's lanes need. Aligned ports and carried
+   inputs need `aligned_link.rs` on the layer. The in-place Keccak permutation
+   (`keccak_in_place.rs`) is the fourth feature the brief named; the sponge runs as
+   `SimdWordAndCo` today. Say for each which did not come for free and why.
+4. **The remaining twins and who holds each.** `WordAndZkCo` (`word_ops.rs:4729`):
+   `slab_circuit.rs`, `dsig-compress` (`labinius71.rs`, `slab_circuit_slbz`), `panzk-zktls`
+   (`lib.rs`, `schedule_circuit.rs`), `panzk-zkvm` (`bundle.rs`, `layerless_spine.rs`).
+   `WiringZk`: those and `panzk-xorand`. `IntMulZkCo`: `slab_circuit.rs`, `dsig-compress`,
+   `panzk-zktls`, `bundle.rs`, `sem_vm.rs`. `ChannelZkCo` (`channel.rs:2272`):
+   `pointer_link_zk.rs` and tests. `TwistZkCo` (`twist.rs:207`): `panzk-zkvm` `zk.rs`,
+   `bundle.rs`. `SelfShoutZkCo` (`self_shout.rs:670`), `ShoutZkCo` (`shout.rs:900`):
+   `slab_circuit.rs`, `dsig-compress`. `CircuitZkCo` (`circuit.rs:388`): tests only.
+   `BinExtMulZkCo`: `sem_vm.rs` imports it. All but `sem_vm` are deployed paths (onion stamps,
+   cap-fold, the passkey, zkTLS, the layerless spine, slab circuits): moving one changes its
+   proofs and invalidates stored commitments that contain blinding rows, so each is ember's
+   word. A twin is deleted when its last caller has moved. From the passkey lane: half of the
+   passkey's 2^19-bit binary table is the XOR-AND gadget's uniform upper half, there to hide
+   one claim value; a hidden claim (`Blinding::Pad`) removes it and about 14.7 KB.
+5. **The single opening, the padded claim batch and tiling in hiding: one piece of work**
+   (section 5.3). In order: (a) ember's decisions listed at the end of 5.4, and the check that
+   the proximity theorem holds on a coset. (b) In `dsig-binfield/src/pcs.rs`, as parameters of
+   the one opening and after telling lane-structure, which owns the coming wire switch
+   (`notes/explore-pcs.md` 11): a domain offset in `Subspaces` (`490`; users `additive_fft`,
+   `fold_code` at `774`, `OpenedFibers::rebuild`, `final_codeword` at `2264`), and a word-weight
+   term in the opening's sum-check (`open_pre_and_post` at `1877`, after `first_round`;
+   `verify_inner` at `2105`, in the final check; `bind_pcs_statement` at `1362`).
+   `pcs_fiber_pads.rs` already has the coset's points (`Shape::point`) to test the encoder
+   against. (c) In `dsig-slab/src/zk.rs`, a third opening beside `ZkPcsMode`'s two (`70`) that
+   commits the dense table with its uniform rows and pad blocks and opens with `pcs::open`; the
+   masked batch (`open_slab`, `1336`) becomes `claim_batch.rs` with its messages sent through a
+   `Tx`, which also lifts `run_hidden`'s refusal of tiled layouts (`1266`, `1657`).
+   `layout.rs` needs reserved blocks. (d) The prover's check that its uniform words explain the
+   view, or the proof that makes it unnecessary. (e) Measure `tree 13` and `merkle 512` against
+   section 3a and 5.4, and write the accounting row. It invalidates nothing while only
+   `sem_vm`'s hiding mode uses it.
+6. **The Lean statement for what ships.** Have: `Dsig/Crypto/HiddenAlgebra.lean` (the layer:
+   `view_shift`, `shift_shift`, `Hid.query_iff`, `product_check_sound`, the quadratic rounds),
+   `Dsig/Crypto/FiberPads.lean` (the opening's two identities),
+   `ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection` (the masked batch). Missing, in
+   the order they are worth: the view of a whole proof as the product of per-coprocessor views
+   and the batch's (prose in section 6); the opening's view for `2^s` positions and `J` rows
+   (section 5.1's linear algebra, which needs a rank or span notion; ember allows Mathlib where
+   the mathematics is involved); `Dsig/Crypto/ZkSpine.lean` still models the older slab (drift
+   ledger Z-1) and should be replaced, not extended. Fiat-Shamir is a hypothesis throughout.
+   Another prover is reserved for the full simulator; coordinate before starting it.
