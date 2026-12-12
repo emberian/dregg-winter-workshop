@@ -338,6 +338,9 @@ so the codeword per bit is 4x longer (commit permutations 49K → 655K).
 
 ## 12. The `BinPcs` transcript as a program (2026-12-11)
 
+(Section 13 replaces the template hash chain below with a public table and adds the challenge
+checks and the query list.)
+
 `panzk/lean/PanZk/Zkvm/SemVmTranscript.lean`: for a plan-table row, a protocol label and a claim
 count, `txEvents` walks `BinPcsVerify.coins` and `txStream` gives the absorbed byte stream `S` (every
 byte a constant, a data byte or a squeezed-block byte) and the refill positions; `txLanes` the
@@ -388,3 +391,110 @@ statement; the openings (fibers, siblings) are the query phase's; the grinding w
 not checked against `pow_bits`; consumers of the data fields (the field half, the query phase)
 must read the same arena words the chain absorbed. No Lean theorem yet that an accepting run
 computes `coins`.
+
+## 13. Public tables; the transcript's own checks; whom a static read names (2026-12-12)
+
+**Public tables.** A program may read a table whose content is a constant of the program
+(`SP.tread c key tbl pos n`, Lean `SOp.tread`, `Effect.tread`, `TablePort`; codec effect tag 8 with
+the rows, no new port list, so every older book's bytes are unchanged). Nothing commits the table:
+the verifier knows it. The read's port is `(en, key, vals..)` and the link checks it against the
+record of row `pos.rowOf i` of `tableRec tbl j = (!0, j, row_j..)`: the key is the row's own index,
+so the port says "the row my key names", and the key must be the row its position names.
+*Meaning*: a query `.table tbl key` whose reply `ReplyOk` requires to be `tbl[j]` with `key = j`
+(no derivation: the reply is a constant, not a lane). `book_sound` gains `hTable` (an enabled read
+holds the row its key names), `book_sound_ports` gains `TableFact` (an enabled read in row `i` holds
+`tableRec tbl (pos.rowOf i)`, which exists): one row, not "some valid lane", since the table has no
+free inputs. `table_gives_hTable`; satisfiable instance `tooth_table_read_satisfiable` (the
+executor's run of `tblBook`, a broadcast read of row 1); teeth `tooth_table_wrong_row` and
+`tooth_table_reply_pinned` (no run of `tblBook` returns anything but the row's value).
+*Link* (`dsig_slab::adjacent_link`, `RecordSource::Public`): the static host's shift check as
+before (targets `Shift(s)`, now also `Shift(0)` = the reader's own row, and `Row(r)`), but `N(rho)`
+is not reduced on a segment: the verifier computes `N(rho) = sum_v S_s(rho, v) Y(v)` (or `Y(r)`),
+`Y(v) = sum_c gamma_c T_c,tau(v)` from the table's words, one byte-table read per word and the
+shift relation's table over `max(m, mB)` bits. One claim per host (on the host), no lane batch, no
+source word batch. Rust test `adjacent_link::tests::static_links_to_a_public_table` (a lie refused
+and opening without the link, a read of the next row and of a row past the table's end refused).
+*A verifier inside a program* would not evaluate `Y`: `N(rho)` is a claim on a public matrix at
+the point `(tau_b, gamma, rho)`, the object route C carries (`recursion.md` 2.3: ZoltraaK folds its
+claims on the program tensor and on Keccak's matrix by one sum-check per child and leaves the last
+evaluation to the root). Ours would be the same: the inner verifier emits `(point, N(rho))` as an
+output claim, claims on the same table fold across children, and the outermost verifier evaluates
+`Y` once, natively, or (for a structured table such as the transcript's, a function of the plan
+row) through that structure.
+
+**The transcript on a public table.** Each lane's template (95 words: the 42 before, then the
+challenge masks `M1[17]`, `SEL[17]`, `M0[17]` and the query words' cell and parity) is row `u` of a
+public table, read at the lane's own row keyed by `u`. The hash chain (`H(template_u ‖ h_{u+1})`,
+three permutations, 46 arena reads) is deleted. A template that agrees with a forged label is
+now refused by the table link (`TABLE_LIE` in the executor; verifies with `skip_check("table")`).
+Counts before (`70de1988`) and after, [M, Mac, opcount, one run, `measure-6-transcript-table.txt`]:
+
+| shape | perms per lane | chain region | committed table | proof | verifier products | verifier perms |
+|---|---|---|---|---|---|---|
+| c13 before | 4 | 2^23 | 2^23 | 300,928 B | 152,387 | 6,156 |
+| c13 after | 1 | 2^23 | 2^24 | 305,349 B | 183,188 | 6,574 |
+| c17 before | 4 | 2^24 | 2^24 | 299,336 B | 158,405 | 5,970 |
+| c17 after | 1 | 2^24 | 2^24 | 309,689 B | 183,655 | 6,694 |
+| c22 before | 4 | 2^25 | 2^25 | 302,244 B | 158,498 | 5,989 |
+| c22 after | 1 | 2^25 | 2^25 | 310,647 B | 182,518 | 6,687 |
+
+A lane is 911 words (842 AND rows); the chain region keeps its size (1,024-word stride before and
+after). The after column also carries the new checks below: the query list's region (`r2`,
+62 words a lane, 2^21 at c13's 463 queries) pushes c13 past 2^23, and the verifier's products grow
+by the public table's `Y` (95 + 2 columns, a byte-table read per word, at 124-283 rows) and the
+second static host. The proof's permutation part fell from 56,598 to 48,678 B (c13).
+
+**The transcript's own checks.** The refill lane that draws a challenge word checks it: the grinding
+word's low `pow_bits` bits are zero (`M0`; the model's `pow` refusal), and each query word reduced
+to its bits equals the arena's `q_i` (`M1`, `SEL`, nine more arena reads). Region 2 (`qSrc`, a chain
+of `Q` lanes) checks the arena's `s_0 < .. < s_(K-1)` against the `q_i`: `q_i = s_(p_i)` with
+`p_i < K`, and for `j < K`, `s_j < s_(j+1)` and `s_j = q_(r_j)` with `r_j < Q`; the entry checks
+`K ≤ Q`. So the list is exactly the sampled set, sorted and deduplicated, where the query phase will
+read it. Tests: `transcript_query_list_is_the_sampled_set` (an entry dropped, one added, a repeat,
+two swapped, a position past the end: each traps); `transcript_refuses_the_pow_tampered_case`
+(the known-answer case `c17/nonce`, refused by the model with `pow`, traps; the book without the
+challenge checks runs it); and the challenge check is the fourth of
+`transcript_run_proves_and_each_check_refuses_its_forgery`'s forgeries (a query word one off,
+which `tx_c13_noc` runs and proves).
+
+**Whom a static read names.** A static read of row `r` of region `R` holds the record of *some*
+valid lane at that row (`book_sound_ports`, `StaticFact`): a lane whose inputs the program did not
+pin is any run of `R` the prover cares to lay out there. Position alone names the intended lane
+only when the row's content is fixed by something the verifier pins:
+* a public table (`TableFact`: no free inputs, the row is a constant);
+* a chain whose head is pinned at its row (read statically by a lane the verifier pins, which checks
+  the head's inputs), each later row pinned by the adjacent link to the previous row's callee;
+* a lane whose record the reader checks in full against values it already holds.
+Checking an index word (`arg0 = u + 1`) is not enough: a second chain carries the same indices.
+The forgery against `staticReadsBook` went through (a proof that the program on `(5, s0)` returns
+the answer of the chain from another `s0`, laid out first, verified); the book's start now reads
+row 0 of the chain after both calls and checks its inputs `(0, n, s0)`, and the forgery is the
+refusal test `a_static_read_trusts_only_a_pinned_row` (every forged lane is a valid run; the start
+traps; the proof is refused). No Lean statement: it is a property of a program, not of the machine
+(the machine's fact is `StaticFact`, already stated as "some lane at that row").
+
+**The duplex, word by word** (`SemVmTranscript` section 5, Lean): `absorb_block` (absorbing a whole
+136-byte block from its start is `keccakP12` of the sponge with the block's 17 words xored into
+the rate, word `j` the xor of bytes `8j .. 8j + 7` at their places) and `refill_copy` (the copy a
+refill permutes is `keccakP12` of the sponge before the block with the words of the bytes absorbed
+so far and of the padding xored in). Not proved: that a lane of `txSrc` computes those words from
+its template and arena reads (a statement about `evalSrc` of the 911-word lane), and that
+`txEvents`/`txStream` lay the bytes out in `coins`'s order. Those two are the missing links of
+"an accepting run computes `coins`".
+
+**Every proof field and what binds it** (transcript half).
+* Bound by being absorbed (every later challenge depends on them): the 64 lane values per claim,
+  each round's `(c0, c2)` and fold terms, the inner roots, the final coefficients, and the nonce
+  when `pow_bits > 0`.
+* The nonce when `pow_bits > 0`: also checked, the grinding word's low bits zero.
+* Constants, checked against the public table: the protocol label, the descriptor, the claim
+  count, every label and length prefix, `"squeeze"`, the zero bytes past the stream's end.
+* Squeezed blocks: each checked where it is absorbed by the refill lane that squeezes it.
+* Query indices: drawn, reduced to their bits, checked against the arena's `q_i`, and delivered as
+  the checked sorted, deduplicated list `s`.
+* Not bound by this program: the root and the claims (absorbed, but not tied to an outer
+  statement); the nonce when `pow_bits = 0` (not absorbed; the model refuses a nonzero one with
+  `shape`, which a decoder or the query phase must check); the openings (fibers, siblings: the
+  query phase's); and whatever reads the data fields later must read the same arena words the
+  chain absorbed.
+

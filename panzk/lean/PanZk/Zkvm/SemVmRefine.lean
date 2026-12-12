@@ -71,6 +71,8 @@ inductive Query where
   | hash (ins : List (BitVec 64))
   /-- A static read of a lane of region `region`, answered by its record's other words. -/
   | look (region : BitVec 64)
+  /-- A read of the row of the public table `tbl` that `key` names, answered by its words. -/
+  | table (tbl : List (List (BitVec 64))) (key : BitVec 64)
   deriving DecidableEq, Repr
 
 /-- A reply: `(ret0, fuel_out, status)` to a call, `(fst, snd)` to a read, the pointer to an
@@ -147,6 +149,12 @@ def lookOp (en : Bool) (k : BitVec 64) (n : Nat) (es : ESt) : ESt :=
   if en then (es.ask (.look k)).pushAll ((List.range (6 + n)).map fun i => es.reply.getD i 0#64)
   else es.pushAll ((List.range (6 + n)).map fun _ => 0#64)
 
+/-- A public table read: the reply is the `n` words of the row of `tbl` that `key` names
+(`ReplyOk`); status and fuel are the reader's own. -/
+def treadOp (en : Bool) (tbl : List (List (BitVec 64))) (key : BitVec 64) (n : Nat) (es : ESt) : ESt :=
+  if en then (es.ask (.table tbl key)).pushAll ((List.range n).map fun i => es.reply.getD i 0#64)
+  else es.pushAll ((List.range n).map fun _ => 0#64)
+
 def trapOp (en : Bool) (es : ESt) : ESt := if en then { es with status := 2#64 } else es
 
 def estep (es : ESt) : SOp → ESt
@@ -174,6 +182,7 @@ def estep (es : ESt) : SOp → ESt
   | .call c k a0 a1 cs _ => callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) (cs.map es.v) es
   | .hashAl ins nout => hashAlOp (ins.map es.v) nout es
   | .look c src _ n => lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) n es
+  | .tread c key tbl _ n => treadOp (es.runs (es.v c)) tbl (es.v key) n es
   | .extLin .. => es
   | .extMul .. => es
   | .extFromWords .. => es
@@ -231,6 +240,7 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
   | .field .. => none
   | .hashAl ins outs => some (.hash (ins.map w), outs.map w)
   | .look p => if w p.en = BitVec.allOnes 64 then some (.look (w p.region), p.vals.map w) else none
+  | .tread p => if w p.en = BitVec.allOnes 64 then some (.table p.tbl (w p.key), p.vals.map w) else none
 
 /-! ## 2. Value facts of the compiler's helpers -/
 
@@ -1201,6 +1211,69 @@ theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : Static
     · simp [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
     · simp [lookOp, ESt.pushAll, ESt.ask, hrs]
 
+theorem sim_tread (w : Nat → BitVec 64) (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat)
+    (st : RSt) (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opTread c key tbl pos n st) ∧ (RowsSat (opTread c key tbl pos n st).rows w →
+      StepSim w st (opTread c key tbl pos n st) (treadOp (runsW w st c) tbl (key.eval w) n)) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨_, g2, v2⟩ := materialize_spec key _ i1
+  have hk := (enable_keep c st).trans (materialize_keep key (enable c st).2)
+  have g := g1.trans g2
+  have hev := en_runs c st hinv w hen
+  unfold opTread pushVals
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize key s1 = r2 at *
+  obtain ⟨kw, S⟩ := r2
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  obtain ⟨hen1, henL⟩ := hev (RowsSat.mono g2 hS)
+  have hkey : w kw = key.eval w := v2 w hS
+  have hpin : ∀ i ∈ List.range n, (pinRow enL (S.next + i) WordLin.zero).Sat w := fun i hi =>
+    hr _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, List.mem_map.mpr ⟨i, hi, rfl⟩, rfl⟩))
+  refine ⟨[Effect.tread ⟨en, kw, (List.range n).map (S.next + ·), tbl, pos⟩], by simp [g.effects],
+    fun es T hrel hrs => ?_⟩
+  have hst : S.status = st.status := g.status
+  have hfu : S.fuel = st.fuel := g.fuel
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.tread ⟨en, kw, (List.range n).map (S.next + ·), tbl, pos⟩) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    have hz : (List.range n).map (fun i => w (S.next + i)) = (List.range n).map fun _ => 0#64 :=
+      List.map_congr_left fun i hi => pinRow_sat0 (hpin i hi) henL
+    refine ⟨rel_mk hrel [Effect.tread ⟨en, kw, (List.range n).map (S.next + ·), tbl, pos⟩] (by simp [g.effects]) ((List.range n).map fun _ => 0#64) ?_
+      (by simp [treadOp, ESt.pushAll])
+      (by simp [treadOp, ESt.pushAll, hst, hrel.status])
+      (by simp [treadOp, ESt.pushAll, hfu, hrel.fuel]) (by simp [treadOp, ESt.pushAll, hq]), ?_⟩
+    · simp only [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
+      rw [hz]
+    · simp [treadOp, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.tread ⟨en, kw, (List.range n).map (S.next + ·), tbl, pos⟩) =
+        some (.table tbl (key.eval w), (List.range n).map fun i => w (S.next + i)) := by
+      simp [portQR, hen1, maskOf_true, hkey, Function.comp_def]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = (List.range n).map fun i => w (S.next + i) := by simp [ESt.reply, hrs]
+    have hvals : (List.range n).map (fun i => es.reply.getD i 0#64) =
+        (List.range n).map fun i => w (S.next + i) := by
+      rw [hrep]
+      exact range_map_getD (fun i => w (S.next + i)) n
+    refine ⟨rel_mk hrel [Effect.tread ⟨en, kw, (List.range n).map (S.next + ·), tbl, pos⟩] (by simp [g.effects]) ((List.range n).map fun i => w (S.next + i)) ?_
+      (by simp only [treadOp, ↓reduceIte, ESt.pushAll, ESt.ask, hvals])
+      (by simp [treadOp, ESt.pushAll, ESt.ask, hst, hrel.status])
+      (by simp [treadOp, ESt.pushAll, ESt.ask, hfu, hrel.fuel])
+      (by simp [treadOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
+    · simp [treadOp, ESt.pushAll, ESt.ask, hrs]
+
 theorem lift {w : Nat → BitVec 64} {st s' : RSt} {f g : ESt → ESt}
     (h : Mono st s' ∧ (RowsSat s'.rows w → StepSim w st s' f)) (hfg : ∀ es, Rel w st es → f es = g es) :
     Mono st s' ∧ (RowsSat s'.rows w → MulsSat s'.muls w → StepSim w st s' g) :=
@@ -1246,6 +1319,7 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | call c k a0 a1 cs adj => exact lift (sim_call w _ _ _ _ _ adj st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
   | hashAl ins nout => exact lift (sim_hashAl w _ nout st hinv) fun es hrel => by simp only [estep, List.map_map, Function.comp_def, hrel.val]
   | look c src pos n => exact lift (sim_look w _ src pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
+  | tread c key tbl pos n => exact lift (sim_tread w _ _ tbl pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
   | extLin _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extMul _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extFromWords _ => exact lift (sim_id w st) fun _ _ => rfl
@@ -1837,6 +1911,7 @@ def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec
   | (.hash ins, r) => sponge (ins ++ r)
   | (.call .., _) => True
   | (.look .., _) => True
+  | (.table tbl k, r) => ∃ j < tbl.length, k = BitVec.ofNat 64 j ∧ r = tbl.getD j []
 
 /-- **A region of a book runs.** Record `r` is a run of the book's region named by `r.region`
 on `(arg0, arg1, fuel_in)` and its carried inputs: for some replies, the evaluator returns `r`'s
@@ -1907,6 +1982,12 @@ theorem calls_of_ports (w : Nat → BitVec 64) :
       rcases hl lp List.mem_cons_self with h0 | h1
       · simp [portQR, h0, Effect.execPorts, ih]
       · simp [portQR, h1, Effect.execPorts, callRec, recOfVals, LookPort.portVals, ih]
+    | tread tp =>
+      by_cases hc : w tp.en = BitVec.allOnes 64
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
+        simpa [Effect.execPorts] using ih
+      · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
+        simpa [Effect.execPorts] using ih
 
 /-- Every logged query's reply is one the heap and the sponge allow, when every enabled arena port
 reads the heap and every enabled hash port is a sponge instance. -/
@@ -1914,7 +1995,9 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
     (hsat : (compile src).circuit.Sat w) (hen : w wEn = BitVec.allOnes 64) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (hArena : ∀ p ∈ (compile src).arenaPorts, (w p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map w = [(heap (w a)).1, (heap (w a)).2])
-    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w)) :
+    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w))
+    (hTable : ∀ tp, Effect.tread tp ∈ (compile src).effects → (w tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, w tp.key = BitVec.ofNat 64 j ∧ tp.vals.map w = tp.tbl.getD j []) :
     ∀ q ∈ (compile src).effects.filterMap (portQR w), ReplyOk heap sponge q := by
   have hcells := (compile_ports_sound src h1 h64 w hsat).2
   intro q hq
@@ -1957,6 +2040,11 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
     simp only [portQR] at hqe; split at hqe
     · cases hqe; trivial
     · cases hqe
+  | tread tp =>
+    simp only [portQR] at hqe; split at hqe
+    · rename_i hc; cases hqe
+      exact hTable tp he (by rw [hc]; exact hall)
+    · cases hqe
   | hashAl ins outs =>
     simp only [portQR] at hqe
     cases hqe
@@ -1977,7 +2065,9 @@ theorem lane_runs (b : SemBook) (src : SemSrc) (hsrc : src ∈ b.srcs) (h1 : 1 �
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (hArena : ∀ p ∈ (compile src).arenaPorts, (w p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map w = [(heap (w a)).1, (heap (w a)).2])
-    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w)) :
+    (hHash : ∀ p ∈ (compile src).hashPorts, (w p.en).getLsbD 0 = true → sponge (p.vals.map w))
+    (hTable : ∀ tp, Effect.tread tp ∈ (compile src).effects → (w tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, w tp.key = BitVec.ofNat 64 j ∧ tp.vals.map w = tp.tbl.getD j []) :
     Runs b heap sponge (recOfVals ((compile src).record.map w)) (laneCalls (compile src) w) := by
   have href := compile_refines src h1 h64 w hsat hfield hen
   obtain ⟨hmono, _⟩ := fold_sim2 w src.slotBase hen src.ops (initSt src.regionId src.cost src.ncarry, x0) (inv_init _ _ _ h1 h64)
@@ -1993,7 +2083,7 @@ theorem lane_runs (b : SemBook) (src : SemSrc) (hsrc : src ∈ b.srcs) (h1 : 1 �
   have hc : (List.range (compile src).src.ncarry).map (fun i => w (wCarry i)) = carryOf src w := rfl
   refine ⟨src, hsrc, hreg.symm, by simp [compile], ((compile src).effects.filterMap (portQR w)).map Prod.snd, ?_⟩
   simp only [hc, href, true_and]
-  exact ⟨calls_of_ports w _ hmask hmaskL, log_ok src h1 h64 w hsat hen heap sponge hArena hHash⟩
+  exact ⟨calls_of_ports w _ hmask hmaskL, log_ok src h1 h64 w hsat hen heap sponge hArena hHash hTable⟩
 
 /-- **Soundness of an accepted `sem_vm` trace.** Take the lanes of a book's regions, each an
 assignment satisfying its region's compiled circuit. Assume what the three pointer links and the
@@ -2008,7 +2098,9 @@ theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧
       ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
-    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2)) :
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (hTable : ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j []) :
     ∀ l ∈ lanes, l.2 wEn = BitVec.allOnes 64 →
       BookSem b heap sponge (recOfVals ((compile l.1).record.map l.2)) := by
   let G : SemSrc × (Nat → BitVec 64) → Lane SRec := fun l =>
@@ -2020,7 +2112,7 @@ theorem book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧
       have hen' : l.2 wEn = BitVec.allOnes 64 := by simpa [G] using hen
       obtain ⟨hsrc, hsat, hfield⟩ := hSat l hl
       obtain ⟨c1, c64⟩ := hcost _ hsrc
-      exact lane_runs b l.1 hsrc c1 c64 l.2 hsat hfield hen' heap sponge (hArena l hl) (hHash l hl))
+      exact lane_runs b l.1 hsrc c1 c64 l.2 hsat hfield hen' heap sponge (hArena l hl) (hHash l hl) (hTable l hl))
     (fun a ha hen c hc => by
       obtain ⟨l, hl, rfl⟩ := List.mem_map.mp ha
       obtain ⟨hsrc, hsat, _⟩ := hSat l hl
@@ -2077,6 +2169,8 @@ theorem entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost �
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
     (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (hTable : ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j [])
     (we : Nat → BitVec 64) (hwe : we entryWEn = BitVec.allOnes 64)
     (hRoot : ∃ m ∈ lanes, entryRecord.map we = (compile m.1).record.map m.2) :
     BookSem b heap sponge (recOfVals (entryRecord.map we)) := by
@@ -2084,7 +2178,7 @@ theorem entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost �
   have h0 := congrArg (fun l => l.head?) hv
   simp [entryRecord, CompiledSemRegion.record, hwe] at h0
   rw [hv]
-  exact book_sound b hcost heap sponge lanes hSat hExec hArena hHash m hm h0.symm
+  exact book_sound b hcost heap sponge lanes hSat hExec hArena hHash hTable m hm h0.symm
 
 /-- **The seven books.** `book_sound` with the cost hypothesis discharged. -/
 theorem books_sound (b : SemBook) (hb : b ∈ allSemBooks)
@@ -2095,10 +2189,12 @@ theorem books_sound (b : SemBook) (hb : b ∈ allSemBooks)
       ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
     (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
       ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
-    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2)) :
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (hTable : ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j []) :
     ∀ l ∈ lanes, l.2 wEn = BitVec.allOnes 64 →
       BookSem b heap sponge (recOfVals ((compile l.1).record.map l.2)) :=
-  book_sound b (allSemBooks_costs b hb) heap sponge lanes hSat hExec hArena hHash
+  book_sound b (allSemBooks_costs b hb) heap sponge lanes hSat hExec hArena hHash hTable
 
 /-! ## 5b. Port kinds: each check gives its share of `book_sound`'s hypotheses
 
@@ -2141,6 +2237,16 @@ def StaticFact (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
     ∃ t' ∈ tabs, t'.1.regionId = lp.src ∧ ∃ hj : lp.pos.rowOf i < t'.2.length,
       lp.portVals.map t.2[i] = (compile t'.1).record.map t'.2[lp.pos.rowOf i]
 
+/-- **What the static links against public tables certify** (`dsig_slab::adjacent_link`, a
+`RecordSource::Public` source): an enabled table read in row `i` of its region's table holds the
+record of row `tp.pos.rowOf i` of the table, which exists. The record is a constant (`tableRec`:
+`!0`, the row's index, its words), so this names one row, not "some lane": the table has no free
+inputs. -/
+def TableFact (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
+  ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ tp, Effect.tread tp ∈ (compile t.1).effects →
+    (t.2[i] tp.en).getLsbD 0 = true →
+    tp.pos.rowOf i < tp.tbl.length ∧ tp.portVals.map t.2[i] = tableRec tp.tbl (tp.pos.rowOf i)
+
 /-- An aligned port of a permutation: 25 input and 25 output words (`SP.perm`). -/
 def isPerm (p : Port) : Prop := p.vals.length = 50
 
@@ -2177,6 +2283,39 @@ theorem static_gives_hExec (tabs : List (SemSrc × List (Nat → BitVec 64))) (h
   obtain ⟨lp, hlp, rfl⟩ := mem_staticPorts.mp hp
   obtain ⟨t', ht', _, hj, hv⟩ := h t ht i hi lp hlp hen
   exact ⟨(t'.1, t'.2[lp.pos.rowOf i]), mem_tableLanes.mpr ⟨t', ht', _, hj, rfl⟩, hv⟩
+
+/-- **The table links give `book_sound`'s `hTable`**: an enabled read's key is the index of the
+row it holds, so its words are the row its key names. -/
+theorem table_gives_hTable (tabs : List (SemSrc × List (Nat → BitVec 64))) (h : TableFact tabs) :
+    ∀ l ∈ tableLanes tabs, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j [] := by
+  intro l hl tp htp hen
+  obtain ⟨t, ht, i, hi, rfl⟩ := mem_tableLanes.mp hl
+  obtain ⟨hj, hv⟩ := h t ht i hi tp htp hen
+  simp only [TablePort.portVals, tableRec, List.map_append, List.map_cons, List.map_nil, List.cons_append,
+    List.nil_append, List.cons.injEq] at hv
+  exact ⟨_, hj, hv.2.1, hv.2.2⟩
+
+/-- Whether an effect is a table read. -/
+def Effect.isTread : Effect → Bool
+  | .tread _ => true
+  | _ => false
+
+/-- `hTable` holds of lanes whose regions read no table. -/
+theorem hTable_none (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (h : ∀ l ∈ lanes, (compile l.1).effects.all (fun e => !Effect.isTread e) = true) :
+    ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j [] := by
+  intro l hl tp htp _
+  have := List.all_eq_true.mp (h l hl) _ htp
+  simp [Effect.isTread] at this
+
+/-- `TableFact` holds of tables whose regions read no table. -/
+theorem tableFact_none (tabs : List (SemSrc × List (Nat → BitVec 64)))
+    (h : ∀ t ∈ tabs, (compile t.1).effects.all (fun e => !Effect.isTread e) = true) : TableFact tabs := by
+  intro t ht i hi tp htp _
+  have := List.all_eq_true.mp (h t ht) _ htp
+  simp [Effect.isTread] at this
 
 /-- **The aligned check gives `hHash` on the aligned ports.** -/
 theorem aligned_gives_hHash (sponge : List (BitVec 64) → Prop) (tabs : List (SemSrc × List (Nat → BitVec 64)))
@@ -2217,7 +2356,7 @@ theorem hHash_of_kinds (sponge : List (BitVec 64) → Prop) (lanes : List (SemSr
 
 /-- **`book_sound` with every port certified by its kind's check.** The lookups (`hLook`, `hArena`,
 `hLookHash`), the shift check (`AdjFact`), the static links (`StaticFact`) and the aligned check with its companions
-(`AlignedFact`) together give `book_sound`'s hypotheses; its statement is unchanged. -/
+(`AlignedFact`) and the table links (`TableFact`) together give `book_sound`'s hypotheses. -/
 theorem book_sound_ports (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
     (tabs : List (SemSrc × List (Nat → BitVec 64))) (comp : SemSrc → Port → Nat → List (BitVec 64))
@@ -2229,12 +2368,12 @@ theorem book_sound_ports (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.co
       ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(heap (l.2 a)).1, (heap (l.2 a)).2])
     (hLookHash : ∀ l ∈ tableLanes tabs, ∀ p ∈ (compile l.1).lookupHashPorts, (l.2 p.en).getLsbD 0 = true →
       sponge (p.vals.map l.2))
-    (hAl : AlignedFact sponge tabs comp) :
+    (hAl : AlignedFact sponge tabs comp) (hTab : TableFact tabs) :
     ∀ l ∈ tableLanes tabs, l.2 wEn = BitVec.allOnes 64 →
       BookSem b heap sponge (recOfVals ((compile l.1).record.map l.2)) :=
   book_sound b hcost heap sponge (tableLanes tabs) hSat
     (hExec_of_kinds _ hLook (adjacent_gives_hExec tabs hAdj) (static_gives_hExec tabs hStatic)) hArena
-    (hHash_of_kinds sponge _ hLookHash (aligned_gives_hHash sponge tabs comp hAl))
+    (hHash_of_kinds sponge _ hLookHash (aligned_gives_hHash sponge tabs comp hAl)) (table_gives_hTable tabs hTab)
 
 /-- **Tooth: an adjacent port enabled at the last row is refused.** No lane follows it, so no
 assignment of the table meets `AdjFact`. -/
@@ -2369,6 +2508,10 @@ theorem tooth_book_sound_satisfiable :
       intro l hl
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
       rcases hl with rfl | rfl <;> decide +kernel)
+    (hTable_none _ (by
+      intro l hl
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+      rcases hl with rfl | rfl <;> decide +kernel))
     (callerSrc, wCaller) List.mem_cons_self rfl
   rw [caller_record] at h
   exact h
@@ -2428,6 +2571,10 @@ theorem tooth_book_sound_ports_satisfiable :
       rcases ht with rfl | rfl
       · rw [hal.1] at hp; exact absurd hp (by simp)
       · rw [hal.2] at hp; exact absurd hp (by simp)⟩
+    (tableFact_none _ (by
+      intro t ht
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with rfl | rfl <;> decide +kernel))
     (callerSrc, wCaller) (by simp [tableLanes]) rfl
   rw [caller_record] at h
   exact h
@@ -2455,10 +2602,11 @@ theorem staticFact_of_lookOk (tabs : List (SemSrc × List (Nat → BitVec 64)))
 /-! The executor's run of `staticReadsBook` on `(n, s₀) = (2, 5)` with fuel `100`: the start lane,
 two rows of the state chain and two rows of the reader (the words `jit.eval_1_vec` gives each
 lane). Row `0` of the reader reads row `1` of the chain (a shift, enabled) and row `0` (a
-broadcast); row `1` reads row `0` (its shift is disabled). -/
+broadcast); row `1` reads row `0` (its shift is disabled); the start reads row `0`, the chain's
+head. -/
 
 def wSr0 : Nat → BitVec 64 :=
-  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, 0#64, 95#64, 10680138878943919125#64]
+  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, BitVec.allOnes 64, 0#64, 2#64, 99#64, 5#64, 97#64, 0#64, 5#64, 18446744073709551584#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 95#64, 10680138878943919125#64]
 
 def wSt0 : Nat → BitVec 64 :=
   wOf [BitVec.allOnes 64, 0#64, 2#64, 99#64, 1#64, 0#64, BitVec.allOnes 64, 5#64, 1#64, 18446744073709551614#64, 11400714819323198485#64, BitVec.allOnes 64, 10680138878943919125#64, 98#64, 10680138878943919125#64, 97#64, 0#64, 1#64, 0#64, 0#64, 97#64, 5#64]
@@ -2528,6 +2676,10 @@ theorem tooth_static_reads_satisfiable :
     ⟨fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
      fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp)⟩
+    (tableFact_none _ (by
+      intro t ht
+      simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with rfl | rfl | rfl <;> decide +kernel))
     (staticReadsStart, wSr0) (by simp [tableLanes, staticReadsTabs]) (by decide +kernel)
   rw [staticReads_start_record] at h
   exact h
@@ -2564,6 +2716,10 @@ theorem tooth_heap_load_bearing :
         intro l hl
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
         subst hl; decide +kernel)
+      (hTable_none _ (by
+        intro l hl
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hl
+        subst hl; decide +kernel))
       (rdSrc, wRd) List.mem_cons_self rfl
     rw [rd_record] at h
     exact h
@@ -2586,6 +2742,131 @@ theorem tooth_heap_load_bearing :
         simp only [List.headD_cons] at h0
         subst h0
         simp at hret
+
+/-! ### A public table read: `TableFact` is satisfiable, and its reply is the table's row -/
+
+/-- A public table of three rows of two words. -/
+def tblRows : List (List (BitVec 64)) := [[10#64, 11#64], [20#64, 21#64], [30#64, 31#64]]
+
+/-- Region 0: reads the row its key `1` names (checked at row `1` of the table, a broadcast) and
+returns the xor of its words, `20 ^ 21 = 1`. -/
+def tblSrc : SemSrc := SP.region 0 "table_read" 1 do
+  let one ← SP.const 1#64
+  let v ← SP.tread one one tblRows (.row 1) 2
+  SP.xor (v.getD 0 0) (v.getD 1 0)
+
+def tblBook : SemBook := ⟨"table_read", .turboShake12, .retWord, [tblSrc]⟩
+
+theorem tblSrc_eq : tblSrc = ⟨0, "table_read", 1, [.const 1#64, .tread 2 2 tblRows (.row 1) 2, .xor 3 4], 5, 0, 0⟩ := by
+  decide
+
+/-- The executor's run of `tblBook` on `(0, 0)` with fuel `100` (`jit.eval_1_vec`'s words): the
+key `1` at word `7`, the row `(20, 21)` at words `8, 9`. -/
+def wTbl : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 0#64, 0#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 20#64, 21#64, 0#64, 99#64, 1#64]
+
+/-- The table read of an effect, if it is one. -/
+def Effect.asTread : Effect → Option TablePort
+  | .tread tp => some tp
+  | _ => none
+
+/-- `TableFact`'s obligation for one read of row `i` holding the words `w`. -/
+def TreadOk (w : Nat → BitVec 64) (i : Nat) (tp : TablePort) : Prop :=
+  (w tp.en).getLsbD 0 = true →
+    tp.pos.rowOf i < tp.tbl.length ∧ tp.portVals.map w = tableRec tp.tbl (tp.pos.rowOf i)
+
+/-- `TableFact` read by its reads, a form the kernel decides on a concrete table. -/
+theorem tableFact_of_ok (tabs : List (SemSrc × List (Nat → BitVec 64)))
+    (h : ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length),
+      ∀ tp ∈ (compile t.1).effects.filterMap Effect.asTread, TreadOk t.2[i] i tp) :
+    TableFact tabs :=
+  fun t ht i hi tp htp hen => h t ht i hi tp (List.mem_filterMap.mpr ⟨_, htp, rfl⟩) hen
+
+/-- **`book_sound_ports` on a run with a public table read enabled.** The executor's run of
+`tblBook` meets every hypothesis, `TableFact` included (the read holds `tableRec tblRows 1`), so
+its record, returning `20 ^ 21 = 1`, is in the book's semantics. -/
+theorem tooth_table_read_satisfiable :
+    BookSem tblBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 0#64, 0#64, 100#64, 1#64, 99#64, 0#64, []⟩ := by
+  have hmem : ∀ l, l ∈ tableLanes [(tblSrc, [wTbl])] → l = (tblSrc, wTbl) := by
+    intro l hl; simpa [tableLanes] using hl
+  have hal : (compile tblSrc).alignedPorts = [] := by decide +kernel
+  have hal' : ∀ t ∈ [(tblSrc, [wTbl])], (compile t.1).alignedPorts = [] := by
+    intro t ht
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+    subst ht; exact hal
+  have h := book_sound_ports tblBook (by decide +kernel) (fun _ => (0#64, 0#64)) (fun _ => True)
+    [(tblSrc, [wTbl])] (fun _ _ _ => [])
+    (by
+      intro l hl
+      rcases hmem l hl with rfl
+      exact ⟨by simp [tblBook], by
+          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel,
+          fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+    (by
+      intro l hl
+      rcases hmem l hl with rfl; decide +kernel)
+    (by unfold AdjFact; decide +kernel)
+    (staticFact_of_lookOk _ (by unfold LookOk; decide +kernel))
+    (by
+      intro l hl
+      rcases hmem l hl with rfl; decide +kernel)
+    (by
+      intro l hl
+      rcases hmem l hl with rfl; decide +kernel)
+    ⟨fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
+     fun t ht p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
+     fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp)⟩
+    (tableFact_of_ok _ (by unfold TreadOk; decide +kernel))
+    (tblSrc, wTbl) (by simp [tableLanes]) (by decide +kernel)
+  have hr : recOfVals ((compile tblSrc).record.map wTbl) = ⟨0#64, 0#64, 0#64, 100#64, 1#64, 99#64, 0#64, []⟩ := by
+    decide +kernel
+  rw [hr] at h
+  exact h
+
+/-- **Tooth: a table read that does not hold its named row is refused.** If row `i`'s enabled read
+holds other words than the record of row `tp.pos.rowOf i` of its table, or that row does not exist,
+`TableFact` fails, whatever the other rows hold. -/
+theorem tooth_table_wrong_row (src : SemSrc) (ws : List (Nat → BitVec 64)) (tp : TablePort)
+    (htp : Effect.tread tp ∈ (compile src).effects) (i : Nat) (hi : i < ws.length)
+    (hen : (ws[i] tp.en).getLsbD 0 = true)
+    (hbad : tp.pos.rowOf i < tp.tbl.length → tp.portVals.map ws[i] ≠ tableRec tp.tbl (tp.pos.rowOf i)) :
+    ¬ TableFact [(src, ws)] := by
+  intro h
+  obtain ⟨hj, hv⟩ := h (src, ws) List.mem_cons_self i hi tp htp hen
+  exact hbad hj hv
+
+/-- **Tooth: the reply of a table read is the table's row.** No run of `tblBook` returns anything
+but `20 ^ 21 = 1`: whatever its replies, the read's must be the row its key `1` names
+(`ReplyOk`). -/
+theorem tooth_table_reply_pinned (r : BitVec 64) (hr : r ≠ 1#64) :
+    ¬ BookSem tblBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 0#64, 0#64, 100#64, r, 99#64, 0#64, []⟩ := by
+  intro h
+  cases h with
+  | mk rec calls hrun _ =>
+    obtain ⟨src, hsrc, _, _, rs, hret, _, _, _, hok⟩ := hrun
+    simp only [tblBook, List.mem_cons, List.not_mem_nil, or_false] at hsrc
+    subst hsrc
+    simp only at hret hok
+    rw [tblSrc_eq] at hret hok
+    have hlog : (evalSrc ⟨0, "table_read", 1, [.const 1#64, .tread 2 2 tblRows (.row 1) 2, .xor 3 4], 5, 0, 0⟩
+        0#64 0#64 100#64 [] rs).log = [(.table tblRows 1#64, rs.headD [])] := by
+      simp [evalSrc, einit, estepX, estep, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply]
+    have h0 := hok _ (by rw [hlog]; exact List.mem_cons_self)
+    simp only [ReplyOk] at h0
+    obtain ⟨j, hj, hk, hrep⟩ := h0
+    have hj1 : j = 1 := by
+      have := congrArg BitVec.toNat hk
+      simp [tblRows] at hj
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+      omega
+    subst hj1
+    simp [evalSrc, einit, estepX, estep, treadOp, ESt.runs, ESt.v, ESt.push, ESt.pushAll, ESt.ask, ESt.reply] at hret
+    cases rs with
+    | nil => simp [tblRows] at hrep
+    | cons x rs' =>
+      simp only [List.headD_cons] at hrep
+      subst hrep
+      exact hr (by simpa [tblRows] using hret.symm)
 
 /-! ### Field values: satisfiable, and the field rows and the tail check are load-bearing -/
 
@@ -2753,6 +3034,10 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_satisfiable
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_static_reads_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_table_read_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_table_wrong_row
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_table_reply_pinned
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.table_gives_hTable
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.staticFact_of_lookOk
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_ports_satisfiable
