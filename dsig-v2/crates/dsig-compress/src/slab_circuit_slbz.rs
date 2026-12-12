@@ -198,7 +198,7 @@ pub fn prove_slab_circuit_slbz_v2(
 
     let mut last_err: Option<LaBinius71Error> = None;
     for _ in 0..MAX_SLBZ_PROVE_ATTEMPTS {
-        let data = circuit.fill_table_words(&plan, witness, rng);
+        let data = circuit.fill_table_words(&plan, witness, &statement, rng);
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
         t.absorb(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
         let mut prover = ZkSlabLaBinius71Prover::commit(

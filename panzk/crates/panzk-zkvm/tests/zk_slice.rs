@@ -83,3 +83,24 @@ fn the_two_systems_do_not_mix() {
     let plain = System::embedded_with(4, panzk_zkvm::Backend::XorAnd).unwrap();
     assert!(plain.zk_prove(&stmt, &msg, [1; 32]).is_err());
 }
+
+/// The hiding slice prover's blinds under one seed: two messages of one length draw unrelated
+/// blinds in the program segment's blinding half, one message draws the same; and one seed with
+/// one message gives one proof.
+#[test]
+fn the_slice_blinds_are_bound_to_the_message() {
+    let (system, stmt_a, msg_a) = setup(4);
+    let payload_b: Vec<u8> = (0..32).map(|i| (5 * i + 1) as u8).collect();
+    let msg_b = Message::well_formed(&payload_b);
+    let stmt_b = Statement { base: BASE, digest: sha256(&msg_b.payload) };
+    let seg = system.layout().word_range(system.layout().id("prog").expect("prog segment"));
+    let seed = [0x51; 32];
+    let blinds = |stmt: &Statement, msg: &Message| {
+        let words = system.zk_table(stmt, msg, &mut system.zk_prover_rng(stmt, msg, seed)).unwrap();
+        words[seg.start + seg.len() / 2..seg.end].to_vec()
+    };
+    let a = blinds(&stmt_a, &msg_a);
+    assert_eq!(a, blinds(&stmt_a, &msg_a));
+    assert!(a.iter().zip(blinds(&stmt_b, &msg_b)).all(|(x, y)| *x != y), "blinds shared across messages");
+    assert_eq!(system.zk_prove(&stmt_a, &msg_a, seed).unwrap(), system.zk_prove(&stmt_a, &msg_a, seed).unwrap());
+}

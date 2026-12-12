@@ -42,6 +42,8 @@ use crate::{le_words, lowering_mismatch};
 
 const PROTOCOL_PLAIN: &[u8] = b"panzk-zkvm/bundle/plain/v1";
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/bundle/zk/v1";
+/// The label under which the hiding bundle prover binds its generator to what it proves.
+const PROVER_RNG_ZK: &[u8] = b"panzk-zkvm/bundle/zk/prover-rng/v1";
 const TARGET: BinTarget = BinTarget::Qrom128;
 
 /// Errors from parsing, executing, proving, or verifying a general Lean-emitted `ProgramBundle`.
@@ -1239,6 +1241,13 @@ impl CompiledZkvmProgram {
         Ok(shapes)
     }
 
+    /// The hiding prover's generator: keyed on `seed`, the statement and the witness (the secret
+    /// memory and inputs the table is evaluated from), so a seed reused with another witness
+    /// draws unrelated blinds, and one seed with one witness gives one proof.
+    pub fn zk_prover_rng(&self, stmt: &ProgramStatement, wit: &ProgramWitness, seed: [u8; 32]) -> XofRng {
+        XofRng::bound(seed, PROVER_RNG_ZK, &[&self.statement_bytes(stmt)], &[&wit.init_mem, &wit.sec_inputs])
+    }
+
     /// Fill the data half of the hiding ZK table for `exec` with fresh blinding bits from `rng`.
     pub fn zk_table(&self, exec: &ProgramExecution, rng: &mut XofRng) -> Result<Vec<u64>, BundleError> {
         let (prog, hash_cos, ram) = self.zk_parts()?;
@@ -1273,7 +1282,7 @@ impl CompiledZkvmProgram {
         seed: [u8; 32],
     ) -> Result<ZkBundleProof, BundleError> {
         let exec = self.evaluate(stmt, wit)?;
-        let mut rng = XofRng::from_seed(seed);
+        let mut rng = self.zk_prover_rng(stmt, wit, seed);
         let words = self.zk_table(&exec, &mut rng)?;
         let wiring = self.wiring(stmt)?;
         if !wiring.holds(&Bits { layout: &self.layout, words: &words }) {
@@ -1403,6 +1412,8 @@ impl CompiledZkvmProgram {
 
 const PROTOCOL_WORD_PLAIN: &[u8] = b"panzk-zkvm/word-bundle/plain/v1";
 const PROTOCOL_WORD_ZK: &[u8] = b"panzk-zkvm/word-bundle/zk/v1";
+/// The label under which the hiding word-bundle prover binds its generator to what it proves.
+const PROVER_RNG_WORD_ZK: &[u8] = b"panzk-zkvm/word-bundle/zk/prover-rng/v1";
 const WORD_BUNDLE_PROOF_MAGIC: &[u8; 4] = b"WBP1";
 
 /// Bit offset of operand `a` (`0..130`) inside an `IntMul` 1024-bit instance slot.
@@ -2080,6 +2091,13 @@ pub fn prove_word_bundle_zk_with_context(
     prove_word_bundle_zk_inner(bundle, stmt, wit, Some(context), profile, seed)
 }
 
+/// The hiding word-bundle prover's generator: keyed on `seed`, the statement bytes (with any
+/// context) and the witness words and multiplications.
+fn word_bundle_zk_rng(stmt_bytes: &[u8], wit: &WordBundleWitness, seed: [u8; 32]) -> XofRng {
+    let muls: Vec<u64> = wit.muls.iter().flat_map(|m| m.a.iter().chain(&m.b).chain(&m.c).copied()).collect();
+    XofRng::bound(seed, PROVER_RNG_WORD_ZK, &[stmt_bytes], &[&wit.words, &muls])
+}
+
 fn prove_word_bundle_zk_inner(
     bundle: &WordBundle,
     stmt: &WordBundleStatement,
@@ -2103,7 +2121,8 @@ fn prove_word_bundle_zk_inner(
     let wiring = bundle.build_wiring(&layout, stmt, true)?;
     let wz = WiringZk(&wiring);
 
-    let mut rng = XofRng::from_seed(seed);
+    let stmt_bytes = statement_bytes_with_context(bundle, stmt, context);
+    let mut rng = word_bundle_zk_rng(&stmt_bytes, wit, seed);
     let mut data_words = vec![0u64; layout.words()];
     word_co.fill(&layout, &wit.words, &mut data_words, &mut rng);
     if let Some(co) = &mul_co {
@@ -2124,7 +2143,6 @@ fn prove_word_bundle_zk_inner(
     }
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
-    let stmt_bytes = statement_bytes_with_context(bundle, stmt, context);
     let mut t = BinTranscript::new(PROTOCOL_WORD_ZK);
     let mut sp = ZkSlabProver::commit_with_profile(
         layout,
@@ -2330,6 +2348,20 @@ mod tests {
         verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Everyday80, &zk_proof).unwrap();
         assert!(verify_word_bundle_zk(&bundle, &bad_stmt, BinZkProfile::Everyday80, &zk_proof).is_err());
         assert!(verify_word_bundle_zk(&bundle, &stmt, BinZkProfile::Standard128, &zk_proof).is_err());
+
+        // 3. The hiding prover's coins under one seed: another secret `b` (so another witness and
+        //    statement) draws unrelated blinds from the first draw on; the same witness gives the
+        //    same proof.
+        let (wit_b, out_b) = bundle.evaluate(&[a], &[b ^ 1]).unwrap();
+        let stmt_b = WordBundleStatement { pub_inputs: vec![a], pub_outputs: out_b };
+        let draws = |st: &WordBundleStatement, w: &WordBundleWitness| {
+            let mut r = word_bundle_zk_rng(&statement_bytes_with_context(&bundle, st, None), w, [0x43; 32]);
+            (0..8).map(|_| r.next_u64()).collect::<Vec<_>>()
+        };
+        assert_eq!(draws(&stmt, &wit), draws(&stmt, &wit));
+        assert!(draws(&stmt, &wit).iter().zip(draws(&stmt_b, &wit_b)).all(|(x, y)| *x != y), "blinds shared");
+        let again = prove_word_bundle_zk(&bundle, &stmt, &wit, BinZkProfile::Everyday80, [0x43; 32]).unwrap();
+        assert_eq!(again, zk_proof, "one seed, one witness: one proof");
     }
 
 }

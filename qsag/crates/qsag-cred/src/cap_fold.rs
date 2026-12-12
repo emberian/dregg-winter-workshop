@@ -885,6 +885,31 @@ mod tests {
         assert!(c.check(&st, &w).is_err());
     }
 
+    /// Two chains under one seed draw unrelated witness-segment blinds (the binding is
+    /// `slab_circuit::fill_table_words`'), one chain the same; and one seed with one chain gives
+    /// one proof.
+    #[test]
+    fn presentation_blinds_are_bound_to_the_chain() {
+        let c = CapFoldCircuit::load().unwrap();
+        let blinds = |hops: usize| {
+            let wd = world(hops);
+            let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
+            let (w, st) = c.witness(&chain, &wd.registry).unwrap();
+            let plan = c.circuit.build_plan(&st.pub_io()).unwrap();
+            let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
+            let stb = c.circuit.statement_bytes(&st.pub_io(), &proof_context(b"ctx"));
+            let data = c.circuit.fill_table_words(&plan, &w, &stb, &mut XofRng::from_seed([0x54; 32]));
+            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        };
+        assert_eq!(blinds(2), blinds(2));
+        assert!(blinds(2).iter().zip(blinds(1)).all(|(a, b)| *a != b), "blinds shared across chains");
+        let mut wd = world(2);
+        let chain = CapChain { root: wd.root, hops: wd.chain.clone() };
+        let p1 = c.present(&chain, &wd.registry, &mut wd.signers[2], b"ctx", [0x54; 32]).unwrap();
+        let p2 = c.present(&chain, &wd.registry, &mut wd.signers[2], b"ctx", [0x54; 32]).unwrap();
+        assert_eq!(p1.proof, p2.proof, "one seed, one chain: one proof");
+    }
+
     #[test]
     fn presentation_round_trip_and_context_binding() {
         let c = CapFoldCircuit::load().unwrap();

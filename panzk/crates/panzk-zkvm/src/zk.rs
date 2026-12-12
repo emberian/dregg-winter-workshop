@@ -31,6 +31,8 @@ use crate::program::Shape;
 use crate::{Backend, Message, Ram, Sha, SliceError, Statement, System, statement_bytes};
 
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sha-msg/zk/v1";
+/// The label under which the hiding slice prover binds its generator to what it proves.
+const PROVER_RNG_ZK: &[u8] = b"panzk-zkvm/sha-msg/zk/prover-rng/v1";
 
 /// A zero-knowledge proof of the slice's statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +107,14 @@ impl System {
         Ok(shapes)
     }
 
+    /// The hiding prover's generator: keyed on `seed`, the statement, the system's layout and the
+    /// secret message, so a seed reused with another message draws unrelated blinds, and one
+    /// seed with one message gives one proof.
+    pub fn zk_prover_rng(&self, stmt: &Statement, msg: &Message, seed: [u8; 32]) -> XofRng {
+        let head = [msg.magic.to_le_bytes(), msg.length.to_le_bytes()].concat();
+        XofRng::bound(seed, PROVER_RNG_ZK, &[&statement_bytes(stmt), &self.layout.descriptor(), &head, &msg.payload], &[])
+    }
+
     /// The data half of the hiding table for an honest run of `msg`: the program's wires, the
     /// compressions and the trace, each with its blinding bits drawn from `rng`.
     pub fn zk_table(&self, stmt: &Statement, msg: &Message, rng: &mut XofRng) -> Result<Vec<u64>, SliceError> {
@@ -146,7 +156,7 @@ impl System {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<ZkSliceProof, SliceError> {
-        let mut rng = XofRng::from_seed(seed);
+        let mut rng = self.zk_prover_rng(stmt, msg, seed);
         let words = self.zk_table(stmt, msg, &mut rng)?;
         if !self.wiring(stmt).holds(&dsig_slab::Bits { layout: &self.layout, words: &words }) {
             return Err(SliceError::WitnessMismatch("the program does not accept this message for this statement"));
