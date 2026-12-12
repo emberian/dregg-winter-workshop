@@ -7,12 +7,13 @@ import Dsig.Emit.Aes128GcmFalsifiersGhBool
 import Dsig.Emit.Aes128GcmPtFalsifiers
 import Dsig.Emit.Aes128GcmPtFalsifiersGates
 import Dsig.Emit.Aes128GcmPtFalsifiersLinks
+import Dsig.Spine.BinPcsVerifyKat
 
 /-!
 `dsig-kats [PREFIX...]`: run the executable known-answer and falsifier checks, compiled.
 
-These checks evaluate the Lean model on concrete data (the differential PIOP verifier KATs
-against the Rust transcripts, and the AES-128-GCM falsifiers). They are not theorems and nothing
+These checks evaluate the Lean model on concrete data (the differential PIOP and `BinPcs` verifier
+KATs against the Rust transcripts, and the AES-128-GCM falsifiers). They are not theorems and nothing
 imports them as proofs; as `#guard`s they ran through the interpreter on every build (about
 thirty minutes of the critical path). Each module lists its checks in `kats_<Module>`. Exit code
 `1` if any check fails; with arguments, only checks whose name starts with one of them run.
@@ -23,7 +24,7 @@ def checks : List (String × (Unit → Bool)) :=
   Dsig.Piop.PiopKat.kats_PiopKat ++ Dsig.Piop.PiopZkKat.kats_PiopZkKat ++
   kats_Aes128GcmFalsifiers ++ kats_Aes128GcmFalsifiersGates ++ kats_Aes128GcmFalsifiersLinks ++
   kats_Aes128GcmFalsifiersGhBool ++ kats_Aes128GcmPtFalsifiers ++ kats_Aes128GcmPtFalsifiersGates ++
-  kats_Aes128GcmPtFalsifiersLinks
+  kats_Aes128GcmPtFalsifiersLinks ++ Dsig.Spine.BinPcsVerifyKat.kats_BinPcsVerifyKat
 
 def main (args : List String) : IO UInt32 := do
   let sel := checks.filter fun (n, _) => args.isEmpty || args.any (n.startsWith ·)
