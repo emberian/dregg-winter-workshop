@@ -84,12 +84,11 @@ The view is three maps from tables to observations, each taking sums to sums (`A
 
 ## What stays a hypothesis
 
-* H1 for more than two opened positions. `FiberPads.one_pad_explains` and `two_pads_explain` are
-  one and two positions. For `2^s` positions and a pad block of `2^s` entries it is interpolation
-  on the block. `PadsInterpolation.interpolate` and `pads_right_inverse` prove that for the pads
-  of the hiding BaseFold (high basis polynomials at distinct points with nonzero weights); it is
-  not carried here to this opening's pad block, whose weights are the multilinear ones of
-  `rowFib`.
+* H1 beyond its models. `Dsig.Crypto.OpeningPads.block_pads_reach` proves it for a table of rows
+  with a pad block of `2^s` words each and at most `2^s` distinct opened points, given that the
+  pad factor is not zero at them (interpolation on the block, from `PadsInterpolation`). That the
+  factor is not zero on the coset, and that the opening's fibers are that model's, stay
+  hypotheses.
 * That the opening's messages are additive maps `Fib`, `S`, `LR` of the table at fixed coins, and
   that every later message is a function of them and of public values. The Rust test
   `the_model_is_the_opening` (`crates/dsig-binfield/src/pcs_fiber_pads.rs`) checks it on runs.
