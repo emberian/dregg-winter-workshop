@@ -252,7 +252,7 @@ Three facts cut across the paths:
 | `CWYZ26_AffineBaseFoldSound` (list bound, fold MCA, good-fiber density) | every `BinPcs` opening theorem, `spine_binPcs_sound` | no: a preprint's Lemma 3.2 and Thm 4.10 on `GF(2^64)` subspace codes | only by a query phase that accepts nothing (lean-assumption-ledger §2 L1) |
 | `BCIKS20_UniqueDecodingBaseFoldSound` | nothing at `f2033804`: `ff05ca5d` replaced it by the row above in `Batch`, `BinPcsBridge`, `BinPcsPlan` and panzk `SheetpanStepSound`. The hiding openings are still analysed at unique decoding, in Rust only | n/a | it was satisfiable only by the reject-all phase (lean-assumption-ledger §2 L1′) |
 | `merkleCollision : Prop`, `¬ merkleCollision` | every `BinPcs` theorem | no; the collision term is only arithmetic in the envelope | free `Prop` (lean-assumption-ledger §2 L2) |
-| `baseFoldAccepts` free Boolean | `binPcsVerifyAt` | constrained only by L1 | n/a (lean-assumption-ledger §2 L3) |
+| `baseFoldAccepts` | `binPcsVerifyAt` | instantiated by the computing query phase `BinPcsVerify.baseFoldOf` in `verify_opening_sound` (section 4.2); otherwise constrained only by L1 | n/a (lean-assumption-ledger §2 L3) |
 | `contract` (coprocessor claims ⇒ relation) | `spine_binPcs_sound`, `slabSpine_sound`, sheetpan | **never instantiated** | only by `relation := True` (lean-assumption-ledger §2 L5) |
 | `SlabPlan.Lowers` (Rust lowering) | slab circuit and sheetpan theorems | "by inspection" | not shown (lean-assumption-ledger App. A §B) |
 | `SlabPiopCompilation` (Fp61 assignment decodes to a slab table) | `slab_circuit_knowledge_soundness_bridge`, panzk refinement | **never constructed** | not shown (lean-assumption-ledger §2 L6) |
@@ -286,7 +286,6 @@ No `axiom` and no `sorry` in any tree except qsag's challenge stubs (132 by desi
 
 - Keccak-p GKR layers (only the RMFE packing identity) and the hiding Keccak GKR (slab-and-coprocessors §1.20, §1.22).
 - The `zk_pcs` soundness, ZK-BaseFold soundness, all of ZK-Ligero, and the hiding spine's masked batch sum-check (fields-and-openings §3.8; slab-and-coprocessors §1.4).
-- The `BinPcs` query and Merkle phase, an abstract `baseFoldAccepts` (lean-assumption-ledger §3.4).
 - Public Shout; the self-Shout, word-AND, intmul and channel protocols, whose relations only are stated; `KeccakSponge1BlockCo`'s pad check; the SIMD rank-1 collapse; `SimdBinExtMulCo`; ZK Twist and umem chains; the `dsig-agg` wiring sum-check (slab-and-coprocessors §3.3).
 - The unified linked PIOP `ZKU1`/`ZKU2` (fp61-and-descriptors §3 O4).
 - The hypergraph `verify_optic_adjoint` and veiled regions (fp61-and-descriptors §1.17, §1.19).
@@ -296,7 +295,11 @@ No `axiom` and no `sorry` in any tree except qsag's challenge stubs (132 by desi
 
 **Models with no link to what runs:**
 
-- `binPcsVerifyAt` for `pcs.rs`; only the plan table is compared, and only as text (fields-and-openings §2).
+- `binPcsVerifyAt` for `pcs.rs` before `Dsig.Spine.BinPcsVerify` (2026-12-11); only the plan table is compared, and only as text (fields-and-openings §2).
+  That module computes the transparent `verify` (query and Merkle phase included) on the Rust's bytes at
+  plan-table rows, agrees with it on the 51 cases of `dsig-kats` (`BinPcsVerifyKat`), and proves that its
+  accept is a `binPcsVerifyAt` accept at the transcript's coins (`verify_accept_binPcsVerifyAt`). The hiding
+  openings, the external-PoW path and parameters off the plan table have no such model.
 - The PIOP `ZkVerifier` for `zk.rs`, which differs on small tables (`n + 2` vs `max(n+2, 5)` blinded variables) (lean-assumption-ledger §3.2).
 - WHIR's bounds, which are about a free `U`, never the verifier (lean-assumption-ledger App. D §C.3).
 - The passkey's composed theorem, which is about a VOLE binary half and a WHIR P-256 opening; the shipped

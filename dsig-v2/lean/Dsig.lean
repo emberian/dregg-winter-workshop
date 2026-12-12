@@ -221,6 +221,7 @@ import Dsig.Spine.Wiring
 import Dsig.Spine.WiringBlocks
 import Dsig.Spine.Circuit
 import Dsig.Spine.BinPcsBridge
+import Dsig.Spine.BinPcsVerify
 import Dsig.Spine.SheetpanIvcBridge
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.BinField.Poly
