@@ -3,7 +3,9 @@
 
 use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_PROVER_RNG, DOMAIN_RNG, RATE, Sponge, State, keccak_p12, keccak_p12_batch};
+use crate::keccak::{DOMAIN_RNG, RATE, State, keccak_p12_batch};
+#[cfg(feature = "alloc")]
+use crate::keccak::{DOMAIN_PROVER_RNG, Sponge, keccak_p12};
 
 const XOF_BATCH_BLOCKS: usize = 8;
 const XOF_BUF_BYTES: usize = XOF_BATCH_BLOCKS * RATE;
@@ -224,6 +226,7 @@ impl XofRng {
 }
 
 /// `TurboSHAKE256(words little-endian, DOMAIN_PROVER_RNG, 32)`, absorbed a lane at a time.
+#[cfg(feature = "alloc")]
 fn words_digest(words: &[u64]) -> [u8; 32] {
     const RATE_LANES: usize = RATE / 8;
     let mut st: State = [0u64; 25];

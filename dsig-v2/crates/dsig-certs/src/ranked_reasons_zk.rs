@@ -1114,4 +1114,36 @@ mod tests {
         let err = prove_gl_with_witness(&prog, &[true, true, true], &wrapped_wit, BinZkProfile::Everyday80, [0x52; 32]);
         assert!(matches!(err, Err(ReasonsZkError::ConstraintFailed(_))));
     }
+
+    /// One statement (`0 -> 1 -> 2`, all true) with two rank witnesses under one seed: the
+    /// circuit's witness-segment blinds are unrelated, one witness repeats them; and one seed with
+    /// one witness gives one proof. The binding itself is `slab_circuit::fill_table_words`'.
+    #[test]
+    fn ranked_reasons_zk_blinds_are_bound_to_the_witness() {
+        let prog = NormalProgram::with_facts(
+            3,
+            &[0],
+            vec![
+                NormalRule { concl: 1, pos: vec![0], neg: vec![] },
+                NormalRule { concl: 2, pos: vec![1], neg: vec![] },
+            ],
+        );
+        let model = [true, true, true];
+        let low = GlWitness { rank_t: vec![0, 1, 2], support: vec![0, 1, 2] };
+        let high = GlWitness { rank_t: vec![u64::MAX - 2, u64::MAX - 1, u64::MAX], support: vec![0, 1, 2] };
+        let circuit = load_pinned_gl_circuit(&prog).unwrap();
+        let pub_io = gl_pub_io(&model);
+        let stmt = GlStatement { program_pin: prog.program_pin(), model: model.to_vec() };
+        let st = circuit.statement_bytes(&pub_io, &gl_context(&stmt));
+        let plan = circuit.build_plan(&pub_io).unwrap();
+        let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
+        let blinds = |w: &GlWitness| {
+            let data = circuit.fill_table_words(&plan, &pack_gl_witness(&prog, &model, w), &st, &mut XofRng::from_seed([0x53; 32]));
+            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        };
+        assert_eq!(blinds(&low), blinds(&low));
+        assert!(blinds(&low).iter().zip(blinds(&high)).all(|(a, b)| *a != b), "blinds shared across witnesses");
+        let prove = || prove_gl_with_witness(&prog, &model, &low, BinZkProfile::Everyday80, [0x53; 32]).unwrap();
+        assert_eq!(prove(), prove(), "one seed, one witness: one proof");
+    }
 }

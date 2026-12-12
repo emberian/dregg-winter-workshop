@@ -501,6 +501,8 @@ pub fn poly1305_step_outputs(bits: &[bool]) -> ([u64; 3], [u8; 16]) {
 
 const AEAD_SPINE_DOMAIN: &[u8] = b"panzk-xorand/chacha20-poly1305-spine";
 const AEAD_ZK_DOMAIN: &[u8] = b"panzk-xorand/chacha20-poly1305-zk-spine";
+/// The label under which the hiding AEAD prover binds its generator to what it proves.
+const AEAD_ZK_RNG: &[u8] = b"panzk-xorand/chacha20-poly1305-zk-spine/prover-rng/v1";
 
 /// Canonical collision-free Round-0 Fiat-Shamir serialization of a public RFC 8439
 /// ChaCha20-Poly1305 AEAD statement:
@@ -861,6 +863,51 @@ fn zk_aead_layout(chacha_names: &[String], poly_names: &[String]) -> Result<Layo
     Layout::new(&seg_specs).map_err(|e| format!("{e:?}"))
 }
 
+/// The data half of the hiding AEAD table: `rng` is first rebound to the statement and the
+/// secrets (key and plaintext), so a seed reused with other secrets draws unrelated blinds (and
+/// every later coin).
+fn aead_zk_data(
+    layout: &Layout,
+    cos: &[&XorAndZkCo<'_>],
+    wires: &[&[bool]],
+    stmt: &[u8],
+    key: &[u8; 32],
+    plaintext: &[u8],
+    rng: &mut XofRng,
+) -> Vec<u64> {
+    rng.rebind(AEAD_ZK_RNG, &[stmt, key, plaintext], &[]);
+    let mut data = vec![0u64; layout.words()];
+    for (co, ws) in cos.iter().zip(wires) {
+        co.fill(layout, ws, &mut data, rng);
+    }
+    data
+}
+
+#[cfg(test)]
+mod zk_rng_tests {
+    use super::*;
+
+    /// One seed: two keys draw unrelated blinds, one key the same blinds and the same proof.
+    #[test]
+    fn aead_zk_blinds_are_bound_to_the_secrets() {
+        let circ = chacha20_xor_block();
+        let layout = zk_aead_layout(&["c0".to_string()], &[]).unwrap();
+        let co = XorAndZkCo::new(&layout, "c0", circ).unwrap();
+        let seg = layout.word_range(layout.id("c0").unwrap());
+        let wires = circ.eval(&vec![false; circ.inputs()]);
+        let blinds = |key: &[u8; 32]| {
+            let data = aead_zk_data(&layout, &[&co], &[&wires], b"stmt", key, b"pt", &mut XofRng::from_seed([0xC2; 32]));
+            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        };
+        assert_eq!(blinds(&[1; 32]), blinds(&[1; 32]));
+        assert!(blinds(&[1; 32]).iter().zip(blinds(&[2; 32])).all(|(x, y)| *x != y), "blinds shared across keys");
+        let prove = || {
+            format!("{:?}", prove_chacha20_poly1305_zk(&[1; 32], &[3; 12], b"aad", b"plaintext", &mut XofRng::from_seed([0xC2; 32])).unwrap())
+        };
+        assert_eq!(prove(), prove(), "one seed, one key and plaintext: one proof");
+    }
+}
+
 /// Prove an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + Poly1305 tag in zero knowledge
 /// (`XorAndZkCo` + `WiringZk` on `ZkSlabProver`), keeping `(key, plaintext, otk)` hidden.
 pub fn prove_chacha20_poly1305_zk(
@@ -908,15 +955,11 @@ pub fn prove_chacha20_poly1305_zk(
     }
     shapes.push(ZkCoProver::mask_degrees(&wz, &layout));
 
-    let mut data = vec![0u64; layout.words()];
-    for (co, ws) in chacha_cos.iter().zip(&chacha_wires) {
-        co.fill(&layout, ws, &mut data, rng);
-    }
-    for (co, ws) in poly_cos.iter().zip(&poly_wires) {
-        co.fill(&layout, ws, &mut data, rng);
-    }
-
     let stmt = aead_statement_bytes(nonce, aad, &ciphertext, &tag);
+    let cos: Vec<&XorAndZkCo<'_>> = chacha_cos.iter().chain(&poly_cos).collect();
+    let wires: Vec<&[bool]> = chacha_wires.iter().chain(&poly_wires).map(Vec::as_slice).collect();
+    let data = aead_zk_data(&layout, &cos, &wires, &stmt, key, plaintext, rng);
+
     let mut t = BinTranscript::new(AEAD_ZK_DOMAIN);
     let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
         .map_err(|e| format!("{e:?}"))?;

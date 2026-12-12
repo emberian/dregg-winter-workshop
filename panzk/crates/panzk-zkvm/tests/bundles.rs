@@ -366,3 +366,25 @@ fn dual_target_cakeml_target_a_vs_target_b_zk_bundles() {
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+/// The hiding bundle prover's blinds under one seed: two witnesses (another secret index, so
+/// another statement too) draw unrelated blinds in the program segment's blinding half, one
+/// witness draws the same; and one seed with one witness gives one proof.
+#[test]
+fn kv_commit_zk_blinds_are_bound_to_the_witness() {
+    let zk = CompiledZkvmProgram::embedded_kv_commit_blake3(true).expect("kv_commit_blake3 zk");
+    let table: [u64; 8] = [100, 250, 500, 1_000, 0x1122_3344_5566_7788, 42, 999_999, 7];
+    let (stmt_a, wit_a, _) = kv_commit_instance(table, 3, 77, 5_000);
+    let (stmt_b, wit_b, _) = kv_commit_instance(table, 6, 77, 5_000);
+    let seg = zk.layout().word_range(zk.layout().id("prog").expect("prog segment"));
+    let seed = [0x25; 32];
+    let blinds = |stmt: &ProgramStatement, wit: &ProgramWitness| {
+        let exec = zk.evaluate(stmt, wit).unwrap();
+        let words = zk.zk_table(&exec, &mut zk.zk_prover_rng(stmt, wit, seed)).unwrap();
+        words[seg.start + seg.len() / 2..seg.end].to_vec()
+    };
+    let a = blinds(&stmt_a, &wit_a);
+    assert_eq!(a, blinds(&stmt_a, &wit_a));
+    assert!(a.iter().zip(blinds(&stmt_b, &wit_b)).all(|(x, y)| *x != y), "blinds shared across witnesses");
+    assert_eq!(zk.zk_prove(&stmt_a, &wit_a, seed).unwrap(), zk.zk_prove(&stmt_a, &wit_a, seed).unwrap());
+}

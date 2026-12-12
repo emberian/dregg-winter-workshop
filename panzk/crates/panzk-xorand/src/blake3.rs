@@ -453,6 +453,8 @@ pub fn blake3_chaining_words(bits: &[bool]) -> [u32; 8] {
 
 const BLAKE3_SPINE_DOMAIN: &[u8] = b"panzk-xorand/blake3-spine";
 const BLAKE3_ZK_DOMAIN: &[u8] = b"panzk-xorand/blake3-zk-spine";
+/// The label under which the hiding BLAKE3 prover binds its generator to what it proves.
+const BLAKE3_ZK_RNG: &[u8] = b"panzk-xorand/blake3-zk-spine/prover-rng/v1";
 
 /// Canonical collision-free 80-byte Round-0 Fiat-Shamir serialization of a public BLAKE3
 /// compression statement: `cv[0..8]` (32B LE) || `counter` (8B LE) || `block_len` (4B LE) ||
@@ -623,9 +625,8 @@ pub fn prove_blake3_compress_zk(
         ZkCoProver::mask_degrees(&wz, &layout),
     ];
 
-    let mut data = vec![0u64; layout.words()];
-    co.fill(&layout, &wires, &mut data, rng);
     let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
+    let data = blake3_zk_data(&layout, &co, &wires, &stmt, secret_block, rng);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
     let mut prover = ZkSlabProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
         .map_err(|e| format!("{e:?}"))?;
@@ -633,6 +634,40 @@ pub fn prove_blake3_compress_zk(
     let wiring_proof = prover.run(&wz, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
     Ok((digest, Blake3ZkSpineProof { co_proof, wiring_proof, opening }))
+}
+
+/// The data half of the hiding table: `rng` is first rebound to the statement and the secret
+/// block, so a seed reused with another block draws unrelated blinds (and every later coin).
+fn blake3_zk_data(layout: &Layout, co: &XorAndZkCo<'_>, wires: &[bool], stmt: &[u8], secret_block: &[u8; 64], rng: &mut XofRng) -> Vec<u64> {
+    rng.rebind(BLAKE3_ZK_RNG, &[stmt, secret_block], &[]);
+    let mut data = vec![0u64; layout.words()];
+    co.fill(layout, wires, &mut data, rng);
+    data
+}
+
+#[cfg(test)]
+mod zk_rng_tests {
+    use super::*;
+
+    /// One seed: two secret blocks (same public statement shape) draw unrelated blinds, one
+    /// block draws the same blinds and gives the same proof.
+    #[test]
+    fn blake3_zk_blinds_are_bound_to_the_secret_block() {
+        let circuit = blake3_compress();
+        let layout = zk_blake3_layout().unwrap();
+        let co = XorAndZkCo::new(&layout, "blake3", circuit).unwrap();
+        let seg = layout.word_range(layout.id("blake3").unwrap());
+        let blinds = |block: &[u8; 64]| {
+            let wires = circuit.eval(&blake3_inputs(&[1; 8], &words_from_le_block(block), 0, 64, 0));
+            let data = blake3_zk_data(&layout, &co, &wires, b"stmt", block, &mut XofRng::from_seed([0xB3; 32]));
+            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        };
+        let (a, b) = ([7u8; 64], [8u8; 64]);
+        assert_eq!(blinds(&a), blinds(&a));
+        assert!(blinds(&a).iter().zip(blinds(&b)).all(|(x, y)| *x != y), "blinds shared across blocks");
+        let prove = || format!("{:?}", prove_blake3_compress_zk(&[1; 8], &a, 0, 64, 0, &mut XofRng::from_seed([0xB3; 32])).unwrap());
+        assert_eq!(prove(), prove(), "one seed, one block: one proof");
+    }
 }
 
 /// Verify a zero-knowledge [`Blake3ZkSpineProof`] against public `(cv, counter, block_len, flags, digest)`.
