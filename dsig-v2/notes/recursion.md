@@ -107,8 +107,37 @@ What a circuit has to do for each counted operation:
 
 ### 1.2 By component
 
-`tree 13` (2^27-bit table, rate 1/8, folds `[6, 3, 2]`, final 10 variables, 205 queries, 22
-grinding bits) [M]:
+**The opening at the affine fold (descriptor `dsig-binpcs/v3`, 2026-12-11).** One `BinPcs`
+opening at `Classical128`, counted from the computing model `Dsig.Spine.BinPcsVerify` on honest
+proofs the Rust writes. Permutations are exact: a replay of the model's absorbs plus leaf and node
+hashes equals `pcs::verify`'s opcount on all seven cases (difference 0) [M]. The `GF(2^320)`
+products are those the model computes (fold pairs 2 each, squarings and Frobenius free) [C];
+"constant" products multiply by a public `GF(2^64)` constant (the dual table of `frobCoeffs` and
+the final codeword's FFT). Harness and raw data in
+`dsig-v2/notes/recursion/`: `binpcs_verify_count.rs` (an example for `dsig-binfield`, run with
+`--features opcount`), its output `binpcs_verify_count.txt`, and `count.py` (the replay; `python3
+count.py binpcs_verify_count.txt`).
+
+| row | claims | queries | distinct fibers / siblings per stage | transcript | leaf | node | permutations | data products | constant products |
+|---|---|---|---|---|---|---|---|---|---|
+| c13 `[1]`, rate 1/2 | 1 | 463 | 125/2 | 123 | 125 | 126 | 374 | 3,975 | 4,544 |
+| c17 `[4,1]`, rate 1/2 | 1 | 452 | 218/34, 124/4 | 140 | 342 | 378 | 860 | 11,809 | 4,544 |
+| c17 | 3 | 452 | 217/35, 124/4 | 189 | 341 | 378 | 908 | 19,845 | 4,544 |
+| c22 `[5,2]`, rate 1/4 | 1 | 181 | 180/855, 174/508 | 256 | 708 | 1,715 | 2,679 | 19,287 | 14,336 |
+| c22 | 2 | 181 | 180/827, 176/477 | 282 | 712 | 1,658 | 2,652 | 24,932 | 14,336 |
+| 2^24 `[6,3]`, rate 1/8 | 1 | 120 | 120/855, 117/504 | 258 | 831 | 1,594 | 2,683 | 24,489 | 24,576 |
+| 2^27 `[6,3,3]`, rate 1/8 | 1 | 117 | 117/1,228, 117/877, 116/528 | 269 | 1,167 | 2,980 | 4,416 | 26,707 | 24,576 |
+
+At 2^27 the data products split as column checks 127, `sigma` 639 (with `powersAlpha`), sum-check
+66, `finalEvalOf` 511, `wEvalOf` 7,360, fiber folds 18,004; the final polynomial (513
+coefficients) is 151 of the 269 transcript permutations. Against the table below (before the
+affine fold): permutations 7,114 to 4,416 (transcript 454 to 269, leaves 1,838 to 1,167, nodes
+4,822 to 2,980), queries 205 to 117, `pcs::verify`'s products 23,615 to 17,132, FFT constants
+40,960 to 20,480.
+
+*Before the affine fold* (superseded by the table above for the opening; the rest of the verifier
+is unchanged): `tree 13` (2^27-bit table, rate 1/8, folds `[6, 3, 2]`, final 10 variables, 205
+queries, 22 grinding bits) [M]:
 
 | component | GF(2^320) mults | permutations | challenges | absorbed bytes |
 |---|---|---|---|---|
