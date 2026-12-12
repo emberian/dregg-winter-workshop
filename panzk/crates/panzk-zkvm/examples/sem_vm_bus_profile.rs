@@ -9,7 +9,9 @@
 //! * total prove and verify time.
 //!
 //! With `DSIG_SLAB_TRACE=1` the slab prover also prints the time of every commit, coprocessor run
-//! and opening, which splits the prove time by coprocessor.
+//! and opening, which splits the prove time by coprocessor. With `DSIG_PAR_TRACE=1` each run ends
+//! with the thread pool's calls by call site (`dsig_field::par::trace_summary`) over its proof and
+//! verification, so the parallel calls that claim few workers or run alone show.
 //!
 //! Each run also prints a Keccak-256 digest of the proof (`digest ...`; for the hiding proof, of
 //! its `Debug` rendering), so a prover-only change can be checked to leave every byte unchanged.
@@ -117,6 +119,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
         println!("  seg {:<10} {:>10} bits  {:>5.1}%{}", name, bits, 100.0 * *bits as f64 / total_bits as f64, note);
     }
 
+    dsig_field::par::trace_reset();
     if zk {
         let t0 = Instant::now();
         let proof = prog.prove_zk(exec, BinZkProfile::Everyday80, [0x5a; 32]).expect("prove zk");
@@ -127,6 +130,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
         zk_bytes_report(&proof);
         println!("digest {}", hex(&dsig_field::keccak::keccak256(format!("{proof:?}").as_bytes())));
         println!("zk prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+        print_par_trace();
         return;
     }
     let t0 = Instant::now();
@@ -146,6 +150,13 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     bytes_report(&proof);
     println!("digest {}", hex(&dsig_field::keccak::keccak256(&proof.to_bytes())));
     println!("prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+    print_par_trace();
+}
+
+fn print_par_trace() {
+    if let Some(s) = dsig_field::par::trace_summary() {
+        print!("{s}");
+    }
 }
 
 fn hex(d: &[u8]) -> String {

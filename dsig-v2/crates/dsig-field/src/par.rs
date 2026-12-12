@@ -19,10 +19,13 @@
 //!   physical cores of the process's CPU set, elsewhere `std::thread::available_parallelism`).
 //! * `DSIG_PIN`: on Linux, unless `0`, worker `i` is pinned to the `i`-th CPU of the process's
 //!   CPU set in the order "one hardware thread of every physical core, then the second of every
-//!   core, ...", so no two of the first `cores` threads share a core (worker 0 is the caller,
-//!   which is not pinned; its slot is the first core).
+//!   core, ...", so no two of the first `cores` threads share a core. Slot 0 is the caller's: the
+//!   thread that starts the pool (its first dispatch) is pinned to the hardware threads of the
+//!   first core that no worker is pinned to. Left to the OS, it was placed beside a worker on one
+//!   core most of the time, and every evenly split dispatch waited for those two at half speed.
 //! * `DSIG_SPIN_US`: how long an idle worker polls before it sleeps (default 200).
-//! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them.
+//! * `DSIG_PAR_TRACE`: `1` records every dispatch by call site; [`trace_summary`] reports them
+//!   ([`trace_reset`] starts over).
 
 #[cfg(feature = "std")]
 mod imp {
@@ -45,6 +48,8 @@ mod imp {
         threads: usize,
         /// Per worker id, the CPU to pin it to (empty: leave placement to the OS).
         cpus: Vec<usize>,
+        /// The CPUs of the thread that starts the pool (empty: leave placement to the OS).
+        caller_cpus: Vec<usize>,
         spin: Duration,
         trace: bool,
     }
@@ -58,7 +63,7 @@ mod imp {
         C.get_or_init(|| {
             // `wasm32` has no OS threads: every call site takes its sequential path.
             if cfg!(target_arch = "wasm32") {
-                return Config { threads: 1, cpus: Vec::new(), spin: Duration::ZERO, trace: false };
+                return Config { threads: 1, cpus: Vec::new(), caller_cpus: Vec::new(), spin: Duration::ZERO, trace: false };
             }
             // One hardware thread of every physical core, then the second of every core, and so on.
             let cores = topology::cores();
@@ -73,14 +78,23 @@ mod imp {
                 })
                 .clamp(1, MAX_THREADS);
             let pin = std::env::var("DSIG_PIN").map_or(true, |v| v.trim() != "0");
-            let cpus = if pin && !order.is_empty() {
+            let cpus: Vec<usize> = if pin && !order.is_empty() {
                 (0..threads).map(|i| order[i % order.len()]).collect()
             } else {
                 Vec::new()
             };
+            // The first core's hardware threads that no worker has; at least its first.
+            let caller_cpus = match (cpus.first(), cores.first()) {
+                (Some(&own), Some(core)) => {
+                    let free: Vec<usize> = core.iter().copied().filter(|c| !cpus[1..].contains(c)).collect();
+                    if free.is_empty() { vec![own] } else { free }
+                }
+                _ => Vec::new(),
+            };
             Config {
                 threads,
                 cpus,
+                caller_cpus,
                 spin: Duration::from_micros(env_usize("DSIG_SPIN_US").map_or(DEFAULT_SPIN_US, |v| v as u64)),
                 trace: std::env::var("DSIG_PAR_TRACE").is_ok_and(|v| v.trim() == "1"),
             }
@@ -122,12 +136,14 @@ mod imp {
             }
         }
 
-        /// Pin the calling thread to `cpu` (a refused call leaves it where the OS puts it).
-        pub fn pin_current(cpu: usize) {
-            // SAFETY: `cpu_set_t` is plain data and `cpu < CPU_SETSIZE` (it came from the set).
+        /// Pin the calling thread to `cpus` (a refused call leaves it where the OS puts it).
+        pub fn pin_current(cpus: &[usize]) {
+            // SAFETY: `cpu_set_t` is plain data and every `cpu < CPU_SETSIZE` (they came from the set).
             unsafe {
                 let mut set: libc::cpu_set_t = core::mem::zeroed();
-                libc::CPU_SET(cpu, &mut set);
+                for &cpu in cpus {
+                    libc::CPU_SET(cpu, &mut set);
+                }
                 libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set);
             }
         }
@@ -140,7 +156,7 @@ mod imp {
             Vec::new()
         }
 
-        pub fn pin_current(_cpu: usize) {}
+        pub fn pin_current(_cpus: &[usize]) {}
     }
 
     /// Threads per dispatch, the calling thread included: `DSIG_THREADS` if set and > 0, else the
@@ -214,12 +230,15 @@ mod imp {
                         .name(format!("dsig-worker-{}", id + 1))
                         .spawn(move || {
                             if let Some(cpu) = cpu {
-                                topology::pin_current(cpu);
+                                topology::pin_current(&[cpu]);
                             }
                             pool.worker(id)
                         })
                         .expect("failed to spawn a dsig worker thread");
                     let _ = pool.slots[id].thread.set(handle.thread().clone());
+                }
+                if !cfg.caller_cpus.is_empty() {
+                    topology::pin_current(&cfg.caller_cpus);
                 }
                 pool
             })
@@ -439,6 +458,12 @@ mod imp {
         Some(out)
     }
 
+    /// Forget the calls recorded so far (with `DSIG_PAR_TRACE=1`), so [`trace_summary`] reports
+    /// only what follows.
+    pub fn trace_reset() {
+        trace::sites().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// A raw pointer that the tasks of one dispatch share; each task touches a disjoint part.
     struct Shared<T>(*mut T);
     // SAFETY: every use hands each task a disjoint region of a `&mut [T]` with `T: Send`.
@@ -523,16 +548,71 @@ mod imp {
         f: impl Fn(usize, &mut [T]) + Sync,
     ) {
         assert!(align >= 1);
-        traced(|| {
-            let units = data.len().div_ceil(align);
-            let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
-            if workers <= 1 || units <= 1 {
-                if !data.is_empty() {
-                    f(0, data);
-                }
-                return;
+        traced(|| split_aligned(data, align, min_units, &f))
+    }
+
+    fn split_aligned<T: Send>(data: &mut [T], align: usize, min_units: usize, f: &(impl Fn(usize, &mut [T]) + Sync)) {
+        let units = data.len().div_ceil(align);
+        let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
+        if workers <= 1 || units <= 1 {
+            if !data.is_empty() {
+                f(0, data);
             }
-            chunks(data, units.div_ceil(workers) * align, &f);
+            return;
+        }
+        chunks(data, units.div_ceil(workers) * align, f);
+    }
+
+    /// Fill `part` with `value`; the filled slice.
+    fn init<T: Copy>(part: &mut [core::mem::MaybeUninit<T>], value: T) -> &mut [T] {
+        for slot in part.iter_mut() {
+            slot.write(value);
+        }
+        // SAFETY: every element of `part` was just initialized, and `MaybeUninit<T>` has the
+        // layout of `T`.
+        unsafe { &mut *(part as *mut [core::mem::MaybeUninit<T>] as *mut [T]) }
+    }
+
+    /// `vec![value; n]` followed by [`for_each_chunk_mut`]`(min_chunk, f)` on it, with each task
+    /// filling its own chunk just before `f` runs on it. The chunks are the same, so the result is;
+    /// what changes is where a large buffer is first touched: its fill and its page faults happen
+    /// on the workers, in parallel and in cache, instead of in one serial pass on the caller.
+    ///
+    /// If `f` panics the buffer is freed empty, as in [`map_range`].
+    #[cfg(feature = "alloc")]
+    #[track_caller]
+    pub fn fill_vec<T: Copy + Send + Sync>(
+        n: usize,
+        value: T,
+        min_chunk: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) -> alloc::vec::Vec<T> {
+        traced(|| {
+            let mut out: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(n);
+            split_chunks(&mut out.spare_capacity_mut()[..n], min_chunk, &|off, part| f(off, init(part, value)));
+            // SAFETY: the chunks tile `0..n` and each was initialized by `init` before `f` ran.
+            unsafe { out.set_len(n) };
+            out
+        })
+    }
+
+    /// [`fill_vec`] with the chunks of [`for_each_aligned_chunk_mut`]`(align, min_units, f)`.
+    #[cfg(feature = "alloc")]
+    #[track_caller]
+    pub fn fill_vec_aligned<T: Copy + Send + Sync>(
+        n: usize,
+        value: T,
+        align: usize,
+        min_units: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) -> alloc::vec::Vec<T> {
+        assert!(align >= 1);
+        traced(|| {
+            let mut out: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(n);
+            split_aligned(&mut out.spare_capacity_mut()[..n], align, min_units, &|off, part| f(off, init(part, value)));
+            // SAFETY: as in `fill_vec`; with `n == 0` there is nothing to initialize.
+            unsafe { out.set_len(n) };
+            out
         })
     }
 
@@ -661,6 +741,36 @@ mod imp {
         }
     }
 
+    /// Sequential `vec![value; n]` and `f` on the whole of it.
+    #[cfg(feature = "alloc")]
+    pub fn fill_vec<T: Copy + Send + Sync>(
+        n: usize,
+        value: T,
+        _min_chunk: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) -> alloc::vec::Vec<T> {
+        let mut v = alloc::vec![value; n];
+        f(0, &mut v);
+        v
+    }
+
+    /// Sequential `vec![value; n]` and `f` on the whole of it (nothing when `n == 0`).
+    #[cfg(feature = "alloc")]
+    pub fn fill_vec_aligned<T: Copy + Send + Sync>(
+        n: usize,
+        value: T,
+        align: usize,
+        _min_units: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) -> alloc::vec::Vec<T> {
+        assert!(align >= 1);
+        let mut v = alloc::vec![value; n];
+        if n > 0 {
+            f(0, &mut v);
+        }
+        v
+    }
+
     /// Sequential `(0..n).map(f).collect()`, in order.
     #[cfg(feature = "alloc")]
     pub fn map_range<R: Send>(n: usize, _min_chunk: usize, f: impl Fn(usize) -> R + Sync) -> alloc::vec::Vec<R> {
@@ -735,6 +845,29 @@ mod tests {
                 part.iter_mut().for_each(|x| *x += 1);
             });
             assert!(v.iter().all(|&x| x == 1));
+        }
+    }
+
+    #[test]
+    fn fill_vec_matches_fill_then_chunks() {
+        // Each chunk records its offset and length in its first element: the chunks must be those
+        // of `for_each_chunk_mut` / `for_each_aligned_chunk_mut`, every element filled first.
+        let mark = |off: usize, part: &mut [u64]| {
+            assert!(part.iter().all(|&x| x == 7), "filled before f runs");
+            let len = part.len() as u64;
+            if let Some(x) = part.first_mut() {
+                *x = (off as u64) << 32 | len;
+            }
+        };
+        for n in [0usize, 1, 5, 64, 1000, 4097, 1 << 16] {
+            for min_chunk in [1usize, 3, 64, 5000] {
+                let mut want = vec![7u64; n];
+                for_each_chunk_mut(&mut want, min_chunk, mark);
+                assert_eq!(fill_vec(n, 7u64, min_chunk, mark), want, "n {n} min_chunk {min_chunk}");
+                let mut want = vec![7u64; n];
+                for_each_aligned_chunk_mut(&mut want, 6, min_chunk, mark);
+                assert_eq!(fill_vec_aligned(n, 7u64, 6, min_chunk, mark), want, "aligned n {n} min_units {min_chunk}");
+            }
         }
     }
 

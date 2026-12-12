@@ -100,9 +100,11 @@ pub fn multivariate_message<F: Field>(
 ) -> Vec<F> {
     assert!(degree >= 1 && !tables.is_empty());
     let k = tables.len();
+    // `f` is a whole gate polynomial per point (a pointer link's row summand is dozens of
+    // extension products): 64 pairs already outweigh a dispatch, and late rounds still split.
     par::fold_range(
         tables[0].len() / 2,
-        512,
+        64,
         || (vec![F::ZERO; degree], vec![F::ZERO; k], vec![F::ZERO; k], vec![F::ZERO; k]),
         |(mut acc, mut lo, mut diff, mut cur), j| {
             for (i, tab) in tables.iter().enumerate() {
@@ -275,11 +277,15 @@ pub fn quadratic_step<F: Field>(claim: F, [c0, c2]: [F; 2], r: F) -> F {
     c0 + r * (c1 + r * c2)
 }
 
-/// Bind the lowest variable of every table to `r`.
+/// Bind the lowest variable of every table to `r`. The tables are folded side by side, one task
+/// per run of tables (a table too short for [`fold`] to split is still one worker's job, not a
+/// serial step).
 pub fn bind<F: Field>(tables: &mut [Vec<F>], r: F) {
-    for tab in tables {
-        *tab = fold(tab, r);
-    }
+    par::for_each_chunk_mut(tables, 1, |_, part| {
+        for tab in part {
+            *tab = fold(tab, r);
+        }
+    });
 }
 
 /// The verifier's step for one round: given the running `claim`, a round `msg` of `degree`
