@@ -7,6 +7,7 @@
 //! the `BinPcs` opening always proves a single plain claim.
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BoundStatement};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
@@ -136,42 +137,35 @@ impl SlabOpening {
     pub fn byte_len(&self) -> usize {
         Self::WIRE_TAG.len()
             + dsig_binfield::BIN_DIGEST_BYTES
-            + 4
+            + COUNT_BYTES
             + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
             + self.pcs.to_bytes().len()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let pcs = self.pcs.to_bytes();
-        let mut out = Vec::with_capacity(self.byte_len());
-        out.extend_from_slice(Self::WIRE_TAG);
-        out.extend_from_slice(&self.commitment.root);
-        let rounds = self.batch.as_ref().map_or(0, |b| b.rounds.len());
-        out.extend_from_slice(&(rounds as u32).to_le_bytes());
+        let mut w = Writer::with_capacity(self.byte_len());
+        w.tag(Self::WIRE_TAG);
+        w.digest(&self.commitment.root);
+        w.count(self.batch.as_ref().map_or(0, |b| b.rounds.len()));
         if let Some(b) = &self.batch {
-            out.extend_from_slice(&b.to_bytes());
+            b.write_to(&mut w);
         }
-        out.extend_from_slice(&pcs);
-        out
+        w.part(&self.pcs.to_bytes());
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let (root_bytes, rest) = rest.split_at_checked(dsig_binfield::BIN_DIGEST_BYTES)?;
-        let commitment = BinCommitment { root: root_bytes.try_into().ok()? };
-        let (rounds, rest) = rest.split_at_checked(4)?;
-        let rounds = u32::from_le_bytes(rounds.try_into().ok()?) as usize;
-        let (batch, pcs_bytes) = if rounds == 0 {
-            (None, rest)
-        } else {
+        let mut r = Reader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        let commitment = BinCommitment { root: r.digest()? };
+        let rounds = r.count()?;
+        let batch = match rounds {
+            0 => None,
             // A table has at most 40 variables (`Layout`).
-            if rounds > 40 {
-                return None;
-            }
-            let (b, rest) = rest.split_at_checked((2 * rounds + 1) * dsig_binfield::BIN_EXT_BYTES)?;
-            (Some(ClaimBatchProof::from_bytes(rounds, b)?), rest)
+            1..=40 => Some(ClaimBatchProof::read_from(&mut r, rounds)?),
+            _ => return None,
         };
-        let pcs = BinPcsProof::from_bytes(pcs_bytes)?;
+        let pcs = BinPcsProof::from_bytes(r.rest())?;
         Some(Self { commitment, batch, pcs })
     }
 }
