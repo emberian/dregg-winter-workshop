@@ -741,3 +741,210 @@ replayed on the trace gives the transcript's share (1,373 of 1,417; 3,737 of 3,7
 stage's leaf permutations equal its distinct fibers times the leaf's blocks, and the traced leaf
 indices are the sampled ones sorted and deduplicated (asserted in `wire_count.py`); the 400-bit
 recomputation agrees with `accounting::meets` on every row (asserted in `wire_accounting.rs`).
+
+## 9. The switch: plan and log
+
+Lane `lane-switch`, from 2026-12-12. This section is the plan and the running log of the switch
+designed above. It is written so that an agent who has not read the conversation that made it can
+continue: read sections 0a, 2, 3.3, 4.1 and 6 above, then this section top to bottom; the log at
+the end says what is done and what is next.
+
+### 9.1 The rule that shapes the work
+
+`origin/main` passes the fast gate (`scripts/hbox_gate.sh lane-switch <paths>`) after every
+commit. So the format changes once (F) but the work is staged:
+
+* **E, expansion**: every proof byte unchanged; the code is put in the shape in which F is a
+  change of a few definitions.
+* **F, the flip**: one commit; the bytes change everywhere at once, the Lean model with them.
+* **S2**: the verifier program (`sem_vm`) rewritten against the new model (rows 10, 11).
+* **S3**: sheetpan's in-circuit verifier re-laid (row 12).
+* **S4, contract**: what E left only for the old framing goes (labels at call sites, the binary
+  system's use of the byte-framed transcript), rows 13 and 14, the notes' counts.
+
+**Control in E** (every commit): the ten digests below identical, from the same `hbox` build
+recipe; `pcs::verify_kat::binpcs_verify_kat_file_is_current` passing without rewriting its file;
+the gate. For a crate whose proofs none of the ten digests reach (Keccak GKR, Twist, the ring
+switch, the lattice wrap, sheetpan, `dsig-agg`), its commit also shows a proof digest from one of
+its own deterministic provers, before and after, printed by an example kept out of the tree
+(`PINNED_PROOF_DIGEST` serves for Twist). Round trips alone do not show bytes unchanged: a change
+made on both sides keeps them green.
+
+**Baseline** (origin/main `e53f56d1`, whose code is `3362fd1a`; hbox i9-12900, `--release`,
+`RUSTFLAGS=-C target-cpu=native`, `DSIG_THREADS=8`, deterministic, one run; script
+`/home/hbox/lanes/dww-lane-switch/digests.sh <srcdir> <tag>`, which builds
+`panzk-zkvm --example sem_vm_bus_profile` and runs it; the hiding pair is the `zk` argument,
+`Everyday80`, a digest of the proof's `Debug` rendering, checked deterministic by two runs):
+
+| run | digest (Keccak-256 of the proof) |
+|---|---|
+| merkle 512, `Classical128` | `fdd883f8aef3d61273d1e9a074963c10956e120445c7ea6e4370618704770e8c` |
+| merkle 4096, `Classical128` | `b6b789c9f63331fa587ee999bae9ab7d0bc29325e084c8d80bc399cd28b6917c` |
+| merkle 512, `Qrom128` | `e6448c931d7cb43f8da68f46e994c67d5f52bf0d643cb0468cd4c31d2849da68` |
+| merkle 4096, `Qrom128` | `bb91a886b3d34d0deb764801fd44222c5790ea03183649adebd23803e7aeafe1` |
+| tree 10, `Classical128` | `e5dd14da29a4f1976fbfd62b1729c41d2e4dcdee9fa3e50b0501a81136b7641b` |
+| tree 13, `Classical128` | `64800a9191cc55a39e92d9a488441bdb8f06e5cf2fca793a6ecad30a4e134e1c` |
+| tree 10, `Qrom128` | `2e371634f4e8dca034150a0fec2b3cab3c15f0ee57aa3750a34a3bb352364e5b` |
+| tree 13, `Qrom128` | `43c351b988be440eaee66969c808c5108e7ac20bcf1bcf327b4ba82a3c194b03` |
+| tree 10, hiding | `7276c2009514c7dfc686acce2999ba7defeb6596de05bd0abe95c3c23ad100b9` |
+| merkle 512, hiding | `b69c754622dd3b8f9a4a0262516e85ebb50f699e3ed1d626457219a0cc43ef54` |
+
+The verdict baseline for F (section 6's first paragraph) is taken before F, not now: the 51
+known-answer verdicts, the six tampered proofs per shape of `sem_vm_query_tests.rs`, and each
+coprocessor's refusal tests, by name and count.
+
+### 9.2 E, the expansion, in commit order
+
+**E1. One transcript interface, typed and word-level.** The design (decided here; a successor
+may change names, not the shape):
+
+* `dsig-field` gains a trait both transcripts implement, `WordChannel`: `absorb_words(label,
+  &[u64])` and `draw_word() -> u64`. On `dsig_field::Transcript` they are `absorb(label, le
+  bytes)` and `next_u64()`, so the bytes are today's: every field element of the tree is already
+  whole little-endian words (`GF(2^64)` 8 bytes, `GF(2^320)` 40, `Fp` 8, `Ext5` 40). `FromXof`
+  is restated over the trait (`from_channel`; its impls only call `next_u64`). The sum-check
+  helpers (`prover_round`, `verifier_round`, `verify_rounds`, `transcript_channel`,
+  `prove_multivariate`, `prove_product`, `libra`) become generic over it. Prime-field callers
+  that pass `&mut Transcript` compile unchanged.
+* `BinTranscript` implements `WordChannel` and gets typed methods, each a label and a typed
+  value: `absorb_gf64`, `absorb_ext` (exist), `absorb_words` (counts, indices, parameters: the
+  call sites that absorb `x.to_le_bytes()` today), `absorb_count`, `absorb_digest(&BinDigest)`,
+  `absorb_app_digest(&Digest50)` (an application digest absorbed on a binary transcript, e.g.
+  `dsig-agg`'s envelope binding: 7 words zero-padded after F), `absorb_small(&[u8])` (parameters
+  that are one byte each today: tag bytes, `[tier as u8]`; one word each after F),
+  `absorb_header(&[u8])` (a byte string of the header, wire.md 2.2: the context, a layout or
+  descriptor until it is words, an external proof-of-work header), and the draws
+  `challenge_gf64`, `challenge_ext(s)`, `challenge_index`, `draw_word`. `find_pow_nonce` moves
+  onto `BinTranscript` (it is `inner().find_pow_nonce` today). A prime-field or lattice protocol
+  on a binary proof's transcript (wire.md 2.4: `dsig-slab/src/piop.rs`, the ring-switch seam,
+  `symphony_tick.rs`, the lattice wrap) is written against `WordChannel` and is handed the
+  `BinTranscript` itself, not `inner_mut()`.
+* What each method absorbs in E is exactly today's `absorb(label, bytes)` of the value, so a
+  rewrite of a call site from `t.absorb(L, &n.to_le_bytes())` to `t.absorb_count(L, n)` is
+  byte-identical by definition; the risk is only a call site whose bytes are not what the method
+  produces, which the digests catch where they reach.
+* Done when `BinTranscript` has no `absorb(&[u8])`, no `inner()`, no `inner_mut()`, and no call
+  site outside `dsig-binfield/src/transcript.rs` builds the bytes a transcript absorbs. Open,
+  decided at the crate: the lattice wrap's bit-packed `GF(2^162)` slices (`labinius71.rs`
+  `pack_gf162_slice`) are not whole words; they pass as `absorb_header`-shaped byte strings
+  (length word, then bytes) unless reading the wrap shows a word encoding as cheap.
+
+Commits, bottom up, each compiling the whole tree:
+
+| # | crates | owner |
+|---|---|---|
+| E1a | `dsig-field`: `WordChannel`, `FromXof` over it, the sum-check helpers generic | lane-switch |
+| E1b | `dsig-binfield`: the typed `BinTranscript`; `pcs.rs`, `pcs_fiber_pads.rs`, `zk_*.rs`, examples, tests (`pcs_uniform.rs` and `pcs_fiber_pads.rs` are lane-hiding-opening's: lock per edit) | lane-switch |
+| E1c | `dsig-slab` (33 files: every coprocessor, `slab.rs`, `claim_batch.rs`, `piop.rs`, `zk.rs`, `twist.rs`) | helper A |
+| E1d | `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` | helper B |
+| E1e | `dsig-agg`, `dsig-compress` | helper B |
+| E1f | `dsig-sheetpan`, `panzk-zkvm`, `panzk-xorand`, `panzk-passkey`, `panzk-zktls`, `panzk-voleith`, `dsig-vulkan`, `hfhss/spikes/fhe_native`, `onion`, `qsag` users | helper C |
+| E1g | remove `BinTranscript::{absorb, inner, inner_mut}` | lane-switch |
+
+**E2. One digest alias.** In `dsig-binfield`: `pub const BIN_DIGEST_BYTES: usize =
+DIGEST_BYTES` (50), `pub type BinDigest = [u8; BIN_DIGEST_BYTES]`, `BinMerkleTree =
+MerkleTreeN<BIN_DIGEST_BYTES>`, and the leaf, node, batch and opening functions at that width
+(`hash_field_leaf_n`, `hash_node_n`, `hash_nodes_batch_n`, `root_from_opening_n`, all in
+`dsig-field` since `617ea996`). Every class-B site of wire.md 4.1 (file and line in
+`wire/helper-inventory.md`) names the alias; no literal `50`, `54`, `58` stays in class-B code
+(Keccak GKR's `prover.rs:33-57`, the decoders in `pcs.rs`, `zk_ligero.rs`' `digest_bytes` byte,
+sheetpan's `circuit_layout.rs:964-985`, `step.rs:45`, Twist's tag byte `50`). Application
+digests (`Digest50`, sheetpan's nullifier tree and step key) are not touched. Byte-identical
+because `MerkleTree` is already `MerkleTreeN<50>`. Per crate, one commit each, the same owners
+as E1 (it touches the same files).
+
+**E3. One place each for the serializers and the opening's statement binding.**
+`BinPcsProof::{to_bytes, from_bytes}` already are; the slab's opening wire (`SPO2`,
+`SlabOpening`) and each class-B proof's `to_bytes` get one writer and one reader built on shared
+word and digest primitives, so that F changes the primitives. `pcs.rs` `bind_pcs_statement`
+splits into the two kinds F distinguishes: a bare opening binds its statement; an opening inside
+a proof takes a value the slab's binding returns (`BoundStatement`: the root and descriptor it
+absorbed), which in E still absorbs today's bytes and in F absorbs nothing. Owner: lane-switch.
+
+**E4. The canopy-path encoding, not the default.** `BinPcsParams` gains the encoding (merged
+0, canopy 1); the descriptor writes `/canopy` only for encoding 1, so default bytes do not move
+(as `/coset` does). The proof's tree openings carry, per stage, the canopy digests left to right
+and per sampled query, in drawn order with repeats, its fiber and `h_s - c_s` siblings
+(wire.md 3.3); `open` and `verify` branch on the encoding; `to_bytes`/`from_bytes` encode it.
+Tests: the round trip at a plan shape; refusals (a changed canopy digest, a changed sibling, a
+changed fiber, a proof of one encoding verified under the other, a truncated path), each shown
+to pass with its check switched off. Lean: `rootFromPaths` beside `rootFromOpening` in a new
+unlocked file (`Dsig/Spine/BinPcsPaths.lean`), with the statement that both accept exactly the
+leaf sets consistent with the root (an instance, and a tooth: a path with one sibling changed is
+refused), so E does not re-lock `BinPcsVerify.lean`. Owner: lane-switch.
+
+**Before F**, also: a generator for Twist's hand-pasted known answers (row 6a:
+`TwistEndToEndChar2.lean:180-301`, `dsig-twist/src/tests.rs:443-461`), written and shown to
+reproduce today's file byte for byte; the verdict baseline of 9.1.
+
+### 9.3 F, the flip, in one commit
+
+File by file (rows of section 6; each item changes a definition E isolated):
+
+* `dsig-binfield/src/transcript.rs`: `BinTranscript` holds a `dsig_field::Duplex`; labels are
+  ignored; `absorb_words` / `absorb_gf64` / `absorb_ext` / `absorb_count` absorb words,
+  `absorb_digest` six words, `absorb_app_digest` seven, `absorb_small` one word a byte,
+  `absorb_header` a byte string; `new(context)` absorbs the format word `"dsig/w1\0"` and the
+  context; draws are `Duplex::draw`; `find_pow_nonce` is `Duplex`'s; `align()` flushes the
+  pending block (the coordinator's rule: **an opening inside a proof starts on a block
+  boundary**, at most one permutation a proof, so a program verifying it resumes from 25 state
+  words with nothing pending; recorded in 2.3 when built). `WordChannel` on the duplex.
+* `BIN_DIGEST_BYTES = DIGEST48_BYTES`.
+* `pcs.rs`: the descriptor as words (2.3 item 3, with the encoding and the domain offset);
+  `Subspaces::on_coset` the one domain (`BinPcsParams` default offset the coset's,
+  wire.md 5); the binding rules of 2.3 (bare: items 1 to 3, the claim count, points and values,
+  the root; inside a proof: nothing); grinding and query indices as 2.4 (the first drawn word is
+  the grinding word, the indices the low bits of the words after it); `to_bytes` in words
+  (`u64` counts, nonce always present, no `BPOW` trailer).
+* `accounting.rs`: digest bits 384 for the binary rows (`STANDARD128.digest_bits`, the
+  envelopes); `pcs.rs` `bytes_with` and `pcs_plan.rs` `shortest_folds` at 48 bytes and per
+  encoding; rows carried unchanged (if `/home/hbox/lanes/dww-lane-wire/out/rows_diff.txt` exists
+  and is non-empty, it is reported, not acted on).
+* The hiding openings (`zk_basefold.rs`, `zk_ligero.rs`, `zk_pcs.rs`, `zk_bitpcs.rs`,
+  `zk_wire.rs`): on the duplex; `Standard128` digests 48 bytes (`D50`/`M50` to `D48`/`M48`, the
+  proof's `digest_bytes`, the `ZKBF` wire version); `Everyday80` keeps 32.
+* `dsig-slab`: `slab.rs` `bind` writes the header of 2.3 (format word, context, descriptor
+  words, layout words, program digest, public values, root); `claim_batch.rs` `bind_claims`
+  absorbs the count and the values, not the points; the opening inside the proof aligns and
+  binds nothing.
+* Row 8, the bare openings: Keccak GKR, Twist (`UmemRoot::D48`, tag byte 48), the BitZ bridge,
+  `dsig-agg` `batch.rs`/`envelope.rs`, `dsig-compress` tests.
+* `panzk-zkvm` `sem_vm.rs`: the statement after the header (program digest six words);
+  `binpcs_opening_input` hands over 25 state words (no pending words, by the alignment) in place
+  of a byte position.
+* Lean: `Dsig/Spine/BinPcsVerify.lean` computes on the new bytes (`Transcript` as the duplex of
+  `Dsig/Emit/Duplex.lean`, `bindStatement`, `coins`, `descriptor`, `decodeProof`, `hashNode`,
+  `hashLeaf*` at 48, `twBases` with the offset), `BinPcsVerifyEval.lean`,
+  `BinPcsVerifySound.lean` (`verify_accept_binPcsVerifyAt`, `verify_opening_sound` re-proved),
+  `Batch.lean` envelopes at 384, `BinPcsPlan.lean`, `BinZkPlan.lean:68`, the generated
+  `BinPcsShipped.lean`, `BinZkShipped.lean`; `SheetpanIvcBridge.lean`'s union bound follows the
+  opening; re-lock each changed locked spec. Built whole on bb2's shared tree.
+* Gate: the lines for the verifier program (`sem_vm::query_tests`, `sem_vm::transcript_tests`
+  inside "sem_vm library, ...") and for sheetpan are skipped, each with a comment naming this
+  lane, the date and what restores it (S2, S3). Nothing else is skipped or ignored.
+
+Order inside the commit's preparation: the Rust and Lean changes; round trips and refusals at the
+new format pass; only then the pinned artifacts below are regenerated.
+
+### 9.4 Pinned artifacts and what regenerates them
+
+| artifact | when | command |
+|---|---|---|
+| `dsig-v2/lean/Dsig/Spine/BinPcsVerifyKatData.lean` (53 roots and proofs) | F | `DSIG_WRITE_BINPCS_KAT=1 cargo test -p dsig-binfield --lib -- pcs::verify_kat::binpcs_verify_kat_file_is_current`; the Lean verdicts by `lake exe dsig-kats` on bb2 |
+| `pcs_plan_rows.rs` and `Dsig/Spine/BinPcsShipped.lean` (rows unchanged, envelopes at 384) | F | `cargo run -p dsig-binfield --example binpcs_plan_table -- write` |
+| `zk_basefold_plan_rows.rs` and `Dsig/ConcreteSecurity/BinZkShipped.lean` | F | `cargo run -p dsig-binfield --example zk_basefold_plan_table -- write` |
+| Twist: `Dsig/Piop/TwistEndToEndChar2.lean:180-301`, `dsig-twist/src/tests.rs:443-461`, `PINNED_PROOF_DIGEST` (`tests.rs:425`) | F | the generator written before F (9.2) |
+| `panzk-zkvm/artifacts/sem_vm/book_digests.txt` (book digest at the commitment's width) | F | `SemVmBookDigest.emitBookDigests` (`sem-vm-artifacts` of `ZkvmEmit`) |
+| `vp_*.sembook` (22), `vp_*.qpplan` (11), `tx_*.txplan` (11), `tx_*.sembook` (7) | S2 | `emitQpArtifacts` (`SemVmQueryPhase.lean`), `emitTxArtifacts` (`SemVmTranscript.lean`) by `lake env lean --run` on bb2 (structure.md section 9 has the recipe) |
+| `digest50_climb.sembook` and its SHA-256 in `sem_vm.rs` | S2 | `panzk-zkvm-emit sem-vm-artifacts` |
+| spec-lock hashes of `BinPcsVerify.lean`, `BinPcsVerifyEval.lean`, `BinPcsVerifySound.lean`, `BinPcsPlan.lean`, `BinPcsShipped.lean`, `BinZkPlan.lean`, `BinZkShipped.lean`, `BinPcsAffine.lean` | F | `python3 scripts/check_lean_spec_lock.py --lock <path>`, then `--check` |
+| `panzk-passkey/tests/proof_budget.rs:14` (ceiling 338,000 B) | F | not regenerated: checked against the new size |
+| sheetpan's recursive-verifier layout and any pinned `SLBC` of it (the nullifier tree's stay) | S3 | by hand, then its light tests; heavy end to end once on hbox or bb2 |
+
+Not pinned here and unchanged: `DuplexKatData.lean`, the prime-field known answers
+(`PiopKatData.lean`, `PiopZkKatData.lean`), the books of programs (`*_SEMBOOK_SHA256`: they hold
+no digest of the binary system).
+
+### 9.5 Log
+
+* 2026-12-12: plan written (this section); baseline digests recorded (9.1). Next: E1a.
