@@ -45,7 +45,11 @@ between the region's effects, and reads every port and layout word from the arti
    links. Its oracles are the record's words; an enabled read names a lane that ended with more
    fuel than its reader has at the read (`FuelAfter`, `compile_fuel_out`): a lane that ran
    before. To the semantics a static read is a call that spends nothing: its reply is some
-   derived record of the source region. -/
+   derived record of the source region.
+6. **Public tables.** A region may read a row of a table that is a constant of the program
+   (`SOp.tread`, `Effect.tread`, `SP.tread`), named by a key word and checked by the same static
+   link at the row its position names, against the record `(!0, j, row_j..)` (`tableRec`), which
+   nothing commits. To the semantics the reply is the row the key names. -/
 
 namespace PanZk.Zkvm.SemVmRegionsEmit
 
@@ -1056,6 +1060,28 @@ structure LookPort where
 /-- The words a static read's port holds, in the record's order. -/
 def LookPort.portVals (p : LookPort) : List Nat := [p.en, p.region] ++ p.vals
 
+/-- A read of a public table: a constant of the program, rows of words, that nothing commits
+(the verifier knows it). `key` is a word of the reader that names the row, `vals` the oracle words
+of the row, `pos` the row of the table the link checks the port against for the reader's row in
+its own region's table. The link checks `(en, key, vals)` against the record of that row,
+`tableRec tbl j`, whose key is `j` itself: so the port says "the row named by my key", and the key
+must be the row `pos` names. -/
+structure TablePort where
+  en : Nat
+  key : Nat
+  vals : List Nat
+  tbl : List (List (BitVec 64))
+  pos : StaticAt
+  deriving DecidableEq, Repr
+
+/-- The words a table read's port holds. -/
+def TablePort.portVals (p : TablePort) : List Nat := [p.en, p.key] ++ p.vals
+
+/-- Row `j` of a public table as the link's record: `!0`, the index `j`, the row's words. Past the
+table's end the link's record is the zero tuple, which no enabled port holds. -/
+def tableRec (tbl : List (List (BitVec 64))) (j : Nat) : List (BitVec 64) :=
+  [BitVec.allOnes 64, BitVec.ofNat 64 j] ++ tbl.getD j []
+
 /-- An effect of a region: what the native executor performs between stages of solving the rows,
 and the ports the pointer links check. `en` is a mask word; `alloc`'s cells are `(addr, fst, snd)`. -/
 inductive Effect where
@@ -1072,6 +1098,8 @@ inductive Effect where
   | hashAl (ins outs : List Nat)
   /-- A static read (`LookPort`): its oracles are the record of a lane of the source region. -/
   | look (p : LookPort)
+  /-- A public table read (`TablePort`): its oracles are the row its key names. -/
+  | tread (p : TablePort)
   deriving DecidableEq, Repr
 
 /-- The enable word of an effect (a multiplication or a field row has none: it always runs). -/
@@ -1084,6 +1112,7 @@ def Effect.enWord? : Effect → Option Nat
   | .field .. => none
   | .hashAl .. => none
   | .look p => some p.en
+  | .tread p => some p.en
 
 /-- The values a disabled effect's oracle words hold. -/
 def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
@@ -1095,6 +1124,7 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .field .. => True
   | .hashAl .. => True
   | .look p => ∀ o ∈ p.vals, w o = 0#64
+  | .tread p => ∀ o ∈ p.vals, w o = 0#64
 
 /-- Fixed words of every region. -/
 def wEn : Nat := 0
@@ -1137,6 +1167,7 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .field .. => True
   | .hashAl .. => True
   | .look p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
+  | .tread p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
 
 /-- What an enabled call or static read says of the running fuel `f` of every later point of its
 lane: a call's reply `fuel_out` is at least `f` (the running fuel only falls), a static read's
@@ -1241,6 +1272,9 @@ inductive SOp where
   found at `pos`: its values are the record's `arg0, arg1, fuel_in, ret0, fuel_out, status` and
   carried inputs. -/
   | look (c src : Nat) (pos : StaticAt) (ncarry : Nat)
+  /-- A read under condition `c` of the row of the public table `tbl` that the word `key` names,
+  its `n` words; the link checks it at the row `pos` names. -/
+  | tread (c key : Nat) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat)
   /-- The field value `c + Σ_i κ_i · x_{a_i}^(2^{f_i})` over field values `(a_i, f_i, κ_i)`. -/
   | extLin (c : BinExt320) (ts : List (Nat × Nat × BinExt320))
   /-- The product of two field values. -/
@@ -1259,6 +1293,7 @@ def SOp.outs : SOp → Nat
   | .hash .. => 4
   | .hashAl _ n => n
   | .look _ _ _ n => 6 + n
+  | .tread _ _ _ _ n => n
   | .trap .. => 0
   | .extLin .. => 0
   | .extMul .. => 0
@@ -1335,6 +1370,11 @@ def Effect.staticPorts : Effect → List Port
   | .look p => [⟨p.en, none, p.portVals⟩]
   | _ => []
 
+/-- The table ports a static link checks against a public table (a table read). -/
+def Effect.tablePorts : Effect → List Port
+  | .tread p => [⟨p.en, none, p.portVals⟩]
+  | _ => []
+
 /-- An effect's arena ports: a read, and each cell an allocation writes, is a pair-record lookup
 `(cell; fst, snd)`. -/
 def Effect.arenaPorts : Effect → List Port
@@ -1365,6 +1405,7 @@ def CompiledSemRegion.hashPorts (r : CompiledSemRegion) : List Port := r.effects
 def CompiledSemRegion.lookupExecPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.lookupExecPorts
 def CompiledSemRegion.adjPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.adjPorts
 def CompiledSemRegion.staticPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.staticPorts
+def CompiledSemRegion.tablePorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.tablePorts
 def CompiledSemRegion.lookupHashPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.lookupHashPorts
 def CompiledSemRegion.alignedPorts (r : CompiledSemRegion) : List Port := r.effects.flatMap Effect.alignedPorts
 
@@ -1457,6 +1498,7 @@ theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
     | field _ _ => simp [Effect.arenaPorts] at hp
     | hashAl _ _ => simp [Effect.arenaPorts] at hp
     | look _ => simp [Effect.arenaPorts] at hp
+    | tread _ => simp [Effect.arenaPorts] at hp
   · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
     · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
     · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
@@ -1954,6 +1996,21 @@ def opLook (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) 
              muls := s.muls,
              effects := [Effect.look ⟨r1.1.1, src, r2.1, outs, pos⟩] ++ s.effects }
 
+/-- A public table read: the key committed (its word is the port's second), `n` oracle words
+pinned to `0` when the read is disabled. No fuel scan: the reply is a constant of the program, not
+a lane's record, so it needs no derivation. Status, fuel and `ok` are unchanged. -/
+def opTread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize key r1.2
+  let s := r2.2
+  let m := s.next
+  let outs := (List.range n).map (m + ·)
+  pushVals (outs.map WordLin.word)
+    { s with next := m + n,
+             rows := outs.map (fun o => pinRow r1.1.2 o WordLin.zero) ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.tread ⟨r1.1.1, r2.1, outs, tbl, pos⟩] ++ s.effects }
+
 /-- A trap: status `2` and ok cleared when enabled. -/
 def opTrap (c : WordLin) (st : RSt) : RSt :=
   let r1 := enable c st
@@ -2187,6 +2244,30 @@ theorem good_hashAl (ins : List WordLin) (nout : Nat) (st : RSt) (hinv : Inv cos
   · exact ⟨trivial, trivial⟩
   · exact a6 e he
 
+theorem good_tread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) (st : RSt)
+    (hinv : Inv cost st) : Inv cost (opTread c key tbl pos n st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec key _ hi1
+  unfold opTread pushVals
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize key s1 = r2 at *
+  obtain ⟨kw, S⟩ := r2
+  try dsimp only at *
+  refine ⟨hi2.1, hi2.2.1, fun w hw => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hw r (List.mem_append_right _ h)
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := hi2.2.2 w hS
+  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  rcases List.mem_append.mp he with he | he
+  · simp only [List.mem_singleton] at he
+    subst he
+    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono hg2 hS), fun h0 o ho => ?_⟩, trivial⟩
+    have hE := en_zero hf1 hg2 hS h0
+    obtain ⟨i, _, rfl⟩ := List.mem_map.mp ho
+    exact pinRow_sat0 (hw _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, ho, rfl⟩))) hE
+  · exact a6 e he
+
 theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) (hinv : Inv cost st) :
     Inv cost (opLook c src pos ncarry st) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
@@ -2295,6 +2376,7 @@ def stepOp (st : RSt) : SOp → RSt
   | .call c k a0 a1 cs adj => opCall (val st c) (val st k) (val st a0) (val st a1) (cs.map (val st)) adj st
   | .hashAl ins nout => opHashAl (ins.map (val st)) nout st
   | .look c src pos n => opLook (val st c) src pos n st
+  | .tread c key tbl pos n => opTread (val st c) (val st key) tbl pos n st
   | .extLin .. => st
   | .extMul .. => st
   | .extFromWords .. => st
@@ -2325,6 +2407,7 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | call c k a0 a1 cs adj => exact good_call _ _ _ _ _ _ _ h
   | hashAl ins nout => exact good_hashAl _ _ _ h
   | look c src pos n => exact good_look _ _ _ _ _ h
+  | tread c key tbl pos n => exact good_tread _ _ _ _ _ _ h
   | extLin _ _ => exact h
   | extMul _ _ => exact h
   | extFromWords _ => exact h
@@ -2646,6 +2729,16 @@ theorem compile_look_en (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2
   have := (mask_bit0 hm).mp hb
   exact ⟨this, hl this⟩
 
+/-- **An enabled table read sits in an enabled lane, with `en = !0`.** -/
+theorem compile_tread_en (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) :
+    ∀ p, Effect.tread p ∈ (compile src).effects → (w p.en).getLsbD 0 = true →
+      w p.en = BitVec.allOnes 64 ∧ w wEn = BitVec.allOnes 64 := by
+  intro p hp hb
+  obtain ⟨⟨hm, hl⟩, _⟩ := compile_effOk src h1 h64 w hsat _ hp
+  have := (mask_bit0 hm).mp hb
+  exact ⟨this, hl this⟩
+
 /-- **An enabled call port reads an enabled lane's `en`.** A call port with `en` bit 0 set has
 `en = !0`, the value of an enabled lane's `en` word (`!0`, and `0` for a disabled lane), and sits in
 an enabled lane. -/
@@ -2686,6 +2779,9 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
   | field _ _ => cases hen
   | hashAl _ _ => cases hen
   | look p =>
+    cases hen
+    exact h.2 ((mask_bit0_false h.1.1).mp hb)
+  | tread p =>
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
 
@@ -2776,6 +2872,11 @@ the values `arg0, arg1, fuel_in, ret0, fuel_out, status, carry..` of its record.
 def look (c src : Nat) (pos : StaticAt) (ncarry : Nat := 0) : SP (List Nat) := do
   let a ← emit (.look c src pos ncarry)
   return (List.range (6 + ncarry)).map (a + ·)
+/-- A read under condition `c` of the row of the public table `tbl` that the word `key` names:
+its `n` words (`n` the rows' width), checked by the link at the row `pos` names. -/
+def tread (c key : Nat) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) : SP (List Nat) := do
+  let a ← emit (.tread c key tbl pos n)
+  return (List.range n).map (a + ·)
 /-- The aligned Keccak-p permutation of a 25-word state. -/
 def perm (st : List Nat) : SP (List Nat) := do
   let a ← hashAl st 25; return (List.range 25).map (a + ·)
@@ -3376,7 +3477,13 @@ def digest50ClimbBook : SemBook :=
 chain of `n` rows; row `u` reads, without a call, row `u + 1` of region 1's table (a shift across
 regions; disabled on the last row) and row `0` (a broadcast), traps unless the first read's
 `arg0` is `u + 1`, and folds `s_{u+1} ^ (s₀ << 3)` into its carried accumulator. Region 0 runs
-region 1 and then region 2 and returns the accumulator. -/
+region 1 and then region 2, and returns the accumulator once it has read row `0` of region 1 and
+found the chain's head there, inputs `(0, n, s₀)`.
+
+That last read is what makes the reader's reads mean the chain: a static read holds the record of
+*some* valid lane at its row, and region 1's lanes have free inputs (a second chain from another
+`s₀` is valid too, and the prover lays the table out). Row `0` holding the head pins it; the
+adjacent links pin rows `1 .. n - 1` to its successors. -/
 def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let one ← SP.const 1#64
     let tblId ← SP.const 1#64
@@ -3385,7 +3492,16 @@ def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let n ← SP.arg0
     let s0 ← SP.arg1
     let _ ← SP.callC one tblId z n [s0]
-    SP.callC one rdId z n [z]
+    let r ← SP.callC one rdId z n [z]
+    let hd ← SP.look one 1 (.row 0) 1
+    let d0 ← SP.or (hd.getD 0 0) z
+    let d1 ← SP.xor (hd.getD 1 0) n
+    let d2 ← SP.xor (hd.getD 6 0) s0
+    let d01 ← SP.or d0 d1
+    let d ← SP.or d01 d2
+    let bad ← SP.neZero d
+    SP.trapIf bad
+    return r
 
 /-- Region 1 of `staticReadsBook`: the state chain. -/
 def staticReadsTbl : SemSrc := SP.regionC 1 "static_reads_tbl" 1 1 do
@@ -3477,6 +3593,12 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
     match p.pos with
     | .shift s => pushU32 (ba.push 0) s
     | .row r => pushU32 (ba.push 1) r
+  | .tread p =>
+    let ba := pushU32List (pushU32s (ba.push 8) [p.en, p.key]) p.vals
+    let ba := match p.pos with
+      | .shift s => pushU32 (ba.push 0) s
+      | .row r => pushU32 (ba.push 1) r
+    p.tbl.foldl (fun acc row => row.foldl (fun a x => pushU64Nat a x.toNat) acc) (pushU32 ba p.tbl.length)
 
 private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
   (ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))
