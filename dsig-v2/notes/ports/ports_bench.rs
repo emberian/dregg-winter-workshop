@@ -14,7 +14,7 @@ use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::keccak_p;
 use dsig_field::opcount::{ENABLED, OPS, snapshot};
 use dsig_field::rng::XofRng;
-use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo};
+use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedPort};
 use dsig_slab::keccak::{KeccakCo, Variant};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart};
@@ -88,8 +88,35 @@ fn main() {
             let lk = PointerLinkCo::new(&layout, target, vec![LinkHost { seg: host, lane_vars: lv, stride_vars: 10, ptr_seg: SegId(1), ports: vec![port.clone()] }]).unwrap();
             lk.fill_pointers(&layout, &mut words);
             bench("exec lookup (PointerLinkCo)", &layout, &words, &lk, |p| p.to_bytes().len(), 64 << lv);
-            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, shift: 1, record: (0..8).collect(), ports: vec![port] }]).unwrap();
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, target: StaticTarget::Shift(1), source: None, record: (0..8).collect(), ports: vec![port] }]).unwrap();
             bench("exec adjacent (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
+        }
+        "static" => {
+            // Lane `u` of a host of `2^lv` lanes reads an 8-column record of a source of `2^lvb`
+            // lanes (`lvb = lv - 4`): row 5 of it for every lane (a broadcast), or lane `u + 3` of a
+            // source of `2^lv` lanes (a link across regions).
+            let port = LinkPort { en_word: 8, addr_word: None, val_words: (8..16).collect() };
+            let rec = |v: usize| -> [u64; 8] { core::array::from_fn(|c| if c == 0 { u64::MAX } else { (v as u64) * 31 + c as u64 }) };
+            for (label, lvb, target) in [("static row 5", lv - 4, StaticTarget::Row(5)), ("static cross shift 3", lv, StaticTarget::Shift(3))] {
+                let layout = Layout::new(&[("host", lv + 10), ("src", lvb + 10)]).unwrap();
+                let mut words = vec![0u64; layout.words()];
+                let (hb, sb) = (layout.word_range(SegId(0)).start, layout.word_range(SegId(1)).start);
+                for v in 0..1usize << lvb {
+                    words[sb + 16 * v..sb + 16 * v + 8].copy_from_slice(&rec(v));
+                }
+                for u in 0..lanes {
+                    let v = match target {
+                        StaticTarget::Shift(s) => u + s,
+                        StaticTarget::Row(r) => r,
+                    };
+                    if v < 1usize << lvb {
+                        words[hb + 16 * u + 8..hb + 16 * u + 16].copy_from_slice(&rec(v));
+                    }
+                }
+                let source = Some(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 10 });
+                let co = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 10, target, source, record: (0..8).collect(), ports: vec![port.clone()] }]).unwrap();
+                bench(label, &layout, &words, &co, |p| p.to_bytes().len(), 0);
+            }
         }
         "perm" => {
             let kv = KeccakCo::vars(lanes);
@@ -155,7 +182,7 @@ fn main() {
                 }
             }
             let port = LinkPort { en_word: 64, addr_word: None, val_words: (64..97).collect() };
-            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 13, shift: 1, record: (0..33).collect(), ports: vec![port] }]).unwrap();
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 13, target: StaticTarget::Shift(1), source: None, record: (0..33).collect(), ports: vec![port] }]).unwrap();
             bench("carry adjacent, 33 columns (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
         }
         _ => panic!("exec|perm|carry"),

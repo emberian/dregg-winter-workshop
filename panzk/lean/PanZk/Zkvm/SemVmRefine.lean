@@ -1984,7 +1984,7 @@ theorem books_sound (b : SemBook) (hb : b ∈ allSemBooks)
 `book_sound` takes `hExec` and `hHash` about every exec and hash port. A port's kind is fixed by the
 program (`SemReg`'s `execPorts_kinds`, `hashPorts_kinds`): a lookup is certified by a pointer link
 (`PointerLinkCo`), an adjacent call by the shift check (`AdjacentLinkCo`; protocol model
-`PortChecks.shift_check_sound`), an aligned hash by the aligned check against a companion table
+`PortChecks.static_check_sound` with `σ u = u + 1`), an aligned hash by the aligned check against a companion table
 (`AlignedLinkCo`; `PortChecks.aligned_link_sound`) whose entries the companion's coprocessor
 proves to be sponge instances. The lanes are laid out in tables, one per region, in the order
 the prover commits them. -/
