@@ -1,6 +1,6 @@
 <!--
 Proposed title: feat(AffineCombiner): state Theorem 4.10 under the paper's interpolation hypotheses (CWYZ26)
-Branch: cwyz26-paper-interpolation, commit COMMIT_A.
+Branch: cwyz26-paper-interpolation, commit f160cb9f8654aeaae28caa5cfbeccecb3f9f8c16.
 Base: cwyz26-floored-johnson (#1800) at 370f108738ec0cbf06ec4c561ce8e840f16d52dc. Open after #1800 merges, or as a stacked pull request against it.
 Not sent.
 -->
@@ -56,7 +56,10 @@ None added, none closed. `#print axioms` reports `[propext, Classical.choice, Qu
 
 ## Validation
 
-VALIDATION_A
+Lean v4.36.0, Linux x86-64, after `lake exe cache get`. All at the final commit `f160cb9f`.
+
+- `./scripts/validate.sh --axioms`: exit 0, no warnings in `ArkLib` or `ArkLibTest`, `axiomsweep: check passed`. 29 minutes; load average 17.9 at start, 2.8 at end.
+- Against #1800's head `370f1087`: `kb/lint.py`, `check-docs-integrity.py` and `check-writing.py` pass with no suggestions. `pr-scope.py`: 5 files, no generated drift. `source-trust-audit.py`: 5 new `example`s, all under `ArkLibTest/`; no axioms, admissions or native trust. `check-pr-title.py --strict` passes.
 
 ## Breaking changes
 
