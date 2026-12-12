@@ -37,6 +37,7 @@ pub mod poseidon2;
 pub mod rng;
 #[cfg(feature = "alloc")]
 pub mod sumcheck;
+pub mod traffic;
 pub mod transcript;
 
 pub use ext5::Ext5;

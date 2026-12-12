@@ -561,10 +561,12 @@ pub fn mobius_gf64(values: &mut [GF2_64]) {
         }
     };
     par::for_each_aligned_chunk_mut(values, c, 1, |_, part| part.chunks_exact_mut(c).for_each(xor_layers));
+    dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
     let rows = n / c;
     if rows == 1 {
         return;
     }
+    dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
     struct Cols(*mut GF2_64);
     // SAFETY: every worker reads and writes only its own columns `j0..j0 + W` of every row.
     unsafe impl Sync for Cols {}

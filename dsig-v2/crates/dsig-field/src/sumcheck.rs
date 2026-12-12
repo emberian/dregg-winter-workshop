@@ -100,6 +100,7 @@ pub fn multivariate_message<F: Field>(
 ) -> Vec<F> {
     assert!(degree >= 1 && !tables.is_empty());
     let k = tables.len();
+    crate::traffic::pass::<F>(tables[0].len(), k, 0);
     // `f` is a whole gate polynomial per point (a pointer link's row summand is dozens of
     // extension products): 64 pairs already outweigh a dispatch, and late rounds still split.
     par::fold_range(
@@ -143,6 +144,7 @@ pub fn line_round_evals<F: Field>(
     line: &(impl Fn(&[F], &[F], &mut [F], &mut [F]) + Sync),
 ) -> Vec<F> {
     assert!(!tables.is_empty());
+    crate::traffic::pass::<F>(tables[0].len(), tables.len(), 0);
     line_round_evals_by(
         tables[0].len() / 2,
         tables.len(),
@@ -195,6 +197,7 @@ pub fn line_round_evals_by<F: Field>(
 /// caller adds a higher-degree term (a Libra mask) to the same message.
 pub fn product_message<F: Field>(factors: &[Vec<F>], degree: usize) -> Vec<F> {
     assert!(!factors.is_empty() && degree >= factors.len().max(1));
+    crate::traffic::pass::<F>(factors[0].len(), factors.len(), 0);
     assert!(degree < MAX_DEGREE, "product degree exceeds MAX_DEGREE");
     par::fold_range(
         factors[0].len() / 2,
@@ -228,6 +231,7 @@ pub fn quadratic_message<F: Field>(a: &[F], b: &[F]) -> [F; 2] {
     const PAIRS: usize = 1 << 10;
     assert!(a.len() == b.len() && a.len().is_multiple_of(2));
     let n = a.len();
+    crate::traffic::pass::<F>(n, 2, 0);
     par::fold_range(
         (n / 2).div_ceil(PAIRS),
         4,
@@ -249,6 +253,7 @@ pub fn pair_products<F: Field>(a: &[F], b: &[F]) -> [F; 3] {
     const PAIRS: usize = 1 << 10;
     assert!(a.len() == b.len() && a.len().is_multiple_of(2));
     let n = a.len();
+    crate::traffic::pass::<F>(n, 2, 0);
     par::fold_range(
         (n / 2).div_ceil(PAIRS),
         4,

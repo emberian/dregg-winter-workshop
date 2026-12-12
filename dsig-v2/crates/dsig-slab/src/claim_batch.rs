@@ -254,29 +254,11 @@ fn send(t: &mut BinTranscript, msg: [BinExt; 2]) -> BinExt {
 const ROUND_JOB: usize = 1 << 11;
 const PAR_ENTRIES: usize = 1 << 13;
 
-/// `(c0, c2)` of `sum_j (a_{2j} + X (a_{2j} + a_{2j+1})) (b_{2j} + X (b_{2j} + b_{2j+1}))`.
-fn round_msg(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
-    if a.len() < PAR_ENTRIES {
-        return pair_products_c02(a, b);
-    }
-    par::fold_range(
-        a.len().div_ceil(ROUND_JOB),
-        2,
-        || [BinExt::ZERO; 2],
-        |[x0, x2], blk| {
-            let lo = ROUND_JOB * blk;
-            let hi = (lo + ROUND_JOB).min(a.len());
-            let [p0, p2] = pair_products_c02(&a[lo..hi], &b[lo..hi]);
-            [x0 ^ p0, x2 ^ p2]
-        },
-        |[x0, x2], [y0, y2]| [x0 ^ y0, x2 ^ y2],
-    )
-}
-
 /// Fold `(sk, sm)` at `r` into `(dk, dm)` and return the next round's message on them (zero
 /// once a single entry is left), in one pass.
 fn fold_round(sk: &[BinExt], sm: &[BinExt], r: BinExt, dk: &mut [BinExt], dm: &mut [BinExt]) -> [BinExt; 2] {
     let msg_of = |k: &[BinExt], m: &[BinExt]| if k.len() >= 2 { pair_products_c02(k, m) } else { [BinExt::ZERO; 2] };
+    dsig_field::traffic::pass::<BinExt>(dk.len(), 4, 2);
     if dk.len() < PAR_ENTRIES {
         fold_slice(sk, r, dk);
         fold_slice(sm, r, dm);
@@ -289,6 +271,95 @@ fn fold_round(sk: &[BinExt], sm: &[BinExt], r: BinExt, dk: &mut [BinExt], dm: &m
             let at = 2 * (off + i) * ROUND_JOB;
             fold_slice(&sk[at..at + 2 * k.len()], r, k);
             fold_slice(&sm[at..at + 2 * m.len()], r, m);
+            *msg = msg_of(k, m);
+        }
+    });
+    jobs.iter().fold([BinExt::ZERO; 2], |[x0, x2], (_, _, [y0, y2])| [x0 ^ *y0, x2 ^ *y2])
+}
+
+/// The first word round in one pass: `K'` written block by block from the terms' streamed `eq`s
+/// (`(base, len, eq, scale)` per term), and the message read off each block of it and of `M`, the
+/// words unpacked in cache through `lut`.
+fn first_word_round(words: &[u64], lut: &ByteLut, streams: &[Option<(usize, usize, StreamingEq, BinExt)>]) -> (Vec<BinExt>, [BinExt; 2]) {
+    let n = words.len();
+    // A multiple of every term's low table (`<= 2^10` entries), unless the table is shorter.
+    let len = ROUND_JOB.max(1 << 10).min(n);
+    dsig_field::traffic::stream(n * 8, n * BIN_EXT_BYTES);
+    let mut w: Vec<BinExt> = Vec::with_capacity(n);
+    let out = par::DisjointOut::new(&mut w, n);
+    let msg = par::fold_range(
+        n / len,
+        1,
+        || ([BinExt::ZERO; 2], vec![BinExt::ZERO; len], vec![BinExt::ZERO; len]),
+        |([x0, x2], mut wb, mut mb), blk| {
+            let start = blk * len;
+            let end = start + len;
+            wb.fill(BinExt::ZERO);
+            for (base, slen, eq, scale) in streams.iter().flatten() {
+                let (lo, hi) = ((*base).max(start), (base + slen).min(end));
+                if lo >= hi {
+                    continue;
+                }
+                let step = eq.lo_len();
+                for at in (lo..hi).step_by(step) {
+                    let s = *scale * eq.block_scale((at - base) / step);
+                    if s != BinExt::ZERO {
+                        mul_add_slice(s, eq.lo_table(), &mut wb[at - start..at - start + step]);
+                    }
+                }
+            }
+            // SAFETY: block `blk` alone writes entries `start .. end <= n` of `w`.
+            unsafe { out.put(start, &wb) };
+            unpack_words(lut, &words[start..end], &mut mb);
+            let [p0, p2] = pair_products_c02(&wb, &mb);
+            ([x0 ^ p0, x2 ^ p2], wb, mb)
+        },
+        |([x0, x2], wb, mb), ([y0, y2], _, _)| ([x0 ^ y0, x2 ^ y2], wb, mb),
+    )
+    .0;
+    // SAFETY: the blocks tile `0 .. n` and every one was written.
+    unsafe { w.set_len(n) };
+    (w, msg)
+}
+
+/// `out[i] = M(words[i])` through the byte table `lut` (zero words stay zero).
+fn unpack_words(lut: &ByteLut, words: &[u64], out: &mut [BinExt]) {
+    let mut chunks = out.chunks_exact_mut(8);
+    let mut at = 0usize;
+    for o in &mut chunks {
+        let w8: [u64; 8] = core::array::from_fn(|k| words[at + k]);
+        if w8.iter().any(|&v| v != 0) {
+            o.copy_from_slice(&lut.eval8(&w8));
+        } else {
+            o.fill(BinExt::ZERO);
+        }
+        at += 8;
+    }
+    for o in chunks.into_remainder() {
+        *o = lut.eval(words[at]);
+        at += 1;
+    }
+}
+
+/// The first word round's fold, from the words: `K'` folded, `M` folded straight from the words
+/// through the byte tables of `(1 + r) eq(rho, .)` and `r eq(rho, .)`; and the next round's message
+/// on them, in one pass.
+fn fold_word_round(sk: &[BinExt], words: &[u64], eq6: &[BinExt; 1 << LANE_VARS], r: BinExt, dk: &mut [BinExt], dm: &mut [BinExt]) -> [BinExt; 2] {
+    dsig_field::traffic::stream(core::mem::size_of_val(sk) + core::mem::size_of_val(words), 2 * dk.len() * BIN_EXT_BYTES);
+    let l0 = ByteLut::new(&core::array::from_fn(|j| (BinExt::ONE ^ r) * eq6[j]));
+    let l1 = ByteLut::new(&core::array::from_fn(|j| r * eq6[j]));
+    let msg_of = |k: &[BinExt], m: &[BinExt]| if k.len() >= 2 { pair_products_c02(k, m) } else { [BinExt::ZERO; 2] };
+    let mut jobs: Vec<(&mut [BinExt], &mut [BinExt], [BinExt; 2])> =
+        dk.chunks_mut(ROUND_JOB).zip(dm.chunks_mut(ROUND_JOB)).map(|(k, m)| (k, m, [BinExt::ZERO; 2])).collect();
+    par::for_each_chunk_mut(&mut jobs, 1, |off, part| {
+        for (i, (k, m, msg)) in part.iter_mut().enumerate() {
+            let at = 2 * (off + i) * ROUND_JOB;
+            fold_slice(&sk[at..at + 2 * k.len()], r, k);
+            for (j, slot) in m.iter_mut().enumerate() {
+                let (w0, w1) = (words[at + 2 * j], words[at + 2 * j + 1]);
+                let v0 = if w0 == 0 { BinExt::ZERO } else { l0.eval(w0) };
+                *slot = if w1 == 0 { v0 } else { v0 ^ l1.eval(w1) };
+            }
             *msg = msg_of(k, m);
         }
     });
@@ -362,22 +433,11 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
     }
 
     // Word rounds over `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)` and `M(y) = m~(rho, y)`.
-    let lut = ByteLut::new(dsig_binfield::poly::eq_table(&point).as_slice().try_into().expect("six bound variables"));
-    let mut m = par::fill_vec(words.len(), BinExt::ZERO, 1 << 12, |off, part| {
-        let mut chunks = part.chunks_exact_mut(8);
-        let mut at = off;
-        for out in &mut chunks {
-            let w8: [u64; 8] = core::array::from_fn(|k| words[at + k]);
-            if w8.iter().any(|&v| v != 0) {
-                out.copy_from_slice(&lut.eval8(&w8));
-            }
-            at += 8;
-        }
-        for out in chunks.into_remainder() {
-            *out = lut.eval(words[at]);
-            at += 1;
-        }
-    });
+    // `M` is read off the words through a byte table of `eq(rho, .)` and never written whole: the
+    // first round's pass writes `K'` and reads its message off `K'` and the words, and the first
+    // fold makes the folded `M` straight from the words.
+    let eq6: [BinExt; 1 << LANE_VARS] = dsig_binfield::poly::eq_table(&point).try_into().expect("six bound variables");
+    let lut = ByteLut::new(&eq6);
     // Per term: its support, its streamed `eq`, and its scale `c_k lane_k(rho)`.
     let streams: Vec<Option<(usize, usize, StreamingEq, BinExt)>> = par::map_range(terms.len(), 1, |i| {
         let scale = tables[group_of[i]].0[0] * terms[i].coef;
@@ -387,41 +447,30 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
         let (k, base) = support(&terms[i].point);
         Some((base, 1usize << k, StreamingEq::new(&terms[i].point[..k]), scale))
     });
-    let mut w = par::fill_vec_aligned(words.len(), BinExt::ZERO, 1 << 10, 4, |start, chunk| {
-        let end = start + chunk.len();
-        for (base, len, eq, scale) in streams.iter().flatten() {
-            let (lo, hi) = ((*base).max(start), (base + len).min(end));
-            if lo >= hi {
-                continue;
-            }
-            let step = eq.lo_len();
-            for at in (lo..hi).step_by(step) {
-                let s = *scale * eq.block_scale((at - base) / step);
-                if s != BinExt::ZERO {
-                    mul_add_slice(s, eq.lo_table(), &mut chunk[at - start..at - start + step]);
-                }
-            }
-        }
-    });
-    drop(streams);
-
+    let n = words.len();
     let words_vars = nc - LANE_VARS;
-    let mut msg = round_msg(&w, &m);
-    let half = || par::fill_vec(words.len() / 2, BinExt::ZERO, ROUND_JOB, |_, _| {});
-    let (mut w2, mut m2) = (half(), half());
-    let mut len = words.len();
-    for i in 0..words_vars {
-        let r = send(t, msg);
+    let (w, mut msg) = first_word_round(words, &lut, &streams);
+    drop(streams);
+    let mut r = send(t, msg);
+    rounds.push(msg);
+    point.push(r);
+    let (mut w2, mut m2) = (par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}));
+    msg = fold_word_round(&w, words, &eq6, r, &mut w2, &mut m2);
+    // Later folds ping-pong between the halves and `w` with a quarter table for `M`.
+    let (mut w4, mut m4) = (w, par::fill_vec(n / 4, BinExt::ZERO, ROUND_JOB, |_, _| {}));
+    let mut len = n / 2;
+    for i in 1..words_vars {
+        r = send(t, msg);
         rounds.push(msg);
         point.push(r);
-        msg = if i % 2 == 0 {
-            fold_round(&w[..len], &m[..len], r, &mut w2[..len / 2], &mut m2[..len / 2])
+        msg = if i % 2 == 1 {
+            fold_round(&w2[..len], &m2[..len], r, &mut w4[..len / 2], &mut m4[..len / 2])
         } else {
-            fold_round(&w2[..len], &m2[..len], r, &mut w[..len / 2], &mut m[..len / 2])
+            fold_round(&w4[..len], &m4[..len], r, &mut w2[..len / 2], &mut m2[..len / 2])
         };
         len /= 2;
     }
-    let value = if words_vars % 2 == 1 { m2[0] } else { m[0] };
+    let value = if words_vars % 2 == 1 { m2[0] } else { m4[0] };
     t.absorb_ext(LABEL_FINAL, &[value]);
     Ok((ClaimBatchProof { rounds, value }, point))
 }

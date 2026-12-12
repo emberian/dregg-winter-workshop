@@ -11,7 +11,9 @@
 //! With `DSIG_SLAB_TRACE=1` the slab prover also prints the time of every commit, coprocessor run
 //! and opening, which splits the prove time by coprocessor. With `DSIG_PAR_TRACE=1` each run ends
 //! with the thread pool's calls by call site (`dsig_field::par::trace_summary`) over its proof and
-//! verification, so the parallel calls that claim few workers or run alone show.
+//! verification, so the parallel calls that claim few workers or run alone show. Each run also
+//! prints the bytes the prover's large passes read and wrote (`dsig_field::traffic`, `traffic ...`),
+//! which the trace lines split by phase: a count of memory traffic that does not depend on the box.
 //!
 //! Each run also prints a Keccak-256 digest of the proof (`digest ...`; for the hiding proof, of
 //! its `Debug` rendering), so a prover-only change can be checked to leave every byte unchanged.
@@ -123,20 +125,25 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     if zk {
         zk_table_report(prog, exec);
         let t0 = Instant::now();
+        let traffic0 = dsig_field::traffic::snapshot();
         let proof = prog.prove_zk(exec, BinZkProfile::Everyday80, [0x5a; 32]).expect("prove zk");
         let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let traffic = dsig_field::traffic::snapshot().since(traffic0);
         let t1 = Instant::now();
         prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &proof).expect("verify zk");
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         zk_bytes_report(&proof);
         println!("digest {}", hex(&dsig_field::keccak::keccak256(format!("{proof:?}").as_bytes())));
         println!("zk prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+        println!("traffic {traffic}");
         print_par_trace();
         return;
     }
     let t0 = Instant::now();
+    let traffic0 = dsig_field::traffic::snapshot();
     let proof = prog.prove_binpcs(exec, target, [0x5a; 32]).expect("prove");
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let traffic = dsig_field::traffic::snapshot().since(traffic0);
     let t1 = Instant::now();
     prog.verify_binpcs(&exec.statement, target, &proof).expect("verify");
     let params = dsig_binfield::BinPcsParams::for_target(table.layout.committed_vars(), target).expect("the slab's parameters");
@@ -151,6 +158,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     bytes_report(&proof);
     println!("digest {}", hex(&dsig_field::keccak::keccak256(&proof.to_bytes())));
     println!("prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
+    println!("traffic {traffic}");
     print_par_trace();
 }
 

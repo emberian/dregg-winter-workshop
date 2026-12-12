@@ -29,8 +29,19 @@ pub(crate) fn trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DSIG_SLAB_TRACE").is_some_and(|v| v != "0"))
 }
 
-pub(crate) fn trace(what: &str, start: std::time::Instant, detail: core::fmt::Arguments<'_>) {
-    eprintln!("[slab] {:>9.3} ms  {what}  {detail}", start.elapsed().as_secs_f64() * 1e3);
+/// When a traced phase began: the time and the bytes streamed so far ([`dsig_field::traffic`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Span(std::time::Instant, dsig_field::traffic::Traffic);
+
+impl Span {
+    pub(crate) fn now() -> Self {
+        Self(std::time::Instant::now(), dsig_field::traffic::snapshot())
+    }
+}
+
+pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
+    let traffic = dsig_field::traffic::snapshot().since(start.1);
+    eprintln!("[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", start.0.elapsed().as_secs_f64() * 1e3);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +187,7 @@ fn consolidate(layout: &Layout, committed: &[u64], claims: &[Claim], t: &mut Bin
     if !batched(layout, claims) {
         return Ok((None, claims.to_vec()));
     }
-    let start = std::time::Instant::now();
+    let start = Span::now();
     // The claims' shapes were checked as they were collected; a batch can only refuse a shape.
     let (batch, point) = prove_claim_batch_in(layout, committed, claims, t).map_err(|_| BinPcsError::Claims)?;
     if trace_enabled() {
@@ -252,12 +263,15 @@ impl SlabProver {
         if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
-        let start = std::time::Instant::now();
+        let start = Span::now();
         let dense = layout.committed_table(&words).map_err(SlabError::Padding)?;
+        if let Some(d) = &dense {
+            dsig_field::traffic::stream(core::mem::size_of_val(words.as_slice()), core::mem::size_of_val(d.as_slice()));
+        }
         if trace_enabled() && dense.is_some() {
             trace("tile", start, format_args!("2^{} -> 2^{} bits, {} pieces", layout.bit_vars(), layout.committed_vars(), layout.pieces()));
         }
-        let start = std::time::Instant::now();
+        let start = Span::now();
         let (commitment, state) = pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words));
         if trace_enabled() {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
@@ -288,7 +302,7 @@ impl SlabProver {
         t.absorb(LABEL_RUN, &self.runs.to_le_bytes());
         self.runs += 1;
         let table = Bits { layout: &self.layout, words: &self.words };
-        let start = std::time::Instant::now();
+        let start = Span::now();
         let (proof, claims) = c.prove(&table, rng, t).map_err(SlabError::Coprocessor)?;
         if trace_enabled() {
             trace(core::any::type_name::<C>(), start, format_args!("+{} claims", claims.len()));
@@ -307,7 +321,7 @@ impl SlabProver {
     /// Open every collected claim together.
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
-        let start = std::time::Instant::now();
+        let start = Span::now();
         let pcs = pcs::open(&self.params, &self.state, &claims, t)?;
         if trace_enabled() {
             trace("open", start, format_args!("{} claims", claims.len()));

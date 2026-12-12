@@ -969,12 +969,12 @@ impl CoProver for PointerLinkCo {
         let (w, d, nc) = (tg.entry_vars(), self.widths.len(), tg.coords());
         let eq_b = eq_table(&coins.tau_b);
         // `DSIG_SLAB_TRACE=1`: the wall time of each prover phase, by name `link/<phase>`.
-        let mut phase = std::time::Instant::now();
+        let mut phase = crate::slab::Span::now();
         let mut lap = |what: &str| {
             if crate::slab::trace_enabled() {
                 crate::slab::trace(what, phase, format_args!("w={w} parts={} hosts={}", tg.parts.len(), self.hosts.len()));
             }
-            phase = std::time::Instant::now();
+            phase = crate::slab::Span::now();
         };
 
         // The coordinates of a port, compressed, and the entries its pointer selects.
@@ -1070,6 +1070,7 @@ impl CoProver for PointerLinkCo {
             let (lanes, np) = (1usize << h.lane_vars, h.ports.len());
             let (o_coord, o_chunk, o_mirror) = (1 + np, 1 + np + np * nc, 1 + np + np * nc + np * d);
             let mut tabs = vec![vec![BinExt::ZERO; lanes]; o_mirror + np * d];
+            dsig_field::traffic::stream(lanes * (lane_words + ptr_lane_words) * 8, (tabs.len() - 1) * lanes * core::mem::size_of::<BinExt>());
             tabs[0] = eq_table(&coins.tau[k]);
             // Runs of lanes in parallel, each with its slice of every column after the first
             // (`cols[c - 1]` is column `c`).

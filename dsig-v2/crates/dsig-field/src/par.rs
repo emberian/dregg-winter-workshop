@@ -813,6 +813,37 @@ mod imp {
 
 pub use imp::*;
 
+/// The spare capacity of a `Vec` that the tasks of one dispatch fill in disjoint ranges: for a
+/// pass that writes more than one buffer, or reduces while it writes (with [`fold_range`]), where
+/// [`fill_vec`] does not fit. Each task fills its range from a buffer of its own in cache.
+#[cfg(feature = "alloc")]
+pub struct DisjointOut<'a, T>(*mut T, usize, core::marker::PhantomData<&'a mut alloc::vec::Vec<T>>);
+
+// SAFETY: tasks write only through `put`, whose ranges the caller keeps disjoint and inside the
+// capacity; the `Vec` outlives the dispatch.
+#[cfg(feature = "alloc")]
+unsafe impl<T: Send> Sync for DisjointOut<'_, T> {}
+
+#[cfg(feature = "alloc")]
+impl<'a, T: Copy> DisjointOut<'a, T> {
+    /// The spare capacity of `v` (empty), `n` entries of it.
+    pub fn new(v: &'a mut alloc::vec::Vec<T>, n: usize) -> Self {
+        assert!(v.is_empty() && v.capacity() >= n, "an empty buffer with room for the output");
+        Self(v.as_mut_ptr(), n, core::marker::PhantomData)
+    }
+
+    /// Copy `src` to entries `at .. at + src.len()`.
+    ///
+    /// # Safety
+    /// No other task writes any of these entries.
+    pub unsafe fn put(&self, at: usize, src: &[T]) {
+        assert!(at + src.len() <= self.1, "inside the output");
+        // SAFETY: inside the capacity (checked), and no other task writes these entries (the
+        // caller's guarantee).
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), self.0.add(at), src.len()) };
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
