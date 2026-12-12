@@ -1,0 +1,24 @@
+name = "dsig_proximity"
+version = "0.1.0"
+defaultTargets = ["DsigProximity"]
+
+# The opening's proximity statements over Mathlib, built on the Johnson-regime proximity results of
+# cslib-frontier (the library google-deepmind/formal-papers pins as its CS layer, Lean v4.36.0).
+# `../lean` (Lean v4.37.0-rc2, Mathlib-free) cannot be required here: one Lake workspace has one
+# toolchain. `notes/proximity-lean.md` says how the two meet.
+
+[leanOptions]
+autoImplicit = false
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+[[require]]
+name = "cslib-frontier"
+git = "https://github.com/cslib-community/cslib-frontier.git"
+rev = "3edaa3ebf95cb6efbcf06b44c874b0aa74d90b6c"
+
+[[lean_lib]]
+name = "DsigProximity"
