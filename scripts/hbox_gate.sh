@@ -89,11 +89,20 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 
-out=$(node "$XBUS" lock "$LANE" hbox-gate --ttl-s 600 2>&1 | head -1)
-case "$out" in
-  *"LOCKED [hbox-gate]"*) ;;
-  *) echo "hbox_gate: could not take the hbox-gate lock: $out" >&2; exit 3 ;;
-esac
+# One gate at a time. When another lane holds the lock, wait for it (up to HBOX_GATE_WAIT_S seconds,
+# default 1800) instead of failing: a refused lock used to end the script with no message.
+waited=0
+while :; do
+  out=$(node "$XBUS" lock "$LANE" hbox-gate --ttl-s 600 2>&1 | head -1) || true
+  case "$out" in
+    *"LOCKED [hbox-gate]"*) break ;;
+  esac
+  if [ "$waited" -ge "${HBOX_GATE_WAIT_S:-1800}" ]; then
+    echo "hbox_gate: could not take the hbox-gate lock after ${waited}s: $out" >&2; exit 3
+  fi
+  [ "$waited" -eq 0 ] && echo "hbox_gate: the hbox-gate lock is held ($out); waiting" >&2
+  sleep 30; waited=$((waited + 30))
+done
 # Keeps the lock while the gate runs. Its output is detached so that a caller piping this script
 # does not wait on it after the gate ends.
 ( while sleep 240; do node "$XBUS" lock "$LANE" hbox-gate --ttl-s 600 || true; done ) >/dev/null 2>&1 </dev/null &
