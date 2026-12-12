@@ -2381,6 +2381,10 @@ impl OpenedFibers {
 mod verify_kat;
 
 #[cfg(test)]
+#[path = "pcs_fiber_pads.rs"]
+mod fiber_pads;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::poly::mle_eval_bits;
