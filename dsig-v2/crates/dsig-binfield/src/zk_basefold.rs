@@ -1227,6 +1227,16 @@ pub enum ZkDigest {
 }
 
 impl ZkDigest {
+    /// Absorb the digest as what it is (`Standard128` a binary-system digest, `Everyday80` 32
+    /// bytes).
+    #[inline]
+    pub fn absorb_into(&self, t: &mut BinTranscript, label: &[u8]) {
+        match self {
+            Self::D32(d) => t.absorb_digest32(label, d),
+            Self::D50(d) => t.absorb_digest(label, d),
+        }
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
@@ -2480,9 +2490,9 @@ fn bind_statement(
     {
         return Err(ZkBaseFoldError::Claims);
     }
-    t.absorb(b"zkbf/params", &params.descriptor());
-    t.absorb(b"zkbf/root0", commitment.root.as_bytes());
-    t.absorb(b"zkbf/num-claims", &(claims.len() as u64).to_le_bytes());
+    t.absorb_header(b"zkbf/params", &params.descriptor());
+    commitment.root.absorb_into(t, b"zkbf/root0");
+    t.absorb_count(b"zkbf/num-claims", claims.len());
     for (z, v) in claims {
         t.absorb_ext(b"zkbf/point", z);
         t.absorb_ext(b"zkbf/value", &[*v]);
@@ -2588,7 +2598,7 @@ impl FoldDriver<'_> {
 
     fn on_inner_root(&mut self, root: &ZkDigest) {
         if let Self::Transcript(t) = self {
-            t.absorb(b"zkbf/inner-root", root.as_bytes());
+            root.absorb_into(t, b"zkbf/inner-root");
         }
     }
 
@@ -2597,9 +2607,9 @@ impl FoldDriver<'_> {
             Self::Transcript(t) => {
                 t.absorb_ext(b"zkbf/final", fc);
                 let pow_nonce = if core.pow_bits > 0 {
-                    let seed = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
+                    let seed = [t.draw_word(), t.draw_word(), t.draw_word(), t.draw_word()];
                     let nonce = grind_pow(&seed, core.pow_bits);
-                    t.absorb(b"zkbf/pow", &nonce.to_le_bytes());
+                    t.absorb_word(b"zkbf/pow", nonce);
                     nonce
                 } else {
                     0
@@ -3082,17 +3092,17 @@ pub fn verify_zk_basefold(
             sc_idx += 1;
         }
         if stage_idx + 1 < n_stages {
-            t.absorb(b"zkbf/inner-root", proof.inner_roots[stage_idx].as_bytes());
+            proof.inner_roots[stage_idx].absorb_into(t, b"zkbf/inner-root");
         }
     }
     t.absorb_ext(b"zkbf/final", &proof.final_coeffs);
 
     if params.pow_bits > 0 {
-        let seed = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
+        let seed = [t.draw_word(), t.draw_word(), t.draw_word(), t.draw_word()];
         if !pow_ok(&seed, proof.pow_nonce, params.pow_bits) {
             return Err(ZkBaseFoldError::Pow);
         }
-        t.absorb(b"zkbf/pow", &proof.pow_nonce.to_le_bytes());
+        t.absorb_word(b"zkbf/pow", proof.pow_nonce);
     } else if proof.pow_nonce != 0 {
         return Err(ZkBaseFoldError::Shape);
     }
@@ -3147,20 +3157,20 @@ fn bind_trace_basefold_statement(
     extra_queries: &[TraceLinearQuery],
     t: &mut BinTranscript,
 ) {
-    t.absorb(b"zkbf-trace/params", &params.descriptor());
-    t.absorb(b"zkbf-trace/root0", commitment.root.as_bytes());
+    t.absorb_header(b"zkbf-trace/params", &params.descriptor());
+    commitment.root.absorb_into(t, b"zkbf-trace/root0");
     t.absorb_ext(b"zkbf-trace/z", z);
     t.absorb_ext(b"zkbf-trace/mu-blind", &[mu_blind]);
-    t.absorb(b"zkbf-trace/num-extra", &(extra_queries.len() as u64).to_le_bytes());
+    t.absorb_count(b"zkbf-trace/num-extra", extra_queries.len());
     for q in extra_queries {
         t.absorb_ext(b"zkbf-trace/extra-p", &[q.p_otp_coeff, q.value]);
-        let mut buf = Vec::with_capacity(8 + q.mask_terms.len() * (8 + BIN_EXT_BYTES));
-        buf.extend_from_slice(&(q.mask_terms.len() as u64).to_le_bytes());
+        let mut buf = Vec::with_capacity(1 + 6 * q.mask_terms.len());
+        buf.push(q.mask_terms.len() as u64);
         for &(slot, coeff) in &q.mask_terms {
-            buf.extend_from_slice(&(slot as u64).to_le_bytes());
-            buf.extend_from_slice(&coeff.to_bytes());
+            buf.push(slot as u64);
+            buf.extend(coeff.0.iter().map(|c| c.0));
         }
-        t.absorb(b"zkbf-trace/extra-terms", &buf);
+        t.absorb_words(b"zkbf-trace/extra-terms", &buf);
     }
 }
 
@@ -3684,17 +3694,17 @@ pub fn verify_zk_basefold_trace(
             sc_idx += 1;
         }
         if stage_idx + 1 < n_stages {
-            t.absorb(b"zkbf/inner-root", proof.inner_roots[stage_idx].as_bytes());
+            proof.inner_roots[stage_idx].absorb_into(t, b"zkbf/inner-root");
         }
     }
     t.absorb_ext(b"zkbf/final", &proof.final_coeffs);
 
     if params.pow_bits > 0 {
-        let seed = [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()];
+        let seed = [t.draw_word(), t.draw_word(), t.draw_word(), t.draw_word()];
         if !pow_ok(&seed, proof.pow_nonce, params.pow_bits) {
             return Err(ZkBaseFoldError::Pow);
         }
-        t.absorb(b"zkbf/pow", &proof.pow_nonce.to_le_bytes());
+        t.absorb_word(b"zkbf/pow", proof.pow_nonce);
     } else if proof.pow_nonce != 0 {
         return Err(ZkBaseFoldError::Shape);
     }

@@ -409,30 +409,31 @@ impl Weight<'_> {
     /// Dense and sparse weights are bound by their nonzero entries `(index, value)` (the same bytes
     /// for the same table); ring and eq weights by their compact descriptions, which determine them.
     fn bind(&self, t: &mut BinTranscript) {
-        let mut bytes = Vec::new();
+        let mut words: Vec<u64> = Vec::new();
+        let ext_words = |x: &BinExt| x.0.map(|c| c.0);
         let mut entry = |i: usize, x: BinExt| {
-            bytes.extend_from_slice(&(i as u64).to_le_bytes());
-            bytes.extend_from_slice(&x.to_bytes());
+            words.push(i as u64);
+            words.extend(ext_words(&x));
         };
         match self {
             Weight::Dense(w) => w.iter().enumerate().filter(|(_, x)| **x != BinExt::ZERO).for_each(|(i, &x)| entry(i, x)),
             Weight::Sparse(terms) => terms.iter().for_each(|&(i, x)| entry(i, x)),
             Weight::Ring { at, z_hi, alpha } => {
-                bytes.extend_from_slice(&(*at as u64).to_le_bytes());
-                bytes.extend_from_slice(&(z_hi.len() as u64).to_le_bytes());
-                z_hi.iter().chain([alpha]).for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
-                t.absorb(b"zkpcs/weight-ring", &bytes);
+                words.push(*at as u64);
+                words.push(z_hi.len() as u64);
+                z_hi.iter().chain([alpha]).for_each(|x| words.extend(ext_words(x)));
+                t.absorb_words(b"zkpcs/weight-ring", &words);
                 return;
             }
             Weight::Eq { at, z } => {
-                bytes.extend_from_slice(&(*at as u64).to_le_bytes());
-                bytes.extend_from_slice(&(z.len() as u64).to_le_bytes());
-                z.iter().for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
-                t.absorb(b"zkpcs/weight-eq", &bytes);
+                words.push(*at as u64);
+                words.push(z.len() as u64);
+                z.iter().for_each(|x| words.extend(ext_words(x)));
+                t.absorb_words(b"zkpcs/weight-eq", &words);
                 return;
             }
         }
-        t.absorb(b"zkpcs/weight", &bytes);
+        t.absorb_words(b"zkpcs/weight", &words);
     }
 
     /// `T~(r, x)` for every `x` in `{0, 1}^(l - r.len())`, little-endian: the table folded at `r`.
@@ -525,9 +526,9 @@ fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Qu
     if queries.is_empty() || queries.iter().any(|(w, _)| !w.valid(params.vars)) {
         return Err(BinPcsError::Claims);
     }
-    t.absorb(b"zkpcs/params", &params.descriptor());
+    t.absorb_header(b"zkpcs/params", &params.descriptor());
     t.absorb_digest(b"zkpcs/root", &commitment.root);
-    t.absorb(b"zkpcs/num-queries", &(queries.len() as u64).to_le_bytes());
+    t.absorb_count(b"zkpcs/num-queries", queries.len());
     // Each weight is bound by its description ([`Weight::bind`]), then its value.
     for (w, s) in queries {
         w.bind(t);

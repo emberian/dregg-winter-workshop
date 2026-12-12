@@ -1527,21 +1527,21 @@ fn bind_pcs_statement(
     {
         return Err(BinPcsError::Claims);
     }
-    t.absorb(b"binpcs/params", &params.descriptor());
+    t.absorb_header(b"binpcs/params", &params.descriptor());
     t.absorb_digest(b"binpcs/root0", &commitment.root);
-    t.absorb(b"binpcs/num_claims", &(claims.len() as u64).to_le_bytes());
+    t.absorb_count(b"binpcs/num_claims", claims.len());
     for (z, v) in claims {
         t.absorb_ext(b"binpcs/point", z);
         t.absorb_ext(b"binpcs/value", &[*v]);
     }
     if let Some(wc) = words {
-        let mut terms = Vec::with_capacity(wc.terms.len() * (8 + BIN_EXT_BYTES));
+        let mut terms = Vec::with_capacity(wc.terms.len() * 6);
         for (i, w) in &wc.terms {
-            terms.extend_from_slice(&(*i as u64).to_le_bytes());
-            terms.extend_from_slice(&w.to_bytes());
+            terms.push(*i as u64);
+            terms.extend(w.0.iter().map(|c| c.0));
         }
-        t.absorb(b"binpcs/word_claim", &(wc.terms.len() as u64).to_le_bytes());
-        t.absorb(b"binpcs/word_terms", &terms);
+        t.absorb_count(b"binpcs/word_claim", wc.terms.len());
+        t.absorb_words(b"binpcs/word_terms", &terms);
         t.absorb_ext(b"binpcs/word_value", &[wc.value]);
     }
     Ok(())
@@ -2052,9 +2052,9 @@ fn open_inner_internal(
 ) -> Result<(BinPcsProof, Vec<Vec<Digest>>, OpeningCoins), BinPcsError> {
     open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits > 0 {
-            let nonce = t_pre.inner().find_pow_nonce(b"binpcs/pow", pow_bits, None);
-            t_pre.absorb(b"binpcs/pow", &nonce.to_le_bytes());
-            let w = t_pre.next_u64();
+            let nonce = t_pre.find_pow_nonce(b"binpcs/pow", pow_bits, None);
+            t_pre.absorb_word(b"binpcs/pow", nonce);
+            let w = t_pre.draw_word();
             if (w & ((1u64 << pow_bits) - 1)) != 0 {
                 return Err(BinPcsError::Pow);
             }
@@ -2081,8 +2081,8 @@ fn open_inner_with_miner(
             return Err(BinPcsError::Shape);
         }
         let ext = (mine_opt.take().expect("called once"))(t_pre);
-        t_pre.absorb(b"binpcs/ext_pow", &ext);
-        let w = t_pre.next_u64();
+        t_pre.absorb_header(b"binpcs/ext_pow", &ext);
+        let w = t_pre.draw_word();
         if (w & ((1u64 << pow_bits) - 1)) != 0 {
             return Err(BinPcsError::Pow);
         }
@@ -2449,8 +2449,8 @@ fn verify_inner(
     match external_pow {
         None => {
             if params.pow_bits > 0 {
-                t.absorb(b"binpcs/pow", &proof.pow_nonce.to_le_bytes());
-                let w = t.next_u64();
+                t.absorb_word(b"binpcs/pow", proof.pow_nonce);
+                let w = t.draw_word();
                 if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
                     return Err(BinPcsError::Pow);
                 }
@@ -2462,8 +2462,8 @@ fn verify_inner(
             if proof.pow_nonce != 0 || params.pow_bits == 0 {
                 return Err(BinPcsError::Shape);
             }
-            t.absorb(b"binpcs/ext_pow", ext);
-            let w = t.next_u64();
+            t.absorb_header(b"binpcs/ext_pow", ext);
+            let w = t.draw_word();
             if (w & ((1u64 << params.pow_bits) - 1)) != 0 {
                 return Err(BinPcsError::Pow);
             }
@@ -3137,8 +3137,8 @@ mod tests {
                     let mut cand = header_prefix.to_vec();
                     cand.extend_from_slice(&nonce.to_le_bytes());
                     let mut tc = t_pre.clone();
-                    tc.absorb(b"binpcs/ext_pow", &cand);
-                    if (tc.next_u64() & mask) == 0 {
+                    tc.absorb_header(b"binpcs/ext_pow", &cand);
+                    if (tc.draw_word() & mask) == 0 {
                         return cand;
                     }
                 }

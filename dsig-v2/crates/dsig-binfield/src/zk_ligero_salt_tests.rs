@@ -77,7 +77,7 @@ fn root_from_candidate(
     let beta = t.challenge_ext();
     t.absorb_ext(b"zkligero/z-blind", &proof.z_blind);
     let _ = squeeze_pow_seed(&mut t);
-    t.absorb(b"zkligero/pow-nonce", &proof.pow_nonce.to_le_bytes());
+    t.absorb_word(b"zkligero/pow-nonce", proof.pow_nonce);
     let indices = sample_column_indices(params, &mut t);
     let total_rows = params.total_rows();
     let opened = |k: usize, row: usize| proof.opened_cols[k * total_rows + row];

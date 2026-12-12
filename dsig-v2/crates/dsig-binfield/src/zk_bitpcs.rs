@@ -385,7 +385,7 @@ pub fn check_lanes(z_lo: &[BinExt], lanes: &[BinExt; 64], v: BinExt) -> bool {
 }
 
 fn bind(params: &ZkBitParams, commitment: &ZkCommitment, z: &[BinExt], v: BinExt, t: &mut BinTranscript) {
-    t.absorb(b"zkbitpcs/params", &params.descriptor());
+    t.absorb_header(b"zkbitpcs/params", &params.descriptor());
     t.absorb_digest(b"zkbitpcs/root", &commitment.root);
     t.absorb_ext(b"zkbitpcs/point", z);
     t.absorb_ext(b"zkbitpcs/value", &[v]);
