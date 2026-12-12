@@ -47,7 +47,8 @@ run "opening, plan table, verifier cases" cargo test -p dsig-binfield --lib -- p
 run "plan table against Lean" cargo test -p dsig-binfield --test lean_binpcs_plan
 run "slab: field rows, links, in-place Keccak, hidden values" cargo test -p dsig-slab --lib -- binext_mul adjacent_link keccak_in_place hidden::
 run "slab: word rows, transparent and hiding" cargo test -p dsig-slab --lib -- \
-  word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_
+  word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ \
+  word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks
 run "slab end to end" cargo test -p dsig-slab --test slab
 run "lattice wrap" cargo test -p dsig-compress --test wrap
 run "sheetpan: VK build, gadgets, Keccak layers" cargo test -p dsig-sheetpan --lib -- \
