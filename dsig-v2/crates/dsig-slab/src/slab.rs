@@ -439,11 +439,18 @@ impl SlabVerifier {
     /// Check the one opening of every collected claim. Until this returns `Ok`, nothing a
     /// coprocessor accepted is established.
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
+        let claims = self.opening_claims(opening, t)?;
+        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
+    }
+
+    /// The claims the one opening is checked against (the collected claims, batched), leaving `t`
+    /// where [`pcs::verify`] starts: what `finish` checks, for a verifier of the opening that runs
+    /// elsewhere (the `BinPcs` verifier as a `sem_vm` program starts from this transcript state).
+    pub fn opening_claims(&self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<Vec<Claim>, OpeningError> {
         if opening.commitment != self.commitment {
             return Err(OpeningError::Commitment);
         }
-        let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
-        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
+        consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)
     }
 
     /// Check the one opening using an external consensus PoW payload.

@@ -112,10 +112,101 @@ const Q18: Shape = Shape {
     tx: include_bytes!("../artifacts/sem_vm/tx_q18.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_q18.qpplan"),
 };
-const SHAPES: [&Shape; 9] = [&C13, &C17, &C22, &C16, &OFF0, &OFF33, &Q13, &Q17, &Q18];
+/// The `2^27`-bit row, three stages, on an opening generated at run time (`generated_kat`).
+const C27: Shape = Shape {
+    name: "c27",
+    bits: 27,
+    target: BinTarget::Classical128,
+    book: include_bytes!("../artifacts/sem_vm/vp_c27.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_c27.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_c27.qpplan"),
+};
+/// The same row on the opening inside the `tree 13` proof: the transcript resumes the sponge the
+/// rest of that proof's verifier leaves (`tree_opening`).
+const T13: Shape = Shape {
+    name: "t13",
+    bits: 27,
+    target: BinTarget::Classical128,
+    book: include_bytes!("../artifacts/sem_vm/vp_t13.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_t13.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_t13.qpplan"),
+};
+const SHAPES: [&Shape; 11] = [&C13, &C17, &C22, &C16, &OFF0, &OFF33, &Q13, &Q17, &Q18, &C27, &T13];
 
 fn shape(name: &str) -> &'static Shape {
     SHAPES.into_iter().find(|s| s.name == name).unwrap()
+}
+
+/// An honest opening generated at run time (a row too large for the Lean data file): a random
+/// table of the row's size, `n_claims` random claims, opened on a fresh transcript on `binpcs-kat/<name>`.
+fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, n_claims: usize, seed: u64) -> Kat {
+    use dsig_field::rng::SplitMix64;
+    let mut rng = SplitMix64::new(seed);
+    let p = BinPcsParams::for_target(bit_vars, target).unwrap();
+    let words: Vec<u64> = (0..1usize << p.word_vars).map(|_| rng.next_u64()).collect();
+    let (comm, state) = dsig_binfield::pcs::commit(&p, &words);
+    let claims: Vec<(Vec<BinExt>, BinExt)> = (0..n_claims)
+        .map(|_| {
+            let z: Vec<BinExt> = (0..bit_vars).map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))).collect();
+            let v = dsig_binfield::poly::mle_eval_bits(&words, &z);
+            (z, v)
+        })
+        .collect();
+    let proto = format!("binpcs-kat/{name}").into_bytes();
+    let proof = dsig_binfield::pcs::open(&p, &state, &claims, &mut BinTranscript::new(&proto)).unwrap();
+    dsig_binfield::pcs::verify(&p, &comm, &claims, &proof, &mut BinTranscript::new(&proto)).unwrap();
+    kat_of(proto, &p, &comm.root, &claims, &proof, None)
+}
+
+fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &Digest, claims: &[(Vec<BinExt>, BinExt)], proof: &BinPcsProof,
+    start: Option<([u64; 25], usize)>) -> Kat {
+    Kat {
+        proto,
+        desc: p.descriptor(),
+        root: root.to_vec(),
+        claims: claims.iter().map(|(z, v)| (z.iter().flat_map(|e| e.to_bytes()).collect(), v.to_bytes().to_vec())).collect(),
+        proof: proof.to_bytes(),
+        start,
+    }
+}
+
+/// The `sem_vm` proof of the recursive-tree book on a tree of depth `depth` (the bus profile's
+/// `tree <depth>` workload), and the opening inside it: its `BinPcs` proof, claims and parameters,
+/// and the sponge `pcs::verify` starts from (`SemVmProgram::binpcs_opening_input`), as a case.
+fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
+    fn cons(a: &mut Vec<u64>, x: u64, y: u64) -> u64 {
+        let p = (a.len() / 2) as u64;
+        a.extend([x, y]);
+        p
+    }
+    fn tree(a: &mut Vec<u64>, depth: usize, seed: u64) -> u64 {
+        if depth == 0 {
+            return cons(a, 0, seed);
+        }
+        let l = tree(a, depth - 1, seed.wrapping_mul(17).wrapping_add(3));
+        let r = tree(a, depth - 1, seed.wrapping_mul(31).wrapping_add(11));
+        let pair = cons(a, l, r);
+        cons(a, 1, pair)
+    }
+    let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+    let mut arena = Vec::new();
+    let root = tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
+    let e = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).unwrap();
+    let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+    let (p, claims, t) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
+    let sp = t.inner().sponge();
+    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((*sp.state(), sp.pos())));
+    dsig_binfield::pcs::verify(&p, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
+    (p, k, t)
+}
+
+#[test]
+#[ignore]
+fn tree_opening_probe() {
+    let d: usize = std::env::var("TREE_DEPTH").map(|x| x.parse().unwrap()).unwrap_or(13);
+    let (p, k, _) = tree_opening(d);
+    println!("tree {d}: bit_vars {} folds {:?} claims {} pos {} proof {} B", p.bit_vars, p.fold_schedule, k.claims.len(),
+        k.start.unwrap().1, k.proof.len());
 }
 
 /// A digest as the program holds it: seven little-endian words, the seventh two bytes.
@@ -180,6 +271,8 @@ struct Advice {
     field: Vec<[u64; 5]>,
     /// The statement digest's words (`SemVmQueryPhase.stmtDigest`).
     stmt: [u64; 4],
+    /// A resumed transcript's starting sponge (`SemVmQueryPhase.spCell`).
+    sponge: Option<[u64; 25]>,
 }
 
 /// `SemVmQueryPhase.stmtCell`: the even cell after the header and the nonce cell.
@@ -187,10 +280,17 @@ fn stmt_cell(qp: &QpPlan) -> usize {
     (qp.hdr + 4 * qp.stages.len() + 2) / 2 * 2
 }
 
-/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the root, six zero
-/// bytes, and per claim its point's and value's bytes; as four little-endian words.
+/// `SemVmQueryPhase.spCell`: a resumed transcript's sponge, from the cell after the digest's two.
+fn sp_cell(qp: &QpPlan) -> usize {
+    stmt_cell(qp) + 2
+}
+
+/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the starting sponge's
+/// words (a resumed transcript only), the root, six zero bytes, and per claim its point's and
+/// value's bytes; as four little-endian words.
 fn stmt_digest(k: &Kat) -> [u64; 4] {
-    let mut m = k.root.clone();
+    let mut m: Vec<u8> = k.start.map_or(Vec::new(), |(st, _)| st.iter().flat_map(|w| w.to_le_bytes()).collect());
+    m.extend_from_slice(&k.root);
     m.extend_from_slice(&[0; 6]);
     for (z, v) in &k.claims {
         m.extend_from_slice(z);
@@ -247,7 +347,8 @@ fn ext_words(f: &BinExt) -> [u64; 5] {
 
 /// The honest prover's advice for proof `pf` at the stage-0 list `qs`, with the folds `folds` and
 /// the final codeword `fcw`.
-fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], field: Vec<[u64; 5]>, stmt: [u64; 4]) -> Advice {
+fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], field: Vec<[u64; 5]>, stmt: [u64; 4],
+    sponge: Option<[u64; 25]>) -> Advice {
     let mut stages = Vec::new();
     let mut prev: Vec<u64> = qs.to_vec();
     for (s, &(k, h, _)) in qp.stages.iter().enumerate() {
@@ -294,7 +395,7 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw:
             folds: folds[s].iter().map(fw).collect(),
         });
     }
-    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), field, stmt }
+    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), field, stmt, sponge }
 }
 
 /// The arena: the transcript's, then the header cells and the lists (`SemVmQueryPhase.qpHdr`).
@@ -304,6 +405,11 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
     let dc = stmt_cell(qp);
     a.resize(2 * (dc + 2), 0);
     a[2 * dc..2 * dc + 4].copy_from_slice(&adv.stmt);
+    if let Some(st) = adv.sponge {
+        let c = sp_cell(qp);
+        a.resize(2 * (c + 13), 0);
+        a[2 * c..2 * c + 25].copy_from_slice(&st);
+    }
     let alloc = |a: &mut Vec<u64>, ws: &[u64]| -> u64 {
         let c = a.len() / 2;
         a.extend_from_slice(ws);
@@ -473,18 +579,33 @@ fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option
     let subs = Subspaces::new(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = if pf.final_coeffs.len() == (1 << p.final_vars) + 1 { final_codeword(&p, &pf.final_coeffs, &subs) } else { Vec::new() };
     let field = field_advice(&p, &pf, k, &native, &subs);
-    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, stmt_digest(k));
+    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, stmt_digest(k), k.start.map(|(st, _)| st));
     let prog = SemVmProgram::from_lean_book_bytes(sh.book).unwrap();
     Some((Run { prog, qp, tx_arena: arena(&stream, &plan, &qs), adv }, pf, qs.s))
 }
 
-/// A shape's reference opening: the honest one, or for an off-code label its only case.
+/// A shape's reference opening: the honest one, or for an off-code label its only case; for the
+/// `2^27`-bit shapes, generated once per process (`c27` a fresh opening, `t13` the opening inside
+/// the `tree 13` proof).
 fn reference(sh: &Shape) -> Kat {
+    static C27: std::sync::OnceLock<Kat> = std::sync::OnceLock::new();
+
     match sh.name {
         "offcode0" => kat_case(sh.name, "hit"),
         "offcode33" => kat_case(sh.name, "missed"),
+        "c27" => C27.get_or_init(|| generated_kat("c27", 27, BinTarget::Classical128, 1, 27)).clone(),
+        "t13" => t13().0.clone(),
         n => kat(n),
     }
+}
+
+/// The opening inside the `tree 13` proof and the transcript `pcs::verify` starts from there.
+fn t13() -> &'static (Kat, BinTranscript) {
+    static T13: std::sync::OnceLock<(Kat, BinTranscript)> = std::sync::OnceLock::new();
+    T13.get_or_init(|| {
+        let (_, k, t) = tree_opening(13);
+        (k, t)
+    })
 }
 
 fn honest(sh: &Shape) -> (Run, BinPcsProof, Vec<u64>) {
@@ -790,6 +911,12 @@ fn query_phase_measure() {
         for s in layout.segments() {
             println!("  seg {:<10} 2^{}", s.name, s.vars);
         }
+        for (ri, rg) in r.prog.regions.iter().enumerate() {
+            println!("  region {ri:>2} {:<22} lanes {:>6} words {:>6} and_rows {:>6} field_rows {:>4} ports: arena {:>3} exec {:>2} adj {:>2} static {:>2} hashal {:>2}",
+                rg.name, e.activation_counts.get(ri).copied().unwrap_or(0), rg.system.word_count, rg.system.num_rows(),
+                rg.field.as_ref().map_or(0, |f| f.system.num_rows()), rg.arena_ports.len(), rg.exec_ports.len(),
+                rg.adj_ports.len(), rg.static_ports.len(), rg.effects.iter().filter(|x| matches!(x, SemEffect::HashAl { .. })).count());
+        }
         let t0 = std::time::Instant::now();
         let b = snapshot();
         let proof = r.prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
@@ -800,6 +927,24 @@ fn query_phase_measure() {
         r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
         let pb = proof.to_bytes();
+        let i = &proof.inner;
+        let opt = |x: Option<Vec<u8>>| x.map_or(0, |v| v.len());
+        println!(
+            "proof parts: opening {} (batch {}, pcs {}) entry {} regions {} fields {} arena_link {} exec_link {} wide_exec {} adjacent {} perm {} aligned {} wiring {}",
+            proof.opening.to_bytes().len(),
+            opt(proof.opening.batch.as_ref().map(|b| b.to_bytes())),
+            proof.opening.pcs.to_bytes().len(),
+            i.entry.to_bytes().len(),
+            i.regions.to_bytes().len(),
+            i.fields.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
+            opt(i.arena_link.as_ref().map(|x| x.to_bytes())),
+            i.exec_link.to_bytes().len(),
+            i.wide_exec_links.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
+            opt(i.adjacent.as_ref().map(|x| x.to_bytes())),
+            opt(i.perm.as_ref().map(|x| x.to_bytes())),
+            opt(i.aligned.as_ref().map(|x| x.to_bytes())),
+            i.wiring.to_bytes().len()
+        );
         let mut dg = [0u8; 8];
         dsig_field::keccak::turboshake256(&pb, 0x01, &mut dg);
         println!("proof {} B (opening {} B), digest {}", pb.len(), proof.opening.to_bytes().len(),
@@ -810,3 +955,95 @@ fn query_phase_measure() {
     }
 }
 
+/// The claims of a case as field values.
+fn claims_of(k: &Kat) -> Vec<(Vec<BinExt>, BinExt)> {
+    let e = |b: &[u8]| BinExt::from_bytes(b.try_into().unwrap());
+    k.claims.iter().map(|(z, v)| (z.chunks(40).map(e).collect(), e(v))).collect()
+}
+
+/// One tampered proof per refusal class the query phase and the field checks own: a lane value,
+/// a round message, a stage-0 fiber, a later stage's sent fiber, a sibling, the final polynomial.
+fn tampered(pf: &BinPcsProof) -> Vec<(&'static str, BinPcsProof)> {
+    let last = pf.openings.len() - 1;
+    let edits: [(&'static str, fn(&mut BinPcsProof, usize)); 6] = [
+        ("lane", |p, _| p.lane_evals[0][7] ^= BinExt::ONE),
+        ("round", |p, _| p.sumcheck[2][1] ^= BinExt::ONE),
+        ("fiber0", |p, _| p.openings[0].base_fibers[5] ^= GF2_64(1)),
+        ("fiber_later", |p, l| p.openings[l].ext_fibers[1] ^= BinExt::ONE),
+        ("sibling", |p, _| p.openings[1].siblings[0][3] ^= 1),
+        ("final", |p, _| p.final_coeffs[7] ^= BinExt::ONE),
+    ];
+    edits.into_iter().map(|(what, f)| {
+        let mut p = pf.clone();
+        f(&mut p, last);
+        (what, p)
+    }).collect()
+}
+
+/// Run a shape's program on its honest opening and on each tampered one: the honest one is
+/// accepted with a leaf lane per queried fiber and a climb lane per node, and its statement is
+/// `stmt_digest`; each tampered one is refused by `oracle` (the Rust verifier) and traps.
+fn accept_and_refuse(sh: &Shape, oracle: impl Fn(&Kat, &BinPcsProof) -> bool) {
+    let (r, pf, qs) = honest(sh);
+    let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
+    assert_eq!(e.statement.outcome, SemOutcome::Ok, "{}", sh.name);
+    let k0 = reference(sh);
+    assert_eq!(e.statement.settled_root, stmt_digest(&k0), "{}", sh.name);
+    let p = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
+    assert_eq!(p.fold_schedule.len(), 3, "a three-stage row");
+    let mut want = Vec::new();
+    for (s, st) in r.adv.stages.iter().enumerate() {
+        let leaves = if s == 0 { qs.len() } else { st.list.len() };
+        want.push(leaves);
+        want.push(st.queue.len() - leaves);
+    }
+    want.extend(field_lanes(&p, pf.lane_evals.len()));
+    assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
+    println!("{}: leaf / climb / field lanes {:?}", sh.name, want);
+    let hf: Vec<Vec<BinExt>> = r.adv.stages.iter().map(|s| s.folds.iter().map(|f| ext_of(f)).collect()).collect();
+    for (what, bad) in tampered(&pf) {
+        assert!(!oracle(&k0, &bad), "{}: {what}: the Rust verifier refuses it", sh.name);
+        let mut k = k0.clone();
+        k.proof = bad.to_bytes();
+        let (r, _, _) = the_case(sh, &k, Some(&hf)).expect("encodable");
+        let e = exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv));
+        assert_eq!(e.statement.outcome, SemOutcome::Trap, "{}: {what} traps", sh.name);
+    }
+}
+
+/// **The `2^27`-bit row** (`Classical128`, folds `[6, 3, 3]`, 117 queries, the first three-stage row
+/// the program runs): an opening generated at run time is accepted, and each tampered opening
+/// `pcs::verify` refuses traps. The book (`vp_c27`) is emitted by `SemVmQueryPhase.emitQpArtifacts`.
+#[test]
+fn verifier_program_at_the_2_27_row() {
+    accept_and_refuse(&C27, |k, pf| {
+        let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
+        let root: Digest = k.root.clone().try_into().unwrap();
+        dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
+    });
+}
+
+/// **The opening inside a `sem_vm` proof** (`tree 13`, its table `2^27` bits): the program starts
+/// from the sponge the rest of the proof's verifier leaves (`binpcs_opening_input`), which is part
+/// of its statement; the honest opening is accepted, each tampered one refused by `pcs::verify` from
+/// that sponge traps, and a run whose sponge words differ (the digest recomputed to match) traps.
+#[test]
+fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
+    let t = &t13().1;
+    accept_and_refuse(&T13, |k, pf| {
+        let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
+        let root: Digest = k.root.clone().try_into().unwrap();
+        dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut t.clone()).is_ok()
+    });
+    let (r, _, _) = honest(&T13);
+    let mut adv = r.adv.clone();
+    let mut k = reference(&T13);
+    let (mut st, pos) = k.start.unwrap();
+    st[4] ^= 1 << 17;
+    k.start = Some((st, pos));
+    adv.sponge = Some(st);
+    adv.stmt = stmt_digest(&k);
+    assert_ne!(adv.stmt, r.adv.stmt, "the sponge is in the statement");
+    let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &adv));
+    assert_eq!(e.statement.outcome, SemOutcome::Trap, "another starting sponge draws other challenges");
+}

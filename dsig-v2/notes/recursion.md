@@ -897,6 +897,98 @@ own segment.
   per four field rows, and the read words duplicated into slot words. The outer check is 3.3x the
   bare one because a lane's 4 rows are padded to 16.
 
+### 8.2 Stage 3 at the size recursion needs, measured (2026-12-12)
+
+The verifier program (`SemVmQueryPhase.vpBook`, `ports.md` sections 12 to 16) run on the
+`2^27`-bit row (`Classical128`, rate 1/8, folds `[6, 3, 3]`, final 9, 117 queries, 22 grinding
+bits; its first three-stage row) and on the opening inside a real `sem_vm` proof (`tree 13`, a
+`2^27`-bit table; one claim after the claim batch). Nothing in the program needed changing for
+three stages. The opening inside a proof starts from a transcript that has absorbed the rest of the
+proof: the program now takes that sponge (25 words) as input and puts it in its statement
+(`TxStart.resume pos`, `stmtDigest pre root claims`); `tree 13`'s opening resumes at byte 128 of
+the rate. `SemVmProgram::binpcs_opening_input` gives that sponge, the claims and the parameters;
+`verify_binpcs` is now that plus `pcs::verify`.
+
+Tests (`sem_vm_query_tests.rs`): `verifier_program_at_the_2_27_row` (an opening generated at run
+time is accepted; a tampered lane value, round message, stage-0 fiber, last stage's sent fiber,
+sibling and final coefficient are each refused by `pcs::verify` and trap) and
+`verifier_program_on_the_opening_of_a_sem_vm_proof` (the same on the `tree 13` opening, the oracle
+`pcs::verify` from that proof's own transcript; a different starting sponge with its digest
+recomputed traps). Books `vp_c27` 2,289,893 B, `vp_t13` 2,294,009 B, in the tree.
+
+**The program** [M] (hbox, i9-12900, release, `-C target-cpu=native`, min of 3, 1-minute load 0.68
+to 0.75 before each run, `hbox-bench` held; prove time excludes generating the child opening):
+
+| child opening | program's table (data bits) | prove 8 / 1 thr | verify 8 / 1 thr | its proof |
+|---|---|---|---|---|
+| c13 | 2^25 (25.4M) | 524 / 1,136 ms | 23.1 / 22.4 ms | 1,012,781 B |
+| c17 | 2^27 (78.0M) | 1,055 / 2,720 ms | 30.6 / 29.9 ms | 1,431,585 B |
+| c22 | 2^28 (141.9M) | 1,574 / 4,113 ms | 38.7 / 37.8 ms | 1,815,893 B |
+| c27 | 2^28 (221.0M) | 1,996 / 5,508 ms | 43.3 / 42.4 ms | 1,997,245 B |
+| `tree 13`'s | 2^28 (221.5M) | 1,930 / 4,984 ms | 43.7 / 42.8 ms | 2,012,565 B |
+
+c22 at `ea1652e6` (before this work, the same program, the same proof digest): 1,632 / 4,154 ms,
+38.6 / 37.6 ms. Both thresholds hold at the `2^27` row: 2.0 s at 8 threads (under 5 s), a `2^28`
+table (under `2^29`). The program's data grow ~16M bits per doubling of the child from c22 to c27.
+
+**Verifying the program's own proof** [M, opcount, deterministic; c27]: 1,961,120 `GF(2^320)`
+products, 152,949 `GF(2^64)` products, 80,604 permutations. By coprocessor:
+
+| part | products | permutations |
+|---|---|---|
+| bind (the statement absorbs every region's word system: the whole book, ~2 MB) | 0 | 15,302 |
+| arena link (2,291 arena ports; 1,346,868 B of the proof) | 1,159,610 | 20,355 |
+| regions (`RaggedSimdWordAndCo`) | 323,275 | 990 |
+| claim batch | 179,372 | 1,362 |
+| permutations in place | 120,045 | 2,226 |
+| field rows (13 regions) | 57,163 | 1,309 |
+| adjacent link | 52,477 | 1,890 |
+| exec and wide exec links | 46,751 | 2,365 |
+| opening of its own `2^28` table | 17,896 | 4,796 |
+| entry, wiring | 4,531 | 119 |
+
+Across the child sizes (hbox, the same counts as the Mac): c13 1.02M products / 41.5k
+permutations, c17 1.39M / 54.9k, c22 1.75M / 73.5k, c27 1.96M / 80.6k, `tree 13`'s 1.98M / 81.0k.
+
+The opening the program verifies costs 26.7k data products, 24.6k constant products and 4,416
+permutations (section 1.2); the program's own proof costs 75x the products and 18x the permutations
+to verify, and 95% of it is coprocessor work that an ordinary `sem_vm` book's proof does not have
+(section 1.2's 14-17k products outside the opening). The arena link's cost is per port, not per
+lane: a host's every port puts its `en`, coordinates, pointer chunks and mirrors in the proof and
+claims on them. Arena ports by region: claims 622, sum-check end 355, `frobCoeffs` 231, codeword
+chains 164 and 192, `W` 119, leaves 82 to 86, entry 93, the transcript 28, climbs 20 to 21.
+
+**The fixed-point question.** For the opening alone the program's table as a function of the
+child's `n` is 2^25, 2^27, 2^28, 2^28 at `n` = 2^13, 2^17, 2^22, 2^27 (data 141.9M + ~16M per
+doubling from 2^22): a 2^28-bit program verifies a 2^28-bit opening (~237M bits [E]), so for
+the opening alone the fixed point is 2^28. With section 1.2's allowance for the rest of an
+*ordinary* book's verifier (17k + 7.5k products, 1.3k permutations), at the program's own measured
+rates (a leaf lane ~3.7k bits per fold product, a climb lane ~14k bits per node permutation) about
++110M bits: 2^29. But the child of a recursion step is the verifier program itself, and its proof
+costs 1.96M products and 80.6k permutations to verify: ~7.3G + 1.1G bits at those rates, a 2^33
+table, whose own proof verifies for about the same counts (they grow with ports and `log` of the
+table, not with the table). So there is no fixed point at or below 2^29 with this program's
+structure; at today's per-operation rates it would be near 2^33 to 2^34 [E]. The route's
+threshold is broken by the cost of verifying the verifier program's own proof, not by the opening.
+
+**What that structure spends the 2^27 row's table on** [C from the layout, c27, logical layout
+308.9M bits of segments, 221.0M committed data bits]: permutation inputs and outputs 13.9M bits
+(4.5%: 50 words per permutation port per lane); field products' output slots ~25.2M (8.2%:
+512 bits per field row per lane; operands that are slots are counted once, as outputs, and words
+read into slots are counted below); everything else ~270M (87%): the rest of the lane words in use
+(202.3M in all, so ~163M of AND-row intermediates, copies of data read from the arena into lanes,
+address arithmetic, masks), padding inside region segments to power-of-two lanes and strides
+(274.3M of region segments against 202.3M of words in use: 72.0M), the arena 16.8M and its pointer
+segments 17.8M. The single largest regions by segment are 2^25 bits each: the transcript (270
+lanes of 911 words in 1,024-word strides, 1 permutation per lane), leaf0 (117 lanes of 4,096
+words), climb0 (1,313 lanes of 215 words), both codeword chains and `W`.
+
+**One lever, measured and not kept** [M, Mac opcount]: the claims lane as a chain of eight lanes
+of eight lane values each (622 arena ports to ~150) takes the proof from 1,997,245 to 1,731,055 B,
+the verifier's products from 1.96M to 1.64M and its permutations from 80.6k to 71.6k. Not kept: the
+machine's shape is being redesigned (straight-line rows of one gate with public wiring, committing
+only what crosses a port), and narrowing today's lanes would tune a structure about to change.
+
 ## 9. What I could not settle
 
 * Why sheetpan's `UnifiedStepCo` takes 28.9 s: I measured that it does (section 2.1), not what

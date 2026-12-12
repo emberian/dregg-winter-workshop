@@ -58,7 +58,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_binfield::{BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::keccak::{RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
@@ -3282,16 +3282,31 @@ impl SemVmProgram {
         target: BinTarget,
         proof: &SemVmBinPcsProof,
     ) -> Result<(), SemVmError> {
+        let (params, claims, mut t) = self.binpcs_opening_input(stmt, target, proof)?;
+        verify_traced("opening", || dsig_binfield::pcs::verify(&params, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t))
+            .map_err(|e| SemVmError::Opening(format!("{:?}", dsig_slab::OpeningError::from(e))))
+    }
+
+    /// Everything [`Self::verify_binpcs`] checks before the table's one `BinPcs` opening, and that
+    /// opening's input: its parameters, its claims, and the transcript as `pcs::verify` starts from it.
+    /// The opening's verifier as a `sem_vm` program (`SemVmQueryPhase`, embedded start) takes this
+    /// transcript's sponge as part of its statement.
+    pub fn binpcs_opening_input(
+        &self,
+        stmt: &SemVmStatement,
+        target: BinTarget,
+        proof: &SemVmBinPcsProof,
+    ) -> Result<(BinPcsParams, Vec<(Vec<BinExt>, BinExt)>, BinTranscript), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
         let mut t = BinTranscript::new(PROTOCOL_BINPCS);
         let stmt_bytes = self.statement_bytes(stmt, shape);
-        let mut sv = SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t)
+        let mut sv = verify_traced("bind", || SlabVerifier::new(layout.clone(), &proof.opening.commitment, target, &stmt_bytes, &mut t))
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
         self.verify_transparent(&mut sv, &layout, stmt, shape, &proof.inner, &mut t)?;
-        sv.finish(&proof.opening, &mut t)
-            .map_err(|e| SemVmError::Opening(format!("{e:?}")))
+        let claims = verify_traced("claim_batch", || sv.opening_claims(&proof.opening, &mut t)).map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
+        Ok((sv.params().clone(), claims, t))
     }
 
     /// Prove a compressed [`SlabAkitaProof`] (a table opening under 64 KiB) from an assembled table.
@@ -4026,12 +4041,32 @@ impl TransparentProver for SlabAkitaProver {
     }
 }
 
+/// `SEMVM_VERIFY_TRACE=1` prints, per coprocessor the transparent verifier runs and for the
+/// opening, its operation counts (with `dsig-field/opcount`) and wall time.
+fn verify_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SEMVM_VERIFY_TRACE").is_some_and(|v| v != "0"))
+}
+
+fn verify_traced<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    if !verify_trace_on() {
+        return f();
+    }
+    let (b, t0) = (dsig_field::opcount::snapshot(), std::time::Instant::now());
+    let r = f();
+    let (a, dt) = (dsig_field::opcount::snapshot(), t0.elapsed());
+    let ops: Vec<String> = dsig_field::opcount::OPS.iter().zip(b.iter().zip(a)).map(|(op, (b, a))| format!("{op:?}={}", a - b)).collect();
+    eprintln!("[semvm-verify] {name:<16} {:>9.3} ms {}", dt.as_secs_f64() * 1e3, ops.join(" "));
+    r
+}
+
 impl TransparentVerifier for SlabVerifier {
     fn run_co<C: CoVerifier>(&mut self, name: &str, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SemVmError>
     where
         C::Error: core::fmt::Debug,
     {
-        self.run(c, proof, t).map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
+        verify_traced(name, || self.run(c, proof, t))
+            .map_err(|e| SemVmError::Rejected { coprocessor: name.into(), reason: format!("{e:?}") })
     }
 }
 

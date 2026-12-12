@@ -78,12 +78,26 @@ structure Chal where
   n : Nat
   deriving Repr
 
-/-- The events of `coins` for row `r`, protocol label `proto` and `nClaims` claims (points of
+/-- Where the opening's transcript starts: a fresh transcript on a protocol label, or a sponge
+that has already absorbed the rest of a proof (the opening inside a `sem_vm` proof), at byte `pos`
+of its rate. A resumed stream starts with `pos` zero bytes: absorbing them leaves the sponge as it
+is, and the stream's 136-byte chunks stay the duplex's blocks. The sponge itself is an input of the
+program, part of its statement. -/
+inductive TxStart where
+  | fresh (proto : List UInt8)
+  | resume (pos : Nat)
+  deriving Repr
+
+/-- The events of `coins` for row `r`, start `start` and `nClaims` claims (points of
 `r.bitVars` coordinates, a final polynomial of `2^finalVars + 1` coefficients), with the
-challenges each refill serves. The buffer state is `(refills so far, words left in the block)`. -/
-def txEvents (r : Row) (proto : List UInt8) (nClaims : Nat) : List Ev × List Chal :=
+challenges each refill serves. The buffer state is `(refills so far, words left in the block)`: an
+absorb empties the buffer, so a resumed transcript starts with an empty one too. -/
+def txEvents (r : Row) (start : TxStart) (nClaims : Nat) : List Ev × List Chal :=
+  let head : List Ev := match start with
+    | .fresh proto => [absC "dsig-v2/bin-transcript" proto]
+    | .resume pos => [.abs (List.replicate pos (.c 0))]
   let open_ : List Ev :=
-    [absC "dsig-v2/bin-transcript" proto, absC "binpcs/params" (descriptor r), absD "binpcs/root0" 50,
+    head ++ [absC "binpcs/params" (descriptor r), absD "binpcs/root0" 50,
       absC "binpcs/num_claims" (le64 nClaims)] ++
     (List.range nClaims).flatMap (fun _ => [absD "binpcs/point" (40 * r.bitVars), absD "binpcs/value" 40]) ++
     (List.range nClaims).map (fun _ => absD "binpcs/lanes" (64 * 40))
@@ -236,6 +250,8 @@ structure TxPlan where
   /-- Query words reduced to `bits` bits; `0` queries when `bits = 0`. -/
   bits : Nat
   nq : Nat
+  /-- The transcript resumes a sponge given as input (`TxStart.resume`). -/
+  resume : Bool
 
 /-- The refill index of each lane (`none` for an absorb lane). -/
 def refillIdx (lanes : List Lane) : List (Lane × Option Nat) :=
@@ -244,8 +260,8 @@ def refillIdx (lanes : List Lane) : List (Lane × Option Nat) :=
     | .refill .. => (acc.1.push (l, some acc.2), acc.2 + 1)
     | .absorb _ => (acc.1.push (l, none), acc.2)) (#[], 0)).1.toList
 
-def txPlan (r : Row) (proto : List UInt8) (nClaims : Nat) : TxPlan :=
-  let (evs, chals) := txEvents r proto nClaims
+def txPlan (r : Row) (start : TxStart) (nClaims : Nat) : TxPlan :=
+  let (evs, chals) := txEvents r start nClaims
   let (s, refills) := txStream evs
   let sa := s.toArray
   let lanes := txLanes s.length refills
@@ -254,7 +270,7 @@ def txPlan (r : Row) (proto : List UInt8) (nClaims : Nat) : TxPlan :=
   let ar := txArena s.length nq
   let tbl := (refillIdx lanes).map
     (template sa ar (BitVec.ofNat 64 (2 ^ bits - 1)) (BitVec.ofNat 64 (2 ^ r.powBits - 1)) chals)
-  ⟨sa, refills, lanes, chals, tbl, ar, bits, nq⟩
+  ⟨sa, refills, lanes, chals, tbl, ar, bits, nq, match start with | .resume _ => true | .fresh _ => false⟩
 
 /-! ## 3. The program -/
 
@@ -429,18 +445,31 @@ def qSrc (ar : TxArena) (nq : Nat) : SemSrc := SP.region 2 "binpcs_queries" 1 do
   let r ← SP.callNext more selfId i1 k
   SP.mux more r i
 
-/-- The entry (region `0`): runs the transcript chain from the zero sponge, then, with `K ≤ Q`, the
-query list's chain on its length `K` (the arena's `kCell`), then `more K r` on the transcript's
-answer `r` (the rest of the verifier, `SemVmQueryPhase`, which returns the statement's cell; for the
-transcript alone `r` itself), and returns what `more` returns. -/
-def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → Nat → SP Nat := fun _ r => pure r) : SemSrc :=
+/-- The entry (region `0`): runs the transcript chain from its sponge (the zero sponge; for a
+resumed transcript the 25 words at arena cells `sp ..`, which the rest of the verifier puts in its
+statement), then, with `K ≤ Q`, the query list's chain on its length `K` (the arena's `kCell`), then
+`more sp K r` on the sponge's words, `K` and the transcript's answer `r` (the rest of the verifier,
+`SemVmQueryPhase`, which returns the statement's cell; for the transcript alone `r` itself), and
+returns what `more` returns. -/
+def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (sp : Option Nat := none)
+    (more : List Nat → Nat → Nat → SP Nat := fun _ _ r => pure r) : SemSrc :=
     SP.region 0 "binpcs_transcript_entry" 1 do
   let one ← SP.const 1#64
   let txId ← SP.const 1#64
   let qId ← SP.const 2#64
   let z ← SP.const 0#64
   let lc ← SP.const (BitVec.ofNat 64 L)
-  let r ← SP.callC one txId z lc (List.replicate 42 z)
+  let st ← match sp with
+    | none => pure []
+    | some c => do
+      let sc ← SP.const (BitVec.ofNat 64 c)
+      let mut ws : List Nat := []
+      for i in List.range 13 do
+        let ad ← if i = 0 then pure sc else SP.addK sc (BitVec.ofNat 64 i)
+        let (x, y) ← SP.consRead one ad
+        ws := ws ++ [x, y]
+      pure (ws.take 25)
+  let r ← SP.callC one txId z lc (if st.isEmpty then List.replicate 42 z else st ++ List.replicate 17 z)
   if nq = 0 then return r else
   let kc ← SP.const (BitVec.ofNat 64 ar.kCell)
   let (k, _) ← SP.consRead one kc
@@ -448,8 +477,10 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → Nat → SP Na
   let kq ← SP.ltu qc k
   SP.trapIf kq
   let _ ← SP.callC one qId z k []
-  more k r
+  more st k r
 
+/-- The transcript alone, for a fresh plan (a resumed one needs its sponge from a statement: the
+whole verifier, `SemVmQueryPhase.vpBook`). -/
 def txBook (name : String) (p : TxPlan) (ck : TxChecks := {}) : SemBook :=
   { name, hashKind := .turboShake12, rootMode := .retWord,
     srcs := [txEntrySrc p.lanes.length p.arena p.nq, txSrc p.lanes.length p.table ck] ++
@@ -491,7 +522,7 @@ def emitTxArtifacts (outDir : String) : IO Unit := do
     match shippedRow bits t with
     | none => throw (IO.userError s!"no row {name}")
     | some r =>
-      let p := txPlan r (lbl s!"binpcs-kat/{name}") nc
+      let p := txPlan r (.fresh (lbl s!"binpcs-kat/{name}")) nc
       let book := txBook s!"tx_{name}" p
       IO.FS.writeBinFile s!"{outDir}/tx_{name}.sembook" (encodeSemBook book)
       IO.FS.writeBinFile s!"{outDir}/tx_{name}.txplan" (encodeTxPlan p)

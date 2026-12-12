@@ -14,13 +14,17 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
 
-/// A known-answer case: protocol label, descriptor, root, claims `(z, v)` as bytes, proof bytes.
+/// A known-answer case: protocol label, descriptor, root, claims `(z, v)` as bytes, proof bytes;
+/// and, for an opening inside a longer transcript, the sponge it starts from (its 25 words and the
+/// byte position in the rate) instead of a fresh transcript on `proto`.
+#[derive(Clone)]
 pub(super) struct Kat {
     pub(super) proto: Vec<u8>,
     pub(super) desc: Vec<u8>,
     pub(super) root: Vec<u8>,
     pub(super) claims: Vec<(Vec<u8>, Vec<u8>)>,
     pub(super) proof: Vec<u8>,
+    pub(super) start: Option<([u64; 25], usize)>,
 }
 
 pub(super) fn kat(name: &str) -> Kat {
@@ -40,7 +44,7 @@ pub(super) fn kat_case(name: &str, case: &str) -> Kat {
             (unhex(z), unhex(v))
         }).collect()
     };
-    Kat { proto: unhex(f[2]), desc: unhex(f[3]), root: unhex(f[4]), claims, proof: unhex(f[6]) }
+    Kat { proto: unhex(f[2]), desc: unhex(f[3]), root: unhex(f[4]), claims, proof: unhex(f[6]), start: None }
 }
 
 /// The duplex of `dsig_field::Transcript`, recording the absorbed stream and its refills.
@@ -58,6 +62,12 @@ impl Duplex {
         let mut d = Duplex { st: [0; 25], pos: 0, stream: Vec::new(), buf: Vec::new(), refills: 0, forge_block: None };
         d.absorb(b"dsig-v2/bin-transcript", proto);
         d
+    }
+
+    /// The duplex resumed from a sponge at byte `pos` of its rate: the stream starts with `pos`
+    /// zero bytes (absorbing them leaves the sponge as it is), so its chunks stay the duplex's blocks.
+    fn resume(st: [u64; 25], pos: usize) -> Self {
+        Duplex { st, pos, stream: vec![0; pos], buf: Vec::new(), refills: 0, forge_block: None }
     }
 
     fn absorb_raw(&mut self, data: &[u8]) {
@@ -133,7 +143,10 @@ enum Forge {
 
 fn replay_with(k: &Kat, params: &BinPcsParams, forge: Forge) -> (Vec<u8>, Vec<Vec<u64>>) {
     let pf = BinPcsProof::from_bytes(&k.proof).expect("a proof");
-    let mut d = Duplex::new(&k.proto);
+    let mut d = match k.start {
+        Some((st, pos)) => Duplex::resume(st, pos),
+        None => Duplex::new(&k.proto),
+    };
     d.forge_block = if let Forge::Block(i) = forge { Some(i) } else { None };
     let mut out = Vec::new();
     d.absorb(b"binpcs/params", &k.desc);
