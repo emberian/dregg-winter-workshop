@@ -2524,8 +2524,8 @@ impl dsig_field::Field for BinExt {
 
 impl dsig_field::FromXof for BinExt {
     #[inline]
-    fn from_transcript(transcript: &mut dsig_field::Transcript) -> Self {
-        BinExt([(); 5].map(|_| transcript.challenge()))
+    fn from_channel<C: dsig_field::WordChannel + ?Sized>(channel: &mut C) -> Self {
+        BinExt([(); 5].map(|_| GF2_64(channel.draw_word())))
     }
 }
 

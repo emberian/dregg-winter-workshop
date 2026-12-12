@@ -45,4 +45,4 @@ pub use duplex::Duplex;
 pub use ext5::Ext5;
 pub use field::{Field, FromXof};
 pub use fp::Fp;
-pub use transcript::Transcript;
+pub use transcript::{Transcript, WordChannel};

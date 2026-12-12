@@ -265,8 +265,8 @@ impl dsig_field::Field for GF2_64 {
 
 impl dsig_field::FromXof for GF2_64 {
     #[inline]
-    fn from_transcript(transcript: &mut dsig_field::Transcript) -> Self {
-        GF2_64(transcript.next_u64())
+    fn from_channel<C: dsig_field::WordChannel + ?Sized>(channel: &mut C) -> Self {
+        GF2_64(channel.draw_word())
     }
 }
 

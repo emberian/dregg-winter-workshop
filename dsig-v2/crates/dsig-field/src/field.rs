@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::ext5::Ext5;
 use crate::fp::Fp;
-use crate::transcript::Transcript;
+use crate::transcript::WordChannel;
 
 /// A finite field supporting multilinear folding, univariate interpolation, and sumcheck.
 pub trait Field:
@@ -145,9 +145,10 @@ pub trait Field:
     fn absorb_bytes(&self, sponge: &mut crate::keccak::Sponge);
 }
 
-/// A challenge value squeezable uniformly from a Fiat–Shamir [`Transcript`].
+/// A challenge value drawn uniformly from a Fiat–Shamir transcript, through the words it draws
+/// ([`WordChannel::draw_word`]), so the same sampling serves both transcripts.
 pub trait FromXof: Sized {
-    fn from_transcript(transcript: &mut Transcript) -> Self;
+    fn from_channel<C: WordChannel + ?Sized>(channel: &mut C) -> Self;
 }
 
 impl Field for Fp {
@@ -189,9 +190,15 @@ impl Field for Fp {
 }
 
 impl FromXof for Fp {
+    /// Rejection sampling on 61-bit words.
     #[inline]
-    fn from_transcript(transcript: &mut Transcript) -> Self {
-        transcript.challenge_fp()
+    fn from_channel<C: WordChannel + ?Sized>(channel: &mut C) -> Self {
+        loop {
+            let v = channel.draw_word() & ((1 << 61) - 1);
+            if v < crate::fp::P {
+                return Fp::from_canonical(v).unwrap();
+            }
+        }
     }
 }
 
@@ -240,8 +247,8 @@ impl Field for Ext5 {
 
 impl FromXof for Ext5 {
     #[inline]
-    fn from_transcript(transcript: &mut Transcript) -> Self {
-        transcript.challenge_ext()
+    fn from_channel<C: WordChannel + ?Sized>(channel: &mut C) -> Self {
+        Ext5([(); 5].map(|_| Fp::from_channel(channel)))
     }
 }
 
