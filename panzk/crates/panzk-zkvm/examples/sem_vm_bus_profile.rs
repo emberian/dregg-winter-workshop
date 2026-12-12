@@ -121,6 +121,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
 
     dsig_field::par::trace_reset();
     if zk {
+        zk_table_report(prog, exec);
         let t0 = Instant::now();
         let proof = prog.prove_zk(exec, BinZkProfile::Everyday80, [0x5a; 32]).expect("prove zk");
         let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -151,6 +152,45 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     println!("digest {}", hex(&dsig_field::keccak::keccak256(&proof.to_bytes())));
     println!("prove {prove_ms:.1} ms, verify {verify_ms:.1} ms");
     print_par_trace();
+}
+
+/// The hiding table: its segments, and how much of it is witness, blinding and padding. A word-ops
+/// segment (`entry`, `r<k>`, `keccak`) is half witness (`b = 0`) and half blinding (`b = 1`); a
+/// `*_blind` segment is blinding; every other segment is witness; the rest of the table is padding.
+/// The hiding table is committed whole (no tiling), and the spine doubles it with a `b = 1` half
+/// that is zero past its sparse prefix.
+fn zk_table_report(prog: &SemVmProgram, exec: &SemExecution) {
+    let layout = prog.zk_layout(exec).expect("zk layout");
+    let total = 1u64 << layout.bit_vars();
+    let (mut data, mut blind) = (0u64, 0u64);
+    for s in layout.segments() {
+        let bits = 1u64 << s.vars;
+        let word_ops = s.name == "entry" || s.name == "keccak" || (s.name.starts_with('r') && s.name[1..].parse::<usize>().is_ok());
+        if word_ops {
+            data += bits / 2;
+            blind += bits / 2;
+        } else if s.name.ends_with("_blind") {
+            blind += bits;
+        } else {
+            data += bits;
+        }
+    }
+    let pct = |x: u64| 100.0 * x as f64 / total as f64;
+    println!(
+        "zk table 2^{} bits: witness {} ({:.1}%), blinding {} ({:.1}%), padding {} ({:.1}%)",
+        layout.bit_vars(),
+        data,
+        pct(data),
+        blind,
+        pct(blind),
+        total - data - blind,
+        pct(total - data - blind)
+    );
+    let mut segs: Vec<(String, u64)> = layout.segments().iter().map(|s| (s.name.clone(), 1u64 << s.vars)).collect();
+    segs.sort_by(|a, b| b.1.cmp(&a.1));
+    for (name, bits) in &segs {
+        println!("  zk seg {:<10} {:>10} bits  {:>5.1}%", name, bits, pct(*bits));
+    }
 }
 
 fn print_par_trace() {
