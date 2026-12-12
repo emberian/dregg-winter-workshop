@@ -299,3 +299,62 @@ Rust-specialized `residual_outputs` is not checked against the Lean `slbc_bytes`
 output arity), V2-9 (`statement_bytes` binds the Rust re-encoding of a WPRG, not the pinned Lean
 bytes) and S-5 (Rust's leg matching in cut elimination is stricter than `stepOk`). V2-1, V2-2 and
 V2-7 are documentation in files the region-book lane is editing.
+
+## Found 2026-12-11 and 2026-12-12 — recorded, not yet decided
+
+Found by the lanes of those two days while doing other work. Each line: what differs, where, and
+which side is stronger. None is fixed unless it says so.
+
+**Consensus (layerless spine)**
+
+* **S-10: the work ticket's content binding.** Rust refuses a checkpoint whose `tx_root` is not
+  bound to the block's own content (`verify_dpwt_checkpoint_block_with_content`,
+  `hfhss/crates/dark-pouw/src/chain.rs`; rule `F11-POW-F2`, added in `f686f121` / `2e26d596`).
+  Lean's `verifyDpwtCheckpoint` (`PanZk/Layerless/DpwtForkChoice.lean`) checks
+  `cp.txRoot = HSigma tip nextH requiredTarget jobId payloadDigest minerPk`, with no content
+  argument. Rust is strictly stronger. Nine tests still mined unbound tickets until `0471adc8`.
+* **S-11: the timestamp window.** `ChainState::timestamp_valid_at` caps a timestamp at
+  `min(tip_time, validator_now) + 6 * target_spacing`. Lean models no timestamp window. The rule's
+  shape (the validator's clock matters only when it reads earlier than the tip) is to be confirmed
+  by ember before it is modelled.
+
+**Hiding mode**
+
+* **Z-1: the zero-knowledge model is of an older design.** `Dsig/Crypto/ZkSpine.lean` simulates the
+  legacy slab (64 revealed lanes, two BaseFold openings, a dense blinding half). What ships
+  (`dsig-slab/src/zk.rs`) is one ZK-Ligero or coset ZK-BaseFold opening with the trace layer,
+  `p_otp` / `mu_blind`, the sparse prefix and a masked batch: no simulator. ZK-Ligero has no Lean
+  at all (its leaves are salted since `8aea725c`). `CosetZkBaseFold.lean`'s round-0 theorem leaves
+  the trace slots and `p_otp` out of the committed table.
+* **Z-2: two accounting inputs are argued, not modelled.** The hiding accounting
+  (`dsig-binfield/src/accounting.rs`, pinned by `Dsig/ConcreteSecurity/BinZkPlan.lean`) takes
+  ZK-Ligero's round bound (64) and proximity term (`2^25`) from comments. `BinZkPlan` proves the
+  arithmetic from them, nothing about Ligero.
+* Fixed: the hiding openings' and the P-256 opening's quantum levels credited all the grinding;
+  they now credit half, with the Lean restated (`955d1724`, `bae3a1c2`).
+
+**The transparent opening**
+
+* **P-1: the proximity hypothesis.** `CWYZ26_AffineBaseFoldSound` is not proved for the query phase
+  that runs (`BinPcsVerify.baseFoldOf`); the four things a proof needs are in the header of
+  `Dsig/Spine/BinPcsVerifySound.lean`. An honest member is proved for constant tables only.
+* **P-2: the model's reach.** `Dsig/Spine/BinPcsVerify.lean` agrees with `pcs.rs` on generated
+  cases (`dsig-kats`), not by proof; it does not model parameters off the plan table or the
+  external proof-of-work path; the Lean and Rust field multiplications are compared on values.
+
+**The verifier program (`PanZk/Zkvm/SemVmTranscript.lean`, `SemVmQueryPhase.lean`)**
+
+* **R-1: compiled regions to model functions.** Proved: `verify_ok_iff`, `qrun_iff_rootFromOpening`,
+  the duplex lemmas `absorb_block` / `refill_copy`. Tested, not proved: that the transcript lanes
+  compute `coins`; that a climb lane computes `qstep`; that a leaf lane computes `fill`, the leaf
+  hash and `foldFiber`; that the codeword, `W`, `sigma`, `P_low~` and claims chains compute
+  `finalCodeword`, `wEvalOf`, `sigmaOf`, `finalEvalOf`, `colsOk` and `sumcheckOk`; that the entry
+  computes `stmtDigest`. So "an accepting run means `verify` accepts" is not a theorem.
+* **R-2: coprocessors under it.** The Keccak layer protocol's soundness is not modelled (only the
+  packing identity, `Dsig/Piop/KeccakRmfe.lean`, and `PortChecks.mle_blocks` for the in-place
+  form). The field rows' Lean reaches the single-lane coprocessor, not the lane-batched one that
+  runs.
+
+**Tests that contradicted the Lean, fixed:** the grant-merge test (`9eed9176`,
+`UmemPcm.SlicesAdjacent`); the layerless-spine leg order against `ConservationKernel.WellRun`
+(`0471adc8`).
