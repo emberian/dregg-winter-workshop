@@ -60,6 +60,11 @@ is claimed on both sides (`alignedVal`).
   `KeccakInPlaceCo` rebuilds the GKR's boundary claim from the hosts' values by it, so the GKR's
   instance table is the hosts' port words, with no error term.
 
+* `shiftSummand_compress`: the shift check's summand over the compressed columns is the
+  per-column one.
+* `shiftW_bits`: the verifier's carry automaton for the shift by `s` is, on Boolean points, the
+  relation `[y = x + s]` with no overflow (`shiftW_bits_one`: the successor).
+
 ## 5. Teeth (over `Int`)
 
 `tooth_chain_holds`, `tooth_chain_breaks`, `tooth_last_enabled`, `tooth_last_zero_tuple`,
@@ -707,6 +712,119 @@ theorem mle_blocks (v : Nat → R) (rlo rhi : List R) :
 
 end Blocks
 
+section Strides
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-! ## 4c. Static links: the compressed shift check and the shift by `s`
+
+`AdjacentLinkCo` sum-checks the summand over the columns compressed first
+(`P_p = Σ_c γ_c P_pc`, `N = Σ_c γ_c N_c`): `shiftSummand_compress` says that is the per-column
+summand `shift_check_sound` is about. With `shift = s` a port of lane `u` names the record of lane
+`u + s`; the verifier's `shift_eval` is a two-state carry automaton over the bits (`shiftW`, read
+from the low bit), and `shiftW_bits` says that on Boolean points it is `[y = x + s]` with no
+overflow (`s = 1` is the successor of `succEval`). -/
+
+theorem sumTo_sub' (f g : Nat → R) : ∀ n, sumTo (fun i => sub (f i) (g i)) n = sub (sumTo f n) (sumTo g n)
+  | 0 => (LawfulCommRing.sub_self zero).symm
+  | n + 1 => by
+    simp only [sumTo]
+    rw [sumTo_sub' f g n, LawfulCommRing.add_sub_sub_comm]
+
+/-- **The compressed summand is the per-column one.** -/
+theorem shiftSummand_compress (P C : Nat) (γ μ enV : List R) (portV : List (List R)) (nextV : List R) :
+    shiftSummand P C γ μ enV portV nextV =
+      sumTo (fun p => mul (mul (μ.getD p zero) (enV.getD p zero))
+        (sub (sumTo (fun c => mul (γ.getD c zero) (nextV.getD c zero)) C)
+          (sumTo (fun c => mul (γ.getD c zero) ((portV.getD p []).getD c zero)) C))) P := by
+  unfold shiftSummand
+  apply sumTo_congr
+  intro p _
+  congr 1
+  rw [← sumTo_sub']
+  apply sumTo_congr
+  intro c _
+  exact LawfulCommRing.mul_sub _ _ _
+
+/-- The carry automaton from the low bit: the weight of the runs from carry `cin` to carry `0` past
+the last bit, bit `i` of `s` added at bit `i`. -/
+def shiftW : Nat → List R → List R → Bool → R
+  | _, [], _, cin => if cin then zero else one
+  | _, _ :: _, [], _ => zero
+  | s, x :: xs, y :: ys, cin =>
+    if (s % 2 == 1) == cin then
+      -- adds `0` or `2` at this bit: `y_i = x_i`, the carry stays `cin`
+      mul (eqBit x y) (shiftW (s / 2) xs ys cin)
+    else
+      -- adds `1`: `0 -> 1` with no carry, `1 -> 0` with a carry
+      add (mul (mul (sub one x) y) (shiftW (s / 2) xs ys false)) (mul (mul x (sub one y)) (shiftW (s / 2) xs ys true))
+
+/-- `S_s~(x, y)`: `0` when `s` does not fit the bits (Rust `shift_eval`). -/
+def shiftEval (s : Nat) (x y : List R) : R := if s < 2 ^ x.length then shiftW s x y false else zero
+
+theorem bitVal_mul (a b : Bool) : mul (bitVal a : R) (bitVal b) = bitVal (a && b) := by
+  cases a <;> cases b <;> simp [bitVal, LawfulCommRing.mul_one, LawfulCommRing.mul_zero, LawfulCommRing.zero_mul]
+
+theorem one_sub_bitVal (a : Bool) : sub one (bitVal a : R) = bitVal (!a) := by
+  cases a <;> simp [bitVal, LawfulCommRing.sub_self, LawfulCommRing.sub_zero]
+
+theorem eqBit_bitVal (a b : Bool) : eqBit (bitVal a : R) (bitVal b) = bitVal (a == b) := by
+  unfold eqBit
+  rw [one_sub_bitVal, one_sub_bitVal, bitVal_mul, bitVal_mul]
+  cases a <;> cases b <;> simp [bitVal, LawfulCommRing.add_zero, LawfulCommRing.zero_add]
+
+theorem bitVal_add_excl (a b : Bool) (h : ¬ (a ∧ b)) : add (bitVal a : R) (bitVal b) = bitVal (a || b) := by
+  cases a <;> cases b <;> simp_all [bitVal, LawfulCommRing.add_zero, LawfulCommRing.zero_add]
+
+/-- **On Boolean points the automaton is the shift relation**: from carry `cin`, `y = x + s mod 2^n
++ cin` with no overflow. -/
+theorem shiftW_bits : ∀ (n x y s : Nat) (cin : Bool), x < 2 ^ n → y < 2 ^ n →
+    shiftW s ((bitsOf n x).map bitVal : List R) ((bitsOf n y).map bitVal) cin =
+      bitVal (decide (y = x + s % 2 ^ n + cin.toNat))
+  | 0, x, y, s, cin, hx, hy => by
+    have : x = 0 := by simpa using hx
+    have : y = 0 := by simpa using hy
+    subst_vars
+    cases cin <;> simp [shiftW, bitsOf, bitVal, Nat.mod_one]
+  | n + 1, x, y, s, cin, hx, hy => by
+    have hx' : x / 2 < 2 ^ n := by rw [Nat.pow_succ] at hx; omega
+    have hy' : y / 2 < 2 ^ n := by rw [Nat.pow_succ] at hy; omega
+    have hs : s % 2 ^ (n + 1) = s % 2 + 2 * (s / 2 % 2 ^ n) := by
+      rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul]
+    simp only [bitsOf, List.map_cons, shiftW]
+    have ih := fun c => shiftW_bits n (x / 2) (y / 2) (s / 2) c hx' hy'
+    rw [ih, ih, ih]
+    have hP : 0 < 2 ^ n := Nat.two_pow_pos n
+    generalize hq : s / 2 % 2 ^ n = q at hs
+    have hq' : q < 2 ^ n := by rw [← hq]; exact Nat.mod_lt _ hP
+    rw [hs]
+    split
+    · rename_i hc
+      rw [eqBit_bitVal, bitVal_mul]
+      congr 1
+      rw [Bool.eq_iff_iff]
+      rcases Nat.mod_two_eq_zero_or_one x with h1 | h1 <;>
+      rcases Nat.mod_two_eq_zero_or_one y with h2 | h2 <;>
+      rcases Nat.mod_two_eq_zero_or_one s with h3 | h3 <;>
+      cases cin <;> simp [h1, h2, h3, Bool.toNat] at hc ⊢ <;> omega
+    · rename_i hc
+      rw [one_sub_bitVal, one_sub_bitVal, bitVal_mul, bitVal_mul, bitVal_mul, bitVal_mul,
+        bitVal_add_excl _ _ (by intro ⟨h1, h2⟩; simp at h1 h2; omega)]
+      congr 1
+      rw [Bool.eq_iff_iff]
+      rcases Nat.mod_two_eq_zero_or_one x with h1 | h1 <;>
+      rcases Nat.mod_two_eq_zero_or_one y with h2 | h2 <;>
+      rcases Nat.mod_two_eq_zero_or_one s with h3 | h3 <;>
+      cases cin <;> simp [h1, h2, h3, Bool.toNat] at hc ⊢ <;> omega
+
+/-- The successor is the shift by `1`. -/
+theorem shiftW_bits_one (n x y : Nat) (hx : x < 2 ^ n) (hy : y < 2 ^ n) (hn : 1 < 2 ^ n) :
+    shiftW 1 ((bitsOf n x).map bitVal : List R) ((bitsOf n y).map bitVal) false = bitVal (decide (y = x + 1)) := by
+  rw [shiftW_bits n x y 1 false hx hy, Nat.mod_eq_of_lt hn]
+  rfl
+
+end Strides
+
 section Teeth
 
 /-- Records `(5), (9)`. -/
@@ -785,6 +903,18 @@ theorem tooth_mle_blocks_offset :
     mle (fun i => ((i : Int) + 1)) [5, 7] ≠ mle (fun k => mle (fun u => ((k + u : Nat) : Int) + 1) [5]) [7] := by
   decide
 
+/-- **Tooth (satisfiable instance): `3 + 3 = 6` on three bits**, and the automaton says so. -/
+theorem tooth_shift_holds : shiftW 3 ((bitsOf 3 3).map bitVal : List Int) ((bitsOf 3 6).map bitVal) false = 1 := by
+  decide
+
+/-- **Tooth: another stride is refused**: `6` is not `3 + 2`. -/
+theorem tooth_shift_other_stride : shiftW 2 ((bitsOf 3 3).map bitVal : List Int) ((bitsOf 3 6).map bitVal) false = 0 := by
+  decide
+
+/-- **Tooth: no wrap**: `6 + 3 = 9` does not fit three bits, so `y = 1` is not reached. -/
+theorem tooth_shift_no_wrap : shiftW 3 ((bitsOf 3 6).map bitVal : List Int) ((bitsOf 3 1).map bitVal) false = 0 := by
+  decide
+
 end Teeth
 
 #assert_std_axioms shift_link_rejects shift_link_rejects_next shift_link_rejects_last
@@ -794,5 +924,7 @@ end Teeth
 #assert_std_axioms tooth_chain_holds tooth_chain_breaks tooth_last_enabled tooth_last_zero_tuple
   tooth_aligned_swapped
 #assert_std_axioms foldAll_append foldAll_shift mle_blocks tooth_mle_blocks_instance tooth_mle_blocks_offset
+#assert_std_axioms shiftSummand_compress shiftW_bits shiftW_bits_one tooth_shift_holds tooth_shift_other_stride
+  tooth_shift_no_wrap
 
 end PanZk.Zkvm.PortChecks
