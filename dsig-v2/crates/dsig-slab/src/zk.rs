@@ -28,6 +28,11 @@
 //!   `m~(ρ) + p_otp = mu_blind` (via Frigo–shelat trace bit-packing) AND
 //!   `W_batch(ρ) * p_otp + ρ_batch * mask_batch(ρ) = sc_final + W_batch(ρ) * mu_blind` together
 //!   with all coprocessor mask queries in ONE single `ZkTraceBitPcs` opening.
+//! * **Coprocessors with one implementation** ([`crate::hidden::Coprocessor`], run with
+//!   [`ZkSlabProver::run_hidden`]): the coprocessor's transparent prover and verifier, with every
+//!   field element it sends under a one-time pad that is a slot of the same mask bank, its checks
+//!   as linear queries on the bank, and its claims' values hidden ([`Blinding::Pad`]). Such a
+//!   coprocessor has no blinding rows and reads only the data half.
 
 use dsig_binfield::ext::dot2_shared_lhs;
 use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table};
@@ -40,7 +45,7 @@ use dsig_binfield::zk_ligero::{
     self, BinZkProfile, LigeroRoot, TraceLinearQuery, ZkLigeroCommitment, ZkLigeroError, ZkTraceCommitment,
     ZkTraceParams, ZkTraceProof, ZkTraceState,
 };
-use dsig_binfield::zk_masks::{MaskBank, MaskLayout, sumcheck_queries};
+use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::keccak::{DIGEST_BYTES, DIGEST32_BYTES};
@@ -48,6 +53,7 @@ use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+use crate::hidden::{Coprocessor, Hid, HiddenProof, Recorder, Tx};
 use crate::layout::Layout;
 
 const LABEL_STATEMENT: &[u8] = b"dsig-spine/zk/statement";
@@ -81,9 +87,13 @@ pub enum Blinding {
     Segment { coord: usize, span: core::ops::Range<usize> },
     /// By the table's sparse `b = 1` blinding prefix.
     Table,
+    /// The value is never revealed: the claim is `m~(point) = value + sum_i coeff_i bank[slot_i]`,
+    /// with `value` the public part and the bank's slots one-time pads ([`crate::hidden`]).
+    Pad(Vec<(usize, BinExt)>),
 }
 
-/// `m~(point) = value` on the whole table (`point.len() = data vars + 1`), with how it is hidden.
+/// `m~(point) = value` on the whole table (`point.len() = data vars + 1`), with how it is hidden
+/// (for [`Blinding::Pad`], `value` is the public part of the claimed value).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkClaim {
     pub point: Vec<BinExt>,
@@ -174,7 +184,10 @@ pub enum ZkSlabError<E> {
     BlindingReused,
     /// A claim's blinding condition fails at its point.
     Blinding,
-    /// The coprocessor used a different number of masks or queries than it declared.
+    /// The coprocessor used a different number of masks or queries than it declared. For a
+    /// hiding run ([`ZkSlabProver::run_hidden`]): it did not have its declared shape, or a check
+    /// on public values failed; for its prover also: the witness fails one of the coprocessor's
+    /// checks, or the replayed verifier's claims are not the prover's.
     Masks,
     Batch,
     Bit(zk_bitpcs::ZkBitError),
@@ -345,7 +358,7 @@ pub fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
             }
             Ok(Some(fixed))
         }
-        Blinding::Table => Ok(None),
+        Blinding::Table | Blinding::Pad(_) => Ok(None),
     }
 }
 
@@ -635,6 +648,26 @@ fn batch_value(claims: &[ZkClaim], eta: BinExt) -> BinExt {
     claims.iter().rev().fold(BinExt::ZERO, |acc, claim| acc * eta + claim.value)
 }
 
+/// The hidden part of the batched claim: `sum_i eta^i` times claim `i`'s pads ([`Blinding::Pad`]).
+fn batch_pads(claims: &[ZkClaim], eta: BinExt) -> Vec<(usize, BinExt)> {
+    let mut acc = Hid::from(BinExt::ZERO);
+    let mut pow = BinExt::ONE;
+    for c in claims {
+        if let Blinding::Pad(terms) = &c.blind {
+            acc = acc + Hid { c: BinExt::ZERO, terms: terms.clone() } * pow;
+        }
+        pow *= eta;
+    }
+    acc.terms
+}
+
+/// What a degree-2 sumcheck's reduced claim carries of its initial claim: each round's next claim
+/// is `p(r) = L_1(r) (claim - p(0)) + ...`, so the initial claim enters with `prod_k L_1(r_k)`.
+fn batch_carry(point: &[BinExt]) -> BinExt {
+    let unit = [BinExt::ZERO, BinExt::ONE, BinExt::ZERO];
+    point.iter().fold(BinExt::ONE, |acc, &r| acc * dsig_field::poly::interpolate_at(&unit, r))
+}
+
 /// Masked degree-2 batching sumcheck proof that keeps `mask_batch(rho)` hidden (never revealing
 /// individual `mask_evals`): the verifier combines `W_batch(rho) * p_otp + rho_batch * mask_batch(rho)
 /// == sc_final + W_batch(rho) * mu_blind` into one linear query on the unified commitment.
@@ -650,8 +683,11 @@ impl BatchSumcheckProof {
     }
 }
 
+/// `claim` is the public part of the batched claim (absorbed); `hidden` its hidden part, which the
+/// round polynomials' true sum includes.
 fn prove_batch_sumcheck(
     claim: BinExt,
+    hidden: BinExt,
     witness: &mut impl RoundOracle,
     mask: &Char2Mask,
     label: &[u8],
@@ -662,7 +698,7 @@ fn prove_batch_sumcheck(
     t.absorb_ext(b"zk-sumcheck/claim", &[claim]);
     t.absorb_ext(b"zk-sumcheck/mask-sum", &[mask_sum]);
     let rho_batch = t.challenge_ext();
-    let mut running = claim + rho_batch * mask_sum;
+    let mut running = claim + hidden + rho_batch * mask_sum;
     let mut mp = zk_sumcheck::MaskedProver::new(mask, rho_batch);
     let mut rounds = Vec::with_capacity(n);
     let mut point = Vec::with_capacity(n);
@@ -709,6 +745,9 @@ fn verify_batch_sumcheck(
 }
 
 /// Build the single linear query `w_rho * p_otp + rho_batch * mask_batch(rho) = sc_final + w_rho * mu_blind`.
+/// With hidden claims ([`Blinding::Pad`]), `sc_final` is the reduced claim of the public part and
+/// the query gains `carry * pads`, the hidden part as the sumcheck carries it ([`batch_carry`]).
+#[allow(clippy::too_many_arguments)]
 fn batch_otp_mask_query(
     batch_layout: &MaskLayout,
     rho: &[BinExt],
@@ -716,6 +755,7 @@ fn batch_otp_mask_query(
     w_rho: BinExt,
     sc_final: BinExt,
     mu_blind: BinExt,
+    pads: &[(usize, BinExt)],
 ) -> TraceLinearQuery {
     let n = rho.len();
     debug_assert_eq!(batch_layout.offsets.len(), n);
@@ -735,6 +775,10 @@ fn batch_otp_mask_query(
             pow *= rho[k];
         }
         prefix *= rho[k];
+    }
+    if !pads.is_empty() {
+        let carry = batch_carry(rho);
+        mask_terms.extend(pads.iter().map(|&(slot, k)| (slot, carry * k)));
     }
     TraceLinearQuery {
         p_otp_coeff: w_rho,
@@ -976,6 +1020,18 @@ impl ZkSlabOpening {
     }
 }
 
+/// A hiding run's claims on the data half as claims on the whole table: the blinding coordinate
+/// is `0`, the public part of each value is the claim's `value` and its pads its blinding.
+fn pad_claims(hidden: Vec<(Vec<BinExt>, Hid)>) -> Vec<ZkClaim> {
+    hidden
+        .into_iter()
+        .map(|(mut point, v)| {
+            point.push(BinExt::ZERO);
+            ZkClaim { point, value: v.c, blind: Blinding::Pad(v.terms) }
+        })
+        .collect()
+}
+
 /// Total number of `BinExt` mask slots required by all coprocessors plus the batching sumcheck.
 fn total_mask_slots(shapes: &[Vec<Vec<usize>>], table_vars: usize) -> usize {
     let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
@@ -1029,6 +1085,8 @@ pub struct ZkSlabProver {
     next: usize,
     claims: Vec<ZkClaim>,
     queries: Vec<(MaskLayout, MaskQueries)>,
+    /// The linear queries of the hiding runs ([`ZkSlabProver::run_hidden`]).
+    sparse: Vec<SparseQuery>,
 }
 
 impl ZkSlabProver {
@@ -1186,7 +1244,59 @@ impl ZkSlabProver {
             next: 0,
             claims: Vec::new(),
             queries: Vec::new(),
+            sparse: Vec::new(),
         })
+    }
+
+    /// Run the next coprocessor in the hiding mode of [`crate::hidden`]: its transparent prover
+    /// with every field element it sends padded by a slot of the mask bank (the shape it was
+    /// committed with is [`crate::hidden::HiddenShape::mask_shape`]), then its verifier replayed
+    /// on the padded proof to collect the linear queries and to send the products' messages. The
+    /// coprocessor reads the data half only and its claims' values stay hidden
+    /// ([`Blinding::Pad`]). Tiled layouts are refused (a hiding table is committed whole).
+    pub fn run_hidden<C: Coprocessor>(
+        &mut self,
+        c: &C,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<HiddenProof<C::Proof>, ZkSlabError<C::Error>> {
+        let shape = c.hidden_shape(&self.layout);
+        let masks = self.masks.get(self.next).ok_or(ZkSlabError::Masks)?;
+        let [(mask, at)] = masks.as_slice() else { return Err(ZkSlabError::Masks) };
+        if mask.polys.len() != 1 || mask.polys[0].len() != shape.slots().max(1) || self.layout.is_tiled() {
+            return Err(ZkSlabError::Masks);
+        }
+        let (pads, base) = (mask.polys[0].as_slice(), at.offsets[0]);
+        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        let start = crate::slab::Span::now();
+        let mut replay = t.clone();
+        let bits = crate::slab::Bits { layout: &self.layout, words: &self.data_words };
+        let mut tx = Tx::padded(t, &pads[..shape.sends]);
+        let (inner, true_claims) = c.prove_in(&bits, rng, &mut tx).map_err(ZkSlabError::Coprocessor)?;
+        if !tx.used_exactly(shape.sends) {
+            return Err(ZkSlabError::Masks);
+        }
+        let mut rec = Recorder::prover(base, shape, pads);
+        let hidden = c.verify_in(&self.layout, &inner, &mut rec, &mut replay).map_err(ZkSlabError::Coprocessor)?;
+        let same = hidden.len() == true_claims.len()
+            && hidden.iter().zip(&true_claims).all(|((z, v), (tz, tv))| z == tz && v.eval(|s| pads[s - base]) == *tv);
+        if !same {
+            return Err(ZkSlabError::Masks);
+        }
+        let ((products, cross, opened), queries) = rec.seal_prover(t).ok_or(ZkSlabError::Masks)?;
+        // A check that fails of the committed pads is a check the witness fails: no proof.
+        if queries.iter().any(|q| self.bank.evaluate(q) != q.value) {
+            return Err(ZkSlabError::Masks);
+        }
+        if crate::slab::trace_enabled() {
+            crate::slab::trace(core::any::type_name::<C>(), start, format_args!("+{} hidden claims, {} slots", hidden.len(), shape.slots()));
+        }
+        let claims = pad_claims(hidden);
+        check_claims(&claims, self.layout.bit_vars() + 1)?;
+        self.sparse.extend(queries);
+        self.claims.extend(claims);
+        self.next += 1;
+        Ok(HiddenProof { inner, products, cross, opened })
     }
 
     /// Run the next coprocessor.
@@ -1224,9 +1334,13 @@ impl ZkSlabProver {
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
+        let pads = batch_pads(&self.claims, eta);
+        let hidden = pads.iter().fold(BinExt::ZERO, |acc, &(slot, k)| acc + k * self.bank.values[slot]);
         let mut oracle = BatchOracle::new(&self.data_words, &self.blind_prefix, &self.claims, eta);
-        let (batch, rho, rho_batch, sc_final) =
-            prove_batch_sumcheck(h, &mut oracle, &self.batch_mask.0, LABEL_BATCH, t);
+        let (batch, rho, rho_batch, sc_true) =
+            prove_batch_sumcheck(h, hidden, &mut oracle, &self.batch_mask.0, LABEL_BATCH, t);
+        // The verifier's reduced claim is that of the public part.
+        let sc_final = if pads.is_empty() { sc_true } else { sc_true + batch_carry(&rho) * hidden };
         let mu = oracle.final_m();
         drop(oracle);
         let p_otp = self.pcs_state.p_otp();
@@ -1253,7 +1367,8 @@ impl ZkSlabProver {
                 extra.push(TraceLinearQuery::from(sq));
             }
         }
-        let batch_q = batch_otp_mask_query(&self.batch_mask.1, &rho, rho_batch, w_rho, sc_final, mu_blind);
+        extra.extend(self.sparse.iter().cloned().map(TraceLinearQuery::from));
+        let batch_q = batch_otp_mask_query(&self.batch_mask.1, &rho, rho_batch, w_rho, sc_final, mu_blind, &pads);
         debug_assert_eq!(
             (batch_q.p_otp_coeff * p_otp)
                 ^ batch_q
@@ -1357,6 +1472,8 @@ pub struct ZkSlabVerifier {
     next: usize,
     claims: Vec<ZkClaim>,
     queries: Vec<(MaskLayout, MaskQueries)>,
+    /// The linear queries of the hiding runs ([`ZkSlabVerifier::run_hidden`]).
+    sparse: Vec<SparseQuery>,
 }
 
 impl ZkSlabVerifier {
@@ -1421,6 +1538,7 @@ impl ZkSlabVerifier {
             next: 0,
             claims: Vec::new(),
             queries: Vec::new(),
+            sparse: Vec::new(),
         }
     }
 
@@ -1518,6 +1636,33 @@ impl ZkSlabVerifier {
         Ok(())
     }
 
+    /// Verify the next coprocessor's hiding run ([`ZkSlabProver::run_hidden`]): its verifier on
+    /// hidden values. Its checks are linear queries on the mask bank; none of them is established
+    /// before `finish*` returns `Ok`.
+    pub fn run_hidden<C: Coprocessor>(
+        &mut self,
+        c: &C,
+        proof: &HiddenProof<C::Proof>,
+        t: &mut BinTranscript,
+    ) -> Result<(), ZkSlabError<C::Error>> {
+        let shape = c.hidden_shape(&self.layout);
+        let layouts = self.bank_layouts.get(self.next).ok_or(ZkSlabError::Masks)?;
+        if self.shapes[self.next] != shape.mask_shape() || self.layout.is_tiled() {
+            return Err(ZkSlabError::Masks);
+        }
+        let base = layouts[0].offsets[0];
+        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        let mut rec = Recorder::verifier(base, shape, &proof.products);
+        let hidden = c.verify_in(&self.layout, &proof.inner, &mut rec, t).map_err(ZkSlabError::Coprocessor)?;
+        let queries = rec.seal_verifier(&proof.cross, &proof.opened, t).ok_or(ZkSlabError::Masks)?;
+        let claims = pad_claims(hidden);
+        check_claims(&claims, self.layout.bit_vars() + 1)?;
+        self.sparse.extend(queries);
+        self.claims.extend(claims);
+        self.next += 1;
+        Ok(())
+    }
+
     fn prepare_finish(
         &self,
         batch: &BatchSumcheckProof,
@@ -1556,6 +1701,7 @@ impl ZkSlabVerifier {
                 extra.push(TraceLinearQuery::from(sq));
             }
         }
+        extra.extend(self.sparse.iter().cloned().map(TraceLinearQuery::from));
         extra.push(batch_otp_mask_query(
             &self.batch_layout,
             &rho,
@@ -1563,6 +1709,7 @@ impl ZkSlabVerifier {
             w_rho,
             sc_final,
             mu_blind,
+            &batch_pads(&self.claims, eta),
         ));
         Ok((bit_vars, blind_words, rho, extra))
     }
@@ -1670,6 +1817,10 @@ macro_rules! impl_hiding_proof {
         )+
     };
 }
+
+impl<P> hiding_seal::Sealed for HiddenProof<P> {}
+/// A coprocessor's proof from [`ZkSlabProver::run_hidden`]: every field element in it is padded.
+impl<P> HidingProof for HiddenProof<P> {}
 
 /// Compile-time assertion that `P` is a [`HidingProof`]: `const _: () = assert_hiding::<P>();`.
 pub const fn assert_hiding<P: HidingProof + ?Sized>() {}

@@ -77,6 +77,7 @@ use dsig_field::poly::{eq_eval, eq_table, fold};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{pair_products, prove_multivariate_with, transcript_channel, verify_rounds};
 
+use crate::hidden::{self, Algebra, Plain, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::wiring::codec::{Reader, Writer};
@@ -425,15 +426,17 @@ struct Coins {
 /// The claims on one segment of `vars` variables that share the values `shared` of the block of
 /// variables `lo .. lo + shared.len()`. Each claim gives the other variables (the `lo` below the
 /// block, then those above it) and a value.
-pub(crate) struct SegClaims {
+pub(crate) struct SegClaims<V = BinExt> {
     pub(crate) seg: SegId,
     pub(crate) vars: usize,
     pub(crate) lo: usize,
     pub(crate) shared: Vec<BinExt>,
-    pub(crate) claims: Vec<(Vec<BinExt>, BinExt)>,
+    /// The values are the verifier's ([`crate::hidden::Algebra::V`]): field elements in the
+    /// transparent mode.
+    pub(crate) claims: Vec<(Vec<BinExt>, V)>,
 }
 
-impl SegClaims {
+impl<V: Val> SegClaims<V> {
     fn free_vars(&self) -> usize {
         self.vars - self.shared.len()
     }
@@ -469,8 +472,8 @@ impl SegClaims {
         })
     }
 
-    fn target(&self, beta: BinExt) -> BinExt {
-        self.claims.iter().rev().fold(BinExt::ZERO, |acc, (_, v)| (acc * beta) ^ *v)
+    fn target(&self, beta: BinExt) -> V {
+        self.claims.iter().rev().fold(V::from(BinExt::ZERO), |acc, (_, v)| acc * beta + v.clone())
     }
 }
 
@@ -937,29 +940,42 @@ impl PointerLinkCo {
 
     /// `m`: the segment's [`fold_shared`] at the claims' shared block, when the caller has it.
     pub(crate) fn prove_batch(table: &Bits<'_>, g: &SegClaims, m: Option<Vec<BinExt>>, t: &mut BinTranscript) -> (ClaimBatchProof, Claim) {
-        let beta = t.challenge_ext();
+        Self::prove_batch_in(table, g, m, &mut Tx::plain(t))
+    }
+
+    /// [`Self::prove_batch`] on a channel ([`crate::hidden`]): the rounds and the value are sent
+    /// through `tx`, and the proof carries them as sent. The claim's value is the true one.
+    pub(crate) fn prove_batch_in(table: &Bits<'_>, g: &SegClaims, m: Option<Vec<BinExt>>, tx: &mut Tx<'_>) -> (ClaimBatchProof, Claim) {
+        let beta = tx.t().challenge_ext();
         let m = m.unwrap_or_else(|| fold_shared(table.segment(g.seg), g.vars, g.lo, &g.shared));
         let mut rounds = Vec::with_capacity(g.free_vars());
-        let (x, fin) = prove_multivariate_with(
-            vec![g.weights(beta), m],
-            2,
-            |v: &[BinExt]| v[0] * v[1],
-            transcript_channel(t.inner_mut(), LABEL_BATCH, &mut rounds),
-        );
-        t.absorb_ext(LABEL_BATCH_FINAL, &[fin[1]]);
+        let (x, fin) =
+            prove_multivariate_with(vec![g.weights(beta), m], 2, |v: &[BinExt]| v[0] * v[1], tx.rounds(LABEL_BATCH, &mut rounds));
+        let value = tx.send(LABEL_BATCH_FINAL, &[fin[1]])[0];
         let claim = (table.layout.lift(g.seg, &g.point(&x)), fin[1]);
-        (ClaimBatchProof { rounds, value: fin[1] }, claim)
+        (ClaimBatchProof { rounds, value }, claim)
     }
 
     pub(crate) fn verify_batch(layout: &Layout, g: &SegClaims, b: &ClaimBatchProof, t: &mut BinTranscript) -> Result<Claim, PointerLinkError> {
+        Self::verify_batch_in(&mut Plain, layout, g, b, t)
+    }
+
+    /// [`Self::verify_batch`] in the mode of `a` ([`crate::hidden`]).
+    pub(crate) fn verify_batch_in<A: Algebra>(
+        a: &mut A,
+        layout: &Layout,
+        g: &SegClaims<A::V>,
+        b: &ClaimBatchProof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<BinExt>, A::V), PointerLinkError> {
         let beta = t.challenge_ext();
-        let (x, reduced) =
-            verify_rounds(t.inner_mut(), LABEL_BATCH, g.target(beta), &b.rounds, g.free_vars(), 2).ok_or(PointerLinkError::ProofShape)?;
-        t.absorb_ext(LABEL_BATCH_FINAL, &[b.value]);
-        if reduced != g.weight_eval(beta, &x) * b.value {
+        let (x, reduced) = hidden::verify_rounds(a, t, LABEL_BATCH, g.target(beta), &b.rounds, g.free_vars(), 2)
+            .ok_or(PointerLinkError::ProofShape)?;
+        let value = a.recv(t, LABEL_BATCH_FINAL, &[b.value]).remove(0);
+        if !a.zero(reduced + value.clone() * g.weight_eval(beta, &x)) {
             return Err(PointerLinkError::BatchFinal);
         }
-        Ok((layout.lift(g.seg, &g.point(&x)), b.value))
+        Ok((layout.lift(g.seg, &g.point(&x)), value))
     }
 }
 
