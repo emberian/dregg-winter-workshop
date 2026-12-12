@@ -937,3 +937,271 @@ coefficient per fold, and the pads' `kappa` bound re-derived for the `F + 1`-var
 polynomial); the HVZK simulator must sample `(e0, e1)` consistently with the masked weight; the
 prover moves to coefficient form exactly as here; `accounting` already has the bound. Its query
 counts would fall as these did; its Lean (`zkBitPcs_opening_sound`) moves like the transparent one.
+
+## 11. Binding to a list: charge it, or pin one member (study, lane LIST-ACCOUNTING, 2026-12-12)
+
+Inside the Johnson radius (section 10) the committed word is close to a list of polynomials, so an
+opening binds the commitment to a list. Two ways to live with it, evaluated for the owner's choice:
+**A**, charge the list size `l` in the accounting, rigorously, across a whole proof; **B**, an
+out-of-domain sample after the root that pins one member. Labels: [C] counted from the code or
+computed exactly, [E] estimated, [R] read. Scripts and outputs:
+`/private/tmp/claude-501/s/490505705692/scratchpad/lane-list-accounting/{rows,ood,consumers}.py`
+and their `.txt`.
+
+| | A: charge the list, rigorously | B: one OOD sample |
+|---|---|---|
+| security margin | unchanged at every row: the query round binds (classical rbr 192.03-193.16 bits, envelope 128.03-129.16; QROM rbr 264.38-265.21, envelope 128.03-128.87) [C]. The consumers' terms times `l`: per proof `2^-304.7` (`tree 13`), `2^-302.5` (`merkle 4096`), `2^-300.8` (verifier program, c27) as a sum; `<= 2^-307.8` per round, 43 bits under the QROM round-by-round level [E] | unchanged at every row: under B's accounting all 104 rows keep their query counts [C]. Adds the OOD term `C(l,2) w / q`, `<= 2^-303.1` at every row [C]; the consumers' terms lose `l`: `2^-309.7`, `2^-308.7`, `2^-306.3` [E] |
+| proof bytes | 0 | +40 B per commitment (one `GF(2^320)` value): +40 B per slab proof, +80 B for the BitZ bridge's two tables [C] |
+| prover | 0 | `<p, z'^c>` over the `2^w` coefficients (`2^w` `GF(2^320) x GF(2^64)` products) and one more weight table in the first round, at most one claim's share of the opening; at `2^27` under ~10 ms of `tree 13`'s ~1.3 s at 8 threads [E] |
+| verifier | 0 (the ledger is arithmetic on the shape) | `w` more squeezed challenges (~7 Keccak-p[12] at `w = 21`, of ~4,800 in a `2^28` verify), one absorb, `w + 1` `GF(2^320)` products (of ~72k) [C]; in the verifier program the same plus `(w + 1) 40` statement bytes |
+| lines and files | Lean: one composition module (five statements below) and one contract statement per coprocessor kind (~12); Rust: one trait method on ~14 coprocessors, a ledger in `slab.rs`, three shape tests; ~20 files, no wire change, nothing regenerated [E] | ~25 files [C]: `pcs.rs`, `accounting.rs`, the plan table, the root binding of six consumer crates, sheetpan's in-circuit verifier, `sem_vm` and the verifier program, six Lean modules of the opening model; most of their pins are regenerated anyway by the planned wire change |
+| what stays unproved | the per-coprocessor, per-table error contracts (word ops, Keccak GKR, `GF(2^320)` rows and intmul have relations only in Lean; the links and the claim batch have pieces); `[CWYZ26]` as a named hypothesis and the step from round-by-round to Fiat-Shamir, as today | everything A leaves unproved but the factor `l`: the per-proof sum of the coprocessors' errors is needed either way. Plus the OOD uniqueness lemma, new |
+
+**Recommendation: A.** The factor `l` (`2^2` to `2^6.1` at the shipped rows) multiplies terms that
+sit 36 to 115 bits under their levels, and the term that sets every query count, `theta^t`, does not
+carry it. B would buy those bits on terms that do not bind, at a wire change through every consumer,
+and its one-sample term `C(l,2) w / q` is as large as the `l`-charged opening terms it removes
+(`2^14.5` against `2^14.0` in the numerator at the `2^28` rows). What both options lack is the same
+thing: no statement composes a proof's coprocessor checks, its claim batch and its opening, and no
+code sums their errors (`docs/map/MAP.md` section 6 item 24). The union over the list is a few lines
+inside that composition (`length_filter_any_mul_le` already does it for the opening).
+
+**The cheapest A that can be relied on:** (1) the composition theorem below, with each
+coprocessor's contract as a named hypothesis, as `[CWYZ26]` is now; it makes the union bound and the
+sum machine-checked and moves all remaining doubt into per-coprocessor contracts, which B needs too;
+(2) a per-proof ledger in Rust (each coprocessor declares the degree of each of its challenge rounds),
+pinned at `tree 13`, `merkle 4096` and the verifier program, with the composed round-by-round error
+asserted equal to the opening's. Without (2), a crude bound already suffices at today's sizes: if no
+consumer round tests a polynomial of degree above the table size `2^n`, the consumers' round-by-round
+error is at most `l 2^n / q`, under `2^-264` for every QROM row up to `n = 49` (`l = 46` there; the `2^50` row, `l = 65`, misses by `2^0.02`) and
+under `2^-192` for every classical row; above `2^49` QROM bits the ledger is needed.
+
+### The list and its size
+
+`listBound` (`Dsig/ConcreteSecurity/BinPcsAffine.lean` `listBound?`, `accounting.rs`
+`FoldShape::list`): the witnesses at level 0 have degree `<= 2^w` and at least
+`A_L = ceil(theta n_0) - (2^(k+1) - 2)` agreements on `n_0 = 2^(w+r)` points, so `[CWYZ26]` Lemma 3.2
+bounds them by `floor(n_0 (A_L - 2^w) / (A_L^2 - n_0 2^w))`. `dsig-v2/lean-proximity`
+`card_le_listBound` (and `_subfield`, `GF(2^64)` symbols, `GF(2^320)` members) proves the Johnson
+bound at that hypothesis; `row24_listBound` and `row13_listBound` pin `33` and `4`. Since `A_L > 2^w`,
+a member over `GF(2^320)` agreeing with a `GF(2^64)` word on `A_L` points of a `GF(2^64)` domain has
+its four non-base coordinates vanish there, so every member is a `GF(2^64)` polynomial.
+
+[C] `rows.py` recomputes the accounting from `pcs_plan_rows.rs` in exact rationals (list, MCA sum,
+round-by-round error, both envelopes, the least query count) and reproduces all 104 rows' query
+counts. `l` per row: classical `2^13..2^15` 4, `2^16..2^17` 5, `2^18..2^19` 23, `2^20` 33, `2^21`
+29, `2^22..2^23` 21, `2^24` 33, `2^25` 69 (the largest, rate 1/16), `2^26` 49, `2^27` 33, `2^28` 46,
+`2^29..2^63` 33 or 46 (final 9 or 10), `2^64` 29; QROM `2^13..2^15` 4, `2^16..2^17` 5, `2^18` 23,
+then 33 (final 9), 46 (final 10), 65 (final 11, `2^50` and up at some sizes), `2^64` 40.
+
+### Where `l` enters today
+
+* `accounting::rbr` and `soundness_error`, and `binPcsSoundnessError` (`Dsig/Spine/Batch.lean`):
+  `l` multiplies the batching (`K - 1`), the ring switch (`319`) and the sum-check (`2` per round,
+  `2w` summed); the folds' MCA (`mca / q^2`) and the queries (`theta^t 2^-g`) are charged once.
+  `binPcs_opening_sound` is stated over `members : List BinPcsMember` with `hfalse : ∀ m ∈ members,
+  ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable)` and concludes the accepting fraction is at
+  most `binPcsSoundnessError p members.length K`; its proof is the union
+  (`length_filter_any_mul_le`) over members, per member the ring switch and the affine sum-check.
+  At every row the binding term is `theta^t + mca/q^2`; the `l` terms are near `2^-300`.
+* `spine_binPcs_sound` composes coprocessors with the opening in list form, but its
+  `Coprocessor` is `{claims : List (Claim R), relation : Prop}` with a deterministic
+  `contract : ∀ m ∈ members, ∀ c ∈ cops, (∀ cl ∈ c.claims, cl.Holds ...) → c.relation`: the claims are
+  fixed and a coprocessor has no error, so the union over members costs nothing there and nothing
+  about a coprocessor's own challenges is said.
+* `claim_batch_sound` (`Dsig/Spine/ClaimBatch.lean`) is for one fixed table `m`:
+  `(K - 1 + 2n)/|S|`. It is not composed with the opening (MAP section 4.2).
+* Coprocessor headers state their errors, where they do, per `|E|` with their own conventions:
+  claim batch `(K - 1 + 2n)` (`claim_batch.rs:36-40`), wiring `ceil(log2 M) + sum_B 2 v_B`
+  (`wiring.rs:9-30`), the sponge's pad check `ROW_VARS + log2 instances` and its sum-check
+  (`keccak.rs:131`), the Keccak GKR per layer `46 + 3` per pack round `+ 3` per position round `+ 2`
+  (`dsig-keccak-gkr/src/layer.rs:47`), the adjacent link `(6 + C) + P + 6 lane_vars +
+  2 stride_vars` (`adjacent_link.rs:61-63`), the aligned link `6 + lane_vars` plus its batches. Word
+  ops, the pointer link (`pointer_link.rs:76-80`: "each a small degree"), `GF(2^320)` rows and the
+  permutations in place state no number. `slab.rs:121` says each relation holds "up to its own
+  soundness error"; nothing adds them.
+
+### A, done rigorously
+
+**The argument.** Fix the committed word (in the compiled argument, the one the extractor reads off
+the Merkle queries; collisions are the envelopes' Merkle term). Its list `L`, `|L| <= l`, is fixed
+before any challenge. A proof is accepted wrongly when the verifier accepts and no member's table
+satisfies every relation. Then either every member fails some opened claim, which the opening accepts
+with at most `binPcsSoundnessError p l K'` (`K'` claims at the opening; this already carries `l`), or
+some member `m` satisfies every opened claim and violates a relation. For a fixed `m`, the event that
+the coprocessor checks and the claim batch pass, every claim they return is true of `m`, and `m`
+violates a relation, has probability at most `sum_c eps_c + (K - 1 + 2n)/q` (each coprocessor's
+contract against a fixed table, the claim batch's `claim_batch_sound`). A union over `L`:
+
+    Pr[wrong accept] <= l (sum_c eps_c + (K - 1 + 2n)/q) + binPcsSoundnessError p l K'.
+
+Round by round, with the state function "every member is doomed in its own analysis", a consumer
+round of degree `d` costs `l d / q`, so the proof's round-by-round error is
+`max(opening rbr at l, l max_i d_i / q)`, and the envelopes take it with `k` the proof's challenge
+rounds (all of them, not only the opening's; at `t = 2^64` this moves the QROM envelope by about
+`2k / 2^64`).
+
+**Numbers** [E: the formulas are the headers' where stated, else derived from the protocol text by
+counting the degree of each challenge round; sizes from `DSIG_SLAB_TRACE` runs of `tree 13`,
+`merkle 4096` (lane DATAFLOW, hbox) and the verifier program's c13 (lane VERIFIER-PROGRAM-3);
+`consumers.py`]. Numerators `N` of `N / 2^320`:
+
+| part | `tree 13` (`2^27`) | `merkle 4096` (`2^25` committed) | verifier program c27 (`2^28`) |
+|---|---|---|---|
+| entry (`WordAndCo`) | 68 | 68 | 68 |
+| regions (`RaggedSimdWordAndCo`) | 172 (3 regions) | 126 (1) | 542 (13) |
+| `GF(2^320)` rows (`SimdBinExtMulCo`) | - | - | 1,794 (13) |
+| arena link | 259 | 310 | 3,592 (13 hosts, 29 claims) |
+| other pointer links | 485 (exec) | 524 (hash, exec) | 3,744 (8 links) |
+| Keccak (sponge GKR / permutations in place) | - | 1,329 (4,096 instances) | 1,744 (~`2^13`) |
+| adjacent link | - | - | 1,135 |
+| wiring | 189 | 182 | 196 |
+| claim batch (stated) | 66 (`K = 13`) | 70 (`K = 19`) | 158 (`K = 103`, c13's count) |
+| sum | 1,239 (`2^10.3`) | 2,609 (`2^11.4`) | 12,973 (`2^13.7`) |
+| `l` (classical / QROM row) | 33 / 33 | 69 / 46 | 46 / 46 |
+| `l` x sum | `2^-304.7` | `2^-302.5` / `2^-303.1` | `2^-300.8` |
+| largest round degree `d`, `l d / q` | 26, `2^-310.3` | 46, `2^-308.4` | 102, `2^-307.8` |
+| opening's own rbr (classical / QROM) | `2^-192.58` / `2^-264.68` | `2^-193.15` / `2^-264.41` | `2^-192.59` / `2^-264.41` |
+
+A thousandfold error in these estimates would leave the consumers' round-by-round terms 33 bits under
+the QROM level. The composed security of each proof is the opening's.
+
+**The work, as statements** (proofs reserved for the prover lane; `...` marks hypotheses and
+coin spaces to be spelled out, `Frac.sum`/`Frac.max` helpers to be added). In a module
+`Dsig/Spine/SlabCompose.lean`:
+
+```lean
+/-- A coprocessor run as the composed verifier sees it: on its coins (drawn after the
+commitment, after the coprocessors before it) it accepts or not and returns claims. -/
+structure CoproRun (Coin : Type) where
+  coins : List (List Coin)
+  accepts : List Coin → Bool
+  claims : List Coin → List (Claim BinExt320)
+
+/-- Its contract against one fixed table: if `m` violates `relation`, it accepts with every
+returned claim true of `m` on at most `err` of its coins, for every prover strategy. -/
+def CoproRun.SoundFor {Coin : Type} (c : CoproRun Coin)
+    (relation : (List Bool → BinExt320) → Prop) (err : Frac) : Prop :=
+  ∀ m, ¬ relation m →
+    Frac.ofDiv (c.coins.filter fun x =>
+      c.accepts x && (c.claims x).all fun cl => decide (cl.Holds m)).length c.coins.length ≤ err
+
+/-- The claim batch composed with the opening, list form: if every member fails some linear
+claim, the batch and the opening accept on at most `l (K - 1 + 2n)/q` plus the opening's error
+at one claim. Closes MAP 4.2's "claim_batch_sound -> binPcs_opening_sound". -/
+theorem claimBatch_binPcs_sound (p : BinPcsShape) (claims : List (ClaimBatch.LinClaim BinExt320))
+    (members : List BinPcsMember) (hl : members.length ≤ p.listBound) ... :
+    Frac.ofDiv acc.length coins.length ≤
+      ⟨members.length * (claims.length - 1 + 2 * (6 + p.wordVars)), 2 ^ 320, _⟩ +
+        binPcsSoundnessError p members.length 1
+
+/-- The whole slab proof: coprocessors in sequence (each strategy may depend on the coins
+before it), the claim batch, the opening. Accepting while no member satisfies every relation
+happens on at most `l (sum err + batch) + opening`. -/
+theorem slab_binPcs_list_sound (p : BinPcsShape) (members : List BinPcsMember)
+    (hl : members.length ≤ p.listBound) (cops : List SlabCopro)
+    (hcontract : ∀ c ∈ cops, c.run.SoundFor c.relation c.err) (hbf : ...CWYZ26...) ... :
+    Frac.ofDiv (acc.filter fun x => members.all fun m =>
+        ¬ cops.all fun c => c.relation (committedBitTable m.wTable)).length coins.length ≤
+      ⟨members.length, 1, _⟩ * (Frac.sum (cops.map (·.err)) + claimBatchErr p K) +
+        binPcsSoundnessError p members.length 1
+
+/-- Round by round: the proof's error is the opening's when every consumer round's degree,
+times `l`, is under it; `k` the proof's challenge rounds. -/
+def proofRbr (r : Row) (degrees : List Nat) : Frac :=
+  Frac.max (r.rbr) ⟨r.shape.listBound * degrees.foldl max 0, 2 ^ 320, _⟩
+theorem proof_meets (r : Row) (degrees : List Nat) (k : Nat)
+    (h : r.shape.listBound * degrees.foldl max 0 * 2 ^ 264 ≤ 2 ^ 320) (hr : r.meets) :
+    qromEnvelope k (proofRbr r degrees) ≤ Frac.twoNeg 128   -- and the classical one
+```
+
+and one contract per coprocessor kind, `<co>_soundFor : run.SoundFor relation err` with `err` its
+per-round degrees summed (`wordAnd`, `raggedWordAnd`, `pointerLink`, `adjacentLink`, `alignedLink`,
+`wiring`, `keccakSponge1Block`, `keccakInPlace`, `simdBinExtMul`, `intMul`, `channel`, `shout`).
+`PointerLinkBatch.batched_onehot_rejects`, `PointerLinkRows`, `ClaimBatch.claim_batch_sound` and the
+Twist sum-check lemmas are pieces of some of them; for word ops, the Keccak GKR, `GF(2^320)` rows and
+intmul only relations exist.
+
+**The Rust:** `CoVerifier::rounds(&self, layout) -> Vec<u32>` (the degree of each challenge round
+its `verify` draws, in order), implemented by each coprocessor from its parameters;
+`SlabVerifier` collects them with the claim batch's (`K - 1`, then `2` per round) and the opening's
+(`accounting::rbr` at `params.proximity().list`), and `finish` can return the ledger:
+`total(l) = l sum d / q + soundness_error`, `rbr(l) = max(l max d / q, accounting::rbr)`, checked
+with `accounting::meets` at the proof's `k`. It pins: per shape (`tree 13`, `merkle 4096`, the
+verifier program at c27) the degree list and its sum; that each coprocessor's declared rounds number
+the challenges its verifier draws (a test-only draw counter on `BinTranscript`), so a protocol
+change cannot leave a stale declaration; and that the composed rbr equals the opening's.
+
+### B, the out-of-domain sample
+
+**What it is here.** Right after the consumer binds the root (`slab.rs` `bind`, after
+`dsig-spine/root`; in the Keccak GKR after the root enters `prove_trace_inner`; likewise in each
+consumer below), and before any other challenge, the verifier draws `z' ∈ E^w`, the prover sends
+`y = P^(z')`, the committed word polynomial's multilinear extension at `z'`
+(`= <p, z'^c>`, `p` the novel-basis coefficients `pcs::commit` keeps), and `y` is absorbed. At the
+opening `(z', y)` is one more weight in the fused sum-check: `W <- phi_alpha(sum_i eta^i
+eq(z_hi^(i), .)) + gamma eq(z', .)`, `sigma <- sigma + gamma y`, added after `phi_alpha` (it is a
+word-level claim, not a bit claim; in the coefficient form its dual weight is the monomial table of
+`z'`, `StreamingEq::new_monomial`, as for a claim's `z_hi`). The verifier's last check adds
+`gamma eq(z', r') = gamma prod_i (1 + z'_i + r'_i)` (characteristic 2).
+
+Two other forms are worse. A bit claim `m~(z)` at `z ∈ E^(6+w)` needs its 64 lane values at the
+opening, 2,600 B, unless it rides the slab's claim batch (40 B there, but not for the direct users).
+WHIR's univariate sample (`z0`, the point `(z0, z0^2, ...)`) has collision probability `2^w / q` per
+pair: `C(l,2) 2^w / q` exceeds the QROM round-by-round level `2^-264` from the `2^52` row up [C,
+`ood.py`]. The multilinear point gives `w / q` per pair.
+
+**Soundness.** Added: `C(l,2) w / q` (two distinct members' multilinear parts agree at `z'`; members
+with equal multilinear parts have equal tables). Removed: outside that event at most one member
+agrees with `y`, so the opening's per-member terms and every consumer term are charged once
+(`l = 1`), with one more weighted term (`K - 1` becomes `K`). [C] The OOD term is at most `2^-303.1`
+at every row; with B's accounting every row keeps its query count. At one claim the opening's field
+terms become `319 + 2w + C(l,2) w` against `l (319 + 2w)` now: `2^14.50` against `2^14.03` at the
+`2^28` rows, `2^15.46` against `2^14.59` at `2^25` classical, `2^13.48` against `2^13.54` at `2^27`.
+Two samples (`+40 B`) would make the OOD term negligible.
+
+**Cost.** Bytes: `+40 B` per commitment, `y` (`z'` is derived). Prover: `y` is `2^w`
+`GF(2^320) x GF(2^64)` products over the kept coefficients; the weight is one more `mul_add_slice`
+pass in `first_round` (`pcs.rs:1481`), as a claim's is, without the claim's 64 lane sums. Verifier:
+`w` challenges from the sponge (`w x 40` bytes at rate 136: 7 permutations at `w = 21`), one absorb,
+`w - 1` products for `eq(z', r')` and 2 for `gamma`. In the verifier program
+(`SemVmQueryPhase.lean`) the draw happens before the program's resumed sponge; `(z', y)` joins its
+statement (`stmtDigest pre root claims`, `+(w + 1) 40` bytes, ~7 permutations) and the final region
+gains `w + 1` products, against the opening's 26.7k data products and 4,416 permutations (`recursion.md`
+8.2). The hiding openings (`zk_pcs`, `zk_bitpcs`, ZK-BaseFold, ZK-Ligero) are at unique decoding,
+`l = 1`, and need nothing; if ZK-BaseFold takes the affine fold (section 10's last paragraph), B there
+also needs `y` masked, a mask evaluation and a simulator change, where A carries over unchanged.
+
+**Every place it touches** [C, `grep` of `pcs::commit|open|verify` and the root absorptions across
+`dsig-v2/crates`, `panzk/crates`, `hfhss`, `dreggference`]:
+
+* `dsig-binfield/src/pcs.rs`: a root-binding call for both sides (prover computes `y`; verifier
+  draws `z'`, absorbs `y`), `y` in `BinPcsProof` (`to_bytes`/`from_bytes`), the weight in
+  `first_round` and the final check in `verify`, `challenge_rounds_of + 1`; `accounting.rs`
+  (`rbr`, `soundness_error`); the plan table and `BinPcsShipped.lean` regenerated (counts unchanged);
+  `pcs_verify_kat.rs`.
+* Root binders: `dsig-slab/src/slab.rs` (`bind`, `SlabProver::commit_with_params`,
+  `SlabVerifier::new`; covers `sem_vm` transparent, `panzk-xorand`, `dsig-compress` tests, the hfhss
+  spike), `dsig-keccak-gkr/src/{prover,verifier}.rs` (and so `dsig-agg/src/batch.rs`, whose verifier
+  recomputes the root from public data and could compute `y` itself), `dsig-twist/src/layout.rs:136`,
+  `dsig-ring-switch/src/bitz_bridge.rs` (data root at 1138, 1148, 1234, 1308; the mask table also)
+  and `seam.rs:144`.
+* `dsig-sheetpan`: `transcript_tape.rs` (the parent's root), `circuit_layout.rs`'s recorder
+  (absorb `y`, `w` challenge slots, the `binpcs/*` replay at 1702-1777) and `circuit.rs` rows for the
+  `eq(z', r')` chain; `SheetpanIvcBridge.lean`, `PanZk.Zkvm.SheetpanStepSound`.
+* `panzk-zkvm`: `sem_vm.rs` (`binpcs_opening_input`), `sem_vm_query_tests.rs`,
+  `SemVmQueryPhase.lean`, the books `vp_c27`, `vp_t13`.
+* Lean opening model: `BinPcsVerify.lean` (`coins` reads `y` and draws `z'`, `wEvalOf`),
+  `BinPcsVerifySound.lean` (`verify_accept_binPcsVerifyAt`), `Batch.lean` (`binPcsVerifyAt`, the
+  OOD lemma, `binPcs_opening_sound` over the members agreeing with `y`), `BinPcsBridge.lean`,
+  `BinPcsPlan.lean` (`Row.meets`), `BinPcsVerifyKatData.lean`.
+* Not touched: Akita (`SlabAkitaVerifier`, its own `Ring71` opening), `zk_pcs`, the hiding slab.
+
+**In the planned wire change** (a leaner transcript, 48-byte digests). Descriptors, transcript
+labels, KATs, digests, books and the shipped Lean rows are regenerated by that change anyway. B adds
+to it: the root-binding call at each consumer above (today each consumer absorbs the root under its
+own label and the opening absorbs it again as `binpcs/root0`, `pcs.rs:1372`; if the leaner transcript
+makes the opening own the root binding at commit time, B's call is that same edit), `y` in the
+proof, the weight in `open`/`verify` and in the two in-circuit verifiers, one challenge round, and the
+OOD lemma with the restated opening theorem. It removes nothing A needs: the per-proof composition
+and the coprocessors' contracts stay.
