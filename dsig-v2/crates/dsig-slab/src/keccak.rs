@@ -251,8 +251,9 @@ impl KeccakSponge1BlockCo {
     /// Write the `Input` and `Output` of every instance (`instances` messages) into `words`.
     pub fn fill(&self, layout: &Layout, msgs: &[Vec<u8>], words: &mut [u64]) {
         assert_eq!(msgs.len(), self.keccak.instances);
-        let inputs: Vec<State> = msgs.iter().map(|m| self.input_state(m)).collect();
-        let outputs: Vec<State> = msgs.iter().map(|m| self.output_state(m)).collect();
+        // One permutation per instance for its output: in parallel.
+        let inputs: Vec<State> = dsig_field::par::map_range(msgs.len(), 64, |i| self.input_state(&msgs[i]));
+        let outputs: Vec<State> = dsig_field::par::map_range(msgs.len(), 64, |i| self.output_state(&msgs[i]));
         self.fill_states(layout, &inputs, &outputs, words);
     }
 
