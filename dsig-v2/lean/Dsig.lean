@@ -213,6 +213,8 @@ import Dsig.ConcreteSecurity.BinPcsAffine
 import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.ConcreteSecurity.BinPcsShipped
 import Dsig.ConcreteSecurity.BinPcsShippedTeeth
+import Dsig.ConcreteSecurity.BinZkPlan
+import Dsig.ConcreteSecurity.BinZkShipped
 import Dsig.Spine.Batch
 import Dsig.Spine.ClaimBatch
 import Dsig.Spine.Tiling

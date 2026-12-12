@@ -3,6 +3,8 @@
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean": "f2a306b5cb9af080ba3607b5277a0ea581565b08d587d45d55784de60670e2ae",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsPlan.lean": "cd69de5df64b0a3ae1f0134528e0ed22c62132a5bb014f8b68602f5d0c9d882d",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "e77baff3ca60e866acee9c4e4dd601d2f586fe4b74d303f71486a2fbad4a096b",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "2b8eb860c52f8b804a56fb2be06240c2090c0642c99fefaefc9a3cc4fc70090d",
+    "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkShipped.lean": "39c2ae99882abb21077595b8030e4f348919a4ab90d1c33516c0a11151309678",
     "dsig-v2/lean/Dsig/Piop/KeccakRmfe.lean": "cc658539fe7e20e9047b5d8d19dc79ef47884daa90e9a1d32429f3dd6a380835",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "ed29f5511a80fef3cdc89658fa6a5c880414e72f0dd9f1739eeca1865c995f8b",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean": "891ceca1a9f81be6e532e6ea52b7ce62e7fe206f0924df047736189d7305f902",

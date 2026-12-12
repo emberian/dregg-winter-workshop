@@ -150,8 +150,9 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
 - **Interface**: `commit_with_mode(layout, data, shapes, statement, profile, mode, rng, t)`; `shapes` are every coprocessor's
   `mask_degrees`, fixed before commit (`zk.rs:1091-1110` [R]). Claims carry a `Blinding` and must pass `check_regions`/`check_claims`
   (joint `GF(2)`-span of their `eq` vectors over 320 bits).
-- **Security**: `BinZkProfile::Everyday80` is the default (192 queries, rate 1/8, 20-bit PoW, ">= 91 bits QROM at t = 2^40"),
-  `Standard128` opt-in (297 queries, ">= 128.1 bits QROM at t = 2^64") (`dsig-binfield/src/zk_ligero.rs:78-86` [R]; `zk.rs:12-16` [R]).
+- **Security**: `BinZkProfile::Everyday80` is the default (80 bits QROM at t = 2^40: 191 Ligero queries, rate 1/8, 20-bit PoW),
+  `Standard128` opt-in (128 bits QROM at t = 2^64: 307 queries); counts from `accounting::least_hiding_queries`, rows proved in
+  `Dsig.ConcreteSecurity.BinZkShipped` (lane HIDING, 2026-12-12; until then 192 and 297, the latter 120 bits under the shared rule).
   Callers pass the profile explicitly (e.g. `prove_slab_circuit(.., profile, mode, ..)`, `slab_circuit.rs:999-1007` [R]).
 - **Lean**: `Dsig.Crypto.ZkSpine` (`lean/Dsig/Crypto/ZkSpine.lean`, 1,237 lines): `spine_simulator`, `ring_switch_identity`,
   `zk_bitpcs_simulator_packed` (HVZK by a coin bijection; hypothesis `JointSpans`) [R doc lines 1-55]. Soundness of the opening:
@@ -744,7 +745,7 @@ Tags: **[R]** read in the cited file, **[I]** inferred.
    systems) are in the transcript is each coprocessor's obligation ("Must absorb everything `verify` does", `slab.rs:100`); `slab_circuit`
    covers it by absorbing the `SLBC` digest. I did not check the other coprocessors' binding [not reached].
 8. **Security level is chosen per call, default asymmetric [R].** Transparent spine: `BinTarget::Qrom128` default in `dsig-agg`.
-   Hiding spine: `BinZkProfile::Everyday80` default (">= 91 bits QROM at t = 2^40"); `Standard128` opt-in. No file sums coprocessor
+   Hiding spine: `BinZkProfile::Everyday80` default (80 bits QROM at t = 2^40); `Standard128` opt-in (128 at t = 2^64). No file sums coprocessor
    Schwartz-Zippel errors with the opening's [I]; each module states its own in its header with different counting conventions (some
    per-`|E|` terms, Lean bounds per variable weaker than the paper by `Q - 1`, `PointerLinkBatch.lean:17-19`).
 9. **Stale documentation [R].** `PointerLinkSound.lean:25-39` describes the Rust coin order as the attackable one; the Rust was fixed
