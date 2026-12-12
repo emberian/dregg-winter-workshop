@@ -5,6 +5,7 @@
 //! the chain root on the step's Keccak coprocessor, and each step re-hashes the blocks behind
 //! `prev_state` and `genesis_state` to carry the last nullifier, balance, asset and anchor era.
 
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTranscript};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::rng::XofRng;
@@ -63,7 +64,7 @@ impl SheetpanStepProof {
     pub fn verifier_proof_bytes(&self) -> usize {
         SHEETPAN_STEP_MAGIC.len()
             + STEP_STMT_BYTES
-            + 5 * 4
+            + 5 * COUNT_BYTES
             + self.opening.to_bytes().len()
             + self.batch.to_bytes().len()
             + self.keccak.to_bytes().len()
@@ -73,86 +74,50 @@ impl SheetpanStepProof {
 
     /// Canonical binary encoding including the prover-side Merkle canopy leaves.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let opening_b = self.opening.to_bytes();
-        let batch_b = self.batch.to_bytes();
-        let keccak_b = self.keccak.to_bytes();
-        let canopy_b = self.canopy.to_bytes();
-        let unified_b = self.unified.to_bytes();
-        let canopy_bytes = (self.canopies[0].len() + self.canopies[1].len()) * BIN_DIGEST_BYTES;
-        let mut out = Vec::with_capacity(
-            SHEETPAN_STEP_MAGIC.len()
-                + STEP_STMT_BYTES
-                + 7 * 4
-                + opening_b.len()
-                + batch_b.len()
-                + keccak_b.len()
-                + canopy_b.len()
-                + unified_b.len()
-                + canopy_bytes,
-        );
-        out.extend_from_slice(&SHEETPAN_STEP_MAGIC);
-        out.extend_from_slice(&self.stmt.to_bytes());
-        for slice in [
-            opening_b.as_slice(),
-            batch_b.as_slice(),
-            keccak_b.as_slice(),
-            canopy_b.as_slice(),
-            unified_b.as_slice(),
+        let mut w = Writer::new();
+        w.tag(&SHEETPAN_STEP_MAGIC);
+        w.part(&self.stmt.to_bytes());
+        for part in [
+            self.opening.to_bytes(),
+            self.batch.to_bytes(),
+            self.keccak.to_bytes(),
+            self.canopy.to_bytes(),
+            self.unified.to_bytes(),
         ] {
-            out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-            out.extend_from_slice(slice);
+            w.count(part.len());
+            w.part(&part);
         }
         for c in &self.canopies {
-            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
-            for d in c {
-                out.extend_from_slice(d);
-            }
+            w.count(c.len());
+            w.digests(c);
         }
-        out
+        w.finish()
     }
 
     /// Decode a canonical [`SheetpanStepProof`] produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(SHEETPAN_STEP_MAGIC.as_slice())?;
-        let (stmt_b, mut rest) = rest.split_at_checked(STEP_STMT_BYTES)?;
-        let stmt = StepStmt::from_bytes(stmt_b)?;
-
-        let take_blob = |r: &mut &[u8]| -> Option<Vec<u8>> {
-            let (len_b, tail) = r.split_at_checked(4)?;
-            let len = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
-            let (blob, tail2) = tail.split_at_checked(len)?;
-            *r = tail2;
-            Some(blob.to_vec())
+        let mut r = Reader::new(bytes);
+        r.tag(&SHEETPAN_STEP_MAGIC)?;
+        let stmt = StepStmt::from_bytes(r.part(STEP_STMT_BYTES)?)?;
+        let opening = SlabOpening::from_bytes(take_part(&mut r)?)?;
+        let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
+        let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
+        let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
+        let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
+        let mut take_canopy = || {
+            let n = r.count_within(4096, BIN_DIGEST_BYTES)?;
+            r.digests(n)
         };
-
-        let opening = SlabOpening::from_bytes(&take_blob(&mut rest)?)?;
-        let batch = SimdWordAndProof::from_bytes(&take_blob(&mut rest)?)?;
-        let keccak = GkrProof::from_bytes(&take_blob(&mut rest)?)?;
-        let canopy = SelfShoutProof::from_bytes(&take_blob(&mut rest)?)?;
-        let unified = UnifiedStepProof::from_bytes(&take_blob(&mut rest)?)?;
-
-        let take_canopy = |r: &mut &[u8]| -> Option<Vec<BinDigest>> {
-            let (len_b, mut tail) = r.split_at_checked(4)?;
-            let n = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
-            if n > 4096 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                let (d_b, tail2) = tail.split_at_checked(BIN_DIGEST_BYTES)?;
-                out.push(d_b.try_into().ok()?);
-                tail = tail2;
-            }
-            *r = tail;
-            Some(out)
-        };
-        let c0 = take_canopy(&mut rest)?;
-        let c1 = take_canopy(&mut rest)?;
-        if !rest.is_empty() {
-            return None;
-        }
-        Some(Self { stmt, opening, batch, keccak, canopy, unified, canopies: [c0, c1] })
+        let canopies = [take_canopy()?, take_canopy()?];
+        r.finish()?;
+        Some(Self { stmt, opening, batch, keccak, canopy, unified, canopies })
     }
+}
+
+/// A part after its byte length.
+fn take_part<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
+    let len = r.count()?;
+    r.part(len)
 }
 
 /// Compressed `Ring71` `SlabAkitaProof` (`SPA1`) chain-tip proof wrapping one flat `SpineStep`.
@@ -170,59 +135,34 @@ impl SheetpanAkitaTipProof {
     /// Canonical binary encoding: `b"SSA1" || stmt || akita || batch || keccak || canopy || unified`.
     pub fn to_bytes(&self, vk: &StepVk) -> Option<Vec<u8>> {
         let akita_params = SlabAkitaParams::for_layout(&vk.layout)?;
-        let akita_b = self.akita.to_bytes(&akita_params);
-        let batch_b = self.batch.to_bytes();
-        let keccak_b = self.keccak.to_bytes();
-        let canopy_b = self.canopy.to_bytes();
-        let unified_b = self.unified.to_bytes();
-        let mut out = Vec::with_capacity(
-            SHEETPAN_STEP_AKITA_MAGIC.len()
-                + STEP_STMT_BYTES
-                + 5 * 4
-                + akita_b.len()
-                + batch_b.len()
-                + keccak_b.len()
-                + canopy_b.len()
-                + unified_b.len(),
-        );
-        out.extend_from_slice(&SHEETPAN_STEP_AKITA_MAGIC);
-        out.extend_from_slice(&self.stmt.to_bytes());
-        for slice in [
-            akita_b.as_slice(),
-            batch_b.as_slice(),
-            keccak_b.as_slice(),
-            canopy_b.as_slice(),
-            unified_b.as_slice(),
+        let mut w = Writer::new();
+        w.tag(&SHEETPAN_STEP_AKITA_MAGIC);
+        w.part(&self.stmt.to_bytes());
+        for part in [
+            self.akita.to_bytes(&akita_params),
+            self.batch.to_bytes(),
+            self.keccak.to_bytes(),
+            self.canopy.to_bytes(),
+            self.unified.to_bytes(),
         ] {
-            out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
-            out.extend_from_slice(slice);
+            w.count(part.len());
+            w.part(&part);
         }
-        Some(out)
+        Some(w.finish())
     }
 
     /// Decode a canonical [`SheetpanAkitaTipProof`] against `vk`.
     pub fn from_bytes(vk: &StepVk, bytes: &[u8]) -> Option<Self> {
         let akita_params = SlabAkitaParams::for_layout(&vk.layout)?;
-        let rest = bytes.strip_prefix(SHEETPAN_STEP_AKITA_MAGIC.as_slice())?;
-        let (stmt_b, mut rest) = rest.split_at_checked(STEP_STMT_BYTES)?;
-        let stmt = StepStmt::from_bytes(stmt_b)?;
-
-        let take_blob = |r: &mut &[u8]| -> Option<Vec<u8>> {
-            let (len_b, tail) = r.split_at_checked(4)?;
-            let len = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
-            let (blob, tail2) = tail.split_at_checked(len)?;
-            *r = tail2;
-            Some(blob.to_vec())
-        };
-
-        let akita = SlabAkitaProof::from_bytes(&akita_params, &take_blob(&mut rest)?)?;
-        let batch = SimdWordAndProof::from_bytes(&take_blob(&mut rest)?)?;
-        let keccak = GkrProof::from_bytes(&take_blob(&mut rest)?)?;
-        let canopy = SelfShoutProof::from_bytes(&take_blob(&mut rest)?)?;
-        let unified = UnifiedStepProof::from_bytes(&take_blob(&mut rest)?)?;
-        if !rest.is_empty() {
-            return None;
-        }
+        let mut r = Reader::new(bytes);
+        r.tag(&SHEETPAN_STEP_AKITA_MAGIC)?;
+        let stmt = StepStmt::from_bytes(r.part(STEP_STMT_BYTES)?)?;
+        let akita = SlabAkitaProof::from_bytes(&akita_params, take_part(&mut r)?)?;
+        let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
+        let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
+        let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
+        let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
+        r.finish()?;
         Some(Self { stmt, akita, batch, keccak, canopy, unified })
     }
 }
