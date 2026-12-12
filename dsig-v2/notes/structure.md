@@ -352,6 +352,67 @@ permutations before it checks anything. The statement should absorb a digest of 
 (computed once, pinned by a recursive verifier as its key), and the coprocessors' digests should
 be that one. This changes what the transcript absorbs: ember's call.
 
+### 4.7 Hosting an emitted word circuit, and 32-bit code
+
+The first real program for the machine (the per-exchange check of a notarized response,
+`docs/sealed-runs/DESIGN.md` 6) needs ChaCha20 and SHA-256, whose Lean-emitted word circuits
+exist with their theorems (`PanZk.ZkTls.ChaChaPolyEmit`), and the production step relations
+(`panzk/docs/ZKVM_CONVERGENCE.md`) are emitted `WordCircuit`s too. Two ways in: a region hosts an
+emitted circuit as a block of its rows, or the language gets a packed `add32` and the circuits
+are written again in `SP`.
+
+**Choice: host the circuit** (`SOp.block c ins`). Reasons:
+
+* the emitted ChaCha20 block is already at one row per packed pair of additions: 168 AND rows
+  and 182 words [C, `DESIGN.md` 5.1], which is 80 quarter rounds of 4 additions on two packed
+  lanes (160) and 16 final additions (8). Writing it again with `add32` saves no bits and drops
+  its soundness theorems;
+* it is the same adapter the step relations need, and they should not be written twice;
+* the machine does not change. A block is more rows of the region's own constraint system: no
+  coprocessor, no link, no new proof part, and no codec change if the compiler inlines the rows.
+
+**Construction.** `SOp.block (c : WordCircuit) (ins : List Nat)` gives `c.outputWords` values.
+The compiler maps the circuit's input words to its arguments' words, its other words to fresh
+words of the lane, appends the renamed AND rows, and passes `c.mulRows` to the integer multiplier
+as `SOp.mul` does. *Meaning*: a query `Query.block c ins` whose reply `ReplyOk` holds to the
+circuit's own relation (some assignment satisfies `c` with these inputs and these outputs), as
+a hash's reply is held to the sponge's. `compile_refines` logs it, and `book_sound` needs no new
+hypothesis: the reply is good because the lane's rows contain the circuit. The gadget's theorem
+(`chacha20_enc_block` computes the block function) then applies wherever a program's meaning is
+stated. *Teeth*: a lane holding a known-answer block satisfies its rows; one output word changed
+does not; and each hosted circuit is shown satisfiable on every input, so a region with a block
+can always run.
+
+**What it needs.** (i) `WordCircuit.Sat` under a renaming of words, the lemma
+`ZKVM_CONVERGENCE.md` 3a already asks for. (ii) One shift operation: `ChaChaPolyEmit` has its own
+`ExtShiftOp`, `WordLin` and `WordAndRow`, equal to `WordCompile`'s but for `laneRot32` (tag 8,
+which Rust's `ShiftOp` has). Merge it into `WordCompile.ShiftOp` and delete the twins (V2-10 of
+the same document); that is the "lane rotation the compiler lacks". (iii) The executor's staged
+solver must solve the block's rows from its inputs; the older crate fills ChaCha20's witness
+with a native function (`fill_chacha20_witness`), so whether the solver handles the packed
+additions' carry words is the first thing to check. About 400 to 600 lines of Lean besides the
+merge [E]; no protocol change.
+
+**What it costs in the table.** A ChaCha20 block region is 182 block words [C] and about 20 of
+record and carried state [E]: 13 kbit a 64-byte block when the lane's live words are committed,
+210M bits a mebibyte (the sealed-runs note's `2^28` is the same lanes padded to 256 words). As a
+table it is the regions coprocessor's best case: one constraint system, one lane per block. Its
+16 output words do not fit a record that returns one word: they reach a reader as the next
+lane's carried inputs or through the arena. A record with several return words is the fix, and
+section 5's Merkle lookup needs it as well; it belongs with the keyed reads.
+
+**`add32` in the language** is small if wanted later for new 32-bit code: one row and one word
+per packed pair, the 64-bit `add64Row` with the carry cut at bit 32, and its simulation lemma,
+about 150 lines [E]. It is not the way to get ChaCha20 or SHA-256.
+
+**Poly1305 is not helped by either.** Its step is 29 words and one 130-bit product; on the old
+path the product is 8,192 committed bits and Poly1305 is 78% of a record proof's bits
+(`DESIGN.md` 5.1, 5.2). Hosted, the product goes to `IntMulCo` through `mulRows` (its slot takes
+130-bit operands, `bundle.rs` `INTMUL_OFF_B = 130`). What a product costs there in the
+transparent mode I have not measured, and it is the number that sizes the record check. Integer
+multiplication is the one place in that program where not committing the interior (idea 2) could
+matter more than anything in section 4.3.
+
 ## 5. A verifier book or a verifier circuit; recursion as a port
 
 A verifier has no data-dependent control but one thing: which Merkle nodes are shared, since the
@@ -441,6 +502,11 @@ quantum bound (`dsig-binfield/src/accounting.rs`).
 4. Then, on the measurements: the verifier as few tables (section 5), and idea 2 where layers
    are wide.
 
+Beside these, and independent of them: **hosted blocks** (section 4.7), with the shift
+operation's merge and the record's several return words, whose first user is the per-exchange
+check's ChaCha20 region. It touches the region compiler and its refinement only, so a helper
+can build it while item 1 is in the slab.
+
 **Ember's decisions**, with the numbers: (i) the statement absorbs the book's digest, not the
 book: 41,567 permutations of 73,546 at `vp_c22`; (ii) the lane's word axis by live ranges: at
 least 45M of 142M bits, and the bytes of every proof with field rows; (iii) a framing in which a
@@ -448,7 +514,8 @@ sum-check round is one permutation and absorbed data is word-aligned: about 6k o
 permutations, and most of the transcript lane's 911 words; (iv) the Merkle opening's format for
 recursion-bound proofs (section 5); (v) idea 3: not needed here.
 
-**Open.** The S rows of section 2 are a model. The Keccak GKR verifier with its linear layer
+**Open.** The S rows of section 2 are a model. What a 130-bit product costs in the transparent
+`IntMulCo` segment is unmeasured (section 4.7). The Keccak GKR verifier with its linear layer
 carried is unmeasured. I did not classify 275 ports' addresses. The measurements are one honest
 run per shape at `2^13` to `2^22`; `lane-recursion-gate` is measuring `2^27`. The helper could
 not fetch two papers. Prover times here are from an `opcount` build and are not timings.
