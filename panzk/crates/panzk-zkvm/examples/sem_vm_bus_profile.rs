@@ -162,22 +162,18 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, zk: bool, targe
     print_par_trace();
 }
 
-/// The hiding table: its segments, and how much of it is witness, blinding and padding. A word-ops
-/// segment (`entry`, `r<k>`, `keccak`) is half witness (`b = 0`) and half blinding (`b = 1`); a
-/// `*_blind` segment is blinding; every other segment is witness; the rest of the table is padding.
-/// The hiding table is committed whole (no tiling), and the spine doubles it with a `b = 1` half
-/// that is zero past its sparse prefix.
+/// The hiding table: its segments, and how much of it is witness, blinding and padding. The word
+/// rows (`entry`, `r<k>`, `keccak`) run hiding on the transparent mode's segments, which hold no
+/// blinding rows; a `*_blind` segment is blinding; every other segment is witness; the rest of
+/// the table is padding. The hiding table is committed whole (no tiling), and the spine doubles
+/// it with a `b = 1` half that is zero past its sparse prefix.
 fn zk_table_report(prog: &SemVmProgram, exec: &SemExecution) {
     let layout = prog.zk_layout(exec).expect("zk layout");
     let total = 1u64 << layout.bit_vars();
     let (mut data, mut blind) = (0u64, 0u64);
     for s in layout.segments() {
         let bits = 1u64 << s.vars;
-        let word_ops = s.name == "entry" || s.name == "keccak" || (s.name.starts_with('r') && s.name[1..].parse::<usize>().is_ok());
-        if word_ops {
-            data += bits / 2;
-            blind += bits / 2;
-        } else if s.name.ends_with("_blind") {
+        if s.name.ends_with("_blind") {
             blind += bits;
         } else {
             data += bits;
@@ -235,9 +231,9 @@ fn bytes_report(p: &SemVmBinPcsProof) {
 fn zk_bytes_report(p: &SemVmZkProof) {
     let rows: Vec<(&str, usize)> = vec![
         ("opening", p.opening.byte_len()),
-        ("entry", p.entry.byte_len()),
-        ("regions", p.regions.iter().map(|r| r.byte_len()).sum()),
-        ("keccak", p.keccak.as_ref().map_or(0, |x| x.byte_len())),
+        ("entry", p.entry.inner.byte_len() + p.entry.added_bytes()),
+        ("regions", p.regions.inner.byte_len() + p.regions.added_bytes()),
+        ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner.byte_len() + x.added_bytes())),
         ("intmul", p.intmul.as_ref().map_or(0, |x| x.byte_len())),
         ("exec_link", p.exec_link.byte_len()),
         ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.byte_len())),

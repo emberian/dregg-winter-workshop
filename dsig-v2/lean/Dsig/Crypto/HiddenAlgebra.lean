@@ -164,6 +164,35 @@ end Hid
 
 end Hidden
 
+section QuadRound
+
+variable {F : Type} [CommRing F]
+
+/-- The reduced claim of a degree-2 sum-check round sent as `(c0, c2)`, from the round's claim
+(Rust `hidden::verify_quad_rounds`). -/
+def quadNext (claim c0 c2 r : F) : F := c0 + (claim + c2 + c2 * r) * r
+
+/-- In characteristic 2 it is `g(r)` for the quadratic `g = c0 + c1 X + c2 X^2` whose values at `0`
+and `1` sum to the claim: that sum is `c1 + c2`, which fixes `c1`. -/
+theorem quadNext_eq (h2 : (2 : F) = 0) (c0 c1 c2 r : F) :
+    quadNext (c0 + (c0 + c1 + c2)) c0 c2 r = c0 + c1 * r + c2 * (r * r) := by
+  simp only [quadNext]
+  grind
+
+/-- The same reduction on hidden values. -/
+def Hid.quadNext (claim c0 c2 : Hid F) (r : F) : Hid F :=
+  Hid.add c0 (Hid.smul r (Hid.add (Hid.add claim c2) (Hid.smul r c2)))
+
+/-- Under any pads the hidden reduction evaluates to the reduction on the values the pads hide: a
+hidden round is the transparent round on the hidden values. -/
+theorem Hid.eval_quadNext (n : Nat) (claim c0 c2 : Hid F) (r : F) (pad : Nat → F) :
+    (Hid.quadNext claim c0 c2 r).eval n pad
+      = HiddenAlgebra.quadNext (claim.eval n pad) (c0.eval n pad) (c2.eval n pad) r := by
+  simp only [Hid.quadNext, HiddenAlgebra.quadNext, Hid.eval_add, Hid.eval_smul]
+  grind
+
+end QuadRound
+
 section View
 
 variable {F : Type} [CommRing F]
@@ -269,6 +298,13 @@ example (alpha t z z' : BitVec 1) : ¬ (productCheck 1 1 1 0 alpha t z ∧ produ
 
 example : productCheck (0 : BitVec 1) 1 1 0 1 1 1 := ⟨by decide, by decide⟩
 
+/-- The quadratic round on the instance, and its tooth: without `2 = 0` the reduction is not the
+quadratic's value (over `Int`, `g = 1` has `g(0) + g(1) = 2` and `g(1) = 1`, not `3`). -/
+example (c0 c1 c2 r : BitVec 1) : quadNext (c0 + (c0 + c1 + c2)) c0 c2 r = c0 + c1 * r + c2 * (r * r) :=
+  quadNext_eq (by decide) c0 c1 c2 r
+
+example : quadNext (1 + (1 + 0 + 0)) 1 0 (1 : Int) ≠ 1 + 0 * 1 + 0 * (1 * 1) := by decide
+
 #assert_std_axioms psum_single
 #assert_std_axioms Hid.eval_add
 #assert_std_axioms Hid.eval_smul
@@ -279,5 +315,7 @@ example : productCheck (0 : BitVec 1) 1 1 0 1 1 1 := ⟨by decide, by decide⟩
 #assert_std_axioms reused_pad_view_differs
 #assert_std_axioms product_check_complete
 #assert_std_axioms product_check_sound
+#assert_std_axioms quadNext_eq
+#assert_std_axioms Hid.eval_quadNext
 
 end Dsig.Crypto.HiddenAlgebra

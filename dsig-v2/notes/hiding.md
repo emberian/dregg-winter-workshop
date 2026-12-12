@@ -27,10 +27,13 @@ slab; section 2 says what the paper proves and where our setting differs. Candid
 the edge of a recursion) is not an alternative: the wrapper is itself a hiding proof of a verifier
 program, so it needs (1) to (3) anyway and adds the verifier's hashing as witness (section 4).
 
-What I would build next, in order: move `WordAndZkCo`'s users to the transparent word coprocessor
-under `run_hidden` (it is the entry, every region and the hiding sponge of `sem_vm`), then the
-pointer link once lane-structure's "ports as rows" lands (one link sum-check to pad instead of one
-per port), then delete the twins as their callers move. The opening (section 5) is ember's decision.
+Built since the first version of this note (section 3a): the word rows of `sem_vm`'s hiding mode
+(the entry, every region, the sponge) are the transparent word coprocessors under `run_hidden`.
+`tree 13` hiding went from 3.27 s to 1.60 s and from 1.56 MB to 1.16 MB with only those moved.
+Next, in order: the single opening for `sem_vm`'s hiding mode (section 5; ember: prototype, test,
+mechanise the mask argument, measure, then decide), the wiring and the multiplier, and the pointer
+link once lane-structure's "ports as rows" lands (one link sum-check to pad instead of one per
+port). The twins are deleted as their callers move; deployed callers move on ember's word.
 
 ## 1. What exists [C]
 
@@ -159,6 +162,88 @@ layer removes the time gap and the feature lag; the size gap is the opening's (s
 are estimates until `sem_vm`'s coprocessors are moved; the cheapest experiment that could refute
 them is the word coprocessor under `run_hidden` on `tree 13`.
 
+## 3a. Measured: the word rows of `sem_vm`'s hiding mode on the layer
+
+`WordAndCo`, `SimdWordAndCo` and `RaggedSimdWordAndCo` implement `Coprocessor`
+(`word_ops.rs`): their provers send through a `Tx`, their verifiers are one generic function each
+with a shared inner half, and `CoProver`/`CoVerifier` delegate (the transparent verifier's field
+operations are the same count as before). `sem_vm`'s `prove_zk` runs the entry as `WordAndCo`,
+every active region in one `RaggedSimdWordAndCo` batch and the sponge as `SimdWordAndCo` (one lane
+per instance), all under `run_hidden`, on the transparent mode's segments: no blinding halves, no
+tiled region systems, link hosts of the transparent geometry. The links, the multiplier and the
+wiring are still their twins. `WordAndZkCo` has no caller left in `sem_vm`; its other callers are
+deployed paths and stay.
+
+hbox (i9-12900, P-cores), 8 threads (`DSIG_THREADS=8`), `--release` with `-C target-cpu=native`,
+Everyday80, `sem_vm_bus_profile tree zk 10 13`, median of 3 runs, 1-minute load 0.6 to 1.2 at the
+start of each run (the box was not idle between this job's own runs; the three runs agree to
+0.6%) [M]:
+
+| `tree 13` | before (`6a9d481b`) | word rows on the layer | transparent (`Classical128`) |
+|---|---|---|---|
+| prove | 3,274 ms | 1,599 ms | 415 ms |
+| verify | 121 ms | 64 ms | 2.2 ms |
+| proof | 1,558,394 B | 1,155,098 B | 311,221 B |
+| table committed | 2^28 bits | 2^27 bits | 2^27 bits (72 M in pieces) |
+| mask bank | 1,090 slots | 833 slots | none |
+
+| `tree 10` | before | word rows on the layer | transparent |
+|---|---|---|---|
+| prove | 467 ms | 193 ms | 59 ms |
+| proof | 630,554 B | 450,386 B | 219,035 B |
+
+Where `tree 13`'s time goes, by the slab's trace (one run of each) [M]:
+
+| phase | before | after | transparent |
+|---|---|---|---|
+| commit | 216 ms | 116 ms | 101 ms (with tiling) |
+| entry rows | 1.5 ms | 0.65 ms | 0.43 ms |
+| region rows | 416 ms (two `WordAndZkCo`) | 55 ms (one ragged batch) | 62 ms |
+| arena link | 505 ms | 309 ms | 23 ms |
+| call link | 607 ms | 416 ms | 44 ms |
+| wiring | 376 ms | 187 ms | 0.1 ms |
+| batch | 790 ms (6 claims) | 326 ms (6 claims) | 59 ms (13 claims) |
+| opening | 322 ms | 175 ms | 101 ms |
+
+The word rows under the layer cost what they cost transparent: the verifier replay does not show.
+They use 195 bank slots (59 for the entry: 56 sent values and one product; 136 for the two
+regions: 130 sent values and two products) and add 11 linear queries to the one opening (4 and 7);
+queries cost no proof bytes. Proof bytes by part, before and after: opening 1,507,990 and
+1,116,726; entry 3,792 and 2,360 (transparent 2,252 with framing); regions 15,656 and 5,440
+(transparent 5,220); call link 14,992 and 14,864; arena link 12,152 and 12,024; wiring 3,812 and
+3,684. The table halved because the word segments lost their blinding halves, and that is what
+made the twins that remain faster: each of them runs a sum-check over the whole table.
+
+**Against the estimate.** Section 3 estimated 1.0 to 1.2 s for `tree 13` once *every* coprocessor
+is on the layer. With the word rows alone it is 1.60 s, of which 912 ms is the two links and the
+wiring, still twins. Their transparent versions take 67 ms. So the same estimate from today's
+measured parts is: 116 (commit) + 56 (word rows) + about 70 (links and wiring on the layer) + the
+batch + 175 (opening). The batch is the unknown: 326 ms at 6 claims, and its first six rounds
+cost per claim, so at the transparent proof's 13 claims it is more, about 0.4 to 0.6 s [E]. That
+gives 0.8 to 1.0 s [E], inside or under the earlier estimate; nothing measured contradicts it.
+What the measurement adds: after the migration the hiding batch is the largest part (the
+transparent claim batch does the same reduction in 59 ms), so the batch should become the
+transparent claim batch with padded messages, which the single opening of section 5 needs anyway.
+
+**Tiling.** `run_hidden` still refuses tiled layouts and `sem_vm`'s hiding layout is whole.
+Lifting it in the slab takes: committing `Layout::committed_table`, and batching each claim as its
+terms on the committed table (`Layout::terms`, with one more term for the blinding half of a
+twin's claim); about 60 lines of `zk.rs`. It is not done, for two reasons measured above. A hiding
+proof may only cut by public counts (a lane's unused words, a host's unused ports), not by the
+activation counts the transparent proof publishes, so at `tree 13` it would commit about 72 M bits
+in the same 2^27 table. And the twins that remain run over the logical table, which tiling does
+not shrink. Tiling belongs with the batch: the transparent claim batch already proves claims as
+terms on a committed table.
+
+**Refusals** (all [M], named in section 7's list of tests). A false row is refused by the honest
+prover; by the verifier at the opening when the prover skips the outer final check; accepted when
+both skip it; and refused by the verifier when the prover makes every check and goes on. That last
+one runs directly on coset ZK-BaseFold in every build; the ZK-Ligero prover asserts its own
+combined query under `debug_assertions`, so there the direct refusal was run once with
+`CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=false` (the test accepts the prover's assertion only in a
+build that has it). One changed element of a hiding proof is refused. Two tables under one system
+give one view under shifted pads, for each of the three coprocessors.
+
 **Cost model of a hiding link.** The layer costs one bank slot per field element a coprocessor
 sends and three per product its verifier takes; nothing scales with the table. Today's links send
 a set of values per port (the adjacent link: `1 + C` values and one product per port), so a hiding
@@ -215,6 +300,19 @@ rows through plain `BinPcs`, open at a point, and check on two tables that the s
 and the opened fibers are explained by a shift of the mask rows and pads (the analogue of
 `the_pads_of_one_witness_explain_the_view_of_another`). Not run.
 
+**A correction to the fiber pads, by analysis, not yet tested** [E]. `BinPcs` encodes the table's
+Möbius transform, so the symbol at a domain point `x` is the table's multilinear extension at
+`(W_0(x), .., W_{k-1}(x))`, the normalised subspace polynomials. For `x` in the first `2^k` points
+of the domain (a fraction `rho` of the positions) that point has a `1` at the top coordinate `t`
+of `x` and zeros above it: the symbol reads only the table's words `[2^t, 2^(t+1))`. Uniform words
+at the low end of the table therefore hide the queried fibers everywhere except on that fraction.
+The pads have to be one block of `q 2^f0` words at the low end of each level `[2^t, 2^(t+1))`,
+about `k - log2(q 2^f0)` blocks (about 1% of a 2^27-bit table, more than a 2^17-bit table holds),
+or the code has to be evaluated off the first `2^k` points, which is what coset ZK-BaseFold's
+"disjoint coset" is and is not the transparent opening as it stands. Likewise the `J` uniform rows
+cost `J / 2^f0` of the table whatever the level structure. The prototype has to settle these with
+the test above before anything else; ember's answer to the proposal is "prototype and test first".
+
 ## 6. A zero-knowledge statement for what ships
 
 For a proof made of `run_hidden` coprocessors: (a) `HiddenAlgebra.view_shift`/`shift_shift` per
@@ -228,9 +326,20 @@ changes until the twins go.
 
 ## 7. Open, and not done
 
-* Tiled layouts are refused by `run_hidden`; the hiding openings commit the table whole.
+* Tiled layouts are refused by `run_hidden`; the hiding openings commit the table whole (section
+  3a says what lifting it takes and why it waits for the batch).
 * The transparent proof bytes are unchanged by construction (`Tx::plain`, `Plain`); the check is
-  the gate's `sem_vm` and slab suites on a clean export, not a byte pin.
-* Timings of the layer on hbox: not taken; the link's hiding cost is one verifier replay and 52
-  slots, below what a timing at these sizes resolves.
+  the gate's `sem_vm` and slab suites, not a byte pin.
+* `sem_vm`'s hiding mode still refuses field rows, static reads, table reads, aligned ports and
+  carried inputs (`refuse_fields_in_zk`), and its links, multiplier and wiring are twins.
 * 2026/2880 and 2026/391 are not read.
+
+Tests of the word rows on the layer: `dsig-slab` `word_ops::tests::`
+`the_word_coprocessors_run_hiding_on_their_transparent_segments`,
+`a_false_row_is_refused_hiding_and_accepted_without_the_outer_final_check`,
+`a_changed_element_of_a_hiding_word_proof_is_refused`,
+`the_pads_of_one_table_explain_the_view_of_another`; `hidden::tests::`
+`the_hidden_quadratic_rounds_are_the_transparent_ones`; `panzk-zkvm` `sem_vm::tests::`
+`the_hiding_word_rows_refuse_a_false_row_and_a_changed_proof`,
+`a_hiding_call_cannot_read_an_unconstrained_lane`, and the hiding scenarios of `tests/sem_vm_v2.rs`
+(5, 7, 8, 9). Lean: `HiddenAlgebra.quadNext_eq`, `Hid.eval_quadNext`.

@@ -47,14 +47,16 @@
 //!   instance record of 12 words.
 //! * **Lazy Merkle state DAG (`KeccakSponge1BlockCo` + pointer link):** only the `O(visited)`
 //!   hash compressions actually executed are committed and verified (transparent / Akita use
-//!   `KeccakSponge1BlockCo`; hiding ZK mode verifies the identical Keccak-p sponge in a
-//!   [`WordSystem`] via [`WordAndZkCo`]).
+//!   `KeccakSponge1BlockCo`; the hiding mode proves the identical Keccak-p sponge as a
+//!   [`WordSystem`], one lane per instance, with [`SimdWordAndCo`]).
 //! * **Total fuel & atomic revert ([`SemOutcome`]):** when `fuel_in < cost`, an activation takes
 //!   the `OutOfFuel` branch cleanly and the `"entry"` settlement boundary enforces
 //!   `settled_root = if outcome == Ok { post_root } else { pre_root }`.
 //! * **Three opening backends:** transparent `BinPcs` (`SPO1` [`SlabOpening`]), compressed
-//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`] (`WordAndZkCo` +
-//!   `PointerLinkZkCo` for calls, arena and hash ports).
+//!   [`SlabAkitaProof`] (`dsig_compress::wrap`), and hiding [`ZkSlabProver`]: the word rows are
+//!   the transparent mode's coprocessors on the transparent mode's segments, run hiding
+//!   ([`ZkSlabProver::run_hidden`], `dsig_slab::hidden`); calls, arena and hash ports are
+//!   `PointerLinkZkCo`.
 
 use std::sync::OnceLock;
 
@@ -74,9 +76,10 @@ use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, 
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::pointer_link_zk::{PointerLinkZkCo, PointerLinkZkProof};
 use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
+use dsig_slab::hidden::{Coprocessor, HiddenProof};
 use dsig_slab::word_ops::{
     RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, ShiftOp,
-    SimdWordAndCo, WordAndCo, WordAndProof, WordAndZkCo, WordAndZkProof,
+    SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof,
     WordCircuitBundle, WordSystem,
 };
 use dsig_slab::zk::{ZkCoProver, ZkOpening, ZkSlabProver, ZkSlabVerifier};
@@ -87,8 +90,8 @@ use crate::simd_jit::CompiledWordWitness;
 
 const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v7";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v7";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v8";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v8";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v9";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v9";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM7";
@@ -298,13 +301,12 @@ fn keccak_zk_record_words(kind: HashSpongeKind) -> ([usize; 8], [usize; 4]) {
     (core::array::from_fn(|k| k), core::array::from_fn(|j| out + j))
 }
 
-/// Load the pinned Lean-authored single-instance 64-byte Keccak-p sponge [`WordSystem`]
-/// (`keccak256_64b.wprog` / `turboshake12_64b.wprog`) and tile it over `instances` (a power of
-/// two) slots at power-of-two stride ([`WordSystem::tile_lanes`]) for hiding [`ZkSlabProver`]
-/// proofs, so instance `i`'s input and output words sit at fixed offsets of a record slot and the
-/// hash pointer link can read them ([`SemVmProgram::link_parts`]). The segment has the size the
-/// packed replication had (`25 (rounds + 1) 2^lh` rounds up to the same power of two).
-fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> WordSystem {
+/// The pinned Lean-authored single-instance 64-byte Keccak-p sponge [`WordSystem`]
+/// (`keccak256_64b.wprog` / `turboshake12_64b.wprog`). The hiding mode proves `2^lh` instances of
+/// it as the lanes of one [`SimdWordAndCo`] segment, so instance `i`'s input and output words sit
+/// at fixed offsets of lane `i` (a record slot of `2^stride_vars` words, [`keccak_zk_instance`])
+/// and the hash pointer link can read them ([`SemVmProgram::link_parts`]).
+fn keccak_zk_system(kind: HashSpongeKind) -> &'static WordSystem {
     static KECCAK256_SINGLE: OnceLock<WordSystem> = OnceLock::new();
     static TURBOSHAKE12_SINGLE: OnceLock<WordSystem> = OnceLock::new();
     let base = match kind {
@@ -317,9 +319,8 @@ fn load_keccak_zk_system(kind: HashSpongeKind, instances: usize) -> WordSystem {
     };
     let (words_per_inst, stride_vars) = keccak_zk_instance(kind);
     debug_assert_eq!(base.word_count, words_per_inst);
-    assert!(instances.is_power_of_two(), "sponge instances are a power of two");
     debug_assert_eq!(base.transparent_word_vars(), stride_vars);
-    base.tile_lanes(instances.trailing_zeros() as usize)
+    base
 }
 
 fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
@@ -2199,8 +2200,8 @@ impl SemVmProgram {
             .collect();
 
         let plain_entry = load_entry_system(self.root_mode, false);
-        let arena_hosts = !self.link_hosts(LinkKind::Arena, &plain_entry, &region_lane_vars, false).is_empty();
-        let hash_hosts = !self.link_hosts(LinkKind::Hash, &plain_entry, &region_lane_vars, false).is_empty();
+        let arena_hosts = !self.link_hosts(LinkKind::Arena, &plain_entry, &region_lane_vars).is_empty();
+        let hash_hosts = !self.link_hosts(LinkKind::Hash, &plain_entry, &region_lane_vars).is_empty();
         let arena = if exec.arena_queries.is_empty() && !arena_hosts {
             None
         } else {
@@ -2302,11 +2303,11 @@ impl SemVmProgram {
             if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 {
                 return Err(SemVmError::InvalidStatement("invalid arena shape".into()));
             }
-        } else if !self.link_hosts(LinkKind::Arena, &load_entry_system(self.root_mode, false), &shape.region_lane_vars, false).is_empty() {
+        } else if !self.link_hosts(LinkKind::Arena, &load_entry_system(self.root_mode, false), &shape.region_lane_vars).is_empty() {
             // Without an arena there is no pointer link to hold an enabled arena port to a cell.
             return Err(SemVmError::InvalidStatement("active arena ports need an arena".into()));
         }
-        if !self.link_hosts(LinkKind::Hash, &load_entry_system(self.root_mode, false), &shape.region_lane_vars, false).is_empty() {
+        if !self.link_hosts(LinkKind::Hash, &load_entry_system(self.root_mode, false), &shape.region_lane_vars).is_empty() {
             // Likewise a hash port needs a sponge table of at least two instances to point into.
             if shape.hash_log_instances.is_none_or(|lh| lh < 1) {
                 return Err(SemVmError::InvalidStatement("active hash ports need a sponge table".into()));
@@ -2316,7 +2317,7 @@ impl SemVmProgram {
         // point into: without one there is no link to hold an enabled port to a record.
         let entry = load_entry_system(self.root_mode, false);
         for w in self.exec_widths() {
-            if !self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars, false).is_empty()
+            if !self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars).is_empty()
                 && self.exec_parts(&shape.region_lane_vars, w).is_empty()
             {
                 return Err(SemVmError::InvalidStatement(format!("active call ports of record width {w} and no active region of that width")));
@@ -2390,19 +2391,19 @@ impl SemVmProgram {
         }
         if let Some(a) = shape.arena {
             specs.push(("arena".into(), cut(6 + a.log_k, vec![Axis::zero(a.log_k, tiles.map_or(0, |c| c.arena_words))])?));
-            for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars, false) {
+            for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), host_axes(&host)?));
             }
         }
         if let Some(lh) = shape.hash_log_instances {
             let hashes = tiles.map_or(0, |c| c.hash_ops);
             specs.push(("keccak".into(), cut(KeccakCo::vars(1usize << lh), vec![Axis::zero(5, 25), Axis::repeat(lh, hashes), Axis::whole(1)])?));
-            for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars, false) {
+            for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), host_axes(&host)?));
             }
         }
         for w in self.exec_widths() {
-            for host in self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars, false) {
+            for host in self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), host_axes(&host)?));
             }
         }
@@ -2423,11 +2424,9 @@ impl SemVmProgram {
     /// The hosts of a pointer link: the entry and every active region with ports of that kind.
     /// Arena ports are `(en, addr, val)`; hash ports `(en, in[0..8], out[0..4])`, which only regions
     /// have; call ports (the entry's root call and every subcall) read the 9-word activation record
-    /// of [`Self::exec_parts`] with `en` as its first value. In the hiding mode (`zk`) a host is a [`WordAndZkCo`] segment: its data half holds the
-    /// lanes (`2^max(lv + wv, 6)` words, so a region host may have lanes past its `2^lv` that no
-    /// circuit constrains: their ports only read, and no target part includes them) and its
-    /// blinding half, which the link never reads, is the segment's top variable.
-    fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>], zk: bool) -> Vec<LinkHostSpec> {
+    /// of [`Self::exec_parts`] with `en` as its first value. A host's segment is the same in
+    /// every mode: the entry's words, or a region's `2^lv` lanes of `2^wv` words.
+    fn link_hosts(&self, kind: LinkKind, entry: &EntrySystem, region_lane_vars: &[Option<usize>]) -> Vec<LinkHostSpec> {
         let prefix = kind.prefix();
         let entry_ports = match kind {
             LinkKind::Arena => entry.arena_ports.clone(),
@@ -2441,7 +2440,7 @@ impl SemVmProgram {
                 ptr_seg: format!("{prefix}_entry"),
                 region: None,
                 lane_vars: 0,
-                stride_vars: if zk { 6 + entry.sys.word_vars() } else { WordAndCo::segment_vars(&entry.sys) },
+                stride_vars: WordAndCo::segment_vars(&entry.sys),
                 ports: entry_ports,
             });
         }
@@ -2458,7 +2457,7 @@ impl SemVmProgram {
                     seg: format!("r{k}"),
                     ptr_seg: format!("{prefix}{k}"),
                     region: Some(k),
-                    lane_vars: if zk { (lv + wv).max(6) - wv } else { lv },
+                    lane_vars: lv,
                     stride_vars: 6 + wv,
                     ports,
                 });
@@ -2472,10 +2471,10 @@ impl SemVmProgram {
     /// `(segment, entry_vars, slot_vars, column bit offsets)`. A call port reads the activation it
     /// calls through its pointer (see `notes/pointer-link.md`, section 5).
     ///
-    /// A part is exactly the `2^lv` lanes the region's circuit constrains, in every mode. A hiding
-    /// segment's data half can be larger (`2^max(lv + wv, 6)` words); the words past the lanes
-    /// are constrained by nothing, so a part that reached them would let a call read a record the
-    /// prover wrote freely (`notes/pointer-link.md`, section 8; Lean
+    /// A part is exactly the `2^lv` lanes the region's circuit constrains, which in every mode is
+    /// the region's whole segment. Words that no circuit constrains must stay outside every part:
+    /// a part that reached them would let a call read a record the prover wrote freely
+    /// (`notes/pointer-link.md`, section 8; Lean
     /// `PanZk.Zkvm.ExecLookup.tooth_unconstrained_lane_forges`).
     /// Only the regions whose record has `width` words are parts of that width's link.
     fn exec_parts(&self, region_lane_vars: &[Option<usize>], width: usize) -> Vec<(String, usize, usize, Vec<usize>)> {
@@ -2713,7 +2712,7 @@ impl SemVmProgram {
             }
         };
         let hosts = self
-            .link_hosts(kind, entry, &shape.region_lane_vars, zk)
+            .link_hosts(kind, entry, &shape.region_lane_vars)
             .into_iter()
             .map(|h| {
                 Ok(LinkHost { seg: id(&h.seg)?, lane_vars: h.lane_vars, stride_vars: h.stride_vars, ptr_seg: id(&h.ptr_seg)?, ports: h.ports })
@@ -2772,7 +2771,7 @@ impl SemVmProgram {
     /// Layout segments of the hiding link of one kind: the pointer segments and the blinding
     /// segment, sized from the same hosts [`Self::build_zk_link`] uses.
     fn zk_link_specs(&self, kind: LinkKind, entry: &EntrySystem, shape: &SemTraceShape) -> Vec<(String, usize)> {
-        let specs = self.link_hosts(kind, entry, &shape.region_lane_vars, true);
+        let specs = self.link_hosts(kind, entry, &shape.region_lane_vars);
         if specs.is_empty() {
             return Vec::new();
         }
@@ -2861,36 +2860,38 @@ impl SemVmProgram {
         Ok(())
     }
 
+    /// The hiding table's entry system and layout. The word segments (`entry`, `r<k>`, the
+    /// sponge's `keccak`) are the transparent coprocessors' segments, with no blinding rows: they
+    /// run hiding ([`ZkSlabProver::run_hidden`]). The links' `*_blind` segments and the
+    /// multiplier's segment are those of their hiding twins. Every segment is whole.
     fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
         let entry = load_entry_system(self.root_mode, oblivious);
-        let mut specs: Vec<(String, usize)> = vec![("entry".into(), entry.sys.segment_vars())];
-        let mut tiled_regions: Vec<Option<WordSystem>> = Vec::with_capacity(self.regions.len());
+        let mut specs: Vec<(String, usize)> = vec![("entry".into(), WordAndCo::segment_vars(&entry.sys))];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
-                let tiled = self.regions[k].system.tile_lanes(lv);
-                specs.push((format!("r{k}"), tiled.segment_vars()));
-                tiled_regions.push(Some(tiled));
-            } else {
-                tiled_regions.push(None);
+                specs.push((format!("r{k}"), SimdWordAndCo::segment_vars(&self.regions[k].system, lv)));
             }
         }
         if let Some(a) = shape.arena {
             specs.push(("arena".into(), 6 + a.log_k));
             specs.extend(self.zk_link_specs(LinkKind::Arena, &entry, shape));
         }
-        let keccak_zk = shape.hash_log_instances.map(|lh| {
-            let kz = load_keccak_zk_system(self.hash_kind, 1usize << lh);
-            specs.push(("keccak".into(), kz.segment_vars()));
+        if let Some(lh) = shape.hash_log_instances {
+            specs.push(("keccak".into(), SimdWordAndCo::segment_vars(keccak_zk_system(self.hash_kind), lh)));
             specs.extend(self.zk_link_specs(LinkKind::Hash, &entry, shape));
-            kz
-        });
+        }
         specs.extend(self.zk_link_specs(LinkKind::Exec(RECORD_WORDS), &entry, shape));
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), IntMulMode::General { log_n: lm }.segment_vars()));
         }
         let refs: Vec<(&str, usize)> = specs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         let layout = Layout::new(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))?;
-        Ok(ZkPlan { entry, tiled_regions, keccak_zk, layout })
+        Ok(ZkPlan { entry, layout })
+    }
+
+    /// The hiding sponge of `2^lh` instances: the single-instance system, one lane per instance.
+    fn sponge_zk_co(&self, layout: &Layout, lh: usize) -> Result<SimdWordAndCo<'static>, SemVmError> {
+        SimdWordAndCo::new(layout, "keccak", keccak_zk_system(self.hash_kind), lh).map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))
     }
 
     /// Build public statement pins and cross-segment bridge [`Wiring`] (plain/Akita mode).
@@ -2944,7 +2945,7 @@ impl SemVmProgram {
     ) -> Result<Wiring, SemVmError> {
         let layout = &plan.layout;
         let mut w = Wiring::default();
-        let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
+        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
         pin_entry_statement(
             &mut w,
@@ -2964,16 +2965,13 @@ impl SemVmProgram {
                 if r.muls.is_empty() {
                     continue;
                 }
-                let tiled = plan.tiled_regions[k].as_ref().expect("tiled region");
-                let rco = WordAndZkCo::new(layout, &format!("r{k}"), tiled)
+                let rco = SimdWordAndCo::new(layout, &format!("r{k}"), &r.system, lv)
                     .map_err(|e| SemVmError::Layout(format!("r{k} zk: {e:?}")))?;
-                let wv = r.system.transparent_word_vars();
                 for l in 0..(1usize << lv) {
-                    let lane_base = l << wv;
                     for m in &r.muls {
                         wire_intmul_slot(
                             &mut w,
-                            |word_idx| rco.bit_position(layout, lane_base + word_idx, 0),
+                            |word_idx| rco.bit_position(layout, l, word_idx, 0),
                             |off, bit| mul_co.bit_position(layout, slot, off, bit),
                             m,
                         );
@@ -3360,15 +3358,16 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
-    /// The layout of the data half [`Self::prove_zk`] commits for `exec` (the plain counterpart
-    /// is [`SemPlainTable::layout`]).
+    /// The layout of the table [`Self::prove_zk`] commits for `exec` (the plain counterpart is
+    /// [`SemPlainTable::layout`]).
     pub fn zk_layout(&self, exec: &SemExecution) -> Result<Layout, SemVmError> {
         let shape = self.compute_shape(exec, true, false);
         self.validate_shape(&shape, true)?;
         Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
     }
 
-    /// Prove a hiding zero-knowledge [`SemVmZkProof`] (`WordAndZkCo` + `PointerLinkZkCo`).
+    /// Prove a hiding zero-knowledge [`SemVmZkProof`]: the transparent word coprocessors run
+    /// hiding, and the hiding twins of the links, the multiplier and the wiring.
     ///
     /// The proof hides the table's contents but publishes its size classes in
     /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded up
@@ -3483,23 +3482,19 @@ impl SemVmProgram {
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
         let mut data_words = vec![0u64; layout.words()];
 
-        // 1. Entry segment (`WordAndZkCo`).
-        let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
+        // 1. Entry segment.
+        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
         let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope);
-        entry_co.fill(layout, &entry_w, &mut data_words, &mut rng);
+        entry_co.fill(layout, &entry_w, &mut data_words);
 
-        // 2. Active regions evaluated in 1 pass via SIMD JIT, then filled into `WordAndZkCo`.
-        let mut region_cos: Vec<WordAndZkCo<'_>> = Vec::new();
+        // 2. Active regions, evaluated in one pass by the SIMD JIT into their segments.
         let mut mul_instances: Vec<IntMulInstance> = Vec::new();
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             let Some(lv) = *opt_lv else { continue };
             let r = &self.regions[k];
-            let tiled = plan.tiled_regions[k].as_ref().expect("tiled region");
-            let rco = WordAndZkCo::new(layout, &format!("r{k}"), tiled)
-                .map_err(|e| SemVmError::Prove(format!("r{k} zk: {e:?}")))?;
             let num_lanes = 1usize << lv;
-            let stride = r.jit.lane_stride();
+            let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
             let mut lane_refs: Vec<&[u64]> = Vec::with_capacity(num_lanes);
             for act in &exec.region_lane_inputs[k] {
                 lane_refs.push(act.as_slice());
@@ -3507,20 +3502,20 @@ impl SemVmProgram {
             while lane_refs.len() < num_lanes {
                 lane_refs.push(r.pad_jit_inputs.as_slice());
             }
-            let mut seg_buf = vec![0u64; num_lanes * stride];
-            r.jit.eval_batch(&lane_refs, &mut seg_buf);
-            rco.fill(layout, &seg_buf, &mut data_words, &mut rng);
+            let seg_slice = &mut data_words[layout.word_range(seg)];
+            r.jit.eval_batch(&lane_refs, seg_slice);
 
             if !r.muls.is_empty() {
+                let stride = r.jit.lane_stride();
                 for l in 0..num_lanes {
-                    let lane_w = &seg_buf[l * stride..l * stride + r.system.word_count];
+                    let lane_w = &seg_slice[l * stride..l * stride + r.system.word_count];
                     for m in &r.muls {
                         mul_instances.push(IntMulInstance::from_u64(lane_w[m.a_word], lane_w[m.b_word]));
                     }
                 }
             }
-            region_cos.push(rco);
         }
+        let regions_co = self.build_ragged_regions_co(layout, &shape)?;
 
         // 3. Write-once ADT arena: its words, read by the arena pointer link.
         if let Some(a) = shape.arena {
@@ -3531,18 +3526,16 @@ impl SemVmProgram {
             data_words[layout.word_range(seg)][..exec.arena_words.len()].copy_from_slice(&exec.arena_words);
         }
 
-        // 4. ZK Keccak sponge (`WordAndZkCo`), one instance per hash op (zero messages pad the
-        //    rest), read by the hash pointer link.
-        let keccak_co = if let (Some(lh), Some(kz)) = (shape.hash_log_instances, &plan.keccak_zk) {
+        // 4. The sponge as word rows, one lane per hash op (zero messages pad the rest), read by
+        //    the hash pointer link.
+        let keccak_co = if let Some(lh) = shape.hash_log_instances {
             let instances = 1usize << lh;
             if exec.hash_ops.len() > instances {
                 return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
             let msgs: Vec<[u64; 8]> = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)).collect();
-            let kw = fill_keccak_zk_witness(self.hash_kind, &msgs);
-            let k_co = WordAndZkCo::new(layout, "keccak", kz)
-                .map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}")))?;
-            k_co.fill(layout, &kw, &mut data_words, &mut rng);
+            let k_co = self.sponge_zk_co(layout, lh)?;
+            data_words[layout.word_range(k_co.seg)].copy_from_slice(&fill_keccak_zk_witness(self.hash_kind, &msgs));
             Some(k_co)
         } else {
             None
@@ -3576,12 +3569,10 @@ impl SemVmProgram {
         let wiring = self.build_zk_wiring(&plan, pub_stmt, &shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
-        let mut shapes: Vec<Vec<Vec<usize>>> = vec![entry_co.mask_degrees(layout)];
-        for rco in &region_cos {
-            shapes.push(rco.mask_degrees(layout));
-        }
+        let mut shapes: Vec<Vec<Vec<usize>>> =
+            vec![entry_co.hidden_shape(layout).mask_shape(), regions_co.hidden_shape(layout).mask_shape()];
         if let Some(kc) = &keccak_co {
-            shapes.push(kc.mask_degrees(layout));
+            shapes.push(kc.hidden_shape(layout).mask_shape());
         }
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
@@ -3607,14 +3598,11 @@ impl SemVmProgram {
         )
         .map_err(|e| SemVmError::Prove(format!("zk commit: {e:?}")))?;
 
-        let entry_p = sp.run(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
-        let mut region_ps = Vec::with_capacity(region_cos.len());
-        for (idx, rco) in region_cos.iter().enumerate() {
-            region_ps.push(sp.run(rco, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("r[{idx}] zk: {e:?}")))?);
-        }
+        let entry_p = sp.run_hidden(&entry_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
+        let regions_p = sp.run_hidden(&regions_co, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("regions zk: {e:?}")))?;
         let keccak_p = keccak_co
             .as_ref()
-            .map(|kc| sp.run(kc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}"))))
+            .map(|kc| sp.run_hidden(kc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("keccak zk: {e:?}"))))
             .transpose()?;
         let intmul_p = mul_co
             .as_ref()
@@ -3636,7 +3624,7 @@ impl SemVmProgram {
             trace_shape: shape,
             opening,
             entry: entry_p,
-            regions: region_ps,
+            regions: regions_p,
             keccak: keccak_p,
             intmul: intmul_p,
             arena_link: arena_link_p,
@@ -3701,24 +3689,10 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
         let layout = &plan.layout;
 
-        let entry_co = WordAndZkCo::new(layout, "entry", &plan.entry.sys)
+        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
-        let mut region_cos: Vec<WordAndZkCo<'_>> = Vec::new();
-        for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
-            if opt_lv.is_some() {
-                let tiled = plan.tiled_regions[k].as_ref().expect("tiled region");
-                region_cos.push(
-                    WordAndZkCo::new(layout, &format!("r{k}"), tiled)
-                        .map_err(|e| SemVmError::Layout(format!("r{k} zk: {e:?}")))?,
-                );
-            }
-        }
-        let keccak_co = plan
-            .keccak_zk
-            .as_ref()
-            .map(|kz| WordAndZkCo::new(layout, "keccak", kz))
-            .transpose()
-            .map_err(|e| SemVmError::Layout(format!("keccak zk: {e:?}")))?;
+        let regions_co = self.build_ragged_regions_co(layout, shape)?;
+        let keccak_co = shape.hash_log_instances.map(|lh| self.sponge_zk_co(layout, lh)).transpose()?;
         let mul_co = shape
             .intmul_log_n
             .map(|lm| IntMulZkCo::new(layout, "intmul", IntMulMode::General { log_n: lm }))
@@ -3731,7 +3705,7 @@ impl SemVmProgram {
         let wiring = self.build_zk_wiring(&plan, stmt, shape, fuel_envelope)?;
         let wz = WiringZk(&wiring);
 
-        if proof.regions.len() != region_cos.len()
+        if proof.regions.inner.num_regions() != regions_co.num_regions()
             || proof.keccak.is_some() != keccak_co.is_some()
             || proof.intmul.is_some() != mul_co.is_some()
             || proof.arena_link.is_some() != arena_link.is_some()
@@ -3743,12 +3717,10 @@ impl SemVmProgram {
             });
         }
 
-        let mut shapes: Vec<Vec<Vec<usize>>> = vec![entry_co.mask_degrees(layout)];
-        for rco in &region_cos {
-            shapes.push(rco.mask_degrees(layout));
-        }
+        let mut shapes: Vec<Vec<Vec<usize>>> =
+            vec![entry_co.hidden_shape(layout).mask_shape(), regions_co.hidden_shape(layout).mask_shape()];
         if let Some(kc) = &keccak_co {
-            shapes.push(kc.mask_degrees(layout));
+            shapes.push(kc.hidden_shape(layout).mask_shape());
         }
         if let Some(mc) = &mul_co {
             shapes.push(mc.mask_degrees(layout));
@@ -3773,18 +3745,17 @@ impl SemVmProgram {
         )
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
 
-        sv.run(&entry_co, &proof.entry, &mut t).map_err(|e| SemVmError::Rejected {
+        // The word rows' checks are linear queries on the mask bank: `finish` discharges them.
+        sv.run_hidden(&entry_co, &proof.entry, &mut t).map_err(|e| SemVmError::Rejected {
             coprocessor: "entry".into(),
             reason: format!("{e:?}"),
         })?;
-        for (idx, (rco, rp)) in region_cos.iter().zip(&proof.regions).enumerate() {
-            sv.run(rco, rp, &mut t).map_err(|e| SemVmError::Rejected {
-                coprocessor: format!("r[{idx}]"),
-                reason: format!("{e:?}"),
-            })?;
-        }
+        sv.run_hidden(&regions_co, &proof.regions, &mut t).map_err(|e| SemVmError::Rejected {
+            coprocessor: "regions".into(),
+            reason: format!("{e:?}"),
+        })?;
         if let (Some(kc), Some(kp)) = (&keccak_co, &proof.keccak) {
-            sv.run(kc, kp, &mut t).map_err(|e| SemVmError::Rejected {
+            sv.run_hidden(kc, kp, &mut t).map_err(|e| SemVmError::Rejected {
                 coprocessor: "keccak".into(),
                 reason: format!("{e:?}"),
             })?;
@@ -3858,8 +3829,6 @@ fn arena_target(seg: SegId, log_k: usize) -> LinkTarget {
 
 struct ZkPlan {
     entry: EntrySystem,
-    tiled_regions: Vec<Option<WordSystem>>,
-    keccak_zk: Option<WordSystem>,
     layout: Layout,
 }
 
@@ -4112,7 +4081,7 @@ pub enum SemOpeningMode {
     BinPcs(BinTarget),
     /// Compressed `Ring71` LaBRADOR [`SlabAkitaProof`] (`SPA1`).
     Akita,
-    /// Hiding zero-knowledge [`ZkSlabProver`] (`WordAndZkCo` + `PointerLinkZkCo`).
+    /// Hiding zero-knowledge [`ZkSlabProver`] ([`SemVmProgram::prove_zk`]).
     Zk(BinZkProfile),
 }
 
@@ -4370,9 +4339,12 @@ impl SemVmAkitaProof {
 pub struct SemVmZkProof {
     pub trace_shape: SemTraceShape,
     pub opening: ZkOpening,
-    pub entry: WordAndZkProof,
-    pub regions: Vec<WordAndZkProof>,
-    pub keccak: Option<WordAndZkProof>,
+    /// The entry's rows ([`WordAndCo`], run hiding).
+    pub entry: HiddenProof<WordAndProof>,
+    /// Every active region's rows in one batch ([`RaggedSimdWordAndCo`], run hiding).
+    pub regions: HiddenProof<RaggedSimdWordAndProof>,
+    /// The sponge's rows, one lane per instance ([`SimdWordAndCo`], run hiding).
+    pub keccak: Option<HiddenProof<SimdWordAndProof>>,
     pub intmul: Option<IntMulZkProof>,
     pub arena_link: Option<PointerLinkZkProof>,
     pub hash_link: Option<PointerLinkZkProof>,
@@ -4384,9 +4356,11 @@ pub struct SemVmZkProof {
 impl SemVmZkProof {
     pub fn byte_len(&self) -> usize {
         self.opening.byte_len()
-            + self.entry.byte_len()
-            + self.regions.iter().map(WordAndZkProof::byte_len).sum::<usize>()
-            + self.keccak.as_ref().map_or(0, WordAndZkProof::byte_len)
+            + self.entry.inner.byte_len()
+            + self.entry.added_bytes()
+            + self.regions.inner.byte_len()
+            + self.regions.added_bytes()
+            + self.keccak.as_ref().map_or(0, |k| k.inner.byte_len() + k.added_bytes())
             + self.intmul.as_ref().map_or(0, IntMulZkProof::byte_len)
             + self.arena_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
             + self.hash_link.as_ref().map_or(0, PointerLinkZkProof::byte_len)
@@ -4438,10 +4412,12 @@ mod tests {
                 ],
                 [u64::MAX; 8],
             ];
-            let kz = load_keccak_zk_system(kind, msgs.len());
+            let kz = keccak_zk_system(kind);
             let wit = fill_keccak_zk_witness(kind, &msgs);
-            assert!(kz.eval_check(&wit), "{kind:?} WordSystem witness must satisfy all rows");
             let (_, stride_vars) = keccak_zk_instance(kind);
+            for i in 0..msgs.len() {
+                assert!(kz.eval_check(&wit[i << stride_vars..(i << stride_vars) + kz.word_count]), "{kind:?}: instance {i} satisfies every row");
+            }
             let (in_words, out_words) = keccak_zk_record_words(kind);
 
             let co = KeccakSponge1BlockCo::new(kind.variant(), SegId(0), 4, 64, kind.domain_byte()).unwrap();
@@ -4636,12 +4612,12 @@ mod tests {
     }
 
     /// A hiding-mode call may only read a lane its region's circuit constrains
-    /// (Lean `PanZk.Zkvm.ExecLookup.tooth_unconstrained_lane_forges`). A region of `2^lv` lanes of
-    /// `2^wv` words with `lv + wv < 6` leaves unconstrained words in its segment's data half (a
-    /// hiding segment has at least 64 data words). The forger writes a lane-shaped record with a
-    /// return value of its choice there, has the root lane take that value from its call, and
-    /// claims the statement that follows. Every region circuit holds; only the call link's target
-    /// decides. It must not reach past the `2^lv` constrained lanes.
+    /// (Lean `PanZk.Zkvm.ExecLookup.tooth_unconstrained_lane_forges`). A region's hiding segment
+    /// is exactly its `2^lv` constrained lanes, so the words nearest to it that nothing constrains
+    /// are the table's padding past the last segment. The forger writes a lane-shaped record
+    /// with a return value of its choice there, has the root lane take that value from its call,
+    /// and claims the statement that follows. Every region circuit holds; only the call link's
+    /// target decides. It must not reach past the constrained lanes.
     #[test]
     fn a_hiding_call_cannot_read_an_unconstrained_lane() {
         let prog = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
@@ -4653,10 +4629,11 @@ mod tests {
         prog.verify_zk(&exec.statement, profile, &honest).unwrap();
 
         // The root lane (`dispatch`, region 0) and its call into `branch_even` (region 1): one
-        // activation of 16-word lanes, so the hiding data half has unconstrained lanes.
+        // activation, so the callee's segment is that one lane and holds no other word.
         let (caller, callee) = (&prog.regions[0], &prog.regions[1]);
         let wv = callee.system.transparent_word_vars();
-        assert!(wv < 6, "the callee's single lane leaves free words in a 64-word data half");
+        let zk_layout = prog.zk_layout(&exec).unwrap();
+        assert_eq!(zk_layout.segment(zk_layout.id("r1").unwrap()).vars, 6 + wv, "the callee's segment is its one lane");
         let eval = |inputs: &[u64]| {
             let mut lane = vec![0u64; caller.jit.lane_stride()];
             caller.jit.eval_batch(&[inputs], &mut lane);
@@ -4706,7 +4683,7 @@ mod tests {
         lie.statement.settled_root = lie.post_root;
         assert_ne!(lie.statement.ret0, exec.statement.ret0, "the forged statement is false");
 
-        // The record the forged call reads, written into the callee's unconstrained second lane.
+        // The record the forged call reads, written into the table's padding.
         let record = [
             (callee.en_word, forged_lane[port.en_word]),
             (callee.region_id_word, forged_lane[port.callee_word]),
@@ -4718,9 +4695,10 @@ mod tests {
             (callee.status_word, forged_lane[port.status_word]),
         ];
         let plant = move |layout: &Layout, words: &mut [u64]| {
-            let lane1 = layout.word_range(layout.id("r1").unwrap()).start + (1 << wv);
+            let used: usize = layout.segments().iter().map(|s| 1usize << (s.vars - 6)).sum();
+            assert!(used + (1 << wv) <= words.len(), "the table has padding for a lane-shaped record");
             for (w, v) in record {
-                words[lane1 + w] = v;
+                words[used + w] = v;
             }
         };
         let shape = prog.compute_shape(&lie, true, false);
@@ -4730,6 +4708,101 @@ mod tests {
         let verdict = prog.verify_zk(&lie.statement, profile, &forged.expect("the forger still produces a proof"));
         let err = format!("{:?}", verdict.expect_err("a false statement was proved through an unconstrained lane"));
         assert!(err.contains("exec_link"), "{err}");
+    }
+
+    /// The word rows of the hiding mode (the entry's, the regions', the sponge's) at the level of
+    /// a whole proof. A table with one false row gets no proof from the honest prover: its replay
+    /// of the coprocessor's verifier finds the outer final check false of its pads. A proof with
+    /// one padded element of the word rows changed is refused: at the opening, where the rows'
+    /// checks are discharged, or before it by a later coprocessor whose coins the change moved
+    /// and which checks its own final at once. (The check that carries the rows, shown to accept
+    /// a false table when both parties skip it, and a prover that goes on regardless:
+    /// `dsig_slab::word_ops::tests::a_false_row_is_refused_hiding_and_accepted_without_the_outer_final_check`.)
+    #[test]
+    fn the_hiding_word_rows_refuse_a_false_row_and_a_changed_proof() {
+        let kind = HashSpongeKind::TurboShake12;
+        let prog = SemVmProgram::embedded_lazy_merkle_loop(kind).unwrap();
+        // A Merkle path of two steps: cell 0, the leaf's hash record, then per step a sibling's
+        // hash record, `(side, sibling)` and the list cell.
+        let cons = |arena: &mut Vec<u64>, fst: u64, snd: u64| {
+            arena.extend([fst, snd]);
+            (arena.len() / 2 - 1) as u64
+        };
+        let hash = |arena: &mut Vec<u64>, h: [u64; 4]| {
+            if !(arena.len() / 2).is_multiple_of(2) {
+                arena.extend([0, 0]);
+            }
+            arena.extend(h);
+            (arena.len() / 2 - 2) as u64
+        };
+        let mut arena = Vec::new();
+        cons(&mut arena, 0, 0);
+        let leaf = hash(&mut arena, [0xAA01, 0xBB02, 0xCC03, 0xDD04]);
+        let mut head = 0u64;
+        for d in (0..2u64).rev() {
+            let sib = hash(&mut arena, [0x1000 + d, 0x2000 + 3 * d, 0x3000 + 7 * d, 0x4000 + 11 * d]);
+            let meta = cons(&mut arena, d & 1, sib);
+            head = cons(&mut arena, meta, head);
+        }
+        let exec = prog.execute(0, leaf, head, 1 << 20, [5, 6, 7, 8], arena).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        assert!(exec.hash_ops.len() >= 2 && exec.activation_counts[0] >= 2);
+
+        let profile = BinZkProfile::Everyday80;
+        let shape = prog.compute_shape(&exec, true, false);
+        let prove = |tamper: Option<&dyn Fn(&Layout, &mut [u64])>| {
+            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, profile, [7; 32], tamper)
+        };
+        let honest = prove(None).unwrap();
+        prog.verify_zk(&exec.statement, profile, &honest).unwrap();
+        assert!(honest.keccak.is_some());
+
+        // In `words` (one lane, one instance, the entry), the first bit 5 whose flip makes a row
+        // of `sys` false: the word to lie about.
+        let false_word = |sys: &WordSystem, words: &[u64]| {
+            assert!(sys.eval_check(&words[..sys.word_count]));
+            (0..sys.word_count)
+                .find(|&w| {
+                    let mut lie = words[..sys.word_count].to_vec();
+                    lie[w] ^= 1 << 5;
+                    !sys.eval_check(&lie)
+                })
+                .expect("some word is bound by a row")
+        };
+        let entry = load_entry_system(prog.root_mode, false);
+        let (r0, kz) = (&prog.regions[0], keccak_zk_system(kind));
+        let lies: [(&str, &str, &WordSystem, usize); 3] = [
+            ("entry", "entry zk", &entry.sys, 0),
+            // The second lane of the first region, and the second sponge instance.
+            ("r0", "regions zk", &r0.system, 1 << r0.system.transparent_word_vars()),
+            ("keccak", "keccak zk", kz, 1 << kz.transparent_word_vars()),
+        ];
+        for (seg, step, sys, at) in lies {
+            let flipped = std::cell::Cell::new(false);
+            let lie = |layout: &Layout, words: &mut [u64]| {
+                let base = layout.word_range(layout.id(seg).unwrap()).start + at;
+                let w = false_word(sys, &words[base..]);
+                words[base + w] ^= 1 << 5;
+                flipped.set(true);
+            };
+            let err = format!("{:?}", prove(Some(&lie)).expect_err("a false row was proved"));
+            assert!(flipped.get() && err.contains(step) && err.contains("Masks"), "{seg}: {err}");
+        }
+
+        let changes: [(&str, &dyn Fn(&mut SemVmZkProof)); 4] = [
+            ("the entry's final", &|p| p.entry.inner.finals[0] += BinExt::ONE),
+            ("a region's segment value", &|p| p.regions.inner.seg_vals[0] += BinExt::ONE),
+            ("an outer round of the regions", &|p| p.regions.inner.outer[2][0] += BinExt::ONE),
+            ("the sponge's opened product value", &|p| p.keccak.as_mut().unwrap().opened[0] += BinExt::ONE),
+        ];
+        for (what, change) in changes {
+            let mut bad = honest.clone();
+            change(&mut bad);
+            match prog.verify_zk(&exec.statement, profile, &bad) {
+                Err(SemVmError::Opening(_)) | Err(SemVmError::Rejected { .. }) => {}
+                other => panic!("{what}: {other:?}"),
+            }
+        }
     }
 
     /// Prove and verify a transparent `BinPcs` proof of `e` (optionally with one check switched off
@@ -4966,10 +5039,12 @@ mod tests {
 
     #[test]
     fn lean_semvm_artifacts_pin_check_decode_and_reject_tamper() {
-        // The infrastructure WPRG artifacts the prover loads pass their SHA-256 pins. The sponge
-        // is tiled at power-of-two instance stride (625 -> 1024, 325 -> 512 words).
-        assert_eq!(load_keccak_zk_system(HashSpongeKind::Keccak256, 2).word_count, 2 * 1024);
-        assert_eq!(load_keccak_zk_system(HashSpongeKind::TurboShake12, 2).word_count, 2 * 512);
+        // The infrastructure WPRG artifacts the prover loads pass their SHA-256 pins. A sponge
+        // instance is a lane of power-of-two stride (625 -> 1024, 325 -> 512 words).
+        for (kind, words, stride) in [(HashSpongeKind::Keccak256, 625, 1024), (HashSpongeKind::TurboShake12, 325, 512)] {
+            let kz = keccak_zk_system(kind);
+            assert_eq!((kz.word_count, 1usize << kz.transparent_word_vars()), (words, stride));
+        }
         for rm in [StateRootMode::RetWord, StateRootMode::ArenaHashPtr] {
             for obl in [false, true] {
                 let e = load_entry_system(rm, obl);

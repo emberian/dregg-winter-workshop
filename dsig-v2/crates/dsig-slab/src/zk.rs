@@ -1285,11 +1285,18 @@ impl ZkSlabProver {
         }
         let ((products, cross, opened), queries) = rec.seal_prover(t).ok_or(ZkSlabError::Masks)?;
         // A check that fails of the committed pads is a check the witness fails: no proof.
-        if queries.iter().any(|q| self.bank.evaluate(q) != q.value) {
+        let fails = queries.iter().any(|q| self.bank.evaluate(q) != q.value);
+        #[cfg(test)]
+        let fails = fails && !crate::hidden::KEEP_FALSE.get();
+        if fails {
             return Err(ZkSlabError::Masks);
         }
         if crate::slab::trace_enabled() {
-            crate::slab::trace(core::any::type_name::<C>(), start, format_args!("+{} hidden claims, {} slots", hidden.len(), shape.slots()));
+            crate::slab::trace(
+                core::any::type_name::<C>(),
+                start,
+                format_args!("+{} hidden claims, {} slots, {} queries", hidden.len(), shape.slots(), queries.len()),
+            );
         }
         let claims = pad_claims(hidden);
         check_claims(&claims, self.layout.bit_vars() + 1)?;
