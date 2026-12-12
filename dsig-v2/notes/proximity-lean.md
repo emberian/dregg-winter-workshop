@@ -95,7 +95,7 @@ corrected Polishchuk–Spielman lemma) is unique decoding only.
 | need | outright | after an instantiation | not formalized for our setting |
 |---|---|---|---|
 | (1) Johnson list bound at level 0 | cslib-frontier `card_mul_sub_le_of_le_card_of_card_inter_le` | **done here**: `DsigProximity.card_le_listBound(_subfield)`, at `listBound?` itself | — |
-| (2) Theorem 4.10 at every fold | — | cslib-frontier's BCIKS20 line CA gives CA (not MCA) of the affine combiner with one degree of loss and error `J/q` (`card_close_pairs_le`, here) | proved in ArkLib with the real Johnson factor; ours floors it (section 6) |
+| (2) Theorem 4.10 at every fold | — | cslib-frontier's BCIKS20 line CA gives CA (not MCA) of the affine combiner with one degree of loss and error `J/q` (`card_close_pairs_le`, here) | proved in ArkLib with the real Johnson factor; floored and transported here: `cwyz26_thm4_10` (section 6) |
 | (3) query phase ↔ polynomial folding | — | — | the additive-FFT fold `p_e + alpha p_o + beta low(Y p_o)` in the novel basis, `finalCodeword`, `rebuild`, `rootFromOpening`; ArkLib's BinaryBasefold has the scalar additive fold's honest link (section 6); our affine fold is not formalized |
 | (4) Merkle binding | VCVio `hashed_binding`, cslib-frontier `isCollision_of_merkleVerify`: single-path collision extraction (section 6) | — | instantiating `merkleCollision` with `hashLeafGf`/`hashLeafExt`/`hashNode` |
 
@@ -129,6 +129,16 @@ unchanged and named as such.
   field of `2^320` elements with the paper's Section 1.1 definitions (`Exceptional`, `Admissible`);
   `row24_level1` shows its hypothesis is met at a real level; `not_exceptional_zero` is a sanity
   check of the definitions.
+* `DsigProximity/FlooredJohnson.lean` and `DsigProximity/Thm4_10.lean` (library
+  `DsigProximityArkLib`, added 2026-12-12): `cwyz26_thm4_10 : CWYZ26_Thm4_10`, from ArkLib's
+  Theorem 4.10 with the Johnson factor floored. Section 6 has the details.
+
+The package has two libraries because no module may import both ArkLib and cslib-frontier's
+bivariate polynomials. CompPoly, which ArkLib requires, and cslib-frontier both declare
+`Polynomial.Bivariate.weightedDegree`. `DsigProximity` (`JohnsonList`, `AffineLine`, `Remaining`)
+uses cslib-frontier. `DsigProximityArkLib` (`FlooredJohnson`, `Thm4_10`) uses ArkLib and imports
+`Remaining` and `JohnsonList`, whose only cslib-frontier import is the Johnson bound. The workspace
+itself resolves: one manifest, one `cslib` (`22b39634`), and the same Mathlib for every package.
 
 All theorems: axioms within `{propext, Classical.choice, Quot.sound}` (the `decide` rows: `propext`).
 
@@ -174,7 +184,8 @@ to every main-tree module that would import Mathlib, and the 7 GB applies to eve
 
 ## 5. What remains, as Lean statements
 
-* `DsigProximity.CWYZ26_Thm4_10` (in `Remaining.lean`): unproved.
+* `DsigProximity.CWYZ26_Thm4_10` (in `Remaining.lean`): proved, `DsigProximity.cwyz26_thm4_10`
+  (section 6).
 * The link (3): the statement that, off the coins where some level is `Exceptional`, an accepted
   query set whose final polynomial is no list member's fold lies in fibers where the stage-0 word
   agrees with a member — not yet stated; it needs a Lean model of the additive-FFT fold in the novel
@@ -299,100 +310,84 @@ arithmetic by `dsig-v2/lean-proximity/compare_arklib.py` (run it on `BinPcsShipp
 | field | any `F` with `2^320` elements | any finite field | ours is the special case |
 | fold | `foldPair lo hi x y a b = lo + (x + a + b y)(lo + hi)`, domain-halving | Theorem 5.2: row folding with `(θ, α, β)` | different structures; ours is per-level Section 1.1, see above |
 
-**Verdict.** Theorem 4.10 is proved in ArkLib, with the real-valued Johnson factor in place of
-(4.13)'s floored one. Our `CWYZ26_Thm4_10` does **not** follow from it by unfolding and
-arithmetic: our accounting uses the floored factor, and at every level of every shipped row their
-bound is above ours by `frac(J) · 2^320`. Every other ingredient matches: the definitions are the
-same, and their hypotheses hold at all our levels. I did not add ArkLib as a dependency or prove the
-transport (step 5 of the job applies only if the transport needs no change to either statement).
+**Verdict (first reading).** Theorem 4.10 is proved in ArkLib with the real-valued Johnson factor,
+where (4.13) and our `levelBound` floor it. So our `CWYZ26_Thm4_10` did not follow by unfolding
+alone: at every level of every shipped row, their bound is above ours by `frac(J) · 2^320`.
+Everything else matched.
 
-The gap is small and mechanical. ArkLib's persistent count `card_isAffineExceptional_persistent_map_le`
-(`Persistent.lean:176`) goes through `card_le_of_fiber_card_le_of_inter_card_le`
-(`Data/Finset/PairwiseIntersection.lean:245`). That lemma proves `#C ≤ M · #T` (line 263) with `#T` a
-natural number and `#T ≤ J` (line 273), and then multiplies out in `ℝ`. Since `#T` is an integer,
-`#T ≤ ⌊J⌋` (`Nat.le_floor`), so the floored bound is one step away. Two ways to close it:
+**Closed (2026-12-12): `DsigProximity.cwyz26_thm4_10 : CWYZ26_Thm4_10`**, for the proposition as
+stated, with `levelBound`, `dsig-v2/lean`, the Rust accounting and the shipped constants unchanged.
+`#print axioms` (bb2, verbatim modulo line breaks):
 
-1. **Floored variant.** Prove the persistent count and Theorem 4.10 with `⌊J⌋`, either upstream in
-   ArkLib (this closes their own listed open item) or locally. Locally it means copying about 50 lines,
-   because `persistentPair`, `card_inter_affinePersistenceSet_le` (`Persistent.lean:91, 99`) and
-   `threshold_facts` (`Theorem.lean:69`) are `private`. Then `CWYZ26_Thm4_10` follows by the
-   transport in the table.
-2. **Round the accounting up.** Change `johnsonList` in `levelBound` to round up, or add `q` per
-   level. `mcaNum` then grows by less than `k · 2^320`, about `k / 2^320` of error (`k ≤ 60` folds),
-   which is negligible next to the `2^-128`-class targets. The Rust accounting must change in step.
-   This changes `dsig-v2/lean` and the shipped constants, so it is the owner's decision, not this
-   lane's.
+```
+'DsigProximity.cwyz26_thm4_10' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.exists_affineExceptional_finset_card_map_le_floor' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.card_isAffineExceptional_persistent_map_le_floor' depends on axioms: [propext, Classical.choice, Quot.sound]
+```
 
-**Dependencies.** ArkLib, cslib-frontier and `lean-proximity` share Lean, Mathlib and cslib pins.
-I did not test one workspace requiring both ArkLib and cslib-frontier. Their other requirements
-(VCVio, CompPoly, PolyFun, QuantumFoundations on ArkLib's side) do not overlap with
-cslib-frontier's, so I expect no conflict, but that is unverified.
+How the proof goes:
 
-### Need (3), the additive fold: what BinaryBasefold gives
+* **The floored variant** (`DsigProximity/FlooredJohnson.lean`).
+  * `card_le_mul_div_of_fiber_card_le_of_inter_card_le` is ArkLib's labelled Johnson count, kept
+    in `ℕ`. The number of labels `#T` is an integer with `#T (A² - nD) ≤ n (A - D)`, so it is at
+    most the floor.
+  * `card_isAffineExceptional_persistent_map_le_floor` is Lemma 4.5 with `⌊J⌋`. It needs no
+    `d + 1 ≤ B`.
+  * `exists_affineExceptional_finset_card_map_le_floor` is Theorem 4.10 with `⌊J⌋`, at any natural
+    thresholds `d + 1 ≤ B < A ≤ n` with `n (d + 1) < B²` and ArkLib's surplus condition. There is
+    no `η`, because ArkLib's internal lemmas (`exists_isAffineInterpolant`,
+    `exists_finset_card_le_forall_isAffinePersistent_of_interpolant`) take `A` and `B` directly.
+  * `threshold_facts` is not needed. `persistentPair` and `card_inter_affinePersistenceSet_le`
+    are `private` in ArkLib (`Persistent.lean` lines 90 to 166 at `3470fb83`). They are copied
+    unchanged and marked as copies: lines 90 to 166 of ArkLib's `Persistent.lean`, 77 lines
+    including one blank line. They are verbatim except that `private` is dropped and the two
+    docstrings are reworded to name the source (checked with `diff`).
+* **The transport** (`DsigProximity/Thm4_10.lean`).
+  * `A` and `B = levelB n d A` are passed as they are.
+  * `max q (n choose 2) = q`, because `n ≤ 2^64`.
+  * `ceilDiv` bounds the real interpolation term.
+  * `isAffineExceptional_of_exceptional` maps our `Exceptional` to ArkLib's `IsAffineExceptional`
+    at loss 1.
+  * `surplus_of_interpolationHolds` shows that our (4.5), which only counts orders up to
+    `min (m-1, M)`, implies ArkLib's condition, which counts every order `s < m`. This is a
+    general fact, not checked per row:
+    * `le_or_eq_of_interpolationHolds`: when (4.5) holds, `M ≥ m - 1` or `M = D`. Otherwise
+      `M = ⌊(mA - D - 1)/d⌋`, so each monomial row `(mA - D - dj)(D+1-j)` is at most the
+      constraint row `n (D+1-j)(m-j)` (since `d < n` and `m ≥ M + 2`), and the strict inequality
+      fails.
+    * In both cases the two constraint counts are equal.
+    * A search of 5.3 million small parameter sets, plus 52,000 random large ones, found no
+      `levelBound`-valid case with `M < min(m-1, D)`, as the lemma says.
+* **The bound is used where it says something.**
+  * `row24_levelBound` and `row13_level1` give `levelBound` exactly (`decide +kernel`): about
+    `2^-313` and `2^-316` of `q²`. `row24_bound_lt` and `row13_bound_lt` show `N < q²`.
+  * `exceptional_two_point`: the words `f = 0` and `g` = the indicator of two points have the
+    exceptional pair `(0, 0)` (for `1 ≤ d`, `d + 3 ≤ n`).
+  * `row24_count_pos_le` and `row13_count_pos_le` show `1 ≤ #exceptional ≤ N` at both levels, on
+    any field of `2^320` elements.
+* **Upstream.** `dsig-v2/lean-proximity/upstream/arklib-floored-johnson.patch` is the same floored
+  variant as a change to ArkLib at `3470fb83`, with the private lemmas used in place. It applies
+  with `git apply`, and the three changed modules build. Offering it upstream is ember's decision.
+* **No statement took `CWYZ26_Thm4_10` as a hypothesis.** Neither this package nor the rest of the
+  repository has one. The main tree's `CWYZ26_AffineBaseFoldSound` is a separate hypothesis over
+  Dsig's types; connecting the two is the bridge (item 5 below).
 
-`ArkLib/ProofSystem/Binius/BinaryBasefold/` formalizes [DP24] (FRI-Binius / Binary BaseFold) over a
-binary field `L` with an `𝔽q`-basis `β`:
+Build on bb2 (load average 1 to 4), through `swarm-build`:
 
-* **Domains.** `S⁽ⁱ⁾` is the image of the normalized subspace vanishing polynomial `Ŵᵢ`. The maps
-  are `quotientMap β i x = (Wᵢ(βᵢ)²/W_{i+1}(β_{i+1})) · x(x+1)`, and points are `domainPoint` /
-  `fiberPoint` (`Algebra.lean:152-197`). This is the Lin–Chung–Han normalized construction that our
-  `twBases` computes iteratively (`tw → tw² + tw`, normalized by the head). Our step map is
-  `x ↦ (x² + x)/a_s`. Identifying the two parametrizations is a lemma still to write.
-* **Novel basis.** `novelEval β i m a x` (`Algebra.lean:265`) is exactly the recursion section 6
-  previously proposed for us:
-  `novelEval i (m+1) a x = novelEval (i+1) m (a ∘ 2·) (q x) + x · novelEval (i+1) m (a ∘ 2·+1) (q x)`.
-* **The fold.** It is the *scalar* fold of [DP24]: `foldFiber r x₀ x₁ f₀ f₁ = (1-r)(x₁f₀ - x₀f₁) + r(f₁ - f₀)`
-  (`Algebra.lean:233`), with `foldStep r a = (1-r)a_{2j} + r a_{2j+1}`.
-  * `Domain.lean` proves the honest-prover link for that fold. `foldFiber_novelEval` (360) is
-    Lemma 4.14 on one fiber. `iteratedFoldFiber_novelEval` (392) is the iterated fold of a novel
-    polynomial's values on a fiber, which equals the folded polynomial at the image point.
-  * The hypotheses are characteristic 2 and `Wⱼ(βⱼ) ≠ 0`, the same non-degeneracy our `a_s ≠ 0`
-    needs.
-* **Regime.** Unique decoding. `UniqueDecodingClose`, `uniqueDecodingClose_of_not_isBadBlock`
-  (`Soundness/BadBlocks.lean:205`) and `not_pairUniqueDecodingClose_iteratedFold_of_not_isCompliant`
-  (`Soundness/FoldDistance.lean:144`). The query error per repetition is `1/2 + 1/(2·2^R)`
-  (`General.lean`, `concreteBinaryBasefoldKnowledgeError`).
-* **Main soundness.** `FullBinaryBasefold.fullOracleVerifier_rbrKnowledgeSoundness` /
-  `_knowledgeSoundness` / `_soundness` (`General.lean:205, 301, 314`) and
-  `basefold_rbrKnowledgeSoundness` (`Knowledge.lean:201`).
-* **What a proof of our link can start from.** The proofs of `foldFiber_novelEval` and
-  `iteratedFoldFiber_novelEval` carry over to our fold almost line for line. Our `foldPair` is
-  `P_e(y) + (α+βy)P_o(y)` where theirs is `(1-r)P_e(y) + rP_o(y)`, so only `novelEval_linear` is
-  replaced by the `Y·p` coefficient recursion (`times_y`, see below).
-  * Their soundness is unique decoding with the scalar fold, so it does not discharge our
-    list-decoding query clause.
-  * Our main tree has no Mathlib, so these are templates to port into Dsig types, not imports.
+| Step | Wall time | Other |
+|---|---|---|
+| `lake update` with ArkLib added | 145 s | Mathlib cache already in `~/.cache/mathlib` |
+| First build of `FlooredJohnson` | 121 s | 7,654 jobs, including the ArkLib closure; 567 s user, 1.7 GB peak RSS |
+| Each rebuild of `Thm4_10` | about 5 s | |
+| Whole package, warm | 7.6 s | 7,741 jobs |
+| Axiom runs | 8 s and 9 s | 3.8 GB RSS |
 
-### Need (4), Merkle binding: what exists
-
-* **VCVio** `e67ca152` (an ArkLib dependency), `VCVio/CryptoFoundations/MerkleTree/Hashing/Binding.lean`:
-  `MerkleTreeHashing.hashed_binding`. Two openings with equal putative roots at one leaf index, with
-  `left ≠ right`, give an `EncodingCollision`, a domain-separated `LeafHashCollision`, or
-  `∃ witness, NodeHashCollision` (two distinct ordered child pairs with equal node hash). The
-  collision is produced by the proof: it uses the addressed collision walk
-  `getPutativeRootAddressedWithHash_binding_collision`. This is the statement shape need (4) wants,
-  for single-path openings with leaf/node domain separation, like our `0x1A`/`0x1B`.
-* **cslib-frontier** `3edaa3eb`, `CslibFrontier/Crypto/Computational/MerkleTree/Binding.lean`:
-  `isCollision_of_merkleVerify` (277). Two accepted openings of one position to different leaves
-  give a collision of `H k`, computed by the function `extractMerkleCollision`. It is one hash
-  without domain separation, and it has a PPT reduction to collision resistance (Boneh–Shoup
-  Theorem 8.8).
-* **Neither covers our multi-opening.** Our `rootFromOpening` (`BinPcsVerify.lean:457`) opens many
-  leaves at once with `climb`, merging sibling pairs. The missing piece is the path lemma:
-  * every leaf of an accepted multi-opening has a single path to the root. This needs `climb` to
-    keep indices strictly increasing, so the top level is one element.
-  * After that, `hashed_binding`'s shape applies. Our main tree is Mathlib-free, so port it rather
-    than import it.
+`.lake` is 7.8 GB after the update.
 
 ### What actually remains, by difficulty
 
-1. **Theorem 4.10 at our accounting: easy now.**
-   * Do either way out above: the floored persistent count, or accounting rounded up.
-   * Then prove `CWYZ26_Thm4_10` in `lean-proximity` with ArkLib as a dependency. The proof is the
-     transport in the table: `η := (A - √(dn))/n`, `B` equality, `natDegree`/`degree`, `↪` from an
-     injective function, `anti_threshold` if needed, and the surplus from our `interpolationHolds`
-     (or checked per row). The per-row numbers come from `compare_arklib.py`.
-   * Check: `#print axioms` gives the standard three; `row24_level1` instantiates the hypothesis.
+1. **Theorem 4.10 at our accounting: done** (`DsigProximity.cwyz26_thm4_10`, standard axioms,
+   above).
 2. **Need (4): easy.** Write the path lemma for `climb`/`climbAll`/`rootFromOpening`, then port
    `hashed_binding`'s collision walk to Dsig's `hashLeafGf`/`hashLeafExt`/`hashNode`. The statement
    shapes and the warning about `¬ merkleCollision` being vacuous are below, unchanged.

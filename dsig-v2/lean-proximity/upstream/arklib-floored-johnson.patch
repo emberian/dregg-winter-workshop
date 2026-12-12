@@ -1,0 +1,182 @@
+Floored Johnson factor for [CWYZ26] Lemma 4.5 and Theorem 4.10 (ArkLib 3470fb8379b9e195829cf3c5fb5d632792a68811, Verified-zkEVM/ArkLib).
+Adds Finset.card_le_mul_div_of_fiber_card_le_of_inter_card_le, ReedSolomon.card_isAffineExceptional_persistent_map_le_floor and ReedSolomon.exists_affineExceptional_finset_card_map_le_floor (natural thresholds, no eta).
+Checked: applies with git apply -p1 at that commit; the three modules build; axioms [propext, Classical.choice, Quot.sound]. Not offered upstream.
+
+diff -ruN a/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Persistent.lean b/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Persistent.lean
+--- a/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Persistent.lean	2026-12-12 14:25:12
++++ b/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Persistent.lean	2026-12-12 14:25:53
+@@ -48,6 +48,8 @@
+ * `ReedSolomon.mem_affinePersistenceSet`: membership in the persistence set.
+ * `ReedSolomon.card_isAffineExceptional_persistent_map_le`: the persistent exceptional count for
+   challenges from a finite subset of `E`.
++* `ReedSolomon.card_isAffineExceptional_persistent_map_le_floor`: the same count with the floor
++  of the Johnson factor, as in (4.13) of [CWYZ26].
+ 
+ ## References
+ 
+@@ -210,5 +212,49 @@
+     simp only [π, persistentPair]
+     ring
+   convert h using 2 <;> push_cast [M] <;> ring
++
++open Classical in
++/-- The persistent exceptional count with the floored Johnson factor.
++
++Let `φ : K ↪ E` be an injective map from a finite type, `n = |ι|` and `q = |K|`.
++Assume `n (d + 1) < B²`.
++At most `⌊n (B - d - 1) / (B² - n (d + 1))⌋ · max q (n choose 2)` challenges `(α, β) ∈ K²` have a
++persistent exceptional candidate at agreement loss one, counted in `ℕ`. -/
++theorem card_isAffineExceptional_persistent_map_le_floor {K E : Type*} [Fintype K] [Field E]
++    [DecidableEq E] (domain : ι ↪ E) (f g : ι → E) (φ : K ↪ E) {d A B : ℕ}
++    (hJ : Fintype.card ι * (d + 1) < B * B) :
++    #{c : K × K | ∃ P, IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P ∧
++        IsAffinePersistent domain f g d B (φ c.1) (φ c.2) P} ≤
++      Fintype.card ι * (B - (d + 1)) / (B * B - Fintype.card ι * (d + 1)) *
++        max (Fintype.card K) ((Fintype.card ι).choose 2) := by
++  set C : Finset (K × K) := {c : K × K | ∃ P,
++    IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P ∧
++      IsAffinePersistent domain f g d B (φ c.1) (φ c.2) P}
++  set M := max (Fintype.card K) ((Fintype.card ι).choose 2)
++  have hdata : ∀ c : K × K, ∃ P H L : E[X], c ∈ C →
++      IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P ∧ L ≠ 0 ∧ L.degree ≤ 1 ∧
++        H.degree ≤ d ∧ B ≤ #(affinePersistenceSet domain f g (φ c.1) (φ c.2) P H L) := by
++    intro c
++    by_cases hc : c ∈ C
++    · obtain ⟨P, hex, H, L, hL, hLd, hH, hB⟩ := (mem_filter.mp hc).2
++      exact ⟨P, H, L, fun _ ↦ ⟨hex, hL, hLd, hH, hB⟩⟩
++    · exact ⟨0, 0, 0, fun h ↦ absurd h hc⟩
++  choose P H L hdata using hdata
++  set π : K × K → RatFunc E × RatFunc E := fun c ↦
++    persistentPair (φ c.1) (φ c.2) (P c) (H c) (L c)
++  exact card_le_mul_div_of_fiber_card_le_of_inter_card_le C π
++    (fun c ↦ affinePersistenceSet domain f g (φ c.1) (φ c.2) (P c) (H c) (L c)) (M := M) hJ
++    (fun c hc ↦ (hdata c hc).2.2.2.2) (fun c hc c' hc' hne ↦
++      card_inter_affinePersistenceSet_le (hdata c hc).1.1 (hdata c' hc').1.1 (hdata c hc).2.1
++        (hdata c' hc').2.1 (hdata c hc).2.2.1 (hdata c' hc').2.2.1 (hdata c hc).2.2.2.1
++        (hdata c' hc').2.2.2.1 hne) fun c hc ↦ by
++    -- Each rational pair accounts for at most `M` challenges.
++    refine (card_le_card fun c' hc' ↦ ?_).trans
++      (card_isAffineExceptional_ratFunc_map_le domain f g φ (d := d) (A := A) (π c).1 (π c).2)
++    rw [mem_filter] at hc' ⊢
++    refine ⟨mem_univ _, P c', ?_, (hdata c' hc'.1).1⟩
++    rw [← hc'.2]
++    simp only [π, persistentPair]
++    ring
+ 
+ end ReedSolomon
+diff -ruN a/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Theorem.lean b/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Theorem.lean
+--- a/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Theorem.lean	2026-12-12 14:25:12
++++ b/ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/Theorem.lean	2026-12-12 14:26:07
+@@ -38,6 +38,8 @@
+ * `ReedSolomon.exists_affineExceptional_finset_card_map_le` and
+   `ReedSolomon.exists_affineExceptional_finset_card_map_le_of_interpolation`: counts for
+   challenges from a finite subset of `E`.
++* `ReedSolomon.exists_affineExceptional_finset_card_map_le_floor`: the count with the floored
++  Johnson factor of (4.13), at natural thresholds `d + 1 ≤ B < A ≤ n`.
+ * `ReedSolomon.exists_affineExceptional_finset_card_le_of_interpolation` and
+   `ReedSolomon.affineMcaError_le_of_interpolation`: the bound for any interpolation parameters.
+ * `ReedSolomon.exists_affineExceptional_finset_card_le` and `ReedSolomon.affineMcaError_le`:
+@@ -141,6 +143,52 @@
+   set Pset : Finset (K × K) := {c | ∃ P, IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P ∧
+     IsAffinePersistent domain f g d B (φ c.1) (φ c.2) P}
+   have hpers := card_isAffineExceptional_persistent_map_le domain f g φ (A := A) hdB.le hJ
++  refine ⟨Pset ∪ Ex₁, ?_, fun c hc P hP ↦ ?_⟩
++  · calc (#(Pset ∪ Ex₁) : ℝ) ≤ #Pset + #Ex₁ := by exact_mod_cast Finset.card_union_le _ _
++      _ ≤ _ := by linarith
++  · have hc₁ : (φ c.1, φ c.2) ∉ Ex₀ := fun h ↦
++      hc (Finset.mem_union_right _ (Finset.mem_filter.mpr ⟨Finset.mem_univ _, h⟩))
++    exact hc (Finset.mem_union_left _
++      (Finset.mem_filter.mpr ⟨Finset.mem_univ _, P, hP, hgood _ hc₁ P hP⟩))
++
++/-- Theorem 4.10 of [CWYZ26] with the floored Johnson factor of (4.13), at natural thresholds.
++
++Let `φ : K ↪ E` map a finite type into a finite field, `n = |ι|` and `q = |K|`.
++Assume `1 ≤ d`, `d + 1 ≤ B < A ≤ n` and `n (d + 1) < B²`.
++Under the interpolation condition of
++`exists_affineExceptional_finset_card_map_le_of_interpolation` at threshold `A`, a finite set of
++at most `⌊n (B - d - 1)/(B² - n (d + 1))⌋ max q (n choose 2) + D² + 4d²M²D³(n/(A - B))²`
++challenges contains every exceptional challenge at agreement loss one.
++The thresholds are arbitrary natural numbers; `η` does not appear. -/
++theorem exists_affineExceptional_finset_card_map_le_floor {K E : Type*} [Fintype K] [Field E]
++    [Finite E] [DecidableEq E] (domain : ι ↪ E) (f g : ι → E) (φ : K ↪ E) {d A B m D M : ℕ}
++    (hd : 1 ≤ d) (hdB : d + 1 ≤ B) (hBA : B < A) (hAn : A ≤ Fintype.card ι)
++    (hJ : Fintype.card ι * (d + 1) < B * B)
++    (hsurplus : Fintype.card ι * (constraintSupport m (D + 1)).card <
++      (monomialSupport d (m * A - D) (M + 1) (D + 1)).card) :
++    ∃ Ex : Finset (K × K), (#Ex : ℝ) ≤
++        ((Fintype.card ι * (B - (d + 1)) / (B * B - Fintype.card ι * (d + 1)) *
++          max (Fintype.card K) ((Fintype.card ι).choose 2) : ℕ) : ℝ) +
++        (D ^ 2 + 4 * d ^ 2 * M ^ 2 * D ^ 3 * ((Fintype.card ι : ℝ) / (A - B : ℕ)) ^ 2) ∧
++      ∀ c ∉ Ex, ∀ P, ¬ IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P := by
++  classical
++  obtain ⟨Q, hQ, -⟩ := exists_isAffineInterpolant domain f g hsurplus
++  -- The nonpersistent challenges are counted in `E²`; their preimage in `K²` is no larger.
++  obtain ⟨Ex₀, hcard, hgood⟩ := exists_finset_card_le_forall_isAffinePersistent_of_interpolant
++    domain f g hQ hd (by omega) hBA hAn
++  set Ex₁ : Finset (K × K) := {c | (φ c.1, φ c.2) ∈ Ex₀}
++  have h₁ : (#Ex₁ : ℝ) ≤ #Ex₀ := by
++    refine Nat.cast_le.mpr (Finset.card_le_card_of_injOn (fun c ↦ (φ c.1, φ c.2))
++      (fun c hc ↦ (Finset.mem_filter.mp hc).2) fun c _ c' _ h ↦ ?_)
++    simp only [Prod.mk.injEq] at h
++    exact Prod.ext (φ.injective h.1) (φ.injective h.2)
++  -- The persistent challenges are counted directly in `K²`, with the floor.
++  set Pset : Finset (K × K) := {c | ∃ P, IsAffineExceptional domain f g d A 1 (φ c.1) (φ c.2) P ∧
++    IsAffinePersistent domain f g d B (φ c.1) (φ c.2) P}
++  have hpers : (#Pset : ℝ) ≤
++      ((Fintype.card ι * (B - (d + 1)) / (B * B - Fintype.card ι * (d + 1)) *
++        max (Fintype.card K) ((Fintype.card ι).choose 2) : ℕ) : ℝ) := by
++    exact_mod_cast card_isAffineExceptional_persistent_map_le_floor domain f g φ (A := A) hJ
+   refine ⟨Pset ∪ Ex₁, ?_, fun c hc P hP ↦ ?_⟩
+   · calc (#(Pset ∪ Ex₁) : ℝ) ≤ #Pset + #Ex₁ := by exact_mod_cast Finset.card_union_le _ _
+       _ ≤ _ := by linarith
+diff -ruN a/ArkLib/Data/Finset/PairwiseIntersection.lean b/ArkLib/Data/Finset/PairwiseIntersection.lean
+--- a/ArkLib/Data/Finset/PairwiseIntersection.lean	2026-12-12 14:25:12
++++ b/ArkLib/Data/Finset/PairwiseIntersection.lean	2026-12-12 14:25:53
+@@ -35,6 +35,7 @@
+ 
+ * `Finset.card_mul_sq_sub_card_mul_le_of_inter_card_le`: the division-free Johnson count.
+ * `Finset.card_le_of_fiber_card_le_of_inter_card_le`: the Johnson count for labelled members.
++* `Finset.card_le_mul_div_of_fiber_card_le_of_inter_card_le`: the same count with the floor kept.
+ -/
+ 
+ @[expose] public section
+@@ -279,5 +280,39 @@
+     exact hJ'
+   calc (C.card : ℝ) ≤ T.card * M := by rw [mul_comm]; exact_mod_cast hCT
+     _ ≤ _ := mul_le_mul_of_nonneg_right hT (Nat.cast_nonneg M)
++
++/-- The labelled Johnson count with the floor kept.
++
++Let `n` be the size of the ambient type and assume `n D < A²`.
++Each member `c ∈ C` has a set `S c` of at least `A` elements, members with distinct labels have
++sets meeting in at most `D` elements, and each label is shared by at most `M` members.
++Then `C` has at most `⌊n (A - D) / (A² - n D)⌋ · M` members, in `ℕ`.
++The number of labels is a natural number, so the floor costs nothing. -/
++theorem card_le_mul_div_of_fiber_card_le_of_inter_card_le {α β ι : Type*} [DecidableEq β]
++    [Fintype ι] [DecidableEq ι] (C : Finset α) (π : α → β) (S : α → Finset ι) {A D M : ℕ}
++    (hden : Fintype.card ι * D < A * A) (hclose : ∀ c ∈ C, A ≤ (S c).card)
++    (hpair : ∀ c ∈ C, ∀ c' ∈ C, π c ≠ π c' → (S c ∩ S c').card ≤ D)
++    (hfiber : ∀ c ∈ C, (C.filter fun c' ↦ π c' = π c).card ≤ M) :
++    C.card ≤ Fintype.card ι * (A - D) / (A * A - Fintype.card ι * D) * M := by
++  rcases C.eq_empty_or_nonempty with rfl | ⟨c₀, -⟩
++  · simp
++  have : Nonempty α := ⟨c₀⟩
++  -- Each label class has at most `M` members.
++  set T := C.image π
++  have hCT : C.card ≤ M * T.card := card_le_mul_card_image C M fun p hp ↦ by
++    obtain ⟨c, hc, rfl⟩ := mem_image.mp hp
++    exact hfiber c hc
++  -- One representative per label gives a family with small pairwise intersections.
++  have hrep : ∀ p ∈ T, ∃ c ∈ C, π c = p := fun p hp ↦ mem_image.mp hp
++  choose! rep hrepC hrepπ using hrep
++  have hJ := card_mul_sq_sub_card_mul_le_of_inter_card_le T (S ∘ rep) A D
++    (fun p hp ↦ hclose _ (hrepC p hp)) fun p hp p' hp' hne ↦
++      hpair _ (hrepC p hp) _ (hrepC p' hp') (by rwa [hrepπ p hp, hrepπ p' hp'])
++  have hT : T.card ≤ Fintype.card ι * (A - D) / (A * A - Fintype.card ι * D) :=
++    (Nat.le_div_iff_mul_le (Nat.sub_pos_of_lt hden)).mpr hJ
++  calc C.card ≤ M * T.card := hCT
++    _ ≤ M * (Fintype.card ι * (A - D) / (A * A - Fintype.card ι * D)) :=
++        Nat.mul_le_mul_left M hT
++    _ = _ := Nat.mul_comm _ _
+ 
+ end Finset
