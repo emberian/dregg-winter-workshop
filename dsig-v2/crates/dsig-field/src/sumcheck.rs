@@ -12,6 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use crate::par;
 use crate::poly::{eq_table, fold, interpolate_at};
+use crate::transcript::WordChannel;
+#[cfg(test)]
 use crate::transcript::Transcript;
 
 /// Default transcript label for round messages.
@@ -42,8 +44,8 @@ pub fn decode_round_evals<F: Field>(claim: F, msg: &[F], degree: usize) -> Optio
 }
 
 /// Absorb one prover round (`[p(0), p(node_2..=node_d)]`) under `label` and draw challenge `r`.
-pub fn prover_round<F: Field + FromXof>(
-    t: &mut Transcript,
+pub fn prover_round<F: Field + FromXof, T: WordChannel>(
+    t: &mut T,
     label: &[u8],
     full_evals: &[F],
 ) -> (Vec<F>, F) {
@@ -54,8 +56,8 @@ pub fn prover_round<F: Field + FromXof>(
 }
 
 /// Verify shape of one round `msg`, absorb under `label`, squeeze `r`, and evaluate `(p(r), r)`.
-pub fn verifier_round<F: Field + FromXof>(
-    t: &mut Transcript,
+pub fn verifier_round<F: Field + FromXof, T: WordChannel>(
+    t: &mut T,
     label: &[u8],
     claim: F,
     msg: &[F],
@@ -70,8 +72,8 @@ pub fn verifier_round<F: Field + FromXof>(
 }
 
 /// Replay `vars` sumcheck rounds against `claim`; returns `(point, reduced_claim)`.
-pub fn verify_rounds<F: Field + FromXof>(
-    t: &mut Transcript,
+pub fn verify_rounds<F: Field + FromXof, T: WordChannel>(
+    t: &mut T,
     label: &[u8],
     mut claim: F,
     msgs: &[Vec<F>],
@@ -339,10 +341,10 @@ fn table_vars<F>(tables: &[Vec<F>]) -> usize {
     len.trailing_zeros() as usize
 }
 
-/// A `send` for [`prove_multivariate_with`]/[`prove_product_with`] on a [`Transcript`]: absorb
+/// A `send` for [`prove_multivariate_with`]/[`prove_product_with`] on a transcript: absorb
 /// under `label`, squeeze the challenge, and keep the message in `msgs`.
-pub fn transcript_channel<'a, F: Field + FromXof>(
-    t: &'a mut Transcript,
+pub fn transcript_channel<'a, F: Field + FromXof, T: WordChannel>(
+    t: &'a mut T,
     label: &'a [u8],
     msgs: &'a mut Vec<Vec<F>>,
 ) -> impl FnMut(&[F]) -> F + 'a {
@@ -355,8 +357,8 @@ pub fn transcript_channel<'a, F: Field + FromXof>(
 
 /// Prove `sum_{x in {0,1}^vars} eval_fn(T_0(x), ..., T_{k-1}(x))` of degree `<= degree`.
 /// Returns `(round_msgs, challenge_point, final_table_values)`.
-pub fn prove_multivariate<F: Field + FromXof>(
-    t: &mut Transcript,
+pub fn prove_multivariate<F: Field + FromXof, T: WordChannel>(
+    t: &mut T,
     label: &[u8],
     tables: Vec<Vec<F>>,
     degree: usize,
@@ -370,8 +372,8 @@ pub fn prove_multivariate<F: Field + FromXof>(
 /// Prove `sum_{x in {0,1}^vars} [eq(eq_point, x) *] prod_i factors[i](x)`.
 /// Returns `(round_msgs, challenge_point, final_factor_values)` (if `eq_point` is `Some`, its
 /// folded value is NOT included in `final_factor_values`; callers evaluate `eq_eval` directly).
-pub fn prove_product<F: Field + FromXof>(
-    t: &mut Transcript,
+pub fn prove_product<F: Field + FromXof, T: WordChannel>(
+    t: &mut T,
     label: &[u8],
     mut factors: Vec<Vec<F>>,
     eq_point: Option<&[F]>,

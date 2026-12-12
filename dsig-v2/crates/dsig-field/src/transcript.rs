@@ -9,7 +9,7 @@ use crate::ext5::Ext5;
 #[cfg(feature = "alloc")]
 use crate::field::Field;
 use crate::field::FromXof;
-use crate::fp::{Fp, P};
+use crate::fp::Fp;
 use crate::keccak::{DOMAIN_TRANSCRIPT, Digest, Digest32, Sponge};
 #[cfg(feature = "std")]
 use crate::keccak::keccak_p12_batch;
@@ -17,6 +17,47 @@ use crate::keccak::keccak_p12_batch;
 use crate::par;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+
+/// What a Fiat-Shamir transcript offers a protocol that runs on either of the tree's two
+/// transcripts (`notes/wire.md` 2.4): this byte-framed [`Transcript`] of the prime-field systems,
+/// and the binary proof system's transcript, on which the sum-check helpers of
+/// [`crate::sumcheck`] and the prime-field and lattice protocols inside a binary proof also speak.
+///
+/// A message is a list of whole 64-bit words under a label; a challenge is built from drawn
+/// words ([`FromXof`]). On [`Transcript`] a message absorbs `label` and the words' little-endian
+/// bytes, exactly what [`Transcript::absorb_field`] absorbs for the same field elements.
+pub trait WordChannel {
+    /// Absorb one message of whole words.
+    fn absorb_words(&mut self, label: &[u8], words: &[u64]);
+
+    /// Draw the next 64-bit word.
+    fn draw_word(&mut self) -> u64;
+
+    /// Absorb field elements as one message: each element is its little-endian words
+    /// (`Fp` and `GF(2^64)` one, `Ext5` and `GF(2^320)` five).
+    #[cfg(feature = "alloc")]
+    fn absorb_field<F: Field>(&mut self, label: &[u8], values: &[F])
+    where
+        Self: Sized,
+    {
+        let mut bytes = Vec::with_capacity(8 * values.len());
+        for v in values {
+            v.append_bytes(&mut bytes);
+        }
+        assert!(bytes.len() % 8 == 0, "a field element is whole words");
+        let words: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        self.absorb_words(label, &words);
+    }
+
+    /// Draw a challenge.
+    #[inline]
+    fn challenge<C: FromXof>(&mut self) -> C
+    where
+        Self: Sized,
+    {
+        C::from_channel(self)
+    }
+}
 
 #[derive(Clone)]
 pub struct Transcript {
@@ -48,6 +89,17 @@ impl Transcript {
         self.sponge.absorb(label);
         self.sponge.absorb(&(data.len() as u64).to_le_bytes());
         self.sponge.absorb(data);
+        self.used = self.buffer.len();
+    }
+
+    /// `absorb(label, le bytes of words)`, streamed into the sponge.
+    fn absorb_words_framed(&mut self, label: &[u8], words: &[u64]) {
+        self.sponge.absorb(&(label.len() as u64).to_le_bytes());
+        self.sponge.absorb(label);
+        self.sponge.absorb(&(8 * words.len() as u64).to_le_bytes());
+        for w in words {
+            self.sponge.absorb(&w.to_le_bytes());
+        }
         self.used = self.buffer.len();
     }
 
@@ -109,7 +161,7 @@ impl Transcript {
     /// Squeeze a generic challenge implementing [`FromXof`].
     #[inline]
     pub fn challenge<C: FromXof>(&mut self) -> C {
-        C::from_transcript(self)
+        C::from_channel(self)
     }
 
     /// Squeeze `n` generic challenges implementing [`FromXof`].
@@ -120,17 +172,12 @@ impl Transcript {
 
     /// A uniform base-field element (rejection sampling on 61-bit words).
     pub fn challenge_fp(&mut self) -> Fp {
-        loop {
-            let v = self.next_u64() & ((1 << 61) - 1);
-            if v < P {
-                return Fp::from_canonical(v).unwrap();
-            }
-        }
+        Fp::from_channel(self)
     }
 
     /// A uniform element of the challenge field.
     pub fn challenge_ext(&mut self) -> Ext5 {
-        Ext5([(); 5].map(|_| self.challenge_fp()))
+        Ext5::from_channel(self)
     }
 
     #[cfg(feature = "alloc")]
@@ -206,6 +253,29 @@ impl Transcript {
             return 0;
         }
         (self.next_u64() & ((1u64 << bits) - 1)) as usize
+    }
+}
+
+impl WordChannel for Transcript {
+    #[inline]
+    fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
+        self.absorb_words_framed(label, words);
+    }
+
+    #[inline]
+    fn draw_word(&mut self) -> u64 {
+        self.next_u64()
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn absorb_field<F: Field>(&mut self, label: &[u8], values: &[F]) {
+        Transcript::absorb_field(self, label, values);
+    }
+
+    #[inline]
+    fn challenge<C: FromXof>(&mut self) -> C {
+        C::from_channel(self)
     }
 }
 
