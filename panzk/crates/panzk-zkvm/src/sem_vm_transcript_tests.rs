@@ -15,19 +15,19 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 /// A known-answer case: protocol label, descriptor, root, claims `(z, v)` as bytes, proof bytes.
-struct Kat {
-    proto: Vec<u8>,
-    desc: Vec<u8>,
-    root: Vec<u8>,
-    claims: Vec<(Vec<u8>, Vec<u8>)>,
-    proof: Vec<u8>,
+pub(super) struct Kat {
+    pub(super) proto: Vec<u8>,
+    pub(super) desc: Vec<u8>,
+    pub(super) root: Vec<u8>,
+    pub(super) claims: Vec<(Vec<u8>, Vec<u8>)>,
+    pub(super) proof: Vec<u8>,
 }
 
-fn kat(name: &str) -> Kat {
+pub(super) fn kat(name: &str) -> Kat {
     kat_case(name, "honest")
 }
 
-fn kat_case(name: &str, case: &str) -> Kat {
+pub(super) fn kat_case(name: &str, case: &str) -> Kat {
     let key = format!("\"case {name}/{case} ");
     let line = KAT.lines().find(|l| l.trim_start().starts_with(&key)).expect("the case");
     let line = line.trim().trim_end_matches(',').trim_matches('"');
@@ -117,7 +117,7 @@ fn exts(xs: &[BinExt]) -> Vec<u8> {
 
 /// `coins`, replayed natively: the stream the program reads, and the challenge words in the
 /// model's order (an extension as its five words, a query index reduced to its bits).
-fn replay(k: &Kat, params: &BinPcsParams) -> (Vec<u8>, Vec<Vec<u64>>) {
+pub(super) fn replay(k: &Kat, params: &BinPcsParams) -> (Vec<u8>, Vec<Vec<u64>>) {
     replay_with(k, params, Forge::None)
 }
 
@@ -210,12 +210,12 @@ fn model_coins(name: &str) -> Vec<Vec<u64>> {
 }
 
 /// The program's advice besides the stream (`SemVmTranscript.encodeTxPlan`).
-struct TxPlan {
+pub(super) struct TxPlan {
     s_words: usize,
     q_w: usize,
     p_cell: usize,
     s_cell: usize,
-    k_cell: usize,
+    pub(super) k_cell: usize,
     bits: usize,
     nq: usize,
     lanes: usize,
@@ -225,7 +225,7 @@ struct TxPlan {
     refill_lanes: Vec<usize>,
 }
 
-fn tx_plan(bytes: &[u8]) -> TxPlan {
+pub(super) fn tx_plan(bytes: &[u8]) -> TxPlan {
     let w: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let h: Vec<usize> = w[..9].iter().map(|&x| x as usize).collect();
     let (lanes, width) = (h[7], h[8]);
@@ -241,14 +241,14 @@ fn tx_plan(bytes: &[u8]) -> TxPlan {
 
 /// The query list's advice: the sampled `q`, per `q_i` its position `p_i` in the sorted,
 /// deduplicated list `s`, and per `s_j` an index `r_j` with `q_{r_j} = s_j`.
-struct Queries {
-    q: Vec<u64>,
+pub(super) struct Queries {
+    pub(super) q: Vec<u64>,
     p: Vec<u64>,
-    s: Vec<u64>,
+    pub(super) s: Vec<u64>,
     r: Vec<u64>,
 }
 
-fn queries(q: &[u64]) -> Queries {
+pub(super) fn queries(q: &[u64]) -> Queries {
     let mut s = q.to_vec();
     s.sort_unstable();
     s.dedup();
@@ -259,7 +259,7 @@ fn queries(q: &[u64]) -> Queries {
 
 /// The arena: the stream (as words, zero past its end), the sampled query words, and the cells of
 /// the query list (`SemVmTranscript.TxArena`).
-fn arena(stream: &[u8], plan: &TxPlan, qs: &Queries) -> Vec<u64> {
+pub(super) fn arena(stream: &[u8], plan: &TxPlan, qs: &Queries) -> Vec<u64> {
     let mut s = stream.to_vec();
     s.resize(plan.s_words * 8, 0);
     let mut a: Vec<u64> = s.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
@@ -277,7 +277,7 @@ fn arena(stream: &[u8], plan: &TxPlan, qs: &Queries) -> Vec<u64> {
 }
 
 /// The query words of a replay's coins (its last `nq`), reduced to their bits.
-fn sampled(native: &[Vec<u64>], plan: &TxPlan) -> Vec<u64> {
+pub(super) fn sampled(native: &[Vec<u64>], plan: &TxPlan) -> Vec<u64> {
     native[native.len() - plan.nq..].iter().map(|w| w[0] & ((1u64 << plan.bits) - 1)).collect()
 }
 
