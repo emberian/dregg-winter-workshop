@@ -19,10 +19,11 @@
 //!
 //! # Construction
 //!
-//! 1. **Unconditional Lagrange MDS blinding**: every committed row (`M_0 .. M_{R-1}`, the
-//!    row-sumcheck mask `M_g`, and the 5 `GF(2^64)` limbs of `omega`) places `queries` uniform
-//!    random `GF2_64` pads in the lowest `queries` Lin–Chung–Han novel-basis coefficients
-//!    `0..queries`. Since `span(W_0, ..., W_{q-1}) = GF(2^64)[X]_{< q}`, evaluation at any `q`
+//! 1. **Unconditional Lagrange MDS blinding**: every committed row (the message rows
+//!    `M_0 .. M_{msg_rows-1}` that hold payload, the row-sumcheck mask `M_g`, and the 5 `GF(2^64)`
+//!    limbs of `omega`; the rows `msg_rows .. 2^log_r` are zero and are not committed) places
+//!    `queries` uniform random `GF2_64` pads in the lowest `queries` Lin–Chung–Han novel-basis
+//!    coefficients `0..queries`. Since `span(W_0, ..., W_{q-1}) = GF(2^64)[X]_{< q}`, evaluation at any `q`
 //!    distinct points of the additive domain `U` (including `0`) is an unconditional Lagrange
 //!    bijection, so opened columns are exact uniform random values independent of the payload.
 //! 2. **Masked partial row sumcheck + bivariate `(tau, beta)` zero-extra-row check**:
@@ -688,6 +689,9 @@ pub struct ZkLigeroParams {
     pub log_c: usize,
     /// Message row width `2^log_c`.
     pub row_cols: usize,
+    /// Committed message rows, `ceil(msg_len / data_cols) <= num_rows`. Rows `msg_rows..num_rows`
+    /// would hold no payload; they are zero and are neither committed nor opened.
+    pub msg_rows: usize,
     /// Encoded row width `8 * row_cols = 2^(log_c + 3)`.
     pub code_cols: usize,
     /// Payload columns per row: `row_cols - queries - g_words`.
@@ -703,7 +707,8 @@ pub struct ZkLigeroParams {
 
 impl ZkLigeroParams {
     /// Choose the power-of-two matrix geometry `(num_rows, row_cols)` minimizing estimated proof
-    /// wire size subject to `num_rows * data_cols >= msg_len` and `8 * row_cols <= 2^20`.
+    /// wire size subject to `num_rows * data_cols >= msg_len` and `8 * row_cols <= 2^20`; only the
+    /// `msg_rows` rows that hold payload are committed.
     pub fn new(msg_len: usize, profile: BinZkProfile) -> Result<Self, ZkLigeroError> {
         let queries = profile.queries();
         let grind_bits = profile.grind_bits();
@@ -722,14 +727,15 @@ impl ZkLigeroParams {
                     continue;
                 }
                 let data_cols = row_cols - queries - g_words;
-                if num_rows.saturating_mul(data_cols) < need {
+                let msg_rows = need.div_ceil(data_cols);
+                if msg_rows > num_rows {
                     continue;
                 }
                 let code_cols = row_cols << LIGERO_LOG_INV_RATE;
                 // In `f64`: `queries * num_rows * 8` overflows a 32-bit `usize` (`wasm32`) at the
                 // top of the `log_r` range, which silently picked a geometry of gigabytes.
                 let est = (row_cols * BIN_EXT_BYTES) as f64
-                    + queries as f64 * ((num_rows + 1 + 5) * GF2_64::BYTES + salt_bytes) as f64
+                    + queries as f64 * ((msg_rows + 1 + 5) * GF2_64::BYTES + salt_bytes) as f64
                     + octopus_est_bytes(code_cols, queries, digest_bytes);
                 let cand = Self {
                     profile,
@@ -738,6 +744,7 @@ impl ZkLigeroParams {
                     num_rows,
                     log_c,
                     row_cols,
+                    msg_rows,
                     code_cols,
                     data_cols,
                     g_words,
@@ -756,7 +763,7 @@ impl ZkLigeroParams {
 
     #[inline]
     pub const fn total_rows(&self) -> usize {
-        self.num_rows + 1 + 5
+        self.msg_rows + 1 + 5
     }
 
     #[inline]
@@ -765,12 +772,13 @@ impl ZkLigeroParams {
     }
 
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = b"dsig-zkligero/v2".to_vec();
+        let mut out = b"dsig-zkligero/v3".to_vec();
         out.push(self.profile.id());
         for x in [
             self.msg_len,
             self.log_r,
             self.log_c,
+            self.msg_rows,
             self.data_cols,
             self.queries,
             self.grind_bits as usize,
@@ -799,14 +807,16 @@ impl ZkLigeroCommitment {
 pub struct ZkLigeroState {
     params: ZkLigeroParams,
     commitment: ZkLigeroCommitment,
-    /// `num_rows` message rows (each length `row_cols`, pads in `0..queries`, data in `queries..queries+data_cols`).
+    /// `num_rows` message rows (each length `row_cols`, pads in `0..queries`, data in
+    /// `queries..queries+data_cols`); rows `msg_rows..num_rows` are zero and not committed.
     m_rows: Vec<Vec<GF2_64>>,
     /// Row-sumcheck mask row `M_g` (length `row_cols`, pads in `0..queries`, mask in `queries+data_cols..row_cols`).
     m_g: Vec<GF2_64>,
     row_mask: RowSumcheckMask,
     /// Blinding row `omega` (length `row_cols`, committed as 5 `GF2_64` rows).
     omega: Vec<BinExt>,
-    /// Encoded rows `Enc(M_0..M_{R-1}), Enc(M_g), Enc(omega_0..omega_4)` (`total_rows` rows of length `code_cols`).
+    /// Encoded rows `Enc(M_0..M_{msg_rows-1}), Enc(M_g), Enc(omega_0..omega_4)` (`total_rows` rows of
+    /// length `code_cols`).
     code_rows: Vec<Vec<GF2_64>>,
     /// One fresh `salt_bytes` salt per encoded column, hashed after the column into its leaf and
     /// revealed only for opened columns.
@@ -838,7 +848,7 @@ pub struct ZkLigeroProof {
     pub z_blind: Vec<BinExt>,
     /// 20-bit PoW grinding nonce.
     pub pow_nonce: u64,
-    /// Opened column payloads (`queries * (num_rows + 1 + 5)` `GF2_64` words, column-major).
+    /// Opened column payloads (`queries * (msg_rows + 1 + 5)` `GF2_64` words, column-major).
     pub opened_cols: Vec<GF2_64>,
     /// The opened columns' leaf salts (`queries * salt_bytes` bytes, in `opened_cols` order).
     pub opened_salts: Vec<u8>,
@@ -1016,6 +1026,10 @@ where
     let mut m_rows = Vec::with_capacity(params.num_rows);
     for r in 0..params.num_rows {
         let mut row = vec![GF2_64::ZERO; row_cols];
+        if r >= params.msg_rows {
+            m_rows.push(row);
+            continue;
+        }
         for slot in &mut row[..q] {
             *slot = GF2_64(rng.next_u64());
         }
@@ -1054,7 +1068,7 @@ where
     let d = params.log_code_cols();
     let total_rows = params.total_rows();
     let mut row_refs: Vec<&[GF2_64]> = Vec::with_capacity(total_rows);
-    for row in &m_rows {
+    for row in &m_rows[..params.msg_rows] {
         row_refs.push(row.as_slice());
     }
     row_refs.push(m_g.as_slice());
@@ -1404,15 +1418,10 @@ pub(crate) fn verify_ligero_bound(
     let total_rows = params.total_rows();
     for (k, &j) in indices.iter().enumerate() {
         let col = &proof.opened_cols[k * total_rows..(k + 1) * total_rows];
-        let m_fold_j = dot_gf64(&eq_r, &col[..params.num_rows]);
-        let m_g_j = BinExt::from_gf64(col[params.num_rows]);
-        let omega_j = BinExt([
-            col[params.num_rows + 1],
-            col[params.num_rows + 2],
-            col[params.num_rows + 3],
-            col[params.num_rows + 4],
-            col[params.num_rows + 5],
-        ]);
+        let rows = params.msg_rows;
+        let m_fold_j = dot_gf64(&eq_r[..rows], &col[..rows]);
+        let m_g_j = BinExt::from_gf64(col[rows]);
+        let omega_j = BinExt([col[rows + 1], col[rows + 2], col[rows + 3], col[rows + 4], col[rows + 5]]);
         let rhs = (tau * m_fold_j) ^ m_g_j ^ (beta * omega_j);
         if enc_z[j] != rhs {
             return Err(ZkLigeroError::CodewordConsistency);
@@ -2393,7 +2402,7 @@ mod tests {
             bad_state.m_g[params.queries] ^= GF2_64::ONE;
             let d = params.log_code_cols();
             let subs = LchSubspaces::new(d, params.log_c);
-            bad_state.code_rows[params.num_rows] = additive_fft_gf64_seq(&bad_state.m_g, d, &subs);
+            bad_state.code_rows[params.msg_rows] = additive_fft_gf64_seq(&bad_state.m_g, d, &subs);
             bad_state.tree = LigeroMerkle::from_columns(profile, &bad_state.code_rows, params.code_cols, &bad_state.salts);
             let bad_com_rebuilt = ZkLigeroCommitment { profile, root: bad_state.tree.root() };
             assert_ne!(bad_com_rebuilt, bad_com);

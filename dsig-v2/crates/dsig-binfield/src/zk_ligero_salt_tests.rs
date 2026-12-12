@@ -58,7 +58,7 @@ fn root_from_candidate(
     msg: &[GF2_64],
 ) -> LigeroRoot {
     // The attacker's best salt guess: the revealed salts of opened columns, zero elsewhere.
-    let (q, rc, dc, nr) = (params.queries, params.row_cols, params.data_cols, params.num_rows);
+    let (q, rc, dc, nr, mr) = (params.queries, params.row_cols, params.data_cols, params.num_rows, params.msg_rows);
     let g_off = q + dc;
 
     // Replay the transcript exactly as `verify_ligero` does.
@@ -101,7 +101,7 @@ fn root_from_candidate(
         row[..q].copy_from_slice(&pads);
     };
 
-    // 1. Message rows: payload in place, pads from the opened columns.
+    // 1. Message rows: payload in place, pads from the opened columns; rows `mr..nr` are zero.
     let mut m_rows: Vec<Vec<GF2_64>> = (0..nr)
         .map(|r| {
             let mut row = vec![GF2_64::ZERO; rc];
@@ -113,7 +113,7 @@ fn root_from_candidate(
             row
         })
         .collect();
-    for (r, row) in m_rows.iter_mut().enumerate() {
+    for (r, row) in m_rows.iter_mut().enumerate().take(mr) {
         recover_pads(row, r);
     }
 
@@ -157,7 +157,7 @@ fn root_from_candidate(
     let mask = RowSumcheckMask { c_top, a0, a2 };
     let mut m_g = vec![GF2_64::ZERO; rc];
     mask.write_into_row(&mut m_g[g_off..]);
-    recover_pads(&mut m_g, nr);
+    recover_pads(&mut m_g, mr);
 
     // 3. `omega` from `z_blind`.
     let eq_r = eq_table(&r_row);
@@ -171,7 +171,7 @@ fn root_from_candidate(
     let limbs: Vec<Vec<GF2_64>> = (0..5).map(|l| omega.iter().map(|w| w.0[l]).collect()).collect();
 
     // 4. Re-encode, rehash, root.
-    let mut rows: Vec<&[GF2_64]> = m_rows.iter().map(Vec::as_slice).collect();
+    let mut rows: Vec<&[GF2_64]> = m_rows[..mr].iter().map(Vec::as_slice).collect();
     rows.push(&m_g);
     rows.extend(limbs.iter().map(Vec::as_slice));
     let code_rows = encode_ligero_rows_cpu(&rows, d);
