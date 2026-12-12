@@ -227,6 +227,7 @@ import Dsig.Spine.BinPcsBridge
 import Dsig.Spine.BinPcsVerify
 import Dsig.Spine.BinPcsVerifyEval
 import Dsig.Spine.BinPcsVerifySound
+import Dsig.Spine.BinPcsPaths
 import Dsig.Spine.SheetpanIvcBridge
 import Dsig.Spine.SheetpanReceiptSlabEmit
 import Dsig.BinField.Poly
