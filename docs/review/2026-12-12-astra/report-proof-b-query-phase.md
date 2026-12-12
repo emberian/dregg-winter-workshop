@@ -278,3 +278,55 @@ following counts are independent of polynomial and digest types.
 'DsigProximity.Query.Ordered.member_union' depends on axioms: [propext, Classical.choice, Quot.sound]
 'DsigProximity.Query.Ordered.query_mass' depends on axioms: [propext, Classical.choice, Quot.sound]
 ```
+
+## Checked composition
+
+`QueryBound.lean` integrates the two checked arguments. The revised split between
+`Iteration.Data` and `Iteration.Lifts` lets the received words and folds be defined on bad
+sequences too. `Ordered.Inputs` requires only the following facts.
+
+1. One cap per fold and a prefix-dependent pair test respecting each cap.
+2. A local `Lifts` witness at each level of an unmarked sequence.
+3. A final word encoding a polynomial of the right degree and a fixed list containing
+   every close candidate at the start.
+4. On accepted samples, either collision evidence for that transcript or equality on
+   each reached edge. The more detailed `Rebuild` and `MerkleBinding` interface above
+   explains how to obtain the latter from reads.
+
+`pack_project`, `expand_nodup`, `expand_length` count each fiber's disjoint full block.
+`mem_reach`, `initial_density` express the reached positions as projections and give the
+base density. `find_member` constructs the support and applies recovery. `cap_count` and
+`cap_cover` truncate without losing any live off-list tuples. `reduction` therefore bounds
+the off-list, collision-free probability by the sum of the MCA term and the query term.
+`experiment_length` and `joint_length` count the sample space with any outer list of
+independent coins. `charge` adds the per-member charges to the residual once.
+`opening` gives the full interactive sum using exactly those counts.
+
+The zero and one-perturbed-symbol examples above exercise both outcomes of recovery.
+At row 13 the two positions 2q and 2q+1 repack to q and the 128 blocks are disjoint.
+Every matching zero execution allows truncation to the empty set. For the perturbed
+word and final 1, the passing fiber has both of its paths and cannot be truncated when
+a live tuple repeats that fiber. On a binary pair alphabet, two fiber options and
+t=2, the experiment has size eight and with two outer choices the joint space has
+size sixteen. The same counting argument with all 2^640 pairs gives the shipped
+denominator. For the full sum the matching event supported on one field challenge
+above can be charged to the single list member, while a probability-one event
+would exceed the bound.
+
+The six iteration checks were rerun after the refactor with identical output.
+
+```
+'DsigProximity.Query.Ordered.pack_project' depends on axioms: [propext, Quot.sound]
+'DsigProximity.Query.Ordered.expand_nodup' depends on axioms: [propext, Quot.sound]
+'DsigProximity.Query.Ordered.expand_length' depends on axioms: [propext, Quot.sound]
+'DsigProximity.Query.Ordered.mem_reach' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.initial_density' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.find_member' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.cap_count' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.cap_cover' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.reduction' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.charge' depends on axioms: [propext, Classical.choice, Quot.sound]
+'DsigProximity.Query.Ordered.experiment_length' depends on axioms: [propext, Quot.sound]
+'DsigProximity.Query.Ordered.joint_length' depends on axioms: [propext, Quot.sound]
+'DsigProximity.Query.Ordered.opening' depends on axioms: [propext, Classical.choice, Quot.sound]
+```
