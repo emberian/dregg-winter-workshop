@@ -95,7 +95,7 @@ pub struct CircleBaseFoldParams {
 
 impl CircleBaseFoldParams {
     /// Pinned production parameters for standalone (`log_deg = 12`) or linked (`log_deg = 12` for
-    /// `Everyday80`, `log_deg = 13, r64, f4` for `Standard128`) proofs.
+    /// `Everyday80`, `log_deg = 13` at rate `1/256` with 16-point fibers for `Standard128`) proofs.
     pub const fn for_profile(profile: CircleP256Profile, log_deg: usize) -> Self {
         match profile {
             CircleP256Profile::Everyday80 => Self {
@@ -114,13 +114,13 @@ impl CircleBaseFoldParams {
                     Self {
                         profile,
                         log_deg,
-                        log_inv_rate: 6, // rho = 1/64
+                        log_inv_rate: 8, // rho = 1/256
                         fold0: 4,        // 16-point fibers, 512 final_g coeffs
-                        queries: 87,     // 87 * 2.941 + 22/2 = 266.9 RBR bits: 130.5b QROM@2^64 (86 misses)
+                        queries: 64,     // 64 * 3.970 + 22/2 = 265.1 RBR bits: 128.8b QROM@2^64 (63 misses)
                         grind_bits: 22,
                         digest_bytes: 50,
                         salt_bytes: 32,
-                        list_m: 12,      // [BCIKS20] Thm 1.5 MCA <= 2^-441
+                        list_m: 24,      // [BCIKS20] Thm 1.5 MCA <= 2^-427
                     }
                 } else {
                     Self {
@@ -183,7 +183,8 @@ impl CircleBaseFoldParams {
     pub fn validate(&self) -> Result<(), BaseFoldError> {
         if self.log_deg < 11
             || self.log_deg > 18
-            || !(3..=6).contains(&self.log_inv_rate)
+            || !(3..=8).contains(&self.log_inv_rate)
+            || self.log_domain() > 24
             || !(2..=4).contains(&self.fold0)
             || self.log_deg <= self.fold0
             || self.queries == 0

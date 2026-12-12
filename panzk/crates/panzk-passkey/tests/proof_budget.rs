@@ -2,7 +2,7 @@
 //! `Standard128`), on every vector of `vectors/assertions.json`.
 //!
 //! The budget is [`STANDARD128_PROOF_BUDGET_BYTES`] (300 KiB). A 132-byte `clientDataJSON`
-//! measures 335,002 to 337,302 bytes at `Standard128` (`docs/PASSKEY.md`), which is over it, so
+//! measures 334,232 to 335,382 bytes at `Standard128` (`docs/PASSKEY.md`), which is over it, so
 //! the budget test is `#[ignore]`d and the live test holds the size to a ceiling that may only
 //! be lowered. Run the budget itself with `--ignored`.
 
@@ -11,7 +11,7 @@ use panzk_passkey::zk_passkey::{PasskeyProfile, STANDARD128_PROOF_BUDGET_BYTES, 
 
 /// Ceiling on a `Standard128` proof of a 132-byte `clientDataJSON`, in wire bytes. Lower it when
 /// the proof shrinks; it reaches [`STANDARD128_PROOF_BUDGET_BYTES`] when the budget is met.
-const STANDARD128_CEILING_132: usize = 340_000;
+const STANDARD128_CEILING_132: usize = 338_000;
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
@@ -129,7 +129,7 @@ fn everyday80_is_within_the_budget() {
 
 /// The budget: every valid vector's `Standard128` proof is at most 300 KiB.
 #[test]
-#[ignore = "V6 budget not met: Standard128 measures 327.2-329.4 KiB on a 132-byte clientDataJSON, 27.2-29.4 KiB over 300 KiB"]
+#[ignore = "V6 budget not met: Standard128 measures 326.4-327.5 KiB on a 132-byte clientDataJSON, 26.4-27.5 KiB over 300 KiB"]
 fn standard128_is_within_the_300_kib_budget() {
     for (i, (name, stmt, a, _)) in vectors().into_iter().filter(|(.., failing)| failing.is_empty()).enumerate() {
         let proof = prove_and_verify(&stmt, &a, [0x70 + i as u8; 32]).expect("a valid vector proves");
