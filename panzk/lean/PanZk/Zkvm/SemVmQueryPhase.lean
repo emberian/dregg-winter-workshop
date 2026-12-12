@@ -33,8 +33,10 @@ the final codeword and the field checks.
   `wEvalOf` (a lane per claim and eight Frobenius indices), `frobCoeffs`' tables (one lane),
   `sigmaOf` (a lane per limb), `finalEvalOf` (a lane per 64 coefficients), and the claim chain with
   `sumcheckOk` (one lane); section 4.
-* **Statement**: the entry returns, in the `ArenaHashPtr` mode, the cell of `stmtDigest root
-  claims`, computed from the absorbed root and claims.
+* **Statement**: the entry returns, in the `ArenaHashPtr` mode, the cell of `stmtDigest pre root
+  claims`, computed from the absorbed root and claims; for an opening inside a longer transcript
+  (`TxStart.resume`), `pre` is the sponge the transcript starts from, so it is part of the statement
+  (the rest of a `sem_vm` verifier produces it).
 
 **What pins each read** (a read by position names some valid content unless the content is pinned):
 * the queue's items: each is checked equal to the value the lane that writes it computes (a leaf
@@ -1164,32 +1166,38 @@ def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
 /-! ## 5. The statement, and the entry
 
 The program's statement is the commitment root and the claims: the entry returns, in the
-`ArenaHashPtr` mode, the cells `dC, dC + 1` holding `stmtDigest root claims`, the TurboSHAKE256
-digest (domain `0x2E`, 32 bytes) of the root (its 50 bytes and six zeros) and per claim its
+`ArenaHashPtr` mode, the cells `dC, dC + 1` holding `stmtDigest pre root claims`, the TurboSHAKE256
+digest (domain `0x2E`, 32 bytes) of `pre`, the root (its 50 bytes and six zeros) and per claim its
 point's and value's bytes, computed from the stream's words, the words the transcript absorbed.
-The row, the protocol label and the claim count are the program's constants. -/
+`pre` is empty for a fresh transcript and the starting sponge's 25 words (200 bytes) for a resumed
+one: the words at cells `spCell ..`, which the transcript chain starts from. The row, the protocol
+label (or the resume position) and the claim count are the program's constants. -/
 
 def stmtDomain : UInt8 := 0x2E
 
 /-- The bytes the statement digest hashes. -/
-def stmtBytes (root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
+def stmtBytes (pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
     Bytes :=
-  root ++ List.replicate 6 0 ++
+  pre ++ root ++ List.replicate 6 0 ++
     claims.flatMap fun cl => Dsig.Spine.BinPcsVerify.extsBytes cl.1 ++ Dsig.Spine.BinPcsVerify.extBytes cl.2
 
 /-- The statement digest: what an accepting run exposes as its root. -/
-def stmtDigest (root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
+def stmtDigest (pre root : Bytes) (claims : List (List Dsig.Spine.BinPcsVerify.E × Dsig.Spine.BinPcsVerify.E)) :
     Bytes :=
-  Dsig.Emit.turboShake256List (stmtBytes root claims) stmtDomain 32
+  Dsig.Emit.turboShake256List (stmtBytes pre root claims) stmtDomain 32
 
 /-- The statement digest's cell: the even cell after the header and the nonce cell. -/
 def stmtCell (ar : TxArena) (nStages : Nat) : Nat := (qpHdr ar + 4 * nStages + 2) / 2 * 2
 
-/-- The statement digest's four words, computed from the stream (`rootPos` the root's offset). -/
-def stmtWords (fd : FdShape) (rootPos : Nat) : SP (List Nat) := do
+/-- A resumed transcript's sponge: 25 words from the cell after the statement digest's two. -/
+def spCell (ar : TxArena) (nStages : Nat) : Nat := stmtCell ar nStages + 2
+
+/-- The statement digest's four words, computed from the starting sponge's words `sp` (none for a
+fresh transcript) and the stream (`rootPos` the root's offset). -/
+def stmtWords (fd : FdShape) (rootPos : Nat) (sp : List Nat) : SP (List Nat) := do
   let one ← SP.const 1#64
   let root ← streamDigest one rootPos
-  let mut m := root
+  let mut m := sp ++ root
   for i in List.range fd.K do
     let pw ← streamWords one (fd.points.getD i 0) (5 * fd.bitVars)
     let vw ← streamWords one (fd.values.getD i 0) 5
@@ -1202,13 +1210,13 @@ header, the counts the model checks (`nbase = K 2^k` and `next = 0` at stage `0`
 later, `next` checked by the last leaf lane), the leaf chain, then the climb chain on the queue's
 `K_s` leaves; with `pow_bits = 0`, the nonce `0`. -/
 def qpEntry (ar : TxArena) (sts : List QpStage) (fs : FcShape) (fd : FdShape) (powBits : Nat) (ck : QpChecks)
-    (kk : Nat) (_r : Nat) : SP Nat := do
+    (sp : List Nat) (kk : Nat) (_r : Nat) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let hdr := qpHdr ar
   let dc ← SP.const (BitVec.ofNat 64 (stmtCell ar sts.length))
   let dw ← readCells one dc 2
-  let sw ← stmtWords fd ((sts.headD ⟨0, 0, 0, 0, []⟩).rootPos)
+  let sw ← stmtWords fd ((sts.headD ⟨0, 0, 0, 0, []⟩).rootPos) sp
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (nonce, pFC) ← SP.consRead one nc
@@ -1281,7 +1289,8 @@ def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBoo
   let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
   let rb := 3 + 2 * n
   { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := [txEntrySrc p.lanes.length p.arena p.nq (qpEntry p.arena sts fs fd r.powBits ck),
+    srcs := [txEntrySrc p.lanes.length p.arena p.nq (if p.resume then some (spCell p.arena n) else none)
+          (qpEntry p.arena sts fs fd r.powBits ck),
         txSrc p.lanes.length p.table, qSrc p.arena p.nq] ++
       ((sts.zip (List.range n)).flatMap fun (st, s) =>
         [if s = 0 then leaf0Src p.arena tws st (n = 1) ck else leafSrc (3 + 2 * s) tws st (s + 1 = n) ck,
@@ -1761,7 +1770,7 @@ The entry and its regions check, for the row the program is compiled for: the tr
 challenges (`coins`) and grinding word, the counts, the nonce, the column checks, the sum-check's
 end, and the query phase. `verify_ok_iff`: `verify` accepts exactly when all of those hold, so a
 run that makes each check as the model states it accepts exactly the proofs `verify` accepts at
-the statement it exposes (`stmtDigest root claims`). That each compiled region computes the model's
+the statement it exposes (`stmtDigest pre root claims`). That each compiled region computes the model's
 function it checks (`txSrc` the coins, a climb lane `qstep`, a leaf lane `fill`, the leaf hash and
 `foldFiber`, the codeword's two chains `finalCodeword`, the claims', `W`, `frobCoeffs`, `sigma`,
 final-evaluation and end regions `colsOk` and `sumcheckOk`, `stmtWords` `stmtDigest`) is a statement about the regions' `evalSrc`, not proved here; the known-answer tests
@@ -1805,17 +1814,27 @@ def noAdvice : QpChecks :=
   { fold := false, fcw := false, fci := false, comb := false, frob := false, wsum := false, sig := false,
     fe := false, cols := false, sumcheck := false }
 
+/-- The verifier program's shapes: the known-answer shapes on fresh transcripts; `c27`, the
+`2^27`-bit row (its opening is generated by the Rust test at run time); `t13`, the opening inside
+the `sem_vm` proof of the recursive-tree book at depth 13 (a `2^27`-bit table, one claim after the
+claim batch), whose transcript resumes at byte 128 of the rate (`tree_opening` in the Rust test
+checks that position). -/
+def vpShapes : List (String × Nat × Dsig.ConcreteSecurity.BinPcsPlan.Target × Nat × TxStart) :=
+  txShapes.map (fun (n, b, t, c) => (n, b, t, c, .fresh (lbl s!"binpcs-kat/{n}"))) ++
+    [("c27", 27, .classical128, 1, .fresh (lbl "binpcs-kat/c27")), ("t13", 27, .classical128, 1, .resume 128)]
+
 def emitQpArtifacts (outDir : String) (only : List String := []) : IO Unit := do
   IO.FS.createDirAll outDir
-  for (name, bits, t, nc) in txShapes.filter fun (n, _) => only.isEmpty || only.contains n do
+  for (name, bits, t, nc, start) in vpShapes.filter fun (n, _) => only.isEmpty || only.contains n do
     match shippedRow bits t with
     | none => throw (IO.userError s!"no row {name}")
     | some r =>
-      let p := txPlan r (lbl s!"binpcs-kat/{name}") nc
+      let p := txPlan r start nc
       let sts := qpStages r p
       let book := vpBook s!"vp_{name}" r p
       IO.FS.writeBinFile s!"{outDir}/vp_{name}.sembook" (encodeSemBook book)
       IO.FS.writeBinFile s!"{outDir}/vp_{name}.qpplan" (encodeQpPlan p.arena r.powBits sts)
+      IO.FS.writeBinFile s!"{outDir}/tx_{name}.txplan" (encodeTxPlan p)
       if name == "c13" then
         for (tag, ck) in [("noleaf", ({ leaf := false, fold := false } : QpChecks)), ("noclimb", { climb := false }),
             ("nocount", { count := false }), ("nosib", { sib := false }), ("nononce", { nonce := false }),
