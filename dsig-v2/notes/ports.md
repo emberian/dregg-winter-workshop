@@ -335,3 +335,56 @@ Mac, one run, `measure-4b-static-reads-phases.txt`): commit `BaseMul` 8.91M → 
 `ExtMul` (0.79M → 6.29M). The plan row changes rate: Classical128 2^23 is
 `log_inv_rate 2, folds [5, 3], 179 queries`, 2^25 is `log_inv_rate 4, folds [6, 3], 89 queries`,
 so the codeword per bit is 4x longer (commit permutations 49K → 655K).
+
+## 12. The `BinPcs` transcript as a program (2026-12-11)
+
+`panzk/lean/PanZk/Zkvm/SemVmTranscript.lean`: for a plan-table row, a protocol label and a claim
+count, `txEvents` walks `BinPcsVerify.coins` and `txStream` gives the absorbed byte stream `S` (every
+byte a constant, a data byte or a squeezed-block byte) and the refill positions; `txLanes` the
+permutations in the duplex's order (an absorb lane per 136-byte chunk, the last partial chunk
+included; a refill lane before the chunk its refill falls in). `txBook`: an entry and one chain
+region carrying the sponge (25 words), the last squeezed block (17, the challenges) and a hash
+`h_u` (4). Per lane, one permutation of the duplex and:
+
+* its template (42 words: mode, the chunk's and the block's arena cells and parities, the bits of
+  the block's byte shift, `A[17]`, `B[17]`) read from the arena, pinned by
+  `H(template_u ‖ h_{u+1}) = h_u` (three permutations), `h_0` a constant of the entry;
+* `V = (C & A) ^ B` of its chunk `C` of `S` (arena advice): an absorb lane needs `V = 0` (`A, B` the
+  constant mask and constants: every label and length byte) and permutes `st ^ C`; a refill lane
+  permutes the copy `st ^ V` (`A, B` the prefix mask and the padding), keeps `st`, and checks that
+  `S` holds the squeezed block at byte `p + 7` (three conditional 128-bit shifts per word).
+
+**Why templates are pinned by a hash and challenges are carried, not read at fixed rows.** A
+static read returns *some valid lane* of the source region at that row (`book_sound_ports`); a
+lane whose inputs are free (a constants table, a lane of a chain) can be another lane than the
+intended one unless the reader checks its identity. Values are pinned along an adjacency chain
+from a lookup-called head (or from the entry). So the transcript's challenges stay on its chain,
+and the constant per-lane data is bound by a hash chain whose head is a constant. The same caveat
+applies to `staticReadsBook`: its reader checks only `arg0` of the shifted read.
+
+**Tests** (`panzk-zkvm/src/sem_vm_transcript_tests.rs`, on the KAT openings of `pcs_verify_kat.rs`;
+the model's coins are `tests/data/binpcs_coins.txt`, written by `BinPcsVerify.coins` under Lean):
+`transcript_program_draws_the_model_coins` (c13, c17 with two stages and grinding, c22: `eta`,
+`alpha`, every round's challenges, every query index, the grinding word); `transcript_run_proves_and_each_check_refuses_its_forgery` (a label forged consistently, a
+template that agrees with it, a squeezed block absorbed altered: each traps, and runs and proves
+under the book without that check, `tx_c13_{nov,noh,nob}`); `transcript_binds_the_absorbed_proof_words`
+(a proof with one lane value changed draws other coins from `eta` on; the honest run with the word
+changed in its arena afterwards is refused by the arena link, and verifies with it switched off).
+
+**Counts** [M, Mac, opcount, one run, `measure-5-transcript.txt`]:
+
+| shape | lanes (refills) | table committed | chain region | proof | verifier products | verifier perms |
+|---|---|---|---|---|---|---|
+| c13 | 124 (35) | 2^23 | 2^23 | 300,928 B | 152,387 | 6,156 |
+| c17 | 190 (39) | 2^24 | 2^24 | 299,336 B | 158,405 | 5,970 |
+| c22 | 283 (28) | 2^25 | 2^25 | 302,244 B | 158,498 | 5,989 |
+
+A lane is 839 words (691 AND rows, no field rows), 4 permutations (3 of them the template hash),
+46 arena reads (template 23, chunk 9, block 10 when it refills). No field rows; links: arena, exec,
+one adjacent chain, the permutation in place.
+
+**Not bound by this program.** The root and the claims are absorbed but not tied to an outer
+statement; the openings (fibers, siblings) are the query phase's; the grinding word is drawn but
+not checked against `pow_bits`; consumers of the data fields (the field half, the query phase)
+must read the same arena words the chain absorbed. No Lean theorem yet that an accepting run
+computes `coins`.

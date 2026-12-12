@@ -1,0 +1,39 @@
+=== tx c13 lanes 124 refills 35 arena_words 7230
+table logical 2^24 committed 2^23 data_bits 7514304
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^23
+  seg arena      2^20
+  seg p1         2^19
+  seg c_entry    2^6
+  seg c54_0      2^6
+proof 300928 B: opening 194540 entry 2252 regions 5260 arena_link 22468 exec_link 3428 wide_exec 8068 adjacent 7240 perm 56598 aligned 0 wiring 968
+prove ops: ExtMul=51190139 ExtScalarMul=980806 ExtSquare=2732 BaseMul=8982643 Clmul=800406192 Permutation12=1068736 Permutation24=0
+verify ops: ExtMul=152387 ExtScalarMul=17449 ExtSquare=7692 BaseMul=25771 Clmul=2791526 Permutation12=6156 Permutation24=0
+prove_ms 1500.8 verify_ms 3.77
+=== tx c17 lanes 190 refills 39 arena_words 11326
+table logical 2^25 committed 2^24 data_bits 11497792
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^24
+  seg arena      2^20
+  seg p1         2^20
+  seg c_entry    2^6
+  seg c54_0      2^6
+proof 299336 B: opening 191388 entry 2252 regions 5380 arena_link 22668 exec_link 3428 wide_exec 8148 adjacent 7440 perm 57558 aligned 0 wiring 968
+prove ops: ExtMul=55043372 ExtScalarMul=3534673 ExtSquare=2412 BaseMul=37885208 Clmul=918823307 Permutation12=260743 Permutation24=0
+verify ops: ExtMul=158405 ExtScalarMul=29417 ExtSquare=8012 BaseMul=18157 Clmul=2935997 Permutation12=5970 Permutation24=0
+prove_ms 3862.3 verify_ms 3.86
+=== tx c22 lanes 283 refills 28 arena_words 17374
+table logical 2^26 committed 2^25 data_bits 17128576
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^25
+  seg arena      2^22
+  seg p1         2^21
+  seg c_entry    2^6
+  seg c54_0      2^6
+proof 302244 B: opening 188856 entry 2252 regions 5500 arena_link 26748 exec_link 3428 wide_exec 8228 adjacent 7640 perm 58518 aligned 0 wiring 968
+prove ops: ExtMul=64962187 ExtScalarMul=13352285 ExtSquare=2412 BaseMul=159652289 Clmul=1275884753 Permutation12=891283 Permutation24=0
+verify ops: ExtMul=158498 ExtScalarMul=96879 ExtSquare=8332 BaseMul=18823 Clmul=3277493 Permutation12=5989 Permutation24=0
+prove_ms 10300.1 verify_ms 5.58
