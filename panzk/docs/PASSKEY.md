@@ -20,6 +20,14 @@ Two security profiles ship side-by-side. `Standard128` is the default of every u
   refereed `[BCIKS20]` Thm 1.5 Johnson list decoding on the circle side plus unique decoding
   (`rho = 1/8`, `delta = 7/16`) on the binary side.
 
+The QROM figures credit half the proof-of-work grinding bits against a quantum adversary (Grover)
+and the classical figures all of them, on both halves (`dsig-v2/lean/Dsig/Crypto/CircleP256.lean`
+for the circle side: `Standard128` opens 104 queries standalone and 87 linked). They are the
+proof's own soundness against a quantum attacker, who cannot get a false statement accepted. They
+do not make the passkey post-quantum: ES256 (P-256) is classical, a quantum adversary recovers the
+credential's signing key from its public key, and the proof adds no post-quantum security to what
+that signature vouches for (see "A bundle is the classical leg only" below).
+
 Both halves commit the same 768 interface bits `(qx, qy, e)` and three random 128-bit masks
 concurrently when multiple threads are enabled, bind the binary commitment root into the
 `Circle-P256` transcript before squeezing a 40-byte (`320`-bit) joint `link_challenge`, derive
