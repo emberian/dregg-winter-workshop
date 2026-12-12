@@ -91,7 +91,7 @@ fn shortest_folds(
         let leaves = 1usize << (d0 - done - k);
         let sym = if i == 0 { 8.0 } else { 40.0 };
         let fibers = crate::accounting::expected_distinct(leaves, q as f64) * (1usize << k) as f64 * sym;
-        fibers + crate::accounting::expected_siblings(leaves, q as f64) * 50.0
+        fibers + crate::accounting::expected_siblings(leaves, q as f64) * crate::merkle::BIN_DIGEST_BYTES as f64
     };
     // cost[i][c]: least cost of stages 0..i having folded c variables.
     let inf = f64::INFINITY;
@@ -155,7 +155,7 @@ impl BinPcsParams {
 mod tests {
     use super::*;
     use crate::accounting;
-    use crate::merkle::MerkleTree;
+    use crate::merkle::BinMerkleTree;
     use crate::pcs::{self, OpenedCounts};
     use crate::poly::mle_eval_bits;
     use crate::transcript::BinTranscript;
@@ -266,7 +266,7 @@ mod tests {
     }
 
     /// The per-stage counts of a query set are the opening's: distinct fibers, and the siblings
-    /// `MerkleTree::open` sends; their mean over many query sets is the expectation the size
+    /// `BinMerkleTree::open` sends; their mean over many query sets is the expectation the size
     /// formula uses.
     #[test]
     fn opened_counts_match_merkle_open_and_their_expectation() {
@@ -286,7 +286,7 @@ mod tests {
                     }
                     q.sort_unstable();
                     q.dedup();
-                    let tree = MerkleTree::new(vec![[0u8; 50]; 1 << h]);
+                    let tree = BinMerkleTree::new(vec![[0u8; crate::merkle::BIN_DIGEST_BYTES]; 1 << h]);
                     assert_eq!(counts[i], OpenedCounts { fibers: q.len(), siblings: tree.open(&q).len() });
                 }
             }

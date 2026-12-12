@@ -45,15 +45,15 @@
 //!    Theorem 1.4 holds unconditionally on additive domains over proper subfields (`GF2_64 subset
 //!    BinExt`), remaining immune to `DKTZ26` (`ePrint 2026/2424`).
 
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleTree, bin_root_from_opening};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::OnceLock;
 
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, Digest, Digest32, Sponge, State, keccak_p12_batch,
+    DIGEST32_BYTES, DOMAIN_LEAF, Digest32, Sponge, State, keccak_p12_batch,
 };
-use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -1216,14 +1216,14 @@ fn coset_fold_fiber(
 }
 
 // ================================================================================================
-// Variable-Digest (32B / 50B) TurboSHAKE256 Octopus Merkle Tree
+// Variable-BinDigest (32B / 50B) TurboSHAKE256 Octopus Merkle Tree
 // ================================================================================================
 
 /// Fixed-width Merkle digest (`32 B` for `Everyday80`, `50 B` for `Standard128`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZkDigest {
     D32(Digest32),
-    D50(Digest),
+    D50(BinDigest),
 }
 
 impl ZkDigest {
@@ -1284,7 +1284,7 @@ fn hash_stage0_leaf(
             ZkDigest::D32(out)
         }
         BinZkProfile::Standard128 => {
-            let mut out = [0u8; DIGEST_BYTES];
+            let mut out = [0u8; BIN_DIGEST_BYTES];
             sponge.finalize_into(DOMAIN_LEAF, &mut out);
             ZkDigest::D50(out)
         }
@@ -1304,7 +1304,7 @@ fn hash_inner_leaf(profile: BinZkProfile, fiber: &[BinExt]) -> ZkDigest {
             ZkDigest::D32(out)
         }
         BinZkProfile::Standard128 => {
-            let mut out = [0u8; DIGEST_BYTES];
+            let mut out = [0u8; BIN_DIGEST_BYTES];
             sponge.finalize_into(DOMAIN_LEAF, &mut out);
             ZkDigest::D50(out)
         }
@@ -1430,19 +1430,10 @@ fn store_state_d32(s: &State, out: &mut Digest32) {
     }
 }
 
-#[inline(always)]
-fn store_state_d50(s: &State, out: &mut Digest) {
-    for i in 0..6 {
-        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
-    }
-    let tail = s[6].to_le_bytes();
-    out[48] = tail[0];
-    out[49] = tail[1];
-}
 
 enum ZkMerkleTree {
     M32(MerkleTree32),
-    M50(MerkleTree),
+    M50(BinMerkleTree),
 }
 
 impl ZkMerkleTree {
@@ -1456,11 +1447,11 @@ impl ZkMerkleTree {
                 Self::M32(MerkleTree32::from_digests(digests))
             }
             BinZkProfile::Standard128 => {
-                let digests: Vec<Digest> = par::map_range(count, 256, |i| match leaf(i) {
+                let digests: Vec<BinDigest> = par::map_range(count, 256, |i| match leaf(i) {
                     ZkDigest::D50(d) => d,
                     ZkDigest::D32(_) => unreachable!(),
                 });
-                Self::M50(MerkleTree::new(digests))
+                Self::M50(BinMerkleTree::new(digests))
             }
         }
     }
@@ -1507,7 +1498,7 @@ impl ZkMerkleTree {
                 Self::M32(MerkleTree32::from_heap_nodes(nodes))
             }
             BinZkProfile::Standard128 => {
-                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+                let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
                 par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
                     let mut states = [[0u64; 25]; BATCH];
                     let mut i = 0usize;
@@ -1524,12 +1515,12 @@ impl ZkMerkleTree {
                             &mut states[..take],
                         );
                         for k in 0..take {
-                            store_state_d50(&states[k], &mut chunk[i + k]);
+                            crate::merkle::squeeze_bin_digest(&states[k], &mut chunk[i + k]);
                         }
                         i += take;
                     }
                 });
-                Self::M50(MerkleTree::from_heap_nodes(nodes))
+                Self::M50(BinMerkleTree::from_heap_nodes(nodes))
             }
         }
     }
@@ -1562,7 +1553,7 @@ impl ZkMerkleTree {
                 Self::M32(MerkleTree32::from_heap_nodes(nodes))
             }
             BinZkProfile::Standard128 => {
-                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
+                let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
                 par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
                     let mut states = [[0u64; 25]; BATCH];
                     let mut i = 0usize;
@@ -1575,12 +1566,12 @@ impl ZkMerkleTree {
                             &mut states[..take],
                         );
                         for k in 0..take {
-                            store_state_d50(&states[k], &mut chunk[i + k]);
+                            crate::merkle::squeeze_bin_digest(&states[k], &mut chunk[i + k]);
                         }
                         i += take;
                     }
                 });
-                Self::M50(MerkleTree::from_heap_nodes(nodes))
+                Self::M50(BinMerkleTree::from_heap_nodes(nodes))
             }
         }
     }
@@ -1597,7 +1588,7 @@ impl ZkMerkleTree {
             Self::M32(t) => t.open(indices),
             Self::M50(t) => {
                 let sibs = t.open(indices);
-                let mut out = Vec::with_capacity(sibs.len() * DIGEST_BYTES);
+                let mut out = Vec::with_capacity(sibs.len() * BIN_DIGEST_BYTES);
                 for d in sibs {
                     out.extend_from_slice(&d);
                 }
@@ -1623,7 +1614,7 @@ fn verify_merkle_opening(
             root_from_opening32(height, &l32, siblings) == Some(root)
         }
         ZkDigest::D50(root) => {
-            if !siblings.len().is_multiple_of(DIGEST_BYTES) {
+            if !siblings.len().is_multiple_of(BIN_DIGEST_BYTES) {
                 return false;
             }
             let mut l50 = Vec::with_capacity(leaves.len());
@@ -1631,11 +1622,11 @@ fn verify_merkle_opening(
                 let ZkDigest::D50(d50) = d else { return false };
                 l50.push((idx, d50));
             }
-            let sibs: Vec<Digest> = siblings
-                .chunks_exact(DIGEST_BYTES)
+            let sibs: Vec<BinDigest> = siblings
+                .chunks_exact(BIN_DIGEST_BYTES)
                 .map(|c| c.try_into().unwrap())
                 .collect();
-            root_from_opening(height, &l50, &sibs) == Some(root)
+            bin_root_from_opening(height, &l50, &sibs) == Some(root)
         }
     }
 }
@@ -4031,7 +4022,7 @@ pub fn simulate_zk_basefold_transcript(
                 ZkDigest::D32(d)
             }
             BinZkProfile::Standard128 => {
-                let mut d = [0u8; DIGEST_BYTES];
+                let mut d = [0u8; BIN_DIGEST_BYTES];
                 for c in d[..48].chunks_exact_mut(8) {
                     c.copy_from_slice(&rng.next_u64().to_le_bytes());
                 }

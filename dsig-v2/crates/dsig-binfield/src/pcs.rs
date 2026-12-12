@@ -32,14 +32,14 @@
 //!    trajectories. An opened fiber after stage 0 omits the symbols the verifier folds from the
 //!    stage before.
 
-use dsig_field::keccak::Digest;
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
 use dsig_field::par;
 
 use crate::accounting;
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
-    MerkleTree, hash_leaf_ext, hash_leaf_gf64, root_from_opening,
+    BinMerkleTree, hash_leaf_ext, hash_leaf_gf64, bin_root_from_opening,
 };
 use crate::poly::{StreamingEq, eq_table, mobius_gf64};
 use crate::transcript::BinTranscript;
@@ -469,7 +469,7 @@ impl BinPcsParams {
     }
 
     fn bytes_with(&self, claims: usize, fibers: Vec<f64>, siblings: Vec<f64>, trailer: f64) -> ProofBytes {
-        const DIGEST: f64 = 50.0;
+        const DIGEST: f64 = BIN_DIGEST_BYTES as f64;
         let ext = BIN_EXT_BYTES as f64;
         let stages = self.fold_schedule.len();
         let fiber_bytes = (0..stages)
@@ -872,7 +872,7 @@ pub fn fold_pair(lo: BinExt, hi: BinExt, x: GF2_64, y: GF2_64, alpha: BinExt, be
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinCommitment {
-    pub root: Digest,
+    pub root: BinDigest,
 }
 
 pub struct BinProverState {
@@ -881,7 +881,7 @@ pub struct BinProverState {
     /// The committed polynomial's novel-basis (= multilinear monomial) coefficients.
     coeffs: Vec<GF2_64>,
     code0: Vec<GF2_64>,
-    tree0: MerkleTree,
+    tree0: BinMerkleTree,
 }
 
 impl BinProverState {
@@ -890,7 +890,7 @@ impl BinProverState {
     }
 
     /// The `2^min(depth, height_0)` depth-`depth` Merkle canopy nodes for stage 0.
-    pub fn stage0_canopy(&self, depth: usize) -> Vec<Digest> {
+    pub fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
         self.tree0.level(depth).to_vec()
     }
 }
@@ -915,7 +915,7 @@ impl OpenedCounts {
 
     /// The counts of each stage when the stage-0 fiber indices `sampled` (with repeats, in any
     /// order) are queried: the opening's own sort, dedup and shift per stage, and the siblings
-    /// [`MerkleTree::open`] sends (a node's sibling, unless that sibling is itself on a path).
+    /// [`BinMerkleTree::open`] sends (a node's sibling, unless that sibling is itself on a path).
     pub fn of_queries(params: &BinPcsParams, sampled: &[usize]) -> Vec<Self> {
         let mut q: Vec<usize> = sampled.to_vec();
         let mut out = Vec::with_capacity(params.fold_schedule.len());
@@ -990,7 +990,7 @@ impl ProofBytes {
 pub struct TreeOpening {
     pub base_fibers: Vec<GF2_64>,
     pub ext_fibers: Vec<BinExt>,
-    pub siblings: Vec<Digest>,
+    pub siblings: Vec<BinDigest>,
 }
 
 const POW_TRAILER_MAGIC: &[u8; 4] = b"BPOW";
@@ -1005,7 +1005,7 @@ pub struct BinPcsProof {
     /// `(e0, e1)` per fold round: the weight's inner products with `low(Y p_o)`, the part of the
     /// folded polynomial `beta` multiplies.
     pub fold_terms: Vec<[BinExt; 2]>,
-    pub inner_roots: Vec<Digest>,
+    pub inner_roots: Vec<BinDigest>,
     /// The final polynomial: its `2^final_vars` low novel-basis (= multilinear monomial)
     /// coefficients, then its high coefficient.
     pub final_coeffs: Vec<BinExt>,
@@ -1108,10 +1108,10 @@ impl BinPcsProof {
         for _ in 0..n_fold {
             fold_terms.push([ext(&mut at)?, ext(&mut at)?]);
         }
-        let n_roots = count(&mut at, 64, 50)?;
+        let n_roots = count(&mut at, 64, BIN_DIGEST_BYTES)?;
         let mut inner_roots = Vec::with_capacity(n_roots);
         for _ in 0..n_roots {
-            inner_roots.push(take(50, &mut at)?.try_into().ok()?);
+            inner_roots.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
         }
         let n_final = count(&mut at, 4097, BIN_EXT_BYTES)?;
         let mut final_coeffs = Vec::with_capacity(n_final);
@@ -1131,10 +1131,10 @@ impl BinPcsProof {
             for _ in 0..ne {
                 ext_fibers.push(ext(&mut at)?);
             }
-            let ns = count(&mut at, 1 << 20, 50)?;
+            let ns = count(&mut at, 1 << 20, BIN_DIGEST_BYTES)?;
             let mut siblings = Vec::with_capacity(ns);
             for _ in 0..ns {
-                siblings.push(take(50, &mut at)?.try_into().ok()?);
+                siblings.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
             }
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
@@ -1991,7 +1991,7 @@ pub fn open_with_canopy(
     claims: &[(Vec<BinExt>, BinExt)],
     canopy_depth: usize,
     t: &mut BinTranscript,
-) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>), BinPcsError> {
     open_inner(params, state, claims, None, OpenPow::Internal, Some(canopy_depth), t)
 }
 
@@ -2028,7 +2028,7 @@ fn open_inner(
     pow_mode: OpenPow<'_>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
-) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>), BinPcsError> {
     let mut fixed = match pow_mode {
         OpenPow::Internal => None,
         OpenPow::External(bytes) => Some(bytes.to_vec()),
@@ -2049,7 +2049,7 @@ fn open_inner_internal(
     words: Option<&WordClaim>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
-) -> Result<(BinPcsProof, Vec<Vec<Digest>>, OpeningCoins), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
     open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits > 0 {
             let nonce = t_pre.find_pow_nonce(b"binpcs/pow", pow_bits, None);
@@ -2074,7 +2074,7 @@ fn open_inner_with_miner(
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
     mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
-) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>), BinPcsError> {
     let mut mine_opt = Some(mine);
     open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits == 0 {
@@ -2099,7 +2099,7 @@ fn open_pre_and_post(
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
     mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>, OpeningCoins), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
     if *params != state.params {
         return Err(BinPcsError::Shape);
     }
@@ -2184,8 +2184,8 @@ fn open_pre_and_post(
     let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut fold_terms = Vec::with_capacity(total_folds);
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
-    let mut inner_trees: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
-    let mut canopies: Vec<Vec<Digest>> = Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
+    let mut inner_trees: Vec<(Vec<BinExt>, BinMerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
+    let mut canopies: Vec<Vec<BinDigest>> = Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
     if let Some(depth) = canopy_depth {
         canopies.push(state.stage0_canopy(depth));
     }
@@ -2485,13 +2485,13 @@ fn verify_inner(
     for (stage_idx, stage) in fibers.stages.iter().enumerate() {
         let k_fold = params.fold_schedule[stage_idx];
         let width = 1usize << k_fold;
-        let leaf_digests: Vec<(usize, Digest)> = if stage_idx == 0 {
+        let leaf_digests: Vec<(usize, BinDigest)> = if stage_idx == 0 {
             stage.queries.iter().zip(proof.openings[0].base_fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_gf64(f))).collect()
         } else {
             stage.queries.iter().zip(stage.fibers.chunks_exact(width)).map(|(&q, f)| (q, hash_leaf_ext(f))).collect()
         };
         let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
-        if root_from_opening(d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref() != Some(&expected_root) {
+        if bin_root_from_opening(d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref() != Some(&expected_root) {
             return Err(BinPcsError::Merkle { tree: stage_idx });
         }
         d_cur -= k_fold;
@@ -3109,7 +3109,7 @@ mod tests {
         // Verify canopy roots equal commitment.root and inner_roots.
         for (stage, can) in canopies.iter().enumerate() {
             let expected_root = if stage == 0 { comm.root } else { proof.inner_roots[stage - 1] };
-            let tree = MerkleTree::new(can.clone());
+            let tree = BinMerkleTree::new(can.clone());
             assert_eq!(tree.root(), expected_root, "canopy root stage {stage}");
         }
         let wire = proof.to_bytes();
