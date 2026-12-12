@@ -50,7 +50,7 @@ Statement checks:
 2. **Satisfiable, and the floor matters.** At `d = 16`, `n = 100`, `η = 1/2`, `q = 2⁶⁴` (budgets `m = 4`, `D = 42`, `M = 19`; `A = 90`, `B = 64`), `ℓ = 4700/2396 ≈ 1.96` and `⌊ℓ⌋ = 1`. A test proves `affineMcaError < 3/2⁶⁵`. A second shows the real-factor term alone exceeds `3/2⁶⁵`.
 3. **Tight.** Two 3-subsets of `Fin 5` meeting in one point attain `⌊5/2⌋ = 2`.
 4. **No new definitions.**
-5. **Hypotheses.** Without `hJ` the natural-number denominator is zero. Without `hden` the count fails: at `n = 4`, `A = 2`, `D = 1`, take `{0, 1}` and `{2, 3}`.
+5. **Hypotheses.** Without `hJ` the natural-number denominator is zero. Without `hden` the count fails: at `n = 4`, `A = 2`, `D = 1`, take `{0, 1}` and `{2, 3}`. The other hypotheses are those of the statements replaced.
 6. **Probes.** `trivial`, `simp`, `decide` and `aesop` fail on every headline theorem. `exact?` finds only the theorem itself, and times out on the two counting forms.
 
 ## Admissions and axioms
