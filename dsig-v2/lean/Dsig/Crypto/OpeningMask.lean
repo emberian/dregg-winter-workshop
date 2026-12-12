@@ -52,6 +52,11 @@ The view is three maps from tables to observations, each taking sums to sums (`A
   holds at `N + 1`, and so at every larger bound. `C0`, `C1` stand for the weights `c_u0`, `c_u1`
   of the uniform rows after the first stage (`FiberPads.affine_fold_weights`), so the reach of
   the rows needs checking at the smallest bound only.
+* **H2 from C**, `rowsReach_of_reaches`, `rowsReach_of_reaches_le`: let `emb e` be the uniform rows
+  `V e`, `V` the polynomial that vanishes at the opened points, and `out T` the observation of
+  `V T`. If the stage map takes `V e` to `V (C0 + w C1) e` (`hstage`) and takes every table with
+  zero fibers to `V T` for a `T` of at most `N + 1` coefficients (`hfac`), then `Reaches C0 C1 N`
+  gives H2, and so does the reach at any smaller bound.
 
 ## Instances and teeth
 
@@ -65,6 +70,13 @@ The view is three maps from tables to observations, each taking sums to sums (`A
 * `toy`: one data word, one pad, two words of a uniform row, all three components read. H1, H2,
   H3 hold (`toy_masked`). With `S` or `LR` reading the data word alone, H2 or H3 fails and so
   does `Masked` (`toy_not_masked_stage`, `toy_not_masked_early`).
+* `six`: a data row and two uniform rows of two coefficients each, one opened point `a`, the
+  stage `(c0 + c1 w) d + p + (r0 + r1 w) q`. `hstage` and `hfac` hold in it (`six_stage`,
+  `six_factor`), so H2 follows from the reach of the pencil `(1, r0 + r1 w)`
+  (`six_rowsReach_of_reaches`). With the weights `1` and `w` it holds for every `a`, `c0`, `c1`
+  (`six_affine_rowsReach`). With the plain weights `1` and `1` the pencil does not reach and H2
+  is false (`six_plain_not_reaches`, `six_plain_not_rowsReach`): the Rust test
+  `five_uniform_rows_are_one_element_short_under_the_affine_fold` in miniature.
 * B without `2 = 0`: over `Int` the translation does not give the view and is not its own
   inverse (`shiftBy_needs_char_two`).
 * C: `proj0`, `proj1` reach at bound 1 (`proj_reaches_one`); with `C1 = 0` nothing is reached at
@@ -81,9 +93,9 @@ The view is three maps from tables to observations, each taking sums to sums (`A
 * That the opening's messages are additive maps `Fib`, `S`, `LR` of the table at fixed coins, and
   that every later message is a function of them and of public values. The Rust test
   `the_model_is_the_opening` (`crates/dsig-binfield/src/pcs_fiber_pads.rs`) checks it on runs.
-* H2. C is the step from the smallest degree bound to every larger one for rows with weights
-  `c_u0 + c_u1 Y`. That `S` on the uniform rows is that product, and the smallest bound (a rank
-  the prover checks), are not stated here.
+* H2 in general: the factor theorem for `q` opened points and the `GF(2^64)[w]`-linearity of `S`
+  on rows. They are `hfac` and `hstage` of `rowsReach_of_reaches`, discharged only in the six-word
+  model. And the pencil's rank at the least bound, which the prover checks.
 * H3: a rank the prover checks before it sends anything.
 * The Merkle siblings: hashes of unopened fibers, a random-oracle argument and not a linear one.
 * Fiat-Shamir. Everything here is at fixed coins.
@@ -539,6 +551,62 @@ theorem proj_reaches_one : Reaches (proj0 : (Bool → F) → Unit → F) proj1 1
 
 end Degree
 
+section StageReach
+
+variable {F : Type} [CommRing F] {Idx KF KS J R : Type}
+
+/-- A solution at the bound `N` of a target with no coefficient beyond `N`: the whole product is
+the target. -/
+theorem conv_eq_of_solves {C0 C1 : (J → F) → R → F} (hC0 : Additive C0) (hC1 : Additive C1) {N : Nat}
+    {T : Nat → R → F} {e : Nat → J → F} (h : Solves C0 C1 N T e) (hT : ∀ i, N < i → T i = zero) :
+    conv C0 C1 e = T := by
+  funext i
+  by_cases hi : i ≤ N
+  · exact h.2 i hi
+  · match i, hi with
+    | 0, hi => exact absurd (Nat.zero_le N) hi
+    | i + 1, hi =>
+      rw [hT (i + 1) (by omega)]
+      simp only [conv, h.1 (i + 1) (by omega), h.1 i (by omega), hC0.map_zero, hC1.map_zero,
+        add_zero_zero]
+
+/-- **H2 from `Reaches`.** `emb e` is `V e` on the uniform rows, `V` the polynomial that vanishes
+at the opened points, and `out T` is `V T` as the stage's observation. `hstage`: the stage map on
+`V e` is `V` times `(C0 + w C1) e`. `hfac`: a table with zero fibers has every row a multiple of
+`V` (the factor theorem), so its stage polynomial is `V T` for a `T` of at most `N + 1`
+coefficients. Then the pencil's reach at `N` gives H2. -/
+theorem rowsReach_of_reaches (h2 : (2 : F) = 0) {row : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} (hS : Additive S) {C0 C1 : (J → F) → R → F}
+    (hC0 : Additive C0) (hC1 : Additive C1) (N : Nat)
+    (emb : (Nat → J → F) → Idx → F) (out : (Nat → R → F) → KS → F)
+    (hsupp : ∀ e, Supp row (emb e)) (hfib : ∀ e, Fib (emb e) = zero)
+    (hstage : ∀ e, (∀ i, N ≤ i → e i = zero) → S (emb e) = out (conv C0 C1 e))
+    (hfac : ∀ x, Fib x = zero → ∃ T, (∀ i, N < i → T i = zero) ∧ S x = out T)
+    (hreach : Reaches C0 C1 N) : RowsReachStage row Fib S := by
+  intro x hx
+  obtain ⟨T, hT, hSx⟩ := hfac x hx
+  obtain ⟨e, he⟩ := hreach T
+  refine ⟨emb e, hsupp e, hfib e, ?_⟩
+  rw [hS x (emb e), hSx, hstage e he.1, conv_eq_of_solves hC0 hC1 he hT]
+  funext k
+  simp only [add, zero]
+  grind
+
+/-- **H2 from the reach at the least bound.** The prover checks the pencil at a bound `N0`; the
+opening needs it at `N ≥ N0`. -/
+theorem rowsReach_of_reaches_le (h2 : (2 : F) = 0) {row : Idx → Bool} {Fib : (Idx → F) → KF → F}
+    {S : (Idx → F) → KS → F} (hS : Additive S) {C0 C1 : (J → F) → R → F}
+    (hC0 : Additive C0) (hC1 : Additive C1) {N0 N : Nat} (hN : N0 ≤ N)
+    (emb : (Nat → J → F) → Idx → F) (out : (Nat → R → F) → KS → F)
+    (hsupp : ∀ e, Supp row (emb e)) (hfib : ∀ e, Fib (emb e) = zero)
+    (hstage : ∀ e, (∀ i, N ≤ i → e i = zero) → S (emb e) = out (conv C0 C1 e))
+    (hfac : ∀ x, Fib x = zero → ∃ T, (∀ i, N < i → T i = zero) ∧ S x = out T)
+    (hreach : Reaches C0 C1 N0) : RowsReachStage row Fib S :=
+  rowsReach_of_reaches h2 hS hC0 hC1 N emb out hsupp hfib hstage hfac
+    (reaches_mono hC0 hC1 hN hreach)
+
+end StageReach
+
 section Row
 
 variable {F : Type} [CommRing F]
@@ -784,6 +852,142 @@ theorem toy_early_fails (h1 : (1 : F) ≠ 0) :
 
 end Toy
 
+/-- Two functions on three points are equal when they agree at each. -/
+theorem fin3_ext {α : Type} {f g : Fin 3 → α} (h0 : f 0 = g 0) (h1 : f 1 = g 1) (h2 : f 2 = g 2) :
+    f = g := by
+  funext k
+  match k with
+  | 0 => exact h0
+  | 1 => exact h1
+  | 2 => exact h2
+
+section Six
+
+variable {F : Type} [CommRing F]
+
+/-- Three rows of two coefficients each, as polynomials in `w`: the data row `d` (words `0`, `1`)
+and two uniform rows `p` (words `2`, `3`) and `q` (words `4`, `5`). -/
+def sixRow : Fin 6 → Bool := fun i => i != 0 && i != 1
+
+/-- The fibers at one opened point `a`: each row at `w = a`. -/
+def sixFib (a : F) (x : Fin 6 → F) : Fin 3 → F :=
+  fun k => if k = 0 then x 0 + a * x 1 else if k = 1 then x 2 + a * x 3 else x 4 + a * x 5
+
+/-- The polynomial after the stage: the three coefficients of
+`(c0 + c1 w) d + p + (r0 + r1 w) q`. The uniform rows have the weights `1` and `r0 + r1 w`. -/
+def sixStage (c0 c1 r0 r1 : F) (x : Fin 6 → F) : Fin 3 → F :=
+  fun k => if k = 0 then c0 * x 0 + x 2 + r0 * x 4
+    else if k = 1 then c0 * x 1 + c1 * x 0 + x 3 + r0 * x 5 + r1 * x 4
+    else c1 * x 1 + r1 * x 5
+
+/-- The constant parts of the uniform rows' weights. -/
+def pencil0 (r0 : F) : (Bool → F) → Unit → F := fun e _ => e false + r0 * e true
+
+/-- The parts in `w` of the uniform rows' weights. -/
+def pencil1 (r1 : F) : (Bool → F) → Unit → F := fun e _ => r1 * e true
+
+/-- `(a + w) * e 0` on the uniform rows: `a + w` vanishes at the opened point. -/
+def sixEmb (a : F) (e : Nat → Bool → F) : Fin 6 → F :=
+  fun i => if i = 2 then a * e 0 false else if i = 3 then e 0 false
+    else if i = 4 then a * e 0 true else if i = 5 then e 0 true else 0
+
+/-- The three coefficients of `(a + w) * (T 0 + T 1 w)`. -/
+def sixOut (a : F) (T : Nat → Unit → F) : Fin 3 → F :=
+  fun k => if k = 0 then a * T 0 () else if k = 1 then T 0 () + a * T 1 () else T 1 ()
+
+theorem sixStage_additive (c0 c1 r0 r1 : F) : Additive (sixStage c0 c1 r0 r1) := by
+  intro x y
+  apply fin3_ext <;> simp [sixStage, add] <;> grind
+
+theorem pencil0_additive (r0 : F) : Additive (pencil0 r0) := by
+  intro x y; funext k; simp only [pencil0, add]; grind
+
+theorem pencil1_additive (r1 : F) : Additive (pencil1 r1) := by
+  intro x y; funext k; simp only [pencil1, add]; grind
+
+/-- The weights `1` and `w`. -/
+theorem pencil0_zero : pencil0 (0 : F) = proj0 := by
+  funext e k; simp only [pencil0, proj0]; grind
+
+theorem pencil1_one : pencil1 (1 : F) = proj1 := by
+  funext e k; simp only [pencil1, proj1]; grind
+
+/-- The weights `1` and `1`: no part in `w`. -/
+theorem pencil1_zero : pencil1 (0 : F) = fun _ => zero := by
+  funext e k; simp only [pencil1, zero]; grind
+
+theorem sixEmb_supp (a : F) (e : Nat → Bool → F) : Supp sixRow (sixEmb a e) := by
+  intro i hi
+  have h01 : i = 0 ∨ i = 1 := by
+    revert hi i; decide
+  rcases h01 with h | h <;> subst h <;> simp [sixEmb]
+
+/-- `(a + w) * e 0` vanishes at `a` (characteristic 2). -/
+theorem sixEmb_fib (h2 : (2 : F) = 0) (a : F) (e : Nat → Bool → F) : sixFib a (sixEmb a e) = zero := by
+  apply fin3_ext <;> simp [sixFib, sixEmb, zero] <;> grind
+
+/-- **`hstage` in the model.** The stage map on `(a + w) e` is `(a + w)` times the pencil's
+product with `e`. -/
+theorem six_stage (a c0 c1 r0 r1 : F) (e : Nat → Bool → F) (he : ∀ i, 1 ≤ i → e i = zero) :
+    sixStage c0 c1 r0 r1 (sixEmb a e) = sixOut a (conv (pencil0 r0) (pencil1 r1) e) := by
+  have h1 : e 1 = zero := he 1 (Nat.le_refl 1)
+  apply fin3_ext <;> simp [sixStage, sixEmb, sixOut, conv, pencil0, pencil1, add, h1, zero] <;> grind
+
+/-- **`hfac` in the model.** A table with zero fibers has every row a multiple of `a + w`
+(two coefficients, one root: `x 0 = a * x 1`), and its stage polynomial is `(a + w) * T`. -/
+theorem six_factor (h2 : (2 : F) = 0) (a c0 c1 r0 r1 : F) (x : Fin 6 → F) (hx : sixFib a x = zero) :
+    ∃ T : Nat → Unit → F, (∀ i, 1 < i → T i = zero) ∧ sixStage c0 c1 r0 r1 x = sixOut a T := by
+  have hd := congrFun hx 0
+  have hp := congrFun hx 1
+  have hq := congrFun hx 2
+  simp [sixFib, zero] at hd hp hq
+  refine ⟨fun i _ => if i = 0 then c0 * x 1 + x 3 + r0 * x 5 else if i = 1 then c1 * x 1 + r1 * x 5 else 0,
+    ?_, ?_⟩
+  · intro i hi
+    have h0 : i ≠ 0 := by omega
+    have h1 : i ≠ 1 := by omega
+    funext k
+    simp only [h0, h1, ↓reduceIte, zero]
+  · apply fin3_ext <;> simp [sixStage, sixOut] <;> grind
+
+/-- **H2 in the model from the reach of its pencil**, every other hypothesis of
+`rowsReach_of_reaches` discharged. -/
+theorem six_rowsReach_of_reaches (h2 : (2 : F) = 0) (a c0 c1 r0 r1 : F)
+    (hreach : Reaches (pencil0 r0) (pencil1 r1) 1) :
+    RowsReachStage sixRow (sixFib a) (sixStage c0 c1 r0 r1) :=
+  rowsReach_of_reaches h2 (sixStage_additive c0 c1 r0 r1) (pencil0_additive r0) (pencil1_additive r1) 1
+    (sixEmb a) (sixOut a) (sixEmb_supp a) (sixEmb_fib h2 a) (six_stage a c0 c1 r0 r1)
+    (six_factor h2 a c0 c1 r0 r1) hreach
+
+/-- **The instance for H2 from `Reaches`.** Uniform rows with weights `1` and `w`: H2 holds for
+every opened point and every weight of the data row. -/
+theorem six_affine_rowsReach (h2 : (2 : F) = 0) (a c0 c1 : F) :
+    RowsReachStage sixRow (sixFib a) (sixStage c0 c1 0 1) := by
+  apply six_rowsReach_of_reaches h2
+  rw [pencil0_zero, pencil1_one]
+  exact proj_reaches_one
+
+/-- **The tooth: plain weights.** Uniform rows with weights `1` and `1` do not reach the
+coefficient the data row's weight `c0 + w` adds: the table `d = a + w` has zero fibers and its
+stage polynomial has top coefficient `1` under every change of the uniform rows. -/
+theorem six_plain_not_rowsReach (h2 : (2 : F) = 0) (h1 : (1 : F) ≠ 0) (a c0 : F) :
+    ¬ RowsReachStage sixRow (sixFib a) (sixStage c0 1 1 0) := by
+  intro h
+  have hx : sixFib a (fun i : Fin 6 => if i = 0 then a else if i = 1 then 1 else 0) = zero := by
+    apply fin3_ext <;> simp [sixFib, zero] <;> grind
+  obtain ⟨e, he, -, hS⟩ := h _ hx
+  have he1 : e 1 = 0 := he 1 (by decide)
+  have hk := congrFun hS 2
+  simp [sixStage, add, zero, he1] at hk
+  exact h1 (by clear h1; grind)
+
+/-- There the hypothesis that fails is the reach of the pencil. -/
+theorem six_plain_not_reaches (h1 : (1 : F) ≠ 0) : ¬ Reaches (pencil0 (1 : F)) (pencil1 0) 1 := by
+  rw [pencil1_zero]
+  exact not_reaches_of_zero h1 () (pencil0_additive 1) 0
+
+end Six
+
 /-! ## `GF(4)`
 
 `GF(2)` has no point outside `{0, 1}`, so over it a position with no coordinate `1` reads the pad
@@ -949,6 +1153,24 @@ theorem gf2_zero_does_not_reach :
     ¬ Reaches (proj0 : (Bool → BitVec 1) → Unit → BitVec 1) (fun _ => zero) 2 :=
   not_reaches_of_zero (by decide) () proj0_additive 1
 
+/-- H2 from `Reaches` over `GF(2)` and `GF(4)`, and its tooth. -/
+theorem gf2_six_affine_rowsReach :
+    RowsReachStage sixRow (sixFib (1 : BitVec 1)) (sixStage 1 1 0 1) :=
+  six_affine_rowsReach (by decide) 1 1 1
+
+theorem gf4_six_affine_rowsReach : RowsReachStage sixRow (sixFib G4.w) (sixStage G4.w G4.w2 0 1) :=
+  six_affine_rowsReach (by decide) G4.w G4.w G4.w2
+
+theorem gf2_six_plain_not_rowsReach :
+    ¬ RowsReachStage sixRow (sixFib (1 : BitVec 1)) (sixStage 1 1 1 0) :=
+  six_plain_not_rowsReach (by decide) (by decide) 1 1
+
+theorem gf4_six_plain_not_rowsReach : ¬ RowsReachStage sixRow (sixFib G4.w) (sixStage G4.w 1 1 0) :=
+  six_plain_not_rowsReach (by decide) (by decide) G4.w G4.w
+
+theorem gf4_six_plain_not_reaches : ¬ Reaches (pencil0 (1 : G4)) (pencil1 0) 1 :=
+  six_plain_not_reaches (by decide)
+
 /-! ## The tooth for characteristic 2 -/
 
 /-- **The tooth for `2 = 0` in B.** Over `Int`, on a table of a data word (`false`) and a uniform
@@ -1009,6 +1231,9 @@ theorem shiftBy_needs_char_two :
 #assert_std_axioms proj0_additive
 #assert_std_axioms proj1_additive
 #assert_std_axioms proj_reaches_one
+#assert_std_axioms conv_eq_of_solves
+#assert_std_axioms rowsReach_of_reaches
+#assert_std_axioms rowsReach_of_reaches_le
 #assert_std_axioms rowFib_eq
 #assert_std_axioms rowFib_additive
 #assert_std_axioms low_pad_view_fixes_data
@@ -1030,6 +1255,21 @@ theorem shiftBy_needs_char_two :
 #assert_std_axioms toy_stage_fails
 #assert_std_axioms toy_not_masked_early
 #assert_std_axioms toy_early_fails
+#assert_std_axioms fin3_ext
+#assert_std_axioms sixStage_additive
+#assert_std_axioms pencil0_additive
+#assert_std_axioms pencil1_additive
+#assert_std_axioms pencil0_zero
+#assert_std_axioms pencil1_one
+#assert_std_axioms pencil1_zero
+#assert_std_axioms sixEmb_supp
+#assert_std_axioms sixEmb_fib
+#assert_std_axioms six_stage
+#assert_std_axioms six_factor
+#assert_std_axioms six_rowsReach_of_reaches
+#assert_std_axioms six_affine_rowsReach
+#assert_std_axioms six_plain_not_rowsReach
+#assert_std_axioms six_plain_not_reaches
 #assert_std_axioms gf4_char_two
 #assert_std_axioms gf2_low_pad_not_masked
 #assert_std_axioms gf2_coset_pad_masked
@@ -1045,6 +1285,11 @@ theorem shiftBy_needs_char_two :
 #assert_std_axioms gf2_toy_not_masked_early
 #assert_std_axioms gf2_proj_reaches_two
 #assert_std_axioms gf2_zero_does_not_reach
+#assert_std_axioms gf2_six_affine_rowsReach
+#assert_std_axioms gf4_six_affine_rowsReach
+#assert_std_axioms gf2_six_plain_not_rowsReach
+#assert_std_axioms gf4_six_plain_not_rowsReach
+#assert_std_axioms gf4_six_plain_not_reaches
 #assert_std_axioms shiftBy_needs_char_two
 
 end Dsig.Crypto.OpeningMask
