@@ -1991,13 +1991,23 @@ def AdjFact (tabs : List (SemSrc × List (Nat → BitVec 64))) : Prop :=
   ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).adjPorts, (t.2[i] p.en).getLsbD 0 = true →
     ∃ hj : i + 1 < t.2.length, p.vals.map t.2[i] = (compile t.1).record.map t.2[i + 1]
 
-/-- **What the aligned check certifies, with the companions**: every entry of an aligned port's
-companion `comp src p` is a sponge instance (the companion's coprocessor), and lane `i`'s port
+/-- An aligned port of a permutation: 25 input and 25 output words (`SP.perm`). -/
+def isPerm (p : Port) : Prop := p.vals.length = 50
+
+instance (p : Port) : Decidable (isPerm p) := inferInstanceAs (Decidable (p.vals.length = 50))
+
+/-- **What the aligned checks certify.** A permutation port is proved where its words are
+(`dsig_slab::keccak_in_place::KeccakInPlaceCo`: the GKR's instance table is the hosts' port words,
+`PortChecks.mle_blocks`), so every lane's port words are an instance. A sponge port has a companion
+`comp src p`: every entry is a sponge instance (the companion's coprocessor), and lane `i`'s port
 words are entry `i` (the aligned check). -/
 def AlignedFact (sponge : List (BitVec 64) → Prop) (tabs : List (SemSrc × List (Nat → BitVec 64)))
     (comp : SemSrc → Port → Nat → List (BitVec 64)) : Prop :=
-  (∀ t ∈ tabs, ∀ p ∈ (compile t.1).alignedPorts, ∀ i, i < t.2.length → sponge (comp t.1 p i)) ∧
-  ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).alignedPorts, p.vals.map t.2[i] = comp t.1 p i
+  (∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).alignedPorts, isPerm p →
+    sponge (p.vals.map t.2[i])) ∧
+  (∀ t ∈ tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → ∀ i, i < t.2.length → sponge (comp t.1 p i)) ∧
+  ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p →
+    p.vals.map t.2[i] = comp t.1 p i
 
 /-- **The shift check gives `hExec` on the adjacent ports.** -/
 theorem adjacent_gives_hExec (tabs : List (SemSrc × List (Nat → BitVec 64))) (h : AdjFact tabs) :
@@ -2014,8 +2024,10 @@ theorem aligned_gives_hHash (sponge : List (BitVec 64) → Prop) (tabs : List (S
     ∀ l ∈ tableLanes tabs, ∀ p ∈ (compile l.1).alignedPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2) := by
   intro l hl p hp _
   obtain ⟨t, ht, i, hi, rfl⟩ := mem_tableLanes.mp hl
-  rw [h.2 t ht i hi p hp]
-  exact h.1 t ht p hp i hi
+  by_cases hperm : isPerm p
+  · exact h.1 t ht i hi p hp hperm
+  · rw [h.2.2 t ht i hi p hp hperm]
+    exact h.2.1 t ht p hp hperm i hi
 
 /-- `hExec` from its two kinds. -/
 theorem hExec_of_kinds (lanes : List (SemSrc × (Nat → BitVec 64)))
@@ -2084,13 +2096,21 @@ theorem tooth_adjacent_second_row (src : SemSrc) (w0 w1 : Nat → BitVec 64) (p 
   obtain ⟨_, hv⟩ := h (src, [w0, w1]) List.mem_cons_self 0 (by simp) p hp (by simpa using hen)
   exact hne (by simpa using hv)
 
-/-- **Tooth: a hash row whose instance belongs to another row is refused.** If row `0`'s aligned
-port words are not entry `0` of the companion, `AlignedFact` fails, whatever entry `1` holds. -/
+/-- **Tooth: a sponge row whose instance belongs to another row is refused.** If row `0`'s aligned
+sponge port words are not entry `0` of the companion, `AlignedFact` fails, whatever entry `1` holds. -/
 theorem tooth_aligned_other_row (sponge : List (BitVec 64) → Prop) (src : SemSrc) (w0 w1 : Nat → BitVec 64)
     (comp : SemSrc → Port → Nat → List (BitVec 64)) (p : Port) (hp : p ∈ (compile src).alignedPorts)
-    (hne : p.vals.map w0 ≠ comp src p 0) : ¬ AlignedFact sponge [(src, [w0, w1])] comp := by
+    (hsp : ¬ isPerm p) (hne : p.vals.map w0 ≠ comp src p 0) : ¬ AlignedFact sponge [(src, [w0, w1])] comp := by
   intro h
-  exact hne (by simpa using h.2 (src, [w0, w1]) List.mem_cons_self 0 (by simp) p hp)
+  exact hne (by simpa using h.2.2 (src, [w0, w1]) List.mem_cons_self 0 (by simp) p hp hsp)
+
+/-- **Tooth: a permutation row whose words are not an instance is refused**, whatever the other
+rows and the companions hold: there is no companion to point elsewhere. -/
+theorem tooth_perm_not_instance (sponge : List (BitVec 64) → Prop) (src : SemSrc) (ws : List (Nat → BitVec 64))
+    (comp : SemSrc → Port → Nat → List (BitVec 64)) (p : Port) (hp : p ∈ (compile src).alignedPorts)
+    (hperm : isPerm p) (i : Nat) (hi : i < ws.length) (hbad : ¬ sponge (p.vals.map ws[i])) :
+    ¬ AlignedFact sponge [(src, ws)] comp :=
+  fun h => hbad (h.1 (src, ws) List.mem_cons_self i hi p hp hperm)
 
 /-! ## 6. Teeth: the hypotheses are satisfiable, and the heap's is load-bearing -/
 
@@ -2205,7 +2225,12 @@ theorem tooth_book_sound_ports_satisfiable :
     (by
       intro l hl
       rcases hmem l hl with rfl | rfl <;> decide +kernel)
-    ⟨fun t ht p hp => by
+    ⟨fun t ht i hi p hp => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
+      rcases ht with rfl | rfl
+      · rw [hal.1] at hp; exact absurd hp (by simp)
+      · rw [hal.2] at hp; exact absurd hp (by simp),
+     fun t ht p hp => by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
       rcases ht with rfl | rfl
       · rw [hal.1] at hp; exact absurd hp (by simp)
@@ -2370,6 +2395,7 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_refines_rejects_wrong_ret
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_ports_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_perm_not_instance
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_heap_load_bearing
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.compile_slots_canonical
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.field_rows_rejected

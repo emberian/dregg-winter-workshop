@@ -57,6 +57,7 @@ pub mod ext5;
 pub mod gpu;
 pub mod intmul;
 pub mod keccak;
+pub mod keccak_in_place;
 pub mod layout;
 pub mod piop;
 pub mod pointer_link;

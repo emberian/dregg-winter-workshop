@@ -69,7 +69,8 @@ use dsig_slab::intmul::{
 };
 use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
-use dsig_slab::keccak::{GkrProof, KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
+use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
+use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::pointer_link_zk::{PointerLinkZkCo, PointerLinkZkProof};
 use dsig_slab::wiring::{Wiring, WiringProof, WiringZk, WiringZkProof};
@@ -2266,13 +2267,16 @@ impl SemVmProgram {
         ws
     }
 
-    /// The companion tables of the active regions' aligned ports.
+    /// The companion tables of the active regions' aligned sponge ports (a permutation port has
+    /// none: [`Self::perm_co`] proves it on the region's own words).
     fn companions(&self, region_lane_vars: &[Option<usize>]) -> Vec<Companion> {
         let mut out = Vec::new();
         for (k, (r, opt_lv)) in self.regions.iter().zip(region_lane_vars).enumerate() {
             let Some(lv) = *opt_lv else { continue };
             for (j, p) in r.aligned_ports.iter().enumerate() {
-                out.push(Companion { region: k, port: j, lane_vars: lv, perm: p.val_words.len() == 50 });
+                if p.val_words.len() != 50 {
+                    out.push(Companion { region: k, port: j, lane_vars: lv });
+                }
             }
         }
         out
@@ -2301,8 +2305,7 @@ impl SemVmProgram {
         let seg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
         let slot_vars = KeccakCo::vars(1) - 1;
         let upper = 1usize << (slot_vars + c.lane_vars);
-        let (ni, no) = if c.perm { (25, 25) } else { (8, 4) };
-        let columns = (0..ni).map(|j| j << 6).chain((0..no).map(|j| upper + (j << 6))).collect();
+        let columns = (0..8).map(|j| j << 6).chain((0..4).map(|j| upper + (j << 6))).collect();
         Ok(TargetPart { seg, entry_vars: c.lane_vars, slot_vars, columns })
     }
 
@@ -2325,17 +2328,36 @@ impl SemVmProgram {
         AlignedLinkCo::new(layout, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("aligned link: {e:?}")))
     }
 
-    /// The permutation or sponge coprocessor of a companion table.
-    fn companion_co(&self, layout: &Layout, c: &Companion) -> Result<CompanionCo, SemVmError> {
+    /// The sponge coprocessor of a companion table.
+    fn companion_co(&self, layout: &Layout, c: &Companion) -> Result<KeccakSponge1BlockCo, SemVmError> {
         let seg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
-        let instances = 1usize << c.lane_vars;
-        if c.perm {
-            Ok(CompanionCo::Perm(KeccakCo { variant: self.hash_kind.variant(), seg, instances }))
-        } else {
-            KeccakSponge1BlockCo::new(self.hash_kind.variant(), seg, instances, 64, self.hash_kind.domain_byte())
-                .map(CompanionCo::Sponge)
-                .map_err(|e| SemVmError::Layout(format!("companion sponge: {e:?}")))
+        KeccakSponge1BlockCo::new(self.hash_kind.variant(), seg, 1usize << c.lane_vars, 64, self.hash_kind.domain_byte())
+            .map_err(|e| SemVmError::Layout(format!("companion sponge: {e:?}")))
+    }
+
+    /// Every permutation port of every active region, proved on the region's own words by one
+    /// Keccak-GKR ([`KeccakInPlaceCo`]): the port's 25 input and 25 output words are the
+    /// instance, with no companion table and no link.
+    fn perm_co(&self, layout: &Layout, shape: &SemTraceShape) -> Result<Option<KeccakInPlaceCo>, SemVmError> {
+        let mut hosts = Vec::new();
+        for (k, (r, opt_lv)) in self.regions.iter().zip(&shape.region_lane_vars).enumerate() {
+            let Some(lv) = *opt_lv else { continue };
+            let ports: Vec<PermPort> = r
+                .aligned_ports
+                .iter()
+                .filter(|p| p.val_words.len() == 50)
+                .map(|p| PermPort { in_words: p.val_words[..25].to_vec(), out_words: p.val_words[25..].to_vec() })
+                .collect();
+            if ports.is_empty() {
+                continue;
+            }
+            let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
+            hosts.push(PermHost { seg, lane_vars: lv, stride_vars: 6 + r.system.transparent_word_vars(), ports });
         }
+        if hosts.is_empty() {
+            return Ok(None);
+        }
+        KeccakInPlaceCo::new(layout, self.hash_kind.variant(), hosts).map(Some).map_err(|e| SemVmError::Layout(format!("permutations: {e:?}")))
     }
 
     /// Write every companion table from its region's lanes (all of them, padding included): the
@@ -2358,20 +2380,9 @@ impl SemVmProgram {
             let ins: Vec<Vec<u64>> = (0..1usize << c.lane_vars)
                 .map(|u| in_words.iter().map(|&w| words[base + u * lane_words + w]).collect())
                 .collect();
-            let kseg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
-            if c.perm {
-                let kbase = layout.word_range(kseg).start;
-                let half = 32usize << c.lane_vars;
-                for (u, input) in ins.iter().enumerate() {
-                    let out = aligned_hash(self.hash_kind, input);
-                    words[kbase + 32 * u..kbase + 32 * u + 25].copy_from_slice(input);
-                    words[kbase + half + 32 * u..kbase + half + 32 * u + 25].copy_from_slice(&out);
-                }
-            } else {
-                let CompanionCo::Sponge(co) = self.companion_co(layout, &c)? else { unreachable!("an 8-word aligned hash is a sponge") };
-                let msgs: Vec<Vec<u8>> = ins.iter().map(|m| HashSpongeKind::pack_msg_bytes(core::array::from_fn(|i| m[i]))).collect();
-                co.fill(layout, &msgs, words);
-            }
+            let co = self.companion_co(layout, &c)?;
+            let msgs: Vec<Vec<u8>> = ins.iter().map(|m| HashSpongeKind::pack_msg_bytes(core::array::from_fn(|i| m[i]))).collect();
+            co.fill(layout, &msgs, words);
         }
         Ok(())
     }
@@ -2832,12 +2843,13 @@ impl SemVmProgram {
             Some(co) if !skip_check("adjacent") => Some(sp.run_co("adjacent_link", &co, rng, t)?),
             _ => None,
         };
+        let perm = match self.perm_co(layout, shape)? {
+            Some(co) if !skip_check("perm") => Some(sp.run_co("perm", &co, rng, t)?),
+            _ => None,
+        };
         let mut companions = Vec::new();
         for c in self.companions(&shape.region_lane_vars) {
-            companions.push(match self.companion_co(layout, &c)? {
-                CompanionCo::Perm(co) => CompanionProof::Perm(sp.run_co("companion", &co, rng, t)?),
-                CompanionCo::Sponge(co) => CompanionProof::Sponge(sp.run_co("companion", &co, rng, t)?),
-            });
+            companions.push(sp.run_co("companion", &self.companion_co(layout, &c)?, rng, t)?);
         }
         let aligned = match self.aligned_co(layout, shape)? {
             Some(co) if !skip_check("aligned") => Some(sp.run_co("aligned_link", &co, rng, t)?),
@@ -2856,6 +2868,7 @@ impl SemVmProgram {
             exec_link,
             wide_exec_links,
             adjacent,
+            perm,
             companions,
             aligned,
             wiring,
@@ -2882,6 +2895,7 @@ impl SemVmProgram {
         let exec_co = self.exec_link(layout, &entry, shape)?;
         let wide_cos = self.wide_exec_links(layout, &entry, shape)?;
         let adjacent_co = self.adjacent_co(layout, shape)?.filter(|_| !skip_check("adjacent"));
+        let perm_co = self.perm_co(layout, shape)?.filter(|_| !skip_check("perm"));
         let companions = self.companions(&shape.region_lane_vars);
         let aligned_co = self.aligned_co(layout, shape)?.filter(|_| !skip_check("aligned"));
         let wiring_co = self.build_plain_wiring(layout, &entry, stmt, shape)?;
@@ -2895,6 +2909,7 @@ impl SemVmProgram {
             || inner.intmul.is_some() != shape.intmul_log_n.is_some()
             || inner.wide_exec_links.len() != wide_cos.len()
             || inner.adjacent.is_some() != adjacent_co.is_some()
+            || inner.perm.is_some() != perm_co.is_some()
             || inner.companions.len() != companions.len()
             || inner.aligned.is_some() != aligned_co.is_some()
         {
@@ -2930,12 +2945,11 @@ impl SemVmProgram {
         if let (Some(co), Some(p)) = (&adjacent_co, &inner.adjacent) {
             sv.run_co("adjacent_link", co, p, t)?;
         }
+        if let (Some(co), Some(p)) = (&perm_co, &inner.perm) {
+            sv.run_co("perm", co, p, t)?;
+        }
         for (c, p) in companions.iter().zip(&inner.companions) {
-            match (self.companion_co(layout, c)?, p) {
-                (CompanionCo::Perm(co), CompanionProof::Perm(p)) => sv.run_co("companion", &co, p, t)?,
-                (CompanionCo::Sponge(co), CompanionProof::Sponge(p)) => sv.run_co("companion", &co, p, t)?,
-                _ => return Err(SemVmError::Rejected { coprocessor: "companion".into(), reason: "a proof of another kind".into() }),
-            }
+            sv.run_co("companion", &self.companion_co(layout, c)?, p, t)?;
         }
         if let (Some(co), Some(p)) = (&aligned_co, &inner.aligned) {
             sv.run_co("aligned_link", co, p, t)?;
@@ -3592,45 +3606,11 @@ struct Companion {
     region: usize,
     port: usize,
     lane_vars: usize,
-    /// The 25-word permutation ([`KeccakCo`]); else the one-block sponge ([`KeccakSponge1BlockCo`]).
-    perm: bool,
 }
 
 impl Companion {
     fn seg(&self) -> String {
         format!("al{}_{}", self.region, self.port)
-    }
-}
-
-/// A companion table's coprocessor, by kind.
-enum CompanionCo {
-    Perm(KeccakCo),
-    Sponge(KeccakSponge1BlockCo),
-}
-
-/// A companion table's proof, by kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompanionProof {
-    Perm(GkrProof),
-    Sponge(SpongeProof),
-}
-
-impl CompanionProof {
-    fn to_bytes(&self) -> Vec<u8> {
-        let (tag, b) = match self {
-            Self::Perm(p) => (0u8, p.to_bytes()),
-            Self::Sponge(p) => (1u8, p.to_bytes()),
-        };
-        core::iter::once(tag).chain(b).collect()
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (&tag, rest) = bytes.split_first()?;
-        match tag {
-            0 => Some(Self::Perm(GkrProof::from_bytes(rest)?)),
-            1 => Some(Self::Sponge(SpongeProof::from_bytes(rest)?)),
-            _ => None,
-        }
     }
 }
 
@@ -3775,8 +3755,10 @@ pub struct SemTransparentInner {
     pub wide_exec_links: Vec<PointerLinkProof>,
     /// The shift check of every adjacent call port ([`AdjacentLinkCo`]).
     pub adjacent: Option<AdjacentLinkProof>,
-    /// The companion tables of the aligned ports, in region and port order.
-    pub companions: Vec<CompanionProof>,
+    /// Every permutation port, on the regions' own words ([`KeccakInPlaceCo`]).
+    pub perm: Option<KeccakInPlaceProof>,
+    /// The companion tables of the aligned sponge ports, in region and port order.
+    pub companions: Vec<SpongeProof>,
     /// Every aligned port against its companion ([`AlignedLinkCo`]).
     pub aligned: Option<AlignedLinkProof>,
     pub wiring: WiringProof,
@@ -3841,6 +3823,7 @@ impl SemTransparentInner {
             write_blob(out, &l.to_bytes());
         }
         write_opt_blob(out, self.adjacent.as_ref().map(AdjacentLinkProof::to_bytes));
+        write_opt_blob(out, self.perm.as_ref().map(KeccakInPlaceProof::to_bytes));
         out.extend_from_slice(&u32::try_from(self.companions.len()).expect("companions fit u32").to_le_bytes());
         for c in &self.companions {
             write_blob(out, &c.to_bytes());
@@ -3894,12 +3877,15 @@ impl SemTransparentInner {
         let (ab, rem) = read_opt_blob(rest)?;
         rest = rem;
         let adjacent = decode_opt(ab, AdjacentLinkProof::from_bytes)?;
+        let (pb, rem) = read_opt_blob(rest)?;
+        rest = rem;
+        let perm = decode_opt(pb, KeccakInPlaceProof::from_bytes)?;
         let n = count(&mut rest)?;
         let mut companions = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let (b, rem) = read_blob(rest)?;
             rest = rem;
-            companions.push(CompanionProof::from_bytes(b)?);
+            companions.push(SpongeProof::from_bytes(b)?);
         }
         let (alb, rem) = read_opt_blob(rest)?;
         rest = rem;
@@ -3918,6 +3904,7 @@ impl SemTransparentInner {
                 exec_link,
                 wide_exec_links,
                 adjacent,
+            perm,
                 companions,
                 aligned,
                 wiring,
@@ -4427,14 +4414,14 @@ mod tests {
         };
 
         // The last row's permutation is another value: word 0 of its output is the lie. Only the
-        // aligned check sees that the row's instance is not its own.
+        // permutation check sees that the row's output is not the permutation of its input.
         let mut lie = exec.clone();
         return_lie(&mut lie, n - 1);
         lie.region_lane_inputs[1][n - 1][input_of(&prog, 1, out_words[0])] = lie_ret;
         holds(&lie);
         let err = prove_verify(&prog, &lie, "").unwrap_err();
-        assert!(err.contains("aligned_link") && err.contains("BatchFinal"), "{err}");
-        prove_verify(&prog, &lie, "aligned").expect("without the aligned check the forgery verifies");
+        assert!(err.contains("perm") && (err.contains("Boundary") || err.contains("BatchFinal")), "{err}");
+        prove_verify(&prog, &lie, "perm").expect("without the permutation check the forgery verifies");
 
         // One row more than there is: every row's count is one higher, so the last row's adjacent
         // call is enabled, with nothing after it (padding). Only the shift check sees it.
