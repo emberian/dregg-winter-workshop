@@ -115,6 +115,7 @@ import PanZk.Zkvm.SemVmFuelDescent
 import PanZk.Zkvm.ExecLookup
 import PanZk.Zkvm.SemVmRefine
 import PanZk.Zkvm.PortChecks
+import PanZk.Zkvm.SemVmTranscript
 import PanZk.Layerless.NecessityLaws
 import PanZk.Layerless.ConservationKernel
 import PanZk.Layerless.WprgEmit

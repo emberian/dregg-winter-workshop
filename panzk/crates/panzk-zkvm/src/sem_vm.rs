@@ -2999,7 +2999,7 @@ impl SemVmProgram {
         for co in self.field_cos(layout, shape)? {
             fields.push(sp.run_co("field", &co, rng, t)?);
         }
-        let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)? {
+        let arena_link = match self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena")) {
             Some(co) => Some(sp.run_co("arena_link", &co, rng, t)?),
             None => None,
         };
@@ -3076,7 +3076,7 @@ impl SemVmProgram {
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
         let field_cos = self.field_cos(layout, shape)?;
-        let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?;
+        let arena_link = self.build_link(LinkKind::Arena, layout, &entry, shape)?.filter(|_| !skip_check("arena"));
         let hash_link = self.build_link(LinkKind::Hash, layout, &entry, shape)?;
         let exec_co = self.exec_link(layout, &entry, shape)?;
         let wide_cos = self.wide_exec_links(layout, &entry, shape)?;
@@ -4214,6 +4214,10 @@ pub enum SemVmProof {
 }
 
 #[cfg(test)]
+#[path = "sem_vm_transcript_tests.rs"]
+mod transcript_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4536,7 +4540,7 @@ mod tests {
 
     /// Prove and verify a transparent `BinPcs` proof of `e` (optionally with one check switched off
     /// on both sides: the mutation half of a refusal test).
-    fn prove_verify(prog: &SemVmProgram, e: &SemExecution, skip: &'static str) -> Result<(), String> {
+    pub(super) fn prove_verify(prog: &SemVmProgram, e: &SemExecution, skip: &'static str) -> Result<(), String> {
         SKIP_CHECK.with(|c| c.set(skip));
         let out = (|| {
             let tbl = prog.assemble_plain_table(e, false).map_err(|x| format!("{x:?}"))?;
