@@ -18,6 +18,7 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 pub mod dcbor;
+pub mod duplex;
 pub mod ext5;
 pub mod field;
 pub mod fp;
@@ -40,6 +41,7 @@ pub mod sumcheck;
 pub mod traffic;
 pub mod transcript;
 
+pub use duplex::Duplex;
 pub use ext5::Ext5;
 pub use field::{Field, FromXof};
 pub use fp::Fp;

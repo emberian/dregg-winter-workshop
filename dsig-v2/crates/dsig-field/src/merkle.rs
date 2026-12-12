@@ -1,5 +1,7 @@
-//! Binary Merkle trees over 50-byte `TurboSHAKE256` digests with Steiner/Octopus-deduplicated
-//! multi-openings.
+//! Binary Merkle trees over `N`-byte `TurboSHAKE256` digests with Steiner/Octopus-deduplicated
+//! multi-openings: one implementation generic in the digest width, used at 50 bytes
+//! ([`MerkleTree`], [`root_from_opening`]: the prime-field systems and application trees) and at
+//! 48 ([`MerkleTree48`]: the binary proof system's word format, `notes/wire.md` 3.1).
 //!
 //! Nodes are stored heap-ordered (`nodes[1]` is the root, the children of `i` are `2i, 2i + 1`,
 //! leaf `j` is `nodes[L + j]`). A multi-opening for a sorted, strictly increasing index set
@@ -12,26 +14,33 @@ use alloc::vec;
 use alloc::vec::Vec;
 use crate::field::Field;
 use crate::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_SALTED_LEAF, Digest, Digest32, Sponge, hash_node, hash_nodes_batch,
-    hash_salted_node, hash_salted_nodes_batch,
+    DIGEST_BYTES, DIGEST32_BYTES, DIGEST48_BYTES, DOMAIN_LEAF, DOMAIN_SALTED_LEAF, Digest, Digest32, Sponge,
+    hash_node_n, hash_nodes_batch_n, hash_salted_node, hash_salted_nodes_batch,
 };
 use crate::par;
 
-/// Hash a slice of field elements into a 50-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF)`)
-/// directly on the stack with zero heap allocation.
-pub fn hash_field_leaf<F: Field>(values: &[F]) -> Digest {
+/// Hash a slice of field elements into an `N`-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF,
+/// N)`) directly on the stack with zero heap allocation. A shorter leaf digest is a prefix of a
+/// longer one.
+pub fn hash_field_leaf_n<const N: usize, F: Field>(values: &[F]) -> [u8; N] {
     let mut sponge = Sponge::new(12);
     for v in values {
         v.absorb_bytes(&mut sponge);
     }
-    let mut out = [0u8; DIGEST_BYTES];
+    let mut out = [0u8; N];
     sponge.finalize_into(DOMAIN_LEAF, &mut out);
     out
 }
 
-/// Compute `count` leaf digests in parallel via `leaf(j)`.
-pub fn hash_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Vec<Digest> {
-    let mut out = vec![[0u8; 50]; count];
+/// Hash a slice of field elements into a 50-byte leaf digest (`TurboSHAKE256(bytes, DOMAIN_LEAF)`)
+/// directly on the stack with zero heap allocation.
+pub fn hash_field_leaf<F: Field>(values: &[F]) -> Digest {
+    hash_field_leaf_n::<DIGEST_BYTES, F>(values)
+}
+
+/// Compute `count` `N`-byte leaf digests in parallel via `leaf(j)`.
+pub fn hash_leaves_n<const N: usize>(count: usize, leaf: impl Fn(usize) -> [u8; N] + Sync) -> Vec<[u8; N]> {
+    let mut out = vec![[0u8; N]; count];
     par::for_each_chunk_mut(&mut out, 256, |off, chunk| {
         for (k, d) in chunk.iter_mut().enumerate() {
             *d = leaf(off + k);
@@ -40,14 +49,25 @@ pub fn hash_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Vec<D
     out
 }
 
-/// Heap-ordered 50-byte `TurboSHAKE256` Merkle tree.
-pub struct MerkleTree {
-    nodes: Vec<Digest>,
+/// Compute `count` leaf digests in parallel via `leaf(j)`.
+pub fn hash_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Vec<Digest> {
+    hash_leaves_n::<DIGEST_BYTES>(count, leaf)
+}
+
+/// Heap-ordered `TurboSHAKE256` Merkle tree over `N`-byte digests.
+pub struct MerkleTreeN<const N: usize> {
+    nodes: Vec<[u8; N]>,
     leaves: usize,
 }
 
-impl MerkleTree {
-    fn build_internal(mut nodes: Vec<Digest>, leaves: usize) -> Self {
+/// The 50-byte tree.
+pub type MerkleTree = MerkleTreeN<DIGEST_BYTES>;
+
+/// The 48-byte tree of the binary proof system's word format.
+pub type MerkleTree48 = MerkleTreeN<DIGEST48_BYTES>;
+
+impl<const N: usize> MerkleTreeN<N> {
+    fn build_internal(mut nodes: Vec<[u8; N]>, leaves: usize) -> Self {
         debug_assert_eq!(nodes.len(), 2 * leaves);
         let mut width = leaves;
         while width > 1 {
@@ -56,7 +76,7 @@ impl MerkleTree {
             let children = &lower[..width];
             let parents = &mut upper[half..width];
             par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                hash_nodes_batch(&children[2 * off..2 * (off + chunk.len())], chunk);
+                hash_nodes_batch_n(&children[2 * off..2 * (off + chunk.len())], chunk);
             });
             width = half;
         }
@@ -64,26 +84,26 @@ impl MerkleTree {
     }
 
     /// Build a Merkle tree from `leaf_digests` (`leaf_digests.len()` must be a power of two).
-    pub fn new(leaf_digests: Vec<Digest>) -> Self {
+    pub fn new(leaf_digests: Vec<[u8; N]>) -> Self {
         let leaves = leaf_digests.len();
         assert!(leaves.is_power_of_two() && leaves >= 1);
-        let mut nodes = vec![[0u8; 50]; 2 * leaves];
+        let mut nodes = vec![[0u8; N]; 2 * leaves];
         nodes[leaves..].copy_from_slice(&leaf_digests);
         Self::build_internal(nodes, leaves)
     }
 
     /// Build a Merkle tree from an already heap-allocated `2 * leaves` buffer whose second half
     /// (`nodes[leaves..]`) holds the leaf digests. Zero extra copies or allocations.
-    pub fn from_heap_nodes(nodes: Vec<Digest>) -> Self {
+    pub fn from_heap_nodes(nodes: Vec<[u8; N]>) -> Self {
         assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
         let leaves = nodes.len() / 2;
         Self::build_internal(nodes, leaves)
     }
 
     /// Build a Merkle tree over `count` leaves hashed in parallel directly into the tree buffer.
-    pub fn from_leaves(count: usize, leaf: impl Fn(usize) -> Digest + Sync) -> Self {
+    pub fn from_leaves(count: usize, leaf: impl Fn(usize) -> [u8; N] + Sync) -> Self {
         assert!(count.is_power_of_two() && count >= 1);
-        let mut nodes = vec![[0u8; 50]; 2 * count];
+        let mut nodes = vec![[0u8; N]; 2 * count];
         par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
             for (k, d) in chunk.iter_mut().enumerate() {
                 *d = leaf(off + k);
@@ -93,7 +113,7 @@ impl MerkleTree {
     }
 
     #[inline]
-    pub fn root(&self) -> Digest {
+    pub fn root(&self) -> [u8; N] {
         self.nodes[1]
     }
 
@@ -104,13 +124,13 @@ impl MerkleTree {
 
     /// The `2^min(depth, log2 leaves)` nodes `depth` levels below the root, left to right (the
     /// tree's canopy at that depth).
-    pub fn level(&self, depth: usize) -> &[Digest] {
+    pub fn level(&self, depth: usize) -> &[[u8; N]] {
         let depth = depth.min(self.leaves.trailing_zeros() as usize);
         &self.nodes[1 << depth..2 << depth]
     }
 
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
-    pub fn open(&self, indices: &[usize]) -> Vec<Digest> {
+    pub fn open(&self, indices: &[usize]) -> Vec<[u8; N]> {
         debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
         if self.leaves == 1 || indices.is_empty() {
             return Vec::new();
@@ -136,10 +156,14 @@ impl MerkleTree {
     }
 }
 
-/// Recompute the root from sorted, strictly increasing `(index, leaf_digest)` pairs and
-/// deduplicated siblings; returns `None` on unsorted indices, out-of-range indices, or
-/// under/over-supplied siblings.
-pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[Digest]) -> Option<Digest> {
+/// Recompute the root of a tree over `N`-byte digests from sorted, strictly increasing
+/// `(index, leaf_digest)` pairs and deduplicated siblings; returns `None` on unsorted indices,
+/// out-of-range indices, or under/over-supplied siblings.
+pub fn root_from_opening_n<const N: usize>(
+    height: usize,
+    leaves: &[(usize, [u8; N])],
+    siblings: &[[u8; N]],
+) -> Option<[u8; N]> {
     if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
         return None;
     }
@@ -149,7 +173,7 @@ pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[
     if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
         return None;
     }
-    let mut level: Vec<(usize, Digest)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
+    let mut level: Vec<(usize, [u8; N])> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
     let mut sib = siblings.iter();
     while level[0].0 > 1 {
         let mut next = Vec::with_capacity(level.len());
@@ -164,11 +188,16 @@ pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[
                 let s = *sib.next()?;
                 if node & 1 == 0 { (digest, s) } else { (s, digest) }
             };
-            next.push((node / 2, hash_node(&left, &right)));
+            next.push((node / 2, hash_node_n(&left, &right)));
         }
         level = next;
     }
     sib.next().is_none().then_some(level[0].1)
+}
+
+/// [`root_from_opening_n`] over 50-byte digests.
+pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[Digest]) -> Option<Digest> {
+    root_from_opening_n::<DIGEST_BYTES>(height, leaves, siblings)
 }
 
 /// Hash a slice of field elements into a tree-salted, index-tweaked 32-byte leaf digest
@@ -341,7 +370,7 @@ pub fn salted_root_from_opening(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keccak::hash_leaf;
+    use crate::keccak::{Digest48, hash_leaf, hash_leaf_n, hash_node};
 
     #[test]
     fn multi_opening_round_trips_and_rejects_tampering() {
@@ -430,5 +459,51 @@ mod tests {
             hash_salted_field_leaf(&salt, 0, &[crate::Fp::ONE]),
             hash_salted_field_leaf(&salt, 1, &[crate::Fp::ONE])
         );
+    }
+
+    /// The 48-byte tree: its root is the levels of `hash_node_n::<48>` over the leaves; every
+    /// opening round-trips; a changed leaf, sibling or index, a missing or an extra sibling is
+    /// refused. The 48-byte leaf is the 50-byte leaf's prefix, the nodes above it are not.
+    #[test]
+    fn tree48_round_trips_and_refuses_a_changed_leaf_sibling_or_index() {
+        let leaves: Vec<Digest48> = (0u32..64).map(|i| hash_leaf_n(&i.to_le_bytes())).collect();
+        let tree = MerkleTree48::new(leaves.clone());
+        assert_eq!(tree.root(), MerkleTree48::from_leaves(64, |i| leaves[i]).root());
+        let mut expect = leaves.clone();
+        while expect.len() > 1 {
+            expect = expect.chunks(2).map(|c| hash_node_n(&c[0], &c[1])).collect();
+        }
+        assert_eq!(tree.root(), expect[0]);
+        assert_eq!(leaves[5][..], hash_leaf(&5u32.to_le_bytes())[..48]);
+        let tree50 = MerkleTree::new((0u32..64).map(|i| hash_leaf(&i.to_le_bytes())).collect());
+        assert_ne!(tree.root()[..], tree50.root()[..48]);
+
+        for set in [vec![0usize], vec![0, 1], vec![5], vec![3, 9, 10, 11, 40, 63], (0..64).collect()] {
+            let sib = tree.open(&set);
+            let opened: Vec<_> = set.iter().map(|&i| (i, leaves[i])).collect();
+            assert_eq!(root_from_opening_n(6, &opened, &sib), Some(tree.root()));
+            let mut more = sib.clone();
+            more.push([0; 48]);
+            assert_eq!(root_from_opening_n(6, &opened, &more), None, "an extra sibling");
+            let mut leaf = opened.clone();
+            leaf[0].1[47] ^= 1;
+            assert_ne!(root_from_opening_n(6, &leaf, &sib), Some(tree.root()), "a changed leaf");
+            if !sib.is_empty() {
+                assert_eq!(root_from_opening_n(6, &opened, &sib[1..]), None, "a missing sibling");
+                for at in [0, sib.len() - 1] {
+                    let mut bad = sib.clone();
+                    bad[at][0] ^= 0x80;
+                    assert_ne!(root_from_opening_n(6, &opened, &bad), Some(tree.root()), "a changed sibling");
+                }
+            }
+        }
+        // The same leaf claimed at another index, at every bit of the path.
+        let sib = tree.open(&[37]);
+        for bit in 0..6 {
+            assert_ne!(root_from_opening_n(6, &[(37 ^ (1 << bit), leaves[37])], &sib), Some(tree.root()));
+        }
+        assert_eq!(root_from_opening_n(6, &[(64, leaves[0])], &sib), None, "an index past the tree");
+        assert_eq!(tree.open(&[5]).len(), 6);
+        assert_eq!(tree.level(3).len(), 8);
     }
 }

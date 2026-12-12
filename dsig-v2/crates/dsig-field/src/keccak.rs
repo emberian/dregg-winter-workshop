@@ -16,8 +16,8 @@ use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
 
 pub use simd::{
-    KeccakBackend, hash_nodes32_batch, hash_nodes_batch, hash_salted_nodes_batch, keccak_p12_batch,
-    keccak_p12_x4_portable, keccak_p12_x4_transposed,
+    KeccakBackend, hash_nodes32_batch, hash_nodes_batch, hash_nodes_batch_n, hash_salted_nodes_batch,
+    keccak_p12_batch, keccak_p12_x4_portable, keccak_p12_x4_transposed,
 };
 #[cfg(target_arch = "x86_64")]
 pub use simd::keccak_p12_x4_avx2_transposed;
@@ -860,6 +860,11 @@ pub type Digest = [u8; DIGEST_BYTES];
 pub const DIGEST32_BYTES: usize = 32;
 pub type Digest32 = [u8; DIGEST32_BYTES];
 
+/// The 384-bit commitment digest of the binary proof system's word format (`notes/wire.md` 3.1):
+/// six words, and a node's two children are twelve.
+pub const DIGEST48_BYTES: usize = 48;
+pub type Digest48 = [u8; DIGEST48_BYTES];
+
 /// Every TurboSHAKE domain byte used in the workspace. Each purpose owns exactly one byte
 /// (RFC 9861 allows `0x01..=0x7F`); a new purpose adds a constant here and to [`DOMAINS`].
 pub const DOMAIN_LEAF: u8 = 0x1A;
@@ -898,8 +903,11 @@ pub const DOMAIN_PROVER_RNG: u8 = 0x2D;
 /// The statement a `BinPcs` verifier program exposes: the commitment root and the claims
 /// (`panzk` `SemVmQueryPhase.stmtDigest`).
 pub const DOMAIN_SEM_STATEMENT: u8 = 0x2E;
+/// The pad byte of the word duplex transcript ([`crate::duplex::Duplex`]): every call is a
+/// `TurboSHAKE256` block under this domain.
+pub const DOMAIN_DUPLEX: u8 = 0x30;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 18] = [
+pub const DOMAINS: [u8; 19] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -918,29 +926,37 @@ pub const DOMAINS: [u8; 18] = [
     DOMAIN_RECEIPT_CHAIN,
     DOMAIN_PROVER_RNG,
     DOMAIN_SEM_STATEMENT,
+    DOMAIN_DUPLEX,
 ];
+
+/// An `N`-byte Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, N)`. A shorter leaf digest is a
+/// prefix of a longer one.
+pub fn hash_leaf_n<const N: usize>(data: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    turboshake256(data, DOMAIN_LEAF, &mut out);
+    out
+}
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.
 pub fn hash_leaf(data: &[u8]) -> Digest {
-    let mut out = [0; DIGEST_BYTES];
-    turboshake256(data, DOMAIN_LEAF, &mut out);
+    hash_leaf_n::<DIGEST_BYTES>(data)
+}
+
+/// An internal Merkle node over `N`-byte children, `TurboSHAKE256(left | right, DOMAIN_NODE, N)`:
+/// one 12-round permutation on `2N < 128` of the 136 rate bytes.
+#[inline]
+pub fn hash_node_n<const N: usize>(left: &[u8; N], right: &[u8; N]) -> [u8; N] {
+    let mut state = simd::load_node_state(left, right);
+    keccak_p(&mut state, 12);
+    let mut out = [0u8; N];
+    simd::store_digest(&state, &mut out);
     out
 }
 
 /// An internal Merkle node: one 12-round permutation on `left | right` (100 of 136 bytes).
 #[inline]
 pub fn hash_node(left: &Digest, right: &Digest) -> Digest {
-    let mut state = [0u64; 25];
-    let mut block = [0u8; RATE];
-    block[..DIGEST_BYTES].copy_from_slice(left);
-    block[DIGEST_BYTES..2 * DIGEST_BYTES].copy_from_slice(right);
-    block[2 * DIGEST_BYTES] = DOMAIN_NODE;
-    block[RATE - 1] |= 0x80;
-    for (lane, chunk) in state.iter_mut().zip(block.chunks_exact(8)) {
-        *lane = u64::from_le_bytes(chunk.try_into().unwrap());
-    }
-    keccak_p(&mut state, 12);
-    squeeze_digest(&state)
+    hash_node_n::<DIGEST_BYTES>(left, right)
 }
 
 /// A tree-salted, index-tweaked 32-byte internal Merkle node:
@@ -965,14 +981,6 @@ pub fn hash_salted_node(tree_salt: &[u8; 32], node_idx: u64, left: &Digest32, ri
     let mut out = [0u8; DIGEST32_BYTES];
     for i in 0..4 {
         out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
-    }
-    out
-}
-
-fn squeeze_digest(state: &State) -> Digest {
-    let mut out = [0u8; DIGEST_BYTES];
-    for (k, o) in out.iter_mut().enumerate() {
-        *o = (state[k / 8] >> (8 * (k % 8))) as u8;
     }
     out
 }
@@ -1066,6 +1074,33 @@ mod tests {
         let mut expect = [0u8; 50];
         turboshake256(&cat, DOMAIN_NODE, &mut expect);
         assert_eq!(hash_node(&l, &r), expect);
+    }
+
+    /// The 48-byte node and leaf against the byte sponge: the node is `TurboSHAKE256(l | r, 0x1B,
+    /// 48)` of 96 bytes, the leaf the first 48 bytes of the 50-byte leaf.
+    #[test]
+    fn node48_and_leaf48_are_turboshake() {
+        let mut rng = crate::rng::SplitMix64::new(0x0048_0048);
+        for _ in 0..32 {
+            let mut l = [0u8; DIGEST48_BYTES];
+            let mut r = [0u8; DIGEST48_BYTES];
+            for b in l.iter_mut().chain(r.iter_mut()) {
+                *b = rng.next_u64() as u8;
+            }
+            let mut cat = [0u8; 2 * DIGEST48_BYTES];
+            cat[..48].copy_from_slice(&l);
+            cat[48..].copy_from_slice(&r);
+            let mut want = [0u8; DIGEST48_BYTES];
+            turboshake256(&cat, DOMAIN_NODE, &mut want);
+            let got: Digest48 = hash_node_n(&l, &r);
+            assert_eq!(got, want);
+            assert_ne!(hash_node_n(&r, &l), want, "the children's order is bound");
+
+            let data = ptn((rng.next_u64() % 400) as usize);
+            let leaf48: Digest48 = hash_leaf_n(&data);
+            assert_eq!(leaf48.to_vec(), ts(&data, DOMAIN_LEAF, 48));
+            assert_eq!(leaf48[..], hash_leaf(&data)[..48]);
+        }
     }
 
     #[test]

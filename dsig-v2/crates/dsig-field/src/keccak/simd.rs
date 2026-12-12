@@ -166,36 +166,38 @@ pub fn keccak_p12_batch(states: &mut [State]) {
     }
 }
 
+/// The padded state of a Merkle node over two `N`-byte children:
+/// `TurboSHAKE256(left || right, DOMAIN_NODE, N)` before its one permutation (`2N` bytes, the
+/// node byte at byte `2N`, `0x80` at byte 135).
 #[inline(always)]
-fn load_node_state(left: &Digest, right: &Digest) -> State {
-    let mut s = [0u64; 25];
-    // 50 bytes left (6 full u64 + 2 bytes) + 50 bytes right = 100 bytes (12 full u64 + 4 bytes).
-    // Copy into stack block (136 bytes) and read 17 u64 lanes.
+pub(crate) fn load_node_state<const N: usize>(left: &[u8; N], right: &[u8; N]) -> State {
+    const { assert!(N >= 1 && 2 * N < 128, "two children and the node byte fit in 16 words") };
     let mut block = [0u8; RATE];
-    block[..DIGEST_BYTES].copy_from_slice(left);
-    block[DIGEST_BYTES..2 * DIGEST_BYTES].copy_from_slice(right);
-    block[2 * DIGEST_BYTES] = DOMAIN_NODE;
+    block[..N].copy_from_slice(left);
+    block[N..2 * N].copy_from_slice(right);
+    block[2 * N] = DOMAIN_NODE;
     block[RATE - 1] |= 0x80;
+    let mut s = [0u64; 25];
     for (lane, chunk) in s[..17].iter_mut().zip(block.chunks_exact(8)) {
         *lane = u64::from_le_bytes(chunk.try_into().unwrap());
     }
     s
 }
 
+/// The first `N` bytes of the state's rate (`words` holds at least `ceil(N / 8)` words).
 #[inline(always)]
-fn store_digest(s: &State, out: &mut Digest) {
-    // 50 bytes = 6 full u64 (48 bytes) + 2 bytes from s[6].
-    for i in 0..6 {
-        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
+pub(crate) fn store_digest<const N: usize>(words: &[u64], out: &mut [u8; N]) {
+    for i in 0..N / 8 {
+        out[8 * i..8 * i + 8].copy_from_slice(&words[i].to_le_bytes());
     }
-    let tail = s[6].to_le_bytes();
-    out[48] = tail[0];
-    out[49] = tail[1];
+    let tail = words[N / 8].to_le_bytes();
+    out[8 * (N / 8)..].copy_from_slice(&tail[..N % 8]);
 }
 
-/// Hash `parents.len()` pairs of adjacent 50-byte `children` (`children.len() >= 2 * parents.len()`)
-/// into `parents` using multi-way SIMD `Keccak-p[1600, 12]`.
-pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
+/// Hash `parents.len()` pairs of adjacent `N`-byte `children` (`children.len() >= 2 * parents.len()`)
+/// into `parents`, `TurboSHAKE256(left || right, DOMAIN_NODE, N)` each, using multi-way SIMD
+/// `Keccak-p[1600, 12]`.
+pub fn hash_nodes_batch_n<const N: usize>(children: &[[u8; N]], parents: &mut [[u8; N]]) {
     debug_assert!(children.len() >= 2 * parents.len());
     let n = parents.len();
     let mut j = 0;
@@ -204,7 +206,7 @@ pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
         crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
         while j + 8 <= n {
             // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
-            unsafe { hash_nodes_x8_avx512(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
+            unsafe { hash_nodes_x8_avx512::<N>(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
             j += 8;
         }
     }
@@ -228,54 +230,14 @@ pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
     }
 }
 
-#[inline(always)]
-fn load_node32_state(left: &Digest32, right: &Digest32) -> State {
-    let mut s = [0u64; 25];
-    for i in 0..4 {
-        s[i] = u64::from_le_bytes(left[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    for i in 0..4 {
-        s[4 + i] = u64::from_le_bytes(right[8 * i..8 * i + 8].try_into().unwrap());
-    }
-    s[8] = DOMAIN_NODE as u64;
-    s[16] = 0x8000_0000_0000_0000;
-    s
+/// [`hash_nodes_batch_n`] over 50-byte digests.
+pub fn hash_nodes_batch(children: &[Digest], parents: &mut [Digest]) {
+    hash_nodes_batch_n::<DIGEST_BYTES>(children, parents);
 }
 
-/// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
-/// into 32-byte `parents` (`TurboSHAKE256(left || right, DOMAIN_NODE, 32)`) using multi-way SIMD
-/// `Keccak-p[1600, 12]`.
+/// [`hash_nodes_batch_n`] over 32-byte digests (`TurboSHAKE256(left || right, DOMAIN_NODE, 32)`).
 pub fn hash_nodes32_batch(children: &[Digest32], parents: &mut [Digest32]) {
-    debug_assert!(children.len() >= 2 * parents.len());
-    let n = parents.len();
-    let mut j = 0;
-    #[cfg(target_arch = "x86_64")]
-    if backend() == KeccakBackend::Avx512x8 && n >= 8 {
-        crate::opcount::count(crate::opcount::Op::Permutation12, ((n / 8) * 8) as u64);
-        while j + 8 <= n {
-            // SAFETY: AVX-512F was verified by `backend()`, and slice bounds are in range.
-            unsafe { hash_nodes32_x8_avx512(&children[2 * j..2 * (j + 8)], &mut parents[j..j + 8]) };
-            j += 8;
-        }
-    }
-    let mut states = [[0u64; 25]; 8];
-    let w = width();
-    while j + w <= n && w > 1 {
-        for k in 0..w {
-            states[k] = load_node32_state(&children[2 * (j + k)], &children[2 * (j + k) + 1]);
-        }
-        keccak_p12_batch(&mut states[..w]);
-        for k in 0..w {
-            store_digest32(&states[k], &mut parents[j + k]);
-        }
-        j += w;
-    }
-    while j < n {
-        let mut s = load_node32_state(&children[2 * j], &children[2 * j + 1]);
-        keccak_p(&mut s, 12);
-        store_digest32(&s, &mut parents[j]);
-        j += 1;
-    }
+    hash_nodes_batch_n(children, parents);
 }
 
 #[inline(always)]
@@ -295,13 +257,6 @@ fn load_salted_node_state(salt_lanes: &[u64; 4], node_idx: u64, left: &Digest32,
     s[13] = DOMAIN_SALTED_NODE as u64;
     s[16] = 0x8000_0000_0000_0000;
     s
-}
-
-#[inline(always)]
-fn store_digest32(s: &State, out: &mut Digest32) {
-    for i in 0..4 {
-        out[8 * i..8 * i + 8].copy_from_slice(&s[i].to_le_bytes());
-    }
 }
 
 /// Hash `parents.len()` pairs of adjacent 32-byte `children` (`children.len() >= 2 * parents.len()`)
@@ -336,7 +291,7 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
         }
         keccak_p12_batch(&mut states[..w]);
         for k in 0..w {
-            store_digest32(&states[k], &mut parents[j + k]);
+            store_digest(&states[k], &mut parents[j + k]);
         }
         j += w;
     }
@@ -344,7 +299,7 @@ pub fn hash_salted_nodes_batch(tree_salt: &[u8; 32], first_parent_idx: u64, chil
         let idx = first_parent_idx + j as u64;
         let mut s = load_salted_node_state(&salt_lanes, idx, &children[2 * j], &children[2 * j + 1]);
         keccak_p(&mut s, 12);
-        store_digest32(&s, &mut parents[j]);
+        store_digest(&s, &mut parents[j]);
         j += 1;
     }
 }
@@ -583,38 +538,6 @@ unsafe fn store_digest32_x8_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn hash_nodes32_x8_avx512(children: &[Digest32], parents: &mut [Digest32]) {
-    use core::arch::x86_64::*;
-    debug_assert_eq!(children.len(), 16);
-    debug_assert_eq!(parents.len(), 8);
-
-    let ptr = children.as_ptr().cast::<u64>();
-    // Each pair `(left, right)` is 64 contiguous bytes = 1 ZMM load.
-    // SAFETY: `children` holds 16 * 32 = 512 bytes = 8 ZMM vectors.
-    let rows: [__m512i; 8] = unsafe {
-        [
-            _mm512_loadu_si512(ptr.cast()),
-            _mm512_loadu_si512(ptr.add(8).cast()),
-            _mm512_loadu_si512(ptr.add(16).cast()),
-            _mm512_loadu_si512(ptr.add(24).cast()),
-            _mm512_loadu_si512(ptr.add(32).cast()),
-            _mm512_loadu_si512(ptr.add(40).cast()),
-            _mm512_loadu_si512(ptr.add(48).cast()),
-            _mm512_loadu_si512(ptr.add(56).cast()),
-        ]
-    };
-    let cols = transpose8x8_u64_avx512(rows);
-    let zero = _mm512_setzero_si512();
-    let mut a = [zero; 25];
-    a[..8].copy_from_slice(&cols);
-    a[8] = _mm512_set1_epi64(DOMAIN_NODE as i64);
-    a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
-    keccak_p12_x8_avx512_core(&mut a);
-    unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], parents) };
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
 unsafe fn hash_salted_nodes_x8_avx512(
     salt_lanes: &[u64; 4],
     first_idx: u64,
@@ -657,68 +580,61 @@ unsafe fn hash_salted_nodes_x8_avx512(
     unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], parents) };
 }
 
+/// Eight Merkle nodes over `N`-byte children in one 8-way permutation. When `2N` is a multiple
+/// of 8 the children's words are loaded straight from the slice (a pair is `2N / 8` contiguous
+/// words) and the node byte is a word of its own; otherwise each pair goes through
+/// [`load_node_state`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn hash_nodes_x8_avx512(children: &[Digest], parents: &mut [Digest]) {
+unsafe fn hash_nodes_x8_avx512<const N: usize>(children: &[[u8; N]], parents: &mut [[u8; N]]) {
     use core::arch::x86_64::*;
     debug_assert_eq!(children.len(), 16);
     debug_assert_eq!(parents.len(), 8);
-
-    // Each child pair is 100 bytes = 12 full u64 + 4 bytes + DOMAIN_NODE at byte 100 (13 words).
-    let mut words = [[0u64; 13]; 8];
-    for k in 0..8 {
-        let l = &children[2 * k];
-        let r = &children[2 * k + 1];
-        for i in 0..6 {
-            words[k][i] = u64::from_le_bytes(l[8 * i..8 * i + 8].try_into().unwrap());
-        }
-        // Word 6: bytes 48..50 of `l` (2 bytes) || bytes 0..6 of `r` (6 bytes).
-        words[k][6] = (l[48] as u64)
-            | ((l[49] as u64) << 8)
-            | ((r[0] as u64) << 16)
-            | ((r[1] as u64) << 24)
-            | ((r[2] as u64) << 32)
-            | ((r[3] as u64) << 40)
-            | ((r[4] as u64) << 48)
-            | ((r[5] as u64) << 56);
-        for i in 0..5 {
-            words[k][7 + i] = u64::from_le_bytes(r[6 + 8 * i..14 + 8 * i].try_into().unwrap());
-        }
-        // Word 12: bytes 46..50 of `r` (4 bytes) || DOMAIN_NODE at byte 4.
-        words[k][12] = (r[46] as u64)
-            | ((r[47] as u64) << 8)
-            | ((r[48] as u64) << 16)
-            | ((r[49] as u64) << 24)
-            | ((DOMAIN_NODE as u64) << 32);
-    }
-
+    // Words of a pair, and the words that hold data or the node byte (at most 16: `2N < 128`).
+    let pair_words = 2 * N / 8;
+    let live = pair_words + 1;
     let zero = _mm512_setzero_si512();
+    let mut rows = [[0u64; 16]; 8];
+    if 2 * N % 8 == 0 {
+        let ptr = children.as_ptr().cast::<u8>();
+        for (k, row) in rows.iter_mut().enumerate() {
+            for (i, w) in row[..pair_words].iter_mut().enumerate() {
+                // SAFETY: pair `k` is bytes `2Nk .. 2N(k + 1)` of the 16 contiguous children.
+                *w = u64::from_le(unsafe { ptr.add(8 * (pair_words * k + i)).cast::<u64>().read_unaligned() });
+            }
+            row[pair_words] = DOMAIN_NODE as u64;
+        }
+    } else {
+        for (k, row) in rows.iter_mut().enumerate() {
+            row.copy_from_slice(&load_node_state(&children[2 * k], &children[2 * k + 1])[..16]);
+        }
+    }
     let mut a = [zero; 25];
-    // SAFETY: each `words[k]` has 13 `u64`s (loads of 8 words at offset 0 and 5 words at offset 8).
-    let lo_rows: [__m512i; 8] = unsafe { core::array::from_fn(|k| _mm512_loadu_si512(words[k].as_ptr().cast())) };
-    let hi_rows: [__m512i; 8] = unsafe {
-        core::array::from_fn(|k| _mm512_maskz_loadu_epi64(0x1F, words[k].as_ptr().add(8).cast()))
-    };
-    let lo_cols = transpose8x8_u64_avx512(lo_rows);
-    let hi_cols = transpose8x8_u64_avx512(hi_rows);
-    a[..8].copy_from_slice(&lo_cols);
-    a[8..13].copy_from_slice(&hi_cols[..5]);
+    // SAFETY: each row is 16 `u64`s (loads of 8 words at offsets 0 and 8).
+    let lo_rows: [__m512i; 8] = core::array::from_fn(|k| unsafe { _mm512_loadu_si512(rows[k].as_ptr().cast()) });
+    a[..8].copy_from_slice(&transpose8x8_u64_avx512(lo_rows));
+    if live > 8 {
+        let hi_rows: [__m512i; 8] =
+            core::array::from_fn(|k| unsafe { _mm512_loadu_si512(rows[k].as_ptr().add(8).cast()) });
+        a[8..16].copy_from_slice(&transpose8x8_u64_avx512(hi_rows));
+    }
     a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
     keccak_p12_x8_avx512_core(&mut a);
 
-    // Transpose only the 7 output words (50 bytes = 6 full u64 + 2 bytes) back to 8 digests.
-    let out_rows = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], zero]);
+    if N == 32 {
+        // SAFETY: `N == 32`, so `parents` is 8 `Digest32`s.
+        let p32 = unsafe { core::slice::from_raw_parts_mut(parents.as_mut_ptr().cast::<Digest32>(), 8) };
+        unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], p32) };
+        return;
+    }
+    // The digest's `ceil(N / 8) <= 8` words, transposed back to one row per node.
+    let out_rows = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
     let mut tmp = [0u64; 8];
     for k in 0..8 {
         // SAFETY: `tmp` is 64 writable bytes.
         unsafe { _mm512_storeu_si512(tmp.as_mut_ptr().cast(), out_rows[k]) };
-        for i in 0..6 {
-            parents[k][8 * i..8 * i + 8].copy_from_slice(&tmp[i].to_le_bytes());
-        }
-        let tail = tmp[6].to_le_bytes();
-        parents[k][48] = tail[0];
-        parents[k][49] = tail[1];
+        store_digest(&tmp, &mut parents[k]);
     }
 }
 
@@ -1347,5 +1263,77 @@ mod tests {
             assert_eq!(avx512_s, scalar_s, "avx512x8 vs scalar");
             assert_eq!(avx2_s, scalar_s, "avx2x4 vs scalar");
         }
+    }
+
+    fn random_digests<const N: usize>(rng: &mut SplitMix64, count: usize) -> Vec<[u8; N]> {
+        (0..count)
+            .map(|_| {
+                let mut d = [0u8; N];
+                for chunk in d.chunks_mut(8) {
+                    let w = rng.next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&w[..chunk.len()]);
+                }
+                d
+            })
+            .collect()
+    }
+
+    /// Every pair of a batch, against `TurboSHAKE256(left || right, DOMAIN_NODE, N)` computed by
+    /// the byte sponge, at batch sizes that leave every tail of the 8-, 4- and 2-way paths.
+    fn nodes_batch_is_turboshake<const N: usize>(seed: u64) {
+        use crate::keccak::{hash_node_n, turboshake256};
+        let mut rng = SplitMix64::new(seed);
+        for pairs in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 23, 24, 25, 33] {
+            let children = random_digests::<N>(&mut rng, 2 * pairs);
+            let mut got = vec![[0u8; N]; pairs];
+            hash_nodes_batch_n(&children, &mut got);
+            for j in 0..pairs {
+                let mut cat = vec![0u8; 2 * N];
+                cat[..N].copy_from_slice(&children[2 * j]);
+                cat[N..].copy_from_slice(&children[2 * j + 1]);
+                let mut want = [0u8; N];
+                turboshake256(&cat, DOMAIN_NODE, &mut want);
+                assert_eq!(got[j], want, "N {N}, pair {j} of {pairs} ({:?})", backend());
+                assert_eq!(hash_node_n(&children[2 * j], &children[2 * j + 1]), want, "N {N} scalar");
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_batch_at_every_width_is_turboshake() {
+        nodes_batch_is_turboshake::<48>(0x4848);
+        nodes_batch_is_turboshake::<50>(0x5050);
+        nodes_batch_is_turboshake::<32>(0x3232);
+        nodes_batch_is_turboshake::<20>(0x2020);
+        nodes_batch_is_turboshake::<63>(0x6363);
+    }
+
+    /// The 8-way AVX-512 node hasher against the scalar one, where the CPU has it (the dispatch
+    /// test above only reaches it on such a CPU too).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_nodes_match_scalar_at_every_width() {
+        fn at<const N: usize>(rng: &mut SplitMix64) {
+            let children = random_digests::<N>(rng, 16);
+            let mut got = vec![[0u8; N]; 8];
+            // SAFETY: AVX-512F was detected by the caller.
+            unsafe { hash_nodes_x8_avx512::<N>(&children, &mut got) };
+            for k in 0..8 {
+                let mut s = load_node_state(&children[2 * k], &children[2 * k + 1]);
+                keccak_p(&mut s, 12);
+                let mut want = [0u8; N];
+                store_digest(&s, &mut want);
+                assert_eq!(got[k], want, "N {N}, node {k}");
+            }
+        }
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut rng = SplitMix64::new(0xA5A5_0512);
+        at::<48>(&mut rng);
+        at::<50>(&mut rng);
+        at::<32>(&mut rng);
+        at::<20>(&mut rng);
+        at::<63>(&mut rng);
     }
 }

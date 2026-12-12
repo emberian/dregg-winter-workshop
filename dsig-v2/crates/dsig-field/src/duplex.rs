@@ -1,0 +1,527 @@
+//! The word duplex transcript of the binary proof system (`notes/wire.md` 2.1): a duplex over
+//! `Keccak-p[1600, 12]` at capacity 512 in 64-bit words, with no labels and no lengths.
+//!
+//! A call xors at most [`DUPLEX_BLOCK`] message words into state words `0..k`, the pad byte
+//! [`DOMAIN_DUPLEX`] into word `k` and `0x80` into the top byte of word 16, permutes, and exposes
+//! the [`DUPLEX_RATE`] rate words. The block a call permutes is `bytes(sigma) | D | 0.. | 0x80`,
+//! which is how `TurboSHAKE256` pads a last block of `8k <= 128` bytes, so with `B_j` the padded
+//! block of call `j` the output of call `i` is the first 136 bytes of
+//! `TurboSHAKE256(B_0 | ... | B_(i-1) | bytes(sigma_i), DOMAIN_DUPLEX)`.
+//!
+//! What is absorbed, and how much, is fixed by the protocol's schedule (wire.md 2.5): a
+//! `GF(2^64)` element is one word, a `GF(2^320)` element five (`c0` first), a digest six, a count
+//! one. A turn of `W >= 1` absorbed and `D >= 1` drawn words costs `ceil(W / 16) + ceil(D / 17) - 1`
+//! permutations. The byte-framed [`crate::Transcript`] stays for the prime-field systems.
+
+use crate::keccak::{DOMAIN_DUPLEX, Digest48, State, keccak_p12};
+#[cfg(feature = "std")]
+use crate::keccak::keccak_p12_batch;
+#[cfg(feature = "std")]
+use crate::par;
+
+/// Message words a call takes: one word of every block is left to the padding.
+pub const DUPLEX_BLOCK: usize = 16;
+/// Words a call exposes (the rate, 136 bytes).
+pub const DUPLEX_RATE: usize = 17;
+
+const PAD_TOP: u64 = 0x80 << 56;
+
+#[derive(Clone)]
+pub struct Duplex {
+    state: State,
+    pending: [u64; DUPLEX_BLOCK],
+    len: usize,
+    squeezing: bool,
+    pos: usize,
+}
+
+impl Default for Duplex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `call(sigma)` on `state`: xor the words, the pad byte after them and `0x80` at byte 135, permute.
+#[inline(always)]
+fn call(state: &mut State, sigma: &[u64]) {
+    debug_assert!(sigma.len() <= DUPLEX_BLOCK);
+    for (s, w) in state.iter_mut().zip(sigma) {
+        *s ^= w;
+    }
+    state[sigma.len()] ^= DOMAIN_DUPLEX as u64;
+    state[DUPLEX_BLOCK] ^= PAD_TOP;
+    keccak_p12(state);
+}
+
+/// The mask of the low `bits` bits (`bits <= 64`).
+#[inline(always)]
+fn low_mask(bits: u32) -> u64 {
+    assert!(bits <= 64, "grinding above 64 bits");
+    if bits == 0 { 0 } else { u64::MAX >> (64 - bits) }
+}
+
+impl Duplex {
+    /// The zero state, absorbing, nothing pending.
+    pub const fn new() -> Self {
+        Self { state: [0; 25], pending: [0; DUPLEX_BLOCK], len: 0, squeezing: false, pos: 0 }
+    }
+
+    /// Absorb one word. After a draw, the unread words of the last call are dropped.
+    #[inline]
+    pub fn absorb(&mut self, w: u64) {
+        if self.squeezing {
+            self.squeezing = false;
+            self.len = 0;
+        }
+        if self.len == DUPLEX_BLOCK {
+            call(&mut self.state, &self.pending);
+            self.len = 0;
+        }
+        self.pending[self.len] = w;
+        self.len += 1;
+    }
+
+    /// Draw one word: the next rate word of the last call, closing the pending block first.
+    #[inline]
+    pub fn draw(&mut self) -> u64 {
+        if !self.squeezing {
+            call(&mut self.state, &self.pending[..self.len]);
+            self.len = 0;
+            self.squeezing = true;
+            self.pos = 0;
+        } else if self.pos == DUPLEX_RATE {
+            call(&mut self.state, &[]);
+            self.pos = 0;
+        }
+        let w = self.state[self.pos];
+        self.pos += 1;
+        w
+    }
+
+    /// Absorb words in order.
+    pub fn absorb_words(&mut self, words: &[u64]) {
+        for &w in words {
+            self.absorb(w);
+        }
+    }
+
+    /// Absorb a `GF(2^320)` element as its five limbs, `c0` first (an `Ext5` as its five
+    /// canonical limbs).
+    pub fn absorb_ext_words(&mut self, limbs: &[u64; 5]) {
+        self.absorb_words(limbs);
+    }
+
+    /// Absorb a 48-byte digest as six little-endian words.
+    pub fn absorb_digest48(&mut self, digest: &Digest48) {
+        for chunk in digest.chunks_exact(8) {
+            self.absorb(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+    }
+
+    /// Absorb a byte string: one word holding its length in bytes, then the bytes as
+    /// little-endian words, the last one padded with zeros.
+    pub fn absorb_bytes(&mut self, bytes: &[u8]) {
+        self.absorb(bytes.len() as u64);
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.absorb(u64::from_le_bytes(w));
+        }
+    }
+
+    /// Draw `K` words.
+    pub fn draw_words<const K: usize>(&mut self) -> [u64; K] {
+        core::array::from_fn(|_| self.draw())
+    }
+
+    /// Draw a `GF(2^320)` challenge as its five limbs, `c0` first.
+    pub fn draw_ext_words(&mut self) -> [u64; 5] {
+        self.draw_words()
+    }
+
+    /// The low `bits` bits of one drawn word (a query index).
+    pub fn draw_index(&mut self, bits: u32) -> u64 {
+        self.draw() & low_mask(bits)
+    }
+
+    /// Grinding (wire.md 2.4): absorb `nonce` as one word and draw the grinding word; whether its
+    /// low `bits` bits are zero. The transcript moves on either way, so the query indices are the
+    /// words drawn after this.
+    pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
+        self.absorb(nonce);
+        self.draw() & low_mask(bits) == 0
+    }
+
+    /// The state a grinding trial permutes, with the nonce word left zero, and the nonce's word
+    /// index: the pending block after `absorb(nonce)` with the nonce in its last word, padded.
+    #[cfg(feature = "std")]
+    fn pow_base(&self) -> (State, usize) {
+        let mut state = self.state;
+        let (pending, k): (&[u64], usize) = if self.squeezing {
+            (&[], 0)
+        } else if self.len == DUPLEX_BLOCK {
+            call(&mut state, &self.pending);
+            (&[], 0)
+        } else {
+            (&self.pending[..self.len], self.len)
+        };
+        for (s, w) in state.iter_mut().zip(pending) {
+            *s ^= w;
+        }
+        state[k + 1] ^= DOMAIN_DUPLEX as u64;
+        state[DUPLEX_BLOCK] ^= PAD_TOP;
+        (state, k)
+    }
+
+    /// The smallest nonce `n` for which [`Self::check_pow`]`(n, bits)` holds: one permutation a
+    /// trial, `keccak_p12_batch`-wide trials in chunks claimed in increasing order by `workers`
+    /// workers (the pool's size unless `workers_override` names one), as
+    /// [`crate::Transcript::find_pow_nonce`].
+    #[cfg(feature = "std")]
+    pub fn find_pow_nonce(&self, bits: u32, workers_override: Option<usize>) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mask = low_mask(bits);
+        if mask == 0 {
+            return 0;
+        }
+        let (base, k) = self.pow_base();
+        let workers = workers_override.unwrap_or_else(par::threads).max(1);
+        const CHUNK: u64 = 1 << 12;
+        let best = AtomicU64::new(u64::MAX);
+        let search_worker = |j: usize| {
+            let mut c = j as u64;
+            let mut states = [[0u64; 25]; 8];
+            let w = crate::keccak::simd::width().max(1);
+            while c * CHUNK < best.load(Ordering::Relaxed) {
+                let start = c * CHUNK;
+                let end = start + CHUNK;
+                let mut n = start;
+                while n < end {
+                    let batch = w.min((end - n) as usize);
+                    for (i, st) in states[..batch].iter_mut().enumerate() {
+                        *st = base;
+                        st[k] ^= n + i as u64;
+                    }
+                    keccak_p12_batch(&mut states[..batch]);
+                    if let Some(i) = states[..batch].iter().position(|st| st[0] & mask == 0) {
+                        best.fetch_min(n + i as u64, Ordering::Relaxed);
+                        return;
+                    }
+                    n += batch as u64;
+                }
+                c += workers as u64;
+            }
+        };
+        if workers == 1 {
+            search_worker(0);
+        } else if workers <= par::threads() {
+            par::for_each_worker(workers, search_worker);
+        } else {
+            // Only reached when a test overrides `workers` above `par::threads()`.
+            std::thread::scope(|sc| {
+                for j in 0..workers {
+                    sc.spawn(move || search_worker(j));
+                }
+            });
+        }
+        best.into_inner()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keccak::turboshake256;
+    use crate::rng::SplitMix64;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Absorb(u64),
+        Draw,
+    }
+
+    /// The specification, written from wire.md 2.1 without the state: the sponge input `m` is
+    /// the padded blocks of the calls so far, and a call's output is
+    /// `TurboSHAKE256(m | bytes(sigma), DOMAIN_DUPLEX, 136)` as 17 words.
+    #[derive(Default)]
+    struct Spec {
+        m: Vec<u8>,
+        pending: Vec<u64>,
+        squeezing: bool,
+        out: Vec<u64>,
+        pos: usize,
+        calls: usize,
+    }
+
+    impl Spec {
+        fn call(&mut self, sigma: &[u64]) {
+            assert!(sigma.len() <= 16);
+            let mut input = self.m.clone();
+            for w in sigma {
+                input.extend_from_slice(&w.to_le_bytes());
+            }
+            let mut out = [0u8; 136];
+            turboshake256(&input, DOMAIN_DUPLEX, &mut out);
+            self.out = out.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            // The padded block of this call: the words, the pad byte, zeros, `0x80` at byte 135.
+            input.push(DOMAIN_DUPLEX);
+            input.resize(self.m.len() + 136, 0);
+            *input.last_mut().unwrap() ^= 0x80;
+            self.m = input;
+            self.calls += 1;
+        }
+
+        fn absorb(&mut self, w: u64) {
+            if self.squeezing {
+                self.squeezing = false;
+                self.pending.clear();
+            }
+            if self.pending.len() == 16 {
+                let p = core::mem::take(&mut self.pending);
+                self.call(&p);
+            }
+            self.pending.push(w);
+        }
+
+        fn draw(&mut self) -> u64 {
+            if !self.squeezing {
+                let p = core::mem::take(&mut self.pending);
+                self.call(&p);
+                self.squeezing = true;
+                self.pos = 0;
+            } else if self.pos == 17 {
+                self.call(&[]);
+                self.pos = 0;
+            }
+            self.pos += 1;
+            self.out[self.pos - 1]
+        }
+    }
+
+    /// The words drawn by the duplex and by the specification on one schedule.
+    fn run(ops: &[Op]) -> (Vec<u64>, Vec<u64>, usize) {
+        let (mut d, mut s) = (Duplex::new(), Spec::default());
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for op in ops {
+            match *op {
+                Op::Absorb(w) => {
+                    d.absorb(w);
+                    s.absorb(w);
+                }
+                Op::Draw => {
+                    got.push(d.draw());
+                    want.push(s.draw());
+                }
+            }
+        }
+        (got, want, s.calls)
+    }
+
+    fn turn(rng: &mut SplitMix64, ops: &mut Vec<Op>, absorbs: usize, draws: usize) {
+        ops.extend((0..absorbs).map(|_| Op::Absorb(rng.next_u64())));
+        ops.extend((0..draws).map(|_| Op::Draw));
+    }
+
+    /// Schedules that reach every case of `absorb` and `draw`: a draw-only call from the start, a
+    /// full block then a draw, 17 and 18 draws (a call with no words), absorbs after a partial
+    /// read, every absorb count up to three blocks and every draw count up to three outputs.
+    #[test]
+    fn every_drawn_word_is_turboshake256_of_the_padded_blocks() {
+        let mut rng = SplitMix64::new(0xD0_D0_D0);
+        let mut schedules: Vec<Vec<Op>> = Vec::new();
+        let fixed: &[&[(usize, usize)]] = &[
+            &[(0, 1)],
+            &[(0, 17), (0, 18)],
+            &[(16, 1)],
+            &[(16, 17), (16, 18)],
+            &[(17, 1), (1, 1)],
+            &[(3, 5), (2, 1), (16, 40)],
+            &[(0, 3), (5, 0), (0, 1)],
+            &[(32, 34), (33, 35), (48, 51)],
+        ];
+        for turns in fixed {
+            let mut ops = Vec::new();
+            for &(a, d) in *turns {
+                turn(&mut rng, &mut ops, a, d);
+            }
+            schedules.push(ops);
+        }
+        for a in 0..=48 {
+            for d in [1usize, 16, 17, 18, 34, 35, 51] {
+                let mut ops = Vec::new();
+                turn(&mut rng, &mut ops, a, d);
+                turn(&mut rng, &mut ops, (a * 7) % 19, 1 + a % 3);
+                schedules.push(ops);
+            }
+        }
+        for _ in 0..200 {
+            let mut ops = Vec::new();
+            for _ in 0..(1 + rng.next_u64() % 8) {
+                let a = (rng.next_u64() % 40) as usize;
+                let d = (rng.next_u64() % 40) as usize;
+                turn(&mut rng, &mut ops, a, d);
+            }
+            schedules.push(ops);
+        }
+        let mut calls = 0;
+        for ops in &schedules {
+            let (got, want, c) = run(ops);
+            assert_eq!(got, want, "{ops:?}");
+            calls += c;
+        }
+        assert!(calls > 2000, "{calls} calls checked");
+    }
+
+    /// Two schedules that differ in one absorbed word draw different words from then on; so do
+    /// two that differ in where a draw falls.
+    #[test]
+    fn one_changed_word_changes_every_later_draw() {
+        let mut rng = SplitMix64::new(0x0BAD_F00D);
+        for _ in 0..64 {
+            let mut ops = Vec::new();
+            for _ in 0..4 {
+                let a = 1 + (rng.next_u64() % 30) as usize;
+                let d = 1 + (rng.next_u64() % 20) as usize;
+                turn(&mut rng, &mut ops, a, d);
+            }
+            let absorbs: Vec<usize> =
+                ops.iter().enumerate().filter(|(_, o)| matches!(o, Op::Absorb(_))).map(|(i, _)| i).collect();
+            let at = absorbs[(rng.next_u64() as usize) % absorbs.len()];
+            let mut changed = ops.clone();
+            if let Op::Absorb(w) = &mut changed[at] {
+                *w ^= 1 << (rng.next_u64() % 64);
+            }
+            let before = ops[..at].iter().filter(|o| matches!(o, Op::Draw)).count();
+            let (a, _, _) = run(&ops);
+            let (b, _, _) = run(&changed);
+            assert_eq!(a[..before], b[..before]);
+            assert!(a[before..].iter().zip(&b[before..]).all(|(x, y)| x != y), "at {at}");
+        }
+        // The same words with a draw moved by one absorb.
+        let words: Vec<u64> = (0..20).map(|_| rng.next_u64()).collect();
+        let mut d1 = Duplex::new();
+        let mut d2 = Duplex::new();
+        d1.absorb_words(&words[..10]);
+        d1.draw();
+        d1.absorb_words(&words[10..]);
+        d2.absorb_words(&words[..11]);
+        d2.draw();
+        d2.absorb_words(&words[11..]);
+        assert_ne!(d1.draw(), d2.draw());
+    }
+
+    #[test]
+    fn conveniences_are_the_words_they_name() {
+        let mut rng = SplitMix64::new(0xC0_4F);
+        let mut digest = [0u8; 48];
+        for b in &mut digest {
+            *b = rng.next_u64() as u8;
+        }
+        let limbs = [(); 5].map(|_| rng.next_u64());
+        let bytes: Vec<u8> = (0..13).map(|i| 0xA0 + i).collect();
+        let mut a = Duplex::new();
+        a.absorb_digest48(&digest);
+        a.absorb_ext_words(&limbs);
+        a.absorb_bytes(&bytes);
+        let mut b = Duplex::new();
+        for c in digest.chunks_exact(8) {
+            b.absorb(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        b.absorb_words(&limbs);
+        b.absorb(13);
+        b.absorb(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+        let mut tail = [0u8; 8];
+        tail[..5].copy_from_slice(&bytes[8..]);
+        b.absorb(u64::from_le_bytes(tail));
+        assert_eq!(a.draw_ext_words(), b.draw_words::<5>());
+        let mut c = a.clone();
+        assert_eq!(a.draw_index(9), c.draw() & 511);
+        // A byte string's length word separates strings that pad to the same words.
+        let (mut x, mut y) = (Duplex::new(), Duplex::new());
+        x.absorb_bytes(&[1, 2, 3]);
+        y.absorb_bytes(&[1, 2, 3, 0]);
+        assert_ne!(x.draw(), y.draw());
+    }
+
+    /// The search finds the least nonce a sequential `check_pow` scan finds, from every pending
+    /// length (0 to 16, so the nonce lands in every word and on a full block) and after a draw,
+    /// at several worker counts; `check_pow` then leaves the duplex where the scan's did.
+    #[test]
+    fn find_pow_nonce_matches_the_naive_search() {
+        let mut rng = SplitMix64::new(0x9_0_9);
+        for pending in 0..=17usize {
+            let mut d = Duplex::new();
+            d.absorb_words(&[rng.next_u64(), rng.next_u64()]);
+            d.draw();
+            if pending == 17 {
+                d.draw();
+            } else {
+                for _ in 0..pending {
+                    d.absorb(rng.next_u64());
+                }
+            }
+            for bits in [0u32, 1, 6, 9] {
+                let want = (0u64..).find(|&n| d.clone().check_pow(n, bits)).unwrap();
+                for w in [1usize, 3, 8] {
+                    assert_eq!(d.find_pow_nonce(bits, Some(w)), want, "pending {pending} bits {bits} workers {w}");
+                }
+                let mut ok = d.clone();
+                assert!(ok.check_pow(want, bits));
+                let mut naive = d.clone();
+                naive.absorb(want);
+                naive.draw();
+                assert_eq!(ok.draw_words::<20>(), naive.draw_words::<20>());
+            }
+        }
+    }
+
+    const KAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lean/Dsig/Emit/DuplexKatData.lean");
+
+    /// Schedules for the Lean model (`Dsig.Emit.DuplexKat`), one a line: `a:<word>` absorbs a word,
+    /// `d:<word>` draws one and records what this side drew. The test fails if the file is not
+    /// what this side writes now; `DSIG_WRITE_DUPLEX_KAT=1` rewrites it.
+    #[test]
+    fn duplex_kat_file_is_current() {
+        let mut rng = SplitMix64::new(0x4B_41_54);
+        let shapes: &[&[(usize, usize)]] = &[
+            &[(0, 1)],
+            &[(0, 18)],
+            &[(1, 1)],
+            &[(15, 2)],
+            &[(16, 1)],
+            &[(17, 1)],
+            &[(16, 17), (0, 1)],
+            &[(3, 5), (2, 1), (20, 3)],
+            &[(5, 0), (0, 2), (33, 35)],
+            &[(1, 1), (1, 1), (1, 1), (16, 18)],
+        ];
+        let mut out = String::from(
+            "/-\n# `Dsig.Emit.DuplexKatData` — schedules of the word duplex transcript and the words drawn\n\n\
+             Written by `crates/dsig-field/src/duplex.rs` (`DSIG_WRITE_DUPLEX_KAT=1`); do not edit. One schedule a \
+             line: `a:<word>` absorbs a word, `d:<word>` draws one, the word `dsig_field::duplex::Duplex` drew \
+             (16 hex digits, most significant first).\n-/\nnamespace Dsig.Emit.DuplexKat\n\ndef katLines : List String := [\n",
+        );
+        for (i, shape) in shapes.iter().enumerate() {
+            let mut d = Duplex::new();
+            let mut toks = Vec::new();
+            for &(a, dr) in *shape {
+                for _ in 0..a {
+                    let w = rng.next_u64();
+                    d.absorb(w);
+                    toks.push(format!("a:{w:016x}"));
+                }
+                for _ in 0..dr {
+                    toks.push(format!("d:{:016x}", d.draw()));
+                }
+            }
+            let sep = if i + 1 == shapes.len() { "" } else { "," };
+            out.push_str(&format!("  \"{}\"{sep}\n", toks.join(" ")));
+        }
+        out.push_str("]\n\nend Dsig.Emit.DuplexKat\n");
+        if std::env::var("DSIG_WRITE_DUPLEX_KAT").is_ok() {
+            std::fs::write(KAT, &out).unwrap();
+        }
+        let have = std::fs::read_to_string(KAT).expect("DuplexKatData.lean exists (DSIG_WRITE_DUPLEX_KAT=1 writes it)");
+        assert!(have == out, "DuplexKatData.lean is stale: rerun with DSIG_WRITE_DUPLEX_KAT=1 and rebuild Dsig.Emit.DuplexKat");
+    }
+}
