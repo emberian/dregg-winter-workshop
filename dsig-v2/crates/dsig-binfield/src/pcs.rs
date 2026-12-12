@@ -46,21 +46,22 @@ use crate::transcript::BinTranscript;
 
 pub const FINAL_VARS: usize = 6;
 
-/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] to stderr.
+/// `DSIG_PCS_TRACE=1` prints the wall time of each phase of [`commit`] and [`open`] (and of the
+/// hiding openings' commits and openings, [`crate::zk_basefold`], [`crate::zk_ligero`]) to stderr.
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
 }
 
 /// The phase timer [`trace_enabled`] reports through: `lap(what)` prints the time since the last lap.
-struct PhaseTrace(Option<std::time::Instant>);
+pub(crate) struct PhaseTrace(Option<std::time::Instant>);
 
 impl PhaseTrace {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self(trace_enabled().then(std::time::Instant::now))
     }
 
-    fn lap(&mut self, what: core::fmt::Arguments<'_>) {
+    pub(crate) fn lap(&mut self, what: core::fmt::Arguments<'_>) {
         if let Some(t) = &mut self.0 {
             eprintln!("[pcs] {:>9.3} ms  {what}", t.elapsed().as_secs_f64() * 1e3);
             *t = std::time::Instant::now();
@@ -566,7 +567,7 @@ const FFT_CACHE_BITS: usize = 14;
 
 /// `out[i] = src[bit_reverse(i, m)]` (`src.len() = 2^m`), a tile of `2^5 x 2^5` words at a time so
 /// that both sides are read and written along cache lines.
-fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
+pub(crate) fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
     const B: usize = 5;
     const T: usize = 1 << B;
     let n = src.len();
@@ -617,10 +618,19 @@ fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
 /// ([`crate::clmul::additive_fft_group`]), one pass over the codeword per three layers.
 fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64> {
     let m = coeffs_rev.len().trailing_zeros() as usize;
-    assert_eq!(coeffs_rev.len(), 1 << m);
-    assert!(d >= m);
-    let n = 1usize << d;
     let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+    additive_fft_luts(coeffs_rev, d, &luts, 0)
+}
+
+/// [`additive_fft`] with the layers' byte lookup tables given (`luts[s]` for the layer with half
+/// `2^(d - s - 1)`): the encoder of any domain whose layers' twiddles are affine in the index,
+/// such as ZK-BaseFold's coset (`zk_basefold::CosetDomain::byte_luts`). Only the layers `s >= stop`
+/// run: with `stop > 0` the result is the transform before its last `stop` layers.
+pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]], stop: usize) -> Vec<GF2_64> {
+    let m = coeffs_rev.len().trailing_zeros() as usize;
+    assert_eq!(coeffs_rev.len(), 1 << m);
+    assert!(d >= m && luts.len() >= m);
+    let n = 1usize << d;
     let spread = |off: usize, out: &mut [GF2_64]| {
         for (k, slot) in out.iter_mut().enumerate() {
             *slot = coeffs_rev[(off + k) >> (d - m)];
@@ -628,7 +638,7 @@ fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64
     };
     let c = d.min(FFT_CACHE_BITS);
     // Layers `s >= s_cache` have blocks of at most `2^c` words.
-    let s_cache = (d - c).min(m);
+    let s_cache = (d - c).min(m).max(stop.min(m));
     let mut trace = PhaseTrace::start();
     let mut cur = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << c, 1, |off, part| {
         let (mut a, mut b) = (vec![GF2_64::ZERO; 1 << c], vec![GF2_64::ZERO; 1 << c]);
@@ -637,7 +647,7 @@ fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64
             let mut s = m;
             while s > s_cache {
                 let g = fft_layers_in_one_pass(d, s, s_cache);
-                fft_pass(&a, &mut b, 0, d, s, g, &luts);
+                fft_pass(&a, &mut b, 0, d, s, g, luts);
                 core::mem::swap(&mut a, &mut b);
                 s -= g;
             }
@@ -648,10 +658,10 @@ fn additive_fft(coeffs_rev: &[GF2_64], d: usize, subs: &Subspaces) -> Vec<GF2_64
     // The second buffer is made by the first pass that needs it.
     let mut next: Vec<GF2_64> = Vec::new();
     let mut s = s_cache;
-    while s > 0 {
-        let g = fft_layers_in_one_pass(d, s, 0);
+    while s > stop {
+        let g = fft_layers_in_one_pass(d, s, stop);
         let src = &cur[..];
-        let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, &luts);
+        let pass = |off: usize, out: &mut [GF2_64]| fft_pass(src, out, off, d, s, g, luts);
         if next.is_empty() {
             next = par::fill_vec_aligned(n, GF2_64::ZERO, 1 << 6, 1 << 7, pass);
         } else {

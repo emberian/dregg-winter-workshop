@@ -96,8 +96,10 @@ would cut queries by roughly 35-50% [est]. Not evaluated. It is a policy, not a 
 accounting (RBR >= 128, Johnson radius) the same code would use about 128 queries, and a
 128-bit field would make fibers 2.5x smaller. The opening is 80-93% of proof bytes, so our
 proof sizes are a statement about this policy first. The hiding numbers quoted so far are at
-`Everyday80` (192 queries, 32-byte digests, 20-bit grinding), not `Standard128` (297 queries,
-50-byte digests): the cost at the headline hiding level is unmeasured.
+`Everyday80` (192 queries then, 191 since lane HIDING put the hiding profiles on the shared
+accounting; 32-byte digests, 20-bit grinding), not `Standard128` (297 queries then, 307 now: 297
+reached 120 QROM bits with grinding credited at half; 50-byte digests): the cost at the headline
+hiding level is unmeasured.
 
 For comparing against systems that use the usual accounting there is now `BinTarget::
 Conventional128`, behind the `comparison-params` feature and refused by the settlement paths: 128

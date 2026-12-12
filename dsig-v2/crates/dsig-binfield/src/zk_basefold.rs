@@ -57,15 +57,14 @@ use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
-use crate::accounting::{self, sum_bits};
+use crate::accounting;
 use crate::ext::{
-    BIN_EXT_BYTES, BIN_FIELD_BITS, BinExt, coset_fold_ext_slice, dot, dot_gf64, lerp_gf64_ext_slice,
+    BIN_EXT_BYTES, BinExt, coset_fold_ext_slice, dot, dot_gf64, lerp_gf64_ext_slice,
     pair_products_c02, scale_slice,
 };
-use crate::merkle::{MerkleTree32, bit_reverse, root_from_opening32};
+use crate::merkle::{MerkleTree32, root_from_opening32};
 use crate::gf64::{GF2_64, dual_basis, trace_one_elem};
 use crate::pcs::{PhiLut, dual_x_frob_tables, dual_y_frob_tables};
-use crate::accounting::proximity_radius;
 use crate::poly::{StreamingEq, eq_at_index, eq_table, fold, mobius_gf64, xor_transform_ext};
 use crate::transcript::BinTranscript;
 use crate::zk_bitpcs::lanes;
@@ -96,9 +95,6 @@ fn zeroize_val<T: Copy>(val: &mut T, zero: T) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Default `[HKKTW26]` pre-query proof-of-work grinding bits.
-pub const DEFAULT_POW_BITS: u32 = 20;
-
 /// Default inverse rate exponent (`rho = 2^-3 = 1/8`).
 pub const DEFAULT_LOG_INV_RATE: usize = 3;
 
@@ -119,28 +115,11 @@ pub enum ZkBaseFoldError {
     Merkle { tree: usize },
 }
 
-fn qrom_bits_at_budget(rbr: f64, k: usize, log_t: f64, digest_bits: f64) -> f64 {
-    accounting::qrom_bits(rbr, k, log_t, digest_bits)
-}
-
-fn classical_bits_at_budget(rbr: f64, digest_bits: f64) -> f64 {
-    accounting::classical_bits(rbr, digest_bits)
-}
-
 #[inline]
 const fn salt_bytes_for(profile: BinZkProfile) -> usize {
     match profile {
         BinZkProfile::Everyday80 => 16,
         BinZkProfile::Standard128 => 32,
-    }
-}
-
-#[inline]
-const fn profile_targets(profile: BinZkProfile) -> (f64, f64, f64, f64) {
-    // (target_qrom_bits, log_quantum_queries, target_classical_bits, digest_bits)
-    match profile {
-        BinZkProfile::Everyday80 => (80.0, 40.0, 104.0, (DIGEST32_BYTES * 8) as f64),
-        BinZkProfile::Standard128 => (128.0, 64.0, 200.0, (DIGEST_BYTES * 8) as f64),
     }
 }
 
@@ -190,9 +169,9 @@ pub struct ZkBaseFoldParams {
 
 impl ZkBaseFoldParams {
     /// Construct byte-optimal canonical parameters for `bit_vars` at `profile`
-    /// (`log_inv_rate = 3`, `pow_bits = 20`).
+    /// (`log_inv_rate = 3`, the profile's grinding).
     pub fn new(bit_vars: usize, profile: BinZkProfile) -> Result<Self, ZkBaseFoldError> {
-        Self::new_with_pow(bit_vars, DEFAULT_LOG_INV_RATE, profile, DEFAULT_POW_BITS)
+        Self::new_with_pow(bit_vars, DEFAULT_LOG_INV_RATE, profile, profile.grind_bits())
     }
 
     /// Construct byte-optimal canonical parameters for `(bit_vars, log_inv_rate, profile, pow_bits)`.
@@ -205,69 +184,9 @@ impl ZkBaseFoldParams {
         if !(1..=4).contains(&log_inv_rate) || pow_bits > 63 || !(10..=54).contains(&bit_vars) {
             return Err(ZkBaseFoldError::Size);
         }
-        let mut best: Option<(f64, Self)> = None;
-        for f0 in 1..=3usize {
-            // Probe exact `(num_trees, m)` for every reachable tree count (`1..=32`) so
-            // `challenge_rounds = 6 + m + num_trees + pow` always matches `sched.len()`.
-            for num_trees in 1..=32usize {
-                let Ok(probe) =
-                    Self::compute_dimensions(bit_vars, log_inv_rate, f0, num_trees, profile, pow_bits)
-                else {
-                    continue;
-                };
-                let m = probe.0;
-                let fv_lo = 6usize.min(m.saturating_sub(f0));
-                let fv_hi = 10usize.min(m.saturating_sub(f0));
-                if fv_lo < 4 || fv_lo > fv_hi {
-                    continue;
-                }
-                let k_inner = num_trees - 1;
-                for final_vars in fv_lo..=fv_hi {
-                    let rem = m - final_vars - f0;
-                    if (k_inner == 0 && rem != 0) || (k_inner > 0 && (rem < k_inner || rem > 4 * k_inner)) {
-                        continue;
-                    }
-                    let mut candidates = Vec::new();
-                    if rem <= 14 {
-                        enumerate_inner_splits_exact(rem, k_inner, 4, &mut Vec::new(), &mut candidates);
-                    } else {
-                        for chunk in 2..=4usize {
-                            if rem.div_ceil(chunk) != k_inner {
-                                continue;
-                            }
-                            let mut tail = Vec::with_capacity(k_inner);
-                            let mut left = rem;
-                            while left > 0 {
-                                let step = left.min(chunk);
-                                tail.push(step);
-                                left -= step;
-                            }
-                            candidates.push(tail);
-                        }
-                    }
-                    for tail in candidates {
-                        let mut sched = Vec::with_capacity(num_trees);
-                        sched.push(f0);
-                        sched.extend_from_slice(&tail);
-                        let Ok(cand) = Self::new_with_schedule(
-                            bit_vars,
-                            log_inv_rate,
-                            sched,
-                            final_vars,
-                            profile,
-                            pow_bits,
-                        ) else {
-                            continue;
-                        };
-                        let est = cand.estimated_proof_bytes();
-                        if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
-                            best = Some((est, cand));
-                        }
-                    }
-                }
-            }
-        }
-        best.map(|(_, p)| p).ok_or(ZkBaseFoldError::Size)
+        let payload_need = Self::payload_need(bit_vars)?;
+        let (sched, final_vars) = choose_schedule(bit_vars - 6, payload_need, log_inv_rate, profile, pow_bits)?;
+        Self::new_with_schedule(bit_vars, log_inv_rate, sched, final_vars, profile, pow_bits)
     }
 
     /// Construct canonical parameters with an explicit `(fold_schedule, final_vars, pow_bits)`.
@@ -334,12 +253,13 @@ impl ZkBaseFoldParams {
         profile: BinZkProfile,
         pow_bits: u32,
     ) -> Result<(usize, usize, usize, f64, f64, f64), ZkBaseFoldError> {
-        let word_vars = bit_vars - 6;
-        let data_words = 1usize.checked_shl(word_vars as u32).ok_or(ZkBaseFoldError::Size)?;
-        let payload_need = data_words
-            .checked_add(TRACE_AUX_WORDS)
-            .ok_or(ZkBaseFoldError::Size)?;
-        compute_dimensions_payload(word_vars, payload_need, log_inv_rate, f0, num_trees, profile, pow_bits)
+        compute_dimensions_payload(bit_vars - 6, Self::payload_need(bit_vars)?, log_inv_rate, f0, num_trees, profile, pow_bits)
+    }
+
+    /// The words the message must hold besides the pads: the data and [`TRACE_AUX_WORDS`].
+    fn payload_need(bit_vars: usize) -> Result<usize, ZkBaseFoldError> {
+        let data_words = 1usize.checked_shl(bit_vars as u32 - 6).ok_or(ZkBaseFoldError::Size)?;
+        data_words.checked_add(TRACE_AUX_WORDS).ok_or(ZkBaseFoldError::Size)
     }
 
     /// Recompute canonical parameters matching `self`'s configuration for verifier validation.
@@ -451,41 +371,17 @@ fn compute_dimensions_payload(
     profile: BinZkProfile,
     pow_bits: u32,
 ) -> Result<(usize, usize, usize, f64, f64, f64), ZkBaseFoldError> {
-    let (target_qrom, log_t, target_cl, digest_bits) = profile_targets(profile);
-    let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
-    let pow_classical = pow_bits as f64;
-    let pow_qrom = 0.5 * pow_classical;
-
+    let target = profile.target();
     let mut m = (word_vars + 1).max(6);
     for _ in 0..16 {
         let d0 = m + log_inv_rate;
         if d0 >= 64 {
             return Err(ZkBaseFoldError::Size);
         }
-        let challenge_rounds = 6 + m + num_trees + usize::from(pow_bits > 0);
-        let mca_bits = BIN_FIELD_BITS - d0 as f64;
-        let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
-        let max_rbr_q = sum_bits(q_max as f64 * per_query_bits + pow_qrom, mca_bits);
-        let max_rbr_c = sum_bits(q_max as f64 * per_query_bits + pow_classical, mca_bits);
-        if qrom_bits_at_budget(max_rbr_q, challenge_rounds, log_t, digest_bits) < target_qrom
-            || classical_bits_at_budget(max_rbr_c, digest_bits) < target_cl
-        {
-            return Err(ZkBaseFoldError::Size);
-        }
-        let mut q = 1usize;
-        while qrom_bits_at_budget(
-            sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits),
-            challenge_rounds,
-            log_t,
-            digest_bits,
-        ) < target_qrom
-            || classical_bits_at_budget(
-                sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits),
-                digest_bits,
-            ) < target_cl
-        {
-            q += 1;
-        }
+        let challenge_rounds = challenge_rounds_of(m, num_trees, pow_bits);
+        // The proximity term is `2^d0 / |E|` ([`accounting::hiding_rbr`]).
+        let q = accounting::least_hiding_queries(&target, log_inv_rate, pow_bits, d0 as u64, challenge_rounds)
+            .ok_or(ZkBaseFoldError::Size)?;
         let w0 = 1usize << f0;
         // Reserve `q * w0` symbols for opened stage-0 fibers plus `w0` extra pad degrees of
         // freedom so every unopened leaf retains `w0 * 64` bits of pad entropy alongside salt.
@@ -501,15 +397,22 @@ fn compute_dimensions_payload(
             }
         }
         if new_m == m {
-            let rbr_q = sum_bits(q as f64 * per_query_bits + pow_qrom, mca_bits);
-            let rbr_c = sum_bits(q as f64 * per_query_bits + pow_classical, mca_bits);
-            let qrom_bits = qrom_bits_at_budget(rbr_q, challenge_rounds, log_t, digest_bits);
-            let classical_bits = classical_bits_at_budget(rbr_c, digest_bits);
+            let rbr_q = accounting::rbr_bits(q, log_inv_rate, (pow_bits / 2) as f64, d0);
+            let rbr_c = accounting::rbr_bits(q, log_inv_rate, pow_bits as f64, d0);
+            let qrom_bits = accounting::qrom_bits(rbr_q, challenge_rounds, target.log_qrom_queries as f64, target.digest_bits as f64);
+            let classical_bits = accounting::classical_bits(rbr_c, target.digest_bits as f64);
             return Ok((m, pad_vars, q, rbr_q, qrom_bits, classical_bits));
         }
         m = new_m;
     }
     Err(ZkBaseFoldError::Size)
+}
+
+/// The challenge rounds the QROM envelope charges for a ZK-BaseFold opening of `2^m` words in
+/// `num_trees` stages: the trace layer's and the opening's statement challenges, the mask fold, one
+/// round per folded variable, one per tree, the query challenge and grinding.
+pub const fn challenge_rounds_of(code_word_vars: usize, num_trees: usize, pow_bits: u32) -> usize {
+    6 + code_word_vars + num_trees + (pow_bits > 0) as usize
 }
 
 fn estimated_proof_bytes_core(
@@ -549,6 +452,171 @@ fn estimated_proof_bytes_core(
         d_cur -= k;
     }
     tot
+}
+
+/// The pads of a shape with `queries` queries and first fold `2^f0`: `queries * 2^f0` symbols for
+/// the opened stage-0 fibers and `2^f0` more, so every unopened leaf keeps `2^f0 * 64` bits of pad
+/// entropy beside its salt, rounded up to a power of two (`2^pad_vars`).
+fn pad_vars_for(queries: usize, f0: usize) -> Option<usize> {
+    let w0 = 1usize << f0;
+    let min_pads = queries.checked_mul(w0)?.checked_add(w0)?;
+    Some(min_pads.next_power_of_two().trailing_zeros() as usize)
+}
+
+/// The schedule of a message of `2^code_word_vars` words with first fold `2^fold0`: the folds, the
+/// final size, and the query count and pad size the accounting gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkBaseFoldSchedule {
+    pub folds: Vec<usize>,
+    pub final_vars: usize,
+    pub queries: usize,
+    pub pad_vars: usize,
+}
+
+/// The calculator behind the plan table ([`plan_rows`]): the schedule with the fewest expected
+/// proof bytes ([`ZkBaseFoldParams::estimated_proof_bytes`]) for a message of `2^m` words with first
+/// fold `2^f0`, at rate `2^-log_inv_rate` and `pow_bits` grinding bits. Stages are tried by count
+/// (`1..=32`), then the final size (`4..=10`, at least `min(6, m - f0)`), then the inner folds
+/// (every split into folds of `1..=4` up to 14 folded variables, runs of 2, 3 or 4 past that); ties
+/// go to the first. `None` when no schedule reaches the target.
+pub fn best_schedule_at(profile: BinZkProfile, log_inv_rate: usize, pow_bits: u32, f0: usize, m: usize) -> Option<ZkBaseFoldSchedule> {
+    let d0 = m + log_inv_rate;
+    if d0 >= 64 || !(1..=3).contains(&f0) {
+        return None;
+    }
+    let fv_lo = 6usize.min(m.saturating_sub(f0));
+    let fv_hi = 10usize.min(m.saturating_sub(f0));
+    if fv_lo < 4 || fv_lo > fv_hi {
+        return None;
+    }
+    let target = profile.target();
+    let mut best: Option<(f64, ZkBaseFoldSchedule)> = None;
+    for num_trees in 1..=32usize {
+        let rounds = challenge_rounds_of(m, num_trees, pow_bits);
+        let Some(queries) = accounting::least_hiding_queries(&target, log_inv_rate, pow_bits, d0 as u64, rounds) else {
+            continue;
+        };
+        let Some(pad_vars) = pad_vars_for(queries, f0) else {
+            continue;
+        };
+        if pad_vars + 1 > m || queries > 1usize << (d0 - f0) {
+            continue;
+        }
+        let k_inner = num_trees - 1;
+        for final_vars in fv_lo..=fv_hi {
+            let rem = m - final_vars - f0;
+            if (k_inner == 0 && rem != 0) || (k_inner > 0 && (rem < k_inner || rem > 4 * k_inner)) {
+                continue;
+            }
+            let mut candidates = Vec::new();
+            if rem <= 14 {
+                enumerate_inner_splits_exact(rem, k_inner, 4, &mut Vec::new(), &mut candidates);
+            } else {
+                for chunk in 2..=4usize {
+                    if rem.div_ceil(chunk) != k_inner {
+                        continue;
+                    }
+                    let mut tail = Vec::with_capacity(k_inner);
+                    let mut left = rem;
+                    while left > 0 {
+                        let step = left.min(chunk);
+                        tail.push(step);
+                        left -= step;
+                    }
+                    candidates.push(tail);
+                }
+            }
+            for tail in candidates {
+                let mut folds = Vec::with_capacity(num_trees);
+                folds.push(f0);
+                folds.extend_from_slice(&tail);
+                let est = estimated_proof_bytes_core(m, log_inv_rate, &folds, final_vars, queries, profile.digest_bytes(), salt_bytes_for(profile));
+                if best.as_ref().is_none_or(|(b, _)| est < *b) {
+                    best = Some((est, ZkBaseFoldSchedule { folds, final_vars, queries, pad_vars }));
+                }
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// The schedule a message of `payload_need` words (besides the pads) gets: for each first fold
+/// `2^f0` (`f0 = 1, 2, 3`), the least `m > word_vars` whose schedule's pads fit beside the payload
+/// in `2^m` words, read from the plan table at rate `1/8` and the profile's grinding and from
+/// [`best_schedule_at`] otherwise; of those, the one with the fewest expected bytes (ties to the
+/// smaller `f0`). Returns the folds and the final size.
+fn choose_schedule(
+    word_vars: usize,
+    payload_need: usize,
+    log_inv_rate: usize,
+    profile: BinZkProfile,
+    pow_bits: u32,
+) -> Result<(Vec<usize>, usize), ZkBaseFoldError> {
+    if log_inv_rate == DEFAULT_LOG_INV_RATE && pow_bits == profile.grind_bits() {
+        choose_schedule_from(word_vars, payload_need, log_inv_rate, profile, |f0, m| plan(profile, f0, m).map(ZkBaseFoldPlan::schedule))
+    } else {
+        choose_schedule_from(word_vars, payload_need, log_inv_rate, profile, |f0, m| best_schedule_at(profile, log_inv_rate, pow_bits, f0, m))
+    }
+}
+
+/// [`choose_schedule`] with the schedule at `(f0, m)` from `schedule_at`.
+fn choose_schedule_from(
+    word_vars: usize,
+    payload_need: usize,
+    log_inv_rate: usize,
+    profile: BinZkProfile,
+    schedule_at: impl Fn(usize, usize) -> Option<ZkBaseFoldSchedule>,
+) -> Result<(Vec<usize>, usize), ZkBaseFoldError> {
+    let mut best: Option<(f64, Vec<usize>, usize)> = None;
+    for f0 in 1..=3usize {
+        let mut m = (word_vars + 1).max(6);
+        let chosen = loop {
+            if m + log_inv_rate >= 64 {
+                break None;
+            }
+            if let Some(s) = schedule_at(f0, m) {
+                if payload_need.checked_add(1usize << s.pad_vars).is_some_and(|need| need <= 1usize << m) {
+                    break Some((m, s));
+                }
+            }
+            m += 1;
+        };
+        let Some((m, s)) = chosen else {
+            continue;
+        };
+        let est = estimated_proof_bytes_core(m, log_inv_rate, &s.folds, s.final_vars, s.queries, profile.digest_bytes(), salt_bytes_for(profile));
+        if best.as_ref().is_none_or(|(b, _, _)| est < *b) {
+            best = Some((est, s.folds, s.final_vars));
+        }
+    }
+    best.map(|(_, folds, final_vars)| (folds, final_vars)).ok_or(ZkBaseFoldError::Size)
+}
+
+/// One row of the plan table: the schedule [`best_schedule_at`] gives a message of
+/// `2^code_word_vars` words with first fold `2^fold0`, at rate `1/8` and the profile's grinding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZkBaseFoldPlan {
+    pub profile: BinZkProfile,
+    pub fold0: usize,
+    pub code_word_vars: usize,
+    pub folds: &'static [usize],
+    pub final_vars: usize,
+    pub queries: usize,
+    pub pad_vars: usize,
+}
+
+impl ZkBaseFoldPlan {
+    pub fn schedule(&self) -> ZkBaseFoldSchedule {
+        ZkBaseFoldSchedule { folds: self.folds.to_vec(), final_vars: self.final_vars, queries: self.queries, pad_vars: self.pad_vars }
+    }
+}
+
+#[path = "zk_basefold_plan_rows.rs"]
+pub mod plan_rows;
+
+/// The table row for `(profile, fold0, code_word_vars)`.
+pub fn plan(profile: BinZkProfile, fold0: usize, code_word_vars: usize) -> Option<&'static ZkBaseFoldPlan> {
+    plan_rows::ZK_BASEFOLD_PLANS.iter().find(|p| p.profile == profile && p.fold0 == fold0 && p.code_word_vars == code_word_vars)
 }
 
 fn enumerate_inner_splits_exact(
@@ -644,14 +712,14 @@ pub struct ZkBaseFoldTraceParams {
 
 impl ZkBaseFoldTraceParams {
     /// Construct byte-optimal canonical parameters for `(bit_vars, blind_words, num_masks, profile)`
-    /// (`log_inv_rate = 3`, `pow_bits = 20`).
+    /// (`log_inv_rate = 3`, the profile's grinding).
     pub fn new(
         bit_vars: usize,
         blind_words: usize,
         num_masks: usize,
         profile: BinZkProfile,
     ) -> Result<Self, ZkBaseFoldError> {
-        Self::new_with_pow(bit_vars, blind_words, num_masks, DEFAULT_LOG_INV_RATE, profile, DEFAULT_POW_BITS)
+        Self::new_with_pow(bit_vars, blind_words, num_masks, DEFAULT_LOG_INV_RATE, profile, profile.grind_bits())
     }
 
     /// Construct byte-optimal canonical parameters for `(bit_vars, blind_words, num_masks, log_inv_rate, profile, pow_bits)`.
@@ -666,76 +734,9 @@ impl ZkBaseFoldTraceParams {
         if !(1..=4).contains(&log_inv_rate) || pow_bits > 63 || !(6..=54).contains(&bit_vars) {
             return Err(ZkBaseFoldError::Size);
         }
-        let mut best: Option<(f64, Self)> = None;
-        for f0 in 1..=3usize {
-            for num_trees in 1..=32usize {
-                let Ok(probe) = Self::compute_dimensions(
-                    bit_vars,
-                    blind_words,
-                    num_masks,
-                    log_inv_rate,
-                    f0,
-                    num_trees,
-                    profile,
-                    pow_bits,
-                ) else {
-                    continue;
-                };
-                let m = probe.0;
-                let fv_lo = 6usize.min(m.saturating_sub(f0));
-                let fv_hi = 10usize.min(m.saturating_sub(f0));
-                if fv_lo < 4 || fv_lo > fv_hi {
-                    continue;
-                }
-                let k_inner = num_trees - 1;
-                for final_vars in fv_lo..=fv_hi {
-                    let rem = m - final_vars - f0;
-                    if (k_inner == 0 && rem != 0) || (k_inner > 0 && (rem < k_inner || rem > 4 * k_inner)) {
-                        continue;
-                    }
-                    let mut candidates = Vec::new();
-                    if rem <= 14 {
-                        enumerate_inner_splits_exact(rem, k_inner, 4, &mut Vec::new(), &mut candidates);
-                    } else {
-                        for chunk in 2..=4usize {
-                            if rem.div_ceil(chunk) != k_inner {
-                                continue;
-                            }
-                            let mut tail = Vec::with_capacity(k_inner);
-                            let mut left = rem;
-                            while left > 0 {
-                                let step = left.min(chunk);
-                                tail.push(step);
-                                left -= step;
-                            }
-                            candidates.push(tail);
-                        }
-                    }
-                    for tail in candidates {
-                        let mut sched = Vec::with_capacity(num_trees);
-                        sched.push(f0);
-                        sched.extend_from_slice(&tail);
-                        let Ok(cand) = Self::new_with_schedule(
-                            bit_vars,
-                            blind_words,
-                            num_masks,
-                            log_inv_rate,
-                            sched,
-                            final_vars,
-                            profile,
-                            pow_bits,
-                        ) else {
-                            continue;
-                        };
-                        let est = cand.estimated_proof_bytes();
-                        if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
-                            best = Some((est, cand));
-                        }
-                    }
-                }
-            }
-        }
-        best.map(|(_, p)| p).ok_or(ZkBaseFoldError::Size)
+        let payload_need = Self::payload_need(bit_vars, blind_words, num_masks)?;
+        let (sched, final_vars) = choose_schedule(bit_vars - 6, payload_need, log_inv_rate, profile, pow_bits)?;
+        Self::new_with_schedule(bit_vars, blind_words, num_masks, log_inv_rate, sched, final_vars, profile, pow_bits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -817,18 +818,23 @@ impl ZkBaseFoldTraceParams {
         profile: BinZkProfile,
         pow_bits: u32,
     ) -> Result<(usize, usize, usize, f64, f64, f64), ZkBaseFoldError> {
-        let word_vars = bit_vars - 6;
-        let data_words = 1usize.checked_shl(word_vars as u32).ok_or(ZkBaseFoldError::Size)?;
+        let payload_need = Self::payload_need(bit_vars, blind_words, num_masks)?;
+        compute_dimensions_payload(bit_vars - 6, payload_need, log_inv_rate, f0, num_trees, profile, pow_bits)
+    }
+
+    /// The words the message must hold besides the pads: the data, the blinding prefix,
+    /// [`SLAB_TRACE_AUX_WORDS`] and five words a mask slot.
+    fn payload_need(bit_vars: usize, blind_words: usize, num_masks: usize) -> Result<usize, ZkBaseFoldError> {
+        let data_words = 1usize.checked_shl(bit_vars as u32 - 6).ok_or(ZkBaseFoldError::Size)?;
         if blind_words > data_words {
             return Err(ZkBaseFoldError::Size);
         }
         let mask_words = num_masks.checked_mul(5).ok_or(ZkBaseFoldError::Size)?;
-        let payload_need = data_words
+        data_words
             .checked_add(blind_words)
             .and_then(|x| x.checked_add(SLAB_TRACE_AUX_WORDS))
             .and_then(|x| x.checked_add(mask_words))
-            .ok_or(ZkBaseFoldError::Size)?;
-        compute_dimensions_payload(word_vars, payload_need, log_inv_rate, f0, num_trees, profile, pow_bits)
+            .ok_or(ZkBaseFoldError::Size)
     }
 
     pub fn canonical(&self) -> Result<Self, ZkBaseFoldError> {
@@ -1040,91 +1046,88 @@ impl CosetDomain {
     }
 }
 
-/// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on `dom` starting at `start_step`
-/// using the SIMD `additive_fft_chunk` kernel with L2-cache-fused tiling on the bottom rounds.
+/// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on `dom` starting at `start_step`:
+/// the transparent opening's cache-blocked encoder ([`crate::pcs::additive_fft_luts`]) with the
+/// coset's layer tables ([`CosetDomain::byte_luts`], the shift folded in).
 pub fn coset_additive_fft_gf64_at(
     coeffs: &[GF2_64],
     d: usize,
     dom: &CosetDomain,
     start_step: usize,
 ) -> Vec<GF2_64> {
-    let m = coeffs.len().trailing_zeros() as usize;
-    assert_eq!(coeffs.len(), 1 << m);
-    assert!(d >= m);
-    let n = 1usize << d;
-    let mut cur = vec![GF2_64::ZERO; n];
-    if m == 0 {
-        let c0 = coeffs[0];
-        par::for_each_chunk_mut(&mut cur, 1 << 14, |_, chunk| chunk.fill(c0));
-        return cur;
-    }
+    coset_encode_rev(&crate::pcs::bit_reversed(coeffs), d, dom, start_step)
+}
 
-    // Fuse the initial bit-reverse scatter and every bottom round whose butterfly block fits inside
-    // an L2-resident tile (`block = 2^(d - s) <= tile_len`), eliminating DRAM ping-pong passes.
-    let tile_bits = if d >= 18 { 13 } else { 12 }.min(d);
-    let tile_len = 1usize << tile_bits;
-    let s_tile_end = d - tile_bits; // fused rounds: `s` in `(s_tile_end..m).rev()`
-    let num_fused = m.saturating_sub(s_tile_end);
+/// [`coset_additive_fft_gf64_at`] of coefficients given in bit-reversed order.
+fn coset_encode_rev(coeffs_rev: &[GF2_64], d: usize, dom: &CosetDomain, start_step: usize) -> Vec<GF2_64> {
+    let m = coeffs_rev.len().trailing_zeros() as usize;
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| dom.byte_luts(start_step + s)).collect();
+    crate::pcs::additive_fft_luts(coeffs_rev, d, &luts, 0)
+}
 
-    if num_fused > 0 {
-        let luts: Vec<[[GF2_64; 256]; 4]> = (s_tile_end..m).map(|s| dom.byte_luts(start_step + s)).collect();
-        let shift = d - m;
-        let start_in_out = num_fused.is_multiple_of(2);
-        par::for_each_aligned_chunk_mut(&mut cur, tile_len, 1, |chunk_off, chunk| {
-            let mut scratch = vec![GF2_64::ZERO; tile_len];
-            for (t_idx, out_tile) in chunk.chunks_exact_mut(tile_len).enumerate() {
-                let tile_off = chunk_off + t_idx * tile_len;
-                // Choose starting buffer so the final fused round writes directly into `out_tile`.
-                let init_dst = if start_in_out { &mut *out_tile } else { &mut scratch[..] };
-                for (k, slot) in init_dst.iter_mut().enumerate() {
-                    *slot = coeffs[bit_reverse((tile_off + k) >> shift, m)];
-                }
-                let mut in_out = start_in_out;
-                for step_idx in (0..num_fused).rev() {
-                    let s = s_tile_end + step_idx;
-                    let half_bits = d - s - 1;
-                    let half = 1usize << half_bits;
-                    let half_mask = half - 1;
-                    let block = half << 1;
-                    let lut = &luts[step_idx];
-                    if in_out {
-                        crate::clmul::additive_fft_chunk(out_tile, &mut scratch, 0, half_bits, half, half_mask, block, lut);
-                    } else {
-                        crate::clmul::additive_fft_chunk(&scratch, out_tile, 0, half_bits, half, half_mask, block, lut);
-                    }
-                    in_out = !in_out;
-                }
-                debug_assert!(in_out);
-            }
-        });
-    } else {
-        par::for_each_chunk_mut(&mut cur, 1 << 14, |off, chunk| {
-            for (k, slot) in chunk.iter_mut().enumerate() {
-                *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
-            }
-        });
-    }
+/// The layers of an encoding onto `2^d` points that run in place in memory rather than in cache
+/// blocks of `2^14` words: the top `d - 14`. The opening needs `Enc(omega)` only at the opened
+/// fibers, and those layers are where the symbols it needs are few.
+const fn pruned_layers(d: usize, m: usize) -> usize {
+    let top = d.saturating_sub(14);
+    if top < m { top } else { m }
+}
 
-    let top_rounds = s_tile_end.min(m);
-    if top_rounds == 0 {
-        return cur;
+/// Limb `limb` of `Enc(v)` at the fibers `fibers` (each `w0` consecutive symbols, in order): every
+/// layer but the top [`pruned_layers`] on the whole codeword, then the top layers only at the
+/// symbols the fibers depend on (a symbol of layer `s`'s output is a butterfly of two of its input).
+fn coset_limb_fibers_of_message(v: &[BinExt], limb: usize, d: usize, dom: &CosetDomain, fibers: &[usize], w0: usize) -> Vec<GF2_64> {
+    let mut c: Vec<GF2_64> = par::map_range(v.len(), 1 << 14, |i| v[i].0[limb]);
+    let mut rev = crate::pcs::bit_reversed(&c);
+    zeroize_slice(&mut c, GF2_64::ZERO);
+    mobius_gf64(&mut rev);
+    let m = rev.len().trailing_zeros() as usize;
+    let top = pruned_layers(d, m);
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| dom.byte_luts(s)).collect();
+    let mut partial = crate::pcs::additive_fft_luts(&rev, d, &luts, top);
+    zeroize_slice(&mut rev, GF2_64::ZERO);
+    // `need[s]`: the positions of layer `s`'s output the fibers depend on (`need[top]` in `partial`).
+    let mut need: Vec<Vec<usize>> = vec![fibers.iter().flat_map(|&q| q * w0..(q + 1) * w0).collect()];
+    need[0].sort_unstable();
+    need[0].dedup();
+    let inputs = |s: usize, o: usize| {
+        let hb = d - s - 1;
+        let p = o >> 1;
+        let base = (p >> hb) << (hb + 1);
+        let j = p & ((1 << hb) - 1);
+        (base + j, base + (1 << hb) + j, j)
+    };
+    for s in 0..top {
+        let mut next: Vec<usize> = need[s].iter().flat_map(|&o| {
+            let (lo, hi, _) = inputs(s, o);
+            [lo, hi]
+        }).collect();
+        next.sort_unstable();
+        next.dedup();
+        need.push(next);
     }
-    let mut next = vec![GF2_64::ZERO; n];
-    for s in (0..top_rounds).rev() {
-        let half_bits = d - s - 1;
-        let half = 1usize << half_bits;
-        let half_mask = half - 1;
-        let block = half << 1;
-        let lut = dom.byte_luts(start_step + s);
-        let src = &cur[..];
-        let next_pairs: &mut [[GF2_64; 2]] = next.as_chunks_mut::<2>().0;
-        par::for_each_chunk_mut(next_pairs, 1 << 13, |p_start, pair_chunk| {
-            let flat: &mut [GF2_64] = pair_chunk.as_flattened_mut();
-            crate::clmul::additive_fft_chunk(src, flat, p_start, half_bits, half, half_mask, block, &lut);
-        });
-        core::mem::swap(&mut cur, &mut next);
+    let mut vals: Vec<GF2_64> = need[top].iter().map(|&p| partial[p]).collect();
+    zeroize_slice(&mut partial, GF2_64::ZERO);
+    for s in (0..top).rev() {
+        let lut = &luts[s];
+        let at = |p: usize| vals[need[s + 1].binary_search(&p).expect("a needed input")];
+        let out: Vec<GF2_64> = need[s]
+            .iter()
+            .map(|&o| {
+                let (lo, hi, j) = inputs(s, o);
+                let jb = (j as u32).to_le_bytes();
+                let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
+                let (u, w) = (at(lo), at(hi));
+                let even = u ^ (tw * w);
+                if o & 1 == 0 { even } else { even ^ w }
+            })
+            .collect();
+        zeroize_slice(&mut vals, GF2_64::ZERO);
+        vals = out;
     }
-    cur
+    let out = fibers.iter().flat_map(|&q| (q * w0..(q + 1) * w0).map(|o| vals[need[0].binary_search(&o).expect("an opened symbol")])).collect();
+    zeroize_slice(&mut vals, GF2_64::ZERO);
+    out
 }
 
 /// Evaluate `2^m` LCH novel-basis coefficients over `GF2_64` on the coset domain `dom` at step 0.
@@ -1158,10 +1161,20 @@ pub fn coset_additive_fft_ext(
 /// Limb `limb` of `Enc(v)` for a message `v` in hypercube form: the Möbius transform and the
 /// encoding both act limb by limb, so this is the encoding of the limb's coefficients.
 fn coset_limb_code_of_message(v: &[BinExt], limb: usize, d: usize, dom: &CosetDomain) -> Vec<GF2_64> {
-    let mut c: Vec<GF2_64> = v.iter().map(|x| x.0[limb]).collect();
-    mobius_gf64(&mut c);
-    let code = coset_additive_fft_gf64_at(&c, d, dom, 0);
+    let mut c: Vec<GF2_64> = par::map_range(v.len(), 1 << 14, |i| v[i].0[limb]);
+    let code = coset_code_of_message_gf64(&mut c, d, dom);
     zeroize_slice(&mut c, GF2_64::ZERO);
+    code
+}
+
+/// `Enc(v)` for a `GF2_64` message `v` in hypercube form; `v` is left holding secret-derived
+/// words for the caller to zeroize. The Möbius transform acts on every index bit alike, so it
+/// commutes with reversing the bits, and the encoder then reads its coefficients in order.
+fn coset_code_of_message_gf64(v: &mut [GF2_64], d: usize, dom: &CosetDomain) -> Vec<GF2_64> {
+    let mut rev = crate::pcs::bit_reversed(v);
+    mobius_gf64(&mut rev);
+    let code = coset_encode_rev(&rev, d, dom, 0);
+    zeroize_slice(&mut rev, GF2_64::ZERO);
     code
 }
 
@@ -1291,10 +1304,38 @@ fn hash_inner_leaf(profile: BinZkProfile, fiber: &[BinExt]) -> ZkDigest {
     }
 }
 
+/// The stage-0 mask codeword `Enc(omega)`, held interleaved (`BinExt` symbols) or limb by limb
+/// (five `GF2_64` codewords, as the commit computes them); the leaves hash the same words either way.
+#[derive(Clone, Copy)]
+enum OmegaCode<'a> {
+    Interleaved(&'a [BinExt]),
+    Limbs(&'a [Vec<GF2_64>; 5]),
+}
+
+impl OmegaCode<'_> {
+    #[inline(always)]
+    fn word(&self, i: usize, limb: usize) -> u64 {
+        match self {
+            Self::Interleaved(c) => c[i].0[limb].0,
+            Self::Limbs(c) => c[limb][i].0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Interleaved(c) => c.len(),
+            Self::Limbs(c) => c[0].len(),
+        }
+    }
+}
+
+/// Stage-0 leaves `base .. base + states.len()` (fibers of `w0` symbols of `Enc(P_M)` and `Enc(omega)`,
+/// then the salt), absorbed side by side.
 #[inline]
 fn hash_stage0_chunk_states(
     code_m: &[GF2_64],
-    code_omega: &[BinExt],
+    code_omega: OmegaCode<'_>,
+    base: usize,
     salts: &[u8],
     w0: usize,
     salt_len: usize,
@@ -1321,7 +1362,7 @@ fn hash_stage0_chunk_states(
     for u in 0..w0 {
         for limb in 0..5 {
             for k in 0..take {
-                states[k][pos] ^= code_omega[k * w0 + u].0[limb].0;
+                states[k][pos] ^= code_omega.word((base + k) * w0 + u, limb);
             }
             pos += 1;
             if pos == RATE_LANES {
@@ -1422,7 +1463,7 @@ impl ZkMerkleTree {
     fn from_stage0_leaves(
         profile: BinZkProfile,
         code_m: &[GF2_64],
-        code_omega: &[BinExt],
+        code_omega: OmegaCode<'_>,
         salts: &[u8],
         w0: usize,
         salt_len: usize,
@@ -1443,7 +1484,8 @@ impl ZkMerkleTree {
                         let base = off + i;
                         hash_stage0_chunk_states(
                             &code_m[base * w0..(base + take) * w0],
-                            &code_omega[base * w0..(base + take) * w0],
+                            code_omega,
+                            base,
                             &salts[base * salt_len..(base + take) * salt_len],
                             w0,
                             salt_len,
@@ -1467,7 +1509,8 @@ impl ZkMerkleTree {
                         let base = off + i;
                         hash_stage0_chunk_states(
                             &code_m[base * w0..(base + take) * w0],
-                            &code_omega[base * w0..(base + take) * w0],
+                            code_omega,
+                            base,
                             &salts[base * salt_len..(base + take) * salt_len],
                             w0,
                             salt_len,
@@ -2502,7 +2545,7 @@ pub fn commit_zk_basefold(
     rng.fill(&mut salts);
 
     let profile = params.profile;
-    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
+    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, OmegaCode::Interleaved(&code_omega), &salts, w0, salt_len);
     let commitment = ZkBaseFoldCommitment { profile, root: tree0.root() };
     Ok((
         commitment,
@@ -2611,6 +2654,7 @@ fn run_basefold_fold_and_inner(
     };
 
     const SC_PAIRS: usize = 1 << 11;
+    let mut trace = crate::pcs::PhaseTrace::start();
     let mut step = 0usize;
     for (stage_idx, &k_fold) in core.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
@@ -2633,10 +2677,13 @@ fn run_basefold_fold_and_inner(
             w_hyp = fold(&w_hyp, r);
             code = match first_fold.take() {
                 Some(f) => f(&p_gamma),
+                // The first fold of a stage reads the codeword the previous stage's tree holds.
+                None if code.is_empty() => coset_fold_code_ext(&inner_trees.last().expect("a stage's tree").0, step, r, dom),
                 None => coset_fold_code_ext(&code, step, r, dom),
             };
             step += 1;
         }
+        trace.lap(format_args!("zkbf open: stage {stage_idx}, {k_fold} sum-check rounds and folds"));
         if stage_idx + 1 < n_stages {
             let next_fold = core.fold_schedule[stage_idx + 1];
             let width = 1usize << next_fold;
@@ -2645,13 +2692,15 @@ fn run_basefold_fold_and_inner(
             let root = tree.root();
             driver.on_inner_root(&root);
             inner_roots.push(root);
-            inner_trees.push((code.clone(), tree, next_fold));
+            trace.lap(format_args!("zkbf open: inner tree {stage_idx}, 2^{} leaves", code.len().trailing_zeros() as usize - next_fold));
+            inner_trees.push((core::mem::take(&mut code), tree, next_fold));
         }
     }
 
     let mut final_coeffs = p_gamma;
     xor_transform_ext(&mut final_coeffs);
     let (pow_nonce, queries) = driver.on_final(core, &final_coeffs);
+    trace.lap(format_args!("zkbf open: final coefficients, grinding, queries"));
 
     // Build inner openings with known-slot elision: any offset already computed by folding the
     // previous stage's queried fibers is omitted from `missing_fibers`.
@@ -2682,6 +2731,7 @@ fn run_basefold_fold_and_inner(
         prev_q = next_q;
     }
 
+    trace.lap(format_args!("zkbf open: inner openings"));
     (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner)
 }
 
@@ -3370,6 +3420,7 @@ pub fn commit_zk_basefold_trace(
         return Err(ZkBaseFoldError::Size);
     }
 
+    let mut trace = crate::pcs::PhaseTrace::start();
     let t_trace: [GF2_64; 320] = core::array::from_fn(|_| GF2_64(rng.next_u64()));
     let r_trace = next_ext(rng);
     let mut b_trace = r_trace.square();
@@ -3399,37 +3450,35 @@ pub fn commit_zk_basefold_trace(
         *slot = GF2_64(rng.next_u64());
     }
 
+    trace.lap(format_args!("zkbf commit: P_M, 2^{} words", params.code_word_vars));
     let omega = sample_exts_bulk(n_words, rng);
+    trace.lap(format_args!("zkbf commit: omega"));
 
     // `Enc(omega)` limb by limb, then `Enc(P_M)`, so no two encodings' work buffers coexist.
     let dom = CosetDomain::new(params.d0(), params.code_word_vars, params.coset_shift);
-    let mut code_omega = vec![BinExt::ZERO; 1 << params.d0()];
-    for limb in 0..5 {
-        let mut c = coset_limb_code_of_message(&omega, limb, params.d0(), &dom);
-        par::for_each_chunk_mut(&mut code_omega, 1 << 13, |off, part| {
-            for (slot, &x) in part.iter_mut().zip(&c[off..]) {
-                slot.0[limb] = x;
-            }
-        });
-        zeroize_slice(&mut c, GF2_64::ZERO);
-    }
-    let mut coeffs_m = p_m.clone();
-    mobius_gf64(&mut coeffs_m);
-    let code_m = coset_additive_fft_gf64(&coeffs_m, params.d0(), &dom);
-    zeroize_slice(&mut coeffs_m, GF2_64::ZERO);
-    drop(coeffs_m);
+    let mut code_omega: [Vec<GF2_64>; 5] = core::array::from_fn(|limb| coset_limb_code_of_message(&omega, limb, params.d0(), &dom));
+    trace.lap(format_args!("zkbf commit: Enc(omega), 5 limbs onto 2^{} points", params.d0()));
+    let mut copy_m = p_m.clone();
+    let code_m = coset_code_of_message_gf64(&mut copy_m, params.d0(), &dom);
+    zeroize_slice(&mut copy_m, GF2_64::ZERO);
+    drop(copy_m);
+    trace.lap(format_args!("zkbf commit: Enc(P_M)"));
 
     let w0 = 1usize << params.fold_schedule[0];
     let num_fibers = code_m.len() / w0;
     let salt_len = params.salt_bytes;
     let mut salts = vec![0u8; num_fibers * salt_len];
     rng.fill(&mut salts);
+    trace.lap(format_args!("zkbf commit: salts"));
 
     let profile = params.profile;
-    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
+    let tree0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, OmegaCode::Limbs(&code_omega), &salts, w0, salt_len);
     let commitment = ZkBaseFoldCommitment { profile, root: tree0.root() };
+    trace.lap(format_args!("zkbf commit: stage-0 tree, 2^{} leaves", params.d0() - params.fold_schedule[0]));
     // `Enc(omega)` is a function of `omega`; the opening re-encodes the parts it needs.
-    zeroize_slice(&mut code_omega, BinExt::ZERO);
+    for c in &mut code_omega {
+        zeroize_slice(c, GF2_64::ZERO);
+    }
     drop(code_omega);
     Ok((
         commitment,
@@ -3460,6 +3509,7 @@ pub fn open_zk_basefold_trace(
     t: &mut BinTranscript,
 ) -> Result<ZkBaseFoldProof, ZkBaseFoldError> {
     let params = &state.params;
+    let mut trace = crate::pcs::PhaseTrace::start();
     let has_top = validate_trace_basefold_inputs(params, z, extra_queries)?;
     bind_trace_basefold_statement(params, &state.commitment, z, mu_blind, extra_queries, t);
 
@@ -3501,6 +3551,7 @@ pub fn open_zk_basefold_trace(
     }
     zeroize_slice(&mut s_vals, GF2_64::ZERO);
     t.absorb_gf64(b"zkbf-trace/u-trace", &u_trace);
+    trace.lap(format_args!("zkbf open: trace-zero values"));
 
     let delta_vec = t.challenge_exts(320);
     let delta: [BinExt; 320] = core::array::from_fn(|k| delta_vec[k]);
@@ -3522,6 +3573,7 @@ pub fn open_zk_basefold_trace(
         extra_queries,
     );
 
+    trace.lap(format_args!("zkbf open: dense weight"));
     let mask_claim = dot(&state.omega, &w_hyp);
     t.absorb_ext(b"zkbf-trace/mask-claim", &[mask_claim]);
     let gamma = sample_nonzero_ext(t);
@@ -3548,9 +3600,11 @@ pub fn open_zk_basefold_trace(
         zeroize_slice(&mut coeffs, BinExt::ZERO);
         code
     };
+    trace.lap(format_args!("zkbf open: mask claim, P^gamma"));
     let mut driver = FoldDriver::Transcript(t);
     let (fold_sumcheck, inner_roots, final_coeffs, pow_nonce, queries, inner) =
         run_basefold_fold_and_inner(params.core(), p_gamma, w_hyp, Stage0Code::Lazy(&first_fold), &dom, &mut driver);
+    trace.lap(format_args!("zkbf open: fold sum-check, inner stages, grinding, queries"));
 
     let w0 = 1usize << params.fold_schedule[0];
     let salt_len = params.salt_bytes;
@@ -3562,20 +3616,20 @@ pub fn open_zk_basefold_trace(
     }
     let mut fibers_omega = vec![BinExt::ZERO; queries.len() * w0];
     for limb in 0..5 {
-        let mut c = coset_limb_code_of_message(&state.omega, limb, params.d0(), &dom);
-        for (fiber, &q) in fibers_omega.chunks_exact_mut(w0).zip(&queries) {
-            for (slot, &x) in fiber.iter_mut().zip(&c[q * w0..(q + 1) * w0]) {
-                slot.0[limb] = x;
-            }
+        let mut c = coset_limb_fibers_of_message(&state.omega, limb, params.d0(), &dom, &queries, w0);
+        for (slot, &x) in fibers_omega.iter_mut().zip(&c) {
+            slot.0[limb] = x;
         }
         zeroize_slice(&mut c, GF2_64::ZERO);
     }
+    trace.lap(format_args!("zkbf open: stage-0 fibers of Enc(omega)"));
     let stage0 = ZkBaseFoldStage0Opening {
         fibers_m,
         fibers_omega,
         salts: opened_salts,
         siblings: state.tree0.open(&queries),
     };
+    trace.lap(format_args!("zkbf open: stage-0 siblings"));
 
     Ok(ZkBaseFoldProof {
         profile: params.profile,
@@ -4711,6 +4765,97 @@ mod tests {
     }
 
     /// (e) Concrete byte-size comparison across `bit_vars = 16, 18, 20` vs `ZK-Ligero` (`ZkTraceBitPcs`).
+    /// The coset encoder (the transparent opening's cache-blocked FFT with the coset's affine layer
+    /// tables) is the one-layer-per-pass transform on the coset, at every start step, rate and size
+    /// that exercises the in-cache layers, the three-layer passes and the single-layer tail.
+    #[test]
+    fn coset_encoder_matches_one_layer_per_pass() {
+        fn one_layer_per_pass(coeffs: &[GF2_64], d: usize, dom: &CosetDomain, start: usize) -> Vec<GF2_64> {
+            let m = coeffs.len().trailing_zeros() as usize;
+            let mut cur: Vec<GF2_64> = (0..1usize << d).map(|k| coeffs[crate::merkle::bit_reverse(k >> (d - m), m)]).collect();
+            let mut next = cur.clone();
+            for s in (0..m).rev() {
+                let half_bits = d - s - 1;
+                let half = 1usize << half_bits;
+                crate::clmul::additive_fft_chunk(&cur, &mut next, 0, half_bits, half, half - 1, half << 1, &dom.byte_luts(start + s));
+                core::mem::swap(&mut cur, &mut next);
+            }
+            cur
+        }
+        let mut rng = XofRng::from_seed([0xC0; 32]);
+        for (m, r, start) in [(0usize, 1usize, 0usize), (3, 2, 0), (6, 1, 1), (9, 3, 0), (12, 3, 1), (13, 3, 0), (15, 3, 2), (16, 1, 0), (17, 3, 0)] {
+            // The code of the `start`-times folded domain: `2^(m + r)` points of a `2^(m + r + start)` coset.
+            let d = m + r;
+            let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
+            let dom = CosetDomain::disjoint(d + start, m + start);
+            let got = coset_additive_fft_gf64_at(&coeffs, d, &dom, start);
+            assert_eq!(got, one_layer_per_pass(&coeffs, d, &dom, start), "m = {m}, rate 2^-{r}, start {start}");
+        }
+    }
+
+    /// `Enc(omega)` at the opened fibers, by the pruned top layers, is the full encoding there, for
+    /// sizes with no pruned layer, one, and several, and for fibers that share their cone.
+    #[test]
+    fn pruned_fibers_match_the_full_encoding() {
+        let mut rng = XofRng::from_seed([0xF1; 32]);
+        for (m, w0) in [(9usize, 8usize), (12, 4), (15, 8), (16, 2), (17, 8)] {
+            let d = m + 3;
+            let dom = CosetDomain::new(d, m, GF2_64::new(1u64 << d));
+            let v: Vec<BinExt> = (0..1usize << m).map(|_| next_ext(&mut rng)).collect();
+            let fibers_total = (1usize << d) / w0;
+            let mut fibers: Vec<usize> = (0..40).map(|_| (rng.next_u64() as usize) % fibers_total).collect();
+            fibers.extend([0, 1, fibers_total - 1]);
+            fibers.sort_unstable();
+            fibers.dedup();
+            for limb in [0usize, 4] {
+                let full = coset_limb_code_of_message(&v, limb, d, &dom);
+                let want: Vec<GF2_64> = fibers.iter().flat_map(|&q| full[q * w0..(q + 1) * w0].to_vec()).collect();
+                assert_eq!(coset_limb_fibers_of_message(&v, limb, d, &dom, &fibers, w0), want, "m {m} w0 {w0} limb {limb}");
+            }
+        }
+    }
+
+    /// Every table row is the calculator's schedule at its profile, first fold and size, and its
+    /// query count is the least the accounting admits there (one fewer misses).
+    #[test]
+    fn plan_table_is_the_calculators() {
+        assert!(!plan_rows::ZK_BASEFOLD_PLANS.is_empty());
+        for row in plan_rows::ZK_BASEFOLD_PLANS {
+            let pow = row.profile.grind_bits();
+            assert_eq!(best_schedule_at(row.profile, DEFAULT_LOG_INV_RATE, pow, row.fold0, row.code_word_vars), Some(row.schedule()), "{row:?}");
+            let (mca, k) = ((row.code_word_vars + DEFAULT_LOG_INV_RATE) as u64, challenge_rounds_of(row.code_word_vars, row.folds.len(), pow));
+            let t = row.profile.target();
+            assert!(accounting::hiding_meets(&t, DEFAULT_LOG_INV_RATE, pow, mca, k, row.queries), "{row:?}");
+            assert!(!accounting::hiding_meets(&t, DEFAULT_LOG_INV_RATE, pow, mca, k, row.queries - 1), "{row:?}");
+            assert_eq!(plan(row.profile, row.fold0, row.code_word_vars), Some(row));
+        }
+    }
+
+    /// The table and the calculator choose the same schedule for every payload: data halves of
+    /// `2^4 .. 2^48` words with no extras, the trace opening's auxiliary words, and the slab's
+    /// blinding prefix with mask banks up to `2^14` slots, at both profiles. The parameters built
+    /// from it are those of an explicit schedule (`canonical`).
+    #[test]
+    fn table_choice_is_the_calculators() {
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let pow = profile.grind_bits();
+            for word_vars in 4..=48usize {
+                for extra in [TRACE_AUX_WORDS, SLAB_TRACE_AUX_WORDS + 32, SLAB_TRACE_AUX_WORDS + 32 + 5 * 1090, SLAB_TRACE_AUX_WORDS + 32 + 5 * (1 << 14)] {
+                    let payload = (1usize << word_vars) + extra;
+                    let table = choose_schedule(word_vars, payload, DEFAULT_LOG_INV_RATE, profile, pow);
+                    let calc = choose_schedule_from(word_vars, payload, DEFAULT_LOG_INV_RATE, profile, |f0, m| {
+                        best_schedule_at(profile, DEFAULT_LOG_INV_RATE, pow, f0, m)
+                    });
+                    assert_eq!(table, calc, "{profile:?} word_vars {word_vars} extra {extra}");
+                }
+            }
+            for bit_vars in [13usize, 20, 28] {
+                let p = ZkBaseFoldTraceParams::new(bit_vars, 32, 1090, profile).unwrap();
+                assert_eq!(p.canonical().unwrap(), p);
+            }
+        }
+    }
+
     #[test]
     fn concrete_byte_size_comparison_vs_zk_ligero() {
         let mut rng = XofRng::from_seed([0x55; 32]);
@@ -4981,7 +5126,7 @@ mod tests {
                             &salts[j * salt_len..(j + 1) * salt_len],
                         )
                     });
-                    let batched0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, &code_omega, &salts, w0, salt_len);
+                    let batched0 = ZkMerkleTree::from_stage0_leaves(profile, &code_m, OmegaCode::Interleaved(&code_omega), &salts, w0, salt_len);
                     assert_eq!(batched0.root(), scalar0.root(), "stage0 {profile:?} w0={w0} count={count}");
 
                     let scalar_in = ZkMerkleTree::from_leaves(profile, count, |j| {

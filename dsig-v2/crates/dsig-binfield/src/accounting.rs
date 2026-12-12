@@ -24,10 +24,14 @@
 //! `slack = 1016071/10^6 >= 2^0.023`, `k` the challenge rounds. `Dsig.ConcreteSecurity.BinPcsPlan`
 //! states the same arithmetic over exact fractions and proves every table row.
 //!
-//! **The hiding openings** ([`crate::zk_basefold`], [`crate::zk_pcs`]) fold with the scalar
-//! combiner and stay at the unique-decoding radius ([`proximity_radius`]): `((1 + rho)/2)^q 2^-g`
-//! plus `[BCIKS20]` Theorem 1.4's `n / |E|`, in `f64`, through the same envelopes
-//! ([`qrom_bits`], [`classical_bits`]).
+//! **The hiding openings** ([`crate::zk_ligero`], [`crate::zk_basefold`], [`crate::zk_pcs`]) stay at
+//! the unique-decoding radius ([`proximity_radius`]): round by round `((1 + rho)/2)^t 2^-g` plus
+//! `[BCIKS20]` Theorem 1.4's `2^a / |E|` (`2^a` the code length times the combination's degree).
+//! The profiles of ZK-Ligero and ZK-BaseFold ([`HidingTarget`]) are held to their targets in exact
+//! arithmetic ([`hiding_rbr`], [`hiding_meets`], [`least_hiding_queries`]) with the transparent
+//! table's crediting rule: all `g` grinding bits classically, `floor(g / 2)` in the QROM (Grover).
+//! `Dsig.ConcreteSecurity.BinZkPlan` states the same arithmetic; `BinZkShipped` proves every
+//! shipped row. The `f64` forms ([`rbr_bits`], [`qrom_bits`], [`classical_bits`]) report bits.
 
 use core::cmp::Ordering;
 
@@ -650,16 +654,27 @@ pub fn soundness_error(p: &Proximity, word_vars: usize, queries: usize, credit: 
 
 /// Classical ROM at `t = 2^64` queries, 400-bit digests: `t eps + 4 t^2 / 2^400`.
 pub fn classical_envelope(eps: &Rat) -> Rat {
-    Rat::int(1 << 64).mul(eps).add(&Rat::new(Big::from_u128(4).shl(128), Big::pow2(400)))
+    classical_envelope_at(400, eps)
+}
+
+/// Classical ROM at `t = 2^64` queries, `digest_bits`-bit digests: `t eps + 4 t^2 / 2^digest_bits`.
+pub fn classical_envelope_at(digest_bits: u64, eps: &Rat) -> Rat {
+    Rat::int(1 << 64).mul(eps).add(&Rat::new(Big::from_u128(4).shl(128), Big::pow2(digest_bits)))
 }
 
 /// `[CDHZ25]` QROM at `t = 2^64` queries, `k` rounds, 400-bit digests:
 /// `(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^400)`.
 pub fn qrom_envelope(k: usize, eps: &Rat) -> Rat {
-    let t = Big::pow2(64);
+    qrom_envelope_at(64, k, 400, eps)
+}
+
+/// `[CDHZ25]` QROM at `t = 2^log_t` queries, `k` rounds, `digest_bits`-bit digests:
+/// `(1016071/10^6) (320 (t + k + 1)(t + k) eps + 6380 t^3 / 2^digest_bits)`.
+pub fn qrom_envelope_at(log_t: u64, k: usize, digest_bits: u64, eps: &Rat) -> Rat {
+    let t = Big::pow2(log_t);
     let tk = t.add(&Big::from_u128(k as u128));
     let pair = Big::from_u128(320).mul(&tk.add(&Big::from_u128(1))).mul(&tk);
-    let merkle = Rat::new(Big::from_u128(6380).mul(&t.pow(3)), Big::pow2(400));
+    let merkle = Rat::new(Big::from_u128(6380).mul(&t.pow(3)), Big::pow2(digest_bits));
     let slack = Rat::new(Big::from_u128(1_016_071), Big::from_u128(1_000_000));
     slack.mul(&Rat::new(pair, Big::from_u128(1)).mul(eps).add(&merkle))
 }
@@ -677,6 +692,79 @@ pub fn meets(eps: &Rat, qrom_rounds: Option<usize>) -> bool {
 pub fn least_affine_queries(p: &Proximity, credit: u32, claims: usize, qrom_rounds: Option<usize>) -> Option<usize> {
     const MAX_QUERIES: usize = 4096;
     let ok = |t: usize| meets(&rbr(p, t, credit, claims), qrom_rounds);
+    if !ok(MAX_QUERIES) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1usize, MAX_QUERIES);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    Some(hi)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The hiding openings: unique decoding, exact
+// ---------------------------------------------------------------------------------------------
+
+/// A hiding profile's target: `[CDHZ25]` QROM soundness of `qrom_bits` bits at `2^log_qrom_queries`
+/// adversary queries and classical ROM soundness of `classical_bits` bits at `2^64`, with
+/// `digest_bits`-bit Merkle digests; `pow_bits` is the profile's pre-query grinding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HidingTarget {
+    pub qrom_bits: u64,
+    pub log_qrom_queries: u64,
+    pub classical_bits: u64,
+    pub digest_bits: u64,
+    pub pow_bits: u32,
+}
+
+/// `Everyday80`: 80 QROM bits at `2^40` queries, 104 classical bits, 256-bit digests, 20 grinding bits.
+pub const EVERYDAY80: HidingTarget = HidingTarget { qrom_bits: 80, log_qrom_queries: 40, classical_bits: 104, digest_bits: 256, pow_bits: 20 };
+/// `Standard128`: 128 QROM bits at `2^64` queries, 200 classical bits, 400-bit digests, 20 grinding bits.
+pub const STANDARD128: HidingTarget = HidingTarget { qrom_bits: 128, log_qrom_queries: 64, classical_bits: 200, digest_bits: 400, pow_bits: 20 };
+
+/// The round-by-round error of `queries` queries at the unique-decoding radius of rate
+/// `2^-log_inv_rate` with `credit` grinding bits credited, and the proximity term `2^mca_log / |E|`:
+/// `((2^R + 1) / 2^(R+1))^t 2^-credit + 2^mca_log / 2^320`.
+pub fn hiding_rbr(queries: usize, log_inv_rate: usize, credit: u32, mca_log: u64) -> Rat {
+    let r = log_inv_rate as u64;
+    let query = Rat::new(
+        Big::pow2(r).add(&Big::from_u128(1)).pow(queries as u64),
+        Big::pow2((r + 1) * queries as u64 + credit as u64),
+    );
+    query.add(&Rat::new(Big::pow2(mca_log), Big::pow2(LOG_FIELD)))
+}
+
+/// Whether `queries` queries with `pow_bits` grinding bits meet `target`: the QROM envelope at
+/// `2^log_qrom_queries` and `rounds` challenge rounds with `floor(pow_bits / 2)` grinding bits
+/// credited is at most `2^-qrom_bits`, and the classical envelope with all `pow_bits` credited at
+/// most `2^-classical_bits`.
+pub fn hiding_meets(target: &HidingTarget, log_inv_rate: usize, pow_bits: u32, mca_log: u64, rounds: usize, queries: usize) -> bool {
+    let quantum = hiding_rbr(queries, log_inv_rate, pow_bits / 2, mca_log);
+    let classical = hiding_rbr(queries, log_inv_rate, pow_bits, mca_log);
+    qrom_envelope_at(target.log_qrom_queries, rounds, target.digest_bits, &quantum).le(&Rat::two_neg(target.qrom_bits))
+        && classical_envelope_at(target.digest_bits, &classical).le(&Rat::two_neg(target.classical_bits))
+}
+
+/// The least query count meeting `target` ([`hiding_meets`] is monotone in the count), searched up
+/// to 4096; `None` when the proximity term alone misses it.
+pub fn least_hiding_queries(target: &HidingTarget, log_inv_rate: usize, pow_bits: u32, mca_log: u64, rounds: usize) -> Option<usize> {
+    type Key = (HidingTarget, usize, u32, u64, usize);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Option<usize>>>> = std::sync::OnceLock::new();
+    let key = (*target, log_inv_rate, pow_bits, mca_log, rounds);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&hit) = cache.lock().expect("cache").get(&key) {
+        return hit;
+    }
+    let out = least_hiding_queries_uncached(target, log_inv_rate, pow_bits, mca_log, rounds);
+    cache.lock().expect("cache").insert(key, out);
+    out
+}
+
+fn least_hiding_queries_uncached(target: &HidingTarget, log_inv_rate: usize, pow_bits: u32, mca_log: u64, rounds: usize) -> Option<usize> {
+    const MAX_QUERIES: usize = 4096;
+    let ok = |t: usize| hiding_meets(target, log_inv_rate, pow_bits, mca_log, rounds, t);
     if !ok(MAX_QUERIES) {
         return None;
     }
@@ -769,6 +857,24 @@ mod tests {
             });
             assert_eq!(interpolation_holds(n, d, a, m, big_d), reference, "m {m} D {big_d}");
         }
+    }
+
+    /// The hiding rule against an independent reading of it: at rate `1/8`, 20 grinding bits and a
+    /// `2^25` proximity term, `Standard128` needs 307 queries (306 give 127.66 QROM bits, 297 give
+    /// 120.19: the count ZK-Ligero shipped crediting all 20 grinding bits against a quantum
+    /// adversary) and `Everyday80` 191 (80.20 bits; 190 miss).
+    #[test]
+    fn hiding_counts_at_rate_one_eighth() {
+        assert_eq!(least_hiding_queries(&STANDARD128, 3, 20, 25, 64), Some(307));
+        assert_eq!(least_hiding_queries(&EVERYDAY80, 3, 20, 25, 64), Some(191));
+        assert!(!hiding_meets(&STANDARD128, 3, 20, 25, 64, 297));
+        assert!(!hiding_meets(&STANDARD128, 3, 20, 25, 64, 306));
+        assert!(!hiding_meets(&EVERYDAY80, 3, 20, 25, 64, 190));
+        // The `f64` report agrees to within its rounding.
+        let bits = qrom_bits(rbr_bits(297, 3, 10.0, 25), 64, 64.0, 400.0);
+        assert!((bits - 120.19).abs() < 0.01, "{bits}");
+        // A proximity term above the target leaves no count.
+        assert_eq!(least_hiding_queries(&STANDARD128, 3, 20, 60, 64), None);
     }
 
     /// The least agreement is least for its search: one step lower, no interpolation pair at the

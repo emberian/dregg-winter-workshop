@@ -776,8 +776,13 @@ macro_rules! additive_fft_group_body {
         let lanes: usize = $lanes;
         let block = $half << $G;
         // `small[t][q]`: lane `i` holds `tw_t(2^t i + q)`; `tw_t(2^t j0 + 2^t i + q)` is that plus
-        // `tw_t(2^t j0)`, the twiddles being `F_2`-linear in the offset and `j0` a multiple of `lanes`.
+        // `tw_t(2^t j0) + tw_t(0)`, the twiddles being `F_2`-affine in the offset (linear on a
+        // subspace, `tw_t(0) = 0`; shifted by `tw_t(0)` on a coset) and `j0` a multiple of `lanes`.
         let mut small = [[$zero; 4]; 3];
+        let mut at_zero = [0u64; 3];
+        for t in 0..$G {
+            at_zero[t] = byte_lut_twiddle($luts[t], 0);
+        }
         for t in 0..$G {
             for q in 0..1usize << t {
                 let mut w = [0u64; $lanes];
@@ -800,7 +805,7 @@ macro_rules! additive_fft_group_body {
                 *slot = $load(src_ptr.add(base + k * $half));
             }
             for t in 0..$G {
-                let tb = byte_lut_twiddle($luts[t], j0 << t);
+                let tb = byte_lut_twiddle($luts[t], j0 << t) ^ at_zero[t];
                 let tbv = $set(&[tb; $lanes]);
                 let mut y = [$zero; 8];
                 for a in 0..n_out >> (t + 1) {
