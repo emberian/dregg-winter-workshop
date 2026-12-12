@@ -1,9 +1,15 @@
 name = "dsig_proximity"
 version = "0.1.0"
-defaultTargets = ["DsigProximity"]
+defaultTargets = ["DsigProximity", "DsigProximityArkLib"]
 
 # The opening's proximity statements over Mathlib, built on the Johnson-regime proximity results of
 # cslib-frontier (the library google-deepmind/formal-papers pins as its CS layer, Lean v4.36.0).
+# `[CWYZ26]` Theorem 4.10 itself is ArkLib's (Verified-zkEVM/ArkLib, same Lean, Mathlib and cslib
+# pins); `DsigProximity.Thm4_10` transports it, with the Johnson factor floored, to the accounting's
+# bound. No module may import both ArkLib and cslib-frontier's bivariate polynomials (`AffineLine`):
+# CompPoly (an ArkLib dependency) and cslib-frontier both declare
+# `Polynomial.Bivariate.weightedDegree`. Hence two libraries; both import the one copy of our
+# definitions (`JohnsonList`, `Remaining`), whose only cslib-frontier import is its Johnson bound.
 # `../lean` (Lean v4.37.0-rc2, Mathlib-free) cannot be required here: one Lake workspace has one
 # toolchain. `notes/proximity-lean.md` says how the two meet.
 
@@ -20,5 +26,13 @@ name = "cslib-frontier"
 git = "https://github.com/cslib-community/cslib-frontier.git"
 rev = "3edaa3ebf95cb6efbcf06b44c874b0aa74d90b6c"
 
+[[require]]
+name = "Arklib"
+git = "https://github.com/Verified-zkEVM/ArkLib"
+rev = "3470fb8379b9e195829cf3c5fb5d632792a68811"
+
 [[lean_lib]]
 name = "DsigProximity"
+
+[[lean_lib]]
+name = "DsigProximityArkLib"

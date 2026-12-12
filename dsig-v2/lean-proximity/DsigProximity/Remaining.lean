@@ -3,7 +3,7 @@ module
 public import DsigProximity.JohnsonList
 
 /-!
-# What remains: `[CWYZ26]` Theorem 4.10 at the opening's levels, stated over Mathlib
+# `[CWYZ26]` Theorem 4.10 at the opening's levels, stated over Mathlib
 
 `Dsig.Spine.CWYZ26_AffineBaseFoldSound` assumes, at every fold `j`, the paper's Theorem 4.10 with
 bound (4.13) at the level's `(n_j, d_j, A_j)` and the shape's interpolation pair `(m, D)`, in the form
@@ -16,12 +16,10 @@ agreement loss at most `1` (`F` of degree at most `d`, `G` of degree at most `d 
 `P = F + (α + β X) G`, and at most one point of the agreement set where `F ≠ f` or `G ≠ g`).
 Theorem 4.10 says at most `N` of the `q^2` pairs are exceptional.
 
-No formalization of it exists in Mathlib, in `google-deepmind/formal-papers` (PaperLib or any of
-its period repositories, as of their 2026-12-11 commits) or in cslib-frontier. Its proof
-(Lemmas 4.2, 4.3, 4.5 and 4.7, with Claims 4.8 and 4.9) needs the dimension and degree of algebraic
-sets over an algebraic closure, Bézout's inequality for a hyperplane section, the degree of the
-image closure of a rational map (`[DKT26]` Lemma A.4), and Hensel lifting with degree bounds on the
-coefficients (Lemma 3.11), none of which Mathlib has in a usable form.
+The proof is `DsigProximity.cwyz26_thm4_10` (`DsigProximity/Thm4_10.lean`): ArkLib
+(`Verified-zkEVM/ArkLib`) proves the theorem with the real Johnson factor,
+`DsigProximity/FlooredJohnson.lean` keeps the floor that (4.13) and `levelBound` use, and the
+transport to the definitions below is arithmetic.
 
 The definitions below are those of `Dsig.ConcreteSecurity.BinPcsAffine`, copied with their bodies
 unchanged.
@@ -127,9 +125,9 @@ def Exceptional (dom f g : ι → F) (d A : Nat) (α β : F) : Prop :=
 end Exceptional
 
 open Classical in
-/-- **`[CWYZ26]` Theorem 4.10 at the accounting's bound (unproved here).** Over a field of
-`q = 2^320` elements, on any injective domain of `n` points, whenever `levelBound n d A m D` is
-`some N` (`n ≤ 2^64`, `A ≤ n`, `d + 1 < B < A`, `B^2 > n (d + 1)`, `M ≥ 1` and (4.5)), at most `N`
+/-- **`[CWYZ26]` Theorem 4.10 at the accounting's bound** (proved: `cwyz26_thm4_10`). Over a
+field of `q = 2^320` elements, on any injective domain of `n` points, whenever
+`levelBound n d A m D` is `some N` (`n ≤ 2^64`, `A ≤ n`, `d + 1 < B < A`, `B^2 > n (d + 1)`, `M ≥ 1` and (4.5)), at most `N`
 of the `q^2` coefficient pairs are exceptional for any received words `f, g`. -/
 def CWYZ26_Thm4_10 : Prop :=
   ∀ (F : Type) [Field F] [Fintype F] [DecidableEq F], Fintype.card F = 2 ^ logField →
