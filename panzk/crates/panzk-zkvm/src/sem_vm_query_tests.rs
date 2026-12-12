@@ -8,7 +8,7 @@ use super::tests::prove_verify;
 use super::transcript_tests::{arena, kat, kat_case, queries, replay, sampled, tx_plan, Kat, TxPlan};
 use super::*;
 use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
-use dsig_binfield::pcs::{final_codeword, OpenedFibers, Subspaces};
+use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, RingFrobCoeffs, Subspaces};
 use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, GF2_64};
 use dsig_field::keccak::{hash_node, Digest};
 
@@ -174,6 +174,10 @@ struct Advice {
     nonce: u64,
     /// The final codeword (`final_codeword`), the table the last stage's folds are checked against.
     fcw: Vec<[u64; 5]>,
+    /// The field half's advice after it (`SemVmQueryPhase.AdvLay`): the codeword between its two
+    /// chains, the combined lanes' prefixes, `sTab`, `tTab[j mod 5]` (`j < 12`), the claims' `W`
+    /// terms, `sigma`, `P_low~(r_tail)`.
+    field: Vec<[u64; 5]>,
     /// The statement digest's words (`SemVmQueryPhase.stmtDigest`).
     stmt: [u64; 4],
 }
@@ -243,7 +247,7 @@ fn ext_words(f: &BinExt) -> [u64; 5] {
 
 /// The honest prover's advice for proof `pf` at the stage-0 list `qs`, with the folds `folds` and
 /// the final codeword `fcw`.
-fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], stmt: [u64; 4]) -> Advice {
+fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], field: Vec<[u64; 5]>, stmt: [u64; 4]) -> Advice {
     let mut stages = Vec::new();
     let mut prev: Vec<u64> = qs.to_vec();
     for (s, &(k, h, _)) in qp.stages.iter().enumerate() {
@@ -290,7 +294,7 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw:
             folds: folds[s].iter().map(fw).collect(),
         });
     }
-    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), stmt }
+    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), field, stmt }
 }
 
 /// The arena: the transcript's, then the header cells and the lists (`SemVmQueryPhase.qpHdr`).
@@ -317,11 +321,130 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
         let h = 2 * (qp.hdr + 4 * s);
         a[h..h + 8].copy_from_slice(&[st.nbase, st.next, st.nsib, p_sib, p_sym, p_q, p_l, p_f]);
     }
-    let p_fc = alloc(&mut a, &adv.fcw.iter().flat_map(|f| f.iter().copied().chain([0])).collect::<Vec<_>>());
+    let p_fc = alloc(&mut a, &adv.fcw.iter().chain(&adv.field).flat_map(|f| f.iter().copied().chain([0])).collect::<Vec<_>>());
     a[2 * (qp.hdr + 4 * n)] = adv.nonce;
     a[2 * (qp.hdr + 4 * n) + 1] = p_fc;
     a.resize(a.len() + 64, 0);
     a
+}
+
+
+fn bitrev(x: usize, bits: usize) -> usize {
+    (0..bits).fold(0, |acc, i| if (x >> i) & 1 == 1 { acc | 1 << (bits - 1 - i) } else { acc })
+}
+
+/// The final codeword after the first chain's `A = vars / 2` layers (`fcLayer`'s order), laid out
+/// as the second chain reads it (`SemVmQueryPhase.fcaSrc`): array index
+/// `τ'' + β 2^A + g 2^(A + r)` at `(β 2^A + τ'') 2^B + bitRev(g, B)`.
+fn fc_mid(p: &BinPcsParams, fin: &[BinExt], subs: &Subspaces) -> Vec<BinExt> {
+    let vars = p.final_vars + 1;
+    let df = p.final_vars + p.log_inv_rate;
+    let r = df - vars;
+    let (a, b) = (vars / 2, vars - vars / 2);
+    let n = 1usize << df;
+    let mut cur: Vec<BinExt> = (0..n)
+        .map(|i| fin.get(bitrev(i >> r, vars)).copied().unwrap_or(BinExt::ZERO))
+        .collect();
+    for li in 0..a {
+        let s = vars - 1 - li;
+        let step = p.total_folds() + s;
+        let half = 1usize << (df - s - 1);
+        let mut nxt = cur.clone();
+        for (i, x) in nxt.iter_mut().enumerate() {
+            let (base, pp) = (i / (2 * half) * (2 * half), i % (2 * half));
+            let j = pp / 2;
+            let o = cur[base + half + j];
+            let lo = cur[base + j] ^ (o * BinExt::from_gf64(subs.twiddle(step, j)));
+            *x = if pp % 2 == 0 { lo } else { lo ^ o };
+        }
+        cur = nxt;
+    }
+    let mut out = vec![BinExt::ZERO; n];
+    for (arr, &v) in cur.iter().enumerate() {
+        let (tpp, beta, g) = (arr & ((1 << a) - 1), (arr >> a) & ((1 << r) - 1), arr >> (a + r));
+        out[(((beta << a) + tpp) << b) | bitrev(g, b)] = v;
+    }
+    out
+}
+
+/// The field half's advice for proof `pf` (claims of `k`, the replay's coins `native`):
+/// `SemVmQueryPhase.AdvLay`'s tables, computed natively.
+fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>], subs: &Subspaces) -> Vec<[u64; 5]> {
+    let ext40 = |b: &[u8]| BinExt::from_bytes(b.try_into().unwrap());
+    let tf = p.total_folds();
+    let eta = ext_of(&native[0]);
+    let alpha = ext_of(&native[1]);
+    let rp: Vec<BinExt> = (0..p.word_vars)
+        .map(|t| if t < tf { ext_of(&native[2 + 2 * t]) } else { ext_of(&native[2 + 2 * tf + (t - tf)]) })
+        .collect();
+    let mut out: Vec<BinExt> = fc_mid(p, &pf.final_coeffs, subs);
+    // the combined lanes' prefixes
+    let mut c = [BinExt::ZERO; 64];
+    let mut ep = BinExt::ONE;
+    for lanes in &pf.lane_evals {
+        for u in 0..64 {
+            c[u] ^= ep * lanes[u];
+        }
+        out.extend_from_slice(&c);
+        ep *= eta;
+    }
+    // `frobCoeffs`' tables (`RingFrobCoeffs::new`)
+    let pows = powers_alpha(alpha);
+    let dx = dual_x_frob_tables();
+    let s_tab: Vec<BinExt> = (0..64)
+        .map(|a| (0..64).fold(BinExt::ZERO, |acc, u| acc ^ (pows[u] * BinExt::from_gf64(dx[a][u]))))
+        .collect();
+    let dy = dual_y_frob_tables();
+    let t_tab: Vec<BinExt> = (0..5)
+        .map(|b| {
+            let mut acc = BinExt::ZERO;
+            for v in 0..5 {
+                let mut cur = pows[64 * v];
+                for d in 0..5 {
+                    if (dy[b][v] >> d) & 1 == 1 {
+                        acc ^= cur;
+                    }
+                    cur = cur.mul_y();
+                }
+            }
+            acc
+        })
+        .collect();
+    out.extend_from_slice(&s_tab);
+    out.extend((0..12).map(|j| t_tab[j % 5]));
+    // the claims' `W` terms
+    let fc = RingFrobCoeffs::new(&pows);
+    let mut ep = BinExt::ONE;
+    for (z, _) in &k.claims {
+        let zs: Vec<BinExt> = z.chunks(40).map(ext40).collect();
+        out.push(fc.eval(&rp, &zs[6..], ep));
+        ep *= eta;
+    }
+    // `sigma`: row `k` holds bit `k` of each combined lane
+    let mut sig = BinExt::ZERO;
+    let mut ap = BinExt::ONE;
+    for kk in 0..320 {
+        let row = (0..64).fold(0u64, |w, u| w | (((c[u].0[kk / 64].0 >> (kk % 64)) & 1) << u));
+        sig ^= ap * BinExt::from_gf64(GF2_64(row));
+        ap *= alpha;
+    }
+    out.push(sig);
+    // `P_low~(r_tail) = Σ_c fin_c Π_(t ∈ c) r_t`
+    let mut v: Vec<BinExt> = pf.final_coeffs[..1 << p.final_vars].to_vec();
+    for t in 0..p.final_vars {
+        v = (0..v.len() / 2).map(|j| v[2 * j] ^ (rp[tf + t] * v[2 * j + 1])).collect();
+    }
+    out.push(v[0]);
+    out.iter().map(ext_words).collect()
+}
+
+/// The lanes of the field half's regions: the codeword's two chains, the claims, `W`, `frobCoeffs`,
+/// `sigma`, `P_low~(r_tail)` and the end (`SemVmQueryPhase.vpBook`).
+fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
+    let vars = p.final_vars + 1;
+    let r = p.log_inv_rate - 1;
+    let (a, b) = (vars / 2, vars - vars / 2);
+    [1 << (r + b), 1 << (r + a), k_claims, 40 * k_claims, 1, 5, 1 << (p.final_vars - p.final_vars.min(4)), 1]
 }
 
 /// A case of a shape: the program, the transcript's plan, the query phase's plan, the proof, its
@@ -349,7 +472,8 @@ fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option
     let folds = stage_folds(&p, &pf, &qs.s, &fc).or_else(|| honest_folds.map(<[_]>::to_vec)).expect("folds");
     let subs = Subspaces::new(p.word_vars + p.log_inv_rate, p.word_vars + 1);
     let fcw = if pf.final_coeffs.len() == (1 << p.final_vars) + 1 { final_codeword(&p, &pf.final_coeffs, &subs) } else { Vec::new() };
-    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, stmt_digest(k));
+    let field = field_advice(&p, &pf, k, &native, &subs);
+    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, field, stmt_digest(k));
     let prog = SemVmProgram::from_lean_book_bytes(sh.book).unwrap();
     Some((Run { prog, qp, tx_arena: arena(&stream, &plan, &qs), adv }, pf, qs.s))
 }
@@ -391,7 +515,7 @@ fn query_phase_accepts_the_honest_openings() {
             want.push(st.queue.len() - leaves);
             assert_eq!(st.nsib as usize, pf.openings[s].siblings.len());
         }
-        want.extend([1, 1]);
+        want.extend(field_lanes(&BinPcsParams::for_target(sh.bits, sh.target).unwrap(), pf.lane_evals.len()));
         assert_eq!(e.statement.settled_root, r.adv.stmt, "{}: the statement is the root and the claims", sh.name);
         assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
         println!("{}: leaf / climb lanes per stage {:?}", sh.name, want);
@@ -541,6 +665,35 @@ fn query_phase_final_codeword() {
     prove_verify(&weak, &w, "").unwrap();
 }
 
+/// The field half's advice is pinned: one entry of each table changed (the rest the honest
+/// advice) traps, and runs and proves under the book with every field check off. Each entry is
+/// checked by the one lane that computes it, and read only by later lanes.
+#[test]
+fn field_advice_is_pinned() {
+    let (r, pf, _) = honest(&C13);
+    let a0 = lay_out(r.tx_arena.clone(), &r.qp, &r.adv);
+    let weak = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_c13_noadvice.sembook")).unwrap();
+    let w = exec(&weak, a0);
+    assert_eq!(w.statement.outcome, SemOutcome::Ok);
+    let nfc = r.adv.fcw.len();
+    let kc = pf.lane_evals.len();
+    let comb = nfc;
+    let s_tab = comb + 64 * kc;
+    let t_tab = s_tab + 64;
+    let w_at = t_tab + 12;
+    assert_eq!(r.adv.field.len(), w_at + kc + 2);
+    for (what, i) in [("between the codeword's chains", 3), ("combined lanes", comb + 64 * (kc - 1) + 5),
+        ("sTab", s_tab + 7), ("tTab", t_tab + 9), ("W", w_at), ("sigma", w_at + kc), ("P_low", w_at + kc + 1)] {
+        let mut adv = r.adv.clone();
+        adv.field[i][1] ^= 1;
+        let a = lay_out(r.tx_arena.clone(), &r.qp, &adv);
+        assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "{what}: refused");
+        let w = exec(&weak, a);
+        assert_eq!(w.statement.outcome, SemOutcome::Ok, "{what}: without the field checks it runs");
+        prove_verify(&weak, &w, "").unwrap_or_else(|x| panic!("{what}: and proves: {x}"));
+    }
+}
+
 /// **Every known-answer case gets the model's verdict.** A case with advice of the program's
 /// layout (the proof decodes, and its fixed counts and the claims' count and lengths are the row's)
 /// runs to `Ok` exactly when `Dsig.Spine.BinPcsVerify.verifyDescriptor` accepts it; a case without
@@ -616,8 +769,8 @@ fn verifier_program_states_the_root_and_the_claims() {
     assert_ne!(e16.statement.settled_root, e.statement.settled_root);
 }
 
-/// Counts of the verifier program through the query phase at each shape (run with
-/// `--features dsig-field/opcount -- --ignored --nocapture`).
+/// Counts and times of the verifier program at each shape (`VP_SHAPES`, default `c13,c17,c22`; run
+/// with `-- --ignored --nocapture`, and `--features dsig-field/opcount` for the operation counts).
 #[test]
 #[ignore]
 fn query_phase_measure() {
@@ -626,7 +779,8 @@ fn query_phase_measure() {
         let a = snapshot();
         OPS.iter().zip(b.iter().zip(a)).map(|(op, (b, a))| format!("{op:?}={}", a - b)).collect::<Vec<_>>().join(" ")
     };
-    for sh in [&C13, &C17, &C22] {
+    let names = std::env::var("VP_SHAPES").unwrap_or_else(|_| "c13,c17,c22".into());
+    for sh in names.split(',').map(shape) {
         let (r, _, _) = honest(sh);
         let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
         let table = r.prog.assemble_plain_table(&e, false).unwrap();
@@ -645,7 +799,11 @@ fn query_phase_measure() {
         let b = snapshot();
         r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
-        println!("proof {} B (opening {} B)", proof.to_bytes().len(), proof.opening.to_bytes().len());
+        let pb = proof.to_bytes();
+        let mut dg = [0u8; 8];
+        dsig_field::keccak::turboshake256(&pb, 0x01, &mut dg);
+        println!("proof {} B (opening {} B), digest {}", pb.len(), proof.opening.to_bytes().len(),
+            dg.iter().map(|b| format!("{b:02x}")).collect::<String>());
         println!("prove ops: {ops_p}");
         println!("verify ops: {}", delta(b));
         println!("prove_ms {tp:.1} verify_ms {tv:.2}");

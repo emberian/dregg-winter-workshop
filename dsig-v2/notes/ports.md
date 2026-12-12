@@ -632,3 +632,50 @@ column and sum-check checks); `verifier_program_states_the_root_and_the_claims`.
 take one Frobenius step at a time), and a lane's compile is quadratic in its values (list
 environments). The c13 book takes about three minutes, c22 about 25; the c22 book is 13 MB
 (1.3 MB compressed).
+
+## 16. The field half as chains, and the link batch's weights (2026-12-12)
+
+Section 15's codeword and field checks were two single lanes, 8,192 and 65,536 words at c13
+(131,072 and 262,144 at c22). They are now eight regions of uniform lanes (`SemVmQueryPhase`
+sections 3 and 4): the codeword as two butterfly chains (`A = vars / 2` layers, then the rest; the
+values between them advice checked by the lane that computes them), a lane per claim (column
+check, combined-lane prefix), `W` as a chain of eight Frobenius indices per lane with
+`z^(2^i')`, `w^(2^i')` and the sum carried, `frobCoeffs` in one lane, `sigma` as a lane per limb,
+`P_low~` as a lane per 16 coefficients, and the claim chain with the end in one lane.
+
+| c13 region | words | lanes | AND rows | field rows |
+|---|---|---|---|---|
+| codeword, first chain | 512 | 16 | 304 | 8 |
+| codeword, second chain | 2,048 | 8 | 524 | 48 |
+| claims | 8,192 | 1 | 3,798 | 129 |
+| `W` | 2,048 | 40 | 428 | 82 |
+| `frobCoeffs` | 4,096 | 1 | 1,176 | 135 |
+| `sigma` | 4,096 | 5 | 1,052 | 66 |
+| `P_low~` | 1,024 | 4 | 352 | 21 |
+| end | 1,024 | 1 | 426 | 18 |
+
+**What was slow was not the width itself.** The proving time (51.7 s at c13) was the arena link's
+claim batch: `SegClaims::weights` built a dense `eq` table over the host's whole lane
+(`2^(6 + word_vars)` entries) for each of the `4 · ports` claims a host leaves, so a lane of `P`
+ports and `W` words cost `P · 64 W`: 34 s for the claims lane alone. A claim's point ends in Boolean
+coordinates (the port's word, the pointer's port), so its `eq` table is zero off one block; the
+weights now cost each claim its other coordinates' table. Proof bytes are unchanged (c13 digest
+`2c20907c679e3d22` before and after, 51,704 ms and 823 ms).
+
+Prove and verify, hbox, 8 threads, min of 3 (load 2.7 to 3.5, an orphaned process of this lane's
+earlier run using two cores), beside the hash-bound part alone (section 14):
+
+| shape | committed | prove | verify | proof | hash-bound part alone |
+|---|---|---|---|---|---|
+| c13 | 2^25 | 779 ms | 37.9 ms | 1,012,781 B | 2^24, 749 / 6.5 ms, 355,133 B |
+| c17 | 2^27 | 1,646 ms | 45.5 ms | 1,431,585 B | 2^25, 997 / 8.9 ms, 426,091 B |
+| c22 | 2^28 | 2,449 ms | 60.8 ms | 1,815,893 B | 2^26, 1,459 / 9.0 ms, 466,069 B |
+
+The proof and the verifier's time grow with the ports per lane (every port's claims are proof
+elements, whatever the lane count): the claims lane reads about 230 cells, `frobCoeffs` about 220.
+
+Books: c13 1,118,042 B (was 2,046,506), c17 1,379,233 B (5,367,544), c22 2,132,014 B
+(12,978,007), q18 1,621,932 B (8,892,175). A book's size follows its regions' AND rows (about
+75 bytes each) and field terms (about 50 bytes each): `frobCoeffs`' 4,096 constant coefficients
+(the dual table) are about 200 KB of every book, the transcript about 175 KB. Emission: 65 to
+140 s per shape, 484 s for c13 and its ten variant books (c22 was 25 minutes).
