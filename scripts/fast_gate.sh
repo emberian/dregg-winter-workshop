@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fast gate: the named quick checks that would have caught each red found on 2026-12-11
-# (sheetpan broken by a Keccak wire change, nine stale layerless-spine tests, a wrong grant test).
+# (sheetpan broken by a Keccak wire change, nine stale layerless-spine tests, a wrong grant test)
+# and since.
 # Run it from the repository root after a push, or before one:  scripts/fast_gate.sh
 #
 # It runs in the working tree, so while other agents are mid-edit a failure may be theirs.
@@ -35,6 +36,11 @@ run "lean spec lock" python3 scripts/check_lean_spec_lock.py --check
 run "compile, all targets" cargo check --all-targets \
   -p dsig-field -p dsig-binfield -p dsig-keccak-gkr -p dsig-slab -p dsig-twist -p dsig-agg \
   -p dsig-compress -p dsig-sheetpan -p panzk-zkvm -p dark-pouw
+
+# A dsig-field item used only under one feature broke this crate's default build on 2026-12-12
+# (warnings are errors) while every crate above still compiled.
+run "compile, qsag-cred without and with cap-fold" bash -c \
+  'cargo check -p qsag-cred && cargo check -p qsag-cred --features cap-fold'
 
 run "thread pool" cargo test -p dsig-field --lib -- par::
 run "opening, plan table, verifier cases" cargo test -p dsig-binfield --lib -- pcs:: pcs_plan::
