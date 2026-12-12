@@ -740,9 +740,15 @@ example for `dsig-slab`, run with `--features dsig-field/opcount`), `gather-1.tx
 
 **State.** Committed: this note; ports as rows in the pointer link (`855f02f3`, section 4.1,
 `pointer-link.md` 10); the book bound by its digest and no description absorbed by a coprocessor
-(section 4.6); rows packed by live ranges (section 4.5, `tiling.md` 7.8). Not started: static
-keyed reads, ports as rows for the other links, carried claims. The wire switch is
+(section 4.6); rows packed by live ranges (section 4.5, `tiling.md` 7.8). The keyed static read is in (item 3 below). Not
+started: the single-chain check, the arena at a public position, ports as rows for the other
+links, carried claims. The wire switch is
 `lane-switch`'s (`dsig-v2/notes/wire.md`, section 9 there); the hosted circuits are `3792139f`.
+
+**A red default target.** `panzk/lean`'s default target fails on `origin/main` `e50a0fce` in
+`PanZk.Bushel.SurfaceSyntax` (lines 1037 to 1051, "failed to synthesize") and its test
+[M, bb2 shared tree synced from `origin/main`]; its imports are Bushel's and the last change
+under `PanZk/Bushel` is the checkpoint `dc0b956d`. The `SemVm*` modules build (210 jobs).
 
 **How to measure** (hbox, `/home/hbox/lanes/dww-lane-structure`, its own source copy and target;
 scripts there). `s2-count.sh <tag>` copies the files under `s2-after/` over `src/`, builds the
@@ -779,48 +785,86 @@ come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qp
    the verifier's 881k products at `vp_c22` and grow with every cut, so they are the first
    public matrix to carry (item 5); and the lane axis's cut (the digits of each activation
    count) multiplies every region's pieces.
-3. **Static keyed reads** (section 7 item 2, section 4.2). Not started. What I read, and the
-   order I would build it in:
-   * *How a static read is compiled today.* `opLook` (`SemVmRegionsEmit` line 1878) gives a read
-     `6 + ncarry` fresh oracle words (`arg0, arg1, fuel_in, ret0, fuel_out, status, carry..`),
-     pinned to zero when the read is disabled, and the port `[en, region] ++ outs`. In Rust
-     `SemEffect::Look.oracles()` is all of them, and the executor writes each from the record it
-     reads (`perform`: `rec[2..]`); the loader requires `static_ports` to be the effects' ports.
-     So the reader learns the read lane's inputs and must check them in rows of its own, which is
-     where `staticReadsBook` checked only `arg0`.
-   * *The keyed form.* `SOp.look c src pos keys`, `keys` the reader's values for `arg0`, `arg1`
-     and every carried input. The compiler materializes `key & en` (a disabled port's words are
-     zero) and names those words in the port where the oracle words were; the oracles are
-     `fuel_in, ret0, fuel_out, status`. No row checks an input and no trap path exists: a row
-     holding another lane fails the static link. Codec: effect tag 7 carries which value words
-     are oracles, so only a book with a static read changes bytes (`static_reads.sembook`; the
-     `vp` books have none, `static 0` on every region of c13 to c27 [M]). Rust: `LookPort` splits
-     keys from oracles, `oracles()` returns the oracles, and the executor refuses a read whose
-     record's inputs are not the keys, as `TableRead` refuses a key that is not its row.
-     Lean: `Query.look` carries the inputs, `ReplyOk` asks for a derivation of `src` on those
-     inputs (`callRec`), `compile_refines` logs it, `book_sound_ports` keeps `StaticFact` and the
-     pinned inputs now come from the port.
-   * *The first test*: `staticReadsStart` with `SP.look one 1 (.row 0) [z, n, s0]`, its five
-     check rows and its `trapIf` deleted. `static_reads_forged_chain` (`sem_vm.rs` tests) must
-     then be refused by `adjacent_link` and verify under `skip_check("static")`; today it is
-     refused because the start's lane traps.
-   * *What a key cannot do.* The reader's two reads in that book (`.shift 1` and `.row 0` of the
-     chain's carried state) cannot be keyed: the state is what they read. They are section 4.2's
-     third case and need the region declared a single chain, with the check "an enabled row past
-     the first is the adjacent callee of the row before it" (`en(u + 1) & ~adjEn(u) = 0`, one
-     shift check on the host's own words). With the adjacent link, which already holds row `u`'s
-     adjacent port to row `u + 1`'s record, rows `0 .. n - 1` are then one chain and only its
-     head needs a key. Tooth: a second chain in the table (the forgery's layout).
-   * *The arena at a public position.* Of `vp_c22`'s 2,021 arena ports, 973 have the same address
-     in every lane and 686 an address affine in the lane (section 1.3). The first kind is a
-     static link with target `Row(cell)` whose source is the arena segment as a table of pair
-     records; the second needs a target `a + b u`, which `StaticTarget` (`Shift`, `Row`) does not
-     have. Neither has a pointer word, so the port's `addr` word and its pointer segment's lane
-     go (6.2M bits of pointer segments and part of the lanes' 18.7M at `vp_c22`, section 1.4).
-     I did not read `adjacent_link.rs` for whether a source record without an `en` column fits
-     its host check; that is the first thing to read.
-   * It re-emits every `vp` book (the transcript and the field half read cells at compile-time
-     offsets), so `lane-switch` must be told before the emitter runs.
+3. **Static keyed reads** (section 7 item 2, section 4.2). The keyed read is built; the
+   single-chain check and the arena at a public position are not.
+   * *Built* (2026-12-12, `lane-structure-2`). `SOp.look c src pos a0 a1 carry` (`SP.look`) is
+     the keyed read: the port holds the reader's own words of `a0`, `a1` and `carry` where the
+     record holds its inputs (materialized as a call's arguments are, no row compares them), four
+     oracle words `fuel_in, ret0, fuel_out, status`, and the fuel scan as before. `Query.look`
+     carries the inputs and `callRec` builds the record on them, so `book_sound`'s derivation of
+     an enabled keyed read is a run of the source *on those inputs*; `compile_refines`,
+     `book_sound`, `book_sound_ports` hold as stated (`sim_look`, `good_look`). The read by
+     position is `SOp.peek` (`SP.peek`, `Query.peek`): what `look` was. `LookPort.keyed` tells
+     them apart (one byte after the position in effect tag 7; Rust `LookPort::{oracle_words,
+     key_words}`, and the executor refuses a keyed read of a row whose lane ran on other
+     inputs). Instance: `tooth_static_reads_satisfiable` (the run of `staticReadsBook` with its
+     keyed read enabled), `staticReads_start_read_keyed`; tooth `tooth_keyed_read_other_lane`
+     (the chain's two rows exchanged: the obligation of the start's read fails).
+   * *The first test* [M, hbox, release, `sem_vm::tests`]. `staticReadsStart` is now
+     `SP.look one 1 (.row 0) z n [s0]`, its five check rows and its trap gone
+     (`static_reads.sembook` 6,888 to 6,351 B; the other 15 books of `allSemBookArtifacts` are
+     byte-identical). The forgery of `ports.md` 13 (`static_reads_forged_chain`: a second chain
+     from another `s0` laid out first) is refused by `adjacent_link`, with every lane's rows
+     holding and no lane trapped, and verifies with `skip_check("static")`
+     (`a_static_read_trusts_only_a_pinned_row`). Before, it was refused because the start
+     trapped.
+   * *The second forgery is still accepted* [M]. The outside review
+     (`docs/review/2026-12-12-astra/report-t2a-ports-reads.md`, finding 1) moves the called
+     *reader* instead of the source: the called source chain stays at rows `0..n`, a second
+     valid chain sits at rows `n..2n`, and the start's call (a lookup, which pins no row) lands
+     on a reader chain at rows `n..2n`, whose `.shift 1` reads see the second chain. Its
+     regression, verbatim, on `origin/main` `e50a0fce`: `prove_verify` returns `Ok` (the test
+     fails at its `expect_err`); the same after the keyed read, as it must, since the keyed read
+     pins row `0` of the source and nothing pins the reader's row. It is committed as
+     `a_reader_at_another_row_reads_a_second_chain`, which asserts the forgery verifies and
+     says what will refuse it. I agree with the report that the two verifier books have no
+     read of this class: every region of `vp_c13` to `vp_c27` has `static 0` [M, the run of
+     section 4.5], their reads are arena reads by a committed pointer and public-table reads
+     whose record carries its key.
+   * *Next: the single-chain check*, which is what refuses the second forgery (with no second
+     chain, row `j` of the source is the chain's `j`-th lane, and the reader's own check
+     `arg0 = u + 1` then holds it to row `u`). On a local shift host with `chain` set
+     (`adjacent_link.rs`, `RecordSource::Host`, `Shift(1)`), with `e(u)` bit 0 of the adjacent
+     port's `en` word and `a(v)` bit 0 of the record's `en` word: one more term
+     `mu' · a(u + 1) · (1 + e(u))` in the shift check's summand (degree 3 with `eq`, as now), so
+     one more table and one more value `E(rho)`; in the lane batch `E(rho) = sum_v S(rho, v)
+     a(v)` joins `Y` with one more power of `beta`, one more value at `rho2` and one more word
+     claim (bit 0 of the record's `en` word). It changes that host's messages, so `lane-switch`
+     must hear of it first. Lean, to prove: the defect `sum_u eq(tau, u) a(u + 1) (1 - e(u))` is
+     zero on at most `(m + 1) / |S|` of `(tau, mu')` (a multilinear in `tau`, nonzero on the cube);
+     `ChainFact tabs` in `SemVmRefine` (row `i + 1` enabled gives row `i`'s adjacent port
+     enabled), from which with `AdjFact` row `j` is the `j`-th adjacent callee of row `0`; tooth:
+     the second forgery's table. Then `SOp.peek` is allowed only of a region declared a chain
+     (refused on load), and "an unkeyed read cannot be written" is true of the language; today
+     it is true of `SOp.look` only.
+   * *The arena at a public position* is not started and needs item 4 first. I read
+     `adjacent_link.rs` whole: a host has one target for all its ports
+     (`AdjacentHost.target`), so 973 cells would be 973 hosts, each its own shift check. In
+     rows form (item 4) the target is per port: `N(pi, u) = Y(r_pi)`, and at the point the
+     source's claim is one gather over cells, `sum_p eq(pi*, p) Y(r_p)`, which the claim batch
+     already takes (`Weight::Gather`). Two things do not fit as they are: `check` requires a
+     port's first value word to be its own `en` word (what refuses an enabled port past the
+     last lane, whose record is the zero tuple), and an arena cell has no `en` column, so a
+     `Row` target needs that requirement dropped for it (a `Row` target is never past the end);
+     and the 686 addresses affine in the lane need a target `a + b u`, which `StaticTarget`
+     does not have and whose source claim is a weight of `P 2^m` terms, or one more sum-check
+     over the lanes. `PortChecks.static_link_rejects` already takes any pointer `sigma` of the
+     row, so the Lean defect is the present one over `(port, lane)` rows. Section 2's S3
+     (the layout factor from about 4.1 to about 2.7 to 3.0) is not measured.
+   * *The table encoding* (the review's `report-t2b-digest-hosted-verifier.md`, finding 1): not
+     fixed, and I did not run its regression. I read the two sides: `encodeEffect` writes a
+     table read's row count and then every row's words with no row length
+     (`SemVmRegionsEmit`, effect tag 8), and Rust reads `nrows` rows of the read's width, so a
+     ragged table and a rectangular one with the same words have one encoding. A fix that
+     keeps every shipped byte: the compiler and `estep` take the table through
+     `normTbl n` (each row cut or zero-filled to the read's width `n`), so the effect's table
+     is rectangular by construction, the stream is exactly `nrows · n` words, and a source
+     program with a ragged table means its normal form on both sides of `compile_refines`
+     (`sim_tread` and `good_tread` are generic in the table). Then Rust has nothing new to
+     refuse. A round-trip statement needs a Lean decoder of `SVB6` and `decode (encode b) = b`
+     over `compile`'s image; none exists (`SemVmBookDigest` records injectivity as unproved).
+   * The hosted ChaCha block's docstring (same report, finding 3: it says `counter >= 1` and the
+     relation is total) is untouched.
 4. **Ports as rows** for the adjacent and static links and the permutations in place: 1,565 and
    1,890 permutations and 45,419 and 114,889 products at `vp_c22` [M, `e53f56d1`]. Not started.
    The pointer link's change (`pointer-link.md` 10) is the template: a row is one port of one
@@ -831,9 +875,10 @@ come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qp
 6. `pointer_link_zk.rs` (the hiding link) still absorbs its description; it is
    `lane-hiding-design`'s file.
 
-**What blocks what.** 1 waits for the wire switch. 3 removes pointer segments and re-emits every
-`vp` book, so it follows the switch's re-emission or is agreed with `lane-switch` first; 4 is
-independent of 3 and touches only `dsig-slab`'s links and their Lean. 5 needs nothing above and
+**What blocks what.** 1 waits for the wire switch. Of 3, the single-chain check changes the
+adjacent link's messages for a chain host and nothing else; the arena at a public position needs
+4 (a target per port) and re-emits every `vp` book, so it follows the switch's re-emission or is
+agreed with `lane-switch` first; 4 touches only `dsig-slab`'s links and their Lean. 5 needs nothing above and
 is now the largest single term a cut adds to. The resume position (section 4.6) moves with 3 and
 4 for any shape whose transcript changes; rows packed by live ranges did not move it (tree 13 is
 byte-identical).

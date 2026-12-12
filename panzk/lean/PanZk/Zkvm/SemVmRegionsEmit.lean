@@ -39,13 +39,19 @@ between the region's effects, and reads every port and layout word from the arti
    kind is fixed per port by the program (`execPorts_kinds`, `hashPorts_kinds`). A region may take
    carried inputs (`SemSrc.ncarry`, words `wCarry i`), part of its record: loop state of any width
    crosses an adjacent call in the row's words.
-5. **Static reads.** A region may read a lane's record without calling it (`SOp.look`,
-   `Effect.look`, `SP.look`): the lane is row `u + s` of a source region's table for the reader's
-   row `u`, or one fixed row `r` (`StaticAt`), certified by `dsig_slab::adjacent_link`'s static
-   links. Its oracles are the record's words; an enabled read names a lane that ended with more
-   fuel than its reader has at the read (`FuelAfter`, `compile_fuel_out`): a lane that ran
-   before. To the semantics a static read is a call that spends nothing: its reply is some
-   derived record of the source region.
+5. **Static reads.** A region may read a lane's record without calling it (`Effect.look`): the
+   lane is row `u + s` of a source region's table for the reader's row `u`, or one fixed row `r`
+   (`StaticAt`), certified by `dsig_slab::adjacent_link`'s static links. An enabled read names a
+   lane that ended with more fuel than its reader has at the read (`FuelAfter`,
+   `compile_fuel_out`): a lane that ran before. Two forms. A *keyed* read (`SOp.look`, `SP.look`)
+   gives the inputs the reader means, `arg0`, `arg1` and the carried inputs: the port holds the
+   reader's own words where the record holds its inputs, its oracles are the record's
+   `fuel_in, ret0, fuel_out, status`, and to the semantics it is a call that spends nothing,
+   answered by a derived record of the source region *on those inputs*. A read *by position*
+   (`SOp.peek`, `SP.peek`) takes the whole record from the row: every word of it is an oracle, and
+   its reply is some derived record of the source region, on whatever inputs the lane at that
+   row ran with. The row names the lane the reader means only where something pins it: a keyed
+   read of the row, or the adjacent links from a row a keyed read pins.
 6. **Public tables.** A region may read a row of a table that is a constant of the program
    (`SOp.tread`, `Effect.tread`, `SP.tread`), named by a key word and checked by the same static
    link at the row its position names, against the record `(!0, j, row_j..)` (`tableRec`), which
@@ -920,19 +926,26 @@ def StaticAt.rowOf : StaticAt → Nat → Nat
 
 /-- A static read: the record `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status, carry..)`
 of a lane of region `src`, read in the reader's lane without a call. `en` is its enable, `region`
-a word pinned to `src`, `vals` the oracle words of the other seven coordinates and the carried
-inputs, `pos` the row of the source's table it is found at (`dsig_slab::adjacent_link`'s static
-links certify it; the region semantics only says it is some lane's record). -/
+a word pinned to `src`, `vals` the words of the other six coordinates and the carried inputs,
+`pos` the row of the source's table it is found at (`dsig_slab::adjacent_link`'s static links
+certify it). In a `keyed` read the words of `arg0`, `arg1` and the carried inputs are the
+reader's own values for them and the other four are oracles; in a read by position all of `vals`
+are oracles (the region semantics then only says it is some lane's record). -/
 structure LookPort where
   en : Nat
   src : Nat
   region : Nat
   vals : List Nat
   pos : StaticAt
+  keyed : Bool
   deriving DecidableEq, Repr
 
 /-- The words a static read's port holds, in the record's order. -/
 def LookPort.portVals (p : LookPort) : List Nat := [p.en, p.region] ++ p.vals
+
+/-- A static read's oracle words: `fuel_in, ret0, fuel_out, status` of a keyed read, every value
+word of a read by position. -/
+def LookPort.oracles (p : LookPort) : List Nat := if p.keyed then (p.vals.drop 2).take 4 else p.vals
 
 /-- A read of a public table: a constant of the program, rows of words, that nothing commits
 (the verifier knows it). `key` is a word of the reader that names the row, `vals` the oracle words
@@ -1002,7 +1015,7 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .mul .. => True
   | .field .. => True
   | .hashAl .. => True
-  | .look p => ∀ o ∈ p.vals, w o = 0#64
+  | .look p => ∀ o ∈ p.oracles, w o = 0#64
   | .tread p => ∀ o ∈ p.vals, w o = 0#64
   | .block .. => True
 
@@ -1046,7 +1059,7 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .mul .. => True
   | .field .. => True
   | .hashAl .. => True
-  | .look p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
+  | .look p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.oracles, w o = 0#64)
   | .tread p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
   | .block c ins outs => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = (ins.map w).getD i 0#64) ∧
       outs.map w = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
@@ -1157,10 +1170,14 @@ inductive SOp where
   /-- An aligned hash of `ins` with `nout` output words: performed in every lane, its instance the
   companion table's entry at the lane's index. -/
   | hashAl (ins : List Nat) (nout : Nat)
-  /-- A static read under condition `c` of a lane of region `src` with `ncarry` carried inputs,
-  found at `pos`: its values are the record's `arg0, arg1, fuel_in, ret0, fuel_out, status` and
-  carried inputs. -/
-  | look (c src : Nat) (pos : StaticAt) (ncarry : Nat)
+  /-- A keyed static read under condition `c`: the lane of region `src` that ran on `(a0, a1)`
+  and the carried words `carry`, found at `pos`. Its values are the record's
+  `fuel_in, ret0, fuel_out, status`. -/
+  | look (c src : Nat) (pos : StaticAt) (a0 a1 : Nat) (carry : List Nat)
+  /-- A static read by position under condition `c`: whatever lane of region `src` (with `ncarry`
+  carried inputs) is found at `pos`. Its values are the record's
+  `arg0, arg1, fuel_in, ret0, fuel_out, status` and carried inputs. -/
+  | peek (c src : Nat) (pos : StaticAt) (ncarry : Nat)
   /-- A read under condition `c` of the row of the public table `tbl` that the word `key` names,
   its `n` words; the link checks it at the row `pos` names. -/
   | tread (c key : Nat) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat)
@@ -1185,7 +1202,8 @@ def SOp.outs : SOp → Nat
   | .hashRead .. => 4
   | .hash .. => 4
   | .hashAl _ n => n
-  | .look _ _ _ n => 6 + n
+  | .look .. => 4
+  | .peek _ _ _ n => 6 + n
   | .tread _ _ _ _ n => n
   | .trap .. => 0
   | .extLin .. => 0
@@ -1870,12 +1888,12 @@ def opHashAl (ins : List WordLin) (nout : Nat) (st : RSt) : RSt :=
 /-- Values appended to the environment. -/
 def pushVals (ls : List WordLin) (st : RSt) : RSt := { st with env := st.env ++ ls }
 
-/-- A static read of a lane of region `src` with `ncarry` carried inputs: the region word pinned
+/-- A static read by position of a lane of region `src` with `ncarry` carried inputs: the region word pinned
 to `src`, `6 + ncarry` oracle words (`arg0, arg1, fuel_in, ret0, fuel_out, status, carry..`)
 pinned to `0` when the read is disabled, and one borrow scan of `fuel - fuel_out` whose borrow
 bit is the enable's: an enabled read names a lane that ended with more fuel than the reader has
 now, a lane that ran before (`FuelAfter`). Status, fuel and `ok` are unchanged. -/
-def opLook (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) : RSt :=
+def opPeek (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) : RSt :=
   let r1 := enable c st
   let r2 := materialize (WordLin.const (BitVec.ofNat 64 src)) r1.2
   let r3 := materialize r2.2.fuel r2.2
@@ -1889,7 +1907,33 @@ def opLook (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) 
                [borrowRow (WordLin.word r3.1) (WordLin.word (n + 4)) sc,
                 WordAndRow.eqLin (WordLin.shift sc (.srl 63)) (WordLin.shift r1.1.1 (.srl 63))]) ++ s.rows,
              muls := s.muls,
-             effects := [Effect.look ⟨r1.1.1, src, r2.1, outs, pos⟩] ++ s.effects }
+             effects := [Effect.look ⟨r1.1.1, src, r2.1, outs, pos, false⟩] ++ s.effects }
+
+/-- A keyed static read of the lane of region `src` that ran on `(a0, a1)` and the carried inputs
+`cs`: the region word pinned to `src`; the reader's own words of `a0`, `a1` and `cs` in the port,
+where the record holds `arg0`, `arg1` and its carried inputs; four oracle words
+(`fuel_in, ret0, fuel_out, status`) pinned to `0` when the read is disabled; and `opPeek`'s
+borrow scan of `fuel - fuel_out`. No row compares an input: the static link holds the port to
+the record at `pos`, so a lane on other inputs there fails the link. Status, fuel and `ok` are
+unchanged. -/
+def opLook (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin) (cs : List WordLin) (st : RSt) : RSt :=
+  let r1 := enable c st
+  let r2 := materialize (WordLin.const (BitVec.ofNat 64 src)) r1.2
+  let r3 := materialize a0 r2.2
+  let r4 := materialize a1 r3.2
+  let rc := matList cs r4.2
+  let r5 := materialize rc.2.fuel rc.2
+  let s := r5.2
+  let n := s.next
+  pushVals [WordLin.word n, WordLin.word (n + 1), WordLin.word (n + 2), WordLin.word (n + 3)]
+    { s with next := n + 5,
+             rows := [pinRow r1.1.2 n WordLin.zero, pinRow r1.1.2 (n + 1) WordLin.zero,
+                      pinRow r1.1.2 (n + 2) WordLin.zero, pinRow r1.1.2 (n + 3) WordLin.zero,
+                      borrowRow (WordLin.word r5.1) (WordLin.word (n + 2)) (n + 4),
+                      WordAndRow.eqLin (WordLin.shift (n + 4) (.srl 63)) (WordLin.shift r1.1.1 (.srl 63))] ++ s.rows,
+             muls := s.muls,
+             effects := [Effect.look ⟨r1.1.1, src, r2.1, [r3.1, r4.1, n, n + 1, n + 2, n + 3] ++ rc.1, pos, true⟩] ++
+               s.effects }
 
 /-- A public table read: the key committed (its word is the port's second), `n` oracle words
 pinned to `0` when the read is disabled. No fuel scan: the reply is a constant of the program, not
@@ -2181,8 +2225,8 @@ theorem good_tread (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : Stat
     exact pinRow_sat0 (hw _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, ho, rfl⟩))) hE
   · exact a6 e he
 
-theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) (hinv : Inv cost st) :
-    Inv cost (opLook c src pos ncarry st) := by
+theorem good_peek (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opPeek c src pos ncarry st) := by
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
   obtain ⟨hi2, hg2, _⟩ := materialize_spec (WordLin.const (BitVec.ofNat 64 src)) _ hi1
   obtain ⟨hi3, hg3, hf3⟩ := materialize_spec
@@ -2190,7 +2234,7 @@ theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st 
   have g := hg2.trans hg3
   have gf := (hg1.trans hg2).fuel
   have g0f := (hg1.trans g).fuel
-  unfold opLook pushVals
+  unfold opPeek pushVals
   generalize enable c st = r1 at *
   obtain ⟨⟨en, enL⟩, s1⟩ := r1
   try dsimp only at *
@@ -2209,6 +2253,7 @@ theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st 
     subst he
     refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun h1 => ?_⟩
     · have hE := en_zero hf1 g hS h0
+      replace ho : o ∈ (List.range (6 + ncarry)).map (S.next + ·) := ho
       obtain ⟨i, _, rfl⟩ := List.mem_map.mp ho
       exact pinRow_sat0 (hw _ (List.mem_append_left _ (List.mem_append_left _
         (List.mem_map.mpr ⟨_, ho, rfl⟩)))) hE
@@ -2234,6 +2279,77 @@ theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (ncarry : Nat) (st 
       show (S.fuel.eval w).toNat < _
       rw [h4, ← hfw]; exact hlt
   · exact a6 e he
+
+theorem good_look (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin) (cs : List WordLin) (st : RSt)
+    (hinv : Inv cost st) : Inv cost (opLook c src pos a0 a1 cs st) := by
+  obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
+  obtain ⟨hi2, hg2, _⟩ := materialize_spec (WordLin.const (BitVec.ofNat 64 src)) _ hi1
+  obtain ⟨hi3, hg3, _⟩ := materialize_spec a0 _ hi2
+  obtain ⟨hi4, hg4, _⟩ := materialize_spec a1 _ hi3
+  obtain ⟨hic, hgc⟩ := matList_spec cs _ hi4
+  obtain ⟨hi5, hg5, hf5⟩ := materialize_spec
+    (matList cs (materialize a1 (materialize a0 (materialize (WordLin.const (BitVec.ofNat 64 src))
+      (enable c st).2).2).2).2).2.fuel _ hic
+  have g := (((hg2.trans hg3).trans hg4).trans hgc).trans hg5
+  have gf := ((((hg1.trans hg2).trans hg3).trans hg4).trans hgc).fuel
+  have g0f := (hg1.trans g).fuel
+  unfold opLook pushVals
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize (WordLin.const (BitVec.ofNat 64 src)) s1 = r2 at *
+  obtain ⟨rw2, s2⟩ := r2
+  try dsimp only at *
+  generalize materialize a0 s2 = r3 at *
+  obtain ⟨a0w, s3⟩ := r3
+  try dsimp only at *
+  generalize materialize a1 s3 = r4 at *
+  obtain ⟨a1w, s4⟩ := r4
+  try dsimp only at *
+  generalize matList cs s4 = rc at *
+  obtain ⟨cw, sc⟩ := rc
+  try dsimp only at *
+  generalize materialize sc.fuel sc = r5 at *
+  obtain ⟨fw, S⟩ := r5
+  try dsimp only at *
+  refine ⟨hi5.1, hi5.2.1, fun w hw => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hw r (List.mem_append_right _ h)
+  obtain ⟨b1, b2, b3, b4, b5, b6⟩ := hi5.2.2 w hS
+  refine ⟨b1, b2, b3, b4, b5, fun e he => ?_⟩
+  rcases List.mem_append.mp he with he | he
+  · simp only [List.mem_singleton] at he
+    subst he
+    refine ⟨⟨enOk_of hinv hf1 hg1 (RowsSat.mono g hS), fun h0 o ho => ?_⟩, fun h1 => ?_⟩
+    · have hE := en_zero hf1 g hS h0
+      replace ho : o ∈ [S.next, S.next + 1, S.next + 2, S.next + 3] := ho
+      have hrow : (pinRow enL o WordLin.zero).Sat w := by
+        refine hw _ (List.mem_append_left _ ?_)
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at ho ⊢
+        rcases ho with rfl | rfl | rfl | rfl <;> simp
+      exact pinRow_sat0 hrow hE
+    · have hb := borrowRow_sat (hw _ (List.mem_append_left _ (by simp)) :
+        (borrowRow (WordLin.word fw) (WordLin.word (S.next + 2)) (S.next + 4)).Sat w)
+      have hb1 : w (S.next + 4) >>> 63 = 1#64 := by
+        have := (WordAndRow.sat_eqLin_iff _ _ w).mp (hw _ (List.mem_append_left _ (by simp)) :
+          (WordAndRow.eqLin (WordLin.shift (S.next + 4) (.srl 63)) (WordLin.shift en (.srl 63))).Sat w)
+        simp only [WordLin.eval_shift, eval_srl63, WordLin.eval_word] at this
+        rw [this]; show w en >>> 63 = 1#64; rw [h1]; decide
+      simp only [WordLin.eval_word] at hb
+      rw [borrow64_srl63 hb] at hb1
+      have hlt : (w fw).toNat < (w (S.next + 2)).toNat := by
+        by_cases hc : (w fw).toNat < (w (S.next + 2)).toNat
+        · exact hc
+        · simp [hc] at hb1
+      have hO : st.ok.eval w = BitVec.allOnes 64 := ((hf1.2 w (RowsSat.mono g hS)).2) (by
+        rw [← (hf1.2 w (RowsSat.mono g hS)).1]; exact h1)
+      have hsc := (hinv.2.2 w (RowsSat.mono (hg1.trans g) hS)).2.2.2.2.1 hO
+      have hfw : w fw = S.fuel.eval w := by rw [hf5 w hS, gf, ← g0f]
+      have h4 : ((([a0w, a1w, S.next, S.next + 1, S.next + 2, S.next + 3] ++ cw).map w).getD 4 0#64) =
+          w (S.next + 2) := rfl
+      refine ⟨?_, hsc.2⟩
+      show (S.fuel.eval w).toNat < _
+      rw [h4, ← hfw]; exact hlt
+  · exact b6 e he
 
 theorem good_trap_core (st s1 : RSt) (en : Nat) (enL : WordLin) (hi1 : Inv cost s1)
     (hg1 : Grow st s1) (hf1 : EnFact st en enL s1) :
@@ -2318,7 +2434,8 @@ def stepOp (st : RSt) : SOp → RSt
   | .hash c ins => opHash (val st c) (ins.map (val st)) st
   | .call c k a0 a1 cs adj => opCall (val st c) (val st k) (val st a0) (val st a1) (cs.map (val st)) adj st
   | .hashAl ins nout => opHashAl (ins.map (val st)) nout st
-  | .look c src pos n => opLook (val st c) src pos n st
+  | .look c src pos a0 a1 cs => opLook (val st c) src pos (val st a0) (val st a1) (cs.map (val st)) st
+  | .peek c src pos n => opPeek (val st c) src pos n st
   | .tread c key tbl pos n => opTread (val st c) (val st key) tbl pos n st
   | .extLin .. => st
   | .extMul .. => st
@@ -2350,7 +2467,8 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | hash c ins => exact good_hash _ _ _ h
   | call c k a0 a1 cs adj => exact good_call _ _ _ _ _ _ _ h
   | hashAl ins nout => exact good_hashAl _ _ _ h
-  | look c src pos n => exact good_look _ _ _ _ _ h
+  | look c src pos a0 a1 cs => exact good_look _ _ _ _ _ _ _ h
+  | peek c src pos n => exact good_peek _ _ _ _ _ h
   | tread c key tbl pos n => exact good_tread _ _ _ _ _ _ h
   | extLin _ _ => exact h
   | extMul _ _ => exact h
@@ -2813,10 +2931,17 @@ def callC (c callee a0 a1 : Nat) (carry : List Nat) : SP Nat := emit (.call c ca
 def callNext (c callee a0 a1 : Nat) (carry : List Nat := []) : SP Nat := emit (.call c callee a0 a1 carry true)
 /-- An aligned hash of `ins` with `nout` output words (their first id). -/
 def hashAl (ins : List Nat) (nout : Nat) : SP Nat := emit (.hashAl ins nout)
-/-- A static read under `c` of a lane of region `src` (with `ncarry` carried inputs) at `pos`:
-the values `arg0, arg1, fuel_in, ret0, fuel_out, status, carry..` of its record. -/
-def look (c src : Nat) (pos : StaticAt) (ncarry : Nat := 0) : SP (List Nat) := do
-  let a ← emit (.look c src pos ncarry)
+/-- A keyed static read under `c`: the lane of region `src` that ran on `(a0, a1)` and the carried
+words `carry`, at `pos`. The values `fuel_in, ret0, fuel_out, status` of its record. -/
+def look (c src : Nat) (pos : StaticAt) (a0 a1 : Nat) (carry : List Nat := []) : SP (List Nat) := do
+  let a ← emit (.look c src pos a0 a1 carry)
+  return (List.range 4).map (a + ·)
+/-- A static read by position under `c`: whatever lane of region `src` (with `ncarry` carried
+inputs) is at `pos`. The values `arg0, arg1, fuel_in, ret0, fuel_out, status, carry..` of its
+record. It names the lane the reader means only where the row is pinned (a keyed read of it, or
+the adjacent links from a row a keyed read pins). -/
+def peek (c src : Nat) (pos : StaticAt) (ncarry : Nat := 0) : SP (List Nat) := do
+  let a ← emit (.peek c src pos ncarry)
   return (List.range (6 + ncarry)).map (a + ·)
 /-- A read under condition `c` of the row of the public table `tbl` that the word `key` names:
 its `n` words (`n` the rows' width), checked by the link at the row `pos` names. -/
@@ -3422,18 +3547,18 @@ def digest50ClimbBook : SemBook :=
     SP.mux cont loopRet one
   { name := "digest50_climb", hashKind := .turboShake12, rootMode := .retWord, srcs := [start, chain] }
 
-/-- **Static reads** (`SP.look`). Region 1 is a chain of `n` rows carrying a state:
+/-- **Static reads** (`SP.look`, `SP.peek`). Region 1 is a chain of `n` rows carrying a state:
 `s₀ = arg1` of the start and `s_{i+1} = rotr(s_i, 7) ^ (i + 0x9e3779b97f4a7c15)`. Region 2 is a
-chain of `n` rows; row `u` reads, without a call, row `u + 1` of region 1's table (a shift across
-regions; disabled on the last row) and row `0` (a broadcast), traps unless the first read's
-`arg0` is `u + 1`, and folds `s_{u+1} ^ (s₀ << 3)` into its carried accumulator. Region 0 runs
-region 1 and then region 2, and returns the accumulator once it has read row `0` of region 1 and
-found the chain's head there, inputs `(0, n, s₀)`.
+chain of `n` rows; row `u` reads by position, without a call, row `u + 1` of region 1's table (a
+shift across regions; disabled on the last row) and row `0` (a broadcast), traps unless the first
+read's `arg0` is `u + 1`, and folds `s_{u+1} ^ (s₀ << 3)` into its carried accumulator. Region 0
+runs region 1 and then region 2, makes a keyed read of row `0` of region 1 on the chain's head
+`(0, n, s₀)`, and returns the accumulator.
 
-That last read is what makes the reader's reads mean the chain: a static read holds the record of
-*some* valid lane at its row, and region 1's lanes have free inputs (a second chain from another
-`s₀` is valid too, and the prover lays the table out). Row `0` holding the head pins it; the
-adjacent links pin rows `1 .. n - 1` to its successors. -/
+The keyed read is what makes the reader's reads mean the chain: a read by position holds the
+record of *some* valid lane at its row, and region 1's lanes have free inputs (a second chain from
+another `s₀` is valid too, and the prover lays the table out). The static link holds row `0` to
+the head's inputs; the adjacent links pin rows `1 .. n - 1` to its successors. -/
 def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let one ← SP.const 1#64
     let tblId ← SP.const 1#64
@@ -3443,14 +3568,7 @@ def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let s0 ← SP.arg1
     let _ ← SP.callC one tblId z n [s0]
     let r ← SP.callC one rdId z n [z]
-    let hd ← SP.look one 1 (.row 0) 1
-    let d0 ← SP.or (hd.getD 0 0) z
-    let d1 ← SP.xor (hd.getD 1 0) n
-    let d2 ← SP.xor (hd.getD 6 0) s0
-    let d01 ← SP.or d0 d1
-    let d ← SP.or d01 d2
-    let bad ← SP.neZero d
-    SP.trapIf bad
+    let _ ← SP.look one 1 (.row 0) z n [s0]
     return r
 
 /-- Region 1 of `staticReadsBook`: the state chain. -/
@@ -3476,8 +3594,8 @@ def staticReadsRd : SemSrc := SP.regionC 2 "static_reads_rd" 1 1 do
     let acc ← SP.carryIn 0
     let u1 ← SP.addK u 1#64
     let more ← SP.ltu u1 n
-    let nx ← SP.look more 1 (.shift 1) 1
-    let r0 ← SP.look one 1 (.row 0) 1
+    let nx ← SP.peek more 1 (.shift 1) 1
+    let r0 ← SP.peek one 1 (.row 0) 1
     let bad ← SP.xor (nx.getD 0 0) u1
     let badNz ← SP.neZero bad
     let badM ← SP.and badNz more
@@ -3546,9 +3664,10 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
   | .hashAl ins outs => pushU32List (pushU32List (ba.push 6) ins) outs
   | .look p =>
     let ba := pushU32List (pushU32s (ba.push 7) [p.en, p.src, p.region]) p.vals
-    match p.pos with
-    | .shift s => pushU32 (ba.push 0) s
-    | .row r => pushU32 (ba.push 1) r
+    let ba := match p.pos with
+      | .shift s => pushU32 (ba.push 0) s
+      | .row r => pushU32 (ba.push 1) r
+    ba.push (if p.keyed then 1 else 0)
   | .tread p =>
     let ba := pushU32List (pushU32s (ba.push 8) [p.en, p.key]) p.vals
     let ba := match p.pos with
