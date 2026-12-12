@@ -24,6 +24,7 @@ pub mod pcs_plan;
 pub mod poly;
 pub mod tower;
 pub mod transcript;
+pub mod wire;
 pub mod zk_basefold;
 pub mod zk_bitpcs;
 pub mod zk_ligero;

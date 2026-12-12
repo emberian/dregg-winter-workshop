@@ -33,6 +33,7 @@
 //!    stage before.
 
 use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
+use crate::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::par;
 
 use crate::accounting;
@@ -1058,161 +1059,90 @@ pub struct BinPcsProof {
 
 impl BinPcsProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let put_u32 = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
-        put_u32(&mut out, self.lane_evals.len());
-        for s in &self.lane_evals {
-            for e in s {
-                out.extend_from_slice(&e.to_bytes());
-            }
-        }
-        put_u32(&mut out, self.sumcheck.len());
-        for [c0, c2] in &self.sumcheck {
-            out.extend_from_slice(&c0.to_bytes());
-            out.extend_from_slice(&c2.to_bytes());
-        }
-        put_u32(&mut out, self.fold_terms.len());
-        for [e0, e1] in &self.fold_terms {
-            out.extend_from_slice(&e0.to_bytes());
-            out.extend_from_slice(&e1.to_bytes());
-        }
-        put_u32(&mut out, self.inner_roots.len());
-        for r in &self.inner_roots {
-            out.extend_from_slice(r);
-        }
-        put_u32(&mut out, self.final_coeffs.len());
-        for c in &self.final_coeffs {
-            out.extend_from_slice(&c.to_bytes());
-        }
-        put_u32(&mut out, self.openings.len());
+        let mut w = Writer::new();
+        w.count(self.lane_evals.len());
+        self.lane_evals.iter().for_each(|s| w.exts(s));
+        w.count(self.sumcheck.len());
+        self.sumcheck.iter().for_each(|c| w.exts(c));
+        w.count(self.fold_terms.len());
+        self.fold_terms.iter().for_each(|e| w.exts(e));
+        w.count(self.inner_roots.len());
+        w.digests(&self.inner_roots);
+        w.count(self.final_coeffs.len());
+        w.exts(&self.final_coeffs);
+        w.count(self.openings.len());
         for op in &self.openings {
-            put_u32(&mut out, op.base_fibers.len());
-            for v in &op.base_fibers {
-                out.extend_from_slice(&v.to_bytes());
-            }
-            put_u32(&mut out, op.ext_fibers.len());
-            for v in &op.ext_fibers {
-                out.extend_from_slice(&v.to_bytes());
-            }
-            put_u32(&mut out, op.siblings.len());
-            for s in &op.siblings {
-                out.extend_from_slice(s);
-            }
+            w.count(op.base_fibers.len());
+            w.gf64s(&op.base_fibers);
+            w.count(op.ext_fibers.len());
+            w.exts(&op.ext_fibers);
+            w.count(op.siblings.len());
+            w.digests(&op.siblings);
         }
         if self.pow_nonce != 0 {
-            out.extend_from_slice(POW_TRAILER_MAGIC);
-            out.extend_from_slice(&self.pow_nonce.to_le_bytes());
+            w.tag(POW_TRAILER_MAGIC);
+            w.word(self.pow_nonce);
         }
         if !self.canopies.is_empty() {
-            out.extend_from_slice(CANOPY_TRAILER_MAGIC);
-            put_u32(&mut out, self.canopies.len());
+            w.tag(CANOPY_TRAILER_MAGIC);
+            w.count(self.canopies.len());
             for canopy in &self.canopies {
-                put_u32(&mut out, canopy.len());
-                for d in canopy {
-                    out.extend_from_slice(d);
-                }
+                w.count(canopy.len());
+                w.digests(canopy);
             }
         }
-        out
+        w.finish()
     }
 
+    /// Every vector must fit both its protocol limit and its remaining wire footprint.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut at = 0usize;
-        let take = |n: usize, at: &mut usize| -> Option<&[u8]> {
-            let end = at.checked_add(n)?;
-            if end > bytes.len() {
-                return None;
-            }
-            let s = &bytes[*at..end];
-            *at = end;
-            Some(s)
+        let mut r = Reader::new(bytes);
+        let pairs = |r: &mut Reader<'_>, n: usize| -> Option<Vec<[BinExt; 2]>> {
+            (0..n).map(|_| Some([r.ext()?, r.ext()?])).collect()
         };
-        let u32_le = |at: &mut usize| -> Option<usize> {
-            Some(u32::from_le_bytes(take(4, at)?.try_into().ok()?) as usize)
-        };
-        let ext = |at: &mut usize| -> Option<BinExt> {
-            Some(BinExt::from_bytes(take(BIN_EXT_BYTES, at)?.try_into().ok()?))
-        };
-
-        // Every vector must fit both its protocol limit and its remaining wire footprint.
-        let count = |at: &mut usize, limit: usize, item_bytes: usize| {
-            let n = u32_le(at)?;
-            (n <= limit && n <= (bytes.len() - *at) / item_bytes).then_some(n)
-        };
-        let k_claims = count(&mut at, 1024, 64 * BIN_EXT_BYTES)?;
-        let mut lane_evals = Vec::with_capacity(k_claims);
-        for _ in 0..k_claims {
-            let mut s = [BinExt::ZERO; 64];
-            for slot in &mut s {
-                *slot = ext(&mut at)?;
-            }
-            lane_evals.push(s);
-        }
-        let n_rounds = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
-        let mut sumcheck = Vec::with_capacity(n_rounds);
-        for _ in 0..n_rounds {
-            sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
-        }
-        let n_fold = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
-        let mut fold_terms = Vec::with_capacity(n_fold);
-        for _ in 0..n_fold {
-            fold_terms.push([ext(&mut at)?, ext(&mut at)?]);
-        }
-        let n_roots = count(&mut at, 64, BIN_DIGEST_BYTES)?;
-        let mut inner_roots = Vec::with_capacity(n_roots);
-        for _ in 0..n_roots {
-            inner_roots.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
-        }
-        let n_final = count(&mut at, 4097, BIN_EXT_BYTES)?;
-        let mut final_coeffs = Vec::with_capacity(n_final);
-        for _ in 0..n_final {
-            final_coeffs.push(ext(&mut at)?);
-        }
-        let n_open = count(&mut at, 64, 3 * 4)?;
+        let k_claims = r.count_within(1024, 64 * BIN_EXT_BYTES)?;
+        let lane_evals = (0..k_claims)
+            .map(|_| r.exts(64).map(|v| <[BinExt; 64]>::try_from(v).expect("64 elements")))
+            .collect::<Option<Vec<_>>>()?;
+        let n_rounds = r.count_within(64, 2 * BIN_EXT_BYTES)?;
+        let sumcheck = pairs(&mut r, n_rounds)?;
+        let n_fold = r.count_within(64, 2 * BIN_EXT_BYTES)?;
+        let fold_terms = pairs(&mut r, n_fold)?;
+        let n_roots = r.count_within(64, BIN_DIGEST_BYTES)?;
+        let inner_roots = r.digests(n_roots)?;
+        let n_final = r.count_within(4097, BIN_EXT_BYTES)?;
+        let final_coeffs = r.exts(n_final)?;
+        let n_open = r.count_within(64, 3 * COUNT_BYTES)?;
         let mut openings = Vec::with_capacity(n_open);
         for _ in 0..n_open {
-            let nb = count(&mut at, 1 << 20, 8)?;
-            let mut base_fibers = Vec::with_capacity(nb);
-            for _ in 0..nb {
-                base_fibers.push(GF2_64::from_bytes(take(8, &mut at)?.try_into().ok()?));
-            }
-            let ne = count(&mut at, 1 << 20, BIN_EXT_BYTES)?;
-            let mut ext_fibers = Vec::with_capacity(ne);
-            for _ in 0..ne {
-                ext_fibers.push(ext(&mut at)?);
-            }
-            let ns = count(&mut at, 1 << 20, BIN_DIGEST_BYTES)?;
-            let mut siblings = Vec::with_capacity(ns);
-            for _ in 0..ns {
-                siblings.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
-            }
+            let nb = r.count_within(1 << 20, 8)?;
+            let base_fibers = r.gf64s(nb)?;
+            let ne = r.count_within(1 << 20, BIN_EXT_BYTES)?;
+            let ext_fibers = r.exts(ne)?;
+            let ns = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
+            let siblings = r.digests(ns)?;
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
         let mut pow_nonce = 0;
-        if bytes.len() - at >= 12 && &bytes[at..at + 4] == POW_TRAILER_MAGIC {
-            pow_nonce = u64::from_le_bytes(bytes[at + 4..at + 12].try_into().ok()?);
+        if r.optional_tag(POW_TRAILER_MAGIC) {
+            pow_nonce = r.word()?;
             if pow_nonce == 0 {
                 return None;
             }
-            at += 12;
         }
         let mut canopies = Vec::new();
-        if bytes.len() - at >= 4 && &bytes[at..at + 4] == CANOPY_TRAILER_MAGIC {
-            at += 4;
-            let n_stages = count(&mut at, 64, 4)?;
+        if r.optional_tag(CANOPY_TRAILER_MAGIC) {
+            let n_stages = r.count_within(64, COUNT_BYTES)?;
             if n_stages == 0 {
                 return None;
             }
             for _ in 0..n_stages {
-                let n = count(&mut at, 1 << 20, BIN_DIGEST_BYTES)?;
-                let mut canopy = Vec::with_capacity(n);
-                for _ in 0..n {
-                    canopy.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
-                }
-                canopies.push(canopy);
+                let n = r.count_within(1 << 20, BIN_DIGEST_BYTES)?;
+                canopies.push(r.digests(n)?);
             }
         }
-        (at == bytes.len()).then_some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies })
+        r.finish()?;
+        Some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies })
     }
 }
 
@@ -1570,6 +1500,50 @@ impl WordDual {
             sub = sub.wrapping_sub(low) & low;
         }
     }
+}
+
+/// What a proof that holds an opening has already bound before it (wire.md 2.3): the opening's
+/// parameters (their descriptor) and its commitment's root. Made by that proof's binding (the
+/// slab's `bind`), and handed to [`open_bound`] / [`verify_bound`] and their variants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundStatement {
+    params: BinPcsParams,
+    root: BinDigest,
+}
+
+impl BoundStatement {
+    /// Call only after absorbing `params.descriptor()` and `commitment.root` into the transcript
+    /// the opening continues.
+    pub fn new(params: &BinPcsParams, commitment: &BinCommitment) -> Self {
+        Self { params: params.clone(), root: commitment.root }
+    }
+}
+
+/// How an opening's statement enters the transcript: a bare opening binds its parameters, root
+/// and claims; an opening inside a proof binds what its [`BoundStatement`] did not.
+#[derive(Clone, Copy)]
+enum Binding<'a> {
+    Bare,
+    InProof(&'a BoundStatement),
+}
+
+/// The statement of an opening under `binding`. Inside a proof the bound parameters and root must
+/// be the opening's; the bytes absorbed are still the bare opening's (they change at the flip,
+/// wire.md 9.3).
+fn bind_statement(
+    binding: Binding<'_>,
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    if let Binding::InProof(b) = binding
+        && (b.params != *params || b.root != commitment.root)
+    {
+        return Err(BinPcsError::Shape);
+    }
+    bind_pcs_statement(params, commitment, claims, words, t)
 }
 
 fn bind_pcs_statement(
@@ -2008,7 +1982,7 @@ pub fn open(
     claims: &[(Vec<BinExt>, BinExt)],
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
-    open_inner(params, state, claims, None, OpenPow::Internal, None, t).map(|(p, _)| p)
+    open_inner(Binding::Bare, params, state, claims, None, OpenPow::Internal, None, t).map(|(p, _)| p)
 }
 
 /// [`open`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
@@ -2019,7 +1993,7 @@ pub fn open_with_words(
     words: &WordClaim,
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
-    open_inner(params, state, claims, Some(words), OpenPow::Internal, None, t).map(|(p, _)| p)
+    open_inner(Binding::Bare, params, state, claims, Some(words), OpenPow::Internal, None, t).map(|(p, _)| p)
 }
 
 /// The verifier's coins of an opening as its prover drew them: the claim-batching `eta`, the
@@ -2042,7 +2016,7 @@ pub fn open_with_coins(
     words: Option<&WordClaim>,
     t: &mut BinTranscript,
 ) -> Result<(BinPcsProof, OpeningCoins), BinPcsError> {
-    open_inner_internal(params, state, claims, words, None, t).map(|(p, _, coins)| (p, coins))
+    open_inner_internal(Binding::Bare, params, state, claims, words, None, t).map(|(p, _, coins)| (p, coins))
 }
 
 /// Open `claims` against `state`, also extracting each stage's `2^min(canopy_depth, height)`
@@ -2054,7 +2028,7 @@ pub fn open_with_canopy(
     canopy_depth: usize,
     t: &mut BinTranscript,
 ) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>), BinPcsError> {
-    open_inner(params, state, claims, None, OpenPow::Internal, Some(canopy_depth), t)
+    open_inner(Binding::Bare, params, state, claims, None, OpenPow::Internal, Some(canopy_depth), t)
 }
 
 /// Open `claims` against `state` using an external consensus PoW header/nonce (`external_pow`)
@@ -2067,7 +2041,7 @@ pub fn open_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
-    open_inner(params, state, claims, None, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
+    open_inner(Binding::Bare, params, state, claims, None, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
 }
 
 /// Open `claims` with an external consensus-PoW mining callback invoked on the exact pre-query
@@ -2079,10 +2053,43 @@ pub fn open_with_external_pow_miner(
     t: &mut BinTranscript,
     mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
 ) -> Result<(BinPcsProof, Vec<u8>), BinPcsError> {
-    open_inner_with_miner(params, state, claims, None, None, t, mine).map(|(p, ext, _)| (p, ext))
+    open_inner_with_miner(Binding::Bare, params, state, claims, None, None, t, mine).map(|(p, ext, _)| (p, ext))
+}
+
+/// [`open`] for an opening inside a proof that bound `bound` before it.
+pub fn open_bound(
+    bound: &BoundStatement,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    t: &mut BinTranscript,
+) -> Result<BinPcsProof, BinPcsError> {
+    open_inner(Binding::InProof(bound), &bound.params, state, claims, None, OpenPow::Internal, None, t).map(|(p, _)| p)
+}
+
+/// [`open_with_canopy`] for an opening inside a proof that bound `bound` before it.
+pub fn open_bound_with_canopy(
+    bound: &BoundStatement,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    canopy_depth: usize,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>), BinPcsError> {
+    open_inner(Binding::InProof(bound), &bound.params, state, claims, None, OpenPow::Internal, Some(canopy_depth), t)
+}
+
+/// [`open_with_external_pow`] for an opening inside a proof that bound `bound` before it.
+pub fn open_bound_with_external_pow(
+    bound: &BoundStatement,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    external_pow: &[u8],
+    t: &mut BinTranscript,
+) -> Result<BinPcsProof, BinPcsError> {
+    open_inner(Binding::InProof(bound), &bound.params, state, claims, None, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
 }
 
 fn open_inner(
+    binding: Binding<'_>,
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2098,13 +2105,14 @@ fn open_inner(
     let use_external = fixed.is_some();
     if use_external {
         let ext = fixed.take().unwrap();
-        open_inner_with_miner(params, state, claims, words, canopy_depth, t, |_| ext).map(|(p, _, c)| (p, c))
+        open_inner_with_miner(binding, params, state, claims, words, canopy_depth, t, |_| ext).map(|(p, _, c)| (p, c))
     } else {
-        open_inner_internal(params, state, claims, words, canopy_depth, t).map(|(p, c, _)| (p, c))
+        open_inner_internal(binding, params, state, claims, words, canopy_depth, t).map(|(p, c, _)| (p, c))
     }
 }
 
 fn open_inner_internal(
+    binding: Binding<'_>,
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2112,7 +2120,7 @@ fn open_inner_internal(
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
 ) -> Result<(BinPcsProof, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
-    open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
+    open_pre_and_post(binding, params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits > 0 {
             let nonce = t_pre.find_pow_nonce(b"binpcs/pow", pow_bits, None);
             t_pre.absorb_word(b"binpcs/pow", nonce);
@@ -2129,6 +2137,7 @@ fn open_inner_internal(
 }
 
 fn open_inner_with_miner(
+    binding: Binding<'_>,
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2138,7 +2147,7 @@ fn open_inner_with_miner(
     mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
 ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>), BinPcsError> {
     let mut mine_opt = Some(mine);
-    open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
+    open_pre_and_post(binding, params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits == 0 {
             return Err(BinPcsError::Shape);
         }
@@ -2154,6 +2163,7 @@ fn open_inner_with_miner(
 }
 
 fn open_pre_and_post(
+    binding: Binding<'_>,
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2166,7 +2176,7 @@ fn open_pre_and_post(
         return Err(BinPcsError::Shape);
     }
     let mut trace = PhaseTrace::start();
-    bind_pcs_statement(params, &state.commitment, claims, words, t)?;
+    bind_statement(binding, params, &state.commitment, claims, words, t)?;
     let n_words = 1usize << params.word_vars;
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from
@@ -2428,7 +2438,7 @@ pub fn verify(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(params, commitment, claims, None, proof, None, t)
+    verify_inner(Binding::Bare, params, commitment, claims, None, proof, None, t)
 }
 
 /// [`verify`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
@@ -2440,7 +2450,7 @@ pub fn verify_with_words(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(params, commitment, claims, Some(words), proof, None, t)
+    verify_inner(Binding::Bare, params, commitment, claims, Some(words), proof, None, t)
 }
 
 /// Verify `proof` for `claims` against `commitment` with an external consensus PoW header/nonce
@@ -2453,10 +2463,34 @@ pub fn verify_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(params, commitment, claims, None, proof, Some(external_pow), t)
+    verify_inner(Binding::Bare, params, commitment, claims, None, proof, Some(external_pow), t)
+}
+
+/// [`verify`] for an opening inside a proof that bound `bound` before it.
+pub fn verify_bound(
+    bound: &BoundStatement,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, t)
+}
+
+/// [`verify_with_external_pow`] for an opening inside a proof that bound `bound` before it.
+pub fn verify_bound_with_external_pow(
+    bound: &BoundStatement,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    proof: &BinPcsProof,
+    external_pow: &[u8],
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, Some(external_pow), t)
 }
 
 fn verify_inner(
+    binding: Binding<'_>,
     params: &BinPcsParams,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
@@ -2469,7 +2503,7 @@ fn verify_inner(
     if *params != canonical {
         return Err(BinPcsError::Shape);
     }
-    bind_pcs_statement(params, commitment, claims, words, t)?;
+    bind_statement(binding, params, commitment, claims, words, t)?;
     let total_folds = params.word_vars - params.final_vars;
     let n_stages = params.fold_schedule.len();
     if proof.lane_evals.len() != claims.len()
@@ -3145,6 +3179,32 @@ mod tests {
     /// sibling (the path), a stage-0 fiber symbol (the path and, through the folds, the final
     /// codeword); a path one sibling short and a proof of the other encoding are refused by shape
     /// and by the descriptor.
+    /// An opening inside a proof is checked against what that proof bound: another root or other
+    /// parameters are refused on both sides (wire.md 9.2, E3).
+    #[test]
+    fn a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to() {
+        let mut rng = SplitMix64::new(3304);
+        let params = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
+        let other = BinPcsParams::for_target(14, BinTarget::Classical128).unwrap();
+        let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (comm, state) = commit(&params, &words);
+        let (comm2, _) = commit(&params, &words.iter().map(|w| w ^ 1).collect::<Vec<_>>());
+        let z: Vec<BinExt> = (0..13).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let ctx = b"bound-test";
+        let bound = BoundStatement::new(&params, &comm);
+        let proof = open_bound(&bound, &state, &claims, &mut BinTranscript::new(ctx)).unwrap();
+        verify_bound(&bound, &comm, &claims, &proof, &mut BinTranscript::new(ctx)).unwrap();
+        let wrong_root = BoundStatement::new(&params, &comm2);
+        assert_eq!(open_bound(&wrong_root, &state, &claims, &mut BinTranscript::new(ctx)), Err(BinPcsError::Shape));
+        assert_eq!(verify_bound(&wrong_root, &comm, &claims, &proof, &mut BinTranscript::new(ctx)), Err(BinPcsError::Shape));
+        // The opening runs under the bound parameters: the prover's state was committed under
+        // others, and the verifier's claims do not fit them.
+        let wrong_params = BoundStatement { params: other, root: comm.root };
+        assert_eq!(open_bound(&wrong_params, &state, &claims, &mut BinTranscript::new(ctx)), Err(BinPcsError::Shape));
+        assert_eq!(verify_bound(&wrong_params, &comm, &claims, &proof, &mut BinTranscript::new(ctx)), Err(BinPcsError::Claims));
+    }
+
     #[test]
     fn canopy_paths_round_trip_and_each_refusal_is_its_check() {
         let mut rng = SplitMix64::new(3303);
