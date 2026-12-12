@@ -368,8 +368,9 @@ slot block, two axes cut at the larger extent, which the present tiling already 
 bytes of every proof of a book with field rows. A layout change, not a commitment change, but
 it moves bytes: ember's call (section 7).
 
-*Built* (2026-12-12, lane `lane-structure-2`: `672306c3` and the commit after it; `tiling.md`
-7.8). The first fix. A segment of the layout is a list of parts, each its own axes
+*Built* (2026-12-12, lane `lane-structure-2`; `tiling.md` 7.8. The layout is `672306c3`; the
+`sem_vm` side and its tests are in `dc0b956d`, a checkpoint commit of the whole working tree that
+another session made while this change was in the gate, which it then passed on `fdbacd16`). The first fix. A segment of the layout is a list of parts, each its own axes
 (`Layout::tiled_parts`, `Pad::Only`), and a region with a field block is two: the body's words
 by the lanes, and five limbs of eight words by the live slots at the block's index by the lanes.
 The body ends one past the last word below the block that a word row, the record, an effect or a
