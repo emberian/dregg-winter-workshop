@@ -59,6 +59,8 @@ const WORD_OUT_OF_RANGE: &str = "term word index out of range";
 const CODE_OUT_OF_RANGE: &str = "template code out of range";
 const STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/statement/v1";
 const TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/transcript/v1";
+/// The label under which a slab-circuit prover binds its generator to what it proves.
+const PROVER_RNG_TAG: &[u8] = b"dsig-slab/slab-circuit/prover-rng/v1";
 /// Canonical Fiat-Shamir transcript domain tag for [`LoadedSlabCircuit`] proofs.
 pub const SLAB_CIRCUIT_TRANSCRIPT_TAG: &[u8] = TRANSCRIPT_TAG;
 const MAX_ADDR_BITS: usize = 32;
@@ -883,8 +885,11 @@ impl LoadedSlabCircuit {
     }
 
     /// Populate all segment data and segment-blinding halves of `plan.layout` from a validated
-    /// `num_words`-word witness.
-    pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], rng: &mut XofRng) -> Vec<u64> {
+    /// `num_words`-word witness. `rng` is first rebound to `statement` (the
+    /// [`Self::statement_bytes`] the proof binds) and the witness, so a seed reused with another
+    /// witness draws unrelated blinds, and every coin drawn from `rng` afterwards is bound too.
+    pub fn fill_table_words(&self, plan: &SlabCircuitPlan<'_>, witness: &[u64], statement: &[u8], rng: &mut XofRng) -> Vec<u64> {
+        rng.rebind(PROVER_RNG_TAG, &[&self.digest50, statement], &[witness]);
         let mut data = vec![0u64; plan.layout.words()];
         self.fill_instance(&plan.layout, &plan.word_co, plan.mul_co.as_ref(), &plan.shout_cos, witness, &mut data, rng);
         data
@@ -1007,10 +1012,10 @@ pub fn prove_slab_circuit(
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
     circuit.check_witness(pub_io, witness)?;
     let plan = circuit.build_plan(pub_io)?;
-    let data = circuit.fill_table_words(&plan, witness, rng);
+    let statement = circuit.statement_bytes(pub_io, context);
+    let data = circuit.fill_table_words(&plan, witness, &statement, rng);
 
     let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-    let statement = circuit.statement_bytes(pub_io, context);
     let mut prover =
         ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &plan.shapes(), &statement, profile, mode, rng, &mut t)
             .map_err(SlabCircuitError::Slab)?;
@@ -1182,13 +1187,14 @@ pub fn prove_slab_circuit_batch(
         item.circuit.check_witness(item.pub_io, witness)?;
     }
     let plan = build_batch_plan(items)?;
+    let statement = batch_statement(items);
+    rng.rebind(PROVER_RNG_TAG, &[&statement], witnesses);
     let mut data = vec![0u64; plan.layout.words()];
     for ((item, witness), (word_co, mul_co, shout_cos)) in items.iter().zip(witnesses).zip(&plan.members) {
         item.circuit.fill_instance(&plan.layout, word_co, mul_co.as_ref(), shout_cos, witness, &mut data, rng);
     }
 
     let mut t = BinTranscript::new(BATCH_TRANSCRIPT_TAG);
-    let statement = batch_statement(items);
     let mut prover =
         ZkSlabProver::commit_with_mode(plan.layout.clone(), &data, &plan.shapes(), &statement, profile, mode, rng, &mut t)
             .map_err(SlabCircuitError::Slab)?;
@@ -1742,6 +1748,29 @@ mod tests {
     /// pinned circuit, and each coprocessor rejects a witness that breaks only its relation.
     /// Three instances with different public words under one commitment: one opening, and no
     /// instance can be dropped, reordered, re-contexted or given other public words.
+    /// The blinding half of the witness segment under one seed: unrelated for two witnesses
+    /// (here differing in one private word), the same for one witness; and one seed with one
+    /// witness gives one proof.
+    #[test]
+    fn slab_circuit_blinds_are_bound_to_the_witness() {
+        let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();
+        let (pub_io, w) = kat_witness();
+        let mut w_b = w.clone();
+        w_b[0] ^= 1 << 9;
+        let plan = c.build_plan(&pub_io).unwrap();
+        let st = c.statement_bytes(&pub_io, b"ctx");
+        let seg = plan.layout.word_range(plan.layout.id("words").unwrap());
+        let blinds = |wit: &[u64]| {
+            let data = c.fill_table_words(&plan, wit, &st, &mut XofRng::from_seed([0x5D; 32]));
+            data[seg.start + seg.len() / 2..seg.end].to_vec()
+        };
+        let a = blinds(&w);
+        assert_eq!(a, blinds(&w), "one seed, one witness");
+        assert!(a.iter().zip(blinds(&w_b)).all(|(x, y)| *x != y), "one seed, two witnesses: blinds shared");
+        let prove = || prove_slab_circuit(&c, &pub_io, &w, b"ctx", BinZkProfile::Everyday80, ZkPcsMode::Ligero, &mut XofRng::from_seed([0x5D; 32])).unwrap();
+        assert_eq!(prove(), prove(), "one seed, one witness: one proof");
+    }
+
     #[test]
     fn slab_circuit_batch_shares_one_opening_and_binds_every_instance() {
         let c = LoadedSlabCircuit::from_slbc_bytes(&kat_bytes()).unwrap();

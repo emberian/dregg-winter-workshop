@@ -93,6 +93,8 @@ pub const PERMUTED_CONSERVATION_K4_SLBC_SHA256: &str =
     "fdab9c915af510c758b63e05ef11c1c56267107b3d58610a48429600d8c4f060";
 
 const PROTOCOL_CONSERVATION_K4: &[u8] = b"panzk-zkvm/layerless-conservation-k4/v1";
+/// The label under which the conservation prover binds its generator to what it proves.
+const PROVER_RNG_CONSERVATION_K4: &[u8] = b"panzk-zkvm/layerless-conservation-k4/prover-rng/v1";
 const CONTEXT_PERMUTED_CONSERVATION: &[u8] = b"panzk-zkvm/layerless-permuted-conservation-k4/v1";
 const DOMAIN_SPINE_HASH: u8 = 0x1F;
 const TAG_RHO: &[u8] = b"RHO";
@@ -1338,6 +1340,13 @@ fn conservation_k4_statement_bytes(
     stmt
 }
 
+/// The conservation prover's generator: keyed on `seed`, the statement and the solved witness,
+/// so a seed reused with other legs draws unrelated blinds, and one seed with one turn gives
+/// one proof. The permuted, batched and `SLBZ` provers bind theirs in `dsig_slab::slab_circuit`.
+fn conservation_k4_rng(seed: [u8; 32], stmt: &[u8], witness: &[u64]) -> XofRng {
+    XofRng::bound(seed, PROVER_RNG_CONSERVATION_K4, &[stmt], &[witness])
+}
+
 /// Prove a sorted `K = 4` conservation turn directly on Lean's pinned `conservation_k4.wprog`.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_conservation_k4_proof(
@@ -1368,15 +1377,15 @@ pub fn prove_conservation_k4_proof(
     let wiring = build_conservation_k4_wiring(&layout, &co, bundle, &inputs);
     let wiring_zk = WiringZk(&wiring);
 
-    let mut rng = XofRng::from_seed(seed);
+    let stmt =
+        conservation_k4_statement_bytes(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era, &inputs);
+    let mut rng = conservation_k4_rng(seed, &stmt, &witness);
     let mut data = vec![0u64; layout.words()];
     co.fill(&layout, &witness, &mut data, &mut rng);
     let shapes = vec![
         ZkCoProver::mask_degrees(&co, &layout),
         ZkCoProver::mask_degrees(&wiring_zk, &layout),
     ];
-    let stmt =
-        conservation_k4_statement_bytes(&anchor_tct_root, era_idx, bucket, nfs, cms, expiry_era, &inputs);
     let mut tp = BinTranscript::new(PROTOCOL_CONSERVATION_K4);
     let mut sp = ZkSlabProver::commit_with_mode(
         layout, &data, &shapes, &stmt, profile, mode, &mut rng, &mut tp,
@@ -5875,5 +5884,38 @@ mod tests {
             })
         );
         assert_eq!(host.state(), &snap);
+    }
+
+    /// The conservation prover's coins under one seed: two turns (other amounts, so another
+    /// witness and statement) draw unrelated blinds from the first draw on, one turn the same;
+    /// and one seed with one turn gives one proof.
+    #[test]
+    fn conservation_k4_blinds_are_bound_to_the_turn() {
+        let (anchor, nfs, cms) = ([3u8; 50], vec![[4u8; 50]], vec![[5u8; 50], [6u8; 50]]);
+        let legs = |x: u64| {
+            [
+                ConservationK4Leg { asset: NATIVE_ASSET, amount: 50 + x, is_output: false, same_next: true },
+                ConservationK4Leg { asset: NATIVE_ASSET, amount: 40 + x, is_output: true, same_next: false },
+                ConservationK4Leg { asset: 9, amount: 100, is_output: false, same_next: true },
+                ConservationK4Leg { asset: 9, amount: 100, is_output: true, same_next: false },
+            ]
+        };
+        let draws = |x: u64| {
+            let inputs = ConservationK4Proof::input_words(NATIVE_ASSET, 10, &legs(x));
+            let witness = solve_causal_lean_wprg_witness(pinned_conservation_k4_bundle().unwrap(), &inputs).unwrap();
+            let stmt = conservation_k4_statement_bytes(&anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, &inputs);
+            let mut r = conservation_k4_rng([0x10; 32], &stmt, &witness);
+            (0..8).map(|_| r.next_u64()).collect::<Vec<_>>()
+        };
+        assert_eq!(draws(0), draws(0));
+        assert!(draws(0).iter().zip(draws(5)).all(|(a, b)| *a != b), "blinds shared across turns");
+        let prove = || {
+            prove_conservation_k4_proof(
+                anchor, 1, EnvelopeBucket::Small, &nfs, &cms, None, NATIVE_ASSET, 10, legs(0),
+                BinZkProfile::Everyday80, ZkPcsMode::Ligero, [0x10; 32],
+            )
+            .unwrap()
+        };
+        assert_eq!(prove(), prove(), "one seed, one turn: one proof");
     }
 }
