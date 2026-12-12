@@ -9,6 +9,7 @@
 //! 4. the lane reduction, ending at the lane point.
 
 use dsig_binfield::poly::{eq_table, mle_eval};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::sumcheck::{bind, encode_round_evals};
 use dsig_field::{Field, par};
@@ -119,14 +120,18 @@ impl TwistProof {
     /// The proof as a string of field elements; its shape is fixed by the parameters. (The
     /// test-only `weak_init_eval` of a weakened variant is not part of the encoding.)
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.elements().iter().flat_map(|e| e.to_bytes()).collect()
+        let mut w = Writer::new();
+        w.exts(&self.elements());
+        w.finish()
     }
 
     pub fn from_bytes(params: &TwistParams, bytes: &[u8]) -> Option<Self> {
         if !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
             return None;
         }
-        let mut it = bytes.chunks_exact(BIN_EXT_BYTES).map(|c| E::from_bytes(c.try_into().expect("chunk width")));
+        let mut r = Reader::new(bytes);
+        let mut it = r.exts(bytes.len() / BIN_EXT_BYTES)?.into_iter();
+        r.finish()?;
         let (d, wide) = (params.d(), params.wide_columns().len());
         let mut take = |n: usize| -> Option<Vec<E>> { (0..n).map(|_| it.next()).collect() };
         let word_evals: [E; 3] = take(3)?.try_into().ok()?;
