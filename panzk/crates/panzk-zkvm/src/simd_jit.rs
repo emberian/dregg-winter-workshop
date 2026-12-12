@@ -713,6 +713,7 @@ impl CompiledWordWitness {
     /// Lane `l` is written to `out_segment_words[l * lane_stride .. l * lane_stride + word_count]`,
     /// with padding words `word_count..lane_stride` zeroed. Uses explicit AVX2 4x64-bit on
     /// `x86_64`, ARM64 2x64-bit on `aarch64`, and a portable 4-lane SoA fallback elsewhere.
+    /// The lanes are independent: runs of whole 4-lane groups go to the worker pool.
     pub fn eval_batch(&self, inputs_by_lane: &[&[u64]], out_segment_words: &mut [u64]) {
         let num_lanes = inputs_by_lane.len();
         let stride = self.lane_stride;
@@ -723,6 +724,15 @@ impl CompiledWordWitness {
         if num_lanes == 0 {
             return;
         }
+        // At least 64 lanes per task.
+        dsig_field::par::for_each_aligned_chunk_mut(&mut out_segment_words[..num_lanes * stride], 4 * stride, 16, |off, out| {
+            let l0 = off / stride;
+            self.eval_batch_on_thread(&inputs_by_lane[l0..l0 + out.len() / stride], out);
+        });
+    }
+
+    /// [`Self::eval_batch`] on the calling thread alone.
+    fn eval_batch_on_thread(&self, inputs_by_lane: &[&[u64]], out_segment_words: &mut [u64]) {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2") {

@@ -1278,6 +1278,46 @@ impl WordSystem {
         }
     }
 
+    /// `(A, B, C)` of every lane of a flat system, lane `l` at rows `l << row_vars ..` of each
+    /// output (`2^row_vars >= num_rows()`; padding rows zero): lane `l` reads
+    /// `seg_words[l * lane_stride ..]`. Batches of 64 lanes ([`Self::eval_lanes_64`]) run in
+    /// parallel, each writing its own lanes' rows.
+    pub fn eval_lane_rows(&self, seg_words: &[u64], lane_stride: usize, num_lanes: usize, row_vars: usize) -> [Vec<u64>; 3] {
+        let m = self.num_rows();
+        assert!(m <= 1 << row_vars, "rows past the padded row count");
+        let total = num_lanes << row_vars;
+        let (mut a, mut b, mut c) = (vec![0u64; total], vec![0u64; total], vec![0u64; total]);
+        if m == 0 || num_lanes == 0 {
+            return [a, b, c];
+        }
+        let span = 64 << row_vars;
+        let mut jobs: Vec<(&mut [u64], &mut [u64], &mut [u64])> =
+            a.chunks_mut(span).zip(b.chunks_mut(span)).zip(c.chunks_mut(span)).map(|((x, y), z)| (x, y, z)).collect();
+        par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
+            let (mut ba, mut bb, mut bc) = (vec![0u64; 64 * m], vec![0u64; 64 * m], vec![0u64; 64 * m]);
+            for (j, (oa, ob, oc)) in part.iter_mut().enumerate() {
+                let l0 = 64 * (first + j);
+                let take = (num_lanes - l0).min(64);
+                self.eval_lanes_64(
+                    &seg_words[l0 * lane_stride..(l0 + take) * lane_stride],
+                    lane_stride,
+                    take,
+                    &mut ba[..take * m],
+                    &mut bb[..take * m],
+                    &mut bc[..take * m],
+                );
+                for k in 0..take {
+                    let (dst, src) = (k << row_vars, k * m);
+                    oa[dst..dst + m].copy_from_slice(&ba[src..src + m]);
+                    ob[dst..dst + m].copy_from_slice(&bb[src..src + m]);
+                    oc[dst..dst + m].copy_from_slice(&bc[src..src + m]);
+                }
+            }
+        });
+        drop(jobs);
+        [a, b, c]
+    }
+
     /// Evaluate a straight-line witness system in place: for each row `i` where `C` contains a unique
     /// `ShiftOp::Id` destination word `dst` strictly greater than every word referenced in `A`, `B`,
     /// and the rest of `C`, sets `words[dst] = (A & B) ^ C_rest`. Returns whether every row holds.
@@ -3077,14 +3117,15 @@ fn unpack_rows(
     let e6 = dot(&eq6, &eq_table(tau_j));
     let lut = crate::bit_stream::ByteLut::new(eq6.as_slice().try_into().expect("six bound variables"));
     let rows = a_words.len();
-    let mut e = vec![BinExt::ZERO; rows];
     let e_live = e_rows.len().min(rows);
-    par::for_each_chunk_mut(&mut e[..e_live], 1 << 12, |off, chunk| {
-        scale_slice(e6, &e_rows[off..off + chunk.len()], chunk);
+    let e = par::fill_vec(rows, BinExt::ZERO, 1 << 12, |off, chunk| {
+        let live = e_live.saturating_sub(off).min(chunk.len());
+        if live > 0 {
+            scale_slice(e6, &e_rows[off..off + live], &mut chunk[..live]);
+        }
     });
     let side = |words: &[u64]| -> Vec<BinExt> {
-        let mut out = vec![BinExt::ZERO; words.len()];
-        par::for_each_chunk_mut(&mut out, 1 << 12, |off, part| {
+        par::fill_vec(words.len(), BinExt::ZERO, 1 << 12, |off, part| {
             let ws = &words[off..off + part.len()];
             let mut i = 0usize;
             while i + 8 <= part.len() {
@@ -3100,8 +3141,7 @@ fn unpack_rows(
                 }
                 i += 1;
             }
-        });
-        out
+        })
     };
     [e, side(a_words), side(b_words), side(c_words)]
 }
@@ -3843,36 +3883,9 @@ impl CoProver for SimdWordAndCo<'_> {
         let num_lanes = 1usize << lv;
         let m = self.system.num_rows();
 
-        // Evaluate `(A, B, C)` across all `B = 2^lane_vars` lanes in cache-friendly 64-lane batches.
+        // `(A, B, C)` across all `2^lane_vars` lanes, in 64-lane batches.
         let total_row_words = num_lanes << rv;
-        let mut a_words = vec![0u64; total_row_words];
-        let mut b_words = vec![0u64; total_row_words];
-        let mut c_words = vec![0u64; total_row_words];
-        let mut batch_a = vec![0u64; 64 * m];
-        let mut batch_b = vec![0u64; 64 * m];
-        let mut batch_c = vec![0u64; 64 * m];
-        let mut l0 = 0usize;
-        while l0 < num_lanes {
-            let take = (num_lanes - l0).min(64);
-            let slice_start = l0 * lane_stride;
-            let slice_end = (l0 + take) * lane_stride;
-            self.system.eval_lanes_64(
-                &seg_words[slice_start..slice_end],
-                lane_stride,
-                take,
-                &mut batch_a[..take * m],
-                &mut batch_b[..take * m],
-                &mut batch_c[..take * m],
-            );
-            for k in 0..take {
-                let dst_off = (l0 + k) << rv;
-                let src_off = k * m;
-                a_words[dst_off..dst_off + m].copy_from_slice(&batch_a[src_off..src_off + m]);
-                b_words[dst_off..dst_off + m].copy_from_slice(&batch_b[src_off..src_off + m]);
-                c_words[dst_off..dst_off + m].copy_from_slice(&batch_c[src_off..src_off + m]);
-            }
-            l0 += take;
-        }
+        let [a_words, b_words, c_words] = self.system.eval_lane_rows(seg_words, lane_stride, num_lanes, rv);
 
         // The weight is `eq(tau_j, j) eq(tau_i, i) eq(tau_l, l)` on the system's rows of every lane
         // and zero on padding rows.
@@ -4242,40 +4255,7 @@ impl CoProver for RaggedSimdWordAndCo<'_> {
             let lv = r.lane_vars;
             let lane_stride = 1usize << wv;
             let num_lanes = 1usize << lv;
-            let m_rows = r.system.num_rows();
-            let total_row_words = num_lanes << rv;
-
-            let mut a_words = vec![0u64; total_row_words];
-            let mut b_words = vec![0u64; total_row_words];
-            let mut c_words = vec![0u64; total_row_words];
-            if m_rows > 0 {
-                let batch_cap = num_lanes.min(64);
-                let mut batch_a = vec![0u64; batch_cap * m_rows];
-                let mut batch_b = vec![0u64; batch_cap * m_rows];
-                let mut batch_c = vec![0u64; batch_cap * m_rows];
-                let mut l0 = 0usize;
-                while l0 < num_lanes {
-                    let take = (num_lanes - l0).min(64);
-                    let slice_start = l0 * lane_stride;
-                    let slice_end = (l0 + take) * lane_stride;
-                    r.system.eval_lanes_64(
-                        &seg_words[slice_start..slice_end],
-                        lane_stride,
-                        take,
-                        &mut batch_a[..take * m_rows],
-                        &mut batch_b[..take * m_rows],
-                        &mut batch_c[..take * m_rows],
-                    );
-                    for k in 0..take {
-                        let dst_off = (l0 + k) << rv;
-                        let src_off = k * m_rows;
-                        a_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_a[src_off..src_off + m_rows]);
-                        b_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_b[src_off..src_off + m_rows]);
-                        c_words[dst_off..dst_off + m_rows].copy_from_slice(&batch_c[src_off..src_off + m_rows]);
-                    }
-                    l0 += take;
-                }
-            }
+            let [a_words, b_words, c_words] = r.system.eval_lane_rows(seg_words, lane_stride, num_lanes, rv);
             let w_m = BIT_VARS + rv + lv;
             packed_regions.push(OuterRegion {
                 w_m,

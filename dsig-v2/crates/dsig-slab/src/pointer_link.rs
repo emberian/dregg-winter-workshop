@@ -562,19 +562,25 @@ pub(crate) fn fill_link_pointers(t: &LinkTarget, hosts: &[LinkHost], widths: &[u
         let ptr_off = layout.word_range(h.ptr_seg).start;
         let lane_words = 1usize << (h.stride_vars - BIT_VARS);
         let ptr_lane_words = 1usize << h.port_vars();
-        for lane in 0..1usize << h.lane_vars {
-            for (p, port) in h.ports.iter().enumerate() {
-                let base = host_off + lane * lane_words;
-                let sigma = if words[base + port.en_word] & 1 == 0 {
-                    0
-                } else if let Some(a) = port.addr_word {
-                    words[base + a] as usize & ((1 << w) - 1)
-                } else {
-                    let rec: Vec<u64> = port.val_words.iter().map(|&v| words[base + v]).collect();
-                    by_record.get(&rec).copied().unwrap_or(0)
-                };
-                words[ptr_off + lane * ptr_lane_words + p] = PointerLinkCo::encode_pointer(widths, sigma);
-            }
+        let np = h.ports.len();
+        // The host's pointer words, lane-major, read from its own words in parallel; the pointer
+        // segment is another segment, written after.
+        let table = &*words;
+        let ptrs = par::map_range(np << h.lane_vars, 256, |i| {
+            let (lane, port) = (i / np, &h.ports[i % np]);
+            let base = host_off + lane * lane_words;
+            let sigma = if table[base + port.en_word] & 1 == 0 {
+                0
+            } else if let Some(a) = port.addr_word {
+                table[base + a] as usize & ((1 << w) - 1)
+            } else {
+                let rec: Vec<u64> = port.val_words.iter().map(|&v| table[base + v]).collect();
+                by_record.get(&rec).copied().unwrap_or(0)
+            };
+            PointerLinkCo::encode_pointer(widths, sigma)
+        });
+        for (i, x) in ptrs.into_iter().enumerate() {
+            words[ptr_off + (i / np) * ptr_lane_words + i % np] = x;
         }
     }
 }
@@ -983,27 +989,42 @@ impl CoProver for PointerLinkCo {
             let host = table.segment(h.seg);
             let ptrs = table.segment(h.ptr_seg);
             let (lane_words, ptr_lane_words) = (1usize << (h.stride_vars - BIT_VARS), 1usize << h.port_vars());
-            for (lane, &e) in eq_table(&coins.tau[k]).iter().enumerate() {
-                let lw = &host[lane * lane_words..(lane + 1) * lane_words];
-                for (p, port) in h.ports.iter().enumerate() {
-                    if lw[port.en_word] & 1 == 0 {
-                        continue;
+            let eq_tau = eq_table(&coins.tau[k]);
+            // Per run of lanes, in parallel: its part of `rv` and its `(entry, weight)` accesses,
+            // in lane order. Both are sums in characteristic 2, so the split changes nothing.
+            let (part_rv, hits) = par::fold_range(
+                eq_tau.len(),
+                256,
+                || (BinExt::ZERO, Vec::new()),
+                |(mut acc, mut hits): (BinExt, Vec<(usize, BinExt)>), lane| {
+                    let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+                    for (p, port) in h.ports.iter().enumerate() {
+                        if lw[port.en_word] & 1 == 0 {
+                            continue;
+                        }
+                        let weight = eq_tau[lane] * coins.mu[k][p];
+                        acc ^= weight * port_value(lw, port);
+                        let pw = ptrs[lane * ptr_lane_words + p];
+                        let mut sigmas = vec![0usize];
+                        for i in 0..d {
+                            let (wi, off, shift) = (self.widths[i], self.chunk_offset(i), self.chunk_shift(i));
+                            let chunk = (pw >> off) & chunk_mask(wi);
+                            let set: Vec<usize> = (0..1usize << wi).filter(|&v| (chunk >> v) & 1 == 1).collect();
+                            sigmas = sigmas.iter().flat_map(|&s| set.iter().map(move |&v| s | (v << shift))).collect();
+                        }
+                        hits.extend(sigmas.into_iter().map(|s| (s, weight)));
                     }
-                    let weight = e * coins.mu[k][p];
-                    rv ^= weight * port_value(lw, port);
-                    let pw = ptrs[lane * ptr_lane_words + p];
-                    let mut sigmas = vec![0usize];
-                    for i in 0..d {
-                        let (wi, off, shift) = (self.widths[i], self.chunk_offset(i), self.chunk_shift(i));
-                        let chunk = (pw >> off) & chunk_mask(wi);
-                        let set: Vec<usize> = (0..1usize << wi).filter(|&v| (chunk >> v) & 1 == 1).collect();
-                        sigmas = sigmas.iter().flat_map(|&s| set.iter().map(move |&v| s | (v << shift))).collect();
-                    }
-                    for s in sigmas {
-                        access[s] ^= weight;
-                        touched.push(s);
-                    }
-                }
+                    (acc, hits)
+                },
+                |(a, mut x), (b, y)| {
+                    x.extend(y);
+                    (a ^ b, x)
+                },
+            );
+            rv ^= part_rv;
+            for (s, weight) in hits {
+                access[s] ^= weight;
+                touched.push(s);
             }
         }
         t.absorb_ext(LABEL_RV, &[rv]);
@@ -1050,34 +1071,56 @@ impl CoProver for PointerLinkCo {
             let (o_coord, o_chunk, o_mirror) = (1 + np, 1 + np + np * nc, 1 + np + np * nc + np * d);
             let mut tabs = vec![vec![BinExt::ZERO; lanes]; o_mirror + np * d];
             tabs[0] = eq_table(&coins.tau[k]);
-            for lane in 0..lanes {
-                let lw = &host[lane * lane_words..(lane + 1) * lane_words];
-                for (p, port) in h.ports.iter().enumerate() {
-                    tabs[1 + p][lane] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
-                    for (c, x) in port.coord_words().enumerate() {
-                        tabs[o_coord + p * nc + c][lane] = lut_b.eval(lw[x]);
-                    }
-                    let pw = ptrs[lane * ptr_lane_words + p];
-                    for (i, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
-                        let chunk = (pw >> self.chunk_offset(i)) & chunk_mask(self.widths[i]);
-                        tabs[o_chunk + p * d + i][lane] = compress(e_r, chunk);
-                        tabs[o_mirror + p * d + i][lane] = compress(e_1r, chunk);
-                    }
+            // Runs of lanes in parallel, each with its slice of every column after the first
+            // (`cols[c - 1]` is column `c`).
+            const LANE_RUN: usize = 256;
+            let mut jobs: Vec<Vec<&mut [BinExt]>> = (0..lanes.div_ceil(LANE_RUN)).map(|_| Vec::with_capacity(tabs.len() - 1)).collect();
+            for col in tabs[1..].iter_mut() {
+                for (job, part) in jobs.iter_mut().zip(col.chunks_mut(LANE_RUN)) {
+                    job.push(part);
                 }
             }
-            // The host's shares of `access~(r)` and `rv`.
-            let (mut share_access, mut share_rv) = (BinExt::ZERO, BinExt::ZERO);
-            for lane in 0..lanes {
-                for p in 0..np {
-                    if tabs[1 + p][lane] == BinExt::ZERO {
-                        continue;
+            par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
+                for (j, cols) in part.iter_mut().enumerate() {
+                    let base = (first + j) * LANE_RUN;
+                    for i in 0..LANE_RUN.min(lanes - base) {
+                        let lane = base + i;
+                        let lw = &host[lane * lane_words..(lane + 1) * lane_words];
+                        for (p, port) in h.ports.iter().enumerate() {
+                            cols[p][i] = BinExt::from_bit(lw[port.en_word] & 1 == 1);
+                            for (c, x) in port.coord_words().enumerate() {
+                                cols[o_coord - 1 + p * nc + c][i] = lut_b.eval(lw[x]);
+                            }
+                            let pw = ptrs[lane * ptr_lane_words + p];
+                            for (q, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
+                                let chunk = (pw >> self.chunk_offset(q)) & chunk_mask(self.widths[q]);
+                                cols[o_chunk - 1 + p * d + q][i] = compress(e_r, chunk);
+                                cols[o_mirror - 1 + p * d + q][i] = compress(e_1r, chunk);
+                            }
+                        }
                     }
-                    let wgt = tabs[0][lane] * coins.mu[k][p];
-                    share_access ^= wgt * (0..d).fold(BinExt::ONE, |acc, i| acc * tabs[o_chunk + p * d + i][lane]);
-                    share_rv ^= wgt
-                        * (0..nc).fold(BinExt::ZERO, |acc, c| acc ^ (coins.gamma[c] * tabs[o_coord + p * nc + c][lane]));
                 }
-            }
+            });
+            drop(jobs);
+            // The host's shares of `access~(r)` and `rv`: sums over the lanes, split in parallel.
+            let (share_access, share_rv) = par::fold_range(
+                lanes,
+                LANE_RUN,
+                || (BinExt::ZERO, BinExt::ZERO),
+                |(mut share_access, mut share_rv), lane| {
+                    for p in 0..np {
+                        if tabs[1 + p][lane] == BinExt::ZERO {
+                            continue;
+                        }
+                        let wgt = tabs[0][lane] * coins.mu[k][p];
+                        share_access ^= wgt * (0..d).fold(BinExt::ONE, |acc, i| acc * tabs[o_chunk + p * d + i][lane]);
+                        share_rv ^= wgt
+                            * (0..nc).fold(BinExt::ZERO, |acc, c| acc ^ (coins.gamma[c] * tabs[o_coord + p * nc + c][lane]));
+                    }
+                    (share_access, share_rv)
+                },
+                |(a, b), (c, e)| (a ^ c, b ^ e),
+            );
             t.absorb_ext(LABEL_SHARES, &[share_access, share_rv]);
             row_tables.push((tabs, share_access, share_rv));
         }

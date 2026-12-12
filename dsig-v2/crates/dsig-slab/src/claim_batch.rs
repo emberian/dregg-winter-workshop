@@ -363,8 +363,7 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
 
     // Word rounds over `K'(y) = sum_k c_k lane_k(rho) eq(point_k, y)` and `M(y) = m~(rho, y)`.
     let lut = ByteLut::new(dsig_binfield::poly::eq_table(&point).as_slice().try_into().expect("six bound variables"));
-    let mut m = vec![BinExt::ZERO; words.len()];
-    par::for_each_chunk_mut(&mut m, 1 << 12, |off, part| {
+    let mut m = par::fill_vec(words.len(), BinExt::ZERO, 1 << 12, |off, part| {
         let mut chunks = part.chunks_exact_mut(8);
         let mut at = off;
         for out in &mut chunks {
@@ -388,8 +387,7 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
         let (k, base) = support(&terms[i].point);
         Some((base, 1usize << k, StreamingEq::new(&terms[i].point[..k]), scale))
     });
-    let mut w = vec![BinExt::ZERO; words.len()];
-    par::for_each_aligned_chunk_mut(&mut w, 1 << 10, 4, |start, chunk| {
+    let mut w = par::fill_vec_aligned(words.len(), BinExt::ZERO, 1 << 10, 4, |start, chunk| {
         let end = start + chunk.len();
         for (base, len, eq, scale) in streams.iter().flatten() {
             let (lo, hi) = ((*base).max(start), (base + len).min(end));
@@ -409,7 +407,8 @@ pub fn prove_claim_batch_in<V: ClaimView + ?Sized>(
 
     let words_vars = nc - LANE_VARS;
     let mut msg = round_msg(&w, &m);
-    let (mut w2, mut m2) = (vec![BinExt::ZERO; words.len() / 2], vec![BinExt::ZERO; words.len() / 2]);
+    let half = || par::fill_vec(words.len() / 2, BinExt::ZERO, ROUND_JOB, |_, _| {});
+    let (mut w2, mut m2) = (half(), half());
     let mut len = words.len();
     for i in 0..words_vars {
         let r = send(t, msg);

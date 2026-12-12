@@ -17,7 +17,7 @@ use crate::par;
 /// `eq(point, x)` for every `x` in `{0,1}^k`, little-endian.
 pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
     const CHUNK: usize = 1 << 12;
-    let mut table = vec![F::ZERO; 1 << point.len()];
+    let mut table = par::fill_vec(1 << point.len(), F::ZERO, CHUNK, |_, _| {});
     table[0] = F::ONE;
     for (i, &r) in point.iter().enumerate() {
         if r == F::ZERO {
@@ -67,26 +67,29 @@ pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
     if r == F::ONE {
         return v.iter().skip(1).step_by(2).copied().collect();
     }
-    let mut out = vec![F::ZERO; v.len() / 2];
-    fold_into(v, r, &mut out);
-    out
+    par::fill_vec(v.len() / 2, F::ZERO, FOLD_CHUNK, |off, part| fold_part(v, r, off, part))
+}
+
+const FOLD_CHUNK: usize = 1 << 13;
+
+/// `part` of the fold of `src` at `r`, starting at output `off`.
+fn fold_part<F: Field>(src: &[F], r: F, off: usize, part: &mut [F]) {
+    let src = &src[2 * off..2 * (off + part.len())];
+    if r == F::ZERO || r == F::ONE {
+        let at = (r == F::ONE) as usize;
+        for (d, p) in part.iter_mut().zip(src.chunks_exact(2)) {
+            *d = p[at];
+        }
+    } else {
+        F::fold_pairs(src, r, part);
+    }
 }
 
 /// [`fold`] into a caller buffer: `dst[j] = src[2j] + r (src[2j+1] - src[2j])` for
 /// `j < src.len() / 2` (`dst` must not alias `src`; ping-pong two buffers across rounds).
 pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
     assert_eq!(dst.len(), src.len() / 2);
-    par::for_each_chunk_mut(dst, 1 << 13, |off, part| {
-        let src = &src[2 * off..2 * (off + part.len())];
-        if r == F::ZERO || r == F::ONE {
-            let at = (r == F::ONE) as usize;
-            for (d, p) in part.iter_mut().zip(src.chunks_exact(2)) {
-                *d = p[at];
-            }
-        } else {
-            F::fold_pairs(src, r, part);
-        }
-    });
+    par::for_each_chunk_mut(dst, FOLD_CHUNK, |off, part| fold_part(src, r, off, part));
 }
 
 /// [`fold`] of a base-field `Fp` table into `Ext5`.
