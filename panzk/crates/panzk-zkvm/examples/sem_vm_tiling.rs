@@ -89,9 +89,10 @@ impl SegPlan {
     }
 }
 
-/// The axes of the hiding layout's segments ([`SemVmProgram::zk_layout`]): regions are tiled
-/// `WordSystem`s over `2^lv` slots with a blinding half, the sponge is the tiled 25-word-per-round
-/// system with a blinding half, the links' blinding segments are all blinding.
+/// The axes of the hiding layout's segments ([`SemVmProgram::zk_layout`]): the entry, the regions
+/// and the sponge (one lane per instance of the 25-word-per-round system) are the transparent
+/// word coprocessors' segments, with no blinding half; the multiplier's segment has one, and the
+/// links' blinding segments are all blinding.
 fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<SegPlan> {
     let lane_vars = |n: usize| n.next_power_of_two().trailing_zeros() as usize;
     layout
@@ -103,22 +104,14 @@ fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<Se
             let axes = if let Some(k) = n.strip_prefix('r').and_then(|k| k.parse::<usize>().ok()) {
                 let (r, acts) = (&prog.regions[k], exec.activation_counts[k]);
                 let wv = r.system.transparent_word_vars();
-                let lv = lane_vars(acts);
-                // `tile_lanes` words: `2^lv` slots of `2^wv`, at least `2^6` words.
-                let extra = (lv + wv).max(6) - lv - wv;
-                let mut a = vec![BITS, axis(wv, r.system.word_count, Past::Zero), axis(lv, acts, Past::Copy)];
-                if extra > 0 {
-                    a.push(axis(extra, 1, Past::Zero));
-                }
-                a.push(blind);
-                a
+                vec![BITS, axis(wv, r.system.word_count, Past::Zero), axis(lane_vars(acts), acts, Past::Copy)]
             } else if n == "arena" {
                 vec![BITS, axis(s.vars - 6, exec.arena_words.len(), Past::Zero)]
             } else if n == "keccak" {
                 let words = 25 * (prog.hash_kind.rounds() + 1);
                 let wv = words.next_power_of_two().trailing_zeros() as usize;
-                let lh = s.vars - 7 - wv;
-                vec![BITS, axis(wv, words, Past::Zero), axis(lh, exec.hash_ops.len(), Past::Copy), blind]
+                let lh = s.vars - 6 - wv;
+                vec![BITS, axis(wv, words, Past::Zero), axis(lh, exec.hash_ops.len(), Past::Copy)]
             } else if n.ends_with("_blind") {
                 vec![BITS, axis(s.vars - 6, 0, Past::Blind)]
             } else if let Some((kind, k)) = n
@@ -137,7 +130,7 @@ fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<Se
                 let pv = ports.max(1).next_power_of_two().trailing_zeros() as usize;
                 let lanes = s.vars - 6 - pv;
                 vec![BITS, axis(pv, ports, Past::Zero), axis(lanes, acts, Past::Copy)]
-            } else if n == "entry" || n == "intmul" {
+            } else if n == "intmul" {
                 vec![BITS, axis(s.vars - 7, 1 << (s.vars - 7), Past::Zero), blind]
             } else {
                 vec![BITS, axis(s.vars - 6, 1 << (s.vars - 6), Past::Zero)]

@@ -134,6 +134,31 @@ pub fn verify_rounds<A: Algebra>(
     Some((point, claim))
 }
 
+/// Replay `vars` rounds of a degree-2 sum-check whose messages are `(c0, c2)` of
+/// `g(X) = c0 + c1 X + c2 X^2` in the mode of `a`; the point and the reduced claim. In
+/// characteristic 2 the round claim `g(0) + g(1)` is `c1 + c2`, which fixes `c1`, so
+/// `g(r) = c0 + (claim + c2 + c2 r) r`.
+pub fn verify_quad_rounds<A: Algebra>(
+    a: &mut A,
+    t: &mut BinTranscript,
+    label: &[u8],
+    mut claim: A::V,
+    rounds: &[[BinExt; 2]],
+    vars: usize,
+) -> Option<(Vec<BinExt>, A::V)> {
+    if rounds.len() != vars {
+        return None;
+    }
+    let mut point = Vec::with_capacity(vars);
+    for msg in rounds {
+        let m = a.recv(t, label, msg);
+        let r = t.challenge_ext();
+        claim = m[0].clone() + (claim + m[1].clone() + m[1].clone() * r) * r;
+        point.push(r);
+    }
+    Some((point, claim))
+}
+
 /// A hidden value: `c + sum_i coeff_i bank[slot_i]`, slots ascending, no zero coefficient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hid {
@@ -303,6 +328,12 @@ impl<'a> Tx<'a> {
         sent
     }
 
+    /// Send the two values of a degree-2 round ([`verify_quad_rounds`]).
+    pub fn send_pair(&mut self, label: &[u8], msg: [BinExt; 2]) -> [BinExt; 2] {
+        let sent = self.send(label, &msg);
+        [sent[0], sent[1]]
+    }
+
     /// A `send` for `dsig_field::sumcheck::prove_multivariate_with`: each round message is sent
     /// under `label` and kept in `msgs`, and the round's challenge is returned.
     pub fn rounds<'b>(&'b mut self, label: &'b [u8], msgs: &'b mut Vec<Vec<BinExt>>) -> impl FnMut(&[BinExt]) -> BinExt + 'b {
@@ -348,10 +379,248 @@ pub struct HiddenProof<P> {
     pub opened: Vec<BinExt>,
 }
 
+impl<P> HiddenProof<P> {
+    /// Bytes of what the hiding run adds to the coprocessor's proof: three field elements per product.
+    pub fn added_bytes(&self) -> usize {
+        dsig_binfield::BIN_EXT_BYTES * (self.products.len() + self.cross.len() + self.opened.len())
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The index of a check ([`Algebra::zero`]) that every [`Recorder`] made on this thread skips.
     pub(crate) static DROP_CHECK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+    /// The prover of a hiding run goes on when a check fails of its pads
+    /// ([`crate::zk::ZkSlabProver::run_hidden`]): the prover of a false statement, which makes
+    /// every check and leaves the refusal to the verifier.
+    pub(crate) static KEEP_FALSE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// One hiding run from commitment to verdict, for the coprocessors' tests.
+#[cfg(test)]
+pub(crate) mod harness {
+    use super::*;
+    use crate::zk::{ZkPcsMode, ZkSlabProver, ZkSlabVerifier};
+    use dsig_binfield::BinZkProfile;
+
+    /// What a refusal test changes of an honest run.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Cheat {
+        /// The index of a check the prover's replay of the verifier skips.
+        pub prover_drops: Option<usize>,
+        /// The index of a check the verifier skips.
+        pub verifier_drops: Option<usize>,
+        /// The prover goes on when a check fails of its pads.
+        pub keeps_false: bool,
+    }
+
+    /// Commit `table`, run `co` hiding, open, verify. An error names its step: `prove` (the
+    /// prover's run or opening), `run` (the verifier's replay) or `finish` (the opening's check).
+    pub(crate) fn run<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, mode: ZkPcsMode, cheat: Cheat) -> Result<HiddenProof<C::Proof>, String>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        run_tampered(layout, table, co, mode, cheat, &|_| ())
+    }
+
+    /// [`run`], with the coprocessor's proof changed by `tamper` between the prover and the verifier.
+    pub(crate) fn run_tampered<C: Coprocessor>(
+        layout: &Layout,
+        table: &[u64],
+        co: &C,
+        mode: ZkPcsMode,
+        cheat: Cheat,
+        tamper: &dyn Fn(&mut HiddenProof<C::Proof>),
+    ) -> Result<HiddenProof<C::Proof>, String>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        let shapes = vec![co.hidden_shape(layout).mask_shape()];
+        let profile = BinZkProfile::Everyday80;
+        let mut rng = XofRng::from_seed([0x51; 32]);
+        let mut t = BinTranscript::new(b"hidden-run");
+        let mut sp = ZkSlabProver::commit_with_mode(layout.clone(), table, &shapes, b"stmt", profile, mode, &mut rng, &mut t)
+            .map_err(|e| format!("prove: {e:?}"))?;
+        DROP_CHECK.set(cheat.prover_drops);
+        KEEP_FALSE.set(cheat.keeps_false);
+        let proof = sp.run_hidden(co, &mut rng, &mut t);
+        DROP_CHECK.set(None);
+        KEEP_FALSE.set(false);
+        let mut proof = proof.map_err(|e| format!("prove: {e:?}"))?;
+        let opening = sp.open_slab(&mut t).map_err(|e| format!("prove: {e:?}"))?;
+        tamper(&mut proof);
+        let mut t = BinTranscript::new(b"hidden-run");
+        let mut sv = ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &opening, b"stmt", profile, mode, &mut t)
+            .map_err(|e| format!("run: {e:?}"))?;
+        DROP_CHECK.set(cheat.verifier_drops);
+        let ran = sv.run_hidden(co, &proof, &mut t);
+        DROP_CHECK.set(None);
+        ran.map_err(|e| format!("run: {e:?}"))?;
+        sv.finish_slab(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))?;
+        Ok(proof)
+    }
+
+    /// The verdict on a prover that makes every check on a false table and goes on
+    /// ([`Cheat::keeps_false`]). The coset BaseFold prover opens whatever it is asked, so the
+    /// verifier's refusal is direct in every build. The Ligero prover checks its own combined
+    /// query under `debug_assertions` and stops there; without them it opens and the verifier
+    /// refuses. `Ok(())` when the false table was refused in the way the build allows.
+    pub(crate) fn false_checks_are_refused<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, mode: ZkPcsMode) -> Result<(), String>
+    where
+        C::Error: core::fmt::Debug,
+    {
+        let cheat = Cheat { keeps_false: true, ..Cheat::default() };
+        let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(layout, table, co, mode, cheat)));
+        DROP_CHECK.set(None);
+        KEEP_FALSE.set(false);
+        match (verdict, mode) {
+            (Ok(Err(e)), _) if e.starts_with("finish: ") => Ok(()),
+            (Ok(Ok(_)), _) => Err("the false table was accepted".into()),
+            (Ok(Err(e)), _) => Err(format!("refused before the opening: {e}")),
+            (Err(_), ZkPcsMode::Ligero) if cfg!(debug_assertions) => Ok(()),
+            (Err(_), _) => Err("the prover panicked where no assertion of its own stands".into()),
+        }
+    }
+
+    /// The refusals of a false `table`, `check` being the index of the check of `co` that its
+    /// falsity fails, on both openings. The honest prover refuses it. A prover that skips the
+    /// check is refused at the opening, since the verifier's query is not one it opened. With
+    /// the check skipped by both parties the false table is accepted: that check carries the
+    /// relation. And a prover that makes every check and goes on is refused by the verifier
+    /// ([`false_checks_are_refused`]).
+    pub(crate) fn refusals<C: Coprocessor>(layout: &Layout, table: &[u64], co: &C, check: usize)
+    where
+        C::Error: core::fmt::Debug,
+    {
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let honest = run(layout, table, co, mode, Cheat::default()).map(|_| ()).unwrap_err();
+            assert_eq!(honest, "prove: Masks", "{mode:?}");
+            let alone = Cheat { prover_drops: Some(check), ..Cheat::default() };
+            let refused = run(layout, table, co, mode, alone).map(|_| ()).unwrap_err();
+            assert!(refused.starts_with("finish: "), "{mode:?}: {refused}");
+            let both = Cheat { prover_drops: Some(check), verifier_drops: Some(check), keeps_false: false };
+            run(layout, table, co, mode, both).map(|_| ()).unwrap_or_else(|e| panic!("{mode:?}: the false table without check {check}: {e}"));
+            false_checks_are_refused(layout, table, co, mode).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        }
+    }
+
+    /// Everything a hiding run shows before the opening, and the pads it ran under.
+    pub(crate) struct View {
+        /// The padded messages, in the order sent.
+        pub sent: Vec<BinExt>,
+        /// The products' messages: `w'`, `t'` and `z`.
+        pub products: (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>),
+        pub queries: Vec<SparseQuery>,
+        /// The claims: their points, public parts and pads.
+        pub claims: Vec<(Vec<BinExt>, Hid)>,
+        pub pads: Vec<BinExt>,
+    }
+
+    /// The view of `co`'s honest run on `words`. `sends` is `Ok(pads)`, the committed pads of
+    /// the messages, or `Err(view)`, the padded messages themselves, from which the pads are
+    /// derived; `product_pads` gives the products' slots from their factors.
+    fn view<C: Coprocessor>(
+        layout: &Layout,
+        co: &C,
+        words: &[u64],
+        sends: Result<&[BinExt], &[BinExt]>,
+        product_pads: &dyn Fn(&[(BinExt, BinExt)]) -> Vec<BinExt>,
+        sent_in_order: &dyn Fn(&C::Proof) -> Vec<BinExt>,
+    ) -> View
+    where
+        C::Error: core::fmt::Debug,
+    {
+        let shape = co.hidden_shape(layout);
+        let bits = Bits { layout, words };
+        let mut t = BinTranscript::new(b"view");
+        let replay = t.clone();
+        let (proof, true_claims, send_pads) = match sends {
+            Ok(pads) => {
+                let mut tx = Tx::padded(&mut t, pads);
+                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+                assert!(tx.used_exactly(shape.sends));
+                (p, c, pads.to_vec())
+            }
+            Err(view) => {
+                let mut tx = Tx::explaining(&mut t, view);
+                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+                (p, c, tx.explained_pads())
+            }
+        };
+        assert_eq!(send_pads.len(), shape.sends);
+        // The factors of the products depend on the message pads only: no product feeds another
+        // in the coprocessors this is used on.
+        let mut pads = send_pads.clone();
+        pads.resize(shape.slots(), BinExt::ZERO);
+        let factors = {
+            let mut rec = Recorder::prover(0, shape, &pads);
+            co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
+            rec.factor_values()
+        };
+        pads.truncate(shape.sends);
+        pads.extend(product_pads(&factors));
+        let mut rec = Recorder::prover(0, shape, &pads);
+        let claims = co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
+        let (products, queries) = rec.seal_prover(&mut t).unwrap();
+        for ((z, v), (tz, tv)) in claims.iter().zip(&true_claims) {
+            assert_eq!((z, v.eval(|s| pads[s])), (tz, *tv), "a hidden claim is the true claim under the pads");
+        }
+        assert!(queries.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads[s]) == q.value), "every query holds of the pads");
+        View { sent: sent_in_order(&proof), products, queries, claims, pads }
+    }
+
+    /// Zero knowledge of a run, as a statement about pads: take the view of the table `wa` under
+    /// uniform pads; for another table `wb` that satisfies `co` there are pads (the first
+    /// table's, shifted) under which its honest run shows exactly that view, with the same
+    /// queries, all of them true, and the same public parts of its claims. The pads are in
+    /// bijection, so under uniform pads the two views are identically distributed. What is left
+    /// is the opening. `sent_in_order` lists a proof's field elements in the order sent.
+    pub(crate) fn one_view_two_witnesses<C: Coprocessor>(layout: &Layout, co: &C, wa: &[u64], wb: &[u64], sent_in_order: &dyn Fn(&C::Proof) -> Vec<BinExt>)
+    where
+        C::Error: core::fmt::Debug,
+    {
+        assert_ne!(wa, wb);
+        let shape = co.hidden_shape(layout);
+        let mut rng = XofRng::from_seed([0x77; 32]);
+        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        let pads_a: Vec<BinExt> = (0..shape.slots()).map(|_| ext()).collect();
+        let a = view(layout, co, wa, Ok(&pads_a[..shape.sends]), &|_| pads_a[shape.sends..].to_vec(), sent_in_order);
+        assert_eq!(a.sent.len(), shape.sends);
+        let (products, cross, opened) = &a.products;
+        assert_eq!(products.len(), shape.products);
+
+        // The verifier's `e` of the products, from the view alone.
+        let e = {
+            let mut t = BinTranscript::new(b"view");
+            let mut tx = Tx::explaining(&mut t, &a.sent);
+            co.prove_in(&Bits { layout, words: wb }, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+            t.absorb_ext(LABEL_PRODUCTS, products);
+            t.absorb_ext(LABEL_PRODUCTS, cross);
+            t.challenge_ext()
+        };
+        // The second table's pads: its messages' pads are derived from the view; per product,
+        // `alpha' = z + e a'`, and the two pads that keep `w'` and `t'`.
+        let b = view(
+            layout,
+            co,
+            wb,
+            Err(&a.sent),
+            &|factors| {
+                factors
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(j, &(fa, fb))| {
+                        let alpha = opened[j] + e * fa;
+                        [products[j] + fa * fb, alpha, cross[j] + alpha * fb]
+                    })
+                    .collect()
+            },
+            sent_in_order,
+        );
+        assert!((&a.sent, &a.products, &a.queries) == (&b.sent, &b.products, &b.queries), "one view, two witnesses");
+        assert!(a.claims == b.claims, "the claims' points, public parts and pads");
+        assert_ne!(a.pads, b.pads, "under different pads");
+    }
 }
 
 enum Side<'a> {
@@ -646,6 +915,38 @@ mod tests {
             let want = dsig_field::sumcheck::reduce_round(claim, &msg, degree, r).unwrap();
             assert_eq!(got.eval(|s| pads[s - 10]), want, "degree {degree}");
         }
+    }
+
+    /// The quadratic rounds ([`verify_quad_rounds`]) in both modes against the round's meaning:
+    /// `g = c0 + c1 X + c2 X^2` with `g(0) + g(1)` the claim, reduced to `g(r)`. The hidden replay
+    /// of the padded rounds evaluates, under the pads, to that reduction of the clear rounds
+    /// (Lean `Hid.eval_quadNext`, `quadNext_eq`).
+    #[test]
+    fn the_hidden_quadratic_rounds_are_the_transparent_ones() {
+        let mut rng = XofRng::from_seed([9; 32]);
+        let vars = 5;
+        let shape = HiddenShape { sends: 2 * vars + 1, products: 0 };
+        let pads: Vec<BinExt> = (0..shape.slots()).map(|_| ext(&mut rng)).collect();
+        let claim = ext(&mut rng);
+        let rounds: Vec<[BinExt; 2]> = (0..vars).map(|_| [ext(&mut rng), ext(&mut rng)]).collect();
+        let by_meaning = |point: &[BinExt]| {
+            rounds.iter().zip(point).fold(claim, |claim, (&[c0, c2], &r)| {
+                let g = |x: BinExt| c0 + (claim + c2) * x + c2 * x * x;
+                assert_eq!(g(BinExt::ZERO) + g(BinExt::ONE), claim);
+                g(r)
+            })
+        };
+
+        let (point, got) = verify_quad_rounds(&mut Plain, &mut BinTranscript::new(b"q"), b"r", claim, &rounds, vars).unwrap();
+        assert_eq!(got, by_meaning(&point));
+        assert!(verify_quad_rounds(&mut Plain, &mut BinTranscript::new(b"q"), b"r", claim, &rounds, vars + 1).is_none());
+
+        let sent: Vec<[BinExt; 2]> = rounds.iter().enumerate().map(|(k, m)| [m[0] + pads[2 * k], m[1] + pads[2 * k + 1]]).collect();
+        let mut rec = Recorder::prover(0, shape, &pads);
+        let hidden_claim = Hid::padded(claim + pads[2 * vars], 2 * vars);
+        let (hidden_point, got) = verify_quad_rounds(&mut rec, &mut BinTranscript::new(b"q"), b"r", hidden_claim, &sent, vars).unwrap();
+        assert_ne!(hidden_point, point, "the coins are drawn from the padded rounds");
+        assert_eq!(got.eval(|s| pads[s]), by_meaning(&hidden_point));
     }
 
     /// A toy relation with one product: the prover sends `x`, `y`, `z` and the verifier checks

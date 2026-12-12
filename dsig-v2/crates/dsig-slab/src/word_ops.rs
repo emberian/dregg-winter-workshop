@@ -14,7 +14,7 @@
 //!
 //! # Coprocessor variants
 //!
-//! * [`WordAndCo`]: transparent coprocessor on a `6 + word_vars`-bit segment (no blinding half).
+//! * [`WordAndCo`]: coprocessor on a `6 + word_vars`-bit segment (no blinding half).
 //! * [`SimdWordAndCo`]: transparent SIMD coprocessor proving `B = 2^lane_vars` independent lanes
 //!   of the same [`WordSystem`] in a `6 + word_vars + lane_vars`-bit segment, with rank-1 inner
 //!   collapse so verifier work is `O(|terms| + log B)` independent of `B`.
@@ -26,6 +26,11 @@
 //! * [`WordAndZkCo`]: zero-knowledge coprocessor on a `6 + word_vars + 1`-bit segment (`b = 1`
 //!   holds four uniform random blinding quadrants hiding `finals` and the [`Blinding::Segment`]
 //!   claim).
+//!
+//! [`WordAndCo`], [`SimdWordAndCo`] and [`RaggedSimdWordAndCo`] have one implementation for the
+//! transparent and the hiding mode ([`crate::hidden::Coprocessor`]): under
+//! [`crate::zk::ZkSlabProver::run_hidden`] their segments are the transparent ones and every
+//! field element they send is padded. [`WordAndZkCo`] is the older hiding twin.
 
 use dsig_binfield::ext::{dot, fold_slice, mul_slice, pair_products_c02, scale_slice};
 use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, mle_eval_bits};
@@ -35,8 +40,9 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
+use dsig_field::sumcheck::encode_round_evals;
 
+use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
 use crate::wiring::codec::{Reader, Writer};
@@ -148,7 +154,8 @@ impl ShiftOp {
     }
 
     /// Encode this shift operation into the 2-byte `(tag, arg)` format emitted by Lean
-    /// `PanZk.Zkvm.WordCompile.ShiftOp.encodeTag`. Returns `None` for `LaneRot32`.
+    /// `PanZk.Zkvm.WordCompile.ShiftOp.encodeTag`: a lane rotation's flags ride in the tag
+    /// (`8 + src_hi + 2 dst_hi + 4 sll1`) and its rotation is the argument.
     #[inline]
     pub const fn encode_lean_tag(self) -> Option<(u8, u8)> {
         match self {
@@ -160,12 +167,14 @@ impl ShiftOp {
             ShiftOp::Rotr64(s) => Some((5, s)),
             ShiftOp::Sll32(s) => Some((6, s)),
             ShiftOp::Srl32(s) => Some((7, s)),
-            ShiftOp::LaneRot32 { .. } => None,
+            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1 } => {
+                Some((8 | (src_hi as u8) | ((dst_hi as u8) << 1) | ((sll1 as u8) << 2), rotr))
+            }
         }
     }
 
     /// Decode a 2-byte `(tag, arg)` shift operation matching Lean
-    /// `PanZk.Zkvm.WordCompile.ShiftOp.decodeTag` (rejecting nonzero `arg` for `Id` and tags >= 8).
+    /// `PanZk.Zkvm.WordCompile.ShiftOp.decodeTag` (rejecting nonzero `arg` for `Id` and tags >= 16).
     #[inline]
     pub const fn decode_lean_tag(tag: u8, arg: u8) -> Option<Self> {
         match tag {
@@ -177,6 +186,12 @@ impl ShiftOp {
             5 => Some(ShiftOp::Rotr64(arg)),
             6 => Some(ShiftOp::Sll32(arg)),
             7 => Some(ShiftOp::Srl32(arg)),
+            8..=15 => Some(ShiftOp::LaneRot32 {
+                src_hi: tag & 1 != 0,
+                dst_hi: tag & 2 != 0,
+                rotr: arg,
+                sll1: tag & 4 != 0,
+            }),
             _ => None,
         }
     }
@@ -3577,14 +3592,14 @@ struct OuterRegion {
 /// with `chi_m(y) = prod_q eq(tau_q, y_q) (1 + y_q)` the zero-suffix selector of a smaller region
 /// (`O(sum_m 2^{w_m})` work, nothing padded to `2^W`). Rounds `0..6` from the bit sums, then
 /// the dense rounds ([`DenseRegion`]); a region whose tables reach one entry at round `w_m` joins
-/// one scalar that the later rounds carry. Returns the round messages, the point and each
-/// region's `(A, B, C)` there.
+/// one scalar that the later rounds carry. Returns the round messages as sent, the point and
+/// each region's `(A, B, C)` there.
 fn prove_outer_zerocheck(
     w_max: usize,
     tau: &[BinExt],
     regions: Vec<OuterRegion>,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
     let k_reg = regions.len();
     assert!(k_reg >= 1 && w_max >= BIT_VARS && tau.len() == w_max);
@@ -3616,9 +3631,8 @@ fn prove_outer_zerocheck(
     let mut challenges = Vec::with_capacity(w_max);
     for _ in 0..BIT_VARS {
         let msg = encode_round_evals(&bit_round_evals(&acc, tau_j, &challenges));
-        t.absorb_ext(label, &msg);
-        challenges.push(t.challenge_ext());
-        rounds.push(msg);
+        rounds.push(tx.send(label, &msg));
+        challenges.push(tx.t().challenge_ext());
     }
 
     // A finished region leaves `active`, and its `weight e (A B + C)` at its point joins
@@ -3662,9 +3676,8 @@ fn prove_outer_zerocheck(
             }
         }
         let msg = encode_round_evals(&[s0, s1, s2, s3]);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        rounds.push(tx.send(label, &msg));
+        let r = tx.t().challenge_ext();
         challenges.push(r);
 
         // Extend `finished` before adding the regions whose tables reach one entry now.
@@ -3685,18 +3698,13 @@ fn prove_outer_zerocheck(
     (rounds, challenges, finals)
 }
 
-/// Characteristic-2 quadratic sumcheck step: `g(r)` from `g(0) = c0`, leading `c2`, `g(0) + g(1) = claim`.
-#[inline]
-fn quad_next_claim(claim: BinExt, [c0, c2]: [BinExt; 2], r: BinExt) -> BinExt {
-    c0 ^ (r * ((claim ^ c2) ^ (c2 * r)))
-}
-
-/// Degree-2 sumcheck of `sum_x w(x) * m(x)` sending `[c0, c2]` per round.
+/// Degree-2 sumcheck of `sum_x w(x) * m(x)` sending `[c0, c2]` per round
+/// ([`hidden::verify_quad_rounds`]). Returns the rounds as sent, the point and `m` there.
 fn prove_quad_inner(
     mut w: Vec<BinExt>,
     mut m: Vec<BinExt>,
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     assert_eq!(w.len(), m.len());
     assert!(w.len().is_power_of_two());
@@ -3705,10 +3713,8 @@ fn prove_quad_inner(
     let mut point = Vec::with_capacity(vars);
     for _ in 0..vars {
         dsig_field::traffic::pass::<BinExt>(w.len(), 2, 0);
-        let msg = pair_products_c02(&w, &m);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        rounds.push(tx.send_pair(label, pair_products_c02(&w, &m)));
+        let r = tx.t().challenge_ext();
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
@@ -3721,7 +3727,7 @@ fn prove_quad_inner_bits(
     mut w: Vec<BinExt>,
     seg_words: &[u64],
     label: &[u8],
-    t: &mut BinTranscript,
+    tx: &mut Tx<'_>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let size = w.len();
     assert!(size >= 64 && size.is_power_of_two() && seg_words.len() == (size >> 6));
@@ -3749,10 +3755,8 @@ fn prove_quad_inner_bits(
             }
         }
     }
-    let msg0 = [c0, c2];
-    t.absorb_ext(label, &msg0);
-    let r0 = t.challenge_ext();
-    rounds.push(msg0);
+    rounds.push(tx.send_pair(label, [c0, c2]));
+    let r0 = tx.t().challenge_ext();
     point.push(r0);
 
     let fold_bit = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
@@ -3766,10 +3770,8 @@ fn prove_quad_inner_bits(
 
     for _ in 1..vars {
         dsig_field::traffic::pass::<BinExt>(w.len(), 2, 0);
-        let msg = pair_products_c02(&w, &m);
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
+        rounds.push(tx.send_pair(label, pair_products_c02(&w, &m)));
+        let r = tx.t().challenge_ext();
         point.push(r);
         w = fold(&w, r);
         m = fold(&m, r);
@@ -3777,24 +3779,51 @@ fn prove_quad_inner_bits(
     (rounds, point, m[0])
 }
 
-fn verify_quad_inner(
-    mut claim: BinExt,
-    rounds: &[[BinExt; 2]],
-    expected_vars: usize,
-    label: &[u8],
+/// Field elements a region sends after its finals: two a round of the inner sum-check over the
+/// `6 + word_vars` variables of a lane, and the segment's value.
+const fn inner_sends(word_vars: usize) -> usize {
+    2 * (BIT_VARS + word_vars) + 1
+}
+
+/// The finals `(A, B, C)` of a region as the mode's values, and the gate `A B + C` they must
+/// satisfy at the outer point: the one product of two sent values in these protocols.
+fn recv_finals<A: Algebra>(a: &mut A, t: &mut BinTranscript, label: &[u8], finals: &[BinExt; 3]) -> ([A::V; 3], A::V) {
+    let v = a.recv(t, label, finals);
+    let fin = [v[0].clone(), v[1].clone(), v[2].clone()];
+    let gate = a.mul(fin[0].clone(), fin[1].clone()) + fin[2].clone();
+    (fin, gate)
+}
+
+/// A region's inner half in the mode of `a`: the inner sum-check of `A + gamma B + gamma^2 C`
+/// (less the constants) against the step weight, the segment's value at the inner point, and the
+/// inner final check. `gammas` is `(gamma, gamma^2)`. Returns the inner point (`6 + word_vars`
+/// coordinates) and the value.
+#[allow(clippy::too_many_arguments)]
+fn verify_inner_in<A: Algebra>(
+    a: &mut A,
     t: &mut BinTranscript,
-) -> Option<(Vec<BinExt>, BinExt)> {
-    if rounds.len() != expected_vars {
-        return None;
+    system: &WordSystem,
+    fin: &[A::V; 3],
+    eq_r_j: &[BinExt],
+    r_i: &[BinExt],
+    (gamma, g2): (BinExt, BinExt),
+    rounds: &[[BinExt; 2]],
+    seg_val: BinExt,
+    label_inner: &[u8],
+    label_val: &[u8],
+) -> Result<(Vec<BinExt>, A::V), WordOpsError> {
+    let const_sum = compute_const_sum(system, eq_r_j, r_i, BinExt::ONE, gamma);
+    let target = fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * g2 + A::V::from(const_sum);
+    let (rho, f_inner) =
+        hidden::verify_quad_rounds(a, t, label_inner, target, rounds, BIT_VARS + system.transparent_word_vars())
+            .ok_or(WordOpsError::ProofShape)?;
+    let val = a.recv(t, label_val, &[seg_val]).pop().expect("one value received");
+    let eq_rho_j = eq_table(&rho[..BIT_VARS]);
+    let w_rho = eval_step_weight(system, eq_r_j, r_i, &eq_rho_j, &rho[BIT_VARS..], BinExt::ONE, gamma);
+    if !a.zero(f_inner + val.clone() * w_rho) {
+        return Err(WordOpsError::InnerFinal);
     }
-    let mut point = Vec::with_capacity(expected_vars);
-    for &msg in rounds {
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        claim = quad_next_claim(claim, msg, r);
-        point.push(r);
-    }
-    Some((point, claim))
+    Ok((rho, val))
 }
 
 fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
@@ -3853,8 +3882,8 @@ impl WordAndProof {
     }
 }
 
-/// Transparent 64-bit word `BitAnd`/`Shift` coprocessor on one `6 + word_vars`-bit segment
-/// (zero blinding half, 2x smaller segment than [`WordAndZkCo`]).
+/// 64-bit word `BitAnd`/`Shift` coprocessor on one `6 + word_vars`-bit segment, transparent or
+/// hiding ([`Coprocessor`]); no blinding half, so half the segment of [`WordAndZkCo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordAndCo<'a> {
     pub system: &'a WordSystem,
@@ -3906,13 +3935,34 @@ impl CoProver for WordAndCo<'_> {
     type Proof = WordAndProof;
     type Error = WordOpsError;
 
-    fn prove(
-        &self,
-        table: &Bits<'_>,
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<(WordAndProof, Vec<Claim>), WordOpsError> {
-        let (tau_j, tau_i) = self.bind(table.layout, t)?;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WordAndProof, Vec<Claim>), WordOpsError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for WordAndCo<'_> {
+    type Proof = WordAndProof;
+    type Error = WordOpsError;
+
+    fn verify(&self, layout: &Layout, proof: &WordAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WordOpsError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for the transparent and the hiding mode ([`crate::hidden`]). In the hiding
+/// mode the round messages, the finals and the segment's value are padded, and the gate
+/// `A B + C` at the outer point is the one product of hidden values.
+impl Coprocessor for WordAndCo<'_> {
+    type Proof = WordAndProof;
+    type Error = WordOpsError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let outer = BIT_VARS + self.system.transparent_row_vars();
+        HiddenShape { sends: 3 * outer + 3 + inner_sends(self.system.transparent_word_vars()), products: 1 }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WordAndProof, Vec<Claim>), WordOpsError> {
+        let (tau_j, tau_i) = self.bind(table.layout, tx.t())?;
         let seg_words = table.segment(self.seg);
         let row_layout = RowLayout::from_system(self.system);
         let rv = row_layout.row_vars_transparent();
@@ -3950,66 +4000,50 @@ impl CoProver for WordAndCo<'_> {
 
         let tau: Vec<BinExt> = tau_j.iter().chain(&tau_i).copied().collect();
         let region = OuterRegion { w_m: BIT_VARS + rv, weight: BinExt::ONE, rows: RowWeight::Table(e_rows), a_words, b_words, c_words };
-        let (outer, r_outer, finals) = prove_outer_zerocheck(BIT_VARS + rv, &tau, vec![region], LABEL_PLAIN_OUTER, t);
-        let finals = finals[0];
-        t.absorb_ext(LABEL_PLAIN_FINALS, &finals);
-        let gamma = t.challenge_ext();
+        let (outer, r_outer, finals) = prove_outer_zerocheck(BIT_VARS + rv, &tau, vec![region], LABEL_PLAIN_OUTER, tx);
+        let finals: [BinExt; 3] = tx.send(LABEL_PLAIN_FINALS, &finals[0]).try_into().expect("three finals sent");
+        let gamma = tx.t().challenge_ext();
 
         let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
         let r_i = &r_outer[BIT_VARS..];
         let mut w_tbl = vec![BinExt::ZERO; 1usize << self.system.transparent_segment_vars()];
         accumulate_step_weights(self.system, &eq_r_j, r_i, BinExt::ONE, gamma, &mut w_tbl);
 
-        let (inner, rho, seg_val) = prove_quad_inner_bits(w_tbl, seg_words, LABEL_PLAIN_INNER, t);
+        let (inner, rho, seg_val) = prove_quad_inner_bits(w_tbl, seg_words, LABEL_PLAIN_INNER, tx);
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho));
-        t.absorb_ext(LABEL_PLAIN_VAL, &[seg_val]);
+        let sent_val = tx.send(LABEL_PLAIN_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho), seg_val);
-        Ok((WordAndProof { outer, finals, inner, seg_val }, vec![claim]))
+        Ok((WordAndProof { outer, finals, inner, seg_val: sent_val }, vec![claim]))
     }
-}
 
-impl CoVerifier for WordAndCo<'_> {
-    type Proof = WordAndProof;
-    type Error = WordOpsError;
-
-    fn verify(&self, layout: &Layout, proof: &WordAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WordOpsError> {
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &WordAndProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
         let (tau_j, tau_i) = self.bind(layout, t)?;
         let rv = self.system.transparent_row_vars();
         let (r_outer, f_outer) =
-            verify_rounds(t.inner_mut(), LABEL_PLAIN_OUTER, BinExt::ZERO, &proof.outer, BIT_VARS + rv, 3)
+            hidden::verify_rounds(a, t, LABEL_PLAIN_OUTER, A::V::from(BinExt::ZERO), &proof.outer, BIT_VARS + rv, 3)
                 .ok_or(WordOpsError::ProofShape)?;
-        t.absorb_ext(LABEL_PLAIN_FINALS, &proof.finals);
+        let (fin, gate) = recv_finals(a, t, LABEL_PLAIN_FINALS, &proof.finals);
         let gamma = t.challenge_ext();
 
         let r_j = &r_outer[..BIT_VARS];
         let r_i = &r_outer[BIT_VARS..];
-        let i_dot = eval_i_dot(self.system, &tau_i, r_i);
-        let e_eval = eq_eval(&tau_j, r_j) * i_dot;
-        let [va, vb, vc] = proof.finals;
-        if f_outer != e_eval * ((va * vb) ^ vc) {
+        let e_eval = eq_eval(&tau_j, r_j) * eval_i_dot(self.system, &tau_i, r_i);
+        if !a.zero(f_outer + gate * e_eval) {
             return Err(WordOpsError::OuterFinal);
         }
 
         let eq_r_j = eq_table(r_j);
-        let const_sum = compute_const_sum(self.system, &eq_r_j, r_i, BinExt::ONE, gamma);
-        let g2 = gamma * gamma;
-        let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
-
-        let inner_vars = self.system.transparent_segment_vars();
-        let (rho, f_inner) =
-            verify_quad_inner(target, &proof.inner, inner_vars, LABEL_PLAIN_INNER, t)
-                .ok_or(WordOpsError::ProofShape)?;
-        t.absorb_ext(LABEL_PLAIN_VAL, &[proof.seg_val]);
-
-        let eq_rho_j = eq_table(&rho[..BIT_VARS]);
-        let rho_w = &rho[BIT_VARS..];
-        let w_rho = eval_step_weight(self.system, &eq_r_j, r_i, &eq_rho_j, rho_w, BinExt::ONE, gamma);
-        if f_inner != w_rho * proof.seg_val {
-            return Err(WordOpsError::InnerFinal);
-        }
-
-        Ok(vec![(layout.lift(self.seg, &rho), proof.seg_val)])
+        let (rho, val) = verify_inner_in(
+            a, t, self.system, &fin, &eq_r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_PLAIN_INNER, LABEL_PLAIN_VAL,
+        )?;
+        Ok(vec![(layout.lift(self.seg, &rho), val)])
     }
 }
 
@@ -4150,13 +4184,32 @@ impl CoProver for SimdWordAndCo<'_> {
     type Proof = SimdWordAndProof;
     type Error = WordOpsError;
 
-    fn prove(
-        &self,
-        table: &Bits<'_>,
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<(SimdWordAndProof, Vec<Claim>), WordOpsError> {
-        let (tau_j, tau_i, tau_l) = self.bind(table.layout, t)?;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(SimdWordAndProof, Vec<Claim>), WordOpsError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for SimdWordAndCo<'_> {
+    type Proof = SimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn verify(&self, layout: &Layout, proof: &SimdWordAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WordOpsError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for both modes, as [`WordAndCo`]'s: one product of hidden values.
+impl Coprocessor for SimdWordAndCo<'_> {
+    type Proof = SimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let outer = BIT_VARS + self.system.transparent_row_vars() + self.lane_vars;
+        HiddenShape { sends: 3 * outer + 3 + inner_sends(self.system.transparent_word_vars()), products: 1 }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(SimdWordAndProof, Vec<Claim>), WordOpsError> {
+        let (tau_j, tau_i, tau_l) = self.bind(table.layout, tx.t())?;
         let seg_words = table.segment(self.seg);
         let wv = self.system.transparent_word_vars();
         let rv = self.system.transparent_row_vars();
@@ -4183,10 +4236,9 @@ impl CoProver for SimdWordAndCo<'_> {
         let tau: Vec<BinExt> = tau_j.iter().chain(&tau_i).chain(&tau_l).copied().collect();
         let w = BIT_VARS + rv + lv;
         let region = OuterRegion { w_m: w, weight: BinExt::ONE, rows: RowWeight::Table(e_rows), a_words, b_words, c_words };
-        let (outer, r_outer, finals) = prove_outer_zerocheck(w, &tau, vec![region], LABEL_SIMD_OUTER, t);
-        let finals = finals[0];
-        t.absorb_ext(LABEL_SIMD_FINALS, &finals);
-        let gamma = t.challenge_ext();
+        let (outer, r_outer, finals) = prove_outer_zerocheck(w, &tau, vec![region], LABEL_SIMD_OUTER, tx);
+        let finals: [BinExt; 3] = tx.send(LABEL_SIMD_FINALS, &finals[0]).try_into().expect("three finals sent");
+        let gamma = tx.t().challenge_ext();
 
         let r_j = &r_outer[..BIT_VARS];
         let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
@@ -4201,73 +4253,51 @@ impl CoProver for SimdWordAndCo<'_> {
         let mut w_step = vec![BinExt::ZERO; step_bits];
         accumulate_step_weights(self.system, &eq_r_j, r_i, BinExt::ONE, gamma, &mut w_step);
 
-        let (inner, rho_step, seg_val) = prove_quad_inner(w_step, m_folded, LABEL_SIMD_INNER, t);
+        let (inner, rho_step, seg_val) = prove_quad_inner(w_step, m_folded, LABEL_SIMD_INNER, tx);
         let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
         rho_full.extend_from_slice(&rho_step);
         rho_full.extend_from_slice(rho_lane);
         debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
-        t.absorb_ext(LABEL_SIMD_VAL, &[seg_val]);
+        let sent_val = tx.send(LABEL_SIMD_VAL, &[seg_val])[0];
 
         let claim = (table.layout.lift(self.seg, &rho_full), seg_val);
-        Ok((SimdWordAndProof { outer, finals, inner, seg_val }, vec![claim]))
+        Ok((SimdWordAndProof { outer, finals, inner, seg_val: sent_val }, vec![claim]))
     }
-}
 
-impl CoVerifier for SimdWordAndCo<'_> {
-    type Proof = SimdWordAndProof;
-    type Error = WordOpsError;
-
-    fn verify(
+    fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
         proof: &SimdWordAndProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, WordOpsError> {
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
         let (tau_j, tau_i, tau_l) = self.bind(layout, t)?;
         let rv = self.system.transparent_row_vars();
-        let wv = self.system.transparent_word_vars();
         let lv = self.lane_vars;
 
         let (r_outer, f_outer) =
-            verify_rounds(t.inner_mut(), LABEL_SIMD_OUTER, BinExt::ZERO, &proof.outer, BIT_VARS + rv + lv, 3)
+            hidden::verify_rounds(a, t, LABEL_SIMD_OUTER, A::V::from(BinExt::ZERO), &proof.outer, BIT_VARS + rv + lv, 3)
                 .ok_or(WordOpsError::ProofShape)?;
-        t.absorb_ext(LABEL_SIMD_FINALS, &proof.finals);
+        let (fin, gate) = recv_finals(a, t, LABEL_SIMD_FINALS, &proof.finals);
         let gamma = t.challenge_ext();
 
         let r_j = &r_outer[..BIT_VARS];
         let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
         let rho_lane = &r_outer[BIT_VARS + rv..];
 
-        let i_dot = eval_i_dot(self.system, &tau_i, r_i);
-        let e_eval = eq_eval(&tau_j, r_j) * i_dot * eq_eval(&tau_l, rho_lane);
-        let [va, vb, vc] = proof.finals;
-        if f_outer != e_eval * ((va * vb) ^ vc) {
+        let e_eval = eq_eval(&tau_j, r_j) * eval_i_dot(self.system, &tau_i, r_i) * eq_eval(&tau_l, rho_lane);
+        if !a.zero(f_outer + gate * e_eval) {
             return Err(WordOpsError::OuterFinal);
         }
 
-        // Rank-1 inner collapse: `sum_l eq(rho_lane, l) == 1`, so `const_sum` and `W_step` are
-        // evaluated ONCE in `O(|terms| + log B)` completely independent of `B = 2^lane_vars`!
+        // Rank-1 inner collapse: `sum_l eq(rho_lane, l) == 1`, so the constants and the step
+        // weight are evaluated once, in `O(|terms| + log B)` whatever `B = 2^lane_vars` is.
         let eq_r_j = eq_table(r_j);
-        let const_sum = compute_const_sum(self.system, &eq_r_j, r_i, BinExt::ONE, gamma);
-        let g2 = gamma * gamma;
-        let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
-
-        let (rho_step, f_inner) =
-            verify_quad_inner(target, &proof.inner, BIT_VARS + wv, LABEL_SIMD_INNER, t)
-                .ok_or(WordOpsError::ProofShape)?;
-        t.absorb_ext(LABEL_SIMD_VAL, &[proof.seg_val]);
-
-        let eq_rho_j = eq_table(&rho_step[..BIT_VARS]);
-        let rho_w = &rho_step[BIT_VARS..];
-        let w_rho = eval_step_weight(self.system, &eq_r_j, r_i, &eq_rho_j, rho_w, BinExt::ONE, gamma);
-        if f_inner != w_rho * proof.seg_val {
-            return Err(WordOpsError::InnerFinal);
-        }
-
-        let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
-        rho_full.extend_from_slice(&rho_step);
+        let (mut rho_full, val) = verify_inner_in(
+            a, t, self.system, &fin, &eq_r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_SIMD_INNER, LABEL_SIMD_VAL,
+        )?;
         rho_full.extend_from_slice(rho_lane);
-        Ok(vec![(layout.lift(self.seg, &rho_full), proof.seg_val)])
+        Ok(vec![(layout.lift(self.seg, &rho_full), val)])
     }
 }
 
@@ -4520,13 +4550,34 @@ impl CoProver for RaggedSimdWordAndCo<'_> {
     type Proof = RaggedSimdWordAndProof;
     type Error = WordOpsError;
 
-    fn prove(
-        &self,
-        table: &Bits<'_>,
-        _rng: &mut XofRng,
-        t: &mut BinTranscript,
-    ) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
-        let (tau, alpha_pow) = self.bind(table.layout, t)?;
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
+        self.prove_in(table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for RaggedSimdWordAndCo<'_> {
+    type Proof = RaggedSimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn verify(&self, layout: &Layout, proof: &RaggedSimdWordAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WordOpsError> {
+        self.verify_in(layout, proof, &mut Plain, t)
+    }
+}
+
+/// One implementation for both modes. In the hiding mode the shared outer rounds, every region's
+/// finals, inner rounds and segment value are padded, and each region's gate `A_m B_m + C_m` is
+/// one product of hidden values.
+impl Coprocessor for RaggedSimdWordAndCo<'_> {
+    type Proof = RaggedSimdWordAndProof;
+    type Error = WordOpsError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        let per_region: usize = self.regions.iter().map(|r| 3 + inner_sends(r.system.transparent_word_vars())).sum();
+        HiddenShape { sends: 3 * self.max_outer_vars + per_region, products: self.regions.len() }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(RaggedSimdWordAndProof, Vec<Claim>), WordOpsError> {
+        let (tau, alpha_pow) = self.bind(table.layout, tx.t())?;
         let k_reg = self.regions.len();
 
         let mut packed_regions = Vec::with_capacity(k_reg);
@@ -4550,11 +4601,10 @@ impl CoProver for RaggedSimdWordAndCo<'_> {
         }
 
         let (outer, r_outer, finals) =
-            prove_outer_zerocheck(self.max_outer_vars, &tau, packed_regions, LABEL_RAGGED_OUTER, t);
-        for fin in &finals {
-            t.absorb_ext(LABEL_RAGGED_FINALS, fin);
-        }
-        let gamma = t.challenge_ext();
+            prove_outer_zerocheck(self.max_outer_vars, &tau, packed_regions, LABEL_RAGGED_OUTER, tx);
+        let finals: Vec<[BinExt; 3]> =
+            finals.iter().map(|fin| tx.send(LABEL_RAGGED_FINALS, fin).try_into().expect("three finals sent")).collect();
+        let gamma = tx.t().challenge_ext();
 
         let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
         let mut inners = Vec::with_capacity(k_reg);
@@ -4574,36 +4624,31 @@ impl CoProver for RaggedSimdWordAndCo<'_> {
             accumulate_step_weights(r.system, &eq_r_j, r_i, BinExt::ONE, gamma, &mut w_step);
 
             let (inner, rho_step, seg_val) = if lv == 0 {
-                prove_quad_inner_bits(w_step, seg_words, LABEL_RAGGED_INNER, t)
+                prove_quad_inner_bits(w_step, seg_words, LABEL_RAGGED_INNER, tx)
             } else {
-                prove_quad_inner(w_step, fold_lanes(seg_words, wv, &eq_table(rho_lane)), LABEL_RAGGED_INNER, t)
+                prove_quad_inner(w_step, fold_lanes(seg_words, wv, &eq_table(rho_lane)), LABEL_RAGGED_INNER, tx)
             };
 
             let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
             rho_full.extend_from_slice(&rho_step);
             rho_full.extend_from_slice(rho_lane);
             debug_assert_eq!(seg_val, mle_eval_bits(seg_words, &rho_full));
-            t.absorb_ext(LABEL_RAGGED_VAL, &[seg_val]);
 
             inners.push(inner);
-            seg_vals.push(seg_val);
+            seg_vals.push(tx.send(LABEL_RAGGED_VAL, &[seg_val])[0]);
             claims.push((table.layout.lift(r.seg, &rho_full), seg_val));
         }
 
         Ok((RaggedSimdWordAndProof { outer, finals, inners, seg_vals }, claims))
     }
-}
 
-impl CoVerifier for RaggedSimdWordAndCo<'_> {
-    type Proof = RaggedSimdWordAndProof;
-    type Error = WordOpsError;
-
-    fn verify(
+    fn verify_in<A: Algebra>(
         &self,
         layout: &Layout,
         proof: &RaggedSimdWordAndProof,
+        a: &mut A,
         t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, WordOpsError> {
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WordOpsError> {
         let (tau, alpha_pow) = self.bind(layout, t)?;
         let k_reg = self.regions.len();
         if proof.finals.len() != k_reg || proof.inners.len() != k_reg || proof.seg_vals.len() != k_reg {
@@ -4612,10 +4657,14 @@ impl CoVerifier for RaggedSimdWordAndCo<'_> {
 
         let w_max = self.max_outer_vars;
         let (r_outer, f_outer) =
-            verify_rounds(t.inner_mut(), LABEL_RAGGED_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+            hidden::verify_rounds(a, t, LABEL_RAGGED_OUTER, A::V::from(BinExt::ZERO), &proof.outer, w_max, 3)
                 .ok_or(WordOpsError::ProofShape)?;
+        let mut fins = Vec::with_capacity(k_reg);
+        let mut gates = Vec::with_capacity(k_reg);
         for fin in &proof.finals {
-            t.absorb_ext(LABEL_RAGGED_FINALS, fin);
+            let (fin, gate) = recv_finals(a, t, LABEL_RAGGED_FINALS, fin);
+            fins.push(fin);
+            gates.push(gate);
         }
         let gamma = t.challenge_ext();
 
@@ -4626,48 +4675,28 @@ impl CoVerifier for RaggedSimdWordAndCo<'_> {
         }
         // Note: `eq(tau[..w_m], r_outer[..w_m]) * prod_{j = w_m .. W - 1} eq(tau[j], r_outer[j]) == eq(tau, r_outer)`.
         let eq_tau_rho = eq_eval(&tau, &r_outer);
-        let mut weighted_gate_sum = BinExt::ZERO;
-        for (m, r) in self.regions.iter().enumerate() {
-            let [va, vb, vc] = proof.finals[m];
-            let w_m = r.outer_vars();
-            weighted_gate_sum ^= alpha_pow[m] * suf_chi[w_m] * ((va * vb) ^ vc);
+        let mut weighted_gate_sum = A::V::from(BinExt::ZERO);
+        for ((r, gate), &weight) in self.regions.iter().zip(gates).zip(&alpha_pow) {
+            weighted_gate_sum = weighted_gate_sum + gate * (weight * suf_chi[r.outer_vars()]);
         }
-        if f_outer != eq_tau_rho * weighted_gate_sum {
+        if !a.zero(f_outer + weighted_gate_sum * eq_tau_rho) {
             return Err(WordOpsError::OuterFinal);
         }
 
         let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
-        let g2 = gamma * gamma;
+        let gammas = (gamma, gamma * gamma);
         let mut claims = Vec::with_capacity(k_reg);
 
         for (m, r) in self.regions.iter().enumerate() {
-            let wv = r.system.transparent_word_vars();
             let rv = r.system.transparent_row_vars();
-            let lv = r.lane_vars;
             let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
-            let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + lv];
+            let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + r.lane_vars];
 
-            let [va, vb, vc] = proof.finals[m];
-            let const_sum = compute_const_sum(r.system, &eq_r_j, r_i, BinExt::ONE, gamma);
-            let target = va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum;
-
-            let (rho_step, f_inner) =
-                verify_quad_inner(target, &proof.inners[m], BIT_VARS + wv, LABEL_RAGGED_INNER, t)
-                    .ok_or(WordOpsError::ProofShape)?;
-            let seg_val = proof.seg_vals[m];
-            t.absorb_ext(LABEL_RAGGED_VAL, &[seg_val]);
-
-            let eq_rho_j = eq_table(&rho_step[..BIT_VARS]);
-            let rho_w = &rho_step[BIT_VARS..];
-            let w_rho = eval_step_weight(r.system, &eq_r_j, r_i, &eq_rho_j, rho_w, BinExt::ONE, gamma);
-            if f_inner != w_rho * seg_val {
-                return Err(WordOpsError::InnerFinal);
-            }
-
-            let mut rho_full = Vec::with_capacity(BIT_VARS + wv + lv);
-            rho_full.extend_from_slice(&rho_step);
+            let (mut rho_full, val) = verify_inner_in(
+                a, t, r.system, &fins[m], &eq_r_j, r_i, gammas, &proof.inners[m], proof.seg_vals[m], LABEL_RAGGED_INNER, LABEL_RAGGED_VAL,
+            )?;
             rho_full.extend_from_slice(rho_lane);
-            claims.push((layout.lift(r.seg, &rho_full), seg_val));
+            claims.push((layout.lift(r.seg, &rho_full), val));
         }
 
         Ok(claims)
@@ -5258,6 +5287,7 @@ mod tests {
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
     use dsig_binfield::BinTarget;
+    use dsig_field::sumcheck::verify_rounds;
 
     #[test]
     fn add32_pair_handles_carries_without_cross_lane_leak() {
@@ -5795,7 +5825,7 @@ mod tests {
         };
         let regions = vec![region(6, alpha_pow[0], &a0, &b0, &c0), region(8, alpha_pow[1], &a1, &b1, &c1)];
         let t0 = std::time::Instant::now();
-        let (rounds, r_out, finals) = prove_outer_zerocheck(w_max, &tau, regions, LABEL_RAGGED_OUTER, &mut tp);
+        let (rounds, r_out, finals) = prove_outer_zerocheck(w_max, &tau, regions, LABEL_RAGGED_OUTER, &mut Tx::plain(&mut tp));
         let dt = t0.elapsed();
         assert!(dt.as_millis() < 200, "skewed w_max=26 ragged outer zerocheck took {dt:?}");
 
@@ -6491,5 +6521,186 @@ mod tests {
         let mut tv_b = BinTranscript::new(b"test-uniform-block-zk-bad");
         let mut sv_b = ZkSlabVerifier::new(layout, &shapes, &bad_o, b"ubzk", &mut tv_b).unwrap();
         assert_eq!(sv_b.run(&co, &bad_p, &mut tv_b), Err(ZkSlabError::Coprocessor(WordOpsError::OuterFinal)));
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // The transparent word coprocessors in the hiding mode (`crate::hidden`)
+    // --------------------------------------------------------------------------------------------
+
+    use crate::hidden::harness::{self, Cheat};
+    use crate::zk::ZkPcsMode;
+
+    /// The 5-word system of the SIMD test: a 32-bit pair addition and one shifted AND.
+    fn add_shift_system() -> WordSystem {
+        let mut sys = WordSystem::from_entries(5, WordSystem::add32_pair(0, 1, 2, 3));
+        sys.push(BitAndEntry {
+            a: WordLin::word(2),
+            b: WordLin::shifted(0, ShiftOp::Rotr64(13)),
+            c: WordLin::word(4).xor_with(&WordLin::from_const(0x1357_9BDF_2468_ACE0)),
+        });
+        sys
+    }
+
+    /// `lanes` witnesses of [`add_shift_system`]; their first four words satisfy the pair addition alone.
+    fn add_shift_lanes(lanes: usize, seed: u8) -> Vec<Vec<u64>> {
+        let sys = add_shift_system();
+        let mut rng = XofRng::from_seed([seed; 32]);
+        (0..lanes)
+            .map(|_| {
+                let (a, b) = (rng.next_u64(), rng.next_u64());
+                let (sum, carry) = add32_pair_witness(a, b);
+                let w = vec![a, b, sum, carry, (sum & a.rotate_right(13)) ^ 0x1357_9BDF_2468_ACE0];
+                assert!(sys.eval_check(&w));
+                w
+            })
+            .collect()
+    }
+
+    /// One lane of `sys` in a segment of its own.
+    fn one_lane<'a>(sys: &'a WordSystem, seed: u8) -> (Layout, Vec<u64>, WordAndCo<'a>) {
+        let layout = Layout::new(&[("w", WordAndCo::segment_vars(sys))]).unwrap();
+        let co = WordAndCo::new(&layout, "w", sys).unwrap();
+        let mut table = vec![0u64; layout.words()];
+        co.fill(&layout, &add_shift_lanes(1, seed)[0], &mut table);
+        (layout, table, co)
+    }
+
+    /// Sixteen lanes of `sys` in one segment.
+    fn sixteen_lanes<'a>(sys: &'a WordSystem, seed: u8) -> (Layout, Vec<u64>, SimdWordAndCo<'a>) {
+        let layout = Layout::new(&[("w", SimdWordAndCo::segment_vars(sys, 4))]).unwrap();
+        let co = SimdWordAndCo::new(&layout, "w", sys, 4).unwrap();
+        let mut table = vec![0u64; layout.words()];
+        co.fill(&layout, &add_shift_lanes(16, seed), &mut table);
+        (layout, table, co)
+    }
+
+    /// Two regions in one ragged batch: sixteen lanes of `sys` and one lane of the pair addition `pair`.
+    fn two_regions<'a>(sys: &'a WordSystem, pair: &'a WordSystem, seed: u8) -> (Layout, Vec<u64>, RaggedSimdWordAndCo<'a>) {
+        let layout = Layout::new(&[("a", sys.simd_segment_vars(4)), ("b", pair.simd_segment_vars(0))]).unwrap();
+        let co = RaggedSimdWordAndCo::from_named(&layout, &[("a", 4, sys), ("b", 0, pair)]).unwrap();
+        let mut table = vec![0u64; layout.words()];
+        co.fill_region(&layout, 0, &add_shift_lanes(16, seed), &mut table);
+        let short: Vec<Vec<u64>> = add_shift_lanes(1, seed ^ 0x80).into_iter().map(|w| w[..4].to_vec()).collect();
+        assert!(pair.eval_check(&short[0]));
+        co.fill_region(&layout, 1, &short, &mut table);
+        (layout, table, co)
+    }
+
+    fn flip(table: &mut [u64], position: usize) {
+        table[position / 64] ^= 1 << (position % 64);
+    }
+
+    /// The field elements of a proof in the order the prover sent them.
+    fn sent_one(outer: &[Vec<BinExt>], finals: &[BinExt; 3], inner: &[[BinExt; 2]], seg_val: BinExt) -> Vec<BinExt> {
+        let mut v: Vec<BinExt> = outer.iter().flatten().copied().collect();
+        v.extend(finals);
+        v.extend(inner.iter().flatten());
+        v.push(seg_val);
+        v
+    }
+
+    fn sent_ragged(p: &RaggedSimdWordAndProof) -> Vec<BinExt> {
+        let mut v: Vec<BinExt> = p.outer.iter().flatten().copied().collect();
+        v.extend(p.finals.iter().flatten());
+        for (inner, &val) in p.inners.iter().zip(&p.seg_vals) {
+            v.extend(inner.iter().flatten());
+            v.push(val);
+        }
+        v
+    }
+
+    /// The three coprocessors run hiding on their transparent segments, on both openings. The
+    /// coprocessor's part of a hiding proof has the transparent proof's bytes; a region adds the
+    /// three field elements of its one product; every sent element used one pad.
+    #[test]
+    fn the_word_coprocessors_run_hiding_on_their_transparent_segments() {
+        let (sys, pair) = (add_shift_system(), WordSystem::from_entries(4, WordSystem::add32_pair(0, 1, 2, 3)));
+        let plain_bytes = |layout: &Layout, table: &[u64], prove: &dyn Fn(&Bits<'_>, &mut BinTranscript) -> usize| {
+            prove(&Bits { layout, words: table }, &mut BinTranscript::new(b"plain"))
+        };
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let (layout, table, co) = one_lane(&sys, 1);
+            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
+            assert_eq!((sent.len(), 1), (co.hidden_shape(&layout).sends, co.hidden_shape(&layout).products));
+            assert_eq!((proof.products.len(), proof.cross.len(), proof.opened.len()), (1, 1, 1));
+            let plain = plain_bytes(&layout, &table, &|bits, t| co.prove(bits, &mut XofRng::from_seed([1; 32]), t).unwrap().0.to_bytes().len());
+            assert_eq!(proof.inner.to_bytes().len(), plain);
+
+            let (layout, table, co) = sixteen_lanes(&sys, 2);
+            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
+            assert_eq!(sent.len(), co.hidden_shape(&layout).sends);
+            assert_eq!(proof.products.len(), 1);
+            let plain = plain_bytes(&layout, &table, &|bits, t| co.prove(bits, &mut XofRng::from_seed([1; 32]), t).unwrap().0.to_bytes().len());
+            assert_eq!(proof.inner.to_bytes().len(), plain);
+
+            let (layout, table, co) = two_regions(&sys, &pair, 3);
+            let proof = harness::run(&layout, &table, &co, mode, Cheat::default()).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert_eq!(sent_ragged(&proof.inner).len(), co.hidden_shape(&layout).sends);
+            assert_eq!((proof.products.len(), co.hidden_shape(&layout).products), (2, 2));
+            let plain = plain_bytes(&layout, &table, &|bits, t| co.prove(bits, &mut XofRng::from_seed([1; 32]), t).unwrap().0.to_bytes().len());
+            assert_eq!(proof.inner.to_bytes().len(), plain);
+        }
+    }
+
+    /// A table with one false row, on each coprocessor and both openings
+    /// ([`harness::refusals`]): the honest prover refuses it; a prover that skips the outer final
+    /// check (check `0` of each verifier: the gate `A B + C` at the outer point) is refused at the
+    /// opening; with that check skipped by both parties the false table is accepted; and a prover
+    /// that makes every check and goes on is refused by the verifier.
+    #[test]
+    fn a_false_row_is_refused_hiding_and_accepted_without_the_outer_final_check() {
+        let (sys, pair) = (add_shift_system(), WordSystem::from_entries(4, WordSystem::add32_pair(0, 1, 2, 3)));
+
+        let (layout, mut table, co) = one_lane(&sys, 4);
+        flip(&mut table, co.bit_position(&layout, 4, 37));
+        harness::refusals(&layout, &table, &co, 0);
+
+        let (layout, mut table, co) = sixteen_lanes(&sys, 5);
+        flip(&mut table, co.bit_position(&layout, 15, 2, 11));
+        harness::refusals(&layout, &table, &co, 0);
+
+        // The lie is in the small region; the shared outer zerocheck carries it.
+        let (layout, mut table, co) = two_regions(&sys, &pair, 6);
+        flip(&mut table, co.bit_position(&layout, 1, 0, 3, 5));
+        harness::refusals(&layout, &table, &co, 0);
+    }
+
+    /// A hiding proof binds what it sends: one padded element changed after proving (a round
+    /// message, a final, the segment's value, a product's message) is refused, at the opening
+    /// when the change leaves the proof's shape and public checks intact.
+    #[test]
+    fn a_changed_element_of_a_hiding_word_proof_is_refused() {
+        let sys = add_shift_system();
+        let (layout, table, co) = sixteen_lanes(&sys, 7);
+        type P = crate::hidden::HiddenProof<SimdWordAndProof>;
+        let changes: [(&str, &dyn Fn(&mut P)); 5] = [
+            ("an outer round", &|p| p.inner.outer[3][1] += BinExt::ONE),
+            ("a final", &|p| p.inner.finals[2] += BinExt::ONE),
+            ("an inner round", &|p| p.inner.inner[0][0] += BinExt::ONE),
+            ("the segment's value", &|p| p.inner.seg_val += BinExt::ONE),
+            ("a product's opened value", &|p| p.opened[0] += BinExt::ONE),
+        ];
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            for (what, change) in changes {
+                let verdict = harness::run_tampered(&layout, &table, &co, mode, Cheat::default(), change).map(|_| ()).unwrap_err();
+                assert!(verdict.starts_with("finish: "), "{mode:?}, {what}: {verdict}");
+            }
+        }
+    }
+
+    /// Two tables that satisfy one system give one view under suitably shifted pads, for each
+    /// coprocessor ([`harness::one_view_two_witnesses`]): what a hiding run shows before the
+    /// opening does not depend on the table.
+    #[test]
+    fn the_pads_of_one_table_explain_the_view_of_another() {
+        let (sys, pair) = (add_shift_system(), WordSystem::from_entries(4, WordSystem::add32_pair(0, 1, 2, 3)));
+        let (layout, wa, co) = one_lane(&sys, 8);
+        harness::one_view_two_witnesses(&layout, &co, &wa, &one_lane(&sys, 9).1, &|p| sent_one(&p.outer, &p.finals, &p.inner, p.seg_val));
+        let (layout, wa, co) = sixteen_lanes(&sys, 10);
+        harness::one_view_two_witnesses(&layout, &co, &wa, &sixteen_lanes(&sys, 11).1, &|p| sent_one(&p.outer, &p.finals, &p.inner, p.seg_val));
+        let (layout, wa, co) = two_regions(&sys, &pair, 12);
+        harness::one_view_two_witnesses(&layout, &co, &wa, &two_regions(&sys, &pair, 13).1, &sent_ragged);
     }
 }

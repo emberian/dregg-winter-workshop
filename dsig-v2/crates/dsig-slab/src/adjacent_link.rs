@@ -1128,9 +1128,8 @@ mod tests {
 
     // --- The hiding mode: this coprocessor has no hiding twin; `crate::hidden` runs it hidden. ---
 
-    use crate::hidden::{DROP_CHECK, HiddenProof, Recorder};
-    use crate::zk::{ZkPcsMode, ZkSlabProver, ZkSlabVerifier};
-    use dsig_binfield::zk_ligero::BinZkProfile;
+    use crate::hidden::harness::{self, Cheat};
+    use crate::zk::ZkPcsMode;
 
     fn local_link(layout: &Layout, lv: usize, shift: usize) -> AdjacentLinkCo {
         let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
@@ -1144,24 +1143,8 @@ mod tests {
     /// (prover, verifier): a prover that skips a check is one that ignores it, since the honest
     /// prover refuses a witness that fails a check.
     fn hidden_run_dropping(layout: &Layout, table: &[u64], co: &AdjacentLinkCo, mode: ZkPcsMode, drop: (Option<usize>, Option<usize>)) -> Result<(usize, usize), String> {
-        let shapes = vec![co.hidden_shape(layout).mask_shape()];
-        let profile = BinZkProfile::Everyday80;
-        let mut rng = XofRng::from_seed([0x51; 32]);
-        let mut t = BinTranscript::new(b"adj-hidden");
-        let mut sp = ZkSlabProver::commit_with_mode(layout.clone(), table, &shapes, b"stmt", profile, mode, &mut rng, &mut t)
-            .map_err(|e| format!("prove: {e:?}"))?;
-        DROP_CHECK.set(drop.0);
-        let proof = sp.run_hidden(co, &mut rng, &mut t);
-        DROP_CHECK.set(drop.1);
-        let proof: HiddenProof<AdjacentLinkProof> = proof.map_err(|e| format!("prove: {e:?}"))?;
-        let opening = sp.open_slab(&mut t).map_err(|e| format!("prove: {e:?}"))?;
-        let mut t = BinTranscript::new(b"adj-hidden");
-        let mut sv = ZkSlabVerifier::new_with_mode(layout.clone(), &shapes, &opening, b"stmt", profile, mode, &mut t)
-            .map_err(|e| format!("run: {e:?}"))?;
-        let ran = sv.run_hidden(co, &proof, &mut t);
-        DROP_CHECK.set(None);
-        ran.map_err(|e| format!("run: {e:?}"))?;
-        sv.finish_slab(&opening, &mut t).map_err(|e| format!("finish: {e:?}"))?;
+        let cheat = Cheat { prover_drops: drop.0, verifier_drops: drop.1, keeps_false: false };
+        let proof = harness::run(layout, table, co, mode, cheat)?;
         Ok((proof.inner.to_bytes().len(), dsig_binfield::BIN_EXT_BYTES * (proof.products.len() + proof.cross.len() + proof.opened.len())))
     }
 
@@ -1225,6 +1208,10 @@ mod tests {
                 assert!(cheat.starts_with("finish: "), "{mode:?}: {cheat}");
                 hidden_local_dropping(lv, shift, words, mode, (shift_check, shift_check))
                     .unwrap_or_else(|e| panic!("{mode:?}: the lie without the shift check: {e}"));
+                // A prover that makes every check on the false table and goes on: the verifier refuses.
+                let (layout, table) = host_table(lv, words);
+                harness::false_checks_are_refused(&layout, &table, &local_link(&layout, lv, shift), mode)
+                    .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             }
         }
         // A true table: a prover that drops a check the verifier makes is refused whichever check
@@ -1287,100 +1274,13 @@ mod tests {
         log
     }
 
-    /// Everything a hiding run shows before the opening: the padded messages, the products'
-    /// messages, the queries and the claims' public parts; and the pads it ran under.
-    #[allow(clippy::type_complexity)]
-    fn hidden_view(
-        layout: &Layout,
-        co: &AdjacentLinkCo,
-        words: &[u64],
-        sends: Result<&[BinExt], &[BinExt]>,
-        product_pads: &dyn Fn(&[(BinExt, BinExt)], &[BinExt]) -> Vec<BinExt>,
-    ) -> (Vec<BinExt>, (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>), Vec<dsig_binfield::zk_masks::SparseQuery>, Vec<(Vec<BinExt>, crate::hidden::Hid)>, Vec<BinExt>) {
-        let shape = co.hidden_shape(layout);
-        let bits = Bits { layout, words };
-        let mut t = BinTranscript::new(b"view");
-        let replay = t.clone();
-        // `Ok(pads)`: the committed pads. `Err(view)`: the padded values, the pads derived.
-        let (proof, true_claims, send_pads) = match sends {
-            Ok(pads) => {
-                let mut tx = Tx::padded(&mut t, pads);
-                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
-                assert!(tx.used_exactly(shape.sends));
-                (p, c, pads.to_vec())
-            }
-            Err(view) => {
-                let mut tx = Tx::explaining(&mut t, view);
-                let (p, c) = co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
-                (p, c, tx.explained_pads())
-            }
-        };
-        assert_eq!(send_pads.len(), shape.sends);
-        // The factors of the products depend on the message pads only (no product feeds another here).
-        let mut pads = send_pads.clone();
-        pads.resize(shape.slots(), BinExt::ZERO);
-        let factors = {
-            let mut rec = Recorder::prover(0, shape, &pads);
-            co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
-            rec.factor_values()
-        };
-        pads.truncate(shape.sends);
-        pads.extend(product_pads(&factors, &send_pads));
-        let mut rec = Recorder::prover(0, shape, &pads);
-        let claims = co.verify_in(layout, &proof, &mut rec, &mut replay.clone()).unwrap();
-        let (msgs, queries) = rec.seal_prover(&mut t).unwrap();
-        for ((z, v), (tz, tv)) in claims.iter().zip(&true_claims) {
-            assert_eq!((z, v.eval(|s| pads[s])), (tz, *tv), "a hidden claim is the true claim under the pads");
-        }
-        assert!(queries.iter().all(|q| q.terms.iter().fold(BinExt::ZERO, |a, &(s, k)| a + k * pads[s]) == q.value), "every query holds of the pads");
-        (sent_in_order(&proof), msgs, queries, claims, pads)
-    }
-
-    /// Zero knowledge of the run, as a statement about pads: take the view of one witness under
-    /// uniform pads; for another witness of the same shape there are pads (the first witness's,
-    /// shifted) under which its honest run shows exactly that view, with the same queries, all of
-    /// them true, and the same public parts of its claims. The pads are in bijection, so under
-    /// uniform pads the two views are identically distributed. What is left is the opening.
+    /// Zero knowledge of the run, as a statement about pads ([`harness::one_view_two_witnesses`]):
+    /// the pads of one witness, shifted, explain the view of another, with every query true.
     #[test]
     fn the_pads_of_one_witness_explain_the_view_of_another() {
         let lv = 4;
         let layout = Layout::new(&[("host", lv + 9)]).unwrap();
         let co = local_link(&layout, lv, 1);
-        let shape = co.hidden_shape(&layout);
-        let (wa, wb) = (chains(lv, &[3, 5, 1, 4]), chains(lv, &[9, 2, 2]));
-        assert_ne!(wa, wb);
-        let mut rng = XofRng::from_seed([0x77; 32]);
-        let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
-        let pads_a: Vec<BinExt> = (0..shape.slots()).map(|_| ext()).collect();
-        let a = hidden_view(&layout, &co, &wa, Ok(&pads_a[..shape.sends]), &|_, _| pads_a[shape.sends..].to_vec());
-
-        // The verifier's `e` of the products, from the view alone.
-        let sent = a.0.clone();
-        assert_eq!(sent.len(), shape.sends);
-        let (products, cross, opened) = &a.1;
-        let e = {
-            let mut t = BinTranscript::new(b"view");
-            let mut tx = Tx::explaining(&mut t, &sent);
-            let bits = Bits { layout: &layout, words: &wb };
-            co.prove_in(&bits, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
-            t.absorb_ext(crate::hidden::LABEL_PRODUCTS, products);
-            t.absorb_ext(crate::hidden::LABEL_PRODUCTS, cross);
-            t.challenge_ext()
-        };
-        // The second witness's pads: its messages' pads are derived from the view; per product,
-        // `alpha' = z + e a'`, and the two pads that keep `w'` and `t'`.
-        let b = hidden_view(&layout, &co, &wb, Err(&sent), &|factors, _| {
-            factors
-                .iter()
-                .enumerate()
-                .flat_map(|(j, &(fa, fb))| {
-                    let alpha = opened[j] + e * fa;
-                    [products[j] + fa * fb, alpha, cross[j] + alpha * fb]
-                })
-                .collect()
-        });
-        assert_eq!((&a.0, &a.1, &a.2), (&b.0, &b.1, &b.2), "one view, two witnesses");
-        assert_eq!(a.3, b.3, "the claims' points, public parts and pads");
-        assert_ne!(a.4, b.4, "under different pads");
+        harness::one_view_two_witnesses(&layout, &co, &chains(lv, &[3, 5, 1, 4]), &chains(lv, &[9, 2, 2]), &sent_in_order);
     }
 }

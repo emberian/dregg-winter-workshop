@@ -538,7 +538,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     bad_m_stmt.settled_root[0] ^= 1;
     assert!(merkle_prog.verify_akita(&bad_m_stmt, &akita_dec).is_err());
 
-    // --- Part C: Hiding Zero-Knowledge Mode (`WordAndZkCo` + `PointerLinkZkCo`) ---
+    // --- Part C: Hiding Zero-Knowledge Mode (the word rows run hiding + `PointerLinkZkCo`) ---
     // 1. Recursive ADT tree evaluator in Hiding ZK mode via unified `prove` / `verify` API!
     let zk_mode = SemOpeningMode::Zk(BinZkProfile::Everyday80);
     let zk_tree = tree_prog.prove(&tree_exec, zk_mode, [0x55; 32]).unwrap();
@@ -555,8 +555,8 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
     bad_t_stmt.settled_root[0] ^= 1;
     assert!(tree_prog.verify(&bad_t_stmt, zk_mode, &zk_tree).is_err());
 
-    // 2. Lazy Merkle DAG `while` loop in Hiding ZK mode (depth 2, ZK WordSystem TurboShake12 +
-    //    call, arena and hash `PointerLinkZkCo` + WordAndZkCo)!
+    // 2. Lazy Merkle DAG `while` loop in Hiding ZK mode (depth 2, the TurboShake12 sponge as
+    //    word rows + call, arena and hash `PointerLinkZkCo`)!
     let mut zk_m_arena = Vec::new();
     let zk_steps = vec![(false, [11, 22, 33, 44]), (true, [55, 66, 77, 88])];
     let (zk_leaf_ptr, zk_path_head, _) =
@@ -595,7 +595,7 @@ fn scenario5_adversarial_falsifiers_akita_compression_and_hiding_zk() {
         "a mutated exec link proof must be rejected by verifier"
     );
 
-    // Dynamic dispatch with `IntMulZkCo` + `PointerLinkZkCo` + `WordAndZkCo` in ZK mode!
+    // Dynamic dispatch with `IntMulZkCo` + `PointerLinkZkCo` + hiding word rows in ZK mode!
     let disp_prog = build_dynamic_dispatch_book();
     let mut d_arena = Vec::new();
     alloc_arena_cons(&mut d_arena, 0, 0);
@@ -836,12 +836,12 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     // Both traces produce IDENTICALLY shaped proofs across every coprocessor & opening batch!
     // (Only the random-query deduplicated Merkle multiproof sibling count in `opening.trace` varies with Fiat-Shamir coins.)
     assert_eq!(proof_a.trace_shape, proof_b.trace_shape);
-    assert_eq!(proof_a.regions.len(), 4);
-    assert_eq!(proof_b.regions.len(), 4);
-    assert_eq!(proof_a.entry.byte_len(), proof_b.entry.byte_len());
-    for k in 0..4 {
-        assert_eq!(proof_a.regions[k].byte_len(), proof_b.regions[k].byte_len());
-    }
+    assert_eq!(proof_a.regions.inner.num_regions(), 4);
+    assert_eq!(proof_b.regions.inner.num_regions(), 4);
+    assert_eq!(proof_a.entry.inner.byte_len(), proof_b.entry.inner.byte_len());
+    assert_eq!(proof_a.regions.inner.byte_len(), proof_b.regions.inner.byte_len());
+    assert_eq!(proof_a.regions.inner.inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner.inners.iter().map(Vec::len).collect::<Vec<_>>());
+    assert_eq!((proof_a.regions.products.len(), proof_b.regions.products.len()), (4, 4));
     assert_eq!(proof_a.exec_link.byte_len(), proof_b.exec_link.byte_len());
     assert_eq!(proof_a.wiring.byte_len(), proof_b.wiring.byte_len());
     assert_eq!(proof_a.opening.batch.byte_len(), proof_b.opening.batch.byte_len());
@@ -938,11 +938,10 @@ fn scenario8_oblivious_fuel_quantization_hides_secret_loop_trip_counts() {
 
     // Identical proof shapes & coprocessor silhouettes across both secret trip counts!
     assert_eq!(proof_short.trace_shape, proof_long.trace_shape);
-    assert_eq!(proof_short.entry.byte_len(), proof_long.entry.byte_len());
-    assert_eq!(proof_short.regions.len(), proof_long.regions.len());
-    for (a, b) in proof_short.regions.iter().zip(&proof_long.regions) {
-        assert_eq!(a.byte_len(), b.byte_len());
-    }
+    assert_eq!(proof_short.entry.inner.byte_len(), proof_long.entry.inner.byte_len());
+    assert_eq!(proof_short.regions.inner.num_regions(), proof_long.regions.inner.num_regions());
+    assert_eq!(proof_short.regions.inner.byte_len(), proof_long.regions.inner.byte_len());
+    assert_eq!(proof_short.regions.products.len(), proof_long.regions.products.len());
     assert_eq!(proof_short.exec_link.byte_len(), proof_long.exec_link.byte_len());
     assert_eq!(proof_short.wiring.byte_len(), proof_long.wiring.byte_len());
     assert_eq!(proof_short.opening.batch.byte_len(), proof_long.opening.batch.byte_len());
