@@ -498,3 +498,74 @@ its template and arena reads (a statement about `evalSrc` of the 911-word lane),
   query phase's); and whatever reads the data fields later must read the same arena words the
   chain absorbed.
 
+
+## 14. The query phase's hash-bound part as a program (2026-12-12)
+
+`panzk/lean/PanZk/Zkvm/SemVmQueryPhase.lean`, `vpBook`: the transcript program (`txEntrySrc` now takes
+the query phase as its continuation; `txBook`'s bytes are unchanged) followed, per stage `s`, by two
+chains, each head called by the entry with all its inputs and each later lane bound to its
+predecessor's call by the adjacent link. No static reads.
+
+* **Leaves** (region `3 + 2 s`), a lane per queried fiber: the fiber's symbols, its leaf digest
+  (TurboSHAKE256, domain `0x1A`, one permutation per 136-byte block), and the queue's item `j`
+  checked to be `(2^h + q_j, digest)`. Stage `0` reads `q_j = s_j` from the transcript's list and the
+  base words; a later stage derives `q_j = prev[pp] >> k` from the first unconsumed index of the
+  stage before, checks the arena's `L_s[j]`, and takes each symbol `t` either from the folds of the
+  stage before (`F_{s-1}[pp]`, when `prev[pp] = q 2^k + t`) or from the sent symbols (`fill`). The
+  last lane checks that the sent symbols were exactly the opening's count.
+* **Climb** (region `4 + 2 s`), a lane per Merkle node, the model's merge order on one queue: the
+  front item with its partner if the next item is it (`m = n ^ 1`), else with the next sibling
+  (`sp < nsib`, its seventh word two bytes); `Q[tp]` must be `(n / 2, node)`; at index `1` the node
+  must be the root (stream bytes at a compile-time offset: the words the transcript absorbed) and
+  every sibling used.
+* **Entry**: the counts (`nbase = K 2^k`, `next = 0` at stage `0`; `nbase = 0` later), the chains,
+  and with `pow_bits = 0` the nonce `0`.
+
+**Merkle layout, by count.** One queue gives exactly the model's nodes, one permutation each, with
+no lookup: a lane reads the queue's front (one or two items), the next sibling and the item it
+writes, all at positions it carries. At c22 the climbs are 976 + 636 lanes; one row per query per
+level would be 177 × 13 + 167 × 11 = 4,138. At 2^27 that is the model's 2,980 nodes against 5,253.
+
+**What pins each read.** Queue items: each is checked equal to what the lane at its position
+computes, and read only below the next free position. Stage lists: the transcript's checked `s`, or
+checked by the lane that derives the entry. Roots: the stream words the transcript chain absorbed.
+Opening words and counts: the Merkle checks and the derived counts. The folds `F_s`: only by the
+next stage's Merkle check (they are the prover's committed symbols there); that they are
+`foldFiber` of stage `s`'s fibers, and that the last stage's equal the final codeword, is the field
+half, not built. Refusal tests with forgeries: a leaf item and a node item that are not the hash of
+what they claim, a base count one short with the words there, an extra sibling, a nonzero nonce, a
+later stage's list entry and count.
+
+**Lean.** `qstep`/`qrun` model the climb lanes; `qrun_iff_rootFromOpening`: on leaves that are
+nonempty, strictly increasing and below `2^h`, the chain reaches node `root` with every sibling
+used iff `rootFromOpening h leaves sibs = some root` (through `qrun_climb`, `qrun_climb_none`: a
+level's lanes do what `climb` does to it, since a level's last item never pairs with the next
+level's first; `climb_shape`: the next level is halved, increasing, nonempty).
+`qrun_satisfiable`, `tooth_qrun_needs_increasing`. Not proved: that a compiled lane computes
+`qstep` (a statement about `evalSrc` of the region, the same missing link as the transcript's), and
+that the leaf lanes compute `fill`, `dedupSorted (prev.map (· >>> k))` and the leaf hashes.
+
+**Tests** (`panzk-zkvm/src/sem_vm_query_tests.rs`): `query_phase_accepts_the_honest_openings` (c13,
+c17, c22; lane counts = fibers and nodes); `query_phase_refuses_the_tampered_openings` (every KAT the
+model refuses with `merkle:0`, `merkle:1` or `shape` that reaches the query phase traps: c13
+`base_fiber`, `sibling_extra`, `sibling`, `sibling_missing`, `base_pop`, `base_ext`, `nonce_nonzero`;
+c17 `ext_fiber`, `ext_pop`, `ext_push`, `inner_base`, `sibling1`; c22 `ext_fiber`; the four
+fixed-count `shape` cases have no advice of the row's layout; `params_queries` traps in the
+transcript); `query_phase_run_proves_and_each_check_refuses_its_forgery` (five forgeries, each run
+and proved by the book without its check; a changed advice word refused by the arena link);
+`query_phase_later_stage_list_and_count`.
+
+**Counts and times** [M]. Committed table: c13 2^24 (as the transcript alone), c17 2^25, c22 2^26.
+Proof 355,133 / 426,091 / 466,069 B; verifier products 250,838 / 336,770 / 345,244 and permutations
+8,312 / 10,398 / 11,677 (Mac, opcount, one run). Prove / verify at 8 threads on hbox, release,
+`-C target-cpu=native`, min of 3, 1-minute load 1.27 to 1.41 at the start of each run: c13 749 / 6.5
+ms, c17 997 / 8.9 ms, c22 1,459 / 9.0 ms. 2^27 [E]: three stages, about 2^27 committed, about 3 s.
+
+**Every proof field and what binds it** (with section 13). Fibers (base and sent) and siblings:
+the Merkle checks against the root and the inner roots. Their counts: checked against the counts
+the program derives. The nonce with `pow_bits = 0`: checked zero. The root and inner roots: read
+from the stream words the transcript absorbed. Not bound: the root and the claims to an outer
+statement (they are arena words at compile-time stream offsets; the entry returns one word, so an
+outer statement needs the entry to expose them, as `ArenaHashPtr` does for roots); the fold
+challenges and the final coefficients as the field half's inputs (the transcript carries the
+challenges; the field half is not built).
