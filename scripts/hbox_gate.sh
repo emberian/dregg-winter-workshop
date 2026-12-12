@@ -3,12 +3,22 @@
 # shared warm tree there. Use this instead of building a test tree of your own: a private copy
 # costs about 20 GB and a cold build each time, and several lanes were doing that side by side.
 #
-#   scripts/hbox_gate.sh <lane-name> [paths you changed ...]
+#   scripts/hbox_gate.sh <lane-name> [--dry-run] [--as <file> <path>]... [--patch <file>]... [paths you changed ...]
 #
 # Paths are relative to the repository root, files or directories (name a directory if you
 # deleted files in it). With no paths it gates origin/main alone. The gate sees exactly
 # origin/main plus those paths, so another lane's half-finished edits in this checkout cannot
-# fail it. One gate runs at a time (xbus lock `hbox-gate`); the source is synced by checksum
+# fail it.
+#
+# When a file you changed also holds another lane's uncommitted hunks, do not copy this script:
+#   --as <file> <path>   gate <path> with the contents of <file> (your version of it, kept in
+#                        your scratch directory with only your own change)
+#   --patch <file>       apply a patch (-p1, as `git diff` writes it) to the exported tree,
+#                        after the paths are laid over it
+#   --dry-run            stage only: print which files the gate would see differently from
+#                        origin/main, and stop without taking the lock or touching hbox
+#
+# One gate runs at a time (xbus lock `hbox-gate`); the source is synced by checksum
 # without touching timestamps, so cargo rebuilds only what differs from the last gate.
 #
 # Shared on hbox: /home/hbox/lanes/dww-shared-gate/{src,target}. Do not build anything else in it,
@@ -16,8 +26,20 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
-LANE=${1:?usage: scripts/hbox_gate.sh <lane-name> [paths you changed ...]}
+LANE=${1:?usage: scripts/hbox_gate.sh <lane-name> [--dry-run] [--as <file> <path>]... [--patch <file>]... [paths ...]}
 shift || true
+DRY=0; PATHS=(); AS_SRC=(); AS_DST=(); PATCHES=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --as) [ $# -ge 3 ] || { echo "hbox_gate: --as needs <file> <path>" >&2; exit 2; }
+          AS_SRC+=("$2"); AS_DST+=("$3"); shift 3 ;;
+    --patch) [ $# -ge 2 ] || { echo "hbox_gate: --patch needs <file>" >&2; exit 2; }
+          PATCHES+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
+    --*) echo "hbox_gate: unknown option $1" >&2; exit 2 ;;
+    *) PATHS+=("$1"); shift ;;
+  esac
+done
 D=/home/hbox/lanes/dww-shared-gate
 XBUS="$HOME/.dww-xbus/xbus.mjs"
 SSH=(ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 hbox)
@@ -34,7 +56,7 @@ trap cleanup EXIT
 git fetch -q origin
 BASE=$(git rev-parse --short origin/main)
 git archive --format=tar origin/main | tar -x -C "$STAGE"
-for p in "$@"; do
+for p in ${PATHS[@]+"${PATHS[@]}"}; do
   if [ -d "$p" ]; then
     mkdir -p "$STAGE/$p"
     rsync -a --delete --exclude target/ --exclude .lake/ "$p/" "$STAGE/$p/"
@@ -45,6 +67,27 @@ for p in "$@"; do
     rm -rf "${STAGE:?}/$p"   # a path you removed
   fi
 done
+i=0
+while [ "$i" -lt "${#AS_SRC[@]}" ]; do
+  [ -f "${AS_SRC[$i]}" ] || { echo "hbox_gate: --as: no such file ${AS_SRC[$i]}" >&2; exit 2; }
+  mkdir -p "$STAGE/$(dirname "${AS_DST[$i]}")"
+  cp -p "${AS_SRC[$i]}" "$STAGE/${AS_DST[$i]}"
+  i=$((i + 1))
+done
+for q in ${PATCHES[@]+"${PATCHES[@]}"}; do
+  ( cd "$STAGE" && git apply -p1 --whitespace=nowarn "$q" ) \
+    || { echo "hbox_gate: patch does not apply to origin/main plus your paths: $q" >&2; exit 2; }
+done
+NCHANGED=$(( ${#PATHS[@]} + ${#AS_SRC[@]} + ${#PATCHES[@]} ))
+
+if [ "$DRY" -eq 1 ]; then
+  REF=$(mktemp -d "${TMPDIR:-/tmp}/dww-gate-ref.XXXXXX")
+  git archive --format=tar origin/main | tar -x -C "$REF"
+  echo "hbox_gate (dry run): origin/main $BASE; files the gate would see differently:"
+  diff -rq "$REF" "$STAGE" | sed -e "s#$REF/##g" -e "s#$STAGE/##g" -e "s#$REF##g" -e "s#$STAGE##g" || true
+  rm -rf "$REF"
+  exit 0
+fi
 
 out=$(node "$XBUS" lock "$LANE" hbox-gate --ttl-s 600 2>&1 | head -1)
 case "$out" in
@@ -58,7 +101,7 @@ RENEW=$!
 
 "${SSH[@]}" "mkdir -p $D/src $D/target"
 rsync -rlzc --no-times --delete --exclude /target/ -e "ssh -o ServerAliveInterval=15" "$STAGE/" "hbox:$D/src/"
-echo "hbox_gate: origin/main $BASE plus $# path(s), for $LANE"
+echo "hbox_gate: origin/main $BASE plus $NCHANGED change(s), for $LANE"
 rc=0
 "${SSH[@]}" "cd $D/src && CARGO_TARGET_DIR=$D/target RUSTC_WRAPPER=sccache SWARM_MEM_MAX=32G swarm-build bash scripts/fast_gate.sh" || rc=$?
 if [ "$rc" -ne 0 ]; then
