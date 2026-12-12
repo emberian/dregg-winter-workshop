@@ -38,6 +38,11 @@ pub trait WordChannel {
     /// Draw the next 64-bit word.
     fn draw_word(&mut self) -> u64;
 
+    /// The smallest nonce `n` such that absorbing `n` as one word under `label` and drawing one
+    /// word gives a word whose low `bits` bits are zero (proof-of-work grinding).
+    #[cfg(feature = "std")]
+    fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64;
+
     /// Four drawn words as 32 little-endian bytes (a seed or a salt).
     fn challenge_bytes32(&mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -280,6 +285,12 @@ impl WordChannel for Transcript {
     #[inline]
     fn draw_word(&mut self) -> u64 {
         self.next_u64()
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
+        Transcript::find_pow_nonce(self, label, bits, workers_override)
     }
 
     #[cfg(feature = "alloc")]
