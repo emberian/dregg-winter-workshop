@@ -176,6 +176,11 @@ impl WordChannel for BinTranscript {
     }
 
     #[inline]
+    fn find_pow_nonce(&self, label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
+        BinTranscript::find_pow_nonce(self, label, bits, workers_override)
+    }
+
+    #[inline]
     fn absorb_field<F: Field>(&mut self, label: &[u8], values: &[F]) {
         self.0.absorb_field(label, values);
     }
