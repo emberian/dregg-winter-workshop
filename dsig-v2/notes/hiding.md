@@ -784,6 +784,28 @@ Tests of the word rows on the layer: `dsig-slab` `word_ops::tests::`
 `a_hiding_call_cannot_read_an_unconstrained_lane`, and the hiding scenarios of `tests/sem_vm_v2.rs`
 (5, 7, 8, 9). Lean: `HiddenAlgebra.quadNext_eq`, `Hid.eval_quadNext`.
 
+## 7a. An outside review (2026-12-12), unverified here
+
+A different model, working from a clone at `117398aa`, reviewed the layer and the single opening.
+Its reports are `docs/review/2026-12-12-astra/report-t3a-hidden-layer.md` and
+`report-t3b-uniform-opening.md`. They are claims, source-reviewed and not run: whoever takes
+section 8 item 5 reads both first and reproduces each point before building on or against it.
+What they say, in their own ranking:
+
+* **The layer** (t3a): no soundness failure found. One latent zero-knowledge boundary failure:
+  `run_hidden` checks only the counts of sends and products, and `HiddenProof<P>` is labelled a
+  hiding proof for every `P`, so a coprocessor that pads every field element can still reveal a
+  witness bit in its proof's shape or metadata. No such leak in the three present users.
+* **The opening** (t3b): keep the prover's general-position check. For the first rank the failure
+  probability "exceeds 2^-128 at eight rows, exceeds 2^-65 at ten, and is below 2^-252 from
+  sixteen on", so eight uniform rows cannot carry a 2^-128 argument that counts a rejection as a
+  loss. The second rank "needs a statement about the inputs": some accepted shapes and point
+  descriptions have success probability zero even with fresh coins, so the number of claims must
+  be checked before retrying. The Lean hypothesis H3 of `OpeningMask.lean` needs a domain
+  restriction for word claims. The check's predicate is public on replay, and retries bias the
+  coins without changing the law of the linear view under its stated hypotheses; hashes and
+  Fiat-Shamir are outside that argument.
+
 ## 8. What remains, for the next agent
 
 Written for someone who has not read the conversations behind this note. Paths are from the
