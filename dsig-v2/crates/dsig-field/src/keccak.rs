@@ -886,8 +886,11 @@ pub const DOMAIN_NFT_STATE: u8 = 0x28;
 /// One absorb of a conservation-receipt chain: `TurboSHAKE256(root_32 || receipt_88 || net_8)`.
 /// (`0x29..=0x2B` are taken by domains declared outside this registry.)
 pub const DOMAIN_RECEIPT_CHAIN: u8 = 0x2C;
+/// The key of a prover's generator bound to what it proves ([`crate::rng::XofRng::bound`]) and
+/// the digest of its word tables ([`crate::rng::table_digest`]).
+pub const DOMAIN_PROVER_RNG: u8 = 0x2D;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 16] = [
+pub const DOMAINS: [u8; 17] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -904,6 +907,7 @@ pub const DOMAINS: [u8; 16] = [
     DOMAIN_SEEDED_GARBLE,
     DOMAIN_NFT_STATE,
     DOMAIN_RECEIPT_CHAIN,
+    DOMAIN_PROVER_RNG,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.

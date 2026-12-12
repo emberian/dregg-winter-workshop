@@ -56,6 +56,8 @@ const LABEL_ROOTS: &[u8] = b"dsig-spine/zk/roots";
 const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 const LABEL_BATCH: &[u8] = b"dsig-spine/zk/batch";
 const LABEL_MU: &[u8] = b"dsig-spine/zk/mu";
+/// The label under which [`ZkSlabProver::commit_with_mode`] rekeys the prover's generator.
+const LABEL_PROVER_RNG: &[u8] = b"dsig-spine/zk/prover-rng/v1";
 
 /// Polynomial commitment scheme backend for [`ZkSlabProver`] / [`ZkSlabVerifier`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1102,6 +1104,17 @@ impl ZkSlabProver {
         if data.len() != layout.words() {
             return Err(ZkSlabError::TableSize);
         }
+        // Every coin from here on (the blinding prefix, every mask, the opening's pads and salts,
+        // and each coprocessor's coins drawn from `rng` in `run`) comes from a generator keyed on
+        // the caller's stream AND on what is proved: the data half, the statement, the layout, the
+        // profile and the opening. A seed reused with another witness therefore gives unrelated
+        // coins; the same seed with the same witness still gives the same proof. Its cost is one
+        // parallel hash pass over the data half.
+        let mode_id = match mode {
+            ZkPcsMode::Ligero => 0u8,
+            ZkPcsMode::CosetBaseFold => 1u8,
+        };
+        rng.rebind(LABEL_PROVER_RNG, &[statement, &layout.descriptor(), &[profile.id(), mode_id]], &[data]);
         let bit_vars = layout.bit_vars();
         let n = bit_vars + 1;
         let blind_words = SPARSE_BLIND_WORDS.min(layout.words());
@@ -1851,6 +1864,45 @@ mod tests {
             bad.extend_from_slice(&[0u8; DIGEST32_BYTES + BIN_EXT_BYTES]);
             bad.extend_from_slice(&huge.to_le_bytes());
             assert_eq!(ZkOpening::from_bytes(&bad), None);
+        }
+    }
+
+    /// One seed, two witnesses: the commit's coins (blinding prefix, masks, the opening's pads
+    /// and salts, which the root reflects) and the generator handed on to the coprocessors are
+    /// unrelated. One seed, one witness: all of them repeat, so the proof does too.
+    #[test]
+    fn a_reused_seed_with_another_witness_gives_unrelated_coins() {
+        let layout = Layout::new(&[("a", 10), ("b", 9)]).unwrap();
+        let shapes = vec![vec![vec![2usize; 4], vec![3usize; 2]]];
+        let data_a: Vec<u64> = (0..layout.words() as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let mut data_b = data_a.clone();
+        data_b[3] ^= 1;
+        for mode in [ZkPcsMode::Ligero, ZkPcsMode::CosetBaseFold] {
+            let commit = |data: &[u64], stmt: &[u8]| {
+                let mut rng = XofRng::from_seed([0x33; 32]);
+                let sp = ZkSlabProver::commit_with_mode(
+                    layout.clone(),
+                    data,
+                    &shapes,
+                    stmt,
+                    BinZkProfile::Everyday80,
+                    mode,
+                    &mut rng,
+                    &mut BinTranscript::new(b"seed-reuse"),
+                )
+                .unwrap();
+                (sp.blind_prefix.clone(), sp.bank.values.clone(), sp.commitment_root(), rng.next_u64())
+            };
+            let (pa, ma, ra, na) = commit(&data_a, b"stmt");
+            let (pa2, ma2, ra2, na2) = commit(&data_a, b"stmt");
+            assert_eq!((&pa, &ma, &ra, na), (&pa2, &ma2, &ra2, na2), "{mode:?}: same seed, same witness");
+            let (pb, mb, rb, nb) = commit(&data_b, b"stmt");
+            assert!(pa.iter().zip(&pb).all(|(x, y)| x != y), "{mode:?}: blinding prefix shared");
+            assert!(ma.iter().zip(&mb).all(|(x, y)| x != y), "{mode:?}: masks shared");
+            assert_ne!(ra, rb, "{mode:?}");
+            assert_ne!(na, nb, "{mode:?}: the coprocessors' generator is shared");
+            let (pc, _, _, _) = commit(&data_a, b"stmT");
+            assert_ne!(pa, pc, "{mode:?}: same witness, other statement");
         }
     }
 }
