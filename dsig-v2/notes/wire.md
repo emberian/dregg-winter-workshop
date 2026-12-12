@@ -20,7 +20,7 @@ digests; no out-of-domain sample; a program bound by a digest of its description
 1. The transcript is a duplex over `Keccak-p[1600, 12]` at capacity 512, in 64-bit words: a call
    xors at most 16 message words into state words `0..k`, the pad byte into word `k` and `0x80`
    into the top byte of word 16, permutes, and exposes the 17 rate words. Every call is one
-   TurboSHAKE256 block, so every challenge block is `TurboSHAKE256(M, 0x2F)` of a byte string
+   TurboSHAKE256 block, so every challenge block is `TurboSHAKE256(M, 0x30)` of a byte string
    `M` that encodes all earlier calls.
 2. No labels and no lengths. What comes next, and how long it is, is a function of what was
    absorbed before; the header fixes the rest: a format word, the application's context, the
@@ -132,8 +132,8 @@ under the program digest.
 ### 2.1 The duplex
 
 State `S`: 25 words, zero at the start. Constants: `RATE = 17` words, `BLOCK = 16` data words,
-pad byte `D = 0x2F` (a new entry of `keccak::DOMAINS`; the byte-framed transcript keeps `0x1C`
-for the systems that stay on it).
+pad byte `D = 0x30` (`keccak::DOMAIN_DUPLEX`; `0x2F` went to `DOMAIN_SEM_BOOK`; the byte-framed
+transcript keeps `0x1C` for the systems that stay on it).
 
     call(sigma), sigma a list of k <= 16 words:
         S[i] ^= sigma[i] for i < k;  S[k] ^= D;  S[16] ^= 0x80 << 56
@@ -156,7 +156,7 @@ permutations. A round message of up to 3 field elements with its challenge is on
 permutes is `bytes(sigma) | D | 0.. | 0x80`, which is how TurboSHAKE256 pads a last block of
 `8k <= 128` bytes with domain byte `D`, and a full 136-byte block absorbed by TurboSHAKE256 is
 xored in and permuted the same way. So with `B_j` the padded block of call `j`, the output of
-call `i` is the first 136 bytes of `TurboSHAKE256(B_0 | ... | B_(i-1) | bytes(sigma_i), 0x2F)`.
+call `i` is the first 136 bytes of `TurboSHAKE256(B_0 | ... | B_(i-1) | bytes(sigma_i), 0x30)`.
 This is the duplex construction of Bertoni, Daemen, Peeters and Van Assche ("Duplexing the
 sponge", 2011) with TurboSHAKE's padding; its implementation can be tested against
 `keccak::turboshake256` and its Lean model stated with `Dsig.Emit.TurboShake.turboShake256List`.
@@ -278,7 +278,7 @@ it governs (the claim count before the values; nothing else in the traced proofs
   kind and length there, and equal-length messages that differ, differ in a word. Draws happen
   at the same places in both for the same reason. So they give different sequences of calls.
 * Different sequences of calls give different sponge inputs `M` (2.1: the blocks determine the
-  calls), and a challenge is `TurboSHAKE256(M, 0x2F)` on the whole sequence up to it. Under the
+  calls), and a challenge is `TurboSHAKE256(M, 0x30)` on the whole sequence up to it. Under the
   assumption the accounting already makes of the transcript's hash (a random function of its
   input; capacity 512 is unchanged), challenges after different histories are independent, and a
   challenge depends on every word absorbed before it.
@@ -605,7 +605,7 @@ the refusal tests of each slab coprocessor.
 
 | # | file or artifact | what changes | regenerated or re-proved by | checked by |
 |---|---|---|---|---|
-| 1 | `dsig-field/src/keccak.rs`, `keccak/simd.rs`, `merkle.rs`, `transcript.rs` | the duplex (2.1) beside the byte-framed `Transcript` (which the prime-field systems keep); the tree and node hash generic in the digest width, 48 for the binary system; pad byte `0x2F` in `DOMAINS` | hand | new tests: every call against `turboshake256`; `hash_node::<48>` against `turboshake256(l \| r, 0x1B, 48)`; the batch hashers against the scalar ones; `find_pow_nonce` against the naive search. Gate: `compile, all targets`, `thread pool` |
+| 1 | `dsig-field/src/keccak.rs`, `keccak/simd.rs`, `merkle.rs`, `transcript.rs` | the duplex (2.1) beside the byte-framed `Transcript` (which the prime-field systems keep); the tree and node hash generic in the digest width, 48 for the binary system; pad byte `0x30` in `DOMAINS` | hand | new tests: every call against `turboshake256`; `hash_node::<48>` against `turboshake256(l \| r, 0x1B, 48)`; the batch hashers against the scalar ones; `find_pow_nonce` against the naive search. Gate: `compile, all targets`, `thread pool` |
 | 2 | `dsig-binfield/src/transcript.rs`, `pcs.rs`, `merkle.rs` | `BinTranscript` on the duplex; the descriptor as words with the encoding and the offset; binding split into bare and inside-a-proof; `to_bytes` in words; canopy paths; 48-byte roots, siblings, inner roots | hand | `pcs::` and `pcs_plan::` tests (round trip, size formula equal to the wire, refusal of a false claim, of the other target's row, of the other encoding); gate line `opening, plan table, verifier cases` |
 | 3 | `accounting.rs`, `pcs_plan.rs`, `pcs_plan_rows.rs`, `examples/binpcs_plan_table.rs` | digest bits 384 for the binary rows; the size formula at 48 bytes and per encoding; rows unchanged unless ember asks for the rule to be re-run | `binpcs_plan_table -- write` (writes the rows and `BinPcsShipped.lean` together) | `every_row_is_the_accountings_least_query_count`; `tests/lean_binpcs_plan.rs` (gate line `plan table against Lean`) |
 | 4 | `zk_pcs.rs`, `zk_bitpcs.rs`, `zk_ligero.rs`, `zk_basefold.rs`, `zk_wire.rs`, `zk_basefold_plan_rows.rs` | the hiding openings speak the duplex; `Standard128` digests 48 bytes (`D50`, `M50`, the proof's `digest_bytes`, the `ZKBF` wire version); `Everyday80` unchanged in width. Lane-hiding-design and lane-hiding-opening are in these files now: this step is theirs to schedule | `zk_basefold_plan_table -- write` (rows and `BinZkShipped.lean`) | `plan_table_is_the_calculators`, `hiding_counts_at_rate_one_eighth`, `tests/lean_binzk_plan.rs`, `tests/zk_bitpcs.rs`, `zk_ligero_salt_tests.rs` |
