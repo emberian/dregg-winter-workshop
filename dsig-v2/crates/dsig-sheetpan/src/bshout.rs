@@ -335,7 +335,7 @@ impl BinExtShoutSpec {
             prod_tables,
             d + 1,
             |v: &[BinExt]| v.iter().copied().fold(BinExt::ONE, |acc, x| acc * x),
-            transcript_channel(t.inner_mut(), LABEL_BS_PROD, &mut prod_rounds),
+            transcript_channel(t, LABEL_BS_PROD, &mut prod_rounds),
         );
         let prod_finals = p_fin[1..].to_vec();
         t.absorb_ext(LABEL_BS_PROD_FIN, &prod_finals);
@@ -366,7 +366,7 @@ impl BinExtShoutSpec {
                 let arr: [BinExt; 6] = [v[1], v[2], v[3], v[4], v[5], v[6]];
                 v[0] * one_hot_poly(&arr, beta)
             },
-            transcript_channel(t.inner_mut(), LABEL_BS_OH, &mut oh_rounds),
+            transcript_channel(t, LABEL_BS_OH, &mut oh_rounds),
         );
         let oh_finals: [BinExt; 6] = core::array::from_fn(|c| o_fin[1 + c]);
         t.absorb_ext(LABEL_BS_OH_FIN, &oh_finals);
@@ -418,7 +418,7 @@ impl BinExtShoutSpec {
         }
         t.absorb_ext(LABEL_BS_K_FIN, &[proof.t_val, proof.e_val]);
 
-        let (r_i, f_prod) = verify_rounds(t.inner_mut(), LABEL_BS_PROD, proof.e_val, &proof.prod_rounds, self.log_n, d + 1)?;
+        let (r_i, f_prod) = verify_rounds(t, LABEL_BS_PROD, proof.e_val, &proof.prod_rounds, self.log_n, d + 1)?;
         let prod_all = proof.prod_finals.iter().copied().fold(BinExt::ONE, |acc, x| acc * x);
         if f_prod != eq_eval(&tau_i, &r_i) * prod_all {
             return None;
@@ -428,7 +428,7 @@ impl BinExtShoutSpec {
         let tau_m = t.challenge_exts(dv);
         let tau_i2 = t.challenge_exts(self.log_n);
         let beta = t.challenge_ext();
-        let (zp, f_oh) = verify_rounds(t.inner_mut(), LABEL_BS_OH, BinExt::ZERO, &proof.oh_rounds, dv + self.log_n, 3)?;
+        let (zp, f_oh) = verify_rounds(t, LABEL_BS_OH, BinExt::ZERO, &proof.oh_rounds, dv + self.log_n, 3)?;
         let (z_m, z_i) = (&zp[..dv], &zp[dv..]);
         let (et_m, ez_m) = (eq_table(&tau_m), eq_table(z_m));
         let m_dot = (0..d).fold(BinExt::ZERO, |acc, m| acc ^ (et_m[m] * ez_m[m]));

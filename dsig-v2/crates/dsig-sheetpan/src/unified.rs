@@ -637,14 +637,10 @@ impl<'a> UnifiedStepCo<'a> {
             return Err(UnifiedError::Shape);
         }
         let derived_spec_digest = self.spec.spec_digest();
-        t.absorb(LABEL_UNI_BIND, &derived_spec_digest);
-        t.absorb(LABEL_UNI_VK, &self.vk_digest);
-        let mut stmt_bytes = Vec::with_capacity(self.dynamic_values.len() * 8);
-        for &w in self.dynamic_values {
-            stmt_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        t.absorb(LABEL_UNI_STMT, &stmt_bytes);
-        t.absorb(LABEL_UNI_PRIOR, &(self.prior_claims.len() as u64).to_le_bytes());
+        t.absorb_app_digest(LABEL_UNI_BIND, &derived_spec_digest);
+        t.absorb_app_digest(LABEL_UNI_VK, &self.vk_digest);
+        t.absorb_words(LABEL_UNI_STMT, self.dynamic_values);
+        t.absorb_count(LABEL_UNI_PRIOR, self.prior_claims.len());
         for (z, v) in self.prior_claims {
             t.absorb_ext(LABEL_UNI_PRIOR, z);
             t.absorb_ext(LABEL_UNI_PRIOR, &[*v]);
@@ -1551,7 +1547,7 @@ impl CoVerifier for UnifiedStepCo<'_> {
             let tau = t.challenge_exts(w_max);
             let alpha = t.challenge_ext();
             let (r_outer, f_outer) =
-                verify_rounds(t.inner_mut(), LABEL_UNI_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+                verify_rounds(t, LABEL_UNI_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
                     .ok_or(UnifiedError::Shape)?;
             for fin in &proof.word_finals {
                 t.absorb_ext(LABEL_UNI_W_FINALS, fin);

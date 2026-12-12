@@ -944,7 +944,7 @@ impl RowSimdBinExtCo {
         for reg in &self.regions {
             reg.validate(layout)?;
         }
-        t.absorb(LABEL_SBE_BIND, &self.digest);
+        t.absorb_digest32(LABEL_SBE_BIND, &self.digest);
         let w_max = self.max_outer_vars();
         let tau = t.challenge_exts(w_max);
         let alpha = t.challenge_ext();
@@ -1380,7 +1380,7 @@ impl CoVerifier for RowSimdBinExtCo {
             return Err(StructuredError::ProofShape);
         }
 
-        let (r_outer, f_outer) = verify_rounds(t.inner_mut(), LABEL_SBE_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+        let (r_outer, f_outer) = verify_rounds(t, LABEL_SBE_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
             .ok_or(StructuredError::ProofShape)?;
         for fin in &proof.finals {
             t.absorb_ext(LABEL_SBE_FINALS, fin);
@@ -1849,7 +1849,7 @@ impl StructuredWordCo {
         for reg in &self.regions {
             reg.validate(layout)?;
         }
-        t.absorb(LABEL_SW_BIND, &self.digest);
+        t.absorb_digest32(LABEL_SW_BIND, &self.digest);
         let w_max = self.max_outer_vars();
         let tau = t.challenge_exts(w_max);
         let alpha = t.challenge_ext();
@@ -2235,7 +2235,7 @@ impl CoVerifier for StructuredWordCo {
             return Err(StructuredError::ProofShape);
         }
 
-        let (r_outer, f_outer) = verify_rounds(t.inner_mut(), LABEL_SW_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
+        let (r_outer, f_outer) = verify_rounds(t, LABEL_SW_OUTER, BinExt::ZERO, &proof.outer, w_max, 3)
             .ok_or(StructuredError::ProofShape)?;
         for fin in &proof.finals {
             t.absorb_ext(LABEL_SW_FINALS, fin);
@@ -2491,7 +2491,7 @@ impl StructuredLinkCo {
         t: &mut BinTranscript,
     ) -> Result<(Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, BinExt), StructuredError> {
         self.validate(layout)?;
-        t.absorb(LABEL_SL_BIND, &self.digest());
+        t.absorb_digest32(LABEL_SL_BIND, &self.digest());
         let (r_vars, l_vars, p_vars, f_vars) = self.challenge_dims();
         let tau_b = t.challenge_exts(BIT_VARS);
         let tau_r = t.challenge_exts(r_vars);

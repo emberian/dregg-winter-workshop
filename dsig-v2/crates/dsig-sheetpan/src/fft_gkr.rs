@@ -274,8 +274,7 @@ impl AdditiveFftCo {
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, AdditiveFftError> {
         self.check_layout(layout)?;
-        let mut buf = Vec::with_capacity(7 * 8);
-        for x in [
+        let params = [
             self.d0,
             self.total_folds,
             self.final_vars,
@@ -283,10 +282,9 @@ impl AdditiveFftCo {
             self.cw_seg.0,
             self.coeffs_seg.0,
             self.coeffs_sub,
-        ] {
-            buf.extend_from_slice(&(x as u64).to_le_bytes());
-        }
-        t.absorb(LABEL_FFT_BIND, &buf);
+        ]
+        .map(|x| x as u64);
+        t.absorb_words(LABEL_FFT_BIND, &params);
         Ok(t.challenge_exts(self.d_final()))
     }
 }
@@ -501,7 +499,7 @@ impl CoVerifier for AdditiveFftCo {
             let r_j = &r_cur[1..1 + half_bits];
             let r_b = &r_cur[1 + half_bits..d_final];
 
-            let (rho_j, reduced) = verify_rounds(t.inner_mut(), LABEL_FFT_LAYER, v_cur, &lp.rounds, half_bits, 3)
+            let (rho_j, reduced) = verify_rounds(t, LABEL_FFT_LAYER, v_cur, &lp.rounds, half_bits, 3)
                 .ok_or(AdditiveFftError::ProofShape)?;
             let basis = subs.step_basis(step_global);
             let tw_val = rho_j
