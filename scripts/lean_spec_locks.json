@@ -12,6 +12,8 @@
     "dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean": "0d98dc9d7a38f15c8f1f64a46a31b57de13d88a550b6746919d60b1b57fc7cb1",
     "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "68d73f9e5c6e6edb8aec3372389d553fdcaba93b9ebe80cf12037f79550e2348",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "19364f9991c8d1ca6ef4b2ffe96da8f88c0e3304ebce5509e7d0d49a411304dc",
+    "dsig-v2/lean/Dsig/Spine/BinPcsVerifySound.lean": "0e1f6923e8e1c5b8be8e40f6062d0bff4e243d8f0d331f4728ac000d5e326906",
     "dsig-v2/lean/Dsig/Spine/ClaimBatch.lean": "61031cd83de00b6727b3ca55284d86f6dad6042e7f7cbf2602fddd3e8033ee1d",
     "dsig-v2/lean/Dsig/Spine/Tiling.lean": "d1bad8b4501512a5f284effbb33f4122711164856e318f61a58fb03535a894d7",
     "dsig-v2/lean/Dsig/Spine/WiringBlocks.lean": "b10c066bd83561ce8b8f961cb31f6986b8e80c1ba3cd1dfa5af7dcda75be3237",
