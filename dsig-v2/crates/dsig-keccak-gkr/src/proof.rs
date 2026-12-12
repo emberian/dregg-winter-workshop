@@ -1,6 +1,7 @@
 //! The fixed-shape GKR proof object: the top values, one [`LayerProof`] per round from the top,
 //! the input reduction's rounds and the boundary values below it.
 
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 
 use crate::layer::{LayerProof, Shape, layer_shape};
@@ -84,31 +85,25 @@ impl GkrProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.proof_size_bytes());
-        out.push(self.variant.tag());
-        out.push(self.log_instances);
-        for e in self.all() {
-            out.extend_from_slice(&e.to_bytes());
-        }
-        out
+        let mut w = Writer::with_capacity(self.proof_size_bytes());
+        w.flag(self.variant.tag());
+        w.flag(self.log_instances);
+        self.all().for_each(|&e| w.ext(e));
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (&tag, rest) = bytes.split_first()?;
-        let (&log_instances, mut rest) = rest.split_first()?;
-        let variant = Variant::from_tag(tag)?;
+        let mut r = Reader::new(bytes);
+        let variant = Variant::from_tag(r.flag()?)?;
+        let log_instances = r.flag()?;
         if log_instances > MAX_LOG_INSTANCES {
             return None;
         }
         let log = log_instances as usize;
-        if rest.len() != elements(variant, log).checked_mul(BIN_EXT_BYTES)? {
+        if r.remaining() != elements(variant, log).checked_mul(BIN_EXT_BYTES)? {
             return None;
         }
-        let mut take = |count: usize| -> Vec<BinExt> {
-            let (head, tail) = rest.split_at(count * BIN_EXT_BYTES);
-            rest = tail;
-            head.chunks_exact(BIN_EXT_BYTES).map(|c| BinExt::from_bytes(c.try_into().unwrap())).collect()
-        };
+        let mut take = |count: usize| r.exts(count).expect("length checked above");
         let shape = Shape::new(log, variant.mixed());
         let (a, b, c, _) = layer_shape(shape);
         let top = take(boundary_len(variant));

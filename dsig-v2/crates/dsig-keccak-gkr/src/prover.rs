@@ -3,7 +3,8 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, fold, mle_eval};
-use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, BinTranscript};
+use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::State;
 
 use dsig_field::keccak::RC;
@@ -37,39 +38,28 @@ pub struct BatchCommitProof {
 }
 
 impl BatchCommitProof {
-    /// Bytes of the GKR section's length prefix and of the opening section's.
-    const LEN_BYTES: usize = 4;
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let gkr_bytes = self.gkr.to_bytes();
         let pcs_bytes = self.pcs.to_bytes();
-        let mut out = Vec::with_capacity(BIN_DIGEST_BYTES + 2 * Self::LEN_BYTES + gkr_bytes.len() + pcs_bytes.len());
-        out.extend_from_slice(&self.commitment.root);
-        out.extend_from_slice(&(gkr_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&gkr_bytes);
-        out.extend_from_slice(&(pcs_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&pcs_bytes);
-        out
+        let mut w = Writer::with_capacity(BIN_DIGEST_BYTES + 2 * COUNT_BYTES + gkr_bytes.len() + pcs_bytes.len());
+        w.digest(&self.commitment.root);
+        w.count(gkr_bytes.len());
+        w.part(&gkr_bytes);
+        w.count(pcs_bytes.len());
+        w.part(&pcs_bytes);
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let gkr_start = BIN_DIGEST_BYTES + Self::LEN_BYTES;
-        if bytes.len() < gkr_start + Self::LEN_BYTES {
+        let mut r = Reader::new(bytes);
+        let root = r.digest()?;
+        let gkr_len = r.count()?;
+        let gkr = GkrProof::from_bytes(r.part(gkr_len)?)?;
+        let pcs_len = r.count()?;
+        if r.remaining() != pcs_len {
             return None;
         }
-        let root: BinDigest = bytes[..BIN_DIGEST_BYTES].try_into().ok()?;
-        let gkr_len = u32::from_le_bytes(bytes[BIN_DIGEST_BYTES..gkr_start].try_into().ok()?) as usize;
-        let gkr_end = gkr_start.checked_add(gkr_len)?;
-        let pcs_start = gkr_end.checked_add(Self::LEN_BYTES)?;
-        if pcs_start > bytes.len() {
-            return None;
-        }
-        let gkr = GkrProof::from_bytes(&bytes[gkr_start..gkr_end])?;
-        let pcs_len = u32::from_le_bytes(bytes[gkr_end..pcs_start].try_into().ok()?) as usize;
-        if pcs_start.checked_add(pcs_len)? != bytes.len() {
-            return None;
-        }
-        let pcs = BinPcsProof::from_bytes(&bytes[pcs_start..])?;
+        let pcs = BinPcsProof::from_bytes(r.rest())?;
         Some(Self { commitment: BinCommitment { root }, gkr, pcs })
     }
 }

@@ -11,6 +11,7 @@ use dsig_binfield::poly::{eq_eval, eq_table, fold, mle_eval, mle_eval_bits};
 use dsig_binfield::zk_bitpcs::{self, ZkBitCommitment, ZkBitParams, ZkBitProof};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, dense_queries, sumcheck_queries};
 use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
@@ -175,38 +176,30 @@ impl ZkKeccakProof {
 
     /// Encode this masked GKR proof into its fixed-shape canonical byte representation.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.byte_len());
-        out.push(self.variant.tag());
-        out.push(self.log_instances);
-        out.extend_from_slice(&self.top_masked.to_bytes());
-        let put_sc = |out: &mut Vec<u8>, sc: &ZkSumcheckProof| {
-            out.extend_from_slice(&sc.mask_sum.to_bytes());
-            for r in &sc.rounds {
-                for e in r {
-                    out.extend_from_slice(&e.to_bytes());
-                }
-            }
-            for e in &sc.mask_evals {
-                out.extend_from_slice(&e.to_bytes());
-            }
+        let mut w = Writer::with_capacity(self.byte_len());
+        w.flag(self.variant.tag());
+        w.flag(self.log_instances);
+        w.ext(self.top_masked);
+        let put_sc = |w: &mut Writer, sc: &ZkSumcheckProof| {
+            w.ext(sc.mask_sum);
+            sc.rounds.iter().for_each(|r| w.exts(r));
+            w.exts(&sc.mask_evals);
         };
         for l in &self.layers {
-            put_sc(&mut out, &l.main);
-            for f in &l.finals {
-                out.extend_from_slice(&f.to_bytes());
-            }
-            put_sc(&mut out, &l.wiring);
-            out.extend_from_slice(&l.below.to_bytes());
+            put_sc(&mut w, &l.main);
+            w.exts(&l.finals);
+            put_sc(&mut w, &l.wiring);
+            w.ext(l.below);
         }
-        debug_assert_eq!(out.len(), self.byte_len());
-        out
+        debug_assert_eq!(w.len(), self.byte_len());
+        w.finish()
     }
 
     /// Decode a canonical [`ZkKeccakProof`], rejecting wrong lengths, mixed variants, or unknown tags.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (&tag, rest) = bytes.split_first()?;
-        let (&log_instances, mut rest) = rest.split_first()?;
-        let variant = Variant::from_tag(tag)?;
+        let mut r = Reader::new(bytes);
+        let variant = Variant::from_tag(r.flag()?)?;
+        let log_instances = r.flag()?;
         if variant.mixed() || log_instances > MAX_LOG_INSTANCES {
             return None;
         }
@@ -217,40 +210,25 @@ impl ZkKeccakProof {
         let sc_elems = |degs: &[usize]| -> usize { 1 + degs.iter().sum::<usize>() + degs.len() };
         let layer_elems = sc_elems(&mdeg) + 3 + sc_elems(&wdeg) + 1;
         let total_elems = 1usize.checked_add(rounds.checked_mul(layer_elems)?)?;
-        if rest.len() != total_elems.checked_mul(BIN_EXT_BYTES)? {
+        if r.remaining() != total_elems.checked_mul(BIN_EXT_BYTES)? {
             return None;
         }
-        let take_ext = |rest: &mut &[u8]| -> Option<BinExt> {
-            let (head, tail) = rest.split_at_checked(BIN_EXT_BYTES)?;
-            *rest = tail;
-            Some(BinExt::from_bytes(head.try_into().unwrap()))
-        };
-        let take_sc = |rest: &mut &[u8], degs: &[usize]| -> Option<ZkSumcheckProof> {
-            let mask_sum = take_ext(rest)?;
-            let mut sc_rounds = Vec::with_capacity(degs.len());
-            for &d in degs {
-                let mut r = Vec::with_capacity(d);
-                for _ in 0..d {
-                    r.push(take_ext(rest)?);
-                }
-                sc_rounds.push(r);
-            }
-            let mut mask_evals = Vec::with_capacity(degs.len());
-            for _ in 0..degs.len() {
-                mask_evals.push(take_ext(rest)?);
-            }
+        let take_sc = |r: &mut Reader<'_>, degs: &[usize]| -> Option<ZkSumcheckProof> {
+            let mask_sum = r.ext()?;
+            let sc_rounds = degs.iter().map(|&d| r.exts(d)).collect::<Option<_>>()?;
+            let mask_evals = r.exts(degs.len())?;
             Some(ZkSumcheckProof { mask_sum, rounds: sc_rounds, mask_evals })
         };
-        let top_masked = take_ext(&mut rest)?;
+        let top_masked = r.ext()?;
         let mut layers = Vec::with_capacity(rounds);
         for _ in 0..rounds {
-            let main = take_sc(&mut rest, &mdeg)?;
-            let finals = [take_ext(&mut rest)?, take_ext(&mut rest)?, take_ext(&mut rest)?];
-            let wiring = take_sc(&mut rest, &wdeg)?;
-            let below = take_ext(&mut rest)?;
+            let main = take_sc(&mut r, &mdeg)?;
+            let finals = [r.ext()?, r.ext()?, r.ext()?];
+            let wiring = take_sc(&mut r, &wdeg)?;
+            let below = r.ext()?;
             layers.push(ZkKeccakLayerProof { main, finals, wiring, below });
         }
-        debug_assert!(rest.is_empty());
+        debug_assert_eq!(r.remaining(), 0);
         Some(Self { variant, log_instances, top_masked, layers })
     }
 }
