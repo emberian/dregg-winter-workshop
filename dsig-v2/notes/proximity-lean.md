@@ -79,10 +79,10 @@ What PaperLib has that is near our needs:
 * `Crypto/Protocols/FRI/*` (FRI soundness, unique and Johnson regimes, "binary" meaning 2-to-1
   folding): its domains are multiplicative smooth cosets; it does not cover additive domains.
 
-Nothing anywhere covers the affine combiner, mutual correlated agreement in the Johnson regime,
-additive (subspace) domains as a folding structure, or the algebraic geometry `[CWYZ26]` Section 4
-uses (dimension and degree of algebraic sets, Bézout for hyperplane sections, image closures of
-rational maps, Hensel lifting with degree bounds).
+Correction (2026-12-12): an earlier version said nothing anywhere covers the affine combiner or
+additive-domain folding. ArkLib (`Verified-zkEVM/ArkLib`) proves `[CWYZ26]` Theorem 4.10 (with a
+real-valued Johnson factor) and Theorem 1.1, and [DP24]'s additive-domain fold in the novel basis
+(scalar fold, unique decoding). Section 6 has the kernel check and the correspondence with ours.
 
 `lean-real` (`DsigReal/ReedSolomon.lean`) has `johnson`: `L t^2 ≤ n t + L n (k - 1)`, i.e.
 `L ≤ n t / (t^2 - n(k-1))`, weaker than `johnsonList`'s `n (t - b) / (t^2 - n b)`, and it takes
@@ -92,12 +92,12 @@ corrected Polishchuk–Spielman lemma) is unique decoding only.
 
 ## 2. The four needs, mapped
 
-| need | outright | after an instantiation | unformalized anywhere |
+| need | outright | after an instantiation | not formalized for our setting |
 |---|---|---|---|
 | (1) Johnson list bound at level 0 | cslib-frontier `card_mul_sub_le_of_le_card_of_card_inter_le` | **done here**: `DsigProximity.card_le_listBound(_subfield)`, at `listBound?` itself | — |
-| (2) Theorem 4.10 at every fold | — | cslib-frontier's BCIKS20 line CA gives CA (not MCA) of the affine combiner with one degree of loss and error `J/q` (`card_close_pairs_le`, here) | MCA with agreement loss 1 and bound (4.13): the whole of `[CWYZ26]` Section 4 |
-| (3) query phase ↔ polynomial folding | — | — | the additive-FFT fold `p_e + alpha p_o + beta low(Y p_o)` in the novel basis, `finalCodeword`, `rebuild`, `rootFromOpening`; no library has additive-domain folding |
-| (4) Merkle binding | cslib-frontier has `Crypto/Computational/MerkleTree/Binding.lean` (not examined) | — | instantiating `merkleCollision` with `hashLeafGf`/`hashLeafExt`/`hashNode` |
+| (2) Theorem 4.10 at every fold | — | cslib-frontier's BCIKS20 line CA gives CA (not MCA) of the affine combiner with one degree of loss and error `J/q` (`card_close_pairs_le`, here) | proved in ArkLib with the real Johnson factor; ours floors it (section 6) |
+| (3) query phase ↔ polynomial folding | — | — | the additive-FFT fold `p_e + alpha p_o + beta low(Y p_o)` in the novel basis, `finalCodeword`, `rebuild`, `rootFromOpening`; ArkLib's BinaryBasefold has the scalar additive fold's honest link (section 6); our affine fold is not formalized |
+| (4) Merkle binding | VCVio `hashed_binding`, cslib-frontier `isCollision_of_merkleVerify`: single-path collision extraction (section 6) | — | instantiating `merkleCollision` with `hashLeafGf`/`hashLeafExt`/`hashNode` |
 
 Hypotheses checked against our setting: the cslib-frontier theorems need only a `Field` (any
 characteristic) and an injective domain `ι → F`; a `GF(2)`-subspace of `GF(2^64)` embedded in
@@ -181,7 +181,7 @@ to every main-tree module that would import Mathlib, and the 7 GB applies to eve
   basis first.
 * (4): `merkleCollision` as a collision of the leaf and node hashes reached by `rootFromOpening`.
 
-## 6. What remains, for the next prover
+## 6. What remains, for the next prover (corrected 2026-12-12 after reading ArkLib)
 
 The goal: make `CWYZ26_AffineBaseFoldSound` (`dsig-v2/lean/Dsig/Spine/Batch.lean:1279`), the unproved
 hypothesis of `verify_opening_sound` (`dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean:856`), follow from the
@@ -195,11 +195,239 @@ through `swarm-build`. A step is done only when the whole default target builds.
 `python3 scripts/check_lean_spec_lock.py --lock <path>`, then run `--check`. Each module ends with
 `#assert_std_axioms`, which allows only `propext`, `Classical.choice` and `Quot.sound`.
 
-Order I would take: **(4), then (3), then the bridge, then (2)**. (4) is the easiest and (2) the
-hardest by far. (4) and (3) are about our code, need no Mathlib, and do not depend on the toolchain
-choice below.
+The earlier version of this section said that `[CWYZ26]` Theorem 4.10 and folding over additive
+domains are formalized nowhere. That was wrong. ArkLib has both, in forms that are close to ours
+but not identical; the details follow.
 
-### Need (4): Merkle binding as an explicit collision (easiest; main tree)
+**ArkLib** (`https://github.com/Verified-zkEVM/ArkLib`, Apache-2.0, commit `3470fb83`, 2026-12-12).
+It uses Lean v4.36.0 and Mathlib v4.36.0 `fc4f59e5`, the same pins as `lean-proximity`, and also cslib
+`22b39634`, the same pin cslib-frontier uses. Its other requirements are VCVio `e67ca152`, CompPoly,
+PolyFun and QuantumFoundations. The `[CWYZ26]` material is in
+`ArkLib/Data/CodingTheory/ReedSolomon/MutualCorrelatedAgreement/AffineCombiner/` (40 files, by Thomas
+Coratger, 2026-11). Its own correspondence page is `docs/kb/papers/CWYZ26.md`.
+
+### What the kernel says
+
+Measured on bb2: a shallow checkout at `3470fb83`, then `lake exe cache get` (106 s; all 9,116
+Mathlib files were already in `~/.cache/mathlib`, so nothing was downloaded). Then I built only the
+modules the theorems need and ran `#print axioms` from a classic (non-`module`) file through
+`lake env lean`. No ArkLib script was run, only Lake's build and cache commands; the one build
+plugin, `scripts/ArkLibLintPlugin.lean`, is a syntax linter (read before building).
+
+Timings, bb2 (32 cores; load average 30 to 40 at the start, falling to 6 by the end; through
+`swarm-build`, `SWARM_MEM_MAX=40G`; one run each):
+
+* `lake build` of `AffineCombiner.Theorem`, `AffineCombiner.Folding` and `BinaryBasefold.General`:
+  8,315 jobs, 503 compiled (Mathlib restored from cache), 216 s wall, 1,179 s user, 1.8 GB peak RSS.
+* Then `BinaryBasefold.Domain`, `BinaryBasefold.Knowledge`, `AffineCombiner.FoldingRound` and
+  VCVio's `MerkleTree.Hashing.Binding`: 8,749 jobs, 148 s wall.
+* The axiom run: 3.9 s, 4.2 GB RSS.
+* Neither build log contains the word `sorry`. `.lake` is 8.9 GB.
+
+`#print axioms`, verbatim (line breaks joined):
+
+```
+'ReedSolomon.affineMcaError_le_of_interpolation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ReedSolomon.exists_affineExceptional_finset_card_map_le_of_interpolation' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ReedSolomon.affineMcaError_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ReedSolomon.exists_affineExceptional_finset_card_map_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ReedSolomon.foldingMcaError_le_mul' depends on axioms: [propext, Classical.choice, Quot.sound]
+'ReedSolomon.interleavedEqualDegreeMcaError_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.FullBinaryBasefold.fullOracleVerifier_rbrKnowledgeSoundness' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.FullBinaryBasefold.fullOracleVerifier_knowledgeSoundness' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.FullBinaryBasefold.fullOracleVerifier_soundness' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.basefold_rbrKnowledgeSoundness' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.foldFiber_novelEval' depends on axioms: [propext, Classical.choice, Quot.sound]
+'Binius.BinaryBasefold.iteratedFoldFiber_novelEval' depends on axioms: [propext, Classical.choice, Quot.sound]
+'MerkleTreeHashing.hashed_binding' depends on axioms: [propext, Classical.choice, Quot.sound]
+```
+
+### What is proved there, and what is assumed
+
+* **Theorem 4.10:** `ReedSolomon.affineMcaError_le_of_interpolation` (`Theorem.lean:204`) and its
+  count form `exists_affineExceptional_finset_card_le_of_interpolation` (169).
+  * Hypotheses: `1 ≤ d < n`, `0 < η < 1 - √ρ`, and the interpolation surplus
+    `n Σ_{s<m} (m-s)(D+1-s) < Σ_{j≤M} (mA-D-dj)(D+1-j)`. This is (4.5) with every order `s < m`
+    counted; it is equivalent to (4.5) when `M` is given by (4.1). Also `n(d+1) < B²`.
+  * Here `A = ⌈(√ρ+η)n⌉`, `B = ⌈(√ρ+η/2)n⌉ - 1`, and `M` is free.
+  * Bound: `#Ex ≤ J·max(q, C(n,2)) + D² + 4d²M²D³(n/(A-B))²` with **the real Johnson factor**
+    `J = n(B-d-1)/(B²-n(d+1))`. (4.13) floors `J`, and the paper page lists the floor as open.
+* **Theorem 1.1:** `ReedSolomon.affineMcaError_le` (`Theorem.lean:317`), with error
+  `4/(ηq) + 2¹⁴n²/(ρ³η¹⁰q²)` under `nη² ≥ 4/ρ`. It is derived from the general bound with the
+  paper's parameters (`AffineParams.surplus`).
+* **Challenges from a subset:** `exists_affineExceptional_finset_card_map_le(_of_interpolation)`
+  draws challenges from `K ↪ E`, for example a subfield. Our coins are full `E = GF(2^320)` elements,
+  so we use the plain form.
+* **"One point of loss":** the paper's Definition 3.1. A witness pair `P = F₀ + (α+βX)G₀` with
+  `deg F₀ ≤ d`, `deg G₀ < d` may fail to agree with `(f, g)` at no more than one point of `P`'s
+  agreement set with the combined word (`agreementLoss`, `IsLossWitness`, `IsAffineExceptional` at
+  `s = 1`, `Basic.lean:133-160`). This is the loss our `Exceptional` hard-codes.
+* **Theorem 5.2:** `foldingMcaError_le_mul` (`Folding.lean:407`) takes the per-round errors as a
+  hypothesis `hε`. Nothing in the library composes it with a bound on those rounds. The round bound
+  exists separately as `interleavedEqualDegreeMcaError_le` (`FoldingRound.lean:430`, Theorem 5.1 for
+  `t` rows, Theorem 1.1 constants). Composing them is arithmetic (thresholds by `anti_threshold`) but
+  has not been done.
+* **Theorem 5.2 is not our fold.**
+  * It folds `2^r` *rows on one domain*: row `i` becomes `f_{2i+1} + (α+βx)(f_{2i} + θ f_{2i+1})`,
+    with a third challenge `θ` for equal-degree pairs. The candidate degree grows to `d + r` after
+    `r` rounds, and the threshold is `A + r` with loss `r`.
+  * Our opening halves the *domain* at each fold. With `f_e(y) = lo + x(lo+hi)` and
+    `f_o(y) = lo + hi` on the next domain, our `foldPair` is `f_e + (α+βy) f_o`. That is exactly the
+    Section 1.1 combiner applied once per level, with degree halving.
+  * So the per-level Theorem 4.10 is the result we use, and Theorem 5.2 is not needed.
+* The interleaved version of the linear-claims bound (5.5) is not formalized there; we do not use it.
+
+### Correspondence with ours
+
+Our side is `dsig-v2/lean-proximity/DsigProximity/Remaining.lean` and the accounting in
+`dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsAffine.lean`. ArkLib's side is the `AffineCombiner`
+directory above. The comparison over the shipped rows was computed with exact integer and rational
+arithmetic by `dsig-v2/lean-proximity/compare_arklib.py` (run it on `BinPcsShipped.lean`).
+
+| item | ours | ArkLib | relation |
+|---|---|---|---|
+| domain | `dom : ι → F`, injective | `domain : ι ↪ F` | the same, up to packaging |
+| agreement set | `affineAgree dom f g α β P` | `polynomialAgreementSet domain (combinedWord …) P` | the same (`combinedWord` with `affineMultiplier α β` is `f i + (α+β x) g i`) |
+| witnesses | `Admissible`: `natDegree F ≤ d`, `natDegree G ≤ d-1`, `P = F + (α+βX)G`, loss `≤ s` | `IsLossWitness` with `degree F₀ ≤ d`, `degree G₀ < d` | the same for `d ≥ 1` (every level has `d = 2^(w-j) ≥ 1`) |
+| exceptional | `Exceptional dom f g d A α β`: some `P` with `natDegree P ≤ d`, `≥ A` agreements, no admissible pair at loss `1` | `∃ P, IsAffineExceptional domain f g d A 1 α β P` | the same; ours fixes the loss at `1` (it has a loss, hard-coded), theirs takes `s` |
+| threshold `A` | given (`A_j` from `level`) | `⌈(√ρ+η)n⌉`, a function of a real `η` | choose `η = (A - √(dn))/n`; then their `A` is ours. Needs `A < n`, true at all 2,396 levels |
+| `B` | `levelB = ⌊(A + ⌈√(dn)⌉ + 1)/2⌋ - 1` | `⌈(√ρ+η/2)n⌉ - 1` | equal at that `η`, at all 2,396 levels (exact check) |
+| `M` | `interpolationM = min(D, ⌊(mA-D-1)/d⌋)`, required `≥ 1` | free | ours is (4.1); use it |
+| interpolation | `interpolationHolds`: (4.5) with orders `≤ min(m-1, M)` | the surplus over all orders `s < m` | theirs holds at all 2,396 levels at our `(m, D, M)`, including `row24_level1` (`n = 2^20`, `d = 2^17`, `A = 381187`, `m = 876`, `D = 19458`, `M = 2547`) and bitVars 13 level 1 (`n = 2^7`, `d = 2^6`, `A = 97`, `m = 18`, `D = 53`, `M = 26`) |
+| Johnson term | `⌊J⌋ · 2^320` (`johnsonList n B (d+1)`) | `J · max(q, C(n,2)) = J · q` (`n ≤ 2^64`) | **theirs is larger.** `J` is never an integer at our levels: `J = 65.779` at `row24_level1`, `10.894` at bitVars 13 level 1, and the smallest fractional part over all levels is `0.0039`. `⌊theirs⌋ - N_ours = frac(J) · q - O(1) > 0` at **every one of the 2,396 levels** |
+| interpolation term | `D² + ⌈4d²M²D³n²/(A-B)²⌉` | `D² + 4d²M²D³(n/(A-B))²` | ours is the larger, by less than 1 |
+| field | any `F` with `2^320` elements | any finite field | ours is the special case |
+| fold | `foldPair lo hi x y a b = lo + (x + a + b y)(lo + hi)`, domain-halving | Theorem 5.2: row folding with `(θ, α, β)` | different structures; ours is per-level Section 1.1, see above |
+
+**Verdict.** Theorem 4.10 is proved in ArkLib, with the real-valued Johnson factor in place of
+(4.13)'s floored one. Our `CWYZ26_Thm4_10` does **not** follow from it by unfolding and
+arithmetic: our accounting uses the floored factor, and at every level of every shipped row their
+bound is above ours by `frac(J) · 2^320`. Every other ingredient matches: the definitions are the
+same, and their hypotheses hold at all our levels. I did not add ArkLib as a dependency or prove the
+transport (step 5 of the job applies only if the transport needs no change to either statement).
+
+The gap is small and mechanical. ArkLib's persistent count `card_isAffineExceptional_persistent_map_le`
+(`Persistent.lean:176`) goes through `card_le_of_fiber_card_le_of_inter_card_le`
+(`Data/Finset/PairwiseIntersection.lean:245`). That lemma proves `#C ≤ M · #T` (line 263) with `#T` a
+natural number and `#T ≤ J` (line 273), and then multiplies out in `ℝ`. Since `#T` is an integer,
+`#T ≤ ⌊J⌋` (`Nat.le_floor`), so the floored bound is one step away. Two ways to close it:
+
+1. **Floored variant.** Prove the persistent count and Theorem 4.10 with `⌊J⌋`, either upstream in
+   ArkLib (this closes their own listed open item) or locally. Locally it means copying about 50 lines,
+   because `persistentPair`, `card_inter_affinePersistenceSet_le` (`Persistent.lean:91, 99`) and
+   `threshold_facts` (`Theorem.lean:69`) are `private`. Then `CWYZ26_Thm4_10` follows by the
+   transport in the table.
+2. **Round the accounting up.** Change `johnsonList` in `levelBound` to round up, or add `q` per
+   level. `mcaNum` then grows by less than `k · 2^320`, about `k / 2^320` of error (`k ≤ 60` folds),
+   which is negligible next to the `2^-128`-class targets. The Rust accounting must change in step.
+   This changes `dsig-v2/lean` and the shipped constants, so it is the owner's decision, not this
+   lane's.
+
+**Dependencies.** ArkLib, cslib-frontier and `lean-proximity` share Lean, Mathlib and cslib pins.
+I did not test one workspace requiring both ArkLib and cslib-frontier. Their other requirements
+(VCVio, CompPoly, PolyFun, QuantumFoundations on ArkLib's side) do not overlap with
+cslib-frontier's, so I expect no conflict, but that is unverified.
+
+### Need (3), the additive fold: what BinaryBasefold gives
+
+`ArkLib/ProofSystem/Binius/BinaryBasefold/` formalizes [DP24] (FRI-Binius / Binary BaseFold) over a
+binary field `L` with an `𝔽q`-basis `β`:
+
+* **Domains.** `S⁽ⁱ⁾` is the image of the normalized subspace vanishing polynomial `Ŵᵢ`. The maps
+  are `quotientMap β i x = (Wᵢ(βᵢ)²/W_{i+1}(β_{i+1})) · x(x+1)`, and points are `domainPoint` /
+  `fiberPoint` (`Algebra.lean:152-197`). This is the Lin–Chung–Han normalized construction that our
+  `twBases` computes iteratively (`tw → tw² + tw`, normalized by the head). Our step map is
+  `x ↦ (x² + x)/a_s`. Identifying the two parametrizations is a lemma still to write.
+* **Novel basis.** `novelEval β i m a x` (`Algebra.lean:265`) is exactly the recursion section 6
+  previously proposed for us:
+  `novelEval i (m+1) a x = novelEval (i+1) m (a ∘ 2·) (q x) + x · novelEval (i+1) m (a ∘ 2·+1) (q x)`.
+* **The fold.** It is the *scalar* fold of [DP24]: `foldFiber r x₀ x₁ f₀ f₁ = (1-r)(x₁f₀ - x₀f₁) + r(f₁ - f₀)`
+  (`Algebra.lean:233`), with `foldStep r a = (1-r)a_{2j} + r a_{2j+1}`.
+  * `Domain.lean` proves the honest-prover link for that fold. `foldFiber_novelEval` (360) is
+    Lemma 4.14 on one fiber. `iteratedFoldFiber_novelEval` (392) is the iterated fold of a novel
+    polynomial's values on a fiber, which equals the folded polynomial at the image point.
+  * The hypotheses are characteristic 2 and `Wⱼ(βⱼ) ≠ 0`, the same non-degeneracy our `a_s ≠ 0`
+    needs.
+* **Regime.** Unique decoding. `UniqueDecodingClose`, `uniqueDecodingClose_of_not_isBadBlock`
+  (`Soundness/BadBlocks.lean:205`) and `not_pairUniqueDecodingClose_iteratedFold_of_not_isCompliant`
+  (`Soundness/FoldDistance.lean:144`). The query error per repetition is `1/2 + 1/(2·2^R)`
+  (`General.lean`, `concreteBinaryBasefoldKnowledgeError`).
+* **Main soundness.** `FullBinaryBasefold.fullOracleVerifier_rbrKnowledgeSoundness` /
+  `_knowledgeSoundness` / `_soundness` (`General.lean:205, 301, 314`) and
+  `basefold_rbrKnowledgeSoundness` (`Knowledge.lean:201`).
+* **What a proof of our link can start from.** The proofs of `foldFiber_novelEval` and
+  `iteratedFoldFiber_novelEval` carry over to our fold almost line for line. Our `foldPair` is
+  `P_e(y) + (α+βy)P_o(y)` where theirs is `(1-r)P_e(y) + rP_o(y)`, so only `novelEval_linear` is
+  replaced by the `Y·p` coefficient recursion (`times_y`, see below).
+  * Their soundness is unique decoding with the scalar fold, so it does not discharge our
+    list-decoding query clause.
+  * Our main tree has no Mathlib, so these are templates to port into Dsig types, not imports.
+
+### Need (4), Merkle binding: what exists
+
+* **VCVio** `e67ca152` (an ArkLib dependency), `VCVio/CryptoFoundations/MerkleTree/Hashing/Binding.lean`:
+  `MerkleTreeHashing.hashed_binding`. Two openings with equal putative roots at one leaf index, with
+  `left ≠ right`, give an `EncodingCollision`, a domain-separated `LeafHashCollision`, or
+  `∃ witness, NodeHashCollision` (two distinct ordered child pairs with equal node hash). The
+  collision is produced by the proof: it uses the addressed collision walk
+  `getPutativeRootAddressedWithHash_binding_collision`. This is the statement shape need (4) wants,
+  for single-path openings with leaf/node domain separation, like our `0x1A`/`0x1B`.
+* **cslib-frontier** `3edaa3eb`, `CslibFrontier/Crypto/Computational/MerkleTree/Binding.lean`:
+  `isCollision_of_merkleVerify` (277). Two accepted openings of one position to different leaves
+  give a collision of `H k`, computed by the function `extractMerkleCollision`. It is one hash
+  without domain separation, and it has a PPT reduction to collision resistance (Boneh–Shoup
+  Theorem 8.8).
+* **Neither covers our multi-opening.** Our `rootFromOpening` (`BinPcsVerify.lean:457`) opens many
+  leaves at once with `climb`, merging sibling pairs. The missing piece is the path lemma:
+  * every leaf of an accepted multi-opening has a single path to the root. This needs `climb` to
+    keep indices strictly increasing, so the top level is one element.
+  * After that, `hashed_binding`'s shape applies. Our main tree is Mathlib-free, so port it rather
+    than import it.
+
+### What actually remains, by difficulty
+
+1. **Theorem 4.10 at our accounting: easy now.**
+   * Do either way out above: the floored persistent count, or accounting rounded up.
+   * Then prove `CWYZ26_Thm4_10` in `lean-proximity` with ArkLib as a dependency. The proof is the
+     transport in the table: `η := (A - √(dn))/n`, `B` equality, `natDegree`/`degree`, `↪` from an
+     injective function, `anti_threshold` if needed, and the surplus from our `interpolationHolds`
+     (or checked per row). The per-row numbers come from `compare_arklib.py`.
+   * Check: `#print axioms` gives the standard three; `row24_level1` instantiates the hypothesis.
+2. **Need (4): easy.** Write the path lemma for `climb`/`climbAll`/`rootFromOpening`, then port
+   `hashed_binding`'s collision walk to Dsig's `hashLeafGf`/`hashLeafExt`/`hashNode`. The statement
+   shapes and the warning about `¬ merkleCollision` being vacuous are below, unchanged.
+3. **Need (3): medium.** Port `novelEval` and the `foldFiber_novelEval` /
+   `iteratedFoldFiber_novelEval` proofs to Dsig types for our affine fold. That needs:
+   * the `Y·p` recursion;
+   * the identification of `twBases`/`twiddle`/`point` with the normalized-subspace parametrization
+     (or a direct proof of `q_s(point s (2j+b)) = point (s+1) j`);
+   * `finalCodeword` as the additive FFT.
+
+   The statements are below, unchanged.
+4. **The query-phase reduction: hard, and new.** No library has the BaseFold query phase in the
+   list-decoding regime with the affine combiner. This is the backward induction through Theorem
+   4.10 per level down to a level-0 list member, with goodFib = trajectory-consistent fibers,
+   finishing in `fiber_queries_agreement_le`. BinaryBasefold's query soundness is the closest
+   relative, and it is unique decoding.
+5. **The bridge into the main tree: blocked on ember's decision.**
+   * Mathlib on one side and Dsig's own `Field` on the other, as before (section 4).
+   * `lean-real` is on v4.37.0-rc2, and ArkLib and cslib-frontier on v4.36.0. Vendoring the modules
+     into `lean-real` now means more of them if ArkLib is used (its closure is far larger than
+     cslib-frontier's 35 modules). Waiting for v4.37 releases is the other way.
+   * The choice is ember's and not yet made.
+
+Build numbers for the bridge routes stand as in section 4 (bb2, one run each):
+
+| Step | Wall time | Other |
+|---|---|---|
+| Mathlib cache restore into a new tree | 2 min | `.lake` 7.7 GB |
+| `lean-proximity` first build: 5,087 jobs | 24 s | 2.9 GB peak RSS |
+| Rebuild of its three modules | 6 s | |
+| Re-elaborating cslib-frontier's 35 upstream modules from source | 115 s | |
+
+The coordinator's rebuild: 5,092 jobs. ArkLib's numbers are in "What the kernel says" above.
+
+### Detail: need (4) statements (from the earlier version of this section)
 
 Definitions, all in `Dsig/Spine/BinPcsVerify.lean`: `hashLeafGf` / `hashLeafExt` / `hashNode` (427–429),
 `climbOne` (432), `climb` (437), `climbAll` (446), `increasing` (452), `rootFromOpening` (457).
@@ -234,7 +462,7 @@ What to prove:
 * Check: tooth = two concrete openings (small `h`) with different leaves, and the extracted pair is
   distinct. Satisfiable = the honest opening of `nodeHash` has no collision disjunct forced.
 
-### Need (3): the additive-domain fold (main tree)
+### Detail: need (3) statements (from the earlier version of this section)
 
 Definitions, all in `Dsig/Spine/BinPcsVerify.lean`: `twBasesGo` / `twBases` (365, 373), `twiddle` (377),
 `point` (381), `bitRev` (384), `fcLayer` (387), `finalCodeword` (398), `foldPair` (408),
@@ -281,86 +509,3 @@ The mathematics, worked out but not yet in Lean:
   Theorem 4.10, so it belongs to need (2), not here.
 * Check: (b) and (c) at one concrete small polynomial by evaluation (tooth: a perturbed symbol breaks
   the equality). Run `#assert_std_axioms` on all of them.
-
-### The bridge into the main tree (medium; blocked on a decision)
-
-What is needed: a theorem in the main tree whose only proximity hypothesis is
-`DsigProximity.CWYZ26_Thm4_10` (`dsig-v2/lean-proximity/DsigProximity/Remaining.lean:134`, over the
-paper's `Exceptional` / `Admissible` at lines 123 / 118) transported to Dsig's types, plus the proved
-list bound `card_le_listBound` (`DsigProximity/JohnsonList.lean`). It is built in three pieces:
-
-* a Mathlib `Field` on `BinExt320` from Dsig's `LawfulField`; Dsig already builds its own
-  `Field BinExt320` by `fieldOfLawfulField` (`Dsig/Crypto/PadsInterpolation.lean:705`);
-* `UniPoly.evalCoeffs = Polynomial.eval` of the coefficient list;
-* the restatement of `CWYZ26_AffineBaseFoldSound`'s two clauses in Mathlib terms, which then also
-  needs the full BaseFold query-phase argument on top of (3) and (4): goodFib = fibers whose
-  trajectory is fold-consistent at every stage, and backward induction through Theorem 4.10 per level
-  down to a level-0 list member. `fiber_queries_agreement_le` (`Batch.lean:347`) is the final counting
-  step, and `CWYZ26_honest_branch` (`BinPcsVerifySound.lean:361`) shows the form of an instance.
-
-Two routes:
-
-* **Transfer in `lean-real`** (recommended). It already requires both `Dsig` and Mathlib.
-* **A shared interface** that both sides instantiate: the same translation work, plus a second
-  statement to keep in sync.
-
-The main tree taking Mathlib is not recommended: Dsig's `Field` and ring classes collide with
-Mathlib's names, every tree grows by about 7 GB, and the toolchain would move in lockstep with
-Mathlib releases.
-
-**Blocker:** `lean-real` and the main tree are on v4.37.0-rc2, while cslib-frontier is on v4.36.0.
-There are two ways out: vendor the 35 modules `lean-proximity` uses (30 cslib-frontier, 5 cslib,
-Apache-2.0) into `lean-real` and port them, or wait for cslib-frontier's v4.37 release. **That choice
-is ember's and is not yet made.**
-
-Build numbers on bb2, as measured in Section 4 (one run each, box shared with other lanes):
-
-| Step | Wall time | Other |
-|---|---|---|
-| Mathlib cache restore into a new tree | 2 min | `.lake` 7.7 GB |
-| `lean-proximity` first build: 5,087 jobs, 31 compiled | 24 s | 2.9 GB peak RSS |
-| Rebuild of its three modules | 6 s | |
-| Re-elaborating the 35 upstream modules from source | 115 s | |
-| Loading the package | 3 s | 2.9 GB RSS |
-
-The coordinator's independent rebuild: 5,092 jobs; `card_le_listBound` and `card_close_pairs_le`
-print only the standard axioms.
-
-Starting points for the bridge:
-
-* `lean-real/DsigReal/ReedSolomon.lean`: `johnson` (100) and the `BCIKS20_Thm4_1` statement (215).
-* cslib-frontier `Cslib.Code.card_mul_sub_le_of_le_card_of_card_inter_le` and
-  `exists_correlatedAgreement_line_johnson`, both already used in `lean-proximity`.
-
-### Need (2): `[CWYZ26]` Theorem 4.10 (hardest; Mathlib)
-
-The statement is `DsigProximity.CWYZ26_Thm4_10` (`Remaining.lean:134`): mutual correlated agreement
-of the affine combiner `A + (α + βY)B` with one-point agreement loss and bound (4.13), at
-`levelBound`. `row24_level1` (143) shows that its hypothesis is met at a real level. It is
-unformalized anywhere.
-
-The paper's proof (Lemmas 4.2, 4.3, 4.5, 4.7) needs four pieces of machinery that no library has:
-
-* dimension and degree of algebraic sets;
-* Bézout for a hyperplane section;
-* image closures of rational maps;
-* Hensel lifting with degree bounds.
-
-Starting points:
-
-* cslib-frontier `Foundations/Data/Code/ProximityGap/Johnson/*`: BCIKS20 line and curve CA in the
-  Johnson regime, any characteristic, with Guruswami–Sudan interpolation, the separable contraction
-  `S(Z, X, Y^mu)` and Hensel-style lifting for the line case (`Lift.lean`, `Recurrence.lean`).
-  `lean-proximity`'s `card_close_pairs_le` is the CA (not MCA) consequence for our combiner.
-* minidregg's Selvage `ProximityGapUDTight.lean` (`~/dev/minidregg/Selvage/`): bivariate degree
-  bounds (`ZDegLE.*`), the Berlekamp–Welch solution (`exists_bw_solution`, `bw_specialize`,
-  `bw_quotient_at`). It covers unique decoding only.
-
-The gap from `card_close_pairs_le` to Theorem 4.10 has three parts:
-
-* mutual agreement, on the close polynomial's own agreement set rather than on some set;
-* exact degrees: `≤ d` and `≤ d-1`, not one higher;
-* the error: `l_B/q + O(n^2)/q^2`, not `J/q`.
-
-Check: build in `lean-proximity`, print the axioms, and specialize to `row24_level1` so the
-hypothesis is shown satisfiable.
