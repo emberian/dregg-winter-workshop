@@ -15,7 +15,7 @@ use dsig_binfield::{BinExt, BinTarget, GF2_64};
 use dsig_field::opcount::{ENABLED, OPS, snapshot};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::reduce_round;
-use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemVmProgram};
+use panzk_zkvm::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmProgram};
 
 fn alloc_cons(arena: &mut Vec<u64>, fst: u64, snd: u64) -> u64 {
     let ptr = (arena.len() / 2) as u64;
@@ -139,7 +139,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, reps: usize) {
             let i = &proof.inner;
             let opt = |b: Option<Vec<u8>>| b.map_or(0, |v| v.len());
             parts = format!(
-                "opening {} entry {} regions {} arena_link {} keccak {} hash_link {} exec_link {} wiring {}",
+                "opening {} entry {} regions {} arena_link {} keccak {} hash_link {} exec_link {} wiring {} adjacent_link {}",
                 proof.opening.to_bytes().len(),
                 i.entry.to_bytes().len(),
                 i.regions.to_bytes().len(),
@@ -147,7 +147,8 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, reps: usize) {
                 opt(i.keccak.as_ref().map(|x| x.to_bytes())),
                 opt(i.hash_link.as_ref().map(|x| x.to_bytes())),
                 i.exec_link.to_bytes().len(),
-                i.wiring.to_bytes().len()
+                i.wiring.to_bytes().len(),
+                opt(i.adjacent.as_ref().map(|x| x.to_bytes()))
             );
         }
         let t1 = Instant::now();
@@ -172,6 +173,12 @@ fn main() {
     let (work, variant, size): (&str, &str, usize) = (&args[0], &args[1], args[2].parse().unwrap());
     let label = format!("{work} {variant} {size} threads={}", std::env::var("DSIG_THREADS").unwrap_or_default());
     match work {
+        "static" => {
+            let prog = SemVmProgram::embedded_static_reads().expect("book");
+            let exec = prog.execute(0, size as u64, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).expect("exec");
+            assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+            report(&label, &prog, &exec, reps);
+        }
         "merkle" => {
             let prog = match variant {
                 "lookup" => SemVmProgram::embedded_lazy_merkle_loop(HashSpongeKind::Keccak256),
