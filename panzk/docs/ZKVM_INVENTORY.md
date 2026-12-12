@@ -485,7 +485,8 @@ something a Lean theorem is cited for.
   evaluator proves "for some heap where `arg0` points to a tree, the result is `ret0`".
 - **V2-9** Two WPRG v1 formats share one magic: Rust CSR (20-byte header, `word_ops.rs:1002-1013`)
   and Lean (36-byte header, `:1746-1758`); `from_bytes` tries one then the other (`:1046-1051`).
-  `statement_bytes` binds the Rust re-encoding (`sem_vm.rs:2144`), not the pinned Lean bytes.
+  `statement_bytes` bound the Rust re-encoding, not the pinned Lean bytes (since 2026-12-12 it
+  binds the digest of the Lean `SVB6` bytes, `SemVmProgram::book_digest`).
 - **V2-10** Rust `ShiftOp::LaneRot32` (tag 8, `word_ops.rs:101, 140`; `simd_jit.rs:22,93-103`) has no
   counterpart in `WordCompile.ShiftOp` (`WordCompile.lean:39-47`), whose `decodeTag` rejects tag 8
   (`:2260-2270`); a second Lean `ShiftOp` in `PZ/ZkTls/ChaChaPolyEmit.lean:40` has it. So

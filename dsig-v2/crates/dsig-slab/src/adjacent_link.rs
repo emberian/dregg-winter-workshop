@@ -206,6 +206,8 @@ impl AdjacentHost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdjacentLinkCo {
     pub hosts: Vec<AdjacentHost>,
+    /// Whether `bind` absorbs the description of the hosts and ports.
+    described: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,7 +330,7 @@ struct Coins {
 
 impl AdjacentLinkCo {
     pub fn new(layout: &Layout, hosts: Vec<AdjacentHost>) -> Result<Self, AdjacentLinkError> {
-        let co = Self { hosts };
+        let co = Self { hosts, described: true };
         co.check(layout)?;
         Ok(co)
     }
@@ -374,10 +376,18 @@ impl AdjacentLinkCo {
         if ok { Ok(()) } else { Err(AdjacentLinkError::Segment) }
     }
 
+    /// For hosts and ports the caller's transcript has already bound (a statement that names the
+    /// whole program by one digest and carries the trace's shape): `bind` absorbs its label and
+    /// no description.
+    pub fn bound(mut self) -> Self {
+        self.described = false;
+        self
+    }
+
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Coins, AdjacentLinkError> {
         self.check(layout)?;
-        let mut desc: Vec<u64> = vec![self.hosts.len() as u64];
-        for h in &self.hosts {
+        let mut desc: Vec<u64> = if self.described { vec![self.hosts.len() as u64] } else { Vec::new() };
+        for h in self.hosts.iter().filter(|_| self.described) {
             let (kind, at) = match h.target {
                 StaticTarget::Shift(s) => (0u64, s as u64),
                 StaticTarget::Row(r) => (1u64, r as u64),

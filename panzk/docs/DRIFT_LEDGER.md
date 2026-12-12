@@ -296,8 +296,10 @@ shortened: the tooth should be written.
 S-3, S-4, S-5, S-6, S-7, S-8, B-3, B-5, B-6, C-2 .. C-11, V1-1 .. V1-9, V2-1 .. V2-5, V2-7,
 V2-9 .. V2-12. Of these the soundness-relevant ones to take next are C-10 (the membrane vk's
 Rust-specialized `residual_outputs` is not checked against the Lean `slbc_bytes`, and sets the
-output arity), V2-9 (`statement_bytes` binds the Rust re-encoding of a WPRG, not the pinned Lean
-bytes) and S-5 (Rust's leg matching in cut elimination is stricter than `stepOk`). V2-1, V2-2 and
+output arity) and S-5 (Rust's leg matching in cut elimination is stricter than `stepOk`). (V2-9's
+second half is decided, 2026-12-12: `statement_bytes` binds `bookDigest`, the digest of the Lean
+`SVB6` bytes the program was decoded from, `SemVmBookDigest`; the two WPRG encodings under one
+magic remain.) V2-1, V2-2 and
 V2-7 are documentation in files the region-book lane is editing.
 
 ## Found 2026-12-11 and 2026-12-12 — recorded, not yet decided

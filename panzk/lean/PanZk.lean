@@ -114,6 +114,7 @@ import PanZk.Zkvm.SemVmRegionsEmit
 import PanZk.Zkvm.SemVmFuelDescent
 import PanZk.Zkvm.ExecLookup
 import PanZk.Zkvm.SemVmRefine
+import PanZk.Zkvm.SemVmBookDigest
 import PanZk.Zkvm.PortChecks
 import PanZk.Zkvm.SemVmTranscript
 import PanZk.Zkvm.SemVmQueryPhase
