@@ -23,7 +23,7 @@ pub use dsig_keccak_gkr::{GkrError, GkrProof, State, Variant};
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Claim, CoProver, CoVerifier, Bits};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 
 const STATEMENT: &[u8] = b"dsig-spine/keccak";
 
@@ -165,23 +165,21 @@ pub struct SpongeProof {
 
 impl SpongeProof {
     /// `u32_le(len) gkr pad_rounds pad_value`, the GKR as [`GkrProof::to_bytes`], the rest in the
-    /// encoding of [`crate::wiring::codec`].
+    /// encoding of [`dsig_binfield::wire`].
     pub fn to_bytes(&self) -> Vec<u8> {
         let gkr = self.gkr.to_bytes();
-        let mut w = Writer::default();
-        w.u32(gkr.len());
-        w.0.extend_from_slice(&gkr);
+        let mut w = Writer::new();
+        w.count(gkr.len());
+        w.part(&gkr);
         w.rounds(&self.pad_rounds);
         w.ext(self.pad_value);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
-        let len = r.u32()?;
-        let (gkr, rest) = r.0.split_at_checked(len)?;
-        let gkr = GkrProof::from_bytes(gkr)?;
-        r.0 = rest;
+        let mut r = Reader::new(bytes);
+        let len = r.count()?;
+        let gkr = GkrProof::from_bytes(r.part(len)?)?;
         let pad_rounds = r.rounds()?;
         let pad_value = r.ext()?;
         r.finish()?;

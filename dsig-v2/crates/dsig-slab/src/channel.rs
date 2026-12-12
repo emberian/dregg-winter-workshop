@@ -64,7 +64,7 @@ use dsig_ring_switch::bitz_gkr::{
 use crate::bit_stream::{PackedBits, WordStreamOracle, WordWeights, piece_range};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL_CHANNEL: &[u8] = b"dsig-spine/channel/v2";
@@ -589,32 +589,29 @@ impl RaggedGrandProductProof {
     }
 
     fn write_to(&self, w: &mut Writer) {
-        w.u32(self.layers.len());
+        w.count(self.layers.len());
         for layer in &self.layers {
-            w.u32(layer.rounds.len());
+            w.count(layer.rounds.len());
             for r in &layer.rounds {
                 w.exts(r);
             }
             w.exts(&layer.children);
         }
-        w.u32(self.padded_leaf_evals.len());
+        w.count(self.padded_leaf_evals.len());
         w.exts(&self.padded_leaf_evals);
     }
 
     fn read_from(r: &mut Reader<'_>) -> Option<Self> {
-        let n_layers = r.u32()?;
-        if r.0.len() < n_layers.checked_mul(2 * BIN_EXT_BYTES)? {
-            return None;
-        }
+        let n_layers = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            let n_rounds = r.u32()?;
+            let n_rounds = r.count()?;
             let round_elems = r.exts(n_rounds.checked_mul(2)?)?;
             let rounds = round_elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
             let children: [BinExt; 2] = r.exts(2)?.try_into().ok()?;
             layers.push(RaggedGpLayer { rounds, children });
         }
-        let n_evals = r.u32()?;
+        let n_evals = r.count()?;
         let padded_leaf_evals = r.exts(n_evals)?;
         Some(Self { layers, padded_leaf_evals })
     }
@@ -1125,7 +1122,7 @@ impl ChannelPortProof {
         w.ext(self.port_prod);
         w.rounds(&self.leaf_rounds);
         w.exts(&self.leaf_finals);
-        w.u32(self.col_rounds.len());
+        w.count(self.col_rounds.len());
         for pair in &self.col_rounds {
             w.exts(pair);
         }
@@ -1136,7 +1133,7 @@ impl ChannelPortProof {
         let port_prod = r.ext()?;
         let leaf_rounds = r.rounds()?;
         let leaf_finals: [BinExt; 2] = r.exts(2)?.try_into().ok()?;
-        let n_col = r.u32()?;
+        let n_col = r.count()?;
         let col_elems = r.exts(n_col.checked_mul(2)?)?;
         let col_rounds = col_elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let seg_val = r.ext()?;
@@ -1165,50 +1162,41 @@ impl ChannelProof {
 
     /// Canonical little-endian binary encoding (`b"CHN2"` magic).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.0.extend_from_slice(PROOF_MAGIC);
+        let mut w = Writer::new();
+        w.tag(PROOF_MAGIC);
         match &self.gkr {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some(g) => {
-                w.0.push(1);
+                w.flag(1);
                 g.write_to(&mut w);
             }
         }
-        w.u32(self.emit.len());
+        w.count(self.emit.len());
         for p in &self.emit {
             p.write_to(&mut w);
         }
-        w.u32(self.recv.len());
+        w.count(self.recv.len());
         for p in &self.recv {
             p.write_to(&mut w);
         }
-        w.0
+        w.finish()
     }
 
     /// Decode from canonical bytes (`None` on bad magic, truncation, or trailing bytes).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 5 || &bytes[..4] != PROOF_MAGIC {
-            return None;
-        }
-        let has_gkr = bytes[4];
-        let mut r = Reader(&bytes[5..]);
-        let gkr = match has_gkr {
+        let mut r = Reader::new(bytes);
+        r.tag(PROOF_MAGIC)?;
+        let gkr = match r.flag()? {
             0 => None,
             1 => Some(RaggedGrandProductProof::read_from(&mut r)?),
             _ => return None,
         };
-        let n_emit = r.u32()?;
-        if r.0.len() < n_emit.checked_mul(4 * BIN_EXT_BYTES)? {
-            return None;
-        }
+        let n_emit = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES)?;
         let mut emit = Vec::with_capacity(n_emit);
         for _ in 0..n_emit {
             emit.push(ChannelPortProof::read_from(&mut r)?);
         }
-        let n_recv = r.u32()?;
-        if r.0.len() < n_recv.checked_mul(4 * BIN_EXT_BYTES)? {
-            return None;
-        }
+        let n_recv = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES)?;
         let mut recv = Vec::with_capacity(n_recv);
         for _ in 0..n_recv {
             recv.push(ChannelPortProof::read_from(&mut r)?);

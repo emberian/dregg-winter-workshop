@@ -16,7 +16,7 @@ use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_rounds};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, SLOT_WORD_STRIDE, tilde_beta_frob};
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
@@ -73,25 +73,25 @@ impl BinExtShoutProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.read);
         write_quad_rounds(&mut w, &self.k_rounds);
         w.exts(&[self.t_val, self.e_val]);
         w.rounds(&self.prod_rounds);
-        w.u32(self.prod_finals.len());
+        w.count(self.prod_finals.len());
         w.exts(&self.prod_finals);
         w.rounds(&self.oh_rounds);
         w.exts(&self.oh_finals);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let read = r.ext()?;
         let k_rounds = read_quad_rounds(&mut r)?;
         let (t_val, e_val) = (r.ext()?, r.ext()?);
         let prod_rounds = r.rounds()?;
-        let d = r.u32()?;
+        let d = r.count()?;
         if d > 16 {
             return None;
         }

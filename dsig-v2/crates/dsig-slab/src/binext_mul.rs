@@ -27,7 +27,7 @@ use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 /// Eight 64-bit words (`512` bits) per slot: words `0..5` hold `BinExt` (`320` bits), words `5..8` are zero.
@@ -1049,14 +1049,14 @@ fn verify_quad_inner(
 }
 
 fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
-    w.u32(rounds.len());
+    w.count(rounds.len());
     for pair in rounds {
         w.exts(pair);
     }
 }
 
 fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
-    let count = r.u32()?;
+    let count = r.count()?;
     let elems = r.exts(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
@@ -1064,14 +1064,14 @@ fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
 fn write_zk_sumcheck(w: &mut Writer, p: &ZkSumcheckProof) {
     w.ext(p.mask_sum);
     w.rounds(&p.rounds);
-    w.u32(p.mask_evals.len());
+    w.count(p.mask_evals.len());
     w.exts(&p.mask_evals);
 }
 
 fn read_zk_sumcheck(r: &mut Reader<'_>) -> Option<ZkSumcheckProof> {
     let mask_sum = r.ext()?;
     let rounds = r.rounds()?;
-    let eval_count = r.u32()?;
+    let eval_count = r.count()?;
     if eval_count != rounds.len() {
         return None;
     }
@@ -1103,16 +1103,16 @@ impl BinExtMulProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
         w.exts(&self.finals);
         write_quad_rounds(&mut w, &self.inner);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
         let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
         let inner = read_quad_rounds(&mut r)?;
@@ -1317,16 +1317,16 @@ impl SimdBinExtMulProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
         w.exts(&self.finals);
         write_quad_rounds(&mut w, &self.inner);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
         let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
         let inner = read_quad_rounds(&mut r)?;
@@ -1650,16 +1650,16 @@ impl BinExtMulZkProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         write_zk_sumcheck(&mut w, &self.outer);
         w.exts(&self.finals);
         write_zk_sumcheck(&mut w, &self.inner);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = read_zk_sumcheck(&mut r)?;
         let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
         let inner = read_zk_sumcheck(&mut r)?;

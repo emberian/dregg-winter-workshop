@@ -21,7 +21,7 @@ use dsig_field::Field;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, SLOT_WORD_STRIDE, apply_frob, tilde_beta_frob};
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::word_ops::ShiftOp;
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
@@ -395,14 +395,14 @@ pub(crate) fn verify_quad_inner(
 }
 
 pub(crate) fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
-    w.u32(rounds.len());
+    w.count(rounds.len());
     for pair in rounds {
         w.exts(pair);
     }
 }
 
 pub(crate) fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
-    let count = r.u32()?;
+    let count = r.count()?;
     let elems = r.exts(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
@@ -877,9 +877,9 @@ impl RowSimdBinExtProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
-        w.u32(self.finals.len());
+        w.count(self.finals.len());
         for fin in &self.finals {
             w.exts(fin);
         }
@@ -887,13 +887,13 @@ impl RowSimdBinExtProof {
             write_quad_rounds(&mut w, inner);
         }
         w.exts(&self.seg_vals);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let k = r.u32()?;
+        let k = r.count()?;
         if k == 0 || k > 64 {
             return None;
         }
@@ -1762,9 +1762,9 @@ impl StructuredWordProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
-        w.u32(self.finals.len());
+        w.count(self.finals.len());
         for fin in &self.finals {
             w.exts(fin);
         }
@@ -1772,13 +1772,13 @@ impl StructuredWordProof {
             write_quad_rounds(&mut w, inner);
         }
         w.exts(&self.seg_vals);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let k = r.u32()?;
+        let k = r.count()?;
         if k == 0 || k > 64 {
             return None;
         }
@@ -2368,14 +2368,14 @@ impl StructuredLinkProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         write_quad_rounds(&mut w, &self.rounds);
         w.ext(self.value);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let rounds = read_quad_rounds(&mut r)?;
         let value = r.ext()?;
         r.finish()?;

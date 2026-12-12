@@ -29,7 +29,7 @@ use crate::pointer_link::{
     BIT_VARS, ClaimBatchProof, LinkTarget, PointerLinkCo, SegClaims, TargetPart, bits_point, fold_shared, part_lanes,
 };
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 
 const LABEL: &[u8] = b"dsig-spine/aligned-link/v1";
 const LABEL_VALUES: &[u8] = b"dsig-spine/aligned-link/values";
@@ -93,29 +93,29 @@ fn read_batch(r: &mut Reader<'_>) -> Option<ClaimBatchProof> {
 
 impl AlignedLinkProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u32(self.hosts.len());
+        let mut w = Writer::new();
+        w.count(self.hosts.len());
         for h in &self.hosts {
-            w.u32(h.vals.len());
+            w.count(h.vals.len());
             w.exts(&h.vals);
             write_batch(&mut w, &h.host_batch);
-            w.u32(h.target_batches.len());
+            w.count(h.target_batches.len());
             for b in &h.target_batches {
                 write_batch(&mut w, b);
             }
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
-        let n = r.u32()?;
+        let mut r = Reader::new(bytes);
+        let n = r.count()?;
         let mut hosts = Vec::with_capacity(n.min(64));
         for _ in 0..n {
-            let k = r.u32()?;
+            let k = r.count()?;
             let vals = r.exts(k)?;
             let host_batch = read_batch(&mut r)?;
-            let nb = r.u32()?;
+            let nb = r.count()?;
             let mut target_batches = Vec::with_capacity(nb.min(64));
             for _ in 0..nb {
                 target_batches.push(read_batch(&mut r)?);

@@ -18,7 +18,7 @@ use dsig_field::{Field, par};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_slab::binext_mul::SLOT_BIT_VARS;
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 use crate::bshout::{BinExtShoutProof, BinExtShoutSpec};
@@ -76,117 +76,101 @@ impl UnifiedStepProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
-        w.u32(self.word_finals.len());
+        w.count(self.word_finals.len());
         for f in &self.word_finals {
             w.exts(f);
         }
-        w.u32(self.be_finals.len());
+        w.count(self.be_finals.len());
         for f in &self.be_finals {
             w.exts(f);
         }
         match &self.bshout {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some(bs) => {
-                w.0.push(1);
+                w.flag(1);
                 let b = bs.to_bytes();
-                w.u32(b.len());
-                w.0.extend_from_slice(&b);
+                w.count(b.len());
+                w.part(&b);
             }
         }
         match &self.ring_frob {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some(rf) => {
-                w.0.push(1);
+                w.flag(1);
                 let b = rf.to_bytes();
-                w.u32(b.len());
-                w.0.extend_from_slice(&b);
+                w.count(b.len());
+                w.part(&b);
             }
         }
         match &self.fft_gkr {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some(fg) => {
-                w.0.push(1);
+                w.flag(1);
                 let b = fg.to_bytes();
-                w.u32(b.len());
-                w.0.extend_from_slice(&b);
+                w.count(b.len());
+                w.part(&b);
             }
         }
         match &self.refill_eval {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some(re) => {
-                w.0.push(1);
+                w.flag(1);
                 let b = re.to_bytes();
-                w.u32(b.len());
-                w.0.extend_from_slice(&b);
+                w.count(b.len());
+                w.part(&b);
             }
         }
         write_quad_rounds(&mut w, &self.inner);
         w.ext(self.table_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let nw = r.u32()?;
+        let nw = r.count()?;
         if nw > 64 {
             return None;
         }
         let wf_flat = r.exts(nw.checked_mul(3)?)?;
         let word_finals: Vec<[BinExt; 3]> = wf_flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-        let nb = r.u32()?;
+        let nb = r.count()?;
         if nb > 64 {
             return None;
         }
         let bf_flat = r.exts(nb.checked_mul(3)?)?;
         let be_finals: Vec<[BinExt; 3]> = bf_flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-        let (&tag, rest) = r.0.split_first()?;
-        r.0 = rest;
-        let bshout = match tag {
+        let bshout = match r.flag()? {
             0 => None,
             1 => {
-                let len = r.u32()?;
-                let (slice, tail) = r.0.split_at_checked(len)?;
-                r.0 = tail;
-                Some(BinExtShoutProof::from_bytes(slice)?)
+                let len = r.count()?;
+                Some(BinExtShoutProof::from_bytes(r.part(len)?)?)
             }
             _ => return None,
         };
-        let (&rf_tag, rf_rest) = r.0.split_first()?;
-        r.0 = rf_rest;
-        let ring_frob = match rf_tag {
+        let ring_frob = match r.flag()? {
             0 => None,
             1 => {
-                let len = r.u32()?;
-                let (slice, tail) = r.0.split_at_checked(len)?;
-                r.0 = tail;
-                Some(RingFrobGkrProof::from_bytes(slice)?)
+                let len = r.count()?;
+                Some(RingFrobGkrProof::from_bytes(r.part(len)?)?)
             }
             _ => return None,
         };
-        let (&fg_tag, fg_rest) = r.0.split_first()?;
-        r.0 = fg_rest;
-        let fft_gkr = match fg_tag {
+        let fft_gkr = match r.flag()? {
             0 => None,
             1 => {
-                let len = r.u32()?;
-                let (slice, tail) = r.0.split_at_checked(len)?;
-                r.0 = tail;
-                Some(Radix4FftGkrProof::from_bytes(slice)?)
+                let len = r.count()?;
+                Some(Radix4FftGkrProof::from_bytes(r.part(len)?)?)
             }
             _ => return None,
         };
-        let (&re_tag, re_rest) = r.0.split_first()?;
-        r.0 = re_rest;
-        let refill_eval = match re_tag {
+        let refill_eval = match r.flag()? {
             0 => None,
             1 => {
-                let len = r.u32()?;
-                let (slice, tail) = r.0.split_at_checked(len)?;
-                r.0 = tail;
-                Some(RefillEvalProof::from_bytes(slice)?)
+                let len = r.count()?;
+                Some(RefillEvalProof::from_bytes(r.part(len)?)?)
             }
             _ => return None,
         };

@@ -47,7 +47,7 @@ use dsig_binfield::poly::{eq_at_index, eq_table};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::keccak::{DOMAIN_TRANSCRIPT, RATE, State, keccak_p};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, tilde_beta_frob};
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
@@ -1376,18 +1376,18 @@ impl RefillEvalProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.eta);
-        w.u32(self.rho_kl.len());
+        w.count(self.rho_kl.len());
         w.exts(&self.rho_kl);
         w.exts(&[self.c_pad_sum, self.w_out_refill, self.w_a_sum]);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let eta = r.ext()?;
-        let n = r.u32()?;
+        let n = r.count()?;
         if n > 32 {
             return None;
         }

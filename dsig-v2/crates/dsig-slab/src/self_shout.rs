@@ -22,7 +22,7 @@ use crate::layout::{Layout, SegId};
 pub use crate::shout::ShoutDigitBase;
 use crate::shout::{blind_elem_weight, read_blind_elem};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/self-shout";
@@ -89,39 +89,37 @@ pub struct SelfShoutProof {
 
 impl SelfShoutProof {
     /// `read k_rounds t_val e_val prod_rounds u32(d) prod_finals u8(one_hot?) [oh_rounds
-    /// oh_finals] lin_rounds value`, in the encoding of [`crate::wiring::codec`].
+    /// oh_finals] lin_rounds value`, in the encoding of [`dsig_binfield::wire`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.read);
         w.rounds(&self.k_rounds);
         w.exts(&[self.t_val, self.e_val]);
         w.rounds(&self.prod_rounds);
-        w.u32(self.prod_finals.len());
+        w.count(self.prod_finals.len());
         w.exts(&self.prod_finals);
         match &self.one_hot {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some((rounds, finals)) => {
-                w.0.push(1);
+                w.flag(1);
                 w.rounds(rounds);
                 w.exts(finals);
             }
         }
         w.rounds(&self.lin_rounds);
         w.ext(self.value);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let read = r.ext()?;
         let k_rounds = r.rounds()?;
         let (t_val, e_val) = (r.ext()?, r.ext()?);
         let prod_rounds = r.rounds()?;
-        let d = r.u32()?;
+        let d = r.count()?;
         let prod_finals = r.exts(d)?;
-        let (&tag, rest) = r.0.split_first()?;
-        r.0 = rest;
-        let one_hot = match tag {
+        let one_hot = match r.flag()? {
             0 => None,
             1 => {
                 let rounds = r.rounds()?;

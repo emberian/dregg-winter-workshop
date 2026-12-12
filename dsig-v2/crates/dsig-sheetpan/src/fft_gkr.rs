@@ -11,7 +11,7 @@ use dsig_field::Field;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, SLOT_WORD_STRIDE, tilde_beta_frob};
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 pub const LABEL_FFT_BIND: &[u8] = b"dsig-recursion/fft-gkr/v1";
@@ -61,34 +61,34 @@ impl AdditiveFftProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.cw_val);
-        w.u32(self.cw_bit_rounds.len());
+        w.count(self.cw_bit_rounds.len());
         for pair in &self.cw_bit_rounds {
             w.exts(pair);
         }
         w.ext(self.cw_bit_val);
-        w.u32(self.layers.len());
+        w.count(self.layers.len());
         for l in &self.layers {
             w.rounds(&l.rounds);
             w.exts(&l.finals);
         }
-        w.u32(self.coeff_bit_rounds.len());
+        w.count(self.coeff_bit_rounds.len());
         for pair in &self.coeff_bit_rounds {
             w.exts(pair);
         }
         w.ext(self.coeff_bit_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let cw_val = r.ext()?;
-        let n_cw = r.u32()?;
+        let n_cw = r.count()?;
         let cw_elems = r.exts(n_cw.checked_mul(2)?)?;
         let cw_bit_rounds = cw_elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let cw_bit_val = r.ext()?;
-        let n_layers = r.u32()?;
+        let n_layers = r.count()?;
         if n_layers > 32 {
             return None;
         }
@@ -98,7 +98,7 @@ impl AdditiveFftProof {
             let finals: [BinExt; 2] = r.exts(2)?.try_into().ok()?;
             layers.push(FftLayerProof { rounds, finals });
         }
-        let n_cb = r.u32()?;
+        let n_cb = r.count()?;
         let cb_elems = r.exts(n_cb.checked_mul(2)?)?;
         let coeff_bit_rounds = cb_elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let coeff_bit_val = r.ext()?;
@@ -623,29 +623,29 @@ impl Radix4FftGkrProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.cw_val);
-        w.u32(self.layers.len());
+        w.count(self.layers.len());
         for l in &self.layers {
-            w.u32(l.rounds.len());
+            w.count(l.rounds.len());
             for r in &l.rounds {
                 w.exts(r);
             }
             w.exts(&l.finals);
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let cw_val = r.ext()?;
-        let nl = r.u32()?;
+        let nl = r.count()?;
         if nl > 16 {
             return None;
         }
         let mut layers = Vec::with_capacity(nl);
         for _ in 0..nl {
-            let nr = r.u32()?;
+            let nr = r.count()?;
             let elems = r.exts(nr.checked_mul(4)?)?;
             let rounds = elems.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
             let finals: [BinExt; 4] = r.exts(4)?.try_into().ok()?;
