@@ -192,6 +192,15 @@ start of each run (the box was not idle between this job's own runs; the three r
 | prove | 467 ms | 193 ms | 59 ms |
 | proof | 630,554 B | 450,386 B | 219,035 B |
 
+| `merkle 512` (`merkle zk 512`, three links and the sponge) | before | word rows on the layer |
+|---|---|---|
+| prove | 1,905 ms | 796 ms |
+| verify | 72 ms | 41 ms |
+| proof | 1,169,258 B | 828,162 B |
+| table committed | 2^27 bits | 2^26 bits |
+| sponge rows | 335 ms (`WordAndZkCo`, tiled system) | 65 ms (`SimdWordAndCo`, a lane per instance) |
+| mask bank | 1,121 slots | 950 slots |
+
 Where `tree 13`'s time goes, by the slab's trace (one run of each) [M]:
 
 | phase | before | after | transparent |
