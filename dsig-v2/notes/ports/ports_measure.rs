@@ -118,7 +118,7 @@ fn report(label: &str, prog: &SemVmProgram, exec: &SemExecution, reps: usize) {
     let layout = &table.layout;
     println!("=== {label}");
     println!("activations {:?} arena_words {} hash_ops {}", exec.activation_counts, exec.arena_words.len(), exec.hash_ops.len());
-    println!("table logical 2^{} committed 2^{} pieces {}", layout.bit_vars(), layout.committed_vars(), layout.pieces());
+    println!("table logical 2^{} committed 2^{} pieces {} data_bits {}", layout.bit_vars(), layout.committed_vars(), layout.pieces(), layout.committed_data_bits());
     for s in layout.segments() {
         println!("  seg {:<10} 2^{}", s.name, s.vars);
     }
