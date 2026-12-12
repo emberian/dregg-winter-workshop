@@ -17,6 +17,7 @@
     "dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean": "8a99143972d87a8f0ab01ca9d93d10f8f1192183b7b1acd3138c3a0d38baf157",
     "dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean": "0d98dc9d7a38f15c8f1f64a46a31b57de13d88a550b6746919d60b1b57fc7cb1",
     "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
+    "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "54733050093f086ec7ed0f2eca792047862624c1654e8837bd4e3dd329b6d5d9",
     "dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean": "d21b2e1db50111bda2908847e902062d95ae4a8e5141d77a27f11581c257fc3a",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "68d73f9e5c6e6edb8aec3372389d553fdcaba93b9ebe80cf12037f79550e2348",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerifyEval.lean": "19364f9991c8d1ca6ef4b2ffe96da8f88c0e3304ebce5509e7d0d49a411304dc",
