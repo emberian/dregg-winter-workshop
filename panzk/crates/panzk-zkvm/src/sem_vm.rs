@@ -274,6 +274,9 @@ pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "3f7940346b116fca544637da2b2b
 pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
 pub const STATIC_READS_SEMBOOK_SHA256: &str = "8e256f275bf99d0a73fee833254f97b6e307c915360fc8e693b132a1f6bb2b6c";
 
+pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
+pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "bba627453a093ab6d6985dea6f2d7096d4a8ab38c787ec61d4cec5814f95f7cc";
+
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1941,6 +1944,14 @@ impl SemVmProgram {
     /// call.
     pub fn embedded_static_reads() -> Result<Self, SemVmError> {
         Self::from_pinned_sembook(STATIC_READS_SEMBOOK, STATIC_READS_SEMBOOK_SHA256, "static_reads")
+    }
+
+    /// Embedded Lean-emitted `chacha20_block` book (`PanZk.Zkvm.SemVmChaCha.chachaBook`): region
+    /// `chacha_root` reads `arg1` blocks of eleven arena cells from `arg0` and calls
+    /// `chacha_block`, which hosts the Lean-emitted ChaCha20 block as 168 of its own rows and traps
+    /// when its output differs from the expected ciphertext it carries.
+    pub fn embedded_chacha20_block() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(CHACHA20_BLOCK_SEMBOOK, CHACHA20_BLOCK_SEMBOOK_SHA256, "chacha20_block")
     }
 
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with

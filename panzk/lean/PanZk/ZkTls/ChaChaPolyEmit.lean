@@ -1,3 +1,4 @@
+import PanZk.Zkvm.WordCompile
 import Dsig.Tactics.StdAxioms
 /-! # `PanZk.ZkTls.ChaChaPolyEmit` — Single-Source Lean 4 `ChaCha20-Poly1305` Word-Spine Emitter & Soundness Proofs
 
@@ -24,108 +25,13 @@ canonical 20-byte-header CSR `WPRG` v1 binaries matching `dsig_slab::word_ops::W
 
 namespace PanZk.ZkTls.ChaChaPolyEmit
 
+open PanZk.Zkvm.WordCompile
+
 set_option autoImplicit false
-
-/-! ## 1. Extended 64-Bit `ShiftOp` (Tags `0..8`, Matching `dsig_slab::word_ops::ShiftOp`) -/
-
-/-- Bit-level shift, rotation, or 32-bit lane rotation matching `dsig_slab::word_ops::ShiftOp`. -/
-inductive ExtShiftOp where
-  | id
-  | sll (s : UInt8)
-  | srl (s : UInt8)
-  | sar (s : UInt8)
-  | rotr32 (s : UInt8)
-  | rotr64 (s : UInt8)
-  | sll32 (s : UInt8)
-  | srl32 (s : UInt8)
-  | laneRot32 (srcHi dstHi : Bool) (rotr : UInt8) (sll1 : Bool)
-  deriving DecidableEq, Repr, Inhabited
-
-/-- Pack an `ExtShiftOp` into a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::pack`. -/
-def ExtShiftOp.pack : ExtShiftOp → UInt32
-  | .id => (0 : UInt32)
-  | .sll s => (1 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .srl s => (2 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .sar s => (3 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .rotr32 s => (4 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .rotr64 s => (5 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .sll32 s => (6 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .srl32 s => (7 : UInt32) ||| (s.toUInt32 <<< 8)
-  | .laneRot32 srcHi dstHi rotr sll1 =>
-    let flags : UInt32 :=
-      (if srcHi then (1 : UInt32) else 0) |||
-      (if dstHi then (2 : UInt32) else 0) |||
-      (if sll1 then (4 : UInt32) else 0)
-    (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
-
-/-- Unpack a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::unpack`. -/
-def ExtShiftOp.unpack (bits : UInt32) : Option ExtShiftOp :=
-  let tag := bits &&& (0xFF : UInt32)
-  let arg := ((bits >>> 8) &&& (0xFF : UInt32)).toUInt8
-  let hi := bits >>> 16
-  if tag == 0 then
-    if bits == 0 then some .id else none
-  else if tag == 1 then
-    if hi == 0 then some (.sll arg) else none
-  else if tag == 2 then
-    if hi == 0 then some (.srl arg) else none
-  else if tag == 3 then
-    if hi == 0 then some (.sar arg) else none
-  else if tag == 4 then
-    if hi == 0 then some (.rotr32 arg) else none
-  else if tag == 5 then
-    if hi == 0 then some (.rotr64 arg) else none
-  else if tag == 6 then
-    if hi == 0 then some (.sll32 arg) else none
-  else if tag == 7 then
-    if hi == 0 then some (.srl32 arg) else none
-  else if tag == 8 then
-    if hi < 8 then
-      some (.laneRot32 ((hi &&& 1) != 0) ((hi &&& 2) != 0) arg ((hi &&& 4) != 0))
-    else none
-  else none
-
-/-- Extract the low or high 32-bit lane of a 64-bit word. -/
-def getLane32 (hi : Bool) (x : BitVec 64) : BitVec 32 :=
-  if hi then BitVec.extractLsb' 32 32 x else BitVec.extractLsb' 0 32 x
-
-/-- Place a 32-bit lane into the low or high half of a 64-bit word (zeroing the other half). -/
-def putLane32 (hi : Bool) (lane : BitVec 32) : BitVec 64 :=
-  if hi then lane ++ 0#32 else 0#32 ++ lane
-
-/-- Evaluate an `ExtShiftOp` on a 64-bit word, matching `dsig_slab::word_ops::ShiftOp::apply`. -/
-def ExtShiftOp.eval (op : ExtShiftOp) (x : BitVec 64) : BitVec 64 :=
-  match op with
-  | .id => x
-  | .sll s => if s.toNat ≥ 64 then 0#64 else x <<< s.toNat
-  | .srl s => if s.toNat ≥ 64 then 0#64 else x >>> s.toNat
-  | .sar s => x.sshiftRight (min s.toNat 63)
-  | .rotr32 s =>
-    let r := s.toNat % 32
-    let lo := (BitVec.extractLsb' 0 32 x).rotateRight r
-    let hi := (BitVec.extractLsb' 32 32 x).rotateRight r
-    hi ++ lo
-  | .rotr64 s => x.rotateRight (s.toNat % 64)
-  | .sll32 s =>
-    if s.toNat ≥ 32 then 0#64
-    else
-      let lo := (BitVec.extractLsb' 0 32 x) <<< s.toNat
-      let hi := (BitVec.extractLsb' 32 32 x) <<< s.toNat
-      hi ++ lo
-  | .srl32 s =>
-    if s.toNat ≥ 32 then 0#64
-    else
-      let lo := (BitVec.extractLsb' 0 32 x) >>> s.toNat
-      let hi := (BitVec.extractLsb' 32 32 x) >>> s.toNat
-      hi ++ lo
-  | .laneRot32 srcHi dstHi rotr sll1 =>
-    let lane0 := (getLane32 srcHi x).rotateRight (rotr.toNat % 32)
-    let lane1 := if sll1 then lane0 <<< 1 else lane0
-    putLane32 dstHi lane1
 
 /-- Parallel 32-bit left shift by 1 (`ShiftOp::Sll32(1)`). -/
 def sll32One (x : BitVec 64) : BitVec 64 :=
-  (ExtShiftOp.sll32 1).eval x
+  (ShiftOp.sll32 1).eval x
 
 /-- Parallel 32-bit right rotation by `r % 32` (`ShiftOp::Rotr32(r)`). -/
 def rotr32BV (r : Nat) (x : BitVec 64) : BitVec 64 :=
@@ -146,12 +52,12 @@ def add32Pair (a b : BitVec 64) : BitVec 64 :=
 /-! ## 2. Basic BitVec & 32-Bit Lane Algebra -/
 
 private theorem eval_sll_lt (s : UInt8) (n : Nat) (heq : s.toNat = n) (hlt : n < 64) (x : BitVec 64) :
-    (ExtShiftOp.sll s).eval x = x <<< n := by
-  simp only [ExtShiftOp.eval, heq, show ¬ (n ≥ 64) by omega, ↓reduceIte]
+    (ShiftOp.sll s).eval x = x <<< n := by
+  simp only [ShiftOp.eval, heq, show ¬ (n ≥ 64) by omega, ↓reduceIte]
 
 private theorem eval_srl_lt (s : UInt8) (n : Nat) (heq : s.toNat = n) (hlt : n < 64) (x : BitVec 64) :
-    (ExtShiftOp.srl s).eval x = x >>> n := by
-  simp only [ExtShiftOp.eval, heq, show ¬ (n ≥ 64) by omega, ↓reduceIte]
+    (ShiftOp.srl s).eval x = x >>> n := by
+  simp only [ShiftOp.eval, heq, show ¬ (n ≥ 64) by omega, ↓reduceIte]
 
 private theorem bitvec_xor_eq_zero_iff {n : Nat} (a b : BitVec n) : a ^^^ b = 0#n ↔ a = b := by
   constructor
@@ -301,7 +207,7 @@ private theorem rotr32BV_zero (r : Nat) : rotr32BV r 0#64 = 0#64 := by
 
 private theorem sll32One_eq (x : BitVec 64) :
     sll32One x = (BitVec.extractLsb' 32 32 x <<< 1) ++ (BitVec.extractLsb' 0 32 x <<< 1) := by
-  simp only [sll32One, ExtShiftOp.eval, show (1 : UInt8).toNat = 1 by rfl,
+  simp only [sll32One, ShiftOp.eval, show (1 : UInt8).toNat = 1 by rfl,
     show ¬ (1 ≥ 32) by decide, ↓reduceIte]
 
 private theorem sll32One_xor (x y : BitVec 64) :
@@ -313,12 +219,12 @@ private theorem laneMoveBV_xor (fromHi toHi : Bool) (x y : BitVec 64) :
   simp only [laneMoveBV, getLane32_xor, putLane32_xor]
 
 private theorem rotr32BV_eq_eval (r : UInt8) (x : BitVec 64) :
-    (ExtShiftOp.rotr32 r).eval x = rotr32BV r.toNat x := rfl
+    (ShiftOp.rotr32 r).eval x = rotr32BV r.toNat x := rfl
 
 private theorem rotr32BV_rotr32BV (r1 r2 : UInt8) (x : BitVec 64) :
     rotr32BV r2.toNat (rotr32BV r1.toNat x) =
-      (ExtShiftOp.rotr32 (UInt8.ofNat ((r1.toNat + r2.toNat) % 32))).eval x := by
-  simp only [rotr32BV, ExtShiftOp.eval, extractLsb'_0_32_append, extractLsb'_32_32_append,
+      (ShiftOp.rotr32 (UInt8.ofNat ((r1.toNat + r2.toNat) % 32))).eval x := by
+  simp only [rotr32BV, ShiftOp.eval, extractLsb'_0_32_append, extractLsb'_32_32_append,
     rotateRight32_rotateRight32]
   have hmod : (UInt8.ofNat ((r1.toNat + r2.toNat) % 32)).toNat % 32 = (r1.toNat + r2.toNat) % 32 := by
     have hlt : (r1.toNat + r2.toNat) % 32 < 32 := Nat.mod_lt _ (by decide)
@@ -328,98 +234,81 @@ private theorem rotr32BV_rotr32BV (r1 r2 : UInt8) (x : BitVec 64) :
   rw [hinner, hmod]
 
 private theorem rotr32BV_laneRot32 (srcHi dstHi : Bool) (rotr r : UInt8) (x : BitVec 64) :
-    rotr32BV r.toNat ((ExtShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
-      (ExtShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r.toNat) % 32)) false).eval x := by
+    rotr32BV r.toNat ((ShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
+      (ShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r.toNat) % 32)) false).eval x := by
   have hmod : (UInt8.ofNat ((rotr.toNat + r.toNat) % 32)).toNat % 32 = (rotr.toNat + r.toNat) % 32 := by
     have hlt : (rotr.toNat + r.toNat) % 32 < 32 := Nat.mod_lt _ (by decide)
     simp [Nat.mod_eq_of_lt (by omega : (rotr.toNat + r.toNat) % 32 < 256), Nat.mod_eq_of_lt hlt]
   have hinner : (rotr.toNat % 32 + r.toNat % 32) % 32 = (rotr.toNat + r.toNat) % 32 := by
     rw [← Nat.add_mod]
   cases dstHi
-  · simp only [rotr32BV, ExtShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
+  · simp only [rotr32BV, ShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
       extractLsb'_0_32_append, extractLsb'_32_32_append, rotateRight32_zero,
       rotateRight32_rotateRight32, hinner, hmod]
-  · simp only [rotr32BV, ExtShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
+  · simp only [rotr32BV, ShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
       extractLsb'_0_32_append, extractLsb'_32_32_append, rotateRight32_zero,
       rotateRight32_rotateRight32, hinner, hmod]
 
 private theorem sll32One_rotr32 (k : UInt8) (x : BitVec 64) :
-    sll32One ((ExtShiftOp.rotr32 k).eval x) =
-      (ExtShiftOp.laneRot32 false false k true).eval x ^^^
-      (ExtShiftOp.laneRot32 true true k true).eval x := by
-  simp only [sll32One_eq, ExtShiftOp.eval, getLane32, putLane32, Bool.false_eq_true, ↓reduceIte,
+    sll32One ((ShiftOp.rotr32 k).eval x) =
+      (ShiftOp.laneRot32 false false k true).eval x ^^^
+      (ShiftOp.laneRot32 true true k true).eval x := by
+  simp only [sll32One_eq, ShiftOp.eval, getLane32, putLane32, Bool.false_eq_true, ↓reduceIte,
     extractLsb'_0_32_append, extractLsb'_32_32_append, append32_xor, BitVec.zero_xor, BitVec.xor_zero]
 
 private theorem sll32One_laneRot32 (srcHi dstHi : Bool) (rotr : UInt8) (x : BitVec 64) :
-    sll32One ((ExtShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
-      (ExtShiftOp.laneRot32 srcHi dstHi rotr true).eval x := by
+    sll32One ((ShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
+      (ShiftOp.laneRot32 srcHi dstHi rotr true).eval x := by
   have hz : (0#32 : BitVec 32) <<< 1 = 0#32 := by decide
   cases dstHi
-  · simp only [sll32One_eq, ExtShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
+  · simp only [sll32One_eq, ShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
       extractLsb'_0_32_append, extractLsb'_32_32_append, hz]
-  · simp only [sll32One_eq, ExtShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
+  · simp only [sll32One_eq, ShiftOp.eval, putLane32, Bool.false_eq_true, ↓reduceIte,
       extractLsb'_0_32_append, extractLsb'_32_32_append, hz]
 
 private theorem laneMoveBV_id (fromHi toHi : Bool) (x : BitVec 64) :
-    laneMoveBV fromHi toHi x = (ExtShiftOp.laneRot32 fromHi toHi 0 false).eval x := by
+    laneMoveBV fromHi toHi x = (ShiftOp.laneRot32 fromHi toHi 0 false).eval x := by
   have hrot0 : ∀ v : BitVec 32, v.rotateRight 0 = v := by
     intro v; apply BitVec.eq_of_getLsbD_eq; intro i hi
     rw [rotateRight32_getLsbD v 0 i hi, Nat.zero_add, Nat.mod_eq_of_lt hi]
-  simp only [laneMoveBV, ExtShiftOp.eval, show (0 : UInt8).toNat % 32 = 0 by decide, hrot0,
+  simp only [laneMoveBV, ShiftOp.eval, show (0 : UInt8).toNat % 32 = 0 by decide, hrot0,
     Bool.false_eq_true, ↓reduceIte]
 
 private theorem laneMoveBV_rotr32 (fromHi toHi : Bool) (k : UInt8) (x : BitVec 64) :
-    laneMoveBV fromHi toHi ((ExtShiftOp.rotr32 k).eval x) =
-      (ExtShiftOp.laneRot32 fromHi toHi k false).eval x := by
+    laneMoveBV fromHi toHi ((ShiftOp.rotr32 k).eval x) =
+      (ShiftOp.laneRot32 fromHi toHi k false).eval x := by
   cases fromHi
-  · simp only [laneMoveBV, getLane32, ExtShiftOp.eval, Bool.false_eq_true, ↓reduceIte,
+  · simp only [laneMoveBV, getLane32, ShiftOp.eval, Bool.false_eq_true, ↓reduceIte,
       extractLsb'_0_32_append]
-  · simp only [laneMoveBV, getLane32, ExtShiftOp.eval, ↓reduceIte, Bool.false_eq_true,
+  · simp only [laneMoveBV, getLane32, ShiftOp.eval, ↓reduceIte, Bool.false_eq_true,
       extractLsb'_32_32_append]
 
 private theorem laneMoveBV_laneRot32 (fromHi toHi srcHi dstHi : Bool) (rotr : UInt8) (x : BitVec 64) :
-    laneMoveBV fromHi toHi ((ExtShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
-      if dstHi = fromHi then (ExtShiftOp.laneRot32 srcHi toHi rotr false).eval x else 0#64 := by
+    laneMoveBV fromHi toHi ((ShiftOp.laneRot32 srcHi dstHi rotr false).eval x) =
+      if dstHi = fromHi then (ShiftOp.laneRot32 srcHi toHi rotr false).eval x else 0#64 := by
   by_cases h : dstHi = fromHi
   · subst h
-    simp only [laneMoveBV, ExtShiftOp.eval, Bool.false_eq_true, ↓reduceIte, getLane32_putLane32_eq]
-  · simp only [laneMoveBV, ExtShiftOp.eval, Bool.false_eq_true, ↓reduceIte, h,
+    simp only [laneMoveBV, ShiftOp.eval, Bool.false_eq_true, ↓reduceIte, getLane32_putLane32_eq]
+  · simp only [laneMoveBV, ShiftOp.eval, Bool.false_eq_true, ↓reduceIte, h,
       getLane32_putLane32_ne (Ne.symm h), putLane32_zero]
 
-/-! ## 3. Word Linear Forms, Rows, Programs, and Canonical CSR `WPRG` v1 Codec -/
+/-! ## 3. Lane Algebra on `WordCompile` Linear Forms, Programs, and Canonical CSR `WPRG` v1 Codec
 
-/-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/
-structure WordLin where
-  constWord : BitVec 64
-  terms : List (Nat × ExtShiftOp)
-  deriving DecidableEq, Repr, Inhabited
+The linear forms and rows are `PanZk.Zkvm.WordCompile`'s; the symbolic 32-bit lane operations
+below extend them (in its namespace, so they are reached by dot notation). -/
 
-def WordLin.eval (lin : WordLin) (w : Nat → BitVec 64) : BitVec 64 :=
-  lin.terms.foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) lin.constWord
+end PanZk.ZkTls.ChaChaPolyEmit
 
-def WordLin.zero : WordLin := ⟨0#64, []⟩
-def WordLin.const (c : BitVec 64) : WordLin := ⟨c, []⟩
-def WordLin.word (idx : Nat) : WordLin := ⟨0#64, [(idx, .id)]⟩
-def WordLin.shift (idx : Nat) (op : ExtShiftOp) : WordLin := ⟨0#64, [(idx, op)]⟩
+namespace PanZk.Zkvm.WordCompile
 
-def WordLin.Bounded (n : Nat) (lin : WordLin) : Prop :=
-  ∀ t ∈ lin.terms, t.1 < n
-
-/-- Toggle membership of `(wordIdx, op)` in a term list to cancel duplicates in `GF(2)`. -/
-def toggleTerm (t : Nat × ExtShiftOp) : List (Nat × ExtShiftOp) → List (Nat × ExtShiftOp)
-  | [] => [t]
-  | u :: rest => if u = t then rest else u :: toggleTerm t rest
-
-/-- `GF(2)` XOR of two `WordLin`s canceling identical `(wordIdx, op)` pairs. -/
-def WordLin.xorC (x y : WordLin) : WordLin :=
-  ⟨x.constWord ^^^ y.constWord, y.terms.foldl (fun acc t => toggleTerm t acc) x.terms⟩
+open PanZk.ZkTls.ChaChaPolyEmit
 
 /-- Canonicalize duplicate terms in a single `WordLin`. -/
 def WordLin.compact (x : WordLin) : WordLin :=
   x.xorC WordLin.zero
 
-/-- `ExtShiftOp` allowed inside symbolic ChaCha20 state linear forms. -/
-def ExtShiftOp.IsLane32 : ExtShiftOp → Prop
+/-- `ShiftOp` allowed inside symbolic ChaCha20 state linear forms. -/
+def ShiftOp.IsLane32 : ShiftOp → Prop
   | .id => True
   | .rotr32 _ => True
   | .laneRot32 _ _ _ false => True
@@ -433,22 +322,22 @@ def WordLin.applyRotr32 (l : WordLin) (r : UInt8) : WordLin :=
   let r' : UInt8 := UInt8.ofNat (r.toNat % 32)
   let ts := l.terms.map fun (w, op) =>
     match op with
-    | .id => (w, ExtShiftOp.rotr32 r')
-    | .rotr32 k => (w, ExtShiftOp.rotr32 (UInt8.ofNat ((k.toNat + r'.toNat) % 32)))
+    | .id => (w, ShiftOp.rotr32 r')
+    | .rotr32 k => (w, ShiftOp.rotr32 (UInt8.ofNat ((k.toNat + r'.toNat) % 32)))
     | .laneRot32 srcHi dstHi rotr false =>
-      (w, ExtShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r'.toNat) % 32)) false)
+      (w, ShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r'.toNat) % 32)) false)
     | other => (w, other)
-  WordLin.compact ⟨(ExtShiftOp.rotr32 r').eval l.constWord, ts⟩
+  WordLin.compact ⟨(ShiftOp.rotr32 r').eval l.constWord, ts⟩
 
 /-- Apply parallel `Sll32(1)` symbolically to a `Lane32Only` linear form. -/
 def WordLin.applySll32One (l : WordLin) : WordLin :=
   let ts := l.terms.flatMap fun (w, op) =>
     match op with
-    | .id => [(w, ExtShiftOp.sll32 1)]
+    | .id => [(w, ShiftOp.sll32 1)]
     | .rotr32 k =>
-      [(w, ExtShiftOp.laneRot32 false false k true), (w, ExtShiftOp.laneRot32 true true k true)]
+      [(w, ShiftOp.laneRot32 false false k true), (w, ShiftOp.laneRot32 true true k true)]
     | .laneRot32 srcHi dstHi rotr false =>
-      [(w, ExtShiftOp.laneRot32 srcHi dstHi rotr true)]
+      [(w, ShiftOp.laneRot32 srcHi dstHi rotr true)]
     | other => [(w, other)]
   WordLin.compact ⟨sll32One l.constWord, ts⟩
 
@@ -456,18 +345,18 @@ def WordLin.applySll32One (l : WordLin) : WordLin :=
 def WordLin.laneMove (l : WordLin) (fromHi toHi : Bool) : WordLin :=
   let ts := l.terms.flatMap fun (w, op) =>
     match op with
-    | .id => [(w, ExtShiftOp.laneRot32 fromHi toHi 0 false)]
-    | .rotr32 k => [(w, ExtShiftOp.laneRot32 fromHi toHi k false)]
+    | .id => [(w, ShiftOp.laneRot32 fromHi toHi 0 false)]
+    | .rotr32 k => [(w, ShiftOp.laneRot32 fromHi toHi k false)]
     | .laneRot32 srcHi dstHi rotr false =>
-      if dstHi = fromHi then [(w, ExtShiftOp.laneRot32 srcHi toHi rotr false)] else []
+      if dstHi = fromHi then [(w, ShiftOp.laneRot32 srcHi toHi rotr false)] else []
     | other => [(w, other)]
   WordLin.compact ⟨laneMoveBV fromHi toHi l.constWord, ts⟩
 
-private def termsXor (w : Nat → BitVec 64) (ts : List (Nat × ExtShiftOp)) : BitVec 64 :=
+private def termsXor (w : Nat → BitVec 64) (ts : List (Nat × ShiftOp)) : BitVec 64 :=
   ts.foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) 0#64
 
 private theorem foldl_xor_acc (w : Nat → BitVec 64) :
-    ∀ (ts : List (Nat × ExtShiftOp)) (acc : BitVec 64),
+    ∀ (ts : List (Nat × ShiftOp)) (acc : BitVec 64),
       ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc = acc ^^^ termsXor w ts
   | [], acc => by simp [termsXor]
   | t :: ts, acc => by
@@ -482,29 +371,29 @@ private theorem wordLin_eval_eq (lin : WordLin) (w : Nat → BitVec 64) :
 
 private theorem termsXor_nil (w : Nat → BitVec 64) : termsXor w [] = 0#64 := rfl
 
-private theorem termsXor_cons (w : Nat → BitVec 64) (t : Nat × ExtShiftOp) (ts : List (Nat × ExtShiftOp)) :
+private theorem termsXor_cons (w : Nat → BitVec 64) (t : Nat × ShiftOp) (ts : List (Nat × ShiftOp)) :
     termsXor w (t :: ts) = t.2.eval (w t.1) ^^^ termsXor w ts := by
   unfold termsXor
   rw [List.foldl_cons, BitVec.zero_xor, foldl_xor_acc]
   rfl
 
-private theorem termsXor_singleton (w : Nat → BitVec 64) (t : Nat × ExtShiftOp) :
+private theorem termsXor_singleton (w : Nat → BitVec 64) (t : Nat × ShiftOp) :
     termsXor w [t] = t.2.eval (w t.1) := by
   rw [termsXor_cons, termsXor_nil, BitVec.xor_zero]
 
-private theorem termsXor_pair (w : Nat → BitVec 64) (t1 t2 : Nat × ExtShiftOp) :
+private theorem termsXor_pair (w : Nat → BitVec 64) (t1 t2 : Nat × ShiftOp) :
     termsXor w [t1, t2] = t1.2.eval (w t1.1) ^^^ t2.2.eval (w t2.1) := by
   rw [termsXor_cons, termsXor_singleton]
 
 private theorem termsXor_append (w : Nat → BitVec 64) :
-    ∀ (xs ys : List (Nat × ExtShiftOp)),
+    ∀ (xs ys : List (Nat × ShiftOp)),
       termsXor w (xs ++ ys) = termsXor w xs ^^^ termsXor w ys
   | [], ys => by simp [termsXor]
   | x :: xs, ys => by
     rw [List.cons_append, termsXor_cons, termsXor_cons, termsXor_append w xs ys, BitVec.xor_assoc]
 
-private theorem termsXor_toggleTerm (w : Nat → BitVec 64) (t : Nat × ExtShiftOp) :
-    ∀ ts : List (Nat × ExtShiftOp),
+private theorem termsXor_toggleTerm (w : Nat → BitVec 64) (t : Nat × ShiftOp) :
+    ∀ ts : List (Nat × ShiftOp),
       termsXor w (toggleTerm t ts) = t.2.eval (w t.1) ^^^ termsXor w ts
   | [] => by simp [toggleTerm, termsXor]
   | u :: rest => by
@@ -517,7 +406,7 @@ private theorem termsXor_toggleTerm (w : Nat → BitVec 64) (t : Nat × ExtShift
       exact xor_swap_left _ _ _
 
 private theorem termsXor_foldl_toggle (w : Nat → BitVec 64) :
-    ∀ (ys xs : List (Nat × ExtShiftOp)),
+    ∀ (ys xs : List (Nat × ShiftOp)),
       termsXor w (ys.foldl (fun acc t => toggleTerm t acc) xs) =
         termsXor w xs ^^^ termsXor w ys
   | [], xs => by simp [termsXor]
@@ -526,62 +415,9 @@ private theorem termsXor_foldl_toggle (w : Nat → BitVec 64) :
       termsXor_toggleTerm w y xs, termsXor_cons]
     rw [BitVec.xor_comm (y.2.eval (w y.1)) (termsXor w xs), BitVec.xor_assoc]
 
-@[simp] theorem WordLin.eval_zero (w : Nat → BitVec 64) : WordLin.zero.eval w = 0#64 := rfl
-@[simp] theorem WordLin.eval_const (c : BitVec 64) (w : Nat → BitVec 64) : (WordLin.const c).eval w = c := rfl
-@[simp] theorem WordLin.eval_word (idx : Nat) (w : Nat → BitVec 64) : (WordLin.word idx).eval w = w idx := by
-  simp [WordLin.word, WordLin.eval, ExtShiftOp.eval]
-@[simp] theorem WordLin.eval_shift (idx : Nat) (op : ExtShiftOp) (w : Nat → BitVec 64) :
-    (WordLin.shift idx op).eval w = op.eval (w idx) := by
-  simp [WordLin.shift, WordLin.eval]
-
-theorem WordLin.eval_xorC (x y : WordLin) (w : Nat → BitVec 64) :
-    (x.xorC y).eval w = x.eval w ^^^ y.eval w := by
-  rw [wordLin_eval_eq (x.xorC y), wordLin_eval_eq x, wordLin_eval_eq y]
-  simp only [WordLin.xorC, termsXor_foldl_toggle]
-  exact xor_four _ _ _ _
-
 theorem WordLin.eval_compact (x : WordLin) (w : Nat → BitVec 64) :
     x.compact.eval w = x.eval w := by
   rw [WordLin.compact, WordLin.eval_xorC, WordLin.eval_zero, BitVec.xor_zero]
-
-private theorem mem_toggleTerm {t u : Nat × ExtShiftOp} :
-    ∀ {ts : List (Nat × ExtShiftOp)}, u ∈ toggleTerm t ts → u = t ∨ u ∈ ts
-  | [], hu => by simp [toggleTerm] at hu; exact Or.inl hu
-  | a :: rest, hu => by
-    unfold toggleTerm at hu
-    split at hu
-    · exact Or.inr (List.mem_cons_of_mem a hu)
-    · rcases List.mem_cons.mp hu with rfl | hrest
-      · exact Or.inr List.mem_cons_self
-      · rcases mem_toggleTerm hrest with rfl | hr
-        · exact Or.inl rfl
-        · exact Or.inr (List.mem_cons_of_mem a hr)
-
-theorem WordLin.bounded_mono {m n : Nat} (hmn : m ≤ n) {l : WordLin} (hl : l.Bounded m) :
-    l.Bounded n := fun t ht => Nat.lt_of_lt_of_le (hl t ht) hmn
-theorem WordLin.bounded_zero (n : Nat) : WordLin.zero.Bounded n := fun _ h => nomatch h
-theorem WordLin.bounded_const (n : Nat) (c : BitVec 64) : (WordLin.const c).Bounded n := fun _ h => nomatch h
-theorem WordLin.bounded_word {n idx : Nat} (h : idx < n) : (WordLin.word idx).Bounded n := by
-  intro t ht; simp [WordLin.word] at ht; subst ht; exact h
-theorem WordLin.bounded_shift {n idx : Nat} (op : ExtShiftOp) (h : idx < n) : (WordLin.shift idx op).Bounded n := by
-  intro t ht; simp [WordLin.shift] at ht; subst ht; exact h
-
-theorem WordLin.bounded_xorC {n : Nat} {x y : WordLin} (hx : x.Bounded n) (hy : y.Bounded n) :
-    (x.xorC y).Bounded n := by
-  suffices ∀ (ys xs : List (Nat × ExtShiftOp)),
-      (∀ t ∈ xs, t.1 < n) → (∀ t ∈ ys, t.1 < n) →
-      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t.1 < n from
-    this y.terms x.terms hx hy
-  intro ys
-  induction ys with
-  | nil => intro xs hxs _ t ht; exact hxs t ht
-  | cons hd tl ih =>
-    intro xs hxs hys t ht
-    refine ih (toggleTerm hd xs) ?_ (fun u hu => hys u (List.mem_cons_of_mem hd hu)) t ht
-    intro u hu
-    rcases mem_toggleTerm hu with rfl | hmem
-    · exact hys u List.mem_cons_self
-    · exact hxs u hmem
 
 theorem WordLin.bounded_compact {n : Nat} {x : WordLin} (hx : x.Bounded n) : x.compact.Bounded n :=
   WordLin.bounded_xorC hx (WordLin.bounded_zero n)
@@ -641,7 +477,7 @@ theorem WordLin.lane32Only_word (idx : Nat) : (WordLin.word idx).Lane32Only := b
 
 theorem WordLin.lane32Only_xorC {x y : WordLin} (hx : x.Lane32Only) (hy : y.Lane32Only) :
     (x.xorC y).Lane32Only := by
-  suffices ∀ (ys xs : List (Nat × ExtShiftOp)),
+  suffices ∀ (ys xs : List (Nat × ShiftOp)),
       (∀ t ∈ xs, t.2.IsLane32) → (∀ t ∈ ys, t.2.IsLane32) →
       ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t.2.IsLane32 from
     this y.terms x.terms hx hy
@@ -707,13 +543,13 @@ theorem WordLin.eval_applyRotr32 {l : WordLin} (hl : l.Lane32Only) (r : UInt8) (
   rw [WordLin.eval_compact, wordLin_eval_eq, wordLin_eval_eq l, rotr32BV_xor]
   rw [rotr32BV_eq_eval, hrotr_eq]
   congr 1
-  suffices ∀ ts : List (Nat × ExtShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
+  suffices ∀ ts : List (Nat × ShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
       termsXor w (ts.map fun (wi, op) =>
         match op with
-        | .id => (wi, ExtShiftOp.rotr32 r')
-        | .rotr32 k => (wi, ExtShiftOp.rotr32 (UInt8.ofNat ((k.toNat + r'.toNat) % 32)))
+        | .id => (wi, ShiftOp.rotr32 r')
+        | .rotr32 k => (wi, ShiftOp.rotr32 (UInt8.ofNat ((k.toNat + r'.toNat) % 32)))
         | .laneRot32 srcHi dstHi rotr false =>
-          (wi, ExtShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r'.toNat) % 32)) false)
+          (wi, ShiftOp.laneRot32 srcHi dstHi (UInt8.ofNat ((rotr.toNat + r'.toNat) % 32)) false)
         | other => (wi, other)) = rotr32BV r'.toNat (termsXor w ts) by
     rw [this l.terms hl, hrotr_eq]
   intro ts
@@ -742,14 +578,14 @@ theorem WordLin.eval_applySll32One {l : WordLin} (hl : l.Lane32Only) (w : Nat �
   unfold WordLin.applySll32One
   rw [WordLin.eval_compact, wordLin_eval_eq, wordLin_eval_eq l, sll32One_xor]
   congr 1
-  suffices ∀ ts : List (Nat × ExtShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
+  suffices ∀ ts : List (Nat × ShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
       termsXor w (ts.flatMap fun (wi, op) =>
         match op with
-        | .id => [(wi, ExtShiftOp.sll32 1)]
+        | .id => [(wi, ShiftOp.sll32 1)]
         | .rotr32 k =>
-          [(wi, ExtShiftOp.laneRot32 false false k true), (wi, ExtShiftOp.laneRot32 true true k true)]
+          [(wi, ShiftOp.laneRot32 false false k true), (wi, ShiftOp.laneRot32 true true k true)]
         | .laneRot32 srcHi dstHi rotr false =>
-          [(wi, ExtShiftOp.laneRot32 srcHi dstHi rotr true)]
+          [(wi, ShiftOp.laneRot32 srcHi dstHi rotr true)]
         | other => [(wi, other)]) = sll32One (termsXor w ts) from
     this l.terms hl
   intro ts
@@ -784,13 +620,13 @@ theorem WordLin.eval_laneMove {l : WordLin} (hl : l.Lane32Only) (fromHi toHi : B
   unfold WordLin.laneMove
   rw [WordLin.eval_compact, wordLin_eval_eq, wordLin_eval_eq l, laneMoveBV_xor]
   congr 1
-  suffices ∀ ts : List (Nat × ExtShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
+  suffices ∀ ts : List (Nat × ShiftOp), (∀ t ∈ ts, t.2.IsLane32) →
       termsXor w (ts.flatMap fun (wi, op) =>
         match op with
-        | .id => [(wi, ExtShiftOp.laneRot32 fromHi toHi 0 false)]
-        | .rotr32 k => [(wi, ExtShiftOp.laneRot32 fromHi toHi k false)]
+        | .id => [(wi, ShiftOp.laneRot32 fromHi toHi 0 false)]
+        | .rotr32 k => [(wi, ShiftOp.laneRot32 fromHi toHi k false)]
         | .laneRot32 srcHi dstHi rotr false =>
-          if dstHi = fromHi then [(wi, ExtShiftOp.laneRot32 srcHi toHi rotr false)] else []
+          if dstHi = fromHi then [(wi, ShiftOp.laneRot32 srcHi toHi rotr false)] else []
         | other => [(wi, other)]) = laneMoveBV fromHi toHi (termsXor w ts) from
     this l.terms hl
   intro ts
@@ -824,35 +660,20 @@ theorem WordLin.eval_laneMove {l : WordLin} (hl : l.Lane32Only) (fromHi toHi : B
       | true => exact False.elim hhd
     | _ => exact False.elim hhd
 
-/-- One 64-bit word constraint `(a.eval w &&& b.eval w) ^^^ c.eval w = 0#64`. -/
-structure WordAndRow where
-  a : WordLin
-  b : WordLin
-  c : WordLin
-  deriving DecidableEq, Repr, Inhabited
-
-def WordAndRow.Sat (r : WordAndRow) (w : Nat → BitVec 64) : Prop :=
-  (r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w = 0#64
-
-def WordAndRow.Bounded (n : Nat) (r : WordAndRow) : Prop :=
-  r.a.Bounded n ∧ r.b.Bounded n ∧ r.c.Bounded n
-
-theorem WordAndRow.bounded_mono {m n : Nat} (hmn : m ≤ n) {r : WordAndRow} (hr : r.Bounded m) :
-    r.Bounded n :=
-  ⟨WordLin.bounded_mono hmn hr.1, WordLin.bounded_mono hmn hr.2.1, WordLin.bounded_mono hmn hr.2.2⟩
-
 def WordAndRow.linearZero (c : WordLin) : WordAndRow :=
   ⟨WordLin.zero, WordLin.zero, c⟩
-
-theorem WordAndRow.sat_iff (r : WordAndRow) (w : Nat → BitVec 64) :
-    r.Sat w ↔ (r.a.eval w &&& r.b.eval w) = r.c.eval w :=
-  bitvec_xor_eq_zero_iff _ _
 
 theorem WordAndRow.sat_linearZero_iff (c : WordLin) (w : Nat → BitVec 64) :
     (WordAndRow.linearZero c).Sat w ↔ c.eval w = 0#64 := by
   rw [WordAndRow.sat_iff]
   simp only [WordAndRow.linearZero, WordLin.eval_zero, BitVec.zero_and]
   exact eq_comm
+
+end PanZk.Zkvm.WordCompile
+
+namespace PanZk.ZkTls.ChaChaPolyEmit
+
+open PanZk.Zkvm.WordCompile
 
 /-- Flat 64-bit word constraint program (`wordCount` words, `rows` AND constraints). -/
 structure WordProg where
@@ -899,213 +720,6 @@ def encodeCsrWprg (p : WordProg) : ByteArray :=
   allLins.foldl (fun acc l =>
     l.terms.foldl (fun a2 (wIdx, op) =>
       pushU32LE (pushU32LE a2 (UInt32.ofNat wIdx)) op.pack) acc) buf
-
-private theorem pack_unpack_tag_arg (tag : UInt32) (htag : tag.toNat < 256) (s : UInt8) :
-    let bits : UInt32 := tag ||| (s.toUInt32 <<< 8)
-    (bits &&& (0xFF : UInt32)) = tag ∧
-    (((bits >>> 8) &&& (0xFF : UInt32)).toUInt8) = s ∧
-    (bits >>> 16) = (0 : UInt32) := by
-  have h1 : ∀ (a b : BitVec 32), a.toNat < 256 → b.toNat < 256 →
-      ((a ||| (b <<< 8)) &&& 0xFF#32) = a ∧
-      (((a ||| (b <<< 8)) >>> 8) &&& 0xFF#32) = b ∧
-      ((a ||| (b <<< 8)) >>> 16) = 0#32 := by
-    intro a b ha hb
-    refine ⟨?_, ?_, ?_⟩
-    · apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and]
-      by_cases h8 : i < 8
-      · have hm : (0xFF#32 : BitVec 32).getLsbD i = true := by
-          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have : 0xFF / 2 ^ i % 2 = 1 := by
-            rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
-              rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-          simp [hi, this]
-        simp [h8, hm]
-      · have hm : (0xFF#32 : BitVec 32).getLsbD i = false := by
-          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 256 ≤ 2 ^ i := by
-            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-            simpa using this
-          have : 0xFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-          simp [this]
-        have ha0 : a.getLsbD i = false := by
-          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 256 ≤ 2 ^ i := by
-            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-            simpa using this
-          have : a.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-          simp [this]
-        simp [hm, ha0]
-    · apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
-        BitVec.getLsbD_shiftLeft]
-      by_cases h8 : i < 8
-      · have hm : (0xFF#32 : BitVec 32).getLsbD i = true := by
-          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have : 0xFF / 2 ^ i % 2 = 1 := by
-            rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
-              rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-          simp [hi, this]
-        have ha0 : a.getLsbD (8 + i) = false := by
-          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 256 ≤ 2 ^ (8 + i) := by
-            have : 2 ^ 8 ≤ 2 ^ (8 + i) := Nat.pow_le_pow_right (by decide) (by omega)
-            simpa using this
-          have : a.toNat / 2 ^ (8 + i) = 0 := Nat.div_eq_of_lt (by omega)
-          simp [this]
-        have hlt32 : 8 + i < 32 := by omega
-        have hge8 : ¬ (8 + i < 8) := by omega
-        have hsub : 8 + i - 8 = i := by omega
-        simp only [hm, ha0, hlt32, decide_true, Bool.true_and, hge8, decide_false, Bool.not_false,
-          hsub, Bool.false_or, Bool.and_true]
-      · have hm : (0xFF#32 : BitVec 32).getLsbD i = false := by
-          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 256 ≤ 2 ^ i := by
-            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-            simpa using this
-          have : 0xFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-          simp [this]
-        have hb0 : b.getLsbD i = false := by
-          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 256 ≤ 2 ^ i := by
-            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-            simpa using this
-          have : b.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-          simp [this]
-        simp [hm, hb0]
-    · apply BitVec.eq_of_getLsbD_eq; intro i _
-      simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
-        BitVec.getLsbD_zero]
-      have ha0 : a.getLsbD (16 + i) = false := by
-        rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-        have hpow : 256 ≤ 2 ^ (16 + i) := by
-          have : 2 ^ 8 ≤ 2 ^ (16 + i) := Nat.pow_le_pow_right (by decide) (by omega)
-          simpa using this
-        have : a.toNat / 2 ^ (16 + i) = 0 := Nat.div_eq_of_lt (by omega)
-        simp [this]
-      have hb0 : b.getLsbD (16 + i - 8) = false := by
-        rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-        have hpow : 256 ≤ 2 ^ (16 + i - 8) := by
-          have : 2 ^ 8 ≤ 2 ^ (16 + i - 8) := Nat.pow_le_pow_right (by decide) (by omega)
-          simpa using this
-        have : b.toNat / 2 ^ (16 + i - 8) = 0 := Nat.div_eq_of_lt (by omega)
-        simp [this]
-      simp [ha0, hb0]
-  have hs32 : s.toUInt32.toBitVec.toNat < 256 := by
-    change s.toNat < 256; exact s.toBitVec.isLt
-  obtain ⟨r1, r2, r3⟩ := h1 tag.toBitVec s.toUInt32.toBitVec htag hs32
-  refine ⟨?_, ?_, ?_⟩
-  · exact UInt32.eq_of_toBitVec_eq r1
-  · apply UInt8.eq_of_toBitVec_eq
-    have h2 : (((tag ||| s.toUInt32 <<< 8) >>> 8) &&& (0xFF : UInt32)) = s.toUInt32 :=
-      UInt32.eq_of_toBitVec_eq r2
-    rw [h2]
-    apply BitVec.eq_of_toNat_eq
-    change s.toNat % 256 = s.toNat
-    exact Nat.mod_eq_of_lt s.toBitVec.isLt
-  · exact UInt32.eq_of_toBitVec_eq r3
-
-private theorem pack_unpack_laneRot32 (srcHi dstHi sll1 : Bool) (rotr : UInt8) :
-    let flags : UInt32 :=
-      (if srcHi then (1 : UInt32) else 0) |||
-      (if dstHi then (2 : UInt32) else 0) |||
-      (if sll1 then (4 : UInt32) else 0)
-    let bits : UInt32 := (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
-    (bits &&& (0xFF : UInt32)) = (8 : UInt32) ∧
-    (((bits >>> 8) &&& (0xFF : UInt32)).toUInt8) = rotr ∧
-    (bits >>> 16) = flags := by
-  have h1 : ∀ (b c : BitVec 32), b.toNat < 256 → c.toNat < 8 →
-      ((8#32 ||| (b <<< 8) ||| (c <<< 16)) &&& 0xFF#32) = 8#32 ∧
-      (((8#32 ||| (b <<< 8) ||| (c <<< 16)) >>> 8) &&& 0xFF#32) = b ∧
-      ((8#32 ||| (b <<< 8) ||| (c <<< 16)) >>> 16) = c := by
-    intro b c hb hc
-    have hlt_bit : ∀ (x : BitVec 32) (k i : Nat), x.toNat < 2 ^ k → k ≤ i → x.getLsbD i = false := by
-      intro x k i hx hki
-      rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
-      have hpow : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hki
-      have : x.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
-      simp [this]
-    have hff_lo : ∀ i, i < 8 → (0xFF#32 : BitVec 32).getLsbD i = true := by
-      intro i hi
-      rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
-        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-    have hff_hi : ∀ i, 8 ≤ i → (0xFF#32 : BitVec 32).getLsbD i = false :=
-      fun i hi => hlt_bit 0xFF#32 8 i (by decide) hi
-    refine ⟨?_, ?_, ?_⟩
-    · apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and]
-      by_cases h8 : i < 8
-      · simp [h8, show i < 16 by omega, hff_lo i h8]
-      · simp [hff_hi i (by omega), hlt_bit 8#32 8 i (by decide) (by omega)]
-    · apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
-      by_cases h8 : i < 8
-      · have h16 : 8 + i < 16 := by omega
-        have h32 : 8 + i < 32 := by omega
-        have hge8 : ¬ (8 + i < 8) := by omega
-        have hsub : 8 + i - 8 = i := by omega
-        have h8z : (8#32 : BitVec 32).getLsbD (8 + i) = false := hlt_bit 8#32 8 (8 + i) (by decide) (by omega)
-        simp only [hff_lo i h8, h8z, h16, h32, decide_true, Bool.true_and, hge8, decide_false,
-          Bool.not_true, Bool.not_false, Bool.false_and, Bool.false_or, Bool.or_false, Bool.and_true, hsub]
-      · simp [hff_hi i (by omega), hlt_bit b 8 i hb (by omega)]
-    · apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
-      have h8z := hlt_bit 8#32 8 (16 + i) (by decide) (by omega)
-      have hbz := hlt_bit b 8 (16 + i - 8) hb (by omega)
-      by_cases h16 : 16 + i < 32
-      · have hng : ¬ (16 + i < 16) := by omega
-        have hsub : 16 + i - 16 = i := by omega
-        simp only [h8z, hbz, h16, decide_true, Bool.true_and, hng, decide_false, Bool.not_false,
-          hsub, Bool.false_or, Bool.and_false]
-      · have hcz := hlt_bit c 3 i hc (by omega)
-        simp only [h8z, hbz, h16, decide_false, Bool.false_and, Bool.false_or, hcz]
-  let flags : UInt32 :=
-    (if srcHi then (1 : UInt32) else 0) |||
-    (if dstHi then (2 : UInt32) else 0) |||
-    (if sll1 then (4 : UInt32) else 0)
-  have hflags_lt : flags.toBitVec.toNat < 8 := by
-    cases srcHi <;> cases dstHi <;> cases sll1 <;> decide
-  have hrotr_lt : rotr.toUInt32.toBitVec.toNat < 256 := by
-    change rotr.toNat < 256; exact rotr.toBitVec.isLt
-  obtain ⟨r1, r2, r3⟩ := h1 rotr.toUInt32.toBitVec flags.toBitVec hrotr_lt hflags_lt
-  refine ⟨UInt32.eq_of_toBitVec_eq r1, ?_, UInt32.eq_of_toBitVec_eq r3⟩
-  apply UInt8.eq_of_toBitVec_eq
-  have h2 : ((((8 : UInt32) ||| rotr.toUInt32 <<< 8 ||| flags <<< 16) >>> 8) &&& (0xFF : UInt32)) = rotr.toUInt32 :=
-    UInt32.eq_of_toBitVec_eq r2
-  rw [h2]
-  apply BitVec.eq_of_toNat_eq
-  change rotr.toNat % 256 = rotr.toNat
-  exact Nat.mod_eq_of_lt rotr.toBitVec.isLt
-
-/-- Exact roundtrip of `ExtShiftOp.pack` / `ExtShiftOp.unpack`. -/
-theorem ExtShiftOp.unpack_pack (op : ExtShiftOp) : ExtShiftOp.unpack op.pack = some op := by
-  cases op with
-  | id => decide
-  | sll s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 1 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | srl s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 2 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | sar s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 3 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | rotr32 s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 4 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | rotr64 s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 5 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | sll32 s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 6 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | srl32 s =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 7 (by decide) s
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]; rfl
-  | laneRot32 srcHi dstHi rotr sll1 =>
-    obtain ⟨h1, h2, h3⟩ := pack_unpack_laneRot32 srcHi dstHi sll1 rotr
-    simp only [ExtShiftOp.pack, ExtShiftOp.unpack, h1, h2, h3]
-    cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
 
 /-! ## 4. Core Verified Arithmetic Gadgets (`add32`, `add64_carry`, `add64_carry_free_no_ovf`, `csa64`, `add64_mod`) -/
 
@@ -2282,6 +1896,314 @@ theorem chacha20EncBlock_sound (w : Nat → BitVec 64) (hsat : chacha20EncBlockP
         add32Pair (chacha20RoundsBV 10 (chachaInitBV w) i) (chachaInitBV w i) :=
   chacha20EncBlockProgOf_sound 10 w hsat
 
+/-! ### Completeness: every input of the encryption block has a satisfying assignment
+
+The rows of `chacha20EncBlockProg` are triangular: row `i` of the rounds names one new word,
+`6 + i`, and the eight keystream rows name the ciphertext words `174 .. 182`; each is satisfiable
+for every value of the words before it (`add32SingleEntryLin_complete`). So every key, counter,
+nonce and plaintext extends to a satisfying assignment (`chacha20EncBlockProg_total`). -/
+
+private theorem append32_and (h1 l1 h2 l2 : BitVec 32) :
+    (h1 ++ l1) &&& (h2 ++ l2) = (h1 &&& h2) ++ (l1 &&& l2) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  simp only [BitVec.getLsbD_and, getLsbD_append32]
+  split <;> rfl
+
+private theorem split32 (x : BitVec 64) : x = BitVec.extractLsb' 32 32 x ++ BitVec.extractLsb' 0 32 x := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [getLsbD_append32]
+  split
+  · rename_i h
+    simp [BitVec.getLsbD_extractLsb', h]
+  · rename_i h
+    have h1 : i - 32 < 32 := by omega
+    have h2 : 32 + (i - 32) = i := by omega
+    simp [BitVec.getLsbD_extractLsb', h1, h2]
+
+private theorem add32_lane_complete (x y : BitVec 32) :
+    (((y ^^^ (x + y)) <<< 1) &&& ((x ^^^ (x + y)) <<< 1)) ^^^
+      (((x ^^^ y ^^^ (x + y)) <<< 1) ^^^ (x ^^^ y ^^^ (x + y))) = 0#32 := by
+  have hs : ∀ j, j < 32 → (x + y).getLsbD j = (x.getLsbD j ^^ y.getLsbD j ^^ BitVec.carry j x y false) := by
+    intro j hj
+    rw [BitVec.getLsbD_add hj, Bool.xor_assoc]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_zero]
+  cases i with
+  | zero =>
+    have h0 := hs 0 hi
+    rw [BitVec.carry_zero] at h0
+    simp only [BitVec.getLsbD_shiftLeft, show (0 : Nat) < 1 by decide, decide_true, Bool.not_true,
+      Bool.and_false, Bool.false_and, Bool.false_xor, h0]
+    cases x.getLsbD 0 <;> cases y.getLsbD 0 <;> rfl
+  | succ j =>
+    have hj : j < 32 := by omega
+    have hsh : ∀ (z : BitVec 32), (z <<< 1).getLsbD (j + 1) = z.getLsbD j := by
+      intro z
+      simp only [BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and, show ¬ (j + 1 < 1) by omega,
+        decide_false, Bool.not_false, Nat.add_sub_cancel]
+    rw [hsh, hsh, hsh]
+    simp only [BitVec.getLsbD_xor]
+    rw [hs (j + 1) hi, hs j hj, BitVec.carry_succ]
+    cases x.getLsbD j <;> cases y.getLsbD j <;> cases BitVec.carry j x y false <;>
+      cases x.getLsbD (j + 1) <;> cases y.getLsbD (j + 1) <;> rfl
+
+/-- Completeness of the single-entry parallel 32-bit addition identity: `s = add32Pair a b`
+satisfies it. -/
+theorem add32_entry_complete (a b : BitVec 64) :
+    (sll32One (b ^^^ add32Pair a b) &&& sll32One (a ^^^ add32Pair a b)) ^^^
+      (sll32One (a ^^^ b ^^^ add32Pair a b) ^^^ (a ^^^ b ^^^ add32Pair a b)) = 0#64 := by
+  obtain ⟨aH, aL, rfl⟩ : ∃ h l, a = h ++ l := ⟨_, _, split32 a⟩
+  obtain ⟨bH, bL, rfl⟩ : ∃ h l, b = h ++ l := ⟨_, _, split32 b⟩
+  simp only [add32Pair, extractLsb'_0_32_append, extractLsb'_32_32_append, append32_xor, sll32One_eq,
+    append32_and]
+  rw [add32_lane_complete aH bH, add32_lane_complete aL bL]
+  rfl
+
+/-- Lifted `WordLin` completeness of `add32SingleEntryLin`. -/
+theorem add32SingleEntryLin_complete {a b sum : WordLin}
+    (ha : a.Lane32Only) (hb : b.Lane32Only) (hs : sum.Lane32Only)
+    (w : Nat → BitVec 64) (h : sum.eval w = add32Pair (a.eval w) (b.eval w)) :
+    (add32SingleEntryLin a b sum).Sat w := by
+  have h1 : (b.xorC sum).Lane32Only := WordLin.lane32Only_xorC hb hs
+  have h2 : (a.xorC sum).Lane32Only := WordLin.lane32Only_xorC ha hs
+  have h3 : ((a.xorC b).xorC sum).Lane32Only :=
+    WordLin.lane32Only_xorC (WordLin.lane32Only_xorC ha hb) hs
+  simp only [WordAndRow.Sat, add32SingleEntryLin,
+    WordLin.eval_applySll32One h1, WordLin.eval_applySll32One h2,
+    WordLin.eval_xorC, WordLin.eval_applySll32One h3, h]
+  exact add32_entry_complete _ _
+
+/-- Row `r` names word `k`: it reads only words `≤ k`, and whatever the words before `k` hold,
+some value of word `k` satisfies it. -/
+def DefinesW (k : Nat) (r : WordAndRow) : Prop :=
+  r.Bounded (k + 1) ∧ ∀ w : Nat → BitVec 64, ∃ v, r.Sat (fun j => if j = k then v else w j)
+
+/-- Rows naming the words `k, k + 1, ..` in order. -/
+def TriRows : Nat → List WordAndRow → Prop
+  | _, [] => True
+  | k, r :: rs => DefinesW k r ∧ TriRows (k + 1) rs
+
+theorem triRows_append : ∀ {k : Nat} {a b : List WordAndRow},
+    TriRows k a → TriRows (k + a.length) b → TriRows k (a ++ b)
+  | _, [], _, _, hb => by simpa using hb
+  | k, _ :: rs, b, ⟨hr, ha⟩, hb => ⟨hr, triRows_append ha (by
+      have : k + (rs.length + 1) = k + 1 + rs.length := by omega
+      simpa [this] using hb)⟩
+
+/-- **Triangular rows extend any assignment**, changing only the words they name. -/
+theorem triRows_extend : ∀ (rows : List WordAndRow) (k : Nat), TriRows k rows → ∀ w : Nat → BitVec 64,
+    ∃ w', (∀ j, (j < k ∨ k + rows.length ≤ j) → w' j = w j) ∧ ∀ r ∈ rows, r.Sat w'
+  | [], _, _, w => ⟨w, fun _ _ => rfl, fun _ h => nomatch h⟩
+  | r :: rs, k, ⟨⟨hb, hdef⟩, hrs⟩, w => by
+    obtain ⟨v, hv⟩ := hdef w
+    obtain ⟨w', hag, hsat⟩ := triRows_extend rs (k + 1) hrs (fun j => if j = k then v else w j)
+    refine ⟨w', fun j hj => ?_, fun x hx => ?_⟩
+    · have hj' : j < k + 1 ∨ k + 1 + rs.length ≤ j := by
+        simp only [List.length_cons] at hj; omega
+      have hjk : j ≠ k := by simp only [List.length_cons] at hj; omega
+      rw [hag j hj']
+      simp [hjk]
+    · rcases List.mem_cons.mp hx with rfl | hx
+      · exact (WordAndRow.sat_congr hb (fun j hj => hag j (Or.inl hj))).mpr hv
+      · exact hsat x hx
+
+private theorem upd_eval {l : WordLin} {k : Nat} (hl : l.Bounded k) (w : Nat → BitVec 64) (v : BitVec 64) :
+    l.eval (fun j => if j = k then v else w j) = l.eval w :=
+  WordLin.eval_congr hl (fun j hj => by simp [Nat.ne_of_lt hj])
+
+private theorem definesW_add32 {k : Nat} {a b : WordLin} (ha : a.Lane32Only) (hb : b.Lane32Only)
+    (hba : a.Bounded k) (hbb : b.Bounded k) : DefinesW k (add32SingleEntryLin a b (WordLin.word k)) := by
+  refine ⟨add32SingleEntryLin_bounded (WordLin.bounded_mono (by omega) hba) (WordLin.bounded_mono (by omega) hbb)
+    (WordLin.bounded_word (by omega)), fun w => ⟨add32Pair (a.eval w) (b.eval w), ?_⟩⟩
+  apply add32SingleEntryLin_complete ha hb (WordLin.lane32Only_word k)
+  rw [WordLin.eval_word, upd_eval hba, upd_eval hbb]
+  simp
+
+private theorem definesW_add32_xor {k p : Nat} (hp : p < k) {a b : WordLin} (ha : a.Lane32Only) (hb : b.Lane32Only)
+    (hba : a.Bounded k) (hbb : b.Bounded k) :
+    DefinesW k (add32SingleEntryLin a b ((WordLin.word k).xorC (WordLin.word p))) := by
+  refine ⟨add32SingleEntryLin_bounded (WordLin.bounded_mono (by omega) hba) (WordLin.bounded_mono (by omega) hbb)
+    (WordLin.bounded_xorC (WordLin.bounded_word (by omega)) (WordLin.bounded_word (by omega))),
+    fun w => ⟨add32Pair (a.eval w) (b.eval w) ^^^ w p, ?_⟩⟩
+  apply add32SingleEntryLin_complete ha hb
+    (WordLin.lane32Only_xorC (WordLin.lane32Only_word k) (WordLin.lane32Only_word p))
+  rw [WordLin.eval_xorC, WordLin.eval_word, WordLin.eval_word, upd_eval hba, upd_eval hbb]
+  simp only [↓reduceIte, Nat.ne_of_lt hp, ite_false]
+  rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+private theorem emitQrPair_tri {a b c d : WordLin} (ha : a.Lane32Only) (hb : b.Lane32Only)
+    (hc : c.Lane32Only) (hd : d.Lane32Only) {nextW : Nat}
+    (hba : a.Bounded nextW) (hbb : b.Bounded nextW) (hbc : c.Bounded nextW) (hbd : d.Bounded nextW) :
+    let res := (emitQrPair a b c d nextW).1
+    TriRows nextW (emitQrPair a b c d nextW).2.1 ∧
+      (res.1.Lane32Only ∧ res.2.1.Lane32Only ∧ res.2.2.1.Lane32Only ∧ res.2.2.2.Lane32Only) := by
+  have ha1L : (WordLin.word nextW).Lane32Only := WordLin.lane32Only_word _
+  have hd1L : ((d.xorC (WordLin.word nextW)).applyRotr32 16).Lane32Only :=
+    WordLin.lane32Only_applyRotr32 (WordLin.lane32Only_xorC hd ha1L) 16
+  have hc1L : (WordLin.word (nextW + 1)).Lane32Only := WordLin.lane32Only_word _
+  have hb1L : ((b.xorC (WordLin.word (nextW + 1))).applyRotr32 20).Lane32Only :=
+    WordLin.lane32Only_applyRotr32 (WordLin.lane32Only_xorC hb hc1L) 20
+  have ha2L : (WordLin.word (nextW + 2)).Lane32Only := WordLin.lane32Only_word _
+  have hd2L : ((((d.xorC (WordLin.word nextW)).applyRotr32 16).xorC (WordLin.word (nextW + 2))).applyRotr32 24).Lane32Only :=
+    WordLin.lane32Only_applyRotr32 (WordLin.lane32Only_xorC hd1L ha2L) 24
+  have hc2L : (WordLin.word (nextW + 3)).Lane32Only := WordLin.lane32Only_word _
+  have hb2L : ((((b.xorC (WordLin.word (nextW + 1))).applyRotr32 20).xorC (WordLin.word (nextW + 3))).applyRotr32 25).Lane32Only :=
+    WordLin.lane32Only_applyRotr32 (WordLin.lane32Only_xorC hb1L hc2L) 25
+  have hd1B : ((d.xorC (WordLin.word nextW)).applyRotr32 16).Bounded (nextW + 1) :=
+    WordLin.bounded_applyRotr32 (WordLin.bounded_xorC (WordLin.bounded_mono (by omega) hbd)
+      (WordLin.bounded_word (by omega))) 16
+  have hb1B : ((b.xorC (WordLin.word (nextW + 1))).applyRotr32 20).Bounded (nextW + 2) :=
+    WordLin.bounded_applyRotr32 (WordLin.bounded_xorC (WordLin.bounded_mono (by omega) hbb)
+      (WordLin.bounded_word (by omega))) 20
+  have hd2B : ((((d.xorC (WordLin.word nextW)).applyRotr32 16).xorC (WordLin.word (nextW + 2))).applyRotr32 24).Bounded
+      (nextW + 3) :=
+    WordLin.bounded_applyRotr32 (WordLin.bounded_xorC (WordLin.bounded_mono (by omega) hd1B)
+      (WordLin.bounded_word (by omega))) 24
+  refine ⟨?_, ha2L, hb2L, hc2L, hd2L⟩
+  exact ⟨definesW_add32 ha hb hba hbb,
+    definesW_add32 hc hd1L (WordLin.bounded_mono (by omega) hbc) hd1B,
+    definesW_add32 ha1L hb1L (WordLin.bounded_word (by omega)) hb1B,
+    definesW_add32 hc1L hd2L (WordLin.bounded_word (by omega)) hd2B, trivial⟩
+
+private theorem rotRowLeft1Lin_lane32 {x0 x1 : WordLin} (h0 : x0.Lane32Only) (h1 : x1.Lane32Only) :
+    (rotRowLeft1Lin x0 x1).1.Lane32Only ∧ (rotRowLeft1Lin x0 x1).2.Lane32Only :=
+  ⟨WordLin.lane32Only_xorC (WordLin.lane32Only_laneMove h0 true false) (WordLin.lane32Only_laneMove h1 false true),
+   WordLin.lane32Only_xorC (WordLin.lane32Only_laneMove h1 true false) (WordLin.lane32Only_laneMove h0 false true)⟩
+
+private theorem rotRowRight1Lin_lane32 {x0 x1 : WordLin} (h0 : x0.Lane32Only) (h1 : x1.Lane32Only) :
+    (rotRowRight1Lin x0 x1).1.Lane32Only ∧ (rotRowRight1Lin x0 x1).2.Lane32Only :=
+  ⟨WordLin.lane32Only_xorC (WordLin.lane32Only_laneMove h1 true false) (WordLin.lane32Only_laneMove h0 false true),
+   WordLin.lane32Only_xorC (WordLin.lane32Only_laneMove h0 true false) (WordLin.lane32Only_laneMove h1 false true)⟩
+
+private theorem rotRowLeft1Lin_bounded {x0 x1 : WordLin} {n : Nat} (h0 : x0.Bounded n) (h1 : x1.Bounded n) :
+    (rotRowLeft1Lin x0 x1).1.Bounded n ∧ (rotRowLeft1Lin x0 x1).2.Bounded n :=
+  ⟨WordLin.bounded_xorC (WordLin.bounded_laneMove h0 true false) (WordLin.bounded_laneMove h1 false true),
+   WordLin.bounded_xorC (WordLin.bounded_laneMove h1 true false) (WordLin.bounded_laneMove h0 false true)⟩
+
+private theorem rotRowRight1Lin_bounded {x0 x1 : WordLin} {n : Nat} (h0 : x0.Bounded n) (h1 : x1.Bounded n) :
+    (rotRowRight1Lin x0 x1).1.Bounded n ∧ (rotRowRight1Lin x0 x1).2.Bounded n :=
+  ⟨WordLin.bounded_xorC (WordLin.bounded_laneMove h1 true false) (WordLin.bounded_laneMove h0 false true),
+   WordLin.bounded_xorC (WordLin.bounded_laneMove h0 true false) (WordLin.bounded_laneMove h1 false true)⟩
+
+private theorem emitDoubleRound_tri (st : ChaChaStateLin) (nextW : Nat)
+    (hst : ∀ i, (st i).Lane32Only) (hb : ∀ i, (st i).Bounded nextW) :
+    TriRows nextW (emitDoubleRound st nextW).2.1 ∧ ∀ i, ((emitDoubleRound st nextW).1 i).Lane32Only := by
+  have hb4 : ∀ i, (st i).Bounded (nextW + 4) := fun i => WordLin.bounded_mono (by omega) (hb i)
+  obtain ⟨t0, l00, l10, l20, l30⟩ := emitQrPair_tri (hst 0) (hst 2) (hst 4) (hst 6) (hb 0) (hb 2) (hb 4) (hb 6)
+  obtain ⟨⟨b00, b10, b20, b30⟩, _⟩ := emitQrPair_bounded (hb 0) (hb 2) (hb 4) (hb 6)
+  obtain ⟨t1, l01, l11, l21, l31⟩ := emitQrPair_tri (nextW := nextW + 4) (hst 1) (hst 3) (hst 5) (hst 7)
+    (hb4 1) (hb4 3) (hb4 5) (hb4 7)
+  obtain ⟨⟨b01, b11, b21, b31⟩, _⟩ := emitQrPair_bounded (nextW := nextW + 4) (hb4 1) (hb4 3) (hb4 5) (hb4 7)
+  unfold emitDoubleRound
+  have hw1 : (emitQrPair (st 0) (st 2) (st 4) (st 6) nextW).2.2 = nextW + 4 := rfl
+  have hl0 : (emitQrPair (st 0) (st 2) (st 4) (st 6) nextW).2.1.length = 4 := rfl
+  generalize emitQrPair (st 0) (st 2) (st 4) (st 6) nextW = q0 at t0 l00 l10 l20 l30 b00 b10 b20 b30 hw1 hl0 ⊢
+  rcases q0 with ⟨⟨r00, r10, r20, r30⟩, rows0, w1⟩
+  dsimp only at t0 l00 l10 l20 l30 b00 b10 b20 b30 hw1 hl0 ⊢
+  subst hw1
+  have hl1 : (emitQrPair (st 1) (st 3) (st 5) (st 7) (nextW + 4)).2.1.length = 4 := rfl
+  have hw2 : (emitQrPair (st 1) (st 3) (st 5) (st 7) (nextW + 4)).2.2 = nextW + 8 := rfl
+  generalize emitQrPair (st 1) (st 3) (st 5) (st 7) (nextW + 4) = q1 at t1 l01 l11 l21 l31 b01 b11 b21 b31 hw2 hl1 ⊢
+  rcases q1 with ⟨⟨r01, r11, r21, r31⟩, rows1, w2⟩
+  dsimp only at t1 l01 l11 l21 l31 b01 b11 b21 b31 hw2 hl1 ⊢
+  subst hw2
+  have m8 : ∀ {l : WordLin}, l.Bounded (nextW + 4) → l.Bounded (nextW + 8) := fun h => WordLin.bounded_mono (by omega) h
+  obtain ⟨ld10, ld11⟩ := rotRowLeft1Lin_lane32 l10 l11
+  obtain ⟨ld30, ld31⟩ := rotRowRight1Lin_lane32 l30 l31
+  obtain ⟨bd10, bd11⟩ := rotRowLeft1Lin_bounded (m8 b10) b11
+  obtain ⟨bd30, bd31⟩ := rotRowRight1Lin_bounded (m8 b30) b31
+  generalize rotRowLeft1Lin r10 r11 = d1 at ld10 ld11 bd10 bd11 ⊢
+  rcases d1 with ⟨d10, d11⟩
+  generalize rotRowRight1Lin r30 r31 = d3 at ld30 ld31 bd30 bd31 ⊢
+  rcases d3 with ⟨d30, d31⟩
+  dsimp only at ld10 ld11 bd10 bd11 ld30 ld31 bd30 bd31 ⊢
+  obtain ⟨t2, l00', l10', l20', l30'⟩ := emitQrPair_tri (nextW := nextW + 8) l00 ld10 l21 ld30 (m8 b00) bd10 b21 bd30
+  obtain ⟨⟨b00', b10', b20', b30'⟩, _⟩ := emitQrPair_bounded (nextW := nextW + 8) (m8 b00) bd10 b21 bd30
+  have hl2 : (emitQrPair r00 d10 r21 d30 (nextW + 8)).2.1.length = 4 := rfl
+  have hw3 : (emitQrPair r00 d10 r21 d30 (nextW + 8)).2.2 = nextW + 12 := rfl
+  generalize emitQrPair r00 d10 r21 d30 (nextW + 8) = q2 at t2 l00' l10' l20' l30' b00' b10' b20' b30' hw3 hl2 ⊢
+  rcases q2 with ⟨⟨r00', d10', d20', d30'⟩, rows2, w3⟩
+  dsimp only at t2 l00' l10' l20' l30' b00' b10' b20' b30' hw3 hl2 ⊢
+  subst hw3
+  have m12 : ∀ {l : WordLin}, l.Bounded (nextW + 8) → l.Bounded (nextW + 12) := fun h => WordLin.bounded_mono (by omega) h
+  obtain ⟨t3, l01', l11', l21', l31'⟩ := emitQrPair_tri (nextW := nextW + 12) l01 ld11 l20 ld31
+    (m12 b01) (m12 bd11) (m12 (m8 b20)) (m12 bd31)
+  have hl3 : (emitQrPair r01 d11 r20 d31 (nextW + 12)).2.1.length = 4 := rfl
+  generalize emitQrPair r01 d11 r20 d31 (nextW + 12) = q3 at t3 l01' l11' l21' l31' hl3 ⊢
+  rcases q3 with ⟨⟨r01', d11', d21', d31'⟩, rows3, w4⟩
+  dsimp only at t3 l01' l11' l21' l31' hl3 ⊢
+  refine ⟨?_, ?_⟩
+  · refine triRows_append (triRows_append (triRows_append t0 (by rw [hl0]; exact t1)) ?_) ?_
+    · rw [List.length_append, hl0, hl1, show nextW + (4 + 4) = nextW + 8 by omega]; exact t2
+    · rw [List.length_append, List.length_append, hl0, hl1, hl2, show nextW + (4 + 4 + 4) = nextW + 12 by omega]
+      exact t3
+  · obtain ⟨lu10, lu11⟩ := rotRowRight1Lin_lane32 l10' l11'
+    obtain ⟨lu30, lu31⟩ := rotRowLeft1Lin_lane32 l30' l31'
+    intro ⟨i, hi⟩
+    match i, hi with
+    | 0, _ => exact l00'
+    | 1, _ => exact l01'
+    | 2, _ => exact lu10
+    | 3, _ => exact lu11
+    | 4, _ => exact l21'
+    | 5, _ => exact l20'
+    | 6, _ => exact lu30
+    | 7, _ => exact lu31
+
+private theorem emitChaCha20Rounds_tri :
+    ∀ (n : Nat) (st : ChaChaStateLin) (nextW : Nat), (∀ i, (st i).Lane32Only) → (∀ i, (st i).Bounded nextW) →
+      TriRows nextW (emitChaCha20Rounds n st nextW).2.1 ∧ ∀ i, ((emitChaCha20Rounds n st nextW).1 i).Lane32Only
+  | 0, _, _, hst, _ => ⟨trivial, hst⟩
+  | k + 1, st, nextW, hst, hb => by
+    unfold emitChaCha20Rounds
+    dsimp only
+    obtain ⟨hw1, hl1⟩ := emitDoubleRound_meta st nextW
+    obtain ⟨t1, hst1⟩ := emitDoubleRound_tri st nextW hst hb
+    obtain ⟨hb1, _⟩ := emitDoubleRound_bounded st nextW hb
+    have hb1' : ∀ i, ((emitDoubleRound st nextW).1 i).Bounded (emitDoubleRound st nextW).2.2 := by
+      rw [hw1]; exact hb1
+    obtain ⟨t2, hst2⟩ := emitChaCha20Rounds_tri k _ _ hst1 hb1'
+    refine ⟨triRows_append t1 ?_, hst2⟩
+    rw [hl1, ← hw1]
+    exact t2
+
+private theorem ksRows_tri (st : ChaChaStateLin) (hst : ∀ i, (st i).Lane32Only) (hb : ∀ i, (st i).Bounded 166) :
+    TriRows 174 ((List.finRange 8).map fun (i : Fin 8) =>
+      add32SingleEntryLin (st i) (chachaInitLin i) ((WordLin.word (166 + 8 + i.val)).xorC (WordLin.word (166 + i.val)))) := by
+  have h : ∀ (i : Fin 8), DefinesW (174 + i.val)
+      (add32SingleEntryLin (st i) (chachaInitLin i) ((WordLin.word (166 + 8 + i.val)).xorC (WordLin.word (166 + i.val)))) := by
+    intro i
+    rw [show 166 + 8 + i.val = 174 + i.val by omega]
+    exact definesW_add32_xor (by omega) (hst i) (chachaInitLin_lane32Only i)
+      (WordLin.bounded_mono (by omega) (hb i)) (WordLin.bounded_mono (by omega) (chachaInitLin_bounded i))
+  exact ⟨h 0, h 1, h 2, h 3, h 4, h 5, h 6, h 7, trivial⟩
+
+/-- **Every input of the encryption block extends to a satisfying assignment**: for every key,
+counter, nonce (words `0 .. 6`) and plaintext (words `166 .. 174`) there is a satisfying
+assignment holding them. -/
+theorem chacha20EncBlockProg_total (ins : Nat → BitVec 64) :
+    ∃ w, chacha20EncBlockProg.Sat w ∧ ∀ k, (k < 6 ∨ (166 ≤ k ∧ k < 174)) → w k = ins k := by
+  have hnext : (emitChaCha20Rounds 10 chachaInitLin 6).2.2 = 166 := (emitChaCha20Rounds_meta 10 chachaInitLin 6).1
+  have hlen : (emitChaCha20Rounds 10 chachaInitLin 6).2.1.length = 160 := (emitChaCha20Rounds_meta 10 chachaInitLin 6).2
+  obtain ⟨t1, hstL⟩ := emitChaCha20Rounds_tri 10 chachaInitLin 6 chachaInitLin_lane32Only chachaInitLin_bounded
+  obtain ⟨hstB, hrowsB⟩ := emitChaCha20Rounds_bounded 10 chachaInitLin 6 chachaInitLin_bounded
+  obtain ⟨w1, hag1, hs1⟩ := triRows_extend _ 6 t1 ins
+  obtain ⟨w2, hag2, hs2⟩ := triRows_extend _ 174 (ksRows_tri _ hstL hstB) w1
+  refine ⟨w2, fun r hr => ?_, fun k hk => ?_⟩
+  · have hr' : r ∈ (emitChaCha20Rounds 10 chachaInitLin 6).2.1 ++ ((List.finRange 8).map fun (i : Fin 8) =>
+        add32SingleEntryLin ((emitChaCha20Rounds 10 chachaInitLin 6).1 i) (chachaInitLin i)
+          ((WordLin.word ((emitChaCha20Rounds 10 chachaInitLin 6).2.2 + 8 + i.val)).xorC
+            (WordLin.word ((emitChaCha20Rounds 10 chachaInitLin 6).2.2 + i.val)))) := hr
+    rw [hnext] at hr'
+    rcases List.mem_append.mp hr' with h | h
+    · exact (WordAndRow.sat_congr (hrowsB r h) (fun j hj => hag2 j (Or.inl (by omega)))).mpr (hs1 r h)
+    · exact hs2 r h
+  · rw [hag2 k (Or.inl (by omega)), hag1 k (by rw [hlen]; omega)]
+
+
 /-! ## 6. Poly1305 `mod (2^130 - 5)` Pre-Add, Reduction & Finalization Circuits -/
 
 /-- The Poly1305 prime `p = 2^130 - 5`. -/
@@ -3183,6 +3105,8 @@ end PanZk.ZkTls.ChaChaPolyEmit
 #assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20Otk_sound
 
 #assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlock_sound
+
+#assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.chacha20EncBlockProg_total
 
 #assert_std_axioms PanZk.ZkTls.ChaChaPolyEmit.poly1305_mod1305_step_sound
 

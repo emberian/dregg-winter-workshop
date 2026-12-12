@@ -21,6 +21,7 @@ zero. The emitted artifact is canonical CSR `WPRG` v1. -/
 
 namespace PanZk.ZkTls.JsonStringByteEmit
 
+open PanZk.Zkvm.WordCompile
 open PanZk.ZkTls.ChaChaPolyEmit
 
 set_option autoImplicit false

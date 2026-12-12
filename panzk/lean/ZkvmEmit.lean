@@ -14,6 +14,7 @@ import PanZk.Bushel.CompiledExamples
 import PanZk.Bushel.TabStepEmit
 import PanZk.Bushel.SaltedLeafSlab
 import PanZk.ZkTls.ChaChaPolyEmit
+import PanZk.Zkvm.SemVmChaCha
 
 open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.ProgramBundle PanZk.Zkvm.ProgramSexp
@@ -64,7 +65,8 @@ open Dsig.Compiler.RegionDescriptor
 * `panzk-zkvm-emit sem-vm-artifacts OUT_DIR`:
   write all 6 fixed `SemVm` infrastructure `.wprog` circuits (`keccak256_64b`,
   `turboshake12_64b`, `entry_{retword,arenahash}_{plain,oblivious}`) and all 7
-  `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`.
+  `SemVm` region-book `.sembook` artifacts (`PanZk.Zkvm.SemVmRegionsEmit`) into `OUT_DIR`, and
+  `chacha20_block.sembook` (`PanZk.Zkvm.SemVmChaCha.chachaBook`, a region hosting the ChaCha20 block).
 * `panzk-zkvm-emit zktls-chacha-poly-artifacts OUT_DIR`:
   write all 5 `ChaCha20-Poly1305` word-spine CSR `WPRG` v1 sub-circuits (`chacha20_otk.wprog`,
   `chacha20_enc_block.wprog`, `poly1305_step0.wprog`, `poly1305_step.wprog`, `poly1305_finalize.wprog`)
@@ -233,6 +235,7 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["sem-vm-artifacts", outDir] =>
     PanZk.Zkvm.SemVmRegionsEmit.emitAllSemVmArtifacts outDir
+    PanZk.Zkvm.SemVmChaCha.emitChaChaBook outDir
     return 0
   | ["zktls-chacha-poly-artifacts", outDir] =>
     PanZk.ZkTls.ChaChaPolyEmit.writeChaChaPolyArtifacts outDir

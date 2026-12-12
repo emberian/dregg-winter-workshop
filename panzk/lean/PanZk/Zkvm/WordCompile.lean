@@ -1,4 +1,5 @@
 import PanZk.Zkvm.BinaryCompile
+import Dsig.Compiler.SlabCircuit
 import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.WordCompile` — direct 64-bit word constraint lowering & `WPRG` binary codec
@@ -46,7 +47,18 @@ inductive ShiftOp where
   | rotr64 (s : UInt8)
   | sll32 (s : UInt8)
   | srl32 (s : UInt8)
-  deriving DecidableEq, Repr
+  /-- One 32-bit lane (`srcHi`) rotated right by `rotr % 32`, shifted left by one within the lane
+  when `sll1`, placed in lane `dstHi` with the other lane zero (`dsig_slab::word_ops::ShiftOp::LaneRot32`). -/
+  | laneRot32 (srcHi dstHi : Bool) (rotr : UInt8) (sll1 : Bool)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The low or high 32-bit lane of a 64-bit word. -/
+def getLane32 (hi : Bool) (x : BitVec 64) : BitVec 32 :=
+  if hi then BitVec.extractLsb' 32 32 x else BitVec.extractLsb' 0 32 x
+
+/-- A 32-bit lane placed in the low or high half of a 64-bit word, the other half zero. -/
+def putLane32 (hi : Bool) (lane : BitVec 32) : BitVec 64 :=
+  if hi then lane ++ 0#32 else 0#32 ++ lane
 
 /-- Evaluate a `ShiftOp` on a 64-bit word. -/
 def ShiftOp.eval (op : ShiftOp) (x : BitVec 64) : BitVec 64 :=
@@ -59,26 +71,30 @@ def ShiftOp.eval (op : ShiftOp) (x : BitVec 64) : BitVec 64 :=
     let r := s.toNat % 32
     let lo := (BitVec.extractLsb' 0 32 x).rotateRight r
     let hi := (BitVec.extractLsb' 32 32 x).rotateRight r
-    BitVec.append hi lo
+    hi ++ lo
   | .rotr64 s => x.rotateRight (s.toNat % 64)
   | .sll32 s =>
     if s.toNat ≥ 32 then 0#64
     else
       let lo := (BitVec.extractLsb' 0 32 x) <<< s.toNat
       let hi := (BitVec.extractLsb' 32 32 x) <<< s.toNat
-      BitVec.append hi lo
+      hi ++ lo
   | .srl32 s =>
     if s.toNat ≥ 32 then 0#64
     else
       let lo := (BitVec.extractLsb' 0 32 x) >>> s.toNat
       let hi := (BitVec.extractLsb' 32 32 x) >>> s.toNat
-      BitVec.append hi lo
+      hi ++ lo
+  | .laneRot32 srcHi dstHi rotr sll1 =>
+    let lane0 := (getLane32 srcHi x).rotateRight (rotr.toNat % 32)
+    let lane1 := if sll1 then lane0 <<< 1 else lane0
+    putLane32 dstHi lane1
 
 /-- `GF(2)`-linear combination of shifted 64-bit witness words plus a 64-bit constant. -/
 structure WordLin where
   constWord : BitVec 64
   terms : List (Nat × ShiftOp)
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 /-- Evaluate a `WordLin` over a word trace `w : Nat → BitVec 64` by XORing each shifted term
 onto `constWord`. -/
@@ -106,7 +122,7 @@ structure WordAndRow where
   a : WordLin
   b : WordLin
   c : WordLin
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 /-- Satisfaction of a `WordAndRow` on word trace `w`. -/
 def WordAndRow.Sat (row : WordAndRow) (w : Nat → BitVec 64) : Prop :=
@@ -144,6 +160,16 @@ structure WordCircuit where
 /-- Satisfaction of all word AND rows and integer multiplication rows of a `WordCircuit`. -/
 def WordCircuit.Sat (c : WordCircuit) (w : Nat → BitVec 64) : Prop :=
   (∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w)
+
+instance (row : WordAndRow) (w : Nat → BitVec 64) : Decidable (row.Sat w) :=
+  inferInstanceAs (Decidable ((row.a.eval w &&& row.b.eval w) ^^^ row.c.eval w = 0#64))
+
+instance (row : IntMul64Row) (w : Nat → BitVec 64) : Decidable (row.Sat w) :=
+  inferInstanceAs (Decidable ((row.lhs.eval w).toNat * (row.rhs.eval w).toNat =
+    (row.lo.eval w).toNat + 2 ^ 64 * (row.hi.eval w).toNat))
+
+instance (c : WordCircuit) (w : Nat → BitVec 64) : Decidable (c.Sat w) :=
+  inferInstanceAs (Decidable ((∀ r ∈ c.andRows, r.Sat w) ∧ (∀ r ∈ c.mulRows, r.Sat w)))
 
 /-! ## 2. Basic Algebraic Lemmas on `WordLin` and `BitVec 64` -/
 
@@ -283,6 +309,197 @@ theorem IntMul64Row.sat_congr {n : Nat} {row : IntMul64Row} (hb : row.Bounded n)
     row.Sat w1 ↔ row.Sat w2 := by
   simp only [IntMul64Row.Sat, WordLin.eval_congr hb.1 heq, WordLin.eval_congr hb.2.1 heq,
     WordLin.eval_congr hb.2.2.1 heq, WordLin.eval_congr hb.2.2.2 heq]
+
+/-! ### Canonical XOR of linear forms (equal terms cancel) -/
+
+/-- Toggle membership of a `(wordIdx, ShiftOp)` pair in a `GF(2)` term list. -/
+def toggleTerm (t : Nat × ShiftOp) : List (Nat × ShiftOp) → List (Nat × ShiftOp)
+  | [] => [t]
+  | u :: rest => if u = t then rest else u :: toggleTerm t rest
+
+/-- `GF(2)` XOR of two `WordLin`s canceling identical `(wordIdx, ShiftOp)` pairs. -/
+def WordLin.xorC (x y : WordLin) : WordLin :=
+  ⟨x.constWord ^^^ y.constWord, y.terms.foldl (fun acc t => toggleTerm t acc) x.terms⟩
+
+private def termsXorW (w : Nat → BitVec 64) (ts : List (Nat × ShiftOp)) : BitVec 64 :=
+  ts.foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) 0#64
+
+private theorem foldl_xorW_acc (w : Nat → BitVec 64) :
+    ∀ (ts : List (Nat × ShiftOp)) (acc : BitVec 64),
+      ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc = acc ^^^ termsXorW w ts
+  | [], acc => by simp [termsXorW]
+  | t :: ts, acc => by
+    simp only [List.foldl_cons, termsXorW]
+    rw [foldl_xorW_acc w ts (acc ^^^ t.2.eval (w t.1)),
+      foldl_xorW_acc w ts (0#64 ^^^ t.2.eval (w t.1)),
+      BitVec.zero_xor, BitVec.xor_assoc]
+
+private theorem wordLin_eval_eq (lin : WordLin) (w : Nat → BitVec 64) :
+    lin.eval w = lin.constWord ^^^ termsXorW w lin.terms :=
+  foldl_xorW_acc w lin.terms lin.constWord
+
+private theorem termsXorW_cons (w : Nat → BitVec 64) (t : Nat × ShiftOp) (ts : List (Nat × ShiftOp)) :
+    termsXorW w (t :: ts) = t.2.eval (w t.1) ^^^ termsXorW w ts := by
+  unfold termsXorW
+  rw [List.foldl_cons, BitVec.zero_xor, foldl_xorW_acc]
+  rfl
+
+private theorem xor_cancel_left (a b : BitVec 64) : a ^^^ (a ^^^ b) = b := by
+  rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+
+private theorem xor_swap_left (a b c : BitVec 64) : a ^^^ (b ^^^ c) = b ^^^ (a ^^^ c) := by
+  rw [← BitVec.xor_assoc, BitVec.xor_comm a b, BitVec.xor_assoc]
+
+private theorem xor_four (a b c d : BitVec 64) : (a ^^^ b) ^^^ (c ^^^ d) = (a ^^^ c) ^^^ (b ^^^ d) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _
+  simp only [BitVec.getLsbD_xor]
+  cases a.getLsbD i <;> cases b.getLsbD i <;> cases c.getLsbD i <;> cases d.getLsbD i <;> rfl
+
+private theorem termsXorW_toggleTerm (w : Nat → BitVec 64) (t : Nat × ShiftOp) :
+    ∀ ts : List (Nat × ShiftOp),
+      termsXorW w (toggleTerm t ts) = t.2.eval (w t.1) ^^^ termsXorW w ts
+  | [] => by simp [toggleTerm, termsXorW]
+  | u :: rest => by
+    unfold toggleTerm
+    by_cases h : u = t
+    · subst h
+      simp only [↓reduceIte, termsXorW_cons]
+      exact (xor_cancel_left _ _).symm
+    · simp only [h, ↓reduceIte, termsXorW_cons, termsXorW_toggleTerm w t rest]
+      exact xor_swap_left _ _ _
+
+private theorem termsXorW_foldl_toggle (w : Nat → BitVec 64) :
+    ∀ (ys xs : List (Nat × ShiftOp)),
+      termsXorW w (ys.foldl (fun acc t => toggleTerm t acc) xs) =
+        termsXorW w xs ^^^ termsXorW w ys
+  | [], xs => by simp [termsXorW]
+  | y :: ys, xs => by
+    simp only [List.foldl_cons, termsXorW_foldl_toggle w ys (toggleTerm y xs),
+      termsXorW_toggleTerm w y xs, termsXorW_cons]
+    rw [BitVec.xor_comm (y.2.eval (w y.1)) (termsXorW w xs), BitVec.xor_assoc]
+
+theorem WordLin.eval_xorC (x y : WordLin) (w : Nat → BitVec 64) :
+    (x.xorC y).eval w = x.eval w ^^^ y.eval w := by
+  rw [wordLin_eval_eq (x.xorC y), wordLin_eval_eq x, wordLin_eval_eq y]
+  simp only [WordLin.xorC, termsXorW_foldl_toggle]
+  exact xor_four _ _ _ _
+
+theorem mem_toggleTerm {t u : Nat × ShiftOp} :
+    ∀ {ts : List (Nat × ShiftOp)}, u ∈ toggleTerm t ts → u = t ∨ u ∈ ts
+  | [], hu => by simp [toggleTerm] at hu; exact Or.inl hu
+  | a :: rest, hu => by
+    unfold toggleTerm at hu
+    split at hu
+    · exact Or.inr (List.mem_cons_of_mem a hu)
+    · rcases List.mem_cons.mp hu with rfl | hrest
+      · exact Or.inr List.mem_cons_self
+      · rcases mem_toggleTerm hrest with rfl | hr
+        · exact Or.inl rfl
+        · exact Or.inr (List.mem_cons_of_mem a hr)
+
+theorem WordLin.bounded_xorC {n : Nat} {x y : WordLin} (hx : x.Bounded n) (hy : y.Bounded n) :
+    (x.xorC y).Bounded n := by
+  suffices ∀ (ys xs : List (Nat × ShiftOp)),
+      (∀ t ∈ xs, t.1 < n) → (∀ t ∈ ys, t.1 < n) →
+      ∀ t ∈ ys.foldl (fun acc u => toggleTerm u acc) xs, t.1 < n from
+    this y.terms x.terms hx hy
+  intro ys
+  induction ys with
+  | nil => intro xs hxs _ t ht; exact hxs t ht
+  | cons hd tl ih =>
+    intro xs hxs hys t ht
+    refine ih (toggleTerm hd xs) ?_ (fun u hu => hys u (List.mem_cons_of_mem hd hu)) t ht
+    intro u hu
+    rcases mem_toggleTerm hu with rfl | hmem
+    · exact hys u List.mem_cons_self
+    · exact hxs u hmem
+
+/-! ### `SlabCircuit` rows as word rows (the same wire tags) -/
+
+section SlabRows
+
+open Dsig.Compiler.SlabCircuit (SlabShiftOp SlabLin SlabAndRow)
+
+/-- `Dsig.Compiler.SlabCircuit.SlabShiftOp` as the `ShiftOp` with the same wire tag. -/
+def slabShiftToWord : SlabShiftOp → ShiftOp
+  | .id => .id
+  | .sll s => .sll s
+  | .srl s => .srl s
+  | .sar s => .sar s
+  | .rotr32 s => .rotr32 s
+  | .rotr64 s => .rotr64 s
+  | .sll32 s => .sll32 s
+  | .srl32 s => .srl32 s
+
+theorem slabShiftToWord_eval (op : SlabShiftOp) (x : BitVec 64) :
+    (slabShiftToWord op).eval x = op.eval x := by
+  cases op <;> rfl
+
+def slabLinToWord (lin : SlabLin) : WordLin :=
+  ⟨lin.constWord, lin.terms.map fun t => (t.1, slabShiftToWord t.2)⟩
+
+theorem slabLinToWord_eval (lin : SlabLin) (w : Nat → BitVec 64) :
+    (slabLinToWord lin).eval w = lin.eval w := by
+  unfold slabLinToWord WordLin.eval SlabLin.eval
+  suffices ∀ (ts : List (Nat × SlabShiftOp)) (acc : BitVec 64),
+      (ts.map fun t => (t.1, slabShiftToWord t.2)).foldl (fun a u => a ^^^ u.2.eval (w u.1)) acc =
+        ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc from
+    this lin.terms lin.constWord
+  intro ts
+  induction ts with
+  | nil => intro _; rfl
+  | cons t ts ih =>
+    intro acc
+    simp only [List.map_cons, List.foldl_cons, slabShiftToWord_eval]
+    exact ih _
+
+def slabRowToWord (row : SlabAndRow) : WordAndRow :=
+  ⟨slabLinToWord row.a, slabLinToWord row.b, slabLinToWord row.c⟩
+
+theorem slabRowToWord_sat_iff (row : SlabAndRow) (w : Nat → BitVec 64) :
+    (slabRowToWord row).Sat w ↔ row.Sat w := by
+  simp only [WordAndRow.Sat, SlabAndRow.Sat, slabRowToWord, slabLinToWord_eval]
+
+end SlabRows
+
+/-! ### Renaming words
+
+A circuit's words renamed by `ρ : Nat → Nat` (word `i` becomes word `ρ i`): the renamed circuit
+holds at `w` exactly when the circuit holds at `w ∘ ρ`. This is how a circuit is hosted inside a
+larger one (`ZKVM_CONVERGENCE.md` 3a, `SemVmRegionsEmit.SOp.block`). -/
+
+def WordLin.rename (ρ : Nat → Nat) (l : WordLin) : WordLin :=
+  ⟨l.constWord, l.terms.map fun t => (ρ t.1, t.2)⟩
+
+def WordAndRow.rename (ρ : Nat → Nat) (r : WordAndRow) : WordAndRow :=
+  ⟨r.a.rename ρ, r.b.rename ρ, r.c.rename ρ⟩
+
+def IntMul64Row.rename (ρ : Nat → Nat) (r : IntMul64Row) : IntMul64Row :=
+  ⟨r.lhs.rename ρ, r.rhs.rename ρ, r.lo.rename ρ, r.hi.rename ρ⟩
+
+/-- The circuit with every word `i` of its rows renamed to `ρ i` (the header is kept). -/
+def WordCircuit.rename (ρ : Nat → Nat) (c : WordCircuit) : WordCircuit :=
+  { c with andRows := c.andRows.map (WordAndRow.rename ρ), mulRows := c.mulRows.map (IntMul64Row.rename ρ) }
+
+theorem WordLin.eval_rename (ρ : Nat → Nat) (l : WordLin) (w : Nat → BitVec 64) :
+    (l.rename ρ).eval w = l.eval (w ∘ ρ) := by
+  simp only [WordLin.rename, WordLin.eval, List.foldl_map, Function.comp_apply]
+
+theorem WordAndRow.sat_rename (ρ : Nat → Nat) (r : WordAndRow) (w : Nat → BitVec 64) :
+    (r.rename ρ).Sat w ↔ r.Sat (w ∘ ρ) := by
+  simp only [WordAndRow.Sat, WordAndRow.rename, WordLin.eval_rename]
+
+theorem IntMul64Row.sat_rename (ρ : Nat → Nat) (r : IntMul64Row) (w : Nat → BitVec 64) :
+    (r.rename ρ).Sat w ↔ r.Sat (w ∘ ρ) := by
+  simp only [IntMul64Row.Sat, IntMul64Row.rename, WordLin.eval_rename]
+
+/-- **Renaming.** `c.rename ρ` holds at `w` iff `c` holds at `w ∘ ρ`, AND rows and multiplication
+rows alike. -/
+theorem WordCircuit.sat_rename (ρ : Nat → Nat) (c : WordCircuit) (w : Nat → BitVec 64) :
+    (c.rename ρ).Sat w ↔ c.Sat (w ∘ ρ) := by
+  simp only [WordCircuit.Sat, WordCircuit.rename, List.forall_mem_map, WordAndRow.sat_rename,
+    IntMul64Row.sat_rename]
 
 /-! ## 3. Bit-Vector Gadget Correctness (64-Bit Add, Sub, Borrow/LTU, OR-Scan, ASR, Mux) -/
 
@@ -2246,7 +2463,8 @@ private def readU32LE (ba : ByteArray) (pos : Nat) : Nat :=
 private def readU64LE (ba : ByteArray) (pos : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (readU32LE ba pos + 4294967296 * readU32LE ba (pos + 4))
 
-/-- Encode a `ShiftOp` as `(tag : UInt8, arg : UInt8)`. -/
+/-- Encode a `ShiftOp` as `(tag : UInt8, arg : UInt8)`. A lane rotation's three flags ride in
+the tag (`8 + srcHi + 2 dstHi + 4 sll1`, tags `8 .. 15`) and its rotation is the argument. -/
 def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .id => (0, 0)
   | .sll s => (1, s)
@@ -2256,6 +2474,8 @@ def ShiftOp.encodeTag : ShiftOp → UInt8 × UInt8
   | .rotr64 s => (5, s)
   | .sll32 s => (6, s)
   | .srl32 s => (7, s)
+  | .laneRot32 srcHi dstHi rotr sll1 =>
+    (8 + (if srcHi then 1 else 0) + (if dstHi then 2 else 0) + (if sll1 then 4 else 0), rotr)
 
 /-- Decode a `ShiftOp` from `(tag, arg)`. -/
 def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
@@ -2268,12 +2488,273 @@ def ShiftOp.decodeTag (tag arg : UInt8) : Except String ShiftOp :=
   | 5 => .ok (.rotr64 arg)
   | 6 => .ok (.sll32 arg)
   | 7 => .ok (.srl32 arg)
+  | 8 => .ok (.laneRot32 false false arg false)
+  | 9 => .ok (.laneRot32 true false arg false)
+  | 10 => .ok (.laneRot32 false true arg false)
+  | 11 => .ok (.laneRot32 true true arg false)
+  | 12 => .ok (.laneRot32 false false arg true)
+  | 13 => .ok (.laneRot32 true false arg true)
+  | 14 => .ok (.laneRot32 false true arg true)
+  | 15 => .ok (.laneRot32 true true arg true)
   | t => .error s!"unknown ShiftOp tag {t}"
 
 theorem ShiftOp.decodeTag_encodeTag (op : ShiftOp) :
     let (tag, arg) := op.encodeTag
     ShiftOp.decodeTag tag arg = .ok op := by
-  cases op <;> rfl
+  cases op with
+  | laneRot32 srcHi dstHi rotr sll1 => cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
+  | _ => rfl
+
+/-- Pack an `ShiftOp` into a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::pack`. -/
+def ShiftOp.pack : ShiftOp → UInt32
+  | .id => (0 : UInt32)
+  | .sll s => (1 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .srl s => (2 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .sar s => (3 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .rotr32 s => (4 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .rotr64 s => (5 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .sll32 s => (6 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .srl32 s => (7 : UInt32) ||| (s.toUInt32 <<< 8)
+  | .laneRot32 srcHi dstHi rotr sll1 =>
+    let flags : UInt32 :=
+      (if srcHi then (1 : UInt32) else 0) |||
+      (if dstHi then (2 : UInt32) else 0) |||
+      (if sll1 then (4 : UInt32) else 0)
+    (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
+
+/-- Unpack a canonical `UInt32` matching `dsig_slab::word_ops::ShiftOp::unpack`. -/
+def ShiftOp.unpack (bits : UInt32) : Option ShiftOp :=
+  let tag := bits &&& (0xFF : UInt32)
+  let arg := ((bits >>> 8) &&& (0xFF : UInt32)).toUInt8
+  let hi := bits >>> 16
+  if tag == 0 then
+    if bits == 0 then some .id else none
+  else if tag == 1 then
+    if hi == 0 then some (.sll arg) else none
+  else if tag == 2 then
+    if hi == 0 then some (.srl arg) else none
+  else if tag == 3 then
+    if hi == 0 then some (.sar arg) else none
+  else if tag == 4 then
+    if hi == 0 then some (.rotr32 arg) else none
+  else if tag == 5 then
+    if hi == 0 then some (.rotr64 arg) else none
+  else if tag == 6 then
+    if hi == 0 then some (.sll32 arg) else none
+  else if tag == 7 then
+    if hi == 0 then some (.srl32 arg) else none
+  else if tag == 8 then
+    if hi < 8 then
+      some (.laneRot32 ((hi &&& 1) != 0) ((hi &&& 2) != 0) arg ((hi &&& 4) != 0))
+    else none
+  else none
+
+private theorem pack_unpack_tag_arg (tag : UInt32) (htag : tag.toNat < 256) (s : UInt8) :
+    let bits : UInt32 := tag ||| (s.toUInt32 <<< 8)
+    (bits &&& (0xFF : UInt32)) = tag ∧
+    (((bits >>> 8) &&& (0xFF : UInt32)).toUInt8) = s ∧
+    (bits >>> 16) = (0 : UInt32) := by
+  have h1 : ∀ (a b : BitVec 32), a.toNat < 256 → b.toNat < 256 →
+      ((a ||| (b <<< 8)) &&& 0xFF#32) = a ∧
+      (((a ||| (b <<< 8)) >>> 8) &&& 0xFF#32) = b ∧
+      ((a ||| (b <<< 8)) >>> 16) = 0#32 := by
+    intro a b ha hb
+    refine ⟨?_, ?_, ?_⟩
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and]
+      by_cases h8 : i < 8
+      · have hm : (0xFF#32 : BitVec 32).getLsbD i = true := by
+          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
+          have : 0xFF / 2 ^ i % 2 = 1 := by
+            rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
+              rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+          simp [hi, this]
+        simp [h8, hm]
+      · have hm : (0xFF#32 : BitVec 32).getLsbD i = false := by
+          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
+          have hpow : 256 ≤ 2 ^ i := by
+            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+            simpa using this
+          have : 0xFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+          simp [this]
+        have ha0 : a.getLsbD i = false := by
+          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+          have hpow : 256 ≤ 2 ^ i := by
+            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+            simpa using this
+          have : a.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+          simp [this]
+        simp [hm, ha0]
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or,
+        BitVec.getLsbD_shiftLeft]
+      by_cases h8 : i < 8
+      · have hm : (0xFF#32 : BitVec 32).getLsbD i = true := by
+          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
+          have : 0xFF / 2 ^ i % 2 = 1 := by
+            rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
+              rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+          simp [hi, this]
+        have ha0 : a.getLsbD (8 + i) = false := by
+          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+          have hpow : 256 ≤ 2 ^ (8 + i) := by
+            have : 2 ^ 8 ≤ 2 ^ (8 + i) := Nat.pow_le_pow_right (by decide) (by omega)
+            simpa using this
+          have : a.toNat / 2 ^ (8 + i) = 0 := Nat.div_eq_of_lt (by omega)
+          simp [this]
+        have hlt32 : 8 + i < 32 := by omega
+        have hge8 : ¬ (8 + i < 8) := by omega
+        have hsub : 8 + i - 8 = i := by omega
+        simp only [hm, ha0, hlt32, decide_true, Bool.true_and, hge8, decide_false, Bool.not_false,
+          hsub, Bool.false_or, Bool.and_true]
+      · have hm : (0xFF#32 : BitVec 32).getLsbD i = false := by
+          rw [BitVec.getLsbD_ofNat, Nat.testBit_eq_decide_div_mod_eq]
+          have hpow : 256 ≤ 2 ^ i := by
+            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+            simpa using this
+          have : 0xFF / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+          simp [this]
+        have hb0 : b.getLsbD i = false := by
+          rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+          have hpow : 256 ≤ 2 ^ i := by
+            have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+            simpa using this
+          have : b.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+          simp [this]
+        simp [hm, hb0]
+    · apply BitVec.eq_of_getLsbD_eq; intro i _
+      simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+        BitVec.getLsbD_zero]
+      have ha0 : a.getLsbD (16 + i) = false := by
+        rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+        have hpow : 256 ≤ 2 ^ (16 + i) := by
+          have : 2 ^ 8 ≤ 2 ^ (16 + i) := Nat.pow_le_pow_right (by decide) (by omega)
+          simpa using this
+        have : a.toNat / 2 ^ (16 + i) = 0 := Nat.div_eq_of_lt (by omega)
+        simp [this]
+      have hb0 : b.getLsbD (16 + i - 8) = false := by
+        rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+        have hpow : 256 ≤ 2 ^ (16 + i - 8) := by
+          have : 2 ^ 8 ≤ 2 ^ (16 + i - 8) := Nat.pow_le_pow_right (by decide) (by omega)
+          simpa using this
+        have : b.toNat / 2 ^ (16 + i - 8) = 0 := Nat.div_eq_of_lt (by omega)
+        simp [this]
+      simp [ha0, hb0]
+  have hs32 : s.toUInt32.toBitVec.toNat < 256 := by
+    change s.toNat < 256; exact s.toBitVec.isLt
+  obtain ⟨r1, r2, r3⟩ := h1 tag.toBitVec s.toUInt32.toBitVec htag hs32
+  refine ⟨?_, ?_, ?_⟩
+  · exact UInt32.eq_of_toBitVec_eq r1
+  · apply UInt8.eq_of_toBitVec_eq
+    have h2 : (((tag ||| s.toUInt32 <<< 8) >>> 8) &&& (0xFF : UInt32)) = s.toUInt32 :=
+      UInt32.eq_of_toBitVec_eq r2
+    rw [h2]
+    apply BitVec.eq_of_toNat_eq
+    change s.toNat % 256 = s.toNat
+    exact Nat.mod_eq_of_lt s.toBitVec.isLt
+  · exact UInt32.eq_of_toBitVec_eq r3
+
+private theorem pack_unpack_laneRot32 (srcHi dstHi sll1 : Bool) (rotr : UInt8) :
+    let flags : UInt32 :=
+      (if srcHi then (1 : UInt32) else 0) |||
+      (if dstHi then (2 : UInt32) else 0) |||
+      (if sll1 then (4 : UInt32) else 0)
+    let bits : UInt32 := (8 : UInt32) ||| (rotr.toUInt32 <<< 8) ||| (flags <<< 16)
+    (bits &&& (0xFF : UInt32)) = (8 : UInt32) ∧
+    (((bits >>> 8) &&& (0xFF : UInt32)).toUInt8) = rotr ∧
+    (bits >>> 16) = flags := by
+  have h1 : ∀ (b c : BitVec 32), b.toNat < 256 → c.toNat < 8 →
+      ((8#32 ||| (b <<< 8) ||| (c <<< 16)) &&& 0xFF#32) = 8#32 ∧
+      (((8#32 ||| (b <<< 8) ||| (c <<< 16)) >>> 8) &&& 0xFF#32) = b ∧
+      ((8#32 ||| (b <<< 8) ||| (c <<< 16)) >>> 16) = c := by
+    intro b c hb hc
+    have hlt_bit : ∀ (x : BitVec 32) (k i : Nat), x.toNat < 2 ^ k → k ≤ i → x.getLsbD i = false := by
+      intro x k i hx hki
+      rw [← BitVec.testBit_toNat, Nat.testBit_eq_decide_div_mod_eq]
+      have hpow : 2 ^ k ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) hki
+      have : x.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+      simp [this]
+    have hff_lo : ∀ i, i < 8 → (0xFF#32 : BitVec 32).getLsbD i = true := by
+      intro i hi
+      rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7) with
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+    have hff_hi : ∀ i, 8 ≤ i → (0xFF#32 : BitVec 32).getLsbD i = false :=
+      fun i hi => hlt_bit 0xFF#32 8 i (by decide) hi
+    refine ⟨?_, ?_, ?_⟩
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, hi, decide_true, Bool.true_and]
+      by_cases h8 : i < 8
+      · simp [h8, show i < 16 by omega, hff_lo i h8]
+      · simp [hff_hi i (by omega), hlt_bit 8#32 8 i (by decide) (by omega)]
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+      by_cases h8 : i < 8
+      · have h16 : 8 + i < 16 := by omega
+        have h32 : 8 + i < 32 := by omega
+        have hge8 : ¬ (8 + i < 8) := by omega
+        have hsub : 8 + i - 8 = i := by omega
+        have h8z : (8#32 : BitVec 32).getLsbD (8 + i) = false := hlt_bit 8#32 8 (8 + i) (by decide) (by omega)
+        simp only [hff_lo i h8, h8z, h16, h32, decide_true, Bool.true_and, hge8, decide_false,
+          Bool.not_true, Bool.not_false, Bool.false_and, Bool.false_or, Bool.or_false, Bool.and_true, hsub]
+      · simp [hff_hi i (by omega), hlt_bit b 8 i hb (by omega)]
+    · apply BitVec.eq_of_getLsbD_eq; intro i hi
+      simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+      have h8z := hlt_bit 8#32 8 (16 + i) (by decide) (by omega)
+      have hbz := hlt_bit b 8 (16 + i - 8) hb (by omega)
+      by_cases h16 : 16 + i < 32
+      · have hng : ¬ (16 + i < 16) := by omega
+        have hsub : 16 + i - 16 = i := by omega
+        simp only [h8z, hbz, h16, decide_true, Bool.true_and, hng, decide_false, Bool.not_false,
+          hsub, Bool.false_or, Bool.and_false]
+      · have hcz := hlt_bit c 3 i hc (by omega)
+        simp only [h8z, hbz, h16, decide_false, Bool.false_and, Bool.false_or, hcz]
+  let flags : UInt32 :=
+    (if srcHi then (1 : UInt32) else 0) |||
+    (if dstHi then (2 : UInt32) else 0) |||
+    (if sll1 then (4 : UInt32) else 0)
+  have hflags_lt : flags.toBitVec.toNat < 8 := by
+    cases srcHi <;> cases dstHi <;> cases sll1 <;> decide
+  have hrotr_lt : rotr.toUInt32.toBitVec.toNat < 256 := by
+    change rotr.toNat < 256; exact rotr.toBitVec.isLt
+  obtain ⟨r1, r2, r3⟩ := h1 rotr.toUInt32.toBitVec flags.toBitVec hrotr_lt hflags_lt
+  refine ⟨UInt32.eq_of_toBitVec_eq r1, ?_, UInt32.eq_of_toBitVec_eq r3⟩
+  apply UInt8.eq_of_toBitVec_eq
+  have h2 : ((((8 : UInt32) ||| rotr.toUInt32 <<< 8 ||| flags <<< 16) >>> 8) &&& (0xFF : UInt32)) = rotr.toUInt32 :=
+    UInt32.eq_of_toBitVec_eq r2
+  rw [h2]
+  apply BitVec.eq_of_toNat_eq
+  change rotr.toNat % 256 = rotr.toNat
+  exact Nat.mod_eq_of_lt rotr.toBitVec.isLt
+
+/-- Exact roundtrip of `ShiftOp.pack` / `ShiftOp.unpack`. -/
+theorem ShiftOp.unpack_pack (op : ShiftOp) : ShiftOp.unpack op.pack = some op := by
+  cases op with
+  | id => decide
+  | sll s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 1 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | srl s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 2 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | sar s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 3 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | rotr32 s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 4 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | rotr64 s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 5 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | sll32 s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 6 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | srl32 s =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_tag_arg 7 (by decide) s
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]; rfl
+  | laneRot32 srcHi dstHi rotr sll1 =>
+    obtain ⟨h1, h2, h3⟩ := pack_unpack_laneRot32 srcHi dstHi sll1 rotr
+    simp only [ShiftOp.pack, ShiftOp.unpack, h1, h2, h3]
+    cases srcHi <;> cases dstHi <;> cases sll1 <;> rfl
 
 /-- Flatten all `WordLin` expressions of a `WordCircuit` in canonical CSR order:
 `3 * andRows.length` (`a, b, c` per row) followed by `4 * mulRows.length` (`lhs, rhs, lo, hi`). -/
@@ -2970,6 +3451,10 @@ theorem tooth_wprg_roundtrip_add :
   decide
 
 end PanZk.Zkvm.WordCompile
+
+#assert_std_axioms PanZk.Zkvm.WordCompile.WordCircuit.sat_rename
+#assert_std_axioms PanZk.Zkvm.WordCompile.ShiftOp.decodeTag_encodeTag
+#assert_std_axioms PanZk.Zkvm.WordCompile.ShiftOp.unpack_pack
 
 #assert_std_axioms PanZk.Zkvm.WordCompile.word_region_eval
 

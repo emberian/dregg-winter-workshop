@@ -66,15 +66,6 @@ set_option autoImplicit false
 
 /-! ## 1. Canonical `WordLin` Operations & Basic BitVec Lemmas -/
 
-/-- Toggle membership of a `(wordIdx, ShiftOp)` pair in a `GF(2)` term list. -/
-def toggleTerm (t : Nat × ShiftOp) : List (Nat × ShiftOp) → List (Nat × ShiftOp)
-  | [] => [t]
-  | u :: rest => if u = t then rest else u :: toggleTerm t rest
-
-/-- `GF(2)` XOR of two `WordLin`s canceling identical `(wordIdx, ShiftOp)` pairs. -/
-def _root_.PanZk.Zkvm.WordCompile.WordLin.xorC (x y : WordLin) : WordLin :=
-  ⟨x.constWord ^^^ y.constWord, y.terms.foldl (fun acc t => toggleTerm t acc) x.terms⟩
-
 /-- Bitwise NOT of a `WordLin` (flips all 64 bits of `constWord`). -/
 def _root_.PanZk.Zkvm.WordCompile.WordLin.notC (x : WordLin) : WordLin :=
   x.xorC (WordLin.const (BitVec.allOnes 64))
@@ -87,86 +78,9 @@ def shiftLinId (lin : WordLin) (op : ShiftOp) : WordLin :=
 def _root_.PanZk.Zkvm.WordCompile.WordLin.AllId (lin : WordLin) : Prop :=
   ∀ t ∈ lin.terms, t.2 = .id
 
-private def termsXorW (w : Nat → BitVec 64) (ts : List (Nat × ShiftOp)) : BitVec 64 :=
-  ts.foldl (fun acc t => acc ^^^ t.2.eval (w t.1)) 0#64
-
-private theorem foldl_xorW_acc (w : Nat → BitVec 64) :
-    ∀ (ts : List (Nat × ShiftOp)) (acc : BitVec 64),
-      ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc = acc ^^^ termsXorW w ts
-  | [], acc => by simp [termsXorW]
-  | t :: ts, acc => by
-    simp only [List.foldl_cons, termsXorW]
-    rw [foldl_xorW_acc w ts (acc ^^^ t.2.eval (w t.1)),
-      foldl_xorW_acc w ts (0#64 ^^^ t.2.eval (w t.1)),
-      BitVec.zero_xor, BitVec.xor_assoc]
-
-private theorem wordLin_eval_eq (lin : WordLin) (w : Nat → BitVec 64) :
-    lin.eval w = lin.constWord ^^^ termsXorW w lin.terms :=
-  foldl_xorW_acc w lin.terms lin.constWord
-
-private theorem termsXorW_cons (w : Nat → BitVec 64) (t : Nat × ShiftOp) (ts : List (Nat × ShiftOp)) :
-    termsXorW w (t :: ts) = t.2.eval (w t.1) ^^^ termsXorW w ts := by
-  unfold termsXorW
-  rw [List.foldl_cons, BitVec.zero_xor, foldl_xorW_acc]
-  rfl
-
-private theorem xor_cancel_left (a b : BitVec 64) : a ^^^ (a ^^^ b) = b := by
-  rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
-
-private theorem xor_swap_left (a b c : BitVec 64) : a ^^^ (b ^^^ c) = b ^^^ (a ^^^ c) := by
-  rw [← BitVec.xor_assoc, BitVec.xor_comm a b, BitVec.xor_assoc]
-
-private theorem xor_four (a b c d : BitVec 64) : (a ^^^ b) ^^^ (c ^^^ d) = (a ^^^ c) ^^^ (b ^^^ d) := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i _
-  simp only [BitVec.getLsbD_xor]
-  cases a.getLsbD i <;> cases b.getLsbD i <;> cases c.getLsbD i <;> cases d.getLsbD i <;> rfl
-
-private theorem termsXorW_toggleTerm (w : Nat → BitVec 64) (t : Nat × ShiftOp) :
-    ∀ ts : List (Nat × ShiftOp),
-      termsXorW w (toggleTerm t ts) = t.2.eval (w t.1) ^^^ termsXorW w ts
-  | [] => by simp [toggleTerm, termsXorW]
-  | u :: rest => by
-    unfold toggleTerm
-    by_cases h : u = t
-    · subst h
-      simp only [↓reduceIte, termsXorW_cons]
-      exact (xor_cancel_left _ _).symm
-    · simp only [h, ↓reduceIte, termsXorW_cons, termsXorW_toggleTerm w t rest]
-      exact xor_swap_left _ _ _
-
-private theorem termsXorW_foldl_toggle (w : Nat → BitVec 64) :
-    ∀ (ys xs : List (Nat × ShiftOp)),
-      termsXorW w (ys.foldl (fun acc t => toggleTerm t acc) xs) =
-        termsXorW w xs ^^^ termsXorW w ys
-  | [], xs => by simp [termsXorW]
-  | y :: ys, xs => by
-    simp only [List.foldl_cons, termsXorW_foldl_toggle w ys (toggleTerm y xs),
-      termsXorW_toggleTerm w y xs, termsXorW_cons]
-    rw [BitVec.xor_comm (y.2.eval (w y.1)) (termsXorW w xs), BitVec.xor_assoc]
-
-theorem _root_.PanZk.Zkvm.WordCompile.WordLin.eval_xorC (x y : WordLin) (w : Nat → BitVec 64) :
-    (x.xorC y).eval w = x.eval w ^^^ y.eval w := by
-  rw [wordLin_eval_eq (x.xorC y), wordLin_eval_eq x, wordLin_eval_eq y]
-  simp only [WordLin.xorC, termsXorW_foldl_toggle]
-  exact xor_four _ _ _ _
-
 theorem _root_.PanZk.Zkvm.WordCompile.WordLin.eval_notC (x : WordLin) (w : Nat → BitVec 64) :
     x.notC.eval w = ~~~(x.eval w) := by
   rw [WordLin.notC, WordLin.eval_xorC, WordLin.eval_const, BitVec.xor_allOnes]
-
-private theorem mem_toggleTerm {t u : Nat × ShiftOp} :
-    ∀ {ts : List (Nat × ShiftOp)}, u ∈ toggleTerm t ts → u = t ∨ u ∈ ts
-  | [], hu => by simp [toggleTerm] at hu; exact Or.inl hu
-  | a :: rest, hu => by
-    unfold toggleTerm at hu
-    split at hu
-    · exact Or.inr (List.mem_cons_of_mem a hu)
-    · rcases List.mem_cons.mp hu with rfl | hrest
-      · exact Or.inr List.mem_cons_self
-      · rcases mem_toggleTerm hrest with rfl | hr
-        · exact Or.inl rfl
-        · exact Or.inr (List.mem_cons_of_mem a hr)
 
 theorem _root_.PanZk.Zkvm.WordCompile.WordLin.allId_zero : WordLin.zero.AllId := fun _ h => nomatch h
 theorem _root_.PanZk.Zkvm.WordCompile.WordLin.allId_const (c : BitVec 64) : (WordLin.const c).AllId := fun _ h => nomatch h
@@ -583,46 +497,6 @@ gone: `sem_vm.rs` checks arena reads with pointer links (`dsig-slab` `PointerLin
 `PointerLinkZkCo`) in every mode and has no bridge segments. -/
 
 /-! ### 3b. Single-Instance 64-Byte Keccak-256 & TurboSHAKE12 Sponge Circuits -/
-
-/-- Exact isomorphism between `Dsig.Compiler.SlabCircuit.SlabShiftOp` and `WordCompile.ShiftOp`. -/
-def slabShiftToWord : SlabShiftOp → ShiftOp
-  | .id => .id
-  | .sll s => .sll s
-  | .srl s => .srl s
-  | .sar s => .sar s
-  | .rotr32 s => .rotr32 s
-  | .rotr64 s => .rotr64 s
-  | .sll32 s => .sll32 s
-  | .srl32 s => .srl32 s
-
-theorem slabShiftToWord_eval (op : SlabShiftOp) (x : BitVec 64) :
-    (slabShiftToWord op).eval x = op.eval x := by
-  cases op <;> rfl
-
-def slabLinToWord (lin : SlabLin) : WordLin :=
-  ⟨lin.constWord, lin.terms.map fun t => (t.1, slabShiftToWord t.2)⟩
-
-theorem slabLinToWord_eval (lin : SlabLin) (w : Nat → BitVec 64) :
-    (slabLinToWord lin).eval w = lin.eval w := by
-  unfold slabLinToWord WordLin.eval SlabLin.eval
-  suffices ∀ (ts : List (Nat × SlabShiftOp)) (acc : BitVec 64),
-      (ts.map fun t => (t.1, slabShiftToWord t.2)).foldl (fun a u => a ^^^ u.2.eval (w u.1)) acc =
-        ts.foldl (fun a t => a ^^^ t.2.eval (w t.1)) acc from
-    this lin.terms lin.constWord
-  intro ts
-  induction ts with
-  | nil => intro _; rfl
-  | cons t ts ih =>
-    intro acc
-    simp only [List.map_cons, List.foldl_cons, slabShiftToWord_eval]
-    exact ih _
-
-def slabRowToWord (row : SlabAndRow) : WordAndRow :=
-  ⟨slabLinToWord row.a, slabLinToWord row.b, slabLinToWord row.c⟩
-
-theorem slabRowToWord_sat_iff (row : SlabAndRow) (w : Nat → BitVec 64) :
-    (slabRowToWord row).Sat w ↔ row.Sat w := by
-  simp only [WordAndRow.Sat, SlabAndRow.Sat, slabRowToWord, slabLinToWord_eval]
 
 /-- Round constant `rc` for round `k` of `Keccak-p[1600, rounds]` (`rounds ≤ 24`). -/
 def keccakPRc (rounds k : Nat) : BitVec 64 :=
@@ -1100,6 +974,10 @@ inductive Effect where
   | look (p : LookPort)
   /-- A public table read (`TablePort`): its oracles are the row its key names. -/
   | tread (p : TablePort)
+  /-- A hosted circuit (`SOp.block`): its rows are the region's own, its input words are `ins`
+  and its output words `outs`. Always performed; the executor performs nothing for it (the
+  staged solver solves its words with the region's other rows), and no port reads it. -/
+  | block (c : WordCircuit) (ins outs : List Nat)
   deriving DecidableEq, Repr
 
 /-- The enable word of an effect (a multiplication or a field row has none: it always runs). -/
@@ -1113,6 +991,7 @@ def Effect.enWord? : Effect → Option Nat
   | .hashAl .. => none
   | .look p => some p.en
   | .tread p => some p.en
+  | .block .. => none
 
 /-- The values a disabled effect's oracle words hold. -/
 def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
@@ -1125,6 +1004,7 @@ def Effect.Disabled (w : Nat → BitVec 64) : Effect → Prop
   | .hashAl .. => True
   | .look p => ∀ o ∈ p.vals, w o = 0#64
   | .tread p => ∀ o ∈ p.vals, w o = 0#64
+  | .block .. => True
 
 /-- Fixed words of every region. -/
 def wEn : Nat := 0
@@ -1168,6 +1048,8 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .hashAl .. => True
   | .look p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
   | .tread p => EnOk w p.en ∧ (w p.en = 0#64 → ∀ o ∈ p.vals, w o = 0#64)
+  | .block c ins outs => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = (ins.map w).getD i 0#64) ∧
+      outs.map w = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
 
 /-- What an enabled call or static read says of the running fuel `f` of every later point of its
 lane: a call's reply `fuel_out` is at least `f` (the running fuel only falls), a static read's
@@ -1238,6 +1120,13 @@ def slotWord (sb s k : Nat) : Nat := sb + 8 * s + k
 def laneSlots (w : Nat → BitVec 64) (sb : Nat) : Nat → Fin 512 → Bool :=
   fun s b => (w (slotWord sb s (b.val / 64))).getLsbD (b.val % 64)
 
+/-- A word circuit a region may host as a block of its rows (`SOp.block`): one with no integer
+multiplication rows. None of the circuits hosted so far has any (`chacha20_enc_block`,
+`sha256_compress`, `conservation_k4`, `tab_step`); a hosted product would need its words bound to
+the integer multiplier as `SOp.mul`'s are, which nothing builds, so a circuit with one cannot be
+hosted. -/
+abbrev HostedCircuit := {c : WordCircuit // c.mulRows = []}
+
 /-- One operation of a source program over value ids (`0` and `1` are `arg0` and `arg1`; each
 operation appends `outs` values). Conditions and mux selectors are read as the mask of their
 bit 0. -/
@@ -1283,6 +1172,10 @@ inductive SOp where
   | extFromWords (ws : List Nat)
   /-- The five limbs of a field value, as words. -/
   | extToWords (a : Nat)
+  /-- The emitted circuit `c` hosted as a block of the region's rows: its input words
+  `0 .. c.inputWords` are the values `ins` (missing ones `0`), its other words fresh words of the
+  lane, and its `c.outputWords` output words the values it appends. Performed in every lane. -/
+  | block (c : HostedCircuit) (ins : List Nat)
   deriving DecidableEq, Repr
 
 /-- Word values an operation appends. -/
@@ -1299,6 +1192,7 @@ def SOp.outs : SOp → Nat
   | .extMul .. => 0
   | .extFromWords .. => 0
   | .extToWords .. => 5
+  | .block c _ => c.val.outputWords
   | _ => 1
 
 structure SemSrc where
@@ -1499,6 +1393,7 @@ theorem mem_arenaPorts {r : CompiledSemRegion} {p : Port} :
     | hashAl _ _ => simp [Effect.arenaPorts] at hp
     | look _ => simp [Effect.arenaPorts] at hp
     | tread _ => simp [Effect.arenaPorts] at hp
+    | block _ _ _ => simp [Effect.arenaPorts] at hp
   · rintro (⟨en, a, f, s, he, rfl⟩ | ⟨en, ptr, cells, c, he, hc, rfl⟩)
     · exact ⟨_, he, by simp [Effect.arenaPorts]⟩
     · exact ⟨_, he, by simp only [Effect.arenaPorts, List.mem_map]; exact ⟨c, hc, rfl⟩⟩
@@ -2016,6 +1911,24 @@ def opTrap (c : WordLin) (st : RSt) : RSt :=
   let r1 := enable c st
   trapState r1.2 r1.1.2
 
+/-- Where a hosted circuit's word `j` lives in the lane: input `j` is the word `ins[j]`, any other
+word is the fresh word `n + (j - c.inputWords)`. -/
+def blockWord (c : WordCircuit) (ins : List Nat) (n j : Nat) : Nat :=
+  if j < c.inputWords then ins.getD j 0 else n + (j - c.inputWords)
+
+/-- A hosted circuit: its `c.inputWords` operands committed (missing ones are `0`), its other
+words fresh, its AND rows renamed into the lane and appended, its outputs the values it appends.
+No enable: like an aligned hash or a product, it holds in every lane. -/
+def opBlock (c : HostedCircuit) (ins : List WordLin) (st : RSt) : RSt :=
+  let r := matList ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) st
+  let s := r.2
+  let n := s.next
+  let outs := (List.range c.val.outputWords).map fun j => blockWord c.val r.1 n (c.val.outputOffset + j)
+  { s with next := n + (c.val.numWords - c.val.inputWords),
+           rows := (c.val.andRows.map (WordAndRow.rename (blockWord c.val r.1 n))).reverse ++ s.rows,
+           env := s.env ++ outs.map WordLin.word,
+           effects := [Effect.block c.val r.1 outs] ++ s.effects }
+
 theorem good_and (a b : WordLin) (st : RSt) (h : Inv cost st) : Inv cost (opAnd a b st) :=
   inv_pushVal _ (inv_plain h _ _ _)
 
@@ -2352,6 +2265,36 @@ theorem good_trap (c : WordLin) (st : RSt) (hinv : Inv cost st) : Inv cost (opTr
   obtain ⟨hi1, hg1, hf1⟩ := enable_spec c st hinv
   exact good_trap_core st _ _ _ hi1 hg1 hf1
 
+theorem matList_length : ∀ (ls : List WordLin) (st : RSt), (matList ls st).1.length = ls.length
+  | [], _ => rfl
+  | l :: ls, st => by simp only [matList, List.length_cons, matList_length ls]
+
+theorem getD_map_lt {l : List Nat} {i : Nat} (h : i < l.length) (w : Nat → BitVec 64) :
+    (l.map w).getD i 0#64 = w (l.getD i 0) := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+theorem good_block (c : HostedCircuit) (ins : List WordLin) (st : RSt) (hinv : Inv cost st) :
+    Inv cost (opBlock c ins st) := by
+  obtain ⟨⟨h1, h2, h3⟩, _⟩ := matList_spec ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) _ hinv
+  generalize hr : matList ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) st = r at h1 h2 h3
+  have hlen : r.1.length = c.val.inputWords := by
+    rw [← hr, matList_length, List.length_map, List.length_range]
+  simp only [opBlock, hr]
+  refine ⟨h1, h2, fun w hw => ?_⟩
+  obtain ⟨a1, a2, a3, a4, a5, a6⟩ := h3 w (fun x hx => hw x (List.mem_append_right _ hx))
+  refine ⟨a1, a2, a3, a4, a5, fun e he => ?_⟩
+  rcases List.mem_append.mp he with he | he
+  · rw [List.mem_singleton] at he
+    subst he
+    refine ⟨⟨fun j => w (blockWord c.val r.1 r.2.next j), ⟨fun row hrow => ?_, ?_⟩, fun i hi => ?_, ?_⟩, trivial⟩
+    · exact (WordAndRow.sat_rename _ row w).mp
+        (hw _ (List.mem_append_left _ (List.mem_reverse.mpr (List.mem_map.mpr ⟨row, hrow, rfl⟩))))
+    · intro m hm; rw [c.property] at hm; exact absurd hm List.not_mem_nil
+    · rw [getD_map_lt (by rw [hlen]; exact hi)]
+      simp only [blockWord, hi, ↓reduceIte]
+    · simp only [List.map_map, Function.comp_def]
+  · exact a6 e he
+
 def stepOp (st : RSt) : SOp → RSt
   | .const c => pushVal (WordLin.const c) st
   | .xor a b => pushVal ((val st a).xorC (val st b)) st
@@ -2381,6 +2324,7 @@ def stepOp (st : RSt) : SOp → RSt
   | .extMul .. => st
   | .extFromWords .. => st
   | .extToWords .. => st
+  | .block c ins => opBlock c (ins.map (val st)) st
 
 theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st op) := by
   cases op with
@@ -2412,6 +2356,7 @@ theorem good_step (st : RSt) (op : SOp) (h : Inv cost st) : Inv cost (stepOp st 
   | extMul _ _ => exact h
   | extFromWords _ => exact h
   | extToWords _ => exact h
+  | block c ins => exact good_block _ _ _ h
 
 /-! ### Field operations -/
 
@@ -2784,6 +2729,7 @@ theorem compile_disabled (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 
   | tread p =>
     cases hen
     exact h.2 ((mask_bit0_false h.1.1).mp hb)
+  | block _ _ _ => cases hen
 
 /-- **Every port of a compiled region reads what its link needs.** At a satisfying assignment every
 port's `en` is a mask set only in an enabled lane (so bit 0 set means `en = !0` in an enabled
@@ -2877,6 +2823,10 @@ its `n` words (`n` the rows' width), checked by the link at the row `pos` names.
 def tread (c key : Nat) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat) : SP (List Nat) := do
   let a ← emit (.tread c key tbl pos n)
   return (List.range n).map (a + ·)
+/-- The circuit `c` hosted as a block of the region's rows on the values `ins`: its output values. -/
+def block (c : HostedCircuit) (ins : List Nat) : SP (List Nat) := do
+  let a ← emit (.block c ins)
+  return (List.range c.val.outputWords).map (a + ·)
 /-- The aligned Keccak-p permutation of a 25-word state. -/
 def perm (st : List Nat) : SP (List Nat) := do
   let a ← hashAl st 25; return (List.range 25).map (a + ·)
@@ -3576,6 +3526,12 @@ private def pushU32List (ba : ByteArray) (xs : List Nat) : ByteArray :=
 private def pushU32s (ba : ByteArray) (xs : List Nat) : ByteArray :=
   xs.foldl pushU32 ba
 
+/-- A hosted circuit: its rows are in the region's circuit and nothing is performed for it, so it
+is not written among the effects the executor reads. -/
+def Effect.isBlock : Effect → Bool
+  | .block .. => true
+  | _ => false
+
 /-- One effect: a tag byte and its words. -/
 private def encodeEffect (ba : ByteArray) : Effect → ByteArray
   | .call p =>
@@ -3599,6 +3555,7 @@ private def encodeEffect (ba : ByteArray) : Effect → ByteArray
       | .shift s => pushU32 (ba.push 0) s
       | .row r => pushU32 (ba.push 1) r
     p.tbl.foldl (fun acc row => row.foldl (fun a x => pushU64Nat a x.toNat) acc) (pushU32 ba p.tbl.length)
+  | .block .. => ba
 
 private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
   (ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))
@@ -3641,7 +3598,8 @@ private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray
   let ba := pushU64Nat ba r.src.cost
   let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
   let ba := pushU32List ba r.record
-  let ba := r.effects.foldl encodeEffect (pushU32 ba r.effects.length)
+  let effs := r.effects.filter fun e => !e.isBlock
+  let ba := effs.foldl encodeEffect (pushU32 ba effs.length)
   let ba := pushPorts (pushPorts (pushPorts ba r.lookupExecPorts) r.adjPorts) r.staticPorts
   let ba := pushPorts (pushPorts (pushPorts ba r.arenaPorts) r.lookupHashPorts) r.alignedPorts
   pushBytes (pushU32 ba r.src.slotBase) (if r.nslot = 0 then ByteArray.empty else encodeBxpr r.slotVars r.bx)
