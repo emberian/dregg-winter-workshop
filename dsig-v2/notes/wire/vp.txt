@@ -1,0 +1,71 @@
+
+running 1 test
+=== vp c22 activations [1, 283, 181, 177, 976, 167, 636, 64, 64, 2, 80, 1, 5, 32, 1] arena_words 67538
+table logical 2^28 committed 2^28 data_bits 141944064
+  seg entry      2^11
+  seg r0         2^17
+  seg r1         2^25
+  seg r2         2^20
+  seg r3         2^25
+  seg r4         2^24
+  seg r5         2^24
+  seg r6         2^24
+  seg r7         2^24
+  seg r8         2^24
+  seg r9         2^20
+  seg r10        2^25
+  seg r11        2^18
+  seg r12        2^21
+  seg r13        2^21
+  seg r14        2^17
+  seg arena      2^24
+  seg p_entry    2^7
+  seg p0         2^14
+  seg p1         2^20
+  seg p2         2^17
+  seg p3         2^20
+  seg p4         2^21
+  seg p5         2^20
+  seg p6         2^21
+  seg p7         2^20
+  seg p8         2^20
+  seg p9         2^17
+  seg p10        2^20
+  seg p11        2^14
+  seg p12        2^16
+  seg p13        2^18
+  seg p14        2^14
+  seg c_entry    2^6
+  seg c0         2^8
+  seg c9_0       2^7
+  seg c11_0      2^6
+  seg c12_0      2^7
+  seg c14_0      2^7
+  seg c16_0      2^6
+  seg c17_0      2^6
+  seg c50_0      2^6
+  seg c100_9     2^7
+  region  0 binpcs_transcript_entry lanes      1 words   1125 and_rows    785 field_rows    0 ports: arena 137 exec 13 adj  0 static  0 hashal 14
+  region  1 binpcs_transcript      lanes    283 words    911 and_rows    842 field_rows    0 ports: arena  28 exec  0 adj  1 static  0 hashal  1
+  region  2 binpcs_queries         lanes    181 words     62 and_rows     60 field_rows    0 ports: arena   6 exec  0 adj  1 static  0 hashal  0
+  region  3 binpcs_leaf0           lanes    177 words   2048 and_rows    527 field_rows   37 ports: arena  59 exec  0 adj  1 static  0 hashal  2
+  region  4 binpcs_climb0          lanes    976 words    218 and_rows    187 field_rows    0 ports: arena  21 exec  0 adj  1 static  0 hashal  1
+  region  5 binpcs_leaf1           lanes    167 words    768 and_rows    497 field_rows    6 ports: arena  51 exec  0 adj  1 static  0 hashal  2
+  region  6 binpcs_climb1          lanes    636 words    218 and_rows    187 field_rows    0 ports: arena  21 exec  0 adj  1 static  0 hashal  1
+  region  7 binpcs_fc_a            lanes     64 words   4096 and_rows   1054 field_rows  112 ports: arena 164 exec  0 adj  1 static  0 hashal  0
+  region  8 binpcs_fc_b            lanes     64 words   4096 and_rows   1022 field_rows  112 ports: arena 192 exec  0 adj  1 static  0 hashal  0
+  region  9 binpcs_claims          lanes      2 words   8192 and_rows   4684 field_rows  193 ports: arena 608 exec  1 adj  1 static  0 hashal  0
+  region 10 binpcs_wsum            lanes     80 words   4096 and_rows    602 field_rows  163 ports: arena 103 exec  0 adj  1 static  0 hashal  0
+  region 11 binpcs_frob            lanes      1 words   4096 and_rows   1243 field_rows  139 ports: arena 232 exec  0 adj  0 static  0 hashal  0
+  region 12 binpcs_sigma           lanes      5 words   4096 and_rows   1055 field_rows   66 ports: arena  71 exec  0 adj  1 static  0 hashal  0
+  region 13 binpcs_final_eval      lanes     32 words   1024 and_rows    418 field_rows   27 ports: arena  75 exec  0 adj  1 static  0 hashal  0
+  region 14 binpcs_sumcheck_end    lanes      1 words   2048 and_rows   1139 field_rows   48 ports: arena 253 exec  0 adj  0 static  0 hashal  0
+proof parts: opening 318942 (batch 2280, pcs 316604) entry 2252 regions 25312 fields 28040 arena_link 93884 exec_link 12364 wide_exec 58936 adjacent 62872 perm 106438 aligned 0 wiring 968
+proof 710299 B (opening 318942 B), digest 33f7b9ec094e5897
+prove ops: ExtMul=163082245 ExtScalarMul=56602026 ExtSquare=81673 BaseMul=371208165 Clmul=3351744039 Permutation12=7266057 Permutation24=0
+verify ops: ExtMul=855038 ExtScalarMul=56264 ExtSquare=9322 BaseMul=135429 Clmul=13764869 Permutation12=50079 Permutation24=0
+prove_ms 6174.4 verify_ms 26.84
+test sem_vm::query_tests::query_phase_measure ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 180 filtered out; finished in 6.32s
+

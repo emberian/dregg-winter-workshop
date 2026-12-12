@@ -1,0 +1,2 @@
+=== tree_13: table logical 2^27 committed 2^27, proof 309109 B (opening 280434 B), verify ops: ExtMul=49605 ExtScalarMul=29975 ExtSquare=7360 BaseMul=23424 Clmul=993194 Permutation12=5477 Permutation24=0
+=== merkle_4096: table logical 2^26 committed 2^25, proof 324213 B (opening 191326 B), verify ops: ExtMul=176721 ExtScalarMul=96915 ExtSquare=10264 BaseMul=20940 Clmul=3853270 Permutation12=6027 Permutation24=0
