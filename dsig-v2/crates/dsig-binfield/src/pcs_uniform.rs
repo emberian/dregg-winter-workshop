@@ -37,13 +37,30 @@
 //!    ([`UniformPlan::open`] refuses one that does), so two tables under one claim differ by
 //!    such a table.
 //!
-//! [`UniformPlan::general_position`] computes the two ranks. They are functions of the public
-//! claim points and word-claim weights, the verifier's coins and the opened positions, and of
-//! nothing in the table; when they hold, two tables with any data have the same `F`, `S` and `LR`
-//! under a translation of the uniform words. [`UniformPlan::open`] refuses to return a proof when
-//! they do not ([`UniformError::GeneralPosition`]): the caller draws new uniform words or stops.
-//! Not covered by this: the stage-0 Merkle siblings (hashes of unopened fibers, each with at
-//! least `64 (2^s - q)` uniform bits a data row behind it) and Fiat-Shamir.
+//! [`UniformPlan::general_position`] computes the two ranks; when they hold, two tables with any
+//! data have the same `F`, `S` and `LR` under a translation of the uniform words.
+//! [`UniformPlan::open`] refuses to return a proof when they do not
+//! ([`UniformError::GeneralPosition`]): the caller draws new uniform words or stops. Not covered
+//! by this: the stage-0 Merkle siblings (hashes of unopened fibers, each with at least
+//! `64 (2^s - q)` uniform bits a data row behind it) and Fiat-Shamir.
+//!
+//! # What the check reads, and what it costs
+//!
+//! Nothing of the table. The first rank is a function of the first stage's coins
+//! `(alpha_t, beta_t)`, `t < f0`, alone: the rows' weights `(c_v0, c_v1)` are the fold of a unit
+//! row, which no claim enters. The second is a function of those, of the opened fiber indices
+//! (through `V`), of `eta` and the ring-switching `alpha`, of the word coordinates
+//! `z[6 .. 6 + f0 + c]` of each claim's point (`2^c` the columns the check works on, a few
+//! hundred) and of the word claim's indices and weights. A claim's six bit coordinates, its
+//! higher word coordinates and every claimed value do not enter, nor do the later stages' coins.
+//!
+//! `LR` on the rows `sigma_v V w^e` is not computed by running the first stage on each of them.
+//! `LR` is linear, so it is computed once on the unit rows `V w^i` in each uniform row
+//! ([`Family`]): the lanes by their formula (`c_k = sum_c bit_k(z^c) p_c`, so a row's lanes are
+//! its columns' lanes times the row's monomial), and the rounds by the transpose of the stage
+//! ([`stage_rounds_transpose`]): each round message is a functional of the coefficients, pulled
+//! back through the folds before it, `24` vectors at `f0 = 6`. The rank is then an elimination
+//! of `320 K + 20 f0 - 5` vectors of that length.
 
 use super::*;
 
@@ -159,16 +176,168 @@ pub(super) fn first_stage(
     (rounds, p_cur)
 }
 
-/// The lane evaluations of the coefficients `coeffs` at the monomials of `z_hi`, as the `320`
-/// words `c_k = sum_u bit_k(s_u) X^u` the verifier packs them into.
-pub(super) fn lane_words(coeffs: &[GF2_64], z_hi: &[BinExt]) -> Vec<GF2_64> {
-    let lanes = lane_evals_by(coeffs.len(), 1, |c| coeffs[c].0, &StreamingEq::new_monomial(z_hi))[0];
-    (0..320).map(|k| GF2_64((0..64).fold(0u64, |ck, u| ck | (lanes[u].bit(k) << u)))).collect()
+/// The `320` words `c_k = sum_u bit_k(s_u) X^u` the verifier packs 64 lane values into.
+pub(super) fn pack_lanes(lanes: &[BinExt; 64]) -> [GF2_64; 320] {
+    let mut out = [GF2_64::ZERO; 320];
+    for (u, s) in lanes.iter().enumerate() {
+        for (l, limb) in s.0.iter().enumerate() {
+            let mut bits = limb.0;
+            while bits != 0 {
+                out[64 * l + bits.trailing_zeros() as usize].0 |= 1 << u;
+                bits &= bits - 1;
+            }
+        }
+    }
+    out
 }
 
-/// The five `GF(2^64)` limbs of each element.
-fn limbs(xs: &[BinExt]) -> impl Iterator<Item = GF2_64> + '_ {
-    xs.iter().flat_map(|e| e.0)
+/// Entry `2 j + 1` of the transpose of `p -> low(Y p_o)` ([`times_y_odd_ext`]) applied to `a`:
+/// `low(Y p_o)[x] = A_r (p_o[x - 1] + p_o[x + 2^r - 1])` for `x = 2^r y`, `y` odd, so `p_o[j]`
+/// is read by `x = j + 1` and by `x = j + 1 - 2^r` for each `r` below the trailing zeros of
+/// `j + 1`.
+fn times_y_odd_transpose(a: &[BinExt], j: usize, scales: &[GF2_64]) -> BinExt {
+    let tz = (j + 1).trailing_zeros() as usize;
+    let scaled = |v: BinExt, r: usize| if r == 0 { v } else { v.mul_gf64(scales[r]) };
+    let mut out = if j + 1 < a.len() { scaled(a[j + 1], tz) } else { BinExt::ZERO };
+    for r in 0..tz {
+        out ^= scaled(a[j + 1 - (1 << r)], r);
+    }
+    out
+}
+
+/// The first stage's round messages as functionals of the coefficients, the transpose of
+/// [`first_stage`]'s rounds: `out[4 t + m][i]` is the weight of coefficient `index(i)`, `i < len`,
+/// in message `m` of `(c0, c2, e0, e1)` of fold round `t`, for `2^k'` coefficients with the
+/// first round's weight `w` ([`first_round`]) and the coins `folds`.
+///
+/// At round `t` the messages are `c0 = <p_e, w_e + w_o>`, `c2 = <p_o, w_e>`, `e0 = <low(Y p_o),
+/// w_e + w_o>`, `e1 = <low(Y p_o), w_e>` on the folded coefficients `p` and weight `w`
+/// ([`block_message`]), and the fold is `p <- p_e + alpha p_o + beta low(Y p_o)`,
+/// `w <- (w_e + w_o) + alpha w_e` ([`fold_round`]). A functional `a` of the folded coefficients
+/// is the functional `a` on `p_e`, `alpha a + beta (low(Y .))^T a` on `p_o` of the coefficients
+/// before the fold. Every vector is whole until the last pull-back, which is taken at `index`
+/// only.
+pub(super) fn stage_rounds_transpose(
+    w: Vec<BinExt>,
+    folds: &[(BinExt, BinExt)],
+    subs: &Subspaces,
+    len: usize,
+    index: impl Fn(usize) -> usize + Sync,
+) -> Vec<Vec<BinExt>> {
+    let k = w.len().trailing_zeros() as usize;
+    let mut weights = vec![w];
+    for &(alpha, _) in &folds[..folds.len() - 1] {
+        let folded = weights.last().unwrap().chunks_exact(2).map(|p| p[0] ^ p[1] ^ (alpha * p[0])).collect();
+        weights.push(folded);
+    }
+    let mut held: Vec<Vec<BinExt>> = Vec::new();
+    for (t, &(alpha, beta)) in folds.iter().enumerate().rev() {
+        let w = &weights[t];
+        let h = w.len() / 2;
+        let scales = subs.times_y_scales(t + 1, k - t - 1);
+        let we: Vec<BinExt> = (0..h).map(|x| w[2 * x]).collect();
+        let ws: Vec<BinExt> = (0..h).map(|x| w[2 * x] ^ w[2 * x + 1]).collect();
+        let entries = if t == 0 { len } else { 2 * h };
+        let next = par::map_range(4 + held.len(), 1, |f| {
+            (0..entries)
+                .map(|i| {
+                    let idx = if t == 0 { index(i) } else { i };
+                    let (j, odd) = (idx >> 1, idx & 1 == 1);
+                    match (f, odd) {
+                        (0, false) => ws[j],
+                        (1, true) => we[j],
+                        (2, true) => times_y_odd_transpose(&ws, j, &scales),
+                        (3, true) => times_y_odd_transpose(&we, j, &scales),
+                        (0..=3, _) => BinExt::ZERO,
+                        (_, false) => held[f - 4][j],
+                        (_, true) => (alpha * held[f - 4][j]) ^ (beta * times_y_odd_transpose(&held[f - 4], j, &scales)),
+                    }
+                })
+                .collect()
+        });
+        held = next;
+    }
+    held
+}
+
+/// Vectors over `GF(2^64)` in echelon form, in the order they were added: `rows[i]` is zero
+/// before its pivot `pivots[i]`, one there, and zero at the pivots of the rows before it.
+#[derive(Default)]
+struct Echelon {
+    rows: Vec<Vec<GF2_64>>,
+    pivots: Vec<usize>,
+}
+
+impl Echelon {
+    fn rank(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// `v` less its components on `rows[from..]`.
+    fn reduce(&self, from: usize, v: &mut [GF2_64]) {
+        for (row, &c) in self.rows[from..].iter().zip(&self.pivots[from..]) {
+            let f = v[c];
+            if f != GF2_64::ZERO {
+                v[c..].iter_mut().zip(&row[c..]).for_each(|(a, &b)| *a ^= f * b);
+            }
+        }
+    }
+
+    /// Add the vectors of `batch` to the span; how many were outside it. Each is reduced by the
+    /// rows there are on its own, then by the rows the batch adds, in turn.
+    fn extend(&mut self, mut batch: Vec<Vec<GF2_64>>) -> usize {
+        let before = self.rank();
+        let this = &*self;
+        par::for_each_chunk_mut(&mut batch, 1, |_, part| part.iter_mut().for_each(|v| this.reduce(0, v)));
+        for mut v in batch {
+            self.reduce(before, &mut v);
+            if let Some(c) = v.iter().position(|&x| x != GF2_64::ZERO) {
+                let inv = v[c].inverse();
+                v[c..].iter_mut().for_each(|x| *x = *x * inv);
+                self.rows.push(v);
+                self.pivots.push(c);
+            }
+        }
+        self.rank() - before
+    }
+}
+
+/// The tables [`UniformPlan::general_position`] works with at the coins of one opening: uniform
+/// rows `sigma_v V w^e` on a power of two of columns, `sigma` a syzygy of the rows' pencil. They have
+/// zero opened fibers and leave the polynomial after the first stage at zero
+/// (`the_family_is_in_the_kernel_and_its_views_are_the_first_stage`).
+pub(super) struct Family {
+    /// The uniform rows' weights `(c_v0, c_v1)` in the polynomial after the stage.
+    pub(super) weights: Vec<(BinExt, BinExt)>,
+    /// Generators of the syzygies of the pencil `(c_v0 + c_v1 w)_v` up to the degree bound:
+    /// `(sigma, d)`, `sigma[e J + v]` the coefficient of `w^e` in `sigma_v`, `e < d`; every
+    /// syzygy of degree below the bound is a combination of the `sigma w^a`.
+    pub(super) generators: Vec<(Vec<GF2_64>, usize)>,
+    /// `vw[i] = V w^i` as coefficients (one a column), `V = prod_o (w - w_o)` over the opened fibers.
+    pub(super) vw: Vec<Vec<GF2_64>>,
+    /// The members `sigma V w^e`, `(generator, e)`, in the order the check takes them.
+    pub(super) members: Vec<(usize, usize)>,
+    /// `unit[v vw.len() + i]`: the lanes and first-stage rounds, as words, of the table with
+    /// `vw[i]` in uniform row `v`.
+    unit: Vec<Vec<GF2_64>>,
+}
+
+impl Family {
+    /// The lanes (`320` words a claim) and first-stage rounds (`20` words a round) of member
+    /// `m`: the combination of the unit rows' that its rows are.
+    pub(super) fn view(&self, m: usize) -> Vec<GF2_64> {
+        let (g, e) = self.members[m];
+        let (sigma, d) = &self.generators[g];
+        let j = self.weights.len();
+        let mut out = vec![GF2_64::ZERO; self.unit[0].len()];
+        for (at, &s) in sigma[..d * j].iter().enumerate() {
+            if s != GF2_64::ZERO {
+                let unit = &self.unit[(at % j) * self.vw.len() + e + at / j];
+                out.iter_mut().zip(unit).for_each(|(a, &b)| *a ^= s * b);
+            }
+        }
+        out
+    }
 }
 
 impl UniformPlan {
@@ -303,7 +472,7 @@ impl UniformPlan {
         let need = 320 * claims + 20 * self.f0();
         let j = self.uniform_rows;
         // The syzygies of a `5 x J` pencil in general position are generated in degrees up to
-        // `ceil(5 / (J - 5))`, `J - 5` of them independent; the check takes every syzygy of
+        // `ceil(5 / (J - 5))` by `J - 5` of them; the check takes generators of every syzygy of
         // degree below `deg`. (The constant ones alone, which exist from eleven rows on, do not
         // span the rounds: measured, `80` of `100` words at `J = 16`.)
         let per_column = j.checked_sub(5).filter(|&p| p > 0)?;
@@ -329,12 +498,41 @@ impl UniformPlan {
         rows
     }
 
-    /// Whether the coins of an opening are in general position for this layout: the two ranks of
-    /// the module's header. `claims` and `words` are the opening's (committed indices); nothing of
-    /// the table is read.
-    pub fn general_position(&self, claims: &[(Vec<BinExt>, BinExt)], words: Option<&WordClaim>, coins: &OpeningCoins) -> bool {
+    /// Generators of the syzygies of the pencil of degree below `deg`: at each bound, the
+    /// syzygies ([`null_space`] of [`Self::pencil`]) that the generators of lower bounds, times
+    /// powers of `w`, do not give.
+    fn syzygy_generators(weights: &[(BinExt, BinExt)], deg: usize) -> Vec<(Vec<GF2_64>, usize)> {
+        let j = weights.len();
+        let mut generators: Vec<(Vec<GF2_64>, usize)> = Vec::new();
+        for bound in 1..=deg {
+            let mut known = Echelon::default();
+            let shifted = generators
+                .iter()
+                .flat_map(|(sigma, d)| {
+                    (0..=bound - d).map(move |a| {
+                        let mut v = vec![GF2_64::ZERO; j * bound];
+                        v[a * j..(a + d) * j].copy_from_slice(&sigma[..d * j]);
+                        v
+                    })
+                })
+                .collect();
+            known.extend(shifted);
+            for sigma in null_space(Self::pencil(weights, bound), j * bound) {
+                if known.extend(vec![sigma.clone()]) == 1 {
+                    generators.push((sigma, bound));
+                }
+            }
+        }
+        generators
+    }
+
+    /// The check's tables at the coins of an opening ([`Family`]); `None` when the layout has no
+    /// room for them, or the rows' pencil does not reach every polynomial at the least degree
+    /// bound (step 2 of the module's header), or it has no syzygy. `claims` and `words` are the
+    /// opening's (committed indices).
+    pub(super) fn family(&self, claims: &[(Vec<BinExt>, BinExt)], words: Option<&WordClaim>, coins: &OpeningCoins) -> Option<Family> {
         let (f0, j, rows) = (self.f0(), self.uniform_rows, self.rows());
-        let Some((deg, multiples, col_bits)) = self.check_shape(claims.len(), coins.queries.len()) else { return false };
+        let (deg, multiples, col_bits) = self.check_shape(claims.len(), coins.queries.len())?;
         let folds = &coins.folds[..f0];
         let subs = self.params.subspaces(self.params.word_vars + 1);
         let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
@@ -369,14 +567,14 @@ impl UniformPlan {
         let n0 = 5usize.div_ceil(j - 5);
         let mut reach = Self::pencil(&weights, n0);
         if eliminate(&mut reach, j * n0).len() != 5 * (n0 + 1) {
-            return false;
+            return None;
         }
+        let generators = Self::syzygy_generators(&weights, deg);
+        if generators.is_empty() {
+            return None;
+        }
+        let members = (0..multiples).flat_map(|e| (0..generators.len()).map(move |g| (g, e))).collect();
 
-        // Step 3: the syzygies of degree below `deg`, times `V w^e`.
-        let syzygies = null_space(Self::pencil(&weights, deg), j * deg);
-        if syzygies.is_empty() {
-            return false;
-        }
         let cols = 1usize << col_bits;
         let scales = subs.times_y_scales(f0, col_bits);
         let times_w = |p: &[GF2_64]| -> Vec<GF2_64> {
@@ -384,7 +582,7 @@ impl UniformPlan {
             debug_assert_eq!(times_y_high(&lifted, &scales), BinExt::ZERO, "the product stays below the last column");
             times_y(&lifted, &scales).iter().map(|e| e.0[0]).collect()
         };
-        // `vw[e] = V(w) w^e`, `V = prod_o (w - w_o)` over the opened fibers.
+        // `vw[i] = V(w) w^i`, `V = prod_o (w - w_o)` over the opened fibers.
         let mut v = vec![GF2_64::ZERO; cols];
         v[0] = GF2_64::ONE;
         for &o in &coins.queries {
@@ -397,34 +595,53 @@ impl UniformPlan {
             let next = times_w(vw.last().unwrap());
             vw.push(next);
         }
-        let monos = monos_of(col_bits);
-        let need = 320 * claims.len() + 20 * f0;
-        let columns: Vec<Vec<GF2_64>> = par::map_range(syzygies.len() * multiples, 1, |i| {
-            let (sigma, e) = (&syzygies[i / multiples], i % multiples);
-            let mut table = vec![GF2_64::ZERO; cols << f0];
-            for d in 0..deg {
-                for v in 0..j {
-                    let s = sigma[d * j + v];
-                    if s != GF2_64::ZERO {
-                        let u = rows - j + v;
-                        vw[e + d].iter().enumerate().for_each(|(c, &x)| table[(c << f0) | u] ^= s * x);
-                    }
+
+        // The view of `vw[i]` in uniform row `v`. Its lanes at a claim's point are those of the
+        // column vector at the point's column coordinates, times the row's monomial.
+        let mut unit: Vec<Vec<GF2_64>> = vec![Vec::with_capacity(320 * claims.len() + 20 * f0); j * vw.len()];
+        for (z, _) in claims {
+            let columns = StreamingEq::new_monomial(&z[6 + f0..6 + f0 + col_bits]);
+            let lanes: Vec<[BinExt; 64]> = vw.iter().map(|p| lane_evals_by(cols, 1, |c| p[c].0, &columns)[0]).collect();
+            for (v, into) in unit.chunks_exact_mut(vw.len()).enumerate() {
+                let u = rows - j + v;
+                let row = (0..f0).filter(|t| (u >> t) & 1 == 1).fold(BinExt::ONE, |acc, t| acc * z[6 + t]);
+                for (out, s) in into.iter_mut().zip(&lanes) {
+                    out.extend(pack_lanes(&s.map(|x| x * row)));
                 }
             }
-            let (rounds, poly) = first_stage(&table, &monos, &phi, dual.as_ref(), folds, &subs);
-            debug_assert!(poly.iter().all(|&x| x == BinExt::ZERO), "a syzygy times V leaves the stage's polynomial alone");
-            let mut out = Vec::with_capacity(need);
-            for (z, _) in claims {
-                out.extend(lane_words(&table, &z[6..6 + f0 + col_bits]));
-            }
-            out.extend(limbs(rounds.as_flattened()));
-            out
+        }
+        // Its rounds: the stage's transpose on the uniform rows, against `vw[i]`, whose
+        // coefficients end at its degree.
+        let (weight, _) = first_round(&vec![GF2_64::ZERO; cols << f0], &monos_of(col_bits), &phi, &subs.times_y_scales(1, f0 + col_bits - 1), dual.as_ref());
+        let on_rows = stage_rounds_transpose(weight, folds, &subs, j * cols, |i| ((i % cols) << f0) | (rows - j + i / cols));
+        let rounds: Vec<Vec<GF2_64>> = par::map_range(unit.len(), 1, |at| {
+            let (v, i) = (at / vw.len(), at % vw.len());
+            let len = (coins.queries.len() + i + 1).min(cols);
+            on_rows.iter().flat_map(|b| dot_gf64(&b[v * cols..v * cols + len], &vw[i][..len]).0).collect()
         });
-        // The sum-check ties the lanes and rounds to the stage's polynomial by one relation (its
-        // claim after the stage is a function of that polynomial), so on tables that leave the
-        // polynomial and the word claim alone they span `need - 5` words at most, and these tables
-        // have to span all of that.
-        let mut by_view: Vec<Vec<GF2_64>> = (0..need).map(|r| columns.iter().map(|c| c[r]).collect()).collect();
-        eliminate(&mut by_view, columns.len()).len() == need - 5
+        unit.iter_mut().zip(rounds).for_each(|(u, r)| u.extend(r));
+        Some(Family { weights, generators, vw, members, unit })
+    }
+
+    /// Whether the coins of an opening are in general position for this layout: the two ranks of
+    /// the module's header. `claims` and `words` are the opening's (committed indices); nothing of
+    /// the table is read.
+    pub fn general_position(&self, claims: &[(Vec<BinExt>, BinExt)], words: Option<&WordClaim>, coins: &OpeningCoins) -> bool {
+        let Some(family) = self.family(claims, words, coins) else { return false };
+        // The sum-check ties the lanes and rounds to the stage's polynomial by one relation: its
+        // claim after the stage is a function of that polynomial, and it is a combination of the
+        // lanes and rounds in which the last round's `c0` has coefficient one, so the relation is
+        // five independent words. On tables that leave the polynomial and the word claim alone
+        // the lanes and rounds span `need - 5` words at most, and the family has to span all of that.
+        let need = 320 * claims.len() + 20 * self.f0();
+        let mut span = Echelon::default();
+        let members: Vec<usize> = (0..family.members.len()).collect();
+        for batch in members.chunks(64) {
+            span.extend(par::map_range(batch.len(), 1, |i| family.view(batch[i])));
+            if span.rank() >= need - 5 {
+                return span.rank() == need - 5;
+            }
+        }
+        false
     }
 }

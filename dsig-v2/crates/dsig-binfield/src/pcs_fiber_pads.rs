@@ -648,14 +648,169 @@ fn the_general_position_check_refuses_degenerate_coins_and_short_layouts() {
     assert!(!plan(8).general_position(&claims, None, &oc), "eight rows of 128 words");
 }
 
-/// A plan-table size end to end: a `2^21`-bit table with 8 and with 16 uniform rows of 32, one
-/// evaluation claim and a word claim on data words. The opening passes its own check and
-/// verifies, a false value is refused, and the proof is the transparent opening's proof of that
-/// size up to which fibers the queries opened.
+/// The lanes (as the verifier's words) and the first-stage rounds of the coefficients `coeffs`
+/// (`2^(f0 + c)` of them) at an opening's coins, and the polynomial after the stage, by the
+/// opening's own prover functions.
+fn forward_view(
+    plan: &uniform::UniformPlan,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    coins: &OpeningCoins,
+    coeffs: &[GF2_64],
+) -> (Vec<GF2_64>, Vec<BinExt>) {
+    let vars = coeffs.len().trailing_zeros() as usize;
+    let subs = plan.params.subspaces(plan.params.word_vars + 1);
+    let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
+    let mut power = BinExt::ONE;
+    let monos: Vec<(StreamingEq, BinExt)> = claims
+        .iter()
+        .map(|(z, _)| {
+            let m = (StreamingEq::new_monomial(&z[6..6 + vars]), power);
+            power *= coins.eta;
+            m
+        })
+        .collect();
+    let dual = words.map(|w| w.dual(power));
+    let (rounds, poly) = uniform::first_stage(coeffs, &monos, &phi, dual.as_ref(), &coins.folds[..plan.f0()], &subs);
+    let mut out = Vec::new();
+    for (z, _) in claims {
+        let lanes = lane_evals_by(coeffs.len(), 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..6 + vars]))[0];
+        out.extend((0..320).map(|k| GF2_64((0..64).fold(0u64, |ck, u| ck | (lanes[u].bit(k) << u)))));
+    }
+    out.extend(rounds.iter().flatten().flat_map(|e| e.0));
+    (out, poly)
+}
+
+/// Random coins of an opening of `plan` with `claims` claims (points in committed order), a word
+/// claim on words of the data rows or none, and `opened` distinct opened fibers.
+fn random_opening(plan: &uniform::UniformPlan, claims: usize, with_words: bool, opened: usize, rng: &mut SplitMix64) -> (Vec<(Vec<BinExt>, BinExt)>, Option<WordClaim>, OpeningCoins) {
+    let k = plan.params.word_vars;
+    let fiber_bits = k + plan.params.log_inv_rate - plan.f0();
+    let claims: Vec<(Vec<BinExt>, BinExt)> = (0..claims).map(|_| ((0..k + 6).map(|_| rand_ext(rng)).collect(), BinExt::ZERO)).collect();
+    let words = with_words.then(|| {
+        let terms = (0..64).map(|i| (plan.code_index(i + (1 << plan.pad_bits)), rand_ext(rng))).collect();
+        WordClaim { terms, value: BinExt::ZERO }
+    });
+    let mut queries: Vec<usize> = Vec::new();
+    while queries.len() < opened {
+        let q = (rng.next_u64() as usize) & ((1 << fiber_bits) - 1);
+        if !queries.contains(&q) {
+            queries.push(q);
+        }
+    }
+    queries.sort_unstable();
+    let coins = OpeningCoins {
+        eta: rand_ext(rng),
+        ring_alpha: rand_ext(rng),
+        folds: (0..plan.params.total_folds()).map(|_| (rand_ext(rng), rand_ext(rng))).collect(),
+        queries,
+    };
+    (claims, words, coins)
+}
+
+/// The transpose of the first stage ([`uniform::stage_rounds_transpose`]) against the stage
+/// itself, on dense random tables: every round message of [`uniform::first_stage`] is the inner
+/// product of its functional with the coefficients, with one, two and three claims, with and
+/// without a word claim's weight, at several sizes.
 #[test]
-fn a_table_with_uniform_words_opens_and_verifies_at_a_plan_size() {
-    for uniform_rows in [8usize, 16] {
-        let plan = uniform::UniformPlan::new(21, BinTarget::Classical128, uniform_rows).unwrap();
+fn the_transposed_rounds_are_the_rounds_of_the_first_stage() {
+    let sh = Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 };
+    let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: 9, pad_bits: sh.s };
+    let subs = plan.params.subspaces(sh.k + 1);
+    let mut rng = SplitMix64::new(0x7a);
+    for (n_claims, with_words, vars) in [(1usize, false, 5usize), (1, true, 8), (2, false, 9), (3, true, 11)] {
+        let (claims, words, coins) = random_opening(&plan, n_claims, with_words, 6, &mut rng);
+        let coeffs: Vec<GF2_64> = (0..1usize << vars).map(|_| GF2_64(rng.next_u64())).collect();
+        let (view, _) = forward_view(&plan, &claims, words.as_ref(), &coins, &coeffs);
+        let rounds = &view[320 * n_claims..];
+        assert_eq!(rounds.len(), 20 * sh.f0);
+
+        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
+        let mut power = BinExt::ONE;
+        let monos: Vec<(StreamingEq, BinExt)> = claims
+            .iter()
+            .map(|(z, _)| {
+                let m = (StreamingEq::new_monomial(&z[6..6 + vars]), power);
+                power *= coins.eta;
+                m
+            })
+            .collect();
+        let dual = words.as_ref().map(|w| w.dual(power));
+        let (weight, _) = first_round(&vec![GF2_64::ZERO; coeffs.len()], &monos, &phi, &subs.times_y_scales(1, vars - 1), dual.as_ref());
+        let functionals = uniform::stage_rounds_transpose(weight, &coins.folds[..sh.f0], &subs, coeffs.len(), |i| i);
+        assert_eq!(functionals.len(), 4 * sh.f0);
+        for (f, b) in functionals.iter().enumerate() {
+            assert_eq!(dot_gf64(b, &coeffs).0, rounds[5 * f..5 * f + 5], "round {}, message {}, {n_claims} claims, 2^{vars} coefficients", f / 4, f % 4);
+        }
+    }
+}
+
+/// The check's family ([`uniform::Family`]) member by member, against the opening's own functions:
+/// each table `sigma_v V w^e` on the uniform rows leaves the polynomial after the first stage at
+/// zero and has the lanes and rounds the check computes for it without running the stage on it;
+/// and, on a sample, as a table of the full size it has zero opened fibers (by the code's
+/// symbols, [`symbol_weights`]) and the same lanes and rounds (the check works on the first
+/// columns only, which is exact because a member's degree is two below their count).
+#[test]
+fn the_family_is_in_the_kernel_and_its_views_are_the_first_stage() {
+    for (sh, masks, n_claims, with_words, seed) in [
+        (Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 }, 9usize, 1usize, false, 41u64),
+        (Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 }, 10, 1, true, 42),
+        (Shape { k: 12, log_inv_rate: 2, f0: 4, s: 3 }, 11, 2, true, 43),
+    ] {
+        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let mut rng = SplitMix64::new(seed);
+        let (claims, words, coins) = random_opening(&plan, n_claims, with_words, 6, &mut rng);
+        let family = plan.family(&claims, words.as_ref(), &coins).expect("general position");
+        assert_eq!(family.generators.len(), masks - 5, "one generator a row beyond five");
+        let cols = family.vw[0].len();
+        let subs = sh.subspaces();
+        let fw = fiber_weights(&sh, &subs, Domain::Coset, &coins.queries);
+        let unused = Coins::random(&sh, &mut rng);
+        let need = 320 * n_claims + 20 * sh.f0;
+        let mut views = Vec::new();
+        for (m, &(g, e)) in family.members.iter().enumerate() {
+            let (sigma, d) = &family.generators[g];
+            let mut coeffs = vec![GF2_64::ZERO; cols << sh.f0];
+            for (at, &s) in sigma[..d * masks].iter().enumerate() {
+                let u = sh.rows() - masks + at % masks;
+                family.vw[e + at / masks].iter().enumerate().for_each(|(c, &x)| coeffs[(c << sh.f0) | u] ^= s * x);
+            }
+            assert!(coeffs.iter().any(|&x| x != GF2_64::ZERO));
+            let (view, poly) = forward_view(&plan, &claims, words.as_ref(), &coins, &coeffs);
+            assert!(poly.iter().all(|&x| x == BinExt::ZERO), "member {m}: the polynomial after the stage");
+            assert_eq!(family.view(m), view, "member {m}: lanes and rounds");
+            if m % 29 == 0 {
+                let mut full = vec![GF2_64::ZERO; 1 << sh.k];
+                full[..coeffs.len()].copy_from_slice(&coeffs);
+                let (full_view, full_poly) = forward_view(&plan, &claims, words.as_ref(), &coins, &full);
+                assert!(full_poly.iter().all(|&x| x == BinExt::ZERO), "member {m}: the polynomial after the stage, full size");
+                assert_eq!(full_view, view, "member {m}: lanes and rounds, full size");
+                // The table's words from its coefficients (the transform is its own inverse).
+                mobius_gf64(&mut full);
+                let table: Vec<u64> = full.iter().map(|x| x.0).collect();
+                assert!(view_of_fibers(&sh, &subs, &unused, &fw, &table).iter().all(|&x| x == GF2_64::ZERO), "member {m}: the opened fibers");
+            }
+            views.push(view);
+        }
+        assert_eq!(rank(&views), need - 5, "the family's lanes and rounds span all they can");
+        assert!(plan.general_position(&claims, words.as_ref(), &coins));
+    }
+}
+
+fn view_of_fibers(sh: &Shape, subs: &Subspaces, coins: &Coins, fibers: &[Vec<GF2_64>], table: &[u64]) -> Vec<GF2_64> {
+    view(sh, subs, coins, fibers, FIBERS, table)
+}
+
+/// A table of `2^bits` bits with `uniform_rows` uniform rows end to end, one evaluation claim
+/// and a word claim on data words: the opening passes its own check and verifies, a false value
+/// is refused, a prover whose committed table does not satisfy the word claim (it runs the
+/// sum-check on a table that does and opens the committed one) is refused by the query phase,
+/// and the proof's bytes are the transparent opening's of that size, part by part, up to which
+/// fibers the queries opened.
+fn uniform_round_trip(bits: usize, uniform_rows: usize) {
+    {
+        let plan = uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap();
         let k = plan.params.word_vars;
         let mut rng = SplitMix64::new(0x21 + uniform_rows as u64);
         let data: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
@@ -679,55 +834,129 @@ fn a_table_with_uniform_words_opens_and_verifies_at_a_plan_size() {
         let mut bad = words.clone();
         bad.value ^= BinExt::ONE;
         assert_eq!(plan.verify(&commitment, &claims, Some(&bad), &proof, &mut BinTranscript::new(b"uniform")), Err(BinPcsError::Sumcheck));
-        let transparent = BinPcsParams::for_target(21, BinTarget::Classical128).unwrap();
-        let expected = transparent.expected_proof_bytes(1).total();
+
+        // The committed table does not satisfy the claim: `lie` differs from it in one data word
+        // the claim reads, the claims are true of `lie`, and the code and tree opened are the
+        // committed table's.
+        let mut lie = full.clone();
+        lie[words.terms[0].0] ^= 1;
+        let mut seed = SplitMix64::new(0xabc);
+        let (_, lie_state) = plan.commit(&lie, || seed.next_u64());
+        let forged_state = BinProverState {
+            params: plan.params.clone(),
+            commitment: commitment.clone(),
+            coeffs: lie_state.coeffs,
+            code0: state.code0.clone(),
+            tree0: crate::merkle::tree_of_gf64_fibers(&state.code0, plan.rows()),
+        };
+        let lie_claims = vec![(z.clone(), crate::poly::mle_eval_bits(&lie, &z))];
+        let lie_words = WordClaim { value: words.terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(lie[i]))), terms: words.terms.clone() };
+        assert_ne!(lie_words.value, words.value);
+        let forged = plan.open(&forged_state, &lie_claims, Some(&lie_words), &mut BinTranscript::new(b"uniform")).expect("general position");
+        assert_eq!(
+            plan.verify(&commitment, &lie_claims, Some(&lie_words), &forged, &mut BinTranscript::new(b"uniform")),
+            Err(BinPcsError::FinalPoly),
+            "the committed code is not the code of the table the sum-check ran on"
+        );
+
+        let transparent = BinPcsParams::for_target(bits, BinTarget::Classical128).unwrap();
+        let expected = transparent.expected_proof_bytes(1);
+        let parts = plan.params.proof_bytes(1, &OpenedCounts::of(&plan.params, &proof), proof.pow_nonce != 0);
         let bytes = proof.to_bytes().len() as f64;
-        assert!((bytes - expected).abs() < 0.05 * expected, "{bytes} B against {expected} B expected of the transparent opening");
+        assert_eq!(parts.total(), bytes);
+        assert_eq!((parts.framing, parts.lane_evals, parts.sumcheck, parts.inner_roots, parts.final_coeffs), (expected.framing, expected.lane_evals, expected.sumcheck, expected.inner_roots, expected.final_coeffs));
+        assert!((bytes - expected.total()).abs() < 0.05 * expected.total(), "{bytes} B against {} B expected of the transparent opening", expected.total());
         eprintln!(
-            "2^21 bits, {uniform_rows} uniform rows of {}: data {} of {} words ({:.1}%), proof {} B (transparent expected {:.0} B)",
+            "2^{bits} bits, {uniform_rows} uniform rows of {}: data {} of {} words ({:.1}%), proof {} B (transparent expected {:.0} B)\n  parts {parts:?}",
             plan.rows(),
             plan.data_words(),
             1usize << k,
             100.0 * plan.data_words() as f64 / (1usize << k) as f64,
             proof.to_bytes().len(),
-            expected
+            expected.total()
         );
     }
 }
 
+/// [`uniform_round_trip`] at a plan-table size, `2^21` bits with 8 and with 16 uniform rows of 32.
+#[test]
+fn a_table_with_uniform_words_opens_and_verifies_at_a_plan_size() {
+    uniform_round_trip(21, 8);
+    uniform_round_trip(21, 16);
+}
+
+/// [`uniform_round_trip`] at the sizes of `tree 13`'s table and the one below it, `2^27` and
+/// `2^26` bits with 8 and with 16 uniform rows of 64 (`ROUND_TRIP_BITS` for one size alone).
+#[test]
+#[ignore = "a quarter of a gigabyte of code and four commits a size; run by name"]
+fn a_table_with_uniform_words_opens_and_verifies_at_the_sizes_of_tree_13() {
+    let sizes: Vec<usize> = std::env::var("ROUND_TRIP_BITS").ok().and_then(|v| v.parse().ok()).map_or(vec![26, 27], |b| vec![b]);
+    for bits in sizes {
+        uniform_round_trip(bits, 8);
+        uniform_round_trip(bits, 16);
+    }
+}
+
+/// How many of `trials` draws of an opening's coins fail the check, and the mean milliseconds of
+/// one check. `opened` distinct fibers, or what `plan.params.queries` samples with replacement
+/// leave.
+fn failures_at_random_coins(plan: &uniform::UniformPlan, n_claims: usize, with_words: bool, opened: Option<usize>, trials: usize, rng: &mut SplitMix64) -> (usize, f64) {
+    let fiber_bits = plan.params.word_vars + plan.params.log_inv_rate - plan.f0();
+    let (mut failures, mut millis) = (0usize, 0.0f64);
+    for _ in 0..trials {
+        let (claims, words, mut coins) = random_opening(plan, n_claims, with_words, opened.unwrap_or(0), rng);
+        if opened.is_none() {
+            coins.queries = (0..plan.params.queries).map(|_| (rng.next_u64() as usize) & ((1 << fiber_bits) - 1)).collect();
+            coins.queries.sort_unstable();
+            coins.queries.dedup();
+        }
+        let start = std::time::Instant::now();
+        let ok = plan.general_position(&claims, words.as_ref(), &coins);
+        millis += start.elapsed().as_secs_f64() * 1e3;
+        failures += !ok as usize;
+    }
+    (failures, millis / trials.max(1) as f64)
+}
+
+fn env_or(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
 /// How often the check fails at random coins, at a plan-table size: `ROUTE_I_TRIALS` trials
 /// (default 20) for 8 and for 16 uniform rows of a `2^bits`-bit table (`ROUTE_I_BITS`, default 21),
-/// each with fresh coins and query positions. Prints the count and the time of one check.
+/// one claim and a word claim, each with fresh coins and query positions. Prints the count and
+/// the time of one check.
 #[test]
 #[ignore = "a measurement; run by name"]
 fn route_i_failure_rate_at_random_coins() {
-    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-    let (trials, bits) = (env("ROUTE_I_TRIALS", 20), env("ROUTE_I_BITS", 21));
+    let (trials, bits) = (env_or("ROUTE_I_TRIALS", 20), env_or("ROUTE_I_BITS", 21));
     for uniform_rows in [8usize, 16] {
         let plan = uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap();
-        let k = plan.params.word_vars;
-        let fiber_bits = k + plan.params.log_inv_rate - plan.f0();
         let mut rng = SplitMix64::new(0x5eed + uniform_rows as u64);
+        let (failures, millis) = failures_at_random_coins(&plan, 1, true, None, trials, &mut rng);
+        eprintln!("route (i), 2^{bits} bits, {uniform_rows} uniform rows: {failures} failures in {trials} trials, {millis:.1} ms a check");
+        assert_eq!(failures, 0);
+    }
+}
+
+/// The same count at small shapes (`2^17` and `2^18` bits, one stage of fold 4, nine to eleven
+/// uniform rows of sixteen, one to eight opened fibers, one or two claims, with and without a
+/// word claim): `ROUTE_I_TRIALS` trials each (default 1000).
+#[test]
+#[ignore = "a measurement; run by name"]
+fn route_i_failure_rate_at_small_shapes() {
+    let trials = env_or("ROUTE_I_TRIALS", 1000);
+    for (k, masks, n_claims, with_words) in [(11usize, 9usize, 1usize, false), (11, 10, 1, true), (12, 11, 2, true)] {
+        let sh = Shape { k, log_inv_rate: 2, f0: 4, s: 3 };
+        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let mut rng = SplitMix64::new(0x51a11 + masks as u64);
         let (mut failures, mut millis) = (0usize, 0.0f64);
-        for _ in 0..trials {
-            let z: Vec<BinExt> = (0..k + 6).map(|_| rand_ext(&mut rng)).collect();
-            let mut queries: Vec<usize> = (0..plan.params.queries).map(|_| (rng.next_u64() as usize) & ((1 << fiber_bits) - 1)).collect();
-            queries.sort_unstable();
-            queries.dedup();
-            let oc = OpeningCoins {
-                eta: rand_ext(&mut rng),
-                ring_alpha: rand_ext(&mut rng),
-                folds: (0..plan.params.total_folds()).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect(),
-                queries,
-            };
-            let terms: Vec<(usize, BinExt)> = (0..64).map(|i| (plan.code_index(i + (1 << plan.pad_bits)), rand_ext(&mut rng))).collect();
-            let words = WordClaim { terms, value: BinExt::ZERO };
-            let start = std::time::Instant::now();
-            let ok = plan.general_position(&[(plan.code_point(&z), BinExt::ZERO)], Some(&words), &oc);
-            millis += start.elapsed().as_secs_f64() * 1e3;
-            failures += !ok as usize;
+        for opened in 1..=8 {
+            let (f, ms) = failures_at_random_coins(&plan, n_claims, with_words, Some(opened), trials / 8, &mut rng);
+            failures += f;
+            millis += ms / 8.0;
         }
-        eprintln!("route (i), 2^{bits} bits, {uniform_rows} uniform rows: {failures} failures in {trials} trials, {:.0} ms a check", millis / trials as f64);
+        eprintln!("route (i), 2^{} bits, {masks} uniform rows of 16, {n_claims} claims, word claim {with_words}: {failures} failures in {} trials, {millis:.1} ms a check", k + 6, 8 * (trials / 8));
         assert_eq!(failures, 0);
     }
 }
