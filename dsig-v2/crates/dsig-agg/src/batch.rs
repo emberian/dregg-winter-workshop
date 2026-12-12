@@ -78,7 +78,7 @@ mod tests {
         let binding = env.binding_digest();
 
         let mut t = BinTranscript::new(b"dsig-v2/sphincs-keccak-batch/v1");
-        t.absorb_digest(b"envelope-binding", &binding);
+        t.absorb_app_digest(b"envelope-binding", &binding);
         let (_, batch_proof) =
             prove_committed(Variant::Keccak24, &inputs, BinTarget::Qrom128, &mut t).map_err(|_| BatchError::GkrPcs)?;
         debug_assert_eq!(batch_proof.commitment.root, comm.root);
@@ -102,7 +102,7 @@ mod tests {
             };
             let expected_comm = BinCommitment { root: *boundary_root };
             let mut t = BinTranscript::new(b"dsig-v2/sphincs-keccak-batch/v1");
-            t.absorb_digest(b"envelope-binding", binding);
+            t.absorb_app_digest(b"envelope-binding", binding);
             verify_committed(Variant::Keccak24, count, &expected_comm, &bp, &mut t).is_ok()
         })
         .map_err(BatchError::Envelope)
@@ -167,7 +167,7 @@ mod tests {
         if let EnvelopeClaim::SphincsBatch { boundary_root, entries } = &env.claim {
             let count = (entries.len() * VERIFY_PERMUTATIONS).next_power_of_two().max(4);
             let mut t = BinTranscript::new(b"dsig-v2/sphincs-keccak-batch/v1");
-            t.absorb_digest(b"envelope-binding", &env.binding_digest());
+            t.absorb_app_digest(b"envelope-binding", &env.binding_digest());
             verify_committed(Variant::Keccak24, count, &BinCommitment { root: *boundary_root }, &bp, &mut t)
                 .expect("direct verify_committed");
             assert_eq!(BatchCommitProof::from_bytes(&env.proof_bytes).as_ref(), Some(&bp));

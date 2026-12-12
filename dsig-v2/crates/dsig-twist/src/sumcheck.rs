@@ -13,7 +13,7 @@ pub(crate) type E = BinExt;
 /// Absorb a round message, draw the round challenge, and return it with the next claim.
 /// `None` if the message is empty.
 pub(crate) fn round_step(t: &mut BinTranscript, label: &[u8], msg: &[E], claim: E) -> Option<(E, E)> {
-    let (next, r) = sumcheck::verifier_round(t.inner_mut(), label, claim, msg, msg.len())?;
+    let (next, r) = sumcheck::verifier_round(t, label, claim, msg, msg.len())?;
     Some((r, next))
 }
 

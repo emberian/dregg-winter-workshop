@@ -353,7 +353,7 @@ fn check_params(params: &TwistParams) -> Result<(), TwistError> {
 }
 
 fn bind_zk_statement(params: &TwistParams, init: &Init, t: &mut BinTranscript) {
-    t.absorb(b"twist/variant", b"zero-knowledge, one-bit digits");
+    t.absorb_header(b"twist/variant", b"zero-knowledge, one-bit digits");
     bind_statement(params, init, t);
 }
 
@@ -1093,10 +1093,9 @@ impl ZkContinuationProof {
 }
 
 fn bind_zk_continuation_statement(params: &TwistParams, init: &Init, final_root: UmemRoot, t: &mut BinTranscript) {
-    t.absorb(b"twist/variant", b"zero-knowledge-continuation, one-bit digits");
+    t.absorb_header(b"twist/variant", b"zero-knowledge-continuation, one-bit digits");
     bind_statement(params, init, t);
-    t.absorb(b"twist/final-committed", &[final_root.tag()]);
-    t.absorb(b"twist/final-root", final_root.as_bytes());
+    final_root.absorb(t, b"twist/final-committed", b"twist/final-root");
 }
 
 fn zk_continuation_claims(

@@ -539,15 +539,54 @@ fn aligned_hash(kind: HashSpongeKind, ins: &[u64]) -> Vec<u64> {
 
 /// A region's field system (Lean `CompiledSemRegion.bx`, `BXPR`): its `2^slot_vars` slots are the
 /// lane words `slot_base + 8 s ..` (five limbs, three zero words), an aligned block of the lane.
+///
+/// Such a lane's data is two ranges, the body `0 .. body_words` and the limbs of the slots
+/// `0 .. live_slots`: the words between the body and the block, a slot's three tail words and the
+/// slots past `live_slots` are named by nothing and hold zero in every lane. The plain table
+/// commits the two ranges, each up to a cut ([`FieldBlock::committed_ranges`],
+/// [`SemVmProgram::build_plain_layout`]), and nothing else of the lane.
 #[derive(Clone, Debug)]
 pub struct FieldBlock {
     pub slot_base: usize,
     pub system: BinExtSystem,
+    /// One past the last word below `slot_base` that a word row, the record, an effect or a port
+    /// names.
+    pub body_words: usize,
+    /// One past the last slot that a field row names or one of whose limbs a word row, the
+    /// record, an effect or a port names.
+    pub live_slots: usize,
 }
+
+/// The limbs of a `GF(2^320)` element: the live words of its slot of [`SLOT_WORD_STRIDE`].
+const SLOT_LIMBS: usize = 5;
+
+/// Where a live range `0 .. n` inside `0 .. limit` is cut with at most `digits` binary digits: the
+/// least such extent that holds it, or `limit` if that lies past it. A cut costs one piece per
+/// digit, times the covers of the segment's other axes, and every piece costs the claim batch's
+/// verifier its weight in each claim on the segment; two digits commit less than a third more
+/// than the range, and `usize::MAX` digits the range itself.
+fn cut_extent(n: usize, limit: usize, digits: usize) -> usize {
+    let mut m = n;
+    while m.count_ones() as usize > digits {
+        m += m & m.wrapping_neg();
+    }
+    m.min(limit)
+}
+
+/// The cuts [`SemVmProgram::build_plain_layout`] tries, coarsest first: binary digits per range.
+const CUT_DIGITS: [usize; 3] = [2, 3, usize::MAX];
 
 impl FieldBlock {
     fn block_words(&self) -> usize {
         self.system.num_slots() * SLOT_WORD_STRIDE
+    }
+
+    /// What the plain table commits of a lane when its ranges are cut with at most `digits`
+    /// binary digits: the words `0 .. .0` and the limbs of the slots `0 .. .1`. A word inside a
+    /// cut that nothing names is committed and unconstrained, as every unnamed word of a lane
+    /// without a field block is.
+    pub fn committed_ranges(&self, digits: usize) -> (usize, usize) {
+        (cut_extent(self.body_words, self.slot_base, digits), cut_extent(self.live_slots, self.system.num_slots(), digits))
     }
 }
 
@@ -1431,11 +1470,15 @@ fn check_ports(ports: &[LinkPort], indexed: bool, cols: usize, name: &str, kind:
 /// Read a region's field block: empty `BXPR` bytes mean none (and slot base `0`, no field effect).
 /// Checks shape only: the block is aligned in the lane, and each field effect names a row whose
 /// `C` side holds its slot; its words are the slot's limbs and every other slot the row names.
+/// `named` marks the lane's words that a word row, the record, an effect other than a field row
+/// or a port names: with the field rows' slots they give the lane's live ranges, and none may be
+/// a slot's tail word or lie past the block.
 fn load_field_block(
     slot_base: usize,
     bx: &[u8],
     wc: usize,
     effects: &mut [SemEffect],
+    named: &[bool],
     name: &str,
 ) -> Result<Option<FieldBlock>, SemVmError> {
     let bad = |what: &str| SemVmError::InvalidProgram(format!("region '{name}': {what}"));
@@ -1446,10 +1489,21 @@ fn load_field_block(
         return Ok(None);
     }
     let system = BinExtSystem::from_bytes(bx).ok_or(SemVmError::Codec)?;
-    let fb = FieldBlock { slot_base, system };
+    let mut fb = FieldBlock { slot_base, body_words: 0, live_slots: 0, system };
     let bw = fb.block_words();
     if !slot_base.is_multiple_of(bw) || slot_base + bw > wc {
         return Err(bad("slot block not aligned inside the lane"));
+    }
+    let block = slot_base..slot_base + bw;
+    if named[block.end..].contains(&true) || block.clone().any(|w| named[w] && (w - slot_base) % SLOT_WORD_STRIDE >= SLOT_LIMBS) {
+        return Err(bad("a word past the slot block or in a slot's tail is named"));
+    }
+    fb.body_words = named[..slot_base].iter().rposition(|&n| n).map_or(0, |w| w + 1);
+    let row_slots = fb.system.terms.iter().map(|t| t.slot as usize + 1).max().unwrap_or(0);
+    let word_slots = block.rev().find(|&w| named[w]).map_or(0, |w| (w - slot_base) / SLOT_WORD_STRIDE + 1);
+    fb.live_slots = row_slots.max(word_slots).max(1);
+    if fb.live_slots > fb.system.num_slots() {
+        return Err(bad("a field row names a slot past the block"));
     }
     let limbs = |s: usize| -> [usize; 5] { core::array::from_fn(|k| slot_base + s * SLOT_WORD_STRIDE + k) };
     for eff in effects.iter_mut() {
@@ -1766,7 +1820,18 @@ impl SemVmProgram {
                 return Err(SemVmError::InvalidProgram(format!("'{name}': an aligned port of the wrong shape")));
             }
             let slot_base = rd.u32()?;
-            let field = load_field_block(slot_base, rd.bytes()?, wc, &mut effects, &name)?;
+            let named = {
+                let ports = [&exec_ports, &adj_ports, &static_ports, &arena_ports, &hash_ports, &aligned_ports];
+                let port_words = ports.into_iter().flatten().flat_map(|p| core::iter::once(p.en_word).chain(p.addr_word).chain(p.val_words.iter().copied()));
+                let effect_words =
+                    effects.iter().filter(|e| !matches!(e, SemEffect::Field { .. })).flat_map(|e| e.inputs().into_iter().chain(e.oracles()));
+                let mut named = vec![false; wc];
+                for w in system.terms.iter().map(|t| t.word_idx as usize).chain(record.iter().copied()).chain(port_words).chain(effect_words) {
+                    named[w] = true;
+                }
+                named
+            };
+            let field = load_field_block(slot_base, rd.bytes()?, wc, &mut effects, &named, &name)?;
 
             // Stage 0 knows the lane's inputs; stage `s + 1` also the oracles of effect `s`, whose
             // inputs must be solved by the end of stage `s`.
@@ -2377,7 +2442,32 @@ impl SemVmProgram {
     /// lane repeated; a pointer segment's lanes are its ports by the host's activations; the sponge
     /// is 25 live words of 32 by its hashes, the zero-message instance repeated, by the two
     /// halves; the arena its words. The entry, the multiplier and the Akita pad are whole.
+    ///
+    /// A region with a field block ([`FieldBlock`]) has lanes of two parts, each by the
+    /// activations: the body's words, and the slot block as five limbs of eight words by the live
+    /// slots at the block's index in the lane. What lies between and after them (the gap up to
+    /// the aligned block, the slots' tails, the unused slots) is in no part: it reads zero and is
+    /// not committed. The two ranges are cut ([`FieldBlock::committed_ranges`]) as coarsely as
+    /// leaves the committed table no larger than their exact extents would make it: the first of
+    /// [`CUT_DIGITS`] that does. A coarser cut is fewer pieces for a few more committed zeros;
+    /// a table twice the size is never worth them.
     fn build_plain_layout(&self, shape: &SemTraceShape) -> Result<Layout, SemVmError> {
+        let exact = self.plain_layout_cut(shape, usize::MAX)?;
+        let cuts = shape.tiles.is_some() && self.regions.iter().zip(&shape.region_lane_vars).any(|(r, lv)| lv.is_some() && r.field.is_some());
+        if cuts {
+            for digits in CUT_DIGITS {
+                let layout = self.plain_layout_cut(shape, digits)?;
+                if layout.committed_vars() == exact.committed_vars() {
+                    return Ok(layout);
+                }
+            }
+        }
+        Ok(exact)
+    }
+
+    /// [`Self::build_plain_layout`] with the field regions' ranges cut with at most `digits`
+    /// binary digits.
+    fn plain_layout_cut(&self, shape: &SemTraceShape, digits: usize) -> Result<Layout, SemVmError> {
         let entry = load_entry_system(self.root_mode, false);
         let tiles = shape.tiles.as_ref();
         // Axes of a segment of `vars` variables; whole without counts. Axes without variables drop.
@@ -2396,44 +2486,64 @@ impl SemVmProgram {
             cut(host.ptr_seg_vars(), vec![Axis::zero(pv, host.ports.len()), Axis::repeat(host.lane_vars, lanes)])
         };
         let whole = |vars: usize| -> Vec<Axis> { (vars > 6).then(|| Axis::whole(vars - 6)).into_iter().collect() };
-        let mut specs: Vec<(String, Vec<Axis>)> = vec![("entry".into(), whole(WordAndCo::segment_vars(&entry.sys)))];
+        // Each segment's parts: one, but for the lanes of a region with a field block.
+        let mut specs: Vec<(String, Vec<Vec<Axis>>)> = vec![("entry".into(), vec![whole(WordAndCo::segment_vars(&entry.sys))])];
         for (k, opt_lv) in shape.region_lane_vars.iter().enumerate() {
             if let Some(lv) = *opt_lv {
-                let sys = &self.regions[k].system;
-                let axes = vec![Axis::zero(sys.transparent_word_vars(), sys.word_count), Axis::repeat(lv, acts(k))];
-                specs.push((format!("r{k}"), cut(SimdWordAndCo::segment_vars(sys, lv), axes)?));
+                let r = &self.regions[k];
+                let sys = &r.system;
+                let (vars, wv, lanes) = (SimdWordAndCo::segment_vars(sys, lv), sys.transparent_word_vars(), Axis::repeat(lv, acts(k)));
+                let parts = match r.field.as_ref().filter(|_| tiles.is_some()) {
+                    None => vec![cut(vars, vec![Axis::zero(wv, sys.word_count), lanes])?],
+                    Some(fb) => {
+                        let (limb_vars, sv) = (SLOT_WORD_STRIDE.trailing_zeros() as usize, fb.system.slot_vars);
+                        let block_vars = wv.checked_sub(limb_vars + sv).ok_or_else(|| SemVmError::Layout(format!("r{k}: slot block larger than the lane")))?;
+                        let (body, live) = fb.committed_ranges(digits);
+                        let slots = vec![
+                            Axis::zero(limb_vars, SLOT_LIMBS),
+                            Axis::zero(sv, live),
+                            Axis::only(block_vars, fb.slot_base / fb.block_words()),
+                            lanes,
+                        ];
+                        vec![cut(vars, vec![Axis::zero(wv, body), lanes])?, cut(vars, slots)?]
+                    }
+                };
+                specs.push((format!("r{k}"), parts));
             }
         }
         if let Some(a) = shape.arena {
-            specs.push(("arena".into(), cut(6 + a.log_k, vec![Axis::zero(a.log_k, tiles.map_or(0, |c| c.arena_words))])?));
+            specs.push(("arena".into(), vec![cut(6 + a.log_k, vec![Axis::zero(a.log_k, tiles.map_or(0, |c| c.arena_words))])?]));
             for host in self.link_hosts(LinkKind::Arena, &entry, &shape.region_lane_vars) {
-                specs.push((host.ptr_seg.clone(), host_axes(&host)?));
+                specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
         if let Some(lh) = shape.hash_log_instances {
             let hashes = tiles.map_or(0, |c| c.hash_ops);
-            specs.push(("keccak".into(), cut(KeccakCo::vars(1usize << lh), vec![Axis::zero(5, 25), Axis::repeat(lh, hashes), Axis::whole(1)])?));
+            let axes = vec![Axis::zero(5, 25), Axis::repeat(lh, hashes), Axis::whole(1)];
+            specs.push(("keccak".into(), vec![cut(KeccakCo::vars(1usize << lh), axes)?]));
             for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars) {
-                specs.push((host.ptr_seg.clone(), host_axes(&host)?));
+                specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
         for w in self.exec_widths() {
             for host in self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars) {
-                specs.push((host.ptr_seg.clone(), host_axes(&host)?));
+                specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
         for c in self.companions(&shape.region_lane_vars) {
             let lanes = acts(c.region);
-            specs.push((c.seg(), cut(KeccakCo::vars(1usize << c.lane_vars), vec![Axis::zero(5, 25), Axis::repeat(c.lane_vars, lanes), Axis::whole(1)])?));
+            let axes = vec![Axis::zero(5, 25), Axis::repeat(c.lane_vars, lanes), Axis::whole(1)];
+            specs.push((c.seg(), vec![cut(KeccakCo::vars(1usize << c.lane_vars), axes)?]));
         }
         if let Some(lm) = shape.intmul_log_n {
-            specs.push(("intmul".into(), whole(IntMulCo::segment_vars(IntMulMode::General { log_n: lm }))));
+            specs.push(("intmul".into(), vec![whole(IntMulCo::segment_vars(IntMulMode::General { log_n: lm }))]));
         }
         if shape.akita_pad {
-            specs.push(("akita_pad".into(), whole(AKITA_MIN_BIT_VARS)));
+            specs.push(("akita_pad".into(), vec![whole(AKITA_MIN_BIT_VARS)]));
         }
-        let refs: Vec<(&str, &[Axis])> = specs.iter().map(|(n, a)| (n.as_str(), a.as_slice())).collect();
-        Layout::tiled(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
+        let parts: Vec<Vec<&[Axis]>> = specs.iter().map(|(_, p)| p.iter().map(Vec::as_slice).collect()).collect();
+        let refs: Vec<(&str, &[&[Axis]])> = specs.iter().zip(&parts).map(|((n, _), p)| (n.as_str(), p.as_slice())).collect();
+        Layout::tiled_parts(&refs).map_err(|e| SemVmError::Layout(format!("{e:?}")))
     }
 
     /// The hosts of a pointer link: the entry and every active region with ports of that kind.

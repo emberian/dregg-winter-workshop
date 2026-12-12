@@ -1079,6 +1079,7 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
                 },
             ],
             pow_nonce: 0,
+            canopies: Vec::new(),
         },
     };
 

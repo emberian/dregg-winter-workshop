@@ -173,8 +173,7 @@ impl AlignedLinkCo {
                 LinkTarget::records(vec![p.target.clone()]).describe(&mut desc);
             }
         }
-        let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();
-        t.absorb(LABEL, &bytes);
+        t.absorb_words(LABEL, &desc);
         let tau_b = t.challenge_exts(BIT_VARS);
         let rho = self.hosts.iter().map(|h| t.challenge_exts(h.lane_vars)).collect();
         Ok((tau_b, rho))

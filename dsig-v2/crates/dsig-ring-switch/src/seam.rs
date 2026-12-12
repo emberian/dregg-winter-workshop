@@ -113,7 +113,7 @@ pub fn verify_keccak_hvzk_via_ring_switch(
     if claim.v_bin != boundary.value {
         return Err(SeamError::ValueMismatch);
     }
-    verify_ring_switch(params, comm, claim, proof, t.inner_mut())?;
+    verify_ring_switch(params, comm, claim, proof, t)?;
     Ok(())
 }
 
@@ -133,17 +133,17 @@ fn absorb_seam_commitments(
     c_bin: Option<(&BinPcsParams, &BinCommitment)>,
     t: &mut BinTranscript,
 ) -> Result<Vec<BinExt>, SeamError> {
-    t.absorb(C_P_LABEL, &c_p.0.to_bytes());
+    t.absorb_header(C_P_LABEL, &c_p.0.to_bytes());
     match c_bin {
         Some((bp, cb)) => {
             if bp.bit_vars != rs_params.log_n {
                 return Err(SeamError::Shape);
             }
-            t.absorb(C_BIN_LABEL, &[1]);
-            t.absorb(C_BIN_LABEL, &bp.descriptor());
+            t.absorb_small(C_BIN_LABEL, &[1]);
+            t.absorb_header(C_BIN_LABEL, &bp.descriptor());
             t.absorb_digest(C_BIN_LABEL, &cb.root);
         }
-        None => t.absorb(C_BIN_LABEL, &[0]),
+        None => t.absorb_small(C_BIN_LABEL, &[0]),
     }
     Ok(t.challenge_exts(rs_params.log_n))
 }
@@ -167,7 +167,7 @@ pub fn prove_dual_committed_seam(
     let v_bin = mle_eval_bits(&words, &r_seam);
     t.absorb_ext(V_BIN_LABEL, &[v_bin]);
     let claim = RingSwitchClaim { r_p: r_p.to_vec(), v_p, r_bin: r_seam.clone(), v_bin };
-    let ring_switch = prove_ring_switch(rs_params, c_p, state, &claim, rng, t.inner_mut())?;
+    let ring_switch = prove_ring_switch(rs_params, c_p, state, &claim, rng, t)?;
     let bin_opening = match c_bin {
         Some((bp, st)) => {
             Some(pcs::open(bp, st, &[(r_seam.clone(), v_bin)], t).map_err(SeamError::BinPcs)?)
@@ -197,7 +197,7 @@ pub fn verify_dual_committed_seam(
     let r_seam = absorb_seam_commitments(rs_params, c_p, c_bin, t)?;
     t.absorb_ext(V_BIN_LABEL, &[proof.v_bin]);
     let claim = RingSwitchClaim { r_p: r_p.to_vec(), v_p, r_bin: r_seam.clone(), v_bin: proof.v_bin };
-    verify_ring_switch(rs_params, c_p, &claim, &proof.ring_switch, t.inner_mut())?;
+    verify_ring_switch(rs_params, c_p, &claim, &proof.ring_switch, t)?;
     if let (Some((bp, cb)), Some(op)) = (c_bin, &proof.bin_opening) {
         pcs::verify(bp, cb, &[(r_seam.clone(), proof.v_bin)], op, t).map_err(SeamError::BinPcs)?;
     }

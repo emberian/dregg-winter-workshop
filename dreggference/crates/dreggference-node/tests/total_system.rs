@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_node::channel::{PqTabPayer, PqTabTerms};
-use dreggference_node::gguf_import::{ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0};
+use dreggference_node::gguf_import::{
+    w_matrix_root_from_ptq1_tiles, ImportManifest, GGML_TYPE_F32, GGML_TYPE_PTQ1_0,
+};
 use dreggference_node::inference::{Ptq1MatrixWorker, DEFAULT_DIM_K};
 use dreggference_sdk::pq_tab::pq_tab_pda;
 use dreggference_wire::protocol::{ModelRecord, NATIVE_SOL_MINT};
@@ -53,11 +55,17 @@ impl Daemon {
             .spawn()
             .unwrap();
         let mut banner = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut banner)
-            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut banner).unwrap();
         assert!(!banner.is_empty(), "daemon {args:?} exited without a banner");
         eprintln!("[daemon] {}", banner.trim_end());
+        // Keep reading what the daemon logs after its banner: a closed pipe would kill it on its
+        // next status line, as it would under a supervisor that stopped reading.
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                eprintln!("[daemon] {line}");
+            }
+        });
         Self { child, banner }
     }
 
@@ -128,7 +136,8 @@ type Accounts = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 /// A Solana JSON-RPC test double answering the two calls `serve` and `query` make here:
 /// `getSlot` and `getAccountInfo` over `accounts`. Returns its URL.
-fn chain_double(accounts: Accounts) -> String {
+fn chain_double(accounts: Accounts, owner: Address) -> String {
+    let owner = owner.to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -159,7 +168,8 @@ fn chain_double(accounts: Accounts) -> String {
                             "data": [BASE64.encode(data), "base64"],
                             "executable": false,
                             "lamports": 1_000_000_000u64,
-                            "owner": "11111111111111111111111111111111",
+                            // Every account here is the escrow program's (escrows, model records).
+                            "owner": owner,
                             "rentEpoch": 0,
                         })
                     });
@@ -245,7 +255,8 @@ fn register_admissible_model(accounts: &Accounts, program: &Address, model_id: u
         creator_royalty_pubkey: [0; 32],
         royalty_bps: 0,
         bump: 0,
-        w_mat_root: [0; 32],
+        // The court's Dispute58 W root of these tiles: what sketches must be built from.
+        w_mat_root: w_matrix_root_from_ptq1_tiles(weights, DEFAULT_DIM_K, 128).unwrap().0,
         h_mat_root: [0; 32],
         case_a_len: 0,
         scale_mode: 0,
@@ -268,7 +279,7 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
     let program_id = Address::new_unique();
     let program = program_id.to_string();
     let accounts = Accounts::default();
-    let rpc = chain_double(accounts.clone());
+    let rpc = chain_double(accounts.clone(), program_id);
     // `serve` refuses weights without an admissible on-chain model record committing to them.
     register_admissible_model(&accounts, &program_id, 1, &weights);
 
@@ -399,7 +410,8 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         "1",
     ]);
     assert!(stdout_resumed.contains("query OK [1/1]"), "{stdout_resumed}");
-    assert!(stdout_resumed.contains("seq=3 accepted_fee=3000 paid_tick=3"), "{stdout_resumed}");
+    // Each 2-row prompt is billed per row (2 x 1,000): the third prompt brings the session to 6,000.
+    assert!(stdout_resumed.contains("seq=3 accepted_fee=6000 paid_tick=6"), "{stdout_resumed}");
     let got_resumed: Vec<i64> = std::fs::read(&out_resumed)
         .unwrap()
         .chunks_exact(8)
@@ -440,8 +452,9 @@ fn single_worker_process_and_zero_committee_stream_client_decrypt_and_reject_che
         "1",
     ]);
     assert!(
+        // The zero-credit worker is prepaid; the rejected answer's payment is disputed instead.
         err.contains("ALERT: direct check REJECTED")
-            && err.contains("0 sk reads, 0 ticks released, sketch retired"),
+            && err.contains("0 sk reads; prepaid answer disputed, sketch retired"),
         "{err}"
     );
 

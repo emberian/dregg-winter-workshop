@@ -497,3 +497,28 @@ fn lean_accepts_rs_kat_matches_verify_mode() {
     stale_w.rv[3] = 3;
     assert!(!verified.iter().all(|c| claim_holds(&params, &stale_w, c)));
 }
+
+/// The memory-root wire: tag byte then the digest, both widths round-trip, and a wrong length or
+/// an unknown tag is refused.
+#[test]
+fn umem_root_wire_round_trips_and_refuses() {
+    let wide = UmemRoot::D50([7; dsig_binfield::BIN_DIGEST_BYTES]);
+    let narrow = UmemRoot::D32([9; 32]);
+    for root in [wide, narrow] {
+        let bytes = root.to_bytes();
+        assert_eq!(bytes.len(), 1 + root.as_bytes().len());
+        assert_eq!(usize::from(bytes[0]), root.as_bytes().len());
+        assert_eq!(UmemRoot::from_bytes(&bytes), Some(root));
+        assert_eq!(UmemRoot::from_bytes(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(UmemRoot::from_bytes(&[&bytes[..], &[0]].concat()), None);
+        let mut bad_tag = bytes.clone();
+        bad_tag[0] = 0;
+        assert_eq!(UmemRoot::from_bytes(&bad_tag), None);
+    }
+    let boundary = UmemBoundary { init_root: wide, final_root: narrow };
+    let bytes = boundary.to_bytes();
+    assert_eq!(UmemBoundary::from_bytes(&bytes), Some(boundary));
+    assert_eq!(UmemBoundary::from_bytes(&bytes[..bytes.len() - 1]), None);
+    let swapped = UmemBoundary { init_root: narrow, final_root: wide };
+    assert_eq!(UmemBoundary::from_bytes(&swapped.to_bytes()), Some(swapped));
+}

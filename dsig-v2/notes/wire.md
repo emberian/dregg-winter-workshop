@@ -948,3 +948,29 @@ no digest of the binary system).
 ### 9.5 Log
 
 * 2026-12-12: plan written (this section); baseline digests recorded (9.1). Next: E1a.
+* E1a landed (`ebb70c9c`): `WordChannel`, `FromXof::from_channel`, the sum-check helpers
+  generic. E1b0 (`6e84300b`): the typed `BinTranscript` and `BinDigest` / `BinMerkleTree` /
+  `bin_hash_node` / `bin_root_from_opening` / `BIN_DIGEST_BYTES`; `WordChannel` gained
+  `absorb_bytes`, `challenge_bytes32` and (for `dsig-whir` under the ring switch, asked by
+  switch-b) `find_pow_nonce`. E1b (`20219638`): `dsig-binfield`'s call sites typed. Each with
+  the ten digests identical and the gate green.
+* Helpers running (briefs in the lane's scratch directory, `brief-helper.md`,
+  `brief-lean-paths.md`): switch-a E1/E2 in `dsig-piop` (the deferring PIOP generic) and
+  `dsig-slab`; switch-b in `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` (and `dsig-whir`
+  generic), `dsig-agg`, `dsig-compress`; switch-c in `dsig-sheetpan`, `panzk-*`, `dsig-vulkan`,
+  the onion and cap-fold users; switch-lean the Lean half of E4 (`Dsig/Spine/BinPcsPaths.lean`:
+  `rootFromPaths`, `Consistent`, soundness and completeness of both encodings, the paths up to
+  a `hashNode` collision).
+* The control script is `/private/tmp/claude-501/s/490505705692/scratchpad/lane-switch/control.sh
+  <name> [--as f p] paths` (origin/main plus paths, built and run on hbox under a lock, compared
+  with 9.1); `digests.sh` on hbox in `/home/hbox/lanes/dww-lane-switch`.
+* Next for lane-switch: E2 of `dsig-binfield` (in the gate); then E4 in Rust: `BinPcsParams`
+  gains the encoding (descriptor `/canopy` only for encoding 1); per drawn query and stage, its
+  fiber (later stages without the one symbol folded from the stage before) and `h_s - c_s`
+  siblings, `c_s = min(h_s, ceil(log2 queries))`; per stage the `2^c_s` canopy digests
+  (`MerkleTreeN::level`); the verifier runs `OpenedFibers::rebuild` on one query at a time
+  (refactored to take the openings, not the proof), checks each path against its canopy node,
+  hashes each canopy to its root once; on the wire under today's format the canopies go in a
+  trailer after the proof-of-work trailer (F puts a canopy count in every tree opening). After
+  the helpers: E1g (remove `BinTranscript::{absorb, inner, inner_mut, next_u64}` and the
+  50-byte re-exports in `dsig-binfield/src/merkle.rs`), E3.

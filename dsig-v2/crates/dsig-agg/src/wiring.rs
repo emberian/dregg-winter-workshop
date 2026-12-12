@@ -640,12 +640,12 @@ impl Tables {
 }
 
 fn bind_statement(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instances: usize) -> Vec<BinExt> {
-    t.absorb(b"wiring/lean-descriptor", rel.pin());
+    t.absorb_digest32(b"wiring/lean-descriptor", rel.pin());
     let mut bytes = Vec::with_capacity(16 + 64 * calls.len());
     bytes.extend_from_slice(&(instances as u64).to_le_bytes());
     bytes.extend_from_slice(&(calls.len() as u64).to_le_bytes());
     calls.iter().for_each(|c| c.encode(&mut bytes));
-    t.absorb(PROTOCOL, &dsig_field::keccak::hash_leaf(&bytes));
+    t.absorb_app_digest(PROTOCOL, &dsig_field::keccak::hash_leaf(&bytes));
     t.challenge_exts(ROW_VARS + instances.trailing_zeros() as usize + 1)
 }
 

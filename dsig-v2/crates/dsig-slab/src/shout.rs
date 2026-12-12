@@ -529,9 +529,9 @@ impl<'a> ShoutCo<'a> {
             ShoutDigitBase::Base4 => 4u8,
             ShoutDigitBase::Base2 => 2u8,
         };
-        t.absorb(LABEL_PLAIN, &self.table.digest);
-        t.absorb(LABEL_PLAIN, &[base_tag, self.log_n as u8]);
-        t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL_PLAIN, &self.table.digest);
+        t.absorb_small(LABEL_PLAIN, &[base_tag, self.log_n as u8]);
+        t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
         Ok((t.challenge_exts(VAL_BIT_VARS), t.challenge_exts(self.log_n)))
     }
 }
@@ -610,7 +610,7 @@ impl CoProver for ShoutCo<'_> {
             prod_tables,
             d + 1,
             |v: &[BinExt]| v.iter().copied().fold(BinExt::ONE, |acc, x| acc * x),
-            transcript_channel(t.inner_mut(), LABEL_PLAIN_PROD, &mut prod_rounds),
+            transcript_channel(t, LABEL_PLAIN_PROD, &mut prod_rounds),
         );
         let prod_finals = prod_fin[1..].to_vec();
         t.absorb_ext(LABEL_PLAIN_PROD_FINALS, &prod_finals);
@@ -646,7 +646,7 @@ impl CoProver for ShoutCo<'_> {
                 tables,
                 3,
                 move |v: &[BinExt]| v[0] * eval_one_hot_poly(v[1], v[2], v[3], v[4], v[5], v[6], beta),
-                transcript_channel(t.inner_mut(), LABEL_PLAIN_OH, &mut oh_rounds),
+                transcript_channel(t, LABEL_PLAIN_OH, &mut oh_rounds),
             );
             let oh_finals: [BinExt; 6] = core::array::from_fn(|c| fin[1 + c]);
             t.absorb_ext(LABEL_PLAIN_OH_FINALS, &oh_finals);
@@ -749,7 +749,7 @@ impl CoVerifier for ShoutCo<'_> {
 
         // Step 1b: verify `i`-product sumcheck.
         let (r_i, f_prod) =
-            verify_rounds(t.inner_mut(), LABEL_PLAIN_PROD, proof.ek_val, &proof.prod_rounds, self.log_n, d + 1)
+            verify_rounds(t, LABEL_PLAIN_PROD, proof.ek_val, &proof.prod_rounds, self.log_n, d + 1)
                 .ok_or(ShoutError::ProofShape)?;
         t.absorb_ext(LABEL_PLAIN_PROD_FINALS, &proof.prod_finals);
 
@@ -766,7 +766,7 @@ impl CoVerifier for ShoutCo<'_> {
                 let tau_i2 = t.challenge_exts(self.log_n);
                 let beta = t.challenge_ext();
                 let (z_oh, f_oh) =
-                    verify_rounds(t.inner_mut(), LABEL_PLAIN_OH, BinExt::ZERO, oh_rounds, dig_v + self.log_n, 3)
+                    verify_rounds(t, LABEL_PLAIN_OH, BinExt::ZERO, oh_rounds, dig_v + self.log_n, 3)
                         .ok_or(ShoutError::ProofShape)?;
                 t.absorb_ext(LABEL_PLAIN_OH_FINALS, oh_finals);
 
@@ -1020,9 +1020,9 @@ impl<'a> ShoutZkCo<'a> {
             ShoutDigitBase::Base4 => 4u8,
             ShoutDigitBase::Base2 => 2u8,
         };
-        t.absorb(LABEL, &self.table.digest);
-        t.absorb(LABEL, &[base_tag, self.log_n as u8]);
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL, &self.table.digest);
+        t.absorb_small(LABEL, &[base_tag, self.log_n as u8]);
+        t.absorb_word(LABEL, self.seg.0 as u64);
         let tau_j = t.challenge_exts(VAL_BIT_VARS);
         let tau_i = t.challenge_exts(self.log_n);
         Ok((tau_j, tau_i))

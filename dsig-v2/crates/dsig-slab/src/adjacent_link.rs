@@ -406,8 +406,7 @@ impl AdjacentLinkCo {
                 desc.extend(p.val_words.iter().map(|&w| w as u64));
             }
         }
-        let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();
-        t.absorb(LABEL, &bytes);
+        t.absorb_words(LABEL, &desc);
         let tau_b = t.challenge_exts(BIT_VARS);
         let gamma = t.challenge_exts(self.hosts.iter().map(AdjacentHost::cols).max().unwrap_or(0));
         let mut coins = Coins { tau_b, gamma, tau: vec![], mu: vec![] };
@@ -869,7 +868,7 @@ mod tests {
         let pt = |v: usize| -> Vec<BinExt> { bits_point(v, n) };
         let mut rng = XofRng::from_seed([3; 32]);
         let mut t = BinTranscript::new(b"shift");
-        t.absorb(b"seed", &rng.next_u64().to_le_bytes());
+        t.absorb_word(b"seed", rng.next_u64());
         for s in [1usize, 2, 3, 5, 7, 11, 15, 16, 40] {
             for x in 0..1usize << n {
                 for y in 0..1usize << n {

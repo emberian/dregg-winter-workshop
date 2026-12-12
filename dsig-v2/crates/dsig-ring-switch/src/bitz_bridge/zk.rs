@@ -77,7 +77,7 @@ use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_querie
 use dsig_binfield::zk_pcs::{self, Query, Weight, ZkCommitment, ZkPcsParams, ZkPcsProof};
 use dsig_binfield::zk_sumcheck::Char2Mask;
 use dsig_binfield::pcs::BinPcsError;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinDigest, BinExt, BinTranscript, GF2_64};
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::Ext5;
@@ -139,7 +139,7 @@ pub struct ZkBitzProof {
 impl ZkBitzProof {
     pub fn byte_len(&self) -> usize {
         32 * (self.hat.len() + self.correction.len())
-            + dsig_field::keccak::DIGEST_BYTES
+            + BIN_DIGEST_BYTES
             + self.hat_gkr.byte_len()
             + self.correction_gkr.byte_len()
             + self.leaf.byte_len()
@@ -332,7 +332,7 @@ struct Cheat<'a> {
     adapt_leaf: Option<&'a dyn Fn(&mut ZkLeafProof, &LeafClaims)>,
     /// Absorb this root instead of the commitment's. With an ideal commitment the root is a coin
     /// like any other; the simulator test runs a second witness on the first run's coins.
-    root: Option<dsig_field::keccak::Digest>,
+    root: Option<BinDigest>,
     /// Return the committed message and the opening's three queries.
     keep_message: bool,
 }
@@ -383,7 +383,7 @@ fn prove_inner(
     };
 
     let mut t = BinTranscript::new(ZK_PROTOCOL);
-    t.absorb(b"bitz-zk/layout", &layout.descriptor());
+    t.absorb_header(b"bitz-zk/layout", &layout.descriptor());
     bind(params, r_p, v_p, &mut t);
     t.absorb_digest(b"bitz-zk/root", cheat.root.as_ref().unwrap_or(&commitment.root));
     absorb_integers(&mut t, &round.hat, &round.correction);
@@ -462,7 +462,7 @@ pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, expected_
     }
     let layout = ZkLayout::new(params)?;
     let mut t = BinTranscript::new(ZK_PROTOCOL);
-    t.absorb(b"bitz-zk/layout", &layout.descriptor());
+    t.absorb_header(b"bitz-zk/layout", &layout.descriptor());
     bind(params, r_p, v_p, &mut t);
     t.absorb_digest(b"bitz-zk/root", &expected_commitment.root);
     absorb_integers(&mut t, &proof.hat, &proof.correction);
@@ -832,7 +832,7 @@ mod tests {
         let layout = ZkLayout::new(params).unwrap();
         let public = Public::new(params, r_p);
         let mut t = BinTranscript::new(ZK_PROTOCOL);
-        t.absorb(b"bitz-zk/layout", &layout.descriptor());
+        t.absorb_header(b"bitz-zk/layout", &layout.descriptor());
         bind(params, r_p, v_p, &mut t);
         t.absorb_digest(b"bitz-zk/root", &proof.commitment.root);
         absorb_integers(&mut t, &proof.hat, &proof.correction);

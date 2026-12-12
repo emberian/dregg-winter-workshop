@@ -129,6 +129,21 @@ impl<const N: usize> MerkleTreeN<N> {
         &self.nodes[1 << depth..2 << depth]
     }
 
+    /// The siblings of leaf `index` from the leaf up, stopping `depth` levels below the root: the
+    /// path of a canopy-path opening (`notes/wire.md` 3.3), `log2 leaves - depth` digests.
+    pub fn path(&self, index: usize, depth: usize) -> Vec<[u8; N]> {
+        let height = self.leaves.trailing_zeros() as usize;
+        assert!(index < self.leaves, "leaf index out of range");
+        let mut node = self.leaves + index;
+        (depth.min(height)..height)
+            .map(|_| {
+                let sibling = self.nodes[node ^ 1];
+                node /= 2;
+                sibling
+            })
+            .collect()
+    }
+
     /// Minimal Steiner/Octopus-deduplicated sibling frontier for sorted, strictly increasing `indices`.
     pub fn open(&self, indices: &[usize]) -> Vec<[u8; N]> {
         debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));

@@ -32,6 +32,17 @@ pub fn bin_root_from_opening(height: usize, leaves: &[(usize, BinDigest)], sibli
     dsig_field::merkle::root_from_opening_n(height, leaves, siblings)
 }
 
+/// The node above leaf `index` that `path` (its siblings from the leaf up) climbs to: at each
+/// level the current node is the left child when the index bit is 0. A canopy-path opening
+/// compares it with the canopy node at `index >> path.len()` (`notes/wire.md` 3.3).
+pub fn bin_climb_path(index: usize, leaf: BinDigest, path: &[BinDigest]) -> BinDigest {
+    let mut node = leaf;
+    for (level, sibling) in path.iter().enumerate() {
+        node = if (index >> level) & 1 == 0 { bin_hash_node(&node, sibling) } else { bin_hash_node(sibling, &node) };
+    }
+    node
+}
+
 use dsig_field::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest32, State,
     hash_nodes32_batch, keccak_p, keccak_p12_batch,

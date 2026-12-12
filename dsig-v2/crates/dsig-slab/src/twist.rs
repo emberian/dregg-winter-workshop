@@ -155,7 +155,7 @@ impl TwistCo {
         for seg in [self.addr, self.rv, self.wv, self.inc] {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
-        t.absorb(LABEL, &bytes);
+        t.absorb_header(LABEL, &bytes);
     }
 }
 
@@ -330,7 +330,7 @@ impl TwistZkCo {
         for seg in [self.addr, self.rv, self.wv, self.inc] {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
-        t.absorb(LABEL, &bytes);
+        t.absorb_header(LABEL, &bytes);
     }
 }
 
@@ -457,7 +457,7 @@ impl UmemTwistZk {
             bytes.extend_from_slice(&(seg.0 as u64).to_le_bytes());
         }
         bytes.extend_from_slice(&self.final_root.to_bytes());
-        t.absorb(LABEL, &bytes);
+        t.absorb_header(LABEL, &bytes);
     }
 }
 
@@ -562,14 +562,14 @@ impl From<dsig_twist::UmemError> for UmemChainError {
 
 fn turn_transcript(turn_idx: usize, boundary: &dsig_twist::UmemBoundary) -> BinTranscript {
     let mut t = BinTranscript::new(b"dsig-slab/umem-twist-turn/v1");
-    t.absorb(b"turn-idx", &(turn_idx as u64).to_le_bytes());
+    t.absorb_word(b"turn-idx", turn_idx as u64);
     boundary.absorb(&mut t);
     t
 }
 
 fn boundary_opening_transcript(root_idx: usize, root: dsig_twist::UmemRoot) -> BinTranscript {
     let mut t = BinTranscript::new(b"dsig-slab/umem-boundary-open/v1");
-    t.absorb(b"root-idx", &(root_idx as u64).to_le_bytes());
+    t.absorb_word(b"root-idx", root_idx as u64);
     t.absorb(b"root", &root.to_bytes());
     t
 }

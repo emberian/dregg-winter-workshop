@@ -1,7 +1,7 @@
 //! HVZK cross-characteristic ring-switching prover.
 
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, Transcript, par, poly};
+use dsig_field::{Ext5, Fp, WordChannel, par, poly};
 use dsig_whir::{stack_columns, stacked_point};
 
 use crate::libra::{LibraMaskBank, pad_point};
@@ -10,30 +10,30 @@ use crate::params::{
     WitnessCommitment, WitnessState, sumcheck_rounds,
 };
 use crate::tables::{
-    alpha_combined_table, beta_lambda_table, bind_statement, digit_product, mul_x_binext,
-    mul_y_binext, powers_ext,
+    alpha_combined_table, beta_lambda_table, bind_statement, digit_product, draw_exts,
+    mul_x_binext, mul_y_binext, powers_ext,
 };
 
 /// Produce an HVZK cross-characteristic opening proof using fresh OS entropy.
-pub fn prove_ring_switch_os(
+pub fn prove_ring_switch_os<T: WordChannel>(
     params: &RingSwitchParams,
     comm: &WitnessCommitment,
     state: WitnessState,
     claim: &RingSwitchClaim,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<RingSwitchProof, RingSwitchError> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG entropy");
     prove_ring_switch(params, comm, state, claim, &mut rng, t)
 }
 
 /// Produce an HVZK cross-characteristic opening proof tying `comm` to `(r_p, v_p)` and `(r_bin, v_bin)`.
-pub fn prove_ring_switch(
+pub fn prove_ring_switch<T: WordChannel>(
     params: &RingSwitchParams,
     comm: &WitnessCommitment,
     state: WitnessState,
     claim: &RingSwitchClaim,
     rng: &mut XofRng,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<RingSwitchProof, RingSwitchError> {
     if claim.r_p.len() != params.log_n || claim.r_bin.len() != params.log_n {
         return Err(RingSwitchError::Shape);
@@ -122,7 +122,7 @@ fn build_honest_aux_witness(
 }
 
 #[doc(hidden)]
-pub fn prove_with_aux_columns(
+pub fn prove_with_aux_columns<T: WordChannel>(
     params: &RingSwitchParams,
     comm: &WitnessCommitment,
     state: WitnessState,
@@ -131,7 +131,7 @@ pub fn prove_with_aux_columns(
     d_z0: Vec<Vec<Fp>>,
     dp_z0: Vec<Fp>,
     rng: &mut XofRng,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<RingSwitchProof, RingSwitchError> {
     params.validate()?;
     if claim.r_p.len() != params.log_n || claim.r_bin.len() != params.log_n {
@@ -169,21 +169,21 @@ pub fn prove_with_aux_columns(
     let mut aux_stacked = stack_columns(&aux_refs);
     aux_stacked.resize(1usize << params.aux_whir.num_vars(), Fp::ZERO);
     let (aux_commit, aux_state) = dsig_whir::commit(&params.aux_whir, &aux_stacked, rng);
-    t.absorb(b"dsig-rs/aux-comm", &aux_commit.to_bytes());
+    t.absorb_bytes(b"dsig-rs/aux-comm", &aux_commit.to_bytes());
 
-    let sigma_v = t.challenge_exts(params.l2);
-    let eta = powers_ext(t.challenge_ext(), BIN_BITS);
-    let lambda = powers_ext(t.challenge_ext(), BIN_BITS);
-    let tau_b = t.challenge_exts(params.log_n);
-    let gamma_a = t.challenge_ext();
-    let tau_aux_t = t.challenge_exts(LOG_BIN_SLOTS);
-    let tau_aux_v = t.challenge_exts(params.l2);
-    let gammas_b = powers_ext(t.challenge_ext(), params.k1 + 5)[1..].to_vec();
+    let sigma_v = draw_exts(t, params.l2);
+    let eta = powers_ext(t.challenge::<Ext5>(), BIN_BITS);
+    let lambda = powers_ext(t.challenge::<Ext5>(), BIN_BITS);
+    let tau_b = draw_exts(t, params.log_n);
+    let gamma_a = t.challenge::<Ext5>();
+    let tau_aux_t = draw_exts(t, LOG_BIN_SLOTS);
+    let tau_aux_v = draw_exts(t, params.l2);
+    let gammas_b = powers_ext(t.challenge::<Ext5>(), params.k1 + 5)[1..].to_vec();
 
     let (s_ga, s_gb) = (bank.hypercube_sum(0, rounds_a, 2), bank.hypercube_sum(rounds_a, rounds_b, 4));
     let bridge_u0 = s_ga + s_gb;
-    t.absorb_ext(b"dsig-rs/bridge-u0", &[bridge_u0]);
-    let rho = t.challenge_ext();
+    t.absorb_field(b"dsig-rs/bridge-u0", &[bridge_u0]);
+    let rho = t.challenge::<Ext5>();
 
     let a_tab = alpha_combined_table(&claim.r_bin[..params.l1], &eta);
     let eq_sv = poly::eq_table(&sigma_v);
@@ -205,7 +205,7 @@ pub fn prove_with_aux_columns(
         .map(|x| b_ext[x] * (w1_a[x] + gamma_a * eqt_a[x] * (Ext5::ONE - b_ext[x])))
         .sum();
     let bridge_ca = sigma_a + rho * s_ga;
-    t.absorb_ext(b"dsig-rs/bridge-ca", &[bridge_ca]);
+    t.absorb_field(b"dsig-rs/bridge-ca", &[bridge_ca]);
 
     let mut aux_claims = Vec::new();
     let (pt_a, fin_a, stage1_sc) = bank.prove_sumcheck(
@@ -218,7 +218,7 @@ pub fn prove_with_aux_columns(
         t,
     );
     let b_blinded_eval = fin_a[1];
-    t.absorb_ext(b"dsig-rs/b-eval", &[b_blinded_eval]);
+    t.absorb_field(b"dsig-rs/b-eval", &[b_blinded_eval]);
 
     let witness_aux_cols = &aux_cols[..params.aux_cols - 1];
     let (stage2_sc, aux_blinded_evals, pt_b) = prove_stage2_sumcheck(
@@ -265,7 +265,7 @@ pub fn prove_with_aux_columns(
     })
 }
 
-fn prove_stage2_sumcheck(
+fn prove_stage2_sumcheck<T: WordChannel>(
     params: &RingSwitchParams,
     claim: &RingSwitchClaim,
     witness_aux_cols: &[Vec<Fp>],
@@ -279,7 +279,7 @@ fn prove_stage2_sumcheck(
     slot_start: usize,
     bank: &LibraMaskBank,
     aux_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> (crate::params::CoupledSumcheckProof, Vec<Ext5>, Vec<Ext5>) {
     let (n2, stride) = (1usize << params.l2, 1usize << LOG_BIN_SLOTS);
     let rows0 = stride * n2;
@@ -331,7 +331,7 @@ fn prove_stage2_sumcheck(
         t,
     );
     let aux_evals = fin_b[6..].to_vec();
-    t.absorb_ext(b"dsig-rs/aux-evals", &aux_evals);
+    t.absorb_field(b"dsig-rs/aux-evals", &aux_evals);
     (sc_b, aux_evals, pt_b)
 }
 

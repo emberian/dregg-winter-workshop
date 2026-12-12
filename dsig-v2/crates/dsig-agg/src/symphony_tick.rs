@@ -43,7 +43,7 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript, GF2_64};
 use dsig_field::ext5::EXT_BYTES;
 use dsig_field::keccak::{Digest, State, hash_leaf};
 use dsig_field::rng::XofRng;
-use dsig_field::{Fp, par};
+use dsig_field::{Fp, WordChannel, par};
 use dsig_keccak_gkr::zk::{
     ZkBatchCommitProof, ZkExtraClaim, prove_zk_committed_with, verify_zk_committed_with,
 };
@@ -606,9 +606,9 @@ fn encode_hints(hints: &[TickHint]) -> Vec<u8> {
 
 fn wired_transcript(protocol: &[u8], statement: &Digest, hint_bytes: &[u8]) -> BinTranscript {
     let mut t = BinTranscript::new(protocol);
-    t.absorb_digest(b"tick-statement", statement);
-    t.absorb(b"tick-hints", &hint_bytes.len().to_le_bytes());
-    t.absorb(b"tick-hints", hint_bytes);
+    t.absorb_app_digest(b"tick-statement", statement);
+    t.absorb_count(b"tick-hints", hint_bytes.len());
+    t.absorb_header(b"tick-hints", hint_bytes);
     t
 }
 
@@ -1062,14 +1062,13 @@ impl KeccakDischargeProof {
 fn discharge_transcript(claims: &Claims, keccak_tables: &[usize]) -> BinTranscript {
     let mut t = BinTranscript::new(DISCHARGE_PROTOCOL);
     for c in &claims.commitments {
-        t.absorb(b"commitment", &(c.table as u64).to_le_bytes());
-        t.absorb(b"commitment", &c.bytes);
+        t.absorb_word(b"commitment", c.table as u64);
+        t.absorb_header(b"commitment", &c.bytes);
     }
     for e in claims.evals.iter().filter(|e| keccak_tables.contains(&e.table)) {
-        t.absorb(b"eval", &[(e.table as u64).to_le_bytes(), (e.column as u64).to_le_bytes()].concat());
-        let pt: Vec<u8> = e.point.iter().flat_map(|x| x.to_bytes()).collect();
-        t.absorb(b"eval", &pt);
-        t.absorb(b"eval", &e.value.to_bytes());
+        t.absorb_words(b"eval", &[e.table as u64, e.column as u64]);
+        WordChannel::absorb_field(&mut t, b"eval", &e.point);
+        WordChannel::absorb_field(&mut t, b"eval", &[e.value]);
     }
     t
 }
@@ -1217,7 +1216,7 @@ fn prove_discharge_inner(oracle: &mut SeamOracle, claims: &Claims, forge_line: b
             let hi = held_idx(&oracle.held, table)?;
             let h = &mut oracle.held[hi];
             let state = h.state.take().ok_or(DischargeError::NotCommitted(table))?;
-            let proof = prove_ring_switch(&h.params, &h.comm, state, &claim, &mut oracle.rng, t.inner_mut())
+            let proof = prove_ring_switch(&h.params, &h.comm, state, &claim, &mut oracle.rng, &mut t)
                 .map_err(|_| DischargeError::RingSwitch { call: k.name.clone(), table })?;
             openings.push(proof);
         }
@@ -1313,13 +1312,13 @@ mod tests {
     /// prove why unwired ticks fail to reject dummy `Keccak-f(0)` / key-swapped traces.
     fn unwired_prove_quarantined(stmt: &TickStatement, inputs: &[State]) -> BatchCommitProof {
         let mut t = BinTranscript::new(TICK_PROTOCOL);
-        t.absorb_digest(b"tick-statement", &stmt.digest());
+        t.absorb_app_digest(b"tick-statement", &stmt.digest());
         prove_committed(Variant::Keccak24, inputs, BinTarget::Qrom128, &mut t).unwrap().1
     }
 
     fn unwired_verify_quarantined(stmt: &TickStatement, instances: usize, proof: &BatchCommitProof) -> Result<(), TickError> {
         let mut t = BinTranscript::new(TICK_PROTOCOL);
-        t.absorb_digest(b"tick-statement", &stmt.digest());
+        t.absorb_app_digest(b"tick-statement", &stmt.digest());
         verify_committed(Variant::Keccak24, instances, &proof.commitment, proof, &mut t).map_err(|_| TickError::Rejected)
     }
 

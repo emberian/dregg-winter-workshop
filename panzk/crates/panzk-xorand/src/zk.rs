@@ -390,8 +390,8 @@ impl<'a> XorAndZkCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.shape.vars) {
             return Err(XorAndError::Segment);
         }
-        t.absorb(LABEL_ZK, self.circuit.digest());
-        t.absorb(LABEL_ZK, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL_ZK, self.circuit.digest());
+        t.absorb_word(LABEL_ZK, self.seg.0 as u64);
         Ok(t.challenge_exts(self.shape.row_vars))
     }
 

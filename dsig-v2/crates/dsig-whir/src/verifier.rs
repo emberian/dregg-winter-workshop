@@ -1,7 +1,7 @@
 //! Verification, and the transcript steps shared with the prover.
 
 use dsig_field::poly::horner;
-use dsig_field::{Ext5, Transcript};
+use dsig_field::{Ext5, WordChannel};
 
 use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point, recover_folded_leaf};
 use crate::merkle::{Digest, hash_leaf0, hash_leaf_ext, root_from_opening};
@@ -11,11 +11,11 @@ use crate::schedule::{MAX_CLAIMS, RoundSpec};
 use crate::sumcheck::{Term, final_weighted_sum, powers_from_one, sumcheck_step};
 
 /// Absorb the parameters, the commitment and the claims; reject malformed claims.
-pub(crate) fn bind_statement(
+pub(crate) fn bind_statement<T: WordChannel>(
     params: &WhirParams,
     commitment: &Commitment,
     claims: &[(Vec<Ext5>, Ext5)],
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<(), WhirError> {
     if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != params.num_vars()) {
         return Err(WhirError::Claims);
@@ -23,14 +23,28 @@ pub(crate) fn bind_statement(
     if commitment.tree_nonce.is_some() != params.zk() {
         return Err(WhirError::Shape);
     }
-    t.absorb(b"whir/params", &params.descriptor());
-    t.absorb(b"whir/commitment", &commitment.to_bytes());
-    t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
+    t.absorb_bytes(b"whir/params", &params.descriptor());
+    t.absorb_bytes(b"whir/commitment", &commitment.to_bytes());
+    t.absorb_words(b"whir/claims", &[claims.len() as u64]);
     for (z, v) in claims {
-        t.absorb_ext(b"whir/claim-point", z);
-        t.absorb_ext(b"whir/claim-value", &[*v]);
+        t.absorb_field(b"whir/claim-point", z);
+        t.absorb_field(b"whir/claim-value", &[*v]);
     }
     Ok(())
+}
+
+/// `n` challenges of `Ext5`.
+pub(crate) fn draw_exts<T: WordChannel>(t: &mut T, n: usize) -> Vec<Ext5> {
+    (0..n).map(|_| t.challenge::<Ext5>()).collect()
+}
+
+/// A uniform index in `[0, 2^bits)`: the low `bits` bits of one drawn word.
+pub(crate) fn draw_index<T: WordChannel>(t: &mut T, bits: usize) -> usize {
+    assert!(bits < 64);
+    if bits == 0 {
+        return 0;
+    }
+    (t.draw_word() & ((1u64 << bits) - 1)) as usize
 }
 
 /// The weight point of a claim: `z`, followed by zeros for the blinding variables.
@@ -63,14 +77,14 @@ pub(crate) mod grind_hooks {
 /// grinding there is no nonce and the transcript is untouched; with `g = spec.grind_bits` the
 /// nonce is absorbed and the next squeezed word must have its low `g` bits zero (the queries
 /// come from the rest of the same squeeze).
-pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option<u64>, round: usize) -> Result<(), WhirError> {
+pub(crate) fn check_grinding<T: WordChannel>(t: &mut T, spec: &RoundSpec, nonce: Option<u64>, round: usize) -> Result<(), WhirError> {
     match (spec.grind_bits, nonce) {
         (0, None) => Ok(()),
         (0, Some(_)) | (_, None) => Err(WhirError::Shape),
         (g, _) if g > crate::schedule::MAX_GRIND_BITS => Err(WhirError::Shape),
         (g, Some(n)) => {
-            t.absorb(b"whir/pow", &n.to_le_bytes());
-            let w = t.next_u64();
+            t.absorb_words(b"whir/pow", &[n]);
+            let w = t.draw_word();
             #[cfg(test)]
             if grind_hooks::unchecked() {
                 return Ok(());
@@ -83,7 +97,7 @@ pub(crate) fn check_grinding(t: &mut Transcript, spec: &RoundSpec, nonce: Option
 /// The smallest nonce passing [`check_grinding`] from transcript state `t`, searched via
 /// multi-way SIMD Keccak on the shared persistent `dsig_field::par` thread pool; `None` without
 /// grinding.
-pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u64> {
+pub(crate) fn find_grinding_nonce<T: WordChannel>(t: &T, spec: &RoundSpec) -> Option<u64> {
     let g = spec.grind_bits;
     if g == 0 {
         return None;
@@ -96,9 +110,9 @@ pub(crate) fn find_grinding_nonce(t: &Transcript, spec: &RoundSpec) -> Option<u6
     Some(t.find_pow_nonce(b"whir/pow", g as u32, None))
 }
 
-pub(crate) fn sample_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
+pub(crate) fn sample_queries<T: WordChannel>(t: &mut T, spec: &RoundSpec) -> Vec<usize> {
     let bits = spec.log_domain - spec.fold_vars;
-    let mut q: Vec<usize> = (0..spec.queries).map(|_| t.challenge_index(bits)).collect();
+    let mut q: Vec<usize> = (0..spec.queries).map(|_| draw_index(t, bits)).collect();
     q.sort_unstable();
     q.dedup();
     q
@@ -220,12 +234,12 @@ pub(crate) fn verify_compressed_final(
 }
 
 /// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript).
-pub fn verify(
+pub fn verify<T: WordChannel>(
     params: &WhirParams,
     commitment: &Commitment,
     claims: &[(Vec<Ext5>, Ext5)],
     proof: &WhirProof,
-    transcript: &mut Transcript,
+    transcript: &mut T,
 ) -> Result<(), WhirError> {
     bind_statement(params, commitment, claims, transcript)?;
     let nonce = commitment.tree_nonce.as_ref();
@@ -247,13 +261,13 @@ pub fn verify(
 ///
 /// `round0_fold` handles round 0's Merkle opening and fiber folding (used by standard single-party
 /// [`verify`] as well as multi-party collaborative WHIR openings).
-pub fn verify_rounds_with_round0(
+pub fn verify_rounds_with_round0<T: WordChannel>(
     s: &crate::schedule::Schedule,
     zk: bool,
     root0: Digest,
     claims: &[(Vec<Ext5>, Ext5)],
     proof: &WhirProof,
-    transcript: &mut Transcript,
+    transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
     verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
@@ -261,25 +275,25 @@ pub fn verify_rounds_with_round0(
 
 /// Like [`verify_rounds_with_round0`], when `claims` are NOT yet absorbed by the caller (used by
 /// protocols that bind their own schedule/root header before calling WHIR claims absorption).
-pub fn verify_claims_and_rounds_with_round0(
+pub fn verify_claims_and_rounds_with_round0<T: WordChannel>(
     s: &crate::schedule::Schedule,
     zk: bool,
     root0: Digest,
     claims: &[(Vec<Ext5>, Ext5)],
     proof: &WhirProof,
-    transcript: &mut Transcript,
+    transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
     verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
 }
 
-fn verify_rounds_with_round0_inner(
+fn verify_rounds_with_round0_inner<T: WordChannel>(
     s: &crate::schedule::Schedule,
     zk: bool,
     root0: Digest,
     claims: &[(Vec<Ext5>, Ext5)],
     proof: &WhirProof,
-    t: &mut Transcript,
+    t: &mut T,
     absorb_claims: bool,
     round0_fold: &mut impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
@@ -310,15 +324,15 @@ fn verify_rounds_with_round0_inner(
         return Err(WhirError::Shape);
     }
     if absorb_claims {
-        t.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
+        t.absorb_words(b"whir/claims", &[claims.len() as u64]);
         for (z, v) in claims {
-            t.absorb_ext(b"whir/claim-point", z);
-            t.absorb_ext(b"whir/claim-value", &[*v]);
+            t.absorb_field(b"whir/claim-point", z);
+            t.absorb_field(b"whir/claim-value", &[*v]);
         }
     }
-    let omegas = t.challenge_exts(s.ood0);
-    t.absorb_ext(b"whir/ood", &proof.ood);
-    let gamma = t.challenge_ext();
+    let omegas = draw_exts(t, s.ood0);
+    t.absorb_field(b"whir/ood", &proof.ood);
+    let gamma = t.challenge::<Ext5>();
     let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
     points.extend(omegas.iter().map(|w| pow_point(*w, m)));
     let values = claims.iter().map(|c| c.1).chain(proof.ood.iter().copied());
@@ -351,16 +365,16 @@ fn verify_rounds_with_round0_inner(
         }
         r_all.extend_from_slice(&r);
         let beta = rp.mask_claim.map(|mu| {
-            t.absorb_ext(b"whir/mask", &[mu]);
-            let beta = t.challenge_ext();
+            t.absorb_field(b"whir/mask", &[mu]);
+            let beta = t.challenge::<Ext5>();
             sigma += beta * mu;
             beta
         });
         if i < last {
             let next_root = rp.next_root.expect("shape checked");
-            t.absorb_digest(b"whir/root", &next_root);
-            let omegas = t.challenge_exts(spec.ood_next);
-            t.absorb_ext(b"whir/ood", &rp.next_ood);
+            t.absorb_bytes(b"whir/root", &next_root);
+            let omegas = draw_exts(t, spec.ood_next);
+            t.absorb_field(b"whir/ood", &rp.next_ood);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
             let shift = if i == 0 {
@@ -371,7 +385,7 @@ fn verify_rounds_with_round0_inner(
             if shift.len() != queries.len() {
                 return Err(WhirError::Shape);
             }
-            let gamma = t.challenge_ext();
+            let gamma = t.challenge::<Ext5>();
             let cs = powers_from_one(gamma, omegas.len() + queries.len());
             let offset = r_all.len();
             let ys = queries.iter().map(|&q| Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q)));
@@ -381,7 +395,7 @@ fn verify_rounds_with_round0_inner(
             }
             root = next_root;
         } else {
-            t.absorb_ext(b"whir/final", &proof.final_poly);
+            t.absorb_field(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
             if i == 0 {

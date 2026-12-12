@@ -4,7 +4,7 @@ use dsig_field::ext5::dot_base;
 use dsig_field::poly::{fold, horner};
 use dsig_field::sumcheck::quadratic_message;
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, Transcript, par};
+use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::domain::{
     bit_reverse, compress_folded_leaf, encode, encode_block, encode_blocks, fiber_base, fiber_point,
@@ -16,7 +16,7 @@ use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
     add_base_pow_terms, add_ext_term, fold_coeffs, inner, powers_from_one, sumcheck_step,
 };
-use crate::verifier::{bind_statement, check_grinding, claim_point, find_grinding_nonce, sample_queries};
+use crate::verifier::{bind_statement, check_grinding, claim_point, draw_exts, find_grinding_nonce, sample_queries};
 use crate::zk::Blinding;
 
 /// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
@@ -318,26 +318,26 @@ pub(crate) struct Round0 {
     pub terms: Vec<crate::sumcheck::Term>,
 }
 
-pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
+pub(crate) fn round0<T: WordChannel>(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut T) -> Round0 {
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
     round0_with_coeffs(params, &mut state.coeffs, mask, claims, t)
 }
 
-pub(crate) fn round0_with_coeffs(
+pub(crate) fn round0_with_coeffs<T: WordChannel>(
     params: &WhirParams,
     coeffs: &mut Vec<Fp>,
     mask: Option<&[Ext5]>,
     claims: &[(Vec<Ext5>, Ext5)],
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Round0 {
     let s = &params.schedule;
     let m = s.vars;
     let r0 = s.rounds[0];
     let k0 = r0.fold_vars;
-    let omegas = t.challenge_exts(s.ood0);
+    let omegas = draw_exts(t, s.ood0);
     let ood = eval_base_polys(coeffs, &omegas);
-    t.absorb_ext(b"whir/ood", &ood);
-    let gamma = t.challenge_ext();
+    t.absorb_field(b"whir/ood", &ood);
+    let gamma = t.challenge::<Ext5>();
 
     // Initial weight terms: claims, then out-of-domain points.
     let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
@@ -394,8 +394,8 @@ pub(crate) fn round0_with_coeffs(
     let mut beta_used = None;
     if let Some(mask_slice) = mask {
         let mu = inner(&padded_zeta(mask_slice, rem0), &w);
-        t.absorb_ext(b"whir/mask", &[mu]);
-        let beta = t.challenge_ext();
+        t.absorb_field(b"whir/mask", &[mu]);
+        let beta = t.challenge::<Ext5>();
         first.mask_claim = Some(mu);
         coef.iter_mut().zip(mask_slice).for_each(|(c, r)| *c += beta * *r);
         sigma += beta * mu;
@@ -413,11 +413,11 @@ pub(crate) fn round0_with_coeffs(
 /// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
 /// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
 /// opened twice under distinct challenges `(beta - beta') R`.
-pub fn open(
+pub fn open<T: WordChannel>(
     params: &WhirParams,
     mut state: ProverState,
     claims: &[(Vec<Ext5>, Ext5)],
-    transcript: &mut Transcript,
+    transcript: &mut T,
 ) -> Result<WhirProof, WhirError> {
     if *params != state.params {
         return Err(WhirError::Shape);
@@ -458,11 +458,11 @@ pub fn open(
             let next = rounds[i + 1];
             let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
             let root: Digest = streamed.tree.root();
-            t.absorb_digest(b"whir/root", &root);
+            t.absorb_bytes(b"whir/root", &root);
             rp.next_root = Some(root);
-            let omegas = t.challenge_exts(spec.ood_next);
+            let omegas = draw_exts(t, spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
-            t.absorb_ext(b"whir/ood", &rp.next_ood);
+            t.absorb_field(b"whir/ood", &rp.next_ood);
             let nonce = find_grinding_nonce(t, spec);
             check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
             pow_nonces.extend(nonce);
@@ -472,7 +472,7 @@ pub fn open(
             let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
             let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
             let shift = streamed.cells(&shift_at);
-            let gamma = t.challenge_ext();
+            let gamma = t.challenge::<Ext5>();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
             let rem = w.len().trailing_zeros() as usize;
@@ -482,7 +482,7 @@ pub fn open(
             add_base_pow_terms(&mut w, &cs[omegas.len()..], &ys);
             oracle = Oracle::Later(streamed);
         } else {
-            t.absorb_ext(b"whir/final", &coef);
+            t.absorb_field(b"whir/final", &coef);
             let nonce = find_grinding_nonce(t, spec);
             check_grinding(t, spec, nonce, i).expect("the nonce was found from this state");
             pow_nonces.extend(nonce);
@@ -502,6 +502,7 @@ pub fn open(
 mod tests {
     use super::*;
     use crate::verify;
+    use dsig_field::Transcript;
 
     /// A committed word far from the code: half the initial fibers replaced by noise, the tree
     /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.

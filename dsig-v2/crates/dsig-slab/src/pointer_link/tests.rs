@@ -577,7 +577,7 @@ mod coin_order {
             vec![access.iter().map(|&a| a ^ delta).collect(), m, col],
             2,
             |v: &[BinExt]| v[0] * v[1],
-            transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds),
+            transcript_channel(t, LABEL_INDEX, &mut index_rounds),
         );
         let (access_r, t_vals) = (fin[0], fin[2..].to_vec());
         t.absorb_ext(LABEL_INDEX_FINALS, &t_vals);
@@ -621,7 +621,7 @@ mod coin_order {
             tabs,
             co.row_degree(),
             |v: &[BinExt]| v[0] * co.row_summand(&coins, 0, &v[1..]),
-            transcript_channel(t.inner_mut(), LABEL_ROW, &mut row_rounds),
+            transcript_channel(t, LABEL_ROW, &mut row_rounds),
         );
         let vals = &fin[1..];
         t.absorb_ext(LABEL_ROW_FINALS, vals);

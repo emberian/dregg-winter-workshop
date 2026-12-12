@@ -893,8 +893,7 @@ impl PointerLinkCo {
                 }
             }
         }
-        let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();
-        t.absorb(LABEL, &bytes);
+        t.absorb_words(LABEL, &desc);
         let tau_b = t.challenge_exts(BIT_VARS);
         let gamma = t.challenge_exts(tg.coords());
         let d = self.widths.len();
@@ -1148,7 +1147,7 @@ impl CoProver for PointerLinkCo {
         let pairs = touched_pairs(touched);
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
-        let (r, fin) = prove_index(access, &pairs, &entries, transcript_channel(t.inner_mut(), LABEL_INDEX, &mut index_rounds));
+        let (r, fin) = prove_index(access, &pairs, &entries, transcript_channel(t, LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
         // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
@@ -1246,7 +1245,7 @@ impl CoProver for PointerLinkCo {
                 tabs,
                 self.row_degree(),
                 |v: &[BinExt]| v[0] * self.row_summand(&coins, k, &v[1..]),
-                transcript_channel(t.inner_mut(), LABEL_ROW, &mut row_rounds),
+                transcript_channel(t, LABEL_ROW, &mut row_rounds),
             );
             let vals = &fin[1..];
             t.absorb_ext(LABEL_ROW_FINALS, vals);
@@ -1291,7 +1290,7 @@ impl CoVerifier for PointerLinkCo {
         let eq_b = eq_table(&coins.tau_b);
         t.absorb_ext(LABEL_RV, &[proof.rv]);
         let (r, reduced) =
-            verify_rounds(t.inner_mut(), LABEL_INDEX, proof.rv, &proof.index_rounds, w, 2).ok_or(PointerLinkError::ProofShape)?;
+            verify_rounds(t, LABEL_INDEX, proof.rv, &proof.index_rounds, w, 2).ok_or(PointerLinkError::ProofShape)?;
         if reduced != proof.access * self.entry_eval(&coins, &eq_b, &proof.t_vals, &r) {
             return Err(PointerLinkError::IndexFinal);
         }
@@ -1316,7 +1315,7 @@ impl CoVerifier for PointerLinkCo {
         Self::draw_row_coins(&mut coins, t);
         for (k, (h, hp)) in self.hosts.iter().zip(&proof.hosts).enumerate() {
             let target = self.row_target(&coins, k, hp.access, hp.rv, &r);
-            let (point, reduced) = verify_rounds(t.inner_mut(), LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
+            let (point, reduced) = verify_rounds(t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
                 .ok_or(PointerLinkError::ProofShape)?;
             let vals: Vec<BinExt> = core::iter::once(&hp.en).chain(&hp.coords).chain(&hp.chunk).chain(&hp.mirror).copied().collect();
             if reduced != eq_eval(&coins.tau[k], &point) * self.row_summand(&coins, k, &vals) {

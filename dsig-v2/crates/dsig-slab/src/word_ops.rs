@@ -3932,8 +3932,11 @@ impl<'a> WordAndCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(WordOpsError::Segment);
         }
-        t.absorb(LABEL_PLAIN, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
-        t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
+        match &self.digest {
+            Some(d) => t.absorb_digest32(LABEL_PLAIN, d),
+            None => t.absorb_words(LABEL_PLAIN, &[]),
+        }
+        t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
         let tau_j = t.challenge_exts(BIT_VARS);
         let tau_i = t.challenge_exts(self.system.transparent_row_vars());
         Ok((tau_j, tau_i))
@@ -4187,9 +4190,12 @@ impl<'a> SimdWordAndCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.simd_segment_vars(self.lane_vars)) {
             return Err(WordOpsError::Segment);
         }
-        t.absorb(LABEL_SIMD, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
-        t.absorb(LABEL_SIMD, &(self.lane_vars as u64).to_le_bytes());
-        t.absorb(LABEL_SIMD, &(self.seg.0 as u64).to_le_bytes());
+        match &self.digest {
+            Some(d) => t.absorb_digest32(LABEL_SIMD, d),
+            None => t.absorb_words(LABEL_SIMD, &[]),
+        }
+        t.absorb_word(LABEL_SIMD, self.lane_vars as u64);
+        t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
         let tau_j = t.challenge_exts(BIT_VARS);
         let tau_i = t.challenge_exts(self.system.transparent_row_vars());
         let tau_l = t.challenge_exts(self.lane_vars);
@@ -4565,8 +4571,11 @@ impl<'a> RaggedSimdWordAndCo<'a> {
                 return Err(WordOpsError::Segment);
             }
         }
-        t.absorb(LABEL_RAGGED, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
-        t.absorb(LABEL_RAGGED, &(self.regions.len() as u64).to_le_bytes());
+        match &self.digest {
+            Some(d) => t.absorb_digest32(LABEL_RAGGED, d),
+            None => t.absorb_words(LABEL_RAGGED, &[]),
+        }
+        t.absorb_count(LABEL_RAGGED, self.regions.len());
         let tau = t.challenge_exts(self.max_outer_vars);
         let alpha = t.challenge_ext();
         let mut alpha_pow = Vec::with_capacity(self.regions.len());
@@ -4818,8 +4827,8 @@ impl<'a> WordAndZkCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.segment_vars()) {
             return Err(WordOpsError::Segment);
         }
-        t.absorb(LABEL, &self.digest);
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL, &self.digest);
+        t.absorb_word(LABEL, self.seg.0 as u64);
         let tau_j = t.challenge_exts(BIT_VARS);
         let tau_i = t.challenge_exts(self.system.row_vars());
         Ok((tau_j, tau_i))
@@ -5869,7 +5878,7 @@ mod tests {
         let alpha_v = tv.challenge_ext();
         assert_eq!(tau_v, tau);
         let (r_v, f_outer) =
-            verify_rounds(tv.inner_mut(), LABEL_RAGGED_OUTER, BinExt::ZERO, &rounds, w_max, 3).unwrap();
+            verify_rounds(&mut tv, LABEL_RAGGED_OUTER, BinExt::ZERO, &rounds, w_max, 3).unwrap();
         assert_eq!(r_v, r_out);
         assert_eq!(finals[0], [mle_eval_bits(&a0, &r_v[..6]), mle_eval_bits(&b0, &r_v[..6]), mle_eval_bits(&c0, &r_v[..6])]);
         assert_eq!(finals[1], [mle_eval_bits(&a1, &r_v[..8]), mle_eval_bits(&b1, &r_v[..8]), mle_eval_bits(&c1, &r_v[..8])]);

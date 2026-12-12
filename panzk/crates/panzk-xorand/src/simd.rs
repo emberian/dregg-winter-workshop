@@ -223,7 +223,7 @@ impl<'a> SimdXorAndCo<'a> {
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Vec<BinExt>, XorAndError> {
         self.check(layout)?;
-        t.absorb(LABEL, self.circuit.digest());
+        t.absorb_digest32(LABEL, self.circuit.digest());
         let mut bytes = Vec::with_capacity(24 + 8 * self.asserts.len());
         bytes.extend_from_slice(&(self.seg.0 as u64).to_le_bytes());
         bytes.extend_from_slice(&(self.lane_vars as u64).to_le_bytes());
@@ -233,7 +233,8 @@ impl<'a> SimdXorAndCo<'a> {
             bytes.extend_from_slice(&(f.ws.len() as u32).to_le_bytes());
             f.ws.iter().for_each(|w| bytes.extend_from_slice(&w.to_le_bytes()));
         }
-        t.absorb(LABEL, &bytes);
+        // The assertion forms are a byte, a 32-bit count and 32-bit wire indices: a byte string.
+        t.absorb_header(LABEL, &bytes);
         Ok(t.challenge_exts(self.lane_vars + self.row_vars()))
     }
 
@@ -514,7 +515,7 @@ impl CoVerifier for SimdXorAndCo<'_> {
     fn verify(&self, layout: &Layout, proof: &SimdXorAndProof, t: &mut BinTranscript) -> Result<Vec<Claim>, XorAndError> {
         let tau = self.bind(layout, t)?;
         let (b, r, s) = (self.lane_vars, self.row_vars(), self.s());
-        let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_OUTER, BinExt::ZERO, &proof.outer, b + r, 3).ok_or(XorAndError::ProofShape)?;
+        let (rho, reduced) = verify_rounds(t, LABEL_OUTER, BinExt::ZERO, &proof.outer, b + r, 3).ok_or(XorAndError::ProofShape)?;
         let [va, vb, vc] = proof.finals;
         if reduced != eq_eval(&tau, &rho) * ((va * vb) ^ vc) {
             return Err(XorAndError::Outer);
@@ -524,7 +525,7 @@ impl CoVerifier for SimdXorAndCo<'_> {
         let (rho_lane, rho_row) = rho.split_at(b);
         let e = eq_table(rho_row);
         let target = va ^ (gamma * (vb ^ (gamma * vc))) ^ self.constants(&e, gamma);
-        let (rho_wire, reduced) = verify_rounds(t.inner_mut(), LABEL_INNER, target, &proof.inner, s, 2).ok_or(XorAndError::ProofShape)?;
+        let (rho_wire, reduced) = verify_rounds(t, LABEL_INNER, target, &proof.inner, s, 2).ok_or(XorAndError::ProofShape)?;
         t.absorb_ext(LABEL_VALUE, &[proof.value]);
         if reduced != self.weight_eval(&e, &eq_table(&rho_wire), gamma) * proof.value {
             return Err(XorAndError::Inner);

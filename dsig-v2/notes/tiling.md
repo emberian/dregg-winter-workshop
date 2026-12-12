@@ -654,3 +654,29 @@ Times in ms, `Qrom128`:
   matters before the row commitment lands.
 * A coprocessor that reads its segment's padding (none does today) must now find the padding
   instance or zeros there; `committed_table` refuses a table that does not.
+
+### 7.8 Segments of several parts (2026-12-12, lane `lane-structure-2`)
+
+A segment whose data is not one product of prefixes is a list of *parts*
+(`Layout::tiled_parts`), each its own split of the segment's variables into axes; the segment's
+pieces are its parts' pieces, and a position no part covers reads zero. An axis may hold data in
+one entry only (`Pad::Only`, the cover `Block { free: 0, offset }`), which puts a part's lower axes
+in an aligned block. The first user is a `sem_vm` region with field rows: its lane is a body of
+words and, further up, an aligned block of eight-word slots of which five limbs and a prefix of
+the slots are used, so it is the parts `[words by the body, lanes]` and
+`[5 of 8 limbs, live slots, the block's index, lanes]` (`structure.md` 4.5, with the numbers).
+
+* Parts must be shown disjoint, or the layout is refused (`LayoutError::Parts`): they agree on a
+  run of upper axes and, below it, lie in disjoint ranges of entries. Disjointness is the honest
+  prover's completeness (a position in two pieces reads their sum), not soundness.
+* The descriptor of a segment of one part is unchanged; several parts are an all-ones count, the
+  number of parts and each part's axes. `committed_table` checks a logical table against the
+  parts (`conforms_parts`): a word no part covers is zero, a padding lane's word is the padding
+  instance's.
+* Lean: no statement changes. `mle_tiledView` takes any list of pieces, each with its own axes,
+  and `Pad::Only` is `Cover.block 0 e`. Added: `partsPieces` (a lane of 8 words: a body of 3, and
+  two slots of two words in the upper half of which the first word is live),
+  `parts_instance_wf`, `parts_instance_identity`, `parts_uncovered_zero` (the gap and the slots'
+  second words read zero for every committed table), and the teeth `tooth_wrong_block` (the slot
+  part read as the lane's other block) and `tooth_parts_meet` (a word in two pieces reads the sum
+  of two committed entries).

@@ -183,7 +183,7 @@ pub struct LeafClaims {
 /// what the GKRs proved and not chosen after `alpha`.
 fn absorb_claims(shape: &LeafShape, hat: &ZkLeafClaim, corr: &ZkLeafClaim, t: &mut BinTranscript) {
     let d = [shape.log_n, shape.l1, shape.mvars, shape.data_pad, shape.mask_pad].map(|x| x as u8);
-    t.absorb(b"bitz-zk-leaf/shape", &d);
+    t.absorb_small(b"bitz-zk-leaf/shape", &d);
     for c in [hat, corr] {
         t.absorb_ext(b"bitz-zk-leaf/point", &c.point);
         t.absorb_ext(b"bitz-zk-leaf/value-kappa", &[c.value, c.kappa]);
@@ -1008,7 +1008,7 @@ mod tests {
         // The alpha of a verifier that absorbs only the shape.
         let mut t_old = s.t.clone();
         let d = [shape.log_n, shape.l1, shape.mvars, shape.data_pad, shape.mask_pad].map(|x| x as u8);
-        t_old.absorb(b"bitz-zk-leaf/shape", &d);
+        t_old.absorb_small(b"bitz-zk-leaf/shape", &d);
         let alpha_old = t_old.challenge_ext();
         let delta = BinExt::ONE + BinExt::ONE.mul_gf64(dsig_binfield::GF2_64(7));
         let mut hat = s.hat_claim.clone();

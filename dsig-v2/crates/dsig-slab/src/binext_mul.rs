@@ -1165,8 +1165,8 @@ impl<'a> BinExtMulCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(BinExtMulError::Segment);
         }
-        t.absorb(LABEL_PLAIN, &self.digest);
-        t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL_PLAIN, &self.digest);
+        t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
         Ok(t.challenge_exts(self.system.row_vars()))
     }
 }
@@ -1245,7 +1245,7 @@ impl CoVerifier for BinExtMulCo<'_> {
     ) -> Result<Vec<Claim>, BinExtMulError> {
         let tau_i = self.bind(layout, t)?;
         let rv = self.system.row_vars();
-        let (r_i, f_outer) = verify_rounds(t.inner_mut(), LABEL_PLAIN_OUTER, BinExt::ZERO, &proof.outer, rv, 3)
+        let (r_i, f_outer) = verify_rounds(t, LABEL_PLAIN_OUTER, BinExt::ZERO, &proof.outer, rv, 3)
             .ok_or(BinExtMulError::ProofShape)?;
         t.absorb_ext(LABEL_PLAIN_FINALS, &proof.finals);
         let gamma = t.challenge_ext();
@@ -1444,11 +1444,14 @@ impl<'a> SimdBinExtMulCo<'a> {
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
         self.check_layout(layout)?;
-        t.absorb(LABEL_SIMD, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
-        t.absorb(LABEL_SIMD, &(self.lane_vars as u64).to_le_bytes());
-        t.absorb(LABEL_SIMD, &(self.lane_bit_vars as u64).to_le_bytes());
-        t.absorb(LABEL_SIMD, &(self.block as u64).to_le_bytes());
-        t.absorb(LABEL_SIMD, &(self.seg.0 as u64).to_le_bytes());
+        match &self.digest {
+            Some(d) => t.absorb_digest32(LABEL_SIMD, d),
+            None => t.absorb_words(LABEL_SIMD, &[]),
+        }
+        t.absorb_word(LABEL_SIMD, self.lane_vars as u64);
+        t.absorb_word(LABEL_SIMD, self.lane_bit_vars as u64);
+        t.absorb_word(LABEL_SIMD, self.block as u64);
+        t.absorb_word(LABEL_SIMD, self.seg.0 as u64);
         let tau_i = t.challenge_exts(self.system.row_vars());
         let tau_l = t.challenge_exts(self.lane_vars);
         Ok((tau_i, tau_l))
@@ -1573,7 +1576,7 @@ impl CoVerifier for SimdBinExtMulCo<'_> {
         let lv = self.lane_vars;
 
         let (r_outer, f_outer) =
-            verify_rounds(t.inner_mut(), LABEL_SIMD_OUTER, BinExt::ZERO, &proof.outer, rv + lv, 3)
+            verify_rounds(t, LABEL_SIMD_OUTER, BinExt::ZERO, &proof.outer, rv + lv, 3)
                 .ok_or(BinExtMulError::ProofShape)?;
         t.absorb_ext(LABEL_SIMD_FINALS, &proof.finals);
         let gamma = t.challenge_ext();
@@ -1822,8 +1825,8 @@ impl<'a> BinExtMulZkCo<'a> {
         {
             return Err(BinExtMulError::Segment);
         }
-        t.absorb(LABEL_ZK, &self.digest);
-        t.absorb(LABEL_ZK, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL_ZK, &self.digest);
+        t.absorb_word(LABEL_ZK, self.seg.0 as u64);
         Ok(t.challenge_exts(self.system.row_vars()))
     }
 

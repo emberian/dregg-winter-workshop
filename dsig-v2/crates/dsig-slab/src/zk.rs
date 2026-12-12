@@ -47,8 +47,8 @@ use dsig_binfield::zk_ligero::{
 };
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_field::keccak::{DIGEST_BYTES, DIGEST32_BYTES};
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_field::keccak::DIGEST32_BYTES;
 use dsig_field::Field;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
@@ -853,7 +853,7 @@ impl ZkOpening {
         let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
         let root = match profile {
             BinZkProfile::Everyday80 => LigeroRoot::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
-            BinZkProfile::Standard128 => LigeroRoot::D50(take(&mut input, DIGEST_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => LigeroRoot::D50(take(&mut input, BIN_DIGEST_BYTES)?.try_into().ok()?),
         };
         let commitment = ZkTraceCommitment(ZkLigeroCommitment { profile, root });
         let mask_sum = take_ext(&mut input)?;
@@ -941,7 +941,7 @@ impl ZkCosetBaseFoldOpening {
         let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
         let root = match profile {
             BinZkProfile::Everyday80 => ZkDigest::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
-            BinZkProfile::Standard128 => ZkDigest::D50(take(&mut input, DIGEST_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => ZkDigest::D50(take(&mut input, BIN_DIGEST_BYTES)?.try_into().ok()?),
         };
         let commitment = ZkBaseFoldCommitment { profile, root };
         let mask_sum = take_ext(&mut input)?;
@@ -1196,7 +1196,7 @@ impl ZkSlabProver {
         debug_assert_eq!(bank.values.len(), total_mask_slots(shapes, n));
 
         let start = crate::slab::Span::now();
-        let (pcs_state, root_bytes) = match mode {
+        let (pcs_state, commitment) = match mode {
             ZkPcsMode::Ligero => {
                 let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
                     .map_err(ZkSlabError::Ligero)?;
@@ -1209,7 +1209,7 @@ impl ZkSlabProver {
                     None => zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng)
                         .map_err(ZkSlabError::Ligero)?,
                 };
-                (ZkSlabPcsState::Ligero(trace_state), commitment.root_bytes().to_vec())
+                (ZkSlabPcsState::Ligero(trace_state), ZkSlabCommitment::Ligero(commitment))
             }
             ZkPcsMode::CosetBaseFold => {
                 let params = ZkBaseFoldTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
@@ -1217,20 +1217,14 @@ impl ZkSlabProver {
                 let (commitment, bf_state) =
                     zk_basefold::commit_zk_basefold_trace(&params, data, &blind_prefix, &bank.values, rng)
                         .map_err(ZkSlabError::BaseFold)?;
-                (ZkSlabPcsState::CosetBaseFold(bf_state), commitment.root.as_bytes().to_vec())
+                (ZkSlabPcsState::CosetBaseFold(bf_state), ZkSlabCommitment::CosetBaseFold(commitment))
             }
         };
 
         if crate::slab::trace_enabled() {
             crate::slab::trace("zk commit", start, format_args!("2^{} bits, {} mask slots", bit_vars, bank.values.len()));
         }
-        if mode == ZkPcsMode::CosetBaseFold {
-            t.absorb(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
-        }
-        t.absorb(LABEL_STATEMENT, statement);
-        t.absorb(LABEL_STATEMENT, &layout.descriptor());
-        t.absorb(LABEL_STATEMENT, &[profile.id()]);
-        t.absorb(LABEL_ROOTS, &root_bytes);
+        bind_statement(t, &commitment, statement, &layout, profile);
 
         Ok(Self {
             profile,
@@ -1267,7 +1261,7 @@ impl ZkSlabProver {
             return Err(ZkSlabError::Masks);
         }
         let (pads, base) = (mask.polys[0].as_slice(), at.offsets[0]);
-        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.next as u64);
         let start = crate::slab::Span::now();
         let mut replay = t.clone();
         let bits = crate::slab::Bits { layout: &self.layout, words: &self.data_words };
@@ -1312,7 +1306,7 @@ impl ZkSlabProver {
         if c.mask_degrees(&self.layout).len() != masks.len() {
             return Err(ZkSlabError::Masks);
         }
-        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.next as u64);
         let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
         let bits = ZkBits::new(&self.layout, &self.data_words, &self.blind_prefix);
         let start = crate::slab::Span::now();
@@ -1465,6 +1459,26 @@ impl ZkSlabCommitment {
             Self::CosetBaseFold(_) => ZkPcsMode::CosetBaseFold,
         }
     }
+
+    /// Absorb the root as the digest it is ([`LigeroRoot::absorb_into`], [`ZkDigest::absorb_into`]).
+    fn absorb_root(&self, t: &mut BinTranscript) {
+        match self {
+            Self::Ligero(c) => c.0.root.absorb_into(t, LABEL_ROOTS),
+            Self::CosetBaseFold(c) => c.root.absorb_into(t, LABEL_ROOTS),
+        }
+    }
+}
+
+/// The statement both sides bind before the first coprocessor: the opening's mode, the
+/// application statement, the layout, the profile and the commitment's root.
+fn bind_statement(t: &mut BinTranscript, commitment: &ZkSlabCommitment, statement: &[u8], layout: &Layout, profile: BinZkProfile) {
+    if commitment.mode() == ZkPcsMode::CosetBaseFold {
+        t.absorb_header(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
+    }
+    t.absorb_header(LABEL_STATEMENT, statement);
+    t.absorb_header(LABEL_STATEMENT, &layout.descriptor());
+    t.absorb_small(LABEL_STATEMENT, &[profile.id()]);
+    commitment.absorb_root(t);
 }
 
 pub struct ZkSlabVerifier {
@@ -1507,7 +1521,6 @@ impl ZkSlabVerifier {
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
         commitment: ZkSlabCommitment,
-        root_bytes: &[u8],
         statement: &[u8],
         profile: BinZkProfile,
         t: &mut BinTranscript,
@@ -1527,13 +1540,7 @@ impl ZkSlabVerifier {
             })
             .collect();
         let (batch_layout, num_masks) = MaskLayout::at(slot, &vec![2; n]);
-        if commitment.mode() == ZkPcsMode::CosetBaseFold {
-            t.absorb(LABEL_STATEMENT, LABEL_PCS_MODE_COSET_BASEFOLD);
-        }
-        t.absorb(LABEL_STATEMENT, statement);
-        t.absorb(LABEL_STATEMENT, &layout.descriptor());
-        t.absorb(LABEL_STATEMENT, &[profile.id()]);
-        t.absorb(LABEL_ROOTS, root_bytes);
+        bind_statement(t, &commitment, statement, &layout, profile);
         Self {
             profile,
             layout,
@@ -1569,7 +1576,6 @@ impl ZkSlabVerifier {
             layout,
             shapes,
             ZkSlabCommitment::Ligero(opening.commitment),
-            opening.commitment.root_bytes(),
             statement,
             profile,
             t,
@@ -1597,7 +1603,6 @@ impl ZkSlabVerifier {
             layout,
             shapes,
             ZkSlabCommitment::CosetBaseFold(opening.commitment),
-            opening.commitment.root.as_bytes(),
             statement,
             profile,
             t,
@@ -1630,7 +1635,7 @@ impl ZkSlabVerifier {
         if c.mask_degrees(&self.layout) != self.shapes[self.next] {
             return Err(ZkSlabError::Masks);
         }
-        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.next as u64);
         let (claims, queries) = c.verify_zk(&self.layout, proof, t).map_err(ZkSlabError::Coprocessor)?;
         if queries.len() != layouts.len() {
             return Err(ZkSlabError::Masks);
@@ -1658,7 +1663,7 @@ impl ZkSlabVerifier {
             return Err(ZkSlabError::Masks);
         }
         let base = layouts[0].offsets[0];
-        t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.next as u64);
         let mut rec = Recorder::verifier(base, shape, &proof.products);
         let hidden = c.verify_in(&self.layout, &proof.inner, &mut rec, t).map_err(ZkSlabError::Coprocessor)?;
         let queries = rec.seal_verifier(&proof.cross, &proof.opened, t).ok_or(ZkSlabError::Masks)?;
@@ -1976,7 +1981,7 @@ mod tests {
         for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
             let root = match profile {
                 BinZkProfile::Everyday80 => LigeroRoot::D32([1u8; DIGEST32_BYTES]),
-                BinZkProfile::Standard128 => LigeroRoot::D50([2u8; DIGEST_BYTES]),
+                BinZkProfile::Standard128 => LigeroRoot::D50([2u8; BIN_DIGEST_BYTES]),
             };
             let opening = ZkOpening {
                 profile,
