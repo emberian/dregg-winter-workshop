@@ -312,6 +312,26 @@ rows per chain, table 2^23 / 2^25, proof 231,944 / 228,944 B of which the adjace
 adjacent hosts, one shift and one broadcast host) 16,484 / 17,924 B, verifier 34,095 / 36,261
 `GF(2^320)` products and 4,472 / 4,214 permutations.
 
-**Not done.** A compiled-book instance of `book_sound_ports` with a read enabled; the source-side sum-check of a shift
-across regions of different lane counts in Lean (still Rust-tested only); the hiding mode refuses
-static reads.
+**Satisfiable.** `tooth_static_reads_satisfiable`: the executor's run of `staticReadsBook` on
+`(2, 5)` (five lanes, the words `jit.eval_1_vec` gives) meets every hypothesis of
+`book_sound_ports`, `StaticFact` with three enabled reads (a shift across regions and two
+broadcasts) decided by the kernel through `staticFact_of_lookOk`.
+
+**Different lane counts** (`PortChecks` section 4d). The Rust reduces `N(ρ)` by a degree-2
+sum-check over the *source's* `mB` variables of `S_s~(pad(ρ, n), v) A(v)`, `n = max(m, mB)`, and
+checks the last round against `shift_eval(pad(ρ, n), pad(ρ₂, n), s) A~(ρ₂)`. `cross_shift_sum`:
+`N~(ρ) = Σ_{v < 2^mB} S_s~(ρ ‖ 0, v) A(v)` for `N(u) = A(u + s)` (`0` past the source's last lane),
+any `n ≥ m, mB`. `shiftEval_restrict`: that summand's factor, extended over the `mB` variables, is
+`S_s~(ρ ‖ 0, ρ₂ ‖ 0)` at `ρ₂`. Both rest on `shift_sum` (the lane identity for any stride) and
+`mle_append_zeros` (a point padded with zeros reads the smaller cube). No factor
+`Π(1 - ρ₂,hi)` appears: the sum-check runs over the source's cube, not a padded one.
+`tooth_cross_shift_unpadded`: summing over the host's cube with the source unpadded is wrong.
+
+**Not done.** The hiding mode refuses static reads.
+
+**Prover growth from 2^23 to 2^25** (counted by phase, `DSIG_SLAB_TRACE` with opcount deltas,
+Mac, one run, `measure-4b-static-reads-phases.txt`): commit `BaseMul` 8.91M → 159.4M and opening
+`ExtScalarMul` 0.98M → 13.35M; every other phase grows 3.8x or less, except the opening's
+`ExtMul` (0.79M → 6.29M). The plan row changes rate: Classical128 2^23 is
+`log_inv_rate 2, folds [5, 3], 179 queries`, 2^25 is `log_inv_rate 4, folds [6, 3], 89 queries`,
+so the codeword per bit is 4x longer (commit permutations 49K → 655K).
