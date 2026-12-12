@@ -20,9 +20,12 @@ assumption is stated). `vp_cNN` is the program that verifies one `BinPcs` openin
    * **ports**: the arena link is 65.9% of the proof's bytes, 58.8% of the products and 24.6% of
      the permutations. Each of the program's 2,021 arena ports costs 14 field elements (560 B) in
      the proof, 508 products and 9 permutations to verify [M];
-   * **the program's description**: 41,567 permutations (56.5%) hash the book: the statement
-     absorbs its 1.9 MB, and the region and field coprocessors each hash their systems again
-     when they are constructed [M; C for where];
+   * **the program's description**: 28,216 permutations hash the book: the statement absorbs
+     its 1.9 MB (14,101), and the region and field coprocessors hash their systems again when
+     they are constructed (14,115) [M; C for where]. (This line said 41,567 until 2026-12-12:
+     the measuring test hashed the proof's own bytes inside the counted span, 13,353
+     permutations that are no verifier's work; section 1.2 has the correction. The statement
+     now absorbs a digest, section 4.6.)
    * **public matrices evaluated by the verifier**: the regions' constraint rows at a point are
      295,703 products for 49,395 terms, the field systems' 52,339, the claim batch's tiling
      weights 147,747 for 120 claims [M].
@@ -85,7 +88,8 @@ lane alone (608 ports, 2 lanes) is 8,593 elements.
 | phase | `GF(2^320)` products | permutations |
 |---|---|---|
 | statement binding (1,914,844 B) | 0 | 14,101 |
-| other hashing outside the runs (the coprocessors' system digests) | 0 | 27,466 |
+| the coprocessors' system digests | 0 | 14,113 |
+| the measuring test's digest of the proof (1,815,893 B; not verifier work) | 0 | 13,353 |
 | entry | 1,037 | 75 |
 | regions (`RaggedSimdWordAndCo`, 15 regions) | 295,703 | 883 |
 | field coprocessors (10) | 52,339 | 1,080 |
@@ -98,6 +102,13 @@ lane alone (608 ports, 2 lanes) is 8,593 elements.
 | claim batch (120 claims) | 147,747 | 1,186 |
 | `pcs::verify` | 17,889 (+54,301 by constants) | 4,832 |
 | **total** | **1,747,737** | **73,546** |
+
+**Correction (2026-12-12).** The permutation totals of this section, of section 0 and of
+`pointer-link.md` section 10 were counted by `query_phase_measure` with its own digest of the
+proof's bytes inside the span: `bytes / 136` permutations too many. The verifier's own count is
+the total less that: `vp_c22` 60,193 (not 73,546), and after ports as rows 44,856 (not 50,079);
+`vp_c13` 34,101 then 26,898; `vp_c17` 44,422 then 33,703; `vp_c27` 65,918 then 48,696. Products
+are unaffected. The test now counts before it hashes.
 
 `vp_c13`: 1,017,063 and 41,548; `vp_c17`: 1,387,115 and 54,949. Verify time 25, 32 and 60 ms in
 this build. For comparison `tree 13` (`recursion.md` 1.2): 40,104 and 8,292, of which the opening
@@ -196,7 +207,10 @@ verifier's; the rest from section 1.2 with the parts each step removes (S1 keeps
 2.9k a host, the claim batch at a third and the Keccak GKR's verifier with its linear layer
 carried, which is `recursion.md`'s unmeasured 5k). The first measurement that can refute the
 table is S1's own: after ports as rows, `vp_c22`'s proof should verify in about 0.83M products
-and 59k permutations and be about 0.7 MB; after the digest, 17k permutations. Time at the fixed
+and 59k permutations and be about 0.7 MB; after the digest, 17k permutations. Measured
+(2026-12-12, sections 4.1 and 4.6, the test's own hashing taken out): 855,038 products and 44,856
+permutations at 710,299 B after ports as rows; 855,038 and 15,991 at 708,199 B after the
+digest. Time at the fixed
 point: `vp_c22` proves in 2.4 s on a `2^28` table today (the coordinator's figure); I expect 2 to
 4 s a step at `2^28` and about 10 s at `2^30`, not measured.
 
@@ -354,12 +368,88 @@ slot block, two axes cut at the larger extent, which the present tiling already 
 bytes of every proof of a book with field rows. A layout change, not a commitment change, but
 it moves bytes: ember's call (section 7).
 
-### 4.6 The description
+### 4.6 The description (built 2026-12-12)
 
-A verifier that hashes 1.9 MB of statement and then the same systems twice more pays 41,567
-permutations before it checks anything. The statement should absorb a digest of the book
-(computed once, pinned by a recursive verifier as its key), and the coprocessors' digests should
-be that one. This changes what the transcript absorbs: ember's call.
+A verifier that absorbs 1.9 MB of statement and then hashes the same systems again paid 28,216
+permutations before it checked anything. Now:
+
+**What is hashed.** `bookDigest = TurboSHAKE256(SVB6 bytes, domain 0x2F)` at the width of the
+commitment's digest (`dsig_field::keccak::Digest`, 50 bytes today; `DOMAIN_SEM_BOOK`; Lean
+`SemVmBookDigest.bookDigest`): the bytes of the
+`.sembook` file, as Lean's `encodeSemBook` emits them and `SemVmProgram::from_lean_book_bytes`
+decodes them. Name, hash kind, root mode and every region's cost, circuit, record, effects, ports
+public tables and field system are in those bytes; the old statement bound the circuits' Rust
+re-encoding and neither the ports nor the public tables' contents (`DRIFT_LEDGER` V2-9). It is computed once, when a book is loaded
+(`SemVmProgram::book_digest`).
+
+**Where it enters.** The statement the slab binds (`dsig-spine/statement`, after the layout's
+descriptor and the opening's parameters, before the root) is `bookDigest | hash domain byte |
+rounds | the public statement | the trace's shape`: the hash kind is beside the digest because a
+loaded book's can be overridden (`with_hash_kind`). **No coprocessor absorbs a description of
+its own**: the entry's, the regions' and the field coprocessors absorbed a 32-byte digest of
+their systems, and the pointer, adjacent, aligned and in-place links their hosts' port lists as
+bytes (65,448 B for the arena link at `vp_c22`); in `sem_vm` they are built `bound` and absorb
+their label alone (`WordAndCo::bound`, `SimdWordAndCo::bound`, `RaggedSimdWordAndCo::bound`,
+`SimdBinExtMulCo::from_seg_bound`, and `.bound()` on `PointerLinkCo`, `AdjacentLinkCo`,
+`AlignedLinkCo`, `KeccakInPlaceCo`). Other users of those coprocessors keep what they absorbed.
+The hiding link (`pointer_link_zk.rs`) still absorbs its description. `wire.md` 2.3 puts the
+digest in the header after the layout and before the public values, which is where it is.
+Protocol labels `sem-vm/binpcs/v8`, `akita/v8`,
+`zk/v10`, `zk-oblivious/v10`; the proof's bytes have the layout they had.
+
+**What a verifier that holds only the digest must be given.** Everything its checks read from
+the book, since it cannot recompute any of it: (a) what fixes the layout and the links, each
+region's word count, slot block, record width and port lists (a few kilobytes; for a verifier
+program these are constants of its own book, so they are bound by *its* digest); (b) the value
+of each region's and each field system's constraint rows at the points the sum-checks end on,
+and of each public table at its link's point: 15 + 10 + the tables' claims at `vp_c22`, which
+is what "carried claims" carries, to a decider who holds the description (section 4.1 (c)). The
+digest itself it absorbs and never opens.
+
+**Measured**, `vp_c22` (hbox, `opcount` build of origin/main `1f60faf5` plus this change, one
+run, deterministic): permutations 44,856 to 15,991 (predicted about 17k); products 855,038 to
+855,038; proof 710,299 to 708,199 B (the challenges moved, the protocol's messages did not). By
+phase: the opening 4,801, arena link 2,291, permutations in place 1,890, calls with carried
+inputs 1,749, adjacent link 1,565, claim batch 1,185, fields 1,081, regions 883, call link 403,
+entry 76, wiring 43, statement binding 24. Of the 28,865 removed, 14,077 were the statement,
+14,113 the coprocessors' hashing of their systems and 675 the links' descriptions (481 of them
+the arena link's). `vp_c13` 26,898 to 11,381, `vp_c17` 33,703 to 14,966, `vp_c27` 48,696 to
+17,302. Prover time not measured (hbox was at load 30 to 290 all through): it hashes the
+description once when the book is loaded where a proof hashed it three times.
+
+**Tests.** `a_proof_for_another_book_of_the_same_shape_is_refused`: the same regions under
+another name (one byte of the book), so that nothing but the digest tells the two apart; a
+proof for one is refused under the other in the transparent and the hiding mode, and accepted
+with the digest left out on both sides (`skip_check("book")`). `book_digests_are_the_lean_ones`:
+Rust's digest of the 17 embedded books against `book_digests.txt`, which Lean's emitter writes.
+
+**Not proved.** There is no Lean statement beyond the definitions. That two books with equal
+bytes are the same compiled book is the injectivity of `encodeSemBook`: no Lean decoder exists
+(`ZKVM_CONVERGENCE.md`, `decodeSemBook_encode`). **Width.** The digest is a
+`dsig_field::keccak::Digest`, so it follows the wire switch to 48 bytes with the roots
+(`wire.md` 4.1). My first version had 32 bytes, as the digests it replaced; `lane-wire` and the
+coordinator caught it: by the accounting's collision term `4 t^2 / 2^D` at `t = 2^64` a 256-bit
+digest is `2^-126`. The verifier program's own `stmtDigest` is still 32 bytes, because it is
+exposed as the VM's four-word root (section 9, item 1).
+
+**The tree-13 resume position stays a constant** (23 before this change, 112 after it). I was
+asked to make it an input of the opening's verifier program and did not: the position is where
+the opening's stream sits against the duplex's 136-byte blocks, and the transcript program's
+whole layout is compiled against it (`SemVmTranscript.txPlan`: which lanes absorb and which
+refill, each lane's 95-word template, the arena's cells). As an input it needs every transcript
+lane to rotate its 17-word chunk by a variable byte count (about 136 AND rows on a lane of about
+900 words) and each refill lane to choose between the sponge before and after its block's
+permutation, on every lane of every resumed program; or 136 template tables for the verifier to
+evaluate. The pin ends cheaply in the framing instead: if the opening always starts on a block
+boundary (one aligning absorb before `pcs::open`, at most one permutation a proof), the constant
+is `.resume 0` for every shape and never moves. That changes what every slab proof absorbs, so
+it is put to `lane-wire` and not built here. A program that verifies a whole proof starts from a
+fresh transcript and has no such constant: the pin belongs to the opening-only stage. The
+statement does bind it now, through the book's digest, and
+`verifier_program_refuses_an_opening_at_another_position` shows the program compiled for byte
+112 trapping on an honest opening of the same proof that starts at byte 133. (No check of the
+program can be switched off to make it accept: at another position every block the sponge
+permutes differs.)
 
 ### 4.7 Hosting an emitted word circuit, and 32-bit code
 
@@ -484,6 +574,27 @@ quantum bound (`dsig-binfield/src/accounting.rs`).
 * **Ceno** (2024/387): commits the GKR circuit's inputs, advice included; identical opcode
   circuits as data-parallel copies; no measurements; relation correctness proved, no soundness
   theorem end to end.
+* **Proof-Carrying Data via Holography Accumulation** (Paslis, Ràfols, Zacharakis, 2026/538;
+  I read the introduction, the contributions, the definition of the relation in 2.2 and 4, and
+  the decider's overview, not the reductions or their proofs). **Verdict: it is the statement
+  section 4.1 (c) lacked, for the part we need, and its headline decider does not transfer.**
+  A verifier's work is split into checks on the witness and *holographic checks*, evaluations
+  of public matrix polynomials `M(X, Y)` at points the verifier chose; those claims (a point and
+  a value: short and public) are accumulated across steps by a sum-check reduction
+  (`Π_GBF`, a relation of inner products of Hadamard products with vectors `M v`), without
+  auxiliary commitments in its "commitment-free" form, for CCS and in a multilinear form (I did
+  not check that form for an assumption on the characteristic). It supports a commitment "whose evaluation proof verification can be efficiently
+  arithmetized" (it names FRI, STIR, WHIR, Binius, Basefold): the opening is verified in the
+  circuit and only the holographic claims are carried, which is our arrangement. What fits:
+  the regions' and field systems' constraint rows at a point, the gather's weights and public
+  tables are such `M`; the tiling weights are the layout's 0/1 matrix at `(z, r)` and fit too.
+  What does not transfer: the efficient decider needs a homomorphic commitment to the matrix
+  polynomials (one linear combination and one evaluation proof); with a hash-based opening our
+  decider evaluates each matrix once at its accumulated point, `O(nnz)` products, once at the
+  end of a chain. Its security is by the compilers of BCMS20 and BMNW25: the usual heuristic
+  step of a random oracle evaluated in a circuit, with no query budget or quantum bound stated
+  beside ours. Its claims are theorems on paper; I did not look for an implementation or
+  measurements.
 * **Vector Commit-and-Reduce** (2026/2790, "Canopy"; sections 1, 2.3, 2.4 and 9 read by the
   coordinating session, the figures below checked against its tables): cut each oracle's Merkle
   tree at depth `d`, map the block roots into the field, encode that vector with a lower-rate
@@ -534,7 +645,7 @@ check's ChaCha20 region. It touches the region compiler and its refinement only,
 can build it while item 1 is in the slab.
 
 **Ember's decisions**, with the numbers: (i) the statement absorbs the book's digest, not the
-book: 41,567 permutations of 73,546 at `vp_c22`; (ii) the lane's word axis by live ranges: at
+book (decided yes, built, section 4.6): 28,865 permutations of 44,856 at `vp_c22`; (ii) the lane's word axis by live ranges: at
 least 45M of 142M bits, and the bytes of every proof with field rows; (iii) a framing in which a
 sum-check round is one permutation and absorbed data is word-aligned: about 6k of the 9k round
 permutations, and most of the transcript lane's 911 words; (iv) the Merkle opening's format for
@@ -551,3 +662,75 @@ not fetch one paper (Mikros). Prover times here are from an `opcount` build and 
 `dsig-v2/notes/structure/`: `measure.patch` (the trace and prints, against `ea1652e6`),
 `parse_vslab.py` (section 1.2's table from the log), `measure-1-vp.txt`, `gather_bench.rs` (an
 example for `dsig-slab`, run with `--features dsig-field/opcount`), `gather-1.txt`.
+
+## 9. What remains, for the next agent (written 2026-12-12)
+
+**State.** Committed: this note; ports as rows in the pointer link (`855f02f3`, section 4.1,
+`pointer-link.md` 10); the book bound by its digest and no description absorbed by a coprocessor
+(section 4.6). Unfinished and not in the tree: the layout change for live ranges, as
+`structure/layout-parts.patch`. Not started: static keyed reads, ports as rows for the other
+links, carried claims. The wire design is `lane-wire`'s (`dsig-v2/notes/wire.md`); the hosted
+circuits are `3792139f` and their helper reports to the coordinator.
+
+**How to measure** (hbox, my directory `/home/hbox/lanes/dww-lane-structure`, scripts there):
+`hbox-base.sh <tag>` builds the `panzk-zkvm` lib tests plain and with `dsig-field/opcount` into
+`bin/<tag>-{plain,opcount}`; `hbox-count.sh <tag>` runs `sem_vm::query_tests::query_phase_measure`
+on `c13,c17,c22,c27` (counts, deterministic); `SEMVM_VERIFY_TRACE=1` prints the verifier's counts
+by phase; `hbox-ab.sh <a> <b>` times two binaries alternately under the `hbox-bench` lock. Sync
+only committed files plus your own: on 2026-12-12 an `rsync` of `dsig-v2/crates` carried another
+lane's uncommitted `pcs.rs`. **How to re-emit tree 13** when the opening's position moves:
+`sem_vm::query_tests::tree_opening_probe` (ignored) prints `pos`; set it in
+`SemVmQueryPhase.vpShapes` (`.resume <pos>`); on bb2's shared tree under `bb2-shared-build`,
+`lake build PanZk.Zkvm.SemVmQueryPhase`, then `lake env lean --run` a file whose `main` is
+`PanZk.Zkvm.SemVmQueryPhase.emitQpArtifacts "<out>" ["c22", "t13"]`; `vp_c22`'s three files must
+come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qpplan`,
+`tx_t13.txplan`. `book_digests.txt` is written by `SemVmBookDigest.emitBookDigests` (the
+`sem-vm-artifacts` command of `ZkvmEmit`, or a `--run` file as above).
+
+**Next, in order.**
+
+1. **The statement digest of the verifier program is still 32 bytes** (`SemVmQueryPhase.stmtDigest`,
+   line 1187, and `stmtWords`, which takes four words of the sponge; Rust `stmt_digest`,
+   `sem_vm_query_tests.rs`). The coordinator asked for the commitment digest's width. It cannot be
+   widened alone: the program exposes it as the VM's settled root, which is four words
+   everywhere (`SemVmStatement.{pre_root, settled_root}: [u64; 4]`, `EntrySystem.w_post_root`,
+   Lean `entryCircuit` and `entryArenaPorts`, the four `.sementry` artifacts, the root record of
+   two cells in `ArenaHashPtr`). Either the VM's root takes the digest type (every statement and
+   entry circuit moves; six words at the wire switch), or the verifier program gets a statement
+   of its own beside the root. Decide it with `lane-wire`; do it with the switch. Until then
+   `stmtDigest` is `2^-126` by the accounting's collision term.
+2. **Rows packed by live ranges** (section 4.5). Apply `structure/layout-parts.patch` (against
+   `1f60faf5`; it compiled with `dsig-slab` and `panzk-zkvm`, and its tests were not run):
+   `Pad::Only`, `Layout::tiled_parts`, `parts_disjoint`, `conforms_parts`, the descriptor's
+   encoding of several parts (a segment of one part keeps its bytes). To do: tests in
+   `layout.rs` (a lane of a body prefix and an aligned slot block of which five words of eight
+   and `nslot` slots are live, lanes repeating: claims recompose; a set bit in the gap, in a
+   slot's tail and in an unused slot is refused; parts that meet are `LayoutError::Parts`);
+   one instance and a tooth in `Dsig/Spine/Tiling.lean`, whose `mle_tiledView` already holds for
+   any list of pieces, each with its own split into axes, so no statement changes; then
+   `sem_vm.rs` `build_plain_layout` (the line `Axis::zero(sys.transparent_word_vars(),
+   sys.word_count)`): for a region with a field block the lane's parts are
+   `[Axis::zero(wv, body)]` and `[Axis::zero(3, 5), Axis::zero(sv, nslot),
+   Axis::only(wv - 3 - sv, slot_base / block_words)]`, the upper axis `Axis::repeat(lv, acts)`.
+   `body` is `ret0_word + 1` (Lean `SemVmRegionsEmit` line 2855; `numWords` at 2553) and `nslot`
+   is one more than the largest slot a field row names (`CompiledSemRegion.nslot`; neither is in
+   the book's bytes, so check on load that no row or port names a word in `body .. slot_base`).
+   `examples/sem_vm_tiling.rs` models the layout from `Layout::axes` and needs the parts.
+   Hold it to: `vp_c22` 141.9M committed bits on a `2^28` table before, at most 97M and `2^27`
+   after; tree 13 byte-identical (no field rows); pieces per region and the claim batch's
+   products (147,747 for 120 claims at `vp_c22`) before and after. The slot part has
+   `2 · popcount(nslot) · (popcount(acts) + 1)` pieces; if the batch's products grow more than
+   the opening's shrink, drop the limb axis and keep eight words a slot.
+3. **Static keyed reads** (section 7 item 2, section 4.2), with `ports.md` 13's forgery first.
+4. **Ports as rows** for the adjacent and static links and the permutations in place: after the
+   digest they are 1,618 and 1,953 permutations and 45,419 and 114,889 products at `vp_c22`.
+5. **Carried claims** on public matrices (section 4.1 (c); section 6 on ePrint 2026/538).
+6. `pointer_link_zk.rs` (the hiding link) still absorbs its description; it is
+   `lane-hiding-design`'s file.
+
+**What blocks what.** 1 waits for the wire switch. 2 is independent and moves the tree-13
+position only if the layout's descriptor changes length for a tree (it should not). 3 removes
+pointer segments, so measure 2 first or both together. 5 needs nothing above but is only worth
+measuring after 3 and 4, when the public matrices are the largest part left. The resume position
+(section 4.6) moves with 2 to 4 for any shape whose transcript changes; `lane-wire` has the
+request to fix it in the framing.

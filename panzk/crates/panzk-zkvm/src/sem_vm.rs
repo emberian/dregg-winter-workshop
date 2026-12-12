@@ -62,7 +62,7 @@ use std::sync::OnceLock;
 
 use dsig_binfield::{BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
-use dsig_field::keccak::{RC, keccak_p, round as keccak_round};
+use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_SEM_BOOK, Digest, RC, keccak_p, round as keccak_round};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, SimdBinExtMulProof};
@@ -88,10 +88,10 @@ use dsig_slab::{Axis, CoProver, CoVerifier, Layout, SegId, SlabOpening, SlabProv
 use crate::bundle::{INTMUL_OFF_A, INTMUL_OFF_B, INTMUL_OFF_C, WordMulBinding};
 use crate::simd_jit::CompiledWordWitness;
 
-const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v7";
-const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v7";
-const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v9";
-const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v9";
+const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
+const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
+const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v10";
+const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v10";
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM7";
@@ -1480,14 +1480,30 @@ pub struct SemVmProgram {
     pub regions: Vec<SemRegion>,
     pub hash_kind: HashSpongeKind,
     pub root_mode: StateRootMode,
+    /// [`Self::book_digest`].
+    book_digest: Digest,
 }
 
 impl SemVmProgram {
-    pub fn new(
+    /// The name a statement gives this program: `TurboSHAKE256` ([`DOMAIN_SEM_BOOK`]) of the
+    /// Lean-emitted `SVB6` bytes it was decoded from, at the width of the commitment's digest
+    /// (Lean `SemVmBookDigest.bookDigest`). It is computed once, when the book is loaded; a
+    /// proof's transcript absorbs it in place of the description ([`Self::statement_bytes`]), no
+    /// verifier hashes a region, and the word, field and link coprocessors absorb no description
+    /// of their own (their `bound` forms). A verifier that holds only the digest needs, to check
+    /// a proof, what the checks themselves read from the book: each region's sizes and port lists
+    /// (the layout and the links) and the value of each region's and field system's constraint
+    /// rows at the points the sum-checks end on.
+    pub fn book_digest(&self) -> &Digest {
+        &self.book_digest
+    }
+
+    fn new(
         name: impl Into<String>,
         regions: Vec<SemRegion>,
         hash_kind: HashSpongeKind,
         root_mode: StateRootMode,
+        book_digest: Digest,
     ) -> Result<Self, SemVmError> {
         if regions.is_empty() {
             return Err(SemVmError::InvalidProgram("program book must contain at least one region".into()));
@@ -1506,11 +1522,12 @@ impl SemVmProgram {
                 )));
             }
         }
-        Ok(Self { name: name.into(), regions, hash_kind, root_mode })
+        Ok(Self { name: name.into(), regions, hash_kind, root_mode, book_digest })
     }
 
     /// Override the 64-byte sponge hash primitive (e.g. `Keccak256` vs `TurboShake12`) for a
-    /// loaded region book whose regions invoke `hash_64` over the hash coprocessor channel.
+    /// loaded region book whose regions invoke `hash_64` over the hash coprocessor channel. The
+    /// book's digest is of the bytes as loaded; a statement binds the kind in force beside it.
     pub fn with_hash_kind(mut self, hash_kind: HashSpongeKind) -> Self {
         self.hash_kind = hash_kind;
         for r in &mut self.regions {
@@ -1825,7 +1842,9 @@ impl SemVmProgram {
                 }
             }
         }
-        Self::new(book_name, regions, hash_kind, root_mode)
+        let mut book_digest: Digest = [0; DIGEST_BYTES];
+        dsig_field::keccak::turboshake256(bytes, DOMAIN_SEM_BOOK, &mut book_digest);
+        Self::new(book_name, regions, hash_kind, root_mode, book_digest)
     }
 
     fn from_pinned_sembook(bytes: &[u8], expected_sha256: &str, label: &str) -> Result<Self, SemVmError> {
@@ -2337,32 +2356,17 @@ impl SemVmProgram {
         Ok(())
     }
 
+    /// What a proof's transcript absorbs as its statement: the program, by its book's digest
+    /// ([`Self::book_digest`]: name, root mode and every region with its ports, effects and field
+    /// system are in the bytes it hashes); the hash kind in force; the public statement; the
+    /// trace's shape.
     fn statement_bytes(&self, stmt: &SemVmStatement, shape: &SemTraceShape) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(self.name.len() as u64).to_le_bytes());
-        out.extend_from_slice(self.name.as_bytes());
+        if !skip_check("book") {
+            out.extend_from_slice(&self.book_digest);
+        }
         out.push(self.hash_kind.domain_byte());
         out.push(self.hash_kind.rounds() as u8);
-        out.push(match self.root_mode {
-            StateRootMode::RetWord => 0,
-            StateRootMode::ArenaHashPtr => 1,
-        });
-        for r in &self.regions {
-            out.extend_from_slice(&r.cost.to_le_bytes());
-            let wprg = r.to_wprg_bytes();
-            out.extend_from_slice(&(wprg.len() as u64).to_le_bytes());
-            out.extend_from_slice(&wprg);
-            match &r.field {
-                None => out.push(0),
-                Some(fb) => {
-                    out.push(1);
-                    out.extend_from_slice(&(fb.slot_base as u64).to_le_bytes());
-                    let bx = fb.system.to_bytes();
-                    out.extend_from_slice(&(bx.len() as u64).to_le_bytes());
-                    out.extend_from_slice(&bx);
-                }
-            }
-        }
         out.extend_from_slice(&stmt.to_bytes());
         shape.write_to(&mut out);
         out
@@ -2588,7 +2592,7 @@ impl SemVmProgram {
         if hosts.is_empty() {
             return Ok(None);
         }
-        AdjacentLinkCo::new(layout, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("adjacent link: {e:?}")))
+        AdjacentLinkCo::new(layout, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("adjacent link: {e:?}")))
     }
 
     /// A companion's target part: the `Input` columns, then the `Output` columns in the upper half.
@@ -2616,7 +2620,7 @@ impl SemVmProgram {
         if hosts.is_empty() {
             return Ok(None);
         }
-        AlignedLinkCo::new(layout, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("aligned link: {e:?}")))
+        AlignedLinkCo::new(layout, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("aligned link: {e:?}")))
     }
 
     /// The sponge coprocessor of a companion table.
@@ -2648,7 +2652,7 @@ impl SemVmProgram {
         if hosts.is_empty() {
             return Ok(None);
         }
-        KeccakInPlaceCo::new(layout, self.hash_kind.variant(), hosts).map(Some).map_err(|e| SemVmError::Layout(format!("permutations: {e:?}")))
+        KeccakInPlaceCo::new(layout, self.hash_kind.variant(), hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("permutations: {e:?}")))
     }
 
     /// Write every companion table from its region's lanes (all of them, padding included): the
@@ -2741,7 +2745,7 @@ impl SemVmProgram {
         shape: &SemTraceShape,
     ) -> Result<Option<PointerLinkCo>, SemVmError> {
         let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, false)? else { return Ok(None) };
-        PointerLinkCo::new(layout, target, hosts).map(Some).map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
+        PointerLinkCo::new(layout, target, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
     }
 
     /// The transparent call/return link. Every trace has one: the entry's root call is a port.
@@ -2832,7 +2836,7 @@ impl SemVmProgram {
                 specs.push(RaggedRegionSpec::new(seg, lv, &self.regions[k].system));
             }
         }
-        RaggedSimdWordAndCo::new(layout, &specs)
+        RaggedSimdWordAndCo::bound(layout, &specs)
             .map_err(|e| SemVmError::Layout(format!("ragged regions: {e:?}")))
     }
 
@@ -2844,7 +2848,7 @@ impl SemVmProgram {
             let (Some(lv), Some(fb)) = (*opt_lv, &self.regions[k].field) else { continue };
             let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
             let seg_vars = layout.segments()[seg.0].vars;
-            let co = SimdBinExtMulCo::from_seg(layout, seg, &fb.system, lv, seg_vars - lv, fb.slot_base / fb.block_words())
+            let co = SimdBinExtMulCo::from_seg_bound(layout, seg, &fb.system, lv, seg_vars - lv, fb.slot_base / fb.block_words())
                 .map_err(|e| SemVmError::Layout(format!("field r{k}: {e:?}")))?;
             cos.push(co);
         }
@@ -2914,7 +2918,7 @@ impl SemVmProgram {
         shape: &SemTraceShape,
     ) -> Result<Wiring, SemVmError> {
         let mut w = Wiring::default();
-        let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry co: {e:?}")))?;
         pin_entry_statement(&mut w, |word_idx| entry_co.bit_position(layout, word_idx, 0), entry, stmt, None);
 
@@ -2928,7 +2932,7 @@ impl SemVmProgram {
                 if r.muls.is_empty() {
                     continue;
                 }
-                let rco = SimdWordAndCo::new(layout, &format!("r{k}"), &r.system, lv)
+                let rco = SimdWordAndCo::bound(layout, &format!("r{k}"), &r.system, lv)
                     .map_err(|e| SemVmError::Layout(format!("r{k}: {e:?}")))?;
                 for l in 0..(1usize << lv) {
                     for m in &r.muls {
@@ -2956,7 +2960,7 @@ impl SemVmProgram {
     ) -> Result<Wiring, SemVmError> {
         let layout = &plan.layout;
         let mut w = Wiring::default();
-        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
         pin_entry_statement(
             &mut w,
@@ -2976,7 +2980,7 @@ impl SemVmProgram {
                 if r.muls.is_empty() {
                     continue;
                 }
-                let rco = SimdWordAndCo::new(layout, &format!("r{k}"), &r.system, lv)
+                let rco = SimdWordAndCo::bound(layout, &format!("r{k}"), &r.system, lv)
                     .map_err(|e| SemVmError::Layout(format!("r{k} zk: {e:?}")))?;
                 for l in 0..(1usize << lv) {
                     for m in &r.muls {
@@ -3007,7 +3011,7 @@ impl SemVmProgram {
 
         // 1. Entry segment.
         let entry_w = fill_entry_witness(&entry, &exec.statement, exec.post_root, None);
-        let entry_co = WordAndCo::new(&layout, "entry", &entry.sys)
+        let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry co: {e:?}")))?;
         entry_co.fill(&layout, &entry_w, &mut words);
 
@@ -3100,7 +3104,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<SemTransparentInner, SemVmError> {
         let entry = load_entry_system(self.root_mode, false);
-        let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let entry_proof = sp.run_co("entry", &entry_co, rng, t)?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
@@ -3182,7 +3186,7 @@ impl SemVmProgram {
         t: &mut BinTranscript,
     ) -> Result<(), SemVmError> {
         let entry = load_entry_system(self.root_mode, false);
-        let entry_co = WordAndCo::new(layout, "entry", &entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
         let field_cos = self.field_cos(layout, shape)?;
@@ -3494,7 +3498,7 @@ impl SemVmProgram {
         let mut data_words = vec![0u64; layout.words()];
 
         // 1. Entry segment.
-        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Prove(format!("entry zk: {e:?}")))?;
         let entry_w = fill_entry_witness(&plan.entry, &exec.statement, exec.post_root, fuel_envelope);
         entry_co.fill(layout, &entry_w, &mut data_words);
@@ -3700,7 +3704,7 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(shape, oblivious)?;
         let layout = &plan.layout;
 
-        let entry_co = WordAndCo::new(layout, "entry", &plan.entry.sys)
+        let entry_co = WordAndCo::bound(layout, "entry", &plan.entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry zk: {e:?}")))?;
         let regions_co = self.build_ragged_regions_co(layout, shape)?;
         let keccak_co = shape.hash_log_instances.map(|lh| self.sponge_zk_co(layout, lh)).transpose()?;
@@ -5163,5 +5167,83 @@ mod tests {
         assert_ne!(first(&a), first(&b), "one seed, two executions");
         let pa = prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap();
         assert_eq!(pa, prog.prove_zk(&a, BinZkProfile::Everyday80, seed).unwrap(), "one seed, one execution: one proof");
+    }
+
+    /// A statement names its program by the book's digest. A proof made for one book is refused
+    /// under another book of the same shape: here the same regions under another name, so that
+    /// nothing but the digest tells the two apart and the proof is accepted when the digest is
+    /// left out of the transcript on both sides.
+    #[test]
+    fn a_proof_for_another_book_of_the_same_shape_is_refused() {
+        let a = SemVmProgram::embedded_recursive_tree().unwrap();
+        // The name is the string after the magic and the version.
+        let mut renamed = RECURSIVE_TREE_SEMBOOK.to_vec();
+        assert_eq!(&renamed[12..12 + a.name.len()], a.name.as_bytes());
+        renamed[12] ^= 1;
+        let b = SemVmProgram::from_lean_book_bytes(&renamed).unwrap();
+        assert_ne!(a.name, b.name);
+        assert_ne!(a.book_digest(), b.book_digest());
+        let mut want = [0u8; 50];
+        dsig_field::keccak::turboshake256(RECURSIVE_TREE_SEMBOOK, 0x2F, &mut want);
+        assert_eq!(a.book_digest(), &want);
+
+        let exec = a.execute(0, 3, 0, 100, [1, 2, 3, 4], vec![0, 10, 0, 15, 0, 1, 1, 2]).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+        let cross = |skip: &'static str| -> Result<(), String> {
+            SKIP_CHECK.with(|c| c.set(skip));
+            let out = (|| {
+                let tbl = a.assemble_plain_table(&exec, false).map_err(|x| format!("prove: {x:?}"))?;
+                let proof = a
+                    .prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [7; 32])
+                    .map_err(|x| format!("prove: {x:?}"))?;
+                a.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).map_err(|x| format!("own book: {x:?}"))?;
+                b.verify_binpcs(&exec.statement, BinTarget::Classical128, &proof).map_err(|x| format!("{x:?}"))
+            })();
+            SKIP_CHECK.with(|c| c.set(""));
+            out
+        };
+        let err = cross("").expect_err("a proof for one book verified under another");
+        assert!(err.starts_with("Rejected") || err.starts_with("Opening"), "{err}");
+        cross("book").expect("without the digest nothing tells the two books apart");
+
+        // The hiding mode binds the program the same way.
+        let zk = a.prove_zk(&exec, BinZkProfile::Everyday80, [8; 32]).unwrap();
+        a.verify_zk(&exec.statement, BinZkProfile::Everyday80, &zk).unwrap();
+        assert!(b.verify_zk(&exec.statement, BinZkProfile::Everyday80, &zk).is_err());
+    }
+
+    /// Rust's digest of every embedded book is the one Lean computes (`SemVmBookDigest.bookDigest`,
+    /// written by the emitter into `book_digests.txt`).
+    #[test]
+    fn book_digests_are_the_lean_ones() {
+        let books: [(&str, &[u8]); 17] = [
+            ("recursive_tree.sembook", RECURSIVE_TREE_SEMBOOK),
+            ("lazy_merkle_loop.sembook", LAZY_MERKLE_LOOP_SEMBOOK),
+            ("dynamic_dispatch.sembook", DYNAMIC_DISPATCH_SEMBOOK),
+            ("guarded_trap.sembook", GUARDED_TRAP_SEMBOOK),
+            ("skewed_multi_region.sembook", SKEWED_MULTI_REGION_SEMBOOK),
+            ("oblivious_branch_loop.sembook", OBLIVIOUS_BRANCH_LOOP_SEMBOOK),
+            ("secret_trip_count.sembook", SECRET_TRIP_COUNT_SEMBOOK),
+            ("sumcheck_rounds.sembook", SUMCHECK_ROUNDS_SEMBOOK),
+            ("lazy_merkle_adjacent.sembook", LAZY_MERKLE_ADJACENT_SEMBOOK),
+            ("sumcheck_rounds_adjacent.sembook", SUMCHECK_ROUNDS_ADJACENT_SEMBOOK),
+            ("perm_chain.sembook", PERM_CHAIN_SEMBOOK),
+            ("lazy_merkle_carried.sembook", LAZY_MERKLE_CARRIED_SEMBOOK),
+            ("digest50_climb.sembook", DIGEST50_CLIMB_SEMBOOK),
+            ("fc_butterfly.sembook", FC_BUTTERFLY_SEMBOOK),
+            ("fc_butterfly_rows.sembook", FC_BUTTERFLY_ROWS_SEMBOOK),
+            ("static_reads.sembook", STATIC_READS_SEMBOOK),
+            ("chacha20_block.sembook", CHACHA20_BLOCK_SEMBOOK),
+        ];
+        let lean = include_str!("../artifacts/sem_vm/book_digests.txt");
+        let mut seen = 0;
+        for line in lean.lines() {
+            let (name, hex) = line.split_once(' ').expect("a name and a digest");
+            let bytes = books.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no book {name}")).1;
+            let prog = SemVmProgram::from_lean_book_bytes(bytes).unwrap();
+            assert_eq!(prog.book_digest().iter().map(|b| format!("{b:02x}")).collect::<String>(), hex, "{name}");
+            seen += 1;
+        }
+        assert_eq!(seen, books.len());
     }
 }

@@ -1352,7 +1352,8 @@ pub struct SimdBinExtMulCo<'a> {
     pub lane_vars: usize,
     pub lane_bit_vars: usize,
     pub block: usize,
-    digest: [u8; 32],
+    /// The system's digest, which `bind` absorbs; none when the caller has bound the system.
+    digest: Option<[u8; 32]>,
 }
 
 impl<'a> SimdBinExtMulCo<'a> {
@@ -1376,8 +1377,23 @@ impl<'a> SimdBinExtMulCo<'a> {
         lane_bit_vars: usize,
         block: usize,
     ) -> Result<Self, BinExtMulError> {
+        let co = Self::from_seg_bound(layout, seg, system, lane_vars, lane_bit_vars, block)?;
+        Ok(Self { digest: Some(system.digest()), ..co })
+    }
+
+    /// [`Self::from_seg`] for a system the caller's transcript has already bound (a statement that
+    /// names the whole program by one digest): `bind` absorbs its label and no digest, and the
+    /// system is not hashed.
+    pub fn from_seg_bound(
+        layout: &Layout,
+        seg: SegId,
+        system: &'a BinExtSystem,
+        lane_vars: usize,
+        lane_bit_vars: usize,
+        block: usize,
+    ) -> Result<Self, BinExtMulError> {
         system.validate()?;
-        let co = Self { system, seg, lane_vars, lane_bit_vars, block, digest: system.digest() };
+        let co = Self { system, seg, lane_vars, lane_bit_vars, block, digest: None };
         co.check_layout(layout)?;
         Ok(co)
     }
@@ -1428,7 +1444,7 @@ impl<'a> SimdBinExtMulCo<'a> {
 
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(Vec<BinExt>, Vec<BinExt>), BinExtMulError> {
         self.check_layout(layout)?;
-        t.absorb(LABEL_SIMD, &self.digest);
+        t.absorb(LABEL_SIMD, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
         t.absorb(LABEL_SIMD, &(self.lane_vars as u64).to_le_bytes());
         t.absorb(LABEL_SIMD, &(self.lane_bit_vars as u64).to_le_bytes());
         t.absorb(LABEL_SIMD, &(self.block as u64).to_le_bytes());

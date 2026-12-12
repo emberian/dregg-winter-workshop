@@ -174,6 +174,17 @@ fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &Digest, claims: &[(Vec<BinExt
 /// `tree <depth>` workload), and the opening inside it: its `BinPcs` proof, claims and parameters,
 /// and the sponge `pcs::verify` starts from (`SemVmProgram::binpcs_opening_input`), as a case.
 fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
+    let (prog, e) = tree_run(depth);
+    let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+    let (p, claims, t) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
+    let sp = t.inner().sponge();
+    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((*sp.state(), sp.pos())));
+    dsig_binfield::pcs::verify(&p, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
+    (p, k, t)
+}
+
+/// The recursive-tree book run on a tree of depth `depth`.
+fn tree_run(depth: usize) -> (SemVmProgram, SemExecution) {
     fn cons(a: &mut Vec<u64>, x: u64, y: u64) -> u64 {
         let p = (a.len() / 2) as u64;
         a.extend([x, y]);
@@ -192,12 +203,32 @@ fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
     let mut arena = Vec::new();
     let root = tree(&mut arena, depth, 0x1234_5678_9ABC_DEF0);
     let e = prog.execute(0, root, 0, 1 << 40, [1, 2, 3, 4], arena).unwrap();
-    let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
-    let (p, claims, t) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
-    let sp = t.inner().sponge();
-    let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((*sp.state(), sp.pos())));
-    dsig_binfield::pcs::verify(&p, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
-    (p, k, t)
+    (prog, e)
+}
+
+/// [`tree_opening`] for a proof whose verifier absorbs one thing more before the claim batch (on
+/// both sides: the steps of `prove_plain_table_binpcs` and `binpcs_opening_input`, with the extra
+/// absorb), so its opening is honest and starts at another byte of the rate.
+fn tree_opening_moved(depth: usize) -> Kat {
+    let (prog, e) = tree_run(depth);
+    let target = BinTarget::Classical128;
+    let tbl = prog.assemble_plain_table(&e, false).unwrap();
+    let (layout, shape) = (tbl.layout, tbl.shape);
+    let stmt_bytes = prog.statement_bytes(&e.statement, &shape);
+    let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+    let mut sp = SlabProver::commit(layout.clone(), tbl.words, target, &stmt_bytes, &mut t).unwrap();
+    let inner = prog.prove_transparent(&mut sp, &layout, &e.statement, &shape, &mut XofRng::from_seed([0x5a; 32]), &mut t).unwrap();
+    t.absorb(b"moved", &[]);
+    let opening = sp.open(&mut t).unwrap();
+
+    let mut t = BinTranscript::new(PROTOCOL_BINPCS);
+    let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, &stmt_bytes, &mut t).unwrap();
+    prog.verify_transparent(&mut sv, &layout, &e.statement, &shape, &inner, &mut t).unwrap();
+    t.absorb(b"moved", &[]);
+    let claims = sv.opening_claims(&opening, &mut t).unwrap();
+    dsig_binfield::pcs::verify(sv.params(), &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
+    let s = t.inner().sponge();
+    kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some((*s.state(), s.pos())))
 }
 
 #[test]
@@ -926,6 +957,8 @@ fn query_phase_measure() {
         let b = snapshot();
         r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();
         let tv = t1.elapsed().as_secs_f64() * 1e3;
+        // Counted here: the digest printed below hashes the proof's bytes, which is not the verifier's work.
+        let ops_v = delta(b);
         let pb = proof.to_bytes();
         let i = &proof.inner;
         let opt = |x: Option<Vec<u8>>| x.map_or(0, |v| v.len());
@@ -950,7 +983,7 @@ fn query_phase_measure() {
         println!("proof {} B (opening {} B), digest {}", pb.len(), proof.opening.to_bytes().len(),
             dg.iter().map(|b| format!("{b:02x}")).collect::<String>());
         println!("prove ops: {ops_p}");
-        println!("verify ops: {}", delta(b));
+        println!("verify ops: {ops_v}");
         println!("prove_ms {tp:.1} verify_ms {tv:.2}");
     }
 }
@@ -1046,4 +1079,21 @@ fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
     assert_ne!(adv.stmt, r.adv.stmt, "the sponge is in the statement");
     let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &adv));
     assert_eq!(e.statement.outcome, SemOutcome::Trap, "another starting sponge draws other challenges");
+}
+
+/// **The position the opening starts at is the program's**: the byte of the rate at which the
+/// transcript resumes is a constant of the book (`SemVmQueryPhase.vpShapes`, `TxStart.resume`), and
+/// the program refuses an honest opening that starts at another one. Here the same `tree 13` proof
+/// is made with one more absorb before the claim batch; `pcs::verify` accepts its opening from
+/// the sponge that proof's verifier leaves, and the program, given that sponge, traps.
+#[test]
+fn verifier_program_refuses_an_opening_at_another_position() {
+    let at = t13().0.start.unwrap().1;
+    let k = tree_opening_moved(13);
+    let moved = k.start.unwrap().1;
+    assert_ne!(moved, at, "the extra absorb moves the position");
+    println!("the book's position {at}, this opening's {moved}");
+    let (r, _, _) = the_case(&T13, &k, None).expect("encodable");
+    let e = exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv));
+    assert_eq!(e.statement.outcome, SemOutcome::Trap, "an opening that starts at another byte of the rate");
 }

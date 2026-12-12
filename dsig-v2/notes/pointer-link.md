@@ -651,6 +651,10 @@ one run, deterministic). Verifying the program's own proof:
 | `vp_c22` | 1,815,893 → 710,299 | 1,747,737 → 855,038 | 73,546 → 50,079 | 1,197,468 → 93,884 |
 | `vp_c27` | 1,997,245 → 754,953 | 1,961,120 → 951,549 | 80,604 → 54,248 | 1,346,868 → 107,196 |
 
+(Corrected 2026-12-12: the permutation column includes the measuring test's own digest of the
+proof's bytes, `bytes / 136` permutations that are not the verifier's. The verifier's counts are
+34,101 → 26,898, 44,422 → 33,703, 60,193 → 44,856 and 65,918 → 48,696; `structure.md` 1.2.)
+
 The prover, same machine and build without `opcount`, before and after binaries alternating in
 one session under the bench lock, load 0.78 at the start, 5 runs each, median (min):
 

@@ -3888,7 +3888,8 @@ impl WordAndProof {
 pub struct WordAndCo<'a> {
     pub system: &'a WordSystem,
     pub seg: SegId,
-    digest: [u8; 32],
+    /// The system's digest, which `bind` absorbs; none when the caller has bound the system.
+    digest: Option<[u8; 32]>,
 }
 
 impl<'a> WordAndCo<'a> {
@@ -3897,12 +3898,20 @@ impl<'a> WordAndCo<'a> {
     }
 
     pub fn new(layout: &Layout, name: &str, system: &'a WordSystem) -> Result<Self, WordOpsError> {
+        let co = Self::bound(layout, name, system)?;
+        Ok(Self { digest: Some(system.digest()), ..co })
+    }
+
+    /// [`Self::new`] for a system the caller's transcript has already bound (a statement that
+    /// names the whole program by one digest): `bind` absorbs its label and no digest, and the
+    /// system is not hashed.
+    pub fn bound(layout: &Layout, name: &str, system: &'a WordSystem) -> Result<Self, WordOpsError> {
         system.validate()?;
         let seg = layout.id(name).ok_or(WordOpsError::Segment)?;
         if layout.segment(seg).vars != system.transparent_segment_vars() {
             return Err(WordOpsError::Segment);
         }
-        Ok(Self { system, seg, digest: system.digest() })
+        Ok(Self { system, seg, digest: None })
     }
 
     /// Fill `self.seg` inside `table_words` with `witness` words (zero-padded to `2^word_vars`).
@@ -3923,7 +3932,7 @@ impl<'a> WordAndCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.transparent_segment_vars()) {
             return Err(WordOpsError::Segment);
         }
-        t.absorb(LABEL_PLAIN, &self.digest);
+        t.absorb(LABEL_PLAIN, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
         t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
         let tau_j = t.challenge_exts(BIT_VARS);
         let tau_i = t.challenge_exts(self.system.transparent_row_vars());
@@ -4107,7 +4116,8 @@ pub struct SimdWordAndCo<'a> {
     pub system: &'a WordSystem,
     pub seg: SegId,
     pub lane_vars: usize,
-    digest: [u8; 32],
+    /// The system's digest, which `bind` absorbs; none when the caller has bound the system.
+    digest: Option<[u8; 32]>,
 }
 
 type SimdChallenges = (Vec<BinExt>, Vec<BinExt>, Vec<BinExt>);
@@ -4118,6 +4128,13 @@ impl<'a> SimdWordAndCo<'a> {
     }
 
     pub fn new(layout: &Layout, name: &str, system: &'a WordSystem, lane_vars: usize) -> Result<Self, WordOpsError> {
+        let co = Self::bound(layout, name, system, lane_vars)?;
+        Ok(Self { digest: Some(system.digest()), ..co })
+    }
+
+    /// [`Self::new`] for a system the caller's transcript has already bound: `bind` absorbs its
+    /// label and no digest, and the system is not hashed ([`WordAndCo::bound`]).
+    pub fn bound(layout: &Layout, name: &str, system: &'a WordSystem, lane_vars: usize) -> Result<Self, WordOpsError> {
         if !system.blocks.is_empty() {
             return Err(WordOpsError::Segment);
         }
@@ -4126,7 +4143,7 @@ impl<'a> SimdWordAndCo<'a> {
         if layout.segment(seg).vars != system.simd_segment_vars(lane_vars) {
             return Err(WordOpsError::Segment);
         }
-        Ok(Self { system, seg, lane_vars, digest: system.digest() })
+        Ok(Self { system, seg, lane_vars, digest: None })
     }
 
     pub fn num_lanes(&self) -> usize {
@@ -4170,7 +4187,7 @@ impl<'a> SimdWordAndCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.system.simd_segment_vars(self.lane_vars)) {
             return Err(WordOpsError::Segment);
         }
-        t.absorb(LABEL_SIMD, &self.digest);
+        t.absorb(LABEL_SIMD, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
         t.absorb(LABEL_SIMD, &(self.lane_vars as u64).to_le_bytes());
         t.absorb(LABEL_SIMD, &(self.seg.0 as u64).to_le_bytes());
         let tau_j = t.challenge_exts(BIT_VARS);
@@ -4427,11 +4444,24 @@ impl RaggedSimdWordAndProof {
 pub struct RaggedSimdWordAndCo<'a> {
     pub regions: Vec<RaggedRegionSpec<'a>>,
     max_outer_vars: usize,
-    digest: [u8; 32],
+    /// The digest of the regions' descriptions, which `bind` absorbs; none when the caller has
+    /// bound them.
+    digest: Option<[u8; 32]>,
 }
 
 impl<'a> RaggedSimdWordAndCo<'a> {
     pub fn new(layout: &Layout, regions: &[RaggedRegionSpec<'a>]) -> Result<Self, WordOpsError> {
+        Self::build(layout, regions, true)
+    }
+
+    /// [`Self::new`] for regions the caller's transcript has already bound, systems, lane counts
+    /// and segments (a statement that names the whole program by one digest and carries the
+    /// trace's shape): `bind` absorbs its label and no digest, and no system is hashed.
+    pub fn bound(layout: &Layout, regions: &[RaggedRegionSpec<'a>]) -> Result<Self, WordOpsError> {
+        Self::build(layout, regions, false)
+    }
+
+    fn build(layout: &Layout, regions: &[RaggedRegionSpec<'a>], described: bool) -> Result<Self, WordOpsError> {
         if regions.is_empty() {
             return Err(WordOpsError::Segment);
         }
@@ -4452,12 +4482,17 @@ impl<'a> RaggedSimdWordAndCo<'a> {
                 return Err(WordOpsError::Segment);
             }
             max_outer_vars = max_outer_vars.max(ov);
-            desc_bytes.extend_from_slice(&r.system.digest());
-            desc_bytes.extend_from_slice(&(r.lane_vars as u64).to_le_bytes());
-            desc_bytes.extend_from_slice(&(r.seg.0 as u64).to_le_bytes());
+            if described {
+                desc_bytes.extend_from_slice(&r.system.digest());
+                desc_bytes.extend_from_slice(&(r.lane_vars as u64).to_le_bytes());
+                desc_bytes.extend_from_slice(&(r.seg.0 as u64).to_le_bytes());
+            }
         }
-        let mut digest = [0u8; 32];
-        dsig_field::keccak::turboshake256(&desc_bytes, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+        let digest = described.then(|| {
+            let mut digest = [0u8; 32];
+            dsig_field::keccak::turboshake256(&desc_bytes, dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+            digest
+        });
         Ok(Self { regions: regions.to_vec(), max_outer_vars, digest })
     }
 
@@ -4530,7 +4565,7 @@ impl<'a> RaggedSimdWordAndCo<'a> {
                 return Err(WordOpsError::Segment);
             }
         }
-        t.absorb(LABEL_RAGGED, &self.digest);
+        t.absorb(LABEL_RAGGED, self.digest.as_ref().map_or(&[], |d| d.as_slice()));
         t.absorb(LABEL_RAGGED, &(self.regions.len() as u64).to_le_bytes());
         let tau = t.challenge_exts(self.max_outer_vars);
         let alpha = t.challenge_ext();

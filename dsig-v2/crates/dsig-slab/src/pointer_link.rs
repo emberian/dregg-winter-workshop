@@ -294,6 +294,8 @@ pub struct PointerLinkCo {
     pub target: LinkTarget,
     pub hosts: Vec<LinkHost>,
     widths: Vec<usize>,
+    /// Whether `bind` absorbs the description of the target, hosts and ports.
+    described: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -818,7 +820,7 @@ impl PointerLinkCo {
 
     pub fn new(layout: &Layout, target: LinkTarget, hosts: Vec<LinkHost>) -> Result<Self, PointerLinkError> {
         let widths = Self::chunk_widths(target.entry_vars()).ok_or(PointerLinkError::Segment)?;
-        let co = Self { target, hosts, widths };
+        let co = Self { target, hosts, widths, described: true };
         co.check(layout)?;
         Ok(co)
     }
@@ -868,17 +870,27 @@ impl PointerLinkCo {
         fill_link_pointers(&self.target, &self.hosts, &self.widths, layout, words);
     }
 
+    /// For hosts and ports the caller's transcript has already bound (a statement that names the
+    /// whole program by one digest and carries the trace's shape): `bind` absorbs its label and
+    /// no description.
+    pub fn bound(mut self) -> Self {
+        self.described = false;
+        self
+    }
+
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<Coins, PointerLinkError> {
         self.check(layout)?;
         let tg = &self.target;
         let mut desc = Vec::new();
-        tg.describe(&mut desc);
-        desc.push(self.hosts.len() as u64);
-        for h in &self.hosts {
-            desc.extend([h.seg.0 as u64, h.lane_vars as u64, h.stride_vars as u64, h.ptr_seg.0 as u64, h.ports.len() as u64]);
-            for p in &h.ports {
-                desc.push(p.en_word as u64);
-                desc.extend(p.coord_words().map(|x| x as u64));
+        if self.described {
+            tg.describe(&mut desc);
+            desc.push(self.hosts.len() as u64);
+            for h in &self.hosts {
+                desc.extend([h.seg.0 as u64, h.lane_vars as u64, h.stride_vars as u64, h.ptr_seg.0 as u64, h.ports.len() as u64]);
+                for p in &h.ports {
+                    desc.push(p.en_word as u64);
+                    desc.extend(p.coord_words().map(|x| x as u64));
+                }
             }
         }
         let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();

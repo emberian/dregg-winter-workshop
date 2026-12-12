@@ -78,6 +78,8 @@ pub struct PermHost {
 pub struct KeccakInPlaceCo {
     pub variant: Variant,
     pub hosts: Vec<PermHost>,
+    /// Whether `bind` absorbs the description of the hosts and ports.
+    described: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +149,7 @@ fn rounds_of(variant: Variant) -> usize {
 
 impl KeccakInPlaceCo {
     pub fn new(layout: &Layout, variant: Variant, hosts: Vec<PermHost>) -> Result<Self, KeccakInPlaceError> {
-        let co = Self { variant, hosts };
+        let co = Self { variant, hosts, described: true };
         co.check(layout)?;
         Ok(co)
     }
@@ -186,10 +188,18 @@ impl KeccakInPlaceCo {
         (blocks, off.next_power_of_two().trailing_zeros() as usize)
     }
 
+    /// For hosts and ports the caller's transcript has already bound (a statement that names the
+    /// whole program by one digest and carries the trace's shape): `bind` absorbs its label and
+    /// no description.
+    pub fn bound(mut self) -> Self {
+        self.described = false;
+        self
+    }
+
     fn bind(&self, layout: &Layout, t: &mut BinTranscript) -> Result<(), KeccakInPlaceError> {
         self.check(layout)?;
-        let mut desc: Vec<u64> = vec![u64::from(self.variant.tag()), self.hosts.len() as u64];
-        for h in &self.hosts {
+        let mut desc: Vec<u64> = if self.described { vec![u64::from(self.variant.tag()), self.hosts.len() as u64] } else { Vec::new() };
+        for h in self.hosts.iter().filter(|_| self.described) {
             desc.extend([h.seg.0 as u64, h.lane_vars as u64, h.stride_vars as u64, h.ports.len() as u64]);
             for p in &h.ports {
                 desc.extend(p.in_words.iter().chain(&p.out_words).map(|&w| w as u64));

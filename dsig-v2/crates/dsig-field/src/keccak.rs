@@ -903,11 +903,14 @@ pub const DOMAIN_PROVER_RNG: u8 = 0x2D;
 /// The statement a `BinPcs` verifier program exposes: the commitment root and the claims
 /// (`panzk` `SemVmQueryPhase.stmtDigest`).
 pub const DOMAIN_SEM_STATEMENT: u8 = 0x2E;
+/// The digest by which a statement names a `sem_vm` program: `TurboSHAKE256` of the book's
+/// Lean-emitted `SVB6` bytes, a [`Digest`] (`panzk` `SemVmBookDigest.bookDigest`).
+pub const DOMAIN_SEM_BOOK: u8 = 0x2F;
 /// The pad byte of the word duplex transcript ([`crate::duplex::Duplex`]): every call is a
 /// `TurboSHAKE256` block under this domain.
 pub const DOMAIN_DUPLEX: u8 = 0x30;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 19] = [
+pub const DOMAINS: [u8; 20] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -926,6 +929,7 @@ pub const DOMAINS: [u8; 19] = [
     DOMAIN_RECEIPT_CHAIN,
     DOMAIN_PROVER_RNG,
     DOMAIN_SEM_STATEMENT,
+    DOMAIN_SEM_BOOK,
     DOMAIN_DUPLEX,
 ];
 

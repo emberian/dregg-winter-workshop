@@ -138,7 +138,9 @@ until the conditions in `ZKVM_INVENTORY.md` section 5 hold.
 - Fix the docstrings and notes: V2-1 (`compileSemRegion`), V2-2, V2-7, V1-10, V1-11, S-9.
 - Merge `ShiftOp` tag 8 into `WordCompile.ShiftOp` (V2-10) so `decodeWordCircuitWprg_encode`
   covers everything Rust loads; drop the second WPRG v1 encoding or give it its own magic (V2-9),
-  and bind the pinned Lean bytes in `statement_bytes`.
+  and bind the pinned Lean bytes in `statement_bytes`. (Bound 2026-12-12: the statement absorbs
+  `SemVmBookDigest.bookDigest`, TurboSHAKE256 of the `SVB6` bytes. That equal bytes are equal
+  compiled books still wants `decodeSemBook_encode`.)
 - Lean-evaluated KATs for the WPRG readers, both `dsig-slab/src/word_ops.rs` and the on-chain
   `dsig-solana-wire/src/wprg.rs`, using the `SlabCircuitKat` pattern that already ties the SLBC
   loader to Lean (`dsig-slab/tests/slbc_codec_kat.rs`). Today only the descriptor interpreter
