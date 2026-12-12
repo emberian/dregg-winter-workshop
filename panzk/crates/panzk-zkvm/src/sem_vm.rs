@@ -272,7 +272,7 @@ pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm
 pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "3f7940346b116fca544637da2b2bc5e4dfdfb407ca83faac3cdeba0fb08613f6";
 
 pub const STATIC_READS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/static_reads.sembook");
-pub const STATIC_READS_SEMBOOK_SHA256: &str = "8e256f275bf99d0a73fee833254f97b6e307c915360fc8e693b132a1f6bb2b6c";
+pub const STATIC_READS_SEMBOOK_SHA256: &str = "f4a3222421c4f77494ea8824558929703bd3ba8582795b9c864bb6b981cc4771";
 
 pub const CHACHA20_BLOCK_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/chacha20_block.sembook");
 pub const CHACHA20_BLOCK_SEMBOOK_SHA256: &str = "bba627453a093ab6d6985dea6f2d7096d4a8ab38c787ec61d4cec5814f95f7cc";
@@ -381,15 +381,23 @@ pub struct ArenaPort {
 /// status, carry..)` of a lane of region `src`, read in the reader's lane without a call. The lane
 /// is a fixed function of the reader's own row `u` in its region's table: row `u + s` or row `r`
 /// of `src`'s table ([`StaticTarget`]), certified by a static link of [`AdjacentLinkCo`].
+///
+/// A *keyed* read (Lean `SOp.look`) names the lane by its inputs: the words of `arg0`, `arg1` and
+/// the carried inputs are the reader's own values for them, rows of its lane, and the oracles
+/// are `fuel_in, ret0, fuel_out, status`. The link holds the port to the record at the target
+/// row, so a lane on other inputs there is refused. A read *by position* (Lean `SOp.peek`) takes
+/// the whole record from the row: every value word is an oracle, and the row names the lane the
+/// reader means only where something else pins it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookPort {
     pub en_word: usize,
     pub src: usize,
     /// A word pinned to `src`.
     pub region_word: usize,
-    /// The oracle words: `arg0, arg1, fuel_in, ret0, fuel_out, status`, the carried inputs.
+    /// The words of `arg0, arg1, fuel_in, ret0, fuel_out, status` and the carried inputs.
     pub val_words: Vec<usize>,
     pub target: StaticTarget,
+    pub keyed: bool,
 }
 
 /// A read of a public table (Lean `TablePort`): the oracle words are the row the `key` word names,
@@ -421,6 +429,18 @@ impl TableReadPort {
 }
 
 impl LookPort {
+    /// The oracle words: `fuel_in, ret0, fuel_out, status` of a keyed read, every value word of a
+    /// read by position.
+    fn oracle_words(&self) -> &[usize] {
+        if self.keyed { &self.val_words[2..6] } else { &self.val_words }
+    }
+
+    /// The key words of a keyed read, in the order `arg0, arg1, carry..`.
+    fn key_words(&self) -> impl Iterator<Item = usize> + '_ {
+        let keys: &[usize] = if self.keyed { &self.val_words } else { &[] };
+        keys.iter().copied().enumerate().filter(|&(i, _)| !(2..6).contains(&i)).map(|(_, w)| w)
+    }
+
     /// The port's words in the record's order.
     fn link_port(&self) -> LinkPort {
         LinkPort {
@@ -492,7 +512,7 @@ impl SemEffect {
             SemEffect::Mul(m) => vec![m.lo_word, m.hi_word],
             SemEffect::Field { out_words, .. } => out_words.to_vec(),
             SemEffect::HashAl { out_words, .. } => out_words.clone(),
-            SemEffect::Look(p) => p.val_words.clone(),
+            SemEffect::Look(p) => p.oracle_words().to_vec(),
             SemEffect::TableRead(p) => p.val_words.clone(),
         }
     }
@@ -511,7 +531,7 @@ impl SemEffect {
             SemEffect::Mul(m) => vec![m.a_word, m.b_word],
             SemEffect::Field { in_words, .. } => in_words.clone(),
             SemEffect::HashAl { in_words, .. } => in_words.clone(),
-            SemEffect::Look(p) => vec![p.en_word],
+            SemEffect::Look(p) => core::iter::once(p.en_word).chain(p.key_words()).collect(),
             SemEffect::TableRead(p) => vec![p.en_word, p.key_word],
         }
     }
@@ -1757,10 +1777,15 @@ impl SemVmProgram {
                             1 => StaticTarget::Row(rd.u32()?),
                             _ => return Err(SemVmError::Codec),
                         };
+                        let keyed = match rd.u8()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(SemVmError::Codec),
+                        };
                         if val_words.len() < 6 || matches!(target, StaticTarget::Shift(0)) {
                             return Err(SemVmError::InvalidProgram(format!("region '{name}': a static read of the wrong shape")));
                         }
-                        SemEffect::Look(LookPort { en_word: en, src, region_word, val_words, target })
+                        SemEffect::Look(LookPort { en_word: en, src, region_word, val_words, target, keyed })
                     }
                     8 => {
                         let [en, key] = rd.words::<2>(wc)?;
@@ -2218,8 +2243,16 @@ impl SemVmProgram {
                 let rec = st.region_records.get(p.src).and_then(|t| t.get(at)).ok_or_else(|| {
                     SemVmError::Execution(format!("a static read of row {at} of region {} before it is laid out", p.src))
                 })?;
+                // A keyed read names the lane by its inputs: the record at the row must be on them.
+                let keys = [0usize, 1].into_iter().chain(6..p.val_words.len()).filter(|_| p.keyed);
+                if let Some(i) = keys.clone().find(|&i| rec[2 + i] != words[p.val_words[i]]) {
+                    return Err(SemVmError::Execution(format!(
+                        "a static read of row {at} of region {} keyed on other inputs than the lane there ran on (input {i})",
+                        p.src
+                    )));
+                }
                 #[allow(unused_mut)]
-                let mut vals = rec[2..].to_vec();
+                let mut vals = if p.keyed { rec[4..8].to_vec() } else { rec[2..].to_vec() };
                 #[cfg(test)]
                 if let Some((rd, k, r, w, x)) = LOOK_LIE.with(|l| l.get())
                     && (rd, k, r) == (reader, p.src, at)
@@ -5012,11 +5045,11 @@ mod tests {
         }
     }
 
-    /// The forgery a static read invites when its source has free inputs: the state chain run a
-    /// second time from another `s0` and laid out first, at rows `0..n`, with the honest chain after
-    /// it (which the start's call names). The reader reads rows `u + 1` and `0`, by position, so it
-    /// reads the forged states; every lane is a valid run, every link holds. The start must pin
-    /// the row its readers trust: it reads row `0` and checks its inputs `(0, n, s0)`.
+    /// The forgery a read by position invites when its source has free inputs (`ports.md` 13): the
+    /// state chain run a second time from another `s0` and laid out first, at rows `0..n`, with
+    /// the honest chain after it (which the start's call names). The reader reads rows `u + 1`
+    /// and `0`, by position, so it reads the forged states; every lane is a valid run. The
+    /// start's own read of row `0` holds the forged head's reply.
     fn static_reads_forged_chain(prog: &SemVmProgram, n: u64, s0: u64, s1: u64) -> SemExecution {
         let honest = prog.execute(0, n, s0, 1 << 30, [0; 4], vec![]).unwrap();
         let forged = prog.execute(0, n, s1, 1 << 30, [0; 4], vec![]).unwrap();
@@ -5033,24 +5066,139 @@ mod tests {
         e
     }
 
-    /// Run against the book before its start read row `0`, this forgery verified (its answer the
-    /// forged chain's); now the start's lane traps on it, so its proof is refused.
+    /// The start's read of row `0` is keyed on the head's inputs `(0, n, s0)`: its port holds the
+    /// start's own words for them, so the static link refuses the forged head there. No lane
+    /// traps and every lane's rows hold; with the static links off the forgery verifies (as it did
+    /// against the book whose start read nothing), so the refusal is the link's.
     #[test]
     fn a_static_read_trusts_only_a_pinned_row() {
         let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let start_read = prog.regions[0].effects.iter().find_map(|e| if let SemEffect::Look(p) = e { Some(p) } else { None }).unwrap();
+        assert!(start_read.keyed && start_read.oracle_words().len() == 4, "the start's read is keyed");
         let (n, s0, s1) = (5u64, 0x0123_4567_89ab_cdefu64, 0x0bad_0bad_0bad_0badu64);
         let e = static_reads_forged_chain(&prog, n, s0, s1);
         assert_ne!(e.statement.ret0, static_reads_ref(n, s0), "the forged chain changes the answer");
-        for (k, r) in prog.regions.iter().enumerate().skip(1) {
+        for (k, r) in prog.regions.iter().enumerate() {
             for l in &e.region_lane_inputs[k] {
-                assert!(r.system.eval_check(&r.jit.eval_1_vec(l)), "region {k}: every forged lane is a valid run");
+                let w = r.jit.eval_1_vec(l);
+                assert!(r.system.eval_check(&w), "region {k}: every forged lane is a valid run");
+                assert_eq!(w[r.status_word], SemOutcome::Ok as u64, "region {k}: no lane traps");
+            }
+        }
+        let err = prove_verify(&prog, &e, "").expect_err("the forged chain is refused");
+        assert!(err.contains("adjacent_link"), "{err}");
+        prove_verify(&prog, &e, "static").unwrap_or_else(|x| panic!("without the static links the forgery verifies: {x}"));
+    }
+
+    /// **Open** (`dsig-v2/notes/structure.md` section 9, item 3; found by the outside review,
+    /// `docs/review/2026-12-12-astra/report-t2a-ports-reads.md` finding 1, whose construction this
+    /// is). A read by position is relative to the reader's own row, and nothing holds the called
+    /// reader to row `0`: the called source chain stays at rows `0..n` (so the start's keyed read
+    /// of row `0` holds), a second valid source chain from `s1` sits at rows `n..2n`, and the
+    /// start's call lands on a reader chain at rows `n..2n`, whose shift reads see the second
+    /// chain while its broadcast sees the pinned head. Every lane is a valid run and every link
+    /// holds, so today **this forgery verifies** with the second chain's answer. What refuses it
+    /// is the check that a source read by position is one chain (an enabled row past the first is
+    /// the adjacent callee of the row before it): then there is no second chain, row `j` is the
+    /// chain's `j`-th lane, and the reader's check `arg0 = u + 1` holds it to row `u`. When that
+    /// check is built this test turns into its refusal.
+    #[test]
+    fn a_reader_at_another_row_reads_a_second_chain() {
+        let prog = SemVmProgram::embedded_static_reads().unwrap();
+        let (n, s0, s1) =
+            (2u64, 0x0123_4567_89ab_cdefu64, 0x0bad_0bad_0bad_0badu64);
+
+        let honest = prog.execute(0, n, s0, 1 << 30, [0; 4], vec![]).unwrap();
+
+        // Make a valid second reader chain over the s1 source suffix, but give its
+        // row-0 broadcasts the record that will really occupy source row 0 (s0).
+        let mut other = static_reads_lie(&prog, n, s1, (2, 1, 0, 6, s0 ^ s1));
+
+        // A LookPort links the whole source record, including fields this program
+        // does not use. Replace every broadcast field by the actual source-row-0
+        // value. The carry was already used while executing `other`, so changing
+        // the other (unused) fields does not change its computation.
+        let source = &prog.regions[1];
+        let source0_words = source.jit.eval_1_vec(&honest.region_lane_inputs[1][0]);
+        let source0_vals: Vec<u64> = source
+            .record
+            .iter()
+            .skip(2)
+            .map(|&word| source0_words[word])
+            .collect();
+        let broadcast = prog.regions[2]
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                SemEffect::Look(p)
+                    if p.src == 1 && p.target == StaticTarget::Row(0) =>
+                {
+                    Some(p)
+                }
+                _ => None,
+            })
+            .expect("the source-row-0 broadcast");
+        assert_eq!(broadcast.val_words.len(), source0_vals.len());
+        for lane in &mut other.region_lane_inputs[2] {
+            for (&word, &value) in broadcast.val_words.iter().zip(&source0_vals) {
+                lane[input_of(&prog, 2, word)] = value;
+            }
+        }
+
+        let mut forged = honest.clone();
+        forged.region_lane_inputs[1] = honest.region_lane_inputs[1]
+            .iter()
+            .chain(other.region_lane_inputs[1].iter())
+            .cloned()
+            .collect();
+        forged.region_lane_inputs[2] = honest.region_lane_inputs[2]
+            .iter()
+            .chain(other.region_lane_inputs[2].iter())
+            .cloned()
+            .collect();
+
+        // Keep the source call and the source-row-0 read honest. Only make the
+        // entry's second call receive the second reader head's reply.
+        let reader_call = prog.regions[0]
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                SemEffect::Call(p) => Some(p),
+                _ => None,
+            })
+            .nth(1)
+            .expect("the entry's reader call");
+        for word in [
+            reader_call.ret0_word,
+            reader_call.fuel_out_word,
+            reader_call.status_word,
+        ] {
+            let i = input_of(&prog, 0, word);
+            forged.region_lane_inputs[0][0][i] = other.region_lane_inputs[0][0][i];
+        }
+
+        forged.activation_counts[1] = (2 * n) as usize;
+        forged.activation_counts[2] = (2 * n) as usize;
+        forged.statement.ret0 = other.statement.ret0;
+        forged.statement.fuel_out = other.statement.fuel_out;
+        forged.statement.outcome = other.statement.outcome;
+        forged.statement.settled_root = other.statement.settled_root;
+        forged.post_root = other.post_root;
+
+        assert_ne!(forged.statement.ret0, static_reads_ref(n, s0));
+        for (k, r) in prog.regions.iter().enumerate() {
+            for lane in &forged.region_lane_inputs[k] {
+                assert!(
+                    r.system.eval_check(&r.jit.eval_1_vec(lane)),
+                    "region {k}: every row is locally valid"
+                );
             }
         }
         let start = &prog.regions[0];
-        let w = start.jit.eval_1_vec(&e.region_lane_inputs[0][0]);
-        assert!(start.system.eval_check(&w));
-        assert_eq!(w[start.status_word], SemOutcome::Trap as u64, "the start finds another head at row 0");
-        prove_verify(&prog, &e, "").expect_err("the forged chain is refused");
+        let words = start.jit.eval_1_vec(&forged.region_lane_inputs[0][0]);
+        assert_eq!(words[start.status_word], SemOutcome::Ok as u64);
+
+        prove_verify(&prog, &forged, "").expect("open: nothing holds the called reader to row 0");
     }
 
     /// A static read names a lane that ran before its reader: a lane whose read claims its source

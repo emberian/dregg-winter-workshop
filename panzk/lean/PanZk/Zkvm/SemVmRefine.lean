@@ -69,8 +69,12 @@ inductive Query where
   | read (cell : BitVec 64)
   | alloc (cells : List (BitVec 64 × BitVec 64))
   | hash (ins : List (BitVec 64))
-  /-- A static read of a lane of region `region`, answered by its record's other words. -/
-  | look (region : BitVec 64)
+  /-- A keyed static read: the lane of region `region` that ran on `(arg0, arg1)` and `carry`,
+  answered by its record's `fuel_in, ret0, fuel_out, status`. -/
+  | look (region arg0 arg1 : BitVec 64) (carry : List (BitVec 64))
+  /-- A static read by position of a lane of region `region`, answered by its record's other
+  words, its inputs among them. -/
+  | peek (region : BitVec 64)
   /-- A read of the row of the public table `tbl` that `key` names, answered by its words. -/
   | table (tbl : List (List (BitVec 64))) (key : BitVec 64)
   /-- A hosted circuit `c` on the input words `ins`, answered by its output words. -/
@@ -145,10 +149,17 @@ def callOp (en : Bool) (k a0 a1 : BitVec 64) (cs : List (BitVec 64)) (es : ESt) 
       (es.reply.getD 0 0#64)
   else es.push 0#64
 
-/-- A static read: the reply is the words `arg0, arg1, fuel_in, ret0, fuel_out, status, carry..` of
-a record of region `k`; status and fuel are the reader's own. -/
-def lookOp (en : Bool) (k : BitVec 64) (n : Nat) (es : ESt) : ESt :=
-  if en then (es.ask (.look k)).pushAll ((List.range (6 + n)).map fun i => es.reply.getD i 0#64)
+/-- A keyed static read: the reply is the words `fuel_in, ret0, fuel_out, status` of the record of
+region `k` on `(a0, a1)` and the carried inputs `cs`; status and fuel are the reader's own. -/
+def lookOp (en : Bool) (k a0 a1 : BitVec 64) (cs : List (BitVec 64)) (es : ESt) : ESt :=
+  if en then (es.ask (.look k a0 a1 cs)).pushAll
+      [es.reply.getD 0 0#64, es.reply.getD 1 0#64, es.reply.getD 2 0#64, es.reply.getD 3 0#64]
+  else es.pushAll [0#64, 0#64, 0#64, 0#64]
+
+/-- A static read by position: the reply is the words `arg0, arg1, fuel_in, ret0, fuel_out, status,
+carry..` of a record of region `k`; status and fuel are the reader's own. -/
+def peekOp (en : Bool) (k : BitVec 64) (n : Nat) (es : ESt) : ESt :=
+  if en then (es.ask (.peek k)).pushAll ((List.range (6 + n)).map fun i => es.reply.getD i 0#64)
   else es.pushAll ((List.range (6 + n)).map fun _ => 0#64)
 
 /-- A public table read: the reply is the `n` words of the row of `tbl` that `key` names
@@ -187,7 +198,8 @@ def estep (es : ESt) : SOp → ESt
   | .hash c ins => hashOp (es.runs (es.v c)) (ins.map es.v) es
   | .call c k a0 a1 cs _ => callOp (es.runs (es.v c)) (es.v k) (es.v a0) (es.v a1) (cs.map es.v) es
   | .hashAl ins nout => hashAlOp (ins.map es.v) nout es
-  | .look c src _ n => lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) n es
+  | .look c src _ a0 a1 cs => lookOp (es.runs (es.v c)) (BitVec.ofNat 64 src) (es.v a0) (es.v a1) (cs.map es.v) es
+  | .peek c src _ n => peekOp (es.runs (es.v c)) (BitVec.ofNat 64 src) n es
   | .tread c key tbl _ n => treadOp (es.runs (es.v c)) tbl (es.v key) n es
   | .extLin .. => es
   | .extMul .. => es
@@ -246,7 +258,12 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
   | .mul .. => none
   | .field .. => none
   | .hashAl ins outs => some (.hash (ins.map w), outs.map w)
-  | .look p => if w p.en = BitVec.allOnes 64 then some (.look (w p.region), p.vals.map w) else none
+  | .look p => if w p.en = BitVec.allOnes 64 then
+      (if p.keyed then
+        some (.look (w p.region) ((p.vals.map w).getD 0 0#64) ((p.vals.map w).getD 1 0#64) ((p.vals.map w).drop 6),
+          ((p.vals.map w).drop 2).take 4)
+      else some (.peek (w p.region), p.vals.map w))
+      else none
   | .tread p => if w p.en = BitVec.allOnes 64 then some (.table p.tbl (w p.key), p.vals.map w) else none
   | .block c ins outs => some (.block c (ins.map w), outs.map w)
 
@@ -1199,10 +1216,10 @@ theorem sim_block (w : Nat → BitVec 64) (c : HostedCircuit) (ins : List WordLi
     (by simp [blockOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
   simp [blockOp, ESt.pushAll, ESt.ask, hrs]
 
-theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : StaticAt) (n : Nat) (st : RSt)
+theorem sim_peek (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : StaticAt) (n : Nat) (st : RSt)
     (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
-    Mono st (opLook c src pos n st) ∧ (RowsSat (opLook c src pos n st).rows w →
-      StepSim w st (opLook c src pos n st) (lookOp (runsW w st c) (BitVec.ofNat 64 src) n)) := by
+    Mono st (opPeek c src pos n st) ∧ (RowsSat (opPeek c src pos n st).rows w →
+      StepSim w st (opPeek c src pos n st) (peekOp (runsW w st c) (BitVec.ofNat 64 src) n)) := by
   obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
   obtain ⟨i2, g2, v2⟩ := materialize_spec (WordLin.const (BitVec.ofNat 64 src)) _ i1
   obtain ⟨_, g3, _⟩ := materialize_spec
@@ -1212,7 +1229,7 @@ theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : Static
       (materialize (WordLin.const (BitVec.ofNat 64 src)) (enable c st).2).2)
   have g := (g1.trans g2).trans g3
   have hev := en_runs c st hinv w hen
-  unfold opLook pushVals
+  unfold opPeek pushVals
   generalize enable c st = r1 at *
   obtain ⟨⟨en, enL⟩, s1⟩ := r1
   try dsimp only at *
@@ -1230,30 +1247,30 @@ theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : Static
     have := v2 w (RowsSat.mono g3 hS); simpa using this
   have hpin : ∀ i ∈ List.range (6 + n), (pinRow enL (S.next + i) WordLin.zero).Sat w := fun i hi =>
     hr _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_map.mpr ⟨_, List.mem_map.mpr ⟨i, hi, rfl⟩, rfl⟩)))
-  refine ⟨[Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos⟩], by simp [g.effects],
+  refine ⟨[Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos, false⟩], by simp [g.effects],
     fun es T hrel hrs => ?_⟩
   have hst : S.status = st.status := g.status
   have hfu : S.fuel = st.fuel := g.fuel
   cases hb : runsW w st c with
   | false =>
     rw [hb] at hen1 henL
-    have hq : portQR w (Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos⟩) = none := by
+    have hq : portQR w (Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos, false⟩) = none := by
       simp [portQR, hen1, maskOf_false]
     simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
       List.filterMap_nil, List.map_nil] at hrs
     have hz : (List.range (6 + n)).map (fun i => w (S.next + i)) = (List.range (6 + n)).map fun _ => 0#64 :=
       List.map_congr_left fun i hi => pinRow_sat0 (hpin i hi) henL
-    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos⟩] (by simp [g.effects]) ((List.range (6 + n)).map fun _ => 0#64) ?_
-      (by simp [lookOp, ESt.pushAll])
-      (by simp [lookOp, ESt.pushAll, hst, hrel.status])
-      (by simp [lookOp, ESt.pushAll, hfu, hrel.fuel]) (by simp [lookOp, ESt.pushAll, hq]), ?_⟩
+    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos, false⟩] (by simp [g.effects]) ((List.range (6 + n)).map fun _ => 0#64) ?_
+      (by simp [peekOp, ESt.pushAll])
+      (by simp [peekOp, ESt.pushAll, hst, hrel.status])
+      (by simp [peekOp, ESt.pushAll, hfu, hrel.fuel]) (by simp [peekOp, ESt.pushAll, hq]), ?_⟩
     · simp only [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
       rw [hz]
-    · simp [lookOp, ESt.pushAll, hrs]
+    · simp [peekOp, ESt.pushAll, hrs]
   | true =>
     rw [hb] at hen1 henL
-    have hq : portQR w (Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos⟩) =
-        some (.look (BitVec.ofNat 64 src), (List.range (6 + n)).map fun i => w (S.next + i)) := by
+    have hq : portQR w (Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos, false⟩) =
+        some (.peek (BitVec.ofNat 64 src), (List.range (6 + n)).map fun i => w (S.next + i)) := by
       simp [portQR, hen1, maskOf_true, hreg, Function.comp_def]
     simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
       List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
@@ -1262,12 +1279,102 @@ theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : Static
         (List.range (6 + n)).map fun i => w (S.next + i) := by
       rw [hrep]
       exact range_map_getD (fun i => w (S.next + i)) (6 + n)
-    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos⟩] (by simp [g.effects]) ((List.range (6 + n)).map fun i => w (S.next + i)) ?_
-      (by simp only [lookOp, ↓reduceIte, ESt.pushAll, ESt.ask, hvals])
+    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, (List.range (6 + n)).map (S.next + ·), pos, false⟩] (by simp [g.effects]) ((List.range (6 + n)).map fun i => w (S.next + i)) ?_
+      (by simp only [peekOp, ↓reduceIte, ESt.pushAll, ESt.ask, hvals])
+      (by simp [peekOp, ESt.pushAll, ESt.ask, hst, hrel.status])
+      (by simp [peekOp, ESt.pushAll, ESt.ask, hfu, hrel.fuel])
+      (by simp [peekOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+    · simp [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
+    · simp [peekOp, ESt.pushAll, ESt.ask, hrs]
+
+theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : StaticAt) (a0 a1 : WordLin)
+    (cs : List WordLin) (st : RSt) (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
+    Mono st (opLook c src pos a0 a1 cs st) ∧ (RowsSat (opLook c src pos a0 a1 cs st).rows w →
+      StepSim w st (opLook c src pos a0 a1 cs st)
+        (lookOp (runsW w st c) (BitVec.ofNat 64 src) (a0.eval w) (a1.eval w) (cs.map fun l => l.eval w))) := by
+  obtain ⟨i1, g1, _⟩ := enable_spec c st hinv
+  obtain ⟨i2, g2, v2⟩ := materialize_spec (WordLin.const (BitVec.ofNat 64 src)) _ i1
+  obtain ⟨i3, g3, v3⟩ := materialize_spec a0 _ i2
+  obtain ⟨i4, g4, v4⟩ := materialize_spec a1 _ i3
+  obtain ⟨ic, gc⟩ := matList_spec cs _ i4
+  have vc := matList_val cs _ i4 w
+  obtain ⟨_, g5, _⟩ := materialize_spec
+    (matList cs (materialize a1 (materialize a0 (materialize (WordLin.const (BitVec.ofNat 64 src)) (enable c st).2).2).2).2).2.fuel _ ic
+  have hk := (((((enable_keep c st).trans (materialize_keep (WordLin.const (BitVec.ofNat 64 src)) _)).trans
+    (materialize_keep a0 _)).trans (materialize_keep a1 _)).trans (matList_keep cs _)).trans
+    (materialize_keep (matList cs (materialize a1 (materialize a0 (materialize (WordLin.const (BitVec.ofNat 64 src)) (enable c st).2).2).2).2).2.fuel _)
+  have g := ((((g1.trans g2).trans g3).trans g4).trans gc).trans g5
+  have hev := en_runs c st hinv w hen
+  unfold opLook pushVals
+  generalize enable c st = r1 at *
+  obtain ⟨⟨en, enL⟩, s1⟩ := r1
+  try dsimp only at *
+  generalize materialize (WordLin.const (BitVec.ofNat 64 src)) s1 = r2 at *
+  obtain ⟨rw2, s2⟩ := r2
+  try dsimp only at *
+  generalize materialize a0 s2 = r3 at *
+  obtain ⟨a0w, s3⟩ := r3
+  try dsimp only at *
+  generalize materialize a1 s3 = r4 at *
+  obtain ⟨a1w, s4⟩ := r4
+  try dsimp only at *
+  generalize matList cs s4 = rc at *
+  obtain ⟨cw, sc⟩ := rc
+  try dsimp only at *
+  generalize materialize sc.fuel sc = r5 at *
+  obtain ⟨fw, S⟩ := r5
+  try dsimp only at *
+  refine ⟨⟨fun r h => List.mem_append_right _ (g.rows r h), fun m h => by show m ∈ S.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hS : RowsSat S.rows w := fun r h => hr r (List.mem_append_right _ h)
+  have h5c : RowsSat sc.rows w := RowsSat.mono g5 hS
+  have h5 : RowsSat s4.rows w := RowsSat.mono gc h5c
+  have h4 : RowsSat s3.rows w := RowsSat.mono g4 h5
+  have h3 : RowsSat s2.rows w := RowsSat.mono g3 h4
+  have h2 : RowsSat s1.rows w := RowsSat.mono g2 h3
+  obtain ⟨hen1, henL⟩ := hev h2
+  have hreg : w rw2 = BitVec.ofNat 64 src := by
+    have := v2 w h3; simpa using this
+  have ha0 := v3 w h4
+  have ha1 := v4 w h5
+  have hcw := vc h5c
+  have p0 : (pinRow enL S.next WordLin.zero).Sat w := hr _ (by simp)
+  have p1 : (pinRow enL (S.next + 1) WordLin.zero).Sat w := hr _ (by simp)
+  have p2 : (pinRow enL (S.next + 2) WordLin.zero).Sat w := hr _ (by simp)
+  have p3 : (pinRow enL (S.next + 3) WordLin.zero).Sat w := hr _ (by simp)
+  refine ⟨[Effect.look ⟨en, src, rw2, a0w :: a1w :: S.next :: (S.next + 1) :: (S.next + 2) :: (S.next + 3) :: cw, pos, true⟩], by simp [g.effects], fun es T hrel hrs => ?_⟩
+  have hst : S.status = st.status := g.status
+  have hfu : S.fuel = st.fuel := g.fuel
+  cases hb : runsW w st c with
+  | false =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.look ⟨en, src, rw2, a0w :: a1w :: S.next :: (S.next + 1) :: (S.next + 2) :: (S.next + 3) :: cw, pos, true⟩) = none := by
+      simp [portQR, hen1, maskOf_false]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_nil] at hrs
+    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, a0w :: a1w :: S.next :: (S.next + 1) :: (S.next + 2) :: (S.next + 3) :: cw, pos, true⟩] (by simp [g.effects]) [0#64, 0#64, 0#64, 0#64] ?_
+      (by simp [lookOp, ESt.pushAll])
+      (by simp [lookOp, ESt.pushAll, hst, hrel.status])
+      (by simp [lookOp, ESt.pushAll, hfu, hrel.fuel]) (by simp [lookOp, ESt.pushAll, hq]), ?_⟩
+    · simp only [List.map_append, List.map_cons, List.map_nil, WordLin.eval_word, hk.1,
+        pinRow_sat0 p0 henL, pinRow_sat0 p1 henL, pinRow_sat0 p2 henL, pinRow_sat0 p3 henL]
+    · simp [lookOp, ESt.pushAll, hrs]
+  | true =>
+    rw [hb] at hen1 henL
+    have hq : portQR w (Effect.look ⟨en, src, rw2, a0w :: a1w :: S.next :: (S.next + 1) :: (S.next + 2) :: (S.next + 3) :: cw, pos, true⟩) =
+        some (.look (BitVec.ofNat 64 src) (a0.eval w) (a1.eval w) (cs.map fun l => l.eval w),
+          [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)]) := by
+      simp [portQR, hen1, maskOf_true, hreg, ha0, ha1, hcw]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+      List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+    have hrep : es.reply = [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)] := by simp [ESt.reply, hrs]
+    refine ⟨rel_mk hrel [Effect.look ⟨en, src, rw2, a0w :: a1w :: S.next :: (S.next + 1) :: (S.next + 2) :: (S.next + 3) :: cw, pos, true⟩] (by simp [g.effects])
+      [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)] ?_
+      (by simp [lookOp, ESt.pushAll, ESt.ask, hrep])
       (by simp [lookOp, ESt.pushAll, ESt.ask, hst, hrel.status])
       (by simp [lookOp, ESt.pushAll, ESt.ask, hfu, hrel.fuel])
       (by simp [lookOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
-    · simp [List.map_append, List.map_map, Function.comp_def, WordLin.eval_word, hk.1]
+    · simp [List.map_append, WordLin.eval_word, hk.1]
     · simp [lookOp, ESt.pushAll, ESt.ask, hrs]
 
 theorem sim_tread (w : Nat → BitVec 64) (c key : WordLin) (tbl : List (List (BitVec 64))) (pos : StaticAt) (n : Nat)
@@ -1377,7 +1484,8 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | hash c ins => exact lift (sim_hash w _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, List.map_map, Function.comp_def, hrel.val]
   | call c k a0 a1 cs adj => exact lift (sim_call w _ _ _ _ _ adj st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
   | hashAl ins nout => exact lift (sim_hashAl w _ nout st hinv) fun es hrel => by simp only [estep, List.map_map, Function.comp_def, hrel.val]
-  | look c src pos n => exact lift (sim_look w _ src pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
+  | look c src pos a0 a1 cs => exact lift (sim_look w _ src pos _ _ _ st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val, List.map_map, Function.comp_def]
+  | peek c src pos n => exact lift (sim_peek w _ src pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel]
   | tread c key tbl pos n => exact lift (sim_tread w _ _ tbl pos n st hinv hen) fun es hrel => by simp only [estep, runs_eq hrel, hrel.val]
   | extLin _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extMul _ _ => exact lift (sim_id w st) fun _ _ => rfl
@@ -1966,7 +2074,8 @@ def recOfVals (vs : List (BitVec 64)) : SRec :=
 def callRec (qr : Query × Reply) : Option SRec :=
   match qr.1 with
   | .call k a0 a1 f cs => some ⟨k, a0, a1, f, qr.2.getD 0 0#64, qr.2.getD 1 0#64, qr.2.getD 2 0#64, cs⟩
-  | .look k => some ⟨k, qr.2.getD 0 0#64, qr.2.getD 1 0#64, qr.2.getD 2 0#64, qr.2.getD 3 0#64, qr.2.getD 4 0#64,
+  | .look k a0 a1 cs => some ⟨k, a0, a1, qr.2.getD 0 0#64, qr.2.getD 1 0#64, qr.2.getD 2 0#64, qr.2.getD 3 0#64, cs⟩
+  | .peek k => some ⟨k, qr.2.getD 0 0#64, qr.2.getD 1 0#64, qr.2.getD 2 0#64, qr.2.getD 3 0#64, qr.2.getD 4 0#64,
       qr.2.getD 5 0#64, qr.2.drop 6⟩
   | _ => none
 
@@ -1981,6 +2090,7 @@ def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec
   | (.hash ins, r) => sponge (ins ++ r)
   | (.call .., _) => True
   | (.look .., _) => True
+  | (.peek .., _) => True
   | (.table tbl k, r) => ∃ j < tbl.length, k = BitVec.ofNat 64 j ∧ r = tbl.getD j []
   | (.block c ins, r) => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = ins.getD i 0#64) ∧
       r = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
@@ -2013,6 +2123,10 @@ def derivMeasure (r : SRec) : Nat := (2 ^ 64 - r.fuelOut.toNat) * 2 ^ 64 + r.fue
 /-- The calls of a lane: the records its enabled exec ports read, in order. -/
 def laneCalls (r : CompiledSemRegion) (w : Nat → BitVec 64) : List SRec :=
   (r.execPorts.filter (fun p => (w p.en).getLsbD 0)).map (fun p => recOfVals (p.vals.map w))
+
+theorem getD_take_drop {α : Type} (l : List α) (d : α) (a k i : Nat) (h : i < k) :
+    ((l.drop a).take k).getD i d = l.getD (a + i) d := by
+  simp [List.getD_eq_getElem?_getD, List.getElem?_take, List.getElem?_drop, h]
 
 /-- The logged calls are the enabled exec ports' records. -/
 theorem calls_of_ports (w : Nat → BitVec 64) :
@@ -2053,7 +2167,10 @@ theorem calls_of_ports (w : Nat → BitVec 64) :
     | look lp =>
       rcases hl lp List.mem_cons_self with h0 | h1
       · simp [portQR, h0, Effect.execPorts, ih]
-      · simp [portQR, h1, Effect.execPorts, callRec, recOfVals, LookPort.portVals, ih]
+      · cases hkd : lp.keyed
+        · simp [portQR, h1, hkd, Effect.execPorts, callRec, recOfVals, LookPort.portVals, ih]
+        · simp [portQR, h1, hkd, Effect.execPorts, callRec, recOfVals, LookPort.portVals, ih,
+            getD_take_drop]
     | tread tp =>
       by_cases hc : w tp.en = BitVec.allOnes 64
       · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte, callRec]
@@ -2111,7 +2228,7 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
   | field _ _ => simp [portQR] at hqe
   | look lp =>
     simp only [portQR] at hqe; split at hqe
-    · cases hqe; trivial
+    · split at hqe <;> (cases hqe; trivial)
     · cases hqe
   | tread tp =>
     simp only [portQR] at hqe; split at hqe
@@ -2151,7 +2268,7 @@ theorem log_block_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 
   | mul _ _ _ _ => simp [portQR] at hqe
   | field _ _ => simp [portQR] at hqe
   | hashAl _ _ => simp [portQR] at hqe
-  | look _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | look _ => simp only [portQR] at hqe; split at hqe <;> (try split at hqe) <;> simp at hqe
   | tread _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
 
 /-- The words of a lane's record. -/
@@ -2705,11 +2822,11 @@ theorem staticFact_of_lookOk (tabs : List (SemSrc × List (Nat → BitVec 64)))
 /-! The executor's run of `staticReadsBook` on `(n, s₀) = (2, 5)` with fuel `100`: the start lane,
 two rows of the state chain and two rows of the reader (the words `jit.eval_1_vec` gives each
 lane). Row `0` of the reader reads row `1` of the chain (a shift, enabled) and row `0` (a
-broadcast); row `1` reads row `0` (its shift is disabled); the start reads row `0`, the chain's
-head. -/
+broadcast); row `1` reads row `0` (its shift is disabled); the start's keyed read on `(0, 2, 5)`
+holds row `0`, the chain's head. -/
 
 def wSr0 : Nat → BitVec 64 :=
-  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, BitVec.allOnes 64, 0#64, 2#64, 99#64, 5#64, 97#64, 0#64, 5#64, 18446744073709551584#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 95#64, 10680138878943919125#64]
+  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, BitVec.allOnes 64, 99#64, 5#64, 97#64, 0#64, 18446744073709551584#64, 0#64, 95#64, 10680138878943919125#64]
 
 def wSt0 : Nat → BitVec 64 :=
   wOf [BitVec.allOnes 64, 0#64, 2#64, 99#64, 1#64, 0#64, BitVec.allOnes 64, 5#64, 1#64, 18446744073709551614#64, 11400714819323198485#64, BitVec.allOnes 64, 10680138878943919125#64, 98#64, 10680138878943919125#64, 97#64, 0#64, 1#64, 0#64, 0#64, 97#64, 5#64]
@@ -2737,6 +2854,22 @@ theorem staticReads_reads_enabled :
     (((compile staticReadsRd).effects.filterMap Effect.asLook).map fun lp =>
       ((wSd0 lp.en).getLsbD 0, (wSd1 lp.en).getLsbD 0)) = [(true, false), (true, true)] := by
   decide +kernel
+
+/-- The start's read is keyed: four oracles, found at row `0`. -/
+theorem staticReads_start_read_keyed :
+    ((compile staticReadsStart).effects.filterMap Effect.asLook).map
+      (fun lp => (lp.keyed, lp.oracles.length, lp.pos)) = [(true, 4, .row 0)] := by
+  decide +kernel
+
+/-- **Tooth: a keyed read refuses another lane at its row.** With the chain's two rows exchanged,
+row `0` holds a valid lane on other inputs (`(1, 2, s₁)`), and `StaticFact`'s obligation for the
+start's keyed read fails: its port holds the start's own `(0, 2, 5)` where the record holds the
+lane's inputs. -/
+theorem tooth_keyed_read_other_lane :
+    ¬ ∀ lp ∈ (compile staticReadsStart).effects.filterMap Effect.asLook,
+        LookOk [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt1, wSt0]), (staticReadsRd, [wSd0, wSd1])]
+          wSr0 0 lp := by
+  unfold LookOk; decide +kernel
 
 /-- **`book_sound_ports` on a run with static reads enabled.** The executor's run of
 `staticReadsBook` meets every hypothesis, `StaticFact` included with three enabled reads (a shift
@@ -3143,6 +3276,8 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.table_gives_hTable
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.staticFact_of_lookOk
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_keyed_read_other_lane
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.sim_look
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_ports_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_perm_not_instance
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_heap_load_bearing
