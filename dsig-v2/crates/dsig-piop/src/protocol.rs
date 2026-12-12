@@ -3,7 +3,7 @@
 //! formulas both sides apply.
 
 use crate::ir::{BusTerm, ColumnKind, Cubic, EvalPoly, PiopDescriptor, Table};
-use dsig_field::{Ext5, Fp, Transcript};
+use dsig_field::{Ext5, Fp, Transcript, WordChannel};
 
 pub(crate) const LABEL_STATEMENT: &[u8] = b"dsig-piop/v1/statement";
 pub(crate) const LABEL_PUBLIC: &[u8] = b"dsig-piop/public";
@@ -207,16 +207,16 @@ pub(crate) fn is_sent(table: &Table, deferred: &[(usize, usize)], ti: usize, ci:
 /// not absorbed (the caller's commitment binds them); the list of them is. Second-phase public
 /// columns are not absorbed here: they are fixed after the second-phase challenge and absorbed
 /// then ([`absorb_second_public`]).
-pub(crate) fn bind_statement(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], deferred: &[(usize, usize)], t: &mut Transcript) {
-    t.absorb(LABEL_STATEMENT, desc.pin());
+pub(crate) fn bind_statement<T: WordChannel>(desc: &PiopDescriptor, cols: &[Vec<Vec<Fp>>], deferred: &[(usize, usize)], t: &mut T) {
+    t.absorb_bytes(LABEL_STATEMENT, desc.pin());
     if !deferred.is_empty() {
-        let list: Vec<u8> = deferred.iter().flat_map(|&(ti, ci)| [(ti as u64).to_le_bytes(), (ci as u64).to_le_bytes()]).flatten().collect();
-        t.absorb(LABEL_DEFERRED, &list);
+        let list: Vec<u64> = deferred.iter().flat_map(|&(ti, ci)| [ti as u64, ci as u64]).collect();
+        t.absorb_words(LABEL_DEFERRED, &list);
     }
     for (ti, table) in desc.tables().iter().enumerate() {
         for (ci, c) in table.columns().iter().enumerate() {
             if c.kind() == ColumnKind::Public && !c.second_phase() && deferred.binary_search(&(ti, ci)).is_err() {
-                t.absorb_fp(LABEL_PUBLIC, &cols[ti][ci]);
+                t.absorb_field(LABEL_PUBLIC, &cols[ti][ci]);
             }
         }
     }

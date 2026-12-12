@@ -16,7 +16,7 @@ use crate::proof::{Reader, Writer};
 use crate::protocol::powers;
 use crate::sumcheck;
 use crate::verifier::VerifyError;
-use dsig_field::{Ext5, Transcript, poly};
+use dsig_field::{Ext5, WordChannel, poly};
 
 const LABEL_TOP: &[u8] = b"dsig-piop/gkr/top";
 const LABEL_LAYER: &[u8] = b"dsig-piop/gkr/layer";
@@ -39,7 +39,7 @@ fn layer_sum(vals: &[Ext5], pows: &[Ext5]) -> Ext5 {
 
 /// Prove the fractional sums of `leaves` (one `(p, q)` pair per term, equal power-of-two
 /// lengths `>= 2`). Returns the leaf point.
-pub(crate) fn prove(leaves: Vec<(Vec<Ext5>, Vec<Ext5>)>, w: &mut Writer, t: &mut Transcript) -> Vec<Ext5> {
+pub(crate) fn prove<T: WordChannel>(leaves: Vec<(Vec<Ext5>, Vec<Ext5>)>, w: &mut Writer, t: &mut T) -> Vec<Ext5> {
     let n = leaves[0].0.len().trailing_zeros() as usize;
     assert!(n >= 1);
     // layers[i] holds layer n - i.
@@ -50,10 +50,10 @@ pub(crate) fn prove(leaves: Vec<(Vec<Ext5>, Vec<Ext5>)>, w: &mut Writer, t: &mut
     }
     let top: Vec<Ext5> = layers.last().unwrap().iter().flat_map(|(p, q)| [p[0], p[1], q[0], q[1]]).collect();
     w.exts(t, LABEL_TOP, &top);
-    let mut point = vec![t.challenge_ext()];
+    let mut point = vec![t.challenge::<Ext5>()];
     for m in 1..n {
         let child = &layers[n - m - 1];
-        let pows = powers(t.challenge_ext(), 2 * child.len());
+        let pows = powers(t.challenge::<Ext5>(), 2 * child.len());
         let mut tables = vec![poly::eq_table(&point)];
         for (p, q) in child {
             let even = |v: &[Ext5]| v.iter().step_by(2).copied().collect::<Vec<_>>();
@@ -62,7 +62,7 @@ pub(crate) fn prove(leaves: Vec<(Vec<Ext5>, Vec<Ext5>)>, w: &mut Writer, t: &mut
         }
         let (s, finals) = sumcheck::prove(tables, 3, |v| v[0] * layer_sum(&v[1..], &pows), w, t);
         w.exts(t, LABEL_LAYER, &finals[1..]);
-        point = [vec![t.challenge_ext()], s].concat();
+        point = [vec![t.challenge::<Ext5>()], s].concat();
     }
     point
 }
@@ -78,24 +78,24 @@ pub(crate) struct GkrClaims {
 }
 
 /// Verify the GKR for `terms` terms over `n` variables.
-pub(crate) fn verify(terms: usize, n: usize, table: &str, r: &mut Reader, t: &mut Transcript) -> Result<GkrClaims, VerifyError> {
+pub(crate) fn verify<T: WordChannel>(terms: usize, n: usize, table: &str, r: &mut Reader, t: &mut T) -> Result<GkrClaims, VerifyError> {
     let top = r.exts(t, LABEL_TOP, 4 * terms)?;
     let roots = top.chunks_exact(4).map(|v| (v[0] * v[3] + v[1] * v[2], v[2] * v[3])).collect();
     let line = |v: &[Ext5], mu: Ext5| -> Vec<(Ext5, Ext5)> {
         v.chunks_exact(4).map(|v| (v[0] + mu * (v[1] - v[0]), v[2] + mu * (v[3] - v[2]))).collect()
     };
-    let mu = t.challenge_ext();
+    let mu = t.challenge::<Ext5>();
     let mut claims = line(&top, mu);
     let mut point = vec![mu];
     for m in 1..n {
-        let pows = powers(t.challenge_ext(), 2 * terms);
+        let pows = powers(t.challenge::<Ext5>(), 2 * terms);
         let claim: Ext5 = claims.iter().enumerate().map(|(k, (p, q))| pows[2 * k] * *p + pows[2 * k + 1] * *q).sum();
         let (s, reduced) = sumcheck::verify(m, 3, claim, r, t)?;
         let vals = r.exts(t, LABEL_LAYER, 4 * terms)?;
         if reduced != poly::eq_eval(&point, &s) * layer_sum(&vals, &pows) {
             return Err(VerifyError::GkrLayer { table: table.into(), layer: m });
         }
-        let mu = t.challenge_ext();
+        let mu = t.challenge::<Ext5>();
         claims = line(&vals, mu);
         point = [vec![mu], s].concat();
     }
@@ -105,6 +105,7 @@ pub(crate) fn verify(terms: usize, n: usize, table: &str, r: &mut Reader, t: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::Transcript;
     use dsig_field::rng::SplitMix64;
 
     fn run(leaves: Vec<(Vec<Ext5>, Vec<Ext5>)>, tamper: Option<usize>) -> Result<GkrClaims, VerifyError> {

@@ -10,7 +10,7 @@ use crate::proof::{Proof, Reader};
 use crate::protocol::{self, LABEL_COMMIT, LABEL_EVAL_SUM, LABEL_EVALS, Schedule};
 use crate::sumcheck;
 use crate::witness::{PublicInputs, WitnessError};
-use dsig_field::{Ext5, Fp, Transcript, poly};
+use dsig_field::{Ext5, Fp, Transcript, WordChannel, poly};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyError {
@@ -46,11 +46,11 @@ pub fn verify(public: &PublicInputs, proof: &Proof, t: &mut Transcript) -> Resul
 /// Verifier of [`crate::prove_deferring`]. The columns in `deferred` need not be set in `public`
 /// and are never read from it; their evaluations are returned as claims, which are sound only
 /// against a binding of those columns that `t` absorbed before this call.
-pub fn verify_deferring(
+pub fn verify_deferring<T: WordChannel>(
     public: &PublicInputs,
     deferred: &[(usize, usize)],
     proof: &Proof,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<Claims, VerifyError> {
     let desc = public.descriptor();
     if desc.second_phase().is_some() {
@@ -71,13 +71,13 @@ pub fn verify_deferring(
         claims.commitments.push(Commitment { table: ti, bytes });
     }
 
-    let alpha = t.challenge_ext();
-    let (bpows, bus_pow) = protocol::bus_powers(desc, t.challenge_ext());
+    let alpha = t.challenge::<Ext5>();
+    let (bpows, bus_pow) = protocol::bus_powers(desc, t.challenge::<Ext5>());
 
     for zc in &plan.zerochecks {
         let table = &desc.tables()[zc.table];
-        let gpows = protocol::powers(t.challenge_ext(), zc.gates.len());
-        let tau = t.challenge_exts(table.log_rows());
+        let gpows = protocol::powers(t.challenge::<Ext5>(), zc.gates.len());
+        let tau = (0..table.log_rows()).map(|_| t.challenge::<Ext5>()).collect::<Vec<_>>();
         let (point, reduced) = sumcheck::verify(table.log_rows(), zc.degree, Ext5::ZERO, &mut r, t)?;
         let vals = read_evals(desc, cols, deferred, zc.table, &zc.refs, &point, &mut r, t, &mut claims)?;
         let slot = protocol::slots(table, &zc.refs);
@@ -114,8 +114,8 @@ pub fn verify_deferring(
     }
     let mut eval_total = Ext5::ZERO;
     if !plan.evals.is_empty() {
-        let rho = t.challenge_ext();
-        let cw = protocol::powers(t.challenge_ext(), desc.eval_checks().len());
+        let rho = t.challenge::<Ext5>();
+        let cw = protocol::powers(t.challenge::<Ext5>(), desc.eval_checks().len());
         let weights = protocol::eval_weights(desc, cols, &plan.evals, rho, &cw);
         for (et, ws) in plan.evals.iter().zip(&weights) {
             let table = &desc.tables()[et.table];
@@ -151,7 +151,7 @@ pub fn verify_deferring(
 
 /// Read the committed and deferred columns' values among `refs` at `point` (recording their
 /// claims) and evaluate the other public and the preprocessed ones; returns values in `refs` order.
-fn read_evals(
+fn read_evals<T: WordChannel>(
     desc: &PiopDescriptor,
     cols: &[Vec<Vec<Fp>>],
     deferred: &[(usize, usize)],
@@ -159,7 +159,7 @@ fn read_evals(
     refs: &[usize],
     point: &[Ext5],
     r: &mut Reader,
-    t: &mut Transcript,
+    t: &mut T,
     claims: &mut Claims,
 ) -> Result<Vec<Ext5>, VerifyError> {
     let table = &desc.tables()[ti];

@@ -7,7 +7,7 @@
 
 use crate::verifier::VerifyError;
 use dsig_field::ext5::EXT_BYTES;
-use dsig_field::{Ext5, Transcript};
+use dsig_field::{Ext5, WordChannel};
 
 /// Largest accepted commitment blob.
 pub const MAX_COMMITMENT_BYTES: usize = 1 << 20;
@@ -35,18 +35,18 @@ impl Proof {
 pub(crate) struct Writer(Vec<u8>);
 
 impl Writer {
-    pub(crate) fn exts(&mut self, t: &mut Transcript, label: &[u8], values: &[Ext5]) {
+    pub(crate) fn exts<T: WordChannel>(&mut self, t: &mut T, label: &[u8], values: &[Ext5]) {
         for v in values {
             self.0.extend_from_slice(&v.to_bytes());
         }
-        t.absorb_ext(label, values);
+        t.absorb_field(label, values);
     }
 
-    pub(crate) fn blob(&mut self, t: &mut Transcript, label: &[u8], bytes: &[u8]) {
+    pub(crate) fn blob<T: WordChannel>(&mut self, t: &mut T, label: &[u8], bytes: &[u8]) {
         assert!(bytes.len() <= MAX_COMMITMENT_BYTES, "commitment larger than MAX_COMMITMENT_BYTES");
         self.0.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         self.0.extend_from_slice(bytes);
-        t.absorb(label, bytes);
+        t.absorb_bytes(label, bytes);
     }
 
     pub(crate) fn finish(self) -> Proof {
@@ -71,23 +71,23 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    pub(crate) fn exts(&mut self, t: &mut Transcript, label: &[u8], n: usize) -> Result<Vec<Ext5>, VerifyError> {
+    pub(crate) fn exts<T: WordChannel>(&mut self, t: &mut T, label: &[u8], n: usize) -> Result<Vec<Ext5>, VerifyError> {
         let raw = self.take(n.checked_mul(EXT_BYTES).ok_or(VerifyError::Truncated)?)?;
         let values = raw
             .chunks_exact(EXT_BYTES)
             .map(|c| Ext5::from_bytes(c.try_into().unwrap()).ok_or(VerifyError::NonCanonical))
             .collect::<Result<Vec<_>, _>>()?;
-        t.absorb_ext(label, &values);
+        t.absorb_field(label, &values);
         Ok(values)
     }
 
-    pub(crate) fn blob(&mut self, t: &mut Transcript, label: &[u8]) -> Result<Vec<u8>, VerifyError> {
+    pub(crate) fn blob<T: WordChannel>(&mut self, t: &mut T, label: &[u8]) -> Result<Vec<u8>, VerifyError> {
         let len = u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
         if len > MAX_COMMITMENT_BYTES {
             return Err(VerifyError::CommitmentTooLarge);
         }
         let bytes = self.take(len)?.to_vec();
-        t.absorb(label, &bytes);
+        t.absorb_bytes(label, &bytes);
         Ok(bytes)
     }
 
