@@ -2432,6 +2432,106 @@ theorem tooth_book_sound_ports_satisfiable :
   rw [caller_record] at h
   exact h
 
+/-! ### A trace with static reads enabled meets `book_sound_ports`' hypotheses -/
+
+/-- The static read of an effect, if it is one. -/
+def Effect.asLook : Effect → Option LookPort
+  | .look lp => some lp
+  | _ => none
+
+/-- `StaticFact`'s obligation for one read of row `i` holding the words `w`. -/
+def LookOk (tabs : List (SemSrc × List (Nat → BitVec 64))) (w : Nat → BitVec 64) (i : Nat) (lp : LookPort) : Prop :=
+  (w lp.en).getLsbD 0 = true →
+    ∃ t' ∈ tabs, t'.1.regionId = lp.src ∧ ∃ hj : lp.pos.rowOf i < t'.2.length,
+      lp.portVals.map w = (compile t'.1).record.map t'.2[lp.pos.rowOf i]
+
+/-- `StaticFact` read by its reads, a form the kernel decides on a concrete table. -/
+theorem staticFact_of_lookOk (tabs : List (SemSrc × List (Nat → BitVec 64)))
+    (h : ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length),
+      ∀ lp ∈ (compile t.1).effects.filterMap Effect.asLook, LookOk tabs t.2[i] i lp) :
+    StaticFact tabs :=
+  fun t ht i hi lp hlp hen => h t ht i hi lp (List.mem_filterMap.mpr ⟨_, hlp, rfl⟩) hen
+
+/-! The executor's run of `staticReadsBook` on `(n, s₀) = (2, 5)` with fuel `100`: the start lane,
+two rows of the state chain and two rows of the reader (the words `jit.eval_1_vec` gives each
+lane). Row `0` of the reader reads row `1` of the chain (a shift, enabled) and row `0` (a
+broadcast); row `1` reads row `0` (its shift is disabled). -/
+
+def wSr0 : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 2#64, 5#64, 100#64, 0#64, 3#64, BitVec.allOnes 64, 1#64, 99#64, 5#64, 97#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 2#64, 10680138878943919125#64, 95#64, 0#64, 30#64, 0#64, 0#64, 95#64, 10680138878943919125#64]
+
+def wSt0 : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 0#64, 2#64, 99#64, 1#64, 0#64, BitVec.allOnes 64, 5#64, 1#64, 18446744073709551614#64, 11400714819323198485#64, BitVec.allOnes 64, 10680138878943919125#64, 98#64, 10680138878943919125#64, 97#64, 0#64, 1#64, 0#64, 0#64, 97#64, 5#64]
+
+def wSt1 : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 1#64, 2#64, 98#64, 1#64, 1#64, BitVec.allOnes 64, 10680138878943919125#64, 2#64, 0#64, 11400714819323198486#64, 0#64, 13051175851967965422#64, 97#64, 0#64, 97#64, 0#64, 0#64, 0#64, 0#64, 97#64, 10680138878943919125#64]
+
+def wSd0 : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 0#64, 2#64, 97#64, 2#64, 0#64, BitVec.allOnes 64, 0#64, 1#64, 18446744073709551614#64, BitVec.allOnes 64, 1#64, 96#64, 1#64, 2#64, 98#64, 10680138878943919125#64, 97#64, 0#64, 10680138878943919125#64, BitVec.allOnes 64, 0#64, 2#64, 99#64, 5#64, 97#64, 0#64, 5#64, BitVec.allOnes 64, 0#64, 0#64, 0#64, 0#64, 0#64, BitVec.allOnes 64, 10680138878943919165#64, 10680138878943919125#64, 95#64, 0#64, 31#64, 0#64, 10680138878943919125#64, 0#64, 95#64, 10680138878943919125#64]
+
+def wSd1 : Nat → BitVec 64 :=
+  wOf [BitVec.allOnes 64, 1#64, 2#64, 96#64, 2#64, 31#64, BitVec.allOnes 64, 10680138878943919165#64, 2#64, 0#64, 0#64, 1#64, 95#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 0#64, 2#64, 99#64, 5#64, 97#64, 0#64, 5#64, 18446744073709551584#64, 18446744073709551614#64, 0#64, 0#64, 0#64, 0#64, 0#64, 10680138878943919125#64, 0#64, 95#64, 0#64, 0#64, 0#64, 10680138878943919125#64, 0#64, 95#64, 10680138878943919125#64]
+
+/-- The run's tables, one per region. -/
+def staticReadsTabs : List (SemSrc × List (Nat → BitVec 64)) :=
+  [(staticReadsStart, [wSr0]), (staticReadsTbl, [wSt0, wSt1]), (staticReadsRd, [wSd0, wSd1])]
+
+theorem staticReads_start_record :
+    recOfVals ((compile staticReadsStart).record.map wSr0) =
+      ⟨0#64, 2#64, 5#64, 100#64, 10680138878943919125#64, 95#64, 0#64, []⟩ := by
+  decide +kernel
+
+/-- The run's static reads: two enabled at row `0` of the reader, one at row `1`. -/
+theorem staticReads_reads_enabled :
+    (((compile staticReadsRd).effects.filterMap Effect.asLook).map fun lp =>
+      ((wSd0 lp.en).getLsbD 0, (wSd1 lp.en).getLsbD 0)) = [(true, false), (true, true)] := by
+  decide +kernel
+
+/-- **`book_sound_ports` on a run with static reads enabled.** The executor's run of
+`staticReadsBook` meets every hypothesis, `StaticFact` included with three enabled reads (a shift
+across regions and two broadcasts), so the start lane's record, returning
+`s₁ ^ (s₀ << 3) ^ (s₀ << 3) = s₁`, is in the book's semantics. -/
+theorem tooth_static_reads_satisfiable :
+    BookSem staticReadsBook (fun _ => (0#64, 0#64)) (fun _ => True)
+      ⟨0#64, 2#64, 5#64, 100#64, 10680138878943919125#64, 95#64, 0#64, []⟩ := by
+  have hmem : ∀ l, l ∈ tableLanes staticReadsTabs → l = (staticReadsStart, wSr0) ∨ l = (staticReadsTbl, wSt0) ∨
+      l = (staticReadsTbl, wSt1) ∨ l = (staticReadsRd, wSd0) ∨ l = (staticReadsRd, wSd1) := by
+    intro l hl; simpa [tableLanes, staticReadsTabs] using hl
+  have hal : (compile staticReadsStart).alignedPorts = [] ∧ (compile staticReadsTbl).alignedPorts = [] ∧
+      (compile staticReadsRd).alignedPorts = [] := by decide +kernel
+  have hal' : ∀ t ∈ staticReadsTabs, (compile t.1).alignedPorts = [] := by
+    intro t ht
+    simp only [staticReadsTabs, List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl | rfl
+    · exact hal.1
+    · exact hal.2.1
+    · exact hal.2.2
+  have h := book_sound_ports staticReadsBook (by decide +kernel) (fun _ => (0#64, 0#64)) (fun _ => True)
+    staticReadsTabs (fun _ _ _ => [])
+    (by
+      intro l hl
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;>
+        exact ⟨by simp [staticReadsBook], by
+          simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]; decide +kernel,
+          fieldSat_of_empty _ _ (by decide +kernel) (by decide +kernel)⟩)
+    (by
+      intro l hl
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
+    (by unfold AdjFact staticReadsTabs; decide +kernel)
+    (staticFact_of_lookOk _ (by unfold LookOk staticReadsTabs; decide +kernel))
+    (by
+      intro l hl
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
+    (by
+      intro l hl
+      rcases hmem l hl with rfl | rfl | rfl | rfl | rfl <;> decide +kernel)
+    ⟨fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
+     fun t ht p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp),
+     fun t ht _ _ p hp => by rw [hal' t ht] at hp; exact absurd hp (by simp)⟩
+    (staticReadsStart, wSr0) (by simp [tableLanes, staticReadsTabs]) (by decide +kernel)
+  rw [staticReads_start_record] at h
+  exact h
+
 theorem rdSrc_eq : rdSrc = ⟨0, "rd", 1, [.const 1#64, .consRead 2 0], 3, 0, 0⟩ := by decide
 
 theorem rd_record : recOfVals ((compile rdSrc).record.map wRd) = ⟨0#64, 42#64, 0#64, 3#64, 999#64, 2#64, 0#64, []⟩ := by
@@ -2651,6 +2751,10 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tiny_lanes_sat
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_refines_rejects_wrong_ret
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_satisfiable
+
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_static_reads_satisfiable
+
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.staticFact_of_lookOk
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_book_sound_ports_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_perm_not_instance
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_heap_load_bearing

@@ -3377,8 +3377,7 @@ chain of `n` rows; row `u` reads, without a call, row `u + 1` of region 1's tabl
 regions; disabled on the last row) and row `0` (a broadcast), traps unless the first read's
 `arg0` is `u + 1`, and folds `s_{u+1} ^ (s₀ << 3)` into its carried accumulator. Region 0 runs
 region 1 and then region 2 and returns the accumulator. -/
-def staticReadsBook : SemBook :=
-  let start := SP.region 0 "static_reads_start" 1 do
+def staticReadsStart : SemSrc := SP.region 0 "static_reads_start" 1 do
     let one ← SP.const 1#64
     let tblId ← SP.const 1#64
     let rdId ← SP.const 2#64
@@ -3387,7 +3386,9 @@ def staticReadsBook : SemBook :=
     let s0 ← SP.arg1
     let _ ← SP.callC one tblId z n [s0]
     SP.callC one rdId z n [z]
-  let tbl := SP.regionC 1 "static_reads_tbl" 1 1 do
+
+/-- Region 1 of `staticReadsBook`: the state chain. -/
+def staticReadsTbl : SemSrc := SP.regionC 1 "static_reads_tbl" 1 1 do
     let selfId ← SP.const 1#64
     let i ← SP.arg0
     let n ← SP.arg1
@@ -3399,7 +3400,9 @@ def staticReadsBook : SemBook :=
     let s1 ← SP.xor r k
     let _ ← SP.callNext more selfId i1 n [s1]
     pure s
-  let rd := SP.regionC 2 "static_reads_rd" 1 1 do
+
+/-- Region 2 of `staticReadsBook`: the reader. -/
+def staticReadsRd : SemSrc := SP.regionC 2 "static_reads_rd" 1 1 do
     let one ← SP.const 1#64
     let selfId ← SP.const 2#64
     let u ← SP.arg0
@@ -3418,7 +3421,12 @@ def staticReadsBook : SemBook :=
     let a2 ← SP.xor a1 sh
     let r ← SP.callNext more selfId u1 n [a2]
     SP.mux more r a2
-  { name := "static_reads", hashKind := .turboShake12, rootMode := .retWord, srcs := [start, tbl, rd] }
+
+/-- The static-reads book: `staticReadsStart` runs `staticReadsTbl`'s chain and then
+`staticReadsRd`'s. -/
+def staticReadsBook : SemBook :=
+  { name := "static_reads", hashKind := .turboShake12, rootMode := .retWord,
+    srcs := [staticReadsStart, staticReadsTbl, staticReadsRd] }
 
 /-- The books whose artifacts `sem_vm` loads. -/
 def allSemBooks : List SemBook :=

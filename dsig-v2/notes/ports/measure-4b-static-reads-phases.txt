@@ -1,0 +1,80 @@
+=== static static 1024 threads=
+activations [1, 1024, 1024] arena_words 0 hash_ops 0
+table logical 2^23 committed 2^23 pieces 12 data_bits 4394688
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^21
+  seg r2         2^22
+  seg c_entry    2^6
+  seg c9_0       2^7
+[slab]     0.737 ms  tile  2^23 -> 2^23 bits, 12 pieces  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=12
+[slab]   619.794 ms  commit  2^23 bits  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=8914477 Perm12=49151
+[slab]     0.597 ms  dsig_slab::word_ops::WordAndCo<'_>  +1 claims  ops-since-last ExtMul=12325 ExtScalarMul=0 BaseMul=0 Perm12=129
+[slab]    15.246 ms  dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  +3 claims  ops-since-last ExtMul=790676 ExtScalarMul=0 BaseMul=0 Perm12=244
+[slab]     0.068 ms  link/access  w=1 parts=1 hosts=1  ops-since-last ExtMul=641 ExtScalarMul=0 BaseMul=0 Perm12=13
+[slab]     0.002 ms  link/entry-table  w=1 parts=1 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     0.168 ms  link/index-sumcheck  w=1 parts=1 hosts=1  ops-since-last ExtMul=1567 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.013 ms  link/part-evals  w=1 parts=1 hosts=1  ops-since-last ExtMul=513 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.345 ms  link/target-batches  w=1 parts=1 hosts=1  ops-since-last ExtMul=29948 ExtScalarMul=0 BaseMul=0 Perm12=36
+[slab]     0.125 ms  link/row-tables  w=1 parts=1 hosts=1  ops-since-last ExtMul=14 ExtScalarMul=0 BaseMul=0 Perm12=2
+[slab]     0.004 ms  link/row-sumcheck  w=1 parts=1 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=4
+[slab]     0.446 ms  link/row-batches  w=1 parts=1 hosts=1  ops-since-last ExtMul=29311 ExtScalarMul=0 BaseMul=0 Perm12=56
+[slab]     2.003 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     0.078 ms  link/access  w=11 parts=2 hosts=1  ops-since-last ExtMul=707 ExtScalarMul=0 BaseMul=0 Perm12=19
+[slab]     0.001 ms  link/entry-table  w=11 parts=2 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     0.470 ms  link/index-sumcheck  w=11 parts=2 hosts=1  ops-since-last ExtMul=6911 ExtScalarMul=0 BaseMul=0 Perm12=32
+[slab]     1.559 ms  link/part-evals  w=11 parts=2 hosts=1  ops-since-last ExtMul=6654 ExtScalarMul=0 BaseMul=0 Perm12=7
+[slab]     1.648 ms  link/target-batches  w=11 parts=2 hosts=1  ops-since-last ExtMul=95288 ExtScalarMul=0 BaseMul=0 Perm12=74
+[slab]     0.006 ms  link/row-tables  w=11 parts=2 hosts=1  ops-since-last ExtMul=104 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.003 ms  link/row-sumcheck  w=11 parts=2 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=9
+[slab]     0.654 ms  link/row-batches  w=11 parts=2 hosts=1  ops-since-last ExtMul=64412 ExtScalarMul=0 BaseMul=0 Perm12=59
+[slab]     5.212 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]    11.125 ms  dsig_slab::adjacent_link::AdjacentLinkCo  +6 claims  ops-since-last ExtMul=487935 ExtScalarMul=0 BaseMul=0 Perm12=518
+[slab]     0.081 ms  dsig_slab::wiring::Wiring  +1 claims  ops-since-last ExtMul=6263 ExtScalarMul=0 BaseMul=0 Perm12=49
+[slab]     5.687 ms  claim batch  18 claims -> 1  ops-since-last ExtMul=943695 ExtScalarMul=0 BaseMul=0 Perm12=209
+[slab]     5.767 ms  consolidate  1 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]   231.846 ms  open  1 claims  ops-since-last ExtMul=790069 ExtScalarMul=980794 BaseMul=67290 Perm12=798043
+proof 231944 B: opening 196286 entry 2252 regions 5864 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968 adjacent_link 16484
+prove ops: ExtMul=3267033 ExtScalarMul=980794 ExtSquare=0 BaseMul=8981767 Clmul=69061202 Permutation12=848669 Permutation24=0
+verify ops: ExtMul=34095 ExtScalarMul=17506 ExtSquare=6080 BaseMul=28180 Clmul=701955 Permutation12=4472 Permutation24=0
+prove_ms 897.01 verify_ms 2.03 (min of 1)
+=== static static 4096 threads=
+activations [1, 4096, 4096] arena_words 0 hash_ops 0
+table logical 2^25 committed 2^25 pieces 12 data_bits 17567424
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^23
+  seg r2         2^24
+  seg c_entry    2^6
+  seg c9_0       2^7
+[slab]     1.461 ms  tile  2^25 -> 2^25 bits, 12 pieces  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=12
+[slab] 10169.349 ms  commit  2^25 bits  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=159385433 Perm12=655359
+[slab]     1.703 ms  dsig_slab::word_ops::WordAndCo<'_>  +1 claims  ops-since-last ExtMul=12325 ExtScalarMul=0 BaseMul=0 Perm12=129
+[slab]    47.802 ms  dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  +3 claims  ops-since-last ExtMul=2999478 ExtScalarMul=0 BaseMul=0 Perm12=252
+[slab]     0.071 ms  link/access  w=1 parts=1 hosts=1  ops-since-last ExtMul=641 ExtScalarMul=0 BaseMul=0 Perm12=13
+[slab]     0.000 ms  link/entry-table  w=1 parts=1 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     0.171 ms  link/index-sumcheck  w=1 parts=1 hosts=1  ops-since-last ExtMul=1567 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.011 ms  link/part-evals  w=1 parts=1 hosts=1  ops-since-last ExtMul=513 ExtScalarMul=0 BaseMul=0 Perm12=4
+[slab]     0.396 ms  link/target-batches  w=1 parts=1 hosts=1  ops-since-last ExtMul=29948 ExtScalarMul=0 BaseMul=0 Perm12=35
+[slab]     0.147 ms  link/row-tables  w=1 parts=1 hosts=1  ops-since-last ExtMul=14 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.003 ms  link/row-sumcheck  w=1 parts=1 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=4
+[slab]     0.378 ms  link/row-batches  w=1 parts=1 hosts=1  ops-since-last ExtMul=29311 ExtScalarMul=0 BaseMul=0 Perm12=56
+[slab]     2.604 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     0.069 ms  link/access  w=13 parts=2 hosts=1  ops-since-last ExtMul=707 ExtScalarMul=0 BaseMul=0 Perm12=18
+[slab]     0.001 ms  link/entry-table  w=13 parts=2 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]     1.119 ms  link/index-sumcheck  w=13 parts=2 hosts=1  ops-since-last ExtMul=22277 ExtScalarMul=0 BaseMul=0 Perm12=39
+[slab]     2.198 ms  link/part-evals  w=13 parts=2 hosts=1  ops-since-last ExtMul=16836 ExtScalarMul=0 BaseMul=0 Perm12=6
+[slab]     1.415 ms  link/target-batches  w=13 parts=2 hosts=1  ops-since-last ExtMul=95288 ExtScalarMul=0 BaseMul=0 Perm12=74
+[slab]     0.006 ms  link/row-tables  w=13 parts=2 hosts=1  ops-since-last ExtMul=152 ExtScalarMul=0 BaseMul=0 Perm12=3
+[slab]     0.005 ms  link/row-sumcheck  w=13 parts=2 hosts=1  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=10
+[slab]     0.795 ms  link/row-batches  w=13 parts=2 hosts=1  ops-since-last ExtMul=64636 ExtScalarMul=0 BaseMul=0 Perm12=59
+[slab]     7.030 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]    27.532 ms  dsig_slab::adjacent_link::AdjacentLinkCo  +6 claims  ops-since-last ExtMul=763662 ExtScalarMul=0 BaseMul=0 Perm12=566
+[slab]     0.080 ms  dsig_slab::wiring::Wiring  +1 claims  ops-since-last ExtMul=6263 ExtScalarMul=0 BaseMul=0 Perm12=48
+[slab]    20.905 ms  claim batch  18 claims -> 1  ops-since-last ExtMul=3541152 ExtScalarMul=0 BaseMul=0 Perm12=226
+[slab]    21.040 ms  consolidate  1 claims  ops-since-last ExtMul=0 ExtScalarMul=0 BaseMul=0 Perm12=0
+[slab]  2051.162 ms  open  1 claims  ops-since-last ExtMul=6293244 ExtScalarMul=13352249 BaseMul=264228 Perm12=364255
+proof 228944 B: opening 191446 entry 2252 regions 6104 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968 adjacent_link 17924
+prove ops: ExtMul=13878014 ExtScalarMul=13352249 ExtSquare=0 BaseMul=159649661 Clmul=459244526 Permutation12=1021168 Permutation24=0
+verify ops: ExtMul=36261 ExtScalarMul=96932 ExtSquare=6720 BaseMul=29798 Clmul=1137743 Permutation12=4214 Permutation24=0
+prove_ms 12343.09 verify_ms 2.78 (min of 1)
