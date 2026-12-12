@@ -5917,8 +5917,9 @@ mod tests {
 
     #[test]
     fn lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks() {
-        // Exercise every Lean ShiftOp tag (0..=7), constants, non-trivial WordAndRows, and
-        // explicit IntMul64Rows with shifted+constant linear operands.
+        // Exercise every Lean ShiftOp tag (0..=15, the lane rotations' flags riding in tags 8..=15),
+        // constants, non-trivial WordAndRows, and explicit IntMul64Rows with shifted+constant
+        // linear operands.
         let mut sys = WordSystem::new(10);
         sys.push(add64_row(0, 1, 2));
         sys.push(BitAndEntry {
@@ -5940,7 +5941,15 @@ mod tests {
                 ],
                 constant: 0xFEDC_BA98_7654_3210,
             },
-            c: WordLin::word(3),
+            c: WordLin {
+                terms: core::iter::once((3, ShiftOp::Id))
+                    .chain((0u8..8).map(|f| {
+                        let op = ShiftOp::LaneRot32 { src_hi: f & 1 != 0, dst_hi: f & 2 != 0, rotr: 3 + f, sll1: f & 4 != 0 };
+                        (usize::from(f % 3), op)
+                    }))
+                    .collect(),
+                constant: 0,
+            },
         });
         let mul_rows = vec![
             IntMul64Row {
@@ -5994,7 +6003,7 @@ mod tests {
         assert_eq!(WordSystem::from_lean_wprg_bytes(&and_only_bytes).unwrap(), and_only.and_system);
 
         // Malformed Lean WPRG rejection checks: truncated, trailing byte, bad magic, bad version,
-        // non-zero arg for ShiftOp::Id, tag >= 8, non-monotonic offset, OOB word index, OOM header.
+        // non-zero arg for ShiftOp::Id, tag >= 16, non-monotonic offset, OOB word index, OOM header.
         assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&raw[..raw.len() - 1]), Err(WordOpsError::Codec));
         assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&[raw.as_slice(), &[0]].concat()), Err(WordOpsError::Codec));
         let mut bad_magic = raw.clone();
@@ -6009,10 +6018,20 @@ mod tests {
         let mut bad_id_arg = raw.clone();
         bad_id_arg[terms_base + 6 * (total_terms - 1) + 5] = 1;
         assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_id_arg), Err(WordOpsError::Codec));
-        // Tag 8 is invalid in Lean 6-byte format.
-        let mut bad_tag = raw.clone();
-        bad_tag[terms_base + 6 * (total_terms - 1) + 4] = 8;
-        assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_tag), Err(WordOpsError::Codec));
+        // Tag 8 on the last term `(7, Id)` is now the lane rotation with no flags and rotation 0.
+        let mut lane_tag = raw.clone();
+        lane_tag[terms_base + 6 * (total_terms - 1) + 4] = 8;
+        let lane = WordCircuitBundle::from_lean_wprg_bytes(&lane_tag).expect("tag 8 decodes");
+        assert_eq!(
+            lane.mul_rows[1].hi.terms,
+            vec![(7, ShiftOp::LaneRot32 { src_hi: false, dst_hi: false, rotr: 0, sll1: false })]
+        );
+        // Tags 16 and above are refused, as Lean `ShiftOp.decodeTag` refuses them.
+        for tag in [16u8, 17, 0x80, 0xFF] {
+            let mut bad_tag = raw.clone();
+            bad_tag[terms_base + 6 * (total_terms - 1) + 4] = tag;
+            assert_eq!(WordCircuitBundle::from_lean_wprg_bytes(&bad_tag), Err(WordOpsError::Codec));
+        }
         // OOB word index.
         let mut bad_widx = raw.clone();
         bad_widx[terms_base..terms_base + 4].copy_from_slice(&10u32.to_le_bytes());
