@@ -55,6 +55,8 @@ pub mod circuit;
 pub mod ext5;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
+#[cfg(test)]
+mod hiding_attacks_c;
 pub mod intmul;
 pub mod keccak;
 pub mod keccak_in_place;
