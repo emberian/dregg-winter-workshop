@@ -1111,13 +1111,14 @@ private theorem outerMulTerms_evalMle {R : Type} [LawfulCommRing R]
 
 /-! #### Concrete CSR `BinExtSystem` & Exact Inner Transpose Identities -/
 
-/-- A single CSR Frobenius term `(slot, frob)` matching `binext_mul.rs::PackedBinExtTerm`. -/
+/-- A single CSR term `coef · X_slot^(2^frob)` matching `binext_mul.rs::PackedBinExtTerm`: a public
+constant times a Frobenius power of a committed slot. -/
 structure BinExtTerm where
   slot : Nat
   frob : Nat
-  deriving DecidableEq, Repr
+  coef : BinExt320
 
-/-- An affine form `constVal + ∑_{t ∈ terms} X_{t.slot}^(2^{t.frob})` matching `BinExtLin`. -/
+/-- An affine form `constVal + ∑_{t ∈ terms} t.coef · X_{t.slot}^(2^{t.frob})` matching `BinExtLin`. -/
 structure BinExtLin where
   constVal : BinExt320
   terms : List BinExtTerm
@@ -1136,10 +1137,10 @@ def BinExtSystemValid (rows : Nat → BinExtRow) (m s : Nat) : Prop :=
     (∀ t ∈ (rows i).b.terms, t.slot < 2 ^ s) ∧
     (∀ t ∈ (rows i).c.terms, t.slot < 2 ^ s)
 
-/-- Sum of Frobenius-applied slot evaluations `∑_{t ∈ ts} frob t.frob (evalSlot (slots t.slot))`. -/
+/-- Sum of scaled Frobenius-applied slot evaluations `∑_{t ∈ ts} t.coef · frob t.frob (evalSlot (slots t.slot))`. -/
 def evalLinTerms (slots : Nat → Fin 512 → Bool) : List BinExtTerm → BinExt320
   | [] => 0
-  | t :: ts => frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
+  | t :: ts => t.coef * frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
 
 /-- Evaluate a CSR affine form `BinExtLin` on committed 512-bit slots `slots`. -/
 def evalLin (slots : Nat → Fin 512 → Bool) (lin : BinExtLin) : BinExt320 :=
@@ -1171,7 +1172,7 @@ def linWeightTab (terms : List BinExtTerm) (idx : Nat) : BinExt320 :=
   match terms with
   | [] => 0
   | t :: ts =>
-    (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0) +
+    t.coef * (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0) +
       linWeightTab ts idx
 
 /-- Algebraic row-folded weight table on `2^(9 + s)` bits matching `accumulate_step_weights`. -/
@@ -1207,11 +1208,11 @@ def rank1BetaFrob (rho_bit : List BinExt320) (f : Nat) : BinExt320 :=
   (sumFin 5 (fun k => eq3 rho_hi ⟨k.val, by omega⟩ * (Y ^ (2 ^ f)) ^ k.val)) *
     prodFin 6 (fun u => (1 + rho_lo u) + rho_lo u * X ^ (2 ^ ((f + u.val) % 64)))
 
-/-- Verifier's per-side closed-form algebraic weight `∑_{t ∈ terms} eq(rho_slot, t.slot) * rank1BetaFrob(rho_bit, t.frob)`. -/
+/-- Verifier's per-side closed-form algebraic weight `∑_{t ∈ terms} t.coef * eq(rho_slot, t.slot) * rank1BetaFrob(rho_bit, t.frob)`. -/
 def evalLinWeight (terms : List BinExtTerm) (rho_bit rho_slot : List BinExt320) : BinExt320 :=
   match terms with
   | [] => 0
-  | t :: ts => eqTab rho_slot t.slot * rank1BetaFrob rho_bit t.frob + evalLinWeight ts rho_bit rho_slot
+  | t :: ts => t.coef * (eqTab rho_slot t.slot * rank1BetaFrob rho_bit t.frob) + evalLinWeight ts rho_bit rho_slot
 
 /-- Verifier's `O(slot_vars)` closed-form tail weight matching `binext_mul.rs:912-916`. -/
 def evalTailWeight (tau_tail rho : List BinExt320) (γ : BinExt320) : BinExt320 :=
@@ -1533,18 +1534,18 @@ private theorem sumTo_linWeightTab_mul_slotBits (s : Nat) (slots : Nat → Fin 5
     have ht : t.slot < 2 ^ s := hvalid t (List.mem_cons_self)
     have hts : ∀ u ∈ ts, u.slot < 2 ^ s := fun u hu => hvalid u (List.mem_cons_of_mem _ hu)
     have hsplit : sumTo (fun idx => linWeightTab (t :: ts) idx * slotBits slots idx) (2 ^ (9 + s)) =
-        sumTo (fun idx =>
+        t.coef * sumTo (fun idx =>
           (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0) *
             slotBits slots idx) (2 ^ (9 + s)) +
         sumTo (fun idx => linWeightTab ts idx * slotBits slots idx) (2 ^ (9 + s)) := by
-      rw [← sumTo_add_ext]
+      rw [← sumTo_mul_left_ext, ← sumTo_add_ext]
       apply sumTo_congr
       intro idx _
       simp only [linWeightTab]
-      exact LawfulCommRing.right_distrib _ _ _
+      grind
     rw [hsplit, sumTo_linWeightTab_mul_slotBits s slots ts hts]
-    change _ + evalLinTerms slots ts = frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
-    congr 1
+    change _ + evalLinTerms slots ts = t.coef * frob t.frob (evalSlot (slots t.slot)) + evalLinTerms slots ts
+    congr 2
     have hpow : 2 ^ (9 + s) = 512 * 2 ^ s := by rw [Nat.pow_add]
     rw [hpow, sumTo_mul_split_ext _ 512 (2 ^ s)]
     have hslot : sumTo (fun q =>
@@ -1737,18 +1738,19 @@ private theorem sumTo_eqTab_mul_linWeightTab (s : Nat)
     have ht : t.slot < 2 ^ s := hvalid t List.mem_cons_self
     have hts : ∀ u ∈ ts, u.slot < 2 ^ s := fun u hu => hvalid u (List.mem_cons_of_mem _ hu)
     have hsplit : sumTo (fun idx => eqTab rho idx * linWeightTab (t :: ts) idx) (2 ^ (9 + s)) =
-        sumTo (fun idx =>
+        t.coef * sumTo (fun idx =>
           eqTab rho idx *
             (if idx / 512 = t.slot then frob t.frob (slotBasis ⟨idx % 512, Nat.mod_lt _ (by omega)⟩) else 0)) (2 ^ (9 + s)) +
         sumTo (fun idx => eqTab rho idx * linWeightTab ts idx) (2 ^ (9 + s)) := by
-      rw [← sumTo_add_ext]
+      rw [← sumTo_mul_left_ext, ← sumTo_add_ext]
       apply sumTo_congr
       intro idx _
       simp only [linWeightTab]
-      exact LawfulCommRing.left_distrib _ _ _
+      grind
     rw [hsplit, sumTo_eqTab_mul_linWeightTab s rho hrho ts hts]
     simp only [evalLinWeight]
     apply congrArg (· + evalLinWeight ts (rho.take 9) (rho.drop 9))
+    apply congrArg (t.coef * ·)
     let rho_bit := rho.take 9
     let rho_slot := rho.drop 9
     have hlen_bit : rho_bit.length = 9 := by simp [rho_bit, hrho]
