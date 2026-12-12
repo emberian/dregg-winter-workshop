@@ -60,7 +60,7 @@ use dsig_field::Field;
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::{Transcript, WordChannel};
 use dsig_lattice_pcs::commit::AkitaCommitment;
 use dsig_lattice_pcs::jl::{JL_COPIES, ProveError, TailError, ceil_sqrt, jl_proven_sq};
 use dsig_lattice_pcs::lnp_lite::{
@@ -321,9 +321,9 @@ fn gf162_eq_table(r: &[Gf162]) -> Vec<Gf162> {
 }
 
 fn challenge_gf162(t: &mut BinTranscript) -> Gf162 {
-    let w0 = t.next_u64();
-    let w1 = t.next_u64();
-    let w2 = t.next_u64() & GF162_TOP_MASK;
+    let w0 = t.draw_word();
+    let w1 = t.draw_word();
+    let w2 = t.draw_word() & GF162_TOP_MASK;
     Gf162([w0, w1, w2])
 }
 
@@ -1075,7 +1075,7 @@ fn prove_ring_switch_with_leaves(
     );
 
     t.absorb_ext(LABEL_RS_S, &s_evals);
-    t.absorb(LABEL_RS_LAMBDA, &[]);
+    t.absorb_words(LABEL_RS_LAMBDA, &[]);
     let lambda = challenge_gf162(t);
     let lut = build_lambda_byte_lut(lambda);
 
@@ -1101,7 +1101,7 @@ fn prove_ring_switch_with_leaves(
             },
             |x, y| [x[0].add(y[0]), x[1].add(y[1])],
         );
-        t.absorb(LABEL_RS_ROUND, &pack_gf162_slice(&msg));
+        t.absorb_header(LABEL_RS_ROUND, &pack_gf162_slice(&msg));
         let ch = challenge_gf162(t);
         rounds.push(msg);
         s_point.push(ch);
@@ -1118,7 +1118,7 @@ fn prove_ring_switch_with_leaves(
         a_tbl = next_a;
     }
     let final_val = w_tbl[0];
-    t.absorb(LABEL_RS_FINAL, &pack_gf162_slice(&[final_val]));
+    t.absorb_header(LABEL_RS_FINAL, &pack_gf162_slice(&[final_val]));
     (RingSwitchProof { s_evals, rounds, final_val }, s_point)
 }
 
@@ -1139,7 +1139,7 @@ fn verify_ring_switch(
     }
 
     t.absorb_ext(LABEL_RS_S, &proof.s_evals);
-    t.absorb(LABEL_RS_LAMBDA, &[]);
+    t.absorb_words(LABEL_RS_LAMBDA, &[]);
     let lambda = challenge_gf162(t);
 
     let t_elems = transpose_s_evals(&proof.s_evals);
@@ -1152,7 +1152,7 @@ fn verify_ring_switch(
 
     let mut s_point = Vec::with_capacity(hi_vars);
     for &msg in &proof.rounds {
-        t.absorb(LABEL_RS_ROUND, &pack_gf162_slice(&msg));
+        t.absorb_header(LABEL_RS_ROUND, &pack_gf162_slice(&msg));
         let ch = challenge_gf162(t);
         claim = gf162_round_eval(claim, msg, ch);
         s_point.push(ch);
@@ -1162,7 +1162,7 @@ fn verify_ring_switch(
     if claim != proof.final_val.mul(a_at) {
         return Err(LaBinius71Error::RingSwitchFinalCheck);
     }
-    t.absorb(LABEL_RS_FINAL, &pack_gf162_slice(&[proof.final_val]));
+    t.absorb_header(LABEL_RS_FINAL, &pack_gf162_slice(&[proof.final_val]));
     Ok((s_point, proof.final_val))
 }
 
@@ -1866,12 +1866,13 @@ fn sample_parity_masks(rng: &mut XofRng) -> [i64; R243_DEG] {
 
 /// Sample one balanced weight-46 Tier-0 row-folding challenge `c in C_243`:
 /// `46` distinct positions in `0..162` sorted ascending with alternating signs `+1, -1, +1, -1, ...`.
-fn sample_r243_chal(tr: &mut Transcript, row_idx: usize) -> [i8; R243_DEG] {
-    tr.absorb(LABEL_ROW_FOLD_CHAL, &(row_idx as u32).to_le_bytes());
+fn sample_r243_chal<T: WordChannel>(tr: &mut T, row_idx: usize) -> [i8; R243_DEG] {
+    // The row index is 4 bytes, not a word.
+    tr.absorb_bytes(LABEL_ROW_FOLD_CHAL, &(row_idx as u32).to_le_bytes());
     let mut mask = [false; R243_DEG];
     let mut placed = 0usize;
     while placed < R243_CHAL_WEIGHT {
-        let pos = tr.challenge_index(8);
+        let pos = (tr.draw_word() & 0xff) as usize;
         if pos >= R243_DEG || mask[pos] {
             continue;
         }
@@ -2112,8 +2113,8 @@ pub fn commit_raw_r243_leaves(
     rng.fill(&mut blinder_seed);
     let mask_raw = sample_parity_masks(rng);
     let state = finish_root_from_tier0(params, tier0, mask_raw, blinder_seed, 0);
-    t.absorb(LABEL_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ROOT, &state.root.to_wire_bytes());
+    t.absorb_header(LABEL_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ROOT, &state.root.to_wire_bytes());
     Ok(state)
 }
 
@@ -2122,12 +2123,12 @@ pub fn commit_raw_r243_leaves(
 /// 2. Blinded parity inner product: `<z, beta_hat> + 2 * m = P'`,
 /// evaluated at `theta[t]^k` with independent uniform scalars `sigma1[t], sigma2[t]` per JL copy
 /// (`0` NTTs — uses the exact `O(162)` geometric adjoint [`transpose_mul_phi243_geom`]).
-fn build_round0_extra_traces(
+fn build_round0_extra_traces<T: WordChannel>(
     params: &SlabLaBinius71Params,
     c_rows: &[[i8; R243_DEG]],
     beta_col: &[Gf162],
     blinded_parity: &[i64; R243_DEG],
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Vec<ExtraTrace> {
     let s = &params.shape;
     let m_rows = s.m_rows;
@@ -2148,10 +2149,10 @@ fn build_round0_extra_traces(
     let mut psi = [Fp::ZERO; JL_COPIES];
     let mut sigma2 = [Fp::ZERO; JL_COPIES];
     for t in 0..JL_COPIES {
-        sigma1[t] = tr.challenge_fp();
-        theta[t] = tr.challenge_fp();
-        psi[t] = tr.challenge_fp();
-        sigma2[t] = tr.challenge_fp();
+        sigma1[t] = tr.challenge::<Fp>();
+        theta[t] = tr.challenge::<Fp>();
+        psi[t] = tr.challenge::<Fp>();
+        sigma2[t] = tr.challenge::<Fp>();
         let th81 = theta[t].pow(81);
         phi243[t] = Fp::ONE + th81 + th81 * th81;
     }
@@ -2380,8 +2381,8 @@ fn prove_core(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_OPEN, &params.descriptor());
-    t.absorb(LABEL_OPEN, &commit.root.to_wire_bytes());
+    t.absorb_header(LABEL_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_OPEN, &commit.root.to_wire_bytes());
 
     // 1. Batch all `GF(2^320)` coprocessor claims into one `(r, v)`.
     let (batch, r_point) = prove_claim_batch(words, claims, t)?;
@@ -2414,7 +2415,7 @@ fn prove_core(
         }
         acc
     });
-    t.absorb(LABEL_ROW_EVALS, &pack_gf162_slice(&row_evals));
+    t.absorb_header(LABEL_ROW_EVALS, &pack_gf162_slice(&row_evals));
 
     // 4. Tier-0 row folding over `Z` with `[HKKTW26]` 64-trial nonce selection.
     //    Because `|z_{j, k}| <= 46 * m_rows < p_0 / 2` for every bit-table witness, the 162-slot
@@ -2442,13 +2443,13 @@ fn prove_core(
     };
 
     let z_target_sq = s.b_z_sq.saturating_sub(s.b_z_sq * 3 / 20);
-    let mut best_fold: Option<(u8, Transcript, Vec<[i8; R243_DEG]>, Vec<[i64; R243_DEG]>, u128)> = None;
+    let mut best_fold: Option<(u8, BinTranscript, Vec<[i8; R243_DEG]>, Vec<[i64; R243_DEG]>, u128)> = None;
     let p0 = R243_PRIMES[0];
     let p0_64 = p0 as u64;
 
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
-        let mut cand_tr = t.inner().clone();
-        cand_tr.absorb(LABEL_ROW_FOLD_NONCE, &[cand_nonce]);
+        let mut cand_tr = t.clone();
+        cand_tr.absorb_small(LABEL_ROW_FOLD_NONCE, &[cand_nonce]);
         let cand_c: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(&mut cand_tr, i)).collect();
 
         let cand_z: Vec<[i64; R243_DEG]> = if use_fast_ntt_fold {
@@ -2517,7 +2518,7 @@ fn prove_core(
     if z_sq > s.b_z_sq {
         return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: z_sq, bound_sq: s.b_z_sq }));
     }
-    *t.inner_mut() = chosen_tr;
+    *t = chosen_tr;
 
     // 5. Compute exact integer `P = sum_j beta_hat[j] * z[j] in R_243` via 512-pt `Fp61` NTT,
     //    blind with `2 * mask_raw`, and absorb into transcript.
@@ -2547,7 +2548,7 @@ fn prove_core(
     );
     let p_fp = fp_ntt512_reduce_phi243(&p_acc);
     let blinded_parity: [i64; R243_DEG] = core::array::from_fn(|k| centered_fp(p_fp[k]) + 2 * commit.mask_raw[k]);
-    t.absorb(LABEL_PARITY, &pack_blinded_parity(&blinded_parity));
+    t.absorb_header(LABEL_PARITY, &pack_blinded_parity(&blinded_parity));
 
     // 6. Compute exact integer CRT quotients `h^{(r)}[u] = (F^{(r)} z - sum_i c_i t_i^{(r)}) / p_r`
     //    via 512-pt `Fp61` NTT (zero wraparound mod `p_61`!).
@@ -2608,7 +2609,7 @@ fn prove_core(
 
     let plan = &params.inner.lab_plan;
     let crs = &params.inner.lab_crs;
-    let tr = t.inner_mut();
+    let tr = &mut *t;
     let committed = commit_round0(crs, plan, tr, w1);
     let (jl0, ws0) = prove_round0_jl(plan, tr, &committed, |tr_inner| {
         build_round0_extra_traces(params, &c_rows, &beta_col, &blinded_parity, tr_inner)
@@ -2650,8 +2651,8 @@ pub fn commit_slab_labinius71(
         return Err(LaBinius71Error::Shape);
     }
     let state = commit_table_internal(params, table.words, rng);
-    t.absorb(LABEL_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ROOT, &state.root.to_wire_bytes());
+    t.absorb_header(LABEL_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ROOT, &state.root.to_wire_bytes());
     Ok(state)
 }
 
@@ -2675,8 +2676,8 @@ pub fn bind_slab_labinius71(
     if root.rank() != params.shape.kappa_root {
         return Err(LaBinius71Error::Shape);
     }
-    t.absorb(LABEL_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ROOT, &root.to_wire_bytes());
+    t.absorb_header(LABEL_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ROOT, &root.to_wire_bytes());
     Ok(())
 }
 
@@ -2740,8 +2741,8 @@ pub fn verify_slab_labinius71(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_OPEN, &params.descriptor());
-    t.absorb(LABEL_OPEN, &proof.root.to_wire_bytes());
+    t.absorb_header(LABEL_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_OPEN, &proof.root.to_wire_bytes());
 
     // 1. Verify claim batching sumcheck over `GF(2^320)`.
     let (r_point, v_val) = verify_claim_batch(claims, &proof.batch, t)?;
@@ -2759,11 +2760,11 @@ pub fn verify_slab_labinius71(
     if row_sum != w_star {
         return Err(LaBinius71Error::RowEvalMismatch);
     }
-    t.absorb(LABEL_ROW_EVALS, &pack_gf162_slice(&proof.row_evals));
+    t.absorb_header(LABEL_ROW_EVALS, &pack_gf162_slice(&proof.row_evals));
 
     // 4. Derive Tier-0 row-folding challenges `c_0..c_{m_rows-1} in C_243`.
-    t.inner_mut().absorb(LABEL_ROW_FOLD_NONCE, &[proof.row_fold_nonce]);
-    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
+    t.absorb_small(LABEL_ROW_FOLD_NONCE, &[proof.row_fold_nonce]);
+    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(&mut *t, i)).collect();
 
     // 5. Check blinded parity range and exact parity against `Y_fold = sum_i (c_i mod 2) * Y_i`.
     let y_fold = c_rows
@@ -2779,12 +2780,12 @@ pub fn verify_slab_labinius71(
             return Err(LaBinius71Error::ParityMismatch);
         }
     }
-    t.absorb(LABEL_PARITY, &pack_blinded_parity(&proof.blinded_parity));
+    t.absorb_header(LABEL_PARITY, &pack_blinded_parity(&proof.blinded_parity));
 
     // 6. Verify Tier-1 `Ring71 OuterLab` with merged CRT + parity `ExtraTrace` checks.
     let plan = &params.inner.lab_plan;
     let crs = &params.inner.lab_crs;
-    let tr = t.inner_mut();
+    let tr = &mut *t;
     absorb_round0_commit(plan, tr, &proof.outer_lab)?;
     let ws0 = verify_round0_jl(plan, tr, &proof.outer_lab.rounds[0].jl, |tr_inner| {
         build_round0_extra_traces(params, &c_rows, &beta_col, &proof.blinded_parity, tr_inner)
@@ -2830,7 +2831,7 @@ impl SlabLaBinius71Prover {
         if layout.bit_vars() != params.bit_vars || words.len() != layout.words() {
             return Err(LaBinius71Error::Shape);
         }
-        t.absorb(LABEL_STATEMENT, statement);
+        t.absorb_header(LABEL_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
         let commit = commit_slab_labinius71(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
@@ -2846,7 +2847,7 @@ impl SlabLaBinius71Prover {
 
     /// Run a transparent `dsig-slab` coprocessor on the shared table and record its claims.
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
-        t.absorb(LABEL_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.runs as u64);
         self.runs += 1;
         let bits = Bits { layout: &self.layout, words: &self.words };
         let (proof, claims) = co.prove(&bits, rng, t)?;
@@ -2887,7 +2888,7 @@ impl SlabLaBinius71Verifier {
         if layout.bit_vars() != params.bit_vars {
             return Err(LaBinius71Error::Shape);
         }
-        t.absorb(LABEL_STATEMENT, statement);
+        t.absorb_header(LABEL_STATEMENT, statement);
         bind_slab_labinius71(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
@@ -2898,7 +2899,7 @@ impl SlabLaBinius71Verifier {
 
     /// Verify one transparent coprocessor proof and record its returned claims.
     pub fn run<C: CoVerifier>(&mut self, co: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), C::Error> {
-        t.absorb(LABEL_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.runs as u64);
         self.runs += 1;
         let claims = co.verify(&self.layout, proof, t)?;
         self.claims.extend(claims);
@@ -4126,8 +4127,8 @@ pub fn commit_slab_labinius71_zk(
     rng.fill(&mut blinder_seed);
     let mask_raw = sample_signed_162(rng, params.shape.parity_mask_max);
     let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, total_adds);
-    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
     Ok(state)
 }
 
@@ -4151,8 +4152,8 @@ pub fn bind_slab_labinius71_zk(
     if root.rank() != params.shape.kappa_root {
         return Err(LaBinius71Error::Shape);
     }
-    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ZK_ROOT, &root.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ZK_ROOT, &root.to_wire_bytes());
     Ok(())
 }
 
@@ -4210,8 +4211,8 @@ pub fn commit_raw_r243_leaves_zk(
     rng.fill(&mut blinder_seed);
     let mask_raw = sample_signed_162(rng, params.shape.parity_mask_max);
     let state = finish_zk_root_from_tier0(params, blind_row, tier0, mask_raw, blinder_seed, 0);
-    t.absorb(LABEL_ZK_PARAMS, &params.descriptor());
-    t.absorb(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_ZK_ROOT, &state.root.to_wire_bytes());
     Ok(state)
 }
 
@@ -4283,10 +4284,7 @@ fn pack_bits_into_ring71(bits: &[u8], num_rings: usize) -> Vec<Ring71Coeff> {
 
 /// Bind `claims` into `t` and return batching coefficients `gamma^0, gamma^1, ...`.
 fn zk_bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[Claim]) -> Vec<BinExt> {
-    let mut head = [0u8; 16];
-    head[..8].copy_from_slice(&(num_vars as u64).to_le_bytes());
-    head[8..].copy_from_slice(&(claims.len() as u64).to_le_bytes());
-    t.absorb(LABEL_ZK_BATCH_HDR, &head);
+    t.absorb_words(LABEL_ZK_BATCH_HDR, &[num_vars as u64, claims.len() as u64]);
     for (z, v) in claims {
         t.absorb_ext(LABEL_ZK_BATCH_PT, z);
         t.absorb_ext(LABEL_ZK_BATCH_VAL, &[*v]);
@@ -4515,14 +4513,14 @@ fn build_zk_cop_omega_hat(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_zk_round0_extra_traces(
+fn build_zk_round0_extra_traces<T: WordChannel>(
     params: &SlabLaBinius71ZkParams,
     c_rows: &[[i8; R243_DEG]],
     beta_col: &[Gf162],
     omega_hat: &[Gf162],
     omega_cop: &[Gf162],
     blinded_parity: &[i64; R243_DEG],
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Vec<ExtraTrace> {
     let s = &params.shape;
     debug_assert_eq!(omega_cop.len(), s.cop_bits_len);
@@ -4545,10 +4543,10 @@ fn build_zk_round0_extra_traces(
     let mut psi = [Fp::ZERO; JL_COPIES];
     let mut sigma2 = [Fp::ZERO; JL_COPIES];
     for t in 0..JL_COPIES {
-        sigma1[t] = tr.challenge_fp();
-        theta[t] = tr.challenge_fp();
-        psi[t] = tr.challenge_fp();
-        sigma2[t] = tr.challenge_fp();
+        sigma1[t] = tr.challenge::<Fp>();
+        theta[t] = tr.challenge::<Fp>();
+        psi[t] = tr.challenge::<Fp>();
+        sigma2[t] = tr.challenge::<Fp>();
         let th81 = theta[t].pow(81);
         phi243[t] = Fp::ONE + th81 + th81 * th81;
     }
@@ -4776,7 +4774,7 @@ fn build_zk_w1_relation(
 /// `F_p` combinations of the CRT quotients and the blinded-parity relation, and the batched
 /// `root` / `u_zk_commit` (/ `u_cop_commit`) openings.
 #[allow(clippy::too_many_arguments)]
-fn zk_w1_statement(
+fn zk_w1_statement<T: WordChannel>(
     params: &SlabLaBinius71ZkParams,
     root: &AkitaCommitment,
     u_zk_commit: &AkitaCommitment,
@@ -4786,7 +4784,7 @@ fn zk_w1_statement(
     omega_hat: &[Gf162],
     omega_cop: &[Gf162],
     blinded_parity: &[i64; R243_DEG],
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> LnpStatement {
     let extras = build_zk_round0_extra_traces(params, c_rows, beta_col, omega_hat, omega_cop, blinded_parity, tr);
     let alpha = sample_uniform71(tr, b"labinius71-zk/alpha0").to_ntt();
@@ -4916,10 +4914,10 @@ fn prove_zk_core(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_ZK_OPEN, &params.descriptor());
-    t.absorb(LABEL_ZK_OPEN, &commit.root.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_ZK_OPEN, &commit.root.to_wire_bytes());
     if let Some(ref c) = cop {
-        t.absorb(LABEL_ZK_OPEN, &c.u_cop_commit.to_wire_bytes());
+        t.absorb_header(LABEL_ZK_OPEN, &c.u_cop_commit.to_wire_bytes());
     }
 
     // 1. Sample and commit ALL opening masks (`g_batch`, `delta_s`, `g_rs`, `delta_y`) into `u_zk_commit`
@@ -4944,7 +4942,7 @@ fn prove_zk_core(
     let u_zk_commit = AkitaCommitment(par::map_range(s.kappa_root, 1, |r| {
         dot71(&params.inner.zk_b_ntt[r], &zk_w_ntt)
     }));
-    t.absorb(LABEL_ZK_UZK, &u_zk_commit.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_UZK, &u_zk_commit.to_wire_bytes());
 
     // 2. Zero-knowledge claim-batching sumcheck over `GF(2^320)` (streaming Round 0 avoids `O(2^n)`
     //    `BinExt` allocation; never reveals `b~(r)` or `e_k`!).
@@ -5146,12 +5144,12 @@ fn prove_zk_core(
     let masked_s_evals: [BinExt; R243_LEAF_BITS] =
         core::array::from_fn(|k| raw_s_evals[k] ^ masks.delta_s[k]);
     t.absorb_ext(LABEL_ZK_RS_S, &masked_s_evals);
-    t.absorb(LABEL_ZK_RS_LAMBDA, &[]);
+    t.absorb_words(LABEL_ZK_RS_LAMBDA, &[]);
     let lambda = challenge_gf162(t);
     let lut_lam = build_lambda_byte_lut(lambda);
 
     let rs_mask_sum = masks.g_rs.hypercube_sum();
-    t.absorb(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[rs_mask_sum]));
+    t.absorb_header(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[rs_mask_sum]));
     let rho_rs = challenge_gf162(t);
     if rho_rs == Gf162::ZERO {
         return Err(LaBinius71Error::Shape);
@@ -5182,7 +5180,7 @@ fn prove_zk_core(
         );
         let mk = mp_rs.round_c0_c2();
         let msg = [w_msg[0].add(mk[0]), w_msg[1].add(mk[1])];
-        t.absorb(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
+        t.absorb_header(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
         let ch = challenge_gf162(t);
         if rnd + 1 < hi_vars && ch == Gf162::ZERO {
             return Err(LaBinius71Error::Shape);
@@ -5220,8 +5218,8 @@ fn prove_zk_core(
         acc.add(masks.delta_y[i])
     });
     let y_blind = (0..s.n_col).fold(Gf162::ZERO, |acc, j| acc.add(beta_col[j].mul(commit.blind_row[j])));
-    t.absorb(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&masked_row_evals));
-    t.absorb(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[y_blind]));
+    t.absorb_header(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&masked_row_evals));
+    t.absorb_header(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[y_blind]));
 
     // 5. Tier-0 row folding over all `m_rows + 1` rows (`m_rows` data rows + 1 random blinding row).
     let use_fast_ntt_fold = raw_leaves.is_none();
@@ -5259,7 +5257,7 @@ fn prove_zk_core(
     // `RowFoldRejected` and the caller re-commits with fresh randomness, so the published challenges
     // are distributed as uniform conditioned on an event of the (secret) table whose probability is
     // the fold-abort rate `eps_fold(W)` (the one statistical term of `SLBZ` v2 besides `2^-128`).
-    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows_total()).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
+    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut *t, i)).collect();
     let z_polys: Vec<[i64; R243_DEG]> = if use_fast_ntt_fold {
         let c_ntt: Vec<[u16; R243_DEG]> = c_rows
             .iter()
@@ -5331,7 +5329,7 @@ fn prove_zk_core(
     // 6. Draw batching challenges `kappa_1, mu_1, mu_2 in GF(2^162)` (plus `chi_mask, eta_mask` when
     //    `cop` is present) combining `(E1), (E2), (E3)[, (E4)]` into ONE blinded parity integer
     //    vector `P' = <z, beta_hat> + <u_zk, omega_hat> [+ <u_cop, omega_cop>] + 2 * m`.
-    t.absorb(LABEL_ZK_COMB_CHAL, &[]);
+    t.absorb_words(LABEL_ZK_COMB_CHAL, &[]);
     let (chi_mask, eta_mask) = if cop.is_some() {
         (t.challenge_ext(), t.challenge_ext())
     } else {
@@ -5422,7 +5420,7 @@ fn prove_zk_core(
     if blinded_parity.iter().any(|v| v.abs() > s.parity_accept_max()) {
         return Err(LaBinius71Error::ParityMaskRejected);
     }
-    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&blinded_parity, s.parity_bits));
+    t.absorb_header(LABEL_ZK_PARITY, &pack_signed_162(&blinded_parity, s.parity_bits));
 
     // 7. Compute exact integer CRT quotients `h^{(r)}[u] = (F^{(r)} z - sum_{i=0}^{m_rows} c_i t_i^{(r)}) / p_r`.
     let c_ntt512: Vec<[Fp; NTT512_LEN]> = (0..s.m_rows_total())
@@ -5493,7 +5491,7 @@ fn prove_zk_core(
     let (lnp, stats) = prove_lnp_lite(
         &params.inner.lnp_crs,
         &params.inner.lnp_shape,
-        t.inner_mut(),
+        &mut *t,
         &w1,
         |tr| {
             zk_w1_statement(
@@ -5623,12 +5621,12 @@ fn verify_slab_labinius71_zk_inner(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_ZK_OPEN, &params.descriptor());
-    t.absorb(LABEL_ZK_OPEN, &proof.root.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_ZK_OPEN, &proof.root.to_wire_bytes());
     if let Some(ref proof_cop) = proof.u_cop_commit {
-        t.absorb(LABEL_ZK_OPEN, &proof_cop.to_wire_bytes());
+        t.absorb_header(LABEL_ZK_OPEN, &proof_cop.to_wire_bytes());
     }
-    t.absorb(LABEL_ZK_UZK, &proof.u_zk_commit.to_wire_bytes());
+    t.absorb_header(LABEL_ZK_UZK, &proof.u_zk_commit.to_wire_bytes());
 
     // 1. Replay masked `GF(2^320)` batching sumcheck.
     let (data_points, c_data, w_blind, h_batch): (Vec<&[BinExt]>, Vec<BinExt>, Vec<BinExt>, BinExt) =
@@ -5690,7 +5688,7 @@ fn verify_slab_labinius71_zk_inner(
     let delta_low = v_hat ^ s_low_sum;
 
     t.absorb_ext(LABEL_ZK_RS_S, &proof.masked_s_evals);
-    t.absorb(LABEL_ZK_RS_LAMBDA, &[]);
+    t.absorb_words(LABEL_ZK_RS_LAMBDA, &[]);
     let lambda = challenge_gf162(t);
     let hat_t = transpose_s_evals(&proof.masked_s_evals);
     let mut h_rs = Gf162::ZERO;
@@ -5700,7 +5698,7 @@ fn verify_slab_labinius71_zk_inner(
         pw_l = pw_l.mul(lambda);
     }
 
-    t.absorb(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[proof.rs_mask_sum]));
+    t.absorb_header(LABEL_ZK_RS_MASK_SUM, &pack_gf162_slice(&[proof.rs_mask_sum]));
     let rho_rs = challenge_gf162(t);
     if rho_rs == Gf162::ZERO {
         return Err(LaBinius71Error::Shape);
@@ -5708,7 +5706,7 @@ fn verify_slab_labinius71_zk_inner(
     let mut running_rs = h_rs.add(rho_rs.mul(proof.rs_mask_sum));
     let mut s_point = Vec::with_capacity(hi_vars);
     for (rnd, &msg) in proof.rs_rounds.iter().enumerate() {
-        t.absorb(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
+        t.absorb_header(LABEL_ZK_RS_ROUND, &pack_gf162_slice(&msg));
         let ch = challenge_gf162(t);
         if rnd + 1 < hi_vars && ch == Gf162::ZERO {
             return Err(LaBinius71Error::Shape);
@@ -5730,13 +5728,13 @@ fn verify_slab_labinius71_zk_inner(
         .zip(&proof.masked_row_evals)
         .fold(Gf162::ZERO, |acc, (&a, &y)| acc.add(a.mul(y)));
     let delta_rs = running_rs.add(a_star.mul(hat_row_sum));
-    t.absorb(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&proof.masked_row_evals));
-    t.absorb(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[proof.y_blind]));
+    t.absorb_header(LABEL_ZK_ROW_EVALS, &pack_gf162_slice(&proof.masked_row_evals));
+    t.absorb_header(LABEL_ZK_Y_BLIND, &pack_gf162_slice(&[proof.y_blind]));
 
     // 4. Derive Tier-0 row-folding challenges `c_0..c_{m_rows}` (`m_rows + 1` rows) & combination challenges.
     let c_rows: Vec<[i8; R243_DEG]> =
-        (0..s.m_rows_total()).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
-    t.absorb(LABEL_ZK_COMB_CHAL, &[]);
+        (0..s.m_rows_total()).map(|i| sample_r243_chal(&mut *t, i)).collect();
+    t.absorb_words(LABEL_ZK_COMB_CHAL, &[]);
     let (chi_mask, eta_mask) = if cop.is_some() {
         (t.challenge_ext(), t.challenge_ext())
     } else {
@@ -5770,7 +5768,7 @@ fn verify_slab_labinius71_zk_inner(
             return Err(LaBinius71Error::ParityMismatch);
         }
     }
-    t.absorb(LABEL_ZK_PARITY, &pack_signed_162(&proof.blinded_parity, s.parity_bits));
+    t.absorb_header(LABEL_ZK_PARITY, &pack_signed_162(&proof.blinded_parity, s.parity_bits));
 
     // 5. Verify the `LNP-Lite` proof of the `W_1` relation (and through it the `OuterLab` tail).
     let omega_hat = build_zk_omega_hat(
@@ -5796,7 +5794,7 @@ fn verify_slab_labinius71_zk_inner(
     verify_lnp_lite(
         &params.inner.lnp_crs,
         &params.inner.lnp_shape,
-        t.inner_mut(),
+        &mut *t,
         |tr| {
             zk_w1_statement(
                 params,
@@ -5840,7 +5838,7 @@ impl SlabLaBinius71ZkProver {
         if layout.bit_vars() != params.bit_vars || words.len() != layout.words() {
             return Err(LaBinius71Error::Shape);
         }
-        t.absorb(LABEL_ZK_STATEMENT, statement);
+        t.absorb_header(LABEL_ZK_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
         let commit = commit_slab_labinius71_zk(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
@@ -5855,7 +5853,7 @@ impl SlabLaBinius71ZkProver {
     }
 
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
-        t.absorb(LABEL_ZK_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_ZK_RUN, self.runs as u64);
         self.runs += 1;
         let bits = Bits { layout: &self.layout, words: &self.words };
         let (proof, claims) = co.prove(&bits, rng, t)?;
@@ -5911,7 +5909,7 @@ impl SlabLaBinius71ZkVerifier {
         if layout.bit_vars() != params.bit_vars {
             return Err(LaBinius71Error::Shape);
         }
-        t.absorb(LABEL_ZK_STATEMENT, statement);
+        t.absorb_header(LABEL_ZK_STATEMENT, statement);
         bind_slab_labinius71_zk(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
@@ -5921,7 +5919,7 @@ impl SlabLaBinius71ZkVerifier {
     }
 
     pub fn run<C: CoVerifier>(&mut self, co: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), C::Error> {
-        t.absorb(LABEL_ZK_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_ZK_RUN, self.runs as u64);
         self.runs += 1;
         let claims = co.verify(&self.layout, proof, t)?;
         self.claims.extend(claims);
@@ -6084,11 +6082,11 @@ impl ZkSlabLaBinius71Prover {
             dot71(&params.inner.cop_b_ntt[r], &cop_w_ntt)
         }));
 
-        t.absorb(LABEL_ZK_SLAB_STATEMENT, statement);
-        t.absorb(LABEL_ZK_SLAB_LAYOUT, &layout.descriptor());
+        t.absorb_header(LABEL_ZK_SLAB_STATEMENT, statement);
+        t.absorb_header(LABEL_ZK_SLAB_LAYOUT, &layout.descriptor());
         let bits = Bits { layout: &layout, words: data };
         let commit = commit_slab_labinius71_zk(&params, &bits, rng, t).map_err(ZkSlabLaBinius71Error::Slbz)?;
-        t.absorb(LABEL_ZK_COP_COMMIT, &u_cop_commit.to_wire_bytes());
+        t.absorb_header(LABEL_ZK_COP_COMMIT, &u_cop_commit.to_wire_bytes());
 
         Ok(Self {
             params,
@@ -6132,7 +6130,7 @@ impl ZkSlabLaBinius71Prover {
         if c.mask_degrees(&self.layout).len() != masks.len() {
             return Err(ZkSlabLaBinius71Error::Masks);
         }
-        t.absorb(LABEL_ZK_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_ZK_RUN, self.next as u64);
         let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
         let bits = ZkBits::new(&self.layout, &self.data_words, &self.blind_prefix);
         let (proof, claims, queries) = c.prove_zk(&bits, &plain, rng, t).map_err(ZkSlabLaBinius71Error::Coprocessor)?;
@@ -6240,10 +6238,10 @@ impl ZkSlabLaBinius71Verifier {
             .collect();
         debug_assert_eq!(slot, cop_mask_slots);
 
-        t.absorb(LABEL_ZK_SLAB_STATEMENT, statement);
-        t.absorb(LABEL_ZK_SLAB_LAYOUT, &layout.descriptor());
+        t.absorb_header(LABEL_ZK_SLAB_STATEMENT, statement);
+        t.absorb_header(LABEL_ZK_SLAB_LAYOUT, &layout.descriptor());
         bind_slab_labinius71_zk(&params, &opening.root, t).map_err(ZkSlabLaBinius71Error::Slbz)?;
-        t.absorb(LABEL_ZK_COP_COMMIT, &u_cop_commit.to_wire_bytes());
+        t.absorb_header(LABEL_ZK_COP_COMMIT, &u_cop_commit.to_wire_bytes());
 
         Ok(Self {
             params,
@@ -6274,7 +6272,7 @@ impl ZkSlabLaBinius71Verifier {
         if c.mask_degrees(&self.layout) != self.shapes[self.next] {
             return Err(ZkSlabLaBinius71Error::Masks);
         }
-        t.absorb(LABEL_ZK_RUN, &(self.next as u64).to_le_bytes());
+        t.absorb_word(LABEL_ZK_RUN, self.next as u64);
         let (claims, queries) = c.verify_zk(&self.layout, proof, t).map_err(ZkSlabLaBinius71Error::Coprocessor)?;
         if queries.len() != layouts.len() {
             return Err(ZkSlabLaBinius71Error::Masks);
@@ -7371,8 +7369,8 @@ pub fn commit_tier0_for_aggregation(
     }
     let (_, root) = agg_tier0_root(params, &tier0);
 
-    t.absorb(LABEL_AGG_PARAMS, &params.descriptor());
-    t.absorb(LABEL_AGG_ROOT, &root.to_wire_bytes());
+    t.absorb_header(LABEL_AGG_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_AGG_ROOT, &root.to_wire_bytes());
     Ok(AggregatedClientCommitState { tier0, root, tier0_adds: total_adds })
 }
 
@@ -7386,8 +7384,8 @@ pub fn bind_tier0_for_aggregation(
     if root.rank() != params.shape.kappa_root {
         return Err(LaBinius71Error::Shape);
     }
-    t.absorb(LABEL_AGG_PARAMS, &params.descriptor());
-    t.absorb(LABEL_AGG_ROOT, &root.to_wire_bytes());
+    t.absorb_header(LABEL_AGG_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_AGG_ROOT, &root.to_wire_bytes());
     Ok(())
 }
 
@@ -7413,8 +7411,8 @@ pub fn submit_tier0_folded_opening(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_AGG_OPEN, &params.descriptor());
-    t.absorb(LABEL_AGG_OPEN, &commit.root.to_wire_bytes());
+    t.absorb_header(LABEL_AGG_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_AGG_OPEN, &commit.root.to_wire_bytes());
 
     let (batch, r_point) = prove_claim_batch(table.words, claims, t)?;
     let n_leaves = s.m_rows * s.n_col;
@@ -7432,7 +7430,7 @@ pub fn submit_tier0_folded_opening(
         }
         acc
     });
-    t.absorb(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&row_evals));
+    t.absorb_header(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&row_evals));
 
     let p0 = R243_PRIMES[0];
     let p0_64 = p0 as u64;
@@ -7453,11 +7451,11 @@ pub fn submit_tier0_folded_opening(
     });
 
     // First nonce whose fold meets the verifier's bound (grinding accounted in `R243_CHAL_WEIGHT`).
-    let mut fold: Option<(u8, Transcript, Vec<[i64; R243_DEG]>)> = None;
+    let mut fold: Option<(u8, BinTranscript, Vec<[i64; R243_DEG]>)> = None;
     let mut min_sq = u128::MAX;
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
-        let mut cand_tr = t.inner().clone();
-        cand_tr.absorb(LABEL_AGG_ROW_FOLD_NONCE, &[cand_nonce]);
+        let mut cand_tr = t.clone();
+        cand_tr.absorb_small(LABEL_AGG_ROW_FOLD_NONCE, &[cand_nonce]);
         let c_ntt: Vec<[u16; R243_DEG]> = (0..s.m_rows)
             .map(|i| {
                 let c = sample_r243_chal(&mut cand_tr, i);
@@ -7488,7 +7486,7 @@ pub fn submit_tier0_folded_opening(
     let Some((row_fold_nonce, chosen_tr, z_polys)) = fold else {
         return Err(LaBinius71Error::Proving(ProveError::FinalL2 { norm_sq: min_sq, bound_sq: s.b_z_sq }));
     };
-    *t.inner_mut() = chosen_tr;
+    *t = chosen_tr;
 
     let p_acc = par::fold_range(
         s.n_col,
@@ -7514,7 +7512,7 @@ pub fn submit_tier0_folded_opening(
     );
     let p_z_fp = fp_ntt512_reduce_phi243(&p_acc);
     let parity: [i64; R243_DEG] = core::array::from_fn(|k| centered_fp(p_z_fp[k]));
-    t.absorb(LABEL_AGG_PARITY, &pack_signed_162(&parity, s.parity_bits));
+    t.absorb_header(LABEL_AGG_PARITY, &pack_signed_162(&parity, s.parity_bits));
 
     let mut flat_z = Vec::with_capacity(s.n_col * R243_DEG);
     for zp in &z_polys {
@@ -7564,8 +7562,8 @@ fn verify_tier0_client_transcript(
         return Err(LaBinius71Error::Shape);
     }
 
-    t.absorb(LABEL_AGG_OPEN, &params.descriptor());
-    t.absorb(LABEL_AGG_OPEN, &tr_client.root.to_wire_bytes());
+    t.absorb_header(LABEL_AGG_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_AGG_OPEN, &tr_client.root.to_wire_bytes());
 
     let (r_point, v_claim) = verify_claim_batch(claims, &tr_client.batch, t)?;
     let (s_point, w_eval) = verify_ring_switch(&r_point, v_claim, &tr_client.ring_switch, t)?;
@@ -7579,10 +7577,10 @@ fn verify_tier0_client_transcript(
     if row_comb != w_eval {
         return Err(LaBinius71Error::RowEvalMismatch);
     }
-    t.absorb(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&tr_client.row_evals));
+    t.absorb_header(LABEL_AGG_ROW_EVALS, &pack_gf162_slice(&tr_client.row_evals));
 
-    t.inner_mut().absorb(LABEL_AGG_ROW_FOLD_NONCE, &[tr_client.row_fold_nonce]);
-    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(t.inner_mut(), i)).collect();
+    t.absorb_small(LABEL_AGG_ROW_FOLD_NONCE, &[tr_client.row_fold_nonce]);
+    let c_rows: Vec<[i8; R243_DEG]> = (0..s.m_rows).map(|i| sample_r243_chal(&mut *t, i)).collect();
 
     let expected_parity = c_rows
         .iter()
@@ -7596,8 +7594,8 @@ fn verify_tier0_client_transcript(
             return Err(LaBinius71Error::ParityMismatch);
         }
     }
-    t.absorb(LABEL_AGG_PARITY, &pack_signed_162(&tr_client.parity, s.parity_bits));
-    let client_digest = t.inner_mut().challenge_bytes32();
+    t.absorb_header(LABEL_AGG_PARITY, &pack_signed_162(&tr_client.parity, s.parity_bits));
+    let client_digest = t.challenge_bytes32();
     Ok(VerifiedClientTier0 { beta_col, c_rows, client_digest })
 }
 
