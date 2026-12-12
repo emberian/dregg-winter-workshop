@@ -1,19 +1,21 @@
 //! 1-Level `ZK-Ligero(GF2^64)` with masked partial row sumcheck, unconditional Lagrange MDS
 //! blinding, and subfield-committed Frigo–shelat (`ePrint 2026/2770`) trace bit-packing.
 //!
-//! # Security profiles (strictly Unique Decoding Radius `delta = (1 - rho) / 2`)
+//! # Security profiles (unique decoding radius `delta = (1 - rho) / 2`)
 //!
-//! Every profile encodes rows over `GF(2^64)` at rate `rho = 1/8` (`log_inv_rate = 3`), analyzed
-//! strictly at the Unique Decoding Radius `delta = 7/16` (`-log2(1 - delta) = -log2(9/16) ≈
-//! 0.830075` bits/query), where `[BCIKS20]` Theorem 1.4 holds unconditionally on additive domains
-//! over proper subfields and is 100% immune to `DKTZ26` (`ePrint 2026/2424`):
+//! Every profile encodes rows over `GF(2^64)` at rate `rho = 1/8` (`log_inv_rate = 3`), analysed
+//! at the unique decoding radius `delta = 7/16` (`-log2(9/16) ≈ 0.830075` bits a query), where
+//! `[BCIKS20]` Theorem 1.4 holds on additive domains over every field. The query count of a
+//! profile is the least the shared accounting admits for its target
+//! ([`crate::accounting::least_hiding_queries`] at [`LIGERO_MCA_LOG`] and [`LIGERO_ROUNDS`]), with
+//! the transparent table's crediting rule: the 20 grinding bits count in full classically and as
+//! 10 in the QROM. `Dsig.ConcreteSecurity.BinZkShipped` proves both rows.
 //!
-//! * [`BinZkProfile::Everyday80`] (default): `digest_bytes = 32` (256-bit `TurboSHAKE256`
-//!   Octopus Merkle), `grind_bits = 20`, `queries = 192` (`179.37` RBR bits -> `>= 91` bits
-//!   `[CDHZ25]` QROM at `t = 2^40`, `>= 179` bits standard classical ROM).
-//! * [`BinZkProfile::Standard128`] (`QROM-128`): `digest_bytes = 50` (400-bit `TurboSHAKE256`
-//!   Octopus Merkle), `grind_bits = 20`, `queries = 297` (`266.53` RBR bits -> `>= 128.1` bits
-//!   `[CDHZ25]` QROM at `t = 2^64`).
+//! * [`BinZkProfile::Everyday80`] (default): 32-byte `TurboSHAKE256` Octopus Merkle digests,
+//!   20 grinding bits, 191 queries: 80.20 bits `[CDHZ25]` QROM at `t = 2^40` (target 80), 114.5
+//!   bits classical ROM at `t = 2^64` (target 104).
+//! * [`BinZkProfile::Standard128`]: 50-byte digests, 20 grinding bits, 307 queries: 128.49 bits
+//!   QROM at `t = 2^64` (target 128), 210.8 bits classical (target 200).
 //!
 //! # Construction
 //!
@@ -41,6 +43,7 @@
 //!    with arbitrary linear queries on `(p_otp, mask_bank)` in ONE `ZkLigero` opening.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
@@ -52,6 +55,7 @@ use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
+use crate::accounting::{self, HidingTarget};
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot_gf64, fold_pair_gf64_slice, fold_pair_slice, mul_add_slice, pair_dot_diff, pair_dot_diff_gf64, scale_slice};
 use crate::merkle::{MerkleTree32, bit_reverse, root_from_opening32};
 #[cfg(test)]
@@ -64,28 +68,46 @@ use crate::zk_masks::SparseQuery;
 
 /// Inverse rate exponent (`rho = 2^-3 = 1/8`).
 pub const LIGERO_LOG_INV_RATE: usize = 3;
-/// Unique decoding radius at `rho = 1/8`: `delta = (1 - 1/8) / 2 = 7/16`.
-pub const LIGERO_UDR_BITS_PER_QUERY: f64 = 0.830_074_998_557_687_5; // -log2(9/16)
-/// Proof-of-work grinding bits before sampling column query indices.
-pub const LIGERO_GRIND_BITS: u32 = 20;
 /// Maximum codeword length `8 * row_cols <= 2^20`.
 const MAX_LOG_CODE_COLS: usize = 20;
+/// The proximity term `2^LIGERO_MCA_LOG / |E|` the accounting charges: the combination
+/// `tau eq(r_row) M + M_g + beta omega` is of degree at most `log_r + 2 <= 26 < 2^5` in the
+/// verifier's challenges, on codewords of at most `2^MAX_LOG_CODE_COLS` symbols.
+pub const LIGERO_MCA_LOG: u64 = MAX_LOG_CODE_COLS as u64 + 5;
+/// The challenge rounds the QROM envelope charges, a bound for every shape: at most 24 row
+/// sum-check rounds, `lambda_sc`, `tau`, `beta`, grinding and the column challenge, and the trace
+/// layer's batching, `delta` and `eta` challenges.
+pub const LIGERO_ROUNDS: usize = 64;
 /// Maximum `row_cols` exponent (`log_c <= 17`).
 const MAX_LOG_ROW_COLS: usize = MAX_LOG_CODE_COLS - LIGERO_LOG_INV_RATE;
 
-/// Security profile for binary-field zero-knowledge Ligero / trace-packing proofs.
+/// Security profile of the hiding openings (ZK-Ligero and coset ZK-BaseFold): its target, digest
+/// width and grinding are [`crate::accounting::HidingTarget`]'s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BinZkProfile {
-    /// Default profile: 32-byte `TurboSHAKE256` Merkle, 20-bit PoW, 192 queries at `rho = 1/8`
-    /// (`179.37` RBR bits -> `>= 91` bits `[CDHZ25]` QROM at `t = 2^40`, `>= 179` bits classical ROM).
+    /// 80 bits `[CDHZ25]` QROM at `t = 2^40`, 104 bits classical ROM at `t = 2^64`; 32-byte
+    /// digests, 20 grinding bits ([`crate::accounting::EVERYDAY80`]).
     #[default]
     Everyday80,
-    /// Full post-quantum QROM-128 profile: 50-byte `TurboSHAKE256` Merkle, 20-bit PoW, 297 queries
-    /// at `rho = 1/8` (`266.53` RBR bits -> `>= 128.1` bits `[CDHZ25]` QROM at `t = 2^64`).
+    /// 128 bits QROM at `t = 2^64`, 200 bits classical ROM; 50-byte digests, 20 grinding bits
+    /// ([`crate::accounting::STANDARD128`]).
     Standard128,
 }
 
+const _: () = assert!(
+    accounting::EVERYDAY80.digest_bits == 8 * DIGEST32_BYTES as u64 && accounting::STANDARD128.digest_bits == 8 * DIGEST_BYTES as u64
+);
+
 impl BinZkProfile {
+    /// The profile's target in the shared accounting.
+    #[inline]
+    pub const fn target(self) -> HidingTarget {
+        match self {
+            Self::Everyday80 => accounting::EVERYDAY80,
+            Self::Standard128 => accounting::STANDARD128,
+        }
+    }
+
     #[inline]
     pub const fn log_inv_rate(self) -> usize {
         LIGERO_LOG_INV_RATE
@@ -93,23 +115,23 @@ impl BinZkProfile {
 
     #[inline]
     pub const fn digest_bytes(self) -> usize {
-        match self {
-            Self::Everyday80 => DIGEST32_BYTES,
-            Self::Standard128 => DIGEST_BYTES,
-        }
+        (self.target().digest_bits / 8) as usize
     }
 
     #[inline]
     pub const fn grind_bits(self) -> u32 {
-        LIGERO_GRIND_BITS
+        self.target().pow_bits
     }
 
-    #[inline]
-    pub const fn queries(self) -> usize {
-        match self {
-            Self::Everyday80 => 192,
-            Self::Standard128 => 297,
-        }
+    /// ZK-Ligero's query count: the least [`crate::accounting::hiding_meets`] admits for the
+    /// profile's target at rate `1/8`, its grinding, [`LIGERO_MCA_LOG`] and [`LIGERO_ROUNDS`].
+    pub fn queries(self) -> usize {
+        static COUNTS: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
+        *COUNTS[self.id() as usize].get_or_init(|| {
+            let t = self.target();
+            accounting::least_hiding_queries(&t, LIGERO_LOG_INV_RATE, t.pow_bits, LIGERO_MCA_LOG, LIGERO_ROUNDS)
+                .expect("a hiding profile is reachable at rate 1/8")
+        })
     }
 
     #[inline]
@@ -129,9 +151,19 @@ impl BinZkProfile {
         }
     }
 
-    /// Round-by-round soundness bits from `queries` UDR checks plus PoW grinding.
-    pub fn rbr_bits(self) -> f64 {
-        self.queries() as f64 * LIGERO_UDR_BITS_PER_QUERY + self.grind_bits() as f64
+    /// ZK-Ligero's `[CDHZ25]` QROM bits at the profile's query budget (`f64`, for reports), with
+    /// half the grinding credited.
+    pub fn qrom_bits(self) -> f64 {
+        let t = self.target();
+        let rbr = accounting::rbr_bits(self.queries(), LIGERO_LOG_INV_RATE, (t.pow_bits / 2) as f64, LIGERO_MCA_LOG as usize);
+        accounting::qrom_bits(rbr, LIGERO_ROUNDS, t.log_qrom_queries as f64, t.digest_bits as f64)
+    }
+
+    /// ZK-Ligero's classical ROM bits at `2^64` queries (`f64`, for reports), all grinding credited.
+    pub fn classical_bits(self) -> f64 {
+        let t = self.target();
+        let rbr = accounting::rbr_bits(self.queries(), LIGERO_LOG_INV_RATE, t.pow_bits as f64, LIGERO_MCA_LOG as usize);
+        accounting::classical_bits(rbr, t.digest_bits as f64)
     }
 }
 

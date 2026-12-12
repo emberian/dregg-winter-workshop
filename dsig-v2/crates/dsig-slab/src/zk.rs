@@ -9,9 +9,10 @@
 //!   (`ePrint 2026/2770`) trace masks, one-time pad `p_otp`, and every sumcheck mask of the whole
 //!   proof ([`MaskBank`]) are committed together in ONE single 1-level `ZK-Ligero(GF2^64)` Octopus
 //!   Merkle tree ([`dsig_binfield::zk_ligero`]).
-//! * **Security profiles.** Defaults to [`BinZkProfile::Everyday80`] (`32 B` `TurboSHAKE256`
-//!   Merkle, 20-bit PoW, 192 UDR queries at rate `1/8`), with [`BinZkProfile::Standard128`]
-//!   (`QROM-128`: `50 B` Merkle, 20-bit PoW, 297 UDR queries) available side-by-side via
+//! * **Security profiles.** Defaults to [`BinZkProfile::Everyday80`] (80 bits QROM at `t = 2^40`:
+//!   `32 B` `TurboSHAKE256` Merkle, 20-bit PoW, 191 Ligero queries at rate `1/8`), with
+//!   [`BinZkProfile::Standard128`] (128 bits QROM at `t = 2^64`: `50 B` Merkle, 20-bit PoW, 307
+//!   Ligero queries) available side-by-side via
 //!   [`ZkSlabProver::commit_with_profile`] and [`ZkSlabVerifier::new_with_profile`]. Verifiers
 //!   always enforce their configured profile and reject any downgrade attempt.
 //! * **Coprocessors** ([`ZkCoProver`] / [`ZkCoVerifier`]) run masked sumchecks
