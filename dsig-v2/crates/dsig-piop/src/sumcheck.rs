@@ -5,38 +5,38 @@
 use crate::proof::{Reader, Writer};
 use crate::verifier::VerifyError;
 use dsig_field::sumcheck::{prove_multivariate_with, reduce_round};
-use dsig_field::{Ext5, Transcript};
+use dsig_field::{Ext5, WordChannel};
 
 const LABEL: &[u8] = b"dsig-piop/sumcheck";
 
 /// Run the prover, writing every round to `w`; returns the challenge point and the tables'
 /// values at it.
-pub(crate) fn prove(
+pub(crate) fn prove<T: WordChannel>(
     tables: Vec<Vec<Ext5>>,
     degree: usize,
     f: impl Fn(&[Ext5]) -> Ext5 + Sync,
     w: &mut Writer,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> (Vec<Ext5>, Vec<Ext5>) {
     prove_multivariate_with(tables, degree, f, |msg| {
         w.exts(t, LABEL, msg);
-        t.challenge_ext()
+        t.challenge::<Ext5>()
     })
 }
 
 /// Replay `rounds` rounds against `claim`; returns the point and the reduced claim.
-pub(crate) fn verify(
+pub(crate) fn verify<T: WordChannel>(
     rounds: usize,
     degree: usize,
     mut claim: Ext5,
     r: &mut Reader,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<(Vec<Ext5>, Ext5), VerifyError> {
     assert!(degree >= 1, "a sumcheck round has degree at least 1");
     let mut point = Vec::with_capacity(rounds);
     for _ in 0..rounds {
         let msg = r.exts(t, LABEL, degree)?;
-        let c = t.challenge_ext();
+        let c: Ext5 = t.challenge();
         claim = reduce_round(claim, &msg, degree, c).expect("Reader::exts returned `degree` values");
         point.push(c);
     }
@@ -46,7 +46,7 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_field::poly;
+    use dsig_field::{Transcript, poly};
     use dsig_field::rng::SplitMix64;
 
     fn product(v: &[Ext5]) -> Ext5 {
