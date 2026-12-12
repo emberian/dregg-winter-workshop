@@ -44,6 +44,7 @@
 use dsig_binfield::ext::{fold_slice, mul_add_slice, pair_products_c02};
 use dsig_binfield::pcs::lane_evals;
 use dsig_binfield::poly::{StreamingEq, eq_eval};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_field::par;
 
@@ -180,22 +181,30 @@ impl ClaimBatchProof {
         (2 * self.rounds.len() + 1) * BIN_EXT_BYTES
     }
 
+    pub fn write_to(&self, w: &mut Writer) {
+        self.rounds.iter().for_each(|r| w.exts(r));
+        w.ext(self.value);
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.byte_len());
-        for e in self.rounds.iter().flatten().chain([&self.value]) {
-            out.extend_from_slice(&e.to_bytes());
-        }
-        out
+        let mut w = Writer::with_capacity(self.byte_len());
+        self.write_to(&mut w);
+        w.finish()
+    }
+
+    /// Read a proof over `num_vars` variables.
+    pub fn read_from(r: &mut Reader<'_>, num_vars: usize) -> Option<Self> {
+        let flat = r.exts(num_vars.checked_mul(2)?)?;
+        let rounds = flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        Some(Self { rounds, value: r.ext()? })
     }
 
     /// Decode a proof over `num_vars` variables; `None` unless the length is exact.
     pub fn from_bytes(num_vars: usize, bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != (2 * num_vars + 1) * BIN_EXT_BYTES {
-            return None;
-        }
-        let mut elems = bytes.chunks_exact(BIN_EXT_BYTES).map(|c| BinExt::from_bytes(c.try_into().unwrap()));
-        let rounds = (0..num_vars).map(|_| Some([elems.next()?, elems.next()?])).collect::<Option<_>>()?;
-        Some(Self { rounds, value: elems.next()? })
+        let mut r = Reader::new(bytes);
+        let proof = Self::read_from(&mut r, num_vars)?;
+        r.finish()?;
+        Some(proof)
     }
 }
 

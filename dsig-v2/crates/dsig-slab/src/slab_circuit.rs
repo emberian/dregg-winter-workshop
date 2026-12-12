@@ -37,6 +37,7 @@
 //! linear-form terms (each linear form counted with one extra term for a possible projection row).
 
 use dsig_binfield::zk_ligero::BinZkProfile;
+use dsig_binfield::wire::{COUNT_BYTES, Reader as WireReader, Writer};
 use dsig_binfield::zk_sumcheck::ZkSumcheckProof;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
 use dsig_ring_switch::bitz_gkr::{ZkGpLayer, ZkGrandProductProof};
@@ -1258,150 +1259,115 @@ pub fn verify_slab_circuit_batch(
 // Wire format of a proof (`SLP1`)
 // ------------------------------------------------------------------------------------------------
 
-/// Little-endian, length-prefixed encoding of the proof parts. Every length is checked against
-/// the bytes that remain before anything is allocated, and the whole input must be consumed.
-struct WireOut(Vec<u8>);
+/// The proof parts on [`dsig_binfield::wire`]. Every count is checked against the bytes that
+/// remain before anything is allocated, and the whole input must be consumed.
+fn put_exts(w: &mut Writer, xs: &[BinExt]) {
+    w.count(xs.len());
+    w.exts(xs);
+}
 
-impl WireOut {
-    fn len(&mut self, n: usize) {
-        self.0.extend_from_slice(&(n as u32).to_le_bytes());
-    }
-    fn ext(&mut self, x: &BinExt) {
-        self.0.extend_from_slice(&x.to_bytes());
-    }
-    fn exts(&mut self, xs: &[BinExt]) {
-        self.len(xs.len());
-        xs.iter().for_each(|x| self.ext(x));
-    }
-    fn sumcheck(&mut self, p: &ZkSumcheckProof) {
-        self.ext(&p.mask_sum);
-        self.len(p.rounds.len());
-        p.rounds.iter().for_each(|r| self.exts(r));
-        self.exts(&p.mask_evals);
-    }
-    fn gkr(&mut self, p: &ZkGrandProductProof) {
-        self.len(p.layers.len());
-        for l in &p.layers {
-            self.sumcheck(&l.sumcheck);
-            l.children.iter().for_each(|x| self.ext(x));
-            self.0.push(u8::from(l.prev_lde.is_some()));
-            if let Some(x) = &l.prev_lde {
-                self.ext(x);
-            }
+fn put_sumcheck(w: &mut Writer, p: &ZkSumcheckProof) {
+    w.ext(p.mask_sum);
+    w.count(p.rounds.len());
+    p.rounds.iter().for_each(|r| put_exts(w, r));
+    put_exts(w, &p.mask_evals);
+}
+
+fn put_gkr(w: &mut Writer, p: &ZkGrandProductProof) {
+    w.count(p.layers.len());
+    for l in &p.layers {
+        put_sumcheck(w, &l.sumcheck);
+        w.exts(&l.children);
+        w.flag(u8::from(l.prev_lde.is_some()));
+        if let Some(x) = l.prev_lde {
+            w.ext(x);
         }
     }
 }
 
-struct WireIn<'a>(&'a [u8]);
+fn get_present(r: &mut WireReader<'_>) -> Option<bool> {
+    match r.flag()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
 
-impl WireIn<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let (head, tail) = self.0.split_at_checked(n)?;
-        self.0 = tail;
-        Some(head)
-    }
-    fn byte(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-    fn flag(&mut self) -> Option<bool> {
-        match self.byte()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    }
-    /// A length prefix whose items take at least `min_item` bytes each.
-    fn len(&mut self, min_item: usize) -> Option<usize> {
-        let n = u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize;
-        (n.checked_mul(min_item)? <= self.0.len()).then_some(n)
-    }
-    fn ext(&mut self) -> Option<BinExt> {
-        Some(BinExt::from_bytes(self.take(BIN_EXT_BYTES)?.try_into().ok()?))
-    }
-    fn arr<const N: usize>(&mut self) -> Option<[BinExt; N]> {
-        let mut out = [BinExt::ZERO; N];
-        for x in &mut out {
-            *x = self.ext()?;
-        }
-        Some(out)
-    }
-    fn exts(&mut self) -> Option<Vec<BinExt>> {
-        let n = self.len(BIN_EXT_BYTES)?;
-        (0..n).map(|_| self.ext()).collect()
-    }
-    fn sumcheck(&mut self) -> Option<ZkSumcheckProof> {
-        let mask_sum = self.ext()?;
-        let n = self.len(4)?;
-        if n > 64 {
-            return None;
-        }
-        let rounds = (0..n).map(|_| self.exts()).collect::<Option<_>>()?;
-        Some(ZkSumcheckProof { mask_sum, rounds, mask_evals: self.exts()? })
-    }
-    fn gkr(&mut self) -> Option<ZkGrandProductProof> {
-        let n = self.len(4 + BIN_EXT_BYTES * 3 + 9)?;
-        if n > 64 {
-            return None;
-        }
-        let layers = (0..n)
-            .map(|_| {
-                let sumcheck = self.sumcheck()?;
-                let children = self.arr()?;
-                let prev_lde = if self.flag()? { Some(self.ext()?) } else { None };
-                Some(ZkGpLayer { sumcheck, children, prev_lde })
-            })
-            .collect::<Option<_>>()?;
-        Some(ZkGrandProductProof { layers })
-    }
+fn get_arr<const N: usize>(r: &mut WireReader<'_>) -> Option<[BinExt; N]> {
+    r.exts(N)?.try_into().ok()
+}
+
+fn get_exts(r: &mut WireReader<'_>) -> Option<Vec<BinExt>> {
+    let n = r.count_within(usize::MAX, BIN_EXT_BYTES)?;
+    r.exts(n)
+}
+
+fn get_sumcheck(r: &mut WireReader<'_>) -> Option<ZkSumcheckProof> {
+    let mask_sum = r.ext()?;
+    let n = r.count_within(64, COUNT_BYTES)?;
+    let rounds = (0..n).map(|_| get_exts(r)).collect::<Option<_>>()?;
+    Some(ZkSumcheckProof { mask_sum, rounds, mask_evals: get_exts(r)? })
+}
+
+fn get_gkr(r: &mut WireReader<'_>) -> Option<ZkGrandProductProof> {
+    let n = r.count_within(64, COUNT_BYTES + BIN_EXT_BYTES * 3 + 9)?;
+    let layers = (0..n)
+        .map(|_| {
+            let sumcheck = get_sumcheck(r)?;
+            let children = get_arr(r)?;
+            let prev_lde = if get_present(r)? { Some(r.ext()?) } else { None };
+            Some(ZkGpLayer { sumcheck, children, prev_lde })
+        })
+        .collect::<Option<_>>()?;
+    Some(ZkGrandProductProof { layers })
 }
 
 /// Canonical wire encoding of one batch member's AND, multiplication and lookup proofs.
 fn encode_member_proofs(
+    w: &mut Writer,
     and_proof: &WordAndZkProof,
     mul_proof: Option<&IntMulZkProof>,
     shout_proofs: &[SelfShoutZkProof],
-    out: &mut Vec<u8>,
 ) {
-    let mut w = WireOut(core::mem::take(out));
     let a = and_proof;
-    w.sumcheck(&a.outer);
-    a.finals.iter().for_each(|x| w.ext(x));
-    w.sumcheck(&a.inner);
-    w.ext(&a.seg_val);
-    w.0.push(u8::from(mul_proof.is_some()));
+    put_sumcheck(w, &a.outer);
+    w.exts(&a.finals);
+    put_sumcheck(w, &a.inner);
+    w.ext(a.seg_val);
+    w.flag(u8::from(mul_proof.is_some()));
     if let Some(m) = mul_proof {
-        w.gkr(&m.base_gkr);
-        m.base_lde_splits.iter().for_each(|x| w.ext(x));
-        w.gkr(&m.mul_gkr);
-        m.mul_lde_splits.iter().for_each(|x| w.ext(x));
-        w.ext(&m.q_hat);
-        w.sumcheck(&m.bilin);
-        m.bilin_finals.iter().for_each(|x| w.ext(x));
-        w.sumcheck(&m.linear);
-        w.ext(&m.seg_val);
-        m.last_ldes.iter().for_each(|x| w.ext(x));
+        put_gkr(w, &m.base_gkr);
+        w.exts(&m.base_lde_splits);
+        put_gkr(w, &m.mul_gkr);
+        w.exts(&m.mul_lde_splits);
+        w.ext(m.q_hat);
+        put_sumcheck(w, &m.bilin);
+        w.exts(&m.bilin_finals);
+        put_sumcheck(w, &m.linear);
+        w.ext(m.seg_val);
+        w.exts(&m.last_ldes);
     }
-    w.len(shout_proofs.len());
+    w.count(shout_proofs.len());
     for s in shout_proofs {
-        w.ext(&s.v_hat);
-        w.sumcheck(&s.k_sumcheck);
-        w.ext(&s.t_val);
-        w.ext(&s.e_val);
-        w.sumcheck(&s.prod_sumcheck);
-        w.exts(&s.prod_finals);
-        w.0.push(u8::from(s.one_hot.is_some()));
+        w.ext(s.v_hat);
+        put_sumcheck(w, &s.k_sumcheck);
+        w.ext(s.t_val);
+        w.ext(s.e_val);
+        put_sumcheck(w, &s.prod_sumcheck);
+        put_exts(w, &s.prod_finals);
+        w.flag(u8::from(s.one_hot.is_some()));
         if let Some((sc, xs)) = &s.one_hot {
-            w.sumcheck(sc);
-            xs.iter().for_each(|x| w.ext(x));
+            put_sumcheck(w, sc);
+            w.exts(xs);
         }
-        w.sumcheck(&s.linear);
-        w.ext(&s.query_val);
+        put_sumcheck(w, &s.linear);
+        w.ext(s.query_val);
     }
-    *out = w.0;
 }
 
 /// Canonical wire encoding of the four [`LoadedSlabCircuit`] zero-knowledge coprocessor proofs
-/// (`and_proof`, `mul_proof`, `shout_proofs`, `wiring_proof`), shared across all PCS backends.
+/// (`and_proof`, `mul_proof`, `shout_proofs`, `wiring_proof`), shared across all PCS backends,
+/// appended to `out`.
 pub fn encode_coprocessor_proofs(
     and_proof: &WordAndZkProof,
     mul_proof: Option<&IntMulZkProof>,
@@ -1409,52 +1375,47 @@ pub fn encode_coprocessor_proofs(
     wiring_proof: &WiringZkProof,
     out: &mut Vec<u8>,
 ) {
-    encode_member_proofs(and_proof, mul_proof, shout_proofs, out);
-    let mut w = WireOut(core::mem::take(out));
-    w.sumcheck(&wiring_proof.sumcheck);
-    w.ext(&wiring_proof.value);
-    *out = w.0;
+    let mut w = Writer::new();
+    encode_member_proofs(&mut w, and_proof, mul_proof, shout_proofs);
+    put_sumcheck(&mut w, &wiring_proof.sumcheck);
+    w.ext(wiring_proof.value);
+    out.extend_from_slice(&w.finish());
 }
 
-type DecodedMemberProofs<'a> =
-    (WordAndZkProof, Option<IntMulZkProof>, Vec<SelfShoutZkProof>, &'a [u8]);
+type DecodedMemberProofs = (WordAndZkProof, Option<IntMulZkProof>, Vec<SelfShoutZkProof>);
 
-fn decode_member_proofs(bytes: &[u8]) -> Option<DecodedMemberProofs<'_>> {
-    let mut r = WireIn(bytes);
-    let outer = r.sumcheck()?;
-    let finals = r.arr()?;
-    let inner = r.sumcheck()?;
+fn decode_member_proofs(r: &mut WireReader<'_>) -> Option<DecodedMemberProofs> {
+    let outer = get_sumcheck(r)?;
+    let finals = get_arr(r)?;
+    let inner = get_sumcheck(r)?;
     let and_proof = WordAndZkProof { outer, finals, inner, seg_val: r.ext()? };
-    let mul_proof = if r.flag()? {
+    let mul_proof = if get_present(r)? {
         Some(IntMulZkProof {
-            base_gkr: r.gkr()?,
-            base_lde_splits: r.arr()?,
-            mul_gkr: r.gkr()?,
-            mul_lde_splits: r.arr()?,
+            base_gkr: get_gkr(r)?,
+            base_lde_splits: get_arr(r)?,
+            mul_gkr: get_gkr(r)?,
+            mul_lde_splits: get_arr(r)?,
             q_hat: r.ext()?,
-            bilin: r.sumcheck()?,
-            bilin_finals: r.arr()?,
-            linear: r.sumcheck()?,
+            bilin: get_sumcheck(r)?,
+            bilin_finals: get_arr(r)?,
+            linear: get_sumcheck(r)?,
             seg_val: r.ext()?,
-            last_ldes: r.arr()?,
+            last_ldes: get_arr(r)?,
         })
     } else {
         None
     };
-    let n = r.len(BIN_EXT_BYTES * 4)?;
-    if n > SlabBatchProof::MAX_WIRE_MEMBERS {
-        return None;
-    }
+    let n = r.count_within(SlabBatchProof::MAX_WIRE_MEMBERS, BIN_EXT_BYTES * 4)?;
     let shout_proofs = (0..n)
         .map(|_| {
             let v_hat = r.ext()?;
-            let k_sumcheck = r.sumcheck()?;
+            let k_sumcheck = get_sumcheck(r)?;
             let t_val = r.ext()?;
             let e_val = r.ext()?;
-            let prod_sumcheck = r.sumcheck()?;
-            let prod_finals = r.exts()?;
-            let one_hot = if r.flag()? { Some((r.sumcheck()?, r.arr()?)) } else { None };
-            let linear = r.sumcheck()?;
+            let prod_sumcheck = get_sumcheck(r)?;
+            let prod_finals = get_exts(r)?;
+            let one_hot = if get_present(r)? { Some((get_sumcheck(r)?, get_arr(r)?)) } else { None };
+            let linear = get_sumcheck(r)?;
             Some(SelfShoutZkProof {
                 v_hat,
                 k_sumcheck,
@@ -1468,7 +1429,7 @@ fn decode_member_proofs(bytes: &[u8]) -> Option<DecodedMemberProofs<'_>> {
             })
         })
         .collect::<Option<_>>()?;
-    Some((and_proof, mul_proof, shout_proofs, r.0))
+    Some((and_proof, mul_proof, shout_proofs))
 }
 
 /// Canonical wire decoding of the four [`LoadedSlabCircuit`] zero-knowledge coprocessor proofs,
@@ -1477,10 +1438,10 @@ pub type DecodedCoprocessorProofs<'a> =
     (WordAndZkProof, Option<IntMulZkProof>, Vec<SelfShoutZkProof>, WiringZkProof, &'a [u8]);
 
 pub fn decode_coprocessor_proofs(bytes: &[u8]) -> Option<DecodedCoprocessorProofs<'_>> {
-    let (and_proof, mul_proof, shout_proofs, rest) = decode_member_proofs(bytes)?;
-    let mut r = WireIn(rest);
-    let wiring_proof = WiringZkProof { sumcheck: r.sumcheck()?, value: r.ext()? };
-    Some((and_proof, mul_proof, shout_proofs, wiring_proof, r.0))
+    let mut r = WireReader::new(bytes);
+    let (and_proof, mul_proof, shout_proofs) = decode_member_proofs(&mut r)?;
+    let wiring_proof = WiringZkProof { sumcheck: get_sumcheck(&mut r)?, value: r.ext()? };
+    Some((and_proof, mul_proof, shout_proofs, wiring_proof, r.rest()))
 }
 
 impl SlabCircuitProof {
@@ -1491,28 +1452,26 @@ impl SlabCircuitProof {
 
     /// `SLP1`: the AND, multiplication, lookup and wiring proofs, then the opening.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Self::WIRE_TAG.to_vec();
-        encode_coprocessor_proofs(
-            &self.and_proof,
-            self.mul_proof.as_ref(),
-            &self.shout_proofs,
-            &self.wiring_proof,
-            &mut out,
-        );
+        let mut w = Writer::new();
+        w.tag(Self::WIRE_TAG);
+        encode_member_proofs(&mut w, &self.and_proof, self.mul_proof.as_ref(), &self.shout_proofs);
+        put_sumcheck(&mut w, &self.wiring_proof.sumcheck);
+        w.ext(self.wiring_proof.value);
         let opening = self.opening.to_bytes();
-        out.extend_from_slice(&(opening.len() as u32).to_le_bytes());
-        out.extend_from_slice(&opening);
-        out
+        w.count(opening.len());
+        w.part(&opening);
+        w.finish()
     }
 
     /// Decode an `SLP1` proof; `None` unless the bytes are exactly one well-formed proof.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let (and_proof, mul_proof, shout_proofs, wiring_proof, rest) = decode_coprocessor_proofs(rest)?;
-        let mut r = WireIn(rest);
-        let n = r.len(1)?;
-        let opening = ZkSlabOpening::from_bytes(r.take(n)?)?;
-        if !r.0.is_empty() || opening.to_bytes().len() != n {
+        let mut r = WireReader::new(bytes);
+        r.tag(Self::WIRE_TAG)?;
+        let (and_proof, mul_proof, shout_proofs) = decode_member_proofs(&mut r)?;
+        let wiring_proof = WiringZkProof { sumcheck: get_sumcheck(&mut r)?, value: r.ext()? };
+        let n = r.count_within(usize::MAX, 1)?;
+        let opening = ZkSlabOpening::from_bytes(r.part(n)?)?;
+        if r.finish().is_none() || opening.to_bytes().len() != n {
             return None;
         }
         Some(SlabCircuitProof { and_proof, mul_proof, shout_proofs, wiring_proof, opening })
@@ -1543,21 +1502,22 @@ impl SlabBatchProof {
 
     /// `SLB1`: length-delimited member coprocessor proofs, one shared wiring proof and opening.
     pub fn to_wire_bytes(&self) -> Vec<u8> {
-        let mut out = Self::WIRE_TAG.to_vec();
-        out.extend_from_slice(&(self.members.len() as u32).to_le_bytes());
+        let mut w = Writer::new();
+        w.tag(Self::WIRE_TAG);
+        w.count(self.members.len());
         for member in &self.members {
-            let mut encoded = Vec::new();
-            encode_member_proofs(&member.and_proof, member.mul_proof.as_ref(), &member.shout_proofs, &mut encoded);
-            out.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-            out.extend_from_slice(&encoded);
+            let mut m = Writer::new();
+            encode_member_proofs(&mut m, &member.and_proof, member.mul_proof.as_ref(), &member.shout_proofs);
+            let encoded = m.finish();
+            w.count(encoded.len());
+            w.part(&encoded);
         }
-        let mut w = WireOut(out);
-        w.sumcheck(&self.wiring_proof.sumcheck);
-        w.ext(&self.wiring_proof.value);
+        put_sumcheck(&mut w, &self.wiring_proof.sumcheck);
+        w.ext(self.wiring_proof.value);
         let opening = self.opening.to_bytes();
-        w.len(opening.len());
-        w.0.extend_from_slice(&opening);
-        w.0
+        w.count(opening.len());
+        w.part(&opening);
+        w.finish()
     }
 
     /// Decode exactly one canonical batch proof, checking all counts and lengths before allocating.
@@ -1565,35 +1525,32 @@ impl SlabBatchProof {
         if bytes.len() > SlabCircuitProof::MAX_WIRE_BYTES {
             return Err(SlabCircuitError::Malformed("batch proof exceeds wire byte cap"));
         }
-        let rest = bytes
-            .strip_prefix(Self::WIRE_TAG.as_slice())
-            .ok_or(SlabCircuitError::Malformed("batch proof magic"))?;
-        let mut r = WireIn(rest);
-        let n = r.len(4).ok_or(SlabCircuitError::Malformed("batch member count"))?;
+        let mut r = WireReader::new(bytes);
+        r.tag(Self::WIRE_TAG).ok_or(SlabCircuitError::Malformed("batch proof magic"))?;
+        let n = r.count_within(usize::MAX, COUNT_BYTES).ok_or(SlabCircuitError::Malformed("batch member count"))?;
         if n > Self::MAX_WIRE_MEMBERS {
             return Err(SlabCircuitError::Malformed("batch member count exceeds cap"));
         }
         let mut members = Vec::with_capacity(n);
         for _ in 0..n {
-            let len = r.len(1).ok_or(SlabCircuitError::Malformed("batch member length"))?;
-            let encoded = r.take(len).ok_or(SlabCircuitError::Malformed("truncated batch member"))?;
-            let (and_proof, mul_proof, shout_proofs, rest) =
-                decode_member_proofs(encoded).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
-            if !rest.is_empty() {
-                return Err(SlabCircuitError::Malformed("batch member trailing bytes"));
-            }
+            let len = r.count_within(usize::MAX, 1).ok_or(SlabCircuitError::Malformed("batch member length"))?;
+            let encoded = r.part(len).ok_or(SlabCircuitError::Malformed("truncated batch member"))?;
+            let mut m = WireReader::new(encoded);
+            let (and_proof, mul_proof, shout_proofs) =
+                decode_member_proofs(&mut m).ok_or(SlabCircuitError::Malformed("batch member proof"))?;
+            m.finish().ok_or(SlabCircuitError::Malformed("batch member trailing bytes"))?;
             members.push(SlabBatchMemberProof { and_proof, mul_proof, shout_proofs });
         }
         let wiring_proof = WiringZkProof {
-            sumcheck: r.sumcheck().ok_or(SlabCircuitError::Malformed("batch wiring proof"))?,
+            sumcheck: get_sumcheck(&mut r).ok_or(SlabCircuitError::Malformed("batch wiring proof"))?,
             value: r.ext().ok_or(SlabCircuitError::Malformed("batch wiring value"))?,
         };
-        let opening_len = r.len(1).ok_or(SlabCircuitError::Malformed("batch opening length"))?;
+        let opening_len = r.count_within(usize::MAX, 1).ok_or(SlabCircuitError::Malformed("batch opening length"))?;
         let opening = ZkSlabOpening::from_bytes(
-            r.take(opening_len).ok_or(SlabCircuitError::Malformed("truncated batch opening"))?,
+            r.part(opening_len).ok_or(SlabCircuitError::Malformed("truncated batch opening"))?,
         )
         .ok_or(SlabCircuitError::Malformed("batch opening"))?;
-        if !r.0.is_empty() || opening.to_bytes().len() != opening_len {
+        if r.finish().is_none() || opening.to_bytes().len() != opening_len {
             return Err(SlabCircuitError::Malformed("batch opening is not canonical"));
         }
         let proof = Self { members, wiring_proof, opening };
