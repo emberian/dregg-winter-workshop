@@ -30,8 +30,22 @@ pub trait WordChannel {
     /// Absorb one message of whole words.
     fn absorb_words(&mut self, label: &[u8], words: &[u64]);
 
+    /// Absorb one message that is a byte string (a descriptor, a context, a packing that is not
+    /// whole words). On [`Transcript`] it is `absorb(label, bytes)`; on the binary system's
+    /// transcript it is a header byte string (wire.md 2.2).
+    fn absorb_bytes(&mut self, label: &[u8], bytes: &[u8]);
+
     /// Draw the next 64-bit word.
     fn draw_word(&mut self) -> u64;
+
+    /// Four drawn words as 32 little-endian bytes (a seed or a salt).
+    fn challenge_bytes32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[8 * i..8 * i + 8].copy_from_slice(&self.draw_word().to_le_bytes());
+        }
+        out
+    }
 
     /// Absorb field elements as one message: each element is its little-endian words
     /// (`Fp` and `GF(2^64)` one, `Ext5` and `GF(2^320)` five).
@@ -132,11 +146,7 @@ impl Transcript {
 
     /// Squeeze 32 uniform challenge bytes (e.g. a per-round Merkle tree salt).
     pub fn challenge_bytes32(&mut self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for i in 0..4 {
-            out[8 * i..8 * i + 8].copy_from_slice(&self.next_u64().to_le_bytes());
-        }
-        out
+        WordChannel::challenge_bytes32(self)
     }
 
     fn refill(&mut self) {
@@ -260,6 +270,11 @@ impl WordChannel for Transcript {
     #[inline]
     fn absorb_words(&mut self, label: &[u8], words: &[u64]) {
         self.absorb_words_framed(label, words);
+    }
+
+    #[inline]
+    fn absorb_bytes(&mut self, label: &[u8], bytes: &[u8]) {
+        self.absorb(label, bytes);
     }
 
     #[inline]

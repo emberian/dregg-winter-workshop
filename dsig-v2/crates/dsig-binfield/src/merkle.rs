@@ -2,6 +2,36 @@
 
 pub use dsig_field::merkle::{MerkleTree, hash_leaves, root_from_opening};
 
+/// The width in bytes of every digest of the binary proof system's Merkle trees: commitment
+/// roots, siblings, inner roots, the hiding openings' `Standard128` trees, Twist's memory roots
+/// (`notes/wire.md` 4.1, class B). Application digests (`Digest50`) and the prime-field systems
+/// keep [`DIGEST_BYTES`].
+pub const BIN_DIGEST_BYTES: usize = DIGEST_BYTES;
+/// A digest of the binary proof system's Merkle trees.
+pub type BinDigest = [u8; BIN_DIGEST_BYTES];
+/// The binary proof system's Merkle tree.
+pub type BinMerkleTree = dsig_field::merkle::MerkleTreeN<BIN_DIGEST_BYTES>;
+
+/// The binary system's node hash, `TurboSHAKE256(l | r, DOMAIN_NODE)` at [`BIN_DIGEST_BYTES`].
+#[inline]
+pub fn bin_hash_node(left: &BinDigest, right: &BinDigest) -> BinDigest {
+    dsig_field::keccak::hash_node_n(left, right)
+}
+
+/// The binary system's leaf hash of a byte string, `TurboSHAKE256(bytes, DOMAIN_LEAF)` at
+/// [`BIN_DIGEST_BYTES`].
+#[inline]
+pub fn bin_hash_leaf(bytes: &[u8]) -> BinDigest {
+    dsig_field::keccak::hash_leaf_n(bytes)
+}
+
+/// The root a merged opening of the binary system's tree reconstructs
+/// ([`dsig_field::merkle::root_from_opening_n`] at [`BIN_DIGEST_BYTES`]).
+#[inline]
+pub fn bin_root_from_opening(height: usize, leaves: &[(usize, BinDigest)], siblings: &[BinDigest]) -> Option<BinDigest> {
+    dsig_field::merkle::root_from_opening_n(height, leaves, siblings)
+}
+
 use dsig_field::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest, Digest32, State,
     hash_nodes32_batch, keccak_p, keccak_p12_batch,

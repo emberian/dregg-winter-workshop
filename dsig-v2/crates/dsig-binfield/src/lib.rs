@@ -34,6 +34,7 @@ mod zk_wire;
 
 pub use ext::{BIN_EXT_BYTES, BinExt};
 pub use gf64::GF2_64;
+pub use merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleTree};
 pub use pcs::{BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BinTarget};
 pub use tower::{Wiedemann8, Wiedemann16, Wiedemann32, Wiedemann64, Wiedemann128, Wiedemann256};
 pub use transcript::BinTranscript;
