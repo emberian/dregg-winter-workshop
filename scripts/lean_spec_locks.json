@@ -5,6 +5,7 @@
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinPcsShipped.lean": "e77baff3ca60e866acee9c4e4dd601d2f586fe4b74d303f71486a2fbad4a096b",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkPlan.lean": "2b8eb860c52f8b804a56fb2be06240c2090c0642c99fefaefc9a3cc4fc70090d",
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkShipped.lean": "39c2ae99882abb21077595b8030e4f348919a4ab90d1c33516c0a11151309678",
+    "dsig-v2/lean/Dsig/Crypto/OpeningMask.lean": "934b3981cde99db91be5bd1ce8cf88ddc28def0af1019ec82e6d5e7814c83065",
     "dsig-v2/lean/Dsig/Piop/KeccakRmfe.lean": "cc658539fe7e20e9047b5d8d19dc79ef47884daa90e9a1d32429f3dd6a380835",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "bd56c64689ea5d68b98b0a53be63da7227982b5225f833aab602f68bf31bfbfe",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBinExt.lean": "891ceca1a9f81be6e532e6ea52b7ce62e7fe206f0924df047736189d7305f902",

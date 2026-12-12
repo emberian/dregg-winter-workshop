@@ -245,6 +245,7 @@ import Dsig.Crypto.ZkBitPcs
 import Dsig.Crypto.PadsInterpolation
 import Dsig.Crypto.ZkSpine
 import Dsig.Crypto.FiberPads
+import Dsig.Crypto.OpeningMask
 import Dsig.Crypto.HiddenAlgebra
 import Dsig.Crypto.RingSwitchSubfield
 import Dsig.Crypto.BitzZkBridge
