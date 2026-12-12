@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 use crate::jl::{JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq};
 use crate::mlwe_hiding::mlwe_hiding_min_blinders;
@@ -909,19 +909,16 @@ fn add_vecs(a: &[Ring71Coeff], b: &[Ring71Coeff]) -> Vec<Ring71Coeff> {
     a.iter().zip(b).map(|(x, y)| x.add(y)).collect()
 }
 
-fn absorb_rings(tr: &mut Transcript, label: &[u8], v: &[Ring71Coeff]) {
-    tr.absorb(label, &(v.len() as u64).to_le_bytes());
+fn absorb_rings<T: WordChannel>(tr: &mut T, label: &[u8], v: &[Ring71Coeff]) {
+    tr.absorb_words(label, &[v.len() as u64]);
     for e in v {
-        tr.absorb(label, &e.to_wire_bytes());
+        tr.absorb_bytes(label, &e.to_wire_bytes());
     }
 }
 
-fn absorb_ints(tr: &mut Transcript, label: &[u8], v: &[i64]) {
-    let mut buf = Vec::with_capacity(8 * v.len());
-    for x in v {
-        buf.extend_from_slice(&x.to_le_bytes());
-    }
-    tr.absorb(label, &buf);
+fn absorb_ints<T: WordChannel>(tr: &mut T, label: &[u8], v: &[i64]) {
+    let words: Vec<u64> = v.iter().map(|&x| x as u64).collect();
+    tr.absorb_words(label, &words);
 }
 
 /// Balanced residue of `v` modulo even `k` in `[-k/2, k/2)`.
@@ -955,11 +952,11 @@ pub struct AggChals {
     pub mu_bin: Vec<Fp>,
 }
 
-fn sample_agg(tr: &mut Transcript, shape: &LnpLiteShape, n_traces: usize) -> AggChals {
-    tr.absorb(LABEL_AGG, &(n_traces as u64).to_le_bytes());
+fn sample_agg<T: WordChannel>(tr: &mut T, shape: &LnpLiteShape, n_traces: usize) -> AggChals {
+    tr.absorb_words(LABEL_AGG, &[n_traces as u64]);
     let lam = shape.lambda;
-    let fps = |tr: &mut Transcript, n: usize| -> Vec<Fp> { (0..n).map(|_| tr.challenge_fp()).collect() };
-    let arr = |tr: &mut Transcript| -> [Fp; DEG71] { core::array::from_fn(|_| tr.challenge_fp()) };
+    let fps = |tr: &mut T, n: usize| -> Vec<Fp> { (0..n).map(|_| tr.challenge::<Fp>()).collect() };
+    let arr = |tr: &mut T| -> [Fp; DEG71] { core::array::from_fn(|_| tr.challenge::<Fp>()) };
     let mut c = AggChals {
         mu_p1: Vec::new(),
         mu_p2: Vec::new(),
@@ -975,12 +972,12 @@ fn sample_agg(tr: &mut Transcript, shape: &LnpLiteShape, n_traces: usize) -> Agg
         c.mu_p1.push(fps(tr, shape.reps * JL_ROWS));
         c.mu_p2.push(fps(tr, JL_ROWS));
         c.mu_tr.push(fps(tr, n_traces));
-        c.psi_yb.push((0..shape.n_b).map(|_| Ring71Coeff(core::array::from_fn(|_| tr.challenge_fp()))).collect());
-        c.psi_ye.push((0..shape.n_e).map(|_| Ring71Coeff(core::array::from_fn(|_| tr.challenge_fp()))).collect());
+        c.psi_yb.push((0..shape.n_b).map(|_| Ring71Coeff(core::array::from_fn(|_| tr.challenge::<Fp>()))).collect());
+        c.psi_ye.push((0..shape.n_e).map(|_| Ring71Coeff(core::array::from_fn(|_| tr.challenge::<Fp>()))).collect());
         c.mu_e.push((0..shape.n_e).map(|_| arr(tr)).collect());
         c.mu_es.push((0..shape.n_e).map(|_| arr(tr)).collect());
         c.mu_f.push((0..shape.n_e).map(|_| arr(tr)).collect());
-        c.mu_bin.push(tr.challenge_fp());
+        c.mu_bin.push(tr.challenge::<Fp>());
     }
     c
 }
@@ -1283,12 +1280,12 @@ fn centered_coeffs(v: &[Ring71Coeff]) -> Vec<i64> {
 
 /// Prove the caller's relation over `s` in zero knowledge. `stmt` is called exactly once, after
 /// `t_s`, `v0`, `t_v` and `zbar` are bound into `tr` (its challenges may come from `tr`).
-pub fn prove_lnp_lite(
+pub fn prove_lnp_lite<T: WordChannel + Clone>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
-    tr: &mut Transcript,
+    tr: &mut T,
     s: &[Ring71Coeff],
-    stmt: impl FnOnce(&mut Transcript) -> LnpStatement,
+    stmt: impl FnOnce(&mut T) -> LnpStatement,
     rng: &mut XofRng,
 ) -> Result<(LnpLiteProof, LnpLiteStats), LnpError> {
     prove_lnp_lite_tampered(crs, shape, tr, s, stmt, rng, &LnpTamper::default())
@@ -1296,12 +1293,12 @@ pub fn prove_lnp_lite(
 
 /// [`prove_lnp_lite`] with explicit [`LnpTamper`] deviations (used by soundness falsifiers).
 #[allow(clippy::too_many_arguments)]
-pub fn prove_lnp_lite_tampered(
+pub fn prove_lnp_lite_tampered<T: WordChannel + Clone>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
-    tr: &mut Transcript,
+    tr: &mut T,
     s: &[Ring71Coeff],
-    stmt: impl FnOnce(&mut Transcript) -> LnpStatement,
+    stmt: impl FnOnce(&mut T) -> LnpStatement,
     rng: &mut XofRng,
     tamper: &LnpTamper,
 ) -> Result<(LnpLiteProof, LnpLiteStats), LnpError> {
@@ -1323,7 +1320,7 @@ pub fn prove_lnp_lite_tampered(
         }
     }
     let mut stats = LnpLiteStats::default();
-    tr.absorb(LABEL_SHAPE, &shape.descriptor());
+    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor());
     let n_st = shape.n_st();
     let n_u = shape.reps * JL_ROWS;
     let k = shape.k_mod as i128;
@@ -1334,7 +1331,7 @@ pub fn prove_lnp_lite_tampered(
         *tr = base_tr.clone();
         let cm = commit_s(shape, crs, s, rng, tamper);
         absorb_rings(tr, LABEL_TS, &cm.u_ts);
-        tr.absorb_fp(LABEL_TAU, &cm.tau);
+        tr.absorb_field(LABEL_TAU, &cm.tau);
         let pi = JlMatrix::sample_reps(tr, RND_PI, shape.s_rings * DEG71, shape.reps);
         let x = pi.project(&s_coef);
         if !tamper.skip_bounds && x.iter().any(|&v| v.abs() > k) {
@@ -1632,10 +1629,10 @@ fn tail_relation_layout(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove_tail(
+fn prove_tail<T: WordChannel + Clone>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
-    tr: &mut Transcript,
+    tr: &mut T,
     fin: &Final,
     z1: &[Ring71Coeff],
     z2: &[Ring71Coeff],
@@ -1685,19 +1682,19 @@ pub struct LnpChals {
 
 /// Fiat-Shamir verifier: absorb `proof`'s messages in order, derive [`LnpChals`], then
 /// [`check_lnp_lite`] (whose tail continues on `tr`).
-pub fn verify_lnp_lite(
+pub fn verify_lnp_lite<T: WordChannel>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
-    tr: &mut Transcript,
-    stmt: impl FnOnce(&mut Transcript) -> LnpStatement,
+    tr: &mut T,
+    stmt: impl FnOnce(&mut T) -> LnpStatement,
     proof: &LnpLiteProof,
 ) -> Result<(), TailError> {
     if !proof_shape_ok(shape, proof) {
         return Err(TailError::Shape);
     }
-    tr.absorb(LABEL_SHAPE, &shape.descriptor());
+    tr.absorb_bytes(LABEL_SHAPE, &shape.descriptor());
     absorb_rings(tr, LABEL_TS, &proof.u_ts);
-    tr.absorb_fp(LABEL_TAU, &proof.tau);
+    tr.absorb_field(LABEL_TAU, &proof.tau);
     let pi = JlMatrix::sample_reps(tr, RND_PI, shape.s_rings * DEG71, shape.reps);
     absorb_ints(tr, LABEL_V0, &proof.v0);
     absorb_rings(tr, LABEL_TV, &proof.u_tv);
@@ -1729,13 +1726,13 @@ fn proof_shape_ok(shape: &LnpLiteShape, p: &LnpLiteProof) -> bool {
 
 /// The verification equations of `LNP-Lite` for explicit coins `chals`; the tail's own
 /// Fiat-Shamir continues on `tail_tr`.
-pub fn check_lnp_lite(
+pub fn check_lnp_lite<T: WordChannel>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
     stmt: &LnpStatement,
     proof: &LnpLiteProof,
     chals: &LnpChals,
-    tail_tr: &mut Transcript,
+    tail_tr: &mut T,
 ) -> Result<(), TailError> {
     if !proof_shape_ok(shape, proof) {
         return Err(TailError::Shape);
@@ -1776,12 +1773,12 @@ pub fn check_lnp_lite(
 /// accept boxes, solves `w_s`, `w_v`, `u` from the verification equations, derives the outer
 /// commitments, and runs the honest (non-zero-knowledge) tail prover on `z` and the digits of
 /// `t_s`, `t_v`, `w_s`, `w_v`. The result passes [`check_lnp_lite`].
-pub fn simulate_lnp_lite(
+pub fn simulate_lnp_lite<T: WordChannel + Clone>(
     crs: &LnpLiteCrs,
     shape: &LnpLiteShape,
     stmt: &LnpStatement,
     chals: &LnpChals,
-    tail_tr: &mut Transcript,
+    tail_tr: &mut T,
     rng: &mut XofRng,
 ) -> Result<LnpLiteProof, ProveError> {
     let rand_ring = |rng: &mut XofRng| Ring71Coeff(core::array::from_fn(|_| rng.fp()));
@@ -1844,7 +1841,7 @@ pub fn simulate_lnp_lite(
 }
 
 /// Derive [`LnpChals`] for an explicit statement from a fresh coin transcript (simulation tests).
-pub fn sample_chals(shape: &LnpLiteShape, stmt: &LnpStatement, coins: &mut Transcript) -> LnpChals {
+pub fn sample_chals<T: WordChannel>(shape: &LnpLiteShape, stmt: &LnpStatement, coins: &mut T) -> LnpChals {
     let pi = JlMatrix::sample_reps(coins, RND_PI, shape.s_rings * DEG71, shape.reps);
     let pibar = JlMatrix::sample(coins, RND_PIBAR, shape.n_b * DEG71);
     let agg = sample_agg(coins, shape, stmt.traces.len());
@@ -1861,6 +1858,7 @@ pub fn lift(x: Fp) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::transcript::Transcript;
 
     const SEGS: [LnpSegment; 3] = [
         LnpSegment { rings: 40, inf: 300 },

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use dsig_field::fp::Fp;
 use dsig_field::keccak::{DOMAIN_RNG, State, keccak_p12_batch};
 use dsig_field::par;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 /// Rows of every JL projection.
 pub const JL_ROWS: usize = 256;
@@ -161,18 +161,18 @@ pub fn jl_blocks_within(p: &[i128], b_sq: u128) -> bool {
 
 impl JlMatrix {
     /// One `JL_ROWS`-row projection.
-    pub fn sample(tr: &mut Transcript, rnd: usize, coeffs: usize) -> Self {
+    pub fn sample<T: WordChannel>(tr: &mut T, rnd: usize, coeffs: usize) -> Self {
         Self::sample_reps(tr, rnd, coeffs, 1)
     }
 
     /// `reps >= 1` independent `JL_ROWS`-row projections (`reps = 1` draws exactly what
     /// [`JlMatrix::sample`] draws).
-    pub fn sample_reps(tr: &mut Transcript, rnd: usize, coeffs: usize, reps: usize) -> Self {
+    pub fn sample_reps<T: WordChannel>(tr: &mut T, rnd: usize, coeffs: usize, reps: usize) -> Self {
         assert!(reps >= 1);
         let seeds = (0..reps)
             .map(|rep| {
-                tr.absorb(b"lab/jl", &round_label(rnd, rep));
-                [tr.next_u64(), tr.next_u64(), tr.next_u64(), tr.next_u64()]
+                tr.absorb_words(b"lab/jl", &[u64::from_le_bytes(round_label(rnd, rep))]);
+                [tr.draw_word(), tr.draw_word(), tr.draw_word(), tr.draw_word()]
             })
             .collect();
         Self { coeffs, seeds }
@@ -446,6 +446,7 @@ impl JlMatrix {
 mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
+    use dsig_field::transcript::Transcript;
 
     #[test]
     fn jl_matrix_project_and_combine_match_entry_definition() {

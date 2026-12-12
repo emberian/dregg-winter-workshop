@@ -202,7 +202,7 @@ fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() 
     let state = commit_bits_packed_with_mask(&params.akita, &table, masks, [0x11; 32]);
     let root_bytes = state.root().to_wire_bytes();
     let mut t = BinTranscript::new(b"wrap-test");
-    t.absorb(b"dsig-compress/params", &params.descriptor());
+    t.absorb_header(b"dsig-compress/params", &params.descriptor());
     let mut replay = t.clone();
     let (_, gkr) = dsig_keccak_gkr::prove(Variant::Keccak24, &root_bytes, &ins, &mut t);
     let claims = dsig_keccak_gkr::verify(Variant::Keccak24, INSTANCES, &root_bytes, &gkr, &mut replay).unwrap();
@@ -224,7 +224,7 @@ fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() 
                 let mask_eval = form.mask_eval;
                 Ok::<_, BridgeError>((form, eta_powers, mask_eval, bridge))
             },
-            |tr| tr.inner_mut(),
+            |tr| tr,
         )
         .unwrap();
     let forged = WrappedProof { root, gkr, batch, bridge, opening };
@@ -390,7 +390,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
     let state = commit_bits_packed_with_mask(&params.akita, &table, masks, [0x22; 32]);
     let root_bytes = state.root().to_wire_bytes();
     let mut t = BinTranscript::new(b"wrap-test");
-    t.absorb(b"dsig-compress/params", &params.descriptor());
+    t.absorb_header(b"dsig-compress/params", &params.descriptor());
     let mut replay = t.clone();
     let (_, gkr) = dsig_keccak_gkr::prove(params.variant, &root_bytes, &ins, &mut t);
     let claims = dsig_keccak_gkr::verify(params.variant, INSTANCES, &root_bytes, &gkr, &mut replay).unwrap();
@@ -423,7 +423,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
                 let mask_eval = form.mask_eval;
                 Ok::<_, BridgeError>((form, eta_powers, mask_eval, bridge))
             },
-            |tr| tr.inner_mut(),
+            |tr| tr,
         )
         .unwrap();
     let forged = WrappedProof { root, gkr, batch, bridge, opening };
@@ -445,7 +445,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
                 let mask_eval = form.mask_eval;
                 Ok::<_, BridgeError>((form, eta_powers, mask_eval, bridge))
             },
-            |tr| tr.inner_mut(),
+            |tr| tr,
         )
         .unwrap();
     let mut vt = BinTranscript::new(b"wrap-test/ablation");
@@ -461,7 +461,7 @@ fn regression_a_wrong_midpoint_is_rejected() {
         None,
         Some(vmc),
         &opening,
-        vt.inner_mut(),
+        &mut vt,
     )
     .unwrap();
 }

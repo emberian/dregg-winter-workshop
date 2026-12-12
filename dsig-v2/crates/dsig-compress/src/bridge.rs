@@ -33,7 +33,7 @@ use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::ext5::EXT_BYTES;
 use dsig_field::fp::{P, reduce122};
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, par, poly};
+use dsig_field::{Ext5, Fp, WordChannel, par, poly};
 use dsig_lattice_pcs::params::BRIDGE_MASK_MAX;
 use dsig_lattice_pcs::ring71::fp_from_signed;
 use dsig_ring_switch::tables::{alpha_combined_table, powers_ext};
@@ -333,10 +333,10 @@ impl dsig_lattice_pcs::prover::LinearForm for BridgeClaim {
         1usize.checked_shl((self.r_u.len() + self.rho_squares.len()) as u32).unwrap_or(0)
     }
 
-    fn absorb(&self, tr: &mut dsig_field::Transcript) {
+    fn absorb<T: WordChannel>(&self, tr: &mut T) {
         tr.absorb_field(b"dsig-compress/weight-point", &self.r_u);
-        tr.absorb_ext(b"dsig-compress/weight-eta", &self.eta);
-        tr.absorb_ext(b"dsig-compress/weight-rho", &self.rho_squares);
+        tr.absorb_field(b"dsig-compress/weight-eta", &self.eta);
+        tr.absorb_field(b"dsig-compress/weight-rho", &self.rho_squares);
     }
 
     fn weights(&self) -> Vec<Ext5> { self.weights() }
@@ -547,12 +547,10 @@ fn derive_claim(
     t: &mut BinTranscript,
 ) -> (Ext5, BridgeClaim) {
     let l2 = r.len() - l1;
-    let mut head = [0u8; 16];
-    head[..8].copy_from_slice(&(l1 as u64).to_le_bytes());
-    head[8..].copy_from_slice(&(l2 as u64).to_le_bytes());
-    t.absorb(b"dsig-compress/bridge-blinded", &head);
-    t.absorb(b"dsig-compress/bridge-counts", &pack_blinded_counts(counts));
-    let eta = powers_ext(t.inner_mut().challenge_ext(), BIN_BITS);
+    t.absorb_words(b"dsig-compress/bridge-blinded", &[l1 as u64, l2 as u64]);
+    // The blinded counts are packed at `BLINDED_COUNT_BITS` bits each, not whole words.
+    t.absorb_header(b"dsig-compress/bridge-counts", &pack_blinded_counts(counts));
+    let eta = powers_ext(t.challenge::<Ext5>(), BIN_BITS);
     let rho = eta[BIN_BITS - 1] * eta[1];
     let rho_squares: Vec<Ext5> = core::iter::successors(Some(rho), |s| Some(*s * *s)).take(l2).collect();
 
@@ -570,7 +568,7 @@ fn derive_claim(
     }
 
     let mask_eval = mask_eval_fn(&eta_powers);
-    t.inner_mut().absorb_ext(b"dsig-compress/bridge-mask-eval", &[mask_eval]);
+    t.absorb_field(b"dsig-compress/bridge-mask-eval", &[mask_eval]);
 
     let blinded_eval: Ext5 = counts
         .iter()
@@ -734,7 +732,8 @@ mod tests {
 
             let weights = claim1.weights();
             assert_eq!(form(&words, &weights), claim1.value);
-            let z = BinTranscript::new(b"bridge-test/z").inner_mut().challenge_exts(n);
+            let mut tz = BinTranscript::new(b"bridge-test/z");
+            let z: Vec<Ext5> = (0..n).map(|_| tz.challenge::<Ext5>()).collect();
             assert_eq!(claim1.weight_at(&z), poly::mle_eval(&weights, &z));
 
             let bytes = proof1.to_bytes(l1);
