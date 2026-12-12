@@ -3786,7 +3786,7 @@ mod tests {
             fx.pk_gen,
             fx.id_gen,
             991,
-            1_500,
+            6_500,
             &content,
         );
         let block = CheckpointBlock {
@@ -3808,7 +3808,7 @@ mod tests {
                 host.dpwt_chain(),
                 host.workers(),
                 &fx.registry.root(),
-                1_500,
+                6_500,
                 0,
                 &block.dpwt,
                 &wrong_content,
@@ -3816,15 +3816,16 @@ mod tests {
             Err(DpwtReject::SigmaMismatch)
         );
 
-        // The producer-controlled block clock would excuse this future timestamp, but the explicit
-        // validator clock does not.
+        // A timestamp may run at most six target spacings (`6_000` ms here) past the earlier of the
+        // tip time (`1_000`) and the validator's clock. The producer-controlled block clock would
+        // excuse `6_500`; a validator whose clock reads `499` refuses it, one reading `500` takes it.
         let mut future_rejecting_host = genesis_host(&fx, SpineProofPolicy::PureHashOnly);
         assert_eq!(
-            future_rejecting_host.apply_checkpoint_block_at(&block, 1_000),
+            future_rejecting_host.apply_checkpoint_block_at(&block, 499),
             Err(SpineError::DpwtRejected(DpwtReject::InvalidTimestamp))
         );
 
-        let applied = host.apply_checkpoint_block_at(&block, 1_500).expect("content-bound checkpoint");
+        let applied = host.apply_checkpoint_block_at(&block, 500).expect("content-bound checkpoint");
         assert_eq!(applied.turns_verified, 0);
         assert!(applied.cum_work > 0);
     }
@@ -4029,9 +4030,10 @@ mod tests {
 
         let turns_b0 = vec![turn0, turn1, turn2];
         let nft_proof_b0 = host.prepare_nft_witness(&turns_b0).unwrap();
+        let content_b0 = content_commitment_for_candidate(&host, &turns_b0, &[]);
 
         // Ephemeral worker registered IN era 1 MUST be rejected and leave host untouched!
-        let eph_dpwt = mine_useful_dpwt(
+        let eph_dpwt = mine_content_bound_useful_dpwt(
             &fx,
             host.dpwt_chain(),
             &fx.sk_eph,
@@ -4039,6 +4041,7 @@ mod tests {
             fx.id_eph,
             100,
             1_500,
+            &content_b0,
         );
         let bad_blk = CheckpointBlock {
             turns: turns_b0.clone(),
@@ -4059,7 +4062,7 @@ mod tests {
         assert_eq!(host.state(), &state_before, "rejected block must leave state untouched");
 
         // Genesis bonded worker succeeds on Block 0!
-        let gen_dpwt0 = mine_useful_dpwt(
+        let gen_dpwt0 = mine_content_bound_useful_dpwt(
             &fx,
             host.dpwt_chain(),
             &fx.sk_gen,
@@ -4067,6 +4070,7 @@ mod tests {
             fx.id_gen,
             101,
             1_500,
+            &content_b0,
         );
         // Conjunctive Ed448 + ML-DSA-44: the same checkpoint with only its Ed448 signature valid is
         // refused, and so is one re-signed by a holder of the Ed448 secret (a Shor adversary) under an
@@ -4166,7 +4170,8 @@ mod tests {
         // ------------------------------------------------------------------
         // Block 1 (height 1 -> 2, opens era 2 since `era_len == 2`)
         // ------------------------------------------------------------------
-        let gen_dpwt1 = mine_useful_dpwt(
+        let empty1 = content_commitment_for_candidate(&host, &[], &[]);
+        let gen_dpwt1 = mine_content_bound_useful_dpwt(
             &fx,
             host.dpwt_chain(),
             &fx.sk_gen,
@@ -4174,6 +4179,7 @@ mod tests {
             fx.id_gen,
             102,
             2_500,
+            &empty1,
         );
         let blk1 = CheckpointBlock {
             turns: Vec::new(),
@@ -4194,7 +4200,8 @@ mod tests {
         // Block 2 (height 2 -> 3, era 2):
         //   Now `pk_eph` (registered at active_since_era = 1) satisfies `1 + 1 <= 2` and succeeds!
         // ------------------------------------------------------------------
-        let eph_dpwt2 = mine_useful_dpwt(
+        let empty2 = content_commitment_for_candidate(&host, &[], &[]);
+        let eph_dpwt2 = mine_content_bound_useful_dpwt(
             &fx,
             host.dpwt_chain(),
             &fx.sk_eph,
@@ -4202,6 +4209,7 @@ mod tests {
             fx.id_eph,
             103,
             3_500,
+            &empty2,
         );
         let blk2 = CheckpointBlock {
             turns: Vec::new(),
@@ -4532,7 +4540,8 @@ mod tests {
         assert_eq!(batch.members.len(), 3);
 
         let nft_proof = host.prepare_nft_witness(&turns).unwrap();
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500);
+        let content = content_commitment_for_candidate(&host, &turns, &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content);
         let block = |turns: Vec<TurnEnvelope>| CheckpointBlock {
             turns,
             nft_proof: nft_proof.clone(),
@@ -4605,12 +4614,13 @@ mod tests {
             expiry_era: None,
             proof: TurnProof::PermutedConservationK4Slbz(Box::new(slbz)),
         };
+        let content = content_commitment_for_candidate(&strict, std::slice::from_ref(&turn), &[]);
         let block = CheckpointBlock {
             turns: vec![turn.clone()],
             nft_proof: strict.prepare_nft_witness(std::slice::from_ref(&turn)).unwrap(),
             mortal_proofs: Vec::new(),
             ephemeral_links: Vec::new(),
-            dpwt: mine_useful_dpwt(&fx, strict.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500),
+            dpwt: mine_content_bound_useful_dpwt(&fx, strict.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 200, 1_500, &content),
             now_ms: 2_000,
         };
 
@@ -5277,7 +5287,8 @@ mod tests {
             .prepare_block_nullifier_proofs(&turns, &[good_link.clone()])
             .unwrap();
         assert!(m_proofs.is_empty());
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 400, 1_500);
+        let content = content_commitment_for_candidate(&host, &turns, std::slice::from_ref(&good_link));
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 400, 1_500, &content);
         let app = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns,
@@ -5397,7 +5408,8 @@ mod tests {
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         assert_eq!(et_proof, NftBatchProof::Empty);
         assert_eq!(m_proofs.len(), 1);
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let app = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![turn],
@@ -5639,7 +5651,8 @@ mod tests {
             })),
         };
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500);
+        let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 600, 1_500, &content);
 
         // A carrier that swaps the payout note for its own no longer holds the worker's tag: the
         // voucher is not a bearer instrument for its payout.
@@ -5655,7 +5668,7 @@ mod tests {
                 dpwt: dpwt.clone(),
                 now_ms: 2_000,
             }),
-            Err(_)
+            Err(SpineError::BushelRejected { turn_idx: 0, .. })
         ));
         assert_eq!(host.state(), &state_before_theft);
 
@@ -5735,7 +5748,8 @@ mod tests {
         assert!(fee > 0);
         assert_eq!((host.total_burned_spine_fees(), host.batch_co_receipt_burned_fees()), (0, 0));
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let app = host
             .apply_checkpoint_block(&CheckpointBlock {
                 turns: vec![turn],
@@ -5794,10 +5808,10 @@ mod tests {
         let nfs = vec![fresh_nf(230), fresh_nf(231)];
         let cms = vec![fresh_nf(232), fresh_nf(233)];
         let legs = [
-            ConservationK4Leg { asset: params.native_asset, amount: 40 + fee, is_output: false, same_next: true },
-            ConservationK4Leg { asset: params.native_asset, amount: 40, is_output: true, same_next: false },
             ConservationK4Leg { asset: 9, amount: 100, is_output: false, same_next: true },
             ConservationK4Leg { asset: 9, amount: 100, is_output: true, same_next: false },
+            ConservationK4Leg { asset: params.native_asset, amount: 40 + fee, is_output: false, same_next: true },
+            ConservationK4Leg { asset: params.native_asset, amount: 40, is_output: true, same_next: false },
         ];
         let proof = prove_conservation_k4_proof(
             anchor0,
@@ -5823,7 +5837,8 @@ mod tests {
             proof: TurnProof::ConservationK4(Box::new(proof)),
         };
         let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let refused = host.apply_checkpoint_block(&CheckpointBlock {
             turns: vec![turn],
             nft_proof,
@@ -5841,7 +5856,8 @@ mod tests {
         let turn = assemble_batch_co_receipts(edges, clearing, anchor0, era0, params.native_asset, fee, [0x29; 32])
             .expect("matcher assembles the four-party ring");
         let (nft_proof, mortal_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
-        let dpwt = mine_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500);
+        let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
+        let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
         let refused = host.apply_checkpoint_block(&CheckpointBlock {
             turns: vec![turn],
             nft_proof,
