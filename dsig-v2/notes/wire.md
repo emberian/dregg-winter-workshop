@@ -243,8 +243,15 @@ and coefficient (five words), then the term's value. In a bare opening that is s
 absorbed there; inside a proof the same rule as for claims applies: the value where it is sent,
 the indices and coefficients only if the prover chooses them.
 
-**Claims.** A claim `(z, v)` produced inside a proof enters the transcript where `v` is sent.
-`z` is computed by the verifier from challenges and the layout and is not absorbed. The claim
+**Claims.** A claim `(z, v)` produced inside a proof by a coprocessor enters the transcript where
+`v` is sent. `z` is computed by the verifier from challenges and the layout and is not absorbed.
+**A claim that enters from outside** (the slab's `push_claims`, and the lattice wrappers'
+`push_claims` that feed the same batch) has a point the prover chose: its count, point and value
+are absorbed where it enters, before anything is drawn after it, whether it is batched or is the
+opening's one claim. (Corrected 2026-12-12 after the outside review,
+`docs/review/2026-12-12-astra/report-t1a-transcript.md` finding 1: as first written this
+paragraph dropped every point, and an external point would then have reached the opening bound
+by nothing.) The claim
 batch absorbs the claim count and the values (5 words a claim) before drawing its batching
 challenge, and not the points: the values are then bound whether or not each coprocessor
 absorbed what it sent, which this note did not audit coprocessor by coprocessor (section 7). The
@@ -288,10 +295,17 @@ their own.
 
 *Distinct message sequences never collide; every challenge depends on everything before it.*
 
-Call a protocol's **schedule** the function that, from the words absorbed so far, gives the next
-operation (absorb `n` words of a given kind, or draw `n` words). The rule of the format is that
-this function exists: every count is fixed by the header or is absorbed as a word before the data
-it governs (the claim count before the values; nothing else in the traced proofs varies).
+Call a protocol's **schedule** the function that, from the transcript's history (the words
+absorbed and drawn so far, so the read position too: a rejection-sampled challenge draws as many
+words as it needs, the same on both sides), gives the next operation (absorb `n` words of a given
+kind, or draw `n` words). The rule of the format is that this function exists: every count is
+fixed by the header or is absorbed as a word before the data it governs (the claim count before
+the values; nothing else in the traced proofs varies). The argument below shows that two
+different *message* sequences give different challenges. It says nothing about a value the
+prover chooses that is not a message: such a value (a claim point from outside, a weight, an
+index, a shape) is bound only if it is absorbed or is a function of what was. So the rule has a
+second half: **every prover-chosen value is absorbed before the next challenge**, not only every
+prover message; a value may be left out only where the verifier computes it from the history.
 
 * Two message sequences that follow one schedule and differ, differ in a word: take the first
   message where they differ; the words before it are equal, so the schedule gives both the same
@@ -903,7 +917,10 @@ File by file (rows of section 6; each item changes a definition E isolated):
 * The hiding openings (`zk_basefold.rs`, `zk_ligero.rs`, `zk_pcs.rs`, `zk_bitpcs.rs`,
   `zk_wire.rs`): on the duplex; `Standard128` digests 48 bytes (`D50`/`M50` to `D48`/`M48`, the
   proof's `digest_bytes`, the `ZKBF` wire version); `Everyday80` keeps 32.
-* `dsig-slab`: `slab.rs` `bind` writes the header of 2.3 (format word, context, descriptor
+* `dsig-slab`: `push_claims` (and the lattice wrappers') take the transcript and absorb the
+  count, points and values of what enters (9.5, the transcript review's finding 1), with the
+  regression `external_claim_points_are_bound_before_an_inside_opening`;
+  `slab.rs` `bind` writes the header of 2.3 (format word, context, descriptor
   words, layout words, program digest, public values, root); `claim_batch.rs` `bind_claims`
   absorbs the count and the values, not the points; the opening inside the proof aligns and
   binds nothing.
@@ -933,7 +950,7 @@ new format pass; only then the pinned artifacts below are regenerated.
 | `dsig-v2/lean/Dsig/Spine/BinPcsVerifyKatData.lean` (53 roots and proofs) | F | `DSIG_WRITE_BINPCS_KAT=1 cargo test -p dsig-binfield --lib -- pcs::verify_kat::binpcs_verify_kat_file_is_current`; the Lean verdicts by `lake exe dsig-kats` on bb2 |
 | `pcs_plan_rows.rs` and `Dsig/Spine/BinPcsShipped.lean` (rows unchanged, envelopes at 384) | F | `cargo run -p dsig-binfield --example binpcs_plan_table -- write` |
 | `zk_basefold_plan_rows.rs` and `Dsig/ConcreteSecurity/BinZkShipped.lean` | F | `cargo run -p dsig-binfield --example zk_basefold_plan_table -- write` |
-| Twist: `Dsig/Piop/TwistEndToEndChar2.lean:180-301`, `dsig-twist/src/tests.rs:443-461`, `PINNED_PROOF_DIGEST` (`tests.rs:425`) | F | the generator written before F (9.2) |
+| Twist: the `BEGIN/END generated by kat.rs` regions of `Dsig/Piop/TwistEndToEndChar2.lean` and `dsig-twist/src/tests.rs` (`katU` .. `katLaneEvals`, `val_eval`, `inc_eval2`, `PINNED_PROOF_DIGEST`) | F | `DSIG_WRITE_TWIST_KAT=1 cargo test -p dsig-twist --lib -- kat::twist_kat_regions_are_current` (`c6bde8f1`), then the Lean file on bb2 |
 | `panzk-zkvm/artifacts/sem_vm/book_digests.txt` (book digest at the commitment's width) | F | `SemVmBookDigest.emitBookDigests` (`sem-vm-artifacts` of `ZkvmEmit`) |
 | `vp_*.sembook` (22), `vp_*.qpplan` (11), `tx_*.txplan` (11), `tx_*.sembook` (7) | S2 | `emitQpArtifacts` (`SemVmQueryPhase.lean`), `emitTxArtifacts` (`SemVmTranscript.lean`) by `lake env lean --run` on bb2 (structure.md section 9 has the recipe) |
 | `digest50_climb.sembook` and its SHA-256 in `sem_vm.rs` | S2 | `panzk-zkvm-emit sem-vm-artifacts` |
@@ -1078,3 +1095,100 @@ no digest of the binary system).
     alignment in every inside-a-proof route). Its five pre-flip tests are planned for F; which
     are adopted and how each can fail is recorded when F is prepared. F is not pushed until the
     coordinator says the transcript review (`report-t1a-transcript.md`) is in.
+  * E3a landed `ef190c20`. The canopy encoding's deterministic test the review asked for landed
+    `147a50b2` (`pcs::tests::canopy_paths_match_merged_on_repeats_collapses_and_full_canopy`:
+    a repeat, a collapse after a fold, `c = h`, each refused at its path when one copy differs;
+    the merged encoding accepts the same honest openings at the same indices; a `cfg(test)` hook
+    in `draw_queries` replaces the drawn indices, the transcript still draws them).
+  * `dsig-compress` done by switch-d: `5220df07` (`dsig-lattice-pcs`'s openings generic over
+    `WordChannel`, the wrap, the bridge, `slab_circuit_slbz.rs`, tests, examples, and one
+    `LinearForm` impl in `dsig-piop`), `a89ad3da` (`labinius71.rs`); control ten of ten, gate,
+    and 17 of the crate's own proofs identical (`switch-d/own-before.txt`, `own-after2.txt`).
+    **Changes at F** from it: the 61-bit-packed ring71 roots and commitments, the 162-bit
+    `GF(2^162)` slices, the signed parities and the bridge's 34-bit counts are header byte
+    strings now (a word encoding would move bytes); `outer_lab.rs:913` (a `u32` round and a `u8`
+    nonce in one record), `labinius71.rs:1871` (the row index as 4 bytes), the ring71 samplers'
+    `(domain, label)` absorbs (`ring71.rs:882, 953, 1019, 1027`); six empty separators in
+    `labinius71.rs` are `absorb_words(label, &[])`, which absorb nothing after F (decide at F
+    whether a zero word is wanted there; nothing follows from them today but the label).
+  * The Twist generator, switch-f, `c6bde8f1`: `dsig-twist/src/kat.rs`; reproduces both files
+    byte for byte; the honest replay is tied to the verifier (equal next draw, claim points are
+    segments of `katU`, the mutated proof refused with `MainSumcheck`); teeth shown. switch-f
+    noted `check_lean_spec_lock.py --check` failing on `BinPcsVerify.lean`,
+    `BinPcsVerifySound.lean` and `SemVmRefine.lean` at the time (other lanes' changes; the gate's
+    spec-lock line passed on its overlays).
+  * E1g landed `05045a4f`: `BinTranscript` has no `absorb`, `inner`, `inner_mut`, `next_u64`; the
+    50-byte re-exports of `dsig-binfield/src/merkle.rs` are gone (`bin_hash_leaves` for
+    `zk_pcs.rs`); `twist.rs:573` an `absorb_header` with today's bytes; the whole workspace
+    checks on hbox.
+  * Not changed in E, nothing to do at F: `dsig-binfield/src/zk_wire.rs` (the hiding proofs'
+    codec) already writes 8-byte counts and its digests through the alias.
+* 2026-12-12, the outside review of the transcript (`docs/review/2026-12-12-astra/report-t1a-transcript.md`,
+  read at `117398aa`). **Finding 1 reproduced by reading** the code at `05045a4f`:
+  `SlabProver::push_claims` / `SlabVerifier::push_claims` (`dsig-slab/src/slab.rs`) take any
+  `(z, v)` of the right length and absorb nothing; `dsig-slab/tests/slab.rs`
+  (`the_opening_batches_its_claims_and_rejects_what_does_not_hold`) pushes points drawn from an
+  RNG; today they are bound only by `claim_batch::bind_claims` (points and values, two claims or
+  more, or a tiled layout) and, for one claim on a plain layout, by `bind_pcs_statement`. F as
+  planned removed both, so it must not ship as planned. wire.md 2.3 and 2.5 are corrected above.
+  **Decision (lane-switch): a claim from outside is bound where it enters.** At F,
+  `push_claims` takes the transcript and absorbs the count, each point and each value before
+  returning (the slab's two, and the lattice wrappers' four: `dsig-compress/src/wrap.rs`
+  `push_claims` of the prover and the verifier, `labinius71.rs` at the two pairs); coprocessor
+  claims (`run`) keep the values-only rule of the claim batch. It holds by construction: the
+  only way a claim reaches the slab other than `run` is `push_claims`, and it cannot be called
+  without the transcript. (The other choice, a claim type only transcript code can make, would
+  need every external caller to change what it computes; the external claims are legitimately
+  external: an anchor, a batch reduction's output, a test's points.) Not in E: the absorb moves
+  bytes. With F: the review's regression `external_claim_points_are_bound_before_an_inside_opening`
+  in `dsig-slab/tests/slab.rs`, shown to fail with the absorb removed.
+  **Audit: every other entry by which a claim, a weight, an index or a shape reaches the batch or
+  an opening without a coprocessor's transcript**, with what binds it after F:
+  * `take_claims` then `push_claims` (a caller's own batch reduction): the reduced claims are
+    absorbed again on entry. Sound, a few words dearer.
+  * The word claim (`WordClaim`, indices and coefficients): reaches only the bare entry points
+    (`open_with_words`, `open_with_coins`, `verify_with_words`; callers `pcs_uniform.rs`,
+    `pcs_fiber_pads.rs` tests, `examples/zk_opening_profile.rs`); the bound entry points of E3a
+    take no word claim. Bare binding absorbs the term count, each index and coefficient, the
+    value (2.3). Unchanged at F; if the uniform plan moves inside a proof (hiding.md 8 item 5)
+    it gets a bound variant only with its terms absorbed or verifier-derived.
+  * The hiding mode's linear queries (`zk_ligero.rs` `bind_trace_statement`, `zk_basefold.rs`
+    analogue): the slab's queries are reconstructed by the verifier (`hidden.rs` `Recorder`),
+    the public trace openings bind parameters, root, point, value and every query's term count,
+    slot, coefficient and value. **F keeps that binding** (it changes the hiding openings' digests
+    and wire version only), so no pre-bound hiding entry point is introduced and nothing becomes
+    unbound; dropping the rebinding later needs the bare/pre-bound split first.
+  * Twist's boundary openings (`dsig-twist/src/umem.rs` through `pcs` and `zk_bitpcs`; the
+    slab's `boundary_opening_transcript`, a fresh transcript): bare, full binding kept.
+  * The BitZ bridge and the ring-switch seam (`bitz_bridge.rs` mask and data openings,
+    `seam.rs`): bare `pcs::open`/`verify`, full binding kept; the bridge absorbs its external
+    prime claim before its messages.
+  * Keccak GKR's boundary statement: a header item at F (above).
+  * The `sem_vm` verifier program's opening (`SlabVerifier::opening_claims`, then the bare
+    `pcs::verify` the program models): bare until S2; S2 must route it like the slab's.
+  * Coprocessor claims (`run`): points derived from challenges and the layout (the review
+    followed every slab coprocessor and found none taking a point from the proof).
+  The hold on F is lifted with this in it (coordinator).
+* 2026-12-12, E3b by switch-e: `a39014d9` (`dsig_slab::wiring::codec` deleted; every slab
+  coprocessor, sheetpan's six proof modules and `panzk-xorand` on `dsig_binfield::wire`),
+  `2296368d` (`SPO2`, `ClaimBatchProof`, `SLP1`/`SLB1`), `a2d981c9` (Keccak GKR's three proofs;
+  the variant tag and the one-byte `log_instances` are `flag`s: accepted), `15069a1a` (Twist's
+  three proofs), `d1932dc4` (sheetpan's `SSP1`, `SSA1`); each with the control ten of ten, the
+  crate's own proof digests identical before and after, the gate. Left hand-written, edited
+  directly at F: `dsig-slab/src/zk.rs` (`ZKO2`, `ZKB1`: an `Everyday80` root of 32 bytes beside
+  the hiding tail's own encoder) and `dsig-twist/src/params.rs` `UmemRoot`/`UmemBoundary` (a tag
+  byte and a 32- or 50-byte root; F makes them `D48`, tag 48). `dsig-ring-switch` has no proof
+  serializer; `dsig-agg`'s encoders write statement and hint bytes, not proof bytes.
+* **The verdict baseline** (9.1), origin/main `a3b8d65d` (E complete but E3b's last commit),
+  hbox, release: `/private/tmp/claude-501/s/490505705692/scratchpad/lane-switch/verdicts.sh`, 280
+  named tests (`verdicts/base-names.txt` beside it; the log `verdicts/base-a3b8d65d.log`): 273
+  ok, 6 ignored by their own attributes (measurements), 1 failing:
+  `dsig-slab` `word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks`
+  (its `bad_id_arg` case), which fails the same at `5220df07`, before E3b: not this lane's, not
+  in the gate. After F the same script must give the same names with the same verdicts, with
+  the known answers regenerated; the 51 known-answer verdicts are inside
+  `pcs::verify_kat::binpcs_verify_kat_file_is_current` (counted in the data file's verdicts).
+* **The expansion is complete** with this: E1 (a-g), E2, E3 (a, b; two serializers left for F
+  above), E4 (Rust, Lean, the canopy test on chosen queries), the Twist generator, the verdict
+  baseline. Next: F, as 9.3 says, with the transcript review's fix (push_claims binds what
+  enters) and the header review's conditions in it.
