@@ -2,8 +2,9 @@
 //! recorder shared identically between `StepVk::build()` and `synthesize_step_witness()`.
 
 use dsig_binfield::pcs::{BinCommitment, BinPcsParams, BinPcsProof, TreeOpening};
-use dsig_binfield::{BinExt, BinTarget, GF2_64};
-use dsig_field::keccak::{Digest, hash_node};
+use dsig_binfield::merkle::bin_hash_node;
+use dsig_binfield::{BinDigest, BinExt, BinTarget, GF2_64};
+use dsig_field::keccak::Digest;
 use dsig_keccak_gkr::{GkrProof, Variant};
 use dsig_slab::self_shout::{SelfShoutCo, SelfShoutProof, ShoutDigitBase};
 use dsig_slab::word_ops::{SimdWordAndProof, WordSystem};
@@ -199,7 +200,7 @@ pub struct ParentProofInput {
     pub canopy: SelfShoutProof,
     pub unified: UnifiedStepProof,
     /// Untrusted depth-`CANOPY_DEPTH` (`256` digests each) canopy nodes for Stage 0 and Stage 1.
-    pub canopies: [Vec<Digest>; 2],
+    pub canopies: [Vec<BinDigest>; 2],
 }
 
 /// Segment IDs of the fixed `bit_vars = 26` `SpineStep` layout (`16,368 / 16,384` eqv lanes).
@@ -965,23 +966,23 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
     let zero_leaf0 = dsig_binfield::merkle::hash_leaf_gf64(&[GF2_64::ZERO; 64]);
     let mut h0 = zero_leaf0;
     for _ in 0..STEP_MERKLE0_LEVELS {
-        h0 = hash_node(&h0, &h0);
+        h0 = bin_hash_node(&h0, &h0);
     }
     let canopy0 = vec![h0; CANOPY_LEAVES];
     let mut root0 = h0;
     for _ in 0..CANOPY_DEPTH {
-        root0 = hash_node(&root0, &root0);
+        root0 = bin_hash_node(&root0, &root0);
     }
 
     let zero_leaf1 = dsig_binfield::merkle::hash_leaf_ext(&[BinExt::ZERO; 16]);
     let mut h1 = zero_leaf1;
     for _ in 0..STEP_MERKLE1_LEVELS {
-        h1 = hash_node(&h1, &h1);
+        h1 = bin_hash_node(&h1, &h1);
     }
     let canopy1 = vec![h1; CANOPY_LEAVES];
     let mut root1 = h1;
     for _ in 0..CANOPY_DEPTH {
-        root1 = hash_node(&root1, &root1);
+        root1 = bin_hash_node(&root1, &root1);
     }
 
     let mut gkr_bytes = vec![0u8; GkrProof::encoded_len(Variant::TurboShake12, STEP_KECCAK_INSTANCES)];

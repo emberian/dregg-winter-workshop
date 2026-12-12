@@ -2197,7 +2197,7 @@ mod tests {
                     msgs.push(msg);
                 }
                 let mut tv = BinTranscript::new(b"hd");
-                let (chals, fin) = verify_rounds(tv.inner_mut(), b"r", init, &msgs, rounds, deg).unwrap();
+                let (chals, fin) = verify_rounds(&mut tv, b"r", init, &msgs, rounds, deg).unwrap();
                 assert_eq!(fin, cur);
                 (init, msgs, chals, fin)
             };

@@ -623,7 +623,7 @@ impl RingFrobGkrSpec {
                 claim ^= gp * v;
                 gp *= gamma;
             }
-            let (next_r, f_d) = verify_rounds(t.inner_mut(), LABEL_RF_LAYER, claim, &lp.rounds, RF_I_VARS, 3)?;
+            let (next_r, f_d) = verify_rounds(t, LABEL_RF_LAYER, claim, &lp.rounds, RF_I_VARS, 3)?;
             t.absorb_ext(LABEL_RF_LAYER_FIN, &lp.finals);
 
             let mut rhs_inner = BinExt::ZERO;

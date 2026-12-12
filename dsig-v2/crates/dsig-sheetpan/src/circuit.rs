@@ -5,11 +5,11 @@
 
 use std::collections::BTreeMap;
 
-use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
+use dsig_binfield::merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
 use dsig_binfield::pcs::{BinPcsParams, OpenedFibers, Subspaces, powers_alpha};
-use dsig_binfield::{BinExt, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, GF2_64};
 use dsig_field::keccak::{
-    DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_RECEIPT_CHAIN, Digest, hash_node, keccak_p,
+    DIGEST_BYTES, DOMAIN_GATE_TABLE, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_RECEIPT_CHAIN, Digest, hash_node, keccak_p,
 };
 use dsig_slab::self_shout::SelfShoutCo;
 use dsig_slab::word_ops::{ShiftOp, WordSystem};
@@ -136,7 +136,10 @@ pub fn hash_prog_words(words: &[u64]) -> Digest {
     out
 }
 
-/// Pack a 50-byte `left` and 50-byte `right` digest into a 17-word `hash_node` Keccak rate input.
+/// Pack a `left` and a `right` digest, seven words each (word 6 holds bytes 48 and 49), into the
+/// 17-word Keccak rate input of the node hash. One circuit layout serves two widths that are both
+/// 50 bytes today: the parent's Merkle nodes ([`BIN_DIGEST_BYTES`], [`bin_hash_node`]) and the
+/// step key `hash_node(spec_digest, prog_digest)` ([`DIGEST_BYTES`]).
 #[inline]
 fn pack_hash_node_input(left: &[u64; 7], right: &[u64; 7]) -> [u64; 25] {
     let mut st = [0u64; 25];
@@ -306,14 +309,14 @@ impl StepVk {
         let geom = build_vm_geometry(&segs, &slots);
 
         // 1. Replay the dummy parent transcript to capture exact static `(t_abs, t_refill, refills, const_runs, witness_spans, squeeze_dst_spans)`.
-        let dummy_parent = build_genesis_dummy_parent([0u8; 50]);
+        let dummy_parent = build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
         let trace = record_parent_transcript(
             &layout,
             &segs,
             &pcs_params,
             &batch_sys,
             &slots,
-            &[0u8; 50],
+            &[0u8; DIGEST_BYTES],
             &dummy_parent,
         )
         .expect("dummy parent transcript");
@@ -3367,7 +3370,7 @@ fn compute_uni_inner_init(
 fn extract_stage0_openings(
     parent: &ParentProofInput,
     pos0s: &[usize],
-) -> Result<(Vec<[GF2_64; 64]>, Vec<[Digest; STEP_MERKLE0_LEVELS]>), StepError> {
+) -> Result<(Vec<[GF2_64; 64]>, Vec<[BinDigest; STEP_MERKLE0_LEVELS]>), StepError> {
     if parent.opening.pcs.openings.len() < 2 {
         return Err(StepError::BadParent("missing PCS openings"));
     }
@@ -3375,10 +3378,10 @@ fn extract_stage0_openings(
     // Genesis dummy parent has 1 zero fiber & empty siblings -> fill canonical zero-tree paths!
     if op.siblings.is_empty() && op.base_fibers.len() == 64 && op.base_fibers.iter().all(|&x| x == GF2_64::ZERO) {
         let mut h = hash_leaf_gf64(&[GF2_64::ZERO; 64]);
-        let mut zero_sibs = [[0u8; 50]; STEP_MERKLE0_LEVELS];
+        let mut zero_sibs = [[0u8; BIN_DIGEST_BYTES]; STEP_MERKLE0_LEVELS];
         for s in &mut zero_sibs {
             *s = h;
-            h = hash_node(&h, &h);
+            h = bin_hash_node(&h, &h);
         }
         return Ok((vec![[GF2_64::ZERO; 64]; pos0s.len()], vec![zero_sibs; pos0s.len()]));
     }
@@ -3390,7 +3393,7 @@ fn extract_stage0_openings(
         return Err(StepError::BadParent("Stage 0 base_fibers length mismatch"));
     }
     let mut fiber_map: BTreeMap<usize, [GF2_64; 64]> = BTreeMap::new();
-    let mut leaf_hashes: BTreeMap<usize, Digest> = BTreeMap::new();
+    let mut leaf_hashes: BTreeMap<usize, BinDigest> = BTreeMap::new();
     for (idx, &pos) in unique.iter().enumerate() {
         let fib: [GF2_64; 64] = op.base_fibers[idx * 64..(idx + 1) * 64].try_into().unwrap();
         leaf_hashes.insert(pos, hash_leaf_gf64(&fib));
@@ -3417,14 +3420,14 @@ fn extract_stage1_openings(
     pos0s: &[usize],
     pos1s: &[usize],
     fold_challenges: &[(BinExt, BinExt)],
-) -> Result<(Vec<[BinExt; 16]>, Vec<[Digest; STEP_MERKLE1_LEVELS]>), StepError> {
+) -> Result<(Vec<[BinExt; 16]>, Vec<[BinDigest; STEP_MERKLE1_LEVELS]>), StepError> {
     let op = &parent.opening.pcs.openings[1];
     if op.siblings.is_empty() && op.ext_fibers.len() == 16 && op.ext_fibers.iter().all(|&x| x == BinExt::ZERO) {
         let mut h = hash_leaf_ext(&[BinExt::ZERO; 16]);
-        let mut zero_sibs = [[0u8; 50]; STEP_MERKLE1_LEVELS];
+        let mut zero_sibs = [[0u8; BIN_DIGEST_BYTES]; STEP_MERKLE1_LEVELS];
         for s in &mut zero_sibs {
             *s = h;
-            h = hash_node(&h, &h);
+            h = bin_hash_node(&h, &h);
         }
         return Ok((vec![[BinExt::ZERO; 16]; pos1s.len()], vec![zero_sibs; pos1s.len()]));
     }
@@ -3443,7 +3446,7 @@ fn extract_stage1_openings(
         return Err(StepError::BadParent("Stage 1 fiber indices"));
     }
     let mut fiber_map: BTreeMap<usize, [BinExt; 16]> = BTreeMap::new();
-    let mut leaf_hashes: BTreeMap<usize, Digest> = BTreeMap::new();
+    let mut leaf_hashes: BTreeMap<usize, BinDigest> = BTreeMap::new();
     for (&pos, fib) in unique.iter().zip(stage1.fibers.chunks_exact(16)) {
         let fib: [BinExt; 16] = fib.try_into().unwrap();
         leaf_hashes.insert(pos, hash_leaf_ext(&fib));
@@ -3462,17 +3465,17 @@ fn extract_stage1_openings(
 /// Replay `dsig_binfield::merkle::root_from_opening` level-by-level, returning `sib_map[lvl][node_idx] = sibling_digest`
 /// for `lvl in 0..keep_levels`!
 fn reconstruct_octopus_siblings(
-    leaf_hashes: &BTreeMap<usize, Digest>,
-    siblings: &[Digest],
+    leaf_hashes: &BTreeMap<usize, BinDigest>,
+    siblings: &[BinDigest],
     height: usize,
     keep_levels: usize,
-) -> Result<Vec<BTreeMap<usize, Digest>>, StepError> {
-    let mut layer: Vec<(usize, Digest)> = leaf_hashes.iter().map(|(&idx, &d)| (idx, d)).collect();
+) -> Result<Vec<BTreeMap<usize, BinDigest>>, StepError> {
+    let mut layer: Vec<(usize, BinDigest)> = leaf_hashes.iter().map(|(&idx, &d)| (idx, d)).collect();
     let mut sib_cursor = 0usize;
     let mut out = vec![BTreeMap::new(); keep_levels];
 
     for lvl in 0..height {
-        let mut next: Vec<(usize, Digest)> = Vec::with_capacity(layer.len());
+        let mut next: Vec<(usize, BinDigest)> = Vec::with_capacity(layer.len());
         let mut i = 0usize;
         while i < layer.len() {
             let (idx, d) = layer[i];
@@ -3498,7 +3501,7 @@ fn reconstruct_octopus_siblings(
                 if (idx & 1) == 0 { (d, sd, sd) } else { (sd, d, sd) }
             };
             let _ = sib_d;
-            next.push((idx >> 1, hash_node(&left, &right)));
+            next.push((idx >> 1, bin_hash_node(&left, &right)));
         }
         layer = next;
     }
@@ -3548,9 +3551,9 @@ mod tests {
         let slots = ParentSlots::build();
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
-        let dummy_parent = build_genesis_dummy_parent([0u8; 50]);
+        let dummy_parent = build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
         let trace = record_parent_transcript(
-            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; 50], &dummy_parent,
+            &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent,
         ).unwrap();
         let t_abs = trace.recorded.absorb_inputs.len();
         let t_refill = trace.recorded.squeeze_inputs.len();

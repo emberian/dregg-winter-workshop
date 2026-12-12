@@ -5,9 +5,8 @@
 //! the chain root on the step's Keccak coprocessor, and each step re-hashes the blocks behind
 //! `prev_state` and `genesis_state` to carry the last nullifier, balance, asset and anchor era.
 
-use dsig_binfield::BinTranscript;
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTranscript};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
-use dsig_field::keccak::{DIGEST_BYTES, Digest};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
 use dsig_slab::self_shout::SelfShoutProof;
@@ -42,7 +41,7 @@ pub struct SheetpanStepProof {
     pub unified: UnifiedStepProof,
     /// Stage 0 and Stage 1 Top-`8` Merkle canopy leaves (`256` digests each) used when proving the
     /// next recursive step.
-    pub canopies: [Vec<Digest>; 2],
+    pub canopies: [Vec<BinDigest>; 2],
 }
 
 impl SheetpanStepProof {
@@ -79,7 +78,7 @@ impl SheetpanStepProof {
         let keccak_b = self.keccak.to_bytes();
         let canopy_b = self.canopy.to_bytes();
         let unified_b = self.unified.to_bytes();
-        let canopy_bytes = (self.canopies[0].len() + self.canopies[1].len()) * DIGEST_BYTES;
+        let canopy_bytes = (self.canopies[0].len() + self.canopies[1].len()) * BIN_DIGEST_BYTES;
         let mut out = Vec::with_capacity(
             SHEETPAN_STEP_MAGIC.len()
                 + STEP_STMT_BYTES
@@ -132,7 +131,7 @@ impl SheetpanStepProof {
         let canopy = SelfShoutProof::from_bytes(&take_blob(&mut rest)?)?;
         let unified = UnifiedStepProof::from_bytes(&take_blob(&mut rest)?)?;
 
-        let take_canopy = |r: &mut &[u8]| -> Option<Vec<Digest>> {
+        let take_canopy = |r: &mut &[u8]| -> Option<Vec<BinDigest>> {
             let (len_b, mut tail) = r.split_at_checked(4)?;
             let n = u32::from_le_bytes(len_b.try_into().ok()?) as usize;
             if n > 4096 {
@@ -140,7 +139,7 @@ impl SheetpanStepProof {
             }
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
-                let (d_b, tail2) = tail.split_at_checked(DIGEST_BYTES)?;
+                let (d_b, tail2) = tail.split_at_checked(BIN_DIGEST_BYTES)?;
                 out.push(d_b.try_into().ok()?);
                 tail = tail2;
             }

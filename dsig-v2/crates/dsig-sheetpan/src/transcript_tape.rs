@@ -2010,17 +2010,17 @@ mod tests {
         for (i, &b) in stmt.iter().enumerate() {
             words[wit_start + i / 8] |= (b as u64) << (8 * (i % 8));
         }
-        real_t.absorb(b"stmt", &stmt);
+        real_t.absorb_header(b"stmt", &stmt);
         rec.absorb_witness_raw(b"stmt", wit_seg, 0, &stmt);
 
-        let root: [u8; 50] = core::array::from_fn(|i| (i * 13 + 7) as u8);
+        let root: dsig_binfield::BinDigest = core::array::from_fn(|i| (i * 13 + 7) as u8);
         for (i, &b) in root.iter().enumerate() {
             words[wit_start + 32 + i / 8] |= (b as u64) << (8 * (i % 8));
         }
         real_t.absorb_digest(b"root", &root);
         rec.absorb_witness_raw(b"root", wit_seg, 32, &root);
 
-        real_t.absorb(b"const", b"hello-constant");
+        real_t.absorb_header(b"const", b"hello-constant");
         rec.absorb_const(b"const", b"hello-constant");
 
         // Squeeze 3 challenges immediately (crosses refill!)

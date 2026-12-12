@@ -698,8 +698,8 @@ mod tests {
         let mut t = BinTranscript::new(b"kgkr");
         dsig_keccak_gkr::verify(Variant::TurboShake12, instances, b"st", &proof, &mut t.clone()).expect("honest proof");
         let log = instances.trailing_zeros() as usize;
-        t.absorb(b"keccak-bin-gkr/params", &[1u8, log as u8]);
-        t.absorb(b"keccak-bin-gkr/statement-boundary", b"st");
+        t.absorb_small(b"keccak-bin-gkr/params", &[1u8, log as u8]);
+        t.absorb_header(b"keccak-bin-gkr/statement-boundary", b"st");
         let r0 = t.challenge_exts(11 + log);
         t.absorb_ext(b"keccak-gkr/top", proof.top());
         Fixture {
