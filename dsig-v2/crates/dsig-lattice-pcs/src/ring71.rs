@@ -33,7 +33,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use dsig_field::fp::{Fp, P};
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 /// Degree of `Phi_71`: coefficients per ring element.
 pub const DEG71: usize = 70;
@@ -866,20 +866,28 @@ pub fn dot71(a: &[Ring71Ntt], b: &[Ring71Ntt]) -> Ring71Coeff {
     dot71_acc(a, b).reduce()
 }
 
+/// The low `bits` bits of one drawn word (`0 < bits < 64`): `Transcript::challenge_index` on any
+/// [`WordChannel`].
+#[inline]
+fn draw_bits<T: WordChannel>(tr: &mut T, bits: usize) -> usize {
+    debug_assert!(bits > 0 && bits < 64);
+    (tr.draw_word() & ((1u64 << bits) - 1)) as usize
+}
+
 /// A challenge with exactly `weight` nonzero coefficients, each in `{-2, -1, 1, 2}`, uniform over
 /// the `C(70, weight) 4^weight` such elements. Positions are drawn without replacement (7 bits,
 /// rejected above 69 or repeated), values from 2 bits each.
-pub fn sample_challenge71(tr: &mut Transcript, domain: &[u8], label: &[u8], weight: usize) -> Ring71Coeff {
+pub fn sample_challenge71<T: WordChannel>(tr: &mut T, domain: &[u8], label: &[u8], weight: usize) -> Ring71Coeff {
     assert!(weight <= DEG71);
-    tr.absorb(domain, label);
+    tr.absorb_bytes(domain, label);
     let mut coeffs = [0i64; DEG71];
     let mut placed = 0;
     while placed < weight {
-        let pos = tr.challenge_index(7);
+        let pos = draw_bits(tr, 7);
         if pos >= DEG71 || coeffs[pos] != 0 {
             continue;
         }
-        let v = tr.challenge_index(2) as i64;
+        let v = draw_bits(tr, 2) as i64;
         coeffs[pos] = [1, -1, 2, -2][v as usize];
         placed += 1;
     }
@@ -934,52 +942,52 @@ pub const CHAL71_MAX_TRIALS: u8 = 64;
 pub const CHAL71_STD128_MAX_TRIALS: u8 = 32;
 
 /// Sample uniformly from `C_{t1, t2}` (`t1` entries in `{-1, +1}`, `t2` entries in `{-2, +2}`).
-pub fn sample_chal71_split(
-    tr: &mut Transcript,
+pub fn sample_chal71_split<T: WordChannel>(
+    tr: &mut T,
     domain: &[u8],
     label: &[u8],
     t1: usize,
     t2: usize,
 ) -> Ring71Coeff {
     assert!(t1 + t2 <= DEG71);
-    tr.absorb(domain, label);
+    tr.absorb_bytes(domain, label);
     let mut coeffs = [0i64; DEG71];
     let mut placed = 0;
     while placed < t1 {
-        let pos = tr.challenge_index(7);
+        let pos = draw_bits(tr, 7);
         if pos >= DEG71 || coeffs[pos] != 0 {
             continue;
         }
-        coeffs[pos] = if tr.challenge_index(1) == 0 { 1 } else { -1 };
+        coeffs[pos] = if draw_bits(tr, 1) == 0 { 1 } else { -1 };
         placed += 1;
     }
     let mut placed2 = 0;
     while placed2 < t2 {
-        let pos = tr.challenge_index(7);
+        let pos = draw_bits(tr, 7);
         if pos >= DEG71 || coeffs[pos] != 0 {
             continue;
         }
-        coeffs[pos] = if tr.challenge_index(1) == 0 { 2 } else { -2 };
+        coeffs[pos] = if draw_bits(tr, 1) == 0 { 2 } else { -2 };
         placed2 += 1;
     }
     Ring71Coeff::from_signed(&coeffs)
 }
 
 /// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
-pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+pub fn sample_chal71_28_9<T: WordChannel>(tr: &mut T, domain: &[u8], label: &[u8]) -> Ring71Coeff {
     sample_chal71_split(tr, domain, label, CHAL71_T1, CHAL71_T2)
 }
 
 /// Sample uniformly from `C_{30, 11}` (`30` entries in `{-1, +1}`, `11` entries in `{-2, +2}`),
 /// the [`SecurityTier::Standard128`] fold challenge set (`2 * 32 / |C_{30, 11}| = 2^-131.69` per round).
-pub fn sample_chal71_30_11(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+pub fn sample_chal71_30_11<T: WordChannel>(tr: &mut T, domain: &[u8], label: &[u8]) -> Ring71Coeff {
     sample_chal71_split(tr, domain, label, CHAL71_STD128_T1, CHAL71_STD128_T2)
 }
 
 /// Sample uniformly from the tier-appropriate `Ring71` short challenge set (`C_{28, 9}` for
 /// `Everyday80`, `C_{30, 11}` for `Standard128`).
-pub fn sample_chal71_for_tier(
-    tr: &mut Transcript,
+pub fn sample_chal71_for_tier<T: WordChannel>(
+    tr: &mut T,
     domain: &[u8],
     label: &[u8],
     tier: SecurityTier,
@@ -1007,17 +1015,17 @@ pub const TIER_WEIGHT71: usize = 32;
 pub const FOLD_WEIGHT71: usize = 34;
 
 /// A uniform element (70 independent uniform coefficients), for batching linear constraints.
-pub fn sample_uniform71(tr: &mut Transcript, label: &[u8]) -> Ring71Coeff {
-    tr.absorb(b"ring71/uniform", label);
-    Ring71Coeff(core::array::from_fn(|_| tr.challenge_fp()))
+pub fn sample_uniform71<T: WordChannel>(tr: &mut T, label: &[u8]) -> Ring71Coeff {
+    tr.absorb_bytes(b"ring71/uniform", label);
+    Ring71Coeff(core::array::from_fn(|_| tr.challenge::<Fp>()))
 }
 
 /// A uniform degree-2 element `g[0] + g[1] X + g[2] X^2` in `GF(p61^70)`:
 /// `|S_3| = p61^3 ~ 2^182.97`, giving `<= 2^-182.97` batching error while multiplying any
 /// `Ring71Coeff` directly in coefficient domain without an NTT.
-pub fn sample_deg2_71(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> [Fp; 3] {
-    tr.absorb(domain, label);
-    [tr.challenge_fp(), tr.challenge_fp(), tr.challenge_fp()]
+pub fn sample_deg2_71<T: WordChannel>(tr: &mut T, domain: &[u8], label: &[u8]) -> [Fp; 3] {
+    tr.absorb_bytes(domain, label);
+    [tr.challenge::<Fp>(), tr.challenge::<Fp>(), tr.challenge::<Fp>()]
 }
 
 /// Accumulate `(g[0] + g[1] X + g[2] X^2) * c (mod Phi_71)` into `acc` (exact in `u128` for up
@@ -1497,6 +1505,7 @@ const _: () = assert!(P % IDX71 as u64 != 1);
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use dsig_field::rng::SplitMix64;
+    use dsig_field::transcript::Transcript;
 
     use super::*;
 

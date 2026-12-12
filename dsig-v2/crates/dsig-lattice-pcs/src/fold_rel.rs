@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 use crate::commit::AkitaCommitment;
 use crate::outer_lab::ExtraTrace;
@@ -105,13 +105,13 @@ pub fn build_eval_duals(
 /// 1. `sum_{i < m, s < 3} psi_t^(3i + s) Tr(G_{b_v}(g_v[i, s])) == sum_{i, s} psi_t^(3i + s) <theta_s, U[i]>`
 /// 2. If `mask_claim` is present:
 ///    `sum_{idx < mask_counts} <phi_m_t, eta_powers[idx]> * G_{b_m}(g_m[idx]) == <phi_m_t, mask_eval>`.
-pub fn build_round0_extra_traces(
+pub fn build_round0_extra_traces<T: WordChannel>(
     params: &AkitaParams,
     kind: ColumnKind,
     row_evals: &[Ext5],
     thetas: &[[Fp; 5]; 3],
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Vec<ExtraTrace> {
     let s = &params.shape;
     let gw = kind.limb_count();
@@ -123,7 +123,7 @@ pub fn build_round0_extra_traces(
     let mut out = Vec::with_capacity(2);
 
     // 1. Trace check on `g_v`: `Tr(G(g_v[i, s])) == <theta_s, U[i]>` for all `i < m, s < 3`.
-    let psis: [Fp; JL_COPIES] = core::array::from_fn(|_| tr.challenge_fp());
+    let psis: [Fp; JL_COPIES] = core::array::from_fn(|_| tr.challenge::<Fp>());
     let radix_v = radix_vec(s.b_v, s.d_v);
     let fp70 = Fp::new(70);
     let mut weights_v: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; s.len_gv() * DEG71]);
@@ -159,7 +159,7 @@ pub fn build_round0_extra_traces(
     //    `sum_{idx} <phi_m_t, eta_powers[idx]> * G(g_m[idx]) == <phi_m_t, mask_eval>`.
     if let Some(mc) = mask_claim {
         assert_eq!(mc.eta_powers.len(), s.mask_counts);
-        let phis: [[Fp; 5]; JL_COPIES] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
+        let phis: [[Fp; 5]; JL_COPIES] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
         let radix_m = radix_vec(s.b_m, s.d_m);
         let mut weights_m: [Vec<Fp>; JL_COPIES] = core::array::from_fn(|_| vec![Fp::ZERO; s.len_gm() * DEG71]);
         let mut targets_m = [Fp::ZERO; JL_COPIES];

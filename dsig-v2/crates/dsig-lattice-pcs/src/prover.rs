@@ -7,7 +7,7 @@ use dsig_field::ext5::{EXT_BYTES, Ext5};
 use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 use crate::commit::{AkitaCommitment, AkitaMaskedProverState, AkitaProverState};
 use crate::fold_rel::{
@@ -57,58 +57,58 @@ impl AkitaProof {
 }
 
 /// Binds the public parameters, column kind, commitment, and point.
-pub(crate) fn absorb_open_header(
-    tr: &mut Transcript,
+pub(crate) fn absorb_open_header<T: WordChannel>(
+    tr: &mut T,
     params: &AkitaParams,
     kind: ColumnKind,
     root: &AkitaCommitment,
     point: &[Ext5],
 ) {
-    tr.absorb(b"akita71/params", &params.transcript_descriptor());
-    tr.absorb(b"akita71/kind", &[kind.tag()]);
-    tr.absorb(b"akita71/root", &root.to_wire_bytes());
-    tr.absorb_ext(b"akita71/point", point);
+    tr.absorb_bytes(b"akita71/params", &params.transcript_descriptor());
+    tr.absorb_bytes(b"akita71/kind", &[kind.tag()]);
+    tr.absorb_bytes(b"akita71/root", &root.to_wire_bytes());
+    tr.absorb_field(b"akita71/point", point);
 }
 
 /// A public multilinear weight function. Its transcript encoding must determine every weight.
 /// Structured forms may encode their defining parameters and evaluate without expanding a table.
 pub trait LinearForm {
     fn num_weights(&self) -> usize;
-    fn absorb(&self, tr: &mut Transcript);
+    fn absorb<T: WordChannel>(&self, tr: &mut T);
     fn weights(&self) -> Vec<Ext5>;
     fn weight_at(&self, z: &[Ext5]) -> Ext5;
 }
 
 impl LinearForm for [Ext5] {
     fn num_weights(&self) -> usize { self.len() }
-    fn absorb(&self, tr: &mut Transcript) { tr.absorb_ext(b"akita71/dense-weights", self); }
+    fn absorb<T: WordChannel>(&self, tr: &mut T) { tr.absorb_field(b"akita71/dense-weights", self); }
     fn weights(&self) -> Vec<Ext5> { self.to_vec() }
     fn weight_at(&self, z: &[Ext5]) -> Ext5 { dsig_field::poly::mle_eval(self, z) }
 }
 
 /// Binds the public parameters, column kind, and commitment for a linear-form opening.
-pub(crate) fn absorb_linear_header(
-    tr: &mut Transcript,
+pub(crate) fn absorb_linear_header<T: WordChannel>(
+    tr: &mut T,
     params: &AkitaParams,
     kind: ColumnKind,
     root: &AkitaCommitment,
     form: &(impl LinearForm + ?Sized),
     mask: Option<BridgeMaskClaim<'_>>,
 ) {
-    tr.absorb(b"akita71/params", &params.transcript_descriptor());
-    tr.absorb(b"akita71/kind", &[kind.tag()]);
-    tr.absorb(b"akita71/root", &root.to_wire_bytes());
-    tr.absorb(b"akita71/linear-form/v2", &[]);
+    tr.absorb_bytes(b"akita71/params", &params.transcript_descriptor());
+    tr.absorb_bytes(b"akita71/kind", &[kind.tag()]);
+    tr.absorb_bytes(b"akita71/root", &root.to_wire_bytes());
+    tr.absorb_bytes(b"akita71/linear-form/v2", &[]);
     form.absorb(tr);
     if let Some(mask) = mask {
-        tr.absorb_ext(b"akita71/mask-weights", mask.eta_powers);
-        tr.absorb_ext(b"akita71/mask-value", &[mask.mask_eval]);
+        tr.absorb_field(b"akita71/mask-weights", mask.eta_powers);
+        tr.absorb_field(b"akita71/mask-value", &[mask.mask_eval]);
     }
 }
 
 /// Opening-sumcheck coefficients, drawn after the evaluation and weight claims are absorbed.
-pub(crate) fn sample_opening_terms(
-    tr: &mut Transcript,
+pub(crate) fn sample_opening_terms<T: WordChannel>(
+    tr: &mut T,
     kind: ColumnKind,
     num_vars: usize,
 ) -> (OpeningTerms, Vec<Ext5>) {
@@ -118,28 +118,28 @@ pub(crate) fn sample_opening_terms(
             Vec::new(),
         ),
         ColumnKind::Bit | ColumnKind::Ternary => {
-            let c_sq = tr.challenge_ext();
-            let c_eval = tr.challenge_ext();
-            let c_zero = tr.challenge_ext();
-            let tau = tr.challenge_exts(num_vars);
+            let c_sq = tr.challenge::<Ext5>();
+            let c_eval = tr.challenge::<Ext5>();
+            let c_zero = tr.challenge::<Ext5>();
+            let tau = (0..num_vars).map(|_| tr.challenge::<Ext5>()).collect();
             let zero = if kind == ColumnKind::Bit { ZeroCheck::Bool } else { ZeroCheck::Trit };
             (OpeningTerms { c_sq, c_eval, c_zero, zero }, tau)
         }
     }
 }
 
-pub(crate) fn sample_row_fold_chals(tr: &mut Transcript, m_rows: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
+pub(crate) fn sample_row_fold_chals<T: WordChannel>(tr: &mut T, m_rows: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     (0..m_rows)
         .map(|i| sample_chal71_for_tier(tr, b"akita71/row-fold", &(i as u32).to_le_bytes(), tier).to_ntt())
         .collect()
 }
 
 /// Open the committed column at `point`: proves `f(point) = v` for the returned `v`.
-pub fn prove_open(
+pub fn prove_open<T: WordChannel + Clone>(
     params: &AkitaParams,
     state: &AkitaProverState,
     point: &[Ext5],
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(point.len(), params.shape.num_vars);
     assert!(params.shape.supports(state.kind));
@@ -150,11 +150,11 @@ pub fn prove_open(
 }
 
 /// Open a public linear form of the committed column: proves `sum_x weights[x] f(x) = v`.
-pub fn prove_open_linear(
+pub fn prove_open_linear<T: WordChannel + Clone>(
     params: &AkitaParams,
     state: &AkitaProverState,
     form: &(impl LinearForm + ?Sized),
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(params.shape.mask_counts, 0);
     prove_open_linear_with_mask_ref(params, state, form, None, tr)
@@ -165,12 +165,12 @@ pub fn prove_open_linear(
 ///
 /// Consumes `state` by value so the commitment's one-time parity mask cannot be reused across two
 /// openings.
-pub fn prove_open_linear_with_mask(
+pub fn prove_open_linear_with_mask<T: WordChannel + Clone>(
     params: &AkitaParams,
     state: AkitaMaskedProverState,
     form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(Ext5, AkitaProof), ProveError> {
     prove_open_linear_with_mask_ref(params, &state.state, form, mask_claim, tr)
 }
@@ -178,12 +178,12 @@ pub fn prove_open_linear_with_mask(
 impl AkitaMaskedProverState {
     /// Atomically consume this commitment state to build the blinded bridge linear form from its
     /// private one-time `mask_raw` and immediately produce its single `Ring71` opening proof.
-    pub fn open_once<Ctx, F, X, E>(
+    pub fn open_once<Ctx, T: WordChannel + Clone, F, X, E>(
         self,
         params: &AkitaParams,
         ctx: &mut Ctx,
         build: impl FnOnce(&[i64], &mut Ctx) -> Result<(F, Vec<Ext5>, Ext5, X), E>,
-        transcript: impl FnOnce(&mut Ctx) -> &mut Transcript,
+        transcript: impl FnOnce(&mut Ctx) -> &mut T,
     ) -> Result<(AkitaCommitment, Ext5, AkitaProof, X), Result<E, ProveError>>
     where
         F: LinearForm,
@@ -196,12 +196,12 @@ impl AkitaMaskedProverState {
     }
 }
 
-pub(crate) fn prove_open_linear_with_mask_ref(
+pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
     params: &AkitaParams,
     state: &AkitaProverState,
     form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(form.num_weights(), params.shape.num_scalars());
     assert!(params.shape.supports(state.kind));
@@ -219,13 +219,13 @@ pub(crate) fn prove_open_linear_with_mask_ref(
     Ok((v_claim, prove_open_after_header(params, state, weights, v_claim, mask_claim, tr)?))
 }
 
-fn prove_open_after_header(
+fn prove_open_after_header<T: WordChannel + Clone>(
     params: &AkitaParams,
     state: &AkitaProverState,
     weights: Vec<Ext5>,
     v_claim: Ext5,
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<AkitaProof, ProveError> {
     let s = &params.shape;
     let kind = state.kind;
@@ -233,12 +233,12 @@ fn prove_open_after_header(
     let gw = kind.limb_count();
     let row_rings = gw * n_col;
 
-    tr.absorb_ext(b"akita71/v_claim", &[v_claim]);
+    tr.absorb_field(b"akita71/v_claim", &[v_claim]);
     let weight = kind.has_weight_claim().then(|| {
         state.evals.iter().filter(|&&v| v != Fp::ZERO).count() as u128
     });
     if let Some(wt) = weight {
-        tr.absorb(b"akita71/weight", &wt.to_le_bytes());
+        tr.absorb_words(b"akita71/weight", &[wt as u64, (wt >> 64) as u64]);
     }
 
     // Phase 1: opening sumcheck over `Ext5`.
@@ -246,7 +246,7 @@ fn prove_open_after_header(
     let eq_tau = if tau.is_empty() { Vec::new() } else { eq_table(&tau) };
     let (sumcheck_msgs, sumcheck_p4, z_star, sumcheck_final) =
         prove_opening_sumcheck(tr, &state.evals, weights, eq_tau, &terms);
-    tr.absorb_ext(b"akita71/sc_final", &[sumcheck_final]);
+    tr.absorb_field(b"akita71/sc_final", &[sumcheck_final]);
 
     // Phase 2: 2-tier `Ring71` row evaluation reduction at `z*`.
     let e_lo: [Ext5; LEAF_SCALARS_PER_RING] = eq_table(&z_star[..6]).try_into().unwrap();
@@ -271,9 +271,9 @@ fn prove_open_after_header(
         }
         acc
     });
-    tr.absorb_ext(b"akita71/row_evals", &row_evals);
+    tr.absorb_field(b"akita71/row_evals", &row_evals);
 
-    let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
+    let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
     let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
 
     // Transform leaf rows to CRT evaluation domain once (reused for `v_{i, s}` and row folding `z`).
@@ -300,7 +300,7 @@ fn prove_open_after_header(
     let g_v_ntt: Vec<Ring71Ntt> = par::map_range(g_v.len(), 32, |i| g_v[i].to_ntt());
     let u_v: Vec<Ring71Coeff> = par::map_range(s.kappa_v, 1, |r| dot71(&params.bv_ntt[r], &g_v_ntt));
     for e in &u_v {
-        tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
+        tr.absorb_bytes(b"akita71/u_v", &e.to_wire_bytes());
     }
 
     // Fold the `m_rows` leaf rows with short challenges `c_rows[0..m_rows]` in `C_{28, 9}`,
@@ -313,10 +313,10 @@ fn prove_open_after_header(
         .saturating_add(rings_l2_sq(&g_v));
     let w1_target_sq = plan.in_bound_sq.saturating_sub(plan.in_bound_sq * 3 / 20);
 
-    let mut best_row_fold: Option<(u8, Transcript, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
+    let mut best_row_fold: Option<(u8, T, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
         let mut cand_tr = tr.clone();
-        cand_tr.absorb(b"akita71/row-fold-nonce", &[cand_nonce]);
+        cand_tr.absorb_bytes(b"akita71/row-fold-nonce", &[cand_nonce]);
         let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows, s.tier);
         let cand_z: Vec<Ring71Coeff> = par::map_range(row_rings, 32, |j| {
             let mut acc = [0u128; NTT71_LEN];

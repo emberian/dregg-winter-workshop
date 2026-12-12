@@ -154,7 +154,7 @@ fn main() {
 
             if !checkpointed {
                 let mut t = BinTranscript::new(b"bench");
-                t.absorb(b"dsig-compress/params", &params.descriptor());
+                t.absorb_header(b"dsig-compress/params", &params.descriptor());
                 let root_bytes = decoded.root.to_wire_bytes();
                 let t0 = Instant::now();
                 let claims = dsig_keccak_gkr::verify(Variant::Keccak24, instances, &root_bytes, &decoded.gkr, &mut t).unwrap();
@@ -182,7 +182,7 @@ fn main() {
                     None,
                     Some(mc),
                     &decoded.opening,
-                    t.inner_mut(),
+                    &mut t,
                 )
                 .unwrap();
                 let open_ms = ms(t0);

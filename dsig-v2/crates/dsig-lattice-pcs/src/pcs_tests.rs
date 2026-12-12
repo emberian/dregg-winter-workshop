@@ -274,8 +274,8 @@ impl crate::prover::LinearForm for PointEqForm {
         1usize << self.point.len()
     }
 
-    fn absorb(&self, tr: &mut Transcript) {
-        tr.absorb_ext(b"akita71/test-eq-point", &self.point);
+    fn absorb<T: dsig_field::WordChannel>(&self, tr: &mut T) {
+        tr.absorb_field(b"akita71/test-eq-point", &self.point);
     }
 
     fn weights(&self) -> Vec<Ext5> {

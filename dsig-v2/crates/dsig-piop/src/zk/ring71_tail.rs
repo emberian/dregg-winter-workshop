@@ -24,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dsig_field::pack::{BitReader, BitWriter};
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, Transcript, par, poly};
+use dsig_field::{Ext5, Fp, Transcript, WordChannel, par, poly};
 use dsig_lattice_pcs::commit::{AkitaCommitment, commit_fp_int16};
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
 use dsig_lattice_pcs::prover::{AkitaProof, LinearForm, prove_open_linear};
@@ -164,12 +164,12 @@ impl LinearForm for TailLinearForm {
         self.weights.len()
     }
 
-    fn absorb(&self, tr: &mut Transcript) {
-        tr.absorb(b"dsig-piop/zk/ring71-tail-form/v1", &self.binding_digest);
+    fn absorb<T: WordChannel>(&self, tr: &mut T) {
+        tr.absorb_bytes(b"dsig-piop/zk/ring71-tail-form/v1", &self.binding_digest);
         for d in self.dims {
-            tr.absorb(b"dsig-piop/zk/ring71-tail-dim", &(d as u64).to_le_bytes());
+            tr.absorb_words(b"dsig-piop/zk/ring71-tail-dim", &[d as u64]);
         }
-        tr.absorb_ext(b"dsig-piop/zk/ring71-tail-gamma", &[self.gamma]);
+        tr.absorb_field(b"dsig-piop/zk/ring71-tail-gamma", &[self.gamma]);
     }
 
     fn weights(&self) -> Vec<Ext5> {

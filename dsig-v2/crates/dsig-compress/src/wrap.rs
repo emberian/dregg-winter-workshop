@@ -380,7 +380,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
     let state = commit_bits_packed_with_mask(&params.akita, &stacked, masks, blinder_seed);
     let root_bytes = state.root().to_wire_bytes();
-    t.absorb(b"dsig-compress/params", &params.descriptor());
+    t.absorb_header(b"dsig-compress/params", &params.descriptor());
 
     let mut replay = t.clone();
     let (boundary, gkr) = dsig_keccak_gkr::prove(variant, &root_bytes, inputs, t);
@@ -405,7 +405,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
                 let form_val = form.value;
                 Ok::<_, BridgeError>((form, eta_powers, mask_eval, (bridge, form_val)))
             },
-            |tr| tr.inner_mut(),
+            |tr| tr,
         )
         .map_err(|res| match res {
             Ok(be) => E::from(WrapError::Bridge(be)),
@@ -428,7 +428,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
         return Err(WrapError::Shape.into());
     }
     let root_bytes = proof.root.to_wire_bytes();
-    t.absorb(b"dsig-compress/params", &params.descriptor());
+    t.absorb_header(b"dsig-compress/params", &params.descriptor());
     let mut claims = boundary_claims(params, &root_bytes, &proof.gkr, t).map_err(E::from)?;
     claims.extend(lift_extra(params, extra(t)?).map_err(E::from)?);
 
@@ -445,7 +445,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
         None,
         Some(mc),
         &proof.opening,
-        t.inner_mut(),
+        t,
     )
     .map_err(|e| WrapError::Opening(e).into())
 }
@@ -618,8 +618,9 @@ pub fn commit_slab_akita(
     rng.fill(&mut blinder_seed);
     let masks = sample_bridge_masks(params.bridge_l2(), rng);
     let state = commit_bits_packed_with_mask(&params.akita, dense.as_deref().unwrap_or(table.words), masks, blinder_seed);
-    t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
-    t.absorb(LABEL_SPINE_ROOT, &state.root().to_wire_bytes());
+    t.absorb_header(LABEL_SPINE_PARAMS, &params.descriptor());
+    // `Ring71` elements packed at 61 bits a coefficient (`RING71_WIRE_BYTES` each), not whole words.
+    t.absorb_header(LABEL_SPINE_ROOT, &state.root().to_wire_bytes());
     Ok(SlabAkitaCommitState { state, dense })
 }
 
@@ -643,8 +644,8 @@ pub fn bind_slab_akita(
     if root.0.len() != params.akita.shape.kappa_0 {
         return Err(WrapError::Shape);
     }
-    t.absorb(LABEL_SPINE_PARAMS, &params.descriptor());
-    t.absorb(LABEL_SPINE_ROOT, &root.to_wire_bytes());
+    t.absorb_header(LABEL_SPINE_PARAMS, &params.descriptor());
+    t.absorb_header(LABEL_SPINE_ROOT, &root.to_wire_bytes());
     Ok(())
 }
 
@@ -669,8 +670,8 @@ pub fn prove_slab_akita(
     {
         return Err(WrapError::Shape);
     }
-    t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
-    t.absorb(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
+    t.absorb_header(LABEL_SPINE_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_SPINE_OPEN, &commit.state.root().to_wire_bytes());
     let SlabAkitaCommitState { state, dense } = commit;
     let words = dense.as_deref().unwrap_or(table.words);
     let (batch, point) = prove_claim_batch_in(table.layout, words, claims, t)?;
@@ -685,7 +686,7 @@ pub fn prove_slab_akita(
                 let form_val = form.value;
                 Ok::<_, BridgeError>((form, eta_powers, mask_eval, (bridge, form_val)))
             },
-            |tr| tr.inner_mut(),
+            |tr| tr,
         )
         .map_err(|res| match res {
             Ok(be) => WrapError::Bridge(be),
@@ -728,8 +729,8 @@ pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
     {
         return Err(WrapError::Shape);
     }
-    t.absorb(LABEL_SPINE_OPEN, &params.descriptor());
-    t.absorb(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
+    t.absorb_header(LABEL_SPINE_OPEN, &params.descriptor());
+    t.absorb_header(LABEL_SPINE_OPEN, &proof.root.to_wire_bytes());
     let (point, value) = verify_claim_batch_in(view, claims, &proof.batch, t)?;
     let form = verify_bridge(&point, value, params.bridge_l1, &proof.bridge, t)?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
@@ -742,7 +743,7 @@ pub fn verify_slab_akita_in<V: ClaimView + ?Sized>(
         None,
         Some(mc),
         &proof.opening,
-        t.inner_mut(),
+        t,
     )
     .map_err(WrapError::Opening)
 }
@@ -771,7 +772,7 @@ impl SlabAkitaProver {
         if layout.committed_vars() != params.bit_vars || words.len() != layout.words() {
             return Err(WrapError::Shape);
         }
-        t.absorb(LABEL_SPINE_STATEMENT, statement);
+        t.absorb_header(LABEL_SPINE_STATEMENT, statement);
         let bits = Bits { layout: &layout, words: &words };
         let commit = commit_slab_akita(&params, &bits, rng, t)?;
         Ok(Self { params, layout, words, commit, claims: Vec::new(), runs: 0 })
@@ -787,7 +788,7 @@ impl SlabAkitaProver {
 
     /// Run a transparent `dsig-slab` coprocessor on the shared table and record its claims.
     pub fn run<C: CoProver>(&mut self, co: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, C::Error> {
-        t.absorb(LABEL_SPINE_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_SPINE_RUN, self.runs as u64);
         self.runs += 1;
         let bits = Bits { layout: &self.layout, words: &self.words };
         let (proof, claims) = co.prove(&bits, rng, t)?;
@@ -828,7 +829,7 @@ impl SlabAkitaVerifier {
         if layout.committed_vars() != params.bit_vars {
             return Err(WrapError::Shape);
         }
-        t.absorb(LABEL_SPINE_STATEMENT, statement);
+        t.absorb_header(LABEL_SPINE_STATEMENT, statement);
         bind_slab_akita(&params, root, t)?;
         Ok(Self { params, layout, root: root.clone(), claims: Vec::new(), runs: 0 })
     }
@@ -839,7 +840,7 @@ impl SlabAkitaVerifier {
 
     /// Verify one transparent coprocessor proof and record its returned claims.
     pub fn run<C: CoVerifier>(&mut self, co: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), C::Error> {
-        t.absorb(LABEL_SPINE_RUN, &(self.runs as u64).to_le_bytes());
+        t.absorb_word(LABEL_SPINE_RUN, self.runs as u64);
         self.runs += 1;
         let claims = co.verify(&self.layout, proof, t)?;
         self.claims.extend(claims);

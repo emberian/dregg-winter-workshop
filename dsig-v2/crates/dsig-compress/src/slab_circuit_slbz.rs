@@ -200,7 +200,7 @@ pub fn prove_slab_circuit_slbz_v2(
     for _ in 0..MAX_SLBZ_PROVE_ATTEMPTS {
         let data = circuit.fill_table_words(&plan, witness, &statement, rng);
         let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-        t.absorb(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
+        t.absorb_small(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
         let mut prover = ZkSlabLaBinius71Prover::commit(
             plan.layout.clone(),
             &data,
@@ -277,7 +277,7 @@ pub fn verify_slab_circuit_slbz_v2(
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-    t.absorb(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
+    t.absorb_small(SLAB_CIRCUIT_SLBZ_DOMAIN, &[tier as u8]);
     let mut verifier = ZkSlabLaBinius71Verifier::new(
         plan.layout.clone(),
         &shapes,

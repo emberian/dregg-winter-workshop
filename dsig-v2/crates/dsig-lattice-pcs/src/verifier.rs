@@ -3,7 +3,7 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::poly::{eq_eval, eq_table};
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 use crate::commit::AkitaCommitment;
 use crate::fold_rel::{
@@ -34,7 +34,7 @@ pub enum AkitaVerifyError {
 
 /// Verify an opening of `root` (committed as `expected_kind`) at `point` to `v_claim`.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_open(
+pub fn verify_open<T: WordChannel>(
     params: &AkitaParams,
     root: &AkitaCommitment,
     point: &[Ext5],
@@ -42,7 +42,7 @@ pub fn verify_open(
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     proof: &AkitaProof,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(), AkitaVerifyError> {
     if point.len() != params.shape.num_vars || params.shape.mask_counts != 0 {
         return Err(AkitaVerifyError::Shape);
@@ -63,7 +63,7 @@ pub fn verify_open(
 
 /// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim`.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_open_linear(
+pub fn verify_open_linear<T: WordChannel>(
     params: &AkitaParams,
     root: &AkitaCommitment,
     form: &(impl LinearForm + ?Sized),
@@ -71,7 +71,7 @@ pub fn verify_open_linear(
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     proof: &AkitaProof,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(), AkitaVerifyError> {
     if form.num_weights() != params.shape.num_scalars() || params.shape.mask_counts != 0 {
         return Err(AkitaVerifyError::Shape);
@@ -92,7 +92,7 @@ pub fn verify_open_linear(
 
 /// Verify an opening of a linear form together with an optional blinded bridge mask evaluation claim.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_open_linear_with_mask(
+pub fn verify_open_linear_with_mask<T: WordChannel>(
     params: &AkitaParams,
     root: &AkitaCommitment,
     form: &(impl LinearForm + ?Sized),
@@ -101,7 +101,7 @@ pub fn verify_open_linear_with_mask(
     max_weight: Option<u128>,
     mask_claim: Option<BridgeMaskClaim<'_>>,
     proof: &AkitaProof,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(), AkitaVerifyError> {
     if form.num_weights() != params.shape.num_scalars() || mask_claim.is_some() != (params.shape.mask_counts > 0) {
         return Err(AkitaVerifyError::Shape);
@@ -126,17 +126,17 @@ pub fn verify_open_linear_with_mask(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_open_with(
+fn verify_open_with<T: WordChannel>(
     params: &AkitaParams,
     root: &AkitaCommitment,
-    header: impl FnOnce(&mut Transcript),
+    header: impl FnOnce(&mut T),
     weight_at: impl FnOnce(&[Ext5]) -> Ext5,
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     mask_claim: Option<BridgeMaskClaim<'_>>,
     proof: &AkitaProof,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) -> Result<(), AkitaVerifyError> {
     let s = &params.shape;
     let kind = expected_kind;
@@ -161,13 +161,13 @@ fn verify_open_with(
 
     // 1. Header, evaluation and weight claims.
     header(tr);
-    tr.absorb_ext(b"akita71/v_claim", &[v_claim]);
+    tr.absorb_field(b"akita71/v_claim", &[v_claim]);
     if let Some(wt) = proof.weight {
         let bound = max_weight.unwrap_or(u128::MAX).min(s.num_scalars() as u128);
         if wt > bound {
             return Err(AkitaVerifyError::WeightBoundExceeded);
         }
-        tr.absorb(b"akita71/weight", &wt.to_le_bytes());
+        tr.absorb_words(b"akita71/weight", &[wt as u64, (wt >> 64) as u64]);
     }
 
     // 2. Opening sumcheck.
@@ -179,7 +179,7 @@ fn verify_open_with(
     if terms.summand(proof.sumcheck_final, weight_at(&z_star), eq_tau_z) != final_claim {
         return Err(AkitaVerifyError::SumcheckFinalMismatch);
     }
-    tr.absorb_ext(b"akita71/sc_final", &[proof.sumcheck_final]);
+    tr.absorb_field(b"akita71/sc_final", &[proof.sumcheck_final]);
 
     // 3. 2-tier `Ring71` row evaluation check at `z*`.
     let e_lo: [Ext5; LEAF_SCALARS_PER_RING] = eq_table(&z_star[..6]).try_into().unwrap();
@@ -190,16 +190,16 @@ fn verify_open_with(
     if row_sum != proof.sumcheck_final {
         return Err(AkitaVerifyError::RowEvalMismatch);
     }
-    tr.absorb_ext(b"akita71/row_evals", &proof.row_evals);
+    tr.absorb_field(b"akita71/row_evals", &proof.row_evals);
 
-    let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge_fp()));
+    let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
     let limb_w = limb_weights(kind);
     let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
 
     for e in &proof.u_v {
-        tr.absorb(b"akita71/u_v", &e.to_wire_bytes());
+        tr.absorb_bytes(b"akita71/u_v", &e.to_wire_bytes());
     }
-    tr.absorb(b"akita71/row-fold-nonce", &[proof.row_fold_nonce]);
+    tr.absorb_bytes(b"akita71/row-fold-nonce", &[proof.row_fold_nonce]);
     let c_rows = sample_row_fold_chals(tr, s.m_rows, s.tier);
 
     // 4. Outer-committed LaBRADOR + Exact-`l_2` Tail verification.

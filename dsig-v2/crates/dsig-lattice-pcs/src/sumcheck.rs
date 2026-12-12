@@ -10,7 +10,7 @@ use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_field::poly::fold_into;
 use dsig_field::sumcheck::{multivariate_message, reduce_round};
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 /// Degree-3 sumcheck round message `(p(0), p(2), p(3))` (`p(1) = claim - p(0)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +85,8 @@ fn fold_swap(v: &mut Vec<Ext5>, scratch: &mut Vec<Ext5>, r: Ext5) {
 /// Run the `num_vars`-round opening sumcheck on the base-field witness `w`. Round 0 reads `w`
 /// directly; only the `N / 2` folded values are lifted to `Ext5`. Returns
 /// `(round msgs, p(4) per round if Trit, point, w(point))`.
-pub fn prove_opening_sumcheck(
-    tr: &mut Transcript,
+pub fn prove_opening_sumcheck<T: WordChannel>(
+    tr: &mut T,
     w_base: &[Fp],
     mut eq_eval: Vec<Ext5>,
     mut eq_tau: Vec<Ext5>,
@@ -104,15 +104,15 @@ pub fn prove_opening_sumcheck(
     let mut msgs = Vec::with_capacity(num_vars);
     let mut eval4 = Vec::new();
     let mut point = Vec::with_capacity(num_vars);
-    let mut send = |tr: &mut Transcript, evals: [Ext5; 5]| {
+    let mut send = |tr: &mut T, evals: [Ext5; 5]| {
         let msg = Deg3RoundMsg([evals[0], evals[2], evals[3]]);
-        tr.absorb_ext(b"akita/sc_round", &msg.0);
+        tr.absorb_field(b"akita/sc_round", &msg.0);
         if has_p4 {
-            tr.absorb_ext(b"akita/sc_p4", &[evals[4]]);
+            tr.absorb_field(b"akita/sc_p4", &[evals[4]]);
             eval4.push(evals[4]);
         }
         msgs.push(msg);
-        let r = tr.challenge_ext();
+        let r = tr.challenge::<Ext5>();
         point.push(r);
         r
     };
@@ -163,8 +163,8 @@ pub fn prove_opening_sumcheck(
 
 /// Replay the opening sumcheck; returns `(final claim, point)`. `eval4` must be empty unless the
 /// zerocheck is `Trit`, in which case it carries one `p(4)` per round.
-pub fn verify_opening_sumcheck(
-    tr: &mut Transcript,
+pub fn verify_opening_sumcheck<T: WordChannel>(
+    tr: &mut T,
     initial_claim: Ext5,
     msgs: &[Deg3RoundMsg],
     eval4: &[Ext5],
@@ -173,14 +173,14 @@ pub fn verify_opening_sumcheck(
     let mut point = Vec::with_capacity(msgs.len());
     let has_p4 = !eval4.is_empty();
     for (rnd, msg) in msgs.iter().enumerate() {
-        tr.absorb_ext(b"akita/sc_round", &msg.0);
+        tr.absorb_field(b"akita/sc_round", &msg.0);
         let mut sent = msg.0.to_vec();
         if has_p4 {
             let e4 = eval4[rnd];
-            tr.absorb_ext(b"akita/sc_p4", &[e4]);
+            tr.absorb_field(b"akita/sc_p4", &[e4]);
             sent.push(e4);
         }
-        let r = tr.challenge_ext();
+        let r = tr.challenge::<Ext5>();
         claim = reduce_round(claim, &sent, sent.len(), r).expect("a round message has three or four values");
         point.push(r);
     }

@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::transcript::Transcript;
+use dsig_field::transcript::WordChannel;
 
 use crate::ring71::{
     CHAL71_L2_SQ, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES,
@@ -488,29 +488,18 @@ fn sample_ring71_matrix(rng: &mut XofRng, rows: usize, cols: usize) -> Vec<Vec<R
     })
 }
 
-fn absorb_ntt_elem(tr: &mut Transcript, domain: &[u8], elem: &Ring71Ntt) {
-    let mut buf = [0u8; NTT71_LEN * 8];
-    for (i, fp) in elem.0.iter().enumerate() {
-        buf[i * 8..(i + 1) * 8].copy_from_slice(&fp.value().to_le_bytes());
-    }
-    tr.absorb(domain, &buf);
+fn absorb_ntt_elem<T: WordChannel>(tr: &mut T, domain: &[u8], elem: &Ring71Ntt) {
+    tr.absorb_words(domain, &elem.0.map(|fp| fp.value()));
 }
 
-fn absorb_ring71_matrix(tr: &mut Transcript, domain: &[u8], mat: &[Vec<Ring71Ntt>]) {
+fn absorb_ring71_matrix<T: WordChannel>(tr: &mut T, domain: &[u8], mat: &[Vec<Ring71Ntt>]) {
     let rows = mat.len();
     let cols = mat.first().map_or(0, Vec::len);
-    let mut hdr = [0u8; 16];
-    hdr[..8].copy_from_slice(&(rows as u64).to_le_bytes());
-    hdr[8..].copy_from_slice(&(cols as u64).to_le_bytes());
-    tr.absorb(domain, &hdr);
-    let mut buf = [0u8; NTT71_LEN * 8];
+    tr.absorb_words(domain, &[rows as u64, cols as u64]);
     for row in mat {
-        tr.absorb(domain, &(row.len() as u64).to_le_bytes());
+        tr.absorb_words(domain, &[row.len() as u64]);
         for elem in row {
-            for (i, fp) in elem.0.iter().enumerate() {
-                buf[i * 8..(i + 1) * 8].copy_from_slice(&fp.value().to_le_bytes());
-            }
-            tr.absorb(domain, &buf);
+            absorb_ntt_elem(tr, domain, elem);
         }
     }
 }
@@ -540,10 +529,10 @@ impl OuterLabCrs {
     }
 
     /// Absorb a canonical, length-prefixed encoding of every round matrix in this CRS.
-    pub fn absorb_into(&self, tr: &mut Transcript) {
-        tr.absorb(b"olab/crs/rounds", &(self.rounds.len() as u64).to_le_bytes());
+    pub fn absorb_into<T: WordChannel>(&self, tr: &mut T) {
+        tr.absorb_words(b"olab/crs/rounds", &[self.rounds.len() as u64]);
         for (rnd, rcrs) in self.rounds.iter().enumerate() {
-            tr.absorb(b"olab/crs/round-idx", &(rnd as u64).to_le_bytes());
+            tr.absorb_words(b"olab/crs/round-idx", &[rnd as u64]);
             absorb_ring71_matrix(tr, b"olab/crs/a", &rcrs.a_mat);
             absorb_ring71_matrix(tr, b"olab/crs/bt", &rcrs.b_t_mat);
             absorb_ring71_matrix(tr, b"olab/crs/bh", &rcrs.b_h_mat);
@@ -882,15 +871,15 @@ impl QuadRt {
     }
 }
 
-fn absorb_quad(tr: &mut Transcript, claim: &OuterQuadClaim) {
+fn absorb_quad<T: WordChannel>(tr: &mut T, claim: &OuterQuadClaim) {
     let q = claim.quad;
-    tr.absorb(b"olab/quad-shape", &round_label(q.groups, q.chunk0));
-    tr.absorb(b"olab/quad-pairs", &(q.pairs.len() as u64).to_le_bytes());
+    tr.absorb_words(b"olab/quad-shape", &[round_word(q.groups, q.chunk0)]);
+    tr.absorb_words(b"olab/quad-pairs", &[q.pairs.len() as u64]);
     for &(a, b, s) in &q.pairs {
-        tr.absorb(b"olab/quad-pair", &round_label(a, b));
-        tr.absorb(b"olab/quad-scale", &s.to_wire_bytes());
+        tr.absorb_words(b"olab/quad-pair", &[round_word(a, b)]);
+        tr.absorb_bytes(b"olab/quad-scale", &s.to_wire_bytes());
     }
-    tr.absorb(b"olab/quad-weight", &claim.weight.to_wire_bytes());
+    tr.absorb_bytes(b"olab/quad-weight", &claim.weight.to_wire_bytes());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -917,11 +906,11 @@ pub(crate) fn rings_l2_sq(rings: &[Ring71Coeff]) -> u128 {
     )
 }
 
-fn absorb_fold_nonce(tr: &mut Transcript, rnd: usize, fold_nonce: u8) {
+fn absorb_fold_nonce<T: WordChannel>(tr: &mut T, rnd: usize, fold_nonce: u8) {
     let mut buf = [0u8; 5];
     buf[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
     buf[4] = fold_nonce;
-    tr.absorb(b"olab/fold-nonce", &buf);
+    tr.absorb_bytes(b"olab/fold-nonce", &buf);
 }
 
 fn decompose_vec(elems: &[Ring71Coeff], bits: u32, digits: usize) -> Vec<Ring71Coeff> {
@@ -932,6 +921,11 @@ fn decompose_vec(elems: &[Ring71Coeff], bits: u32, digits: usize) -> Vec<Ring71C
     out
 }
 
+/// [`round_label`] as one word (`rnd` in the low half, `sub` in the high half).
+fn round_word(rnd: usize, sub: usize) -> u64 {
+    u64::from_le_bytes(round_label(rnd, sub))
+}
+
 fn round_label(rnd: usize, sub: usize) -> [u8; 8] {
     let mut out = [0u8; 8];
     out[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
@@ -939,43 +933,43 @@ fn round_label(rnd: usize, sub: usize) -> [u8; 8] {
     out
 }
 
-fn absorb_t_msg(tr: &mut Transcript, rnd: usize, msg: &TCommitMsg) {
+fn absorb_t_msg<T: WordChannel>(tr: &mut T, rnd: usize, msg: &TCommitMsg) {
     match msg {
         TCommitMsg::Outer(c) => {
-            tr.absorb(b"olab/u1-rnd", &round_label(rnd, c.len()));
+            tr.absorb_words(b"olab/u1-rnd", &[round_word(rnd, c.len())]);
             for e in c {
-                tr.absorb(b"olab/u1", &e.to_wire_bytes());
+                tr.absorb_bytes(b"olab/u1", &e.to_wire_bytes());
             }
         }
         TCommitMsg::Direct(cs) => {
-            tr.absorb(b"olab/t-rnd", &round_label(rnd, cs.len()));
+            tr.absorb_words(b"olab/t-rnd", &[round_word(rnd, cs.len())]);
             for c in cs {
                 for e in c {
-                    tr.absorb(b"olab/t", &e.to_wire_bytes());
+                    tr.absorb_bytes(b"olab/t", &e.to_wire_bytes());
                 }
             }
         }
     }
 }
 
-fn absorb_h_msg(tr: &mut Transcript, rnd: usize, msg: &HCommitMsg) {
+fn absorb_h_msg<T: WordChannel>(tr: &mut T, rnd: usize, msg: &HCommitMsg) {
     match msg {
         HCommitMsg::Outer(c) => {
-            tr.absorb(b"olab/u2-rnd", &round_label(rnd, c.len()));
+            tr.absorb_words(b"olab/u2-rnd", &[round_word(rnd, c.len())]);
             for e in c {
-                tr.absorb(b"olab/u2", &e.to_wire_bytes());
+                tr.absorb_bytes(b"olab/u2", &e.to_wire_bytes());
             }
         }
         HCommitMsg::Direct(hs) => {
-            tr.absorb(b"olab/h-rnd", &round_label(rnd, hs.len()));
+            tr.absorb_words(b"olab/h-rnd", &[round_word(rnd, hs.len())]);
             for e in hs {
-                tr.absorb(b"olab/h", &e.to_wire_bytes());
+                tr.absorb_bytes(b"olab/h", &e.to_wire_bytes());
             }
         }
     }
 }
 
-fn sample_fold_chals(tr: &mut Transcript, rnd: usize, arity: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
+fn sample_fold_chals<T: WordChannel>(tr: &mut T, rnd: usize, arity: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     let mut cs = Vec::with_capacity(arity);
     cs.push(Ring71Coeff::one().to_ntt());
     for b in 1..arity {
@@ -1277,10 +1271,10 @@ pub struct OuterCommitted {
 }
 
 /// Step 1 (Prover): commit round 0's witness `u` (`u.len() == plan.n0`), absorb `plan` and `t_msg`.
-pub fn commit_round0(
+pub fn commit_round0<T: WordChannel>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     witness: Vec<Ring71Coeff>,
 ) -> OuterCommitted {
     assert!(plan.round0_len_ok(witness.len()), "round-0 witness must have n0 or arity_0 * bw_0 rings");
@@ -1301,15 +1295,15 @@ pub fn commit_round0(
     } else {
         (TCommitMsg::Direct(blocks_t), Vec::new())
     };
-    tr.absorb(b"olab/plan", &plan.transcript_bytes());
+    tr.absorb_bytes(b"olab/plan", &plan.transcript_bytes());
     absorb_t_msg(tr, 0, &t_msg);
     OuterCommitted { u_coeff, u_ntt, t_msg, g_t_coeff }
 }
 
 /// Step 1 (Verifier): check round 0's commitment shape and absorb `plan` and `t_msg`.
-pub fn absorb_round0_commit(
+pub fn absorb_round0_commit<T: WordChannel>(
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     proof: &OuterLabProof,
 ) -> Result<(), TailError> {
     if proof.rounds.len() != plan.rounds.len() || plan.rounds.is_empty() {
@@ -1323,18 +1317,18 @@ pub fn absorb_round0_commit(
     if !ok {
         return Err(TailError::Shape);
     }
-    tr.absorb(b"olab/plan", &plan.transcript_bytes());
+    tr.absorb_bytes(b"olab/plan", &plan.transcript_bytes());
     absorb_t_msg(tr, 0, &proof.rounds[0].t_msg);
     Ok(())
 }
 
 /// Step 2 (Prover): run round 0's JL projection merged with caller's `extra_traces`.
 /// Returns `(OuterJlMsg, ws[0..3])` (matching [`verify_round0_jl`]).
-pub fn prove_round0_jl(
+pub fn prove_round0_jl<T: WordChannel>(
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     committed: &OuterCommitted,
-    build_extras: impl FnOnce(&mut Transcript) -> Vec<ExtraTrace>,
+    build_extras: impl FnOnce(&mut T) -> Vec<ExtraTrace>,
 ) -> Result<(OuterJlMsg, [Vec<Fp>; JL_COPIES]), ProveError> {
     let rp = plan.rounds[0];
     let s: Vec<i64> = committed.u_coeff.iter().flat_map(|e| e.centered()).collect();
@@ -1352,9 +1346,9 @@ pub fn prove_round0_jl(
         .map(|&v| i64::try_from(v).map_err(|_| ProveError::JlProjection { round: 0 }))
         .collect::<Result<_, _>>()?;
     let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: 0 })?;
-    tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
-    tr.absorb(b"olab/jl-proj", &projection);
-    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
+    tr.absorb_words(b"olab/jl-proj-rnd", &[round_word(0, 0)]);
+    tr.absorb_bytes(b"olab/jl-proj", &projection);
+    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge::<Fp>()).collect()).collect();
     let extras = build_extras(tr);
     let mut ws = pi.combine_all(&betas);
     for ex in &extras {
@@ -1373,8 +1367,8 @@ pub fn prove_round0_jl(
         dot71(&l_tr, &committed.u_ntt)
     });
     for (t, e) in trace_elems.iter().enumerate() {
-        tr.absorb(b"olab/jl-tr-rnd", &round_label(0, t));
-        tr.absorb(b"olab/jl-tr", &e.to_wire_bytes());
+        tr.absorb_words(b"olab/jl-tr-rnd", &[round_word(0, t)]);
+        tr.absorb_bytes(b"olab/jl-tr", &e.to_wire_bytes());
     }
     let [w0, w1, w2]: [Vec<Fp>; JL_COPIES] = ws.try_into().unwrap();
     Ok((OuterJlMsg { projection, trace_elems }, [w0, w1, w2]))
@@ -1383,11 +1377,11 @@ pub fn prove_round0_jl(
 /// Step 2 (Verifier): check round 0's JL projection and merged trace equations, returning the
 /// `JL_COPIES = 3` flat `Fp` functional vectors `ws[0..3]` (fused into `aggregated_lane` without
 /// materializing intermediate `Ring71Ntt` vectors).
-pub fn verify_round0_jl(
+pub fn verify_round0_jl<T: WordChannel>(
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     jl: &OuterJlMsg,
-    build_extras: impl FnOnce(&mut Transcript) -> Vec<ExtraTrace>,
+    build_extras: impl FnOnce(&mut T) -> Vec<ExtraTrace>,
 ) -> Result<[Vec<Fp>; JL_COPIES], TailError> {
     let rp = plan.rounds[0];
     let coeffs = rp
@@ -1401,9 +1395,9 @@ pub fn verify_round0_jl(
     if !jl_blocks_within(&p128, rp.in_bound_sq) {
         return Err(TailError::JlProjectionBound);
     }
-    tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
-    tr.absorb(b"olab/jl-proj", &jl.projection);
-    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
+    tr.absorb_words(b"olab/jl-proj-rnd", &[round_word(0, 0)]);
+    tr.absorb_bytes(b"olab/jl-proj", &jl.projection);
+    let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge::<Fp>()).collect()).collect();
     let extras = build_extras(tr);
     for t in 0..JL_COPIES {
         let mut target = p.iter().zip(&betas[t]).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
@@ -1427,18 +1421,18 @@ pub fn verify_round0_jl(
         }
     }
     for (t, e) in jl.trace_elems.iter().enumerate() {
-        tr.absorb(b"olab/jl-tr-rnd", &round_label(0, t));
-        tr.absorb(b"olab/jl-tr", &e.to_wire_bytes());
+        tr.absorb_words(b"olab/jl-tr-rnd", &[round_word(0, t)]);
+        tr.absorb_bytes(b"olab/jl-tr", &e.to_wire_bytes());
     }
     let [w0, w1, w2]: [Vec<Fp>; JL_COPIES] = ws.try_into().unwrap();
     Ok([w0, w1, w2])
 }
 
 /// Step 3 (Prover): complete round 0's folding and all remaining rounds `1..k-1`.
-pub fn prove_after_round0_jl(
+pub fn prove_after_round0_jl<T: WordChannel + Clone>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     committed: OuterCommitted,
     jl0: OuterJlMsg,
     mut lane: Vec<Ring71Ntt>,
@@ -1493,18 +1487,18 @@ pub fn prove_after_round0_jl(
                 .map(|&v| i64::try_from(v).map_err(|_| ProveError::JlProjection { round: rnd }))
                 .collect::<Result<_, _>>()?;
             let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
-            tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
-            tr.absorb(b"olab/jl-proj", &projection);
+            tr.absorb_words(b"olab/jl-proj-rnd", &[round_word(rnd, 0)]);
+            tr.absorb_bytes(b"olab/jl-proj", &projection);
             let betas: Vec<Vec<Fp>> =
-                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
+                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge::<Fp>()).collect()).collect();
             let ws = pi.combine_all(&betas);
             let trace_elems: [Ring71Coeff; JL_COPIES] = core::array::from_fn(|t| {
                 let l_jl = lane_of_functional71(&ws[t]);
                 dot71(&l_jl, &u_ntt)
             });
             for (t, v) in trace_elems.iter().enumerate() {
-                tr.absorb(b"olab/jl-tr-rnd", &round_label(rnd, t));
-                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
+                tr.absorb_words(b"olab/jl-tr-rnd", &[round_word(rnd, t)]);
+                tr.absorb_bytes(b"olab/jl-tr", &v.to_wire_bytes());
             }
             let mut gammas = [[Fp::ZERO; 3]; JL_COPIES];
             for t in 0..JL_COPIES {
@@ -1555,7 +1549,7 @@ pub fn prove_after_round0_jl(
         } else {
             rp.out_bound_sq.saturating_sub(rp.out_bound_sq * 3 / 20)
         };
-        let mut best_fold: Option<(u8, Transcript, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
+        let mut best_fold: Option<(u8, T, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
         for cand_nonce in 0..plan.tier.fold_max_trials() {
             let mut cand_tr = tr.clone();
             absorb_fold_nonce(&mut cand_tr, rnd, cand_nonce);
@@ -1622,10 +1616,10 @@ pub fn prove_after_round0_jl(
 }
 
 /// Step 3 (Verifier): verify round 0's folding and all remaining rounds `1..k-1`.
-pub fn verify_after_round0_jl(
+pub fn verify_after_round0_jl<T: WordChannel>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
@@ -1670,10 +1664,10 @@ pub fn verify_after_round0_jl(
             if !jl_blocks_within(&p128, rp.in_bound_sq) {
                 return Err(TailError::JlProjectionBound);
             }
-            tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
-            tr.absorb(b"olab/jl-proj", &step.jl.projection);
+            tr.absorb_words(b"olab/jl-proj-rnd", &[round_word(rnd, 0)]);
+            tr.absorb_bytes(b"olab/jl-proj", &step.jl.projection);
             let betas: Vec<Vec<Fp>> =
-                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge_fp()).collect()).collect();
+                (0..JL_COPIES).map(|_| (0..pi.rows()).map(|_| tr.challenge::<Fp>()).collect()).collect();
             for t in 0..JL_COPIES {
                 let target = p.iter().zip(&betas[t]).fold(Fp::ZERO, |acc, (&pj, &bj)| acc + fp_from_signed(pj) * bj);
                 if step.jl.trace_elems[t].trace() != target {
@@ -1682,8 +1676,8 @@ pub fn verify_after_round0_jl(
             }
             let ws = pi.combine_all(&betas);
             for (t, v) in step.jl.trace_elems.iter().enumerate() {
-                tr.absorb(b"olab/jl-tr-rnd", &round_label(rnd, t));
-                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
+                tr.absorb_words(b"olab/jl-tr-rnd", &[round_word(rnd, t)]);
+                tr.absorb_bytes(b"olab/jl-tr", &v.to_wire_bytes());
             }
             let mut gammas = [[Fp::ZERO; 3]; JL_COPIES];
             for t in 0..JL_COPIES {
@@ -1776,30 +1770,30 @@ pub fn verify_after_round0_jl(
 }
 
 /// Absorb canonical length-prefixed `(plan, crs, lane, rhs)` before any standalone challenge.
-fn absorb_outer_statement(
+fn absorb_outer_statement<T: WordChannel>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
     lane: &[Ring71Ntt],
     rhs: &Ring71Coeff,
-    tr: &mut Transcript,
+    tr: &mut T,
 ) {
     let plan_bytes = plan.transcript_bytes();
-    tr.absorb(b"olab/stmt/plan-len", &(plan_bytes.len() as u64).to_le_bytes());
-    tr.absorb(b"olab/stmt/plan", &plan_bytes);
+    tr.absorb_words(b"olab/stmt/plan-len", &[plan_bytes.len() as u64]);
+    tr.absorb_bytes(b"olab/stmt/plan", &plan_bytes);
     crs.absorb_into(tr);
-    tr.absorb(b"olab/stmt/lane-len", &(lane.len() as u64).to_le_bytes());
+    tr.absorb_words(b"olab/stmt/lane-len", &[lane.len() as u64]);
     for elem in lane {
         absorb_ntt_elem(tr, b"olab/stmt/lane", elem);
     }
-    tr.absorb(b"olab/stmt/rhs", &rhs.to_wire_bytes());
+    tr.absorb_bytes(b"olab/stmt/rhs", &rhs.to_wire_bytes());
 }
 
 /// Standalone prover for a single `Ring71` relation `<l, witness> = rhs` (plus `weight * sum_b beta(u_b, u_b)`
 /// when `quad` is given, witness in [`OuterQuad`] block layout) with `||witness||_2^2 <= in_bound_sq`.
-pub fn prove_outer_lab(
+pub fn prove_outer_lab<T: WordChannel + Clone>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     witness: Vec<Ring71Coeff>,
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
@@ -1830,10 +1824,10 @@ pub fn prove_outer_lab(
 }
 
 /// Standalone verifier for [`prove_outer_lab`].
-pub fn verify_outer_lab(
+pub fn verify_outer_lab<T: WordChannel>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
-    tr: &mut Transcript,
+    tr: &mut T,
     mut lane: Vec<Ring71Ntt>,
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
@@ -1869,6 +1863,7 @@ pub fn verify_outer_lab(
 #[cfg(test)]
 mod tests {
     use dsig_field::rng::SplitMix64;
+    use dsig_field::transcript::Transcript;
 
     use super::*;
     use crate::ring71::CHAL71_MAX_TRIALS;
@@ -2311,6 +2306,7 @@ mod tests {
 #[cfg(test)]
 mod quad_tests {
     use dsig_field::rng::SplitMix64;
+    use dsig_field::transcript::Transcript;
 
     use super::*;
 
