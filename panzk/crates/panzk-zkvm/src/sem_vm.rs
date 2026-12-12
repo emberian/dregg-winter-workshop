@@ -2292,7 +2292,7 @@ impl SemVmProgram {
             }
             let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
             let stride_vars = 6 + r.system.transparent_word_vars();
-            hosts.push(AdjacentHost { seg, lane_vars: lv, stride_vars, record: r.record.clone(), ports: r.adj_ports.clone() });
+            hosts.push(AdjacentHost { seg, lane_vars: lv, stride_vars, shift: 1, record: r.record.clone(), ports: r.adj_ports.clone() });
         }
         if hosts.is_empty() {
             return Ok(None);
