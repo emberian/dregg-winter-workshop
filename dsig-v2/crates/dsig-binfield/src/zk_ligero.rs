@@ -41,6 +41,12 @@
 //!    one-time pad `p_otp`, and `MaskBank` coefficients in ONE single `ZkLigero` Merkle tree,
 //!    discharging a blinded multilinear bit-table evaluation `m~(z) + p_otp = mu_blind` together
 //!    with arbitrary linear queries on `(p_otp, mask_bank)` in ONE `ZkLigero` opening.
+//! 4. **Salted leaves**: each Merkle leaf hashes its encoded column followed by a fresh
+//!    [`BinZkProfile::salt_bytes`] salt, revealed only for the opened columns. An Octopus opening
+//!    shows the digests of unopened columns beside the opened ones, and the transcript pins every
+//!    other random value once a candidate message is fixed (the pads by the opened values, the row
+//!    mask by the sumcheck messages, `omega` by `z_blind`), so without the salt a verifier with a
+//!    candidate list could rebuild the tree and learn which message was committed.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -51,7 +57,7 @@ use dsig_field::keccak::{
 };
 #[cfg(test)]
 use dsig_field::keccak::DOMAIN_NODE;
-use dsig_field::merkle::{MerkleTree, hash_field_leaf, root_from_opening};
+use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -116,6 +122,18 @@ impl BinZkProfile {
     #[inline]
     pub const fn digest_bytes(self) -> usize {
         (self.target().digest_bits / 8) as usize
+    }
+
+    /// Width of the fresh salt hashed into every Merkle leaf of both hiding openings (`16` bytes
+    /// for `Everyday80`, `32` for `Standard128`), a multiple of 8 so it absorbs as whole lanes.
+    /// An unopened leaf's digest is then a commitment hiding its column independently of whatever
+    /// else the transcript pins.
+    #[inline]
+    pub const fn salt_bytes(self) -> usize {
+        match self {
+            Self::Everyday80 => 16,
+            Self::Standard128 => 32,
+        }
     }
 
     #[inline]
@@ -216,14 +234,29 @@ impl LigeroRoot {
     }
 }
 
-/// Hash a `GF2_64` column slice into a 32-byte `TurboSHAKE256` leaf digest (`DOMAIN_LEAF`).
+/// Hash a `GF2_64` column and its salt into a 32-byte `TurboSHAKE256` leaf digest (`DOMAIN_LEAF`):
+/// the column's words little-endian, then the salt bytes.
 #[inline]
-fn hash_leaf_gf64_32(values: &[GF2_64]) -> Digest32 {
+fn hash_leaf_gf64_32(values: &[GF2_64], salt: &[u8]) -> Digest32 {
     let mut sponge = Sponge::new(12);
     for v in values {
         sponge.absorb(&v.to_bytes());
     }
+    sponge.absorb(salt);
     let mut out = [0u8; DIGEST32_BYTES];
+    sponge.finalize_into(DOMAIN_LEAF, &mut out);
+    out
+}
+
+/// [`hash_leaf_gf64_32`] at the 50-byte digest width of `Standard128`.
+#[inline]
+fn hash_leaf_gf64_50(values: &[GF2_64], salt: &[u8]) -> Digest {
+    let mut sponge = Sponge::new(12);
+    for v in values {
+        sponge.absorb(&v.to_bytes());
+    }
+    sponge.absorb(salt);
+    let mut out = [0u8; DIGEST_BYTES];
     sponge.finalize_into(DOMAIN_LEAF, &mut out);
     out
 }
@@ -233,32 +266,45 @@ enum LigeroMerkle {
     M50(MerkleTree),
 }
 
-/// Absorb a horizontal strip of `take <= 16` columns of `code_rows` simultaneously with 4-way
-/// SIMD `keccak_p12_batch`, reading rows sequentially in cache with zero heap allocations.
-fn hash_columns_states(code_rows: &[Vec<GF2_64>], col_off: usize, states: &mut [State]) {
+/// Absorb a horizontal strip of `take <= 16` columns of `code_rows`, each followed by its salt
+/// (`salt_bytes / 8` lanes from `salts`), simultaneously with 4-way SIMD `keccak_p12_batch`,
+/// reading rows sequentially in cache with zero heap allocations. Equal to
+/// [`hash_leaf_gf64_32`] / [`hash_leaf_gf64_50`] column by column.
+fn hash_columns_states(code_rows: &[Vec<GF2_64>], salts: &[u8], salt_bytes: usize, col_off: usize, states: &mut [State]) {
     const RATE_LANES: usize = 17; // 136 bytes / 8 bytes per u64 lane
+    debug_assert!(salt_bytes.is_multiple_of(8));
     let n_rows = code_rows.len();
+    let total = n_rows + salt_bytes / 8;
     let take = states.len();
     for st in states.iter_mut() {
         *st = [0u64; 25];
     }
-    let mut r = 0usize;
-    while r + RATE_LANES <= n_rows {
-        for lane in 0..RATE_LANES {
-            let row = &code_rows[r + lane][col_off..col_off + take];
+    // Word `idx` of the leaf input: a code row, then the salt's lanes.
+    let absorb_lane = |states: &mut [State], lane: usize, idx: usize| {
+        if idx < n_rows {
+            let row = &code_rows[idx][col_off..col_off + take];
             for k in 0..take {
                 states[k][lane] ^= row[k].0;
             }
+        } else {
+            let s = 8 * (idx - n_rows);
+            for k in 0..take {
+                let off = (col_off + k) * salt_bytes + s;
+                states[k][lane] ^= u64::from_le_bytes(salts[off..off + 8].try_into().unwrap());
+            }
+        }
+    };
+    let mut r = 0usize;
+    while r + RATE_LANES <= total {
+        for lane in 0..RATE_LANES {
+            absorb_lane(states, lane, r + lane);
         }
         keccak_p12_batch(states);
         r += RATE_LANES;
     }
-    let rem = n_rows - r;
+    let rem = total - r;
     for lane in 0..rem {
-        let row = &code_rows[r + lane][col_off..col_off + take];
-        for k in 0..take {
-            states[k][lane] ^= row[k].0;
-        }
+        absorb_lane(states, lane, r + lane);
     }
     for st in states.iter_mut() {
         st[rem] ^= DOMAIN_LEAF as u64;
@@ -268,8 +314,10 @@ fn hash_columns_states(code_rows: &[Vec<GF2_64>], col_off: usize, states: &mut [
 }
 
 impl LigeroMerkle {
-    fn from_columns(profile: BinZkProfile, code_rows: &[Vec<GF2_64>], code_cols: usize) -> Self {
+    fn from_columns(profile: BinZkProfile, code_rows: &[Vec<GF2_64>], code_cols: usize, salts: &[u8]) -> Self {
         const CHUNK: usize = 16;
+        let salt_bytes = profile.salt_bytes();
+        debug_assert_eq!(salts.len(), code_cols * salt_bytes);
         match profile {
             BinZkProfile::Everyday80 => {
                 let mut nodes = vec![[0u8; DIGEST32_BYTES]; 2 * code_cols];
@@ -278,7 +326,7 @@ impl LigeroMerkle {
                     let mut i = 0usize;
                     while i < chunk.len() {
                         let take = CHUNK.min(chunk.len() - i);
-                        hash_columns_states(code_rows, off + i, &mut states[..take]);
+                        hash_columns_states(code_rows, salts, salt_bytes, off + i, &mut states[..take]);
                         for k in 0..take {
                             for lane in 0..4 {
                                 chunk[i + k][8 * lane..8 * lane + 8]
@@ -297,7 +345,7 @@ impl LigeroMerkle {
                     let mut i = 0usize;
                     while i < chunk.len() {
                         let take = CHUNK.min(chunk.len() - i);
-                        hash_columns_states(code_rows, off + i, &mut states[..take]);
+                        hash_columns_states(code_rows, salts, salt_bytes, off + i, &mut states[..take]);
                         for k in 0..take {
                             for lane in 0..6 {
                                 chunk[i + k][8 * lane..8 * lane + 8]
@@ -337,32 +385,35 @@ impl LigeroMerkle {
     }
 }
 
+/// Authenticate the opened columns (column-major, `col_len` words each) and their salts
+/// (`salt_bytes` each, in the same order) against `expected_root`.
 fn verify_merkle_columns(
     expected_root: LigeroRoot,
     height: usize,
     indices: &[usize],
     opened_cols: &[GF2_64],
     col_len: usize,
+    opened_salts: &[u8],
+    salt_bytes: usize,
     siblings: &[u8],
 ) -> bool {
+    if opened_cols.len() != indices.len() * col_len || opened_salts.len() != indices.len() * salt_bytes {
+        return false;
+    }
+    let col = |k: usize| &opened_cols[k * col_len..(k + 1) * col_len];
+    let salt = |k: usize| &opened_salts[k * salt_bytes..(k + 1) * salt_bytes];
     match expected_root {
         LigeroRoot::D32(root) => {
-            let leaves: Vec<(usize, Digest32)> = indices
-                .iter()
-                .enumerate()
-                .map(|(k, &j)| (j, hash_leaf_gf64_32(&opened_cols[k * col_len..(k + 1) * col_len])))
-                .collect();
+            let leaves: Vec<(usize, Digest32)> =
+                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_32(col(k), salt(k)))).collect();
             root_from_opening32(height, &leaves, siblings) == Some(root)
         }
         LigeroRoot::D50(root) => {
             if !siblings.len().is_multiple_of(DIGEST_BYTES) {
                 return false;
             }
-            let leaves: Vec<(usize, Digest)> = indices
-                .iter()
-                .enumerate()
-                .map(|(k, &j)| (j, hash_field_leaf(&opened_cols[k * col_len..(k + 1) * col_len])))
-                .collect();
+            let leaves: Vec<(usize, Digest)> =
+                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_50(col(k), salt(k)))).collect();
             let sibs: Vec<Digest> = siblings
                 .chunks_exact(DIGEST_BYTES)
                 .map(|c| c.try_into().unwrap())
@@ -646,6 +697,8 @@ pub struct ZkLigeroParams {
     pub queries: usize,
     pub grind_bits: u32,
     pub digest_bytes: usize,
+    /// Per-leaf salt width ([`BinZkProfile::salt_bytes`]).
+    pub salt_bytes: usize,
 }
 
 impl ZkLigeroParams {
@@ -655,6 +708,7 @@ impl ZkLigeroParams {
         let queries = profile.queries();
         let grind_bits = profile.grind_bits();
         let digest_bytes = profile.digest_bytes();
+        let salt_bytes = profile.salt_bytes();
         let need = msg_len.max(1);
         let mut best: Option<(f64, Self)> = None;
 
@@ -675,7 +729,7 @@ impl ZkLigeroParams {
                 // In `f64`: `queries * num_rows * 8` overflows a 32-bit `usize` (`wasm32`) at the
                 // top of the `log_r` range, which silently picked a geometry of gigabytes.
                 let est = (row_cols * BIN_EXT_BYTES) as f64
-                    + queries as f64 * (num_rows + 1 + 5) as f64 * GF2_64::BYTES as f64
+                    + queries as f64 * ((num_rows + 1 + 5) * GF2_64::BYTES + salt_bytes) as f64
                     + octopus_est_bytes(code_cols, queries, digest_bytes);
                 let cand = Self {
                     profile,
@@ -690,6 +744,7 @@ impl ZkLigeroParams {
                     queries,
                     grind_bits,
                     digest_bytes,
+                    salt_bytes,
                 };
                 if best.as_ref().is_none_or(|(b_est, _)| est < *b_est) {
                     best = Some((est, cand));
@@ -710,7 +765,7 @@ impl ZkLigeroParams {
     }
 
     pub fn descriptor(&self) -> Vec<u8> {
-        let mut out = b"dsig-zkligero/v1".to_vec();
+        let mut out = b"dsig-zkligero/v2".to_vec();
         out.push(self.profile.id());
         for x in [
             self.msg_len,
@@ -720,6 +775,7 @@ impl ZkLigeroParams {
             self.queries,
             self.grind_bits as usize,
             self.digest_bytes,
+            self.salt_bytes,
         ] {
             out.extend_from_slice(&(x as u64).to_le_bytes());
         }
@@ -752,6 +808,9 @@ pub struct ZkLigeroState {
     omega: Vec<BinExt>,
     /// Encoded rows `Enc(M_0..M_{R-1}), Enc(M_g), Enc(omega_0..omega_4)` (`total_rows` rows of length `code_cols`).
     code_rows: Vec<Vec<GF2_64>>,
+    /// One fresh `salt_bytes` salt per encoded column, hashed after the column into its leaf and
+    /// revealed only for opened columns.
+    salts: Vec<u8>,
     tree: LigeroMerkle,
 }
 
@@ -781,6 +840,8 @@ pub struct ZkLigeroProof {
     pub pow_nonce: u64,
     /// Opened column payloads (`queries * (num_rows + 1 + 5)` `GF2_64` words, column-major).
     pub opened_cols: Vec<GF2_64>,
+    /// The opened columns' leaf salts (`queries * salt_bytes` bytes, in `opened_cols` order).
+    pub opened_salts: Vec<u8>,
     /// Digest width in bytes (`32` for `Everyday80`, `50` for `Standard128`).
     pub digest_bytes: u8,
     /// Octopus-deduplicated Merkle siblings (`num_siblings * digest_bytes` flat bytes).
@@ -788,7 +849,7 @@ pub struct ZkLigeroProof {
 }
 
 impl ZkLigeroProof {
-    const WIRE_TAG: &'static [u8; 4] = b"ZKL1";
+    const WIRE_TAG: &'static [u8; 4] = b"ZKL2";
 
     pub fn byte_len(&self) -> usize {
         Self::WIRE_TAG.len()
@@ -801,6 +862,8 @@ impl ZkLigeroProof {
             + 8
             + 4
             + self.opened_cols.len() * GF2_64::BYTES
+            + 4
+            + self.opened_salts.len()
             + 1
             + 4
             + self.siblings.len()
@@ -824,6 +887,8 @@ impl ZkLigeroProof {
         for w in &self.opened_cols {
             out.extend_from_slice(&w.to_bytes());
         }
+        out.extend_from_slice(&(self.opened_salts.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.opened_salts);
         out.push(self.digest_bytes);
         let db = self.digest_bytes.max(1) as usize;
         let num_sibs = self.siblings.len() / db;
@@ -875,6 +940,8 @@ impl ZkLigeroProof {
         for _ in 0..n_cols {
             opened_cols.push(GF2_64::from_bytes(take(input, GF2_64::BYTES)?.try_into().ok()?));
         }
+        let n_salt = checked_count(input, 1 << 24, 1)?;
+        let opened_salts = take(input, n_salt)?.to_vec();
         let digest_bytes = take(input, 1)?[0];
         if digest_bytes != DIGEST32_BYTES as u8 && digest_bytes != DIGEST_BYTES as u8 {
             return None;
@@ -889,6 +956,7 @@ impl ZkLigeroProof {
             z_blind,
             pow_nonce,
             opened_cols,
+            opened_salts,
             digest_bytes,
             siblings,
         })
@@ -909,6 +977,29 @@ pub fn commit_ligero_with_encoder<E, F>(
     msg: &[GF2_64],
     rng: &mut XofRng,
     encode_rows: F,
+) -> Result<(ZkLigeroCommitment, ZkLigeroState), E>
+where
+    E: From<ZkLigeroError>,
+    F: FnOnce(&[&[GF2_64]], usize) -> Result<Vec<Vec<GF2_64>>, E>,
+{
+    commit_ligero_salted(params, msg, rng, encode_rows, LeafSalt::Fresh)
+}
+
+/// Where the leaf salts come from: fresh from the prover's generator, or (tests only) all zero,
+/// which is the unsalted construction the salt exists to repair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafSalt {
+    Fresh,
+    #[cfg(test)]
+    Zero,
+}
+
+fn commit_ligero_salted<E, F>(
+    params: &ZkLigeroParams,
+    msg: &[GF2_64],
+    rng: &mut XofRng,
+    encode_rows: F,
+    salt_source: LeafSalt,
 ) -> Result<(ZkLigeroCommitment, ZkLigeroState), E>
 where
     E: From<ZkLigeroError>,
@@ -952,6 +1043,13 @@ where
             omega_limbs[limb][c] = w.0[limb];
         }
     }
+    if params.salt_bytes != params.profile.salt_bytes() {
+        return Err(ZkLigeroError::Shape.into());
+    }
+    let mut salts = vec![0u8; params.code_cols * params.salt_bytes];
+    if salt_source == LeafSalt::Fresh {
+        rng.fill(&mut salts);
+    }
 
     let d = params.log_code_cols();
     let total_rows = params.total_rows();
@@ -968,7 +1066,7 @@ where
         return Err(ZkLigeroError::Shape.into());
     }
 
-    let tree = LigeroMerkle::from_columns(params.profile, &code_rows, params.code_cols);
+    let tree = LigeroMerkle::from_columns(params.profile, &code_rows, params.code_cols, &salts);
     let commitment = ZkLigeroCommitment { profile: params.profile, root: tree.root() };
     let state = ZkLigeroState {
         params: params.clone(),
@@ -978,6 +1076,7 @@ where
         row_mask,
         omega,
         code_rows,
+        salts,
         tree,
     };
     Ok((commitment, state))
@@ -1200,6 +1299,11 @@ pub(crate) fn open_ligero_bound(
             opened_cols.push(row[j]);
         }
     }
+    let sb = params.salt_bytes;
+    let mut opened_salts = Vec::with_capacity(indices.len() * sb);
+    for &j in &indices {
+        opened_salts.extend_from_slice(&state.salts[j * sb..(j + 1) * sb]);
+    }
     let siblings = state.tree.open(&indices);
     Ok(ZkLigeroProof {
         mask_sum,
@@ -1208,6 +1312,7 @@ pub(crate) fn open_ligero_bound(
         z_blind,
         pow_nonce,
         opened_cols,
+        opened_salts,
         digest_bytes: params.digest_bytes as u8,
         siblings,
     })
@@ -1243,6 +1348,8 @@ pub(crate) fn verify_ligero_bound(
         || proof.row_sumcheck.len() != params.log_r
         || proof.z_blind.len() != params.row_cols
         || proof.opened_cols.len() != params.queries * params.total_rows()
+        || params.salt_bytes != params.profile.salt_bytes()
+        || proof.opened_salts.len() != params.queries * params.salt_bytes
         || proof.digest_bytes as usize != params.digest_bytes
     {
         return Err(ZkLigeroError::Shape);
@@ -1312,7 +1419,16 @@ pub(crate) fn verify_ligero_bound(
         }
     }
 
-    if !verify_merkle_columns(commitment.root, d, &indices, &proof.opened_cols, total_rows, &proof.siblings) {
+    if !verify_merkle_columns(
+        commitment.root,
+        d,
+        &indices,
+        &proof.opened_cols,
+        total_rows,
+        &proof.opened_salts,
+        params.salt_bytes,
+        &proof.siblings,
+    ) {
         return Err(ZkLigeroError::Merkle);
     }
     Ok(())
@@ -2029,15 +2145,44 @@ mod tests {
         let cols: Vec<Vec<GF2_64>> = (0..64)
             .map(|_| (0..10).map(|_| GF2_64(rng.next_u64())).collect())
             .collect();
-        let tree = MerkleTree32::from_leaves(64, |j| hash_leaf_gf64_32(&cols[j]));
+        let salt = [0x5Au8; 16];
+        let tree = MerkleTree32::from_leaves(64, |j| hash_leaf_gf64_32(&cols[j], &salt));
         let idxs = [0usize, 1, 5, 19, 44, 63];
         let sibs = tree.open(&idxs);
         assert_eq!(sibs.len() % 32, 0);
-        let leaves: Vec<(usize, Digest32)> = idxs.iter().map(|&j| (j, hash_leaf_gf64_32(&cols[j]))).collect();
+        let leaves: Vec<(usize, Digest32)> = idxs.iter().map(|&j| (j, hash_leaf_gf64_32(&cols[j], &salt))).collect();
         assert_eq!(root_from_opening32(6, &leaves, &sibs), Some(tree.root()));
         let mut bad_sibs = sibs.clone();
         bad_sibs[0] ^= 1;
         assert_ne!(root_from_opening32(6, &leaves, &bad_sibs), Some(tree.root()));
+    }
+
+    /// The 16-wide SIMD column hasher equals the scalar salted leaf hash at every row count around
+    /// the 17-lane rate boundary, where the salt lanes spill into a further permutation.
+    #[test]
+    fn simd_column_hasher_matches_scalar_salted_leaf() {
+        let mut rng = XofRng::from_seed([0x51; 32]);
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let sb = profile.salt_bytes();
+            let code_cols = 64usize;
+            for n_rows in [1usize, 2, 13, 14, 15, 16, 17, 18, 31, 34, 35] {
+                let code_rows: Vec<Vec<GF2_64>> =
+                    (0..n_rows).map(|_| (0..code_cols).map(|_| GF2_64(rng.next_u64())).collect()).collect();
+                let mut salts = vec![0u8; code_cols * sb];
+                rng.fill(&mut salts);
+                let col = |j: usize| -> Vec<GF2_64> { code_rows.iter().map(|r| r[j]).collect() };
+                let simd = LigeroMerkle::from_columns(profile, &code_rows, code_cols, &salts).root();
+                let scalar = match profile {
+                    BinZkProfile::Everyday80 => LigeroRoot::D32(
+                        MerkleTree32::from_leaves(code_cols, |j| hash_leaf_gf64_32(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
+                    ),
+                    BinZkProfile::Standard128 => LigeroRoot::D50(
+                        MerkleTree::from_leaves(code_cols, |j| hash_leaf_gf64_50(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
+                    ),
+                };
+                assert_eq!(simd, scalar, "{profile:?} n_rows={n_rows}");
+            }
+        }
     }
 
     #[test]
@@ -2229,6 +2374,19 @@ mod tests {
             let err_s = verify_ligero(&params, &com, &weights, claim, &bad_sib, &mut BinTranscript::new(b"ligero-test")).unwrap_err();
             assert_eq!(err_s, ZkLigeroError::Merkle);
 
+            // 5b. A wrong salt on an opened column is refused (`Merkle`), at the first and the last
+            //     opened column, and a salt list of the wrong length is refused before hashing.
+            for k in [0usize, params.queries - 1] {
+                let mut bad_salt = proof.clone();
+                bad_salt.opened_salts[k * params.salt_bytes] ^= 1;
+                let err = verify_ligero(&params, &com, &weights, claim, &bad_salt, &mut BinTranscript::new(b"ligero-test"));
+                assert_eq!(err, Err(ZkLigeroError::Merkle), "salt of opened column {k}");
+            }
+            let mut short_salt = proof.clone();
+            short_salt.opened_salts.pop();
+            let err = verify_ligero(&params, &com, &weights, claim, &short_salt, &mut BinTranscript::new(b"ligero-test"));
+            assert_eq!(err, Err(ZkLigeroError::Shape));
+
             // 6. Malformed `M_g` column injection (cheating prover writes nonzero into `M_g[queries..g_off]`)
             //    caught by `tau^0` inner-product check even with valid PoW and valid Merkle tree!
             let (bad_com, mut bad_state) = commit_ligero(&params, &msg, &mut rng).unwrap();
@@ -2236,7 +2394,7 @@ mod tests {
             let d = params.log_code_cols();
             let subs = LchSubspaces::new(d, params.log_c);
             bad_state.code_rows[params.num_rows] = additive_fft_gf64_seq(&bad_state.m_g, d, &subs);
-            bad_state.tree = LigeroMerkle::from_columns(profile, &bad_state.code_rows, params.code_cols);
+            bad_state.tree = LigeroMerkle::from_columns(profile, &bad_state.code_rows, params.code_cols, &bad_state.salts);
             let bad_com_rebuilt = ZkLigeroCommitment { profile, root: bad_state.tree.root() };
             assert_ne!(bad_com_rebuilt, bad_com);
             bad_state.commitment = bad_com_rebuilt;
@@ -2249,7 +2407,7 @@ mod tests {
             let (_, mut bad_state2) = commit_ligero(&params, &msg, &mut rng).unwrap();
             bad_state2.m_rows[0][params.queries + params.data_cols] ^= GF2_64::ONE;
             bad_state2.code_rows[0] = additive_fft_gf64_seq(&bad_state2.m_rows[0], d, &subs);
-            bad_state2.tree = LigeroMerkle::from_columns(profile, &bad_state2.code_rows, params.code_cols);
+            bad_state2.tree = LigeroMerkle::from_columns(profile, &bad_state2.code_rows, params.code_cols, &bad_state2.salts);
             let bad_com2 = ZkLigeroCommitment { profile, root: bad_state2.tree.root() };
             bad_state2.commitment = bad_com2;
             let bad_proof2 = prove_with_tampered_rows(bad_state2, &weights, claim, &mut BinTranscript::new(b"mi-inj"));
@@ -2354,6 +2512,8 @@ mod tests {
                 opened_cols.push(row[j]);
             }
         }
+        let sb = params.salt_bytes;
+        let opened_salts = indices.iter().flat_map(|&j| state.salts[j * sb..(j + 1) * sb].iter().copied()).collect();
         let siblings = state.tree.open(&indices);
         ZkLigeroProof {
             mask_sum,
@@ -2362,6 +2522,7 @@ mod tests {
             z_blind,
             pow_nonce,
             opened_cols,
+            opened_salts,
             digest_bytes: params.digest_bytes as u8,
             siblings,
         }
@@ -2477,21 +2638,37 @@ mod tests {
     #[test]
     fn wire_oom_headers_rejected_before_allocation() {
         for huge in [u32::MAX, 1u32 << 28, 1_000_000] {
-            let mut bad = b"ZKL1".to_vec();
+            // A huge opened-salt count after an empty proof prefix.
+            let mut bad_salt = b"ZKL2".to_vec();
+            bad_salt.extend_from_slice(&[0u8; BIN_EXT_BYTES]);
+            bad_salt.extend_from_slice(&0u32.to_le_bytes());
+            bad_salt.extend_from_slice(&[0u8; BIN_EXT_BYTES]);
+            bad_salt.extend_from_slice(&0u32.to_le_bytes());
+            bad_salt.extend_from_slice(&0u64.to_le_bytes());
+            bad_salt.extend_from_slice(&0u32.to_le_bytes());
+            bad_salt.extend_from_slice(&huge.to_le_bytes());
+            assert_eq!(ZkLigeroProof::from_bytes(&bad_salt), None);
+
+            let mut bad = b"ZKL2".to_vec();
             bad.extend_from_slice(&[0u8; BIN_EXT_BYTES]);
             bad.extend_from_slice(&huge.to_le_bytes());
             assert_eq!(ZkLigeroProof::from_bytes(&bad), None);
         }
         // Invalid digest_bytes rejected.
-        let mut bad_db = b"ZKL1".to_vec();
+        let mut bad_db = b"ZKL2".to_vec();
         bad_db.extend_from_slice(&[0u8; BIN_EXT_BYTES]); // mask_sum
         bad_db.extend_from_slice(&0u32.to_le_bytes()); // 0 row_sumcheck
         bad_db.extend_from_slice(&[0u8; BIN_EXT_BYTES]); // s_omega
         bad_db.extend_from_slice(&0u32.to_le_bytes()); // 0 z_blind
         bad_db.extend_from_slice(&0u64.to_le_bytes()); // pow_nonce
         bad_db.extend_from_slice(&0u32.to_le_bytes()); // 0 opened_cols
+        bad_db.extend_from_slice(&0u32.to_le_bytes()); // 0 opened_salts
         bad_db.push(16u8); // invalid digest_bytes
         bad_db.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(ZkLigeroProof::from_bytes(&bad_db), None);
     }
 }
+
+#[cfg(test)]
+#[path = "zk_ligero_salt_tests.rs"]
+mod salt_tests;

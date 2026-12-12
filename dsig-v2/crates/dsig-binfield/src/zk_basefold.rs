@@ -117,10 +117,7 @@ pub enum ZkBaseFoldError {
 
 #[inline]
 const fn salt_bytes_for(profile: BinZkProfile) -> usize {
-    match profile {
-        BinZkProfile::Everyday80 => 16,
-        BinZkProfile::Standard128 => 32,
-    }
+    profile.salt_bytes()
 }
 
 /// Upper pad subcube range `P_r = {y in {0,1}^m : y_kappa = ... = y_{m-1} = 1} = [2^m - 2^kappa, 2^m)`.
