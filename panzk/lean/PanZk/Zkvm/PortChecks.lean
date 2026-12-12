@@ -71,6 +71,14 @@ is claimed on both sides (`alignedVal`).
   relation `[y = x + s]` with no overflow (`shiftW_bits_one`: the successor).
 * `mle_shiftTab`: at every `ρ`, `shiftW s ρ y cin` is the multilinear extension in `y` of its
   values on Boolean `y`: the shift-by-`s` analogue of `mle_succTab`.
+* Across regions of different lane counts: `shiftW_bits_snd` (at a Boolean `v` the automaton is
+  `eq(ρ, v - s)`), `shift_sum` (`N~(ρ) = Σ_v S_s~(ρ, v) f(v)` for any stride), `mle_append_zeros`
+  (a point padded with zeros reads the smaller cube), and the two facts the protocol uses:
+  `cross_shift_sum` (with both points padded to `n ≥ m, mB` bits, the host's `N~(ρ)` is the sum
+  over the *source's* cube of `S_s~(ρ ‖ 0, v) A(v)`) and `shiftEval_restrict` (that summand's
+  factor, extended over the source's `mB` variables, is `S_s~(ρ ‖ 0, ρ₂ ‖ 0)` at `ρ₂`, which is
+  what the verifier computes). `tooth_cross_shift_unpadded`: summing over the host's cube with the
+  source's values unpadded gives another value.
 
 ## 5. Teeth (over `Int`)
 
@@ -960,6 +968,210 @@ theorem mle_shiftTab : ∀ (s : Nat) (cin : Bool) (ρ y : List R), ρ.length = y
 
 end Strides
 
+/-! ## 4d. A shift into a region of another lane count
+
+`AdjacentLinkCo` with `StaticTarget::Shift(s)` and a source of `2^mB` lanes, the host of `2^m`:
+`N(ρ)` is reduced by one degree-2 sum-check over the source's `mB` variables of
+`S_s~(pad(ρ, n), v) A(v)`, `n = max(m, mB)`, ending at `ρ₂` with
+`shift_eval(pad(ρ, n), pad(ρ₂, n), s) · A~(ρ₂)`. `cross_shift_sum` is the sum's identity and
+`shiftEval_restrict` the last round's factor. -/
+
+section Padded
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+set_option linter.unusedSectionVars false
+
+theorem eqBit_one' (r : R) : eqBit r one = r := by
+  unfold eqBit
+  rw [LawfulCommRing.mul_one, LawfulCommRing.sub_self, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
+
+theorem eqBit_zero' (r : R) : eqBit r zero = sub one r := by
+  unfold eqBit
+  rw [LawfulCommRing.mul_zero, LawfulCommRing.sub_zero, LawfulCommRing.mul_one, LawfulCommRing.zero_add]
+
+/-- **At a Boolean second argument the automaton is `eq(ρ, v - s - cin)`**, `0` when `v < s + cin`
+(`s` modulo `2^|ρ|`): the shift-by-`s` analogue of `succEval_bits_snd`. -/
+theorem shiftW_bits_snd : ∀ (ρ : List R) (s v : Nat) (cin : Bool), v < 2 ^ ρ.length →
+    shiftW s ρ ((bitsOf ρ.length v).map bitVal) cin =
+      if s % 2 ^ ρ.length + cin.toNat ≤ v then eqTab ρ (v - s % 2 ^ ρ.length - cin.toNat) else zero
+  | [], s, v, cin, hv => by
+    have : v = 0 := by simp at hv; omega
+    subst this
+    cases cin <;> simp [shiftW, bitsOf, Nat.mod_one, eqTab]
+  | r :: rs, s, v, cin, hv => by
+    have hp : 2 ^ (rs.length + 1) = 2 ^ rs.length * 2 := by rw [Nat.pow_succ]
+    have hv' : v < 2 ^ (rs.length + 1) := hv
+    have hw : v / 2 < 2 ^ rs.length := by omega
+    have hs : s % 2 ^ (rs.length + 1) = s % 2 + 2 * (s / 2 % 2 ^ rs.length) := by
+      rw [Nat.pow_succ, Nat.mul_comm, Nat.mod_mul]
+    have ih := fun c => shiftW_bits_snd rs (s / 2) (v / 2) c hw
+    show shiftW s (r :: rs) (bitVal (v % 2 == 1) :: (bitsOf rs.length (v / 2)).map bitVal) cin = _
+    simp only [shiftW, List.length_cons]
+    rw [hs, ih, ih, ih]
+    generalize s / 2 % 2 ^ rs.length = q
+    have eT : ∀ x, eqTab (r :: rs) x = mul (if x % 2 = 1 then r else sub one r) (eqTab rs (x / 2)) :=
+      fun _ => rfl
+    rw [eT]
+    rcases Nat.mod_two_eq_zero_or_one v with hv2 | hv2 <;>
+    rcases Nat.mod_two_eq_zero_or_one s with hs2 | hs2 <;>
+    cases cin <;>
+    simp only [hv2, hs2, Bool.toNat, Bool.cond_true, Bool.cond_false, beq_self_eq_true, Nat.zero_ne_one,
+      Nat.one_ne_zero, beq_iff_eq, bitVal, ite_true, ite_false, Bool.true_eq_false, Bool.false_eq_true,
+      decide_true, decide_false, eqBit_one', eqBit_zero', LawfulCommRing.sub_zero, LawfulCommRing.sub_self,
+      LawfulCommRing.mul_one, LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, LawfulCommRing.one_mul,
+      LawfulCommRing.add_zero, LawfulCommRing.zero_add] <;>
+    all_goals
+      try simp only [show ((0 : Nat) == 1) = false from rfl, ite_true]
+      repeat' split
+      all_goals first
+        | rfl
+        | exact LawfulCommRing.mul_zero _
+        | (exfalso; omega)
+        | (congr 1; congr 1; omega)
+
+theorem sumTo_split (f : Nat → R) (a : Nat) : ∀ k,
+    sumTo f (a + k) = add (sumTo f a) (sumTo (fun l => f (a + l)) k)
+  | 0 => (LawfulCommRing.add_zero _).symm
+  | k + 1 => by
+    show add (sumTo f (a + k)) (f (a + k)) = add (sumTo f a) (add (sumTo (fun l => f (a + l)) k) (f (a + k)))
+    rw [sumTo_split f a k, LawfulCommRing.add_assoc]
+
+theorem sumTo_shift_index (g : Nat → R) (K : Nat) : ∀ s,
+    sumTo (fun v => if s ≤ v then g (v - s) else zero) (s + K) = sumTo g K
+  | 0 => by
+    rw [Nat.zero_add]
+    exact sumTo_congr K (fun v _ => by rw [if_pos (Nat.zero_le v), Nat.sub_zero])
+  | s + 1 => by
+    rw [show s + 1 + K = (s + K) + 1 by omega, sumTo_succ_left', if_neg (by omega), LawfulCommRing.zero_add,
+      ← sumTo_shift_index g K s]
+    apply sumTo_congr
+    intro v _
+    by_cases h : s ≤ v
+    · rw [if_pos (by omega), if_pos h]
+      congr 1
+      omega
+    · rw [if_neg (by omega), if_neg h]
+
+/-- **The shift check's lane identity, for any stride**: `N~(ρ) = Σ_v S_s~(ρ, v) f(v)` for
+`N(u) = f(u + s)` below the last lane and `0` past it (`succ_sum` is `s = 1`). -/
+theorem shift_sum (ρ : List R) (s : Nat) (f : Nat → R) :
+    mle (fun u => if u + s < 2 ^ ρ.length then f (u + s) else zero) ρ
+      = sumTo (fun v => mul (shiftEval s ρ ((bitsOf ρ.length v).map bitVal)) (f v)) (2 ^ ρ.length) := by
+  rw [← sum_eq_mul_eq_mle]
+  by_cases hs : s < 2 ^ ρ.length
+  · obtain ⟨K, hK⟩ : ∃ K, 2 ^ ρ.length = s + K := ⟨2 ^ ρ.length - s, by omega⟩
+    have hR : sumTo (fun v => mul (shiftEval s ρ ((bitsOf ρ.length v).map bitVal)) (f v)) (2 ^ ρ.length)
+        = sumTo (fun u => mul (eqTab ρ u) (f (u + s))) K := by
+      rw [hK, ← sumTo_shift_index _ K s]
+      apply sumTo_congr
+      intro v hv
+      have hv' : v < 2 ^ ρ.length := by omega
+      unfold shiftEval
+      rw [if_pos hs, shiftW_bits_snd ρ s v false hv', Nat.mod_eq_of_lt hs]
+      simp only [Bool.toNat_false, Nat.add_zero, Nat.sub_zero]
+      by_cases h : s ≤ v
+      · rw [if_pos h, if_pos h, Nat.sub_add_cancel h]
+      · rw [if_neg h, if_neg h, LawfulCommRing.zero_mul]
+    rw [hR, show 2 ^ ρ.length = K + s by omega, sumTo_split,
+      sumTo_eq_zero s (fun l hl => by rw [if_neg (by omega), LawfulCommRing.mul_zero]), LawfulCommRing.add_zero]
+    exact sumTo_congr K (fun u hu => by rw [if_pos (by omega)])
+  · rw [sumTo_eq_zero _ (fun u _ => by rw [if_neg (by omega), LawfulCommRing.mul_zero]),
+      sumTo_eq_zero _ (fun v _ => by unfold shiftEval; rw [if_neg hs, LawfulCommRing.zero_mul])]
+
+/-- `eq(0…0, u) = [u = 0]`. -/
+theorem eqTab_zeros : ∀ (k u : Nat), u < 2 ^ k →
+    eqTab (List.replicate k (zero : R)) u = if u = 0 then one else zero
+  | 0, u, h => by
+    have : u = 0 := by simp at h; omega
+    subst this
+    rfl
+  | k + 1, u, h => by
+    have h' : u / 2 < 2 ^ k := by rw [Nat.pow_succ] at h; omega
+    show mul (if u % 2 = 1 then zero else sub one zero) (eqTab (List.replicate k zero) (u / 2)) = _
+    rw [eqTab_zeros k (u / 2) h']
+    rcases Nat.mod_two_eq_zero_or_one u with h0 | h1
+    · rw [if_neg (by omega), LawfulCommRing.sub_zero, LawfulCommRing.one_mul]
+      by_cases hu : u = 0
+      · rw [if_pos (by omega), if_pos hu]
+      · rw [if_neg (by omega), if_neg hu]
+    · rw [if_pos h1, LawfulCommRing.zero_mul, if_neg (by omega)]
+
+/-- A multilinear extension at the zero point is the entry `0`. -/
+theorem mle_zeros (v : Nat → R) (k : Nat) : mle v (List.replicate k zero) = v 0 := by
+  rw [← sum_eq_mul_eq_mle, List.length_replicate]
+  obtain ⟨K, hK⟩ : ∃ K, 2 ^ k = K + 1 := ⟨2 ^ k - 1, by have := Nat.two_pow_pos k; omega⟩
+  rw [hK, sumTo_succ_left', eqTab_zeros k 0 (by omega), if_pos rfl, LawfulCommRing.one_mul,
+    sumTo_eq_zero K (fun u hu => by
+      rw [eqTab_zeros k (u + 1) (by omega), if_neg (by omega), LawfulCommRing.zero_mul]),
+    LawfulCommRing.add_zero]
+
+/-- **A point padded with zeros reads the smaller cube**: `v~(ρ ‖ 0…0) = v~(ρ)`, the extension of
+`v` restricted to the first `2^|ρ|` entries. -/
+theorem mle_append_zeros (v : Nat → R) (ρ : List R) (k : Nat) :
+    mle v (ρ ++ List.replicate k zero) = mle v ρ := by
+  rw [mle_blocks, mle_zeros]
+  show mle (fun u => v (0 * 2 ^ ρ.length + u)) ρ = _
+  exact mle_congr ρ (fun u _ => by rw [Nat.zero_mul, Nat.zero_add])
+
+/-- **The shift into a region of another lane count** (`AdjacentLinkCo`, `StaticTarget::Shift(s)`
+with a source of `2^mB` lanes, the host of `2^|ρ|`): with both points padded with zeros to `n`
+bits, `n ≥ |ρ|, mB`, the host's `N~(ρ)`, `N(u)` the source's `A(u + s)` (`0` past its last lane),
+is the sum over the source's cube `Σ_{v < 2^mB} S_s~(ρ ‖ 0, v) A(v)`: the degree-2 sum-check the
+prover runs over `mB` variables. -/
+theorem cross_shift_sum (ρ : List R) (mB n s : Nat) (A : Nat → R) (hm : ρ.length ≤ n) (hB : mB ≤ n) :
+    mle (fun u => if u + s < 2 ^ mB then A (u + s) else zero) ρ
+      = sumTo (fun v => mul (shiftEval s (ρ ++ List.replicate (n - ρ.length) zero)
+          ((bitsOf n v).map bitVal)) (A v)) (2 ^ mB) := by
+  have hl : (ρ ++ List.replicate (n - ρ.length) (zero : R)).length = n := by simp; omega
+  have hpow : 2 ^ mB ≤ 2 ^ n := Nat.pow_le_pow_right (by decide) hB
+  have h := shift_sum (ρ ++ List.replicate (n - ρ.length) zero) s (fun v => if v < 2 ^ mB then A v else zero)
+  rw [hl] at h
+  rw [← mle_append_zeros _ ρ (n - ρ.length),
+    mle_congr _ (w := fun u => if u + s < 2 ^ n then (if u + s < 2 ^ mB then A (u + s) else zero) else zero)
+      (fun u _ => by
+        by_cases h1 : u + s < 2 ^ mB
+        · rw [if_pos h1, if_pos (by omega)]
+        · rw [if_neg h1]
+          split <;> rfl), h,
+    show 2 ^ n = 2 ^ mB + (2 ^ n - 2 ^ mB) by omega, sumTo_split,
+    show sumTo (fun l => _) (2 ^ n - 2 ^ mB) = zero from
+      sumTo_eq_zero _ (fun l _ => by rw [if_neg (by omega), LawfulCommRing.mul_zero]), LawfulCommRing.add_zero]
+  exact sumTo_congr _ (fun v hv => by rw [if_pos hv])
+
+/-- **The last round's shift factor, on the smaller cube**: the extension over the source's `mB`
+variables of `v ↦ S_s~(ρ', v)` (`n`-bit `v`) at `ρ₂` is `S_s~(ρ', ρ₂ ‖ 0…0)`, what the verifier
+computes (`shift_eval(pad(ρ, n), pad(ρ₂, n), s)`). -/
+theorem shiftEval_restrict (ρ' ρ₂ : List R) (s : Nat) (hle : ρ₂.length ≤ ρ'.length) :
+    mle (fun v => shiftEval s ρ' ((bitsOf ρ'.length v).map bitVal)) ρ₂
+      = shiftEval s ρ' (ρ₂ ++ List.replicate (ρ'.length - ρ₂.length) zero) := by
+  unfold shiftEval
+  by_cases hs : s < 2 ^ ρ'.length
+  · simp only [if_pos hs]
+    rw [← mle_shiftTab s false ρ' _ (by simp; omega), mle_append_zeros]
+  · simp only [if_neg hs]
+    exact mle_const zero ρ₂
+
+end Padded
+
+section PaddedTeeth
+
+/-- **Tooth (instance): a host of two lanes reading lane `u + 1` of a source of four**, at
+`ρ = (3)`, `A(v) = v + 1`: both sides of `cross_shift_sum`, computed. -/
+theorem tooth_cross_shift_instance :
+    mle (fun u => if u + 1 < 2 ^ 2 then ((u + 1 : Nat) : Int) + 1 else 0) ([3] : List Int)
+      = sumTo (fun v => mul (shiftEval 1 (([3] : List Int) ++ List.replicate (2 - 1) 0)
+          ((bitsOf 2 v).map bitVal)) (((v : Nat) : Int) + 1)) (2 ^ 2) := by
+  decide
+
+/-- **Tooth: the sum runs over the source's cube only.** A host of four lanes reading a source of
+two: summing over the host's cube with the source's values unpadded (`A = 1` past its last lane)
+gives another value. -/
+theorem tooth_cross_shift_unpadded :
+    mle (fun u => if u + 1 < 2 ^ 1 then (1 : Int) else 0) ([3, 5] : List Int)
+      ≠ sumTo (fun v => mul (shiftEval 1 ([3, 5] : List Int) ((bitsOf 2 v).map bitVal)) 1) (2 ^ 2) := by
+  decide
+
+end PaddedTeeth
+
 section Teeth
 
 /-- Records `(5), (9)`. -/
@@ -1085,5 +1297,7 @@ end Teeth
 #assert_std_axioms shiftSummand_compress shiftW_bits shiftW_bits_one tooth_shift_holds tooth_shift_other_stride
   tooth_shift_no_wrap
 #assert_std_axioms fold_eqBit mle_shiftTab tooth_row_holds tooth_row_breaks tooth_shiftTab_point
+#assert_std_axioms shiftW_bits_snd shift_sum eqTab_zeros mle_zeros mle_append_zeros cross_shift_sum
+  shiftEval_restrict tooth_cross_shift_instance tooth_cross_shift_unpadded
 
 end PanZk.Zkvm.PortChecks
