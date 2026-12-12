@@ -4322,6 +4322,10 @@ pub enum SemVmProof {
 mod transcript_tests;
 
 #[cfg(test)]
+#[path = "sem_vm_query_tests.rs"]
+mod query_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

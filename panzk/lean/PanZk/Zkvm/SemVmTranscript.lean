@@ -430,8 +430,10 @@ def qSrc (ar : TxArena) (nq : Nat) : SemSrc := SP.region 2 "binpcs_queries" 1 do
   SP.mux more r i
 
 /-- The entry (region `0`): runs the transcript chain from the zero sponge, then, with `K ≤ Q`, the
-query list's chain on its length `K` (the arena's `kCell`); returns the transcript's answer. -/
-def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) : SemSrc := SP.region 0 "binpcs_transcript_entry" 1 do
+query list's chain on its length `K` (the arena's `kCell`), then `more K` (the query phase's chains,
+`SemVmQueryPhase`; nothing for the transcript alone); returns the transcript's answer. -/
+def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → SP Unit := fun _ => pure ()) : SemSrc :=
+    SP.region 0 "binpcs_transcript_entry" 1 do
   let one ← SP.const 1#64
   let txId ← SP.const 1#64
   let qId ← SP.const 2#64
@@ -445,6 +447,7 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) : SemSrc := SP.region 0 "binp
   let kq ← SP.ltu qc k
   SP.trapIf kq
   let _ ← SP.callC one qId z k []
+  more k
   return r
 
 def txBook (name : String) (p : TxPlan) (ck : TxChecks := {}) : SemBook :=
