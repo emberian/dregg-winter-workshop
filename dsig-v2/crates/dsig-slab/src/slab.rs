@@ -6,7 +6,7 @@
 //! reduces them to one claim on the committed table by the claim batch ([`crate::claim_batch`]), so
 //! the `BinPcs` opening always proves a single plain claim.
 
-use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState};
+use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof, BinProverState, BoundStatement};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 
@@ -205,12 +205,14 @@ fn consolidated(layout: &Layout, claims: &[Claim], batch: Option<&ClaimBatchProo
     }
 }
 
-fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
+/// Bind the proof's header; the opening inside it continues from what this returns.
+fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) -> BoundStatement {
     t.absorb_header(LABEL_LAYOUT, &layout.descriptor());
     t.absorb_small(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
     t.absorb_header(b"dsig-spine/pcs-params", &pcs_params.descriptor());
     t.absorb_header(LABEL_STATEMENT, statement);
     t.absorb_digest(LABEL_ROOT, &commitment.root);
+    BoundStatement::new(pcs_params, commitment)
 }
 
 fn params<E>(layout: &Layout, target: BinTarget) -> Result<BinPcsParams, SlabError<E>> {
@@ -224,6 +226,7 @@ fn check_claims<E>(layout: &Layout, claims: &[Claim]) -> Result<(), SlabError<E>
 pub struct SlabProver {
     layout: Layout,
     params: BinPcsParams,
+    bound: BoundStatement,
     /// The logical table.
     words: Vec<u64>,
     /// The committed table, when the layout is tiled (else `words` is committed).
@@ -276,8 +279,8 @@ impl SlabProver {
         if trace_enabled() {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
         }
-        bind(&layout, &pcs_params, statement, &commitment, t);
-        Ok(Self { layout, params: pcs_params, words, dense, state, claims: Vec::new(), runs: 0 })
+        let bound = bind(&layout, &pcs_params, statement, &commitment, t);
+        Ok(Self { layout, params: pcs_params, bound, words, dense, state, claims: Vec::new(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -322,7 +325,7 @@ impl SlabProver {
     pub fn open(self, t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
         let start = Span::now();
-        let pcs = pcs::open(&self.params, &self.state, &claims, t)?;
+        let pcs = pcs::open_bound(&self.bound, &self.state, &claims, t)?;
         if trace_enabled() {
             trace("open", start, format_args!("{} claims", claims.len()));
         }
@@ -337,14 +340,14 @@ impl SlabProver {
         t: &mut BinTranscript,
     ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
-        let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &claims, canopy_depth, t)?;
+        let (pcs, canopies) = pcs::open_bound_with_canopy(&self.bound, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
     }
 
     /// Open every collected claim together using an external consensus PoW payload.
     pub fn open_with_external_pow(self, external_pow: &[u8], t: &mut BinTranscript) -> Result<SlabOpening, BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
-        let pcs = pcs::open_with_external_pow(&self.params, &self.state, &claims, external_pow, t)?;
+        let pcs = pcs::open_bound_with_external_pow(&self.bound, &self.state, &claims, external_pow, t)?;
         Ok(SlabOpening { commitment: self.state.commitment().clone(), batch, pcs })
     }
 
@@ -370,6 +373,7 @@ impl SlabProver {
 pub struct SlabVerifier {
     layout: Layout,
     params: BinPcsParams,
+    bound: BoundStatement,
     commitment: BinCommitment,
     claims: Vec<Claim>,
     runs: u64,
@@ -401,8 +405,8 @@ impl SlabVerifier {
         if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
-        bind(&layout, &pcs_params, statement, commitment, t);
-        Ok(Self { layout, params: pcs_params, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
+        let bound = bind(&layout, &pcs_params, statement, commitment, t);
+        Ok(Self { layout, params: pcs_params, bound, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
     }
 
     pub fn layout(&self) -> &Layout {
@@ -440,7 +444,7 @@ impl SlabVerifier {
     /// coprocessor accepted is established.
     pub fn finish(self, opening: &SlabOpening, t: &mut BinTranscript) -> Result<(), OpeningError> {
         let claims = self.opening_claims(opening, t)?;
-        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
+        Ok(pcs::verify_bound(&self.bound, &self.commitment, &claims, &opening.pcs, t)?)
     }
 
     /// The claims the one opening is checked against (the collected claims, batched), leaving `t`
@@ -464,6 +468,6 @@ impl SlabVerifier {
             return Err(OpeningError::Commitment);
         }
         let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
-        Ok(pcs::verify_with_external_pow(&self.params, &self.commitment, &claims, &opening.pcs, external_pow, t)?)
+        Ok(pcs::verify_bound_with_external_pow(&self.bound, &self.commitment, &claims, &opening.pcs, external_pow, t)?)
     }
 }

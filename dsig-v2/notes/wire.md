@@ -1043,3 +1043,38 @@ no digest of the binary system).
   trailer after the proof-of-work trailer (F puts a canopy count in every tree opening). After
   the helpers: E1g (remove `BinTranscript::{absorb, inner, inner_mut, next_u64}` and the
   50-byte re-exports in `dsig-binfield/src/merkle.rs`), E3.
+* 2026-12-12, lane-switch (distilled continuation, the coordinator's decisions):
+  * The rule for E: it moves no byte, so whatever would split or reorder a message waits for F.
+    So `dsig-slab/src/twist.rs:573` (`boundary_opening_transcript`: a tag byte and the root in one
+    raw message) stays a header string until F, like `twist.rs:460` (`final_root`'s tag and bytes
+    inside a header string). **F changes both**: the root is absorbed as six words where it is
+    sent, the tag as one word.
+  * Keccak GKR's boundary statement stays a byte string (`absorb_header`) in E and is not made a
+    typed root: it is a root only in `dsig-compress`'s wrap (`wrap.rs:386`, the lattice
+    commitment's `to_wire_bytes`); in `dsig-slab` it is a constant (`b"dsig-spine/keccak"`,
+    `b"dsig-spine/keccak-in-place"`), in `symphony_tick.rs` a statement, in tests a literal. **At
+    F** it is a header item where it is a constant or statement, and where it is a root that the
+    proof already absorbs where it is sent, the statement does not absorb it again.
+  * `dsig-compress`: helper `switch-d`, briefed with `brief-helper.md` (running).
+  * E3a (lane-switch): `dsig-binfield/src/wire.rs`, the one `Writer`/`Reader` of the binary
+    system's proof bytes (`COUNT_BYTES` = 4; F: 8), `BinPcsProof::{to_bytes, from_bytes}` on it;
+    `pcs::BoundStatement` (made by the slab's `bind`, which returns it) and the bound entry
+    points `open_bound`, `open_bound_with_canopy`, `open_bound_with_external_pow`,
+    `verify_bound`, `verify_bound_with_external_pow`, which the slab now uses for every opening
+    inside a proof. In E they absorb the bare opening's bytes and check that the bound root and
+    parameters are the opening's; **at F** `bind_statement` under `Binding::InProof` absorbs
+    nothing and calls `align()`, so the alignment the outside review asks for (after
+    `consolidate`/`consolidated`, before both the internal and the external proof-of-work route,
+    prover and verifier) is one place, not a convention at five call sites. Not yet routed:
+    `SlabVerifier::opening_claims`, which leaves the transcript where the bare `pcs::verify`
+    starts for the `sem_vm` program (S2 changes both together).
+  * E3b: a helper moves `dsig_slab::wiring::codec` and the other class-B serializers onto
+    `wire.rs` (brief `brief-e3.md`).
+  * The outside review (`docs/review/2026-12-12-astra/report-t1b-header-canopy-accounting.md`,
+    read at `117398aa`, before E4 landed): no finding; its conditions on F are taken as F's (the
+    two hash-kind words stay among the program-fixed header words; the program digest is six
+    words, not the seven of `absorb_app_digest`; encoding and offset are descriptor words; the
+    descriptor-uniqueness check over the shipped rows redone for the word descriptor; the
+    alignment in every inside-a-proof route). Its five pre-flip tests are planned for F; which
+    are adopted and how each can fail is recorded when F is prepared. F is not pushed until the
+    coordinator says the transcript review (`report-t1a-transcript.md`) is in.
