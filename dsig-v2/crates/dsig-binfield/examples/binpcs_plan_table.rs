@@ -189,9 +189,9 @@ fn grind_times(trials: usize, bits: u32) -> (f64, f64) {
     let (mut sum, mut max) = (0.0f64, 0.0f64);
     for i in 0..trials {
         let mut t = BinTranscript::new(b"binpcs-plan/grind");
-        t.absorb(b"trial", &(i as u64).to_le_bytes());
+        t.absorb_word(b"trial", i as u64);
         let start = Instant::now();
-        std::hint::black_box(t.inner().find_pow_nonce(b"binpcs/pow", bits, None));
+        std::hint::black_box(t.find_pow_nonce(b"binpcs/pow", bits, None));
         let e = ms(start);
         sum += e;
         max = max.max(e);

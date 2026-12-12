@@ -210,6 +210,16 @@ pub enum LigeroRoot {
 }
 
 impl LigeroRoot {
+    /// Absorb the root as the digest it is (`Standard128` a binary-system digest, `Everyday80`
+    /// 32 bytes).
+    #[inline]
+    pub fn absorb_into(&self, t: &mut BinTranscript, label: &[u8]) {
+        match self {
+            Self::D32(d) => t.absorb_digest32(label, d),
+            Self::D50(d) => t.absorb_digest(label, d),
+        }
+    }
+
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
@@ -653,7 +663,7 @@ impl RowSumcheckMask {
 // ================================================================================================
 
 fn squeeze_pow_seed(t: &mut BinTranscript) -> [u64; 4] {
-    [t.next_u64(), t.next_u64(), t.next_u64(), t.next_u64()]
+    [t.draw_word(), t.draw_word(), t.draw_word(), t.draw_word()]
 }
 
 // ================================================================================================
@@ -1111,8 +1121,8 @@ fn bind_ligero_header(
     claim: BinExt,
     t: &mut BinTranscript,
 ) {
-    t.absorb(b"zkligero/params", &params.descriptor());
-    t.absorb(b"zkligero/root", commitment.root_bytes());
+    t.absorb_header(b"zkligero/params", &params.descriptor());
+    commitment.root.absorb_into(t, b"zkligero/root");
     t.absorb_ext(b"zkligero/claim", &[claim]);
 }
 
@@ -1303,7 +1313,7 @@ pub(crate) fn open_ligero_bound(
     // 3. 20-bit PoW grinding, then sample `queries` distinct columns and open Merkle tree.
     let pow_seed = squeeze_pow_seed(t);
     let pow_nonce = grind_pow(&pow_seed, params.grind_bits);
-    t.absorb(b"zkligero/pow-nonce", &pow_nonce.to_le_bytes());
+    t.absorb_word(b"zkligero/pow-nonce", pow_nonce);
 
     let indices = sample_column_indices(&params, t);
     let total_rows = params.total_rows();
@@ -1395,7 +1405,7 @@ pub(crate) fn verify_ligero_bound(
     if !pow_ok(&pow_seed, proof.pow_nonce, params.grind_bits) {
         return Err(ZkLigeroError::Pow);
     }
-    t.absorb(b"zkligero/pow-nonce", &proof.pow_nonce.to_le_bytes());
+    t.absorb_word(b"zkligero/pow-nonce", proof.pow_nonce);
 
     let mut w_comb = build_w_col(params, weights, &eq_r);
     let g_off = params.queries + params.data_cols;
@@ -1757,20 +1767,20 @@ fn bind_trace_statement(
     extra_queries: &[TraceLinearQuery],
     t: &mut BinTranscript,
 ) {
-    t.absorb(b"zktrace/params", &params.descriptor());
-    t.absorb(b"zktrace/root", commitment.root_bytes());
+    t.absorb_header(b"zktrace/params", &params.descriptor());
+    commitment.0.root.absorb_into(t, b"zktrace/root");
     t.absorb_ext(b"zktrace/z", z);
     t.absorb_ext(b"zktrace/mu-blind", &[mu_blind]);
-    t.absorb(b"zktrace/num-extra", &(extra_queries.len() as u64).to_le_bytes());
+    t.absorb_count(b"zktrace/num-extra", extra_queries.len());
     for q in extra_queries {
         t.absorb_ext(b"zktrace/extra-p", &[q.p_otp_coeff, q.value]);
-        let mut buf = Vec::with_capacity(8 + q.mask_terms.len() * (8 + BIN_EXT_BYTES));
-        buf.extend_from_slice(&(q.mask_terms.len() as u64).to_le_bytes());
+        let mut buf = Vec::with_capacity(1 + 6 * q.mask_terms.len());
+        buf.push(q.mask_terms.len() as u64);
         for &(slot, coeff) in &q.mask_terms {
-            buf.extend_from_slice(&(slot as u64).to_le_bytes());
-            buf.extend_from_slice(&coeff.to_bytes());
+            buf.push(slot as u64);
+            buf.extend(coeff.0.iter().map(|c| c.0));
         }
-        t.absorb(b"zktrace/extra-terms", &buf);
+        t.absorb_words(b"zktrace/extra-terms", &buf);
     }
 }
 
@@ -2513,7 +2523,7 @@ mod tests {
         t.absorb_ext(b"zkligero/z-blind", &z_blind);
         let pow_seed = squeeze_pow_seed(t);
         let pow_nonce = grind_pow(&pow_seed, params.grind_bits);
-        t.absorb(b"zkligero/pow-nonce", &pow_nonce.to_le_bytes());
+        t.absorb_word(b"zkligero/pow-nonce", pow_nonce);
         let indices = sample_column_indices(&params, t);
         let mut opened_cols = Vec::with_capacity(indices.len() * params.total_rows());
         for &j in &indices {

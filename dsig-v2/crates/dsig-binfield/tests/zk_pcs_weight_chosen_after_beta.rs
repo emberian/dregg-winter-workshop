@@ -50,9 +50,9 @@ fn transcript(c: &ZkCommitment) -> BinTranscript {
 /// `beta` as the values-only binding draws it: everything absorbed before `beta` except the weights.
 fn beta_without_weights(params: &ZkPcsParams, c: &ZkCommitment, values: &[BinExt]) -> BinExt {
     let mut t = transcript(c);
-    t.absorb(b"zkpcs/params", &params.descriptor());
+    t.absorb_header(b"zkpcs/params", &params.descriptor());
     t.absorb_digest(b"zkpcs/root", &c.root);
-    t.absorb(b"zkpcs/num-queries", &(values.len() as u64).to_le_bytes());
+    t.absorb_count(b"zkpcs/num-queries", values.len());
     values.iter().for_each(|s| t.absorb_ext(b"zkpcs/value", &[*s]));
     t.challenge_ext()
 }
