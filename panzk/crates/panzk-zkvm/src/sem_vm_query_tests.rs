@@ -8,7 +8,7 @@ use super::tests::prove_verify;
 use super::transcript_tests::{arena, kat, kat_case, queries, replay, sampled, tx_plan, Kat, TxPlan};
 use super::*;
 use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
-use dsig_binfield::pcs::{OpenedFibers, Subspaces};
+use dsig_binfield::pcs::{final_codeword, OpenedFibers, Subspaces};
 use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, GF2_64};
 use dsig_field::keccak::{hash_node, Digest};
 
@@ -30,6 +30,7 @@ fn qp_plan(b: &[u8]) -> QpPlan {
 struct Shape {
     name: &'static str,
     bits: usize,
+    target: BinTarget,
     book: &'static [u8],
     tx: &'static [u8],
     qp: &'static [u8],
@@ -38,6 +39,7 @@ struct Shape {
 const C13: Shape = Shape {
     name: "c13",
     bits: 13,
+    target: BinTarget::Classical128,
     book: include_bytes!("../artifacts/sem_vm/vp_c13.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c13.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c13.qpplan"),
@@ -45,6 +47,7 @@ const C13: Shape = Shape {
 const C17: Shape = Shape {
     name: "c17",
     bits: 17,
+    target: BinTarget::Classical128,
     book: include_bytes!("../artifacts/sem_vm/vp_c17.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c17.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c17.qpplan"),
@@ -52,13 +55,67 @@ const C17: Shape = Shape {
 const C22: Shape = Shape {
     name: "c22",
     bits: 22,
+    target: BinTarget::Classical128,
     book: include_bytes!("../artifacts/sem_vm/vp_c22.sembook"),
     tx: include_bytes!("../artifacts/sem_vm/tx_c22.txplan"),
     qp: include_bytes!("../artifacts/sem_vm/vp_c22.qpplan"),
 };
 
+const C16: Shape = Shape {
+    name: "c16",
+    bits: 16,
+    target: BinTarget::Classical128,
+    book: include_bytes!("../artifacts/sem_vm/vp_c16.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_c16.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_c16.qpplan"),
+};
+/// The off-code openings (`pcs_verify_kat.rs`, `off_code`): the c16 row, each case its own protocol
+/// label and so its own program.
+const OFF0: Shape = Shape {
+    name: "offcode0",
+    bits: 16,
+    target: BinTarget::Classical128,
+    book: include_bytes!("../artifacts/sem_vm/vp_offcode0.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_offcode0.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_offcode0.qpplan"),
+};
+const OFF33: Shape = Shape {
+    name: "offcode33",
+    bits: 16,
+    target: BinTarget::Classical128,
+    book: include_bytes!("../artifacts/sem_vm/vp_offcode33.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_offcode33.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_offcode33.qpplan"),
+};
+
+const Q13: Shape = Shape {
+    name: "q13",
+    bits: 13,
+    target: BinTarget::Qrom128,
+    book: include_bytes!("../artifacts/sem_vm/vp_q13.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_q13.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_q13.qpplan"),
+};
+const Q17: Shape = Shape {
+    name: "q17",
+    bits: 17,
+    target: BinTarget::Qrom128,
+    book: include_bytes!("../artifacts/sem_vm/vp_q17.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_q17.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_q17.qpplan"),
+};
+const Q18: Shape = Shape {
+    name: "q18",
+    bits: 18,
+    target: BinTarget::Qrom128,
+    book: include_bytes!("../artifacts/sem_vm/vp_q18.sembook"),
+    tx: include_bytes!("../artifacts/sem_vm/tx_q18.txplan"),
+    qp: include_bytes!("../artifacts/sem_vm/vp_q18.qpplan"),
+};
+const SHAPES: [&Shape; 9] = [&C13, &C17, &C22, &C16, &OFF0, &OFF33, &Q13, &Q17, &Q18];
+
 fn shape(name: &str) -> &'static Shape {
-    [&C13, &C17, &C22].into_iter().find(|s| s.name == name).unwrap()
+    SHAPES.into_iter().find(|s| s.name == name).unwrap()
 }
 
 /// A digest as the program holds it: seven little-endian words, the seventh two bytes.
@@ -115,12 +172,37 @@ struct StageAdvice {
 struct Advice {
     stages: Vec<StageAdvice>,
     nonce: u64,
+    /// The final codeword (`final_codeword`), the table the last stage's folds are checked against.
+    fcw: Vec<[u64; 5]>,
+    /// The statement digest's words (`SemVmQueryPhase.stmtDigest`).
+    stmt: [u64; 4],
+}
+
+/// `SemVmQueryPhase.stmtCell`: the even cell after the header and the nonce cell.
+fn stmt_cell(qp: &QpPlan) -> usize {
+    (qp.hdr + 4 * qp.stages.len() + 2) / 2 * 2
+}
+
+/// `SemVmQueryPhase.stmtDigest`: TurboSHAKE256 (domain `0x2E`, 32 bytes) of the root, six zero
+/// bytes, and per claim its point's and value's bytes; as four little-endian words.
+fn stmt_digest(k: &Kat) -> [u64; 4] {
+    let mut m = k.root.clone();
+    m.extend_from_slice(&[0; 6]);
+    for (z, v) in &k.claims {
+        m.extend_from_slice(z);
+        m.extend_from_slice(v);
+    }
+    let mut out = [0u8; 32];
+    dsig_field::keccak::turboshake256(&m, dsig_field::keccak::DOMAIN_SEM_STATEMENT, &mut out);
+    core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
 /// The fixed-count fields of a proof have the row's counts: otherwise there is no advice of the
 /// row's layout (the stream's positions and the program's stages are the row's).
-fn encodable(pf: &BinPcsProof, p: &BinPcsParams, n_claims: usize) -> bool {
-    pf.lane_evals.len() == n_claims
+fn encodable(pf: &BinPcsProof, p: &BinPcsParams, k: &Kat, n_claims: usize) -> bool {
+    k.claims.len() == n_claims
+        && k.claims.iter().all(|(z, _)| z.len() == 40 * p.bit_vars)
+        && pf.lane_evals.len() == n_claims
         && pf.sumcheck.len() == p.word_vars
         && pf.fold_terms.len() == p.total_folds()
         && pf.inner_roots.len() + 1 == p.fold_schedule.len()
@@ -155,8 +237,13 @@ fn stage_folds(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(BinExt, Bi
     Some(out)
 }
 
-/// The honest prover's advice for proof `pf` at the stage-0 list `qs`, with the folds `folds`.
-fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>]) -> Advice {
+fn ext_words(f: &BinExt) -> [u64; 5] {
+    core::array::from_fn(|i| f.0[i].0)
+}
+
+/// The honest prover's advice for proof `pf` at the stage-0 list `qs`, with the folds `folds` and
+/// the final codeword `fcw`.
+fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw: &[BinExt], stmt: [u64; 4]) -> Advice {
     let mut stages = Vec::new();
     let mut prev: Vec<u64> = qs.to_vec();
     for (s, &(k, h, _)) in qp.stages.iter().enumerate() {
@@ -178,7 +265,7 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>]) -> A
                 let f: Vec<BinExt> = (0..w as u64).map(|t| {
                     if pp < prev.len() && prev[pp] == (q << k) + t {
                         pp += 1;
-                        folds[s - 1][pp - 1]
+                        folds[s - 1].get(pp - 1).copied().unwrap_or(BinExt::ZERO)
                     } else {
                         ep += 1;
                         op.ext_fibers.get(ep - 1).copied().unwrap_or(BinExt::ZERO)
@@ -203,14 +290,16 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>]) -> A
             folds: folds[s].iter().map(fw).collect(),
         });
     }
-    Advice { stages, nonce: pf.pow_nonce }
+    Advice { stages, nonce: pf.pow_nonce, fcw: fcw.iter().map(ext_words).collect(), stmt }
 }
 
 /// The arena: the transcript's, then the header cells and the lists (`SemVmQueryPhase.qpHdr`).
 fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
     let n = qp.stages.len();
     assert_eq!(a.len(), 2 * qp.hdr, "the header follows the transcript's arena");
-    a.resize(2 * (qp.hdr + 4 * n + 1), 0);
+    let dc = stmt_cell(qp);
+    a.resize(2 * (dc + 2), 0);
+    a[2 * dc..2 * dc + 4].copy_from_slice(&adv.stmt);
     let alloc = |a: &mut Vec<u64>, ws: &[u64]| -> u64 {
         let c = a.len() / 2;
         a.extend_from_slice(ws);
@@ -228,7 +317,9 @@ fn lay_out(mut a: Vec<u64>, qp: &QpPlan, adv: &Advice) -> Vec<u64> {
         let h = 2 * (qp.hdr + 4 * s);
         a[h..h + 8].copy_from_slice(&[st.nbase, st.next, st.nsib, p_sib, p_sym, p_q, p_l, p_f]);
     }
+    let p_fc = alloc(&mut a, &adv.fcw.iter().flat_map(|f| f.iter().copied().chain([0])).collect::<Vec<_>>());
     a[2 * (qp.hdr + 4 * n)] = adv.nonce;
+    a[2 * (qp.hdr + 4 * n) + 1] = p_fc;
     a.resize(a.len() + 64, 0);
     a
 }
@@ -243,25 +334,37 @@ struct Run {
 }
 
 fn the_case(sh: &Shape, k: &Kat, honest_folds: Option<&[Vec<BinExt>]>) -> Option<(Run, BinPcsProof, Vec<u64>)> {
-    let p = BinPcsParams::for_target(sh.bits, BinTarget::Classical128).unwrap();
-    let pf = BinPcsProof::from_bytes(&k.proof).expect("a proof");
-    if !encodable(&pf, &p, k.claims.len()) {
+    let p = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
+    let pf = BinPcsProof::from_bytes(&k.proof)?;
+    let plan: TxPlan = tx_plan(sh.tx);
+    let n_claims = reference(sh).claims.len();
+    if !encodable(&pf, &p, k, n_claims) {
         return None;
     }
-    let plan: TxPlan = tx_plan(sh.tx);
     let qp = qp_plan(sh.qp);
     assert_eq!(qp.pow_bits, p.pow_bits as usize);
     let (stream, native) = replay(k, &p);
     let qs = queries(&sampled(&native, &plan));
     let fc = fold_challenges(&native, &p);
     let folds = stage_folds(&p, &pf, &qs.s, &fc).or_else(|| honest_folds.map(<[_]>::to_vec)).expect("folds");
-    let adv = advice(&qp, &pf, &qs.s, &folds);
+    let subs = Subspaces::new(p.word_vars + p.log_inv_rate, p.word_vars + 1);
+    let fcw = if pf.final_coeffs.len() == (1 << p.final_vars) + 1 { final_codeword(&p, &pf.final_coeffs, &subs) } else { Vec::new() };
+    let adv = advice(&qp, &pf, &qs.s, &folds, &fcw, stmt_digest(k));
     let prog = SemVmProgram::from_lean_book_bytes(sh.book).unwrap();
     Some((Run { prog, qp, tx_arena: arena(&stream, &plan, &qs), adv }, pf, qs.s))
 }
 
+/// A shape's reference opening: the honest one, or for an off-code label its only case.
+fn reference(sh: &Shape) -> Kat {
+    match sh.name {
+        "offcode0" => kat_case(sh.name, "hit"),
+        "offcode33" => kat_case(sh.name, "missed"),
+        n => kat(n),
+    }
+}
+
 fn honest(sh: &Shape) -> (Run, BinPcsProof, Vec<u64>) {
-    the_case(sh, &kat(sh.name), None).unwrap()
+    the_case(sh, &reference(sh), None).unwrap()
 }
 
 fn exec(prog: &SemVmProgram, a: Vec<u64>) -> SemExecution {
@@ -276,7 +379,7 @@ fn verdict(case: &str) -> &'static str {
 
 #[test]
 fn query_phase_accepts_the_honest_openings() {
-    for sh in [&C13, &C17, &C22] {
+    for sh in [&C13, &C17, &C22, &C16, &OFF33, &Q13, &Q17, &Q18] {
         let (r, pf, qs) = honest(sh);
         let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
         assert_eq!(e.statement.outcome, SemOutcome::Ok, "{}", sh.name);
@@ -288,6 +391,8 @@ fn query_phase_accepts_the_honest_openings() {
             want.push(st.queue.len() - leaves);
             assert_eq!(st.nsib as usize, pf.openings[s].siblings.len());
         }
+        want.extend([1, 1]);
+        assert_eq!(e.statement.settled_root, r.adv.stmt, "{}: the statement is the root and the claims", sh.name);
         assert_eq!(e.activation_counts[3..], want[..], "{}", sh.name);
         println!("{}: leaf / climb lanes per stage {:?}", sh.name, want);
     }
@@ -340,7 +445,8 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     let k = 1usize << r.qp.stages[0].0;
     let h = r.qp.stages[0].1;
     let mut forgeries: Vec<(&str, Advice, &[u8])> = Vec::new();
-    // 1. A base word changed, the queue's leaf item still the honest digest (and the climb above it).
+    // 1. A base word changed, the queue's leaf item still the honest digest (and the climb above it);
+    // its fold changes too, so the book without the check is the one without the leaf and fold checks.
     let mut adv = r.adv.clone();
     adv.stages[0].syms[3 * k] ^= 1;
     forgeries.push(("leaf", adv, include_bytes!("../artifacts/sem_vm/vp_c13_noleaf.sembook")));
@@ -408,6 +514,108 @@ fn query_phase_later_stage_list_and_count() {
     prove_verify(&weak, &w, "").unwrap();
 }
 
+/// The field half: every fiber's fold is checked, the last stage's against the final codeword.
+/// The off-code opening the model refuses with `finalpoly` traps, and runs and proves under the book
+/// without the fold check; its twin that misses the off-code fiber is accepted (the honest test). A
+/// codeword entry no query reads, changed, is refused by the codeword table's check alone.
+#[test]
+fn query_phase_final_codeword() {
+    assert_eq!(verdict("offcode0/hit"), "finalpoly");
+    assert_eq!(verdict("offcode33/missed"), "ok");
+    let (r, _, _) = honest(&OFF0);
+    let a = lay_out(r.tx_arena.clone(), &r.qp, &r.adv);
+    assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "offcode0/hit traps");
+    let weak = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_offcode0_nofold.sembook")).unwrap();
+    let w = exec(&weak, a);
+    assert_eq!(w.statement.outcome, SemOutcome::Ok, "without the fold check the off-code opening runs");
+    prove_verify(&weak, &w, "").unwrap();
+    let (r, _, qs) = honest(&C13);
+    let i = (0..r.adv.fcw.len() as u64).find(|i| !qs.contains(i)).unwrap() as usize;
+    let mut adv = r.adv.clone();
+    adv.fcw[i][2] ^= 1;
+    let a = lay_out(r.tx_arena.clone(), &r.qp, &adv);
+    assert_eq!(exec(&r.prog, a.clone()).statement.outcome, SemOutcome::Trap, "an unread codeword entry changed");
+    let weak = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_c13_nofcw.sembook")).unwrap();
+    let w = exec(&weak, a);
+    assert_eq!(w.statement.outcome, SemOutcome::Ok, "without the codeword check it runs");
+    prove_verify(&weak, &w, "").unwrap();
+}
+
+/// **Every known-answer case gets the model's verdict.** A case with advice of the program's
+/// layout (the proof decodes, and its fixed counts and the claims' count and lengths are the row's)
+/// runs to `Ok` exactly when `Dsig.Spine.BinPcsVerify.verifyDescriptor` accepts it; a case without
+/// one is one the model refuses with `decode`, `claims` or `shape`.
+#[test]
+fn verifier_program_gives_every_case_the_models_verdict() {
+    let mut ran = Vec::new();
+    let mut by_construction = Vec::new();
+    let mut folds = std::collections::HashMap::new();
+    for l in KAT.lines().filter(|l| l.trim_start().starts_with("\"case ")) {
+        let name = l.trim_start().trim_start_matches("\"case ").split(' ').next().unwrap();
+        let (sname, tag) = name.split_once('/').unwrap();
+        let v = verdict(name);
+        let sh = shape(sname);
+        let hf: &Vec<Vec<BinExt>> = folds.entry(sname).or_insert_with(|| {
+            let (r, _, _) = honest(sh);
+            r.adv.stages.iter().map(|s| s.folds.iter().map(|f| ext_of(f)).collect()).collect()
+        });
+        match the_case(sh, &kat_case(sname, tag), Some(hf)) {
+            None => {
+                assert!(["decode", "claims", "shape"].contains(&v), "{name}: no advice, verdict {v}");
+                by_construction.push(format!("{name} ({v})"));
+            }
+            Some((r, _, _)) => {
+                let e = exec(&r.prog, lay_out(r.tx_arena, &r.qp, &r.adv));
+                let want = if v == "ok" { SemOutcome::Ok } else { SemOutcome::Trap };
+                assert_eq!(e.statement.outcome, want, "{name}: the model says {v}");
+                ran.push(format!("{name} ({v})"));
+            }
+        }
+    }
+    println!("ran {}: {}", ran.len(), ran.join(", "));
+    println!("no advice {}: {}", by_construction.len(), by_construction.join(", "));
+    assert_eq!(ran.len() + by_construction.len(), 51);
+}
+
+/// The field checks refuse on their own: with the query phase not run, every c13 case the model
+/// refuses with `ringswitch` or `sumcheck` traps and the honest one runs; with the column and
+/// sum-check checks off as well, those cases run. (These two books leave the query phase's regions
+/// without lanes, which the prover does not take; the runs are executions, not proofs.)
+#[test]
+fn field_checks_refuse_on_their_own() {
+    let noq = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_c13_noquery.sembook")).unwrap();
+    let none = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/vp_c13_noquery_nofield.sembook")).unwrap();
+    let (h, _, _) = honest(&C13);
+    assert_eq!(exec(&noq, lay_out(h.tx_arena.clone(), &h.qp, &h.adv)).statement.outcome, SemOutcome::Ok);
+    let hf: Vec<Vec<BinExt>> = h.adv.stages.iter().map(|s| s.folds.iter().map(|f| ext_of(f)).collect()).collect();
+    for tag in ["lane", "value", "sumcheck_fold", "sumcheck_tail", "fold_term", "final_low", "final_high", "root"] {
+        let name = format!("c13/{tag}");
+        assert!(["ringswitch", "sumcheck"].contains(&verdict(&name)), "{name}");
+        let (r, _, _) = the_case(&C13, &kat_case("c13", tag), Some(&hf)).unwrap();
+        let a = lay_out(r.tx_arena, &r.qp, &r.adv);
+        assert_eq!(exec(&noq, a.clone()).statement.outcome, SemOutcome::Trap, "{name}: the field checks refuse it");
+        let w = exec(&none, a);
+        assert_eq!(w.statement.outcome, SemOutcome::Ok, "{name}: without them it runs");
+    }
+}
+
+/// The statement: an accepting run's root is the digest of the commitment root and the claims,
+/// computed from the words the transcript absorbed; a digest cell that is not it traps, and the
+/// statement of another opening's run differs.
+#[test]
+fn verifier_program_states_the_root_and_the_claims() {
+    let (r, _, _) = honest(&C13);
+    let e = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
+    assert_eq!(e.statement.outcome, SemOutcome::Ok);
+    assert_eq!(e.statement.settled_root, stmt_digest(&kat("c13")));
+    let mut adv = r.adv.clone();
+    adv.stmt[3] ^= 1;
+    assert_eq!(exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &adv)).statement.outcome, SemOutcome::Trap);
+    let (r16, _, _) = honest(&C16);
+    let e16 = exec(&r16.prog, lay_out(r16.tx_arena.clone(), &r16.qp, &r16.adv));
+    assert_ne!(e16.statement.settled_root, e.statement.settled_root);
+}
+
 /// Counts of the verifier program through the query phase at each shape (run with
 /// `--features dsig-field/opcount -- --ignored --nocapture`).
 #[test]
@@ -443,3 +651,4 @@ fn query_phase_measure() {
         println!("prove_ms {tp:.1} verify_ms {tv:.2}");
     }
 }
+

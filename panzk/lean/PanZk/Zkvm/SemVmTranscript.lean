@@ -430,9 +430,10 @@ def qSrc (ar : TxArena) (nq : Nat) : SemSrc := SP.region 2 "binpcs_queries" 1 do
   SP.mux more r i
 
 /-- The entry (region `0`): runs the transcript chain from the zero sponge, then, with `K ≤ Q`, the
-query list's chain on its length `K` (the arena's `kCell`), then `more K` (the query phase's chains,
-`SemVmQueryPhase`; nothing for the transcript alone); returns the transcript's answer. -/
-def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → SP Unit := fun _ => pure ()) : SemSrc :=
+query list's chain on its length `K` (the arena's `kCell`), then `more K r` on the transcript's
+answer `r` (the rest of the verifier, `SemVmQueryPhase`, which returns the statement's cell; for the
+transcript alone `r` itself), and returns what `more` returns. -/
+def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → Nat → SP Nat := fun _ r => pure r) : SemSrc :=
     SP.region 0 "binpcs_transcript_entry" 1 do
   let one ← SP.const 1#64
   let txId ← SP.const 1#64
@@ -447,8 +448,7 @@ def txEntrySrc (L : Nat) (ar : TxArena) (nq : Nat) (more : Nat → SP Unit := fu
   let kq ← SP.ltu qc k
   SP.trapIf kq
   let _ ← SP.callC one qId z k []
-  more k
-  return r
+  more k r
 
 def txBook (name : String) (p : TxPlan) (ck : TxChecks := {}) : SemBook :=
   { name, hashKind := .turboShake12, rootMode := .retWord,
@@ -481,7 +481,9 @@ def shippedRow (bitVars : Nat) (t : Dsig.ConcreteSecurity.BinPcsPlan.Target) : O
 
 /-- The known-answer shapes: name, row, claims. -/
 def txShapes : List (String × Nat × Dsig.ConcreteSecurity.BinPcsPlan.Target × Nat) :=
-  [("c13", 13, .classical128, 1), ("c17", 17, .classical128, 3), ("c22", 22, .classical128, 2)]
+  [("c13", 13, .classical128, 1), ("c17", 17, .classical128, 3), ("c22", 22, .classical128, 2),
+    ("c16", 16, .classical128, 1), ("offcode0", 16, .classical128, 1), ("offcode33", 16, .classical128, 1),
+    ("q13", 13, .qrom128, 2), ("q17", 17, .qrom128, 1), ("q18", 18, .qrom128, 1)]
 
 def emitTxArtifacts (outDir : String) : IO Unit := do
   IO.FS.createDirAll outDir
