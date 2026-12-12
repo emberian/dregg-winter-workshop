@@ -62,6 +62,7 @@ import Dsig.Piop.PointerLinkBatch
 import Dsig.Piop.PointerLinkSound
 import Dsig.Piop.PointerLinkRust
 import Dsig.Piop.PointerLinkBinExt
+import Dsig.Piop.PointerLinkRows
 import Dsig.Piop.PointerLinkZk
 import Dsig.Piop.PointerLinkParts
 import Dsig.Kripke.ModalFixpoint

@@ -12,17 +12,20 @@ or `ONE`, indices as the Rust slices them) and is proved equal to the model form
 | `mirror_pi(x)` | `mirrorPiRs` | `piW x = Π x_h (1 - x_h)` |
 | `entry_eval` (index part) | `idxEvalRs` | `Σ_{b<w} eq(τ_b, b) r_b`, the extension of `j ↦ compress τ_b j` at `r` |
 | `entry_eval` | `entryEvalRs` | `linComb` of `t_vals ++ [idx]` with `γ` |
-| `row_summand` | `rowSummandRs` | `rowSummandModel` |
+| `row_summand` (one row: a port of a lane) | `rowSummandRs` | `rowSummandModel` |
 | `row_target` | `rowTargetRs` | `rowTargetModel` |
 
 `compress` iterates the set bits of `x` by `trailing_zeros` and clears the lowest one; that visits
 the set bits in increasing order, which `compressRs` writes as a fold over `b < 64` that adds
 `eq_b[b]` when bit `b` is set. That is the one place where the Lean is not a line-by-line copy.
 
-`row_identity` is the glue: summed against `eq(τ_k, u)` over the rows (what the row sum-check
+A *row* of a host is one port of one lane (`PointerLinkRows`): the row sum-check runs over the
+port and lane variables together, so `row_summand` and `row_target` are the forms of one port.
+
+`row_identity` is the glue: summed against `eq(τ_k, x)` over the rows (what the row sum-check
 proves), the model summand minus the model target is
-`(A_k - access_k) + λ2 (R_k - rv_k) + λ · (batched mirror defect)`, with `Σ_u eq(τ_k, u) = 1`
-moving the `π` terms inside. That is the equation `lambda_separation` and
+`(A_k - access_k) + λ2 (R_k - rv_k) + λ · (batched mirror defect)`, with
+`Σ_x eq(τ_k, x) [x is a port] = live` moving the `π` terms inside. That is the equation `lambda_separation` and
 `batched_onehot_rejects` take apart.
 -/
 import Dsig.Piop.PointerLinkSound
@@ -86,42 +89,36 @@ def entryEvalRs (eqB : Nat → R) (gamma tVals r : List R) (indexed : Bool) : R 
   let m := (tVals.zip gamma).foldl (fun acc tg => add acc (mul tg.2 tg.1)) zero
   if indexed then add m (mul (gamma.getD tVals.length zero) (idxEvalRs eqB r)) else m
 
-/-- `row_summand(v)` for one host with `np` ports, `nc` coordinates and `d` chunks:
-`v = en[np] ++ coords[np·nc] ++ chunk[np·d] ++ mirror[np·d]`, port-major. -/
-def rowSummandRs (np nc d : Nat) (mu alpha gamma : List R) (lam lam2 : R) (v : List R) : R :=
-  let en := v.take np
-  let coords := (v.drop np).take (np * nc)
-  let chunk := (v.drop (np + np * nc)).take (np * d)
-  let mirror := v.drop (np + np * nc + np * d)
-  let step := fun (st : R × R) (p : Nat) =>
-    let prod := (List.range d).foldl (fun acc i => mul acc (chunk.getD (p * d + i) zero)) one
-    let val := (((coords.drop (p * nc)).take nc).zip gamma).foldl
-      (fun acc xg => add acc (mul xg.2 xg.1)) zero
-    let access := add st.1 (mul (mul (mu.getD p zero) (en.getD p zero)) (add prod (mul lam2 val)))
-    let oh := (List.range d).foldl (fun acc i => add acc
-      (mul (mul (alpha.getD (p * d + i) zero) (chunk.getD (p * d + i) zero))
-        (mirror.getD (p * d + i) zero))) st.2
-    (access, oh)
-  let st := (List.range np).foldl step (zero, zero)
-  add st.1 (mul lam st.2)
+/-- `row_summand(v)` of one row of a host with `nc` coordinates and `d` chunks:
+`v = [en] ++ coords[nc] ++ chunk[d] ++ mirror[d]`, `mu` the host's weight. -/
+def rowSummandRs (nc d : Nat) (mu : R) (alpha gamma : List R) (lam lam2 : R) (v : List R) : R :=
+  let coords := (v.drop 1).take nc
+  let chunk := (v.drop (1 + nc)).take d
+  let mirror := v.drop (1 + nc + d)
+  let prod := (List.range d).foldl (fun acc i => mul acc (chunk.getD i zero)) one
+  let val := (coords.zip gamma).foldl (fun acc xg => add acc (mul xg.2 xg.1)) zero
+  let oh := (List.range d).foldl (fun acc i => add acc
+    (mul (mul (alpha.getD i zero) (chunk.getD i zero)) (mirror.getD i zero))) zero
+  add (mul (mul mu (v.getD 0 zero)) (add prod (mul lam2 val))) (mul lam oh)
 
-/-- `row_target`: `access ^ λ2 rv ^ λ Σ_{p,i} α_{p,i} π(r_i)`, `r_i` the slice of chunk `i`. -/
-def rowTargetRs (np d : Nat) (widths shifts : Nat → Nat) (alpha : List R) (lam lam2 access rv : R)
-    (r : List R) : R :=
-  let pis := fun i => mirrorPiRs ((r.drop (shifts i)).take (widths i))
-  let oh := (List.range np).foldl (fun acc p => (List.range d).foldl
-    (fun acc i => add acc (mul (alpha.getD (p * d + i) zero) (pis i))) acc) zero
-  add (add access (mul lam2 rv)) (mul lam oh)
+/-- `row_target`: `access ^ λ2 rv ^ λ live Σ_i α_i π(r_i)`, `r_i` the slice of chunk `i` and
+`live = Σ_{p < P} eq(τ_port, p)` the weight of the rows that are ports (`eqPi` the `eq` table of
+the row point's port variables). -/
+def rowTargetRs (P d : Nat) (widths shifts : Nat → Nat) (eqPi : Nat → R) (alpha : List R)
+    (lam lam2 access rv : R) (r : List R) : R :=
+  let live := (List.range P).foldl (fun acc p => add acc (eqPi p)) zero
+  let oh := (List.range d).foldl (fun acc i => add acc
+    (mul (alpha.getD i zero) (mirrorPiRs ((r.drop (shifts i)).take (widths i))))) zero
+  add (add access (mul lam2 rv)) (mul (mul lam live) oh)
 
-/-- The model summand of one row, from the per-port values. -/
-def rowSummandModel (np d : Nat) (mu en V prod : Nat → R) (alpha e e' : Nat → Nat → R)
-    (lam lam2 : R) : R :=
-  add (sumTo (fun p => mul (mul (mu p) (en p)) (add (prod p) (mul lam2 (V p)))) np)
-    (mul lam (sumTo (fun p => sumTo (fun i => mul (mul (alpha p i) (e p i)) (e' p i)) d) np))
+/-- The model summand of one row, from its values. -/
+def rowSummandModel (d : Nat) (mu en V prod : R) (alpha e e' : Nat → R) (lam lam2 : R) : R :=
+  add (mul (mul mu en) (add prod (mul lam2 V)))
+    (mul lam (sumTo (fun i => mul (mul (alpha i) (e i)) (e' i)) d))
 
-/-- The model target. -/
-def rowTargetModel (np d : Nat) (alpha : Nat → Nat → R) (pis : Nat → R) (lam lam2 access rv : R) : R :=
-  add (add access (mul lam2 rv)) (mul lam (sumTo (fun p => sumTo (fun i => mul (alpha p i) (pis i)) d) np))
+/-- The model target; `live` is the weight of the rows that are ports. -/
+def rowTargetModel (d : Nat) (alpha pis : Nat → R) (lam lam2 access rv live : R) : R :=
+  add (add access (mul lam2 rv)) (mul (mul lam live) (sumTo (fun i => mul (alpha i) (pis i)) d))
 
 theorem foldl_zip_lin (xs gs : List R) (a : R) (h : xs.length ≤ gs.length) :
     (xs.zip gs).foldl (fun acc xg => add acc (mul xg.2 xg.1)) a = linComb a xs gs := by
@@ -271,52 +268,31 @@ theorem foldl_pair (step : R × R → Nat → R × R) (F G : Nat → R)
       = (add a (add (sumTo F n) (F n)), add b (add (sumTo G n) (G n)))
     rw [add_assoc, add_assoc]
 
-omit [LawfulIntegralDomain R] in
-theorem slice_coords (v : List R) (np nc p : Nat) (hp : p < np) :
-    (((v.drop np).take (np * nc)).drop (p * nc)).take nc = (v.drop (np + p * nc)).take nc := by
-  have h : p * nc + nc ≤ np * nc := by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right nc hp
-  rw [List.drop_take, List.take_take, List.drop_drop, Nat.min_eq_left (by omega)]
-
-/-- **`row_summand` is the model summand**, with the per-row values read from `v` at the Rust's
-offsets: `en_p = v[p]`, the `nc` coordinates of port `p` at `np + p·nc`, chunk `(p, i)` at
-`np + np·nc + p·d + i` and its mirror form `np·d` further; `V_p = Σ_c γ_c coord_{p,c}`. -/
-theorem rowSummandRs_eq (np nc d : Nat) (mu alpha gamma : List R) (lam lam2 : R) (v : List R)
+/-- **`row_summand` is the model summand**, with the row's values read from `v` at the Rust's
+offsets: `en = v[0]`, the `nc` coordinates at `1`, chunk `i` at `1 + nc + i` and its mirror form
+`d` further; `V = Σ_c γ_c coord_c`. -/
+theorem rowSummandRs_eq (nc d : Nat) (mu : R) (alpha gamma : List R) (lam lam2 : R) (v : List R)
     (hγ : nc ≤ gamma.length) :
-    rowSummandRs np nc d mu alpha gamma lam lam2 v
-      = rowSummandModel np d (fun p => mu.getD p zero) (fun p => v.getD p zero)
-          (fun p => linComb zero ((v.drop (np + p * nc)).take nc) gamma)
-          (fun p => prodTo (fun i => v.getD (np + np * nc + (p * d + i)) zero) d)
-          (fun p i => alpha.getD (p * d + i) zero)
-          (fun p i => v.getD (np + np * nc + (p * d + i)) zero)
-          (fun p i => v.getD (np + np * nc + np * d + (p * d + i)) zero) lam lam2 := by
-  let chunk := (v.drop (np + np * nc)).take (np * d)
-  let mirror := v.drop (np + np * nc + np * d)
-  let coords := (v.drop np).take (np * nc)
-  let F : Nat → R := fun p => mul (mul (mu.getD p zero) ((v.take np).getD p zero))
-    (add ((List.range d).foldl (fun acc i => mul acc (chunk.getD (p * d + i) zero)) one)
-      (mul lam2 (((coords.drop (p * nc)).take nc).zip gamma |>.foldl
-        (fun acc xg => add acc (mul xg.2 xg.1)) zero)))
-  let G : Nat → R := fun p => sumTo (fun i => mul (mul (alpha.getD (p * d + i) zero)
-    (chunk.getD (p * d + i) zero)) (mirror.getD (p * d + i) zero)) d
+    rowSummandRs nc d mu alpha gamma lam lam2 v
+      = rowSummandModel d mu (v.getD 0 zero)
+          (linComb zero ((v.drop 1).take nc) gamma)
+          (prodTo (fun i => v.getD (1 + nc + i) zero) d)
+          (fun i => alpha.getD i zero)
+          (fun i => v.getD (1 + nc + i) zero)
+          (fun i => v.getD (1 + nc + d + i) zero) lam lam2 := by
+  have hc : ∀ i, i < d → ((v.drop (1 + nc)).take d).getD i zero = v.getD (1 + nc + i) zero :=
+    fun i hi => by rw [getD_take' _ _ _ _ hi, getD_drop']
+  have hp : prodTo (fun i => ((v.drop (1 + nc)).take d).getD i zero) d
+      = prodTo (fun i => v.getD (1 + nc + i) zero) d := prodTo_congr d hc
+  have ho : sumTo (fun i => mul (mul (alpha.getD i zero) (((v.drop (1 + nc)).take d).getD i zero))
+        ((v.drop (1 + nc + d)).getD i zero)) d
+      = sumTo (fun i => mul (mul (alpha.getD i zero) (v.getD (1 + nc + i) zero))
+        (v.getD (1 + nc + d + i) zero)) d :=
+    sumTo_congr d (fun i hi => by rw [hc i hi, getD_drop'])
   unfold rowSummandRs rowSummandModel
   simp only []
-  rw [foldl_pair _ F G ?hs np zero zero, zero_add, zero_add]
-  case hs => exact fun a b p => Prod.ext rfl (foldl_range_add _ _ _)
-  have hpd : ∀ p i, p < np → i < d → p * d + i < np * d := fun p i hp hi => by
-    have : p * d + d ≤ np * d := by rw [← Nat.succ_mul]; exact Nat.mul_le_mul_right d hp
-    omega
-  congr 1
-  · refine sumTo_congr np (fun p hp => ?_)
-    show mul (mul (mu.getD p zero) ((v.take np).getD p zero)) (add _ _) = _
-    rw [foldl_range_mul, one_mul, getD_take' _ _ _ _ hp, slice_coords v np nc p hp,
-      foldl_zip_lin _ _ _ (by simp; omega)]
-    rw [prodTo_congr d (fun i hi => by
-      show chunk.getD (p * d + i) zero = v.getD (np + np * nc + (p * d + i)) zero
-      rw [getD_take' _ _ _ _ (hpd p i hp hi), getD_drop'])]
-  · congr 1
-    refine sumTo_congr np (fun p hp => sumTo_congr d (fun i hi => ?_))
-    show mul (mul _ (chunk.getD (p * d + i) zero)) (mirror.getD (p * d + i) zero) = _
-    rw [getD_take' _ _ _ _ (hpd p i hp hi), getD_drop', getD_drop']
+  rw [foldl_range_mul, one_mul, foldl_range_add, zero_add, foldl_zip_lin _ _ _ (by simp; omega),
+    hp, ho]
 
 local instance addAssocR : Std.Associative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_assoc⟩
 local instance addCommR : Std.Commutative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_comm⟩
@@ -331,76 +307,66 @@ theorem gap_identity (A Rt W acc rv P lam lam2 : R) :
   simp only [sub_eq_add_neg, neg_add]
   ac_rfl
 
-/-- **The row identity.** Summed against `eq(τ_k, u)` over the rows (the claim of the row
-sum-check), the model summand minus the model target is
-`(A - access) + λ2 (R - rv) + λ O`, where `A = Σ_u eq(τ_k,u) Σ_p μ_p en_p prod_p` is the true
-access share, `R = Σ_u eq(τ_k,u) Σ_p μ_p en_p V_p` the true `rv` share, and
-`O = Σ_u eq(τ_k,u) Σ_{p,i} α_{p,i} (e e' - π_i)` the batched mirror defect. -/
-theorem row_identity (np d : Nat) (τ : List R) (mu : Nat → R) (en V prod : Nat → Nat → R)
-    (alpha : Nat → Nat → R) (e e' : Nat → Nat → Nat → R) (pis : Nat → R)
-    (lam lam2 access rv : R) :
-    sub (sumTo (fun u => mul (eqTab τ u) (rowSummandModel np d mu (en u) (V u) (prod u) alpha (e u)
-        (e' u) lam lam2)) (2 ^ τ.length)) (rowTargetModel np d alpha pis lam lam2 access rv)
-      = add (add (sub (sumTo (fun u => mul (eqTab τ u)
-              (sumTo (fun p => mul (mul (mu p) (en u p)) (prod u p)) np)) (2 ^ τ.length)) access)
-            (mul lam2 (sub (sumTo (fun u => mul (eqTab τ u)
-              (sumTo (fun p => mul (mul (mu p) (en u p)) (V u p)) np)) (2 ^ τ.length)) rv)))
-          (mul lam (sumTo (fun u => mul (eqTab τ u) (sumTo (fun p => sumTo (fun i =>
-            mul (alpha p i) (sub (mul (e u p i) (e' u p i)) (pis i))) d) np)) (2 ^ τ.length))) := by
+/-- **The row identity.** `real x` is `1` on a row that is a port and `0` on a row of no port,
+and `live = Σ_x eq(τ_k, x) real x`. Summed against `eq(τ_k, x)` over the rows (the claim of the row
+sum-check), the model summand minus the model target is `(A - access) + λ2 (R - rv) + λ O`, where
+`A = Σ_x eq(τ_k,x) μ en prod` is the true access share, `R = Σ_x eq(τ_k,x) μ en V` the true `rv`
+share, and `O = Σ_x eq(τ_k,x) Σ_i α_i (e_i e'_i - real · π_i)` the batched mirror defect: a port's
+chunk against `π`, the chunk of a row of no port against zero. -/
+theorem row_identity (d : Nat) (τ : List R) (mu : R) (en V prod real : Nat → R)
+    (alpha : Nat → R) (e e' : Nat → Nat → R) (pis : Nat → R)
+    (lam lam2 access rv live : R)
+    (hlive : sumTo (fun x => mul (eqTab τ x) (real x)) (2 ^ τ.length) = live) :
+    sub (sumTo (fun x => mul (eqTab τ x) (rowSummandModel d mu (en x) (V x) (prod x) alpha (e x)
+        (e' x) lam lam2)) (2 ^ τ.length)) (rowTargetModel d alpha pis lam lam2 access rv live)
+      = add (add (sub (sumTo (fun x => mul (eqTab τ x) (mul (mul mu (en x)) (prod x)))
+              (2 ^ τ.length)) access)
+            (mul lam2 (sub (sumTo (fun x => mul (eqTab τ x) (mul (mul mu (en x)) (V x)))
+              (2 ^ τ.length)) rv)))
+          (mul lam (sumTo (fun x => mul (eqTab τ x) (sumTo (fun i =>
+            mul (alpha i) (sub (mul (e x i) (e' x i)) (mul (real x) (pis i)))) d)) (2 ^ τ.length))) := by
   let N := 2 ^ τ.length
-  let Y : Nat → R := fun u => sumTo (fun p => sumTo (fun i => mul (mul (alpha p i) (e u p i))
-    (e' u p i)) d) np
-  let Pt : R := sumTo (fun p => sumTo (fun i => mul (alpha p i) (pis i)) d) np
-  have hrow : ∀ u, mul (eqTab τ u) (rowSummandModel np d mu (en u) (V u) (prod u) alpha (e u)
-      (e' u) lam lam2)
-      = add (add (mul (eqTab τ u) (sumTo (fun p => mul (mul (mu p) (en u p)) (prod u p)) np))
-          (mul lam2 (mul (eqTab τ u) (sumTo (fun p => mul (mul (mu p) (en u p)) (V u p)) np))))
-        (mul lam (mul (eqTab τ u) (Y u))) := fun u => by
+  let Y : Nat → R := fun x => sumTo (fun i => mul (mul (alpha i) (e x i)) (e' x i)) d
+  let Pt : R := sumTo (fun i => mul (alpha i) (pis i)) d
+  have hrow : ∀ x, mul (eqTab τ x) (rowSummandModel d mu (en x) (V x) (prod x) alpha (e x)
+      (e' x) lam lam2)
+      = add (add (mul (eqTab τ x) (mul (mul mu (en x)) (prod x)))
+          (mul lam2 (mul (eqTab τ x) (mul (mul mu (en x)) (V x)))))
+        (mul lam (mul (eqTab τ x) (Y x))) := fun x => by
     unfold rowSummandModel
-    have hs : sumTo (fun p => mul (mul (mu p) (en u p)) (add (prod u p) (mul lam2 (V u p)))) np
-        = add (sumTo (fun p => mul (mul (mu p) (en u p)) (prod u p)) np)
-          (mul lam2 (sumTo (fun p => mul (mul (mu p) (en u p)) (V u p)) np)) := by
-      rw [← pl_sumTo_mul_left, ← pl_sumTo_add]
-      exact sumTo_congr np (fun p _ => by rw [left_distrib, mul_left_comm' (mul (mu p) (en u p))])
-    rw [hs, left_distrib, left_distrib, mul_left_comm' (eqTab τ u) lam2, mul_left_comm' (eqTab τ u) lam]
-  have hO : sumTo (fun u => mul (eqTab τ u) (sumTo (fun p => sumTo (fun i =>
-      mul (alpha p i) (sub (mul (e u p i) (e' u p i)) (pis i))) d) np)) N
-      = sub (sumTo (fun u => mul (eqTab τ u) (Y u)) N) Pt := by
-    have h1 : ∀ u, sumTo (fun p => sumTo (fun i =>
-        mul (alpha p i) (sub (mul (e u p i) (e' u p i)) (pis i))) d) np = sub (Y u) Pt := fun u => by
-      rw [← pl_sumTo_sub]
-      refine sumTo_congr np (fun p _ => ?_)
-      rw [← pl_sumTo_sub]
-      exact sumTo_congr d (fun i _ => by rw [mul_sub, mul_assoc])
-    rw [sumTo_congr N (fun u _ => by rw [h1 u, mul_sub]), pl_sumTo_sub, pl_sumTo_mul_right,
-      sumTo_eqTab_one, one_mul]
-  rw [sumTo_congr N (fun u _ => hrow u), pl_sumTo_add, pl_sumTo_add, pl_sumTo_mul_left,
+    rw [left_distrib (mul mu (en x)), mul_left_comm' (mul mu (en x)) lam2, left_distrib,
+      left_distrib, mul_left_comm' (eqTab τ x) lam2, mul_left_comm' (eqTab τ x) lam]
+  have hO : sumTo (fun x => mul (eqTab τ x) (sumTo (fun i =>
+      mul (alpha i) (sub (mul (e x i) (e' x i)) (mul (real x) (pis i)))) d)) N
+      = sub (sumTo (fun x => mul (eqTab τ x) (Y x)) N) (mul live Pt) := by
+    have h1 : ∀ x, sumTo (fun i =>
+        mul (alpha i) (sub (mul (e x i) (e' x i)) (mul (real x) (pis i)))) d
+        = sub (Y x) (mul (real x) Pt) := fun x => by
+      rw [← pl_sumTo_mul_left, ← pl_sumTo_sub]
+      exact sumTo_congr d (fun i _ => by rw [mul_sub, mul_assoc, mul_left_comm' (alpha i) (real x)])
+    rw [sumTo_congr N (fun x _ => by rw [h1 x, mul_sub, ← mul_assoc]), pl_sumTo_sub,
+      pl_sumTo_mul_right, hlive]
+  rw [sumTo_congr N (fun x _ => hrow x), pl_sumTo_add, pl_sumTo_add, pl_sumTo_mul_left,
     pl_sumTo_mul_left, hO]
   unfold rowTargetModel
+  rw [mul_assoc lam live]
   exact gap_identity _ _ _ _ _ _ _ _
 
 variable (h2 : Char2 R)
 include h2
 
-/-- **`row_target` is the model target**, `π` of each chunk's slice computed by `mirror_pi`. -/
-theorem rowTargetRs_eq (np d : Nat) (widths shifts : Nat → Nat) (alpha : List R)
+/-- **`row_target` is the model target**, `π` of each chunk's slice computed by `mirror_pi` and
+`live` the sum of the first `P` entries of the port variables' `eq` table. -/
+theorem rowTargetRs_eq (P d : Nat) (widths shifts : Nat → Nat) (eqPi : Nat → R) (alpha : List R)
     (lam lam2 access rv : R) (r : List R) :
-    rowTargetRs np d widths shifts alpha lam lam2 access rv r
-      = rowTargetModel np d (fun p i => alpha.getD (p * d + i) zero)
-          (fun i => piW ((r.drop (shifts i)).take (widths i))) lam lam2 access rv := by
+    rowTargetRs P d widths shifts eqPi alpha lam lam2 access rv r
+      = rowTargetModel d (fun i => alpha.getD i zero)
+          (fun i => piW ((r.drop (shifts i)).take (widths i))) lam lam2 access rv (sumTo eqPi P) := by
   unfold rowTargetRs rowTargetModel
   simp only []
+  rw [foldl_range_add, zero_add, foldl_range_add, zero_add]
   congr 2
-  have : ∀ acc p, (List.range d).foldl (fun acc i => add acc (mul (alpha.getD (p * d + i) zero)
-      (mirrorPiRs ((r.drop (shifts i)).take (widths i))))) acc
-      = add acc (sumTo (fun i => mul (alpha.getD (p * d + i) zero)
-          (piW ((r.drop (shifts i)).take (widths i)))) d) := fun acc p => by
-    rw [foldl_range_add]
-    congr 1
-    exact sumTo_congr d (fun i _ => by rw [mirrorPiRs_eq h2])
-  simp only [this]
-  rw [foldl_range_add (fun p => sumTo (fun i => mul (alpha.getD (p * d + i) zero)
-    (piW ((r.drop (shifts i)).take (widths i)))) d), zero_add]
+  exact sumTo_congr d (fun i _ => by rw [mirrorPiRs_eq h2])
 
 end RowForms
 

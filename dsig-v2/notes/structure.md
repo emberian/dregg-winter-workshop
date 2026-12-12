@@ -261,6 +261,15 @@ block statement of `PortChecks.mle_blocks`' kind) and the instances. No paramete
 *Invalidates*: every `sem_vm` proof's bytes (`PointerLinkCo` has no other user; the hiding link
 is separate).
 
+*Built* (2026-12-12, `pointer-link.md` section 10). One thing differs from the sketch above: a
+row of no port holds the zero word, not a pointer, because the tiled layout commits nothing
+there; the mirror check reads such a row against zero and weights the target's `pi` term by the
+rows that are ports. Measured at `vp_c22` against section 2's prediction (0.83M products, 59k
+permutations, 0.7 MB): 855,038 products, 50,079 permutations, 710,299 B [M]. The prover: 1,618 →
+1,491 ms (median of 5, hbox, 8 threads), with 5.9% more field products [M]; the 1.1 to 1.6 times
+of the experiment above did not appear, since a row sum-check over a few long tables is faster
+than one over many short ones.
+
 **(b) Static reads.** A read whose address the program fixes should not be a lookup: no pointer
 word, no one-hot check. With (a) in place this is the static link with a per-port public
 position, gathered the same way; its meaning is a read whose key the link pins (section 4.2).
@@ -490,7 +499,7 @@ quantum bound (`dsig-binfield/src/accounting.rs`).
 
 ## 7. Order of building, and what is ember's
 
-1. **Ports as rows** in `PointerLinkCo`, then the adjacent link and the permutations' values;
+1. **Ports as rows** in `PointerLinkCo` (done 2026-12-12, section 4.1), then the adjacent link and the permutations' values;
    Lean in `Dsig.Piop.PointerLink*` and `PortChecks`; refusals as today (each shown to pass with
    its check off); target: section 2's S1 figures on `vp_c22`.
 2. **Static keyed reads**: the arena at a public position, `SOp.look` with its inputs, the
