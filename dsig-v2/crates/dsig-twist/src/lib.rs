@@ -42,6 +42,8 @@ pub use zk::{
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
+mod kat;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod zk_tests;
