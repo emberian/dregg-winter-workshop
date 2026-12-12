@@ -28,7 +28,8 @@ module gives the source program a meaning and proves the circuit has no other.
    circuit), then every enabled lane's record and the entry's are in `BookSem`. Those three are
    the only hypotheses. The semantics is a relation because an allocation may return any cell
    holding its pairs.
-4. **Field values.** A region may compute in `GF(2^320)`: the evaluator gives `SOp.extLin`,
+4. **Field values.** A region may compute in `GF(2^320)`: the evaluator gives `SOp.extLin`
+   (`c + Σ κ_i x_{a_i}^(2^{f_i})`, a product by a constant `κ_i` a coefficient, not a field row),
    `extMul`, `extFromWords` and `extToWords` their meaning in `BinExt320` (`estepX`), and
    `compile_refines` takes, beside the word circuit, the region's field system (`FieldSat`: every
    field row holds on the lane's slots, and every slot of the block has zero tail words). Its slots
@@ -41,7 +42,9 @@ module gives the source program a meaning and proves the circuit has no other.
    circuit and is outside the semantics. `tooth_field_satisfiable`, `tooth_field_rows_load_bearing`
    (a lane claiming `X (X + 1) = 7` satisfies its word circuit, fails its field system, and the
    evaluator says `6`) and `tooth_field_tail_load_bearing` (a nonzero tail word passes every field
-   row and leaves the slot non-canonical).
+   row and leaves the slot non-canonical). `tooth_coef_satisfiable`, `tooth_coef_load_bearing`: a
+   product by the constant `X` is a coefficient in the output's row (no multiplying row), and a lane
+   that drops it satisfies its word circuit and fails its field system.
 -/
 
 namespace PanZk.Zkvm.SemVmRefine
@@ -174,7 +177,7 @@ def xv (xs : List BinExt320) (i : Nat) : BinExt320 := xs.getD i 0
 
 /-- One operation with the field values (`GF(2^320)`, `BinExt320`). -/
 def estepX (p : ESt × List BinExt320) : SOp → ESt × List BinExt320
-  | .extLin c ts => (p.1, p.2 ++ [ts.foldl (fun acc t => acc + frob t.2 (xv p.2 t.1)) c])
+  | .extLin c ts => (p.1, p.2 ++ [ts.foldl (fun acc t => acc + t.2.2 * frob t.2.1 (xv p.2 t.1)) c])
   | .extMul a b => (p.1, p.2 ++ [xv p.2 a * xv p.2 b])
   | .extFromWords ws =>
     (p.1, p.2 ++ [BinExt320.ofWords ((ws.map p.1.v).getD 0 0#64).toNat ((ws.map p.1.v).getD 1 0#64).toNat
@@ -1240,22 +1243,35 @@ theorem eval_const (S : Nat → Fin 512 → Bool) (c : BinExt320) : evalLin S (E
   simp only [evalLin, ELin.const, evalLinTerms]; grind
 
 theorem eval_slot (S : Nat → Fin 512 → Bool) (s : Nat) : evalLin S (ELin.slot s) = evalSlot (S s) := by
-  simp only [evalLin, ELin.slot, evalLinTerms]; show 0 + (evalSlot (S s) + 0) = _; grind
+  simp only [evalLin, ELin.slot, evalLinTerms]; show 0 + (1 * evalSlot (S s) + 0) = _; grind
 
 theorem eval_add (S : Nat → Fin 512 → Bool) (x y : BinExtLin) :
     evalLin S (ELin.add x y) = evalLin S x + evalLin S y := by
   simp only [evalLin, ELin.add, evalLinTerms_append]; grind
 
 theorem evalLinTerms_frob (S : Nat → Fin 512 → Bool) (g : Nat) :
-    ∀ ts : List BinExtTerm, evalLinTerms S (ts.map fun t => ⟨t.slot, (t.frob + g) % 320⟩) = frob g (evalLinTerms S ts)
+    ∀ ts : List BinExtTerm, evalLinTerms S (ts.map fun t => ⟨t.slot, (t.frob + g % 320) % 320, frob (g % 320) t.coef⟩) =
+      frob g (evalLinTerms S ts)
   | [] => by simp only [List.map_nil, evalLinTerms]; exact (frob_zeroE g).symm
   | t :: ts => by
     simp only [List.map_cons, evalLinTerms, evalLinTerms_frob S g ts]
-    rw [frob_addE, frob_mod, frob_add]
+    rw [frob_addE, frob_mod, frob_mod, frob_add, frob_mod]
+    exact congrArg (· + frob g (evalLinTerms S ts)) (BinExtRecursion.frob_mul g _ _).symm
 
 theorem eval_frobBy (S : Nat → Fin 512 → Bool) (f : Nat) (x : BinExtLin) :
     evalLin S (ELin.frobBy f x) = frob f (evalLin S x) := by
-  simp only [evalLin, ELin.frobBy, evalLinTerms_frob, frob_addE, frob_mod]
+  simp only [evalLin, ELin.frobBy]
+  rw [evalLinTerms_frob, frob_addE, frob_mod]
+
+theorem evalLinTerms_scale (S : Nat → Fin 512 → Bool) (k : BinExt320) :
+    ∀ ts : List BinExtTerm, evalLinTerms S (ts.map fun t => ⟨t.slot, t.frob, k * t.coef⟩) = k * evalLinTerms S ts
+  | [] => by simp only [List.map_nil, evalLinTerms]; grind
+  | t :: ts => by
+    simp only [List.map_cons, evalLinTerms, evalLinTerms_scale S k ts]; grind
+
+theorem eval_scale (S : Nat → Fin 512 → Bool) (k : BinExt320) (x : BinExtLin) :
+    evalLin S (ELin.scale k x) = k * evalLin S x := by
+  simp only [evalLin, ELin.scale, evalLinTerms_scale]; grind
 
 theorem getD_eval (S : Nat → Fin 512 → Bool) (env : List BinExtLin) (xs : List BinExt320)
     (h : env.map (evalLin S) = xs) (i : Nat) : evalLin S (env.getD i (ELin.const 0)) = xs.getD i 0 := by
@@ -1267,17 +1283,17 @@ theorem getD_eval (S : Nat → Fin 512 → Bool) (env : List BinExtLin) (xs : Li
     | succ n => exact ih n
 
 theorem eval_ofTerms (S : Nat → Fin 512 → Bool) (env : List BinExtLin) (xs : List BinExt320)
-    (h : env.map (evalLin S) = xs) (c : BinExt320) (ts : List (Nat × Nat)) :
-    evalLin S (ELin.ofTerms c env ts) = ts.foldl (fun acc t => acc + frob t.2 (xs.getD t.1 0)) c := by
+    (h : env.map (evalLin S) = xs) (c : BinExt320) (ts : List (Nat × Nat × BinExt320)) :
+    evalLin S (ELin.ofTerms c env ts) = ts.foldl (fun acc t => acc + t.2.2 * frob t.2.1 (xs.getD t.1 0)) c := by
   unfold ELin.ofTerms
   suffices ∀ (L : BinExtLin) (v : BinExt320), evalLin S L = v →
-      evalLin S (ts.foldl (fun acc t => ELin.add acc (ELin.frobBy t.2 (env.getD t.1 (ELin.const 0)))) L) =
-        ts.foldl (fun acc t => acc + frob t.2 (xs.getD t.1 0)) v from this _ _ (eval_const S c)
+      evalLin S (ts.foldl (fun acc t => ELin.add acc (ELin.scale t.2.2 (ELin.frobBy t.2.1 (env.getD t.1 (ELin.const 0))))) L) =
+        ts.foldl (fun acc t => acc + t.2.2 * frob t.2.1 (xs.getD t.1 0)) v from this _ _ (eval_const S c)
   induction ts with
   | nil => intro L v hv; exact hv
   | cons t ts ih =>
     intro L v hv
-    exact ih _ _ (by rw [eval_add, eval_frobBy, getD_eval S env xs h, hv])
+    exact ih _ _ (by rw [eval_add, eval_scale, eval_frobBy, getD_eval S env xs h, hv])
 
 theorem eval_bareSlot (S : Nat → Fin 512 → Bool) {l : BinExtLin} {s : Nat} (h : ELin.bareSlot? l = some s) :
     evalLin S l = evalSlot (S s) := by
@@ -1288,12 +1304,12 @@ theorem eval_bareSlot (S : Nat → Fin 512 → Bool) {l : BinExtLin} {s : Nat} (
     split at h
     · rename_i hc
       cases h
-      obtain ⟨hc0, hf⟩ := hc
+      obtain ⟨hc0, hf, hk⟩ := hc
       simp only at hc0
-      obtain ⟨sl, fr⟩ := t
-      simp only at hf
-      subst hc0 hf ht
-      simp only [evalLin, evalLinTerms]; show 0 + (evalSlot (S sl) + 0) = _; grind
+      obtain ⟨sl, fr, k⟩ := t
+      simp only at hf hk
+      subst hc0 hf hk ht
+      simp only [evalLin, evalLinTerms]; show 0 + (1 * evalSlot (S sl) + 0) = _; grind
     · cases h
   · cases h
 
@@ -1387,7 +1403,7 @@ theorem xval_eval {w : Nat → BitVec 64} {sb : Nat} {p : RSt × XSt} {q : ESt �
     (i : Nat) : evalLin (laneSlots w sb) (xval p.2 i) = xv q.2 i :=
   getD_eval _ _ _ h.ext i
 
-theorem sim_extLin (w : Nat → BitVec 64) (sb : Nat) (c : BinExt320) (ts : List (Nat × Nat)) (p : RSt × XSt) :
+theorem sim_extLin (w : Nat → BitVec 64) (sb : Nat) (c : BinExt320) (ts : List (Nat × Nat × BinExt320)) (p : RSt × XSt) :
     Mono2 p (stepX sb p (.extLin c ts)) ∧ (Sat2 w sb (stepX sb p (.extLin c ts)) →
       StepSim2 w sb p (stepX sb p (.extLin c ts)) (fun q => estepX q (.extLin c ts))) := by
   refine ⟨⟨⟨fun _ h => h, fun _ h => h⟩, fun _ h => h⟩, fun _ => ⟨[], by simp [stepX], fun q T hrel hrs => ⟨⟨hrel.rel, ?_⟩, ?_⟩⟩⟩
@@ -1578,6 +1594,9 @@ theorem slotsLt_add {n : Nat} {x y : BinExtLin} (hx : SlotsLt n x) (hy : SlotsLt
 theorem slotsLt_frobBy {n : Nat} (f : Nat) {x : BinExtLin} (hx : SlotsLt n x) : SlotsLt n (ELin.frobBy f x) := by
   intro t ht; simp only [ELin.frobBy, List.mem_map] at ht; obtain ⟨u, hu, rfl⟩ := ht; exact hx u hu
 
+theorem slotsLt_scale {n : Nat} (k : BinExt320) {x : BinExtLin} (hx : SlotsLt n x) : SlotsLt n (ELin.scale k x) := by
+  intro t ht; simp only [ELin.scale, List.mem_map] at ht; obtain ⟨u, hu, rfl⟩ := ht; exact hx u hu
+
 theorem slotsLt_getD {n : Nat} {env : List BinExtLin} (h : ∀ l ∈ env, SlotsLt n l) (i : Nat) :
     SlotsLt n (env.getD i (ELin.const 0)) := by
   rw [List.getD_eq_getElem?_getD]
@@ -1586,13 +1605,14 @@ theorem slotsLt_getD {n : Nat} {env : List BinExtLin} (h : ∀ l ∈ env, SlotsL
   | some l => exact h l (List.mem_of_getElem? hi)
 
 theorem slotsLt_ofTerms {n : Nat} {env : List BinExtLin} (h : ∀ l ∈ env, SlotsLt n l) (c : BinExt320)
-    (ts : List (Nat × Nat)) : SlotsLt n (ELin.ofTerms c env ts) := by
+    (ts : List (Nat × Nat × BinExt320)) : SlotsLt n (ELin.ofTerms c env ts) := by
   unfold ELin.ofTerms
-  suffices ∀ L, SlotsLt n L → SlotsLt n (ts.foldl (fun acc t => ELin.add acc (ELin.frobBy t.2 (env.getD t.1 (ELin.const 0)))) L)
+  suffices ∀ L, SlotsLt n L →
+      SlotsLt n (ts.foldl (fun acc t => ELin.add acc (ELin.scale t.2.2 (ELin.frobBy t.2.1 (env.getD t.1 (ELin.const 0))))) L)
     from this _ (slotsLt_const n c)
   induction ts with
   | nil => exact fun _ h => h
-  | cons t ts ih => exact fun L hL => ih _ (slotsLt_add hL (slotsLt_frobBy _ (slotsLt_getD h _)))
+  | cons t ts ih => exact fun L hL => ih _ (slotsLt_add hL (slotsLt_scale _ (slotsLt_frobBy _ (slotsLt_getD h _))))
 
 theorem xinv_field {x : XSt} (h : XInv x) (a b c : BinExtLin) (st : RSt) (ha : SlotsLt x.nslot a)
     (hb : SlotsLt x.nslot b) (hc : SlotsLt x.nslot c) :
@@ -2381,6 +2401,73 @@ theorem tooth_field_tail_load_bearing :
   · intro h
     exact hne (h ▸ tailZero_canonicalSlot _)
 
+/-! ### Field values: a product by a constant is a coefficient, not a field row -/
+
+/-- Region 0: `X · a` for the field element whose low limb is `arg0`, as a coefficient of a
+linear form (`SP.extScale`); returns its low limb. -/
+def fscaleSrc : SemSrc := SP.region 0 "fscale" 1 do
+  let a ← SP.arg0
+  let z ← SP.const 0#64
+  let x ← SP.extFromWords [a, z, z, z, z]
+  let y ← SP.extScale (BinExt320.ofWords 2 0 0 0 0) x
+  let ws ← SP.extToWords y
+  return ws.getD 0 0
+
+/-- The `fscale` lane on `arg0 = 3` (`X + 1`) with fuel `4`, its output slot's low limb `out` and
+`ret0 = ret`. -/
+def fscaleW (ret out : BitVec 64) : Nat → BitVec 64 :=
+  wOf ([BitVec.allOnes 64, 3#64, 0#64, 4#64, 0#64, 3#64, BitVec.allOnes 64, 0#64, 3#64, ret] ++
+    List.replicate 6 0#64 ++ (3#64 :: List.replicate 7 0#64) ++ (out :: List.replicate 7 0#64))
+
+/-- The product by `X` is one term of the output's row, with coefficient `X`: the region's one field
+row is the output's (`0 · 0 + (X · s₀ + s₁) = 0`), and no row multiplies. -/
+theorem fscale_layout : (compile fscaleSrc).src.slotBase = 16 ∧ (compile fscaleSrc).blockSlots = 2 ∧
+    (compile fscaleSrc).bx = [⟨ELin.const 0, ELin.const 0,
+      ⟨0, [⟨0, 0, BinExt320.ofWords 2 0 0 0 0⟩, ⟨1, 0, 1⟩]⟩⟩] := by
+  decide +kernel
+
+theorem fscale_words_sat (o : BitVec 64) (ho : o = 6#64 ∨ o = 3#64) :
+    (compile fscaleSrc).circuit.Sat (fscaleW o o) := by
+  rcases ho with rfl | rfl <;>
+  · simp only [WordCircuit.Sat, WordAndRow.Sat, IntMul64Row.Sat]
+    decide +kernel
+
+theorem fscale_rows (o : BitVec 64) :
+    BxSat (compile fscaleSrc).bx (laneSlots (fscaleW o o) (compile fscaleSrc).src.slotBase) ↔
+      BinExt320.ofWords 2 0 0 0 0 * BinExt320.ofWords 3 0 0 0 0 + BinExt320.ofWords o.toNat 0 0 0 0 = 0 := by
+  obtain ⟨hb, _, hx⟩ := fscale_layout
+  have e : ∀ S : Nat → Fin 512 → Bool, evalLin S ⟨0, [⟨0, 0, BinExt320.ofWords 2 0 0 0 0⟩, ⟨1, 0, 1⟩]⟩ =
+      BinExt320.ofWords 2 0 0 0 0 * evalSlot (S 0) + evalSlot (S 1) := by
+    intro S
+    show (0 : BinExt320) + (BinExt320.ofWords 2 0 0 0 0 * evalSlot (S 0) + (1 * evalSlot (S 1) + 0)) = _
+    grind
+  rw [hx, hb]
+  simp only [BxSat, List.mem_singleton, forall_eq, eval_const, e, evalSlot_laneSlots]
+  have h0 : ∀ a b : BinExt320, (0 : BinExt320) * 0 + (a + b) = a + b := by intro a b; grind
+  simp only [h0, slotWord, fscaleW, wOf]
+  constructor <;> intro h <;> simpa using h
+
+/-- **A coefficient is satisfiable**: the `fscale` lane with output `6 = X (X + 1)` satisfies its
+circuit and its field system, and `compile_refines` gives `6`. -/
+theorem tooth_coef_satisfiable :
+    (compile fscaleSrc).circuit.Sat (fscaleW 6#64 6#64) ∧ (compile fscaleSrc).FieldSat (fscaleW 6#64 6#64) ∧
+    (evalSrc fscaleSrc 3#64 0#64 4#64 [] []).ret = 6#64 := by
+  obtain ⟨hb, hk, _⟩ := fscale_layout
+  refine ⟨fscale_words_sat _ (Or.inl rfl), ⟨?_, ?_⟩, by decide +kernel⟩
+  · rw [← hb] at *; exact (fscale_rows 6#64).mpr (by decide +kernel)
+  · rw [hk, hb]
+    show ∀ s < 2, ∀ t : Fin 512, 320 ≤ t.val → laneSlots (fscaleW 6#64 6#64) 16 s t = false
+    decide +kernel
+
+/-- **The coefficient is load-bearing.** A lane whose output is its input (`3`, the coefficient
+dropped) satisfies its word circuit and fails its field system; the evaluator returns `6`. -/
+theorem tooth_coef_load_bearing :
+    (compile fscaleSrc).circuit.Sat (fscaleW 3#64 3#64) ∧ ¬ (compile fscaleSrc).FieldSat (fscaleW 3#64 3#64) ∧
+    (evalSrc fscaleSrc 3#64 0#64 4#64 [] []).ret ≠ fscaleW 3#64 3#64 (compile fscaleSrc).ret0Word := by
+  refine ⟨fscale_words_sat _ (Or.inr rfl), fun h => ?_, by decide +kernel⟩
+  have := (fscale_rows 3#64).mp h.1
+  revert this; decide +kernel
+
 end PanZk.Zkvm.SemVmRefine
 
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.compile_refines
@@ -2401,4 +2488,6 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.field_rows_rejected
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_rows_load_bearing
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_coef_satisfiable
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_coef_load_bearing
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_tail_load_bearing

@@ -2,8 +2,9 @@
 //!
 //! The Lean-authored `sumcheck_rounds` book checks `k` degree-2 sum-check rounds, one lane of its
 //! region per round, by self-calls. A round's record holds `claim, p(0), p(X), r`; the region
-//! computes `p(r)` in four field rows and traps when it is not the next record's claim. The field
-//! rows are proved by `SimdBinExtMulCo` on the region's own segment.
+//! computes `p(r)` in two field rows (its products by the constants `K1`, `K2` are coefficients of
+//! a linear form) and traps when it is not the next record's claim. The field rows are proved by
+//! `SimdBinExtMulCo` on the region's own segment.
 
 use dsig_binfield::{BinExt, BinTarget, BinZkProfile, GF2_64};
 use dsig_field::rng::XofRng;
@@ -45,7 +46,7 @@ fn field_rows_sumcheck_rounds_native() {
     let prog = SemVmProgram::embedded_sumcheck_rounds().unwrap();
     let r = &prog.regions[0];
     let fb = r.field.as_ref().expect("the round region has a field system");
-    assert_eq!((fb.slot_base, fb.system.slot_vars, fb.system.num_rows(), r.system.word_count), (64, 3, 4, 128));
+    assert_eq!((fb.slot_base, fb.system.slot_vars, fb.system.num_rows(), r.system.word_count), (64, 3, 2, 128));
 
     let k = 8;
     let exec = run(&prog, k, rounds_arena(k, 1));

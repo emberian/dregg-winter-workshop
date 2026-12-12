@@ -161,3 +161,49 @@ fn sumcheck_rounds_adjacent_matches_lookup() {
     assert_eq!(b.statement.outcome, SemOutcome::Ok);
     prove_verify(&adjacent, &b).unwrap();
 }
+
+/// The final codeword's 16-point butterfly (`pcs.rs` `final_codeword`'s layers at the `2^27` row's
+/// final steps, twiddles from `Subspaces`) per row, chained by its output: the program with the
+/// products by twiddles as coefficients and the one with them as field rows both return the
+/// reference, and prove.
+#[test]
+fn fc_butterfly_matches_final_codeword_layers() {
+    use dsig_binfield::BinExt;
+    use dsig_binfield::GF2_64;
+    use dsig_binfield::pcs::Subspaces;
+    let subs = Subspaces::new(24, 22);
+    let row = |sd: u64| -> u64 {
+        let mut cur: Vec<BinExt> = (0..16u64)
+            .map(|i| {
+                let k = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                BinExt([GF2_64(sd ^ k), GF2_64(sd), GF2_64(0), GF2_64(0), GF2_64(0)])
+            })
+            .collect();
+        for s in (0..4usize).rev() {
+            let half = 1usize << (3 - s);
+            let mut next = vec![BinExt::ZERO; 16];
+            for b in 0..(16 / (2 * half)) {
+                let base = b * 2 * half;
+                for j in 0..half {
+                    let o = cur[base + half + j];
+                    let lo = cur[base + j] ^ o.mul_gf64(subs.twiddle(12 + s, j));
+                    next[base + 2 * j] = lo;
+                    next[base + 2 * j + 1] = lo ^ o;
+                }
+            }
+            cur = next;
+        }
+        cur.iter().flat_map(|v| v.0.map(|l| l.0)).fold(0, |a, w| a ^ w)
+    };
+    let n = 6u64;
+    let mut sd = 0x0123_4567_89ab_cdefu64;
+    for _ in 0..n {
+        sd = row(sd);
+    }
+    for prog in [SemVmProgram::embedded_fc_butterfly_rows().unwrap(), SemVmProgram::embedded_fc_butterfly().unwrap()] {
+        let exec = prog.execute(0, n, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap();
+        assert_eq!((exec.statement.outcome, exec.statement.ret0), (SemOutcome::Ok, sd));
+        assert_eq!(exec.activation_counts, vec![1, n as usize]);
+        prove_verify(&prog, &exec).unwrap();
+    }
+}

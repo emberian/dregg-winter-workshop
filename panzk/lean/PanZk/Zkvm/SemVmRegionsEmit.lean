@@ -1098,14 +1098,15 @@ def EffOk (w : Nat → BitVec 64) : Effect → Prop
   | .hashAl .. => True
 
 instance : Repr BinExt320 := ⟨fun x _ => repr (x.1.map (·.val))⟩
+deriving instance DecidableEq, Repr for BinExtTerm
 deriving instance DecidableEq, Repr for BinExtLin
 deriving instance DecidableEq, Repr for BinExtRow
 
 /-! ### Field values
 
 A field value (`GF(2^320)`, `BinExt320`) is an affine form over the region's slots with Frobenius
-terms, `c + Σ X_s^(2^f)` (`BinExtRecursion.BinExtLin`): constants, sums and Frobenius powers cost
-nothing. Slot `s` is the eight words `slotBase + 8 s ..`: five limbs and three zero words. A slot
+terms, `c + Σ κ · X_s^(2^f)` (`BinExtRecursion.BinExtLin`): constants, sums, Frobenius powers and
+products by a constant `κ` cost nothing. Slot `s` is the eight words `slotBase + 8 s ..`: five limbs and three zero words. A slot
 is committed for a product (`extMul`), for a value read from words (`extFromWords`, whose limbs are
 pinned by word rows) and for a value whose limbs are read as words (`extToWords`) when it is not
 already one slot. The field rows `A * B + C = 0` form the region's field system, proved by
@@ -1115,22 +1116,27 @@ namespace ELin
 
 def const (c : BinExt320) : BinExtLin := ⟨c, []⟩
 
-def slot (s : Nat) : BinExtLin := ⟨0, [⟨s, 0⟩]⟩
+def slot (s : Nat) : BinExtLin := ⟨0, [⟨s, 0, 1⟩]⟩
 
 def add (x y : BinExtLin) : BinExtLin := ⟨x.constVal + y.constVal, x.terms ++ y.terms⟩
 
-/-- `x^(2^f)`: exponents are kept below `320` (`x^(2^320) = x`). -/
+/-- `x^(2^f)`: exponents are kept below `320` (`x^(2^320) = x`); a term's coefficient goes to its
+own power (`(κ X^(2^e))^(2^f) = κ^(2^f) X^(2^(e+f))`). -/
 def frobBy (f : Nat) (x : BinExtLin) : BinExtLin :=
-  ⟨frob (f % 320) x.constVal, x.terms.map fun t => ⟨t.slot, (t.frob + f % 320) % 320⟩⟩
+  ⟨frob (f % 320) x.constVal, x.terms.map fun t => ⟨t.slot, (t.frob + f % 320) % 320, frob (f % 320) t.coef⟩⟩
 
-/-- `c + Σ_i env[a_i]^(2^{f_i})`. -/
-def ofTerms (c : BinExt320) (env : List BinExtLin) (ts : List (Nat × Nat)) : BinExtLin :=
-  ts.foldl (fun acc t => add acc (frobBy t.2 (env.getD t.1 (const 0)))) (const c)
+/-- `κ · x` for a constant `κ`. -/
+def scale (k : BinExt320) (x : BinExtLin) : BinExtLin :=
+  ⟨k * x.constVal, x.terms.map fun t => ⟨t.slot, t.frob, k * t.coef⟩⟩
+
+/-- `c + Σ_i κ_i · env[a_i]^(2^{f_i})` for the terms `(a_i, f_i, κ_i)`. -/
+def ofTerms (c : BinExt320) (env : List BinExtLin) (ts : List (Nat × Nat × BinExt320)) : BinExtLin :=
+  ts.foldl (fun acc t => add acc (scale t.2.2 (frobBy t.2.1 (env.getD t.1 (const 0))))) (const c)
 
 /-- The slot of a value that is exactly one slot. -/
 def bareSlot? (l : BinExtLin) : Option Nat :=
   match l.terms with
-  | [t] => if l.constVal = 0 ∧ t.frob = 0 then some t.slot else none
+  | [t] => if l.constVal = 0 ∧ t.frob = 0 ∧ t.coef = 1 then some t.slot else none
   | _ => none
 
 end ELin
@@ -1172,8 +1178,8 @@ inductive SOp where
   /-- An aligned hash of `ins` with `nout` output words: performed in every lane, its instance the
   companion table's entry at the lane's index. -/
   | hashAl (ins : List Nat) (nout : Nat)
-  /-- The field value `c + Σ_i x_{a_i}^(2^{f_i})` over field values `(a_i, f_i)`. -/
-  | extLin (c : BinExt320) (ts : List (Nat × Nat))
+  /-- The field value `c + Σ_i κ_i · x_{a_i}^(2^{f_i})` over field values `(a_i, f_i, κ_i)`. -/
+  | extLin (c : BinExt320) (ts : List (Nat × Nat × BinExt320))
   /-- The product of two field values. -/
   | extMul (a b : Nat)
   /-- The field value whose five 64-bit limbs are the words `ws`. -/
@@ -2547,9 +2553,14 @@ def hashAl (ins : List Nat) (nout : Nat) : SP Nat := emit (.hashAl ins nout)
 /-- The aligned Keccak-p permutation of a 25-word state. -/
 def perm (st : List Nat) : SP (List Nat) := do
   let a ← hashAl st 25; return (List.range 25).map (a + ·)
-def extLin (c : BinExt320) (ts : List (Nat × Nat)) : SP Nat := emitE (.extLin c ts)
-def extConst (c : BinExt320) : SP Nat := extLin c []
+/-- `c + Σ_i κ_i · x_{a_i}^(2^{f_i})`: products by constants are not field rows. -/
+def extLinC (c : BinExt320) (ts : List (Nat × Nat × BinExt320)) : SP Nat := emitE (.extLin c ts)
+/-- `c + Σ_i x_{a_i}^(2^{f_i})`. -/
+def extLin (c : BinExt320) (ts : List (Nat × Nat)) : SP Nat := extLinC c (ts.map fun t => (t.1, t.2, 1))
+def extConst (c : BinExt320) : SP Nat := extLinC c []
 def extAdd (a b : Nat) : SP Nat := extLin 0 [(a, 0), (b, 0)]
+/-- `κ · a` for a constant `κ`. -/
+def extScale (k : BinExt320) (a : Nat) : SP Nat := extLinC 0 [(a, 0, k)]
 def extMul (a b : Nat) : SP Nat := emitE (.extMul a b)
 def extFromWords (ws : List Nat) : SP Nat := emitE (.extFromWords ws)
 def extToWords (a : Nat) : SP (List Nat) := do
@@ -2871,11 +2882,7 @@ def sumcheckRoundSrcK (adj : Bool) : SemSrc := SP.region 0 "sumcheck_round" 1 do
   let claim ← SP.extFromWords [c0, c1, c2, c3, c4]
   let dX ← SP.extFromWords [d0, d1, d2, d3, d4]
   let r ← SP.extFromWords [r0, r1, r2, r3, r4]
-  let k1 ← SP.extConst scK1
-  let k2 ← SP.extConst scK2
-  let e1 ← SP.extMul k1 claim
-  let e2 ← SP.extMul k2 dX
-  let cc ← SP.extAdd e1 e2
+  let cc ← SP.extLinC 0 [(claim, 0, scK1), (dX, 0, scK2)]
   let rp1 ← SP.extLin 1 [(r, 0)]
   let m ← SP.extMul cc rp1
   let cm ← SP.extAdd claim m
@@ -2925,6 +2932,74 @@ def lazyMerkleAdjBook : SemBook :=
 /-- `sumcheckRoundsBook` with its loop adjacent. -/
 def sumcheckRoundsAdjBook : SemBook :=
   { name := "sumcheck_rounds_adjacent", hashKind := .keccak256, rootMode := .retWord, srcs := [sumcheckRoundSrcK true] }
+
+/-- The twiddles of the final codeword's butterfly (`BinPcsVerify.fcLayer`, `pcs.rs`
+`final_codeword`) at the `2^27` plan row (`Subspaces::new(24, 22)`, final steps `12 + s`): for
+`s = 3, 2, 1, 0` (block half `2^(3 - s)`), `twiddle(12 + s, j)` for `j < 2^(3 - s)`. -/
+def fcTwiddles : List (List Nat) :=
+  [ [0x0000000000000000],
+    [0x0000000000000000, 0x0001111a114049f1],
+    [0x0000000000000000, 0x0001001b015158ea, 0x45ccb83249f1be7c, 0x45cdb82948a0e696],
+    [0x0000000000000000, 0x0001001a01001dba, 0x06a010eaa662ce72, 0x06a110f0a762d3c8,
+     0x8990493fb441ddcc, 0x89914925b541c076, 0x8f3059d5122313be, 0x8f3159cf13230e04] ]
+
+/-- One `fcLayer` of 16 values with block half `half` and twiddles `tws`: `lo = a + tw · o`,
+`hi = lo + o` at positions `base + 2j, base + 2j + 1`. With `coef` the product by the twiddle is a
+coefficient of the linear form; without it, a field row (`extMul` by the constant). A zero twiddle
+costs nothing either way. -/
+def fcLayerSP (coef : Bool) (half : Nat) (tws : List Nat) (cur : List Nat) : SP (List Nat) := do
+  let pairs ← (List.range 8).mapM fun q => do
+    let base := q / half * (2 * half)
+    let j := q % half
+    let a := cur.getD (base + j) 0
+    let o := cur.getD (base + half + j) 0
+    let tw := tws.getD j 0
+    let lo ← if tw = 0 then pure a
+      else if coef then SP.extLinC 0 [(a, 0, 1), (o, 0, BinExt320.ofWords tw 0 0 0 0)]
+      else do
+        let t ← SP.extConst (BinExt320.ofWords tw 0 0 0 0)
+        let m ← SP.extMul o t
+        SP.extAdd a m
+    let hi ← SP.extAdd lo o
+    return [lo, hi]
+  return pairs.flatten
+
+/-- **A field-row workload: the final codeword's butterfly.** Region 0 starts a chain of
+`arg0 ≥ 1` rows of region 1 from seed `arg1`; each row reads 16 coefficients from words
+(`(seed ⊕ (i + 1) · K, seed, 0, 0, 0)`, in the codeword's order, the bit reversal done), runs the
+four `fcLayer`s (half `1, 2, 4, 8`) of a 16-point final codeword
+with the `2^27` row's twiddles (`fcTwiddles`), XORs the 80 limbs of the codeword into one word and
+passes it to the next row as the seed; the last row returns it. `coef` puts the products by
+twiddles in the linear forms. -/
+def fcButterflyBook (coef : Bool) : SemBook :=
+  let start := SP.region 0 "fc_butterfly_start" 1 do
+    let one ← SP.const 1#64
+    let chainId ← SP.const 1#64
+    let n ← SP.arg0
+    let sd ← SP.arg1
+    SP.call one chainId n sd
+  let row := SP.region 1 "fc_butterfly_row" 1 do
+    let one ← SP.const 1#64
+    let selfId ← SP.const 1#64
+    let z ← SP.const 0#64
+    let n ← SP.arg0
+    let sd ← SP.arg1
+    let cs ← (List.range 16).mapM fun i => do
+      let k ← SP.const (BitVec.ofNat 64 ((i + 1) * 0x9E3779B97F4A7C15))
+      let w ← SP.xor sd k
+      SP.extFromWords [w, sd, z, z, z]
+    let l3 ← fcLayerSP coef 1 (fcTwiddles.getD 0 []) cs
+    let l2 ← fcLayerSP coef 2 (fcTwiddles.getD 1 []) l3
+    let l1 ← fcLayerSP coef 4 (fcTwiddles.getD 2 []) l2
+    let l0 ← fcLayerSP coef 8 (fcTwiddles.getD 3 []) l1
+    let ws ← l0.mapM SP.extToWords
+    let acc ← ws.flatten.foldlM (fun acc w => SP.xor acc w) z
+    let more ← SP.ltu one n
+    let n1 ← SP.subK n 1#64
+    let r ← SP.callNext more selfId n1 acc
+    SP.mux more r acc
+  { name := if coef then "fc_butterfly" else "fc_butterfly_rows", hashKind := .keccak256,
+    rootMode := .retWord, srcs := [start, row] }
 
 /-- **The phase-1 instance: a permutation chain.** Region 0 (called by the entry) starts a chain
 of `arg0 ≥ 1` rows of region 1 on the zero state; each row of region 1 permutes its carried
@@ -3122,18 +3197,18 @@ private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
 private def pushExt (ba : ByteArray) (x : BinExt320) : ByteArray :=
   x.1.foldl (fun acc c => pushU64Nat acc c.val) ba
 
-/-- A field system in `BXPR` v1 (`binext_mul.rs` `BinExtSystem::to_bytes`): header, the CSR offsets
-of the `A, B, C` sides of each row, the rows' constants, and the `(slot, frob)` terms. -/
+/-- A field system in `BXPR` v2 (`binext_mul.rs` `BinExtSystem::to_bytes`): header, the CSR offsets
+of the `A, B, C` sides of each row, the rows' constants, and the `(slot, frob, coef)` terms. -/
 def encodeBxpr (sv : Nat) (rows : List BinExtRow) : ByteArray :=
   let lins := rows.flatMap fun r => [r.a, r.b, r.c]
   let offs := (lins.foldl (fun (acc : List Nat × Nat) l =>
     ((acc.2 + l.terms.length) :: acc.1, acc.2 + l.terms.length)) ([0], 0)).1.reverse
   let terms := lins.flatMap BinExtLin.terms
   let ba := ByteArray.mk #[0x42, 0x58, 0x50, 0x52] -- "BXPR"
-  let ba := pushU32 (pushU32 (pushU32 (pushU32 ba 1) sv) rows.length) terms.length
+  let ba := pushU32 (pushU32 (pushU32 (pushU32 ba 2) sv) rows.length) terms.length
   let ba := pushU32s ba offs
   let ba := rows.foldl (fun acc r => pushExt (pushExt (pushExt acc r.a.constVal) r.b.constVal) r.c.constVal) ba
-  terms.foldl (fun acc t => pushU16 (pushU32 acc t.slot) (t.frob % 320)) ba
+  terms.foldl (fun acc t => pushExt (pushU16 (pushU32 acc t.slot) (t.frob % 320)) t.coef) ba
 
 /-- A port: `en`, the indexed coordinate (flag byte, then the word), the looked-up words. -/
 private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
@@ -3212,7 +3287,9 @@ def allSemBookArtifacts : List (String × SemBook) :=
     ("sumcheck_rounds_adjacent.sembook", sumcheckRoundsAdjBook),
     ("perm_chain.sembook", permChainBook),
     ("lazy_merkle_carried.sembook", lazyMerkleCarryBook),
-    ("digest50_climb.sembook", digest50ClimbBook) ]
+    ("digest50_climb.sembook", digest50ClimbBook),
+    ("fc_butterfly.sembook", fcButterflyBook true),
+    ("fc_butterfly_rows.sembook", fcButterflyBook false) ]
 
 /-! ## 7. `WordCompile` Pure-Region Bridge, `WPRG` Roundtrips & Negative Teeth -/
 

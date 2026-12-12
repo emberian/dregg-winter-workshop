@@ -43,9 +43,9 @@ const MAX_SLOT_VARS: usize = 30;
 const MAX_DENSE_SLOT_EQ_VARS: usize = 14;
 
 const BXPR_MAGIC: &[u8; 4] = b"BXPR";
-const BXPR_VERSION: u32 = 1;
+const BXPR_VERSION: u32 = 2;
 const BXPR_HEADER_BYTES: usize = 20;
-const BXPR_TERM_BYTES: usize = 6;
+const BXPR_TERM_BYTES: usize = 6 + BIN_EXT_BYTES;
 
 pub const LABEL_BINEXT_MUL: &[u8] = b"dsig-spine/binext-mul";
 pub const LABEL_BINEXT_MUL_OUTER: &[u8] = b"dsig-spine/binext-mul/outer";
@@ -202,35 +202,49 @@ fn tilde_beta_frob_with_eq_k5(frob: u16, rho_j: &[BinExt], eq_k5: &[BinExt; 5]) 
 }
 
 // ------------------------------------------------------------------------------------------------
-// CSR `BinExtSystem` & `BXPR` v1 binary codec
+// CSR `BinExtSystem` & `BXPR` v2 binary codec
 // ------------------------------------------------------------------------------------------------
 
-/// Compact CSR term referencing a committed `BinExt` slot under `GF(2)`-linear Frobenius `x^{2^frob}`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Compact CSR term `coef * X_slot^{2^frob}`: a public constant times a committed `BinExt` slot
+/// under the `GF(2)`-linear Frobenius `x^{2^frob}`. A product by a constant is a coefficient, not a
+/// row: `coef * X^{2^frob} = sum_b x_b * coef * beta(b)^{2^frob}` only scales each bit's weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PackedBinExtTerm {
     pub slot: u32,
     /// `0..320`: applies `GF(2)`-linear Frobenius `x -> x^{2^frob}` in `GF(2^320)` at zero extra gates.
     pub frob: u16,
+    pub coef: BinExt,
 }
 
 impl PackedBinExtTerm {
     #[inline]
     pub const fn id(slot: u32) -> Self {
-        Self { slot, frob: 0 }
+        Self { slot, frob: 0, coef: BinExt::ONE }
     }
 
     #[inline]
     pub const fn frob(slot: u32, frob: u16) -> Self {
-        Self { slot, frob }
+        Self { slot, frob, coef: BinExt::ONE }
+    }
+
+    #[inline]
+    pub const fn scaled(slot: u32, frob: u16, coef: BinExt) -> Self {
+        Self { slot, frob, coef }
     }
 
     #[inline]
     pub const fn canonical(self) -> Self {
-        Self { slot: self.slot, frob: self.frob % (BINEXT_BITS as u16) }
+        Self { slot: self.slot, frob: self.frob % (BINEXT_BITS as u16), coef: self.coef }
+    }
+
+    /// `coef * x` (no product when `coef = 1`).
+    #[inline]
+    pub fn scale(&self, x: BinExt) -> BinExt {
+        if self.coef == BinExt::ONE { x } else { self.coef * x }
     }
 }
 
-/// `GF(2^320)` affine form `constant ^ sum_t X_{t.slot}^{2^{t.frob}}`.
+/// `GF(2^320)` affine form `constant ^ sum_t t.coef * X_{t.slot}^{2^{t.frob}}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BinExtLin {
     pub terms: Vec<PackedBinExtTerm>,
@@ -263,12 +277,18 @@ impl BinExtLin {
         self.with_term(slot, 0)
     }
 
+    /// Add the term `coef * X_slot^{2^frob}`.
+    pub fn with_scaled_term(mut self, slot: u32, frob: u16, coef: BinExt) -> Self {
+        self.terms.push(PackedBinExtTerm::scaled(slot, frob % (BINEXT_BITS as u16), coef));
+        self
+    }
+
     pub fn with_const(mut self, c: BinExt) -> Self {
         self.constant ^= c;
         self
     }
 
-    /// XOR another `BinExtLin` into `self` and cancel duplicate `(slot, frob % 320)` terms.
+    /// XOR another `BinExtLin` into `self`, merging terms with the same `(slot, frob % 320)`.
     pub fn xor_with(&self, other: &Self) -> Self {
         let mut out = Self {
             terms: Vec::with_capacity(self.terms.len() + other.terms.len()),
@@ -280,22 +300,21 @@ impl BinExtLin {
         out
     }
 
-    /// Canonicalize Frobenius exponents modulo 320, sort terms, and cancel duplicate pairs in `GF(2)`.
+    /// Canonicalize Frobenius exponents modulo 320, sort terms by `(slot, frob)`, add the
+    /// coefficients of terms on the same `(slot, frob)` and drop those that cancel.
     pub fn canonicalize(&mut self) {
         for t in &mut self.terms {
             *t = t.canonical();
         }
-        self.terms.sort_unstable();
-        let mut compact = Vec::with_capacity(self.terms.len());
-        let mut i = 0usize;
-        while i < self.terms.len() {
-            if i + 1 < self.terms.len() && self.terms[i] == self.terms[i + 1] {
-                i += 2;
-            } else {
-                compact.push(self.terms[i]);
-                i += 1;
+        self.terms.sort_unstable_by_key(|t| (t.slot, t.frob));
+        let mut compact: Vec<PackedBinExtTerm> = Vec::with_capacity(self.terms.len());
+        for &t in &self.terms {
+            match compact.last_mut() {
+                Some(last) if last.slot == t.slot && last.frob == t.frob => last.coef ^= t.coef,
+                _ => compact.push(t),
             }
         }
+        compact.retain(|t| t.coef != BinExt::ZERO);
         self.terms = compact;
     }
 
@@ -303,7 +322,7 @@ impl BinExtLin {
     pub fn eval_slots(&self, slots: &[BinExt]) -> BinExt {
         let mut acc = self.constant;
         for &t in &self.terms {
-            acc ^= apply_frob(slots[t.slot as usize], t.frob);
+            acc ^= t.scale(apply_frob(slots[t.slot as usize], t.frob));
         }
         acc
     }
@@ -481,7 +500,7 @@ impl BinExtSystem {
             let hi = self.row_offs[base.wrapping_add(side).wrapping_add(1)] as usize;
             let mut v = acc[side];
             for &term in &self.terms[lo..hi] {
-                v ^= apply_frob(slots[term.slot as usize], term.frob);
+                v ^= term.scale(apply_frob(slots[term.slot as usize], term.frob));
             }
             acc[side] = v;
         }
@@ -514,17 +533,18 @@ impl BinExtSystem {
         Ok(())
     }
 
-    /// Canonical little-endian `b"BXPR"` v1 binary encoding.
+    /// Canonical little-endian `b"BXPR"` v2 binary encoding.
     ///
     /// Layout:
     /// * `[0..4]`: `b"BXPR"`
-    /// * `[4..8]`: version `1u32` (LE)
+    /// * `[4..8]`: version `2u32` (LE)
     /// * `[8..12]`: `slot_vars: u32` (LE)
     /// * `[12..16]`: `num_rows: u32` (LE)
     /// * `[16..20]`: `num_terms: u32` (LE)
     /// * `row_offs`: `(3 * num_rows + 1)` × `u32` (LE)
     /// * `consts`: `num_rows` × `3` × `40`-byte [`BinExt`] (LE)
-    /// * `terms`: `num_terms` × (`slot: u32` LE, `frob: u16` LE, canonicalized `frob % 320`)
+    /// * `terms`: `num_terms` × (`slot: u32` LE, `frob: u16` LE, canonicalized `frob % 320`,
+    ///   `coef`: `40`-byte [`BinExt`])
     pub fn to_bytes(&self) -> Vec<u8> {
         let slot_vars = u32::try_from(self.slot_vars).expect("slot_vars fits u32");
         let num_rows = u32::try_from(self.consts.len()).expect("num_rows fits u32");
@@ -552,12 +572,13 @@ impl BinExtSystem {
             let ct = term.canonical();
             out.extend_from_slice(&ct.slot.to_le_bytes());
             out.extend_from_slice(&ct.frob.to_le_bytes());
+            out.extend_from_slice(&ct.coef.to_bytes());
         }
         debug_assert_eq!(out.len(), total);
         out
     }
 
-    /// Decode and strictly validate a `b"BXPR"` v1 binary program (`frob < 320`,
+    /// Decode and strictly validate a `b"BXPR"` v2 binary program (`frob < 320`,
     /// `slot < (1 << slot_vars)`, monotonic `row_offs`, exact length).
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < BXPR_HEADER_BYTES || &bytes[0..4] != BXPR_MAGIC {
@@ -613,11 +634,12 @@ impl BinExtSystem {
         for _ in 0..num_terms {
             let slot = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
             let frob = u16::from_le_bytes(bytes[cursor + 4..cursor + 6].try_into().unwrap());
+            let coef = BinExt::from_bytes(bytes[cursor + 6..cursor + BXPR_TERM_BYTES].try_into().unwrap());
             cursor += BXPR_TERM_BYTES;
             if (slot as usize) >= num_slots || (frob as usize) >= BINEXT_BITS {
                 return None;
             }
-            terms.push(PackedBinExtTerm { slot, frob });
+            terms.push(PackedBinExtTerm { slot, frob, coef });
         }
         debug_assert_eq!(cursor, bytes.len());
         Some(Self { slot_vars, terms, row_offs, consts })
@@ -740,10 +762,11 @@ fn accumulate_step_weights(
         for (side, &c) in coeffs.iter().enumerate() {
             for &term in sys.row_terms(i, side) {
                 let f = term.frob % (BINEXT_BITS as u16);
+                let ct = term.scale(c);
                 if f == 0 {
-                    id_slot_acc[term.slot as usize] ^= c;
+                    id_slot_acc[term.slot as usize] ^= ct;
                 } else {
-                    frob_terms.push((term.slot, f, c));
+                    frob_terms.push((term.slot, f, ct));
                 }
             }
         }
@@ -855,7 +878,7 @@ fn eval_step_weight(
         for (side, &coeff) in coeffs.iter().enumerate() {
             let mut side_sum = BinExt::ZERO;
             for &term in sys.row_terms(i, side) {
-                side_sum ^= get_eq_slot(term.slot) * get_beta(term.frob);
+                side_sum ^= term.scale(get_eq_slot(term.slot) * get_beta(term.frob));
             }
             if side_sum != BinExt::ZERO {
                 alg_acc ^= coeff * side_sum;
@@ -2094,6 +2117,17 @@ mod tests {
         s[11] = (s[4] ^ s[5]) * s[10];
         sys.push_mul_eq(a6, BinExtLin::slot(10), BinExtLin::slot(11));
 
+        // Row 7: coefficients on both factors, `(k1 s0^{2^5} + s1) * (k2 s2) = s12`.
+        let (k1, k2, k3, k4) = (rand_ext(rng), rand_ext(rng), rand_ext(rng), rand_ext(rng));
+        let a7 = BinExtLin::zero().with_scaled_term(0, 5, k1).with_slot(1);
+        let b7 = BinExtLin::zero().with_scaled_term(2, 0, k2);
+        s[12] = a7.eval_slots(&s) * b7.eval_slots(&s);
+        sys.push_mul_eq(a7, b7, BinExtLin::slot(12));
+
+        // Row 8: a linear row with coefficients, `s13 == k3 s3 + k4 s4^{2^70}`.
+        s[13] = k3 * s[3] ^ k4 * apply_frob(s[4], 70);
+        sys.push_linear_eq(BinExtLin::slot(13).with_scaled_term(3, 0, k3).with_scaled_term(4, 70, k4));
+
         (sys, s)
     }
 
@@ -2174,7 +2208,7 @@ mod tests {
 
         let raw = sys.to_bytes();
         assert_eq!(&raw[0..4], b"BXPR");
-        let dec = BinExtSystem::from_bytes(&raw).expect("valid BXPR v1");
+        let dec = BinExtSystem::from_bytes(&raw).expect("valid BXPR v2");
         assert_eq!(dec, sys);
 
         // Reject truncated, trailing, bad magic, bad version, frob >= 320, slot >= num_slots, bad row_offs.
@@ -2184,19 +2218,67 @@ mod tests {
         bad_magic[0] ^= 0xFF;
         assert!(BinExtSystem::from_bytes(&bad_magic).is_none());
         let mut bad_ver = raw.clone();
-        bad_ver[4] = 2;
+        bad_ver[4] = 1;
         assert!(BinExtSystem::from_bytes(&bad_ver).is_none());
         let mut bad_frob = raw.clone();
-        let last_frob = bad_frob.len() - 2;
+        let last_frob = bad_frob.len() - BIN_EXT_BYTES - 2;
         bad_frob[last_frob..last_frob + 2].copy_from_slice(&320u16.to_le_bytes());
         assert!(BinExtSystem::from_bytes(&bad_frob).is_none());
         let mut bad_slot = raw.clone();
-        let last_slot = bad_slot.len() - 6;
+        let last_slot = bad_slot.len() - BXPR_TERM_BYTES;
         bad_slot[last_slot..last_slot + 4].copy_from_slice(&(sys.num_slots() as u32).to_le_bytes());
         assert!(BinExtSystem::from_bytes(&bad_slot).is_none());
         let mut bad_offs = raw;
         bad_offs[20..24].copy_from_slice(&1u32.to_le_bytes()); // row_offs[0] != 0
         assert!(BinExtSystem::from_bytes(&bad_offs).is_none());
+    }
+
+    /// Prove and verify `sys` on `slots` with [`BinExtMulCo`].
+    fn prove_verify_system(sys: &BinExtSystem, slots: &[BinExt]) -> Result<(), SlabError<BinExtMulError>> {
+        let mut rng = XofRng::from_seed([0x5c; 32]);
+        let layout = Layout::new(&[("bx", BinExtMulCo::segment_vars(sys))]).unwrap();
+        let co = BinExtMulCo::new(&layout, "bx", sys).unwrap();
+        let bx_range = layout.word_range(co.seg);
+        let mut words = vec![0u64; layout.words()];
+        for (idx, &v) in slots.iter().enumerate() {
+            BinExtSystem::write_slot(&mut words[bx_range.clone()], idx, v);
+        }
+        let mut tp = BinTranscript::new(b"test-binext-coef");
+        let mut sp = SlabProver::commit(layout.clone(), words, BinTarget::Classical128, b"bx", &mut tp).unwrap();
+        let proof = sp.run(&co, &mut rng, &mut tp).unwrap();
+        let opening = sp.open(&mut tp).unwrap();
+        let mut tv = BinTranscript::new(b"test-binext-coef");
+        let mut sv = SlabVerifier::new(layout, &opening.commitment, BinTarget::Classical128, b"bx", &mut tv).unwrap();
+        sv.run(&co, &proof, &mut tv)?;
+        sv.finish(&opening, &mut tv).expect("the opening of an honest commitment verifies");
+        Ok(())
+    }
+
+    /// A product by a constant is a coefficient: `s1 = k s0` and `s3 = s0 * k' s2` take no row of
+    /// their own for the constants. A witness that drops a coefficient (`s1 = s0`) is refused; with
+    /// the coefficients replaced by `1` on both sides (the check removed) the same witness proves.
+    #[test]
+    fn coefficients_cost_no_row_and_are_load_bearing() {
+        let mut rng = XofRng::from_seed([0x3e; 32]);
+        let (k, k2) = (rand_ext(&mut rng), rand_ext(&mut rng));
+        let x = rand_ext(&mut rng);
+        let y = rand_ext(&mut rng);
+        let mut sys = BinExtSystem::new(2);
+        sys.push_linear_eq(BinExtLin::slot(1).with_scaled_term(0, 0, k));
+        sys.push_mul_eq(BinExtLin::slot(0), BinExtLin::zero().with_scaled_term(2, 0, k2), BinExtLin::slot(3));
+        assert_eq!(sys.num_rows(), 2);
+        sys.pad_to_power_of_two();
+        let honest = [x, k * x, y, x * (k2 * y)];
+        assert_eq!(prove_verify_system(&sys, &honest), Ok(()));
+
+        let dropped = [x, x, y, x * y];
+        assert_eq!(prove_verify_system(&sys, &dropped), Err(SlabError::Coprocessor(BinExtMulError::OuterFinal)));
+
+        let mut no_coef = sys.clone();
+        for t in &mut no_coef.terms {
+            t.coef = BinExt::ONE;
+        }
+        assert_eq!(prove_verify_system(&no_coef, &dropped), Ok(()), "with the coefficients ignored, the lie proves");
     }
 
     #[test]
@@ -2530,7 +2612,7 @@ mod tests {
             let ei = scale_data * eq_r_i[i];
             for (side, c) in [ei, ei * gamma, ei * g2].into_iter().enumerate() {
                 for &term in sys.row_terms(i, side) {
-                    want ^= c * eq_at_index(&rho_slot, term.slot as usize) * tilde_beta_frob(term.frob, &rho_bit);
+                    want ^= c * term.coef * eq_at_index(&rho_slot, term.slot as usize) * tilde_beta_frob(term.frob, &rho_bit);
                 }
             }
         }
@@ -2564,7 +2646,7 @@ mod tests {
             let ei = scale_data * eq_rd[i];
             for (side, c) in [ei, ei * gamma, ei * g2].into_iter().enumerate() {
                 for &term in dense_sys.row_terms(i, side) {
-                    want_dense ^= c * eq_s6[term.slot as usize] * tilde_beta_frob(term.frob, &rho_bit);
+                    want_dense ^= c * term.coef * eq_s6[term.slot as usize] * tilde_beta_frob(term.frob, &rho_bit);
                 }
             }
         }
