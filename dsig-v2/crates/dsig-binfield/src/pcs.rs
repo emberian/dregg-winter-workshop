@@ -2335,7 +2335,7 @@ fn open_pre_and_post(
 
     // 4. Sample correlated query trajectories on Tree 0's fiber index space `0 .. 2^(d0 - fold0)`.
     let top_fiber_bits = d0 - params.fold_schedule[0];
-    let drawn: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    let drawn = draw_queries(params.queries, top_fiber_bits, t);
     let mut queries = drawn.clone();
     queries.sort_unstable();
     queries.dedup();
@@ -2625,7 +2625,7 @@ fn verify_inner(
 
     // Sample and verify query chains across all Merkle trees.
     let top_fiber_bits = d0 - params.fold_schedule[0];
-    let drawn: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    let drawn = draw_queries(params.queries, top_fiber_bits, t);
     match params.encoding {
         OpeningEncoding::CanopyPaths => {
             return verify_canopy_paths(params, commitment, proof, &drawn, &fold_challenges, &subs, &final_codeword);
@@ -2659,6 +2659,23 @@ fn verify_inner(
         }
     }
     Ok(())
+}
+
+/// The stage-0 fiber indices of the query phase, in drawn order with repeats. Tests may replace
+/// the drawn indices (the transcript still draws them) to reach repeats and collapses by choice.
+fn draw_queries(queries: usize, bits: usize, t: &mut BinTranscript) -> Vec<usize> {
+    let drawn: Vec<usize> = (0..queries).map(|_| t.challenge_index(bits)).collect();
+    #[cfg(test)]
+    if let Some(chosen) = DRAWN.with(|d| d.borrow().clone()) {
+        assert_eq!(chosen.len(), queries, "chosen queries: one per drawn query");
+        return chosen;
+    }
+    drawn
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN: core::cell::RefCell<Option<Vec<usize>>> = const { core::cell::RefCell::new(None) };
 }
 
 /// Whether the verifier's check `name` is on; tests switch single checks off to show that each
@@ -3162,6 +3179,75 @@ mod tests {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
+    }
+
+    fn with_drawn<R>(chosen: Vec<usize>, f: impl FnOnce() -> R) -> R {
+        DRAWN.with(|d| *d.borrow_mut() = Some(chosen));
+        let r = f();
+        DRAWN.with(|d| *d.borrow_mut() = None);
+        r
+    }
+
+    /// The canopy-path encoding on chosen query indices (outside review, report t1b): an index
+    /// drawn twice is checked twice, so a second copy with another fiber is refused at its path;
+    /// two indices that collapse after the first fold are each checked at the shared fiber of the
+    /// next stage, so a copy whose symbols there differ is refused at that path; and where the
+    /// canopy is the whole leaf level (`c = h`) the paths are empty and the canopy alone is checked.
+    /// The merged encoding accepts the same honest openings at the same indices.
+    #[test]
+    fn canopy_paths_match_merged_on_repeats_collapses_and_full_canopy() {
+        let mut rng = SplitMix64::new(3305);
+        let (mut full, mut collapsed) = (0, 0);
+        for bit_vars in [22usize, 13] {
+            let merged = BinPcsParams::for_target(bit_vars, BinTarget::Classical128).unwrap();
+            let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
+            let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&params, &words);
+            let (_, merged_state) = commit(&merged, &words);
+            let z: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
+            let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+            let top_bits = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
+            let (a, b) = (5usize, (1usize << top_bits) - 4);
+            let mut chosen: Vec<usize> = vec![a, a, b, b ^ 1];
+            chosen.extend((4..params.queries).map(|i| (i * 7919) % (1 << top_bits)));
+            let ctx = b"canopy-chosen";
+            let (proof, merged_proof) = with_drawn(chosen.clone(), || {
+                (
+                    open(&params, &state, &claims, &mut BinTranscript::new(ctx)).unwrap(),
+                    open(&merged, &merged_state, &claims, &mut BinTranscript::new(ctx)).unwrap(),
+                )
+            });
+            let check = |p: &BinPcsProof| with_drawn(chosen.clone(), || verify(&params, &comm, &claims, p, &mut BinTranscript::new(ctx)));
+            check(&proof).unwrap();
+            with_drawn(chosen.clone(), || verify(&merged, &comm, &claims, &merged_proof, &mut BinTranscript::new(ctx))).unwrap();
+
+            let h0 = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
+            let f0 = 1usize << params.fold_schedule[0];
+            // The repeat: the second copy of `a` with one symbol changed.
+            let mut bad = proof.clone();
+            bad.openings[0].base_fibers[f0] += GF2_64(1);
+            assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }), "{bit_vars}: a repeat is checked again");
+            if params.canopy_depth(h0) == h0 {
+                // The full canopy: no siblings, the canopy is the leaf level.
+                assert!(proof.openings[0].siblings.is_empty() && proof.canopies[0].len() == 1 << h0);
+                let mut bad = proof.clone();
+                let at = chosen[2];
+                bad.canopies[0][at] = [0; BIN_DIGEST_BYTES];
+                assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+                full += 1;
+            }
+            if params.fold_schedule.len() >= 2 {
+                // The collapse: `b` and `b ^ 1` share their stage-1 fiber; change the symbols the
+                // copy of `b ^ 1` sends there.
+                assert_eq!(b >> params.fold_schedule[1], (b ^ 1) >> params.fold_schedule[1]);
+                let len = (1usize << params.fold_schedule[1]) - 1;
+                let mut bad = proof.clone();
+                bad.openings[1].ext_fibers[3 * len] += BinExt::ONE;
+                assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 1 }), "{bit_vars}: a collapse is checked at the shared fiber");
+                collapsed += 1;
+            }
+        }
+        assert!(full > 0 && collapsed > 0, "both shapes reached: full canopy {full}, collapse {collapsed}");
     }
 
     fn with_checks_off<R>(checks: &[&'static str], f: impl FnOnce() -> R) -> R {
