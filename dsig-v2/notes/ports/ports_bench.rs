@@ -88,7 +88,7 @@ fn main() {
             let lk = PointerLinkCo::new(&layout, target, vec![LinkHost { seg: host, lane_vars: lv, stride_vars: 10, ptr_seg: SegId(1), ports: vec![port.clone()] }]).unwrap();
             lk.fill_pointers(&layout, &mut words);
             bench("exec lookup (PointerLinkCo)", &layout, &words, &lk, |p| p.to_bytes().len(), 64 << lv);
-            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, record: (0..8).collect(), ports: vec![port] }]).unwrap();
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, shift: 1, record: (0..8).collect(), ports: vec![port] }]).unwrap();
             bench("exec adjacent (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
         }
         "perm" => {
@@ -125,7 +125,39 @@ fn main() {
             bench("perm aligned (AlignedLinkCo)", &layout, &words, &al, |p| p.to_bytes().len(), 0);
             let kco = KeccakCo { variant: Variant::TurboShake12, seg: SegId(1), instances: lanes };
             bench("perm companion (KeccakCo, both kinds)", &layout, &words, &kco, |p| p.to_bytes().len(), 0);
+            let ip = dsig_slab::keccak_in_place::KeccakInPlaceCo::new(
+                &layout,
+                Variant::TurboShake12,
+                vec![dsig_slab::keccak_in_place::PermHost {
+                    seg: SegId(0),
+                    lane_vars: lv,
+                    stride_vars: 12,
+                    ports: vec![dsig_slab::keccak_in_place::PermPort { in_words: (0..25).collect(), out_words: (32..57).collect() }],
+                }],
+            )
+            .unwrap();
+            bench("perm in place (KeccakInPlaceCo)", &layout, &words, &ip, |p| p.to_bytes().len(), 0);
         }
-        _ => panic!("exec|perm"),
+        "carry" => {
+            // Lanes of 128 words: record `(en, 32 words)` at 0..33; the port (en, values) at
+            // 64..97 holds the next lane's record (the shape of a call carrying a 25-word state).
+            let layout = Layout::new(&[("host", lv + 13)]).unwrap();
+            let mut words = vec![0u64; layout.words()];
+            for u in 0..lanes {
+                words[128 * u] = u64::MAX;
+                for j in 1..33 {
+                    words[128 * u + j] = (u as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as u64) << 7;
+                }
+            }
+            for u in 0..lanes - 1 {
+                for j in 0..33 {
+                    words[128 * u + 64 + j] = words[128 * (u + 1) + j];
+                }
+            }
+            let port = LinkPort { en_word: 64, addr_word: None, val_words: (64..97).collect() };
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 13, shift: 1, record: (0..33).collect(), ports: vec![port] }]).unwrap();
+            bench("carry adjacent, 33 columns (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
+        }
+        _ => panic!("exec|perm|carry"),
     }
 }

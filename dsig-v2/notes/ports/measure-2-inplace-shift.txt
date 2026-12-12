@@ -1,0 +1,114 @@
+### host dregg-build2 load 3.45 3.37 2.21 1/424 2253850
+### COUNTS before
+=== perm carried 2048 threads=8
+table logical 2^25 committed 2^24 pieces 12 data_bits 15862976
+proof 269773 B: opening 190946 entry 2252 regions 4900 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=8740333 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=185087730 Permutation12=476394 Permutation24=0
+verify ops: ExtMul=104179 ExtScalarMul=29285 ExtSquare=8012 BaseMul=21759 Clmul=2120899 Permutation12=4812 Permutation24=0
+=== perm carried 4096 threads=8
+table logical 2^26 committed 2^25 pieces 12 data_bits 31722688
+proof 271533 B: opening 191346 entry 2252 regions 5020 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=16262061 ExtScalarMul=13352297 ExtSquare=2732 BaseMul=79961389 Clmul=426087323 Permutation12=989436 Permutation24=0
+verify ops: ExtMul=103255 ExtScalarMul=96828 ExtSquare=8332 BaseMul=22206 Clmul=2447101 Permutation12=4820 Permutation24=0
+=== perm carried 8192 threads=8
+table logical 2^27 committed 2^26 pieces 12 data_bits 63442112
+proof 296413 B: opening 214866 entry 2252 regions 5140 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=29245661 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=812346263 Permutation12=2390863 Permutation24=0
+verify ops: ExtMul=104366 ExtScalarMul=47874 ExtSquare=8652 BaseMul=22617 Clmul=2221307 Permutation12=5663 Permutation24=0
+=== digest50 carried 1024 threads=8
+table logical 2^25 committed 2^24 pieces 47 data_bits 12546048
+proof 276688 B: opening 188068 entry 2252 regions 5140 arena_link 13868 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=12087139 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=240792180 Permutation12=245604 Permutation24=0
+verify ops: ExtMul=119347 ExtScalarMul=29424 ExtSquare=8012 BaseMul=27307 Clmul=2360362 Permutation12=5168 Permutation24=0
+=== digest50 carried 4096 threads=8
+table logical 2^27 committed 2^26 pieces 47 data_bits 50098176
+proof 308336 B: opening 214716 entry 2252 regions 5380 arena_link 16148 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=44764162 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=1067128418 Permutation12=2622730 Permutation24=0
+verify ops: ExtMul=121507 ExtScalarMul=47954 ExtSquare=8652 BaseMul=28457 Clmul=2490662 Permutation12=6115 Permutation24=0
+### COUNTS a13
+=== perm carried 2048 threads=8
+table logical 2^25 committed 2^24 pieces 9 data_bits 9309376
+proof 272719 B: opening 193808 entry 2252 regions 4900 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=8379025 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=179668110 Permutation12=342499 Permutation24=0
+verify ops: ExtMul=102431 ExtScalarMul=29363 ExtSquare=8012 BaseMul=21832 Clmul=2095217 Permutation12=4834 Permutation24=0
+=== perm carried 4096 threads=8
+table logical 2^26 committed 2^25 pieces 9 data_bits 18615488
+proof 271917 B: opening 191646 entry 2252 regions 5020 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=15833113 ExtScalarMul=13352297 ExtSquare=2732 BaseMul=79961389 Clmul=419653103 Permutation12=891182 Permutation24=0
+verify ops: ExtMul=101412 ExtScalarMul=96829 ExtSquare=8332 BaseMul=22279 Clmul=2419609 Permutation12=4797 Permutation24=0
+=== perm carried 8192 threads=8
+table logical 2^27 committed 2^26 pieces 9 data_bits 37227712
+proof 297397 B: opening 215766 entry 2252 regions 5140 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=28681441 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=803882963 Permutation12=1861737 Permutation24=0
+verify ops: ExtMul=102249 ExtScalarMul=47875 ExtSquare=8652 BaseMul=22690 Clmul=2189705 Permutation12=5651 Permutation24=0
+=== digest50 carried 1024 threads=8
+table logical 2^25 committed 2^24 pieces 38 data_bits 9262848
+proof 277970 B: opening 189266 entry 2252 regions 5140 arena_link 13868 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=11820980 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=236799795 Permutation12=407460 Permutation24=0
+verify ops: ExtMul=117102 ExtScalarMul=29369 ExtSquare=8012 BaseMul=27380 Clmul=2326560 Permutation12=5167 Permutation24=0
+=== digest50 carried 4096 threads=8
+table logical 2^27 committed 2^26 pieces 38 data_bits 36984576
+proof 306260 B: opening 212556 entry 2252 regions 5380 arena_link 16148 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=44565336 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=1064146028 Permutation12=2581343 Permutation24=0
+verify ops: ExtMul=118991 ExtScalarMul=47952 ExtSquare=8652 BaseMul=28530 Clmul=2453060 Permutation12=6042 Permutation24=0
+### COUNTS a25
+=== perm carried 2048 threads=8
+table logical 2^25 committed 2^24 pieces 9 data_bits 9309376
+proof 269259 B: opening 192908 entry 2252 regions 4900 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=8047414 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=174693945 Permutation12=1163256 Permutation24=0
+verify ops: ExtMul=102261 ExtScalarMul=29363 ExtSquare=8012 BaseMul=21832 Clmul=2092667 Permutation12=4797 Permutation24=0
+=== perm carried 4096 threads=8
+table logical 2^26 committed 2^25 pieces 9 data_bits 18615488
+proof 267937 B: opening 190226 entry 2252 regions 5020 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=15167678 ExtScalarMul=13352297 ExtSquare=2732 BaseMul=79961389 Clmul=409671578 Permutation12=818707 Permutation24=0
+verify ops: ExtMul=101234 ExtScalarMul=96822 ExtSquare=8332 BaseMul=22279 Clmul=2416904 Permutation12=4752 Permutation24=0
+=== perm carried 8192 threads=8
+table logical 2^27 committed 2^26 pieces 9 data_bits 37227712
+proof 293137 B: opening 214066 entry 2252 regions 5140 arena_link 0 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=27348358 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=783886718 Permutation12=1992981 Permutation24=0
+verify ops: ExtMul=102064 ExtScalarMul=47862 ExtSquare=8652 BaseMul=22690 Clmul=2186865 Permutation12=5600 Permutation24=0
+=== digest50 carried 1024 threads=8
+table logical 2^25 committed 2^24 pieces 38 data_bits 9262848
+proof 276260 B: opening 188676 entry 2252 regions 5140 arena_link 13868 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=11672447 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=234571800 Permutation12=344137 Permutation24=0
+verify ops: ExtMul=117008 ExtScalarMul=29355 ExtSquare=8012 BaseMul=27380 Clmul=2325080 Permutation12=5152 Permutation24=0
+=== digest50 carried 4096 threads=8
+table logical 2^27 committed 2^26 pieces 38 data_bits 36984576
+proof 306550 B: opening 213966 entry 2252 regions 5380 arena_link 16148 keccak 0 hash_link 0 exec_link 3428 wiring 968
+prove ops: ExtMul=43968291 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=1055190353 Permutation12=1498307 Permutation24=0
+verify ops: ExtMul=118912 ExtScalarMul=47955 ExtSquare=8652 BaseMul=28530 Clmul=2451890 Permutation12=6062 Permutation24=0
+### TIMES before
+=== perm carried 2048 threads=8
+prove_ms 282.96 verify_ms 3.46 (min of 3)
+=== perm carried 4096 threads=8
+prove_ms 375.98 verify_ms 4.05 (min of 3)
+=== perm carried 8192 threads=8
+prove_ms 562.41 verify_ms 3.83 (min of 3)
+=== digest50 carried 1024 threads=8
+prove_ms 330.49 verify_ms 3.87 (min of 3)
+=== digest50 carried 4096 threads=8
+prove_ms 893.16 verify_ms 4.24 (min of 3)
+### TIMES a13
+=== perm carried 2048 threads=8
+prove_ms 253.46 verify_ms 3.41 (min of 3)
+=== perm carried 4096 threads=8
+prove_ms 413.16 verify_ms 4.11 (min of 3)
+=== perm carried 8192 threads=8
+prove_ms 578.17 verify_ms 3.77 (min of 3)
+=== digest50 carried 1024 threads=8
+prove_ms 321.75 verify_ms 3.83 (min of 3)
+=== digest50 carried 4096 threads=8
+prove_ms 874.90 verify_ms 4.13 (min of 3)
+### TIMES a25
+=== perm carried 2048 threads=8
+prove_ms 246.09 verify_ms 3.66 (min of 3)
+=== perm carried 4096 threads=8
+prove_ms 395.85 verify_ms 5.07 (min of 3)
+=== perm carried 8192 threads=8
+prove_ms 627.48 verify_ms 3.76 (min of 3)
+=== digest50 carried 1024 threads=8
+prove_ms 315.66 verify_ms 3.86 (min of 3)
+=== digest50 carried 4096 threads=8
+prove_ms 756.74 verify_ms 4.12 (min of 3)
+### load after 4.31 3.60 2.35 2/425 2254504
+MEASURE-DONE

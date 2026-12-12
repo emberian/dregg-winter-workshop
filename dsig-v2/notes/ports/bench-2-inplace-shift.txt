@@ -1,0 +1,117 @@
+### load 4.31 3.60 2.35 1/425 2254506
+[bench before carry 12]
+
+thread 'main' (2254507) panicked at dsig-v2/crates/dsig-slab/examples/ports_bench.rs:137:42:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[bench before carry 14]
+
+thread 'main' (2254517) panicked at dsig-v2/crates/dsig-slab/examples/ports_bench.rs:137:42:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[bench before exec 14]
+exec lookup (PointerLinkCo): proof 7908 B, committed +1048576 bits, prove 75.547 ms, verify 0.158 ms (min of 3)
+  prove ops: ExtMul=3208601 Clmul=48129015 Permutation12=220
+  verify ops: ExtMul=3271 ExtScalarMul=54 ExtSquare=320 BaseMul=3942 Clmul=58927 Permutation12=220
+exec adjacent (AdjacentLinkCo): proof 5036 B, committed +0 bits, prove 35.953 ms, verify 0.105 ms (min of 3)
+  prove ops: ExtMul=1066077 Clmul=15991155 Permutation12=153
+  verify ops: ExtMul=1960 ExtScalarMul=38 BaseMul=2774 Clmul=35214 Permutation12=153
+[bench before perm 14]
+perm lookup, 50 columns (PointerLinkCo): proof 11588 B, committed +1048576 bits, prove 265.904 ms, verify 0.228 ms (min of 3)
+  prove ops: ExtMul=9404223 Clmul=141063345 Permutation12=288
+  verify ops: ExtMul=5811 ExtScalarMul=58 ExtSquare=320 BaseMul=4234 Clmul=97639 Permutation12=288
+perm aligned (AlignedLinkCo): proof 4028 B, committed +0 bits, prove 20.724 ms, verify 0.122 ms (min of 3)
+  prove ops: ExtMul=737761 Clmul=11066415 Permutation12=111
+  verify ops: ExtMul=3422 ExtScalarMul=24 BaseMul=1752 Clmul=55002 Permutation12=111
+perm companion (KeccakCo, both kinds): proof 50722 B, committed +0 bits, prove 269.539 ms, verify 1.365 ms (min of 3)
+  prove ops: ExtMul=5468331 ExtScalarMul=72 ExtSquare=2412 BaseMul=5256 Clmul=156147285 Permutation12=1059
+  verify ops: ExtMul=69352 ExtSquare=1932 Clmul=1362240 Permutation12=1059
+[bench a25 carry 12]
+
+thread 'main' (2254683) panicked at dsig-v2/crates/dsig-slab/examples/ports_bench.rs:149:42:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[bench a25 carry 14]
+
+thread 'main' (2254693) panicked at dsig-v2/crates/dsig-slab/examples/ports_bench.rs:149:42:
+attempt to multiply with overflow
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[bench a25 exec 14]
+exec lookup (PointerLinkCo): proof 7908 B, committed +1048576 bits, prove 74.284 ms, verify 0.156 ms (min of 3)
+  prove ops: ExtMul=3208601 Clmul=48129015 Permutation12=220
+  verify ops: ExtMul=3271 ExtScalarMul=54 ExtSquare=320 BaseMul=3942 Clmul=58927 Permutation12=220
+exec adjacent (AdjacentLinkCo): proof 4476 B, committed +0 bits, prove 17.733 ms, verify 0.106 ms (min of 3)
+  prove ops: ExtMul=443973 Clmul=6659595 Permutation12=149
+  verify ops: ExtMul=1912 ExtScalarMul=38 BaseMul=2774 Clmul=34494 Permutation12=149
+[bench a25 perm 14]
+perm lookup, 50 columns (PointerLinkCo): proof 11588 B, committed +1048576 bits, prove 251.381 ms, verify 0.231 ms (min of 3)
+  prove ops: ExtMul=9404223 Clmul=141063345 Permutation12=288
+  verify ops: ExtMul=5811 ExtScalarMul=58 ExtSquare=320 BaseMul=4234 Clmul=97639 Permutation12=288
+perm aligned (AlignedLinkCo): proof 4028 B, committed +0 bits, prove 16.360 ms, verify 0.123 ms (min of 3)
+  prove ops: ExtMul=737761 Clmul=11066415 Permutation12=111
+  verify ops: ExtMul=3422 ExtScalarMul=24 BaseMul=1752 Clmul=55002 Permutation12=111
+perm companion (KeccakCo, both kinds): proof 50722 B, committed +0 bits, prove 264.855 ms, verify 1.371 ms (min of 3)
+  prove ops: ExtMul=5468331 ExtScalarMul=72 ExtSquare=2412 BaseMul=5256 Clmul=156147285 Permutation12=1059
+  verify ops: ExtMul=69352 ExtSquare=1932 Clmul=1362240 Permutation12=1059
+perm in place (KeccakInPlaceCo): proof 54758 B, committed +0 bits, prove 279.892 ms, verify 1.479 ms (min of 3)
+  prove ops: ExtMul=5908541 ExtScalarMul=72 ExtSquare=2412 BaseMul=5256 Clmul=162750435 Permutation12=1155
+  verify ops: ExtMul=71627 ExtScalarMul=24 ExtSquare=1932 BaseMul=1752 Clmul=1400037 Permutation12=1156
+### load after 5.67 4.10 2.60 2/426 2254858
+BENCH-DONE
+### load 3.22 3.63 2.52 1/424 2255248
+[bench before carry 12]
+carry adjacent, 33 columns (AdjacentLinkCo): proof 8876 B, committed +0 bits, prove 41.354 ms, verify 0.149 ms (min of 3)
+  prove ops: ExtMul=1585030 Clmul=23775450 Permutation12=196
+  verify ops: ExtMul=3630 ExtScalarMul=37 ExtSquare=320 BaseMul=2701 Clmul=61711 Permutation12=196
+[bench before carry 14]
+carry adjacent, 33 columns (AdjacentLinkCo): proof 9276 B, committed +0 bits, prove 154.326 ms, verify 0.157 ms (min of 3)
+  prove ops: ExtMul=3933586 Clmul=59003790 Permutation12=208
+  verify ops: ExtMul=3802 ExtScalarMul=41 ExtSquare=320 BaseMul=2993 Clmul=64903 Permutation12=208
+[bench a25 carry 12]
+carry adjacent, 33 columns (AdjacentLinkCo): proof 6316 B, committed +0 bits, prove 26.556 ms, verify 0.149 ms (min of 3)
+  prove ops: ExtMul=919595 Clmul=13793925 Permutation12=177
+  verify ops: ExtMul=3459 ExtScalarMul=37 ExtSquare=320 BaseMul=2701 Clmul=59146 Permutation12=177
+[bench a25 carry 14]
+carry adjacent, 33 columns (AdjacentLinkCo): proof 6716 B, committed +0 bits, prove 64.291 ms, verify 0.154 ms (min of 3)
+  prove ops: ExtMul=1265207 Clmul=18978105 Permutation12=190
+  verify ops: ExtMul=3629 ExtScalarMul=41 ExtSquare=320 BaseMul=2993 Clmul=62308 Permutation12=190
+### TIMES before
+=== perm carried 4096 threads=8
+prove_ms 379.43 verify_ms 4.06 (min of 5)
+load 4.28
+=== perm carried 8192 threads=8
+prove_ms 559.74 verify_ms 3.79 (min of 5)
+load 4.01
+=== digest50 carried 1024 threads=8
+prove_ms 333.94 verify_ms 4.22 (min of 5)
+load 4.01
+=== digest50 carried 4096 threads=8
+prove_ms 797.44 verify_ms 4.20 (min of 5)
+load 3.77
+### TIMES a13
+=== perm carried 4096 threads=8
+prove_ms 372.94 verify_ms 4.04 (min of 5)
+load 3.77
+=== perm carried 8192 threads=8
+prove_ms 551.27 verify_ms 3.99 (min of 5)
+load 3.55
+=== digest50 carried 1024 threads=8
+prove_ms 308.19 verify_ms 3.78 (min of 5)
+load 3.55
+=== digest50 carried 4096 threads=8
+prove_ms 890.88 verify_ms 4.14 (min of 5)
+load 3.91
+### TIMES a25
+=== perm carried 4096 threads=8
+prove_ms 353.20 verify_ms 4.05 (min of 5)
+load 4.00
+=== perm carried 8192 threads=8
+prove_ms 542.00 verify_ms 3.80 (min of 5)
+load 4.00
+=== digest50 carried 1024 threads=8
+prove_ms 318.74 verify_ms 3.77 (min of 5)
+load 4.00
+=== digest50 carried 4096 threads=8
+prove_ms 746.07 verify_ms 4.12 (min of 5)
+load 4.00
+ROUND2-DONE
