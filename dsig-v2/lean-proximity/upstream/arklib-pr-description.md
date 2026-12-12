@@ -1,6 +1,7 @@
 <!--
 Proposed title: feat(AffineCombiner)!: floor the Johnson factor in Lemma 4.5 and Theorem 4.10 (CWYZ26)
 Branch: cwyz26-floored-johnson, commit 370f108738ec0cbf06ec4c561ce8e840f16d52dc, base main at 3470fb8379b9e195829cf3c5fb5d632792a68811.
+Opened 2026-12-12 as https://github.com/Verified-zkEVM/ArkLib/pull/1800 from emberian:cwyz26-floored-johnson, on ember's go.
 -->
 
 ## Summary
@@ -72,7 +73,7 @@ The tests pin this with `#guard_msgs`.
 
 ## Validation
 
-Lean v4.36.0, Linux x86-64, after `lake exe cache get`.
+Lean v4.36.0, Linux x86-64, after `lake exe cache get`. Base: `main` at `3470fb83`; `main` has since advanced by three commits that touch none of these files.
 
 - `./scripts/validate.sh --axioms`: exit 0, no warnings in `ArkLib` or `ArkLibTest`, `axiomsweep: check passed`. Run at `2e52bd50`, which differs from the final commit by one sentence of `docs/kb/papers/CWYZ26.md`.
 - At the final commit `370f1087`: `kb/lint.py`, `check-docs-integrity.py` and `check-writing.py --base origin/main` pass. `pr-scope.py`: 7 files, no generated drift. `source-trust-audit.py`: 5 new `example`s, all under `ArkLibTest/`. `check-pr-title.py --strict` passes.
@@ -96,7 +97,7 @@ Produced with Claude (Anthropic) under the author's direction. Checked by the Le
 
 ## Checklist
 
-- [ ] I searched the open pull requests and issues for overlapping work.
-- [ ] I did the applicable statement checks in CONTRIBUTING.md, "Statement Correctness".
-- [ ] The description matches the code and the evidence.
-- [ ] The pull request contains no working files from a tool session.
+- [x] I searched the open pull requests and issues for overlapping work.
+- [x] I did the applicable statement checks in CONTRIBUTING.md, "Statement Correctness".
+- [x] The description matches the code and the evidence.
+- [x] The pull request contains no working files from a tool session.
