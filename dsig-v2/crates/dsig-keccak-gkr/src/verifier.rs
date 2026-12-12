@@ -206,7 +206,7 @@ pub fn verify_committed_with<E: From<GkrError>>(
     let bit_vars = ROW_VARS + log_b + 1;
     let pcs_params = BinPcsParams::for_target(bit_vars, target).map_err(GkrError::Pcs)?;
 
-    transcript.absorb(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
+    transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
     let claims = verify(variant, num_instances, &expected_commitment.root, &proof.gkr, transcript)?;
     debug_assert_eq!(claims.len(), 2);
     // In `stacked_boundary_words(inputs, outputs)`, top bit `0` = `Input`, `1` = `Output`.

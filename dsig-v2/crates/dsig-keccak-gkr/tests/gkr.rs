@@ -1,6 +1,7 @@
 use dsig_binfield::poly::mle_eval_bits;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript};
-use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_NODE, Digest, RATE, RC, hash_node, keccak_f, keccak_p, round};
+use dsig_binfield::merkle::bin_hash_node;
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinDigest, BinExt, BinTarget, BinTranscript};
+use dsig_field::keccak::{DOMAIN_NODE, RATE, RC, keccak_f, keccak_p, round};
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::{
     BatchCommitProof, Boundary, BoundaryClaim, GkrError, GkrProof, State, Variant, boundary_words,
@@ -214,14 +215,14 @@ fn turboshake_matches_hash_node() {
     let mut pairs = Vec::new();
     let mut inputs = Vec::new();
     for _ in 0..16 {
-        let mut l: Digest = [0; DIGEST_BYTES];
-        let mut r: Digest = [0; DIGEST_BYTES];
+        let mut l: BinDigest = [0; BIN_DIGEST_BYTES];
+        let mut r: BinDigest = [0; BIN_DIGEST_BYTES];
         rng.fill(&mut l);
         rng.fill(&mut r);
         let mut block = [0u8; RATE];
-        block[..DIGEST_BYTES].copy_from_slice(&l);
-        block[DIGEST_BYTES..2 * DIGEST_BYTES].copy_from_slice(&r);
-        block[2 * DIGEST_BYTES] = DOMAIN_NODE;
+        block[..BIN_DIGEST_BYTES].copy_from_slice(&l);
+        block[BIN_DIGEST_BYTES..2 * BIN_DIGEST_BYTES].copy_from_slice(&r);
+        block[2 * BIN_DIGEST_BYTES] = DOMAIN_NODE;
         block[RATE - 1] |= 0x80;
         let mut s = [0u64; 25];
         for (word, chunk) in s.iter_mut().zip(block.chunks_exact(8)) {
@@ -236,6 +237,6 @@ fn turboshake_matches_hash_node() {
     assert!(tables.failing(&claims).is_empty());
     for ((l, r), out) in pairs.iter().zip(&states.outputs) {
         let bytes: Vec<u8> = out.iter().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(&bytes[..DIGEST_BYTES], &hash_node(l, r)[..]);
+        assert_eq!(&bytes[..BIN_DIGEST_BYTES], &bin_hash_node(l, r)[..]);
     }
 }

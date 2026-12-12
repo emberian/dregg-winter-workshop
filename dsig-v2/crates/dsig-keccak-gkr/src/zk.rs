@@ -12,7 +12,7 @@ use dsig_binfield::zk_bitpcs::{self, ZkBitCommitment, ZkBitParams, ZkBitProof};
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, dense_queries, sumcheck_queries};
 use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::keccak::State;
 use dsig_field::keccak::bitsliced::chi_inputs;
@@ -1010,7 +1010,7 @@ pub struct ZkBatchCommitProof {
 
 impl ZkBatchCommitProof {
     pub fn byte_len(&self) -> usize {
-        50 + 50
+        2 * BIN_DIGEST_BYTES
             + self.gkr.byte_len()
             + self.batch.byte_len()
             + BIN_EXT_BYTES
@@ -1252,10 +1252,10 @@ fn bind_zk_batch_header(
     table_comm: &ZkBitCommitment,
     mask_comm: &ZkCommitment,
 ) -> Vec<u8> {
-    t.absorb(b"keccak-zk-batch/params", &[variant.tag(), log_b as u8, table_vars as u8, bank_vars as u8]);
+    t.absorb_small(b"keccak-zk-batch/params", &[variant.tag(), log_b as u8, table_vars as u8, bank_vars as u8]);
     t.absorb_digest(b"keccak-zk-batch/table", &table_comm.0.root);
     t.absorb_digest(b"keccak-zk-batch/masks", &mask_comm.root);
-    let mut stmt = Vec::with_capacity(100);
+    let mut stmt = Vec::with_capacity(2 * BIN_DIGEST_BYTES);
     stmt.extend_from_slice(&table_comm.0.root);
     stmt.extend_from_slice(&mask_comm.root);
     stmt
