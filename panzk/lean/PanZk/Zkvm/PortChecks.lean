@@ -53,7 +53,14 @@ is claimed on both sides (`alignedVal`).
 * `aligned_link_sound`: for any value the prover sends, both claims hold on at most that
   fraction; what remains is the claim batch (`claim_batch_sound`).
 
-## 4. Teeth (over `Int`)
+## 4. The in-place permutation (`dsig_slab::keccak_in_place`)
+
+* `mle_blocks`: on `r_lo ++ r_hi` a table's extension is the extension over `r_hi` of its blocks'
+  extensions at `r_lo` (block `k` is entries `k * 2^|r_lo| ..`). The verifier of
+  `KeccakInPlaceCo` rebuilds the GKR's boundary claim from the hosts' values by it, so the GKR's
+  instance table is the hosts' port words, with no error term.
+
+## 5. Teeth (over `Int`)
 
 `tooth_chain_holds`, `tooth_chain_breaks`, `tooth_last_enabled`, `tooth_last_zero_tuple`,
 `tooth_aligned_swapped`. The last-lane tooth with a zero tuple is accepted: an enabled port at
@@ -656,6 +663,50 @@ end Aligned
 
 /-! ## 4. Teeth, over `Int`, two lanes (`m = 1`), one port, one-word records -/
 
+section Blocks
+
+variable {R : Type} [LawfulCommRing R]
+
+/-! ## 4b. The in-place permutation: the instance table is the hosts' blocks
+
+`dsig_slab::keccak_in_place::KeccakInPlaceCo` runs one Keccak-GKR whose instance table is every
+permutation port's words, block `b` (a host's `2^m` lanes) at an offset `k * 2^m`. The GKR ends in a
+claim on the table's extension at `(r_lo, r_hi)`; the verifier rebuilds it from each block's
+extension at `r_lo` weighted by `eq(r_hi, k)` (and the padding's). `mle_blocks` is that identity:
+binding the low variables first leaves, over the high index `k`, the extension of block `k`. -/
+
+theorem foldAll_append : ∀ (a b : List R) (v : Nat → R), foldAll v (a ++ b) = foldAll (foldAll v a) b
+  | [], _, _ => rfl
+  | r :: a, b, v => foldAll_append a b (foldLow v r)
+
+/-- Binding `rs` at index `k` is the extension of the `k`-th block of `2^|rs|` entries. -/
+theorem foldAll_shift : ∀ (rs : List R) (v : Nat → R) (k : Nat),
+    foldAll v rs k = foldAll (fun u => v (k * 2 ^ rs.length + u)) rs 0
+  | [], v, k => by simp [foldAll]
+  | r :: rs, v, k => by
+    simp only [foldAll, List.length_cons]
+    rw [foldAll_shift rs (foldLow v r) k, foldAll_shift rs (foldLow (fun u => v (k * 2 ^ (rs.length + 1) + u)) r) 0]
+    congr 1
+    funext u
+    have h1 : k * 2 ^ (rs.length + 1) + 2 * (0 * 2 ^ rs.length + u) = 2 * (k * 2 ^ rs.length + u) := by
+      rw [Nat.pow_succ, ← Nat.mul_assoc]; generalize k * 2 ^ rs.length = x; omega
+    have h2 : k * 2 ^ (rs.length + 1) + (2 * (0 * 2 ^ rs.length + u) + 1) = 2 * (k * 2 ^ rs.length + u) + 1 := by
+      rw [Nat.pow_succ, ← Nat.mul_assoc]; generalize k * 2 ^ rs.length = x; omega
+    simp only [foldLow, h1, h2]
+
+/-- **The block decomposition of a multilinear extension.** On `r_lo ++ r_hi` the extension of `v`
+is the extension over `r_hi` of the blocks' extensions at `r_lo`, block `k` being
+`v (k * 2^|r_lo| + ·)`. -/
+theorem mle_blocks (v : Nat → R) (rlo rhi : List R) :
+    mle v (rlo ++ rhi) = mle (fun k => mle (fun u => v (k * 2 ^ rlo.length + u)) rlo) rhi := by
+  unfold mle
+  rw [foldAll_append]
+  congr 1
+  funext k
+  exact foldAll_shift rlo v k
+
+end Blocks
+
 section Teeth
 
 /-- Records `(5), (9)`. -/
@@ -722,6 +773,18 @@ theorem tooth_aligned_swapped :
       ≠ alignedVal ([0, 0, 0, 0, 0, 0] : List Int) [0] hashComp := by
   decide
 
+/-- **Tooth (satisfiable instance): two blocks of two entries.** The table `[1, 2, 3, 4]` at
+`(r_lo, r_hi) = (5, 7)` is block `[1, 2]` and block `[3, 4]` at `5`, combined at `7`. -/
+theorem tooth_mle_blocks_instance :
+    mle (fun i => ((i : Int) + 1)) [5, 7] = mle (fun k => mle (fun u => ((k * 2 + u : Nat) : Int) + 1) [5]) [7] := by
+  decide
+
+/-- **Tooth: the offset is load-bearing.** Reading block `k` at offset `k` instead of `k * 2` gives
+another value on the same table. -/
+theorem tooth_mle_blocks_offset :
+    mle (fun i => ((i : Int) + 1)) [5, 7] ≠ mle (fun k => mle (fun u => ((k + u : Nat) : Int) + 1) [5]) [7] := by
+  decide
+
 end Teeth
 
 #assert_std_axioms shift_link_rejects shift_link_rejects_next shift_link_rejects_last
@@ -730,5 +793,6 @@ end Teeth
 #assert_std_axioms aligned_link_rejects aligned_link_sound
 #assert_std_axioms tooth_chain_holds tooth_chain_breaks tooth_last_enabled tooth_last_zero_tuple
   tooth_aligned_swapped
+#assert_std_axioms foldAll_append foldAll_shift mle_blocks tooth_mle_blocks_instance tooth_mle_blocks_offset
 
 end PanZk.Zkvm.PortChecks
