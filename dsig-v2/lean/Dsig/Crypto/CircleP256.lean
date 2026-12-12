@@ -833,10 +833,16 @@ def standard128Standalone : CircleBaseFoldSchedule :=
     sLoNum := 176776, sLoDen := 1000000, sHiNum := 176777, sHiDen := 1000000 }
 
 def standard128Linked : CircleBaseFoldSchedule :=
-  { name := "standard128-linked", profileTag := 1, logDeg := 13, logInvRate := 6, fold0 := 4,
-    queries := 87, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 12,
+  { name := "standard128-linked", profileTag := 1, logDeg := 13, logInvRate := 8, fold0 := 4,
+    queries := 64, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 24,
     qromLogT := 64, targetBits := 128, classicalLogT := 64, kRounds := 60,
-    sLoNum := 1, sLoDen := 8, sHiNum := 1, sHiDen := 8 }
+    sLoNum := 1, sLoDen := 16, sHiNum := 1, sHiDen := 16 }
+
+/-- The linked `Standard128` schedule shipped until 2026-12-12: rate `1/64`, `m = 12`, 87 queries.
+Rate `1/256` buys `3.970` bits a query against its `2.941`. -/
+def standard128LinkedRate64 : CircleBaseFoldSchedule :=
+  { standard128Linked with
+    logInvRate := 6, queries := 87, listM := 12, sLoNum := 1, sLoDen := 8, sHiNum := 1, sHiDen := 8 }
 
 def deployedSchedules : List CircleBaseFoldSchedule :=
   [everyday80Standalone, everyday80Linked, standard128Standalone, standard128Linked]
@@ -889,15 +895,23 @@ theorem standard128Standalone_one_fewer_query_fails :
 
 set_option exponentiation.threshold 2048 in
 theorem standard128Linked_one_fewer_query_fails :
-    ({ standard128Linked with queries := 86 } : CircleBaseFoldSchedule).check = false := by
+    ({ standard128Linked with queries := 63 } : CircleBaseFoldSchedule).check = false := by
+  decide +kernel
+
+set_option exponentiation.threshold 2048 in
+/-- The rate-`1/64` linked schedule meets the target at its 87 queries and misses it at 86: the
+move to rate `1/256` keeps the target and takes the least count it admits. -/
+theorem standard128LinkedRate64_checked_and_tight :
+    standard128LinkedRate64.check = true ∧
+    ({ standard128LinkedRate64 with queries := 86 } : CircleBaseFoldSchedule).check = false := by
   decide +kernel
 
 set_option exponentiation.threshold 2048 in
 /-- The `Standard128` counts shipped before the QROM bound credited half the grinding (100
-standalone, 83 linked) miss it now (118.8 QROM bits each). -/
+standalone, 83 linked at rate `1/64`) miss it now (118.8 QROM bits each). -/
 theorem standard128_old_counts_fail :
     ({ standard128Standalone with queries := 100 } : CircleBaseFoldSchedule).check = false ∧
-    ({ standard128Linked with queries := 83 } : CircleBaseFoldSchedule).check = false := by
+    ({ standard128LinkedRate64 with queries := 83 } : CircleBaseFoldSchedule).check = false := by
   decide +kernel
 
 set_option exponentiation.threshold 2048 in
@@ -908,7 +922,7 @@ theorem standard128_old_counts_passed_with_full_credit :
         ({ standard128Standalone with queries := 100 } : CircleBaseFoldSchedule).rbrBound
       ≤ Frac.twoNeg 128 ∧
     CircleBaseFoldSchedule.qromEnvelope 400 64 60
-        ({ standard128Linked with queries := 83 } : CircleBaseFoldSchedule).rbrBound
+        ({ standard128LinkedRate64 with queries := 83 } : CircleBaseFoldSchedule).rbrBound
       ≤ Frac.twoNeg 128 := by
   decide +kernel
 
@@ -923,7 +937,7 @@ theorem everyday80_fails_as_qrom128 :
 info: circle-p256 name=everyday80-standalone profile=0 log_deg=12 log_inv_rate=5 fold0=3 queries=73 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=8 qrom_log_t=40 target_bits=80
 circle-p256 name=everyday80-linked profile=0 log_deg=12 log_inv_rate=5 fold0=3 queries=73 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=8 qrom_log_t=40 target_bits=80
 circle-p256 name=standard128-standalone profile=1 log_deg=12 log_inv_rate=5 fold0=3 queries=104 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
-circle-p256 name=standard128-linked profile=1 log_deg=13 log_inv_rate=6 fold0=4 queries=87 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
+circle-p256 name=standard128-linked profile=1 log_deg=13 log_inv_rate=8 fold0=4 queries=64 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=24 qrom_log_t=64 target_bits=128
 -/
 #guard_msgs in
 #eval IO.println (String.intercalate "\n" (deployedSchedules.map CircleBaseFoldSchedule.descriptor))

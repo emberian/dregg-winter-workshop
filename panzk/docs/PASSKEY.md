@@ -22,7 +22,8 @@ Two security profiles ship side-by-side. `Standard128` is the default of every u
 
 The QROM figures credit half the proof-of-work grinding bits against a quantum adversary (Grover)
 and the classical figures all of them, on both halves (`dsig-v2/lean/Dsig/Crypto/CircleP256.lean`
-for the circle side: `Standard128` opens 104 queries standalone and 87 linked). They are the
+for the circle side: `Standard128` opens 104 queries standalone and 64 linked, the linked
+opening at rate `1/256`). They are the
 proof's own soundness against a quantum attacker, who cannot get a false statement accepted. They
 do not make the passkey post-quantum: ES256 (P-256) is classical, a quantum adversary recovers the
 credential's signing key from its public key, and the proof adds no post-quantum security to what
@@ -70,12 +71,21 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
 | Legacy `Fp61` staggered WHIR (`403de4d`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
 | Legacy `Fp61` WHIR+`Ring71` (`0e813d5`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
-| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (opt-in)** | **116,898–117,442** | **81,965–82,221** | **198,920–199,720** (`194.3–195.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
-| **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **165,540–167,240** | **169,405–170,005** | **335,002–337,302** (`327.2–329.4 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
+| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (opt-in)** | **114,846** | **81,677** | **196,580** (`192.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
+| **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **175,622–177,022** | **157,153–158,753** | **334,232–335,382** (`326.4–327.5 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
+
+The two unified rows' sizes were measured on 2026-12-12 (four seeds at `Standard128`, one at
+`Everyday80`), after the ZK-Ligero leaf salts and query counts, the ZK-Ligero opening's committing
+only the rows that hold payload, and the linked `Standard128` circle opening's move to rate `1/256`
+(64 queries, `m = 24`). Their prove, verify and RSS columns are the earlier EPYC measurements, and
+the browser table below predates all three. On a loaded Apple-silicon Mac (`DSIG_THREADS=1`, test
+profile at `opt-level = 3`) the rate-`1/256` circle opening raised one `Standard128` proof from
+0.36–0.59 s to 0.57–1.24 s and the process's peak RSS from 275 MB to 474 MB: its `2^21`-point circle
+domain tables and codeword are four times the rate-`1/64` ones.
 
 **Budget.** `STANDARD128_PROOF_BUDGET_BYTES` is 300 KiB (`307,200 B`). The `Standard128` row above is
-`327.2–329.4 KiB`, over it by `27,802–30,102 B`; `Everyday80` is inside it. `tests/proof_budget.rs` asserts a
-`340,000 B` ceiling that may only be lowered, and carries the 300 KiB assertion as an ignored test
+`326.4–327.5 KiB`, over it by `27,032–28,182 B`; `Everyday80` is inside it. `tests/proof_budget.rs` asserts a
+`338,000 B` ceiling that may only be lowered (`scripts/fast_gate.sh` runs it), and carries the 300 KiB assertion as an ignored test
 (`cargo test --release -p panzk-passkey --test proof_budget -- --ignored`).
 
 Fresh-process `ZkPasskeySystem::new` setup (circuit construction and wire deduplication, no
