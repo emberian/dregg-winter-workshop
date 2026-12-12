@@ -10,8 +10,8 @@ compressions, and each compression is one embedding of the gadget emitted here.
 
 * `sha256_compress.wprog` (`sha256CompressProg`, `sha256Compress_sound`): the 912 rows of
   `PanZk.Passkey.Sha256Slab.compressRows 0`, re-expressed row for row in the `WordProg` form the
-  ChaCha20-Poly1305 gadgets use. The translation changes no row: `rowE_sat` is an `iff`, so the
-  soundness theorem is `Sha256Slab.compressRows_sound` itself. A 32-bit value is the low half of a
+  ChaCha20-Poly1305 gadgets use (`WordCompile.slabRowToWord`). The translation changes no row:
+  `slabRowToWord_sat_iff` is an `iff`, so the soundness theorem is `Sha256Slab.compressRows_sound` itself. A 32-bit value is the low half of a
   64-bit word (`Sha256Slab.u`); the input chaining value is at words `sIdx 0 0 i`, the block at
   words `0..16` and the output chaining value at words `920..928`.
 * `xor3.wprog` (`xor3Prog`, `xor3_sound`): `w 0 = w 1 ^^^ w 2` on one row. With `w 2` pinned
@@ -24,44 +24,18 @@ SHA-256's big-endian output words map onto ChaCha20's little-endian key words. T
 
 namespace PanZk.ZkTls.HkdfSha256Emit
 
-open Dsig.Compiler.SlabCircuit (SlabShiftOp SlabLin SlabAndRow)
-open PanZk.ZkTls.ChaChaPolyEmit (ExtShiftOp WordLin WordAndRow WordProg encodeCsrWprg)
+open PanZk.Zkvm.WordCompile (WordLin WordAndRow slabRowToWord slabRowToWord_sat_iff)
+open PanZk.ZkTls.ChaChaPolyEmit (WordProg encodeCsrWprg)
 open PanZk.Passkey.Sha256Slab (compressRows compressRows_sound compressRows_length regionWords u
   sIdx wIdx oIdx)
 open Dsig.Emit.RealCrypto (sha256Compress)
 
 set_option autoImplicit false
 
-/-! ## `SlabLin` rows as `WordLin` rows -/
-
-/-- A `SlabShiftOp` as the `ExtShiftOp` with the same wire tag. -/
-def opE : SlabShiftOp → ExtShiftOp
-  | .id => .id
-  | .sll s => .sll s
-  | .srl s => .srl s
-  | .sar s => .sar s
-  | .rotr32 s => .rotr32 s
-  | .rotr64 s => .rotr64 s
-  | .sll32 s => .sll32 s
-  | .srl32 s => .srl32 s
-
-theorem opE_eval (op : SlabShiftOp) (x : BitVec 64) : (opE op).eval x = op.eval x := by
-  cases op <;> rfl
-
-def linE (l : SlabLin) : WordLin := ⟨l.constWord, l.terms.map (fun t => (t.1, opE t.2))⟩
-
-theorem linE_eval (l : SlabLin) (w : Nat → BitVec 64) : (linE l).eval w = l.eval w := by
-  simp only [linE, WordLin.eval, SlabLin.eval, List.foldl_map, opE_eval]
-
-def rowE (r : SlabAndRow) : WordAndRow := ⟨linE r.a, linE r.b, linE r.c⟩
-
-theorem rowE_sat (r : SlabAndRow) (w : Nat → BitVec 64) : (rowE r).Sat w ↔ r.Sat w := by
-  simp only [rowE, WordAndRow.Sat, SlabAndRow.Sat, linE_eval]
-
 /-! ## The compression gadget -/
 
 /-- **`sha256_compress.wprog`**: 936 words, 912 rows. -/
-def sha256CompressProg : WordProg := ⟨regionWords, (compressRows 0).map rowE⟩
+def sha256CompressProg : WordProg := ⟨regionWords, (compressRows 0).map slabRowToWord⟩
 
 theorem sha256CompressProg_shape :
     sha256CompressProg.wordCount = 936 ∧ sha256CompressProg.rows.length = 912 :=
@@ -71,10 +45,10 @@ theorem sha256CompressProg_sat_iff (w : Nat → BitVec 64) :
     sha256CompressProg.Sat w ↔ ∀ r ∈ compressRows 0, r.Sat w := by
   constructor
   · intro h r hr
-    exact (rowE_sat r w).1 (h (rowE r) (List.mem_map.2 ⟨r, hr, rfl⟩))
+    exact (slabRowToWord_sat_iff r w).1 (h (slabRowToWord r) (List.mem_map.2 ⟨r, hr, rfl⟩))
   · intro h r' hr'
     obtain ⟨r, hr, rfl⟩ := List.mem_map.1 hr'
-    exact (rowE_sat r w).2 (h r hr)
+    exact (slabRowToWord_sat_iff r w).2 (h r hr)
 
 /-- **Soundness of `sha256_compress.wprog`.** With the chaining value `H` at the words
 `sIdx 0 0 i` and the block `M` at the words `0..16`, a satisfying assignment holds

@@ -66,9 +66,6 @@ theorem books_disabled : ∀ b ∈ allSemBooks, ∀ r ∈ b.regions, ∀ w : Nat
   obtain ⟨h1, h64⟩ := allSemBooks_costs b hb s hs
   exact SemReg.compile_disabled s h1 h64 w hsat
 
-instance satDec (r : WordAndRow) (w : Nat → BitVec 64) : Decidable (r.Sat w) :=
-  inferInstanceAs (Decidable ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w = 0#64))
-
 /-- A preamble assignment with `cost = 0`: `en = !0`, `fuel_in = 5`, scan `0`, `ok0 = !0`. -/
 def costZeroW : Nat → BitVec 64 := fun i =>
   if i = wEn then BitVec.allOnes 64 else if i = wFuelIn then 5#64

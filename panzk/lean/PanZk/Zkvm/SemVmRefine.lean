@@ -73,6 +73,8 @@ inductive Query where
   | look (region : BitVec 64)
   /-- A read of the row of the public table `tbl` that `key` names, answered by its words. -/
   | table (tbl : List (List (BitVec 64))) (key : BitVec 64)
+  /-- A hosted circuit `c` on the input words `ins`, answered by its output words. -/
+  | block (c : WordCircuit) (ins : List (BitVec 64))
   deriving DecidableEq, Repr
 
 /-- A reply: `(ret0, fuel_out, status)` to a call, `(fst, snd)` to a read, the pointer to an
@@ -157,6 +159,10 @@ def treadOp (en : Bool) (tbl : List (List (BitVec 64))) (key : BitVec 64) (n : N
 
 def trapOp (en : Bool) (es : ESt) : ESt := if en then { es with status := 2#64 } else es
 
+/-- A hosted circuit: asked in every lane, whatever the status; the reply is its output words. -/
+def blockOp (c : WordCircuit) (ins : List (BitVec 64)) (es : ESt) : ESt :=
+  (es.ask (.block c ins)).pushAll ((List.range c.outputWords).map fun i => es.reply.getD i 0#64)
+
 def estep (es : ESt) : SOp → ESt
   | .const c => es.push c
   | .xor a b => es.push (es.v a ^^^ es.v b)
@@ -187,6 +193,7 @@ def estep (es : ESt) : SOp → ESt
   | .extMul .. => es
   | .extFromWords .. => es
   | .extToWords .. => es
+  | .block c ins => blockOp c.val ((List.range c.val.inputWords).map fun i => (ins.map es.v).getD i 0#64) es
 
 /-- The five 64-bit limbs of a field element. -/
 def limbs (x : BinExt320) : List (BitVec 64) := (List.range 5).map fun k => BitVec.ofNat 64 (limbOf x k)
@@ -241,6 +248,7 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
   | .hashAl ins outs => some (.hash (ins.map w), outs.map w)
   | .look p => if w p.en = BitVec.allOnes 64 then some (.look (w p.region), p.vals.map w) else none
   | .tread p => if w p.en = BitVec.allOnes 64 then some (.table p.tbl (w p.key), p.vals.map w) else none
+  | .block c ins outs => some (.block c (ins.map w), outs.map w)
 
 /-! ## 2. Value facts of the compiler's helpers -/
 
@@ -1140,6 +1148,57 @@ theorem sim_hashAl (w : Nat → BitVec 64) (ins : List WordLin) (nout : Nat) (st
     (by simp [hashAlOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
   simp [hashAlOp, ESt.pushAll, ESt.ask, hrs]
 
+theorem sim_block (w : Nat → BitVec 64) (c : HostedCircuit) (ins : List WordLin) (st : RSt) (hinv : Inv cost st) :
+    Mono st (opBlock c ins st) ∧ (RowsSat (opBlock c ins st).rows w →
+      StepSim w st (opBlock c ins st)
+        (blockOp c.val ((List.range c.val.inputWords).map fun i => (ins.getD i WordLin.zero).eval w))) := by
+  obtain ⟨_, g1⟩ := matList_spec ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) _ hinv
+  have hmv := matList_val ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) _ hinv w
+  have hk := matList_keep ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) st
+  generalize hM : matList ((List.range c.val.inputWords).map fun i => ins.getD i WordLin.zero) st = M at g1 hmv hk
+  have hop : opBlock c ins st =
+      { M.2 with
+        next := M.2.next + (c.val.numWords - c.val.inputWords),
+        rows := (c.val.andRows.map (WordAndRow.rename (blockWord c.val M.1 M.2.next))).reverse ++ M.2.rows,
+        env := M.2.env ++ ((List.range c.val.outputWords).map fun j =>
+          blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map WordLin.word,
+        effects := [Effect.block c.val M.1 ((List.range c.val.outputWords).map fun j =>
+          blockWord c.val M.1 M.2.next (c.val.outputOffset + j))] ++ M.2.effects } := by
+    rw [← hM]; rfl
+  rw [hop]
+  refine ⟨⟨fun r h => List.mem_append_right _ (g1.rows r h), fun m h => by show m ∈ M.2.muls; rw [hk.2]; exact h⟩,
+    fun hr => ?_⟩
+  have hv := hmv (fun r h => hr r (List.mem_append_right _ h))
+  have he : ([Effect.block c.val M.1 ((List.range c.val.outputWords).map fun j =>
+        blockWord c.val M.1 M.2.next (c.val.outputOffset + j))] ++ M.2.effects) =
+      [Effect.block c.val M.1 ((List.range c.val.outputWords).map fun j =>
+        blockWord c.val M.1 M.2.next (c.val.outputOffset + j))] ++ st.effects := by rw [g1.effects]
+  have henv : (M.2.env ++ ((List.range c.val.outputWords).map fun j =>
+        blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map WordLin.word).map (fun l => l.eval w) =
+      st.env.map (fun l => l.eval w) ++ ((List.range c.val.outputWords).map fun j =>
+        blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map w := by
+    simp [hk.1, Function.comp_def]
+  refine ⟨_, he, fun es T hrel hrs => ?_⟩
+  have hq : portQR w (Effect.block c.val M.1 ((List.range c.val.outputWords).map fun j =>
+        blockWord c.val M.1 M.2.next (c.val.outputOffset + j))) =
+      some (.block c.val ((List.range c.val.inputWords).map fun i => (ins.getD i WordLin.zero).eval w),
+        ((List.range c.val.outputWords).map fun j => blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map w) := by
+    simp [portQR, hv, List.map_map, Function.comp_def]
+  simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
+    List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
+  have hrep : es.reply = ((List.range c.val.outputWords).map fun j =>
+      blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map w := by
+    simp [ESt.reply, hrs]
+  have hvals : (List.range c.val.outputWords).map (fun i => es.reply.getD i 0#64) =
+      ((List.range c.val.outputWords).map fun j => blockWord c.val M.1 M.2.next (c.val.outputOffset + j)).map w := by
+    rw [hrep, List.map_map]
+    exact range_map_getD (fun j => w (blockWord c.val M.1 M.2.next (c.val.outputOffset + j))) c.val.outputWords
+  refine ⟨rel_mk hrel _ he _ henv (by simp only [blockOp, ESt.pushAll, ESt.ask, hvals])
+    (by simp [blockOp, ESt.pushAll, ESt.ask, g1.status, hrel.status])
+    (by simp [blockOp, ESt.pushAll, ESt.ask, g1.fuel, hrel.fuel])
+    (by simp [blockOp, ESt.pushAll, ESt.ask, hq, hrep]), ?_⟩
+  simp [blockOp, ESt.pushAll, ESt.ask, hrs]
+
 theorem sim_look (w : Nat → BitVec 64) (c : WordLin) (src : Nat) (pos : StaticAt) (n : Nat) (st : RSt)
     (hinv : Inv cost st) (hen : w wEn = BitVec.allOnes 64) :
     Mono st (opLook c src pos n st) ∧ (RowsSat (opLook c src pos n st).rows w →
@@ -1324,6 +1383,17 @@ theorem step_sim (w : Nat → BitVec 64) (st : RSt) (op : SOp) (hinv : Inv cost 
   | extMul _ _ => exact lift (sim_id w st) fun _ _ => rfl
   | extFromWords _ => exact lift (sim_id w st) fun _ _ => rfl
   | extToWords _ => exact lift (sim_id w st) fun _ _ => rfl
+  | block c ins =>
+    exact lift (sim_block w c _ st hinv) fun es hrel => by
+      simp only [estep]
+      congr 1
+      apply List.map_congr_left
+      intro i _
+      rw [← getD_map_eval, List.map_map]
+      congr 1
+      apply List.map_congr_left
+      intro a _
+      exact hrel.val a
 
 /-- **A program.** The fold of the compiler and the fold of the evaluator agree. -/
 theorem fold_sim (w : Nat → BitVec 64) (hen : w wEn = BitVec.allOnes 64) :
@@ -1912,6 +1982,8 @@ def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec
   | (.call .., _) => True
   | (.look .., _) => True
   | (.table tbl k, r) => ∃ j < tbl.length, k = BitVec.ofNat 64 j ∧ r = tbl.getD j []
+  | (.block c ins, r) => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = ins.getD i 0#64) ∧
+      r = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
 
 /-- **A region of a book runs.** Record `r` is a run of the book's region named by `r.region`
 on `(arg0, arg1, fuel_in)` and its carried inputs: for some replies, the evaluator returns `r`'s
@@ -1988,6 +2060,7 @@ theorem calls_of_ports (w : Nat → BitVec 64) :
         simpa [Effect.execPorts] using ih
       · simp only [List.filterMap_cons, portQR, hc, ↓reduceIte]
         simpa [Effect.execPorts] using ih
+    | block c ins outs => simp [List.filterMap_cons, portQR, callRec, Effect.execPorts, ih]
 
 /-- Every logged query's reply is one the heap and the sponge allow, when every enabled arena port
 reads the heap and every enabled hash port is a sponge instance. -/
@@ -2050,6 +2123,36 @@ theorem log_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w
     cases hqe
     have := hHash _ (mem_hashPorts.mpr (Or.inr ⟨_, _, he, rfl⟩)) (by rw [hen]; exact hall)
     simpa [ReplyOk] using this
+  | block c ins outs =>
+    simp only [portQR] at hqe
+    cases hqe
+    obtain ⟨v, hv, hin, hout⟩ := compile_effOk src h1 h64 w hsat _ he
+    exact ⟨v, hv, hin, hout⟩
+
+/-- **A logged block's reply is its circuit's.** Whatever the region, a hosted circuit's
+`(query, reply)` in a satisfying lane's log is one its circuit allows: no link and no hypothesis,
+the lane's own rows hold the renamed circuit. -/
+theorem log_block_ok (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64) (w : Nat → BitVec 64)
+    (hsat : (compile src).circuit.Sat w) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (c : WordCircuit) (ins : List (BitVec 64)) (r : Reply)
+    (hq : (Query.block c ins, r) ∈ (compile src).effects.filterMap (portQR w)) :
+    ReplyOk heap sponge (.block c ins, r) := by
+  obtain ⟨e, he, hqe⟩ := List.mem_filterMap.mp hq
+  cases e with
+  | block c' ins' outs =>
+    simp only [portQR, Option.some.injEq, Prod.mk.injEq, Query.block.injEq] at hqe
+    obtain ⟨⟨rfl, rfl⟩, rfl⟩ := hqe
+    obtain ⟨v, hv, hin, hout⟩ := compile_effOk src h1 h64 w hsat _ he
+    exact ⟨v, hv, hin, hout⟩
+  | call _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | read _ _ _ _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | alloc _ _ _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | hash _ _ _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | mul _ _ _ _ => simp [portQR] at hqe
+  | field _ _ => simp [portQR] at hqe
+  | hashAl _ _ => simp [portQR] at hqe
+  | look _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
+  | tread _ => simp only [portQR] at hqe; split at hqe <;> simp at hqe
 
 /-- The words of a lane's record. -/
 theorem recOfVals_record (r : CompiledSemRegion) (w : Nat → BitVec 64) :
@@ -3050,3 +3153,4 @@ end PanZk.Zkvm.SemVmRefine
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_coef_satisfiable
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_coef_load_bearing
 #assert_std_axioms PanZk.Zkvm.SemVmRefine.tooth_field_tail_load_bearing
+#assert_std_axioms PanZk.Zkvm.SemVmRefine.log_block_ok

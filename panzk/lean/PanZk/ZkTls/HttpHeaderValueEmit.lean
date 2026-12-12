@@ -12,6 +12,7 @@ conceal a header boundary or a second HTTP request. The emitted artifact is cano
 
 namespace PanZk.ZkTls.HttpHeaderValueEmit
 
+open PanZk.Zkvm.WordCompile
 open PanZk.ZkTls.ChaChaPolyEmit
 
 set_option autoImplicit false
