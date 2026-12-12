@@ -12,11 +12,19 @@
 //! entry `live` ([`Pad::Repeat`]: one padding instance standing for every padding lane). A segment
 //! given by its size alone ([`Layout::new`]) is one whole axis.
 //!
+//! **Parts.** A segment whose data is not one product of prefixes is a list of *parts*
+//! ([`Layout::tiled_parts`]), each its own list of axes over the segment's variables, with
+//! disjoint supports; an axis of a part may hold data in one entry only ([`Pad::Only`]), which
+//! places the part's lower axes in an aligned block. A lane that is a body of words and, further
+//! up, an aligned block of slots of which a prefix of each is used, is two parts: the words by a
+//! prefix, and (the words of a slot, the slots, the block's index). A position no part covers
+//! reads zero.
+//!
 //! **Tiling.** If no axis is cut, the committed table *is* the logical table. Otherwise
 //! ([`Layout::tiled`]) each axis is cut into the aligned blocks of the binary digits of `live`, in
 //! decreasing size at the canonical offsets, plus for [`Pad::Repeat`] one copy cover mapping every
 //! entry past `live` to entry `live`; the *pieces* of a segment are the products of its axes'
-//! covers, and the committed table `W` is the pieces packed like segments. Both sides derive the
+//! covers (of each part's axes), and the committed table `W` is the pieces packed like segments. Both sides derive the
 //! pieces from the axes; nothing about them is sent. The logical table is the tiled view of `W`:
 //! a covered position reads its piece's entry, and every other position (zero padding, the table
 //! past the last segment) reads zero. A claim `P~(z) = v` on it is the linear claim
@@ -56,6 +64,9 @@ pub enum Pad {
     Zero,
     /// Copies of entry `live`, the padding instance.
     Repeat,
+    /// Entry `live` alone holds data (`live < 2^vars`): the entries before it are zeros too, or
+    /// another part's.
+    Only,
 }
 
 /// One index axis of a segment above the bits of a word.
@@ -63,7 +74,7 @@ pub enum Pad {
 pub struct Axis {
     /// Index variables of the axis (at least one).
     pub vars: usize,
-    /// Entries `0 .. live` hold data (`1 <= live <= 2^vars`).
+    /// Entries `0 .. live` hold data (`1 <= live <= 2^vars`); for [`Pad::Only`], entry `live`.
     pub live: usize,
     pub pad: Pad,
 }
@@ -84,8 +95,18 @@ impl Axis {
         Self { vars, live, pad: Pad::Repeat }
     }
 
+    /// Entry `index` alone holds data.
+    pub const fn only(vars: usize, index: usize) -> Self {
+        Self { vars, live: index, pad: Pad::Only }
+    }
+
     fn is_whole(&self) -> bool {
         self.live == 1 << self.vars
+    }
+
+    fn valid(&self) -> bool {
+        let entries = 1usize << self.vars;
+        self.vars > 0 && self.vars <= 34 && if self.pad == Pad::Only { self.live < entries } else { (1..=entries).contains(&self.live) }
     }
 }
 
@@ -97,6 +118,9 @@ pub enum LayoutError {
     DuplicateName,
     /// An axis has no variables, or a live extent outside `1 ..= 2^vars`.
     Axis,
+    /// A segment has no part, parts of different sizes, or two parts not shown disjoint: parts
+    /// must agree on their upper axes and, below them, lie in disjoint ranges of entries.
+    Parts,
 }
 
 /// Why a logical table cannot be committed under its tiled [`Layout`]: the honest table reads
@@ -132,7 +156,9 @@ impl Cover {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Piece {
     seg: usize,
-    /// One cover per axis of the segment.
+    /// The part of the segment it belongs to.
+    part: usize,
+    /// One cover per axis of the part.
     covers: Vec<Cover>,
     /// `6 + sum of free`.
     vars: usize,
@@ -145,7 +171,8 @@ struct Piece {
 pub struct Layout {
     bit_vars: usize,
     segments: Vec<Segment>,
-    axes: Vec<Vec<Axis>>,
+    /// Per segment its parts, each a list of axes (one part unless [`Layout::tiled_parts`]).
+    parts: Vec<Vec<Vec<Axis>>>,
     /// Empty when no axis is cut: the committed table is the logical table.
     pieces: Vec<Piece>,
     /// The pieces of segment `s` are `pieces[piece_range[s]]`.
@@ -179,6 +206,9 @@ fn table_vars(used: usize) -> usize {
 /// The covers of an axis: the blocks of the binary digits of `live` in decreasing size, each at
 /// the canonical offset (the sum of the larger digits), and for [`Pad::Repeat`] the copy cover.
 fn covers(a: &Axis) -> Vec<Cover> {
+    if a.pad == Pad::Only {
+        return vec![Cover::Block { free: 0, offset: a.live }];
+    }
     if a.is_whole() {
         return vec![Cover::Block { free: a.vars, offset: 0 }];
     }
@@ -194,6 +224,34 @@ fn covers(a: &Axis) -> Vec<Cover> {
         out.push(Cover::Repeat { live: a.live });
     }
     out
+}
+
+/// A range of entries that holds everything the axes (least significant first) hold: axes that
+/// name one entry fix the range's top bits, and the first axis below them that does not bounds it.
+fn bounds(axes: &[Axis]) -> core::ops::Range<usize> {
+    let mut shift: usize = axes.iter().map(|a| a.vars).sum();
+    let mut base = 0usize;
+    for a in axes.iter().rev() {
+        shift -= a.vars;
+        match a.pad {
+            Pad::Only => base += a.live << shift,
+            Pad::Zero => return base..base + (a.live << shift),
+            Pad::Repeat => return base..base + (1 << (shift + a.vars)),
+        }
+    }
+    base..base + 1
+}
+
+/// Whether the parts of a segment are shown disjoint: above their longest common run of upper
+/// axes, their [`bounds`] do not meet.
+fn parts_disjoint(parts: &[Vec<Axis>]) -> bool {
+    let shortest = parts.iter().map(Vec::len).min().unwrap_or(0);
+    let common = (0..shortest)
+        .take_while(|&k| parts.iter().all(|p| p[p.len() - 1 - k] == parts[0][parts[0].len() - 1 - k]))
+        .count();
+    let mut ranges: Vec<core::ops::Range<usize>> = parts.iter().map(|p| bounds(&p[..p.len() - common])).collect();
+    ranges.sort_by_key(|r| r.start);
+    ranges.windows(2).all(|w| w[0].end <= w[1].start)
 }
 
 /// `eq(z, k)` at the Boolean point of the bits of `k`.
@@ -236,8 +294,8 @@ impl Layout {
         if segments.iter().any(|&(_, v)| !(6..=40).contains(&v)) {
             return Err(LayoutError::Size);
         }
-        let shaped: Vec<(&str, Vec<Axis>)> =
-            segments.iter().map(|&(name, v)| (name, if v > 6 { vec![Axis::whole(v - 6)] } else { Vec::new() })).collect();
+        let shaped: Vec<(&str, Vec<Vec<Axis>>)> =
+            segments.iter().map(|&(name, v)| (name, vec![if v > 6 { vec![Axis::whole(v - 6)] } else { Vec::new() }])).collect();
         Self::build(&shaped)
     }
 
@@ -245,17 +303,33 @@ impl Layout {
     /// significant first; a segment has `6 + sum vars` variables). The logical table is placed as by
     /// [`Layout::new`]; if an axis is cut, the committed table is the dense table of the pieces.
     pub fn tiled(segments: &[(&str, &[Axis])]) -> Result<Self, LayoutError> {
-        let shaped: Vec<(&str, Vec<Axis>)> = segments.iter().map(|&(name, axes)| (name, axes.to_vec())).collect();
+        let shaped: Vec<(&str, Vec<Vec<Axis>>)> = segments.iter().map(|&(name, axes)| (name, vec![axes.to_vec()])).collect();
         Self::build(&shaped)
     }
 
-    fn build(segments: &[(&str, Vec<Axis>)]) -> Result<Self, LayoutError> {
-        for (_, axes) in segments {
-            if axes.iter().any(|a| a.vars == 0 || a.vars > 34 || a.live == 0 || a.live > 1 << a.vars) {
+    /// [`Layout::tiled`] with each segment given by its parts: lists of axes over the same
+    /// variables whose supports are disjoint (they agree on their upper axes and lie, below
+    /// those, in disjoint ranges of entries). The segment's pieces are its parts' pieces.
+    pub fn tiled_parts(segments: &[(&str, &[&[Axis]])]) -> Result<Self, LayoutError> {
+        let shaped: Vec<(&str, Vec<Vec<Axis>>)> =
+            segments.iter().map(|&(name, parts)| (name, parts.iter().map(|axes| axes.to_vec()).collect())).collect();
+        Self::build(&shaped)
+    }
+
+    fn build(segments: &[(&str, Vec<Vec<Axis>>)]) -> Result<Self, LayoutError> {
+        let seg_vars = |parts: &[Vec<Axis>]| 6 + parts[0].iter().map(|a| a.vars).sum::<usize>();
+        for (_, parts) in segments {
+            if parts.iter().flatten().any(|a| !a.valid()) {
                 return Err(LayoutError::Axis);
             }
-            if 6 + axes.iter().map(|a| a.vars).sum::<usize>() > 40 {
+            if parts.is_empty() || parts.iter().any(|p| 6 + p.iter().map(|a| a.vars).sum::<usize>() != seg_vars(parts)) {
+                return Err(LayoutError::Parts);
+            }
+            if seg_vars(parts) > 40 {
                 return Err(LayoutError::Size);
+            }
+            if parts.len() > 1 && !parts_disjoint(parts) {
+                return Err(LayoutError::Parts);
             }
         }
         for (i, (name, _)) in segments.iter().enumerate() {
@@ -263,7 +337,7 @@ impl Layout {
                 return Err(LayoutError::DuplicateName);
             }
         }
-        let vars: Vec<usize> = segments.iter().map(|(_, axes)| 6 + axes.iter().map(|a| a.vars).sum::<usize>()).collect();
+        let vars: Vec<usize> = segments.iter().map(|(_, parts)| seg_vars(parts)).collect();
         let (placed, used) = pack(&vars);
         let bit_vars = table_vars(used);
         if bit_vars > 40 {
@@ -275,21 +349,23 @@ impl Layout {
             .zip(placed)
             .map(|((&(name, _), &vars), offset)| Segment { name: name.to_string(), vars, offset })
             .collect();
-        let axes: Vec<Vec<Axis>> = segments.iter().map(|(_, a)| a.clone()).collect();
+        let parts: Vec<Vec<Vec<Axis>>> = segments.iter().map(|(_, p)| p.clone()).collect();
 
-        let tiled = axes.iter().flatten().any(|a| !a.is_whole());
+        let tiled = parts.iter().flatten().flatten().any(|a| !a.is_whole() || a.pad == Pad::Only);
         let (mut pieces, mut piece_range) = (Vec::new(), Vec::new());
         if tiled {
-            for (s, seg_axes) in axes.iter().enumerate() {
+            for (s, seg_parts) in parts.iter().enumerate() {
                 let start = pieces.len();
-                let mut combos: Vec<Vec<Cover>> = vec![Vec::new()];
-                for a in seg_axes {
-                    let options = covers(a);
-                    combos = combos.iter().flat_map(|c| options.iter().map(move |o| [c.as_slice(), &[*o]].concat())).collect();
-                }
-                for covers in combos {
-                    let vars = 6 + covers.iter().map(Cover::free).sum::<usize>();
-                    pieces.push(Piece { seg: s, covers, vars, offset: 0 });
+                for (part, axes) in seg_parts.iter().enumerate() {
+                    let mut combos: Vec<Vec<Cover>> = vec![Vec::new()];
+                    for a in axes {
+                        let options = covers(a);
+                        combos = combos.iter().flat_map(|c| options.iter().map(move |o| [c.as_slice(), &[*o]].concat())).collect();
+                    }
+                    for covers in combos {
+                        let vars = 6 + covers.iter().map(Cover::free).sum::<usize>();
+                        pieces.push(Piece { seg: s, part, covers, vars, offset: 0 });
+                    }
                 }
                 piece_range.push(start..pieces.len());
             }
@@ -300,9 +376,9 @@ impl Layout {
             let committed_vars = table_vars(used);
             let mut by_offset: Vec<usize> = (0..pieces.len()).collect();
             by_offset.sort_by_key(|&i| pieces[i].offset);
-            return Ok(Self { bit_vars, segments: segs, axes, pieces, piece_range, by_offset, committed_vars });
+            return Ok(Self { bit_vars, segments: segs, parts, pieces, piece_range, by_offset, committed_vars });
         }
-        Ok(Self { bit_vars, segments: segs, axes, pieces, piece_range, by_offset: Vec::new(), committed_vars: bit_vars })
+        Ok(Self { bit_vars, segments: segs, parts, pieces, piece_range, by_offset: Vec::new(), committed_vars: bit_vars })
     }
 
     /// Variables of the logical table.
@@ -352,9 +428,27 @@ impl Layout {
         &self.segments[id.0]
     }
 
-    /// The axes of segment `id` above the bits of a word.
+    /// The axes of segment `id` above the bits of a word (of its first part, if it has several).
     pub fn axes(&self, id: SegId) -> &[Axis] {
-        &self.axes[id.0]
+        &self.parts[id.0][0]
+    }
+
+    /// The parts of segment `id`, each its axes above the bits of a word.
+    pub fn parts(&self, id: SegId) -> &[Vec<Axis>] {
+        &self.parts[id.0]
+    }
+
+    /// Number of pieces of segment `id` (`0` unless tiled).
+    pub fn segment_pieces(&self, id: SegId) -> usize {
+        self.piece_range.get(id.0).map_or(0, |r| r.len())
+    }
+
+    /// Bits of the committed table that hold segment `id`: its pieces, or all of it when not tiled.
+    pub fn segment_data_bits(&self, id: SegId) -> usize {
+        match self.piece_range.get(id.0) {
+            Some(r) => self.pieces[r.clone()].iter().map(|p| 1usize << p.vars).sum(),
+            None => 1 << self.segments[id.0].vars,
+        }
     }
 
     pub fn id(&self, name: &str) -> Option<SegId> {
@@ -395,7 +489,8 @@ impl Layout {
         s.offset / 64..(s.offset + (1 << s.vars)) / 64
     }
 
-    /// Canonical bytes, absorbed with the commitment. A tiled layout appends every segment's axes.
+    /// Canonical bytes, absorbed with the commitment. A tiled layout appends every segment's axes
+    /// (for a segment of several parts: an all-ones count, the number of parts, each part's axes).
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-spine/layout/v1".to_vec();
         out.extend_from_slice(&(self.bit_vars as u64).to_le_bytes());
@@ -408,15 +503,22 @@ impl Layout {
         }
         if self.is_tiled() {
             out.extend_from_slice(b"dsig-spine/layout/tiling");
-            for axes in &self.axes {
-                out.extend_from_slice(&(axes.len() as u64).to_le_bytes());
-                for a in axes {
-                    out.extend_from_slice(&(a.vars as u64).to_le_bytes());
-                    out.extend_from_slice(&(a.live as u64).to_le_bytes());
-                    out.push(match a.pad {
-                        Pad::Zero => 0,
-                        Pad::Repeat => 1,
-                    });
+            for parts in &self.parts {
+                if parts.len() > 1 {
+                    out.extend_from_slice(&u64::MAX.to_le_bytes());
+                    out.extend_from_slice(&(parts.len() as u64).to_le_bytes());
+                }
+                for axes in parts {
+                    out.extend_from_slice(&(axes.len() as u64).to_le_bytes());
+                    for a in axes {
+                        out.extend_from_slice(&(a.vars as u64).to_le_bytes());
+                        out.extend_from_slice(&(a.live as u64).to_le_bytes());
+                        out.push(match a.pad {
+                            Pad::Zero => 0,
+                            Pad::Repeat => 1,
+                            Pad::Only => 2,
+                        });
+                    }
                 }
             }
         }
@@ -430,7 +532,7 @@ impl Layout {
         let mut pt = Vec::with_capacity(p.vars);
         pt.extend_from_slice(&z[..6]);
         let mut at = 6;
-        for (a, cov) in self.axes[p.seg].iter().zip(&p.covers) {
+        for (a, cov) in self.parts[p.seg][p.part].iter().zip(&p.covers) {
             let za = &z[at..at + a.vars];
             match *cov {
                 Cover::Block { free, offset } => {
@@ -481,7 +583,11 @@ impl Layout {
         }
         for (s, seg) in self.segments.iter().enumerate() {
             let words = &logical[self.word_range(SegId(s))];
-            if seg.vars > 6 && !conforms(&self.axes[s], words) {
+            let ok = match self.parts[s].as_slice() {
+                [axes] => seg.vars == 6 || conforms(axes, words),
+                parts => conforms_parts(parts, words),
+            };
+            if !ok {
                 return Err(PaddingError::Segment(SegId(s)));
             }
         }
@@ -511,7 +617,7 @@ impl Layout {
 
     /// Copy the words `local` of piece `p` from its segment's logical words `src` into `dst`.
     fn copy_piece(&self, p: &Piece, src: &[u64], local: core::ops::Range<usize>, dst: &mut [u64]) {
-        let axes = &self.axes[p.seg];
+        let axes = &self.parts[p.seg][p.part];
         // Runs along the lowest axis are contiguous in both tables.
         let run = match p.covers.first() {
             Some(&Cover::Block { free, .. }) => 1usize << free,
@@ -548,14 +654,44 @@ fn conforms(axes: &[Axis], words: &[u64]) -> bool {
     let sub = words.len() >> top.vars;
     let block = |e: usize| &words[e * sub..(e + 1) * sub];
     (0..1usize << top.vars).all(|e| {
-        if e < top.live || (e == top.live && top.pad == Pad::Repeat) {
+        let data = match top.pad {
+            Pad::Zero => e < top.live,
+            Pad::Repeat => e <= top.live,
+            Pad::Only => e == top.live,
+        };
+        if data {
             conforms(lower, block(e))
+        } else if top.pad == Pad::Repeat {
+            block(e) == block(top.live)
         } else {
-            match top.pad {
-                Pad::Zero => block(e).iter().all(|&w| w == 0),
-                Pad::Repeat => block(e) == block(top.live),
-            }
+            block(e).iter().all(|&w| w == 0)
         }
+    })
+}
+
+/// [`conforms`] for a segment of several parts: a word no part covers is zero, and a word a part
+/// reads from a padding instance is that instance's word.
+fn conforms_parts(parts: &[Vec<Axis>], words: &[u64]) -> bool {
+    // The word whose value word `i` must have under these axes, if they cover it.
+    let source = |axes: &[Axis], i: usize| -> Option<usize> {
+        let (mut rest, mut src, mut shift) = (i, 0usize, 0usize);
+        for a in axes {
+            let mut e = rest & ((1 << a.vars) - 1);
+            rest >>= a.vars;
+            match a.pad {
+                Pad::Zero if e >= a.live => return None,
+                Pad::Only if e != a.live => return None,
+                Pad::Repeat if e > a.live => e = a.live,
+                _ => {}
+            }
+            src |= e << shift;
+            shift += a.vars;
+        }
+        Some(src)
+    };
+    (0..words.len()).all(|i| match parts.iter().find_map(|axes| source(axes, i)) {
+        Some(src) => words[i] == words[src],
+        None => words[i] == 0,
     })
 }
 
@@ -659,6 +795,7 @@ mod tests {
                         match a.pad {
                             Pad::Zero => zero = true,
                             Pad::Repeat => e = a.live,
+                            Pad::Only => zero = e != a.live,
                         }
                     }
                     src |= e << shift;
@@ -741,5 +878,158 @@ mod tests {
         let last = moved[0].point.len() - 1;
         moved[0].point[last] ^= BinExt::ONE;
         assert_ne!(value(&moved), want);
+    }
+
+    /// A segment of two parts, as a region with field rows is laid out: lanes of 128 words whose
+    /// body is words `0 .. 37` and whose slot block is words `64 .. 128` (block 1 of 2), 8 slots of
+    /// 8 words of which the first 6 slots and the first 5 words of a slot hold data; 5 lanes of 8,
+    /// the padding lane repeated. Beside it an arena of one part. The words are written from this
+    /// description, not from the axes.
+    fn parts_sample() -> (Layout, Vec<u64>) {
+        let body = [Axis::zero(7, 37), Axis::repeat(3, 5)];
+        let slots = [Axis::zero(3, 5), Axis::zero(3, 6), Axis::only(1, 1), Axis::repeat(3, 5)];
+        let arena = [Axis::zero(7, 100)];
+        let l = Layout::tiled_parts(&[("region", &[&body[..], &slots[..]]), ("arena", &[&arena[..]])]).unwrap();
+        let mut words = vec![0u64; l.words()];
+        let datum = |i: usize, tag: u64| ((i as u64) ^ (tag << 40)).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let region = l.word_range(SegId(0)).start;
+        for lane in 0..8 {
+            for w in 0..128 {
+                if parts_live(w) {
+                    words[region + lane * 128 + w] = datum(lane.min(5) * 128 + w, 7);
+                }
+            }
+        }
+        let arena = l.word_range(SegId(1)).start;
+        for w in 0..100 {
+            words[arena + w] = datum(w, 9);
+        }
+        (l, words)
+    }
+
+    /// Whether word `w` of a lane of [`parts_sample`] holds data.
+    fn parts_live(w: usize) -> bool {
+        w < 37 || (w >= 64 && (w - 64) / 8 < 6 && (w - 64) % 8 < 5)
+    }
+
+    #[test]
+    fn a_lane_of_two_parts_commits_its_live_words_and_recomposes() {
+        let (l, words) = parts_sample();
+        // 37 body words and 6 slots of 5 words, in 5 lanes and the padding lane; the arena's 100.
+        assert_eq!(l.committed_data_bits(), 64 * ((37 + 6 * 5) * 6 + 100));
+        assert_eq!((l.segment_data_bits(SegId(0)), l.segment_data_bits(SegId(1))), (64 * (37 + 6 * 5) * 6, 64 * 100));
+        // The body: the digits of 37 by the lanes' covers (the digits of 5, and the copy). The
+        // slots: the digits of 5, of 6, the block, by the lanes' covers.
+        assert_eq!(l.segment_pieces(SegId(0)), 3 * 3 + 2 * 2 * 3);
+        assert_eq!((l.bit_vars(), l.committed_vars()), (17, 15));
+        // The same lanes as one prefix of words commit the gap, the tails and the unused slots.
+        let prefix = Layout::tiled(&[("region", &[Axis::whole(7), Axis::repeat(3, 5)]), ("arena", &[Axis::zero(7, 100)])]).unwrap();
+        assert_eq!((prefix.committed_data_bits(), prefix.committed_vars()), (64 * (128 * 6 + 100), 16));
+
+        let dense = l.committed_table(&words).unwrap().expect("tiled");
+        let via = |dense: &[u64], z: &[BinExt]| l.terms(z).iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(dense));
+        let mut rng = XofRng::from_seed([11; 32]);
+        for s in 0..2 {
+            for _ in 0..3 {
+                let z = l.lift(SegId(s), &(0..l.segment(SegId(s)).vars).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>());
+                assert_eq!(via(&dense, &z), mle_eval_bits(&words, &z));
+            }
+            let half: Vec<BinExt> = (0..l.segment(SegId(s)).vars - 1).map(|_| rand_ext(&mut rng)).collect();
+            let z = l.lift_sub(SegId(s), &half, 1);
+            assert_eq!(via(&dense, &z), mle_eval_bits(&words, &z));
+        }
+        let z: Vec<BinExt> = (0..l.bit_vars()).map(|_| rand_ext(&mut rng)).collect();
+        assert_eq!(via(&dense, &z), mle_eval_bits(&words, &z));
+        // Positions one at a time: the body's ends, the gap, a slot's limbs and tail, the last
+        // live slot and the first unused one, the lane's last word; live lanes and padding lanes.
+        let region = l.word_range(SegId(0)).start;
+        let noise: Vec<u64> = (0..dense.len()).map(|_| rng.next_u64() | 1).collect();
+        for lane in [0, 4, 5, 6, 7] {
+            for w in [0, 36, 37, 63, 64, 68, 69, 71, 64 + 8 * 5 + 4, 64 + 8 * 6, 127] {
+                for bit in [0, 23, 63] {
+                    let index = (lane << 13) | (w << 6) | bit;
+                    let z = l.lift(SegId(0), &(0..16).map(|i| BinExt::from_bit((index >> i) & 1 == 1)).collect::<Vec<_>>());
+                    let stored = words[region + lane * 128 + w];
+                    assert_eq!(via(&dense, &z), BinExt::from_bit((stored >> bit) & 1 == 1), "lane {lane} word {w} bit {bit}");
+                    assert!(parts_live(w) || stored == 0);
+                    // A word no part covers reads zero whatever is committed.
+                    if !parts_live(w) {
+                        assert_eq!(via(&noise, &z), BinExt::ZERO, "lane {lane} word {w} bit {bit}");
+                    }
+                }
+            }
+        }
+
+        // What the parts do not cover is not committed: a set bit in the gap, in a slot's tail or
+        // in an unused slot is refused, and so is a padding lane that is not the padding instance,
+        // in the body or in a slot. A changed live word is another table, and is committed.
+        let with = |lane: usize, w: usize| {
+            let mut t = words.clone();
+            t[region + lane * 128 + w] ^= 1 << 17;
+            l.committed_table(&t).map(|d| d.is_some())
+        };
+        for (lane, w) in [(0, 37), (2, 63), (1, 64 + 5), (3, 64 + 8 * 2 + 7), (0, 64 + 8 * 6), (4, 127), (6, 3), (7, 64 + 8 + 2), (5, 3)] {
+            assert_eq!(with(lane, w), Err(PaddingError::Segment(SegId(0))), "lane {lane} word {w}");
+        }
+        for (lane, w) in [(0, 36), (4, 64 + 8 * 5 + 4)] {
+            assert_eq!(with(lane, w), Ok(true), "lane {lane} word {w}");
+        }
+        // A bit of the dense table is a bit of the view.
+        let mut flipped = dense.clone();
+        flipped[5] ^= 1 << 9;
+        let z = l.lift(SegId(0), &(0..16).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>());
+        assert_ne!(via(&flipped, &z), via(&dense, &z));
+    }
+
+    /// The tooth of the block's weight: the slot part read as block 0 of the lane (where the body
+    /// is) gives a wrong value.
+    #[test]
+    fn a_slot_block_read_at_another_block_gives_a_wrong_value() {
+        let (l, words) = parts_sample();
+        let dense = l.committed_table(&words).unwrap().unwrap();
+        let mut rng = XofRng::from_seed([13; 32]);
+        let z = l.lift(SegId(0), &(0..16).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>());
+        let want = mle_eval_bits(&words, &z);
+        let terms = l.terms(&z);
+        let value = |ts: &[Term]| ts.iter().fold(BinExt::ZERO, |acc, t| acc ^ t.eval(&dense));
+        assert_eq!(value(&terms), want);
+        let region = &l.pieces[l.piece_range[0].clone()];
+        assert_eq!(terms.len(), region.len(), "a lifted point has the terms of its segment's pieces");
+        // The block's coordinate is the top word variable: `eq(z, 1) = z`, `eq(z, 0) = 1 + z`.
+        let zb = z[6 + 6];
+        let mut wrong = terms.clone();
+        for (t, p) in wrong.iter_mut().zip(region) {
+            if p.part == 1 {
+                t.coef = t.coef * zb.inverse() * (BinExt::ONE ^ zb);
+            }
+        }
+        assert_ne!(value(&wrong), want);
+    }
+
+    #[test]
+    fn parts_must_be_shown_disjoint_and_one_part_is_the_plain_layout() {
+        let lanes = Axis::repeat(3, 5);
+        let slots = [Axis::zero(3, 5), Axis::zero(3, 6), Axis::only(1, 1), lanes];
+        let with_body = |words: usize| Layout::tiled_parts(&[("region", &[&[Axis::zero(7, words), lanes][..], &slots[..]])]);
+        assert!(with_body(64).is_ok(), "a body up to the block");
+        assert_eq!(with_body(65), Err(LayoutError::Parts), "a body that reaches into the block");
+        assert_eq!(Layout::tiled_parts(&[("region", &[&slots[..], &slots[..]])]), Err(LayoutError::Parts), "a part twice");
+        // Parts whose lanes differ share no upper axis, so their ranges are whole and meet.
+        assert_eq!(Layout::tiled_parts(&[("region", &[&[Axis::zero(7, 37), Axis::repeat(3, 4)][..], &slots[..]])]), Err(LayoutError::Parts));
+        assert_eq!(Layout::tiled_parts(&[("region", &[&[Axis::zero(6, 37), lanes][..], &slots[..]])]), Err(LayoutError::Parts), "parts of two sizes");
+        assert_eq!(Layout::tiled_parts(&[("region", &[])]), Err(LayoutError::Parts), "no part");
+        assert_eq!(Layout::tiled_parts(&[("a", &[&[Axis::only(1, 2)][..]])]), Err(LayoutError::Axis), "the one entry is an entry");
+
+        // One part is the plain tiled layout: the same pieces and the same descriptor bytes.
+        let axes = [Axis::zero(6, 52), Axis::repeat(4, 9)];
+        let one = Layout::tiled_parts(&[("region", &[&axes[..]])]).unwrap();
+        let plain = Layout::tiled(&[("region", &axes)]).unwrap();
+        assert_eq!(one, plain);
+        assert_eq!(one.descriptor(), plain.descriptor());
+        // A second part is bound: the descriptor differs from the body's alone.
+        let body = Layout::tiled(&[("region", &[Axis::zero(7, 37), lanes])]).unwrap();
+        let both = with_body(37).unwrap();
+        assert_eq!((body.bit_vars(), body.segment(SegId(0))), (both.bit_vars(), both.segment(SegId(0))));
+        assert_ne!(body.descriptor(), both.descriptor());
     }
 }

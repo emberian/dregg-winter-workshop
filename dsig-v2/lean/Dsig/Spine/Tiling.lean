@@ -28,6 +28,13 @@ the sum of the pieces (`tiledView`): a position that no piece covers reads zero.
 * Teeth (`tooth_*`): on that instance, a piece read at another selector than its own, and the
   copy weighted by `prefix` instead of `1 - prefix`, each give a value that is not the logical
   table's.
+* A segment of several parts (`Layout::tiled_parts`: a lane that is a body of words and, further
+  up, an aligned block of slots of which a prefix of each is used) is a list of pieces whose axes
+  differ from piece to piece, which `mle_tiledView` allows as it stands; an axis of which one
+  entry holds data (`Pad::Only`) is the cover `block 0 e`. `parts_instance_identity` is the
+  identity on such a lane, `parts_uncovered_zero` that a word no part covers reads zero whatever
+  is committed, and the teeth are the slot part read as another block (`tooth_wrong_block`) and
+  parts that meet (`tooth_parts_meet`).
 -/
 import Dsig.Spine.ClaimBatch
 
@@ -427,6 +434,77 @@ theorem tooth_copy_weight :
     termsVal instW (instPieces.map fun T =>
         (pieceWeightPrefix T.1 instPoint, eqPairs (piecePoint T.1 instPoint ++ T.2.map bit)))
       ≠ mle instPoint (tiledView instPieces instW) := by
+  decide
+
+/-! ## A lane of two parts
+
+`Layout::tiled_parts`: a segment whose data is not one product of prefixes is a list of parts,
+each its own split of the segment's variables into axes, and its pieces are its parts' pieces.
+`mle_tiledView` takes any list of pieces, each with its own axes.
+
+The instance is a lane of 8 words laid out as a region with field rows is: a body of 3 words
+(`3 = 2 + 1`: `block 1 0`, words `0, 1`; `block 0 2`, word `2`) and, in the lane's upper half, a
+block of 2 slots of 2 words of which a slot's first word holds data. The slot part splits the
+lane's 3 variables as (word of a slot, slot, block): covers `block 0 0`, `block 1 0` and
+`block 0 1`, the words `4` and `6`. The pieces of 2, 2 and 1 entries sit in the 8-entry `W` at
+offsets `0, 2, 4`. Words `3` (the gap), `5` and `7` (the slots' second words) are in no piece. -/
+
+def partsPieces : List (Piece × List Bool) :=
+  [([(3, .block 1 0)], [false, false]),
+   ([(1, .block 0 0), (1, .block 1 0), (1, .block 0 1)], [true, false]),
+   ([(3, .block 0 2)], [false, false, true])]
+
+/-- The lane the parts stand for: the body's three words, each slot's first word, zeros. -/
+def partsLogical : List Bool → Int := fun x =>
+  match bitsNat x with
+  | 0 => 10
+  | 1 => 11
+  | 2 => 14
+  | 4 => 12
+  | 6 => 13
+  | _ => 0
+
+/-- The hypotheses of `mle_tiledView` hold for the parts' pieces, and they are the lane at each
+of its 8 words. -/
+theorem parts_instance_wf : (∀ T ∈ partsPieces, Piece.WF T.1 ∧ instPoint.length = Piece.vars T.1) ∧
+    (List.range 8).all (fun i => decide (tiledView partsPieces instW (lsbBits 3 i) = partsLogical (lsbBits 3 i))) = true := by
+  refine ⟨?_, by decide⟩
+  intro T hT
+  simp only [partsPieces, List.mem_cons, List.not_mem_nil, or_false] at hT
+  rcases hT with rfl | rfl | rfl <;> exact ⟨by simp [Piece.WF], rfl⟩
+
+/-- **The identity on a lane of two parts**: its extension at `instPoint` is the linear claim of
+the three pieces on `W`. -/
+theorem parts_instance_identity :
+    mle instPoint (tiledView partsPieces instW) = termsVal instW (tiledTerms partsPieces instPoint) :=
+  mle_tiledView partsPieces instW instPoint (fun T hT => (parts_instance_wf.1 T hT).1)
+    (fun T hT => (parts_instance_wf.1 T hT).2)
+
+/-- **A word no part covers reads zero, whatever is committed**: the gap between the body and the
+slot block and the slots' second words are zero in the logical lane for every `W`. -/
+theorem parts_uncovered_zero (W : List Bool → Int) :
+    tiledView partsPieces W (lsbBits 3 3) = 0 ∧ tiledView partsPieces W (lsbBits 3 5) = 0 ∧
+      tiledView partsPieces W (lsbBits 3 7) = 0 :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- **Tooth: the slot part read as the lane's other block.** With the block's cover `block 0 0`
+(the half that holds the body) in place of `block 0 1`, the value is not the lane's. -/
+theorem tooth_wrong_block :
+    termsVal instW (tiledTerms
+        [([(3, .block 1 0)], [false, false]),
+         ([(1, .block 0 0), (1, .block 1 0), (1, .block 0 0)], [true, false]),
+         ([(3, .block 0 2)], [false, false, true])] instPoint)
+      ≠ mle instPoint (tiledView partsPieces instW) := by
+  decide
+
+/-- The parts with a body that reaches word `4`, the first slot's: one more piece, read from
+entry `5` of `W`. -/
+def partsMeet : List (Piece × List Bool) := partsPieces ++ [([(3, .block 0 4)], [true, false, true])]
+
+/-- **Tooth: parts that meet.** Word `4` is then in two pieces and reads the sum of two committed
+entries (`12` and `15`), so a table whose word `4` is either one is not the view of what is
+committed: `Layout::tiled_parts` refuses parts it cannot show disjoint (`LayoutError::Parts`). -/
+theorem tooth_parts_meet : tiledView partsMeet instW (lsbBits 3 4) = 27 := by
   decide
 
 end Dsig.Spine.Tiling

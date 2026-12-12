@@ -125,6 +125,7 @@ fn claims_on_a_tiled_view_reduce_to_the_committed_table() {
                     match a.pad {
                         crate::layout::Pad::Zero => zero = true,
                         crate::layout::Pad::Repeat => e = a.live,
+                        crate::layout::Pad::Only => zero = e != a.live,
                     }
                 }
                 src |= e << shift;
