@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Fast gate: the named quick checks that would have caught each red found on 2026-12-11
+# (sheetpan broken by a Keccak wire change, nine stale layerless-spine tests, a wrong grant test).
+# Run it from the repository root after a push, or before one:  scripts/fast_gate.sh
+#
+# It runs in the working tree, so while other agents are mid-edit a failure may be theirs.
+# Every test is named: this is not a crate's whole suite and must not become one. A check
+# belongs here if it runs in seconds on a warm tree and guards something another crate imports.
+# Not here, because they are heavy: sheetpan's end-to-end tests (about 37 GB; hbox or bb2 only),
+# the Lean builds (bb2's shared tree), and `dsig-kats` (about 6 minutes).
+#
+# Output: one line per check, the full log in target/fast-gate.log, exit 1 if any check failed.
+
+set -u
+cd "$(dirname "$0")/.." || exit 2
+LOG=target/fast-gate.log
+mkdir -p target
+: > "$LOG"
+fail=0
+
+run() { # name, command...
+  local name=$1; shift
+  local t0=$SECONDS
+  echo "=== $name :: $*" >> "$LOG"
+  if "$@" >> "$LOG" 2>&1; then
+    printf 'ok    %4ds  %s\n' $((SECONDS - t0)) "$name"
+  else
+    printf 'FAIL  %4ds  %s\n' $((SECONDS - t0)) "$name"
+    fail=1
+  fi
+}
+
+run "lean spec lock" python3 scripts/check_lean_spec_lock.py --check
+
+run "compile, all targets" cargo check --all-targets \
+  -p dsig-field -p dsig-binfield -p dsig-keccak-gkr -p dsig-slab -p dsig-twist -p dsig-agg \
+  -p dsig-compress -p dsig-sheetpan -p panzk-zkvm -p dark-pouw
+
+run "thread pool" cargo test -p dsig-field --lib -- par::
+run "opening, plan table, verifier cases" cargo test -p dsig-binfield --lib -- pcs:: pcs_plan::
+run "plan table against Lean" cargo test -p dsig-binfield --test lean_binpcs_plan
+run "slab: field rows, links, in-place Keccak" cargo test -p dsig-slab --lib -- binext_mul adjacent_link keccak_in_place
+run "slab end to end" cargo test -p dsig-slab --test slab
+run "lattice wrap" cargo test -p dsig-compress --test wrap
+run "sheetpan: VK build, gadgets, Keccak layers" cargo test -p dsig-sheetpan --lib -- \
+  step_vk_build_and_genesis_witness_check keccak_gkr::tests \
+  all_compact_gadgets_match_ground_truth_verifiers measure_vm_demand
+run "sem_vm scenarios" cargo test -p panzk-zkvm --test sem_vm_v2
+run "sem_vm field rows" cargo test -p panzk-zkvm --test sem_vm_fields
+run "sem_vm ports" cargo test -p panzk-zkvm --test sem_vm_ports
+run "sem_vm library, layerless spine, grant merge" cargo test -p panzk-zkvm --lib -- \
+  sem_vm:: perm_chain layerless_spine::tests \
+  bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent
+run "work-ticket chain" cargo test -p dark-pouw --lib -- chain::
+
+if [ "$fail" -ne 0 ]; then
+  echo "fast gate: FAILED (see $LOG)"
+  exit 1
+fi
+echo "fast gate: all checks passed"
