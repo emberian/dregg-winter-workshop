@@ -1,0 +1,48 @@
+=== tx c13 lanes 124 refills 35 queries 463 arena_words 3882
+table logical 2^24 committed 2^24 data_bits 9784128
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^23
+  seg r2         2^21
+  seg arena      2^18
+  seg p0         2^6
+  seg p1         2^18
+  seg p2         2^18
+  seg c_entry    2^6
+  seg c0         2^6
+  seg c50_0      2^6
+proof 305349 B: opening 190188 entry 2252 regions 6384 arena_link 24668 exec_link 7636 wide_exec 7748 adjacent 16712 perm 48678 aligned 0 wiring 968
+prove ops: ExtMul=45077054 ExtScalarMul=3505977 ExtSquare=2408 BaseMul=37883456 Clmul=744967345 Permutation12=333438 Permutation24=0
+verify ops: ExtMul=183188 ExtScalarMul=29547 ExtSquare=8012 BaseMul=35775 Clmul=3335760 Permutation12=6574 Permutation24=0
+=== tx c17 lanes 190 refills 39 queries 452 arena_words 4886
+table logical 2^25 committed 2^24 data_bits 13766848
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^24
+  seg r2         2^21
+  seg arena      2^20
+  seg p0         2^6
+  seg p1         2^19
+  seg p2         2^18
+  seg c_entry    2^6
+  seg c0         2^6
+  seg c50_0      2^6
+proof 309689 B: opening 192688 entry 2252 regions 6504 arena_link 25028 exec_link 7636 wide_exec 7828 adjacent 17032 perm 49638 aligned 0 wiring 968
+prove ops: ExtMul=47040228 ExtScalarMul=3505977 ExtSquare=2412 BaseMul=37883456 Clmul=781181055 Permutation12=301593 Permutation24=0
+verify ops: ExtMul=183655 ExtScalarMul=29555 ExtSquare=8012 BaseMul=28231 Clmul=3335861 Permutation12=6694 Permutation24=0
+=== tx c22 lanes 283 refills 28 queries 181 arena_words 5302
+table logical 2^26 committed 2^25 data_bits 18203008
+  seg entry      2^11
+  seg r0         2^11
+  seg r1         2^25
+  seg r2         2^20
+  seg arena      2^20
+  seg p0         2^6
+  seg p1         2^20
+  seg p2         2^17
+  seg c_entry    2^6
+  seg c0         2^6
+  seg c50_0      2^6
+proof 310647 B: opening 192446 entry 2252 regions 6624 arena_link 25028 exec_link 7556 wide_exec 7908 adjacent 17152 perm 50598 aligned 0 wiring 968
+prove ops: ExtMul=55118270 ExtScalarMul=13237573 ExtSquare=2412 BaseMul=159650537 Clmul=1090764966 Permutation12=1033307 Permutation24=0
+verify ops: ExtMul=182518 ExtScalarMul=97026 ExtSquare=8332 BaseMul=28532 Clmul=3658212 Permutation12=6687 Permutation24=0

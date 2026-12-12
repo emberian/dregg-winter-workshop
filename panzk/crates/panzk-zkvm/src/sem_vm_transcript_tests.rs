@@ -24,7 +24,11 @@ struct Kat {
 }
 
 fn kat(name: &str) -> Kat {
-    let key = format!("\"case {name}/honest ");
+    kat_case(name, "honest")
+}
+
+fn kat_case(name: &str, case: &str) -> Kat {
+    let key = format!("\"case {name}/{case} ");
     let line = KAT.lines().find(|l| l.trim_start().starts_with(&key)).expect("the case");
     let line = line.trim().trim_end_matches(',').trim_matches('"');
     let f: Vec<&str> = line.split(' ').collect();
@@ -208,31 +212,73 @@ fn model_coins(name: &str) -> Vec<Vec<u64>> {
 /// The program's advice besides the stream (`SemVmTranscript.encodeTxPlan`).
 struct TxPlan {
     s_words: usize,
-    blocks: Vec<u64>,
+    q_w: usize,
+    p_cell: usize,
+    s_cell: usize,
+    k_cell: usize,
+    bits: usize,
+    nq: usize,
+    lanes: usize,
+    /// Per lane, its row of the public table.
+    table: Vec<Vec<u64>>,
     chals: Vec<(usize, usize, usize)>,
     refill_lanes: Vec<usize>,
 }
 
 fn tx_plan(bytes: &[u8]) -> TxPlan {
     let w: Vec<u64> = bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    let (s_words, lanes) = (w[0] as usize, w[1] as usize);
-    let blocks = w[2..2 + 46 * lanes].to_vec();
-    let mut at = 2 + 46 * lanes;
+    let h: Vec<usize> = w[..9].iter().map(|&x| x as usize).collect();
+    let (lanes, width) = (h[7], h[8]);
+    let table = (0..lanes).map(|u| w[9 + width * u..9 + width * (u + 1)].to_vec()).collect();
+    let mut at = 9 + width * lanes;
     let nc = w[at] as usize;
     let chals = (0..nc).map(|i| (w[at + 1 + 3 * i] as usize, w[at + 2 + 3 * i] as usize, w[at + 3 + 3 * i] as usize)).collect();
     at += 1 + 3 * nc;
     let nr = w[at] as usize;
     let refill_lanes = w[at + 1..at + 1 + nr].iter().map(|&x| x as usize).collect();
-    TxPlan { s_words, blocks, chals, refill_lanes }
+    TxPlan { s_words: h[0], q_w: h[1], p_cell: h[2], s_cell: h[3], k_cell: h[4], bits: h[5], nq: h[6], lanes, table, chals, refill_lanes }
 }
 
-/// The arena: the stream (as words, zero past its end) and then the templates.
-fn arena(stream: &[u8], plan: &TxPlan) -> Vec<u64> {
+/// The query list's advice: the sampled `q`, per `q_i` its position `p_i` in the sorted,
+/// deduplicated list `s`, and per `s_j` an index `r_j` with `q_{r_j} = s_j`.
+struct Queries {
+    q: Vec<u64>,
+    p: Vec<u64>,
+    s: Vec<u64>,
+    r: Vec<u64>,
+}
+
+fn queries(q: &[u64]) -> Queries {
+    let mut s = q.to_vec();
+    s.sort_unstable();
+    s.dedup();
+    let p = q.iter().map(|x| s.binary_search(x).unwrap() as u64).collect();
+    let r = s.iter().map(|x| q.iter().position(|y| y == x).unwrap() as u64).collect();
+    Queries { q: q.to_vec(), p, s, r }
+}
+
+/// The arena: the stream (as words, zero past its end), the sampled query words, and the cells of
+/// the query list (`SemVmTranscript.TxArena`).
+fn arena(stream: &[u8], plan: &TxPlan, qs: &Queries) -> Vec<u64> {
     let mut s = stream.to_vec();
     s.resize(plan.s_words * 8, 0);
     let mut a: Vec<u64> = s.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    a.extend_from_slice(&plan.blocks);
+    a.resize(2 * (plan.k_cell + 1), 0);
+    a[plan.q_w..plan.q_w + qs.q.len()].copy_from_slice(&qs.q);
+    for (i, &p) in qs.p.iter().enumerate() {
+        a[2 * (plan.p_cell + i)] = p;
+    }
+    for (j, (&x, &r)) in qs.s.iter().zip(&qs.r).enumerate() {
+        a[2 * (plan.s_cell + j)] = x;
+        a[2 * (plan.s_cell + j) + 1] = r;
+    }
+    a[2 * plan.k_cell] = qs.s.len() as u64;
     a
+}
+
+/// The query words of a replay's coins (its last `nq`), reduced to their bits.
+fn sampled(native: &[Vec<u64>], plan: &TxPlan) -> Vec<u64> {
+    native[native.len() - plan.nq..].iter().map(|w| w[0] & ((1u64 << plan.bits) - 1)).collect()
 }
 
 /// The challenge words the run exposes: refill `k`'s block is carried by the lane after it.
@@ -280,6 +326,8 @@ fn run_shape(sh: &Shape) -> (SemVmProgram, SemExecution, TxPlan, Vec<u64>, Vec<V
     let params = BinPcsParams::for_target(sh.bits, sh.target).unwrap();
     assert_eq!(params.descriptor(), k.desc, "{}: the row", sh.name);
     let (stream, native) = replay(&k, &params);
+    let plan = tx_plan(sh.plan);
+    let qs = queries(&sampled(&native, &plan));
     let model = model_coins(sh.name);
     let qbits = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
     // The pow word is not in `model_coins`; the native replay's is dropped the same way.
@@ -293,8 +341,7 @@ fn run_shape(sh: &Shape) -> (SemVmProgram, SemExecution, TxPlan, Vec<u64>, Vec<V
     };
     assert_eq!(native, model, "{}: the native replay draws the model's coins", sh.name);
     let prog = SemVmProgram::from_lean_book_bytes(sh.book).unwrap();
-    let plan = tx_plan(sh.plan);
-    let arena = arena(&stream, &plan);
+    let arena = arena(&stream, &plan, &qs);
     let e = prog.execute(0, 0, 0, 1 << 30, [0; 4], arena.clone()).unwrap();
     (prog, e, plan, arena, model, qbits)
 }
@@ -327,41 +374,46 @@ fn transcript_program_draws_the_model_coins() {
         let model_pow: u64 = pow_line[4..].parse().unwrap();
         let prog_pow = if params.pow_bits > 0 { run_coins(&e, &plan)[before_pow][0] } else { 0 };
         assert_eq!(prog_pow, model_pow, "{}: the grinding word", sh.name);
-        assert_eq!(e.activation_counts, vec![1, plan.blocks.len() / 46], "{}", sh.name);
-        let _ = prog;
+        assert_eq!(e.activation_counts, vec![1, plan.lanes, plan.nq], "{}", sh.name);
+        // The book's public table is the plan's templates.
+        let tbl: Vec<Vec<u64>> = prog.regions[1].effects.iter().find_map(|x| match x {
+            SemEffect::TableRead(p) => Some(p.rows().map(<[u64]>::to_vec).collect()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(tbl, plan.table, "{}", sh.name);
     }
 }
 
 /// The lane that absorbs stream byte `i` (its chunk's absorb lane).
 fn absorb_lane(plan: &TxPlan, i: usize) -> usize {
-    let lanes = plan.blocks.len() / 46;
-    (0..lanes).filter(|u| !plan.refill_lanes.contains(u)).nth(i / 136).unwrap()
+    (0..plan.lanes).filter(|u| !plan.refill_lanes.contains(u)).nth(i / 136).unwrap()
 }
 
-/// The honest c13 run proves; and each of the lane's three checks refuses a forgery that is
-/// consistent everywhere else, which the program without that check runs to the end and proves.
+/// The honest c13 run proves; and each of the lane's checks refuses a forgery that is
+/// consistent everywhere else, which the program without that check runs to the end and proves:
+/// a label byte (the constants), a template that agrees with it (the table link), a squeezed
+/// block (the block check), a sampled query word (the challenge check).
 #[test]
 fn transcript_run_proves_and_each_check_refuses_its_forgery() {
     let (prog, e, plan, arena0, _, _) = run_shape(&C13);
     prove_verify(&prog, &e, "").unwrap();
     let k = kat("c13");
     let params = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
-    let (honest, _) = replay(&k, &params);
+    let (honest, native) = replay(&k, &params);
+    let qs = queries(&sampled(&native, &plan));
     let at = |s: &[u8], pat: &[u8]| s.windows(pat.len()).position(|w| w == pat).unwrap();
     // 1. A label byte: the root's label read as `binpcs/rootX`, the stream consistent with it.
-    let (forged, _) = replay_with(&k, &params, Forge::Label);
-    // 2. A template that agrees with the forged label: the label byte changed in its lane's `T`.
-    let i = at(&honest, b"binpcs/root0") + 11;
-    let u = absorb_lane(&plan, i);
-    let mut tmpl = arena(&forged, &plan);
-    let tw = plan.s_words + 46 * u + 25 + (i % 136) / 8;
-    tmpl[tw] ^= ((b'0' ^ b'X') as u64) << (8 * (i % 8));
-    // 3. A squeezed block absorbed with a byte flipped, the rest of the stream following it.
-    let (blk, _) = replay_with(&k, &params, Forge::Block(3));
+    let (forged, fnative) = replay_with(&k, &params, Forge::Label);
+    let forged_arena = arena(&forged, &plan, &queries(&sampled(&fnative, &plan)));
+    // 2. A squeezed block absorbed with a byte flipped, the rest of the stream following it.
+    let (blk, bnative) = replay_with(&k, &params, Forge::Block(3));
+    // 3. A sampled query word one off in the arena (its list entries following it).
+    let mut q = qs.q.clone();
+    q[5] ^= 1;
     let cases: [(&str, Vec<u64>, &[u8]); 3] = [
-        ("consts", arena(&forged, &plan), include_bytes!("../artifacts/sem_vm/tx_c13_nov.sembook")),
-        ("hash", tmpl, include_bytes!("../artifacts/sem_vm/tx_c13_noh.sembook")),
-        ("block", arena(&blk, &plan), include_bytes!("../artifacts/sem_vm/tx_c13_nob.sembook")),
+        ("consts", forged_arena.clone(), include_bytes!("../artifacts/sem_vm/tx_c13_nov.sembook")),
+        ("block", arena(&blk, &plan, &queries(&sampled(&bnative, &plan))), include_bytes!("../artifacts/sem_vm/tx_c13_nob.sembook")),
+        ("chal", arena(&honest, &plan, &queries(&q)), include_bytes!("../artifacts/sem_vm/tx_c13_noc.sembook")),
     ];
     for (what, a, without) in cases {
         assert_ne!(a, arena0, "{what}");
@@ -372,6 +424,97 @@ fn transcript_run_proves_and_each_check_refuses_its_forgery() {
         assert_eq!(r.statement.outcome, SemOutcome::Ok, "{what}: without the check the forgery runs");
         prove_verify(&weak, &r, "").unwrap_or_else(|x| panic!("{what}: and proves: {x}"));
     }
+    // 4. A template that agrees with the forged label: the executor reads the label byte changed
+    // in row `u`'s `B`. The run is accepted; the proof is refused by the table link, and verifies
+    // with it switched off.
+    let i = at(&honest, b"binpcs/root0") + 11;
+    let u = absorb_lane(&plan, i);
+    TABLE_LIE.with(|l| l.set(Some((u, 25 + (i % 136) / 8, ((b'0' ^ b'X') as u64) << (8 * (i % 8))))));
+    let r = prog.execute(0, 0, 0, 1 << 30, [0; 4], forged_arena);
+    TABLE_LIE.with(|l| l.set(None));
+    let r = r.unwrap();
+    assert_eq!(r.statement.outcome, SemOutcome::Ok, "the template agrees with the label");
+    let err = prove_verify(&prog, &r, "").expect_err("a template that is not the table's is refused");
+    assert!(err.contains("adjacent"), "{err}");
+    prove_verify(&prog, &r, "table").expect("without the table link the forged template verifies");
+}
+
+/// The sorted query list is exactly the sampled set, strictly increasing: an entry dropped, one
+/// added, a repeat, two swapped, a length past the queries' count, and a position past the list's
+/// end each trap the query list's chain.
+#[test]
+fn transcript_query_list_is_the_sampled_set() {
+    let (prog, _, plan, _, _, _) = run_shape(&C13);
+    let params = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
+    let (stream, native) = replay(&kat("c13"), &params);
+    let qs = queries(&sampled(&native, &plan));
+    let run = |qs: &Queries| prog.execute(0, 0, 0, 1 << 30, [0; 4], arena(&stream, &plan, qs)).unwrap().statement.outcome;
+    assert_eq!(run(&qs), SemOutcome::Ok);
+    assert!(qs.s.len() < qs.q.len(), "the sample repeats an index, so deduplication is exercised");
+    let lies: Vec<(&str, Queries)> = vec![
+        ("dropped", {
+            let mut l = queries(&qs.q);
+            let x = l.s.remove(3);
+            l.r.remove(3);
+            l.p = l.q.iter().map(|y| l.s.binary_search(y).unwrap_or(if *y == x { 3 } else { 0 }) as u64).collect();
+            l
+        }),
+        ("added", {
+            let mut l = queries(&qs.q);
+            let x = (0..1u64 << plan.bits).find(|x| !l.s.contains(x)).unwrap();
+            let j = l.s.partition_point(|y| *y < x);
+            l.s.insert(j, x);
+            l.r.insert(j, 0);
+            l.p = l.q.iter().map(|y| l.s.binary_search(y).unwrap() as u64).collect();
+            l
+        }),
+        ("repeat", {
+            let mut l = queries(&qs.q);
+            let (x, r) = (l.s[4], l.r[4]);
+            l.s.insert(4, x);
+            l.r.insert(4, r);
+            l.p = l.q.iter().map(|y| l.s.binary_search(y).unwrap() as u64).collect();
+            l
+        }),
+        ("swapped", {
+            let mut l = queries(&qs.q);
+            l.s.swap(1, 2);
+            l.r.swap(1, 2);
+            l.p = l.q.iter().map(|y| l.s.iter().position(|z| z == y).unwrap() as u64).collect();
+            l
+        }),
+        ("position", {
+            let mut l = queries(&qs.q);
+            l.p[0] = l.s.len() as u64;
+            l
+        }),
+    ];
+    for (what, l) in lies {
+        assert_eq!(run(&l), SemOutcome::Trap, "{what}");
+    }
+}
+
+/// The grinding word: the known-answer case with its nonce changed (the model refuses it with
+/// `pow`) traps at the block that draws the word; the program without the challenge checks runs it.
+#[test]
+fn transcript_refuses_the_pow_tampered_case() {
+    let params = BinPcsParams::for_target(17, BinTarget::Classical128).unwrap();
+    assert!(params.pow_bits > 0);
+    let k = kat_case("c17", "nonce");
+    let plan = tx_plan(C17.plan);
+    let (stream, native) = replay(&k, &params);
+    let before_pow = 2 + 2 * params.total_folds() + params.final_vars;
+    assert_ne!(native[before_pow][0] % (1 << params.pow_bits), 0, "the tampered nonce misses the grinding target");
+    let a = arena(&stream, &plan, &queries(&sampled(&native, &plan)));
+    let prog = SemVmProgram::from_lean_book_bytes(C17.book).unwrap();
+    assert_eq!(prog.execute(0, 0, 0, 1 << 30, [0; 4], a.clone()).unwrap().statement.outcome, SemOutcome::Trap);
+    let weak = SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/tx_c17_noc.sembook")).unwrap();
+    assert_eq!(weak.execute(0, 0, 0, 1 << 30, [0; 4], a.clone()).unwrap().statement.outcome, SemOutcome::Ok, "without the check it runs");
+    let honest = kat("c17");
+    let (hs, hn) = replay(&honest, &params);
+    assert_eq!(hn[before_pow][0] % (1 << params.pow_bits), 0);
+    let ha = arena(&hs, &plan, &queries(&sampled(&hn, &plan)));
+    assert_eq!(prog.execute(0, 0, 0, 1 << 30, [0; 4], ha).unwrap().statement.outcome, SemOutcome::Ok);
 }
 
 /// The absorbed proof words are bound: a proof with one lane value changed runs to the end and
@@ -386,7 +529,7 @@ fn transcript_binds_the_absorbed_proof_words() {
     let mut k = kat("c13");
     k.proof[4 + 40 * 7] ^= 1;
     let (stream, native) = replay(&k, &params);
-    let r = prog.execute(0, 0, 0, 1 << 30, [0; 4], arena(&stream, &plan)).unwrap();
+    let r = prog.execute(0, 0, 0, 1 << 30, [0; 4], arena(&stream, &plan, &queries(&sampled(&native, &plan)))).unwrap();
     assert_eq!(r.statement.outcome, SemOutcome::Ok);
     let got = program_coins(&r, &plan, qbits, false, before_pow);
     assert_eq!(got, native, "the program draws the changed proof's coins");
@@ -416,7 +559,7 @@ fn transcript_measure() {
         let (prog, e, plan, _, _, _) = run_shape(sh);
         let table = prog.assemble_plain_table(&e, false).unwrap();
         let layout = &table.layout;
-        println!("=== tx {} lanes {} refills {} arena_words {}", sh.name, plan.blocks.len() / 46, plan.refill_lanes.len(), e.arena_words.len());
+        println!("=== tx {} lanes {} refills {} queries {} arena_words {}", sh.name, plan.lanes, plan.refill_lanes.len(), plan.nq, e.arena_words.len());
         println!("table logical 2^{} committed 2^{} data_bits {}", layout.bit_vars(), layout.committed_vars(), layout.committed_data_bits());
         for s in layout.segments() {
             println!("  seg {:<10} 2^{}", s.name, s.vars);

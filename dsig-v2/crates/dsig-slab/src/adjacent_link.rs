@@ -48,6 +48,15 @@
 //! `S_s~(rho, rho2) sum_c gamma_c A_c(rho2)`, then one word batch on the source. Two claims per
 //! such host instead of one. The local shift (`source = None`, `Shift(s)`) keeps the protocol above.
 //!
+//! *Public tables* ([`RecordSource::Public`]): the records are the rows of a constant of the
+//! program, which nothing commits and the verifier knows. The shift check is the same; the
+//! target may also be lane `u` itself (`Shift(0)`). `N(rho)` is then not reduced on a segment:
+//! the verifier computes it, `N(rho) = sum_v S_s(rho, v) Y(v)` (or `Y(r)`) with
+//! `Y(v) = sum_c gamma_c T_c,tau(v)` from the table's words (one byte-table read per word, the
+//! shift relation's table over `max(m, mB)` bits). One claim per such host, on the host. A
+//! verifier inside a program would carry `N(rho)` as a claim on a public matrix at a point instead
+//! (`dsig-v2/notes/recursion.md`, route C).
+//!
 //! If the claim is true, every enabled port holds the next lane's record, up to the
 //! Schwartz-Zippel errors: of the compression (`6 + C` over `tau_b, gamma`), of the row point and
 //! port weights (`lane_vars + P`), and of the three sum-checks (`3 lane_vars`, `2 lane_vars`,
@@ -101,6 +110,25 @@ pub struct StaticSource {
     pub stride_vars: usize,
 }
 
+/// A constant table of the program: rows of `cols` words (the record's columns, in order), the
+/// zero tuple past the last row up to `2^lane_vars`. Nothing commits it; the verifier knows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicTable {
+    pub lane_vars: usize,
+    pub rows: Vec<Vec<u64>>,
+}
+
+/// Where a host's records are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordSource {
+    /// The host's own segment.
+    Host,
+    /// Another segment.
+    Segment(StaticSource),
+    /// A public table; the record's words are its columns `0..cols`.
+    Public(std::sync::Arc<PublicTable>),
+}
+
 /// A host segment, the record its next lane is read at, and its ports. A port's first value word
 /// is its own `en` word, so an enabled port's tuple is never the zero tuple: that is what refuses an
 /// enabled port at the last lane, whose next record is the zero tuple (Lean
@@ -113,9 +141,9 @@ pub struct AdjacentHost {
     pub stride_vars: usize,
     /// Lane `u`'s ports are checked against the record of the target row.
     pub target: StaticTarget,
-    /// The records' segment; `None` is the host itself.
-    pub source: Option<StaticSource>,
-    /// The record's words (one per column), in a lane of the source.
+    /// Where the records are read.
+    pub source: RecordSource,
+    /// The record's words (one per column), in a lane of the source (a public table's columns).
     pub record: Vec<usize>,
     /// Ports: an `en` word and one value word per record column, no address.
     pub ports: Vec<LinkPort>,
@@ -129,15 +157,27 @@ impl AdjacentHost {
     /// The stride of the local shift link (`source = None`, `Shift(s)`), which keeps one lane batch
     /// for the host and its record.
     fn local_shift(&self) -> Option<usize> {
-        match (self.source, self.target) {
-            (None, StaticTarget::Shift(s)) => Some(s),
+        match (&self.source, self.target) {
+            (RecordSource::Host, StaticTarget::Shift(s)) => Some(s),
             _ => None,
         }
     }
 
-    /// The source's segment, lane variables and stride.
-    fn src(&self) -> StaticSource {
-        self.source.unwrap_or(StaticSource { seg: self.seg, lane_vars: self.lane_vars, stride_vars: self.stride_vars })
+    /// The source's segment, lane variables and stride (a public table has none).
+    fn src(&self) -> Option<StaticSource> {
+        match &self.source {
+            RecordSource::Host => Some(StaticSource { seg: self.seg, lane_vars: self.lane_vars, stride_vars: self.stride_vars }),
+            RecordSource::Segment(s) => Some(*s),
+            RecordSource::Public(_) => None,
+        }
+    }
+
+    /// The source's lane variables.
+    fn src_lane_vars(&self) -> usize {
+        match &self.source {
+            RecordSource::Public(t) => t.lane_vars,
+            _ => self.src().map_or(0, |s| s.lane_vars),
+        }
     }
 
     /// Values a static (non-local) host's shift check ends with: `en` per port, every port
@@ -296,17 +336,30 @@ impl AdjacentLinkCo {
         let ok = !self.hosts.is_empty()
             && self.hosts.iter().all(|h| {
                 let words = 1usize << h.stride_vars.saturating_sub(BIT_VARS);
-                let src = h.src();
-                let src_words = 1usize << src.stride_vars.saturating_sub(BIT_VARS);
+                let slv = h.src_lane_vars();
+                let public = matches!(h.source, RecordSource::Public(_));
+                let source_ok = match (&h.source, h.src()) {
+                    (RecordSource::Public(t), _) => {
+                        t.lane_vars < usize::BITS as usize
+                            && t.rows.len() <= 1usize << t.lane_vars
+                            && h.record.iter().copied().eq(0..h.record.len())
+                            && t.rows.iter().all(|r| r.len() == h.record.len())
+                    }
+                    (_, Some(src)) => {
+                        let src_words = 1usize << src.stride_vars.saturating_sub(BIT_VARS);
+                        src.stride_vars >= BIT_VARS
+                            && h.record.iter().all(|&w| w < src_words)
+                            && layout.segments().get(src.seg.0).is_some_and(|s| s.vars == src.lane_vars + src.stride_vars)
+                    }
+                    _ => false,
+                };
                 h.stride_vars >= BIT_VARS
-                    && src.stride_vars >= BIT_VARS
+                    && source_ok
                     && match h.target {
-                        StaticTarget::Shift(s) => s >= 1,
-                        StaticTarget::Row(r) => src.lane_vars < usize::BITS as usize && r < 1usize << src.lane_vars,
+                        StaticTarget::Shift(s) => s >= 1 || public,
+                        StaticTarget::Row(r) => slv < usize::BITS as usize && r < 1usize << slv,
                     }
                     && !h.record.is_empty()
-                    && h.record.iter().all(|&w| w < src_words)
-                    && layout.segments().get(src.seg.0).is_some_and(|s| s.vars == src.lane_vars + src.stride_vars)
                     && !h.ports.is_empty()
                     && h.ports.iter().all(|p| {
                         p.addr_word.is_none()
@@ -328,9 +381,14 @@ impl AdjacentLinkCo {
                 StaticTarget::Shift(s) => (0u64, s as u64),
                 StaticTarget::Row(r) => (1u64, r as u64),
             };
-            let src = h.src();
-            desc.extend([h.seg.0 as u64, h.lane_vars as u64, h.stride_vars as u64, kind, at, h.source.is_some() as u64]);
-            desc.extend([src.seg.0 as u64, src.lane_vars as u64, src.stride_vars as u64, h.record.len() as u64, h.ports.len() as u64]);
+            let (src_kind, src_desc) = match (&h.source, h.src()) {
+                (RecordSource::Public(t), _) => (2u64, [t.rows.len() as u64, t.lane_vars as u64, 0]),
+                (RecordSource::Segment(_), Some(s)) => (1, [s.seg.0 as u64, s.lane_vars as u64, s.stride_vars as u64]),
+                (_, s) => (0, s.map_or([0; 3], |s| [s.seg.0 as u64, s.lane_vars as u64, s.stride_vars as u64])),
+            };
+            desc.extend([h.seg.0 as u64, h.lane_vars as u64, h.stride_vars as u64, kind, at, src_kind]);
+            desc.extend(src_desc);
+            desc.extend([h.record.len() as u64, h.ports.len() as u64]);
             desc.extend(h.record.iter().map(|&w| w as u64));
             for p in &h.ports {
                 desc.push(p.en_word as u64);
@@ -424,7 +482,7 @@ impl AdjacentLinkCo {
 
     /// A static host's claims on its source at the lane point `point`: every record column.
     fn record_claims(h: &AdjacentHost, coins: &Coins, point: &[BinExt], vals: &[BinExt]) -> SegClaims {
-        let src = h.src();
+        let src = h.src().expect("a segment source");
         let wv = src.stride_vars - BIT_VARS;
         let claims = h
             .record
@@ -435,18 +493,46 @@ impl AdjacentLinkCo {
         SegClaims { seg: src.seg, vars: src.lane_vars + src.stride_vars, lo: src.stride_vars, shared: point.to_vec(), claims }
     }
 
+    /// `Y(v) = sum_c gamma_c T_c,tau(v)` of a public table over its `2^lane_vars` lanes.
+    fn public_y(h: &AdjacentHost, tbl: &PublicTable, coins: &Coins, eq_b: &[BinExt]) -> Vec<BinExt> {
+        let gamma_luts: Vec<_> = coins.gamma[..h.cols()].iter().map(|&g| scaled_lut(eq_b, g)).collect();
+        let mut y = vec![BinExt::ZERO; 1usize << tbl.lane_vars];
+        for (v, row) in tbl.rows.iter().enumerate() {
+            y[v] = row.iter().zip(&gamma_luts).fold(BinExt::ZERO, |acc, (&x, l)| acc ^ l.eval(x));
+        }
+        y
+    }
+
+    /// `N(rho)` of a public table: `sum_v S_s(rho, v) Y(v)` (both points padded to
+    /// `max(m, mB)` bits), or `Y(r)`.
+    fn public_n(h: &AdjacentHost, tbl: &PublicTable, rho: &[BinExt], y: &[BinExt]) -> BinExt {
+        match h.target {
+            StaticTarget::Shift(s) => {
+                let n = h.lane_vars.max(tbl.lane_vars);
+                let st = shift_table(&pad(rho, n), s);
+                y.iter().zip(&st).take(tbl.rows.len()).fold(BinExt::ZERO, |acc, (&a, &b)| acc ^ (a * b))
+            }
+            StaticTarget::Row(r) => y[r],
+        }
+    }
+
     fn prove_static(&self, table: &Bits<'_>, coins: &Coins, eq_b: &[BinExt], k: usize, t: &mut BinTranscript) -> (AdjacentHostProof, Vec<Claim>) {
         let h = &self.hosts[k];
-        let src = h.src();
-        let (seg, sseg) = (table.segment(h.seg), table.segment(src.seg));
+        let seg = table.segment(h.seg);
         let (lanes, lw) = (1usize << h.lane_vars, 1usize << (h.stride_vars - BIT_VARS));
-        let (slanes, slw) = (1usize << src.lane_vars, 1usize << (src.stride_vars - BIT_VARS));
         let (np, nc) = (h.ports.len(), h.cols());
         let gamma_luts: Vec<_> = coins.gamma[..nc].iter().map(|&g| scaled_lut(eq_b, g)).collect();
         let compressed = |w: &[u64], words: &[usize]| -> BinExt {
             words.iter().zip(&gamma_luts).fold(BinExt::ZERO, |acc, (&x, l)| acc ^ l.eval(w[x]))
         };
-        let y: Vec<BinExt> = (0..slanes).map(|v| compressed(&sseg[v * slw..(v + 1) * slw], &h.record)).collect();
+        let y: Vec<BinExt> = match (&h.source, h.src()) {
+            (RecordSource::Public(tbl), _) => Self::public_y(h, tbl, coins, eq_b),
+            (_, Some(src)) => {
+                let (sseg, slw) = (table.segment(src.seg), 1usize << (src.stride_vars - BIT_VARS));
+                (0..1usize << src.lane_vars).map(|v| compressed(&sseg[v * slw..(v + 1) * slw], &h.record)).collect()
+            }
+            _ => unreachable!("a source"),
+        };
 
         // 1. The shift check, `N(u)` the compressed target record.
         let mut tabs = vec![vec![BinExt::ZERO; lanes]; 2 + 2 * np];
@@ -479,6 +565,12 @@ impl AdjacentLinkCo {
         shift_vals.push(n_rho);
         t.absorb_ext(LABEL_SHIFT_FINALS, &shift_vals);
         let (batch, claim) = PointerLinkCo::prove_batch(table, &Self::host_claims(h, coins, &rho, &shift_vals), Some(m), t);
+        let Some(src) = h.src() else {
+            // A public table: the verifier computes `N(rho)` itself.
+            let hp = AdjacentHostProof { shift_rounds, shift_vals, lane_rounds: vec![], lane_vals: vec![], batch, src_batch: None };
+            return (hp, vec![claim]);
+        };
+        let (sseg, slanes, slw) = (table.segment(src.seg), 1usize << src.lane_vars, 1usize << (src.stride_vars - BIT_VARS));
 
         // 2. `N(rho)` on the source.
         let (lane_rounds, point, ms) = match h.target {
@@ -510,13 +602,17 @@ impl AdjacentLinkCo {
 
     fn verify_static(&self, layout: &Layout, coins: &Coins, k: usize, hp: &AdjacentHostProof, t: &mut BinTranscript) -> Result<Vec<Claim>, AdjacentLinkError> {
         let h = &self.hosts[k];
-        let src = h.src();
         let (np, nc) = (h.ports.len(), h.cols());
         let row = matches!(h.target, StaticTarget::Row(_));
-        if hp.shift_vals.len() != h.static_values() || hp.lane_vals.len() != nc || (row && !hp.lane_rounds.is_empty()) {
+        let public = matches!(h.source, RecordSource::Public(_));
+        let lane_vals = if public { 0 } else { nc };
+        if hp.shift_vals.len() != h.static_values()
+            || hp.lane_vals.len() != lane_vals
+            || ((row || public) && !hp.lane_rounds.is_empty())
+            || hp.src_batch.is_some() == public
+        {
             return Err(AdjacentLinkError::ProofShape);
         }
-        let src_batch = hp.src_batch.as_ref().ok_or(AdjacentLinkError::ProofShape)?;
         let gamma = &coins.gamma[..nc];
         let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_SHIFT, BinExt::ZERO, &hp.shift_rounds, h.lane_vars, 3)
             .ok_or(AdjacentLinkError::ProofShape)?;
@@ -530,6 +626,17 @@ impl AdjacentLinkCo {
         t.absorb_ext(LABEL_SHIFT_FINALS, &hp.shift_vals);
         let claim = PointerLinkCo::verify_batch(layout, &Self::host_claims(h, coins, &rho, &hp.shift_vals), &hp.batch, t)
             .map_err(|_| AdjacentLinkError::BatchFinal)?;
+        let (src, src_batch) = match (&h.source, h.src(), &hp.src_batch) {
+            (RecordSource::Public(tbl), _, _) => {
+                let y = Self::public_y(h, tbl, coins, &eq_table(&coins.tau_b));
+                if n_rho != Self::public_n(h, tbl, &rho, &y) {
+                    return Err(AdjacentLinkError::LaneFinal);
+                }
+                return Ok(vec![claim]);
+            }
+            (_, Some(src), Some(b)) => (src, b),
+            _ => return Err(AdjacentLinkError::ProofShape),
+        };
         let point = match h.target {
             StaticTarget::Shift(s) => {
                 let (rho2, reduced) = verify_rounds(t.inner_mut(), LABEL_LANE, n_rho, &hp.lane_rounds, src.lane_vars, 2)
@@ -753,7 +860,7 @@ mod tests {
         let mut table = vec![0u64; layout.words()];
         table[layout.word_range(SegId(0))].copy_from_slice(&words);
         let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
-        let co = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 9, target: StaticTarget::Shift(shift), source: None, record: vec![0, 1, 2], ports: vec![port] }]).unwrap();
+        let co = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 9, target: StaticTarget::Shift(shift), source: RecordSource::Host, record: vec![0, 1, 2], ports: vec![port] }]).unwrap();
         // One true claim of the table's first bit, so the opening has a claim with the link off.
         let anchor = (vec![BinExt::ZERO; layout.bit_vars()], BinExt::from_bit(table[0] & 1 == 1));
         let mut t = BinTranscript::new(b"adj");
@@ -853,12 +960,17 @@ mod tests {
 
     /// The static link of a host segment to a source segment, run as in [`run_shift`].
     fn run_static(lva: usize, lvb: usize, target: StaticTarget, host: Vec<u64>, src: Vec<u64>, check: bool) -> Result<(), String> {
+        let source = RecordSource::Segment(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 9 });
+        run_source(lva, lvb, target, host, src, source, check)
+    }
+
+    /// [`run_static`] with the records read in `source`.
+    fn run_source(lva: usize, lvb: usize, target: StaticTarget, host: Vec<u64>, src: Vec<u64>, source: RecordSource, check: bool) -> Result<(), String> {
         let layout = Layout::new(&[("host", lva + 9), ("src", lvb + 9)]).unwrap();
         let mut table = vec![0u64; layout.words()];
         table[layout.word_range(SegId(0))].copy_from_slice(&host);
         table[layout.word_range(SegId(1))].copy_from_slice(&src);
         let port = LinkPort { en_word: 3, addr_word: None, val_words: vec![3, 5, 6] };
-        let source = Some(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 9 });
         let co = AdjacentLinkCo::new(
             &layout,
             vec![AdjacentHost { seg: SegId(0), lane_vars: lva, stride_vars: 9, target, source, record: vec![0, 1, 2], ports: vec![port] }],
@@ -905,6 +1017,48 @@ mod tests {
                 StaticTarget::Row(r) => StaticTarget::Row(r - 1),
             };
             assert!(run_static(lva, lvb, other, host, src, true).is_err(), "{target:?} read as {other:?}");
+        }
+    }
+
+    /// The records are the rows of a public table of `rows < 2^lvb` rows (the source's first
+    /// `rows` lanes' records, nothing committed): lane `u` reads row `u` itself, `u + s` or one row.
+    /// A lie is refused and opens without the link; a read of the next row, or of a row past the
+    /// table's end, is refused.
+    #[test]
+    fn static_links_to_a_public_table() {
+        for (lva, lvb, rows, target) in [
+            (3, 3, 8, StaticTarget::Shift(0)),
+            (4, 3, 5, StaticTarget::Shift(0)),
+            (3, 4, 13, StaticTarget::Shift(2)),
+            (3, 4, 9, StaticTarget::Shift(1)),
+            (4, 3, 7, StaticTarget::Row(6)),
+        ] {
+            let mut src = source(lvb);
+            src[8 * rows..].iter_mut().for_each(|w| *w = 0);
+            let tbl = PublicTable { lane_vars: lvb, rows: (0..rows).map(|v| src[8 * v..8 * v + 3].to_vec()).collect() };
+            let public = RecordSource::Public(std::sync::Arc::new(tbl.clone()));
+            let host = reader(lva, target, &src[..8 * rows]);
+            run_source(lva, lvb, target, host.clone(), src.clone(), public.clone(), true).unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            let mut lie = host.clone();
+            lie[8 + 6] ^= 1 << 21;
+            assert!(run_source(lva, lvb, target, lie.clone(), src.clone(), public.clone(), true).is_err(), "{target:?}: a lie");
+            run_source(lva, lvb, target, lie, src.clone(), public.clone(), false).unwrap();
+            let other = match target {
+                StaticTarget::Shift(s) => StaticTarget::Shift(s + 1),
+                StaticTarget::Row(r) => StaticTarget::Row(r - 1),
+            };
+            assert!(run_source(lva, lvb, other, host, src.clone(), public.clone(), true).is_err(), "{target:?} read as {other:?}");
+            // The last row read past the table's end: the zero tuple there.
+            let reads_last = match target {
+                StaticTarget::Shift(s) => rows - 1 >= s && rows - 1 - s < 1 << lva,
+                StaticTarget::Row(r) => r == rows - 1,
+            };
+            if !reads_last {
+                continue;
+            }
+            let short = RecordSource::Public(std::sync::Arc::new(PublicTable { lane_vars: lvb, rows: tbl.rows[..rows - 1].to_vec() }));
+            let host = reader(lva, target, &src[..8 * rows]);
+            assert!(run_source(lva, lvb, target, host, src, short, true).is_err(), "{target:?}: past the end");
         }
     }
 

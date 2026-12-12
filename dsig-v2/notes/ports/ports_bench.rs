@@ -14,7 +14,7 @@ use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::keccak::keccak_p;
 use dsig_field::opcount::{ENABLED, OPS, snapshot};
 use dsig_field::rng::XofRng;
-use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, StaticSource, StaticTarget};
+use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, RecordSource, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedPort};
 use dsig_slab::keccak::{KeccakCo, Variant};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, TargetPart};
@@ -88,7 +88,7 @@ fn main() {
             let lk = PointerLinkCo::new(&layout, target, vec![LinkHost { seg: host, lane_vars: lv, stride_vars: 10, ptr_seg: SegId(1), ports: vec![port.clone()] }]).unwrap();
             lk.fill_pointers(&layout, &mut words);
             bench("exec lookup (PointerLinkCo)", &layout, &words, &lk, |p| p.to_bytes().len(), 64 << lv);
-            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, target: StaticTarget::Shift(1), source: None, record: (0..8).collect(), ports: vec![port] }]).unwrap();
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: host, lane_vars: lv, stride_vars: 10, target: StaticTarget::Shift(1), source: RecordSource::Host, record: (0..8).collect(), ports: vec![port] }]).unwrap();
             bench("exec adjacent (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
         }
         "static" => {
@@ -113,7 +113,7 @@ fn main() {
                         words[hb + 16 * u + 8..hb + 16 * u + 16].copy_from_slice(&rec(v));
                     }
                 }
-                let source = Some(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 10 });
+                let source = RecordSource::Segment(StaticSource { seg: SegId(1), lane_vars: lvb, stride_vars: 10 });
                 let co = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 10, target, source, record: (0..8).collect(), ports: vec![port.clone()] }]).unwrap();
                 bench(label, &layout, &words, &co, |p| p.to_bytes().len(), 0);
             }
@@ -182,7 +182,7 @@ fn main() {
                 }
             }
             let port = LinkPort { en_word: 64, addr_word: None, val_words: (64..97).collect() };
-            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 13, target: StaticTarget::Shift(1), source: None, record: (0..33).collect(), ports: vec![port] }]).unwrap();
+            let adj = AdjacentLinkCo::new(&layout, vec![AdjacentHost { seg: SegId(0), lane_vars: lv, stride_vars: 13, target: StaticTarget::Shift(1), source: RecordSource::Host, record: (0..33).collect(), ports: vec![port] }]).unwrap();
             bench("carry adjacent, 33 columns (AdjacentLinkCo)", &layout, &words, &adj, |p| p.to_bytes().len(), 0);
         }
         _ => panic!("exec|perm|carry"),
