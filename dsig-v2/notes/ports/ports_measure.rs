@@ -7,6 +7,7 @@
 //!   sumcheck lookup|adjacent <log2 rounds>
 //!   digest50 carried <depth>
 //!   perm carried <rows>
+//!   fc coef|rows <rows>   (the final codeword's 16-point butterfly, twiddles as coefficients or rows)
 
 use std::time::Instant;
 
@@ -206,6 +207,21 @@ fn main() {
                 "perm" => {
             let prog = SemVmProgram::embedded_perm_chain().unwrap();
             let exec = prog.execute(0, size as u64, 0, 1 << 40, [0; 4], vec![]).unwrap();
+            report(&label, &prog, &exec, reps);
+        }
+        "fc" => {
+            let prog = match variant {
+                "coef" => SemVmProgram::embedded_fc_butterfly(),
+                "rows" => SemVmProgram::embedded_fc_butterfly_rows(),
+                _ => panic!("variant"),
+            }
+            .unwrap();
+            let exec = prog.execute(0, size as u64, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap();
+            for r in &prog.regions {
+                if let Some(fb) = &r.field {
+                    println!("region {} field rows {} slots 2^{} lane words {}", r.name, fb.system.num_rows(), fb.system.slot_vars, r.system.word_count);
+                }
+            }
             report(&label, &prog, &exec, reps);
         }
         _ => panic!("workload"),

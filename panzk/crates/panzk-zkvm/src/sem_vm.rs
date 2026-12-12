@@ -245,13 +245,13 @@ pub const SECRET_TRIP_COUNT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm
 pub const SECRET_TRIP_COUNT_SEMBOOK_SHA256: &str = "4908f03ed1da8140a2666af36efe7d48169c473c8e0a807f080bb652720e2b78";
 
 pub const SUMCHECK_ROUNDS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds.sembook");
-pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "e79d2024ef10cc27d02e2efb990174d845ff0e76690a78e8bc6f342ade51eae3";
+pub const SUMCHECK_ROUNDS_SEMBOOK_SHA256: &str = "f545b2a98eab36ed20a8f267ed6a93599d0d2de78266a94030973bcce1f7ebcd";
 
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/lazy_merkle_adjacent.sembook");
 pub const LAZY_MERKLE_ADJACENT_SEMBOOK_SHA256: &str = "28fe076ec59b86229827a29de41fdf7797d1779fbf05588aaf163a3c3e344a7b";
 
 pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/sumcheck_rounds_adjacent.sembook");
-pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "51d4f889f7d40842d7f70755d4d2fa716c56a9f09f2cfb80aee15f83f30a9bec";
+pub const SUMCHECK_ROUNDS_ADJACENT_SEMBOOK_SHA256: &str = "e9bf8380819d030525c6d974ac2dd617c7dc64e398d859068c10a41722ba5ae7";
 
 pub const PERM_CHAIN_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/perm_chain.sembook");
 pub const PERM_CHAIN_SEMBOOK_SHA256: &str = "9e89cd322c9578abf9dd5194f831be3e1e1269f87942c655236d3fdfabe726db";
@@ -261,6 +261,12 @@ pub const LAZY_MERKLE_CARRIED_SEMBOOK_SHA256: &str = "ac6560dc03bccc7320d6e62f17
 
 pub const DIGEST50_CLIMB_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/digest50_climb.sembook");
 pub const DIGEST50_CLIMB_SEMBOOK_SHA256: &str = "ac66d86cf5e0b54db1af5303c0be04e9493407f734b9c7dcbc877af49112936f";
+
+pub const FC_BUTTERFLY_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly.sembook");
+pub const FC_BUTTERFLY_SEMBOOK_SHA256: &str = "d01cf744c6b64021715def5000726728a4b6c21a979a778160bcba20b8bad6db";
+
+pub const FC_BUTTERFLY_ROWS_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/fc_butterfly_rows.sembook");
+pub const FC_BUTTERFLY_ROWS_SEMBOOK_SHA256: &str = "63284e7e5c30186f09005e4ccdc60e759288205af86225633ed680f0acecdd81";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     sha256(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -1613,22 +1619,23 @@ impl SemVmProgram {
             let needs: Vec<Vec<usize>> = effects.iter().map(SemEffect::inputs).collect();
             let stages: Vec<&[usize]> = core::iter::once(&lane_in[..]).chain(oracles.iter().map(Vec::as_slice)).collect();
             let need_refs: Vec<&[usize]> = needs.iter().map(Vec::as_slice).collect();
-            // The slot block's words that no row reads and no field row writes hold zero: the tail
-            // words, and the limbs of a slot the region does not use.
-            let zeros: Vec<usize> = match &field {
-                None => Vec::new(),
-                Some(fb) => {
-                    let mut used = vec![false; wc];
-                    for t in &system.terms {
-                        used[t.word_idx as usize] = true;
-                    }
-                    for e in &effects {
-                        if let SemEffect::Field { out_words, .. } = e {
-                            out_words.iter().for_each(|&w| used[w] = true);
-                        }
-                    }
-                    (fb.slot_base..fb.slot_base + fb.block_words()).filter(|&w| !used[w]).collect()
+            // The words that no row reads and nothing writes (an input, an effect's oracle, a field
+            // row's slot) hold zero: a slot's tail words, the limbs of a slot the region does not
+            // use, and the words between the body and the aligned slot block.
+            let zeros: Vec<usize> = {
+                let mut used = vec![false; wc];
+                for t in &system.terms {
+                    used[t.word_idx as usize] = true;
                 }
+                for &w in stages.iter().flat_map(|s| s.iter()) {
+                    used[w] = true;
+                }
+                for e in &effects {
+                    if let SemEffect::Field { out_words, .. } = e {
+                        out_words.iter().for_each(|&w| used[w] = true);
+                    }
+                }
+                (0..wc).filter(|&w| !used[w]).collect()
             };
             let jit = CompiledWordWitness::compile_staged(&system, &stages, &need_refs, &zeros)
                 .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' witness schedule: {e:?}")))?;
@@ -1770,6 +1777,17 @@ impl SemVmProgram {
     /// carried by adjacency (Lean `digest50ClimbBook`).
     pub fn embedded_digest50_climb() -> Result<Self, SemVmError> {
         Self::from_pinned_sembook(DIGEST50_CLIMB_SEMBOOK, DIGEST50_CLIMB_SEMBOOK_SHA256, "digest50_climb")
+    }
+
+    /// `arg0` rows of the final codeword's 16-point butterfly from seed `arg1` (Lean
+    /// `fcButterflyBook true`), the products by twiddles coefficients of the linear forms.
+    pub fn embedded_fc_butterfly() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(FC_BUTTERFLY_SEMBOOK, FC_BUTTERFLY_SEMBOOK_SHA256, "fc_butterfly")
+    }
+
+    /// The same program with each product by a twiddle a field row (Lean `fcButterflyBook false`).
+    pub fn embedded_fc_butterfly_rows() -> Result<Self, SemVmError> {
+        Self::from_pinned_sembook(FC_BUTTERFLY_ROWS_SEMBOOK, FC_BUTTERFLY_ROWS_SEMBOOK_SHA256, "fc_butterfly_rows")
     }
 
     /// Execute the program book natively starting at `(entry_region, arg0, arg1, fuel_limit)` with
