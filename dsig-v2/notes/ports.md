@@ -569,3 +569,66 @@ statement (they are arena words at compile-time stream offsets; the entry return
 outer statement needs the entry to expose them, as `ArenaHashPtr` does for roots); the fold
 challenges and the final coefficients as the field half's inputs (the transcript carries the
 challenges; the field half is not built).
+
+## 15. The field half, the field checks and the statement (2026-12-12)
+
+`panzk/lean/PanZk/Zkvm/SemVmQueryPhase.lean`, `vpBook`, is now the whole of
+`Dsig.Spine.BinPcsVerify.verify` for one opening, after the transcript (section 13) and the
+query phase's hash-bound part (section 14):
+
+* **Folds** (in every leaf lane, `foldSP`): `foldFiber` of the lane's fiber at its index `q`. At
+  level `loc` (`m = k - 1 - loc`) pair `u` has `x = twiddle(step + loc, q 2^m + u)` and
+  `y = point(step + loc + 1, q 2^m + u)`; both are `GF(2)`-linear in the index's bits and `u < 2^m`,
+  so `x = X(q) + twiddle(.., u)`, `y = Y(q) + point(.., u)` with `X`, `Y` linear forms with constant
+  coefficients over the bits of `q` (one field slot per bit). A level costs one product `b Y(q)` and
+  one per pair: `2^k + k - 1` products per fiber (the model's count is `2 (2^k - 1)`). The fold is
+  checked against the arena's `F_s[j]` (the symbols the next stage reads, so `F_s` is no longer
+  advice pinned only by the next Merkle check), or at the last stage against the final codeword's
+  entry `q`.
+* **Final codeword** (region `3 + 2 S`, one lane, `fcwSrc`): the absorbed final polynomial in the
+  codeword's order and the `finalVars + 1` `fcLayer`s with the twiddles as coefficients of linear
+  forms, kept as terms by the emitter and made one slot every `mat = 4` layers (a product by `1`), so
+  a form has at most 16 terms. Every entry is checked against the arena table the last stage's
+  leaf lanes read at their fiber index.
+* **Field checks** (region `4 + 2 S`, one lane, `fieldSrc`): per claim the column check
+  (`laneDot`, 63 products); `sigma` by Horner (319 products) over the rows of the combined lanes
+  (`Σ_i eta^i lanes_i`, a `64 × 64` bit transpose per limb, word operations); the claim chain (a
+  fold round 4 products, a tail round 2; `a^2` is a Frobenius term, free); `P_low~(r_tail)`
+  (`hcTransform` is sums, then `2^finalVars - 1` products); `W~(r')`: the powers `alpha^u`, `u < 64`
+  (62 products; `alpha^64`, `alpha^128`, `alpha^256` are Frobenius terms), `sTab`, `tTab` as linear
+  forms with the dual tables as coefficients, and per claim `Σ_b tTab[b] Σ_a sTab[a] prods[i'(a, b)]`
+  (`i' ↔ (i' mod 5, i' mod 64)`), `prods[i'] = w^(2^i') Π_t (1 + r'_t + z_t^(2^i'))` with the
+  Frobenius powers free: `320 wordVars + 325` products per claim; then `claim = P_low~ W~`.
+* **Statement**: the entry runs in the `ArenaHashPtr` mode and returns the cell of
+  `stmtDigest root claims` (TurboSHAKE256, domain `0x2E`, 32 bytes, of the root, six zeros and the
+  claims' bytes), computed from the stream's words. The row, the protocol label and the claim count
+  are the program's constants (its book).
+
+**What binds each field now** (with sections 13 and 14): the folds `F_s` are checked by the lane
+of the fiber they fold; the codeword table by the codeword lane; the claims, the lanes, the round
+messages, the fold terms and the final polynomial are stream words the transcript absorbed and the
+field checks read; the statement cells by the entry. Not bound by the program: the row, the
+protocol label and the claim count, which are the book's constants (an outer statement names the
+book).
+
+**Lean.** `verify_ok_iff`: `verify` accepts exactly when the claims and the counts are the row's
+and `colsOk`, `sumcheckOk`, the grinding word, the nonce and `queryPhase` hold, the checks the
+program makes. Not proved: that each compiled region computes the model's function it checks
+(`txSrc` the coins, a climb lane `qstep`, a leaf lane `fill`, the leaf hash and `foldFiber`,
+`fcwSrc` `finalCodeword`, `fieldSrc` `colsOk` and `sumcheckOk`, `stmtWords` `stmtDigest`):
+statements about the regions' `evalSrc`, run by the known-answer tests, not proved.
+
+**Tests** (`sem_vm_query_tests.rs`, run on a clean export of `cfbf6af2` with these files on hbox):
+`verifier_program_gives_every_case_the_models_verdict` (all 51 cases: 41 run and get the model's
+verdict; 10 have no advice of the row's layout and are refused by construction: the four decode
+cases, the two claims cases, the four fixed-count shape cases); `query_phase_final_codeword`
+(`offcode0/hit` traps and runs and proves without the fold check; an unread codeword entry
+changed traps and runs and proves without the codeword check); `field_checks_refuse_on_their_own`
+(with the query phase off, the eight c13 ringswitch and sumcheck cases trap and run without the
+column and sum-check checks); `verifier_program_states_the_root_and_the_claims`.
+
+**The emitter.** Books are emitted by `lake env lean --run`, which interprets: a Frobenius term
+`x^(2^f)` costs `f` squarings of its constant coefficients in the interpreter (so the field checks
+take one Frobenius step at a time), and a lane's compile is quadratic in its values (list
+environments). The c13 book takes about three minutes, c22 about 25; the c22 book is 13 MB
+(1.3 MB compressed).

@@ -889,8 +889,11 @@ pub const DOMAIN_RECEIPT_CHAIN: u8 = 0x2C;
 /// The key of a prover's generator bound to what it proves ([`crate::rng::XofRng::bound`]) and
 /// the digest of its word tables ([`crate::rng::table_digest`]).
 pub const DOMAIN_PROVER_RNG: u8 = 0x2D;
+/// The statement a `BinPcs` verifier program exposes: the commitment root and the claims
+/// (`panzk` `SemVmQueryPhase.stmtDigest`).
+pub const DOMAIN_SEM_STATEMENT: u8 = 0x2E;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 17] = [
+pub const DOMAINS: [u8; 18] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -908,6 +911,7 @@ pub const DOMAINS: [u8; 17] = [
     DOMAIN_NFT_STATE,
     DOMAIN_RECEIPT_CHAIN,
     DOMAIN_PROVER_RNG,
+    DOMAIN_SEM_STATEMENT,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.
