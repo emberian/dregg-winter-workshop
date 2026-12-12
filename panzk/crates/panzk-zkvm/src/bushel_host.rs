@@ -5901,11 +5901,14 @@ mod tests {
         assert!(a.slice_disjoint(&b) && !a.slices_adjacent(&b));
         assert_eq!(a.combine_adjacent(&b), None);
         assert_eq!(b.combine_adjacent(&a), None);
-        // Overlapping slices, a wrapping slice, and caps whose sum does not fit a word.
+        // Overlapping slices, and a slice that wraps past `2^64`.
         assert_eq!(g(0, 30).combine_adjacent(&g(29, 10)), None);
         assert_eq!(g(0, 30).combine_adjacent(&g(0, 30)), None);
         assert_eq!(g(u64::MAX - 5, 5).combine_adjacent(&g(u64::MAX, 1)), None);
-        assert_eq!(g(u64::MAX - 5, 5).combine_adjacent(&g(0, u64::MAX - 5)), None);
+        // The largest merge `UmemPcm.SlicesAdjacent` admits: `[0, 2^64 - 6)` and `[2^64 - 6, 2^64 - 1)`
+        // abut, neither wraps, and the caps sum to `2^64 - 1 < 2^64`.
+        let full = g(u64::MAX - 5, 5).combine_adjacent(&g(0, u64::MAX - 5)).unwrap();
+        assert_eq!((full.offset, full.cap, full.slice_end()), (0, u64::MAX, Some(u64::MAX)));
         // Another root, another holder, scopes that do not meet.
         let other_root = AuthGrant { root: 9, ..g(30, 50) };
         let other_holder = AuthGrant { holder: 9, ..g(30, 50) };
