@@ -443,12 +443,17 @@ impl SegClaims {
         free[..self.lo].iter().chain(&self.shared).chain(&free[self.lo..]).copied().collect()
     }
 
+    /// `Σ_i beta^i eq(pt_i, ·)`. A claim's point ends in Boolean coordinates (a port's word, a
+    /// pointer's port), and `eq` is zero off the block they select: each claim costs its point's
+    /// other coordinates' table, not the segment's.
     fn weights(&self, beta: BinExt) -> Vec<BinExt> {
         let mut w = vec![BinExt::ZERO; 1 << self.free_vars()];
         let mut g = BinExt::ONE;
         for (pt, _) in &self.claims {
-            for (x, e) in eq_table(pt).into_iter().enumerate() {
-                w[x] ^= g * e;
+            let k = pt.iter().rposition(|&x| x != BinExt::ZERO && x != BinExt::ONE).map_or(0, |i| i + 1);
+            let off = pt[k..].iter().enumerate().fold(0usize, |o, (i, &x)| if x == BinExt::ONE { o | 1 << (k + i) } else { o });
+            for (x, e) in eq_table(&pt[..k]).into_iter().enumerate() {
+                w[off + x] ^= g * e;
             }
             g *= beta;
         }

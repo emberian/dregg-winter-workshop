@@ -25,10 +25,14 @@ the final codeword and the field checks.
   too, or else the next sibling of the proof, hashes the node (`hashNode`), and checks that the
   queue's next free item is `(n / 2, node)`. The lane whose node has index `1` compares it with the
   root (the stream's bytes the transcript absorbed) and checks that every sibling was used.
-* **Final codeword** (region `3 + 2 S`, one lane, `fcwSrc`): `finalCodeword` of the absorbed final
-  polynomial, checked against the arena's table the last stage's leaf lanes read.
-* **Field checks** (region `4 + 2 S`, one lane, `fieldSrc`): `colsOk`, `sigmaOf`, the claim chain,
-  `finalEvalOf`, `wEvalOf` and `sumcheckOk`.
+* **Final codeword** (regions `3 + 2 S` and `4 + 2 S`): `finalCodeword` of the absorbed final
+  polynomial as two chains of butterfly lanes (the values between them advice, each checked by the
+  lane that computes it), the second checked against the arena's table the last stage's leaf lanes
+  read.
+* **Field checks** (regions `5 + 2 S ..`): `colsOk` and the combined lanes (a lane per claim),
+  `wEvalOf` (a lane per claim and eight Frobenius indices), `frobCoeffs`' tables (one lane),
+  `sigmaOf` (a lane per limb), `finalEvalOf` (a lane per 64 coefficients), and the claim chain with
+  `sumcheckOk` (one lane); section 4.
 * **Statement**: the entry returns, in the `ArenaHashPtr` mode, the cell of `stmtDigest root
   claims`, computed from the absorbed root and claims.
 
@@ -43,7 +47,11 @@ the final codeword and the field checks.
 * the openings (base and sent symbols, siblings, their counts): by the Merkle checks against those
   roots, and the counts against the counts the lanes derive;
 * the folds `F_s[i]`: checked by stage `s`'s leaf lane `i` to be its fiber's `foldFiber`;
-* the codeword table: checked entry by entry by the final codeword's lane;
+* the codeword table: checked entry by entry by the codeword's second chain;
+* the advice of the field half (the values between the codeword's chains, the combined lanes'
+  prefixes, `frobCoeffs`' tables, the claims' `W` terms, `sigma`, `P_low~(r_tail)`), at constant
+  offsets from `pFC`: each entry checked equal to what the one lane that computes it computes, and
+  read only by later lanes;
 * the statement cells: checked by the entry against the digest it computes.
 
 The chain heads are called by the entry with all their inputs, so each is pinned by the exec link,
@@ -119,8 +127,20 @@ structure QpChecks where
   /-- A fiber's fold is the arena's (stages before the last) or the final codeword's at the fiber
   index (the last stage). -/
   fold : Bool := true
-  /-- The arena's codeword table is the final polynomial's codeword. -/
+  /-- The arena's codeword table is the final polynomial's codeword (the second chain). -/
   fcw : Bool := true
+  /-- The values between the codeword's two chains are the first chain's. -/
+  fci : Bool := true
+  /-- The combined lanes' prefix tables are the claims'. -/
+  comb : Bool := true
+  /-- `frobCoeffs`' tables are `alpha`'s. -/
+  frob : Bool := true
+  /-- The claims' `W` terms are their chains' sums. -/
+  wsum : Bool := true
+  /-- `sig` is `sigmaOf`. -/
+  sig : Bool := true
+  /-- `fe` is `finalEvalOf`. -/
+  fe : Bool := true
   /-- The column checks (`colsOk`). -/
   cols : Bool := true
   /-- The sum-check's end (`sumcheckOk`). -/
@@ -492,74 +512,275 @@ def fcShape (r : Row) (p : TxPlan) : FcShape :=
   ⟨r.finalVars, r.logInvRate, r.shape.totalFolds,
     (labelData p.stream "binpcs/final" (40 * (2 ^ r.finalVars + 1))).headD 0⟩
 
-/-- Terms of a linear form with the same slot merged (their coefficients added). -/
-def mergeTerms (ts : List (Nat × BinExt320)) : List (Nat × BinExt320) :=
-  ts.foldl (fun acc (x, k) =>
-    match acc.find? (·.1 == x) with
-    | some _ => acc.map fun (y, c) => if y == x then (y, c + k) else (y, c)
-    | none => acc ++ [(x, k)]) []
+/-- The codeword's layers (`vars = finalVars + 1`), its coset bits (`r = logInvRate - 1`), and the
+split of the layers between the two chains: `A` layers in the first, `B` in the second. -/
+def FcShape.vars (fs : FcShape) : Nat := fs.fv + 1
+def FcShape.cb (fs : FcShape) : Nat := fs.lir - 1
+def FcShape.la (fs : FcShape) : Nat := fs.vars / 2
+def FcShape.lb (fs : FcShape) : Nat := fs.vars - fs.la
 
-/-- **`finalCodeword`** (region `rid`, one lane, `pFC = arg0`): the `2^finalVars + 1` coefficients
-from the stream (the words the transcript absorbed), put in the codeword's order (`bitRev`), and
-the `finalVars + 1` layers of `fcLayer`, `lo = a + tw · o`, `hi = lo + o` with the constant
-twiddles as coefficients of the linear forms. Every `mat` layers each value is made one slot (a
-product by `1`), so a linear form has at most `2^mat` terms. Entry `i` must be the five words at
-cell `pFC + 3 i`: the table the last stage's leaf lanes read at their fiber index. -/
-def fcwSrc (rid : Nat) (tws : Array (List GF2_64)) (fs : FcShape) (mat : Nat) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_fcw" 1 0 do
+/-- Where the advice past the codeword table is, in cells from `pFC` (`nfc` the codeword's
+length, `K` the claims): the codeword after the first chain's layers (`i1`), the claims' combined
+lanes, one table per prefix of the claims (`comb`), `frobCoeffs`' tables (`sTab`, 64 values, and
+`tTab`, `tTab[j mod 5]` for `j < 12`), the claims' `W` terms (`w`), `sigma` and `P_low~(r_tail)`
+(`fe`), five words in three cells each. -/
+structure AdvLay where
+  nfc : Nat
+  K : Nat
+  deriving Repr
+
+def AdvLay.i1 (a : AdvLay) : Nat := 3 * a.nfc
+def AdvLay.comb (a : AdvLay) : Nat := 6 * a.nfc
+def AdvLay.sTab (a : AdvLay) : Nat := a.comb + 192 * a.K
+def AdvLay.tTab (a : AdvLay) : Nat := a.sTab + 192
+def AdvLay.w (a : AdvLay) : Nat := a.tTab + 36
+def AdvLay.sig (a : AdvLay) : Nat := a.w + 3 * a.K
+def AdvLay.fe (a : AdvLay) : Nat := a.sig + 3
+
+/-- `base + 3 i` (cells of five-word values). -/
+def idx3 (base i : Nat) : SP Nat := do
+  let i2 ← SP.shl i 1
+  let i3 ← SP.add i2 i
+  SP.add base i3
+
+def addC (x k : Nat) : SP Nat := if k = 0 then pure x else SP.addK x (BitVec.ofNat 64 k)
+
+/-- The field value of the five words at cell `c`, read under `en` (zero when disabled). -/
+def readVal (en c : Nat) : SP Nat := do
+  let ws ← readCells en c 3
+  SP.extFromWords (ws.take 5)
+
+/-- A mask, set when the five words at cell `c` (read under `en`) are not the field value `f`. -/
+def valBad (en c f : Nat) : SP Nat := do
+  let ws ← readCells en c 3
+  let fw ← SP.extToWords f
+  neqWords (ws.take 5) fw
+
+/-- Bit `i` of the word `x` as a field value (`0` or `1`). -/
+def bitE (x i : Nat) : SP Nat := do
+  let z ← SP.const 0#64
+  let one ← SP.const 1#64
+  let s ← if i = 0 then pure x else SP.shr x i.toUInt8
+  let b ← SP.and s one
+  SP.extFromWords [b, z, z, z, z]
+
+/-- The `n + 1` stream words from word `wa` on (`wa` a value), read under `en`: the cells from
+`wa / 2`, the first word dropped when `wa` is odd. -/
+def rawWords (en wa n : Nat) (par : Option Nat := none) : SP (List Nat) := do
+  let z ← SP.const 0#64
+  let ca ← SP.shr wa 1
+  let ws ← readCells en ca ((n + 3) / 2)
+  match par with
+  | some p => return (ws.drop p).take (n + 1)
+  | none => (List.range (n + 1)).mapM fun i => SP.mux wa (ws.getD (i + 1) z) (ws.getD i z)
+
+/-- The `n` words from byte `o` (a constant below 8) of the words `w`. -/
+def shiftWords (w : List Nat) (o n : Nat) : SP (List Nat) := do
+  let z ← SP.const 0#64
+  (List.range n).mapM fun i => do
+    if o = 0 then pure (w.getD i z) else
+      let a ← SP.shr (w.getD i z) (8 * o).toUInt8
+      let b ← SP.shl (w.getD (i + 1) z) (64 - 8 * o).toUInt8
+      SP.xor a b
+
+/-- The `n` little-endian stream words from byte `pb` on (`pb` a value), read under `en`; `os` are
+the values `pb % 8` can take (constants). -/
+def streamAt (en pb n : Nat) (os : List Nat) : SP (List Nat) := do
+  let wa ← SP.shr pb 3
+  let w ← rawWords en wa n
+  match os with
+  | [o] => shiftWords w o n
+  | _ =>
+    let z ← SP.const 0#64
+    let seven ← SP.const 7#64
+    let ob ← SP.and pb seven
+    let mut out : List Nat := List.replicate n z
+    for o in os do
+      let v ← shiftWords w o n
+      let oc ← SP.const (BitVec.ofNat 64 o)
+      let hit ← SP.eq ob oc
+      out ← (List.range n).mapM fun i => SP.mux hit (v.getD i z) (out.getD i z)
+    return out
+
+/-- `lo = a + tw o`, `hi = lo + o` with `tw = c + y` (`c` a constant, `y` a field value or none). -/
+def bfly (a o : Nat) (c : GF2_64) (y : Option Nat) : SP (Nat × Nat) := do
+  let ts : List (Nat × Nat × BinExt320) := [(a, 0, 1), (o, 0, gfE c)]
+  let ts ← match y with
+    | none => pure ts
+    | some yv => do
+      let yo ← SP.extMul yv o
+      pure (ts ++ [(yo, 0, 1)])
+  let lo ← SP.extLinC 0 ts
+  let hi ← SP.extAdd lo o
+  return (lo, hi)
+
+/-- The lane-dependent part of a twiddle: `Σ_i bits_i T[pos_i]` over field values of bits, or none
+when every coefficient is zero. -/
+def twLin (basis : List GF2_64) (bits : List (Nat × Nat)) : SP (Option Nat) := do
+  let ts := bits.filterMap fun (b, pos) =>
+    let c := basis.getD pos (GF2_64.ofNat 0)
+    if c.val = 0 then none else some (b, 0, gfE c)
+  if ts.isEmpty then return none
+  let y ← SP.extLinC 0 ts
+  return some y
+
+/-! ### The final codeword as two chains
+
+`finalCodeword` is `vars = finalVars + 1` layers of butterflies on `2^dF` values. Layer `L` pairs
+the values that differ in bit `r + L` of the original index (`r = logInvRate - 1`, the coset bits
+`b_0 .. b_(r-1)` never paired) and produces a new bit `t_L`; its twiddle is
+`twiddle(totalFolds + vars - 1 - L, j)` with `j = Σ_(k<L) t_k 2^(L-1-k) + Σ_(c<r) b_c 2^(L+c)`,
+`GF(2)`-linear in `j`'s bits. The first chain runs layers `0 .. A - 1`, a lane per coset and value
+of the bits not yet paired; the second runs layers `A .. vars - 1`, a lane per coset and value of
+`t_0 .. t_(A-1)`. In a lane the twiddle is a constant plus a linear form over the lane's bits. The
+values between the chains are advice (`i1`), each checked by the first chain's lane that computes
+it and read by the second's. -/
+
+/-- The first chain's lane `λ = β 2^B + G` (region `rid`, `λ = arg0` of `arg1`, carried `pFC`):
+the coefficients `c = bitRev(ℓ, A) 2^B + G` for `ℓ < 2^A` (zero past the `2^finalVars + 1`), layers
+`0 .. A - 1`, and output `ℓ = Σ_k t_k 2^k` checked against `i1[(β 2^A + bitRev(ℓ, A)) 2^B + G]`. -/
+def fcaSrc (rid : Nat) (tws : Array (List GF2_64)) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_fc_a" 1 1 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
-  let pFC ← SP.arg0
-  let nf := 2 ^ fs.fv + 1
-  let ws ← streamWords one fs.finPos (5 * nf)
-  let fin ← (List.range nf).mapM fun c => SP.extFromWords ((ws.drop (5 * c)).take 5)
-  let vars := fs.fv + 1
-  let dF := fs.fv + fs.lir
-  let rep := 2 ^ (dF - vars)
-  let oneE ← SP.extConst 1
-  -- each entry a linear form over slots, kept as terms here and emitted only when made a slot; a
-  -- position past the coefficients (`bitRev` of `vars` bits reaches `2^vars > 2^finalVars + 1`) is `0`
-  let mut cur : Array (List (Nat × BinExt320)) := (List.range (2 ^ dF)).toArray.map fun i =>
-    let c := Dsig.Spine.BinPcsVerify.bitRev (i / rep) vars
-    if c < nf then [(fin.getD c 0, 1)] else []
-  for (s, li) in (List.range vars).reverse.zip (List.range vars) do
-    let step := fs.tf + s
-    let half := 2 ^ (dF - s - 1)
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let lam ← SP.arg0
+  let nl ← SP.arg1
+  let pFC ← SP.carryIn 0
+  let A := fs.la
+  let B := fs.lb
+  let vars := fs.vars
+  let mG ← SP.const (BitVec.ofNat 64 (2 ^ B - 1))
+  let g ← SP.and lam mG
+  let beta ← SP.shr lam B.toUInt8
+  let bbits ← (List.range fs.cb).mapM fun c => bitE beta c
+  let g4 ← SP.shl g 2
+  let g5 ← SP.add g4 g
+  let gz ← SP.isZero g
+  let w0 := fs.finPos / 8
+  let o := fs.finPos % 8
+  let mut cur : Array Nat := Array.replicate (2 ^ A) 0
+  let zeroE ← SP.extConst 0
+  for l in List.range (2 ^ A) do
+    let rl := Dsig.Spine.BinPcsVerify.bitRev l A
+    if l % 2 = 0 then
+      let wa ← addC g5 (w0 + 5 * rl * 2 ^ B)
+      let ws ← rawWords one wa 5
+      let v ← shiftWords ws o 5
+      let x ← SP.extFromWords v
+      cur := cur.set! l x
+    else if l = 1 then
+      let wc ← SP.const (BitVec.ofNat 64 (w0 + 5 * 2 ^ fs.fv))
+      let ws ← rawWords gz wc 5
+      let v ← shiftWords ws o 5
+      let x ← SP.extFromWords v
+      cur := cur.set! l x
+    else
+      cur := cur.set! l zeroE
+  for L in List.range A do
+    let step := fs.tf + (vars - 1 - L)
+    let basis := tws.getD step []
+    let y ← twLin basis ((List.range fs.cb).map fun c => (bbits.getD c 0, L + c))
     let mut nxt := cur
-    for blk in List.range (2 ^ dF / (2 * half)) do
-      let base := blk * (2 * half)
-      for j in List.range half do
-        let a := cur.getD (base + j) []
-        let o := cur.getD (base + half + j) []
-        let tw := gfE (Dsig.Spine.BinPcsVerify.twiddle tws step j)
-        nxt := (nxt.set! (base + 2 * j) (mergeTerms (a ++ o.map fun (x, k) => (x, tw * k)))).set!
-          (base + 2 * j + 1) (mergeTerms (a ++ o.map fun (x, k) => (x, (tw + 1) * k)))
+    for l in List.range (2 ^ A) do
+      if (l >>> L) % 2 = 0 then
+        let jc := (List.range L).foldl (fun acc k => if (l >>> k) % 2 = 1 then acc + 2 ^ (L - 1 - k) else acc) 0
+        let (lo, hi) ← bfly (cur.getD l 0) (cur.getD (l + 2 ^ L) 0) (Dsig.Spine.BinPcsVerify.twiddle tws step jc) y
+        nxt := (nxt.set! l lo).set! (l + 2 ^ L) hi
     cur := nxt
-    if (li + 1) % mat = 0 ∧ li + 1 < vars then
-      cur ← cur.mapM fun ts => do
-        let x ← SP.extLinC 0 (ts.map fun (y, k) => (y, 0, k))
-        let m ← SP.extMul x oneE
-        pure [(m, 1)]
-  let outs ← cur.mapM fun ts => SP.extLinC 0 (ts.map fun (y, k) => (y, 0, k))
+  let bv ← SP.shl beta vars.toUInt8
+  let base0 ← SP.add bv g
+  let ib ← addC pFC la.i1
+  let base ← idx3 ib base0
   let mut bads : List Nat := []
-  for i in List.range (2 ^ dF) do
-    let ic ← if i = 0 then pure pFC else SP.addK pFC (BitVec.ofNat 64 (3 * i))
-    let fw ← readCells one ic 3
-    let ew ← SP.extToWords (outs.getD i 0)
-    let b ← neqWords (fw.take 5) ew
+  for l in List.range (2 ^ A) do
+    let c ← addC base (3 * (Dsig.Spine.BinPcsVerify.bitRev l A * 2 ^ B))
+    let b ← valBad one c (cur.getD l 0)
+    bads := bads ++ [b]
+  let bad ← orAll bads
+  SP.trapIf (if ck.fci then bad else z)
+  let l1 ← SP.addK lam 1#64
+  let more ← SP.ltu l1 nl
+  let r ← SP.callNext more selfId l1 nl [pFC]
+  SP.mux more r l1
+
+/-- The second chain's lane `μ = β 2^A + τ''` (`t_k` bit `A - 1 - k` of `μ`; `arg0` of `arg1`,
+carried `pFC`): the `2^B` values `i1[μ 2^B + bitRev(m, B)]`, layers `A .. vars - 1`, and output `m`
+checked against the codeword table's entry `μ 2^B + bitRev(m, B)`. -/
+def fcbSrc (rid : Nat) (tws : Array (List GF2_64)) (fs : FcShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_fc_b" 1 1 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let mu ← SP.arg0
+  let nl ← SP.arg1
+  let pFC ← SP.carryIn 0
+  let A := fs.la
+  let B := fs.lb
+  let vars := fs.vars
+  let beta ← SP.shr mu A.toUInt8
+  let bbits ← (List.range fs.cb).mapM fun c => bitE beta c
+  let tbits ← (List.range A).mapM fun k => bitE mu (A - 1 - k)
+  let mb ← SP.shl mu B.toUInt8
+  let ib ← addC pFC la.i1
+  let ibase ← idx3 ib mb
+  let mut cur : Array Nat := Array.replicate (2 ^ B) 0
+  for m in List.range (2 ^ B) do
+    let c ← addC ibase (3 * Dsig.Spine.BinPcsVerify.bitRev m B)
+    let x ← readVal one c
+    cur := cur.set! m x
+  for L in (List.range vars).drop A do
+    let q := L - A
+    let step := fs.tf + (vars - 1 - L)
+    let basis := tws.getD step []
+    let y ← twLin basis ((List.range A).map (fun k => (tbits.getD k 0, L - 1 - k)) ++
+      (List.range fs.cb).map fun c => (bbits.getD c 0, L + c))
+    let mut nxt := cur
+    for m in List.range (2 ^ B) do
+      if (m >>> q) % 2 = 0 then
+        let jc := (List.range q).foldl (fun acc k => if (m >>> k) % 2 = 1 then acc + 2 ^ (L - 1 - (A + k)) else acc) 0
+        let (lo, hi) ← bfly (cur.getD m 0) (cur.getD (m + 2 ^ q) 0) (Dsig.Spine.BinPcsVerify.twiddle tws step jc) y
+        nxt := (nxt.set! m lo).set! (m + 2 ^ q) hi
+    cur := nxt
+  let fbase ← idx3 pFC mb
+  let mut bads : List Nat := []
+  for m in List.range (2 ^ B) do
+    let c ← addC fbase (3 * Dsig.Spine.BinPcsVerify.bitRev m B)
+    let b ← valBad one c (cur.getD m 0)
     bads := bads ++ [b]
   let bad ← orAll bads
   SP.trapIf (if ck.fcw then bad else z)
-  return one
+  let m1 ← SP.addK mu 1#64
+  let more ← SP.ltu m1 nl
+  let r ← SP.callNext more selfId m1 nl [pFC]
+  SP.mux more r m1
 
 /-! ## 4. The rest of `verify`'s field checks
 
 `colsOk`, `sigmaOf`, the sum-check's claim chain (`claimGo`), `finalEvalOf`, `wEvalOf` and
 `sumcheckOk`, on the words the transcript absorbed (the claims, the lanes, the round messages, the
 fold terms, the final polynomial) and the challenges it squeezed (`eta`, `alpha`, the fold rounds'
-`(alpha_j, beta_j)`, the tail rounds' `r_j`), all at compile-time stream offsets. -/
+`(alpha_j, beta_j)`, the tail rounds' `r_j`), at stream offsets that are constants or, for claim
+`i`, a constant plus `i` times the claims' stride. Repeated work is a chain's lanes:
 
-/-- Where `verify`'s field inputs are in the stream. -/
+* **Claims** (a lane per claim): the column check, the combined lanes' prefix
+  `C_i = C_(i-1) + eta^i lanes_i` checked against its table, and the call that starts the claim's
+  `W` chain.
+* **`W`** (a lane per claim and eight Frobenius indices `i'`): the running sum of
+  `tTab[i' mod 5] sTab[i' mod 64] w^(2^i') Π_t (1 + r'_t + z_t^(2^i'))`, `z_t^(2^i')` and
+  `w^(2^i')` carried, squared from lane to lane; the claim's last lane checks the sum against `w[i]`.
+* **`frobCoeffs`** (one lane): the powers of `alpha` and the tables `sTab`, `tTab` (constant
+  coefficients), checked against theirs.
+* **`sigma`** (a lane per limb `l`, from `4` down): bit `b` of limb `l` of the 64 combined lanes is
+  row `64 l + b` (a bit transpose), `H_l = Σ_b alpha^b row_(64l+b)` by Horner, and
+  `acc = acc alpha^64 + H_l` carried; the last lane checks `acc` against `sig`.
+* **`P_low~(r_tail)`** (a lane per 16 coefficients): `Σ_c fin_c Π_(t ∈ c) r_t` over the lane's
+  block, times the block's monomial, summed; the last lane checks it against `fe`.
+* **The end** (one lane): the claim chain from `sig`, and `claim = fe Σ_i w[i]`. -/
+
+/-- Where `verify`'s field inputs are in the stream: the claims' first point, value and lanes
+(byte offsets) and their strides, the residues mod 8 those offsets take, and the rest at constant
+offsets. -/
 structure FdShape where
   K : Nat
   bitVars : Nat
@@ -589,6 +810,17 @@ def fdShape (r : Row) (p : TxPlan) : FdShape :=
     (chalPos p "eta").headD 0, (chalPos p "alpha").headD 0, chalPos p "alpha_j", chalPos p "beta_j",
     chalPos p "r_j"⟩
 
+/-- A claim's point stride (`binpcs/point` and `binpcs/value` absorbs) and lanes stride. -/
+def FdShape.pStride (fd : FdShape) : Nat := 96 + 40 * fd.bitVars
+def FdShape.lStride (_ : FdShape) : Nat := 28 + 64 * 40
+def residues (xs : List Nat) : List Nat := (xs.map (· % 8)).eraseDups
+/-- The stream offset of `r'_t` (a fold round's `alpha_j`, a tail round's `r_j`). -/
+def FdShape.rp (fd : FdShape) (t : Nat) : Nat :=
+  if t < fd.tf then fd.as.getD t 0 else fd.rs.getD (t - fd.tf) 0
+/-- The final evaluation's lanes: `2^m` coefficients each (the word address of a lane's first is
+`finPos / 8 + 5 · 2^m β`, of one parity). -/
+def FdShape.fm (fd : FdShape) : Nat := min fd.fv 4
+
 /-- A mask, set when the field value `x` is not zero. -/
 def extNonZero (x : Nat) : SP Nat := do
   let ws ← SP.extToWords x
@@ -609,19 +841,6 @@ def mleSP (v : List Nat) (rs : List Nat) : SP Nat := do
       nxt := nxt ++ [x]
     cur := nxt
   return cur.headD 0
-
-/-- `hypercube_monomial_transform` (`hcTransform`): sums only. -/
-def hcSP (v : List Nat) : SP (List Nat) := do
-  let mut cur := v
-  for lg in List.range v.length.log2 do
-    let half := 2 ^ lg
-    let mut nxt : List Nat := []
-    for blk in List.range (cur.length / (2 * half)) do
-      let b := (cur.drop (blk * 2 * half)).take (2 * half)
-      let hi ← (List.range half).mapM fun j => SP.extAdd (b.getD (half + j) 0) (b.getD j 0)
-      nxt := nxt ++ b.take half ++ hi
-    cur := nxt
-  return cur
 
 /-- The `64 × 64` bit transpose: word `b` of the result has bit `u` = bit `b` of word `u`
 (six rounds of masked swaps). -/
@@ -656,63 +875,267 @@ def frobTabs (pows : List Nat) (pow64 : List Nat) : SP (List Nat × List Nat) :=
       if (masks.getD v 0).testBit d then some (pow64.getD v 0, 0, y ^ d) else none)
   return (sTab, tTab)
 
-/-- **The field checks** (region `rid`, one lane): per claim the column check
-`laneDot(z[..6], lanes) = v`; `sigma = Σ_k alpha^k row_k` (Horner) with `row_k` bit `k` of the 64
-combined lanes `Σ_i eta^i lanes_i[u]` (a bit transpose of their limbs); the claim chain from
-`sigma` (a fold round `c0 + (c + c2 + c2 a) a + b (e0 + e1 a)`, a tail round without the `b`
-term); `P_low~(r_tail)` (`hcTransform`, then the multilinear extension); `W~(r')` (per claim `i`,
-`Σ_{i' < 320} tTab[i' mod 5] sTab[i' mod 64] (eta^i)^(2^i') Π_t (1 + r'_t + z_t^(2^i'))`, the
-Frobenius powers free); and the sum-check's end `claim = P_low~(r_tail) W~(r')`. -/
-def fieldSrc (rid : Nat) (fd : FdShape) (ck : QpChecks) : SemSrc := SP.regionC rid "binpcs_field" 1 0 do
+/-- **A claim** (region `rid`, lane `i = arg0` of `K = arg1`; carried the claim's point and lanes
+byte offsets, `eta^i`'s five words and `pFC`): `laneDot(z[..6], lanes) = v`; the prefix
+`C_i[u] = C_(i-1)[u] + eta^i lanes_i[u]` (`C_(-1) = 0`) checked against its table; the call that
+starts the claim's `W` chain (region `wId`) with `z[6..]`, `eta^i`, a zero sum and `i' mod 5 = 0`. -/
+def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_claims" 1 8 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let i ← SP.arg0
+  let kk ← SP.arg1
+  let pP ← SP.carryIn 0
+  let pL ← SP.carryIn 1
+  let epw ← (List.range 5).mapM fun t => SP.carryIn (2 + t)
+  let pFC ← SP.carryIn 7
+  let ep ← SP.extFromWords epw
   let eta ← streamExt one fd.eta
+  let zw ← streamAt one pP (5 * fd.bitVars) (residues fd.points)
+  let zs ← (List.range fd.bitVars).mapM fun t => SP.extFromWords ((zw.drop (5 * t)).take 5)
+  let pV ← addC pP (fd.values.headD 0 - fd.points.headD 0)
+  let vw ← streamAt one pV 5 (residues fd.values)
+  let v ← SP.extFromWords vw
+  let lw ← streamAt one pL 320 (residues fd.lanes)
+  let le ← (List.range 64).mapM fun u => SP.extFromWords ((lw.drop (5 * u)).take 5)
+  let d ← mleSP le (zs.take 6)
+  let dv ← SP.extAdd d v
+  let badC ← extNonZero dv
+  let cb ← addC pFC la.comb
+  let i64 ← SP.shl i 6
+  let cur ← idx3 cb i64
+  let notFirst ← SP.neZero i
+  let prev ← SP.subK cur 192#64
+  let mut badP : List Nat := []
+  for u in List.range 64 do
+    let pa ← addC prev (3 * u)
+    let pc ← readVal notFirst pa
+    let t ← if fd.K = 1 then pure (le.getD u 0) else SP.extMul ep (le.getD u 0)
+    let c ← SP.extAdd pc t
+    let ca ← addC cur (3 * u)
+    let b ← valBad one ca c
+    badP := badP ++ [b]
+  let wId' ← SP.const (BitVec.ofNat 64 wId)
+  let _ ← SP.callC one wId' z i (zw.drop 30 ++ epw ++ [z, z, z, z, z, z, pFC])
+  let i1 ← SP.addK i 1#64
+  let more ← SP.ltu i1 kk
+  let epn ← SP.extMul ep eta
+  let epnw ← SP.extToWords epn
+  let pPn ← addC pP fd.pStride
+  let pLn ← addC pL fd.lStride
+  let bad ← orAll ((if ck.cols then [badC] else []) ++ (if ck.comb then badP else []))
+  SP.trapIf bad
+  let r ← SP.callNext more selfId i1 kk ([pPn, pLn] ++ epnw ++ [pFC])
+  SP.mux more r i1
+
+/-- The Frobenius indices per `W` lane. -/
+def wPer : Nat := 8
+
+/-- **`W`** (region `rid`, lane `i' = arg0` (a multiple of `wPer`) of claim `i = arg1`; carried
+`z_t^(2^i')` for `t < wordVars`, `w^(2^i')`, the running sum, `i' mod 5` and `pFC`): for
+`i' .. i' + wPer - 1` the terms `tTab[i' mod 5] sTab[i' mod 64] w^(2^i') Π_t (1 + r'_t + z_t^(2^i'))`
+added to the sum (the squarings inside a lane are Frobenius terms); the next lane gets the
+carried values squared `wPer` times, or the claim's last lane checks the sum against `w[i]`. -/
+def wSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_wsum" 1 (5 * fd.wv + 12) do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let ip ← SP.arg0
+  let ci ← SP.arg1
+  let wv := fd.wv
+  let zf ← (List.range wv).mapM fun t => do
+    let ws ← (List.range 5).mapM fun k => SP.carryIn (5 * t + k)
+    SP.extFromWords ws
+  let wfw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + k)
+  let wf ← SP.extFromWords wfw
+  let accw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + 5 + k)
+  let acc0 ← SP.extFromWords accw
+  let b ← SP.carryIn (5 * wv + 10)
+  let pFC ← SP.carryIn (5 * wv + 11)
+  let rp ← (List.range wv).mapM fun t => streamExt one (fd.rp t)
+  let m63 ← SP.const 63#64
+  let a ← SP.and ip m63
+  let sb ← addC pFC la.sTab
+  let sa ← idx3 sb a
+  let tb ← addC pFC la.tTab
+  let ta ← idx3 tb b
+  let mut acc := acc0
+  for k in List.range wPer do
+    let sc ← addC sa (3 * k)
+    let s ← readVal one sc
+    let tc ← addC ta (3 * k)
+    let tv ← readVal one tc
+    let mut p ← SP.extLinC 0 [(wf, k, 1)]
+    for t in List.range wv do
+      let f ← SP.extLinC 1 [(rp.getD t 0, 0, 1), (zf.getD t 0, k, 1)]
+      p ← SP.extMul p f
+    let st ← SP.extMul s tv
+    let term ← SP.extMul st p
+    acc ← SP.extAdd acc term
+  let ipn ← SP.addK ip (BitVec.ofNat 64 wPer)
+  let c320 ← SP.const 320#64
+  let more ← SP.ltu ipn c320
+  let fin ← SP.not more
+  let b4 ← SP.addK b (BitVec.ofNat 64 (wPer % 5))
+  let c5 ← SP.const 5#64
+  let lt5 ← SP.ltu b4 c5
+  let b5 ← SP.sub b4 c5
+  let bn ← SP.mux lt5 b4 b5
+  let zfn ← (zf.mapM fun x => do
+    let y ← SP.extLinC 0 [(x, wPer, 1)]
+    SP.extToWords y)
+  let wfn ← SP.extLinC 0 [(wf, wPer, 1)]
+  let wfnw ← SP.extToWords wfn
+  let accnw ← SP.extToWords acc
+  let wb ← addC pFC la.w
+  let wa ← idx3 wb ci
+  let badW0 ← valBad fin wa acc
+  let badW ← SP.and badW0 fin
+  SP.trapIf (if ck.wsum then badW else z)
+  let r ← SP.callNext more selfId ipn ci (zfn.flatten ++ wfnw ++ accnw ++ [bn, pFC])
+  SP.mux more r one
+
+/-- **`frobCoeffs`** (region `rid`, one lane, `pFC = arg0`): `alpha^u` for `u < 64` (62 products;
+`alpha^64`, `alpha^128`, `alpha^256` are Frobenius terms), `sTab`, `tTab`, checked against the
+tables `sTab` and `tTab[j mod 5]`, `j < 12`. -/
+def frobSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_frob" 1 0 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let pFC ← SP.arg0
   let alpha ← streamExt one fd.alpha
-  let mut badCols : List Nat := []
-  let mut lanesE : List (List Nat) := []
-  let mut lanesW : List (List Nat) := []
-  let mut zs : List (List Nat) := []
-  for i in List.range fd.K do
-    let zi ← (List.range fd.bitVars).mapM fun t => streamExt one (fd.points.getD i 0 + 40 * t)
-    let v ← streamExt one (fd.values.getD i 0)
-    let lw ← streamWords one (fd.lanes.getD i 0) 320
-    let le ← (List.range 64).mapM fun u => SP.extFromWords ((lw.drop (5 * u)).take 5)
-    let d ← mleSP le (zi.take 6)
-    let dv ← SP.extAdd d v
-    let b ← extNonZero dv
-    badCols := badCols ++ [b]
-    lanesE := lanesE ++ [le]
-    lanesW := lanesW ++ [lw]
-    zs := zs ++ [zi]
-  -- the combined lanes' words
-  let combW ← if fd.K = 1 then pure (lanesW.headD []) else do
-    let mut ep := eta
-    let mut comb := lanesE.headD []
-    for i in (List.range fd.K).drop 1 do
-      let li := lanesE.getD i []
-      let terms ← (List.range 64).mapM fun u => SP.extMul ep (li.getD u 0)
-      comb ← (List.range 64).mapM fun u => SP.extAdd (comb.getD u 0) (terms.getD u 0)
-      if i + 1 < fd.K then ep ← SP.extMul ep eta
-    let ws ← comb.mapM SP.extToWords
-    pure ws.flatten
-  -- rows `k = 64 l + b`: bit `u` is bit `b` of limb `l` of combined lane `u`
-  let mut rows : List Nat := []
-  for l in List.range 5 do
-    let t ← transpose64 ((List.range 64).map fun u => combW.getD (5 * u + l) 0)
-    rows := rows ++ t
-  let mut sig ← SP.extFromWords [rows.getD 319 0, z, z, z, z]
-  for k in (List.range 319).reverse do
-    let m ← SP.extMul sig alpha
-    let rk ← SP.extFromWords [rows.getD k 0, z, z, z, z]
-    sig ← SP.extAdd m rk
-  -- the claim chain
+  let oneE ← SP.extConst 1
+  let mut pows : List Nat := [oneE, alpha]
+  for _ in List.range 62 do
+    let x ← SP.extMul (pows.getD (pows.length - 1) 0) alpha
+    pows := pows ++ [x]
+  let a64 ← SP.extLinC 0 [(pows.getD 32 0, 1, 1)]
+  let a128 ← SP.extLinC 0 [(pows.getD 32 0, 2, 1)]
+  let a192 ← SP.extMul a128 a64
+  let a256 ← SP.extLinC 0 [(pows.getD 32 0, 3, 1)]
+  let (sTab, tTab) ← frobTabs pows [oneE, a64, a128, a192, a256]
+  let sb ← addC pFC la.sTab
+  let mut bads : List Nat := []
+  for a in List.range 64 do
+    let c ← addC sb (3 * a)
+    let bb ← valBad one c (sTab.getD a 0)
+    bads := bads ++ [bb]
+  let tb ← addC pFC la.tTab
+  for j in List.range 12 do
+    let c ← addC tb (3 * j)
+    let bb ← valBad one c (tTab.getD (j % 5) 0)
+    bads := bads ++ [bb]
+  let bad ← orAll bads
+  SP.trapIf (if ck.frob then bad else z)
+  return one
+
+/-- **`sigma`** (region `rid`, lane `l = arg0` from `4` down; carried the sum and `pFC`): limb `l`
+of the 64 combined lanes (the last prefix table), transposed to rows `64 l + b`,
+`H_l = Σ_b alpha^b row_(64l+b)` by Horner, `acc = acc alpha^64 + H_l`; lane `0` checks `acc`
+against `sig`. -/
+def sigSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_sigma" 1 6 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let l ← SP.arg0
+  let accw ← (List.range 5).mapM fun k => SP.carryIn k
+  let pFC ← SP.carryIn 5
+  let alpha ← streamExt one fd.alpha
+  let cb ← addC pFC (la.comb + 192 * (fd.K - 1))
+  let lh ← SP.shr l 1
+  let base ← SP.add cb lh
+  let ws ← (List.range 64).mapM fun u => do
+    let c ← addC base (3 * u)
+    let (x, y) ← SP.consRead one c
+    SP.mux l y x
+  let rows ← transpose64 ws
+  let mut h ← SP.extFromWords [rows.getD 63 0, z, z, z, z]
+  for bb in (List.range 63).reverse do
+    let m ← SP.extMul h alpha
+    let rb ← SP.extFromWords [rows.getD bb 0, z, z, z, z]
+    h ← SP.extAdd m rb
+  let acc ← SP.extFromWords accw
+  let a64 ← SP.extLinC 0 [(alpha, 6, 1)]
+  let m ← SP.extMul acc a64
+  let accn ← SP.extAdd m h
+  let more ← SP.neZero l
+  let fin ← SP.not more
+  let sc ← addC pFC la.sig
+  let bad0 ← valBad fin sc accn
+  let bad ← SP.and bad0 fin
+  SP.trapIf (if ck.sig then bad else z)
+  let ln ← SP.subK l 1#64
+  let accnw ← SP.extToWords accn
+  let r ← SP.callNext more selfId ln z (accnw ++ [pFC])
+  SP.mux more r one
+
+/-- **`P_low~(r_tail)`** (region `rid`, lane `β = arg0` of `arg1`; carried the sum and `pFC`):
+the block's `2^m` coefficients (`m = fm`), `Σ_c fin_(β 2^m + c) Π_(t < m, c_t = 1) r_t` (fold
+variable `0` first), times `Π_(t ≥ m, β_(t-m) = 1) r_t`, added to the sum; the last lane checks it
+against `fe`. -/
+def feSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_final_eval" 1 6 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let bt ← SP.arg0
+  let nb ← SP.arg1
+  let accw ← (List.range 5).mapM fun k => SP.carryIn k
+  let pFC ← SP.carryIn 5
+  let m := fd.fm
+  let rt ← (List.range fd.fv).mapM fun t => streamExt one (fd.rp (fd.tf + t))
+  let s1 ← SP.shl bt (m + 2).toUInt8
+  let s2 ← SP.shl bt m.toUInt8
+  let s5 ← SP.add s1 s2
+  let wa ← addC s5 (fd.finPos / 8)
+  let raw ← rawWords one wa (5 * 2 ^ m) (some (fd.finPos / 8 % 2))
+  let fw ← shiftWords raw (fd.finPos % 8) (5 * 2 ^ m)
+  let mut cur ← (List.range (2 ^ m)).mapM fun c => SP.extFromWords ((fw.drop (5 * c)).take 5)
+  for t in List.range m do
+    let mut nxt : List Nat := []
+    for j in List.range (cur.length / 2) do
+      let pr ← SP.extMul (rt.getD t 0) (cur.getD (2 * j + 1) 0)
+      let x ← SP.extAdd (cur.getD (2 * j) 0) pr
+      nxt := nxt ++ [x]
+    cur := nxt
+  let mut term := cur.headD 0
+  for t in (List.range fd.fv).drop m do
+    let bf ← bitE bt (t - m)
+    let op ← SP.extLin 1 [(rt.getD t 0, 0)]
+    let pr ← SP.extMul bf op
+    let sel ← SP.extLin 1 [(pr, 0)]
+    term ← SP.extMul term sel
+  let acc ← SP.extFromWords accw
+  let accn ← SP.extAdd acc term
+  let b1 ← SP.addK bt 1#64
+  let more ← SP.ltu b1 nb
+  let fin ← SP.not more
+  let fc ← addC pFC la.fe
+  let bad0 ← valBad fin fc accn
+  let bad ← SP.and bad0 fin
+  SP.trapIf (if ck.fe then bad else z)
+  let accnw ← SP.extToWords accn
+  let r ← SP.callNext more selfId b1 nb (accnw ++ [pFC])
+  SP.mux more r one
+
+/-- **The end** (region `rid`, one lane, `pFC = arg0`): the claim chain from `sig` (a fold round
+`c0 + (c + c2 + c2 a) a + b (e0 + e1 a)`, a tail round without the `b` term), and the sum-check's
+end `claim = fe Σ_i w[i]`. -/
+def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+    SP.regionC rid "binpcs_sumcheck_end" 1 0 do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let pFC ← SP.arg0
+  let sc ← addC pFC la.sig
+  let sig ← readVal one sc
   let mut c := sig
-  let mut rp : List Nat := []
   for i in List.range fd.wv do
     let c0 ← streamExt one (fd.sc.getD i 0)
     let c2 ← streamExt one (fd.sc.getD i 0 + 40)
-    let a ← streamExt one (if i < fd.tf then fd.as.getD i 0 else fd.rs.getD (i - fd.tf) 0)
-    rp := rp ++ [a]
+    let a ← streamExt one (fd.rp i)
     let c2a ← SP.extMul c2 a
     let s ← SP.extLin 0 [(c, 0), (c2, 0), (c2a, 0)]
     let sa ← SP.extMul s a
@@ -726,56 +1149,16 @@ def fieldSrc (rid : Nat) (fd : FdShape) (ck : QpChecks) : SemSrc := SP.regionC r
       c ← SP.extLin 0 [(c0, 0), (sa, 0), (be, 0)]
     else
       c ← SP.extAdd c0 sa
-  -- `P_low~(r_tail)`
-  let nlo := 2 ^ fd.fv
-  let fw ← streamWords one fd.finPos (5 * nlo)
-  let flo ← (List.range nlo).mapM fun j => SP.extFromWords ((fw.drop (5 * j)).take 5)
-  let mono ← hcSP flo
-  let fe ← mleSP mono (rp.drop fd.tf)
-  -- `W~(r')`
-  let oneE ← SP.extConst 1
-  let mut pows : List Nat := [oneE, alpha]
-  for _ in List.range 62 do
-    let x ← SP.extMul (pows.getD (pows.length - 1) 0) alpha
-    pows := pows ++ [x]
-  let a64 ← SP.extLinC 0 [(pows.getD 32 0, 1, 1)]
-  let a128 ← SP.extLinC 0 [(pows.getD 32 0, 2, 1)]
-  let a192 ← SP.extMul a128 a64
-  let a256 ← SP.extLinC 0 [(pows.getD 32 0, 3, 1)]
-  let (sTab0, tTab) ← frobTabs pows [oneE, a64, a128, a192, a256]
-  -- each `sTab[a]` made one slot once, so the 320 products by it name one slot each
-  let sTab ← sTab0.mapM fun x => SP.extMul x oneE
-  let opr ← rp.mapM fun r => SP.extLin 1 [(r, 0)]
-  let mut w := oneE
-  let mut wsum : List Nat := []
-  for i in List.range fd.K do
-    -- `z_t^(2^i')` and `w^(2^i')` one Frobenius step at a time (the emitter's constants stay cheap)
-    let mut zf := (zs.getD i []).drop 6
-    let mut wf := w
-    let mut prods : Array Nat := Array.replicate 320 0
-    for i' in List.range 320 do
-      if 0 < i' then
-        zf ← zf.mapM fun x => SP.extLinC 0 [(x, 1, 1)]
-        wf ← SP.extLinC 0 [(wf, 1, 1)]
-      let mut p := wf
-      for t in List.range fd.wv do
-        let f ← SP.extLinC 0 [(opr.getD t 0, 0, 1), (zf.getD t 0, 0, 1)]
-        p ← if i = 0 ∧ t = 0 then pure f else SP.extMul p f
-      prods := prods.set! i' p
-    for b in List.range 5 do
-      let inner ← (List.range 64).mapM fun a =>
-        let i' := (List.range 320).find? (fun x => x % 5 = b ∧ x % 64 = a) |>.getD 0
-        SP.extMul (sTab.getD a 0) (prods.getD i' 0)
-      let isum ← SP.extLinC 0 (inner.map fun x => (x, 0, 1))
-      let tb ← SP.extMul (tTab.getD b 0) isum
-      wsum := wsum ++ [tb]
-    if i + 1 < fd.K then w ← SP.extMul w eta
-  let wv ← SP.extLinC 0 (wsum.map fun x => (x, 0, 1))
-  let rhs ← SP.extMul fe wv
+  let fc ← addC pFC la.fe
+  let fe ← readVal one fc
+  let ws ← (List.range fd.K).mapM fun i => do
+    let wc ← addC pFC (la.w + 3 * i)
+    readVal one wc
+  let wsum ← SP.extLin 0 (ws.map fun x => (x, 0))
+  let rhs ← SP.extMul fe wsum
   let diff ← SP.extAdd c rhs
   let badS ← extNonZero diff
-  let bad ← orAll ((if ck.cols then badCols else []) ++ (if ck.sumcheck then [badS] else []))
-  SP.trapIf bad
+  SP.trapIf (if ck.sumcheck then badS else z)
   return one
 
 /-! ## 5. The statement, and the entry
@@ -818,8 +1201,8 @@ def stmtWords (fd : FdShape) (rootPos : Nat) : SP (List Nat) := do
 header, the counts the model checks (`nbase = K 2^k` and `next = 0` at stage `0`; `nbase = 0`
 later, `next` checked by the last leaf lane), the leaf chain, then the climb chain on the queue's
 `K_s` leaves; with `pow_bits = 0`, the nonce `0`. -/
-def qpEntry (ar : TxArena) (sts : List QpStage) (fd : FdShape) (powBits : Nat) (ck : QpChecks) (kk : Nat)
-    (_r : Nat) : SP Nat := do
+def qpEntry (ar : TxArena) (sts : List QpStage) (fs : FcShape) (fd : FdShape) (powBits : Nat) (ck : QpChecks)
+    (kk : Nat) (_r : Nat) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let hdr := qpHdr ar
@@ -829,11 +1212,23 @@ def qpEntry (ar : TxArena) (sts : List QpStage) (fd : FdShape) (powBits : Nat) (
   let badD ← neqWords dw sw
   let nc ← SP.const (BitVec.ofNat 64 (hdr + 4 * sts.length))
   let (nonce, pFC) ← SP.consRead one nc
-  let fieldId ← SP.const (BitVec.ofNat 64 (4 + 2 * sts.length))
-  let _ ← SP.callC one fieldId z z []
   let qOn ← SP.const (if ck.query then 1#64 else 0#64)
-  let fcwId ← SP.const (BitVec.ofNat 64 (3 + 2 * sts.length))
-  let _ ← SP.callC qOn fcwId pFC z []
+  let rb := 3 + 2 * sts.length
+  let ids ← (List.range 8).mapM fun k => SP.const (BitVec.ofNat 64 (rb + k))
+  let nA ← SP.const (BitVec.ofNat 64 (2 ^ (fs.cb + fs.lb)))
+  let nB ← SP.const (BitVec.ofNat 64 (2 ^ (fs.cb + fs.la)))
+  let _ ← SP.callC qOn (ids.getD 0 0) z nA [pFC]
+  let _ ← SP.callC qOn (ids.getD 1 0) z nB [pFC]
+  let kc ← SP.const (BitVec.ofNat 64 fd.K)
+  let pP0 ← SP.const (BitVec.ofNat 64 (fd.points.headD 0))
+  let pL0 ← SP.const (BitVec.ofNat 64 (fd.lanes.headD 0))
+  let _ ← SP.callC one (ids.getD 2 0) z kc [pP0, pL0, one, z, z, z, z, pFC]
+  let _ ← SP.callC one (ids.getD 4 0) pFC z []
+  let four ← SP.const 4#64
+  let _ ← SP.callC one (ids.getD 5 0) four z [z, z, z, z, z, pFC]
+  let nfe ← SP.const (BitVec.ofNat 64 (2 ^ (fd.fv - fd.fm)))
+  let _ ← SP.callC one (ids.getD 6 0) z nfe [z, z, z, z, z, pFC]
+  let _ ← SP.callC one (ids.getD 7 0) pFC z []
   let mut kPrev := kk
   let mut pPrev ← SP.const (BitVec.ofNat 64 ar.sCell)
   let mut pFprev := z
@@ -877,17 +1272,23 @@ def qpEntry (ar : TxArena) (sts : List QpStage) (fd : FdShape) (powBits : Nat) (
 /-- The verifier program, for row `r`: the transcript, the query phase (per stage the leaf and
 climb chains), the final codeword and the field checks; `mat` is the final codeword's layers
 between materializations. -/
-def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) (mat : Nat := 4) : SemBook :=
+def vpBook (name : String) (r : Row) (p : TxPlan) (ck : QpChecks := {}) : SemBook :=
   let sts := qpStages r p
   let tws := Dsig.Spine.BinPcsVerify.twBases r.shape.d0 (r.shape.wordVars + 1)
   let n := sts.length
+  let fs := fcShape r p
+  let fd := fdShape r p
+  let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
+  let rb := 3 + 2 * n
   { name, hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := [txEntrySrc p.lanes.length p.arena p.nq (qpEntry p.arena sts (fdShape r p) r.powBits ck),
+    srcs := [txEntrySrc p.lanes.length p.arena p.nq (qpEntry p.arena sts fs fd r.powBits ck),
         txSrc p.lanes.length p.table, qSrc p.arena p.nq] ++
       ((sts.zip (List.range n)).flatMap fun (st, s) =>
         [if s = 0 then leaf0Src p.arena tws st (n = 1) ck else leafSrc (3 + 2 * s) tws st (s + 1 = n) ck,
           climbSrc (4 + 2 * s) st ck]) ++
-      [fcwSrc (3 + 2 * n) tws (fcShape r p) mat ck, fieldSrc (4 + 2 * n) (fdShape r p) ck] }
+      [fcaSrc rb tws fs la ck, fcbSrc (rb + 1) tws fs la ck, colsSrc (rb + 2) (rb + 3) fd la ck,
+        wSrc (rb + 3) fd la ck, frobSrc (rb + 4) fd la ck, sigSrc (rb + 5) fd la ck, feSrc (rb + 6) fd la ck,
+        finSrc (rb + 7) fd la ck] }
 
 /-! ## 6. The climb on one queue is the model's multi-opening
 
@@ -1362,8 +1763,8 @@ end, and the query phase. `verify_ok_iff`: `verify` accepts exactly when all of 
 run that makes each check as the model states it accepts exactly the proofs `verify` accepts at
 the statement it exposes (`stmtDigest root claims`). That each compiled region computes the model's
 function it checks (`txSrc` the coins, a climb lane `qstep`, a leaf lane `fill`, the leaf hash and
-`foldFiber`, `fcwSrc` `finalCodeword`, `fieldSrc` `colsOk` and `sumcheckOk`, `stmtWords`
-`stmtDigest`) is a statement about the regions' `evalSrc`, not proved here; the known-answer tests
+`foldFiber`, the codeword's two chains `finalCodeword`, the claims', `W`, `frobCoeffs`, `sigma`,
+final-evaluation and end regions `colsOk` and `sumcheckOk`, `stmtWords` `stmtDigest`) is a statement about the regions' `evalSrc`, not proved here; the known-answer tests
 run it. -/
 
 open Dsig.Spine.BinPcsVerify (verify claimsBad shapeBad colsOk sumcheckOk coins queryPhase Proof
@@ -1399,6 +1800,11 @@ def encodeQpPlan (ar : TxArena) (powBits : Nat) (sts : List QpStage) : ByteArray
   let ba := [qpHdr ar, powBits, sts.length].foldl (fun ba x => pushU64 ba (BitVec.ofNat 64 x)) ByteArray.empty
   sts.foldl (fun ba st => [st.k, st.h, st.rootPos].foldl (fun ba x => pushU64 ba (BitVec.ofNat 64 x)) ba) ba
 
+/-- Every check of the field half off (the forged advice tests' book). -/
+def noAdvice : QpChecks :=
+  { fold := false, fcw := false, fci := false, comb := false, frob := false, wsum := false, sig := false,
+    fe := false, cols := false, sumcheck := false }
+
 def emitQpArtifacts (outDir : String) (only : List String := []) : IO Unit := do
   IO.FS.createDirAll outDir
   for (name, bits, t, nc) in txShapes.filter fun (n, _) => only.isEmpty || only.contains n do
@@ -1414,7 +1820,8 @@ def emitQpArtifacts (outDir : String) (only : List String := []) : IO Unit := do
         for (tag, ck) in [("noleaf", ({ leaf := false, fold := false } : QpChecks)), ("noclimb", { climb := false }),
             ("nocount", { count := false }), ("nosib", { sib := false }), ("nononce", { nonce := false }),
             ("nofcw", { fcw := false }), ("noquery", { query := false }),
-            ("noquery_nofield", { query := false, cols := false, sumcheck := false })] do
+            ("noquery_nofield", { query := false, cols := false, sumcheck := false }),
+            ("noadvice", noAdvice)] do
           IO.FS.writeBinFile s!"{outDir}/vp_{name}_{tag}.sembook" (encodeSemBook (vpBook s!"vp_{name}_{tag}" r p ck))
       if name == "c17" then
         IO.FS.writeBinFile s!"{outDir}/vp_{name}_nocount.sembook" (encodeSemBook (vpBook s!"vp_{name}_nocount" r p { count := false }))
@@ -1422,6 +1829,6 @@ def emitQpArtifacts (outDir : String) (only : List String := []) : IO Unit := do
         IO.FS.writeBinFile s!"{outDir}/vp_{name}_nofold.sembook" (encodeSemBook (vpBook s!"vp_{name}_nofold" r p { fold := false }))
       IO.println s!"VP {name}: stages {repr sts}, powBits {r.powBits}, hdr {qpHdr p.arena}"
       for rg in book.regions.drop 3 do
-        IO.println s!"  region {rg.src.name}: words={rg.circuit.numWords}, andRows={rg.circuit.andRows.length}, effects={rg.effects.length}"
+        IO.println s!"  region {rg.src.name}: words={rg.circuit.numWords}, andRows={rg.circuit.andRows.length}, effects={rg.effects.length}, slots={rg.nslot}, fieldRows={rg.bx.length}"
 
 end PanZk.Zkvm.SemVmQueryPhase
