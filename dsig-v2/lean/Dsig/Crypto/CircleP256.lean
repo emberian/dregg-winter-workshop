@@ -25,6 +25,8 @@ Formalization backing `crates/dsig-circle-p256`:
      `standard128Standalone`, `standard128Linked`) flow directly as theorem inputs into the
      formalized `[BCIKS20]` Thm 1.5 + `[CDHZ25]` QROM / ROM reduction theorems, with negative
      tightness theorems and `#guard_msgs` descriptors pinned by Rust tests.
+   * The QROM bound credits `⌊grindBits / 2⌋` grinding bits and the classical bound all of them
+     (`rbrBoundQ`, `rbrBound`), the rule the binary openings use.
 -/
 
 namespace Dsig.Crypto.CircleP256
@@ -639,9 +641,22 @@ def queryTerm (s : CircleBaseFoldSchedule) : Frac :=
 def gkrTerm (s : CircleBaseFoldSchedule) : Frac :=
   Frac.ofDiv 1024 s.fieldSize
 
-/-- Exact worst-case per-round RBR error bound across all protocol rounds. -/
+/-- Exact worst-case per-round RBR error bound across all protocol rounds, against a classical
+prover. -/
 def rbrBound (s : CircleBaseFoldSchedule) : Frac :=
   Frac.max (Frac.max s.mcaTerm s.queryTerm) s.gkrTerm
+
+/-- Query phase error against a quantum prover, `θ^queries * 2^(-⌊grindBits / 2⌋)`. Grover finds a
+nonce meeting `grindBits` bits of proof of work in about `2^(grindBits / 2)` evaluations, so
+grinding buys half its bits against a quantum adversary. The binary openings charge the same:
+`BinPcsPlan.Row.credit` (`⌊powBits / 2⌋` at `qrom128`) and `BinZkPlan.Row.qromError`. -/
+def queryTermQ (s : CircleBaseFoldSchedule) : Frac :=
+  (s.johnsonTheta ^ s.queries) * Frac.twoNeg (s.grindBits / 2)
+
+/-- Worst-case per-round RBR error bound against a quantum prover: `rbrBound` with the query term
+crediting half the grinding (`queryTermQ`). This is the error the `[CDHZ25]` QROM envelope takes. -/
+def rbrBoundQ (s : CircleBaseFoldSchedule) : Frac :=
+  Frac.max (Frac.max s.mcaTerm s.queryTermQ) s.gkrTerm
 
 /-- `[CDHZ25]` Theorems 6.10, 8.3, 11.3 multi-round QROM envelope at `t = 2^logT` with
 `digestBits`-bit TurboSHAKE256 Merkle tree (exact `slack = 1016071 / 10^6 ≥ 2^0.023`). -/
@@ -656,7 +671,8 @@ def romEnvelope (digestBits logT : Nat) (eps : Frac) : Frac :=
     + ⟨4 * (2 ^ logT) ^ 2, 2 ^ digestBits, Nat.pow_pos (by decide)⟩
 
 /-- Decidable certificate checking structural invariants, rational `sqrt(rho)` brackets,
-MDS zero-knowledge pad capacity, `[CDHZ25]` QROM bound, and `>= 128`-bit classical ROM bound. -/
+MDS zero-knowledge pad capacity, the `[CDHZ25]` QROM bound on `rbrBoundQ` (half the grinding
+credited), and the `>= 128`-bit classical ROM bound on `rbrBound` (all of it credited). -/
 def check (s : CircleBaseFoldSchedule) : Bool :=
   decide (11 ≤ s.logDeg)
     && decide (s.fold0 < s.logDeg)
@@ -669,7 +685,7 @@ def check (s : CircleBaseFoldSchedule) : Bool :=
     && decide (s.kRounds < 2 ^ 9)
     && decide (s.queries + s.kRounds ≤ 2 ^ 15)
     && decide (s.logDeg + s.logInvRate - s.fold0 ≤ 28)
-    && decide (qromEnvelope s.digestBits s.qromLogT s.kRounds s.rbrBound ≤ Frac.twoNeg s.targetBits)
+    && decide (qromEnvelope s.digestBits s.qromLogT s.kRounds s.rbrBoundQ ≤ Frac.twoNeg s.targetBits)
     && decide (romEnvelope s.digestBits s.classicalLogT s.rbrBound ≤ Frac.twoNeg 128)
 
 /-- Canonical single-line descriptor pinned verbatim by Rust tests. -/
@@ -683,7 +699,10 @@ end CircleBaseFoldSchedule
 /-- Uninterpreted protocol soundness quantities for `Circle-BaseFold + QuadGkr`. -/
 structure CircleUnmodelled where
   mca  : CircleBaseFoldSchedule → Frac
+  /-- Round-by-round soundness error against a classical prover. -/
   rbr  : CircleBaseFoldSchedule → Frac
+  /-- Round-by-round soundness error against a quantum prover (grinding by Grover search). -/
+  rbrQ : CircleBaseFoldSchedule → Frac
   qrom : CircleBaseFoldSchedule → Nat → Frac
   rom  : CircleBaseFoldSchedule → Nat → Frac
 
@@ -696,16 +715,19 @@ def CircleJohnsonHypothesis (U : CircleUnmodelled) : Prop :=
     U.mca s ≤ s.mcaTerm
 
 /-- **Named hypothesis (`Circle-BaseFold` + `QuadGkr` RBR terms):** The worst-case round-by-round
-error is bounded by the maximum of the MCA, PoW-ground query, and GKR/batching terms. -/
+error is bounded by the maximum of the MCA, PoW-ground query, and GKR/batching terms: with all
+`grindBits` credited against a classical prover (`rbrBound`), and with `⌊grindBits / 2⌋` against a
+quantum prover (`rbrBoundQ`). -/
 def CircleRbrHypothesis (U : CircleUnmodelled) : Prop :=
   ∀ s : CircleBaseFoldSchedule,
-    U.mca s ≤ s.mcaTerm → U.rbr s ≤ s.rbrBound
+    U.mca s ≤ s.mcaTerm → U.rbr s ≤ s.rbrBound ∧ U.rbrQ s ≤ s.rbrBoundQ
 
 /-- **Named hypothesis (`[CDHZ25]` Thms 6.10, 8.3, 11.3):** Compiled non-interactive QROM error at
-`t = 2^logT` queries against a `digestBits`-bit Merkle tree. -/
+`t = 2^logT` queries against a `digestBits`-bit Merkle tree, from the quantum round-by-round error
+`U.rbrQ`. -/
 def CircleQromHypothesis (U : CircleUnmodelled) : Prop :=
   ∀ (s : CircleBaseFoldSchedule) (eps : Frac),
-    U.rbr s ≤ eps → s.kRounds < 2 ^ 9 → s.queries + s.kRounds ≤ 2 ^ 15 →
+    U.rbrQ s ≤ eps → s.kRounds < 2 ^ 9 → s.queries + s.kRounds ≤ 2 ^ 15 →
     s.logDeg + s.logInvRate - s.fold0 ≤ 28 →
     U.qrom s s.qromLogT ≤ CircleBaseFoldSchedule.qromEnvelope s.digestBits s.qromLogT s.kRounds eps
 
@@ -719,7 +741,8 @@ def CircleRomHypothesis (U : CircleUnmodelled) : Prop :=
 def CircleUnmodelled.consistencyWitness : CircleUnmodelled :=
   { mca  := fun s => s.mcaTerm
     rbr  := fun s => s.rbrBound
-    qrom := fun s logT => CircleBaseFoldSchedule.qromEnvelope s.digestBits logT s.kRounds s.rbrBound
+    rbrQ := fun s => s.rbrBoundQ
+    qrom := fun s logT => CircleBaseFoldSchedule.qromEnvelope s.digestBits logT s.kRounds s.rbrBoundQ
     rom  := fun s logT => CircleBaseFoldSchedule.romEnvelope s.digestBits logT s.rbrBound }
 
 private theorem qromEnvelope_mono {d logT k : Nat} {e1 e2 : Frac} (h : e1 ≤ e2) :
@@ -758,7 +781,7 @@ theorem circle_hypotheses_consistent :
       ∧ CircleQromHypothesis .consistencyWitness
       ∧ CircleRomHypothesis .consistencyWitness :=
   ⟨fun _ _ _ _ _ => Frac.le_refl _,
-   fun _ _ => Frac.le_refl _,
+   fun _ _ => ⟨Frac.le_refl _, Frac.le_refl _⟩,
    fun _ _ hrbr _ _ _ => qromEnvelope_mono hrbr,
    fun _ _ hrbr => romEnvelope_mono hrbr⟩
 
@@ -774,8 +797,8 @@ theorem circleBaseFold_qrom_sound
   simp only [CircleBaseFoldSchedule.check, Bool.and_eq_true, decide_eq_true_eq] at h_ok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, hk⟩, hqk⟩, hdep⟩, hqrom⟩, _⟩ := h_ok
   have hmca := hJ s hm hlo hhi hth
-  have hrbr := hR s hmca
-  exact Frac.le_trans (hQ s s.rbrBound hrbr hk hqk hdep) hqrom
+  have hrbr := (hR s hmca).2
+  exact Frac.le_trans (hQ s s.rbrBoundQ hrbr hk hqk hdep) hqrom
 
 /-- **Generic Circle-BaseFold classical ROM soundness theorem** (`≤ 2^-128`). -/
 theorem circleBaseFold_classical_sound
@@ -789,7 +812,7 @@ theorem circleBaseFold_classical_sound
   simp only [CircleBaseFoldSchedule.check, Bool.and_eq_true, decide_eq_true_eq] at h_ok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hm⟩, _⟩, hlo⟩, hhi⟩, hth⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hrom⟩ := h_ok
   have hmca := hJ s hm hlo hhi hth
-  have hrbr := hR s hmca
+  have hrbr := (hR s hmca).1
   exact Frac.le_trans (hC s s.rbrBound hrbr) hrom
 
 /-! ### Deployed Schedules (Mirrored Verbatim from `crates/dsig-circle-p256/src/basefold.rs`) -/
@@ -805,13 +828,13 @@ def everyday80Linked : CircleBaseFoldSchedule :=
 
 def standard128Standalone : CircleBaseFoldSchedule :=
   { name := "standard128-standalone", profileTag := 1, logDeg := 12, logInvRate := 5, fold0 := 3,
-    queries := 100, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 12,
+    queries := 104, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 12,
     qromLogT := 64, targetBits := 128, classicalLogT := 64, kRounds := 40,
     sLoNum := 176776, sLoDen := 1000000, sHiNum := 176777, sHiDen := 1000000 }
 
 def standard128Linked : CircleBaseFoldSchedule :=
   { name := "standard128-linked", profileTag := 1, logDeg := 13, logInvRate := 6, fold0 := 4,
-    queries := 83, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 12,
+    queries := 87, grindBits := 22, digestBits := 400, saltBits := 256, extDeg := 2, listM := 12,
     qromLogT := 64, targetBits := 128, classicalLogT := 64, kRounds := 60,
     sLoNum := 1, sLoDen := 8, sHiNum := 1, sHiDen := 8 }
 
@@ -861,12 +884,32 @@ theorem standard128Linked_qrom_sound (U : CircleUnmodelled)
 
 set_option exponentiation.threshold 2048 in
 theorem standard128Standalone_one_fewer_query_fails :
-    ({ standard128Standalone with queries := 99 } : CircleBaseFoldSchedule).check = false := by
+    ({ standard128Standalone with queries := 103 } : CircleBaseFoldSchedule).check = false := by
   decide +kernel
 
 set_option exponentiation.threshold 2048 in
 theorem standard128Linked_one_fewer_query_fails :
-    ({ standard128Linked with queries := 82 } : CircleBaseFoldSchedule).check = false := by
+    ({ standard128Linked with queries := 86 } : CircleBaseFoldSchedule).check = false := by
+  decide +kernel
+
+set_option exponentiation.threshold 2048 in
+/-- The `Standard128` counts shipped before the QROM bound credited half the grinding (100
+standalone, 83 linked) miss it now (118.8 QROM bits each). -/
+theorem standard128_old_counts_fail :
+    ({ standard128Standalone with queries := 100 } : CircleBaseFoldSchedule).check = false ∧
+    ({ standard128Linked with queries := 83 } : CircleBaseFoldSchedule).check = false := by
+  decide +kernel
+
+set_option exponentiation.threshold 2048 in
+/-- Crediting all 22 grinding bits against the quantum adversary, those counts passed the QROM
+envelope (129.8 bits): their error was the crediting, not the arithmetic. -/
+theorem standard128_old_counts_passed_with_full_credit :
+    CircleBaseFoldSchedule.qromEnvelope 400 64 40
+        ({ standard128Standalone with queries := 100 } : CircleBaseFoldSchedule).rbrBound
+      ≤ Frac.twoNeg 128 ∧
+    CircleBaseFoldSchedule.qromEnvelope 400 64 60
+        ({ standard128Linked with queries := 83 } : CircleBaseFoldSchedule).rbrBound
+      ≤ Frac.twoNeg 128 := by
   decide +kernel
 
 set_option exponentiation.threshold 2048 in
@@ -879,8 +922,8 @@ theorem everyday80_fails_as_qrom128 :
 /--
 info: circle-p256 name=everyday80-standalone profile=0 log_deg=12 log_inv_rate=5 fold0=3 queries=73 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=8 qrom_log_t=40 target_bits=80
 circle-p256 name=everyday80-linked profile=0 log_deg=12 log_inv_rate=5 fold0=3 queries=73 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=8 qrom_log_t=40 target_bits=80
-circle-p256 name=standard128-standalone profile=1 log_deg=12 log_inv_rate=5 fold0=3 queries=100 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
-circle-p256 name=standard128-linked profile=1 log_deg=13 log_inv_rate=6 fold0=4 queries=83 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
+circle-p256 name=standard128-standalone profile=1 log_deg=12 log_inv_rate=5 fold0=3 queries=104 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
+circle-p256 name=standard128-linked profile=1 log_deg=13 log_inv_rate=6 fold0=4 queries=87 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=12 qrom_log_t=64 target_bits=128
 -/
 #guard_msgs in
 #eval IO.println (String.intercalate "\n" (deployedSchedules.map CircleBaseFoldSchedule.descriptor))

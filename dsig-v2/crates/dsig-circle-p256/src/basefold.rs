@@ -12,11 +12,17 @@
 //!     refereed `[BCIKS20]` Thm 1.5 Johnson bound (`m = 8`, `rho = 1/32`, `grind = 20`, `q = 73`).
 //!   - [`CircleP256Profile::Standard128`]: `>= 128`-bit QROM (`[CDHZ25]` at `t = 2^64`), `50 B`
 //!     TurboSHAKE256 digests, `Fp256Ext2` (`|E| ≈ 2^512`) challenges, refereed `[BCIKS20]` Thm 1.5
-//!     Johnson bound (`m = 12`, `rho = 1/32`, `grind = 22`, `q = 100`, MCA `<= 2^-447`).
-//! * **Unconditional statistical hiding:** The lowest `PAD_SLOTS = 1024` coefficients of `f_0`
-//!   live in the Riemann–Roch MDS subspace `L_1024(C)` (isomorphic to RS by HLP24 Thm 2), masking
-//!   all `<= 800` opened base symbols plus the `fold0` sumcheck rounds; the independent degree-
-//!   `2^(log_deg - fold0)` polynomial `R` masks the revealed folded polynomial `g = Fold_r(f_0) + beta * R`.
+//!     Johnson bound (`m = 12`, `rho = 1/32`, `grind = 22`, `q = 104`, MCA `<= 2^-446.6`).
+//!   - The QROM figures credit half the grinding bits (Grover), the classical ones all of them, the
+//!     rule the binary openings use (`lean/Dsig/ConcreteSecurity/BinZkPlan.lean`). They are this
+//!     opening's own soundness: P-256 ECDSA itself is classical, and a quantum adversary recovers
+//!     the signing key, so the QROM figure adds no post-quantum security to what the signature
+//!     vouches for.
+//! * **Unconditional statistical hiding:** The lowest [`CircleBaseFoldParams::pad_slots`]
+//!   (`queries * 2^fold0 + 32`, rounded up to even) coefficients of `f_0` are uniform pads in the
+//!   Riemann–Roch MDS subspace (isomorphic to RS by HLP24 Thm 2), masking every opened base symbol
+//!   plus the `fold0` sumcheck rounds; the independent degree-`2^(log_deg - fold0)` polynomial `R`
+//!   masks the revealed folded polynomial `g = Fold_r(f_0) + beta * R`.
 
 use std::collections::BTreeSet;
 
@@ -29,9 +35,8 @@ use dsig_field::Transcript;
 use crate::circle::{CircleDomain, cached_domain, fold_scalar_in_place};
 use crate::fp256::{CircleScalar, Fp256};
 
-/// Number of low-degree uniform `Fp256` pad slots reserved in `f_0[0..PAD_SLOTS]` for
-/// unconditional MDS zero-knowledge (`832 = 2 * 416` is an exact Riemann–Roch dimension `L_832(C)`
-/// exceeding `8 * 100 + 16 = 816` opened symbols + sumcheck views).
+/// Pad slots of the unit tests' fixed toy layouts (`quad_gkr`, `mac_link` tests). Deployed layouts
+/// reserve [`CircleBaseFoldParams::pad_slots`], which grows with the query count.
 pub const PAD_SLOTS: usize = 832;
 
 const LEAF_PREFIX: u8 = 0x00;
@@ -98,7 +103,7 @@ impl CircleBaseFoldParams {
                 log_deg,
                 log_inv_rate: 5, // rho = 1/32
                 fold0: 3,        // 8-point base fibers
-                queries: 73,     // 73 * 2.4126 + 20 = 196.1 RBR bits (>= 103b QROM@2^40, >= 128b classical)
+                queries: 73,     // RBR 194.5 bits (MCA-capped; 186.1 with grind/2): 97.8b QROM@2^40, 133.2b classical@2^60
                 grind_bits: 20,
                 digest_bytes: 32,
                 salt_bytes: 16,
@@ -111,7 +116,7 @@ impl CircleBaseFoldParams {
                         log_deg,
                         log_inv_rate: 6, // rho = 1/64
                         fold0: 4,        // 16-point fibers, 512 final_g coeffs
-                        queries: 83,     // 83 * 2.941 + 22 = 266.1 RBR bits (>= 128.1b QROM@2^64)
+                        queries: 87,     // 87 * 2.941 + 22/2 = 266.9 RBR bits: 130.5b QROM@2^64 (86 misses)
                         grind_bits: 22,
                         digest_bytes: 50,
                         salt_bytes: 32,
@@ -123,7 +128,7 @@ impl CircleBaseFoldParams {
                         log_deg,
                         log_inv_rate: 5, // rho = 1/32
                         fold0: 3,        // 8-point base fibers
-                        queries: 100,    // 100 * 2.441 + 22 = 266.1 RBR bits (>= 128.1b QROM@2^64)
+                        queries: 104,    // 104 * 2.441 + 22/2 = 264.9 RBR bits: 128.5b QROM@2^64 (103 misses)
                         grind_bits: 22,
                         digest_bytes: 50,
                         salt_bytes: 32,
