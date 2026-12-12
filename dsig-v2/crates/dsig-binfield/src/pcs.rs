@@ -131,6 +131,10 @@ pub struct BinPcsParams {
     pub queries: usize,
     pub target: BinTarget,
     pub pow_bits: u32,
+    /// The code's evaluation domain is `domain_offset + span(1, X, .., X^(d0 - 1))`, `d0 =
+    /// word_vars + log_inv_rate`: `0` is the subspace itself, and any other value has a bit at
+    /// `d0` or above ([`Self::on_coset`]). [`Self::descriptor`] binds it when it is not zero.
+    pub domain_offset: u64,
     /// The query agreement `theta = agreement / 2^AGREEMENT_BITS` and the interpolation pair
     /// `(mca_m, mca_d)` of `[CWYZ26]` Theorem 4.10 the accounting holds every fold to
     /// ([`accounting::proximity`]). They do not reach the wire.
@@ -307,6 +311,7 @@ impl BinPcsParams {
             queries,
             target,
             pow_bits,
+            domain_offset: 0,
             agreement: prox.agreement,
             mca_m: prox.m,
             mca_d: prox.big_d,
@@ -374,7 +379,7 @@ impl BinPcsParams {
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
-            return Self::from_row(row);
+            return Self::from_row(row)?.on_coset(self.domain_offset);
         }
         Self::new_with_schedule(
             self.bit_vars,
@@ -383,7 +388,29 @@ impl BinPcsParams {
             self.final_vars,
             self.target,
             self.pow_bits,
-        )
+        )?
+        .on_coset(self.domain_offset)
+    }
+
+    /// These parameters with the code evaluated on the coset `offset + span(1, X, .., X^(d0 - 1))`
+    /// (`offset` an element of `GF(2^64)` in the polynomial basis), `0` for the subspace. A
+    /// nonzero offset must have a bit at `d0` or above: then no point of the domain lies in
+    /// `span(1, .., X^(d0 - 1))`, so none of a point's first `d0` normalized coordinates
+    /// `What_t` is `0` or `1`. The code is a Reed-Solomon code of the same length and dimension
+    /// on another evaluation set; the proximity analysis takes those two numbers only
+    /// ([`accounting::proximity`]), so the query count and the levels are the subspace's. The
+    /// sum-check, the messages and the proof's size do not depend on the offset.
+    pub fn on_coset(mut self, offset: u64) -> Result<Self, BinPcsError> {
+        if offset != 0 && offset >> (self.word_vars + self.log_inv_rate) == 0 {
+            return Err(BinPcsError::Size);
+        }
+        self.domain_offset = offset;
+        Ok(self)
+    }
+
+    /// The evaluation domain's bases and offsets for `max_steps` steps ([`Subspaces`]).
+    pub fn subspaces(&self, max_steps: usize) -> Subspaces {
+        Subspaces::on_coset(self.word_vars + self.log_inv_rate, max_steps, GF2_64(self.domain_offset))
     }
 
     /// The challenge rounds `k` the QROM envelope charges: the two challenges `eta, alpha`, one per
@@ -464,7 +491,8 @@ impl BinPcsParams {
     }
 
     /// Every integer of the shape, for binding into a transcript: size, rate, first fold, query
-    /// count, target, grinding bits, final size and the schedule.
+    /// count, target, grinding bits, final size and the schedule, and then the domain offset when
+    /// the domain is a coset (the schedule's length is in the bytes, so the two forms never meet).
     pub fn descriptor(&self) -> Vec<u8> {
         let mut out = b"dsig-binpcs/v3".to_vec();
         for x in [self.bit_vars, self.log_inv_rate, self.fold, self.queries, self.target.transcript_tag() as usize] {
@@ -475,6 +503,10 @@ impl BinPcsParams {
         out.extend_from_slice(&(self.fold_schedule.len() as u64).to_le_bytes());
         for &k in &self.fold_schedule {
             out.extend_from_slice(&(k as u64).to_le_bytes());
+        }
+        if self.domain_offset != 0 {
+            out.extend_from_slice(b"/coset");
+            out.extend_from_slice(&self.domain_offset.to_le_bytes());
         }
         out
     }
@@ -487,16 +519,29 @@ impl BinPcsParams {
 /// ([`Self::point`]). The leading basis element before normalization, `b^(s+1)_0`, is
 /// `a_s = W_(s+1)(v_(s+1)) / W_s(v_s)^2`, the constant of `What_s^2 = a_s What_(s+1) + What_s` that
 /// multiplication by `Y` needs ([`Self::times_y_scales`]).
+///
+/// On a coset `c + U^(0)` ([`Self::on_coset`]) every step's coordinates are shifted by that
+/// step's image of `c`, `offsets[s] = What_s(c)`: the maps between steps are `F_2`-linear, so
+/// [`Self::twiddle`] and [`Self::point`] are affine in the index. The polynomials `What_s` and
+/// the constants `a_s` are those of the subspace.
 pub struct Subspaces {
     twiddle_basis: Vec<Vec<GF2_64>>,
     leading: Vec<GF2_64>,
+    offsets: Vec<GF2_64>,
 }
 
 impl Subspaces {
     pub fn new(d: usize, max_steps: usize) -> Self {
+        Self::on_coset(d, max_steps, GF2_64::ZERO)
+    }
+
+    /// The domain `offset + span(1, X, .., X^(d - 1))`: [`Self::new`] at offset zero.
+    pub fn on_coset(d: usize, max_steps: usize, offset: GF2_64) -> Self {
         let mut basis: Vec<GF2_64> = (0..d).map(|i| GF2_64(1u64 << i)).collect();
         let mut twiddle_basis = Vec::with_capacity(max_steps);
         let mut leading = Vec::with_capacity(max_steps);
+        let mut offsets = Vec::with_capacity(max_steps);
+        let mut shift = offset;
         for _ in 0..max_steps {
             leading.push(basis[0]);
             let g0_inv = basis[0].inverse();
@@ -504,8 +549,11 @@ impl Subspaces {
             let next: Vec<GF2_64> = tw.iter().map(|&w| w.square() ^ w).collect();
             twiddle_basis.push(tw);
             basis = next;
+            let o = shift * g0_inv;
+            offsets.push(o);
+            shift = o.square() ^ o;
         }
-        Self { twiddle_basis, leading }
+        Self { twiddle_basis, leading, offsets }
     }
 
     #[inline(always)]
@@ -516,7 +564,7 @@ impl Subspaces {
     #[inline(always)]
     pub fn twiddle(&self, step: usize, mut j: usize) -> GF2_64 {
         let tw = &self.twiddle_basis[step];
-        let mut acc = GF2_64::ZERO;
+        let mut acc = self.offsets[step];
         while j != 0 {
             let i = j.trailing_zeros() as usize;
             acc ^= tw[i];
@@ -544,10 +592,12 @@ impl Subspaces {
         out
     }
 
-    /// Four 256-entry byte lookup tables for `twiddle(step, j)` (`j < 2^32`).
+    /// Four 256-entry byte lookup tables for `twiddle(step, j)` (`j < 2^32`); the step's offset
+    /// is in every entry of the first.
     fn byte_luts(&self, step: usize) -> [[GF2_64; 256]; 4] {
         let tw = &self.twiddle_basis[step];
         let mut lut = [[GF2_64::ZERO; 256]; 4];
+        lut[0][0] = self.offsets[step];
         for b in 0..4 {
             for m in 1usize..256 {
                 let bit = m.trailing_zeros() as usize;
@@ -1117,7 +1167,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     let coeffs_rev = bit_reversed(&coeffs);
     trace.lap(format_args!("commit: bit-reversed"));
     let d0 = params.word_vars + params.log_inv_rate;
-    let subs = Subspaces::new(d0, params.word_vars);
+    let subs = params.subspaces(params.word_vars);
     let code0 = additive_fft(&coeffs_rev, d0, &subs);
     drop(coeffs_rev);
     trace.lap(format_args!("commit: additive fft to 2^{d0}"));
@@ -1359,13 +1409,122 @@ pub(crate) fn ring_tensor(r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -
     acc
 }
 
+/// A claim on the committed words themselves, proved in the opening's one sum-check beside the
+/// evaluation claims ([`open_with_words`], [`verify_with_words`]):
+/// `sum_j weight_j P(word_j) = value`, the word `P(word_j)` read in `GF(2^64)` inside the
+/// challenge field. An index may repeat; its weights add.
+///
+/// With `K` evaluation claims it enters at `eta^K`: the sum-check's weight becomes
+/// `W + eta^K V` and its sum `sigma + eta^K value`, `V` the claim's weights on the cube. A false
+/// word claim or a false lane value survives `eta` with probability at most `K / 2^320` (the
+/// lanes' errors are polynomials of degree below `K` in `eta` and the word claim's error has
+/// the coefficient of `eta^K`), which is the batching term of `K + 1` evaluation claims; so
+/// `K + 1 <= MAX_CLAIMS` and the accounting's charge at [`MAX_CLAIMS`] covers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordClaim {
+    pub terms: Vec<(usize, BinExt)>,
+    pub value: BinExt,
+}
+
+/// The most distinct index bits the terms of a [`WordClaim`] may use between them: the prover
+/// keeps the claim's weight on that subcube ([`WordDual`], `40 B` an entry).
+pub const WORD_CLAIM_INDEX_BITS: u32 = 22;
+
+impl WordClaim {
+    /// `V~(r) = sum_j weight_j eq(r, word_j)`, the multilinear extension of the weights at `r`:
+    /// one product a node of the indices' binary trie.
+    pub fn mle(&self, r: &[BinExt]) -> BinExt {
+        fn go(terms: &[(usize, BinExt)], bits: usize, r: &[BinExt]) -> BinExt {
+            if terms.is_empty() {
+                return BinExt::ZERO;
+            }
+            if bits == 0 {
+                return terms.iter().fold(BinExt::ZERO, |acc, &(_, w)| acc ^ w);
+            }
+            let split = terms.partition_point(|&(i, _)| (i >> (bits - 1)) & 1 == 0);
+            let (lo, hi) = (go(&terms[..split], bits - 1, r), go(&terms[split..], bits - 1, r));
+            lo ^ (r[bits - 1] * (lo ^ hi))
+        }
+        let mut terms = self.terms.clone();
+        terms.sort_unstable_by_key(|&(i, _)| i);
+        go(&terms, r.len(), r)
+    }
+
+    /// The union of the indices' bits.
+    fn index_mask(&self) -> usize {
+        self.terms.iter().fold(0, |m, &(i, _)| m | i)
+    }
+
+    fn dual(&self, scale: BinExt) -> WordDual {
+        let mask = self.index_mask();
+        let mut values = vec![BinExt::ZERO; 1 << mask.count_ones()];
+        for &(i, w) in &self.terms {
+            values[extract_bits(i, mask)] ^= w;
+        }
+        let mut half = 1usize;
+        while half < values.len() {
+            for blk in values.chunks_exact_mut(half << 1) {
+                let (lo, hi) = blk.split_at_mut(half);
+                lo.iter_mut().zip(hi.iter()).for_each(|(a, b)| *a ^= *b);
+            }
+            half <<= 1;
+        }
+        values.iter_mut().for_each(|v| *v = scale * *v);
+        WordDual { mask, values }
+    }
+}
+
+/// The bits of `x` at the set bits of `mask`, packed to the low end in order.
+fn extract_bits(x: usize, mut mask: usize) -> usize {
+    let (mut out, mut k) = (0usize, 0u32);
+    while mask != 0 {
+        out |= ((x >> mask.trailing_zeros()) & 1) << k;
+        k += 1;
+        mask &= mask - 1;
+    }
+    out
+}
+
+/// A [`WordClaim`]'s weight in the dual of the novel basis, as the ring-switching weight is kept
+/// (`V^(c) = sum_(y >= c) V(y)`, the Möbius transpose), times a scale. It is zero off the
+/// submasks `c` of the union `mask` of the claim's indices; `values[i]` is its value at the
+/// `i`-th submask in increasing order.
+struct WordDual {
+    mask: usize,
+    values: Vec<BinExt>,
+}
+
+impl WordDual {
+    /// Add the entries `at .. at + block.len()` (an aligned power-of-two block) to `block`.
+    fn add_to_block(&self, at: usize, block: &mut [BinExt]) {
+        if at & !self.mask != 0 {
+            return;
+        }
+        let low = self.mask & (block.len() - 1);
+        let base = extract_bits(at, self.mask);
+        let mut sub = 0usize;
+        for i in 0..1usize << low.count_ones() {
+            block[sub] ^= self.values[base | i];
+            sub = sub.wrapping_sub(low) & low;
+        }
+    }
+}
+
 fn bind_pcs_statement(
     params: &BinPcsParams,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
     if claims.is_empty() || claims.len() > 1024 || claims.iter().any(|(z, _)| z.len() != params.bit_vars) {
+        return Err(BinPcsError::Claims);
+    }
+    if let Some(wc) = words
+        && (claims.len() >= MAX_CLAIMS
+            || wc.terms.iter().any(|&(i, _)| i >> params.word_vars != 0)
+            || wc.index_mask().count_ones() > WORD_CLAIM_INDEX_BITS)
+    {
         return Err(BinPcsError::Claims);
     }
     t.absorb(b"binpcs/params", &params.descriptor());
@@ -1374,6 +1533,16 @@ fn bind_pcs_statement(
     for (z, v) in claims {
         t.absorb_ext(b"binpcs/point", z);
         t.absorb_ext(b"binpcs/value", &[*v]);
+    }
+    if let Some(wc) = words {
+        let mut terms = Vec::with_capacity(wc.terms.len() * (8 + BIN_EXT_BYTES));
+        for (i, w) in &wc.terms {
+            terms.extend_from_slice(&(*i as u64).to_le_bytes());
+            terms.extend_from_slice(&w.to_bytes());
+        }
+        t.absorb(b"binpcs/word_claim", &(wc.terms.len() as u64).to_le_bytes());
+        t.absorb(b"binpcs/word_terms", &terms);
+        t.absorb_ext(b"binpcs/word_value", &[wc.value]);
     }
     Ok(())
 }
@@ -1477,8 +1646,15 @@ fn block_message(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>, first_t:
 /// The first round of the opening's sum-check, in one pass that also writes the weight: block by
 /// block, `w = phi_alpha(sum_i eta^i z_i^c)` from the claims' factored monomial tables `monos`
 /// (`(z_i^c, eta^i)`, [`StreamingEq::new_monomial`]) and its message on the committed coefficients
-/// `coeffs` at the `times_y` scales `scales` ([`coeff_message_gf64`]).
-fn first_round(coeffs: &[GF2_64], monos: &[(StreamingEq, BinExt)], phi: &PhiLut, scales: &[GF2_64]) -> (Vec<BinExt>, RoundMessage) {
+/// `coeffs` at the `times_y` scales `scales` ([`coeff_message_gf64`]). `extra` is a word claim's
+/// weight, added to `w` ([`WordDual`]).
+fn first_round(
+    coeffs: &[GF2_64],
+    monos: &[(StreamingEq, BinExt)],
+    phi: &PhiLut,
+    scales: &[GF2_64],
+    extra: Option<&WordDual>,
+) -> (Vec<BinExt>, RoundMessage) {
     let n = coeffs.len();
     let len = (2 * FOLD_BLOCK).min(n);
     dsig_field::traffic::stream(core::mem::size_of_val(coeffs), n * core::mem::size_of::<BinExt>());
@@ -1503,6 +1679,9 @@ fn first_round(coeffs: &[GF2_64], monos: &[(StreamingEq, BinExt)], phi: &PhiLut,
             }
             wb.fill(BinExt::ZERO);
             phi.apply_xor_slice(&u, &mut wb);
+            if let Some(extra) = extra {
+                extra.add_to_block(at, &mut wb);
+            }
             // SAFETY: block `blk` alone writes entries `at .. at + len < n` of `w`.
             unsafe { out.put(at, &wb) };
             let part = coeff_message_gf64(coeffs, at / 2, &wb, scales);
@@ -1767,7 +1946,41 @@ pub fn open(
     claims: &[(Vec<BinExt>, BinExt)],
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
-    open_inner(params, state, claims, OpenPow::Internal, None, t).map(|(p, _)| p)
+    open_inner(params, state, claims, None, OpenPow::Internal, None, t).map(|(p, _)| p)
+}
+
+/// [`open`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
+pub fn open_with_words(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: &WordClaim,
+    t: &mut BinTranscript,
+) -> Result<BinPcsProof, BinPcsError> {
+    open_inner(params, state, claims, Some(words), OpenPow::Internal, None, t).map(|(p, _)| p)
+}
+
+/// The verifier's coins of an opening as its prover drew them: the claim-batching `eta`, the
+/// ring-switching `alpha`, every fold round's `(alpha, beta)` and the opened stage-0 fiber
+/// indices (sorted, distinct). For a prover-side check of what the opening shows
+/// ([`uniform::UniformPlan::general_position`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpeningCoins {
+    pub eta: BinExt,
+    pub ring_alpha: BinExt,
+    pub folds: Vec<(BinExt, BinExt)>,
+    pub queries: Vec<usize>,
+}
+
+/// [`open`] with an optional word claim, returning the coins it drew beside the proof.
+pub fn open_with_coins(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
+    t: &mut BinTranscript,
+) -> Result<(BinPcsProof, OpeningCoins), BinPcsError> {
+    open_inner_internal(params, state, claims, words, None, t).map(|(p, _, coins)| (p, coins))
 }
 
 /// Open `claims` against `state`, also extracting each stage's `2^min(canopy_depth, height)`
@@ -1779,7 +1992,7 @@ pub fn open_with_canopy(
     canopy_depth: usize,
     t: &mut BinTranscript,
 ) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
-    open_inner(params, state, claims, OpenPow::Internal, Some(canopy_depth), t)
+    open_inner(params, state, claims, None, OpenPow::Internal, Some(canopy_depth), t)
 }
 
 /// Open `claims` against `state` using an external consensus PoW header/nonce (`external_pow`)
@@ -1792,7 +2005,7 @@ pub fn open_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<BinPcsProof, BinPcsError> {
-    open_inner(params, state, claims, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
+    open_inner(params, state, claims, None, OpenPow::External(external_pow), None, t).map(|(p, _)| p)
 }
 
 /// Open `claims` with an external consensus-PoW mining callback invoked on the exact pre-query
@@ -1804,13 +2017,14 @@ pub fn open_with_external_pow_miner(
     t: &mut BinTranscript,
     mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
 ) -> Result<(BinPcsProof, Vec<u8>), BinPcsError> {
-    open_inner_with_miner(params, state, claims, None, t, mine).map(|(p, ext, _)| (p, ext))
+    open_inner_with_miner(params, state, claims, None, None, t, mine).map(|(p, ext, _)| (p, ext))
 }
 
 fn open_inner(
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     pow_mode: OpenPow<'_>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
@@ -1822,9 +2036,9 @@ fn open_inner(
     let use_external = fixed.is_some();
     if use_external {
         let ext = fixed.take().unwrap();
-        open_inner_with_miner(params, state, claims, canopy_depth, t, |_| ext).map(|(p, _, c)| (p, c))
+        open_inner_with_miner(params, state, claims, words, canopy_depth, t, |_| ext).map(|(p, _, c)| (p, c))
     } else {
-        open_inner_internal(params, state, claims, canopy_depth, t)
+        open_inner_internal(params, state, claims, words, canopy_depth, t).map(|(p, c, _)| (p, c))
     }
 }
 
@@ -1832,10 +2046,11 @@ fn open_inner_internal(
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
-) -> Result<(BinPcsProof, Vec<Vec<Digest>>), BinPcsError> {
-    open_pre_and_post(params, state, claims, canopy_depth, t, |t_pre, pow_bits| {
+) -> Result<(BinPcsProof, Vec<Vec<Digest>>, OpeningCoins), BinPcsError> {
+    open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits > 0 {
             let nonce = t_pre.inner().find_pow_nonce(b"binpcs/pow", pow_bits, None);
             t_pre.absorb(b"binpcs/pow", &nonce.to_le_bytes());
@@ -1848,19 +2063,20 @@ fn open_inner_internal(
             Ok((0, Vec::new()))
         }
     })
-    .map(|(p, _, c)| (p, c))
+    .map(|(p, _, c, coins)| (p, c, coins))
 }
 
 fn open_inner_with_miner(
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
     mine: impl FnOnce(&BinTranscript) -> Vec<u8>,
 ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>), BinPcsError> {
     let mut mine_opt = Some(mine);
-    open_pre_and_post(params, state, claims, canopy_depth, t, |t_pre, pow_bits| {
+    open_pre_and_post(params, state, claims, words, canopy_depth, t, |t_pre, pow_bits| {
         if pow_bits == 0 {
             return Err(BinPcsError::Shape);
         }
@@ -1872,21 +2088,23 @@ fn open_inner_with_miner(
         }
         Ok((0, ext))
     })
+    .map(|(p, ext, c, _)| (p, ext, c))
 }
 
 fn open_pre_and_post(
     params: &BinPcsParams,
     state: &BinProverState,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     canopy_depth: Option<usize>,
     t: &mut BinTranscript,
     mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
-) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>), BinPcsError> {
+) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<Digest>>, OpeningCoins), BinPcsError> {
     if *params != state.params {
         return Err(BinPcsError::Shape);
     }
     let mut trace = PhaseTrace::start();
-    bind_pcs_statement(params, &state.commitment, claims, t)?;
+    bind_pcs_statement(params, &state.commitment, claims, words, t)?;
     let n_words = 1usize << params.word_vars;
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from
@@ -1901,6 +2119,7 @@ fn open_pre_and_post(
 
     let eta = t.challenge_ext();
     let alpha = t.challenge_ext();
+    let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::with_capacity(params.total_folds()), queries: Vec::new() };
     let pows = powers_alpha(alpha);
     let phi = PhiLut::new(&pows);
 
@@ -1926,6 +2145,11 @@ fn open_pre_and_post(
         }
         sigma ^= pows[k].mul_gf64(GF2_64(ck));
     }
+    // A word claim enters at `eta^K`: its value here, its weight in the first round's pass.
+    let word_dual = words.map(|wc| {
+        sigma ^= cur_eta * wc.value;
+        wc.dual(cur_eta)
+    });
 
     // The ring-switching weight in the dual of the novel basis:
     // `W^(c) = phi_alpha(sum_i eta^i z^(i)_hi^c)`, the Möbius transpose of
@@ -1947,14 +2171,14 @@ fn open_pre_and_post(
     //    round's message are one pass over the tables ([`fold_round`]); a message does not depend
     //    on the code folds or the trees, only its place in the transcript does.
     let d0 = params.word_vars + params.log_inv_rate;
-    let subs = Subspaces::new(d0, params.word_vars + 1);
+    let subs = params.subspaces(params.word_vars + 1);
     let total_folds = params.total_folds();
     assert!(total_folds >= 1, "the opening folds at least once");
     // `Y` is the coordinate of the step the fold lands on, on `2^m` coefficients, `m = word_vars - step - 1`.
     let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
     let mut scales = scales_at(0);
-    let (mut w_table, mut msg) = first_round(coeffs, &monos, &phi, &scales);
-    drop(monos);
+    let (mut w_table, mut msg) = first_round(coeffs, &monos, &phi, &scales, word_dual.as_ref());
+    drop((monos, word_dual));
     trace.lap(format_args!("open: the ring-switching weight and the first message"));
     let mut claim = sigma;
     let mut sumcheck = Vec::with_capacity(params.word_vars);
@@ -1978,6 +2202,7 @@ fn open_pre_and_post(
             fold_terms.push(e);
             let (alpha, beta) = fold_challenge(t, &mut claim, c, e);
             stage_coins.push((alpha, beta));
+            coins.folds.push((alpha, beta));
             let top = if step == 0 { BinExt::from_gf64(coeffs[coeffs.len() - 1]) } else { p_cur[p_cur.len() - 1] };
             high ^= beta * top.mul_gf64(scales[m]);
             let next_scales = (step + 1 < total_folds).then(|| scales_at(step + 1));
@@ -2041,6 +2266,7 @@ fn open_pre_and_post(
     let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
     queries.sort_unstable();
     queries.dedup();
+    coins.queries.clone_from(&queries);
 
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     // Stage 0 opening (`GF2_64` fibers).
@@ -2075,6 +2301,7 @@ fn open_pre_and_post(
         BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce },
         ext_pow,
         canopies,
+        coins,
     ))
 }
 
@@ -2086,7 +2313,19 @@ pub fn verify(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(params, commitment, claims, proof, None, t)
+    verify_inner(params, commitment, claims, None, proof, None, t)
+}
+
+/// [`verify`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
+pub fn verify_with_words(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    claims: &[(Vec<BinExt>, BinExt)],
+    words: &WordClaim,
+    proof: &BinPcsProof,
+    t: &mut BinTranscript,
+) -> Result<(), BinPcsError> {
+    verify_inner(params, commitment, claims, Some(words), proof, None, t)
 }
 
 /// Verify `proof` for `claims` against `commitment` with an external consensus PoW header/nonce
@@ -2099,13 +2338,14 @@ pub fn verify_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(params, commitment, claims, proof, Some(external_pow), t)
+    verify_inner(params, commitment, claims, None, proof, Some(external_pow), t)
 }
 
 fn verify_inner(
     params: &BinPcsParams,
     commitment: &BinCommitment,
     claims: &[(Vec<BinExt>, BinExt)],
+    words: Option<&WordClaim>,
     proof: &BinPcsProof,
     external_pow: Option<&[u8]>,
     t: &mut BinTranscript,
@@ -2114,7 +2354,7 @@ fn verify_inner(
     if *params != canonical {
         return Err(BinPcsError::Shape);
     }
-    bind_pcs_statement(params, commitment, claims, t)?;
+    bind_pcs_statement(params, commitment, claims, words, t)?;
     let total_folds = params.word_vars - params.final_vars;
     let n_stages = params.fold_schedule.len();
     if proof.lane_evals.len() != claims.len()
@@ -2159,6 +2399,9 @@ fn verify_inner(
         }
         sigma ^= pows[k].mul_gf64(GF2_64(ck));
     }
+    if let Some(wc) = words {
+        sigma ^= cur_eta * wc.value;
+    }
 
     // Replay the sum-check: its first `total_folds` rounds draw the fold challenges `(alpha, beta)`,
     // an inner root after every stage but the last, then the final polynomial and the last
@@ -2195,6 +2438,9 @@ fn verify_inner(
     for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
         w_eval ^= frob.eval(&r_prime, &z[6..], ep);
     }
+    if let Some(wc) = words {
+        w_eval ^= cur_eta * wc.mle(&r_prime);
+    }
     if claim != final_mle * w_eval {
         return Err(BinPcsError::Sumcheck);
     }
@@ -2225,7 +2471,7 @@ fn verify_inner(
     }
 
     let d0 = params.word_vars + params.log_inv_rate;
-    let subs = Subspaces::new(d0, params.word_vars + 1);
+    let subs = params.subspaces(params.word_vars + 1);
     let final_codeword = final_codeword(params, &proof.final_coeffs, &subs);
 
     // Sample and verify query chains across all Merkle trees.
@@ -2375,6 +2621,9 @@ impl OpenedFibers {
         Ok(Self { stages, last_folds })
     }
 }
+
+#[path = "pcs_uniform.rs"]
+pub mod uniform;
 
 #[cfg(test)]
 #[path = "pcs_verify_kat.rs"]
