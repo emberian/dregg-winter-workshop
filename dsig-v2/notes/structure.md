@@ -484,10 +484,27 @@ quantum bound (`dsig-binfield/src/accounting.rs`).
 * **Ceno** (2024/387): commits the GKR circuit's inputs, advice included; identical opcode
   circuits as data-parallel copies; no measurements; relation correctness proved, no soundness
   theorem end to end.
-* **Vector Commit-and-Reduce** (2026/2790): abstract only (the PDF would not fetch): 1.5 times
-  fewer verifier hashes and 20% smaller proofs for 20% prover overhead on RS-based SNARKs,
-  asserted; regime and fit to an additive subfield code unknown. If it holds under our accounting
-  it lowers `H_open`, the floor itself; worth a proper read.
+* **Vector Commit-and-Reduce** (2026/2790, "Canopy"; sections 1, 2.3, 2.4 and 9 read by the
+  coordinating session, the figures below checked against its tables): cut each oracle's Merkle
+  tree at depth `d`, map the block roots into the field, encode that vector with a lower-rate
+  code and commit it with a second Merkle tree. A query is then a depth-`d` path and a claim on
+  the root vector, and those claims become one sum-check evaluation claim batched with the ones
+  the opening already proves. It needs an out-of-domain sample to bind the root vector (the top
+  code is used in the list-decoding regime), which ember has decided against for our opening.
+  Setting close to ours: `GF(2^256)`, additive FFT on subspace domains, Johnson radius
+  `1 - 1.05 sqrt(rho)`, 128 bits round by round. Their Table 1, WHIR at `N = 2^30`, one oracle:
+  rate 1/2 with Merkle 503.7 KiB, 11.02k verifier hashes, 262 s prover; rate 1/4 with Merkle
+  338.3 KiB, 7.31k, 425 s; Canopy on rate 1/2 410.5 KiB, 7.53k, 329 s. Their accumulation at
+  `N = 2^24`, one fresh input: 8.90k, 4.72k and 5.04k verifier hashes. So the measured gain is
+  what halving the rate gives the verifier, at about half the prover cost of halving the rate,
+  from baselines at rate 1/2 and 1/4. We are at rate 1/16, where a lower rate buys about half a
+  bit on two bits a query: 10 to 15% fewer verifier hashes for about 20% more prover work, a
+  second committed oracle and the out-of-domain sample [E, the coordinating session's]. Its
+  `sqrt(log N)` result is for accumulation and at `2^24` is not below its own rate-1/4 Merkle
+  accumulation (about 5k hashes a step, against 4,416 permutations to verify our whole `2^27`
+  opening). **Verdict: the Merkle-opening format is not designed around it.** The idea worth
+  keeping is the one of section 4.1 (c): reduce a check to a claim the surrounding protocol
+  batches or carries.
 * **Flock** (2026/1329): section 4.4; measured 252k Keccak a second on 10 threads of an M4 Max,
   at 100-bit round-by-round security in the Johnson radius.
 * **Jagged commitments** (2025/917): a dense commitment with the heights in the clear and a
@@ -527,7 +544,7 @@ recursion-bound proofs (section 5); (v) idea 3: not needed here.
 `IntMulCo` segment is unmeasured (section 4.7). The Keccak GKR verifier with its linear layer
 carried is unmeasured. I did not classify 275 ports' addresses. The measurements are one honest
 run per shape at `2^13` to `2^22`; `lane-recursion-gate` is measuring `2^27`. The helper could
-not fetch two papers. Prover times here are from an `opcount` build and are not timings.
+not fetch one paper (Mikros). Prover times here are from an `opcount` build and are not timings.
 
 ## 8. Files
 
