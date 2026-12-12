@@ -27,21 +27,6 @@ impl BinTranscript {
         Self(Transcript::with_domain(b"dsig-v2/bin-transcript", context))
     }
 
-    #[inline]
-    pub fn inner(&self) -> &Transcript {
-        &self.0
-    }
-
-    #[inline]
-    pub fn inner_mut(&mut self) -> &mut Transcript {
-        &mut self.0
-    }
-
-    #[inline]
-    pub fn absorb(&mut self, label: &[u8], data: &[u8]) {
-        self.0.absorb(label, data);
-    }
-
     /// `GF(2^64)` elements, one word each.
     #[inline]
     pub fn absorb_gf64(&mut self, label: &[u8], values: &[GF2_64]) {
@@ -102,11 +87,6 @@ impl BinTranscript {
     #[inline]
     pub fn absorb_header(&mut self, label: &[u8], bytes: &[u8]) {
         self.0.absorb(label, bytes);
-    }
-
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
     }
 
     /// The next drawn word.
