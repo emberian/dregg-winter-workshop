@@ -72,7 +72,7 @@ use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{BIT_VARS, ClaimBatchProof, LinkPort, PointerLinkCo, SegClaims, bits_point, fold_shared, scaled_lut};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 
 const LABEL: &[u8] = b"dsig-spine/adjacent-link/v1";
 const LABEL_SHIFT: &[u8] = b"dsig-spine/adjacent-link/shift";
@@ -230,42 +230,42 @@ pub struct AdjacentLinkProof {
 
 impl AdjacentLinkProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.u32(self.hosts.len());
+        let mut w = Writer::new();
+        w.count(self.hosts.len());
         for h in &self.hosts {
             w.rounds(&h.shift_rounds);
-            w.u32(h.shift_vals.len());
+            w.count(h.shift_vals.len());
             w.exts(&h.shift_vals);
             w.rounds(&h.lane_rounds);
-            w.u32(h.lane_vals.len());
+            w.count(h.lane_vals.len());
             w.exts(&h.lane_vals);
             w.rounds(&h.batch.rounds);
             w.ext(h.batch.value);
             match &h.src_batch {
-                None => w.u32(0),
+                None => w.count(0),
                 Some(b) => {
-                    w.u32(1);
+                    w.count(1);
                     w.rounds(&b.rounds);
                     w.ext(b.value);
                 }
             }
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
-        let n = r.u32()?;
+        let mut r = Reader::new(bytes);
+        let n = r.count()?;
         let mut hosts = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let shift_rounds = r.rounds()?;
-            let k = r.u32()?;
+            let k = r.count()?;
             let shift_vals = r.exts(k)?;
             let lane_rounds = r.rounds()?;
-            let k = r.u32()?;
+            let k = r.count()?;
             let lane_vals = r.exts(k)?;
             let batch = ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? };
-            let src_batch = match r.u32()? {
+            let src_batch = match r.count()? {
                 0 => None,
                 1 => Some(ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? }),
                 _ => return None,

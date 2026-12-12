@@ -47,7 +47,7 @@ use dsig_ring_switch::bitz_gkr::{
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/intmul";
@@ -795,9 +795,9 @@ impl RoundOracle for BilinearOracle {
 // ------------------------------------------------------------------------------------------------
 
 fn write_gp_proof(w: &mut Writer, p: &GrandProductProof) {
-    w.u32(p.layers.len());
+    w.count(p.layers.len());
     for layer in &p.layers {
-        w.u32(layer.rounds.len());
+        w.count(layer.rounds.len());
         for r in &layer.rounds {
             w.exts(r);
         }
@@ -806,14 +806,11 @@ fn write_gp_proof(w: &mut Writer, p: &GrandProductProof) {
 }
 
 fn read_gp_proof(r: &mut Reader<'_>) -> Option<GrandProductProof> {
-    let n_layers = r.u32()?;
     // Guard against huge allocation headers before reading: every layer has at least 2 children.
-    if r.0.len() < n_layers.checked_mul(2 * BIN_EXT_BYTES)? {
-        return None;
-    }
+    let n_layers = r.count_within(usize::MAX, 2 * BIN_EXT_BYTES)?;
     let mut layers = Vec::with_capacity(n_layers);
     for _ in 0..n_layers {
-        let n_rounds = r.u32()?;
+        let n_rounds = r.count()?;
         let round_elems = r.exts(n_rounds.checked_mul(3)?)?;
         let rounds = round_elems.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let children: [BinExt; 2] = r.exts(2)?.try_into().ok()?;
@@ -848,28 +845,28 @@ impl IntMulProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         write_gp_proof(&mut w, &self.base_gkr);
         write_gp_proof(&mut w, &self.mul_gkr);
         w.ext(self.q_val);
         w.rounds(&self.bilin);
         w.exts(&self.bilin_finals);
-        w.u32(self.linear.len());
+        w.count(self.linear.len());
         for pair in &self.linear {
             w.exts(pair);
         }
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let base_gkr = read_gp_proof(&mut r)?;
         let mul_gkr = read_gp_proof(&mut r)?;
         let q_val = r.ext()?;
         let bilin = r.rounds()?;
         let bilin_finals: [BinExt; 2] = r.exts(2)?.try_into().ok()?;
-        let lin_len = r.u32()?;
+        let lin_len = r.count()?;
         let lin_elems = r.exts(lin_len.checked_mul(2)?)?;
         let linear = lin_elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
         let seg_val = r.ext()?;

@@ -40,7 +40,7 @@ use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::verify_rounds;
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
 
 use crate::{Circuit, Lin, XorAndError, XorAndProof};
@@ -52,17 +52,17 @@ const LABEL_INNER: &[u8] = b"panzk-xorand/simd/inner";
 const LABEL_VALUE: &[u8] = b"panzk-xorand/simd/value";
 
 fn put_proof(outer: &[Vec<BinExt>], finals: &[BinExt; 3], inner: &[Vec<BinExt>], value: BinExt) -> Vec<u8> {
-    let mut w = Writer::default();
+    let mut w = Writer::new();
     w.rounds(outer);
     w.exts(finals);
     w.rounds(inner);
     w.ext(value);
-    w.0
+    w.finish()
 }
 
 #[allow(clippy::type_complexity)]
 fn get_proof(bytes: &[u8]) -> Option<(Vec<Vec<BinExt>>, [BinExt; 3], Vec<Vec<BinExt>>, BinExt)> {
-    let mut r = Reader(bytes);
+    let mut r = Reader::new(bytes);
     let outer = r.rounds()?;
     let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
     let inner = r.rounds()?;
@@ -72,7 +72,7 @@ fn get_proof(bytes: &[u8]) -> Option<(Vec<Vec<BinExt>>, [BinExt; 3], Vec<Vec<Bin
 }
 
 impl XorAndProof {
-    /// `outer finals inner value` in the encoding of [`dsig_slab::wiring::codec`].
+    /// `outer finals inner value` in the encoding of [`dsig_binfield::wire`].
     pub fn to_bytes(&self) -> Vec<u8> {
         put_proof(&self.outer, &self.finals, &self.inner, self.value)
     }
@@ -96,7 +96,7 @@ pub struct SimdXorAndProof {
 }
 
 impl SimdXorAndProof {
-    /// `outer finals inner value` in the encoding of [`dsig_slab::wiring::codec`].
+    /// `outer finals inner value` in the encoding of [`dsig_binfield::wire`].
     pub fn to_bytes(&self) -> Vec<u8> {
         put_proof(&self.outer, &self.finals, &self.inner, self.value)
     }

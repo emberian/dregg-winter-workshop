@@ -36,7 +36,7 @@ use dsig_keccak_gkr::{Boundary, GkrError, GkrProof, ROW_VARS, State, Variant};
 use crate::layout::{Layout, SegId};
 use crate::pointer_link::{BIT_VARS, ClaimBatchProof, PointerLinkCo, SegClaims, bits_point, fold_shared};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 
 const LABEL: &[u8] = b"dsig-spine/keccak-in-place/v1";
 const STATEMENT: &[u8] = b"dsig-spine/keccak-in-place";
@@ -93,36 +93,34 @@ pub struct KeccakInPlaceProof {
 
 impl KeccakInPlaceProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         let gkr = self.gkr.to_bytes();
-        w.u32(gkr.len());
-        w.0.extend_from_slice(&gkr);
-        w.u32(self.vals.len());
+        w.count(gkr.len());
+        w.part(&gkr);
+        w.count(self.vals.len());
         for v in &self.vals {
-            w.u32(v.len());
+            w.count(v.len());
             w.exts(v);
         }
-        w.u32(self.batches.len());
+        w.count(self.batches.len());
         for b in &self.batches {
             w.rounds(&b.rounds);
             w.ext(b.value);
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
-        let len = r.u32()?;
-        let (gkr, rest) = r.0.split_at_checked(len)?;
-        let gkr = GkrProof::from_bytes(gkr)?;
-        r.0 = rest;
-        let n = r.u32()?;
+        let mut r = Reader::new(bytes);
+        let len = r.count()?;
+        let gkr = GkrProof::from_bytes(r.part(len)?)?;
+        let n = r.count()?;
         let mut vals = Vec::with_capacity(n.min(8));
         for _ in 0..n {
-            let k = r.u32()?;
+            let k = r.count()?;
             vals.push(r.exts(k)?);
         }
-        let n = r.u32()?;
+        let n = r.count()?;
         let mut batches = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             batches.push(ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? });

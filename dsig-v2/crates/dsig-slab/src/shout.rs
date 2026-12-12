@@ -29,7 +29,7 @@ use dsig_field::sumcheck::{prove_multivariate_with, transcript_channel, verify_r
 
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/shout";
@@ -364,14 +364,14 @@ fn verify_quad(
 }
 
 fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
-    w.u32(rounds.len());
+    w.count(rounds.len());
     for pair in rounds {
         w.exts(pair);
     }
 }
 
 fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
-    let count = r.u32()?;
+    let count = r.count()?;
     let elems = r.exts(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
@@ -409,37 +409,35 @@ impl ShoutProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.val_claim);
         write_quad_rounds(&mut w, &self.k_rounds);
         w.ext(self.ek_val);
         w.rounds(&self.prod_rounds);
-        w.u32(self.prod_finals.len());
+        w.count(self.prod_finals.len());
         w.exts(&self.prod_finals);
         match &self.one_hot {
-            None => w.0.push(0),
+            None => w.flag(0),
             Some((rounds, finals)) => {
-                w.0.push(1);
+                w.flag(1);
                 w.rounds(rounds);
                 w.exts(finals);
             }
         }
         write_quad_rounds(&mut w, &self.lin_rounds);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let val_claim = r.ext()?;
         let k_rounds = read_quad_rounds(&mut r)?;
         let ek_val = r.ext()?;
         let prod_rounds = r.rounds()?;
-        let d = r.u32()?;
+        let d = r.count()?;
         let prod_finals = r.exts(d)?;
-        let (&tag, rest) = r.0.split_first()?;
-        r.0 = rest;
-        let one_hot = match tag {
+        let one_hot = match r.flag()? {
             0 => None,
             1 => {
                 let rounds = r.rounds()?;

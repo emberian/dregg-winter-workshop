@@ -92,7 +92,7 @@ use dsig_field::sumcheck::{pair_products, prove_multivariate_with, transcript_ch
 use crate::hidden::{self, Algebra, Plain, Tx, Val};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 
 pub(crate) const BIT_VARS: usize = 6;
 const LABEL: &[u8] = b"dsig-spine/pointer-link/v4";
@@ -344,44 +344,44 @@ fn read_batch(r: &mut Reader<'_>) -> Option<ClaimBatchProof> {
 
 impl PointerLinkProof {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.rv);
         w.rounds(&self.index_rounds);
-        w.u32(self.t_vals.len());
+        w.count(self.t_vals.len());
         w.exts(&self.t_vals);
         w.ext(self.access);
-        w.u32(self.target_batches.len());
+        w.count(self.target_batches.len());
         for b in &self.target_batches {
             write_batch(&mut w, b);
         }
-        w.u32(self.hosts.len());
+        w.count(self.hosts.len());
         for h in &self.hosts {
             w.exts(&[h.access, h.rv]);
             w.rounds(&h.row_rounds);
             w.ext(h.en);
             for v in [&h.coords, &h.chunk, &h.mirror] {
-                w.u32(v.len());
+                w.count(v.len());
                 w.exts(v);
             }
             write_batch(&mut w, &h.host_batch);
             write_batch(&mut w, &h.ptr_batch);
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let rv = r.ext()?;
         let index_rounds = r.rounds()?;
-        let c = r.u32()?;
+        let c = r.count()?;
         let t_vals = r.exts(c)?;
         let access = r.ext()?;
-        let nb = r.u32()?;
+        let nb = r.count()?;
         let mut target_batches = Vec::with_capacity(nb.min(64));
         for _ in 0..nb {
             target_batches.push(read_batch(&mut r)?);
         }
-        let n = r.u32()?;
+        let n = r.count()?;
         let mut hosts = Vec::with_capacity(n.min(64));
         for _ in 0..n {
             let (access, rv) = (r.ext()?, r.ext()?);
@@ -389,7 +389,7 @@ impl PointerLinkProof {
             let en = r.ext()?;
             let mut vecs = Vec::with_capacity(3);
             for _ in 0..3 {
-                let len = r.u32()?;
+                let len = r.count()?;
                 vecs.push(r.exts(len)?);
             }
             let [coords, chunk, mirror]: [Vec<BinExt>; 3] = vecs.try_into().ok()?;

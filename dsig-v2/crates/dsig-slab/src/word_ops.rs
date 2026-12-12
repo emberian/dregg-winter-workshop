@@ -45,7 +45,7 @@ use dsig_field::sumcheck::encode_round_evals;
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
-use crate::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use crate::zk::{Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkProved};
 
 const LABEL: &[u8] = b"dsig-spine/word-ops";
@@ -3827,14 +3827,14 @@ fn verify_inner_in<A: Algebra>(
 }
 
 fn write_quad_rounds(w: &mut Writer, rounds: &[[BinExt; 2]]) {
-    w.u32(rounds.len());
+    w.count(rounds.len());
     for pair in rounds {
         w.exts(pair);
     }
 }
 
 fn read_quad_rounds(r: &mut Reader<'_>) -> Option<Vec<[BinExt; 2]>> {
-    let count = r.u32()?;
+    let count = r.count()?;
     let elems = r.exts(count.checked_mul(2)?)?;
     Some(elems.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
@@ -3863,16 +3863,16 @@ impl WordAndProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
         w.exts(&self.finals);
         write_quad_rounds(&mut w, &self.inner);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
         let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
         let inner = read_quad_rounds(&mut r)?;
@@ -4083,16 +4083,16 @@ impl SimdWordAndProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
         w.exts(&self.finals);
         write_quad_rounds(&mut w, &self.inner);
         w.ext(self.seg_val);
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
         let finals: [BinExt; 3] = r.exts(3)?.try_into().ok()?;
         let inner = read_quad_rounds(&mut r)?;
@@ -4394,9 +4394,9 @@ impl RaggedSimdWordAndProof {
     pub fn to_bytes(&self) -> Vec<u8> {
         let k = self.finals.len();
         assert!(k >= 1 && self.inners.len() == k && self.seg_vals.len() == k);
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.rounds(&self.outer);
-        w.u32(k);
+        w.count(k);
         for fin in &self.finals {
             w.exts(fin);
         }
@@ -4404,20 +4404,16 @@ impl RaggedSimdWordAndProof {
             write_quad_rounds(&mut w, inner);
         }
         w.exts(&self.seg_vals);
-        w.0
+        w.finish()
     }
 
     /// Canonical little-endian binary decoder; rejects empty region lists, truncated/trailing bytes,
     /// and oversized headers prior to buffer allocation.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
-        let k = r.u32()?;
+        let k = r.count_within(usize::MAX, 4 * BIN_EXT_BYTES + 4)?;
         if k == 0 {
-            return None;
-        }
-        let min_rem = k.checked_mul(4 * BIN_EXT_BYTES + 4)?;
-        if r.0.len() < min_rem {
             return None;
         }
         let flat_finals = r.exts(k.checked_mul(3)?)?;

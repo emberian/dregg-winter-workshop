@@ -13,7 +13,7 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::Field;
 use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
 use dsig_slab::binext_mul::{SLOT_BIT_VARS, tilde_beta_frob};
-use dsig_slab::wiring::codec::{Reader, Writer};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
@@ -92,37 +92,37 @@ impl RingFrobGkrProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let mut w = Writer::new();
         w.ext(self.w_eval);
         write_quad_rounds(&mut w, &self.sc0_rounds);
         w.exts(&[self.c_val, self.p_val]);
         w.exts(&self.t_tab);
         w.exts(&self.s_res);
-        w.u32(self.layers.len());
+        w.count(self.layers.len());
         for l in &self.layers {
             w.rounds(&l.rounds);
-            w.u32(l.finals.len());
+            w.count(l.finals.len());
             w.exts(&l.finals);
         }
-        w.0
+        w.finish()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader(bytes);
+        let mut r = Reader::new(bytes);
         let w_eval = r.ext()?;
         let sc0_rounds = read_quad_rounds(&mut r)?;
         let c_val = r.ext()?;
         let p_val = r.ext()?;
         let t_tab: [BinExt; 5] = r.exts(5)?.try_into().ok()?;
         let s_res: [BinExt; 5] = r.exts(5)?.try_into().ok()?;
-        let nl = r.u32()?;
+        let nl = r.count()?;
         if nl != 5 {
             return None;
         }
         let mut layers = Vec::with_capacity(5);
         for d in 0..5 {
             let rounds = r.rounds()?;
-            let nf = r.u32()?;
+            let nf = r.count()?;
             if nf != RF_LAYER_WIRES[d + 1] {
                 return None;
             }
