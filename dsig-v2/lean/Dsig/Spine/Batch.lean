@@ -1264,13 +1264,19 @@ has the list `trueFinals` of close polynomials, given by their folds at `rFold`:
 * the list has at most `p.listBound` members: a member is a polynomial of degree `≤ 2^wordVars`
   agreeing with the word on `A_L = ceil(theta n_0) - (2^(k+1) - 2)` of the `n_0 = 2^d0` points, and
   `[CWYZ26]` Lemma 3.2 bounds such polynomials by `johnsonList n_0 A_L 2^wordVars`;
-* for any prover strategy `finalOf`, whenever `finalOf rFold` is the fold of no member and the query
-  phase accepts, either `rFold` is bad (`badFold`, at most `mcaNum / q^2` of the
+* for any prover strategy `finalOf`, whenever `finalOf rFold` has the length the verifier accepts
+  (`2^finalVars` low coefficients and the high one, `shapeBad`), is the fold of no member, and the
+  query phase accepts, either `rFold` is bad (`badFold`, at most `mcaNum / q^2` of the
   `(q^2)^totalFolds` fold coins: Theorem 4.10's bound (4.13) at each fold `j`, on the code of
   degree `2^(wordVars - j)` at threshold `A_j = ceil(theta n_j) - (2^(k-j+1) - 2)`, the hypotheses
   of which `Row.meets` checks at the row), or every query lands in a set `goodFib` of at most a
   `theta = agreement / 2^20` fraction of the stage-`0` fibers (`fiber_queries_agreement_le`), up
   to a Merkle collision (`merkleCollision`).
+
+The length premise is needed: the query phase reads the final polynomial through
+`finalCodeword`, which reads a missing coefficient as zero, so it accepts a short or long final
+polynomial whose coefficients agree with a member's, and without the premise the hypothesis is false
+at the running query phase (`BinPcsFinalLength.unrestricted_final_refuted`).
 
 The thresholds carry the agreement loss: Theorem 4.10's witnesses agree on all but one point of
 the folded agreement set, and pulled back through the fiber maps the lost points double per level,
@@ -1284,7 +1290,8 @@ def CWYZ26_AffineBaseFoldSound (p : BinPcsShape)
   (¬ merkleCollision → ∀ finalOf : List (BinExt320 × BinExt320) → List BinExt320,
     ∃ (badFold : List (BinExt320 × BinExt320) → Bool)
       (goodFib : List (BinExt320 × BinExt320) → Nat → Bool),
-      (∀ rFold qIdx, rFold.length = p.totalFolds → (∀ tf ∈ trueFinals, finalOf rFold ≠ tf rFold) →
+      (∀ rFold qIdx, rFold.length = p.totalFolds → (finalOf rFold).length = 2 ^ p.finalVars + 1 →
+        (∀ tf ∈ trueFinals, finalOf rFold ≠ tf rFold) →
         baseFoldAccepts rFold (finalOf rFold) qIdx = true →
           badFold rFold = true ∨ qIdx.all (goodFib rFold) = true) ∧
       ((tuples (coinPairs BinExt320.elems BinExt320.elems) p.totalFolds).filter badFold).length *
@@ -1299,7 +1306,7 @@ theorem CWYZ26_AffineBaseFoldSound_of_rejects (p : BinPcsShape)
     (hl : trueFinals.length ≤ p.listBound) (merkleCollision : Prop) :
     CWYZ26_AffineBaseFoldSound p (fun _ _ _ => false) trueFinals merkleCollision := by
   refine ⟨hl, fun _ _ => ?_⟩
-  refine ⟨fun _ => false, fun _ _ => false, fun _ _ _ _ h => Bool.noConfusion h, ?_, fun _ _ => ?_⟩
+  refine ⟨fun _ => false, fun _ _ => false, fun _ _ _ _ _ h => Bool.noConfusion h, ?_, fun _ _ => ?_⟩
   · have h0 : (tuples (coinPairs BinExt320.elems BinExt320.elems) p.totalFolds).filter
         (fun _ => false) = [] :=
       List.filter_eq_nil_iff.mpr fun _ _ h => Bool.noConfusion h
@@ -1455,8 +1462,9 @@ column checks; the sum-check from `sigma` along the coin pairs `rs` (`affRun`: i
 round's second coordinate is drawn and unused), whose last claim must be
 `P_final~(r_tail) · W~(r')` with `r' = rs.map Prod.fst` (the folds' `alpha`s, then the tail
 challenges), `P_final = finalOf η α rFold` the polynomial the prover sends after the folds
-(`rFold = rs.take totalFolds`, `r_tail = r'.drop totalFolds`, `finalEval` its evaluation); then the
-query phase on `rFold` and `P_final`. -/
+(`rFold = rs.take totalFolds`, `r_tail = r'.drop totalFolds`, `finalEval` its evaluation); the
+length of `P_final`, `2^finalVars` low coefficients and the high one (the check `verify` makes in
+`shapeBad`); then the query phase on `rFold` and `P_final`. -/
 def binPcsVerifyAt (p : BinPcsShape) (claims : List (Claim BinExt320))
     (laneEvals : Nat → Nat → BinExt320)
     (ringP : BinExt320 → BinExt320 → List (BinExt320 × BinExt320) →
@@ -1476,7 +1484,7 @@ def binPcsVerifyAt (p : BinPcsShape) (claims : List (Claim BinExt320))
   let fin := finalOf η α rFold
   let ringOk := decide (affRun (ringP η α) p.totalFolds [] sig rs =
     some (mul (finalEval fin (rPrime.drop p.totalFolds)) (wEval η α rPrime)))
-  colsOk && ringOk && baseFoldAccepts η α rFold fin qIdx
+  colsOk && ringOk && decide (fin.length = 2 ^ p.finalVars + 1) && baseFoldAccepts η α rFold fin qIdx
 
 /-- One member of the committed word's list: the `GF2_64` word table it decodes to, the true
 partial sums `Tsum` of the opening's sum-check against it, the true round polynomials `(Q, E)`,
@@ -1676,7 +1684,7 @@ theorem binPcs_opening_sound (p : BinPcsShape) (claims : List (Claim BinExt320))
               (SQuery.filter fun q => q.all (goodFib (r.take p.totalFolds))).length :=
             length_filter_mono _ _ _ fun q _ hv => by
               simp only [binPcsVerifyAt, Bool.and_eq_true] at hv
-              obtain ⟨⟨_, hring⟩, hbfa⟩ := hv
+              obtain ⟨⟨⟨_, hring⟩, hflen⟩, hbfa⟩ := hv
               have hnone : ∀ tf ∈ members.map BinPcsMember.trueFinal,
                   finalOf η α (r.take p.totalFolds) ≠ tf (r.take p.totalFolds) := by
                 intro tf htf heq
@@ -1687,7 +1695,7 @@ theorem binPcs_opening_sound (p : BinPcsShape) (claims : List (Claim BinExt320))
                 have hl : live r = true := List.any_eq_true.mpr ⟨m, hm, decide_eq_true hrok⟩
                 rw [hb.1] at hl
                 exact absurd hl (by decide)
-              rcases himp (r.take p.totalFolds) q hfLen hnone hbfa with h | h
+              rcases himp (r.take p.totalFolds) q hfLen (of_decide_eq_true hflen) hnone hbfa with h | h
               · rw [hb.2] at h; exact absurd h (by decide)
               · exact h
           have hq := fiber_queries_agreement_le p.numFibers p.agreement p.queries

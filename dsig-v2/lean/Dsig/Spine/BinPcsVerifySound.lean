@@ -15,9 +15,10 @@ polynomial is constant), and its last two clauses are `wEvalOf_eq_mle` and `fina
 `verify_opening_sound_const` is `verify_opening_sound` at every plan-table row with that member
 and a claim false of the table: only `hbf` and `¬ merkleCollision` remain.
 
-**Completeness.** `binPcsVerifyAt_complete`: for any `Honest` member and claims true of its table,
-the prover sending the table's lanes, the member's round polynomials and its folds passes the
-column checks and the sum-check's final check at every coin, so `binPcsVerifyAt` accepts exactly
+**Completeness.** `binPcsVerifyAt_complete`: for any `Honest` member whose folds have the final
+polynomial's length and claims true of its table, the prover sending the table's lanes, the
+member's round polynomials and its folds passes the column checks, the sum-check's final check and
+the length check at every coin, so `binPcsVerifyAt` accepts exactly
 when the query phase accepts the member's folded final polynomial. `const_complete` is this at the
 constant table with the verifier's own evaluations. This is a theorem about `binPcsVerifyAt`, the
 model `verify_accept_binPcsVerifyAt` ties `verify` to; it is not a run of `verify` on proof bytes.
@@ -29,8 +30,9 @@ where the running verifier accepts honest Rust proofs.
 **`hbf`, and what an instance is.** `CWYZ26_AffineBaseFoldSound p accepts trueFinals mc` is: the
 list has at most `p.listBound` members, and if there is no Merkle collision then for every prover
 final-polynomial strategy `finalOf` there are a set of bad fold coins `badFold` and per coin a set
-of good stage-0 fibers `goodFib` such that (a) an accepted query set whose final polynomial is no
-member's fold is either at bad coins or entirely in `goodFib`, (b) bad coins are at most
+of good stage-0 fibers `goodFib` such that (a) an accepted query set whose final polynomial has the
+length the verifier accepts (`2^finalVars + 1` coefficients, `shapeBad`) and is no member's fold is
+either at bad coins or entirely in `goodFib`, (b) bad coins are at most
 `mcaNum / q^2` of the `(q^2)^totalFolds` fold coins, and (c) off the bad coins at most an
 `agreement / 2^20` fraction of the fibers is good. `CWYZ26_honest_branch` exhibits instances for
 every shape with `1 ≤ listBound` (every plan row, `shipped_listBound_pos`): the query phase that
@@ -297,14 +299,16 @@ theorem honest_sigma (wv : Nat) (claims : List (Claim E)) (hcl : ∀ cl ∈ clai
   rw [cl_congr 320 _ _ (fun k _ => packedRow_eq_ring_row wTable (combinedHiWeight wv claims η) k (2 ^ wv))]
 
 /-- **Completeness of the opening's checks for an honest member.** For any member `m` that is
-`Honest` for the evaluations `finalEval`, `wEval`, and claims true of its table, the prover that
-sends the table's lanes, the member's round polynomials and its folds passes the column checks and
-the sum-check's final check at every coin: `binPcsVerifyAt` accepts exactly when the query phase
+`Honest` for the evaluations `finalEval`, `wEval`, whose folds have `2^finalVars + 1` coefficients,
+and claims true of its table, the prover that sends the table's lanes, the member's round
+polynomials and its folds passes the column checks, the sum-check's final check and the final
+polynomial's length check at every coin: `binPcsVerifyAt` accepts exactly when the query phase
 does, on the member's own folded final polynomial. -/
 theorem binPcsVerifyAt_complete (p : BinPcsShape) (claims : List (Claim E))
     (hcl : ∀ cl ∈ claims, cl.1.length = 6 + p.wordVars)
     (finalEval : List E → List E → E) (wEval : E → E → List E → E)
     (m : BinPcsMember) (hm : m.Honest p claims finalEval wEval)
+    (hlen : ∀ rFold, (m.trueFinal rFold).length = 2 ^ p.finalVars + 1)
     (htrue : ∀ cl ∈ claims, cl.Holds (committedBitTable m.wTable))
     (baseFoldAccepts : E → E → List (E × E) → List E → List Nat → Bool)
     (η α : E) (rs : List (E × E)) (qIdx : List Nat) (hrs : rs.length = p.wordVars) :
@@ -330,7 +334,7 @@ theorem binPcsVerifyAt_complete (p : BinPcsShape) (claims : List (Claim E))
   unfold binPcsVerifyAt
   dsimp only
   rw [honest_sigma p.wordVars claims hcl m.wTable η α, ← hm.1 η α, hrun, hend, hcols]
-  simp
+  simp [hlen]
 
 /-- The constant table's honest prover passes every check before the query phase, with the
 verifier's own `finalEvalOf` and `wEvalOf`, on claims true of the table. -/
@@ -344,8 +348,8 @@ theorem const_complete (p : BinPcsShape) (hfv : p.finalVars ≤ p.wordVars) (cla
       (fun η α pref => (m.Q η α pref, m.E η α pref)) (fun _ _ rFold => m.trueFinal rFold)
       (finalEvalOf p.finalVars) (wEvalOf claims) baseFoldAccepts η α rs qIdx =
     baseFoldAccepts η α (rs.take p.totalFolds) (m.trueFinal (rs.take p.totalFolds)) qIdx :=
-  binPcsVerifyAt_complete p claims hcl _ _ _ (constMember_honest p hfv claims hcl g) htrue
-    baseFoldAccepts η α rs qIdx hrs
+  binPcsVerifyAt_complete p claims hcl _ _ _ (constMember_honest p hfv claims hcl g)
+    (fun _ => by simp [constMember]) htrue baseFoldAccepts η α rs qIdx hrs
 
 /-! ## C. The proximity hypothesis on the honest branch -/
 
@@ -363,7 +367,7 @@ theorem CWYZ26_honest_branch (p : BinPcsShape)
     (hl : 1 ≤ p.listBound) (merkleCollision : Prop) :
     CWYZ26_AffineBaseFoldSound p (fun rFold fin qIdx => accepts rFold fin qIdx && decide (fin = tf rFold))
       [tf] merkleCollision := by
-  refine ⟨hl, fun _ finalOf => ⟨fun _ => false, fun _ _ => false, fun rFold qIdx _ hne hacc => ?_, ?_,
+  refine ⟨hl, fun _ finalOf => ⟨fun _ => false, fun _ _ => false, fun rFold qIdx _ _ hne hacc => ?_, ?_,
     fun _ _ => ?_⟩⟩
   · simp only [Bool.and_eq_true, decide_eq_true_eq] at hacc
     exact absurd hacc.2 (hne tf List.mem_cons_self)
