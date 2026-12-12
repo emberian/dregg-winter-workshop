@@ -51,6 +51,7 @@
 //! the caller's opening's (for `wa`, which has two claims, jointly over both points).
 
 use dsig_binfield::poly::{eq_at_index, eq_table, fold, mle_eval, mle_eval_gf64};
+use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::zk_bitpcs;
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -208,14 +209,13 @@ impl ZkTwistProof {
 
     /// The proof as a string of field elements; its shape is fixed by the parameters.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.elements().iter().flat_map(|e| e.to_bytes()).collect()
+        let mut w = Writer::new();
+        w.exts(&self.elements());
+        w.finish()
     }
 
     pub fn from_bytes(params: &TwistParams, bytes: &[u8]) -> Option<Self> {
-        if !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
-            return None;
-        }
-        let mut r = Reader(bytes.chunks_exact(BIN_EXT_BYTES).map(|c| E::from_bytes(c.try_into().expect("chunk width"))).collect::<Vec<_>>().into_iter());
+        let mut r = Elems::read(bytes)?;
         let degrees = mask_degrees(params);
         let d = params.d();
         let first = r.zk(&degrees[0])?;
@@ -248,9 +248,20 @@ impl ZkTwistProof {
 }
 
 /// Field elements read off in order.
-struct Reader(std::vec::IntoIter<E>);
+struct Elems(std::vec::IntoIter<E>);
 
-impl Reader {
+impl Elems {
+    /// The proof's elements: its bytes must be whole elements.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        if !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
+            return None;
+        }
+        let mut r = Reader::new(bytes);
+        let all = r.exts(bytes.len() / BIN_EXT_BYTES)?;
+        r.finish()?;
+        Some(Self(all.into_iter()))
+    }
+
     fn take(&mut self, n: usize) -> Option<Vec<E>> {
         (0..n).map(|_| self.0.next()).collect()
     }
@@ -1044,20 +1055,13 @@ impl ZkContinuationProof {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.elements().iter().flat_map(|e| e.to_bytes()).collect()
+        let mut w = Writer::new();
+        w.exts(&self.elements());
+        w.finish()
     }
 
     pub fn from_bytes(params: &TwistParams, init_committed: bool, bytes: &[u8]) -> Option<Self> {
-        if !bytes.len().is_multiple_of(BIN_EXT_BYTES) {
-            return None;
-        }
-        let mut r = Reader(
-            bytes
-                .chunks_exact(BIN_EXT_BYTES)
-                .map(|c| E::from_bytes(c.try_into().expect("chunk width")))
-                .collect::<Vec<_>>()
-                .into_iter(),
-        );
+        let mut r = Elems::read(bytes)?;
         let degrees = mask_degrees(params);
         let d = params.d();
         let first = r.zk(&degrees[0])?;
