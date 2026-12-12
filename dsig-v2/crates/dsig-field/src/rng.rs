@@ -3,7 +3,7 @@
 
 use crate::ext5::Ext5;
 use crate::fp::{Fp, P};
-use crate::keccak::{DOMAIN_RNG, RATE, State, keccak_p12_batch};
+use crate::keccak::{DOMAIN_PROVER_RNG, DOMAIN_RNG, RATE, Sponge, State, keccak_p12, keccak_p12_batch};
 
 const XOF_BATCH_BLOCKS: usize = 8;
 const XOF_BUF_BYTES: usize = XOF_BATCH_BLOCKS * RATE;
@@ -188,12 +188,123 @@ impl XofRng {
     pub fn ext5(&mut self) -> Ext5 {
         Ext5([(); 5].map(|_| self.fp()))
     }
+
+    /// A prover's generator keyed on the caller's `seed` and on what is being proved: `label`,
+    /// the byte strings `parts` (each framed by its length) and the word tables `tables` (each by
+    /// its [`table_digest`]). A seed reused with a different witness or statement gives an
+    /// unrelated stream, so two proofs never share masks, pads or blinds unless they prove the
+    /// same thing from the same seed, and then they are the same proof.
+    #[cfg(feature = "alloc")]
+    pub fn bound(seed: [u8; 32], label: &[u8], parts: &[&[u8]], tables: &[&[u64]]) -> Self {
+        let mut s = Sponge::new(12);
+        s.absorb(&(label.len() as u64).to_le_bytes());
+        s.absorb(label);
+        s.absorb(&seed);
+        s.absorb(&(parts.len() as u64).to_le_bytes());
+        for p in parts {
+            s.absorb(&(p.len() as u64).to_le_bytes());
+            s.absorb(p);
+        }
+        s.absorb(&(tables.len() as u64).to_le_bytes());
+        for t in tables {
+            s.absorb(&table_digest(t));
+        }
+        let mut key = [0u8; 32];
+        s.finalize_into(DOMAIN_PROVER_RNG, &mut key);
+        Self::from_seed(key)
+    }
+
+    /// Rekey in place: the next 32 bytes of this stream become the seed of [`Self::bound`].
+    #[cfg(feature = "alloc")]
+    pub fn rebind(&mut self, label: &[u8], parts: &[&[u8]], tables: &[&[u64]]) {
+        let mut seed = [0u8; 32];
+        self.fill(&mut seed);
+        *self = Self::bound(seed, label, parts, tables);
+    }
+}
+
+/// `TurboSHAKE256(words little-endian, DOMAIN_PROVER_RNG, 32)`, absorbed a lane at a time.
+fn words_digest(words: &[u64]) -> [u8; 32] {
+    const RATE_LANES: usize = RATE / 8;
+    let mut st: State = [0u64; 25];
+    let mut blocks = words.chunks_exact(RATE_LANES);
+    for b in &mut blocks {
+        for (lane, &w) in st.iter_mut().zip(b) {
+            *lane ^= w;
+        }
+        keccak_p12(&mut st);
+    }
+    let rem = blocks.remainder();
+    for (lane, &w) in st.iter_mut().zip(rem) {
+        *lane ^= w;
+    }
+    st[rem.len()] ^= DOMAIN_PROVER_RNG as u64;
+    st[RATE_LANES - 1] ^= 0x8000_0000_0000_0000;
+    keccak_p12(&mut st);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&st[i].to_le_bytes());
+    }
+    out
+}
+
+/// A 32-byte digest of a word table: [`words_digest`] of each `2^15`-word chunk (in parallel),
+/// then `TurboSHAKE256(len || chunk digests)`. One pass over the table at hashing speed, spread
+/// over the worker pool.
+#[cfg(feature = "alloc")]
+pub fn table_digest(words: &[u64]) -> [u8; 32] {
+    const CHUNK_WORDS: usize = 1 << 15;
+    let chunks = words.len().div_ceil(CHUNK_WORDS);
+    let parts = crate::par::map_range(chunks, 1, |i| {
+        words_digest(&words[i * CHUNK_WORDS..((i + 1) * CHUNK_WORDS).min(words.len())])
+    });
+    let mut s = Sponge::new(12);
+    s.absorb(&(words.len() as u64).to_le_bytes());
+    for p in &parts {
+        s.absorb(p);
+    }
+    let mut out = [0u8; 32];
+    s.finalize_into(DOMAIN_PROVER_RNG, &mut out);
+    out
 }
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
     use crate::keccak::turboshake256;
+
+    #[test]
+    fn table_digest_is_turboshake_over_chunks_and_bound_streams_separate_witnesses() {
+        let mut g = SplitMix64::new(9);
+        for n in [0usize, 1, 16, 17, 18, 1 << 15, (1 << 15) + 5, 3 << 15] {
+            let words: alloc::vec::Vec<u64> = (0..n).map(|_| g.next_u64()).collect();
+            let mut cat = (n as u64).to_le_bytes().to_vec();
+            for c in words.chunks(1 << 15) {
+                let bytes: alloc::vec::Vec<u8> = c.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut d = [0u8; 32];
+                turboshake256(&bytes, DOMAIN_PROVER_RNG, &mut d);
+                cat.extend_from_slice(&d);
+            }
+            let mut expect = [0u8; 32];
+            turboshake256(&cat, DOMAIN_PROVER_RNG, &mut expect);
+            assert_eq!(table_digest(&words), expect, "n={n}");
+        }
+
+        let seed = [7u8; 32];
+        let a = [1u64, 2, 3];
+        let b = [1u64, 2, 4];
+        let first = |mut r: XofRng| r.next_u64();
+        let ra = first(XofRng::bound(seed, b"t", &[b"stmt"], &[&a]));
+        assert_eq!(ra, first(XofRng::bound(seed, b"t", &[b"stmt"], &[&a])), "same seed, same witness: same stream");
+        assert_ne!(ra, first(XofRng::bound(seed, b"t", &[b"stmt"], &[&b])), "same seed, other witness");
+        assert_ne!(ra, first(XofRng::bound(seed, b"t", &[b"stmT"], &[&a])), "same seed, other statement");
+        assert_ne!(ra, first(XofRng::bound([8; 32], b"t", &[b"stmt"], &[&a])), "other seed");
+        // Framing: moving a byte between parts changes the key.
+        assert_ne!(
+            first(XofRng::bound(seed, b"t", &[b"ab", b"c"], &[])),
+            first(XofRng::bound(seed, b"t", &[b"a", b"bc"], &[]))
+        );
+    }
 
     #[test]
     fn xof_rng_batched_and_parallel_match_scalar_stream() {
