@@ -135,6 +135,7 @@ pub fn tree_of_gf64_fibers(values: &[GF2_64], width: usize) -> MerkleTree {
     let count = values.len() / width;
     let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
     hash_leaves_gf64_into(values, width, &mut nodes[count..]);
+    dsig_field::traffic::stream(core::mem::size_of_val(values) + count * DIGEST_BYTES, 2 * count * DIGEST_BYTES);
     MerkleTree::from_heap_nodes(nodes)
 }
 
@@ -143,6 +144,7 @@ pub fn tree_of_ext_fibers(values: &[BinExt], width: usize) -> MerkleTree {
     let count = values.len() / width;
     let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * count];
     hash_leaves_ext_into(values, width, &mut nodes[count..]);
+    dsig_field::traffic::stream(core::mem::size_of_val(values) + count * DIGEST_BYTES, 2 * count * DIGEST_BYTES);
     MerkleTree::from_heap_nodes(nodes)
 }
 

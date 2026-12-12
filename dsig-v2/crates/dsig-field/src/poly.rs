@@ -17,6 +17,8 @@ use crate::par;
 /// `eq(point, x)` for every `x` in `{0,1}^k`, little-endian.
 pub fn eq_table<F: Field>(point: &[F]) -> Vec<F> {
     const CHUNK: usize = 1 << 12;
+    // Every layer reads and writes the part it doubles: about twice the table, each way.
+    crate::traffic::pass::<F>(2 << point.len(), 1, 1);
     let mut table = par::fill_vec(1 << point.len(), F::ZERO, CHUNK, |_, _| {});
     table[0] = F::ONE;
     for (i, &r) in point.iter().enumerate() {
@@ -61,6 +63,7 @@ pub fn eq_at_index<F: Field>(point: &[F], idx: usize) -> F {
 /// Fold variable 0 of a table at `r`: `v'[j] = v[2j] + r (v[2j+1] - v[2j])`.
 /// Small tables run inline on the calling thread; large tables parallelize across worker threads.
 pub fn fold<F: Field>(v: &[F], r: F) -> Vec<F> {
+    crate::traffic::pass::<F>(v.len() / 2, 2, 1);
     if r == F::ZERO {
         return v.iter().step_by(2).copied().collect();
     }
@@ -89,6 +92,7 @@ fn fold_part<F: Field>(src: &[F], r: F, off: usize, part: &mut [F]) {
 /// `j < src.len() / 2` (`dst` must not alias `src`; ping-pong two buffers across rounds).
 pub fn fold_into<F: Field>(src: &[F], r: F, dst: &mut [F]) {
     assert_eq!(dst.len(), src.len() / 2);
+    crate::traffic::pass::<F>(dst.len(), 2, 1);
     par::for_each_chunk_mut(dst, FOLD_CHUNK, |off, part| fold_part(src, r, off, part));
 }
 

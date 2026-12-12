@@ -370,6 +370,7 @@ impl Grid {
 /// Per pack of a group, `sum_g eq(point[skip..], g) sum_j w[j] P_{g,k,j}`: the product
 /// polynomials' coefficients, summed over the groups.
 fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec<[BinExt; PRODUCT_BITS]> {
+    dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), 0);
     let m = maps();
     let (group, groups, ones, mask) = (shape.group(), shape.groups(), shape.ones(), shape.mask());
     // `e(1) e(x)` by the bytes of `x`: the product is linear in `x`.
@@ -447,6 +448,7 @@ fn product_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim) -> Vec
 /// `sum_g eq(point[skip..], g) sum_j w[j] e(D1)(s) e(D2)(s)`, `D1`, `D2` the combinations of
 /// the group's packs at `u[j1]`, `u[j2]` the point selects (by rows, [`crate::mixed`]).
 fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &PowerBasis, grid: &Grid) -> Vec<BinExt> {
+    dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), 0);
     let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     let eq_hi = eq_table(&claim.point[shape.skip..]);
     let wpoly: Vec<Poly5> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
@@ -513,6 +515,7 @@ fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt
     let nb = shape.group_blocks();
     let len = position_chunk(groups);
     let mut out = vec![BinExt::ZERO; groups * STATE_BITS];
+    dsig_field::traffic::stream(trace.blocks.len() * core::mem::size_of::<Block>(), core::mem::size_of_val(out.as_slice()));
     par::for_each_aligned_chunk_mut(&mut out, len, 1, |off, slice| {
         let mut bs = vec![[0u64; STATE_BITS]; nb];
         let mut cur = usize::MAX;
@@ -561,6 +564,7 @@ fn tail_round(
     need_one: bool,
 ) -> (BinExt, BinExt, BinExt) {
     let pairs = rows.len() / (2 * STATE_BITS);
+    dsig_field::traffic::stream(core::mem::size_of_val(rows), 0);
     let eq = eq_table(later);
     debug_assert_eq!(eq.len(), pairs);
     let (z, o, i, _, _) = par::fold_range(
@@ -588,6 +592,7 @@ fn tail_round(
 fn fold_rows(rows: &[BinExt], x: BinExt) -> Vec<BinExt> {
     let pairs = rows.len() / (2 * STATE_BITS);
     let mut out = vec![BinExt::ZERO; pairs * STATE_BITS];
+    dsig_field::traffic::stream(core::mem::size_of_val(rows), core::mem::size_of_val(out.as_slice()));
     par::for_each_aligned_chunk_mut(&mut out, STATE_BITS, 1, |off, slice| {
         for (u, row) in slice.chunks_exact_mut(STATE_BITS).enumerate() {
             let a = off / STATE_BITS + u;
