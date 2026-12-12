@@ -194,6 +194,18 @@ to every main-tree module that would import Mathlib, and the 7 GB applies to eve
 
 ## 6. What remains, for the next prover (corrected 2026-12-12 after reading ArkLib)
 
+**The hypothesis itself changed on 2026-12-12 (`4e9da32a`, `0fac53bb`).** An outside prover's report
+(`docs/review/2026-12-12-astra/report-proof-b-query-phase.md`) argued that
+`CWYZ26_AffineBaseFoldSound` was refutable as stated, because it ranged over finals of any length
+and the query phase reads a missing coefficient as zero. The kernel confirmed it
+(`dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean`: `unrestricted_final_refuted`, at the first
+shipped row, for every list of members). Clause (a) now carries the premise
+`(finalOf rFold).length = 2 ^ p.finalVars + 1`, the model `binPcsVerifyAt` checks that length as
+`verify` does through `shapeBad`, and `verify_opening_sound` and its dependents are re-proved from
+the corrected hypothesis. Anything below that quotes the old clause means the corrected one. Not
+proved: that the corrected hypothesis holds at `baseFoldOf`; that still needs the query-phase
+argument, and `finalCodeword` injective on lists of that length.
+
 The goal: make `CWYZ26_AffineBaseFoldSound` (`dsig-v2/lean/Dsig/Spine/Batch.lean:1279`), the unproved
 hypothesis of `verify_opening_sound` (`dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean:856`), follow from the
 paper's Theorem 4.10 alone, with the code-specific parts proved. Rules that bind any work here: no
