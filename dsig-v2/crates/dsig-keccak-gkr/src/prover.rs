@@ -3,7 +3,7 @@
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, fold, mle_eval};
-use dsig_binfield::{BinExt, BinTarget, BinTranscript};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::State;
 
 use dsig_field::keccak::RC;
@@ -37,10 +37,13 @@ pub struct BatchCommitProof {
 }
 
 impl BatchCommitProof {
+    /// Bytes of the GKR section's length prefix and of the opening section's.
+    const LEN_BYTES: usize = 4;
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let gkr_bytes = self.gkr.to_bytes();
         let pcs_bytes = self.pcs.to_bytes();
-        let mut out = Vec::with_capacity(50 + 8 + gkr_bytes.len() + pcs_bytes.len());
+        let mut out = Vec::with_capacity(BIN_DIGEST_BYTES + 2 * Self::LEN_BYTES + gkr_bytes.len() + pcs_bytes.len());
         out.extend_from_slice(&self.commitment.root);
         out.extend_from_slice(&(gkr_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&gkr_bytes);
@@ -50,17 +53,18 @@ impl BatchCommitProof {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 58 {
+        let gkr_start = BIN_DIGEST_BYTES + Self::LEN_BYTES;
+        if bytes.len() < gkr_start + Self::LEN_BYTES {
             return None;
         }
-        let root: [u8; 50] = bytes[..50].try_into().ok()?;
-        let gkr_len = u32::from_le_bytes(bytes[50..54].try_into().ok()?) as usize;
-        let gkr_end = 54usize.checked_add(gkr_len)?;
-        let pcs_start = gkr_end.checked_add(4)?;
+        let root: BinDigest = bytes[..BIN_DIGEST_BYTES].try_into().ok()?;
+        let gkr_len = u32::from_le_bytes(bytes[BIN_DIGEST_BYTES..gkr_start].try_into().ok()?) as usize;
+        let gkr_end = gkr_start.checked_add(gkr_len)?;
+        let pcs_start = gkr_end.checked_add(Self::LEN_BYTES)?;
         if pcs_start > bytes.len() {
             return None;
         }
-        let gkr = GkrProof::from_bytes(&bytes[54..gkr_end])?;
+        let gkr = GkrProof::from_bytes(&bytes[gkr_start..gkr_end])?;
         let pcs_len = u32::from_le_bytes(bytes[gkr_end..pcs_start].try_into().ok()?) as usize;
         if pcs_start.checked_add(pcs_len)? != bytes.len() {
             return None;
@@ -76,8 +80,8 @@ pub(crate) fn bind_params(
     log_instances: usize,
     boundary_statement: &[u8],
 ) {
-    t.absorb(b"keccak-bin-gkr/params", &[variant.tag(), log_instances as u8]);
-    t.absorb(b"keccak-bin-gkr/statement-boundary", boundary_statement);
+    t.absorb_small(b"keccak-bin-gkr/params", &[variant.tag(), log_instances as u8]);
+    t.absorb_header(b"keccak-bin-gkr/statement-boundary", boundary_statement);
 }
 
 pub(crate) fn combine_halves(values: &[BinExt], h: BinExt) -> BinExt {
@@ -153,7 +157,7 @@ pub fn prove_committed_with<X, E: From<BinPcsError>>(
     let (trace, outputs, _) = Trace::build(variant, inputs);
     let stacked = stacked_boundary_words(inputs, &outputs);
     let (commitment, pcs_state) = pcs::commit(&pcs_params, &stacked);
-    transcript.absorb(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
+    transcript.absorb_small(b"keccak-bin-gkr/target", &[target.transcript_tag()]);
 
     let (gkr, top_point, bottom_point) = prove_trace_inner(variant, &commitment.root, &trace, transcript);
     let (out_val, in_val) = (gkr.top[0], gkr.below[0]);
