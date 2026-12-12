@@ -1,0 +1,2926 @@
+A dsig-v2/bin-transcript 27 7053530
+C bind 7053530
+A dsig-spine/layout 479 7053534
+A dsig-spine/layout 1 7053534
+A dsig-spine/pcs-params 102 7053535
+A dsig-spine/statement 4791 7053571
+A dsig-spine/root 50 7053571
+C entry 7053615
+A dsig-spine/coprocessor 8 7053615
+A dsig-spine/word-and 32 7053616
+A dsig-spine/word-and 8 7053616
+S 7053618
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053620
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053622
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053624
+S 7053626
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053627
+S 7053629
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053630
+S 7053632
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053633
+S 7053635
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053637
+S 7053639
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053640
+S 7053642
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053643
+S 7053645
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053646
+S 7053648
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053649
+S 7053652
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 7053653
+S 7053655
+U
+U
+U
+U
+U
+A dsig-spine/word-and/finals 120 7053656
+S 7053658
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053659
+S 7053661
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053662
+S 7053664
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053665
+S 7053667
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053668
+S 7053670
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053671
+S 7053673
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053674
+S 7053676
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053677
+S 7053679
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053679
+S 7053682
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053682
+S 7053684
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053685
+S 7053687
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 7053688
+S 7053690
+U
+U
+U
+U
+U
+A dsig-spine/word-and/val 40 7053691
+C regions 7053691
+A dsig-spine/coprocessor 8 7053691
+A dsig-spine/ragged-simd-word-and 32 7053692
+A dsig-spine/ragged-simd-word-and 8 7053692
+S 7053694
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053696
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053698
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053700
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053703
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053705
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053707
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053709
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053710
+S 7053712
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053713
+S 7053715
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053717
+S 7053719
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053720
+S 7053722
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053723
+S 7053725
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053727
+S 7053729
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053730
+S 7053732
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053733
+S 7053735
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053737
+S 7053739
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053740
+S 7053742
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053743
+S 7053745
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053747
+S 7053749
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053750
+S 7053752
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053753
+S 7053755
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053756
+S 7053759
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053760
+S 7053762
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053763
+S 7053765
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053766
+S 7053768
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053770
+S 7053772
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053773
+S 7053775
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053776
+S 7053778
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053780
+S 7053782
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053783
+S 7053785
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053786
+S 7053788
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053790
+S 7053792
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 7053793
+S 7053795
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/finals 120 7053796
+A dsig-spine/ragged-simd-word-and/finals 120 7053798
+S 7053800
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053801
+S 7053803
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053804
+S 7053806
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053807
+S 7053809
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053810
+S 7053812
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053813
+S 7053815
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053816
+S 7053818
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053819
+S 7053821
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053822
+S 7053824
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053825
+S 7053827
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053828
+S 7053830
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053831
+S 7053833
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053834
+S 7053836
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/val 40 7053837
+A dsig-spine/ragged-simd-word-and/inner 80 7053838
+S 7053840
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053841
+S 7053843
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053844
+S 7053846
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053847
+S 7053849
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053850
+S 7053852
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053853
+S 7053855
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053856
+S 7053858
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053859
+S 7053861
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053862
+S 7053864
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 7053865
+S 7053867
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/val 40 7053868
+C arena_link 7053868
+A dsig-spine/coprocessor 8 7053868
+A dsig-spine/pointer-link/v4 208 7053870
+S 7053872
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053874
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053876
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053878
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053880
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053882
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053884
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053886
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7053888
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/rv 40 7053889
+A dsig-spine/pointer-link/index 80 7053890
+S 7053892
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053893
+S 7053895
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053896
+S 7053898
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053899
+S 7053901
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053902
+S 7053904
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053905
+S 7053907
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053908
+S 7053910
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053911
+S 7053913
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053914
+S 7053916
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053917
+S 7053919
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053920
+S 7053922
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053923
+S 7053925
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053925
+S 7053928
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053928
+S 7053931
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7053931
+S 7053933
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index-finals 80 7053934
+A dsig-spine/pointer-link/index-finals 40 7053935
+S 7053937
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053938
+S 7053940
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053941
+S 7053943
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053944
+S 7053946
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053947
+S 7053949
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053950
+S 7053952
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053953
+S 7053955
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7053956
+S 7053958
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7053959
+A dsig-spine/pointer-link/shares 80 7053960
+S 7053962
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053964
+S 7053966
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053968
+S 7053970
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053972
+S 7053974
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053976
+S 7053978
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053980
+S 7053982
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053984
+S 7053986
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053988
+S 7053991
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053993
+S 7053995
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7053997
+S 7053999
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054001
+S 7054003
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054005
+S 7054007
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054009
+S 7054011
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054013
+S 7054015
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054017
+S 7054019
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054022
+S 7054024
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054026
+S 7054028
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 480 7054032
+S 7054034
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054035
+S 7054037
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054038
+S 7054040
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054041
+S 7054043
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054044
+S 7054046
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054046
+S 7054049
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054049
+S 7054052
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054052
+S 7054054
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054055
+S 7054057
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054058
+S 7054060
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054061
+S 7054063
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054064
+S 7054066
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054067
+S 7054069
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054070
+S 7054072
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054073
+S 7054075
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054076
+S 7054078
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054079
+S 7054081
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054082
+S 7054084
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054085
+S 7054087
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054088
+S 7054090
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054091
+C exec_link 7054091
+A dsig-spine/coprocessor 8 7054091
+A dsig-spine/pointer-link/v4 648 7054096
+S 7054098
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054100
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054102
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054104
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054106
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054108
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054110
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054112
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054114
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054116
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054119
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054121
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/rv 40 7054121
+A dsig-spine/pointer-link/index 80 7054122
+S 7054124
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054125
+S 7054127
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054128
+S 7054130
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054131
+S 7054133
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054134
+S 7054136
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054137
+S 7054139
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054140
+S 7054142
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054143
+S 7054145
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054146
+S 7054148
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054149
+S 7054151
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054152
+S 7054154
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054155
+S 7054157
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054158
+S 7054160
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054161
+S 7054163
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 7054164
+S 7054166
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index-finals 640 7054171
+A dsig-spine/pointer-link/index-finals 40 7054172
+S 7054174
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054174
+S 7054177
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054177
+S 7054179
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054180
+S 7054182
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054183
+S 7054185
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054186
+S 7054188
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054189
+S 7054191
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054192
+S 7054194
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054195
+S 7054197
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054198
+S 7054200
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054201
+S 7054203
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054204
+S 7054206
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054207
+S 7054209
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054210
+S 7054212
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054213
+S 7054215
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054216
+S 7054218
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054219
+S 7054221
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054222
+S 7054224
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054225
+S 7054227
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054228
+S 7054230
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054231
+S 7054233
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054234
+S 7054236
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054237
+S 7054239
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054240
+S 7054242
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054242
+A dsig-spine/pointer-link/shares 80 7054243
+A dsig-spine/pointer-link/shares 80 7054244
+S 7054246
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 680 7054252
+S 7054254
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054255
+S 7054257
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054258
+S 7054260
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054260
+S 7054263
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054263
+S 7054266
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054266
+S 7054268
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054269
+S 7054271
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054272
+S 7054274
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054275
+S 7054277
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054278
+S 7054280
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054281
+S 7054283
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054284
+S 7054286
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054287
+S 7054289
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054290
+S 7054292
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054293
+S 7054295
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054296
+S 7054298
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054299
+S 7054301
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054302
+S 7054304
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054305
+S 7054307
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054308
+A dsig-spine/pointer-link/row 240 7054310
+S 7054312
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054314
+S 7054316
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054318
+S 7054320
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054322
+S 7054324
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054326
+S 7054328
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054330
+S 7054332
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054334
+S 7054336
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054339
+S 7054341
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054343
+S 7054345
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054347
+S 7054349
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054351
+S 7054353
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054355
+S 7054357
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054359
+S 7054361
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054363
+S 7054365
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054367
+S 7054369
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 7054372
+S 7054374
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 680 7054379
+S 7054381
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054382
+S 7054384
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054385
+S 7054387
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054388
+S 7054390
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054391
+S 7054393
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054394
+S 7054396
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054397
+S 7054399
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054400
+S 7054402
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054403
+S 7054405
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054406
+S 7054408
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054409
+S 7054411
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054412
+S 7054414
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054415
+S 7054417
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054417
+S 7054419
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054420
+S 7054422
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054423
+S 7054425
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054426
+S 7054428
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054429
+S 7054431
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054432
+S 7054434
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 7054435
+S 7054437
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 7054438
+C wiring 7054438
+A dsig-spine/coprocessor 8 7054438
+A dsig-spine/wiring/compact/v1 328 7054441
+S 7054443
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054445
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054447
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/wiring/parts/v2 40 7054448
+A dsig-spine/wiring/round 80 7054449
+S 7054451
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054452
+S 7054454
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054454
+S 7054457
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054457
+S 7054459
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054460
+S 7054462
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054463
+S 7054465
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054466
+S 7054468
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054469
+S 7054471
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054472
+S 7054474
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054475
+S 7054477
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 7054478
+S 7054480
+U
+U
+U
+U
+U
+A dsig-spine/wiring/value 40 7054481
+C claim_batch 7054481
+A dsig-slab/claim-batch/v1 16 7054481
+A dsig-slab/claim-batch/point 1080 7054489
+A dsig-slab/claim-batch/value 40 7054490
+A dsig-slab/claim-batch/point 1080 7054498
+A dsig-slab/claim-batch/value 40 7054499
+A dsig-slab/claim-batch/point 1080 7054507
+A dsig-slab/claim-batch/value 40 7054508
+A dsig-slab/claim-batch/point 1080 7054516
+A dsig-slab/claim-batch/value 40 7054516
+A dsig-slab/claim-batch/point 1080 7054525
+A dsig-slab/claim-batch/value 40 7054525
+A dsig-slab/claim-batch/point 1080 7054534
+A dsig-slab/claim-batch/value 40 7054534
+A dsig-slab/claim-batch/point 1080 7054542
+A dsig-slab/claim-batch/value 40 7054543
+A dsig-slab/claim-batch/point 1080 7054551
+A dsig-slab/claim-batch/value 40 7054552
+A dsig-slab/claim-batch/point 1080 7054560
+A dsig-slab/claim-batch/value 40 7054561
+A dsig-slab/claim-batch/point 1080 7054569
+A dsig-slab/claim-batch/value 40 7054570
+A dsig-slab/claim-batch/point 1080 7054578
+A dsig-slab/claim-batch/value 40 7054578
+A dsig-slab/claim-batch/point 1080 7054587
+A dsig-slab/claim-batch/value 40 7054587
+A dsig-slab/claim-batch/point 1080 7054596
+A dsig-slab/claim-batch/value 40 7054596
+S 7054598
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054599
+S 7054601
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054602
+S 7054604
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054605
+S 7054607
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054608
+S 7054610
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054611
+S 7054613
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054614
+S 7054616
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054617
+S 7054619
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054620
+S 7054622
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054623
+S 7054625
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054626
+S 7054628
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054629
+S 7054631
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054632
+S 7054634
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054635
+S 7054637
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054638
+S 7054640
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054641
+S 7054643
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054643
+S 7054646
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054646
+S 7054649
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054649
+S 7054651
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054652
+S 7054654
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054655
+S 7054657
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054658
+S 7054660
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054661
+S 7054663
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054664
+S 7054666
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054667
+S 7054669
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054670
+S 7054672
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054673
+S 7054675
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 7054676
+S 7054678
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/final 40 7054679
+C opening 7054679
+A binpcs/params 102 7054680
+A binpcs/root0 50 7054680
+A binpcs/num_claims 8 7054681
+A binpcs/point 1080 7054689
+A binpcs/value 40 7054689
+A binpcs/lanes 2560 7054708
+S 7054710
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054711
+A binpcs/fold_terms 80 7054712
+S 7054714
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054715
+A binpcs/fold_terms 80 7054716
+S 7054718
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054718
+A binpcs/fold_terms 80 7054719
+S 7054721
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054722
+A binpcs/fold_terms 80 7054723
+S 7054725
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054726
+A binpcs/fold_terms 80 7054727
+S 7054729
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054730
+A binpcs/fold_terms 80 7054730
+S 7054732
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/inner_root 50 7054733
+A binpcs/sumcheck 80 7054734
+A binpcs/fold_terms 80 7054735
+S 7054737
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054738
+A binpcs/fold_terms 80 7054738
+S 7054740
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054741
+A binpcs/fold_terms 80 7054742
+S 7054744
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/inner_root 50 7054745
+A binpcs/sumcheck 80 7054746
+A binpcs/fold_terms 80 7054746
+S 7054748
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054749
+A binpcs/fold_terms 80 7054750
+S 7054752
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054753
+A binpcs/fold_terms 80 7054754
+S 7054756
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/final 20520 7054907
+A binpcs/sumcheck 80 7054908
+S 7054910
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054911
+S 7054913
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054913
+S 7054916
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054916
+S 7054918
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054919
+S 7054921
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054922
+S 7054924
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054925
+S 7054927
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054928
+S 7054930
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 7054931
+S 7054933
+U
+U
+U
+U
+U
+A binpcs/pow 8 7054933
+S 7054935
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054937
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054939
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054941
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054943
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054945
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 7054947
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+Q bit_vars=27 rate=3 folds=[6;3;3] final=9 queries=117 pow=22 claims=1 perms=7054947 raw=179899,51696,40052,57994,8718,258046,99266,13627,41862,84026,166650,33393,104734,236315,98932,135430,162759,104689,37353,38483,180207,155951,140005,93262,195109,76977,70611,112392,49232,11282,248577,123295,85210,65686,236044,158606,20488,71402,137366,74823,77724,28066,114066,122719,237603,54084,49558,111447,244093,64303,58290,222569,42968,43743,63968,230594,156235,165870,31162,109817,103023,224373,25222,258202,139053,8596,109616,259537,248974,137336,143912,78077,16073,8603,105377,103311,238206,10495,200801,206030,55906,33560,18917,249580,12287,209689,2984,25961,234373,146430,194406,182859,1581,261775,205300,111034,1825,97303,92895,153546,64609,232076,257534,228840,132587,129606,165122,3101,35908,182752,170916,178472,149355,65698,164620,220825,107614
+M 18 117 1199 7055415 1581,1825,2984,3101,8596,8603,8718,10495,11282,12287,13627,16073,18917,20488,25222,25961,28066,31162,33393,33560,35908,37353,38483,40052,41862,42968,43743,49232,49558,51696,54084,55906,57994,58290,63968,64303,64609,65686,65698,70611,71402,74823,76977,77724,78077,84026,85210,92895,93262,97303,98932,99266,103023,103311,104689,104734,105377,107614,109616,109817,111034,111447,112392,114066,122719,123295,129606,132587,135430,137336,137366,139053,140005,143912,146430,149355,153546,155951,156235,158606,162759,164620,165122,165870,166650,170916,178472,179899,180207,182752,182859,194406,195109,200801,205300,206030,209689,220825,222569,224373,228840,230594,232076,234373,236044,236315,237603,238206,244093,248577,248974,249580,257534,258046,258202,259537,261775
+m 7056730
+M 15 117 848 7057081 197,228,373,387,1074,1075,1089,1311,1410,1535,1703,2009,2364,2561,3152,3245,3508,3895,4174,4195,4488,4669,4810,5006,5232,5371,5467,6154,6194,6462,6760,6988,7249,7286,7996,8037,8076,8210,8212,8826,8925,9352,9622,9715,9759,10503,10651,11611,11657,12162,12366,12408,12877,12913,13086,13091,13172,13451,13702,13727,13879,13930,14049,14258,15339,15411,16200,16573,16928,17167,17170,17381,17500,17989,18303,18669,19193,19493,19529,19825,20344,20577,20640,20733,20831,21364,22309,22487,22525,22844,22857,24300,24388,25100,25662,25753,26211,27603,27821,28046,28605,28824,29009,29296,29505,29539,29700,29775,30511,31072,31121,31197,32191,32255,32275,32442,32721
+m 7058045
+M 12 115 503 7058390 24,28,46,48,134,136,163,176,191,212,251,295,320,394,405,438,486,521,524,561,583,601,625,654,671,683,769,774,807,845,873,906,910,999,1004,1009,1026,1103,1115,1169,1202,1214,1219,1312,1331,1451,1457,1520,1545,1551,1609,1614,1635,1636,1646,1681,1712,1715,1734,1741,1756,1782,1917,1926,2025,2071,2116,2145,2146,2172,2187,2248,2287,2333,2399,2436,2441,2478,2543,2572,2580,2591,2603,2670,2788,2810,2815,2855,2857,3037,3048,3137,3207,3219,3276,3450,3477,3505,3575,3603,3626,3662,3688,3692,3712,3721,3813,3884,3890,3899,4023,4031,4034,4055,4090
+m 7059007

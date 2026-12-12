@@ -697,8 +697,8 @@ in `wire/helper-speakers.md` [C, a helper's reading; section 7 says what I check
 
 `dsig-v2/notes/wire/`: `apply_patch.py` (the event log, applied to a copy), `sem_vm_wire_trace.rs`
 (an example for `panzk-zkvm`), `wire_accounting.rs` (an example for `dsig-binfield`),
-`wire_count.py` (the counts of this note from a trace), the traces `tree_13.trace`,
-`merkle_4096.trace`, `vp_c22.trace`, the outputs `accounting.txt`, `sem.txt`, `vp.txt`, and the
+`wire_count.py` (the counts of this note from a trace), the traces `tree_13.trace.txt`,
+`merkle_4096.trace.txt`, `vp_c22.trace.txt`, the outputs `accounting.txt`, `sem.txt`, `vp.txt`, and the
 helpers' tables `helper-inventory.md`, `helper-speakers.md`.
 
 hbox (i9-12900), a copy of `1f60faf5` made with `git archive`, in `/home/hbox/lanes/dww-lane-wire`
@@ -710,7 +710,7 @@ through `swarm-build`; release profile, default flags, `DSIG_THREADS=8`, one run
         --example sem_vm_wire_trace -- tree 13 merkle 4096
     WIRE_OUT=out VP_SHAPES=c22 SEMVM_VERIFY_TRACE=1 cargo test --release -p panzk-zkvm \
         --features dsig-field/opcount --lib query_phase_measure -- --ignored --nocapture
-    python3 wire_count.py out/vp_c22.trace \
+    python3 wire_count.py vp_c22.trace.txt \
         --skip dsig-slab/claim-batch/point,binpcs/params,binpcs/root0,binpcs/num_claims,binpcs/point,binpcs/value \
         [--replace dsig-spine/statement=12]
 
