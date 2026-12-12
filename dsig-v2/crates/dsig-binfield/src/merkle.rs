@@ -1,6 +1,5 @@
-//! Binary-field leaf hashers and re-exports over [`dsig_field::merkle`].
-
-pub use dsig_field::merkle::{MerkleTree, hash_leaves, root_from_opening};
+//! The binary proof system's digests, trees and leaf hashers, over [`dsig_field::merkle`] at
+//! [`BIN_DIGEST_BYTES`].
 
 /// The width in bytes of every digest of the binary proof system's Merkle trees: commitment
 /// roots, siblings, inner roots, the hiding openings' `Standard128` trees, Twist's memory roots
@@ -23,6 +22,12 @@ pub fn bin_hash_node(left: &BinDigest, right: &BinDigest) -> BinDigest {
 #[inline]
 pub fn bin_hash_leaf(bytes: &[u8]) -> BinDigest {
     dsig_field::keccak::hash_leaf_n(bytes)
+}
+
+/// The leaf digests `leaf(0..count)` of a binary-system tree, in parallel
+/// ([`dsig_field::merkle::hash_leaves_n`] at [`BIN_DIGEST_BYTES`]).
+pub fn bin_hash_leaves(count: usize, leaf: impl Fn(usize) -> BinDigest + Sync) -> Vec<BinDigest> {
+    dsig_field::merkle::hash_leaves_n(count, leaf)
 }
 
 /// The root a merged opening of the binary system's tree reconstructs

@@ -61,7 +61,7 @@ use dsig_field::par;
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
-use crate::merkle::{BinMerkleTree, hash_leaf_ext, hash_leaves, hash_leaves_ext_batch, bin_root_from_opening};
+use crate::merkle::{BinMerkleTree, bin_hash_leaves, bin_root_from_opening, hash_leaf_ext, hash_leaves_ext_batch};
 use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, RingFrobCoeffs, powers_alpha, ring_tensor};
 use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
@@ -290,7 +290,7 @@ pub fn commit(params: &ZkPcsParams, message: &[BinExt], mut sample: impl FnMut()
     let (f1, f2) = (affine_ntt(&p1, params.d0(), &dom, 0), affine_ntt(&p2, params.d0(), &dom, 0));
     let w = 1usize << params.fold_schedule[0];
     let salts: Vec<BinExt> = (0..f1.len() / w).map(|_| sample()).collect();
-    let tree = BinMerkleTree::new(hash_leaves(salts.len(), |j| {
+    let tree = BinMerkleTree::new(bin_hash_leaves(salts.len(), |j| {
         leaf_digest(&f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])
     }));
     let commitment = ZkCommitment { root: tree.root() };
