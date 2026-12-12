@@ -67,7 +67,7 @@ use dsig_slab::binext_mul::{BinExtSystem, SLOT_WORD_STRIDE, SimdBinExtMulCo, Sim
 use dsig_slab::intmul::{
     IntMulCo, IntMulInstance, IntMulMode, IntMulProof, IntMulZkCo, IntMulZkProof, mul_u64_to_u128,
 };
-use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof};
+use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
 use dsig_slab::keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
@@ -2310,7 +2310,7 @@ impl SemVmProgram {
             }
             let seg = layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")))?;
             let stride_vars = 6 + r.system.transparent_word_vars();
-            hosts.push(AdjacentHost { seg, lane_vars: lv, stride_vars, shift: 1, record: r.record.clone(), ports: r.adj_ports.clone() });
+            hosts.push(AdjacentHost { seg, lane_vars: lv, stride_vars, target: StaticTarget::Shift(1), source: None, record: r.record.clone(), ports: r.adj_ports.clone() });
         }
         if hosts.is_empty() {
             return Ok(None);

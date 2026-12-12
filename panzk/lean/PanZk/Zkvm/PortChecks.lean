@@ -21,10 +21,15 @@ host and the pointer `u ↦ u + 1` (`shiftDefect`).
   `(τ_b, γ, τ, μ)`. A corollary of `lookup_link_rejects`.
 * `shift_link_complete`: if every enabled port holds the next record, the defect is zero at every
   coin.
-* `shiftDefect_cube`: the defect is `Σ_u eq(τ, u) · summand(u)`, the summand being the Rust
-  `shift_summand` (`shiftSummand`) of lane `u`'s values (`laneEn`, `lanePort`, `laneNext`), so
+* Static links: `staticDefect` is the same defect with any pointer `σ` that is a fixed function
+  of the port's row, into any entries (another region's records): `static_link_rejects`,
+  `static_link_complete`; `row_link_rejects` (every lane reads row `r₀`: a broadcast) and
+  `cross_shift_link_rejects` (lane `u` reads lane `u + s` of another region of `2^mB` lanes).
+  The shift defect is `σ u = u + 1` into `nextRec`.
+* `staticDefect_cube`: the defect is `Σ_u eq(τ, u) · summand(u)`, the summand being the Rust
+  `shift_summand` (`shiftSummand`) of lane `u`'s values (`laneEn`, `lanePort`, `laneEntry`), so
   it is the hypercube sum the degree-3 shift sum-check proves zero.
-* `shift_check_sound`: the shift sum-check composed with the rejection. If an enabled port is
+* `static_check_sound`: the shift sum-check composed with the rejection. If an enabled port is
   wrong, the coins and challenges `(z, ρ)` on which the verifier accepts *and* the values the
   prover sends at `ρ` are the true ones number at most `((6 + C + m + P) + 3 m) / |S|` of all.
   As in `Dsig.Spine.ClaimBatch.claim_batch_sound` the true partial sums `Tsum` and round
@@ -64,11 +69,14 @@ is claimed on both sides (`alignedVal`).
   per-column one.
 * `shiftW_bits`: the verifier's carry automaton for the shift by `s` is, on Boolean points, the
   relation `[y = x + s]` with no overflow (`shiftW_bits_one`: the successor).
+* `mle_shiftTab`: at every `ρ`, `shiftW s ρ y cin` is the multilinear extension in `y` of its
+  values on Boolean `y`: the shift-by-`s` analogue of `mle_succTab`.
 
 ## 5. Teeth (over `Int`)
 
 `tooth_chain_holds`, `tooth_chain_breaks`, `tooth_last_enabled`, `tooth_last_zero_tuple`,
-`tooth_aligned_swapped`. The last-lane tooth with a zero tuple is accepted: an enabled port at
+`tooth_aligned_swapped`, `tooth_row_holds`, `tooth_row_breaks` (a broadcast, and a consumer
+holding another value). The last-lane tooth with a zero tuple is accepted: an enabled port at
 the last lane is refused only because the record's `en` word is nonzero.
 -/
 
@@ -161,6 +169,56 @@ def shiftDefect (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → L
     (rec : Nat → List Nat) (τb γ τ μ : List R) : R :=
   lookupDefect [m] (fun _ => 0) P en (fun _ u => u + 1) port (nextRec m C rec) τb γ τ μ
 
+/-- **The static defect**: a host of `2^m` lanes and `P` ports, the pointer a fixed function `σ` of
+the port's own row into the entries `entry`, which may be another region's records. The shift
+link is `σ u = u + s` into `nextRec` (the records, the zero tuple past the last lane); a link to
+one fixed row is `σ u = r₀`; a link to another region is `entry` its records. -/
+def staticDefect (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (σ : Nat → Nat) (entry : Nat → List Nat) (τb γ τ μ : List R) : R :=
+  lookupDefect [m] (fun _ => 0) P en (fun _ u => σ u) port entry τb γ τ μ
+
+/-- **A static link rejects.** If an enabled port of lane `u₀` holds a tuple different from
+`entry (σ u₀)`, the static defect vanishes on at most `(6 + C + m + P) · |S|^(n-1)` of the coins
+in `S^n`, `n = 6 + C + m + P`, whatever `σ` and `entry` are. -/
+theorem static_link_rejects (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (σ : Nat → Nat) (entry : Nat → List Nat) (s₀ u₀ : Nat)
+    (hs : s₀ < P) (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hle : (entry (σ u₀)).length = C) (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwe : ∀ x ∈ entry (σ u₀), x < 2 ^ 64) (hbad : entry (σ u₀) ≠ port s₀ u₀) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (staticDefect m P C en port σ entry ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) :=
+  lookup_link_rejects S hS [m] (fun _ => 0) P C en (fun _ u => σ u) port entry s₀ u₀ hs (by simp) hu
+    hen hlp hle hwp hwe hbad
+
+/-- A port that differs from row `r₀` of the target: the link to one fixed row. -/
+theorem row_link_rejects (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (r₀ s₀ u₀ : Nat) (hs : s₀ < P)
+    (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hle : (rec r₀).length = C) (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64) (hwe : ∀ x ∈ rec r₀, x < 2 ^ 64)
+    (hbad : rec r₀ ≠ port s₀ u₀) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (staticDefect m P C en port (fun _ => r₀) rec ((z.take (6 + C)).take 6) ((z.take (6 + C)).drop 6)
+          ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) :=
+  static_link_rejects S hS m P C en port (fun _ => r₀) rec s₀ u₀ hs hu hen hlp hle hwp hwe hbad
+
+/-- A port of a host of `2^m` lanes that differs from lane `u₀ + s` of another region of `2^mB`
+lanes (the zero tuple past its last lane). -/
+theorem cross_shift_link_rejects (S : List R) (hS : S.Nodup) (m mB P C s : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (recB : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
+    (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hlr : (nextRec mB C recB (u₀ + s)).length = C) (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwr : ∀ x ∈ nextRec mB C recB (u₀ + s), x < 2 ^ 64)
+    (hbad : nextRec mB C recB (u₀ + s) ≠ port s₀ u₀) :
+    ((tuples S ((6 + C) + (m + P))).filter (fun z => decide
+        (staticDefect m P C en port (· + s) (nextRec mB C recB) ((z.take (6 + C)).take 6)
+          ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m) = zero))).length
+        * S.length
+      ≤ ((6 + C) + (m + P)) * S.length ^ ((6 + C) + (m + P)) :=
+  static_link_rejects S hS m P C en port (· + s) (nextRec mB C recB) s₀ u₀ hs hu hen hlp hlr hwp hwr hbad
+
 omit [LawfulIntegralDomain R] [DecidableEq R] in
 theorem hostPt_one (m : Nat) (τ : List R) (hτ : τ.length = m) : hostPt [m] 0 τ = τ := by
   unfold hostPt
@@ -223,31 +281,37 @@ theorem shift_link_rejects_last (S : List R) (hS : S.Nodup) (m P C : Nat) (en : 
     (fun h => absurd h (by omega)) hwp (fun h => absurd h (by omega))
     (by unfold nextRec; rw [ite_eq_right (by omega)]; exact fun h => hbad h.symm)
 
-/-- **Completeness.** If every enabled port holds the next record, the shift defect is zero at
+/-- **Completeness.** If every enabled port holds its target entry, the static defect is zero at
 every coin. -/
-theorem shift_link_complete (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
-    (rec : Nat → List Nat)
-    (hok : ∀ s u, s < P → u < 2 ^ m → en s u ≠ zero → port s u = nextRec m C rec (u + 1))
+theorem static_link_complete (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (σ : Nat → Nat) (entry : Nat → List Nat)
+    (hok : ∀ s u, s < P → u < 2 ^ m → en s u ≠ zero → port s u = entry (σ u))
     (τb γ τ μ : List R) (hτ : τ.length = m) :
-    shiftDefect m P C en port rec τb γ τ μ = zero := by
-  unfold shiftDefect lookupDefect
+    staticDefect m P C en port σ entry τb γ τ μ = zero := by
+  unfold staticDefect lookupDefect
   apply sumTo_eq_zero
   intro s hs
-  have hz : mle (fun u => mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))) τ
-      = zero := by
+  have hz : mle (fun u => mul (en s u) (portDefect τb γ (entry (σ u)) (port s u))) τ = zero := by
     rw [mle_congr τ (w := fun _ => (zero : R)) ?_, mle_const]
     intro u hu
     by_cases he : en s u = zero
     · show mul (en s u) _ = zero
       rw [he, LawfulCommRing.zero_mul]
-    · show mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u)) = zero
+    · show mul (en s u) (portDefect τb γ (entry (σ u)) (port s u)) = zero
       rw [hok s u hs (by rw [hτ] at hu; exact hu) he]
       unfold portDefect
       rw [LawfulCommRing.sub_self, LawfulCommRing.mul_zero]
   rw [hostPt_one m τ hτ]
-  show mul (μ.getD s zero)
-    (mle (fun u => mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))) τ) = zero
+  show mul (μ.getD s zero) (mle (fun u => mul (en s u) (portDefect τb γ (entry (σ u)) (port s u))) τ) = zero
   rw [hz, LawfulCommRing.mul_zero]
+
+/-- The shift link's completeness: every enabled port holds the next record. -/
+theorem shift_link_complete (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (rec : Nat → List Nat)
+    (hok : ∀ s u, s < P → u < 2 ^ m → en s u ≠ zero → port s u = nextRec m C rec (u + 1))
+    (τb γ τ μ : List R) (hτ : τ.length = m) :
+    shiftDefect m P C en port rec τb γ τ μ = zero :=
+  static_link_complete m P C en port (· + 1) (nextRec m C rec) hok τb γ τ μ hτ
 
 /-- The Rust `shift_summand` without `eq(τ, u)`, on the values it ends with: `en` per port, the
 coordinates per port, the next record. `Σ_p μ_p en_p Σ_c γ_c (N_c - P_pc)`. -/
@@ -263,22 +327,23 @@ def laneEn (P : Nat) (en : Nat → Nat → R) (u : Nat) : List R := (List.range 
 def lanePort (P : Nat) (port : Nat → Nat → List Nat) (τb : List R) (u : Nat) : List (List R) :=
   (List.range P).map (fun p => (port p u).map (compress τb))
 
-/-- Lane `u`'s compressed next record (`0` at the last lane). -/
-def laneNext (m C : Nat) (rec : Nat → List Nat) (τb : List R) (u : Nat) : List R :=
-  (nextRec m C rec (u + 1)).map (compress τb)
+/-- Lane `u`'s compressed target entry `entry (σ u)` (the next record for the shift link). -/
+def laneEntry (σ : Nat → Nat) (entry : Nat → List Nat) (τb : List R) (u : Nat) : List R :=
+  (entry (σ u)).map (compress τb)
 
 omit [DecidableEq R] in
-/-- **The shift defect is the shift sum-check's hypercube sum**:
-`Σ_u eq(τ, u) · shift_summand(lane u's values)`. -/
-theorem shiftDefect_cube (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
-    (rec : Nat → List Nat) (τb γ τ μ : List R) (hτ : τ.length = m) (hγ : γ.length = C) :
-    shiftDefect m P C en port rec τb γ τ μ
+/-- **The static defect is the shift sum-check's hypercube sum**:
+`Σ_u eq(τ, u) · shift_summand(lane u's values)`, the target column `entry (σ u)`. -/
+theorem staticDefect_cube (m P C : Nat) (en : Nat → Nat → R) (port : Nat → Nat → List Nat)
+    (σ : Nat → Nat) (entry : Nat → List Nat) (τb γ τ μ : List R) (hτ : τ.length = m)
+    (hγ : γ.length = C) :
+    staticDefect m P C en port σ entry τb γ τ μ
       = sumTo (fun u => mul (eqTab τ u) (shiftSummand P C γ μ (laneEn P en u)
-          (lanePort P port τb u) (laneNext m C rec τb u))) (2 ^ m) := by
-  have h0 : shiftDefect m P C en port rec τb γ τ μ
+          (lanePort P port τb u) (laneEntry σ entry τb u))) (2 ^ m) := by
+  have h0 : staticDefect m P C en port σ entry τb γ τ μ
       = sumTo (fun s => sumTo (fun u => mul (μ.getD s zero) (mul (eqTab τ u)
-          (mul (en s u) (portDefect τb γ (nextRec m C rec (u + 1)) (port s u))))) (2 ^ m)) P := by
-    unfold shiftDefect lookupDefect
+          (mul (en s u) (portDefect τb γ (entry (σ u)) (port s u))))) (2 ^ m)) P := by
+    unfold staticDefect lookupDefect
     apply sumTo_congr
     intro s _
     rw [hostPt_one m τ hτ, ← sum_eq_mul_eq_mle τ, hτ]
@@ -290,7 +355,7 @@ theorem shiftDefect_cube (m P C : Nat) (en : Nat → Nat → R) (port : Nat → 
   rw [← pl_sumTo_mul_left]
   apply sumTo_congr
   intro p hp
-  unfold laneEn lanePort laneNext
+  unfold laneEn lanePort laneEntry
   rw [getD_range_map _ _ _ hp, getD_range_map _ _ _ hp, portDefect_sum τb γ C hγ]
   simp only [getD_map_compress]
   rw [← mul_assoc (μ.getD p zero), mul_comm (μ.getD p zero) (eqTab τ u), mul_assoc,
@@ -310,19 +375,19 @@ def shiftAccepts (m P C : Nat) (Prv : List R → List R → UniPoly R)
         (vals z ρ).1 (vals z ρ).2.1 (vals z ρ).2.2))
   | none => false
 
-/-- **Soundness of the shift check.** If an enabled port of lane `u₀` holds a tuple different
-from `nextRec (u₀ + 1)`, the coins and challenges `(z, ρ) ∈ S^n × S^m` on which the verifier
-accepts and the prover's values at `ρ` are the true ones number at most
-`((6 + C + m + P) + 3 m) · |S|^(n + m) / |S|`, `n = 6 + C + m + P`. -/
-theorem shift_check_sound (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
-    (port : Nat → Nat → List Nat) (rec : Nat → List Nat) (s₀ u₀ : Nat) (hs : s₀ < P)
-    (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
-    (hlr : u₀ + 1 < 2 ^ m → (rec (u₀ + 1)).length = C)
-    (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
-    (hwr : u₀ + 1 < 2 ^ m → ∀ x ∈ rec (u₀ + 1), x < 2 ^ 64)
-    (hbad : nextRec m C rec (u₀ + 1) ≠ port s₀ u₀)
+/-- **Soundness of the static check** (the shift check of `AdjacentLinkCo`, whatever its pointer
+`σ` and target `entry`). If an enabled port of lane `u₀` holds a tuple different from
+`entry (σ u₀)`, the coins and challenges `(z, ρ) ∈ S^n × S^m` on which the verifier accepts and
+the prover's values at `ρ` are the true ones number at most
+`((6 + C + m + P) + 3 m) · |S|^(n + m) / |S|`, `n = 6 + C + m + P`. The adjacent call is
+`σ u = u + 1` into `nextRec`. -/
+theorem static_check_sound (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat → Nat → R)
+    (port : Nat → Nat → List Nat) (σ : Nat → Nat) (entry : Nat → List Nat) (s₀ u₀ : Nat)
+    (hs : s₀ < P) (hu : u₀ < 2 ^ m) (hen : en s₀ u₀ ≠ zero) (hlp : (port s₀ u₀).length = C)
+    (hle : (entry (σ u₀)).length = C) (hwp : ∀ x ∈ port s₀ u₀, x < 2 ^ 64)
+    (hwe : ∀ x ∈ entry (σ u₀), x < 2 ^ 64) (hbad : entry (σ u₀) ≠ port s₀ u₀)
     (Tsum : List R → List R → R) (G : List R → List R → UniPoly R)
-    (hinit : ∀ z, Tsum z [] = shiftDefect m P C en port rec ((z.take (6 + C)).take 6)
+    (hinit : ∀ z, Tsum z [] = staticDefect m P C en port σ entry ((z.take (6 + C)).take 6)
       ((z.take (6 + C)).drop 6) ((z.drop (6 + C)).take m) ((z.drop (6 + C)).drop m))
     (hG : ∀ z pref x, pref.length < m → (G z pref).eval x = Tsum z (pref ++ [x]))
     (hdeg : ∀ z pref, pref.length < m → (G z pref).coeffs.length ≤ 4)
@@ -339,7 +404,7 @@ theorem shift_check_sound (S : List R) (hS : S.Nodup) (m P C : Nat) (en : Nat �
           = trueVals (w.take ((6 + C) + (m + P))) (w.drop ((6 + C) + (m + P)))))).length
         * S.length
       ≤ (((6 + C) + (m + P)) + m * 3) * S.length ^ (((6 + C) + (m + P)) + m) := by
-  have hA := shift_link_rejects S hS m P C en port rec s₀ u₀ hs hu hen hlp hlr hwp hwr hbad
+  have hA := static_link_rejects S hS m P C en port σ entry s₀ u₀ hs hu hen hlp hle hwp hwe hbad
   refine count_compose S _ m _ (m * 3) _ _ hA (fun z hz hAz => ?_)
   have hlz := tuples_length S _ z hz
   have hclaim : (zero : R) ≠ Tsum z [] := by
@@ -823,6 +888,76 @@ theorem shiftW_bits_one (n x y : Nat) (hx : x < 2 ^ n) (hy : y < 2 ^ n) (hn : 1 
   rw [shiftW_bits n x y 1 false hx hy, Nat.mod_eq_of_lt hn]
   rfl
 
+theorem one_sub_one_sub (r : R) : sub one (sub one r) = r := by
+  rw [LawfulCommRing.sub_eq_add_neg, LawfulCommRing.sub_eq_add_neg, neg_add, neg_neg,
+    ← LawfulCommRing.add_assoc, ← LawfulCommRing.sub_eq_add_neg, LawfulCommRing.sub_self,
+    LawfulCommRing.zero_add]
+
+/-- `eq(r, ·)` folds at `c` to `eq(r, c)`. -/
+theorem fold_eqBit (r c W : R) :
+    add (mul (eqBit r zero) W) (mul c (sub (mul (eqBit r one) W) (mul (eqBit r zero) W)))
+      = mul (eqBit r c) W := by
+  have e0 : eqBit r zero = sub one r := by
+    unfold eqBit
+    rw [LawfulCommRing.mul_zero, LawfulCommRing.sub_zero, LawfulCommRing.mul_one, LawfulCommRing.zero_add]
+  have e1 : eqBit r one = r := by
+    unfold eqBit
+    rw [LawfulCommRing.mul_one, LawfulCommRing.sub_self, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
+  have h := fold_succ (sub one r) c W W
+  rw [one_sub_one_sub] at h
+  rw [e0, e1, h]
+  unfold eqBit
+  rw [LawfulCommRing.right_distrib, LawfulCommRing.add_comm]
+
+/-- **`S_s~(ρ, y)` is the multilinear extension in `y`** of `v ↦ S_s~(ρ, bits v)`, at every `ρ`,
+from either carry: the shift-by-`s` analogue of `mle_succTab`, so the verifier's carry automaton
+is the extension the lane batch's last round needs. -/
+theorem mle_shiftTab : ∀ (s : Nat) (cin : Bool) (ρ y : List R), ρ.length = y.length →
+    mle (fun v => shiftW s ρ ((bitsOf ρ.length v).map bitVal) cin) y = shiftW s ρ y cin
+  | _, _, [], [], _ => rfl
+  | _, _, [], _ :: _, h => by simp at h
+  | _, _, _ :: _, [], h => by simp at h
+  | s, cin, r :: rs, c :: cs, h => by
+    have hl : rs.length = cs.length := by simpa using h
+    have hT : ∀ v, shiftW s (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal) cin
+        = shiftW s (r :: rs) (bitVal (v % 2 == 1) :: (bitsOf rs.length (v / 2)).map bitVal) cin :=
+      fun _ => rfl
+    have b0 : ∀ j, (bitVal ((2 * j) % 2 == 1) : R) = zero := fun j => by
+      rw [show (2 * j) % 2 = 0 by omega]; rfl
+    have b1 : ∀ j, (bitVal ((2 * j + 1) % 2 == 1) : R) = one := fun j => by
+      rw [show (2 * j + 1) % 2 = 1 by omega]; rfl
+    have d0 : ∀ j, (2 * j) / 2 = j := fun j => by omega
+    have d1 : ∀ j, (2 * j + 1) / 2 = j := fun j => by omega
+    show mle (foldLow (fun v => shiftW s (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal) cin) c) cs = _
+    by_cases hc : ((s % 2 == 1) == cin) = true
+    · have hfold : foldLow (fun v => shiftW s (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal) cin) c
+          = fun j => mul (eqBit r c) (shiftW (s / 2) rs ((bitsOf rs.length j).map bitVal) cin) := by
+        funext j
+        show add (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal) cin)
+            (mul c (sub (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j + 1)).map bitVal) cin)
+              (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal) cin))) = _
+        rw [hT (2 * j), hT (2 * j + 1), b0, b1, d0, d1]
+        simp only [shiftW, hc, ite_true]
+        exact fold_eqBit r c _
+      rw [hfold, mle_scale, mle_shiftTab (s / 2) cin rs cs hl]
+      simp only [shiftW, hc, ite_true]
+    · have hfold : foldLow (fun v => shiftW s (r :: rs) ((bitsOf (rs.length + 1) v).map bitVal) cin) c
+          = fun j => add (mul (mul r (sub one c)) (shiftW (s / 2) rs ((bitsOf rs.length j).map bitVal) true))
+              (mul (mul (sub one r) c) (shiftW (s / 2) rs ((bitsOf rs.length j).map bitVal) false)) := by
+        funext j
+        show add (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal) cin)
+            (mul c (sub (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j + 1)).map bitVal) cin)
+              (shiftW s (r :: rs) ((bitsOf (rs.length + 1) (2 * j)).map bitVal) cin))) = _
+        rw [hT (2 * j), hT (2 * j + 1), b0, b1, d0, d1]
+        simp only [shiftW, hc, ite_false, Bool.false_eq_true]
+        simp only [LawfulCommRing.mul_zero, LawfulCommRing.zero_mul, zero_add, add_zero,
+          LawfulCommRing.sub_zero, mul_one, LawfulCommRing.sub_self]
+        exact fold_succ r c _ _
+      rw [hfold, mle_add, mle_scale, mle_scale, mle_shiftTab (s / 2) true rs cs hl,
+        mle_shiftTab (s / 2) false rs cs hl]
+      simp only [shiftW, hc, ite_false, Bool.false_eq_true]
+      exact LawfulCommRing.add_comm _ _
+
 end Strides
 
 section Teeth
@@ -915,10 +1050,33 @@ theorem tooth_shift_other_stride : shiftW 2 ((bitsOf 3 3).map bitVal : List Int)
 theorem tooth_shift_no_wrap : shiftW 3 ((bitsOf 3 6).map bitVal : List Int) ((bitsOf 3 1).map bitVal) false = 0 := by
   decide
 
+/-- A target of one row, record `(7)`; both lanes of the host read row `0`. -/
+def rowRec : Nat → List Nat := fun _ => [7]
+def rowEn : Nat → Nat → Int := fun _ _ => 1
+def rowPort : Nat → Nat → List Nat := fun _ _ => [7]
+def rowPortBad : Nat → Nat → List Nat := fun _ u => if u = 1 then [6] else [7]
+
+/-- **A broadcast holds**: every lane holds row `0`'s record, at every coin. -/
+theorem tooth_row_holds (τb γ τ μ : List Int) (hτ : τ.length = 1) :
+    staticDefect 1 1 1 rowEn rowPort (fun _ => 0) rowRec τb γ τ μ = zero :=
+  static_link_complete 1 1 1 rowEn rowPort (fun _ => 0) rowRec (fun _ _ _ _ _ => rfl) τb γ τ μ hτ
+
+/-- **A consumer that holds another value has a nonzero defect** (at `τ = 1`, lane 1). -/
+theorem tooth_row_breaks :
+    staticDefect 1 1 1 rowEn rowPortBad (fun _ => 0) rowRec [0, 0, 0, 0, 0, 0] [1] [1] [1] ≠ (zero : Int) := by
+  decide
+
+/-- An instance of `mle_shiftTab` off the cube (`s = 3`, `ρ = (2, 5)`, `y = (3, 4)`), computed. -/
+theorem tooth_shiftTab_point :
+    mle (fun v => shiftW 3 ([2, 5] : List Int) ((bitsOf 2 v).map bitVal) false) [3, 4]
+      = shiftW 3 ([2, 5] : List Int) [3, 4] false := by
+  decide
+
 end Teeth
 
 #assert_std_axioms shift_link_rejects shift_link_rejects_next shift_link_rejects_last
-  shift_link_complete shiftDefect_cube shift_check_sound
+  shift_link_complete static_link_rejects row_link_rejects cross_shift_link_rejects static_link_complete
+  staticDefect_cube static_check_sound
 #assert_std_axioms succEval_cons succEval_bits succEval_bits_snd succ_sum mle_succTab
 #assert_std_axioms aligned_link_rejects aligned_link_sound
 #assert_std_axioms tooth_chain_holds tooth_chain_breaks tooth_last_enabled tooth_last_zero_tuple
@@ -926,5 +1084,6 @@ end Teeth
 #assert_std_axioms foldAll_append foldAll_shift mle_blocks tooth_mle_blocks_instance tooth_mle_blocks_offset
 #assert_std_axioms shiftSummand_compress shiftW_bits shiftW_bits_one tooth_shift_holds tooth_shift_other_stride
   tooth_shift_no_wrap
+#assert_std_axioms fold_eqBit mle_shiftTab tooth_row_holds tooth_row_breaks tooth_shiftTab_point
 
 end PanZk.Zkvm.PortChecks
