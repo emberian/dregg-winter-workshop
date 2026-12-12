@@ -1,0 +1,103 @@
+### COUNTS before
+=== perm carried 4096 threads=8
+table logical 2^26 committed 2^25 pieces 9 data_bits 18615488
+prove ops: ExtMul=15167678 ExtScalarMul=13352297 ExtSquare=2732 BaseMul=79961389 Clmul=409671578 Permutation12=810515 Permutation24=0
+verify ops: ExtMul=101234 ExtScalarMul=96822 ExtSquare=8332 BaseMul=22279 Clmul=2416904 Permutation12=4752 Permutation24=0
+=== perm carried 8192 threads=8
+table logical 2^27 committed 2^26 pieces 9 data_bits 37227712
+prove ops: ExtMul=27348358 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=783886718 Permutation12=2193685 Permutation24=0
+verify ops: ExtMul=102064 ExtScalarMul=47862 ExtSquare=8652 BaseMul=22690 Clmul=2186865 Permutation12=5600 Permutation24=0
+=== digest50 carried 1024 threads=8
+table logical 2^25 committed 2^24 pieces 38 data_bits 9262848
+prove ops: ExtMul=11672447 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=234571800 Permutation12=385097 Permutation24=0
+verify ops: ExtMul=117008 ExtScalarMul=29355 ExtSquare=8012 BaseMul=27380 Clmul=2325080 Permutation12=5152 Permutation24=0
+=== digest50 carried 4096 threads=8
+table logical 2^27 committed 2^26 pieces 38 data_bits 36984576
+prove ops: ExtMul=43968291 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=1055190353 Permutation12=1498307 Permutation24=0
+verify ops: ExtMul=118912 ExtScalarMul=47955 ExtSquare=8652 BaseMul=28530 Clmul=2451890 Permutation12=6062 Permutation24=0
+=== sumcheck lookup 12 threads=8
+table logical 2^26 committed 2^26 pieces 9 data_bits 45617216
+prove ops: ExtMul=36217072 ExtScalarMul=26730295 ExtSquare=1 BaseMul=168300679 Clmul=878797689 Permutation12=2030818 Permutation24=0
+verify ops: ExtMul=34752 ExtScalarMul=47890 ExtSquare=7043 BaseMul=27662 Clmul=862912 Permutation12=4694 Permutation24=0
+### COUNTS a1
+=== perm carried 4096 threads=8
+table logical 2^26 committed 2^25 pieces 9 data_bits 18615488
+prove ops: ExtMul=15167678 ExtScalarMul=13352297 ExtSquare=2732 BaseMul=79961389 Clmul=409671578 Permutation12=818707 Permutation24=0
+verify ops: ExtMul=101234 ExtScalarMul=96822 ExtSquare=8332 BaseMul=22279 Clmul=2416904 Permutation12=4752 Permutation24=0
+=== perm carried 8192 threads=8
+table logical 2^27 committed 2^26 pieces 9 data_bits 37227712
+prove ops: ExtMul=27348358 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=783886718 Permutation12=2005269 Permutation24=0
+verify ops: ExtMul=102064 ExtScalarMul=47862 ExtSquare=8652 BaseMul=22690 Clmul=2186865 Permutation12=5600 Permutation24=0
+=== digest50 carried 1024 threads=8
+table logical 2^25 committed 2^24 pieces 38 data_bits 9262848
+prove ops: ExtMul=11672447 ExtScalarMul=3534685 ExtSquare=2732 BaseMul=19011716 Clmul=234571800 Permutation12=331849 Permutation24=0
+verify ops: ExtMul=117008 ExtScalarMul=29355 ExtSquare=8012 BaseMul=27380 Clmul=2325080 Permutation12=5152 Permutation24=0
+=== digest50 carried 4096 threads=8
+table logical 2^27 committed 2^26 pieces 38 data_bits 36984576
+prove ops: ExtMul=43968291 ExtScalarMul=26730355 ExtSquare=2732 BaseMul=168305059 Clmul=1055190353 Permutation12=1494211 Permutation24=0
+verify ops: ExtMul=118912 ExtScalarMul=47955 ExtSquare=8652 BaseMul=28530 Clmul=2451890 Permutation12=6062 Permutation24=0
+=== sumcheck lookup 12 threads=8
+table logical 2^26 committed 2^26 pieces 9 data_bits 45617216
+prove ops: ExtMul=36209388 ExtScalarMul=26730295 ExtSquare=1 BaseMul=168300679 Clmul=878682429 Permutation12=2628515 Permutation24=0
+verify ops: ExtMul=34733 ExtScalarMul=47893 ExtSquare=7043 BaseMul=27662 Clmul=862642 Permutation12=4713 Permutation24=0
+region fc_butterfly_row field rows 32 slots 2^6 lane words 1024
+=== fc rows 1024 threads=8
+table logical 2^27 committed 2^27 pieces 6 data_bits 67112128
+prove ops: ExtMul=34060767 ExtScalarMul=28307254 ExtSquare=1 BaseMul=177213751 Clmul=883630081 Permutation12=1525417 Permutation24=0
+verify ops: ExtMul=34371 ExtScalarMul=29971 ExtSquare=7683 BaseMul=25768 Clmul=766883 Permutation12=5721 Permutation24=0
+region fc_butterfly_row field rows 15 slots 2^5 lane words 512
+=== fc coef 1024 threads=8
+table logical 2^26 committed 2^26 pieces 6 data_bits 33557696
+prove ops: ExtMul=21998975 ExtScalarMul=26730295 ExtSquare=1 BaseMul=168300679 Clmul=659690934 Permutation12=1976287 Permutation24=0
+verify ops: ExtMul=30348 ExtScalarMul=47863 ExtSquare=7363 BaseMul=25472 Clmul=793877 Permutation12=4801 Permutation24=0
+### TIMES a1
+load-before 1.27
+=== perm carried 4096 threads=8
+prove_ms 349.79 verify_ms 4.05 (min of 5)
+load-after 1.27
+load-before 1.27
+=== perm carried 8192 threads=8
+prove_ms 523.88 verify_ms 3.71 (min of 5)
+load-after 1.25
+load-before 1.25
+=== digest50 carried 1024 threads=8
+prove_ms 324.03 verify_ms 3.80 (min of 5)
+load-after 1.25
+load-before 1.25
+=== digest50 carried 4096 threads=8
+prove_ms 815.45 verify_ms 4.21 (min of 5)
+load-after 1.23
+load-before 1.23
+=== sumcheck lookup 12 threads=8
+prove_ms 640.27 verify_ms 2.34 (min of 5)
+load-after 1.69
+load-before 1.21
+=== fc rows 1024 threads=8
+prove_ms 515.94 verify_ms 2.34 (min of 5)
+load-after 1.21
+load-before 1.21
+=== fc coef 1024 threads=8
+prove_ms 421.93 verify_ms 2.30 (min of 5)
+load-after 1.35
+### TIMES before
+load-before 1.35
+=== perm carried 4096 threads=8
+prove_ms 334.34 verify_ms 4.06 (min of 5)
+load-after 1.35
+load-before 1.35
+=== perm carried 8192 threads=8
+prove_ms 605.89 verify_ms 3.71 (min of 5)
+load-after 1.65
+load-before 1.46
+=== digest50 carried 1024 threads=8
+prove_ms 303.52 verify_ms 3.76 (min of 5)
+load-after 1.46
+load-before 1.46
+=== digest50 carried 4096 threads=8
+prove_ms 743.94 verify_ms 4.16 (min of 5)
+load-after 1.99
+load-before 1.48
+=== sumcheck lookup 12 threads=8
+prove_ms 630.09 verify_ms 2.49 (min of 5)
+load-after 1.84
+QUIET-DONE
