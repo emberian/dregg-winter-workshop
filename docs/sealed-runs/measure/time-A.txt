@@ -1,0 +1,31 @@
+LOAD threads=8 pt=1024 loadavg=0.60 2.27 1.88
+SHAPE pt=1024 words=4587 and_rows=4501 intmul130=66 table_bits=2^21 profile=Standard128
+RUN pt=1024 run=0 prove_ms=233.8 verify_ms=30.0 proof_bytes=308667 refused_flipped_ct=true
+RUN pt=1024 run=1 prove_ms=229.0 verify_ms=29.9 proof_bytes=307267 refused_flipped_ct=true
+RUN pt=1024 run=2 prove_ms=225.8 verify_ms=29.8 proof_bytes=308117 refused_flipped_ct=true
+RSS threads=8 pt=1024 maxrss_kb=91868 wall_s=0.85
+LOAD threads=8 pt=4096 loadavg=0.60 2.27 1.88
+SHAPE pt=4096 words=17691 and_rows=17365 intmul130=258 table_bits=2^23 profile=Standard128
+RUN pt=4096 run=0 prove_ms=520.5 verify_ms=99.8 proof_bytes=488871 refused_flipped_ct=true
+RUN pt=4096 run=1 prove_ms=482.2 verify_ms=100.1 proof_bytes=486071 refused_flipped_ct=true
+RUN pt=4096 run=2 prove_ms=490.6 verify_ms=99.9 proof_bytes=485921 refused_flipped_ct=true
+RSS threads=8 pt=4096 maxrss_kb=263236 wall_s=1.90
+LOAD threads=8 pt=16384 loadavg=0.60 2.27 1.88
+SHAPE pt=16384 words=70107 and_rows=68821 intmul130=1026 table_bits=2^25 profile=Standard128
+RUN pt=16384 run=0 prove_ms=2043.5 verify_ms=400.7 proof_bytes=827087 refused_flipped_ct=true
+RUN pt=16384 run=1 prove_ms=2011.8 verify_ms=399.8 proof_bytes=827637 refused_flipped_ct=true
+RUN pt=16384 run=2 prove_ms=2014.2 verify_ms=397.9 proof_bytes=827987 refused_flipped_ct=true
+RSS threads=8 pt=16384 maxrss_kb=692444 wall_s=7.58
+LOAD threads=8 pt=65536 loadavg=0.66 2.23 1.87
+SHAPE pt=65536 words=279771 and_rows=274645 intmul130=4098 table_bits=2^27 profile=Standard128
+RUN pt=65536 run=0 prove_ms=7435.6 verify_ms=1755.4 proof_bytes=1491277 refused_flipped_ct=true
+RUN pt=65536 run=1 prove_ms=7588.6 verify_ms=1765.2 proof_bytes=1490327 refused_flipped_ct=true
+RUN pt=65536 run=2 prove_ms=7601.0 verify_ms=1760.2 proof_bytes=1488427 refused_flipped_ct=true
+RSS threads=8 pt=65536 maxrss_kb=2358112 wall_s=29.07
+LOAD threads=8 pt=262144 loadavg=0.85 2.14 1.85
+SHAPE pt=262144 words=1118427 and_rows=1097941 intmul130=16386 table_bits=2^29 profile=Standard128
+RUN pt=262144 run=0 prove_ms=29209.8 verify_ms=9923.9 proof_bytes=2793115 refused_flipped_ct=true
+RUN pt=262144 run=1 prove_ms=29231.6 verify_ms=9934.2 proof_bytes=2795565 refused_flipped_ct=true
+RUN pt=262144 run=2 prove_ms=29359.6 verify_ms=9902.1 proof_bytes=2795265 refused_flipped_ct=true
+RSS threads=8 pt=262144 maxrss_kb=9192576 wall_s=122.05
+TIMING-DONE

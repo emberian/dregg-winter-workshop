@@ -1,0 +1,5 @@
+LOAD threads=8 pt=1048576 loadavg=0.64 1.69 1.75
+SHAPE pt=1048576 words=4473051 and_rows=4391125 intmul130=65538 table_bits=2^31 profile=Standard128
+RUN pt=1048576 run=0 prove_ms=124324.9 verify_ms=50413.8 proof_bytes=5383349 refused_flipped_ct=true
+RSS threads=8 pt=1048576 maxrss_kb=35453816 wall_s=181.81
+TIMING-DONE
