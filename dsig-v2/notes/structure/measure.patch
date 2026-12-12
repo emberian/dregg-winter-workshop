@@ -1,0 +1,205 @@
+--- a/dsig-v2/crates/dsig-slab/src/slab.rs	2026-12-12 11:28:01.000000000 -0500
++++ b/dsig-v2/crates/dsig-slab/src/slab.rs	2026-12-12 11:59:16.487785331 -0500
+@@ -39,6 +39,20 @@
+     }
+ }
+ 
++/// Measurement copy only (`dsig-v2/notes/structure/measure.patch`): the verifier's operations in one
++/// coprocessor run, the claim batch or the opening, printed under `DSIG_SLAB_TRACE`.
++fn vtrace(what: &str, before: [u64; dsig_field::opcount::OPS.len()], claims: usize) {
++    if !trace_enabled() {
++        return;
++    }
++    let a = dsig_field::opcount::snapshot();
++    let d: Vec<u64> = a.iter().zip(before).map(|(a, b)| a - b).collect();
++    eprintln!(
++        "[vslab] {what}  claims {claims} extmul {} extscal {} extsq {} basemul {} clmul {} p12 {} p24 {}",
++        d[0], d[1], d[2], d[3], d[4], d[5], d[6]
++    );
++}
++
+ pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
+     let traffic = dsig_field::traffic::snapshot().since(start.1);
+     eprintln!("[slab] {:>9.3} ms  {what}  {detail}  ({traffic})", start.0.elapsed().as_secs_f64() * 1e3);
+@@ -401,7 +415,9 @@
+         if pcs_params != canonical || pcs_params.bit_vars != layout.committed_vars() {
+             return Err(SlabError::Pcs(BinPcsError::Shape));
+         }
++        let before = dsig_field::opcount::snapshot();
+         bind(&layout, &pcs_params, statement, commitment, t);
++        vtrace("bind statement", before, statement.len());
+         Ok(Self { layout, params: pcs_params, commitment: commitment.clone(), claims: Vec::new(), runs: 0 })
+     }
+ 
+@@ -430,7 +446,9 @@
+     pub fn run<C: CoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
+         t.absorb(LABEL_RUN, &self.runs.to_le_bytes());
+         self.runs += 1;
++        let before = dsig_field::opcount::snapshot();
+         let claims = c.verify(&self.layout, proof, t).map_err(SlabError::Coprocessor)?;
++        vtrace(core::any::type_name::<C>(), before, claims.len());
+         check_claims(&self.layout, &claims)?;
+         self.claims.extend(claims);
+         Ok(())
+@@ -442,8 +460,14 @@
+         if opening.commitment != self.commitment {
+             return Err(OpeningError::Commitment);
+         }
++        let before = dsig_field::opcount::snapshot();
++        let n = self.claims.len();
+         let claims = consolidated(&self.layout, &self.claims, opening.batch.as_ref(), t)?;
+-        Ok(pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t)?)
++        vtrace("claim batch", before, n);
++        let before = dsig_field::opcount::snapshot();
++        let r = pcs::verify(&self.params, &self.commitment, &claims, &opening.pcs, t);
++        vtrace("pcs::verify", before, claims.len());
++        Ok(r?)
+     }
+ 
+     /// Check the one opening using an external consensus PoW payload.
+--- a/panzk/crates/panzk-zkvm/src/sem_vm_query_tests.rs	2026-12-12 11:28:01.000000000 -0500
++++ b/panzk/crates/panzk-zkvm/src/sem_vm_query_tests.rs	2026-12-12 12:12:58.323767552 -0500
+@@ -790,6 +790,78 @@
+         for s in layout.segments() {
+             println!("  seg {:<10} 2^{}", s.name, s.vars);
+         }
++        {
++            // lane-structure measurement copy. X1: how each arena port's address moves across the live lanes.
++            // X3: which words of a lane are ports, advice (oracles, scans) or determined by an explicit row.
++            use std::collections::BTreeSet;
++            let mut tot = [0usize; 6];
++            for (ri, rg) in r.prog.regions.iter().enumerate() {
++                let n = e.activation_counts.get(ri).copied().unwrap_or(0);
++                if n == 0 { continue; }
++                let seg = layout.id(&format!("r{ri}")).unwrap();
++                let base = layout.word_range(seg).start;
++                let stride = 1usize << rg.system.transparent_word_vars();
++                let w = |u: usize, i: usize| table.words[base + u * stride + i];
++                let (mut konst, mut affine, mut other, mut always) = (0, 0, 0, 0);
++                let mut strides: BTreeSet<i64> = BTreeSet::new();
++                for p in &rg.arena_ports {
++                    let a = p.addr_word.unwrap();
++                    let on: Vec<usize> = (0..n).filter(|&u| w(u, p.en_word) & 1 == 1).collect();
++                    if on.len() == n { always += 1; }
++                    if on.is_empty() { konst += 1; continue; }
++                    let a0 = w(on[0], a) as i64;
++                    if on.iter().all(|&u| w(u, a) as i64 == a0) { konst += 1; continue; }
++                    // affine in the lane index over the enabled lanes
++                    let d = if on.len() > 1 { (w(on[1], a) as i64 - a0) / (on[1] as i64 - on[0] as i64) } else { 0 };
++                    if on.iter().all(|&u| w(u, a) as i64 == a0 + d * (u as i64 - on[0] as i64)) { affine += 1; strides.insert(d); } else { other += 1; }
++                }
++                // word classes
++                let wc = rg.system.word_count;
++                let mut port = vec![false; wc];
++                let mark = |ws: &[usize], port: &mut Vec<bool>| for &x in ws { if x < wc { port[x] = true; } };
++                for lp in rg.arena_ports.iter().chain(&rg.exec_ports).chain(&rg.adj_ports).chain(&rg.static_ports).chain(&rg.hash_ports).chain(&rg.aligned_ports) {
++                    mark(&[lp.en_word], &mut port);
++                    mark(&lp.val_words, &mut port);
++                    if let Some(a) = lp.addr_word { mark(&[a], &mut port); }
++                }
++                mark(&rg.record, &mut port);
++                for e in &rg.effects { if let SemEffect::TableRead(tp) = e { let lp = tp.link_port(); mark(&[lp.en_word], &mut port); mark(&lp.val_words, &mut port); } }
++                let mut advice = vec![false; wc];
++                for &x in &rg.jit_inputs { if x < wc { advice[x] = true; } }
++                let slot0 = rg.field.as_ref().map_or(wc, |f| f.slot_base);
++                let mut depth = vec![0u32; wc];
++                let mut kind = vec![0u8; wc]; // 0 undefined/zero, 1 explicit and, 2 scan (implicit), 3 linear copy
++                for row in 0..rg.system.num_rows() {
++                    let side = |s: usize| rg.system.row_terms(row, s).iter().map(|t| t.word_index()).collect::<Vec<_>>();
++                    let (a, b, c) = (side(0), side(1), side(2));
++                    let Some(&d) = a.iter().chain(&b).chain(&c).max() else { continue };
++                    if advice[d] || kind[d] != 0 { continue; }
++                    let in_ab = a.contains(&d) || b.contains(&d);
++                    let deps = a.iter().chain(&b).chain(&c).filter(|&&x| x != d).map(|&x| depth[x]).max().unwrap_or(0);
++                    if in_ab && c.contains(&d) || in_ab && !c.contains(&d) && (a.len() + b.len() > 1) && a.contains(&d) && b.contains(&d) {
++                        kind[d] = 2; depth[d] = 0;
++                    } else if in_ab {
++                        // the new word is inside a product side only: an inverse-style or pin row; count it as advice-like
++                        kind[d] = 2; depth[d] = 0;
++                    } else if a.is_empty() || b.is_empty() {
++                        kind[d] = 3; depth[d] = deps;
++                    } else {
++                        kind[d] = 1; depth[d] = deps + 1;
++                    }
++                }
++                let body = slot0.min(wc);
++                let c_port = (0..body).filter(|&x| port[x]).count();
++                let c_adv = (0..body).filter(|&x| !port[x] && (advice[x] || kind[x] == 2)).count();
++                let c_and = (0..body).filter(|&x| !port[x] && !advice[x] && kind[x] == 1).count();
++                let c_lin = (0..body).filter(|&x| !port[x] && !advice[x] && kind[x] == 3).count();
++                let c_none = (0..body).filter(|&x| !port[x] && !advice[x] && kind[x] == 0).count();
++                let dmax = depth.iter().copied().max().unwrap_or(0);
++                println!("  x13 r{ri:<2} {:<22} lanes {n:>5} words {wc:>5} body {body:>5} slotwords {:>5} | port {c_port:>4} advice {c_adv:>4} and {c_and:>4} lin {c_lin:>4} none {c_none:>4} depth {dmax:>3} | arena ports {:>4}: const {konst:>4} affine {affine:>4} {:?} other {other:>4} always-on {always:>4}",
++                    rg.name, wc - body, rg.arena_ports.len(), strides);
++                for (i, v) in [c_port, c_adv, c_and, c_lin, c_none, wc - body].into_iter().enumerate() { tot[i] += v * n; }
++            }
++            println!("  x3 lane-weighted words: port {} advice {} and {} lin {} none {} slot {}", tot[0], tot[1], tot[2], tot[3], tot[4], tot[5]);
++        }
+         let t0 = std::time::Instant::now();
+         let b = snapshot();
+         let proof = r.prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
+@@ -804,6 +876,64 @@
+         dsig_field::keccak::turboshake256(&pb, 0x01, &mut dg);
+         println!("proof {} B (opening {} B), digest {}", pb.len(), proof.opening.to_bytes().len(),
+             dg.iter().map(|b| format!("{b:02x}")).collect::<String>());
++        {
++            // lane-structure measurement copy: where the bytes and the ports are.
++            let i = &proof.inner;
++            let opt = |x: Option<Vec<u8>>| x.map_or(0, |v| v.len());
++            println!("statement_bytes {} book_bytes {}", r.prog.statement_bytes(&e.statement, &proof.trace_shape).len(), sh.book.len());
++            for (ri, rg) in r.prog.regions.iter().enumerate() {
++                let tr = rg.effects.iter().filter(|e| matches!(e, SemEffect::TableRead(_))).count();
++                println!("  ports r{ri:<2} {:<22} arena {:>4} exec {:>3} adj {:>2} static {:>2} table {:>2} aligned {:>2} (perm {:>2}) record {:>3} terms {:>7}",
++                    rg.name, rg.arena_ports.len(), rg.exec_ports.len(), rg.adj_ports.len(), rg.static_ports.len(), tr,
++                    rg.aligned_ports.len(), rg.aligned_ports.iter().filter(|p| p.val_words.len() == 50).count(), rg.record.len(), rg.system.terms.len());
++            }
++            println!(
++                "proof parts: shape {} opening {} (batch {}, pcs {}) entry {} regions {} fields {} arena_link {} exec_link {} wide_exec {} adjacent {} perm {} aligned {} wiring {}",
++                proof.trace_shape.to_bytes().len(),
++                proof.opening.to_bytes().len(),
++                opt(proof.opening.batch.as_ref().map(|b| b.to_bytes())),
++                proof.opening.pcs.to_bytes().len(),
++                i.entry.to_bytes().len(),
++                i.regions.to_bytes().len(),
++                i.fields.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
++                opt(i.arena_link.as_ref().map(|x| x.to_bytes())),
++                i.exec_link.to_bytes().len(),
++                i.wide_exec_links.iter().map(|x| x.to_bytes().len()).sum::<usize>(),
++                opt(i.adjacent.as_ref().map(|x| x.to_bytes())),
++                opt(i.perm.as_ref().map(|x| x.to_bytes())),
++                opt(i.aligned.as_ref().map(|x| x.to_bytes())),
++                i.wiring.to_bytes().len()
++            );
++            let link = |name: &str, l: &dsig_slab::PointerLinkProof| {
++                let rounds = |r: &Vec<Vec<BinExt>>| r.iter().map(Vec::len).sum::<usize>();
++                println!("  link {name}: index_rounds {} elems, t_vals {}, target_batches {} ({} elems)", rounds(&l.index_rounds), l.t_vals.len(),
++                    l.target_batches.len(), l.target_batches.iter().map(|b| rounds(&b.rounds) + 1).sum::<usize>());
++                for (hi, h) in l.hosts.iter().enumerate() {
++                    println!("    host {hi:>2}: row_rounds {} elems ({} rounds) en {} coords {} chunk {} mirror {} host_batch {} ptr_batch {}  => {} elems",
++                        rounds(&h.row_rounds), h.row_rounds.len(), h.en.len(), h.coords.len(), h.chunk.len(), h.mirror.len(),
++                        rounds(&h.host_batch.rounds) + 1, rounds(&h.ptr_batch.rounds) + 1,
++                        2 + rounds(&h.row_rounds) + h.en.len() + h.coords.len() + h.chunk.len() + h.mirror.len() + rounds(&h.host_batch.rounds) + rounds(&h.ptr_batch.rounds) + 2);
++                }
++            };
++            if let Some(l) = &i.arena_link { link("arena", l); }
++            link("exec", &i.exec_link);
++            for (k, l) in i.wide_exec_links.iter().enumerate() { link(&format!("wide{k}"), l); }
++            if let Some(a) = &i.adjacent {
++                let rounds = |r: &Vec<Vec<BinExt>>| r.iter().map(Vec::len).sum::<usize>();
++                for (hi, h) in a.hosts.iter().enumerate() {
++                    println!("  adjacent host {hi:>2}: shift_rounds {} shift_vals {} lane_rounds {} lane_vals {} batch {} src_batch {}",
++                        rounds(&h.shift_rounds), h.shift_vals.len(), rounds(&h.lane_rounds), h.lane_vals.len(), rounds(&h.batch.rounds) + 1,
++                        h.src_batch.as_ref().map_or(0, |b| rounds(&b.rounds) + 1));
++                }
++            }
++            if let Some(pm) = &i.perm {
++                println!("  perm: gkr {} B, vals {:?}, batches {}", pm.gkr.to_bytes().len(), pm.vals.iter().map(Vec::len).collect::<Vec<_>>(), pm.batches.len());
++            }
++            for (k, f) in i.fields.iter().enumerate() {
++                println!("  field {k}: {} B (outer {} rounds, inner {} rounds)", f.to_bytes().len(), f.outer.len(), f.inner.len());
++            }
++            println!("  regions: outer {} rounds, {} regions, inner rounds {:?}", i.regions.outer.len(), i.regions.finals.len(), i.regions.inners.iter().map(Vec::len).collect::<Vec<_>>());
++        }
+         println!("prove ops: {ops_p}");
+         println!("verify ops: {}", delta(b));
+         println!("prove_ms {tp:.1} verify_ms {tv:.2}");

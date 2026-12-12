@@ -1,0 +1,17 @@
+    Finished `release` profile [optimized] target(s) in 35.80s
+BUILD_RC=0
+ports  log_k 16 ports  608 lanes 2^0  reads    608 | host 2^18 ptr 2^16 bits | proof  296748 B (7418 elems) claims 3 | prove ExtMul   1780300 P12   4310     51.9 ms | verify ExtMul   280323 BaseMul   4088 P12  4310
+rows   log_k 16 ports    1 lanes 2^10 reads    608 | host 2^18 ptr 2^16 bits | proof    6188 B (154 elems) claims 3 | prove ExtMul    241059 P12    183      6.6 ms | verify ExtMul     2452 BaseMul   3358 P12   183
+ports  log_k 16 ports  232 lanes 2^0  reads    232 | host 2^16 ptr 2^14 bits | proof  115948 B (2898 elems) claims 3 | prove ExtMul    561904 P12   1748     10.6 ms | verify ExtMul    96834 BaseMul   3796 P12  1748
+rows   log_k 16 ports    1 lanes 2^8  reads    232 | host 2^16 ptr 2^14 bits | proof    5708 B (142 elems) claims 3 | prove ExtMul    129847 P12    173      2.7 ms | verify ExtMul     2252 BaseMul   3212 P12   173
+ports  log_k 16 ports  192 lanes 2^6  reads  12288 | host 2^22 ptr 2^20 bits | proof   98188 B (2454 elems) claims 3 | prove ExtMul   2230137 P12   1506     39.9 ms | verify ExtMul    81034 BaseMul   4234 P12  1506
+rows   log_k 16 ports    1 lanes 2^14 reads  12288 | host 2^22 ptr 2^20 bits | proof    7148 B (178 elems) claims 3 | prove ExtMul   2491073 P12    202     73.4 ms | verify ExtMul     2852 BaseMul   3650 P12   202
+ports  log_k 16 ports  164 lanes 2^6  reads  10496 | host 2^22 ptr 2^20 bits | proof   84748 B (2118 elems) claims 3 | prove ExtMul   1967125 P12   1316     35.6 ms | verify ExtMul    69554 BaseMul   4234 P12  1316
+rows   log_k 16 ports    1 lanes 2^14 reads  10496 | host 2^22 ptr 2^20 bits | proof    7148 B (178 elems) claims 3 | prove ExtMul   2465525 P12    202     74.1 ms | verify ExtMul     2852 BaseMul   3650 P12   202
+ports  log_k 16 ports  103 lanes 2^7  reads  13184 | host 2^22 ptr 2^20 bits | proof   55548 B (1388 elems) claims 3 | prove ExtMul   2114987 P12    902     37.6 ms | verify ExtMul    42112 BaseMul   4161 P12   902
+rows   log_k 16 ports    1 lanes 2^14 reads  13184 | host 2^22 ptr 2^20 bits | proof    7148 B (178 elems) claims 3 | prove ExtMul   2503501 P12    202     76.6 ms | verify ExtMul     2852 BaseMul   3650 P12   202
+ports  log_k 16 ports   59 lanes 2^8  reads  15104 | host 2^22 ptr 2^20 bits | proof   34508 B (862 elems) claims 3 | prove ExtMul   2256287 P12    601     57.5 ms | verify ExtMul    23752 BaseMul   4088 P12   601
+rows   log_k 16 ports    1 lanes 2^14 reads  15104 | host 2^22 ptr 2^20 bits | proof    7148 B (178 elems) claims 3 | prove ExtMul   2530297 P12    202     76.6 ms | verify ExtMul     2852 BaseMul   3650 P12   202
+ports  log_k 16 ports   21 lanes 2^10 reads  21504 | host 2^23 ptr 2^21 bits | proof   16588 B (414 elems) claims 3 | prove ExtMul   3050591 P12    348     88.2 ms | verify ExtMul     9632 BaseMul   4088 P12   348
+rows   log_k 16 ports    1 lanes 2^15 reads  21504 | host 2^23 ptr 2^21 bits | proof    7388 B (184 elems) claims 3 | prove ExtMul   4829717 P12    206    143.0 ms | verify ExtMul     2952 BaseMul   3723 P12   206
+ALL_DONE
