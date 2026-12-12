@@ -49,16 +49,16 @@
 //!    mask by the sumcheck messages, `omega` by `z_blind`), so without the salt a verifier with a
 //!    candidate list could rebuild the tree and learn which message was committed.
 
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleTree, bin_root_from_opening};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use dsig_field::keccak::pow::{grind_pow, pow_ok};
 use dsig_field::keccak::{
-    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, Digest, Digest32, Sponge, State, keccak_p12_batch,
+    DIGEST32_BYTES, DOMAIN_LEAF, Digest32, Sponge, State, keccak_p12_batch,
 };
 #[cfg(test)]
 use dsig_field::keccak::DOMAIN_NODE;
-use dsig_field::merkle::{MerkleTree, root_from_opening};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -102,7 +102,7 @@ pub enum BinZkProfile {
 }
 
 const _: () = assert!(
-    accounting::EVERYDAY80.digest_bits == 8 * DIGEST32_BYTES as u64 && accounting::STANDARD128.digest_bits == 8 * DIGEST_BYTES as u64
+    accounting::EVERYDAY80.digest_bits == 8 * DIGEST32_BYTES as u64 && accounting::STANDARD128.digest_bits == 8 * BIN_DIGEST_BYTES as u64
 );
 
 impl BinZkProfile {
@@ -206,7 +206,7 @@ pub enum ZkLigeroError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LigeroRoot {
     D32(Digest32),
-    D50(Digest),
+    D50(BinDigest),
 }
 
 impl LigeroRoot {
@@ -240,7 +240,7 @@ impl LigeroRoot {
     pub const fn byte_len(&self) -> usize {
         match self {
             Self::D32(_) => DIGEST32_BYTES,
-            Self::D50(_) => DIGEST_BYTES,
+            Self::D50(_) => BIN_DIGEST_BYTES,
         }
     }
 }
@@ -259,28 +259,28 @@ fn hash_leaf_gf64_32(values: &[GF2_64], salt: &[u8]) -> Digest32 {
     out
 }
 
-/// [`hash_leaf_gf64_32`] at the 50-byte digest width of `Standard128`.
+/// [`hash_leaf_gf64_32`] at the binary system's digest width ([`BIN_DIGEST_BYTES`]), `Standard128`'s.
 #[inline]
-fn hash_leaf_gf64_50(values: &[GF2_64], salt: &[u8]) -> Digest {
+fn hash_leaf_gf64_bin(values: &[GF2_64], salt: &[u8]) -> BinDigest {
     let mut sponge = Sponge::new(12);
     for v in values {
         sponge.absorb(&v.to_bytes());
     }
     sponge.absorb(salt);
-    let mut out = [0u8; DIGEST_BYTES];
+    let mut out = [0u8; BIN_DIGEST_BYTES];
     sponge.finalize_into(DOMAIN_LEAF, &mut out);
     out
 }
 
 enum LigeroMerkle {
     M32(MerkleTree32),
-    M50(MerkleTree),
+    M50(BinMerkleTree),
 }
 
 /// Absorb a horizontal strip of `take <= 16` columns of `code_rows`, each followed by its salt
 /// (`salt_bytes / 8` lanes from `salts`), simultaneously with 4-way SIMD `keccak_p12_batch`,
 /// reading rows sequentially in cache with zero heap allocations. Equal to
-/// [`hash_leaf_gf64_32`] / [`hash_leaf_gf64_50`] column by column.
+/// [`hash_leaf_gf64_32`] / [`hash_leaf_gf64_bin`] column by column.
 fn hash_columns_states(code_rows: &[Vec<GF2_64>], salts: &[u8], salt_bytes: usize, col_off: usize, states: &mut [State]) {
     const RATE_LANES: usize = 17; // 136 bytes / 8 bytes per u64 lane
     debug_assert!(salt_bytes.is_multiple_of(8));
@@ -350,7 +350,7 @@ impl LigeroMerkle {
                 Self::M32(MerkleTree32::from_heap_nodes(nodes))
             }
             BinZkProfile::Standard128 => {
-                let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * code_cols];
+                let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * code_cols];
                 par::for_each_chunk_mut(&mut nodes[code_cols..], 256, |off, chunk| {
                     let mut states = [[0u64; 25]; CHUNK];
                     let mut i = 0usize;
@@ -369,7 +369,7 @@ impl LigeroMerkle {
                         i += take;
                     }
                 });
-                Self::M50(MerkleTree::from_heap_nodes(nodes))
+                Self::M50(BinMerkleTree::from_heap_nodes(nodes))
             }
         }
     }
@@ -386,7 +386,7 @@ impl LigeroMerkle {
             Self::M32(t) => t.open(indices),
             Self::M50(t) => {
                 let sibs = t.open(indices);
-                let mut out = Vec::with_capacity(sibs.len() * DIGEST_BYTES);
+                let mut out = Vec::with_capacity(sibs.len() * BIN_DIGEST_BYTES);
                 for d in sibs {
                     out.extend_from_slice(&d);
                 }
@@ -420,16 +420,16 @@ fn verify_merkle_columns(
             root_from_opening32(height, &leaves, siblings) == Some(root)
         }
         LigeroRoot::D50(root) => {
-            if !siblings.len().is_multiple_of(DIGEST_BYTES) {
+            if !siblings.len().is_multiple_of(BIN_DIGEST_BYTES) {
                 return false;
             }
-            let leaves: Vec<(usize, Digest)> =
-                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_50(col(k), salt(k)))).collect();
-            let sibs: Vec<Digest> = siblings
-                .chunks_exact(DIGEST_BYTES)
+            let leaves: Vec<(usize, BinDigest)> =
+                indices.iter().enumerate().map(|(k, &j)| (j, hash_leaf_gf64_bin(col(k), salt(k)))).collect();
+            let sibs: Vec<BinDigest> = siblings
+                .chunks_exact(BIN_DIGEST_BYTES)
                 .map(|c| c.try_into().unwrap())
                 .collect();
-            root_from_opening(height, &leaves, &sibs) == Some(root)
+            bin_root_from_opening(height, &leaves, &sibs) == Some(root)
         }
     }
 }
@@ -862,7 +862,7 @@ pub struct ZkLigeroProof {
     pub opened_cols: Vec<GF2_64>,
     /// The opened columns' leaf salts (`queries * salt_bytes` bytes, in `opened_cols` order).
     pub opened_salts: Vec<u8>,
-    /// Digest width in bytes (`32` for `Everyday80`, `50` for `Standard128`).
+    /// BinDigest width in bytes (`32` for `Everyday80`, `50` for `Standard128`).
     pub digest_bytes: u8,
     /// Octopus-deduplicated Merkle siblings (`num_siblings * digest_bytes` flat bytes).
     pub siblings: Vec<u8>,
@@ -963,7 +963,7 @@ impl ZkLigeroProof {
         let n_salt = checked_count(input, 1 << 24, 1)?;
         let opened_salts = take(input, n_salt)?.to_vec();
         let digest_bytes = take(input, 1)?[0];
-        if digest_bytes != DIGEST32_BYTES as u8 && digest_bytes != DIGEST_BYTES as u8 {
+        if digest_bytes != DIGEST32_BYTES as u8 && digest_bytes != BIN_DIGEST_BYTES as u8 {
             return None;
         }
         let db = digest_bytes as usize;
@@ -2196,7 +2196,7 @@ mod tests {
                         MerkleTree32::from_leaves(code_cols, |j| hash_leaf_gf64_32(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
                     ),
                     BinZkProfile::Standard128 => LigeroRoot::D50(
-                        MerkleTree::from_leaves(code_cols, |j| hash_leaf_gf64_50(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
+                        BinMerkleTree::from_leaves(code_cols, |j| hash_leaf_gf64_bin(&col(j), &salts[j * sb..(j + 1) * sb])).root(),
                     ),
                 };
                 assert_eq!(simd, scalar, "{profile:?} n_rows={n_rows}");

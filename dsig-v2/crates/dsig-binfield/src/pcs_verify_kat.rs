@@ -9,6 +9,7 @@
 //! fails if that file is not what this side produces now; with `DSIG_WRITE_BINPCS_KAT=1` it
 //! rewrites it.
 
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
 use super::*;
 use crate::poly::mle_eval_bits;
 use dsig_field::rng::SplitMix64;
@@ -82,7 +83,7 @@ struct Kat {
 
 impl Kat {
     /// Verify `bytes` as the Rust does and record the case.
-    fn case(&mut self, name: &str, protocol: &[u8], params: &BinPcsParams, root: &Digest, claims: &Claims, bytes: &[u8]) -> String {
+    fn case(&mut self, name: &str, protocol: &[u8], params: &BinPcsParams, root: &BinDigest, claims: &Claims, bytes: &[u8]) -> String {
         let v = match BinPcsProof::from_bytes(bytes) {
             None => "decode".to_string(),
             Some(p) => verdict(verify(params, &BinCommitment { root: *root }, claims, &p, &mut BinTranscript::new(protocol))),
@@ -139,7 +140,7 @@ impl Kat {
         assert_eq!(self.proof(inst, "final_low", |q| q.final_coeffs[3] ^= BinExt::ONE), "sumcheck");
         assert_eq!(self.proof(inst, "final_high", |q| *q.final_coeffs.last_mut().unwrap() ^= BinExt::ONE), "sumcheck");
         assert_eq!(self.proof(inst, "base_fiber", |q| q.openings[0].base_fibers[0] ^= GF2_64(1)), "merkle:0");
-        assert_eq!(self.proof(inst, "sibling_extra", |q| q.openings[0].siblings.push([0u8; 50])), "merkle:0");
+        assert_eq!(self.proof(inst, "sibling_extra", |q| q.openings[0].siblings.push([0u8; BIN_DIGEST_BYTES])), "merkle:0");
         if !inst.proof.openings[0].siblings.is_empty() {
             assert_eq!(self.proof(inst, "sibling", |q| q.openings[0].siblings[0][7] ^= 1), "merkle:0");
             assert_eq!(self.proof(inst, "sibling_missing", |q| { q.openings[0].siblings.pop(); }), "merkle:0");

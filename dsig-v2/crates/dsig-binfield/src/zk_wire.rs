@@ -2,11 +2,11 @@
 //! with a 64-bit element count. The decoder consumes the entire input and checks every
 //! count against the minimum wire size of its elements before reading the sequence.
 
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
 use crate::zk_bitpcs::ZkBitProof;
 use crate::zk_pcs::{ZkInnerOpening, ZkPcsProof, ZkStage0Opening};
 use crate::zk_sumcheck::ZkSumcheckProof;
 use crate::{BIN_EXT_BYTES, BinExt};
-use dsig_field::keccak::{DIGEST_BYTES, Digest};
 
 trait Wire: Sized {
     const MIN: usize;
@@ -30,8 +30,8 @@ impl Wire for BinExt {
     }
 }
 
-impl Wire for Digest {
-    const MIN: usize = DIGEST_BYTES;
+impl Wire for BinDigest {
+    const MIN: usize = BIN_DIGEST_BYTES;
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self);
     }
@@ -89,9 +89,9 @@ macro_rules! fields {
     }
 }
 
-fields!(ZkInnerOpening, fibers: Vec<BinExt>, siblings: Vec<Digest>);
-fields!(ZkStage0Opening, fibers1: Vec<BinExt>, fibers2: Vec<BinExt>, salts: Vec<BinExt>, siblings: Vec<Digest>);
-fields!(ZkPcsProof, mask_claim: BinExt, fold_sumcheck: Vec<[BinExt;2]>, inner_roots: Vec<Digest>,
+fields!(ZkInnerOpening, fibers: Vec<BinExt>, siblings: Vec<BinDigest>);
+fields!(ZkStage0Opening, fibers1: Vec<BinExt>, fibers2: Vec<BinExt>, salts: Vec<BinExt>, siblings: Vec<BinDigest>);
+fields!(ZkPcsProof, mask_claim: BinExt, fold_sumcheck: Vec<[BinExt;2]>, inner_roots: Vec<BinDigest>,
     final_coeffs: Vec<BinExt>, stage0: ZkStage0Opening, inner: Vec<ZkInnerOpening>);
 fields!(ZkBitProof, lanes: [BinExt;64], pcs: ZkPcsProof);
 fields!(ZkSumcheckProof, mask_sum: BinExt, rounds: Vec<Vec<BinExt>>, mask_evals: Vec<BinExt>);
@@ -127,7 +127,7 @@ mod tests {
         BinExt(core::array::from_fn(|i| GF2_64(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(i as u64 + 1))))
     }
 
-    fn sample_digest(seed: u8) -> Digest {
+    fn sample_digest(seed: u8) -> BinDigest {
         core::array::from_fn(|i| seed.wrapping_add(i as u8))
     }
 
