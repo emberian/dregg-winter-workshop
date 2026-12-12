@@ -312,6 +312,12 @@ impl Sponge {
         self.pos
     }
 
+    /// The 25 state words, the bytes absorbed since the last permutation xored in at `pos`.
+    #[inline(always)]
+    pub const fn state(&self) -> &State {
+        &self.state
+    }
+
     /// Pad with `domain` (`0x01` for Keccak, the TurboSHAKE domain byte otherwise) and the final
     /// `0x80`, permute, and squeeze `out.len()` bytes.
     pub fn finalize_into(mut self, domain: u8, out: &mut [u8]) {

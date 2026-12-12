@@ -38,6 +38,11 @@ impl Transcript {
         t
     }
 
+    /// The duplex's sponge: after an absorb, everything later challenges depend on.
+    pub fn sponge(&self) -> &Sponge {
+        &self.sponge
+    }
+
     pub fn absorb(&mut self, label: &[u8], data: &[u8]) {
         self.sponge.absorb(&(label.len() as u64).to_le_bytes());
         self.sponge.absorb(label);
