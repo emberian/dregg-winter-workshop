@@ -964,7 +964,76 @@ no digest of the binary system).
 * The control script is `/private/tmp/claude-501/s/490505705692/scratchpad/lane-switch/control.sh
   <name> [--as f p] paths` (origin/main plus paths, built and run on hbox under a lock, compared
   with 9.1); `digests.sh` on hbox in `/home/hbox/lanes/dww-lane-switch`.
-* Next for lane-switch: E2 of `dsig-binfield` (in the gate); then E4 in Rust: `BinPcsParams`
+* `f7bf3049`: `WordChannel::find_pow_nonce`. `8447b1ad`: E2 of `dsig-binfield` (every class-B
+  digest, tree, opening check and width in the crate by the alias; `squeeze_bin_digest` the one
+  squeeze; `STANDARD128.digest_bits` tied to `BIN_DIGEST_BYTES`). Both with the ten digests
+  identical and the gate green.
+* E4 in Rust is in `dc0b956d`, a commit named "checkpoint" made outside the lanes at 16:36
+  that swept the whole working tree (it also carried in-flight helper edits in `dsig-agg`,
+  `dsig-ring-switch`, `dsig-whir`, `dsig-slab`, `dsig-twist`, two scaffolding tests
+  `tests/zz_switch_b_digest.rs`, and `dreggference-node/tests/total_system.rs`, which is no
+  lane's). The E4 files there are byte-identical to the ones lane-switch gated: control (ten
+  digests identical) on origin/main `22e9ccf8`-era plus them, and `scripts/hbox_gate.sh` on
+  `22e9ccf8` plus them, 17 of 17. What E4 is: `OpeningEncoding::{Merged, CanopyPaths}`,
+  `BinPcsParams::{with_encoding, canopy_depth}`, descriptor suffix `/canopy`,
+  `BinPcsProof::canopies`, the `BCAN` trailer, `canopy_path_openings`, `verify_canopy_paths`,
+  `OpenedFibers::rebuild_openings`, `MerkleTreeN::path`, `bin_climb_path`, a test-only
+  `check_on` switch, and the test `pcs::tests::canopy_paths_round_trip_and_each_refusal_is_its_check`.
+  The Lean half landed in `68db5d39` (switch-lean): `Dsig/Spine/BinPcsPaths.lean` with
+  `rootFromPaths`, `Consistent` (a pruned tree), `rootFromOpening_sound`,
+  `rootFromOpening_complete`, `rootFromPaths_sound`, `rootFromPaths_complete`,
+  `opening_iff_paths`, instances and teeth, whole default target built on bb2 (937 jobs),
+  spec-locked. Two departures, both forced: a collision is `CollisionAmong S` over a finite list
+  of node pairs computed from the inputs (an unrestricted "or there is a collision" is always
+  true), and canopy completeness needs no hidden subtree above depth `c` (`FullTo c`), so the
+  equivalence is stated against the committed full tree. Not proved: that `pathsPairs` is the
+  list of `hashNode` calls the Rust verifier makes.
+* switch-a done: `fdbacd16` (`dsig-piop`'s deferring PIOP generic over `WordChannel`; its two
+  known-answer tests pass unrewritten); `dsig-slab`'s E1/E2 is in `dc0b956d`, byte-identical to
+  what switch-a gated (control ten of ten, gate 17 of 17 on `ba2fdd63` plus its 21 files). Its
+  `absorb_header` sites: `slab.rs` `bind` (layout descriptor, pcs-params descriptor, statement),
+  `zk.rs` `bind_statement`, `piop.rs` (map descriptor), `twist.rs:158, :333, :460` (coprocessor
+  descriptors; `:460` carries `final_root`'s tag and bytes inside a header string until F),
+  `wiring.rs:1426, :1501` (constraint lists with one-byte fields). **Open, decide before E1g**:
+  `dsig-slab/src/twist.rs:573` `boundary_opening_transcript` still calls `t.absorb(b"root",
+  &root.to_bytes())` (a tag byte and the digest in one message); switch-b's `UmemRoot::absorb`
+  splits tag and digest into two messages, so using it there moves bytes. Proposed: a typed
+  `UmemRoot` absorb that keeps one message in E and becomes the tag word plus the digest words at
+  F. The control's shared hbox target once linked a stale `dsig-piop` build after a source sync
+  (mtimes); touching the sources fixed it.
+* switch-b done except `dsig-compress`: `bb081613` (`dsig-keccak-gkr`); `dsig-twist`,
+  `dsig-ring-switch` with `dsig-whir` (generic over `WordChannel`), `dsig-agg` are in
+  `dc0b956d`, each shown byte-identical (ten digests, and each crate's own proofs before and
+  after: Keccak GKR three proofs, `PINNED_PROOF_DIGEST` and five Twist proofs, five ring-switch
+  and WHIR proofs, four `dsig-agg` proofs) and gated; `2f180480` removed its two scaffolding
+  tests. Twist's root tag is `UmemRoot::TAG_D50 = BIN_DIGEST_BYTES`. Open from switch-b: Keccak
+  GKR's boundary statement is a header byte string; in the committed path it is a class-B root
+  and should be `absorb_digest` at F, which needs `prove`/`verify` to take a typed statement
+  (signatures in `dsig-slab`, `dsig-sheetpan`, `dsig-vulkan`). **`dsig-compress` is not started**
+  (`labinius71.rs` about 152 sites, clone-per-nonce written back through `inner_mut`; `wrap.rs`,
+  `bridge.rs`, `slab_circuit_slbz.rs`, tests, examples): a fresh helper with `brief-helper.md`.
+* switch-c done: `885f6399` (`dsig-sheetpan`); `panzk-xorand`, `panzk-passkey`,
+  `sem_vm_query_tests.rs` in `dc0b956d`, each shown byte-identical by their own proofs and the
+  ten digests; control and gate on `68db5d39` cover the tip. No call sites needed in
+  `sem_vm.rs`, the Twist-root holders, `panzk-zktls`, `panzk-voleith`, `dsig-vulkan`,
+  `hfhss/spikes/fhe_native`, the onion stamps, cap-fold. Its `absorb_header` sites:
+  sheetpan's tests (a boundary statement, the 130-byte statement), `panzk-xorand` `simd.rs`
+  assertion forms (bytes and 32-bit fields), and `absorb_header(b"moved", &[])` in
+  `tree_opening_moved` (an empty header item still moves the opening's start after F).
+* Gate tooling: `scripts/hbox_gate.sh` exited silently with an empty log when the `hbox-gate`
+  lock was contended (`head -1` cut the lock's output under `pipefail`); fixed upstream in
+  `42ee9947`. Before that fix, a run whose log is empty did not run: lane-switch reran those.
+* Remaining for E, in order: helpers' crates to land (switch-a `dsig-slab`, after `fdbacd16`
+  for `dsig-piop`; switch-b `dsig-keccak-gkr`, `dsig-twist`, `dsig-ring-switch` with
+  `dsig-whir`, `dsig-agg`, `dsig-compress`; switch-c the rest after `885f6399` for sheetpan);
+  E1g (remove `BinTranscript::{absorb, inner, inner_mut, next_u64}` and the 50-byte re-exports
+  `MerkleTree`, `hash_leaves`, `root_from_opening` of `dsig-binfield/src/merkle.rs`, once no
+  caller is left: `grep -rn` across `dsig-v2/crates panzk/crates onion qsag hfhss`); E3 (one
+  word/digest writer and reader for `BinPcsProof`, `SPO2`/`SlabOpening` and the other class-B
+  `to_bytes`; `bind_pcs_statement` split into bare and inside-a-proof with a `BoundStatement`
+  the slab's `bind` returns); the Twist known-answer generator (row 6a); the verdict baseline;
+  then F.
+* (Superseded next-steps note, kept for the design of E4 it records:) E2 of `dsig-binfield` (in the gate); then E4 in Rust: `BinPcsParams`
   gains the encoding (descriptor `/canopy` only for encoding 1); per drawn query and stage, its
   fiber (later stages without the one symbol folded from the stage before) and `h_s - c_s`
   siblings, `c_s = min(h_s, ceil(log2 queries))`; per stage the `2^c_s` canopy digests
