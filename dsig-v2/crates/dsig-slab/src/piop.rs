@@ -34,7 +34,7 @@
 use dsig_binfield::BinTranscript;
 use dsig_field::poly::eq_table;
 use dsig_field::rng::XofRng;
-use dsig_field::{Ext5, Fp, par};
+use dsig_field::{Ext5, Fp, WordChannel, par};
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{EvalClaim, Oracle, PiopDescriptor, Proof, PublicInputs, VerifyError, Witness, WitnessError};
 use dsig_ring_switch::bitz_bridge::{self, BitzError, BitzProof};
@@ -354,8 +354,8 @@ impl CoProver for PiopProver<'_, '_> {
 
     fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(PiopSlabProof, Vec<Claim>), PiopSlabError> {
         let desc = self.witness.descriptor();
-        t.absorb(LABEL_MAP, &self.map.descriptor(desc));
-        let (piop, claims) = dsig_piop::prove_deferring(self.witness, self.map.deferred(), &mut SlabOracle, t.inner_mut())
+        t.absorb_header(LABEL_MAP, &self.map.descriptor(desc));
+        let (piop, claims) = dsig_piop::prove_deferring(self.witness, self.map.deferred(), &mut SlabOracle, t)
             .map_err(PiopSlabError::Witness)?;
         if !claims.keccak.is_empty() {
             return Err(PiopSlabError::Keccak);
@@ -390,8 +390,8 @@ impl CoProver for PiopProver<'_, '_> {
             for (acc, width) in per_col {
                 bit_evals.extend_from_slice(&acc[..width]);
             }
-            t.inner_mut().absorb_ext(LABEL_BITS, &bit_evals);
-            let r_c = t.inner_mut().challenge_exts(tm.col_vars);
+            t.absorb_field(LABEL_BITS, &bit_evals);
+            let r_c: Vec<Ext5> = (0..tm.col_vars).map(|_| t.challenge()).collect();
             let mut r_p = g.point.clone();
             r_p.extend_from_slice(&r_c);
             // The bridge proves the segment's own value at `r_p`. If the segment does not hold the
@@ -410,8 +410,8 @@ impl CoVerifier for PiopVerifier<'_, '_> {
 
     fn verify(&self, layout: &Layout, proof: &PiopSlabProof, t: &mut BinTranscript) -> Result<Vec<Claim>, PiopSlabError> {
         let desc = self.public.descriptor();
-        t.absorb(LABEL_MAP, &self.map.descriptor(desc));
-        let claims = dsig_piop::verify_deferring(self.public, self.map.deferred(), &proof.piop, t.inner_mut())
+        t.absorb_header(LABEL_MAP, &self.map.descriptor(desc));
+        let claims = dsig_piop::verify_deferring(self.public, self.map.deferred(), &proof.piop, t)
             .map_err(PiopSlabError::Verify)?;
         if !claims.keccak.is_empty() {
             return Err(PiopSlabError::Keccak);
@@ -453,8 +453,8 @@ impl CoVerifier for PiopVerifier<'_, '_> {
             if sent.next().is_some() {
                 return Err(PiopSlabError::Shape);
             }
-            t.inner_mut().absorb_ext(LABEL_BITS, &gp.bit_evals);
-            let r_c = t.inner_mut().challenge_exts(tm.col_vars);
+            t.absorb_field(LABEL_BITS, &gp.bit_evals);
+            let r_c: Vec<Ext5> = (0..tm.col_vars).map(|_| t.challenge()).collect();
             let v_p = combine(&u, &r_c);
             let mut r_p = g.point.clone();
             r_p.extend_from_slice(&r_c);

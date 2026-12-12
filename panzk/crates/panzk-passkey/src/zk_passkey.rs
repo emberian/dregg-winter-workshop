@@ -347,9 +347,10 @@ impl PasskeyLinearCo {
 
     /// Accumulate sparse per-position weights `pos -> BinExt` and target scalar from transcript.
     fn sparse_weights(&self, t: &mut BinTranscript) -> (BTreeMap<usize, BinExt>, BinExt) {
-        t.absorb(LINEAR_CO_LABEL, &self.link_challenge);
+        let link: [u64; 5] = core::array::from_fn(|i| u64::from_le_bytes(self.link_challenge[8 * i..8 * i + 8].try_into().unwrap()));
+        t.absorb_words(LINEAR_CO_LABEL, &link);
         for &m in &self.macs {
-            t.absorb(LINEAR_CO_LABEL, &m.to_le_bytes());
+            t.absorb_words(LINEAR_CO_LABEL, &[m as u64, (m >> 64) as u64]);
         }
         let total_eqs = self.fixed.len() + self.forms.len();
         let e = t.challenge_exts(total_eqs);

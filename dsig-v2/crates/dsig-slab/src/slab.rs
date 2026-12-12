@@ -135,7 +135,7 @@ impl SlabOpening {
 
     pub fn byte_len(&self) -> usize {
         Self::WIRE_TAG.len()
-            + dsig_field::keccak::DIGEST_BYTES
+            + dsig_binfield::BIN_DIGEST_BYTES
             + 4
             + self.batch.as_ref().map_or(0, ClaimBatchProof::byte_len)
             + self.pcs.to_bytes().len()
@@ -157,7 +157,7 @@ impl SlabOpening {
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let rest = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let (root_bytes, rest) = rest.split_at_checked(dsig_field::keccak::DIGEST_BYTES)?;
+        let (root_bytes, rest) = rest.split_at_checked(dsig_binfield::BIN_DIGEST_BYTES)?;
         let commitment = BinCommitment { root: root_bytes.try_into().ok()? };
         let (rounds, rest) = rest.split_at_checked(4)?;
         let rounds = u32::from_le_bytes(rounds.try_into().ok()?) as usize;
@@ -206,10 +206,10 @@ fn consolidated(layout: &Layout, claims: &[Claim], batch: Option<&ClaimBatchProo
 }
 
 fn bind(layout: &Layout, pcs_params: &BinPcsParams, statement: &[u8], commitment: &BinCommitment, t: &mut BinTranscript) {
-    t.absorb(LABEL_LAYOUT, &layout.descriptor());
-    t.absorb(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
-    t.absorb(b"dsig-spine/pcs-params", &pcs_params.descriptor());
-    t.absorb(LABEL_STATEMENT, statement);
+    t.absorb_header(LABEL_LAYOUT, &layout.descriptor());
+    t.absorb_small(LABEL_LAYOUT, &[pcs_params.target.transcript_tag()]);
+    t.absorb_header(b"dsig-spine/pcs-params", &pcs_params.descriptor());
+    t.absorb_header(LABEL_STATEMENT, statement);
     t.absorb_digest(LABEL_ROOT, &commitment.root);
 }
 
@@ -299,7 +299,7 @@ impl SlabProver {
 
     /// Run a coprocessor and keep its claims for the opening.
     pub fn run<C: CoProver>(&mut self, c: &C, rng: &mut XofRng, t: &mut BinTranscript) -> Result<C::Proof, SlabError<C::Error>> {
-        t.absorb(LABEL_RUN, &self.runs.to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
         let table = Bits { layout: &self.layout, words: &self.words };
         let start = Span::now();
@@ -335,7 +335,7 @@ impl SlabProver {
         self,
         canopy_depth: usize,
         t: &mut BinTranscript,
-    ) -> Result<(SlabOpening, Vec<Vec<dsig_field::keccak::Digest>>), BinPcsError> {
+    ) -> Result<(SlabOpening, Vec<Vec<dsig_binfield::BinDigest>>), BinPcsError> {
         let (batch, claims) = consolidate(&self.layout, self.committed_words(), &self.claims, t)?;
         let (pcs, canopies) = pcs::open_with_canopy(&self.params, &self.state, &claims, canopy_depth, t)?;
         Ok((SlabOpening { commitment: self.state.commitment().clone(), batch, pcs }, canopies))
@@ -428,7 +428,7 @@ impl SlabVerifier {
 
     /// Verify a coprocessor's proof and keep its claims for the opening.
     pub fn run<C: CoVerifier>(&mut self, c: &C, proof: &C::Proof, t: &mut BinTranscript) -> Result<(), SlabError<C::Error>> {
-        t.absorb(LABEL_RUN, &self.runs.to_le_bytes());
+        t.absorb_word(LABEL_RUN, self.runs);
         self.runs += 1;
         let claims = c.verify(&self.layout, proof, t).map_err(SlabError::Coprocessor)?;
         check_claims(&self.layout, &claims)?;

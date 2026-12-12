@@ -276,8 +276,8 @@ impl KeccakSponge1BlockCo {
             Variant::TurboShake12 => 1u8,
             _ => 2,
         };
-        t.absorb(LABEL_SPONGE, &[tag, self.msg_bytes as u8, self.domain_byte]);
-        t.absorb(LABEL_SPONGE, &(self.keccak.seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL_SPONGE, &[tag, self.msg_bytes as u8, self.domain_byte]);
+        t.absorb_word(LABEL_SPONGE, self.keccak.seg.0 as u64);
         (t.challenge_exts(ROW_VARS), t.challenge_exts(self.log_instances()))
     }
 
@@ -388,7 +388,7 @@ impl CoVerifier for KeccakSponge1BlockCo {
         let (tau_b, tau_i) = self.bind_pad(t);
         let wb = self.pad_weights(&tau_b);
         let vars = ROW_VARS + self.log_instances();
-        let (bound, reduced) = verify_rounds(t.inner_mut(), LABEL_PAD_ROUND, self.pad_target(&wb), &proof.pad_rounds, vars, 2)
+        let (bound, reduced) = verify_rounds(t, LABEL_PAD_ROUND, self.pad_target(&wb), &proof.pad_rounds, vars, 2)
             .ok_or(SpongeError::PadShape)?;
         t.absorb_ext(LABEL_PAD_VALUE, &[proof.pad_value]);
         // Bound instances first, then positions; the claim's point is positions first.

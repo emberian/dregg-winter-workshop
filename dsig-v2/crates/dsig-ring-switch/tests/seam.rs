@@ -58,7 +58,7 @@ fn keccak_boundary_claim_discharged_by_ring_switch() {
         let claim = RingSwitchClaim { r_p, v_p, r_bin: r_bin.to_vec(), v_bin };
         let (comm, st) = commit_bits(&params, bits, rng).unwrap();
         let mut pt = vt.clone();
-        let proof = prove_ring_switch(&params, &comm, st, &claim, rng, pt.inner_mut()).unwrap();
+        let proof = prove_ring_switch(&params, &comm, st, &claim, rng, &mut pt).unwrap();
         (comm, claim, proof)
     };
 
@@ -80,7 +80,7 @@ fn keccak_boundary_claim_discharged_by_ring_switch() {
     moved[0] ^= BinExt::ONE;
     let v_moved = mle_eval_bits(&words_of(&out_bits), &moved);
     let (comm_m, claim_m, proof_m) = open(&out_bits, &moved, v_moved, &mut rng, &mut srng);
-    assert_eq!(verify_ring_switch(&params, &comm_m, &claim_m, &proof_m, vt.clone().inner_mut()), Ok(()));
+    assert_eq!(verify_ring_switch(&params, &comm_m, &claim_m, &proof_m, &mut vt.clone()), Ok(()));
     assert_eq!(
         verify_keccak_hvzk_via_ring_switch(&params, &comm_m, Boundary::Output, out, &claim_m, &proof_m, &mut vt.clone()),
         Err(SeamError::PointMismatch)
@@ -92,7 +92,7 @@ fn keccak_boundary_claim_discharged_by_ring_switch() {
     let v_lied = mle_eval_bits(&words_of(&lied), &out.point);
     assert_ne!(v_lied, out.value);
     let (comm_l, claim_l, proof_l) = open(&lied, &out.point, v_lied, &mut rng, &mut srng);
-    assert_eq!(verify_ring_switch(&params, &comm_l, &claim_l, &proof_l, vt.clone().inner_mut()), Ok(()));
+    assert_eq!(verify_ring_switch(&params, &comm_l, &claim_l, &proof_l, &mut vt.clone()), Ok(()));
     assert_eq!(
         verify_keccak_hvzk_via_ring_switch(&params, &comm_l, Boundary::Output, out, &claim_l, &proof_l, &mut vt.clone()),
         Err(SeamError::ValueMismatch)
@@ -221,10 +221,10 @@ fn eq_kernel_vector(r: &[BinExt]) -> Vec<usize> {
 /// The seam transcript with `r_seam` squeezed BEFORE `C_bin` is absorbed (same labels as
 /// `dsig_ring_switch::seam`). Used only to show that the forgery below is real against that order.
 fn absorb_wrong_order(c_p: &WitnessCommitment, bp: &BinPcsParams, cb: &BinCommitment, t: &mut BinTranscript) -> Vec<BinExt> {
-    t.absorb(b"dsig-rs-seam/c-p", &c_p.0.to_bytes());
+    t.absorb_header(b"dsig-rs-seam/c-p", &c_p.0.to_bytes());
     let r = t.challenge_exts(LOG_N);
-    t.absorb(b"dsig-rs-seam/c-bin", &[1]);
-    t.absorb(b"dsig-rs-seam/c-bin", &bp.descriptor());
+    t.absorb_small(b"dsig-rs-seam/c-bin", &[1]);
+    t.absorb_header(b"dsig-rs-seam/c-bin", &bp.descriptor());
     t.absorb_digest(b"dsig-rs-seam/c-bin", &cb.root);
     r
 }
@@ -242,7 +242,7 @@ fn dual_seam_rejects_c_bin_chosen_after_r_seam() {
     // The forger learns `r` from a transcript that has absorbed only `C_p`, then picks `B != A` with
     // `B~(r) = A~(r)` and commits `C_bin = Com(B)`.
     let mut probe = BinTranscript::new(b"s");
-    probe.absorb(b"dsig-rs-seam/c-p", &c_p.0.to_bytes());
+    probe.absorb_header(b"dsig-rs-seam/c-p", &c_p.0.to_bytes());
     let r = probe.challenge_exts(LOG_N);
     let kernel = eq_kernel_vector(&r);
     assert!(!kernel.is_empty());
@@ -261,7 +261,7 @@ fn dual_seam_rejects_c_bin_chosen_after_r_seam() {
     assert_eq!(r_f, r);
     ft.absorb_ext(b"dsig-rs-seam/v-bin", &[v_a]);
     let claim = RingSwitchClaim { r_p: r_p.clone(), v_p, r_bin: r.clone(), v_bin: v_a };
-    let rs_proof = prove_ring_switch(&params, &c_p, st, &claim, &mut rng, ft.inner_mut()).unwrap();
+    let rs_proof = prove_ring_switch(&params, &c_p, st, &claim, &mut rng, &mut ft).unwrap();
     let bin_proof = pcs::open(&bp, &bst_b, &[(r.clone(), v_a)], &mut ft).unwrap();
     let forged = DualSeamProof { v_bin: v_a, ring_switch: rs_proof, bin_opening: Some(bin_proof) };
 
@@ -271,7 +271,7 @@ fn dual_seam_rejects_c_bin_chosen_after_r_seam() {
     let r_w = absorb_wrong_order(&c_p, &bp, &c_bin_b, &mut wt);
     wt.absorb_ext(b"dsig-rs-seam/v-bin", &[forged.v_bin]);
     let claim_w = RingSwitchClaim { r_p: r_p.clone(), v_p, r_bin: r_w.clone(), v_bin: forged.v_bin };
-    assert_eq!(verify_ring_switch(&params, &c_p, &claim_w, &forged.ring_switch, wt.inner_mut()), Ok(()));
+    assert_eq!(verify_ring_switch(&params, &c_p, &claim_w, &forged.ring_switch, &mut wt), Ok(()));
     assert_eq!(pcs::verify(&bp, &c_bin_b, &[(r_w, forged.v_bin)], forged.bin_opening.as_ref().unwrap(), &mut wt), Ok(()));
 
     // The seam verifier absorbs `C_bin` before squeezing, so `r_seam != r` and the forgery fails.

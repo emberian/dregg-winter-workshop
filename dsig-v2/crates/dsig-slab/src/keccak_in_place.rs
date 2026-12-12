@@ -205,8 +205,7 @@ impl KeccakInPlaceCo {
                 desc.extend(p.in_words.iter().chain(&p.out_words).map(|&w| w as u64));
             }
         }
-        let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();
-        t.absorb(LABEL, &bytes);
+        t.absorb_words(LABEL, &desc);
         Ok(())
     }
 

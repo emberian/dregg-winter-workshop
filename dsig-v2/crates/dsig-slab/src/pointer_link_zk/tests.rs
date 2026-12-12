@@ -373,7 +373,7 @@ fn point_of(f: &Fixture, proof: &PointerLinkZkProof, opening: &ZkOpening) -> (Co
     let mut t = BinTranscript::new(b"pointer-link-zk");
     let _v = ZkSlabVerifier::new_with_profile(f.layout.clone(), &shapes(f), opening, STATEMENT, BinZkProfile::Everyday80, &mut t)
         .unwrap();
-    t.absorb(b"dsig-spine/zk/coprocessor", &0u64.to_le_bytes());
+    t.absorb_word(b"dsig-spine/zk/coprocessor", 0);
     let coins = f.co.bind(&f.layout, &mut t).unwrap();
     let (point, _, _) = zk_sumcheck::verify(f.co.link_claim(&coins), &proof.link, &f.co.link_degrees(), LABEL_LINK, &mut t).unwrap();
     (coins, point)

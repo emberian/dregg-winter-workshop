@@ -725,11 +725,11 @@ impl QuasiTickProof {
 
 fn tick_transcript(committee: &QuasiCommittee, statement: &Statement, signers: &[u32]) -> BinTranscript {
     let mut t = BinTranscript::new(TICK_PROTOCOL);
-    t.absorb(b"quasi/committee", &committee.digest());
-    t.absorb(b"quasi/statement", statement);
+    t.absorb_digest32(b"quasi/committee", &committee.digest());
+    t.absorb_header(b"quasi/statement", statement);
     let bytes: Vec<u8> = signers.iter().flat_map(|p| p.to_le_bytes()).collect();
-    t.absorb(b"quasi/signers", &(signers.len() as u64).to_le_bytes());
-    t.absorb(b"quasi/signers", &bytes);
+    t.absorb_count(b"quasi/signers", signers.len());
+    t.absorb_header(b"quasi/signers", &bytes);
     t
 }
 

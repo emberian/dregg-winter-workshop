@@ -39,7 +39,7 @@ use crate::accounting;
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
-    BinMerkleTree, hash_leaf_ext, hash_leaf_gf64, bin_root_from_opening,
+    BinMerkleTree, bin_climb_path, bin_root_from_opening, hash_leaf_ext, hash_leaf_gf64,
 };
 use crate::poly::{StreamingEq, eq_table, mobius_gf64};
 use crate::transcript::BinTranscript;
@@ -120,6 +120,22 @@ impl BinTarget {
     }
 }
 
+/// How the query phase's Merkle openings are encoded (`notes/wire.md` 3.3). The commitment, the
+/// drawn indices and the accounting are the same in both; [`BinPcsParams::descriptor`] names the
+/// encoding, so a verifier of one refuses the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpeningEncoding {
+    /// Sorted, deduplicated queries with shared siblings (`MerkleTreeN::open`): the fewest bytes
+    /// and hashes, for proofs a native verifier reads.
+    #[default]
+    Merged,
+    /// Per stage the `2^c` nodes at depth `c = min(h, ceil(log2 queries))`, then per drawn query,
+    /// in drawn order with repeats, its fiber and its `h - c` siblings from the leaf up: every
+    /// query is checked alone and every count is a function of the shape, for proofs a program
+    /// verifies.
+    CanopyPaths,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BinPcsParams {
     pub bit_vars: usize,
@@ -135,6 +151,9 @@ pub struct BinPcsParams {
     /// word_vars + log_inv_rate`: `0` is the subspace itself, and any other value has a bit at
     /// `d0` or above ([`Self::on_coset`]). [`Self::descriptor`] binds it when it is not zero.
     pub domain_offset: u64,
+    /// The encoding of the Merkle openings ([`OpeningEncoding`]); [`Self::descriptor`] binds it
+    /// when it is not the merged one.
+    pub encoding: OpeningEncoding,
     /// The query agreement `theta = agreement / 2^AGREEMENT_BITS` and the interpolation pair
     /// `(mca_m, mca_d)` of `[CWYZ26]` Theorem 4.10 the accounting holds every fold to
     /// ([`accounting::proximity`]). They do not reach the wire.
@@ -312,6 +331,7 @@ impl BinPcsParams {
             target,
             pow_bits,
             domain_offset: 0,
+            encoding: OpeningEncoding::Merged,
             agreement: prox.agreement,
             mca_m: prox.m,
             mca_d: prox.big_d,
@@ -379,7 +399,7 @@ impl BinPcsParams {
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
-            return Self::from_row(row)?.on_coset(self.domain_offset);
+            return Ok(Self::from_row(row)?.on_coset(self.domain_offset)?.with_encoding(self.encoding));
         }
         Self::new_with_schedule(
             self.bit_vars,
@@ -390,6 +410,19 @@ impl BinPcsParams {
             self.pow_bits,
         )?
         .on_coset(self.domain_offset)
+        .map(|p| p.with_encoding(self.encoding))
+    }
+
+    /// These parameters with the Merkle openings in `encoding`.
+    pub fn with_encoding(mut self, encoding: OpeningEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    /// The canopy depth of a tree of height `height` in the canopy-path encoding:
+    /// `min(height, ceil(log2 queries))`, where one more level would save fewer nodes than it adds.
+    pub fn canopy_depth(&self, height: usize) -> usize {
+        (self.queries.next_power_of_two().trailing_zeros() as usize).min(height)
     }
 
     /// These parameters with the code evaluated on the coset `offset + span(1, X, .., X^(d0 - 1))`
@@ -507,6 +540,9 @@ impl BinPcsParams {
         if self.domain_offset != 0 {
             out.extend_from_slice(b"/coset");
             out.extend_from_slice(&self.domain_offset.to_le_bytes());
+        }
+        if self.encoding == OpeningEncoding::CanopyPaths {
+            out.extend_from_slice(b"/canopy");
         }
         out
     }
@@ -994,6 +1030,7 @@ pub struct TreeOpening {
 }
 
 const POW_TRAILER_MAGIC: &[u8; 4] = b"BPOW";
+const CANOPY_TRAILER_MAGIC: &[u8; 4] = b"BCAN";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BinPcsProof {
@@ -1014,6 +1051,9 @@ pub struct BinPcsProof {
     pub openings: Vec<TreeOpening>,
     /// Pre-query PoW grinding nonce (`0` when `params.pow_bits == 0` or external consensus PoW is used).
     pub pow_nonce: u64,
+    /// In the canopy-path encoding, per stage the `2^c` canopy nodes left to right; empty in the
+    /// merged encoding.
+    pub canopies: Vec<Vec<BinDigest>>,
 }
 
 impl BinPcsProof {
@@ -1062,6 +1102,16 @@ impl BinPcsProof {
         if self.pow_nonce != 0 {
             out.extend_from_slice(POW_TRAILER_MAGIC);
             out.extend_from_slice(&self.pow_nonce.to_le_bytes());
+        }
+        if !self.canopies.is_empty() {
+            out.extend_from_slice(CANOPY_TRAILER_MAGIC);
+            put_u32(&mut out, self.canopies.len());
+            for canopy in &self.canopies {
+                put_u32(&mut out, canopy.len());
+                for d in canopy {
+                    out.extend_from_slice(d);
+                }
+            }
         }
         out
     }
@@ -1138,19 +1188,31 @@ impl BinPcsProof {
             }
             openings.push(TreeOpening { base_fibers, ext_fibers, siblings });
         }
-        let pow_nonce = if at == bytes.len() {
-            0
-        } else if bytes.len() - at == 12 && &bytes[at..at + 4] == POW_TRAILER_MAGIC {
-            let nonce = u64::from_le_bytes(bytes[at + 4..at + 12].try_into().ok()?);
-            if nonce == 0 {
+        let mut pow_nonce = 0;
+        if bytes.len() - at >= 12 && &bytes[at..at + 4] == POW_TRAILER_MAGIC {
+            pow_nonce = u64::from_le_bytes(bytes[at + 4..at + 12].try_into().ok()?);
+            if pow_nonce == 0 {
                 return None;
             }
             at += 12;
-            nonce
-        } else {
-            return None;
-        };
-        (at == bytes.len()).then_some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce })
+        }
+        let mut canopies = Vec::new();
+        if bytes.len() - at >= 4 && &bytes[at..at + 4] == CANOPY_TRAILER_MAGIC {
+            at += 4;
+            let n_stages = count(&mut at, 64, 4)?;
+            if n_stages == 0 {
+                return None;
+            }
+            for _ in 0..n_stages {
+                let n = count(&mut at, 1 << 20, BIN_DIGEST_BYTES)?;
+                let mut canopy = Vec::with_capacity(n);
+                for _ in 0..n {
+                    canopy.push(take(BIN_DIGEST_BYTES, &mut at)?.try_into().ok()?);
+                }
+                canopies.push(canopy);
+            }
+        }
+        (at == bytes.len()).then_some(Self { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies })
     }
 }
 
@@ -2263,10 +2325,22 @@ fn open_pre_and_post(
 
     // 4. Sample correlated query trajectories on Tree 0's fiber index space `0 .. 2^(d0 - fold0)`.
     let top_fiber_bits = d0 - params.fold_schedule[0];
-    let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    let drawn: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    let mut queries = drawn.clone();
     queries.sort_unstable();
     queries.dedup();
     coins.queries.clone_from(&queries);
+
+    if params.encoding == OpeningEncoding::CanopyPaths {
+        let (openings, paths_canopies) = canopy_path_openings(params, state, &inner_trees, &drawn);
+        trace.lap(format_args!("open: queries"));
+        return Ok((
+            BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: paths_canopies },
+            ext_pow,
+            canopies,
+            coins,
+        ));
+    }
 
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     // Stage 0 opening (`GF2_64` fibers).
@@ -2298,11 +2372,52 @@ fn open_pre_and_post(
     trace.lap(format_args!("open: queries"));
 
     Ok((
-        BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce },
+        BinPcsProof { lane_evals, sumcheck, fold_terms, inner_roots, final_coeffs, openings, pow_nonce, canopies: Vec::new() },
         ext_pow,
         canopies,
         coins,
     ))
+}
+
+/// The canopy-path openings of the drawn queries `drawn` (in drawn order, repeats kept): per
+/// stage, each query's fiber (after stage 0 without the one symbol the verifier folds from the
+/// stage before) and its path to depth [`BinPcsParams::canopy_depth`]; and per stage the canopy.
+fn canopy_path_openings(
+    params: &BinPcsParams,
+    state: &BinProverState,
+    inner_trees: &[(Vec<BinExt>, BinMerkleTree, usize)],
+    drawn: &[usize],
+) -> (Vec<TreeOpening>, Vec<Vec<BinDigest>>) {
+    let mut openings = Vec::with_capacity(params.fold_schedule.len());
+    let mut canopies = Vec::with_capacity(params.fold_schedule.len());
+    let f0 = 1usize << params.fold_schedule[0];
+    let tree0 = &state.tree0;
+    let c0 = params.canopy_depth(tree0.num_leaves().trailing_zeros() as usize);
+    let mut base_fibers = Vec::with_capacity(drawn.len() * f0);
+    let mut siblings = Vec::new();
+    for &q in drawn {
+        base_fibers.extend_from_slice(&state.code0[q * f0..(q + 1) * f0]);
+        siblings.extend(tree0.path(q, c0));
+    }
+    openings.push(TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings });
+    canopies.push(tree0.level(c0).to_vec());
+    let mut prev: Vec<usize> = drawn.to_vec();
+    for (code, tree, k) in inner_trees {
+        let width = 1usize << *k;
+        let c = params.canopy_depth(tree.num_leaves().trailing_zeros() as usize);
+        let mut ext_fibers = Vec::with_capacity(drawn.len() * (width - 1));
+        let mut siblings = Vec::new();
+        for q in &mut prev {
+            let fiber = *q >> *k;
+            let folded = *q & (width - 1);
+            ext_fibers.extend((0..width).filter(|&off| off != folded).map(|off| code[fiber * width + off]));
+            siblings.extend(tree.path(fiber, c));
+            *q = fiber;
+        }
+        openings.push(TreeOpening { base_fibers: Vec::new(), ext_fibers, siblings });
+        canopies.push(tree.level(c).to_vec());
+    }
+    (openings, canopies)
 }
 
 /// Verify `proof` for `claims` against `commitment`.
@@ -2476,7 +2591,15 @@ fn verify_inner(
 
     // Sample and verify query chains across all Merkle trees.
     let top_fiber_bits = d0 - params.fold_schedule[0];
-    let mut queries: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    let drawn: Vec<usize> = (0..params.queries).map(|_| t.challenge_index(top_fiber_bits)).collect();
+    match params.encoding {
+        OpeningEncoding::CanopyPaths => {
+            return verify_canopy_paths(params, commitment, proof, &drawn, &fold_challenges, &subs, &final_codeword);
+        }
+        OpeningEncoding::Merged if !proof.canopies.is_empty() => return Err(BinPcsError::Shape),
+        OpeningEncoding::Merged => {}
+    }
+    let mut queries = drawn;
     queries.sort_unstable();
     queries.dedup();
 
@@ -2498,6 +2621,90 @@ fn verify_inner(
     }
     for &(pos, folded) in &fibers.last_folds {
         if final_codeword[pos] != folded {
+            return Err(BinPcsError::FinalPoly);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the verifier's check `name` is on; tests switch single checks off to show that each
+/// refusal comes from the check it names.
+#[cfg(not(test))]
+#[inline(always)]
+fn check_on(_name: &str) -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHECKS_OFF: core::cell::RefCell<Vec<&'static str>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn check_on(name: &str) -> bool {
+    CHECKS_OFF.with(|off| !off.borrow().contains(&name))
+}
+
+/// The query phase in the canopy-path encoding: each drawn query is folded and its paths checked
+/// alone ([`OpenedFibers::rebuild_openings`] on that one query), each canopy is hashed to its root
+/// once.
+fn verify_canopy_paths(
+    params: &BinPcsParams,
+    commitment: &BinCommitment,
+    proof: &BinPcsProof,
+    drawn: &[usize],
+    fold_challenges: &[(BinExt, BinExt)],
+    subs: &Subspaces,
+    final_codeword: &[BinExt],
+) -> Result<(), BinPcsError> {
+    let n_stages = params.fold_schedule.len();
+    if proof.openings.len() != n_stages || proof.canopies.len() != n_stages {
+        return Err(BinPcsError::Shape);
+    }
+    let mut heights = Vec::with_capacity(n_stages);
+    let mut d_cur = params.word_vars + params.log_inv_rate;
+    for &k in &params.fold_schedule {
+        heights.push(d_cur - k);
+        d_cur -= k;
+    }
+    let n = drawn.len();
+    let mut fiber_len = Vec::with_capacity(n_stages);
+    for (s, (&k, &h)) in params.fold_schedule.iter().zip(&heights).enumerate() {
+        let c = params.canopy_depth(h);
+        let op = &proof.openings[s];
+        let len = if s == 0 { 1usize << k } else { (1usize << k) - 1 };
+        let (base, ext) = if s == 0 { (n * len, 0) } else { (0, n * len) };
+        if op.base_fibers.len() != base || op.ext_fibers.len() != ext || op.siblings.len() != n * (h - c) || proof.canopies[s].len() != 1 << c {
+            return Err(BinPcsError::Shape);
+        }
+        fiber_len.push(len);
+        let expected = if s == 0 { commitment.root } else { proof.inner_roots[s - 1] };
+        if check_on("canopy root") && BinMerkleTree::new(proof.canopies[s].clone()).root() != expected {
+            return Err(BinPcsError::Merkle { tree: s });
+        }
+    }
+    for (j, &q) in drawn.iter().enumerate() {
+        let one: Vec<TreeOpening> = (0..n_stages)
+            .map(|s| {
+                let op = &proof.openings[s];
+                let len = fiber_len[s];
+                let base_fibers = if s == 0 { op.base_fibers[j * len..(j + 1) * len].to_vec() } else { Vec::new() };
+                let ext_fibers = if s == 0 { Vec::new() } else { op.ext_fibers[j * len..(j + 1) * len].to_vec() };
+                TreeOpening { base_fibers, ext_fibers, siblings: Vec::new() }
+            })
+            .collect();
+        let fibers = OpenedFibers::rebuild_openings(params, &one, vec![q], fold_challenges, subs)?;
+        for (s, stage) in fibers.stages.iter().enumerate() {
+            let at = stage.queries[0];
+            let leaf = if s == 0 { hash_leaf_gf64(&one[0].base_fibers) } else { hash_leaf_ext(&stage.fibers) };
+            let path_len = heights[s] - params.canopy_depth(heights[s]);
+            let path = &proof.openings[s].siblings[j * path_len..(j + 1) * path_len];
+            if check_on("canopy path") && bin_climb_path(at, leaf, path) != proof.canopies[s][at >> path_len] {
+                return Err(BinPcsError::Merkle { tree: s });
+            }
+        }
+        let (pos, folded) = fibers.last_folds[0];
+        if check_on("final codeword") && final_codeword[pos] != folded {
             return Err(BinPcsError::FinalPoly);
         }
     }
@@ -2564,12 +2771,23 @@ impl OpenedFibers {
         fold_challenges: &[(BinExt, BinExt)],
         subs: &Subspaces,
     ) -> Result<Self, BinPcsError> {
+        Self::rebuild_openings(params, &proof.openings, queries, fold_challenges, subs)
+    }
+
+    /// [`Self::rebuild`] from the tree openings alone.
+    pub fn rebuild_openings(
+        params: &BinPcsParams,
+        openings: &[TreeOpening],
+        queries: Vec<usize>,
+        fold_challenges: &[(BinExt, BinExt)],
+        subs: &Subspaces,
+    ) -> Result<Self, BinPcsError> {
         let n_stages = params.fold_schedule.len();
-        if proof.openings.len() != n_stages || fold_challenges.len() != params.word_vars - params.final_vars {
+        if openings.len() != n_stages || fold_challenges.len() != params.word_vars - params.final_vars {
             return Err(BinPcsError::Shape);
         }
         let f0 = params.fold_schedule[0];
-        let op0 = &proof.openings[0];
+        let op0 = &openings[0];
         if op0.base_fibers.len() != queries.len() << f0 || !op0.ext_fibers.is_empty() {
             return Err(BinPcsError::Shape);
         }
@@ -2601,7 +2819,7 @@ impl OpenedFibers {
             let prev = &stages[stage_idx - 1].queries;
             let mut next_q: Vec<usize> = prev.iter().map(|&q| q >> k).collect();
             next_q.dedup();
-            let op = &proof.openings[stage_idx];
+            let op = &openings[stage_idx];
             if !op.base_fibers.is_empty() || op.ext_fibers.len() != (next_q.len() << k) - prev.len() {
                 return Err(BinPcsError::Shape);
             }
@@ -2910,6 +3128,91 @@ mod tests {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
+    }
+
+    fn with_checks_off<R>(checks: &[&'static str], f: impl FnOnce() -> R) -> R {
+        CHECKS_OFF.with(|off| off.borrow_mut().extend_from_slice(checks));
+        let r = f();
+        CHECKS_OFF.with(|off| off.borrow_mut().clear());
+        r
+    }
+
+    /// The canopy-path encoding (wire.md 3.3) at a plan shape of two or more stages: the same
+    /// commitment as the merged encoding; the proof round-trips its bytes and verifies; its length
+    /// is a function of the shape (two proofs of different tables and claims have the same
+    /// length); and each refusal comes from the check it names, shown by the tampered proof
+    /// passing with that check off: a canopy node no query lands on (the canopy's root), a path's
+    /// sibling (the path), a stage-0 fiber symbol (the path and, through the folds, the final
+    /// codeword); a path one sibling short and a proof of the other encoding are refused by shape
+    /// and by the descriptor.
+    #[test]
+    fn canopy_paths_round_trip_and_each_refusal_is_its_check() {
+        let mut rng = SplitMix64::new(3303);
+        let merged = BinPcsParams::for_target(22, BinTarget::Classical128).unwrap();
+        assert!(merged.fold_schedule.len() >= 2, "{:?}", merged.fold_schedule);
+        let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
+        assert_eq!(params.canonical().unwrap(), params);
+        assert_ne!(params.descriptor(), merged.descriptor());
+        let table = |rng: &mut SplitMix64| -> Vec<u64> { (0..1 << params.word_vars).map(|_| rng.next_u64()).collect() };
+        let words = table(&mut rng);
+        let (comm, state) = commit(&params, &words);
+        assert_eq!(comm.root, commit(&merged, &words).0.root);
+        let z: Vec<BinExt> = (0..22).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
+        let ctx = b"canopy-test";
+        let proof = open(&params, &state, &claims, &mut BinTranscript::new(ctx)).unwrap();
+        assert_eq!(proof.canopies.len(), params.fold_schedule.len());
+        let bytes = proof.to_bytes();
+        assert_eq!(BinPcsProof::from_bytes(&bytes).as_ref(), Some(&proof));
+        let check = |p: &BinPcsProof| verify(&params, &comm, &claims, p, &mut BinTranscript::new(ctx));
+        check(&proof).unwrap();
+
+        let words2 = table(&mut rng);
+        let (_, state2) = commit(&params, &words2);
+        let z2: Vec<BinExt> = (0..22).map(|_| rand_ext(&mut rng)).collect();
+        let claims2 = vec![(z2.clone(), mle_eval_bits(&words2, &z2)), (z.clone(), mle_eval_bits(&words2, &z))];
+        let proof2 = open(&params, &state2, &claims2, &mut BinTranscript::new(ctx)).unwrap();
+        assert_eq!(proof2.to_bytes().len() - 64 * BIN_EXT_BYTES, bytes.len(), "one claim's lanes more, nothing else");
+
+        // A canopy node no query lands on: only the canopy's root sees it.
+        let untouched = (0..proof.canopies[0].len())
+            .find(|&u| {
+                let mut bad = proof.clone();
+                bad.canopies[0][u][0] ^= 1;
+                with_checks_off(&["canopy root"], || check(&bad)).is_ok()
+            })
+            .expect("a canopy node no query lands on");
+        let mut bad = proof.clone();
+        bad.canopies[0][untouched][0] ^= 1;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+
+        // A sibling of a path.
+        let mut bad = proof.clone();
+        bad.openings[0].siblings[0][0] ^= 1;
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+        assert_eq!(with_checks_off(&["canopy path"], || check(&bad)), Ok(()));
+
+        // A symbol of a stage-0 fiber.
+        let mut bad = proof.clone();
+        bad.openings[0].base_fibers[0] ^= GF2_64(1);
+        assert_eq!(check(&bad), Err(BinPcsError::Merkle { tree: 0 }));
+        assert_eq!(with_checks_off(&["canopy path"], || check(&bad)), Err(BinPcsError::FinalPoly));
+        assert_eq!(with_checks_off(&["canopy path", "final codeword"], || check(&bad)), Ok(()));
+
+        // A path one sibling short.
+        let mut bad = proof.clone();
+        bad.openings[1].siblings.pop();
+        assert_eq!(check(&bad), Err(BinPcsError::Shape));
+
+        // The other encoding, either way round.
+        assert!(verify(&merged, &comm, &claims, &proof, &mut BinTranscript::new(ctx)).is_err());
+        let (_, merged_state) = commit(&merged, &words);
+        let merged_proof = open(&merged, &merged_state, &claims, &mut BinTranscript::new(ctx)).unwrap();
+        verify(&merged, &comm, &claims, &merged_proof, &mut BinTranscript::new(ctx)).unwrap();
+        assert!(check(&merged_proof).is_err());
+        let mut relabelled = proof.clone();
+        relabelled.canopies.clear();
+        assert!(verify(&merged, &comm, &claims, &relabelled, &mut BinTranscript::new(ctx)).is_err());
     }
 
     /// The affine opening refuses, each at its own check: a final polynomial that is not the

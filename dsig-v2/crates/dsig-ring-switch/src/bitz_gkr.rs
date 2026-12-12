@@ -346,7 +346,7 @@ pub(crate) fn prove_plain_from_layers<O: LayerProdOracle>(
     mut make_layer: impl FnMut(usize, &[BinExt]) -> O,
 ) -> (Vec<BinExt>, GrandProductProof, (Vec<BinExt>, BinExt)) {
     assert_eq!(outputs.len(), 1 << batch_vars);
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_small(label, &[batch_vars as u8, prod_vars as u8]);
     t.absorb_ext(b"bitz-gkr/outputs", &outputs);
     let mut point = t.challenge_exts(batch_vars);
     let mut claim = mle_eval(&outputs, &point);
@@ -421,7 +421,7 @@ pub fn verify(
     if outputs.len() != 1 << batch_vars || proof.layers.len() != prod_vars {
         return None;
     }
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_small(label, &[batch_vars as u8, prod_vars as u8]);
     t.absorb_ext(b"bitz-gkr/outputs", outputs);
     let mut point = t.challenge_exts(batch_vars);
     let mut claim = mle_eval(outputs, &point);
@@ -720,8 +720,8 @@ pub fn prove_zk_from_layers<O: LayerProdOracle>(
     assert!(batch_vars >= 2, "the layer masks need two y variables");
     assert_eq!(outputs.len(), 1 << batch_vars);
     assert_eq!((masks.sumcheck.len(), masks.lde.len()), (prod_vars, prod_vars));
-    t.absorb(b"bitz-gkr-zk", label);
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_header(b"bitz-gkr-zk", label);
+    t.absorb_small(label, &[batch_vars as u8, prod_vars as u8]);
     t.absorb_ext(b"bitz-gkr/outputs", &outputs);
     let mut point = t.challenge_exts(batch_vars);
     let mut claim = mle_eval(&outputs, &point);
@@ -839,8 +839,8 @@ pub fn verify_zk(
     if batch_vars < 2 || outputs.len() != 1 << batch_vars || proof.layers.len() != prod_vars {
         return None;
     }
-    t.absorb(b"bitz-gkr-zk", label);
-    t.absorb(label, &[batch_vars as u8, prod_vars as u8]);
+    t.absorb_header(b"bitz-gkr-zk", label);
+    t.absorb_small(label, &[batch_vars as u8, prod_vars as u8]);
     t.absorb_ext(b"bitz-gkr/outputs", outputs);
     let mut point = t.challenge_exts(batch_vars);
     let mut claim = mle_eval(outputs, &point);
@@ -1058,13 +1058,13 @@ mod tests {
         };
         for (seed, real) in [(1u8, &l1), (2, &l2)] {
             let mut t = BinTranscript::new(b"gp");
-            t.absorb(b"seed", &[seed]);
+            t.absorb_small(b"seed", &[seed]);
             let (_, proof, (pt, _)) = prove(real.clone(), None, bv, pv, b"t", &mut t);
             let ch = proof.layers.last().unwrap().children;
             assert_eq!(test(&l1, ch, &pt[1..]), std::ptr::eq(real, &l1), "plain GKR");
             let masks = ZkGkrMasks::random(bv, pv, ext_rng(seed));
             let mut t = BinTranscript::new(b"gp");
-            t.absorb(b"seed", &[seed]);
+            t.absorb_small(b"seed", &[seed]);
             let (_, zproof, leaf) = prove_zk(real.clone(), None, bv, pv, &masks, b"t", &mut t);
             let ch = zproof.layers.last().unwrap().children;
             assert!(!test(&l1, ch, &leaf.point[1..]), "zero-knowledge GKR");
@@ -1088,7 +1088,7 @@ mod tests {
             let real = if w == 0 { &l1 } else { &l2 };
             let masks = ZkGkrMasks::random(bv, pv, &mut sample);
             let mut t = BinTranscript::new(b"gp");
-            t.absorb(b"trial", &(trial as u64).to_le_bytes());
+            t.absorb_word(b"trial", trial as u64);
             let (_, p, _) = prove_zk(real.clone(), None, bv, pv, &masks, b"t", &mut t);
             let nib = |x: BinExt| (x.0[0].0 & 0xF) as usize;
             let last = p.layers.last().unwrap();

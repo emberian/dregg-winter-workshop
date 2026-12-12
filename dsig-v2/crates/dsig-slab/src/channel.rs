@@ -257,13 +257,13 @@ impl ChannelPort {
     }
 
     fn absorb(&self, label: &[u8], t: &mut BinTranscript) {
-        t.absorb(label, &(self.seg.0 as u64).to_le_bytes());
-        t.absorb(label, &(self.num_rows as u64).to_le_bytes());
-        t.absorb(label, &(self.row_stride_vars as u64).to_le_bytes());
-        t.absorb(label, &(self.en_bit_offset as u64).to_le_bytes());
-        t.absorb(label, &(self.word_offsets.len() as u64).to_le_bytes());
+        t.absorb_word(label, self.seg.0 as u64);
+        t.absorb_count(label, self.num_rows);
+        t.absorb_word(label, self.row_stride_vars as u64);
+        t.absorb_word(label, self.en_bit_offset as u64);
+        t.absorb_count(label, self.word_offsets.len());
         for &off in &self.word_offsets {
-            t.absorb(label, &(off as u64).to_le_bytes());
+            t.absorb_word(label, off as u64);
         }
     }
 }
@@ -664,10 +664,10 @@ fn verify_mle_round(claim: BinExt, coord: BinExt, msg: [BinExt; 2], r: BinExt) -
 
 fn bind_ragged_gkr_header(depths: &[usize], outputs: &[BinExt], label: &[u8], t: &mut BinTranscript) -> usize {
     let n_max = depths.iter().copied().max().unwrap_or(0);
-    t.absorb(label, &(depths.len() as u64).to_le_bytes());
-    t.absorb(label, &(n_max as u64).to_le_bytes());
+    t.absorb_count(label, depths.len());
+    t.absorb_word(label, n_max as u64);
     for &k in depths {
-        t.absorb(label, &(k as u64).to_le_bytes());
+        t.absorb_word(label, k as u64);
     }
     t.absorb_ext(label, outputs);
     n_max
@@ -1243,11 +1243,11 @@ impl ChannelCo {
         for p in self.emit.iter().chain(self.recv.iter()) {
             p.validate_in_layout(layout)?;
         }
-        t.absorb(LABEL_CHANNEL, &(self.emit.len() as u64).to_le_bytes());
+        t.absorb_count(LABEL_CHANNEL, self.emit.len());
         for p in &self.emit {
             p.absorb(LABEL_CHANNEL, t);
         }
-        t.absorb(LABEL_CHANNEL, &(self.recv.len() as u64).to_le_bytes());
+        t.absorb_count(LABEL_CHANNEL, self.recv.len());
         for p in &self.recv {
             p.absorb(LABEL_CHANNEL, t);
         }
@@ -1339,7 +1339,7 @@ impl ChannelCo {
         let g1 = gamma ^ BinExt::ONE;
         let target = leaf_val ^ BinExt::ONE;
         let (r_star, f_leaf) =
-            verify_rounds(t.inner_mut(), LABEL_LEAF_SC, target, &proof.leaf_rounds, row_vars, 3)
+            verify_rounds(t, LABEL_LEAF_SC, target, &proof.leaf_rounds, row_vars, 3)
                 .ok_or(ChannelError::ProofShape)?;
         t.absorb_ext(LABEL_LEAF_FINALS, &proof.leaf_finals);
         let [en_val, t_val] = proof.leaf_finals;
@@ -2317,12 +2317,12 @@ impl ChannelZkCo {
                 return Err(ChannelError::PortShape);
             }
         }
-        t.absorb(LABEL_ZK, &[u8::from(self.oblivious)]);
-        t.absorb(LABEL_ZK, &(self.emit.len() as u64).to_le_bytes());
+        t.absorb_small(LABEL_ZK, &[u8::from(self.oblivious)]);
+        t.absorb_count(LABEL_ZK, self.emit.len());
         for p in &self.emit {
             p.absorb(LABEL_ZK, t);
         }
-        t.absorb(LABEL_ZK, &(self.recv.len() as u64).to_le_bytes());
+        t.absorb_count(LABEL_ZK, self.recv.len());
         for p in &self.recv {
             p.absorb(LABEL_ZK, t);
         }

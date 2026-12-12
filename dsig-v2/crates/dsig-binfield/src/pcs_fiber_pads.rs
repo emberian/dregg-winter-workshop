@@ -413,7 +413,7 @@ fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
 }
 
 fn opening_bytes(op: &TreeOpening) -> usize {
-    12 + 8 * op.base_fibers.len() + BIN_EXT_BYTES * op.ext_fibers.len() + 50 * op.siblings.len()
+    12 + 8 * op.base_fibers.len() + BIN_EXT_BYTES * op.ext_fibers.len() + crate::merkle::BIN_DIGEST_BYTES * op.siblings.len()
 }
 
 /// Fiber by fiber: can the pads of a layout take the fiber to any value, whatever the data? One

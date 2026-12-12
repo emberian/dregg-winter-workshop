@@ -88,7 +88,7 @@ pub struct CircuitTable {
     inputs: usize,
     outputs: usize,
     vars: usize,
-    digest: Vec<u8>,
+    digest: [u8; 32],
 }
 
 impl CircuitTable {
@@ -143,7 +143,7 @@ impl CircuitTable {
             return Err(err(n + 1, "trailing lines"));
         }
         let vars = n.next_power_of_two().trailing_zeros() as usize;
-        let mut digest = vec![0u8; 32];
+        let mut digest = [0u8; 32];
         dsig_field::keccak::turboshake256(text.as_bytes(), dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
         Ok(Self { rows, inputs, outputs, vars, digest })
     }
@@ -278,8 +278,8 @@ impl<'a> CircuitCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.table.segment_vars()) {
             return Err(CircuitError::Segment);
         }
-        t.absorb(LABEL, &self.table.digest);
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL, &self.table.digest);
+        t.absorb_word(LABEL, self.seg.0 as u64);
         Ok(t.challenge_exts(self.table.vars))
     }
 
@@ -320,7 +320,7 @@ impl CoProver for CircuitCo<'_> {
             tables,
             DEGREE,
             |v: &[BinExt]| v[0] * row_poly(&v[1..]),
-            transcript_channel(t.inner_mut(), LABEL_ROUND, &mut rounds),
+            transcript_channel(t, LABEL_ROUND, &mut rounds),
         );
         let finals = [finals[6], finals[7], finals[8]];
         t.absorb_ext(LABEL_FINAL, &finals);
@@ -334,7 +334,7 @@ impl CoVerifier for CircuitCo<'_> {
 
     fn verify(&self, layout: &Layout, proof: &CircuitProof, t: &mut BinTranscript) -> Result<Vec<Claim>, CircuitError> {
         let tau = self.bind(layout, t)?;
-        let (rho, reduced) = verify_rounds(t.inner_mut(), LABEL_ROUND, BinExt::ZERO, &proof.rounds, self.table.vars, DEGREE)
+        let (rho, reduced) = verify_rounds(t, LABEL_ROUND, BinExt::ZERO, &proof.rounds, self.table.vars, DEGREE)
             .ok_or(CircuitError::ProofShape)?;
         t.absorb_ext(LABEL_FINAL, &proof.finals);
         let mut s: Vec<BinExt> = self.table.selectors().iter().map(|col| mle_eval_bits(&pack(col), &rho)).collect();
@@ -467,9 +467,9 @@ impl<'a> CircuitZkCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::segment_vars(self.table)) {
             return Err(CircuitError::Segment);
         }
-        t.absorb(LABEL, b"zk");
-        t.absorb(LABEL, &self.table.digest);
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL, b"zk");
+        t.absorb_digest32(LABEL, &self.table.digest);
+        t.absorb_word(LABEL, self.seg.0 as u64);
         Ok(t.challenge_exts(self.row_vars()))
     }
 

@@ -624,8 +624,8 @@ impl<'a> XorAndCo<'a> {
         if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != self.circuit.segment_vars()) {
             return Err(XorAndError::Segment);
         }
-        t.absorb(LABEL, self.circuit.digest());
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_digest32(LABEL, self.circuit.digest());
+        t.absorb_word(LABEL, self.seg.0 as u64);
         Ok(t.challenge_exts(self.circuit.row_vars()))
     }
 
@@ -975,7 +975,7 @@ impl XorAndCo<'_> {
         let tau = self.bind(layout, t)?;
         let c = self.circuit;
         let (rho, reduced) =
-            verify_rounds(t.inner_mut(), LABEL_OUTER, BinExt::ZERO, &proof.outer, c.row_vars(), 3).ok_or(XorAndError::ProofShape)?;
+            verify_rounds(t, LABEL_OUTER, BinExt::ZERO, &proof.outer, c.row_vars(), 3).ok_or(XorAndError::ProofShape)?;
         let [va, vb, vc] = proof.finals;
         if skip != Skip::Outer && reduced != eq_eval(&tau, &rho) * (va * vb + vc) {
             return Err(XorAndError::Outer);
@@ -997,7 +997,7 @@ impl XorAndCo<'_> {
             acc + ek * s
         });
         let target = va + gamma * (vb + gamma * vc) + k;
-        let (rho2, reduced2) = verify_rounds(t.inner_mut(), LABEL_INNER, target, &proof.inner, c.segment_vars(), 2)
+        let (rho2, reduced2) = verify_rounds(t, LABEL_INNER, target, &proof.inner, c.segment_vars(), 2)
             .ok_or(XorAndError::ProofShape)?;
         t.absorb_ext(LABEL_VALUE, &[proof.value]);
         if skip != Skip::Inner && reduced2 != self.weight_eval(&e, &eq_table(&rho2), gamma) * proof.value {

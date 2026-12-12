@@ -404,14 +404,14 @@ impl AggregateStatement {
     /// and the hints.
     pub fn transcript(&self, hints: &[Hint]) -> BinTranscript {
         let mut t = BinTranscript::new(PROTOCOL);
-        t.absorb_digest(b"anchor", &self.anchor);
-        t.absorb(b"claims", &(self.claims.len() as u64).to_le_bytes());
+        t.absorb_app_digest(b"anchor", &self.anchor);
+        t.absorb_count(b"claims", self.claims.len());
         for c in &self.claims {
-            t.absorb(b"claim", &claim_bytes(c));
+            t.absorb_header(b"claim", &claim_bytes(c));
         }
-        t.absorb(b"hints", &(hints.len() as u64).to_le_bytes());
+        t.absorb_count(b"hints", hints.len());
         for h in hints {
-            t.absorb(b"hint", &h.to_bytes());
+            t.absorb_header(b"hint", &h.to_bytes());
         }
         t
     }

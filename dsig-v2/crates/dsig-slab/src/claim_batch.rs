@@ -201,10 +201,7 @@ impl ClaimBatchProof {
 
 /// Absorb the claims and draw the batching coefficients `gamma^0, gamma^1, ...`.
 fn bind_claims(t: &mut BinTranscript, num_vars: usize, claims: &[BinClaim]) -> Vec<BinExt> {
-    let mut head = [0u8; 16];
-    head[..8].copy_from_slice(&(num_vars as u64).to_le_bytes());
-    head[8..].copy_from_slice(&(claims.len() as u64).to_le_bytes());
-    t.absorb(LABEL_HEAD, &head);
+    t.absorb_words(LABEL_HEAD, &[num_vars as u64, claims.len() as u64]);
     for (z, v) in claims {
         t.absorb_ext(LABEL_POINT, z);
         t.absorb_ext(LABEL_VALUE, &[*v]);

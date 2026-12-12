@@ -178,7 +178,7 @@ fn first_sumcheck_matches_the_summand_over_explicit_tables() {
 
     // The transcript's `r'` and `g`, replayed.
     let mut t = BinTranscript::new(b"test");
-    t.absorb(b"twist/variant", b"zero-knowledge, one-bit digits");
+    t.absorb_header(b"twist/variant", b"zero-knowledge, one-bit digits");
     crate::protocol::bind_statement(&params, &init, &mut t);
     let r_prime = t.challenge_exts(tau);
     let g = t.challenge_ext();

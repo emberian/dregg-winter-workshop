@@ -7,10 +7,9 @@
 use super::tests::prove_verify;
 use super::transcript_tests::{arena, kat, kat_case, queries, replay, sampled, tx_plan, Kat, TxPlan};
 use super::*;
-use dsig_binfield::merkle::{hash_leaf_ext, hash_leaf_gf64};
+use dsig_binfield::merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
 use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, RingFrobCoeffs, Subspaces};
-use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof, GF2_64};
-use dsig_field::keccak::{hash_node, Digest};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinPcsProof, GF2_64};
 
 const KAT: &str = include_str!("../../../../dsig-v2/lean/Dsig/Spine/BinPcsVerifyKatData.lean");
 
@@ -158,7 +157,7 @@ fn generated_kat(name: &str, bit_vars: usize, target: BinTarget, n_claims: usize
     kat_of(proto, &p, &comm.root, &claims, &proof, None)
 }
 
-fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &Digest, claims: &[(Vec<BinExt>, BinExt)], proof: &BinPcsProof,
+fn kat_of(proto: Vec<u8>, p: &BinPcsParams, root: &BinDigest, claims: &[(Vec<BinExt>, BinExt)], proof: &BinPcsProof,
     start: Option<([u64; 25], usize)>) -> Kat {
     Kat {
         proto,
@@ -177,7 +176,7 @@ fn tree_opening(depth: usize) -> (BinPcsParams, Kat, BinTranscript) {
     let (prog, e) = tree_run(depth);
     let proof = prog.prove_binpcs(&e, BinTarget::Classical128, [0x5a; 32]).unwrap();
     let (p, claims, t) = prog.binpcs_opening_input(&e.statement, BinTarget::Classical128, &proof).unwrap();
-    let sp = t.inner().sponge();
+    let sp = t.framed_sponge();
     let k = kat_of(Vec::new(), &p, &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some((*sp.state(), sp.pos())));
     dsig_binfield::pcs::verify(&p, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
     (p, k, t)
@@ -218,16 +217,16 @@ fn tree_opening_moved(depth: usize) -> Kat {
     let mut t = BinTranscript::new(PROTOCOL_BINPCS);
     let mut sp = SlabProver::commit(layout.clone(), tbl.words, target, &stmt_bytes, &mut t).unwrap();
     let inner = prog.prove_transparent(&mut sp, &layout, &e.statement, &shape, &mut XofRng::from_seed([0x5a; 32]), &mut t).unwrap();
-    t.absorb(b"moved", &[]);
+    t.absorb_header(b"moved", &[]);
     let opening = sp.open(&mut t).unwrap();
 
     let mut t = BinTranscript::new(PROTOCOL_BINPCS);
     let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, target, &stmt_bytes, &mut t).unwrap();
     prog.verify_transparent(&mut sv, &layout, &e.statement, &shape, &inner, &mut t).unwrap();
-    t.absorb(b"moved", &[]);
+    t.absorb_header(b"moved", &[]);
     let claims = sv.opening_claims(&opening, &mut t).unwrap();
     dsig_binfield::pcs::verify(sv.params(), &opening.commitment, &claims, &opening.pcs, &mut t.clone()).unwrap();
-    let s = t.inner().sponge();
+    let s = t.framed_sponge();
     kat_of(Vec::new(), sv.params(), &opening.commitment.root, &claims, &opening.pcs, Some((*s.state(), s.pos())))
 }
 
@@ -241,9 +240,9 @@ fn tree_opening_probe() {
 }
 
 /// A digest as the program holds it: seven little-endian words, the seventh two bytes.
-fn dwords(d: &Digest) -> [u64; 7] {
+fn dwords(d: &BinDigest) -> [u64; 7] {
     let mut b = [0u8; 56];
-    b[..50].copy_from_slice(d);
+    b[..BIN_DIGEST_BYTES].copy_from_slice(d);
     core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
@@ -254,19 +253,19 @@ fn ext_of(w: &[u64]) -> BinExt {
 /// The climb in the program's order, natively: one queue, a node per lane (the front item with its
 /// partner, or with the next sibling), until a node of index `1`. The queue, and whether every
 /// sibling was used.
-fn queue_climb(h: usize, leaves: &[(u64, Digest)], sibs: &[Digest]) -> (Vec<(u64, Digest)>, bool) {
-    let mut q: Vec<(u64, Digest)> = leaves.iter().map(|&(i, d)| ((1u64 << h) + i, d)).collect();
+fn queue_climb(h: usize, leaves: &[(u64, BinDigest)], sibs: &[BinDigest]) -> (Vec<(u64, BinDigest)>, bool) {
+    let mut q: Vec<(u64, BinDigest)> = leaves.iter().map(|&(i, d)| ((1u64 << h) + i, d)).collect();
     let (mut hp, mut sp) = (0, 0);
     while hp < q.len() {
         let (n, d) = q[hp];
         let node = if hp + 1 < q.len() && q[hp + 1].0 == n ^ 1 {
             hp += 2;
-            hash_node(&d, &q[hp - 1].1)
+            bin_hash_node(&d, &q[hp - 1].1)
         } else {
             let Some(s) = sibs.get(sp) else { break };
             sp += 1;
             hp += 1;
-            if n % 2 == 0 { hash_node(&d, s) } else { hash_node(s, &d) }
+            if n % 2 == 0 { bin_hash_node(&d, s) } else { bin_hash_node(s, &d) }
         };
         q.push((n >> 1, node));
         if n >> 1 == 1 {
@@ -386,7 +385,7 @@ fn advice(qp: &QpPlan, pf: &BinPcsProof, qs: &[u64], folds: &[Vec<BinExt>], fcw:
         let op = &pf.openings[s];
         let w = 1usize << k;
         let fw = |f: &BinExt| -> [u64; 5] { core::array::from_fn(|i| f.0[i].0) };
-        let (syms, list, leaves): (Vec<u64>, Vec<u64>, Vec<(u64, Digest)>) = if s == 0 {
+        let (syms, list, leaves): (Vec<u64>, Vec<u64>, Vec<(u64, BinDigest)>) = if s == 0 {
             let base: Vec<u64> = op.base_fibers.iter().map(|x| x.0).collect();
             let leaves = qs.iter().enumerate().map(|(j, &q)| {
                 let f: Vec<GF2_64> = (0..w).map(|t| GF2_64(base.get(j * w + t).copied().unwrap_or(0))).collect();
@@ -756,7 +755,7 @@ fn query_phase_run_proves_and_each_check_refuses_its_forgery() {
     // `merkle:0`, so the book without the leaf check accepts what the model refuses.
     let mut forged = pf.clone();
     forged.openings[0].base_fibers[3 * k] ^= GF2_64(1);
-    let leaves: Vec<(u64, Digest)> = qs.iter().enumerate()
+    let leaves: Vec<(u64, BinDigest)> = qs.iter().enumerate()
         .map(|(j, &q)| (q, hash_leaf_gf64(&forged.openings[0].base_fibers[j * k..(j + 1) * k]))).collect();
     let (queue, used) = queue_climb(h, &leaves, &forged.openings[0].siblings);
     assert!(used);
@@ -938,12 +937,14 @@ fn query_phase_measure() {
         let table = r.prog.assemble_plain_table(&e, false).unwrap();
         let layout = &table.layout;
         println!("=== vp {} activations {:?} arena_words {}", sh.name, e.activation_counts, e.arena_words.len());
-        println!("table logical 2^{} committed 2^{} data_bits {}", layout.bit_vars(), layout.committed_vars(), layout.committed_data_bits());
-        for s in layout.segments() {
-            println!("  seg {:<10} 2^{}", s.name, s.vars);
+        println!("table logical 2^{} committed 2^{} data_bits {} pieces {}", layout.bit_vars(), layout.committed_vars(), layout.committed_data_bits(), layout.pieces());
+        for (si, s) in layout.segments().iter().enumerate() {
+            println!("  seg {:<10} 2^{} pieces {}", s.name, s.vars, layout.segment_pieces(dsig_slab::SegId(si)));
         }
         for (ri, rg) in r.prog.regions.iter().enumerate() {
-            println!("  region {ri:>2} {:<22} lanes {:>6} words {:>6} and_rows {:>6} field_rows {:>4} ports: arena {:>3} exec {:>2} adj {:>2} static {:>2} hashal {:>2}",
+            let live = rg.field.as_ref().map_or(String::new(), |f| format!(" body {} slots {} of {} at {}", f.body_words, f.live_slots, f.system.num_slots(), f.slot_base));
+            assert!(rg.field.as_ref().is_none_or(|f| f.body_words == rg.ret0_word + 1), "the body ends at ret0");
+            println!("  region {ri:>2} {:<22} lanes {:>6} words {:>6} and_rows {:>6} field_rows {:>4} ports: arena {:>3} exec {:>2} adj {:>2} static {:>2} hashal {:>2}{live}",
                 rg.name, e.activation_counts.get(ri).copied().unwrap_or(0), rg.system.word_count, rg.system.num_rows(),
                 rg.field.as_ref().map_or(0, |f| f.system.num_rows()), rg.arena_ports.len(), rg.exec_ports.len(),
                 rg.adj_ports.len(), rg.static_ports.len(), rg.effects.iter().filter(|x| matches!(x, SemEffect::HashAl { .. })).count());
@@ -1051,7 +1052,7 @@ fn accept_and_refuse(sh: &Shape, oracle: impl Fn(&Kat, &BinPcsProof) -> bool) {
 fn verifier_program_at_the_2_27_row() {
     accept_and_refuse(&C27, |k, pf| {
         let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
-        let root: Digest = k.root.clone().try_into().unwrap();
+        let root: BinDigest = k.root.clone().try_into().unwrap();
         dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut BinTranscript::new(&k.proto)).is_ok()
     });
 }
@@ -1065,7 +1066,7 @@ fn verifier_program_on_the_opening_of_a_sem_vm_proof() {
     let t = &t13().1;
     accept_and_refuse(&T13, |k, pf| {
         let p = BinPcsParams::for_target(27, BinTarget::Classical128).unwrap();
-        let root: Digest = k.root.clone().try_into().unwrap();
+        let root: BinDigest = k.root.clone().try_into().unwrap();
         dsig_binfield::pcs::verify(&p, &dsig_binfield::BinCommitment { root }, &claims_of(k), pf, &mut t.clone()).is_ok()
     });
     let (r, _, _) = honest(&T13);

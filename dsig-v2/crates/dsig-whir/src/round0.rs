@@ -12,7 +12,7 @@
 
 use dsig_field::pack::{BitReader, BitWriter, EXT5_BITS};
 use dsig_field::poly::eq_eval;
-use dsig_field::{Ext5, Fp, Transcript, par};
+use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::domain::{fiber_point, mono_entries, pow_point};
 use crate::merkle::DIGEST_BYTES;
@@ -26,7 +26,7 @@ use crate::schedule::{
 };
 use crate::sumcheck::{Term, sumcheck_step};
 use crate::verifier::{
-    bind_statement, check_grinding, claim_point, find_grinding_nonce, folded_values_at,
+    bind_statement, check_grinding, claim_point, draw_exts, find_grinding_nonce, folded_values_at,
     sample_queries,
 };
 
@@ -191,11 +191,11 @@ pub struct Round0Folded {
 }
 
 /// Bind `(params, commitment, claims)` into `t` (identical to [`crate::open`]).
-pub fn bind_round0(
+pub fn bind_round0<T: WordChannel>(
     params: &WhirParams,
     commitment: &Commitment,
     claims: &[(Vec<Ext5>, Ext5)],
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<(), WhirError> {
     bind_statement(params, commitment, claims, t)
 }
@@ -203,11 +203,11 @@ pub fn bind_round0(
 /// Run hiding Round-0 (`ood`, `k0` sumcheck rounds, `mask_claim`, `beta`) on `state`, consuming
 /// `state`'s polynomial coefficients while keeping the initial codeword and Merkle tree alive for
 /// [`open_round0_queries`].
-pub fn prove_round0(
+pub fn prove_round0<T: WordChannel>(
     params: &WhirParams,
     state: &mut ProverState,
     claims: &[(Vec<Ext5>, Ext5)],
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<Round0Folded, WhirError> {
     if *params != state.params || !params.zk() {
         return Err(WhirError::Shape);
@@ -231,13 +231,13 @@ pub fn open_round0_queries(state: &ProverState, queries: &[usize]) -> Opening {
 }
 
 /// Replay hiding Round-0 steps on the verifier, returning `(terms, sigma, r, beta)`.
-pub fn verify_round0_steps(
+pub fn verify_round0_steps<T: WordChannel>(
     params: &WhirParams,
     claims: &[(Vec<Ext5>, Ext5)],
     ood: &[Ext5],
     sumcheck0: &[[Ext5; 2]],
     mask0: Ext5,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<(Vec<Term>, Ext5, Vec<Ext5>, Ext5), WhirError> {
     let s = &params.schedule;
     let m = s.vars;
@@ -245,9 +245,9 @@ pub fn verify_round0_steps(
     if !s.config.zk || ood.len() != s.ood0 || sumcheck0.len() != k0 {
         return Err(WhirError::Shape);
     }
-    let omegas = t.challenge_exts(s.ood0);
-    t.absorb_ext(b"whir/ood", ood);
-    let gamma = t.challenge_ext();
+    let omegas = draw_exts(t, s.ood0);
+    t.absorb_field(b"whir/ood", ood);
+    let gamma = t.challenge::<Ext5>();
     let mut points: Vec<Vec<Ext5>> = claims.iter().map(|(z, _)| claim_point(z, m)).collect();
     points.extend(omegas.iter().map(|w| pow_point(*w, m)));
     let values = claims.iter().map(|c| c.1).chain(ood.iter().copied());
@@ -265,26 +265,26 @@ pub fn verify_round0_steps(
         sigma = next;
         r.push(ri);
     }
-    t.absorb_ext(b"whir/mask", &[mask0]);
-    let beta = t.challenge_ext();
+    t.absorb_field(b"whir/mask", &[mask0]);
+    let beta = t.challenge::<Ext5>();
     sigma += beta * mask0;
     Ok((terms, sigma, r, beta))
 }
 
 /// Grind one PoW nonce for `spec` on `t` and absorb/check it.
-pub fn grind_and_absorb(t: &mut Transcript, spec: &RoundSpec) -> u64 {
+pub fn grind_and_absorb<T: WordChannel>(t: &mut T, spec: &RoundSpec) -> u64 {
     let nonce = find_grinding_nonce(t, spec).expect("round0 tail uses grinding");
     check_grinding(t, spec, Some(nonce), 0).expect("fresh nonce passes check");
     nonce
 }
 
 /// Verify and absorb one PoW nonce for `spec` on `t`.
-pub fn check_grind(t: &mut Transcript, spec: &RoundSpec, nonce: u64) -> Result<(), WhirError> {
+pub fn check_grind<T: WordChannel>(t: &mut T, spec: &RoundSpec, nonce: u64) -> Result<(), WhirError> {
     check_grinding(t, spec, Some(nonce), 0)
 }
 
 /// Sample sorted deduplicated Round-0 fiber query indices for `params` from `t`.
-pub fn sample_round0_queries(t: &mut Transcript, params: &WhirParams) -> Vec<usize> {
+pub fn sample_round0_queries<T: WordChannel>(t: &mut T, params: &WhirParams) -> Vec<usize> {
     sample_queries(t, &params.schedule.rounds[0])
 }
 
@@ -434,6 +434,7 @@ pub fn read_sc_packed(r: &mut BitReader<'_>) -> Option<Vec<[Ext5; 2]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsig_field::Transcript;
     use dsig_field::poly::{horner, mle_eval_base};
     use dsig_field::rng::XofRng;
 

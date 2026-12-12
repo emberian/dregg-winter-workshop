@@ -1423,7 +1423,7 @@ impl Wiring {
                 bytes.extend_from_slice(&(p as u64).to_le_bytes());
                 bytes.push(c as u8);
             }
-            t.absorb(LABEL, &bytes);
+            t.absorb_header(LABEL, &bytes);
             drop(bytes);
             let mu = self.legacy_count().max(1).next_power_of_two().trailing_zeros() as usize;
             let r = t.challenge_exts(mu);
@@ -1498,7 +1498,7 @@ impl Wiring {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }
-        t.absorb(LABEL_COMPACT, &bytes);
+        t.absorb_header(LABEL_COMPACT, &bytes);
         drop(bytes);
 
         let r = t.challenge_exts(mu);
@@ -1989,7 +1989,7 @@ impl WordWiring {
         {
             return Err(WiringError::Position);
         }
-        t.absorb(LABEL_WORD_WIRING, &self.digest());
+        t.absorb_digest32(LABEL_WORD_WIRING, &self.digest());
         let mu = self.count().max(1).next_power_of_two().trailing_zeros() as usize;
         let tau_i = t.challenge_exts(mu);
         let tau_b = t.challenge_exts(6);
@@ -2674,7 +2674,7 @@ impl crate::zk::ZkCoProver for WiringZk<'_> {
     ) -> Result<crate::zk::ZkProved<WiringZkProof>, WiringError> {
         let n = Self::vars(table.layout);
         let [mask] = masks else { return Err(WiringError::Shape) };
-        t.absorb(LABEL, b"zk");
+        t.absorb_small(LABEL, b"zk");
         let e = self.0.weights(table.layout, t)?;
         let target = self.0.target(&e);
         let data = table.data_words;
@@ -2704,7 +2704,7 @@ impl crate::zk::ZkCoVerifier for WiringZk<'_> {
         t: &mut BinTranscript,
     ) -> Result<(Vec<crate::zk::ZkClaim>, Vec<dsig_binfield::zk_sumcheck::MaskQueries>), WiringError> {
         let n = Self::vars(layout);
-        t.absorb(LABEL, b"zk");
+        t.absorb_small(LABEL, b"zk");
         let e = self.0.weights(layout, t)?;
         let target = self.0.target(&e);
         let (rho, f_final, q) =

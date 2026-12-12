@@ -922,8 +922,8 @@ impl IntMulCo {
             IntMulMode::General { .. } => 0u8,
             IntMulMode::FixedBase { .. } => 1u8,
         };
-        t.absorb(LABEL_PLAIN, &[mode_tag, self.mode.log_n() as u8]);
-        t.absorb(LABEL_PLAIN, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL_PLAIN, &[mode_tag, self.mode.log_n() as u8]);
+        t.absorb_word(LABEL_PLAIN, self.seg.0 as u64);
         Ok(())
     }
 }
@@ -1130,7 +1130,7 @@ impl CoVerifier for IntMulCo {
         t.absorb_ext(LABEL_PLAIN_Q, &[proof.q_val]);
         let bilin_vars = BILIN_K_VARS + log_n;
         let (z_bilin, f_bilin) =
-            verify_rounds(t.inner_mut(), LABEL_PLAIN_BILIN, proof.q_val, &proof.bilin, bilin_vars, 3)
+            verify_rounds(t, LABEL_PLAIN_BILIN, proof.q_val, &proof.bilin, bilin_vars, 3)
                 .ok_or(IntMulError::ProofShape)?;
         t.absorb_ext(LABEL_PLAIN_BILIN_FINALS, &proof.bilin_finals);
         let gamma = t.challenge_ext();
@@ -1317,8 +1317,8 @@ impl IntMulZkCo {
             IntMulMode::General { .. } => 0u8,
             IntMulMode::FixedBase { .. } => 1u8,
         };
-        t.absorb(LABEL, &[mode_tag, self.mode.log_n() as u8]);
-        t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL, &[mode_tag, self.mode.log_n() as u8]);
+        t.absorb_word(LABEL, self.seg.0 as u64);
         Ok(())
     }
 

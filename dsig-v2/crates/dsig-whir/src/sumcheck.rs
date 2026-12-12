@@ -9,7 +9,7 @@
 use dsig_field::ext5::dot_base;
 use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::sumcheck::quadratic_step;
-use dsig_field::{Ext5, Fp, Transcript, par};
+use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::domain::{mle_eval_coeffs, pow_point_base};
 
@@ -22,9 +22,9 @@ pub struct Term {
 
 /// `(c0, c2)` of `h(X) = c0 + c1 X + c2 X^2` (a [`dsig_field::sumcheck::quadratic_message`]),
 /// absorbed, and the new claim at the challenge.
-pub fn sumcheck_step(t: &mut Transcript, claim: Ext5, msg: [Ext5; 2]) -> (Ext5, Ext5) {
-    t.absorb_ext(b"whir/sumcheck", &msg);
-    let r = t.challenge_ext();
+pub fn sumcheck_step<T: WordChannel>(t: &mut T, claim: Ext5, msg: [Ext5; 2]) -> (Ext5, Ext5) {
+    t.absorb_field(b"whir/sumcheck", &msg);
+    let r = t.challenge::<Ext5>();
     (r, quadratic_step(claim, msg, r))
 }
 

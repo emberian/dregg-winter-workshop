@@ -4,6 +4,7 @@
 //! `expected_vk` as explicit caller arguments and refuses any envelope whose bound anchor or
 //! verifying-key digest disagrees, preventing envelope-supplied VK substitution.
 
+use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest};
 use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_LEAF, Digest, Sponge, hash_leaf};
 
 use crate::sphincs::{Message, PUB_KEY_SIZE, PublicKey};
@@ -14,8 +15,9 @@ pub type VkDigest = Digest;
 /// Native claim families carried by a [`BoundEnvelope`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvelopeClaim {
-    /// Post-quantum hash-signature Keccak batch (`(boundary_root, (public_key, message))` pairs).
-    SphincsBatch { boundary_root: Digest, entries: Vec<(PublicKey, Message)> },
+    /// Post-quantum hash-signature Keccak batch (`(boundary_root, (public_key, message))` pairs);
+    /// `boundary_root` is the root of the batch's `BinPcs` commitment.
+    SphincsBatch { boundary_root: BinDigest, entries: Vec<(PublicKey, Message)> },
     /// `Law #1` `PiopIr` relation instance (`(descriptor_pin, public_inputs_digest)`).
     PiopRelation { descriptor_pin: [u8; 32], public_digest: Digest },
     /// Bounded dark coordination clearing (`(admission_root, epoch, tick, volume)`).
@@ -163,7 +165,7 @@ impl BoundEnvelope {
         let tag = take(1)?[0];
         let claim = match tag {
             1 => {
-                let boundary_root: Digest = take(DIGEST_BYTES)?.try_into().unwrap();
+                let boundary_root: BinDigest = take(BIN_DIGEST_BYTES)?.try_into().unwrap();
                 let n = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
                 if n > 65_536 {
                     return Err(EnvelopeError::Encoding);
@@ -253,7 +255,7 @@ mod tests {
         let env = BoundEnvelope {
             anchor,
             vk_digest: vk,
-            claim: EnvelopeClaim::SphincsBatch { boundary_root: [0x55; DIGEST_BYTES], entries },
+            claim: EnvelopeClaim::SphincsBatch { boundary_root: [0x55; BIN_DIGEST_BYTES], entries },
             proof_bytes: vec![0xAA; 64],
         };
         let raw = env.to_bytes();

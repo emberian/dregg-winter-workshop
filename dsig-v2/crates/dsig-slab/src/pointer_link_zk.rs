@@ -291,8 +291,7 @@ impl PointerLinkZkCo {
                 desc.extend(p.coord_words().map(|x| x as u64));
             }
         }
-        let bytes: Vec<u8> = desc.iter().flat_map(|x| x.to_le_bytes()).collect();
-        t.absorb(LABEL, &bytes);
+        t.absorb_words(LABEL, &desc);
         let d = self.d();
         let tau_b = t.challenge_exts(BIT_VARS);
         let gamma = t.challenge_exts(tg.coords());

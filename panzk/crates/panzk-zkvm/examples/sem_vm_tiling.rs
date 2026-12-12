@@ -44,6 +44,9 @@ const BITS: Axis = axis(6, 64, Past::Zero);
 struct SegPlan {
     name: String,
     axes: Vec<Axis>,
+    /// The segment's further parts ([`dsig_slab::Layout::tiled_parts`]: the slot block of a
+    /// region with field rows), over the same variables and with the same instance axes.
+    more: Vec<Vec<Axis>>,
 }
 
 /// Bits of one segment by kind.
@@ -75,11 +78,14 @@ impl SegPlan {
 
     fn bits(&self) -> Bits {
         let total = 1u64 << self.vars();
-        let of = |past: Past, f: &dyn Fn(&Axis) -> u64| -> u64 { self.axes.iter().filter(|a| a.past == past).map(f).product() };
+        let part = |axes: &[Axis], past: Past, f: &dyn Fn(&Axis) -> u64| -> u64 { axes.iter().filter(|a| a.past == past).map(f).product() };
+        let of = |past: Past, f: &dyn Fn(&Axis) -> u64| -> u64 { part(&self.axes, past, f) };
         // Data and padding live only in the entries of the blinding axes below their `live`.
         let blind_live = of(Past::Blind, &|a| a.live as u64);
         let (inst_live, inst_all) = (of(Past::Copy, &|a| a.live as u64), of(Past::Copy, &|a| 1u64 << a.vars));
-        let (other_live, other_all) = (of(Past::Zero, &|a| a.live as u64), of(Past::Zero, &|a| 1u64 << a.vars));
+        // An instance's live entries are those of every part.
+        let other_live = of(Past::Zero, &|a| a.live as u64) + self.more.iter().map(|p| part(p, Past::Zero, &|a| a.live as u64)).sum::<u64>();
+        let other_all = of(Past::Zero, &|a| 1u64 << a.vars);
         Bits {
             data: blind_live * inst_live * other_live,
             pad_inside: blind_live * inst_live * (other_all - other_live),
@@ -135,7 +141,7 @@ fn zk_plans(prog: &SemVmProgram, exec: &SemExecution, layout: &Layout) -> Vec<Se
             } else {
                 vec![BITS, axis(s.vars - 6, 1 << (s.vars - 6), Past::Zero)]
             };
-            let plan = SegPlan { name: s.name.clone(), axes };
+            let plan = SegPlan { name: s.name.clone(), axes, more: Vec::new() };
             assert_eq!(plan.vars(), s.vars, "axes of hiding segment {n}");
             plan
         })
@@ -193,19 +199,24 @@ fn report_bits(title: &str, layout: &Layout, plans: &[SegPlan]) -> Bits {
     sum
 }
 
-/// The axes of the plain table's segments, from its layout.
+/// The axes of the plain table's segments, from its layout: of each part of a segment, an axis of
+/// which one entry holds data ([`Pad::Only`]) counting that entry.
 fn plain_plans(layout: &Layout) -> Vec<SegPlan> {
     layout
         .segments()
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let axes = core::iter::once(BITS)
-                .chain(layout.axes(SegId(i)).iter().map(|a| {
-                    axis(a.vars, a.live, if a.pad == Pad::Repeat { Past::Copy } else { Past::Zero })
-                }))
-                .collect();
-            let plan = SegPlan { name: s.name.clone(), axes };
+            let mut parts = layout.parts(SegId(i)).iter().map(|part| -> Vec<Axis> {
+                core::iter::once(BITS)
+                    .chain(part.iter().map(|a| match a.pad {
+                        Pad::Repeat => axis(a.vars, a.live, Past::Copy),
+                        Pad::Zero => axis(a.vars, a.live, Past::Zero),
+                        Pad::Only => axis(a.vars, 1, Past::Zero),
+                    }))
+                    .collect()
+            });
+            let plan = SegPlan { name: s.name.clone(), axes: parts.next().expect("a segment has a part"), more: parts.collect() };
             assert_eq!(plan.vars(), s.vars, "axes of segment {}", s.name);
             plan
         })

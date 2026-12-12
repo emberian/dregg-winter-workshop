@@ -349,56 +349,82 @@ theorem mindStep_inbox_join (P : CMParams) (s s' : MindState) (a : MindAction)
     | refused _ => simp [hc] at h
     | accepted core =>
       simp only [hc, StepOutcome.accepted.injEq] at h
-      subst_vars
+      have hs' : s'.core = core := (congrArg MindState.core h).symm
+      rw [hs']
       cases act with
       | postMail stimId gasPaid =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        simp only [setBit, Nat.or_assoc, Nat.or_self]
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals simp only [setBit]
+        all_goals rw [← Nat.or_assoc, Nat.or_self]
       | sealInboxFrontier =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | revealBeacon beacon =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | stepOpenWeights k wakeup proof proposedSpend scheduleNext =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | acquireNotaryLease k =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | settleNotaryLease k wakeup proof proposedSpend scheduleNext =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | forfeitAbandonedLease =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | fallbackAfterDormancy =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | proposeSelfUpgrade newId =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | executeSelfUpgrade =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | crashKeeper k =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
       | advanceEpoch =>
         simp only [cmStep] at hc
-        repeat' split at hc <;> try {injection hc with hc'; subst hc'}
-        exact Nat.or_self _
+        repeat' split at hc <;> try contradiction
+        all_goals injection hc with hAccepted
+        all_goals rw [← hAccepted]
+        all_goals exact Nat.or_self _
   | batch act =>
     simp only [mindStep] at h
     cases hb : batchStep s.batch act with
@@ -509,6 +535,7 @@ theorem command_runTurn (P : CMParams) (dict : MindDictionary) (s s' : MindState
     omega
   rw [hsum] at hguard
   simp only [sourceBalance, incomingValue] at hguard
+  dsimp only [cmVat] at hguard
   have hbalance : sourceBalance P s + incomingValue P s s' - payoutValue P s s' =
       sourceBalance P s' := by
     simp only [sourceBalance, incomingValue, payoutValue]

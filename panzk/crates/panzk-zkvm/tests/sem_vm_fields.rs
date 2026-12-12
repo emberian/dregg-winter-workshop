@@ -98,11 +98,116 @@ fn field_rows_refuse_forgeries() {
     // Slots in order: claim, p(X) + p(0), r, K1 claim, K2 (p(X) + p(0)), m, y. The product
     // `K1 claim` feeds only field rows: a wrong product is refused by the field coprocessor.
     assert_eq!(rejected_by(&prog, &exec, 2, slot(3, 1), 40), "field");
-    // A nonzero tail word of a slot is refused by the field coprocessor's tail check.
-    assert_eq!(rejected_by(&prog, &exec, 5, slot(3, 5), 0), "field");
+    // A slot's tail words are in no part of the lane's layout: a table with one set has no
+    // commitment (`words_outside_a_lanes_parts_have_no_commitment`).
+    assert!(commit_refuses(&prog, &exec, 0, 5, slot(3, 5), 0));
     // `r`'s limbs were read from words: changing the slot's words after the field rows used them
     // breaks the word rows that pin them.
     assert_eq!(rejected_by(&prog, &exec, 1, slot(2, 0), 9), "regions");
+}
+
+/// The cuts of region `k`'s two ranges in a table's layout: the body's words and the slots.
+fn cuts(prog: &SemVmProgram, tbl: &panzk_zkvm::sem_vm::SemPlainTable, k: usize) -> (usize, usize) {
+    let parts = tbl.layout.parts(tbl.region_seg(k).unwrap());
+    let fb = prog.regions[k].field.as_ref().unwrap();
+    assert!(parts.len() == 2 && fb.system.slot_vars > 0);
+    (parts[0][0].live, parts[1][1].live)
+}
+
+/// Whether the table with one bit of `word` of `lane` of region `k` flipped has no commitment.
+fn commit_refuses(prog: &SemVmProgram, exec: &SemExecution, k: usize, lane: usize, word: usize, bit: usize) -> bool {
+    let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
+    tbl.flip_region_word_bit(&prog.regions[k], lane, word, bit);
+    let refused = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x33; 32]);
+    matches!(&refused, Err(SemVmError::Prove(e)) if e.contains("Padding"))
+}
+
+/// The words of a field region's lane outside its two parts (the gap between the body's cut and
+/// the slot block, a slot's three tail words, the slots past the cut) are not committed: a table
+/// with a bit set there has no commitment, in a live lane or a padding lane. A word inside a cut
+/// that nothing names is committed and free: the table with it set proves and verifies.
+#[test]
+fn words_outside_a_lanes_parts_have_no_commitment() {
+    let rounds = SemVmProgram::embedded_sumcheck_rounds().unwrap();
+    let butterfly = SemVmProgram::embedded_fc_butterfly_rows().unwrap();
+    let runs = [
+        (&rounds, run(&rounds, 5, rounds_arena(5, 6))),
+        (&butterfly, butterfly.execute(0, 6, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap()),
+    ];
+    let (mut gaps, mut free) = (0, 0);
+    for (prog, exec) in &runs {
+        for (k, r) in prog.regions.iter().enumerate() {
+            let Some(fb) = &r.field else { continue };
+            if exec.activation_counts[k] == 0 {
+                continue;
+            }
+            let (base, slots) = (fb.slot_base, fb.system.num_slots());
+            let (body, live) = cuts(prog, &prog.assemble_plain_table(exec, false).unwrap(), k);
+            let last = (1usize << exec.activation_counts[k].next_power_of_two().trailing_zeros()) - 1;
+            for lane in [0, last] {
+                assert!(commit_refuses(prog, exec, k, lane, base + 5, 9), "{}: a tail word, lane {lane}", r.name);
+                assert!(commit_refuses(prog, exec, k, lane, base + 8 * (live - 1) + 7, 63), "{}: the last live slot's tail", r.name);
+                if body < base {
+                    gaps += 1;
+                    assert!(commit_refuses(prog, exec, k, lane, body, 3), "{}: the first word of the gap", r.name);
+                    assert!(commit_refuses(prog, exec, k, lane, base - 1, 0), "{}: the last word of the gap", r.name);
+                }
+                if live < slots {
+                    gaps += 1;
+                    assert!(commit_refuses(prog, exec, k, lane, base + 8 * live, 1), "{}: the first slot past the cut", r.name);
+                    assert!(commit_refuses(prog, exec, k, lane, base + 8 * (slots - 1) + 4, 1), "{}: the last slot", r.name);
+                }
+            }
+            if fb.body_words < body {
+                free += 1;
+                let mut tbl = prog.assemble_plain_table(exec, false).unwrap();
+                tbl.flip_region_word_bit(r, 0, fb.body_words, 5);
+                let p = prog.prove_plain_table_binpcs(&exec.statement, tbl, BinTarget::Classical128, [0x35; 32]).unwrap();
+                prog.verify_binpcs(&exec.statement, BinTarget::Classical128, &p).unwrap();
+            }
+        }
+    }
+    assert!(gaps > 0, "one of the books has a lane with a gap or an unused slot");
+    println!("gap checks {gaps}, free words checked {free}");
+}
+
+/// A region with field rows commits its body and the limbs of its live slots, in its activations
+/// and one padding lane, and nothing of the rest of its lanes (`structure.md`, section 4.5). The
+/// ranges are the ones Lean's compiler lays out (`SemReg.compile`: the body ends at `ret0`, and the
+/// slot block is the first aligned block past it).
+#[test]
+fn field_lanes_commit_their_body_and_their_live_limbs() {
+    let rounds = SemVmProgram::embedded_sumcheck_rounds().unwrap();
+    let butterfly = SemVmProgram::embedded_fc_butterfly_rows().unwrap();
+    let runs = [
+        (&rounds, run(&rounds, 5, rounds_arena(5, 6))),
+        (&butterfly, butterfly.execute(0, 6, 0x0123_4567_89ab_cdef, 1 << 40, [0; 4], vec![]).unwrap()),
+    ];
+    for (prog, exec) in &runs {
+        let tbl = prog.assemble_plain_table(exec, false).unwrap();
+        let mut field_regions = 0;
+        for (k, r) in prog.regions.iter().enumerate() {
+            let (Some(fb), Some(seg)) = (&r.field, tbl.region_seg(k)) else { continue };
+            field_regions += 1;
+            let block = 8 * fb.system.num_slots();
+            assert_eq!(fb.body_words, r.ret0_word + 1, "{}", r.name);
+            assert_eq!((fb.slot_base, r.system.word_count), (fb.body_words.next_multiple_of(block), fb.slot_base + block), "{}", r.name);
+            // The cuts are one of the three the layout tries, they hold the live ranges, and the
+            // coarsest commits under a third more than them. The committed table is as small as
+            // the exact extents make it.
+            let (body, live) = cuts(prog, &tbl, k);
+            assert!([2, 3, usize::MAX].iter().any(|&d| fb.committed_ranges(d) == (body, live)), "{}", r.name);
+            let (exact, coarse) = (fb.committed_ranges(usize::MAX), fb.committed_ranges(2));
+            assert_eq!(exact, (fb.body_words, fb.live_slots), "{}", r.name);
+            assert!(exact.0 <= body && body <= coarse.0 && coarse.0 <= fb.slot_base && exact.1 <= live && live <= coarse.1, "{}", r.name);
+            assert!(3 * coarse.0 < 4 * exact.0 + 3 && 3 * coarse.1 < 4 * exact.1 + 3, "{}", r.name);
+            let acts = exec.activation_counts[k];
+            let lanes = if acts.is_power_of_two() { acts } else { acts + 1 };
+            assert_eq!(tbl.layout.segment_data_bits(seg), 64 * (body + 5 * live) * lanes, "{}", r.name);
+            assert!(tbl.layout.segment_data_bits(seg) < 64 * r.system.word_count * lanes, "{}", r.name);
+        }
+        assert!(field_regions > 0);
+    }
 }
 
 #[test]

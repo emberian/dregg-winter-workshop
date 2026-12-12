@@ -368,6 +368,77 @@ slot block, two axes cut at the larger extent, which the present tiling already 
 bytes of every proof of a book with field rows. A layout change, not a commitment change, but
 it moves bytes: ember's call (section 7).
 
+*Built* (2026-12-12, lane `lane-structure-2`: `672306c3` and the commit after it; `tiling.md`
+7.8). The first fix. A segment of the layout is a list of parts, each its own axes
+(`Layout::tiled_parts`, `Pad::Only`), and a region with a field block is two: the body's words
+by the lanes, and five limbs of eight words by the live slots at the block's index by the lanes.
+The body ends one past the last word below the block that a word row, the record, an effect or a
+port names, and the live slots at the last one a field row or a named word uses
+(`FieldBlock::{body_words, live_slots}`, found when the book is loaded; a book that names a
+slot's tail word or a word past the block is refused). On every field region of the four `vp`
+books and of the two small field books the body is `ret0 + 1`, Lean's `body` [M, asserted in the
+measuring test and in `field_lanes_commit_their_body_and_their_live_limbs`].
+
+**Where a range is cut.** Each binary digit of an extent is a piece, times the covers of the lane
+axis, and every piece costs the claim batch's verifier its weight in each claim on the segment:
+390 products a piece at `vp_c22` [M: 108,510 more products for 278 more pieces]. Cut at their
+exact extents the ranges saved the opening 778 products and 520 permutations and cost the claim
+batch 108,510 products, which is the case this note said to fall back from. The fallback it named
+(eight words a slot) is worse on both counts than rounding each extent up to two binary digits,
+which commits under a third more than the range:
+
+| rule, `vp_c22` | committed bits | pieces | claim batch products |
+|---|---|---|---|
+| before: one prefix of words | 141,944,064 on `2^28` [M] | 363 [C] | 147,747 [M] |
+| exact extents, five limbs | 89,084,800 on `2^27` [M] | 641 [M] | 256,257 [M] |
+| exact extents, eight words a slot | 100.48M [C] | 559 [C] | about 224k [E] |
+| at most three digits, five limbs | 90.91M [C] | 489 [C] | about 197k [E] |
+| **at most two digits, five limbs** | 93,177,600 on `2^27` [M] | 437 [M] | 174,247 [M] |
+| a power of two, five limbs | 102.73M [C] | 403 [C] | about 163k [E] |
+
+([C]: from the regions' extents, by the count that reproduces the measured rows exactly; [E]: at
+390 products a piece. Before the two-digit row was measured the same count gave 93.18M bits, 437
+pieces and about 177k products.) But a cut may not cost a power of two: at `vp_c27` two digits
+commit 139,276,544 bits, past `2^27`, where the exact extents commit 131,726,528 [M]. So the
+layout takes the coarsest of three cuts (two digits, three, exact) whose committed table is no
+larger than the exact extents would make it (`build_plain_layout`, `CUT_DIGITS`); both sides
+derive it from the book and the counts.
+
+**Measured** (hbox, `opcount` builds of `e53f56d1` and of it with this change, one run each,
+deterministic; the verifier of the program's own proof):
+
+| shape | committed table, data bits | proof B | products | permutations | claim batch | opening |
+|---|---|---|---|---|---|---|
+| `vp_c13` | `2^25` 25,371,648 → `2^25` 18,865,408 | 475,069 → 472,469 | 598,004 → 618,829 | 11,381 → 11,334 | 109,742 → 130,567 | 14,222 and 2,674 → 14,222 and 2,621 |
+| `vp_c17` | `2^27` 77,953,856 → `2^26` 45,536,576 | 647,391 → 578,291 | 767,560 → 799,212 | 14,966 → 14,030 | 149,577 → 184,217 | 17,132 and 4,317 → 14,144 and 3,377 |
+| `vp_c22` | `2^28` 141,944,064 → `2^27` 93,177,600 | 708,199 → 667,951 | 855,038 → 880,739 | 15,991 → 15,454 | 147,747 → 174,247 | 17,896 and 4,801 → 17,097 and 4,261 |
+| `vp_c27` | `2^28` 221,043,968 → `2^27` 133,244,416 | 750,453 → 719,715 | 951,549 → 1,025,693 | 17,302 → 16,945 | 179,372 → 254,280 | 17,896 and 4,735 → 17,132 and 4,374 |
+
+(The opening's column is products and permutations.) Against section 9's figures for `vp_c22`
+(at most 97M bits on `2^27`): 93.2M on `2^27`. The proofs of books without field rows are
+byte-identical before and after: `sem_vm_bus_profile` tree 10 and 13, Merkle 512 and 4096, the
+same Keccak-256 digests of 216,633, 306,809, 285,811 and 325,033 bytes [M]. The prover at
+`vp_c22` does 135.2M field products where it did 163.1M (`opcount` build, whole prover) [M].
+No timings: hbox was at load 20 to 86 throughout. `vp_c27` takes the three-digit cut: two digits commit 139,276,544 bits and stay on `2^28` (750,583 B, 1,001,164 products), the exact extents 131,726,528 with 727 pieces and 1,074,766 products, three digits 133,244,416 bits (99.3% of `2^27`) with 603 pieces [M, all three].
+
+What the verifier's products say about the fixed point: the table lost a third of its bits and
+the verifier gained 3% in products at `vp_c22`, all of it tiling weights, which section 4.1 (c)
+carries. Until they are carried, pieces are the price of every cut, and the lane axis is the
+larger factor: a region's pieces are its word covers times the binary digits of its activation
+count plus one (636 lanes: seven covers). Rounding the activations up the same way would commit
+whole padding lanes and change every proof's bytes, tree 13 included; not done.
+
+**Tests.** `layout::tests` (8, with five mutations of `layout.rs` that each fail one, `tiling.md`
+7.8); `tests/sem_vm_fields.rs`: `field_lanes_commit_their_body_and_their_live_limbs` (the
+committed bits of each field region are its two cuts by its lanes and the padding lane),
+`words_outside_a_lanes_parts_have_no_commitment` (a set bit in the gap, a slot's tail or a slot
+past the cut, in a live lane and in a padding lane, has no commitment; a word inside a cut that
+nothing names is committed and free), `field_rows_refuse_forgeries`. With the conformance check
+off the last two fail [M]. Not proved in Lean: that `body_words` and `live_slots` are what the
+compiler lays out (they are computed from the book's bytes and compared with `ret0 + 1` in
+tests); the tiling identity for parts is `Dsig.Spine.Tiling.parts_instance_identity` and needs no
+new statement.
+
 ### 4.6 The description (built 2026-12-12)
 
 A verifier that absorbs 1.9 MB of statement and then hashes the same systems again paid 28,216
@@ -645,8 +716,9 @@ check's ChaCha20 region. It touches the region compiler and its refinement only,
 can build it while item 1 is in the slab.
 
 **Ember's decisions**, with the numbers: (i) the statement absorbs the book's digest, not the
-book (decided yes, built, section 4.6): 28,865 permutations of 44,856 at `vp_c22`; (ii) the lane's word axis by live ranges: at
-least 45M of 142M bits, and the bytes of every proof with field rows; (iii) a framing in which a
+book (decided yes, built, section 4.6): 28,865 permutations of 44,856 at `vp_c22`; (ii) the lane's word axis by live ranges
+(decided yes, built, section 4.5): 48.8M of 142M bits at `vp_c22`, and the bytes of every proof
+with field rows; (iii) a framing in which a
 sum-check round is one permutation and absorbed data is word-aligned: about 6k of the 9k round
 permutations, and most of the transcript lane's 911 words; (iv) the Merkle opening's format for
 recursion-bound proofs (section 5); (v) idea 3: not needed here.
@@ -663,74 +735,104 @@ not fetch one paper (Mikros). Prover times here are from an `opcount` build and 
 `parse_vslab.py` (section 1.2's table from the log), `measure-1-vp.txt`, `gather_bench.rs` (an
 example for `dsig-slab`, run with `--features dsig-field/opcount`), `gather-1.txt`.
 
-## 9. What remains, for the next agent (written 2026-12-12)
+## 9. What remains, for the next agent (rewritten 2026-12-12 by `lane-structure-2`)
 
 **State.** Committed: this note; ports as rows in the pointer link (`855f02f3`, section 4.1,
 `pointer-link.md` 10); the book bound by its digest and no description absorbed by a coprocessor
-(section 4.6). Unfinished and not in the tree: the layout change for live ranges, as
-`structure/layout-parts.patch`. Not started: static keyed reads, ports as rows for the other
-links, carried claims. The wire design is `lane-wire`'s (`dsig-v2/notes/wire.md`); the hosted
-circuits are `3792139f` and their helper reports to the coordinator.
+(section 4.6); rows packed by live ranges (section 4.5, `tiling.md` 7.8). Not started: static
+keyed reads, ports as rows for the other links, carried claims. The wire switch is
+`lane-switch`'s (`dsig-v2/notes/wire.md`, section 9 there); the hosted circuits are `3792139f`.
 
-**How to measure** (hbox, my directory `/home/hbox/lanes/dww-lane-structure`, scripts there):
-`hbox-base.sh <tag>` builds the `panzk-zkvm` lib tests plain and with `dsig-field/opcount` into
-`bin/<tag>-{plain,opcount}`; `hbox-count.sh <tag>` runs `sem_vm::query_tests::query_phase_measure`
-on `c13,c17,c22,c27` (counts, deterministic); `SEMVM_VERIFY_TRACE=1` prints the verifier's counts
-by phase; `hbox-ab.sh <a> <b>` times two binaries alternately under the `hbox-bench` lock. Sync
-only committed files plus your own: on 2026-12-12 an `rsync` of `dsig-v2/crates` carried another
-lane's uncommitted `pcs.rs`. **How to re-emit tree 13** when the opening's position moves:
+**How to measure** (hbox, `/home/hbox/lanes/dww-lane-structure`, its own source copy and target;
+scripts there). `s2-count.sh <tag>` copies the files under `s2-after/` over `src/`, builds the
+`panzk-zkvm` lib tests plain and with `dsig-field/opcount` into `bin/<tag>-{plain,opcount}`,
+stops if either build fails, runs the named lib tests, `hbox-count.sh` (counts on
+`c13,c17,c22,c27`) and `s2-trace.sh` (`SEMVM_VERIFY_TRACE=1`: the verifier's counts by phase,
+with each segment's pieces and each field region's ranges); `s2-mut.sh` runs named tests under
+one mutation of a file at a time and restores it. Three things went wrong here and are worth
+knowing: `hbox-base.sh` copies the newest binary even when the build failed, so a stale binary
+gets the new tag (check for `could not compile`); a file synced from the shared tree can carry
+another lane's uncommitted hunks (`sem_vm_query_tests.rs` did: build from `git archive` plus
+your own version of each file); and `scripts/hbox_gate.sh` exits 2 without a word when another
+lane holds the `hbox-gate` lock past its wait (retry until its log has `hbox_gate: origin/main`).
+`bb2`'s shared Lean tree must be synced from the current `origin/main`, not from an older export:
+an older `Dsig.lean` there removes another lane's module from the build.
+**How to re-emit tree 13** when the opening's position moves:
 `sem_vm::query_tests::tree_opening_probe` (ignored) prints `pos`; set it in
 `SemVmQueryPhase.vpShapes` (`.resume <pos>`); on bb2's shared tree under `bb2-shared-build`,
 `lake build PanZk.Zkvm.SemVmQueryPhase`, then `lake env lean --run` a file whose `main` is
 `PanZk.Zkvm.SemVmQueryPhase.emitQpArtifacts "<out>" ["c22", "t13"]`; `vp_c22`'s three files must
 come out byte-identical to the committed ones; copy `vp_t13.sembook`, `vp_t13.qpplan`,
-`tx_t13.txplan`. `book_digests.txt` is written by `SemVmBookDigest.emitBookDigests` (the
-`sem-vm-artifacts` command of `ZkvmEmit`, or a `--run` file as above).
+`tx_t13.txplan`. `book_digests.txt` is written by `SemVmBookDigest.emitBookDigests`.
 
 **Next, in order.**
 
-1. **The statement digest of the verifier program is still 32 bytes** (`SemVmQueryPhase.stmtDigest`,
-   line 1187, and `stmtWords`, which takes four words of the sponge; Rust `stmt_digest`,
-   `sem_vm_query_tests.rs`). The coordinator asked for the commitment digest's width. It cannot be
-   widened alone: the program exposes it as the VM's settled root, which is four words
-   everywhere (`SemVmStatement.{pre_root, settled_root}: [u64; 4]`, `EntrySystem.w_post_root`,
-   Lean `entryCircuit` and `entryArenaPorts`, the four `.sementry` artifacts, the root record of
-   two cells in `ArenaHashPtr`). Either the VM's root takes the digest type (every statement and
-   entry circuit moves; six words at the wire switch), or the verifier program gets a statement
-   of its own beside the root. Decide it with `lane-wire`; do it with the switch. Until then
-   `stmtDigest` is `2^-126` by the accounting's collision term.
-2. **Rows packed by live ranges** (section 4.5). Apply `structure/layout-parts.patch` (against
-   `1f60faf5`; it compiled with `dsig-slab` and `panzk-zkvm`, and its tests were not run):
-   `Pad::Only`, `Layout::tiled_parts`, `parts_disjoint`, `conforms_parts`, the descriptor's
-   encoding of several parts (a segment of one part keeps its bytes). To do: tests in
-   `layout.rs` (a lane of a body prefix and an aligned slot block of which five words of eight
-   and `nslot` slots are live, lanes repeating: claims recompose; a set bit in the gap, in a
-   slot's tail and in an unused slot is refused; parts that meet are `LayoutError::Parts`);
-   one instance and a tooth in `Dsig/Spine/Tiling.lean`, whose `mle_tiledView` already holds for
-   any list of pieces, each with its own split into axes, so no statement changes; then
-   `sem_vm.rs` `build_plain_layout` (the line `Axis::zero(sys.transparent_word_vars(),
-   sys.word_count)`): for a region with a field block the lane's parts are
-   `[Axis::zero(wv, body)]` and `[Axis::zero(3, 5), Axis::zero(sv, nslot),
-   Axis::only(wv - 3 - sv, slot_base / block_words)]`, the upper axis `Axis::repeat(lv, acts)`.
-   `body` is `ret0_word + 1` (Lean `SemVmRegionsEmit` line 2855; `numWords` at 2553) and `nslot`
-   is one more than the largest slot a field row names (`CompiledSemRegion.nslot`; neither is in
-   the book's bytes, so check on load that no row or port names a word in `body .. slot_base`).
-   `examples/sem_vm_tiling.rs` models the layout from `Layout::axes` and needs the parts.
-   Hold it to: `vp_c22` 141.9M committed bits on a `2^28` table before, at most 97M and `2^27`
-   after; tree 13 byte-identical (no field rows); pieces per region and the claim batch's
-   products (147,747 for 120 claims at `vp_c22`) before and after. The slot part has
-   `2 · popcount(nslot) · (popcount(acts) + 1)` pieces; if the batch's products grow more than
-   the opening's shrink, drop the limb axis and keep eight words a slot.
-3. **Static keyed reads** (section 7 item 2, section 4.2), with `ports.md` 13's forgery first.
-4. **Ports as rows** for the adjacent and static links and the permutations in place: after the
-   digest they are 1,618 and 1,953 permutations and 45,419 and 114,889 products at `vp_c22`.
-5. **Carried claims** on public matrices (section 4.1 (c); section 6 on ePrint 2026/538).
+1. **The statement digest of the verifier program is still 32 bytes** (`SemVmQueryPhase.stmtDigest`
+   and `stmtWords`; Rust `stmt_digest`, `sem_vm_query_tests.rs`). It cannot be widened alone: the
+   program exposes it as the VM's settled root, four words everywhere
+   (`SemVmStatement.{pre_root, settled_root}`, `EntrySystem.w_post_root`, Lean `entryCircuit` and
+   `entryArenaPorts`, the four `.sementry` artifacts, the root record of two cells in
+   `ArenaHashPtr`). Either the VM's root takes the digest type or the verifier program gets a
+   statement of its own beside the root. `lane-switch`'s, with the switch.
+2. Rows packed by live ranges: done (section 4.5). Left open there: the tiling weights are 174k of
+   the verifier's 881k products at `vp_c22` and grow with every cut, so they are the first
+   public matrix to carry (item 5); and the lane axis's cut (the digits of each activation
+   count) multiplies every region's pieces.
+3. **Static keyed reads** (section 7 item 2, section 4.2). Not started. What I read, and the
+   order I would build it in:
+   * *How a static read is compiled today.* `opLook` (`SemVmRegionsEmit` line 1878) gives a read
+     `6 + ncarry` fresh oracle words (`arg0, arg1, fuel_in, ret0, fuel_out, status, carry..`),
+     pinned to zero when the read is disabled, and the port `[en, region] ++ outs`. In Rust
+     `SemEffect::Look.oracles()` is all of them, and the executor writes each from the record it
+     reads (`perform`: `rec[2..]`); the loader requires `static_ports` to be the effects' ports.
+     So the reader learns the read lane's inputs and must check them in rows of its own, which is
+     where `staticReadsBook` checked only `arg0`.
+   * *The keyed form.* `SOp.look c src pos keys`, `keys` the reader's values for `arg0`, `arg1`
+     and every carried input. The compiler materializes `key & en` (a disabled port's words are
+     zero) and names those words in the port where the oracle words were; the oracles are
+     `fuel_in, ret0, fuel_out, status`. No row checks an input and no trap path exists: a row
+     holding another lane fails the static link. Codec: effect tag 7 carries which value words
+     are oracles, so only a book with a static read changes bytes (`static_reads.sembook`; the
+     `vp` books have none, `static 0` on every region of c13 to c27 [M]). Rust: `LookPort` splits
+     keys from oracles, `oracles()` returns the oracles, and the executor refuses a read whose
+     record's inputs are not the keys, as `TableRead` refuses a key that is not its row.
+     Lean: `Query.look` carries the inputs, `ReplyOk` asks for a derivation of `src` on those
+     inputs (`callRec`), `compile_refines` logs it, `book_sound_ports` keeps `StaticFact` and the
+     pinned inputs now come from the port.
+   * *The first test*: `staticReadsStart` with `SP.look one 1 (.row 0) [z, n, s0]`, its five
+     check rows and its `trapIf` deleted. `static_reads_forged_chain` (`sem_vm.rs` tests) must
+     then be refused by `adjacent_link` and verify under `skip_check("static")`; today it is
+     refused because the start's lane traps.
+   * *What a key cannot do.* The reader's two reads in that book (`.shift 1` and `.row 0` of the
+     chain's carried state) cannot be keyed: the state is what they read. They are section 4.2's
+     third case and need the region declared a single chain, with the check "an enabled row past
+     the first is the adjacent callee of the row before it" (`en(u + 1) & ~adjEn(u) = 0`, one
+     shift check on the host's own words). With the adjacent link, which already holds row `u`'s
+     adjacent port to row `u + 1`'s record, rows `0 .. n - 1` are then one chain and only its
+     head needs a key. Tooth: a second chain in the table (the forgery's layout).
+   * *The arena at a public position.* Of `vp_c22`'s 2,021 arena ports, 973 have the same address
+     in every lane and 686 an address affine in the lane (section 1.3). The first kind is a
+     static link with target `Row(cell)` whose source is the arena segment as a table of pair
+     records; the second needs a target `a + b u`, which `StaticTarget` (`Shift`, `Row`) does not
+     have. Neither has a pointer word, so the port's `addr` word and its pointer segment's lane
+     go (6.2M bits of pointer segments and part of the lanes' 18.7M at `vp_c22`, section 1.4).
+     I did not read `adjacent_link.rs` for whether a source record without an `en` column fits
+     its host check; that is the first thing to read.
+   * It re-emits every `vp` book (the transcript and the field half read cells at compile-time
+     offsets), so `lane-switch` must be told before the emitter runs.
+4. **Ports as rows** for the adjacent and static links and the permutations in place: 1,565 and
+   1,890 permutations and 45,419 and 114,889 products at `vp_c22` [M, `e53f56d1`]. Not started.
+   The pointer link's change (`pointer-link.md` 10) is the template: a row is one port of one
+   lane, the row sum-check runs over port and lane variables, and the host's claims become
+   gathers (`Weight::Gather`), which the link's claim batch already takes.
+5. **Carried claims** on public matrices (section 4.1 (c); section 6 on ePrint 2026/538), the
+   tiling weights first.
 6. `pointer_link_zk.rs` (the hiding link) still absorbs its description; it is
    `lane-hiding-design`'s file.
 
-**What blocks what.** 1 waits for the wire switch. 2 is independent and moves the tree-13
-position only if the layout's descriptor changes length for a tree (it should not). 3 removes
-pointer segments, so measure 2 first or both together. 5 needs nothing above but is only worth
-measuring after 3 and 4, when the public matrices are the largest part left. The resume position
-(section 4.6) moves with 2 to 4 for any shape whose transcript changes; `lane-wire` has the
-request to fix it in the framing.
+**What blocks what.** 1 waits for the wire switch. 3 removes pointer segments and re-emits every
+`vp` book, so it follows the switch's re-emission or is agreed with `lane-switch` first; 4 is
+independent of 3 and touches only `dsig-slab`'s links and their Lean. 5 needs nothing above and
+is now the largest single term a cut adds to. The resume position (section 4.6) moves with 3 and
+4 for any shape whose transcript changes; rows packed by live ranges did not move it (tree 13 is
+byte-identical).

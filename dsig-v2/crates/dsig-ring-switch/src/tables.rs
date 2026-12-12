@@ -2,7 +2,7 @@
 
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::fp::reduce122;
-use dsig_field::{Ext5, Fp, Transcript, par, poly};
+use dsig_field::{Ext5, Fp, WordChannel, par, poly};
 
 use crate::params::{BIN_BITS, LOG_BIN_SLOTS, RingSwitchClaim, RingSwitchParams, WitnessCommitment};
 
@@ -178,12 +178,17 @@ pub fn digit_product(x: Ext5, radix: usize) -> Ext5 {
     (0..radix).fold(Ext5::ONE, |acc, c| acc * (x - Fp::new(c as u64)))
 }
 
-/// Bind caller-supplied parameters, commitment, and dual claim into `Transcript` (Law L0).
-pub fn bind_statement(
+/// `n` challenges of `Ext5`.
+pub(crate) fn draw_exts<T: WordChannel>(t: &mut T, n: usize) -> Vec<Ext5> {
+    (0..n).map(|_| t.challenge::<Ext5>()).collect()
+}
+
+/// Bind caller-supplied parameters, commitment, and dual claim into the transcript (Law L0).
+pub fn bind_statement<T: WordChannel>(
     params: &RingSwitchParams,
     comm: &WitnessCommitment,
     claim: &RingSwitchClaim,
-    t: &mut Transcript,
+    t: &mut T,
 ) {
     let geom = [
         params.log_n as u64,
@@ -195,14 +200,12 @@ pub fn bind_statement(
         params.top_radix2 as u64,
         params.aux_cols as u64,
     ];
-    let gbytes: Vec<u8> = geom.iter().flat_map(|x| x.to_le_bytes()).collect();
-    t.absorb(b"dsig-rs/geom", &gbytes);
-    t.absorb(b"dsig-rs/b-whir", &params.b_whir.descriptor());
-    t.absorb(b"dsig-rs/aux-whir", &params.aux_whir.descriptor());
-    t.absorb(b"dsig-rs/b-comm", &comm.0.to_bytes());
-    t.absorb_ext(b"dsig-rs/r-p", &claim.r_p);
-    t.absorb_ext(b"dsig-rs/v-p", &[claim.v_p]);
-    let rbin_bytes: Vec<u8> = claim.r_bin.iter().flat_map(|x| x.to_bytes()).collect();
-    t.absorb(b"dsig-rs/r-bin", &rbin_bytes);
-    t.absorb(b"dsig-rs/v-bin", &claim.v_bin.to_bytes());
+    t.absorb_words(b"dsig-rs/geom", &geom);
+    t.absorb_bytes(b"dsig-rs/b-whir", &params.b_whir.descriptor());
+    t.absorb_bytes(b"dsig-rs/aux-whir", &params.aux_whir.descriptor());
+    t.absorb_bytes(b"dsig-rs/b-comm", &comm.0.to_bytes());
+    t.absorb_field(b"dsig-rs/r-p", &claim.r_p);
+    t.absorb_field(b"dsig-rs/v-p", &[claim.v_p]);
+    t.absorb_field(b"dsig-rs/r-bin", &claim.r_bin);
+    t.absorb_field(b"dsig-rs/v-bin", &[claim.v_bin]);
 }

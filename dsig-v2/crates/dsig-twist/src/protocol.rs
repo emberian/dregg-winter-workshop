@@ -172,7 +172,7 @@ impl TwistProof {
 }
 
 pub(crate) fn bind_statement(params: &TwistParams, init: &Init, t: &mut BinTranscript) {
-    t.absorb(b"twist/params", &params.descriptor());
+    t.absorb_header(b"twist/params", &params.descriptor());
     init.absorb(t);
 }
 

@@ -4,7 +4,7 @@
 use dsig_field::libra::{self, LibraRounds, LimbMaskBank, limb_mask_opening_point};
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{bind, multivariate_message, verifier_round};
-use dsig_field::{Ext5, Fp, Transcript};
+use dsig_field::{Ext5, Fp, WordChannel};
 use dsig_whir::{stack_columns, stacked_point};
 
 use crate::params::{CoupledSumcheckProof, RingSwitchError};
@@ -66,7 +66,7 @@ impl LibraMaskBank {
         libra::mask_sum(&self.bank.view(slot_start, rounds, ell))
     }
 
-    pub fn prove_sumcheck(
+    pub fn prove_sumcheck<T: WordChannel>(
         &self,
         slot_start: usize,
         ell: usize,
@@ -74,7 +74,7 @@ impl LibraMaskBank {
         mut tables: Vec<Vec<Ext5>>,
         eval_fn: impl Fn(&[Ext5]) -> Ext5 + Sync,
         aux_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
-        t: &mut Transcript,
+        t: &mut T,
     ) -> (Vec<Ext5>, Vec<Ext5>, CoupledSumcheckProof) {
         let d_zk = (1usize << ell) - 1;
         let m = tables[0].len().trailing_zeros() as usize;
@@ -87,8 +87,8 @@ impl LibraMaskBank {
         for i in 0..m {
             let mut msg = multivariate_message(&tables, d_zk, &eval_fn);
             libra.mask_message(&mask, rho, &mut msg);
-            t.absorb_ext(ROUND_LABEL, &msg);
-            let r_i = t.challenge_ext();
+            t.absorb_field(ROUND_LABEL, &msg);
+            let r_i = t.challenge::<Ext5>();
             bind(&mut tables, r_i);
             let gi = libra.bind(&mask, r_i);
             libra_limb_evals.push(gi);
@@ -106,13 +106,13 @@ impl LibraMaskBank {
             point.push(r_i);
             round_msgs.push(msg);
         }
-        t.absorb_ext(b"dsig-rs/libra-limbs", &libra_limb_evals);
+        t.absorb_field(b"dsig-rs/libra-limbs", &libra_limb_evals);
         let finals = tables.into_iter().map(|tab| tab[0]).collect();
         (point, finals, CoupledSumcheckProof { rounds: round_msgs, libra_limb_evals })
     }
 }
 
-pub fn replay_sumcheck(
+pub fn replay_sumcheck<T: WordChannel>(
     rounds: usize,
     slot_start: usize,
     slot_vars: usize,
@@ -125,7 +125,7 @@ pub fn replay_sumcheck(
     rho: Ext5,
     sc: &CoupledSumcheckProof,
     aux_claims: &mut Vec<(Vec<Ext5>, Ext5)>,
-    t: &mut Transcript,
+    t: &mut T,
 ) -> Result<(Vec<Ext5>, Ext5), RingSwitchError> {
     let d_zk = (1usize << ell) - 1;
     if sc.rounds.len() != rounds || sc.libra_limb_evals.len() != rounds {
@@ -139,7 +139,7 @@ pub fn replay_sumcheck(
         claim = next_claim;
         point.push(r_i);
     }
-    t.absorb_ext(b"dsig-rs/libra-limbs", &sc.libra_limb_evals);
+    t.absorb_field(b"dsig-rs/libra-limbs", &sc.libra_limb_evals);
     for (i, (&r_i, &gi)) in point.iter().zip(&sc.libra_limb_evals).enumerate() {
         aux_claims.push(libra_claim_in_aux(
             slot_start + i,

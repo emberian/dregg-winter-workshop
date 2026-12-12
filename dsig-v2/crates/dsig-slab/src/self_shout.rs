@@ -331,9 +331,9 @@ impl SelfShoutCo {
             ShoutDigitBase::Base4 => 4u8,
             ShoutDigitBase::Base2 => 2,
         };
-        t.absorb(LABEL, &[base, self.log_k as u8, self.log_n as u8, self.val_bit_vars as u8]);
-        t.absorb(LABEL, &(self.arena_seg.0 as u64).to_le_bytes());
-        t.absorb(LABEL, &(self.query_seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL, &[base, self.log_k as u8, self.log_n as u8, self.val_bit_vars as u8]);
+        t.absorb_word(LABEL, self.arena_seg.0 as u64);
+        t.absorb_word(LABEL, self.query_seg.0 as u64);
         Ok((t.challenge_exts(self.val_bit_vars), t.challenge_exts(self.log_n)))
     }
 
@@ -485,7 +485,7 @@ impl CoProver for SelfShoutCo {
         }
         let mut k_rounds = Vec::with_capacity(self.log_k);
         let (r_k, fin) =
-            prove_multivariate_with(vec![t_tau, e], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(t.inner_mut(), LABEL_K, &mut k_rounds));
+            prove_multivariate_with(vec![t_tau, e], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(t, LABEL_K, &mut k_rounds));
         let (t_val, e_val) = (fin[0], fin[1]);
         t.absorb_ext(LABEL_K_FINALS, &[t_val, e_val]);
 
@@ -503,7 +503,7 @@ impl CoProver for SelfShoutCo {
             tables,
             d + 1,
             |v: &[BinExt]| v.iter().copied().fold(BinExt::ONE, |acc, x| acc * x),
-            transcript_channel(t.inner_mut(), LABEL_PROD, &mut prod_rounds),
+            transcript_channel(t, LABEL_PROD, &mut prod_rounds),
         );
         let prod_finals = fin[1..].to_vec();
         t.absorb_ext(LABEL_PROD_FINALS, &prod_finals);
@@ -528,7 +528,7 @@ impl CoProver for SelfShoutCo {
                 tables,
                 3,
                 move |v: &[BinExt]| v[0] * one_hot_poly(&v[1..], beta),
-                transcript_channel(t.inner_mut(), LABEL_OH, &mut rounds),
+                transcript_channel(t, LABEL_OH, &mut rounds),
             );
             let finals: [BinExt; 6] = core::array::from_fn(|c| fin[1 + c]);
             t.absorb_ext(LABEL_OH_FINALS, &finals);
@@ -545,7 +545,7 @@ impl CoProver for SelfShoutCo {
         debug_assert_eq!(w.iter().zip(&bits).fold(BinExt::ZERO, |acc, (&x, &y)| acc ^ (x * y)), target);
         let mut lin_rounds = Vec::with_capacity(self.qv());
         let (rho, fin) =
-            prove_multivariate_with(vec![w, bits], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(t.inner_mut(), LABEL_LIN, &mut lin_rounds));
+            prove_multivariate_with(vec![w, bits], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(t, LABEL_LIN, &mut lin_rounds));
         let value = fin[1];
         t.absorb_ext(LABEL_VALUE, &[value]);
 
@@ -568,13 +568,13 @@ impl CoVerifier for SelfShoutCo {
         t.absorb_ext(LABEL_READ, &[proof.read]);
 
         let (r_k, reduced) =
-            verify_rounds(t.inner_mut(), LABEL_K, proof.read, &proof.k_rounds, self.log_k, 2).ok_or(SelfShoutError::ProofShape)?;
+            verify_rounds(t, LABEL_K, proof.read, &proof.k_rounds, self.log_k, 2).ok_or(SelfShoutError::ProofShape)?;
         if reduced != proof.t_val * proof.e_val {
             return Err(SelfShoutError::KFinal);
         }
         t.absorb_ext(LABEL_K_FINALS, &[proof.t_val, proof.e_val]);
 
-        let (r_i, reduced) = verify_rounds(t.inner_mut(), LABEL_PROD, proof.e_val, &proof.prod_rounds, self.log_n, d + 1)
+        let (r_i, reduced) = verify_rounds(t, LABEL_PROD, proof.e_val, &proof.prod_rounds, self.log_n, d + 1)
             .ok_or(SelfShoutError::ProofShape)?;
         if reduced != eq_eval(&tau_i, &r_i) * proof.prod_finals.iter().copied().fold(BinExt::ONE, |acc, x| acc * x) {
             return Err(SelfShoutError::ProdFinal);
@@ -586,7 +586,7 @@ impl CoVerifier for SelfShoutCo {
                 let dv = self.digit_vars();
                 let (tau_m, tau_i2, beta) = (t.challenge_exts(dv), t.challenge_exts(self.log_n), t.challenge_ext());
                 let (zp, reduced) =
-                    verify_rounds(t.inner_mut(), LABEL_OH, BinExt::ZERO, rounds, dv + self.log_n, 3).ok_or(SelfShoutError::ProofShape)?;
+                    verify_rounds(t, LABEL_OH, BinExt::ZERO, rounds, dv + self.log_n, 3).ok_or(SelfShoutError::ProofShape)?;
                 let (z_m, z_i) = (&zp[..dv], &zp[dv..]);
                 let e_oh = self.digit_dot(&tau_m, z_m) * eq_eval(&tau_i2, z_i);
                 if reduced != e_oh * one_hot_poly(finals, beta) {
@@ -602,7 +602,7 @@ impl CoVerifier for SelfShoutCo {
         let plan = LinearPlan { tau_j: tau_j.clone(), tau_i, r_k: r_k.clone(), r_i, z, gamma };
         let target = self.target(&plan, proof.read, &proof.prod_finals, proof.one_hot.as_ref().map(|(_, f)| f));
         let (rho, reduced) =
-            verify_rounds(t.inner_mut(), LABEL_LIN, target, &proof.lin_rounds, self.qv(), 2).ok_or(SelfShoutError::ProofShape)?;
+            verify_rounds(t, LABEL_LIN, target, &proof.lin_rounds, self.qv(), 2).ok_or(SelfShoutError::ProofShape)?;
         t.absorb_ext(LABEL_VALUE, &[proof.value]);
         if reduced != self.weight_eval(&plan, &rho) * proof.value {
             return Err(SelfShoutError::LinearFinal);
@@ -1241,10 +1241,10 @@ impl SelfShoutZkCo {
             ShoutDigitBase::Base4 => 4u8,
             ShoutDigitBase::Base2 => 2u8,
         };
-        t.absorb(LABEL_ZK, &[base_tag, self.log_k as u8, self.log_n as u8, self.val_bit_vars as u8]);
-        t.absorb(LABEL_ZK, &(self.tuple_words as u64).to_le_bytes());
-        t.absorb(LABEL_ZK, &(self.arena_seg.0 as u64).to_le_bytes());
-        t.absorb(LABEL_ZK, &(self.query_seg.0 as u64).to_le_bytes());
+        t.absorb_small(LABEL_ZK, &[base_tag, self.log_k as u8, self.log_n as u8, self.val_bit_vars as u8]);
+        t.absorb_word(LABEL_ZK, self.tuple_words as u64);
+        t.absorb_word(LABEL_ZK, self.arena_seg.0 as u64);
+        t.absorb_word(LABEL_ZK, self.query_seg.0 as u64);
         let tau_j = t.challenge_exts(self.val_bit_vars);
         let tau_w = t.challenge_exts(self.wv());
         let tau_pad = t.challenge_exts(self.pad_arena_vars());

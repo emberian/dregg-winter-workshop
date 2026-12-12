@@ -76,11 +76,11 @@ use std::sync::OnceLock;
 
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams, BinPcsProof};
 use dsig_binfield::poly::{eq_table, mle_eval};
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_DIGEST_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::fp::P;
 use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{quadratic_message, quadratic_step};
-use dsig_field::{Ext5, Fp, par};
+use dsig_field::{Ext5, Fp, WordChannel, par};
 
 use crate::bitz_gkr::{self, GrandProductProof};
 
@@ -373,7 +373,7 @@ impl BitzParams {
 /// Serialized size of a [`BitzProof`] in bytes.
 pub fn proof_bytes(p: &BitzProof) -> usize {
     32 * (p.hat.len() + p.correction.len())
-        + 50
+        + BIN_DIGEST_BYTES
         + p.hat_gkr.byte_len()
         + p.correction_gkr.byte_len()
         + dsig_binfield::BIN_EXT_BYTES * (2 + 2 * p.data_rounds.len() + 1 + 2 * p.mask_rounds.len() + 1)
@@ -505,16 +505,14 @@ fn integer_round_value(public: &Public, hat: &[U256], correction: &[U256; COORDS
 }
 
 fn bind(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, t: &mut BinTranscript) {
-    t.absorb(b"bitz/params", &params.descriptor());
-    let mut bytes = Vec::with_capacity(40 * (r_p.len() + 1));
-    r_p.iter().chain(core::iter::once(&v_p)).for_each(|e| bytes.extend_from_slice(&e.to_bytes()));
-    t.absorb(b"bitz/claim", &bytes);
+    t.absorb_header(b"bitz/params", &params.descriptor());
+    let claim: Vec<Ext5> = r_p.iter().copied().chain(core::iter::once(v_p)).collect();
+    WordChannel::absorb_field(t, b"bitz/claim", &claim);
 }
 
 fn absorb_integers(t: &mut BinTranscript, hat: &[U256], correction: &[U256; COORDS]) {
-    let mut bytes = Vec::with_capacity(32 * (hat.len() + COORDS));
-    hat.iter().chain(correction.iter()).for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
-    t.absorb(b"bitz/integers", &bytes);
+    let words: Vec<u64> = hat.iter().chain(correction.iter()).flat_map(|x| x.0).collect();
+    t.absorb_words(b"bitz/integers", &words);
 }
 
 fn hat_outputs(params: &BitzParams, hat: &[U256]) -> Vec<BinExt> {
@@ -1125,7 +1123,7 @@ pub struct BitzOpening {
 
 impl BitzOpening {
     pub fn byte_len(&self) -> usize {
-        50 + proof_bytes(&self.bitz) + self.opening.to_bytes().len()
+        BIN_DIGEST_BYTES + proof_bytes(&self.bitz) + self.opening.to_bytes().len()
     }
 }
 
