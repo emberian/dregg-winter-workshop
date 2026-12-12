@@ -1,0 +1,7470 @@
+A dsig-v2/bin-transcript 27 8109736
+C bind 8109736
+A dsig-spine/layout 590 8109741
+A dsig-spine/layout 1 8109741
+A dsig-spine/pcs-params 94 8109742
+A dsig-spine/statement 2995 8109764
+A dsig-spine/root 50 8109765
+C entry 8109797
+A dsig-spine/coprocessor 8 8109797
+A dsig-spine/word-and 32 8109797
+A dsig-spine/word-and 8 8109798
+S 8109800
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109802
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109804
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109805
+S 8109807
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109808
+S 8109810
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109812
+S 8109814
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109815
+S 8109817
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109818
+S 8109820
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109821
+S 8109823
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109825
+S 8109827
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109828
+S 8109830
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109831
+S 8109833
+U
+U
+U
+U
+U
+A dsig-spine/word-and/outer 120 8109834
+S 8109836
+U
+U
+U
+U
+U
+A dsig-spine/word-and/finals 120 8109838
+S 8109840
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109840
+S 8109842
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109843
+S 8109845
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109846
+S 8109848
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109849
+S 8109851
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109852
+S 8109854
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109855
+S 8109857
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109858
+S 8109860
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109861
+S 8109863
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109864
+S 8109866
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109867
+S 8109869
+U
+U
+U
+U
+U
+A dsig-spine/word-and/inner 80 8109870
+S 8109872
+U
+U
+U
+U
+U
+A dsig-spine/word-and/val 40 8109872
+C regions 8109872
+A dsig-spine/coprocessor 8 8109873
+A dsig-spine/ragged-simd-word-and 32 8109873
+A dsig-spine/ragged-simd-word-and 8 8109874
+S 8109876
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109878
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109880
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109882
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109884
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109886
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109888
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8109890
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109891
+S 8109894
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109895
+S 8109897
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109898
+S 8109900
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109901
+S 8109904
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109905
+S 8109907
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109908
+S 8109910
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109911
+S 8109913
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109915
+S 8109917
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109918
+S 8109920
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109921
+S 8109923
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109925
+S 8109927
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109928
+S 8109930
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109931
+S 8109933
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109935
+S 8109937
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109938
+S 8109940
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109941
+S 8109943
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109945
+S 8109947
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109948
+S 8109950
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109951
+S 8109953
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109955
+S 8109957
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109958
+S 8109960
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109961
+S 8109963
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109965
+S 8109967
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109968
+S 8109970
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/outer 120 8109971
+S 8109973
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/finals 120 8109975
+S 8109977
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109978
+S 8109980
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109981
+S 8109983
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109984
+S 8109986
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109987
+S 8109989
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109990
+S 8109992
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109993
+S 8109995
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109996
+S 8109998
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8109999
+S 8110001
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8110002
+S 8110004
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8110005
+S 8110007
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8110008
+S 8110010
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/inner 80 8110011
+S 8110013
+U
+U
+U
+U
+U
+A dsig-spine/ragged-simd-word-and/val 40 8110014
+C arena_link 8110014
+A dsig-spine/coprocessor 8 8110014
+A dsig-spine/pointer-link/v4 472 8110018
+S 8110020
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110022
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110024
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110026
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110028
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110030
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110032
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110034
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110036
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110038
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110040
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/rv 40 8110041
+A dsig-spine/pointer-link/index 80 8110042
+S 8110044
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110045
+S 8110047
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110048
+S 8110050
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110051
+S 8110053
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110054
+S 8110056
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110057
+S 8110059
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110060
+S 8110062
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110063
+S 8110065
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110066
+S 8110068
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110069
+S 8110071
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110072
+S 8110074
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110075
+S 8110077
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110078
+S 8110080
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110080
+S 8110083
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8110083
+S 8110086
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index-finals 80 8110086
+A dsig-spine/pointer-link/index-finals 40 8110087
+S 8110089
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110090
+S 8110092
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110093
+S 8110095
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110096
+S 8110098
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110099
+S 8110101
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110102
+S 8110104
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110105
+S 8110107
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110108
+S 8110110
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8110111
+A dsig-spine/pointer-link/shares 80 8110112
+A dsig-spine/pointer-link/shares 80 8110113
+S 8110115
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110117
+S 8110119
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 480 8110123
+S 8110125
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110126
+S 8110128
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110129
+S 8110131
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110132
+S 8110134
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110134
+S 8110137
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110137
+S 8110140
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110140
+S 8110142
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110143
+S 8110145
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110146
+S 8110148
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110149
+S 8110151
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110152
+S 8110154
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110155
+S 8110157
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8110158
+S 8110160
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110161
+S 8110163
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110164
+S 8110166
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110167
+S 8110169
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110170
+S 8110172
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110173
+S 8110175
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110176
+S 8110178
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8110179
+A dsig-spine/pointer-link/row 240 8110181
+S 8110183
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110185
+S 8110187
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110189
+S 8110191
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110193
+S 8110195
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110197
+S 8110199
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110201
+S 8110203
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110205
+S 8110207
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110210
+S 8110212
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110214
+S 8110216
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110218
+S 8110220
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110222
+S 8110224
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110226
+S 8110228
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110230
+S 8110232
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110234
+S 8110236
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110238
+S 8110241
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 240 8110243
+S 8110245
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 480 8110249
+S 8110251
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110252
+S 8110254
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110255
+S 8110257
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110257
+S 8110260
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110260
+S 8110262
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110263
+S 8110265
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110266
+S 8110268
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110269
+S 8110271
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110272
+S 8110274
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110275
+S 8110277
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110278
+S 8110280
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110281
+S 8110283
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110284
+S 8110286
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8110287
+S 8110289
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110290
+S 8110292
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110293
+S 8110295
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110296
+S 8110298
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110299
+S 8110301
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110302
+S 8110304
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8110305
+S 8110307
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8110307
+C keccak 8110307
+A dsig-spine/coprocessor 8 8110308
+A keccak-bin-gkr/params 2 8110308
+A keccak-bin-gkr/statement-boundary 17 8110309
+S 8110311
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110313
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110315
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110317
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110319
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110321
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8110323
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A keccak-gkr/top 40 8110323
+A keccak-gkr/product 1880 8110338
+S 8110340
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110340
+S 8110342
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110343
+S 8110345
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110346
+S 8110348
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110349
+S 8110351
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110352
+S 8110354
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110355
+S 8110357
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110358
+S 8110360
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110360
+S 8110363
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110364
+S 8110366
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110367
+S 8110369
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110370
+S 8110372
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110373
+S 8110375
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110376
+S 8110378
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110380
+S 8110382
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110383
+S 8110385
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110386
+S 8110388
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110389
+S 8110391
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110392
+S 8110394
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110396
+S 8110398
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110399
+S 8110401
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110415
+S 8110417
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110418
+S 8110420
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110421
+S 8110423
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110423
+S 8110426
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110426
+S 8110428
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110429
+S 8110431
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110432
+S 8110434
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110435
+S 8110437
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110438
+S 8110440
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110441
+S 8110443
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110444
+S 8110446
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110447
+S 8110449
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110451
+S 8110453
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110454
+S 8110456
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110457
+S 8110459
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110460
+S 8110462
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110463
+S 8110465
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110467
+S 8110469
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110470
+S 8110472
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110473
+S 8110475
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110476
+S 8110478
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110492
+S 8110494
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110495
+S 8110497
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110498
+S 8110500
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110501
+S 8110503
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110504
+S 8110506
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110507
+S 8110509
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110509
+S 8110511
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110512
+S 8110514
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110515
+S 8110517
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110518
+S 8110520
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110522
+S 8110524
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110525
+S 8110527
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110528
+S 8110530
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110531
+S 8110533
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110534
+S 8110536
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110538
+S 8110540
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110541
+S 8110543
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110544
+S 8110546
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110547
+S 8110549
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110550
+S 8110552
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110553
+S 8110555
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110570
+S 8110572
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110572
+S 8110574
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110575
+S 8110577
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110578
+S 8110580
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110581
+S 8110583
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110584
+S 8110586
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110587
+S 8110589
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110590
+S 8110592
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110593
+S 8110595
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110596
+S 8110598
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110599
+S 8110601
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110602
+S 8110604
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110605
+S 8110607
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110608
+S 8110611
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110612
+S 8110614
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110615
+S 8110617
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110618
+S 8110620
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110621
+S 8110623
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110624
+S 8110626
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110628
+S 8110630
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110631
+S 8110633
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110647
+S 8110649
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110650
+S 8110652
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110653
+S 8110655
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110656
+S 8110658
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110658
+S 8110660
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110661
+S 8110663
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110664
+S 8110666
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110667
+S 8110669
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110670
+S 8110672
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110673
+S 8110675
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110676
+S 8110678
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110679
+S 8110681
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110683
+S 8110685
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110686
+S 8110688
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110689
+S 8110691
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110692
+S 8110694
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110695
+S 8110697
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110699
+S 8110701
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110702
+S 8110704
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110705
+S 8110707
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110708
+S 8110710
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110724
+S 8110726
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110727
+S 8110729
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110730
+S 8110732
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110733
+S 8110735
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110736
+S 8110738
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110739
+S 8110741
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110741
+S 8110744
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110744
+S 8110746
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110747
+S 8110749
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110750
+S 8110752
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110754
+S 8110756
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110757
+S 8110759
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110760
+S 8110762
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110763
+S 8110765
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110766
+S 8110768
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110770
+S 8110772
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110773
+S 8110775
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110776
+S 8110778
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110779
+S 8110781
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110782
+S 8110784
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110785
+S 8110788
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110802
+S 8110804
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110804
+S 8110807
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110807
+S 8110809
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110810
+S 8110812
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110813
+S 8110815
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110816
+S 8110818
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110819
+S 8110821
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110822
+S 8110824
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110825
+S 8110827
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110828
+S 8110830
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110831
+S 8110833
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110834
+S 8110836
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110837
+S 8110839
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110841
+S 8110843
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110844
+S 8110846
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110847
+S 8110849
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110850
+S 8110852
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110853
+S 8110855
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110856
+S 8110859
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110860
+S 8110862
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110863
+S 8110865
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110879
+S 8110881
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110882
+S 8110884
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110885
+S 8110887
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110888
+S 8110890
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110890
+S 8110892
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110893
+S 8110895
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110896
+S 8110898
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110899
+S 8110901
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110902
+S 8110904
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110905
+S 8110907
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110908
+S 8110910
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110911
+S 8110914
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110915
+S 8110917
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110918
+S 8110920
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110921
+S 8110923
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110924
+S 8110926
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110927
+S 8110929
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110931
+S 8110933
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110934
+S 8110936
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110937
+S 8110939
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8110940
+S 8110942
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8110956
+S 8110958
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110959
+S 8110961
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110962
+S 8110964
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110965
+S 8110967
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110968
+S 8110970
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110971
+S 8110973
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110974
+S 8110976
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110976
+S 8110978
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8110979
+S 8110981
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110982
+S 8110984
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110986
+S 8110988
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110989
+S 8110991
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110992
+S 8110994
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110995
+S 8110997
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8110998
+S 8111000
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111002
+S 8111004
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111005
+S 8111007
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111008
+S 8111010
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111011
+S 8111013
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111014
+S 8111016
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111018
+S 8111020
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111034
+S 8111036
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111037
+S 8111039
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111039
+S 8111041
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111042
+S 8111044
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111045
+S 8111047
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111048
+S 8111050
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111051
+S 8111053
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111054
+S 8111056
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111057
+S 8111059
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111060
+S 8111062
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111063
+S 8111065
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111066
+S 8111068
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111069
+S 8111071
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111073
+S 8111075
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111076
+S 8111078
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111079
+S 8111081
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111082
+S 8111084
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111085
+S 8111087
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111088
+S 8111091
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111092
+S 8111094
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111095
+S 8111097
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111111
+S 8111113
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111114
+S 8111116
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111117
+S 8111119
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111120
+S 8111122
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111122
+S 8111125
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111125
+S 8111127
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111128
+S 8111130
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111131
+S 8111133
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111134
+S 8111136
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111137
+S 8111139
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111140
+S 8111142
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111144
+S 8111146
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111147
+S 8111149
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111150
+S 8111152
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111153
+S 8111155
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111156
+S 8111158
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111159
+S 8111162
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111163
+S 8111165
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111166
+S 8111168
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111169
+S 8111171
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111172
+S 8111174
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111188
+S 8111190
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111191
+S 8111193
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111194
+S 8111196
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111197
+S 8111199
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111200
+S 8111202
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111203
+S 8111205
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111206
+S 8111208
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111208
+S 8111210
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111211
+S 8111213
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111214
+S 8111217
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111218
+S 8111220
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111221
+S 8111223
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111224
+S 8111226
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111227
+S 8111229
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111230
+S 8111232
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111234
+S 8111236
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111237
+S 8111239
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111240
+S 8111242
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111243
+S 8111245
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111246
+S 8111248
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111250
+S 8111252
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111266
+S 8111268
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111269
+S 8111271
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111271
+S 8111273
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111274
+S 8111276
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111277
+S 8111279
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111280
+S 8111282
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111283
+S 8111285
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111286
+S 8111288
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111289
+S 8111291
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111292
+S 8111294
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111295
+S 8111297
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111298
+S 8111300
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111301
+S 8111303
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111305
+S 8111307
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111308
+S 8111310
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111311
+S 8111313
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111314
+S 8111316
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111317
+S 8111319
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111321
+S 8111323
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111324
+S 8111326
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111327
+S 8111329
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111343
+S 8111345
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111346
+S 8111348
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111349
+S 8111351
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111352
+S 8111354
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111354
+S 8111357
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111357
+S 8111359
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111360
+S 8111362
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111363
+S 8111365
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111366
+S 8111368
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111369
+S 8111371
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111372
+S 8111374
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111376
+S 8111378
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111379
+S 8111381
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111382
+S 8111384
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111385
+S 8111387
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111388
+S 8111390
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111391
+S 8111394
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111395
+S 8111397
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111398
+S 8111400
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111401
+S 8111403
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111404
+S 8111406
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111420
+S 8111422
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111423
+S 8111425
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111426
+S 8111428
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111429
+S 8111431
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111432
+S 8111434
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111435
+S 8111437
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111438
+S 8111440
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111440
+S 8111442
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111443
+S 8111445
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111447
+S 8111449
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111450
+S 8111452
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111453
+S 8111455
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111456
+S 8111458
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111459
+S 8111461
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111462
+S 8111465
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111466
+S 8111468
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111469
+S 8111471
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111472
+S 8111474
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111475
+S 8111477
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111478
+S 8111480
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111482
+S 8111484
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111498
+S 8111500
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111501
+S 8111503
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111503
+S 8111506
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111506
+S 8111508
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111509
+S 8111511
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111512
+S 8111514
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111515
+S 8111517
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111518
+S 8111520
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111521
+S 8111523
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111524
+S 8111526
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111527
+S 8111529
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111530
+S 8111532
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111533
+S 8111535
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111537
+S 8111539
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111540
+S 8111542
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111543
+S 8111545
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111546
+S 8111548
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111549
+S 8111551
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111553
+S 8111555
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111556
+S 8111558
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111559
+S 8111561
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111575
+S 8111577
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111578
+S 8111580
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111581
+S 8111583
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111584
+S 8111586
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111587
+S 8111589
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111589
+S 8111591
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111592
+S 8111594
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111595
+S 8111597
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111598
+S 8111600
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111601
+S 8111603
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111604
+S 8111606
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111608
+S 8111610
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111611
+S 8111613
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111614
+S 8111616
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111617
+S 8111619
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111620
+S 8111622
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111624
+S 8111626
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111627
+S 8111629
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111630
+S 8111632
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111633
+S 8111635
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111636
+S 8111638
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111652
+S 8111654
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111655
+S 8111657
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111658
+S 8111660
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111661
+S 8111663
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111664
+S 8111666
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111667
+S 8111669
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111670
+S 8111672
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111672
+S 8111675
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111675
+S 8111677
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111679
+S 8111681
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111682
+S 8111684
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111685
+S 8111687
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111688
+S 8111690
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111691
+S 8111693
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111694
+S 8111697
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111698
+S 8111700
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111701
+S 8111703
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111704
+S 8111706
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111707
+S 8111709
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111710
+S 8111713
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111714
+S 8111716
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111730
+S 8111732
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111733
+S 8111735
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111735
+S 8111738
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111738
+S 8111740
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111741
+S 8111743
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111744
+S 8111746
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111747
+S 8111749
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111750
+S 8111752
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111753
+S 8111755
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111756
+S 8111758
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111759
+S 8111761
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111762
+S 8111764
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111765
+S 8111768
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111769
+S 8111771
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111772
+S 8111774
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111775
+S 8111777
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111778
+S 8111780
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111781
+S 8111783
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111785
+S 8111787
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111788
+S 8111790
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111791
+S 8111793
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111807
+S 8111809
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111810
+S 8111812
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111813
+S 8111815
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111816
+S 8111818
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111819
+S 8111821
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111821
+S 8111823
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111824
+S 8111826
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111827
+S 8111829
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111830
+S 8111832
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111833
+S 8111835
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111836
+S 8111838
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111840
+S 8111842
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111843
+S 8111845
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111846
+S 8111848
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111849
+S 8111851
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111852
+S 8111854
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111856
+S 8111858
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111859
+S 8111861
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111862
+S 8111864
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111865
+S 8111867
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111868
+S 8111870
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111884
+S 8111886
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111887
+S 8111889
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111890
+S 8111892
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111893
+S 8111895
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111896
+S 8111898
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111899
+S 8111901
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111902
+S 8111904
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111905
+S 8111907
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111907
+S 8111909
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111911
+S 8111913
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111914
+S 8111916
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111917
+S 8111919
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111920
+S 8111922
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111923
+S 8111925
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111927
+S 8111929
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111930
+S 8111932
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111933
+S 8111935
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111936
+S 8111938
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111939
+S 8111941
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111942
+S 8111945
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8111946
+S 8111948
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8111962
+S 8111964
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111965
+S 8111967
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111968
+S 8111970
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111970
+S 8111972
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111973
+S 8111975
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111976
+S 8111978
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111979
+S 8111981
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111982
+S 8111984
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8111985
+S 8111987
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111988
+S 8111990
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111991
+S 8111993
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111994
+S 8111996
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8111997
+S 8112000
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112001
+S 8112003
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112004
+S 8112006
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112007
+S 8112009
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112010
+S 8112012
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112013
+S 8112016
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112017
+S 8112019
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112020
+S 8112022
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8112023
+S 8112025
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8112039
+S 8112041
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112042
+S 8112044
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112045
+S 8112047
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112048
+S 8112050
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112051
+S 8112053
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112053
+S 8112056
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112056
+S 8112058
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112059
+S 8112061
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112062
+S 8112064
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112065
+S 8112067
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112068
+S 8112071
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112072
+S 8112074
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112075
+S 8112077
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112078
+S 8112080
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112081
+S 8112083
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112084
+S 8112086
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112088
+S 8112090
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112091
+S 8112093
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112094
+S 8112096
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112097
+S 8112099
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8112100
+S 8112102
+U
+U
+U
+U
+U
+A keccak-gkr/product 1880 8112116
+S 8112119
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112119
+S 8112121
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112122
+S 8112124
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112125
+S 8112127
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112128
+S 8112130
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112131
+S 8112133
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112134
+S 8112136
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112137
+S 8112139
+U
+U
+U
+U
+U
+A keccak-gkr/pack 80 8112139
+S 8112141
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112143
+S 8112145
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112146
+S 8112148
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112149
+S 8112151
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112152
+S 8112154
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112155
+S 8112157
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112159
+S 8112161
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112162
+S 8112164
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112165
+S 8112167
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112168
+S 8112170
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112171
+S 8112173
+U
+U
+U
+U
+U
+A keccak-gkr/position 120 8112175
+S 8112177
+U
+U
+U
+U
+U
+A keccak-gkr/values 120 8112178
+S 8112180
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112181
+S 8112183
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112183
+S 8112186
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112186
+S 8112188
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112189
+S 8112191
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112192
+S 8112194
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112195
+S 8112197
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112198
+S 8112200
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112201
+S 8112203
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112204
+S 8112206
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112206
+S 8112209
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112209
+S 8112211
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112212
+S 8112214
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112215
+S 8112217
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112218
+S 8112220
+U
+U
+U
+U
+U
+A keccak-gkr/input 80 8112221
+S 8112223
+U
+U
+U
+U
+U
+A keccak-gkr/below 40 8112223
+A dsig-spine/keccak-sponge 3 8112224
+A dsig-spine/keccak-sponge 8 8112224
+S 8112226
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112228
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112230
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112232
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112234
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112236
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112238
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112239
+S 8112241
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112242
+S 8112244
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112245
+S 8112247
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112248
+S 8112250
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112251
+S 8112253
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112254
+S 8112256
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112257
+S 8112259
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112260
+S 8112262
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112263
+S 8112265
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112266
+S 8112268
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112269
+S 8112271
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112272
+S 8112274
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112275
+S 8112277
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112278
+S 8112280
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112281
+S 8112283
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112284
+S 8112286
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112287
+S 8112289
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112290
+S 8112292
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112293
+S 8112295
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112296
+S 8112298
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112299
+S 8112301
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112302
+S 8112304
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad 80 8112305
+S 8112307
+U
+U
+U
+U
+U
+A dsig-spine/keccak-sponge/pad-value 40 8112307
+C hash_link 8112307
+A dsig-spine/coprocessor 8 8112308
+A dsig-spine/pointer-link/v4 296 8112310
+S 8112312
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112314
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112316
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112318
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112320
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112322
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112324
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112326
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112329
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112331
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112333
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/rv 40 8112333
+A dsig-spine/pointer-link/index 80 8112334
+S 8112336
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112337
+S 8112339
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112340
+S 8112342
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112343
+S 8112345
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112346
+S 8112348
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112349
+S 8112351
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112352
+S 8112354
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112355
+S 8112357
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112358
+S 8112360
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112361
+S 8112363
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112364
+S 8112366
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112367
+S 8112369
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index-finals 480 8112373
+A dsig-spine/pointer-link/index-finals 40 8112373
+S 8112376
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112376
+S 8112379
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112379
+S 8112381
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112382
+S 8112384
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112385
+S 8112387
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112388
+S 8112390
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112391
+S 8112393
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112394
+S 8112396
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112397
+S 8112399
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112400
+S 8112402
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112403
+S 8112405
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112406
+S 8112408
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112409
+S 8112411
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112412
+A dsig-spine/pointer-link/shares 80 8112413
+S 8112415
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112417
+S 8112419
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112420
+S 8112423
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112424
+S 8112426
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112428
+S 8112430
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112432
+S 8112434
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112436
+S 8112438
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112440
+S 8112442
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112443
+S 8112446
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112447
+S 8112449
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112451
+S 8112453
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112455
+S 8112457
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112459
+S 8112461
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112463
+S 8112465
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 760 8112471
+S 8112473
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112474
+S 8112476
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112477
+S 8112479
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112480
+S 8112482
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112483
+S 8112485
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112486
+S 8112488
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112489
+S 8112491
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112491
+S 8112494
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112494
+S 8112496
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112497
+S 8112499
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112500
+S 8112502
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112503
+S 8112505
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112506
+S 8112508
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112509
+S 8112511
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112512
+S 8112514
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112515
+S 8112517
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112518
+S 8112520
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112521
+S 8112523
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112524
+S 8112526
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112527
+S 8112529
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112530
+C exec_link 8112530
+A dsig-spine/coprocessor 8 8112530
+A dsig-spine/pointer-link/v4 344 8112533
+S 8112535
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112537
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112539
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112541
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112543
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112545
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112547
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112549
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112551
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112553
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112555
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/rv 40 8112556
+A dsig-spine/pointer-link/index 80 8112557
+S 8112559
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112560
+S 8112562
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112563
+S 8112565
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112566
+S 8112568
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112569
+S 8112571
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112572
+S 8112574
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112575
+S 8112577
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112578
+S 8112580
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112581
+S 8112583
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112584
+S 8112586
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112587
+S 8112589
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112590
+S 8112592
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index 80 8112593
+S 8112595
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/index-finals 320 8112597
+A dsig-spine/pointer-link/index-finals 40 8112598
+S 8112600
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112601
+S 8112603
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112604
+S 8112606
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112607
+S 8112609
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112610
+S 8112612
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112613
+S 8112615
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112616
+S 8112618
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112619
+S 8112621
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112622
+S 8112624
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112625
+S 8112627
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112628
+S 8112630
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112631
+S 8112633
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112634
+S 8112636
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112636
+A dsig-spine/pointer-link/shares 80 8112637
+A dsig-spine/pointer-link/shares 80 8112638
+S 8112640
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 600 8112645
+S 8112647
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112648
+S 8112650
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112651
+S 8112653
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112654
+S 8112656
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112657
+S 8112659
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112660
+S 8112662
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112663
+S 8112665
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112666
+S 8112668
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112669
+S 8112671
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112672
+S 8112674
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112675
+S 8112677
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112678
+S 8112680
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112680
+S 8112682
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112683
+S 8112685
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112686
+S 8112688
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112689
+S 8112691
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112692
+S 8112694
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112695
+S 8112697
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112698
+S 8112700
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112701
+A dsig-spine/pointer-link/row 200 8112703
+S 8112705
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112707
+S 8112709
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112710
+S 8112712
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112714
+S 8112716
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112718
+S 8112720
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112722
+S 8112724
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112726
+S 8112728
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112730
+S 8112732
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112733
+S 8112736
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112737
+S 8112739
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112741
+S 8112743
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112745
+S 8112747
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row 200 8112749
+S 8112751
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/row-finals 600 8112756
+S 8112758
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112759
+S 8112761
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112762
+S 8112764
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112765
+S 8112767
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112768
+S 8112770
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112770
+S 8112773
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112773
+S 8112776
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112776
+S 8112778
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112779
+S 8112781
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112782
+S 8112784
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112785
+S 8112787
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112788
+S 8112790
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112791
+S 8112793
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112794
+S 8112796
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112797
+S 8112799
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112800
+S 8112802
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112803
+S 8112805
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112806
+S 8112808
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112809
+S 8112811
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch 80 8112812
+S 8112814
+U
+U
+U
+U
+U
+A dsig-spine/pointer-link/batch-final 40 8112815
+C wiring 8112815
+A dsig-spine/coprocessor 8 8112815
+A dsig-spine/wiring/compact/v1 328 8112818
+S 8112820
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112822
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8112824
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A dsig-spine/wiring/parts/v2 40 8112824
+A dsig-spine/wiring/round 80 8112825
+S 8112827
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112828
+S 8112830
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112831
+S 8112833
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112834
+S 8112836
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112837
+S 8112839
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112840
+S 8112842
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112843
+S 8112845
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112846
+S 8112848
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112849
+S 8112851
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112852
+S 8112854
+U
+U
+U
+U
+U
+A dsig-spine/wiring/round 80 8112855
+S 8112857
+U
+U
+U
+U
+U
+A dsig-spine/wiring/value 40 8112857
+C claim_batch 8112857
+A dsig-slab/claim-batch/v1 16 8112858
+A dsig-slab/claim-batch/point 1040 8112866
+A dsig-slab/claim-batch/value 40 8112866
+A dsig-slab/claim-batch/point 1040 8112874
+A dsig-slab/claim-batch/value 40 8112875
+A dsig-slab/claim-batch/point 1040 8112883
+A dsig-slab/claim-batch/value 40 8112883
+A dsig-slab/claim-batch/point 1040 8112891
+A dsig-slab/claim-batch/value 40 8112892
+A dsig-slab/claim-batch/point 1040 8112900
+A dsig-slab/claim-batch/value 40 8112900
+A dsig-slab/claim-batch/point 1040 8112908
+A dsig-slab/claim-batch/value 40 8112909
+A dsig-slab/claim-batch/point 1040 8112917
+A dsig-slab/claim-batch/value 40 8112918
+A dsig-slab/claim-batch/point 1040 8112926
+A dsig-slab/claim-batch/value 40 8112926
+A dsig-slab/claim-batch/point 1040 8112934
+A dsig-slab/claim-batch/value 40 8112935
+A dsig-slab/claim-batch/point 1040 8112943
+A dsig-slab/claim-batch/value 40 8112943
+A dsig-slab/claim-batch/point 1040 8112951
+A dsig-slab/claim-batch/value 40 8112952
+A dsig-slab/claim-batch/point 1040 8112960
+A dsig-slab/claim-batch/value 40 8112960
+A dsig-slab/claim-batch/point 1040 8112968
+A dsig-slab/claim-batch/value 40 8112969
+A dsig-slab/claim-batch/point 1040 8112977
+A dsig-slab/claim-batch/value 40 8112978
+A dsig-slab/claim-batch/point 1040 8112986
+A dsig-slab/claim-batch/value 40 8112986
+A dsig-slab/claim-batch/point 1040 8112994
+A dsig-slab/claim-batch/value 40 8112995
+A dsig-slab/claim-batch/point 1040 8113003
+A dsig-slab/claim-batch/value 40 8113003
+A dsig-slab/claim-batch/point 1040 8113011
+A dsig-slab/claim-batch/value 40 8113012
+A dsig-slab/claim-batch/point 1040 8113020
+A dsig-slab/claim-batch/value 40 8113020
+S 8113023
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113023
+S 8113025
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113026
+S 8113028
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113029
+S 8113031
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113032
+S 8113034
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113035
+S 8113037
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113038
+S 8113040
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113041
+S 8113043
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113044
+S 8113046
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113047
+S 8113049
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113050
+S 8113052
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113053
+S 8113055
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113056
+S 8113058
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113059
+S 8113061
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113062
+S 8113064
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113065
+S 8113067
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113068
+S 8113070
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113071
+S 8113073
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113074
+S 8113076
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113077
+S 8113079
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113080
+S 8113082
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113083
+S 8113085
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113085
+S 8113088
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113088
+S 8113090
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113091
+S 8113093
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/round 80 8113094
+S 8113096
+U
+U
+U
+U
+U
+A dsig-slab/claim-batch/final 40 8113097
+C opening 8113097
+A binpcs/params 94 8113098
+A binpcs/root0 50 8113098
+A binpcs/num_claims 8 8113099
+A binpcs/point 1000 8113106
+A binpcs/value 40 8113107
+A binpcs/lanes 2560 8113126
+S 8113128
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113129
+A binpcs/fold_terms 80 8113130
+S 8113132
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113132
+A binpcs/fold_terms 80 8113133
+S 8113135
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113136
+A binpcs/fold_terms 80 8113137
+S 8113139
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113140
+A binpcs/fold_terms 80 8113141
+S 8113143
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113144
+A binpcs/fold_terms 80 8113144
+S 8113146
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113147
+A binpcs/fold_terms 80 8113148
+S 8113150
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/inner_root 50 8113151
+A binpcs/sumcheck 80 8113152
+A binpcs/fold_terms 80 8113152
+S 8113154
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113155
+A binpcs/fold_terms 80 8113156
+S 8113158
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113159
+A binpcs/fold_terms 80 8113160
+S 8113162
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+A binpcs/final 41000 8113464
+A binpcs/sumcheck 80 8113464
+S 8113466
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113467
+S 8113469
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113470
+S 8113472
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113473
+S 8113475
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113476
+S 8113478
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113479
+S 8113481
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113482
+S 8113484
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113484
+S 8113486
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113487
+S 8113489
+U
+U
+U
+U
+U
+A binpcs/sumcheck 80 8113490
+S 8113492
+U
+U
+U
+U
+U
+A binpcs/pow 8 8113492
+S 8113494
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8113497
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8113499
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8113501
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8113503
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+U
+S 8113505
+U
+U
+U
+U
+U
+Q bit_vars=25 rate=4 folds=[6;3] final=10 queries=89 pow=18 claims=1 perms=8113505 raw=30083,29198,128962,23045,119435,81825,12085,24376,6054,86729,11242,87802,38473,125096,109386,77309,77510,10889,43435,47290,46051,125992,31580,52220,57602,64167,29129,81149,121313,65627,32281,41454,122427,122334,38313,108708,28856,118464,36555,107930,92526,104819,78339,4457,81933,97824,84141,120046,54893,111626,91574,73888,40375,78847,61322,20161,7697,109910,120368,105739,25305,67886,115318,57550,3244,22647,21650,119339,92709,117045,86628,108144,91111,81186,60543,46627,110073,38995,70367,79343,46346,80721,69130,117043,127606,56304,29008,44196,43314
+M 17 89 864 8113861 3244,4457,6054,7697,10889,11242,12085,20161,21650,22647,23045,24376,25305,28856,29008,29129,29198,30083,31580,32281,36555,38313,38473,38995,40375,41454,43314,43435,44196,46051,46346,46627,47290,52220,54893,56304,57550,57602,60543,61322,64167,65627,67886,69130,70367,73888,77309,77510,78339,78847,79343,80721,81149,81186,81825,81933,84141,86628,86729,87802,91111,91574,92526,92709,97824,104819,105739,107930,108144,108708,109386,109910,110073,111626,115318,117043,117045,118464,119339,119435,120046,120368,121313,122334,122427,125096,125992,127606,128962
+m 8114813
+M 14 88 599 8115077 405,557,756,962,1361,1405,1510,2520,2706,2830,2880,3047,3163,3607,3626,3641,3649,3760,3947,4035,4569,4789,4809,4874,5046,5181,5414,5429,5524,5756,5793,5828,5911,6527,6861,7038,7193,7200,7567,7665,8020,8203,8485,8641,8795,9236,9663,9688,9792,9855,9917,10090,10143,10148,10228,10241,10517,10828,10841,10975,11388,11446,11565,11588,12228,13102,13217,13491,13518,13588,13673,13738,13759,13953,14414,14630,14808,14917,14929,15005,15046,15164,15291,15303,15637,15749,15950,16120
+m 8115763
