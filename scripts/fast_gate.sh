@@ -54,13 +54,9 @@ run "sheetpan: VK build, gadgets, Keccak layers" cargo test -p dsig-sheetpan --l
 run "sem_vm scenarios" cargo test -p panzk-zkvm --test sem_vm_v2
 run "sem_vm field rows" cargo test -p panzk-zkvm --test sem_vm_fields
 run "sem_vm ports" cargo test -p panzk-zkvm --test sem_vm_ports
-# `sem_vm::query_tests` is skipped since 6b5d6e3d: the verifier program's field half is two very
-# wide single lanes, and its proving tests take minutes (1,402 s for four on hbox). They are run
-# by name by whoever changes them. Put the module back here when those lanes are loops again.
 run "sem_vm library, layerless spine, grant merge" cargo test -p panzk-zkvm --lib -- \
   sem_vm:: perm_chain layerless_spine::tests \
-  bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent \
-  --skip sem_vm::query_tests
+  bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent
 run "passkey: Lean pin, hiding" bash -c \
   'cargo test -p dsig-circle-p256 --test lean_concrete_security && cargo test -p panzk-passkey --test hiding'
 run "work-ticket chain" cargo test -p dark-pouw --lib -- chain::
