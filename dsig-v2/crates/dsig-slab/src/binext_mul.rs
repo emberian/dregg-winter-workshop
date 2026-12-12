@@ -675,11 +675,11 @@ pub enum BinExtMulError {
 }
 
 /// `DSIG_SLAB_TRACE=1`: the wall time of a prover phase, by name `<co>/<phase>`.
-fn lap(phase: &mut std::time::Instant, what: &str) {
+fn lap(phase: &mut crate::slab::Span, what: &str) {
     if crate::slab::trace_enabled() {
         crate::slab::trace(what, *phase, format_args!(""));
     }
-    *phase = std::time::Instant::now();
+    *phase = crate::slab::Span::now();
 }
 
 fn compute_const_sum(sys: &BinExtSystem, eq_r_i: &[BinExt], scale_data: BinExt, gamma: BinExt) -> BinExt {
@@ -1181,7 +1181,7 @@ impl CoProver for BinExtMulCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(BinExtMulProof, Vec<Claim>), BinExtMulError> {
-        let mut phase = std::time::Instant::now();
+        let mut phase = crate::slab::Span::now();
         let tau_i = self.bind(table.layout, t)?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();
@@ -1449,7 +1449,7 @@ impl CoProver for SimdBinExtMulCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(SimdBinExtMulProof, Vec<Claim>), BinExtMulError> {
-        let mut phase = std::time::Instant::now();
+        let mut phase = crate::slab::Span::now();
         let (tau_i, tau_l) = self.bind(table.layout, t)?;
         let seg_words = table.segment(self.seg);
         let rv = self.system.row_vars();

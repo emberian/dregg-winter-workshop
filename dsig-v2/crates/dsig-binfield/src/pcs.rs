@@ -36,7 +36,7 @@ use dsig_field::keccak::Digest;
 use dsig_field::par;
 
 use crate::accounting;
-use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, scale_slice};
+use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
     MerkleTree, hash_leaf_ext, hash_leaf_gf64, root_from_opening,
@@ -53,18 +53,21 @@ fn trace_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("DSIG_PCS_TRACE").is_some_and(|v| v != "0"))
 }
 
-/// The phase timer [`trace_enabled`] reports through: `lap(what)` prints the time since the last lap.
-pub(crate) struct PhaseTrace(Option<std::time::Instant>);
+/// The phase timer [`trace_enabled`] reports through: `lap(what)` prints the time and the bytes
+/// streamed ([`dsig_field::traffic`]) since the last lap.
+pub(crate) struct PhaseTrace(Option<(std::time::Instant, dsig_field::traffic::Traffic)>);
 
 impl PhaseTrace {
     pub(crate) fn start() -> Self {
-        Self(trace_enabled().then(std::time::Instant::now))
+        Self(trace_enabled().then(|| (std::time::Instant::now(), dsig_field::traffic::snapshot())))
     }
 
     pub(crate) fn lap(&mut self, what: core::fmt::Arguments<'_>) {
-        if let Some(t) = &mut self.0 {
-            eprintln!("[pcs] {:>9.3} ms  {what}", t.elapsed().as_secs_f64() * 1e3);
+        if let Some((t, traffic)) = &mut self.0 {
+            let now = dsig_field::traffic::snapshot();
+            eprintln!("[pcs] {:>9.3} ms  {what}  ({})", t.elapsed().as_secs_f64() * 1e3, now.since(*traffic));
             *t = std::time::Instant::now();
+            *traffic = now;
         }
     }
 }
@@ -605,6 +608,7 @@ pub(crate) fn bit_reversed(src: &[GF2_64]) -> Vec<GF2_64> {
             }
         }
     });
+    dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
     out
 }
 
@@ -654,6 +658,7 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
             out.copy_from_slice(&a);
         }
     });
+    dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), n * core::mem::size_of::<GF2_64>());
     trace.lap(format_args!("fft: spread and layers {s_cache}..{m} in cache"));
     // The second buffer is made by the first pass that needs it.
     let mut next: Vec<GF2_64> = Vec::new();
@@ -668,6 +673,7 @@ pub(crate) fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_6
             par::for_each_aligned_chunk_mut(&mut next, 1 << 6, 1 << 7, pass);
         }
         core::mem::swap(&mut cur, &mut next);
+        dsig_field::traffic::pass::<GF2_64>(n, 1, 1);
         trace.lap(format_args!("fft: layers {}..{s}", s - g));
         s -= g;
     }
@@ -773,6 +779,11 @@ fn fold_code(code: Code<'_>, first: usize, steps: &[(BinExt, BinExt)], subs: &Su
     };
     assert!(k >= 1 && n.is_multiple_of(1 << k), "whole fibers of 2^k symbols");
     let luts: Vec<[[GF2_64; 256]; 4]> = (first..=first + k).map(|s| subs.byte_luts(s)).collect();
+    let in_bytes = match code {
+        Code::Base(c) => core::mem::size_of_val(c),
+        Code::Ext(c) => core::mem::size_of_val(c),
+    };
+    dsig_field::traffic::stream(in_bytes, (n >> k) * core::mem::size_of::<BinExt>());
     // `(x, Y_j)` of pair `j` at fold `t`.
     let xy = |t: usize, j: usize| (lut_eval(&luts[t], j), GF2_64((j & 1) as u64) ^ lut_eval(&luts[t + 1], j >> 1));
     par::fill_vec(n >> k, BinExt::ZERO, ((1 << 13) >> k).max(1), |off, out| {
@@ -817,7 +828,8 @@ pub struct BinCommitment {
 pub struct BinProverState {
     params: BinPcsParams,
     commitment: BinCommitment,
-    words: Vec<GF2_64>,
+    /// The committed polynomial's novel-basis (= multilinear monomial) coefficients.
+    coeffs: Vec<GF2_64>,
     code0: Vec<GF2_64>,
     tree0: MerkleTree,
 }
@@ -1096,15 +1108,18 @@ impl BinPcsProof {
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
     let mut trace = PhaseTrace::start();
-    let words: Vec<GF2_64> = par::map_range(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i]));
-    // The Möbius transform acts on every index bit alike, so it commutes with reversing the bits.
-    let mut coeffs = bit_reversed(&words);
-    trace.lap(format_args!("commit: copy 2^{} words, and bit-reversed", params.word_vars));
+    // The novel-basis (= multilinear monomial) coefficients, which the opening reads; the Möbius
+    // transform acts on every index bit alike, so it commutes with the encoder's bit reversal.
+    let mut coeffs: Vec<GF2_64> = par::map_range(bit_words.len(), 1 << 14, |i| GF2_64(bit_words[i]));
+    dsig_field::traffic::pass::<GF2_64>(coeffs.len(), 1, 1);
     mobius_gf64(&mut coeffs);
-    trace.lap(format_args!("commit: mobius"));
+    trace.lap(format_args!("commit: copy 2^{} words, and mobius", params.word_vars));
+    let coeffs_rev = bit_reversed(&coeffs);
+    trace.lap(format_args!("commit: bit-reversed"));
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars);
-    let code0 = additive_fft(&coeffs, d0, &subs);
+    let code0 = additive_fft(&coeffs_rev, d0, &subs);
+    drop(coeffs_rev);
     trace.lap(format_args!("commit: additive fft to 2^{d0}"));
     let f0 = 1usize << params.fold_schedule[0];
     let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
@@ -1112,7 +1127,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     let commitment = BinCommitment { root: tree0.root() };
     (
         commitment.clone(),
-        BinProverState { params: params.clone(), commitment, words, code0, tree0 },
+        BinProverState { params: params.clone(), commitment, coeffs, code0, tree0 },
     )
 }
 
@@ -1363,100 +1378,223 @@ fn bind_pcs_statement(
     Ok(())
 }
 
-/// Pairs a round handles per task.
-const ROUND_CHUNK: usize = 1 << 11;
+/// Output entries of a round's fold per task: a block of the folded `p` and `w` (`160 KiB` each)
+/// stays in cache while the next round's message is read off it, so a round costs one pass over
+/// its tables instead of one for the message and one for the fold.
+const FOLD_BLOCK: usize = 1 << 12;
 
-/// One round of the degree-2 sum-check `<p, w> = claim` in coefficient form, over its lowest
-/// variable, `p` the novel-basis (= multilinear monomial) coefficients and `w` the dual weight
-/// (`w_c = sum_(y >= c) W(y)`): `p(X) = p_e + X p_o`, `w(X) = (w_e + w_o) + X w_e`, and
-/// `q(X) = <p(X), w(X)> = c0 + c1 X + c2 X^2` with `q(0) + q(1) = <p, w>`; the verifier derives
-/// `c1 = claim + c2`. With `scales` (a fold round) also `(e0, e1) = (<t, w_e + w_o>, <t, w_e>)`,
-/// `t = low(Y p_o)` ([`times_y_ext`]), the part of the folded polynomial `beta` multiplies.
-fn coeff_round_ext(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>) -> ([BinExt; 2], [BinExt; 2]) {
-    let h = p.len() / 2;
-    par::fold_range(
-        h.div_ceil(ROUND_CHUNK),
-        1,
-        || ([BinExt::ZERO; 2], [BinExt::ZERO; 2]),
-        |([a0, a2], [b0, b1]), blk| {
-            let (lo, hi) = (blk * ROUND_CHUNK, ((blk + 1) * ROUND_CHUNK).min(h));
-            let pe: Vec<BinExt> = (lo..hi).map(|x| p[2 * x]).collect();
-            let po: Vec<BinExt> = (lo..hi).map(|x| p[2 * x + 1]).collect();
-            let we: Vec<BinExt> = (lo..hi).map(|x| w[2 * x]).collect();
-            let ws: Vec<BinExt> = (lo..hi).map(|x| w[2 * x] ^ w[2 * x + 1]).collect();
-            let (c0, c2) = (dot(&pe, &ws), dot(&po, &we));
-            let [e0, e1] = match scales {
-                Some(scales) => {
-                    let t: Vec<BinExt> = (lo..hi).map(|x| times_y_odd_ext(p, x, scales)).collect();
-                    dot2_shared_lhs(&t, &ws, &we)
-                }
-                None => [BinExt::ZERO; 2],
-            };
-            ([a0 ^ c0, a2 ^ c2], [b0 ^ e0, b1 ^ e1])
-        },
-        |(x, y), (u, v)| ([x[0] ^ u[0], x[1] ^ u[1]], [y[0] ^ v[0], y[1] ^ v[1]]),
-    )
+/// A round's message: `(c0, c2)` and, in a fold round, the fold terms `(e0, e1)` (else zero).
+type RoundMessage = ([BinExt; 2], [BinExt; 2]);
+
+fn xor_messages((a, b): RoundMessage, (c, d): RoundMessage) -> RoundMessage {
+    ([a[0] ^ c[0], a[1] ^ c[1]], [b[0] ^ d[0], b[1] ^ d[1]])
 }
 
-/// [`coeff_round_ext`] for `GF2_64` coefficients (the first round, on the committed polynomial).
-fn coeff_round_gf64(p: &[GF2_64], w: &[BinExt], scales: &[GF2_64]) -> ([BinExt; 2], [BinExt; 2]) {
-    let h = p.len() / 2;
-    par::fold_range(
-        h.div_ceil(ROUND_CHUNK),
-        1,
-        || ([BinExt::ZERO; 2], [BinExt::ZERO; 2]),
-        |([a0, a2], [b0, b1]), blk| {
-            let (lo, hi) = (blk * ROUND_CHUNK, ((blk + 1) * ROUND_CHUNK).min(h));
-            let pe: Vec<GF2_64> = (lo..hi).map(|x| p[2 * x]).collect();
-            let we: Vec<BinExt> = (lo..hi).map(|x| w[2 * x]).collect();
-            let ws: Vec<BinExt> = (lo..hi).map(|x| w[2 * x] ^ w[2 * x + 1]).collect();
-            let po: Vec<GF2_64> = (lo..hi).map(|x| p[2 * x + 1]).collect();
-            let t: Vec<GF2_64> = (lo..hi).map(|x| times_y_odd_gf64(p, x, scales)).collect();
-            let (c0, c2) = (dot_gf64(&ws, &pe), dot_gf64(&we, &po));
-            let (e0, e1) = (dot_gf64(&ws, &t), dot_gf64(&we, &t));
-            ([a0 ^ c0, a2 ^ c2], [b0 ^ e0, b1 ^ e1])
-        },
-        |(x, y), (u, v)| ([x[0] ^ u[0], x[1] ^ u[1]], [y[0] ^ v[0], y[1] ^ v[1]]),
-    )
+/// Novel-basis coefficients a round folds: the committed `GF2_64` ones (step 0), or folded `BinExt`.
+trait Coeffs: Copy + Send + Sync {
+    /// Entry `x` of the fold `p_e + alpha p_o + beta low(Y p_o)` (`fold = Some((beta, scales))`,
+    /// [`times_y_ext`]), or of the tail fold `p_e + alpha p_o`.
+    fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt;
 }
 
-/// The round's fold of the tables: `p <- p_e + alpha p_o + beta low(Y p_o)` (no `beta` in a tail
-/// round) and `w <- (w_e + w_o) + alpha w_e`.
-fn coeff_fold_ext(p: &[BinExt], w: &[BinExt], alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> (Vec<BinExt>, Vec<BinExt>) {
-    let h = p.len() / 2;
-    let np = par::fill_vec(h, BinExt::ZERO, ROUND_CHUNK, |off, out| {
-        for (i, o) in out.iter_mut().enumerate() {
-            let x = off + i;
-            *o = p[2 * x] ^ (alpha * p[2 * x + 1]);
-            if let Some((beta, scales)) = fold {
-                *o ^= beta * times_y_odd_ext(p, x, scales);
+impl Coeffs for GF2_64 {
+    #[inline(always)]
+    fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt {
+        let mut o = BinExt::from_gf64(p[2 * x]) ^ alpha.mul_gf64(p[2 * x + 1]);
+        if let Some((beta, scales)) = fold {
+            o ^= beta.mul_gf64(times_y_odd_gf64(p, x, scales));
+        }
+        o
+    }
+}
+
+impl Coeffs for BinExt {
+    #[inline(always)]
+    fn fold_at(p: &[Self], x: usize, alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>) -> BinExt {
+        let mut o = p[2 * x] ^ (alpha * p[2 * x + 1]);
+        if let Some((beta, scales)) = fold {
+            o ^= beta * times_y_odd_ext(p, x, scales);
+        }
+        o
+    }
+}
+
+/// The round that follows a fold, whose message the fold's pass computes.
+#[derive(Clone, Copy)]
+enum NextRound<'a> {
+    /// A fold round, at its [`times_y`] scales.
+    Fold(&'a [GF2_64]),
+    /// A tail round: no fold terms.
+    Tail,
+    /// None: the sum-check ends.
+    End,
+}
+
+/// Per-task scratch of a round's message over a block: the pairs' `p_e, p_o, t = low(Y p_o)`
+/// and `w_e, w_e + w_o`.
+struct PairScratch {
+    pe: Vec<BinExt>,
+    po: Vec<BinExt>,
+    t: Vec<BinExt>,
+    we: Vec<BinExt>,
+    ws: Vec<BinExt>,
+}
+
+impl PairScratch {
+    fn new(pairs: usize) -> Self {
+        let z = || vec![BinExt::ZERO; pairs];
+        Self { pe: z(), po: z(), t: z(), we: z(), ws: z() }
+    }
+}
+
+/// The part of a round's message over the pairs of one block `p`, `w` of the tables (the block at
+/// an even entry of a table aligned to the block's length): `c0 = <p_e, w_e + w_o>`,
+/// `c2 = <p_o, w_e>` and, with `scales` (a fold round), `e0 = <t, w_e + w_o>`, `e1 = <t, w_e>`
+/// for `t = low(Y p_o)` ([`times_y_odd_ext`]). Every `t` but the block's first reads inside the
+/// block; the first, `first_t`, reads the last entries of two other blocks and is the caller's.
+fn block_message(p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>, first_t: BinExt, s: &mut PairScratch) -> RoundMessage {
+    let pairs = p.len() / 2;
+    for k in 0..pairs {
+        s.pe[k] = p[2 * k];
+        s.po[k] = p[2 * k + 1];
+        s.we[k] = w[2 * k];
+        s.ws[k] = w[2 * k] ^ w[2 * k + 1];
+    }
+    let c = [dot(&s.pe[..pairs], &s.ws[..pairs]), dot(&s.po[..pairs], &s.we[..pairs])];
+    let e = match scales {
+        Some(scales) => {
+            s.t[0] = first_t;
+            for k in 1..pairs {
+                s.t[k] = times_y_odd_ext(p, k, scales);
             }
+            dot2_shared_lhs(&s.t[..pairs], &s.ws[..pairs], &s.we[..pairs])
         }
-    });
-    (np, fold_weight(w, alpha))
+        None => [BinExt::ZERO; 2],
+    };
+    (c, e)
 }
 
-/// [`coeff_fold_ext`] on the `GF2_64` coefficients of the first round.
-fn coeff_fold_gf64(p: &[GF2_64], w: &[BinExt], alpha: BinExt, beta: BinExt, scales: &[GF2_64]) -> (Vec<BinExt>, Vec<BinExt>) {
+/// The first round of the opening's sum-check, in one pass that also writes the weight: block by
+/// block, `w = phi_alpha(sum_i eta^i z_i^c)` from the claims' factored monomial tables `monos`
+/// (`(z_i^c, eta^i)`, [`StreamingEq::new_monomial`]) and its message on the committed coefficients
+/// `coeffs` at the `times_y` scales `scales` ([`coeff_message_gf64`]).
+fn first_round(coeffs: &[GF2_64], monos: &[(StreamingEq, BinExt)], phi: &PhiLut, scales: &[GF2_64]) -> (Vec<BinExt>, RoundMessage) {
+    let n = coeffs.len();
+    let len = (2 * FOLD_BLOCK).min(n);
+    dsig_field::traffic::stream(core::mem::size_of_val(coeffs), n * core::mem::size_of::<BinExt>());
+    let mut w: Vec<BinExt> = Vec::with_capacity(n);
+    let out = par::DisjointOut::new(&mut w, n);
+    let zero: RoundMessage = ([BinExt::ZERO; 2], [BinExt::ZERO; 2]);
+    let msg = par::fold_range(
+        n / len,
+        1,
+        || (zero, vec![BinExt::ZERO; len], vec![BinExt::ZERO; len]),
+        |(acc, mut u, mut wb), blk| {
+            let at = blk * len;
+            u.fill(BinExt::ZERO);
+            for (mono, power) in monos {
+                let lo = mono.lo_table();
+                for b in (0..len).step_by(lo.len()) {
+                    let s = *power * mono.block_scale((at + b) / lo.len());
+                    if s != BinExt::ZERO {
+                        mul_add_slice(s, lo, &mut u[b..b + lo.len()]);
+                    }
+                }
+            }
+            wb.fill(BinExt::ZERO);
+            phi.apply_xor_slice(&u, &mut wb);
+            // SAFETY: block `blk` alone writes entries `at .. at + len < n` of `w`.
+            unsafe { out.put(at, &wb) };
+            let part = coeff_message_gf64(coeffs, at / 2, &wb, scales);
+            (xor_messages(acc, part), u, wb)
+        },
+        |(a, u, wb), (b, _, _)| (xor_messages(a, b), u, wb),
+    )
+    .0;
+    // SAFETY: the blocks tile `0 .. n` and every one was written.
+    unsafe { w.set_len(n) };
+    (w, msg)
+}
+
+/// The message of a fold round on `GF2_64` coefficients over the pairs `x0 ..` of the weight block
+/// `w` (`w.len() / 2` pairs), `t = low(Y p_o)` read from the whole of `coeffs`.
+fn coeff_message_gf64(coeffs: &[GF2_64], x0: usize, w: &[BinExt], scales: &[GF2_64]) -> RoundMessage {
+    let pairs = w.len() / 2;
+    let pe: Vec<GF2_64> = (x0..x0 + pairs).map(|x| coeffs[2 * x]).collect();
+    let po: Vec<GF2_64> = (x0..x0 + pairs).map(|x| coeffs[2 * x + 1]).collect();
+    let t: Vec<GF2_64> = (x0..x0 + pairs).map(|x| times_y_odd_gf64(coeffs, x, scales)).collect();
+    let we: Vec<BinExt> = (0..pairs).map(|k| w[2 * k]).collect();
+    let ws: Vec<BinExt> = (0..pairs).map(|k| w[2 * k] ^ w[2 * k + 1]).collect();
+    ([dot_gf64(&ws, &pe), dot_gf64(&we, &po)], [dot_gf64(&ws, &t), dot_gf64(&we, &t)])
+}
+
+/// A round's fold of the tables, `p <- p_e + alpha p_o (+ beta low(Y p_o))` ([`Coeffs::fold_at`])
+/// and `w <- (w_e + w_o) + alpha w_e` (the dual weight at `alpha`), and the message of the round
+/// after it read off each folded block while it is in cache ([`block_message`]). The first `t` of
+/// a block reads the folded `p` in two other blocks, at their last entries, which are folded first.
+fn fold_round<P: Coeffs>(
+    p: &[P],
+    w: &[BinExt],
+    alpha: BinExt,
+    fold: Option<(BinExt, &[GF2_64])>,
+    next: NextRound<'_>,
+) -> (Vec<BinExt>, Vec<BinExt>, RoundMessage) {
     let h = p.len() / 2;
-    let np = par::fill_vec(h, BinExt::ZERO, ROUND_CHUNK, |off, out| {
-        for (i, o) in out.iter_mut().enumerate() {
-            let x = off + i;
-            *o = BinExt::from_gf64(p[2 * x]) ^ alpha.mul_gf64(p[2 * x + 1]) ^ beta.mul_gf64(times_y_odd_gf64(p, x, scales));
-        }
-    });
-    (np, fold_weight(w, alpha))
-}
-
-/// `w <- (w_e + w_o) + alpha w_e`: the dual weight at `alpha` (the values' `W(alpha, .)`).
-fn fold_weight(w: &[BinExt], alpha: BinExt) -> Vec<BinExt> {
-    let h = w.len() / 2;
-    par::fill_vec(h, BinExt::ZERO, ROUND_CHUNK, |off, out| {
-        for (i, o) in out.iter_mut().enumerate() {
-            let (we, wo) = (w[2 * (off + i)], w[2 * (off + i) + 1]);
-            *o = we ^ wo ^ (alpha * we);
-        }
-    })
+    let len = FOLD_BLOCK.min(h);
+    let blocks = h / len;
+    dsig_field::traffic::stream(core::mem::size_of_val(p) + core::mem::size_of_val(w), 2 * h * core::mem::size_of::<BinExt>());
+    let ends: Vec<BinExt> = match next {
+        NextRound::Fold(_) => (0..blocks).map(|c| P::fold_at(p, (c + 1) * len - 1, alpha, fold)).collect(),
+        _ => Vec::new(),
+    };
+    let (mut np, mut nw): (Vec<BinExt>, Vec<BinExt>) = (Vec::with_capacity(h), Vec::with_capacity(h));
+    let (out_p, out_w) = (par::DisjointOut::new(&mut np, h), par::DisjointOut::new(&mut nw, h));
+    let zero: RoundMessage = ([BinExt::ZERO; 2], [BinExt::ZERO; 2]);
+    let msg = par::fold_range(
+        blocks,
+        1,
+        || (zero, vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], PairScratch::new(len / 2)),
+        |(acc, mut bp, mut bw, mut s), c| {
+            let at = c * len;
+            for (i, (op, ow)) in bp.iter_mut().zip(bw.iter_mut()).enumerate() {
+                let x = at + i;
+                *op = P::fold_at(p, x, alpha, fold);
+                let (we, wo) = (w[2 * x], w[2 * x + 1]);
+                *ow = we ^ wo ^ (alpha * we);
+            }
+            // SAFETY: block `c` alone writes entries `at .. at + len <= h` of `np` and `nw`.
+            unsafe {
+                out_p.put(at, &bp);
+                out_w.put(at, &bw);
+            }
+            let part = match next {
+                NextRound::End => zero,
+                NextRound::Tail => block_message(&bp, &bw, None, BinExt::ZERO, &mut s),
+                NextRound::Fold(scales) => {
+                    // `t` at the block's first pair `x0 = at / 2`: `A_r (p[at - 1] + p[at + 2^(r + 1) - 1])`,
+                    // `r` the trailing zeros of `x0`, both entries the last of a block.
+                    let x0 = at / 2;
+                    let first_t = if x0 == 0 {
+                        BinExt::ZERO
+                    } else {
+                        let r = x0.trailing_zeros() as usize;
+                        let s = ends[c - 1] ^ ends[(at + (2 << r)) / len - 1];
+                        if r == 0 { s } else { s.mul_gf64(scales[r]) }
+                    };
+                    block_message(&bp, &bw, Some(scales), first_t, &mut s)
+                }
+            };
+            (xor_messages(acc, part), bp, bw, s)
+        },
+        |(a, bp, bw, s), (b, _, _, _)| (xor_messages(a, b), bp, bw, s),
+    )
+    .0;
+    // SAFETY: the blocks tile `0 .. h` and every one was written.
+    unsafe {
+        np.set_len(h);
+        nw.set_len(h);
+    }
+    (np, nw, msg)
 }
 
 /// Bind a tail round's message and draw its challenge `r`: the claim becomes `q(r)`.
@@ -1535,10 +1673,15 @@ pub fn lane_evals_strided(
     word: impl Fn(usize) -> u64 + Sync,
     z_hi: &[BinExt],
 ) -> Vec<[BinExt; 64]> {
+    lane_evals_by(n_rows, stride, word, &StreamingEq::new(z_hi))
+}
+
+/// [`lane_evals_strided`] with the row weights of `eq_hi` (`eq(z_hi, .)`, or the monomials
+/// `z_hi^c` for rows of coefficients).
+fn lane_evals_by(n_rows: usize, stride: usize, word: impl Fn(usize) -> u64 + Sync, eq_hi: &StreamingEq) -> Vec<[BinExt; 64]> {
     const G: usize = 4;
-    assert_eq!(n_rows, 1usize << z_hi.len(), "one row per point of the high cube");
+    assert_eq!(n_rows, eq_hi.total_len(), "one row per point of the high cube");
     assert!(stride >= 1, "at least one word per row");
-    let eq_hi = StreamingEq::new(z_hi);
     let lo = eq_hi.lo_table();
     let lo_len = lo.len();
     if lo_len < G {
@@ -1555,6 +1698,7 @@ pub fn lane_evals_strided(
         }
         return acc;
     }
+    dsig_field::traffic::stream(n_rows * stride * core::mem::size_of::<u64>(), 0);
     let groups = lo_len / G;
     let mut tabs = vec![[BinExt::ZERO; 1 << G]; groups];
     for (g, tab) in tabs.iter_mut().enumerate() {
@@ -1745,10 +1889,12 @@ fn open_pre_and_post(
     bind_pcs_statement(params, &state.commitment, claims, t)?;
     let n_words = 1usize << params.word_vars;
 
-    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i` ([`lane_evals`]).
+    // 1. Compute `s^(i)_u = m~(u, z^(i)_hi) = sum_c z^(i)_hi^c coeff_u(c)` for each claim `i`, from
+    //    the novel-basis (= multilinear monomial) coefficients the commitment kept.
+    let coeffs = &state.coeffs[..];
     let mut lane_evals = Vec::with_capacity(claims.len());
     for (z, _) in claims {
-        let s_vec = self::lane_evals(n_words, |w| state.words[w].0, &z[6..]);
+        let s_vec = lane_evals_by(n_words, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..]))[0];
         t.absorb_ext(b"binpcs/lanes", &s_vec);
         lane_evals.push(s_vec);
     }
@@ -1785,20 +1931,11 @@ fn open_pre_and_post(
     // `W^(c) = phi_alpha(sum_i eta^i z^(i)_hi^c)`, the Möbius transpose of
     // `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` (`sum_(y >= c) eq(z, y) = z^c`), so that
     // `sum_y P(y) W(y) = <p, W^>` for `p` the committed polynomial's novel-basis (= multilinear
-    // monomial) coefficients. Each claim's factored monomial table (`<= 80 KiB`) streams into the one
-    // `w_table`.
-    let mut w_table = par::fill_vec(n_words, BinExt::ZERO, 4096, |_, _| {});
-    for ((z, _), &power) in claims.iter().zip(&eta_pows) {
-        StreamingEq::new_monomial(&z[6..]).accumulate_scaled(&mut w_table, power);
-    }
-    par::for_each_chunk_mut(&mut w_table, 4096, |_, chunk| {
-        for slot in chunk {
-            *slot = phi.apply(*slot);
-        }
-    });
-    let mut coeffs = par::map_range(n_words, 1 << 14, |i| state.words[i]);
-    mobius_gf64(&mut coeffs);
-    trace.lap(format_args!("open: {} claims' lanes, the ring-switching weight and the coefficients", claims.len()));
+    // monomial) coefficients. Each claim's factored monomial table (`<= 80 KiB`) streams into the
+    // weight block by block, in the pass of the first round's message ([`first_round`]).
+    let monos: Vec<(StreamingEq, BinExt)> =
+        claims.iter().zip(&eta_pows).map(|((z, _), &power)| (StreamingEq::new_monomial(&z[6..]), power)).collect();
+    trace.lap(format_args!("open: {} claims' lanes", claims.len()));
 
     // 2. One sum-check `<p, W^> = sigma` over the `word_vars` variables, lowest first, in coefficient
     //    form. Its first `total_folds` rounds also fold the code with the affine combiner
@@ -1806,12 +1943,22 @@ fn open_pre_and_post(
     //    round sends `(c0, c2)` and `(e0, e1)`, and the polynomial becomes
     //    `p_e + alpha p_o + beta low(Y p_o)` with one high coefficient past its `2^m` low ones. The
     //    prover then sends the final polynomial (`2^final_vars` low coefficients and the high one)
-    //    and the last `final_vars` rounds run on its low part.
+    //    and the last `final_vars` rounds run on its low part. Each round's fold and the next
+    //    round's message are one pass over the tables ([`fold_round`]); a message does not depend
+    //    on the code folds or the trees, only its place in the transcript does.
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = Subspaces::new(d0, params.word_vars + 1);
+    let total_folds = params.total_folds();
+    assert!(total_folds >= 1, "the opening folds at least once");
+    // `Y` is the coordinate of the step the fold lands on, on `2^m` coefficients, `m = word_vars - step - 1`.
+    let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
+    let mut scales = scales_at(0);
+    let (mut w_table, mut msg) = first_round(coeffs, &monos, &phi, &scales);
+    drop(monos);
+    trace.lap(format_args!("open: the ring-switching weight and the first message"));
     let mut claim = sigma;
     let mut sumcheck = Vec::with_capacity(params.word_vars);
-    let mut fold_terms = Vec::with_capacity(params.total_folds());
+    let mut fold_terms = Vec::with_capacity(total_folds);
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, MerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut canopies: Vec<Vec<Digest>> = Vec::with_capacity(if canopy_depth.is_some() { params.fold_schedule.len() } else { 0 });
@@ -1825,21 +1972,27 @@ fn open_pre_and_post(
         let stage_first = step;
         let mut stage_coins = Vec::with_capacity(k_fold);
         for _ in 0..k_fold {
-            // `Y` is the coordinate of the step the fold lands on, on `2^m` coefficients.
             let m = params.word_vars - step - 1;
-            let scales = subs.times_y_scales(step + 1, m);
-            let (msg, terms) = if step == 0 { coeff_round_gf64(&coeffs, &w_table, &scales) } else { coeff_round_ext(&p_cur, &w_table, Some(&scales)) };
-            sumcheck.push(msg);
-            fold_terms.push(terms);
-            let (alpha, beta) = fold_challenge(t, &mut claim, msg, terms);
+            let (c, e) = msg;
+            sumcheck.push(c);
+            fold_terms.push(e);
+            let (alpha, beta) = fold_challenge(t, &mut claim, c, e);
             stage_coins.push((alpha, beta));
             let top = if step == 0 { BinExt::from_gf64(coeffs[coeffs.len() - 1]) } else { p_cur[p_cur.len() - 1] };
             high ^= beta * top.mul_gf64(scales[m]);
-            if step == 0 {
-                (p_cur, w_table) = coeff_fold_gf64(&coeffs, &w_table, alpha, beta, &scales);
-                coeffs = Vec::new();
+            let next_scales = (step + 1 < total_folds).then(|| scales_at(step + 1));
+            let next = match &next_scales {
+                Some(next_scales) => NextRound::Fold(next_scales),
+                None if params.final_vars > 0 => NextRound::Tail,
+                None => NextRound::End,
+            };
+            (p_cur, w_table, msg) = if step == 0 {
+                fold_round(coeffs, &w_table, alpha, Some((beta, &scales)), next)
             } else {
-                (p_cur, w_table) = coeff_fold_ext(&p_cur, &w_table, alpha, Some((beta, &scales)));
+                fold_round(&p_cur, &w_table, alpha, Some((beta, &scales)), next)
+            };
+            if let Some(next_scales) = next_scales {
+                scales = next_scales;
             }
             step += 1;
         }
@@ -1869,11 +2022,12 @@ fn open_pre_and_post(
     let mut final_coeffs = p_cur.clone();
     final_coeffs.push(high);
     t.absorb_ext(b"binpcs/final", &final_coeffs);
-    for _ in 0..params.final_vars {
-        let (msg, _) = coeff_round_ext(&p_cur, &w_table, None);
-        sumcheck.push(msg);
-        let r = sumcheck_challenge(t, &mut claim, msg);
-        (p_cur, w_table) = coeff_fold_ext(&p_cur, &w_table, r, None);
+    for i in 0..params.final_vars {
+        let (c, _) = msg;
+        sumcheck.push(c);
+        let r = sumcheck_challenge(t, &mut claim, c);
+        let next = if i + 1 < params.final_vars { NextRound::Tail } else { NextRound::End };
+        (p_cur, w_table, msg) = fold_round(&p_cur, &w_table, r, None, next);
     }
     debug_assert_eq!(claim, p_cur[0] * w_table[0], "the sum-check ends at the folded polynomial and weight");
     drop((p_cur, w_table));
@@ -2346,6 +2500,58 @@ mod tests {
     /// `p_e + alpha p_o + beta low(Y p_o)` and the high coefficient, on the next step's domain, is
     /// the folded code.
     #[test]
+    fn fused_rounds_are_the_plain_rounds() {
+        // Tables of several fold blocks, so that the first `t` of a block reads other blocks' ends.
+        let mut rng = SplitMix64::new(0xF05E);
+        let m = 15usize;
+        let subs = Subspaces::new(m + 2, m + 1);
+        let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
+        let w0: Vec<BinExt> = (0..1usize << m).map(|_| rand_ext(&mut rng)).collect();
+        let message = |p: &[BinExt], w: &[BinExt], scales: Option<&[GF2_64]>| -> RoundMessage {
+            let mut out = ([BinExt::ZERO; 2], [BinExt::ZERO; 2]);
+            for x in 0..p.len() / 2 {
+                let (we, ws) = (w[2 * x], w[2 * x] ^ w[2 * x + 1]);
+                out.0[0] ^= p[2 * x] * ws;
+                out.0[1] ^= p[2 * x + 1] * we;
+                if let Some(scales) = scales {
+                    let t = times_y_odd_ext(p, x, scales);
+                    out.1[0] ^= t * ws;
+                    out.1[1] ^= t * we;
+                }
+            }
+            out
+        };
+        let plain_fold = |p: &[BinExt], w: &[BinExt], alpha: BinExt, fold: Option<(BinExt, &[GF2_64])>| -> (Vec<BinExt>, Vec<BinExt>) {
+            let h = p.len() / 2;
+            ((0..h).map(|x| BinExt::fold_at(p, x, alpha, fold)).collect(), (0..h).map(|x| w[2 * x] ^ w[2 * x + 1] ^ (alpha * w[2 * x])).collect())
+        };
+        let sc: Vec<Vec<GF2_64>> = (0..4).map(|step| subs.times_y_scales(step + 1, m - step - 1)).collect();
+        let lifted: Vec<BinExt> = coeffs.iter().map(|&c| BinExt::from_gf64(c)).collect();
+        let w0_lo: Vec<BinExt> = w0[..2 * FOLD_BLOCK].to_vec();
+        // The first round's message on the `GF2_64` coefficients, over one block of the weight
+        // (`t` read from the whole table).
+        let mut want = message(&lifted, &w0, Some(&sc[0]));
+        let rest = coeff_message_gf64(&coeffs, FOLD_BLOCK, &w0[2 * FOLD_BLOCK..], &sc[0]);
+        want = xor_messages(want, rest);
+        assert_eq!(coeff_message_gf64(&coeffs, 0, &w0_lo, &sc[0]), want);
+        let (a0, b0) = (rand_ext(&mut rng), rand_ext(&mut rng));
+        let (p1, w1, msg1) = fold_round(&coeffs, &w0, a0, Some((b0, &sc[0])), NextRound::Fold(&sc[1]));
+        let (q1, v1) = plain_fold(&lifted, &w0, a0, Some((b0, &sc[0])));
+        assert!(p1 == q1 && w1 == v1);
+        assert_eq!(msg1, message(&q1, &v1, Some(&sc[1])));
+        let (a1, b1) = (rand_ext(&mut rng), rand_ext(&mut rng));
+        let (p2, w2, msg2) = fold_round(&p1, &w1, a1, Some((b1, &sc[1])), NextRound::Fold(&sc[2]));
+        let (q2, v2) = plain_fold(&q1, &v1, a1, Some((b1, &sc[1])));
+        assert!(p2 == q2 && w2 == v2);
+        assert_eq!(msg2, message(&q2, &v2, Some(&sc[2])));
+        let r = rand_ext(&mut rng);
+        let (p3, w3, msg3) = fold_round(&p2, &w2, r, None, NextRound::Tail);
+        let (q3, v3) = plain_fold(&q2, &v2, r, None);
+        assert!(p3 == q3 && w3 == v3);
+        assert_eq!(msg3, message(&q3, &v3, None));
+    }
+
+    #[test]
     fn coefficient_fold_is_the_code_fold() {
         let mut rng = SplitMix64::new(0xC0F0);
         let (m, r) = (8usize, 2usize);
@@ -2358,7 +2564,7 @@ mod tests {
         let w = vec![BinExt::ZERO; 1 << m];
         let (alpha, beta) = (rand_ext(&mut rng), rand_ext(&mut rng));
         let scales = subs.times_y_scales(1, m - 1);
-        let (p1, _) = coeff_fold_gf64(&coeffs, &w, alpha, beta, &scales);
+        let (p1, _, _) = fold_round(&coeffs, &w, alpha, Some((beta, &scales)), NextRound::End);
         let high = beta * BinExt::from_gf64(coeffs[(1 << m) - 1]).mul_gf64(scales[m - 1]);
         let folded = fold_code(Code::Base(&code0), 0, &[(alpha, beta)], &subs);
         // The step-1 code of `p1 + high X_(2^(m-1))`: the final-codeword transform, at a shape whose
@@ -2531,7 +2737,7 @@ mod tests {
         code0[bad_fiber * f0 + 1] ^= GF2_64(1);
         let tree0 = crate::merkle::tree_of_gf64_fibers(&code0, f0);
         let comm = BinCommitment { root: tree0.root() };
-        let state = BinProverState { params: params.clone(), commitment: comm.clone(), words: honest.words.clone(), code0, tree0 };
+        let state = BinProverState { params: params.clone(), commitment: comm.clone(), coeffs: honest.coeffs.clone(), code0, tree0 };
         let z: Vec<BinExt> = (0..16).map(|_| rand_ext(&mut rng)).collect();
         let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
         let (mut hit, mut missed) = (0, 0);
