@@ -180,3 +180,187 @@ to every main-tree module that would import Mathlib, and the 7 GB applies to eve
   agrees with a member — not yet stated; it needs a Lean model of the additive-FFT fold in the novel
   basis first.
 * (4): `merkleCollision` as a collision of the leaf and node hashes reached by `rootFromOpening`.
+
+## 6. What remains, for the next prover
+
+The goal: make `CWYZ26_AffineBaseFoldSound` (`dsig-v2/lean/Dsig/Spine/Batch.lean:1279`), the unproved
+hypothesis of `verify_opening_sound` (`dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean:856`), follow from the
+paper's Theorem 4.10 alone, with the code-specific parts proved. Rules that bind any work here: no
+`sorry`, no new axioms, no `native_decide`. Read every new statement for vacuity: give a satisfiable
+instance, and a "tooth", meaning an instance where the conclusion actually rules something out. Do not
+weaken the existing hypothesis; add stronger theorems beside it. Do not change `verify` or anything it
+calls, because a program is written against them. Main-tree builds run on bb2 in
+`/tmp/dww-shared/dsig-v2/lean` (Lean v4.37.0-rc2, no Mathlib) under the lock `bb2-shared-build`,
+through `swarm-build`. A step is done only when the whole default target builds. Lock new files with
+`python3 scripts/check_lean_spec_lock.py --lock <path>`, then run `--check`. Each module ends with
+`#assert_std_axioms`, which allows only `propext`, `Classical.choice` and `Quot.sound`.
+
+Order I would take: **(4), then (3), then the bridge, then (2)**. (4) is the easiest and (2) the
+hardest by far. (4) and (3) are about our code, need no Mathlib, and do not depend on the toolchain
+choice below.
+
+### Need (4): Merkle binding as an explicit collision (easiest; main tree)
+
+Definitions, all in `Dsig/Spine/BinPcsVerify.lean`: `hashLeafGf` / `hashLeafExt` / `hashNode` (427–429),
+`climbOne` (432), `climb` (437), `climbAll` (446), `increasing` (452), `rootFromOpening` (457).
+
+What to prove:
+
+* **Path lemma.** If `rootFromOpening h leaves sibs = some root` and `(i, d) ∈ leaves`, then some list
+  `path` of `h` siblings gives `pathRoot i d path = root`. Here `pathRoot` hashes upward with
+  `hashNode cur s` at even nodes and `hashNode s cur` at odd ones. The proof runs by induction on
+  `climb`: each `(n, d)` in a level reaches some `(n / 2, d')` in the next level. A second fact is
+  needed: `climb` keeps strictly increasing indices strictly increasing. With it, the top level,
+  where every index is `1`, is a single element, so the element reached is the `headD` that
+  `rootFromOpening` returns. Note that the code takes `headD` without checking that the level is a
+  singleton.
+* **Binding.** Take two paths at the same index with the same root, and start values that differ:
+  either distinct leaf data with the same leaf hash, or distinct leaf hashes. Then some level has two
+  distinct input pairs `(l, r) ≠ (l', r')` with `hashNode l r = hashNode l' r'`, or the leaf-hash
+  collision itself. State the conclusion as an `∃` produced by the theorem: a structure carrying the
+  two inputs, a proof that they differ and a proof that the outputs are equal.
+* **Tree form.** Define `nodeHash leaf : Nat → Nat → Bytes` by
+  `nodeHash (t+1) i = hashNode (nodeHash t (2i)) (nodeHash t (2i+1))`, and the tree root of a committed
+  word `W` as `nodeHash h 0`. Then: every opening of that root at index `i` either opens `W`'s fiber
+  at `i` or yields a collision as above.
+* **Do not** replace `merkleCollision : Prop` by "no collision exists". For a 50-byte hash that is
+  false by pigeonhole, which would make the theorem vacuous. The replacement is the disjunction
+  "opens the committed word, or here is a collision built from this proof and this tree". Threading
+  that into `CWYZ26_AffineBaseFoldSound` means its `¬ merkleCollision →` premise becomes a third
+  disjunct of clause (a). That changes `Batch.lean`'s definition and needs the coordinator's word, so
+  add a new statement beside it instead.
+* Start from panzk's `qrun_iff_rootFromOpening` (`panzk/lean/PanZk/Zkvm/SemVmQueryPhase.lean:1713`),
+  which ties a one-queue form to the same `rootFromOpening`.
+* Check: tooth = two concrete openings (small `h`) with different leaves, and the extracted pair is
+  distinct. Satisfiable = the honest opening of `nodeHash` has no collision disjunct forced.
+
+### Need (3): the additive-domain fold (main tree)
+
+Definitions, all in `Dsig/Spine/BinPcsVerify.lean`: `twBasesGo` / `twBases` (365, 373), `twiddle` (377),
+`point` (381), `bitRev` (384), `fcLayer` (387), `finalCodeword` (398), `foldPair` (408),
+`foldFiberGo` / `foldFiber` (411, 422). The Rust reference is `crates/dsig-binfield/src/pcs.rs` with
+`Subspaces` (495), `times_y_ext` (719) and `fold_code`. Start from these field lemmas in
+`Dsig/Spine/BinPcsVerifyEval.lean`: `mulG_eq` (532), `ofLimb0_mul` (540), `ofLimb0_add` (546), and from
+`add_self` / `neg_eq` in `BinPcsVerify.lean` (721–731).
+
+The mathematics, worked out but not yet in Lean:
+
+* Step `s` has twiddle basis `tw_s = twBases[s]`, and the next unnormalized basis is
+  `b_{s+1,i} = tw_{s,i}^2 + tw_{s,i}`. Put `a_s = b_{s+1,0} = tw_{s,0}^2 + tw_{s,0}` and
+  `q_s(x) = (x^2 + x) · a_s⁻¹`.
+* Then `q_s(point s (2j + b)) = point (s+1) j` for `b ∈ {0,1}`. This needs Frobenius additivity in
+  `GF2_64` (`(x+y)^2 = x^2 + y^2`), `a_s ≠ 0` and `tw_s ≠ []`.
+* State `a_s ≠ 0` as a hypothesis on the bases, then discharge it per shipped `d0` by kernel
+  evaluation. Check first that `decide +kernel` copes with the `GF2_64` inverse; otherwise prove
+  GF(2)-linear independence carries from step to step.
+* Novel-basis evaluation:
+  `novelEval s 0 c x = c 0` and
+  `novelEval s (m+1) c x = novelEval (s+1) m (c ∘ (2·)) (q_s x) + x · novelEval (s+1) m (c ∘ (2·+1)) (q_s x)`.
+  A polynomial of degree `≤ 2^m` is `m+1` variables with `c i = 0` for `i > 2^m`.
+  `finalCodeword` pads the `2^finalVars + 1` sent coefficients to `2^(finalVars+1)` in exactly this
+  way.
+* Statement **(b)**, the fold step:
+  `foldPair (w (2j)) (w (2j+1)) (twiddle tws s j) (point tws (s+1) j) α β = P_e(y) + (α + β y) P_o(y)`
+  with `y = point (s+1) j`, whenever `w t = novelEval s (m+1) c (point s t)` on that pair. This is
+  algebra: `lo + hi = P_o(y)` and `lo + x(lo + hi) = P_e(y)`.
+  Define the coefficients of `Y·p` recursively: the even part is `a_s ·` (`Y·p_odd` at step `s+1`),
+  the odd part is `p_even + p_odd`. This is the Rust `times_y`, and it is optional to prove it equals
+  the closed form there. Then the folded polynomial is `p_e + α p_o + β (Y p_o)`, of degree
+  `≤ 2^(m-1)`.
+* Statement **(c)**: `foldFiber tws fc q k s` (the fiber of `w` at `q`) equals the `k`-fold polynomial
+  evaluated at `point (s+k) q`. The proof is by induction on `foldFiberGo`; pair `u` at local step
+  `loc` is global index `(q <<< (k-1-loc)) + u`.
+* Statement **(a)**: `(finalCodeword r tws fc).getD i zero = novelEval T (finalVars+1) fc (point T i)`
+  for `i < 2^dF`, where `T = totalFolds`. Invariant after the layers `vars-1 … s`: block `B` of size
+  `2^(dF-s)` holds, at position `t`, the evaluation at `point (T+s) t` of the polynomial with
+  coefficients `i ↦ fc (bitRev B s + 2^s i)`. It uses `bitRev (2B) (s+1) = bitRev B s` and
+  `bitRev (2B+1) (s+1) = bitRev B s + 2^s`, and `d0 - T = dF`.
+* Soundness direction, true pointwise: if `w` agrees with `P`'s codeword on pair `j`, the fold agrees
+  with the fold of `P` at `y`. If it disagrees, the fold still agrees for at most `|E|` of the `|E|^2`
+  pairs `(α, β)` (one line `α + β y = const`). Pulling agreement back over many points is exactly
+  Theorem 4.10, so it belongs to need (2), not here.
+* Check: (b) and (c) at one concrete small polynomial by evaluation (tooth: a perturbed symbol breaks
+  the equality). Run `#assert_std_axioms` on all of them.
+
+### The bridge into the main tree (medium; blocked on a decision)
+
+What is needed: a theorem in the main tree whose only proximity hypothesis is
+`DsigProximity.CWYZ26_Thm4_10` (`dsig-v2/lean-proximity/DsigProximity/Remaining.lean:134`, over the
+paper's `Exceptional` / `Admissible` at lines 123 / 118) transported to Dsig's types, plus the proved
+list bound `card_le_listBound` (`DsigProximity/JohnsonList.lean`). It is built in three pieces:
+
+* a Mathlib `Field` on `BinExt320` from Dsig's `LawfulField`; Dsig already builds its own
+  `Field BinExt320` by `fieldOfLawfulField` (`Dsig/Crypto/PadsInterpolation.lean:705`);
+* `UniPoly.evalCoeffs = Polynomial.eval` of the coefficient list;
+* the restatement of `CWYZ26_AffineBaseFoldSound`'s two clauses in Mathlib terms, which then also
+  needs the full BaseFold query-phase argument on top of (3) and (4): goodFib = fibers whose
+  trajectory is fold-consistent at every stage, and backward induction through Theorem 4.10 per level
+  down to a level-0 list member. `fiber_queries_agreement_le` (`Batch.lean:347`) is the final counting
+  step, and `CWYZ26_honest_branch` (`BinPcsVerifySound.lean:361`) shows the form of an instance.
+
+Two routes:
+
+* **Transfer in `lean-real`** (recommended). It already requires both `Dsig` and Mathlib.
+* **A shared interface** that both sides instantiate: the same translation work, plus a second
+  statement to keep in sync.
+
+The main tree taking Mathlib is not recommended: Dsig's `Field` and ring classes collide with
+Mathlib's names, every tree grows by about 7 GB, and the toolchain would move in lockstep with
+Mathlib releases.
+
+**Blocker:** `lean-real` and the main tree are on v4.37.0-rc2, while cslib-frontier is on v4.36.0.
+There are two ways out: vendor the 35 modules `lean-proximity` uses (30 cslib-frontier, 5 cslib,
+Apache-2.0) into `lean-real` and port them, or wait for cslib-frontier's v4.37 release. **That choice
+is ember's and is not yet made.**
+
+Build numbers on bb2, as measured in Section 4 (one run each, box shared with other lanes):
+
+| Step | Wall time | Other |
+|---|---|---|
+| Mathlib cache restore into a new tree | 2 min | `.lake` 7.7 GB |
+| `lean-proximity` first build: 5,087 jobs, 31 compiled | 24 s | 2.9 GB peak RSS |
+| Rebuild of its three modules | 6 s | |
+| Re-elaborating the 35 upstream modules from source | 115 s | |
+| Loading the package | 3 s | 2.9 GB RSS |
+
+The coordinator's independent rebuild: 5,092 jobs; `card_le_listBound` and `card_close_pairs_le`
+print only the standard axioms.
+
+Starting points for the bridge:
+
+* `lean-real/DsigReal/ReedSolomon.lean`: `johnson` (100) and the `BCIKS20_Thm4_1` statement (215).
+* cslib-frontier `Cslib.Code.card_mul_sub_le_of_le_card_of_card_inter_le` and
+  `exists_correlatedAgreement_line_johnson`, both already used in `lean-proximity`.
+
+### Need (2): `[CWYZ26]` Theorem 4.10 (hardest; Mathlib)
+
+The statement is `DsigProximity.CWYZ26_Thm4_10` (`Remaining.lean:134`): mutual correlated agreement
+of the affine combiner `A + (α + βY)B` with one-point agreement loss and bound (4.13), at
+`levelBound`. `row24_level1` (143) shows that its hypothesis is met at a real level. It is
+unformalized anywhere.
+
+The paper's proof (Lemmas 4.2, 4.3, 4.5, 4.7) needs four pieces of machinery that no library has:
+
+* dimension and degree of algebraic sets;
+* Bézout for a hyperplane section;
+* image closures of rational maps;
+* Hensel lifting with degree bounds.
+
+Starting points:
+
+* cslib-frontier `Foundations/Data/Code/ProximityGap/Johnson/*`: BCIKS20 line and curve CA in the
+  Johnson regime, any characteristic, with Guruswami–Sudan interpolation, the separable contraction
+  `S(Z, X, Y^mu)` and Hensel-style lifting for the line case (`Lift.lean`, `Recurrence.lean`).
+  `lean-proximity`'s `card_close_pairs_le` is the CA (not MCA) consequence for our combiner.
+* minidregg's Selvage `ProximityGapUDTight.lean` (`~/dev/minidregg/Selvage/`): bivariate degree
+  bounds (`ZDegLE.*`), the Berlekamp–Welch solution (`exists_bw_solution`, `bw_specialize`,
+  `bw_quotient_at`). It covers unique decoding only.
+
+The gap from `card_close_pairs_le` to Theorem 4.10 has three parts:
+
+* mutual agreement, on the close polynomial's own agreement set rather than on some set;
+* exact degrees: `≤ d` and `≤ d-1`, not one higher;
+* the error: `l_B/q + O(n^2)/q^2`, not `J/q`.
+
+Check: build in `lean-proximity`, print the axioms, and specialize to `row24_level1` so the
+hypothesis is shown satisfiable.
