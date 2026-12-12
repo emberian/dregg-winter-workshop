@@ -575,3 +575,104 @@ The `sem_vm` targets are small (an arena of about `2^13` words, `2^10` Keccak re
 link's time is its row side and, in hiding mode, the lane phase and the linear sum-check over the
 whole table. These changes did not touch either, so the hiding links' release times stay within
 the run's noise.
+
+## 10. Ports as rows (2026-12-12)
+
+**What changed.** The row side ran one sum-check per host over its lanes and ended with one value
+per port and column: a host of `P` ports sent `P (1 + C + 2d)` field elements, and its verifier
+did a row summand, a claim and a weight per port. Now a *row* is one port of one lane, the row
+sum-check runs over `port_vars + lane_vars` variables, and it ends with one value per column:
+`1 + C + 2d` elements a host. The pointer segment was already indexed by `(lane, port)`, so its
+claims became point claims at the row point. The host's became *gathers*: the row column `en`
+at `(pi, rho)` is `sum_{p < P} eq(pi, p) Host~(en_word_p, rho)`, a linear claim on the host whose
+weights are the public port list, and likewise each coordinate. The claim batch of the link takes
+a weight per claim (`Weight`: a point, as before, or a `Gather`); the other links' claims are
+points and their proofs are byte-identical.
+
+A host of `P` ports has `2^port_vars` rows a lane. A row of no port has `en = 0` and no
+coordinates (the gather has no term for it), and it holds no pointer: its pointer word is zero,
+which is what `sem_vm`'s tiled layout commits there (`Axis::zero(pv, ports)`), so nothing more is
+committed. The mirror check then reads a port's chunk against `pi` and the chunk of a row of no
+port against zero, and the target's `pi` term is weighted by `live = sum_{p < P} eq(tau[..pv], p)`.
+
+Coins: one row point `tau_k` over the port and lane variables, one weight `mu_k` and `d` mirror
+weights `alpha` per host (`P + P d` before). Label `pointer-link/v4`; `HostLinkProof` carries
+`en`, `coords[C]`, `chunk[d]`, `mirror[d]`. The hiding link (`pointer_link_zk.rs`) is unchanged.
+
+**Lean** (`Dsig.Piop.PointerLinkRows`, new; `PointerLinkBatch`, `PointerLinkRust` changed).
+
+* `mle_portRows`: the gather. `mle_gather`: the weight `Gather::eval` computes.
+* `rows_lookup_rejects`: an enabled port that misreads makes the lookup defect over rows vanish
+  on at most `(6 + C + pv_k + m_k + K) / |S|` of the coins; `lookup_link_rejects` with one slot
+  per host. The `P` of the old bound (one `mu` per port) is `pv_k + K`.
+* `rows_onehot_rejects`: a chunk of a port that is not one-hot makes the batched mirror defect
+  vanish on at most `(2 w_i + pv + m + d) / |S|`; the old bound had `P d` where this has `d`.
+  It stands on `batched_defect_rejects` (`PointerLinkBatch`), the last two stages of
+  `batched_onehot_rejects` for any per-row defect, since a row of no port has another defect
+  (`rowMirror`). `rows_mirror_complete`, `rows_lookup_complete`: completeness.
+* `PointerLinkRust.rowSummandRs`, `rowTargetRs`, `row_identity`: the Rust forms of one row, the
+  target with `live`, and the identity `sum - target = (A - access) + lambda2 (R - rv) + lambda O`
+  with `O` the batched `rowMirror`; `live_weight` is the hypothesis `hlive` of `row_identity` as
+  `row_target` computes it.
+* Teeth: `rowsDefect_ignores_padding` (a row of no port is not read, so `p0 < P` carries weight),
+  `padding_row_needs_the_live_weight` (the zero chunk fails against `pi`),
+  `rows_instance_rejects` / `rows_instance_complete` (three ports, two lanes, `GF(2)`).
+
+Not proved: the composition into one statement about `PointerLinkCo::verify` (as before this
+change: the pieces are `lambda_separation`, the two rejections, `sumcheck_sound` and
+`claim_batch_sound`, and the gathered claim is an instance of `ClaimBatch.LinClaim` by
+`mle_portRows`, which is stated on `Nat`-indexed tables and not bridged to `ClaimBatch`'s).
+
+**Tests** (`pointer_link::tests`, 18). The fixture's first host has three ports in four port
+slots. New: `a_row_of_no_port_must_hold_no_pointer`;
+`finals_that_cancel_in_the_row_summand_are_caught_by_the_host_batch`;
+`a_gather_is_the_row_columns_extension_and_a_false_one_is_refused` (the gather against the
+definition of a row column, the verifier's weight against the weight table, and a false gather
+refused by the batch); `a_gathers_weight_is_its_tables_extension`. Each refusal with its check
+switched off (hbox, the tests under one mutation of the verifier at a time):
+
+| mutation | tests that then fail |
+|---|---|
+| mirror term off | `a_row_of_no_port_must_hold_no_pointer`, `pointers_that_are_not_one_hot_are_rejected`, `a_weight_three_pointer_that_passes_the_lookup_fails_the_mirror` |
+| target without `live` | the honest proofs (5 tests): the weight is needed for completeness |
+| claim batch's final check off | `a_gather_is_..._a_false_one_is_refused`, `finals_that_cancel_...` |
+| index final check off | the wrong value, wrong address, out-of-range, parts and records tests (5) |
+| gather without `eq(pi, p)` | the gather's definition test and the honest proofs (7) |
+| row final check off | row of no port, one-hot, weight-three, coin order (4) |
+
+**Measured** on the `BinPcs` verifier program (`sem_vm::query_tests::query_phase_measure`; hbox,
+i9-12900, 8 threads, release, `-C target-cpu=native`; counts from a `dsig-field/opcount` build,
+one run, deterministic). Verifying the program's own proof:
+
+| shape | proof bytes | `GF(2^320)` products | permutations | arena link bytes |
+|---|---|---|---|---|
+| `vp_c13` | 1,012,781 → 474,469 | 1,017,063 → 598,004 | 41,548 → 30,387 | 597,428 → 60,412 |
+| `vp_c17` | 1,431,585 → 647,241 | 1,387,115 → 767,560 | 54,949 → 38,463 | 863,588 → 80,324 |
+| `vp_c22` | 1,815,893 → 710,299 | 1,747,737 → 855,038 | 73,546 → 50,079 | 1,197,468 → 93,884 |
+| `vp_c27` | 1,997,245 → 754,953 | 1,961,120 → 951,549 | 80,604 → 54,248 | 1,346,868 → 107,196 |
+
+The prover, same machine and build without `opcount`, before and after binaries alternating in
+one session under the bench lock, load 0.78 at the start, 5 runs each, median (min):
+
+| shape | prove ms | verify ms |
+|---|---|---|
+| `vp_c22` | 1,618 (1,613) → 1,491 (1,485) | 38.8 → 20.8 |
+| `vp_c27` | 2,056 (2,035) → 1,796 (1,744) | 43.4 → 23.1 |
+
+The prover's field products rose (whole prover, `opcount` build: `vp_c22` 154.1M → 163.1M,
+`vp_c27` 188.5M → 206.0M, `vp_c17` 93.8M → 96.0M, `vp_c13` unchanged): ports padded to a power of
+two, and `port_vars` more rounds of degree `d + 2`. Its time fell, because a host's row sum-check
+runs over `2 + C + 2d` long tables where it ran over `1 + P (1 + C + 2d)` short ones. The arena
+link at `vp_c22` (`DSIG_SLAB_TRACE=1`, one run each, load 0.61): 391 → 248 ms, of which row
+sum-checks 202 → 71 ms, row tables 32 → 37 ms, row batches 142 → 124 ms. Per host, every row
+sum-check above a millisecond is faster (the largest, 31.6 → 6.4 ms); the hosts of one lane go
+from 0.1-0.2 ms to 0.5 ms. (The prover's permutation count moves both ways with the transcript,
+`vp_c17` 7.6M → 3.5M and `vp_c22` 3.9M → 7.3M; the opening searches a proof-of-work nonce,
+`find_pow_nonce`. I did not separate that search from the rest.)
+
+**Against the prediction** (`structure.md` section 2: after ports as rows `vp_c22` should verify
+in about 0.83M products and 59k permutations with a proof of about 0.7 MB): 855,038 products
+(3% over), 50,079 permutations (15% under), 710,299 B.
+
+Not done: the same change for the adjacent and static links (values per port and column) and
+for the permutations in place (25 values per port and boundary); the hiding link.

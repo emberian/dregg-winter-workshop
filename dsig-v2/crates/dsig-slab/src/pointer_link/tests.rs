@@ -7,8 +7,9 @@ use crate::{SlabOpening, SlabProver, SlabVerifier};
 const TARGET: BinTarget = BinTarget::Qrom128;
 const W: usize = 8;
 
-/// Host `a`: 8 lanes of 8 words, ports at words (0,1,2) and (3,4,5). Host `b`: one lane of 4
-/// words, port at (0,1,2), like a single-row entry segment.
+/// Host `a`: 8 lanes of 16 words, ports at words (0,1,2), (3,4,5) and (6,7,8): three ports in
+/// four port slots, so every lane has a row of no port. Host `b`: one lane of 4 words, port at
+/// (0,1,2), like a single-row entry segment.
 struct Fixture {
     layout: Layout,
     co: PointerLinkCo,
@@ -16,18 +17,15 @@ struct Fixture {
 }
 
 fn fixture(seed: u8) -> Fixture {
-    let layout = Layout::new(&[("arena", 6 + W), ("ha", 3 + 9), ("pa", 3 + 6 + 1), ("hb", 8), ("pb", 6)]).unwrap();
+    let layout = Layout::new(&[("arena", 6 + W), ("ha", 3 + 10), ("pa", 3 + 6 + 2), ("hb", 8), ("pb", 6)]).unwrap();
     let id = |n: &str| layout.id(n).unwrap();
     let hosts = vec![
         LinkHost {
             seg: id("ha"),
             lane_vars: 3,
-            stride_vars: 9,
+            stride_vars: 10,
             ptr_seg: id("pa"),
-            ports: vec![
-                LinkPort::indexed(0, 1, 2),
-                LinkPort::indexed(3, 4, 5),
-            ],
+            ports: vec![LinkPort::indexed(0, 1, 2), LinkPort::indexed(3, 4, 5), LinkPort::indexed(6, 7, 8)],
         },
         LinkHost { seg: id("hb"), lane_vars: 0, stride_vars: 8, ptr_seg: id("pb"), ports: vec![LinkPort::indexed(0, 1, 2)] },
     ];
@@ -118,7 +116,7 @@ fn honest_lookups_verify_and_the_proof_round_trips() {
 #[test]
 fn a_wrong_value_on_an_enabled_port_is_rejected() {
     let f = fixture(2);
-    for (h, lane, p) in [(0usize, 0usize, 0usize), (0, 7, 0), (0, 2, 1), (1, 0, 0)] {
+    for (h, lane, p) in [(0usize, 0usize, 0usize), (0, 7, 0), (0, 2, 1), (0, 1, 2), (0, 5, 2), (1, 0, 0)] {
         assert!(enabled(&f, h, lane, p));
         let mut words = f.words.clone();
         words[host_word(&f, h, lane, f.co.hosts[h].ports[p].val_words[0])] ^= 1 << 37;
@@ -218,14 +216,158 @@ fn a_tampered_proof_is_rejected() {
     bad.hosts[1].access ^= one;
     assert!(verify(&f, &bad, &opening).is_err(), "shares moved between hosts");
     let mut bad = proof.clone();
-    bad.hosts[0].coords[2] ^= one;
+    bad.hosts[0].coords[1] ^= one;
+    assert!(verify(&f, &bad, &opening).is_err());
+    let mut bad = proof.clone();
+    bad.hosts[0].en ^= one;
     assert!(verify(&f, &bad, &opening).is_err());
     let mut bad = proof.clone();
     bad.hosts[1].ptr_batch.value ^= one;
     assert!(verify(&f, &bad, &opening).is_err());
     let mut bad = proof;
-    bad.hosts[0].mirror[3] ^= one;
+    bad.hosts[0].mirror[1] ^= one;
     assert!(verify(&f, &bad, &opening).is_err());
+}
+
+/// A row of no port holds no pointer. Host `a` has three ports in four slots: the fourth pointer
+/// word of a lane is zero in an honest table, and any pointer written there, a one-hot one
+/// included, fails the mirror term (its chunks are checked against zero, not against `pi`).
+#[test]
+fn a_row_of_no_port_must_hold_no_pointer() {
+    let f = fixture(8);
+    assert_eq!(f.co.hosts[0].port_vars(), 2);
+    for lane in 0..8 {
+        assert_eq!(f.words[ptr_word(&f, 0, lane, 3)], 0, "`fill_pointers` leaves the row of no port empty");
+    }
+    for (lane, sigma) in [(0usize, 0usize), (5, 0x5a), (7, 255)] {
+        let mut words = f.words.clone();
+        words[ptr_word(&f, 0, lane, 3)] = PointerLinkCo::encode_pointer(f.co.widths(), sigma);
+        let err = check(&f, words).unwrap_err();
+        assert!(err.contains("RowFinal"), "lane {lane}: {err}");
+    }
+    // One bit of one chunk is enough.
+    let mut words = f.words.clone();
+    words[ptr_word(&f, 0, 2, 3)] = 1;
+    assert!(check(&f, words).unwrap_err().contains("RowFinal"));
+}
+
+/// The row check sees a row's coordinates only through `sum_c gamma_c coord_c`: finals moved
+/// along its kernel pass it, and are caught by the host's claim batch, where each is a gather
+/// of the ports' words.
+#[test]
+fn finals_that_cancel_in_the_row_summand_are_caught_by_the_host_batch() {
+    let f = fixture(9);
+    let table = Bits { layout: &f.layout, words: &f.words };
+    let mut t = BinTranscript::new(b"gather");
+    let (proof, _) = f.co.prove(&table, &mut XofRng::from_seed([3; 32]), &mut t).unwrap();
+    let mut tv = BinTranscript::new(b"gather");
+    assert!(f.co.verify(&f.layout, &proof, &mut tv).is_ok());
+    let gamma = f.co.bind(&f.layout, &mut BinTranscript::new(b"gather")).unwrap().gamma;
+    for k in 0..2 {
+        let mut bad = proof.clone();
+        bad.hosts[k].coords[0] ^= gamma[1];
+        bad.hosts[k].coords[1] ^= gamma[0];
+        let mut tv = BinTranscript::new(b"gather");
+        assert_eq!(f.co.verify(&f.layout, &bad, &mut tv), Err(PointerLinkError::BatchFinal), "host {k}");
+    }
+}
+
+/// The gather against its definition, for every row column of both hosts at a random row point:
+/// the column of rows `port | lane << port_vars` (zero on a row of no port), extended at
+/// `(pi, rho)`, is the gather's weight table against the host at `rho`; the weight the verifier
+/// computes is that table's extension; and a gather whose value is off by one is refused by the
+/// claim batch.
+#[test]
+fn a_gather_is_the_row_columns_extension_and_a_false_one_is_refused() {
+    use dsig_binfield::poly::mle_eval;
+    let f = fixture(10);
+    let table = Bits { layout: &f.layout, words: &f.words };
+    let mut t = BinTranscript::new(b"gather-definition");
+    let coins = f.co.bind(&f.layout, &mut t).unwrap();
+    let eq_b = eq_table(&coins.tau_b);
+    let r = t.challenge_exts(W);
+    for (k, h) in f.co.hosts.iter().enumerate() {
+        let (pv, lane_words) = (h.port_vars(), 1usize << (h.stride_vars - 6));
+        let host = table.segment(h.seg);
+        let point = t.challenge_exts(h.row_vars());
+        // The row columns by definition: `en`, then the compressed value and address.
+        let column = |word: &dyn Fn(&LinkPort) -> usize, bit0: bool| -> BinExt {
+            let col: Vec<BinExt> = (0..1usize << h.row_vars())
+                .map(|x| match h.ports.get(x & ((1 << pv) - 1)) {
+                    Some(port) => {
+                        let v = host[(x >> pv) * lane_words + word(port)];
+                        if bit0 { BinExt::from_bit(v & 1 == 1) } else { compress(&eq_b, v) }
+                    }
+                    None => BinExt::ZERO,
+                })
+                .collect();
+            mle_eval(&col, &point)
+        };
+        let hp = HostLinkProof {
+            access: BinExt::ZERO,
+            rv: BinExt::ZERO,
+            row_rounds: vec![],
+            en: column(&|p| p.en_word, true),
+            coords: vec![column(&|p| p.val_words[0], false), column(&|p| p.addr_word.unwrap(), false)],
+            chunk: vec![BinExt::ZERO; f.co.widths().len()],
+            mirror: vec![BinExt::ZERO; f.co.widths().len()],
+            host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
+            ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
+        };
+        let (mut host_g, _) = f.co.row_claims(&coins, k, &r, &point, &hp);
+        let m = fold_shared(host, host_g.vars, host_g.lo, &host_g.shared);
+        let x = t.challenge_exts(host_g.vars - host_g.shared.len());
+        for (c, (l, v)) in host_g.claims.iter().enumerate() {
+            assert_eq!(l.terms.len(), h.ports.len(), "one term per port");
+            let mut w = vec![BinExt::ZERO; m.len()];
+            l.add_to(BinExt::ONE, &mut w);
+            let got = w.iter().zip(&m).fold(BinExt::ZERO, |acc, (&a, &b)| acc ^ (a * b));
+            assert_eq!(got, *v, "host {k} column {c}: the gather is the row column at the row point");
+            assert_eq!(l.eval(&x, &mut HashMap::new()), mle_eval(&w, &x), "host {k} column {c}: the verifier's weight");
+        }
+        // The batch accepts the true gathers and returns a true claim on the table.
+        let prove_and_verify = |g: &SegClaims<BinExt, Gather>| {
+            let mut tp = BinTranscript::new(b"gather-batch");
+            let (b, claim) = PointerLinkCo::prove_batch(&table, g, None, &mut tp);
+            let mut tv = BinTranscript::new(b"gather-batch");
+            (PointerLinkCo::verify_batch(&f.layout, g, &b, &mut tv), claim)
+        };
+        let (got, claim) = prove_and_verify(&host_g);
+        assert_eq!(got, Ok(claim.clone()));
+        assert_eq!(mle_eval(&bits_of(&f.words, f.layout.bit_vars()), &claim.0), claim.1, "the reduced claim is true of the table");
+        // One gather off by one: refused.
+        for c in 0..host_g.claims.len() {
+            host_g.claims[c].1 ^= BinExt::ONE;
+            assert_eq!(prove_and_verify(&host_g).0, Err(PointerLinkError::BatchFinal), "host {k} column {c}");
+            host_g.claims[c].1 ^= BinExt::ONE;
+        }
+    }
+}
+
+/// The table's bits as field elements, padded to `2^vars`.
+fn bits_of(words: &[u64], vars: usize) -> Vec<BinExt> {
+    let mut bits: Vec<BinExt> = words.iter().flat_map(|w| (0..64).map(move |b| BinExt::from_bit((w >> b) & 1 == 1))).collect();
+    bits.resize(1 << vars, BinExt::ZERO);
+    bits
+}
+
+/// Both ways [`Gather::eval`] computes a weight (a term's `eq` product, an entry of the `eq`
+/// table) against the weight's table, for gathers of few and of many terms.
+#[test]
+fn a_gathers_weight_is_its_tables_extension() {
+    use dsig_binfield::poly::mle_eval;
+    let mut t = BinTranscript::new(b"gather-eval");
+    let mut rng = XofRng::from_seed([11; 32]);
+    for (k, hv, terms) in [(6usize, 3usize, 1usize), (6, 3, 2), (6, 3, 3), (6, 4, 4), (6, 4, 5), (2, 5, 30), (0, 4, 16), (6, 0, 1)] {
+        let g = Gather {
+            low: t.challenge_exts(k),
+            terms: (0..terms).map(|_| (t.challenge_ext(), rng.next_u64() as usize & ((1 << hv) - 1))).collect(),
+        };
+        let mut w = vec![BinExt::ZERO; 1 << (k + hv)];
+        g.add_to(BinExt::ONE, &mut w);
+        let x = t.challenge_exts(k + hv);
+        assert_eq!(g.eval(&x, &mut HashMap::new()), mle_eval(&w, &x), "k {k} hv {hv} terms {terms}");
+    }
 }
 
 /// A weight-three low chunk `{k^1, k^2, k^3}` against an arena that holds the port's value at all
@@ -411,7 +553,7 @@ mod coin_order {
             if lw[port.en_word] & 1 == 0 {
                 continue;
             }
-            let wt = e * coins.mu[0][0];
+            let wt = e * coins.mu[0];
             r_true ^= wt * port.coord_words().zip(&coins.gamma).fold(BinExt::ZERO, |a, (x, &g)| a ^ (g * compress(&eq_b, lw[x])));
             let pw = ptrs[lane * ptr_lane_words];
             let mut sigma = 0usize;
@@ -467,7 +609,7 @@ mod coin_order {
             }
         }
         let a_true = (0..lanes).fold(BinExt::ZERO, |a, u| {
-            a ^ (tabs[0][u] * coins.mu[0][0] * tabs[1][u] * (0..d).fold(BinExt::ONE, |p, i| p * tabs[o_chunk + i][u]))
+            a ^ (tabs[0][u] * coins.mu[0] * tabs[1][u] * (0..d).fold(BinExt::ONE, |p, i| p * tabs[o_chunk + i][u]))
         });
         // Under the guessed `lambda2` the forged shares satisfy the row identity exactly.
         assert_eq!(access_r ^ (lam2 * rv), a_true ^ (lam2 * r_true), "the forgery is consistent for the early coin");
@@ -487,14 +629,14 @@ mod coin_order {
             access: access_r,
             rv,
             row_rounds,
-            en: vals[..1].to_vec(),
+            en: vals[0],
             coords: vals[1..1 + nc].to_vec(),
             chunk: vals[1 + nc..1 + nc + d].to_vec(),
             mirror: vals[1 + nc + d..].to_vec(),
             host_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
             ptr_batch: ClaimBatchProof { rounds: vec![], value: BinExt::ZERO },
         };
-        let [hg, pg] = co.row_claims(&coins, 0, &r, &rho, &hp);
+        let (hg, pg) = co.row_claims(&coins, 0, &r, &rho, &hp);
         hp.host_batch = PointerLinkCo::prove_batch(table, &hg, None, t).0;
         hp.ptr_batch = PointerLinkCo::prove_batch(table, &pg, None, t).0;
         PointerLinkProof { rv, index_rounds, t_vals, access: access_r, target_batches, hosts: vec![hp] }

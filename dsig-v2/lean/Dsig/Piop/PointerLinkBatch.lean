@@ -21,6 +21,10 @@ Two facts the row side of `crates/dsig-slab/src/pointer_link.rs` rests on.
   The count is over `r` first, then `τ_k`, then `α`. In the protocol `r` is drawn after `τ_k` and
   `α` (it is the index sum-check's point), but a count over the product set does not depend on the
   order, and the event is a polynomial identity in all three.
+
+  The count's last two stages do not look at what a defect is (`batched_defect_rejects`), so the
+  same bound holds when the rows' defects differ, as they do when a host's rows are its ports and
+  a row of no port holds no pointer (`PointerLinkRows.rows_onehot_rejects`).
 -/
 import Dsig.Piop.PointerLinkMirror
 
@@ -176,8 +180,79 @@ def batchedMirror (chunk : Nat → Nat → Nat → R) (width shift : Nat → Nat
     (r τ α : List R) : R :=
   linComb zero ((List.range Q).map (fun q => mle (fun u => slotDefect chunk width shift q u r) τ)) α
 
+/-- A batched defect of one host, `Σ_q α_q Σ_u eq(τ, u) D_{q,u}(r)`, for any defects `D q u` of slot
+`q` of row `u` at the index point `r`. `batchedMirror` is the one of `slotDefect`. -/
+def batchedDefect (D : Nat → Nat → List R → R) (Q : Nat) (r τ α : List R) : R :=
+  linComb zero ((List.range Q).map (fun q => mle (fun u => D q u r) τ)) α
+
+/-- **A batched defect rejects.** If the defect of slot `q₀` of row `u₀ < 2^m` vanishes on at most
+`X · |S|^(w-1)` of the points `r ∈ S^w`, the batched defect vanishes on at most
+`(X + m + Q) · |S|^(n-1)` of the tuples `(r, τ, α) ∈ S^(w + m + Q)`, whatever the other slots and
+rows hold. -/
+theorem batched_defect_rejects (S : List R) (hS : S.Nodup) (D : Nat → Nat → List R → R)
+    (w m Q q₀ u₀ X : Nat) (hq : q₀ < Q) (hu : u₀ < 2 ^ m)
+    (hA : ((tuples S w).filter (fun r => decide (D q₀ u₀ r = zero))).length * S.length
+      ≤ X * S.length ^ w) :
+    ((tuples S (w + (m + Q))).filter (fun z => decide
+        (batchedDefect D Q (z.take w) ((z.drop w).take m) ((z.drop w).drop m)
+          = zero))).length * S.length
+      ≤ (X + (m + Q)) * S.length ^ (w + (m + Q)) := by
+  have h := count_compose S w (m + Q) X (m + Q)
+    (fun r => decide (D q₀ u₀ r = zero))
+    (fun z => decide (batchedDefect D Q (z.take w) ((z.drop w).take m)
+      ((z.drop w).drop m) = zero)) hA (fun r hr hAr => by
+    have hl := tuples_length S w r hr
+    have hne : D q₀ u₀ r ≠ zero := fun h0 => by
+      rw [decide_eq_true h0] at hAr; exact absurd hAr (by decide)
+    have hcongr : (tuples S (m + Q)).filter (fun s => decide (batchedDefect D Q
+          ((r ++ s).take w) (((r ++ s).drop w).take m) (((r ++ s).drop w).drop m) = zero))
+        = (tuples S (m + Q)).filter (fun s => decide (batchedDefect D Q r
+          (s.take m) (s.drop m) = zero)) := by
+      apply List.filter_congr
+      intro s _
+      rw [← hl, List.take_left, List.drop_left]
+    rw [hcongr]
+    -- stage 2: the bad slot's row sum at `τ`
+    have hB := count_compose S m Q m Q
+      (fun τ => decide (mle (fun u => D q₀ u r) τ = zero))
+      (fun s => decide (batchedDefect D Q r (s.take m) (s.drop m) = zero))
+      (mle_zero_count S hS _ m ⟨u₀, hu, hne⟩) (fun τ hτ hAτ => by
+        have hlτ := tuples_length S m τ hτ
+        have hcτ : (tuples S Q).filter (fun s => decide (batchedDefect D Q r
+              ((τ ++ s).take m) ((τ ++ s).drop m) = zero))
+            = (tuples S Q).filter (fun α => decide (batchedDefect D Q r τ α = zero)) := by
+          apply List.filter_congr
+          intro s _
+          rw [← hlτ, List.take_left, List.drop_left]
+        rw [hcτ]
+        -- stage 3: the slot weights `α`
+        have hne' : mle (fun u => D q₀ u r) τ ≠ zero := fun h0 => by
+          rw [decide_eq_true h0] at hAτ; exact absurd hAτ (by decide)
+        have hlen : ((List.range Q).map (fun q => mle (fun u => D q u r) τ)).length
+            = Q := by simp
+        have hlin := lin_zero_count S hS
+          ((List.range Q).map (fun q => mle (fun u => D q u r) τ))
+          ⟨_, List.mem_map.mpr ⟨q₀, List.mem_range.mpr hq, rfl⟩, hne'⟩
+        rw [hlen] at hlin
+        exact hlin)
+    exact hB)
+  exact h
+
 variable (h2 : Char2 R)
 include h2
+
+/-- The mirror defect of a chunk that is not one-hot vanishes on at most `2 w_{q₀} · |S|^(w-1)` of
+the index points `r ∈ S^w`. -/
+theorem slotDefect_count (S : List R) (hS : S.Nodup) (chunk : Nat → Nat → Nat → R)
+    (width shift : Nat → Nat) (w q₀ u₀ : Nat)
+    (hslice : shift q₀ + width q₀ ≤ w) (hbad : ¬ OneHot (chunk q₀ u₀) (width q₀)) :
+    ((tuples S w).filter (fun r => decide (slotDefect chunk width shift q₀ u₀ r = zero))).length
+      * S.length ≤ 2 * width q₀ * S.length ^ w := by
+  obtain ⟨c, hc⟩ : ∃ c, w = shift q₀ + (width q₀ + c) := ⟨w - shift q₀ - width q₀, by omega⟩
+  rw [hc]
+  exact count_slice S (shift q₀) (width q₀) c (2 * width q₀)
+    (fun x => decide (mirrorDefect (chunk q₀ u₀) x = zero))
+    (mirror_rejects h2 S hS (chunk q₀ u₀) (width q₀) hbad)
 
 /-- **Batched one-hot check (Lemma 4.2, characteristic 2).** If chunk `q₀` of row `u₀ < 2^m`
 is not one-hot, the batched mirror term vanishes on at most `(2 w_{q₀} + m + Q) · |S|^(n-1)`
@@ -188,55 +263,9 @@ theorem batched_onehot_rejects (S : List R) (hS : S.Nodup) (chunk : Nat → Nat 
     ((tuples S (w + (m + Q))).filter (fun z => decide
         (batchedMirror chunk width shift Q (z.take w) ((z.drop w).take m) ((z.drop w).drop m)
           = zero))).length * S.length
-      ≤ (2 * width q₀ + (m + Q)) * S.length ^ (w + (m + Q)) := by
-  -- stage 1: the defect of the bad slot at `r`
-  have hA : ((tuples S w).filter (fun r => decide (slotDefect chunk width shift q₀ u₀ r = zero))).length
-      * S.length ≤ 2 * width q₀ * S.length ^ w := by
-    obtain ⟨c, hc⟩ : ∃ c, w = shift q₀ + (width q₀ + c) := ⟨w - shift q₀ - width q₀, by omega⟩
-    rw [hc]
-    exact count_slice S (shift q₀) (width q₀) c (2 * width q₀)
-      (fun x => decide (mirrorDefect (chunk q₀ u₀) x = zero))
-      (mirror_rejects h2 S hS (chunk q₀ u₀) (width q₀) hbad)
-  have h := count_compose S w (m + Q) (2 * width q₀) (m + Q)
-    (fun r => decide (slotDefect chunk width shift q₀ u₀ r = zero))
-    (fun z => decide (batchedMirror chunk width shift Q (z.take w) ((z.drop w).take m)
-      ((z.drop w).drop m) = zero)) hA (fun r hr hAr => by
-    have hl := tuples_length S w r hr
-    have hne : slotDefect chunk width shift q₀ u₀ r ≠ zero := fun h0 => by
-      rw [decide_eq_true h0] at hAr; exact absurd hAr (by decide)
-    have hcongr : (tuples S (m + Q)).filter (fun s => decide (batchedMirror chunk width shift Q
-          ((r ++ s).take w) (((r ++ s).drop w).take m) (((r ++ s).drop w).drop m) = zero))
-        = (tuples S (m + Q)).filter (fun s => decide (batchedMirror chunk width shift Q r
-          (s.take m) (s.drop m) = zero)) := by
-      apply List.filter_congr
-      intro s _
-      rw [← hl, List.take_left, List.drop_left]
-    rw [hcongr]
-    -- stage 2: the bad slot's row sum at `τ`
-    have hB := count_compose S m Q m Q
-      (fun τ => decide (mle (fun u => slotDefect chunk width shift q₀ u r) τ = zero))
-      (fun s => decide (batchedMirror chunk width shift Q r (s.take m) (s.drop m) = zero))
-      (mle_zero_count S hS _ m ⟨u₀, hu, hne⟩) (fun τ hτ hAτ => by
-        have hlτ := tuples_length S m τ hτ
-        have hcτ : (tuples S Q).filter (fun s => decide (batchedMirror chunk width shift Q r
-              ((τ ++ s).take m) ((τ ++ s).drop m) = zero))
-            = (tuples S Q).filter (fun α => decide (batchedMirror chunk width shift Q r τ α = zero)) := by
-          apply List.filter_congr
-          intro s _
-          rw [← hlτ, List.take_left, List.drop_left]
-        rw [hcτ]
-        -- stage 3: the slot weights `α`
-        have hne' : mle (fun u => slotDefect chunk width shift q₀ u r) τ ≠ zero := fun h0 => by
-          rw [decide_eq_true h0] at hAτ; exact absurd hAτ (by decide)
-        have hlen : ((List.range Q).map (fun q => mle (fun u => slotDefect chunk width shift q u r) τ)).length
-            = Q := by simp
-        have hlin := lin_zero_count S hS
-          ((List.range Q).map (fun q => mle (fun u => slotDefect chunk width shift q u r) τ))
-          ⟨_, List.mem_map.mpr ⟨q₀, List.mem_range.mpr hq, rfl⟩, hne'⟩
-        rw [hlen] at hlin
-        exact hlin)
-    exact hB)
-  exact h
+      ≤ (2 * width q₀ + (m + Q)) * S.length ^ (w + (m + Q)) :=
+  batched_defect_rejects S hS (slotDefect chunk width shift) w m Q q₀ u₀ (2 * width q₀) hq hu
+    (slotDefect_count h2 S hS chunk width shift w q₀ u₀ hslice hbad)
 
 end Batched
 
