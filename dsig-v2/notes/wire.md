@@ -73,6 +73,26 @@ meet their targets with 384-bit digests and stay tight (one query fewer misses);
 the `2^26` classical row at 128.032750 bits, the same to six decimals as at 400. The 123
 `Standard128` ZK-BaseFold rows and ZK-Ligero's count (307) are unchanged. No row misses.
 
+## 0a. Decisions (ember, 2026-12-12)
+
+Taken on this note, and binding on whoever makes the switch:
+
+* **The core is approved**: the word duplex of section 2 and the two encodings of the Merkle
+  opening of section 3 (merged for ordinary proofs, canopy paths for proofs a program verifies).
+* **48-byte digests for the binary proof system only**, as section 4.1 scopes them. Application
+  digests (`Digest50`) and the prime-field systems stay at 50 bytes "to avoid the churn right
+  now": moving them is a separate migration, not decided and not part of this switch.
+* **Both modes on the coset** (section 5): the offset domain is the one domain, for transparent
+  and hiding proofs.
+* **Sheetpan is re-laid in the switch** (section 6, row 12), not left red and not retired. It
+  keeps both node shapes: 48 bytes for the opening it verifies, 50 for its nullifier tree and key.
+* No out-of-domain sample (`explore-pcs.md` section 11), as before.
+
+Chosen by the coordinator, open to ember: 16 data words a block (2.1); the claim batch absorbs
+its claims' values (2.3); the shipped plan rows are carried unchanged unless the 48-byte run of
+section 4.4 shows the rule would choose differently, in which case the rows that differ come back
+to her. The duplex's pad byte is `0x30` (`DOMAIN_DUPLEX`); `0x2F` is `DOMAIN_SEM_BOOK`.
+
 ## 1. What today's format costs
 
 `dsig_field::Transcript` (`crates/dsig-field/src/transcript.rs`) absorbs every message as
