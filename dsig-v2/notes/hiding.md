@@ -31,7 +31,9 @@ Built since the first version of this note (section 3a): the word rows of `sem_v
 (the entry, every region, the sponge) are the transparent word coprocessors under `run_hidden`.
 `tree 13` hiding went from 3.27 s to 1.60 s and from 1.56 MB to 1.16 MB with only those moved.
 
-The single opening (section 5) is tested, not built. The test settles where the uniform words
+The single opening (section 5) is built at the level of the opening (section 5.5: two parameters
+of `BinPcs`, the layout with its uniform words and the prover's check) and not yet in the slab or
+`sem_vm`. The test of section 5.1 settles where the uniform words
 of a hiding table must sit (one pad block in each row of the first fold, the code evaluated on a
 coset) and finds three things the proposal lacked: the opening sends 440 words of view before
 any uniform row is folded in, the bank's linear queries need a claim the transparent opening
@@ -486,6 +488,116 @@ against (A); route (i) for what is sent before the first fold; 8 or 16 uniform r
 for small tables; and, later, the target hiding paths run at. Until then: keep both hiding
 openings, Ligero as the default, and do not move coset ZK-BaseFold to the affine fold on its own.
 
+### 5.5 Built: the two parameters, the layout and the prover's check (lane `lane-hiding-opening`)
+
+**In the one opening** (`dsig-binfield/src/pcs.rs`). `BinPcsParams::domain_offset` (`on_coset`,
+`subspaces`): `Subspaces::on_coset` adds each step's image of the offset to `twiddle`, `point` and
+the byte tables, so the encoder, `fold_code`, `OpenedFibers::rebuild` and `final_codeword` follow;
+a nonzero offset must have a bit at `d0` or above, and the descriptor gains `/coset` and the offset
+only then. `WordClaim { terms: Vec<(usize, BinExt)>, value }` (`open_with_words`,
+`verify_with_words`, `open_with_coins`): `sum_j w_j P(word_j) = value` enters the one sum-check
+at `eta^K` (weight `W + eta^K V`, sum `sigma + eta^K value`), bound after the claims only when
+present, with `K + 1 <= MAX_CLAIMS`: a false word claim or lane value survives `eta` with
+probability at most `K / 2^320`, the batching term of `K + 1` claims, so the accounting's charge
+at `MAX_CLAIMS` covers it. It costs no proof bytes. The prover keeps its weight on the subcube of
+the indices' bits (`WORD_CLAIM_INDEX_BITS = 22`), so the bank should sit where its committed
+indices share few set bits. `open_with_coins` returns the coins the opening drew
+(`OpeningCoins`), so nothing replays its transcript. `zk_basefold::CosetDomain` is now a second
+copy of `Subspaces` and goes when that opening does.
+
+*Controls* [M]: the eight transparent digests of `sem_vm_bus_profile` (`tree 10 13`,
+`merkle 512 4096`, `Classical128` and `Qrom128`; hbox, `--release`, `-C target-cpu=native`) are
+identical between `391a7d52` and that revision plus the change;
+`pcs::verify_kat::binpcs_verify_kat_file_is_current` passes without rewriting its file (the 51
+verdicts of the Lean model); the fast gate passes. The Lean model of the verifier
+(`Dsig/Spine/BinPcsVerify.lean`) is the transparent opening's and assumes offset zero and no
+word claim in `twBases` (the basis `1, X, ..`), in `rowOf` / `descriptor` (a coset descriptor is
+not a table row and is refused), and in `bindStatement`, `sigmaOf` and `wEvalOf`. Its soundness
+statement takes the query phase as `CWYZ26_AffineBaseFoldSound r.shape`, a length and a dimension;
+`Batch.lean` names no domain.
+
+**The layout** (`dsig-binfield/src/pcs_uniform.rs`, `UniformPlan::new(bit_vars, target,
+uniform_rows)`). The table index is `(u << (k - f0)) | y`, so row `u` of the first stage is an
+aligned block; the code is committed at `(y << f0) | u` and a claim's point is rotated to match
+(`code_index`, `code_point`). The last `uniform_rows` rows are uniform, and the first `2^s` words
+of every other row, `s = ceil(log2(queries + 2))` (`reserved_blocks`, `is_uniform`,
+`data_words`). `commit(table, uniform)` fills them; `open(state, claims, words, t)` runs
+`open_with_coins` and the check, and returns `UniformError::GeneralPosition` instead of a proof
+when the check fails; `verify` is `verify_with_words` on the rotated claims.
+
+**Why the view is hidden, and what route (i) checks.** At fixed coins the opening shows the
+opened fibers `F`, the polynomial after the first stage `S = sum_u (c_u0 + c_u1 w) f_u` (rows as
+polynomials in the stage-1 coordinate `w`), and the lanes and first-stage rounds `LR`; all are
+linear in the table. A change of the data is undone in three steps. (1) Pads fix `F`: a pad block
+is `g(w) prod_(t >= s) (1 + W_t(w))` with `g` of degree below `2^s`, the product is nonzero on
+the coset, so `g` interpolates any values at up to `2^s` opened fibers; no condition. (2) Uniform
+rows fix `S` by multiples of `V = prod_o (w - w_o)`: every polynomial of degree at most `N` must
+be `sum_v (c_v0 + c_v1 w) e_v` with `deg e_v < N`, which holds for all `N >= N0` once it holds at
+`N0 = ceil(5 / (J - 5))` (shift and add), and there it is the rank of a `5 (N0 + 1) x J N0`
+matrix. (3) Syzygies `sigma` of the pencil `(c_v0 + c_v1 w)_v` give rows `sigma_v V w^j` that
+change neither `F` nor `S`, and their `LR` must span everything `LR` can be on such tables. That
+is `320 K + 20 f0 - 5` words, not `320 K + 20 f0`: the sum-check's claim after the stage is a
+function of `S`, one relation of five words (found by the check failing at exactly `-5`). The
+word claim reads no uniform word (`open` refuses one that does), so two tables under one claim
+differ by a table to which this applies. `general_position` computes the two ranks on the
+opening's own first stage (`first_stage`, held to a real proof by `the_model_is_the_opening`).
+
+*The event* is a function of the claim points, the word claim's weights, `eta`, the
+ring-switching `alpha`, the first stage's `(alpha_t, beta_t)` and the opened positions: public
+values and coins only, nothing of the table. It fails for the plain fold (`beta = 0`), for a claim
+at a cube point, and when a row is too short (all three are tests).
+
+*Measured* (Mac, dev profile with optimisation and debug assertions, 1-minute load 22, so the
+times are upper bounds of an unoptimised check; counts do not depend on the machine) [M]:
+
+| table, uniform rows | failures | one check | data capacity |
+|---|---|---|---|
+| 2^21 bits, 8 of 32 | 0 of 30 | 535 ms | 56.2% |
+| 2^21 bits, 16 of 32 | 0 of 30 | 602 ms | 37.5% [C] |
+| 2^26 bits, 8 / 16 | 0 of 6 each | 571 / 696 ms | not computed |
+| 2^27 bits, 8 of 64 | 0 of 6 | 849 ms | 87.2% [C] |
+| 2^27 bits, 16 of 64 | 0 of 6 | 679 ms | 74.7% [C] |
+
+The check is about 590 to 730 runs of the first stage on tables of `2^13` to `2^15` words and
+one elimination of about `430 x 650`; the first stage's adjoint would replace the runs by 24
+functionals and is not written. At 2^21 bits a proof with 8 uniform rows, one claim and a word
+claim is 122,596 B against 123,117 B expected of the transparent opening of that size [M]: the
+opening's bytes are the transparent opening's. Where the check passes at a small shape (`2^17`
+bits, nine and ten uniform rows, six fibers opened anywhere on the coset), elimination on the
+whole view explains a random change of the data [M, test].
+
+*Two findings.* Constant syzygies, which exist from eleven rows on, do not span the rounds (80
+of 100 words at 16 rows): the check takes every syzygy of degree at most `N0`. And route (ii)
+would need the two ranks as nonzero polynomials: the entries are `GF(2^64)` limbs of products of
+the coins, so a Schwartz-Zippel bound is over `GF(2^64)` with a degree in the thousands, a
+statistical error near `2^-50` and not `2^-320`, unless the argument is redone over the
+challenge field; one explicit choice of coins at which both ranks hold symbolically is the
+missing witness.
+
+*Not covered by the linear argument:* the stage-0 Merkle siblings (hashes of unopened fibers;
+each has at least `64 (2^s - q)` uniform bits a data row behind it, a random-oracle argument), and
+Fiat-Shamir. In Lean (`Dsig/Crypto/OpeningMask.lean`,
+`223c3d1a`, core Lean, standard axioms, whole default target built on bb2, 933 jobs): the three
+steps as named hypotheses on additive maps `Fib`, `S`, `LR` (`PadsReachFibers`,
+`RowsReachStage`, `KernelReachesEarly`, the last with the premise `Fib x = 0`, `S x = 0` that
+the relation above forces), their composition `masked_of_three`, the translation of the
+uniform words with its inverse (`two_tables_one_view`, `shift_view`, `shift_shift`,
+`one_translation_per_data`), and the step from one degree bound to the next for the pencil
+(`reaches_succ`, `reaches_mono`), each with an instance and a tooth (the low-end pad at a
+coordinate `1` is `low_pad_not_masked`, through `FiberPads.padWeight_eq_zero`). It leaves as
+hypotheses: interpolation on the pad block beyond one position (`PadsInterpolation.lean` has
+Newton interpolation in core Lean; the change of basis to this pad block is not done), that the
+opening's messages are those additive maps (Rust: `the_model_is_the_opening`), the two ranks
+(the prover's check; `Reaches` is not yet tied to `S`), the hashes and Fiat-Shamir.
+
+Tests (`dsig-binfield`, `pcs::fiber_pads::`): `the_coset_code_is_the_table_at_the_shifted_points`,
+`a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false` (a prover whose committed
+table does not satisfy the claim is refused by the query phase, no assertion of a prover
+involved), `where_the_general_position_check_passes_elimination_explains_the_whole_view`,
+`the_general_position_check_refuses_degenerate_coins_and_short_layouts`,
+`a_table_with_uniform_words_opens_and_verifies_at_a_plan_size`, and the measurement
+`route_i_failure_rate_at_random_coins` (`--ignored`, `ROUTE_I_TRIALS`, `ROUTE_I_BITS`).
+
 ## 6. A zero-knowledge statement for what ships
 
 For a proof made of `run_hidden` coprocessors: (a) `HiddenAlgebra.view_shift`/`shift_shift` per
@@ -589,22 +701,26 @@ transparent transcript must not change: the control is the gate's transparent su
    passkey's 2^19-bit binary table is the XOR-AND gadget's uniform upper half, there to hide
    one claim value; a hidden claim (`Blinding::Pad`) removes it and about 14.7 KB.
 5. **The single opening, the padded claim batch and tiling in hiding: one piece of work**
-   (section 5.3). In order: (a) ember's decisions listed at the end of 5.4, and the check that
-   the proximity theorem holds on a coset. (b) In `dsig-binfield/src/pcs.rs`, as parameters of
-   the one opening and after telling lane-structure, which owns the coming wire switch
-   (`notes/explore-pcs.md` 11): a domain offset in `Subspaces` (`490`; users `additive_fft`,
-   `fold_code` at `774`, `OpenedFibers::rebuild`, `final_codeword` at `2264`), and a word-weight
-   term in the opening's sum-check (`open_pre_and_post` at `1877`, after `first_round`;
-   `verify_inner` at `2105`, in the final check; `bind_pcs_statement` at `1362`).
-   `pcs_fiber_pads.rs` already has the coset's points (`Shape::point`) to test the encoder
-   against. (c) In `dsig-slab/src/zk.rs`, a third opening beside `ZkPcsMode`'s two (`70`) that
-   commits the dense table with its uniform rows and pad blocks and opens with `pcs::open`; the
-   masked batch (`open_slab`, `1336`) becomes `claim_batch.rs` with its messages sent through a
-   `Tx`, which also lifts `run_hidden`'s refusal of tiled layouts (`1266`, `1657`).
-   `layout.rs` needs reserved blocks. (d) The prover's check that its uniform words explain the
-   view, or the proof that makes it unnecessary. (e) Measure `tree 13` and `merkle 512` against
-   section 3a and 5.4, and write the accounting row. It invalidates nothing while only
-   `sem_vm`'s hiding mode uses it.
+   (sections 5.3, 5.5). *Done:* (a) the decisions (layout (B) on a coset, route (i), uniform rows
+   a parameter); (b) the domain offset and the word claim in `pcs.rs`, transparent bytes
+   unchanged; (d) the layout and the prover's check, `pcs_uniform.rs`, with its failure count.
+   *Remains, in order:* (c) in `dsig-slab/src/zk.rs` a third `ZkPcsMode` that builds a
+   `dsig_binfield::pcs::uniform::UniformPlan`, has `layout.rs` keep `plan.reserved_blocks()`
+   free and place the pieces and the bank in the rest (tiling by public counts; put the bank
+   where its table indices share few set bits, for example in row 0 just after the pad block),
+   commits with `plan.commit(table, || rng.next_u64())`, runs the claim batch
+   (`claim_batch.rs`) with its messages through a `Tx`, reveals the batched evaluation in the
+   clear, folds every linear query on the bank into one `WordClaim` (slot `j`, limb `l` at weight
+   `coefficient_j Y^l`) and opens with `plan.open(state, &[(rho, mu)], Some(&word_claim), t)`;
+   on `UniformError::GeneralPosition` the prover draws new uniform words and starts again (the
+   commitment is absorbed first, so it is a restart), and `run_hidden`'s refusal of tiled layouts
+   goes. Then `sem_vm`'s `prove_zk` / `verify_zk` behind a selectable mode, the two existing
+   openings untouched. Then the refusal tests with their check off and two witnesses under one
+   view at the level of the whole proof, and (e) `tree 13` and `merkle 512` against sections 3a
+   and 5.4 with operation counts. Also open: the first stage's adjoint, to bring the check from
+   about 0.6 s to a few tens of milliseconds [E]; plan rows for small tables (nothing below
+   about `2^20` bits holds its pad block at the transparent rows); the hostile review. It
+   invalidates nothing while only `sem_vm`'s hiding mode uses it.
 6. **The Lean statement for what ships.** Have: `Dsig/Crypto/HiddenAlgebra.lean` (the layer:
    `view_shift`, `shift_shift`, `Hid.query_iff`, `product_check_sound`, the quadratic rounds),
    `Dsig/Crypto/FiberPads.lean` (the opening's two identities),
@@ -612,6 +728,8 @@ transparent transcript must not change: the control is the gate's transparent su
    the order they are worth: the view of a whole proof as the product of per-coprocessor views
    and the batch's (prose in section 6); the opening's view for `2^s` positions and `J` rows
    (section 5.1's linear algebra, which needs a rank or span notion; ember allows Mathlib where
-   the mathematics is involved); `Dsig/Crypto/ZkSpine.lean` still models the older slab (drift
+   the mathematics is involved; the composition of its three steps is now
+   `Dsig/Crypto/OpeningMask.lean`, section 5.5, with the interpolation, the two ranks and the
+   hashes as hypotheses); `Dsig/Crypto/ZkSpine.lean` still models the older slab (drift
    ledger Z-1) and should be replaced, not extended. Fiat-Shamir is a hypothesis throughout.
    Another prover is reserved for the full simulator; coordinate before starting it.
