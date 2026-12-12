@@ -1,0 +1,1033 @@
+821:                let mark = |ws: &[usize], port: &mut Vec<bool>| for &x in ws { if x < wc { port[x] = true; } };
+  --> qsag/crates/qsag-asm/src/wipe.rs:57:22
+    Finished `release` profile [optimized] target(s) in 50.09s
+BUILD_RC=0
+bin /home/hbox/lanes/dww-lane-structure/target/release/deps/panzk_zkvm-f28f4624d7b9078e load 2.10 2.13 1.94
+
+running 1 test
+=== vp c13 activations [1, 124, 463, 126, 127, 16, 8, 1, 40, 1, 5, 4, 1] arena_words 9402
+table logical 2^25 committed 2^25 data_bits 25371648
+  seg entry      2^11
+  seg r0         2^15
+  seg r1         2^23
+  seg r2         2^21
+  seg r3         2^22
+  seg r4         2^21
+  seg r5         2^19
+  seg r6         2^20
+  seg r7         2^19
+  seg r8         2^23
+  seg r9         2^18
+  seg r10        2^21
+  seg r11        2^18
+  seg r12        2^16
+  seg arena      2^20
+  seg p_entry    2^7
+  seg p0         2^12
+  seg p1         2^18
+  seg p2         2^18
+  seg p3         2^17
+  seg p4         2^18
+  seg p5         2^16
+  seg p6         2^16
+  seg p7         2^16
+  seg p8         2^19
+  seg p9         2^14
+  seg p10        2^16
+  seg p11        2^14
+  seg p12        2^13
+  seg c_entry    2^6
+  seg c0         2^8
+  seg c9_0       2^7
+  seg c11_0      2^6
+  seg c12_0      2^6
+  seg c14_0      2^7
+  seg c16_0      2^6
+  seg c50_0      2^6
+  seg c55_7      2^6
+  x13 r0  binpcs_transcript_entry lanes     1 words   465 body   465 slotwords     0 | port  423 advice   16 and    8 lin   18 none    0 depth   3 | arena ports   50: const   50 affine    0 {} other    0 always-on   50
+  x13 r1  binpcs_transcript      lanes   124 words   911 body   911 slotwords     0 | port  339 advice    6 and  320 lin  246 none    0 depth  21 | arena ports   28: const    0 affine    0 {} other   28 always-on    9
+  x13 r2  binpcs_queries         lanes   463 words    62 body    62 slotwords     0 | port   35 advice   12 and   10 lin    5 none    0 depth   6 | arena ports    6: const    0 affine    3 {1} other    3 always-on    3
+  x13 r3  binpcs_leaf0           lanes   126 words   384 body   256 slotwords   128 | port   94 advice    7 and   10 lin   16 none  129 depth   7 | arena ports   16: const    7 affine    6 {1, 4} other    3 always-on   16
+  x13 r4  binpcs_climb0          lanes   127 words   215 body   215 slotwords     0 | port  127 advice   11 and   44 lin   33 none    0 depth   7 | arena ports   20: const    4 affine    4 {4} other   12 always-on   12
+  x13 r5  binpcs_fc_a            lanes    16 words   512 body   384 slotwords   128 | port  149 advice   20 and   33 lin   40 none  142 depth   9 | arena ports   44: const    4 affine   24 {3} other   16 always-on   40
+  x13 r6  binpcs_fc_b            lanes     8 words  2048 body  1024 slotwords  1024 | port  304 advice   22 and   17 lin    9 none  672 depth  17 | arena ports   96: const    0 affine   96 {48} other    0 always-on   96
+  x13 r7  binpcs_claims          lanes     1 words  8192 body  4096 slotwords  4096 | port 1827 advice   73 and  459 lin  403 none 1334 depth  66 | arena ports  587: const  587 affine    0 {} other    0 always-on  395
+  x13 r8  binpcs_wsum            lanes    40 words  2048 body  1024 slotwords  1024 | port  289 advice   13 and    3 lin    7 none  712 depth   3 | arena ports   75: const   27 affine    0 {} other   48 always-on   72
+  x13 r9  binpcs_frob            lanes     1 words  4096 body  2048 slotwords  2048 | port  702 advice   77 and   76 lin    3 none 1190 depth  76 | arena ports  231: const  231 affine    0 {} other    0 always-on  231
+  x13 r10 binpcs_sigma           lanes     5 words  4096 body  2048 slotwords  2048 | port  233 advice    5 and   67 lin  420 none 1323 depth   3 | arena ports   70: const    6 affine    0 {} other   64 always-on   67
+  x13 r11 binpcs_final_eval      lanes     4 words  1024 body   512 slotwords   512 | port  214 advice    6 and    3 lin    7 none  282 depth   3 | arena ports   64: const   23 affine   41 {40} other    0 always-on   61
+  x13 r12 binpcs_sumcheck_end    lanes     1 words  1024 body   512 slotwords   512 | port  285 advice    2 and    1 lin    1 none  223 depth   2 | arena ports   92: const   92 affine    0 {} other    0 always-on   92
+  x3 lane-weighted words: port 107848 advice 9812 and 52833 lin 42571 none 62872 slot 86272
+[slab]     1.080 ms  tile  2^25 -> 2^25 bits, 282 pieces  (r 4.0 MiB, w 4.0 MiB)
+[slab]    44.092 ms  commit  2^25 bits  (r 282.2 MiB, w 284.5 MiB)
+[slab]     0.585 ms  dsig_slab::word_ops::WordAndCo<'_>  +1 claims  (r 0.5 MiB, w 0.2 MiB)
+[slab]   106.051 ms  dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  +13 claims  (r 503.6 MiB, w 206.1 MiB)
+[slab]     0.632 ms  simd-binext/outer    (r 0.6 MiB, w 0.3 MiB)
+[slab]     0.106 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.059 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.300 ms  simd-binext/inner    (r 1.2 MiB, w 0.6 MiB)
+[slab]     1.132 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 1.9 MiB, w 1.0 MiB)
+[slab]     0.094 ms  simd-binext/outer    (r 0.1 MiB, w 0.0 MiB)
+[slab]     0.033 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.058 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.295 ms  simd-binext/inner    (r 1.2 MiB, w 0.6 MiB)
+[slab]     0.503 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 1.4 MiB, w 0.7 MiB)
+[slab]     0.298 ms  simd-binext/outer    (r 0.2 MiB, w 0.1 MiB)
+[slab]     0.156 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.477 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.930 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]     2.890 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 10.2 MiB, w 5.1 MiB)
+[slab]     0.095 ms  simd-binext/outer    (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.319 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.895 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     6.317 ms  simd-binext/inner    (r 40.0 MiB, w 20.0 MiB)
+[slab]     8.658 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 40.2 MiB, w 20.2 MiB)
+[slab]     2.546 ms  simd-binext/outer    (r 2.5 MiB, w 1.3 MiB)
+[slab]     1.658 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.762 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.932 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]     6.930 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 12.6 MiB, w 6.3 MiB)
+[slab]     0.150 ms  simd-binext/outer    (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.164 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.041 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.406 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.789 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.2 MiB, w 10.1 MiB)
+[slab]     0.324 ms  simd-binext/outer    (r 0.3 MiB, w 0.2 MiB)
+[slab]     0.242 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.957 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.360 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.912 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.4 MiB, w 10.2 MiB)
+[slab]     0.047 ms  simd-binext/outer    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.057 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.261 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.100 ms  simd-binext/inner    (r 5.0 MiB, w 2.5 MiB)
+[slab]     1.492 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 5.1 MiB, w 2.6 MiB)
+[slab]     0.016 ms  simd-binext/outer    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.036 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.233 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.098 ms  simd-binext/inner    (r 5.0 MiB, w 2.5 MiB)
+[slab]     1.409 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 5.1 MiB, w 2.6 MiB)
+[slab]     1.653 ms  link/access  w=13 parts=1 hosts=14  (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.100 ms  link/entry-table  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.624 ms  link/index-sumcheck  w=13 parts=1 hosts=14  (r 1.2 MiB, w 0.3 MiB)
+[slab]     0.153 ms  link/part-evals  w=13 parts=1 hosts=14  (r 0.2 MiB, w 0.1 MiB)
+[slab]     0.025 ms  link/target-batches  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.115 ms  link/row-tables  w=13 parts=1 hosts=14  (r 3.9 MiB, w 7.5 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.224 ms  link/row-batches  w=13 parts=1 hosts=14  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.027 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.544 ms  link/row-batches  w=13 parts=1 hosts=14  (r 12.5 MiB, w 4.0 MiB)
+[slab]     4.641 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 5.4 MiB, w 1.4 MiB)
+[slab]     8.662 ms  link/row-batches  w=13 parts=1 hosts=14  (r 22.4 MiB, w 5.9 MiB)
+[slab]     8.171 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 4.8 MiB, w 1.2 MiB)
+[slab]     1.111 ms  link/row-batches  w=13 parts=1 hosts=14  (r 1.9 MiB, w 0.6 MiB)
+[slab]     2.732 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 3.1 MiB, w 0.8 MiB)
+[slab]     3.456 ms  link/row-batches  w=13 parts=1 hosts=14  (r 11.2 MiB, w 3.0 MiB)
+[slab]     3.402 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 3.9 MiB, w 1.0 MiB)
+[slab]     2.393 ms  link/row-batches  w=13 parts=1 hosts=14  (r 6.4 MiB, w 1.9 MiB)
+[slab]     1.123 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 1.0 MiB, w 0.3 MiB)
+[slab]     3.687 ms  link/row-batches  w=13 parts=1 hosts=14  (r 12.4 MiB, w 3.9 MiB)
+[slab]     1.320 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 1.0 MiB, w 0.3 MiB)
+[slab]    13.219 ms  link/row-batches  w=13 parts=1 hosts=14  (r 45.0 MiB, w 13.0 MiB)
+[slab]     0.309 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]    62.290 ms  link/row-batches  w=13 parts=1 hosts=14  (r 194.4 MiB, w 59.4 MiB)
+[slab]     6.537 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 7.2 MiB, w 1.8 MiB)
+[slab]    14.909 ms  link/row-batches  w=13 parts=1 hosts=14  (r 45.4 MiB, w 12.5 MiB)
+[slab]     0.132 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]    23.685 ms  link/row-batches  w=13 parts=1 hosts=14  (r 90.7 MiB, w 26.9 MiB)
+[slab]     1.005 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.7 MiB, w 0.2 MiB)
+[slab]    25.007 ms  link/row-batches  w=13 parts=1 hosts=14  (r 84.5 MiB, w 22.3 MiB)
+[slab]     0.540 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.3 MiB, w 0.1 MiB)
+[slab]     6.642 ms  link/row-batches  w=13 parts=1 hosts=14  (r 22.9 MiB, w 6.9 MiB)
+[slab]     0.062 ms  link/row-sumcheck  w=13 parts=1 hosts=14  (r 0.0 MiB, w 0.0 MiB)
+[slab]     6.559 ms  link/row-batches  w=13 parts=1 hosts=14  (r 24.8 MiB, w 7.9 MiB)
+[slab]   211.909 ms  dsig_slab::pointer_link::PointerLinkCo  +29 claims  (r 608.0 MiB, w 183.1 MiB)
+[slab]     0.051 ms  link/access  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.195 ms  link/index-sumcheck  w=10 parts=4 hosts=2  (r 0.2 MiB, w 0.0 MiB)
+[slab]     2.766 ms  link/part-evals  w=10 parts=4 hosts=2  (r 0.3 MiB, w 0.0 MiB)
+[slab]    27.126 ms  link/target-batches  w=10 parts=4 hosts=2  (r 111.4 MiB, w 28.0 MiB)
+[slab]     0.013 ms  link/row-tables  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.213 ms  link/row-batches  w=10 parts=4 hosts=2  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.538 ms  link/row-batches  w=10 parts=4 hosts=2  (r 10.2 MiB, w 2.7 MiB)
+[slab]    33.021 ms  dsig_slab::pointer_link::PointerLinkCo  +8 claims  (r 122.8 MiB, w 30.9 MiB)
+[slab]     0.067 ms  link/access  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.166 ms  link/index-sumcheck  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.516 ms  link/part-evals  w=5 parts=2 hosts=1  (r 0.2 MiB, w 0.0 MiB)
+[slab]    11.938 ms  link/target-batches  w=5 parts=2 hosts=1  (r 50.1 MiB, w 12.6 MiB)
+[slab]     0.006 ms  link/row-tables  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.464 ms  link/row-batches  w=5 parts=2 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]    17.249 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 60.4 MiB, w 15.2 MiB)
+[slab]     0.077 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.209 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.747 ms  link/part-evals  w=7 parts=1 hosts=1  (r 0.5 MiB, w 0.0 MiB)
+[slab]     2.336 ms  link/target-batches  w=7 parts=1 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     0.004 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.469 ms  link/row-batches  w=7 parts=1 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     5.916 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 20.7 MiB, w 5.1 MiB)
+[slab]     0.059 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.000 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.207 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.731 ms  link/part-evals  w=7 parts=1 hosts=1  (r 0.3 MiB, w 0.0 MiB)
+[slab]     1.227 ms  link/target-batches  w=7 parts=1 hosts=1  (r 5.1 MiB, w 1.3 MiB)
+[slab]     0.004 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.466 ms  link/row-batches  w=7 parts=1 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     4.765 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 15.4 MiB, w 3.9 MiB)
+[slab]     0.064 ms  link/access  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.210 ms  link/index-sumcheck  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     5.324 ms  link/part-evals  w=4 parts=2 hosts=1  (r 0.3 MiB, w 0.0 MiB)
+[slab]    23.868 ms  link/target-batches  w=4 parts=2 hosts=1  (r 100.1 MiB, w 25.1 MiB)
+[slab]     0.007 ms  link/row-tables  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.543 ms  link/row-batches  w=4 parts=2 hosts=1  (r 10.2 MiB, w 2.7 MiB)
+[slab]    32.107 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 110.6 MiB, w 27.8 MiB)
+[slab]     0.122 ms  link/access  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.282 ms  link/index-sumcheck  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.414 ms  link/part-evals  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    39.799 ms  link/target-batches  w=1 parts=1 hosts=1  (r 160.1 MiB, w 40.1 MiB)
+[slab]     0.006 ms  link/row-tables  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.691 ms  link/row-batches  w=1 parts=1 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]    46.404 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 170.2 MiB, w 42.7 MiB)
+[slab]     0.305 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.896 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.082 ms  link/part-evals  w=7 parts=1 hosts=1  (r 1.0 MiB, w 0.0 MiB)
+[slab]     4.447 ms  link/target-batches  w=7 parts=1 hosts=1  (r 20.2 MiB, w 5.2 MiB)
+[slab]     0.009 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.494 ms  link/row-batches  w=7 parts=1 hosts=1  (r 10.3 MiB, w 2.8 MiB)
+[slab]    11.326 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 31.6 MiB, w 8.0 MiB)
+[slab]     0.299 ms  link/access  w=6 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=6 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.768 ms  link/index-sumcheck  w=6 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.179 ms  link/part-evals  w=6 parts=1 hosts=1  (r 1.0 MiB, w 0.0 MiB)
+[slab]     9.174 ms  link/target-batches  w=6 parts=1 hosts=1  (r 40.3 MiB, w 10.3 MiB)
+[slab]     0.010 ms  link/row-tables  w=6 parts=1 hosts=1  (r 0.1 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=6 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    44.005 ms  link/row-batches  w=6 parts=1 hosts=1  (r 160.3 MiB, w 40.3 MiB)
+[slab]    57.534 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 201.7 MiB, w 50.6 MiB)
+[slab]   128.553 ms  dsig_slab::adjacent_link::AdjacentLinkCo  +11 claims  (r 414.7 MiB, w 104.6 MiB)
+[slab]    65.165 ms  dsig_slab::keccak_in_place::KeccakInPlaceCo  +8 claims  (r 111.7 MiB, w 32.6 MiB)
+[slab]     0.104 ms  dsig_slab::wiring::Wiring  +1 claims  (r 0.2 MiB, w 0.1 MiB)
+[slab]    22.405 ms  claim batch  103 claims -> 1  (r 146.0 MiB, w 121.5 MiB)
+[slab]   574.123 ms  open  1 claims  (r 141.8 MiB, w 66.6 MiB)
+[vslab] bind statement  claims 1025356 extmul 0 extscal 0 extsq 0 basemul 0 clmul 0 p12 7558 p24 0
+[vslab] dsig_slab::word_ops::WordAndCo<'_>  claims 1 extmul 1037 extscal 10 extsq 0 basemul 730 clmul 17085 p12 75 p24 0
+[vslab] dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  claims 13 extmul 199264 extscal 23 extsq 0 basemul 1679 clmul 2992479 p12 752 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 677 extscal 17 extsq 3 basemul 803 clmul 11943 p12 97 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 641 extscal 14 extsq 3 basemul 584 clmul 10944 p12 85 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3731 extscal 15 extsq 3 basemul 657 clmul 57447 p12 97 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3064 extscal 14 extsq 3 basemul 584 clmul 47289 p12 102 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 2233 extscal 67 extsq 3 basemul 949 clmul 36309 p12 113 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 11057 extscal 32 extsq 3 basemul 584 clmul 167454 p12 99 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1899 extscal 22 extsq 3 basemul 730 clmul 30210 p12 106 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 786 extscal 13 extsq 3 basemul 511 clmul 12966 p12 88 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 660 extscal 11 extsq 3 basemul 365 clmul 10770 p12 79 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 29 extmul 513694 extscal 453 extsq 0 basemul 33069 clmul 7774719 p12 9248 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 8 extmul 6069 extscal 111 extsq 0 basemul 8103 clmul 108018 p12 405 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 3265 extscal 59 extsq 0 basemul 4307 clmul 58002 p12 219 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2228 extscal 43 extsq 0 basemul 3139 clmul 39999 p12 164 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2242 extscal 42 extsq 0 basemul 3066 clmul 40056 p12 164 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 4049 extscal 60 extsq 0 basemul 4380 clmul 69915 p12 233 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2591 extscal 41 extsq 0 basemul 2993 clmul 45138 p12 164 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 5010 extscal 44 extsq 0 basemul 3212 clmul 81882 p12 218 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 6002 extscal 48 extsq 0 basemul 3504 clmul 97374 p12 235 p24 0
+[vslab] dsig_slab::adjacent_link::AdjacentLinkCo  claims 11 extmul 34715 extscal 278 extsq 0 basemul 20294 clmul 563259 p12 1204 p24 0
+[vslab] dsig_slab::keccak_in_place::KeccakInPlaceCo  claims 8 extmul 86751 extscal 120 extsq 1932 basemul 8760 clmul 1641585 p12 1404 p24 0
+[vslab] dsig_slab::wiring::Wiring  claims 1 extmul 1434 extscal 0 extsq 0 basemul 0 clmul 21750 p12 42 p24 0
+[vslab] claim batch  claims 103 extmul 109742 extscal 0 extsq 0 basemul 0 clmul 1646130 p12 930 p24 0
+[vslab] pcs::verify  claims 1 extmul 14222 extscal 96662 extsq 6400 basemul 1960 clmul 755880 p12 2647 p24 0
+proof 1012781 B (opening 190546 B), digest 032e759ac84b99a7
+statement_bytes 1025356 book_bytes 1118042
+  ports r0  binpcs_transcript_entry arena   50 exec  11 adj  0 static  0 table  0 aligned  5 (perm  5) record   8 terms    1657
+  ports r1  binpcs_transcript      arena   28 exec   0 adj  1 static  0 table  1 aligned  1 (perm  1) record  50 terms    2797
+  ports r2  binpcs_queries         arena    6 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   8 terms     223
+  ports r3  binpcs_leaf0           arena   16 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  11 terms     414
+  ports r4  binpcs_climb0          arena   20 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  12 terms     676
+  ports r5  binpcs_fc_a            arena   44 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    1103
+  ports r6  binpcs_fc_b            arena   96 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    1783
+  ports r7  binpcs_claims          arena  587 exec   1 adj  1 static  0 table  0 aligned  0 (perm  0) record  16 terms   13026
+  ports r8  binpcs_wsum            arena   75 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  55 terms    1264
+  ports r9  binpcs_frob            arena  231 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    4623
+  ports r10 binpcs_sigma           arena   70 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    3970
+  ports r11 binpcs_final_eval      arena   64 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    1091
+  ports r12 binpcs_sumcheck_end    arena   92 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    1096
+proof parts: shape 142 opening 190546 (batch 2040, pcs 188448) entry 2252 regions 21544 fields 22228 arena_link 597428 exec_link 12932 wide_exec 46012 adjacent 46680 perm 71926 aligned 0 wiring 968
+  link arena: index_rounds 26 elems, t_vals 2, target_batches 1 (15 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 6 chunk 6 mirror 6 host_batch 23 ptr_batch 15  => 60 elems
+    host  1: row_rounds 0 elems (0 rounds) en 50 coords 150 chunk 150 mirror 150 host_batch 31 ptr_batch 25  => 558 elems
+    host  2: row_rounds 35 elems (7 rounds) en 28 coords 84 chunk 84 mirror 84 host_batch 33 ptr_batch 23  => 373 elems
+    host  3: row_rounds 45 elems (9 rounds) en 6 coords 18 chunk 18 mirror 18 host_batch 25 ptr_batch 19  => 151 elems
+    host  4: row_rounds 35 elems (7 rounds) en 16 coords 48 chunk 48 mirror 48 host_batch 31 ptr_batch 21  => 249 elems
+    host  5: row_rounds 35 elems (7 rounds) en 20 coords 60 chunk 60 mirror 60 host_batch 29 ptr_batch 23  => 289 elems
+    host  6: row_rounds 20 elems (4 rounds) en 44 coords 132 chunk 132 mirror 132 host_batch 31 ptr_batch 25  => 518 elems
+    host  7: row_rounds 15 elems (3 rounds) en 96 coords 288 chunk 288 mirror 288 host_batch 35 ptr_batch 27  => 1039 elems
+    host  8: row_rounds 0 elems (0 rounds) en 587 coords 1761 chunk 1761 mirror 1761 host_batch 39 ptr_batch 33  => 5944 elems
+    host  9: row_rounds 30 elems (6 rounds) en 75 coords 225 chunk 225 mirror 225 host_batch 35 ptr_batch 27  => 844 elems
+    host 10: row_rounds 0 elems (0 rounds) en 231 coords 693 chunk 693 mirror 693 host_batch 37 ptr_batch 29  => 2378 elems
+    host 11: row_rounds 15 elems (3 rounds) en 70 coords 210 chunk 210 mirror 210 host_batch 37 ptr_batch 27  => 781 elems
+    host 12: row_rounds 10 elems (2 rounds) en 64 coords 192 chunk 192 mirror 192 host_batch 33 ptr_batch 25  => 710 elems
+    host 13: row_rounds 0 elems (0 rounds) en 92 coords 276 chunk 276 mirror 276 host_batch 33 ptr_batch 27  => 982 elems
+  link exec: index_rounds 20 elems, t_vals 32, target_batches 4 (126 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 8 chunk 2 mirror 2 host_batch 23 ptr_batch 13  => 51 elems
+    host  1: row_rounds 0 elems (0 rounds) en 3 coords 24 chunk 6 mirror 6 host_batch 31 ptr_batch 17  => 89 elems
+  link wide0: index_rounds 10 elems, t_vals 18, target_batches 2 (66 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 18 chunk 2 mirror 2 host_batch 31 ptr_batch 15  => 72 elems
+  link wide1: index_rounds 14 elems, t_vals 11, target_batches 1 (31 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 11 chunk 2 mirror 2 host_batch 31 ptr_batch 13  => 62 elems
+  link wide2: index_rounds 14 elems, t_vals 12, target_batches 1 (29 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 12 chunk 2 mirror 2 host_batch 31 ptr_batch 13  => 63 elems
+  link wide3: index_rounds 8 elems, t_vals 28, target_batches 2 (70 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 28 chunk 2 mirror 2 host_batch 31 ptr_batch 15  => 82 elems
+  link wide4: index_rounds 2 elems, t_vals 16, target_batches 1 (39 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 16 chunk 1 mirror 1 host_batch 31 ptr_batch 13  => 65 elems
+  link wide5: index_rounds 14 elems, t_vals 50, target_batches 1 (33 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 50 chunk 2 mirror 2 host_batch 31 ptr_batch 13  => 101 elems
+  link wide6: index_rounds 12 elems, t_vals 55, target_batches 1 (35 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 55 chunk 1 mirror 1 host_batch 39 ptr_batch 13  => 112 elems
+  adjacent host  0: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 101 batch 33 src_batch 0
+  adjacent host  1: shift_rounds 21 shift_vals 99 lane_rounds 0 lane_vals 0 batch 33 src_batch 0
+  adjacent host  2: shift_rounds 27 shift_vals 3 lane_rounds 18 lane_vals 17 batch 25 src_batch 0
+  adjacent host  3: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 23 batch 31 src_batch 0
+  adjacent host  4: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 25 batch 29 src_batch 0
+  adjacent host  5: shift_rounds 12 shift_vals 3 lane_rounds 8 lane_vals 19 batch 31 src_batch 0
+  adjacent host  6: shift_rounds 9 shift_vals 3 lane_rounds 6 lane_vals 19 batch 35 src_batch 0
+  adjacent host  7: shift_rounds 0 shift_vals 3 lane_rounds 0 lane_vals 33 batch 39 src_batch 0
+  adjacent host  8: shift_rounds 18 shift_vals 3 lane_rounds 12 lane_vals 111 batch 35 src_batch 0
+  adjacent host  9: shift_rounds 9 shift_vals 3 lane_rounds 6 lane_vals 29 batch 37 src_batch 0
+  adjacent host 10: shift_rounds 6 shift_vals 3 lane_rounds 4 lane_vals 29 batch 33 src_batch 0
+  perm: gkr 45922 B, vals [200, 200], batches 8
+  field 0: 2532 B (outer 11 rounds, inner 13 rounds)
+  field 1: 2172 B (outer 8 rounds, inner 13 rounds)
+  field 2: 2532 B (outer 9 rounds, inner 16 rounds)
+  field 3: 2572 B (outer 8 rounds, inner 18 rounds)
+  field 4: 3012 B (outer 13 rounds, inner 16 rounds)
+  field 5: 2492 B (outer 8 rounds, inner 17 rounds)
+  field 6: 2732 B (outer 10 rounds, inner 17 rounds)
+  field 7: 2212 B (outer 7 rounds, inner 15 rounds)
+  field 8: 1972 B (outer 5 rounds, inner 15 rounds)
+  regions: outer 23 rounds, 13 regions, inner rounds [15, 16, 12, 15, 14, 15, 17, 19, 17, 18, 18, 16, 16]
+prove ops: ExtMul=51699963 ExtScalarMul=13259121 ExtSquare=21768 BaseMul=79962857 Clmul=943078846 Permutation12=846907 Permutation24=0
+verify ops: ExtMul=1017063 ExtScalarMul=98199 ExtSquare=8359 BaseMul=104963 Clmul=16338603 Permutation12=41548 Permutation24=0
+prove_ms 1404.2 verify_ms 25.45
+=== vp c17 activations [1, 190, 452, 210, 250, 123, 127, 16, 8, 3, 120, 1, 5, 4, 1] arena_words 19978
+table logical 2^27 committed 2^27 data_bits 77953856
+  seg entry      2^11
+  seg r0         2^17
+  seg r1         2^24
+  seg r2         2^21
+  seg r3         2^24
+  seg r4         2^22
+  seg r5         2^22
+  seg r6         2^21
+  seg r7         2^19
+  seg r8         2^20
+  seg r9         2^21
+  seg r10        2^25
+  seg r11        2^18
+  seg r12        2^21
+  seg r13        2^18
+  seg r14        2^17
+  seg arena      2^22
+  seg p_entry    2^7
+  seg p0         2^14
+  seg p1         2^19
+  seg p2         2^18
+  seg p3         2^20
+  seg p4         2^19
+  seg p5         2^18
+  seg p6         2^18
+  seg p7         2^16
+  seg p8         2^16
+  seg p9         2^18
+  seg p10        2^20
+  seg p11        2^14
+  seg p12        2^16
+  seg p13        2^14
+  seg p14        2^14
+  seg c_entry    2^6
+  seg c0         2^8
+  seg c9_0       2^7
+  seg c11_0      2^6
+  seg c12_0      2^7
+  seg c14_0      2^7
+  seg c16_0      2^6
+  seg c17_0      2^6
+  seg c50_0      2^6
+  seg c75_9      2^8
+  x13 r0  binpcs_transcript_entry lanes     1 words  1300 body  1300 slotwords     0 | port 1254 advice   18 and    8 lin   20 none    0 depth   3 | arena ports  157: const  157 affine    0 {} other    0 always-on  157
+  x13 r1  binpcs_transcript      lanes   190 words   911 body   911 slotwords     0 | port  339 advice    6 and  320 lin  246 none    0 depth  21 | arena ports   28: const    0 affine    0 {} other   28 always-on    9
+  x13 r2  binpcs_queries         lanes   452 words    62 body    62 slotwords     0 | port   35 advice   12 and   10 lin    5 none    0 depth   6 | arena ports    6: const    0 affine    3 {1} other    3 always-on    3
+  x13 r3  binpcs_leaf0           lanes   210 words  1024 body   512 slotwords   512 | port  177 advice    7 and   10 lin   17 none  301 depth   7 | arena ports   44: const   28 affine   16 {1, 3, 4, 8} other    0 always-on   44
+  x13 r4  binpcs_climb0          lanes   250 words   218 body   218 slotwords     0 | port  130 advice   11 and   44 lin   33 none    0 depth   7 | arena ports   21: const    5 affine    4 {4} other   12 always-on   12
+  x13 r5  binpcs_leaf1           lanes   123 words   512 body   384 slotwords   128 | port  168 advice   22 and   25 lin   57 none  112 depth   7 | arena ports   30: const    7 affine    5 {1, 4} other   18 always-on   18
+  x13 r6  binpcs_climb1          lanes   127 words   218 body   218 slotwords     0 | port  130 advice   11 and   44 lin   33 none    0 depth   7 | arena ports   21: const    5 affine    4 {4} other   12 always-on   12
+  x13 r7  binpcs_fc_a            lanes    16 words   512 body   384 slotwords   128 | port  149 advice   20 and   33 lin   40 none  142 depth   9 | arena ports   44: const    4 affine   24 {3} other   16 always-on   40
+  x13 r8  binpcs_fc_b            lanes     8 words  2048 body  1024 slotwords  1024 | port  304 advice   22 and   17 lin    9 none  672 depth  17 | arena ports   96: const    0 affine   96 {48} other    0 always-on   96
+  x13 r9  binpcs_claims          lanes     3 words  8192 body  4096 slotwords  4096 | port 1877 advice   75 and 1119 lin  424 none  601 depth  66 | arena ports  597: const    4 affine  545 {162, 192} other   48 always-on  405
+  x13 r10 binpcs_wsum            lanes   120 words  4096 body  2048 slotwords  2048 | port  345 advice   13 and    3 lin    7 none 1680 depth   3 | arena ports   87: const   36 affine    0 {} other   51 always-on   84
+  x13 r11 binpcs_frob            lanes     1 words  4096 body  2048 slotwords  2048 | port  702 advice   77 and   76 lin    3 none 1190 depth  76 | arena ports  231: const  231 affine    0 {} other    0 always-on  231
+  x13 r12 binpcs_sigma           lanes     5 words  4096 body  2048 slotwords  2048 | port  233 advice    5 and   67 lin  420 none 1323 depth   3 | arena ports   70: const    6 affine    0 {} other   64 always-on   67
+  x13 r13 binpcs_final_eval      lanes     4 words  1024 body   512 slotwords   512 | port  214 advice    6 and    3 lin    7 none  282 depth   3 | arena ports   64: const   23 affine   41 {40} other    0 always-on   61
+  x13 r14 binpcs_sumcheck_end    lanes     1 words  2048 body  1024 slotwords  1024 | port  555 advice    2 and    1 lin    1 none  465 depth   2 | arena ports  182: const  182 affine    0 {} other    0 always-on  182
+  x3 lane-weighted words: port 243453 advice 17314 and 91896 lin 76998 none 297435 slot 406912
+[slab]     4.510 ms  tile  2^27 -> 2^27 bits, 392 pieces  (r 16.0 MiB, w 16.0 MiB)
+[slab]   103.541 ms  commit  2^27 bits  (r 732.5 MiB, w 729.0 MiB)
+[slab]     0.427 ms  dsig_slab::word_ops::WordAndCo<'_>  +1 claims  (r 0.5 MiB, w 0.2 MiB)
+[slab]   148.426 ms  dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  +15 claims  (r 743.1 MiB, w 327.2 MiB)
+[slab]     3.291 ms  simd-binext/outer    (r 2.5 MiB, w 1.3 MiB)
+[slab]     1.019 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.273 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.100 ms  simd-binext/inner    (r 5.0 MiB, w 2.5 MiB)
+[slab]     5.719 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 7.6 MiB, w 3.8 MiB)
+[slab]     0.640 ms  simd-binext/outer    (r 0.6 MiB, w 0.3 MiB)
+[slab]     0.141 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.062 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.308 ms  simd-binext/inner    (r 1.2 MiB, w 0.6 MiB)
+[slab]     1.176 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 1.9 MiB, w 1.0 MiB)
+[slab]     0.097 ms  simd-binext/outer    (r 0.1 MiB, w 0.0 MiB)
+[slab]     0.035 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.060 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.316 ms  simd-binext/inner    (r 1.2 MiB, w 0.6 MiB)
+[slab]     0.533 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 1.4 MiB, w 0.7 MiB)
+[slab]     0.311 ms  simd-binext/outer    (r 0.2 MiB, w 0.1 MiB)
+[slab]     0.191 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.547 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.884 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]     2.961 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 10.2 MiB, w 5.1 MiB)
+[slab]     0.326 ms  simd-binext/outer    (r 0.3 MiB, w 0.2 MiB)
+[slab]     0.763 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.108 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     6.413 ms  simd-binext/inner    (r 40.0 MiB, w 20.0 MiB)
+[slab]     9.644 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 40.4 MiB, w 20.3 MiB)
+[slab]     5.569 ms  simd-binext/outer    (r 5.0 MiB, w 2.5 MiB)
+[slab]     7.384 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.293 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.464 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]    17.743 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 25.1 MiB, w 12.6 MiB)
+[slab]     0.152 ms  simd-binext/outer    (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.224 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.042 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.424 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.873 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.2 MiB, w 10.1 MiB)
+[slab]     0.330 ms  simd-binext/outer    (r 0.3 MiB, w 0.2 MiB)
+[slab]     0.270 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.932 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.436 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.996 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.4 MiB, w 10.2 MiB)
+[slab]     0.051 ms  simd-binext/outer    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.064 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.232 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.120 ms  simd-binext/inner    (r 5.0 MiB, w 2.5 MiB)
+[slab]     1.494 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 5.1 MiB, w 2.6 MiB)
+[slab]     0.027 ms  simd-binext/outer    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.084 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.511 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.970 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]     2.618 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 10.1 MiB, w 5.1 MiB)
+[slab]     5.225 ms  link/access  w=15 parts=1 hosts=16  (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.244 ms  link/entry-table  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.469 ms  link/index-sumcheck  w=15 parts=1 hosts=16  (r 5.0 MiB, w 1.2 MiB)
+[slab]     0.344 ms  link/part-evals  w=15 parts=1 hosts=16  (r 0.6 MiB, w 0.1 MiB)
+[slab]     0.029 ms  link/target-batches  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.293 ms  link/row-tables  w=15 parts=1 hosts=16  (r 11.0 MiB, w 22.9 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.237 ms  link/row-batches  w=15 parts=1 hosts=16  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.095 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    12.946 ms  link/row-batches  w=15 parts=1 hosts=16  (r 48.7 MiB, w 14.9 MiB)
+[slab]    19.957 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 13.1 MiB, w 3.3 MiB)
+[slab]     9.442 ms  link/row-batches  w=15 parts=1 hosts=16  (r 23.4 MiB, w 5.8 MiB)
+[slab]    11.533 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 5.7 MiB, w 1.4 MiB)
+[slab]     1.114 ms  link/row-batches  w=15 parts=1 hosts=16  (r 1.9 MiB, w 0.6 MiB)
+[slab]    31.671 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 20.6 MiB, w 5.1 MiB)
+[slab]     8.141 ms  link/row-batches  w=15 parts=1 hosts=16  (r 24.4 MiB, w 6.4 MiB)
+[slab]    15.265 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 9.8 MiB, w 2.5 MiB)
+[slab]     3.026 ms  link/row-batches  w=15 parts=1 hosts=16  (r 6.7 MiB, w 1.9 MiB)
+[slab]     7.034 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 7.0 MiB, w 1.7 MiB)
+[slab]     4.165 ms  link/row-batches  w=15 parts=1 hosts=16  (r 11.9 MiB, w 3.4 MiB)
+[slab]     4.998 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 4.9 MiB, w 1.2 MiB)
+[slab]     2.472 ms  link/row-batches  w=15 parts=1 hosts=16  (r 6.4 MiB, w 1.9 MiB)
+[slab]     1.519 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 1.2 MiB, w 0.3 MiB)
+[slab]     3.679 ms  link/row-batches  w=15 parts=1 hosts=16  (r 12.3 MiB, w 3.8 MiB)
+[slab]     1.784 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 1.2 MiB, w 0.3 MiB)
+[slab]    12.881 ms  link/row-batches  w=15 parts=1 hosts=16  (r 44.9 MiB, w 12.9 MiB)
+[slab]     5.947 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 3.3 MiB, w 0.8 MiB)
+[slab]    82.021 ms  link/row-batches  w=15 parts=1 hosts=16  (r 194.2 MiB, w 58.9 MiB)
+[slab]    20.151 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 20.3 MiB, w 5.1 MiB)
+[slab]    32.482 ms  link/row-batches  w=15 parts=1 hosts=16  (r 88.7 MiB, w 22.7 MiB)
+[slab]     0.164 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    23.678 ms  link/row-batches  w=15 parts=1 hosts=16  (r 90.4 MiB, w 26.6 MiB)
+[slab]     1.199 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.9 MiB, w 0.2 MiB)
+[slab]    27.021 ms  link/row-batches  w=15 parts=1 hosts=16  (r 84.4 MiB, w 22.3 MiB)
+[slab]     0.559 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.4 MiB, w 0.1 MiB)
+[slab]     6.196 ms  link/row-batches  w=15 parts=1 hosts=16  (r 22.8 MiB, w 6.8 MiB)
+[slab]     0.123 ms  link/row-sumcheck  w=15 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    12.464 ms  link/row-batches  w=15 parts=1 hosts=16  (r 49.2 MiB, w 15.5 MiB)
+[slab]   381.738 ms  dsig_slab::pointer_link::PointerLinkCo  +33 claims  (r 816.0 MiB, w 251.1 MiB)
+[slab]     0.052 ms  link/access  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.188 ms  link/index-sumcheck  w=10 parts=4 hosts=2  (r 0.2 MiB, w 0.0 MiB)
+[slab]     4.018 ms  link/part-evals  w=10 parts=4 hosts=2  (r 0.3 MiB, w 0.0 MiB)
+[slab]    37.597 ms  link/target-batches  w=10 parts=4 hosts=2  (r 161.4 MiB, w 40.5 MiB)
+[slab]     0.013 ms  link/row-tables  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.225 ms  link/row-batches  w=10 parts=4 hosts=2  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=10 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.000 ms  link/row-batches  w=10 parts=4 hosts=2  (r 40.2 MiB, w 10.2 MiB)
+[slab]    52.226 ms  dsig_slab::pointer_link::PointerLinkCo  +8 claims  (r 202.8 MiB, w 50.9 MiB)
+[slab]     0.072 ms  link/access  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.168 ms  link/index-sumcheck  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.083 ms  link/part-evals  w=5 parts=2 hosts=1  (r 0.2 MiB, w 0.0 MiB)
+[slab]    11.462 ms  link/target-batches  w=5 parts=2 hosts=1  (r 50.1 MiB, w 12.6 MiB)
+[slab]     0.007 ms  link/row-tables  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=5 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.892 ms  link/row-batches  w=5 parts=2 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    23.771 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 90.4 MiB, w 22.7 MiB)
+[slab]     0.071 ms  link/access  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.232 ms  link/index-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.778 ms  link/part-evals  w=8 parts=1 hosts=1  (r 2.0 MiB, w 0.0 MiB)
+[slab]     4.832 ms  link/target-batches  w=8 parts=1 hosts=1  (r 20.1 MiB, w 5.1 MiB)
+[slab]     0.006 ms  link/row-tables  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.429 ms  link/row-batches  w=8 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    18.429 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 62.2 MiB, w 15.2 MiB)
+[slab]     0.063 ms  link/access  w=9 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=9 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.258 ms  link/index-sumcheck  w=9 parts=2 hosts=1  (r 0.1 MiB, w 0.0 MiB)
+[slab]     2.114 ms  link/part-evals  w=9 parts=2 hosts=1  (r 0.8 MiB, w 0.0 MiB)
+[slab]     2.470 ms  link/target-batches  w=9 parts=2 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     0.007 ms  link/row-tables  w=9 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=9 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.706 ms  link/row-batches  w=9 parts=2 hosts=1  (r 40.2 MiB, w 10.1 MiB)
+[slab]    14.698 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 51.2 MiB, w 12.8 MiB)
+[slab]     0.072 ms  link/access  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.213 ms  link/index-sumcheck  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     7.665 ms  link/part-evals  w=4 parts=2 hosts=1  (r 0.3 MiB, w 0.0 MiB)
+[slab]    23.617 ms  link/target-batches  w=4 parts=2 hosts=1  (r 100.1 MiB, w 25.1 MiB)
+[slab]     0.009 ms  link/row-tables  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=4 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.747 ms  link/row-batches  w=4 parts=2 hosts=1  (r 40.2 MiB, w 10.2 MiB)
+[slab]    41.419 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 140.6 MiB, w 35.3 MiB)
+[slab]     0.121 ms  link/access  w=2 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=2 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.270 ms  link/index-sumcheck  w=2 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    23.823 ms  link/part-evals  w=2 parts=1 hosts=1  (r 0.3 MiB, w 0.0 MiB)
+[slab]    45.094 ms  link/target-batches  w=2 parts=1 hosts=1  (r 160.1 MiB, w 40.1 MiB)
+[slab]     0.008 ms  link/row-tables  w=2 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=2 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.710 ms  link/row-batches  w=2 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    80.122 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 200.4 MiB, w 50.2 MiB)
+[slab]     0.140 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.332 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.268 ms  link/part-evals  w=7 parts=1 hosts=1  (r 0.5 MiB, w 0.0 MiB)
+[slab]     2.365 ms  link/target-batches  w=7 parts=1 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     0.006 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.786 ms  link/row-batches  w=7 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    13.991 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 50.7 MiB, w 12.7 MiB)
+[slab]     0.284 ms  link/access  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.026 ms  link/index-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.889 ms  link/part-evals  w=8 parts=1 hosts=1  (r 2.0 MiB, w 0.0 MiB)
+[slab]     4.389 ms  link/target-batches  w=8 parts=1 hosts=1  (r 20.2 MiB, w 5.2 MiB)
+[slab]     0.010 ms  link/row-tables  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.005 ms  link/row-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.685 ms  link/row-batches  w=8 parts=1 hosts=1  (r 40.3 MiB, w 10.3 MiB)
+[slab]    19.374 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 62.6 MiB, w 15.5 MiB)
+[slab]     0.409 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.333 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.683 ms  link/part-evals  w=7 parts=1 hosts=1  (r 4.0 MiB, w 0.0 MiB)
+[slab]    19.871 ms  link/target-batches  w=7 parts=1 hosts=1  (r 80.4 MiB, w 20.4 MiB)
+[slab]     0.023 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.3 MiB, w 0.0 MiB)
+[slab]     0.054 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    69.033 ms  link/row-batches  w=7 parts=1 hosts=1  (r 160.6 MiB, w 40.4 MiB)
+[slab]   101.514 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 245.3 MiB, w 60.8 MiB)
+[slab]   191.116 ms  dsig_slab::adjacent_link::AdjacentLinkCo  +13 claims  (r 489.1 MiB, w 121.8 MiB)
+[slab]   127.880 ms  dsig_slab::keccak_in_place::KeccakInPlaceCo  +12 claims  (r 260.4 MiB, w 72.5 MiB)
+[slab]     0.102 ms  dsig_slab::wiring::Wiring  +1 claims  (r 0.2 MiB, w 0.1 MiB)
+[slab]    73.297 ms  claim batch  120 claims -> 1  (r 412.9 MiB, w 328.9 MiB)
+[slab]  1368.021 ms  open  1 claims  (r 439.0 MiB, w 254.8 MiB)
+[vslab] bind statement  claims 1234916 extmul 0 extscal 0 extsq 0 basemul 0 clmul 0 p12 9102 p24 0
+[vslab] dsig_slab::word_ops::WordAndCo<'_>  claims 1 extmul 1037 extscal 10 extsq 0 basemul 730 clmul 17085 p12 76 p24 0
+[vslab] dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  claims 15 extmul 254940 extscal 24 extsq 0 basemul 1752 clmul 3827772 p12 862 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1432 extscal 19 extsq 3 basemul 949 clmul 23574 p12 110 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 677 extscal 17 extsq 3 basemul 803 clmul 11943 p12 98 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 641 extscal 14 extsq 3 basemul 584 clmul 10944 p12 86 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3731 extscal 15 extsq 3 basemul 657 clmul 57447 p12 98 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3924 extscal 16 extsq 3 basemul 730 clmul 60495 p12 109 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 2927 extscal 68 extsq 3 basemul 1022 clmul 46872 p12 124 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 11057 extscal 32 extsq 3 basemul 584 clmul 167454 p12 100 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1899 extscal 22 extsq 3 basemul 730 clmul 30210 p12 106 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 786 extscal 13 extsq 3 basemul 511 clmul 12966 p12 89 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1050 extscal 12 extsq 3 basemul 438 clmul 16773 p12 86 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 33 extmul 737502 extscal 536 extsq 0 basemul 39128 clmul 11144538 p12 13233 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 8 extmul 6375 extscal 116 extsq 0 basemul 8468 clmul 113373 p12 420 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 3405 extscal 61 extsq 0 basemul 4453 clmul 60408 p12 225 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2420 extscal 47 extsq 0 basemul 3431 clmul 43491 p12 175 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 3837 extscal 61 extsq 0 basemul 4453 clmul 66888 p12 235 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 4229 extscal 62 extsq 0 basemul 4526 clmul 72921 p12 240 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2750 extscal 44 extsq 0 basemul 3212 clmul 47982 p12 174 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2768 extscal 45 extsq 0 basemul 3285 clmul 48405 p12 178 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 5306 extscal 47 extsq 0 basemul 3431 clmul 86781 p12 228 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 7972 extscal 52 extsq 0 basemul 3796 clmul 127536 p12 278 p24 0
+[vslab] dsig_slab::adjacent_link::AdjacentLinkCo  claims 13 extmul 41471 extscal 350 extsq 0 basemul 25550 clmul 675615 p12 1488 p24 0
+[vslab] dsig_slab::keccak_in_place::KeccakInPlaceCo  claims 12 extmul 116587 extscal 184 extsq 1932 basemul 13432 clmul 2098917 p12 1924 p24 0
+[vslab] dsig_slab::wiring::Wiring  claims 1 extmul 1690 extscal 0 extsq 0 basemul 0 clmul 25590 p12 43 p24 0
+[vslab] claim batch  claims 120 extmul 149577 extscal 0 extsq 0 basemul 0 clmul 2243655 p12 1147 p24 0
+[vslab] pcs::verify  claims 1 extmul 17125 extscal 29795 extsq 7040 basemul 2156 clmul 468486 p12 4285 p24 0
+proof 1431585 B (opening 278284 B), digest cc0a339048c4aecd
+statement_bytes 1234916 book_bytes 1379233
+  ports r0  binpcs_transcript_entry arena  157 exec  13 adj  0 static  0 table  0 aligned 17 (perm 17) record   8 terms    4162
+  ports r1  binpcs_transcript      arena   28 exec   0 adj  1 static  0 table  1 aligned  1 (perm  1) record  50 terms    2797
+  ports r2  binpcs_queries         arena    6 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   8 terms     223
+  ports r3  binpcs_leaf0           arena   44 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  11 terms     822
+  ports r4  binpcs_climb0          arena   21 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  12 terms     684
+  ports r5  binpcs_leaf1           arena   30 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  17 terms     975
+  ports r6  binpcs_climb1          arena   21 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  12 terms     684
+  ports r7  binpcs_fc_a            arena   44 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    1103
+  ports r8  binpcs_fc_b            arena   96 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    1783
+  ports r9  binpcs_claims          arena  597 exec   1 adj  1 static  0 table  0 aligned  0 (perm  0) record  16 terms   16288
+  ports r10 binpcs_wsum            arena   87 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  75 terms    1458
+  ports r11 binpcs_frob            arena  231 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    4623
+  ports r12 binpcs_sigma           arena   70 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    3970
+  ports r13 binpcs_final_eval      arena   64 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    1101
+  ports r14 binpcs_sumcheck_end    arena  182 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    2112
+proof parts: shape 160 opening 278284 (batch 2200, pcs 276026) entry 2252 regions 24712 fields 25800 arena_link 863588 exec_link 13332 wide_exec 57528 adjacent 57672 perm 107158 aligned 0 wiring 968
+  link arena: index_rounds 30 elems, t_vals 2, target_batches 1 (15 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 6 chunk 8 mirror 8 host_batch 23 ptr_batch 15  => 64 elems
+    host  1: row_rounds 0 elems (0 rounds) en 157 coords 471 chunk 628 mirror 628 host_batch 35 ptr_batch 29  => 1950 elems
+    host  2: row_rounds 48 elems (8 rounds) en 28 coords 84 chunk 112 mirror 112 host_batch 33 ptr_batch 23  => 442 elems
+    host  3: row_rounds 54 elems (9 rounds) en 6 coords 18 chunk 24 mirror 24 host_batch 25 ptr_batch 19  => 172 elems
+    host  4: row_rounds 48 elems (8 rounds) en 44 coords 132 chunk 176 mirror 176 host_batch 33 ptr_batch 25  => 636 elems
+    host  5: row_rounds 48 elems (8 rounds) en 21 coords 63 chunk 84 mirror 84 host_batch 29 ptr_batch 23  => 354 elems
+    host  6: row_rounds 42 elems (7 rounds) en 30 coords 90 chunk 120 mirror 120 host_batch 31 ptr_batch 23  => 458 elems
+    host  7: row_rounds 42 elems (7 rounds) en 21 coords 63 chunk 84 mirror 84 host_batch 29 ptr_batch 23  => 348 elems
+    host  8: row_rounds 24 elems (4 rounds) en 44 coords 132 chunk 176 mirror 176 host_batch 31 ptr_batch 25  => 610 elems
+    host  9: row_rounds 18 elems (3 rounds) en 96 coords 288 chunk 384 mirror 384 host_batch 35 ptr_batch 27  => 1234 elems
+    host 10: row_rounds 12 elems (2 rounds) en 597 coords 1791 chunk 2388 mirror 2388 host_batch 39 ptr_batch 33  => 7250 elems
+    host 11: row_rounds 42 elems (7 rounds) en 87 coords 261 chunk 348 mirror 348 host_batch 37 ptr_batch 27  => 1152 elems
+    host 12: row_rounds 0 elems (0 rounds) en 231 coords 693 chunk 924 mirror 924 host_batch 37 ptr_batch 29  => 2840 elems
+    host 13: row_rounds 18 elems (3 rounds) en 70 coords 210 chunk 280 mirror 280 host_batch 37 ptr_batch 27  => 924 elems
+    host 14: row_rounds 12 elems (2 rounds) en 64 coords 192 chunk 256 mirror 256 host_batch 33 ptr_batch 25  => 840 elems
+    host 15: row_rounds 0 elems (0 rounds) en 182 coords 546 chunk 728 mirror 728 host_batch 35 ptr_batch 29  => 2250 elems
+  link exec: index_rounds 20 elems, t_vals 32, target_batches 4 (132 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 8 chunk 2 mirror 2 host_batch 23 ptr_batch 13  => 51 elems
+    host  1: row_rounds 0 elems (0 rounds) en 3 coords 24 chunk 6 mirror 6 host_batch 35 ptr_batch 17  => 93 elems
+  link wide0: index_rounds 10 elems, t_vals 18, target_batches 2 (66 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 18 chunk 2 mirror 2 host_batch 35 ptr_batch 15  => 76 elems
+  link wide1: index_rounds 16 elems, t_vals 11, target_batches 1 (33 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 11 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 66 elems
+  link wide2: index_rounds 18 elems, t_vals 24, target_batches 2 (58 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 24 chunk 4 mirror 4 host_batch 35 ptr_batch 15  => 86 elems
+  link wide3: index_rounds 8 elems, t_vals 28, target_batches 2 (70 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 28 chunk 2 mirror 2 host_batch 35 ptr_batch 15  => 86 elems
+  link wide4: index_rounds 4 elems, t_vals 16, target_batches 1 (39 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 16 chunk 1 mirror 1 host_batch 35 ptr_batch 13  => 69 elems
+  link wide5: index_rounds 14 elems, t_vals 17, target_batches 1 (31 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 17 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 72 elems
+  link wide6: index_rounds 16 elems, t_vals 50, target_batches 1 (33 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 50 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 105 elems
+  link wide7: index_rounds 14 elems, t_vals 75, target_batches 1 (37 elems)
+    host  0: row_rounds 8 elems (2 rounds) en 1 coords 75 chunk 2 mirror 2 host_batch 39 ptr_batch 13  => 142 elems
+  adjacent host  0: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 101 batch 33 src_batch 0
+  adjacent host  1: shift_rounds 24 shift_vals 99 lane_rounds 0 lane_vals 0 batch 33 src_batch 0
+  adjacent host  2: shift_rounds 27 shift_vals 3 lane_rounds 18 lane_vals 17 batch 25 src_batch 0
+  adjacent host  3: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 23 batch 33 src_batch 0
+  adjacent host  4: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 25 batch 29 src_batch 0
+  adjacent host  5: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 35 batch 31 src_batch 0
+  adjacent host  6: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 25 batch 29 src_batch 0
+  adjacent host  7: shift_rounds 12 shift_vals 3 lane_rounds 8 lane_vals 19 batch 31 src_batch 0
+  adjacent host  8: shift_rounds 9 shift_vals 3 lane_rounds 6 lane_vals 19 batch 35 src_batch 0
+  adjacent host  9: shift_rounds 6 shift_vals 3 lane_rounds 4 lane_vals 33 batch 39 src_batch 0
+  adjacent host 10: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 151 batch 37 src_batch 0
+  adjacent host 11: shift_rounds 9 shift_vals 3 lane_rounds 6 lane_vals 29 batch 37 src_batch 0
+  adjacent host 12: shift_rounds 6 shift_vals 3 lane_rounds 4 lane_vals 29 batch 33 src_batch 0
+  perm: gkr 47842 B, vals [550, 550], batches 12
+  field 0: 2932 B (outer 13 rounds, inner 15 rounds)
+  field 1: 2532 B (outer 11 rounds, inner 13 rounds)
+  field 2: 2172 B (outer 8 rounds, inner 13 rounds)
+  field 3: 2532 B (outer 9 rounds, inner 16 rounds)
+  field 4: 2812 B (outer 10 rounds, inner 18 rounds)
+  field 5: 3212 B (outer 14 rounds, inner 17 rounds)
+  field 6: 2492 B (outer 8 rounds, inner 17 rounds)
+  field 7: 2732 B (outer 10 rounds, inner 17 rounds)
+  field 8: 2212 B (outer 7 rounds, inner 15 rounds)
+  field 9: 2172 B (outer 6 rounds, inner 16 rounds)
+  regions: outer 24 rounds, 15 regions, inner rounds [17, 16, 12, 16, 14, 15, 14, 15, 17, 19, 18, 18, 18, 16, 17]
+prove ops: ExtMul=93751263 ExtScalarMul=28310630 ExtSquare=57993 BaseMul=177216379 Clmul=1800881458 Permutation12=7289878 Permutation24=0
+verify ops: ExtMul=1387115 ExtScalarMul=31662 ExtSquare=9002 BaseMul=128811 Clmul=21608121 Permutation12=54949 Permutation24=0
+prove_ms 2828.0 verify_ms 32.57
+=== vp c22 activations [1, 283, 181, 177, 976, 167, 636, 64, 64, 2, 80, 1, 5, 32, 1] arena_words 67538
+table logical 2^28 committed 2^28 data_bits 141944064
+  seg entry      2^11
+  seg r0         2^17
+  seg r1         2^25
+  seg r2         2^20
+  seg r3         2^25
+  seg r4         2^24
+  seg r5         2^24
+  seg r6         2^24
+  seg r7         2^24
+  seg r8         2^24
+  seg r9         2^20
+  seg r10        2^25
+  seg r11        2^18
+  seg r12        2^21
+  seg r13        2^21
+  seg r14        2^17
+  seg arena      2^24
+  seg p_entry    2^7
+  seg p0         2^14
+  seg p1         2^20
+  seg p2         2^17
+  seg p3         2^20
+  seg p4         2^21
+  seg p5         2^20
+  seg p6         2^21
+  seg p7         2^20
+  seg p8         2^20
+  seg p9         2^17
+  seg p10        2^20
+  seg p11        2^14
+  seg p12        2^16
+  seg p13        2^18
+  seg p14        2^14
+  seg c_entry    2^6
+  seg c0         2^8
+  seg c9_0       2^7
+  seg c11_0      2^6
+  seg c12_0      2^7
+  seg c14_0      2^7
+  seg c16_0      2^6
+  seg c17_0      2^6
+  seg c50_0      2^6
+  seg c100_9     2^7
+  x13 r0  binpcs_transcript_entry lanes     1 words  1125 body  1125 slotwords     0 | port 1079 advice   18 and    8 lin   20 none    0 depth   3 | arena ports  137: const  137 affine    0 {} other    0 always-on  137
+  x13 r1  binpcs_transcript      lanes   283 words   911 body   911 slotwords     0 | port  339 advice    6 and  320 lin  246 none    0 depth  21 | arena ports   28: const    0 affine    0 {} other   28 always-on    9
+  x13 r2  binpcs_queries         lanes   181 words    62 body    62 slotwords     0 | port   35 advice   12 and   10 lin    5 none    0 depth   6 | arena ports    6: const    0 affine    3 {1} other    3 always-on    3
+  x13 r3  binpcs_leaf0           lanes   177 words  2048 body  1024 slotwords  1024 | port  263 advice    7 and   10 lin   22 none  722 depth   7 | arena ports   59: const   35 affine   24 {1, 3, 4, 16} other    0 always-on   59
+  x13 r4  binpcs_climb0          lanes   976 words   218 body   218 slotwords     0 | port  130 advice   11 and   44 lin   33 none    0 depth   7 | arena ports   21: const    5 affine    4 {4} other   12 always-on   12
+  x13 r5  binpcs_leaf1           lanes   167 words   768 body   512 slotwords   256 | port  280 advice   38 and   40 lin  100 none   54 depth   7 | arena ports   51: const   14 affine    5 {1, 4} other   32 always-on   26
+  x13 r6  binpcs_climb1          lanes   636 words   218 body   218 slotwords     0 | port  130 advice   11 and   44 lin   33 none    0 depth   7 | arena ports   21: const    5 affine    4 {4} other   12 always-on   12
+  x13 r7  binpcs_fc_a            lanes    64 words  4096 body  2048 slotwords  2048 | port  509 advice   56 and  129 lin  113 none 1241 depth  33 | arena ports  164: const    4 affine    0 {} other  160 always-on  160
+  x13 r8  binpcs_fc_b            lanes    64 words  4096 body  2048 slotwords  2048 | port  592 advice   38 and   33 lin   12 none 1373 depth  33 | arena ports  192: const    0 affine  192 {96} other    0 always-on  192
+  x13 r9  binpcs_claims          lanes     2 words  8192 body  4096 slotwords  4096 | port 1935 advice   75 and 1144 lin  449 none  493 depth  66 | arena ports  608: const  195 affine  413 {61, 161, 192} other    0 always-on  416
+  x13 r10 binpcs_wsum            lanes    80 words  4096 body  2048 slotwords  2048 | port  418 advice   13 and    3 lin    7 none 1607 depth   3 | arena ports  103: const   52 affine    0 {} other   51 always-on  100
+  x13 r11 binpcs_frob            lanes     1 words  4096 body  2048 slotwords  2048 | port  705 advice   77 and   76 lin    3 none 1187 depth  76 | arena ports  232: const  232 affine    0 {} other    0 always-on  232
+  x13 r12 binpcs_sigma           lanes     5 words  4096 body  2048 slotwords  2048 | port  236 advice    5 and   67 lin  420 none 1320 depth   3 | arena ports   71: const    7 affine    0 {} other   64 always-on   68
+  x13 r13 binpcs_final_eval      lanes    32 words  1024 body   512 slotwords   512 | port  247 advice    6 and    3 lin   10 none  246 depth   3 | arena ports   75: const   34 affine   41 {40} other    0 always-on   72
+  x13 r14 binpcs_sumcheck_end    lanes     1 words  2048 body  1024 slotwords  1024 | port  768 advice    2 and    1 lin    1 none  252 depth   2 | arena ports  253: const  253 affine    0 {} other    0 always-on  253
+  x3 lane-weighted words: port 524553 advice 36707 and 185160 lin 156215 none 449565 slot 687872
+[slab]     6.756 ms  tile  2^28 -> 2^28 bits, 363 pieces  (r 32.0 MiB, w 32.0 MiB)
+[slab]   213.159 ms  commit  2^28 bits  (r 1465.0 MiB, w 1458.0 MiB)
+[slab]     0.423 ms  dsig_slab::word_ops::WordAndCo<'_>  +1 claims  (r 0.5 MiB, w 0.2 MiB)
+[slab]   199.978 ms  dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  +15 claims  (r 1117.7 MiB, w 538.4 MiB)
+[slab]     6.736 ms  simd-binext/outer    (r 5.0 MiB, w 2.5 MiB)
+[slab]     1.598 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.492 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.949 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]    10.813 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 15.1 MiB, w 7.6 MiB)
+[slab]     1.408 ms  simd-binext/outer    (r 1.3 MiB, w 0.6 MiB)
+[slab]     0.360 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.113 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.582 ms  simd-binext/inner    (r 2.5 MiB, w 1.2 MiB)
+[slab]     2.490 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 3.8 MiB, w 2.0 MiB)
+[slab]     5.948 ms  simd-binext/outer    (r 2.5 MiB, w 1.3 MiB)
+[slab]     1.530 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.044 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.400 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]    11.953 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 22.6 MiB, w 11.3 MiB)
+[slab]     8.676 ms  simd-binext/outer    (r 2.5 MiB, w 1.3 MiB)
+[slab]     3.334 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.038 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.457 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]    16.545 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 22.6 MiB, w 11.3 MiB)
+[slab]     0.186 ms  simd-binext/outer    (r 0.2 MiB, w 0.1 MiB)
+[slab]     0.471 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     2.187 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     6.420 ms  simd-binext/inner    (r 40.0 MiB, w 20.0 MiB)
+[slab]     9.298 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 40.3 MiB, w 20.2 MiB)
+[slab]    10.074 ms  simd-binext/outer    (r 10.0 MiB, w 5.0 MiB)
+[slab]     6.229 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.476 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.420 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]    21.234 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 30.1 MiB, w 15.1 MiB)
+[slab]     0.159 ms  simd-binext/outer    (r 0.1 MiB, w 0.1 MiB)
+[slab]     0.167 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.039 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.391 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.787 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.2 MiB, w 10.1 MiB)
+[slab]     0.318 ms  simd-binext/outer    (r 0.3 MiB, w 0.2 MiB)
+[slab]     0.249 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.951 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     3.430 ms  simd-binext/inner    (r 20.0 MiB, w 10.0 MiB)
+[slab]     4.977 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 20.4 MiB, w 10.2 MiB)
+[slab]     0.341 ms  simd-binext/outer    (r 0.3 MiB, w 0.2 MiB)
+[slab]     0.254 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.241 ms  simd-binext/weights    (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.102 ms  simd-binext/inner    (r 5.0 MiB, w 2.5 MiB)
+[slab]     1.965 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 5.4 MiB, w 2.7 MiB)
+[slab]     0.028 ms  simd-binext/outer    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.101 ms  simd-binext/fold    (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.515 ms  simd-binext/weights    (r 0.1 MiB, w 0.1 MiB)
+[slab]     1.926 ms  simd-binext/inner    (r 10.0 MiB, w 5.0 MiB)
+[slab]     2.598 ms  dsig_slab::binext_mul::SimdBinExtMulCo<'_>  +1 claims  (r 10.1 MiB, w 5.1 MiB)
+[slab]    11.943 ms  link/access  w=17 parts=1 hosts=16  (r 0.3 MiB, w 0.3 MiB)
+[slab]     0.704 ms  link/entry-table  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.592 ms  link/index-sumcheck  w=17 parts=1 hosts=16  (r 20.0 MiB, w 5.0 MiB)
+[slab]     0.933 ms  link/part-evals  w=17 parts=1 hosts=16  (r 2.1 MiB, w 0.1 MiB)
+[slab]     0.023 ms  link/target-batches  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    30.229 ms  link/row-tables  w=17 parts=1 hosts=16  (r 24.4 MiB, w 68.5 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.246 ms  link/row-batches  w=17 parts=1 hosts=16  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.131 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    15.944 ms  link/row-batches  w=17 parts=1 hosts=16  (r 48.2 MiB, w 14.4 MiB)
+[slab]    62.271 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 30.6 MiB, w 7.7 MiB)
+[slab]    12.521 ms  link/row-batches  w=17 parts=1 hosts=16  (r 25.5 MiB, w 5.9 MiB)
+[slab]     6.078 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 3.3 MiB, w 0.8 MiB)
+[slab]     0.791 ms  link/row-batches  w=17 parts=1 hosts=16  (r 1.7 MiB, w 0.5 MiB)
+[slab]    55.893 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 32.2 MiB, w 8.0 MiB)
+[slab]    18.828 ms  link/row-batches  w=17 parts=1 hosts=16  (r 46.8 MiB, w 11.7 MiB)
+[slab]   100.632 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 46.0 MiB, w 11.5 MiB)
+[slab]     6.585 ms  link/row-batches  w=17 parts=1 hosts=16  (r 8.5 MiB, w 2.1 MiB)
+[slab]    48.738 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 27.8 MiB, w 7.0 MiB)
+[slab]     9.565 ms  link/row-batches  w=17 parts=1 hosts=16  (r 24.6 MiB, w 6.5 MiB)
+[slab]    99.471 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 46.0 MiB, w 11.5 MiB)
+[slab]     5.950 ms  link/row-batches  w=17 parts=1 hosts=16  (r 8.5 MiB, w 2.1 MiB)
+[slab]    25.625 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 22.1 MiB, w 5.5 MiB)
+[slab]    31.391 ms  link/row-batches  w=17 parts=1 hosts=16  (r 91.0 MiB, w 25.1 MiB)
+[slab]    29.764 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 25.8 MiB, w 6.5 MiB)
+[slab]    33.163 ms  link/row-batches  w=17 parts=1 hosts=16  (r 91.6 MiB, w 25.7 MiB)
+[slab]     2.511 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 1.3 MiB, w 0.3 MiB)
+[slab]    66.623 ms  link/row-batches  w=17 parts=1 hosts=16  (r 194.1 MiB, w 59.1 MiB)
+[slab]    31.503 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 28.0 MiB, w 7.0 MiB)
+[slab]    31.551 ms  link/row-batches  w=17 parts=1 hosts=16  (r 89.0 MiB, w 23.0 MiB)
+[slab]     0.210 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    24.700 ms  link/row-batches  w=17 parts=1 hosts=16  (r 90.4 MiB, w 26.6 MiB)
+[slab]     1.667 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 1.1 MiB, w 0.3 MiB)
+[slab]    25.651 ms  link/row-batches  w=17 parts=1 hosts=16  (r 84.4 MiB, w 22.3 MiB)
+[slab]     6.353 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 5.0 MiB, w 1.2 MiB)
+[slab]     7.344 ms  link/row-batches  w=17 parts=1 hosts=16  (r 24.5 MiB, w 7.4 MiB)
+[slab]     0.203 ms  link/row-sumcheck  w=17 parts=1 hosts=16  (r 0.0 MiB, w 0.0 MiB)
+[slab]    13.457 ms  link/row-batches  w=17 parts=1 hosts=16  (r 50.9 MiB, w 17.1 MiB)
+[slab]   824.338 ms  dsig_slab::pointer_link::PointerLinkCo  +33 claims  (r 1196.6 MiB, w 391.1 MiB)
+[slab]     0.075 ms  link/access  w=9 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=9 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.167 ms  link/index-sumcheck  w=9 parts=4 hosts=2  (r 0.1 MiB, w 0.0 MiB)
+[slab]     3.461 ms  link/part-evals  w=9 parts=4 hosts=2  (r 0.1 MiB, w 0.0 MiB)
+[slab]    37.698 ms  link/target-batches  w=9 parts=4 hosts=2  (r 161.4 MiB, w 40.5 MiB)
+[slab]     0.014 ms  link/row-tables  w=9 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.002 ms  link/row-sumcheck  w=9 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.215 ms  link/row-batches  w=9 parts=4 hosts=2  (r 0.7 MiB, w 0.2 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=9 parts=4 hosts=2  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.864 ms  link/row-batches  w=9 parts=4 hosts=2  (r 40.2 MiB, w 10.2 MiB)
+[slab]    51.646 ms  dsig_slab::pointer_link::PointerLinkCo  +8 claims  (r 202.6 MiB, w 50.9 MiB)
+[slab]     0.077 ms  link/access  w=7 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.195 ms  link/index-sumcheck  w=7 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    14.662 ms  link/part-evals  w=7 parts=2 hosts=1  (r 4.0 MiB, w 0.0 MiB)
+[slab]    38.376 ms  link/target-batches  w=7 parts=2 hosts=1  (r 160.1 MiB, w 40.1 MiB)
+[slab]     0.009 ms  link/row-tables  w=7 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=7 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.963 ms  link/row-batches  w=7 parts=2 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    63.388 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 204.3 MiB, w 50.2 MiB)
+[slab]     0.121 ms  link/access  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.253 ms  link/index-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     4.554 ms  link/part-evals  w=8 parts=1 hosts=1  (r 4.0 MiB, w 0.0 MiB)
+[slab]     9.977 ms  link/target-batches  w=8 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]     0.008 ms  link/row-tables  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.008 ms  link/row-batches  w=8 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    25.014 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 84.2 MiB, w 20.2 MiB)
+[slab]     0.098 ms  link/access  w=11 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=11 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.552 ms  link/index-sumcheck  w=11 parts=2 hosts=1  (r 0.3 MiB, w 0.1 MiB)
+[slab]     8.130 ms  link/part-evals  w=11 parts=2 hosts=1  (r 4.2 MiB, w 0.2 MiB)
+[slab]     2.607 ms  link/target-batches  w=11 parts=2 hosts=1  (r 10.1 MiB, w 2.6 MiB)
+[slab]     0.008 ms  link/row-tables  w=11 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=11 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.494 ms  link/row-batches  w=11 parts=2 hosts=1  (r 40.2 MiB, w 10.1 MiB)
+[slab]    21.980 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 54.8 MiB, w 13.0 MiB)
+[slab]     0.091 ms  link/access  w=6 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=6 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.215 ms  link/index-sumcheck  w=6 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     6.576 ms  link/part-evals  w=6 parts=2 hosts=1  (r 0.5 MiB, w 0.0 MiB)
+[slab]    26.184 ms  link/target-batches  w=6 parts=2 hosts=1  (r 100.1 MiB, w 25.1 MiB)
+[slab]     0.011 ms  link/row-tables  w=6 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=6 parts=2 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.907 ms  link/row-batches  w=6 parts=2 hosts=1  (r 40.2 MiB, w 10.2 MiB)
+[slab]    44.087 ms  dsig_slab::pointer_link::PointerLinkCo  +4 claims  (r 140.9 MiB, w 35.3 MiB)
+[slab]     0.133 ms  link/access  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.270 ms  link/index-sumcheck  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    14.412 ms  link/part-evals  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    40.149 ms  link/target-batches  w=1 parts=1 hosts=1  (r 160.1 MiB, w 40.1 MiB)
+[slab]     0.007 ms  link/row-tables  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=1 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.821 ms  link/row-batches  w=1 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    65.894 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 200.2 MiB, w 50.2 MiB)
+[slab]     0.150 ms  link/access  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.376 ms  link/index-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     3.362 ms  link/part-evals  w=8 parts=1 hosts=1  (r 2.0 MiB, w 0.0 MiB)
+[slab]     4.398 ms  link/target-batches  w=8 parts=1 hosts=1  (r 20.1 MiB, w 5.1 MiB)
+[slab]     0.006 ms  link/row-tables  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.003 ms  link/row-sumcheck  w=8 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     9.914 ms  link/row-batches  w=8 parts=1 hosts=1  (r 40.1 MiB, w 10.1 MiB)
+[slab]    18.294 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 62.3 MiB, w 15.2 MiB)
+[slab]     0.303 ms  link/access  w=9 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=9 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.264 ms  link/index-sumcheck  w=9 parts=1 hosts=1  (r 0.1 MiB, w 0.0 MiB)
+[slab]     5.422 ms  link/part-evals  w=9 parts=1 hosts=1  (r 4.0 MiB, w 0.0 MiB)
+[slab]     4.658 ms  link/target-batches  w=9 parts=1 hosts=1  (r 20.2 MiB, w 5.2 MiB)
+[slab]     0.012 ms  link/row-tables  w=9 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.004 ms  link/row-sumcheck  w=9 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    10.935 ms  link/row-batches  w=9 parts=1 hosts=1  (r 40.3 MiB, w 10.3 MiB)
+[slab]    22.692 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 64.7 MiB, w 15.6 MiB)
+[slab]     0.659 ms  link/access  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     0.001 ms  link/entry-table  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     1.866 ms  link/index-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]     8.417 ms  link/part-evals  w=7 parts=1 hosts=1  (r 4.0 MiB, w 0.0 MiB)
+[slab]    21.271 ms  link/target-batches  w=7 parts=1 hosts=1  (r 80.5 MiB, w 20.5 MiB)
+[slab]     0.025 ms  link/row-tables  w=7 parts=1 hosts=1  (r 0.1 MiB, w 0.0 MiB)
+[slab]     0.031 ms  link/row-sumcheck  w=7 parts=1 hosts=1  (r 0.0 MiB, w 0.0 MiB)
+[slab]    57.073 ms  link/row-batches  w=7 parts=1 hosts=1  (r 160.5 MiB, w 40.5 MiB)
+[slab]    89.486 ms  dsig_slab::pointer_link::PointerLinkCo  +3 claims  (r 245.2 MiB, w 61.0 MiB)
+[slab]   228.822 ms  dsig_slab::adjacent_link::AdjacentLinkCo  +13 claims  (r 646.9 MiB, w 158.3 MiB)
+[slab]   198.395 ms  dsig_slab::keccak_in_place::KeccakInPlaceCo  +12 claims  (r 375.5 MiB, w 99.3 MiB)
+[slab]     0.102 ms  dsig_slab::wiring::Wiring  +1 claims  (r 0.2 MiB, w 0.1 MiB)
+[slab]   133.523 ms  claim batch  120 claims -> 1  (r 727.6 MiB, w 570.6 MiB)
+[slab]  2609.210 ms  open  1 claims  (r 878.0 MiB, w 509.5 MiB)
+[vslab] bind statement  claims 1914844 extmul 0 extscal 0 extsq 0 basemul 0 clmul 0 p12 14101 p24 0
+[vslab] dsig_slab::word_ops::WordAndCo<'_>  claims 1 extmul 1037 extscal 10 extsq 0 basemul 730 clmul 17085 p12 75 p24 0
+[vslab] dsig_slab::word_ops::RaggedSimdWordAndCo<'_>  claims 15 extmul 295703 extscal 25 extsq 0 basemul 1825 clmul 4439370 p12 883 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 2567 extscal 20 extsq 3 basemul 1022 clmul 40752 p12 118 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 872 extscal 18 extsq 3 basemul 876 clmul 15021 p12 103 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 10189 extscal 19 extsq 3 basemul 949 clmul 154929 p12 118 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 15761 extscal 19 extsq 3 basemul 949 clmul 238509 p12 118 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3878 extscal 15 extsq 3 basemul 657 clmul 59652 p12 106 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 3872 extscal 69 extsq 3 basemul 1095 clmul 61200 p12 127 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 11057 extscal 32 extsq 3 basemul 584 clmul 167454 p12 100 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1899 extscal 22 extsq 3 basemul 730 clmul 30210 p12 106 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1008 extscal 16 extsq 3 basemul 730 clmul 16755 p12 98 p24 0
+[vslab] dsig_slab::binext_mul::SimdBinExtMulCo<'_>  claims 1 extmul 1236 extscal 12 extsq 3 basemul 438 clmul 19563 p12 86 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 33 extmul 1027312 extscal 562 extsq 0 basemul 41026 clmul 15495666 p12 18093 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 8 extmul 6338 extscal 115 extsq 0 basemul 8395 clmul 112665 p12 416 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 3736 extscal 67 extsq 0 basemul 4891 clmul 66291 p12 246 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2472 extscal 48 extsq 0 basemul 3504 clmul 44424 p12 178 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 3976 extscal 63 extsq 0 basemul 4599 clmul 69279 p12 242 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 4 extmul 4294 extscal 64 extsq 0 basemul 4672 clmul 74202 p12 245 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2718 extscal 43 extsq 0 basemul 3139 clmul 47349 p12 170 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 2864 extscal 47 extsq 0 basemul 3431 clmul 50151 p12 184 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 5338 extscal 48 extsq 0 basemul 3504 clmul 87414 p12 230 p24 0
+[vslab] dsig_slab::pointer_link::PointerLinkCo  claims 3 extmul 9960 extscal 51 extsq 0 basemul 3723 clmul 157203 p12 306 p24 0
+[vslab] dsig_slab::adjacent_link::AdjacentLinkCo  claims 13 extmul 45419 extscal 383 extsq 0 basemul 27959 clmul 739884 p12 1618 p24 0
+[vslab] dsig_slab::keccak_in_place::KeccakInPlaceCo  claims 12 extmul 114889 extscal 188 extsq 1932 basemul 13724 clmul 2074059 p12 1953 p24 0
+[vslab] dsig_slab::wiring::Wiring  claims 1 extmul 3706 extscal 0 extsq 0 basemul 0 clmul 55830 p12 42 p24 0
+[vslab] claim batch  claims 120 extmul 147747 extscal 0 extsq 0 basemul 0 clmul 2216205 p12 1186 p24 0
+[vslab] pcs::verify  claims 1 extmul 17889 extscal 54301 extsq 7360 basemul 2277 clmul 604197 p12 4832 p24 0
+proof 1815893 B (opening 318272 B), digest 7250226994676306
+statement_bytes 1914844 book_bytes 2132014
+  ports r0  binpcs_transcript_entry arena  137 exec  13 adj  0 static  0 table  0 aligned 14 (perm 14) record   8 terms    3727
+  ports r1  binpcs_transcript      arena   28 exec   0 adj  1 static  0 table  1 aligned  1 (perm  1) record  50 terms    2797
+  ports r2  binpcs_queries         arena    6 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   8 terms     223
+  ports r3  binpcs_leaf0           arena   59 exec   0 adj  1 static  0 table  0 aligned  2 (perm  2) record  11 terms    1174
+  ports r4  binpcs_climb0          arena   21 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  12 terms     684
+  ports r5  binpcs_leaf1           arena   51 exec   0 adj  1 static  0 table  0 aligned  2 (perm  2) record  17 terms    1640
+  ports r6  binpcs_climb1          arena   21 exec   0 adj  1 static  0 table  0 aligned  1 (perm  1) record  12 terms     684
+  ports r7  binpcs_fc_a            arena  164 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    3787
+  ports r8  binpcs_fc_b            arena  192 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record   9 terms    3455
+  ports r9  binpcs_claims          arena  608 exec   1 adj  1 static  0 table  0 aligned  0 (perm  0) record  16 terms   16737
+  ports r10 binpcs_wsum            arena  103 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record 100 terms    1696
+  ports r11 binpcs_frob            arena  232 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    4631
+  ports r12 binpcs_sigma           arena   71 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    3978
+  ports r13 binpcs_final_eval      arena   75 exec   0 adj  1 static  0 table  0 aligned  0 (perm  0) record  14 terms    1249
+  ports r14 binpcs_sumcheck_end    arena  253 exec   0 adj  0 static  0 table  0 aligned  0 (perm  0) record   8 terms    2933
+proof parts: shape 160 opening 318272 (batch 2280, pcs 315934) entry 2252 regions 25312 fields 28040 arena_link 1197468 exec_link 13252 wide_exec 60728 adjacent 62872 perm 106438 aligned 0 wiring 968
+  link arena: index_rounds 34 elems, t_vals 2, target_batches 1 (15 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 6 chunk 10 mirror 10 host_batch 23 ptr_batch 15  => 68 elems
+    host  1: row_rounds 0 elems (0 rounds) en 137 coords 411 chunk 685 mirror 685 host_batch 35 ptr_batch 29  => 1984 elems
+    host  2: row_rounds 63 elems (9 rounds) en 28 coords 84 chunk 140 mirror 140 host_batch 33 ptr_batch 23  => 513 elems
+    host  3: row_rounds 56 elems (8 rounds) en 6 coords 18 chunk 30 mirror 30 host_batch 25 ptr_batch 19  => 186 elems
+    host  4: row_rounds 56 elems (8 rounds) en 59 coords 177 chunk 295 mirror 295 host_batch 35 ptr_batch 25  => 944 elems
+    host  5: row_rounds 70 elems (10 rounds) en 21 coords 63 chunk 105 mirror 105 host_batch 29 ptr_batch 23  => 418 elems
+    host  6: row_rounds 56 elems (8 rounds) en 51 coords 153 chunk 255 mirror 255 host_batch 33 ptr_batch 25  => 830 elems
+    host  7: row_rounds 70 elems (10 rounds) en 21 coords 63 chunk 105 mirror 105 host_batch 29 ptr_batch 23  => 418 elems
+    host  8: row_rounds 42 elems (6 rounds) en 164 coords 492 chunk 820 mirror 820 host_batch 37 ptr_batch 29  => 2406 elems
+    host  9: row_rounds 42 elems (6 rounds) en 192 coords 576 chunk 960 mirror 960 host_batch 37 ptr_batch 29  => 2798 elems
+    host 10: row_rounds 7 elems (1 rounds) en 608 coords 1824 chunk 3040 mirror 3040 host_batch 39 ptr_batch 33  => 8593 elems
+    host 11: row_rounds 49 elems (7 rounds) en 103 coords 309 chunk 515 mirror 515 host_batch 37 ptr_batch 27  => 1557 elems
+    host 12: row_rounds 0 elems (0 rounds) en 232 coords 696 chunk 1160 mirror 1160 host_batch 37 ptr_batch 29  => 3316 elems
+    host 13: row_rounds 21 elems (3 rounds) en 71 coords 213 chunk 355 mirror 355 host_batch 37 ptr_batch 27  => 1081 elems
+    host 14: row_rounds 35 elems (5 rounds) en 75 coords 225 chunk 375 mirror 375 host_batch 33 ptr_batch 27  => 1147 elems
+    host 15: row_rounds 0 elems (0 rounds) en 253 coords 759 chunk 1265 mirror 1265 host_batch 35 ptr_batch 29  => 3608 elems
+  link exec: index_rounds 18 elems, t_vals 32, target_batches 4 (132 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 8 chunk 2 mirror 2 host_batch 23 ptr_batch 13  => 51 elems
+    host  1: row_rounds 0 elems (0 rounds) en 3 coords 24 chunk 6 mirror 6 host_batch 35 ptr_batch 17  => 93 elems
+  link wide0: index_rounds 14 elems, t_vals 18, target_batches 2 (74 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 18 chunk 4 mirror 4 host_batch 35 ptr_batch 15  => 80 elems
+  link wide1: index_rounds 16 elems, t_vals 11, target_batches 1 (35 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 11 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 66 elems
+  link wide2: index_rounds 22 elems, t_vals 24, target_batches 2 (58 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 24 chunk 6 mirror 6 host_batch 35 ptr_batch 15  => 90 elems
+  link wide3: index_rounds 12 elems, t_vals 28, target_batches 2 (70 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 2 coords 28 chunk 2 mirror 2 host_batch 35 ptr_batch 15  => 86 elems
+  link wide4: index_rounds 2 elems, t_vals 16, target_batches 1 (39 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 16 chunk 1 mirror 1 host_batch 35 ptr_batch 13  => 69 elems
+  link wide5: index_rounds 16 elems, t_vals 17, target_batches 1 (33 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 17 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 72 elems
+  link wide6: index_rounds 18 elems, t_vals 50, target_batches 1 (33 elems)
+    host  0: row_rounds 0 elems (0 rounds) en 1 coords 50 chunk 2 mirror 2 host_batch 35 ptr_batch 13  => 105 elems
+  link wide7: index_rounds 14 elems, t_vals 100, target_batches 1 (37 elems)
+    host  0: row_rounds 4 elems (1 rounds) en 1 coords 100 chunk 2 mirror 2 host_batch 39 ptr_batch 13  => 163 elems
+  adjacent host  0: shift_rounds 27 shift_vals 3 lane_rounds 18 lane_vals 101 batch 33 src_batch 0
+  adjacent host  1: shift_rounds 27 shift_vals 99 lane_rounds 0 lane_vals 0 batch 33 src_batch 0
+  adjacent host  2: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 17 batch 25 src_batch 0
+  adjacent host  3: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 23 batch 35 src_batch 0
+  adjacent host  4: shift_rounds 30 shift_vals 3 lane_rounds 20 lane_vals 25 batch 29 src_batch 0
+  adjacent host  5: shift_rounds 24 shift_vals 3 lane_rounds 16 lane_vals 35 batch 33 src_batch 0
+  adjacent host  6: shift_rounds 30 shift_vals 3 lane_rounds 20 lane_vals 25 batch 29 src_batch 0
+  adjacent host  7: shift_rounds 18 shift_vals 3 lane_rounds 12 lane_vals 19 batch 37 src_batch 0
+  adjacent host  8: shift_rounds 18 shift_vals 3 lane_rounds 12 lane_vals 19 batch 37 src_batch 0
+  adjacent host  9: shift_rounds 3 shift_vals 3 lane_rounds 2 lane_vals 33 batch 39 src_batch 0
+  adjacent host 10: shift_rounds 21 shift_vals 3 lane_rounds 14 lane_vals 201 batch 37 src_batch 0
+  adjacent host 11: shift_rounds 9 shift_vals 3 lane_rounds 6 lane_vals 29 batch 37 src_batch 0
+  adjacent host 12: shift_rounds 15 shift_vals 3 lane_rounds 10 lane_vals 29 batch 33 src_batch 0
+  perm: gkr 48802 B, vals [525, 525], batches 12
+  field 0: 3132 B (outer 14 rounds, inner 16 rounds)
+  field 1: 2732 B (outer 12 rounds, inner 14 rounds)
+  field 2: 3092 B (outer 13 rounds, inner 17 rounds)
+  field 3: 3092 B (outer 13 rounds, inner 17 rounds)
+  field 4: 2692 B (outer 9 rounds, inner 18 rounds)
+  field 5: 3332 B (outer 15 rounds, inner 17 rounds)
+  field 6: 2492 B (outer 8 rounds, inner 17 rounds)
+  field 7: 2732 B (outer 10 rounds, inner 17 rounds)
+  field 8: 2572 B (outer 10 rounds, inner 15 rounds)
+  field 9: 2172 B (outer 6 rounds, inner 16 rounds)
+  regions: outer 25 rounds, 15 regions, inner rounds [17, 16, 12, 17, 14, 16, 14, 18, 18, 19, 18, 18, 18, 16, 17]
+prove ops: ExtMul=154061464 ExtScalarMul=56602026 ExtSquare=81033 BaseMul=371204069 Clmul=3124879428 Permutation12=3921024 Permutation24=0
+verify ops: ExtMul=1747737 ExtScalarMul=56257 ExtSquare=9322 BaseMul=135429 Clmul=27155319 Permutation12=73546 Permutation24=0
+prove_ms 4941.3 verify_ms 41.24
+test sem_vm::query_tests::query_phase_measure ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 176 filtered out; finished in 9.51s
+
+MEASURE_RC=0
+ALL_DONE
