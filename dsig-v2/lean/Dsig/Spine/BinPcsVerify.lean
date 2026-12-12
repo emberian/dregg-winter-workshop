@@ -800,7 +800,8 @@ theorem sigmaOf_eq (pf : Proof) (K : Nat) (η α : E) :
 accepts a proof at a plan-table row `r`, then at the coins its transcript drew (`coins`) the
 grinding word passes and `binPcsVerifyAt` accepts at the row's shape, with the prover strategy
 read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own evaluations
-(`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`). This is the predicate
+(`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
+`binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
 theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) (h : verify r root claims pf t = .ok ()) :
@@ -814,6 +815,7 @@ theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Cl
   dsimp only at h
   split at h; · exact absurd h (by simp)
   split at h; · exact absurd h (by simp)
+  rename_i hshape
   split at h; · exact absurd h (by simp)
   rename_i hcols
   split at h; · exact absurd h (by simp)
@@ -821,6 +823,8 @@ theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Cl
   split at h; · exact absurd h (by simp)
   rename_i hpow
   split at h; · exact absurd h (by simp)
+  have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
+    Classical.byContradiction fun hne => hshape (by simp [shapeBad, hne])
   have hcols' : colsOk claims pf = true := by simpa using hcols
   have hsc' : sumcheckOk r claims pf (coins r root claims pf t) = true := by simpa using hsc
   have hpow' : (coins r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
@@ -838,7 +842,7 @@ theorem verify_accept_binPcsVerifyAt (r : Row) (root : Bytes) (claims : List (Cl
   simp only [Bool.and_eq_true, beq_iff_eq]
   refine ⟨hpow', ?_⟩
   simp only [binPcsVerifyAt, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨⟨hcols', ?_⟩, hq⟩
+  refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
   rw [← sigmaOf_eq]
   have hrun := affRun_claimGo pf (totalFolds r)
     (sigmaOf pf claims.length (coins r root claims pf t).eta (coins r root claims pf t).alpha)

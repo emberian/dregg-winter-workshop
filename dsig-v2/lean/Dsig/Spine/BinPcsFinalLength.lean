@@ -5,7 +5,7 @@ import Dsig.Spine.BinPcsVerify
 
 `verify_opening_sound` (`BinPcsVerify`) takes `[CWYZ26]` for the query phase as the hypothesis
 `CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf r root pf η α) trueFinals merkleCollision`, whose
-second clause quantifies over every prover strategy `finalOf`. `baseFoldOf` is `queryPhase`, which
+second clause quantifies over prover strategies `finalOf`. `baseFoldOf` is `queryPhase`, which
 reads the final polynomial through `finalCodeword`, and `finalCodeword` reads a missing
 coefficient as zero. `verify` refuses a final polynomial of the wrong length (`shapeBad`) before
 the query phase runs; `queryPhase` alone does not.
@@ -14,10 +14,18 @@ At the first plan row (13 variables, one fold, 6 final variables, `128` stage-`0
 all-zero commitment with every fiber opened (`zeroPf`, `zeroRoot`), `queryPhase` accepts the
 query set of all `128` fibers at every fold coin with any all-zero final polynomial, of any length
 (`queryPhase_zero`). A strategy sending one longer than every list member's fold is the fold of no
-member, so the hypothesis asks that every coin be bad or all `128` fibers good, and its two
-counting clauses forbid both (`no_full_cover`). So the hypothesis is false there, for every list
-(`baseFoldOf_hyp_false`), and `verify_opening_sound` says nothing at that row, root and opening
-(`verify_opening_sound_hbf_false`).
+member, so a hypothesis ranging over every final polynomial asks that every coin be bad or all
+`128` fibers good, and its two counting clauses forbid both (`no_full_cover`). That hypothesis is
+false there for every list (`unrestricted_final_refuted`); it was the one `verify_opening_sound`
+took (commit `4e9da32a` proves it in that form, `baseFoldOf_hyp_false`).
+
+`CWYZ26_AffineBaseFoldSound` therefore quantifies only over final polynomials of the length
+`verify` accepts (`2^finalVars + 1` coefficients, `shapeBad`), and `binPcsVerifyAt` checks that
+length, as `verify` does before its query phase (`verify_accept_binPcsVerifyAt`). The corrected
+hypothesis is met on the honest branch (`BinPcsVerifySound.CWYZ26_honest_branch`, whose query phase
+accepts every opening `baseFoldOf` accepts with the honest final polynomial), and it still has
+teeth at the running query phase: it fails for a list that misses the zero polynomial the all-zero
+opening is close to (`CWYZ26_needs_zero_member`).
 -/
 
 namespace Dsig.Spine.BinPcsFinalLength
@@ -243,17 +251,28 @@ theorem baseFoldOf_zero (η α : E) (rFold : List (E × E)) (hr : rFold.length =
     baseFoldOf row13 zeroRoot zeroPf η α rFold fin (List.range 128) = true := by
   unfold baseFoldOf; rw [queryPhase_zero rFold hr fin hfin]
 
-/-- **The hypothesis is false at the first plan row.** For the all-zero commitment with every
-fiber opened, whatever the list `trueFinals`, if there is no Merkle collision then
-`CWYZ26_AffineBaseFoldSound` at the running query phase fails: the prover strategy that sends
-an all-zero final polynomial longer than every list member's fold is accepted on all `128`
-fibers at every fold coin (`baseFoldOf_zero`), and is the fold of no member. -/
-theorem baseFoldOf_hyp_false (trueFinals : List (List (E × E) → List E)) (merkleCollision : Prop)
-    (hnc : ¬ merkleCollision) (η α : E) :
-    ¬ CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf row13 zeroRoot zeroPf η α) trueFinals
-      merkleCollision := by
-  rintro ⟨_, h⟩
-  obtain ⟨badFold, goodFib, ha, hb, hc⟩ := h hnc fun rFold =>
+/-- **Without the length premise the hypothesis is false at the running query phase.** At the
+first plan row, for the all-zero commitment with every fiber opened and any list `trueFinals`,
+clause (a)-(c) of `CWYZ26_AffineBaseFoldSound` with the premise
+`(finalOf rFold).length = 2 ^ finalVars + 1` dropped fails: the strategy that sends an all-zero
+final polynomial longer than every member's fold is accepted on all `128` fibers at every fold coin
+(`baseFoldOf_zero`) and is the fold of no member, so every coin would be bad or fully covered
+(`no_full_cover`). This is the hypothesis `verify_opening_sound` took before the premise was added,
+after `¬ merkleCollision`. -/
+theorem unrestricted_final_refuted (trueFinals : List (List (E × E) → List E)) (η α : E) :
+    ¬ ∀ finalOf : List (E × E) → List E,
+      ∃ (badFold : List (E × E) → Bool) (goodFib : List (E × E) → Nat → Bool),
+        (∀ rFold qIdx, rFold.length = row13.shape.totalFolds →
+          (∀ tf ∈ trueFinals, finalOf rFold ≠ tf rFold) →
+          baseFoldOf row13 zeroRoot zeroPf η α rFold (finalOf rFold) qIdx = true →
+            badFold rFold = true ∨ qIdx.all (goodFib rFold) = true) ∧
+        ((tuples (coinPairs BinExt320.elems BinExt320.elems) row13.shape.totalFolds).filter
+            badFold).length * 2 ^ 640 ≤ row13.shape.mcaNum * (2 ^ 640) ^ row13.shape.totalFolds ∧
+        ∀ rFold, badFold rFold = false →
+          (List.range row13.shape.numFibers).countP (goodFib rFold) * 2 ^ 20 ≤
+            row13.shape.agreement * row13.shape.numFibers := by
+  intro h
+  obtain ⟨badFold, goodFib, ha, hb, hc⟩ := h fun rFold =>
     List.replicate ((trueFinals.map fun tf => (tf rFold).length).sum + 1) zero
   refine no_full_cover row13.shape badFold goodFib (fun rFold hr => ?_) hb hc row13_agreement row13_mcaNum
   rw [row13_numFibers]
@@ -264,16 +283,26 @@ theorem baseFoldOf_hyp_false (trueFinals : List (List (E × E) → List E)) (mer
     omega
   · exact baseFoldOf_zero η α rFold hr _ fun x hx => List.eq_of_mem_replicate hx
 
-/-- `verify_opening_sound`'s `hbf` cannot be met at the first plan row for the all-zero commitment
-with every fiber opened, for any list of members, once there is no Merkle collision: the theorem
-says nothing there. -/
-theorem verify_opening_sound_hbf_false (members : List BinPcsMember) (merkleCollision : Prop)
-    (hnc : ¬ merkleCollision) :
-    ¬ ∀ η α, CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf row13 zeroRoot zeroPf η α)
-      (members.map BinPcsMember.trueFinal) merkleCollision :=
-  fun h => baseFoldOf_hyp_false _ merkleCollision hnc zero zero (h zero zero)
+/-- **A tooth of the corrected hypothesis.** With the length premise, `CWYZ26_AffineBaseFoldSound`
+at the running query phase still rules out a list that misses a polynomial the opening is close to:
+at the first plan row, for the all-zero commitment with every fiber opened, if no list member's
+fold is ever the zero final polynomial of `2^6 + 1` coefficients, then with no Merkle collision the
+hypothesis fails, since that final polynomial has the accepted length and is accepted on all `128`
+fibers at every fold coin. -/
+theorem CWYZ26_needs_zero_member (trueFinals : List (List (E × E) → List E))
+    (hmiss : ∀ rFold, ∀ tf ∈ trueFinals, tf rFold ≠ List.replicate (2 ^ 6 + 1) zero)
+    (merkleCollision : Prop) (hnc : ¬ merkleCollision) (η α : E) :
+    ¬ CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf row13 zeroRoot zeroPf η α) trueFinals
+      merkleCollision := by
+  rintro ⟨_, h⟩
+  obtain ⟨badFold, goodFib, ha, hb, hc⟩ := h hnc fun _ => List.replicate (2 ^ 6 + 1) zero
+  refine no_full_cover row13.shape badFold goodFib (fun rFold hr => ?_) hb hc row13_agreement row13_mcaNum
+  rw [row13_numFibers]
+  exact ha rFold (List.range 128) hr (List.length_replicate ..)
+    (fun tf htf heq => hmiss rFold tf htf heq.symm)
+    (baseFoldOf_zero η α rFold hr _ fun x hx => List.eq_of_mem_replicate hx)
 
-#assert_std_axioms rootFromOpening_full queryPhase_zero no_full_cover row13_mcaNum baseFoldOf_hyp_false
-  verify_opening_sound_hbf_false
+#assert_std_axioms rootFromOpening_full queryPhase_zero no_full_cover row13_mcaNum
+  unrestricted_final_refuted CWYZ26_needs_zero_member
 
 end Dsig.Spine.BinPcsFinalLength
