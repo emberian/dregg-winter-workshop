@@ -87,7 +87,18 @@ impl Shape {
         Subspaces::new(self.d0(), self.k + 1)
     }
     fn point(&self, domain: Domain, idx: usize) -> GF2_64 {
-        GF2_64(idx as u64 | if domain == Domain::Coset { 1 << self.d0() } else { 0 })
+        GF2_64(idx as u64 | self.offset(domain))
+    }
+    /// The opening's parameter for the domain ([`BinPcsParams::on_coset`]).
+    fn offset(&self, domain: Domain) -> u64 {
+        if domain == Domain::Coset { 1 << self.d0() } else { 0 }
+    }
+    /// One stage of fold `f0`, then the final polynomial.
+    fn params(&self, domain: Domain) -> BinPcsParams {
+        BinPcsParams::new_with_schedule(self.k + 6, self.log_inv_rate, vec![self.f0], self.k - self.f0, BinTarget::Classical128, 0)
+            .unwrap()
+            .on_coset(self.offset(domain))
+            .unwrap()
     }
 }
 
@@ -114,7 +125,7 @@ impl Coins {
 
 /// What the prover sends up to the end of the first stage, at the coins `coins`: the lane
 /// evaluations, `(c0, c2, e0, e1)` of each fold round, and the polynomial after the stage (its low
-/// coefficients, then the high one). The body is [`open_pre_and_post`]'s, on its own functions.
+/// coefficients, then the high one), by [`uniform::first_stage`].
 fn algebra(sh: &Shape, subs: &Subspaces, coins: &Coins, table: &[u64]) -> ([BinExt; 64], Vec<[BinExt; 4]>, Vec<BinExt>) {
     let mut coeffs: Vec<GF2_64> = table.iter().map(|&w| GF2_64(w)).collect();
     mobius_gf64(&mut coeffs);
@@ -122,34 +133,8 @@ fn algebra(sh: &Shape, subs: &Subspaces, coins: &Coins, table: &[u64]) -> ([BinE
     let lanes = lane_evals_by(1 << sh.k, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(z_hi))[0];
     let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
     let monos = vec![(StreamingEq::new_monomial(z_hi), BinExt::ONE)];
-    let scales_at = |step: usize| subs.times_y_scales(step + 1, sh.k - step - 1);
-    let mut scales = scales_at(0);
-    let (mut w_table, mut msg) = first_round(&coeffs, &monos, &phi, &scales);
-    let mut p_cur: Vec<BinExt> = Vec::new();
-    let mut high = BinExt::ZERO;
-    let mut rounds = Vec::with_capacity(sh.f0);
-    for (step, &(alpha, beta)) in coins.folds.iter().enumerate() {
-        let m = sh.k - step - 1;
-        let (c, e) = msg;
-        rounds.push([c[0], c[1], e[0], e[1]]);
-        let top = if step == 0 { BinExt::from_gf64(coeffs[coeffs.len() - 1]) } else { p_cur[p_cur.len() - 1] };
-        high ^= beta * top.mul_gf64(scales[m]);
-        let next_scales = (step + 1 < sh.f0).then(|| scales_at(step + 1));
-        let next = match &next_scales {
-            Some(next_scales) => NextRound::Fold(next_scales),
-            None => NextRound::Tail,
-        };
-        (p_cur, w_table, msg) = if step == 0 {
-            fold_round(&coeffs[..], &w_table, alpha, Some((beta, &scales[..])), next)
-        } else {
-            fold_round(&p_cur[..], &w_table, alpha, Some((beta, &scales[..])), next)
-        };
-        if let Some(next_scales) = next_scales {
-            scales = next_scales;
-        }
-    }
-    p_cur.push(high);
-    (lanes, rounds, p_cur)
+    let (rounds, stage_one) = uniform::first_stage(&coeffs, &monos, &phi, None, &coins.folds, subs);
+    (lanes, rounds, stage_one)
 }
 
 /// The weight of each table word in the code symbol at the field element `x`: the symbol is the
@@ -209,30 +194,7 @@ fn view(sh: &Shape, subs: &Subspaces, coins: &Coins, fibers: &[Vec<GF2_64>], par
     out
 }
 
-/// Forward elimination of `rows` on their first `n` columns; the pivot column of each leading row.
-fn eliminate(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
-    let mut pivots = Vec::new();
-    for c in 0..n {
-        let r = pivots.len();
-        if r == rows.len() {
-            break;
-        }
-        let Some(p) = (r..rows.len()).find(|&i| rows[i][c] != GF2_64::ZERO) else { continue };
-        rows.swap(r, p);
-        let inv = rows[r][c].inverse();
-        rows[r][c..].iter_mut().for_each(|v| *v = *v * inv);
-        let (head, tail) = rows.split_at_mut(r + 1);
-        let lead = &head[r];
-        for row in tail.iter_mut() {
-            let f = row[c];
-            if f != GF2_64::ZERO {
-                row[c..].iter_mut().zip(&lead[c..]).for_each(|(a, &b)| *a ^= f * b);
-            }
-        }
-        pivots.push(c);
-    }
-    pivots
-}
+use uniform::eliminate;
 
 fn rank(cols: &[Vec<GF2_64>]) -> usize {
     let m = cols.first().map_or(0, Vec::len);
@@ -281,11 +243,17 @@ fn complement(sh: &Shape, words: &[usize]) -> Vec<usize> {
 
 /// The model is the opening: at the coins of a real proof that verifies, [`algebra`] gives the
 /// proof's lane evaluations, first-stage rounds and (the schedule having one stage) final
-/// polynomial, and [`symbol_weights`] gives the opened fibers.
+/// polynomial, and [`symbol_weights`] gives the opened fibers, on the subspace and on the coset
+/// (the opening's `domain_offset`).
 #[test]
 fn the_model_is_the_opening() {
+    model_is_the_opening(Domain::Subspace);
+    model_is_the_opening(Domain::Coset);
+}
+
+fn model_is_the_opening(domain: Domain) {
     let sh = Shape { k: 10, log_inv_rate: 2, f0: 4, s: 3 };
-    let params = BinPcsParams::new_with_schedule(sh.k + 6, sh.log_inv_rate, vec![sh.f0], sh.k - sh.f0, BinTarget::Classical128, 0).unwrap();
+    let params = sh.params(domain);
     let mut rng = SplitMix64::new(0x51be);
     let table: Vec<u64> = (0..1 << sh.k).map(|_| rng.next_u64()).collect();
     let z: Vec<BinExt> = (0..sh.k + 6).map(|_| rand_ext(&mut rng)).collect();
@@ -296,7 +264,7 @@ fn the_model_is_the_opening() {
 
     // The verifier's coins and query positions, by its own transcript steps.
     let mut t = BinTranscript::new(b"fiber-pads");
-    bind_pcs_statement(&params, &commitment, &claims, &mut t).unwrap();
+    bind_pcs_statement(&params, &commitment, &claims, None, &mut t).unwrap();
     t.absorb_ext(b"binpcs/lanes", &proof.lane_evals[0]);
     let _eta = t.challenge_ext();
     let ring_alpha = t.challenge_ext();
@@ -320,9 +288,132 @@ fn the_model_is_the_opening() {
         assert_eq!([r[2], r[3]], proof.fold_terms[i]);
     }
     assert_eq!(stage_one, proof.final_coeffs);
-    let symbols = view(&sh, &subs, &coins, &fiber_weights(&sh, &subs, Domain::Subspace, &queries), FIBERS, &table);
+    let symbols = view(&sh, &subs, &coins, &fiber_weights(&sh, &subs, domain, &queries), FIBERS, &table);
     assert_eq!(symbols, proof.openings[0].base_fibers);
-    assert!(queries.iter().any(|&q| q < sh.message_columns()), "this proof opens inside the message subspace");
+    assert!(queries.iter().any(|&q| q < sh.message_columns()), "this proof opens inside the first 2^k points");
+}
+
+/// The encoder on a coset: every symbol of the committed code is the table's multilinear
+/// extension at the normalized coordinates of the point `offset + idx` ([`symbol_weights`], which
+/// knows the polynomials `What_s` and no domain), and the domain's coordinates are those of the
+/// upper half of the subspace one dimension larger.
+#[test]
+fn the_coset_code_is_the_table_at_the_shifted_points() {
+    let sh = Shape { k: 9, log_inv_rate: 2, f0: 3, s: 2 };
+    let mut rng = SplitMix64::new(0xc05e7);
+    let table: Vec<u64> = (0..1 << sh.k).map(|_| rng.next_u64()).collect();
+    let subs = sh.subspaces();
+    for domain in [Domain::Subspace, Domain::Coset] {
+        let (_, state) = commit(&sh.params(domain), &table);
+        for idx in 0..1usize << sh.d0() {
+            let wt = symbol_weights(&subs, sh.point(domain, idx), sh.k);
+            let want = wt.iter().zip(&table).fold(GF2_64::ZERO, |acc, (&w, &t)| acc ^ (w * GF2_64(t)));
+            assert_eq!(state.code0[idx], want, "{domain:?} symbol {idx}");
+        }
+    }
+    let (d0, steps) = (sh.d0(), sh.k + 1);
+    let coset = Subspaces::on_coset(d0, steps, GF2_64(1 << d0));
+    let larger = Subspaces::new(d0 + 1, steps);
+    for step in 0..steps {
+        for idx in 0..1usize << (d0 - step) {
+            assert_eq!(coset.point(step, idx), larger.point(step, idx | (1 << (d0 - step))), "step {step} index {idx}");
+        }
+    }
+    // No coordinate of a coset point is 0 or 1 at a step below `d0`: the factor `1 + What_t` a
+    // low-end pad block is read through never vanishes.
+    let all_steps = Subspaces::on_coset(d0, d0, GF2_64(1 << d0));
+    for step in 0..d0 {
+        for idx in 0..1usize << (d0 - step) {
+            assert!(all_steps.point(step, idx).0 > 1, "step {step} index {idx}");
+        }
+    }
+    // An offset inside the subspace is refused: it would permute the same domain.
+    assert_eq!(sh.params(Domain::Subspace).on_coset(1 << (d0 - 1)), Err(BinPcsError::Size));
+    assert_ne!(sh.params(Domain::Coset).descriptor(), sh.params(Domain::Subspace).descriptor());
+    assert_eq!(sh.params(Domain::Coset).canonical().unwrap(), sh.params(Domain::Coset));
+}
+
+/// A claim on the committed words ([`WordClaim`]) beside two evaluation claims, on both domains:
+/// the opening verifies; a changed value, weight or index, a missing or an added word claim and
+/// the other domain's parameters are each refused; and a prover whose committed table does not
+/// satisfy the word claim (it runs the sum-check on a table that does, and opens the committed
+/// one) is refused by the query phase.
+#[test]
+fn a_word_claim_is_proved_in_the_one_sumcheck_and_refused_when_false() {
+    let sh = Shape { k: 10, log_inv_rate: 2, f0: 4, s: 3 };
+    let mut rng = SplitMix64::new(0x30bd);
+    let table: Vec<u64> = (0..1 << sh.k).map(|_| rng.next_u64()).collect();
+    let eval_claims = |table: &[u64], rng: &mut SplitMix64| -> Vec<(Vec<BinExt>, BinExt)> {
+        (0..2)
+            .map(|_| {
+                let z: Vec<BinExt> = (0..sh.k + 6).map(|_| rand_ext(rng)).collect();
+                let v = crate::poly::mle_eval_bits(table, &z);
+                (z, v)
+            })
+            .collect()
+    };
+    let value_of = |table: &[u64], terms: &[(usize, BinExt)]| terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(table[i])));
+    // Indices in three aligned places of the table, one of them twice.
+    let mut terms: Vec<(usize, BinExt)> = [0usize, 1, 5, 64, 67, 64 + 256, 5].iter().map(|&i| (i, rand_ext(&mut rng))).collect();
+    terms.push((1 << (sh.k - 1), rand_ext(&mut rng)));
+    let words = WordClaim { value: value_of(&table, &terms), terms };
+    // The verifier's evaluation of the weights is their multilinear extension.
+    let r: Vec<BinExt> = (0..sh.k).map(|_| rand_ext(&mut rng)).collect();
+    let eq = crate::poly::eq_table(&r);
+    assert_eq!(words.mle(&r), words.terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ (w * eq[i])));
+
+    for domain in [Domain::Subspace, Domain::Coset] {
+        let params = sh.params(domain);
+        let (commitment, state) = commit(&params, &table);
+        let claims = eval_claims(&table, &mut rng);
+        let proof = open_with_words(&params, &state, &claims, &words, &mut BinTranscript::new(b"word-claim")).unwrap();
+        let check = |params: &BinPcsParams, w: Option<&WordClaim>| match w {
+            Some(w) => verify_with_words(params, &commitment, &claims, w, &proof, &mut BinTranscript::new(b"word-claim")),
+            None => verify(params, &commitment, &claims, &proof, &mut BinTranscript::new(b"word-claim")),
+        };
+        check(&params, Some(&words)).unwrap();
+        // The word claim costs no proof bytes.
+        let plain = open(&params, &state, &claims, &mut BinTranscript::new(b"word-claim")).unwrap();
+        verify(&params, &commitment, &claims, &plain, &mut BinTranscript::new(b"word-claim")).unwrap();
+        assert_eq!(proof.to_bytes().len() - proof.openings.iter().map(opening_bytes).sum::<usize>(), plain.to_bytes().len() - plain.openings.iter().map(opening_bytes).sum::<usize>());
+
+        let mut bad = words.clone();
+        bad.value ^= BinExt::ONE;
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "value");
+        let mut bad = words.clone();
+        bad.terms[2].1 ^= BinExt::ONE;
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "weight");
+        let mut bad = words.clone();
+        bad.terms[2].0 ^= 2;
+        assert_eq!(check(&params, Some(&bad)), Err(BinPcsError::Sumcheck), "index");
+        assert_eq!(check(&params, None), Err(BinPcsError::Sumcheck), "no word claim");
+        assert!(verify_with_words(&params, &commitment, &claims, &words, &plain, &mut BinTranscript::new(b"word-claim")).is_err(), "a proof without it");
+        let other = sh.params(if domain == Domain::Coset { Domain::Subspace } else { Domain::Coset });
+        assert!(check(&other, Some(&words)).is_err(), "the other domain");
+        let mut out_of_range = words.clone();
+        out_of_range.terms[0].0 = 1 << sh.k;
+        assert_eq!(check(&params, Some(&out_of_range)), Err(BinPcsError::Claims));
+
+        // The committed table does not satisfy the claim: `lie` differs from it in one word the
+        // claim reads, and the claim (and the evaluation claims) are true of `lie`.
+        let mut lie = table.clone();
+        lie[words.terms[0].0] ^= 1;
+        let (_, lie_state) = commit(&params, &lie);
+        let forged_state = BinProverState { params: params.clone(), commitment: commitment.clone(), coeffs: lie_state.coeffs, code0: state.code0.clone(), tree0: crate::merkle::tree_of_gf64_fibers(&state.code0, 1 << sh.f0) };
+        let lie_claims = eval_claims(&lie, &mut rng);
+        let lie_words = WordClaim { value: value_of(&lie, &words.terms), terms: words.terms.clone() };
+        assert_ne!(lie_words.value, words.value);
+        let forged = open_with_words(&params, &forged_state, &lie_claims, &lie_words, &mut BinTranscript::new(b"word-claim")).unwrap();
+        assert_eq!(
+            verify_with_words(&params, &commitment, &lie_claims, &lie_words, &forged, &mut BinTranscript::new(b"word-claim")),
+            Err(BinPcsError::FinalPoly),
+            "{domain:?}: the committed code is not the code of the table the sum-check ran on"
+        );
+    }
+}
+
+fn opening_bytes(op: &TreeOpening) -> usize {
+    12 + 8 * op.base_fibers.len() + BIN_EXT_BYTES * op.ext_fibers.len() + 50 * op.siblings.len()
 }
 
 /// Fiber by fiber: can the pads of a layout take the fiber to any value, whatever the data? One
@@ -495,4 +586,148 @@ fn uniform_rows_in_general_position_explain_the_lanes_and_the_first_rounds() {
     assert!(!results[0].1.0, "eight rows are fewer words than the view");
     assert!(results[1].1.0 && results[2].1.0, "nine and ten rows in general position explain it");
     assert!(everything_explained(&sh, 9, 22).0 && everything_explained(&sh, 9, 23).0);
+}
+
+/// The opening's coins for [`uniform::UniformPlan::general_position`]: one claim at `coins.z`.
+fn opening_coins(coins: &Coins, columns: &[usize]) -> (Vec<(Vec<BinExt>, BinExt)>, OpeningCoins) {
+    let oc = OpeningCoins { eta: BinExt::ONE, ring_alpha: coins.ring_alpha, folds: coins.folds.clone(), queries: columns.to_vec() };
+    (vec![(coins.z.clone(), BinExt::ZERO)], oc)
+}
+
+/// The prover's check ([`uniform::UniformPlan::general_position`]) against elimination on the whole
+/// view, on the coset with fibers opened anywhere (two of them inside the first `2^k` points):
+/// where the check passes, a random change of the data is explained by the uniform words, for the
+/// lanes, the first stage's rounds, the polynomial after it and the opened fibers together.
+#[test]
+fn where_the_general_position_check_passes_elimination_explains_the_whole_view() {
+    let sh = Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 };
+    let subs = sh.subspaces();
+    let m = sh.message_columns();
+    let columns: Vec<usize> = vec![3, m - 2, m + 39, 2 * m + 5, 3 * m + 76, 4 * m - 1];
+    let fw = fiber_weights(&sh, &subs, Domain::Coset, &columns);
+    for (seed, masks) in [(21u64, 9usize), (22, 9), (23, 10)] {
+        let mut rng = SplitMix64::new(seed);
+        let coins = Coins::random(&sh, &mut rng);
+        let plan = uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: masks, pad_bits: sh.s };
+        let (claims, oc) = opening_coins(&coins, &columns);
+        assert!(plan.general_position(&claims, None, &oc), "seed {seed}, {masks} rows");
+        let data_rows = sh.rows() - masks;
+        let mut uniform_words = sh.pad_words(Pads::LowEnd, 0..data_rows);
+        uniform_words.extend(sh.row_words(data_rows..sh.rows()));
+        assert!(uniform_words.iter().all(|&p| plan.is_uniform((p >> sh.f0) | ((p & (sh.rows() - 1)) << (sh.k - sh.f0)))));
+        let cols = columns_of(&sh, &subs, &coins, &fw, EVERYTHING, &uniform_words);
+        let change = random_on(&sh, &complement(&sh, &uniform_words), &mut rng);
+        let gap = view(&sh, &subs, &coins, &fw, EVERYTHING, &change);
+        assert!(solve(&cols, &gap).is_some(), "seed {seed}, {masks} rows: the change is explained");
+    }
+}
+
+/// The check refuses coins that are not in general position, and layouts with too little room:
+/// the plain fold (`beta = 0`: no row reaches the high coefficient), a claim point whose word
+/// coordinates are all zero (the lanes are then one word of the table), more opened fibers than a
+/// pad block holds, and eight uniform rows on rows this short.
+#[test]
+fn the_general_position_check_refuses_degenerate_coins_and_short_layouts() {
+    let sh = Shape { k: 11, log_inv_rate: 2, f0: 4, s: 3 };
+    let mut rng = SplitMix64::new(77);
+    let coins = Coins::random(&sh, &mut rng);
+    let plan = |rows: usize| uniform::UniformPlan { params: sh.params(Domain::Coset), uniform_rows: rows, pad_bits: sh.s };
+    let columns: Vec<usize> = vec![3, 100, 200, 300, 400, 500];
+    let (claims, oc) = opening_coins(&coins, &columns);
+    assert!(plan(9).general_position(&claims, None, &oc));
+
+    let mut plain = oc.clone();
+    plain.folds.iter_mut().for_each(|f| f.1 = BinExt::ZERO);
+    assert!(!plan(9).general_position(&claims, None, &plain), "beta = 0");
+    let mut at_zero = claims.clone();
+    at_zero[0].0[6..].iter_mut().for_each(|c| *c = BinExt::ZERO);
+    assert!(!plan(9).general_position(&at_zero, None, &oc), "a claim at word 0");
+    let mut many = oc.clone();
+    many.queries = (0..9).collect();
+    assert!(!plan(9).general_position(&claims, None, &many), "nine fibers on a pad block of eight");
+    assert!(!plan(8).general_position(&claims, None, &oc), "eight rows of 128 words");
+}
+
+/// A plan-table size end to end: a `2^21`-bit table with 8 and with 16 uniform rows of 32, one
+/// evaluation claim and a word claim on data words. The opening passes its own check and
+/// verifies, a false value is refused, and the proof is the transparent opening's proof of that
+/// size up to which fibers the queries opened.
+#[test]
+fn a_table_with_uniform_words_opens_and_verifies_at_a_plan_size() {
+    for uniform_rows in [8usize, 16] {
+        let plan = uniform::UniformPlan::new(21, BinTarget::Classical128, uniform_rows).unwrap();
+        let k = plan.params.word_vars;
+        let mut rng = SplitMix64::new(0x21 + uniform_rows as u64);
+        let data: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { 0 } else { rng.next_u64() }).collect();
+        let reserved: usize = plan.reserved_blocks().iter().map(|b| b.1).sum();
+        assert_eq!(reserved + plan.data_words(), 1 << k);
+        assert_eq!((0..1usize << k).filter(|&i| plan.is_uniform(i)).count(), reserved);
+        let mut seed = SplitMix64::new(0xabc);
+        let (commitment, state) = plan.commit(&data, || seed.next_u64());
+        let mut seed = SplitMix64::new(0xabc);
+        let full: Vec<u64> = (0..1usize << k).map(|i| if plan.is_uniform(i) { seed.next_u64() } else { data[i] }).collect();
+        let z: Vec<BinExt> = (0..k + 6).map(|_| rand_ext(&mut rng)).collect();
+        let claims = vec![(z.clone(), crate::poly::mle_eval_bits(&full, &z))];
+        let free: Vec<usize> = (0..1usize << k).filter(|&i| !plan.is_uniform(i)).take(40).collect();
+        let terms: Vec<(usize, BinExt)> = free.iter().map(|&i| (i, rand_ext(&mut rng))).collect();
+        let words = WordClaim { value: terms.iter().fold(BinExt::ZERO, |acc, &(i, w)| acc ^ w.mul_gf64(GF2_64(full[i]))), terms };
+        let proof = plan.open(&state, &claims, Some(&words), &mut BinTranscript::new(b"uniform")).expect("general position");
+        plan.verify(&commitment, &claims, Some(&words), &proof, &mut BinTranscript::new(b"uniform")).unwrap();
+        let mut bad = claims.clone();
+        bad[0].1 ^= BinExt::ONE;
+        assert_eq!(plan.verify(&commitment, &bad, Some(&words), &proof, &mut BinTranscript::new(b"uniform")), Err(BinPcsError::RingSwitch));
+        let mut bad = words.clone();
+        bad.value ^= BinExt::ONE;
+        assert_eq!(plan.verify(&commitment, &claims, Some(&bad), &proof, &mut BinTranscript::new(b"uniform")), Err(BinPcsError::Sumcheck));
+        let transparent = BinPcsParams::for_target(21, BinTarget::Classical128).unwrap();
+        let expected = transparent.expected_proof_bytes(1).total();
+        let bytes = proof.to_bytes().len() as f64;
+        assert!((bytes - expected).abs() < 0.05 * expected, "{bytes} B against {expected} B expected of the transparent opening");
+        eprintln!(
+            "2^21 bits, {uniform_rows} uniform rows of {}: data {} of {} words ({:.1}%), proof {} B (transparent expected {:.0} B)",
+            plan.rows(),
+            plan.data_words(),
+            1usize << k,
+            100.0 * plan.data_words() as f64 / (1usize << k) as f64,
+            proof.to_bytes().len(),
+            expected
+        );
+    }
+}
+
+/// How often the check fails at random coins, at a plan-table size: `ROUTE_I_TRIALS` trials
+/// (default 20) for 8 and for 16 uniform rows of a `2^bits`-bit table (`ROUTE_I_BITS`, default 21),
+/// each with fresh coins and query positions. Prints the count and the time of one check.
+#[test]
+#[ignore = "a measurement; run by name"]
+fn route_i_failure_rate_at_random_coins() {
+    let env = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (trials, bits) = (env("ROUTE_I_TRIALS", 20), env("ROUTE_I_BITS", 21));
+    for uniform_rows in [8usize, 16] {
+        let plan = uniform::UniformPlan::new(bits, BinTarget::Classical128, uniform_rows).unwrap();
+        let k = plan.params.word_vars;
+        let fiber_bits = k + plan.params.log_inv_rate - plan.f0();
+        let mut rng = SplitMix64::new(0x5eed + uniform_rows as u64);
+        let (mut failures, mut millis) = (0usize, 0.0f64);
+        for _ in 0..trials {
+            let z: Vec<BinExt> = (0..k + 6).map(|_| rand_ext(&mut rng)).collect();
+            let mut queries: Vec<usize> = (0..plan.params.queries).map(|_| (rng.next_u64() as usize) & ((1 << fiber_bits) - 1)).collect();
+            queries.sort_unstable();
+            queries.dedup();
+            let oc = OpeningCoins {
+                eta: rand_ext(&mut rng),
+                ring_alpha: rand_ext(&mut rng),
+                folds: (0..plan.params.total_folds()).map(|_| (rand_ext(&mut rng), rand_ext(&mut rng))).collect(),
+                queries,
+            };
+            let terms: Vec<(usize, BinExt)> = (0..64).map(|i| (plan.code_index(i + (1 << plan.pad_bits)), rand_ext(&mut rng))).collect();
+            let words = WordClaim { terms, value: BinExt::ZERO };
+            let start = std::time::Instant::now();
+            let ok = plan.general_position(&[(plan.code_point(&z), BinExt::ZERO)], Some(&words), &oc);
+            millis += start.elapsed().as_secs_f64() * 1e3;
+            failures += !ok as usize;
+        }
+        eprintln!("route (i), 2^{bits} bits, {uniform_rows} uniform rows: {failures} failures in {trials} trials, {:.0} ms a check", millis / trials as f64);
+        assert_eq!(failures, 0);
+    }
 }
