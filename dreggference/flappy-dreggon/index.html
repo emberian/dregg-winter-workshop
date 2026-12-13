@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flappy DREGGon — 60 Hz Causal VOLE &amp; MicroVoleith Dungeon</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">🐉</div>
+        <div>
+          <h1>FLAPPY DREGGON</h1>
+          <p class="subtitle">60 Hz Q16.16 Rust-WASM · Causal GF(2<sup>320</sup>) VOLE · MicroVoleith · Fog-of-War 4-ary Merkle · DRGPOOL5 Bounty</p>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button id="tab-play" class="tab-btn active" role="tab" aria-selected="true" data-tab="play">▶ PLAY ARENA</button>
+        <button id="tab-mapmaker" class="tab-btn" role="tab" aria-selected="false" data-tab="mapmaker">✎ DUNGEON MAPMAKER</button>
+      </nav>
+
+      <div class="topbar-metrics">
+        <div class="metric-pill">
+          <span class="label">FPS</span>
+          <span id="hdr-fps" class="val accent-cyan">60.0</span>
+        </div>
+        <div class="metric-pill">
+          <span class="label">VOLE/TICK</span>
+          <span id="hdr-vole-us" class="val accent-green">0.0 µs</span>
+        </div>
+        <div class="metric-pill">
+          <span class="label">VERIFIED</span>
+          <span id="hdr-verified-ticks" class="val accent-gold">0</span>
+        </div>
+        <button id="btn-sfx" class="icon-btn" title="Toggle WebAudio retro synth SFX">SFX: OFF</button>
+      </div>
+    </header>
+
+    <!-- ============================================================ PLAY ARENA TAB -->
+    <main id="panel-play" class="tab-panel active">
+      <div class="play-layout">
+        <section class="arena-col">
+          <div class="arena-toolbar">
+            <div class="preset-group">
+              <button class="preset-btn active" data-preset="0">1: Ember Cavern</button>
+              <button class="preset-btn" data-preset="1">2: Wind &amp; Wormholes</button>
+              <button class="preset-btn" data-preset="2">3: Blind Fog Gauntlet</button>
+              <span id="custom-badge" class="custom-badge hidden">CUSTOM MAP</span>
+            </div>
+            <div class="toggle-group">
+              <label class="toggle-chip" title="Dungeon Keeper withholds unrevealed columns and proves each visible column against DungeonMerkleRoot">
+                <input id="chk-fog" type="checkbox" />
+                <span>Fog-of-War</span>
+              </label>
+              <label class="toggle-chip" title="Bind a DRGPOOL5 ShieldedCoReceipt bounty pot into the MicroVoleith run proof">
+                <input id="chk-bounty" type="checkbox" checked />
+                <span>Bounty <strong id="lbl-bounty-drg">250</strong> DRG</span>
+              </label>
+              <button id="btn-autopilot" class="btn-secondary" title="Toggle deterministic autopilot demo">Autopilot: OFF</button>
+              <button id="btn-restart" class="btn-primary">↻ Restart (R)</button>
+            </div>
+          </div>
+
+          <div class="canvas-stage">
+            <canvas id="game-canvas" width="960" height="528"></canvas>
+
+            <div id="start-overlay" class="canvas-overlay">
+              <div class="overlay-card">
+                <div class="overlay-kicker">60 HZ DETERMINISTIC Q16.16 · CAUSAL VOLE STREAM</div>
+                <h2 id="overlay-title">1: Ember Cavern</h2>
+                <p class="overlay-desc">
+                  Press <kbd>Space</kbd> / <kbd>↑</kbd> / <kbd>W</kbd> or <strong>Click Canvas</strong> to flap.
+                  Ride thermal wind shafts, time crumbling ash gates, warp through <code>DRGLINK</code> wormholes,
+                  and reach the Exit Gate to claim the shielded bounty!
+                </p>
+                <div class="overlay-actions">
+                  <button id="btn-overlay-start" class="btn-primary btn-lg">▶ FLAP TO LAUNCH</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="end-overlay" class="canvas-overlay hidden">
+              <div class="overlay-card end-card">
+                <div id="end-kicker" class="overlay-kicker">RUN COMPLETE</div>
+                <h2 id="end-title">DUNGEON CLEARED!</h2>
+                <div class="end-stats">
+                  <div><span class="k">SCORE</span><strong id="end-score">0</strong></div>
+                  <div><span class="k">TICKS</span><strong id="end-ticks">0</strong></div>
+                  <div><span class="k">SHARDS</span><strong id="end-crystals">0</strong></div>
+                  <div><span class="k">PORTALS</span><strong id="end-portals">0</strong></div>
+                  <div><span class="k">VOLE µs/f</span><strong id="end-vole-us">0.0</strong></div>
+                  <div><span class="k">BOUNTY</span><strong id="end-bounty-status">LOCKED</strong></div>
+                </div>
+                <div class="overlay-actions">
+                  <button id="btn-overlay-seal" class="btn-accent btn-lg">⚡ Seal Post-Quantum Run Proof</button>
+                  <button id="btn-overlay-retry" class="btn-secondary btn-lg">↻ Fly Again (R)</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="legend-strip">
+            <span class="leg-item"><i class="sw sw-obs"></i>Obsidian Spike</span>
+            <span class="leg-item"><i class="sw sw-up"></i>Thermal Updraft</span>
+            <span class="leg-item"><i class="sw sw-down"></i>Thermal Downdraft</span>
+            <span class="leg-item"><i class="sw sw-ash"></i>Crumbling Ash (33t)</span>
+            <span class="leg-item"><i class="sw sw-pa"></i>DRGLINK Portal A</span>
+            <span class="leg-item"><i class="sw sw-pb"></i>DRGLINK Portal B</span>
+            <span class="leg-item"><i class="sw sw-cry"></i>Crystal (+100)</span>
+            <span class="leg-item"><i class="sw sw-exit"></i>Exit Gate (+500)</span>
+          </div>
+        </section>
+
+        <!-- Right Cryptographic Cockpit -->
+        <aside class="crypto-col">
+          <!-- Card 1: Causal VOLE Stream -->
+          <div class="crypto-card">
+            <div class="card-head">
+              <h3>⚡ Causal VOLE Stream</h3>
+              <span id="badge-vole-live" class="pill pill-green">GF(2^320) LIVE</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv"><span>VOLE Avg</span><strong id="cv-avg-us" class="accent-green">0.0 µs/tick</strong></div>
+              <div class="kv"><span>Max Rate</span><strong id="cv-last-us" class="accent-cyan">—</strong></div>
+              <div class="kv"><span>Verified Ticks</span><strong id="cv-ticks">0</strong></div>
+              <div class="kv"><span>RMFE-96 Gates</span><strong id="cv-gates">0</strong></div>
+              <div class="kv"><span>Bitmap Cursor</span><strong id="cv-bitmap">seq 0</strong></div>
+              <div class="kv"><span>Packet Size</span><strong id="cv-pkt-bytes">0 B</strong></div>
+            </div>
+            <div class="hash-row">
+              <span>Causal Root</span>
+              <code id="cv-root">—</code>
+            </div>
+            <div class="card-actions">
+              <button id="btn-test-vole-cheat" class="btn-danger-outline">⚔ Probe Forged Physics Tick</button>
+            </div>
+            <div id="vole-cheat-out" class="probe-out hidden"></div>
+          </div>
+
+          <!-- Card 2: Fog-of-War FrustumMembrane -->
+          <div class="crypto-card">
+            <div class="card-head">
+              <h3>🌫 Fog-of-War FrustumMembrane</h3>
+              <span id="badge-fog-state" class="pill pill-cyan">OPEN</span>
+            </div>
+            <div class="kv-grid">
+              <div class="kv"><span>Revealed Cols</span><strong id="fog-revealed">64 / 64</strong></div>
+              <div class="kv"><span>4-ary Proofs OK</span><strong id="fog-verified">64</strong></div>
+              <div class="kv"><span>Proof Payload</span><strong id="fog-proof-bytes">303 B</strong></div>
+              <div class="kv"><span>Keeper Rejects</span><strong id="fog-rejects" class="accent-gold">0</strong></div>
+            </div>
+            <div class="hash-row">
+              <span>DungeonMerkleRoot</span>
+              <code id="fog-root">—</code>
+            </div>
+            <div class="card-actions">
+              <button id="btn-test-keeper" class="btn-danger-outline">🛡 Simulate Keeper Bait-and-Switch</button>
+            </div>
+            <div id="keeper-cheat-out" class="probe-out hidden"></div>
+          </div>
+
+          <!-- Card 3: MicroVoleith Run Proof & DRGPOOL5 Bounty -->
+          <div class="crypto-card card-proof">
+            <div class="card-head">
+              <h3>🔐 MicroVoleith Run Proof &amp; DRGPOOL5</h3>
+              <select id="sel-profile" class="profile-select" title="MicroVoleith security profile">
+                <option value="2" selected>Qrom128 (PQ 128.7b)</option>
+                <option value="0">Fast128 (135b RBR)</option>
+              </select>
+            </div>
+
+            <div class="bounty-banner">
+              <div>
+                <span class="k">DRGPOOL5 CoReceipt app_tag</span>
+                <code id="bounty-app-tag">—</code>
+              </div>
+              <div>
+                <span class="k">Escrow Note Commit</span>
+                <code id="bounty-note-cm">—</code>
+              </div>
+            </div>
+
+            <div class="card-actions stack">
+              <button id="btn-seal-proof" class="btn-accent">⚡ Seal Post-Quantum Run Proof</button>
+              <button id="btn-tamper-score" class="btn-danger" disabled>🧪 Tamper Test: DevTools score=9999</button>
+            </div>
+
+            <div id="proof-result" class="proof-box hidden">
+              <div class="proof-status-row">
+                <span id="pr-status-badge" class="pill pill-green">VERIFIED PASS</span>
+                <span id="pr-profile-lbl" class="mono-dim">Fast128</span>
+              </div>
+              <div class="kv-grid">
+                <div class="kv"><span>Proof Bytes</span><strong id="pr-bytes">—</strong></div>
+                <div class="kv"><span>Prove ms</span><strong id="pr-prove-ms">—</strong></div>
+                <div class="kv"><span>Verify ms</span><strong id="pr-verify-ms">—</strong></div>
+                <div class="kv"><span>QROM Security</span><strong id="pr-qrom">—</strong></div>
+                <div class="kv"><span>Claimed Score</span><strong id="pr-score">—</strong></div>
+                <div class="kv"><span>Bounty Claim</span><strong id="pr-bounty">—</strong></div>
+              </div>
+              <div class="hash-row">
+                <span>Input Tape Commit</span>
+                <code id="pr-tape">—</code>
+              </div>
+              <div class="hash-row">
+                <span>Attestation</span>
+                <code id="pr-attest">—</code>
+              </div>
+            </div>
+
+            <div id="tamper-result" class="probe-out hidden"></div>
+          </div>
+        </aside>
+      </div>
+    </main>
+
+    <!-- ============================================================ DUNGEON MAPMAKER TAB -->
+    <main id="panel-mapmaker" class="tab-panel">
+      <div class="mapmaker-shell">
+        <div class="mapmaker-top">
+          <div class="palette" id="tile-palette">
+            <button class="pal-btn" data-tile="0"><i class="sw sw-empty"></i><span>0 Eraser</span></button>
+            <button class="pal-btn active" data-tile="1"><i class="sw sw-obs"></i><span>1 Obsidian</span></button>
+            <button class="pal-btn" data-tile="2"><i class="sw sw-up"></i><span>2 Updraft</span></button>
+            <button class="pal-btn" data-tile="3"><i class="sw sw-down"></i><span>3 Downdraft</span></button>
+            <button class="pal-btn" data-tile="4"><i class="sw sw-ash"></i><span>4 Ash (33t)</span></button>
+            <button class="pal-btn" data-tile="5"><i class="sw sw-pa"></i><span>5 Portal A In</span></button>
+            <button class="pal-btn" data-tile="6"><i class="sw sw-pao"></i><span>6 Portal A Out</span></button>
+            <button class="pal-btn" data-tile="7"><i class="sw sw-pb"></i><span>7 Portal B In</span></button>
+            <button class="pal-btn" data-tile="8"><i class="sw sw-pbo"></i><span>8 Portal B Out</span></button>
+            <button class="pal-btn" data-tile="9"><i class="sw sw-cry"></i><span>9 Crystal</span></button>
+            <button class="pal-btn" data-tile="10"><i class="sw sw-exit"></i><span>E Exit Gate</span></button>
+          </div>
+
+          <div class="mapmaker-actions">
+            <button id="btn-test-fly" class="btn-accent btn-lg">▶ Test-Fly My Dungeon</button>
+            <button id="btn-mm-clear" class="btn-secondary">Clear Grid</button>
+          </div>
+        </div>
+
+        <div class="mapmaker-grid-wrap">
+          <canvas id="mapmaker-canvas" width="1792" height="360"></canvas>
+        </div>
+
+        <div class="mapmaker-bottom">
+          <div class="crypto-card mm-card">
+            <div class="card-head">
+              <h3>🌳 Live 4-ary TurboSHAKE256 DungeonMerkleRoot</h3>
+              <span class="pill pill-cyan">64 LEAVES · DEPTH 3</span>
+            </div>
+            <div class="hash-row large">
+              <span>DungeonMerkleRoot</span>
+              <code id="mm-root">—</code>
+            </div>
+            <div class="mm-presets">
+              <span>Load Template:</span>
+              <button class="btn-secondary mm-load-preset" data-preset="0">1: Ember Cavern</button>
+              <button class="btn-secondary mm-load-preset" data-preset="1">2: Wind &amp; Wormholes</button>
+              <button class="btn-secondary mm-load-preset" data-preset="2">3: Blind Fog Gauntlet</button>
+            </div>
+          </div>
+
+          <div class="crypto-card mm-card">
+            <div class="card-head">
+              <h3>💰 Shielded Bounty Pot (DRGPOOL5 CoReceipt)</h3>
+              <span class="pill pill-gold">ESCROW BOUND</span>
+            </div>
+            <div class="bounty-editor">
+              <label>
+                <span>Bounty Pot (DRG)</span>
+                <input id="input-bounty-drg" type="number" min="0" max="100000" step="10" value="250" />
+              </label>
+              <button id="btn-apply-bounty" class="btn-primary">Bind Bounty Escrow</button>
+            </div>
+            <p class="mm-hint">
+              Clearing this dungeon produces a post-quantum <code>MicroVoleith</code> proof with
+              <code>cleared=1 &amp; bounty_enabled=1 =&gt; bounty_claimable=1</code> bound to
+              <code>ShieldedCoReceiptTerms::app_tag()</code>.
+            </p>
+          </div>
+
+          <div class="crypto-card mm-card mm-share">
+            <div class="card-head">
+              <h3>📦 Shareable Level Code (Compact Base64 / JSON)</h3>
+              <span id="mm-share-status" class="mono-dim">Ready</span>
+            </div>
+            <textarea id="txt-level-code" rows="3" spellcheck="false" placeholder="FD1:..."></textarea>
+            <div class="card-actions">
+              <button id="btn-copy-code" class="btn-secondary">Copy FD1 Code</button>
+              <button id="btn-export-json" class="btn-secondary">Export JSON</button>
+              <button id="btn-import-code" class="btn-primary">Import &amp; Load</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

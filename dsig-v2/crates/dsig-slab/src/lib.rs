@@ -65,6 +65,7 @@ pub mod pointer_link;
 pub mod self_shout;
 pub mod slab;
 pub mod slab_circuit;
+pub mod streaming_vole;
 pub mod twist;
 pub mod wiring;
 pub mod word_ops;
@@ -104,6 +105,13 @@ pub use slab_circuit::{
     prove_slab_circuit, verify_slab_circuit,
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
+pub use streaming_vole::{
+    BitWireId, BitmapError, FrozenCheckpointProof, PipelinedWindowOpening,
+    ReactionBitmapCheckpoint, RingBufferStats, Rmfe96CircuitOps, Rmfe96ProverFrame,
+    Rmfe96VerifierFrame, RmfeTickPacket, RmfeWireId, SilentVoleConfig, SlidingReactionBitmap512,
+    StreamingVoleError, StreamingVoleProver, StreamingVoleSession, StreamingVoleVerifier,
+    TickDisputeOpening, TickVerifyOutcome, VerifyMode, WordTickPacket, verify_frozen_checkpoint,
+};
 pub use wiring::{Wiring, WiringError, WiringPart, WiringProof, WordWiring, WordWiringProof};
 pub use word_ops::{
     PackedWordTerm, RaggedRegionSpec, RaggedSimdWordAndCo, RaggedSimdWordAndProof, SimdWordAndCo,
@@ -113,7 +121,3 @@ pub use word_ops::{
 pub use zk::{
     ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabVerifier, ZkUniformOpening,
 };
-/// Hiding binary-table slab prover over coset `BinPcs` uniform-row openings (`UniformPlan`).
-pub type HidingSlabProver = ZkSlabProver;
-/// Verifier corresponding to [`HidingSlabProver`].
-pub type HidingSlabVerifier = ZkSlabVerifier;
