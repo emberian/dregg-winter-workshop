@@ -27,6 +27,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
+use dregg_onion::hornet::{
+    generate_worker_keypair, open_worker_payload_anonymous, seal_worker_payload_anonymous,
+    AffineBackwardPacket, AffineSurbEnvelope, AffineSurbMode, AffineSurbState, ClientCircuit,
+    CompactForwardPacket, RelayNode, TickDedupSet, WorkerKeypair, WorkerPublicKey,
+    AFFINE_SURB_LEN_1MAC, HOPS, SURB_E2E_TAG_LEN,
+};
 use dreggference_wire::coreceipt_flash::{
     bus_port_commitment, coreceipt_fill_bus_words_80b, coreceipt_fill_key,
     CoReceiptFlashError, FlashBeginCoReceiptFillArgs, FlashSettleCoReceiptFillArgs,
@@ -42,7 +48,15 @@ use dreggference_wire::pool5_joinsplit::{
     pool5_joinsplit_vk, prove_pool5_joinsplit, verify_pool5_joinsplit, Pool5JoinSplitInput,
     Pool5JoinSplitPublic, Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness,
 };
+use dsig_binfield::BinZkProfile;
 use dsig_dark_coord::dark_fba::{self, Custodian, Order as DarkOrder, OwnerKey};
+use dsig_dark_coord::pq_adaptor_sig::{PqPublicKey, PqSecretKey};
+use dsig_dark_coord::pq_ptlc::{
+    detect_and_clear_conservation_cycles, execute_ptlc_path_backward,
+    settle_conservation_cycle_with_ptlc_ring, setup_unbounded_ptlc_path_with_rng,
+    ConservationCycleClear, ConservationIntentEdge, PtlcEscrowTerms, PtlcHopDescriptor,
+    PtlcHopLinkCrs, PtlcPathSettlementReport,
+};
 use dsig_field::keccak::{turboshake256, Keccak256};
 use dsig_field::rng::XofRng;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
@@ -53,11 +67,13 @@ use panzk_passkey::prf_custody::{
     FaceIdPrfCustody, GuardianPolicy, NoteDiscoveryEnvelope, PrfDirectoryEntry,
     MAX_NOTE_DISCOVERY_PLAINTEXT, NOTE_DISCOVERY_MAGIC,
 };
+use panzk_zktls::json::{extract_json_path, JsonKind, JsonPathSegment};
 use panzk_zktls::pqtlsn_bridge::{
-    jorts_ev80_verify, pq_seat_key_hash, PqGroupPolicy, PqSeatScheme, PqTlsnCommittee,
-    PqTlsnSeatEndorsement, PqTlsnWireStatement, JORTS_EV80_PK_LEN,
-    PQTLSN_STATEMENT_MLDSA_CONTEXT,
+    jorts_ev80_verify, pq_seat_key_hash, verify_pqtlsn_session_exchange, PqGroupPolicy,
+    PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnSessionExchangeReceipt,
+    PqTlsnSessionPolicy, PqTlsnWireStatement, JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT,
 };
+use panzk_zktls::threshold_notary::ExchangeWire;
 use panzk_zkvm::bushel_host::PrincipalId;
 use panzk_zkvm::co_receipt::pqtlsn_statement_commit48;
 use panzk_zkvm::dark_batch::{
@@ -96,6 +112,7 @@ pub enum DreggFiRouterError {
     VenueRejected(String),
     ConservationViolation(String),
     TamperDetected(String),
+    Onion(String),
 }
 
 impl From<Pool5Error> for DreggFiRouterError {
@@ -484,6 +501,25 @@ impl ChainShieldedPool {
             inserted.push((idx, note));
         }
         Ok(inserted)
+    }
+
+    /// Debit `amount` of native `asset_id` from this chain's shielded vault for an authenticated
+    /// conservation-ring or multi-hop `Ring71` PTLC settlement leg (fail-closed on underflow).
+    pub fn debit_shielded_vault(
+        &mut self,
+        asset_id: &[u8; 32],
+        amount: u64,
+    ) -> Result<(), DreggFiRouterError> {
+        if amount == 0 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "shielded vault debit amount must be positive",
+            ));
+        }
+        let bal = self.vault_balances.entry(*asset_id).or_insert(0);
+        *bal = bal
+            .checked_sub(amount)
+            .ok_or(Pool5Error::InsufficientVaultFunds)?;
+        Ok(())
     }
 }
 
@@ -3277,6 +3313,1262 @@ impl InterchainDreggFiCoordinator {
             alice_remaining_unfilled_x: sell_x_order.active_note.amount,
             bob_total_y_sold,
             bob_total_x_received,
+        })
+    }
+}
+
+// =================================================================================================
+// 7. `dregg-onion` (`ML-KEM-768 + Decaf448`) + `180 B` `AffineSurbEnvelope` Blind Relayer Ingress
+// =================================================================================================
+
+/// Canonical wire magic for an inner blind relayer submission carried inside a `dregg-onion`
+/// `CompactForwardPacket` (`ML-KEM-768 + Decaf448` worker-sealed payload).
+pub const ONION_BLIND_MAGIC: &[u8; 8] = b"DRGON1\x01\0";
+/// Exact serialized byte length of a 1-MAC [`AffineSurbEnvelope`] (`180 B`).
+pub const ONION_SURB_BYTES_1MAC: usize = AFFINE_SURB_LEN_1MAC;
+/// Default uniform reply cell payload width (`2,048 B`, including the `16 B` SIV-AEAD tag).
+pub const ONION_DEFAULT_REPLY_PAYLOAD_LEN: usize = 2_048;
+
+/// Blind relayer submission dispatch target carried strictly inside the end-to-end encrypted
+/// hybrid `ML-KEM-768 + Decaf448` worker payload (never visible to any onion relay hop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OnionBlindRouteKind {
+    /// Gasless `2-in / 2-out` `Pool5JoinSplit` + linked `Qrom128` Proof-of-Innocence submission.
+    JoinSplit = 1,
+    /// Gasless `ShieldedCoReceipt` swap / flash-fill intent submission.
+    CoReceiptSwap = 2,
+    /// Non-custodial `pqtlsn` Web2/Fiat HTTPS -> shielded `CoReceipt` settlement submission.
+    PqTlsnFiatCoReceipt = 3,
+    /// Blinded 1-round `DRGWIBE1` Witness-KEM claim & `PrfDirectoryEntry` graduation submission.
+    WibeClaim = 4,
+}
+
+impl OnionBlindRouteKind {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::JoinSplit),
+            2 => Some(Self::CoReceiptSwap),
+            3 => Some(Self::PqTlsnFiatCoReceipt),
+            4 => Some(Self::WibeClaim),
+            _ => None,
+        }
+    }
+}
+
+/// Client-side sealed 3-hop onion packet + local `AffineSurbState` for decrypting the relayer's
+/// `180 B` SURB return receipt with zero IP-to-nullifier correlation.
+pub struct OnionBlindClientEnvelope {
+    pub packet: CompactForwardPacket,
+    pub surb_state: AffineSurbState,
+    pub surb_wire_len: usize,
+}
+
+/// Decrypted inner blind submission unwrapped at the exit relayer (never carries client IP or
+/// return network address — only the single-use `180 B` [`AffineSurbEnvelope`] return ticket).
+pub struct OnionBlindIngressFrame {
+    pub route: OnionBlindRouteKind,
+    pub tick_id: u64,
+    pub cohort_id: u32,
+    pub reply_payload_len: usize,
+    pub surb: AffineSurbEnvelope,
+    pub request_body: Vec<u8>,
+}
+
+/// Pad a relayer reply payload into a uniform fixed-width `reply_payload_len - 16` plaintext frame
+/// (`len_u32_le || reply_bytes || zero_pad`) ready for [`AffineSurbEnvelope::try_seal_reply`].
+pub fn pad_onion_reply_plaintext(
+    reply_payload_len: usize,
+    reply_bytes: &[u8],
+) -> Result<Vec<u8>, DreggFiRouterError> {
+    let pt_len = reply_payload_len
+        .checked_sub(SURB_E2E_TAG_LEN)
+        .ok_or_else(|| DreggFiRouterError::Onion("reply_payload_len smaller than SURB tag".into()))?;
+    if pt_len < 4 || reply_bytes.len() > pt_len - 4 {
+        return Err(DreggFiRouterError::Onion(format!(
+            "reply body ({} B) exceeds fixed SURB reply cell capacity ({} B)",
+            reply_bytes.len(),
+            pt_len.saturating_sub(4)
+        )));
+    }
+    let mut padded = vec![0u8; pt_len];
+    padded[0..4].copy_from_slice(&(reply_bytes.len() as u32).to_le_bytes());
+    padded[4..4 + reply_bytes.len()].copy_from_slice(reply_bytes);
+    Ok(padded)
+}
+
+/// Strip length-prefixed constant-width padding from a decrypted SURB reply plaintext.
+pub fn unpad_onion_reply_plaintext(padded: &[u8]) -> Result<Vec<u8>, DreggFiRouterError> {
+    if padded.len() < 4 {
+        return Err(DreggFiRouterError::Onion("truncated SURB reply frame".into()));
+    }
+    let len = u32::from_le_bytes(padded[0..4].try_into().unwrap()) as usize;
+    if 4 + len > padded.len() {
+        return Err(DreggFiRouterError::Onion(
+            "SURB reply length exceeds padded cell width".into(),
+        ));
+    }
+    if padded[4 + len..].iter().any(|&b| b != 0) {
+        return Err(DreggFiRouterError::Onion(
+            "non-zero trailing padding in SURB reply cell".into(),
+        ));
+    }
+    Ok(padded[4..4 + len].to_vec())
+}
+
+/// Build a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) [`CompactForwardPacket`] carrying an
+/// embedded single-use `180 B` [`AffineSurbEnvelope`] return ticket and end-to-end hybrid
+/// `ML-KEM-768 + Decaf448` worker encryption so neither relays nor the relayer can correlate the
+/// client's network address to the submitted nullifiers or settlement receipt.
+pub fn seal_onion_blind_submission(
+    circuit: &ClientCircuit,
+    relayer_worker_pk: &WorkerPublicKey,
+    tick_id: u64,
+    route: OnionBlindRouteKind,
+    reply_payload_len: usize,
+    request_body: &[u8],
+) -> Result<OnionBlindClientEnvelope, DreggFiRouterError> {
+    if reply_payload_len < SURB_E2E_TAG_LEN + 4 {
+        return Err(DreggFiRouterError::Onion(
+            "reply_payload_len must leave room for length prefix + 16 B SIV-AEAD tag".into(),
+        ));
+    }
+    let (surb_env, surb_state) =
+        circuit.build_affine_surb_envelope(AffineSurbMode::SingleMac, tick_id, reply_payload_len);
+    let surb_bytes = surb_env.to_bytes();
+    if surb_bytes.len() != ONION_SURB_BYTES_1MAC {
+        return Err(DreggFiRouterError::Onion(format!(
+            "expected {} B AffineSurbEnvelope, got {} B",
+            ONION_SURB_BYTES_1MAC,
+            surb_bytes.len()
+        )));
+    }
+    let req_len = u32::try_from(request_body.len())
+        .map_err(|_| DreggFiRouterError::Onion("request body exceeds u32::MAX".into()))?;
+    let reply_len_u32 = u32::try_from(reply_payload_len)
+        .map_err(|_| DreggFiRouterError::Onion("reply_payload_len exceeds u32::MAX".into()))?;
+
+    let mut inner = Zeroizing::new(Vec::with_capacity(
+        8 + 1 + 1 + 4 + surb_bytes.len() + 4 + request_body.len(),
+    ));
+    inner.extend_from_slice(ONION_BLIND_MAGIC);
+    inner.push(route as u8);
+    inner.push(AffineSurbMode::SingleMac as u8);
+    inner.extend_from_slice(&reply_len_u32.to_le_bytes());
+    inner.extend_from_slice(&surb_bytes);
+    inner.extend_from_slice(&req_len.to_le_bytes());
+    inner.extend_from_slice(request_body);
+
+    let worker_sealed =
+        seal_worker_payload_anonymous(relayer_worker_pk, tick_id, circuit.cohort_id, &inner)
+            .map_err(|e| DreggFiRouterError::Onion(format!("seal_worker_payload_anonymous: {e:?}")))?;
+    let packet = circuit.build_compact_forward(tick_id, &worker_sealed);
+    Ok(OnionBlindClientEnvelope {
+        packet,
+        surb_state,
+        surb_wire_len: surb_bytes.len(),
+    })
+}
+
+/// Decrypt a relayer's [`AffineBackwardPacket`] reply returned over the client's `180 B` SURB and
+/// strip the uniform constant-width padding.
+pub fn open_onion_blind_reply(
+    circuit: &ClientCircuit,
+    surb_state: &AffineSurbState,
+    reply_pkt: &AffineBackwardPacket,
+) -> Result<Vec<u8>, DreggFiRouterError> {
+    let padded = circuit
+        .open_affine_surb_reply(surb_state, reply_pkt)
+        .map_err(|e| DreggFiRouterError::Onion(format!("open_affine_surb_reply: {e:?}")))?;
+    unpad_onion_reply_plaintext(&padded)
+}
+
+/// Decode a `DRGON1` inner blind submission frame after `open_worker_payload_anonymous`.
+pub fn decode_onion_blind_frame(
+    tick_id: u64,
+    cohort_id: u32,
+    plaintext: &[u8],
+) -> Result<OnionBlindIngressFrame, DreggFiRouterError> {
+    if plaintext.len() < 8 + 1 + 1 + 4 {
+        return Err(DreggFiRouterError::Onion("truncated DRGON1 blind header".into()));
+    }
+    if &plaintext[0..8] != ONION_BLIND_MAGIC {
+        return Err(DreggFiRouterError::Onion("invalid DRGON1 blind magic".into()));
+    }
+    let route = OnionBlindRouteKind::from_u8(plaintext[8])
+        .ok_or_else(|| DreggFiRouterError::Onion("unknown DRGON1 route kind".into()))?;
+    let surb_mode = AffineSurbMode::from_u8(plaintext[9])
+        .ok_or_else(|| DreggFiRouterError::Onion("invalid AffineSurbMode byte".into()))?;
+    let reply_payload_len = u32::from_le_bytes(plaintext[10..14].try_into().unwrap()) as usize;
+    let surb_len = surb_mode.envelope_len();
+    if plaintext.len() < 14 + surb_len + 4 {
+        return Err(DreggFiRouterError::Onion("truncated AffineSurbEnvelope".into()));
+    }
+    let surb = AffineSurbEnvelope::from_bytes(surb_mode, &plaintext[14..14 + surb_len])
+        .map_err(|e| DreggFiRouterError::Onion(format!("AffineSurbEnvelope::from_bytes: {e:?}")))?;
+    if surb.cohort_id != cohort_id {
+        return Err(DreggFiRouterError::Onion(
+            "AffineSurbEnvelope cohort_id does not match forward packet cohort_id".into(),
+        ));
+    }
+    let len_off = 14 + surb_len;
+    let req_len = u32::from_le_bytes(plaintext[len_off..len_off + 4].try_into().unwrap()) as usize;
+    if len_off + 4 + req_len != plaintext.len() {
+        return Err(DreggFiRouterError::Onion(
+            "DRGON1 request_body length does not match decrypted payload".into(),
+        ));
+    }
+    Ok(OnionBlindIngressFrame {
+        route,
+        tick_id,
+        cohort_id,
+        reply_payload_len,
+        surb,
+        request_body: plaintext[len_off + 4..].to_vec(),
+    })
+}
+
+/// 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) + `180 B` `AffineSurbEnvelope` blind relayer
+/// ingress gateway: unwraps multi-hop Sphinx/HORNET forward packets with per-hop active-tagging
+/// and replay dedup, decrypts the hybrid PQ worker payload, invokes the relayer settlement handler
+/// with zero source IP or network identity, seals the settled receipt into the single-use `180 B`
+/// SURB, and routes the `POLYVAL`-authenticated reply back across `R_3 -> R_2 -> R_1`.
+pub struct OnionBlindRelayerIngress {
+    relays: [RelayNode; HOPS],
+    fwd_dedup: [TickDedupSet; HOPS],
+    bwd_dedup: [TickDedupSet; HOPS],
+    fwd_tick: [Option<u64>; HOPS],
+    bwd_tick: [Option<u64>; HOPS],
+    worker_id: u32,
+    worker_kp: WorkerKeypair,
+}
+
+impl OnionBlindRelayerIngress {
+    /// Initialize a 3-hop operator-diverse `ML-KEM-768 + Decaf448` relay circuit + fresh hybrid
+    /// worker keypair for blind relayer ingress.
+    pub fn new(worker_id: u32) -> Self {
+        let relays = [
+            RelayNode::new(101),
+            RelayNode::new(102),
+            RelayNode::new(103),
+        ];
+        let fwd_dedup = [
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+        ];
+        let bwd_dedup = [
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+            TickDedupSet::with_capacity(64),
+        ];
+        Self {
+            relays,
+            fwd_dedup,
+            bwd_dedup,
+            fwd_tick: [None; HOPS],
+            bwd_tick: [None; HOPS],
+            worker_id,
+            worker_kp: generate_worker_keypair(),
+        }
+    }
+
+    pub fn worker_id(&self) -> u32 {
+        self.worker_id
+    }
+
+    pub fn worker_public_key(&self) -> &WorkerPublicKey {
+        &self.worker_kp.public
+    }
+
+    pub fn relays(&self) -> &[RelayNode; HOPS] {
+        &self.relays
+    }
+
+    /// Perform 1-RTT post-quantum hybrid `ML-KEM-768 + Decaf448` 3-hop setup (`R_1 -> R_2 -> R_3`),
+    /// installing `PreauthTable` forwarding segments for compact forward + `180 B` affine SURBs.
+    pub fn setup_client_circuit(
+        &self,
+        cohort_id: u32,
+        t_start: u32,
+        t_end: u32,
+    ) -> Result<ClientCircuit, DreggFiRouterError> {
+        ClientCircuit::setup(&self.relays, self.worker_id, cohort_id, t_start, t_end)
+            .map_err(|e| DreggFiRouterError::Onion(format!("ClientCircuit::setup: {e:?}")))
+    }
+
+    /// Open a hybrid `ML-KEM-768 + Decaf448` anonymous worker-sealed payload (used both after
+    /// local 3-hop unwrapping and when receiving exit-hop traffic from an external relay network).
+    pub fn unwrap_worker_sealed(
+        &self,
+        tick_id: u64,
+        cohort_id: u32,
+        worker_sealed: &[u8],
+    ) -> Result<OnionBlindIngressFrame, DreggFiRouterError> {
+        let pt = open_worker_payload_anonymous(&self.worker_kp, tick_id, cohort_id, worker_sealed)
+            .map_err(|e| {
+                DreggFiRouterError::Onion(format!("open_worker_payload_anonymous: {e:?}"))
+            })?;
+        decode_onion_blind_frame(tick_id, cohort_id, &pt)
+    }
+
+    /// Unwrap all 3 compact Sphinx/HORNET hops (`R_1 -> R_2 -> R_3`) with per-hop Poly1305 active-
+    /// tagging verification and per-tick replay deduplication, then decrypt the worker-sealed frame.
+    pub fn unwrap_3hop_forward(
+        &mut self,
+        pkt: &mut CompactForwardPacket,
+    ) -> Result<OnionBlindIngressFrame, DreggFiRouterError> {
+        let expected_next = [self.relays[1].id, self.relays[2].id, self.worker_id];
+        for i in 0..HOPS {
+            if self.fwd_tick[i] != Some(pkt.tick_id) {
+                self.fwd_dedup[i].reset_tick();
+                self.fwd_tick[i] = Some(pkt.tick_id);
+            }
+            let next_hop = self.relays[i]
+                .process_compact_forward_in_place(pkt, &mut self.fwd_dedup[i])
+                .map_err(|e| {
+                    DreggFiRouterError::Onion(format!("forward hop {i} rejected: {e:?}"))
+                })?;
+            if next_hop != expected_next[i] {
+                return Err(DreggFiRouterError::Onion(format!(
+                    "forward hop {i} routed to unexpected next_hop {next_hop} (expected {})",
+                    expected_next[i]
+                )));
+            }
+        }
+        self.unwrap_worker_sealed(pkt.tick_id, pkt.cohort_id, &pkt.payload)
+    }
+
+    /// Traverse all 3 backward `POLYVAL`-authenticated hops (`R_3 -> R_2 -> R_1`) with per-tick
+    /// replay deduplication.
+    pub fn route_3hop_backward(
+        &mut self,
+        mut bwd: AffineBackwardPacket,
+    ) -> Result<AffineBackwardPacket, DreggFiRouterError> {
+        for rev_step in 0..HOPS {
+            let hop_idx = HOPS - 1 - rev_step;
+            if self.bwd_tick[hop_idx] != Some(bwd.tick_id) {
+                self.bwd_dedup[hop_idx].reset_tick();
+                self.bwd_tick[hop_idx] = Some(bwd.tick_id);
+            }
+            let _next = self.relays[hop_idx]
+                .process_affine_backward_in_place_dedup(&mut bwd, &mut self.bwd_dedup[hop_idx])
+                .map_err(|e| {
+                    DreggFiRouterError::Onion(format!("backward hop {hop_idx} rejected: {e:?}"))
+                })?;
+        }
+        Ok(bwd)
+    }
+
+    /// Full 3-hop blind relayer round-trip: unwrap `R_1 -> R_2 -> R_3` + hybrid worker payload,
+    /// invoke `handler(route, request_body)` with ZERO client IP or network identity, seal the
+    /// reply bytes into the single-use `180 B` [`AffineSurbEnvelope`], and traverse `R_3 -> R_2 -> R_1`.
+    pub fn process_blind_3hop<F>(
+        &mut self,
+        mut pkt: CompactForwardPacket,
+        handler: F,
+    ) -> Result<AffineBackwardPacket, DreggFiRouterError>
+    where
+        F: FnOnce(OnionBlindRouteKind, &[u8]) -> Result<Vec<u8>, DreggFiRouterError>,
+    {
+        let frame = self.unwrap_3hop_forward(&mut pkt)?;
+        let reply_bytes = handler(frame.route, &frame.request_body)?;
+        let padded = pad_onion_reply_plaintext(frame.reply_payload_len, &reply_bytes)?;
+        let bwd = frame
+            .surb
+            .try_seal_reply(frame.tick_id, frame.reply_payload_len, &padded)
+            .map_err(|e| DreggFiRouterError::Onion(format!("AffineSurbEnvelope::try_seal_reply: {e:?}")))?;
+        self.route_3hop_backward(bwd)
+    }
+}
+
+// =================================================================================================
+// 8. Non-Custodial Private Fiat / Web2 HTTPS -> Shielded `CoReceipt` Settlement (`PqTlsnFact`)
+// =================================================================================================
+
+/// Maker's pinned fiat / Web2 HTTPS payment confirmation specification bound into both
+/// `SemBusPredicateKind::PqTlsnFact::expected_template` and `PqTlsnWireStatement::context`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTlsnFiatPaymentSpec {
+    /// Required JSON `"status"` value (e.g., `"COMPLETED"`).
+    pub expected_status: String,
+    /// Required JSON `"recipient_iban_hash"` value (hex hash of maker's bank IBAN).
+    pub expected_recipient_iban_hash: String,
+    /// Minimum required JSON `"amount_cents"` integer (e.g., `150_000` for `$1,500.00`).
+    pub min_amount_cents: u64,
+    /// Escrowed shielded `USDC` amount released atomically upon verified discharge.
+    pub escrow_usdc_amount: u64,
+}
+
+impl PqTlsnFiatPaymentSpec {
+    /// Canonical `32 B` template commitment pinned into `SemBusPredicateKind::PqTlsnFact::expected_template`.
+    pub fn template_digest(&self) -> [u8; 32] {
+        tshake32(&[
+            b"DREGGFI/PQTLSN-FIAT-TMPL/v1",
+            &(self.expected_status.len() as u32).to_le_bytes(),
+            self.expected_status.as_bytes(),
+            &(self.expected_recipient_iban_hash.len() as u32).to_le_bytes(),
+            self.expected_recipient_iban_hash.as_bytes(),
+            &self.min_amount_cents.to_le_bytes(),
+        ])
+    }
+
+    /// Canonical `32 B` escrow context commitment pinned into `PqTlsnWireStatement::context`.
+    pub fn context_digest(&self, order_id: &[u8; 32], usdc_asset: &[u8; 32]) -> [u8; 32] {
+        let tmpl = self.template_digest();
+        tshake32(&[
+            b"DREGGFI/PQTLSN-FIAT-CTX/v1",
+            order_id,
+            usdc_asset,
+            &self.escrow_usdc_amount.to_le_bytes(),
+            &tmpl,
+        ])
+    }
+}
+
+/// Verified structural JSON fields extracted from a redacted post-quantum TLS 1.3 payment
+/// confirmation response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedFiatPaymentJson {
+    pub status: String,
+    pub recipient_iban_hash: String,
+    pub amount_cents: u64,
+}
+
+/// Verify a post-quantum word-spine TLS 1.3 [`PqTlsnSessionExchangeReceipt`] against `policy` and
+/// `wire`, and check the three structural JSON payment confirmation claims (`status`,
+/// `recipient_iban_hash`, `amount_cents >= min_amount_cents`) over the redacted JSON body (where
+/// sender account number / balance strings remain hidden in zero knowledge).
+pub fn verify_redacted_fiat_payment_response(
+    policy: &PqTlsnSessionPolicy,
+    wire: &ExchangeWire,
+    receipt: &PqTlsnSessionExchangeReceipt,
+    spec: &PqTlsnFiatPaymentSpec,
+    profile: BinZkProfile,
+) -> Result<VerifiedFiatPaymentJson, DreggFiRouterError> {
+    let status_path = [JsonPathSegment::Key(b"status")];
+    let claim = verify_pqtlsn_session_exchange(policy, wire, Some(&status_path), profile, receipt)
+        .map_err(|e| DreggFiRouterError::ZkTls(format!("verify_pqtlsn_session_exchange: {e:?}")))?;
+
+    let (status_bytes, status_kind) = claim
+        .value
+        .as_ref()
+        .ok_or_else(|| DreggFiRouterError::ZkTls("missing JSON status field".into()))?;
+    if *status_kind != JsonKind::String {
+        return Err(DreggFiRouterError::ZkTls("JSON status is not a string".into()));
+    }
+    let status_str = core::str::from_utf8(status_bytes)
+        .map_err(|_| DreggFiRouterError::ZkTls("non-UTF8 JSON status".into()))?;
+    if status_str != spec.expected_status {
+        return Err(DreggFiRouterError::ZkTls(format!(
+            "payment status '{status_str}' != expected '{}'",
+            spec.expected_status
+        )));
+    }
+
+    // Locate the HTTP/1.1 body inside `receipt.response_template` (excluding trailing TLS `0x17` record type).
+    let raw = &receipt.response_template;
+    let body_start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .ok_or_else(|| DreggFiRouterError::ZkTls("HTTP response missing CRLFCRLF".into()))?;
+    let body_end = raw.len().saturating_sub(1);
+    if body_start >= body_end || raw[body_end] != 0x17 {
+        return Err(DreggFiRouterError::ZkTls(
+            "malformed TLS 1.3 inner response record".into(),
+        ));
+    }
+    let body = &raw[body_start..body_end];
+    let mut hidden_mask = vec![false; body.len()];
+    for range in &receipt.response_hidden_json_strings {
+        if range.start < body_start || range.end > body_end {
+            return Err(DreggFiRouterError::ZkTls(
+                "hidden JSON string range falls outside response body".into(),
+            ));
+        }
+        hidden_mask[range.start - body_start..range.end - body_start].fill(true);
+    }
+
+    let iban_val = extract_json_path(
+        body,
+        &hidden_mask,
+        &[JsonPathSegment::Key(b"recipient_iban_hash")],
+    )
+    .map_err(|e| DreggFiRouterError::ZkTls(format!("extract recipient_iban_hash: {e:?}")))?;
+    if iban_val.kind != JsonKind::String {
+        return Err(DreggFiRouterError::ZkTls(
+            "JSON recipient_iban_hash is not a string".into(),
+        ));
+    }
+    let iban_str = core::str::from_utf8(&body[iban_val.span])
+        .map_err(|_| DreggFiRouterError::ZkTls("non-UTF8 recipient_iban_hash".into()))?;
+    if iban_str != spec.expected_recipient_iban_hash {
+        return Err(DreggFiRouterError::ZkTls(format!(
+            "recipient_iban_hash '{iban_str}' != expected '{}'",
+            spec.expected_recipient_iban_hash
+        )));
+    }
+
+    let cents_val = extract_json_path(body, &hidden_mask, &[JsonPathSegment::Key(b"amount_cents")])
+        .map_err(|e| DreggFiRouterError::ZkTls(format!("extract amount_cents: {e:?}")))?;
+    if cents_val.kind != JsonKind::Number {
+        return Err(DreggFiRouterError::ZkTls(
+            "JSON amount_cents is not a number".into(),
+        ));
+    }
+    let amount_cents = core::str::from_utf8(&body[cents_val.span])
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| DreggFiRouterError::ZkTls("invalid u64 amount_cents".into()))?;
+    if amount_cents < spec.min_amount_cents {
+        return Err(DreggFiRouterError::ZkTls(format!(
+            "underpaid fiat payment: amount_cents {amount_cents} < required {}",
+            spec.min_amount_cents
+        )));
+    }
+
+    Ok(VerifiedFiatPaymentJson {
+        status: status_str.to_string(),
+        recipient_iban_hash: iban_str.to_string(),
+        amount_cents,
+    })
+}
+
+/// Replay-protection guard tracking consumed post-quantum TLS 1.3 sessions `(sid, transcript_id)`
+/// so one bank transfer confirmation can never discharge two separate `CoReceipt` escrows.
+#[derive(Clone, Debug, Default)]
+pub struct PqTlsnFiatSessionReplayGuard {
+    consumed_sids: HashSet<[u8; 32]>,
+    consumed_transcripts: HashSet<[u8; 32]>,
+}
+
+impl PqTlsnFiatSessionReplayGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Check that neither `sid` nor `transcript_id` has been consumed by a prior settlement.
+    pub fn check_fresh(
+        &self,
+        sid: &[u8; 32],
+        transcript_id: &[u8; 32],
+    ) -> Result<(), DreggFiRouterError> {
+        if self.consumed_sids.contains(sid) || self.consumed_transcripts.contains(transcript_id) {
+            return Err(DreggFiRouterError::TamperDetected(
+                "replayed pqtlsn TLS 1.3 session rejected".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically mark `(sid, transcript_id)` consumed (fail-closed if already seen).
+    pub fn consume(
+        &mut self,
+        sid: [u8; 32],
+        transcript_id: [u8; 32],
+    ) -> Result<(), DreggFiRouterError> {
+        self.check_fresh(&sid, &transcript_id)?;
+        self.consumed_sids.insert(sid);
+        self.consumed_transcripts.insert(transcript_id);
+        Ok(())
+    }
+}
+
+// =================================================================================================
+// 9. Intersecting-Network Conservation-Cycle Netting & Multi-Hop `Ring71` PTLC Fallback Crawl
+// =================================================================================================
+
+/// Native liquidity pool operated by an intersection Vat spanning two distinct settlement networks
+/// `(network_a, asset_a)` and `(network_b, asset_b)` with **`0` wrapped IOU tokens**.
+pub struct IntersectingExchangePool {
+    pub pool_label: String,
+    pub network_a: String,
+    pub network_b: String,
+    pub asset_a: [u8; 32],
+    pub asset_b: [u8; 32],
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    pub fee_bps: u16,
+    pub min_grief_bond_bps: u16,
+    pub vat_pk: PqPublicKey,
+    vat_sk: PqSecretKey,
+}
+
+impl core::fmt::Debug for IntersectingExchangePool {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IntersectingExchangePool")
+            .field("pool_label", &self.pool_label)
+            .field("network_a", &self.network_a)
+            .field("network_b", &self.network_b)
+            .field("reserve_a", &self.reserve_a)
+            .field("reserve_b", &self.reserve_b)
+            .field("fee_bps", &self.fee_bps)
+            .field("min_grief_bond_bps", &self.min_grief_bond_bps)
+            .field("vat_sk", &"<redacted>")
+            .finish()
+    }
+}
+
+impl IntersectingExchangePool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pool_label: impl Into<String>,
+        network_a: impl Into<String>,
+        network_b: impl Into<String>,
+        asset_a: [u8; 32],
+        asset_b: [u8; 32],
+        reserve_a: u64,
+        reserve_b: u64,
+        fee_bps: u16,
+        min_grief_bond_bps: u16,
+        vat_sk: PqSecretKey,
+    ) -> Result<Self, DreggFiRouterError> {
+        let network_a = network_a.into();
+        let network_b = network_b.into();
+        if network_a == network_b
+            || reserve_a == 0
+            || reserve_b == 0
+            || fee_bps >= 10_000
+            || min_grief_bond_bps > 10_000
+        {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "invalid IntersectingExchangePool parameters",
+            ));
+        }
+        let vat_pk = vat_sk.pk.clone();
+        Ok(Self {
+            pool_label: pool_label.into(),
+            network_a,
+            network_b,
+            asset_a,
+            asset_b,
+            reserve_a,
+            reserve_b,
+            fee_bps,
+            min_grief_bond_bps,
+            vat_pk,
+            vat_sk,
+        })
+    }
+
+    /// Quote a directed native-to-native swap across this pool's two intersecting networks.
+    pub fn quote_directed(
+        &self,
+        from_net: &str,
+        from_asset: &[u8; 32],
+        to_net: &str,
+        to_asset: &[u8; 32],
+        sell_amount: u64,
+    ) -> Option<u64> {
+        if from_net == self.network_a
+            && ct_eq_32(from_asset, &self.asset_a)
+            && to_net == self.network_b
+            && ct_eq_32(to_asset, &self.asset_b)
+        {
+            cpmm_quote(self.reserve_a, self.reserve_b, sell_amount, self.fee_bps)
+                .ok()
+                .map(|(out, _)| out)
+        } else if from_net == self.network_b
+            && ct_eq_32(from_asset, &self.asset_b)
+            && to_net == self.network_a
+            && ct_eq_32(to_asset, &self.asset_a)
+        {
+            cpmm_quote(self.reserve_b, self.reserve_a, sell_amount, self.fee_bps)
+                .ok()
+                .map(|(out, _)| out)
+        } else {
+            None
+        }
+    }
+
+    /// Return the opposite `(network, native_asset)` endpoint if `(from_net, from_asset)` matches
+    /// one side of this intersecting pool.
+    pub fn opposite_endpoint(&self, from_net: &str, from_asset: &[u8; 32]) -> Option<(&str, [u8; 32])> {
+        if from_net == self.network_a && ct_eq_32(from_asset, &self.asset_a) {
+            Some((&self.network_b, self.asset_b))
+        } else if from_net == self.network_b && ct_eq_32(from_asset, &self.asset_b) {
+            Some((&self.network_a, self.asset_a))
+        } else {
+            None
+        }
+    }
+
+    /// Apply a verified native reserve update (`+sell_amount` on input network, `-buy_out` on output
+    /// network), refusing any slippage shortfall or reserve underflow.
+    pub fn apply_directed_swap(
+        &mut self,
+        from_net: &str,
+        from_asset: &[u8; 32],
+        sell_amount: u64,
+        to_net: &str,
+        to_asset: &[u8; 32],
+        expected_buy_out: u64,
+    ) -> Result<(), DreggFiRouterError> {
+        let quoted = self
+            .quote_directed(from_net, from_asset, to_net, to_asset, sell_amount)
+            .ok_or_else(|| {
+                DreggFiRouterError::VenueRejected("IntersectingExchangePool endpoint mismatch".into())
+            })?;
+        if quoted < expected_buy_out {
+            return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
+        }
+        if from_net == self.network_a {
+            self.reserve_a = self.reserve_a.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
+            self.reserve_b = self
+                .reserve_b
+                .checked_sub(expected_buy_out)
+                .ok_or(Pool5Error::InsufficientVaultFunds)?;
+        } else {
+            self.reserve_b = self.reserve_b.checked_add(sell_amount).ok_or(Pool5Error::Overflow)?;
+            self.reserve_a = self
+                .reserve_a
+                .checked_sub(expected_buy_out)
+                .ok_or(Pool5Error::InsufficientVaultFunds)?;
+        }
+        Ok(())
+    }
+
+    pub fn vat_secret_key(&self) -> &PqSecretKey {
+        &self.vat_sk
+    }
+}
+
+/// Per-`(network, native_asset)` conservation ledger snapshot across all shielded pools and
+/// intersecting exchange Vats. Proves **zero** wrapped IOU minting and exact per-network native
+/// supply invariance (`before[(net, asset)] == after[(net, asset)]` for every network!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultichainNativeNetworkSnapshot {
+    pub totals_by_network_asset: BTreeMap<(String, [u8; 32]), u128>,
+}
+
+impl MultichainNativeNetworkSnapshot {
+    pub fn capture(
+        shielded_pools: &BTreeMap<String, ChainShieldedPool>,
+        exchange_pools: &[IntersectingExchangePool],
+    ) -> Self {
+        let mut totals: BTreeMap<(String, [u8; 32]), u128> = BTreeMap::new();
+        for (net_name, pool) in shielded_pools {
+            for (&asset, &bal) in pool.vault_balances() {
+                *totals.entry((net_name.clone(), asset)).or_insert(0) += u128::from(bal);
+            }
+        }
+        for ex in exchange_pools {
+            *totals.entry((ex.network_a.clone(), ex.asset_a)).or_insert(0) += u128::from(ex.reserve_a);
+            *totals.entry((ex.network_b.clone(), ex.asset_b)).or_insert(0) += u128::from(ex.reserve_b);
+        }
+        totals.retain(|_, v| *v != 0);
+        Self {
+            totals_by_network_asset: totals,
+        }
+    }
+}
+
+/// Verify strict per-network native asset conservation (`before == after` for every `(net, asset)`).
+pub fn audit_native_network_conservation(
+    before: &MultichainNativeNetworkSnapshot,
+    after: &MultichainNativeNetworkSnapshot,
+) -> Result<(), DreggFiRouterError> {
+    if before.totals_by_network_asset != after.totals_by_network_asset {
+        return Err(DreggFiRouterError::ConservationViolation(format!(
+            "per-network native conservation violated (wrapped IOU or balance leak): before={:?} after={:?}",
+            before.totals_by_network_asset, after.totals_by_network_asset
+        )));
+    }
+    Ok(())
+}
+
+/// Shielded cross-network intent admitted to [`IntersectingNetworkCycleAndPtlcRouter`].
+pub struct ShieldedNetworkIntent {
+    pub intent_id: [u8; 32],
+    pub principal_id: PrincipalId,
+    pub src_network: String,
+    pub dst_network: String,
+    pub src_asset: [u8; 32],
+    pub dst_asset: [u8; 32],
+    pub sell_amount: u64,
+    pub min_buy_amount: u64,
+    pub recipient: WalletPublicDescriptor,
+    pub payer_sk: PqSecretKey,
+}
+
+impl ShieldedNetworkIntent {
+    pub fn to_conservation_edge(&self) -> ConservationIntentEdge {
+        ConservationIntentEdge {
+            intent_id: self.intent_id,
+            principal_id: self.principal_id,
+            src_network: self.src_network.clone(),
+            dst_network: self.dst_network.clone(),
+            src_asset: self.src_asset,
+            dst_asset: self.dst_asset,
+            sell_amount: self.sell_amount,
+            min_buy_amount: self.min_buy_amount,
+        }
+    }
+}
+
+/// One directed hop along a multi-hop intersecting-pool PTLC fallback route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiHopPoolStep {
+    pub pool_index: usize,
+    pub pool_label: String,
+    pub from_network: String,
+    pub to_network: String,
+    pub from_asset: [u8; 32],
+    pub to_asset: [u8; 32],
+    pub sell_in: u64,
+    pub buy_out: u64,
+}
+
+/// Discovered simple multi-hop path across intersecting native exchange pools (`0` wrapped IOUs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiHopPtlcCrawlRoute {
+    pub steps: Vec<MultiHopPoolStep>,
+    pub total_sell_in: u64,
+    pub final_buy_out: u64,
+}
+
+/// Discover the best-output simple directed path from `(src_network, src_asset)` to
+/// `(dst_network, dst_asset)` across `exchange_pools` (up to `max_hops` intersecting pools, `0`
+/// wrapped IOU tokens).
+pub fn find_best_intersecting_pool_path(
+    exchange_pools: &[IntersectingExchangePool],
+    src_network: &str,
+    src_asset: &[u8; 32],
+    dst_network: &str,
+    dst_asset: &[u8; 32],
+    sell_amount: u64,
+    max_hops: usize,
+) -> Result<MultiHopPtlcCrawlRoute, DreggFiRouterError> {
+    if sell_amount == 0 || max_hops == 0 {
+        return Err(DreggFiRouterError::InvalidConfig(
+            "find_best_intersecting_pool_path requires positive sell_amount and max_hops",
+        ));
+    }
+    struct SearchState<'a> {
+        pools: &'a [IntersectingExchangePool],
+        dst_net: &'a str,
+        dst_asset: &'a [u8; 32],
+        max_hops: usize,
+        visited: Vec<(String, [u8; 32])>,
+        steps: Vec<MultiHopPoolStep>,
+        best: Option<MultiHopPtlcCrawlRoute>,
+    }
+
+    fn dfs(st: &mut SearchState<'_>, cur_net: &str, cur_asset: &[u8; 32], cur_amount: u64) {
+        if cur_net == st.dst_net && ct_eq_32(cur_asset, st.dst_asset) && !st.steps.is_empty() {
+            let better = st
+                .best
+                .as_ref()
+                .map_or(true, |b| cur_amount > b.final_buy_out);
+            if better {
+                st.best = Some(MultiHopPtlcCrawlRoute {
+                    total_sell_in: st.steps[0].sell_in,
+                    final_buy_out: cur_amount,
+                    steps: st.steps.clone(),
+                });
+            }
+            return;
+        }
+        if st.steps.len() >= st.max_hops {
+            return;
+        }
+        for (idx, pool) in st.pools.iter().enumerate() {
+            let Some((next_net, next_asset)) = pool.opposite_endpoint(cur_net, cur_asset) else {
+                continue;
+            };
+            if st
+                .visited
+                .iter()
+                .any(|(vn, va)| vn == next_net && ct_eq_32(va, &next_asset))
+            {
+                continue;
+            }
+            let Some(buy_out) =
+                pool.quote_directed(cur_net, cur_asset, next_net, &next_asset, cur_amount)
+            else {
+                continue;
+            };
+            st.visited.push((next_net.to_string(), next_asset));
+            st.steps.push(MultiHopPoolStep {
+                pool_index: idx,
+                pool_label: pool.pool_label.clone(),
+                from_network: cur_net.to_string(),
+                to_network: next_net.to_string(),
+                from_asset: *cur_asset,
+                to_asset: next_asset,
+                sell_in: cur_amount,
+                buy_out,
+            });
+            dfs(st, next_net, &next_asset, buy_out);
+            st.steps.pop();
+            st.visited.pop();
+        }
+    }
+
+    let mut st = SearchState {
+        pools: exchange_pools,
+        dst_net: dst_network,
+        dst_asset,
+        max_hops,
+        visited: vec![(src_network.to_string(), *src_asset)],
+        steps: Vec::with_capacity(max_hops),
+        best: None,
+    };
+    dfs(&mut st, src_network, src_asset, sell_amount);
+    st.best.ok_or_else(|| {
+        DreggFiRouterError::VenueRejected(
+            "no intersecting native exchange-pool path connects src and dst networks".into(),
+        )
+    })
+}
+
+/// Cryptographic settlement record for one cleared `K`-network conservation ring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledConservationRing {
+    pub clear: ConservationCycleClear,
+    pub ptlc_ring_report: PtlcPathSettlementReport,
+    pub minted_proceeds_notes_by_leg: Vec<Vec<(u32, DrgPool5Note)>>,
+}
+
+/// Cryptographic settlement record for one residual multi-hop `Ring71` PTLC fallback crawl across
+/// intersecting exchange pools (`0` wrapped IOU tokens).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledMultiHopPtlcCrawl {
+    pub intent_id: [u8; 32],
+    pub route: MultiHopPtlcCrawlRoute,
+    pub ptlc_path_report: PtlcPathSettlementReport,
+    pub dst_proceeds_notes: Vec<(u32, DrgPool5Note)>,
+}
+
+/// Complete report of general `K`-network conservation-cycle netting + multi-hop `Ring71` PTLC
+/// fallback crawl across intersecting native exchange pools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntersectingNetworkSettlementReport {
+    pub settled_rings: Vec<SettledConservationRing>,
+    pub settled_ptlc_crawls: Vec<SettledMultiHopPtlcCrawl>,
+    /// Any tiny sub-bucket dust (`< min_bucket_unit`) retained safely inside source shielded vaults.
+    pub remaining_shielded_dust_by_intent: Vec<u64>,
+    pub max_cycle_len_cleared: usize,
+    pub max_ptlc_crawl_hops: usize,
+    pub max_ptlc_witness_norm_inf: u64,
+    pub wrapped_iou_tokens_minted: u64,
+    pub per_network_conservation_verified: bool,
+}
+
+/// Unified multi-network coordinator performing:
+/// 1. General `K`-network directed conservation-cycle clearing (`K >= 2`) settled atomically via
+///    closed `K`-hop `Ring71` PTLC rings (`0` external AMM footprint, `0` wrapped IOU tokens),
+/// 2. Multi-hop `Ring71` PTLC fallback crawl across 4+ intersecting native exchange pools for any
+///    acyclic / residual intents (verified [`PtlcHopLinkProof`] + symmetric griefing bonds at every
+///    intersection Vat),
+/// 3. Strict per-network native asset conservation verification + canonical power-of-2 bucketed
+///    `DRGPOOL5` + `DRGDISC2` proceeds publication.
+pub struct IntersectingNetworkCycleAndPtlcRouter {
+    pub planner: DreggFiPrivacyPlanner,
+    pub ptlc_crs: PtlcHopLinkCrs,
+    pub max_cycle_len: usize,
+    pub max_crawl_hops: usize,
+    pub timelock_delta_slots: u64,
+    pub min_grief_bond_bps: u16,
+}
+
+impl IntersectingNetworkCycleAndPtlcRouter {
+    pub fn new(
+        policy: DenominationPolicy,
+        ptlc_crs: PtlcHopLinkCrs,
+        max_cycle_len: usize,
+        max_crawl_hops: usize,
+        timelock_delta_slots: u64,
+        min_grief_bond_bps: u16,
+    ) -> Result<Self, DreggFiRouterError> {
+        if max_cycle_len < 2 || max_crawl_hops == 0 || timelock_delta_slots == 0 || min_grief_bond_bps > 10_000 {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "invalid IntersectingNetworkCycleAndPtlcRouter config",
+            ));
+        }
+        Ok(Self {
+            planner: DreggFiPrivacyPlanner::new(policy)?,
+            ptlc_crs,
+            max_cycle_len,
+            max_crawl_hops,
+            timelock_delta_slots,
+            min_grief_bond_bps,
+        })
+    }
+
+    fn mint_bucketed_dst_notes(
+        &self,
+        dst_pool: &mut ChainShieldedPool,
+        asset_id: [u8; 32],
+        total_proceeds: u64,
+        recipient: &WalletPublicDescriptor,
+        tag_label: &[u8],
+    ) -> Result<Vec<(u32, DrgPool5Note)>, DreggFiRouterError> {
+        let split = self.planner.split_into_canonical_buckets(total_proceeds)?;
+        let mut notes =
+            Vec::with_capacity(split.buckets.len() + usize::from(split.shielded_change > 0));
+        for &amt in &split.buckets {
+            let salt = draw_os_bytes::<24>()?;
+            notes.push(DrgPool5Note::standard(asset_id, amt, recipient.owner_root, salt));
+        }
+        if split.shielded_change > 0 {
+            let salt = draw_os_bytes::<24>()?;
+            notes.push(DrgPool5Note::standard(
+                asset_id,
+                split.shielded_change,
+                recipient.owner_root,
+                salt,
+            ));
+        }
+        let inserted = dst_pool.settle_shielded_proceeds(&asset_id, &notes)?;
+        for &(leaf_idx, note) in &inserted {
+            let memo = seal_dreggfi_discovery_memo(
+                &recipient.ek_1024,
+                &recipient.dir_id,
+                &note,
+                u64::from(leaf_idx),
+                tag_label,
+            )?;
+            dst_pool.publish_memo(memo);
+        }
+        Ok(inserted)
+    }
+
+    /// Execute Stage 1 (general `K`-network conservation-cycle ring clearing) + Stage 2 (multi-hop
+    /// `Ring71` PTLC fallback crawl across intersecting native exchange pools) + Stage 3 (strict
+    /// per-network native conservation audit).
+    pub fn settle_cycles_and_multihop_ptlc_with_rng(
+        &self,
+        shielded_pools: &mut BTreeMap<String, ChainShieldedPool>,
+        exchange_pools: &mut [IntersectingExchangePool],
+        intents: &[ShieldedNetworkIntent],
+        base_expiry_slot: u64,
+        rng: &mut XofRng,
+    ) -> Result<IntersectingNetworkSettlementReport, DreggFiRouterError> {
+        if intents.is_empty() {
+            return Err(DreggFiRouterError::InvalidConfig(
+                "settle_cycles_and_multihop_ptlc requires at least one intent",
+            ));
+        }
+        for intent in intents {
+            intent.recipient.verify()?;
+            if !shielded_pools.contains_key(&intent.src_network)
+                || !shielded_pools.contains_key(&intent.dst_network)
+            {
+                return Err(DreggFiRouterError::InvalidConfig(
+                    "intent references unknown network shielded pool",
+                ));
+            }
+        }
+
+        let snap_before = MultichainNativeNetworkSnapshot::capture(shielded_pools, exchange_pools);
+
+        // Stage 1: General `K`-network directed conservation-cycle detection & PTLC-ring clearing.
+        let edges: Vec<ConservationIntentEdge> =
+            intents.iter().map(ShieldedNetworkIntent::to_conservation_edge).collect();
+        let cycle_plan = detect_and_clear_conservation_cycles(&edges, self.max_cycle_len)
+            .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+
+        let mut settled_rings = Vec::with_capacity(cycle_plan.cleared_cycles.len());
+        let mut max_witness_norm = 0u64;
+
+        for ring in cycle_plan.cleared_cycles {
+            let leg_sks: Vec<&PqSecretKey> = ring
+                .legs
+                .iter()
+                .map(|leg| &intents[leg.edge_index].payer_sk)
+                .collect();
+            let ring_report = settle_conservation_cycle_with_ptlc_ring(
+                &self.ptlc_crs,
+                &ring,
+                &leg_sks,
+                base_expiry_slot,
+                self.timelock_delta_slots,
+                self.min_grief_bond_bps,
+                rng,
+            )
+            .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+            max_witness_norm = max_witness_norm.max(ring_report.max_witness_norm_inf);
+
+            // Apply atomic shielded pool debits and canonical bucketed credits across all `K` networks.
+            for leg in &ring.legs {
+                let src_pool = shielded_pools
+                    .get_mut(&leg.src_network)
+                    .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
+                src_pool.debit_shielded_vault(&leg.src_asset, leg.sell_cleared)?;
+            }
+            let mut minted_by_leg = Vec::with_capacity(ring.legs.len());
+            for leg in &ring.legs {
+                let dst_pool = shielded_pools
+                    .get_mut(&leg.dst_network)
+                    .ok_or(DreggFiRouterError::InvalidConfig("missing dst shielded pool"))?;
+                let notes = self.mint_bucketed_dst_notes(
+                    dst_pool,
+                    leg.dst_asset,
+                    leg.buy_received,
+                    &intents[leg.edge_index].recipient,
+                    b"dark-conservation-ring",
+                )?;
+                minted_by_leg.push(notes);
+            }
+            settled_rings.push(SettledConservationRing {
+                clear: ring,
+                ptlc_ring_report: ring_report,
+                minted_proceeds_notes_by_leg: minted_by_leg,
+            });
+        }
+
+        // Stage 2: Route every unnetted residual intent across intersecting native exchange pools
+        // via an unbounded-`H` constant-norm `Ring71` PTLC path (`0` wrapped IOU tokens!).
+        let mut settled_ptlc_crawls = Vec::new();
+        let mut remaining_shielded_dust = vec![0u64; intents.len()];
+        let mut max_crawl_hops_used = 0usize;
+        let min_routable = self.planner.policy().min_bucket_unit;
+
+        for (idx, intent) in intents.iter().enumerate() {
+            let residual_sell = cycle_plan.residual_sell_by_intent[idx];
+            if residual_sell == 0 {
+                continue;
+            }
+            if residual_sell < min_routable {
+                // Keep sub-bucket dust strictly inside the source shielded pool (100% conserved!).
+                remaining_shielded_dust[idx] = residual_sell;
+                continue;
+            }
+            let pro_rata_min_buy = ((u128::from(residual_sell) * u128::from(intent.min_buy_amount))
+                .div_ceil(u128::from(intent.sell_amount))) as u64;
+            let route = find_best_intersecting_pool_path(
+                exchange_pools,
+                &intent.src_network,
+                &intent.src_asset,
+                &intent.dst_network,
+                &intent.dst_asset,
+                residual_sell,
+                self.max_crawl_hops,
+            )?;
+            if route.final_buy_out < pro_rata_min_buy {
+                return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
+            }
+
+            let h = route.steps.len();
+            // Build `H + 1` hop PTLC locks? In an `H`-pool chain `N_0 -> N_1 -> ... -> N_H`:
+            // - Hop `0` (on `N_0`): user locks `sell_in` of `A_0` to Pool 0's Vat,
+            // - Hop `k` (`1 <= k < H`, on `N_k`): Pool `k-1`'s Vat locks `step[k].sell_in` of `A_k` to Pool `k`'s Vat,
+            // - Hop `H` (on `N_H`): Pool `H-1`'s Vat locks `final_buy_out` of `A_H` to user's recipient!
+            // That's `H + 1` native-network PTLC hops linking all `H` intersecting exchange pools atomically!
+            let total_ptlc_hops = h + 1;
+            let mut payer_sks: Vec<&PqSecretKey> = Vec::with_capacity(total_ptlc_hops);
+            let mut descs: Vec<PtlcHopDescriptor> = Vec::with_capacity(total_ptlc_hops);
+            for hop_idx in 0..total_ptlc_hops {
+                let (net_label, principal, sk, bond_bps) = if hop_idx == 0 {
+                    let s0 = &route.steps[0];
+                    (
+                        s0.from_network.clone(),
+                        s0.sell_in,
+                        &intent.payer_sk,
+                        self.min_grief_bond_bps.max(exchange_pools[s0.pool_index].min_grief_bond_bps),
+                    )
+                } else {
+                    let prev_step = &route.steps[hop_idx - 1];
+                    let prev_pool = &exchange_pools[prev_step.pool_index];
+                    (
+                        prev_step.to_network.clone(),
+                        prev_step.buy_out,
+                        prev_pool.vat_secret_key(),
+                        self.min_grief_bond_bps.max(prev_pool.min_grief_bond_bps),
+                    )
+                };
+                let bond = ((u128::from(principal) * u128::from(bond_bps)).div_ceil(10_000)) as u64;
+                let expiry = base_expiry_slot
+                    .checked_add(((total_ptlc_hops - hop_idx) as u64).saturating_mul(self.timelock_delta_slots))
+                    .ok_or_else(|| DreggFiRouterError::DarkCoord("PTLC crawl timelock overflow".into()))?;
+                let mut msg = Vec::with_capacity(64 + net_label.len());
+                msg.extend_from_slice(b"DRG/PTLC-CRAWL-HOP/v1|");
+                msg.extend_from_slice(&intent.intent_id);
+                msg.extend_from_slice(&(hop_idx as u32).to_le_bytes());
+                msg.extend_from_slice(net_label.as_bytes());
+                msg.extend_from_slice(&principal.to_le_bytes());
+
+                payer_sks.push(sk);
+                descs.push(PtlcHopDescriptor {
+                    network_label: net_label,
+                    payer_pk: sk.pk.clone(),
+                    payment_msg: msg,
+                    escrow: PtlcEscrowTerms {
+                        principal_amount: principal,
+                        fee_amount: 0,
+                        sender_grief_bond: bond,
+                        counterparty_liveness_bond: bond,
+                        min_grief_bond_bps: bond_bps,
+                        timelock_expiry_slot: expiry,
+                        min_timelock_delta_slots: self.timelock_delta_slots,
+                    },
+                });
+            }
+
+            let mut session = setup_unbounded_ptlc_path_with_rng(
+                &self.ptlc_crs,
+                &payer_sks,
+                &descs,
+                rng,
+            )
+            .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+            let ptlc_report = execute_ptlc_path_backward(&self.ptlc_crs, &mut session)
+                .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+            max_witness_norm = max_witness_norm.max(ptlc_report.max_witness_norm_inf);
+            max_crawl_hops_used = max_crawl_hops_used.max(h);
+
+            // Commit native balance transitions: debit `src_pool`, apply all `H` pool reserve
+            // swaps, and mint canonical bucketed `DRGPOOL5` + `DRGDISC2` proceeds on `dst_pool`.
+            let src_pool = shielded_pools
+                .get_mut(&intent.src_network)
+                .ok_or(DreggFiRouterError::InvalidConfig("missing src shielded pool"))?;
+            src_pool.debit_shielded_vault(&intent.src_asset, residual_sell)?;
+
+            for step in &route.steps {
+                exchange_pools[step.pool_index].apply_directed_swap(
+                    &step.from_network,
+                    &step.from_asset,
+                    step.sell_in,
+                    &step.to_network,
+                    &step.to_asset,
+                    step.buy_out,
+                )?;
+            }
+
+            let dst_pool = shielded_pools
+                .get_mut(&intent.dst_network)
+                .ok_or(DreggFiRouterError::InvalidConfig("missing dst shielded pool"))?;
+            let dst_notes = self.mint_bucketed_dst_notes(
+                dst_pool,
+                intent.dst_asset,
+                route.final_buy_out,
+                &intent.recipient,
+                b"ptlc-multihop-crawl",
+            )?;
+
+            settled_ptlc_crawls.push(SettledMultiHopPtlcCrawl {
+                intent_id: intent.intent_id,
+                route,
+                ptlc_path_report: ptlc_report,
+                dst_proceeds_notes: dst_notes,
+            });
+        }
+
+        // Stage 3: Strict per-network native conservation audit (`0` wrapped IOU tokens!).
+        let snap_after = MultichainNativeNetworkSnapshot::capture(shielded_pools, exchange_pools);
+        audit_native_network_conservation(&snap_before, &snap_after)?;
+
+        Ok(IntersectingNetworkSettlementReport {
+            settled_rings,
+            settled_ptlc_crawls,
+            remaining_shielded_dust_by_intent: remaining_shielded_dust,
+            max_cycle_len_cleared: cycle_plan.max_cycle_len_cleared,
+            max_ptlc_crawl_hops: max_crawl_hops_used,
+            max_ptlc_witness_norm_inf: max_witness_norm,
+            wrapped_iou_tokens_minted: 0,
+            per_network_conservation_verified: true,
         })
     }
 }

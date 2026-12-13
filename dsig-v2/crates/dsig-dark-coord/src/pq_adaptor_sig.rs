@@ -40,8 +40,8 @@ use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::ring71::{
-    DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp, fp_from_signed,
-    sample_chal71_for_tier, sis_rank_ring71_for_tier,
+    DEG71, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, SecurityTier, centered_fp,
+    fp_from_signed, sample_chal71_for_tier, sis_rank_ring71_for_tier,
 };
 
 use crate::lwe_estimator::{
@@ -255,6 +255,72 @@ pub struct PqPublicKey {
     pub pk_t: Vec<Ring71Coeff>,
 }
 
+impl PqPublicKey {
+    /// Canonical wire encoding of `PqPublicKey`:
+    /// `tier(1) || crs_seed(32) || eta_sk(8) || witness_bound(8) || gamma_1(8) || k(4) || pk_t(k * 534)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let tier_b: u8 = match self.params.tier {
+            SecurityTier::Everyday80 => 0,
+            SecurityTier::Standard128 => 1,
+        };
+        let mut out = Vec::with_capacity(1 + 32 + 24 + 4 + self.pk_t.len() * RING71_WIRE_BYTES);
+        out.push(tier_b);
+        out.extend_from_slice(&self.params.crs_seed);
+        out.extend_from_slice(&self.params.eta_sk.to_le_bytes());
+        out.extend_from_slice(&self.params.witness_bound.to_le_bytes());
+        out.extend_from_slice(&self.params.gamma_1.to_le_bytes());
+        out.extend_from_slice(&(self.pk_t.len() as u32).to_le_bytes());
+        for t_i in &self.pk_t {
+            out.extend_from_slice(&t_i.to_wire_bytes());
+        }
+        out
+    }
+
+    /// Decode a canonical [`PqPublicKey`] wire encoding, validating parameters and recomputing
+    /// `params_digest` and `a_left_ntt`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AdaptorError> {
+        const HDR: usize = 1 + 32 + 24 + 4;
+        if bytes.len() < HDR {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let tier = match bytes[0] {
+            0 => SecurityTier::Everyday80,
+            1 => SecurityTier::Standard128,
+            _ => return Err(AdaptorError::InvalidParameters),
+        };
+        let crs_seed: [u8; 32] = bytes[1..33].try_into().unwrap();
+        let eta_sk = i64::from_le_bytes(bytes[33..41].try_into().unwrap());
+        let witness_bound = i64::from_le_bytes(bytes[41..49].try_into().unwrap());
+        let gamma_1 = i64::from_le_bytes(bytes[49..57].try_into().unwrap());
+        let k = u32::from_le_bytes(bytes[57..61].try_into().unwrap()) as usize;
+        let params = PqAdaptorParams {
+            tier,
+            crs_seed,
+            eta_sk,
+            witness_bound,
+            gamma_1,
+        };
+        params.validate()?;
+        if k != params.module_rank() || bytes.len() != HDR + k * RING71_WIRE_BYTES {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let mut pk_t = Vec::with_capacity(k);
+        for chunk in bytes[HDR..].chunks_exact(RING71_WIRE_BYTES) {
+            let arr: &[u8; RING71_WIRE_BYTES] = chunk.try_into().unwrap();
+            let elem = Ring71Coeff::from_wire_bytes(arr).ok_or(AdaptorError::InvalidParameters)?;
+            pk_t.push(elem);
+        }
+        let params_digest = params.binding_digest();
+        let a_left_ntt = expand_a_left_ntt(&params);
+        Ok(Self {
+            params,
+            params_digest,
+            a_left_ntt,
+            pk_t,
+        })
+    }
+}
+
 /// Signer secret key `s in [-eta_sk, eta_sk]^{70 * m}` (redacted in `Debug`, zeroized on `Drop`).
 #[derive(Clone)]
 pub struct PqSecretKey {
@@ -327,6 +393,45 @@ pub struct PqSignature {
     pub params_digest: [u8; 32],
     pub c_tilde: [u8; 32],
     pub z: Vec<Ring71Coeff>,
+}
+
+impl PqSignature {
+    /// Canonical wire encoding of `PqSignature`:
+    /// `params_digest(32) || c_tilde(32) || z_len(4) || z(z_len * 534)`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(68 + self.z.len() * RING71_WIRE_BYTES);
+        out.extend_from_slice(&self.params_digest);
+        out.extend_from_slice(&self.c_tilde);
+        out.extend_from_slice(&(self.z.len() as u32).to_le_bytes());
+        for zi in &self.z {
+            out.extend_from_slice(&zi.to_wire_bytes());
+        }
+        out
+    }
+
+    /// Decode a canonical [`PqSignature`] wire encoding.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AdaptorError> {
+        if bytes.len() < 68 {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let params_digest: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let c_tilde: [u8; 32] = bytes[32..64].try_into().unwrap();
+        let z_len = u32::from_le_bytes(bytes[64..68].try_into().unwrap()) as usize;
+        if z_len == 0 || z_len > 256 || bytes.len() != 68 + z_len * RING71_WIRE_BYTES {
+            return Err(AdaptorError::InvalidParameters);
+        }
+        let mut z = Vec::with_capacity(z_len);
+        for chunk in bytes[68..].chunks_exact(RING71_WIRE_BYTES) {
+            let arr: &[u8; RING71_WIRE_BYTES] = chunk.try_into().unwrap();
+            let elem = Ring71Coeff::from_wire_bytes(arr).ok_or(AdaptorError::InvalidParameters)?;
+            z.push(elem);
+        }
+        Ok(Self {
+            params_digest,
+            c_tilde,
+            z,
+        })
+    }
 }
 
 /// Key-committing `DRGLINK/BUS/v1` witness-for-payment envelope binding a `.zolean` theorem
