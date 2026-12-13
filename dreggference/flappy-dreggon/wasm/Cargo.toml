@@ -1,0 +1,26 @@
+[package]
+name = "flappy-dreggon-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field", features = ["std"] }
+dsig-binfield = { path = "../../../dsig-v2/crates/dsig-binfield" }
+dsig-slab = { path = "../../../dsig-v2/crates/dsig-slab" }
+dreggference-wire = { path = "../../crates/dreggference-wire", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
