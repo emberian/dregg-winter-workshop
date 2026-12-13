@@ -82,6 +82,11 @@ structure MultichainState where
   spineOutboxLiability : Nat → Nat
   totalDeposited : Nat → Nat
   totalWithdrawn : Nat → Nat
+  domainTotalInflows : Nat → Nat → Nat
+  domainTotalOutflows : Nat → Nat → Nat
+  domainNetDeposited : Nat → Nat → Nat
+  finalizedTipRoots : List Nat
+  verifiedSettlementCount : Nat
   escrows : List CrossChainEscrow
   targetFills : List TargetFillRecord
   spineFinalizedFills : List TargetFillRecord
@@ -96,6 +101,11 @@ def MultichainState.init : MultichainState where
   spineOutboxLiability := fun _ => 0
   totalDeposited := fun _ => 0
   totalWithdrawn := fun _ => 0
+  domainTotalInflows := fun _ _ => 0
+  domainTotalOutflows := fun _ _ => 0
+  domainNetDeposited := fun _ _ => 0
+  finalizedTipRoots := []
+  verifiedSettlementCount := 0
   escrows := []
   targetFills := []
   spineFinalizedFills := []
@@ -143,6 +153,8 @@ inductive InterchainAction where
   | spineDeposit (asset amount : Nat)
   | spineCommitOutbox (asset amount : Nat)
   | spinePayoutOutbox (asset amount nonce : Nat)
+  | recordDomainInflow (domainId asset amount : Nat)
+  | settleSpineTipVerified (domainId asset tipRoot statementsRoot payoutAmount : Nat) (validityProofOk : Bool)
   deriving DecidableEq, Repr
 
 /-- Single-step state transition (`none` = rejected / reverted transaction).
@@ -297,6 +309,28 @@ def stepInterchain (chains : List Nat) (st : MultichainState) :
           spineTreasury := updateAsset st.spineTreasury a (st.spineTreasury a - amt)
           totalWithdrawn := updateAsset st.totalWithdrawn a (st.totalWithdrawn a + amt)
           spentOutboxNonces := nonce :: st.spentOutboxNonces }
+      else none
+  | .recordDomainInflow d a amt =>
+      if 0 < d ∧ 0 < amt then
+        some { st with
+          spineTreasury := updateAsset st.spineTreasury a (st.spineTreasury a + amt)
+          totalDeposited := updateAsset st.totalDeposited a (st.totalDeposited a + amt)
+          domainTotalInflows := updateChainAsset st.domainTotalInflows d a (st.domainTotalInflows d a + amt)
+          domainNetDeposited := updateChainAsset st.domainNetDeposited d a (st.domainNetDeposited d a + amt) }
+      else none
+  | .settleSpineTipVerified d a tipRoot stmtsRoot payoutAmt proofOk =>
+      if tipRoot ≠ 0 ∧
+         stmtsRoot ≠ 0 ∧
+         proofOk = true ∧
+         st.spineOutboxLiability a + payoutAmt ≤ st.spineTreasury a ∧
+         payoutAmt ≤ st.domainNetDeposited d a ∧
+         (payoutAmt = 0 ∨ 0 < d) then
+        some { st with
+          spineOutboxLiability := updateAsset st.spineOutboxLiability a (st.spineOutboxLiability a + payoutAmt)
+          domainTotalOutflows := updateChainAsset st.domainTotalOutflows d a (st.domainTotalOutflows d a + payoutAmt)
+          domainNetDeposited := updateChainAsset st.domainNetDeposited d a (st.domainNetDeposited d a - payoutAmt)
+          finalizedTipRoots := tipRoot :: st.finalizedTipRoots
+          verifiedSettlementCount := st.verifiedSettlementCount + 1 }
       else none
 
 def applyInterchainAction (chains : List Nat) (st : MultichainState) (act : InterchainAction) :
@@ -504,6 +538,10 @@ structure MultichainInvariant (chains : List Nat) (st : MultichainState) : Prop 
     ∀ e ∈ st.escrows, e.status = .refundedToMaker →
       (∀ r ∈ st.targetFills, r.intentId ≠ e.intentId) ∧
       (∀ r ∈ st.spineFinalizedFills, r.intentId ≠ e.intentId)
+  domainBalanceSheet :
+    ∀ d a, st.domainTotalOutflows d a + st.domainNetDeposited d a = st.domainTotalInflows d a
+  nonzeroFinalizedTips :
+    ∀ r ∈ st.finalizedTipRoots, r ≠ 0
 
 theorem multichainInvariant_init (chains : List Nat) :
     MultichainInvariant chains MultichainState.init where
@@ -516,6 +554,8 @@ theorem multichainInvariant_init (chains : List Nat) :
   targetFillsValid := by intro r hr; cases hr
   refundedMeansPastExpiry := by intro e he; cases he
   refundedExcludesFill := by intro e he; cases he
+  domainBalanceSheet := by intro d a; simp [MultichainState.init]
+  nonzeroFinalizedTips := by intro r hr; cases hr
 
 theorem stepInterchain_preserves_invariant
     {chains : List Nat} (hNodup : chains.Nodup)
@@ -948,6 +988,59 @@ theorem stepInterchain_preserves_invariant
         · subst ha; simp only [↓reduceIte]; omega
         · simp only [ha, ↓reduceIte]; exact hG
     · cases hStep
+  | recordDomainInflow d a amt =>
+    dsimp only [stepInterchain] at hStep
+    split at hStep
+    · next hOk =>
+      injection hStep with hEq; subst hEq
+      refine { hInv with spineBacking := ?_, globalConserved := ?_, domainBalanceSheet := ?_ }
+      · intro a'
+        have hS := hInv.spineBacking a'
+        unfold updateAsset
+        by_cases ha : a' = a
+        · subst ha; simp only [↓reduceIte]; omega
+        · simp only [ha, ↓reduceIte]; exact hS
+      · intro a'
+        have hG := hInv.globalConserved a'
+        unfold totalChainReserves at hG ⊢
+        unfold updateAsset
+        by_cases ha : a' = a
+        · subst ha; simp only [↓reduceIte]; omega
+        · simp only [ha, ↓reduceIte]; exact hG
+      · intro d' a'
+        have hD := hInv.domainBalanceSheet d' a'
+        unfold updateChainAsset
+        by_cases hda : d' = d ∧ a' = a
+        · obtain ⟨rfl, rfl⟩ := hda
+          simp only [and_self, ↓reduceIte]; omega
+        · simp only [hda, ↓reduceIte]; exact hD
+    · cases hStep
+  | settleSpineTipVerified d a tipRoot stmtsRoot payoutAmt proofOk =>
+    dsimp only [stepInterchain] at hStep
+    split at hStep
+    · next hOk =>
+      injection hStep with hEq; subst hEq
+      refine { hInv with spineBacking := ?_, domainBalanceSheet := ?_, nonzeroFinalizedTips := ?_ }
+      · intro a'
+        have hS := hInv.spineBacking a'
+        unfold updateAsset
+        by_cases ha : a' = a
+        · subst ha; simp only [↓reduceIte]; exact hOk.2.2.2.1
+        · simp only [ha, ↓reduceIte]; exact hS
+      · intro d' a'
+        have hD := hInv.domainBalanceSheet d' a'
+        have hCap : payoutAmt ≤ st.domainNetDeposited d a := hOk.2.2.2.2.1
+        unfold updateChainAsset
+        by_cases hda : d' = d ∧ a' = a
+        · obtain ⟨rfl, rfl⟩ := hda
+          simp only [and_self, ↓reduceIte]; omega
+        · simp only [hda, ↓reduceIte]; exact hD
+      · intro r hr
+        simp only [List.mem_cons] at hr
+        cases hr with
+        | inl hEq => subst hEq; exact hOk.1
+        | inr hIn => exact hInv.nonzeroFinalizedTips r hIn
+    · cases hStep
 
 theorem runInterchainTrace_preserves_invariant
     (chains : List Nat) (hNodup : chains.Nodup) (trace : List InterchainAction) :
@@ -1088,6 +1181,128 @@ theorem tooth_solver_cannot_fill_after_expiry_or_wrong_scope
     · next hOk => have := hOk.2.1; omega
     · rfl
 
+/-- **`pessimistic_domain_balance_sheet_conserved`**:
+Across ANY finite set of distinct chains `chains` and ANY arbitrary trace `trace` (including
+upfront validity settlements `settleSpineTipVerified` and external inflows `recordDomainInflow`),
+for EVERY external domain `d` and asset `a`:
+1. Exact per-domain balance sheet conservation holds:
+   `domainTotalOutflows d a + domainNetDeposited d a = domainTotalInflows d a`;
+2. No external domain can EVER authorize cumulative outflows exceeding its cumulative verified
+   inflows (`domainTotalOutflows d a ≤ domainTotalInflows d a`);
+3. The zero sentinel (`0x00..00`, Nomad `Replica.sol` `confirmAt[0x00..00]` bug) is NEVER present
+   in `finalizedTipRoots`. -/
+theorem pessimistic_domain_balance_sheet_conserved
+    (chains : List Nat) (hNodup : chains.Nodup) (trace : List InterchainAction) (d a : Nat) :
+    let st := runInterchainTrace chains MultichainState.init trace
+    st.domainTotalOutflows d a + st.domainNetDeposited d a = st.domainTotalInflows d a ∧
+    st.domainTotalOutflows d a ≤ st.domainTotalInflows d a ∧
+    0 ∉ st.finalizedTipRoots := by
+  have hInv := runInterchainTrace_preserves_invariant chains hNodup trace (multichainInvariant_init chains)
+  dsimp only
+  have hBal := hInv.domainBalanceSheet d a
+  refine ⟨hBal, by omega, ?_⟩
+  intro hZero
+  exact hInv.nonzeroFinalizedTips 0 hZero rfl
+
+/-- **`upfront_verified_settlement_zero_window_and_domain_isolated`**:
+Constructive soundness & zero-challenge-window theorem for `settleSpineTipVerified`:
+when a tip carries non-zero `tipRoot` and `statementsRoot`, an accepted upfront validity proof
+(`proofOk = true`), treasury coverage, and per-domain balance backing `payoutAmt ≤ domainNetDeposited d a`,
+settlement finalizes IMMEDIATELY at the exact same timestamp (`st'.now = st.now`, `0` challenge
+window, `0` watcher-censorship window), registers `tipRoot ∈ st'.finalizedTipRoots`, debits
+domain `d` by `payoutAmt`, and leaves every OTHER external domain `d' ≠ d` completely untouched! -/
+theorem upfront_verified_settlement_zero_window_and_domain_isolated
+    (chains : List Nat) (st : MultichainState)
+    (d a tipRoot stmtsRoot payoutAmt : Nat)
+    (hTipNz : tipRoot ≠ 0) (hStmtNz : stmtsRoot ≠ 0) (hDomPos : 0 < d)
+    (hTreas : st.spineOutboxLiability a + payoutAmt ≤ st.spineTreasury a)
+    (hCap : payoutAmt ≤ st.domainNetDeposited d a) :
+    ∃ st' : MultichainState,
+      stepInterchain chains st (.settleSpineTipVerified d a tipRoot stmtsRoot payoutAmt true) = some st' ∧
+      st'.now = st.now ∧
+      tipRoot ∈ st'.finalizedTipRoots ∧
+      st'.verifiedSettlementCount = st.verifiedSettlementCount + 1 ∧
+      st'.domainNetDeposited d a = st.domainNetDeposited d a - payoutAmt ∧
+      (∀ d' a', d' ≠ d → st'.domainNetDeposited d' a' = st.domainNetDeposited d' a') := by
+  dsimp only [stepInterchain]
+  have hCond :
+      tipRoot ≠ 0 ∧ stmtsRoot ≠ 0 ∧ true = true ∧
+      st.spineOutboxLiability a + payoutAmt ≤ st.spineTreasury a ∧
+      payoutAmt ≤ st.domainNetDeposited d a ∧ (payoutAmt = 0 ∨ 0 < d) :=
+    ⟨hTipNz, hStmtNz, rfl, hTreas, hCap, Or.inr hDomPos⟩
+  rw [ite_eq_left hCond]
+  refine ⟨_, rfl, rfl, List.mem_cons_self .., rfl, ?_, ?_⟩
+  · simp [updateChainAsset]
+  · intro d' a' hNe
+    simp [updateChainAsset, hNe]
+
+/-- **`tooth_nomad_zero_sentinel_and_unverified_rejected`**:
+Negative refuter proving that in ANY state `st`, `settleSpineTipVerified` is UNCONDITIONALLY
+rejected (`= none`) whenever:
+1. `tipRoot = 0` (explicit Nomad `Replica.sol` `confirmAt[0x00..00]` regression tooth!), OR
+2. `statementsRoot = 0`, OR
+3. `validityProofOk = false`. -/
+theorem tooth_nomad_zero_sentinel_and_unverified_rejected
+    (chains : List Nat) (st : MultichainState) (d a tipRoot stmtsRoot payoutAmt : Nat) (proofOk : Bool)
+    (hBad : tipRoot = 0 ∨ stmtsRoot = 0 ∨ proofOk = false) :
+    stepInterchain chains st (.settleSpineTipVerified d a tipRoot stmtsRoot payoutAmt proofOk) = none := by
+  dsimp only [stepInterchain]
+  split
+  · next hOk =>
+    rcases hBad with hTip0 | hStmt0 | hFalse
+    · exact absurd hTip0 hOk.1
+    · exact absurd hStmt0 hOk.2.1
+    · rw [hFalse] at hOk; cases hOk.2.2.1
+  · rfl
+
+/-- **`tooth_pessimistic_domain_overwithdrawal_rejected`**:
+Negative refuter proving blast-radius containment for pessimistic per-domain balance sheets:
+1. In ANY state `st`, attempting to settle `payoutAmt > st.domainNetDeposited d a` (or with
+   `d = 0 ∧ 0 < payoutAmt`) is UNCONDITIONALLY rejected (`= none`), EVEN when `validityProofOk = true`,
+   `tipRoot ≠ 0`, `statementsRoot ≠ 0`, and `st.spineTreasury a ≥ st.spineOutboxLiability a + payoutAmt`
+   (e.g., from OTHER domains' collateral in the shared treasury!).
+2. Concrete two-domain attack witness: if Domain `2` deposits `1000` and Domain `1` deposits `100`
+   into the shared Spine treasury (`spineTreasury = 1100`), a compromised Domain `1` attempting to
+   withdraw `101` (`> 100`, even though `101 ≤ 1100`!) is rejected (`= none`). -/
+theorem tooth_pessimistic_domain_overwithdrawal_rejected
+    (chains : List Nat) (st : MultichainState) (d a tipRoot stmtsRoot payoutAmt : Nat) (proofOk : Bool)
+    (hOver : st.domainNetDeposited d a < payoutAmt ∨ (d = 0 ∧ 0 < payoutAmt)) :
+    stepInterchain chains st (.settleSpineTipVerified d a tipRoot stmtsRoot payoutAmt proofOk) = none := by
+  dsimp only [stepInterchain]
+  split
+  · next hOk =>
+    rcases hOver with hGt | ⟨hDom0, hPos⟩
+    · have hLe := hOk.2.2.2.2.1; omega
+    · rcases hOk.2.2.2.2.2 with hP0 | hDPos <;> omega
+  · rfl
+
+/-- Concrete blast-radius isolation tooth: Domain 2 deposits `1000`, Domain 1 deposits `100`;
+    even with `spineTreasury = 1100` and a valid proof, Domain 1's `101`-unit over-withdrawal is
+    unconditionally rejected (`= none`)! -/
+theorem tooth_two_domain_blast_radius_contained (chains : List Nat) :
+    let st := runInterchainTrace chains MultichainState.init
+      [.recordDomainInflow 2 0 1000, .recordDomainInflow 1 0 100]
+    st.spineTreasury 0 = 1100 ∧
+    st.domainNetDeposited 1 0 = 100 ∧
+    st.domainNetDeposited 2 0 = 1000 ∧
+    stepInterchain chains st (.settleSpineTipVerified 1 0 0xABCD 0x1234 101 true) = none := by
+  have h1 :
+      runInterchainTrace chains MultichainState.init
+        [.recordDomainInflow 2 0 1000, .recordDomainInflow 1 0 100] =
+      { MultichainState.init with
+        spineTreasury := updateAsset (updateAsset (fun _ => 0) 0 1000) 0 1100
+        totalDeposited := updateAsset (updateAsset (fun _ => 0) 0 1000) 0 1100
+        domainTotalInflows := updateChainAsset (updateChainAsset (fun _ _ => 0) 2 0 1000) 1 0 100
+        domainNetDeposited := updateChainAsset (updateChainAsset (fun _ _ => 0) 2 0 1000) 1 0 100 } := by
+    simp [runInterchainTrace, applyInterchainAction, stepInterchain, MultichainState.init,
+          updateAsset, updateChainAsset]
+  dsimp only
+  rw [h1]
+  refine ⟨by simp [updateAsset], by simp [updateChainAsset], by simp [updateChainAsset], ?_⟩
+  apply tooth_pessimistic_domain_overwithdrawal_rejected
+  left
+  simp [updateChainAsset]
+
 end Dreggference.InterchainConservation
 
 #assert_std_axioms
@@ -1097,3 +1312,8 @@ end Dreggference.InterchainConservation
   Dreggference.InterchainConservation.multichain_value_conserved
   Dreggference.InterchainConservation.tooth_cannot_both_fill_target_and_refund_origin
   Dreggference.InterchainConservation.tooth_solver_cannot_fill_after_expiry_or_wrong_scope
+  Dreggference.InterchainConservation.pessimistic_domain_balance_sheet_conserved
+  Dreggference.InterchainConservation.upfront_verified_settlement_zero_window_and_domain_isolated
+  Dreggference.InterchainConservation.tooth_nomad_zero_sentinel_and_unverified_rejected
+  Dreggference.InterchainConservation.tooth_pessimistic_domain_overwithdrawal_rejected
+  Dreggference.InterchainConservation.tooth_two_domain_blast_radius_contained

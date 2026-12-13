@@ -21,8 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use dsig_binfield::BinZkProfile;
-use dsig_field::keccak::{RC12, State, round, turboshake256};
+use dsig_field::keccak::{DIGEST_BYTES, RC12, State, round, turboshake256};
 use dsig_field::rng::XofRng;
+use dsig_sheetpan::clock_wheel::{ClockWheelCommit, ClockWheelError, MortalClockWheel};
+use dsig_sheetpan::sorted_gap_nft::{Digest50, KEY_MAX, KEY_MIN};
+use dsig_sheetpan::stateless_gap::{GapWitness, StatelessGapError};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
@@ -60,10 +63,18 @@ const BUS_PORT_TAG: &[u8] = b"DRGLINK/BUS/v1";
 
 const DOM_ISSUER_PK: &[u8] = b"DRGVC/ISSUER_PK/v1";
 const DOM_ISSUER_ROOT: &[u8] = b"DRGVC/ISSUER_ROOT/v1";
+const DOM_ERA_HEARTBEAT: &[u8] = b"DRGVC/HEARTBEAT/v1";
+const DOM_EMERG_REVOKE: &[u8] = b"DRGVC/EMERG_REV/v1";
+const DOM_EMERG_REV_NF: &[u8] = b"DRGVC/EMERG_NF/v1";
 const DOM_CAP_GRANT: &[u8] = b"DRGVC/CAP_GRANT/v1";
 const DOM_CAP_REVOKE: &[u8] = b"DRGVC/CAP_REVOKE/v1";
 const DOM_PRESENT: &[u8] = b"DRGVC/PRESENT/v1";
 const CONTEXT_TAG: &[u8] = b"panzk-zkvm/uniform-blind-vc/v1";
+
+/// Exact byte length of a positive issuer era heartbeat digest (`32 B`).
+pub const ERA_HEARTBEAT_BYTES: usize = 32;
+/// Default `SortedGapTree` depth for a 1-era Wheel-0 emergency revocation `MortalGapBucket`.
+pub const DEFAULT_EMERGENCY_REVOCATION_DEPTH: usize = 12;
 
 /// Errors of `UniformBlindVC` + `CapFold` enrollment, attenuation, proving, and verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +100,16 @@ pub enum UniformBlindVcError {
     BadIssuerSignature,
     BadHolderSignature,
     BadGrantSignature,
+    BadHeartbeatSignature,
+    BadEmergencyRevocationSignature,
+    HeartbeatDigestMismatch,
+    LeaseNotYetActive { current_era: u64, lease_era: u64 },
+    LeaseExpired { current_era: u64, lease_expiry_era: u64 },
+    InvalidLeaseWindow { era: u64, lease_expiry_era: u64 },
+    EmergencyRevoked { era: u64 },
+    RevocationWheelEraMismatch { wheel_era: u64, current_era: u64 },
+    RevocationWheel(ClockWheelError),
+    RevocationWitness(StatelessGapError),
     SnapshotMismatch,
     Signing(TabError),
     Circuit(SlabCircuitError),
@@ -768,6 +789,330 @@ pub struct VerificationPolicy<'a> {
     pub expected_profile: BinZkProfile,
 }
 
+// ------------------------------------------------------------------------------------------------
+// Positive-Heartbeat Era Leases & 1-Era Wheel-Evicted Emergency Revocation
+// ------------------------------------------------------------------------------------------------
+
+/// Compute the canonical **32-byte positive issuer era heartbeat** binding
+/// `(issuer_pk_digest, era, lease_expiry_era, cred_root, reg_root)`.
+pub fn vc_era_heartbeat_digest(
+    issuer_pk_dig: &[u8; 32],
+    era: u64,
+    lease_expiry_era: u64,
+    cred_root: &[u8; 32],
+    reg_root: &[u8; 32],
+) -> [u8; ERA_HEARTBEAT_BYTES] {
+    let mut msg = Vec::with_capacity(DOM_ERA_HEARTBEAT.len() + 32 + 8 + 8 + 32 + 32);
+    msg.extend_from_slice(DOM_ERA_HEARTBEAT);
+    msg.extend_from_slice(issuer_pk_dig);
+    msg.extend_from_slice(&era.to_le_bytes());
+    msg.extend_from_slice(&lease_expiry_era.to_le_bytes());
+    msg.extend_from_slice(cred_root);
+    msg.extend_from_slice(reg_root);
+    let mut out = [0u8; ERA_HEARTBEAT_BYTES];
+    turboshake256(&msg, HASH_DOMAIN, &mut out);
+    out
+}
+
+/// Derive the canonical 400-bit (`Digest50`) emergency-revocation nullifier placed inside the
+/// current era's Wheel-0 `MortalGapBucket`, strictly inside `(KEY_MIN, KEY_MAX)`.
+pub fn vc_emergency_revocation_nf(
+    issuer_pk_dig: &[u8; 32],
+    era: u64,
+    subject_id: &[u8; 32],
+) -> Digest50 {
+    let mut msg = Vec::with_capacity(DOM_EMERG_REV_NF.len() + 32 + 8 + 32);
+    msg.extend_from_slice(DOM_EMERG_REV_NF);
+    msg.extend_from_slice(issuer_pk_dig);
+    msg.extend_from_slice(&era.to_le_bytes());
+    msg.extend_from_slice(subject_id);
+    let mut out = [0u8; DIGEST_BYTES];
+    turboshake256(&msg, HASH_DOMAIN, &mut out);
+    if out == KEY_MIN {
+        out[0] = 0x01;
+    } else if out == KEY_MAX {
+        out[0] = 0xFE;
+    }
+    out
+}
+
+/// Issuer-signed **32-byte positive era lease heartbeat** enabling 100% offline P2P verification
+/// within `[era, lease_expiry_era]` with zero eternal revocation blacklist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerEraHeartbeat {
+    pub issuer_vk: PqVerifierKey,
+    pub era: u64,
+    pub lease_expiry_era: u64,
+    pub cred_root: [u8; 32],
+    pub reg_root: [u8; 32],
+    /// Compact 32-byte positive issuer heartbeat commitment.
+    pub heartbeat_digest: [u8; ERA_HEARTBEAT_BYTES],
+    pub signature: PqSignature,
+}
+
+impl IssuerEraHeartbeat {
+    /// Sign a positive era lease heartbeat active over `[era, lease_expiry_era]`.
+    pub fn issue(
+        issuer: &mut TabSigner,
+        era: u64,
+        lease_expiry_era: u64,
+        cred_root: [u8; 32],
+        reg_root: [u8; 32],
+    ) -> Result<Self, UniformBlindVcError> {
+        if lease_expiry_era < era {
+            return Err(UniformBlindVcError::InvalidLeaseWindow { era, lease_expiry_era });
+        }
+        let issuer_vk = issuer.verifier_key();
+        let pk_dig = issuer_pk_digest(&issuer_vk);
+        let heartbeat_digest =
+            vc_era_heartbeat_digest(&pk_dig, era, lease_expiry_era, &cred_root, &reg_root);
+        let signature = issuer
+            .sign(DOM_ERA_HEARTBEAT, &heartbeat_digest)
+            .map_err(UniformBlindVcError::Signing)?;
+        Ok(Self {
+            issuer_vk,
+            era,
+            lease_expiry_era,
+            cred_root,
+            reg_root,
+            heartbeat_digest,
+            signature,
+        })
+    }
+
+    /// Verify the issuer's `ML-DSA-44` signature, 32-byte digest integrity, valid lease window,
+    /// and optional verifier-pinned 32-byte heartbeat digest.
+    pub fn verify(
+        &self,
+        expected_issuer_vk: &PqVerifierKey,
+        pinned_heartbeat_digest: Option<&[u8; ERA_HEARTBEAT_BYTES]>,
+    ) -> Result<(), UniformBlindVcError> {
+        if self.issuer_vk != *expected_issuer_vk {
+            return Err(UniformBlindVcError::IssuerMismatch);
+        }
+        if self.lease_expiry_era < self.era {
+            return Err(UniformBlindVcError::InvalidLeaseWindow {
+                era: self.era,
+                lease_expiry_era: self.lease_expiry_era,
+            });
+        }
+        let pk_dig = issuer_pk_digest(&self.issuer_vk);
+        let expected = vc_era_heartbeat_digest(
+            &pk_dig,
+            self.era,
+            self.lease_expiry_era,
+            &self.cred_root,
+            &self.reg_root,
+        );
+        if self.heartbeat_digest != expected {
+            return Err(UniformBlindVcError::HeartbeatDigestMismatch);
+        }
+        if let Some(pin) = pinned_heartbeat_digest {
+            if &self.heartbeat_digest != pin {
+                return Err(UniformBlindVcError::HeartbeatDigestMismatch);
+            }
+        }
+        if !self.issuer_vk.verify(DOM_ERA_HEARTBEAT, &self.heartbeat_digest, &self.signature) {
+            return Err(UniformBlindVcError::BadHeartbeatSignature);
+        }
+        Ok(())
+    }
+
+    /// Positive-lease non-amplification bound: no capability may outlive `self.lease_expiry_era`.
+    #[inline]
+    pub const fn effective_lease_expiry(&self, cap_eff_expiry: u64) -> u64 {
+        if cap_eff_expiry < self.lease_expiry_era {
+            cap_eff_expiry
+        } else {
+            self.lease_expiry_era
+        }
+    }
+}
+
+/// Issuer-signed mid-era emergency revocation ticket targeting a single era's Wheel-0 bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmergencyRevocationTicket {
+    pub issuer_vk: PqVerifierKey,
+    pub era: u64,
+    pub subject_id: [u8; 32],
+    pub signature: PqSignature,
+}
+
+impl EmergencyRevocationTicket {
+    fn signing_digest(issuer_pk_dig: &[u8; 32], era: u64, subject_id: &[u8; 32]) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(DOM_EMERG_REVOKE.len() + 32 + 8 + 32);
+        msg.extend_from_slice(DOM_EMERG_REVOKE);
+        msg.extend_from_slice(issuer_pk_dig);
+        msg.extend_from_slice(&era.to_le_bytes());
+        msg.extend_from_slice(subject_id);
+        let mut out = [0u8; 32];
+        turboshake256(&msg, HASH_DOMAIN, &mut out);
+        out
+    }
+
+    pub fn sign(
+        issuer: &mut TabSigner,
+        era: u64,
+        subject_id: [u8; 32],
+    ) -> Result<Self, UniformBlindVcError> {
+        let issuer_vk = issuer.verifier_key();
+        let pk_dig = issuer_pk_digest(&issuer_vk);
+        let dig = Self::signing_digest(&pk_dig, era, &subject_id);
+        let signature = issuer
+            .sign(DOM_EMERG_REVOKE, &dig)
+            .map_err(UniformBlindVcError::Signing)?;
+        Ok(Self { issuer_vk, era, subject_id, signature })
+    }
+
+    pub fn verify(&self, expected_issuer_vk: &PqVerifierKey) -> Result<Digest50, UniformBlindVcError> {
+        if self.issuer_vk != *expected_issuer_vk {
+            return Err(UniformBlindVcError::IssuerMismatch);
+        }
+        let pk_dig = issuer_pk_digest(&self.issuer_vk);
+        let dig = Self::signing_digest(&pk_dig, self.era, &self.subject_id);
+        if !self.issuer_vk.verify(DOM_EMERG_REVOKE, &dig, &self.signature) {
+            return Err(UniformBlindVcError::BadEmergencyRevocationSignature);
+        }
+        Ok(vc_emergency_revocation_nf(&pk_dig, self.era, &self.subject_id))
+    }
+}
+
+/// 1-Era Wheel-Evicted Emergency Revocation store backed directly by [`MortalClockWheel`].
+///
+/// Mid-era emergency revocations for `era` are inserted into the `MortalGapBucket` scheduled for
+/// `deadline = era + 1` (Wheel-0). The instant the era ticks over to `era + 1`, the entire bucket
+/// auto-evicts in `O(1)` to `0` bytes; the revoked credential cannot resurrect because it is
+/// excluded from the `era + 1` positive [`IssuerEraHeartbeat`].
+#[derive(Clone, Debug)]
+pub struct EmergencyRevocationWheel {
+    issuer_pk_dig: [u8; 32],
+    wheel: MortalClockWheel,
+}
+
+impl EmergencyRevocationWheel {
+    pub fn new(
+        issuer_vk: &PqVerifierKey,
+        start_era: u64,
+        bucket_depth: usize,
+    ) -> Result<Self, UniformBlindVcError> {
+        let wheel = MortalClockWheel::new(start_era, bucket_depth)
+            .map_err(UniformBlindVcError::RevocationWheel)?;
+        Ok(Self { issuer_pk_dig: issuer_pk_digest(issuer_vk), wheel })
+    }
+
+    #[inline]
+    pub fn current_era(&self) -> u64 {
+        self.wheel.current_era()
+    }
+
+    #[inline]
+    pub fn commit(&self) -> ClockWheelCommit {
+        self.wheel.commit()
+    }
+
+    #[inline]
+    pub fn live_payload_bytes(&self) -> usize {
+        self.wheel.live_payload_bytes()
+    }
+
+    #[inline]
+    pub fn expired_retained_bytes(&self) -> usize {
+        self.wheel.expired_retained_bytes()
+    }
+
+    /// Admit an issuer-signed mid-era emergency revocation for `self.current_era()`, scheduled at
+    /// `deadline = current_era + 1` so it auto-evicts to `0` bytes on era rollover.
+    pub fn admit_emergency_revoke(
+        &mut self,
+        ticket: &EmergencyRevocationTicket,
+        expected_issuer_vk: &PqVerifierKey,
+    ) -> Result<Digest50, UniformBlindVcError> {
+        if issuer_pk_digest(expected_issuer_vk) != self.issuer_pk_dig {
+            return Err(UniformBlindVcError::IssuerMismatch);
+        }
+        let cur_era = self.wheel.current_era();
+        if ticket.era != cur_era {
+            return Err(UniformBlindVcError::RevocationWheelEraMismatch {
+                wheel_era: cur_era,
+                current_era: ticket.era,
+            });
+        }
+        let nf = ticket.verify(expected_issuer_vk)?;
+        let expiry_deadline = cur_era
+            .checked_add(1)
+            .ok_or(UniformBlindVcError::RevocationWheel(ClockWheelError::CursorOverflow))?;
+        self.wheel
+            .insert_mortal(expiry_deadline, &[nf])
+            .map_err(UniformBlindVcError::RevocationWheel)?;
+        Ok(nf)
+    }
+
+    /// Check whether `subject_id` is emergency-revoked in `self.current_era()`.
+    pub fn is_revoked_in_current_era(&self, subject_id: &[u8; 32]) -> bool {
+        let cur_era = self.wheel.current_era();
+        let Some(expiry_deadline) = cur_era.checked_add(1) else {
+            return false;
+        };
+        let nf = vc_emergency_revocation_nf(&self.issuer_pk_dig, cur_era, subject_id);
+        self.wheel.contains_nullifier(expiry_deadline, &nf)
+    }
+
+    /// Produce a stateless [`GapWitness`] proving `subject_id` is NOT emergency-revoked in the
+    /// current era's Wheel-0 `MortalGapBucket` (`Ok(None)` when zero emergency revocations exist).
+    pub fn witness_not_revoked(
+        &self,
+        subject_id: &[u8; 32],
+    ) -> Result<Option<GapWitness>, UniformBlindVcError> {
+        let cur_era = self.wheel.current_era();
+        let expiry_deadline = cur_era
+            .checked_add(1)
+            .ok_or(UniformBlindVcError::RevocationWheel(ClockWheelError::CursorOverflow))?;
+        let Some(bucket) = self.wheel.bucket(expiry_deadline) else {
+            return Ok(None);
+        };
+        let nf = vc_emergency_revocation_nf(&self.issuer_pk_dig, cur_era, subject_id);
+        let wit = bucket
+            .witness_non_membership(&nf)
+            .map_err(UniformBlindVcError::RevocationWitness)?;
+        Ok(Some(wit))
+    }
+
+    /// Advance the era clock monotonically to `new_era`, auto-evicting every prior era's
+    /// emergency-revocation `MortalGapBucket` down to `0` bytes in `O(1)`.
+    pub fn advance_era(&mut self, new_era: u64) -> Result<usize, UniformBlindVcError> {
+        let evicted = self
+            .wheel
+            .advance_era(new_era)
+            .map_err(UniformBlindVcError::RevocationWheel)?;
+        Ok(evicted.len())
+    }
+}
+
+/// Verifier-owned policy for positive-heartbeat era-lease verification with optional 1-era
+/// wheel-evicted emergency revocations.
+#[derive(Clone, Copy, Debug)]
+pub struct EraLeaseVerificationPolicy<'a> {
+    pub expected_issuer_vk: &'a PqVerifierKey,
+    pub heartbeat: &'a IssuerEraHeartbeat,
+    /// Optional verifier-cached 32-byte positive era heartbeat digest for 100% offline P2P pinning.
+    pub pinned_heartbeat_digest: Option<&'a [u8; ERA_HEARTBEAT_BYTES]>,
+    pub expected_cap_root_digest: &'a [u8; 32],
+    pub current_era: u64,
+    pub current_slot: u64,
+    /// Optional 1-era Wheel-0 emergency revocation store (`None` = zero-revocation offline P2P).
+    pub emergency_wheel: Option<&'a EmergencyRevocationWheel>,
+    pub context: &'a [u8],
+    pub expected_profile: BinZkProfile,
+}
+
+/// Verified presentation coupled with its verified 32-byte positive era lease heartbeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedEraLeaseStatement {
+    pub statement: UniformBlindVcStatement,
+    pub heartbeat_digest: [u8; ERA_HEARTBEAT_BYTES],
+    pub lease_expiry_era: u64,
+}
+
 static PARSED_UNIFORM_BLIND_VC_SLBC: OnceLock<Result<LoadedSlabCircuit, SlabCircuitError>> = OnceLock::new();
 
 /// Prover and verifier for Lean's `PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`.
@@ -1187,6 +1532,80 @@ impl UniformBlindVcCircuit {
             },
         )
     }
+
+    /// Verify a [`UniformBlindVcPresentation`] under a **32-byte positive issuer era lease
+    /// heartbeat** and optional **1-era Wheel-0 `MortalGapBucket` emergency revocation** store:
+    ///
+    /// 1. Authenticates `policy.heartbeat` (`ML-DSA-44` + 32-byte digest + optional offline pin);
+    /// 2. Enforces positive-lease window `heartbeat.era <= current_era <= heartbeat.lease_expiry_era`
+    ///    (positive-lease non-amplification: no delegated capability can survive past the positive
+    ///    lease once the era advances);
+    /// 3. If `policy.emergency_wheel` is supplied, checks it matches `current_era` and verifies
+    ///    that neither `leaf_holder`, `cap_root_digest`, nor any active `scope_tag` is in the
+    ///    current era's Wheel-0 emergency revocation bucket;
+    /// 4. Discharges the full `UniformPlan` zero-knowledge proof, issuer root binding, capability
+    ///    slot expiry (`current_slot <= eff_expiry`), and holder signature via
+    ///    [`Self::verify_at_context`].
+    pub fn verify_with_era_lease(
+        &self,
+        pres: &UniformBlindVcPresentation,
+        policy: &EraLeaseVerificationPolicy<'_>,
+    ) -> Result<VerifiedEraLeaseStatement, UniformBlindVcError> {
+        policy
+            .heartbeat
+            .verify(policy.expected_issuer_vk, policy.pinned_heartbeat_digest)?;
+
+        if policy.current_era < policy.heartbeat.era {
+            return Err(UniformBlindVcError::LeaseNotYetActive {
+                current_era: policy.current_era,
+                lease_era: policy.heartbeat.era,
+            });
+        }
+        if policy.current_era > policy.heartbeat.lease_expiry_era {
+            return Err(UniformBlindVcError::LeaseExpired {
+                current_era: policy.current_era,
+                lease_expiry_era: policy.heartbeat.lease_expiry_era,
+            });
+        }
+
+        if let Some(wheel) = policy.emergency_wheel {
+            if wheel.current_era() != policy.current_era {
+                return Err(UniformBlindVcError::RevocationWheelEraMismatch {
+                    wheel_era: wheel.current_era(),
+                    current_era: policy.current_era,
+                });
+            }
+            if wheel.is_revoked_in_current_era(&pres.statement.leaf_holder)
+                || wheel.is_revoked_in_current_era(&pres.statement.cap_root_digest)
+                || (pres.statement.scope_tag != [0u8; 32]
+                    && wheel.is_revoked_in_current_era(&pres.statement.scope_tag))
+            {
+                return Err(UniformBlindVcError::EmergencyRevoked { era: policy.current_era });
+            }
+        }
+
+        let statement = self.verify_at_context(
+            pres,
+            &VerificationPolicy {
+                expected_issuer_vk: policy.expected_issuer_vk,
+                freshness: IssuerFreshnessPolicy::ExactCredRoot {
+                    expected_cred_root: policy.heartbeat.cred_root,
+                    min_issuer_epoch: policy.heartbeat.era,
+                },
+                expected_cap_root_digest: policy.expected_cap_root_digest,
+                expected_reg_root: &policy.heartbeat.reg_root,
+                current_slot: policy.current_slot,
+                context: policy.context,
+                expected_profile: policy.expected_profile,
+            },
+        )?;
+
+        Ok(VerifiedEraLeaseStatement {
+            statement,
+            heartbeat_digest: policy.heartbeat.heartbeat_digest,
+            lease_expiry_era: policy.heartbeat.lease_expiry_era,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1561,5 +1980,198 @@ mod tests {
                 "{label} proof size {proof_bytes} B ({proof_kb:.2} KiB) exceeded 280 KiB budget!"
             );
         }
+    }
+
+    #[test]
+    fn positive_heartbeat_era_lease_offline_p2p_and_wheel_evicted_emergency_revocation() {
+        let mut fx = setup_fixture();
+        let wit = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], true, true);
+        let issuer_vk = fx.issuer.verifier_key();
+        let cap_root = fx.root_cap.cap_id();
+        let ctx = b"dregg-blindvc-positive-lease-p2p";
+        let era = fx.issuer_epoch; // era = 7
+
+        // Issue a 32-byte positive issuer era heartbeat valid for the single active era `[7, 7]`!
+        let hb_era7 = IssuerEraHeartbeat::issue(
+            &mut fx.issuer,
+            era,
+            era,
+            fx.cred_tree.root(),
+            fx.registry.root(),
+        )
+        .unwrap();
+        assert_eq!(hb_era7.heartbeat_digest.len(), 32);
+
+        // Capability claims `eff_expiry = 800`, far beyond `lease_expiry_era = 7`!
+        assert_eq!(hb_era7.effective_lease_expiry(fx.leaf_cap.expiry), era);
+
+        let pres = fx
+            .circuit
+            .present(
+                &wit,
+                &fx.registry,
+                fx.attestation.clone(),
+                &mut fx.leaf_signer,
+                ctx,
+                BinZkProfile::Everyday80,
+                [0xA7; 32],
+            )
+            .unwrap();
+
+        // 1. 100% offline P2P verification succeeds during active era 7 with ONLY the 32-byte
+        //    pinned positive heartbeat and ZERO revocation list!
+        let verified = fx
+            .circuit
+            .verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era7,
+                    pinned_heartbeat_digest: Some(&hb_era7.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era,
+                    current_slot: 500,
+                    emergency_wheel: None,
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            )
+            .unwrap();
+        assert_eq!(verified.heartbeat_digest, hb_era7.heartbeat_digest);
+        assert_eq!(verified.lease_expiry_era, era);
+
+        // 2. Positive-Lease Non-Amplification: even though `eff_expiry = 800 > 8`, once the era
+        //    advances to `era + 1 = 8`, the era-7 positive lease is REFUSED!
+        assert_eq!(
+            fx.circuit.verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era7,
+                    pinned_heartbeat_digest: Some(&hb_era7.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era + 1,
+                    current_slot: 500,
+                    emergency_wheel: None,
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            ),
+            Err(UniformBlindVcError::LeaseExpired {
+                current_era: era + 1,
+                lease_expiry_era: era,
+            })
+        );
+
+        // 3. Tampered 32-byte heartbeat pin is rejected!
+        let mut wrong_pin = hb_era7.heartbeat_digest;
+        wrong_pin[0] ^= 0xFF;
+        assert_eq!(
+            fx.circuit.verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era7,
+                    pinned_heartbeat_digest: Some(&wrong_pin),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era,
+                    current_slot: 500,
+                    emergency_wheel: None,
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            ),
+            Err(UniformBlindVcError::HeartbeatDigestMismatch)
+        );
+
+        // 4. Mid-era emergency revocation sits in Wheel-0 `MortalGapBucket` (`deadline = era + 1`):
+        //    immediately blocks presentation during era 7, then auto-evicts to `0` bytes at era 8!
+        let mut wheel =
+            EmergencyRevocationWheel::new(&issuer_vk, era, DEFAULT_EMERGENCY_REVOCATION_DEPTH).unwrap();
+        assert_eq!(wheel.live_payload_bytes(), 0);
+        // Before emergency revoke: succeeds with wheel attached and produces `None` witness (0 B).
+        assert!(wheel.witness_not_revoked(&fx.leaf_signer.party_id()).unwrap().is_none());
+        fx.circuit
+            .verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era7,
+                    pinned_heartbeat_digest: Some(&hb_era7.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era,
+                    current_slot: 500,
+                    emergency_wheel: Some(&wheel),
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            )
+            .unwrap();
+
+        // Issuer signs emergency revocation for `leaf_signer` during era 7.
+        let ticket = EmergencyRevocationTicket::sign(&mut fx.issuer, era, fx.leaf_signer.party_id()).unwrap();
+        wheel.admit_emergency_revoke(&ticket, &issuer_vk).unwrap();
+        assert!(wheel.live_payload_bytes() > 0);
+        assert!(wheel.is_revoked_in_current_era(&fx.leaf_signer.party_id()));
+        // Unrelated subject still gets a valid stateless non-membership GapWitness!
+        assert!(wheel.witness_not_revoked(&[0xEE; 32]).unwrap().is_some());
+
+        // Presentation is now IMMEDIATELY blocked mid-era!
+        assert_eq!(
+            fx.circuit.verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era7,
+                    pinned_heartbeat_digest: Some(&hb_era7.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era,
+                    current_slot: 500,
+                    emergency_wheel: Some(&wheel),
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            ),
+            Err(UniformBlindVcError::EmergencyRevoked { era })
+        );
+
+        // Era ticks over `7 -> 8`: Wheel-0 emergency revocation bucket auto-evicts to `0` bytes!
+        let evicted = wheel.advance_era(era + 1).unwrap();
+        assert_eq!(evicted, 1);
+        assert_eq!(wheel.live_payload_bytes(), 0);
+        assert_eq!(wheel.expired_retained_bytes(), 0);
+
+        // Issuer publishes era-8 positive heartbeat with the revoked credential omitted from `cred_tree`:
+        // ZERO bytes retained in the revocation wheel, yet the old credential CANNOT resurrect!
+        let mut era8_tree = fx.cred_tree.clone();
+        era8_tree.set_leaf(fx.cred_slot, [0u8; 32]).unwrap();
+        let hb_era8 = IssuerEraHeartbeat::issue(
+            &mut fx.issuer,
+            era + 1,
+            era + 1,
+            era8_tree.root(),
+            fx.registry.root(),
+        )
+        .unwrap();
+        assert_eq!(
+            fx.circuit.verify_with_era_lease(
+                &pres,
+                &EraLeaseVerificationPolicy {
+                    expected_issuer_vk: &issuer_vk,
+                    heartbeat: &hb_era8,
+                    pinned_heartbeat_digest: Some(&hb_era8.heartbeat_digest),
+                    expected_cap_root_digest: &cap_root,
+                    current_era: era + 1,
+                    current_slot: 500,
+                    emergency_wheel: Some(&wheel),
+                    context: ctx,
+                    expected_profile: BinZkProfile::Everyday80,
+                },
+            ),
+            Err(UniformBlindVcError::StaleIssuerEpoch {
+                got: era,
+                min_expected: era + 1,
+            })
+        );
     }
 }

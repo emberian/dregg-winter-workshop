@@ -22,9 +22,10 @@ use dreggference_wire::spine_outbox::{
 };
 use dreggference_wire::spine_vault::{
     encode_assert_tip, encode_challenge, encode_claim_outbox, encode_respond_object, ix,
-    outbox_rail, FaultKind, InitSpineVaultArgs, ObjectLaneAnswer, OutboxPayoutClaim,
-    SpineOutboxAppend, SpineTipFields, SpineVaultRules, SEED_SPINE_CHALLENGE,
-    SEED_SPINE_PAYOUT_NF, SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
+    outbox_rail, DepositDomainInflowArgs, FaultKind, InitSpineVaultArgs, ObjectLaneAnswer,
+    OutboxPayoutClaim, SettleSpineTipVerifiedArgs, SpineOutboxAppend, SpineTipFields,
+    SpineVaultRules, SEED_SPINE_CHALLENGE, SEED_SPINE_DOMAIN_CAP, SEED_SPINE_PAYOUT_NF,
+    SEED_SPINE_TIP, SEED_ZK_SPINE_VAULT,
 };
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
@@ -66,6 +67,19 @@ pub fn spine_challenge_pda(program: &Address, tip: &Address, fault: FaultKind) -
 /// `[SEED_SPINE_PAYOUT_NF, vault, payout_nonce]`.
 pub fn spine_payout_nf_pda(program: &Address, vault: &Address, payout_nonce: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_SPINE_PAYOUT_NF, vault.as_ref(), payout_nonce], program)
+}
+
+/// `[SEED_SPINE_DOMAIN_CAP, vault, domain_id_le8, asset]`.
+pub fn spine_domain_cap_pda(
+    program: &Address,
+    vault: &Address,
+    domain_id: u64,
+    asset: &[u8; 32],
+) -> (Address, u8) {
+    Address::find_program_address(
+        &[SEED_SPINE_DOMAIN_CAP, vault.as_ref(), &domain_id.to_le_bytes(), asset],
+        program,
+    )
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -279,6 +293,53 @@ pub fn ix_claim_zk_spine_outbox(
             AccountMeta::new_readonly(system_program::ID, false),
         ],
     )
+}
+
+/// `DEPOSIT_DOMAIN_INFLOW` (`92`): deposit `amount_lamports` into `vault` credited to external
+/// domain `domain_id`'s pessimistic [`dreggference_wire::spine_vault::DomainBalanceSheet`].
+pub fn ix_deposit_domain_inflow(
+    program: &Address,
+    depositor: &Address,
+    vault: &Address,
+    domain_id: u64,
+    amount_lamports: u64,
+) -> Instruction {
+    let args = DepositDomainInflowArgs { domain_id, amount_lamports };
+    let cap = spine_domain_cap_pda(program, vault, domain_id, &[0u8; 32]).0;
+    instruction(
+        program,
+        args.encode().to_vec(),
+        vec![
+            AccountMeta::new(*depositor, true),
+            AccountMeta::new(*vault, false),
+            AccountMeta::new(cap, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+    )
+}
+
+/// `SETTLE_SPINE_TIP_VERIFIED` (`91`): settle a `SpineTip` upfront by consuming a verified
+/// `PQVERF02` (`PikkuFold` / `DagPcd`) receipt in the same transaction (`0` challenge window,
+/// `0` asserter bond, pessimistic per-domain balance cap enforced when `payouts_total > 0`).
+pub fn ix_settle_spine_tip_verified(
+    program: &Address,
+    settler: &Address,
+    zk_stage: &Address,
+    vault: &Address,
+    verifier: &Address,
+    args: &SettleSpineTipVerifiedArgs,
+) -> Instruction {
+    let mut metas = vec![
+        AccountMeta::new(*settler, true),
+        AccountMeta::new(*zk_stage, false),
+        AccountMeta::new(*vault, false),
+        AccountMeta::new_readonly(*verifier, false),
+    ];
+    if args.fields.payouts_total > 0 {
+        let cap = spine_domain_cap_pda(program, vault, args.source_domain_id, &[0u8; 32]).0;
+        metas.push(AccountMeta::new(cap, false));
+    }
+    instruction(program, args.encode().to_vec(), metas)
 }
 
 /// The transactions that stage `payload` in the fresh evidence account `evidence` (a keypair

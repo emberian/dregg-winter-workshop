@@ -49,6 +49,13 @@ use dsig_slab::slab_circuit::LoadedSlabCircuit;
 use dsig_slab::word_ops::{SimdWordAndCo, SimdWordAndProof, WordAndCo, WordAndProof, WordSystem};
 use dsig_slab::{Layout, SegId, SlabOpening, SlabProver, SlabVerifier};
 
+pub use crate::stateless_gap::{
+    DELTA_RING_CAPACITY, DeltaRing, DeltaRingEntry, GapBatchDelta, GapSplitRecord, GapWitness,
+    MAX_SHARD_PREFIX_BITS, PrefixShardedGapAccumulator, PrefixShardedGapForest,
+    StatelessGapAccumulator, StatelessGapError, VerifiedNonMembership, gap_root_48,
+    shard_index_for_nf, verify_batch_witness_stateless,
+};
+
 /// 400-bit (`50`-byte) `TurboShake12` digest and nullifier key domain.
 pub type Digest50 = dsig_field::keccak::Digest;
 
