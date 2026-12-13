@@ -604,11 +604,25 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 return Err(STATE);
             }
             {
-                let s = stage.try_borrow()?;
+                let mut s = stage.try_borrow_mut()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
                 {
                     return Err(STATE);
+                }
+                // Refuse abandoning a PikkuFold stage mid-Phase-4 accumulator mutation so a
+                // partial fold of `u_acc` / `cm_acc` rows can never be left uncommitted on `PKA1`.
+                if s[STAGE_KIND] == STAGE_KIND_PIKKUFOLD
+                    && s[STAGE_PHASE] == PHASE_VERIFYING
+                    && s.len() >= STAGE_PKF_PAYLOAD_OFF
+                {
+                    let scratch = PikkuFoldScratch::from_bytes_mut(
+                        &mut s[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
+                    )
+                    .ok_or(STATE)?;
+                    if scratch.phase_done == 4 && scratch.trace_cursor > 0 {
+                        return Err(STATE);
+                    }
                 }
             }
             close_and_refund(stage, writer)
@@ -948,7 +962,8 @@ fn handle_verify_pkf_crank(
     let max_steps = max_steps_raw.max(1).min(8) as usize;
     let pka_addr: [u8; 32] = *pka.address().as_array();
     let mut p = pka.try_borrow_mut()?;
-    if p[PKA_OFF_RESERVED] != 0 {
+    let pka_lock = p[PKA_OFF_RESERVED];
+    if pka_lock != 0 && pka_lock != 2 {
         return Err(ProgramError::Custom(ERR_INVALID_VK));
     }
     let params = read_pka_params(&p).map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
@@ -981,6 +996,9 @@ fn handle_verify_pkf_crank(
         return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
     }
     if phase == PHASE_WRITING {
+        if pka_lock != 0 {
+            return Err(STATE);
+        }
         let proof_tier_byte = s[STAGE_PKF_PAYLOAD_OFF + cm_bytes + 32 + 4];
         if let Some(pt) = SecurityTier::from_u8(proof_tier_byte) {
             if (pt as u8) < (params.tier as u8) {
@@ -999,29 +1017,47 @@ fn handle_verify_pkf_crank(
     let proof = &payload[cm_bytes + 32..];
     let scratch = PikkuFoldScratch::from_bytes_mut(scratch_bytes).ok_or(STATE)?;
 
+    // Exclusive Phase-4 fold lock: while `PKA_OFF_RESERVED == 2`, only the stage already in
+    // Phase-4 (`phase_done == 4 && trace_cursor > 0`) may advance `PKA1`, and `OP_CLOSE_STAGE`
+    // refuses closing that stage until Phase 4 completes. Because `OP_VERIFY_PKF_CRANK` is
+    // permissionless, any party can finish the remaining Phase-4 rows to restore `PKA_OFF_RESERVED = 0`.
+    let mid_fold = scratch.phase_done == 4 && scratch.trace_cursor > 0;
+    if (pka_lock == 2) != mid_fold {
+        return Err(STATE);
+    }
+
     for _ in 0..max_steps {
         let done = verify_fold_step_crank::<SolSha256>(&mut p, cm_fresh, bps2_bind, proof, scratch)
             .map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
         head[STAGE_CRANK_STEP] = scratch.phase_done;
         if done.is_some() {
-            let epoch_after = rd_u32(&p, PKA_OFF_EPOCH_COUNT);
-            let b_acc_after = rd_u64(&p, PKA_OFF_B_ACC);
-            let cm_dig = pka_cm_acc_digest::<SolSha256>(&p, params.kappa as usize);
-            let u_dig = pka_u_acc_digest::<SolSha256>(&p);
-            let st_root = pkf_statements_root(
-                &SolKeccak256,
-                epoch_after,
-                b_acc_after,
-                &cm_dig,
-                &u_dig,
-                bps2_bind,
-            );
-            head[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&st_root);
-            head[STAGE_PHASE] = PHASE_VERIFIED;
+            p[PKA_OFF_RESERVED] = 0;
+            finish_pkf_verified(&p, head, params.kappa as usize, bps2_bind);
             break;
+        }
+        if scratch.phase_done == 4 && scratch.trace_cursor > 0 {
+            p[PKA_OFF_RESERVED] = 2;
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn finish_pkf_verified(p: &[u8], head: &mut [u8], kappa: usize, bps2_bind: &[u8; 32]) {
+    let epoch_after = rd_u32(p, PKA_OFF_EPOCH_COUNT);
+    let b_acc_after = rd_u64(p, PKA_OFF_B_ACC);
+    let cm_dig = pka_cm_acc_digest::<SolSha256>(p, kappa);
+    let u_dig = pka_u_acc_digest::<SolSha256>(p);
+    let st_root = pkf_statements_root(
+        &SolKeccak256,
+        epoch_after,
+        b_acc_after,
+        &cm_dig,
+        &u_dig,
+        bps2_bind,
+    );
+    head[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&st_root);
+    head[STAGE_PHASE] = PHASE_VERIFIED;
 }
 
 #[inline(never)]

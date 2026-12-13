@@ -29,6 +29,10 @@ use crate::ring71::{
 pub const OLB_MAGIC: [u8; 4] = *b"OLB1";
 /// Maximum `OuterLab` folding rounds supported on-chain.
 pub const OLB_MAX_ROUNDS: usize = 4;
+/// Exact maximum byte length of `OuterLabPlan::transcript_bytes()` across `1..=OLB_MAX_ROUNDS`:
+/// `32 B` header (`n0`, `in_bound_sq`, `rounds.len()`) + `54 B` per round + `1 B` non-default tier tag.
+pub const OLB_PLAN_BYTES_MAX: usize = 32 + OLB_MAX_ROUNDS * 54 + 1;
+const _: () = assert!(OLB_PLAN_BYTES_MAX == 249);
 /// Maximum block arity per round supported on-chain.
 pub const OLB_MAX_ARITY: usize = 16;
 /// Maximum inner/outer Module-SIS rank supported on-chain (covers `Standard128` cleanly).
@@ -583,7 +587,7 @@ pub fn encode_plan_transcript_bytes(
     n0: usize,
     in_bound_sq: u128,
     rounds: &[OlabRoundPlanPod],
-    out: &mut [u8; 25 + OLB_MAX_ROUNDS * 48],
+    out: &mut [u8; OLB_PLAN_BYTES_MAX],
 ) -> usize {
     let mut pos = 0usize;
     out[pos..pos + 8].copy_from_slice(&(n0 as u64).to_le_bytes());
@@ -1230,7 +1234,7 @@ fn step_round_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> 
     if st.row_cursor == 0 {
         st.round_t_off = cursor as u32;
         if rnd == 0 {
-            let mut plan_buf = [0u8; 25 + OLB_MAX_ROUNDS * 48];
+            let mut plan_buf = [0u8; OLB_PLAN_BYTES_MAX];
             let plen = encode_plan_transcript_bytes(
                 tier,
                 st.n0 as usize,
@@ -2267,6 +2271,69 @@ mod tests {
                 bad_fw[last] ^= 0x01;
                 assert!(run_nostd_verify(tier, &bad_fw).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn nostd_four_round_plan_transcript_and_verify_succeed_at_249_bytes() {
+        // Explicit 4-round schedule exercises the full 248 B (Everyday80) / 249 B (Standard128)
+        // plan transcript encoding without out-of-bounds panic.
+        let n0 = 256usize;
+        let spec = [
+            (4usize, true, true, 16u32),
+            (4, true, true, 16),
+            (4, true, false, 16),
+            (2, false, false, 0),
+        ];
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let mut rng = SplitMix64::new(0x4444_0000 + tier as u64);
+            let witness: Vec<Ring71Coeff> = (0..n0)
+                .map(|_| {
+                    Ring71Coeff::from_signed(&core::array::from_fn(|_| {
+                        (rng.next_u64() % 17) as i64 - 8
+                    }))
+                })
+                .collect();
+            let true_sq: u128 = witness
+                .iter()
+                .flat_map(|e| e.centered())
+                .map(|v| (v as i128 * v as i128) as u128)
+                .sum();
+            let plan = OuterLabPlan::from_schedule_for_tier(n0, true_sq.max(1), &spec, tier)
+                .expect("4-round schedule");
+            assert_eq!(plan.rounds.len(), 4);
+            let expected_len = if tier == SecurityTier::Everyday80 {
+                OLB_PLAN_BYTES_MAX - 1
+            } else {
+                OLB_PLAN_BYTES_MAX
+            };
+            let host_bytes = plan.transcript_bytes();
+            assert_eq!(host_bytes.len(), expected_len);
+
+            let crs_seed = [0x61u8 ^ (tier as u8); 32];
+            let lane_seed = [0x62u8 ^ (tier as u8); 32];
+            let stmt_digest = [0x63u8; 32];
+            let (rhs, proof, olb1) =
+                prove_outer_lab_seeded(&plan, crs_seed, lane_seed, stmt_digest, witness)
+                    .expect("4-round seeded prover");
+            verify_outer_lab_seeded(&plan, crs_seed, lane_seed, stmt_digest, rhs, &proof)
+                .expect("4-round host verifier");
+
+            let (hdr, _) = parse_olb_header(&olb1).expect("4-round header");
+            assert_eq!(hdr.num_rounds, 4);
+            let mut nostd_buf = [0u8; OLB_PLAN_BYTES_MAX];
+            let nostd_len = encode_plan_transcript_bytes(
+                hdr.tier,
+                hdr.n0,
+                hdr.in_bound_sq,
+                &hdr.rounds[..hdr.num_rounds],
+                &mut nostd_buf,
+            );
+            assert_eq!(&nostd_buf[..nostd_len], host_bytes.as_slice());
+
+            let steps = run_nostd_verify(tier, &olb1)
+                .unwrap_or_else(|e| panic!("4-round nostd verify failed for {tier:?}: {e:?}"));
+            assert!(steps >= 8);
         }
     }
 }

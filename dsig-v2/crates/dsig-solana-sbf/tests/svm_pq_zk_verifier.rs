@@ -2587,8 +2587,10 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
                 upload_txs += 1;
             }
 
-            // Crank PikkuFold verification (`max_steps = 1` per tx, measuring exact Phase 1 & Phase 2 CUs).
+            // Crank PikkuFold verification (`max_steps = 1` per tx), proving mid-Phase-4 abandon
+            // via `OP_CLOSE_STAGE` is rejected while `PKA1` is locked (`PKA_OFF_RESERVED == 2`).
             let mut crank_cus = Vec::new();
+            let mut tested_mid_fold_guard = false;
             while h.svm.get_account(&stage_pda).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
                 let meta = h
                     .send_with_cu(vec![rw(pka_pda), rw(stage_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000))
@@ -2596,7 +2598,25 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
                     .unwrap_or_else(|e| panic!("{label} epoch {epoch} PKF crank failed: {e:?}"));
                 assert!(meta.compute_units_consumed <= 1_400_000);
                 crank_cus.push(meta.compute_units_consumed);
+                let stage_after = h.svm.get_account(&stage_pda).unwrap().data;
+                if stage_after[STAGE_PHASE] == PHASE_VERIFYING
+                    && stage_after[STAGE_CRANK_STEP] == 4
+                    && !tested_mid_fold_guard
+                {
+                    let pka_mid = h.svm.get_account(&pka_pda).unwrap().data;
+                    if pka_mid[dsig_lattice_pcs::pikkufold::PKA_OFF_RESERVED] == 2 {
+                        assert!(
+                            h.close_stage(stage_pda).is_err(),
+                            "OP_CLOSE_STAGE must refuse abandoning a live mid-Phase-4 PikkuFold stage"
+                        );
+                        tested_mid_fold_guard = true;
+                    }
+                }
             }
+            assert!(
+                tested_mid_fold_guard,
+                "expected multi-step Phase-4 fold to exercise live OP_CLOSE_STAGE guard"
+            );
 
             // Verify on-chain `PKA1` state matches host `prover.acc_state` BIT-FOR-BIT!
             let onchain_pka = h.svm.get_account(&pka_pda).unwrap().data;
@@ -2675,6 +2695,30 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
             ERR_PUBLIC_IO_MISMATCH,
         );
+        // Negative tooth 3: `OP_CLOSE_STAGE` MUST refuse closing a PikkuFold stage mid-Phase-4
+        // fold (`PHASE_VERIFYING`, `phase_done == 4`, `trace_cursor > 0`).
+        {
+            let mut st_acc = h.svm.get_account(&rep_pda).unwrap();
+            st_acc.data[STAGE_PHASE] = PHASE_VERIFYING;
+            let scratch = dsig_lattice_pcs::pikkufold::PikkuFoldScratch::from_bytes_mut(
+                &mut st_acc.data[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
+            )
+            .unwrap();
+            scratch.phase_done = 4;
+            scratch.trace_cursor = 2;
+            h.svm.set_account(rep_pda, st_acc).unwrap();
+            assert!(
+                h.close_stage(rep_pda).is_err(),
+                "OP_CLOSE_STAGE must refuse mid-Phase-4 PikkuFold stage"
+            );
+            let mut st_acc = h.svm.get_account(&rep_pda).unwrap();
+            let scratch = dsig_lattice_pcs::pikkufold::PikkuFoldScratch::from_bytes_mut(
+                &mut st_acc.data[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
+            )
+            .unwrap();
+            scratch.trace_cursor = 0;
+            h.svm.set_account(rep_pda, st_acc).unwrap();
+        }
         h.close_stage(rep_pda).unwrap();
 
         // Apply [CDHZ25] periodic decider checkpoint and reclaim PKA1 rent!

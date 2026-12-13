@@ -3,8 +3,8 @@
 //! compatible with `DRGPOOL5`, `CoReceiptFill`, `ZkSpineVault`, and `PQMMRA02`.
 
 use dsig_lattice_pcs::outer_lab_nostd::{
-    OLAB_STATE_BYTES, OLB_MAX_ROUNDS, OlabError, OlabRoundPlanPod, encode_plan_transcript_bytes,
-    olab_lane_tail_bytes,
+    OLAB_STATE_BYTES, OLB_PLAN_BYTES_MAX, OlabError, OlabRoundPlanPod,
+    encode_plan_transcript_bytes, olab_lane_tail_bytes,
 };
 #[cfg(target_os = "solana")]
 use dsig_lattice_pcs::pikkufold::Hash32;
@@ -135,7 +135,7 @@ pub fn olab_vk_digest<K: Keccak256Oracle>(
     crs_seed: &[u8; 32],
     lane_seed: &[u8; 32],
 ) -> Digest {
-    let mut plan_buf = [0u8; 25 + OLB_MAX_ROUNDS * 48];
+    let mut plan_buf = [0u8; OLB_PLAN_BYTES_MAX];
     let plen = encode_plan_transcript_bytes(tier, n0, in_bound_sq, rounds, &mut plan_buf);
     let tier_tag = [lattice_tier_to_solana(tier)];
     keccak.keccak256_slices(&[b"PQOLB1/VK/v1", &tier_tag, &plan_buf[..plen], crs_seed, lane_seed])
@@ -259,4 +259,44 @@ pub fn olab_stage_meta_from_payload(
     );
     let st_r = olab_statements_root(&HostKeccak256, &hdr.statement_digest, &hdr.rhs);
     Ok((vk_d, st_r, lattice_tier_to_solana(hdr.tier), hdr.max_lane_rings))
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use dsig_lattice_pcs::outer_lab::{OuterLabPlan, prove_outer_lab_seeded};
+    use dsig_lattice_pcs::ring71::Ring71Coeff;
+
+    #[test]
+    fn olab_stage_meta_handles_four_round_standard128_plan() {
+        let n0 = 256usize;
+        let spec = [
+            (4usize, true, true, 16u32),
+            (4, true, true, 16),
+            (4, true, false, 16),
+            (2, false, false, 0),
+        ];
+        let witness = alloc::vec![Ring71Coeff::from_signed(&[1i64; 70]); n0];
+        let plan = OuterLabPlan::from_schedule_for_tier(
+            n0,
+            (n0 * 70) as u128,
+            &spec,
+            SecurityTier::Standard128,
+        )
+        .expect("4-round Standard128 plan");
+        let (_, _, olb1) = prove_outer_lab_seeded(
+            &plan,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            witness,
+        )
+        .expect("4-round proof");
+        let (vk_d, st_r, sol_tier, max_lanes) =
+            olab_stage_meta_from_payload(&olb1).expect("4-round stage meta");
+        assert_ne!(vk_d, [0u8; 32]);
+        assert_ne!(st_r, [0u8; 32]);
+        assert_eq!(sol_tier, TIER_STANDARD128);
+        assert!(max_lanes > 0);
+    }
 }
