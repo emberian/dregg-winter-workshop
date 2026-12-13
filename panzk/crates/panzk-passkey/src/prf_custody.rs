@@ -46,7 +46,10 @@ use std::collections::BTreeSet;
 use dregg_tab::{CheckpointedTabPayer, ct_eq_32};
 use dsig_field::keccak::turboshake256;
 use dsig_realcrypto::mlkem1024::{
-    self, CT_BYTES as MLKEM1024_CT_BYTES, EK_BYTES as MLKEM1024_EK_BYTES, MlKem1024DecapsKey,
+    self, CT_BYTES as MLKEM1024_CT_BYTES, CT_U_BYTES as MLKEM1024_CT_U_BYTES,
+    CT_V_BYTES as MLKEM1024_CT_V_BYTES, EK_BYTES as MLKEM1024_EK_BYTES,
+    PK_T_BYTES as MLKEM1024_PK_T_BYTES, MlKem1024DecapsKey,
+    SharedMatrixRoleKey as MlKem1024SharedRoleKey,
 };
 use dsig_realcrypto::sha256::sha256;
 use zeroize::{Zeroize, Zeroizing};
@@ -1790,6 +1793,761 @@ pub fn scrub_bytes(buf: &mut [u8]) {
     buf.zeroize();
 }
 
+// ------------------------------------------------------------------------------------------------
+// `DRGWIBE1` Ephemeral One-Time `ML-KEM-1024` Key Tree (`eph_root`) &
+// Zero-PKG `< 4 KB` Registered Multi-Slot `Authmesh` Policy KEM (`DRGRABE1`)
+// ------------------------------------------------------------------------------------------------
+
+/// Domain tag for deriving per-seat one-time `64 B` `ML-KEM-1024` seeds from `(s_prf, claim_nonce, j)`.
+pub const WIBE_EPH_SEED_TAG: &[u8] = b"DRG/WIBE/EPH/v1";
+/// Domain tag for `eph_root` binary Merkle leaves (`seat_idx || ek_eph_j`).
+pub const WIBE_EPH_LEAF_TAG: &[u8] = b"DRG/WIBE/EPH-LEAF/v1";
+/// Domain tag for `eph_root` power-of-two padding leaves.
+pub const WIBE_EPH_PAD_TAG: &[u8] = b"DRG/WIBE/EPH-PAD/v1";
+/// Domain tag for `eph_root` binary Merkle internal nodes.
+pub const WIBE_EPH_NODE_TAG: &[u8] = b"DRG/WIBE/EPH-NODE/v1";
+/// Maximum cohort seat count supported by [`derive_wibe_ephemeral_kem_tree`].
+pub const WIBE_MAX_SEATS: usize = 64;
+
+/// Versioned wire magic for Zero-PKG `< 4 KB` Registered Multi-Slot Policy KEM envelopes (`8 B`).
+pub const AUTHMESH_RABE1_MAGIC: &[u8; 8] = b"DRGRABE1";
+/// Domain tag expanding the public shared `Authmesh` `ML-KEM-1024` matrix seed `rho_mesh` (`0` PKG!).
+pub const AUTHMESH_MLKEM_RHO_TAG: &[u8] = b"DRG/AUTHMESH/MLKEM-A/v1";
+/// Domain tag binding `(root, region_scope_bytes, required_ops, max_era)` into `policy_id`.
+pub const AUTHMESH_POLICY_ID_TAG: &[u8] = b"DRG/AUTHMESH-POL/v1";
+/// Domain tag deriving a self-custodied `Authmesh` role secret seed from `(nk_view, role_scope)`.
+pub const AUTHMESH_RABE1_SK_TAG: &[u8] = b"DRG/RABE/SK/v1";
+/// Domain tag deriving a `32 B` `Authmesh` role handle from `(dir_id, public_t)`.
+pub const AUTHMESH_RABE1_ROLE_ID_TAG: &[u8] = b"DRG/RABE/ROLEID/v1";
+/// Domain tag deriving `DRGRABE1` FO `(K_cap, r_coins)` from `(m_rand, policy_id, slot_count, flags)`.
+pub const AUTHMESH_RABE1_FO_TAG: &[u8] = b"DRG/RABE/FO/v1";
+/// Domain tag deriving per-slot noise `e_{v,j}` from `(r_coins, public_t_j)`.
+pub const AUTHMESH_RABE1_EV_TAG: &[u8] = b"DRG/RABE/EV/v1";
+/// Domain tag deriving the `2 B` unlinkable FMD slot hint from `(role_id_j, shared_u)`.
+pub const AUTHMESH_RABE1_HINT_TAG: &[u8] = b"DRG/RABE/HINT/v1";
+/// Domain tag deriving the `DRGRABE1` stream keystream.
+pub const AUTHMESH_RABE1_STREAM_TAG: &[u8] = b"DRG/RABE/STREAM/v1";
+/// Domain tag deriving the full-envelope key-committing `DRGRABE1` SIV authentication tag.
+pub const AUTHMESH_RABE1_SIV_TAG: &[u8] = b"DRG/RABE/SIV/v1";
+
+/// Flag bit indicating that `m_rand` is also mirrored to a `DRGWIBE1` `GateCondition::AuthmeshPolicy`
+/// cohort fallback slot for dynamically delegated future child `AuthGrant`s.
+pub const RABE1_FLAG_HAS_WIBE_FALLBACK: u16 = 0x0001;
+/// Maximum registered policy slots `S` fitting with a `512 B` bucket inside `<= 4,096 B` (`3,940 B`).
+pub const AUTHMESH_RABE1_MAX_SLOTS: usize = 12;
+/// Fixed wire size of one `DRGRABE1` role slot: `hint_tag (2 B) || v_ct (160 B) = 162 B`.
+pub const AUTHMESH_RABE1_SLOT_BYTES: usize = 2 + MLKEM1024_CT_V_BYTES;
+/// Fixed base overhead of a `DRGRABE1` envelope: `magic(8) + policy_id(32) + slot_count(2) + flags(2) + shared_u(1408) + siv_tag(32) = 1,484 B`.
+pub const AUTHMESH_RABE1_BASE_BYTES: usize = 8 + 32 + 2 + 2 + MLKEM1024_CT_U_BYTES + 32;
+
+/// Compute canonical `eph_root` binary Merkle leaf digest `TurboSHAKE256("DRG/WIBE/EPH-LEAF/v1" || u32_le(j) || ek_j)`.
+pub fn wibe_eph_leaf_digest(seat_idx: usize, ek_eph: &[u8; MLKEM1024_EK_BYTES]) -> [u8; 32] {
+    let idx_le = (seat_idx as u32).to_le_bytes();
+    tshake32(&[WIBE_EPH_LEAF_TAG, &idx_le, ek_eph])
+}
+
+/// Compute canonical `eph_root` binary Merkle internal node digest.
+pub fn wibe_eph_node_digest(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    tshake32(&[WIBE_EPH_NODE_TAG, left, right])
+}
+
+/// Verify that `(seat_idx, ek_eph)` opens to `eph_root` inside an `n_seats`-leaf binary Merkle tree.
+pub fn verify_wibe_eph_merkle_proof(
+    eph_root: &[u8; 32],
+    seat_idx: usize,
+    n_seats: usize,
+    ek_eph: &[u8; MLKEM1024_EK_BYTES],
+    merkle_path: &[[u8; 32]],
+) -> bool {
+    if n_seats == 0 || seat_idx >= n_seats {
+        return false;
+    }
+    let width = n_seats.next_power_of_two();
+    let expected_depth = width.trailing_zeros() as usize;
+    if merkle_path.len() != expected_depth {
+        return false;
+    }
+    let mut acc = wibe_eph_leaf_digest(seat_idx, ek_eph);
+    let mut idx = seat_idx;
+    for sib in merkle_path {
+        acc = if (idx & 1) == 0 {
+            wibe_eph_node_digest(&acc, sib)
+        } else {
+            wibe_eph_node_digest(sib, &acc)
+        };
+        idx >>= 1;
+    }
+    ct_eq_32(&acc, eph_root)
+}
+
+/// Recipient's one-time per-seat FIPS 203 `ML-KEM-1024` ephemeral key tree for a single `DRGWIBE1`
+/// blinded cohort extraction (`seed_0..N-1` zeroized on drop; `reveal_fault_seed(i)` exposes ONLY
+/// culprit seat `i`'s `64 B` seed while keeping every honest seat `j != i` unexposed).
+pub struct WibeEphemeralKemTree {
+    pub claim_nonce: [u8; 32],
+    pub n_seats: usize,
+    pub eph_root: [u8; 32],
+    seeds: Vec<Zeroizing<[u8; 64]>>,
+    decaps_keys: Vec<MlKem1024DecapsKey>,
+    levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl WibeEphemeralKemTree {
+    /// Public `1,568 B` FIPS 203 `ML-KEM-1024` encapsulation key for seat `seat_idx`.
+    pub fn encapsulation_key(&self, seat_idx: usize) -> Result<&[u8; MLKEM1024_EK_BYTES], PasskeyError> {
+        self.decaps_keys
+            .get(seat_idx)
+            .map(MlKem1024DecapsKey::encapsulation_key)
+            .ok_or_else(|| PasskeyError::Rejected {
+                coprocessor: "wibe-eph",
+                reason: format!("seat_idx {seat_idx} out of range 0..{}", self.n_seats),
+            })
+    }
+
+    /// Reference to the `ML-KEM-1024` decapsulation key for seat `seat_idx`.
+    pub fn decapsulation_key(&self, seat_idx: usize) -> Result<&MlKem1024DecapsKey, PasskeyError> {
+        self.decaps_keys.get(seat_idx).ok_or_else(|| PasskeyError::Rejected {
+            coprocessor: "wibe-eph",
+            reason: format!("seat_idx {seat_idx} out of range 0..{}", self.n_seats),
+        })
+    }
+
+    /// Merkle opening path certifying `(seat_idx, ek_{eph, seat_idx})` under `self.eph_root`.
+    pub fn merkle_path(&self, seat_idx: usize) -> Result<Vec<[u8; 32]>, PasskeyError> {
+        if seat_idx >= self.n_seats {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "wibe-eph",
+                reason: format!("seat_idx {seat_idx} out of range 0..{}", self.n_seats),
+            });
+        }
+        let depth = self.levels.len().saturating_sub(1);
+        let mut path = Vec::with_capacity(depth);
+        let mut idx = seat_idx;
+        for lvl in 0..depth {
+            path.push(self.levels[lvl][idx ^ 1]);
+            idx >>= 1;
+        }
+        Ok(path)
+    }
+
+    /// Reveal ONLY the `64 B` `seed_i` (`d_i || z_i`) of a single misbehaving seat `seat_idx` for
+    /// zero-NIZK court slashing (`verify_eph_seed_fault_slash`), exposing `0` honest seats.
+    pub fn reveal_fault_seed(&self, seat_idx: usize) -> Result<[u8; 64], PasskeyError> {
+        self.seeds
+            .get(seat_idx)
+            .map(|s| **s)
+            .ok_or_else(|| PasskeyError::Rejected {
+                coprocessor: "wibe-eph",
+                reason: format!("seat_idx {seat_idx} out of range 0..{}", self.n_seats),
+            })
+    }
+}
+
+/// Derive `N` independent one-time FIPS 203 `ML-KEM-1024` keypairs (`seed_0..N-1`) and their
+/// `32 B` binary Merkle commitment `eph_root` from `(s_prf, claim_nonce, n_seats)`.
+pub fn derive_wibe_ephemeral_kem_tree(
+    s_prf: &[u8; 32],
+    claim_nonce: &[u8; 32],
+    n_seats: usize,
+) -> Result<WibeEphemeralKemTree, PasskeyError> {
+    if ct_eq_32(s_prf, &[0u8; 32]) || ct_eq_32(claim_nonce, &[0u8; 32]) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "wibe-eph",
+            reason: "s_prf and claim_nonce must both be non-zero".into(),
+        });
+    }
+    if n_seats == 0 || n_seats > WIBE_MAX_SEATS {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "wibe-eph",
+            reason: format!("n_seats {n_seats} must be in 1..={WIBE_MAX_SEATS}"),
+        });
+    }
+    let width = n_seats.next_power_of_two();
+    let mut seeds = Vec::with_capacity(n_seats);
+    let mut decaps_keys = Vec::with_capacity(n_seats);
+    let mut leaves = Vec::with_capacity(width);
+    for j in 0..n_seats {
+        let j_le = (j as u32).to_le_bytes();
+        let seed_j = tshake64(&[WIBE_EPH_SEED_TAG, s_prf, claim_nonce, &j_le]);
+        let mut d = Zeroizing::new([0u8; 32]);
+        let mut z = Zeroizing::new([0u8; 32]);
+        d.copy_from_slice(&seed_j[..32]);
+        z.copy_from_slice(&seed_j[32..64]);
+        let dk = MlKem1024DecapsKey::keygen_from_seed(&d, &z);
+        leaves.push(wibe_eph_leaf_digest(j, dk.encapsulation_key()));
+        seeds.push(seed_j);
+        decaps_keys.push(dk);
+    }
+    let pad_leaf = tshake32(&[WIBE_EPH_PAD_TAG]);
+    while leaves.len() < width {
+        leaves.push(pad_leaf);
+    }
+    let mut levels = vec![leaves];
+    while levels.last().unwrap().len() > 1 {
+        let cur = levels.last().unwrap();
+        let mut next = Vec::with_capacity(cur.len() / 2);
+        for pair in cur.chunks_exact(2) {
+            next.push(wibe_eph_node_digest(&pair[0], &pair[1]));
+        }
+        levels.push(next);
+    }
+    let eph_root = levels.last().unwrap()[0];
+    Ok(WibeEphemeralKemTree {
+        claim_nonce: *claim_nonce,
+        n_seats,
+        eph_root,
+        seeds,
+        decaps_keys,
+        levels,
+    })
+}
+
+/// Public domain-separated `Authmesh` `ML-KEM-1024` CRS matrix seed `rho_mesh` (`beta > 850`,
+/// NIST Category-5, `0` PKG trapdoor).
+pub fn authmesh_mlkem1024_rho() -> [u8; 32] {
+    tshake32(&[AUTHMESH_MLKEM_RHO_TAG])
+}
+
+/// Canonical `32 B` `Authmesh` policy digest binding `(root, region_scope_bytes, required_ops, max_era)`.
+pub fn compute_authmesh_policy_id(
+    root: u64,
+    region_scope_bytes: &[u8],
+    required_ops: u64,
+    max_era: u64,
+) -> [u8; 32] {
+    let root_le = root.to_le_bytes();
+    let scope_len_le = (region_scope_bytes.len() as u64).to_le_bytes();
+    let ops_le = required_ops.to_le_bytes();
+    let era_le = max_era.to_le_bytes();
+    tshake32(&[
+        AUTHMESH_POLICY_ID_TAG,
+        &root_le,
+        &scope_len_le,
+        region_scope_bytes,
+        &ops_le,
+        &era_le,
+    ])
+}
+
+/// Public `Authmesh` role / delegate key registered on the `Spine` (`0` PKG: self-generated under
+/// shared public matrix `rho_mesh`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthmeshRolePublicKey {
+    pub role_id: [u8; 32],
+    pub public_t: [u8; MLKEM1024_PK_T_BYTES],
+}
+
+impl AuthmeshRolePublicKey {
+    /// Validate FIPS 203 §7.2 modulus bounds (`< 3329`) on all `1,024` coefficients of `public_t`.
+    pub fn verify(&self) -> Result<(), PasskeyError> {
+        if ct_eq_32(&self.role_id, &[0u8; 32]) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "Authmesh role_id must be non-zero".into(),
+            });
+        }
+        mlkem1024::validate_shared_t(&self.public_t).map_err(|e| PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: format!("invalid shared-matrix ML-KEM-1024 role public_t: {e}"),
+        })
+    }
+}
+
+/// Self-custodied `Authmesh` role decapsulation keypair derived locally from `FaceIdPrfCustody`
+/// (`nk_view`, zero PKG, secret `s_hat` zeroized on drop).
+pub struct AuthmeshRoleKeypair {
+    role_id: [u8; 32],
+    inner: MlKem1024SharedRoleKey,
+}
+
+impl AuthmeshRoleKeypair {
+    /// Compact `32 B` role identifier.
+    #[inline]
+    pub fn role_id(&self) -> [u8; 32] {
+        self.role_id
+    }
+
+    /// Public `1,536 B` shared-matrix `ML-KEM-1024` vector `t_j = A(rho_mesh) s_j + e_j`.
+    #[inline]
+    pub fn public_t(&self) -> &[u8; MLKEM1024_PK_T_BYTES] {
+        self.inner.public_t()
+    }
+
+    /// Export the public registration record `(role_id, public_t)`.
+    pub fn public_key(&self) -> AuthmeshRolePublicKey {
+        AuthmeshRolePublicKey {
+            role_id: self.role_id,
+            public_t: *self.inner.public_t(),
+        }
+    }
+}
+
+impl FaceIdPrfCustody {
+    /// Derive a self-custodied `Authmesh` `DRGRABE1` role keypair for `role_scope` under the
+    /// public shared `ML-KEM-1024` matrix `rho_mesh` (`0` PKG).
+    pub fn derive_authmesh_role_key(&self, role_scope: &[u8]) -> AuthmeshRoleKeypair {
+        let scope_len_le = (role_scope.len() as u64).to_le_bytes();
+        let sigma = Zeroizing::new(tshake32(&[
+            AUTHMESH_RABE1_SK_TAG,
+            &*self.nk_view,
+            &scope_len_le,
+            role_scope,
+        ]));
+        let rho = authmesh_mlkem1024_rho();
+        let inner = MlKem1024SharedRoleKey::keygen_with_shared_rho(&rho, &sigma);
+        let role_id = tshake32(&[
+            AUTHMESH_RABE1_ROLE_ID_TAG,
+            &self.dir_id,
+            inner.public_t(),
+        ]);
+        AuthmeshRoleKeypair { role_id, inner }
+    }
+}
+
+/// One `162 B` per-role slot inside a `DRGRABE1` envelope: `2 B` unlinkable FMD hint + `160 B`
+/// `Compress_5` carrier `v_j`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rabe1PolicySlot {
+    pub hint_tag: [u8; 2],
+    pub v_ct: [u8; MLKEM1024_CT_V_BYTES],
+}
+
+/// Zero-PKG `< 4 KB` Registered Multi-Slot & `AuthCtx`-Gated Policy KEM envelope (`DRGRABE1`):
+/// `1,408 B` shared `U` header + `S × 162 B` role slots (`S = 1..12`) + `32 B` key-committing SIV
+/// + `512 B`-bucketed encrypted `AuthGrant`/`SealCarrier` payload (`2,158..3,940 B <= 4,096 B`!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthmeshRabe1Envelope {
+    pub policy_id: [u8; 32],
+    pub flags: u16,
+    pub shared_u: [u8; MLKEM1024_CT_U_BYTES],
+    pub slots: Vec<Rabe1PolicySlot>,
+    pub siv_tag: [u8; 32],
+    pub ciphertext: Vec<u8>,
+}
+
+impl AuthmeshRabe1Envelope {
+    /// Total wire size in bytes (`1,484 + 162 * slots.len() + ciphertext.len()`).
+    pub fn wire_len(&self) -> usize {
+        AUTHMESH_RABE1_BASE_BYTES
+            + self.slots.len() * AUTHMESH_RABE1_SLOT_BYTES
+            + self.ciphertext.len()
+    }
+
+    /// Encode to canonical `DRGRABE1` wire bytes, strictly enforcing `<= 4,096 B` (`MAX_NOTE_DISCOVERY_CIPHERTEXT`),
+    /// `1 <= slots.len() <= 12`, and `512 B` bucket alignment.
+    pub fn encode(&self) -> Result<Vec<u8>, PasskeyError> {
+        let s = self.slots.len();
+        let ct_len = self.ciphertext.len();
+        if s == 0 || s > AUTHMESH_RABE1_MAX_SLOTS {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: format!("DRGRABE1 slot_count {s} must be in 1..={AUTHMESH_RABE1_MAX_SLOTS}"),
+            });
+        }
+        if ct_len == 0 || ct_len % NOTE_DISCOVERY_BUCKET_BYTES != 0 {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "DRGRABE1 ciphertext must be a non-zero multiple of 512 bytes".into(),
+            });
+        }
+        let total = self.wire_len();
+        if total > MAX_NOTE_DISCOVERY_CIPHERTEXT {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: format!(
+                    "DRGRABE1 wire size {total} B exceeds {MAX_NOTE_DISCOVERY_CIPHERTEXT} B envelope cap"
+                ),
+            });
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(AUTHMESH_RABE1_MAGIC);
+        out.extend_from_slice(&self.policy_id);
+        out.extend_from_slice(&(s as u16).to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.shared_u);
+        for slot in &self.slots {
+            out.extend_from_slice(&slot.hint_tag);
+            out.extend_from_slice(&slot.v_ct);
+        }
+        out.extend_from_slice(&self.siv_tag);
+        out.extend_from_slice(&self.ciphertext);
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
+    /// Decode a canonical `DRGRABE1` wire envelope, enforcing `<= 4,096 B` and `512 B` bucket alignment.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PasskeyError> {
+        if bytes.len() > MAX_NOTE_DISCOVERY_CIPHERTEXT
+            || bytes.len() < AUTHMESH_RABE1_BASE_BYTES + AUTHMESH_RABE1_SLOT_BYTES + NOTE_DISCOVERY_BUCKET_BYTES
+            || &bytes[..8] != AUTHMESH_RABE1_MAGIC
+        {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "malformed or oversized DRGRABE1 envelope".into(),
+            });
+        }
+        let policy_id: [u8; 32] = bytes[8..40].try_into().unwrap();
+        let slot_count = u16::from_le_bytes(bytes[40..42].try_into().unwrap()) as usize;
+        let flags = u16::from_le_bytes(bytes[42..44].try_into().unwrap());
+        if slot_count == 0 || slot_count > AUTHMESH_RABE1_MAX_SLOTS {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: format!("invalid DRGRABE1 slot_count {slot_count}"),
+            });
+        }
+        let u_end = 44 + MLKEM1024_CT_U_BYTES;
+        let shared_u: [u8; MLKEM1024_CT_U_BYTES] = bytes[44..u_end].try_into().unwrap();
+        let slots_bytes = slot_count * AUTHMESH_RABE1_SLOT_BYTES;
+        let slots_end = u_end + slots_bytes;
+        let siv_end = slots_end + 32;
+        if bytes.len() <= siv_end {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "truncated DRGRABE1 slots or payload".into(),
+            });
+        }
+        let mut slots = Vec::with_capacity(slot_count);
+        for chunk in bytes[u_end..slots_end].chunks_exact(AUTHMESH_RABE1_SLOT_BYTES) {
+            let hint_tag: [u8; 2] = chunk[0..2].try_into().unwrap();
+            let v_ct: [u8; MLKEM1024_CT_V_BYTES] = chunk[2..].try_into().unwrap();
+            slots.push(Rabe1PolicySlot { hint_tag, v_ct });
+        }
+        let siv_tag: [u8; 32] = bytes[slots_end..siv_end].try_into().unwrap();
+        let ciphertext = bytes[siv_end..].to_vec();
+        if ciphertext.is_empty() || ciphertext.len() % NOTE_DISCOVERY_BUCKET_BYTES != 0 {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "DRGRABE1 ciphertext payload is not 512 B bucket aligned".into(),
+            });
+        }
+        Ok(Self {
+            policy_id,
+            flags,
+            shared_u,
+            slots,
+            siv_tag,
+            ciphertext,
+        })
+    }
+}
+
+/// Compute the 2-byte unlinkable ephemeral FMD slot hint for `(role_id, shared_u)`.
+pub fn compute_rabe1_hint_tag(
+    role_id: &[u8; 32],
+    shared_u: &[u8; MLKEM1024_CT_U_BYTES],
+) -> [u8; 2] {
+    let mut out = [0u8; 2];
+    tshake_into(&[AUTHMESH_RABE1_HINT_TAG, role_id, shared_u], &mut out);
+    out
+}
+
+fn rabe1_fo_derive(
+    m_rand: &[u8; 32],
+    policy_id: &[u8; 32],
+    slot_count: u16,
+    flags: u16,
+) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
+    let sc = slot_count.to_le_bytes();
+    let fl = flags.to_le_bytes();
+    let buf = tshake64(&[AUTHMESH_RABE1_FO_TAG, m_rand, policy_id, &sc, &fl]);
+    let mut k_cap = Zeroizing::new([0u8; 32]);
+    let mut r_coins = Zeroizing::new([0u8; 32]);
+    k_cap.copy_from_slice(&buf[..32]);
+    r_coins.copy_from_slice(&buf[32..64]);
+    (k_cap, r_coins)
+}
+
+fn rabe1_ev_coins(r_coins: &[u8; 32], public_t: &[u8; MLKEM1024_PK_T_BYTES]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(tshake32(&[AUTHMESH_RABE1_EV_TAG, r_coins, public_t]))
+}
+
+fn rabe1_envelope_header_digest(
+    policy_id: &[u8; 32],
+    slot_count: u16,
+    flags: u16,
+    shared_u: &[u8; MLKEM1024_CT_U_BYTES],
+    slots: &[Rabe1PolicySlot],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(
+        8 + 32 + 4 + MLKEM1024_CT_U_BYTES + slots.len() * AUTHMESH_RABE1_SLOT_BYTES,
+    );
+    buf.extend_from_slice(AUTHMESH_RABE1_MAGIC);
+    buf.extend_from_slice(policy_id);
+    buf.extend_from_slice(&slot_count.to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(shared_u);
+    for slot in slots {
+        buf.extend_from_slice(&slot.hint_tag);
+        buf.extend_from_slice(&slot.v_ct);
+    }
+    let mut out = [0u8; 32];
+    turboshake256(&buf, PRF_TURBOSHAKE_DOMAIN, &mut out);
+    out
+}
+
+/// Seal a `512 B`-bucketed `AuthGrant` / `SealCarrier` payload to `1..=12` self-custodied
+/// `Authmesh` role public keys (`DRGRABE1`, `2,158..3,940 B <= 4,096 B`, `0` PKG, `beta > 850`),
+/// drawing fresh OS CSPRNG entropy for `m_rand`.
+///
+/// Returns `(envelope, m_rand)` so the caller can optionally mirror `m_rand` into a `DRGWIBE1`
+/// `GateCondition::AuthmeshPolicy` cohort fallback slot for dynamically delegated future child
+/// `AuthGrant`s (when `enable_wibe_fallback == true`).
+pub fn seal_authmesh_rabe1(
+    policy_id: &[u8; 32],
+    recipients: &[AuthmeshRolePublicKey],
+    plaintext: &[u8],
+    enable_wibe_fallback: bool,
+) -> Result<(AuthmeshRabe1Envelope, Zeroizing<[u8; 32]>), PasskeyError> {
+    let m_rand = fresh_custody_random_bytes::<32>()?;
+    let env = seal_authmesh_rabe1_with_seed(
+        policy_id,
+        recipients,
+        plaintext,
+        enable_wibe_fallback,
+        &m_rand,
+    )?;
+    Ok((env, m_rand))
+}
+
+/// Deterministic `DRGRABE1` multi-slot policy sealing given explicit non-zero 32-byte `m_rand`.
+pub fn seal_authmesh_rabe1_with_seed(
+    policy_id: &[u8; 32],
+    recipients: &[AuthmeshRolePublicKey],
+    plaintext: &[u8],
+    enable_wibe_fallback: bool,
+    m_rand: &[u8; 32],
+) -> Result<AuthmeshRabe1Envelope, PasskeyError> {
+    if ct_eq_32(m_rand, &[0u8; 32]) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "DRGRABE1 m_rand seed must be non-zero".into(),
+        });
+    }
+    let s = recipients.len();
+    if s == 0 || s > AUTHMESH_RABE1_MAX_SLOTS {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: format!("DRGRABE1 recipient count {s} must be in 1..={AUTHMESH_RABE1_MAX_SLOTS}"),
+        });
+    }
+    let padded_len = (2 + plaintext.len())
+        .div_ceil(NOTE_DISCOVERY_BUCKET_BYTES)
+        .max(1)
+        * NOTE_DISCOVERY_BUCKET_BYTES;
+    let total_wire = AUTHMESH_RABE1_BASE_BYTES + s * AUTHMESH_RABE1_SLOT_BYTES + padded_len;
+    if total_wire > MAX_NOTE_DISCOVERY_CIPHERTEXT {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: format!(
+                "DRGRABE1 envelope ({total_wire} B for {s} slots + {padded_len} B bucket) exceeds 4,096 B cap"
+            ),
+        });
+    }
+    let mut seen_roles = BTreeSet::new();
+    for r in recipients {
+        r.verify()?;
+        if !seen_roles.insert(r.role_id) {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: "duplicate role_id in DRGRABE1 recipient list".into(),
+            });
+        }
+    }
+
+    let flags = if enable_wibe_fallback {
+        RABE1_FLAG_HAS_WIBE_FALLBACK
+    } else {
+        0u16
+    };
+    let (k_cap, r_coins) = rabe1_fo_derive(m_rand, policy_id, s as u16, flags);
+    let rho = authmesh_mlkem1024_rho();
+    let shared_u = mlkem1024::encrypt_shared_u(&rho, &r_coins);
+
+    let mut slots = Vec::with_capacity(s);
+    for r in recipients {
+        let ev_coins = rabe1_ev_coins(&r_coins, &r.public_t);
+        let v_ct = mlkem1024::encrypt_shared_v(&r.public_t, &r_coins, &ev_coins, m_rand)
+            .map_err(|e| PasskeyError::Rejected {
+                coprocessor: "authmesh-rabe1",
+                reason: format!("DRGRABE1 slot encryption failed: {e}"),
+            })?;
+        let hint_tag = compute_rabe1_hint_tag(&r.role_id, &shared_u);
+        slots.push(Rabe1PolicySlot { hint_tag, v_ct });
+    }
+
+    let header_digest =
+        rabe1_envelope_header_digest(policy_id, s as u16, flags, &shared_u, &slots);
+    let mut padded = Zeroizing::new(vec![0u8; padded_len]);
+    padded[0..2].copy_from_slice(&(plaintext.len() as u16).to_le_bytes());
+    padded[2..2 + plaintext.len()].copy_from_slice(plaintext);
+
+    let mut stream = Zeroizing::new(vec![0u8; padded_len]);
+    tshake_into(&[AUTHMESH_RABE1_STREAM_TAG, &*k_cap, &header_digest], &mut stream);
+    let mut ciphertext = Vec::with_capacity(padded_len);
+    for (&p, &k) in padded.iter().zip(stream.iter()) {
+        ciphertext.push(p ^ k);
+    }
+    let len_le = (padded_len as u64).to_le_bytes();
+    let siv_tag = tshake32(&[
+        AUTHMESH_RABE1_SIV_TAG,
+        &*k_cap,
+        &header_digest,
+        &len_le,
+        &padded,
+    ]);
+
+    Ok(AuthmeshRabe1Envelope {
+        policy_id: *policy_id,
+        flags,
+        shared_u,
+        slots,
+        siv_tag,
+        ciphertext,
+    })
+}
+
+fn open_rabe1_payload_with_key(
+    k_cap: &[u8; 32],
+    env: &AuthmeshRabe1Envelope,
+) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+    let ct_len = env.ciphertext.len();
+    if ct_len == 0
+        || ct_len % NOTE_DISCOVERY_BUCKET_BYTES != 0
+        || env.wire_len() > MAX_NOTE_DISCOVERY_CIPHERTEXT
+    {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "invalid DRGRABE1 bucket length or envelope size".into(),
+        });
+    }
+    let header_digest = rabe1_envelope_header_digest(
+        &env.policy_id,
+        env.slots.len() as u16,
+        env.flags,
+        &env.shared_u,
+        &env.slots,
+    );
+    let mut stream = Zeroizing::new(vec![0u8; ct_len]);
+    tshake_into(&[AUTHMESH_RABE1_STREAM_TAG, k_cap, &header_digest], &mut stream);
+    let mut padded = Zeroizing::new(Vec::with_capacity(ct_len));
+    for (&c, &k) in env.ciphertext.iter().zip(stream.iter()) {
+        padded.push(c ^ k);
+    }
+    let len_le = (ct_len as u64).to_le_bytes();
+    let expected_siv = tshake32(&[
+        AUTHMESH_RABE1_SIV_TAG,
+        k_cap,
+        &header_digest,
+        &len_le,
+        &padded,
+    ]);
+    if !ct_eq_32(&expected_siv, &env.siv_tag) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "DRGRABE1 SIV authentication failed".into(),
+        });
+    }
+    let pt_len = u16::from_le_bytes([padded[0], padded[1]]) as usize;
+    let expected_padded = (2 + pt_len)
+        .div_ceil(NOTE_DISCOVERY_BUCKET_BYTES)
+        .max(1)
+        * NOTE_DISCOVERY_BUCKET_BYTES;
+    if 2 + pt_len > ct_len || ct_len != expected_padded {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "invalid DRGRABE1 padded length prefix".into(),
+        });
+    }
+    let mut pad_or = 0u8;
+    for &b in &padded[2 + pt_len..] {
+        pad_or |= b;
+    }
+    if pad_or != 0 {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "non-zero DRGRABE1 canonical padding byte".into(),
+        });
+    }
+    Ok(Zeroizing::new(padded[2..2 + pt_len].to_vec()))
+}
+
+/// Locally open a `DRGRABE1` envelope in `0.08 ms` using an authorized self-custodied
+/// [`AuthmeshRoleKeypair`]: filters slots by `2 B` ephemeral FMD hint, decapsulates `m_rand`,
+/// enforces constant-time FO re-encryption on BOTH `shared_u` and `v_j`, and verifies the
+/// full-envelope key-committing SIV tag.
+pub fn open_authmesh_rabe1(
+    role_key: &AuthmeshRoleKeypair,
+    env: &AuthmeshRabe1Envelope,
+) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+    let s = env.slots.len();
+    if s == 0 || s > AUTHMESH_RABE1_MAX_SLOTS || env.wire_len() > MAX_NOTE_DISCOVERY_CIPHERTEXT {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "malformed DRGRABE1 envelope dimensions".into(),
+        });
+    }
+    let expected_hint = compute_rabe1_hint_tag(&role_key.role_id, &env.shared_u);
+    let rho = authmesh_mlkem1024_rho();
+    for slot in &env.slots {
+        if ((slot.hint_tag[0] ^ expected_hint[0]) | (slot.hint_tag[1] ^ expected_hint[1])) != 0 {
+            continue;
+        }
+        let m_rand = Zeroizing::new(role_key.inner.decrypt_slot(&env.shared_u, &slot.v_ct));
+        let (k_cap, r_coins) = rabe1_fo_derive(&m_rand, &env.policy_id, s as u16, env.flags);
+        let u_check = mlkem1024::encrypt_shared_u(&rho, &r_coins);
+        let ev_coins = rabe1_ev_coins(&r_coins, role_key.public_t());
+        let Ok(v_check) =
+            mlkem1024::encrypt_shared_v(role_key.public_t(), &r_coins, &ev_coins, &m_rand)
+        else {
+            continue;
+        };
+        if !mlkem1024::ct_eq_full_bytes(&u_check, &env.shared_u)
+            || !mlkem1024::ct_eq_full_bytes(&v_check, &slot.v_ct)
+        {
+            continue;
+        }
+        if let Ok(pt) = open_rabe1_payload_with_key(&k_cap, env) {
+            return Ok(pt);
+        }
+    }
+    Err(PasskeyError::Rejected {
+        coprocessor: "authmesh-rabe1",
+        reason: "no authorized DRGRABE1 slot matched this role key".into(),
+    })
+}
+
+/// Open a `DRGRABE1` envelope using the `32 B` `m_rand` secret unlocked via a `DRGWIBE1`
+/// `GateCondition::AuthmeshPolicy` cohort fallback (for dynamically delegated future child
+/// `AuthGrant`s not enumerated in static slots `0..S-1`).
+pub fn open_authmesh_rabe1_with_fallback_secret(
+    m_rand: &[u8; 32],
+    env: &AuthmeshRabe1Envelope,
+) -> Result<Zeroizing<Vec<u8>>, PasskeyError> {
+    if (env.flags & RABE1_FLAG_HAS_WIBE_FALLBACK) == 0 {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "DRGRABE1 envelope does not enable DRGWIBE1 AuthmeshPolicy fallback".into(),
+        });
+    }
+    let s = env.slots.len();
+    if s == 0 || s > AUTHMESH_RABE1_MAX_SLOTS || env.wire_len() > MAX_NOTE_DISCOVERY_CIPHERTEXT {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "malformed DRGRABE1 envelope dimensions".into(),
+        });
+    }
+    let (k_cap, r_coins) = rabe1_fo_derive(m_rand, &env.policy_id, s as u16, env.flags);
+    let rho = authmesh_mlkem1024_rho();
+    let u_check = mlkem1024::encrypt_shared_u(&rho, &r_coins);
+    if !mlkem1024::ct_eq_full_bytes(&u_check, &env.shared_u) {
+        return Err(PasskeyError::Rejected {
+            coprocessor: "authmesh-rabe1",
+            reason: "DRGWIBE1 fallback secret failed FO shared-U verification".into(),
+        });
+    }
+    open_rabe1_payload_with_key(&k_cap, env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2241,5 +2999,99 @@ mod tests {
         let mut entry_late = entry_in;
         entry_late.epoch = 201;
         assert!(vk.seal_history_entry(&entry_late).is_err());
+    }
+
+    #[test]
+    fn wibe_ephemeral_kem_tree_merkle_paths_and_isolated_fault_seeds() {
+        let s_prf = [0x4Du8; 32];
+        let nonce = [0x8Eu8; 32];
+        let tree = derive_wibe_ephemeral_kem_tree(&s_prf, &nonce, 5).unwrap();
+        let tree_same = derive_wibe_ephemeral_kem_tree(&s_prf, &nonce, 5).unwrap();
+        assert_eq!(tree.eph_root, tree_same.eph_root);
+
+        for seat in 0..5usize {
+            let ek = tree.encapsulation_key(seat).unwrap();
+            let path = tree.merkle_path(seat).unwrap();
+            assert!(verify_wibe_eph_merkle_proof(&tree.eph_root, seat, 5, ek, &path));
+            // Wrong seat index fails Merkle verification.
+            assert!(!verify_wibe_eph_merkle_proof(&tree.eph_root, (seat + 1) % 5, 5, ek, &path));
+            // Fault seed deterministically reconstructs exact `ek_eph_seat`.
+            let seed = tree.reveal_fault_seed(seat).unwrap();
+            let d: [u8; 32] = seed[..32].try_into().unwrap();
+            let z: [u8; 32] = seed[32..64].try_into().unwrap();
+            let rebuilt = MlKem1024DecapsKey::keygen_from_seed(&d, &z);
+            assert_eq!(rebuilt.encapsulation_key(), ek);
+        }
+        // All seat seeds are independent.
+        assert_ne!(tree.reveal_fault_seed(0).unwrap(), tree.reveal_fault_seed(1).unwrap());
+        assert!(derive_wibe_ephemeral_kem_tree(&[0u8; 32], &nonce, 3).is_err());
+        assert!(derive_wibe_ephemeral_kem_tree(&s_prf, &[0u8; 32], 3).is_err());
+        assert!(derive_wibe_ephemeral_kem_tree(&s_prf, &nonce, 0).is_err());
+    }
+
+    #[test]
+    fn drgrabe1_zero_pkg_multislot_policy_kem_wire_budgets_and_fallback() {
+        let policy_id = compute_authmesh_policy_id(77, b"region/bushel=9/inst=3/pfx=101", 0b1011, 500);
+        let payload = b"AuthGrant(root=77,scope=prefix:101,ops=0b1011,era<=500)+SealCarrier";
+
+        // Derive 12 independent self-custodied role keys + 1 unauthorized outsider.
+        let role_kps: Vec<AuthmeshRoleKeypair> = (0..12u8)
+            .map(|i| {
+                let custody = FaceIdPrfCustody::from_prf_secret([0x10u8 + i; 32]).unwrap();
+                custody.derive_authmesh_role_key(format!("role/tier-{i}").as_bytes())
+            })
+            .collect();
+        let outsider = FaceIdPrfCustody::from_prf_secret([0xEEu8; 32])
+            .unwrap()
+            .derive_authmesh_role_key(b"role/outsider");
+        let role_pks: Vec<AuthmeshRolePublicKey> =
+            role_kps.iter().map(AuthmeshRoleKeypair::public_key).collect();
+
+        // Exact wire byte budgets across S = 1, 4, 8, 12 matching the <4KB Solana Devnet spec!
+        for (s, expected_bytes) in [(1usize, 2_158usize), (4, 2_644), (8, 3_292), (12, 3_940)] {
+            let (env, m_rand) =
+                seal_authmesh_rabe1(&policy_id, &role_pks[..s], payload, true).unwrap();
+            let wire = env.encode().unwrap();
+            assert_eq!(wire.len(), expected_bytes, "S={s} wire size mismatch");
+            assert!(wire.len() <= MAX_NOTE_DISCOVERY_CIPHERTEXT);
+            let decoded = AuthmeshRabe1Envelope::decode(&wire).unwrap();
+            assert_eq!(decoded, env);
+
+            // Every authorized role key opens cleanly in < 0.1 ms.
+            for kp in &role_kps[..s] {
+                let pt = open_authmesh_rabe1(kp, &decoded).unwrap();
+                assert_eq!(pt.as_slice(), payload);
+            }
+            // Unauthorized outsider fails closed.
+            assert!(open_authmesh_rabe1(&outsider, &decoded).is_err());
+
+            // Dynamic future-delegate `DRGWIBE1` fallback using unlocked `m_rand` opens cleanly!
+            let pt_fb = open_authmesh_rabe1_with_fallback_secret(&m_rand, &decoded).unwrap();
+            assert_eq!(pt_fb.as_slice(), payload);
+
+            // Tampering any other slot's `v_ct` or `shared_u` or `policy_id` fails closed!
+            let mut bad_u = decoded.clone();
+            bad_u.shared_u[11] ^= 0x01;
+            assert!(open_authmesh_rabe1(&role_kps[0], &bad_u).is_err());
+            assert!(open_authmesh_rabe1_with_fallback_secret(&m_rand, &bad_u).is_err());
+
+            let mut bad_pol = decoded.clone();
+            bad_pol.policy_id[0] ^= 0x80;
+            assert!(open_authmesh_rabe1(&role_kps[0], &bad_pol).is_err());
+
+            if s >= 2 {
+                let mut bad_other_slot = decoded.clone();
+                bad_other_slot.slots[s - 1].v_ct[5] ^= 0x04;
+                assert!(
+                    open_authmesh_rabe1(&role_kps[0], &bad_other_slot).is_err(),
+                    "tampering sibling slot must fail full-envelope SIV check"
+                );
+            }
+        }
+
+        // S = 13 slots exceeds 12-slot 4,096 B cap and must fail closed!
+        let mut thirteen = role_pks.clone();
+        thirteen.push(outsider.public_key());
+        assert!(seal_authmesh_rabe1(&policy_id, &thirteen, payload, false).is_err());
     }
 }

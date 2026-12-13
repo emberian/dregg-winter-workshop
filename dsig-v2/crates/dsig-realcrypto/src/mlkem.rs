@@ -554,14 +554,73 @@ macro_rules! mlkem_parameter_set {
         pub const DU: usize = $du;
         #[doc = concat!("Ciphertext `v` compression width `d_v` of ", $name, ".")]
         pub const DV: usize = $dv;
+        #[doc = concat!("Length of the `t_hat` public key part of an ", $name, " key (`384 k`).")]
+        pub const PK_T_BYTES: usize = 384 * K;
         #[doc = concat!("Length of an ", $name, " encapsulation (public) key in bytes (`384 k + 32`).")]
-        pub const EK_BYTES: usize = 384 * K + 32;
+        pub const EK_BYTES: usize = PK_T_BYTES + 32;
         #[doc = concat!("Length of an ", $name, " decapsulation key in bytes (`768 k + 96`).")]
         pub const DK_BYTES: usize = 768 * K + 96;
         #[doc = concat!("Length of the `u` part of an ", $name, " ciphertext (`32 d_u k`).")]
         pub const CT_U_BYTES: usize = 32 * DU * K;
+        #[doc = concat!("Length of the `v` part of an ", $name, " ciphertext (`32 d_v`).")]
+        pub const CT_V_BYTES: usize = 32 * DV;
         #[doc = concat!("Length of an ", $name, " ciphertext in bytes (`32 (d_u k + d_v)`).")]
-        pub const CT_BYTES: usize = CT_U_BYTES + 32 * DV;
+        pub const CT_BYTES: usize = CT_U_BYTES + CT_V_BYTES;
+
+        #[doc = concat!("FIPS 203 §7.2 modulus check for a shared-matrix `t_hat` vector (`384 k` bytes).")]
+        pub fn validate_shared_t(t_bytes: &[u8; PK_T_BYTES]) -> Result<(), $Error> {
+            $crate::mlkem::validate_shared_t::<K>(t_bytes)
+        }
+
+        #[doc = concat!("Constant-time fault-hardened full-length byte equality.")]
+        pub fn ct_eq_full_bytes(a: &[u8], b: &[u8]) -> bool {
+            a.len() == b.len() && bool::from($crate::mlkem::ct_eq_full(a, b))
+        }
+
+        #[doc = concat!("Self-custodied shared-matrix ", $name, " role keypair (`t_hat = A(rho) s_hat + e_hat`, zero PKG).")]
+        pub struct SharedMatrixRoleKey {
+            core: $crate::mlkem::SharedRoleCore<K>,
+            public_t: [u8; PK_T_BYTES],
+        }
+
+        impl SharedMatrixRoleKey {
+            #[doc = concat!("Derive a deterministic shared-matrix ", $name, " keypair under public matrix seed `rho` and secret seed `sigma`.")]
+            pub fn keygen_with_shared_rho(rho: &[u8; 32], sigma: &[u8; 32]) -> Self {
+                let mut public_t = [0u8; PK_T_BYTES];
+                let core = $crate::mlkem::SharedRoleCore::<K>::keygen(rho, sigma, &mut public_t);
+                Self { core, public_t }
+            }
+
+            #[doc = concat!("Public `384 k`-byte `ByteEncode_12(t_hat)` vector for registration.")]
+            #[inline]
+            pub fn public_t(&self) -> &[u8; PK_T_BYTES] {
+                &self.public_t
+            }
+
+            #[doc = concat!("Decrypt one `32 d_v`-byte slot `v` against the shared `32 d_u k`-byte header `u`.")]
+            pub fn decrypt_slot(&self, u_bytes: &[u8; CT_U_BYTES], v_bytes: &[u8; CT_V_BYTES]) -> [u8; 32] {
+                self.core.decrypt_slot::<DU, DV>(u_bytes, v_bytes)
+            }
+        }
+
+        #[doc = concat!("Compute the shared `32 d_u k`-byte compressed header `U = Compress_du(A(rho)^T r + e_u)` once across all policy slots.")]
+        pub fn encrypt_shared_u(rho: &[u8; 32], r_coins: &[u8; 32]) -> [u8; CT_U_BYTES] {
+            let mut u_out = [0u8; CT_U_BYTES];
+            $crate::mlkem::encrypt_shared_u::<K, DU>(rho, r_coins, &mut u_out);
+            u_out
+        }
+
+        #[doc = concat!("Compute one `32 d_v`-byte per-slot carrier `v_j = Compress_dv(t_j^T r + e_{v,j} + Decompress_1(m))` reusing `r_coins`.")]
+        pub fn encrypt_shared_v(
+            t_bytes: &[u8; PK_T_BYTES],
+            r_coins: &[u8; 32],
+            ev_coins: &[u8; 32],
+            message: &[u8; 32],
+        ) -> Result<[u8; CT_V_BYTES], $Error> {
+            let mut v_out = [0u8; CT_V_BYTES];
+            $crate::mlkem::encrypt_shared_v::<K, DV>(t_bytes, r_coins, ev_coins, message, &mut v_out)?;
+            Ok(v_out)
+        }
 
         #[doc = concat!("FIPS 203 §7.2 encapsulation key modulus check: every one of the `256 k` 12-bit coefficients of an ", $name, " key is `< 3329`.")]
         pub fn validate_ek(ek: &[u8; EK_BYTES]) -> Result<(), $Error> {
@@ -801,4 +860,125 @@ pub fn uniform_encapsulation_key<const K: usize>(rho: &[u8; 32], seed: &[u8; 32]
     }
     ek[POLY_BYTES * K..].copy_from_slice(rho);
     ek
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared-matrix multi-recipient K-PKE (`DRGRABE1` zero-PKG policy slots, `no_std` compatible).
+// ---------------------------------------------------------------------------------------------
+
+/// FIPS 203 §7.2 modulus check on a shared-matrix `t_hat` encoding (`384 K` bytes).
+pub(crate) fn validate_shared_t<const K: usize>(t_bytes: &[u8]) -> Result<(), MlKemError> {
+    debug_assert_eq!(t_bytes.len(), POLY_BYTES * K);
+    for i in 0..K {
+        unpack12_checked(&t_bytes[i * POLY_BYTES..(i + 1) * POLY_BYTES])
+            .ok_or(MlKemError::InvalidKey)?;
+    }
+    Ok(())
+}
+
+/// Secret half `s_hat` of a self-custodied shared-matrix role key (zeroized on drop).
+pub(crate) struct SharedRoleCore<const K: usize> {
+    s: [Poly; K],
+}
+
+impl<const K: usize> Drop for SharedRoleCore<K> {
+    fn drop(&mut self) {
+        for p in self.s.iter_mut() {
+            p.zeroize();
+        }
+    }
+}
+
+impl<const K: usize> SharedRoleCore<K> {
+    /// Generate `(s_hat, t_hat = A_hat(rho) s_hat + e_hat)` from public matrix seed `rho` and
+    /// secret seed `sigma`, packing `t_hat` into `public_t` (`384 K` bytes).
+    pub(crate) fn keygen(rho: &[u8; 32], sigma: &[u8; 32], public_t: &mut [u8]) -> Self {
+        debug_assert_eq!(public_t.len(), POLY_BYTES * K);
+        let s: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(sigma, i as u8));
+        for i in 0..K {
+            let mut t = sample_cbd2_ntt(sigma, (K + i) as u8);
+            for (j, sj) in s.iter().enumerate() {
+                accumulate(&mut t, &sample_matrix(rho, i, j), sj);
+            }
+            pack12(&t, &mut public_t[POLY_BYTES * i..POLY_BYTES * (i + 1)]);
+        }
+        Self { s }
+    }
+
+    /// Recover 32-byte message `m = Compress_1(Decompress_dv(v) - s^T Decompress_du(u))`.
+    pub(crate) fn decrypt_slot<const DU: usize, const DV: usize>(
+        &self,
+        u_bytes: &[u8],
+        v_bytes: &[u8],
+    ) -> [u8; 32] {
+        debug_assert_eq!(u_bytes.len(), 32 * DU * K);
+        debug_assert_eq!(v_bytes.len(), 32 * DV);
+        let u_stride = 32 * DU;
+        let mut dot = Poly::zero();
+        for (i, si) in self.s.iter().enumerate() {
+            let mut u = unpack_decompressed::<DU>(&u_bytes[u_stride * i..u_stride * (i + 1)]);
+            ntt(&mut u);
+            accumulate(&mut dot, si, &u);
+        }
+        inv_ntt(&mut dot);
+        let mut w = unpack_decompressed::<DV>(v_bytes);
+        for (wc, &dc) in w.0.iter_mut().zip(dot.0.iter()) {
+            *wc = fq_sub(*wc, dc);
+        }
+        let mut m = [0u8; 32];
+        pack_compressed::<1>(&w, &mut m);
+        m
+    }
+}
+
+/// Compute the shared compressed ciphertext header `U = Compress_du(A(rho)^T r + e_u)` once for
+/// all slots under shared matrix seed `rho` and encryption randomness `r_coins`.
+pub(crate) fn encrypt_shared_u<const K: usize, const DU: usize>(
+    rho: &[u8; 32],
+    r_coins: &[u8; 32],
+    u_out: &mut [u8],
+) {
+    debug_assert_eq!(u_out.len(), 32 * DU * K);
+    let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8));
+    let u_stride = 32 * DU;
+    for i in 0..K {
+        let mut u = Poly::zero();
+        for (j, yj) in y.iter().enumerate() {
+            accumulate(&mut u, &sample_matrix(rho, j, i), yj);
+        }
+        inv_ntt(&mut u);
+        let e1 = sample_cbd2(r_coins, (K + i) as u8);
+        for (uc, &ec) in u.0.iter_mut().zip(e1.0.iter()) {
+            *uc = fq_add(*uc, ec);
+        }
+        pack_compressed::<DU>(&u, &mut u_out[u_stride * i..u_stride * (i + 1)]);
+    }
+}
+
+/// Compute one `32 DV`-byte slot carrier `v_j = Compress_dv(t_j^T r + e_{v,j} + Decompress_1(m))`
+/// reusing `r_coins` with independent slot noise `ev_coins`.
+pub(crate) fn encrypt_shared_v<const K: usize, const DV: usize>(
+    t_bytes: &[u8],
+    r_coins: &[u8; 32],
+    ev_coins: &[u8; 32],
+    message: &[u8; 32],
+    v_out: &mut [u8],
+) -> Result<(), MlKemError> {
+    debug_assert_eq!(t_bytes.len(), POLY_BYTES * K);
+    debug_assert_eq!(v_out.len(), 32 * DV);
+    let y: [Poly; K] = core::array::from_fn(|i| sample_cbd2_ntt(r_coins, i as u8));
+    let mut v = Poly::zero();
+    for i in 0..K {
+        let t = unpack12_checked(&t_bytes[i * POLY_BYTES..(i + 1) * POLY_BYTES])
+            .ok_or(MlKemError::InvalidKey)?;
+        accumulate(&mut v, &t, &y[i]);
+    }
+    inv_ntt(&mut v);
+    let e2 = sample_cbd2(ev_coins, 0);
+    let m = unpack_decompressed::<1>(message);
+    for idx in 0..256 {
+        v.0[idx] = fq_add(v.0[idx], fq_add(e2.0[idx], m.0[idx]));
+    }
+    pack_compressed::<DV>(&v, v_out);
+    Ok(())
 }

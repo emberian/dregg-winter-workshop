@@ -29,7 +29,9 @@ dregg-id = { path = "../../../identity/crates/dregg-id" }
 dregg-onion = { workspace = true }
 dreggference-sdk = { path = "../dreggference-sdk" }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
+dsig-dark-coord = { workspace = true }
 dsig-field = { workspace = true, features = ["std"] }
+dsig-realcrypto = { workspace = true }
 dsig-slab = { workspace = true }
 dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", features = ["std"] }
 ed25519-dalek = "2.2"
@@ -83,5 +85,6 @@ fault-injection = []
 [dev-dependencies]
 # The crate's own tests run the compiled programs in the in-process VM and drive the fault hooks.
 dreggference-node = { path = ".", features = ["litesvm-harness", "fault-injection"] }
+dsig-lattice-pcs = { workspace = true }
 qsag-accel = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa"] }

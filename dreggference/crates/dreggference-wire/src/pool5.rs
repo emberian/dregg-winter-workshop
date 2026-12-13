@@ -1199,6 +1199,7 @@ pub const fn pool5_spend_words(depth: usize) -> usize {
 /// Witness trace words of the production depth-12 `DRGPOOL5` `2-in / 3-out` circuit (`11,992` words).
 pub const POOL5_DEPTH12_WORDS: usize = pool5_spend_words(POOL5_QUAD_DEPTH);
 
+#[cfg(feature = "alloc")]
 #[inline]
 fn carry_nonzero_mask(diff: u64) -> (u64, u64) {
     if diff == 0 {

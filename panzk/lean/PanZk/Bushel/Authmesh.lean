@@ -1,4 +1,6 @@
 import Dsig.Digest50
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.Authmesh` — who is calling, on which object, and on whose authority
 
@@ -847,4 +849,129 @@ theorem SameAuthority.sliceEnd {c c' : AuthCtx} (h : c.SameAuthority c') :
 
 end AuthCtx
 
+/-! ## `DRGRABE1` / `DRGWIBE1` Policy-Gate Binding & Non-Amplification -/
+
+/-- Canonical `Authmesh` policy gate bound into a `DRGRABE1` header (`policy_id`) and optional
+`DRGWIBE1` `GateCondition::AuthmeshPolicy` cohort fallback slot: authorizes decryption iff the
+claimant presents a live, self-bound `AuthCtx` acting for `root` on `reqTarget` covered by `scope`
+for every operation bit in `requiredOpsMask`, with `verifiedEra ≤ maxEra` and fresh unconsumed
+discharges. -/
+structure AuthmeshPolicyGate where
+  root : PrincipalId
+  scope : GrantScope
+  requiredOpsMask : BitVec 64
+  maxEra : BitVec 64
+  regionPrefixTag : Dsig.Digest50 := Dsig.Digest50.zero
+  deriving DecidableEq, Repr
+
+namespace AuthmeshPolicyGate
+
+/-- Canonical tuple of policy fields pinned into `policyId` (`DRG/AUTHMESH-POL/v1`). -/
+def policyBindingFields (gate : AuthmeshPolicyGate) :
+    PrincipalId × GrantScope × BitVec 64 × BitVec 64 × Dsig.Digest50 :=
+  (gate.root, gate.scope, gate.requiredOpsMask, gate.maxEra, gate.regionPrefixTag)
+
+theorem policyBindingFields_injective {g1 g2 : AuthmeshPolicyGate}
+    (h : g1.policyBindingFields = g2.policyBindingFields) : g1 = g2 := by
+  cases g1
+  cases g2
+  simp only [policyBindingFields, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := h
+  rfl
+
+/-- Whether `ctx` satisfies `gate` on requested target `reqTarget` against the ledger's already
+consumed discharge keys `consumed` (strictly requiring self-bound target, scope coverage, root
+authority for every required op bit, non-monotone era bound `verifiedEra ≤ maxEra`, and fresh
+non-replayed discharges). -/
+def satisfiedBy (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
+    (ctx : AuthCtx) (reqTarget : Target) : Prop :=
+  ctx.target = reqTarget ∧
+  gate.scope.covers reqTarget = true ∧
+  (∀ bit : Nat, gate.requiredOpsMask.getLsbD bit = true →
+    ctx.actsForSelf reqTarget bit = gate.root) ∧
+  ctx.verifiedEra.toNat ≤ gate.maxEra.toNat ∧
+  ∃ consumed', consumeDischarges consumed ctx.discharges = some consumed'
+
+/-- **Valid Attenuated Chain Completeness (`policyGate_satisfied_by_valid_chain`).**
+A caller holding the end of a valid attenuated chain from `gate.root` whose narrowed grant covers
+`reqTarget`, permits every bit in `gate.requiredOpsMask`, and is checked at `era ≤ gate.maxEra`
+satisfies `gate.satisfiedBy` (zero caveats case). -/
+theorem policyGate_satisfied_by_valid_chain (gate : AuthmeshPolicyGate)
+    (consumed : List DischargeKey) (hops : List AuthGrant)
+    (reqTarget : Target) (era : BitVec 64)
+    (hv : chainValid (AuthGrant.self gate.root) hops)
+    (hlive : era.toNat ≤ (chainLast (AuthGrant.self gate.root) hops).expiryEra.toNat)
+    (hScopeGate : gate.scope.covers reqTarget = true)
+    (hScopeGrant : (chainLast (AuthGrant.self gate.root) hops).scope.covers reqTarget = true)
+    (hOps : ∀ bit : Nat, gate.requiredOpsMask.getLsbD bit = true →
+      (chainLast (AuthGrant.self gate.root) hops).permits bit = true)
+    (hNoCavs : (chainLast (AuthGrant.self gate.root) hops).caveats = [])
+    (hEra : era.toNat ≤ gate.maxEra.toNat) :
+    gate.satisfiedBy consumed (AuthCtx.ofChain gate.root hops reqTarget era hv hlive) reqTarget := by
+  refine ⟨rfl, hScopeGate, ?_, hEra, ⟨consumed, ?_⟩⟩
+  · intro bit hbit
+    let ctx := AuthCtx.ofChain gate.root hops reqTarget era hv hlive
+    have hTgt : ctx.target = reqTarget := rfl
+    have hroot : ctx.grant.root = gate.root := AuthCtx.ofChain_root gate.root hops reqTarget era hv hlive
+    have hdir : ctx.direct reqTarget bit = true := by
+      simp [ctx, AuthCtx.direct, AuthCtx.applies, AuthCtx.ofChain, hScopeGrant, AuthGrant.discharged,
+        hNoCavs, hOps bit hbit]
+    rw [AuthCtx.actsForSelf_eq_actsFor ctx reqTarget bit hTgt]
+    simp [AuthCtx.actsFor, hTgt, AuthCtx.actsForOn, hdir, hroot]
+  · simp [AuthCtx.ofChain, consumeDischarges, dischargesFresh]
+
+/-- **Policy Gate Non-Amplification & Rejection Tooth (`tooth_unauthorized_ctx_cannot_satisfy_policy_gate`).**
+Any `AuthCtx` fails `gate.satisfiedBy` whenever ANY of the four security invariants is broken:
+1. There is a required op bit on which `ctx.actsForOn reqTarget bit ≠ gate.root`;
+2. `ctx.target ≠ reqTarget` (spoofed target);
+3. `gate.maxEra.toNat < ctx.verifiedEra.toNat` (non-monotone era expiry);
+4. `consumeDischarges consumed ctx.discharges = none` (replayed or duplicate `DischargeKey`). -/
+#tooth tooth_unauthorized_ctx_cannot_satisfy_policy_gate :
+    ∀ (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
+      (ctx : AuthCtx) (reqTarget : Target),
+      ((∃ bit : Nat, gate.requiredOpsMask.getLsbD bit = true ∧
+          ctx.actsForOn reqTarget bit ≠ gate.root) ∨
+       ctx.target ≠ reqTarget ∨
+       gate.maxEra.toNat < ctx.verifiedEra.toNat ∨
+       consumeDischarges consumed ctx.discharges = none) →
+      ¬ gate.satisfiedBy consumed ctx reqTarget := by
+  intro gate consumed ctx reqTarget hBad hSat
+  obtain ⟨hTgt, _, hAuth, hEra, ⟨consumed', hCons⟩⟩ := hSat
+  rcases hBad with ⟨bit, hBit, hNe⟩ | hTgtNe | hExpired | hReplay
+  · have hEq := hAuth bit hBit
+    rw [AuthCtx.actsForSelf_eq_actsFor ctx reqTarget bit hTgt] at hEq
+    unfold AuthCtx.actsFor at hEq
+    rw [hTgt] at hEq
+    exact hNe hEq
+  · exact hTgtNe hTgt
+  · omega
+  · rw [hReplay] at hCons
+    cases hCons
+
+/-- Concrete `#tooth` witness: an outsider (`caller = 2#64`) acting on its own authority cannot
+satisfy a policy gate rooted at `root = 1#64` requiring op bit `0`. -/
+#tooth tooth_outsider_cannot_unlock_authmesh_policy_gate :
+    let gate : AuthmeshPolicyGate :=
+      { root := 1#64
+        scope := .object 10#64 20#64
+        requiredOpsMask := 1#64
+        maxEra := 100#64 }
+    let target : Target := ⟨10#64, 20#64⟩
+    ¬ gate.satisfiedBy [] (AuthCtx.self 2#64 target 50#64) target := by
+  intro gate target
+  apply tooth_unauthorized_ctx_cannot_satisfy_policy_gate
+  left
+  refine ⟨0, by decide, ?_⟩
+  show (AuthCtx.self 2#64 target 50#64).actsFor 0 ≠ 1#64
+  rw [AuthCtx.self_actsFor]
+  decide
+
+end AuthmeshPolicyGate
+
 end PanZk.Bushel
+
+#assert_std_axioms
+  PanZk.Bushel.AuthmeshPolicyGate.policyBindingFields_injective
+  PanZk.Bushel.AuthmeshPolicyGate.policyGate_satisfied_by_valid_chain
+  PanZk.Bushel.AuthmeshPolicyGate.tooth_unauthorized_ctx_cannot_satisfy_policy_gate
+  PanZk.Bushel.AuthmeshPolicyGate.tooth_outsider_cannot_unlock_authmesh_policy_gate
