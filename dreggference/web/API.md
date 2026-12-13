@@ -207,3 +207,27 @@ Response:
 ```
 
 The daemon verifies strict monotonic tick progression and performs the requested inference. Return `token_output`, optional `tx_signature`, and an explicit `receipt_verified` boolean plus the `receipt` object. The UI displays a verified badge only for `receipt_verified: true` (or `receipt.verified: true`).
+
+## `POST /v1/onion/submit`
+
+Submits a gasless `Pool5JoinSplit` or `ShieldedCoReceipt` swap intent through a 3-hop `dregg-onion` (`ML-KEM-768 + Decaf448`) Sphinx/HORNET envelope carrying a single-use `180 B` `AffineSurbEnvelope` return ticket (`0` IP-to-nullifier correlation):
+
+```json
+{
+  "mode": "compact_forward_3hop",
+  "packet_wire_b64": "base64 CompactForwardPacket wire bytes"
+}
+```
+
+When `mode` is `"worker_sealed"` (exit-hop relay delivery), also supply `"tick_id"` and `"cohort_id"`. The inner `DRGON1` plaintext selects route `1` (`/v1/relay/joinsplit`) or route `2` (`/v1/intent/swap`). The settled JSON receipt is padded to the fixed reply cell width, sealed into the `180 B` `AffineSurbEnvelope`, and returned as an `AffineBackwardPacket`:
+
+```json
+{
+  "ok": true,
+  "mode": "compact_forward_3hop",
+  "surb_mode": "SingleMac180B",
+  "surb_bytes": 180,
+  "reply_packet_wire_b64": "base64 AffineBackwardPacket wire bytes",
+  "ip_correlation": "zero"
+}
+```

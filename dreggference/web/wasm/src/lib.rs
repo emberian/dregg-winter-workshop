@@ -478,3 +478,17 @@ pub unsafe extern "C" fn dw_prove_poi(ptr: *const u8, len: usize) -> i32 {
         Ok(pack(&[&proof0, &proof1]))
     })
 }
+
+/// Verify bit-exact parity between the `wasm32 +simd128` `clmul` / `BinExt` SIMD kernels and the
+/// scalar portable reference (`1` = `+simd128` active & passed, `0` = scalar build, `-1` = mismatch).
+#[unsafe(no_mangle)]
+pub extern "C" fn dw_simd128_parity_check() -> i32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if dsig_binfield::ext::wasm_simd128_parity_selfcheck() { 1 } else { -1 }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        0
+    }
+}

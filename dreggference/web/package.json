@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "bash scripts/build-wasm.sh",
+    "build:wasm": "RUSTFLAGS=\"-C target-feature=+simd128\" bash scripts/build-wasm.sh",
     "check": "tsc --noEmit"
   },
   "devDependencies": {

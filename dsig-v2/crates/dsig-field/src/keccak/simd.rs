@@ -1196,102 +1196,168 @@ unsafe fn keccak_p12_x2_neon(states: &mut [State]) {
     }
 }
 
-/// Two `Keccak-p[1600, 12]` states per `v128` (`i64x2`), the `wasm32` `simd128` counterpart of the NEON kernel.
+/// Zero-spill row-interleaved 2-way `wasm32 +simd128` `Keccak-p[1600, 12]` core operating
+/// directly on 25 `v128` (`i64x2`) lane vectors. Consumes each row's inputs before materializing
+/// the next row's `rho`/`pi`/`chi` temporaries (peak live <= 30 `v128` registers), avoiding
+/// NEON/XMM register spills inside V8/Wasmtime JITs and allowing streaming PRGs to run multiple
+/// squeeze permutations without transposing back to scalar `[u64; 25]` between blocks.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn keccak_p12_x2_wasm(states: &mut [State]) {
+#[inline]
+pub fn keccak_p12_x2_wasm_core(a: &mut [core::arch::wasm32::v128; 25]) {
     use core::arch::wasm32::*;
-    debug_assert_eq!(states.len(), 2);
 
     #[inline(always)]
     fn rol<const R: u32, const NR: u32>(v: v128) -> v128 {
         v128_or(i64x2_shl(v, R), u64x2_shr(v, NR))
     }
     #[inline(always)]
-    fn chi(a: v128, b: v128, c: v128) -> v128 {
-        v128_xor(a, v128_andnot(c, b))
+    fn chi(x: v128, y: v128, z: v128) -> v128 {
+        v128_xor(x, v128_andnot(z, y))
     }
+
+    let (
+        mut a00, mut a01, mut a02, mut a03, mut a04,
+        mut a05, mut a06, mut a07, mut a08, mut a09,
+        mut a10, mut a11, mut a12, mut a13, mut a14,
+        mut a15, mut a16, mut a17, mut a18, mut a19,
+        mut a20, mut a21, mut a22, mut a23, mut a24,
+    ) = (
+        a[0], a[1], a[2], a[3], a[4],
+        a[5], a[6], a[7], a[8], a[9],
+        a[10], a[11], a[12], a[13], a[14],
+        a[15], a[16], a[17], a[18], a[19],
+        a[20], a[21], a[22], a[23], a[24],
+    );
+
+    for &rc in &RC[12..] {
+        let c0 = v128_xor(v128_xor(v128_xor(a00, a05), v128_xor(a10, a15)), a20);
+        let c1 = v128_xor(v128_xor(v128_xor(a01, a06), v128_xor(a11, a16)), a21);
+        let c2 = v128_xor(v128_xor(v128_xor(a02, a07), v128_xor(a12, a17)), a22);
+        let c3 = v128_xor(v128_xor(v128_xor(a03, a08), v128_xor(a13, a18)), a23);
+        let c4 = v128_xor(v128_xor(v128_xor(a04, a09), v128_xor(a14, a19)), a24);
+
+        let d0 = v128_xor(c4, rol::<1, 63>(c1));
+        let d1 = v128_xor(c0, rol::<1, 63>(c2));
+        let d2 = v128_xor(c1, rol::<1, 63>(c3));
+        let d3 = v128_xor(c2, rol::<1, 63>(c4));
+        let d4 = v128_xor(c3, rol::<1, 63>(c0));
+
+        a00 = v128_xor(a00, d0);
+        a05 = v128_xor(a05, d0);
+        a10 = v128_xor(a10, d0);
+        a15 = v128_xor(a15, d0);
+        a20 = v128_xor(a20, d0);
+
+        a01 = v128_xor(a01, d1);
+        a06 = v128_xor(a06, d1);
+        a11 = v128_xor(a11, d1);
+        a16 = v128_xor(a16, d1);
+        a21 = v128_xor(a21, d1);
+
+        a02 = v128_xor(a02, d2);
+        a07 = v128_xor(a07, d2);
+        a12 = v128_xor(a12, d2);
+        a17 = v128_xor(a17, d2);
+        a22 = v128_xor(a22, d2);
+
+        a03 = v128_xor(a03, d3);
+        a08 = v128_xor(a08, d3);
+        a13 = v128_xor(a13, d3);
+        a18 = v128_xor(a18, d3);
+        a23 = v128_xor(a23, d3);
+
+        a04 = v128_xor(a04, d4);
+        a09 = v128_xor(a09, d4);
+        a14 = v128_xor(a14, d4);
+        a19 = v128_xor(a19, d4);
+        a24 = v128_xor(a24, d4);
+
+        // Row 0 consumes (a00, a06, a12, a18, a24).
+        let b0 = a00;
+        let b1 = rol::<44, 20>(a06);
+        let b2 = rol::<43, 21>(a12);
+        let b3 = rol::<21, 43>(a18);
+        let b4 = rol::<14, 50>(a24);
+        let n00 = v128_xor(chi(b0, b1, b2), u64x2_splat(rc));
+        let n01 = chi(b1, b2, b3);
+        let n02 = chi(b2, b3, b4);
+        let n03 = chi(b3, b4, b0);
+        let n04 = chi(b4, b0, b1);
+
+        // Row 1 consumes (a03, a09, a10, a16, a22).
+        let b0 = rol::<28, 36>(a03);
+        let b1 = rol::<20, 44>(a09);
+        let b2 = rol::<3, 61>(a10);
+        let b3 = rol::<45, 19>(a16);
+        let b4 = rol::<61, 3>(a22);
+        let n05 = chi(b0, b1, b2);
+        let n06 = chi(b1, b2, b3);
+        let n07 = chi(b2, b3, b4);
+        let n08 = chi(b3, b4, b0);
+        let n09 = chi(b4, b0, b1);
+
+        // Row 2 consumes (a01, a07, a13, a19, a20).
+        let b0 = rol::<1, 63>(a01);
+        let b1 = rol::<6, 58>(a07);
+        let b2 = rol::<25, 39>(a13);
+        let b3 = rol::<8, 56>(a19);
+        let b4 = rol::<18, 46>(a20);
+        let n10 = chi(b0, b1, b2);
+        let n11 = chi(b1, b2, b3);
+        let n12 = chi(b2, b3, b4);
+        let n13 = chi(b3, b4, b0);
+        let n14 = chi(b4, b0, b1);
+
+        // Row 3 consumes (a04, a05, a11, a17, a23).
+        let b0 = rol::<27, 37>(a04);
+        let b1 = rol::<36, 28>(a05);
+        let b2 = rol::<10, 54>(a11);
+        let b3 = rol::<15, 49>(a17);
+        let b4 = rol::<56, 8>(a23);
+        let n15 = chi(b0, b1, b2);
+        let n16 = chi(b1, b2, b3);
+        let n17 = chi(b2, b3, b4);
+        let n18 = chi(b3, b4, b0);
+        let n19 = chi(b4, b0, b1);
+
+        // Row 4 consumes (a02, a08, a14, a15, a21).
+        let b0 = rol::<62, 2>(a02);
+        let b1 = rol::<55, 9>(a08);
+        let b2 = rol::<39, 25>(a14);
+        let b3 = rol::<41, 23>(a15);
+        let b4 = rol::<2, 62>(a21);
+        let n20 = chi(b0, b1, b2);
+        let n21 = chi(b1, b2, b3);
+        let n22 = chi(b2, b3, b4);
+        let n23 = chi(b3, b4, b0);
+        let n24 = chi(b4, b0, b1);
+
+        (
+            a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12,
+            a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24,
+        ) = (
+            n00, n01, n02, n03, n04, n05, n06, n07, n08, n09, n10, n11, n12,
+            n13, n14, n15, n16, n17, n18, n19, n20, n21, n22, n23, n24,
+        );
+    }
+
+    *a = [
+        a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12,
+        a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24,
+    ];
+}
+
+/// Two `Keccak-p[1600, 12]` states per `v128` (`i64x2`), the `wasm32` `simd128` counterpart of the NEON kernel.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn keccak_p12_x2_wasm(states: &mut [State]) {
+    use core::arch::wasm32::*;
+    debug_assert_eq!(states.len(), 2);
 
     let mut a = [u64x2_splat(0); 25];
     for lane in 0..25 {
         a[lane] = u64x2(states[0][lane], states[1][lane]);
     }
-
-    for &rc in &RC[12..] {
-        {
-            let c0 = v128_xor(v128_xor(v128_xor(a[0], a[5]), v128_xor(a[10], a[15])), a[20]);
-            let c1 = v128_xor(v128_xor(v128_xor(a[1], a[6]), v128_xor(a[11], a[16])), a[21]);
-            let c2 = v128_xor(v128_xor(v128_xor(a[2], a[7]), v128_xor(a[12], a[17])), a[22]);
-            let c3 = v128_xor(v128_xor(v128_xor(a[3], a[8]), v128_xor(a[13], a[18])), a[23]);
-            let c4 = v128_xor(v128_xor(v128_xor(a[4], a[9]), v128_xor(a[14], a[19])), a[24]);
-
-            let d0 = v128_xor(c4, rol::<1, 63>(c1));
-            let d1 = v128_xor(c0, rol::<1, 63>(c2));
-            let d2 = v128_xor(c1, rol::<1, 63>(c3));
-            let d3 = v128_xor(c2, rol::<1, 63>(c4));
-            let d4 = v128_xor(c3, rol::<1, 63>(c0));
-
-            let b00 = v128_xor(a[0], d0);
-            let b01 = rol::<44, 20>(v128_xor(a[6], d1));
-            let b02 = rol::<43, 21>(v128_xor(a[12], d2));
-            let b03 = rol::<21, 43>(v128_xor(a[18], d3));
-            let b04 = rol::<14, 50>(v128_xor(a[24], d4));
-
-            let b05 = rol::<28, 36>(v128_xor(a[3], d3));
-            let b06 = rol::<20, 44>(v128_xor(a[9], d4));
-            let b07 = rol::<3, 61>(v128_xor(a[10], d0));
-            let b08 = rol::<45, 19>(v128_xor(a[16], d1));
-            let b09 = rol::<61, 3>(v128_xor(a[22], d2));
-
-            let b10 = rol::<1, 63>(v128_xor(a[1], d1));
-            let b11 = rol::<6, 58>(v128_xor(a[7], d2));
-            let b12 = rol::<25, 39>(v128_xor(a[13], d3));
-            let b13 = rol::<8, 56>(v128_xor(a[19], d4));
-            let b14 = rol::<18, 46>(v128_xor(a[20], d0));
-
-            let b15 = rol::<27, 37>(v128_xor(a[4], d4));
-            let b16 = rol::<36, 28>(v128_xor(a[5], d0));
-            let b17 = rol::<10, 54>(v128_xor(a[11], d1));
-            let b18 = rol::<15, 49>(v128_xor(a[17], d2));
-            let b19 = rol::<56, 8>(v128_xor(a[23], d3));
-
-            let b20 = rol::<62, 2>(v128_xor(a[2], d2));
-            let b21 = rol::<55, 9>(v128_xor(a[8], d3));
-            let b22 = rol::<39, 25>(v128_xor(a[14], d4));
-            let b23 = rol::<41, 23>(v128_xor(a[15], d0));
-            let b24 = rol::<2, 62>(v128_xor(a[21], d1));
-
-            a[0] = v128_xor(chi(b00, b01, b02), u64x2_splat(rc));
-            a[1] = chi(b01, b02, b03);
-            a[2] = chi(b02, b03, b04);
-            a[3] = chi(b03, b04, b00);
-            a[4] = chi(b04, b00, b01);
-
-            a[5] = chi(b05, b06, b07);
-            a[6] = chi(b06, b07, b08);
-            a[7] = chi(b07, b08, b09);
-            a[8] = chi(b08, b09, b05);
-            a[9] = chi(b09, b05, b06);
-
-            a[10] = chi(b10, b11, b12);
-            a[11] = chi(b11, b12, b13);
-            a[12] = chi(b12, b13, b14);
-            a[13] = chi(b13, b14, b10);
-            a[14] = chi(b14, b10, b11);
-
-            a[15] = chi(b15, b16, b17);
-            a[16] = chi(b16, b17, b18);
-            a[17] = chi(b17, b18, b19);
-            a[18] = chi(b18, b19, b15);
-            a[19] = chi(b19, b15, b16);
-
-            a[20] = chi(b20, b21, b22);
-            a[21] = chi(b21, b22, b23);
-            a[22] = chi(b22, b23, b24);
-            a[23] = chi(b23, b24, b20);
-            a[24] = chi(b24, b20, b21);
-        }
-    }
-
+    keccak_p12_x2_wasm_core(&mut a);
     for lane in 0..25 {
         states[0][lane] = u64x2_extract_lane::<0>(a[lane]);
         states[1][lane] = u64x2_extract_lane::<1>(a[lane]);
