@@ -450,10 +450,56 @@ def verify_gguf_parity(
         pt_logits = pt_out.logits[0].float().cpu().numpy()
         pt_mtp_hidden = None
         pt_mtp_logits = None
+        stateful_mtp_max_diff = 0.0
+        stateful_mtp_logits_all: Optional[np.ndarray] = None
+        stateful_mtp_chunks: Optional[List[int]] = None
         if model.mtp is not None and len(token_ids) >= 2:
             mh, ml = model.forward_mtp(ids_t, trunk_hidden=pt_out.hidden)
             pt_mtp_hidden = mh[0].float().cpu().numpy()
             pt_mtp_logits = ml[0].float().cpu().numpy()
+
+            # Multi-step stateful `trunk_kv` + `mtp_kv` parity across advancing `pos0` (prefill + incremental decode!)
+            t_len = len(token_ids)
+            if t_len >= 4:
+                # Split `t_len - 1` MTP pairs into 3 incremental chunks: prefill prefix, 1-token step, and tail!
+                c0 = max(1, (t_len - 1) // 2)
+                c1 = 1
+                c2 = (t_len - 1) - c0 - c1
+                chunks = [c for c in (c0, c1, c2) if c > 0]
+                stateful_mtp_chunks = chunks
+
+                # First verify stateful trunk matches batched trunk
+                st = model.new_state(batch_size=1, device=ids_t.device)
+                trunk_chunks = [c0, 1, t_len - c0 - 1]
+                st_hids: List[torch.Tensor] = []
+                off = 0
+                for clen in trunk_chunks:
+                    if clen <= 0:
+                        continue
+                    so, _ = model.forward_stateful(ids_t[:, off : off + clen], st)
+                    st_hids.append(so.hidden)
+                    off += clen
+                st_hid_full = torch.cat(st_hids, dim=1)
+                stateful_trunk_diff = float((st_hid_full - pt_out.hidden).abs().max().item())
+
+                # Now step `mtp_kv` incrementally with exact advancing `pos0` and verified trunk hidden states!
+                mtp_kv = None
+                mtp_pos0 = 0
+                st_mtp_logits_parts: List[torch.Tensor] = []
+                for clen in chunks:
+                    next_ids = ids_t[:, mtp_pos0 + 1 : mtp_pos0 + 1 + clen]
+                    hid_prev = st_hid_full[:, mtp_pos0 : mtp_pos0 + clen, :]
+                    _, step_ml, mtp_kv = model.forward_mtp_stateful(
+                        next_ids, hid_prev, mtp_kv=mtp_kv, pos0=mtp_pos0
+                    )
+                    st_mtp_logits_parts.append(step_ml)
+                    mtp_pos0 += clen
+                st_mtp_logits = torch.cat(st_mtp_logits_parts, dim=1)[0].float().cpu().numpy()
+                stateful_mtp_logits_all = st_mtp_logits
+                stateful_mtp_max_diff = max(
+                    stateful_trunk_diff,
+                    float(np.max(np.abs(st_mtp_logits - pt_mtp_logits))),
+                )
 
     ref = reference_forward_numpy(ckpt, token_ids)
     hidden_max_diff = float(np.max(np.abs(pt_hidden - ref["hidden"])))
@@ -478,7 +524,13 @@ def verify_gguf_parity(
                     chunked_pr_max_diff = max(chunked_pr_max_diff, diff)
                     break
 
-    max_diff = max(hidden_max_diff, logits_max_diff, mtp_logits_max_diff, chunked_pr_max_diff)
+    max_diff = max(
+        hidden_max_diff,
+        logits_max_diff,
+        mtp_logits_max_diff,
+        stateful_mtp_max_diff,
+        chunked_pr_max_diff,
+    )
     passed = max_diff < tol
 
     report: Dict[str, Any] = {
@@ -489,6 +541,7 @@ def verify_gguf_parity(
         "hidden_max_abs_diff": hidden_max_diff,
         "logits_max_abs_diff": logits_max_diff,
         "mtp_logits_max_abs_diff": mtp_logits_max_diff,
+        "stateful_mtp_max_abs_diff": stateful_mtp_max_diff,
         "chunked_pr_max_abs_diff": chunked_pr_max_diff,
         "max_abs_diff": max_diff,
         "passed": passed,
@@ -503,6 +556,10 @@ def verify_gguf_parity(
             "expected_logits_last": pt_logits[-1].tolist(),
             "expected_logits_all": pt_logits.tolist(),
             "expected_mtp_logits_last": pt_mtp_logits[-1].tolist() if pt_mtp_logits is not None else None,
+            "stateful_mtp_chunks": stateful_mtp_chunks,
+            "expected_stateful_mtp_logits_all": (
+                stateful_mtp_logits_all.tolist() if stateful_mtp_logits_all is not None else None
+            ),
         }
         Path(golden_json_out).write_text(json.dumps(golden, indent=2) + "\n", encoding="utf-8")
         report["golden_json"] = str(Path(golden_json_out).resolve())

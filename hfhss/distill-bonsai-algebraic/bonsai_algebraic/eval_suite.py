@@ -88,10 +88,12 @@ def evaluate_model(
     total_mtp_tokens = 0
 
     for batch in eval_batches:
-        ids = batch.to(device)
+        raw_ids = batch.input_ids if hasattr(batch, "input_ids") else batch
+        raw_doc_ids = batch.doc_ids.to(device) if (hasattr(batch, "doc_ids") and batch.doc_ids is not None) else None
+        ids = raw_ids.to(device)
         if ids.shape[1] < 2:
             continue
-        out = model(ids, compute_radial_loss=False)
+        out = model(ids, compute_radial_loss=False, doc_ids=raw_doc_ids)
         logits = out.logits[:, :-1, :].float()  # [B, T-1, V]
         targets = ids[:, 1:]  # [B, T-1]
         v_sz = logits.shape[-1]
@@ -104,7 +106,7 @@ def evaluate_model(
         total_tokens += ntok
 
         if teacher is not None:
-            t_out = teacher(ids, compute_radial_loss=False)
+            t_out = teacher(ids, compute_radial_loss=False, doc_ids=raw_doc_ids)
             t_logits = t_out.logits[:, :-1, :].float()
             t_probs = F.softmax(t_logits / temperature, dim=-1)
             s_log_probs = F.log_softmax(logits / temperature, dim=-1)
@@ -114,7 +116,7 @@ def evaluate_model(
             total_agree += int((preds == t_preds).sum().item())
 
         if model.mtp is not None and ids.shape[1] >= 3:
-            _, mtp_logits = model.forward_mtp(ids, trunk_hidden=out.hidden)
+            _, mtp_logits = model.forward_mtp(ids, trunk_hidden=out.hidden, doc_ids=raw_doc_ids)
             # `mtp_logits[:, t]` predicts position `t + 2`, corresponding to `out.logits[:, t + 1]`
             mtp_pred = mtp_logits[:, :-1, :].argmax(dim=-1)
             trunk_pred_t2 = out.logits[:, 1:-1, :].argmax(dim=-1)
@@ -152,15 +154,25 @@ def greedy_generate(
     prompt_ids: Sequence[int],
     max_new_tokens: int = 16,
 ) -> List[int]:
-    """Deterministic greedy generation (`[prompt || generated]`)."""
+    """Stateful incremental greedy generation (`[prompt || generated]`, O(P + N) with persistent trunk KV/state)."""
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     seq = list(int(t) for t in prompt_ids)
-    for _ in range(max_new_tokens):
-        inp = torch.tensor([seq], dtype=torch.long, device=device)
-        out = model(inp, compute_radial_loss=False)
-        nxt = int(out.logits[0, -1, :].argmax().item())
+    if max_new_tokens <= 0:
+        if was_training:
+            model.train()
+        return seq
+
+    state = model.new_state(batch_size=1, device=device)
+    inp = torch.tensor([seq], dtype=torch.long, device=device)
+    out, _ = model.forward_stateful(inp, state)
+    nxt = int(out.logits[0, -1, :].argmax().item())
+    seq.append(nxt)
+    for _ in range(max_new_tokens - 1):
+        step_in = torch.tensor([[nxt]], dtype=torch.long, device=device)
+        step_out, _ = model.forward_stateful(step_in, state)
+        nxt = int(step_out.logits[0, -1, :].argmax().item())
         seq.append(nxt)
     if was_training:
         model.train()
@@ -174,10 +186,22 @@ def speculative_generate_mtp(
     max_new_tokens: int = 16,
     draft_k: int = 2,
 ) -> Tuple[List[int], Dict[str, float]]:
-    """Exact greedy speculative decoding with `blk.{L}` MTP draft head (provably lossless vs `greedy_generate`)."""
-    if model.mtp is None:
+    """Exact stateful greedy speculative decoding with `blk.{L}` MTP draft head (provably lossless vs `greedy_generate`).
+
+    Maintains persistent `trunk_state` and canonical `mtp_kv` caches at exact advancing `pos0` (matching Rust
+    `AlgebraicBonsaiModel::forward_tokens` / `forward_mtp`), committing strictly verified trunk hidden states
+    into `mtp.hnorm` and rolling back rejected trunk draft tokens in O(1) without prompt re-prefills.
+    """
+    if model.mtp is None or max_new_tokens <= 0 or draft_k <= 0:
         seq = greedy_generate(model, prompt_ids, max_new_tokens=max_new_tokens)
-        return seq, {"trunk_passes": float(max_new_tokens), "accepted_drafts": 0.0, "speedup": 1.0}
+        return seq, {
+            "trunk_passes": float(max(0, max_new_tokens)),
+            "drafted_total": 0.0,
+            "accepted_drafts": 0.0,
+            "accept_rate": 0.0,
+            "tokens_per_trunk_pass": 1.0,
+            "mtp_kv_len": 0.0,
+        }
 
     was_training = model.training
     model.eval()
@@ -188,56 +212,104 @@ def speculative_generate_mtp(
     drafted_total = 0
     accepted_drafts = 0
 
-    # Initial prefill pass
+    # 1. Initial stateful trunk prefill (`pos = 0..P`)
+    trunk_state = model.new_state(batch_size=1, device=device)
     inp = torch.tensor([seq], dtype=torch.long, device=device)
-    out = model(inp, compute_radial_loss=False)
+    out, _ = model.forward_stateful(inp, trunk_state)
     trunk_passes += 1
     t1 = int(out.logits[0, -1, :].argmax().item())
-    last_hidden = out.hidden[:, -1:, :]  # [1, 1, D]
     seq.append(t1)
 
+    if len(seq) >= target_len:
+        if was_training:
+            model.train()
+        return seq[:target_len], {
+            "trunk_passes": float(trunk_passes),
+            "drafted_total": 0.0,
+            "accepted_drafts": 0.0,
+            "accept_rate": 0.0,
+            "tokens_per_trunk_pass": float((len(seq) - len(prompt_ids)) / max(1, trunk_passes)),
+            "mtp_kv_len": 0.0,
+        }
+
+    # 2. Prefill canonical `mtp_kv` at `pos0 = 0` strictly from verified trunk hidden states `out.hidden` (`h_0..h_{P-1}`)
+    #    paired with verified tokens `seq[1:]` (`p_1..p_{P-1}, t_1`) -> `mtp_kv.seq_len == P == trunk_state.pos`!
+    mtp_prefill_next = torch.tensor([seq[1:]], dtype=torch.long, device=device)
+    mtp_hid, mtp_logits, mtp_kv = model.forward_mtp_stateful(
+        mtp_prefill_next, out.hidden, mtp_kv=None, pos0=0
+    )
+    next_draft_0 = int(mtp_logits[0, -1, :].argmax().item())
+    next_mtp_hid = mtp_hid[:, -1:, :]
+
     while len(seq) < target_len:
-        # Draft up to `draft_k` tokens autoregressively via 1-layer MTP head!
-        draft_tokens: List[int] = []
-        cur_tok = seq[-1]
-        cur_hid = last_hidden
         max_draft = min(draft_k, target_len - len(seq))
-        for _ in range(max_draft):
-            emb = model.embed_tokens(torch.tensor([[cur_tok]], dtype=torch.long, device=device))
-            mtp_hid, mtp_logits = model.mtp(emb, cur_hid, model.project_lm_head, pos0=0)
-            cand = int(mtp_logits[0, -1, :].argmax().item())
-            draft_tokens.append(cand)
-            cur_tok = cand
-            cur_hid = mtp_hid
+        # First draft token comes directly from verified trunk hidden state + full canonical `mtp_kv`!
+        draft_tokens: List[int] = [next_draft_0]
+
+        # For multi-token speculative lookahead (`draft_k > 1`), advance a tentative clone of `mtp_kv` at exact `pos0`
+        # (never `kv_cache=None, pos0=0`!) and discard tentative KV entries upon trunk verification.
+        if max_draft > 1:
+            draft_kv = (mtp_kv[0].clone(), mtp_kv[1].clone())
+            draft_pos = int(draft_kv[0].shape[1])
+            cur_tok = next_draft_0
+            cur_hid = next_mtp_hid
+            for _ in range(1, max_draft):
+                tok_t = torch.tensor([[cur_tok]], dtype=torch.long, device=device)
+                cur_hid, d_logits, draft_kv = model.forward_mtp_stateful(
+                    tok_t, cur_hid, mtp_kv=draft_kv, pos0=draft_pos
+                )
+                draft_pos += 1
+                cand = int(d_logits[0, -1, :].argmax().item())
+                draft_tokens.append(cand)
+                cur_tok = cand
 
         drafted_total += len(draft_tokens)
-        verify_seq = seq + draft_tokens
-        v_inp = torch.tensor([verify_seq], dtype=torch.long, device=device)
-        v_out = model(v_inp, compute_radial_loss=False)
+
+        # 3. Verify `[pending_tok, d_0, ..., d_{k-1}]` in ONE incremental stateful trunk pass (no prompt re-prefill!)
+        pos_before = trunk_state.pos
+        verify_tokens = [seq[-1]] + draft_tokens
+        v_inp = torch.tensor([verify_tokens], dtype=torch.long, device=device)
+        v_out, snaps = model.forward_stateful(v_inp, trunk_state, save_step_snapshots=True)
+        assert snaps is not None
         trunk_passes += 1
 
-        # Verify each draft token `draft_tokens[j]` against `v_out.logits[0, base + j]`
-        base = len(seq) - 1
+        emitted_next: List[int] = []
         all_accepted = True
         for j, cand in enumerate(draft_tokens):
-            true_tok = int(v_out.logits[0, base + j, :].argmax().item())
+            true_tok = int(v_out.logits[0, j, :].argmax().item())
             if cand == true_tok:
                 seq.append(cand)
+                emitted_next.append(cand)
                 accepted_drafts += 1
-                last_hidden = v_out.hidden[:, base + j + 1 : base + j + 2, :]
                 if len(seq) >= target_len:
                     all_accepted = False
                     break
             else:
                 seq.append(true_tok)
-                last_hidden = v_out.hidden[:, base + j + 1 : base + j + 2, :]
+                emitted_next.append(true_tok)
                 all_accepted = False
                 break
 
         if all_accepted and len(seq) < target_len:
-            bonus = int(v_out.logits[0, -1, :].argmax().item())
+            bonus = int(v_out.logits[0, len(draft_tokens), :].argmax().item())
             seq.append(bonus)
-            last_hidden = v_out.hidden[:, -1:, :]
+            emitted_next.append(bonus)
+
+        # Roll back trunk state to the exact accepted prefix and commit strictly verified trunk hidden states into `mtp_kv`
+        if len(seq) < target_len:
+            keep_count = len(emitted_next)
+            if keep_count < len(verify_tokens):
+                model.rollback_state_from_snapshots(
+                    trunk_state, snaps, pos_before=pos_before, keep_count=keep_count
+                )
+            commit_pos0 = int(mtp_kv[0].shape[1])
+            commit_next = torch.tensor([emitted_next], dtype=torch.long, device=device)
+            commit_hid = v_out.hidden[:, :keep_count, :]
+            mtp_hid, mtp_logits, mtp_kv = model.forward_mtp_stateful(
+                commit_next, commit_hid, mtp_kv=mtp_kv, pos0=commit_pos0
+            )
+            next_draft_0 = int(mtp_logits[0, -1, :].argmax().item())
+            next_mtp_hid = mtp_hid[:, -1:, :]
 
     if was_training:
         model.train()
@@ -248,6 +320,7 @@ def speculative_generate_mtp(
         "accepted_drafts": float(accepted_drafts),
         "accept_rate": float(accepted_drafts / max(1, drafted_total)),
         "tokens_per_trunk_pass": float(gen_count / max(1, trunk_passes)),
+        "mtp_kv_len": float(mtp_kv[0].shape[1]),
     }
     return seq[:target_len], stats
 

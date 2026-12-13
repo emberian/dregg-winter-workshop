@@ -78,7 +78,7 @@ print("Downloaded:", p)
 python3 -m bonsai_algebraic.verify_parity
 
 # 2. Real 24-layer Ternary-Bonsai-2-2B GGUF load + forward sanity check:
-python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf --skip-rust
+python3 -m bonsai_algebraic.verify_parity --gguf ./weights/Ternary-Bonsai-2-2B-PTQ1_0.gguf
 ```
 
 ### Step 3 — Launch the 3-Stage Trajectory Distillation
@@ -112,7 +112,7 @@ If homelab agents/models are exploring hyperparameter & architectural ablations 
 1. **Gate 1 — Stage 1 `TaperNorm` + `BilinearGLU` Isolate (`stage1-tapernorm-bilinear.ptq1_0.gguf`):**
    - Check `fold_max_abs_diff < 1e-5` (verifying lossless absorption of $(1-g)c^\star \tilde{\gamma}$ and $0.5 = 2^{-1}$ into `PTQ1_0` FP16 scales + `IdentityScale`).
    - Check teacher-vs-student top-1 next-token agreement & KL on held-out multi-turn tool-call and `<think>` coding prompts (`eval_suite.py`).
-   - **Ablation A (3 vs. 6 Scale-Anchor Barriers):** If 3 barriers (`[7, 15, 23]`) show activation norm drift $> 2.5\times$ across 8-layer polynomial spans on 2,048-token `<think>` chains, test 6 barriers (`[3, 7, 11, 15, 19, 23]`, `anchor_interval = 4` in `config.py`) — 6 barriers still cut `RMSNorm` count by **87.5%** (`48 -> 6`)!
+   - **Ablation A (3 vs. 6 Scale-Anchor Barriers via `--anchor-cadence {4,8}`):** An 8-layer span (`--anchor-cadence 8`, `[7, 15, 23]`, 45/48 norms folded) composes 6 `PowerRetentionP2 + BilinearGLU` blocks ($\deg 12$) and 2 `BpMaxP4 + BilinearGLU` blocks ($\deg 20$) for total polynomial degree $12^6 \times 20^2 = 1.19 \times 10^9$ (34 multiplicative levels). Passing **`--anchor-cadence 4`** sets 6 barriers (`[3, 7, 11, 15, 19, 23]`, still cutting `RMSNorm` count by **87.5%**, `48 -> 6`) and bounds every inter-anchor span to `3` retention + `1` attention blocks (polynomial degree $\le 12^3 \times 20 = 34{,}560$, **15 multiplicative levels**), fitting comfortably within zero-bootstrap leveled FHE and fixed-point RNS modulus budgets!
 2. **Gate 2 — Stage 2 `ChunkedPowerRetentionP2 (W=32)` + `BPMax (p=4)` (`stage2-algebraic3.ptq1_0.gguf`):**
    - Test generation quality **across 32-token chunk boundaries** (tokens `30..36`, `62..68`, `126..132`) on multi-turn `bash`/`file_editor` trajectories to confirm read-only symmetric-power state rollover $S_{nW} \to S_{(n+1)W}$ introduces zero boundary glitches.
    - **Ablation B (`bpmax_shift_c` & `chunk_size`):** Compare `--bpmax-shift-c 4.0` vs `6.0` and `--chunk-size 32` vs `16` on long-context associative recall (e.g. retrieving a commit hash or variable name from turn 1 at turn 6).

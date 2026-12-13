@@ -450,6 +450,11 @@ impl BonsaiConfig {
         self.linear_num_value_heads * self.linear_head_dim * self.linear_head_dim
     }
 
+    /// Compute 0-homogeneous scale-anchor barrier layer indices for a given cadence (`4` -> `[3,7,11,15,19,23]`, `8` -> `[7,15,23]` on 24L `2B`).
+    pub fn anchor_barriers_with_cadence(&self, anchor_cadence: usize) -> Vec<usize> {
+        AlgebraicProfile::anchor_barriers_for_cadence(self.num_layers, anchor_cadence)
+    }
+
     /// Sanity-check all divisibility and head-ratio invariants.
     pub fn validate(&self) -> Result<(), String> {
         if !self.hadamard_block.is_power_of_two() || self.hadamard_block < 2 {
@@ -540,6 +545,8 @@ pub struct AlgebraicProfile {
     pub ffn_mode: FfnMode,
     pub norm_policy: NormPolicy,
     pub chunk_size: usize,
+    #[serde(default)]
+    pub anchor_cadence: Option<usize>,
     pub bpmax_shift_c: f64,
     pub bpmax_rd: Vec<f32>,
     pub mtp_attn_mode: MixerMode,
@@ -559,12 +566,28 @@ impl AlgebraicProfile {
             ffn_mode: FfnMode::SwiGlu,
             norm_policy: NormPolicy::AllRmsNorm,
             chunk_size: 32,
+            anchor_cadence: None,
             bpmax_shift_c: 4.0,
             bpmax_rd: vec![16.0; n_full * cfg.num_attention_heads],
             mtp_attn_mode: MixerMode::SoftmaxGqa,
             mtp_ffn_mode: FfnMode::SwiGlu,
             mtp_bpmax_rd: None,
         }
+    }
+
+    /// Compute 0-homogeneous scale-anchor barrier layer indices for an explicit cadence (`4` -> 6 anchors `[3,7,11,15,19,23]`
+    /// bounding each inter-anchor polynomial span to degree `34,560` / 15 multiplicative levels on 24L `2B`;
+    /// `8` -> 3 anchors `[7,15,23]`).
+    pub fn anchor_barriers_for_cadence(num_layers: usize, anchor_cadence: usize) -> Vec<usize> {
+        let step = anchor_cadence.max(1);
+        if num_layers == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<usize> = ((step - 1)..num_layers).step_by(step).collect();
+        if out.last().copied() != Some(num_layers - 1) {
+            out.push(num_layers - 1);
+        }
+        out
     }
 
     /// Default 0-homogeneous scale-anchor barrier layers (`[7, 15, 23]` on 24L `2B`, `[7, 15, ..., 63]` on 64L `27B`).
@@ -581,17 +604,14 @@ impl AlgebraicProfile {
             return if first == last { vec![last] } else { vec![first, last] };
         }
         let step = (num_layers / 3).max(1);
-        let mut out: Vec<usize> = ((step - 1)..num_layers).step_by(step).collect();
-        if out.last().copied() != Some(num_layers - 1) {
-            out.push(num_layers - 1);
-        }
-        out
+        Self::anchor_barriers_for_cadence(num_layers, step)
     }
 
-    /// Canonical `Bonsai-2B-Algebraic3` profile (`ChunkedPowerRetentionP2(W=32)`, `BpMaxP4`, `BilinearGlu`, 45/48 folded norms).
-    pub fn bonsai_2b_algebraic3() -> Self {
+    /// Canonical `Bonsai-2B-Algebraic3` profile with configurable anchor cadence (`4` -> `[3,7,11,15,19,23]` 6-anchor / 42 folded norms,
+    /// `8` -> `[7,15,23]` 3-anchor / 45 folded norms).
+    pub fn bonsai_2b_algebraic3_with_cadence(anchor_cadence: usize) -> Self {
         let cfg = BonsaiConfig::bonsai_2b_with_mtp();
-        let anchors = Self::default_anchor_barriers(cfg.num_layers);
+        let anchors = Self::anchor_barriers_for_cadence(cfg.num_layers, anchor_cadence);
         let attn_norm_modes = vec![NormMode::IdentityScale; cfg.num_layers];
         let post_norm_modes = (0..cfg.num_layers)
             .map(|l| if anchors.contains(&l) { NormMode::RmsNorm } else { NormMode::IdentityScale })
@@ -608,12 +628,18 @@ impl AlgebraicProfile {
                 post_norm_modes,
             },
             chunk_size: 32,
+            anchor_cadence: Some(anchor_cadence),
             bpmax_shift_c: 4.0,
             bpmax_rd: vec![64.0; cfg.num_full_attention_layers() * cfg.num_attention_heads],
             mtp_attn_mode: MixerMode::BpMaxP4 { shift_c: 4.0 },
             mtp_ffn_mode: FfnMode::BilinearGlu,
             mtp_bpmax_rd: Some(vec![64.0; cfg.num_attention_heads]),
         }
+    }
+
+    /// Canonical `Bonsai-2B-Algebraic3` profile (`ChunkedPowerRetentionP2(W=32)`, `BpMaxP4`, `BilinearGlu`, cadence 8 / 45 of 48 folded norms).
+    pub fn bonsai_2b_algebraic3() -> Self {
+        Self::bonsai_2b_algebraic3_with_cadence(8)
     }
 
     pub fn attn_norm_mode(&self, layer: usize) -> NormMode {

@@ -181,6 +181,7 @@ class AlgebraicProfile:
     ffn_mode: FfnMode = FfnMode.SWIGLU
     norm_policy: NormPolicyKind = NormPolicyKind.ALL_RMSNORM
     chunk_size: int = 32
+    anchor_cadence: Optional[int] = None
     anchor_barriers: List[int] = field(default_factory=list)
     attn_norm_modes: List[NormMode] = field(default_factory=list)
     post_norm_modes: List[NormMode] = field(default_factory=list)
@@ -205,8 +206,22 @@ class AlgebraicProfile:
         )
 
     @classmethod
-    def default_anchor_barriers(cls, num_layers: int) -> List[int]:
-        """Default 0-homogeneous scale-anchor barrier indices (`[7, 15, 23]` on 24L Bonsai-2B)."""
+    def anchor_barriers_for_cadence(cls, num_layers: int, anchor_cadence: int) -> List[int]:
+        """Compute 0-homogeneous scale-anchor barrier layer indices for a given cadence (e.g. `4` -> `[3,7,11,15,19,23]`, `8` -> `[7,15,23]` on 24L 2B)."""
+        if anchor_cadence < 1:
+            raise ValueError(f"anchor_cadence must be >= 1, got {anchor_cadence}")
+        if num_layers <= 0:
+            return []
+        barriers = [i for i in range(anchor_cadence - 1, num_layers, anchor_cadence)]
+        if not barriers or barriers[-1] != num_layers - 1:
+            barriers.append(num_layers - 1)
+        return sorted(set(barriers))
+
+    @classmethod
+    def default_anchor_barriers(cls, num_layers: int, anchor_cadence: Optional[int] = None) -> List[int]:
+        """Default 0-homogeneous scale-anchor barrier indices (`[7, 15, 23]` for cadence 8, `[3, 7, 11, 15, 19, 23]` for cadence 4 on 24L Bonsai-2B)."""
+        if anchor_cadence is not None:
+            return cls.anchor_barriers_for_cadence(num_layers, anchor_cadence)
         if num_layers == 24:
             return [7, 15, 23]
         if num_layers == 64:
@@ -224,9 +239,18 @@ class AlgebraicProfile:
         num_layers: int,
         anchor_barriers: Optional[Sequence[int]] = None,
         folded_mode: NormMode = NormMode.IDENTITY_SCALE,
+        anchor_cadence: Optional[int] = None,
     ) -> None:
-        """Configure 45-of-48 internal norm folding on 24L Bonsai-2B (keeping 3 periodic 0-homogeneous RMSNorm barriers)."""
-        anchors = sorted(set(anchor_barriers if anchor_barriers is not None else self.default_anchor_barriers(num_layers)))
+        """Configure periodic 0-homogeneous RMSNorm barriers (`45/48` folded at cadence 8 or `42/48` folded at cadence 4 on 24L Bonsai-2B)."""
+        if anchor_cadence is not None:
+            self.anchor_cadence = int(anchor_cadence)
+        anchors = sorted(
+            set(
+                anchor_barriers
+                if anchor_barriers is not None
+                else self.default_anchor_barriers(num_layers, anchor_cadence=anchor_cadence)
+            )
+        )
         self.norm_policy = NormPolicyKind.PERIODIC_ANCHORS
         self.anchor_barriers = [int(a) for a in anchors if 0 <= int(a) < num_layers]
         anchor_set = set(self.anchor_barriers)
@@ -263,6 +287,7 @@ class BonsaiAlgebraicConfig:
     mtp: Optional[MtpHeadConfig] = None
     hadamard: PrismHadamardConfig = field(default_factory=PrismHadamardConfig)
     algebraic: AlgebraicProfile = field(default_factory=AlgebraicProfile)
+    anchor_cadence: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not self.algebraic.attn_norm_modes:
@@ -271,6 +296,14 @@ class BonsaiAlgebraicConfig:
                 self.num_full_attention_layers,
                 self.num_attention_heads,
             )
+        if self.anchor_cadence is not None and self.algebraic.anchor_cadence is None:
+            self.algebraic.anchor_cadence = int(self.anchor_cadence)
+        elif self.anchor_cadence is None and self.algebraic.anchor_cadence is not None:
+            self.anchor_cadence = int(self.algebraic.anchor_cadence)
+
+    def anchor_barriers_for_cadence(self, anchor_cadence: Optional[int] = None) -> List[int]:
+        cad = anchor_cadence if anchor_cadence is not None else self.anchor_cadence
+        return AlgebraicProfile.default_anchor_barriers(self.num_layers, anchor_cadence=cad)
 
     @classmethod
     def bonsai_2b(cls, with_mtp: bool = False) -> "BonsaiAlgebraicConfig":
