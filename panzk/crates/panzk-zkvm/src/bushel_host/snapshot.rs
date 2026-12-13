@@ -430,8 +430,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             }
         }
         count(&mut out, self.anchors.len());
-        for (bushel, slot) in &self.anchors {
-            put_u64(&mut out, *bushel);
+        for (&(bushel, instance), slot) in &self.anchors {
+            put_u64(&mut out, bushel);
+            put_u64(&mut out, instance);
+            put_domain(&mut out, &slot.domain);
             put_u64(&mut out, slot.epoch);
             out.push(u8::from(slot.frozen_to.is_some()));
             if let Some(domain) = &slot.frozen_to {
@@ -615,10 +617,12 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
                 return Err(SpinedError::Malformed("duplicate off-spine hold"));
             }
         }
-        let n = get_count(&mut d, 17)?;
+        let n = get_count(&mut d, 26)?;
         out.anchors.clear();
         for _ in 0..n {
             let bushel = d.u64()?;
+            let instance = d.u64()?;
+            let domain = get_domain(&mut d)?;
             let epoch = d.u64()?;
             let frozen_to = if d.flag()? {
                 Some(get_domain(&mut d)?)
@@ -627,10 +631,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             };
             if out
                 .anchors
-                .insert(bushel, AnchorSlot { epoch, frozen_to })
+                .insert((bushel, instance), AnchorSlot { domain, epoch, frozen_to })
                 .is_some()
             {
-                return Err(SpinedError::Malformed("duplicate bushel anchor"));
+                return Err(SpinedError::Malformed("duplicate cell anchor"));
             }
         }
 

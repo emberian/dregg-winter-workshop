@@ -444,11 +444,41 @@ pub(crate) fn get_table(d: &mut Dec<'_>) -> Result<Vec<MethodEntry>, SpinedError
     Ok(table)
 }
 
+fn put_cert_grade(out: &mut Vec<u8>, g: &crate::bushel_host::CertGrade) {
+    match *g {
+        crate::bushel_host::CertGrade::ImmediateZk => out.push(0),
+        crate::bushel_host::CertGrade::OptimisticWindow { min_bond, window_slots } => {
+            out.push(1);
+            put_u64(out, min_bond);
+            put_u64(out, window_slots);
+        }
+    }
+}
+
+fn get_cert_grade(d: &mut Dec<'_>) -> Result<crate::bushel_host::CertGrade, SpinedError> {
+    match d.u8()? {
+        0 => Ok(crate::bushel_host::CertGrade::ImmediateZk),
+        1 => Ok(crate::bushel_host::CertGrade::OptimisticWindow {
+            min_bond: d.u64()?,
+            window_slots: d.u64()?,
+        }),
+        _ => Err(SpinedError::Malformed("cert grade tag")),
+    }
+}
+
 pub(crate) fn put_meta_state(out: &mut Vec<u8>, m: &MetaState) {
     out.extend_from_slice(&m.vk);
     out.extend_from_slice(&m.floor_spec);
     put_u64(out, m.controller);
-    put_domain(out, &m.anchor_domain);
+    out.push(u8::from(m.default_domain.is_some()));
+    if let Some(dom) = &m.default_domain {
+        put_domain(out, dom);
+    }
+    put_cert_grade(out, &m.min_conservation_grade);
+    out.push(u8::from(m.transfer_hook.is_some()));
+    if let Some(hook) = &m.transfer_hook {
+        out.extend_from_slice(hook);
+    }
     put_table(out, &m.method_table);
     out.extend_from_slice(&m.layout);
     put_u64(out, m.layout_epoch);
@@ -459,7 +489,9 @@ pub(crate) fn get_meta_state(d: &mut Dec<'_>) -> Result<MetaState, SpinedError> 
         vk: d.arr()?,
         floor_spec: d.arr()?,
         controller: d.u64()?,
-        anchor_domain: get_domain(d)?,
+        default_domain: if d.flag()? { Some(get_domain(d)?) } else { None },
+        min_conservation_grade: get_cert_grade(d)?,
+        transfer_hook: if d.flag()? { Some(d.arr()?) } else { None },
         method_table: get_table(d)?,
         layout: d.arr()?,
         layout_epoch: d.u64()?,
@@ -479,9 +511,12 @@ fn put_op(out: &mut Vec<u8>, op: &HostOp) {
             out.extend_from_slice(new_layout);
             put_bytes(out, cert);
         }
-        HostOp::Meta(MetaOp::Migrate { to }) => {
+        HostOp::Meta(MetaOp::SetDefaultDomain { to }) => {
             out.push(2);
-            put_domain(out, to);
+            out.push(u8::from(to.is_some()));
+            if let Some(dom) = to {
+                put_domain(out, dom);
+            }
         }
         HostOp::OpenTab(p) => {
             out.push(3);
@@ -524,6 +559,21 @@ fn put_op(out: &mut Vec<u8>, op: &HostOp) {
             put_u64(out, *value);
             out.extend_from_slice(salt);
         }
+        HostOp::Meta(MetaOp::SetTransferHook { hook }) => {
+            out.push(12);
+            out.push(u8::from(hook.is_some()));
+            if let Some(h) = hook {
+                out.extend_from_slice(h);
+            }
+        }
+        HostOp::Meta(MetaOp::SetMinConservationGrade { grade }) => {
+            out.push(13);
+            put_cert_grade(out, grade);
+        }
+        HostOp::MigrateCell { to } => {
+            out.push(14);
+            put_domain(out, to);
+        }
     }
 }
 
@@ -531,7 +581,7 @@ fn get_op(d: &mut Dec<'_>) -> Result<HostOp, SpinedError> {
     Ok(match d.u8()? {
         0 => HostOp::Register { genesis: get_meta_state(d)?, cert: d.bytes()? },
         1 => HostOp::Meta(MetaOp::UpgradeVk { new_table: get_table(d)?, new_layout: d.arr()?, cert: d.bytes()? }),
-        2 => HostOp::Meta(MetaOp::Migrate { to: get_domain(d)? }),
+        2 => HostOp::Meta(MetaOp::SetDefaultDomain { to: if d.flag()? { Some(get_domain(d)?) } else { None } }),
         3 => HostOp::OpenTab(TabParams {
             asset: d.u64()?,
             budget: d.u64()?,
@@ -557,6 +607,9 @@ fn get_op(d: &mut Dec<'_>) -> Result<HostOp, SpinedError> {
         }),
         10 => HostOp::SettlePaywordVoucher { voucher_bytes: d.arr()? },
         11 => HostOp::PeerExit { cell: d.u64()?, value: d.u64()?, salt: d.arr()? },
+        12 => HostOp::Meta(MetaOp::SetTransferHook { hook: if d.flag()? { Some(d.arr()?) } else { None } }),
+        13 => HostOp::Meta(MetaOp::SetMinConservationGrade { grade: get_cert_grade(d)? }),
+        14 => HostOp::MigrateCell { to: get_domain(d)? },
         _ => return Err(SpinedError::Malformed("host op tag")),
     })
 }
@@ -1172,7 +1225,9 @@ impl SpinedGenesis {
             vk: table_digest(&[]),
             floor_spec: self.meta_floor_spec,
             controller: self.controller,
-            anchor_domain: self.anchor_domain,
+            default_domain: Some(self.anchor_domain),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: self.meta_layout,
             layout_epoch: 0,
@@ -2574,7 +2629,9 @@ mod tests {
             vk: table_digest(&table),
             floor_spec: [3; 50],
             controller: 10,
-            anchor_domain: OrderingDomain::Federation { root_id: [6; 50], stale_grace_eras: 2 },
+            default_domain: Some(OrderingDomain::Federation { root_id: [6; 50], stale_grace_eras: 2 }),
+            min_conservation_grade: crate::bushel_host::CertGrade::OptimisticWindow { min_bond: 100, window_slots: 12 },
+            transfer_hook: Some([9; 50]),
             method_table: table.clone(),
             layout: [1; 50],
             layout_epoch: 0,
@@ -2582,7 +2639,10 @@ mod tests {
         let ops = vec![
             HostOp::Register { genesis: meta, cert: vec![3; 50] },
             HostOp::Meta(MetaOp::UpgradeVk { new_table: table, new_layout: [2; 50], cert: vec![5; 9] }),
-            HostOp::Meta(MetaOp::Migrate { to: OrderingDomain::CheckpointSpine { domain_id: [4; 50] } }),
+            HostOp::Meta(MetaOp::SetDefaultDomain { to: Some(OrderingDomain::CheckpointSpine { domain_id: [4; 50] }) }),
+            HostOp::Meta(MetaOp::SetTransferHook { hook: Some([7; 50]) }),
+            HostOp::Meta(MetaOp::SetMinConservationGrade { grade: crate::bushel_host::CertGrade::ImmediateZk }),
+            HostOp::MigrateCell { to: OrderingDomain::CheckpointSpine { domain_id: [4; 50] } },
             HostOp::OpenTab(TabParams { asset: 0, budget: 1000, grace: 2, expiry: 10, payer: 1, payee: 2 }),
             HostOp::Tab(TabOp::Settle { tick: 5 }),
             HostOp::Tab(TabOp::Roll { new_expiry: 12 }),

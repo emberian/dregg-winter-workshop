@@ -995,6 +995,41 @@ pub struct CoReceipt {
 /// Canonical alias matching the `PendingForm` terminology.
 pub type PendingForm = CoReceipt;
 
+/// Verified `DRGLINK/BUS/v1`-linked `SVB6` residual membrane discharge presented for an `AssetId`
+/// whose issuer class pins `MetaState.transfer_hook = Some(hook_digest)` (`PanZk.Bushel.IssuerHookDischarge`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerHookDischarge {
+    pub asset: BushelId,
+    pub commit48: BinDigest,
+    pub stmt: SemDslMembraneFillStatement,
+    pub proof: SemDslMembraneFillProof,
+}
+
+impl IssuerHookDischarge {
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let mut out = WireWriter::new();
+        out.raw(b"IHD1");
+        out.u64(self.asset);
+        out.raw(&self.commit48);
+        out.blob(&self.stmt.to_wire_bytes());
+        out.blob(&self.proof.to_wire_bytes());
+        out.finish()
+    }
+
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = WireReader::new(bytes)?;
+        if r.take(4)? != b"IHD1" {
+            return Err(WireError::Invalid("IssuerHookDischarge magic"));
+        }
+        let asset = r.u64()?;
+        let commit48: [u8; BIN_DIGEST_BYTES] = r.arr()?;
+        let stmt = SemDslMembraneFillStatement::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
+        let proof = SemDslMembraneFillProof::from_wire_bytes(r.blob(MAX_WIRE_BYTES)?)?;
+        r.end()?;
+        Ok(Self { asset, commit48, stmt, proof })
+    }
+}
+
 /// Party B's independent fill of a [`CoReceipt`], generated without ever learning Party A's
 /// private interior witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1016,6 +1051,9 @@ pub struct CounterpartyFill {
     pub fill_proof: MembraneFillProof,
     /// Optional verified `DRGLINK/BUS/v1` (`commit48`) discharge satisfying [`CoReceipt::sem_bus_pin`].
     pub sem_bus_discharge: Option<SemBusPredicateDischarge>,
+    /// Verified `DRGLINK/BUS/v1`-linked `SVB6` discharges satisfying any moved `AssetId`'s
+    /// pinned `MetaState.transfer_hook` (`IssuerHook`).
+    pub issuer_hook_discharges: Vec<IssuerHookDischarge>,
 }
 
 /// Fully assembled, publicly verifiable 2-party balanced `MixedJoint` turn ready for acceptance by
@@ -1715,6 +1753,7 @@ pub fn fill_co_receipt_parametric_with_sem_bus(
         fill_stmt,
         fill_proof,
         sem_bus_discharge,
+        issuer_hook_discharges: Vec::new(),
     })
 }
 
@@ -2887,7 +2926,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [0u8; 50],
             controller: ALICE,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -3115,7 +3156,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -3398,7 +3441,9 @@ mod tests {
             vk: table_digest(&method_table),
             floor_spec: [5u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table,
             layout: [2u8; 50],
             layout_epoch: 0,
@@ -3407,7 +3452,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [5u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -3629,7 +3676,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [0u8; 50],
             controller: ALICE,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,

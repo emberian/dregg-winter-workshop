@@ -1,4 +1,6 @@
 import PanZk.Bushel.Modality
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Bushel.Meta` — a bushel is an instance of `MetaBushel`
 
@@ -8,10 +10,13 @@ import PanZk.Bushel.Modality
 
 A bushel is a class, and a class is an object. Its state is a `MetaState`: the digest `vk` of its
 method table, the digest `floorSpec` of the specification its code may never fall below, who may
-change it (`upgradePolicy`), where its history is anchored (`anchorDomain`), and the method table
-itself. `MetaBushel` is the `BushelSpec` whose instances are these class objects, so a class is
-changed by ordinary calls: `upgradeVk` and `migrate` are operations with an `AuthCtx`, typed
-refusals and receipts like any other.
+change it (`upgradePolicy`), advisory defaults (`defaultDomain`, `minConservationGrade`,
+`transferHook`), and the method table itself. Mutable ordering custody (`OrderingDomain`) lives
+strictly per-cell in `CellAnchorRecord` keyed by `CellId = (BushelId, InstanceId)`, never on
+`MetaState`, so freezing or migrating one cell never freezes sibling cells or the class.
+`MetaBushel` is the `BushelSpec` whose instances are these class objects, so a class is changed by
+ordinary calls: `upgradeVk`, `setDefaultDomain`, `setTransferHook`, and `setMinConservationGrade`
+are operations with an `AuthCtx`, typed refusals and receipts like any other.
 
 * **The fixed point.** The class object of bushel `id` is the instance `id` of `metaBushelId`
   (`classInstance`). `MetaBushel`'s own class object is the instance `metaBushelId` of
@@ -94,14 +99,21 @@ structure MethodEntry where
   readsEra : Bool
   deriving DecidableEq
 
-/-- The state of a class object. -/
+/-- The state of a class object (strictly anchor-free: mutable ordering custody lives per-cell
+in `CellAnchorRecord` keyed by `CellId = (BushelId, InstanceId)`). -/
 structure MetaState where
   /-- The digest of the method table: the code the class runs now. -/
   vk : Digest50
   /-- The digest of the specification the code may never fall below. It never changes. -/
   floorSpec : Digest50
   upgradePolicy : AuthPolicy
-  anchorDomain : OrderingDomain
+  /-- Advisory default ordering domain suggested for newly opened cells of this class. -/
+  defaultDomain : Option OrderingDomain := some .localPeer
+  /-- Minimum certification grade required for conservation/settlement turns of this class. -/
+  minConservationGrade : CertGrade := .immediateZk
+  /-- Optional pinned `SVB6` residual membrane book digest (`IssuerHook` / Token Hook) required
+  on every `MixedJoint` / `CoReceipt` turn moving non-zero delta for this `AssetId`. -/
+  transferHook : Option Digest50 := none
   methodTable : List MethodEntry
   /-- The digest of the schema the states of the class's instances are committed under. -/
   layout : Digest50
@@ -181,8 +193,13 @@ inductive MetaOp (T : FloorTheory) where
   certificate that the new code refines the floor and keeps it live and, when the layout is not
   the current one, that it reads every commitment the current one reads. -/
   | upgradeVk (newTable : List MethodEntry) (newLayout : Digest50) (cert : T.Cert)
-  /-- Leave the current ordering domain for another. -/
-  | migrate (to : OrderingDomain)
+  /-- Update the advisory default ordering domain for newly created cells of this class
+  (never freezes or migrates any existing live cell). -/
+  | setDefaultDomain (to : Option OrderingDomain)
+  /-- Pin or clear the class's `SVB6` `IssuerHook` (Token Hook) book digest. -/
+  | setTransferHook (hook : Option Digest50)
+  /-- Update the minimum certification grade required for conservation turns of this class. -/
+  | setMinConservationGrade (grade : CertGrade)
 
 /-- Why a class refuses a meta-operation. -/
 inductive MetaRefusal where
@@ -197,7 +214,9 @@ inductive MetaRefusal where
 /-- The bit of a meta-operation in the mask of a grant. -/
 def metaBit {T : FloorTheory} : MetaOp T → Nat
   | .upgradeVk _ _ _ => 0
-  | .migrate _ => 1
+  | .setDefaultDomain _ => 1
+  | .setTransferHook _ => 2
+  | .setMinConservationGrade _ => 3
 
 /-- The class after an upgrade to `newTable` under `newLayout`: the epoch advances exactly when
 the layout changes. -/
@@ -219,8 +238,14 @@ def metaStep (T : FloorTheory) (c : AuthCtx) (s : MetaState) :
         else .refused .layoutIncompatible
       else .refused .floorRegression
     else .refused .unauthorizedCaller
-  | .migrate to =>
-    if s.upgradePolicy.allows c 1 then .accepted ({ s with anchorDomain := to }, [])
+  | .setDefaultDomain to =>
+    if s.upgradePolicy.allows c 1 then .accepted ({ s with defaultDomain := to }, [])
+    else .refused .unauthorizedCaller
+  | .setTransferHook hook =>
+    if s.upgradePolicy.allows c 2 then .accepted ({ s with transferHook := hook }, [])
+    else .refused .unauthorizedCaller
+  | .setMinConservationGrade grade =>
+    if s.upgradePolicy.allows c 3 then .accepted ({ s with minConservationGrade := grade }, [])
     else .refused .unauthorizedCaller
 
 theorem metaStep_upgrade_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
@@ -242,10 +267,32 @@ theorem metaStep_upgrade_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaSt
     · cases h
   · cases h
 
-theorem metaStep_migrate_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
-    {to : OrderingDomain} {ds : DeltaVec}
-    (h : metaStep T c s (.migrate to) = .accepted (s', ds)) :
-    s.upgradePolicy.allows c 1 ∧ s' = { s with anchorDomain := to } ∧ ds = [] := by
+theorem metaStep_setDefaultDomain_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
+    {to : Option OrderingDomain} {ds : DeltaVec}
+    (h : metaStep T c s (.setDefaultDomain to) = .accepted (s', ds)) :
+    s.upgradePolicy.allows c 1 ∧ s' = { s with defaultDomain := to } ∧ ds = [] := by
+  simp only [metaStep] at h
+  split at h
+  · rename_i ha
+    obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
+    exact ⟨ha, e1.symm, e2.symm⟩
+  · cases h
+
+theorem metaStep_setTransferHook_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
+    {hook : Option Digest50} {ds : DeltaVec}
+    (h : metaStep T c s (.setTransferHook hook) = .accepted (s', ds)) :
+    s.upgradePolicy.allows c 2 ∧ s' = { s with transferHook := hook } ∧ ds = [] := by
+  simp only [metaStep] at h
+  split at h
+  · rename_i ha
+    obtain ⟨e1, e2⟩ := Prod.mk.inj (StepOutcome.accepted.inj h)
+    exact ⟨ha, e1.symm, e2.symm⟩
+  · cases h
+
+theorem metaStep_setMinConservationGrade_accepted {T : FloorTheory} {c : AuthCtx} {s s' : MetaState}
+    {grade : CertGrade} {ds : DeltaVec}
+    (h : metaStep T c s (.setMinConservationGrade grade) = .accepted (s', ds)) :
+    s.upgradePolicy.allows c 3 ∧ s' = { s with minConservationGrade := grade } ∧ ds = [] := by
   simp only [metaStep] at h
   split at h
   · rename_i ha
@@ -310,8 +357,14 @@ theorem layout_epoch_monotone (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
       exact Nat.le_refl _
     · rw [hne e]
       exact Nat.le_succ _
-  | migrate to =>
-    obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
+  | setDefaultDomain to =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
+    exact Nat.le_refl _
+  | setTransferHook hook =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setTransferHook_accepted h
+    exact Nat.le_refl _
+  | setMinConservationGrade grade =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setMinConservationGrade_accepted h
     exact Nat.le_refl _
 
 theorem metaInv_step (T : FloorTheory) (c : AuthCtx) (g : MetaGenesis T) (s : MetaState)
@@ -325,8 +378,14 @@ theorem metaInv_step (T : FloorTheory) (c : AuthCtx) (g : MetaGenesis T) (s : Me
     obtain ⟨_, hc, _, rfl, _⟩ := metaStep_upgrade_accepted h
     exact ⟨h1, T.sound _ _ cert hc, T.live _ _ cert hc, rfl,
       fun commit hr => hrd commit (h5 commit hr), Nat.le_trans h6 hep⟩
-  | migrate to =>
-    obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
+  | setDefaultDomain to =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
+    exact ⟨h1, h2, h3, h4, h5, h6⟩
+  | setTransferHook hook =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setTransferHook_accepted h
+    exact ⟨h1, h2, h3, h4, h5, h6⟩
+  | setMinConservationGrade grade =>
+    obtain ⟨_, rfl, _⟩ := metaStep_setMinConservationGrade_accepted h
     exact ⟨h1, h2, h3, h4, h5, h6⟩
 
 /-- **The bushel of bushels.** Its instances are class objects; its operations change a class. -/
@@ -630,28 +689,36 @@ theorem spine_never_stale (domainId : Digest50) (rootEra nowEra : UInt64) (lag :
   simp only [OrderingDomain.judge]
   split <;> intro h <;> cases h
 
-/-- **No ordering domain is inescapable.** From any domain, a caller acting for the controller
-moves the class to any other domain. -/
-theorem no_domain_inescapable (T : FloorTheory) (c : AuthCtx) (s : MetaState)
-    (to : OrderingDomain) (h : s.upgradePolicy.allows c 1) :
-    metaStep T c s (.migrate to) = .accepted ({ s with anchorDomain := to }, []) := by
-  simp only [metaStep, h, ↓reduceIte]
-
-/-- A migration changes where a class is anchored and nothing else: not its code, its floor, its
-policy or its methods (nor its layout: `migrate_keeps_layout`). -/
-theorem migrate_keeps_code (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
-    (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T c s (.migrate to) = .accepted (s', ds)) :
+/-- **Advisory default domain updates keep class code, floor, and hooks intact.** -/
+theorem setDefaultDomain_keeps_code (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (to : Option OrderingDomain) (ds : DeltaVec)
+    (h : metaStep T c s (.setDefaultDomain to) = .accepted (s', ds)) :
     s'.vk = s.vk ∧ s'.floorSpec = s.floorSpec ∧ s'.upgradePolicy = s.upgradePolicy ∧
-      s'.methodTable = s.methodTable ∧ s'.anchorDomain = to := by
-  obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
-  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+      s'.methodTable = s.methodTable ∧ s'.defaultDomain = to ∧
+      s'.transferHook = s.transferHook ∧ s'.minConservationGrade = s.minConservationGrade := by
+  obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- A migration keeps the layout and its epoch. -/
-theorem migrate_keeps_layout (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
-    (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T c s (.migrate to) = .accepted (s', ds)) :
+/-- Updating the advisory default domain keeps the layout and its epoch. -/
+theorem setDefaultDomain_keeps_layout (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (to : Option OrderingDomain) (ds : DeltaVec)
+    (h : metaStep T c s (.setDefaultDomain to) = .accepted (s', ds)) :
     s'.layout = s.layout ∧ s'.layoutEpoch = s.layoutEpoch := by
-  obtain ⟨_, rfl, _⟩ := metaStep_migrate_accepted h
+  obtain ⟨_, rfl, _⟩ := metaStep_setDefaultDomain_accepted h
   exact ⟨rfl, rfl⟩
+
+/-- Derive an `IssuerHook` `HookRegistry` directly from a class map `BushelId → Option MetaState`. -/
+def hookRegistryOfClasses (classes : BushelId → Option MetaState) : HookRegistry :=
+  fun asset => (classes asset).bind MetaState.transferHook
+
+/-- Pinning `transferHook = some hookDigest` on class `asset` immediately arms `hookRegistryOfClasses`. -/
+theorem setTransferHook_arms_registry (T : FloorTheory) (c : AuthCtx) (s s' : MetaState)
+    (hook : Digest50) (ds : DeltaVec)
+    (h : metaStep T c s (.setTransferHook (some hook)) = .accepted (s', ds))
+    (asset : AssetId) (classes : BushelId → Option MetaState) :
+    hookRegistryOfClasses (fun b => if b = asset then some s' else classes b) asset = some hook := by
+  obtain ⟨_, rfl, _⟩ := metaStep_setTransferHook_accepted h
+  simp [hookRegistryOfClasses]
 
 /-! ## Leaving a live anchor: freeze, finality receipt, activate -/
 
@@ -977,17 +1044,131 @@ theorem two_phase_moves_commitment (w : AnchorWorld) (hi : MigInv w) (src to : O
       ⟨(w src).epoch + 1, .live c⟩) to).phase = .live c := by simp
   exact ⟨_, _, _, hfreeze, hfin, hact, hlive₂, fun d c' hd => migInv_one_live hi₂ hd hlive₂⟩
 
-/-- **An accepted `migrate` is carried out in two phases.** When the class's declared domain
-holds the object live, the freeze and the activation move it to the domain `migrate` names. -/
-theorem migrate_two_phase (T : FloorTheory) (cx : AuthCtx) (s s' : MetaState)
-    (to : OrderingDomain) (ds : DeltaVec) (h : metaStep T cx s (.migrate to) = .accepted (s', ds))
-    (w : AnchorWorld) (hi : MigInv w) (c : Digest50) (hlive : (w s.anchorDomain).phase = .live c) :
-    ∃ w₁ w₂ r, migStep w (.freezeOnSource s.anchorDomain s'.anchorDomain) = some w₁ ∧
-      w₁.finality s.anchorDomain = some r ∧ migStep w₁ (.activateOnTarget r) = some w₂ ∧
-      (w₂ s'.anchorDomain).phase = .live c := by
-  rw [(migrate_keeps_code T cx s s' to ds h).2.2.2.2]
-  obtain ⟨w₁, w₂, r, h1, h2, h3, h4, _⟩ := two_phase_moves_commitment w hi s.anchorDomain to c hlive
-  exact ⟨w₁, w₂, r, h1, h2, h3, h4⟩
+/-- **Per-cell anchor record (`CellAnchorRecord`)**: mutable ordering domain, migration epoch,
+and anchor phase live strictly on an individual cell `CellId = (BushelId, InstanceId)`, NEVER on
+class-level `MetaState`. -/
+structure CellAnchorRecord where
+  cellId : CellId
+  anchorDomain : OrderingDomain
+  epoch : Nat
+  phase : AnchorPhase
+  deriving DecidableEq
+
+/-- Multi-cell anchor map assigning each individual cell `CellId = (BushelId, InstanceId)` its
+own independent `AnchorWorld`. -/
+abbrev MultiCellAnchorWorld := CellId → AnchorWorld
+
+namespace MultiCellAnchorWorld
+
+/-- Update the `AnchorWorld` of one cell, leaving every sibling cell untouched. -/
+def setCell (W : MultiCellAnchorWorld) (cell : CellId) (w : AnchorWorld) : MultiCellAnchorWorld :=
+  fun cell' => if cell' = cell then w else W cell'
+
+@[simp] theorem setCell_same (W : MultiCellAnchorWorld) (cell : CellId) (w : AnchorWorld) :
+    W.setCell cell w cell = w := by simp [setCell]
+
+theorem setCell_other (W : MultiCellAnchorWorld) {c₁ c₂ : CellId} (w : AnchorWorld) (h : c₂ ≠ c₁) :
+    W.setCell c₁ w c₂ = W c₂ := by simp [setCell, h]
+
+/-- Project a cell's live `CellAnchorRecord` at domain `d`. -/
+def recordAt (W : MultiCellAnchorWorld) (cell : CellId) (d : OrderingDomain) : CellAnchorRecord :=
+  ⟨cell, d, (W cell d).epoch, (W cell d).phase⟩
+
+end MultiCellAnchorWorld
+
+/-- Execute one migration or transition event strictly on a single cell `cell : CellId`. -/
+def multiCellMigStep (W : MultiCellAnchorWorld) (cell : CellId) (ev : MigEvent) :
+    Option MultiCellAnchorWorld :=
+  (migStep (W cell) ev).map (W.setCell cell)
+
+/-- Multi-cell migration invariant: EVERY cell independently satisfies `MigInv`. -/
+def MultiCellMigInv (W : MultiCellAnchorWorld) : Prop :=
+  ∀ cell : CellId, MigInv (W cell)
+
+theorem multiCellMigStep_preserves_inv (W W' : MultiCellAnchorWorld) (cell : CellId) (ev : MigEvent)
+    (hi : MultiCellMigInv W) (h : multiCellMigStep W cell ev = some W') :
+    MultiCellMigInv W' := by
+  unfold multiCellMigStep at h
+  cases hm : migStep (W cell) ev with
+  | none => simp [hm] at h
+  | some w' =>
+    simp only [hm, Option.map_some, Option.some.injEq] at h
+    subst h
+    intro c'
+    by_cases he : c' = cell
+    · subst he
+      simp only [MultiCellAnchorWorld.setCell_same]
+      exact migInv_step (W c') w' ev (hi c') hm
+    · rw [MultiCellAnchorWorld.setCell_other W w' he]
+      exact hi c'
+
+/-- **Per-cell isolation (`multiCell_freeze_preserves_siblings`):**
+Freezing cell `(b, i)` on `src` NEVER freezes or modifies sibling cell `(b, j)` (`j ≠ i`) of the
+exact same class `b` (or any cell of any other class). -/
+theorem multiCell_freeze_preserves_siblings (W W' : MultiCellAnchorWorld)
+    (b : BushelId) (i j : InstanceId) (hne : j ≠ i) (src to : OrderingDomain)
+    (h : multiCellMigStep W (b, i) (.freezeOnSource src to) = some W') :
+    W' (b, j) = W (b, j) := by
+  unfold multiCellMigStep at h
+  cases hm : migStep (W (b, i)) (.freezeOnSource src to) with
+  | none => simp [hm] at h
+  | some w' =>
+    simp only [hm, Option.map_some, Option.some.injEq] at h
+    subst h
+    exact MultiCellAnchorWorld.setCell_other W w' (fun he => hne (Prod.mk.inj he).2)
+
+/-- **No ordering domain is inescapable (per-cell two-phase migration):**
+Any live cell `cell` anchored on `src` can migrate to any other `OrderingDomain` `to` in two
+phases (`freezeOnSource → FinalityReceipt → activateOnTarget`) while leaving every sibling cell
+`other ≠ cell` completely live and untouched on its own anchor! -/
+theorem multiCell_migrate_two_phase (W : MultiCellAnchorWorld) (hi : MultiCellMigInv W)
+    (cell : CellId) (src to : OrderingDomain) (c : Digest50)
+    (hlive : (W cell src).phase = .live c) :
+    ∃ W₁ W₂ r,
+      multiCellMigStep W cell (.freezeOnSource src to) = some W₁ ∧
+      (W₁ cell).finality src = some r ∧
+      multiCellMigStep W₁ cell (.activateOnTarget r) = some W₂ ∧
+      (W₂ cell to).phase = .live c ∧
+      (∀ d c', (W₂ cell d).phase = .live c' → d = to) ∧
+      (∀ other, other ≠ cell → W₁ other = W other ∧ W₂ other = W other) := by
+  obtain ⟨w₁, w₂, r, h1, h2, h3, h4, h5⟩ := two_phase_moves_commitment (W cell) (hi cell) src to c hlive
+  refine ⟨W.setCell cell w₁, (W.setCell cell w₁).setCell cell w₂, r, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [multiCellMigStep, h1]
+  · simpa [MultiCellAnchorWorld.setCell_same] using h2
+  · simp [multiCellMigStep, MultiCellAnchorWorld.setCell_same, h3]
+  · simpa [MultiCellAnchorWorld.setCell_same] using h4
+  · intro d c' hd
+    exact h5 d c' (by simpa [MultiCellAnchorWorld.setCell_same] using hd)
+  · intro other hne
+    exact ⟨MultiCellAnchorWorld.setCell_other W w₁ hne,
+      (MultiCellAnchorWorld.setCell_other (W.setCell cell w₁) w₂ hne).trans
+        (MultiCellAnchorWorld.setCell_other W w₁ hne)⟩
+
+/-- **Negative tooth (`tooth_freezing_one_cell_does_not_freeze_sibling_or_class`):**
+Freezing cell `(b, 1)` on `src` refuses transitions on `(b, 1)` YET sibling cell `(b, 2)` of the
+SAME class `b` remains live and accepts its transition on `src` without blocking the class or asset! -/
+#tooth tooth_freezing_one_cell_does_not_freeze_sibling_or_class :
+    ∀ (b : BushelId) (src to : OrderingDomain) (c₁ c₂ c₂' : Digest50),
+      let W₀ : MultiCellAnchorWorld := fun cell =>
+        if cell = (b, 1#64) then genesisWorld src c₁ else genesisWorld src c₂
+      ∃ W₁,
+        multiCellMigStep W₀ (b, 1#64) (.freezeOnSource src to) = some W₁ ∧
+        multiCellMigStep W₁ (b, 1#64) (.transition src c₁ c₂') = none ∧
+        (multiCellMigStep W₁ (b, 2#64) (.transition src c₂ c₂')).isSome = true := by
+  intro b src to c₁ c₂ c₂' W₀
+  have hfr : migStep (W₀ (b, 1#64)) (.freezeOnSource src to) =
+      some ((W₀ (b, 1#64)).set src ⟨0, .frozen c₁ to⟩) := by
+    simp [migStep, W₀, genesisWorld]
+  let W₁ := W₀.setCell (b, 1#64) ((W₀ (b, 1#64)).set src ⟨0, .frozen c₁ to⟩)
+  refine ⟨W₁, by simp [multiCellMigStep, hfr, W₁], ?_, ?_⟩
+  · have hph : (W₁ (b, 1#64) src).phase = .frozen c₁ to := by simp [W₁]
+    simp [multiCellMigStep, frozen_source_refuses (W₁ (b, 1#64)) src to c₁ c₁ c₂' hph]
+  · have hne : ((b, 2#64) : CellId) ≠ (b, 1#64) := fun h => absurd (Prod.mk.inj h).2 (by decide)
+    have h2 : W₁ (b, 2#64) = genesisWorld src c₂ := by
+      dsimp only [W₁]
+      rw [MultiCellAnchorWorld.setCell_other W₀ _ hne]
+      simp [W₀, hne]
+    simp [multiCellMigStep, h2, migStep, genesisWorld]
 
 /-- **One phase is not enough.** Let a target start ordering the object without the source
 freezing: both anchors then accept a transition from the same commitment. -/
@@ -1007,3 +1188,15 @@ theorem one_phase_migration_double_spends (d₀ to : OrderingDomain) (hne : to �
   simp [migStep, h0, h1]
 
 end PanZk.Bushel
+
+#assert_std_axioms
+  PanZk.Bushel.metaStep_setDefaultDomain_accepted
+  PanZk.Bushel.metaStep_setTransferHook_accepted
+  PanZk.Bushel.metaStep_setMinConservationGrade_accepted
+  PanZk.Bushel.setDefaultDomain_keeps_code
+  PanZk.Bushel.setDefaultDomain_keeps_layout
+  PanZk.Bushel.setTransferHook_arms_registry
+  PanZk.Bushel.multiCellMigStep_preserves_inv
+  PanZk.Bushel.multiCell_freeze_preserves_siblings
+  PanZk.Bushel.multiCell_migrate_two_phase
+  PanZk.Bushel.tooth_freezing_one_cell_does_not_freeze_sibling_or_class

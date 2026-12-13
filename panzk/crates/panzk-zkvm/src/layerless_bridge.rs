@@ -43,6 +43,11 @@ use crate::co_receipt::{
 };
 use crate::dark_batch::DarkFbaSettlement;
 use crate::layerless_spine::{SpineError, TurnEnvelope, TurnProof};
+pub use crate::pool5_cell_port::{
+    AssetFlowSummary, Pool5AssetRegistry, Pool5CellPortError, Pool5CellPortReceipt,
+    Pool5CellValuePort, Pool5NoteSpendInput, UnifiedPool5CellLedger,
+    SCHEMA_POOL5_CELL_VALUE_PORT_V1,
+};
 
 /// Canonical Lean-emitted `SLBC` bytes for `PanZk.Bushel.PrefixSpine.prefixSpineSlabCircuit 4`.
 pub const PREFIX_SPINE_D4_SLBC_BYTES: &[u8] = include_bytes!("../descriptors/prefix_spine_d4.slbc");
@@ -237,6 +242,25 @@ impl CrossAnchorBusLink {
             out[8 * i..8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
         }
         out
+    }
+
+    /// Construct a [`CrossAnchorBusLink`] directly from a [`Pool5CellValuePort`] and its
+    /// `DRGLINK/BUS/v1` `bus_salt`, verifying exact 48-byte `commit48` and 256-bit `commit256`
+    /// agreement across the `Bushel`/`Cell` ↔ `DRGPOOL5` boundary.
+    pub fn from_pool5_cell_port(
+        port: &Pool5CellValuePort,
+        bus_salt: [u8; 32],
+    ) -> Result<Self, LayerlessBridgeError> {
+        let link = Self::with_salt_bytes(port.bus_schema, port.payload_words, bus_salt, None)?;
+        if link.commit48 != port.bus_commit48
+            || link.commit256 != port.bus_commit256
+            || link.lifted_commit48 != port.lifted_commit48
+        {
+            return Err(LayerlessBridgeError::CrossAnchorBusMismatch(
+                "CrossAnchorBusLink does not match Pool5CellValuePort DRGLINK/BUS/v1 commitments",
+            ));
+        }
+        Ok(link)
     }
 
     /// Re-derive all four commitments from `(schema_id, payload_words, bus_salt)` and check exact
@@ -1125,7 +1149,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [0u8; 50],
             controller: 101,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,

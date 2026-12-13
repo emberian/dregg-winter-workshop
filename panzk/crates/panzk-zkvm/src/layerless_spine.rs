@@ -63,15 +63,17 @@ use crate::bushel_host::{
     HostOp, InstanceId, PaywordPayout, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState,
     tab_image_cells,
 };
+use crate::clock_wheel::{ClockWheelCommit, ClockWheelError, MortalClockWheel};
 use crate::co_receipt::{
     AssembledCoReceipt, BatchCoReceipt, CoReceiptError, verify_assembled_co_receipt_with_circuits,
     verify_batch_co_receipt_with,
 };
 use crate::spine_sheetpan::{SheetpanCursor, SpineSheetpanCheckpoint, prove_spine_sheetpan_checkpoint};
 use crate::sorted_gap_nft::{
-    BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapLeaf, GapNftError,
-    KEY_MAX, KEY_MIN, SortedGapTree, cmp_digest50, merkle_root_from_path, nft_state_digest,
-    prove_batch_nullifier_insert, verify_batch_nullifier_insert,
+    BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapBatchDelta, GapLeaf,
+    GapNftError, GapWitness, KEY_MAX, KEY_MIN, SortedGapTree, StatelessGapAccumulator,
+    StatelessGapError, VerifiedNonMembership, cmp_digest50, merkle_root_from_path,
+    nft_state_digest, prove_batch_nullifier_insert, verify_batch_nullifier_insert,
 };
 
 mod snapshot;
@@ -502,6 +504,119 @@ impl MortalNullifierRing {
         let before = self.buckets.len();
         self.buckets.retain(|&exp, _| exp >= new_era);
         Ok(before - self.buckets.len())
+    }
+}
+
+/// Stateless spine nullifier & mortal-wheel validator pairing a constant-RAM
+/// [`StatelessGapAccumulator`] (`48 B` root + `4,096`-delta-ring, zero eternal [`SortedGapTree`]
+/// leaves in RAM) with a 4-level × 64-slot [`MortalClockWheel`] (`O(1)` whole-bucket `0`-byte
+/// eviction on era advancement and `48 B` [`ClockWheelCommit`]).
+#[derive(Clone, Debug)]
+pub struct StatelessSpineNullifierValidator {
+    eternal_gap: StatelessGapAccumulator,
+    mortal_wheel: MortalClockWheel,
+    max_window: u64,
+    bucket_stride: u64,
+}
+
+impl StatelessSpineNullifierValidator {
+    pub fn new(
+        start_era: u64,
+        max_window: u64,
+        bucket_stride: u64,
+        nft_depth: usize,
+    ) -> Result<Self, SpineError> {
+        if bucket_stride == 0 {
+            return Err(SpineError::InvalidParams("mortal_bucket_stride must be positive"));
+        }
+        let eternal_gap = StatelessGapAccumulator::new(nft_depth)
+            .map_err(|e| SpineError::NftBatchRejected(format!("stateless gap init: {e:?}")))?;
+        let mortal_wheel = MortalClockWheel::new(start_era, nft_depth)
+            .map_err(|e| SpineError::MortalBucketRejected(format!("mortal clock wheel init: {e:?}")))?;
+        Ok(Self { eternal_gap, mortal_wheel, max_window, bucket_stride })
+    }
+
+    #[inline]
+    pub fn current_era(&self) -> u64 {
+        self.mortal_wheel.current_era()
+    }
+
+    #[inline]
+    pub fn eternal_gap(&self) -> &StatelessGapAccumulator {
+        &self.eternal_gap
+    }
+
+    #[inline]
+    pub fn eternal_gap_root(&self) -> dsig_binfield::BinDigest {
+        self.eternal_gap.committed_gap_root()
+    }
+
+    #[inline]
+    pub fn mortal_wheel(&self) -> &MortalClockWheel {
+        &self.mortal_wheel
+    }
+
+    #[inline]
+    pub fn mortal_wheel_commit(&self) -> ClockWheelCommit {
+        self.mortal_wheel.commit()
+    }
+
+    /// Verify and apply an eternal run-grouped [`BatchInsertWitness`] 100% statelessly without
+    /// storing any eternal [`SortedGapTree`] leaves in RAM.
+    pub fn apply_eternal_batch(
+        &mut self,
+        wit: &BatchInsertWitness,
+    ) -> Result<GapBatchDelta, StatelessGapError> {
+        self.eternal_gap.apply_batch_witness(wit)
+    }
+
+    /// Verify eternal non-membership against any snapshot `0 <= j <= 4,096` deltas old.
+    pub fn verify_eternal_non_membership(
+        &self,
+        nf: &Digest50,
+        wit: &GapWitness,
+    ) -> Result<VerifiedNonMembership, StatelessGapError> {
+        self.eternal_gap.verify_non_membership(nf, wit)
+    }
+
+    /// Insert sorted mortal nullifiers into the hierarchical clock-wheel bucket for `expiry_era`,
+    /// enforcing `mortal_window_ok` and scheduling eviction at `deadline = expiry_era + 1` so
+    /// `expiry_era == current_era` remains live and evaporates to `0` bytes when era reaches
+    /// `expiry_era + 1`.
+    pub fn insert_mortal(
+        &mut self,
+        expiry_era: u64,
+        sorted_nfs: &[Digest50],
+    ) -> Result<BatchInsertWitness, SpineError> {
+        let cur = self.current_era();
+        if !mortal_window_ok(cur, self.max_window, self.bucket_stride, Some(expiry_era)) {
+            return Err(SpineError::MortalWindowViolation {
+                turn_idx: 0,
+                expiry_era,
+                current_era: cur,
+                max_window: self.max_window,
+                bucket_stride: self.bucket_stride,
+            });
+        }
+        let deadline = expiry_era
+            .checked_add(1)
+            .ok_or_else(|| SpineError::MortalBucketRejected("expiry_era + 1 overflow".into()))?;
+        self.mortal_wheel
+            .insert_mortal(deadline, sorted_nfs)
+            .map_err(|e| match e {
+                ClockWheelError::GapNft(ge) => SpineError::NftError(ge),
+                other => SpineError::MortalBucketRejected(format!("{other:?}")),
+            })
+    }
+
+    /// Advance the spine era monotonically to `new_era`, evicting every mortal bucket with
+    /// `expiry_era < new_era` down to `0` bytes in `O(1)` amortized wheel time.
+    pub fn advance_era(&mut self, new_era: u64) -> Result<usize, SpineError> {
+        let evicted = self
+            .mortal_wheel
+            .advance_era(new_era)
+            .map_err(|e| SpineError::MortalBucketRejected(format!("{e:?}")))?;
+        Ok(evicted.len())
     }
 }
 
@@ -3677,7 +3792,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -5971,5 +6088,59 @@ mod tests {
             .unwrap()
         };
         assert_ne!(prove_fresh(), prove_fresh(), "default hiding prover mixes fresh OS CSPRNG entropy");
+    }
+
+    #[test]
+    fn stateless_spine_validator_lockstep_with_sorted_gap_and_mortal_clock_wheel() {
+        let mut full_tree = SortedGapTree::new(6).unwrap();
+        let mut legacy_mortal = MortalNullifierRing::new(16, DEFAULT_MORTAL_WINDOW_ERAS, DEFAULT_MORTAL_BUCKET_STRIDE, 6).unwrap();
+        let mut stateless = StatelessSpineNullifierValidator::new(16, DEFAULT_MORTAL_WINDOW_ERAS, DEFAULT_MORTAL_BUCKET_STRIDE, 6).unwrap();
+
+        let nf_a = fresh_nf(201);
+        let nf_b = fresh_nf(202);
+        let nf_c = fresh_nf(203);
+        let nf_m1 = fresh_nf(210);
+        let nf_m2 = fresh_nf(211);
+
+        // Concurrent eternal witnesses captured against genesis root_0.
+        let mut wit_b = GapWitness::from_tree(&full_tree, &nf_b, 0).unwrap();
+        let wit_c = GapWitness::from_tree(&full_tree, &nf_c, 0).unwrap();
+
+        // Commit `nf_a` in block 1 -> lockstep root parity!
+        let bw1 = full_tree.apply_batch(&[nf_a]).unwrap();
+        let delta1 = stateless.apply_eternal_batch(&bw1).unwrap();
+        assert_eq!(stateless.eternal_gap().committed_merkle_root(), full_tree.root());
+        assert_eq!(stateless.eternal_gap().next_free_idx(), full_tree.next_free_idx());
+
+        // Stale snapshot acceptance for `nf_c` and fast-forward for `nf_b`:
+        assert_eq!(stateless.verify_eternal_non_membership(&nf_c, &wit_c).unwrap().staleness_deltas, 1);
+        wit_b.fast_forward_batch(&nf_b, &delta1).unwrap();
+        assert_eq!(stateless.verify_eternal_non_membership(&nf_b, &wit_b).unwrap().staleness_deltas, 0);
+
+        // Lockstep mortal bucket insertion & exact era eviction parity with MortalNullifierRing!
+        let mut m1_nfs = vec![nf_m1];
+        m1_nfs.sort_by(cmp_digest50);
+        let mut m2_nfs = vec![nf_m2];
+        m2_nfs.sort_by(cmp_digest50);
+        let w_leg16 = legacy_mortal.insert_mortal(16, &m1_nfs).unwrap();
+        let w_whl16 = stateless.insert_mortal(16, &m1_nfs).unwrap();
+        assert_eq!(w_leg16.post_root, w_whl16.post_root);
+
+        let w_leg32 = legacy_mortal.insert_mortal(32, &m2_nfs).unwrap();
+        let w_whl32 = stateless.insert_mortal(32, &m2_nfs).unwrap();
+        assert_eq!(w_leg32.post_root, w_whl32.post_root);
+
+        // Advance to era 17: expiry_era 16 evicts to 0 bytes in BOTH, expiry_era 32 stays live!
+        assert_eq!(legacy_mortal.advance_era(17).unwrap(), 1);
+        assert_eq!(stateless.advance_era(17).unwrap(), 1);
+        assert_eq!(stateless.mortal_wheel().expired_retained_bytes(), 0);
+        assert!(!stateless.mortal_wheel().contains_nullifier(17, &nf_m1));
+        assert!(stateless.mortal_wheel().contains_nullifier(33, &nf_m2));
+
+        // Advance to era 33: all mortal buckets evicted to 0 bytes!
+        assert_eq!(legacy_mortal.advance_era(33).unwrap(), 1);
+        assert_eq!(stateless.advance_era(33).unwrap(), 1);
+        assert_eq!(stateless.mortal_wheel().live_payload_bytes(), 0);
+        assert_eq!(stateless.mortal_wheel().expired_retained_bytes(), 0);
     }
 }

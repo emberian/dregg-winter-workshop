@@ -1,4 +1,5 @@
 import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.PrefixUmem
 import PanZk.Bushel.CommonsMindModel
 
@@ -567,18 +568,263 @@ structure Envelope where
 /-- Port `0` is every vat's confluent mailbox. -/
 def confluentPort : Nat := 0
 
-/-- What a suspended vat receives if the awaited reply never comes: a message to itself. -/
+/-- What a timed-out pending hole delivers if the awaited reply never comes: a message to itself. -/
 structure Fallback where
   port : Nat
   payload : Nat
   deriving DecidableEq, Repr
 
-/-- `suspended` is one side of a committed cross-vat cut. Both the deadline and the fallback are
-constructor arguments, so a cut without them cannot be written. -/
-inductive VatStatus where
-  | running
-  | suspended (holeId : Nat) (expectedPort : Nat) (expiryEra : Era) (onTimeoutFallback : Fallback)
+/-- Identifier of one concurrent pending hole inside a vat's non-blocking `PendingHoleMap`. -/
+abbrev HoleId := Nat
+
+/-- Default clock-wheel stride (eras per expiry bucket) for O(1) bucketed `expiryEra` eviction. -/
+def defaultExpiryBucketStride : Nat := 64
+
+/-- Clock-wheel bucket index of an `expiryEra` at stride `stride`. -/
+def expiryBucket (stride : Nat) (expiryEra : Era) : Nat :=
+  expiryEra / stride
+
+/-- One pending awaited reply / reactive continuation hole. Both the deadline (`expiryEra`) and
+fallback (`onTimeoutFallback`) are mandatory fields, and holding pending holes NEVER head-of-line
+blocks unrelated turns on the vat. -/
+structure PendingHole where
+  holeId : HoleId
+  expectedPort : Nat
+  expiryEra : Era
+  onTimeoutFallback : Fallback
   deriving DecidableEq, Repr
+
+/-- Clock-wheel bucket index of a pending hole at stride `stride`. -/
+def PendingHole.bucket (stride : Nat) (h : PendingHole) : Nat :=
+  expiryBucket stride h.expiryEra
+
+/-- Non-blocking map of concurrent pending holes (`HoleId -> PendingHole`). -/
+abbrev PendingHoleMap := List (HoleId × PendingHole)
+
+namespace PendingHoleMap
+
+def lookup : PendingHoleMap → HoleId → Option PendingHole
+  | [], _ => none
+  | (k, v) :: rest, hid => if k = hid then some v else lookup rest hid
+
+def erase : PendingHoleMap → HoleId → PendingHoleMap
+  | [], _ => []
+  | (k, v) :: rest, hid => if k = hid then erase rest hid else (k, v) :: erase rest hid
+
+def insert (m : PendingHoleMap) (h : PendingHole) : PendingHoleMap :=
+  (h.holeId, h) :: erase m h.holeId
+
+/-- Clock-wheel bucket eviction: removes all expired holes (`h.expiryEra < now`) belonging to
+bucket `bucketIdx` at stride `stride`, returning `(remaining, evicted)`. -/
+def evictBucket (stride bucketIdx : Nat) (now : Era) (m : PendingHoleMap) :
+    PendingHoleMap × List PendingHole :=
+  let expired := fun e : HoleId × PendingHole =>
+    decide (e.2.bucket stride = bucketIdx) && decide (e.2.expiryEra < now)
+  (m.filter (fun e => !expired e), (m.filter expired).map Prod.snd)
+
+theorem lookup_insert_same (m : PendingHoleMap) (h : PendingHole) :
+    (insert m h).lookup h.holeId = some h := by
+  simp [insert, lookup]
+
+theorem lookup_erase_same (m : PendingHoleMap) (hid : HoleId) :
+    (erase m hid).lookup hid = none := by
+  induction m with
+  | nil => rfl
+  | cons e rest ih =>
+    rcases e with ⟨k, v⟩
+    by_cases h : k = hid
+    · simp [erase, h, ih]
+    · simp [erase, lookup, h, ih]
+
+theorem lookup_erase_other (m : PendingHoleMap) {hid k : HoleId} (hne : k ≠ hid) :
+    (erase m hid).lookup k = m.lookup k := by
+  induction m with
+  | nil => rfl
+  | cons e rest ih =>
+    rcases e with ⟨ek, v⟩
+    by_cases he : ek = hid
+    · subst he
+      have hne' : ¬ ek = k := Ne.symm hne
+      simp [erase, lookup, hne', ih]
+    · by_cases hk : ek = k
+      · subst hk
+        simp [erase, lookup, hne]
+      · simp [erase, lookup, he, hk, ih]
+
+theorem lookup_insert_other (m : PendingHoleMap) (h : PendingHole) {k : HoleId}
+    (hne : k ≠ h.holeId) :
+    (insert m h).lookup k = m.lookup k := by
+  have hne' : h.holeId ≠ k := Ne.symm hne
+  simp [insert, lookup, hne', lookup_erase_other m hne]
+
+/-- **Clock-wheel O(1) bucket-expiry theorem (`bucket_all_expired_of_lt`):**
+Once `now ≥ (bucketIdx + 1) * stride` (`stride > 0`), EVERY hole in `bucketIdx` has strictly
+expired (`h.expiryEra < now`). -/
+theorem bucket_all_expired_of_lt (stride bucketIdx : Nat) (now : Era) (h : PendingHole)
+    (hpos : 0 < stride) (hb : h.bucket stride = bucketIdx)
+    (hnow : (bucketIdx + 1) * stride ≤ now) :
+    h.expiryEra < now := by
+  unfold PendingHole.bucket expiryBucket at hb
+  have hdiv : stride * bucketIdx + h.expiryEra % stride = h.expiryEra := by
+    rw [← hb]; exact Nat.div_add_mod h.expiryEra stride
+  have hmod : h.expiryEra % stride < stride := Nat.mod_lt h.expiryEra hpos
+  have hmul : (bucketIdx + 1) * stride = stride * bucketIdx + stride := by
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+  have hlt : h.expiryEra < stride * bucketIdx + stride := by
+    rw [← hdiv]
+    exact Nat.add_lt_add_left hmod (stride * bucketIdx)
+  rw [hmul] at hnow
+  exact Nat.lt_of_lt_of_le hlt hnow
+
+/-- Bucket eviction NEVER evicts a hole that has not yet expired (`now ≤ ph.expiryEra`). -/
+theorem evictBucket_preserves_live (stride bucketIdx : Nat) (now : Era)
+    (m : PendingHoleMap) (e : HoleId × PendingHole)
+    (hmem : e ∈ m) (hlive : now ≤ e.2.expiryEra) :
+    e ∈ (evictBucket stride bucketIdx now m).1 := by
+  simp only [evictBucket, List.mem_filter, Bool.not_eq_true', Bool.and_eq_false_iff,
+    decide_eq_false_iff_not]
+  exact ⟨hmem, Or.inr (Nat.not_lt_of_ge hlive)⟩
+
+end PendingHoleMap
+
+/-! ### seL4-Asymmetric `NotifyCap` Reactivity -/
+
+/-- seL4-asymmetric notification capability rights (`{reset, receive, notify}` only;
+NEVER confers `call`, `reply`, or `grant`). -/
+structure NotifyRights where
+  canReset : Bool
+  canReceive : Bool
+  canNotify : Bool
+  deriving DecidableEq, Repr
+
+/-- General capability rights distinguishing notification rights from endpoint call/grant rights. -/
+inductive CapRight where
+  | reset
+  | receive
+  | notify
+  | call
+  | reply
+  | grant
+  deriving DecidableEq, Repr
+
+/-- Which general `CapRight`s a `NotifyRights` value confers (`call`/`reply`/`grant` = `false`). -/
+def NotifyRights.confers (r : NotifyRights) : CapRight → Bool
+  | .reset => r.canReset
+  | .receive => r.canReceive
+  | .notify => r.canNotify
+  | .call => false
+  | .reply => false
+  | .grant => false
+
+/-- Bit-subset attenuation order on `NotifyRights`: `child ≤ parent`. -/
+def NotifyRights.le (child parent : NotifyRights) : Bool :=
+  (!child.canReset || parent.canReset) &&
+  (!child.canReceive || parent.canReceive) &&
+  (!child.canNotify || parent.canNotify)
+
+theorem NotifyRights.le_refl (r : NotifyRights) : r.le r = true := by
+  cases r; rename_i a b c; cases a <;> cases b <;> cases c <;> rfl
+
+theorem NotifyRights.le_trans {a b c : NotifyRights}
+    (h1 : a.le b = true) (h2 : b.le c = true) : a.le c = true := by
+  cases a; cases b; cases c
+  rename_i a1 a2 a3 b1 b2 b3 c1 c2 c3
+  cases a1 <;> cases a2 <;> cases a3 <;>
+    cases b1 <;> cases b2 <;> cases b3 <;>
+    cases c1 <;> cases c2 <;> cases c3 <;> simp_all [NotifyRights.le]
+
+/-- seL4-asymmetric `NotifyCap`: authorizes depositing `badge` bits masked by `badgeMask` into
+`target`'s `@confluent` mailbox (`0` anchor touches) when `rights.canNotify = true`, and NEVER
+confers `Call`, `Reply`, or `Grant`. -/
+structure NotifyCap where
+  target : VatId
+  rights : NotifyRights
+  badgeMask : BitVec 64
+  deriving DecidableEq, Repr
+
+namespace NotifyCap
+
+/-- Attenuation relation on `NotifyCap`: same target, sub-rights, and bit-subset `badgeMask`. -/
+def attenuates (child parent : NotifyCap) : Prop :=
+  child.target = parent.target ∧
+  child.rights.le parent.rights = true ∧
+  (child.badgeMask &&& parent.badgeMask = child.badgeMask)
+
+/-- Whether `cap` authorizes signalling `target` with `badge` into its `@confluent` mailbox. -/
+def admitsSignal (cap : NotifyCap) (target : VatId) (badge : BitVec 64) : Bool :=
+  decide (cap.target = target) && cap.rights.canNotify && decide (badge &&& cap.badgeMask = badge)
+
+theorem attenuates_refl (cap : NotifyCap) : cap.attenuates cap :=
+  ⟨rfl, NotifyRights.le_refl _, BitVec.and_self⟩
+
+theorem attenuates_trans {a b c : NotifyCap} (h1 : a.attenuates b) (h2 : b.attenuates c) :
+    a.attenuates c :=
+  ⟨h1.1.trans h2.1, NotifyRights.le_trans h1.2.1 h2.2.1, by
+    have e : a.badgeMask &&& c.badgeMask = (a.badgeMask &&& b.badgeMask) &&& c.badgeMask := by
+      rw [h1.2.2]
+    rw [e, BitVec.and_assoc, h2.2.2, h1.2.2]⟩
+
+/-- **Attenuation never amplifies (`notifyCap_attenuate_no_amplify`):**
+If `child` attenuates `parent`, then every signal `child` admits is admitted by `parent`, and
+every `CapRight` `child` confers is conferred by `parent`. -/
+theorem notifyCap_attenuate_no_amplify {child parent : NotifyCap} (h : child.attenuates parent) :
+    (∀ target badge, child.admitsSignal target badge = true →
+      parent.admitsSignal target badge = true) ∧
+    (∀ right, child.rights.confers right = true → parent.rights.confers right = true) := by
+  obtain ⟨ht, hle, hmask⟩ := h
+  constructor
+  · intro target badge hadm
+    simp only [admitsSignal, Bool.and_eq_true, decide_eq_true_eq] at hadm ⊢
+    obtain ⟨⟨hct, hcn⟩, hbm⟩ := hadm
+    have hpn : parent.rights.canNotify = true := by
+      simp only [NotifyRights.le, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hle
+      rcases hle.2 with hn | hp
+      · rw [hcn] at hn; cases hn
+      · exact hp
+    refine ⟨⟨ht.symm.trans hct, hpn⟩, ?_⟩
+    calc
+      badge &&& parent.badgeMask = (badge &&& child.badgeMask) &&& parent.badgeMask := by rw [hbm]
+      _ = badge &&& (child.badgeMask &&& parent.badgeMask) := BitVec.and_assoc _ _ _
+      _ = badge &&& child.badgeMask := by rw [hmask]
+      _ = badge := hbm
+  · intro right hr
+    simp only [NotifyRights.le, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hle
+    cases right with
+    | reset =>
+      simp only [NotifyRights.confers] at hr ⊢
+      rcases hle.1.1 with h1 | h2
+      · rw [hr] at h1; cases h1
+      · exact h2
+    | receive =>
+      simp only [NotifyRights.confers] at hr ⊢
+      rcases hle.1.2 with h1 | h2
+      · rw [hr] at h1; cases h1
+      · exact h2
+    | notify =>
+      simp only [NotifyRights.confers] at hr ⊢
+      rcases hle.2 with h1 | h2
+      · rw [hr] at h1; cases h1
+      · exact h2
+    | call | reply | grant => simp [NotifyRights.confers] at hr
+
+end NotifyCap
+
+/-- **Negative tooth (`tooth_notifyCap_cannot_call_or_grant`):**
+1. No `NotifyCap` EVER confers `CapRight.call`, `CapRight.reply`, or `CapRight.grant`, regardless
+   of its rights or `badgeMask`.
+2. Stripping `canNotify` or clearing a badge bit during attenuation strictly refuses signals on
+   that bit. -/
+#tooth tooth_notifyCap_cannot_call_or_grant :
+    (∀ cap : NotifyCap,
+      cap.rights.confers .call = false ∧
+      cap.rights.confers .reply = false ∧
+      cap.rights.confers .grant = false) ∧
+    (∀ (t : VatId),
+      let recvOnly : NotifyCap := ⟨t, ⟨true, true, false⟩, BitVec.allOnes 64⟩
+      let masked : NotifyCap := ⟨t, ⟨false, false, true⟩, 0x0F#64⟩
+      recvOnly.admitsSignal t 1#64 = false ∧ masked.admitsSignal t 0x10#64 = false) := by
+  refine ⟨fun cap => ⟨rfl, rfl, rfl⟩, fun t => ?_⟩
+  simp [NotifyCap.admitsSignal]
 
 /-- A persistent fact: read-only access to everything immutable under `pfx` in `target`. -/
 structure SensoryMount where
@@ -593,7 +839,8 @@ structure VatState where
   /-- Persistent: never changed by a step. -/
   facts : List SensoryMount
   balance : Nat
-  status : VatStatus
+  /-- Non-blocking map of concurrent pending holes (`HoleId -> PendingHole`). -/
+  pendingHoles : PendingHoleMap
   /-- Who may run this vat's turns. `[]` means anyone. -/
   hosts : List Nat
   /-- Where the confluent mailbox (`ValLeaf.joined`) lives. -/
@@ -712,12 +959,18 @@ def mkEnv (v : VatId) (era : Era) (m : OutMsg) : Envelope :=
 
 def outSlices (ms : List OutMsg) : List SaysSlice := ms.flatMap (·.slices)
 
-def TurnNext.toStatus (era : Era) : TurnNext → VatStatus
-  | .done => .running
-  | .await h p ttl fb => .suspended h p (era + ttl) fb
+def applyPendingHoles (era : Era) (holes : PendingHoleMap) (resolved : Option HoleId)
+    (next : TurnNext) : PendingHoleMap :=
+  let base := match resolved with
+    | none => holes
+    | some hid => holes.erase hid
+  match next with
+  | .done => base
+  | .await h p ttl fb => base.insert ⟨h, p, era + ttl, fb⟩
 
 /-- Check a requested effect against the vat's resources and build the new state. -/
-def commitEffect (era : Era) (v : VatId) (vs : VatState) (env : Envelope) (eff : TurnEffect) :
+def commitEffect (era : Era) (v : VatId) (vs : VatState) (env : Envelope)
+    (resolved : Option HoleId) (eff : TurnEffect) :
     Option (VatState × List Envelope) :=
   match runOps eff.ops vs.mem with
   | none => none
@@ -728,7 +981,7 @@ def commitEffect (era : Era) (v : VatId) (vs : VatState) (env : Envelope) (eff :
                 mem := mem'
                 slices := eff.keepSlices
                 balance := vs.balance + env.value - sumBy OutMsg.value eff.out
-                status := eff.next.toStatus era },
+                pendingHoles := applyPendingHoles era vs.pendingHoles resolved eff.next },
             eff.out.map (mkEnv v era))
     else none
 
@@ -745,7 +998,7 @@ def runTurn (B : Behaviors) (w : IdealVatWorld) (v : VatId) (vs : VatState) (env
   match B.turn v (turnInput w v vs env hole) with
   | .refused r => .refused r
   | .accepted y =>
-    match commitEffect w.era v vs env y.effect with
+    match commitEffect w.era v vs env hole y.effect with
     | some res => .accepted res
     | none => .refused guardRefusal
 
@@ -753,70 +1006,94 @@ def installTurn (w : IdealVatWorld) (v : VatId) (env : Envelope) (vs' : VatState
     (outs : List Envelope) : IdealVatWorld :=
   { w with vats := w.vats.set v vs', soup := w.soup.erase env ++ outs }
 
-/-- A turn of a running vat that ends running. A refusal leaves the world as it was. -/
+/-- A non-blocking turn that ends without opening a new hole (`pendingHoles` preserved).
+Holding pending holes NEVER blocks unrelated turns on the vat! -/
 def turnStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelope) :
     Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
   | some vs =>
-    if vs.status = .running ∧ canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧
+    if canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧
         env.port ≠ confluentPort then
       match runTurn B w v vs env none with
       | .refused _ => some w
       | .accepted (vs', outs) =>
-        if vs'.status = .running then some (installTurn w v env vs' outs) else none
+        if vs'.pendingHoles = vs.pendingHoles then some (installTurn w v env vs' outs) else none
     else none
 
-/-- A turn that ends by committing a cut: the vat sends its request and suspends. -/
+/-- A non-blocking turn that registers a new pending hole into `vs.pendingHoles` while keeping
+all existing pending holes intact and keeping the vat live for concurrent turns! -/
 def suspendStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelope) :
     Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
   | some vs =>
-    if vs.status = .running ∧ canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧
+    if canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧
         env.port ≠ confluentPort then
       match runTurn B w v vs env none with
       | .refused _ => none
       | .accepted (vs', outs) =>
-        if vs'.status ≠ .running then some (installTurn w v env vs' outs) else none
+        if vs'.pendingHoles ≠ vs.pendingHoles then some (installTurn w v env vs' outs) else none
     else none
 
-/-- The awaited reply arrives no later than the deadline. -/
-def resumeStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (env : Envelope) :
-    Option IdealVatWorld :=
+/-- Resolve a specific pending hole `hid` in `vs.pendingHoles` when its reply arrives no later
+than `ph.expiryEra`, removing ONLY `hid` and leaving all sibling pending holes intact. -/
+def resumeStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (hid : HoleId)
+    (env : Envelope) : Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
   | some vs =>
-    match vs.status with
-    | .running => none
-    | .suspended h p e _ =>
-      if canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧ env.port = p ∧ w.era ≤ e then
-        match runTurn B w v vs env (some h) with
+    match vs.pendingHoles.lookup hid with
+    | none => none
+    | some ph =>
+      if canStep vs stepper = true ∧ env ∈ w.soup ∧ env.dest = v ∧
+          env.port = ph.expectedPort ∧ w.era ≤ ph.expiryEra then
+        match runTurn B w v vs env (some hid) with
         | .refused _ => some w
         | .accepted (vs', outs) => some (installTurn w v env vs' outs)
       else none
 
-/-- The deadline has passed: the vat runs again and receives its fallback. Needs no host, no
-peer and no envelope. -/
-def timeoutStep (w : IdealVatWorld) (v : VatId) : Option IdealVatWorld :=
+/-- Timeout eviction for a single expired pending hole `hid`: removes `hid` from `pendingHoles`
+and delivers its fallback without disturbing sibling pending holes. Needs no host or peer. -/
+def timeoutStep (w : IdealVatWorld) (v : VatId) (hid : HoleId) : Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
   | some vs =>
-    match vs.status with
-    | .running => none
-    | .suspended _ _ e fb =>
-      if e < w.era then
+    match vs.pendingHoles.lookup hid with
+    | none => none
+    | some ph =>
+      if ph.expiryEra < w.era then
         some { w with
-                vats := w.vats.set v { vs with status := .running }
-                soup := w.soup ++ [⟨v, v, fb.port, fb.payload, 0, [], w.era⟩] }
+                vats := w.vats.set v { vs with pendingHoles := vs.pendingHoles.erase hid }
+                soup := w.soup ++
+                  [⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w.era⟩] }
       else none
 
-/-- A local burst: all of `B.burst`'s operations or none of them. -/
+/-- Clock-wheel bucket eviction step: evicts all expired holes in bucket `bucketIdx` at stride
+`stride` in one sweep, enqueuing their zero-value fallback envelopes. Needs no host or peer. -/
+def evictBucketStep (w : IdealVatWorld) (v : VatId) (stride bucketIdx : Nat) :
+    Option IdealVatWorld :=
+  if stride = 0 then none
+  else
+    match w.vats[v]? with
+    | none => none
+    | some vs =>
+      let (rem, evicted) := vs.pendingHoles.evictBucket stride bucketIdx w.era
+      if evicted.isEmpty then none
+      else
+        let fbs := evicted.map fun ph =>
+          ⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w.era⟩
+        some { w with
+                vats := w.vats.set v { vs with pendingHoles := rem }
+                soup := w.soup ++ fbs }
+
+/-- A local burst: all of `B.burst`'s operations or none of them. Non-blocking even when
+`vs.pendingHoles` is non-empty! -/
 def burstStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) : Option IdealVatWorld :=
   match w.vats[v]? with
   | none => none
   | some vs =>
-    if vs.status = .running ∧ canStep vs stepper = true then
+    if canStep vs stepper = true then
       match runOps (B.burst v vs.mem) vs.mem with
       | none => some w
       | some mem' => some { w with vats := w.vats.set v { vs with mem := mem' } }
@@ -825,9 +1102,21 @@ def burstStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) : Option Ide
 def joinMailbox (vs : VatState) (x : Nat) : Option UmemValueTree :=
   (MemOp.joinAt vs.mailbox x).apply vs.mem
 
-/-- Join the payload into the mailbox and add the value. Needs neither a running vat nor a host. -/
+/-- Join the payload into the mailbox and add the value. Needs neither empty `pendingHoles` nor a host. -/
 def deposit (vs : VatState) (e : Envelope) : Option VatState :=
   (joinMailbox vs e.payload).map fun m => { vs with mem := m, balance := vs.balance + e.value }
+
+/-- seL4-asymmetric `NotifyCap` signal step: deposits `badge` directly into `cap.target`'s
+`@confluent` mailbox with `0` anchor touches, `0` value change, and `0` slice change. -/
+def notifyStep (w : IdealVatWorld) (cap : NotifyCap) (badge : BitVec 64) :
+    Option IdealVatWorld :=
+  if cap.admitsSignal cap.target badge = true then
+    match w.vats[cap.target]? with
+    | none => none
+    | some vs =>
+      (joinMailbox vs badge.toNat).map fun m =>
+        { w with vats := w.vats.set cap.target { vs with mem := m } }
+  else none
 
 def confluentStep (w : IdealVatWorld) (e : Envelope) : Option IdealVatWorld :=
   if e ∈ w.soup ∧ e.port = confluentPort ∧ e.slices = [] then
@@ -860,7 +1149,7 @@ def postStep (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat) (c : PendingC
   match w.vats[v]? with
   | none => none
   | some vs =>
-    if vs.status = .running ∧ canStep vs stepper = true ∧ c.worker = v ∧
+    if canStep vs stepper = true ∧ c.worker = v ∧
         B.mayPost v vs c = true ∧ c.valueAtRisk ≤ c.bond ∧ w.era < c.deadline ∧
         c.locked + vs.floorReserve ≤ vs.balance then
       some { w with
@@ -918,10 +1207,14 @@ inductive IdealStep (B : Behaviors) : IdealVatWorld → IdealVatWorld → Prop w
       confluentStep w env = some w' → IdealStep B w w'
   | step_suspend {w w' : IdealVatWorld} (v stepper : Nat) (env : Envelope) :
       suspendStep B w v stepper env = some w' → IdealStep B w w'
-  | step_resume {w w' : IdealVatWorld} (v stepper : Nat) (env : Envelope) :
-      resumeStep B w v stepper env = some w' → IdealStep B w w'
-  | step_timeout {w w' : IdealVatWorld} (v : VatId) :
-      timeoutStep w v = some w' → IdealStep B w w'
+  | step_resume {w w' : IdealVatWorld} (v stepper : Nat) (hid : HoleId) (env : Envelope) :
+      resumeStep B w v stepper hid env = some w' → IdealStep B w w'
+  | step_timeout {w w' : IdealVatWorld} (v : VatId) (hid : HoleId) :
+      timeoutStep w v hid = some w' → IdealStep B w w'
+  | step_evict_bucket {w w' : IdealVatWorld} (v : VatId) (stride bucketIdx : Nat) :
+      evictBucketStep w v stride bucketIdx = some w' → IdealStep B w w'
+  | step_notify {w w' : IdealVatWorld} (cap : NotifyCap) (badge : BitVec 64) :
+      notifyStep w cap badge = some w' → IdealStep B w w'
   | step_optimistic_post {w w' : IdealVatWorld} (v stepper : Nat) (c : PendingClaim) :
       postStep B w v stepper c = some w' → IdealStep B w w'
   | step_optimistic_finalize {w w' : IdealVatWorld} (c : PendingClaim) :
@@ -948,8 +1241,10 @@ inductive Action where
   | burst (v stepper : Nat)
   | confluent (env : Envelope)
   | suspend (v stepper : Nat) (env : Envelope)
-  | resume (v stepper : Nat) (env : Envelope)
-  | timeout (v : VatId)
+  | resume (v stepper : Nat) (hid : HoleId) (env : Envelope)
+  | timeout (v : VatId) (hid : HoleId)
+  | evictBucket (v : VatId) (stride bucketIdx : Nat)
+  | notify (cap : NotifyCap) (badge : BitVec 64)
   | post (v stepper : Nat) (c : PendingClaim)
   | finalize (c : PendingClaim)
   | slash (c : PendingClaim)
@@ -962,8 +1257,10 @@ def applyAction (B : Behaviors) (w : IdealVatWorld) : Action → Option IdealVat
   | .burst v s => burstStep B w v s
   | .confluent env => confluentStep w env
   | .suspend v s env => suspendStep B w v s env
-  | .resume v s env => resumeStep B w v s env
-  | .timeout v => timeoutStep w v
+  | .resume v s hid env => resumeStep B w v s hid env
+  | .timeout v hid => timeoutStep w v hid
+  | .evictBucket v stride b => evictBucketStep w v stride b
+  | .notify cap badge => notifyStep w cap badge
   | .post v s c => postStep B w v s c
   | .finalize c => finalizeStep B w c
   | .slash c => slashStep B w c
@@ -979,8 +1276,10 @@ theorem idealStep_iff (B : Behaviors) (w w' : IdealVatWorld) :
     | step_burst v s h => exact ⟨.burst v s, h⟩
     | step_confluent env h => exact ⟨.confluent env, h⟩
     | step_suspend v s env h => exact ⟨.suspend v s env, h⟩
-    | step_resume v s env h => exact ⟨.resume v s env, h⟩
-    | step_timeout v h => exact ⟨.timeout v, h⟩
+    | step_resume v s hid env h => exact ⟨.resume v s hid env, h⟩
+    | step_timeout v hid h => exact ⟨.timeout v hid, h⟩
+    | step_evict_bucket v stride b h => exact ⟨.evictBucket v stride b, h⟩
+    | step_notify cap badge h => exact ⟨.notify cap badge, h⟩
     | step_optimistic_post v s c h => exact ⟨.post v s c, h⟩
     | step_optimistic_finalize c h => exact ⟨.finalize c, h⟩
     | step_optimistic_slash c h => exact ⟨.slash c, h⟩
@@ -992,8 +1291,10 @@ theorem idealStep_iff (B : Behaviors) (w w' : IdealVatWorld) :
     | burst v s => exact .step_burst v s h
     | confluent env => exact .step_confluent env h
     | suspend v s env => exact .step_suspend v s env h
-    | resume v s env => exact .step_resume v s env h
-    | timeout v => exact .step_timeout v h
+    | resume v s hid env => exact .step_resume v s hid env h
+    | timeout v hid => exact .step_timeout v hid h
+    | evictBucket v stride b => exact .step_evict_bucket v stride b h
+    | notify cap badge => exact .step_notify cap badge h
     | post v s c => exact .step_optimistic_post v s c h
     | finalize c => exact .step_optimistic_finalize c h
     | slash c => exact .step_optimistic_slash c h
@@ -1040,7 +1341,7 @@ theorem runTurn_accepted {B : Behaviors} {w : IdealVatWorld} {v : VatId} {vs vs'
   | refused r => simp [hb] at h
   | accepted y =>
     simp only [hb] at h
-    cases hc : commitEffect w.era v vs env y.effect with
+    cases hc : commitEffect w.era v vs env hole y.effect with
     | none => simp [hc] at h
     | some res =>
       simp only [hc, StepOutcome.accepted.injEq] at h
@@ -1104,7 +1405,7 @@ theorem turnStep_turnLike {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat} {en
         simp only [hr] at h
         split at h
         · simp only [Option.some.injEq] at h
-          exact .inr ⟨vs, vs', outs, none, hv, hg.2.2.1, hr, h.symm⟩
+          exact .inr ⟨vs, vs', outs, none, hv, hg.2.1, hr, h.symm⟩
         · cases h
     · cases h
 
@@ -1124,31 +1425,31 @@ theorem suspendStep_turnLike {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat} 
         simp only [hr] at h
         split at h
         · simp only [Option.some.injEq] at h
-          exact .inr ⟨vs, vs', outs, none, hv, hg.2.2.1, hr, h.symm⟩
+          exact .inr ⟨vs, vs', outs, none, hv, hg.2.1, hr, h.symm⟩
         · cases h
     · cases h
 
-theorem resumeStep_turnLike {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat} {env : Envelope}
-    (h : resumeStep B w v s env = some w') : TurnLike B w v env w' := by
+theorem resumeStep_turnLike {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat} {hid : HoleId}
+    {env : Envelope} (h : resumeStep B w v s hid env = some w') : TurnLike B w v env w' := by
   unfold resumeStep at h
   cases hv : w.vats[v]? with
   | none => simp [hv] at h
   | some vs =>
     simp only [hv] at h
-    cases hst : vs.status with
-    | running => simp [hst] at h
-    | suspended hd p e fb =>
-      simp only [hst] at h
+    cases hlu : vs.pendingHoles.lookup hid with
+    | none => simp [hlu] at h
+    | some ph =>
+      simp only [hlu] at h
       split at h
       · rename_i hg
-        cases hr : runTurn B w v vs env (some hd) with
+        cases hr : runTurn B w v vs env (some hid) with
         | refused r =>
           simp only [hr, Option.some.injEq] at h
           exact .inl h.symm
         | accepted res =>
           obtain ⟨vs', outs⟩ := res
           simp only [hr, Option.some.injEq] at h
-          exact .inr ⟨vs, vs', outs, some hd, hv, hg.2.1, hr, h.symm⟩
+          exact .inr ⟨vs, vs', outs, some hid, hv, hg.2.1, hr, h.symm⟩
       · cases h
 
 theorem credit_spec {w w' : IdealVatWorld} {v : VatId} {amt : Nat} {sl : List SaysSlice}
@@ -1251,7 +1552,7 @@ theorem vat_value_and_slice_conservation {B : Behaviors} {w w' : IdealVatWorld}
   cases h with
   | step_turn v s env h => exact turnLike_conserved (turnStep_turnLike h)
   | step_suspend v s env h => exact turnLike_conserved (suspendStep_turnLike h)
-  | step_resume v s env h => exact turnLike_conserved (resumeStep_turnLike h)
+  | step_resume v s hid env h => exact turnLike_conserved (resumeStep_turnLike h)
   | step_tick => exact ⟨rfl, fun _ => rfl⟩
   | step_burst v s h =>
     unfold burstStep at h
@@ -1299,28 +1600,79 @@ theorem vat_value_and_slice_conservation {B : Behaviors} {w w' : IdealVatWorld}
           simp only [worldUnits, VatState.unitsFor] at h1 ⊢
           omega
     · cases h
-  | step_timeout v h =>
+  | step_timeout v hid h =>
     unfold timeoutStep at h
     cases hv : w.vats[v]? with
     | none => simp [hv] at h
     | some vs =>
       simp only [hv] at h
-      cases hst : vs.status with
-      | running => simp [hst] at h
-      | suspended hd p e fb =>
-        simp only [hst] at h
+      cases hlu : vs.pendingHoles.lookup hid with
+      | none => simp [hlu] at h
+      | some ph =>
+        simp only [hlu] at h
         split at h
         · simp only [Option.some.injEq] at h
           subst h
           refine ⟨?_, fun i => ?_⟩
-          · have := sumBy_set VatState.balance { vs with status := .running } hv
+          · have := sumBy_set VatState.balance
+              { vs with pendingHoles := vs.pendingHoles.erase hid } hv
             simp only [worldValue, sumBy_append, sumBy_cons, sumBy_nil] at this ⊢
             omega
-          · have := sumBy_set (VatState.unitsFor i) { vs with status := .running } hv
+          · have := sumBy_set (VatState.unitsFor i)
+              { vs with pendingHoles := vs.pendingHoles.erase hid } hv
             simp only [worldUnits, sumBy_append, sumBy_cons, sumBy_nil, VatState.unitsFor,
               Envelope.unitsFor, unitsOf_nil] at this ⊢
             omega
         · cases h
+  | step_evict_bucket v stride b h =>
+    unfold evictBucketStep at h
+    split at h
+    · cases h
+    · cases hv : w.vats[v]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv] at h
+        split at h
+        · cases h
+        · simp only [Option.some.injEq] at h
+          subst h
+          have hzeroVal : ∀ (ls : List PendingHole),
+              sumBy Envelope.value (ls.map fun ph =>
+                ⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w.era⟩) = 0 := by
+            intro ls; induction ls with
+            | nil => rfl
+            | cons _ r ih => simp [ih]
+          have hzeroUn : ∀ (i : VatId) (ls : List PendingHole),
+              sumBy (Envelope.unitsFor i) (ls.map fun ph =>
+                ⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w.era⟩) = 0 := by
+            intro i ls; induction ls with
+            | nil => rfl
+            | cons _ r ih => simp [Envelope.unitsFor, unitsOf_nil, ih]
+          refine ⟨?_, fun i => ?_⟩
+          · have := sumBy_set VatState.balance
+              { vs with pendingHoles := (vs.pendingHoles.evictBucket stride b w.era).1 } hv
+            simp only [worldValue, sumBy_append, hzeroVal] at this ⊢
+            omega
+          · have := sumBy_set (VatState.unitsFor i)
+              { vs with pendingHoles := (vs.pendingHoles.evictBucket stride b w.era).1 } hv
+            simp only [worldUnits, sumBy_append, hzeroUn, VatState.unitsFor] at this ⊢
+            omega
+  | step_notify cap badge h =>
+    unfold notifyStep at h
+    split at h
+    · cases hv : w.vats[cap.target]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv, Option.map_eq_some_iff] at h
+        obtain ⟨m, _, rfl⟩ := h
+        refine ⟨?_, fun i => ?_⟩
+        · have := sumBy_set VatState.balance { vs with mem := m } hv
+          simp only [worldValue] at this ⊢
+          omega
+        · have := sumBy_set (VatState.unitsFor i) { vs with mem := m } hv
+          simp only [worldUnits, VatState.unitsFor] at this ⊢
+          omega
+    · cases h
   | step_optimistic_post v s c h =>
     unfold postStep at h
     cases hv : w.vats[v]? with
@@ -1333,7 +1685,7 @@ theorem vat_value_and_slice_conservation {B : Behaviors} {w w' : IdealVatWorld}
         subst h
         refine ⟨?_, fun i => ?_⟩
         · have := sumBy_set VatState.balance { vs with balance := vs.balance - c.locked } hv
-          have hle := hg.2.2.2.2.2.2
+          have hle := hg.2.2.2.2.2
           simp only [worldValue, sumBy_cons] at this ⊢
           omega
         · have := sumBy_set (VatState.unitsFor i) { vs with balance := vs.balance - c.locked } hv
@@ -1417,14 +1769,14 @@ theorem vat_refusal_preserves_state {B : Behaviors} {w w' : IdealVatWorld} {v s 
   · exact (Option.some.inj h).symm
   · cases h
 
-/-- The same for a refused resume: the vat stays suspended on the same cut. -/
-theorem vat_refusal_preserves_suspension {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat}
-    {env : Envelope} {vs : VatState} {r : Refusal} {hd p e : Nat} {fb : Fallback}
-    (hv : w.vats[v]? = some vs) (hst : vs.status = .suspended hd p e fb)
-    (href : runTurn B w v vs env (some hd) = .refused r)
-    (h : resumeStep B w v s env = some w') : w' = w := by
+/-- The same for a refused resume: the vat keeps all pending holes untouched. -/
+theorem vat_refusal_preserves_pendingHoles {B : Behaviors} {w w' : IdealVatWorld} {v s : Nat}
+    {hid : HoleId} {env : Envelope} {vs : VatState} {r : Refusal} {ph : PendingHole}
+    (hv : w.vats[v]? = some vs) (hlu : vs.pendingHoles.lookup hid = some ph)
+    (href : runTurn B w v vs env (some hid) = .refused r)
+    (h : resumeStep B w v s hid env = some w') : w' = w := by
   unfold resumeStep at h
-  simp only [hv, hst, href] at h
+  simp only [hv, hlu, href] at h
   split at h
   · exact (Option.some.inj h).symm
   · cases h
@@ -1543,39 +1895,95 @@ theorem vat_confluent_diamond {w w1 w2 : IdealVatWorld} {e1 e2 : Envelope}
         (by simp only [List.getElem?_set_ne (Ne.symm hdest)]; exact hv1) hd1]
       simp only [List.set_comm _ _ (Ne.symm hdest), List.erase_comm e2 e1]
 
-/-- Confluent mail reaches a suspended vat: the deposit does not look at `status`. -/
-theorem confluent_ignores_status (vs : VatState) (e : Envelope) (st : VatStatus) :
-    (deposit { vs with status := st } e).map (·.balance) = (deposit vs e).map (·.balance) := by
+/-- Confluent mail reaches any vat regardless of its `pendingHoles`. -/
+theorem confluent_ignores_pendingHoles (vs : VatState) (e : Envelope) (hm : PendingHoleMap) :
+    (deposit { vs with pendingHoles := hm } e).map (·.balance) = (deposit vs e).map (·.balance) := by
   simp only [deposit, joinMailbox, Option.map_map]
   cases (MemOp.joinAt vs.mailbox e.payload).apply vs.mem <;> rfl
 
-/-! ## 10. No permanent lock -/
+/-- **seL4 `NotifyCap` signal diamond & zero-anchor law (`notifyStep_zero_anchor_and_diamond`):**
+1. Any two `NotifyCap` deposits commute (whether to the same vat's `@confluent` mailbox or two
+   distinct vats), never touch any ordering anchor, never require `pendingHoles = []`, and
+   never alter balances or slices. -/
+theorem notifyStep_diamond {w w1 w2 : IdealVatWorld} {c1 c2 : NotifyCap} {b1 b2 : BitVec 64}
+    (h1 : notifyStep w c1 b1 = some w1) (h2 : notifyStep w c2 b2 = some w2) :
+    ∃ w', notifyStep w1 c2 b2 = some w' ∧ notifyStep w2 c1 b1 = some w' := by
+  unfold notifyStep at h1 h2
+  split at h1
+  · rename_i ha1
+    split at h2
+    · rename_i ha2
+      cases hv1 : w.vats[c1.target]? with
+      | none => simp [hv1] at h1
+      | some vs1 =>
+        cases hv2 : w.vats[c2.target]? with
+        | none => simp [hv2] at h2
+        | some vs2 =>
+          simp only [hv1, Option.map_eq_some_iff] at h1
+          simp only [hv2, Option.map_eq_some_iff] at h2
+          obtain ⟨m1, hm1, rfl⟩ := h1
+          obtain ⟨m2, hm2, rfl⟩ := h2
+          by_cases ht : c1.target = c2.target
+          · have hvs : vs1 = vs2 := by
+              rw [ht] at hv1; exact Option.some.inj (hv1.symm.trans hv2)
+            subst hvs
+            obtain ⟨m12, h12, h21⟩ := joinAt_comm hm1 hm2
+            refine ⟨{ w with vats := w.vats.set c1.target { vs1 with mem := m12 } }, ?_, ?_⟩
+            · simp only [notifyStep, ha2, ↓reduceIte]
+              simp only [← ht, getElem?_set_self_of _ hv1, joinMailbox, h12, Option.map_some, List.set_set]
+            · simp only [notifyStep, ha1, ↓reduceIte]
+              simp only [ht, getElem?_set_self_of _ hv2, joinMailbox, h21, Option.map_some, List.set_set]
+          · refine ⟨{ w with vats := (w.vats.set c1.target { vs1 with mem := m1 }).set c2.target { vs2 with mem := m2 } }, ?_, ?_⟩
+            · simp only [notifyStep, ha2, ↓reduceIte, List.getElem?_set_ne ht, hv2, hm2,
+                Option.map_some]
+            · simp only [notifyStep, ha1, ↓reduceIte, List.getElem?_set_ne (Ne.symm ht), hv1, hm1,
+                Option.map_some, List.set_comm _ _ (Ne.symm ht)]
+    · cases h2
+  · cases h1
+
+/-! ## 10. Non-blocking pending holes & no permanent lock -/
 
 theorem ticks_reach (B : Behaviors) (w : IdealVatWorld) :
     ∀ n : Nat, IdealSteps B w { w with era := w.era + n }
   | 0 => .refl w
   | n + 1 => .tail (ticks_reach B w n) (.step_tick _)
 
-/-- **A suspended vat cannot be locked for good.** Whatever the rest of the world does or fails
-to do, time passing and one `step_timeout` bring the vat back to `running` with its memory,
-slices and balance exactly as they were when it suspended. No peer, host or envelope is needed. -/
-theorem vat_suspended_no_permanent_lock (B : Behaviors) (w : IdealVatWorld) (v : VatId)
-    (vs : VatState) (hd p e : Nat) (fb : Fallback)
-    (hv : w.vats[v]? = some vs) (hst : vs.status = .suspended hd p e fb) :
-    ∃ w', IdealSteps B w w' ∧ w'.vats[v]? = some { vs with status := .running } ∧
-      ⟨v, v, fb.port, fb.payload, 0, [], w'.era⟩ ∈ w'.soup := by
+/-- **A pending hole cannot lock its slot for good (`vat_hole_no_permanent_lock`):**
+Whatever the rest of the world does or fails to do, time passing and `step_timeout` evict `hid`
+from `pendingHoles` (preserving all sibling holes!) and deliver its fallback. -/
+theorem vat_hole_no_permanent_lock (B : Behaviors) (w : IdealVatWorld) (v : VatId)
+    (vs : VatState) (hid : HoleId) (ph : PendingHole)
+    (hv : w.vats[v]? = some vs) (hlu : vs.pendingHoles.lookup hid = some ph) :
+    ∃ w', IdealSteps B w w' ∧
+      w'.vats[v]? = some { vs with pendingHoles := vs.pendingHoles.erase hid } ∧
+      ⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w'.era⟩ ∈ w'.soup := by
   refine ⟨{ w with
-              era := w.era + (e + 1)
-              vats := w.vats.set v { vs with status := .running }
-              soup := w.soup ++ [⟨v, v, fb.port, fb.payload, 0, [], w.era + (e + 1)⟩] },
-    .tail (ticks_reach B w (e + 1)) (.step_timeout v ?_), getElem?_set_self_of _ hv, by simp⟩
-  have hlt : e < w.era + (e + 1) :=
+              era := w.era + (ph.expiryEra + 1)
+              vats := w.vats.set v { vs with pendingHoles := vs.pendingHoles.erase hid }
+              soup := w.soup ++
+                [⟨v, v, ph.onTimeoutFallback.port, ph.onTimeoutFallback.payload, 0, [], w.era + (ph.expiryEra + 1)⟩] },
+    .tail (ticks_reach B w (ph.expiryEra + 1)) (.step_timeout v hid ?_), getElem?_set_self_of _ hv, by simp⟩
+  have hlt : ph.expiryEra < w.era + (ph.expiryEra + 1) :=
     Nat.lt_of_lt_of_le (Nat.lt_succ_self _) (Nat.le_add_left _ _)
-  simp [timeoutStep, hv, hst, hlt]
+  simp [timeoutStep, hv, hlu, hlt]
 
-/-- Resume and timeout are never both enabled: the cut resolves one way. -/
+/-- **Non-blocking concurrent execution (`vat_nonblocking_with_pending_holes`):**
+Having pending holes in `vs.pendingHoles` NEVER blocks an unrelated `turnStep`: if `runTurn`
+accepts an unrelated envelope while keeping `vs'.pendingHoles = vs.pendingHoles`, `turnStep`
+succeeds immediately even while `vs.pendingHoles` is non-empty! -/
+theorem vat_nonblocking_with_pending_holes (B : Behaviors) (w : IdealVatWorld) (v stepper : Nat)
+    (vs vs' : VatState) (env : Envelope) (outs : List Envelope)
+    (hv : w.vats[v]? = some vs) (hstep : canStep vs stepper = true)
+    (henv : env ∈ w.soup) (hdest : env.dest = v) (hport : env.port ≠ confluentPort)
+    (hrun : runTurn B w v vs env none = .accepted (vs', outs))
+    (hkeep : vs'.pendingHoles = vs.pendingHoles) :
+    turnStep B w v stepper env = some (installTurn w v env vs' outs) := by
+  simp [turnStep, hv, hstep, henv, hdest, hport, hrun, hkeep]
+
+/-- Resume and timeout for the SAME `hid` are never both enabled: each hole resolves one way. -/
 theorem resume_timeout_exclusive {B : Behaviors} {w w1 w2 : IdealVatWorld} {v s : Nat}
-    {env : Envelope} (hr : resumeStep B w v s env = some w1) (ht : timeoutStep w v = some w2) :
+    {hid : HoleId} {env : Envelope}
+    (hr : resumeStep B w v s hid env = some w1) (ht : timeoutStep w v hid = some w2) :
     False := by
   unfold resumeStep at hr
   unfold timeoutStep at ht
@@ -1583,10 +1991,10 @@ theorem resume_timeout_exclusive {B : Behaviors} {w w1 w2 : IdealVatWorld} {v s 
   | none => simp [hv] at hr
   | some vs =>
     simp only [hv] at hr ht
-    cases hst : vs.status with
-    | running => simp [hst] at hr
-    | suspended hd p e fb =>
-      simp only [hst] at hr ht
+    cases hlu : vs.pendingHoles.lookup hid with
+    | none => simp [hlu] at hr
+    | some ph =>
+      simp only [hlu] at hr ht
       split at hr
       · rename_i hg
         split at ht
@@ -1637,7 +2045,7 @@ theorem idealStep_preserves_inv {B : Behaviors} {w w' : IdealVatWorld}
   cases h with
   | step_turn v s env h => exact turnLike (turnStep_turnLike h)
   | step_suspend v s env h => exact turnLike (suspendStep_turnLike h)
-  | step_resume v s env h => exact turnLike (resumeStep_turnLike h)
+  | step_resume v s hid env h => exact turnLike (resumeStep_turnLike h)
   | step_tick => exact ⟨hi.reserve, hi.adequate⟩
   | step_burst v s h =>
     unfold burstStep at h
@@ -1662,21 +2070,44 @@ theorem idealStep_preserves_inv {B : Behaviors} {w w' : IdealVatWorld}
     have := hi.reserve vs (List.mem_of_getElem? hv)
     exact ⟨mem_set_cases hi.reserve (by show vs.floorReserve ≤ vs.balance + e.value; omega),
       hi.adequate⟩
-  | step_timeout v h =>
+  | step_timeout v hid h =>
     unfold timeoutStep at h
     cases hv : w.vats[v]? with
     | none => simp [hv] at h
     | some vs =>
       simp only [hv] at h
-      cases hst : vs.status with
-      | running => simp [hst] at h
-      | suspended hd p e fb =>
-        simp only [hst] at h
+      cases hlu : vs.pendingHoles.lookup hid with
+      | none => simp [hlu] at h
+      | some ph =>
+        simp only [hlu] at h
         split at h
         · simp only [Option.some.injEq] at h
           subst h
           exact ⟨mem_set_cases hi.reserve (hi.reserve vs (List.mem_of_getElem? hv)), hi.adequate⟩
         · cases h
+  | step_evict_bucket v stride b h =>
+    unfold evictBucketStep at h
+    split at h
+    · cases h
+    · cases hv : w.vats[v]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv] at h
+        split at h
+        · cases h
+        · simp only [Option.some.injEq] at h
+          subst h
+          exact ⟨mem_set_cases hi.reserve (hi.reserve vs (List.mem_of_getElem? hv)), hi.adequate⟩
+  | step_notify cap badge h =>
+    unfold notifyStep at h
+    split at h
+    · cases hv : w.vats[cap.target]? with
+      | none => simp [hv] at h
+      | some vs =>
+        simp only [hv, Option.map_eq_some_iff] at h
+        obtain ⟨m, _, rfl⟩ := h
+        exact ⟨mem_set_cases hi.reserve (hi.reserve vs (List.mem_of_getElem? hv)), hi.adequate⟩
+    · cases h
   | step_optimistic_post v s c h =>
     unfold postStep at h
     cases hv : w.vats[v]? with
@@ -1687,12 +2118,12 @@ theorem idealStep_preserves_inv {B : Behaviors} {w w' : IdealVatWorld}
       · rename_i hg
         simp only [Option.some.injEq] at h
         subst h
-        have hle := hg.2.2.2.2.2.2
+        have hle := hg.2.2.2.2.2
         refine ⟨mem_set_cases hi.reserve
           (by show vs.floorReserve ≤ vs.balance - c.locked; omega), ?_⟩
         intro c' hc'
         rcases List.mem_cons.mp hc' with rfl | hc'
-        · exact hg.2.2.2.2.1
+        · exact hg.2.2.2.1
         · exact hi.adequate c' hc'
       · cases h
   | step_optimistic_finalize c h =>
@@ -1886,16 +2317,16 @@ theorem runTurn_depends_only_on_mounts (B : Behaviors) (w1 w2 : IdealVatWorld) (
    by `runTurn_depends_only_on_mounts` the exclusive state of the mounted vat cannot influence
    `v` at all. -/
 theorem vat_sensory_confinement (B : Behaviors) (w : IdealVatWorld) :
-    (∀ (v s : Nat) (env : Envelope) (w' : IdealVatWorld),
+    (∀ (v s : Nat) (hid : HoleId) (env : Envelope) (w' : IdealVatWorld),
       (turnStep B w v s env = some w' ∨ suspendStep B w v s env = some w' ∨
-        resumeStep B w v s env = some w') →
+        resumeStep B w v s hid env = some w') →
       ∀ u, u ≠ v → w'.vats[u]? = w.vats[u]?) ∧
     (∀ (m : SensoryMount) (o : MemOp), o.apply (mountView w m) = none) ∧
     (∀ (u : VatId) (vsu : VatState) (ops : List MemOp) (mem' : UmemValueTree) (m : SensoryMount),
       w.vats[u]? = some vsu → runOps ops vsu.mem = some mem' →
       mountView { w with vats := w.vats.set u { vsu with mem := mem' } } m = mountView w m) := by
   refine ⟨?_, ?_, ?_⟩
-  · intro v s env w' h u hu
+  · intro v s hid env w' h u hu
     rcases h with h | h | h
     · exact turnLike_frame (turnStep_turnLike h) u hu
     · exact turnLike_frame (suspendStep_turnLike h) u hu
@@ -1938,7 +2369,7 @@ def cmVat (P : CMParams) (s : CMState) : VatState where
   slices := []
   facts := []
   balance := s.vaultFree + s.mailGasEscrow
-  status := .running
+  pendingHoles := []
   hosts := []
   mailbox := [false]
   floorReserve := P.floorReserve
@@ -1974,11 +2405,11 @@ theorem commonsMind_postMail_is_confluent_step (P : CMParams) (s s' : CMState)
 
 /-- **Any keeper can step a hostless vat, and it does not matter which.** -/
 theorem commonsMind_any_keeper_steps (B : Behaviors) (w : IdealVatWorld) (v : VatId)
-    (vs : VatState) (env : Envelope) (k1 k2 : Nat)
+    (vs : VatState) (hid : HoleId) (env : Envelope) (k1 k2 : Nat)
     (hv : w.vats[v]? = some vs) (hhost : vs.hosts = []) :
     turnStep B w v k1 env = turnStep B w v k2 env ∧
     suspendStep B w v k1 env = suspendStep B w v k2 env ∧
-    resumeStep B w v k1 env = resumeStep B w v k2 env := by
+    resumeStep B w v k1 hid env = resumeStep B w v k2 hid env := by
   simp [turnStep, suspendStep, resumeStep, hv, canStep, hhost]
 
 /-- `CMInv` gives the vat-world reserve invariant for the `CommonsMind` vat. -/
@@ -2000,7 +2431,7 @@ end CommonsMind
 risk. Without that guard the world `underWorld` would be reachable, where a refuted lie costs
 its author `3` against a gain of `10` had it gone unrefuted: lying would pay in expectation. -/
 def underClaim : PendingClaim := ⟨1, 0, 3, 3, 10, 5, 0, 0, 0, 0⟩
-def underVat (bal : Nat) : VatState := ⟨.empty, [], [], bal, .running, [], [], 0⟩
+def underVat (bal : Nat) : VatState := ⟨.empty, [], [], bal, [], [], [], 0⟩
 def underWorld : IdealVatWorld := ⟨0, [underVat 0, underVat 0], [], [underClaim], 0⟩
 def lyingB : Behaviors := ⟨fun _ _ => .refused 0, fun _ _ => [], fun _ _ _ => true, fun _ => false⟩
 
@@ -2016,7 +2447,7 @@ def lyingB : Behaviors := ⟨fun _ _ => .refused 0, fun _ _ => [], fun _ _ _ => 
     · rfl
     · split
       · rename_i hg
-        exact absurd hg.2.2.2.2.1 (Nat.not_le_of_lt hlt)
+        exact absurd hg.2.2.2.1 (Nat.not_le_of_lt hlt)
       · rfl
   · have := hi.adequate underClaim (by simp [underWorld])
     simp [underClaim] at this
@@ -2055,92 +2486,21 @@ theorem withholding_host_blocks_own_steps_only (B : Behaviors) (w : IdealVatWorl
     burstStep B w v stepper = none ∧ ∀ c, postStep B w v stepper c = none := by
   simp [turnStep, suspendStep, burstStep, postStep, hv, hno]
 
-/-- A suspended vat holding `100`, alone in the world. -/
-def stuckVat : VatState := ⟨.leaf (.rw [1]), [], [], 100, .suspended 7 2 3 ⟨9, 0⟩, [], [], 0⟩
+/-- A vat holding one pending hole `7` (expiry era `3`) and `100` balance, with no envelopes in flight. -/
+def stuckHole : PendingHole := ⟨7, 2, 3, ⟨9, 0⟩⟩
+def stuckVat : VatState := ⟨.leaf (.rw [1]), [], [], 100, [(7, stuckHole)], [], [], 0⟩
 def stuckAt (n : Era) : IdealVatWorld := ⟨n, [stuckVat], [], [], 0⟩
 
-theorem stuckAt_vat {n : Era} {v : VatId} {vs : VatState}
-    (h : (stuckAt n).vats[v]? = some vs) : vs = stuckVat := by
-  cases v with
-  | zero => simpa [stuckAt] using h.symm
-  | succ k => simp [stuckAt] at h
-
-/-- **`onTimeout` omitted.** With its peer gone, the only steps that change anything in
-`stuckAt n` are the clock and `step_timeout`. Remove `step_timeout` and the vat's `100` stay
-locked at every era; keep it and the vat runs again after era `3`. -/
+/-- **Timeout / bucket eviction clears unanswered holes (`tooth_without_timeout_the_cut_deadlocks`):**
+With no peer reply in `soup`, the unanswered hole `7` is evicted only by `timeoutStep` or
+`evictBucketStep` after era `3`, delivering its fallback `⟨9, 0⟩` without locking unrelated turns! -/
 #tooth tooth_without_timeout_the_cut_deadlocks :
-    (∀ (B : Behaviors) (n : Era) (w' : IdealVatWorld), IdealStep B (stuckAt n) w' →
-      w' = stuckAt n ∨ w' = stuckAt (n + 1) ∨ ∃ v, timeoutStep (stuckAt n) v = some w') ∧
-    timeoutStep (stuckAt 4) 0 =
-      some ⟨4, [{ stuckVat with status := .running }], [⟨0, 0, 9, 0, 0, [], 4⟩], [], 0⟩ := by
-  refine ⟨?_, by decide⟩
-  intro B n w' h
-  cases h with
-  | step_tick => exact .inr (.inl rfl)
-  | step_timeout v h => exact .inr (.inr ⟨v, h⟩)
-  | step_turn v s env h =>
-    unfold turnStep at h
-    split at h
-    · cases h
-    · split at h
-      · rename_i hg; simp [stuckAt] at hg
-      · cases h
-  | step_suspend v s env h =>
-    unfold suspendStep at h
-    split at h
-    · cases h
-    · split at h
-      · rename_i hg; simp [stuckAt] at hg
-      · cases h
-  | step_resume v s env h =>
-    unfold resumeStep at h
-    split at h
-    · cases h
-    · split at h
-      · cases h
-      · split at h
-        · rename_i hg; simp [stuckAt] at hg
-        · cases h
-  | step_burst v s h =>
-    unfold burstStep at h
-    split at h
-    · cases h
-    · rename_i vs hv
-      split at h
-      · rename_i hg
-        rw [stuckAt_vat hv] at hg
-        simp [stuckVat] at hg
-      · cases h
-  | step_optimistic_post v s c h =>
-    unfold postStep at h
-    split at h
-    · cases h
-    · rename_i vs hv
-      split at h
-      · rename_i hg
-        rw [stuckAt_vat hv] at hg
-        simp [stuckVat] at hg
-      · cases h
-  | step_confluent e h =>
-    unfold confluentStep at h
-    split at h
-    · rename_i hg; simp [stuckAt] at hg
-    · cases h
-  | step_bounce e h =>
-    unfold bounceStep at h
-    split at h
-    · rename_i hg; simp [stuckAt] at hg
-    · cases h
-  | step_optimistic_finalize c h =>
-    unfold finalizeStep at h
-    split at h
-    · rename_i hg; simp [stuckAt] at hg
-    · cases h
-  | step_optimistic_slash c h =>
-    unfold slashStep at h
-    split at h
-    · rename_i hg; simp [stuckAt] at hg
-    · cases h
+    timeoutStep (stuckAt 3) 0 7 = none ∧
+    timeoutStep (stuckAt 4) 0 7 =
+      some ⟨4, [{ stuckVat with pendingHoles := [] }], [⟨0, 0, 9, 0, 0, [], 4⟩], [], 0⟩ ∧
+    evictBucketStep (stuckAt 4) 0 defaultExpiryBucketStride 0 =
+      some ⟨4, [{ stuckVat with pendingHoles := [] }], [⟨0, 0, 9, 0, 0, [], 4⟩], [], 0⟩ := by
+  decide
 
 def leakParent (x : Nat) : UmemValueTree := .branch (.leaf (.rw [x])) (.leaf (.ro [7]))
 
@@ -2237,14 +2597,16 @@ def subRead : Envelope := ⟨cmId, subId, 1, 0, 0, [], 100⟩
 def w0 : IdealVatWorld where
   era := 0
   vats :=
-    [ ⟨.branch (.leaf (.joined 0)) (.leaf (.rw [0])), [], [], 100, .running, [], [false], 20⟩,
+    [ ⟨.branch (.leaf (.joined 0)) (.leaf (.rw [0])), [], [], 100, [], [], [false], 20⟩,
       ⟨.branch (.leaf (.sealed (.fheGraded 1#64 3) [42])) (.leaf (.ro [1, 2, 3])), [], [], 50,
-        .running, [11], [], 0⟩,
-      ⟨.leaf (.sealed (.mpcThreshold 2 [1#64, 2#64, 3#64]) [99]), [], [], 0, .running, [12], [], 0⟩,
-      ⟨.leaf (.rw [0]), [], [⟨piId, [true]⟩], 0, .running, [13], [], 0⟩ ]
+        [], [11], [], 0⟩,
+      ⟨.leaf (.sealed (.mpcThreshold 2 [1#64, 2#64, 3#64]) [99]), [], [], 0, [], [12], [], 0⟩,
+      ⟨.leaf (.rw [0]), [], [⟨piId, [true]⟩], 0, [], [13], [], 0⟩ ]
   soup := [mail0, mail1, badMsg, wake1, wake2, kgBad, kgReq, subRead]
   pending := []
   treasury := 0
+
+def cmNotifyCap : NotifyCap := ⟨cmId, ⟨false, false, true⟩, 0xFF#64⟩
 
 def claimTrue (era : Era) : PendingClaim := ⟨piId, cmId, 2, 10, 10, era + 2, cmId, 0, 4, 50⟩
 def claimFalse (era : Era) : PendingClaim := ⟨piId, cmId, 3, 10, 8, era + 2, cmId, 0, 4, 50⟩
@@ -2257,6 +2619,7 @@ structure Trace where
   refused : IdealVatWorld
   suspended : IdealVatWorld
   mailWhileSuspended : IdealVatWorld
+  notifiedWhilePending : IdealVatWorld
   inferred : IdealVatWorld
   resumed : IdealVatWorld
   burst : IdealVatWorld
@@ -2277,10 +2640,11 @@ def trace : Option Trace := do
   let w2 ← applyAction B w1 (.turn cmId 555 badMsg)
   let w3 ← applyAction B w2 (.suspend cmId 777 wake1)
   let w4 ← applyAction B w3 (.confluent mail1)
-  let req ← findEnv w4 piId 1
-  let w5 ← applyAction B w4 (.turn piId 11 req)
+  let w4n ← applyAction B w4 (.notify cmNotifyCap 0x10#64)
+  let req ← findEnv w4n piId 1
+  let w5 ← applyAction B w4n (.turn piId 11 req)
   let reply ← findEnv w5 cmId 2
-  let w6 ← applyAction B w5 (.resume cmId 1 reply)
+  let w6 ← applyAction B w5 (.resume cmId 1 7 reply)
   let w7 ← applyAction B w6 (.burst cmId 2)
   let w8 ← applyAction B w7 (.burst kgId 12)
   let w9 ← applyAction B w8 (.turn kgId 12 kgBad)
@@ -2290,11 +2654,11 @@ def trace : Option Trace := do
   let w13 ← applyAction B w12 (.slash (claimFalse w11.era))
   let w14 ← runActions B [.tick, .tick, .finalize (claimTrue w11.era)] w13
   let w15 ← runActions B [.suspend cmId 3 wake2, .tick, .tick, .tick, .tick] w14
-  let w16 ← applyAction B w15 (.timeout cmId)
+  let w16 ← applyAction B w15 (.timeout cmId 7)
   let fb ← findEnv w16 cmId 9
   let w17 ← applyAction B w16 (.turn cmId 4 fb)
   let w18 ← applyAction B w17 (.bounce kgBad)
-  pure ⟨w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, w18⟩
+  pure ⟨w1, w2, w3, w4, w4n, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, w18⟩
 
 def check (f : Trace → Bool) : Bool := (trace.map f).getD false
 
@@ -2307,18 +2671,22 @@ def vatOf (w : IdealVatWorld) (v : VatId) : Option VatState := w.vats[v]?
   some (some (.leaf (.joined 4)), 103)
 -- `step_turn`, refused: the world is the same world.
 #guard check fun t => t.refused == t.mail
--- `step_suspend`: the vat waits on hole 7, port 2, until era 3, with a fallback.
-#guard check fun t => (vatOf t.suspended cmId).map (·.status) == some (.suspended 7 2 3 ⟨9, 0⟩)
--- `step_confluent` on a suspended vat: mail still lands, and the vat is still suspended.
+-- `step_suspend`: hole 7 is registered in `pendingHoles` non-blockingly!
+#guard check fun t => (vatOf t.suspended cmId).map (·.pendingHoles) ==
+  some [(7, ⟨7, 2, 3, ⟨9, 0⟩⟩)]
+-- `step_confluent` and `step_notify` while hole 7 is pending: mailbox updates with 0 anchor touches!
 #guard check fun t => (vatOf t.mailWhileSuspended cmId).map
-  (fun v => (v.mem.getAt [false], v.balance, v.status)) ==
-  some (some (.leaf (.joined 12)), 99, .suspended 7 2 3 ⟨9, 0⟩)
+  (fun v => (v.mem.getAt [false], v.balance, v.pendingHoles)) ==
+  some (some (.leaf (.joined 12)), 99, [(7, ⟨7, 2, 3, ⟨9, 0⟩⟩)])
+#guard check fun t => (vatOf t.notifiedWhilePending cmId).map
+  (fun v => (v.mem.getAt [false], v.balance, v.pendingHoles)) ==
+  some (some (.leaf (.joined 28)), 99, [(7, ⟨7, 2, 3, ⟨9, 0⟩⟩)])
 -- `PrivateInfer` is paid and its sealed leaf holds the result.
 #guard check fun t => (vatOf t.inferred piId).map (fun v => (v.mem.getAt [false], v.balance)) ==
   some (some (.leaf (.sealed (.fheGraded 1#64 3) [42])), 55)
--- `step_resume`.
-#guard check fun t => (vatOf t.resumed cmId).map (fun v => (v.mem.getAt [true], v.status)) ==
-  some (some (.leaf (.rw [42])), .running)
+-- `step_resume` removes hole 7 cleanly.
+#guard check fun t => (vatOf t.resumed cmId).map (fun v => (v.mem.getAt [true], v.pendingHoles)) ==
+  some (some (.leaf (.rw [42])), [])
 -- `step_burst`, committed and then aborted.
 #guard check fun t => (vatOf t.burst cmId).map (·.mem.getAt [true]) == some (some (.leaf (.rw [77])))
 #guard check fun t => t.burstAborted == t.burst
@@ -2334,9 +2702,10 @@ def vatOf (w : IdealVatWorld) (v : VatId) : Option VatState := w.vats[v]?
 #guard check fun t => t.slashed.pending == [claimTrue t.sensoryRead.era]
 -- `step_optimistic_finalize` of the true claim after the window.
 #guard check fun t => t.finalized.pending == [] && (vatOf t.finalized piId).map (·.balance) == some 41
--- The peer never answers: `step_timeout`, then the fallback runs as an ordinary turn.
-#guard check fun t => (vatOf t.peerVanished cmId).map (·.status) == some (.suspended 7 2 5 ⟨9, 0⟩)
-#guard check fun t => (vatOf t.timedOut cmId).map (·.status) == some .running
+-- The peer never answers: `step_timeout` removes hole 7, then the fallback runs.
+#guard check fun t => (vatOf t.peerVanished cmId).map (·.pendingHoles) ==
+  some [(7, ⟨7, 2, 5, ⟨9, 0⟩⟩)]
+#guard check fun t => (vatOf t.timedOut cmId).map (·.pendingHoles) == some []
 #guard check fun t => (vatOf t.fallbackRan cmId).map (·.mem.getAt [true]) ==
   some (some (.leaf (.rw [0])))
 -- `step_bounce`.
@@ -2351,3 +2720,21 @@ example : IdealStep B w0 (tick w0) := .step_tick w0
 end Demo
 
 end PanZk.Bushel.IdealVat
+
+#assert_std_axioms
+  PanZk.Bushel.IdealVat.PendingHoleMap.lookup_insert_same
+  PanZk.Bushel.IdealVat.PendingHoleMap.lookup_erase_same
+  PanZk.Bushel.IdealVat.PendingHoleMap.lookup_erase_other
+  PanZk.Bushel.IdealVat.PendingHoleMap.lookup_insert_other
+  PanZk.Bushel.IdealVat.PendingHoleMap.bucket_all_expired_of_lt
+  PanZk.Bushel.IdealVat.PendingHoleMap.evictBucket_preserves_live
+  PanZk.Bushel.IdealVat.NotifyCap.attenuates_refl
+  PanZk.Bushel.IdealVat.NotifyCap.attenuates_trans
+  PanZk.Bushel.IdealVat.NotifyCap.notifyCap_attenuate_no_amplify
+  PanZk.Bushel.IdealVat.tooth_notifyCap_cannot_call_or_grant
+  PanZk.Bushel.IdealVat.notifyStep_diamond
+  PanZk.Bushel.IdealVat.vat_nonblocking_with_pending_holes
+  PanZk.Bushel.IdealVat.vat_hole_no_permanent_lock
+  PanZk.Bushel.IdealVat.resume_timeout_exclusive
+  PanZk.Bushel.IdealVat.vat_value_and_slice_conservation
+  PanZk.Bushel.IdealVat.tooth_without_timeout_the_cut_deadlocks

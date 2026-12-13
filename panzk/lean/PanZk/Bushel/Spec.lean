@@ -1,4 +1,6 @@
 import Dsig.Digest50
+import Dsig.Tooth
+import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.Authmesh
 
 /-! # `PanZk.Bushel.Spec` — bushels: classes of durable objects with conservation ports
@@ -66,6 +68,16 @@ structure BushelInstance where
 def BushelInstance.target (inst : BushelInstance) : Target :=
   ⟨inst.bushelId, inst.instanceId⟩
 
+/-- Canonical per-cell identifier `(BushelId, InstanceId)`. Mutable ordering custody and
+two-phase anchor migration live strictly per `CellId`, never at class level. -/
+abbrev CellId := BushelId × InstanceId
+
+/-- Convert a `CellId` to a capability `Target`. -/
+def CellId.toTarget (cell : CellId) : Target := ⟨cell.1, cell.2⟩
+
+/-- Convert a capability `Target` to a `CellId`. -/
+def Target.toCellId (t : Target) : CellId := (t.bushelId, t.instanceId)
+
 /-- Where the ordered history of an object is anchored. There are several, and an object can
 leave one for another (`PanZk.Bushel.Meta`). -/
 inductive OrderingDomain where
@@ -77,6 +89,52 @@ inductive OrderingDomain where
   /-- A checkpoint chain. -/
   | checkpointSpine (domainId : Digest50)
   deriving DecidableEq
+
+/-- How a claim about a step or conservation leg is certified (single-source taint lattice). -/
+inductive CertGrade where
+  /-- A zero-knowledge proof checked before the step takes effect. -/
+  | immediateZk
+  /-- A bonded optimistic claim, final after `windowSlots` unless refuted. -/
+  | optimisticWindow (minBond windowSlots : Nat)
+  deriving DecidableEq, Repr
+
+namespace CertGrade
+
+/-- The grade of something that depends on both: the weaker bond and the longer window. -/
+def join : CertGrade → CertGrade → CertGrade
+  | .immediateZk, g => g
+  | g, .immediateZk => g
+  | .optimisticWindow b1 w1, .optimisticWindow b2 w2 => .optimisticWindow (min b1 b2) (max w1 w2)
+
+/-- A grade admits a value at risk when a refutation would pay at least that much. -/
+def admits : CertGrade → Nat → Prop
+  | .immediateZk, _ => True
+  | .optimisticWindow b _, v => v ≤ b
+
+/-- Number of slots before finality (`0` for `immediateZk`). -/
+def finalAfter : CertGrade → Nat
+  | .immediateZk => 0
+  | .optimisticWindow _ w => w
+
+theorem join_comm (a b : CertGrade) : join a b = join b a := by
+  cases a <;> cases b <;> simp only [join, Nat.min_comm, Nat.max_comm]
+
+theorem join_assoc (a b c : CertGrade) : join (join a b) c = join a (join b c) := by
+  cases a <;> cases b <;> cases c <;> simp only [join, Nat.min_assoc, Nat.max_assoc]
+
+/-- **Taint propagation.** A composite admits a value at risk exactly when every part does:
+one under-bonded optimistic input taints everything computed from it, and no amount of
+`immediateZk` on the other inputs removes the taint. -/
+theorem join_admits_iff (a b : CertGrade) (v : Nat) :
+    (join a b).admits v ↔ a.admits v ∧ b.admits v := by
+  cases a <;> cases b <;> simp only [join, admits, true_and, and_true]
+  omega
+
+theorem join_finalAfter (a b : CertGrade) :
+    (join a b).finalAfter = max a.finalAfter b.finalAfter := by
+  cases a <;> cases b <;> simp [join, finalAfter]
+
+end CertGrade
 
 /-- The name of an asset: the id of the bushel that issues it. It is independent of any code
 digest (re-exporting canonical `Dsig.AssetId`). -/
@@ -1052,4 +1110,195 @@ theorem contestedPeerExit_independent {Opening : Type} (M : PeerExitModel Openin
   unfold PeerExitModel.exitCell
   exact ite_eq_left ⟨hWin, hc'.2.1, hc'.2.2.1, hNot, hLeaf, hEscrow⟩
 
+/-! ## Issuer Transfer Hooks (Token Hooks via `DRGLINK/BUS/v1`-linked `SVB6` residual membranes) -/
+
+/-- A verified `DRGLINK/BUS/v1`-linked `SVB6` residual membrane discharge presented for an
+`AssetId` whose issuer class pins `transferHook = some hookBookDigest`. -/
+structure IssuerHookDischarge where
+  asset : AssetId
+  hookBookDigest : Digest50
+  busSchema : BitVec 64
+  portCommit : Digest50
+  residualAccepted : Bool
+  deriving DecidableEq
+
+/-- Class-level lookup mapping an `AssetId` (`BushelId`) to its optional pinned `SVB6`
+`transferHook` book digest (`MetaState.transferHook`). -/
+abbrev HookRegistry := AssetId → Option Digest50
+
+/-- Whether a delta vector moves any non-zero amount of asset `a` (even when legs sum to zero
+in a balanced multi-party transfer or `CoReceipt`). -/
+def DeltaVec.movesAsset (ds : DeltaVec) (a : AssetId) : Bool :=
+  ds.any fun d => decide (d.asset = a) && decide (d.delta ≠ 0#64)
+
+/-- Whether `discharges` satisfies the issuer's pinned `transferHook` (if any) for `asset`
+bound to `expectedPort`. -/
+def issuerHookSatisfiedB (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (asset : AssetId) : Bool :=
+  match reg asset with
+  | none => true
+  | some hookBookDigest =>
+    discharges.any fun h =>
+      decide (h.asset = asset) &&
+      decide (h.hookBookDigest = hookBookDigest) &&
+      decide (h.portCommit = expectedPort) &&
+      h.residualAccepted
+
+/-- Propositional satisfaction of an `AssetId`'s pinned `transferHook`. -/
+def IssuerHookSatisfied (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (asset : AssetId) : Prop :=
+  ∀ hookBookDigest, reg asset = some hookBookDigest →
+    ∃ h ∈ discharges,
+      h.asset = asset ∧
+      h.hookBookDigest = hookBookDigest ∧
+      h.portCommit = expectedPort ∧
+      h.residualAccepted = true
+
+theorem issuerHookSatisfiedB_iff (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (asset : AssetId) :
+    issuerHookSatisfiedB reg expectedPort discharges asset = true ↔
+      IssuerHookSatisfied reg expectedPort discharges asset := by
+  unfold issuerHookSatisfiedB IssuerHookSatisfied
+  cases hreg : reg asset with
+  | none => simp
+  | some hookBookDigest =>
+    simp only [Option.some.injEq, forall_eq', List.any_eq_true, Bool.and_eq_true,
+      decide_eq_true_eq]
+    constructor
+    · rintro ⟨h, hm, ⟨⟨h1, h2⟩, h3⟩, h4⟩
+      exact ⟨h, hm, h1, h2, h3, h4⟩
+    · rintro ⟨h, hm, h1, h2, h3, h4⟩
+      exact ⟨h, hm, ⟨⟨h1, h2⟩, h3⟩, h4⟩
+
+/-- Executable hook-discharge gate over every non-zero delta of a `MixedJoint`. -/
+def MixedJoint.hooksDischargedB (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (ds : DeltaVec) : Bool :=
+  ds.all fun d =>
+    if d.delta == 0#64 then true else issuerHookSatisfiedB reg expectedPort discharges d.asset
+
+/-- A `MixedJoint` commits with issuer hooks when every leg is accepted, per-asset deltas
+balance to zero, AND every non-zero delta for a hook-pinned `AssetId` carries a verified
+`DRGLINK/BUS/v1`-linked `SVB6` residual membrane discharge of `hookBookDigest`. -/
+def MixedJoint.CommitsWithHooks (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (j : MixedJoint) : Prop :=
+  ∃ ds, MixedJoint.deltas? j = some ds ∧ Balanced ds ∧
+    ∀ d ∈ ds, d.delta ≠ 0#64 → IssuerHookSatisfied reg expectedPort discharges d.asset
+
+/-- Executable form of `MixedJoint.CommitsWithHooks`. -/
+def MixedJoint.commitsWithHooksB (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (j : MixedJoint) : Bool :=
+  match MixedJoint.deltas? j with
+  | some ds => balancedB ds && MixedJoint.hooksDischargedB reg expectedPort discharges ds
+  | none => false
+
+theorem MixedJoint.commitsWithHooksB_iff (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (j : MixedJoint) :
+    MixedJoint.commitsWithHooksB reg expectedPort discharges j = true ↔
+      MixedJoint.CommitsWithHooks reg expectedPort discharges j := by
+  unfold MixedJoint.commitsWithHooksB MixedJoint.CommitsWithHooks MixedJoint.hooksDischargedB
+  cases hd : MixedJoint.deltas? j with
+  | none => simp
+  | some ds =>
+    simp only [Bool.and_eq_true, balancedB_iff, List.all_eq_true]
+    constructor
+    · rintro ⟨hbal, hhooks⟩
+      refine ⟨ds, rfl, hbal, fun d hm hnz => ?_⟩
+      have h1 := hhooks d hm
+      have hbeq : (d.delta == 0#64) = false := by
+        cases hb : (d.delta == 0#64) with
+        | false => rfl
+        | true => exact absurd (eq_of_beq hb) hnz
+      rw [hbeq] at h1
+      exact (issuerHookSatisfiedB_iff reg expectedPort discharges d.asset).mp h1
+    · rintro ⟨ds', he, hbal, hhooks⟩
+      cases he
+      refine ⟨hbal, fun d hm => ?_⟩
+      by_cases hz : d.delta = 0#64
+      · simp [hz]
+      · have hbeq : (d.delta == 0#64) = false := by
+          cases hb : (d.delta == 0#64) with
+          | false => rfl
+          | true => exact absurd (eq_of_beq hb) hz
+        simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
+        exact (issuerHookSatisfiedB_iff reg expectedPort discharges d.asset).mpr (hhooks d hm hz)
+
+/-- Every hook-verified joint still commits and conserves every asset. -/
+theorem MixedJoint.commitsWithHooks_implies_commits (reg : HookRegistry) (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (j : MixedJoint)
+    (h : MixedJoint.CommitsWithHooks reg expectedPort discharges j) :
+    MixedJoint.Commits j := by
+  obtain ⟨ds, hds, hbal, _⟩ := h
+  exact ⟨ds, hds, hbal⟩
+
+/-- When no asset pins a transfer hook, `CommitsWithHooks` coincides with `Commits`. -/
+theorem MixedJoint.commitsWithHooks_of_no_hooks (expectedPort : Digest50)
+    (discharges : List IssuerHookDischarge) (j : MixedJoint) :
+    MixedJoint.CommitsWithHooks (fun _ => none) expectedPort discharges j ↔
+      MixedJoint.Commits j := by
+  constructor
+  · exact MixedJoint.commitsWithHooks_implies_commits _ _ _ _
+  · rintro ⟨ds, hds, hbal⟩
+    exact ⟨ds, hds, hbal, fun _ _ _ _ hreg => by cases hreg⟩
+
+/-- **Negative tooth (`tooth_missing_issuer_hook_rejected`):**
+When an `AssetId` class pins `transferHook = some hookBookDigest`, a balanced two-leg
+`MixedJoint` moving non-zero delta for that `AssetId` is STRICTLY REJECTED whenever:
+1. No discharge is presented (`discharges = []`), OR
+2. Every presented discharge names a wrong `hookBookDigest`, wrong `DRGLINK/BUS/v1` `portCommit`,
+   or an unaccepted residual membrane (`residualAccepted = false`). -/
+#tooth tooth_missing_issuer_hook_rejected :
+    ∀ (asset : AssetId) (hookBookDigest expectedPort : Digest50)
+      (reg : HookRegistry) (j : MixedJoint) (ds : DeltaVec) (d : AssetDelta),
+      reg asset = some hookBookDigest →
+      MixedJoint.deltas? j = some ds →
+      d ∈ ds → d.asset = asset → d.delta ≠ 0#64 →
+      (¬ MixedJoint.CommitsWithHooks reg expectedPort [] j ∧
+       MixedJoint.commitsWithHooksB reg expectedPort [] j = false) ∧
+      (∀ (discharges : List IssuerHookDischarge),
+        (∀ h ∈ discharges,
+          h.hookBookDigest ≠ hookBookDigest ∨ h.portCommit ≠ expectedPort ∨ h.residualAccepted = false) →
+        ¬ MixedJoint.CommitsWithHooks reg expectedPort discharges j) := by
+  intro asset hookBookDigest expectedPort reg j ds d hreg hds hmem hass hnz
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · rintro ⟨ds', hds', _, hhooks⟩
+    rw [hds] at hds'
+    cases hds'
+    have hsat := hhooks d hmem hnz
+    rw [hass] at hsat
+    obtain ⟨h, hm, _⟩ := hsat hookBookDigest hreg
+    cases hm
+  · cases hb : MixedJoint.commitsWithHooksB reg expectedPort [] j with
+    | false => rfl
+    | true =>
+      exfalso
+      obtain ⟨ds', hds', _, hhooks⟩ :=
+        (MixedJoint.commitsWithHooksB_iff reg expectedPort [] j).mp hb
+      rw [hds] at hds'
+      cases hds'
+      have hsat := hhooks d hmem hnz
+      rw [hass] at hsat
+      obtain ⟨h, hm, _⟩ := hsat hookBookDigest hreg
+      cases hm
+  · intro discharges hbad ⟨ds', hds', _, hhooks⟩
+    rw [hds] at hds'
+    cases hds'
+    have hsat := hhooks d hmem hnz
+    rw [hass] at hsat
+    obtain ⟨h, hm, _, hbk, hp, hacc⟩ := hsat hookBookDigest hreg
+    rcases hbad h hm with hne | hne | hf
+    · exact hne hbk
+    · exact hne hp
+    · rw [hf] at hacc; cases hacc
+
 end PanZk.Bushel
+
+#assert_std_axioms
+  PanZk.Bushel.CertGrade.join_comm
+  PanZk.Bushel.CertGrade.join_assoc
+  PanZk.Bushel.CertGrade.join_admits_iff
+  PanZk.Bushel.CertGrade.join_finalAfter
+  PanZk.Bushel.issuerHookSatisfiedB_iff
+  PanZk.Bushel.MixedJoint.commitsWithHooksB_iff
+  PanZk.Bushel.MixedJoint.commitsWithHooks_implies_commits
+  PanZk.Bushel.MixedJoint.commitsWithHooks_of_no_hooks
+  PanZk.Bushel.tooth_missing_issuer_hook_rejected

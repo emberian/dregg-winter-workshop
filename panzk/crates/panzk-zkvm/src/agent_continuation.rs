@@ -1366,7 +1366,9 @@ mod tests {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
             controller: ADMIN,
-            anchor_domain: OrderingDomain::LocalPeer,
+            default_domain: Some(OrderingDomain::LocalPeer),
+            min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
+            transfer_hook: None,
             method_table: Vec::new(),
             layout: [1u8; 50],
             layout_epoch: 0,
@@ -1545,12 +1547,13 @@ mod tests {
         let log_len = host.log().len();
         let evidence = kernel_evidence(&f, 1);
 
-        // A second turn cannot start while the first is suspended.
-        let other = form(genesis.clone(), kernel_spec(), b"toolu_other", None);
+        // Re-registering the exact same pending hole is refused, while a distinct concurrent hole
+        // can coexist in the non-blocking PendingHoleMap without head-of-line blocking.
         assert_eq!(
-            what(host.suspend_agent_turn(&other, &tag(&k, &host, AGENT, &other.digest()))),
-            "agent is already suspended"
+            what(host.suspend_agent_turn(&f, &tag(&k, &host, AGENT, &f.digest()))),
+            "pending hole already registered"
         );
+        let other = form(genesis.clone(), kernel_spec(), b"toolu_other", None);
 
         // A result that is not the kernel's output does not resume the turn.
         let ToolEvidence::Kernel(honest) = &evidence else {

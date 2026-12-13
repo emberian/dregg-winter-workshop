@@ -550,7 +550,9 @@ def demoClass : MetaState where
   vk := demoHonestDigest
   floorSpec := demoFloorDigest
   upgradePolicy := ⟨demoController⟩
-  anchorDomain := .localPeer
+  defaultDomain := some .localPeer
+  minConservationGrade := .immediateZk
+  transferHook := none
   methodTable := honestTable
   layout := 0#400
   layoutEpoch := 0

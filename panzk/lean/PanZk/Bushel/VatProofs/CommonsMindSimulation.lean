@@ -652,7 +652,7 @@ def canaryClaim (era bond window : Nat) : PendingClaim :=
   ⟨1, 0, 0, bond, bond, era + window, 1, 9, 0, 0⟩
 
 def claimantVat (bond : Nat) : VatState :=
-  ⟨.empty, [], [], bond, .running, [], [], 0⟩
+  ⟨.empty, [], [], bond, [], [], [], 0⟩
 
 def canaryWorld (P : CMParams) (s : CMState) (bond window : Nat) : IdealVatWorld :=
   ⟨s.epoch, [cmVat P s, claimantVat bond], [], [canaryClaim s.epoch bond window], 0⟩
