@@ -8,8 +8,10 @@
 use dreggference_wire::dregg_id::slash::FraudStatement;
 use dreggference_wire::ed448_slash::host_sha256;
 use dreggference_wire::pq_receipt::{
-    fraud_stmt_digest, ix, PqAttestation, MAX_STEP_ROWS, MAX_WRITE_CHUNK, SEED_MLDSA_JOB,
+    encode_open_job_in, fraud_stmt_digest, fraud_stmt_digest_in, ix, PqAttestation, MAX_STEP_ROWS,
+    MAX_WRITE_CHUNK, SEED_MLDSA_JOB,
 };
+use dreggference_wire::receipt::DeploymentDomain;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_system_interface::program as system_program;
@@ -30,6 +32,14 @@ pub fn mldsa_job_pda(program: &Address, receipt_digest: &[u8; 32], owner: &Addre
 /// The digest keying the `ML-DSA-44` job of a `FraudStatement`'s canonical wire bytes.
 pub fn fraud_stmt_job_digest(stmt_wire: &[u8; FraudStatement::WIRE_LEN]) -> [u8; 32] {
     fraud_stmt_digest(host_sha256, stmt_wire)
+}
+
+/// Deployment-bound (`v2`) digest keying the `ML-DSA-44` job of a `FraudStatement`.
+pub fn fraud_stmt_job_digest_in(
+    deployment: &DeploymentDomain,
+    stmt_wire: &[u8; FraudStatement::WIRE_LEN],
+) -> [u8; 32] {
+    fraud_stmt_digest_in(host_sha256, deployment, stmt_wire)
 }
 
 fn ix_open_mldsa_job(
@@ -62,6 +72,20 @@ pub fn ix_open_mldsa_receipt_job(
     ix_open_mldsa_job(ix::OPEN_MLDSA_RECEIPT_JOB, program, owner, operator, receipt_digest)
 }
 
+/// Open a deployment-bound (`v2`) `ML-DSA-44` receipt job (`"DRGCHN/SATTS/v2" || program || genesis || digest`).
+pub fn ix_open_mldsa_receipt_job_in(
+    program: &Address,
+    cluster_genesis: &[u8; 32],
+    owner: &Address,
+    operator: &Address,
+    receipt_digest: &[u8; 32],
+) -> Option<Instruction> {
+    let data = encode_open_job_in(ix::OPEN_MLDSA_RECEIPT_JOB, receipt_digest, cluster_genesis)?;
+    let mut ix = ix_open_mldsa_receipt_job(program, owner, operator, receipt_digest);
+    ix.data = data.to_vec();
+    Some(ix)
+}
+
 /// Open the job verifying `operator`'s `ML-DSA-44` attestation of the fraud statement with
 /// digest `stmt_digest` ([`fraud_stmt_job_digest`]).
 pub fn ix_open_mldsa_fraud_stmt_job(
@@ -71,6 +95,20 @@ pub fn ix_open_mldsa_fraud_stmt_job(
     stmt_digest: &[u8; 32],
 ) -> Instruction {
     ix_open_mldsa_job(ix::OPEN_MLDSA_FRAUD_STMT_JOB, program, owner, operator, stmt_digest)
+}
+
+/// Open a deployment-bound (`v2`) `ML-DSA-44` fraud-statement job (`"DRGCHN/FSTMT/v2" || program || genesis || digest`).
+pub fn ix_open_mldsa_fraud_stmt_job_in(
+    program: &Address,
+    cluster_genesis: &[u8; 32],
+    owner: &Address,
+    operator: &Address,
+    stmt_digest: &[u8; 32],
+) -> Option<Instruction> {
+    let data = encode_open_job_in(ix::OPEN_MLDSA_FRAUD_STMT_JOB, stmt_digest, cluster_genesis)?;
+    let mut ix = ix_open_mldsa_fraud_stmt_job(program, owner, operator, stmt_digest);
+    ix.data = data.to_vec();
+    Some(ix)
 }
 
 /// The `WRITE_MLDSA_RECEIPT_JOB` instructions staging `att` (`pk || signature`), one per

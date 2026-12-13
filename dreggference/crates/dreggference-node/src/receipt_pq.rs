@@ -163,4 +163,65 @@ mod tests {
         let other = FraudStatement { payload_digest: [8; 32], ..stmt };
         assert!(!fatt.verify_fraud_statement(&fraud_stmt_digest(sha256, &other.to_bytes())));
     }
+
+    #[test]
+    fn host_receipt_pq_key_roundtrips_v1_and_v2_through_program_mldsa_cursor() {
+        use dreggference_wire::mldsa44::{Mldsa44Cursor, MLDSA44_ROWS};
+
+        let key = ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed([0x42; 57]));
+        let domain_a = DeploymentDomain::new([0xA1; 32], [0xA2; 32]);
+        let domain_b = DeploymentDomain::new([0xA1; 32], [0xB2; 32]);
+        let wrong_program = DeploymentDomain::new([0xC1; 32], [0xA2; 32]);
+
+        let run_program_cursor =
+            |att: &PqAttestation, kind: MldsaJobKind, deployment: Option<&DeploymentDomain>, digest: &[u8; 32]| {
+                let begun = match deployment {
+                    Some(dom) => {
+                        let msg = kind.attest_message_in(dom, digest);
+                        Mldsa44Cursor::begin(&att.pk, &msg, kind.ctx(), &att.signature)
+                    }
+                    None => {
+                        let msg = kind.attest_message(digest);
+                        Mldsa44Cursor::begin(&att.pk, &msg, kind.ctx(), &att.signature)
+                    }
+                };
+                let Some(mut cur) = begun else {
+                    return false;
+                };
+                cur.step_rows(&att.pk, &att.signature, MLDSA44_ROWS);
+                cur.finish_in_place(&att.signature)
+            };
+
+        // 1. StreamReceipt v1 & v2 envelopes + wrong-deployment / v1-vs-v2 rejection.
+        let r_digest_v1 = [0x31; 32];
+        let r_digest_v2 = [0x32; 32];
+        let r_att_v1 = key.attest(&r_digest_v1);
+        let r_att_v2 = key.attest_in(&domain_a, &r_digest_v2);
+        assert!(run_program_cursor(&r_att_v1, MldsaJobKind::StreamReceipt, None, &r_digest_v1));
+        assert!(!run_program_cursor(&r_att_v1, MldsaJobKind::StreamReceipt, Some(&domain_a), &r_digest_v1));
+        assert!(run_program_cursor(&r_att_v2, MldsaJobKind::StreamReceipt, Some(&domain_a), &r_digest_v2));
+        assert!(!run_program_cursor(&r_att_v2, MldsaJobKind::StreamReceipt, None, &r_digest_v2));
+        assert!(!run_program_cursor(&r_att_v2, MldsaJobKind::StreamReceipt, Some(&domain_b), &r_digest_v2));
+        assert!(!run_program_cursor(&r_att_v2, MldsaJobKind::StreamReceipt, Some(&wrong_program), &r_digest_v2));
+
+        // 2. FraudStatement v1 & v2 envelopes + wrong-deployment / v1-vs-v2 rejection.
+        let stmt = FraudStatement {
+            kind: dregg_id::slash::FraudKind::CorruptStreamColumn,
+            epoch: 5,
+            session_id: [0x15; 32],
+            round_or_step: 12,
+            accused_operator: dregg_id::node::OperatorId([0x25; 32]),
+            payload_digest: [0x35; 32],
+        };
+        let f_digest_v1 = fraud_stmt_digest(sha256, &stmt.to_bytes());
+        let f_digest_v2 = fraud_stmt_digest_in(sha256, &domain_a, &stmt.to_bytes());
+        let f_att_v1 = key.attest_fraud_statement(&stmt);
+        let f_att_v2 = key.attest_fraud_statement_in(&domain_a, &stmt);
+        assert!(run_program_cursor(&f_att_v1, MldsaJobKind::FraudStatement, None, &f_digest_v1));
+        assert!(!run_program_cursor(&f_att_v1, MldsaJobKind::FraudStatement, Some(&domain_a), &f_digest_v1));
+        assert!(run_program_cursor(&f_att_v2, MldsaJobKind::FraudStatement, Some(&domain_a), &f_digest_v2));
+        assert!(!run_program_cursor(&f_att_v2, MldsaJobKind::FraudStatement, None, &f_digest_v2));
+        assert!(!run_program_cursor(&f_att_v2, MldsaJobKind::FraudStatement, Some(&domain_b), &f_digest_v2));
+        assert!(!run_program_cursor(&f_att_v2, MldsaJobKind::FraudStatement, Some(&wrong_program), &f_digest_v2));
+    }
 }

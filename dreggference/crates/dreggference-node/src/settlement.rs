@@ -247,6 +247,7 @@ impl<C: ChainClient> SolanaSettlementBackend<C> {
             || header.owner != self.signer.pubkey().to_bytes()
             || header.operator != worker.to_bytes()
             || header.receipt_digest != *digest
+            || header.cluster_genesis != [0u8; 32]
         {
             return Err(SettlementError::Unexpected(
                 "existing ML-DSA-44 job does not match this receipt and challenger",
@@ -929,6 +930,7 @@ mod tests {
             owner: signer.pubkey().to_bytes(),
             operator: worker.to_bytes(),
             receipt_digest: digest,
+            cluster_genesis: [0u8; 32],
         };
         let client = JobChain {
             header,

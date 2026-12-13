@@ -5216,7 +5216,7 @@ mod ed448_slash_e2e {
             (old_id.0, old_sk.verifying_key().0, registered.mldsa44_pk_hash, rotated_at)
         );
         let until = id.prev_valid_until_slot;
-        assert_eq!(until, rotated_at + 16 + MAX_RECEIPT_FUTURE_SKEW_SLOTS);
+        assert_eq!(until, rotated_at + 16 + MAX_RECEIPT_FUTURE_SKEW_SLOTS + 1);
 
         // The cooldown refuses a second rotation, even once the old keys' window has closed.
         let again = rotate_node_id_args(&pid, &id, &old_sk, x448, old_root, registered.mldsa44_pk_hash);
@@ -5289,6 +5289,125 @@ mod ed448_slash_e2e {
         warp_slot(&mut env.svm, rotated_at + MIN_NODE_ROTATION_INTERVAL_SLOTS);
         send(&mut env, ix_rotate_operator_node_id(&pid, &op.pubkey(), 1, &again), &op);
         assert!(job_header(&env, &rotate_job_pda(&pid, &op.pubkey(), 1)).is_some());
+    }
+
+    /// On a pin-only rotation (`same Ed448 key + same pq_root => identical OperatorId`,
+    /// new `ML-DSA-44` pin), pre-rotation statements attested under the replaced `ML-DSA-44` pin
+    /// MUST still resolve to `previous_keys_at(slot)` and slash through the inclusive last receipt
+    /// slot `R + 10 + challenge_window_slots`, while mixed `(old_pin, new_pin)` pairs and expired
+    /// old-pin proofs are rejected with `MldsaKeyNotPinned`.
+    #[test]
+    fn pin_only_rotation_keeps_old_mldsa_pin_slashable_through_inclusive_window() {
+        use dreggference_sdk::ed448_slash::{
+            ix_finalize_node_rotation, ix_rotate_operator_node_id, rotate_job_pda, rotate_node_id_args,
+        };
+        use dreggference_wire::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS;
+
+        let mut env = setup_env();
+        let pid = env.program_id;
+        let op = env.operators[0].0.insecure_clone();
+        let same_ed_sk = Ed448SigningKey::from_seed([0x61; 57]);
+        let old_pq_seed = [0x61u8; 57];
+        let new_pq_seed = [0x62u8; 57];
+        let same_root = [0x71; 32];
+        let mut log = CuLog::new("pin_only_register");
+        assert_eq!(
+            register(&mut env, &op, &same_ed_sk, &Ed448SigningKey::from_seed(old_pq_seed), same_root, &mut log),
+            job_state::ACCEPTED
+        );
+        let same_id = OperatorId::derive(&same_ed_sk.verifying_key(), &same_root);
+        let registered = node_identity(&env, &op.pubkey()).unwrap();
+        let new_pin = super::mldsa44_pk_hash(&new_pq_seed);
+        assert_ne!(registered.mldsa44_pk_hash, new_pin);
+
+        // Rotate ONLY the ML-DSA-44 pin at slot R = 200 (keeping `same_ed_sk` and `same_root`).
+        let rotated_at = 200;
+        warp_slot(&mut env.svm, rotated_at);
+        let pin_rot_args = rotate_node_id_args(
+            &pid,
+            &registered,
+            &same_ed_sk,
+            registered.x448_pk,
+            same_root,
+            new_pin,
+        );
+        send(&mut env, ix_rotate_operator_node_id(&pid, &op.pubkey(), 0, &pin_rot_args), &op);
+        let rot_job = rotate_job_pda(&pid, &op.pubkey(), 0);
+        assert_eq!(crank(&mut env, &rot_job, &op, &mut log), job_state::ACCEPTED);
+        send(&mut env, ix_finalize_node_rotation(&pid, &op.pubkey(), &op.pubkey(), 0), &op);
+        let id = node_identity(&env, &op.pubkey()).unwrap();
+        assert_eq!(id.operator_id, id.prev_operator_id, "pin-only rotation preserves OperatorId");
+        let last_inclusive = rotated_at + 16 + MAX_RECEIPT_FUTURE_SKEW_SLOTS;
+        assert_eq!(id.prev_valid_until_slot, last_inclusive + 1);
+
+        // Warp to the EXACT inclusive last receipt slot `R + 10 + challenge_window_slots`.
+        warp_slot(&mut env.svm, last_inclusive);
+        let make_equiv = |round: u64| {
+            let (stmt_a, sig_a) = signed_statement(&stmt(FraudKind::CorruptStreamColumn, same_id, round, 0xC1), &same_ed_sk);
+            let (stmt_b, sig_b) = signed_statement(&stmt(FraudKind::CorruptStreamColumn, same_id, round, 0xD2), &same_ed_sk);
+            OpenEd448FraudArgs { stmt_a, sig_a, stmt_b, sig_b }
+        };
+
+        // 1. Mixed pins (stmt_a under old_pin, stmt_b under new_pin) MUST fail `MldsaKeyNotPinned`.
+        let mixed_ch = new_challenger(&mut env);
+        let mixed = make_equiv(80);
+        let d_a = fraud_stmt_job_digest(&mixed.stmt_a);
+        let d_b = fraud_stmt_job_digest(&mixed.stmt_b);
+        let (st_a, _) = prove_pq(
+            &mut env.svm,
+            &pid,
+            &mixed_ch.kp,
+            &op.pubkey(),
+            MldsaJobKind::FraudStatement,
+            &d_a,
+            &pq_attestation_kind(&old_pq_seed, MldsaJobKind::FraudStatement, &d_a),
+        );
+        let (st_b, _) = prove_pq(
+            &mut env.svm,
+            &pid,
+            &mixed_ch.kp,
+            &op.pubkey(),
+            MldsaJobKind::FraudStatement,
+            &d_b,
+            &pq_attestation_kind(&new_pq_seed, MldsaJobKind::FraudStatement, &d_b),
+        );
+        assert_eq!((st_a, st_b), (mldsa_job_state::ACCEPTED, mldsa_job_state::ACCEPTED));
+        let mixed_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &mixed_ch.kp.pubkey(), &op.pubkey(), &mixed),
+            &mixed_ch.kp,
+        );
+        expect_custom(&mixed_err, DreggError::MldsaKeyNotPinned);
+
+        // 2. Old-pin pre-rotation evidence slashes cleanly on the inclusive last slot `R + 10 + window`!
+        env.pq_seeds.insert(op.pubkey(), old_pq_seed);
+        let old_ch = new_challenger(&mut env);
+        let old_equiv = make_equiv(81);
+        let before = bond(&env, &op.pubkey());
+        assert_eq!(prove(&mut env, &old_ch, &op.pubkey(), &old_equiv, &mut log), job_state::ACCEPTED);
+        assert_eq!(bond(&env, &op.pubkey()).slashed_count, before.slashed_count + 1);
+
+        // 3. New-pin post-rotation evidence also slashes cleanly!
+        env.pq_seeds.insert(op.pubkey(), new_pq_seed);
+        let new_ch = new_challenger(&mut env);
+        let new_equiv = make_equiv(82);
+        let before2 = bond(&env, &op.pubkey());
+        assert_eq!(prove(&mut env, &new_ch, &op.pubkey(), &new_equiv, &mut log), job_state::ACCEPTED);
+        assert_eq!(bond(&env, &op.pubkey()).slashed_count, before2.slashed_count + 1);
+
+        // 4. One slot past `last_inclusive` (`R + 10 + window + 1`), an already-staged old-pin job
+        //    is refused at `OPEN_ED448_FRAUD_SLASH` with `MldsaKeyNotPinned`.
+        env.pq_seeds.insert(op.pubkey(), old_pq_seed);
+        let expired_ch = new_challenger(&mut env);
+        let expired = make_equiv(83);
+        accept_stmt_pq(&mut env, &expired_ch.kp, &op.pubkey(), &[expired.stmt_a, expired.stmt_b]);
+        warp_slot(&mut env.svm, last_inclusive + 1);
+        let exp_err = send_err(
+            &mut env,
+            ix_open_ed448_fraud_slash(&pid, &expired_ch.kp.pubkey(), &op.pubkey(), &expired),
+            &expired_ch.kp,
+        );
+        expect_custom(&exp_err, DreggError::MldsaKeyNotPinned);
     }
 }
 
@@ -5406,6 +5525,364 @@ fn mldsa_job_half_written_cannot_be_stepped_by_the_accused_and_still_accepts() {
     let crank = ix_crank_mldsa_receipt_job(&program, &challenger.pubkey(), &worker.pubkey(), &digest, FALLBACK_STEP_ROWS);
     send_tx(&mut env.svm, &[ix_compute_unit_limit(1_400_000), crank], &worker, &[&worker]);
     assert_eq!(state(&env.svm), mldsa_job_state::ACCEPTED, "the honest attestation still convicts");
+}
+
+/// End-to-end host-to-program round-trip for `v2` deployment-bound (`attest_message_in`)
+/// and `v1` (`attest_message`) `ML-DSA-44` jobs across BOTH `StreamReceipt` (`OPEN_BOND_DISPUTE`)
+/// and `FraudStatement` (`OPEN_ED448_FRAUD_SLASH`), plus negative wrong-deployment and version
+/// cross-wiring rejections.
+#[test]
+fn mldsa_v1_and_v2_deployment_bound_host_to_program_roundtrip_and_wrong_deployment_rejection() {
+    use dreggference_sdk::bond_dispute::{ix_open_bond_dispute_in, ix_stream_receipt_sig_in};
+    use dreggference_sdk::ed448_slash::{
+        ed448_job_pda, fraud_digest, ix_finalize_ed448_fraud_slash, ix_open_ed448_fraud_slash,
+        ix_open_ed448_fraud_slash_in, ix_step_ed448,
+    };
+    use dreggference_sdk::pq_receipt::{
+        fraud_stmt_job_digest_in, ix_open_mldsa_fraud_stmt_job_in, ix_open_mldsa_receipt_job_in,
+    };
+    use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
+    use dreggference_wire::dregg_id::node::OperatorId;
+    use dreggference_wire::dregg_id::slash::{FraudKind, FraudStatement, StatementDeployment};
+    use dreggference_wire::ed448_slash::{
+        job_state as ed_job_state, OpenEd448FraudArgs, OperatorNodeIdentity,
+    };
+    use dreggference_wire::pq_receipt::FraudStatementPqKey;
+    use dreggference_wire::receipt::{qauth_message_in, stream_attest_message_in, DeploymentDomain};
+
+    let mut env = setup_env();
+    let pid = env.program_id;
+    let genesis_a = [0xA7; 32];
+    let genesis_b = [0xB8; 32];
+    let domain_a = DeploymentDomain::new(pid.to_bytes(), genesis_a);
+    let domain_b = DeploymentDomain::new(pid.to_bytes(), genesis_b);
+
+    let worker_kp = env.operators[0].0.insecure_clone();
+    let worker_ed25519 = kp_signing_key(&worker_kp);
+    let seed = [0x53u8; 57];
+    verified_node_id(&mut env, &worker_kp, 0x53);
+    let ed448_sk = Ed448SigningKey::from_seed(seed);
+    let pq_key = FraudStatementPqKey::from_ed448(&ed448_sk);
+    let (_, raw_mldsa_sk) = operator_mldsa44(&seed);
+
+    let challenger = Keypair::new();
+    env.svm.airdrop(&challenger.pubkey(), 10_000_000_000).unwrap();
+    let challenger_dregg =
+        create_token_account(&mut env.svm, dregg_mint_address(), challenger.pubkey(), 0);
+
+    let run_mldsa_job = |svm: &mut LiteSVM, open_ix: Instruction, digest: &[u8; 32], att: &PqAttestation| -> u8 {
+        send_tx(svm, &[open_ix], &challenger, &[&challenger]);
+        for ix in ixs_write_mldsa_receipt_job(&pid, &challenger.pubkey(), digest, att) {
+            send_tx(svm, &[ix], &challenger, &[&challenger]);
+        }
+        let step = ix_step_mldsa_receipt_job(&pid, &challenger.pubkey(), &worker_kp.pubkey(), digest, DEFAULT_STEP_ROWS);
+        send_tx(svm, &[ix_compute_unit_limit(1_400_000), step], &challenger, &[&challenger]);
+        svm.get_account(&mldsa_job_pda(&pid, digest, &challenger.pubkey())).unwrap().data[mldsa_job::STATE]
+    };
+
+    // -----------------------------------------------------------------------------------------
+    // Part A: `StreamReceipt` v2 deployment-bound round-trip + negative wrong-deployment checks
+    // -----------------------------------------------------------------------------------------
+    let bad_fix = SyntheticDispute58Fixture::build(0x5EED_D582, Some(17));
+    send_tx(
+        &mut env.svm,
+        &[ix_register_stream_model(
+            &pid,
+            &env.authority.pubkey(),
+            &RegisterStreamModelArgs {
+                base: RegisterModelArgs {
+                    model_id: 91,
+                    ptq1_merkle_root: [0x91; 32],
+                    dim_m: 1,
+                    dim_k: bad_fix.dim_k as u32,
+                    dim_n: bad_fix.dim_n as u32,
+                    dim_r: 128,
+                    num_layers: 1,
+                    block_admissible_flag: 1,
+                    creator_royalty_pubkey: env.treasury_pk.to_bytes(),
+                    royalty_bps: 0,
+                },
+                w_mat_root: bad_fix.w_mat_tree.root(),
+                h_mat_root: [0u8; 32],
+                case_a_len: 0,
+                scale_mode: ScaleMode::ColMaxNorm7Int as u8,
+                scale_shift_s: 0,
+            },
+        )],
+        &env.authority,
+        &[&env.authority],
+    );
+    warp_slot(&mut env.svm, 300);
+    let client_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let client_pk = client_sk.verifying_key().to_bytes();
+    let receipt = StreamReceipt {
+        tab: [0u8; 32],
+        worker: worker_kp.pubkey().to_bytes(),
+        model_id: 91,
+        matrix_idx: 0,
+        m_rows: bad_fix.m_rows as u32,
+        seq: 1,
+        issued_slot: 300,
+        query_root: bad_fix.q_tree.root(),
+        ksk_root: [0u8; 32],
+        y_root: bad_fix.y_tree.root(),
+        b_star_root: bad_fix.b_tree.root(),
+        fee: 1_000,
+    };
+    let r_digest_a = receipt.digest_in(sha256, &domain_a);
+    let r_att_a = PqAttestation {
+        pk: *pq_key.pk(),
+        signature: qsag_cred::ml_dsa_sign_deterministic(
+            &raw_mldsa_sk,
+            &MldsaJobKind::StreamReceipt.attest_message_in(&domain_a, &r_digest_a),
+            MldsaJobKind::StreamReceipt.ctx(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap(),
+    };
+    assert!(r_att_a.verify_in(&domain_a, &r_digest_a));
+    assert!(!r_att_a.verify_in(&domain_b, &r_digest_a));
+
+    // A1 (negative): v2 attestation staged in a v1 unbound job MUST reject.
+    let st_v1_mismatch = run_mldsa_job(
+        &mut env.svm,
+        ix_open_mldsa_receipt_job(&pid, &challenger.pubkey(), &worker_kp.pubkey(), &r_digest_a),
+        &r_digest_a,
+        &r_att_a,
+    );
+    assert_eq!(st_v1_mismatch, mldsa_job_state::REJECTED);
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&pid, &challenger.pubkey(), &r_digest_a)],
+        &challenger,
+        &[&challenger],
+    );
+
+    // A2 (negative): v2 attestation opened under wrong cluster genesis `genesis_b` MUST reject.
+    let st_wrong_cluster = run_mldsa_job(
+        &mut env.svm,
+        ix_open_mldsa_receipt_job_in(&pid, &genesis_b, &challenger.pubkey(), &worker_kp.pubkey(), &r_digest_a).unwrap(),
+        &r_digest_a,
+        &r_att_a,
+    );
+    assert_eq!(st_wrong_cluster, mldsa_job_state::REJECTED);
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&pid, &challenger.pubkey(), &r_digest_a)],
+        &challenger,
+        &[&challenger],
+    );
+
+    // A3 (negative): an ACCEPTED v1 job over `r_digest_a` CANNOT be consumed by v2 `OPEN_BOND_DISPUTE`.
+    let r_att_forged_v1 = pq_attestation(&seed, &r_digest_a);
+    assert_eq!(
+        run_mldsa_job(
+            &mut env.svm,
+            ix_open_mldsa_receipt_job(&pid, &challenger.pubkey(), &worker_kp.pubkey(), &r_digest_a),
+            &r_digest_a,
+            &r_att_forged_v1,
+        ),
+        mldsa_job_state::ACCEPTED
+    );
+    let bond_args = OpenBondDisputeArgs {
+        receipt,
+        client_pubkey: client_pk,
+        min_slot: 300,
+        worker_binding: None,
+        manifest: None,
+        h_manifest: None,
+        b_star_opening: Some((
+            bad_fix.row_t as u32,
+            bad_fix.col_j as u32,
+            bad_fix.b_star[bad_fix.cell()],
+            bad_fix.b_tree.prove_bytes(bad_fix.cell()),
+        )),
+    };
+    let worker_sig_a = worker_ed25519
+        .sign(&stream_attest_message_in(&domain_a, &r_digest_a))
+        .to_bytes();
+    let client_sig_a = client_sk
+        .sign(&qauth_message_in(
+            &domain_a,
+            &receipt.tab,
+            receipt.seq,
+            &receipt.query_root,
+            &receipt.ksk_root,
+            300,
+            receipt.fee,
+        ))
+        .to_bytes();
+    let cross_ver_err = send_tx_err(
+        &mut env.svm,
+        &[
+            ix_stream_receipt_sig_in(&domain_a, &receipt, &worker_sig_a, &client_pk, 300, &client_sig_a),
+            ix_open_bond_dispute_in(&pid, &genesis_a, &env.court_id, &challenger.pubkey(), &bond_args).unwrap(),
+        ],
+        &challenger,
+        &[&challenger],
+    );
+    expect_custom(&cross_ver_err, DreggError::MldsaJobInvalid);
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&pid, &challenger.pubkey(), &r_digest_a)],
+        &challenger,
+        &[&challenger],
+    );
+
+    // A4 (positive): v2 deployment-bound receipt ML-DSA job ACCEPTS and opens v2 `OPEN_BOND_DISPUTE`!
+    assert_eq!(
+        run_mldsa_job(
+            &mut env.svm,
+            ix_open_mldsa_receipt_job_in(&pid, &genesis_a, &challenger.pubkey(), &worker_kp.pubkey(), &r_digest_a).unwrap(),
+            &r_digest_a,
+            &r_att_a,
+        ),
+        mldsa_job_state::ACCEPTED
+    );
+    send_tx(
+        &mut env.svm,
+        &[
+            ix_stream_receipt_sig_in(&domain_a, &receipt, &worker_sig_a, &client_pk, 300, &client_sig_a),
+            ix_open_bond_dispute_in(&pid, &genesis_a, &env.court_id, &challenger.pubkey(), &bond_args).unwrap(),
+        ],
+        &challenger,
+        &[&challenger],
+    );
+    let (cpi_pda, _) = dispute58_program_pda(
+        &env.court_id,
+        &pid,
+        &worker_kp.pubkey(),
+        &r_digest_a,
+        &challenger.pubkey(),
+    );
+    assert!(env.svm.get_account(&cpi_pda).is_some(), "v2 deployment-bound dispute must open");
+
+    // -----------------------------------------------------------------------------------------
+    // Part B: `FraudStatement` v2 deployment-bound round-trip + negative wrong-deployment checks
+    // -----------------------------------------------------------------------------------------
+    let id = OperatorNodeIdentity::unpack(
+        &env.svm.get_account(&dreggference_sdk::ed448_slash::node_id_pda(&pid, &worker_kp.pubkey()).0).unwrap().data,
+    )
+    .unwrap();
+    let stmt_domain_a = StatementDeployment::new(pid.to_bytes(), genesis_a);
+    let mk_stmt = |payload_byte: u8| FraudStatement {
+        kind: FraudKind::CorruptStreamColumn,
+        epoch: 9,
+        session_id: [0x44; 32],
+        round_or_step: 77,
+        accused_operator: OperatorId(id.operator_id),
+        payload_digest: [payload_byte; 32],
+    };
+    let (sa, sb) = (mk_stmt(0xE1), mk_stmt(0xE2));
+    let fraud_args = OpenEd448FraudArgs {
+        stmt_a: sa.to_bytes(),
+        sig_a: sa.sign_in(&stmt_domain_a, &ed448_sk).0,
+        stmt_b: sb.to_bytes(),
+        sig_b: sb.sign_in(&stmt_domain_a, &ed448_sk).0,
+    };
+    let f_dig_a = fraud_stmt_job_digest_in(&domain_a, &fraud_args.stmt_a);
+    let f_dig_b = fraud_stmt_job_digest_in(&domain_a, &fraud_args.stmt_b);
+    let f_att_a = pq_key.attest_in(&domain_a, &sa);
+    let f_att_b = pq_key.attest_in(&domain_a, &sb);
+
+    // B1 (negative): wrong cluster genesis `genesis_b` rejects the v2 fraud-statement attestation.
+    assert_eq!(
+        run_mldsa_job(
+            &mut env.svm,
+            ix_open_mldsa_fraud_stmt_job_in(&pid, &genesis_b, &challenger.pubkey(), &worker_kp.pubkey(), &f_dig_a).unwrap(),
+            &f_dig_a,
+            &f_att_a,
+        ),
+        mldsa_job_state::REJECTED
+    );
+    send_tx(
+        &mut env.svm,
+        &[ix_close_mldsa_receipt_job(&pid, &challenger.pubkey(), &f_dig_a)],
+        &challenger,
+        &[&challenger],
+    );
+
+    // B2 (positive): v2 fraud-statement jobs ACCEPT under `genesis_a`, refuse consumption by a
+    //     legacy v1 `OPEN_ED448_FRAUD_SLASH`, and convict cleanly under v2 `OPEN_ED448_FRAUD_SLASH`!
+    assert_eq!(
+        run_mldsa_job(
+            &mut env.svm,
+            ix_open_mldsa_fraud_stmt_job_in(&pid, &genesis_a, &challenger.pubkey(), &worker_kp.pubkey(), &f_dig_a).unwrap(),
+            &f_dig_a,
+            &f_att_a,
+        ),
+        mldsa_job_state::ACCEPTED
+    );
+    assert_eq!(
+        run_mldsa_job(
+            &mut env.svm,
+            ix_open_mldsa_fraud_stmt_job_in(&pid, &genesis_a, &challenger.pubkey(), &worker_kp.pubkey(), &f_dig_b).unwrap(),
+            &f_dig_b,
+            &f_att_b,
+        ),
+        mldsa_job_state::ACCEPTED
+    );
+    let mut legacy_with_v2_jobs = ix_open_ed448_fraud_slash(&pid, &challenger.pubkey(), &worker_kp.pubkey(), &fraud_args);
+    legacy_with_v2_jobs.accounts[6].pubkey = mldsa_job_pda(&pid, &f_dig_a, &challenger.pubkey());
+    legacy_with_v2_jobs.accounts[7].pubkey = mldsa_job_pda(&pid, &f_dig_b, &challenger.pubkey());
+    let mismatch_err = send_tx_err(
+        &mut env.svm,
+        &[ix_compute_unit_limit(1_400_000), legacy_with_v2_jobs],
+        &challenger,
+        &[&challenger],
+    );
+    expect_custom(&mismatch_err, DreggError::MldsaJobInvalid);
+
+    let before_bond = OperatorBond::unpack(
+        &env.svm.get_account(&operator_bond_pda(&pid, &worker_kp.pubkey()).0).unwrap().data,
+    )
+    .unwrap();
+    send_tx(
+        &mut env.svm,
+        &[
+            ix_compute_unit_limit(1_400_000),
+            ix_open_ed448_fraud_slash_in(&pid, &genesis_a, &challenger.pubkey(), &worker_kp.pubkey(), &fraud_args).unwrap(),
+        ],
+        &challenger,
+        &[&challenger],
+    );
+    let ed_digest = fraud_digest(&fraud_args).unwrap();
+    let ed_job = ed448_job_pda(&pid, &ed_digest, &challenger.pubkey()).0;
+    loop {
+        let st = env.svm.get_account(&ed_job).unwrap().data[dreggference_wire::ed448_slash::job::STATE];
+        if st != ed_job_state::RUNNING {
+            assert_eq!(st, ed_job_state::ACCEPTED);
+            break;
+        }
+        send_tx(
+            &mut env.svm,
+            &[ix_compute_unit_limit(1_400_000), ix_step_ed448(&pid, &challenger.pubkey(), &ed_job, None)],
+            &challenger,
+            &[&challenger],
+        );
+    }
+    send_tx(
+        &mut env.svm,
+        &[ix_finalize_ed448_fraud_slash(
+            &pid,
+            &challenger.pubkey(),
+            &challenger.pubkey(),
+            &worker_kp.pubkey(),
+            &ed_digest,
+            &challenger_dregg,
+            &env.treasury_dregg,
+            &dregg_mint_address(),
+        )],
+        &challenger,
+        &[&challenger],
+    );
+    let after_bond = OperatorBond::unpack(
+        &env.svm.get_account(&operator_bond_pda(&pid, &worker_kp.pubkey()).0).unwrap().data,
+    )
+    .unwrap();
+    assert_eq!(after_bond.slashed_count, before_bond.slashed_count + 1);
+    assert!(token_balance(&env.svm, &challenger_dregg) > 0);
 }
 
 /// The owner holds every tick's preimage; seeing the payee's release in flight, it cannot pair

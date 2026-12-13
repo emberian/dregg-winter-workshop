@@ -58,6 +58,17 @@ pub const POP_MESSAGE_LEN: usize = 12 + 32 + 32 + X448_LEN + 32;
 pub const ROTATE_DOMAIN: &[u8; 12] = b"DRGNDID1/ROT";
 /// Length of [`rotate_message`].
 pub const ROTATE_MESSAGE_LEN: usize = 12 + 32 + 32 + 8 + PUBLIC_KEY_LEN + PUBLIC_KEY_LEN + 32 + X448_LEN + 32;
+/// Number of slots (`challenge_window_slots + MAX_RECEIPT_FUTURE_SKEW_SLOTS + 1`) a rotation at
+/// slot `R` must retain the replaced key set in the half-open `[R, prev_valid_until_slot)`
+/// interval so every pre-rotation receipt (dated up to `R + MAX_RECEIPT_FUTURE_SKEW_SLOTS`)
+/// remains slashable through its inclusive last challenge slot `R + 10 + challenge_window_slots`.
+pub const fn rotation_accountability_slots(challenge_window_slots: u64) -> Option<u64> {
+    match challenge_window_slots.checked_add(crate::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS) {
+        Some(span) => span.checked_add(1),
+        None => None,
+    }
+}
+
 /// Minimum slots from one completed rotation to the next (about one day at 400 ms slots). A
 /// rotation also waits for the previous key set's slashing window to close, so at most one
 /// replaced key set is ever live beside the current one.
@@ -284,6 +295,27 @@ impl OperatorNodeIdentity {
             return Some(current);
         }
         self.previous_keys_at(slot).filter(|k| matches(k))
+    }
+
+    /// Resolve the slashable key set at `slot` for `operator_id`, disambiguating pin-only
+    /// rotations (where `current` and `prev` share `ed448_pk` + `pq_root` and hence the same
+    /// `operator_id`) by preferring the live key set whose `mldsa44_pk_hash` matches `mldsa_pin`.
+    /// When no live key set matches both `(operator_id, mldsa_pin)`, falls back to matching
+    /// `operator_id` alone so callers reject pin mismatches with `MldsaKeyNotPinned`.
+    pub fn slashable_keys_for_id_and_pin_at(
+        &self,
+        slot: u64,
+        operator_id: &[u8; 32],
+        mldsa_pin: Option<&[u8; 32]>,
+    ) -> Option<NodeKeys> {
+        if let Some(pin) = mldsa_pin {
+            if let Some(exact) = self.slashable_keys_at(slot, |k| {
+                &k.operator_id == operator_id && &k.mldsa44_pk_hash == pin
+            }) {
+                return Some(exact);
+            }
+        }
+        self.slashable_keys_at(slot, |k| &k.operator_id == operator_id)
     }
 
     /// Whether an `ML-DSA-44` key hashing to `pk_hash` speaks for this operator at `slot`.
@@ -1930,6 +1962,49 @@ mod tests {
         let long = registered.rotated(&new, &[11; 56], at, MIN_NODE_ROTATION_INTERVAL_SLOTS * 2).unwrap();
         assert_eq!(long.next_rotation_slot(), Some(at + MIN_NODE_ROTATION_INTERVAL_SLOTS * 2));
         assert_eq!(registered.rotated(&new, &[11; 56], u64::MAX, 1), None);
+
+        // Inclusive last receipt slot (`R + 10 + challenge_window_slots`) stays accountable, and
+        // pin-only rotation (unchanged `ed448_pk` + `pq_root` => identical `operator_id`) resolves
+        // pre-rotation evidence to `old` rather than shadowing behind `current`.
+        let challenge_window = 16;
+        let span = rotation_accountability_slots(challenge_window).unwrap();
+        assert_eq!(span, challenge_window + crate::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS + 1);
+        let pin_only_new = NodeKeys {
+            operator_id: old.operator_id,
+            ed448_pk: old.ed448_pk,
+            pq_root: old.pq_root,
+            mldsa44_pk_hash: [0xEE; 32],
+        };
+        let pin_rot = registered.rotated(&pin_only_new, &[12; 56], at, span).unwrap();
+        let last_inclusive = at + crate::protocol::MAX_RECEIPT_FUTURE_SKEW_SLOTS + challenge_window;
+        assert_eq!(pin_rot.previous_keys_at(last_inclusive), Some(old));
+        assert_eq!(pin_rot.previous_keys_at(last_inclusive + 1), None);
+        assert_eq!(
+            pin_rot.slashable_keys_for_id_and_pin_at(
+                last_inclusive,
+                &old.operator_id,
+                Some(&old.mldsa44_pk_hash),
+            ),
+            Some(old)
+        );
+        assert_eq!(
+            pin_rot.slashable_keys_for_id_and_pin_at(
+                last_inclusive,
+                &old.operator_id,
+                Some(&pin_only_new.mldsa44_pk_hash),
+            ),
+            Some(pin_only_new)
+        );
+        // Once past `last_inclusive`, `old` is expired so lookup falls back to `pin_only_new`
+        // (whose pin mismatch will then fail `MldsaKeyNotPinned`).
+        assert_eq!(
+            pin_rot.slashable_keys_for_id_and_pin_at(
+                last_inclusive + 1,
+                &old.operator_id,
+                Some(&old.mldsa44_pk_hash),
+            ),
+            Some(pin_only_new)
+        );
 
         let mut buf = [0u8; OperatorNodeIdentity::LEN];
         rotated.pack(&mut buf).unwrap();

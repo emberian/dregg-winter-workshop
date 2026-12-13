@@ -11,10 +11,12 @@
 
 use dreggference_wire::mldsa44::{Mldsa44Cursor, MLDSA44_PK_LEN, MLDSA44_ROWS};
 use dreggference_wire::pq_receipt::{
-    decode_write, job, job_state, MldsaJobHeader, MldsaJobKind, MAX_STEP_ROWS, SEED_MLDSA_JOB,
+    decode_open_job, decode_write, job, job_state, MldsaJobHeader, MldsaJobKind, MAX_STEP_ROWS,
+    SEED_MLDSA_JOB,
 };
 use dreggference_wire::ed448_slash::OperatorNodeIdentity;
 use dreggference_wire::protocol::DreggError;
+use dreggference_wire::receipt::DeploymentDomain;
 use pinocchio::{
     cpi::Seed,
     error::ProgramError,
@@ -36,14 +38,16 @@ fn load_job(acc: &AccountView, program: &Address) -> Result<MldsaJobHeader, Prog
     Ok(h)
 }
 
-/// `OPEN_MLDSA_RECEIPT_JOB` (`30`), body `receipt_digest (32)`.
+/// `OPEN_MLDSA_RECEIPT_JOB` (`30`), body `receipt_digest (32)` (`v1`) or
+/// `receipt_digest (32) || cluster_genesis (32)` (`v2`, nonzero genesis).
 ///
 /// Accounts (`4`): `0: owner(signer, w) | 1: operator_node_id(ro) | 2: job_pda(w) | 3: system_program(ro)`.
 pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     open_kind(program, accounts, body, MldsaJobKind::StreamReceipt)
 }
 
-/// `OPEN_MLDSA_FRAUD_STMT_JOB` (`34`), body `fraud_stmt_digest (32)`; same accounts as
+/// `OPEN_MLDSA_FRAUD_STMT_JOB` (`34`), body `fraud_stmt_digest (32)` (`v1`) or
+/// `fraud_stmt_digest (32) || cluster_genesis (32)` (`v2`, nonzero genesis); same accounts as
 /// [`open`]. `WRITE`, `STEP` and `CLOSE` are the receipt job's.
 pub(crate) fn open_fraud_stmt(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     open_kind(program, accounts, body, MldsaJobKind::FraudStatement)
@@ -58,7 +62,8 @@ fn open_kind(
     if accounts.len() != 4 {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let digest: [u8; 32] = body.try_into().map_err(|_| err(DreggError::InvalidInstruction))?;
+    let (digest, cluster_genesis) =
+        decode_open_job(body).ok_or(err(DreggError::InvalidInstruction))?;
     let owner = *accounts[0].address().as_array();
     let id = load_node_id(&accounts[1], program)?;
     if id.mldsa44_pk_hash == [0u8; 32] {
@@ -85,6 +90,7 @@ fn open_kind(
         owner,
         operator: id.operator,
         receipt_digest: digest,
+        cluster_genesis,
     }
     .pack(&mut writable_data(&mut accounts[2])?)
     .ok_or(err(DreggError::MldsaJobInvalid))
@@ -149,6 +155,7 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
                 &id,
                 Clock::get()?.slot,
                 h.kind,
+                h.deployment(*program.as_array()).as_ref(),
                 &h.receipt_digest,
                 rows,
             )
@@ -165,6 +172,7 @@ fn begin_and_run_rows(
     identity: &OperatorNodeIdentity,
     slot: u64,
     kind: MldsaJobKind,
+    deployment: Option<&DeploymentDomain>,
     digest: &[u8; 32],
     rows: usize,
 ) -> ProgramResult {
@@ -174,7 +182,17 @@ fn begin_and_run_rows(
     if !identity.accepts_mldsa_pin_at(slot, &hashv(&[pk]).to_bytes()) {
         return Err(err(DreggError::MldsaKeyNotPinned));
     }
-    let Some(mut cursor) = Mldsa44Cursor::begin(pk, &kind.attest_message(digest), kind.ctx(), sig) else {
+    let begun = match deployment {
+        Some(domain) => {
+            let msg = kind.attest_message_in(domain, digest);
+            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
+        }
+        None => {
+            let msg = kind.attest_message(digest);
+            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
+        }
+    };
+    let Some(mut cursor) = begun else {
         head[job::STATE] = job_state::REJECTED;
         return Ok(());
     };
@@ -226,10 +244,24 @@ pub(crate) fn close(program: &Address, accounts: &mut [AccountView], _body: &[u8
     close_pda_account(&mut rest[0], &mut owner[0])
 }
 
+/// Read-only `SHA-256(pk)` peek of a program-owned `ML-DSA-44` job account when present, used by
+/// `OPEN_ED448_FRAUD_SLASH` to disambiguate pin-only key rotations before consuming the job.
+pub(crate) fn peek_job_pk_hash(program: &Address, job_acc: &AccountView) -> Option<[u8; 32]> {
+    if !job_acc.owned_by(program) {
+        return None;
+    }
+    let data = job_acc.try_borrow().ok()?;
+    if data.len() != job::LEN {
+        return None;
+    }
+    let pk = data.get(job::PAYLOAD..job::PAYLOAD + MLDSA44_PK_LEN)?;
+    Some(hashv(&[pk]).to_bytes())
+}
+
 /// For `OPEN_BOND_DISPUTE` and `OPEN_ED448_FRAUD_SLASH`: require an `ACCEPTED` job of `kind`
-/// owned by `challenger` for `(operator, digest)` and close it to `challenger`. Returns
-/// `SHA-256` of the key it verified under, so a caller that judges evidence against one of the
-/// operator's key sets can require the job used that set's pin.
+/// owned by `challenger` for `(operator, digest, cluster_genesis)` and close it to `challenger`.
+/// Returns `SHA-256` of the key it verified under, so a caller that judges evidence against one of
+/// the operator's key sets can require the job used that set's pin.
 pub(crate) fn consume_accepted(
     program: &Address,
     job_acc: &mut AccountView,
@@ -237,6 +269,7 @@ pub(crate) fn consume_accepted(
     operator: &[u8; 32],
     kind: MldsaJobKind,
     receipt_digest: &[u8; 32],
+    cluster_genesis: Option<[u8; 32]>,
 ) -> Result<[u8; 32], ProgramError> {
     let h = load_job(job_acc, program)?;
     if h.kind != kind
@@ -244,6 +277,7 @@ pub(crate) fn consume_accepted(
         || h.owner != *challenger.address().as_array()
         || h.operator != *operator
         || h.receipt_digest != *receipt_digest
+        || h.cluster_genesis != cluster_genesis.unwrap_or([0u8; 32])
     {
         return Err(err(DreggError::MldsaJobInvalid));
     }

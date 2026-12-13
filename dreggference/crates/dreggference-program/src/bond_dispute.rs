@@ -649,6 +649,7 @@ pub(crate) fn open_bond_dispute(
         &bond.operator,
         dreggference_wire::pq_receipt::MldsaJobKind::StreamReceipt,
         &receipt_digest,
+        args.cluster_genesis,
     )?;
     require_binding_pin(args.worker_binding.as_ref(), &pk_hash)
 }

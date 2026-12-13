@@ -27,14 +27,15 @@ use dreggference_wire::dregg_id::ed448::PUBLIC_KEY_LEN;
 use dreggference_wire::dregg_id::x448::X448_LEN;
 use dreggference_wire::ed448_slash::{
     computational_fraud_digest, equivocation_fraud_digest, job, job_state, pop_job_digest,
-    pop_message, purpose, rotate_job_digest, rotate_message, rotation, verify_comp_fault_witness,
-    Ed448Job, NodeKeys, OpenEd448FraudArgs, OperatorNodeIdentity, RegisterNodeIdArgs,
-    COMP_FAULT_MAGIC, DEFAULT_STEP_UNITS, ED448_JOB_LEN, MAX_COMP_FAULT_WITNESS_LEN,
-    MAX_STEP_UNITS, MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID,
-    SEED_SLASH_BURN_SINK, SIGNED_STATEMENT_LEN,
+    pop_message, purpose, rotate_job_digest, rotate_message, rotation,
+    rotation_accountability_slots, verify_comp_fault_witness, Ed448Job, NodeKeys,
+    OpenEd448FraudArgs, OperatorNodeIdentity, RegisterNodeIdArgs, COMP_FAULT_MAGIC,
+    DEFAULT_STEP_UNITS, ED448_JOB_LEN, MAX_COMP_FAULT_WITNESS_LEN, MAX_STEP_UNITS,
+    MIN_CHALLENGER_SLASH_BOND, POP_CONTEXT, SEED_ED448_JOB, SEED_NODE_ID, SEED_SLASH_BURN_SINK,
+    SIGNED_STATEMENT_LEN,
 };
 use dreggference_wire::pq_receipt::{fraud_stmt_digest, fraud_stmt_digest_in, MldsaJobKind};
-use dreggference_wire::protocol::{close_operator_accounts, DreggError, MAX_RECEIPT_FUTURE_SKEW_SLOTS};
+use dreggference_wire::protocol::{close_operator_accounts, DreggError};
 use pinocchio::{
     cpi::Seed,
     error::ProgramError,
@@ -433,7 +434,14 @@ pub(crate) fn open_fraud(
         return Err(ProgramError::MissingRequiredSignature);
     }
     let (cluster_genesis, body) = split_fraud_deployment(body);
-    let keys = accused_keys(program, &accounts[1], &accounts[2], body, Clock::get()?.slot)?;
+    let keys = accused_keys(
+        program,
+        &accounts[1],
+        &accounts[2],
+        &accounts[6],
+        body,
+        Clock::get()?.slot,
+    )?;
     let (job_purpose, digest) = classify_fraud_body(body, &keys.operator_id)?;
     if accounts.len() != 6 + statement_count(job_purpose) {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -510,14 +518,16 @@ pub(crate) fn open_fraud(
     )
 }
 
-/// The offender's key set the proof's first statement accuses, by its `OperatorId`: the
-/// current one, or the one the operator's last rotation replaced while that set's slashing
-/// window is open at `slot`. Every signature of the proof is then checked under that set alone.
+/// The offender's key set the proof's first statement accuses, by its `OperatorId` and (when
+/// `mldsa_job_a` is initialized) its staged `ML-DSA-44` pin so pin-only rotations resolve old
+/// evidence to `previous_keys_at(slot)` instead of shadowing behind `current_keys()`. Every
+/// signature of the proof is then checked under that set alone.
 #[inline(never)]
 fn accused_keys(
     program: &Address,
     bond_acc: &AccountView,
     identity_acc: &AccountView,
+    mldsa_job_a: &AccountView,
     body: &[u8],
     slot: u64,
 ) -> Result<NodeKeys, ProgramError> {
@@ -537,8 +547,9 @@ fn accused_keys(
         .map_err(|_| err(DreggError::Ed448FraudInvalid))?
         .accused_operator
         .0;
+    let job_a_pin = crate::pq_receipt::peek_job_pk_hash(program, mldsa_job_a);
     let keys = identity
-        .slashable_keys_at(slot, |k| k.operator_id == accused)
+        .slashable_keys_for_id_and_pin_at(slot, &accused, job_a_pin.as_ref())
         .ok_or(err(DreggError::Ed448FraudInvalid))?;
     if keys.mldsa44_pk_hash == [0u8; 32] {
         return Err(err(DreggError::MldsaKeyNotPinned));
@@ -593,6 +604,7 @@ fn consume_statement_pq_jobs(
             operator,
             MldsaJobKind::FraudStatement,
             &digest,
+            cluster_genesis,
         )?;
         if &pk_hash != pin {
             return Err(err(DreggError::MldsaKeyNotPinned));
@@ -863,10 +875,9 @@ fn finalize_rotate(program: &Address, accounts: &mut [AccountView], header: &Ed4
         if slot < open_from {
             return Err(err(DreggError::NodeRotationCooldown));
         }
-        let window = load_config(&accounts[4], program)?
-            .challenge_window_slots
-            .checked_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS)
-            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        let window =
+            rotation_accountability_slots(load_config(&accounts[4], program)?.challenge_window_slots)
+                .ok_or(err(DreggError::ArithmeticOverflow))?;
         let (new, x448_pk) = parked_keys(&accounts[1])?;
         identity
             .rotated(&new, &x448_pk, slot, window)
